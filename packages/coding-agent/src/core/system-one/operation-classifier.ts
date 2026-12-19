@@ -14,14 +14,13 @@
 
 import { existsSync, realpathSync, statSync } from "node:fs";
 import nodePath from "node:path";
+import type { SemanticEvaluationOccupancy } from "../../kernel/decision/engine.ts";
 import { type NoulReading, noulBand } from "../../kernel/decision/noul.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
 import { safeRealpathSync } from "../../kernel/path-scope.ts";
 import { isRelativeLabel } from "../../kernel/utils/paths.ts";
-import { commandFromToolArgs } from "../acquisition/acquisition-boundary.ts";
-import { computeScriptFileHash } from "../automation/task-automation-hash.ts";
 import { classifyAllEdgeOperations, shellInvocations } from "../autonomy/edge-policy.ts";
-import type { SemanticEvaluationOccupancy } from "../decision/engine.ts";
 import { programOverOwnerWords } from "../security/owner-paste-boundary.ts";
 import { noulProbability } from "./answer-acceptance.ts";
 import { decideByAuthority, type JudgmentReading } from "./authority-line.ts";
@@ -147,7 +146,7 @@ function localScript(argv: readonly string[], cwd: string, scopeCwd: string) {
 	}
 	if (!candidate) return undefined;
 	const path = canonicalDirectory(nodePath.resolve(cwd, candidate));
-	const sha256 = computeScriptFileHash(path, scopeCwd);
+	const sha256 = getL2bRuntimePort().computeScriptFileHash(path, scopeCwd);
 	return sha256 ? { path, sha256 } : undefined;
 }
 
@@ -194,7 +193,7 @@ function operationIdentity(toolName: string, args: unknown, operation: string, c
 }
 
 function describedOperation(toolName: string, args: unknown): string | undefined {
-	if (toolName !== "run_process") return commandFromToolArgs(args);
+	if (toolName !== "run_process") return getL2bRuntimePort().commandFromToolArgs(args);
 	const argv = processArgv(args);
 	return argv?.map((argument) => JSON.stringify(argument)).join(" ");
 }

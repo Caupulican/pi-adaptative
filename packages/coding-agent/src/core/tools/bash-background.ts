@@ -8,7 +8,7 @@
 
 import { requestedBackgroundForms } from "../../kernel/tool-call-arguments.ts";
 import type { ToolCallBackgroundForms } from "../../kernel/types.ts";
-import { isExternalWaitCommand } from "./command-family.ts";
+import { isExternalWaitCommand } from "../util/command-family.ts";
 import type { BashToolInput } from "./schemas/bash.ts";
 
 /** Why bash moves a call the model did not ask to background: shown in the call's handoff result. */

@@ -14,14 +14,13 @@
 import type { Api, Model } from "@caupulican/pi-ai";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
-import type { AgentSession } from "../agent-session.ts";
 import { attemptModel, meteredUsageShare } from "../cost/metered-usage-share.ts";
 import type { SpendExcess } from "../cost/session-turn-spend-bound.ts";
 import type { MeteredUsageShare } from "../cost/session-usage.ts";
 import { AWAY_DAY_BOUND_REFUSALS } from "../delegation/budget-reason-codes.ts";
 import type { ParentExecutionPolicy } from "../delegation/parent-execution-context.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import type { ModelRegistry } from "../model-registry.ts";
+import type { ModelRegistry } from "../models/model-registry.ts";
 import { costCeilingUsd, isMeteredSpend } from "../orchestration/risk-budget.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import type { AwayMeteredRunHold } from "../routines/away-metered-runs.ts";
@@ -30,7 +29,7 @@ import type { BotSessionDefinition } from "./bot-session-profile.ts";
 import type { BotSessionTurnPorts, BotSpendCeiling } from "./bot-session-turns.ts";
 import { BotSpendLedger } from "./bot-spend-ledger.ts";
 import { type BotMeteredRuns, BotSpendWindows, type WindowSpend } from "./bot-spend-window.ts";
-import { BotTurnAccounting, type BotTurnAccountingPorts } from "./bot-turn-report.ts";
+import { BotTurnAccounting, type BotTurnAccountingPorts, type BotTurnAccountingSession } from "./bot-turn-report.ts";
 
 /**
  * The ceilings over a bot's metered spend per request: the root's (`root`) and the bot's own (`costCeilingUsd` of its
@@ -228,7 +227,7 @@ export class BotSessionSpend {
 	}
 
 	/** The accounting of the built session's charges and turns. */
-	accounting(session: AgentSession, ports: BotTurnAccountingPorts): BotTurnAccounting {
+	accounting(session: BotTurnAccountingSession, ports: BotTurnAccountingPorts): BotTurnAccounting {
 		return new BotTurnAccounting(this.agentId, session, this.transcript, this.ledger, ports, () =>
 			this.meteredShare(),
 		);

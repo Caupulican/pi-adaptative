@@ -7,11 +7,11 @@ import {
 } from "../orchestration/contracts.ts";
 import { isLeaderDelegationObjectiveId } from "../orchestration/delegation-ledger.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
+import { intersectPathScopes, resolveWorkerWorkspacePath } from "../util/worker-machine-scope.ts";
 import { normalizeProjectPath } from "./leader-delegation.ts";
 import { readDelegations } from "./leader-delegation-ledger.ts";
 import { adaptiveProfileId } from "./worker-authority-resolver.ts";
 import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
-import { intersectPathScopes, resolveWorkerWorkspacePath } from "./worker-machine-scope.ts";
 import {
 	toolUnderShellLine,
 	type WorkerCeiling,

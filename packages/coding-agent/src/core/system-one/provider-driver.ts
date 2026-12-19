@@ -6,7 +6,7 @@
  * session's AuthStorage, through `SystemOneAccessResolver` (access.ts).
  */
 
-import { interfaceText } from "../language/interface-text.ts";
+import { interfaceText } from "../../kernel/interface-text-port.ts";
 
 /**
  * The owner's pinned Jev version for scalar decisions through either provider.

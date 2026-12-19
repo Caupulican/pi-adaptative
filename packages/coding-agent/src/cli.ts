@@ -53,6 +53,7 @@ if (firstArg === DECISIONS_COMMAND) {
 // The detached bot daemon is pi's own routine process, started by a session through the stable self-launch target.
 // It never parses as a session launch and never binds a supervisor channel it may have inherited.
 if (firstArg === BOT_DAEMON_COMMAND) {
+	await import("./core/sdk.ts");
 	const { runBotDaemonEntry } = await import("./host/bot-daemon-entry.ts");
 	process.exit(await runBotDaemonEntry(cliArgs.slice(1)));
 }

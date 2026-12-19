@@ -8,7 +8,7 @@
  */
 import { basename, join } from "node:path";
 import { SessionManager } from "../../kernel/session/session-manager.ts";
-import { botSessionStorageRoots, sessionStorageRootsOfFile } from "../orchestration-homes.ts";
+import { botSessionStorageRoots, sessionStorageRootsOfFile } from "../orchestration/orchestration-homes.ts";
 import { type BotBundleMove, moveBotSessionBundle } from "./bot-bundle-move.ts";
 import type { BotHome } from "./bot-home.ts";
 import {

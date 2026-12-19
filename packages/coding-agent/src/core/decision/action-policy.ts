@@ -11,6 +11,7 @@
  */
 
 import type { ConfidenceProvenance } from "../../kernel/decision/confidence.ts";
+import type { ChoiceDecisionResult, DecisionEvaluation } from "../../kernel/decision/evaluation.ts";
 import type { Consequence } from "../../kernel/decision/primitives.ts";
 import {
 	CHOICE_RUNNER_UP_MARGIN,
@@ -18,7 +19,6 @@ import {
 	type ChoiceRisk,
 	choiceAct,
 } from "../../kernel/decision/thresholds.ts";
-import type { ChoiceDecisionResult, DecisionEvaluation } from "./evaluation.ts";
 
 export type DecisionPolicyDisposition =
 	| "accept"

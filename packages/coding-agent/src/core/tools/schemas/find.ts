@@ -1,18 +1,8 @@
-import { type Static, Type } from "typebox";
-import type { SearchOutputDetails } from "../../context/tool-output-packer.ts";
-
-export const findSchema = Type.Object({
-	pattern: Type.String({ description: "Glob, e.g. '**/*.json' or 'src/**/*.spec.ts'; '.' matches all files." }),
-	path: Type.Optional(Type.String({ description: "Directory to search (default: current directory)" })),
-	limit: Type.Optional(Type.Number()),
-	ignoreCase: Type.Optional(Type.Boolean()),
-});
-
-export type FindToolInput = Static<typeof findSchema>;
-
-export interface FindToolDetails extends SearchOutputDetails {
-	resultLimitReached?: number;
-}
+export {
+	type FindToolDetails,
+	type FindToolInput,
+	findSchema,
+} from "../../../kernel/tool-contracts/schema-contracts.ts";
 
 /**
  * Pluggable operations for the find tool.

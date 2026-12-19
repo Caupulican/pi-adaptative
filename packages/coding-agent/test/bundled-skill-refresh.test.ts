@@ -2,15 +2,15 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
+import { discoverBundledSkillPaths, replaceBundledSkillPaths } from "../src/core/context/skill-discovery.ts";
+import { SkillFrontmatterCache } from "../src/core/context/skills.ts";
 import {
 	catalogWorkerResourcePointers,
 	workerResourcePointerId,
 } from "../src/core/delegation/worker-resource-catalog.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
-import { discoverBundledSkillPaths, replaceBundledSkillPaths } from "../src/core/skill-discovery.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
 import { SkillVaultController } from "../src/core/skill-vault.ts";
-import { SkillFrontmatterCache } from "../src/core/skills.ts";
 
 afterEach(() => {
 	vi.unstubAllEnvs();

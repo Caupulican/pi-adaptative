@@ -4,6 +4,7 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import { PLAN_TOOL_NAME } from "../../kernel/tool-contracts/plan-tool-name.ts";
 import type { AgentToolResult } from "../../kernel/types.ts";
 import { FANOUT_MEMBER_ID_PATTERN } from "../delegation/worker-fanout-header.ts";
+import { registerToolSurfaceAdapters } from "../execution/runtime-ports.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { PlanExecutorPort } from "../plan/plan-executor-port.ts";
 import { PLAN_LIMITS, PLAN_OFFERED_JOIN_KINDS } from "../plan/plan-graph.ts";
@@ -210,3 +211,5 @@ export function createPlanToolDefinition(getPort: () => PlanExecutorPort | undef
 		},
 	};
 }
+
+registerToolSurfaceAdapters({ createPlanToolDefinition });

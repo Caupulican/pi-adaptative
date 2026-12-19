@@ -16,7 +16,7 @@
 import { resolve } from "node:path";
 import { realPathIdentity } from "../../kernel/path-scope.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import type { SettingsManager } from "../settings-manager.ts";
+import type { SettingsManager } from "../settings/settings-manager.ts";
 import { withBotAwayChargesReach } from "./bot-away-charges.ts";
 import { type BotChargeHolder, botChargesHeld } from "./bot-charges-held.ts";
 import { errorText } from "./bot-error-text.ts";

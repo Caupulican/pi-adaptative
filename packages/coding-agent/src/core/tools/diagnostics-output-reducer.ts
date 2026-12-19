@@ -20,7 +20,7 @@
  */
 
 import type { OutputReductionLevel } from "../../kernel/tool-contracts/output-reduction-types.ts";
-import type { CommandFamilyClassification } from "./command-family.ts";
+import type { CommandFamilyClassification } from "../util/command-family.ts";
 import type { OutputReducer, OutputReductionRequest } from "./output-reduction.ts";
 
 /**

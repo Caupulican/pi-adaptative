@@ -6,11 +6,11 @@
  */
 
 import type { ToolCall } from "@caupulican/pi-ai";
+import { getContextL2aRuntimePort } from "../../kernel/context-contracts.ts";
+import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
 import type { SessionEntry } from "../../kernel/node.ts";
+import { CHANNEL_REPLY_TOOL_NAME } from "../../kernel/tool-contracts/tool-names.ts";
 import { invocationSucceeded, retainedToolInvocation } from "../../kernel/tool-invocation-receipt.ts";
-import { backgroundToolInvocationObservations } from "../background-tool-task-controller.ts";
-import { CHANNEL_REPLY_TOOL_NAME } from "../channels/channel-tool-names.ts";
-import { producingCommand, pythonCallLanguage } from "../goals/session-goal-evidence.ts";
 import { redactKnownSecrets, redactTokenShapes } from "../security/secret-text.ts";
 import { messageContentText } from "../util/message-content-text.ts";
 import { isRecordObject } from "../util/value-guards.ts";
@@ -43,7 +43,7 @@ export function readSessionCommandReceipts(branch: readonly SessionEntry[], cite
 	let outboundActions = 0;
 	for (const entry of branch) {
 		if (entry.type === "custom_message") {
-			for (const observation of backgroundToolInvocationObservations(entry)) {
+			for (const observation of getContextL2aRuntimePort().backgroundToolInvocationObservations(entry)) {
 				const pending = background.get(observation.toolCallId);
 				const call = calls.get(observation.toolCallId);
 				const details = observation.details;
@@ -75,9 +75,9 @@ export function readSessionCommandReceipts(branch: readonly SessionEntry[], cite
 				if (during && call.name === CHANNEL_REPLY_TOOL_NAME && call.arguments?.action === "send")
 					outbound.add(call.id);
 				background.delete(call.id);
-				const command = producingCommand(call);
+				const command = getL2bRuntimePort().producingCommand(call);
 				if (command === undefined) continue;
-				const language = pythonCallLanguage(call);
+				const language = getL2bRuntimePort().pythonCallLanguage(call);
 				calls.set(call.id, { command, outcome: "unknown", ref: call.id, ...(language ? { language } : {}) });
 				toolNames.set(call.id, call.name);
 				if (during) lifetime.add(call.id);

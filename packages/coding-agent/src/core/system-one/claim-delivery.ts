@@ -11,11 +11,18 @@
 
 import { isDeepStrictEqual } from "node:util";
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@caupulican/pi-ai";
+import { EPOCH_CHANGED_PATHS_CAP } from "../../kernel/acquisition-contracts.ts";
 import { assistantAnswerTextParts } from "../../kernel/assistant-answer.ts";
 import type { WorkerCommandReceipt } from "../../kernel/autonomy-contracts.ts";
+import { CODEMODE_EXECUTE_TOOL_NAME, codeModeMayHaveChanged } from "../../kernel/codemode-contracts.ts";
+import { getContextL2aRuntimePort } from "../../kernel/context-contracts.ts";
 import { settledAnswer } from "../../kernel/decision/noul.ts";
 import { choiceAct } from "../../kernel/decision/thresholds.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
+import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
+import type { WorkUnitRecord } from "../../kernel/l2b-tool-ports.ts";
+import { SHELL_TOOLS } from "../../kernel/l2b-tool-ports.ts";
+import type { ClaimReceipts, DeliveryReceipt } from "../../kernel/orchestration-contracts.ts";
 import { GOAL_LIFECYCLE_TOOL_NAMES, LEGACY_GOAL_TOOL_NAME } from "../../kernel/tool-contracts/goal-tool-names.ts";
 import { retainedToolInvocation } from "../../kernel/tool-invocation-receipt.ts";
 import {
@@ -24,19 +31,7 @@ import {
 	retainedVerificationDetails,
 	type VerificationRecord,
 } from "../../kernel/verification-obligations.ts";
-import { backgroundToolInvocationObservations } from "../background-tool-task-controller.ts";
-import { CODEMODE_EXECUTE_TOOL_NAME, codeModeMayHaveChanged, readCodeModeChangedPaths } from "../codemode/receipt.ts";
-import {
-	commandReceiptFor,
-	isWorkerStaticCheck,
-	workerCommandOutcome,
-	workerCommandReceiptId,
-} from "../delegation/worker-receipts.ts";
-import { SHELL_TOOLS } from "../models/initiative-proof.ts";
-import type { ClaimReceipts, DeliveryReceipt } from "../orchestration/claim-receipts.ts";
 import { isRecordObject } from "../util/value-guards.ts";
-import type { WorkUnitRecord } from "../work-units.ts";
-import { EPOCH_CHANGED_PATHS_CAP } from "../worktree-sync/codes.ts";
 import { planEvaluationBatches } from "./model-evaluation-batches.ts";
 import { probabilityText } from "./semantic-evaluation-ledger.ts";
 import { type LadderOutcome, RESERVED_DECISION_KINDS, unsettledQuestionId } from "./unsettled-ladder.ts";
@@ -252,7 +247,7 @@ export class RevisionEvidence {
 			return;
 		}
 		if (possibleMutation || report.readOnly !== true) this.invalidate();
-		for (const path of readCodeModeChangedPaths(details)) this.change(path);
+		for (const path of getL2bRuntimePort().readCodeModeChangedPaths(details)) this.change(path);
 	}
 	get files(): readonly string[] {
 		return [...this.paths];
@@ -336,7 +331,7 @@ export function collectClaimReceiptEvents(
 		}
 		if (message.role === "custom") {
 			if (!isRecordObject(message.details) || ownDataValue(message.details, "thirdParty") === true) continue;
-			for (const result of backgroundToolInvocationObservations(message)) {
+			for (const result of getContextL2aRuntimePort().backgroundToolInvocationObservations(message)) {
 				const invocation = retainedToolInvocation(result.details);
 				const record = retainedVerificationDetails(result.details)?.piVerification;
 				if (
@@ -374,7 +369,7 @@ export function collectClaimReceiptEvents(
 			continue;
 		// Child write receipts describe settled operations independently of the parent execute or legacy python status.
 		if (result.toolName === CODEMODE_EXECUTE_TOOL_NAME) {
-			for (const path of readCodeModeChangedPaths(result.details)) {
+			for (const path of getL2bRuntimePort().readCodeModeChangedPaths(result.details)) {
 				if (!filesChanged.includes(path)) filesChanged.push(path);
 			}
 		} else if (result.toolName === "python") {
@@ -402,9 +397,10 @@ export function collectClaimReceiptEvents(
 					ok && (record.evidence === "tests" ? isPassingTestVerification(record) : record.status === "passed");
 			}
 		} else if (invocation && checks.size > 0 && !Object.hasOwn(result.details as object, "piVerification")) {
-			const proof = checks.get(workerCommandReceiptId(invocation.requestId, result.toolCallId));
+			const port = getL2bRuntimePort();
+			const proof = checks.get(port.workerCommandReceiptId(invocation.requestId, result.toolCallId));
 			const observed = proof
-				? commandReceiptFor({
+				? port.commandReceiptFor({
 						requestId: invocation.requestId,
 						toolCallId: result.toolCallId,
 						toolName: result.toolName,
@@ -419,10 +415,11 @@ export function collectClaimReceiptEvents(
 				observed.tool === proof.tool &&
 				observed.exitCode !== undefined &&
 				observed.exitCode === proof.exitCode &&
-				isWorkerStaticCheck(observed.tool, call.arguments)
+				port.isWorkerStaticCheck(observed.tool, call.arguments)
 			) {
-				const outcome = workerCommandOutcome(observed);
-				if (outcome !== undefined && outcome === workerCommandOutcome(proof)) checkPassed = outcome === "passed";
+				const outcome = port.workerCommandOutcome(observed);
+				if (outcome !== undefined && outcome === port.workerCommandOutcome(proof))
+					checkPassed = outcome === "passed";
 			}
 		}
 		const args = (call.arguments ?? {}) as Record<string, unknown>;

@@ -4,7 +4,7 @@ import { BACKGROUND_TOOL_COMPLETION_TYPE } from "../kernel/background-tool-hando
 import { parentInputOriginalDetails } from "../kernel/session/parent-input-ledger.ts";
 import { isPlainRecord } from "../kernel/utils/value-guards.ts";
 import { isLaneTerminalStatus } from "./autonomy/lane-tracker.ts";
-import { backgroundToolInvocationObservations } from "./background-tool-task-controller.ts";
+import { backgroundToolInvocationObservations } from "./execution/background-tool-task-controller.ts";
 import type { OrdinaryWorkEvidence } from "./ordinary-work-controller.ts";
 import { BACKGROUND_WORKER_COMPLETION_CUSTOM_TYPE, PLAN_UPDATE_CUSTOM_TYPE } from "./proof/proof-sheet.ts";
 

@@ -11,7 +11,7 @@
 import type { EditorComponent, TUI } from "@caupulican/pi-tui";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
-import { isForegroundTurnLive } from "../../core/slash-commands.ts";
+import { isForegroundTurnLive } from "../../kernel/slash-commands.ts";
 import { keyText } from "../../presentation/keybinding-hints.ts";
 import type { CustomEditor } from "./components/custom-editor.ts";
 

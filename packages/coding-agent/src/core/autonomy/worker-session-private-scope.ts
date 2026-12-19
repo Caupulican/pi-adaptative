@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import type { CapabilityEnvelope } from "../../kernel/autonomy-contracts.ts";
-import { emergencyStopPath } from "../provider-admission/emergency-stop.ts";
+import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
 import type { CredentialExposureMode } from "../secrets/credential-exposure-guard.ts";
 import { getHarnessWriteProtectedPaths, getPrivateLaneDeniedPaths } from "./lane-private-paths.ts";
 
@@ -105,7 +105,7 @@ export function buildWorkerSessionPrivatePathEnvelope(
 	// reach it through the same lexical guard as the other private roots.
 	const deniedPaths = Object.freeze([
 		...getPrivateLaneDeniedPaths(cwd, agentDir),
-		emergencyStopPath(agentDir),
+		getL2bRuntimePort().emergencyStopPath(agentDir),
 		...extraDeniedPaths,
 	]);
 	return Object.freeze({

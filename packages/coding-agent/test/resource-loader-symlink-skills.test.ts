@@ -3,10 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadAwayResources } from "../src/core/away-resources.ts";
+import { loadSkills } from "../src/core/context/skills.ts";
 import { DefaultPackageManager } from "../src/core/package-manager.ts";
 import { DefaultResourceLoader, loadRawProjectContextFiles } from "../src/core/resource-loader.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
-import { loadSkills } from "../src/core/skills.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
 import { admitNamedResource, type ResourceDiagnostic } from "../src/kernel/diagnostics.ts";
 import { resolveResourceEditPath } from "../src/modes/interactive/components/profile-resource-editor.ts";
 

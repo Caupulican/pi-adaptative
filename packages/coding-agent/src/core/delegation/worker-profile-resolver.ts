@@ -1,9 +1,9 @@
 import type { Api, Model } from "@caupulican/pi-ai";
 import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
 import { sameReviewModel } from "../expert-routing/independence.ts";
-import { configuredModelCapabilityProfile, filterToolNamesForCapability } from "../model-capability.ts";
-import type { ModelRegistry } from "../model-registry.ts";
+import { configuredModelCapabilityProfile, filterToolNamesForCapability } from "../models/model-capability.ts";
 import { formatModelBinding, formatModelRef } from "../models/model-identity.ts";
+import type { ModelRegistry } from "../models/model-registry.ts";
 import { conversationTurnOrigin } from "../orchestration/attempt-agent-identity.ts";
 import {
 	MAX_ORCHESTRATION_COLLECTION_LENGTH,
@@ -23,7 +23,7 @@ import { loadOwnerProfiles } from "../orchestration/profile-store.ts";
 import type { SessionTaskProfileStore } from "../orchestration/session-task-profile-store.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { type AttemptRuntimeState, attemptModelBinding } from "../orchestration/task-runtime-state.ts";
-import type { ProfileRegistry } from "../profile-registry.ts";
+import type { ProfileRegistry } from "../settings/profile-registry.ts";
 import type { ModelCapabilitySettings } from "../settings/settings-schema.ts";
 import { isolatedReviewerWarning, selectReviewerSubagentModel } from "./review-loop.ts";
 import { verifierBrief } from "./verifier-brief.ts";

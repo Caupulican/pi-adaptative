@@ -1,4 +1,6 @@
 import { expect, it } from "vitest";
+import { EDGE_GRANT_CUSTOM_TYPE } from "../src/core/autonomy/edge-policy.ts";
+import { createOwnerDraftDecisions, registerOutwardDraftRelease } from "../src/core/autonomy/owner-draft-decisions.ts";
 import {
 	keepOutwardDraft,
 	OUTWARD_DRAFT_STATE_CUSTOM_TYPE,
@@ -6,9 +8,7 @@ import {
 	outwardDraftStates,
 	remoteOwnerEdgeGrants,
 	standingEdgeGrants,
-} from "../src/core/agent-session-edge.ts";
-import { EDGE_GRANT_CUSTOM_TYPE } from "../src/core/autonomy/edge-policy.ts";
-import { createOwnerDraftDecisions, registerOutwardDraftRelease } from "../src/core/autonomy/owner-draft-decisions.ts";
+} from "../src/core/orchestration/agent-session-edge.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 

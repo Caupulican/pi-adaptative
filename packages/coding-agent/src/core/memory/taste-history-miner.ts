@@ -12,7 +12,7 @@ import type { AccountingOrigin, RequestSpendBudget } from "../../kernel/cost-con
 import { createDecisionProgram, type DecisionProgram } from "../../kernel/decision/program.ts";
 import { KNOWLEDGE_FLOOR } from "../../kernel/decision/thresholds.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
-import type { SessionSemanticUsageDelivery } from "../cost/semantic-usage-delivery.ts";
+import type { SessionSemanticUsageDeliveryContract as SessionSemanticUsageDelivery } from "../../kernel/usage-delivery-contracts.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { runBoundedSubmissionCompletion } from "./bounded-submission-completion.ts";

@@ -57,16 +57,7 @@ import {
 	wrapSmithyWireSendHandler as wrapSrcSmithyWireSendHandler,
 } from "../../ai/src/providers/provider-runtime.ts";
 import type { AgentSessionEvent } from "../src/core/agent-session-contracts.ts";
-import { OUTWARD_DRAFT_CUSTOM_TYPE, outwardOperationsDigest } from "../src/core/agent-session-edge.ts";
 import { AgentSessionEvents } from "../src/core/agent-session-events.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
-import {
-	BACKGROUND_TOOL_TASK_CUSTOM_TYPE,
-	BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE,
-	deliveredBackgroundToolCompletionIdentities,
-	deliveredBackgroundWorkerAttemptIds,
-	loadBackgroundToolTaskRecordsNewestFirst,
-} from "../src/core/background-tool-task-idempotency.ts";
 import { AwayChannelHosts } from "../src/core/channels/away-channel-host.ts";
 import { batchTranscriptMatches, readBatchOutcome } from "../src/core/channels/batch-outcome.ts";
 import { createBuiltInChannelProvider } from "../src/core/channels/built-in-providers.ts";
@@ -129,7 +120,6 @@ import { OwnerMeteredMoves } from "../src/core/channels/owner-metered-moves.ts";
 import type { OwnerTaskPort } from "../src/core/channels/owner-task.ts";
 import { SessionChannels } from "../src/core/channels/session-channels.ts";
 import { SlackChannelProvider } from "../src/core/channels/slack-channel-provider.ts";
-import { compactionAuthStream } from "../src/core/compaction-support.ts";
 import { BoundedCompletionUsage } from "../src/core/cost/bounded-completion-usage.ts";
 import {
 	CompletionAccountingAdmissionError,
@@ -154,6 +144,13 @@ import {
 import { PersistentBotTeamStore } from "../src/core/delegation/persistent-bot-team-store.ts";
 import { WorkerNotificationCoordinator } from "../src/core/delegation/worker-notification-coordinator.ts";
 import { DurableCustomMessageTurnController } from "../src/core/durable-custom-message-turn-controller.ts";
+import {
+	BACKGROUND_TOOL_TASK_CUSTOM_TYPE,
+	BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE,
+	deliveredBackgroundToolCompletionIdentities,
+	deliveredBackgroundWorkerAttemptIds,
+	loadBackgroundToolTaskRecordsNewestFirst,
+} from "../src/core/execution/background-tool-task-idempotency.ts";
 import { extensionSetupSessionManager } from "../src/core/extensions/factory-runtime.ts";
 import { FailureCorpusRecorder } from "../src/core/failure-corpus.ts";
 import { ForegroundLifecycleAdapter } from "../src/core/foreground-lifecycle-adapter.ts";
@@ -167,34 +164,40 @@ import {
 	ContinuousChatAccountingBusy,
 	ContinuousChatSpendMeter,
 } from "../src/core/memory/continuous-chat-spend.ts";
-import { ModelRegistry } from "../src/core/model-registry.ts";
 import { ModelAdaptationStore } from "../src/core/models/adaptation-store.ts";
+import { compactionAuthStream } from "../src/core/models/compaction-support.ts";
+import { ModelRegistry } from "../src/core/models/model-registry.ts";
 import { withModelPerfProfile } from "../src/core/models/perf-profile.ts";
 import { DecisionLedgerStore } from "../src/core/operator-projection/decision-ledger-store.ts";
+import { OUTWARD_DRAFT_CUSTOM_TYPE, outwardOperationsDigest } from "../src/core/orchestration/agent-session-edge.ts";
+import {
+	governingOrdinaryWorkOrigin,
+	readOrdinaryLateAnswer,
+} from "../src/core/orchestration/ordinary-work-late-answer.ts";
+import { ORDINARY_WORK_CONTINUATION_TYPE } from "../src/core/orchestration/ordinary-work-policy.ts";
 import {
 	queuedRecordHoldsOriginRef,
 	readQueuedInputRecord,
 	readQueuedInputRecordKey,
 } from "../src/core/orchestration/queued-input-record.ts";
 import { OrdinaryWorkController } from "../src/core/ordinary-work-controller.ts";
-import { governingOrdinaryWorkOrigin, readOrdinaryLateAnswer } from "../src/core/ordinary-work-late-answer.ts";
-import { ORDINARY_WORK_CONTINUATION_TYPE } from "../src/core/ordinary-work-policy.ts";
 import { resumeRecoveredOrdinaryWork } from "../src/core/ordinary-work-resume.ts";
 import { OwnerChannelSession } from "../src/core/owner-channel-session.ts";
 import { createOwnerInputPublicationObserver } from "../src/core/owner-input-publication-observer.ts";
 import { PendingInputQueueController } from "../src/core/pending-input-queue-controller.ts";
 import { openProviderAdmission, withProviderAdmission } from "../src/core/provider-admission/gate.ts";
 import { createProviderLaneScope, runInProviderLaneScope } from "../src/core/provider-admission/lane-context.ts";
+import { UsageResetResume } from "../src/core/provider-admission/usage-reset-resume.ts";
 import { SystemOneUsageRefusal } from "../src/core/review/system-one-review-port.ts";
 import { buildSessionStreamFn, markGuardedProviderHandoffStream } from "../src/core/session-stream-chain.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import {
 	assertExtensionCustomType,
 	channelTurnOrigin,
 	ownerChannelTurnOrigin,
 	RunTurnOrigin,
 } from "../src/core/turn-origin.ts";
-import { UsageResetResume } from "../src/core/usage-reset-resume.ts";
 import { RuntimeGenerationAdmission } from "../src/core/util/runtime-generation-admission.ts";
 import { SYSTEM_TIMER_PORT, SYSTEM_TIMER_SOURCE, type TimerPort } from "../src/core/util/timer-port.ts";
 import { Agent } from "../src/kernel/agent.ts";

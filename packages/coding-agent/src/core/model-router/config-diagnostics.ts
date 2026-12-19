@@ -1,6 +1,6 @@
-import { type ModelResolverModelSource, resolveConfiguredModel } from "../model-resolver.ts";
 import { FitnessStore } from "../models/fitness-store.ts";
 import { formatModelRef } from "../models/model-identity.ts";
+import { type ModelResolverModelSource, resolveConfiguredModel } from "../models/model-resolver.ts";
 import { evaluateModelFitness, formatFitnessFailure, routerSurfaceForTier } from "./fitness-gate.ts";
 import type { ModelRouterStatusSettings } from "./status.ts";
 

@@ -1,6 +1,6 @@
 /** Chooses an eligible executor for an objective route and owns the worker admission and release. */
 import { harnessLog } from "../../kernel/harness-log.ts";
-import type { RunningAttemptWaitOutcome } from "../background-lane-deps.ts";
+import type { RunningAttemptWaitOutcome } from "../../kernel/session-contracts.ts";
 import type { ResponsibilityStatement } from "../dedup/index.ts";
 import { type ExpertBinding, NoEligibleExpertError } from "../expert-routing/contracts.ts";
 import { buildWorkerCapabilityRequest } from "../expert-routing/request-builder.ts";

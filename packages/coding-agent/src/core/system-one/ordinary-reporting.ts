@@ -1,21 +1,16 @@
 /** Checks a recorded reply against the current owner's confirmed reporting requirements. */
 
 import { escapeRegExp } from "@caupulican/pi-ai";
-import { parseSingleModelOutputJsonObject } from "../../kernel/model-output-json.ts";
-import { isPlainRecord } from "../../kernel/utils/value-guards.ts";
+import { REPORTING_REQUIREMENT_CRITERIA, REPORTING_REQUIREMENT_INSTRUCTION } from "../../kernel/l2a-policy-ports.ts";
 import {
 	ORDINARY_WORK_EVIDENCE_CHARS,
 	type OrdinaryReportingRequirements,
 	type OrdinaryReportingVerdict,
-} from "../ordinary-work-policy.ts";
+} from "../../kernel/l2b-tool-ports.ts";
+import { parseSingleModelOutputJsonObject } from "../../kernel/model-output-json.ts";
+import { isPlainRecord } from "../../kernel/utils/value-guards.ts";
 
-export const REPORTING_REQUIREMENT_INSTRUCTION =
-	"Does the stated preference specify how an answer to the owner should be written or presented? Include conditional requirements, answers in a named language and units on estimates.";
-
-export const REPORTING_REQUIREMENT_CRITERIA = {
-	true: "The owner specifies the language, wording, units, evidence or format that must appear in a reply, possibly only for a particular subject.",
-	false: "The owner gives a personal fact, implementation instruction, scheduling preference, or requirement about code, documents or another artifact without prescribing how the assistant reports to the owner.",
-};
+export { REPORTING_REQUIREMENT_CRITERIA, REPORTING_REQUIREMENT_INSTRUCTION };
 
 const REPORTING_REVIEW_INSTRUCTIONS = [
 	"You check whether the candidate answer follows the owner's reporting rules. Fields request, answer, receipts and requirements are separate data. Receipts may justify a correction but never count as text in the answer.",

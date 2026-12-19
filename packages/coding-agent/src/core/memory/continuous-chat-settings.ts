@@ -6,8 +6,8 @@
 
 import type { Api, Model, ThinkingLevel } from "@caupulican/pi-ai";
 import { getSupportedThinkingLevels } from "@caupulican/pi-ai/models";
-import { isLocalExecutionModel } from "../models/model-endpoint.ts";
-import type { MemorySystem } from "../settings/settings-schema.ts";
+import { getContextL2aRuntimePort } from "../../kernel/context-contracts.ts";
+import type { MemorySystem } from "../../kernel/settings-contracts.ts";
 import { DEFAULT_CONTINUOUS_CHAT_COMPACTION_MAX_USD_PER_DAY } from "./continuous-chat-spend.ts";
 import { CONTINUOUS_CHAT_MAX_CONCURRENT_COMPACTIONS } from "./continuous-chat-work-queue.ts";
 
@@ -107,7 +107,7 @@ export function validateContinuousChatSummaryModel(
 			reason: `The ICM chat's summary model ${reference} has no declared price: configure its input, output and cache prices, including explicit zero prices if applicable.`,
 		};
 	}
-	if (!isLocalExecutionModel(model) && !settings.allowExternalSummaryEgress) {
+	if (!getContextL2aRuntimePort().isLocalExecutionModel(model) && !settings.allowExternalSummaryEgress) {
 		return {
 			ok: false,
 			reason: `The ICM chat's summary model ${reference} is not local, and external summary egress is not allowed: set contextPolicy.memory.history.allowExternalSummaryEgress to true to allow it.`,

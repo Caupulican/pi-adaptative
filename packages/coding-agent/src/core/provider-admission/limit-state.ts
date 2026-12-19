@@ -2,6 +2,10 @@ import { readFileSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { type AssistantMessage, getProviderRetryDirective } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import {
+	type ProviderAdmissionRefusal,
+	ProviderAdmissionRefusedError,
+} from "../../kernel/provider-admission-refusal.ts";
 import { classifyFailure } from "../../kernel/reliability/index.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
@@ -11,21 +15,8 @@ import { describeProviderAccountKey, splitProviderAccountKey } from "./account-k
 import { retainDirectoryWatch } from "./admission-watch.ts";
 import { providerAdmissionDir } from "./ledger.ts";
 import { providerRecordPath, providerRecordPaths, readProviderAdmissionRecord } from "./record-storage.ts";
-import { type ProviderAdmissionRefusal, ProviderAdmissionRefusedError } from "./refusal.ts";
 
-/**
- * Machine-wide "this provider is limited until T" state, shared by every pi process on the agent
- * directory. The first process to receive a 429, an overload, or an exhausted subscription window
- * records the reset time; every other process consults it BEFORE sending, so a limit observed once
- * is not rediscovered by every worker and every retry ladder on the box.
- *
- * Why: a provider request that is going to be refused still counts against the account's request
- * budget, and each retry ladder retries it several times. Measured 2026-09-11 on the owner's box,
- * eight requests to one account were in flight at once with no process aware of the others.
- * A record always carries a reset the provider stated or a retry policy chose; nothing here
- * invents a cooldown. A successful response clears a rate-limit or overload record (the provider
- * is serving again); a usage-window record is refreshed by the provider's own window snapshots.
- */
+/** Machine-wide "this provider is limited until T" state, shared by every pi process on the agent directory. The first process to receive a 429, an overload, or an exhausted subscription window records the reset time; every other process consults it BEFORE sending, so a limit observed once is not rediscovered by every worker and every retry ladder on the box. Why: a provider request that is going to be refused still counts against the account's request budget, and each retry ladder retries it several times. Measured 2026-09-11 on the owner's box, eight requests to one account were in flight at once with no process aware of the others. A record always carries a reset the provider stated or a retry policy chose; nothing here invents a cooldown. A successful response clears a rate-limit or overload record (the provider is serving again); a usage-window record is refreshed by the provider's own window snapshots. */
 
 export type ProviderLimitReason = "rate_limit" | "overloaded" | "usage_window";
 
@@ -117,13 +108,7 @@ function parseUsageRecord(raw: Buffer): ProviderUsageRecord | undefined {
 
 export { splitProviderAccountKey };
 
-/**
- * Thrown instead of sending when a provider is limited for longer than the lane may wait. The
- * message is shaped for the reliability classifier: it names the rate limit and carries the
- * remaining delay as "retry after N seconds", so the owner's retry controller and a worker's retry
- * ladder both sleep until the recorded reset with no request sent. `retryAt` carries the same reset for callers that wait
- * on their own timer.
- */
+/** Thrown instead of sending when a provider is limited for longer than the lane may wait. The message is shaped for the reliability classifier: it names the rate limit and carries the remaining delay as "retry after N seconds", so the owner's retry controller and a worker's retry ladder both sleep until the recorded reset with no request sent. `retryAt` carries the same reset for callers that wait on their own timer. */
 export class ProviderLimitedError extends ProviderAdmissionRefusedError {
 	readonly failureCode = "rate_limit" as const;
 	readonly retryAfterMs: number;
@@ -172,10 +157,7 @@ export class ProviderLimitStore {
 		this.sessionId = options.sessionId;
 	}
 
-	/**
-	 * Record a limit. A later reset time replaces an earlier one; an earlier reset time never
-	 * shortens a live record, because the longer window is the one the provider will enforce.
-	 */
+	/** Record a limit. A later reset time replaces an earlier one; an earlier reset time never shortens a live record, because the longer window is the one the provider will enforce. */
 	record(
 		provider: string,
 		input: { limitedUntil: number; reason: ProviderLimitReason; detail?: string },
@@ -205,10 +187,7 @@ export class ProviderLimitStore {
 		});
 	}
 
-	/**
-	 * Calls `onChange` whenever the limit of `provider` is recorded or cleared: by any store of this process at once, and
-	 * by another process through a watch of the limits directory held while anyone listens.
-	 */
+	/** Calls `onChange` whenever the limit of `provider` is recorded or cleared: by any store of this process at once, and by another process through a watch of the limits directory held while anyone listens. */
 	subscribe(provider: string, onChange: () => void): () => void {
 		return this.subscribeRecord(this.limitsDir, providerRecordPath(this.limitsDir, provider), onChange);
 	}
@@ -241,11 +220,7 @@ export class ProviderLimitStore {
 		};
 	}
 
-	/**
-	 * The live limit for `provider`, or undefined (an expired record is removed on read). A fully used
-	 * subscription window does not hold while the account reports credits: the provider keeps serving
-	 * from them, and its own refusal records the real limit.
-	 */
+	/** The live limit for `provider`, or undefined (an expired record is removed on read). A fully used subscription window does not hold while the account reports credits: the provider keeps serving from them, and its own refusal records the real limit. */
 	read(provider: string): ProviderLimitRecord | undefined {
 		const path = providerRecordPath(this.limitsDir, provider);
 		return this.liveLimit(path, provider);
@@ -356,13 +331,7 @@ export class ProviderLimitStore {
 	}
 }
 
-/**
- * A provider limit implied by a failed response. Only a rate limit or overload qualifies, and only
- * when a reset is known: the provider stated one in the message, or the caller supplies the delay
- * its own retry policy chose (`delayMs`). A bare 429 with neither publishes nothing: inventing a
- * cooldown here once made the owner's turn sleep a minute after one overload the retry controller
- * would have retried in two seconds.
- */
+/** A provider limit implied by a failed response. Only a rate limit or overload qualifies, and only when a reset is known: the provider stated one in the message, or the caller supplies the delay its own retry policy chose (`delayMs`). A bare 429 with neither publishes nothing: inventing a cooldown here once made the owner's turn sleep a minute after one overload the retry controller would have retried in two seconds. */
 function extractHeaderDelayMs(headers: unknown, nowMs: number): number | undefined {
 	if (!headers || typeof headers !== "object") return undefined;
 	const readHeader = (target: string): string | undefined => {
@@ -470,11 +439,7 @@ interface UsageWindowLike {
 	resetAfterSeconds?: unknown;
 }
 
-/**
- * The latest reset time among fully used subscription windows in a provider's snapshots
- * (the Codex `x-codex-*-used-percent` / `-reset-at` family: `resetsAt` is epoch seconds), or
- * undefined when no window is exhausted or no window states when it resets.
- */
+/** The latest reset time among fully used subscription windows in a provider's snapshots (the Codex `x-codex-*-used-percent` / `-reset-at` family: `resetsAt` is epoch seconds), or undefined when no window is exhausted or no window states when it resets. */
 export function usageWindowLimit(
 	rateLimits: readonly unknown[],
 	nowMs: number,
@@ -506,11 +471,7 @@ export function usageWindowLimit(
 	return latest;
 }
 
-/**
- * Fold one settled assistant message into the shared state: a rate limit or overload records a
- * limit, a success clears those two, and Codex subscription window snapshots are persisted and
- * turn into a usage-window limit when a window is fully used.
- */
+/** Fold one settled assistant message into the shared state: a rate limit or overload records a limit, a success clears those two, and Codex subscription window snapshots are persisted and turn into a usage-window limit when a window is fully used. */
 export function observeProviderResult(
 	store: ProviderLimitStore,
 	message: AssistantMessage,

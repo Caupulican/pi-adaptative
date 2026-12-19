@@ -4,9 +4,9 @@
  * System One instead of judging without one. `runEvalCliEntry` runs a CLI's `main` only when its module is the entry.
  */
 import { pathToFileURL } from "node:url";
-import { AuthStorage } from "../../src/core/auth-storage.ts";
-import { ModelRegistry } from "../../src/core/model-registry.ts";
-import { SettingsManager } from "../../src/core/settings-manager.ts";
+import { AuthStorage } from "../../src/core/storage/auth-storage.ts";
+import { ModelRegistry } from "../../src/core/models/model-registry.ts";
+import { SettingsManager } from "../../src/core/settings/settings-manager.ts";
 import { systemOneAccessFromSession } from "../../src/core/system-one/access.ts";
 import type { SystemOneJevAdapter } from "../../src/core/system-one/adapter.ts";
 import { createSystemOneAdapter } from "../../src/core/system-one/session-source.ts";

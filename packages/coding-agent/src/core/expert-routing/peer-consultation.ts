@@ -5,6 +5,13 @@ import { indexSessionLifecycle } from "../../kernel/session/lifecycle-ledger.ts"
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { visitSessionAncestry } from "../../kernel/session/session-tree.ts";
+import {
+	entryTurnOrigin,
+	isAddressedInput,
+	isThirdPartyOrigin,
+	latestBranchOrigin,
+	ownerMessagesNewestFirst,
+} from "../../kernel/turn-origin.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import {
@@ -21,13 +28,6 @@ import { boundOwnerRequest, fenceOwnerPaste } from "../security/owner-paste-boun
 import { cleanRedactBound } from "../security/secret-text.ts";
 import { TASK_DIRECTORY_STATE_CUSTOM_TYPE } from "../tasks/session-task-directory-store.ts";
 import { getLatestTaskStepsStateSnapshot, TASK_STEPS_STATE_CUSTOM_TYPE } from "../tasks/session-task-state.ts";
-import {
-	entryTurnOrigin,
-	isAddressedInput,
-	isThirdPartyOrigin,
-	latestBranchOrigin,
-	ownerMessagesNewestFirst,
-} from "../turn-origin.ts";
 import { boundedText } from "../util/bounded-line.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import type { PeerConsultation, PeerReviewRequest } from "./peer-review-contract.ts";

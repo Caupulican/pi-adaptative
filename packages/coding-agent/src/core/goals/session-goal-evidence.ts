@@ -2,13 +2,17 @@ import type { ToolCall } from "@caupulican/pi-ai";
 import type { SessionManager } from "../../kernel/node.ts";
 import { awaitPreflight } from "../../kernel/preflight.ts";
 import { shellWord } from "../../kernel/tool-contracts/shell-command-parser.ts";
+import { ownerMessagesNewestFirst } from "../../kernel/turn-origin.ts";
 import { isPassingTestVerification, retainedVerificationDetails } from "../../kernel/verification-obligations.ts";
-import type { BackgroundToolTaskRecord } from "../background-tool-task-controller.ts";
-import { findBackgroundToolTask } from "../background-tool-task-views.ts";
 import { textContentPrefix } from "../context/message-text.ts";
+import type { BackgroundToolTaskRecord } from "../execution/background-tool-task-controller.ts";
+import { findBackgroundToolTask } from "../execution/background-tool-task-views.ts";
+import type {
+	GoalEvidenceResolverDeps,
+	GoalToolEvidenceResolution,
+	GoalUserEvidenceResolution,
+} from "../execution/runtime-ports.ts";
 import { redactKnownSecrets, redactTokenShapes } from "../security/secret-text.ts";
-import type { GoalToolDependencies, GoalToolEvidenceResolution, GoalUserEvidenceResolution } from "../tools/goal.ts";
-import { ownerMessagesNewestFirst } from "../turn-origin.ts";
 
 import { resolveNativeGoalFileEvidence } from "./file-evidence.ts";
 import { requirementKey } from "./goal-acceptance.ts";
@@ -286,7 +290,7 @@ export async function resolveEvidenceVerified(
 	kind: GoalEvidenceKind,
 	uri: string | undefined,
 	summary: string,
-	deps: GoalToolDependencies,
+	deps: GoalEvidenceResolverDeps,
 	signal?: AbortSignal,
 ): Promise<{ verified: boolean | undefined; uri?: string; reason?: string; outcome?: GoalEvidenceOutcome }> {
 	if (kind === "file" && uri) {

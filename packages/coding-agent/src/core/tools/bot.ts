@@ -3,6 +3,7 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import { BOT_TOOL_NAME, type BotToolPort, botCreationRequestFrom } from "../bots/bot-creation.ts";
 import { BotUnreachableError } from "../bots/bot-unreachable.ts";
 import { leadRequestFrom, refuseLeadFieldsOutsideLead } from "../delegation/leader-delegation.ts";
+import { registerToolSurfaceAdapters } from "../execution/runtime-ports.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { operationJsonResult } from "../util/operation-result.ts";
 
@@ -207,3 +208,5 @@ export function createBotToolDefinition(port: BotToolPort): ToolDefinition<typeo
 		},
 	};
 }
+
+registerToolSurfaceAdapters({ createBotToolDefinition });

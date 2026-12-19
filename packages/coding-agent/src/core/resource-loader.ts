@@ -2,9 +2,8 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import chalk from "chalk";
 import { admitNamedResource, type ResourceDiagnostic } from "../kernel/diagnostics.ts";
+import { loadThemeFromPath, type Theme } from "../kernel/presentation-contracts.ts";
 import { pathContains } from "../kernel/utils/paths.ts";
-import { loadThemeFromPath } from "../presentation/theme/theme.ts";
-import type { Theme } from "../presentation/theme-model.ts";
 import {
 	CONFIG_DIR_NAME,
 	getBundledExtensionsDir,
@@ -14,6 +13,7 @@ import {
 
 export type { ResourceCollision, ResourceDiagnostic } from "../kernel/diagnostics.ts";
 
+import { isWorkerSession } from "../kernel/boundary-ports.ts";
 import { createEventBus, type EventBus } from "../kernel/event-bus.ts";
 import {
 	createSyntheticSourceInfo,
@@ -22,6 +22,19 @@ import {
 	syntheticSourceName,
 } from "../kernel/source-info.ts";
 import { canonicalizePath, getCwdRelativePath, isLocalPath, resolvePath } from "../utils/paths.ts";
+import {
+	discoverBundledSkillPaths,
+	replaceBundledSkillPaths,
+	resolveSkillEntryPath,
+} from "./context/skill-discovery.ts";
+import {
+	type LoadSkillsResult,
+	loadSkills,
+	type ReportBlockedSkillAlias,
+	type Skill,
+	SkillFrontmatterCache,
+} from "./context/skills.ts";
+import { readWorkerExtensionToolGrants } from "./execution/worker-extension-grants.ts";
 import {
 	hasProfileExtensionImportAuthority,
 	isDefaultOnBundledExtension,
@@ -40,9 +53,7 @@ import type { Extension, ExtensionFactory, ExtensionRuntime, LoadExtensionsResul
 import { DefaultPackageManager } from "./package-manager.ts";
 import type { PromptTemplate } from "./prompt-templates.ts";
 import { loadPromptTemplates } from "./prompt-templates.ts";
-import { collectResourceFilesRecursively, readResourceDirectory } from "./resource-traversal.ts";
 import { scanContextFileThreats, stripInvisibleUnicode } from "./security/context-threat-scanner.ts";
-import { isWorkerSession } from "./session-role.ts";
 import { collectResourceProfileBlocks, stripResourceProfileBlocks } from "./settings/resource-profile-blocks.ts";
 import { resourceProfileAllowsPath } from "./settings/settings-rules.ts";
 import type {
@@ -52,16 +63,8 @@ import type {
 	ResourceProfileSettings,
 	Settings,
 } from "./settings/settings-schema.ts";
-import { discoverBundledSkillPaths, replaceBundledSkillPaths, resolveSkillEntryPath } from "./skill-discovery.ts";
-import {
-	type LoadSkillsResult,
-	loadSkills,
-	type ReportBlockedSkillAlias,
-	type Skill,
-	SkillFrontmatterCache,
-} from "./skills.ts";
 import { configFile, resourceDir } from "./storage/agent-paths.ts";
-import { readWorkerExtensionToolGrants } from "./worker-extension-grants.ts";
+import { collectResourceFilesRecursively, readResourceDirectory } from "./util/resource-traversal.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface ResourceLoaderSettingsSource {
@@ -566,9 +569,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		return { themes: this.themes, diagnostics: this.themeDiagnostics };
 	}
 
-	/**
-	 * Themes permitted by the CURRENTLY active resource profile.
-	 */
+	/** Themes permitted by the CURRENTLY active resource profile. */
 	getActiveThemes(): Theme[] {
 		return this.filterByProfile(this.themes, "themes", (t) => t.sourcePath || undefined);
 	}
@@ -792,10 +793,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		return index < 0 ? undefined : this.extensionsResult.extensions.splice(index, 1)[0];
 	}
 
-	/**
-	 * Load a single extension with fresh import, reusing the shared runtime.
-	 * Returns the loaded extension or null with error details.
-	 */
+	/** Load one extension with a fresh import on the shared runtime; returns null plus error on failure. */
 	async loadSingleExtension(extensionPath: string): Promise<{ extension: Extension | null; error: string | null }> {
 		const result = await this.loadAdmittedExtension(
 			extensionPath,

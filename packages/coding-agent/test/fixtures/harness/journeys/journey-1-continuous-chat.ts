@@ -2,12 +2,12 @@ import "../builtin-install.ts";
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { OAuthRefreshRejectedError, registerOAuthProvider, unregisterOAuthProvider } from "@caupulican/pi-ai/oauth";
 import { expect } from "vitest";
-import { AuthStorage } from "../../../../src/core/auth-storage.ts";
 import type { ContinuousChatCacheTextContent } from "../../../../src/core/memory/continuous-chat-cache.ts";
 import { CONTINUOUS_CHAT_MESSAGE_INDEX_ENTRY_BYTES } from "../../../../src/core/memory/continuous-chat-index.ts";
 import { CONTINUOUS_CHAT_SYSTEM_PROMPT } from "../../../../src/core/memory/continuous-chat-prompt.ts";
 import { type KnowledgeRecord, knowledgeId } from "../../../../src/core/memory/knowledge-record.ts";
 import { KnowledgeStore } from "../../../../src/core/memory/knowledge-store.ts";
+import { AuthStorage } from "../../../../src/core/storage/auth-storage.ts";
 import { calls, createBarrier, fail, type ScriptedRequest, type ScriptStep, text } from "../scripted-provider.ts";
 import { type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";
 

@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
+import { isWorkerSession } from "../../kernel/boundary-ports.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { isWorkerSession } from "../session-role.ts";
 import { stateFile } from "../storage/agent-paths.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 

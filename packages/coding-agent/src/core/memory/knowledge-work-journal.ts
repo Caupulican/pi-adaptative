@@ -11,9 +11,9 @@
  */
 
 import { strictCanonicalDigest } from "../../kernel/canonical.ts";
+import type { DecisionOptions, SemanticDecisionEngine } from "../../kernel/decision/engine.ts";
+import type { DecisionEvaluation } from "../../kernel/decision/evaluation.ts";
 import type { DecisionProgram } from "../../kernel/decision/program.ts";
-import type { DecisionOptions, SemanticDecisionEngine } from "../decision/engine.ts";
-import type { DecisionEvaluation } from "../decision/evaluation.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
 import { type SqliteDatabase, withSqliteTransaction } from "../storage/sqlite-database.ts";
 import { isSha256Hex } from "../util/value-guards.ts";

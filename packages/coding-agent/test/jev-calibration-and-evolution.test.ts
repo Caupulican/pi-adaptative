@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { CONFIG_DIR_NAME } from "../src/config.ts";
 import { CacheCustody } from "../src/core/context/cache-custody.ts";
-import type { SemanticDecisionEngine } from "../src/core/decision/engine.ts";
+import { computeSkillDigest } from "../src/core/context/skill-repair.ts";
 import { EvolutionGate } from "../src/core/learning/evolution-gate.ts";
 import { appendLearningAuditSnapshot } from "../src/core/learning/learning-audit.ts";
 import {
@@ -20,7 +20,6 @@ import {
 	VerificationCalibrationStore,
 } from "../src/core/operator-projection/verification-calibration-store.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
-import { computeSkillDigest } from "../src/core/skill-repair.ts";
 import { openSqliteDatabase } from "../src/core/storage/sqlite-database.ts";
 import {
 	duplicateQuestionId,
@@ -50,6 +49,7 @@ import {
 	type SemanticVerificationSnapshot,
 } from "../src/core/system-one/verification-obligations.ts";
 import { VERIFICATION_OPERATION_FEATURES } from "../src/core/system-one/verification-operation-policy.ts";
+import type { SemanticDecisionEngine } from "../src/kernel/decision/engine.ts";
 import { isDecisivelyFalse, isDecisivelyTrue, readNoul, settledAnswer } from "../src/kernel/decision/noul.ts";
 
 import { SessionManager } from "../src/kernel/node.ts";

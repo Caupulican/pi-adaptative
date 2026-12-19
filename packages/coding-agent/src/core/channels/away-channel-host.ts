@@ -31,22 +31,24 @@
  */
 
 import { existsSync, mkdirSync } from "node:fs";
+import type { Api, Model } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { isProcessAlive } from "../../kernel/process-liveness.ts";
 import { readSessionHeaderResult } from "../../kernel/session/session-header.ts";
 import { SessionManager } from "../../kernel/session/session-manager.ts";
+import type { SessionNativeActivityPort, SessionSelfCompactionHandoffPort } from "../../kernel/session-contracts.ts";
+import type { AgentMessage } from "../../kernel/types.ts";
 import { safeErrorMessage } from "../../kernel/types.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { pathContains } from "../../kernel/utils/paths.ts";
-import type { AgentSession } from "../agent-session.ts";
-import type { MeteredMoveGate } from "../agent-session-model-access.ts";
-import type { AuthStorage } from "../auth-storage.ts";
-import { loadAwayResources } from "../away-resources.ts";
 import { boundSessionTurnSpend, turnSpendExcess, unpricedModelRefusal } from "../cost/session-turn-spend-bound.ts";
+import { createAgentSessionViaPort, loadAwayResourcesViaPort } from "../execution/runtime-ports.ts";
+import type { SendUserMessageOptions } from "../extensions/types.ts";
 import type { MachineFacts } from "../fleet/capacity/machine-room.ts";
 import type { ChannelProvider } from "../gateways/channel-provider.ts";
+import type { PersistedGoalStateHost } from "../goals/goal-lifecycle.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import type { ModelRegistry } from "../model-registry.ts";
+import type { ModelRegistry } from "../models/model-registry.ts";
 import { isMeteredSpend } from "../orchestration/risk-budget.ts";
 import {
 	ownerOrchestrationHome,
@@ -55,13 +57,18 @@ import {
 	SessionHeldError,
 	sessionLeaseHolderRef,
 } from "../orchestration/session-bundle-lifecycle.ts";
+import type {
+	AgentSessionEventListener,
+	MeteredMoveGate,
+	OrdinaryWorkAbortIntent,
+} from "../orchestration/session-contracts.ts";
 import { isEmergencyStopEngaged, subscribeEmergencyStop } from "../provider-admission/emergency-stop.ts";
 import { awaySpendGate, reserveAwayChannelTurns } from "../routines/away-metered-runs.ts";
 import { type RoutineAwayChargesRead, routineAwaySpendRoom } from "../routines/routine-away-spend.ts";
 import type { RoutineOccurrence } from "../routines/routine-contract.ts";
-import { type CreateAgentSessionOptions, createAgentSession } from "../sdk.ts";
-import { SettingsManager } from "../settings-manager.ts";
+import { SettingsManager } from "../settings/settings-manager.ts";
 import { channelsDir } from "../storage/agent-paths.ts";
+import type { AuthStorage } from "../storage/auth-storage.ts";
 import type { TimerSource } from "../util/timer-port.ts";
 import {
 	type AwayChannel,
@@ -76,7 +83,9 @@ import { settleLostOwnerSessionLateBatches } from "./channel-outbox-helpers.ts";
 import { isOwnerChannelName, type ResolvedChannelPolicy } from "./channel-policy.ts";
 import { controlRecoveryDir, controlRecoverySignature } from "./control-recovery-store.ts";
 import { JournalDirWatch } from "./journal-dir-watch.ts";
+import type { OwnerChannelControl, OwnerChannelDelivery, OwnerQuotaAllowance } from "./owner-channel-types.ts";
 import type { Worded } from "./owner-notice-text.ts";
+import type { OwnerTaskPort } from "./owner-task.ts";
 import { SessionChannels } from "./session-channels.ts";
 
 /** The tools a channel turn away may call: it reads the working directory and answers. */
@@ -92,11 +101,38 @@ function ownerWanted({ name, policy }: AwayChannel): boolean {
 	return policy.ownerSenders.length > 0 && isOwnerChannelName(name);
 }
 
+/** Structural slice of `AgentSession` used by the daemon's away channel host. */
+type AwayChannelSessionPort = PersistedGoalStateHost & {
+	readonly model: Model<Api> | undefined;
+	readonly modelRegistry: ModelRegistry;
+	readonly selfCompactionHandoff: SessionSelfCompactionHandoffPort;
+	readonly nativeActivity: SessionNativeActivityPort & {
+		readonly foreground: SessionNativeActivityPort["foreground"] & {
+			readonly turnOrigin: { opening(): readonly AgentMessage[] };
+		};
+	};
+	readonly ownerChannel: OwnerChannelDelivery & {
+		quotaAllowance(maxUsedPercent: number): OwnerQuotaAllowance;
+		control(): OwnerChannelControl;
+	};
+	readonly backgroundLanes: OwnerTaskPort;
+	getRecordedCompactionUsd(): number;
+	holdMeteredMoves(gate: MeteredMoveGate): () => void;
+	subscribe(listener: AgentSessionEventListener): () => void;
+	subscribeForegroundActivity(listener: () => void): () => void;
+	getForegroundActivity(): { sessionId: string; epoch?: number; busy: boolean };
+	sendUserMessage(text: string, options: SendUserMessageOptions): Promise<void>;
+	setSessionName(name: string): void;
+	abort(reason: string, options?: { ordinaryWork?: OrdinaryWorkAbortIntent }): Promise<void>;
+	disposeAndWait(): Promise<void>;
+	queueMutation<T>(fn: () => T): Promise<T>;
+};
+
 /**
  * The model refusal of a session whose spend is bounded; undefined when it can run. A metered model that declares no
  * price cannot be held to the dollar bound; a subscription model is held by its usage windows, so none refuses it.
  */
-function modelRefusal(session: AgentSession): string | undefined {
+function modelRefusal(session: AwayChannelSessionPort): string | undefined {
 	const model = session.model;
 	if (!model) return "no model is configured";
 	return isMeteredSpend(model, session.modelRegistry) ? unpricedModelRefusal(model) : undefined;
@@ -135,7 +171,7 @@ const phoneSessionSource = (name: string): string => `Channel ${name} phone sess
 interface AwayChannelHost {
 	readonly name: string;
 	readonly cwd: string;
-	readonly session: AgentSession;
+	readonly session: AwayChannelSessionPort;
 	readonly channels: SessionChannels;
 	/** Whether the channel's transport is registered with the session. */
 	registered: boolean;
@@ -156,7 +192,7 @@ interface AwayChannelHost {
 
 /** The owner's persistent phone session, held as `channel-host`: the only open holder of that session. */
 interface AwayOwnerSession {
-	readonly session: AgentSession;
+	readonly session: AwayChannelSessionPort;
 	readonly sessionManager: SessionManager;
 	/** Stops the wait that records a new session in the journal once its file exists. */
 	readonly unrecorded: () => void;
@@ -485,7 +521,7 @@ export class AwayChannelHosts {
 	 * so the warnings it held from before anyone listened (its open's), which go to its first subscriber, are reported
 	 * here once instead of reaching a listener that reads no warnings.
 	 */
-	private subscribeSessionWarnings(session: AgentSession, source: string): () => void {
+	private subscribeSessionWarnings(session: AwayChannelSessionPort, source: string): () => void {
 		const report = this.sessionWarningReport(source);
 		return session.subscribe((event) => {
 			if (event.type === "warning") report(event.message);
@@ -498,17 +534,17 @@ export class AwayChannelHosts {
 		role: "phone" | "vehicle",
 		sessionManager: SessionManager,
 		warningSource: string,
-	): Promise<CreateAgentSessionOptions> {
+	): Promise<Record<string, unknown>> {
 		return {
 			cwd,
 			agentDir: this.input.agentDir,
 			...(this.input.authStorage ? { authStorage: this.input.authStorage } : {}),
 			...(this.input.modelRegistry ? { modelRegistry: this.input.modelRegistry } : {}),
-			...(await loadAwayResources(cwd, this.input.agentDir, role)),
+			...(await loadAwayResourcesViaPort<SettingsManager>(cwd, this.input.agentDir, role)),
 			sessionManager,
 			timers: this.input.timers,
 			machineFacts: this.input.machineFacts,
-			onClosingWarnings: (warnings) => {
+			onClosingWarnings: (warnings: string[]) => {
 				for (const warning of warnings) this.sessionWarningReport(warningSource)(warning);
 			},
 		};
@@ -536,12 +572,12 @@ export class AwayChannelHosts {
 			});
 			this.report(`open:${name}`, message.replace("{reason}", reason));
 		};
-		let session: AgentSession | undefined;
+		let session: AwayChannelSessionPort | undefined;
 		let owner: AwayOwnerSession | undefined;
 		const sessionManager = SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd);
 		try {
 			session = (
-				await createAgentSession({
+				await createAgentSessionViaPort<Record<string, unknown>, { session: AwayChannelSessionPort }>({
 					...(await this.sessionOptions(cwd, "vehicle", sessionManager, awaySessionSource(name))),
 					standing: { kind: "vehicle" },
 					disableSystemOne: true,
@@ -628,11 +664,13 @@ export class AwayChannelHosts {
 		}
 		const fresh = !sessionManager;
 		sessionManager ??= SessionManager.create(cwd, ownerSessionStorageRoots(agentDir));
-		const { session } = await createAgentSession({
-			...(await this.sessionOptions(cwd, "phone", sessionManager, phoneSessionSource(name))),
-			bundleLeaseRole: "channel-host",
-			hostedChannels: "daemon",
-		});
+		const { session } = await createAgentSessionViaPort<Record<string, unknown>, { session: AwayChannelSessionPort }>(
+			{
+				...(await this.sessionOptions(cwd, "phone", sessionManager, phoneSessionSource(name))),
+				bundleLeaseRole: "channel-host",
+				hostedChannels: "daemon",
+			},
+		);
 		const manager = sessionManager;
 		let unrecorded = (): void => {};
 		try {
@@ -680,7 +718,7 @@ export class AwayChannelHosts {
 
 	private startHost(
 		channel: AwayChannel,
-		session: AgentSession,
+		session: AwayChannelSessionPort,
 		sessionManager: SessionManager,
 		owner: AwayOwnerSession | undefined,
 	): AwayChannelHost {

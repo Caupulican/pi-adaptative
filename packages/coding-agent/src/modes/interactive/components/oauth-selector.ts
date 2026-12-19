@@ -1,6 +1,6 @@
 import { getKeybindings, Spacer, TruncatedText } from "@caupulican/pi-tui";
-import type { AuthStatus, AuthStorage } from "../../../core/auth-storage.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
+import type { AuthStatus, AuthStorage } from "../../../core/storage/auth-storage.ts";
 import { authStatusDetail } from "../../../presentation/oauth-status.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { DynamicBorder } from "./dynamic-border.ts";

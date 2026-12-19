@@ -1,9 +1,9 @@
 import type { Api, Model, Usage } from "@caupulican/pi-ai";
 import { Value } from "typebox/value";
 import type { ThinkingLevel } from "../../kernel/index.ts";
+import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
 import { awaitWithSignal } from "../../kernel/preflight.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
-import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session-contracts.ts";
 import {
 	finalizePeerReviewLoop,
 	PEER_PLAN_GUIDANCE,

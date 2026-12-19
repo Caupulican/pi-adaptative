@@ -18,7 +18,7 @@ export interface GroupPeerSend {
 	readonly delegationObjectiveId?: string;
 }
 
-export const BOT_MESSAGE_TOOL_NAME = "bot_message";
+export { BOT_MESSAGE_TOOL_NAME } from "../../kernel/tool-contracts/tool-names.ts";
 
 /** A question a leader put to the orchestrator in the middle of its goal: the id it was filed under. */
 export interface BotAskRootResult {

@@ -17,8 +17,8 @@ import {
 	type LegacyDaemonRetirement,
 	retireLegacyBotDaemons,
 } from "../bots/bot-daemon-legacy.ts";
-import { daemonBaselineEnvironment, daemonGhCredentialPayload } from "../daemon-environment.ts";
 import { englishText, type InterfaceText, interfaceText } from "../language/interface-text.ts";
+import { daemonBaselineEnvironment, daemonGhCredentialPayload } from "../orchestration/daemon-environment.ts";
 import { getStableSelfLaunchTarget } from "../process-matrix/self-launch-target.ts";
 import { configFile } from "../storage/agent-paths.ts";
 import type { TimerPort } from "../util/timer-port.ts";

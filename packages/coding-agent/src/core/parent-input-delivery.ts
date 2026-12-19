@@ -1,17 +1,18 @@
 /** Accepts durable parent inputs and runs their selected batch under one foreground submission. */
 import type { Agent, AgentMessage, CustomMessage } from "../kernel/index.ts";
 import { ROUTINE_SESSION_PROMPT_TYPE } from "../kernel/session/parent-input-custom-types.ts";
-import {
-	type ParentInputAppendReceipt,
-	type ParentInputMode,
-	type PersistedParentInput,
-	parentInputMessage,
-} from "../kernel/session/parent-input-ledger.ts";
+import { type PersistedParentInput, parentInputMessage } from "../kernel/session/parent-input-ledger.ts";
 import { obsoleteTurnReason } from "../kernel/session/parent-input-skip.ts";
 import { expectedSessionAppendDurability } from "../kernel/session/session-append-receipt.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { ForegroundRecoveryController, ForegroundSubmissionLease } from "./foreground-recovery-controller.ts";
 import type { GoalSessionController } from "./goals/goal-session-controller.ts";
+import type {
+	ParentInputDelivery,
+	ParentInputDeliveryMode,
+	ParentInputDeliveryOptions,
+	ParentInputReceipt,
+} from "./orchestration/session-contracts.ts";
 import { type WorkerReceiptOrigin, workerReceiptOriginFromValue } from "./orchestration/worker-receipt-origin.ts";
 import { ParentInputSteerController, type ParentInputSteerDeps } from "./parent-input-steer.ts";
 import { batchCarriesProactiveAngle } from "./proactivity/active-work-proactivity.ts";
@@ -19,27 +20,14 @@ import { boundedRedactedDiagnosticText } from "./security/secret-text.ts";
 import { isSessionAppendAnchorCurrent, persistedSessionFile } from "./storage/session-snapshot.ts";
 import { isFileLockContentionError } from "./util/atomic-file.ts";
 import { DeliveryRetry } from "./util/retry-backoff.ts";
-import type { RuntimeWorkLease } from "./util/runtime-generation-admission.ts";
 import type { TimerPort } from "./util/timer-port.ts";
 
-/**
- * How an input reaches the session. `turn` starts a turn of its own and `next-owner-turn` rides with the owner's next turn
- * (both durable ledger inputs). `steer` is read by a running turn at its next model step, and starts a turn like `turn` when
- * none is running.
- */
-export type ParentInputDeliveryMode = ParentInputMode | "steer";
-
-export interface ParentInputDelivery {
-	readonly deliveryId: string;
-	readonly payloadDigest: string;
-	readonly message: Pick<CustomMessage<unknown>, "customType" | "content" | "display" | "details">;
-	readonly origin: WorkerReceiptOrigin;
-	readonly goalId?: string;
-	readonly mode?: ParentInputDeliveryMode;
-}
+export type { ParentInputDelivery, ParentInputDeliveryMode, ParentInputDeliveryOptions, ParentInputReceipt };
 
 /** An input as the durable ledger holds it: one of its own modes. */
-type LedgerParentInput = Omit<ParentInputDelivery, "mode"> & { readonly mode?: ParentInputMode };
+type LedgerParentInput = Omit<ParentInputDelivery, "mode"> & {
+	readonly mode?: import("../kernel/session/parent-input-ledger.ts").ParentInputMode;
+};
 
 /** Throws unless `origin` is the manager's own session and an anchor of its current durable branch. */
 function assertOriginCurrent(manager: SessionManager, origin: WorkerReceiptOrigin): void {
@@ -49,20 +37,6 @@ function assertOriginCurrent(manager: SessionManager, origin: WorkerReceiptOrigi
 		!manager.isEntryOnDurableBranch(origin.leafId)
 	)
 		throw new Error("Parent input session or branch changed before acceptance.");
-}
-
-/** Live acceptance authority is never serialized with the durable input. */
-export interface ParentInputDeliveryOptions {
-	readonly runtimeLease?: RuntimeWorkLease;
-	readonly beforeOwnership?: () => void;
-	/** Called under the canonical transcript lock for a new append, after replay lookup. */
-	readonly withAppend?: (append: () => ParentInputAppendReceipt) => ParentInputAppendReceipt;
-	readonly signal?: AbortSignal;
-}
-
-export interface ParentInputReceipt {
-	readonly entryId: string;
-	readonly sessionId: string;
 }
 
 export interface ParentInputDeliveryDeps {

@@ -25,29 +25,10 @@ import { createWriteToolDefinition, type WriteToolOptions } from "./write.ts";
 // ToolDefinition callbacks are contravariant in their schema-derived parameter type. A registry
 // intentionally stores heterogeneous schemas, so this boundary must erase those two type axes.
 export type ToolDef = ToolDefinition<any, any>;
-export const BUILTIN_TOOL_NAMES = [
-	"search",
-	"execute",
-	"read",
-	"bash",
-	"python",
-	"edit",
-	"write",
-	"grep",
-	"find",
-	"ls",
-	"repo_read",
-	"skill_audit",
-	"skillify",
-	"extensionify",
-	"artifact_retrieve",
-	"decision_ledger_read",
-	"tool_search",
-	"webfetch",
-	"web_search",
-] as const;
-export type ToolName = (typeof BUILTIN_TOOL_NAMES)[number];
-export const allToolNames: ReadonlySet<ToolName> = new Set(BUILTIN_TOOL_NAMES);
+
+import { allToolNames, BUILTIN_TOOL_NAMES, type ToolName } from "../../kernel/tool-contracts/tool-helper-contracts.ts";
+
+export { allToolNames, BUILTIN_TOOL_NAMES, type ToolName };
 
 export interface ToolDefinitionOptions {
 	codemode?: CodeModeExecuteToolOptions;

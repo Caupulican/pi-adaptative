@@ -1,7 +1,8 @@
 /** The daemon and global settings observed for one operator request. Reading several routines shares one lease probe. */
-import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
+
 import { routineDaemonState } from "../delegation/bot-team-routine-helpers.ts";
 import type { PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
+import type { BackgroundLaneControllerDeps } from "../orchestration/background-lane-deps.ts";
 import type { RoutineAwayHostFacts } from "./routine-away-readiness.ts";
 
 export function readRoutineAwayHost(

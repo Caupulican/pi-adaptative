@@ -1,5 +1,5 @@
 import "../builtin-install.ts";
-import { DEFAULT_ACTIVE_TOOL_NAMES } from "../../../../src/core/default-tool-surface.ts";
+import { DEFAULT_ACTIVE_TOOL_NAMES } from "../../../../src/core/execution/default-tool-surface.ts";
 import { ORIGINAL_TIMEOUTS, TIMEOUTS_PATH } from "./journey-5-plan-verify-rejected.ts";
 import { runJourney6LaneEndPhase, runJourney6PlanMergePhase } from "./journey-6-plan-merge.ts";
 import { LIMITS_PATH, ORIGINAL_LIMITS, runJourney } from "./shared.ts";

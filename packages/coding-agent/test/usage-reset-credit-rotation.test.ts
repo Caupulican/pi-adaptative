@@ -2,7 +2,7 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import { type Api, type AssistantMessage, createEmptyUsage, type Model } from "@caupulican/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { interfaceText } from "../src/core/language/interface-text.ts";
-import { UsageResetResume, type UsageResetResumeDeps } from "../src/core/usage-reset-resume.ts";
+import { UsageResetResume, type UsageResetResumeDeps } from "../src/core/provider-admission/usage-reset-resume.ts";
 import type { ClassifiedError } from "../src/kernel/reliability/index.ts";
 
 const model: Model<Api> = {

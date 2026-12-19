@@ -1,9 +1,9 @@
 /** Provider-neutral coordinator that builds one node of the permanent chat's summary tree. */
 
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { providerAdmissionRefusalOf } from "../../kernel/provider-admission-refusal.ts";
 import { safeErrorMessage } from "../../kernel/types.ts";
 import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
-import { providerAdmissionRefusalOf } from "../provider-admission/refusal.ts";
 import type { ContinuousChatViewCache } from "./continuous-chat-cache.ts";
 import type { ContinuousChatRecord } from "./continuous-chat-contracts.ts";
 import {

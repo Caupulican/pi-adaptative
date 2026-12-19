@@ -122,7 +122,7 @@ import {
 import { ContinuousChatSpendMeter } from "../src/core/memory/continuous-chat-spend.ts";
 import type { LinkClientEvents } from "../src/core/remote/link-client.ts";
 import { enrollJoin, inviteHubMachine, renameIdentity } from "../src/core/remote/registry.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
 import { ownerChannelTurnOrigin } from "../src/core/turn-origin.ts";
 import { SYSTEM_TIMER_SOURCE, type TimerPort } from "../src/core/util/timer-port.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";

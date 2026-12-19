@@ -8,18 +8,17 @@ import {
 	RequestSpendRefusal,
 	type SpendBilling,
 } from "../../kernel/cost-contracts.ts";
+import type { DecisionOptions, SemanticDecisionEngine } from "../../kernel/decision/engine.ts";
+import { DecisionEngineProtocolError } from "../../kernel/decision/protocol-error.ts";
+import type { MaintenanceUsageRoute } from "../../kernel/decision/receipt-contract.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
-import type { SessionSemanticUsageDelivery } from "../cost/semantic-usage-delivery.ts";
-import type { DecisionOptions, SemanticDecisionEngine } from "../decision/engine.ts";
 import {
+	getL2aPolicyRuntimePort,
 	type LlmCompletionRunner,
-	STRUCTURED_JUDGMENT_SUBMISSION_SCHEMA,
 	type StructuredJudgmentRequest,
-	StructuredLlmDecisionEngine,
-} from "../decision/engines/structured-llm-engine.ts";
-import { DecisionEngineProtocolError } from "../decision/protocol-error.ts";
-import type { MaintenanceUsageRoute } from "../review/system-one-review-port.ts";
-import type { AutoLearnSettings } from "../settings/settings-schema.ts";
+} from "../../kernel/l2a-policy-ports.ts";
+import type { AutoLearnSettings } from "../../kernel/settings-contracts.ts";
+import type { SessionSemanticUsageDeliveryContract as SessionSemanticUsageDelivery } from "../../kernel/usage-delivery-contracts.ts";
 import { runBoundedSubmissionCompletion } from "./bounded-submission-completion.ts";
 import { KNOWLEDGE_COLLECTION_OPERATION_PREFIX, knowledgeSpending } from "./knowledge-collector.ts";
 
@@ -96,7 +95,7 @@ class KnowledgeJudgmentRunner implements LlmCompletionRunner {
 					name: KNOWLEDGE_JUDGMENT_TOOL_NAME,
 					label: "Submit judgment",
 					description: "Submit one answer for every decision of the program. This ends the judgment.",
-					parameters: STRUCTURED_JUDGMENT_SUBMISSION_SCHEMA,
+					parameters: getL2aPolicyRuntimePort().structuredJudgmentSubmissionSchema,
 					onlyCallReason: "Submit the judgment as the only tool call in its message.",
 					repeatError: () => new DecisionEngineProtocolError("The judgment was already submitted."),
 					accept: (params) => ({ submission: params, text: "Judgment received." }),
@@ -132,7 +131,7 @@ export function sessionJudgment(
 		host,
 		route,
 		usageOwner,
-		engine: new StructuredLlmDecisionEngine(`${model.provider}/${model.id}`, runner),
+		engine: getL2aPolicyRuntimePort().createStructuredLlmDecisionEngine(`${model.provider}/${model.id}`, runner),
 	};
 }
 

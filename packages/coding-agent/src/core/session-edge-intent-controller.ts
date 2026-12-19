@@ -1,7 +1,4 @@
-/**
- * Owner request classification, optional-tool intent checkpointing, rule-authority and
- * local-commit delivery bindings, model-pool policy updates, and session edge grants.
- */
+/** Owner request classification, optional-tool intent checkpointing, rule-authority and local-commit delivery bindings, model-pool policy updates, and session edge grants. */
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Api, Model } from "@caupulican/pi-ai";
@@ -9,6 +6,38 @@ import type { ToolCallStartContext } from "../kernel/index.ts";
 import { type CustomMessage, createCustomMessage } from "../kernel/messages.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import { AgentToolPolicyDeniedError } from "../kernel/types.ts";
+import { EDGE_CLASSES, type EdgeClass, type EdgeGrantView } from "./autonomy/edge-policy.ts";
+import { LocalTestPermission } from "./autonomy/local-test-permission.ts";
+import { appendOutwardDraftReleased, registerOutwardDraftRelease } from "./autonomy/owner-draft-decisions.ts";
+import { createSessionBoundaryGates } from "./autonomy/repo-tier-policy.ts";
+import type { WorkerEdgeSource } from "./delegation/worker-edge-policy.ts";
+import type { SessionSemanticPlaneController } from "./execution/session-semantic-plane-controller.ts";
+import type { ToolInfo } from "./extensions/index.ts";
+import type { ForegroundRecoveryController } from "./foreground-recovery-controller.ts";
+import { type HarnessNoticeController, wordedNotice } from "./harness-notice.ts";
+import { resolveRuleAuthorityAndTrackOverride } from "./learning/agents-md-stewardship.ts";
+import type { OwnerWords } from "./learning/owner-evidence-ledger.ts";
+import type { RouterCandidatePool } from "./model-router/candidate-pool.ts";
+import {
+	branchPoolPolicyReader,
+	describePolicy,
+	MODEL_POOL_POLICY_CUSTOM_TYPE,
+	MODEL_POOLS,
+	type ModelPoolChange,
+	type ModelPoolPolicy,
+	OwnerModelPolicy,
+} from "./model-router/owner-model-policy.ts";
+import { isLocalOrManagedRouterModel } from "./model-router/tool-escalation.ts";
+import type { ModelRegistry } from "./models/model-registry.ts";
+import {
+	deliveryClassificationUnavailableNote,
+	RULE_CONFLICT_NOTE,
+	readHeadBranch,
+	resolveDeliveryBinding,
+	resolveRuleAuthority,
+} from "./objective-execution/local-commit-delivery.ts";
+import { mayHoldUnownedWorktreeChanges } from "./objective-execution/worktree-ownership.ts";
+import type { DecisionLedgerStore } from "./operator-projection/decision-ledger-store.ts";
 import {
 	type EdgeCall,
 	type EdgeGrantDetails,
@@ -26,47 +55,15 @@ import {
 	type SessionEdgeDeps,
 	sessionEdgeGrants,
 	standingEdgeGrants,
-} from "./agent-session-edge.ts";
-import { EDGE_CLASSES, type EdgeClass, type EdgeGrantView } from "./autonomy/edge-policy.ts";
-import { LocalTestPermission } from "./autonomy/local-test-permission.ts";
-import { appendOutwardDraftReleased, registerOutwardDraftRelease } from "./autonomy/owner-draft-decisions.ts";
-import { createSessionBoundaryGates } from "./autonomy/repo-tier-policy.ts";
-import type { WorkerEdgeSource } from "./delegation/worker-edge-policy.ts";
-import type { ToolInfo } from "./extensions/index.ts";
-import type { ForegroundRecoveryController } from "./foreground-recovery-controller.ts";
-import { type HarnessNoticeController, wordedNotice } from "./harness-notice.ts";
-import { resolveRuleAuthorityAndTrackOverride } from "./learning/agents-md-stewardship.ts";
-import type { OwnerWords } from "./learning/owner-evidence-ledger.ts";
-import type { ModelRegistry } from "./model-registry.ts";
-import type { RouterCandidatePool } from "./model-router/candidate-pool.ts";
-import {
-	branchPoolPolicyReader,
-	describePolicy,
-	MODEL_POOL_POLICY_CUSTOM_TYPE,
-	MODEL_POOLS,
-	type ModelPoolChange,
-	type ModelPoolPolicy,
-	OwnerModelPolicy,
-} from "./model-router/owner-model-policy.ts";
-import { isLocalOrManagedRouterModel } from "./model-router/tool-escalation.ts";
-import {
-	deliveryClassificationUnavailableNote,
-	RULE_CONFLICT_NOTE,
-	readHeadBranch,
-	resolveDeliveryBinding,
-	resolveRuleAuthority,
-} from "./objective-execution/local-commit-delivery.ts";
-import { mayHoldUnownedWorktreeChanges } from "./objective-execution/worktree-ownership.ts";
-import type { DecisionLedgerStore } from "./operator-projection/decision-ledger-store.ts";
+} from "./orchestration/agent-session-edge.ts";
 import {
 	type OwnerRulePolicy,
 	renderOwnerRulesForMission as renderDurableOwnerRulesForMission,
 } from "./project-rules/durable-owner-rules.ts";
 import type { SessionProjectRules } from "./project-rules/session-project-rules.ts";
-import type { RuntimeBuilder } from "./runtime-builder.ts";
 import { ownerRequestForJudge } from "./security/owner-paste-boundary.ts";
-import type { SessionSemanticPlaneController } from "./session-semantic-plane-controller.ts";
-import type { SettingsManager } from "./settings-manager.ts";
+import type { RuntimeBuilderPort } from "./session-runtime-ports.ts";
+import type { SettingsManager } from "./settings/settings-manager.ts";
 import {
 	normalizeUserRequest,
 	type SystemOneController,
@@ -91,12 +88,7 @@ import {
 import { isRemoteOwnerOrigin, isThirdPartyOrigin } from "./turn-origin.ts";
 import { shareTextBudget } from "./util/text-budget.ts";
 
-/**
- * Abort reason of an owner intent classification replaced by a newer owner request. The newer request owns the
- * optional-tool intent chain, so that JUDGMENT is stale; the request it was judging is still the owner's input, is still
- * admitted, and its owner policy is still judged, alone, where the owner-policy queue settles it. Any other abort (the
- * owner's interrupt, disposal, the caller's signal) cancels the submission itself.
- */
+/** Abort reason of an owner intent classification replaced by a newer owner request. The newer request owns the optional-tool intent chain, so that JUDGMENT is stale; the request it was judging is still the owner's input, is still admitted, and its owner policy is still judged, alone, where the owner-policy queue settles it. Any other abort (the owner's interrupt, disposal, the caller's signal) cancels the submission itself. */
 export const OWNER_INTENT_SUPERSEDED = new Error(
 	"Owner intent classification was superseded by a newer owner request.",
 );
@@ -158,29 +150,20 @@ function continuedIntent(
 	};
 }
 
-/**
- * Owner words accepted with a submission order: their text as the judgment reads it (`ownerRequestForJudge`, pasted spans
- * fenced), the session that accepted them, and whether they were delivered.
- */
+/** Owner words accepted with a submission order: their text as the judgment reads it (`ownerRequestForJudge`, pasted spans fenced), the session that accepted them, and whether they were delivered. */
 interface RegisteredOwnerWords {
 	readonly text: string;
 	readonly sessionId: string;
 	delivered: boolean;
 }
 
-/**
- * How one optional-tool intent entry this controller appended continues the chain: the entry it was judged on, and the
- * owner words (by submission order) it read beyond that entry.
- */
+/** How one optional-tool intent entry this controller appended continues the chain: the entry it was judged on, and the owner words (by submission order) it read beyond that entry. */
 interface OptionalIntentLink {
 	readonly previousId: string | undefined;
 	/** The branch's latest entry when this one was appended: following it walks the branch back as it grew. */
 	readonly after: string | undefined;
 	readonly words: ReadonlyMap<number, string>;
-	/**
-	 * A restatement of `previousId` after a judgment that decided nothing: it holds the words that entry holds, and decides
-	 * none.
-	 */
+	/** A restatement of `previousId` after a judgment that decided nothing: it holds the words that entry holds, and decides none. */
 	readonly restates?: true;
 }
 
@@ -188,18 +171,11 @@ interface OptionalIntentLink {
 interface OptionalIntentChain {
 	readonly sessionId: string;
 	readonly links: Map<string, OptionalIntentLink>;
-	/**
-	 * Owner words an entry of the chain holds (decided, or pending in an unresolved entry), or that the screen found to carry
-	 * no instruction: no further optional-tool judgment reads them.
-	 */
+	/** Owner words an entry of the chain holds (decided, or pending in an unresolved entry), or that the screen found to carry no instruction: no further optional-tool judgment reads them. */
 	readonly covered: Set<number>;
 }
 
-/**
- * A queued owner input's optional-tool intent, judged before the input is admitted and not in force: it is appended to the
- * chain only once the input is delivered and every word it read is delivered too, and only while the chain it was judged on
- * gained nothing but words it read (`stagedIsStale`). An input taken back, cleared, held or superseded never appends it.
- */
+/** A queued owner input's optional-tool intent, judged before the input is admitted and not in force: it is appended to the chain only once the input is delivered and every word it read is delivered too, and only while the chain it was judged on gained nothing but words it read (`stagedIsStale`). An input taken back, cleared, held or superseded never appends it. */
 interface StagedOptionalIntent {
 	readonly order: number;
 	readonly sessionId: string;
@@ -235,7 +211,7 @@ export interface SessionEdgeIntentControllerDeps extends DirectorySource {
 	getProjectRules(): SessionProjectRules;
 	getWrittenMutationPaths(): Iterable<string>;
 	getAllTools(): ToolInfo[];
-	getToolSourceInfo(toolName: string): ReturnType<RuntimeBuilder["getToolSourceInfo"]>;
+	getToolSourceInfo(toolName: string): ReturnType<RuntimeBuilderPort["getToolSourceInfo"]>;
 	getRouterCandidatePool(): RouterCandidatePool;
 	withTaskDirectoryContext<T>(
 		fn: () => Promise<T>,
@@ -366,13 +342,7 @@ export class SessionEdgeIntentController {
 		return lines.filter((line) => line.length > 0).join("\n");
 	}
 
-	/**
-	 * The root's own tool calls are checked here: the delegation gate (steers, so YOLO does not skip it) and the operation
-	 * gate, which YOLO skips only on the owner's own terminal runs (`runsOutsideOwnerTerminal`). A run opened from an owner
-	 * channel is checked by its own operation gate; a call its edge admitted on the owner's approval is admitted here too.
-	 * On such a run YOLO skips no gate at all (`runsGuardedRemoteOwner`), unless the channel holds the owner's full
-	 * authority: YOLO then skips what it skips at the terminal.
-	 */
+	/** The root's own tool calls are checked here: the delegation gate (steers, so YOLO does not skip it) and the operation gate, which YOLO skips only on the owner's own terminal runs (`runsOutsideOwnerTerminal`). A run opened from an owner channel is checked by its own operation gate; a call its edge admitted on the owner's approval is admitted here too. On such a run YOLO skips no gate at all (`runsGuardedRemoteOwner`), unless the channel holds the owner's full authority: YOLO then skips what it skips at the terminal. */
 	rootCallChecks() {
 		return {
 			checkDelegation: (tool: string, args: unknown, cwd: string | undefined, signal: AbortSignal | undefined) =>
@@ -398,11 +368,7 @@ export class SessionEdgeIntentController {
 		};
 	}
 
-	/**
-	 * Ends the claim a call holds on an owner approval: at the start of its body the draft is released durably; dropped
-	 * unstarted, only the claim is freed. A release that cannot be written keeps the approval claimed (it admits no
-	 * other call in this process) and stops the body from starting.
-	 */
+	/** Ends the claim a call holds on an owner approval: at the start of its body the draft is released durably; dropped unstarted, only the claim is freed. A release that cannot be written keeps the approval claimed (it admits no other call in this process) and stops the body from starting. */
 	private settleApprovedCall(args: unknown, started: boolean): void {
 		if (typeof args !== "object" || args === null) return;
 		const draftId = this.approvedCalls.get(args);
@@ -448,10 +414,7 @@ export class SessionEdgeIntentController {
 		);
 	}
 
-	/**
-	 * The worker edge members this controller answers (see `createWorkerEdgePolicy`). A worker's call names its own
-	 * authority to the operation gate, from its attempt's origin, never from the run in progress here.
-	 */
+	/** The worker edge members this controller answers (see `createWorkerEdgePolicy`). A worker's call names its own authority to the operation gate, from its attempt's origin, never from the run in progress here. */
 	workerEdgeSource(): Omit<WorkerEdgeSource, "isAllocatable"> {
 		return {
 			getEdgeGrants: (standingOnly) => this.getEdgeGrants(standingOnly),
@@ -492,10 +455,7 @@ export class SessionEdgeIntentController {
 		return `${this.deps.getSessionManager().getSessionId()}\u0000${this.deps.getCurrentSubmissionEpoch() ?? "idle"}\u0000${this.deps.getForegroundRun().turnOrigin.authority()}\u0000${this.deps.getLastUserRequest()}`;
 	}
 
-	/**
-	 * Gate engine read where a gate meets a call; when unconfigured/unbound, gates fall back to deterministic rules
-	 * and notify the owner once per episode until bound or disabled.
-	 */
+	/** Gate engine read where a gate meets a call; when unconfigured/unbound, gates fall back to deterministic rules and notify the owner once per episode until bound or disabled. */
 	private gateEngine(): ReturnType<SessionEdgeIntentControllerDeps["systemOne"]["semanticDecisionEngine"]> {
 		const engine = this.deps.systemOne.semanticDecisionEngine();
 		const sessionId = this.deps.getSessionManager().getSessionId();
@@ -537,12 +497,7 @@ export class SessionEdgeIntentController {
 		return this.operationGateInstance;
 	}
 
-	/**
-	 * The operation gate of a run opened from an owner channel. The session gate's grants include the defaulted
-	 * `edge.allow`, which stands for the owner at the terminal and would admit every call; this one reads
-	 * `remoteOwnerRunGrants` (the session's only under the channel's full authority), and its operator question carries
-	 * the complete call, so a held operation is bound to it and approvable from the phone.
-	 */
+	/** The operation gate of a run opened from an owner channel. The session gate's grants include the defaulted `edge.allow`, which stands for the owner at the terminal and would admit every call; this one reads `remoteOwnerRunGrants` (the session's only under the channel's full authority), and its operator question carries the complete call, so a held operation is bound to it and approvable from the phone. */
 	private get remoteOwnerOperationGate(): OperationGate {
 		this.remoteOwnerOperationGateInstance ??= this.rootOperationGate({
 			getEdgeGrants: (standingOnly) => {
@@ -668,12 +623,7 @@ export class SessionEdgeIntentController {
 		);
 	}
 
-	/**
-	 * A settle of the owner's words failed. The words are kept by the queue and settled again after the owner's next message
-	 * or the evaluator's next successful answer (`OwnerPolicyQueue.wake`), so nothing blocks on them; until then their outcome
-	 * is unknown, which is treated like an evaluator outage: no handoff, and the model is told once per outage that a
-	 * delivery limit the owner stated was not registered.
-	 */
+	/** A settle of the owner's words failed. The words are kept by the queue and settled again after the owner's next message or the evaluator's next successful answer (`OwnerPolicyQueue.wake`), so nothing blocks on them; until then their outcome is unknown, which is treated like an evaluator outage: no handoff, and the model is told once per outage that a delivery limit the owner stated was not registered. */
 	private noteOwnerPolicyFailure(error: unknown): void {
 		const reason = error instanceof Error ? error.message : String(error);
 		this.handoffValue = false;
@@ -693,16 +643,7 @@ export class SessionEdgeIntentController {
 		return EDGE_CLASSES.some((edgeClass) => !granted.has(edgeClass));
 	}
 
-	/**
-	 * The one way owner words join the owner-policy queue, where they are delivered. Words judged when they were submitted (a
-	 * queued steer, follow-up or prompt) carry that judgment and are applied as judged, in owner order, where the queue
-	 * settles; they are never screened or judged again. A superseded judgment is carried too, so its words are not screened:
-	 * the newer request took only the optional-tool chain from it, and the queue judges these words' owner policy alone, once,
-	 * where it settles them. Words with no judgment, or one the evaluator could not give (an outage), are screened and
-	 * classified at the queue. Delivered words are owner input: a staged optional-tool intent that waited for them is
-	 * appended to the chain now (`promoteDeliveredIntents`). Words the owner did not type (pasted spans) are judged as
-	 * quoted data only (`ownerRequestForJudge`); a message with no typed words decides nothing and never joins the queue.
-	 */
+	/** The one way owner words join the owner-policy queue, where they are delivered. Words judged when they were submitted (a queued steer, follow-up or prompt) carry that judgment and are applied as judged, in owner order, where the queue settles; they are never screened or judged again. A superseded judgment is carried too, so its words are not screened: the newer request took only the optional-tool chain from it, and the queue judges these words' owner policy alone, once, where it settles them. Words with no judgment, or one the evaluator could not give (an outage), are screened and classified at the queue. Delivered words are owner input: a staged optional-tool intent that waited for them is appended to the chain now (`promoteDeliveredIntents`). Words the owner did not type (pasted spans) are judged as quoted data only (`ownerRequestForJudge`); a message with no typed words decides nothing and never joins the queue. */
 	enqueueOwnerWords(
 		words: OwnerWords,
 		acceptedOrder: number | undefined,
@@ -732,12 +673,7 @@ export class SessionEdgeIntentController {
 		});
 	}
 
-	/**
-	 * Owner words accepted with this submission order: they wait here until a committed optional-tool entry holds them.
-	 * Called where the order is assigned, before anything can await, so no judgment of newer words can start without seeing
-	 * them. With no evaluator nothing is ever judged, so nothing is recorded; words with nothing typed (blank, or only pasted)
-	 * decide nothing, so none reads them. They are kept as the judgment reads them (`ownerRequestForJudge`).
-	 */
+	/** Owner words accepted with this submission order: they wait here until a committed optional-tool entry holds them. Called where the order is assigned, before anything can await, so no judgment of newer words can start without seeing them. With no evaluator nothing is ever judged, so nothing is recorded; words with nothing typed (blank, or only pasted) decide nothing, so none reads them. They are kept as the judgment reads them (`ownerRequestForJudge`). */
 	registerOwnerWords(acceptedOrder: number, words: OwnerWords): void {
 		const request = ownerRequestForJudge(words);
 		if (!this.deps.getSystemOneController() || request === undefined) return;
@@ -748,10 +684,7 @@ export class SessionEdgeIntentController {
 		});
 	}
 
-	/**
-	 * These owner words never become owner input (withdrawn, cancelled, handled, or taken back, cleared or held before their
-	 * delivery): no judgment reads them, and the optional-tool intent judged for them is dropped with them.
-	 */
+	/** These owner words never become owner input (withdrawn, cancelled, handled, or taken back, cleared or held before their delivery): no judgment reads them, and the optional-tool intent judged for them is dropped with them. */
 	releaseOwnerWords(acceptedOrder: number | undefined): void {
 		if (acceptedOrder === undefined) return;
 		this.ownerWords.delete(acceptedOrder);
@@ -774,11 +707,7 @@ export class SessionEdgeIntentController {
 		return this.intentChain;
 	}
 
-	/**
-	 * Registered words of the current session older than `below`, that no committed entry holds and `exclude` does not name,
-	 * oldest first; `deliveredOnly` keeps the delivered ones. Words accepted in another session never join this session's
-	 * judgment and are dropped.
-	 */
+	/** Registered words of the current session older than `below`, that no committed entry holds and `exclude` does not name, oldest first; `deliveredOnly` keeps the delivered ones. Words accepted in another session never join this session's judgment and are dropped. */
 	private registeredWords(
 		below: number,
 		exclude: ReadonlyMap<number, string>,
@@ -794,11 +723,7 @@ export class SessionEdgeIntentController {
 		return read.sort((left, right) => left[0] - right[0]);
 	}
 
-	/**
-	 * Whether the chain from `headId` back to `baseId` gained only entries that read nothing but `words`: an intent judged on
-	 * `baseId` that read those words then describes the head too. An entry this controller did not append (an earlier
-	 * process, another branch) is unknown, so no such intent describes the head.
-	 */
+	/** Whether the chain from `headId` back to `baseId` gained only entries that read nothing but `words`: an intent judged on `baseId` that read those words then describes the head too. An entry this controller did not append (an earlier process, another branch) is unknown, so no such intent describes the head. */
 	private chainReaches(
 		headId: string | undefined,
 		baseId: string | undefined,
@@ -815,10 +740,7 @@ export class SessionEdgeIntentController {
 		return true;
 	}
 
-	/**
-	 * Whether the branch's optional-tool entries from `fromId` up to `headId` are all entries this controller appended there,
-	 * one after another: the branch only grew. A switch to another branch or session finds an entry it did not append.
-	 */
+	/** Whether the branch's optional-tool entries from `fromId` up to `headId` are all entries this controller appended there, one after another: the branch only grew. A switch to another branch or session finds an entry it did not append. */
 	private chainDescends(headId: string | undefined, fromId: string | undefined): boolean {
 		const links = this.chain().links;
 		let id = headId;
@@ -830,10 +752,7 @@ export class SessionEdgeIntentController {
 		return true;
 	}
 
-	/**
-	 * A staged intent is `stale` once it can never describe the chain: another session, a word it read never became owner
-	 * input, its own words are already held by the chain, or the chain gained an entry that read words it did not.
-	 */
+	/** A staged intent is `stale` once it can never describe the chain: another session, a word it read never became owner input, its own words are already held by the chain, or the chain gained an entry that read words it did not. */
 	private stagedIsStale(staged: StagedOptionalIntent, sessionId: string, headId: string | undefined): boolean {
 		const chain = this.chain();
 		return (
@@ -844,11 +763,7 @@ export class SessionEdgeIntentController {
 		);
 	}
 
-	/**
-	 * Appends each staged optional-tool intent whose words are all delivered now, newest first, and drops the stale ones. An
-	 * intent appended this way already read every older word an older staged intent read, so that one is stale after it.
-	 * Never while a committed judgment is in flight: its paused entry heads the chain until it settles.
-	 */
+	/** Appends each staged optional-tool intent whose words are all delivered now, newest first, and drops the stale ones. An intent appended this way already read every older word an older staged intent read, so that one is stale after it. Never while a committed judgment is in flight: its paused entry heads the chain until it settles. */
 	private promoteDeliveredIntents(): void {
 		if (this.committedIntentAbort !== undefined || this.stagedIntents.size === 0) return;
 		const manager = this.deps.getSessionManager();
@@ -953,15 +868,7 @@ export class SessionEdgeIntentController {
 		return undefined;
 	}
 
-	/**
-	 * The full classification of a queued owner input's words (written rules and still-pending capabilities included), once,
-	 * before it is admitted. Its owner policy is carried into the owner-policy queue and applied there in owner order
-	 * (`applyOwnerRequestOutcome`), never asked again. Its optional-tool intent is staged, never written: it continues the
-	 * newest staged intent of older words (superseding that one's judgment if it is still in flight), else the committed
-	 * chain, reads every older registered word neither holds, and is appended only when the input is delivered
-	 * (`promoteDeliveredIntents`). A taken back, cleared or held input appends nothing. The words are judged as
-	 * `ownerRequestForJudge` renders them; words with nothing typed are skipped.
-	 */
+	/** The full classification of a queued owner input's words (written rules and still-pending capabilities included), once, before it is admitted. Its owner policy is carried into the owner-policy queue and applied there in owner order (`applyOwnerRequestOutcome`), never asked again. Its optional-tool intent is staged, never written: it continues the newest staged intent of older words (superseding that one's judgment if it is still in flight), else the committed chain, reads every older registered word neither holds, and is appended only when the input is delivered (`promoteDeliveredIntents`). A taken back, cleared or held input appends nothing. The words are judged as `ownerRequestForJudge` renders them; words with nothing typed are skipped. */
 	async judgeOwnerRequest(
 		words: OwnerWords,
 		signal?: AbortSignal,
@@ -1051,12 +958,7 @@ export class SessionEdgeIntentController {
 		return outcome;
 	}
 
-	/**
-	 * Settles delivered owner words where the owner-policy queue reaches them, in owner order. An optional-tool entry that
-	 * already holds them (their own staged intent, or a newer one that read them) leaves only their owner policy: the
-	 * judgment they carry, or one asked for it alone. Otherwise their optional-tool intent is judged into the committed chain
-	 * now, with their owner policy when they carry none (`judgeCommittedIntent`).
-	 */
+	/** Settles delivered owner words where the owner-policy queue reaches them, in owner order. An optional-tool entry that already holds them (their own staged intent, or a newer one that read them) leaves only their owner policy: the judgment they carry, or one asked for it alone. Otherwise their optional-tool intent is judged into the committed chain now, with their owner policy when they carry none (`judgeCommittedIntent`). */
 	private async settleOwnerWords(
 		words: PendingOwnerRequest<OwnerRequestClassificationOutcome>,
 	): Promise<string | undefined> {
@@ -1093,11 +995,7 @@ export class SessionEdgeIntentController {
 		);
 	}
 
-	/**
-	 * Whether owner words of this submission order still decide `axis` where they are applied, recording them as its newest
-	 * decider when they do: older words applied after newer ones decide only what no newer owner words decided. Words with
-	 * no submission order (not the owner's) decide as they apply.
-	 */
+	/** Whether owner words of this submission order still decide `axis` where they are applied, recording them as its newest decider when they do: older words applied after newer ones decide only what no newer owner words decided. Words with no submission order (not the owner's) decide as they apply. */
 	private decidesOwnerAxis(axis: string, acceptedOrder: number | undefined): boolean {
 		if (acceptedOrder === undefined) return true;
 		if (acceptedOrder < (this.ownerDecisionOrders.get(axis) ?? 0)) return false;
@@ -1105,11 +1003,7 @@ export class SessionEdgeIntentController {
 		return true;
 	}
 
-	/**
-	 * Applies one classification of the owner's words: handoff, model pools, delivery binding, rule authority and the
-	 * capabilities it authorizes, each only where no newer owner words already decided it (`decidesOwnerAxis`). Returns the
-	 * one line the model should see, and nothing when there is nothing to say.
-	 */
+	/** Applies one classification of the owner's words: handoff, model pools, delivery binding, rule authority and the capabilities it authorizes, each only where no newer owner words already decided it (`decidesOwnerAxis`). Returns the one line the model should see, and nothing when there is nothing to say. */
 	async applyOwnerRequestOutcome(
 		request: string,
 		outcome: OwnerRequestClassificationOutcome,
@@ -1167,15 +1061,7 @@ export class SessionEdgeIntentController {
 		return resolveRuleAuthorityAndTrackOverride(this.deps, this.ruleAuthorityValue, classified);
 	}
 
-	/**
-	 * Judges delivered owner words into the committed optional-tool chain, now. The judgment continues the chain's head and
-	 * reads, before these words and in owner order, every older delivered word no committed entry holds. Words older than an
-	 * entry already in the chain (a follow-up delivered after a newer steer) rebuild that part of the chain: the newest words
-	 * are judged again with every older word pending before them, so a late older word never replaces a newer decision, and
-	 * if that judgment fails the head is restated and the older words wait for the next one. `policy` asks the owner-policy
-	 * questions too; `ownPolicy` says whether the outcome answered them for these words (a rebuild judges the newest words'
-	 * optional tools only). A cancelled judgment withdraws its own words and restores the head it found.
-	 */
+	/** Judges delivered owner words into the committed optional-tool chain, now. The judgment continues the chain's head and reads, before these words and in owner order, every older delivered word no committed entry holds. Words older than an entry already in the chain (a follow-up delivered after a newer steer) rebuild that part of the chain: the newest words are judged again with every older word pending before them, so a late older word never replaces a newer decision, and if that judgment fails the head is restated and the older words wait for the next one. `policy` asks the owner-policy questions too; `ownPolicy` says whether the outcome answered them for these words (a rebuild judges the newest words' optional tools only). A cancelled judgment withdraws its own words and restores the head it found. */
 	private async judgeCommittedIntent(
 		request: string,
 		acceptedOrder: number | undefined,
@@ -1306,12 +1192,7 @@ export class SessionEdgeIntentController {
 		return { outcome, ownPolicy: policy !== undefined && rebuild === undefined };
 	}
 
-	/**
-	 * Where a judgment of words with this submission order continues the chain: below every entry, from the head down,
-	 * that holds newer words, with the words those entries hold. Restatements are passed through; the first other entry
-	 * that holds no newer word (only older words, or none: a judgment of words without an order) ends the walk, so no
-	 * decision above it is discarded. Nothing when no entry holds newer words.
-	 */
+	/** Where a judgment of words with this submission order continues the chain: below every entry, from the head down, that holds newer words, with the words those entries hold. Restatements are passed through; the first other entry that holds no newer word (only older words, or none: a judgment of words without an order) ends the walk, so no decision above it is discarded. Nothing when no entry holds newer words. */
 	private rebuildBase(
 		headId: string | undefined,
 		acceptedOrder: number,
@@ -1342,12 +1223,7 @@ export class SessionEdgeIntentController {
 			: undefined;
 	}
 
-	/**
-	 * The owner-policy judgment of owner words, without the optional-tool chain: no optional tool is asked, and nothing
-	 * of the optional-tool intent (its entries, the staged and in-flight judgments, the registered words) is read or
-	 * written, so the chain stays as it is. A cancellation or a session switch while it runs is reported as
-	 * `judgeCommittedIntent` reports it.
-	 */
+	/** The owner-policy judgment of owner words, without the optional-tool chain: no optional tool is asked, and nothing of the optional-tool intent (its entries, the staged and in-flight judgments, the registered words) is read or written, so the chain stays as it is. A cancellation or a session switch while it runs is reported as `judgeCommittedIntent` reports it. */
 	private async judgeOwnerPolicy(
 		request: string,
 		rules: string,
@@ -1400,11 +1276,7 @@ export class SessionEdgeIntentController {
 		return this.modelPolicy.allows(model);
 	}
 
-	/**
-	 * Records a grant. Only the owner's own edge command (`operator`, `/edge allow`) stands unless its caller says
-	 * otherwise. A grant the model cites from the owner's words (`instructions`) never stands: a citation of an owner
-	 * sentence is the model's reading, and a run carrying a third party's words must not act on it.
-	 */
+	/** Records a grant. Only the owner's own edge command (`operator`, `/edge allow`) stands unless its caller says otherwise. A grant the model cites from the owner's words (`instructions`) never stands: a citation of an owner sentence is the model's reading, and a run carrying a third party's words must not act on it. */
 	grantEdge(edgeClass: EdgeClass, source: "operator" | "instructions", details: EdgeGrantDetails = {}): void {
 		const standing = source === "operator" && details.standing !== false;
 		recordEdgeGrant(this.edgeDeps(), edgeClass, source, { ...details, standing });

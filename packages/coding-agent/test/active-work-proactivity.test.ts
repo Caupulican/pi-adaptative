@@ -15,12 +15,10 @@ import { materializeProviderRequest } from "@caupulican/pi-ai/stream";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { AuthStorage } from "../src/core/auth-storage.ts";
-import { createLaneToolSurface } from "../src/core/autonomy/lane-tool-surface.ts";
 import type { LaneRecord } from "../src/core/autonomy/lane-tracker.ts";
 import { type PathAliasLegendRecord, renderPathAliasLegend } from "../src/core/comms/host-injection-records.ts";
 import { compactionToolActivationDetails } from "../src/core/compaction/compaction-entry-details.ts";
-import { sessionLaneSummarizerRequest } from "../src/core/compaction-support.ts";
+import { applyContextGc } from "../src/core/context/context-gc.ts";
 import { acquireContextStoreRetention, getContextStoreDir } from "../src/core/context/context-store-retention.ts";
 import { PathAliasRuntime } from "../src/core/context/path-alias-session.ts";
 import { expandParams, expandText } from "../src/core/context/path-alias-table.ts";
@@ -30,19 +28,20 @@ import {
 	wrapToolWithPathAliasExpansion,
 } from "../src/core/context/path-alias-tool-wrap.ts";
 import { createSqlitePathAliasStore, type SqlitePathAliasRow } from "../src/core/context/sqlite-runtime-index.ts";
-import { applyContextGc } from "../src/core/context-gc.ts";
 import { ContextPipeline } from "../src/core/context-pipeline.ts";
 import { WorkerAgentControlCoordinator } from "../src/core/delegation/worker-agent-control-coordinator.ts";
 import { WorkerDelegationController } from "../src/core/delegation/worker-delegation-controller.ts";
 import type { WorkerLifecycle } from "../src/core/delegation/worker-lifecycle.ts";
 import { captureWorkerReceiptOrigin } from "../src/core/delegation/worker-receipt-origin.ts";
+import { createLaneToolSurface } from "../src/core/execution/lane-tool-surface.ts";
 import { collectActiveContextAudit, createCoreDiagnosticsToolDefinitions } from "../src/core/extensions/builtin.ts";
 import type {
 	ForegroundRecoveryController,
 	ForegroundSubmissionLease,
 } from "../src/core/foreground-recovery-controller.ts";
 import { createGoalState, type GoalState } from "../src/core/goals/goal-state.ts";
-import { ModelRegistry } from "../src/core/model-registry.ts";
+import { sessionLaneSummarizerRequest } from "../src/core/models/compaction-support.ts";
+import { ModelRegistry } from "../src/core/models/model-registry.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../src/core/orchestration/task-runtime-state.ts";
 import {
 	ParentInputDeliveryController,
@@ -85,7 +84,8 @@ import {
 	resolveActiveWorkProactivitySettings,
 	resolveProactivitySettings,
 } from "../src/core/settings/proactivity-lane-settings.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import { isHostReservedCustomType } from "../src/core/turn-origin.ts";
 import { AsyncRetainedReleases } from "../src/core/util/resource-release.ts";
 import { COMMS_RECORD_VERSION } from "../src/kernel/comms-records.ts";

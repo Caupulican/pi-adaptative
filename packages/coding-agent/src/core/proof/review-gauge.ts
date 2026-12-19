@@ -5,10 +5,14 @@
  * The threshold raises one notice without holding work.
  */
 
+import {
+	type HarnessNoticeKind,
+	type HarnessNoticeObservation,
+	wordedNotice,
+} from "../../kernel/harness-notice-contracts.ts";
+import { interfaceText } from "../../kernel/interface-text-port.ts";
 import type { SessionEntry } from "../../kernel/node.ts";
-import { type HarnessNoticeKind, type HarnessNoticeObservation, wordedNotice } from "../harness-notice.ts";
-import { interfaceText } from "../language/interface-text.ts";
-import { ownerOriginKind, stampedHistoryStart } from "../turn-origin.ts";
+import { ownerOriginKind, stampedHistoryStart } from "../../kernel/turn-origin.ts";
 import { type ProofSheetRecord, readProofSheetRecords } from "./proof-sheet.ts";
 
 /** The proof sheets an entry carries, in delivery order: a host custom message's, or a host goal tool result's. */

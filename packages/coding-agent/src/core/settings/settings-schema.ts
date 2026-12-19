@@ -2,9 +2,32 @@ import type { ModelThinkingLevel, Transport } from "@caupulican/pi-ai";
 import type { CostGuardSettings } from "../../kernel/cost-guard.ts";
 import type { CoworkSettings } from "../../kernel/cowork-contracts.ts";
 import type { FastModePreference } from "../../kernel/fast-mode.ts";
+import type { CodeModeSettings } from "../../kernel/l2b-tool-ports.ts";
+import type { MemorySystem } from "../../kernel/session-contracts.ts";
+import type {
+	AutoLearnSettings,
+	AutoLearnThinkingLevel,
+	AutonomyMode,
+	LearningPolicyLayer,
+	LearningPolicySettings,
+	ResolvedLearningPolicySettings,
+	SelfModificationSettings,
+} from "../../kernel/settings-contracts.ts";
+
+export type {
+	AutoLearnSettings,
+	AutoLearnThinkingLevel,
+	AutonomyMode,
+	CodeModeSettings,
+	LearningPolicyLayer,
+	LearningPolicySettings,
+	ResolvedLearningPolicySettings,
+	SelfModificationSettings,
+};
+
 import type { GnuToolsDirSetting } from "../../utils/shell.ts";
 import type { EdgeClass } from "../autonomy/edge-policy.ts";
-import type { ContextGcSettings } from "../context-gc.ts";
+import type { ContextGcSettings } from "../context/context-gc.ts";
 import type {
 	HmoeIndependence,
 	HmoePreference,
@@ -13,10 +36,9 @@ import type {
 	HmoeWeights,
 } from "../expert-routing/vocabulary.ts";
 import type { LanguageSetting } from "../language/language.ts";
-import type { DurableChangeLayer } from "../learning/learning-gate.ts";
 import type { WorkerModelPinsSettings } from "../orchestration/worker-model-pins.ts";
 import type { SystemOneProviderChoice } from "../system-one/access.ts";
-import type { ToolkitScript } from "../toolkit/script-registry.ts";
+import type { ToolkitScript } from "../util/script-registry.ts";
 import type { OrchestrationSettings } from "./orchestration-settings.ts";
 import type { WorkerOutcomeSettings } from "./worker-outcome-settings.ts";
 
@@ -54,11 +76,7 @@ export interface LoggingSettings {
 }
 
 export interface OrchestratorSettings {
-	/**
-	 * Opt-in strict split: a root call that is task work is refused with the way to delegate it
-	 * (core/system-one/delegation-gate). Default false: the root edits and runs commands itself, and delegates by choice;
-	 * applies only while the `delegate` tool is active.
-	 */
+	/** Opt-in strict split: a root call that is task work is refused with the way to delegate it (core/system-one/delegation-gate). Default false: the root edits and runs commands itself, and delegates by choice; applies only while the `delegate` tool is active. */
 	delegationGate?: boolean;
 }
 
@@ -74,14 +92,9 @@ export interface SystemOneSettings {
 
 export type ResolvedSystemOneSettings = SystemOneSettings & Required<Pick<SystemOneSettings, "enabled" | "provider">>;
 
-export type { ContextGcSettings, SemanticMemoryGcSettings } from "../context-gc.ts";
+export type { ContextGcSettings, SemanticMemoryGcSettings } from "../context/context-gc.ts";
 
-/**
- * Conservative, opt-in first enforcement pilot for the context-policy layer (observe-only
- * by default -- see context/context-prompt-enforcement.ts). When enabled, stale
- * artifact-backed tool_output results outside the recent window are stubbed in place in
- * the provider-visible prompt only; the transcript/session history is never touched.
- */
+/** Conservative, opt-in first enforcement pilot for the context-policy layer (observe-only by default -- see context/context-prompt-enforcement.ts). When enabled, stale artifact-backed tool_output results outside the recent window are stubbed in place in the provider-visible prompt only; the transcript/session history is never touched. */
 export interface ContextPromptEnforcementSettings {
 	enabled?: boolean; // default: false -- no behavior change unless explicitly opted in
 	// default: mirrors the live contextGc.preserveRecentMessages (getContextGcSettings()), so tuning
@@ -92,12 +105,7 @@ export interface ContextPromptEnforcementSettings {
 	minChars?: number;
 }
 
-/**
- * Local memory retrieval (see context/memory-retrieval.ts):
- * default-on for local, safe-auto sources. Prompt inclusion is still budget-gated per turn;
- * compact models get at most a 10-line/~200-token source-labeled block or no memory block.
- * External/non-local providers remain blocked unless explicitly allowed by policy.
- */
+/** Local memory retrieval (see context/memory-retrieval.ts): default-on for local, safe-auto sources. Prompt inclusion is still budget-gated per turn; compact models get at most a 10-line/~200-token source-labeled block or no memory block. External/non-local providers remain blocked unless explicitly allowed by policy. */
 export interface MemoryRetrievalSettings {
 	enabled?: boolean; // default: true -- local safe-auto retrieval
 	maxResults?: number; // default: 5, clamped to [1, 20]
@@ -153,15 +161,7 @@ export interface StreamStallSettings {
 	quietIdleMs?: number; // max event gap during prefill/unstreamed thinking, clamped below nonzero httpIdleTimeoutMs (default: local 600000, cloud 300000)
 }
 
-/**
- * Stream-stall bounds, split by model class: a CPU-served local model legitimately sits silent
- * for minutes while it loads and prefills, a hosted stream that goes quiet that long is dead.
- * `local` governs local and pi-managed models, `cloud` every hosted provider.
- *
- * The top-level bounds predate the split and still work: they are the `local` budget (a `local`
- * entry wins field by field over them), and while they are set without a `cloud` entry the
- * manager reports once that cloud providers are now governed by `retry.stall.cloud`.
- */
+/** Stream-stall bounds, split by model class: a CPU-served local model legitimately sits silent for minutes while it loads and prefills, a hosted stream that goes quiet that long is dead. `local` governs local and pi-managed models, `cloud` every hosted provider. The top-level bounds predate the split and still work: they are the `local` budget (a `local` entry wins field by field over them), and while they are set without a `cloud` entry the manager reports once that cloud providers are now governed by `retry.stall.cloud`. */
 export interface StreamStallBudgetSettings extends StreamStallSettings {
 	local?: StreamStallSettings;
 	cloud?: StreamStallSettings;
@@ -209,34 +209,6 @@ export interface WarningSettings {
 	anthropicExtraUsage?: boolean; // default: false
 }
 
-export interface SelfModificationSettings {
-	enabled?: boolean; // default: false
-	sourcePath?: string; // Single pi-adaptative source tree path (legacy; still honored)
-	sourcePaths?: string[]; // Ordered candidate source trees; first existing wins. Enables portable WSL/Termux switching from settings alone.
-}
-
-export type AutoLearnThinkingLevel = ThinkingLevel;
-
-export interface AutoLearnSettings {
-	knowledgeMaxUsd?: number; // default: 0.05 metered (API) spend per original owner source per session, extraction and admission combined; subscription spend is held by its plan's usage windows
-	history?: boolean; // default: true; an idle collection pass may read the repository's history for taste proposals
-	historyMaxUsd?: number; // default: 0.25 metered (API) spend at most by one look at the repository's history
-	knowledgeSessionMaxUsd?: number; // default: 0.50 cumulative metered (API) collection spend per session, retained across restarts
-	announce?: boolean; // default: true; tell the owner on screen when automatic collection learns or updates a fact
-	knowledgeIdleDelayMs?: number; // default: 2000 before collecting original owner knowledge while idle
-	knowledgeMaxSourcesPerPass?: number; // default: 4 sources before yielding back to the session
-	enabled?: boolean; // default: true for automatic learning; manual runs have their own admission checks
-	model?: string; // "active" or omitted uses the current session model; otherwise a pi --model pattern
-	thinkingLevel?: AutoLearnThinkingLevel; // default: low for background learner subprocesses
-	leaseMinutes?: number; // default: 90 for background learner state leases
-	maxConcurrentLearners?: number; // preset default: 1 per session tenant
-	applyHighConfidence?: boolean; // default: false unless the learning extension config opts in
-	reflectionReview?: boolean; // default: true when Auto Learn is enabled - include one root-session cue on eligible external turns; completed-turn signals coalesce
-	complexTaskToolCalls?: number; // default: 12 tool calls classify a completed turn as complex
-}
-
-export type AutonomyMode = "off" | "safe" | "balanced" | "full";
-
 export interface AutonomySettings {
 	mode?: AutonomyMode; // default: off; presets drive Auto Learn/reflection without many knobs
 	maxStallTurns?: number; // default: 20; unchanged-turn threshold that forces a different autonomous recovery approach
@@ -251,21 +223,10 @@ export interface FailoverSettings {
 }
 
 export const MODEL_ROUTER_SELECTION_MODES = ["manual", "auto", "hybrid"] as const;
-/**
- * How the router picks the exact model for a tier. `manual`: the operator's per-tier pins only
- * (legacy behavior, the default for existing installs). `auto`: the router decides the tier and
- * then selects the exact model adaptively from the candidate pool. `hybrid`: a pinned tier wins,
- * an unpinned tier selects automatically.
- */
+/** How the router picks the exact model for a tier. `manual`: the operator's per-tier pins only (legacy behavior, the default for existing installs). `auto`: the router decides the tier and then selects the exact model adaptively from the candidate pool. `hybrid`: a pinned tier wins, an unpinned tier selects automatically. */
 export type ModelRouterSelectionMode = (typeof MODEL_ROUTER_SELECTION_MODES)[number];
 
-/**
- * Preference applied inside the candidate pool AFTER hard admission. `subscription-first` (the default) is a rule:
- * while any subscription-backed model is admitted for a tier, a metered (API key) model is not chosen for it, whatever its
- * evidence; metered models are chosen only when no subscription model is admitted. `balanced` keeps the evidence ranking
- * alone. Preference is never authority: it cannot override auth, quota, tool incompatibility, a fitness gate, a manual
- * pin or the pool boundary, and an owner's explicit pin or instruction to use an API model is honoured.
- */
+/** Preference applied inside the candidate pool AFTER hard admission. `subscription-first` (the default) is a rule: while any subscription-backed model is admitted for a tier, a metered (API key) model is not chosen for it, whatever its evidence; metered models are chosen only when no subscription model is admitted. `balanced` keeps the evidence ranking alone. Preference is never authority: it cannot override auth, quota, tool incompatibility, a fitness gate, a manual pin or the pool boundary, and an owner's explicit pin or instruction to use an API model is honoured. */
 export const MODEL_ROUTER_POOL_PREFERENCES = ["subscription-first", "balanced"] as const;
 export type ModelRouterPoolPreference = (typeof MODEL_ROUTER_POOL_PREFERENCES)[number];
 
@@ -299,10 +260,7 @@ export type ResolvedModelRouterSettings = ModelRouterSettings &
 
 /** The host proof sheet shown with every finished result (a goal completion, a worker result, a plan result). */
 export interface ProofSheetSettings {
-	/**
-	 * Results waiting for the owner's review (delivered since the owner's last own message) at which one notice says new
-	 * work is piling up faster than it is reviewed. Informational only: nothing is held. 0 turns the notice off. Default 5.
-	 */
+	/** Results waiting for the owner's review (delivered since the owner's last own message) at which one notice says new work is piling up faster than it is reviewed. Informational only: nothing is held. 0 turns the notice off. Default 5. */
 	reviewWaitingNoticeAt?: number;
 }
 
@@ -324,10 +282,7 @@ export interface ProactivitySettings {
 	activeWork?: ActiveWorkProactivitySettings;
 }
 
-/**
- * What the owner does with delivered notes (`proactivity.feedback`): a topic whose notes go unanswered or are declined
- * `suppressAfter` times in a row is set aside. Read only from the global and directory-profile layers.
- */
+/** What the owner does with delivered notes (`proactivity.feedback`): a topic whose notes go unanswered or are declined `suppressAfter` times in a row is set aside. Read only from the global and directory-profile layers. */
 export interface ProactivityFeedbackSettings {
 	enabled?: boolean; // default: true — false judges no reply and sets no topic aside
 	suppressAfter?: number; // default: 2 (1..10) — unanswered or declined notes in a row that set a topic aside
@@ -336,10 +291,7 @@ export interface ProactivityFeedbackSettings {
 
 export type ResolvedProactivityFeedbackSettings = Required<ProactivityFeedbackSettings>;
 
-/**
- * Acting ahead on the owner's own failing CI (`proactivity.actAhead`): a worker in a throwaway lane drafts a fix the static
- * check validates. Read only from the global and directory-profile layers; the project's own settings never configure it.
- */
+/** Acting ahead on the owner's own failing CI (`proactivity.actAhead`): a worker in a throwaway lane drafts a fix the static check validates. Read only from the global and directory-profile layers; the project's own settings never configure it. */
 export interface ActAheadSettings {
 	enabled?: boolean; // default: true — false starts no attempt
 	validate?: "static" | "command"; // default: "static" — the project's declared static check; "command" runs `command`
@@ -352,9 +304,7 @@ export interface ActAheadSettings {
 
 export type ResolvedActAheadSettings = Required<Omit<ActAheadSettings, "command">> & Pick<ActAheadSettings, "command">;
 
-/**
- * Empirically grounded problem-solving nudges while background work runs and the foreground model is idle.
- */
+/** Empirically grounded problem-solving nudges while background work runs and the foreground model is idle. */
 export interface ActiveWorkProactivitySettings {
 	enabled?: boolean; // default: true — false injects no active-work angle nudges
 	idleDelayMs?: number; // default: 8000 (1000..120000) — short foreground idle delay while work executes
@@ -364,10 +314,7 @@ export interface ActiveWorkProactivitySettings {
 
 export type ResolvedActiveWorkProactivitySettings = Required<ActiveWorkProactivitySettings>;
 
-/**
- * One registered channel's admission policy (`channels.<name>`). Read only from the global and directory-profile layers;
- * a channel without one is never started.
- */
+/** One registered channel's admission policy (`channels.<name>`). Read only from the global and directory-profile layers; a channel without one is never started. */
 export interface ChannelPolicySettings {
 	mode?: "ignore" | "explicit"; // default: "ignore" — "explicit" starts the provider and admits only `allowedSenders`
 	allowedSenders?: (string | number)[]; // provider sender ids whose verified messages may start a turn (at most 50); a whole number reads as its digits
@@ -402,11 +349,7 @@ export interface RoutineAwaySettings {
 	autostart?: RoutineAwayAutostart; // default: "notify" — read from the owner's global and directory settings only
 }
 
-/**
- * Whether the daemon starts with the owner's login: `on` installs the user service (systemd --user, launchd, Task
- * Scheduler) at the next session start or routine save, `notify` tells the owner once how to enable it and installs
- * nothing, `off` says nothing.
- */
+/** Whether the daemon starts with the owner's login: `on` installs the user service (systemd --user, launchd, Task Scheduler) at the next session start or routine save, `notify` tells the owner once how to enable it and installs nothing, `off` says nothing. */
 export type RoutineAwayAutostart = "off" | "notify" | "on";
 
 export type ResolvedRoutineAwaySettings = Required<Omit<RoutineAwaySettings, "autostart">>;
@@ -437,22 +380,10 @@ export interface ResearchLaneSettings {
 export type ResolvedResearchLaneSettings = Required<Omit<ResearchLaneSettings, "model" | "profile" | "systemPrompt">> &
 	Pick<ResearchLaneSettings, "model" | "profile" | "systemPrompt">;
 
-/**
- * How a worker's thinking level is derived when nothing pins it: `step_down` runs workers one notch
- * below the foreground level (xhigh -> high), `inherit` copies the foreground level. Measured
- * 2026-09-11: workers inherited xhigh, and a wave of five to seven workers each spending the
- * foreground's full reasoning budget at once was the largest single source of shared-account load.
- */
+/** How a worker's thinking level is derived when nothing pins it: `step_down` runs workers one notch below the foreground level (xhigh -> high), `inherit` copies the foreground level. Measured 2026-09-11: workers inherited xhigh, and a wave of five to seven workers each spending the foreground's full reasoning budget at once was the largest single source of shared-account load. */
 export type WorkerThinkingPolicy = "inherit" | "step_down";
 
-/**
- * Which account fresh workers run on when nothing pins their model: `other` routes them to a
- * configured provider the foreground is NOT using (a separate subscription or key, so a worker
- * wave never competes with the owner's own turn for one account's budget), `same` keeps them on the
- * foreground model. `routeProviders` orders the candidates (`provider` or `provider/modelId`);
- * every other authenticated provider follows in catalog order; with no alternative the worker
- * falls back to the foreground model.
- */
+/** Which account fresh workers run on when nothing pins their model: `other` routes them to a configured provider the foreground is NOT using (a separate subscription or key, so a worker wave never competes with the owner's own turn for one account's budget), `same` keeps them on the foreground model. `routeProviders` orders the candidates (`provider` or `provider/modelId`); every other authenticated provider follows in catalog order; with no alternative the worker falls back to the foreground model. */
 export type WorkerAccountPolicy = "other" | "same";
 
 export interface WorkerAccountRouting {
@@ -495,11 +426,6 @@ export type ResolvedWorkerDelegationSettings = Required<
 /** Staleness-propagation policy for worktree-sync; see `core/worktree-sync/codes.ts`. */
 export type WorktreeSyncPolicySetting = "on_land_mandatory" | "overlap_mandatory" | "land_time_only";
 
-export interface CodeModeSettings {
-	enabled?: boolean;
-	surface?: "pure" | "hybrid";
-}
-
 export interface ToolOutputSettings {
 	/** `off` disables every reduction stage for bash and python output. Default `on`. */
 	reduction?: "on" | "off";
@@ -515,10 +441,7 @@ export interface ResolvedToolOutputSettings {
 	rulesFile?: string;
 }
 
-/**
- * The worker fleet's blast-radius bounds (`core/fleet`). How many workers run is computed room (subscription allowance,
- * free memory and heap, ledger headroom); these ceilings only stop a runaway loop.
- */
+/** The worker fleet's blast-radius bounds (`core/fleet`). How many workers run is computed room (subscription allowance, free memory and heap, ledger headroom); these ceilings only stop a runaway loop. */
 export interface FleetSettings {
 	ceiling?: {
 		running?: number; // default: 256; running workers per session
@@ -588,14 +511,7 @@ export interface ToolExecutionSettings {
 
 export type ResolvedToolExecutionSettings = Required<ToolExecutionSettings>;
 
-/**
- * Machine-wide per-provider admission for worker and background provider requests; see
- * `core/provider-admission/`. The foreground lane never waits. No provider is capped by default:
- * the Codex CLI itself applies no per-account request cap (its only concurrency control is the
- * per-session thread limit), and the 2026-09-11
- * census measured per-stream slowdown under shared load but not the number at which a cap pays
- * for itself. By default the ledger only records what is in flight; a limit is an owner choice.
- */
+/** Machine-wide per-provider admission for worker and background provider requests; see `core/provider-admission/`. The foreground lane never waits. No provider is capped by default: the Codex CLI itself applies no per-account request cap (its only concurrency control is the per-session thread limit), and the 2026-09-11 census measured per-stream slowdown under shared load but not the number at which a cap pays for itself. By default the ledger only records what is in flight; a limit is an owner choice. */
 export interface ProviderAdmissionSettings {
 	enabled?: boolean; // default: true
 	limits?: Record<string, number>; // per provider id: in-flight cap for non-foreground lanes; none by default; 0 removes an entry
@@ -605,23 +521,14 @@ export interface ProviderAdmissionSettings {
 
 export type ResolvedProviderAdmissionSettings = Required<ProviderAdmissionSettings>;
 
-/**
- * Source charsets the user states for files the project itself does not declare, as EditorConfig
- * globs relative to the working directory. The harness resolves an undeclared file from its own
- * bytes through the managed Python codec, so this is for the cases content cannot settle: a tree
- * whose legacy charset is not the one detection would infer, or one that must not be inferred at
- * all. Project rules are consulted before global ones, and the first matching glob wins.
- */
+/** Source charsets the user states for files the project itself does not declare, as EditorConfig globs relative to the working directory. The harness resolves an undeclared file from its own bytes through the managed Python codec, so this is for the cases content cannot settle: a tree whose legacy charset is not the one detection would infer, or one that must not be inferred at all. Project rules are consulted before global ones, and the first matching glob wins. */
 export type FileEncodingsSettings = Record<string, string>;
 
 /** The edge (`src/core/autonomy/edge-policy.ts`): operation classes this machine grants standing. */
 export interface EdgeSettings {
 	mode?: "guarded" | "yolo"; // default: guarded; yolo bypasses harness execution permission gates
 	allow?: string[]; // default: all EDGE_CLASSES; an explicit list, including [], replaces the default; unknown names are ignored
-	/**
-	 * Classes a run carrying a third party's words may perform without the owner (default: none). Read only from the
-	 * global and directory-profile settings: a repository's own settings file never grants it.
-	 */
+	/** Classes a run carrying a third party's words may perform without the owner (default: none). Read only from the global and directory-profile settings: a repository's own settings file never grants it. */
 	thirdPartyAllow?: string[];
 	deny?: string[]; // shell-command globs that remain blocked in yolo; empty by default
 	repoTier?: "personal" | "shared" | "client"; // optional repo trust override from global or directory-profile settings
@@ -646,26 +553,6 @@ export interface WindowsShellSettings {
 
 export type ResolvedWindowsShellSettings = Required<WindowsShellSettings>;
 
-export type LearningPolicyLayer = DurableChangeLayer;
-
-export interface LearningPolicySettings {
-	enabled?: boolean; // default: true — main-session reflection routes durable writes through the audited policy
-	autoApplyEnabled?: boolean; // default: true — safe additive/organizational writes may apply without user babysitting
-	confidenceThreshold?: number; // default: 50 (0-100), matching the default reflection-source confidence
-	minObservations?: number; // default: 1 — a main-session reflection may apply a first safe observation
-	allowedAutoApplyLayers?: LearningPolicyLayer[]; // default: ["memory", "skill"] — every other layer stays proposal-first
-	requireRollbackPlan?: boolean; // default: true — durable writes need a rollback plan to auto-apply
-	reflectionSourceConfidence?: number; // default: 50 — trust assigned to single-session reflection cues (0-100)
-	autoApplySupersessions?: boolean; // default: false — a memory_replace/memory_remove (supersedes/deletes an existing fact) stays a proposal even when otherwise eligible, unless explicitly opted in
-	agentsMdMaxLines?: number; // default: 80 — hard line budget for AGENTS.md stewardship (1-in, 1-out above cap)
-	agentsMdMaxBytes?: number; // default: 4096 — hard UTF-8 byte budget for AGENTS.md stewardship
-	agentsMdOverrideDecayThreshold?: number; // default: 3 — rolling-window rule overrides before proposing decay/removal
-	agentsMdOverrideWindowDays?: number; // default: 30 — rolling window in days for override-decay tracking
-	agentsMdRejectionCooldownDays?: number; // default: 30 — suppression window after an owner rejects an AGENTS.md proposal
-}
-
-export type ResolvedLearningPolicySettings = Required<LearningPolicySettings>;
-
 export interface ToolkitSettings {
 	/** The blessed daily-ops scripts run_toolkit_script may execute. Nothing else ever runs. */
 	scripts?: ToolkitScript[];
@@ -685,10 +572,7 @@ export interface AdvisorSettings {
 }
 
 export interface ModelCapabilitySettings {
-	/**
-	 * default: "auto" — derive the tool/lane surface from the model's context window so small open
-	 * models stay usable for chat. "off" disables detection; a class name forces that class.
-	 */
+	/** default: "auto" — derive the tool/lane surface from the model's context window so small open models stay usable for chat. "off" disables detection; a class name forces that class. */
 	mode?: ModelCapabilityMode;
 }
 
@@ -867,12 +751,7 @@ export interface Settings {
 	shellPath?: string; // Custom shell path (e.g., for Cygwin users on Windows)
 	exposeSessionEnvironment?: boolean; // Default true: inject session identity env vars (PI_SESSION_ID, etc.) into shell processes
 	quietStartup?: boolean; // Hide the startup banner and the loaded-resources listing (default: true)
-	/**
-	 * How to treat repository AGENTS.md/CLAUDE.md/GEMINI.md files.
-	 * `"off"` (default): global `~/.pi/agent` files only; do not walk project files.
-	 * `"on-demand"`: opt in for this settings scope — list project paths, do not inject contents.
-	 * Persist per directory (directory overlay), per project (`.pi/settings.json`), or globally.
-	 */
+	/** How to treat repository AGENTS.md/CLAUDE.md/GEMINI.md files. `"off"` (default): global `~/.pi/agent` files only; do not walk project files. `"on-demand"`: opt in for this settings scope — list project paths, do not inject contents. Persist per directory (directory overlay), per project (`.pi/settings.json`), or globally. */
 	projectContextFiles?: "on-demand" | "off";
 	shellCommandPrefix?: string; // Prefix prepended to every bash command (e.g., "shopt -s expand_aliases" for alias support)
 	npmCommand?: string[]; // Command used for npm package lookup/install operations, argv-style (e.g., ["mise", "exec", "node@20", "--", "npm"])
@@ -945,7 +824,7 @@ export interface Settings {
 	websocketConnectTimeoutMs?: number; // WebSocket connect/open handshake timeout in milliseconds; 0 disables it
 }
 
-export type MemorySystem = "okf" | "icm";
+export type { MemorySystem };
 
 export type ThinkingLevel = ModelThinkingLevel;
 
@@ -955,10 +834,7 @@ export interface ProfileDefinitionInput {
 	model?: string;
 	thinking?: ThinkingLevel;
 	modelRouter?: ModelRouterSettings;
-	/**
-	 * Situational identity: a system-prompt prefix injected while this profile is active, so a
-	 * profile becomes a full "situation" = soul + capabilities + model/thinking, switched atomically.
-	 */
+	/** Situational identity: a system-prompt prefix injected while this profile is active, so a profile becomes a full "situation" = soul + capabilities + model/thinking, switched atomically. */
 	soul?: string;
 	resources: ResourceProfileSettings;
 }

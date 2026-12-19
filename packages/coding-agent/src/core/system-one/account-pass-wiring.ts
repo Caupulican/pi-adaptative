@@ -3,7 +3,7 @@
  * session, so resuming a session continues the count instead of asking for the same evidence again.
  */
 
-import type { DecisionLedgerStore } from "../operator-projection/decision-ledger-store.ts";
+import type { DecisionLedgerPort as DecisionLedgerStore } from "../../kernel/orchestration-contracts.ts";
 import type { AccountPassStore } from "./completion-account.ts";
 
 export function accountPassBindings(input: {

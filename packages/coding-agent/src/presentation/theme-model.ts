@@ -7,22 +7,40 @@ import type {
 } from "@caupulican/pi-tui";
 import chalk from "chalk";
 import type { ThinkingLevel } from "../kernel/index.ts";
+import {
+	type ColorMode,
+	setGlobalTheme,
+	THEME_KEY,
+	THEME_KEY_OLD,
+	type ThemeBg,
+	type ThemeColor,
+	type ThemeContract,
+	theme,
+} from "../kernel/presentation-contracts.ts";
 import type { SourceInfo } from "../kernel/source-info.ts";
-import type { ThemeBg, ThemeColor } from "./theme/theme-schema.ts";
 
-export type { ThemeBg, ThemeColor };
+export { type ColorMode, setGlobalTheme, THEME_KEY, THEME_KEY_OLD, type ThemeBg, type ThemeColor, theme };
 
 // ============================================================================
 // Theme Class
 // ============================================================================
 
-export class Theme {
+interface ThemeInternalState {
+	fgColors: Map<ThemeColor, string>;
+	bgColors: Map<ThemeBg, string>;
+	mode: ColorMode;
+}
+
+const themeInternalState = new WeakMap<Theme, ThemeInternalState>();
+
+function themeState(instance: Theme): ThemeInternalState {
+	return themeInternalState.get(instance)!;
+}
+
+export class Theme implements ThemeContract {
 	readonly name?: string;
 	readonly sourcePath?: string;
 	sourceInfo?: SourceInfo;
-	private fgColors: Map<ThemeColor, string>;
-	private bgColors: Map<ThemeBg, string>;
-	private mode: ColorMode;
 
 	constructor(
 		fgColors: Record<ThemeColor, string | number>,
@@ -33,37 +51,37 @@ export class Theme {
 		this.name = options.name;
 		this.sourcePath = options.sourcePath;
 		this.sourceInfo = options.sourceInfo;
-		this.mode = mode;
-		this.fgColors = new Map();
+		const fgMap = new Map<ThemeColor, string>();
 		for (const [key, value] of Object.entries(fgColors) as [ThemeColor, string | number][]) {
-			this.fgColors.set(key, fgAnsi(value, mode));
+			fgMap.set(key, fgAnsi(value, mode));
 		}
-		this.bgColors = new Map();
+		const bgMap = new Map<ThemeBg, string>();
 		for (const [key, value] of Object.entries(bgColors) as [ThemeBg, string | number][]) {
-			this.bgColors.set(key, bgAnsi(value, mode));
+			bgMap.set(key, bgAnsi(value, mode));
 		}
+		themeInternalState.set(this, { fgColors: fgMap, bgColors: bgMap, mode });
 	}
 
 	fg(color: ThemeColor, text: string): string {
 		const ansi = this.getFgAnsi(color);
-		if (this.mode === "none") return text;
+		if (themeState(this).mode === "none") return text;
 		return `${ansi}${text}\x1b[39m`; // Reset only foreground color
 	}
 
 	bg(color: ThemeBg, text: string): string {
 		const ansi = this.getBgAnsi(color);
-		if (this.mode === "none") return text;
+		if (themeState(this).mode === "none") return text;
 		return `${ansi}${text}\x1b[49m`; // Reset only background color
 	}
 
 	/** Optional tones (`mdBold`, `mdItalic`, `mdReference`) exist only when the theme defines them. */
 	hasFg(color: ThemeColor): boolean {
-		return this.fgColors.has(color);
+		return themeState(this).fgColors.has(color);
 	}
 
 	/** Optional surfaces (diff rows) exist only when the theme defines them. */
 	hasBg(color: ThemeBg): boolean {
-		return this.bgColors.has(color);
+		return themeState(this).bgColors.has(color);
 	}
 
 	bold(text: string): string {
@@ -87,19 +105,19 @@ export class Theme {
 	}
 
 	getFgAnsi(color: ThemeColor): string {
-		const ansi = this.fgColors.get(color);
+		const ansi = themeState(this).fgColors.get(color);
 		if (ansi === undefined) throw new Error(`Unknown theme color: ${color}`);
 		return ansi;
 	}
 
 	getBgAnsi(color: ThemeBg): string {
-		const ansi = this.bgColors.get(color);
+		const ansi = themeState(this).bgColors.get(color);
 		if (ansi === undefined) throw new Error(`Unknown theme background color: ${color}`);
 		return ansi;
 	}
 
 	getColorMode(): ColorMode {
-		return this.mode;
+		return themeState(this).mode;
 	}
 
 	getThinkingBorderColor(level: ThinkingLevel): (str: string) => string {
@@ -134,25 +152,7 @@ export class Theme {
 // Global Theme Instance
 // ============================================================================
 
-// Use globalThis to share theme across module loaders (tsx + jiti in dev mode)
-export const THEME_KEY = Symbol.for("@caupulican/pi-adaptative:theme");
-
-export const THEME_KEY_OLD = Symbol.for("@mariozechner/pi-coding-agent:theme");
-
-// Export theme as a getter that reads from globalThis
-// This ensures all module instances (tsx, jiti) see the same theme
-export const theme: Theme = new Proxy({} as Theme, {
-	get(_target, prop) {
-		const t = (globalThis as Record<symbol, Theme>)[THEME_KEY];
-		if (!t) throw new Error("Theme not initialized. Call initTheme() first.");
-		return (t as unknown as Record<string | symbol, unknown>)[prop];
-	},
-});
-
-export function setGlobalTheme(t: Theme): void {
-	(globalThis as Record<symbol, Theme>)[THEME_KEY] = t;
-	(globalThis as Record<symbol, Theme>)[THEME_KEY_OLD] = t;
-}
+// Global theme proxy and keys live in `kernel/presentation-contracts.ts` (re-exported above).
 
 /**
  * Highlight code with syntax coloring based on file extension or language.
@@ -345,15 +345,12 @@ export function getSettingsListTheme(): SettingsListTheme {
 	};
 }
 
-import type { ColorDepth } from "@caupulican/pi-tui";
 import {
 	ansi256ToHex,
 	ANSI_256_CUBE_LEVELS as CUBE_VALUES,
 	ANSI_256_GRAY_LEVELS as GRAY_VALUES,
 } from "../utils/ansi-colors.ts";
 import { detectCodeLanguage, highlight, supportsLanguage } from "../utils/syntax-highlight.ts";
-
-export type ColorMode = ColorDepth;
 
 // ============================================================================
 // Color Utilities

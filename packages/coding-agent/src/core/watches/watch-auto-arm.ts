@@ -1,40 +1,12 @@
-/**
- * The host's own arming of the session's waits on what its tool calls start outside it: a `git push` from the session's
- * checkout arms a `ci` watch on each commit it pushed (while the host's CI source follows the checkout, and unless the CI
- * workflow's triggers settle that it does not run for the push, which the armer is told instead), a pushed version
- * tag a `release` watch, and a `gh workflow run` or a release script (`npm run release*` and its pnpm, yarn and bun
- * forms) a `github_run` watch on each Actions run URL its output names that GitHub created after the call began (a run or a
- * release only while the host offers its reader of GitHub). A `gh workflow run` whose output names no run (older gh
- * prints none) is followed by listing that workflow's dispatched runs created since the call began, a few times over two
- * minutes, until GitHub lists one. A pushed tag whose release existed before the call arms nothing. Each is armed once per
- * subject and recipient (a subject already watched by a watch that wakes the same recipient is left alone), for whoever
- * made the call: the session, under the authority of the turn the call ran in and charged to the entry it was made at
- * (both read when the call started), or a worker runtime, in its own slots and under ids of its own, its wakes going to
- * it, so a worker is woken by its own watch though the session waits on the same subject. Each tells its result on the
- * owner's phone besides waking its armer, the result told once however many watches wait on its subject (a commit's CI
- * armed though its triggers did not settle a run tells its timeout to the armer only: the owner was promised no result). A call that
- * began before an owner's stop arms nothing after the stop, and nothing of that call is told to anyone once the stop
- * applied, whether the stop refused an arming ({@link OwnerStopArmingRefusal}) or came while the call's arming was in
- * flight ({@link WatchAutoArmPort.stopEnded}): the stop is the owner's decision, not a subject the armer must act on. A
- * session's note told before the stop and not yet taken by a run is taken back from its queue when the stop is applied,
- * and one told while a stop of the bot waits to be taken is held until it is ({@link SessionAutoWatchPort.tellNote}).
- * What was armed, what is still looked for and what was not armed (and why: nothing reads it, it was there before the
- * call, the slots are full) is told to the armer in one note per call, its lines split by whether they ask anything of
- * the armer ({@link WatchAutoArmNote}).
- *
- * Arms are made one call at a time, in the order the calls ended, so two calls naming one subject arm it once; a read of
- * GitHub that waits for a run to be listed waits outside that order. A session's call handed off to the background is read
- * when its task reaches its terminal, from the task's output; a worker's lane hands no call off, and reads each call when
- * its body ends, from its own result.
- */
+/** The host's own arming of the session's waits on what its tool calls start outside it: a `git push` from the session's checkout arms a `ci` watch on each commit it pushed (while the host's CI source follows the checkout, and unless the CI workflow's triggers settle that it does not run for the push, which the armer is told instead), a pushed version tag a `release` watch, and a `gh workflow run` or a release script (`npm run release*` and its pnpm, yarn and bun forms) a `github_run` watch on each Actions run URL its output names that GitHub created after the call began (a run or a release only while the host offers its reader of GitHub). A `gh workflow run` whose output names no run (older gh prints none) is followed by listing that workflow's dispatched runs created since the call began, a few times over two minutes, until GitHub lists one. A pushed tag whose release existed before the call arms nothing. Each is armed once per subject and recipient (a subject already watched by a watch that wakes the same recipient is left alone), for whoever made the call: the session, under the authority of the turn the call ran in and charged to the entry it was made at (both read when the call started), or a worker runtime, in its own slots and under ids of its own, its wakes going to it, so a worker is woken by its own watch though the session waits on the same subject. Each tells its result on the owner's phone besides waking its armer, the result told once however many watches wait on its subject (a commit's CI armed though its triggers did not settle a run tells its timeout to the armer only: the owner was promised no result). A call that began before an owner's stop arms nothing after the stop, and nothing of that call is told to anyone once the stop applied, whether the stop refused an arming ({@link OwnerStopArmingRefusal}) or came while the call's arming was in flight ({@link WatchAutoArmPort.stopEnded}): the stop is the owner's decision, not a subject the armer must act on. A session's note told before the stop and not yet taken by a run is taken back from its queue when the stop is applied, and one told while a stop of the bot waits to be taken is held until it is ({@link SessionAutoWatchPort.tellNote}). What was armed, what is still looked for and what was not armed (and why: nothing reads it, it was there before the call, the slots are full) is told to the armer in one note per call, its lines split by whether they ask anything of the armer ({@link WatchAutoArmNote}). Arms are made one call at a time, in the order the calls ended, so two calls naming one subject arm it once; a read of GitHub that waits for a run to be listed waits outside that order. A session's call handed off to the background is read when its task reaches its terminal, from the task's output; a worker's lane hands no call off, and reads each call when its body ends, from its own result. */
 
 import { execFile } from "node:child_process";
+import { lexShellCommand } from "../../kernel/git-shell-lexer.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { englishText } from "../language/interface-text.ts";
-import { lexShellCommand } from "../objective-execution/git-shell-lexer.ts";
 import { toolCallPushesGitAtCwd } from "../objective-execution/local-commit-delivery.ts";
-import type { SteeredMessage } from "../parent-input-steer.ts";
+import type { SteeredMessage } from "../orchestration/session-contracts.ts";
 import { monotonicNow, OWNER_STOP_CLOCK, type TimerPort } from "../util/timer-port.ts";
 import { NO_CI_SOURCE, NO_READER } from "./github-watch-poller.ts";
 import {
@@ -61,10 +33,7 @@ const RELEASE_DEADLINE_MS = 120 * MINUTE_MS;
 /** Distinct subjects one call's output arms at most; the session's watch slots bound the rest. */
 const MAX_SUBJECTS_PER_CALL = 8;
 const GIT_TIMEOUT_MS = 5_000;
-/**
- * When GitHub is asked again for the run a `gh workflow run` started, after the call ended: GitHub creates a dispatched
- * run a few seconds after accepting the dispatch, so the first listing may hold none yet.
- */
+/** When GitHub is asked again for the run a `gh workflow run` started, after the call ended: GitHub creates a dispatched run a few seconds after accepting the dispatch, so the first listing may hold none yet. */
 const DISPATCH_LISTING_DELAYS_MS = [3_000, 10_000, 30_000, 60_000] as const;
 const DISPATCH_LISTING_TIMEOUT_MS = 60_000;
 
@@ -96,11 +65,7 @@ export interface AutoWatchRequest {
 	readonly ciRunUnknown?: true;
 }
 
-/**
- * Whom an arming answers to, read when the call starts: the session under the authority of the turn the call runs in and
- * the transcript entry it was made at (its wakes are charged to that entry's spend window), so a call read only at its
- * background terminal still arms for the turn that made it; or the worker runtime that made the call.
- */
+/** Whom an arming answers to, read when the call starts: the session under the authority of the turn the call runs in and the transcript entry it was made at (its wakes are charged to that entry's spend window), so a call read only at its background terminal still arms for the turn that made it; or the worker runtime that made the call. */
 export interface AutoArmContext {
 	readonly armer: Extract<SessionWatchArmer, { readonly kind: "auto" | "worker" }>;
 	readonly served?: SessionWatchServed;
@@ -108,15 +73,9 @@ export interface AutoArmContext {
 
 /** The session's watches as the host arms them (`SessionWatchService`, for the session or a worker, telling the owner). */
 export interface WatchAutoArmPort {
-	/**
-	 * How the host reads whether the checkout's CI workflow runs for a push, while its CI source follows the checkout (a
-	 * `ci` watch is read from that source); undefined while it does not.
-	 */
+	/** How the host reads whether the checkout's CI workflow runs for a push, while its CI source follows the checkout (a `ci` watch is read from that source); undefined while it does not. */
 	ciTriggers(): CiPushTriggers | undefined;
-	/**
-	 * The host's reader of GitHub while it offers one: a run or a release watch is read through it, and what a call started
-	 * is told apart through it from what was there before the call.
-	 */
+	/** The host's reader of GitHub while it offers one: a run or a release watch is read through it, and what a call started is told apart through it from what was there before the call. */
 	github(): GithubWatchReader | undefined;
 	armingContext(): AutoArmContext;
 	/** The watch on what `source` names that wakes `armer`'s recipient (the session, or that worker runtime), live or ended. */
@@ -132,21 +91,11 @@ export interface WatchAutoArmPort {
 
 /** The session's own watches as the host arms them after the session's calls, its notes told through them. */
 export interface SessionAutoWatchPort extends WatchAutoArmPort {
-	/**
-	 * Tells the session the note on its call begun at `callStartedAt`, queued through `steer`
-	 * (`SessionWatchService.tellArmingNote`): held while an owner's stop of the bot waits to be taken, and taken back from
-	 * the session's queue by a stop applied that ends the call's work, since neither the stop's abort nor the next run clears
-	 * that queue. Resolves once durable, or with nothing once a stop took it back or dropped it.
-	 */
+	/** Tells the session the note on its call begun at `callStartedAt`, queued through `steer` (`SessionWatchService.tellArmingNote`): held while an owner's stop of the bot waits to be taken, and taken back from the session's queue by a stop applied that ends the call's work, since neither the stop's abort nor the next run clears that queue. Resolves once durable, or with nothing once a stop took it back or dropped it. */
 	tellNote(callStartedAt: number, steer: () => SteeredMessage): Promise<void>;
 }
 
-/**
- * One note the host tells an armer after a call, its model-facing lines in two parts: `informational` only reports what
- * the host armed or still looks for and asks nothing of the armer, since each armed watch's own wake names its id and its
- * result; `action` names a subject the host left unwatched (or could not arm at all), which the armer waits on itself if
- * its work needs the result. A recipient that can no longer act (a worker whose attempt ended) is told only the second.
- */
+/** One note the host tells an armer after a call, its model-facing lines in two parts: `informational` only reports what the host armed or still looks for and asks nothing of the armer, since each armed watch's own wake names its id and its result; `action` names a subject the host left unwatched (or could not arm at all), which the armer waits on itself if its work needs the result. A recipient that can no longer act (a worker whose attempt ended) is told only the second. */
 export interface WatchAutoArmNote {
 	readonly informational: readonly string[];
 	readonly action: readonly string[];
@@ -161,11 +110,7 @@ export interface WatchAutoArmDeps {
 	/** Undefined where the session holds no watches (before its routine runtime is built, or a session without one). */
 	port(): WatchAutoArmPort | undefined;
 	cwd(): string;
-	/**
-	 * Tells the armer the model-facing note (never an empty one) about the call begun at `callStartedAt` (on
-	 * `OWNER_STOP_CLOCK`); resolves once it is durable, or once an owner's stop that ended the call's work took it back
-	 * or dropped it before any run read it.
-	 */
+	/** Tells the armer the model-facing note (never an empty one) about the call begun at `callStartedAt` (on `OWNER_STOP_CLOCK`); resolves once it is durable, or once an owner's stop that ended the call's work took it back or dropped it before any run read it. */
 	note(note: WatchAutoArmNote, callStartedAt: number): Promise<void>;
 	/** Arming for the call begun at `callStartedAt`, or its note, failed while the session is not disposed: the owner is told. */
 	failed(error: unknown, callStartedAt: number): void;
@@ -177,10 +122,7 @@ interface StartedCall {
 	readonly toolName: string;
 	/** Set when the call starts in a session that holds watches. */
 	readonly context?: AutoArmContext;
-	/**
-	 * When the call began, on the process's monotonic clock (`monotonicNow`): the reader of GitHub places it on GitHub's clock
-	 * (`GithubWatchReader.runsCreatedSince`), so a run or release GitHub created before it was not started by the call.
-	 */
+	/** When the call began, on the process's monotonic clock (`monotonicNow`): the reader of GitHub places it on GitHub's clock (`GithubWatchReader.runsCreatedSince`), so a run or release GitHub created before it was not started by the call. */
 	readonly startedAt: number;
 	/** When the call began on `OWNER_STOP_CLOCK`, the clock an owner's stop is dated on: what it started after a stop is not armed. */
 	readonly stopClockStartedAt: number;
@@ -203,10 +145,7 @@ interface PlannedWatch {
 	readonly caveat?: string;
 }
 
-/**
- * What a call's output was read as: the watches to arm, the subjects armed nowhere and why, the pushed commits CI does
- * not run for, the dispatches looked for.
- */
+/** What a call's output was read as: the watches to arm, the subjects armed nowhere and why, the pushed commits CI does not run for, the dispatches looked for. */
 interface CallPlan {
 	readonly planned: readonly PlannedWatch[];
 	readonly unwatched: readonly string[];
@@ -441,18 +380,12 @@ export class WatchAutoArm {
 			});
 	}
 
-	/**
-	 * A tool call ended: what its output says it started is armed after the arms of the calls that ended before it. A call
-	 * handed off to the background ended with a stub; it is read at its terminal instead ({@link noteTerminal}).
-	 */
+	/** A tool call ended: what its output says it started is armed after the arms of the calls that ended before it. A call handed off to the background ended with a stub; it is read at its terminal instead ({@link noteTerminal}). */
 	noteEnd(toolCallId: string, result: unknown): void {
 		if (!isBackgroundHandoff(result)) this.armAfter(toolCallId, resultText(result));
 	}
 
-	/**
-	 * A call's body ended with `result`, as a lane reports its calls (`LaneToolExecutionObserver.end`): a lane hands no call
-	 * off to the background, so its result is the call's own output and is read whatever it holds.
-	 */
+	/** A call's body ended with `result`, as a lane reports its calls (`LaneToolExecutionObserver.end`): a lane hands no call off to the background, so its result is the call's own output and is read whatever it holds. */
 	noteFinished(toolCallId: string, result: unknown): void {
 		this.armAfter(toolCallId, resultText(result));
 	}
@@ -564,12 +497,7 @@ export class WatchAutoArm {
 			: [`The host armed no watch on: ${missed.join("; ")}. Wait on it yourself if your work needs its result.`];
 	}
 
-	/**
-	 * Tells the armer the note on `call`, without holding the arms of later calls: it may land only at a later boundary.
-	 * Nothing is told of a call an owner's stop ended, whichever armer made it: checked here when the note is told, and
-	 * for a note told before the stop, by its armer's own path (the session's takes it back from its queue when the stop
-	 * is applied, `SessionAutoWatchPort.tellNote`; a worker's is its attempt's to read, failed once that stops reading, `worker-host-tools.ts`).
-	 */
+	/** Tells the armer the note on `call`, without holding the arms of later calls: it may land only at a later boundary. Nothing is told of a call an owner's stop ended, whichever armer made it: checked here when the note is told, and for a note told before the stop, by its armer's own path (the session's takes it back from its queue when the stop is applied, `SessionAutoWatchPort.tellNote`; a worker's is its attempt's to read, failed once that stops reading, `worker-host-tools.ts`). */
 	private tell(call: StartedCall, note: WatchAutoArmNote): void {
 		if ((note.informational.length === 0 && note.action.length === 0) || this.silenced(call)) return;
 		void this.deps.note(note, call.stopClockStartedAt).catch((error: unknown) => {
@@ -577,11 +505,7 @@ export class WatchAutoArm {
 		});
 	}
 
-	/**
-	 * Asks GitHub, after the next delay, for the runs of a dispatched workflow created since the call began, outside the
-	 * arming order; the oldest one no watch of the session holds yet is armed in that order. Asked again after each delay
-	 * until one is listed, then the armer is told none was.
-	 */
+	/** Asks GitHub, after the next delay, for the runs of a dispatched workflow created since the call began, outside the arming order; the oldest one no watch of the session holds yet is armed in that order. Asked again after each delay until one is listed, then the armer is told none was. */
 	private followDispatch(call: StartedCall, dispatch: DispatchedWorkflow, attempt: number): void {
 		const port = this.deps.port();
 		const delay = DISPATCH_LISTING_DELAYS_MS[attempt];
@@ -647,13 +571,7 @@ export class WatchAutoArm {
 		});
 	}
 
-	/**
-	 * The subjects a call's output names, at most {@link MAX_SUBJECTS_PER_CALL}, each once: a commit's CI only while the CI
-	 * source follows the checkout and unless its workflow's triggers settle that it does not run for the push, a run or a
-	 * release only while the host offers its reader of GitHub, so no watch is armed that nothing can read or that cannot
-	 * fire; a run only when GitHub created it after the call began, a tag's release only when none existed before it.
-	 * Every subject left out is named with why, and a commit CI was not known to run for is armed with why.
-	 */
+	/** The subjects a call's output names, at most {@link MAX_SUBJECTS_PER_CALL}, each once: a commit's CI only while the CI source follows the checkout and unless its workflow's triggers settle that it does not run for the push, a run or a release only while the host offers its reader of GitHub, so no watch is armed that nothing can read or that cannot fire; a run only when GitHub created it after the call began, a tag's release only when none existed before it. Every subject left out is named with why, and a commit CI was not known to run for is armed with why. */
 	private async plan(call: StartedCall, output: string, port: WatchAutoArmPort): Promise<CallPlan> {
 		const planned = new Map<string, PlannedWatch>();
 		const unwatched: string[] = [];

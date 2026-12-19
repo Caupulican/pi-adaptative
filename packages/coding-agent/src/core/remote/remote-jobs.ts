@@ -1,13 +1,4 @@
-/**
- * A session's remote work placement: the placer client, the job runner, the roster's words from facts and the fleet's
- * remote room, composed once per session and owned by its hub controller. Nothing here starts until the owner linked
- * this machine (a hub turned on, a hub joined, or a peer allowed to place jobs); then it starts watchers and a lock
- * only, never a child process. The session's worker ports reach it from the background lane controller.
- *
- * The roster's words come from facts that change under this session: the fleet's machine records, the job stores and
- * the link's settings. Each change reaches the roster through a watch (`DirectoryWatch`, `FleetMachines`), never by a
- * poll; a running job's duration is re-read on a one-minute alarm while a job runs.
- */
+/** A session's remote work placement: the placer client, the job runner, the roster's words from facts and the fleet's remote room, composed once per session and owned by its hub controller. Nothing here starts until the owner linked this machine (a hub turned on, a hub joined, or a peer allowed to place jobs); then it starts watchers and a lock only, never a child process. The session's worker ports reach it from the background lane controller. The roster's words come from facts that change under this session: the fleet's machine records, the job stores and the link's settings. Each change reaches the roster through a watch (`DirectoryWatch`, `FleetMachines`), never by a poll; a running job's duration is re-read on a one-minute alarm while a job runs. */
 
 import { join } from "node:path";
 import type { Api, Model } from "@caupulican/pi-ai";
@@ -19,9 +10,9 @@ import { OWNER_STOPPED_REASON } from "../delegation/worker-fleet-stop.ts";
 import type { RemoteBackendPort, RemoteMachineStatus } from "../fleet/remote-admit.ts";
 import { isLocalExecutionModel } from "../models/model-endpoint.ts";
 import type { OrchestrationEvent } from "../orchestration/contracts.ts";
+import type { SessionCapabilities } from "../orchestration/session-standing.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import type { PlacementCapacitySource } from "../placement/capacity-source.ts";
-import type { SessionCapabilities } from "../session-standing.ts";
 import { isOneOf } from "../util/value-guards.ts";
 import type { RemotePlacementSession } from "./abandoned-placements.ts";
 import { MAX_ADVERT_MODELS, type ModelFact, WIRE_WORD } from "./capabilities.ts";
@@ -72,11 +63,7 @@ export interface RemoteRoomFleet {
 /** A remote task id or a remote lane id: `remote-<jobId>`, with the `:turn:<n>` a placed job's task adds. */
 const REMOTE_TASK_ID = /^remote-([A-Za-z0-9_-]{1,64})(?::turn:\d+)?$/;
 
-/**
- * The job protocol's reason for a fleet cancel: the fleet's own reason (a plan's close, join or step end) when the protocol
- * names it, and `owner` for the owner's stop. A reason it does not name ends the job as `superseded`, and the rename is
- * logged rather than silent.
- */
+/** The job protocol's reason for a fleet cancel: the fleet's own reason (a plan's close, join or step end) when the protocol names it, and `owner` for the owner's stop. A reason it does not name ends the job as `superseded`, and the rename is logged rather than silent. */
 export function jobCancelReasonOf(reasonCode: string): JobCancelReason {
 	if (isOneOf(JOB_CANCEL_REASONS, reasonCode)) return reasonCode;
 	if (reasonCode === OWNER_STOPPED_REASON) return "owner";
@@ -87,10 +74,7 @@ export function jobCancelReasonOf(reasonCode: string): JobCancelReason {
 }
 
 const LOCAL_PROVIDERS = new Set(["ollama", "lmstudio", "llama-cpp", "llamacpp", "vllm", "local"]);
-/**
- * The mark of a bot that lives on another machine (a joined machine's bot rows) and of a job another machine runs: a
- * computer, readable at a glance. The one definition; the interactive bot views re-export it.
- */
+/** The mark of a bot that lives on another machine (a joined machine's bot rows) and of a job another machine runs: a computer, readable at a glance. The one definition; the interactive bot views re-export it. */
 export const REMOTE_MARK = "💻";
 /** How often a roster with a running job re-reads its duration. */
 const ROSTER_TICK_MS = 60_000;
@@ -203,10 +187,7 @@ export class RemoteJobs {
 		);
 	}
 
-	/**
-	 * Starts placement, the roster's watches and the link's runner state once; the runner follows the link from then on
-	 * (`refreshLink`). Idempotent. Nothing here reaches the fleet or builds the worker runtime.
-	 */
+	/** Starts placement, the roster's watches and the link's runner state once; the runner follows the link from then on (`refreshLink`). Idempotent. Nothing here reaches the fleet or builds the worker runtime. */
 	start(): void {
 		if (!this.started) {
 			this.started = true;
@@ -246,10 +227,7 @@ export class RemoteJobs {
 		this.refreshLink();
 	}
 
-	/**
-	 * Arms the runner while the machine is linked, and lets it go once nothing links it: at once when no job runs, else when
-	 * the last running job ends. Called on start and on every change to the link's records.
-	 */
+	/** Arms the runner while the machine is linked, and lets it go once nothing links it: at once when no job runs, else when the last running job ends. Called on start and on every change to the link's records. */
 	refreshLink(): void {
 		if (!this.started) return;
 		if (!this.ports.placementOnly && RemoteJobs.linked(this.agentDir)) this.armRunner();
@@ -347,10 +325,7 @@ export class RemoteJobs {
 		return activeExecutorJobs(this.store, this.timers.now(), loadLinkSettings(this.agentDir).offlineHoldMs);
 	}
 
-	/**
-	 * Gives the session's fleet the room of every advertised machine, once each, so the scheduler sees remote room for a
-	 * plan node or a placed job. Called when the fleet is first reached (`attachFleet`) and on every change of the machines.
-	 */
+	/** Gives the session's fleet the room of every advertised machine, once each, so the scheduler sees remote room for a plan node or a placed job. Called when the fleet is first reached (`attachFleet`) and on every change of the machines. */
 	attachFleet(fleet: RemoteRoomFleet): void {
 		if (this.fleet === fleet) return;
 		this.dropBackend();
@@ -359,10 +334,7 @@ export class RemoteJobs {
 		this.syncBackend();
 	}
 
-	/**
-	 * Registers this session's placement backend with the fleet while the machine is linked, so a plan step or a placed job can
-	 * be offered to a linked machine; once no link is left, the backend is removed and nothing is offered.
-	 */
+	/** Registers this session's placement backend with the fleet while the machine is linked, so a plan step or a placed job can be offered to a linked machine; once no link is left, the backend is removed and nothing is offered. */
 	private syncBackend(): void {
 		const fleet = this.fleet;
 		// Registration waits for `start`, the only point the link watch that removes it is running.
@@ -378,10 +350,7 @@ export class RemoteJobs {
 		this.offers.clear();
 	}
 
-	/**
-	 * The fleet's view of a linked machine: linked, held and online from the link's records and the machine's record; the job
-	 * offer is prepared here and committed by the fleet's admit. A remote task or lane id is cancelled here, never locally.
-	 */
+	/** The fleet's view of a linked machine: linked, held and online from the link's records and the machine's record; the job offer is prepared here and committed by the fleet's admit. A remote task or lane id is cancelled here, never locally. */
 	private backendPort(): RemoteBackendPort {
 		return {
 			status: (machineId) => this.status(machineId),
@@ -459,10 +428,7 @@ export class RemoteJobs {
 		}
 	}
 
-	/**
-	 * Jobs this machine placed on `machineId` that have not ended: the readable records, and the unreadable records its file names
-	 * for it. An unreadable record may be open, so it is counted; its words and creation time are unknown.
-	 */
+	/** Jobs this machine placed on `machineId` that have not ended: the readable records, and the unreadable records its file names for it. An unreadable record may be open, so it is counted; its words and creation time are unknown. */
 	private openJobsOn(machineId: string): {
 		readonly records: readonly PlacerJobRecord[];
 		readonly unreadable: number;

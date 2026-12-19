@@ -17,7 +17,7 @@ import {
 	type RouterCalibrationRow,
 } from "../../core/model-router/calibration.ts";
 import { formatRoutePreview } from "../../core/model-router/route-preview.ts";
-import type { SettingsManager } from "../../core/settings-manager.ts";
+import type { SettingsManager } from "../../core/settings/settings-manager.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { modelsForDisplay } from "../../presentation/model-catalog.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";

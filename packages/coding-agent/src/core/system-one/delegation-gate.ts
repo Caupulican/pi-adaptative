@@ -15,13 +15,11 @@
 
 import nodePath from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { interfaceText } from "../../kernel/interface-text-port.ts";
+import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
+import type { SessionStandingRef as SessionStanding } from "../../kernel/l2b-tool-ports.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { getToolExecutionKey } from "../../kernel/tool-failure-memory.ts";
-import { commandFromToolArgs } from "../acquisition/acquisition-boundary.ts";
-import { botHomeOf } from "../bots/bot-home.ts";
-import { instructionFilePlaces, type WorkerCeilingSource } from "../delegation/worker-parent-ceiling.ts";
-import { interfaceText } from "../language/interface-text.ts";
-import type { SessionStanding } from "../session-standing.ts";
 import { CONFIG_DIR_NAME } from "../storage/runtime-config.ts";
 import { evidencedAnswer, noulProbability } from "./answer-acceptance.ts";
 import {
@@ -76,7 +74,15 @@ export interface DelegationGateDeps {
 }
 
 /** What {@link orchestrationDirectoriesOf} reads of a session: a bot's held tools and confinement name where it writes. */
-export interface DirectorySource extends Pick<WorkerCeilingSource, "getSessionConfinement" | "getForegroundToolNames"> {
+export interface DirectorySource {
+	getSessionConfinement():
+		| {
+				readonly readRoots?: readonly string[];
+				readonly writeRoots?: readonly string[];
+				readonly deniedRoots?: readonly string[];
+		  }
+		| undefined;
+	getForegroundToolNames(): readonly string[];
 	/** What the session is: a bot's standing names the home that is its own. */
 	readonly sessionStanding: SessionStanding;
 	getAgentDir(): string;
@@ -96,7 +102,10 @@ export function orchestrationDirectoriesOf(session: DirectorySource): string[] {
 	const configDir = nodePath.join(session.getCwd(), CONFIG_DIR_NAME);
 	if (standing.kind !== "bot")
 		return [session.getSessionManager().getStorageRoots().orchestrationHome.homeDir, configDir];
-	return [botHomeOf(session.getAgentDir(), standing.agentId).dir, ...instructionFilePlaces(session, configDir)];
+	return [
+		getL2bRuntimePort().botHomeOf(session.getAgentDir(), standing.agentId).dir,
+		...getL2bRuntimePort().instructionFilePlaces(session, configDir),
+	];
 }
 
 export interface DelegationRefusal {
@@ -128,7 +137,8 @@ export class DelegationGate {
 			return operation ? this.refusal(operation) : undefined;
 		}
 		const engine = this.deps.getEngine();
-		const command = toolName === "run_process" ? processArgv(args)?.join(" ") : commandFromToolArgs(args);
+		const command =
+			toolName === "run_process" ? processArgv(args)?.join(" ") : getL2bRuntimePort().commandFromToolArgs(args);
 		if (!engine || !command) return undefined;
 		const { verdicts, assertCurrent } = this.turns.current(this.deps);
 		const key = `${toolName}\u0000${getToolExecutionKey(toolName, args)}`;

@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
-import { enforceSessionEdge, type SessionEdgeDeps } from "../src/core/agent-session-edge.ts";
 import { createCiAttemptTerminalEvent } from "../src/core/events/host-event-contract.ts";
+import { enforceSessionEdge, type SessionEdgeDeps } from "../src/core/orchestration/agent-session-edge.ts";
 import { ROUTINE_COMPLETION_TYPE } from "../src/core/routines/routine-parent-input.ts";
 import { RunTurnOrigin, type TurnAuthority } from "../src/core/turn-origin.ts";
 import {

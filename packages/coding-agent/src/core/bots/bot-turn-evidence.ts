@@ -1,9 +1,9 @@
 /** Bot answers are bounded by persisted outside inputs, even when compaction dropped the input from live context. */
 import { assistantAnswerTextParts } from "../../kernel/assistant-answer.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
+import { entryTurnOrigin, isOutsideInputKind } from "../../kernel/turn-origin.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
-import { entryTurnOrigin, isOutsideInputKind } from "../turn-origin.ts";
 
 export interface BotTurnEvidence {
 	readonly origin: TurnOriginRecord;

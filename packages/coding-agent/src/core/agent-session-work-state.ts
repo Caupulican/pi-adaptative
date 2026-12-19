@@ -15,18 +15,18 @@ import {
 import { isInterruptedAssistantStopReason } from "./agent-session-contracts.ts";
 import { isActiveLaneStatus, type LaneRecord } from "./autonomy/lane-tracker.ts";
 import type { BackgroundLaneController } from "./background-lane-controller.ts";
-import type { RunningAttemptWaitOutcome } from "./background-lane-deps.ts";
-import type { BackgroundToolTaskController } from "./background-tool-task-controller.ts";
+import type { BackgroundToolTaskController } from "./execution/background-tool-task-controller.ts";
+import type { SessionSemanticPlaneController } from "./execution/session-semantic-plane-controller.ts";
 import type { ForegroundRecoveryController } from "./foreground-recovery-controller.ts";
 import { DEFAULT_GOAL_WORKER_WAIT_MS, EXPIRED_WORKER_RECHECK_MS } from "./goals/goal-continuation-defaults.ts";
 import type { GoalSessionController } from "./goals/goal-session-controller.ts";
 import { type GoalState, isGoalExecutionActive } from "./goals/goal-state.ts";
 import { ObjectiveExecutionInterruptedError } from "./objective-execution/current-objective-execution.ts";
 import type { ObjectiveWaitContext } from "./objective-execution/objective-route-execution.ts";
+import type { RunningAttemptWaitOutcome } from "./orchestration/background-lane-deps.ts";
 import { getResumableHumanInputSnapshot } from "./orchestration/human-input.ts";
 import type { TaskRuntimeProjection } from "./orchestration/task-runtime.ts";
 import { isLeasedOrRunningAttemptStatus } from "./orchestration/task-runtime-state.ts";
-import type { SessionSemanticPlaneController } from "./session-semantic-plane-controller.ts";
 
 export interface AgentSessionWorkStatePorts {
 	getForegroundActivity(): { sessionId: string; epoch?: number; busy: boolean };

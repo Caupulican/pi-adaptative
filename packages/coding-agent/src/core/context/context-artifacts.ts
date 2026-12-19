@@ -1,23 +1,4 @@
-/**
- * Artifact store abstraction (Phase 2): stable refs for raw large payloads, kept out of
- * band from prompt context. This module defines the `ArtifactStore` interface plus two
- * implementations: an in-memory one for tests, and `createFileArtifactStore` (session-
- * scoped, filesystem-backed). A SQLite-backed implementation waits until the Phase M0
- * storage-authority/location/concurrency decisions are accepted (see
- * docs/context-management-rework/memory-architecture.md).
- *
- * `createFileArtifactStore` is wired into live grep/find tool construction in
- * agent-session.ts (session-scoped under `<agentDir>/work/context/sessions/<sessionId>/artifacts/`).
- * References are registered at pack time; when context-gc evicts the corresponding grep/find tool
- * result, the reference passes to the retained context original that still cites the artifact, or is
- * released when no original is kept (opportunistic, conservative cleanup), with a
- * best-effort dispose-time sweep for zero-reference artifacts. A background tool task's
- * output artifact is cited by its terminal record on the session branch, so its holder is
- * never released while the session's store lives (the context-store retention sweep bounds it
- * across sessions, not within a live, leased one). A forked session reads the artifacts its
- * inherited records cite through `createLineageArtifactStore`. Payloads are retrievable
- * out of band via the artifact_retrieve tool (context/artifact-retrieval.ts).
- */
+/** Artifact store abstraction (Phase 2): stable refs for raw large payloads, kept out of band from prompt context. This module defines the `ArtifactStore` interface plus two implementations: an in-memory one for tests, and `createFileArtifactStore` (session- scoped, filesystem-backed). A SQLite-backed implementation waits until the Phase M0 storage-authority/location/concurrency decisions are accepted (see docs/context-management-rework/memory-architecture.md). `createFileArtifactStore` is wired into live grep/find tool construction in agent-session.ts (session-scoped under `<agentDir>/work/context/sessions/<sessionId>/artifacts/`). References are registered at pack time; when context-gc evicts the corresponding grep/find tool result, the reference passes to the retained context original that still cites the artifact, or is released when no original is kept (opportunistic, conservative cleanup), with a best-effort dispose-time sweep for zero-reference artifacts. A background tool task's output artifact is cited by its terminal record on the session branch, so its holder is never released while the session's store lives (the context-store retention sweep bounds it across sessions, not within a live, leased one). A forked session reads the artifacts its inherited records cite through `createLineageArtifactStore`. Payloads are retrievable out of band via the artifact_retrieve tool (context/artifact-retrieval.ts). */
 
 import { createHash } from "node:crypto";
 import {
@@ -32,55 +13,33 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import {
+	type ArtifactReadOptions,
+	type ArtifactRecord,
+	type ArtifactStore,
+	type ArtifactWriteRequest,
+	isMissingArtifactMarker,
+	type MissingArtifactMarker,
+	type MissingArtifactReason,
+} from "../../kernel/l2b-context-ports.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedTextFileSync } from "../util/bounded-file.ts";
 import { type ContextArtifactRef, estimateLineCount } from "./context-item.ts";
 
-export interface ArtifactWriteRequest {
-	kind: ContextArtifactRef["kind"];
-	content: string;
-	toolName?: string;
-	command?: string;
-	path?: string;
-	sessionEntryId?: string;
-	createdAtTurn: number;
-	reproducible: boolean;
-}
-
-export interface ArtifactRecord {
-	ref: ContextArtifactRef;
-	content: string;
-}
-
-export interface ArtifactReadOptions {
-	/** Hard payload byte limit, enforced before allocating or reading payload contents. */
-	maxBytes: number;
-}
-
-/** Unavailable preserves read/corruption failures; it is not evidence of absence. */
-export type MissingArtifactReason = "not_found" | "cleaned_up" | "unavailable";
-
-export interface MissingArtifactMarker {
-	id: string;
-	missing: true;
-	reason: MissingArtifactReason;
-}
-
-export function isMissingArtifactMarker(value: ArtifactRecord | MissingArtifactMarker): value is MissingArtifactMarker {
-	return (value as MissingArtifactMarker).missing === true;
-}
+export {
+	type ArtifactReadOptions,
+	type ArtifactRecord,
+	type ArtifactStore,
+	type ArtifactWriteRequest,
+	isMissingArtifactMarker,
+	type MissingArtifactMarker,
+	type MissingArtifactReason,
+};
 
 type ArtifactRefVisitor = (id: string, ref: ContextArtifactRef | undefined) => void;
 
-/**
- * Artifact id for a capture event, not merely a payload: it hashes every ref-defining
- * field (kind, tool/command/path, content, sessionEntryId, createdAtTurn, reproducible).
- * A repeat write with identical content but a different turn or session entry is a
- * distinct capture and must get a distinct id -- otherwise the later capture's metadata
- * would be silently discarded in favor of the first write. Only a truly identical
- * request (same capture, re-submitted) is idempotent under this id.
- */
+/** Artifact id for a capture event, not merely a payload: it hashes every ref-defining field (kind, tool/command/path, content, sessionEntryId, createdAtTurn, reproducible). A repeat write with identical content but a different turn or session entry is a distinct capture and must get a distinct id -- otherwise the later capture's metadata would be silently discarded in favor of the first write. Only a truly identical request (same capture, re-submitted) is idempotent under this id. */
 export function generateArtifactId(
 	request: Pick<
 		ArtifactWriteRequest,
@@ -116,38 +75,6 @@ function createArtifactRef(id: string, request: ArtifactWriteRequest): ContextAr
 		createdAtTurn: request.createdAtTurn,
 		reproducible: request.reproducible,
 	};
-}
-
-export interface ArtifactStore {
-	write(request: ArtifactWriteRequest): ArtifactRecord;
-	read(id: string, options?: ArtifactReadOptions): ArtifactRecord | MissingArtifactMarker;
-	/**
-	 * Metadata-only lookup: the ref if `id` resolves to a live artifact, `undefined`
-	 * otherwise. Never loads the payload -- for the file store this must not touch the
-	 * payload file at all beyond an existence check, so a caller that only needs to know
-	 * "does this still exist, and what are its ref fields" (e.g. a per-turn audit pass)
-	 * never pays the cost of reading potentially large content off disk.
-	 */
-	readRef(id: string): ContextArtifactRef | undefined;
-	/**
-	 * Visit each resolved id once, synchronously and without loading payloads. Visit an
-	 * unavailable id with an undefined ref to preserve its failure across lineage lookups.
-	 * Omit confirmed misses.
-	 */
-	visitRefs?(ids: ReadonlySet<string>, visit: ArtifactRefVisitor): void;
-	has(id: string): boolean;
-	/**
-	 * Register that `holderId` (a context item id, session entry id, etc.) depends on this
-	 * artifact. Returns false if `id` does not exist (never written, or already cleaned
-	 * up) so a caller cannot believe it protected an artifact that was never registered.
-	 * Callers must fail closed (treat the artifact as unprotected) on a false return.
-	 */
-	addReference(id: string, holderId: string): boolean;
-	/** Release a previously registered dependency. Returns true only if a reference was actually removed. */
-	removeReference(id: string, holderId: string): boolean;
-	referenceCount(id: string): number;
-	/** Delete only artifacts with zero active references. Returns the ids actually deleted. */
-	cleanup(): string[];
 }
 
 /** Return request-owned metadata, including when a custom store reuses its records. */
@@ -288,11 +215,7 @@ const META_SUFFIX = ".meta.json";
 const PAYLOAD_SUFFIX = ".payload";
 const REFERENCES_SUFFIX = ".refs";
 
-/**
- * Artifact ids are generated by `generateArtifactId` as a lowercase hex digest. Reject
- * anything else so a caller-supplied id (including one echoed back from model output)
- * can never be used as a path-traversal vector into `baseDir`.
- */
+/** Artifact ids are generated by `generateArtifactId` as a lowercase hex digest. Reject anything else so a caller-supplied id (including one echoed back from model output) can never be used as a path-traversal vector into `baseDir`. */
 function isSafeArtifactId(id: string): boolean {
 	return /^[0-9a-f]{1,64}$/.test(id);
 }
@@ -331,12 +254,7 @@ function isValidArtifactRefShape(value: unknown): value is ContextArtifactRef {
 	);
 }
 
-/**
- * A parsed JSON value can be syntactically valid but semantically garbage (truncated
- * write, hand-edited file, future/incompatible format). Validate shape, not just parse
- * success, so a malformed sidecar can never produce an invalid ref or crash `cleanup()` --
- * it is treated as unusable/missing, the same as a sidecar that doesn't exist.
- */
+/** A parsed JSON value can be syntactically valid but semantically garbage (truncated write, hand-edited file, future/incompatible format). Validate shape, not just parse success, so a malformed sidecar can never produce an invalid ref or crash `cleanup()` -- it is treated as unusable/missing, the same as a sidecar that doesn't exist. */
 function isValidPersistedArtifactMeta(value: unknown): value is PersistedArtifactMeta {
 	if (typeof value !== "object" || value === null) return false;
 	const meta = value as Record<string, unknown>;
@@ -373,11 +291,7 @@ function writeMeta(baseDir: string, id: string, meta: PersistedArtifactMeta): vo
 	writeFileAtomicSync(metaPath(baseDir, id), JSON.stringify(meta));
 }
 
-/**
- * Holder markers are immutable and every reader/writer holds the artifact lock. A direct exclusive
- * create is therefore already complete before it becomes observable; a temp-file rename would add
- * two Windows filesystem operations per holder without improving the visibility contract.
- */
+/** Holder markers are immutable and every reader/writer holds the artifact lock. A direct exclusive create is therefore already complete before it becomes observable; a temp-file rename would add two Windows filesystem operations per holder without improving the visibility contract. */
 function changeReferenceMarker(dir: string, holderId: string, action: "add" | "remove"): boolean {
 	const path = join(dir, sha256Hex(holderId));
 	const marker = lstatSync(path, { throwIfNoEntry: false });
@@ -404,22 +318,7 @@ function referenceMarkerCount(baseDir: string, id: string): number | undefined {
 	}
 }
 
-/**
- * Filesystem-backed `ArtifactStore`: payload and metadata (including reference holder ids)
- * are written to `baseDir` so content, ref fields, and cleanup-protecting references all survive
- * recreating the store (e.g. across a process restart against the same directory) -- unlike the
- * in-memory store, which loses everything when the instance is dropped. Each artifact has a small
- * metadata sidecar plus one hashed holder marker per active reference. Marker updates are O(1) and
- * every lifecycle mutation shares the artifact lock, so foreground/background processes cannot
- * lose ownership through a shared-array read-modify-write race.
- *
- * The one thing that does NOT survive recreation: the missing-artifact reason
- * distinction. A fresh instance has no in-memory record of which ids it personally
- * cleaned up, so a previously-cleaned-up id reads back as "not_found" rather than
- * "cleaned_up" after a restart. This still always returns an explicit missing marker,
- * never fabricated or empty content -- it only affects which of the two reason codes is
- * reported.
- */
+/** Filesystem-backed `ArtifactStore`: payload and metadata (including reference holder ids) are written to `baseDir` so content, ref fields, and cleanup-protecting references all survive recreating the store (e.g. across a process restart against the same directory) -- unlike the in-memory store, which loses everything when the instance is dropped. Each artifact has a small metadata sidecar plus one hashed holder marker per active reference. Marker updates are O(1) and every lifecycle mutation shares the artifact lock, so foreground/background processes cannot lose ownership through a shared-array read-modify-write race. The one thing that does NOT survive recreation: the missing-artifact reason distinction. A fresh instance has no in-memory record of which ids it personally cleaned up, so a previously-cleaned-up id reads back as "not_found" rather than "cleaned_up" after a restart. This still always returns an explicit missing marker, never fabricated or empty content -- it only affects which of the two reason codes is reported. */
 export function createFileArtifactStore(options: FileArtifactStoreOptions): ArtifactStore {
 	const baseDir = options.baseDir;
 	const cleanedUpThisInstance = new Set<string>();
@@ -584,15 +483,7 @@ export function createFileArtifactStore(options: FileArtifactStoreOptions): Arti
 	return store;
 }
 
-/**
- * A forked session's branch carries records its ancestors wrote, and those records cite artifacts
- * that live in the ancestors' stores (a background tool task's terminal output, for example). This
- * store answers lookups from `own` first and falls through to each ancestor store, nearest first, only
- * when the previous answer is a confirmed absence (`not_found` or `cleaned_up`); an `unavailable`
- * read keeps its failure instead of being masked by an ancestor. Every mutation -- writes, holder
- * markers, cleanup -- stays on `own`: an ancestor's artifacts are read through, never adopted, so this
- * session can neither collect nor pin them. Ancestor stores are resolved once, on the first miss.
- */
+/** A forked session's branch carries records its ancestors wrote, and those records cite artifacts that live in the ancestors' stores (a background tool task's terminal output, for example). This store answers lookups from `own` first and falls through to each ancestor store, nearest first, only when the previous answer is a confirmed absence (`not_found` or `cleaned_up`); an `unavailable` read keeps its failure instead of being masked by an ancestor. Every mutation -- writes, holder markers, cleanup -- stays on `own`: an ancestor's artifacts are read through, never adopted, so this session can neither collect nor pin them. Ancestor stores are resolved once, on the first miss. */
 export function createLineageArtifactStore(
 	own: ArtifactStore,
 	resolveAncestors: () => readonly ArtifactStore[],

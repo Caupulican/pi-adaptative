@@ -9,10 +9,10 @@ import {
 	type ReadOnlyShellLaneScope,
 	readOnlyShellViolation,
 } from "../../kernel/tool-contracts/read-only-shell-policy.ts";
+import { READ_ONLY_SHELL_TOOL_NAMES } from "../../kernel/tool-contracts/tool-capability-policy.ts";
 import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
 import { AgentToolPolicyDeniedError } from "../../kernel/types.ts";
 import type { CredentialExposureBoundary } from "../secrets/credential-exposure-guard.ts";
-import { READ_ONLY_SHELL_TOOL_NAMES } from "../tool-capability-policy.ts";
 import type { EnvelopeScopedTool } from "./envelope-enforcement.ts";
 import { laneReadOnlyShellScope, laneReadRoots } from "./lane-shell-scope.ts";
 

@@ -1,21 +1,16 @@
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import type { SemanticDecisionEngine } from "../../kernel/decision/engine.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import * as noticeContracts from "../../kernel/harness-notice-contracts.ts";
 import type { AgentToolCall, BeforeToolCallResult } from "../../kernel/index.ts";
+import type { InterfaceText } from "../../kernel/interface-text-port.ts";
+import { type EditRef as Edit, getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
 import { canonicalPathScopeIdentity, safeRealpathSync } from "../../kernel/path-scope.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { resolvePath } from "../../utils/paths.ts";
-import type { SemanticDecisionEngine } from "../decision/engine.ts";
-import { type HarnessNoticeKind, type HarnessNoticeObservation, wordedNotice } from "../harness-notice.ts";
-import type { InterfaceText } from "../language/interface-text.ts";
 import { configFile, soulLockFile } from "../storage/agent-paths.ts";
 import type { SemanticEvaluationRecord } from "../system-one/semantic-evaluation-ledger.ts";
 import { SYSTEM_ONE_NO_ENGINE_CAUSE } from "../system-one/semantic-plane-health.ts";
-import {
-	applyEditMatchPlanToSource,
-	type Edit,
-	normalizeToLF,
-	planEditsToNormalizedContent,
-} from "../tools/edit-diff.ts";
 import { checkSoulText, DEFAULT_AGENT_NAME, SOUL_FILE_NAME } from "../util/agent-identity.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isNonNullObject } from "../util/value-guards.ts";
@@ -30,25 +25,19 @@ import { clearSoulHold, readSoulHold, type SoulHold, type SoulHoldRead, writeSou
 import { reviewSoulText, type SoulReviewOutcome, soulReviewRefusalReason, soulWriteRejected } from "./soul-review.ts";
 import { type SoulRevision, SoulWatch } from "./soul-watch.ts";
 
-/**
- * The controller is wired as the tool gate of root sessions only: a worker cannot write the agent directory, so only the
- * root agent's writes are reviewed.
- */
+/** Wired as the tool gate of root sessions only (workers cannot write the agent dir). */
 export interface SoulControllerDeps {
 	readonly agentDir: string;
-	/** The session's semantic plane. */
 	readonly systemOne: {
-		/** The recorded System One engine (every evaluation lands on the semantic evaluation ledger); absent while System One is off or no engine is bound. */
 		recordingSemanticEngine(): SemanticDecisionEngine | undefined;
-		/** System One is on and was given a controller or a steering plane; true with no engine bound is a configuration fault. */
 		readonly configured: boolean;
-		/** Every settled System One evaluation of the session; returns the unsubscribe. */
 		onSemanticEvaluation(listener: (record: SemanticEvaluationRecord) => void): () => void;
 	};
-	/** Owner-visible warning. */
 	emitWarning(message: string): void;
-	/** The session's once-per-episode owner notices, a warning where it keeps none (`HarnessNoticeController.observeOrWarn`). */
-	observeHarnessNoticeOrWarn(kind: HarnessNoticeKind, read: () => HarnessNoticeObservation | undefined): void;
+	observeHarnessNoticeOrWarn(
+		kind: noticeContracts.HarnessNoticeKind,
+		read: () => noticeContracts.HarnessNoticeObservation | undefined,
+	): void;
 }
 
 /** Evaluations one identical candidate gets: the first, and one retry after an unsettled answer. */
@@ -170,7 +159,7 @@ function joinNotices(first: string | undefined, second: string | undefined): str
 
 /** The same text, allowing for the line endings the tool preserved. */
 function sameText(left: string, right: string): boolean {
-	return left === right || normalizeToLF(left) === normalizeToLF(right);
+	return left === right || getL2bRuntimePort().normalizeToLF(left) === getL2bRuntimePort().normalizeToLF(right);
 }
 
 function block(reason: string): BeforeToolCallResult {
@@ -197,8 +186,9 @@ function resultingDocument(
 	if (!Array.isArray(args.edits)) return { refusal: "soul.md edits must be inline (no payloadRef)." };
 	if (current === undefined) return { inapplicable: true };
 	try {
-		const plan = planEditsToNormalizedContent(normalizeToLF(current), args.edits as Edit[], path);
-		return { text: applyEditMatchPlanToSource(current, plan, path).sourceContent };
+		const port = getL2bRuntimePort();
+		const plan = port.planEditsToNormalizedContent(port.normalizeToLF(current), args.edits as Edit[], path);
+		return { text: port.applyEditMatchPlanToSource(current, plan, path).sourceContent };
 	} catch {
 		return { inapplicable: true };
 	}
@@ -1056,7 +1046,7 @@ export class SoulController {
 	private tell(scope: SoulNoticeScope, reason: string, line: SoulNoticeLine): void {
 		if (this.told.get(scope) === reason) return;
 		this.told.set(scope, reason);
-		const state = wordedNotice(reason, (catalogue) => line(catalogue.notices.soul, catalogue));
+		const state = noticeContracts.wordedNotice(reason, (catalogue) => line(catalogue.notices.soul, catalogue));
 		this.deps.observeHarnessNoticeOrWarn("soul-review", () => ({ scope, state }));
 	}
 

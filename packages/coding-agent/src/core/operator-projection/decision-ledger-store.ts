@@ -1,15 +1,8 @@
-/**
- * The decision ledger: one SQLite database per agent directory that retains, for every session,
- * the Decision graph's stage transitions and the semantic (System One) evaluations the session ran.
- *
- * Owner decision (2026-09-20): this data is an analysis asset — accuracy, model usage, model fitness —
- * so it is never erased and lives in one database file rather than many scattered files. Rows are
- * keyed by session id (and carry the cwd), so sessions opened in the same project never clash and
- * per-project queries stay one `WHERE`. Writers append; nothing here deletes.
- */
+/** The decision ledger: one SQLite database per agent directory that retains, for every session, the Decision graph's stage transitions and the semantic (System One) evaluations the session ran. Owner decision (2026-09-20): this data is an analysis asset — accuracy, model usage, model fitness — so it is never erased and lives in one database file rather than many scattered files. Rows are keyed by session id (and carry the cwd), so sessions opened in the same project never clash and per-project queries stay one `WHERE`. Writers append; nothing here deletes. */
 
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { getSessionRole, type SessionRole } from "../../kernel/boundary-ports.ts";
 import type { CacheDecisionRecord, CacheObservationRecord, CompactionOutcomeRecord } from "../../kernel/cache-lane.ts";
 import { getParentPid } from "../../kernel/process-identity.ts";
 import { readCacheExpiryPolicy } from "../context/cache-observation-recorder.ts";
@@ -20,8 +13,7 @@ import {
 } from "../memory/owner-preference-attestations.ts";
 import { OBJECTIVE_WAIT_ROUTES } from "../objective-execution/objective-route.ts";
 import type { ObjectiveRouteOrigin } from "../orchestration/dispatch-request-fields.ts";
-import { initializeOrdinaryWorkSchema, OrdinaryWorkStore } from "../ordinary-work-store.ts";
-import { getSessionRole, type SessionRole } from "../session-role.ts";
+import { initializeOrdinaryWorkSchema, OrdinaryWorkStore } from "../orchestration/ordinary-work-store.ts";
 import { constructSqliteDatabase, type SqliteDatabase } from "../storage/sqlite-database.ts";
 import type { SemanticDoubtDecision } from "../system-one/semantic-doubts.ts";
 import type {
@@ -100,23 +92,13 @@ export interface DecisionLedgerSessionRow {
 /** One cache observation together with the session and history that produced it. */
 export type CacheObservationRow = CacheObservationRecord;
 
-/**
- * One priced decision to break (or keep) a provider cache: what was proposed (`kind`, e.g. `gc_pack`),
- * whether it was admitted, why, and the priced saving and cost. `detail` carries the kind's own facts.
- */
+/** One priced decision to break (or keep) a provider cache: what was proposed (`kind`, e.g. `gc_pack`), whether it was admitted, why, and the priced saving and cost. `detail` carries the kind's own facts. */
 export type CacheDecisionRow = CacheDecisionRecord;
 
-/**
- * One applied compaction's measured effect on a lane: the context before and after, and the tokens the
- * summarizer generated. What a compaction on that lane is expected to leave and to cost is learned here.
- */
+/** One applied compaction's measured effect on a lane: the context before and after, and the tokens the summarizer generated. What a compaction on that lane is expected to leave and to cost is learned here. */
 export type CompactionOutcomeRow = CompactionOutcomeRecord;
 
-/**
- * One shell-gate decision: where its answer came from (`jev` asked System One, `cache` reused an effect
- * reading, `outage` System One could not answer), what was decided and how long the call waited. The
- * measurement a cache or a deterministic table is judged by.
- */
+/** One shell-gate decision: where its answer came from (`jev` asked System One, `cache` reused an effect reading, `outage` System One could not answer), what was decided and how long the call waited. The measurement a cache or a deterministic table is judged by. */
 export interface OperationGateDecisionRow {
 	readonly sessionId: string;
 	readonly cwd: string;
@@ -131,11 +113,7 @@ export interface OperationGateDecisionRow {
 	readonly durationMs: number;
 }
 
-/**
- * One worker-supervision verdict and what became of it: the action System One's answers (or the
- * deterministic churn check) led to, whether the control surface accepted it, and the evidence size it
- * rested on. The measurement for how often supervision intervenes and whether the interventions landed.
- */
+/** One worker-supervision verdict and what became of it: the action System One's answers (or the deterministic churn check) led to, whether the control surface accepted it, and the evidence size it rested on. The measurement for how often supervision intervenes and whether the interventions landed. */
 export interface SupervisionActionRow {
 	readonly sessionId: string;
 	readonly cwd: string;
@@ -446,11 +424,7 @@ export class DecisionLedgerStore {
 	get verificationCalibration() {
 		return new verificationSqlite.VerificationCalibrationStore(this.database);
 	}
-	/**
-	 * Every row is keyed by session id, so one row per session saying who wrote it attributes them
-	 * all: a worker session's rows stay in the ledger (it is an analysis asset) but are separable
-	 * from the main session's by role, lane and parent. First write wins; nothing is rewritten.
-	 */
+	/** Every row is keyed by session id, so one row per session saying who wrote it attributes them all: a worker session's rows stay in the ledger (it is an analysis asset) but are separable from the main session's by role, lane and parent. First write wins; nothing is rewritten. */
 	private prepareSessionWrite(sessionId: string | undefined, sql: string) {
 		if (sessionId !== undefined && !this.attributedSessions.has(sessionId)) {
 			const isWorker = sessionId.startsWith("worker:") || sessionId.includes("/worker:");
@@ -804,10 +778,7 @@ export class DecisionLedgerStore {
 		}
 	}
 
-	/**
-	 * Keeps a reading for `cacheKey`. The cache is shared across sessions, but the row names the session that
-	 * last wrote it, so `sessionAttribution(sessionId)` separates a worker's readings from the main session's.
-	 */
+	/** Keeps a reading for `cacheKey`. The cache is shared across sessions, but the row names the session that last wrote it, so `sessionAttribution(sessionId)` separates a worker's readings from the main session's. */
 	writeOperationEffects(
 		cacheKey: string,
 		model: string,
@@ -908,10 +879,7 @@ export class DecisionLedgerStore {
 		).run(sessionId, lane, observedAt, tokensBefore, tokensAfter, outputTokens, basis);
 	}
 
-	/**
-	 * The fixed prefix one worker request sent (its system prompt and tool schemas, in tokens): what a
-	 * worker pays before its brief, learned from what workers actually sent.
-	 */
+	/** The fixed prefix one worker request sent (its system prompt and tool schemas, in tokens): what a worker pays before its brief, learned from what workers actually sent. */
 	recordWorkerPrefix(row: { sessionId: string; lane: string; observedAt: number; prefixTokens: number }): void {
 		this.prepareSessionWrite(
 			row.sessionId,
@@ -969,11 +937,7 @@ export class DecisionLedgerStore {
 		return cacheObservationRows(rows).filter((row) => row.measuredCachePolicy !== undefined);
 	}
 
-	/**
-	 * How many foreground requests the root has taken on each route of `route`'s kind, learned from the
-	 * ledger: the provider responses recorded in the session between that route's decision and the next
-	 * decision there. The median, or undefined before the root has run such a route to its next decision.
-	 */
+	/** How many foreground requests the root has taken on each route of `route`'s kind, learned from the ledger: the provider responses recorded in the session between that route's decision and the next decision there. The median, or undefined before the root has run such a route to its next decision. */
 	learnedRootRouteRequests(route: string): number | undefined {
 		const rows = this.database
 			.statement(
@@ -1012,10 +976,7 @@ export class DecisionLedgerStore {
 			: undefined;
 	}
 
-	/**
-	 * Every recorded history lineage across sessions: its request count and last request time, newest
-	 * first. Rows recorded without a lineage are not counted.
-	 */
+	/** Every recorded history lineage across sessions: its request count and last request time, newest first. Rows recorded without a lineage are not counted. */
 	lineageEpisodes(): RecordedLineage[] {
 		const rows = this.database
 			.statement(

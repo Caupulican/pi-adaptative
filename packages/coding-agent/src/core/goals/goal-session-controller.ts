@@ -8,15 +8,7 @@ import { isContinuationNotAdmitted } from "../../kernel/run-admission.ts";
 import { SessionAppendUncertainError } from "../../kernel/session/session-append-receipt.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
-import type {
-	GoalContinuationLoopOptions,
-	GoalContinuationLoopResult,
-	GoalContinuationOnceOptions,
-	GoalContinuationOnceResult,
-	GoalContinuationTurnOutcome,
-	PromptOptions,
-} from "../agent-session-contracts.ts";
-import { GoalLoopController, goalBudgetExhaustion } from "../goal-loop-controller.ts";
+import { createGoalLoopControllerViaPort, goalBudgetExhaustionViaPort } from "../execution/runtime-ports.ts";
 import type { OwnerEvidenceLedger } from "../learning/owner-evidence-ledger.ts";
 import {
 	assertCurrentGoalObjective,
@@ -31,6 +23,15 @@ import type { ExecutionLoopMode, ObjectiveExecutionController } from "../objecti
 import type { ObjectiveExecutionControllerDeps } from "../objective-execution/objective-execution-controller.ts";
 import { isWaitRecoveryRoute } from "../objective-execution/objective-route-policy.ts";
 import { budgetedTokens } from "../orchestration/capability-gateway.ts";
+import type {
+	GoalContinuationLoopOptions,
+	GoalContinuationLoopResult,
+	GoalContinuationOnceOptions,
+	GoalContinuationOnceResult,
+	GoalContinuationTurnOutcome,
+	GoalLoopControllerPort,
+	PromptOptions,
+} from "../orchestration/session-contracts.ts";
 import { goalObjectiveId } from "../orchestration/work-state-projection.ts";
 import type { TimerSource } from "../util/timer-port.ts";
 import { type ChatGoalAdmission, planExplicitChatGoal } from "./chat-goal-admission.ts";
@@ -181,7 +182,7 @@ export type GoalGuardRecovery = "resumed" | "blocked" | "no_goal";
  */
 export class GoalSessionController {
 	private readonly deps: GoalSessionControllerDeps;
-	private readonly loop: GoalLoopController;
+	private readonly loop: GoalLoopControllerPort;
 	private readonly turns: ReturnType<typeof createGoalTurns>;
 	readonly executionCustody = new GoalExecutionCustody();
 	private executionLease: GoalExecutionLease | undefined;
@@ -209,7 +210,7 @@ export class GoalSessionController {
 				return true;
 			},
 		);
-		this.loop = new GoalLoopController({
+		this.loop = createGoalLoopControllerViaPort({
 			getGoalRuntimeSnapshot: (settings) => this.getRuntimeSnapshot(settings),
 			prompt: async (text, goal, decision) => {
 				const pass = await this.runPass(goal, decision, () => this.turns.submit(text, goal));
@@ -740,7 +741,7 @@ export class GoalSessionController {
 			}
 			throw result.error;
 		}
-		const exhausted = goalBudgetExhaustion(result.state);
+		const exhausted = goalBudgetExhaustionViaPort(result.state);
 		if (exhausted) this.markBudgetLimited(`${exhausted} during goal execution`);
 	}
 

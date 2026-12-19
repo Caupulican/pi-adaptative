@@ -21,7 +21,7 @@ import {
 	type CompactionSupportDeps,
 	type LastSentRequest,
 	sessionLaneSummarizerRequest,
-} from "../src/core/compaction-support.ts";
+} from "../src/core/models/compaction-support.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { Agent } from "../src/kernel/agent.ts";
 import {

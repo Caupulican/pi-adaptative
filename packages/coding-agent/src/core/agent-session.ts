@@ -22,6 +22,7 @@ import type {
 import { AgentSessionDelegationFacade } from "./agent-session-delegation-facade.ts";
 import { type ContextCompositionReport, formatContextCompositionDashboard } from "./context/context-composition.ts";
 import { type DaybreakAction, sessionDaybreak } from "./daybreak.ts";
+import type { SessionSemanticPlaneController } from "./execution/session-semantic-plane-controller.ts";
 import type { ExtensionBindingController } from "./extension-binding-controller.ts";
 import type { ExtensionUIContext, ReplacedSessionContext } from "./extensions/index.ts";
 import type { GoalSessionController } from "./goals/goal-session-controller.ts";
@@ -44,16 +45,15 @@ import type { PromptTemplate } from "./prompt-templates.ts";
 import { resolveProviderAccountKey } from "./provider-admission/account-key.ts";
 import { engageEmergencyStop, liftEmergencyStop } from "./provider-admission/emergency-stop.ts";
 import { buildProviderLoadView, type ProviderLoadView } from "./provider-admission/load-view.ts";
+import type { RestoredUsageWait } from "./provider-admission/usage-reset-resume.ts";
 import type { QueuedInputPersistenceController } from "./queued-input-persistence-controller.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import type { SessionCacheController } from "./session-cache-controller.ts";
 import type { SessionEdgeIntentController } from "./session-edge-intent-controller.ts";
-import type { SessionSemanticPlaneController } from "./session-semantic-plane-controller.ts";
 import type { SessionUnsettledLadderController } from "./session-unsettled-ladder-controller.ts";
 import type { SessionRuntimeBuilder } from "./session-wiring-core.ts";
 import type { TaskStepsState } from "./tasks/task-state.ts";
 import { checkedExtensionMessage } from "./turn-origin.ts";
-import type { RestoredUsageWait } from "./usage-reset-resume.ts";
 
 export type { ExternalCapabilityAcquisitionGate } from "./acquisition/external-capability-acquisition-gate.ts";
 export * from "./agent-session-contracts.ts";

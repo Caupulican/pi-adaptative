@@ -1,19 +1,6 @@
-/**
- * The watches one session armed for its own work, kept beside the session's transcript in `<session>.watches.json`: a file
- * of its own, with its own version, that no older build lists (they list a session directory by `.jsonl`). Each record is
- * one one-shot watch: what it waits on, the plan its armer saved, who armed it (the session under a turn's authority, or a
- * worker runtime under its lane's scope), the edge cursor the monitor advances, how it ended, and the wakes its armer is
- * owed, each with the delivery id a redelivery reuses. A wake's words are a pure function of the record, so a restart
- * delivers the same input.
- *
- * The codec is strict: a record this build cannot read (another kind, a newer field) is set aside and written back as it
- * was, never dropped or rewritten; a file a newer build wrote is never overwritten (this build keeps its own watches in
- * memory); a file that is not a ledger at all is moved aside under a name of its own. Beside the watches it keeps System
- * One's answers about the session's goal requirements that the goal's continuation decides by (`judgments`). Ended watches are kept until seven
- * days after the session last closed, and at most {@link MAX_ENDED_SESSION_WATCHES} of them; one whose wake is not
- * delivered yet is always kept. A session with no transcript file keeps its ledger in memory.
- */
+/** The watches one session armed for its own work, kept beside the session's transcript in `<session>.watches.json`: a file of its own, with its own version, that no older build lists (they list a session directory by `.jsonl`). Each record is one one-shot watch: what it waits on, the plan its armer saved, who armed it (the session under a turn's authority, or a worker runtime under its lane's scope), the edge cursor the monitor advances, how it ended, and the wakes its armer is owed, each with the delivery id a redelivery reuses. A wake's words are a pure function of the record, so a restart delivers the same input. The codec is strict: a record this build cannot read (another kind, a newer field) is set aside and written back as it was, never dropped or rewritten; a file a newer build wrote is never overwritten (this build keeps its own watches in memory); a file that is not a ledger at all is moved aside under a name of its own. Beside the watches it keeps System One's answers about the session's goal requirements that the goal's continuation decides by (`judgments`). Ended watches are kept until seven days after the session last closed, and at most {@link MAX_ENDED_SESSION_WATCHES} of them; one whose wake is not delivered yet is always kept. A session with no transcript file keeps its ledger in memory. */
 
+import type { TurnAuthority } from "../../kernel/turn-origin.ts";
 import {
 	isRoutineId,
 	MAX_ROUTINE_PROMPT_CHARS,
@@ -31,7 +18,6 @@ import {
 } from "../routines/watch-contract.ts";
 import { parseWorkerWatchScope, type WorkerWatchScope } from "../routines/worker-watch-scope.ts";
 import { readSessionLedger, sessionLedgerPath } from "../storage/session-ledger.ts";
-import type { TurnAuthority } from "../turn-origin.ts";
 import { setAsideUnreadableSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { hasOnlyKeys, isNonNegativeSafeInteger, isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";
 import {
@@ -54,11 +40,7 @@ const MAX_SET_ASIDE = 32;
 const MAX_ID_CHARS = 256;
 const MAX_REASON_CHARS = 512;
 
-/**
- * Who armed a watch: the session itself, under the authority of the turn that armed it; the host on the session's behalf
- * (`auto`: a push or a dispatched run the turn's own tool call made, under that turn's authority); or one of its worker
- * runtimes.
- */
+/** Who armed a watch: the session itself, under the authority of the turn that armed it; the host on the session's behalf (`auto`: a push or a dispatched run the turn's own tool call made, under that turn's authority); or one of its worker runtimes. */
 export type SessionWatchArmer =
 	| { readonly kind: "session"; readonly authority: TurnAuthority }
 	| { readonly kind: "auto"; readonly authority: TurnAuthority }
@@ -80,10 +62,7 @@ export interface SessionWatchWake {
 	readonly deliveryId: string;
 	readonly at: number;
 	readonly delivered: boolean;
-	/**
-	 * When the owner's stop made at this time settled the wake without a turn (`delivered` is then true and nothing carried
-	 * it): the bot's session armed the watch by the stop, so its wake is work the stop ended.
-	 */
+	/** When the owner's stop made at this time settled the wake without a turn (`delivered` is then true and nothing carried it): the bot's session armed the watch by the stop, so its wake is work the stop ended. */
 	readonly stopSettledAt?: number;
 	/** A failing streak's words, as the monitor reported them. */
 	readonly failing?: Pick<WatchFailing, "cause" | "failures" | "reason">;
@@ -91,10 +70,7 @@ export interface SessionWatchWake {
 
 export type SessionWatchCursor = Extract<RoutineCursor, { kind: "watch" }>;
 
-/**
- * What a session watch waits on: a condition the routine watch monitor samples, as a routine watch's, or a typed GitHub
- * source (`github-watch-source.ts`) the host reads, which only this ledger ever holds.
- */
+/** What a session watch waits on: a condition the routine watch monitor samples, as a routine watch's, or a typed GitHub source (`github-watch-source.ts`) the host reads, which only this ledger ever holds. */
 export type SessionWatchSource = WatchCondition | GithubWatchSource;
 
 /** What a watch waits on, as the ledger keeps it and the `watch` tool takes it, or a TypeError. */
@@ -113,11 +89,7 @@ export interface SessionWatchRecord {
 	readonly condition: SessionWatchSource;
 	/** On the clock an owner's stop of a bot is dated on (`OWNER_STOP_CLOCK`), which the stop judges it by. */
 	readonly armedAt: number;
-	/**
-	 * When the call the host armed it after began, on the same clock: an owner's stop judges such a watch by that instant
-	 * instead, so a call begun before a stop that arms only after it (the stop applied later, in this process or by
-	 * another) is ended by the stop.
-	 */
+	/** When the call the host armed it after began, on the same clock: an owner's stop judges such a watch by that instant instead, so a call begun before a stop that arms only after it (the stop applied later, in this process or by another) is ended by the stop. */
 	readonly callStartedAt?: number;
 	/** On the session's `routines` clock, as its samples and end-time alarm are. */
 	readonly expiresAt: number;
@@ -131,25 +103,15 @@ export interface SessionWatchRecord {
 	readonly lastSeen?: WatchLastSeen;
 	/** A typed source's last reading: pending while it watches, the done one it fired on. */
 	readonly result?: GithubWatchResult;
-	/**
-	 * A `ci` watch fired on a failed attempt whose first failed job is still being read: its wake waits for that read, which
-	 * names the job or says why it could not be read (`result.failedJobUnread`, a reason code with the failed call's error).
-	 */
+	/** A `ci` watch fired on a failed attempt whose first failed job is still being read: its wake waits for that read, which names the job or says why it could not be read (`result.failedJobUnread`, a reason code with the failed call's error). */
 	readonly awaitingFailedJob?: true;
 	/** The owner is told each result on the phone (`OwnerPush`), besides the armer's wake. */
 	readonly tellOwner?: true;
-	/**
-	 * A `ci` watch the host armed on a commit its CI workflow's triggers did not settle a run for (`watch-auto-arm.ts`):
-	 * the owner was promised no CI result, so its timeout wakes the armer only, never the phone, unless it holds a done
-	 * result of that commit's CI, which the phone is told.
-	 */
+	/** A `ci` watch the host armed on a commit its CI workflow's triggers did not settle a run for (`watch-auto-arm.ts`): the owner was promised no CI result, so its timeout wakes the armer only, never the phone, unless it holds a done result of that commit's CI, which the phone is told. */
 	readonly ciRunUnknown?: true;
 	/** The goal requirement the watch waits for (`watch` arm `forRequirement`): the goal's continuation waits on it. */
 	readonly forRequirement?: SessionWatchRequirement;
-	/**
-	 * The transcript entry the watch was armed from: its wakes carry it (`details.served`), so a bot's spend window that
-	 * armed the watch is the one its wake turns are charged to (`bot-spend-window.ts`).
-	 */
+	/** The transcript entry the watch was armed from: its wakes carry it (`details.served`), so a bot's spend window that armed the watch is the one its wake turns are charged to (`bot-spend-window.ts`). */
 	readonly served?: SessionWatchServed;
 	readonly wakes: readonly SessionWatchWake[];
 }
@@ -173,21 +135,14 @@ function parseRequirement(value: unknown): SessionWatchRequirement {
 	};
 }
 
-/**
- * How System One answered whether an open requirement of the session's goal waits on state outside the session
- * (`goals/goal-outside-wait.ts`): established yes on sufficient evidence, established no, neither, or too little said to tell.
- */
+/** How System One answered whether an open requirement of the session's goal waits on state outside the session (`goals/goal-outside-wait.ts`): established yes on sufficient evidence, established no, neither, or too little said to tell. */
 export const REQUIREMENT_WAIT_ANSWERS = ["waits_outside", "within_session", "open", "evidence_insufficient"] as const;
 export type RequirementWaitAnswer = (typeof REQUIREMENT_WAIT_ANSWERS)[number];
 
 /** Most requirement judgments a ledger keeps; the newest are kept, and an evicted question is asked again. */
 const MAX_REQUIREMENT_JUDGMENTS = 64;
 
-/**
- * One answer System One gave about a requirement of the session's goal, kept beside the watches it decides by so a restart
- * reads it back instead of asking again. `question` names the goal, the requirement and its words judged (a digest), so
- * changed words are a new question.
- */
+/** One answer System One gave about a requirement of the session's goal, kept beside the watches it decides by so a restart reads it back instead of asking again. `question` names the goal, the requirement and its words judged (a digest), so changed words are a new question. */
 export interface SessionRequirementJudgment {
 	readonly goalId: string;
 	readonly requirementId: string;
@@ -396,10 +351,7 @@ function retained(
 	return records.filter((record) => owesWatchWork(record) || kept.has(record));
 }
 
-/**
- * A watch's wakes with one more, the oldest delivered ones dropped past the bound. At most one undelivered failing wake
- * is ever recorded beside its one firing or end (`SessionWatchService`), so the undelivered ones never pass the bound.
- */
+/** A watch's wakes with one more, the oldest delivered ones dropped past the bound. At most one undelivered failing wake is ever recorded beside its one firing or end (`SessionWatchService`), so the undelivered ones never pass the bound. */
 export function withWake(record: SessionWatchRecord, wake: SessionWatchWake): readonly SessionWatchWake[] {
 	const wakes = [...record.wakes, wake];
 	while (wakes.length > MAX_WATCH_WAKES) {
@@ -420,11 +372,7 @@ export interface SessionWatchWork {
 	readonly firstExpiresAt?: number;
 }
 
-/**
- * Reads the ledger beside a session's transcript without taking it: a missing file holds nothing, and so does one this
- * build cannot read as a whole (the session moves it aside, or leaves a newer build's alone, when it opens); a record it
- * cannot read counts for nothing.
- */
+/** Reads the ledger beside a session's transcript without taking it: a missing file holds nothing, and so does one this build cannot read as a whole (the session moves it aside, or leaves a newer build's alone, when it opens); a record it cannot read counts for nothing. */
 export function readSessionWatchWork(sessionFile: string, nowMs: number): SessionWatchWork {
 	const parsed = readSessionLedger(sessionLedgerPath(sessionFile, "watches"), SESSION_WATCH_LEDGER_VERSION);
 	if (!parsed || parsed === "newer" || !Array.isArray(parsed.watches)) return { live: 0, owed: false };
@@ -449,13 +397,7 @@ export interface WatchesEndedByStop {
 	readonly settled: number;
 }
 
-/**
- * The owner's stop made at `stopAt` over a session's watch records, at `nowMs`: every watch armed at or before then is
- * ended (a live one cancelled, waking nobody) and every wake it is still owed is settled: marked delivered, by the input
- * that carried it when `carried` says the session's transcript holds one (the delivery appended it while the stop
- * waited), otherwise as settled by the stop (`stopSettledAt`). A watch armed after the stop is the session's later work
- * and is kept as it is; one the host armed after a call is judged by when that call began (`callStartedAt`).
- */
+/** The owner's stop made at `stopAt` over a session's watch records, at `nowMs`: every watch armed at or before then is ended (a live one cancelled, waking nobody) and every wake it is still owed is settled: marked delivered, by the input that carried it when `carried` says the session's transcript holds one (the delivery appended it while the stop waited), otherwise as settled by the stop (`stopSettledAt`). A watch armed after the stop is the session's later work and is kept as it is; one the host armed after a call is judged by when that call began (`callStartedAt`). */
 export function endWatchesArmedByStop(
 	records: readonly SessionWatchRecord[],
 	stopAt: number,
@@ -577,10 +519,7 @@ export class SessionWatchLedger {
 		return this.judgments;
 	}
 
-	/**
-	 * Keeps `judgment` in place of an earlier answer to its question, the newest {@link MAX_REQUIREMENT_JUDGMENTS} kept; a
-	 * write that fails leaves the ledger as it was and throws. No watch changed, so listeners are not told.
-	 */
+	/** Keeps `judgment` in place of an earlier answer to its question, the newest {@link MAX_REQUIREMENT_JUDGMENTS} kept; a write that fails leaves the ledger as it was and throws. No watch changed, so listeners are not told. */
 	saveRequirementJudgment(judgment: SessionRequirementJudgment): void {
 		const judgments = [...this.judgments.filter((entry) => entry.question !== judgment.question), judgment].slice(
 			-MAX_REQUIREMENT_JUDGMENTS,
@@ -593,10 +532,7 @@ export class SessionWatchLedger {
 		return () => this.listeners.delete(listener);
 	}
 
-	/**
-	 * Takes the next records once they are written; a write that fails leaves the ledger as it was and throws. Listeners
-	 * are told after the change is taken.
-	 */
+	/** Takes the next records once they are written; a write that fails leaves the ledger as it was and throws. Listeners are told after the change is taken. */
 	commit(next: readonly SessionWatchRecord[]): void {
 		this.write(retained(next, this.closedAt, this.deps.now()), this.closedAt);
 	}

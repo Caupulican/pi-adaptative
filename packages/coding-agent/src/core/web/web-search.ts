@@ -1,5 +1,5 @@
 /** Validates, caches and deduplicates search evidence independently of provider response shape. */
-import { createConcurrencyLimiter } from "../tools/search-tool-runtime.ts";
+import { createConcurrencyLimiter } from "../../kernel/tool-contracts/search-contracts.ts";
 import { sharedWebCache, type WebCache } from "./web-cache.ts";
 import { convertWebContent } from "./web-content.ts";
 import { safeSlicePrefix } from "./web-page.ts";

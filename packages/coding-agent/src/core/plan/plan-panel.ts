@@ -5,9 +5,12 @@
  */
 
 import { singleLinePreview } from "@caupulican/pi-ai";
+import type {
+	OrchestrationPanelRow,
+	OrchestrationRowStatus,
+} from "../../kernel/tool-contracts/tool-helper-contracts.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
-import type { OrchestrationPanelRow, OrchestrationRowStatus } from "../tools/orchestration-panel.ts";
 import { PLAN_LIMITS } from "./plan-graph.ts";
 import { PIN_MUST_LOCAL } from "./plan-placement.ts";
 import type { PlanCounts, PlanNodeView, PlanView } from "./plan-view.ts";

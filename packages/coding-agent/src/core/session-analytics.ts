@@ -1,17 +1,11 @@
-/**
- * Session usage / cost / stats accounting, context-window usage, and session export.
- *
- * Owns spawned-usage ingestion and accounting memo lifetimes. Single source of truth for
- * "how much did this session and its spawned
- * subtree spend" (footer roll-up, print-mode child reporting), the daily cross-session totals, the
- * /context window estimate, and HTML/JSONL export of the current branch.
- */
+/** Session usage / cost / stats accounting, context-window usage, and session export. Owns spawned-usage ingestion and accounting memo lifetimes. Single source of truth for "how much did this session and its spawned subtree spend" (footer roll-up, print-mode child reporting), the daily cross-session totals, the /context window estimate, and HTML/JSONL export of the current branch. */
 
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Model, Usage } from "@caupulican/pi-ai";
 import { calculateContextTokens, estimateContextTokens } from "../kernel/compaction/compaction.ts";
 import { messageRevision } from "../kernel/message-revision.ts";
+import { theme } from "../kernel/presentation-contracts.ts";
 import type { SessionEntry } from "../kernel/session/session-entries.ts";
 import { CURRENT_SESSION_VERSION, type SessionHeader, type SessionManager } from "../kernel/session/session-manager.ts";
 import { LatestCompactionEntryScan } from "../kernel/session-entry-index.ts";
@@ -19,7 +13,6 @@ import type { SpawnedUsageOptions } from "../kernel/spawned-usage.ts";
 import { FileSnapshotChangedError } from "../kernel/storage/bounded-file.ts";
 import type { AgentMessage, AgentState } from "../kernel/types.ts";
 import { addUsage, createEmptyUsage } from "../kernel/usage.ts";
-import { theme } from "../presentation/theme-model.ts";
 import { resolvePath } from "../utils/paths.ts";
 import type { CompactionGateCheckStats, SessionStats } from "./agent-session-contracts.ts";
 import { latestAssistantText } from "./context/message-text.ts";
@@ -100,10 +93,7 @@ export interface SessionAnalyticsSettingsSource {
 	getTheme(): string | undefined;
 }
 
-/**
- * The sessions cross-session totals cover: every project's default directory under this session's own agent dir (the
- * parent of its default session dir, which may differ from the process-global agent dir), or only a custom session dir.
- */
+/** The sessions cross-session totals cover: every project's default directory under this session's own agent dir (the parent of its default session dir, which may differ from the process-global agent dir), or only a custom session dir. */
 export function usageScope(sessionManager: SessionManager): string {
 	const sessionDir = sessionManager.getSessionDir();
 	return sessionManager.usesDefaultSessionDir() ? dirname(sessionDir) : sessionDir;
@@ -125,13 +115,7 @@ export interface SessionAnalyticsDeps {
 	getModel(): Model<any> | undefined;
 	/** Session log — entries feed spawned-usage roll-up, daily totals, branch export. */
 	getSessionManager(): SessionManager;
-	/**
-	 * Paid System One usage the session's ledger does not carry yet. CURRENT (getCostSummary) and the cumulative rollup
-	 * (getCumulativeUsage) count it, once by report id. getSessionStats does not: its tokens and cost sum the usage recorded
-	 * on session entries (assistant and tool-result messages, which includes a worker lane's `systemone` tool-call result usage,
-	 * and compaction and branch summaries) and the recorded rows of the root `systemone` tool's reviews, each once by report id.
-	 * Other System One reviewer rows, history summary spend and spawned spend, pending or not, stay out of them.
-	 */
+	/** Paid System One usage the session's ledger does not carry yet. CURRENT (getCostSummary) and the cumulative rollup (getCumulativeUsage) count it, once by report id. getSessionStats does not: its tokens and cost sum the usage recorded on session entries (assistant and tool-result messages, which includes a worker lane's `systemone` tool-call result usage, and compaction and branch summaries) and the recorded rows of the root `systemone` tool's reviews, each once by report id. Other System One reviewer rows, history summary spend and spawned spend, pending or not, stay out of them. */
 	getPendingSemanticUsage(): SemanticUsageProjection;
 	/** Settings — the export theme is read here. */
 	getSettingsManager(): SessionAnalyticsSettingsSource;
@@ -143,10 +127,7 @@ export interface SessionAnalyticsDeps {
 	/** This session's real agent dir (may differ from the process-global default — see
 	 * `AgentSessionConfig.agentDir`); HTML export's path-alias table lives under it. */
 	getAgentDir(): string;
-	/**
-	 * Under ICM, where the running chat turn's own messages begin in `messages`; undefined outside ICM, between turns,
-	 * and when the turn start does not resolve.
-	 */
+	/** Under ICM, where the running chat turn's own messages begin in `messages`; undefined outside ICM, between turns, and when the turn start does not resolve. */
 	getContinuousChatTurnStartIndex?(messages: readonly AgentMessage[]): number | undefined;
 }
 
@@ -361,16 +342,7 @@ export class SessionAnalytics {
 		return { gateFailures, deterministicGapFills, compactionsWithGateFailures, checks: Object.fromEntries(checks) };
 	}
 
-	/**
-	 * Cumulative usage (full breakdown) for this session's entire spawn subtree: its own
-	 * direct assistant, tool and summary charges PLUS every `spawned_usage` report it has rolled up. Single source of
-	 * truth for "how much did this session and everything it spawned spend" — used by print-mode
-	 * to emit a child's total so a spawner can roll it up via {@link addSpawnedUsage}.
-	 *
-	 * Including the `spawned_usage` reports is what keeps the single-hop invariant intact: a child
-	 * that itself spawned grandchildren must report own + sub-usage in one number, or the parent
-	 * silently under-counts the grandchildren.
-	 */
+	/** Cumulative usage (full breakdown) for this session's entire spawn subtree: its own direct assistant, tool and summary charges PLUS every `spawned_usage` report it has rolled up. Single source of truth for "how much did this session and everything it spawned spend" — used by print-mode to emit a child's total so a spawner can roll it up via {@link addSpawnedUsage}. Including the `spawned_usage` reports is what keeps the single-hop invariant intact: a child that itself spawned grandchildren must report own + sub-usage in one number, or the parent silently under-counts the grandchildren. */
 	getCumulativeUsage(): Usage {
 		const pending = this.deps.getPendingSemanticUsage();
 		return aggregateCumulativeUsageFromSessionEntries(
@@ -380,14 +352,7 @@ export class SessionAnalytics {
 		);
 	}
 
-	/**
-	 * The cumulative usage the session's ledger holds (`getCumulativeUsage` without the paid System One usage not recorded
-	 * yet): what a charge of the session's spend reads, so it covers recorded usage only. Until the historical accounting
-	 * has loaded, or when its load failed, it may read less than the session spent: `settled` says it is all of it. With
-	 * `metered`, the reading carries the cost and metered part of the shares the entries after `metered.afterEntryId` hold
-	 * (`sharesPastEntry`), read from the same records: a charge fixes each share's metered part once, when it first counts.
-	 * With `recordedBy`, it carries the usage the entries recorded by then hold (`usageRecordedBy`).
-	 */
+	/** The cumulative usage the session's ledger holds (`getCumulativeUsage` without the paid System One usage not recorded yet): what a charge of the session's spend reads, so it covers recorded usage only. Until the historical accounting has loaded, or when its load failed, it may read less than the session spent: `settled` says it is all of it. With `metered`, the reading carries the cost and metered part of the shares the entries after `metered.afterEntryId` hold (`sharesPastEntry`), read from the same records: a charge fixes each share's metered part once, when it first counts. With `recordedBy`, it carries the usage the entries recorded by then hold (`usageRecordedBy`). */
 	getDurableCumulativeUsage(
 		metered?: {
 			readonly share: MeteredUsageShare;
@@ -448,11 +413,7 @@ export class SessionAnalytics {
 		return entryId;
 	}
 
-	/**
-	 * Deliver an immutable outbox receipt through the existing spawned-usage ledger. Only a matching
-	 * record read back from the owning parent's file permits the sender to discard its receipt.
-	 * New sessions buffer entries before their first assistant; successful append alone is insufficient.
-	 */
+	/** Deliver an immutable outbox receipt through the existing spawned-usage ledger. Only a matching record read back from the owning parent's file permits the sender to discard its receipt. New sessions buffer entries before their first assistant; successful append alone is insufficient. */
 	createSpawnedUsageReceiptPort(isCurrent: () => boolean): {
 		isCurrent(): boolean;
 		deliver(usage: Usage, options: SpawnedUsageReceiptOptions): SpawnedUsageReceiptDisposition;
@@ -493,10 +454,7 @@ export class SessionAnalytics {
 		return this._accountingSession;
 	}
 
-	/**
-	 * The entry that first recorded each spawned report id in the session's own transcript. Physical append idempotency must
-	 * not consult recovered or virtual accounting rows.
-	 */
+	/** The entry that first recorded each spawned report id in the session's own transcript. Physical append idempotency must not consult recovered or virtual accounting rows. */
 	private getRawSpawnedReportEntries(): ReadonlyMap<string, string> {
 		const { session, entryCount: count } = this.getAccountingSession();
 		const index = this._rawSpawnedReports ?? { entryCount: 0, entries: new Map<string, string>() };
@@ -548,10 +506,7 @@ export class SessionAnalytics {
 		return cache.accumulator;
 	}
 
-	/**
-	 * Aggregate all recorded spawned-usage reports (see {@link addSpawnedUsage}). The append-ordered
-	 * accumulator processes only new entries, so repeated turns do not rescan the full session.
-	 */
+	/** Aggregate all recorded spawned-usage reports (see {@link addSpawnedUsage}). The append-ordered accumulator processes only new entries, so repeated turns do not rescan the full session. */
 	getSpawnedUsage(): SpawnedUsageTotals {
 		// The same pending projection as CURRENT: background spend /context reads is never below it (the cost guard reads its
 		// metered part, getSpawnedMeteredUsd).
@@ -560,14 +515,7 @@ export class SessionAnalytics {
 		return { cost: totals.subagentCost, reports: totals.subagentReports };
 	}
 
-	/**
-	 * The metered (API) part of the background spend {@link getSpawnedUsage} totals (spawned reports, usage receipts, history
-	 * summaries and their journal's overflow, held reports included), in dollars, read share by share as every dollar
-	 * ceiling reads spend (`meteredUsageShare`): `billing` the models' billing, `workers` the session's worker attempts.
-	 * Each share's metered part is fixed at its first reading in this process (`usageShareKey`), so a share is never read
-	 * again under the models and billing of a later reading (a subscription logged in or out): the guard's turn baseline
-	 * and its later readings differ by the shares new since. The journal's overflow, which names no share, is read as it is.
-	 */
+	/** The metered (API) part of the background spend {@link getSpawnedUsage} totals (spawned reports, usage receipts, history summaries and their journal's overflow, held reports included), in dollars, read share by share as every dollar ceiling reads spend (`meteredUsageShare`): `billing` the models' billing, `workers` the session's worker attempts. Each share's metered part is fixed at its first reading in this process (`usageShareKey`), so a share is never read again under the models and billing of a later reading (a subscription logged in or out): the guard's turn baseline and its later readings differ by the shares new since. The journal's overflow, which names no share, is read as it is. */
 	getSpawnedMeteredUsd(
 		billing: SpendBilling,
 		workers: { getTaskRuntimeSnapshot(): TaskRuntimeProjection | undefined },
@@ -783,11 +731,7 @@ export class SessionAnalytics {
 		return formatDailyUsageBreakdown(this.getDailyUsageTotals(now), formatLabel);
 	}
 
-	/**
-	 * Spend and proactive wakes inside `window` across the sessions the daily totals cover, counting this session's held
-	 * paid receipts its ledger does not carry yet. Uncached: an admission decision reads current evidence, and the
-	 * aggregator's per-file cache keeps the rescan of unchanged files cheap.
-	 */
+	/** Spend and proactive wakes inside `window` across the sessions the daily totals cover, counting this session's held paid receipts its ledger does not carry yet. Uncached: an admission decision reads current evidence, and the aggregator's per-file cache keeps the rescan of unchanged files cheap. */
 	aggregateUsageWindow(window: DailyUsageWindow): Promise<DailyUsageTotals> {
 		const { session: sessionManager, sessionFile } = this.getAccountingSession();
 		const entries = this.accountingHistory.entries();

@@ -12,7 +12,7 @@ import { readSessionHeaderResult } from "../../kernel/session/session-header.ts"
 import { isValidSessionId } from "../../kernel/session/session-identity.ts";
 import { newestSessionFileIn, SessionFileLinkError } from "../../kernel/session/session-listing.ts";
 import { BoundedReadError, readOptionalBoundedTextFileSync } from "../../kernel/storage/bounded-file.ts";
-import { resolveSessionHome } from "../orchestration-homes.ts";
+import { resolveSessionHome } from "../orchestration/orchestration-homes.ts";
 import { isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
 import type { BotHome } from "./bot-home.ts";
 import { BotOwnerError } from "./bot-owner-error.ts";

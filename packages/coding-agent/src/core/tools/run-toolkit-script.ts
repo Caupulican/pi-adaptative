@@ -7,8 +7,8 @@ import type { ArtifactStore } from "../context/context-artifacts.ts";
 import { formatArtifactNotice, packToolOutput } from "../context/tool-output-packer.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { acceptReflexPlan, type ReflexPlan } from "../toolkit/reflex-interpreter.ts";
-import { matchToolkitScript, type ToolkitScript } from "../toolkit/script-registry.ts";
 import { prepareToolkitScript, type ScriptExecution, type ToolkitScriptAuthorizer } from "../toolkit/script-runner.ts";
+import { matchToolkitScript, type ToolkitScript } from "../util/script-registry.ts";
 
 export type {
 	ToolkitScriptAuthorizationDecision,

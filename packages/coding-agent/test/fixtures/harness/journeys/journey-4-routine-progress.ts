@@ -10,7 +10,7 @@
 
 import "../builtin-install.ts";
 import { expect } from "vitest";
-import { formatSessionAutonomyStatus } from "../../../../src/core/autonomy-status/format.ts";
+import { formatSessionAutonomyStatus } from "../../../../src/core/operator-projection/autonomy-status-format.ts";
 import { ORCHESTRATION_SCHEMA_VERSION } from "../../../../src/core/orchestration/contracts.ts";
 import { OrchestrationProfileStore } from "../../../../src/core/orchestration/profile-store.ts";
 import { calls, createBarrier } from "../scripted-provider.ts";

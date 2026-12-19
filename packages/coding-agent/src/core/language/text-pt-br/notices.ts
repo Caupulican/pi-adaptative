@@ -6,6 +6,7 @@
  * palavras.
  */
 
+import type { TurnOriginRecord } from "../../../kernel/turn-origin.ts";
 import type { UnansweredReason } from "../../channels/batch-outcome.ts";
 import type { ChannelGapRecord } from "../../channels/channel-journal.ts";
 import type { KnowledgeNoticeReason } from "../../context/memory-diagnostics.ts";
@@ -13,7 +14,6 @@ import type { HostEventReplayGap } from "../../events/host-event-contract.ts";
 import type { ExternalKeep } from "../../orchestration/retention.ts";
 import type { RetentionHold } from "../../orchestration/retention-eligibility.ts";
 import type { SYSTEM_ONE_NO_ENGINE_CAUSE } from "../../system-one/semantic-plane-health.ts";
-import type { TurnOriginRecord } from "../../turn-origin.ts";
 import type { InterfaceText } from "../interface-text.ts";
 
 /** Por que a coleta de conhecimento parou e o que você pode fazer, pelo motivo que ela informa. */

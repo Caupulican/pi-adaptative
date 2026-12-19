@@ -4,7 +4,7 @@
  * is observed under (`worker-watch-scope.ts`). This module owns the stored shape of the arming authority, its parse, the one
  * place the store stamps all four onto a new routine, and the check that the wake address and scope fit the routine.
  */
-import type { TurnAuthority } from "../turn-origin.ts";
+import type { TurnAuthority } from "../../kernel/turn-origin.ts";
 import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
 import type { PersistentRoutineDefinition, RoutineIntakeOrigin, RoutineOrigin } from "./routine-contract.ts";
 import { boundedRoutineText } from "./routine-field-guards.ts";

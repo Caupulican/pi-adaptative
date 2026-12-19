@@ -1,10 +1,6 @@
 /**
- * Runtime build & reload: the session's tool-registry assembly and the self-modification-safe
- * extension reload path. Owns building the base tool definitions, wrapping them into the live tool
- * registry (`refreshToolRegistry`), constructing the {@link ExtensionRunner} for a rebuilt runtime
- * (`_buildRuntime`), and the repo's self-modification safety crown jewel: the preflight-guarded
- * `reload()` with its snapshot / doctor / commit-or-rollback sequence, plus the single-extension
- * live load/unload/reconcile operations that rebuild the runtime in place.
+ * Runtime build & reload: tool-registry assembly (`refreshToolRegistry`), ExtensionRunner creation,
+ * and preflight-guarded `reload()` with snapshot/doctor/commit-or-rollback and live ext operations.
  *
  * Extracted verbatim from agent-session.ts (god-file decomposition). Owns ONLY the tool-registry
  * state — the base tool definitions, the wrapped tool registry, the definition registry, and the
@@ -33,8 +29,10 @@
  * call {@link RuntimeBuilder.refreshToolRegistry} directly.
  */
 
+import "../entry/register-runtime-ports.ts";
 import type { Api, Model, Usage } from "@caupulican/pi-ai";
 import type { CapabilityEnvelope, WorkerClaim } from "../kernel/autonomy-contracts.ts";
+import { isWorkerSession } from "../kernel/boundary-ports.ts";
 import type { CapabilityTierPolicy } from "../kernel/capability-tier.ts";
 import type { Agent, AgentContext, AgentMessage, AgentTool, ThinkingLevel } from "../kernel/index.ts";
 import { settleIndependentLifecycle } from "../kernel/lifecycle-settlement.ts";
@@ -59,7 +57,6 @@ import {
 } from "./autonomy/edge-policy.ts";
 import { wrapToolWithEnvelopeScope } from "./autonomy/envelope-enforcement.ts";
 import { projectLaneSettingsPath } from "./autonomy/lane-private-paths.ts";
-import type { SharedLaneToolOptions } from "./autonomy/lane-tool-surface.ts";
 import type { LaneRecord } from "./autonomy/lane-tracker.ts";
 import {
 	createSessionCommandEnvironment,
@@ -72,20 +69,25 @@ import {
 } from "./autonomy/session-confinement.ts";
 import { buildSessionPathEnvelopes, type SessionPathEnvelopes } from "./autonomy/session-path-envelopes.ts";
 import type { SessionPrivatePathScope } from "./autonomy/worker-session-private-scope.ts";
-import type { ToolDecision } from "./autonomy-status/tool-manifest.ts";
 import { CODEMODE_PROMPT_TOOL_NAMES, isCodeModeTool } from "./codemode/receipt.ts";
 import { codeModeOptions } from "./codemode/wiring.ts";
 import { SELF_COMPACT_TOOL_NAME } from "./compaction/self-compaction.ts";
 import type { SelfCompactionView } from "./compaction/self-compaction-controller.ts";
 import { readScoutCitedFile } from "./context/cited-file-reader.ts";
 import type { ArtifactStore } from "./context/context-artifacts.ts";
-import type { ContextGcReport } from "./context-gc.ts";
+import type { ContextGcReport } from "./context/context-gc.ts";
 import { captureSessionAccountingOrigin } from "./cost/accounting-origin.ts";
-import { DEFAULT_ACTIVE_TOOL_NAMES, mapToolNamesForPlatform } from "./default-tool-surface.ts";
 import type { WorkerClaimSnapshotPayload } from "./delegation/session-worker-claim.ts";
 import type { WorkerAgentControlPort, WorkerGrantSummary } from "./delegation/worker-agent-control.ts";
 import type { WorkerDelegationRequest, WorkerFanoutAdmissionMember } from "./delegation/worker-delegation-request.ts";
 import { captureWorkerReceiptAnchor } from "./delegation/worker-receipt-origin.ts";
+import { DEFAULT_ACTIVE_TOOL_NAMES, mapToolNamesForPlatform } from "./execution/default-tool-surface.ts";
+import type { SharedLaneToolOptions } from "./execution/lane-tool-surface.ts";
+import {
+	readWorkerExtensionToolGrants,
+	registerWorkerExtensionToolPolicies,
+} from "./execution/worker-extension-grants.ts";
+import { isWorkerProcessToolAllowed } from "./execution/worker-tool-ceiling.ts";
 import { PeerReviewController } from "./expert-routing/peer-review.ts";
 import { createPeerReviewRuntime, filterAdditionalVerificationScopes } from "./expert-routing/peer-review-context.ts";
 import type { ExtensionBindingController } from "./extension-binding-controller.ts";
@@ -119,11 +121,12 @@ import {
 import { runSessionRequirementCheck, sessionRequirementCheckViolation } from "./goals/session-requirement-check.ts";
 import { createImprovementLoopTool } from "./improvement-loop.ts";
 import type { MemoryController, MemoryControllerReloadSnapshot } from "./memory-controller.ts";
-import type { LaneWorkerRefusal } from "./model-capability.ts";
-import type { ModelRegistry } from "./model-registry.ts";
-import { requestAuthOrThrow } from "./model-registry-contract.ts";
 import type { AdvisorPoolOptions } from "./model-router/candidate-pool.ts";
+import type { LaneWorkerRefusal } from "./models/model-capability.ts";
+import type { ModelRegistry } from "./models/model-registry.ts";
+import { requestAuthOrThrow } from "./models/model-registry-contract.ts";
 import type { DecisionLedgerStore } from "./operator-projection/decision-ledger-store.ts";
+import type { ToolDecision } from "./operator-projection/tool-manifest.ts";
 import type { OrchestrationProfile, WorkerResultContract } from "./orchestration/contracts.ts";
 import type { TaskProfileWriterPort } from "./orchestration/task-profile-writer.ts";
 import type { TaskRuntimeProjection } from "./orchestration/task-runtime.ts";
@@ -156,7 +159,6 @@ import {
 import { CredentialManager } from "./secrets/credential-manager.ts";
 import { resolveCredentialProject } from "./secrets/credential-project.ts";
 import { discoverCredentialMigrationSources } from "./secrets/credential-source-discovery.ts";
-import { isWorkerSession } from "./session-role.ts";
 import { matchesResourceProfilePattern } from "./settings/settings-rules.ts";
 import type {
 	AutoLearnSettings,
@@ -203,7 +205,6 @@ import type { TaskStepsState } from "./tasks/task-state.ts";
 import { getToolCapabilityPolicy } from "./tool-capability-policy.ts";
 import { resolveToolRepairSettings } from "./tool-repair-settings.ts";
 import { runReflexInterpreterCompletion } from "./toolkit/reflex-interpreter.ts";
-import type { ToolkitScript } from "./toolkit/script-registry.ts";
 import type { ToolkitScriptAuthorizationRequest } from "./toolkit/script-runner.ts";
 import { type AskQuestionToolOptions, createAskQuestionToolDefinition } from "./tools/ask-question.ts";
 import { createAssignToolDefinition } from "./tools/assign.ts";
@@ -260,10 +261,9 @@ import {
 	type RuntimeWorkLease,
 	runtimeGenerationAdmission,
 } from "./util/runtime-generation-admission.ts";
+import type { ToolkitScript } from "./util/script-registry.ts";
 import type { TimerPort } from "./util/timer-port.ts";
 import { type WaitStatusEvent, waitFor } from "./util/wait.ts";
-import { readWorkerExtensionToolGrants, registerWorkerExtensionToolPolicies } from "./worker-extension-grants.ts";
-import { isWorkerProcessToolAllowed } from "./worker-tool-ceiling.ts";
 import { createLane, releaseLane, type WorktreeSyncEngineDeps } from "./worktree-sync/git-engine.ts";
 import { getBoundWorktreeLaneKey } from "./worktree-sync/lane-binding.ts";
 import { WorktreeLaneGate } from "./worktree-sync/lane-gate.ts";

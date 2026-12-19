@@ -10,13 +10,13 @@ import {
 import type { AgentContextPlan, AgentProviderHistoryPlan, ProviderHistoryCandidate } from "../../kernel/loop-config.ts";
 import { immutableHistoryMessage, messageSourceOf } from "../../kernel/message-revision.ts";
 import { convertToLlm } from "../../kernel/messages.ts";
+import type { PathAliasLegendEntry } from "../../kernel/path-alias-legend.ts";
 import { providerMessageProjectionScope } from "../../kernel/provider-message-projection.ts";
 import {
 	estimateProviderRequestTokens,
 	markImageFreeProviderMessages,
 } from "../../kernel/provider-request-estimator.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
-import type { PathAliasLegendEntry } from "../comms/host-injection-records.ts";
 import { isActiveSkillRecord, isReplayableSkillRecord, replayableSkillRecord } from "../util/skill-header-record.ts";
 import {
 	mergeRetainedAliases,

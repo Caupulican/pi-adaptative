@@ -4,6 +4,11 @@
  */
 
 import { harnessLog } from "../../kernel/harness-log.ts";
+import {
+	type HarnessNoticeKind,
+	type HarnessNoticeObservation,
+	wordedNotice,
+} from "../../kernel/harness-notice-contracts.ts";
 import { isProcessAlive } from "../../kernel/process-liveness.ts";
 import type {
 	ChannelCapabilities,
@@ -11,7 +16,6 @@ import type {
 	ChannelProviderStatus,
 	LifecycleOutcome,
 } from "../gateways/channel-provider.ts";
-import { type HarnessNoticeKind, type HarnessNoticeObservation, wordedNotice } from "../harness-notice.ts";
 import { englishText, type InterfaceText, interfaceText } from "../language/interface-text.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";

@@ -1,10 +1,10 @@
 import type { Usage } from "@caupulican/pi-ai";
+import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
 import { reportSpawnedUsage } from "../../kernel/spawned-usage.ts";
 import { addUsage, createEmptyUsage } from "../../kernel/usage.ts";
-import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session.ts";
-import { runIsolatedTextCompletion } from "../isolated-text-completion.ts";
-import type { ModelRegistry } from "../model-registry.ts";
+import { runIsolatedTextCompletionViaPort } from "../execution/runtime-ports.ts";
 import { FitnessStore, type StoredFitnessReport } from "../models/fitness-store.ts";
+import type { ModelRegistry } from "../models/model-registry.ts";
 import { redactCredentialValues } from "../secrets/credential-manager.ts";
 import { registerInFlightWork } from "../util/reload-blockers.ts";
 import { runtimeGenerationAdmission } from "../util/runtime-generation-admission.ts";
@@ -75,7 +75,7 @@ export class ModelFitnessController {
 							: undefined,
 					complete: async ({ systemPrompt, userPrompt, signal }) => {
 						const callStarted = Date.now();
-						const completion = await runIsolatedTextCompletion(this.deps, {
+						const completion = await runIsolatedTextCompletionViaPort(this.deps, {
 							systemPrompt,
 							userPrompt,
 							model: resolved,

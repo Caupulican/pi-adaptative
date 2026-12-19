@@ -7,7 +7,6 @@ import { Value } from "typebox/value";
 import { expect, it } from "vitest";
 import { parseAntigravityModels } from "../../ai/src/utils/antigravity.ts";
 import { resolveExpertBinding } from "../src/core/adaptive/execution-ports.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { BackgroundLaneController } from "../src/core/background-lane-controller.ts";
 import { NativeProviderRegistry } from "../src/core/collaboration/native-provider.ts";
 import { normalizeNativeProviderSelection } from "../src/core/collaboration/native-selection.ts";
@@ -41,6 +40,7 @@ import type { FleetDispatch } from "../src/core/fleet/fleet-types.ts";
 import { resolveHostTurnThinkingLevel } from "../src/core/host-turn-reasoning.ts";
 import { ModelAdaptationStore } from "../src/core/models/adaptation-store.ts";
 import { compileWorkerModelPinPolicy } from "../src/core/orchestration/worker-model-pins.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import { ScriptedProvider } from "./fixtures/harness/scripted-provider.ts";
 
 it("spends a same-model rung only on a supported increase in provider effort", () => {

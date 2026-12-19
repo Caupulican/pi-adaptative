@@ -14,7 +14,6 @@ import * as path from "node:path";
 import { getProviders, type Model, type OAuthProviderId, type OAuthSelectPrompt } from "@caupulican/pi-ai";
 import type { Component, TUI } from "@caupulican/pi-tui";
 import type { AgentSession } from "../../core/agent-session.ts";
-import { CredentialPersistenceError } from "../../core/auth-storage.ts";
 import {
 	activateVerifiedBedrockScope,
 	BEDROCK_PROVIDER_ID,
@@ -23,10 +22,11 @@ import {
 } from "../../core/bedrock-scope.ts";
 import { type BedrockSsoLoginOptions, loginBedrockSsoProfile } from "../../core/bedrock-sso-login.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
-import type { ModelRegistry } from "../../core/model-registry.ts";
-import { cliProviderAliases, resolveDefaultModelForProvider } from "../../core/model-resolver.ts";
+import type { ModelRegistry } from "../../core/models/model-registry.ts";
+import { cliProviderAliases, resolveDefaultModelForProvider } from "../../core/models/model-resolver.ts";
 import { TYPESAFE_PROVIDER } from "../../core/review/typesafe-contract.ts";
-import type { SettingsManager } from "../../core/settings-manager.ts";
+import type { SettingsManager } from "../../core/settings/settings-manager.ts";
+import { CredentialPersistenceError } from "../../core/storage/auth-storage.ts";
 import { getAuthPath, getDocsPath } from "../../core/storage/runtime-config.ts";
 import { BUILT_IN_PROVIDER_DISPLAY_NAMES } from "../../kernel/provider-display-names.ts";
 import { theme } from "../../presentation/theme-model.ts";

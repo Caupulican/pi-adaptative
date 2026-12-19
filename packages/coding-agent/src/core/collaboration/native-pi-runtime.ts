@@ -1,9 +1,21 @@
-import type { AgentSession } from "../agent-session.ts";
-import type { ActiveSessionContext, AgentSessionRuntimeResource } from "../agent-session-runtime.ts";
+import type {
+	ActiveSessionContextPort,
+	AgentSessionEventListener,
+	AgentSessionRuntimeResourcePort,
+} from "../orchestration/session-contracts.ts";
 import { attachNativePiActivity, type NativePiActivity } from "./native-pi-activity.ts";
 
+interface NativePiActivitySessionPort {
+	readonly nativeActivity: {
+		readonly foreground: Parameters<typeof attachNativePiActivity>[0]["foreground"];
+		isSettled(): boolean;
+		subscribeActivity(listener: () => void): () => void;
+	};
+	subscribe(listener: AgentSessionEventListener): () => void;
+}
+
 /** Owns the native status connection across /new, /resume, /fork, and startup cancellation. */
-export class SessionNativePiActivityRuntime implements AgentSessionRuntimeResource {
+export class SessionNativePiActivityRuntime implements AgentSessionRuntimeResourcePort<NativePiActivitySessionPort> {
 	private handle?: NativePiActivity;
 	private operation: Promise<void> = Promise.resolve();
 	private generation = 0;
@@ -26,7 +38,7 @@ export class SessionNativePiActivityRuntime implements AgentSessionRuntimeResour
 	 * the failure is reported through `onError` and the session keeps running standalone. Nothing is
 	 * retried silently; the next session replacement attaches again.
 	 */
-	start(session: AgentSession, active: ActiveSessionContext): Promise<void> {
+	start(session: NativePiActivitySessionPort, active: ActiveSessionContextPort): Promise<void> {
 		// Captured with the session: the runtime is live and moves to the next session on a swap.
 		const sessionManager = active.sessionManager;
 		const generation = ++this.generation;

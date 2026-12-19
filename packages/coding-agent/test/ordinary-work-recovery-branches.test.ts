@@ -3,21 +3,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AssistantMessage, AssistantMessageEventStream, createEmptyUsage } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { readBatchOutcome } from "../src/core/channels/batch-outcome.ts";
 import { DurableCustomMessageTurnController } from "../src/core/durable-custom-message-turn-controller.ts";
 import { FailureCorpusRecorder } from "../src/core/failure-corpus.ts";
 import { ForegroundRecoveryController } from "../src/core/foreground-recovery-controller.ts";
-import { ModelRegistry } from "../src/core/model-registry.ts";
 import { ModelRouterController } from "../src/core/model-router-controller.ts";
+import { ModelRegistry } from "../src/core/models/model-registry.ts";
 import { DecisionLedgerStore } from "../src/core/operator-projection/decision-ledger-store.ts";
-import { OrdinaryWorkController } from "../src/core/ordinary-work-controller.ts";
 import {
 	findUnansweredOrdinaryContinuation,
 	ORDINARY_REPORTING_RESERVATION,
 	ORDINARY_WORK_CONTINUATION_TYPE,
 	ordinaryWorkContinuationRef,
-} from "../src/core/ordinary-work-policy.ts";
+} from "../src/core/orchestration/ordinary-work-policy.ts";
+import { OrdinaryWorkController } from "../src/core/ordinary-work-controller.ts";
 import {
 	cancelScheduledOrdinaryWorkResume,
 	hasPendingOrdinaryWorkResume,
@@ -26,10 +25,11 @@ import {
 } from "../src/core/ordinary-work-resume.ts";
 import { OwnerChannelSession } from "../src/core/owner-channel-session.ts";
 import { PLAN_UPDATE_CUSTOM_TYPE } from "../src/core/proof/proof-sheet.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { UsageResetResume } from "../src/core/provider-admission/usage-reset-resume.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import type { SqliteDatabase } from "../src/core/storage/sqlite-database.ts";
 import { isForegroundOriginAuthorized, ownerChannelTurnOrigin, RunTurnOrigin } from "../src/core/turn-origin.ts";
-import { UsageResetResume } from "../src/core/usage-reset-resume.ts";
 import { RuntimeGenerationAdmission } from "../src/core/util/runtime-generation-admission.ts";
 import { Agent } from "../src/kernel/agent.ts";
 import type { RouteDecision } from "../src/kernel/autonomy-contracts.ts";

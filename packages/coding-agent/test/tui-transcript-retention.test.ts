@@ -3,7 +3,7 @@ import { type AssistantMessage, createEmptyUsage } from "@caupulican/pi-ai";
 import { Box, Container, Text, type TUI } from "@caupulican/pi-tui";
 import { beforeAll, expect, it, vi } from "vitest";
 import { interfaceLanguage, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";
 import { TargetChatViewRegistry } from "../src/modes/interactive/bot-team-chat-target-view.ts";
 import { ActionTranscriptComponent } from "../src/modes/interactive/components/action-transcript.ts";

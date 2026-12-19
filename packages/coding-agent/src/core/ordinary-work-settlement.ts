@@ -7,8 +7,6 @@ import { RUNAWAY_STOP_CUSTOM_TYPE } from "./agent-session-contracts.ts";
 import { PEER_DELIVERY_GUIDANCE, PEER_DISPOSITION_GUIDANCE } from "./expert-routing/peer-review-contract.ts";
 import { containsStatedOwnerQuote } from "./learning/owner-evidence-ledger.ts";
 import { initiativeBrief } from "./models/initiative.ts";
-import { ordinaryCompletionReports } from "./ordinary-work-completions.ts";
-import type { OrdinaryWorkController, OrdinaryWorkRecord } from "./ordinary-work-controller.ts";
 import {
 	findUnansweredOrdinaryContinuation,
 	ORDINARY_ANSWER_RESERVATION,
@@ -18,11 +16,13 @@ import {
 	ORDINARY_WORK_EVIDENCE_CHARS,
 	ORDINARY_WORK_MAX_CONTINUATIONS,
 	type OrdinaryWorkStopEvidence,
-} from "./ordinary-work-policy.ts";
+} from "./orchestration/ordinary-work-policy.ts";
+import { ordinaryCompletionReports } from "./ordinary-work-completions.ts";
+import type { OrdinaryWorkController, OrdinaryWorkRecord } from "./ordinary-work-controller.ts";
 
 export { findUnansweredOrdinaryContinuation };
 
-import { awaitsLaunchedWork, ORDINARY_WORK_WORKER_WAIT_MS } from "./ordinary-work-wait.ts";
+import { awaitsLaunchedWork, ORDINARY_WORK_WORKER_WAIT_MS } from "./orchestration/ordinary-work-wait.ts";
 import { ownerRequestForJudge } from "./security/owner-paste-boundary.ts";
 import { wrapUntrustedText } from "./security/untrusted-boundary.ts";
 import { withinPlanRequestBound } from "./system-one/plan-request-bound.ts";

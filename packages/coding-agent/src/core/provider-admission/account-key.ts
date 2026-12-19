@@ -1,7 +1,7 @@
 import { getEnvApiKey } from "@caupulican/pi-ai/env-api-keys";
 import { getOAuthProvider } from "@caupulican/pi-ai/oauth";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import type { AuthCredential } from "../auth-storage.ts";
+import type { AuthCredential } from "../storage/auth-storage.ts";
 import {
 	getCachedCommandResult,
 	isCommandConfigValue,

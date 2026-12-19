@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { CONFIG_DIR_NAME, ENV_AGENT_DIR } from "../src/config.ts";
+import { inspectSkillFile, repairSkillFile } from "../src/core/context/skill-repair.ts";
 import {
 	type AutoLearnComparisonContext,
 	describeHeldSkillComparison,
@@ -40,7 +41,6 @@ import {
 	skillComparisonSample,
 } from "../src/core/learning/skill-comparison.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
-import { inspectSkillFile, repairSkillFile } from "../src/core/skill-repair.ts";
 import { stateFile } from "../src/core/storage/agent-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 

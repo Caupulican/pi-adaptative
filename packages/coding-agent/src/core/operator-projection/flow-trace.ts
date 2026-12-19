@@ -1,19 +1,10 @@
-/**
- * The flow trace: what actually happened in the session, as a bounded list of actor actions ordered
- * by when they began (ties keep their recording order; an action recorded late with an earlier start,
- * such as a settled judgment or a restored worker lane, lands where it began). It is recorded from the sources that do the work (the session's event stream,
- * settled System One evaluations, questions to the owner, worker lane records), never inferred from
- * phases afterwards, so a view drawn from it shows what is going on and nothing else.
- *
- * Every session event type is either mapped or ignored with its reason in one exhaustive table: a
- * new event type does not compile until someone decides where it belongs in the flow.
- */
+/** The flow trace: what actually happened in the session, as a bounded list of actor actions ordered by when they began (ties keep their recording order; an action recorded late with an earlier start, such as a settled judgment or a restored worker lane, lands where it began). It is recorded from the sources that do the work (the session's event stream, settled System One evaluations, questions to the owner, worker lane records), never inferred from phases afterwards, so a view drawn from it shows what is going on and nothing else. Every session event type is either mapped or ignored with its reason in one exhaustive table: a new event type does not compile until someone decides where it belongs in the flow. */
 
 import { singleLinePreview } from "@caupulican/pi-ai";
 import type { HumanInputActivity } from "../../kernel/human-input-activity.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
-import type { AgentSessionEvent } from "../agent-session-contracts.ts";
 import type { LaneRecord, LaneStatus } from "../autonomy/lane-tracker.ts";
+import type { AgentSessionEvent } from "../orchestration/session-contracts.ts";
 import { evaluationResultText, type SemanticEvaluationRecord } from "../system-one/semantic-evaluation-ledger.ts";
 import type { WaitEndKind } from "../util/wait.ts";
 
@@ -51,16 +42,9 @@ export interface FlowEvent {
 	readonly to?: FlowActor;
 	/** The worker's display name, for actions that belong to a worker lane. Presentation only. */
 	readonly lane?: string;
-	/**
-	 * The identity of the worker lane: its untruncated, unmodified name. Set together with `lane` on
-	 * every delegation, wait, worker and report event; views group actions by this key, never by the
-	 * display text.
-	 */
+	/** The identity of the worker lane: its untruncated, unmodified name. Set together with `lane` on every delegation, wait, worker and report event; views group actions by this key, never by the display text. */
 	readonly laneKey?: string;
-	/**
-	 * What the action reached, kept apart from its label: the verdict of a settled judgment, the
-	 * terminal status of a worker report.
-	 */
+	/** What the action reached, kept apart from its label: the verdict of a settled judgment, the terminal status of a worker report. */
 	readonly result?: string;
 	readonly startedAt: number;
 	/** Absent while the action is running. An instant action ends when it starts. */
@@ -92,10 +76,7 @@ function stopOutcome(message: AgentMessage | undefined): FlowOutcome {
 	return stop === "aborted" ? "cancelled" : stop === "error" ? "failed" : "ok";
 }
 
-/**
- * How a wait ended, as a flow outcome. A steer or an expired bound is a deliberate end of the wait, not of the work it
- * waited for, so it reads as `attention`; an abort or a disposed owner cancels it, and only a lost target fails it.
- */
+/** How a wait ended, as a flow outcome. A steer or an expired bound is a deliberate end of the wait, not of the work it waited for, so it reads as `attention`; an abort or a disposed owner cancels it, and only a lost target fails it. */
 const WAIT_END_OUTCOME: Readonly<Record<WaitEndKind, FlowOutcome>> = {
 	satisfied: "ok",
 	steered: "attention",
@@ -122,20 +103,7 @@ type EventHandlers = {
 	[K in AgentSessionEvent["type"]]: (event: Extract<AgentSessionEvent, { type: K }>) => void;
 };
 
-/**
- * Records the flow of one session's work.
- *
- * History rule: the trace shows what happens while it is bound, never what a resumed session did before.
- * `reset()` (which a bind performs) stamps `since`; a terminal worker lane first seen after that, or a
- * settled System One evaluation, whose end lies before `since` is history and is ignored. Live work that
- * began earlier but ends after `since` is flow and is kept.
- *
- * Identity rule: one evaluation is one judgment, however often its settlement is announced (the verdict
- * note announces it again); a repeat updates the existing event in place.
- *
- * Outcome rule: an action carries an outcome only when its source reports one. A background task leaving
- * the live list reports that it ended, not how, so its event ends without an outcome.
- */
+/** Records the flow of one session's work. History rule: the trace shows what happens while it is bound, never what a resumed session did before. `reset()` (which a bind performs) stamps `since`; a terminal worker lane first seen after that, or a settled System One evaluation, whose end lies before `since` is history and is ignored. Live work that began earlier but ends after `since` is flow and is kept. Identity rule: one evaluation is one judgment, however often its settlement is announced (the verdict note announces it again); a repeat updates the existing event in place. Outcome rule: an action carries an outcome only when its source reports one. A background task leaving the live list reports that it ended, not how, so its event ends without an outcome. */
 export class FlowTrace {
 	private readonly events: FlowEvent[] = [];
 	private readonly open = new Map<string, number>();
@@ -271,11 +239,7 @@ export class FlowTrace {
 		(this.handlers[event.type] as (event: AgentSessionEvent) => void)(event);
 	}
 
-	/**
-	 * A settled System One evaluation: a judgment handed to the root, with its own timing. An evaluation
-	 * that ended before this trace was reset is history and is ignored; a repeat for an evaluation already
-	 * recorded replaces that judgment's timing, outcome and result in place.
-	 */
+	/** A settled System One evaluation: a judgment handed to the root, with its own timing. An evaluation that ended before this trace was reset is history and is ignored; a repeat for an evaluation already recorded replaces that judgment's timing, outcome and result in place. */
 	observeEvaluation(record: SemanticEvaluationRecord): void {
 		if (record.endedAt < this.since) return;
 		const result = evaluationResultText(record);
@@ -403,11 +367,7 @@ export class FlowTrace {
 		this.events[index] = { ...this.events[index]!, endedAt, ...(outcome !== undefined ? { outcome } : {}) };
 	}
 
-	/**
-	 * The one write path. The list stays ordered by start: the new action goes after the last action
-	 * that began no later than it (ties keep recording order). The search runs from the end because
-	 * actions almost always arrive in start order.
-	 */
+	/** The one write path. The list stays ordered by start: the new action goes after the last action that began no later than it (ties keep recording order). The search runs from the end because actions almost always arrive in start order. */
 	private push(event: Omit<FlowEvent, "id">): number {
 		const sequence = ++this.sequence;
 		let at = this.events.length;

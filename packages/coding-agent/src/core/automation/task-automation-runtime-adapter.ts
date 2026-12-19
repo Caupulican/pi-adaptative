@@ -5,8 +5,8 @@ import {
 	parseShellCommandSequence,
 	stripShellInvocationPrefixes,
 } from "../../kernel/tool-contracts/shell-command-parser.ts";
+import { createTaskAutomationToolDefinitionViaPort, type TaskAutomationInput } from "../execution/runtime-ports.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
-import type { ToolkitScript } from "../toolkit/script-registry.ts";
 import {
 	executeToolkitScript,
 	type ScriptExecution,
@@ -15,7 +15,7 @@ import {
 	type ToolkitScriptAuthorizationRequest,
 	type ToolkitScriptAuthorizer,
 } from "../toolkit/script-runner.ts";
-import { createTaskAutomationToolDefinition, type TaskAutomationInput } from "../tools/task-automation.ts";
+import type { ToolkitScript } from "../util/script-registry.ts";
 import type { TaskAutomationDefinition, TaskStepLike } from "./contracts.ts";
 import { TASK_AUTOMATION_STATE_CUSTOM_TYPE } from "./session-task-automation.ts";
 import { TaskAutomationController } from "./task-automation-controller.ts";
@@ -99,11 +99,7 @@ const SHELL_INTERPRETER_BASENAMES = new Set(["bash", "sh", "zsh", "dash", "ksh"]
 const PYTHON_INTERPRETER_BASENAMES = new Set(["python", "python3", "py"]);
 const POWERSHELL_INTERPRETER_BASENAMES = new Set(["powershell", "pwsh"]);
 
-/**
- * Extract potential script candidate path strings from an invocation argv array.
- * Recognizes standard POSIX shells, Python, PowerShell (flags, -File), uv run, and direct path executions.
- * Handles nested commands inside `-c` recursively via the AST shell parser.
- */
+/** Extract potential script candidate path strings from an invocation argv array. Recognizes standard POSIX shells, Python, PowerShell (flags, -File), uv run, and direct path executions. Handles nested commands inside `-c` recursively via the AST shell parser. */
 function extractInvocationScriptCandidates(argv: readonly string[]): string[] {
 	const cleaned = stripWrappers(stripShellInvocationPrefixes([...argv]));
 	if (cleaned.length === 0) return [];
@@ -184,11 +180,7 @@ function extractInvocationScriptCandidates(argv: readonly string[]): string[] {
 	return candidates;
 }
 
-/**
- * Cohesive runtime adapter for task-local deterministic automation.
- * Bridges TaskAutomationController to AgentSession, RuntimeBuilder,
- * ToolGateController, task_steps invariants, and provider request context.
- */
+/** Cohesive runtime adapter for task-local deterministic automation. Bridges TaskAutomationController to AgentSession, RuntimeBuilder, ToolGateController, task_steps invariants, and provider request context. */
 export class TaskAutomationRuntimeAdapter {
 	private readonly deps: TaskAutomationRuntimeAdapterDeps;
 	private _controller: TaskAutomationController | undefined;
@@ -202,14 +194,10 @@ export class TaskAutomationRuntimeAdapter {
 		return this._controller;
 	}
 
-	/**
-	 * Materialize tool definition for task_automation.
-	 * Exposes native background lifecycle policy via the backgroundArguments forms for run and validate.
-	 * Worker exclusion is governed canonically through WORKER_FORBIDDEN_TOOLS.
-	 */
+	/** Materialize tool definition for task_automation. Exposes native background lifecycle policy via the backgroundArguments forms for run and validate. Worker exclusion is governed canonically through WORKER_FORBIDDEN_TOOLS. */
 	createToolDefinition(): ToolDefinition {
 		return {
-			...createTaskAutomationToolDefinition(this.getController()),
+			...createTaskAutomationToolDefinitionViaPort(this.getController()),
 			backgroundArguments: (input: TaskAutomationInput) =>
 				input.action === "run" || input.action === "validate" ? requestedBackgroundForms(input) : undefined,
 		};
@@ -219,12 +207,7 @@ export class TaskAutomationRuntimeAdapter {
 		return { cwd: this.deps.getCwd(), sessionId: this.deps.getSessionManager().getSessionId() };
 	}
 
-	/**
-	 * Combined script registry: merges task-local admitted dynamic scripts with static settings scripts.
-	 * Rejects name/alias collisions rather than silently overriding.
-	 * Stamps immutable dynamic provenance symbol to prevent scope-switch bypass.
-	 * Returns mutable ToolkitScript[] to satisfy getScripts contracts.
-	 */
+	/** Combined script registry: merges task-local admitted dynamic scripts with static settings scripts. Rejects name/alias collisions rather than silently overriding. Stamps immutable dynamic provenance symbol to prevent scope-switch bypass. Returns mutable ToolkitScript[] to satisfy getScripts contracts. */
 	getCombinedScripts(staticScripts: readonly ToolkitScript[]): ToolkitScript[] {
 		const dynamic = this.getController().getAdmittedScripts();
 		const scope = this.scriptScope();
@@ -260,12 +243,7 @@ export class TaskAutomationRuntimeAdapter {
 		return [...staticScripts, ...stampedDynamic];
 	}
 
-	/**
-	 * Route script execution: dynamic task automation scripts MUST execute through
-	 * controller.run (enforcing hash checks, output contracts, and execution fencing).
-	 * Enforces provenance checking: if stamped with TASK_AUTOMATION_PROVENANCE, rejects stale
-	 * session, cwd, generation, hash, re-validation, or missing automation, and NEVER falls back to raw executeToolkitScript.
-	 */
+	/** Route script execution: dynamic task automation scripts MUST execute through controller.run (enforcing hash checks, output contracts, and execution fencing). Enforces provenance checking: if stamped with TASK_AUTOMATION_PROVENANCE, rejects stale session, cwd, generation, hash, re-validation, or missing automation, and NEVER falls back to raw executeToolkitScript. */
 	async executeScript(
 		script: ToolkitScript,
 		scriptArgs: readonly string[],
@@ -371,17 +349,7 @@ export class TaskAutomationRuntimeAdapter {
 		});
 	}
 
-	/**
-	 * Route outer toolkit script authorization: defers dynamic registered automation authorization
-	 * exclusively to controller.run (ensuring one mandatory host-authorization check on production run)
-	 * ONLY for scripts stamped with immutable TASK_AUTOMATION_PROVENANCE.
-	 *
-	 * Unstamped scripts that match active task automations are rejected explicitly (directing the caller
-	 * to discover a fresh script from the registry) rather than deferred on a transient lookup,
-	 * preventing race-condition fallback to raw execution without host authorization.
-	 *
-	 * Static scripts are delegated to the static host authorizer.
-	 */
+	/** Route outer toolkit script authorization: defers dynamic registered automation authorization exclusively to controller.run (ensuring one mandatory host-authorization check on production run) ONLY for scripts stamped with immutable TASK_AUTOMATION_PROVENANCE. Unstamped scripts that match active task automations are rejected explicitly (directing the caller to discover a fresh script from the registry) rather than deferred on a transient lookup, preventing race-condition fallback to raw execution without host authorization. Static scripts are delegated to the static host authorizer. */
 	async authorizeToolkitScript(
 		request: ToolkitScriptAuthorizationRequest,
 		staticAuthorizer: ToolkitScriptAuthorizer,
@@ -411,9 +379,7 @@ export class TaskAutomationRuntimeAdapter {
 		return staticAuthorizer(request, signal);
 	}
 
-	/**
-	 * Delegates completion and step transition verification to controller.assertTaskStepsTransition.
-	 */
+	/** Delegates completion and step transition verification to controller.assertTaskStepsTransition. */
 	assertTaskStepsTransition(previous: readonly TaskStepLike[] | undefined, next: readonly TaskStepLike[]): void {
 		this.getController().assertTaskStepsTransition(previous, next);
 	}
@@ -439,11 +405,7 @@ export class TaskAutomationRuntimeAdapter {
 		return undefined;
 	}
 
-	/**
-	 * Actionable gate check for direct shell command executions (bash/powershell/shell).
-	 * Uses AST parser without loose whitespace fallback. Resolves candidate relative to executionCwd
-	 * and registered script relative to authoringCwd.
-	 */
+	/** Actionable gate check for direct shell command executions (bash/powershell/shell). Uses AST parser without loose whitespace fallback. Resolves candidate relative to executionCwd and registered script relative to authoringCwd. */
 	checkDirectScriptExecution(command: string, cwd?: string): { block: true; reason: string } | undefined {
 		const trimmed = command.trim();
 		if (!trimmed) return undefined;
@@ -455,9 +417,7 @@ export class TaskAutomationRuntimeAdapter {
 		return parsed ? this.checkDirectInvocations("shell", parsed.invocations, automations, cwd) : undefined;
 	}
 
-	/**
-	 * Actionable gate check for direct run_process tool executions.
-	 */
+	/** Actionable gate check for direct run_process tool executions. */
 	checkDirectProcessExecution(
 		executable: string,
 		args: readonly string[] = [],
@@ -469,10 +429,7 @@ export class TaskAutomationRuntimeAdapter {
 		return this.checkDirectInvocations("process", [[executable, ...args]], automations, cwd);
 	}
 
-	/**
-	 * Delegates context projection to controller.formatContext using bounded projection.
-	 * isCurrent() verifies that current SessionManager, cwd, and latest custom entry id match.
-	 */
+	/** Delegates context projection to controller.formatContext using bounded projection. isCurrent() verifies that current SessionManager, cwd, and latest custom entry id match. */
 	previewContext(): TaskAutomationContextPlan {
 		const session = this.deps.getSessionManager();
 		const sessionId = session.getSessionId();

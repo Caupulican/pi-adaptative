@@ -1,8 +1,9 @@
 import type { Api, Model } from "@caupulican/pi-ai";
 import { REFLEX_INTERPRETER_SYSTEM_PROMPT } from "../../kernel/provider-prompt-contracts.ts";
 import { reportSpawnedUsage, type SpawnedUsageReporter } from "../../kernel/spawned-usage.ts";
-import { type IsolatedCompletionRunner, runIsolatedTextCompletion } from "../isolated-text-completion.ts";
-import type { ToolkitScript } from "./script-registry.ts";
+import { runIsolatedTextCompletionViaPort } from "../execution/runtime-ports.ts";
+import type { IsolatedCompletionRunner } from "../orchestration/session-contracts.ts";
+import type { ToolkitScript } from "../util/script-registry.ts";
 
 export { REFLEX_INTERPRETER_SYSTEM_PROMPT };
 
@@ -39,7 +40,7 @@ export interface ReflexInterpreterCompletionOptions {
 export async function runReflexInterpreterCompletion(
 	options: ReflexInterpreterCompletionOptions,
 ): Promise<ReflexPlan | undefined> {
-	const completion = await runIsolatedTextCompletion(options.completionRunner, {
+	const completion = await runIsolatedTextCompletionViaPort(options.completionRunner, {
 		systemPrompt: REFLEX_INTERPRETER_SYSTEM_PROMPT,
 		userPrompt: buildReflexUserPrompt(options.request, options.scripts),
 		model: options.model,

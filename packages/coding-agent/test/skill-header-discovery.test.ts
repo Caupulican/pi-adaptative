@@ -3,13 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { getBundledExtensionsDir, getBundledSkillsDir } from "../src/config.ts";
-import { applyContextGc } from "../src/core/context-gc.ts";
-import type { SemanticDecisionEngine } from "../src/core/decision/engine.ts";
-import {
-	certainBooleanResult,
-	createDecisionEvaluation,
-	type DecisionEvaluation,
-} from "../src/core/decision/evaluation.ts";
+import { applyContextGc } from "../src/core/context/context-gc.ts";
+import { loadSkills, loadSkillsFromDir, SkillFrontmatterCache } from "../src/core/context/skills.ts";
 import { createWorkerSkillAccess } from "../src/core/delegation/worker-skill-access.ts";
 import {
 	ACTIVE_SKILL_RECORD_KIND_PREFIX,
@@ -18,7 +13,12 @@ import {
 } from "../src/core/provider-request-context-controller.ts";
 import { SkillDiscovery } from "../src/core/skill-header-discovery.ts";
 import { SkillVaultController } from "../src/core/skill-vault.ts";
-import { loadSkills, loadSkillsFromDir, SkillFrontmatterCache } from "../src/core/skills.ts";
+import type { SemanticDecisionEngine } from "../src/kernel/decision/engine.ts";
+import {
+	certainBooleanResult,
+	createDecisionEvaluation,
+	type DecisionEvaluation,
+} from "../src/kernel/decision/evaluation.ts";
 import { createSyntheticSourceInfo } from "../src/kernel/source-info.ts";
 import { adaptHostTransients, reconcileTransientRecords } from "../src/kernel/transient-records.ts";
 

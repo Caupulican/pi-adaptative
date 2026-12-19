@@ -5,8 +5,8 @@ import type { AttemptRuntimeState } from "../orchestration/task-runtime.ts";
 import type { AtomicFileLockOptions } from "../util/atomic-file.ts";
 import { RetainedReleases } from "../util/resource-release.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
+import { resolveWorkerWorkspacePath, workerMachinePathRoots } from "../util/worker-machine-scope.ts";
 import type { WorkerExecutionPlan } from "./worker-execution-policy.ts";
-import { resolveWorkerWorkspacePath, workerMachinePathRoots } from "./worker-machine-scope.ts";
 import { isLocalProcessAlive, localWorkerProcessOwnerLiveness } from "./worker-process-owner.ts";
 import {
 	validateWorkerWriteReservationScopes,

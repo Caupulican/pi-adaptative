@@ -20,6 +20,7 @@ import {
 } from "./goals/goal-completion-owner-decision.ts";
 import type { GoalState } from "./goals/goal-state.ts";
 import type { ModelRouterController } from "./model-router-controller.ts";
+import { WORKER_RECEIPTS_CUSTOM_TYPE, type WorkWindowEntry, workUnitWindow } from "./orchestration/work-units.ts";
 import { decodeWorkerReceiptPublication } from "./orchestration/worker-receipt-publication.ts";
 import { recordLessonCandidate } from "./proof/lesson-candidates.ts";
 import type { SessionImageStore } from "./storage/session-image-store.ts";
@@ -53,7 +54,6 @@ import { SettlementJudges } from "./system-one/settlement-judges.ts";
 import { RESERVED_DECISION_KINDS } from "./system-one/unsettled-ladder.ts";
 import type { RunAuthorizationScope } from "./turn-origin.ts";
 import { resolveTurnMessages } from "./turn-window.ts";
-import { WORKER_RECEIPTS_CUSTOM_TYPE, type WorkWindowEntry, workUnitWindow } from "./work-units.ts";
 
 export interface SessionUnsettledLadderControllerDeps {
 	getSessionManager(): SessionManager;

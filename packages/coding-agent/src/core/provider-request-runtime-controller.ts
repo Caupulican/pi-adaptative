@@ -15,8 +15,8 @@ import type { CompactionController } from "./compaction-controller.ts";
 import { cacheLaneKey } from "./context/cache-observation-recorder.ts";
 import type { ContextEngine, TurnFrame } from "./context-engine/index.ts";
 import { modelIdentityKey } from "./models/model-identity.ts";
+import { assertOrdinaryDispatch, ORDINARY_WORK_CONTINUATION_TYPE } from "./orchestration/ordinary-work-policy.ts";
 import type { OrdinaryWorkController, OrdinaryWorkRecord } from "./ordinary-work-controller.ts";
-import { assertOrdinaryDispatch, ORDINARY_WORK_CONTINUATION_TYPE } from "./ordinary-work-policy.ts";
 import { type ParentInputProjectionSource, projectParentInputs } from "./parent-input-projection.ts";
 import {
 	composeProviderHistory,

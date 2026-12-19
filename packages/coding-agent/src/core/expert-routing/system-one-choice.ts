@@ -15,7 +15,23 @@
 import type { ModelThinkingLevel } from "@caupulican/pi-ai";
 import { settledAnswer } from "../../kernel/decision/noul.ts";
 import { choiceProbability, choiceRunnerUp } from "../../kernel/decision/thresholds.ts";
+import {
+	lightweightQuestionId,
+	MAX_ROUTE_CHOICE_REQUEST_CHARACTERS,
+	ROUTE_CHOICE_QUESTION_ID,
+	supersededQuestionId,
+	type WorkerTaskFitInput,
+} from "../../kernel/peer-review-contracts.ts";
 import { choiceGate } from "../system-one/authority-line.ts";
+
+export {
+	lightweightQuestionId,
+	MAX_ROUTE_CHOICE_REQUEST_CHARACTERS,
+	ROUTE_CHOICE_QUESTION_ID,
+	supersededQuestionId,
+	type WorkerTaskFitInput,
+};
+
 import type { SemanticDoubtDecision } from "../system-one/semantic-doubts.ts";
 import { isOneOf } from "../util/value-guards.ts";
 import type { ModelCapabilityCard } from "./capability-card.ts";
@@ -56,23 +72,6 @@ export interface RouteChoiceJudge {
 		signal?: AbortSignal,
 	): Promise<Record<string, unknown>>;
 }
-
-export interface WorkerTaskFitInput {
-	readonly instructions: string;
-	readonly objective: string;
-	readonly model: string;
-	readonly thinkingLevel: string;
-	readonly role: string;
-}
-
-export const supersededQuestionId = (index: number): string => `superseded_${index}`;
-
-export const lightweightQuestionId = (index: number): string => `lightweight_${index}`;
-
-export const ROUTE_CHOICE_QUESTION_ID = "route_choice";
-
-/** Host route-choice request budget; callers needing complete evidence must fit or refuse explicitly. */
-export const MAX_ROUTE_CHOICE_REQUEST_CHARACTERS = 4_000;
 
 export type RouteCategory = "flash_light" | "flash_deep" | "strong_medium" | "strong_deep";
 

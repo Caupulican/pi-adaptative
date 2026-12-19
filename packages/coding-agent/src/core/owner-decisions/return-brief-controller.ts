@@ -13,16 +13,17 @@ import {
 } from "../../kernel/owner-input-ledger.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../../kernel/storage/atomic-file.ts";
+import type { LiveRunOrigin } from "../../kernel/turn-origin.ts";
 import { isOutcomeFromNewerBuild } from "../../kernel/worker-outcome-contract.ts";
-import { outwardDraftStates } from "../agent-session-edge.ts";
+import { readWorkerClaimSnapshotForAttempt } from "../delegation/session-worker-claim.ts";
+import { ownerPasteRestorer } from "../learning/owner-evidence-ledger.ts";
 import {
 	type OwnerDecisionsStatus,
 	ownerDecisionsSection,
 	type SessionAutonomyStatus,
 	type StatusSection,
-} from "../autonomy-status/autonomy-status.ts";
-import { readWorkerClaimSnapshotForAttempt } from "../delegation/session-worker-claim.ts";
-import { ownerPasteRestorer } from "../learning/owner-evidence-ledger.ts";
+} from "../operator-projection/autonomy-status.ts";
+import { outwardDraftStates } from "../orchestration/agent-session-edge.ts";
 import { selectedTaskAttempt } from "../orchestration/attempt-ordering.ts";
 import { getResumableHumanInputSnapshot } from "../orchestration/human-input.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
@@ -33,7 +34,6 @@ import { ownerTypedText } from "../security/owner-paste-boundary.ts";
 import { stateFile } from "../storage/agent-paths.ts";
 import type { SessionBranchEntrySource } from "../storage/session-snapshot.ts";
 import { ownerFollowUpPath, readOwnerFollowUps } from "../system-one/owner-question-routing.ts";
-import type { LiveRunOrigin } from "../turn-origin.ts";
 import { execCommand, withoutInheritedGitLocation } from "../util/exec.ts";
 import { messageContentText } from "../util/message-content-text.ts";
 import {

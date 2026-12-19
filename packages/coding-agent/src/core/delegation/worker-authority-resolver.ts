@@ -6,16 +6,24 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import { SUBAGENT_CORE_SYSTEM_PROMPT } from "../../kernel/provider-prompt-contracts.ts";
 import { sealSystemPrompt } from "../../kernel/sealed-directives.ts";
 import { LOOKUP_TOOL_NAME } from "../../kernel/tool-contracts/lookup-tool-name.ts";
+import {
+	capabilitySurvivesReadOnly,
+	envelopeHasToolCapability,
+	getToolCapabilityPolicy,
+	toolSurvivesReadOnly,
+} from "../../kernel/tool-contracts/tool-capability-policy.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import type { AuthStorage } from "../auth-storage.ts";
 import { PACKED_TOOL_OUTPUT_TOOLS } from "../context/tool-output-packer.ts";
-import { lendableToolSurface, mapToolNamesForPlatform, STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
+import {
+	lendableToolSurface,
+	mapToolNamesForPlatform,
+	STABLE_SHELL_TOOL_NAME,
+} from "../execution/default-tool-surface.ts";
 import {
 	lendsMemoryReadTool,
 	WORKER_CHAT_NAVIGATION_TOOL_NAME_SET,
 	WORKER_ROOT_MEMORY_TOOL_NAMES,
 } from "../memory/worker-memory-tools.ts";
-import { deriveModelCapabilityProfile, filterToolNamesForCapability } from "../model-capability.ts";
 import {
 	DEFAULT_WORKHORSE_PROVIDER_ORDER,
 	isEligibleAgentModel,
@@ -23,6 +31,7 @@ import {
 	resolveAntigravityEffortSibling,
 	selectLatestProviderModel,
 } from "../models/latest-model-selector.ts";
+import { deriveModelCapabilityProfile, filterToolNamesForCapability } from "../models/model-capability.ts";
 import { formatModelRef } from "../models/model-identity.ts";
 import type { OutcomeRankQuery } from "../models/outcome-ledger-store.ts";
 import {
@@ -45,19 +54,14 @@ import { workerPromptSoul } from "../orchestration/worker-execution-contract.ts"
 import { LEAF_WORKER_DELEGATION_LIMITS } from "../orchestration/worker-fleet-limits.ts";
 import { DEFAULT_WORKER_DELEGATION_ACCOUNT, DEFAULT_WORKER_DELEGATION_THINKING } from "../settings/settings-rules.ts";
 import type { WorkerAccountRouting, WorkerThinkingPolicy } from "../settings/settings-schema.ts";
+import type { AuthStorage } from "../storage/auth-storage.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
-import {
-	capabilitySurvivesReadOnly,
-	envelopeHasToolCapability,
-	getToolCapabilityPolicy,
-	toolSurvivesReadOnly,
-} from "../tool-capability-policy.ts";
 import { checkSoulText } from "../util/agent-identity.ts";
+import { resolveWorkerWorkspacePath, workerAuthorityPathBase } from "../util/worker-machine-scope.ts";
 import { BOT_MESSAGE_TOOL_NAME } from "./bot-message-contract.ts";
 import { selectReviewerSubagentModel } from "./review-loop.ts";
 import type { WorkerDelegationAuthorityRequest, WorkerDelegationRequest } from "./worker-delegation-request.ts";
 import { type WorkerExecutionPlan, YOLO_WORKER_CAPABILITIES } from "./worker-execution-policy.ts";
-import { resolveWorkerWorkspacePath, workerAuthorityPathBase } from "./worker-machine-scope.ts";
 import { workerDelegationLimitsOf } from "./worker-nested-start.ts";
 import type { ResolvedWorkerProfile } from "./worker-profile-resolver.ts";
 
@@ -70,14 +74,7 @@ export interface WorkerAuthorityResolverModelSource {
 	hasConfiguredAuth(model: Model<Api>): boolean;
 }
 
-/**
- * Smallest token grant a worker can survive on. A worker's first response pays the full
- * uncached system prompt (~3.3k budgeted tokens in the field), so grants below this floor
- * starve mid-flight with every tool call denied `token_budget_exhausted` — reject them at
- * admission with an explicit reason instead (field session 019fd4dc: 8-9k grants died in
- * 2-3 responses under face-value cache-read counting; the floor plus discounted counting
- * makes small grants viable again).
- */
+/** Smallest token grant a worker can survive on. A worker's first response pays the full uncached system prompt (~3.3k budgeted tokens in the field), so grants below this floor starve mid-flight with every tool call denied `token_budget_exhausted` — reject them at admission with an explicit reason instead (field session 019fd4dc: 8-9k grants died in 2-3 responses under face-value cache-read counting; the floor plus discounted counting makes small grants viable again). */
 export const MIN_VIABLE_WORKER_TOKEN_BUDGET = 5_000;
 
 const DEFAULT_TOOL_NAMES = [
@@ -116,11 +113,7 @@ export interface WorkerAuthorityResolutionInput {
 	planStep?: WorkerDelegationRequest["planStep"];
 	base?: ResolvedWorkerProfile;
 	modelPin?: OrchestrationModelBinding;
-	/**
-	 * A model the harness itself chose for this worker (a route judgment, a lane re-admission, a reused worker's last
-	 * binding). It leads the routed order and the rest of that order stays as fallbacks: it is never an owner pin. Ignored
-	 * when routing no longer offers it; where nothing is routed it binds as given.
-	 */
+	/** A model the harness itself chose for this worker (a route judgment, a lane re-admission, a reused worker's last binding). It leads the routed order and the rest of that order stays as fallbacks: it is never an owner pin. Ignored when routing no longer offers it; where nothing is routed it binds as given. */
 	routeChoice?: OrchestrationModelBinding;
 	foregroundModel?: Model<Api>;
 	foregroundThinkingLevel?: OrchestrationThinkingLevel;
@@ -134,10 +127,7 @@ export interface WorkerAuthorityResolutionInput {
 	/** Host materializable adapters, independent of the active parent tool list in YOLO. */
 	workerToolAdapterNames?: readonly string[];
 	foregroundEnvelope?: CapabilityEnvelope;
-	/**
-	 * The worker's dispatch carries a third party's words (its turn origin). Such a worker is not granted what only the owner's
-	 * own words may use: the owner's settings view and bot messaging. Memory is already withheld from a tainted start.
-	 */
+	/** The worker's dispatch carries a third party's words (its turn origin). Such a worker is not granted what only the owner's own words may use: the owner's settings view and bot messaging. Memory is already withheld from a tainted start. */
 	thirdParty?: boolean;
 	cwd?: string;
 	/** Caller task cwd for explicit relative path intent; preset paths remain anchored to cwd. */
@@ -153,20 +143,11 @@ export interface WorkerAuthorityResolutionInput {
 	allocateAllowedModel?(): Model<Api> | undefined;
 	/** Verifier/review lead models to exclude when reallocating an owner-policy-disallowed verifier model. */
 	excludeLeadModels?: ReadonlyArray<{ readonly provider: string; readonly modelId: string }>;
-	/**
-	 * Orders the routed candidates by outcome evidence (see `models/outcome-ledger-store.ts`). Applies only to a fresh
-	 * worker nothing has bound; it must return exactly the candidates it was given.
-	 */
+	/** Orders the routed candidates by outcome evidence (see `models/outcome-ledger-store.ts`). Applies only to a fresh worker nothing has bound; it must return exactly the candidates it was given. */
 	rankRoutedModels?(models: readonly Model<Api>[], query: OutcomeRankQuery): Model<Api>[];
-	/**
-	 * The delegation limits the compiled runtime is granted (host-only, from a leader's start). Absent, the runtime is a leaf.
-	 * The ceilings in `worker-fleet-limits.ts` still bound what is granted.
-	 */
+	/** The delegation limits the compiled runtime is granted (host-only, from a leader's start). Absent, the runtime is a leaf. The ceilings in `worker-fleet-limits.ts` still bound what is granted. */
 	delegationLimits?: OrchestrationDelegationLimits;
-	/**
-	 * Host-only: the compiled worker reports the routine `progress` section (a routine's run). Absent, it does not. Only a
-	 * present flag enters the descriptor, so every other worker keeps its profile id.
-	 */
+	/** Host-only: the compiled worker reports the routine `progress` section (a routine's run). Absent, it does not. Only a present flag enters the descriptor, so every other worker keeps its profile id. */
 	reportsProgress?: boolean;
 	/** Host-only report capability for read-only work placed by another machine. */
 	reportsLeaderActions?: true;
@@ -242,13 +223,7 @@ export type WorkerAuthorityResolution =
 	  }
 	| { ok: false; reason: string };
 
-/**
- * Bind a compiled implementation profile to the compiled verifier identity it will persist.
- * Verifier admission can legitimately derive a new immutable profile id (for example when the
- * host forces a legacy delegation-capable preset to the leaf contract), so retaining the
- * configured source id would make the execution contract internally inconsistent. Rebinding changes compiled
- * content and therefore derives a fresh implementation identity as well.
- */
+/** Bind a compiled implementation profile to the compiled verifier identity it will persist. Verifier admission can legitimately derive a new immutable profile id (for example when the host forces a legacy delegation-capable preset to the leaf contract), so retaining the configured source id would make the execution contract internally inconsistent. Rebinding changes compiled content and therefore derives a fresh implementation identity as well. */
 function bindCompiledVerifierIdentity(
 	shipment: ResolvedWorkerProfile,
 	verifierProfileId: string,
@@ -283,16 +258,7 @@ export function bindCompiledToolSurface(
 	return { ...shipment, profile };
 }
 
-/**
- * Link the compiled verifier and apply any persistent bot soul to the admitted worker, so every
- * turn of that worker (mailbox reuse, queued dispatch, retry, restart recovery) opens its system prompt with it, before
- * the profile soul. It is kept apart from the profile soul: the profile soul is what a child inherits and is held to,
- * the bot's soul is this worker's alone. The soul is judged again here because this is where it becomes standing
- * instructions: the stored record can have been edited by hand. The soul has no size limit of its own; the two souls
- * together must fit the worker contract limit and, with the subagent core, the model's system prompt budget, or the
- * executor would fail on the first provider request. Each refusal is a skip reason that names the limit exceeded, never
- * a throw.
- */
+/** Link the compiled verifier and apply any persistent bot soul to the admitted worker, so every turn of that worker (mailbox reuse, queued dispatch, retry, restart recovery) opens its system prompt with it, before the profile soul. It is kept apart from the profile soul: the profile soul is what a child inherits and is held to, the bot's soul is this worker's alone. The soul is judged again here because this is where it becomes standing instructions: the stored record can have been edited by hand. The soul has no size limit of its own; the two souls together must fit the worker contract limit and, with the subagent core, the model's system prompt budget, or the executor would fail on the first provider request. Each refusal is a skip reason that names the limit exceeded, never a throw. */
 export function bindCompiledWorker(
 	worker: ResolvedWorkerProfile,
 	verifier: ResolvedWorkerProfile | undefined,
@@ -345,10 +311,7 @@ export function workerInheritedThinking(
 	return next && next !== "off" ? next : current;
 }
 
-/**
- * The model a fresh worker for `role` would run on now, by the same choice admission makes: the
- * owner's pin for the role, else account routing, else the foreground model.
- */
+/** The model a fresh worker for `role` would run on now, by the same choice admission makes: the owner's pin for the role, else account routing, else the foreground model. */
 export function previewWorkerModel(input: {
 	foregroundModel: Model<Api>;
 	pin: OrchestrationModelBinding | undefined;
@@ -382,12 +345,7 @@ function appendForegroundFallback(
 	return routed;
 }
 
-/**
- * The model a fresh, unpinned worker runs on under `account: "other"`: the first routing candidate
- * (`provider` or `provider/modelId`, in the configured order, then every other authenticated
- * provider in catalog order) that is not the foreground's provider, has configured auth, and is not
- * exhausted. Undefined when no alternative exists, in which case the worker inherits the foreground.
- */
+/** The model a fresh, unpinned worker runs on under `account: "other"`: the first routing candidate (`provider` or `provider/modelId`, in the configured order, then every other authenticated provider in catalog order) that is not the foreground's provider, has configured auth, and is not exhausted. Undefined when no alternative exists, in which case the worker inherits the foreground. */
 export function selectRoutedWorkerModel(input: {
 	foregroundModel: Model<Api>;
 	routing: WorkerAccountRouting;
@@ -542,10 +500,7 @@ function selectModelBinding(
 ):
 	| {
 			binding: OrchestrationModelBinding;
-			/**
-			 * Where the worker moves, in order, when its model's account is out of quota or its login is unusable: the routed
-			 * order, or a base's own ordered policy. An explicit caller model, an owner pin and a fixed policy have none.
-			 */
+			/** Where the worker moves, in order, when its model's account is out of quota or its login is unusable: the routed order, or a base's own ordered policy. An explicit caller model, an owner pin and a fixed policy have none. */
 			fallbacks: OrchestrationModelBinding[];
 	  }
 	| undefined {
@@ -661,11 +616,7 @@ function selectModelBinding(
 	return authored({ provider, modelId, thinkingLevel });
 }
 
-/**
- * The role a worker runs as when the caller names none: an authored role, else the base profile's,
- * else what the grant makes it. A `readOnly` worker cannot change files, so it explores and reports;
- * judging it as an implementer is what made supervision call a healthy review "stalled".
- */
+/** The role a worker runs as when the caller names none: an authored role, else the base profile's, else what the grant makes it. A `readOnly` worker cannot change files, so it explores and reports; judging it as an implementer is what made supervision call a healthy review "stalled". */
 export function defaultWorkerRole(
 	authority: Pick<WorkerDelegationAuthorityRequest, "role" | "readOnly"> | undefined,
 	base?: Pick<ResolvedWorkerProfile, "profile">,
@@ -684,12 +635,7 @@ export function isAdaptiveProfileId(profileId: string): boolean {
 	return profileId.startsWith(ADAPTIVE_PROFILE_PREFIX);
 }
 
-/**
- * Whether two admissions of one request compiled the same worker, apart from where it works. A registered profile is the
- * same by its id. An adaptive profile's id hashes its workspace and its write paths, so the same request admitted for
- * another directory (a worktree lane in place of the shared checkout) carries another id by design: such a pair is the
- * same worker when everything else it was compiled with is equal. The two compile instants are not part of that.
- */
+/** Whether two admissions of one request compiled the same worker, apart from where it works. A registered profile is the same by its id. An adaptive profile's id hashes its workspace and its write paths, so the same request admitted for another directory (a worktree lane in place of the shared checkout) carries another id by design: such a pair is the same worker when everything else it was compiled with is equal. The two compile instants are not part of that. */
 export function sameWorkerApartFromPlace(left: OrchestrationProfile, right: OrchestrationProfile): boolean {
 	if (!isAdaptiveProfileId(left.profileId) || !isAdaptiveProfileId(right.profileId))
 		return left.profileId === right.profileId;
@@ -731,13 +677,7 @@ export function modelNotAllowedReason(model: Model<Api>): string {
 	return `worker_model_not_allowed:${formatModelRef(model)}`;
 }
 
-/**
- * Subscription models are always preferred: an explicit model on a provider paid by API key runs only when the owner
- * chose it. The owner's channels are a pin (never reaches here), `routeProviders` (by provider or `provider/modelId`,
- * global or for the worker's role), the session's own provider, and a model the owner themselves picked
- * (`authority.modelChosenBy`). Anything else, while an allowed subscription model is usable now, is refused rather
- * than moved: an explicit model is a request, so running another one would be a mislabelled success. Undefined = fine.
- */
+/** Subscription models are always preferred: an explicit model on a provider paid by API key runs only when the owner chose it. The owner's channels are a pin (never reaches here), `routeProviders` (by provider or `provider/modelId`, global or for the worker's role), the session's own provider, and a model the owner themselves picked (`authority.modelChosenBy`). Anything else, while an allowed subscription model is usable now, is refused rather than moved: an explicit model is a request, so running another one would be a mislabelled success. Undefined = fine. */
 export function explicitMeteredModelRefusal(input: ExplicitModelAdmissionInput): string | undefined {
 	const refused = meteredModelRefusalFacts(input);
 	return refused

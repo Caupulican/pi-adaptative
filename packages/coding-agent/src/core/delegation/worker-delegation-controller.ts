@@ -5,13 +5,13 @@ import { getSupportedThinkingLevels } from "@caupulican/pi-ai/models";
 import type { WorkerClaim, WorkerHostFinding, WorkerRequest } from "../../kernel/autonomy-contracts.ts";
 import { sameTaskBrief } from "../../kernel/comms-records.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import type { HarnessNoticeKind, HarnessNoticeObservation } from "../../kernel/harness-notice-contracts.ts";
 import { type AgentMessage, decodeExecutionContext, type ExecutionContext } from "../../kernel/index.ts";
 import { BUILT_IN_PROVIDER_DISPLAY_NAMES } from "../../kernel/provider-display-names.ts";
 import { WORKER_TRANSCRIPT_REFERENCE_PREFIX } from "../../kernel/session/worker-transcript-reference.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import type { WorkerDelegationRunOutcome } from "../agent-session-contracts.ts";
 import { BoundedCompletionFailureError } from "../autonomy/bounded-completion.ts";
 import {
 	buildToolkitScriptOperation,
@@ -23,7 +23,6 @@ import {
 } from "../autonomy/edge-policy.ts";
 import { laneCapabilityEnvelope } from "../autonomy/lane-envelope.ts";
 import { getHarnessWriteProtectedPaths, thirdPartyProtectedWritePaths } from "../autonomy/lane-private-paths.ts";
-import { createLaneToolSurface } from "../autonomy/lane-tool-surface.ts";
 import { isActiveLaneStatus, isLaneTerminalStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import { ProtectedPathWatch } from "../autonomy/protected-path-watch.ts";
 import {
@@ -39,8 +38,10 @@ import {
 import type { PreparePlanBot } from "../bots/bot-plan-target.ts";
 import { isIsolatedGroupBotRuntimeId } from "../bots/bot-runtime-id.ts";
 import { type BotSessionCompilation, compileBotSessionContract } from "../bots/bot-session-compile.ts";
-import { mapToolNamesForPlatform, STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
 import { type HostEventSubscriptionInput, parseHostEventSubscriptions } from "../events/host-event-contract.ts";
+import { disposeShellExecutionSessionAndWait } from "../execution/bash-execution-port.ts";
+import { mapToolNamesForPlatform, STABLE_SHELL_TOOL_NAME } from "../execution/default-tool-surface.ts";
+import { createLaneToolSurface } from "../execution/lane-tool-surface.ts";
 import { chooseHostRouteProfile, MAX_ROUTE_CHOICE_REQUEST_CHARACTERS } from "../expert-routing/system-one-choice.ts";
 import { exhaustedTaskFitReason, type WorkerTaskFitVerdict } from "../expert-routing/worker-task-fit-exits.ts";
 import { formatWorkerTaskFitnessFailure } from "../expert-routing/worker-task-fitness.ts";
@@ -55,14 +56,13 @@ import {
 import type { FleetAllowancePort } from "../fleet/capacity/allowance-room.ts";
 import { SessionFleetScheduler } from "../fleet/fleet-scheduler.ts";
 import { type GoalState, isGoalExecutionActive } from "../goals/goal-state.ts";
-import type { HarnessNoticeKind, HarnessNoticeObservation } from "../harness-notice.ts";
 import {
 	type KnowledgeGrant,
 	type KnowledgeGrantReference,
 	parseKnowledgeGrantReferences,
 } from "../memory/knowledge-grant.ts";
 import { WORKER_MEMORY_BROKER_TOOL_NAME_SET, WORKER_MEMORY_READ_TOOL_NAME } from "../memory/worker-memory-tools.ts";
-import { configuredModelCapabilityProfile, resolveWorkerOutputTokenCeiling } from "../model-capability.ts";
+import { configuredModelCapabilityProfile, resolveWorkerOutputTokenCeiling } from "../models/model-capability.ts";
 import { isLocalExecutionModel } from "../models/model-endpoint.ts";
 import { formatModelBinding } from "../models/model-identity.ts";
 import {
@@ -93,6 +93,7 @@ import { ledgerSkip, RungRefusedError, type StartedDelegationAttempt } from "../
 import { assertObjectiveRouteOwner } from "../orchestration/dispatch-request-fields.ts";
 import type { ModelTransferRecord } from "../orchestration/model-transfer.ts";
 import { costCeilingUsd, isMeteredSpend } from "../orchestration/risk-budget.ts";
+import type { WorkerDelegationRunOutcome } from "../orchestration/session-contracts.ts";
 import { SessionTaskProfileStore } from "../orchestration/session-task-profile-store.ts";
 import {
 	assertSpecialistContextClaim,
@@ -143,7 +144,6 @@ import { collectWorkerReportClaimReceipts, RevisionEvidence } from "../system-on
 import { sessionSystemOneReviewerDeps } from "../system-one/session-source.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
 import { executeToolkitScript } from "../toolkit/script-runner.ts";
-import { disposeShellExecutionSessionAndWait } from "../tools/shell-execution-session.ts";
 import { boundedLine } from "../util/bounded-line.ts";
 import { registerInFlightWork } from "../util/reload-blockers.ts";
 import { AsyncRetainedReleases, type ReleaseAttemptResult, RetainedReleases } from "../util/resource-release.ts";

@@ -15,6 +15,7 @@ import { readContextOriginal } from "../src/core/context/artifact-retrieval.ts";
 import { lineageRemainingRequests, MIN_LINEAGE_EXPOSED_WEIGHT } from "../src/core/context/cache-survival.ts";
 import { createInMemoryArtifactStore } from "../src/core/context/context-artifacts.ts";
 import { ContextAuditHistory, runContextAudit } from "../src/core/context/context-audit.ts";
+import { applyContextGc, packSupersededHostRecords } from "../src/core/context/context-gc.ts";
 import {
 	type ContextGcPackedRecord,
 	type ContextGcReport,
@@ -24,7 +25,6 @@ import {
 import { enforcePromptPolicy } from "../src/core/context/context-prompt-enforcement.ts";
 import { correlateWithContextGc, planPromptPolicy } from "../src/core/context/context-prompt-policy.ts";
 import { acquireContextStoreRetention, pruneContextStores } from "../src/core/context/context-store-retention.ts";
-import { applyContextGc, packSupersededHostRecords } from "../src/core/context-gc.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { projectParentInputs } from "../src/core/parent-input-projection.ts";
 import { wrapUntrustedText } from "../src/core/security/untrusted-boundary.ts";

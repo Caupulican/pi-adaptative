@@ -2,19 +2,19 @@ import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
 import { escapeRegExp } from "@caupulican/pi-ai";
 import { COMMS_RECORD_VERSION } from "../../kernel/comms-records.ts";
-import { DRIVE_LETTER_DISPLAY_RE, isAbsoluteAliasPath } from "../../kernel/path-alias-legend.ts";
+import {
+	DRIVE_LETTER_DISPLAY_RE,
+	isAbsoluteAliasPath,
+	type PathAliasLegendEntry,
+	type PathAliasLegendRecord,
+} from "../../kernel/path-alias-legend.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { formatPathRelativeToCwdOrAbsolute, resolvePath } from "../../utils/paths.ts";
-import type { PathAliasLegendEntry, PathAliasLegendRecord } from "../comms/host-injection-records.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 
 const MIN_ALIAS_CHARS = 20;
 const MIN_SEPARATORS = 2;
-/**
- * The least an alias must save per mention, in characters, to be worth its legend line. A legend
- * line costs the id plus the display path (about 35 characters for a typical source path), so a
- * saving of ten a mention earns it back by the fourth mention; a saving of three never does.
- */
+/** The least an alias must save per mention, in characters, to be worth its legend line. A legend line costs the id plus the display path (about 35 characters for a typical source path), so a saving of ten a mention earns it back by the fourth mention; a saving of three never does. */
 export const DEFAULT_MIN_ALIAS_SAVING = 10;
 // One boundary vocabulary shared by extraction, rewriting, and expansion: a path or an
 // alias token starts only at text start or after one of these delimiters. Rewriting may
@@ -90,11 +90,7 @@ export interface PathAliasEntry {
 export interface PathAliasTable {
 	readonly cwd: string;
 	readonly entries: readonly PathAliasEntry[];
-	/**
-	 * Alias-shaped tokens observed in raw text that are NOT assigned ids — real paths
-	 * under a literal `p/` directory, or stale/hallucinated echoes. Reserved so no new
-	 * alias can ever collide with them and redirect a real-file reference.
-	 */
+	/** Alias-shaped tokens observed in raw text that are NOT assigned ids — real paths under a literal `p/` directory, or stale/hallucinated echoes. Reserved so no new alias can ever collide with them and redirect a real-file reference. */
 	readonly reservedIds?: readonly string[];
 }
 
@@ -110,12 +106,7 @@ function separatorCount(value: string): number {
 // type, not a filesystem path, even when it clears the length gate.
 const MIME_TYPE_RE = /^(?:application|audio|example|font|haptics|image|message|model|multipart|text|video)\/[\w.+-]+$/i;
 
-/**
- * Spellings that look like paths but are not files the model will name again: git refs and
- * revision ranges, directories named only by numbers or timestamps (listing artifacts: `2026/01`,
- * `20260903-125251`), and prose fragments whose last segment is a bare extension (`Foo.cpp/.h`).
- * Measured live: 759 legend lines minted from `ls` output and git refs that nothing ever mentioned.
- */
+/** Spellings that look like paths but are not files the model will name again: git refs and revision ranges, directories named only by numbers or timestamps (listing artifacts: `2026/01`, `20260903-125251`), and prose fragments whose last segment is a bare extension (`Foo.cpp/.h`). Measured live: 759 legend lines minted from `ls` output and git refs that nothing ever mentioned. */
 const NON_FILE_CANDIDATE_RE = /(?:^|\/)(?:refs|heads|origin|remotes)\/|\.\.\.|\.\.(?:\/|$)/;
 const NUMERIC_BASENAME_RE = /^\d+(?:[-_.]\d+)*$/;
 const EXTENSION_ONLY_BASENAME_RE = /^\.\w+$/;
@@ -169,11 +160,7 @@ export function displayPath(path: string, cwd: string): string {
 	return toPosix(formatPathRelativeToCwdOrAbsolute(path, cwd));
 }
 
-/**
- * Filesystem naming rules: one interface, one implementation per platform family. Every place that
- * has to decide "are these two spellings the same file" goes through this, so identity folding and
- * matcher construction can never drift apart the way two inline `process.platform` checks would.
- */
+/** Filesystem naming rules: one interface, one implementation per platform family. Every place that has to decide "are these two spellings the same file" goes through this, so identity folding and matcher construction can never drift apart the way two inline `process.platform` checks would. */
 interface PathSemantics {
 	/** Whether two spellings differing only in case name the same file. */
 	readonly caseInsensitive: boolean;
@@ -195,12 +182,7 @@ export function toStoredAbsolute(path: string, cwd: string): string {
 	return isAbsoluteAliasPath(path) ? path : toPosix(resolvePath(path, cwd));
 }
 
-/**
- * Chosen per path, not once per process: a drive-letter display names a Windows filesystem even
- * when the host is posix (a WSL session reading Windows tool output), and on a win32 host every
- * path follows Windows rules. Two case-differing posix paths on a posix host stay distinct files
- * that each deserve their own alias.
- */
+/** Chosen per path, not once per process: a drive-letter display names a Windows filesystem even when the host is posix (a WSL session reading Windows tool output), and on a win32 host every path follows Windows rules. Two case-differing posix paths on a posix host stay distinct files that each deserve their own alias. */
 function pathSemantics(display: string): PathSemantics {
 	return process.platform === "win32" || DRIVE_LETTER_DISPLAY_RE.test(display)
 		? windowsPathSemantics
@@ -275,19 +257,8 @@ function aliasableTail(segs: readonly string[]): string[] {
 	return folded.slice(start) as string[];
 }
 
-/**
- * A display segment folded into the alias-token alphabet. Displays may now contain spaces and
- * parentheses (`My Project`, `report (1).pdf`), but an id is parsed back out of free text by
- * `PATH_ALIAS_TOKEN_SRC`, which cannot represent either — an id carrying a space would be
- * unmatchable and would surface as an "unminted alias" on the tool boundary. Folding keeps ids
- * inside the token alphabet while `entries[].path` retains the real, spaced display that
- * expansion hands back. Deterministic, so the uniqueness pass below still sees id collisions.
- */
-/**
- * Successive suffixes of an aliasable tail, shortest first (`file.ts`, `src/file.ts`, ...) — the
- * candidate ids for a path, in preference order. One owner: the uniqueness pass counts these and
- * then walks the identical sequence to assign, so the two must never drift apart.
- */
+/** A display segment folded into the alias-token alphabet. Displays may now contain spaces and parentheses (`My Project`, `report (1).pdf`), but an id is parsed back out of free text by `PATH_ALIAS_TOKEN_SRC`, which cannot represent either — an id carrying a space would be unmatchable and would surface as an "unminted alias" on the tool boundary. Folding keeps ids inside the token alphabet while `entries[].path` retains the real, spaced display that expansion hands back. Deterministic, so the uniqueness pass below still sees id collisions. */
+/** Successive suffixes of an aliasable tail, shortest first (`file.ts`, `src/file.ts`, ...) — the candidate ids for a path, in preference order. One owner: the uniqueness pass counts these and then walks the identical sequence to assign, so the two must never drift apart. */
 function tailSuffixes(tail: readonly string[]): string[] {
 	const suffixes: string[] = [];
 	let suffix = "";
@@ -362,16 +333,7 @@ function shortestUniqueSuffixes(
 	return ids;
 }
 
-/**
- * Upper bound on retained reserved tokens. Without one, an archive listing that contains
- * a real `p/` tree can push thousands of reservations into the table (and, through the
- * runtime, into a durable JSON meta blob rewritten every sync) with no decay. The policy
- * is first-come-keep: once at the cap, later observations are refused rather than
- * rotating older ones out — eviction would thrash (dropped tokens still visible in
- * history re-enter on every sync), while refusal is stable and keeps protection on the
- * repo's own early-observed `p/` paths. Reservations are defense-in-depth either way:
- * the on-disk `isIdTaken` check remains the hard guard for real `p/` files at mint time.
- */
+/** Upper bound on retained reserved tokens. Without one, an archive listing that contains a real `p/` tree can push thousands of reservations into the table (and, through the runtime, into a durable JSON meta blob rewritten every sync) with no decay. The policy is first-come-keep: once at the cap, later observations are refused rather than rotating older ones out — eviction would thrash (dropped tokens still visible in history re-enter on every sync), while refusal is stable and keeps protection on the repo's own early-observed `p/` paths. Reservations are defense-in-depth either way: the on-disk `isIdTaken` check remains the hard guard for real `p/` files at mint time. */
 export const MAX_RESERVED_TOKENS = 4_096;
 
 function addReservation(reservations: Set<string>, token: string): void {
@@ -386,11 +348,7 @@ export const DEFAULT_MAX_INSERT_PER_SYNC = 48;
 export const DEFAULT_MAX_INSERT_LEGEND_BYTES_PER_SYNC = 4096;
 
 export interface ExtendPathAliasOptions {
-	/**
-	 * Texts to scan for reserved `p/...` tokens. Defaults to `texts`. The runtime passes
-	 * ALL visible message texts here while `texts` carries only not-yet-scanned ones, so
-	 * real `p/` paths in already-scanned history still reserve their names after a resume.
-	 */
+	/** Texts to scan for reserved `p/...` tokens. Defaults to `texts`. The runtime passes ALL visible message texts here while `texts` carries only not-yet-scanned ones, so real `p/` paths in already-scanned history still reserve their names after a resume. */
 	reservationTexts?: readonly string[];
 	/** Least saving per mention an alias must offer; defaults to `DEFAULT_MIN_ALIAS_SAVING`. */
 	minAliasSaving?: number;
@@ -399,12 +357,7 @@ export interface ExtendPathAliasOptions {
 	/** Maximum cumulative legend bytes across new aliases in one sync call; defaults to `DEFAULT_MAX_INSERT_LEGEND_BYTES_PER_SYNC`. */
 	maxInsertLegendBytesPerSync?: number;
 	isIdTaken?: (aliasId: string) => boolean;
-	/**
-	 * Whether a display path names something that exists from the table's cwd. A candidate that
-	 * does not is a spelling relative to some other root (a repo root, a memory root, a listing
-	 * header) and minting it would hand the model an alias that resolves to ENOENT (measured
-	 * live: `p/Engine.cpp=(Release/Source/Engine.cpp` from a repo-root-relative git line).
-	 */
+	/** Whether a display path names something that exists from the table's cwd. A candidate that does not is a spelling relative to some other root (a repo root, a memory root, a listing header) and minting it would hand the model an alias that resolves to ENOENT (measured live: `p/Engine.cpp=(Release/Source/Engine.cpp` from a repo-root-relative git line). */
 	candidateExists?: (displayPath: string) => boolean;
 }
 
@@ -499,12 +452,7 @@ export function collectActiveAliasIds(texts: readonly string[]): Set<string> {
 	return ids;
 }
 
-/**
- * The legend record for only the `ids` not committed before, as a cumulative delta. A durable record
- * per change must carry what changed, not the whole table again: the whole table per change was the
- * single largest prompt cost measured live (91 copies, 1.36 MB for a session whose tool output was
- * 0.5 MB). Its model view is `renderPathAliasLegend`.
- */
+/** The legend record for only the `ids` not committed before, as a cumulative delta. A durable record per change must carry what changed, not the whole table again: the whole table per change was the single largest prompt cost measured live (91 copies, 1.36 MB for a session whose tool output was 0.5 MB). Its model view is `renderPathAliasLegend`. */
 export function buildPathAliasLegendDelta(
 	table: PathAliasTable,
 	ids: ReadonlySet<string>,
@@ -642,13 +590,7 @@ function compileExpander(table: PathAliasTable): Map<string, string> {
 	return byId;
 }
 
-/**
- * Entry paths are relative to the legend's own root (`table.cwd`), the spelling display keeps so a
- * rewrite-then-expand round trip reproduces the original text. An executor receives them absolute:
- * arguments are expanded when the loop prepares them, before any directory admission exists, and a
- * relative expansion handed to a tool admitted into a pinned directory is re-resolved there and
- * names a file that does not exist (measured live twice, after `task_directory select`).
- */
+/** Entry paths are relative to the legend's own root (`table.cwd`), the spelling display keeps so a rewrite-then-expand round trip reproduces the original text. An executor receives them absolute: arguments are expanded when the loop prepares them, before any directory admission exists, and a relative expansion handed to a tool admitted into a pinned directory is re-resolved there and names a file that does not exist (measured live twice, after `task_directory select`). */
 function expandedPath(table: PathAliasTable, path: string, absolute: boolean): string {
 	if (!absolute) return path;
 	if (win32.isAbsolute(path) || posix.isAbsolute(path)) return path;
@@ -674,13 +616,7 @@ export function findAliasAppendBoundary(text: string, appendedAt: number): numbe
 	return undefined;
 }
 
-/**
- * Alias-shaped tokens in `params` that name nothing: not a minted id, not a reserved token. The
- * model extrapolates ids from the legend's pattern (`p/module01.ts` is listed, so `p/module02.ts`
- * "must" exist); expansion leaves such a token alone, and it then fails as a literal path with an
- * ENOENT that names a `p/` directory nobody has — a diagnostic that hides the actual mistake.
- * Walks the same shapes as {@link expandParams}. Deduplicated, in first-seen order.
- */
+/** Alias-shaped tokens in `params` that name nothing: not a minted id, not a reserved token. The model extrapolates ids from the legend's pattern (`p/module01.ts` is listed, so `p/module02.ts` "must" exist); expansion leaves such a token alone, and it then fails as a literal path with an ENOENT that names a `p/` directory nobody has — a diagnostic that hides the actual mistake. Walks the same shapes as {@link expandParams}. Deduplicated, in first-seen order. */
 /** Parameter names whose string values are paths; only these may be refused as unminted aliases. */
 export const PATH_PARAMETER_KEYS: ReadonlySet<string> = new Set([
 	"path",
@@ -713,11 +649,7 @@ export const PATH_PARAMETER_KEYS: ReadonlySet<string> = new Set([
 	"destination",
 ]);
 
-/**
- * Unminted alias tokens inside path-typed parameters only. Free text, code and shell commands
- * (`code`, `command`, `content`, `query`) are never refused: a Python `p / name` or a `p/…` in
- * prose is not a path the tool will open (measured live: `f = p/name` refused a whole call).
- */
+/** Unminted alias tokens inside path-typed parameters only. Free text, code and shell commands (`code`, `command`, `content`, `query`) are never refused: a Python `p / name` or a `p/…` in prose is not a path the tool will open (measured live: `f = p/name` refused a whole call). */
 export function collectUnknownAliasTokensInPathParams(table: PathAliasTable, params: unknown): string[] {
 	const paths: unknown[] = [];
 	const collect = (value: unknown): void => {
@@ -811,11 +743,7 @@ export function collectMessageTexts(messages: readonly AgentMessage[]): string[]
 	return messages.flatMap(textsFromMessage);
 }
 
-/**
- * Every text of a message the model reads on the wire, for the legend's visibility rule: text and thinking blocks,
- * tool-call arguments as the model wrote them, a summary, a bash command and its output, and a host record's text.
- * The legend's own records are excluded: they define aliases, they do not mention them.
- */
+/** Every text of a message the model reads on the wire, for the legend's visibility rule: text and thinking blocks, tool-call arguments as the model wrote them, a summary, a bash command and its output, and a host record's text. The legend's own records are excluded: they define aliases, they do not mention them. */
 export function collectWireTexts(message: AgentMessage): string[] {
 	if (message.role === "custom") {
 		return message.customType === PATH_ALIAS_LEGEND_CUSTOM_TYPE ? [] : contentTexts(message.content);
@@ -830,11 +758,7 @@ export function collectWireTexts(message: AgentMessage): string[] {
 	return texts;
 }
 
-/**
- * The alias ids a set of texts references: every standalone alias token and every alias id that prefixes one
- * (`p/lane/src/a.ts` references `p/lane` and `p/lane/src`), so a directory alias seen only through a path under it
- * still counts. Ids the table does not hold are filtered by the caller.
- */
+/** The alias ids a set of texts references: every standalone alias token and every alias id that prefixes one (`p/lane/src/a.ts` references `p/lane` and `p/lane/src`), so a directory alias seen only through a path under it still counts. Ids the table does not hold are filtered by the caller. */
 export function collectReferencedAliasIds(texts: readonly string[]): Set<string> {
 	const ids = new Set<string>();
 	for (const token of collectActiveAliasIds(texts)) {
@@ -891,20 +815,9 @@ export type TextRewriter = (text: string) => string;
 export interface MessageRewriteHooks {
 	/** Applied to every text span: prose, tool output, bash command/output, summaries. */
 	text: TextRewriter;
-	/**
-	 * Applied to a tool call's arguments. Omitted by the provider-projection callers, whose job is
-	 * text compression only; supplied by display expansion, where the arguments a person reads must
-	 * name real files. Must return the SAME reference when nothing changed.
-	 */
+	/** Applied to a tool call's arguments. Omitted by the provider-projection callers, whose job is text compression only; supplied by display expansion, where the arguments a person reads must name real files. Must return the SAME reference when nothing changed. */
 	toolCallArguments?: (args: unknown) => unknown;
-	/**
-	 * Applied to a `thinking` block's text. Deliberately separate from `text` and omitted by the
-	 * provider-projection caller ({@link PathAliasRuntime.renderFrozen}): a provider that returns a
-	 * `thinkingSignature` (Anthropic extended thinking) requires the thinking text to be replayed
-	 * byte-for-byte on the next request, and rewriting it here would desync the text from a
-	 * signature computed over the original bytes. Display expansion supplies this hook because the
-	 * operator reading a rendered thinking block must see the same real paths as everywhere else.
-	 */
+	/** Applied to a `thinking` block's text. Deliberately separate from `text` and omitted by the provider-projection caller ({@link PathAliasRuntime.renderFrozen}): a provider that returns a `thinkingSignature` (Anthropic extended thinking) requires the thinking text to be replayed byte-for-byte on the next request, and rewriting it here would desync the text from a signature computed over the original bytes. Display expansion supplies this hook because the operator reading a rendered thinking block must see the same real paths as everywhere else. */
 	thinkingText?: TextRewriter;
 }
 
@@ -916,13 +829,7 @@ export function hasPathSeparator(rawPath: string): boolean {
 	return rawPath.includes("/") || rawPath.includes("\\");
 }
 
-/**
- * Structure-preserving message rewrite through caller-supplied hooks. The runtime uses it to render
- * each text span through a FROZEN spelling (see {@link PathAliasRuntime}), and display expansion
- * uses it to turn aliases back into real paths. One walk, so message shape is handled in exactly one
- * place. A message whose spans all come back unchanged is returned by identity, so an unchanged
- * history costs no allocation.
- */
+/** Structure-preserving message rewrite through caller-supplied hooks. The runtime uses it to render each text span through a FROZEN spelling (see {@link PathAliasRuntime}), and display expansion uses it to turn aliases back into real paths. One walk, so message shape is handled in exactly one place. A message whose spans all come back unchanged is returned by identity, so an unchanged history costs no allocation. */
 export function rewriteAgentMessagesWith(
 	messages: readonly AgentMessage[],
 	rewriter: TextRewriter | MessageRewriteHooks,

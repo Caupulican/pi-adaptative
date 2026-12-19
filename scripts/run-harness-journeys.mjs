@@ -5,7 +5,7 @@ import { mkdtempDisposableSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { VitestVerificationParser } from "../packages/coding-agent/src/core/tools/vitest-verification-parser.ts";
+import { VitestVerificationParser } from "../packages/coding-agent/src/core/util/vitest-verification-parser.ts";
 import { checkWorkers } from "./lib/check-workers.mjs";
 import { repoRoot as root } from "./lib/cli-flags.mjs";
 

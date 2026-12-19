@@ -4,7 +4,6 @@ import { lstatSync, realpathSync, unlinkSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { canonicalPathScopeIdentity, isPathWithinScope } from "../../kernel/path-scope.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import type { ReflectionControllerDeps } from "../reflection-controller.ts";
 import { resourceDir } from "../storage/agent-paths.ts";
 import { CONFIG_DIR_NAME } from "../storage/runtime-config.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
@@ -179,7 +178,9 @@ export async function executeFileLearningRollback(
 export async function executeLearningInverse(
 	rollback: PreparedLearningRollback,
 	scope: FileRollbackScope,
-	deps: Pick<ReflectionControllerDeps, "archivePromotedSkill" | "refreshLiveSkills"> & {
+	deps: {
+		archivePromotedSkill(name: string, skillPath?: string): boolean;
+		refreshLiveSkills?(): void | Promise<void>;
 		apply(
 			write: Extract<ReflectionWrite, { kind: "memory_add" | "memory_replace" | "memory_remove" }>,
 			signal?: AbortSignal,

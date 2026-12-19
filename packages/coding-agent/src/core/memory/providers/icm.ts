@@ -11,9 +11,12 @@
  */
 
 import { join } from "node:path";
+import type {
+	MemoryProviderContract as MemoryProvider,
+	ToolDefinitionContract as ToolDefinition,
+} from "../../../kernel/extension-contracts.ts";
 import { sha256Hex } from "../../../kernel/utils/sha256.ts";
 import { type MemoryPromptBudget, memoryTextFitsBudget } from "../../context/memory-prompt-budget.ts";
-import type { MemoryProvider, ToolDefinition } from "../../extensions/types.ts";
 import { resourceDir } from "../../storage/agent-paths.ts";
 import { renderContinuousChatSystemPrompt } from "../continuous-chat-prompt.ts";
 import { type ContinuousChatPortSource, createContinuousChatTools } from "../continuous-chat-tools.ts";

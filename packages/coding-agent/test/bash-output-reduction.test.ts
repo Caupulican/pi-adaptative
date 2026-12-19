@@ -3,9 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createBashTool } from "../src/core/tools/bash.ts";
-import { classifyCommandFamily } from "../src/core/tools/command-family.ts";
 import { reduceDiagnosticsOutput } from "../src/core/tools/diagnostics-output-reducer.ts";
 import { toolOutputFidelityFromResult } from "../src/core/tools/tool-output-fidelity.ts";
+import { classifyCommandFamily } from "../src/core/util/command-family.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "../src/kernel/utils/truncate.ts";
 
 function shellWithOutput(directory: string, content: string, outputDirectory = directory) {

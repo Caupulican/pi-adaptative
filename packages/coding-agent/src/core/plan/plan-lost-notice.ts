@@ -5,7 +5,7 @@
  * names the notice's delivery), and the harness notices find a notice already saved for it when the session opens again.
  */
 
-import { type HarnessNoticeObservation, wordedNotice } from "../harness-notice.ts";
+import { type HarnessNoticeObservation, wordedNotice } from "../../kernel/harness-notice-contracts.ts";
 import { isPlanLostToOlderBuild, type PlanRuntimeState } from "./plan-graph.ts";
 
 /** One notice per plan of `plans` lost to an older build's compaction. */

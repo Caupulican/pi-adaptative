@@ -11,7 +11,6 @@
 import { strictCanonicalDigest, withoutUndefinedMembers } from "../../kernel/canonical.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
-import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
 import { withBotMemoryBlock } from "../bots/bot-chat-text.ts";
 import { isCurrentTeamMember, teamIncarnation } from "../bots/bot-group-room.ts";
 import { rootAskMail } from "../bots/bot-mail.ts";
@@ -32,6 +31,7 @@ import type { BotSessionDelivery } from "../bots/bot-session-host.ts";
 import { assertBotReachable, requireLocalGroupBot } from "../bots/bot-unreachable.ts";
 import { botWorkerStart } from "../bots/bot-worker-start.ts";
 import { workerIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
+import type { BackgroundLaneControllerDeps } from "../orchestration/background-lane-deps.ts";
 import { isSameBotPeer } from "../orchestration/bot-peer.ts";
 import type { OrchestrationDelegationLimits, WorkerResultContract } from "../orchestration/contracts.ts";
 import { LINKED_WORKER_RESULT_ORIGIN } from "../orchestration/linked-placement.ts";

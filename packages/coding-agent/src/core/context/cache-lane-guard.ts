@@ -17,7 +17,6 @@ import {
 	compactionVerdictDecision,
 	priceCompaction,
 } from "../compaction/early-compaction-economics.ts";
-import type { WorkerResponseObservation } from "../delegation/worker-attempt-executor.ts";
 import { CacheCustody, type CustodyRequestFacts } from "./cache-custody.ts";
 import { CacheKnowledge } from "./cache-knowledge.ts";
 import {
@@ -162,7 +161,16 @@ export class CacheLaneGuard {
 	 * A worker conversation's response. Each worker conversation is its own history (the gap is measured on it), on
 	 * the same provider lane.
 	 */
-	observeWorkerResponse(message: AssistantMessage, conversation: WorkerResponseObservation): void {
+	observeWorkerResponse(
+		message: AssistantMessage,
+		conversation: {
+			readonly agentId: string;
+			readonly snapshot: SessionRequestSnapshotInput | undefined;
+			readonly requestOpenedAt: number | undefined;
+			readonly history: Pick<CacheResponseRequest, "lineage"> &
+				({ readonly history: readonly AgentMessage[] } | { readonly holder: CacheIdleHolder });
+		},
+	): void {
 		try {
 			this.observeResponse(message, {
 				sessionId: `${this.deps.getSessionId()}/worker:${conversation.agentId}`,

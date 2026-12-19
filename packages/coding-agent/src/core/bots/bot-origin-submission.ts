@@ -1,10 +1,11 @@
 /** Submit bot inbox words under their recorded origin and the matching schedule's cancellation lifetime. */
+
+import { recordedMessageOrigin } from "../../kernel/turn-origin.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
-import type { PromptOptions } from "../agent-session-contracts.ts";
+import type { PromptOptions } from "../orchestration/session-contracts.ts";
 import { jobsDir } from "../remote/job-store.ts";
 import { submitRoutineScope } from "../remote/routine-job-index.ts";
 import { routineJobScopeFromRef, scheduledBotSourceRef } from "../remote/routine-job-origin.ts";
-import { recordedMessageOrigin } from "../turn-origin.ts";
 import { namedBotSessionRefusal } from "./bot-execution-policy.ts";
 import { BotOwnerError } from "./bot-owner-error.ts";
 import { requireOpenBotWindow } from "./bot-schedule-outcome.ts";

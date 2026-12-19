@@ -4,8 +4,8 @@
  * with the external holds that the pass computed. The pass (retention-pass.ts) decides what is released.
  */
 
+import { type HarnessNoticeObservation, wordedNotice } from "../../kernel/harness-notice-contracts.ts";
 import type { TimerPort } from "../../kernel/timer-port.ts";
-import { type HarnessNoticeObservation, wordedNotice } from "../harness-notice.ts";
 import { describeObjectiveLimit } from "./retention.ts";
 import {
 	isUnderRetentionPressure,

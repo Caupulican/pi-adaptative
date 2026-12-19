@@ -1,24 +1,19 @@
 import { type Static, type TSchema, Type } from "typebox";
+import {
+	MAX_ROUTE_CHOICE_REQUEST_CHARACTERS,
+	PEER_DISPOSITION_GUIDANCE,
+	PEER_REPORT_PREFIX,
+	PEER_REVIEW_EVIDENCE_SOURCE,
+	PEER_REVIEW_SOURCE,
+	peerReviewId,
+} from "../../kernel/peer-review-contracts.ts";
 import { ORCHESTRATION_THINKING_LEVEL_SCHEMA } from "../orchestration/thinking-level-schema.ts";
-import { MAX_ROUTE_CHOICE_REQUEST_CHARACTERS } from "./system-one-choice.ts";
 
-export const PEER_REVIEW_SOURCE = "peer_review";
-export const PEER_REVIEW_EVIDENCE_SOURCE = "peer_review_evidence";
-
-export const PEER_REPORT_PREFIX = "peer_review:";
+export { PEER_DISPOSITION_GUIDANCE, PEER_REPORT_PREFIX, PEER_REVIEW_EVIDENCE_SOURCE, PEER_REVIEW_SOURCE, peerReviewId };
 export const peerReportId = (reviewId: string): string => `${PEER_REPORT_PREFIX}${reviewId}`;
-
-export function peerReviewId(item: { source: string; reportId?: string }): string | undefined {
-	if (item.source !== PEER_REVIEW_SOURCE && item.source !== PEER_REVIEW_EVIDENCE_SOURCE) return;
-	return item.reportId?.startsWith(PEER_REPORT_PREFIX) ? item.reportId.slice(PEER_REPORT_PREFIX.length) : undefined;
-}
 
 export const PEER_DELIVERY_GUIDANCE =
 	"Inspect peer status. Investigate every item, repair confirmed defects and recheck. With System One enabled, inspect peer obligations and use peer resolve with same-lane receipts for each repair or refutation. Keep unproven limitations explicit.";
-
-/** A report disposition records the lead's decision separately from receipt-based validation. */
-export const PEER_DISPOSITION_GUIDANCE =
-	'After investigating every item, the root may use peer {action:"acknowledge", acknowledgement:{reviewId,evidence}} for the whole report. Use reviews[].reviewId from peer status and concrete evidence. This is root_decision_only and grants no validation.';
 
 /** Formats one peer finding or evidence gap into its canonical verification obligation reason string. */
 export function peerFindingReason(finding: { summary: string; requiredCheck: string; evidence: string }): string {

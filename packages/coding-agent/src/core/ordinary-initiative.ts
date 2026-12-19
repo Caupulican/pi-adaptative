@@ -3,7 +3,6 @@ import { isAbsolute, relative, resolve } from "node:path";
 import type { Api, Model } from "@caupulican/pi-ai";
 import type { CapabilityEnvelope } from "../kernel/autonomy-contracts.ts";
 import { harnessLog } from "../kernel/harness-log.ts";
-import type { RunToolManifests } from "./autonomy-status/tool-manifest.ts";
 import {
 	type InitiativeDecision,
 	type InitiativeKey,
@@ -15,12 +14,13 @@ import {
 import { InitiativeEdits, matchesIntroducedText } from "./models/initiative-proof.ts";
 import { formatModelRef } from "./models/model-identity.ts";
 import { OutcomeLedgerStore, outcomeTaskClass, outcomeToolSurface } from "./models/outcome-ledger-store.ts";
+import type { RunToolManifests } from "./operator-projection/tool-manifest.ts";
+import { ORDINARY_INITIATIVE_RESERVATION } from "./orchestration/ordinary-work-policy.ts";
+import type { OrdinaryWorkRecord } from "./orchestration/ordinary-work-store.ts";
 import { isMeteredSpend } from "./orchestration/risk-budget.ts";
 import type { OrdinaryWorkEvidence } from "./ordinary-work-controller.ts";
-import { ORDINARY_INITIATIVE_RESERVATION } from "./ordinary-work-policy.ts";
-import type { OrdinaryWorkRecord } from "./ordinary-work-store.ts";
 import { countProactiveAngles } from "./proactivity/active-work-proactivity.ts";
-import type { SettingsManager } from "./settings-manager.ts";
+import type { SettingsManager } from "./settings/settings-manager.ts";
 import { collectClaimReceipts, RevisionEvidence } from "./system-one/claim-delivery.ts";
 import { turnOriginOf } from "./turn-origin.ts";
 import { isPlainRecord } from "./util/value-guards.ts";

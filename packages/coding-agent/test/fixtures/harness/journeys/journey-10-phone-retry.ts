@@ -5,7 +5,7 @@ import { BOT_HOME_COALESCE_MS } from "../../../../src/core/bots/bot-home-watch.t
 import { readRemoteBotHost } from "../../../../src/core/bots/bot-host-state.ts";
 import { BOT_OPEN_RETRY_FIRST_MS } from "../../../../src/core/bots/bot-open-retry.ts";
 import { continueBotSession } from "../../../../src/core/bots/bot-session-open.ts";
-import { managerSessionHomeNow } from "../../../../src/core/orchestration-homes.ts";
+import { managerSessionHomeNow } from "../../../../src/core/orchestration/orchestration-homes.ts";
 import { acquireSessionBundleLease } from "../../../../src/kernel/session/session-bundle-lifecycle.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { createOwnerBot, enqueueBot, waitForBotRosterState } from "./journey-7-shared.ts";

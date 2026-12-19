@@ -1,7 +1,8 @@
 /** Bind a live session's placement authority and durable attempt invoices to the remote jobs protocol. */
-import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
+
 import { recordedAttemptCostUsd, recordedAttemptMeteredCostUsd } from "../orchestration/attempt-usage.ts";
 import { sameAttemptUsage, totalAttemptGenerationUsage } from "../orchestration/attempt-usage-generations.ts";
+import type { BackgroundLaneControllerDeps } from "../orchestration/background-lane-deps.ts";
 import { isMeteredSpend } from "../orchestration/risk-budget.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import { terminalAttemptStatus } from "../orchestration/task-runtime-state.ts";

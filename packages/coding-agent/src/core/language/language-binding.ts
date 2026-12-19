@@ -9,7 +9,7 @@
  */
 
 import { setLibraryText } from "@caupulican/pi-tui";
-import type { SettingsManager } from "../settings-manager.ts";
+import type { SettingsManager } from "../settings/settings-manager.ts";
 import { interfaceText, setInterfaceLanguage } from "./interface-text.ts";
 import { resolveLanguage } from "./language.ts";
 

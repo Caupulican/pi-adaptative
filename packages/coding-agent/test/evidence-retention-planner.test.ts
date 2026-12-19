@@ -9,8 +9,8 @@ import {
 	collectToolCallResultPairs,
 	findLastCompactionBoundary,
 } from "../src/core/compaction/evidence-retention-projection.ts";
-import { createDecisionEvaluation } from "../src/core/decision/evaluation.ts";
 import { verdictFromEvaluation } from "../src/core/system-one/semantic-evaluation-ledger.ts";
+import { createDecisionEvaluation } from "../src/kernel/decision/evaluation.ts";
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
 import { createEmptyUsage } from "../src/kernel/usage.ts";
 

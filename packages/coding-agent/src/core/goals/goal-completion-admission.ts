@@ -2,7 +2,7 @@
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { VerificationObligationTracker } from "../../kernel/verification-obligations.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
-import type { BackgroundToolTaskRef } from "../background-tool-task-controller.ts";
+import type { BackgroundToolTaskRef } from "../execution/background-tool-task-controller.ts";
 import { ObjectiveExecutionInterruptedError } from "../objective-execution/current-objective-execution.ts";
 import { goalObjectiveId } from "../orchestration/work-state-projection.ts";
 import type { GoalState } from "./goal-state.ts";

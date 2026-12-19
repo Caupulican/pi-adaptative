@@ -1,6 +1,6 @@
 import { type Static, Type } from "typebox";
-import type { BackgroundToolImageRead } from "../background-tool-images.ts";
-import type { BackgroundToolTaskRecord, BackgroundToolTaskWait } from "../background-tool-task-controller.ts";
+import type { BackgroundToolImageRead } from "../execution/background-tool-images.ts";
+import type { BackgroundToolTaskRecord, BackgroundToolTaskWait } from "../execution/background-tool-task-controller.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { WaitEndReason } from "../util/wait.ts";
 

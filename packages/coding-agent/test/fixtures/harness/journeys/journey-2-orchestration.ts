@@ -8,14 +8,14 @@ import { fileURLToPath } from "node:url";
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
-import type { BackgroundToolTaskRecord } from "../../../../src/core/background-tool-task-controller.ts";
-import { loadBackgroundToolTaskRecordsNewestFirst } from "../../../../src/core/background-tool-task-idempotency.ts";
-import { sharedExhaustions } from "../../../../src/core/billing-failover-controller.ts";
 import { WorkerConversationStore } from "../../../../src/core/delegation/worker-conversation-store.ts";
 import { readWorkerMailboxRecord, workerMailboxPath } from "../../../../src/core/delegation/worker-mailbox-record.ts";
 import { WORKER_TERMINAL_OUTPUT_INLINE_BYTES } from "../../../../src/core/delegation/worker-terminal-output-artifact.ts";
+import type { BackgroundToolTaskRecord } from "../../../../src/core/execution/background-tool-task-controller.ts";
+import { loadBackgroundToolTaskRecordsNewestFirst } from "../../../../src/core/execution/background-tool-task-idempotency.ts";
 import type { WorkerTerminalDeliveryInterposer } from "../../../../src/core/foreground-terminal-handoff-controller.ts";
 import { getLatestGoalStateSnapshot } from "../../../../src/core/goals/session-goal-state.ts";
+import { sharedExhaustions } from "../../../../src/core/models/billing-failover-controller.ts";
 import {
 	ORCHESTRATION_SCHEMA_VERSION,
 	type OrchestrationProfile,

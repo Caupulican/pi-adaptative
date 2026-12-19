@@ -15,7 +15,7 @@
  *   node scripts/check-bundled-skills.mjs
  */
 import { validateSkill } from "../packages/coding-agent/src/bundled-resources/skills/skill-creator/scripts/validate-skill.mjs";
-import { parseSkillTriggers, triggerWords } from "../packages/coding-agent/src/core/skill-triggers.ts";
+import { parseSkillTriggers, triggerWords } from "../packages/coding-agent/src/core/context/skill-triggers.ts";
 import { parseFrontmatter } from "../packages/coding-agent/src/utils/frontmatter.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, globSync, readdirSync, statSync } from "node:fs";
@@ -40,7 +40,7 @@ function toolRegistry() {
 			for (const name of match[1].matchAll(literal)) names.add(name[1]);
 		}
 	}
-	const defaults = readText(join(sourceRoot, "core/default-tool-surface.ts")).match(/getDefaultActiveToolNames[\s\S]*?return \[([\s\S]*?)\];/);
+	const defaults = readText(join(sourceRoot, "core/execution/default-tool-surface.ts")).match(/getDefaultActiveToolNames[\s\S]*?return \[([\s\S]*?)\];/);
 	if (defaults) for (const name of defaults[1].matchAll(literal)) names.add(name[1]);
 	return names;
 }

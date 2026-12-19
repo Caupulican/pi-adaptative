@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { applyContextGc } from "../src/core/context-gc.ts";
+import { applyContextGc } from "../src/core/context/context-gc.ts";
 import { ProviderRequestContextController } from "../src/core/provider-request-context-controller.ts";
 import { createCompactionSummaryMessage } from "../src/kernel/messages.ts";
 import { adaptHostTransients } from "../src/kernel/transient-records.ts";

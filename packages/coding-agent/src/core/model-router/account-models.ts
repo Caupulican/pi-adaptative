@@ -28,7 +28,7 @@ import {
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { awaitPreflight } from "../../kernel/preflight.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import { bindAccountRead, type RequestAuth } from "../request-auth.ts";
+import { bindAccountRead, type RequestAuth } from "../models/request-auth.ts";
 
 export type AccountModelAvailability = "available" | "unavailable" | "unknown";
 

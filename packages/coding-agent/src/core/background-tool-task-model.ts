@@ -254,14 +254,14 @@ export const backgroundToolTaskModel = defineModel<BackgroundTaskModelState>({
 	bounds: { maxStates: 600, maxCrashes: 1, maxDrops: 0 },
 	covers: [
 		{
-			path: "core/background-tool-task-controller.ts",
+			path: "core/execution/background-tool-task-controller.ts",
 			symbols: [
 				"BackgroundToolTaskController",
 				"backgroundToolTerminalDeliveredTaskIds",
 				"projectBackgroundToolTerminalDelivery",
 			],
 		},
-		{ path: "core/background-tool-task-persistence.ts", symbols: ["BackgroundToolTaskPersistence"] },
+		{ path: "core/execution/background-tool-task-persistence.ts", symbols: ["BackgroundToolTaskPersistence"] },
 	],
 	variants: {
 		deliverAlreadyDelivered: (spec) =>

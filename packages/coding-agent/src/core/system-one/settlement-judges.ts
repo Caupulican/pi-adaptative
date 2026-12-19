@@ -5,15 +5,13 @@
  * foreground does. What a worker leaves unsettled goes to the queue its caller names: the parent's owner queue.
  */
 
-import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session-contracts.ts";
-import type { ModelRouterController } from "../model-router-controller.ts";
+import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
 import {
-	type OrdinaryWorkReviewGate,
-	type OrdinaryWorkStopEvidence,
-	ordinaryWorkReviewGate,
-	requiresOrdinaryReportReview,
-	settleOrdinaryReporting,
-} from "../ordinary-work-policy.ts";
+	getL2bRuntimePort,
+	type OrdinaryWorkReviewGateRef as OrdinaryWorkReviewGate,
+	type OrdinaryWorkStopEvidenceRef as OrdinaryWorkStopEvidence,
+} from "../../kernel/l2b-runtime-ports.ts";
+import type { ExpensiveModelResolution } from "../../kernel/l2b-tool-ports.ts";
 import { AnswerClaimChecker } from "./claim-delivery.ts";
 import type { FileLister } from "./code-duplicates.ts";
 import { CodeDuplicateReviewer } from "./code-duplicates.ts";
@@ -49,7 +47,7 @@ type OrdinaryStopDecision =
 
 export interface SettlementJudgesDeps {
 	getSystemOneController(): SystemOneController | undefined;
-	resolveExpensiveModel(): ReturnType<ModelRouterController["resolveExpensiveModel"]>;
+	resolveExpensiveModel(): ExpensiveModelResolution;
 	runIsolatedCompletion(opts: IsolatedCompletionOptions): Promise<IsolatedCompletionResult>;
 	warn(message: string): void;
 	lister?: FileLister;
@@ -180,16 +178,21 @@ export class SettlementJudges {
 						answer,
 						(quote) => ownerInputs.request.includes(quote) && evidence.isCurrentOwnerQuote?.(quote) === true,
 					);
-					return settleOrdinaryReporting(assessment.judgment, verdict, count, assessment.presentationRestriction);
+					return getL2bRuntimePort().settleOrdinaryReporting(
+						assessment.judgment,
+						verdict,
+						count,
+						assessment.presentationRestriction,
+					) as OrdinaryStopDecision;
 				} catch {
 					if (!snapshot.isCurrent()) return "reporting_changed";
 					return signal.aborted ? "review_timed_out" : "reviewer_unavailable";
 				}
 			}
 		}
-		const eligible = ordinaryWorkReviewGate(assessment.judgment, count);
+		const eligible = getL2bRuntimePort().ordinaryWorkReviewGate(assessment.judgment, count);
 		if (eligible !== "review") return eligible;
-		const reportOnly = requiresOrdinaryReportReview(assessment.judgment);
+		const reportOnly = getL2bRuntimePort().requiresOrdinaryReportReview(assessment.judgment);
 		if (reportOnly && assessment.state.receiptCalls.length === 0) return "unverified";
 		try {
 			const reply = await this.consultExpensiveModel({

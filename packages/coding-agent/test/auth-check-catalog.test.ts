@@ -4,12 +4,16 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { ANTIGRAVITY_CLIENT_CONFIG } from "../../ai/src/providers/antigravity-client-config.generated.ts";
 import { ANTIGRAVITY_CATALOG_VERSION } from "../../ai/src/utils/antigravity.ts";
 import { checkProviderAuth, refreshStaleModelCatalogs, runAuthCheck } from "../src/cli/auth-check.ts";
-import { AuthStorage, InMemoryAuthStorageBackend, OAuthCredentialUnusableError } from "../src/core/auth-storage.ts";
 import { isOAuthCredentialUnusableText } from "../src/core/delegation/worker-credential-health.ts";
-import { ModelRegistry } from "../src/core/model-registry.ts";
-import { requestAuthOrThrow } from "../src/core/model-registry-contract.ts";
 import { workerModelAllocator } from "../src/core/model-router/candidate-pool.ts";
-import { oauthCredentialStatus } from "../src/core/oauth-credential-status.ts";
+import { ModelRegistry } from "../src/core/models/model-registry.ts";
+import { requestAuthOrThrow } from "../src/core/models/model-registry-contract.ts";
+import {
+	AuthStorage,
+	InMemoryAuthStorageBackend,
+	OAuthCredentialUnusableError,
+} from "../src/core/storage/auth-storage.ts";
+import { oauthCredentialStatus } from "../src/core/storage/oauth-credential-status.ts";
 
 function registerCatalogFixture(): string {
 	const id = "catalog-fixture";

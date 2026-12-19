@@ -2,13 +2,13 @@ import { basename, dirname, join } from "node:path";
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
-import { outwardDraftStates } from "../../../../src/core/agent-session-edge.ts";
 import { createBuiltInChannelProvider } from "../../../../src/core/channels/built-in-providers.ts";
 import { DAY_MS, digest } from "../../../../src/core/channels/channel-journal.ts";
 import {
 	OWNER_WAITING_NOTICE_AFTER_MS,
 	OWNER_WAITING_READ_SPACING_MS as READ_SPACING_MS,
 } from "../../../../src/core/channels/owner-waiting-notices.ts";
+import { outwardDraftStates } from "../../../../src/core/orchestration/agent-session-edge.ts";
 import { ORCHESTRATION_SCHEMA_VERSION } from "../../../../src/core/orchestration/contracts.ts";
 import { OrchestrationProfileStore } from "../../../../src/core/orchestration/profile-store.ts";
 import {

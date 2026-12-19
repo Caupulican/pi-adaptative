@@ -1,6 +1,6 @@
 import type { AgentSession } from "../../core/agent-session.ts";
-import type { ModelRegistry } from "../../core/model-registry.ts";
-import type { SettingsManager } from "../../core/settings-manager.ts";
+import type { ModelRegistry } from "../../core/models/model-registry.ts";
+import type { SettingsManager } from "../../core/settings/settings-manager.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 
 /**

@@ -49,7 +49,7 @@ When the legend and stored table name the same unresolved path in the same direc
 new text once for both. The pipeline opens a session's alias index under its context-store lease.
 An existing directory without a matching ownership manifest is not a session store. With aliasing
 turned off, sanitize retained legends without creating the index.
-Enforced by: packages/coding-agent/src/kernel/messages.ts; packages/coding-agent/src/core/compaction-support.ts; packages/coding-agent/src/core/context-pipeline.ts; packages/coding-agent/src/utils/work-directory.ts; packages/coding-agent/test/active-work-proactivity.test.ts
+Enforced by: packages/coding-agent/src/kernel/messages.ts; packages/coding-agent/src/core/models/compaction-support.ts; packages/coding-agent/src/core/context-pipeline.ts; packages/coding-agent/src/utils/work-directory.ts; packages/coding-agent/test/active-work-proactivity.test.ts
 
 **Query visibility preserves prefix custody and reports its signed cost.** A relevance verdict is
 scoped to the exact query and bounded evidence revision it judged. An unsent stale result may become
@@ -96,7 +96,7 @@ flat append share. Compaction summarizes the packed projection, and a determinis
 recorded as `fallback` with its cause, never `success`. If an auxiliary summarizer cannot resolve
 auth or readiness, the compaction loop tries the session tier once. If that tier was already
 selected or also fails, the next step is a deterministic checkpoint.
-Enforced by: packages/coding-agent/src/core/context-gc.ts; packages/coding-agent/src/core/memory/continuous-chat-projection.ts; packages/coding-agent/test/context-gc-policy-snapshot.test.ts; packages/coding-agent/test/continuous-chat-provider-history.test.ts; packages/coding-agent/test/compaction-sent-context.test.ts; packages/coding-agent/test/deterministic-compaction.test.ts
+Enforced by: packages/coding-agent/src/core/context/context-gc.ts; packages/coding-agent/src/core/memory/continuous-chat-projection.ts; packages/coding-agent/test/context-gc-policy-snapshot.test.ts; packages/coding-agent/test/continuous-chat-provider-history.test.ts; packages/coding-agent/test/compaction-sent-context.test.ts; packages/coding-agent/test/deterministic-compaction.test.ts
 
 **Local mesh admission belongs to the broker.** A persisted address never attests to a peer.
 Native Windows sessions prove shared private state before exchanging frames. Concurrent first
@@ -389,7 +389,7 @@ the note ends the handoff instead of looping. Host early, idle and hard compacti
 cancelled. `self_compact` is root-only: worker compaction is inline in the worker's request planning
 with no idle checkpoint, so the tool is in the worker forbidden set rather than silently inert.
 Its projected schema has a separate 140-token allowance (aggregate 5,953 = 5,813 + 140 self_compact).
-Enforced by: packages/coding-agent/src/core/compaction/self-compaction-controller.ts (only: gateToolCall refuses note siblings and, at forced, other tools); packages/coding-agent/src/core/worker-tool-ceiling.ts (isWorkerProcessToolAllowed denies self_compact)
+Enforced by: packages/coding-agent/src/core/compaction/self-compaction-controller.ts (only: gateToolCall refuses note siblings and, at forced, other tools); packages/coding-agent/src/core/execution/worker-tool-ceiling.ts (isWorkerProcessToolAllowed denies self_compact)
 
 **Automatic compaction learns from repeated output limits within a live session.** Two length
 stops on the same automatic route, each recovered by a session-model summary, select the working
@@ -709,7 +709,7 @@ directory, a filesystem root, or a disk, including `gh repo delete`) and `toolki
 (executing a registered dangerous toolkit script). Git, including push, tag, reset, and commit,
 package publish and install, settings edits, and every other delete run without asking. Anything
 unknown is ordinary work and runs.
-Enforced by: packages/coding-agent/src/core/agent-session-edge.ts (only: enforceSessionEdge asks or blocks); .github/workflows/ci.yml (Harness journeys step); packages/coding-agent/test/fixtures/harness/journeys/journey-1-owner-lifecycle.ts (asserts only: rm -rf .git asks, denial never runs)
+Enforced by: packages/coding-agent/src/core/orchestration/agent-session-edge.ts (only: enforceSessionEdge asks or blocks); .github/workflows/ci.yml (Harness journeys step); packages/coding-agent/test/fixtures/harness/journeys/journey-1-owner-lifecycle.ts (asserts only: rm -rf .git asks, denial never runs)
 
 **System One judges every operation that can reach beyond the task; no pattern list decides it.**
 A shell command or a script says what it does in any language and any spelling, and a model blocked
@@ -789,7 +789,7 @@ execution boundaries (`session-role.ts`): no gate reads Python source or shell t
 none claims to contain arbitrary process code. The session proof of an ungranted class uses
 `npm publish` (`package.publish`). Root bash refuses a git invocation before the edge confirmer,
 so that proof is not a git command.
-Enforced by: packages/coding-agent/src/core/agent-session-edge.ts (only: resolveEdgeConditions keeps a git discard when unowned changes may exist or status is unreadable); packages/coding-agent/src/core/autonomy/edge-policy.ts (only the toolkit scope key)
+Enforced by: packages/coding-agent/src/core/orchestration/agent-session-edge.ts (only: resolveEdgeConditions keeps a git discard when unowned changes may exist or status is unreadable); packages/coding-agent/src/core/autonomy/edge-policy.ts (only the toolkit scope key)
 
 **A failed admission cannot erase already-executed work.** The scheduler drains dispatched siblings
 before terminating after reservation failure or cancellation. Completed tool results remain in
@@ -1248,7 +1248,7 @@ Status exposes only validated permission names bound to the selected
 attempt, never permission guesses or raw resource grants. Inspection pages omit opaque provider
 replay signatures before output sizing; raw replay remains exact and both input and output are
 bounded. Unsupported status selectors refuse instead of expanding the selection.
-Enforced by: packages/coding-agent/src/core/worker-tool-ceiling.ts (only isWorkerProcessToolAllowed); packages/coding-agent/src/kernel/tool-contracts/read-only-shell-policy.ts (readOnlyShellViolation); packages/coding-agent/src/core/tools/repo-read.ts (only compileRepoReadOptions)
+Enforced by: packages/coding-agent/src/core/execution/worker-tool-ceiling.ts (only isWorkerProcessToolAllowed); packages/coding-agent/src/kernel/tool-contracts/read-only-shell-policy.ts (readOnlyShellViolation); packages/coding-agent/src/core/tools/repo-read.ts (only compileRepoReadOptions)
 
 **A fresh worker captures the task directory without re-anchoring authority.** Native delegate and
 goal dispatch inherit the caller's admitted task cwd before queueing. An explicit relative worker
@@ -1802,7 +1802,7 @@ carries those predicates as `unsure_semantic_predicates`. A per-question numeric
 (JEV-004's 0.75, JEV-013's 0.7) is a deliberate calibration and reads the probability directly; a
 0.5 cutoff is not a calibration and appears nowhere. The pane prints `P(yes)=0.55 · unsure`, never
 `true (p=0.55)`.
-Enforced by: packages/coding-agent/src/core/decision/evaluation.ts (BooleanDecisionResult has no value field); scripts/run-tsc.mjs (check:static type check rejects a .value read; the rest is prose only)
+Enforced by: packages/coding-agent/src/kernel/decision/evaluation.ts (BooleanDecisionResult has no value field); scripts/run-tsc.mjs (check:static type check rejects a .value read; the rest is prose only)
 
 **The Decision graph draws doubt, not just pass and fail.** An unsettled judgment is an open doubt:
 it is named in the list and in the diagram, it holds `goal satisfied?` at `not closed · N doubts`
@@ -1824,7 +1824,7 @@ and the other separately-measured additions (aggregate 5,813 = 4,500 + 350 task_
 accounting), so the ledger surface cannot hide growth in the pre-existing tools. `repo_read` is a bounded git read, measured at 143 tokens, and is budgeted the same way.
 Root bash also runs git. The operator is asked only before deleting the repository, a directory
 that contains it, the home directory, a filesystem root, or a disk.
-Enforced by: packages/coding-agent/src/core/worker-tool-ceiling.ts (only: isWorkerProcessToolAllowed denies decision_ledger_read; ledger retention is prose only)
+Enforced by: packages/coding-agent/src/core/execution/worker-tool-ceiling.ts (only: isWorkerProcessToolAllowed denies decision_ledger_read; ledger retention is prose only)
 
 ## Structure
 
@@ -1902,7 +1902,7 @@ note in the memory block (move project lines, never delete), and workers cannot 
 memory. Why: on both owner machines the single global file was full of ticket and build facts,
 refused writes four times in a row, and sent every project's facts to every other project's
 sessions.
-Enforced by: packages/coding-agent/src/core/worker-tool-ceiling.ts (only: isWorkerProcessToolAllowed denies the memory tool; files and budgets are prose only)
+Enforced by: packages/coding-agent/src/core/execution/worker-tool-ceiling.ts (only: isWorkerProcessToolAllowed denies the memory tool; files and budgets are prose only)
 
 **A managed memory file can always be recovered, and only the operator adopts an external edit.** The managed state stores the committed content with its digest; an empty file against a non-empty managed revision is restored on start and before a write (nothing of anyone's is in an empty file); any other drift refuses the model's write and names `/memory accept` and `/memory restore`, which only the operator can run.
 Legacy B1 `file-store.ts` and `durable-learning-state.ts` have been retired in favor of ICM continuous chat (`icm.ts`), and `memory-retrieval-turn.test.ts` now exercises an in-memory `ContextMemoryProvider` fixture.
@@ -2053,7 +2053,7 @@ Enforced by: prose only
 
 **Two-tier repository boundaries stay hard-gated in every execution mode.** Repository tier (`personal`, `shared`, `client`) resolves exclusively from host-owned configuration (`~/.pi/agent/repo-tiers.json` and global/directory profile `edge.repoTier`), never from repo-local settings. Force pushes, tags/releases/publishes, credential writes, non-git deletions, authority changes, and shared/client writes that require owner approval never bypass gating even under `yolo`.
 Startup preserves the active `repo-tiers.json` in the agent root. Archived copies stay inactive because the owner may have revoked those permissions.
-Enforced by: packages/coding-agent/src/core/autonomy/repo-tier-policy.ts; packages/coding-agent/src/core/agent-session-edge.ts; packages/coding-agent/test/repo-tier-and-test-guard.test.ts; packages/coding-agent/test/migration-layout.test.ts
+Enforced by: packages/coding-agent/src/core/autonomy/repo-tier-policy.ts; packages/coding-agent/src/core/orchestration/agent-session-edge.ts; packages/coding-agent/test/repo-tier-and-test-guard.test.ts; packages/coding-agent/test/migration-layout.test.ts
 
 **Local test execution requires an explicit owner request for the current task.** Only delivered
 owner instructions can grant permission. Same-task steering preserves the requested scope.
@@ -2131,7 +2131,7 @@ alone remains held on the same baseline. An exact study still counts outside the
 Enforced by: packages/coding-agent/src/core/learning/skill-comparison.ts, packages/coding-agent/src/core/learning/auto-learn-skill-evidence.ts, packages/coding-agent/src/core/learning/auto-learn-proposals.ts, packages/coding-agent/test/skill-comparison.test.ts
 
 **Skill repair hard-rejects ephemeral session/temp leaks and surfaces sizing advisories.** `repairSkillFile` rejects embedded session UUIDs/identifiers (except explicit placeholder UUIDs) and OS temp-directory paths, returns front-loaded trigger-cue (>240 chars) and conciseness (>150 lines) warnings, and propagates them through `skill` tool results and AutoLearn reports.
-Enforced by: packages/coding-agent/src/core/skill-repair.ts; packages/coding-agent/src/core/tools/skill.ts; packages/coding-agent/src/core/learning/auto-learn-proposals.ts; packages/coding-agent/test/skill-discovery-hygiene-and-reliability.test.ts
+Enforced by: packages/coding-agent/src/core/context/skill-repair.ts; packages/coding-agent/src/core/tools/skill.ts; packages/coding-agent/src/core/learning/auto-learn-proposals.ts; packages/coding-agent/test/skill-discovery-hygiene-and-reliability.test.ts
 
 **Consecutive empty/reasoning-only replies halt runaways without worker-to-root goal hijacking.** `EmptyTurnTracker` stops the agent loop after two consecutive non-error turns with neither visible non-commentary text nor tool calls (resetting on intermediate `error`/`aborted` turns), and isolated child completions never invoke foreground goal recovery. The shared continuation loop allows one recovery strike and records a failure if the handler is absent or a second strike still leaves the goal active.
 Enforced by: packages/coding-agent/src/kernel/reliability/empty-turn-guard.ts; packages/coding-agent/src/kernel/agent-loop.ts; packages/coding-agent/src/core/reflection-controller.ts; packages/coding-agent/src/core/goal-loop-controller.ts; packages/coding-agent/test/goal-loop-controller.test.ts; packages/coding-agent/test/skill-discovery-hygiene-and-reliability.test.ts

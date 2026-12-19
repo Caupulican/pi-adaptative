@@ -1,30 +1,8 @@
+import type { ClaimReceipts, DeliveryReceipt, VerificationReceipt } from "../../kernel/orchestration-contracts.ts";
 import { readWireRecord } from "../../kernel/wire-record.ts";
 import { isNonNegativeSafeInteger } from "../util/value-guards.ts";
 
-/** Counts of host-observed delivery operations, independent of a worker's claim text. */
-export interface DeliveryReceipt {
-	readonly succeeded: number;
-	readonly failed: number;
-}
-
-export interface VerificationReceipt {
-	readonly passed: number;
-	readonly failed: number;
-	readonly lastPassed?: boolean | undefined;
-}
-
-export interface ClaimReceipts {
-	/** `lastPassed` is absent, never `undefined`, when no check ran: receipt facts are persisted as JSON. */
-	readonly tests: VerificationReceipt;
-	/** Non-test verification; absence in a retained receipt supplies no check evidence. */
-	readonly checks?: VerificationReceipt;
-	readonly commits: DeliveryReceipt;
-	readonly pushes: DeliveryReceipt;
-	readonly publishes: DeliveryReceipt;
-	readonly filesChanged: readonly string[];
-	readonly toolCalls: number;
-	readonly succeededToolCalls: number;
-}
+export type { ClaimReceipts, DeliveryReceipt, VerificationReceipt };
 
 const RECEIPT_KEYS = new Set([
 	"tests",

@@ -3,8 +3,8 @@
  * Not a second router: composeObjectiveRoute consumes these as one composition input.
  */
 
+import type { ObjectiveRouteName } from "../../kernel/goal-policy-contracts.ts";
 import { AgentToolPolicyDeniedError } from "../../kernel/types.ts";
-import type { ObjectiveRouteName } from "../objective-execution/objective-route.ts";
 
 export type SystemOnePreflightRoute = "allow" | "retrieve" | "replan" | "test" | "block" | "escalate";
 

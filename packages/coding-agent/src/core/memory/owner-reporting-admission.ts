@@ -2,12 +2,12 @@
 
 import { isDeepStrictEqual } from "node:util";
 import { strictCanonicalDigest, withoutUndefinedMembers } from "../../kernel/canonical.ts";
-import { withinPlanRequestBound } from "../system-one/plan-request-bound.ts";
-import type {
-	ReportingRequirementAdmission,
-	ReportingRequirementClassification,
-	ReportingRequirementClassifier,
-} from "../system-one/reporting-requirement-admission.ts";
+import {
+	getL2aPolicyRuntimePort,
+	type ReportingRequirementAdmission,
+	type ReportingRequirementClassification,
+	type ReportingRequirementClassifier,
+} from "../../kernel/l2a-policy-ports.ts";
 import { type KnowledgeReadContext, memoryInPrompt } from "./knowledge-projection.ts";
 import { isReportingKnowledgeKind, type KnowledgeRecord, OWNER_COMMAND_SOURCE_PREFIX } from "./knowledge-record.ts";
 import type { OwnerPreferenceAttestationStore } from "./owner-preference-attestations.ts";
@@ -34,7 +34,7 @@ export async function classifyOwnerReportingRequirement(
 	deadline?: AbortSignal,
 ): Promise<boolean | undefined> {
 	try {
-		return await withinPlanRequestBound(
+		return await getL2aPolicyRuntimePort().withinPlanRequestBound(
 			(signal) => classify(typeof input === "string" ? { preference: input } : input, signal),
 			{ deadline, timeoutMs: 10_000 },
 		);

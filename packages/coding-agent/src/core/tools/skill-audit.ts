@@ -1,55 +1,29 @@
 import { type Static, Type } from "typebox";
 import type { AgentTool } from "../../kernel/index.ts";
+import {
+	DEFAULT_BOUNDED_SKILL_AUDIT_LIMITS,
+	DEFAULT_WORKER_SKILL_AUDIT_MAX_COMPARISON_PAIRS,
+	DEFAULT_WORKER_SKILL_AUDIT_MAX_DRAFT_FIELD_CHARS,
+	DEFAULT_WORKER_SKILL_AUDIT_MAX_SKILLS,
+	jaccard,
+	tokenize,
+} from "../../kernel/tool-contracts/tool-helper-contracts.ts";
+import { loadSkills, type Skill } from "../context/skills.ts";
+import { registerToolSurfaceAdapters } from "../execution/runtime-ports.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
-import { loadSkills, type Skill } from "../skills.ts";
 import { getAgentDir } from "../storage/runtime-config.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
 const DUPLICATE_THRESHOLD = 0.55;
-export const DEFAULT_BOUNDED_SKILL_AUDIT_LIMITS = Object.freeze({
-	maxSkills: 256,
-	maxComparisonPairs: 32_768,
-	maxDraftFieldChars: 16_384,
-});
-export const DEFAULT_WORKER_SKILL_AUDIT_MAX_SKILLS = DEFAULT_BOUNDED_SKILL_AUDIT_LIMITS.maxSkills;
-export const DEFAULT_WORKER_SKILL_AUDIT_MAX_COMPARISON_PAIRS = DEFAULT_BOUNDED_SKILL_AUDIT_LIMITS.maxComparisonPairs;
-export const DEFAULT_WORKER_SKILL_AUDIT_MAX_DRAFT_FIELD_CHARS = DEFAULT_BOUNDED_SKILL_AUDIT_LIMITS.maxDraftFieldChars;
 
-const STOPWORDS = new Set(
-	"the a an and or of for to with when use using from into this that skill task work working project agent agents code files file in on by as is are be do not should about".split(
-		" ",
-	),
-);
-
-/**
- * Tokenize text by lowercasing, removing non-alphanumeric chars (except hyphens and colons),
- * splitting on whitespace, and filtering out short tokens and stopwords.
- */
-export function tokenize(text: string): string[] {
-	return [
-		...new Set(
-			text
-				.toLowerCase()
-				.replace(/[^a-z0-9:-]+/g, " ")
-				.split(/\s+/)
-				.filter((token) => token.length >= 3 && !STOPWORDS.has(token)),
-		),
-	];
-}
-
-/**
- * Calculate Jaccard similarity between two token sets.
- * Jaccard(A, B) = |A ∩ B| / |A ∪ B|
- */
-export function jaccard(a: string[], b: string[]): number {
-	if (a.length === 0 || b.length === 0) return 0;
-	const setA = new Set(a);
-	const setB = new Set(b);
-	let intersection = 0;
-	for (const item of setA) if (setB.has(item)) intersection++;
-	const union = new Set([...a, ...b]).size;
-	return union === 0 ? 0 : intersection / union;
-}
+export {
+	DEFAULT_BOUNDED_SKILL_AUDIT_LIMITS,
+	DEFAULT_WORKER_SKILL_AUDIT_MAX_COMPARISON_PAIRS,
+	DEFAULT_WORKER_SKILL_AUDIT_MAX_DRAFT_FIELD_CHARS,
+	DEFAULT_WORKER_SKILL_AUDIT_MAX_SKILLS,
+	jaccard,
+	tokenize,
+};
 
 export interface SkillSummary {
 	name: string;
@@ -326,3 +300,5 @@ export function createSkillAuditToolDefinition(
 export function createSkillAuditTool(cwd: string, options?: SkillAuditToolOptions): AgentTool<typeof skillAuditSchema> {
 	return wrapToolDefinition(createSkillAuditToolDefinition(cwd, options));
 }
+
+registerToolSurfaceAdapters({ runSkillAudit });

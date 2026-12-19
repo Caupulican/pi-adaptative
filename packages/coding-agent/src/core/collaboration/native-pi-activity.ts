@@ -3,8 +3,8 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import { subscribeHumanInputActivity } from "../../kernel/human-input-activity.ts";
 import type { HumanInputRequest } from "../../kernel/human-input-request.ts";
 import type { SessionManager } from "../../kernel/node.ts";
-import type { AgentSessionEventListener } from "../agent-session-contracts.ts";
-import type { ForegroundRecoveryController } from "../foreground-recovery-controller.ts";
+import type { AgentMessage } from "../../kernel/types.ts";
+import type { AgentSessionEventListener } from "../orchestration/session-contracts.ts";
 import { connectHerdrChannel, type HerdrEventChannel, isHerdrSocketPath } from "./herdr-channel.ts";
 import { herdrTarget } from "./herdr-codec.ts";
 import { herdrPaneOwnership } from "./herdr-pane-ownership.ts";
@@ -12,10 +12,12 @@ import { NATIVE_PI_SOURCE_PREFIX } from "./native-pi-protocol.ts";
 import { createNativePiQuestionReporter, type NativePiQuestionReporter } from "./native-pi-question.ts";
 
 export interface NativePiActivityPort {
-	foreground: Pick<
-		ForegroundRecoveryController,
-		"isBusy" | "waitForIdle" | "getCurrentSubmissionEpoch" | "turnOrigin"
-	>;
+	foreground: {
+		readonly isBusy: boolean;
+		waitForIdle(): Promise<void>;
+		getCurrentSubmissionEpoch(): number | undefined;
+		readonly turnOrigin: { opening(): readonly AgentMessage[] };
+	};
 	/** Delegates to the session settlement owner, including scheduled goal/research continuations. */
 	isSettled(): boolean;
 	subscribeActivity(listener: () => void): () => void;

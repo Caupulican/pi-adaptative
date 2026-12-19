@@ -1,8 +1,8 @@
 /** Decide command intent from the original editor input and preserve it through chat addressing and queueing. */
 import type { ImageContent } from "@caupulican/pi-ai";
-import { formatSessionAutonomyStatus } from "../../core/autonomy-status/format.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { type OwnerTextRange, trimOwnerWords } from "../../core/learning/owner-evidence-ledger.ts";
+import { formatSessionAutonomyStatus } from "../../core/operator-projection/autonomy-status-format.ts";
 import { namedPlanViews } from "../../core/plan/plan-views-named.ts";
 import { latestProofSheet } from "../../core/proof/review-gauge.ts";
 import {
@@ -11,7 +11,7 @@ import {
 	isForegroundTurnLive,
 	parseSlashCommand,
 	resolveSlashCommandConcurrency,
-} from "../../core/slash-commands.ts";
+} from "../../kernel/slash-commands.ts";
 import {
 	buildUserInputSubmission,
 	takeClipboardImagesForText,

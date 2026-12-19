@@ -1,6 +1,6 @@
 /** Unattended sessions use fresh owner settings and never install packages or run extensions. */
 import { DefaultResourceLoader } from "./resource-loader.ts";
-import { SettingsManager } from "./settings-manager.ts";
+import { SettingsManager } from "./settings/settings-manager.ts";
 
 export async function loadAwayResources(cwd: string, agentDir: string, role: "parent" | "phone" | "vehicle") {
 	const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });

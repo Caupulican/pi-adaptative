@@ -1,7 +1,7 @@
 /** Preflights concurrent batch write scopes before any worker can start. */
 import { canonicalPathScopeIdentity, pathScopesOverlap, realPathIdentity } from "../../kernel/path-scope.ts";
+import { resolveWorkerWorkspacePath, workerAuthorityPathBase } from "../util/worker-machine-scope.ts";
 import { WorkerFanoutError } from "./worker-fanout.ts";
-import { resolveWorkerWorkspacePath, workerAuthorityPathBase } from "./worker-machine-scope.ts";
 
 interface BatchMember {
 	memberId: string;

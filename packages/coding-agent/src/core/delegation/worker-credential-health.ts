@@ -1,7 +1,11 @@
 import type { Api, Model } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import type { AuthStorage } from "../auth-storage.ts";
-import { type HarnessNoticeKind, type HarnessNoticeObservation, wordedNotice } from "../harness-notice.ts";
+import {
+	type HarnessNoticeKind,
+	type HarnessNoticeObservation,
+	wordedNotice,
+} from "../../kernel/harness-notice-contracts.ts";
+import type { AuthStorage } from "../storage/auth-storage.ts";
 
 /** Why a worker left the model it was started on: the class the root model and the owner read, never a raw error. */
 export type WorkerModelMoveReason = "login_expired" | "quota_exhausted" | "model_unavailable" | "credential_rejected";

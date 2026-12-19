@@ -16,8 +16,8 @@ import { exhaustedTaskFitReason, type WorkerTaskFitVerdict } from "../expert-rou
 import { WorkerTaskFitness, type WorkerTaskFitnessFailure } from "../expert-routing/worker-task-fitness.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import type { KnowledgeGrant, KnowledgeGrantReference } from "../memory/knowledge-grant.ts";
-import type { ModelRegistry } from "../model-registry.ts";
 import { formatModelBinding } from "../models/model-identity.ts";
+import type { ModelRegistry } from "../models/model-registry.ts";
 import {
 	MAX_ORCHESTRATION_IDENTIFIER_LENGTH,
 	type OrchestrationModelBinding,

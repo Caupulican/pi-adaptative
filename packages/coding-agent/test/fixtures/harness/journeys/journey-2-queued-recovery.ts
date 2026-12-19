@@ -1,10 +1,10 @@
 import "../builtin-install.ts";
 import { expect } from "vitest";
-import type { BackgroundToolTaskRecord } from "../../../../src/core/background-tool-task-controller.ts";
-import { loadBackgroundToolTaskRecordsNewestFirst } from "../../../../src/core/background-tool-task-idempotency.ts";
 import { sessionRootAddress, sessionRootReplyMessageId } from "../../../../src/core/delegation/session-root-mailbox.ts";
 import { WorkerConversationStore } from "../../../../src/core/delegation/worker-conversation-store.ts";
 import { readWorkerMailboxRecord, workerMailboxPath } from "../../../../src/core/delegation/worker-mailbox-record.ts";
+import type { BackgroundToolTaskRecord } from "../../../../src/core/execution/background-tool-task-controller.ts";
+import { loadBackgroundToolTaskRecordsNewestFirst } from "../../../../src/core/execution/background-tool-task-idempotency.ts";
 import { LedgerRouteCheckpoints } from "../../../../src/core/objective-execution/ledger-route-checkpoints.ts";
 import { composeObjectiveRoute } from "../../../../src/core/objective-execution/objective-route-policy.ts";
 import {

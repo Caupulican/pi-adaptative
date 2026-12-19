@@ -1,19 +1,13 @@
-/**
- * Assembly and joined shutdown owner for a session's routine runtime: the scheduler that dispatches saved routines, the session
- * that saves them from the routine tool and the host, automatic intake of the owner's words, and the watch monitor, each wired to
- * the session's ports.
- * A routine's result is delivered to its parent through the same parent-input port as every other note, and its workers start
- * through the worker runtime. The coordinator supplies the runtime and the operator sends through its host port and keeps the
- * routine state and the start of the runtime to itself.
- */
+/** Assembly and joined shutdown owner for a session's routine runtime: the scheduler that dispatches saved routines, the session that saves them from the routine tool and the host, automatic intake of the owner's words, and the watch monitor, each wired to the session's ports. A routine's result is delivered to its parent through the same parent-input port as every other note, and its workers start through the worker runtime. The coordinator supplies the runtime and the operator sends through its host port and keeps the routine state and the start of the runtime to itself. */
 
 import { randomUUID } from "node:crypto";
 import type { Api, Model } from "@caupulican/pi-ai";
+import { type HarnessNotice, wordedNotice } from "../../kernel/harness-notice-contracts.ts";
 import { realPathIdentity } from "../../kernel/path-scope.ts";
+import { latestBranchOrigin, turnAuthorityOf } from "../../kernel/turn-origin.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { thirdPartyProtectedWritePaths } from "../autonomy/lane-private-paths.ts";
-import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
 import { namedBotSessionRefusal, namedBotWindowRefusal } from "../bots/bot-execution-policy.ts";
 import { captureTeamScheduleTarget } from "../bots/bot-group-room.ts";
 import { botInboxStopWaiting } from "../bots/bot-inbox.ts";
@@ -36,15 +30,14 @@ import type { GoalWatchFacts } from "../goals/goal-runtime-snapshot.ts";
 import { boundRequirement } from "../goals/requirement-dependencies.ts";
 import { currentGoalRequirements } from "../goals/requirement-proof.ts";
 import { admitRequirementWatchBinding } from "../goals/requirement-watch-binding.ts";
-import { type HarnessNotice, wordedNotice } from "../harness-notice.ts";
+import type { BackgroundLaneControllerDeps } from "../orchestration/background-lane-deps.ts";
 import { envelopeCeilingUsd } from "../orchestration/risk-budget.ts";
+import type { ParentInputDelivery } from "../orchestration/session-contracts.ts";
+import { findSteeredDelivery } from "../orchestration/session-contracts.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
-import type { ParentInputDelivery } from "../parent-input-delivery.ts";
-import { findSteeredDelivery } from "../parent-input-steer.ts";
 import { rollingDayWindow } from "../proactivity/proactivity-controller.ts";
 import { sessionLedgerPath } from "../storage/session-ledger.ts";
 import { persistedSessionFile } from "../storage/session-snapshot.ts";
-import { latestBranchOrigin, turnAuthorityOf } from "../turn-origin.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { type GithubWatchLink, GithubWatchPoller } from "../watches/github-watch-poller.ts";
 import {
@@ -207,11 +200,7 @@ export class RoutineRuntimeAssembly {
 			);
 	}
 
-	/**
-	 * Sends a bot or group routine's prompt. A bot that is retired or missing takes no prompt (`bot-unreachable.ts`): the
-	 * run failed, and the owner is told once, until a run reaches the bot again. A group run failed when no member took the
-	 * prompt. Any other error leaves the run uncertain.
-	 */
+	/** Sends a bot or group routine's prompt. A bot that is retired or missing takes no prompt (`bot-unreachable.ts`): the run failed, and the owner is told once, until a run reaches the bot again. A group run failed when no member took the prompt. Any other error leaves the run uncertain. */
 	private async dispatchRoutineMessage(
 		occurrence: RoutineOccurrence,
 		store: PersistentBotTeamStore,
@@ -315,10 +304,7 @@ export class RoutineRuntimeAssembly {
 		throw new Error("Session routines require the native worker executor.");
 	}
 
-	/**
-	 * A guard captured now that throws `message` once the session's branch moved, the session was replaced or disposed, or
-	 * `stillValid` no longer holds: what a routine origin or an intake decision is checked against before it is saved.
-	 */
+	/** A guard captured now that throws `message` once the session's branch moved, the session was replaced or disposed, or `stillValid` no longer holds: what a routine origin or an intake decision is checked against before it is saved. */
 	private sessionBranchGuard(message: string, stillValid: () => boolean = () => true): () => void {
 		const manager = this.deps.getSessionManager();
 		const assertBranch = manager.captureBranchContext();
@@ -402,10 +388,7 @@ export class RoutineRuntimeAssembly {
 		return { goalId: goal.goalId, requirementId, definitionKey: requirementKey(requirement) };
 	}
 
-	/**
-	 * The port the host arms waits through after a caller's own calls (`watch-auto-arm.ts`): this session's watches, read
-	 * through the host's GitHub link, each telling the owner its result on the phone besides waking its armer.
-	 */
+	/** The port the host arms waits through after a caller's own calls (`watch-auto-arm.ts`): this session's watches, read through the host's GitHub link, each telling the owner its result on the phone besides waking its armer. */
 	private autoWatchPort(
 		sessionWatches: SessionWatchService,
 		timers: TimerPort,
@@ -453,12 +436,7 @@ export class RoutineRuntimeAssembly {
 		};
 	}
 
-	/**
-	 * One wake of the session itself, as a routine-completion parent input in steer mode (a running turn reads it at its next
-	 * model step, an idle session starts a turn): what a failing watch tells its armer, what a worker's watch delivers when
-	 * its worker cannot take the wake (the event is not lost), and what the host left unwatched for a worker whose attempt
-	 * had ended.
-	 */
+	/** One wake of the session itself, as a routine-completion parent input in steer mode (a running turn reads it at its next model step, an idle session starts a turn): what a failing watch tells its armer, what a worker's watch delivers when its worker cannot take the wake (the event is not lost), and what the host left unwatched for a worker whose attempt had ended. */
 	private sessionWake(deliveryId: string, content: string, details: unknown): ParentInputDelivery {
 		return {
 			deliveryId,
@@ -469,11 +447,7 @@ export class RoutineRuntimeAssembly {
 		};
 	}
 
-	/**
-	 * Delivers a watch event to the worker runtime that armed it. A runtime that is gone settles without a wake. One that
-	 * does not take it now is retried for {@link WORKER_WAKE_RETRY_MS}, then the session is woken with the event instead, so
-	 * a stuck worker never holds the deliveries behind it and the event is never lost.
-	 */
+	/** Delivers a watch event to the worker runtime that armed it. A runtime that is gone settles without a wake. One that does not take it now is retried for {@link WORKER_WAKE_RETRY_MS}, then the session is woken with the event instead, so a stuck worker never holds the deliveries behind it and the event is never lost. */
 	private async deliverToWorker(
 		runtimeId: string,
 		delivery: RoutineDelivery,
@@ -500,11 +474,7 @@ export class RoutineRuntimeAssembly {
 		);
 	}
 
-	/**
-	 * Tells the armer of a watch that its checks keep failing, or that its firing keeps finding the journal full, as one more wake (a session's parent input, a worker's message).
-	 * The delivery is keyed by the watch's incarnation, its firing count and the words, so a restart that finds the same failure
-	 * tells the armer nothing twice. It is not a routine result, so the day's wake bound does not hold it.
-	 */
+	/** Tells the armer of a watch that its checks keep failing, or that its firing keeps finding the journal full, as one more wake (a session's parent input, a worker's message). The delivery is keyed by the watch's incarnation, its firing count and the words, so a restart that finds the same failure tells the armer nothing twice. It is not a routine result, so the day's wake bound does not hold it. */
 	private readonly failingInputs = new WeakMap<
 		WatchFailing,
 		{
@@ -599,11 +569,7 @@ export class RoutineRuntimeAssembly {
 		return leafId === null ? undefined : { sessionId: current.getSessionId(), leafId };
 	}
 
-	/**
-	 * The session's own watches over its ledger beside the session's transcript (in memory while it has none). Routine
-	 * watches an earlier build armed without the owner's words hold slots of the same bound; a bot's own session counts every
-	 * routine watch it holds, since all of them are its own waits.
-	 */
+	/** The session's own watches over its ledger beside the session's transcript (in memory while it has none). Routine watches an earlier build armed without the owner's words hold slots of the same bound; a bot's own session counts every routine watch it holds, since all of them are its own waits. */
 	private sessionWatches(
 		store: PersistentBotTeamStore,
 		scope: RoutineScope,
@@ -668,11 +634,7 @@ export class RoutineRuntimeAssembly {
 		});
 	}
 
-	/**
-	 * Builds the routine runtime of this session's store: the scheduler, the routine tool's session, intake and the watch
-	 * monitor, over the routines `scope` holds (`routine-holder.ts`). A bot's own session ("own-watches") dispatches no run
-	 * and has no intake: its scheduler only delivers the firings of its watches and retires the ended ones.
-	 */
+	/** Builds the routine runtime of this session's store: the scheduler, the routine tool's session, intake and the watch monitor, over the routines `scope` holds (`routine-holder.ts`). A bot's own session ("own-watches") dispatches no run and has no intake: its scheduler only delivers the firings of its watches and retires the ended ones. */
 	assemble(store: PersistentBotTeamStore, scope: RoutineScope): RoutineRuntime {
 		const [parentSessionId, bot] = [this.deps.getSessionId(), this.deps.botAgentId];
 		const canUseOrigin = (origin: WorkerReceiptOrigin): boolean =>

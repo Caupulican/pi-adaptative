@@ -22,7 +22,7 @@ export const boundaries = [
 			'from "./queued-input-persistence-controller.ts"',
 			'from "./session-cache-controller.ts"',
 			'from "./session-edge-intent-controller.ts"',
-			'from "./session-semantic-plane-controller.ts"',
+			'from "./execution/session-semantic-plane-controller.ts"',
 			'from "./session-unsettled-ladder-controller.ts"',
 		],
 		forbidden: [

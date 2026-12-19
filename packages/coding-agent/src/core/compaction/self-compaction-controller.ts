@@ -2,7 +2,12 @@ import { randomUUID } from "node:crypto";
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { Type } from "typebox";
 import { AgentBusyError } from "../../kernel/agent.ts";
+import { CODEMODE_EXECUTE_TOOL_NAME } from "../../kernel/codemode-contracts.ts";
 import { estimateStringTokens } from "../../kernel/compaction/token-budget.ts";
+import type {
+	ContextUsageContract as ContextUsage,
+	ToolDefinitionContract as ToolDefinition,
+} from "../../kernel/extension-contracts.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { BeforeToolCallResult } from "../../kernel/index.ts";
 import { isInterruptedAssistantStopReason } from "../../kernel/isolated-completion.ts";
@@ -14,8 +19,6 @@ import { resolveSessionEntryIndex } from "../../kernel/session-entry-index.ts";
 import { awaitSessionMutation } from "../../kernel/session-mutation-queue.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { isNonNegativeFinite, isPlainRecord } from "../../kernel/utils/value-guards.ts";
-import { CODEMODE_EXECUTE_TOOL_NAME } from "../codemode/receipt.ts";
-import type { ContextUsage, ToolDefinition } from "../extensions/types.ts";
 import {
 	batchSelfCompactionNote,
 	captureReleaseEvidence,

@@ -3,10 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseAntigravityModels } from "../../ai/src/utils/antigravity.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelSelectionController, type ModelSelectionControllerDeps } from "../src/core/model-selection-controller.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import { SessionManager } from "../src/kernel/node.ts";
 
 const catalog = parseAntigravityModels(

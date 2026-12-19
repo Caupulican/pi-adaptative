@@ -5,13 +5,6 @@ import type { CustomMessage } from "../kernel/index.ts";
 import type { CommsStateCode } from "../kernel/provider-prompt-contracts.ts";
 import { SessionAppendCommittedError } from "../kernel/session/session-append-receipt.ts";
 import type { LaneTerminalStatus } from "./autonomy/lane-tracker.ts";
-import {
-	type BackgroundToolTaskRecord,
-	type BackgroundToolTerminalDeliveryReceipt,
-	type BackgroundToolTerminalIdentity,
-	projectBackgroundToolTerminalDelivery,
-	sameBackgroundToolTerminal,
-} from "./background-tool-task-controller.ts";
 import type { WorkerClaimSnapshotPayload } from "./delegation/session-worker-claim.ts";
 import {
 	fenceWorkerClaimValues,
@@ -41,6 +34,13 @@ import {
 	sameOutcomeAttempt,
 } from "./delegation/worker-outcome.ts";
 import { workerTerminalOutputArtifact } from "./delegation/worker-terminal-output-artifact.ts";
+import {
+	type BackgroundToolTaskRecord,
+	type BackgroundToolTerminalDeliveryReceipt,
+	type BackgroundToolTerminalIdentity,
+	projectBackgroundToolTerminalDelivery,
+	sameBackgroundToolTerminal,
+} from "./execution/background-tool-task-controller.ts";
 import type { ForegroundRecoveryController, ForegroundSubmissionLease } from "./foreground-recovery-controller.ts";
 import { type GoalState, isGoalExecutionActive } from "./goals/goal-state.ts";
 import { conversationTurnOrigin, nativeAgentIdForAttempt } from "./orchestration/attempt-agent-identity.ts";

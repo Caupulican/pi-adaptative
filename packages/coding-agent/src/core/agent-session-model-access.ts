@@ -9,18 +9,19 @@ import { modelsAreEqual } from "@caupulican/pi-ai/models";
 import { getProviderResponseAccount } from "@caupulican/pi-ai/stream";
 import type { Agent } from "../kernel/agent.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
+import type { MeteredMoveGate, MeteredMoveMode } from "../kernel/session-contracts.ts";
 import type { AgentSessionEvent } from "./agent-session-contracts.ts";
 import { formatNoApiKeyFoundMessage } from "./auth-guidance.ts";
 import type { ExtensionRunner } from "./extensions/index.ts";
 import type { ForegroundRecoveryController } from "./foreground-recovery-controller.ts";
-import type { ModelRegistry } from "./model-registry.ts";
 import type { AccountModelCatalog } from "./model-router/account-models.ts";
 import type { ModelRouterController } from "./model-router-controller.ts";
 import { formatModelRef } from "./models/model-identity.ts";
+import type { ModelRegistry } from "./models/model-registry.ts";
+import type { RequestAuth } from "./models/request-auth.ts";
 import type { OrchestrationModelUnusableCause } from "./orchestration/model-binding.ts";
 import { isMeteredSpend } from "./orchestration/risk-budget.ts";
 import { CONVERSATION_TALKER_CUSTOM_TYPE, type ConversationTalkerRecord } from "./reply-route.ts";
-import type { RequestAuth } from "./request-auth.ts";
 
 export interface AgentSessionModelAccessPorts {
 	foregroundRecovery(): ForegroundRecoveryController;
@@ -35,23 +36,7 @@ export interface AgentSessionModelAccessPorts {
 	extensionRunner(): ExtensionRunner;
 }
 
-/**
- * How a move to a metered model is reserved: `admit` only while the host's bound has room (false: nothing is reserved and
- * the work does not move); `charge` for a move made whatever the gate says (an explicit model choice), reserved whether
- * or not the bound has room (false: the reservation was not written).
- */
-export type MeteredMoveMode = "admit" | "charge";
-
-/**
- * What a host holds a session's moves to metered (API) models to (the daemon's channel host: a subscription turn away
- * reserves nothing on the away day bound until it moves to a metered model). Consulted only for a metered target.
- */
-export interface MeteredMoveGate {
-	/** Whether the work may move to a metered model now: its move is reserved already, or the host's bound has room. */
-	fits(): boolean;
-	/** Reserves the move before the metered model's first request (`MeteredMoveMode`; `admit` when absent). */
-	reserve(mode?: MeteredMoveMode): boolean;
-}
+export type { MeteredMoveGate, MeteredMoveMode };
 
 export class AgentSessionModelAccess {
 	private readonly ports: AgentSessionModelAccessPorts;

@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
-import { TestVerificationOutput } from "../src/core/tools/test-verification-output.ts";
-import { VitestVerificationParser } from "../src/core/tools/vitest-verification-parser.ts";
+import { TestVerificationOutput } from "../src/core/util/test-verification-output.ts";
+import { VitestVerificationParser } from "../src/core/util/vitest-verification-parser.ts";
 import { createCompactionSummaryMessage, createCustomMessage } from "../src/kernel/messages.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";

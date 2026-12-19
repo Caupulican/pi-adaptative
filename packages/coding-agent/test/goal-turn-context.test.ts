@@ -1,6 +1,6 @@
 import { type Api, AssistantMessageEventStream, type Context, createEmptyUsage, type Model } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
-import { applyContextGc } from "../src/core/context-gc.ts";
+import { applyContextGc } from "../src/core/context/context-gc.ts";
 import { ACTIVE_GOAL_CONTEXT_CUSTOM_TYPE, type GoalTurnContext } from "../src/core/goals/compact-goal-context.ts";
 import { createGoalState, type GoalState } from "../src/core/goals/goal-state.ts";
 import { ProviderRequestContextController } from "../src/core/provider-request-context-controller.ts";

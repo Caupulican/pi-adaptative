@@ -1,5 +1,5 @@
 import type { ParentInputMode } from "../../kernel/session/parent-input-ledger.ts";
-import type { ParentInputDelivery } from "../parent-input-delivery.ts";
+import type { ParentInputDelivery } from "../orchestration/session-contracts.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { ciThreadKey, HostEventError, hostEventHash, isCiEnvelope } from "./host-event-contract.ts";
 import { hostEventAuthorship } from "./host-event-kinds.ts";

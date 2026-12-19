@@ -1,12 +1,12 @@
+import type { SemanticEvaluationOccupancy } from "../../kernel/decision/engine.ts";
 import { noulProbability, readNoul } from "../../kernel/decision/noul.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import type { SemanticEvaluationOccupancy } from "../decision/engine.ts";
 import {
-	noteDecisionTrace,
+	getL2aPolicyRuntimePort,
 	type SemanticDecisionTrace,
 	type SemanticTraceJudgment,
-} from "../system-one/semantic-evaluation-ledger.ts";
+} from "../../kernel/l2a-policy-ports.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 
 export type RetentionDisposition = "keep_exact" | "keep_call_truncate_result" | "drop_pair";
 
@@ -420,7 +420,7 @@ export class EvidenceRetentionPlanner {
 					if (disposition !== "keep_exact") drove.push(`keep_result::${pair.callId}`);
 					if (disposition === "drop_pair") drove.push(`keep_call::${pair.callId}`);
 				}
-				noteDecisionTrace(engine, evaluations[index] ?? {}, {
+				getL2aPolicyRuntimePort().noteDecisionTrace(engine, evaluations[index] ?? {}, {
 					decision: `kept ${counts.keep_exact}, truncated ${counts.keep_call_truncate_result}, dropped ${counts.drop_pair}`,
 					drove,
 					read: () => ({ family: "advisory", direction: "required_true" }),

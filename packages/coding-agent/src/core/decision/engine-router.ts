@@ -1,12 +1,12 @@
 import { isRequestSpendRefusal } from "../../kernel/cost-contracts.ts";
 import { supportsProgram } from "../../kernel/decision/capabilities.ts";
+import type { DecisionOptions, SemanticDecisionEngine } from "../../kernel/decision/engine.ts";
+import type { DecisionEvaluation } from "../../kernel/decision/evaluation.ts";
 import type { Consequence } from "../../kernel/decision/primitives.ts";
 import type { DecisionProgram } from "../../kernel/decision/program.ts";
 import type { SystemOneReceipt } from "../review/system-one-review-port.ts";
 import { semanticFailureReceipts } from "../review/system-one-review-port.ts";
 import { DecisionActionPolicy, type DecisionPolicyDisposition } from "./action-policy.ts";
-import type { DecisionOptions, SemanticDecisionEngine } from "./engine.ts";
-import type { DecisionEvaluation } from "./evaluation.ts";
 import { type DecisionEnginePolicy, DefaultDecisionEnginePolicy } from "./policy.ts";
 
 export class DecisionEngineRouter {

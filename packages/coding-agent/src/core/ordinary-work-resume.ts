@@ -3,9 +3,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { TurnOriginRecord } from "../kernel/turn-origin-stamp.ts";
 import type { ForegroundRecoveryController, ForegroundSubmissionLease } from "./foreground-recovery-controller.ts";
+import { governingOrdinaryWorkOrigin } from "./orchestration/ordinary-work-late-answer.ts";
+import { ordinaryWorkContinuationRef } from "./orchestration/ordinary-work-policy.ts";
 import type { OrdinaryWorkController, OrdinaryWorkRecord } from "./ordinary-work-controller.ts";
-import { governingOrdinaryWorkOrigin } from "./ordinary-work-late-answer.ts";
-import { ordinaryWorkContinuationRef } from "./ordinary-work-policy.ts";
 import { findUnansweredOrdinaryContinuation, reviewOrdinaryWork } from "./ordinary-work-settlement.ts";
 import type { SettlementJudges } from "./system-one/settlement-judges.ts";
 

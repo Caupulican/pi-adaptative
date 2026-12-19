@@ -8,7 +8,7 @@
  * crosses EVERY process boundary (herdr, exec, nested shells) without per-launcher plumbing.
  */
 
-import { isWorkerSession } from "../session-role.ts";
+import { isWorkerSession } from "../../kernel/boundary-ports.ts";
 import type { ResolvedWorktreeSyncSettings } from "../settings/settings-schema.ts";
 import { worktreesDir } from "../storage/agent-paths.ts";
 import {

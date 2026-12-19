@@ -1,6 +1,6 @@
 /** Per-pass context GC records and the indexes used to join them with tool-result policy rows. */
+import type { SentPrefixRewriteBatchContract as SentPrefixRewriteBatch } from "../../kernel/context-contracts.ts";
 import type { SentPrefixRewriteVerdict } from "../compaction/early-compaction-economics.ts";
-import type { SentPrefixRewriteBatch } from "../context-gc.ts";
 
 export interface ContextGcPackedRecord {
 	toolName: string;

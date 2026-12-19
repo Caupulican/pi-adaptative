@@ -1,6 +1,6 @@
 import "../builtin-install.ts";
 import { expect } from "vitest";
-import { ORDINARY_WORK_CONTINUATION_TYPE } from "../../../../src/core/ordinary-work-policy.ts";
+import { ORDINARY_WORK_CONTINUATION_TYPE } from "../../../../src/core/orchestration/ordinary-work-policy.ts";
 import {
 	FOLLOW_THROUGH_RULE,
 	PERSISTENT_MODE_RULE,

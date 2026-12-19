@@ -18,7 +18,6 @@ import {
 import type { AgentMessage } from "../../kernel/types.ts";
 import { createEmptyUsage } from "../../kernel/usage.ts";
 import { workerControlOf } from "../../kernel/worker-control-stamp.ts";
-import { isModelFacingText } from "../../presentation/plain-text.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import { BotChatChronology, followedBotTranscript, mergeByTime } from "../bots/bot-chat-chronology.ts";
 import { botChatOperatorText, botReplyText, botUserText } from "../bots/bot-chat-text.ts";
@@ -28,6 +27,7 @@ import type { BotRuntimeBindings } from "../bots/bot-runtime-bindings.ts";
 import type { BotSessionHost } from "../bots/bot-session-host.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import type { RemoteHubController } from "../remote/hub-controller.ts";
+import { isModelFacingText } from "../util/plain-text.ts";
 import { isSyntheticBotReplyId, visibleTeamMessage } from "./bot-team-routine-helpers.ts";
 import {
 	normalizeBotOrTeamId,

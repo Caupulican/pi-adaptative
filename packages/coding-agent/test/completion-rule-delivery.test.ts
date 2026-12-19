@@ -1,7 +1,7 @@
 import { type AssistantMessage, createEmptyUsage, type Message } from "@caupulican/pi-ai";
 import { expect, it } from "vitest";
+import { sessionCapabilities } from "../src/core/orchestration/session-standing.ts";
 import { detailsWithRuleIds, RuleHookDelivery } from "../src/core/rule-hooks/rule-hook-delivery.ts";
-import { sessionCapabilities } from "../src/core/session-standing.ts";
 
 function batch(timestamp: number, ...ids: string[]): AssistantMessage {
 	return {

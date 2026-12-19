@@ -4,7 +4,7 @@ import { launchDetachedBotDaemon } from "../src/core/delegation/bot-daemon-launc
 import { DAEMON_STALE_MS, OWN_DAEMON_BUILD } from "../src/core/delegation/bot-team-routine-helpers.ts";
 import type { PersistentBotTeamStore } from "../src/core/delegation/persistent-bot-team-store.ts";
 import type { AwayService } from "../src/core/routines/away-service.ts";
-import type { SettingsManager } from "../src/core/settings-manager.ts";
+import type { SettingsManager } from "../src/core/settings/settings-manager.ts";
 
 vi.mock("../src/core/delegation/bot-daemon-launch.ts", () => ({ launchDetachedBotDaemon: vi.fn() }));
 vi.mock("../src/core/remote/registry.ts", () => ({ readHubConfig: () => undefined }));

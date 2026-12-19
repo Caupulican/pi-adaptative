@@ -1,7 +1,8 @@
 /** A short local sign-in state for the login dialog and model pickers. */
-import type { AuthStatus } from "../core/auth-storage.ts";
+
 import { interfaceText } from "../core/language/interface-text.ts";
-import type { StoredOAuthStatus } from "../core/oauth-credential-status.ts";
+import type { AuthStatus } from "../core/storage/auth-storage.ts";
+import type { StoredOAuthStatus } from "../core/storage/oauth-credential-status.ts";
 
 function oauthWarning(status: StoredOAuthStatus | undefined): string | undefined {
 	if (!status) return undefined;

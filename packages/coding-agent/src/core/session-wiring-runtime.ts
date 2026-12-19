@@ -16,7 +16,6 @@ import {
 	sessionHostLaneDeps,
 } from "./agent-session-composition.ts";
 import { type AgentSessionConfig, isInterruptedAssistantStopReason } from "./agent-session-contracts.ts";
-import { enforceSessionEdgeOperation } from "./agent-session-edge.ts";
 import { BackgroundLaneController } from "./background-lane-controller.ts";
 import { RETENTION_AUDIT_CUSTOM_TYPE } from "./compaction/evidence-retention-projection.ts";
 import { compactionOwnerContext } from "./compaction/owner-context.ts";
@@ -26,7 +25,6 @@ import {
 	SelfCompactionController,
 } from "./compaction/self-compaction-controller.ts";
 import { CompactionController } from "./compaction-controller.ts";
-import { CompactionSupport } from "./compaction-support.ts";
 import { cacheLaneKey } from "./context/cache-observation-recorder.ts";
 import { estimatePromptHeadroom } from "./context/prompt-headroom.ts";
 import { ContextPipeline } from "./context-pipeline.ts";
@@ -53,7 +51,9 @@ import { knowledgeSessionHooks } from "./memory/knowledge-announcement.ts";
 import { MemoryController } from "./memory-controller.ts";
 import { workerModelAllocator } from "./model-router/candidate-pool.ts";
 import { ModelRouterController } from "./model-router-controller.ts";
+import { CompactionSupport } from "./models/compaction-support.ts";
 import { formatModelRef } from "./models/model-identity.ts";
+import { enforceSessionEdgeOperation } from "./orchestration/agent-session-edge.ts";
 import { getResumableHumanInputSnapshot } from "./orchestration/human-input.ts";
 import { RuntimeUpdateController } from "./orchestration/runtime-update-controller.ts";
 import { createOwnerInputPublicationObserver } from "./owner-input-publication-observer.ts";
@@ -66,7 +66,7 @@ import { ReflectionController } from "./reflection-controller.ts";
 import { ReflectionTurnLifecycle } from "./reflection-turn-lifecycle.ts";
 import { LaneModelResolver } from "./research/lane-model-resolver.ts";
 import { appendEvidenceBundleSnapshot, getLatestEvidenceBundleSnapshot } from "./research/session-evidence-bundle.ts";
-import { RuntimeBuilder, type RuntimeReloadOptions } from "./runtime-builder.ts";
+import { createRuntimeBuilderViaPort, type RuntimeReloadOptions } from "./session-runtime-ports.ts";
 import { isRawStreamSimpleFn } from "./session-stream-chain.ts";
 import { SessionWiringCore } from "./session-wiring-core.ts";
 import { stateFile } from "./storage/agent-paths.ts";
@@ -910,7 +910,7 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			isDisposed,
 			warn,
 		});
-		this._runtimeBuilder = new RuntimeBuilder({
+		this._runtimeBuilder = createRuntimeBuilderViaPort({
 			...sessionToolDeps,
 			getOrdinaryOpeningEntryId: () => this.ordinaryWork.activeOpeningEntryId(),
 			initiativeEdits: () => this.ordinaryWork.initiative?.editsFor(this.ordinaryWork.current()),
@@ -920,11 +920,13 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			getTurnIndex: () => this._agentEvents.turnIndex,
 			getSemanticUsage: () => this._semanticUsage,
 			integrationBranch,
-			getScopedModelCandidates: (selectedRef, options) =>
-				this._edgeIntent.modelPolicy.allowed(this._getRouterCandidatePool(selectedRef, options).models),
+			getScopedModelCandidates: (
+				selectedRef: Parameters<SessionWiringRuntime["_getRouterCandidatePool"]>[0],
+				options: Parameters<SessionWiringRuntime["_getRouterCandidatePool"]>[1],
+			) => this._edgeIntent.modelPolicy.allowed(this._getRouterCandidatePool(selectedRef, options).models),
 			skillVault: this._skillVault,
 			getExtensionRunner,
-			setExtensionRunner: (runner) => {
+			setExtensionRunner: (runner: typeof this._extensionRunner) => {
 				this._extensionRunner = runner;
 				if (this._extensionRunnerRef) this._extensionRunnerRef.current = runner;
 			},
@@ -949,11 +951,11 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			getBaseToolsOverride: () => this._baseToolsOverride,
 			getShellOperations: () => this._shellOperations,
 			getRequestedActiveToolNames: () => this._requestedActiveToolNames,
-			setRequestedActiveToolNames: (names) => {
+			setRequestedActiveToolNames: (names: typeof this._requestedActiveToolNames) => {
 				this._requestedActiveToolNames = names;
 			},
 			getToolProfileFilter: () => this._toolProfileFilter,
-			setToolProfileFilter: (filter) => {
+			setToolProfileFilter: (filter: typeof this._toolProfileFilter) => {
 				this._toolProfileFilter = filter;
 			},
 			getAllowedToolNames: () => this._allowedToolNames,
@@ -961,25 +963,30 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			getPrivatePathScope: () => config.privatePathScope,
 			getExcludedToolNames: () => this._excludedToolNames,
 			profileFilter: () => this._profileFilter,
-			setUnboundToolGrantWarnings: (warnings) => {
+			setUnboundToolGrantWarnings: (warnings: string[]) => {
 				this._unboundToolGrantWarnings = warnings;
 			},
 			getUnboundToolGrantWarnings: () => this._unboundToolGrantWarnings,
 			getActiveToolNames,
-			setActiveToolsByName: (toolNames, assertCurrent) =>
+			setActiveToolsByName: (toolNames: string[], assertCurrent?: () => void) =>
 				this._toolActivation.applyActiveTools(toolNames, assertCurrent),
-			normalizePromptSnippet: (text) => this._systemPromptBuilder.normalizePromptSnippet(text),
-			normalizePromptGuidelines: (guidelines) => this._systemPromptBuilder.normalizePromptGuidelines(guidelines),
+			normalizePromptSnippet: (text: string | undefined) => this._systemPromptBuilder.normalizePromptSnippet(text),
+			normalizePromptGuidelines: (guidelines: string[] | undefined) =>
+				this._systemPromptBuilder.normalizePromptGuidelines(guidelines),
 			extensionBinding: () => this._extensionBinding,
 			notifyExtensionsChanged: () => this._notifyExtensionsChanged(),
 			getToolArtifactStore: () => this._getToolArtifactStore(),
 			getDecisionLedger,
-			admitNestedToolCall: (parentId, call, signal) => this._toolGate.admitNested(parentId, call, signal),
+			admitNestedToolCall: (
+				parentId: Parameters<typeof this._toolGate.admitNested>[0],
+				call: Parameters<typeof this._toolGate.admitNested>[1],
+				signal?: AbortSignal,
+			) => this._toolGate.admitNested(parentId, call, signal),
 			getToolTaskDependencies: () => ({
 				list: () => this._backgroundToolTasks.list(),
-				readImage: (taskId, imageIndex) => this._backgroundToolTasks.readImage(taskId, imageIndex),
-				cancel: (taskId) => this._backgroundToolTasks.cancel(taskId),
-				wait: (taskId, signal, timeoutMs) => {
+				readImage: (taskId: string, imageIndex: number) => this._backgroundToolTasks.readImage(taskId, imageIndex),
+				cancel: (taskId: string) => this._backgroundToolTasks.cancel(taskId),
+				wait: (taskId: string, signal?: AbortSignal, timeoutMs?: number) => {
 					const report = (event: WaitStatusEvent) => this._emit(event);
 					const steer = { mode: "end", wake: ownerSteerWake(this.sessionManager.getSessionId(), report) } as const;
 					return this._backgroundToolTasks.wait(taskId, { signal, timeoutMs, steer, report });
@@ -989,14 +996,17 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			memory: this._memory,
 			getSelfCompactionView: () => this._selfCompaction.view(),
 			getContinuousChatAudit: () => this._continuousChatAudit(),
-			saveGoalStateSnapshot: (...args) => this._goals.saveToolState(...args),
-			prepareCompletionPresentation: (...args) => this._goals.prepareCompletionPresentation(...args),
+			saveGoalStateSnapshot: (...args: Parameters<typeof this._goals.saveToolState>) =>
+				this._goals.saveToolState(...args),
+			prepareCompletionPresentation: (...args: Parameters<typeof this._goals.prepareCompletionPresentation>) =>
+				this._goals.prepareCompletionPresentation(...args),
 			getGoalAutoContinueNote: () => this._goals.autoContinueNote(),
 			goalClock: config.timers.port("goal-continuation"),
 			getVerificationTracker: () => this._verificationTracker(),
 			getBackgroundToolTasks: () => this._backgroundToolTasks.listForGoalCompletion(),
-			getCompletionRuleRefusal: (toolCallId) => this._ruleHooks.refusalFor("noticed-items", toolCallId),
-			deliverToOwner: (items) => this._unsettledLadder.deliverToOwner(items),
+			getCompletionRuleRefusal: (toolCallId: string) => this._ruleHooks.refusalFor("noticed-items", toolCallId),
+			deliverToOwner: (items: Parameters<typeof this._unsettledLadder.deliverToOwner>[0]) =>
+				this._unsettledLadder.deliverToOwner(items),
 			getSystemOneController,
 			getSemanticUncertainties: () =>
 				this._caps.holdsOwnDoubts ? this._semanticPlane.getSemanticUncertainties() : undefined,
@@ -1005,26 +1015,40 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			askQuestionRouting: () => ({
 				isHandoff: () => this._edgeIntent.handoff,
 				getRequestText: () => this._promptSubmission?.lastUserRequest ?? "",
-				consultStrongerModel: (input) => this._unsettledLadder.consultStrongerModel(input),
+				consultStrongerModel: (input: Parameters<typeof this._unsettledLadder.consultStrongerModel>[0]) =>
+					this._unsettledLadder.consultStrongerModel(input),
 				recordOwnerFollowUp,
 			}),
 			getAdaptiveReadiness: () => this._adaptiveReadiness,
-			grantEdgeFromInstructions: (grant) => this._edgeIntent.grantEdge(grant.class, "instructions", grant),
-			enforceEdgeOperation: (op, signal) =>
+			grantEdgeFromInstructions: (grant: {
+				class: Parameters<SessionWiringRuntime["_edgeIntent"]["grantEdge"]>[0];
+				scope?: string;
+				note?: string;
+				toolCallId?: string;
+			}) => this._edgeIntent.grantEdge(grant.class, "instructions", grant),
+			enforceEdgeOperation: (op: Parameters<typeof enforceSessionEdgeOperation>[1], signal?: AbortSignal) =>
 				enforceSessionEdgeOperation(this._edgeIntent.edgeDeps(), op, undefined, signal),
-			goalExecutionSignal: (id, activeOnly) =>
+			goalExecutionSignal: (id: string, activeOnly?: boolean) =>
 				this._goals.executionCustody.signalFor(id, this._goals.getState(), activeOnly),
 			getGoalWorkSource: () =>
 				currentGoalWorkSource(this._reflection.ownerEvidence, this.sessionManager.getBranch()),
-			authorizeGoalStartFromTool: (input) => this._goals.authorizeStartFromTool(input),
+			authorizeGoalStartFromTool: (input: Parameters<typeof this._goals.authorizeStartFromTool>[0]) =>
+				this._goals.authorizeStartFromTool(input),
 			getTaskStepsStateSnapshot: () => getLatestTaskStepsStateSnapshot(this.sessionManager),
-			saveTaskStepsStateSnapshot: (state) => this._saveTaskStepsStateSnapshot(state),
+			saveTaskStepsStateSnapshot: (state: Parameters<SessionWiringRuntime["_saveTaskStepsStateSnapshot"]>[0]) =>
+				this._saveTaskStepsStateSnapshot(state),
 			getPipelineRunSnapshot: () => getLatestPipelineRunSnapshot(this.sessionManager),
-			savePipelineRunSnapshot: (run) => appendPipelineRunSnapshot(this.sessionManager, run),
-			getContextGcReport: (messages) => this._pipeline.getContextGcReport(messages),
-			startWorkerDelegation: (request, signal) => this._backgroundLanes.startWorkerDelegation(request, signal),
-			checkFanoutRoom: (members) => this._backgroundLanes.checkFanoutRoom(members),
-			describeWorkerGrant: (laneId) => this._backgroundLanes.describeWorkerGrant(laneId),
+			savePipelineRunSnapshot: (run: Parameters<typeof appendPipelineRunSnapshot>[1]) =>
+				appendPipelineRunSnapshot(this.sessionManager, run),
+			getContextGcReport: (messages: Parameters<typeof this._pipeline.getContextGcReport>[0]) =>
+				this._pipeline.getContextGcReport(messages),
+			startWorkerDelegation: (
+				request: Parameters<typeof this._backgroundLanes.startWorkerDelegation>[0],
+				signal?: AbortSignal,
+			) => this._backgroundLanes.startWorkerDelegation(request, signal),
+			checkFanoutRoom: (members: Parameters<typeof this._backgroundLanes.checkFanoutRoom>[0]) =>
+				this._backgroundLanes.checkFanoutRoom(members),
+			describeWorkerGrant: (laneId: string) => this._backgroundLanes.describeWorkerGrant(laneId),
 			workerAgentControl: this._backgroundLanes,
 			getOrchestrationProfileCatalog: () => this._backgroundLanes.getOrchestrationProfileCatalog(),
 			getWorkerLaneRecords: () =>
@@ -1035,15 +1059,21 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 				this._backgroundLanes.signalWorkerReceiptDelivery("parent_review");
 			},
 			getWorkerClaimSnapshots: () => getWorkerClaimSnapshots(getActiveSessionBranchEntries(this.sessionManager)),
-			getWorkerClaimSnapshot: (taskId, attemptId) =>
+			getWorkerClaimSnapshot: (taskId: string, attemptId: string) =>
 				getWorkerClaimSnapshotForAttempt(getActiveSessionBranchEntries(this.sessionManager), taskId, attemptId),
-			getWorkerResult: (attemptId) => this._backgroundLanes.getWorkerAttemptResult(attemptId),
-			resolveManagedLaneId: (id) => this._backgroundLanes.resolveManagedLaneId(id),
-			runModelFitness: (args) => this._backgroundLanes.runModelFitness(args),
+			getWorkerResult: (attemptId: string) => this._backgroundLanes.getWorkerAttemptResult(attemptId),
+			resolveManagedLaneId: (id: string) => this._backgroundLanes.resolveManagedLaneId(id),
+			runModelFitness: (args: Parameters<typeof this._backgroundLanes.runModelFitness>[0]) =>
+				this._backgroundLanes.runModelFitness(args),
 			resolveCurationModelIfFit: () => this._pipeline.resolveCurationModelIfFit(),
-			runIsolatedCompletion: (opts) => this._reflection.runIsolatedCompletion(opts),
-			addSpawnedUsage: (usage, opts) => this._analytics.addSpawnedUsage(usage, opts),
-			getLaneWorkerRefusal: (selection) => this._getLaunchedWorkerLaneRefusal(selection),
+			runIsolatedCompletion: (opts: Parameters<typeof this._reflection.runIsolatedCompletion>[0]) =>
+				this._reflection.runIsolatedCompletion(opts),
+			addSpawnedUsage: (
+				usage: Parameters<typeof this._analytics.addSpawnedUsage>[0],
+				opts?: Parameters<typeof this._analytics.addSpawnedUsage>[1],
+			) => this._analytics.addSpawnedUsage(usage, opts),
+			getLaneWorkerRefusal: (selection: Parameters<SessionWiringRuntime["_getLaunchedWorkerLaneRefusal"]>[0]) =>
+				this._getLaunchedWorkerLaneRefusal(selection),
 			createAgentContextSnapshot: () => this.agent.createContextSnapshot(),
 			getContextUsage,
 			isStreaming,
@@ -1093,7 +1123,7 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 	protected _getLaunchedWorkerLaneRefusal(_s?: {
 		provider?: string;
 		model?: string;
-	}): Promise<ReturnType<typeof import("./model-capability.ts").evaluateLaneWorkerModelRefusal> | undefined> {
+	}): Promise<ReturnType<typeof import("./models/model-capability.ts").evaluateLaneWorkerModelRefusal> | undefined> {
 		return Promise.resolve(undefined);
 	}
 	// Concrete hooks overridden by SessionLifecycleOps (zero `abstract` declarations).

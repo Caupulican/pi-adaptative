@@ -7,8 +7,7 @@ import {
 	MAX_WORKER_RESOURCE_POINTERS,
 	type ResourcePointer,
 } from "../orchestration/contracts.ts";
-import type { NormalizedProfile } from "../profile-registry.ts";
-import type { ResourceLoader } from "../resource-loader.ts";
+import type { NormalizedProfile } from "../settings/profile-registry.ts";
 import { mergeResourceProfileSettings } from "../settings/resource-profile-blocks.ts";
 import { matchesResourceProfilePattern } from "../settings/settings-rules.ts";
 import type { ResourceProfileSettings } from "../settings/settings-schema.ts";
@@ -147,7 +146,4 @@ export function selectWorkerResourcePointers(
 	return { ok: true, pointers: selected };
 }
 
-export type WorkerResourceCatalogResourceLoader = Pick<
-	ResourceLoader,
-	"getDiscoverableSkillPaths" | "getDiscoverablePromptPaths"
->;
+export type WorkerResourceCatalogResourceLoader = WorkerResourceCatalogLoader;

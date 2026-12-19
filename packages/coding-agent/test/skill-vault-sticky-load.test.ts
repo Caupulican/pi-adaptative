@@ -2,8 +2,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
+import { loadSkillsFromDir } from "../src/core/context/skills.ts";
 import { SkillVaultController } from "../src/core/skill-vault.ts";
-import { loadSkillsFromDir } from "../src/core/skills.ts";
 
 function writeSkill(root: string, name: string, body: string): string {
 	const directory = join(root, name);

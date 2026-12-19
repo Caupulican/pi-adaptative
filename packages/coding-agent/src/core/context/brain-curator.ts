@@ -1,3 +1,4 @@
+import { getL2aPolicyRuntimePort } from "../../kernel/l2a-policy-ports.ts";
 import { parseModelOutputJsonObject } from "../../kernel/model-output-json.ts";
 import {
 	CURATION_COMPACTION_DIGEST_SYSTEM_PROMPT,
@@ -5,7 +6,6 @@ import {
 	CURATION_RELEVANCE_SYSTEM_PROMPT,
 } from "../../kernel/provider-prompt-contracts.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { runBoundedCompletion } from "../autonomy/bounded-completion.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 
 export { CURATION_COMPACTION_DIGEST_SYSTEM_PROMPT, CURATION_DIGEST_SYSTEM_PROMPT, CURATION_RELEVANCE_SYSTEM_PROMPT };
@@ -79,7 +79,7 @@ export async function preDigestConversationText(args: {
 			failed++;
 			continue;
 		}
-		const bounded = await runBoundedCompletion({
+		const bounded = await getL2aPolicyRuntimePort().runBoundedCompletion({
 			maxWallClockMs: PRE_DIGEST_CHUNK_WALL_CLOCK_MS,
 			signal: args.signal,
 			execute: (signal) =>
@@ -285,7 +285,7 @@ export class BrainCurator {
 				if (args.signal?.aborted) break;
 				this._queue.delete(job.key);
 				const started = now();
-				const bounded = await runBoundedCompletion({
+				const bounded = await getL2aPolicyRuntimePort().runBoundedCompletion({
 					maxWallClockMs: job.kind === "stub_digest" ? DIGEST_MAX_WALL_CLOCK_MS : RELEVANCE_MAX_WALL_CLOCK_MS,
 					signal: args.signal,
 					execute: (signal) =>

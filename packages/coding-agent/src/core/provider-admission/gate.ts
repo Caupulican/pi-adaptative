@@ -1,6 +1,12 @@
 import { throwIfAbortedOrAuthorityRefused } from "@caupulican/pi-ai/stream";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { StreamFn } from "../../kernel/index.ts";
+import {
+	type ProviderAdmissionRefusal,
+	ProviderAdmissionRefusedError,
+	type ProviderRefusalReason,
+	ProviderRefusalWindows,
+} from "../../kernel/provider-admission-refusal.ts";
 import type { TimerPort, TimerSource } from "../util/timer-port.ts";
 import { type WaitEndReason, type WaitEndReport, type WakeSource, waitEndReport, waitFor } from "../util/wait.ts";
 import { describeProviderAccountKey, splitProviderAccountKey } from "./account-key.ts";
@@ -13,20 +19,9 @@ import {
 	ProviderLimitStore,
 	providerLimitFromFailure,
 } from "./limit-state.ts";
-import {
-	type ProviderAdmissionRefusal,
-	ProviderAdmissionRefusedError,
-	type ProviderRefusalReason,
-	ProviderRefusalWindows,
-} from "./refusal.ts";
 import { messageOutcome, type ProviderRequestOutcome, thrownOutcome } from "./request-outcome.ts";
 
-/**
- * Durable record of one admission wait: a request that found the provider limited machine-wide,
- * found the provider's in-flight limit reached, or found the emergency stop engaged, and either
- * waited or timed out and went anyway. Written to the owner session so a census can see where
- * shared-account contention landed.
- */
+/** Durable record of one admission wait: a request that found the provider limited machine-wide, found the provider's in-flight limit reached, or found the emergency stop engaged, and either waited or timed out and went anyway. Written to the owner session so a census can see where shared-account contention landed. */
 export const PROVIDER_ADMISSION_CUSTOM_TYPE = "provider_admission";
 
 export interface ProviderAdmissionPolicy {
@@ -44,12 +39,7 @@ export type ProviderAdmissionWaitReason = "capacity" | "provider_limit" | "emerg
 /** A model whose quota is exhausted for this host: its recorded reset, or `undefined` when none was recorded. */
 export interface ModelExhaustion {
 	readonly until: number | undefined;
-	/**
-	 * Set when the hold is the used-up usage windows of the model's subscription account, read from the account's usage
-	 * report and never recorded (`heldExhaustion`, subscription-allowance.ts). Past the lane's wait it is refused as that
-	 * account's usage-window limit, never as the model's quota, so a worker's ladder waits for the reset on the same model
-	 * instead of marking the model exhausted and moving off it.
-	 */
+	/** Set when the hold is the used-up usage windows of the model's subscription account, read from the account's usage report and never recorded (`heldExhaustion`, subscription-allowance.ts). Past the lane's wait it is refused as that account's usage-window limit, never as the model's quota, so a worker's ladder waits for the reset on the same model instead of marking the model exhausted and moving off it. */
 	readonly usageWindow?: true;
 }
 
@@ -79,11 +69,7 @@ export interface ProviderAdmissionWaitEvent {
 	expectedMs?: number;
 	waitedMs?: number;
 	limitedUntil?: number;
-	/**
-	 * `end` only: how the wait ended. `satisfied` names what let the request through (`ledger.slot`, a reset that passed,
-	 * `emergency_stop.lifted`); `timed_out` is the lane budget expiring (a capacity wait then goes anyway, an emergency
-	 * stop refuses); `aborted` is the request's own signal; `unavailable` is a refusal or failure met while waiting.
-	 */
+	/** `end` only: how the wait ended. `satisfied` names what let the request through (`ledger.slot`, a reset that passed, `emergency_stop.lifted`); `timed_out` is the lane budget expiring (a capacity wait then goes anyway, an emergency stop refuses); `aborted` is the request's own signal; `unavailable` is a refusal or failure met while waiting. */
 	end?: WaitEndReport;
 }
 
@@ -105,16 +91,9 @@ export interface ProviderAdmissionGateDeps {
 	getAccountKey?(provider: string, apiKey?: string): string;
 	getLane?(): ProviderRequestLane;
 	record?(record: ProviderAdmissionWaitRecord): void;
-	/**
-	 * The open refusal windows of this gate. A non-foreground refusal is logged and recorded once per window, however many
-	 * attempts it refuses; omitted, every refusal is recorded. {@link withProviderAdmission} supplies one.
-	 */
+	/** The open refusal windows of this gate. A non-foreground refusal is logged and recorded once per window, however many attempts it refuses; omitted, every refusal is recorded. {@link withProviderAdmission} supplies one. */
 	refusals?: ProviderRefusalWindows;
-	/**
-	 * Observes one dispatched request on `accountKey` until it settles (the fleet's adaptive account windows learn from
-	 * it): called when the request is dispatched, the returned settle is called once with how it ended. A throwing
-	 * observer never affects the request.
-	 */
+	/** Observes one dispatched request on `accountKey` until it settles (the fleet's adaptive account windows learn from it): called when the request is dispatched, the returned settle is called once with how it ended. A throwing observer never affects the request. */
 	observeRequest?(accountKey: string): ((outcome: ProviderRequestOutcome) => void) | undefined;
 }
 
@@ -142,27 +121,14 @@ function observeRequestSafely(
 	};
 }
 
-/**
- * The one safety recheck of an emergency-stop wait. A lift anywhere on the machine wakes the wait at once (in this process
- * through the stop's signal, in another through its directory watch); this alarm only bounds a lift a failed watch missed.
- */
+/** The one safety recheck of an emergency-stop wait. A lift anywhere on the machine wakes the wait at once (in this process through the stop's signal, in another through its directory watch); this alarm only bounds a lift a failed watch missed. */
 const EMERGENCY_STOP_SAFETY_RECHECK_MS = 60_000;
-/**
- * A capacity wait is woken at once by a hold released anywhere on the machine (`ledger.release`, which carries other
- * processes' releases through the ledger directory's watch). A holder that died without releasing produces no event:
- * its entry is pruned once its pid is gone or its heartbeat passed the staleness bound, so the wait's one recheck is
- * armed at that bound.
- */
+/** A capacity wait is woken at once by a hold released anywhere on the machine (`ledger.release`, which carries other processes' releases through the ledger directory's watch). A holder that died without releasing produces no event: its entry is pruned once its pid is gone or its heartbeat passed the staleness bound, so the wait's one recheck is armed at that bound. */
 const CAPACITY_SAFETY_RECHECK_MS = PROVIDER_ADMISSION_STALE_MS;
 /** The least a refusal with no stated reset asks its caller to wait, so a lane with a zero wait budget never retries in a spin. */
 const OPEN_REFUSAL_MIN_RETRY_MS = 2_000;
 
-/**
- * Why an owner steer never ends an admission pause: the pause is the admission of the provider request the run is
- * already sending, so the steer is read at the run's next provider boundary whatever happens here, and ending the pause
- * early only sends the request into the limit, the full in-flight cap, or the emergency stop it waits out (a refusal the
- * provider bills, or a hold the operator set).
- */
+/** Why an owner steer never ends an admission pause: the pause is the admission of the provider request the run is already sending, so the steer is read at the run's next provider boundary whatever happens here, and ending the pause early only sends the request into the limit, the full in-flight cap, or the emergency stop it waits out (a refusal the provider bills, or a hold the operator set). */
 const ADMISSION_STEER_EXEMPTION =
 	"the pause admits the request already being sent: a steer is read at the next provider boundary, and ending the pause early only sends into the limit it waits out";
 
@@ -190,12 +156,7 @@ export class EmergencyStopError extends ProviderAdmissionRefusedError {
 	}
 }
 
-/**
- * A model that is out of quota past this request's wait budget, refused before anything is sent. Worded as
- * quota, not rate limit: a rate-limit reading would record an account-wide limit that blocks every other model
- * on the account. The retry delay is spelled as the classifier reads it, so the owner's failover records the
- * model's reset rather than an open-ended exhaustion.
- */
+/** A model that is out of quota past this request's wait budget, refused before anything is sent. Worded as quota, not rate limit: a rate-limit reading would record an account-wide limit that blocks every other model on the account. The retry delay is spelled as the classifier reads it, so the owner's failover records the model's reset rather than an open-ended exhaustion. */
 export class ModelQuotaExhaustedError extends ProviderAdmissionRefusedError {
 	constructor(modelRef: string, until: number | undefined, nowMs: number, refusal: ProviderAdmissionRefusal) {
 		super(
@@ -215,13 +176,7 @@ interface AdmissionChange {
 	subscribe(onChange: () => void): () => void;
 }
 
-/**
- * One admission pause on the gate's port. It ends `satisfied` by `alarm.id` once `alarm.ms` passed (the reset it waits
- * for, or its one safety recheck), `satisfied` by `change.id` as soon as any process on the machine changes what it
- * waits for, `timed_out` when the lane budget left (`boundMs`) passed, or `aborted` by the request's
- * signal. The caller reads the state again after every end. The alarm holds the process open: a one-shot run is behind
- * the request. The owner steer never ends it (`ADMISSION_STEER_EXEMPTION`).
- */
+/** One admission pause on the gate's port. It ends `satisfied` by `alarm.id` once `alarm.ms` passed (the reset it waits for, or its one safety recheck), `satisfied` by `change.id` as soon as any process on the machine changes what it waits for, `timed_out` when the lane budget left (`boundMs`) passed, or `aborted` by the request's signal. The caller reads the state again after every end. The alarm holds the process open: a one-shot run is behind the request. The owner steer never ends it (`ADMISSION_STEER_EXEMPTION`). */
 async function pauseAdmission(
 	timers: TimerPort,
 	alarm: { readonly id: string; readonly ms: number },
@@ -275,33 +230,7 @@ function thrownWaitEnd(error: unknown, signal: AbortSignal | undefined): WaitEnd
 	return { kind: "unavailable", cause: error instanceof Error ? error.message : String(error) };
 }
 
-/**
- * Admit one provider request. In order:
- *
- *  0. Model quota (worker and background lanes): a model with a recorded quota reset is waited out within the lane budget
- *     (`maxWaitMs`), and otherwise refused with {@link ModelQuotaExhaustedError}. Runs ahead of the enabled switch.
- *  1. Emergency stop: worker and background lanes wait while it is engaged, then refuse after
- *     `maxWaitMs`; the foreground is never held by it. A lift anywhere ends the wait at once (this
- *     process's signal, or another's through the stop's directory watch).
- *  2. Recorded machine-wide limit: every lane waits for the recorded reset while it fits its
- *     budget (`foregroundLimitWaitMs` for the foreground, `maxWaitMs` otherwise) and otherwise
- *     refuses with {@link ProviderLimitedError}, whose message the reliability classifier reads as
- *     a rate limit with the remaining delay, so the retry ladder sleeps until the reset without
- *     sending a request that would be refused and billed. A limit this process records or clears
- *     meanwhile, here or in another process (the limits directory's watch), is read at once.
- *  3. In-flight limit: the foreground is registered and admitted at once; a worker or background
- *     request waits while the provider's machine-wide in-flight count is at its limit, woken by a
- *     release anywhere on the machine and rechecked once at the staleness bound of a dead holder, and is admitted
- *     regardless once `maxWaitMs` has passed (recorded as `timedOut`) so a wedged sibling can never
- *     starve it.
- *
- * A refusal carries `retryAt` ({@link ProviderAdmissionRefusal}): the recorded reset, or with none the lane's wait budget
- * from now. A non-foreground refusal is logged and recorded once per open refusal window (`deps.refusals`), however many
- * attempts it refuses.
- *
- * Every pause runs on the ledger's `provider-admission` port. Returns the release to call when the request's stream has
- * settled.
- */
+/** Admit one provider request. In order: 0. Model quota (worker and background lanes): a model with a recorded quota reset is waited out within the lane budget (`maxWaitMs`), and otherwise refused with {@link ModelQuotaExhaustedError}. Runs ahead of the enabled switch. 1. Emergency stop: worker and background lanes wait while it is engaged, then refuse after `maxWaitMs`; the foreground is never held by it. A lift anywhere ends the wait at once (this process's signal, or another's through the stop's directory watch). 2. Recorded machine-wide limit: every lane waits for the recorded reset while it fits its budget (`foregroundLimitWaitMs` for the foreground, `maxWaitMs` otherwise) and otherwise refuses with {@link ProviderLimitedError}, whose message the reliability classifier reads as a rate limit with the remaining delay, so the retry ladder sleeps until the reset without sending a request that would be refused and billed. A limit this process records or clears meanwhile, here or in another process (the limits directory's watch), is read at once. 3. In-flight limit: the foreground is registered and admitted at once; a worker or background request waits while the provider's machine-wide in-flight count is at its limit, woken by a release anywhere on the machine and rechecked once at the staleness bound of a dead holder, and is admitted regardless once `maxWaitMs` has passed (recorded as `timedOut`) so a wedged sibling can never starve it. A refusal carries `retryAt` ({@link ProviderAdmissionRefusal}): the recorded reset, or with none the lane's wait budget from now. A non-foreground refusal is logged and recorded once per open refusal window (`deps.refusals`), however many attempts it refuses. Every pause runs on the ledger's `provider-admission` port. Returns the release to call when the request's stream has settled. */
 export async function admitProviderRequest(
 	provider: string,
 	modelRef: string,
@@ -318,12 +247,7 @@ export async function admitProviderRequest(
 	const account = splitProviderAccountKey(key).account;
 	const inflightNow = (): number => deps.ledger.countInflight(key).total;
 	const base = { provider, ...(account ? { account } : {}), lane, limit } as const;
-	/**
-	 * Opens the refusal for `reason`: its `retryAt` is the recorded reset, or, with none stated, the lane's wait budget from
-	 * now. A non-foreground refusal inside an open window gets that window's own `retryAt` and is not `first`; only a
-	 * `first` refusal is written (log and durable record). The refusal is noted on the current lane scope, where the owner
-	 * of the work reads it after a completion loop has turned the thrown error into a message.
-	 */
+	/** Opens the refusal for `reason`: its `retryAt` is the recorded reset, or, with none stated, the lane's wait budget from now. A non-foreground refusal inside an open window gets that window's own `retryAt` and is not `first`; only a `first` refusal is written (log and durable record). The refusal is noted on the current lane scope, where the owner of the work reads it after a completion loop has turned the thrown error into a message. */
 	const openRefusal = (
 		reason: ProviderRefusalReason,
 		limitedUntil: number | undefined,
@@ -619,14 +543,7 @@ export async function admitProviderRequest(
 	}
 }
 
-/**
- * Wrap a stream function so every request it starts is admitted through the machine-wide ledger
- * and released when the physical provider request settles (or preparation ends without dispatch), and so
- * every settled result feeds the shared limit state (a 429 or overload records the reset, a
- * success clears it, Codex window snapshots are persisted). Installed outside the idle watchdog
- * and the perf profiler, so time spent waiting is neither a connect stall nor part of the model's
- * measured time to first token.
- */
+/** Wrap a stream function so every request it starts is admitted through the machine-wide ledger and released when the physical provider request settles (or preparation ends without dispatch), and so every settled result feeds the shared limit state (a 429 or overload records the reset, a success clears it, Codex window snapshots are persisted). Installed outside the idle watchdog and the perf profiler, so time spent waiting is neither a connect stall nor part of the model's measured time to first token. */
 export function withProviderAdmission(streamFn: StreamFn, gateDeps: ProviderAdmissionGateDeps): StreamFn {
 	const deps: ProviderAdmissionGateDeps = { ...gateDeps, refusals: gateDeps.refusals ?? new ProviderRefusalWindows() };
 	return async (model, context, options) => {

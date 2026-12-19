@@ -2,9 +2,9 @@
 import { randomUUID } from "node:crypto";
 import type { CompactionPreparation, CompactionResult } from "../../kernel/compaction/compaction.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { getL2aPolicyRuntimePort } from "../../kernel/l2a-policy-ports.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { UsageComponent } from "../../kernel/usage-components.ts";
-import { resolveCompactionEndFields } from "../compaction-support.ts";
 import type { EvidenceRetentionDecision } from "./evidence-retention-planner.ts";
 
 export type AutoCompactionReason = "overflow" | "provider_recovery" | "threshold";
@@ -166,16 +166,17 @@ export class CompactionOperation {
 		this.phase = { kind: "finalized", checkpoint: this.checkpoint };
 		if (!("journal" in prior)) return;
 		const fallback = prior.checkpoint?.applied.deterministic;
-		const { terminalOutcome, terminalError, invalidSuccess, extra } = resolveCompactionEndFields(
-			{
-				latestCompactionEntryId: prior.checkpoint?.latestCompactionEntryId,
-				committedOutcome: fallback ? "fallback" : "success",
-				committedCause: fallback?.cause,
-			},
-			outcome,
-			error,
-			boundedCompactionLifecycleError,
-		);
+		const { terminalOutcome, terminalError, invalidSuccess, extra } =
+			getL2aPolicyRuntimePort().resolveCompactionEndFields(
+				{
+					latestCompactionEntryId: prior.checkpoint?.latestCompactionEntryId,
+					committedOutcome: fallback ? "fallback" : "success",
+					committedCause: fallback?.cause,
+				},
+				outcome,
+				error,
+				boundedCompactionLifecycleError,
+			);
 		try {
 			this.assertBranch();
 			this.manager.appendCompactionEnd(prior.journal.compactionId, terminalOutcome, extra);

@@ -1,9 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import type { AssistantMessage, Usage } from "@caupulican/pi-ai";
 import { assistantResultText } from "../../kernel/assistant-answer.ts";
+import type { IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
 import type { RequestPreflightContext, RequestPreflightResult } from "../../kernel/loop-config.ts";
 import { addUsage, createEmptyUsage } from "../../kernel/usage.ts";
-import type { IsolatedCompletionResult } from "../agent-session-contracts.ts";
 import { usageDeltaFromProviderUsage } from "../orchestration/attempt-usage.ts";
 import type {
 	CapabilityGateway,

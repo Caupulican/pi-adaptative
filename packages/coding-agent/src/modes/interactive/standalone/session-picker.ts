@@ -1,7 +1,7 @@
 /** Standalone session selection for --resume. */
 
+import { listAllSessions, listSessions } from "../../../core/orchestration/session-manager-factory.ts";
 import { exitProcess } from "../../../core/process-end-recorder.ts";
-import { listAllSessions, listSessions } from "../../../core/session-manager-factory.ts";
 import { getAgentDir, getSessionsDir } from "../../../core/storage/runtime-config.ts";
 import { SessionSelectorComponent } from "../components/session-selector.ts";
 import { runStandaloneScreen, type StandaloneScreenSettings } from "./standalone-screen.ts";

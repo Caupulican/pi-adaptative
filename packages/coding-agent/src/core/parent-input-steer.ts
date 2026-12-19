@@ -1,51 +1,20 @@
 /** The steer mode of parent input delivery: a running turn reads a watch wake at its next model step instead of after it ends. */
 import type { CustomMessage } from "../kernel/index.ts";
-import type { SessionEntry } from "../kernel/session/session-entries.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import { isPlainRecord } from "../kernel/utils/value-guards.ts";
 import type { ForegroundRecoveryController } from "./foreground-recovery-controller.ts";
-import type { ParentInputDelivery, ParentInputDeliveryOptions, ParentInputReceipt } from "./parent-input-delivery.ts";
-import { getActiveSessionBranchEntries } from "./storage/session-snapshot.ts";
+import {
+	findSteeredDelivery,
+	type ParentInputDelivery,
+	type ParentInputDeliveryOptions,
+	type ParentInputReceipt,
+	STEERED_DELIVERY_KEY,
+	type SteeredDeliveryMark,
+	type SteeredMessage,
+	steeredDeliveryOf,
+} from "./orchestration/session-contracts.ts";
 
-/** The key of the delivery mark a steered input carries in its details: its identity for replay and for wake accounting. */
-const STEERED_DELIVERY_KEY = "steeredDelivery";
-
-export interface SteeredDeliveryMark {
-	readonly deliveryId: string;
-	readonly payloadDigest: string;
-}
-
-/** The mark of a steered input's saved entry, or undefined for any other entry. */
-export function steeredDeliveryOf(entry: SessionEntry): SteeredDeliveryMark | undefined {
-	if (entry.type !== "custom_message" || !isPlainRecord(entry.details)) return undefined;
-	const mark = entry.details[STEERED_DELIVERY_KEY];
-	return isPlainRecord(mark) && typeof mark.deliveryId === "string" && typeof mark.payloadDigest === "string"
-		? { deliveryId: mark.deliveryId, payloadDigest: mark.payloadDigest }
-		: undefined;
-}
-
-/** The saved entry of an input already steered into this session's branch under `deliveryId`, newest first. */
-export function findSteeredDelivery(
-	manager: SessionManager,
-	deliveryId: string,
-): { entryId: string; mark: SteeredDeliveryMark } | undefined {
-	const branch = getActiveSessionBranchEntries(manager);
-	for (let index = branch.length - 1; index >= 0; index--) {
-		const entry = branch[index];
-		const mark = steeredDeliveryOf(entry);
-		if (mark?.deliveryId === deliveryId) return { entryId: entry.id, mark };
-	}
-	return undefined;
-}
-
-/** One message queued into the running turn: it settles once the turn took it in and saved it. */
-export interface SteeredMessage {
-	readonly accepted: Promise<void>;
-	/** Takes the message back when no run consumed it yet; false when one did (its acceptance follows). */
-	withdraw(): boolean;
-	/** Gives up its acceptance: nothing will settle `accepted` once the turn that held it is over and it was never saved. */
-	abandon(): void;
-}
+export { findSteeredDelivery, type SteeredDeliveryMark, type SteeredMessage, steeredDeliveryOf };
 
 export type SteeredInputAdmission = (message: CustomMessage<unknown>, signal?: AbortSignal) => Promise<boolean>;
 

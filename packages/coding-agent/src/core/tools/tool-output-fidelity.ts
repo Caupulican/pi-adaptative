@@ -1,21 +1,10 @@
 /** Normalize producer clipping and reduction metadata before it crosses tool or persistence boundaries. */
 
-import type { OutputReductionDetails } from "../../kernel/tool-contracts/output-reduction-types.ts";
+import type { ReductionReceipt, ToolOutputFidelity } from "../../kernel/tool-contracts/output-fidelity-contracts.ts";
 import { getToolResultArtifactIds, MAX_TOOL_RESULT_ARTIFACT_IDS } from "../context/context-tool-result.ts";
 import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 
-type ReductionReceipt = Pick<
-	OutputReductionDetails,
-	"inputBytes" | "outputBytes" | "omittedLines" | "rawPath" | "omittedItems" | "clippedStrings"
->;
-
-export interface ToolOutputFidelity {
-	clipped?: true;
-	artifactId?: string;
-	artifactIds?: readonly string[];
-	outputReduction?: ReductionReceipt;
-	stderrReduction?: ReductionReceipt;
-}
+export type { ReductionReceipt, ToolOutputFidelity };
 
 function reductionReceipt(value: unknown, streamPath?: unknown): ReductionReceipt | undefined {
 	if (!isPlainRecord(value)) return undefined;

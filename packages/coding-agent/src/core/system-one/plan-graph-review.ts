@@ -33,8 +33,12 @@
  */
 
 import { type NoulReading, readNoul } from "../../kernel/decision/noul.ts";
+import {
+	type PlanJudgmentRef,
+	type PlanNodeSpecRef as PlanNodeSpec,
+	planPathExists,
+} from "../../kernel/plan-contracts.ts";
 import { SYSTEM_TIMER_PORT } from "../../kernel/timer-port.ts";
-import { type PlanJudgmentRef, type PlanNodeSpec, planPathExists } from "../plan/plan-graph.ts";
 import { programOverOwnerWords } from "../security/owner-paste-boundary.ts";
 import type { OperationEffectEngine, OperationEvaluation } from "./operation-classifier.ts";
 import { withinPlanRequestBound } from "./plan-request-bound.ts";

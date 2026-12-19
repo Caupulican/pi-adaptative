@@ -2,10 +2,16 @@ import { join } from "node:path";
 import { TOOL_SCHEMA_SEARCH_NAME } from "@caupulican/pi-ai";
 import { HARNESS_CAPABILITIES } from "../../kernel/capability-contract.ts";
 import { LOOKUP_TOOL_NAME } from "../../kernel/tool-contracts/lookup-tool-name.ts";
+import {
+	getToolCapabilityPolicy,
+	requiredEnvelopeCapabilities,
+	toolSurvivesReadOnly,
+} from "../../kernel/tool-contracts/tool-capability-policy.ts";
 import { privateMemoryPaths } from "../autonomy/lane-private-paths.ts";
 import { readScopeRefusal } from "../autonomy/session-read-scope.ts";
 import { CODEMODE_PROMPT_TOOL_NAMES } from "../codemode/receipt.ts";
-import { mapToolNamesForPlatform, STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
+import { mapToolNamesForPlatform, STABLE_SHELL_TOOL_NAME } from "../execution/default-tool-surface.ts";
+import { isWorkerProcessToolAllowed } from "../execution/worker-tool-ceiling.ts";
 import {
 	WORKER_MEMORY_BROKER_TOOL_NAME_SET,
 	WORKER_MEMORY_BROKER_TOOL_NAMES,
@@ -28,12 +34,10 @@ import { intersectRiskBudgets } from "../orchestration/risk-budget.ts";
 import { createWorkerExecutionContract } from "../orchestration/worker-execution-contract.ts";
 import type { ResolvedWorkerDelegationSettings } from "../settings/settings-schema.ts";
 import {
-	getToolCapabilityPolicy,
-	requiredEnvelopeCapabilities,
-	toolSurvivesReadOnly,
-} from "../tool-capability-policy.ts";
-import { isWorkerProcessToolAllowed } from "../worker-tool-ceiling.ts";
-import { intersectPathScopes, resolveWorkerWorkspacePath, workerMachinePathRoots } from "./worker-machine-scope.ts";
+	intersectPathScopes,
+	resolveWorkerWorkspacePath,
+	workerMachinePathRoots,
+} from "../util/worker-machine-scope.ts";
 import {
 	capabilitiesUnderCeiling,
 	describeCeilingHolds,

@@ -17,14 +17,14 @@ import type { AgentMessage, AgentTool } from "../../kernel/types.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { composeSubagentSystemPrompt } from "../autonomy/subagent-prompt.ts";
 import { codeModePrompt, isWorkerCodeModeChild } from "../codemode/wiring.ts";
-import { enforceModelCapabilitySystemPromptBudget, type ModelCapabilityProfile } from "../model-capability.ts";
+import { formatContextFilesForPromptViaPort } from "../execution/runtime-ports.ts";
 import {
 	type ModelAdaptationProfile,
 	type ModelAdaptationRule,
 	ModelAdaptationStore,
 } from "../models/adaptation-store.ts";
+import { enforceModelCapabilitySystemPromptBudget, type ModelCapabilityProfile } from "../models/model-capability.ts";
 import { formatModelBinding } from "../models/model-identity.ts";
-import { formatContextFilesForPrompt } from "../system-prompt.ts";
 
 export interface WorkerModelGuidance {
 	rules: ModelAdaptationRule[];
@@ -205,7 +205,7 @@ export function buildWorkerSystemPrompt(options: BuildWorkerSystemPromptOptions,
 
 function buildWorkerTaskContext(options: BuildWorkerSystemPromptOptions, subjectTaskId: string | undefined): string {
 	const contextPrompt = options.contextFiles?.length
-		? formatContextFilesForPrompt(options.contextFiles, {
+		? formatContextFilesForPromptViaPort(options.contextFiles, {
 				deferContents: false,
 				canRead: options.canReadContextFiles === true,
 			}).trim()

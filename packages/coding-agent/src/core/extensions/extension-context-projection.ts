@@ -7,8 +7,8 @@
  */
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { classifyTransientRecord } from "../../kernel/transient-records.ts";
+import { isHostReservedCustomType, isUnchangedCustomMessage } from "../../kernel/turn-origin.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
-import { isHostReservedCustomType, isUnchangedCustomMessage } from "../turn-origin.ts";
 import type { ExtensionRunner } from "./runner.ts";
 
 /** What the memory controller supplies to a bound projection: its memory generation and its provider-visibility filter. */

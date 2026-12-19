@@ -13,6 +13,11 @@
 import { existsSync, readdirSync, symlinkSync } from "node:fs";
 import { join, relative } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import {
+	type HarnessNoticeKind,
+	type HarnessNoticeObservation,
+	wordedNotice,
+} from "../../kernel/harness-notice-contracts.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { runOrQueueCustomEntry } from "../../kernel/session-mutation-queue.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
@@ -25,7 +30,6 @@ import { workerAgentMessageId } from "../delegation/worker-agent-control.ts";
 import type { WorkerDelegationRequest } from "../delegation/worker-delegation-request.ts";
 import { projectWorkerLaneRecord } from "../delegation/worker-lane-projection.ts";
 import { type CiAttemptTerminalEvent, ciSubjectKey, ciThreadKey } from "../events/host-event-contract.ts";
-import { type HarnessNoticeKind, type HarnessNoticeObservation, wordedNotice } from "../harness-notice.ts";
 import { recordedAttemptMeteredCostUsd } from "../orchestration/attempt-usage.ts";
 import type { AttemptRuntimeState } from "../orchestration/task-runtime.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";

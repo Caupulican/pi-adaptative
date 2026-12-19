@@ -2,14 +2,14 @@ import { existsSync, readFileSync, writeFileSync } from "fs";
 import { basename, join } from "path";
 import type { AgentState } from "../../kernel/index.ts";
 import type { SessionEntry, SessionManager } from "../../kernel/node.ts";
-import { getResolvedThemeColors, getThemeExportColors } from "../../presentation/theme/theme.ts";
+import { getResolvedThemeColors, getThemeExportColors } from "../../kernel/presentation-contracts.ts";
 import { normalizePath, resolvePath } from "../../utils/paths.ts";
 import { getContextStoreDir } from "../context/context-store-retention.ts";
 import { expandMessageForDisplay } from "../context/path-alias-display.ts";
 import { loadPathAliasTableReadOnly } from "../context/path-alias-session.ts";
 import { emptyPathAliasTable, expandText, type PathAliasTable } from "../context/path-alias-table.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
-import { openSession } from "../session-manager-factory.ts";
+import { openSession } from "../orchestration/session-manager-factory.ts";
 import { APP_NAME, getAgentDir, getExportTemplateDir } from "../storage/runtime-config.ts";
 
 /**

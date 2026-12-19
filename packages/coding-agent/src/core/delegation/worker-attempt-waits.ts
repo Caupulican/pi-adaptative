@@ -5,9 +5,9 @@
  * The coordinator supplies the worker runtime through its host port and settles the open waits when the session disposes.
  */
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
-import type { BackgroundLaneControllerDeps, RunningAttemptWaitOutcome } from "../background-lane-deps.ts";
+import { createSteerAwareWaitViaPort } from "../execution/runtime-ports.ts";
+import type { BackgroundLaneControllerDeps, RunningAttemptWaitOutcome } from "../orchestration/background-lane-deps.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
-import { createSteerAwareWait } from "../pending-input-queue-controller.ts";
 import { type SteerDecision, type WaitStatusEvent, type WakeSource, waitFor } from "../util/wait.ts";
 import type { SessionOrchestrationCore } from "./session-orchestration-core.ts";
 import type { WorkerAgentControlPort, WorkerAgentControlScope } from "./worker-agent-control.ts";
@@ -63,7 +63,7 @@ export class WorkerAttemptWaits {
 			return { signal, finalize: () => Promise.resolve(undefined) };
 		}
 		const report = (event: WaitStatusEvent) => this.deps.emit(event);
-		return createSteerAwareWait(this.deps.getSessionManager().getSessionId(), signal, report);
+		return createSteerAwareWaitViaPort(this.deps.getSessionManager().getSessionId(), signal, report);
 	}
 
 	async withWorkerWait<T extends { terminalAttemptIds?: readonly string[]; steered?: SteerDecision }>(

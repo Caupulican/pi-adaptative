@@ -11,7 +11,6 @@ import {
 } from "@caupulican/pi-ai";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { AgentSessionMessageDelivery } from "../src/core/agent-session-message-delivery.ts";
-import { BashExecutionController } from "../src/core/bash-execution-controller.ts";
 import { compactionPricingFor } from "../src/core/compaction/early-compaction-economics.ts";
 import {
 	DEFAULT_SELF_COMPACTION_SETTINGS,
@@ -67,6 +66,7 @@ import { RuntimeSupervisor } from "../src/core/runtime-supervisor.ts";
 import { SessionCacheController, type SessionCacheControllerDeps } from "../src/core/session-cache-controller.ts";
 import { stopSessionTurn } from "../src/core/session-turn-boundary.ts";
 import { SessionUnsettledLadderController } from "../src/core/session-unsettled-ladder-controller.ts";
+import { BashExecutionController } from "../src/core/tools/bash-execution-controller.ts";
 import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.ts";
 import { runAgentLoop } from "../src/kernel/agent-loop.ts";
 import { estimateCharacterTokens, estimateContextTokens } from "../src/kernel/compaction/compaction.ts";

@@ -2,10 +2,10 @@ import { findEnvKeys, getEnvApiKey } from "@caupulican/pi-ai/env-api-keys";
 import { getProviders } from "@caupulican/pi-ai/models";
 import { getOAuthProvider } from "@caupulican/pi-ai/oauth";
 import chalk from "chalk";
-import { AuthStorage } from "../core/auth-storage.ts";
-import { ModelRegistry } from "../core/model-registry.ts";
-import { resolveCliModel } from "../core/model-resolver.ts";
-import type { StoredOAuthStatus } from "../core/oauth-credential-status.ts";
+import { ModelRegistry } from "../core/models/model-registry.ts";
+import { resolveCliModel } from "../core/models/model-resolver.ts";
+import { AuthStorage } from "../core/storage/auth-storage.ts";
+import type { StoredOAuthStatus } from "../core/storage/oauth-credential-status.ts";
 
 export interface ProviderAuthReport extends Partial<Omit<StoredOAuthStatus, "status">> {
 	provider: string;

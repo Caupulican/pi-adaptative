@@ -15,7 +15,7 @@ import {
 } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { IndependentObserverSet } from "../../kernel/observer-dispatch.ts";
-import type { OAuthCredential } from "../auth-storage.ts";
+import type { OAuthCredential } from "../storage/auth-storage.ts";
 import {
 	type AccountUsageAdapter,
 	type AccountUsageFetchState,

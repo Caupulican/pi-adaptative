@@ -13,8 +13,8 @@
  */
 
 import { readNoul, settledFromBand } from "../../kernel/decision/noul.ts";
+import type { GoalClarification, GoalClarificationCategory } from "../../kernel/goal-policy-contracts.ts";
 import type { HumanInputQuestion } from "../../kernel/human-input-request.ts";
-import type { GoalClarification, GoalClarificationCategory } from "../goals/goal-state.ts";
 import { compileDecisionProgramForCheckpoint } from "../steering/programs.ts";
 
 /**

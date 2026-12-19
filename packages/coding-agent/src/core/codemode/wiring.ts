@@ -3,12 +3,12 @@
 import type { NestedCallAdmitter } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import type { AgentTool } from "../../kernel/types.ts";
 import { PEER_PLAN_GUIDANCE } from "../delegation/review-loop.ts";
-import type { AdvisorSettings, CodeModeSettings } from "../settings/settings-schema.ts";
 import {
 	type CodeModeExecuteToolOptions,
-	createCodeModeExecuteToolDefinition,
-	createCodeModeSearchToolDefinition,
-} from "../tools/codemode.ts";
+	createCodeModeExecuteToolDefinitionViaPort,
+	createCodeModeSearchToolDefinitionViaPort,
+} from "../execution/runtime-ports.ts";
+import type { AdvisorSettings, CodeModeSettings } from "../settings/settings-schema.ts";
 import {
 	buildCodeModePromptIndex,
 	CODEMODE_EXCLUDED_META_TOOLS,
@@ -38,8 +38,8 @@ export function codeModeOptions(
 export function codeModeDefinition(name: "search" | "execute", options?: CodeModeExecuteToolOptions) {
 	const input = options ?? { getTools: () => [], pureSurface: false };
 	return name === "search"
-		? createCodeModeSearchToolDefinition(input.getTools)
-		: createCodeModeExecuteToolDefinition(input);
+		? createCodeModeSearchToolDefinitionViaPort(input.getTools)
+		: createCodeModeExecuteToolDefinitionViaPort(input);
 }
 
 /** Worker scripts may compose granted leaf tools and attempt controls. Python is a direct-only worker tool. */

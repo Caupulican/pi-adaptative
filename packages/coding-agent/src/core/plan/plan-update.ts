@@ -13,8 +13,8 @@ import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { Outcome } from "../../kernel/worker-outcome-contract.ts";
 import { describeOutcomeForHandoff } from "../delegation/worker-outcome-words.ts";
 import { conversationTurnOrigin } from "../orchestration/attempt-agent-identity.ts";
+import type { ParentInputDelivery } from "../orchestration/session-contracts.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
-import type { ParentInputDelivery } from "../parent-input-delivery.ts";
 import { buildPlanProofSheet } from "../proof/plan-proof-sheet.ts";
 import {
 	PLAN_UPDATE_CUSTOM_TYPE,

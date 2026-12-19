@@ -1,16 +1,4 @@
-/**
- * Session system-prompt construction.
- *
- * Extracted verbatim from agent-session.ts (god-file decomposition). Owns the assembly of the
- * session's base system prompt from live session state — the active profile's situational soul, the
- * self-modification and autonomy guardrail blocks, the memory block, the loader's custom/append
- * prompts, and the per-tool snippet/guideline surface — into the {@link BuildSystemPromptOptions}
- * that the pure {@link buildSystemPrompt} renderer (core/system-prompt.ts, a different job: the
- * stateless string builder) consumes. Holds the last-built `_baseSystemPromptOptions` so a
- * before_agent_start extension hook can read it. Takes narrow accessor deps (each read fresh, since
- * several collaborators — tool registries, memory manager, extension runner — are reassigned across
- * the session lifecycle) rather than the whole AgentSession.
- */
+/** Session system-prompt construction. Extracted verbatim from agent-session.ts (god-file decomposition). Owns the assembly of the session's base system prompt from live session state — the active profile's situational soul, the self-modification and autonomy guardrail blocks, the memory block, the loader's custom/append prompts, and the per-tool snippet/guideline surface — into the {@link BuildSystemPromptOptions} that the pure {@link buildSystemPrompt} renderer (core/system-prompt.ts, a different job: the stateless string builder) consumes. Holds the last-built `_baseSystemPromptOptions` so a before_agent_start extension hook can read it. Takes narrow accessor deps (each read fresh, since several collaborators — tool registries, memory manager, extension runner — are reassigned across the session lifecycle) rather than the whole AgentSession. */
 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -30,14 +18,14 @@ import { instructionFilePlaces } from "./delegation/worker-parent-ceiling.ts";
 import type { BuildSystemPromptOptions, Extension } from "./extensions/types.ts";
 import type { MemoryManager } from "./memory/memory-manager.ts";
 import { icmGuidance } from "./memory/providers/icm.ts";
+import type { ModelAdaptationRule } from "./models/adaptation-store.ts";
 import {
 	enforceModelCapabilitySystemPromptBudget,
 	MODEL_CAPABILITY_TOOL_GUIDELINES_MAX_CHARS,
 	type ModelCapabilityProfile,
-} from "./model-capability.ts";
-import type { ModelAdaptationRule } from "./models/adaptation-store.ts";
+} from "./models/model-capability.ts";
+import type { SessionCapabilities } from "./orchestration/session-standing.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
-import type { SessionCapabilities } from "./session-standing.ts";
 import type {
 	AdvisorSettings,
 	CodeModeSettings,
@@ -50,10 +38,7 @@ import { formatToolSelectionHints, type ToolSelectionHint } from "./tool-selecti
 import type { AgentIdentity } from "./util/agent-identity.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "./util/timer-port.ts";
 
-/**
- * The line a run that carries a third party's words reads where the owner's memory block stands in the prompt (see
- * `SystemPromptBuilder.withholdMemory`).
- */
+/** The line a run that carries a third party's words reads where the owner's memory block stands in the prompt (see `SystemPromptBuilder.withholdMemory`). */
 export const THIRD_PARTY_MEMORY_WITHHELD = "MEMORY: withheld from this run, which carries a third party's words.";
 
 /** The memory blocks and projected prompts a builder keeps: one block per budget, a few prompts per tool surface. */
@@ -104,10 +89,7 @@ export interface SystemPromptBuilderDeps {
 		SessionCapabilities,
 		"ownsWorkLifecycle" | "directsWorkers" | "readsOwnerMemory" | "lendsOwnerReach"
 	>;
-	/**
-	 * The owner's replacement for the whole generated prompt, scoped to this session. Read fresh on
-	 * every build so each rebuild path (tool surface change, routed turn, refresh) honors it.
-	 */
+	/** The owner's replacement for the whole generated prompt, scoped to this session. Read fresh on every build so each rebuild path (tool surface change, routed turn, refresh) honors it. */
 	getSystemPromptOverride?(): string | undefined;
 	/** The agent's identity (soul.md). Read once per builder so the cached prompt prefix stays stable. */
 	getAgentIdentity?(): AgentIdentity;
@@ -131,11 +113,7 @@ export function collectSelfModificationSourceCandidates(settings: {
 	return candidates;
 }
 
-/**
- * Constrained profiles admit tool guidance in priority rounds: every tool's first rule is
- * considered before any tool's second. Tool definitions already list mandatory guidance first;
- * this prevents an early verbose tool from starving a later security or authorization rule.
- */
+/** Constrained profiles admit tool guidance in priority rounds: every tool's first rule is considered before any tool's second. Tool definitions already list mandatory guidance first; this prevents an early verbose tool from starving a later security or authorization rule. */
 function collectPromptGuidelines(
 	groups: readonly (readonly string[])[],
 	maxRenderedChars: number | undefined,
@@ -213,10 +191,7 @@ export class SystemPromptBuilder {
 		return normalizeProviderPromptGuidelines(guidelines);
 	}
 
-	/**
-	 * R6: the active profile's situational soul, wrapped so the model reads it as its identity for this
-	 * situation. Empty when no active profile defines a soul.
-	 */
+	/** R6: the active profile's situational soul, wrapped so the model reads it as its identity for this situation. Empty when no active profile defines a soul. */
 	private _buildSituationSoulPrompt(): string | undefined {
 		// An agent of its own carries its soul and its memory here, where every capability class renders them, and takes no
 		// situational soul.
@@ -306,13 +281,7 @@ export class SystemPromptBuilder {
 		return block;
 	}
 
-	/**
-	 * `prompt` without the owner's memory: each memory block this builder rendered, where the prompt carries it after its
-	 * separator, becomes {@link THIRD_PARTY_MEMORY_WITHHELD} (or nothing when that line would be longer than the block),
-	 * so the variant is never longer than the owner's prompt and fits its budget. The same prompt always projects to the
-	 * same text, so owner and third-party runs that alternate each reuse their own cached prefix. A prompt that carries
-	 * no block (an ICM prompt, whose block holds no owner records, or a prompt with no memory) is returned as is.
-	 */
+	/** `prompt` without the owner's memory: each memory block this builder rendered, where the prompt carries it after its separator, becomes {@link THIRD_PARTY_MEMORY_WITHHELD} (or nothing when that line would be longer than the block), so the variant is never longer than the owner's prompt and fits its budget. The same prompt always projects to the same text, so owner and third-party runs that alternate each reuse their own cached prefix. A prompt that carries no block (an ICM prompt, whose block holds no owner records, or a prompt with no memory) is returned as is. */
 	withholdMemory(prompt: string): string {
 		const known = this._withheld.get(prompt);
 		if (known !== undefined) {
@@ -492,21 +461,12 @@ export class SystemPromptBuilder {
 		return this.deps.getSystemPromptOverride?.() ?? buildSystemPrompt(this._baseSystemPromptOptions);
 	}
 
-	/**
-	 * The generated prompt for a tool surface, ignoring any owner override and leaving the session's base
-	 * prompt state untouched. This is what an owner edits from when starting a session override over.
-	 */
+	/** The generated prompt for a tool surface, ignoring any owner override and leaving the session's base prompt state untouched. This is what an owner edits from when starting a session override over. */
 	renderGeneratedSystemPrompt(toolNames: string[]): string {
 		return buildSystemPrompt(this._buildSystemPromptOptionsForToolNames(toolNames));
 	}
 
-	/**
-	 * Build a system prompt for a specific tool surface WITHOUT touching the session's base prompt
-	 * state. Used for a router-swapped turn (G4): the routed model runs against a filtered tool set,
-	 * so it must also receive a system prompt whose tool guidelines/snippets match that filtered
-	 * surface — but the change is per-turn, so it must not mutate `_baseSystemPromptOptions` (which
-	 * later turns and extension events read).
-	 */
+	/** Build a system prompt for a specific tool surface WITHOUT touching the session's base prompt state. Used for a router-swapped turn (G4): the routed model runs against a filtered tool set, so it must also receive a system prompt whose tool guidelines/snippets match that filtered surface — but the change is per-turn, so it must not mutate `_baseSystemPromptOptions` (which later turns and extension events read). */
 	buildSystemPromptForToolNames(toolNames: string[]): string {
 		return this.deps.getSystemPromptOverride?.() ?? this.renderGeneratedSystemPrompt(toolNames);
 	}

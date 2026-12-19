@@ -9,8 +9,8 @@
  * diff does, because the record does not hold the diff.
  */
 
+import { interfaceText } from "../../kernel/interface-text-port.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { interfaceText } from "../language/interface-text.ts";
 import type { ProofSheetRecord } from "./proof-sheet.ts";
 
 export const CHANGE_QUIZ_MIN_QUESTIONS = 3;

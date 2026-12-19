@@ -1,5 +1,5 @@
 import { harnessLog } from "../../kernel/harness-log.ts";
-import type { ToolProbeResult } from "../tool-protocol-controller.ts";
+import type { ToolProbeResult } from "../orchestration/session-contracts.ts";
 import type { NativeToolProbeGrade } from "./adaptation-store.ts";
 
 /** The owner's words for a native probe grade. */

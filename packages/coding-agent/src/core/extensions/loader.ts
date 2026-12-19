@@ -10,11 +10,11 @@ import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti/static";
 import { createEventBus, type EventBus } from "../../kernel/event-bus.ts";
 import { runSettlesWithin } from "../../kernel/timer-port.ts";
+import { extensionToolNameError } from "../../kernel/turn-origin.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import { scheduleTransformCacheRetention } from "../storage/agent-disk-retention.ts";
 import { cacheFile } from "../storage/agent-paths.ts";
 import { CONFIG_DIR_NAME, getAgentDir, isBunBinary } from "../storage/runtime-config.ts";
-import { extensionToolNameError } from "../turn-origin.ts";
 import { resolveExtensionIndexEntry } from "./entry-resolution.ts";
 import {
 	createExtension,

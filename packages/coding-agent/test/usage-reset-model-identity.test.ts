@@ -2,8 +2,12 @@ import { type Api, type AssistantMessage, createEmptyUsage, type Model } from "@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createGoalState, type GoalState } from "../src/core/goals/goal-state.ts";
 import { interfaceText } from "../src/core/language/interface-text.ts";
-import type { RequestAuth } from "../src/core/request-auth.ts";
-import { restoredUsageStop, UsageResetResume, type UsageResetResumeDeps } from "../src/core/usage-reset-resume.ts";
+import type { RequestAuth } from "../src/core/models/request-auth.ts";
+import {
+	restoredUsageStop,
+	UsageResetResume,
+	type UsageResetResumeDeps,
+} from "../src/core/provider-admission/usage-reset-resume.ts";
 import type { ClassifiedError } from "../src/kernel/reliability/index.ts";
 
 const now = Date.parse("2026-11-21T07:45:00Z");

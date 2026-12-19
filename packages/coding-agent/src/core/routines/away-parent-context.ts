@@ -29,11 +29,7 @@ import {
 	sessionBundleLeaseToken,
 } from "../../kernel/session/session-bundle-lifecycle.ts";
 import { type ReadonlySessionManager, SessionManager } from "../../kernel/session/session-manager.ts";
-import type { AgentSession } from "../agent-session.ts";
-import { edgeRecordsOnBranch, sessionEdgeGrants, standingEdgeGrants } from "../agent-session-edge.ts";
-import { AuthStorage } from "../auth-storage.ts";
-import { loadAwayResources } from "../away-resources.ts";
-import { expiryFromRetryAfter, sharedExhaustions } from "../billing-failover-controller.ts";
+import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/session-contracts.ts";
 import { AwayParentWriteRefusal, createAwayParentWrites } from "../delegation/away-parent-writes.ts";
 import { AWAY_DAY_BOUND_REFUSALS } from "../delegation/budget-reason-codes.ts";
 import type { ParentExecutionSettingsSource } from "../delegation/parent-execution-context.ts";
@@ -44,12 +40,11 @@ import { createWorkerEdgePolicy } from "../delegation/worker-edge-policy.ts";
 import type { WorkerLifecycle } from "../delegation/worker-lifecycle.ts";
 import { readGoalMailSpentUsd } from "../delegation/worker-mail-ledger.ts";
 import { WorkerNotificationCoordinator } from "../delegation/worker-notification-coordinator.ts";
+import { createAgentSessionViaPort, loadAwayResourcesViaPort } from "../execution/runtime-ports.ts";
 import { subscriptionAllowancePort } from "../fleet/capacity/allowance-room.ts";
 import type { MachineFacts } from "../fleet/capacity/machine-room.ts";
 import { awayFleetQueueKey, settleEarlierAwayFleetQueue } from "../fleet/fleet-queue-store.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import { ModelRegistry } from "../model-registry.ts";
-import { resolveModelScopeWithDiagnostics } from "../model-resolver.ts";
 import {
 	isModelInRouterPool,
 	type RouterPoolState,
@@ -57,7 +52,12 @@ import {
 } from "../model-router/candidate-pool.ts";
 import { branchPoolPolicyReader, ModelPoolPolicyView } from "../model-router/owner-model-policy.ts";
 import { isLocalOrManagedRouterModel } from "../model-router/tool-escalation.ts";
+import { expiryFromRetryAfter, sharedExhaustions } from "../models/billing-failover-controller.ts";
+import { ModelRegistry } from "../models/model-registry.ts";
+import { resolveModelScopeWithDiagnostics } from "../models/model-resolver.ts";
+import { edgeRecordsOnBranch, sessionEdgeGrants, standingEdgeGrants } from "../orchestration/agent-session-edge.ts";
 import { selectedTaskAttempt } from "../orchestration/attempt-ordering.ts";
+import { followedOrchestrationHome, sessionHomeNow, sessionHomes } from "../orchestration/orchestration-homes.ts";
 import { isMeteredSpend } from "../orchestration/risk-budget.ts";
 import {
 	ACTIVE_WORKER_ATTEMPT_STATUSES,
@@ -66,11 +66,10 @@ import {
 	type TaskRuntimeProjection,
 } from "../orchestration/task-runtime-state.ts";
 import { verificationSubjectAttempt } from "../orchestration/verification-identity.ts";
-import { followedOrchestrationHome, sessionHomeNow, sessionHomes } from "../orchestration-homes.ts";
 import { openSubscriptionAllowance } from "../provider-admission/subscription-allowance.ts";
-import { createAgentSession } from "../sdk.ts";
-import type { SettingsManager } from "../settings-manager.ts";
+import type { SettingsManager } from "../settings/settings-manager.ts";
 import { configFile } from "../storage/agent-paths.ts";
+import { AuthStorage } from "../storage/auth-storage.ts";
 import { createSessionOperationGate } from "../system-one/operation-gate-wiring.ts";
 import type { TimerSource } from "../util/timer-port.ts";
 import type { AwayMeteredRunHold, AwayMeteredRunRefusal } from "./away-metered-runs.ts";
@@ -219,13 +218,23 @@ export async function openAwayParentContext(input: AwayParentContextInput): Prom
 		homeNow: () => sessionHomeNow(roots, sessionFile, parentSessionId),
 	});
 	const holdToken = sessionBundleLeaseToken(hold);
-	let ephemeral: AgentSession | undefined;
+	let ephemeral:
+		| {
+				readonly model: Model<Api> | undefined;
+				runIsolatedCompletion(options: IsolatedCompletionOptions): Promise<IsolatedCompletionResult>;
+				disposeAndWait(): Promise<void>;
+		  }
+		| undefined;
 	let closed = false;
 	try {
 		const authStorage = input.authStorage ?? AuthStorage.create(configFile(agentDir, "auth.json"));
 		const modelRegistry =
 			input.modelRegistry ?? ModelRegistry.create(authStorage, configFile(agentDir, "models.json"));
-		const { settingsManager: settings, resourceLoader } = await loadAwayResources(cwd, agentDir, "parent");
+		const { settingsManager: settings, resourceLoader } = await loadAwayResourcesViaPort<SettingsManager>(
+			cwd,
+			agentDir,
+			"parent",
+		);
 
 		// The parent's own model, restored as the SDK restores a session's model.
 		const savedModel = current.reader.buildSessionContext().model;
@@ -234,12 +243,21 @@ export async function openAwayParentContext(input: AwayParentContextInput): Prom
 
 		// The model-call vehicle: its own settings and minimal loader, so building it changes nothing this context reads.
 		ephemeral = (
-			await createAgentSession({
+			await createAgentSessionViaPort<
+				Record<string, unknown>,
+				{
+					session: {
+						readonly model: Model<Api> | undefined;
+						runIsolatedCompletion(options: IsolatedCompletionOptions): Promise<IsolatedCompletionResult>;
+						disposeAndWait(): Promise<void>;
+					};
+				}
+			>({
 				cwd,
 				agentDir,
 				authStorage,
 				modelRegistry,
-				...(await loadAwayResources(cwd, agentDir, "vehicle")),
+				...(await loadAwayResourcesViaPort<SettingsManager>(cwd, agentDir, "vehicle")),
 				sessionManager: SessionManager.inMemory(roots, cwd),
 				standing: { kind: "vehicle" },
 				disableSystemOne: true,
@@ -247,7 +265,7 @@ export async function openAwayParentContext(input: AwayParentContextInput): Prom
 				...(parentModel ? { model: parentModel } : {}),
 				timers: input.timers,
 				machineFacts: input.machineFacts,
-				onClosingWarnings: (warnings) => {
+				onClosingWarnings: (warnings: string[]) => {
 					for (const warning of warnings) input.report(warning);
 				},
 			})

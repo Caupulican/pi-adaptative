@@ -7,7 +7,6 @@
  */
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
 import { withBotMemoryBlock } from "../bots/bot-chat-text.ts";
 import {
 	type BotCreationRequest,
@@ -23,6 +22,7 @@ import { leaderOwnedBotRuntimeId } from "../bots/bot-runtime-id.ts";
 import type { BotSessionHost } from "../bots/bot-session-host.ts";
 import { botWorkerStart } from "../bots/bot-worker-start.ts";
 import { englishText, type InterfaceText, interfaceText } from "../language/interface-text.ts";
+import type { BackgroundLaneControllerDeps } from "../orchestration/background-lane-deps.ts";
 import { isGeneratedWorkerLaneId } from "../orchestration/worker-lane-id.ts";
 import type { BotMessageDirectory, BotOwnedStartOutcome, GroupPeerSend } from "./bot-message-contract.ts";
 import { createBotMessageDirectory, createSessionScopedBotMessageDirectory } from "./bot-message-directory.ts";

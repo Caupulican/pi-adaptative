@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { getToolCapabilityPolicy } from "../tool-capability-policy.ts";
+import { getToolCapabilityPolicy } from "../../kernel/tool-contracts/tool-capability-policy.ts";
 import {
 	type ApprovalRequestContract,
 	type CapabilityDecision,

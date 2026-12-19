@@ -3,18 +3,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Api, type Model, providerResponseAccountFor } from "@caupulican/pi-ai";
 import { describe, expect, it, vi } from "vitest";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import {
 	daybreakPreference,
 	daybreakProgramForRequest,
 	resolveDaybreak,
 	sessionDaybreak,
 } from "../src/core/daybreak.ts";
-import { ModelRegistry } from "../src/core/model-registry.ts";
 import { AccountModelCatalog, describeAccessProblem } from "../src/core/model-router/account-models.ts";
+import { ModelRegistry } from "../src/core/models/model-registry.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 

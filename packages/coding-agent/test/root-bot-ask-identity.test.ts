@@ -2,10 +2,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import type { BackgroundLaneControllerDeps } from "../src/core/background-lane-deps.ts";
 import { enqueueBotInbox, readBotInbox } from "../src/core/bots/bot-inbox.ts";
 import { rootAskMail } from "../src/core/bots/bot-mail.ts";
 import { RootBots, type RootBotsPorts } from "../src/core/bots/root-bots.ts";
+import type { BackgroundLaneControllerDeps } from "../src/core/orchestration/background-lane-deps.ts";
 
 it("preserves each public ask's identity across a reconstructed root host", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-root-ask-"));

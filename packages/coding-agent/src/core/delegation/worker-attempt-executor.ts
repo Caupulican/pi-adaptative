@@ -4,6 +4,7 @@ import type { WorkerCommandReceipt, WorkerRequest } from "../../kernel/autonomy-
 import { compact, estimateContextTokens } from "../../kernel/compaction/compaction.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentContextPlan, AgentContextPlanRequest, AgentContextWire } from "../../kernel/index.ts";
+import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
 import type { RequestPreflightContext } from "../../kernel/loop-config.ts";
 import type { OrchestrationHome } from "../../kernel/session/session-bundle-paths.ts";
 import type { SessionRequestSnapshotInput } from "../../kernel/session/session-manager.ts";
@@ -13,13 +14,12 @@ import { retainedToolInvocation } from "../../kernel/tool-invocation-receipt.ts"
 import type { AgentMessage, ThinkingLevel } from "../../kernel/types.ts";
 import { addUsage, createEmptyUsage } from "../../kernel/usage.ts";
 import { workerControlOf } from "../../kernel/worker-control-stamp.ts";
-import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session-contracts.ts";
-import type { LaneToolSurface } from "../autonomy/lane-tool-surface.ts";
-import { type LastSentRequest, sessionLaneSummarizerRequest } from "../compaction-support.ts";
 import { frozenPrefixLength } from "../context/prefix-stability.ts";
+import type { LaneToolSurface } from "../execution/lane-tool-surface.ts";
 import type { WorkerMemoryBroker } from "../memory/worker-memory-tools.ts";
-import { type ModelCapabilityProfile, resolveWorkerOutputTokenCeiling } from "../model-capability.ts";
+import { type LastSentRequest, sessionLaneSummarizerRequest } from "../models/compaction-support.ts";
 import type { InitiativeDecision, InitiativeOpportunity } from "../models/initiative.ts";
+import { type ModelCapabilityProfile, resolveWorkerOutputTokenCeiling } from "../models/model-capability.ts";
 import { attemptUsageFromGatewayUsage, EMPTY_ATTEMPT_USAGE } from "../orchestration/attempt-usage.ts";
 import type { ProviderBudgetReservation } from "../orchestration/capability-gateway.ts";
 import type { ArtifactContract, AttemptUsageSnapshot, ExecutionGrant } from "../orchestration/contracts.ts";

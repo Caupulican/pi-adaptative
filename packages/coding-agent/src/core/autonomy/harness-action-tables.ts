@@ -3,7 +3,7 @@
  * work to another agent, the ones that only read, and the ones that only set up the run's own bounded wait. A run carrying
  * a third party's words, or opened from an owner channel, takes an action of these tools by what the tables say of it.
  */
-import { WATCH_TOOL_NAME } from "../routines/routine-tool-names.ts";
+import { WATCH_TOOL_NAME } from "../../kernel/tool-contracts/tool-names.ts";
 
 /** Tool actions that hand the run's work to another agent: its authority would leave with it. */
 export const DELEGATION_ACTIONS: Readonly<Record<string, ReadonlySet<string | undefined>>> = {

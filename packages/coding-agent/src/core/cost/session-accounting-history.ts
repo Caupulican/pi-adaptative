@@ -4,7 +4,7 @@ import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { FileSnapshotChangedError } from "../../kernel/storage/bounded-file.ts";
 import { legacyBotSystemOneEvidenceDir } from "../bots/bot-home.ts";
-import { sessionStorageRootsOfDir } from "../orchestration-homes.ts";
+import { sessionStorageRootsOfDir } from "../orchestration/orchestration-homes.ts";
 import { orchestrationEventStoreDir, typeSafeEvidenceDir } from "../storage/agent-paths.ts";
 import {
 	formatUtcDay,

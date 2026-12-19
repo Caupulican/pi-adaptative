@@ -1,33 +1,22 @@
-/**
- * The plan executor: applies `plan` tool calls and runs every open plan of the session to its end.
- *
- * Event-driven, never polling: it reconciles (`plan-reconcile.ts`) after each orchestration store commit (worker
- * outcomes, lane terminals, its own plan events), each fleet room change, each goal synchronization and each tool
- * call. One drain runs at a time. Asynchronous releases, judgments and deliveries ask for a drain on completion.
- * A capacity refusal parks until room changes. A permanent local admission refusal holds the step for replanning.
- *
- * Restart recovery is the same reconcile: every fact it reads is durable (plan events, task outcomes, the parent-input
- * receipts of plan-updates), a release replays through the fleet's idempotency key, and a plan-update's delivery id is
- * the plan, the step and the event's sequence.
- */
+/** The plan executor: applies `plan` tool calls and runs every open plan of the session to its end. Event-driven, never polling: it reconciles (`plan-reconcile.ts`) after each orchestration store commit (worker outcomes, lane terminals, its own plan events), each fleet room change, each goal synchronization and each tool call. One drain runs at a time. Asynchronous releases, judgments and deliveries ask for a drain on completion. A capacity refusal parks until room changes. A permanent local admission refusal holds the step for replanning. Restart recovery is the same reconcile: every fact it reads is durable (plan events, task outcomes, the parent-input receipts of plan-updates), a release replays through the fleet's idempotency key, and a plan-update's delivery id is the plan, the step and the event's sequence. */
 
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { WorkerClaim } from "../../kernel/autonomy-contracts.ts";
 import { renderCommsStateLine } from "../../kernel/comms-records.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import type { HarnessNoticeObservation } from "../../kernel/harness-notice-contracts.ts";
 import { observeMachine, registerMachine } from "../../kernel/machine-spec.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../../kernel/timer-port.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import type { Outcome } from "../../kernel/worker-outcome-contract.ts";
 import type { WorkerLaneIsolationDeps } from "../delegation/worker-lane-isolation.ts";
 import type { GoalState } from "../goals/goal-state.ts";
-import type { HarnessNoticeObservation } from "../harness-notice.ts";
 import { withSessionBundleAdmission } from "../orchestration/session-bundle-lifecycle.ts";
+import type { ParentInputDelivery, ParentInputDeliveryOptions } from "../orchestration/session-contracts.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { goalObjectiveId } from "../orchestration/work-state-projection.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
-import type { ParentInputDelivery, ParentInputDeliveryOptions } from "../parent-input-delivery.ts";
 import type { ProofStakesLevel } from "../proof/stakes-levels.ts";
 import { workerResultStakes } from "../proof/worker-proof-sheet.ts";
 import { type OrchestrationHome, orchestrationSessionDir } from "../storage/agent-paths.ts";
@@ -102,10 +91,7 @@ export interface PlanExecutorDeps extends PlanReleasePorts {
 	/** The root's session branch, root to leaf (the J4 excerpt and the request a plan answers). */
 	readonly rootEntries: () => readonly unknown[];
 	readonly captureOrigin: () => WorkerReceiptOrigin;
-	/**
-	 * The host's claim of one worker attempt (its receipts, changed files and findings), as the session holds it when the
-	 * step settles. Undefined when the attempt left no claim; the step's stakes then read from its outcome alone.
-	 */
+	/** The host's claim of one worker attempt (its receipts, changed files and findings), as the session holds it when the step settles. Undefined when the attempt left no claim; the step's stakes then read from its outcome alone. */
 	readonly workerClaim: (taskId: string, attemptId: string) => WorkerClaim | undefined;
 	readonly deliverParentInput: (
 		delivery: ParentInputDelivery,
@@ -224,10 +210,7 @@ export class PlanExecutor implements PlanExecutorPort {
 		this.requestDrain();
 	}
 
-	/**
-	 * Closes every open plan `covers` names as cancelled for `reason` (the owner's stop, `stopSessionWorkers`): its running
-	 * steps, prepared dispatches and placed jobs stop for `reasonCode`, as a planner's cancel stops them for `plan_closed`.
-	 */
+	/** Closes every open plan `covers` names as cancelled for `reason` (the owner's stop, `stopSessionWorkers`): its running steps, prepared dispatches and placed jobs stop for `reasonCode`, as a planner's cancel stops them for `plan_closed`. */
 	cancelOpenPlans(reason: string, reasonCode: string, covers: (planId: string) => boolean): void {
 		for (const [planId, plan] of Object.entries(this.deps.runtime().getSnapshot().plans))
 			if (!plan.closed && covers(planId)) this.closePlan(planId, "cancelled", reason, reasonCode);
@@ -334,10 +317,7 @@ export class PlanExecutor implements PlanExecutorPort {
 		return (this.deps.timers?.() ?? SYSTEM_TIMER_PORT).now();
 	}
 
-	/**
-	 * Closes a plan. Its running steps stop through their own cancels (the reconcile); a prepared step that was never
-	 * admitted is released here, by the plan's scope, since nothing else would release it.
-	 */
+	/** Closes a plan. Its running steps stop through their own cancels (the reconcile); a prepared step that was never admitted is released here, by the plan's scope, since nothing else would release it. */
 	private closePlan(planId: string, status: PlanCloseStatus, reason: string, laneReasonCode: string): void {
 		this.deps.runtime().closePlan({ planId, status, reason });
 		this.resultGates.forgetPlan(planId);
@@ -346,10 +326,7 @@ export class PlanExecutor implements PlanExecutorPort {
 		this.deps.fleet().cancel({ kind: "plan", planId }, laneReasonCode);
 	}
 
-	/**
-	 * Holds a step for re-planning in plain words, only on the spec version the caller read and while the step still waits: a
-	 * step revised, released or held since is left as it is.
-	 */
+	/** Holds a step for re-planning in plain words, only on the spec version the caller read and while the step still waits: a step revised, released or held since is left as it is. */
 	private holdStep(planId: string, nodeId: string, since: number, detail: string): void {
 		const plan = this.deps.runtime().getSnapshot().plans[planId];
 		const runtime = plan?.nodes[nodeId];
@@ -710,10 +687,7 @@ export class PlanExecutor implements PlanExecutorPort {
 		harnessLog.info("plan", "a plan task is stopped", { taskId, reason, live });
 	}
 
-	/**
-	 * A host revision (verify wrap, re-placement): version+1 with the new nodes; a version the facts refuse holds the step
-	 * for the root's revise instead.
-	 */
+	/** A host revision (verify wrap, re-placement): version+1 with the new nodes; a version the facts refuse holds the step for the root's revise instead. */
 	private hostRevision(
 		planId: string,
 		nodeId: string,
@@ -844,10 +818,7 @@ export class PlanExecutor implements PlanExecutorPort {
 		);
 	}
 
-	/**
-	 * S6: the vote's candidates are judged on its criteria and the exit they reach acts (`plan-vote-rubric.ts`). The plan is
-	 * re-read after the judgment: a vote that moved on in the meantime is left as it is.
-	 */
+	/** S6: the vote's candidates are judged on its criteria and the exit they reach acts (`plan-vote-rubric.ts`). The plan is re-read after the judgment: a vote that moved on in the meantime is left as it is. */
 	private async judgeVote(
 		planId: string,
 		nodeId: string,
@@ -923,12 +894,7 @@ export class PlanExecutor implements PlanExecutorPort {
 		}
 	}
 
-	/**
-	 * The stakes a released step's settled outcome reads: the host's claim of that attempt (receipts, changed files, findings)
-	 * and the outcome. Read here, when the step settles, and recorded on the step, so the plan's sheet never reads the branch.
-	 * A reading that fails is logged and the step settles without a level, as a proof sheet that cannot be built does: stakes
-	 * inform and never hold a step.
-	 */
+	/** The stakes a released step's settled outcome reads: the host's claim of that attempt (receipts, changed files, findings) and the outcome. Read here, when the step settles, and recorded on the step, so the plan's sheet never reads the branch. A reading that fails is logged and the step settles without a level, as a proof sheet that cannot be built does: stakes inform and never hold a step. */
 	private stakesOfStep(
 		snapshot: TaskRuntimeProjection,
 		plan: PlanRuntimeState,
@@ -989,10 +955,7 @@ export class PlanExecutor implements PlanExecutorPort {
 
 	// ---- releases ----
 
-	/**
-	 * Rule 5: one release through the fleet. A read-only step may go to a linked machine (`plan-placement.ts`); otherwise it
-	 * starts here, within the room's ready window.
-	 */
+	/** Rule 5: one release through the fleet. A read-only step may go to a linked machine (`plan-placement.ts`); otherwise it starts here, within the room's ready window. */
 	private release(action: Extract<PlanAction, { kind: "release" }>, snapshot: TaskRuntimeProjection): void {
 		const plan = snapshot.plans[action.planId];
 		if (!plan || isPlanFromNewerBuild(plan.record)) return;

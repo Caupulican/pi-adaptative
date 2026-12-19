@@ -9,11 +9,11 @@
  * credential manager's environment for their working directory, and never the vault session.
  */
 
+import { isWorkerSession } from "../../kernel/boundary-ports.ts";
+import { interfaceText } from "../../kernel/interface-text-port.ts";
 import type { BashSpawnHook } from "../../kernel/tool-catalog-port.ts";
 import { getShellEnv, type ShellSessionContext } from "../../utils/shell.ts";
-import { interfaceText } from "../language/interface-text.ts";
 import type { CredentialExposureMode } from "../secrets/credential-exposure-guard.ts";
-import { isWorkerSession } from "../session-role.ts";
 import { laneRunsOffline } from "./lane-shell-scope.ts";
 import { createWorkerRunEnvironment, listReapedProcesses } from "./worker-run-environment.ts";
 import type { SessionPrivatePathScope } from "./worker-session-private-scope.ts";

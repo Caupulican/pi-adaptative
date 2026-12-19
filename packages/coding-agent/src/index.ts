@@ -1,4 +1,5 @@
 // Core session management
+import "./entry/register-runtime-ports.ts";
 
 export { type Args, parseArgs } from "./cli/args.ts";
 export {
@@ -32,19 +33,6 @@ export {
 	createAgentSessionFromServices,
 	createAgentSessionServices,
 } from "./core/agent-session-services.ts";
-// Auth and model registry
-export {
-	type ApiKeyCredential,
-	type AuthCredential,
-	type AuthStatus,
-	AuthStorage,
-	type AuthStorageBackend,
-	CredentialPersistenceError,
-	FileAuthStorageBackend,
-	InMemoryAuthStorageBackend,
-	type OAuthCredential,
-	type ProviderRefreshLease,
-} from "./core/auth-storage.ts";
 export * from "./core/autonomy/index.ts";
 // Copied bundled extensions resolve runtime dependencies through this public module. Bun embeds
 // this surface; relative imports back into dist/core do not exist beside a compiled executable.
@@ -52,16 +40,23 @@ export {
 	encodeWorkerSessionAllowedPaths,
 	PI_WORKER_ALLOWED_PATHS_ENV,
 } from "./core/autonomy/worker-session-private-scope.ts";
-export type { SessionAutonomyStatus, StatusSection } from "./core/autonomy-status/autonomy-status.ts";
-export { formatSessionAutonomyStatus } from "./core/autonomy-status/format.ts";
-export type { RunToolManifest, ToolDecision, ToolDecisionCode } from "./core/autonomy-status/tool-manifest.ts";
 export type { ChannelRuntimeState, ChannelStateView } from "./core/channels/channel-views.ts";
 export type { SessionChannelsView } from "./core/channels/session-channels.ts";
 export { type ChatExtensionOptions, piChatExtension } from "./core/chat/extension.ts";
 export { type CollaborationExtensionOptions, piCollaborationExtension } from "./core/collaboration/extension.ts";
 export { NativeProviderRegistry, type NativeProviderStrategy } from "./core/collaboration/native-provider.ts";
+// Skills
+export {
+	type LoadSkillsFromDirOptions,
+	type LoadSkillsResult,
+	loadSkills,
+	loadSkillsFromDir,
+	MAX_SKILL_FRONTMATTER_BYTES,
+	readSkillFrontmatterFile,
+	type Skill,
+	type SkillFrontmatter,
+} from "./core/context/skills.ts";
 export * from "./core/decision/index.ts";
-export { mapToolNamesForPlatform } from "./core/default-tool-surface.ts";
 // The bound a host sets on each run of a session's workers (`CreateAgentSessionOptions.workerRunCostBound`)
 export type { RunCostBound } from "./core/delegation/parent-execution-context.ts";
 export {
@@ -85,6 +80,8 @@ export {
 	type HostEventSubscriptionInput,
 } from "./core/events/host-event-contract.ts";
 export type { HostEventPage, HostEventQuery, HostEventSubscriptionView } from "./core/events/host-event-control.ts";
+export { mapToolNamesForPlatform } from "./core/execution/default-tool-surface.ts";
+export { WORKER_FORBIDDEN_TOOLS } from "./core/execution/worker-tool-ceiling.ts";
 // Harness Mixture of Experts (H-MoE) Expert Routing Substrate
 export * from "./core/expert-routing/index.ts";
 // Extension system
@@ -206,30 +203,6 @@ export type {
 	JobSchedulerProvider,
 	ScheduledJob,
 } from "./core/gateways/channel-provider.ts";
-// Public Execution-Integrity Substrate SDK
-export {
-	canonicalJsonStringify,
-	computePolicyPackDigest,
-	computeSha256,
-	type IntegrityAuditRecord,
-	type IntegrityDecision,
-	type IntegrityExtension,
-	type IntegrityGateResult,
-	type IntegrityHookContext,
-	type IntegrityHookName,
-	type IntegrityImpact,
-	type IntegrityStateAdapter,
-	type IntegrityValidationRequest,
-	type IntegrityValidationResult,
-	type IntegrityValidationStatus,
-	type PolicyPackRef,
-	type SemanticValidator,
-	type ValidationPolicyPack,
-	type ValidationPolicyPackQuestion,
-	type ValidationPolicyPackStage,
-	type ValidationPolicyProvider,
-	validatePolicyPackStructure,
-} from "./core/hooks/index.ts";
 export {
 	appendRunRecord,
 	type ConfidenceMode,
@@ -283,7 +256,7 @@ export {
 	selectPrimaryMetric,
 	serializeRunRecord,
 } from "./core/improvement-loop.ts";
-export { ModelRegistry } from "./core/model-registry.ts";
+export { ModelRegistry } from "./core/models/model-registry.ts";
 // Objective Execution Controller & Jev Substrate
 export {
 	buildDeliveryBundle,
@@ -330,11 +303,15 @@ export {
 	validateObjectiveRoute,
 	validateRepairWork,
 } from "./core/objective-execution/index.ts";
+export type { SessionAutonomyStatus, StatusSection } from "./core/operator-projection/autonomy-status.ts";
+export { formatSessionAutonomyStatus } from "./core/operator-projection/autonomy-status-format.ts";
+export type { RunToolManifest, ToolDecision, ToolDecisionCode } from "./core/operator-projection/tool-manifest.ts";
 export * from "./core/orchestration/capability-gateway.ts";
 export * from "./core/orchestration/contracts.ts";
 export * from "./core/orchestration/event-store.ts";
 export * from "./core/orchestration/event-store-errors.ts";
 export * from "./core/orchestration/model-binding.ts";
+export { managerSessionHomeNow } from "./core/orchestration/orchestration-homes.ts";
 export * from "./core/orchestration/policy-compiler.ts";
 export * from "./core/orchestration/profile-registry.ts";
 export * from "./core/orchestration/profile-store.ts";
@@ -354,12 +331,16 @@ export {
 	sessionLeaseHolderRef,
 } from "./core/orchestration/session-bundle-lifecycle.ts";
 export {
+	type SessionCapabilities,
+	type SessionStanding,
+	sessionCapabilities,
+} from "./core/orchestration/session-standing.ts";
+export {
 	SessionReplacementCallbackError,
 	SessionReplacementRuntimeError,
 } from "./core/orchestration/session-switch-failures.ts";
 export * from "./core/orchestration/task-runtime.ts";
 export { orchestrationThinkingLevelSchema } from "./core/orchestration/thinking-level-schema.ts";
-export { managerSessionHomeNow } from "./core/orchestration-homes.ts";
 export type {
 	PackageManager,
 	ProgressCallback,
@@ -432,7 +413,6 @@ export {
 	resolveCredentialMigrationSources,
 } from "./core/secrets/credential-migration-source.ts";
 export { createPortableGitProjectKey, resolveCredentialProject } from "./core/secrets/credential-project.ts";
-export { type SessionCapabilities, type SessionStanding, sessionCapabilities } from "./core/session-standing.ts";
 export type { TreeNavigationResult } from "./core/session-tree-navigator.ts";
 export {
 	mergeResourceProfileMap,
@@ -442,6 +422,7 @@ export {
 	parseResourceProfileJson,
 	stripResourceProfileBlocks,
 } from "./core/settings/resource-profile-blocks.ts";
+export { SettingsManager, type SettingsManagerCreateOptions } from "./core/settings/settings-manager.ts";
 export { getDirectoryResourceProfileInfo, matchesResourceProfilePattern } from "./core/settings/settings-rules.ts";
 export type {
 	CompactionSettings,
@@ -454,7 +435,6 @@ export type {
 	ResourceProfileSettings,
 	RetrySettings,
 } from "./core/settings/settings-schema.ts";
-export { SettingsManager, type SettingsManagerCreateOptions } from "./core/settings-manager.ts";
 export {
 	DEFAULT_SKILL_IDLE_TIMEOUT_MS,
 	MAX_ACTIVE_SKILL_BODY_BYTES,
@@ -469,17 +449,19 @@ export {
 	type SkillVaultControllerOptions,
 	type SkillVaultStatus,
 } from "./core/skill-vault.ts";
-// Skills
+// Auth and model registry
 export {
-	type LoadSkillsFromDirOptions,
-	type LoadSkillsResult,
-	loadSkills,
-	loadSkillsFromDir,
-	MAX_SKILL_FRONTMATTER_BYTES,
-	readSkillFrontmatterFile,
-	type Skill,
-	type SkillFrontmatter,
-} from "./core/skills.ts";
+	type ApiKeyCredential,
+	type AuthCredential,
+	type AuthStatus,
+	AuthStorage,
+	type AuthStorageBackend,
+	CredentialPersistenceError,
+	FileAuthStorageBackend,
+	InMemoryAuthStorageBackend,
+	type OAuthCredential,
+	type ProviderRefreshLease,
+} from "./core/storage/auth-storage.ts";
 // Config paths
 export { getAgentDir, VERSION } from "./core/storage/runtime-config.ts";
 export {
@@ -606,7 +588,6 @@ export {
 	type ReloadBlockerOptions,
 	type ReloadSessionRecord,
 } from "./core/util/reload-blockers.ts";
-export { WORKER_FORBIDDEN_TOOLS } from "./core/worker-tool-ceiling.ts";
 export { CiSessionResource } from "./host/ci/ci-session-resource.ts";
 export {
 	type HostEventSessionBinding,
@@ -616,6 +597,30 @@ export {
 export { createEventBus, type EventBus, type EventBusController } from "./kernel/event-bus.ts";
 // Footer data provider (git branch + extension statuses - data not otherwise available to extensions)
 export type { ReadonlyFooterDataProvider } from "./kernel/footer-data-contract.ts";
+// Public Execution-Integrity Substrate SDK
+export {
+	canonicalJsonStringify,
+	computePolicyPackDigest,
+	computeSha256,
+	type IntegrityAuditRecord,
+	type IntegrityDecision,
+	type IntegrityExtension,
+	type IntegrityGateResult,
+	type IntegrityHookContext,
+	type IntegrityHookName,
+	type IntegrityImpact,
+	type IntegrityStateAdapter,
+	type IntegrityValidationRequest,
+	type IntegrityValidationResult,
+	type IntegrityValidationStatus,
+	type PolicyPackRef,
+	type SemanticValidator,
+	type ValidationPolicyPack,
+	type ValidationPolicyPackQuestion,
+	type ValidationPolicyPackStage,
+	type ValidationPolicyProvider,
+	validatePolicyPackStructure,
+} from "./kernel/hooks.ts";
 export { convertToLlm } from "./kernel/index.ts";
 // Compaction
 export {

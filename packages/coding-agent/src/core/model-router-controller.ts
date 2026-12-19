@@ -1,9 +1,4 @@
-/**
- * Selects models for configured tiers, quota fallback and task previews. Owner chat stays on the session model.
- * A routed turn temporarily installs its model, thinking level and tool surface, buffers cheap turns through
- * escalation, and delegates execution to the foreground recovery owner. Only completed routing publishes a
- * decision and telemetry. Every preview keeps its baseline, fitness snapshot and refusal local to the request.
- */
+/** Selects models for configured tiers, quota fallback and task previews. Owner chat stays on the session model. A routed turn temporarily installs its model, thinking level and tool surface, buffers cheap turns through escalation, and delegates execution to the foreground recovery owner. Only completed routing publishes a decision and telemetry. Every preview keeps its baseline, fitness snapshot and refusal local to the request. */
 
 import type { Api, Message, Model, Usage } from "@caupulican/pi-ai";
 import { clampThinkingLevel, modelsAreEqual } from "@caupulican/pi-ai/models";
@@ -18,7 +13,6 @@ import type {
 	IsolatedCompletionResult,
 } from "./agent-session-contracts.ts";
 import { AUTONOMY_TELEMETRY_EVENT_TYPES, type AutonomyTelemetryEvent } from "./autonomy/telemetry-events.ts";
-import type { ToolDecision } from "./autonomy-status/tool-manifest.ts";
 import type { ExpertSelectionPlan } from "./expert-routing/contracts.ts";
 import { buildWorkerCapabilityRequest } from "./expert-routing/request-builder.ts";
 import type { ExpertSelectionService } from "./expert-routing/service.ts";
@@ -32,8 +26,6 @@ import {
 	type RouteChoiceJudge,
 } from "./expert-routing/system-one-choice.ts";
 import { interfaceText } from "./language/interface-text.ts";
-import { configuredModelCapabilityProfile, partitionToolNamesForCapability } from "./model-capability.ts";
-import { resolveCliModel } from "./model-resolver.ts";
 import { type AccountModelCatalog, describeAccessProblem } from "./model-router/account-models.ts";
 import {
 	type AutoSelectionDeps,
@@ -80,7 +72,10 @@ import {
 import { hasKnownNoToolPath, shouldEscalateModelRouterTool } from "./model-router/tool-escalation.ts";
 import type { ModelToolProbeVerdict } from "./models/adaptation-store.ts";
 import { type FitnessReportLookup, FitnessStore } from "./models/fitness-store.ts";
+import { configuredModelCapabilityProfile, partitionToolNamesForCapability } from "./models/model-capability.ts";
 import { formatModelRef } from "./models/model-identity.ts";
+import { resolveCliModel } from "./models/model-resolver.ts";
+import type { ToolDecision } from "./operator-projection/tool-manifest.ts";
 import type { ModelCapabilitySettings, ResolvedModelRouterSettings } from "./settings/settings-schema.ts";
 import { findMessageInHistory } from "./turn-window.ts";
 
@@ -315,11 +310,7 @@ export class ModelRouterController {
 		return this._lastModelRouterDecision;
 	}
 
-	/**
-	 * Live foreground routing truth. Outside a routed turn the root and active model are the same
-	 * session model and the source is `direct`; inside one, the root is the model the swap will
-	 * restore and the active model is the routed one.
-	 */
+	/** Live foreground routing truth. Outside a routed turn the root and active model are the same session model and the source is `direct`; inside one, the root is the model the swap will restore and the active model is the routed one. */
 	getForegroundRouteSnapshot(): ForegroundRouteSnapshot {
 		const active = this._activeRoutedTurn;
 		if (!active) {
@@ -347,11 +338,7 @@ export class ModelRouterController {
 		};
 	}
 
-	/**
-	 * beforeToolCall escalation gate: a cheap research turn that reaches for a mutating tool aborts the
-	 * turn and requests a retry on the expensive model. Returns the block result the host hook forwards,
-	 * or undefined when no escalation is required.
-	 */
+	/** beforeToolCall escalation gate: a cheap research turn that reaches for a mutating tool aborts the turn and requests a retry on the expensive model. Returns the block result the host hook forwards, or undefined when no escalation is required. */
 	maybeEscalateToolCall(toolName: string, args: unknown): { block: true; reason: string } | undefined {
 		const route = this._activeRoutedTurn?.decision;
 		const readOnly = this.deps.getAgent().state.tools.find((tool) => tool.name === toolName)?.readOnly;
@@ -381,11 +368,7 @@ export class ModelRouterController {
 		this.deps.getAgent().abort(reason);
 	}
 
-	/**
-	 * message_end hook: while a cheap routed turn is buffering, capture its messages into the session
-	 * buffer instead of persisting them (they are flushed on success or discarded on escalation).
-	 * Returns true when the message was buffered, so the host skips its own persistence.
-	 */
+	/** message_end hook: while a cheap routed turn is buffering, capture its messages into the session buffer instead of persisting them (they are flushed on success or discarded on escalation). Returns true when the message was buffered, so the host skips its own persistence. */
 	captureSessionMessage(message: AgentMessage, origin?: AgentMessageOrigin): boolean {
 		const modelRouterBuffer = this._modelRouterSessionBuffer;
 		if (!modelRouterBuffer || modelRouterBuffer.committed) return false;
@@ -400,23 +383,13 @@ export class ModelRouterController {
 		return false;
 	}
 
-	/**
-	 * Commit a cheap routed turn's buffered messages in their original source order.
-	 *
-	 * The lifecycle adapter uses this at the tool reservation boundary: once the assistant
-	 * message is durable, later tool-result messages must go through the normal message-end
-	 * path and an escalation may continue from canonical history instead of splicing it away.
-	 * A failed append rejects the reservation before the tool body runs.
-	 */
+	/** Commit a cheap routed turn's buffered messages in their original source order. The lifecycle adapter uses this at the tool reservation boundary: once the assistant message is durable, later tool-result messages must go through the normal message-end path and an escalation may continue from canonical history instead of splicing it away. A failed append rejects the reservation before the tool body runs. */
 	commitSessionBuffer(scope: RoutedCommitScope): Map<AgentMessage, string> {
 		const buffer = this._modelRouterSessionBuffer;
 		return buffer ? flushModelRouterSessionBuffer(buffer, this.deps, scope) : new Map();
 	}
 
-	/**
-	 * The messages of `live` a cheap routed turn still holds back from the session, in order; empty when none. A history
-	 * rebuilt from the session (after a compaction) cannot see them, so its owner carries them after the rebuild.
-	 */
+	/** The messages of `live` a cheap routed turn still holds back from the session, in order; empty when none. A history rebuilt from the session (after a compaction) cannot see them, so its owner carries them after the rebuild. */
 	pendingSessionMessages(live: readonly AgentMessage[]): AgentMessage[] {
 		const modelRouterBuffer = this._modelRouterSessionBuffer;
 		if (!modelRouterBuffer || modelRouterBuffer.committed || modelRouterBuffer.messages.length === 0) return [];
@@ -424,10 +397,7 @@ export class ModelRouterController {
 		return modelRouterBuffer.messages.map((entry) => entry.message).filter((message) => liveMessages.has(message));
 	}
 
-	/**
-	 * Removes from the live history exactly the messages the routed turn never persisted. Matched by identity, not by
-	 * the pre-turn length: a compaction inside the turn rebuilds the history, so positions no longer line up.
-	 */
+	/** Removes from the live history exactly the messages the routed turn never persisted. Matched by identity, not by the pre-turn length: a compaction inside the turn rebuilds the history, so positions no longer line up. */
 	private dropUnpersistedRoutedMessages(): void {
 		const agent = this.deps.getAgent();
 		const unpersisted = new Set(this.pendingSessionMessages(agent.state.messages));
@@ -596,12 +566,7 @@ export class ModelRouterController {
 		return { result: { decision, model: expensive.model }, auto };
 	}
 
-	/**
-	 * Where work goes when `failed` ran out of quota and its provider has no usable hop: the configured tiers, strongest
-	 * first so the work keeps its capability, each through the same checks a routed turn applies (the owner's pin in any
-	 * selection mode when usable, then the tier's automatic pick from the pool; auth, the owner's model policy, quota, a
-	 * working tool path, the turn's context) and the host's hold on the move (`admits`). Never the model that just failed.
-	 */
+	/** Where work goes when `failed` ran out of quota and its provider has no usable hop: the configured tiers, strongest first so the work keeps its capability, each through the same checks a routed turn applies (the owner's pin in any selection mode when usable, then the tier's automatic pick from the pool; auth, the owner's model policy, quota, a working tool path, the turn's context) and the host's hold on the move (`admits`). Never the model that just failed. */
 	resolveQuotaFallbackModel(
 		failed: Model<Api>,
 		facts: { hasImages: boolean; contextTokens: number; admits?(model: Model<Api>): boolean },
@@ -644,9 +609,7 @@ export class ModelRouterController {
 		return model;
 	}
 
-	/**
-	 * Resolves an exact expert model through the shared ExpertSelectionService (H-MoE, HMOE-012).
-	 */
+	/** Resolves an exact expert model through the shared ExpertSelectionService (H-MoE, HMOE-012). */
 	async resolveExpertTurnModel(
 		tier: "cheap" | "medium" | "expensive",
 		prompt: string,
@@ -729,21 +692,14 @@ export class ModelRouterController {
 		});
 	}
 
-	/**
-	 * The messages a request of the active turn sends: a side trip reads its small brief
-	 * (`sideTripBrief`); every other turn reads the history unchanged.
-	 */
+	/** The messages a request of the active turn sends: a side trip reads its small brief (`sideTripBrief`); every other turn reads the history unchanged. */
 	projectTurnContext(messages: AgentMessage[]): AgentMessage[] {
 		const active = this._activeRoutedTurn;
 		if (active?.decision.reasonCode !== SIDE_TRIP_REASON_CODE) return messages;
 		return sideTripBrief(messages, this._sideTripExchangeStart(active.exchangeOpening, messages));
 	}
 
-	/**
-	 * Where a side trip's exchange starts in `messages`: its opening message, found as the same object, or by the session
-	 * entry that holds it when a rebuild materialized it anew. Throws when it is gone rather than guess: a brief built
-	 * from any other index would send earlier conversation to the side-trip model, or drop the owner's message.
-	 */
+	/** Where a side trip's exchange starts in `messages`: its opening message, found as the same object, or by the session entry that holds it when a rebuild materialized it anew. Throws when it is gone rather than guess: a brief built from any other index would send earlier conversation to the side-trip model, or drop the owner's message. */
 	private _sideTripExchangeStart(opening: AgentMessage | undefined, messages: readonly AgentMessage[]): number {
 		if (opening === undefined) {
 			throw new Error("Side trip has no opening owner message; its brief cannot be built.");
@@ -883,12 +839,7 @@ export class ModelRouterController {
 		return baseline;
 	}
 
-	/**
-	 * Once per session and pin, off the turn's path: when System One judges that a later version of the
-	 * pinned model is among the owner's eligible favorites, the owner is told. The pin keeps ruling;
-	 * only the owner repins. Asked once per session and pin: an outage and "nothing superseded" look the
-	 * same from here, and re-asking on every routed turn would spend System One on a settled question.
-	 */
+	/** Once per session and pin, off the turn's path: when System One judges that a later version of the pinned model is among the owner's eligible favorites, the owner is told. The pin keeps ruling; only the owner repins. Asked once per session and pin: an outage and "nothing superseded" look the same from here, and re-asking on every routed turn would spend System One on a settled question. */
 	private _noticeSupersededPin(tier: AutoSelectionTier, pin: Model<Api>, signal: AbortSignal): void {
 		const ref = formatModelRef(pin);
 		const judge = this.deps.getRouteJudge?.();
@@ -908,11 +859,7 @@ export class ModelRouterController {
 		});
 	}
 
-	/**
-	 * The owner's pin for a tier when it can take this turn, or why not. A pin is the owner's choice
-	 * and wins over any automatic pick; it yields only to facts: missing auth, the owner's model
-	 * policy, favorite candidate pool, quota, no working tool path, a text-only model for an image, a window too small.
-	 */
+	/** The owner's pin for a tier when it can take this turn, or why not. A pin is the owner's choice and wins over any automatic pick; it yields only to facts: missing auth, the owner's model policy, favorite candidate pool, quota, no working tool path, a text-only model for an image, a window too small. */
 	private _usablePin(
 		pin: TierPin,
 		facts: { hasImages: boolean; contextTokens: number },
@@ -934,10 +881,7 @@ export class ModelRouterController {
 		return { model: resolved };
 	}
 
-	/**
-	 * Deterministic task-routing preview alongside the current owner chat model. It makes no provider call and
-	 * leaves the router's sticky status state untouched.
-	 */
+	/** Deterministic task-routing preview alongside the current owner chat model. It makes no provider call and leaves the router's sticky status state untouched. */
 	previewRoute(prompt: string): RoutePreview {
 		const settings = this.deps.getSettingsManager().getModelRouterSettings();
 		const pool = this.deps.getCandidatePool();
@@ -971,10 +915,7 @@ export class ModelRouterController {
 		};
 	}
 
-	/**
-	 * Live preview: runs the real judged resolution (routing judge and H-MoE may spend) on explicit
-	 * operator request. Inspection only — the session model and sticky status are unchanged.
-	 */
+	/** Live preview: runs the real judged resolution (routing judge and H-MoE may spend) on explicit operator request. Inspection only — the session model and sticky status are unchanged. */
 	async previewRouteLive(prompt: string): Promise<LiveRoutePreview> {
 		const fitness = this._createFitnessLookup();
 		const settings = this.deps.getSettingsManager().getModelRouterSettings();
@@ -1058,10 +999,7 @@ export class ModelRouterController {
 		return lines.join("\n");
 	}
 
-	/**
-	 * Admits each routed swap and each refused routed model's replacement through the session's holds on moves to metered
-	 * models (`AgentSessionModelAccess.admitMove`): a metered model is reserved on them before its first request.
-	 */
+	/** Admits each routed swap and each refused routed model's replacement through the session's holds on moves to metered models (`AgentSessionModelAccess.admitMove`): a metered model is reserved on them before its first request. */
 	admitMoves(admits: (model: Model<Api>) => boolean): void {
 		this._admitsMove = admits;
 	}
@@ -1072,13 +1010,7 @@ export class ModelRouterController {
 		return active !== undefined && modelsAreEqual(active.routedModel, model);
 	}
 
-	/**
-	 * The routed turn's model was refused for the owner's account (mark it refused first): the rest
-	 * of the turn runs on the tier's next usable model, else the turn's root model, else `fallback`
-	 * (the refused provider's own default for the account). The swap stays the routed turn's, so the
-	 * turn's end restores the root model exactly as for any routed turn. Undefined when no routed turn
-	 * is running on `refused`, or nothing usable can replace it.
-	 */
+	/** The routed turn's model was refused for the owner's account (mark it refused first): the rest of the turn runs on the tier's next usable model, else the turn's root model, else `fallback` (the refused provider's own default for the account). The swap stays the routed turn's, so the turn's end restores the root model exactly as for any routed turn. Undefined when no routed turn is running on `refused`, or nothing usable can replace it. */
 	replaceRefusedRoutedModel(refused: Model<Api>, fallback?: Model<Api>): Model<Api> | undefined {
 		const active = this._activeRoutedTurn;
 		if (!active || !modelsAreEqual(active.routedModel, refused)) return undefined;

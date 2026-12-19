@@ -1,5 +1,9 @@
 /** A local execution request lives only on the current task, on the branch that delivered the owner's typed words. */
 
+import { type GoalStateRef as GoalState, isGoalExecutionActive } from "../../kernel/goal-policy-contracts.ts";
+import type { OwnerEvidenceLedgerRef as OwnerEvidenceLedger } from "../../kernel/l2b-context-ports.ts";
+import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
+import type { WorkerReceiptOrigin } from "../../kernel/orchestration-contracts.ts";
 import {
 	isOwnerSpokenInputId,
 	type OwnerInputDelivery,
@@ -9,14 +13,9 @@ import {
 import { isPathWithinScope, realPathIdentity } from "../../kernel/path-scope.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { sessionEntryDescendsFrom } from "../../kernel/session/session-tree.ts";
+import { type LiveRunOrigin, turnOriginOf } from "../../kernel/turn-origin.ts";
 import { isOwnerTurnOrigin, type TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
-import { isWorkerReceiptAnchorCurrent } from "../delegation/worker-receipt-origin.ts";
-import type { GoalState } from "../goals/goal-state.ts";
-import { isGoalExecutionActive } from "../goals/goal-status.ts";
-import type { OwnerEvidenceLedger } from "../learning/owner-evidence-ledger.ts";
-import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import { captureActiveSessionBranch, isSessionAppendAnchorCurrent } from "../storage/session-snapshot.ts";
-import { type LiveRunOrigin, turnOriginOf } from "../turn-origin.ts";
 
 export type LocalTestScope = "windows" | "local" | { readonly runner: string; readonly target?: string };
 type Instruction = LocalTestScope | "revoke";
@@ -262,7 +261,7 @@ export class LocalTestPermission {
 			if (worker) {
 				const manager = this.host.getSessionManager();
 				const receipt = worker.receipt;
-				if (!receipt || !isWorkerReceiptAnchorCurrent(manager, receipt)) return;
+				if (!receipt || !getL2bRuntimePort().isWorkerReceiptAnchorCurrent(manager, receipt)) return;
 				if (!sessionEntryDescendsFrom(manager, receipt.leafId, grant.entryId)) return;
 			}
 			return grant.scope;

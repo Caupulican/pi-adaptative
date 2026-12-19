@@ -7,8 +7,13 @@ import {
 	COMPACTION_OWNER_INPUT_MAX_CHARS,
 	readCompactionOwnerHistory,
 } from "../../kernel/compaction/owner-history.ts";
+import {
+	getContextL2aRuntimePort,
+	type SessionStandingContract as SessionStanding,
+	sessionLifecycleCapabilities as sessionCapabilities,
+} from "../../kernel/context-contracts.ts";
+import { type GoalStateContract as GoalState, isGoalExecutionActive } from "../../kernel/goal-contracts.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
-import { type GoalState, isGoalExecutionActive } from "../goals/goal-state.ts";
 import {
 	getOwnerEvidenceSnapshots,
 	isCompleteOwnerSource,
@@ -16,8 +21,6 @@ import {
 } from "../learning/owner-evidence-ledger.ts";
 import { scanContextFileThreats, stripInvisibleUnicode } from "../security/context-threat-scanner.ts";
 import { redactKnownSecrets, redactTokenShapes } from "../security/secret-text.ts";
-import { type SessionStanding, sessionCapabilities } from "../session-standing.ts";
-import { entryTurnOrigin, type RunTurnOrigin } from "../turn-origin.ts";
 import { compactionEntryDetails } from "./compaction-entry-details.ts";
 import type { SelfCompactionController } from "./self-compaction-controller.ts";
 
@@ -29,7 +32,7 @@ export function projectCompactionOwnerHistory(context: CompactionOwnerHistoryCon
 	const records: CompactionOwnerInput[] = [];
 	for (let index = 0; index < context.entries.length; index++) {
 		const entry = context.entries[index]!;
-		const origin = entryTurnOrigin(entry);
+		const origin = getContextL2aRuntimePort().entryTurnOrigin(entry);
 		if (
 			entry.type !== "message" ||
 			entry.message.role !== "user" ||
@@ -80,7 +83,7 @@ export function compactionOwnerContext(
 	standing: SessionStanding,
 	read: {
 		goal(): GoalState | undefined;
-		authority(): ReturnType<RunTurnOrigin["authority"]>;
+		authority(): "owner" | "remote-owner" | "third-party";
 		messages(): readonly AgentMessage[];
 		handoff(): Pick<SelfCompactionController, "compactionDetails">;
 	},

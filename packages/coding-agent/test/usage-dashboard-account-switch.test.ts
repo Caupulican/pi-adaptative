@@ -2,11 +2,11 @@
 import { stripVTControlCharacters } from "node:util";
 import { expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "../src/core/agent-session-contracts.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
-import { ModelRegistry } from "../src/core/model-registry.ts";
+import { ModelRegistry } from "../src/core/models/model-registry.ts";
 import { effectiveAccountKey } from "../src/core/provider-admission/account-key.ts";
 import { AccountUsageMonitor } from "../src/core/provider-admission/account-usage-monitor.ts";
 import type { AccountOverview } from "../src/core/provider-admission/usage-overview.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import { UsageDashboardComponent } from "../src/modes/interactive/components/usage-dashboard.ts";
 import { handleUsageMenuCommand, type UsageCommandHost } from "../src/modes/interactive/usage-commands.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";

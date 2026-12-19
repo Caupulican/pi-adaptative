@@ -9,6 +9,7 @@ import type { Agent } from "../kernel/agent.ts";
 import { createAgentLoopContinuationState, runAgentLoop, startAgentProviderRequest } from "../kernel/agent-loop.ts";
 import { assistantResultText, isAssistantCommentary } from "../kernel/assistant-answer.ts";
 import type { LearningDecision } from "../kernel/autonomy-contracts.ts";
+import type { SemanticDecisionEngine } from "../kernel/decision/engine.ts";
 import type { AgentContext, AgentLoopConfig, AgentStreamOptions } from "../kernel/index.ts";
 import { convertToLlm } from "../kernel/messages.ts";
 import { resolveProviderRequestOptions, resolveRequestPreflightMaxTokens } from "../kernel/provider-request-planner.ts";
@@ -20,8 +21,10 @@ import { combineUsage, createEmptyUsage } from "../kernel/usage.ts";
 import { isolatedReviewReasoning } from "./agent-session-agent-hooks.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "./agent-session-contracts.ts";
 import { AUTONOMY_TELEMETRY_EVENT_TYPES, type AutonomyTelemetryEvent } from "./autonomy/telemetry-events.ts";
+import { checkSkillEvolutionEligibility } from "./context/session-skill-policy.ts";
+import type { Skill } from "./context/skills.ts";
 import { sessionSemanticUsageOf } from "./cost/semantic-usage-delivery.ts";
-import type { SemanticDecisionEngine } from "./decision/engine.ts";
+import { DEFAULT_BOUNDED_SKILL_AUDIT_LIMITS, runSkillAuditViaPort } from "./execution/runtime-ports.ts";
 import {
 	type AutoLearnSettingsSource,
 	isCurrentSessionReflectionEnabled,
@@ -81,8 +84,9 @@ import {
 	type UserPreferenceLearningPort,
 	type UserPreferenceMetadata,
 } from "./memory/user-preference-metadata.ts";
-import type { ModelRegistry } from "./model-registry.ts";
-import { requestAuthOrThrow } from "./model-registry-contract.ts";
+import type { ModelRegistry } from "./models/model-registry.ts";
+import { requestAuthOrThrow } from "./models/model-registry-contract.ts";
+import type { SessionCapabilities } from "./orchestration/session-standing.ts";
 import {
 	createProviderLaneScope,
 	providerLaneForIsolatedLaneKind,
@@ -90,14 +94,10 @@ import {
 } from "./provider-admission/lane-context.ts";
 import { DEFAULT_ISOLATED_LANE_KIND, isolatedProviderSession } from "./provider-session-identity.ts";
 import { redactKnownSecrets } from "./security/secret-text.ts";
-import { checkSkillEvolutionEligibility } from "./session-skill-policy.ts";
-import type { SessionCapabilities } from "./session-standing.ts";
 import type { MemorySystem, ResolvedLearningPolicySettings } from "./settings/settings-schema.ts";
-import type { Skill } from "./skills.ts";
 import { classifyCustomEntryPersisted } from "./storage/session-entry-persistence.ts";
 import { persistedSessionFile } from "./storage/session-snapshot.ts";
 import type { ReportingRequirementClassifier } from "./system-one/reporting-requirement-admission.ts";
-import { DEFAULT_BOUNDED_SKILL_AUDIT_LIMITS, runSkillAudit } from "./tools/skill-audit.ts";
 import { registerInFlightWork } from "./util/reload-blockers.ts";
 import { runtimeGenerationAdmission } from "./util/runtime-generation-admission.ts";
 import { isPlainRecord } from "./util/value-guards.ts";
@@ -158,12 +158,7 @@ export interface ReflectionControllerDeps {
 	resolveTextToolCallProtocol(model: Model<Api>): SimpleStreamOptions["textToolCallProtocol"];
 	/** Ensure a managed-local model is running/resident before any isolated lane calls it. */
 	ensureModelReady(model: Model<Api>): Promise<void>;
-	/**
-	 * Session working directory — feeds the skill-overlap audit's project-local skill discovery, the
-	 * same `cwd` the model-invoked `skillify`/`skill_audit` tools already receive (tools/index.ts).
-	 * Optional so a host that has not wired it yet still resolves (falls back to `process.cwd()`,
-	 * mirroring the existing profile-resolution fallback in settings-manager.ts).
-	 */
+	/** Session working directory — feeds the skill-overlap audit's project-local skill discovery, the same `cwd` the model-invoked `skillify`/`skill_audit` tools already receive (tools/index.ts). Optional so a host that has not wired it yet still resolves (falls back to `process.cwd()`, mirroring the existing profile-resolution fallback in settings-manager.ts). */
 	getCwd?(): string;
 	/** Already-loaded root skill universe; avoids a second unbounded filesystem discovery during reflection. */
 	getSkillsForAudit?(): readonly Skill[];
@@ -241,23 +236,10 @@ const CURRENT_TURN_REFLECTION_CUE = [
 	"- When nothing durable is warranted, say so in one short line and stop. Do not resume, restate, or extend the previous work.",
 ].join("\n");
 
-/**
- * The durable half of the reflection turn: the short line that becomes its prompt message.
- *
- * The ~250-token contract above rides the same request as a request-local transient instead of being
- * this text, so it is never written to history. What stays in the transcript is this one line - enough
- * for a later reader (or a rebuilt context) to see that a reflection checkpoint happened, without
- * accumulating a copy of the contract per checkpoint.
- */
+/** The durable half of the reflection turn: the short line that becomes its prompt message. The ~250-token contract above rides the same request as a request-local transient instead of being this text, so it is never written to history. What stays in the transcript is this one line - enough for a later reader (or a rebuilt context) to see that a reflection checkpoint happened, without accumulating a copy of the contract per checkpoint. */
 const REFLECTION_TURN_PROMPT = "Reflection checkpoint: the unit of work above has ended.";
 
-/**
- * Triggers that justify spending an extra provider turn — the demand signals `analyzeCompletedTurn`
- * raises from what actually happened in a completed turn.
- *
- * `root-turn` is deliberately absent: buying a reflection turn on that would make every single turn
- * cost two.
- */
+/** Triggers that justify spending an extra provider turn — the demand signals `analyzeCompletedTurn` raises from what actually happened in a completed turn. `root-turn` is deliberately absent: buying a reflection turn on that would make every single turn cost two. */
 const REFLECTION_TURN_WORTHY_TRIGGERS = new Set<CurrentTurnReflectionTrigger>([
 	"complex",
 	"corrective",
@@ -449,10 +431,7 @@ export class ReflectionController {
 		return this.cueStateCache;
 	}
 
-	/**
-	 * A cue that still owns its durable claim: queued but undelivered (`pending`/`due`), or delivered
-	 * on a run this controller is still settling (`consumed` under our own run token).
-	 */
+	/** A cue that still owns its durable claim: queued but undelivered (`pending`/`due`), or delivered on a run this controller is still settling (`consumed` under our own run token). */
 	private ownsLiveClaim(current: CurrentTurnReflectionCueState | undefined): boolean {
 		if (!current) return false;
 		if (current.status === "pending" || current.status === "due") return true;
@@ -652,17 +631,7 @@ export class ReflectionController {
 		return false;
 	}
 
-	/**
-	 * Attach or coalesce evidence into the single logical cue slot.
-	 *
-	 * `readyForDelivery` records WHERE the caller sits relative to the work the evidence describes,
-	 * and is the only thing that decides when the cue may reach the provider. A caller at a
-	 * completed-work boundary (`queueCurrentTurnCue`, fed by `analyzeCompletedTurn` at `agent_end`)
-	 * attaches a `due` cue; a caller at the START of a root turn (`queueExternalRootTurnCue`) attaches
-	 * a `pending` one, which `finishCurrentTurnCue` promotes when that turn's own work ends.
-	 * `due` always wins a merge: once a unit of work has ended, later accumulation into the same slot
-	 * cannot un-end it and must not push delivery out to the following turn.
-	 */
+	/** Attach or coalesce evidence into the single logical cue slot. `readyForDelivery` records WHERE the caller sits relative to the work the evidence describes, and is the only thing that decides when the cue may reach the provider. A caller at a completed-work boundary (`queueCurrentTurnCue`, fed by `analyzeCompletedTurn` at `agent_end`) attaches a `due` cue; a caller at the START of a root turn (`queueExternalRootTurnCue`) attaches a `pending` one, which `finishCurrentTurnCue` promotes when that turn's own work ends. `due` always wins a merge: once a unit of work has ended, later accumulation into the same slot cannot un-end it and must not push delivery out to the following turn. */
 	private attachCurrentTurnCue(
 		trigger: CurrentTurnReflectionTrigger,
 		options: { readyForDelivery: boolean },
@@ -707,12 +676,7 @@ export class ReflectionController {
 		}
 	}
 
-	/**
-	 * Persist one logical ordinary cue without exposing claim metadata to callers.
-	 *
-	 * Called only from a COMPLETED-work boundary (`AgentSession`'s `agent_end` handling, with evidence
-	 * projected by {@link analyzeCompletedTurn}), so the cue it attaches is immediately deliverable.
-	 */
+	/** Persist one logical ordinary cue without exposing claim metadata to callers. Called only from a COMPLETED-work boundary (`AgentSession`'s `agent_end` handling, with evidence projected by {@link analyzeCompletedTurn}), so the cue it attaches is immediately deliverable. */
 	queueCurrentTurnCue(trigger: CurrentTurnReflectionTrigger): boolean {
 		// The reflection turn's own completion is not evidence. Without this, a reflection turn that
 		// wrote to memory would analyze as `durable` and queue the cue that buys the NEXT reflection
@@ -722,14 +686,7 @@ export class ReflectionController {
 		return outcome === "attached" || outcome === "replaced-stale";
 	}
 
-	/**
-	 * Open the ONE extra provider turn a completed unit of work may buy, returning its prompt text, or
-	 * `undefined` when the work bought none.
-	 *
-	 * A turn is bought only by a `due` cue carrying real evidence ({@link REFLECTION_TURN_WORTHY_TRIGGERS}).
-	 * A cue holding nothing but `root-turn` sits and waits: it costs nothing, and it merges with whatever
-	 * evidence a later turn produces. Callers MUST pair this with {@link endReflectionTurn}.
-	 */
+	/** Open the ONE extra provider turn a completed unit of work may buy, returning its prompt text, or `undefined` when the work bought none. A turn is bought only by a `due` cue carrying real evidence ({@link REFLECTION_TURN_WORTHY_TRIGGERS}). A cue holding nothing but `root-turn` sits and waits: it costs nothing, and it merges with whatever evidence a later turn produces. Callers MUST pair this with {@link endReflectionTurn}. */
 	beginDueReflectionTurn(): string | undefined {
 		if (this.reflectionTurnInFlight) return undefined;
 		if (!this.synchronizeCurrentTurnCueWithSettings()) return undefined;
@@ -745,33 +702,13 @@ export class ReflectionController {
 		this.reflectionTurnInFlight = false;
 	}
 
-	/**
-	 * Root-turn entrypoint: reconcile installed runtime/policy state and atomically attach any exact
-	 * version claim to the same provider cue. Fail-safe state faults degrade to an ordinary root cue.
-	 *
-	 * Called at the START of an external root turn, so what it attaches is `pending`, not deliverable:
-	 * the work this cue will ask the model to reflect on has not happened yet. `finishCurrentTurnCue`
-	 * promotes it the moment that work ends.
-	 */
+	/** Root-turn entrypoint: reconcile installed runtime/policy state and atomically attach any exact version claim to the same provider cue. Fail-safe state faults degrade to an ordinary root cue. Called at the START of an external root turn, so what it attaches is `pending`, not deliverable: the work this cue will ask the model to reflect on has not happened yet. `finishCurrentTurnCue` promotes it the moment that work ends. */
 	queueExternalRootTurnCue(): ReflectionCueAttachOutcome {
 		if (!this.synchronizeCurrentTurnCueWithSettings()) return "disabled";
 		return this.attachCurrentTurnCue("root-turn", { readyForDelivery: false });
 	}
 
-	/**
-	 * Preview one request-local provider-only cue, and ONLY inside the dedicated reflection turn
-	 * ({@link beginDueReflectionTurn}) on a cue whose work has already ended (`due`).
-	 *
-	 * The reflection turn is the cue's ONLY delivery path — there is deliberately no piggyback onto an
-	 * ordinary request. Every other state is invisible here, each for its own reason. A `pending` cue
-	 * belongs to work still in flight; offering it would put a ~250-token MUST-protocol directive on
-	 * every provider request of that run, N copies for one unit of work, asking the model to reflect on
-	 * work it has not finished. A `consumed` cue was already carried by the accepted request that
-	 * consumed it, so re-offering it on the reflection turn's own continuation requests would restore
-	 * exactly that per-request cost. And a `due` cue outside a reflection turn is one whose work bought
-	 * no extra turn (no evidence beyond `root-turn`, or the run was aborted); it waits for evidence
-	 * rather than attaching itself to the next unrelated request.
-	 */
+	/** Preview one request-local provider-only cue, and ONLY inside the dedicated reflection turn ({@link beginDueReflectionTurn}) on a cue whose work has already ended (`due`). The reflection turn is the cue's ONLY delivery path — there is deliberately no piggyback onto an ordinary request. Every other state is invisible here, each for its own reason. A `pending` cue belongs to work still in flight; offering it would put a ~250-token MUST-protocol directive on every provider request of that run, N copies for one unit of work, asking the model to reflect on work it has not finished. A `consumed` cue was already carried by the accepted request that consumed it, so re-offering it on the reflection turn's own continuation requests would restore exactly that per-request cost. And a `due` cue outside a reflection turn is one whose work bought no extra turn (no evidence beyond `root-turn`, or the run was aborted); it waits for evidence rather than attaching itself to the next unrelated request. */
 	previewCurrentTurnCue(): CurrentTurnReflectionCuePlan | undefined {
 		const current = this.getCurrentTurnCueState();
 		if (!current || !this.isAutomaticReflectionEnabled()) return undefined;
@@ -850,12 +787,7 @@ export class ReflectionController {
 		};
 	}
 
-	/**
-	 * The authoritative end-of-work boundary, called by AgentSession at every `agent_end`.
-	 *
-	 * Settle an accepted claim and promote pending work to due after the terminal attempt.
-	 * A retry keeps pending evidence in place and releases a consumed claim for redelivery.
-	 */
+	/** The authoritative end-of-work boundary, called by AgentSession at every `agent_end`. Settle an accepted claim and promote pending work to due after the terminal attempt. A retry keeps pending evidence in place and releases a consumed claim for redelivery. */
 	finishCurrentTurnCue(_messages: AgentMessage[], options: { willRetry: boolean }): void {
 		// The run answered its owner turn; a later run cannot treat these statements as its own request.
 		if (!options.willRetry) this.ownerEvidence.endOwnerTurn();
@@ -991,11 +923,7 @@ export class ReflectionController {
 		return `\n- Owner evidence sources this session (cite by id; quote verbatim):\n${lines.join("\n")}`;
 	}
 
-	/**
-	 * Admit cited, stated owner preferences through the existing learning gate and durable receipt owner.
-	 * Current-value evidence timestamps fence superseded replays; inferred values cannot replace explicit/legacy ones.
-	 * Only the successful storage receipt establishes an apply; failed commits preserve the previous evidence fence.
-	 */
+	/** Admit cited, stated owner preferences through the existing learning gate and durable receipt owner. Current-value evidence timestamps fence superseded replays; inferred values cannot replace explicit/legacy ones. Only the successful storage receipt establishes an apply; failed commits preserve the previous evidence fence. */
 	async admitUserPreference(request: UserPreferenceAdmissionRequest): Promise<UserPreferenceAdmissionResult> {
 		const guard = this.applicationContext.getStore()?.guard ?? this.captureLearningContext();
 		const contextFailure = guard();
@@ -1273,19 +1201,7 @@ export class ReflectionController {
 		);
 	}
 
-	/**
-	 * Run an explicit LLM completion fully ISOLATED from the main session for bounded host-owned
-	 * consumers. Automatic reflection never reaches this primitive.
-	 *
-	 * Isolation invariants (audited by codex): builds fresh context (no main history), defaults to no
-	 * tools, and sends only synthetic routing and thread identities (see {@link isolatedProviderSession}).
-	 * A tool-enabled call receives only caller-owned tools and hooks,
-	 * and applies a turn bound only when its owner explicitly supplies one. It cannot mutate `agent.state.messages`, append session entries, or touch the
-	 * foreground tool registry. Mirrors `generateSummary()`'s one-shot mechanics otherwise.
-	 *
-	 * Returns the result even on an error/aborted stop reason; the explicit caller decides whether to
-	 * act, and a model-level error is returned rather than thrown.
-	 */
+	/** Run an explicit LLM completion fully ISOLATED from the main session for bounded host-owned consumers. Automatic reflection never reaches this primitive. Isolation invariants (audited by codex): builds fresh context (no main history), defaults to no tools, and sends only synthetic routing and thread identities (see {@link isolatedProviderSession}). A tool-enabled call receives only caller-owned tools and hooks, and applies a turn bound only when its owner explicitly supplies one. It cannot mutate `agent.state.messages`, append session entries, or touch the foreground tool registry. Mirrors `generateSummary()`'s one-shot mechanics otherwise. Returns the result even on an error/aborted stop reason; the explicit caller decides whether to act, and a model-level error is returned rather than thrown. */
 	async runIsolatedCompletion(opts: IsolatedCompletionOptions): Promise<IsolatedCompletionResult> {
 		const ownerId = this.deps.getSessionManager().getSessionId();
 		const runtimeLease = await runtimeGenerationAdmission(this.deps.getAgentDir()).admitWork({
@@ -1564,15 +1480,7 @@ export class ReflectionController {
 		return this.deps.getMemoryManager().buildSystemPromptBlockFresh().trim();
 	}
 
-	/**
-	 * Explicit compatibility/application seam for an owner-invoked structured reflection pass. This
-	 * method can make an isolated provider request, so automatic current-turn reflection never calls
-	 * it. Demand-gates (zero-I/O), applies resulting writes through the bundled `memory` tool, and
-	 * accounts the explicitly requested pass through the spawned-usage surface.
-	 *
-	 * Returns `null` when the gate skips (or in a child session, which must not learn). The whole pass
-	 * is best-effort: a model/parse error yields no writes, never throws into the caller.
-	 */
+	/** Explicit compatibility/application seam for an owner-invoked structured reflection pass. This method can make an isolated provider request, so automatic current-turn reflection never calls it. Demand-gates (zero-I/O), applies resulting writes through the bundled `memory` tool, and accounts the explicitly requested pass through the spawned-usage surface. Returns `null` when the gate skips (or in a child session, which must not learn). The whole pass is best-effort: a model/parse error yields no writes, never throws into the caller. */
 	async runReflectionPass(input: {
 		signals: DemandSignals;
 		recentTurnText: string;
@@ -1645,13 +1553,7 @@ export class ReflectionController {
 		}
 	}
 
-	/**
-	 * The single gate-and-audit path for every model-proposed durable write: reflection completions
-	 * and a background learner's returned proposals both land here, so a write is decided by the
-	 * learning gate, held by the skill-overlap audit when it duplicates, applied through the same
-	 * owner paths, and audited with a rollback plan regardless of who proposed it. Returns one
-	 * outcome per supplied write, in order.
-	 */
+	/** The single gate-and-audit path for every model-proposed durable write: reflection completions and a background learner's returned proposals both land here, so a write is decided by the learning gate, held by the skill-overlap audit when it duplicates, applied through the same owner paths, and audited with a rollback plan regardless of who proposed it. Returns one outcome per supplied write, in order. */
 	private async _applyGatedWrites(
 		writes: readonly ReflectionWrite[],
 		context: {
@@ -1902,13 +1804,7 @@ export class ReflectionController {
 		return outcomes;
 	}
 
-	/**
-	 * Apply a background learner's returned durable-write proposals. The learner process is a
-	 * read-only worker; its output is untrusted, so each entry is re-validated by the same bounded
-	 * parser reflection uses, then decided and audited by the same gate under `auto-learn-<runId>`
-	 * attribution. An entry without an `outcome` was refused by the validator and is reported, never
-	 * silently dropped.
-	 */
+	/** Apply a background learner's returned durable-write proposals. The learner process is a read-only worker; its output is untrusted, so each entry is re-validated by the same bounded parser reflection uses, then decided and audited by the same gate under `auto-learn-<runId>` attribution. An entry without an `outcome` was refused by the validator and is reported, never silently dropped. */
 	async applyLearnerWrites(
 		rawWrites: readonly unknown[],
 		options: { runId: string; guard?: LearningApplicationGuard },
@@ -1955,24 +1851,12 @@ export class ReflectionController {
 		return getLearningAuditSnapshots(this.deps.getSessionManager().getEntries());
 	}
 
-	/**
-	 * Roll back one applied durable learning change by executing the inverse operation recorded in
-	 * its audit record (memory ops run through the same bundled memory-tool path as the original
-	 * apply; promoted skills are archived). Appends a linked "rollback" audit record on success so
-	 * the change history stays complete. Concurrent requests share the inverse operation; a stored
-	 * rollback receipt prevents later replay. An inverse whose receipt failed remains uncertain.
-	 */
+	/** Roll back one applied durable learning change by executing the inverse operation recorded in its audit record (memory ops run through the same bundled memory-tool path as the original apply; promoted skills are archived). Appends a linked "rollback" audit record on success so the change history stays complete. Concurrent requests share the inverse operation; a stored rollback receipt prevents later replay. An inverse whose receipt failed remains uncertain. */
 	rollbackLearningWrite(auditId: string): Promise<{ ok: boolean; reason: string }> {
 		return this.rollbacks.rollback(auditId);
 	}
 
-	/**
-	 * Apply one reflection write through the bundled `memory` tool. `memory_replace`/`memory_remove`
-	 * don't carry a target file, so we try MEMORY.md first and fall back to USER.md when the substring
-	 * isn't found there. Never throws (reflection must never break a turn); returns whether the write
-	 * actually applied so callers that MUST know — rollback's once-only accounting — can react instead
-	 * of recording a success that never happened.
-	 */
+	/** Apply one reflection write through the bundled `memory` tool. `memory_replace`/`memory_remove` don't carry a target file, so we try MEMORY.md first and fall back to USER.md when the substring isn't found there. Never throws (reflection must never break a turn); returns whether the write actually applied so callers that MUST know — rollback's once-only accounting — can react instead of recording a success that never happened. */
 	private _applyReflectionWrite(
 		write: PreparedWrite,
 		signal?: AbortSignal,
@@ -2133,16 +2017,7 @@ export class ReflectionController {
 		return { applied: false };
 	}
 
-	/**
-	 * The same skill_audit overlap check the model-invoked `skillify` tool enforces
-	 * (tools/skillify.ts → tools/skill-audit.ts's `runSkillAudit`), run before an AUTOMATIC promotion
-	 * so the reflection engine can never silently write a near-duplicate SKILL.md. Reuses the audit
-	 * seam unchanged (never duplicated) against the same already-loaded skills universe skillify
-	 * compares a draft against. Returns a block reason when the draft overlaps an existing skill above
-	 * the audit's own similarity threshold, or when the audit itself fails (the promotion is held, not
-	 * written unaudited); undefined when clear to promote. Never throws — mirrors every other
-	 * best-effort check in this file.
-	 */
+	/** The same skill_audit overlap check the model-invoked `skillify` tool enforces (tools/skillify.ts → tools/skill-audit.ts's `runSkillAudit`), run before an AUTOMATIC promotion so the reflection engine can never silently write a near-duplicate SKILL.md. Reuses the audit seam unchanged (never duplicated) against the same already-loaded skills universe skillify compares a draft against. Returns a block reason when the draft overlaps an existing skill above the audit's own similarity threshold, or when the audit itself fails (the promotion is held, not written unaudited); undefined when clear to promote. Never throws — mirrors every other best-effort check in this file. */
 	private _checkSkillPromotionOverlap(write: {
 		name: string;
 		description: string;
@@ -2150,7 +2025,7 @@ export class ReflectionController {
 	}): { reasonCode: string; note: string } | undefined {
 		try {
 			const cwd = this.deps.getCwd?.() ?? process.cwd();
-			const audit = runSkillAudit(
+			const audit = runSkillAuditViaPort(
 				cwd,
 				write,
 				this.deps.getSkillsForAudit?.(),

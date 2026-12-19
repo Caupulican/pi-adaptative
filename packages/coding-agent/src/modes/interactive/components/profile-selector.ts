@@ -1,6 +1,6 @@
 import type { SelectItem } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
-import type { NormalizedProfile } from "../../../core/profile-registry.ts";
+import type { NormalizedProfile } from "../../../core/settings/profile-registry.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { BorderedSelectListComponent } from "./selector-list.ts";
 

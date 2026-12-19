@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { asRecord } from "@caupulican/pi-ai/value-guards";
+import type { PolicyPackRef } from "../../kernel/hooks.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
-import type { PolicyPackRef } from "../hooks/index.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 import { PolicyPackDigestMismatchError } from "./policy-pack.ts";
 import type {

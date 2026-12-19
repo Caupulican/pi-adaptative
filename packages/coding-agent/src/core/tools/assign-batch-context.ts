@@ -1,5 +1,9 @@
 /** Correlates sibling assign calls within one host-owned assistant batch. */
-import { bindToolCallBatch, currentToolCallBatch } from "../../kernel/tool-call-batch.ts";
+import { currentToolCallBatch } from "../../kernel/tool-call-batch.ts";
+import { createAssignBatchBinder } from "../../kernel/tool-contracts/tool-helper-contracts.ts";
+
+export { createAssignBatchBinder };
+
 import { raceAbort } from "../../kernel/tool-contracts/abortable-queue-wait.ts";
 import { ASSIGN_TOOL_NAME } from "../../kernel/tool-contracts/assign-tool-name.ts";
 import type { AgentToolCall } from "../../kernel/types.ts";
@@ -11,21 +15,6 @@ type Slot = {
 	agentId?: string;
 };
 const slotsByBatch = new WeakMap<Batch, Map<string, Slot>>();
-
-/** A bridge creates one binder per execution. Calls that reach it in one microtask share a cohort. */
-export function createAssignBatchBinder() {
-	let cohort: AgentToolCall[] | undefined;
-	return (signal: AbortSignal, call: AgentToolCall): AbortSignal => {
-		if (!cohort) {
-			cohort = [];
-			queueMicrotask(() => {
-				cohort = undefined;
-			});
-		}
-		cohort.push(call);
-		return bindToolCallBatch(signal, cohort);
-	};
-}
 
 export function assignBatchContext(callId: string, signal?: AbortSignal) {
 	const batch = currentToolCallBatch(signal);

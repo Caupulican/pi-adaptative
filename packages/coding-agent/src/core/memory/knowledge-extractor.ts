@@ -4,7 +4,7 @@ import { Type } from "typebox";
 import type { AccountingOrigin, RequestSpendBudget } from "../../kernel/cost-contracts.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
 import type { AgentTool } from "../../kernel/types.ts";
-import type { SessionSemanticUsageDelivery } from "../cost/semantic-usage-delivery.ts";
+import type { SessionSemanticUsageDeliveryContract as SessionSemanticUsageDelivery } from "../../kernel/usage-delivery-contracts.ts";
 import { isCompleteOwnerSource, type OwnerEvidenceRecord } from "../learning/owner-evidence-ledger.ts";
 import type { OwnerEvidenceWindow } from "../learning/owner-evidence-window.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";

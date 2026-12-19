@@ -7,7 +7,7 @@
  */
 
 import type { AgentTool, ExecutionContext } from "../../kernel/index.ts";
-import { wrapToolDefinition } from "../tools/tool-definition-wrapper.ts";
+import { wrapToolDefinitionViaPort } from "../execution/runtime-ports.ts";
 import { applyExtensionSessionHeal, extensionSessionScopeFor } from "./extension-session-scope.ts";
 import type { ExtensionRunner } from "./runner.ts";
 import type { RegisteredTool } from "./types.ts";
@@ -29,7 +29,9 @@ export function wrapRegisteredTool(
 		registeredTool.sourceInfo.path,
 		extensionSessionScopeFor(runner),
 	);
-	return wrapToolDefinition(definition, () => runner.createToolContext(registeredTool, getExecutionContext?.()));
+	return wrapToolDefinitionViaPort(definition, () =>
+		runner.createToolContext(registeredTool, getExecutionContext?.()),
+	);
 }
 
 /**

@@ -1,6 +1,6 @@
 import type { GateOutcomeKind } from "../../kernel/autonomy-contracts.ts";
-import { formatStatusCostSummary, type SessionCostSummary } from "../cost/cost-summary.ts";
-import { interfaceText } from "../language/interface-text.ts";
+import { interfaceText } from "../../kernel/interface-text-port.ts";
+import { getL2bRuntimePort, type SessionCostSummaryRef as SessionCostSummary } from "../../kernel/l2b-runtime-ports.ts";
 
 export interface AutonomyStatusSnapshot {
 	latestRoute?: { tier: string; reasonCode: string; risk?: string };
@@ -97,7 +97,7 @@ export function formatAutonomyStatus(args: AutonomyStatusSnapshot): string {
 	}
 
 	if (args.costSummary) {
-		parts.push(`Costs: ${formatStatusCostSummary(args.costSummary)}`);
+		parts.push(`Costs: ${getL2bRuntimePort().formatStatusCostSummary(args.costSummary)}`);
 	}
 
 	if (args.activeGoal) {

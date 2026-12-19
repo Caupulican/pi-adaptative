@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import nodePath from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { interfaceText } from "../../kernel/interface-text-port.ts";
 import type { SessionEntry } from "../../kernel/node.ts";
 import type { NestedCallPurpose } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import {
@@ -12,9 +13,8 @@ import type { ShellCommandDialect } from "../../kernel/tool-contracts/shell-comm
 import { MAX_TOOL_FAILURE_DIAGNOSTIC_CHARS } from "../../kernel/tool-failure-memory.ts";
 import { pathContains } from "../../kernel/utils/paths.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { interfaceText } from "../language/interface-text.ts";
-import { matchToolkitScript, type ToolkitScript } from "../toolkit/script-registry.ts";
 import { expandPath } from "../util/path-utils.ts";
+import { matchToolkitScript, type ToolkitScript } from "../util/script-registry.ts";
 import { DELEGATION_ACTIONS, OWN_WAIT_ACTIONS, THIRD_PARTY_READ_ONLY_ACTIONS } from "./harness-action-tables.ts";
 
 /**

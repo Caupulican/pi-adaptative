@@ -1,4 +1,4 @@
-import type { AutoLearnSettings, AutonomyMode } from "../settings/settings-schema.ts";
+import type { AutoLearnSettings, AutonomyMode } from "../../kernel/settings-contracts.ts";
 
 /** Current settings read by learning, collection, and their diagnostics. */
 export interface AutoLearnSettingsSource {

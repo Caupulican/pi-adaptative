@@ -2,7 +2,6 @@ import { join } from "node:path";
 import { expect } from "vitest";
 import { getBundledResourcesDir } from "../../../../src/config.ts";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
-import { OUTWARD_DRAFT_CUSTOM_TYPE, type OutwardDraftRecord } from "../../../../src/core/agent-session-edge.ts";
 import { piChatExtension } from "../../../../src/core/chat/extension.ts";
 import { sessionMeshId } from "../../../../src/core/chat/identity.ts";
 import type { AgentSendResult } from "../../../../src/core/chat/mesh.ts";
@@ -18,6 +17,10 @@ import type { ExtensionRunner } from "../../../../src/core/extensions/runner.ts"
 import { emitSessionShutdownEvent } from "../../../../src/core/extensions/runner.ts";
 import type { ExtensionUIContext } from "../../../../src/core/extensions/types.ts";
 import { HARNESS_NOTICE_CUSTOM_TYPE } from "../../../../src/core/harness-notice.ts";
+import {
+	OUTWARD_DRAFT_CUSTOM_TYPE,
+	type OutwardDraftRecord,
+} from "../../../../src/core/orchestration/agent-session-edge.ts";
 import { ORCHESTRATION_SCHEMA_VERSION } from "../../../../src/core/orchestration/contracts.ts";
 import { OrchestrationProfileStore } from "../../../../src/core/orchestration/profile-store.ts";
 import type { Settings } from "../../../../src/core/settings/settings-schema.ts";

@@ -5,7 +5,7 @@ import {
 	unregisterOAuthProviders,
 } from "@caupulican/pi-ai/oauth";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AuthStorage } from "../src/core/auth-storage.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 
 const source = "offline-fresh-login-cancellation";
 const providerId = "fixture-oauth-login";

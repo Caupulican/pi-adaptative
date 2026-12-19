@@ -1,13 +1,13 @@
 /** Grounds model-proposed goal work in the original owner input admitted to the current run. */
 
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
+import { ownerMessagesNewestFirst } from "../../kernel/turn-origin.ts";
 import { textContentPrefix } from "../context/message-text.ts";
 import type { OwnerEvidenceLedger, OwnerEvidenceRecord, OwnerWords } from "../learning/owner-evidence-ledger.ts";
 import { ownerRequestForJudge, ownerTypedText, programOverOwnerWords } from "../security/owner-paste-boundary.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { ACCEPT_AT, noulProbability } from "../system-one/answer-acceptance.ts";
 import type { ClarificationDecisionEngine } from "../system-one/clarification.ts";
-import { ownerMessagesNewestFirst } from "../turn-origin.ts";
 import { evaluateGoalJudgment } from "./goal-judgment.ts";
 import { parseExplicitChatGoal } from "./natural-language-goal.ts";
 

@@ -1,47 +1,39 @@
+import {
+	CONTINUOUS_CHAT_DATE_TOOL_NAME,
+	CONTINUOUS_CHAT_NAVIGATION_TOOL_NAMES,
+	CONTINUOUS_CHAT_ZOOM_TOOL_NAME,
+	lendsMemoryReadTool,
+	ROOT_MEMORY_HISTORY_ACTIONS,
+	ROOT_MEMORY_LIST_ACTION,
+	ROOT_MEMORY_READ_ACTIONS,
+	ROOT_MEMORY_TOOL_NAME,
+	type RootMemoryHistoryAction,
+	WORKER_CHAT_NAVIGATION_TOOL_NAME_SET,
+	WORKER_MEMORY_BROKER_TOOL_NAME_SET,
+	WORKER_MEMORY_BROKER_TOOL_NAMES,
+	WORKER_MEMORY_READ_TOOL_NAME,
+	WORKER_ROOT_MEMORY_TOOL_NAMES,
+} from "../../kernel/tool-contracts/tool-names.ts";
+import type { AgentToolResult } from "../../kernel/types.ts";
 import type { MemoryPromptBudget } from "../context/memory-prompt-budget.ts";
-import type { AgentToolResult } from "../extensions/types.ts";
 import type { KnowledgeProjection } from "./knowledge-projection.ts";
 
-/** Root memory owns mutation and lifecycle: the root `memory` tool is never a worker's. */
-export const ROOT_MEMORY_TOOL_NAME = "memory";
-export const WORKER_MEMORY_READ_TOOL_NAME = "memory_read";
-/** The continuous chat's read-only navigation: a worker holds it through the broker, never as a mutating tool. */
-export const CONTINUOUS_CHAT_ZOOM_TOOL_NAME = "zoom";
-export const CONTINUOUS_CHAT_DATE_TOOL_NAME = "date";
-export const CONTINUOUS_CHAT_NAVIGATION_TOOL_NAMES = [
-	CONTINUOUS_CHAT_ZOOM_TOOL_NAME,
+export {
 	CONTINUOUS_CHAT_DATE_TOOL_NAME,
-] as const;
-/** Every read tool a worker holds through the memory broker. None of them changes memory. */
-export const WORKER_MEMORY_BROKER_TOOL_NAMES = [
+	CONTINUOUS_CHAT_NAVIGATION_TOOL_NAMES,
+	CONTINUOUS_CHAT_ZOOM_TOOL_NAME,
+	lendsMemoryReadTool,
+	ROOT_MEMORY_HISTORY_ACTIONS,
+	ROOT_MEMORY_LIST_ACTION,
+	ROOT_MEMORY_READ_ACTIONS,
+	ROOT_MEMORY_TOOL_NAME,
+	type RootMemoryHistoryAction,
+	WORKER_CHAT_NAVIGATION_TOOL_NAME_SET,
+	WORKER_MEMORY_BROKER_TOOL_NAME_SET,
+	WORKER_MEMORY_BROKER_TOOL_NAMES,
 	WORKER_MEMORY_READ_TOOL_NAME,
-	...CONTINUOUS_CHAT_NAVIGATION_TOOL_NAMES,
-] as const;
-export const WORKER_CHAT_NAVIGATION_TOOL_NAME_SET: ReadonlySet<string> = new Set(CONTINUOUS_CHAT_NAVIGATION_TOOL_NAMES);
-export const WORKER_MEMORY_BROKER_TOOL_NAME_SET: ReadonlySet<string> = new Set(WORKER_MEMORY_BROKER_TOOL_NAMES);
-/** Root-only memory tools: a worker never holds these, whatever its grant names. */
-export const WORKER_ROOT_MEMORY_TOOL_NAMES: ReadonlySet<string> = new Set([ROOT_MEMORY_TOOL_NAME]);
-
-/** Root memory authority may lend its read-only broker tools; the root mutator never crosses lanes. */
-export function lendsMemoryReadTool(surface: readonly string[], tool: string): boolean {
-	return (
-		WORKER_MEMORY_BROKER_TOOL_NAME_SET.has(tool) &&
-		(surface.includes(tool) ||
-			surface.includes(ROOT_MEMORY_TOOL_NAME) ||
-			surface.includes(CONTINUOUS_CHAT_ZOOM_TOOL_NAME))
-	);
-}
-
-/**
- * The one read/write partition of the root `memory` tool's actions. The history actions are offered in both
- * memory systems (alone in ICM); `list` and the writes belong to OKF's curated stores. The tool schemas, the
- * capability classifier and reflection's durable-write signal all derive from these lists.
- */
-export const ROOT_MEMORY_HISTORY_ACTIONS = ["history_search", "history_source", "history_expand"] as const;
-export type RootMemoryHistoryAction = (typeof ROOT_MEMORY_HISTORY_ACTIONS)[number];
-export const ROOT_MEMORY_LIST_ACTION = "list";
-/** Actions that only read memory: the curated listing and the history reads. */
-export const ROOT_MEMORY_READ_ACTIONS = [ROOT_MEMORY_LIST_ACTION, ...ROOT_MEMORY_HISTORY_ACTIONS] as const;
+	WORKER_ROOT_MEMORY_TOOL_NAMES,
+};
 /** Actions that change durable memory. */
 export const ROOT_MEMORY_WRITE_ACTIONS = ["add", "replace", "remove"] as const;
 

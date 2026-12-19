@@ -15,9 +15,9 @@ import { ExpertOutcomeRecorder } from "../expert-routing/outcome-recorder.ts";
 import { ExpertOutcomeStore } from "../expert-routing/outcome-store.ts";
 import { ExpertSelectionService } from "../expert-routing/service.ts";
 import type { RouteChoiceJudge } from "../expert-routing/system-one-choice.ts";
-import type { ModelRegistry } from "../model-registry.ts";
 import type { ModelAdaptationStore } from "../models/adaptation-store.ts";
 import type { FitnessStore } from "../models/fitness-store.ts";
+import type { ModelRegistry } from "../models/model-registry.ts";
 import {
 	ObjectiveExecutionController,
 	type ObjectiveExecutionControllerDeps,

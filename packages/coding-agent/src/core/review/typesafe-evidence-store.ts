@@ -1,9 +1,7 @@
 import { dirname } from "node:path";
+import { type ArtifactStore, isMissingArtifactMarker } from "../../kernel/l2b-context-ports.ts";
+import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { legacyBotSystemOneEvidenceDir } from "../bots/bot-home.ts";
-import { type ArtifactStore, createFileArtifactStore, isMissingArtifactMarker } from "../context/context-artifacts.ts";
-import { withSessionBundleAdmission } from "../orchestration/session-bundle-lifecycle.ts";
-import { sessionStorageRootsOfDir } from "../orchestration-homes.ts";
 import { type OrchestrationHome, typeSafeEvidenceDir } from "../storage/agent-paths.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
 
@@ -72,8 +70,8 @@ export class TypeSafeEvidenceStore {
 		getTurnIndex?: () => number,
 	): TypeSafeEvidenceStore {
 		return new TypeSafeEvidenceStore(
-			createFileArtifactStore({ baseDir: typeSafeEvidenceDir(home, parentSessionId) }),
-			(operation) => withSessionBundleAdmission(home, parentSessionId, operation),
+			getL2bRuntimePort().createFileArtifactStore({ baseDir: typeSafeEvidenceDir(home, parentSessionId) }),
+			(operation) => getL2bRuntimePort().withSessionBundleAdmission(home, parentSessionId, operation),
 			[...new Set(lineageIds)]
 				.filter((id) => id !== parentSessionId)
 				.map((id) => TypeSafeEvidenceStore.file(home, id)),
@@ -107,15 +105,18 @@ export class TypeSafeEvidenceStore {
 		const legacyDir =
 			sessionFile === undefined
 				? undefined
-				: legacyBotSystemOneEvidenceDir(
+				: getL2bRuntimePort().legacyBotSystemOneEvidenceDir(
 						agentDir,
-						sessionStorageRootsOfDir(agentDir, dirname(sessionFile)).orchestrationHome,
+						getL2bRuntimePort().sessionStorageRootsOfDir(agentDir, dirname(sessionFile)).orchestrationHome,
 					);
 		if (legacyDir === undefined) return bundle;
 		return new TypeSafeEvidenceStore(
 			bundle.artifacts,
 			bundle.admit,
-			[...bundle.inherited, new TypeSafeEvidenceStore(createFileArtifactStore({ baseDir: legacyDir }))],
+			[
+				...bundle.inherited,
+				new TypeSafeEvidenceStore(getL2bRuntimePort().createFileArtifactStore({ baseDir: legacyDir })),
+			],
 			turnIndexProvider,
 		);
 	}

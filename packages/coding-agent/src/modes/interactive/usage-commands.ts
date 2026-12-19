@@ -24,7 +24,7 @@ import {
 	type UsageOverview,
 	type UsageOverviewRegistry,
 } from "../../core/provider-admission/usage-overview.ts";
-import { isForegroundTurnLive } from "../../core/slash-commands.ts";
+import { isForegroundTurnLive } from "../../kernel/slash-commands.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import { stripAnsi } from "../../utils/ansi.ts";
 import { BorderedLoader } from "./components/bordered-loader.ts";

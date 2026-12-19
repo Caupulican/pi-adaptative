@@ -1,4 +1,7 @@
-import { type OrdinaryWorkStopEvidence, ordinaryReportEligible } from "../../../src/core/ordinary-work-policy.ts";
+import {
+	type OrdinaryWorkStopEvidence,
+	ordinaryReportEligible,
+} from "../../../src/core/orchestration/ordinary-work-policy.ts";
 import type { ScriptedJudgment, SystemOneDecodedRequest } from "./session-fixture.ts";
 
 const DEFAULTS: Readonly<Record<string, ScriptedJudgment>> = {

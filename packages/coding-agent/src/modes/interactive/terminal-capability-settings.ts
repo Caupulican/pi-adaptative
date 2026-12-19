@@ -1,6 +1,6 @@
 /** Configure terminal capabilities before constructing anything that can cache them. */
 import { applyTerminalSettings, type Terminal, TUI } from "@caupulican/pi-tui";
-import type { SettingsManager } from "../../core/settings-manager.ts";
+import type { SettingsManager } from "../../core/settings/settings-manager.ts";
 
 export type TerminalSettings = Pick<
 	SettingsManager,

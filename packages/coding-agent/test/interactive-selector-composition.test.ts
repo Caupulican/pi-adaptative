@@ -11,10 +11,10 @@ import {
 } from "@caupulican/pi-tui";
 import { beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { interfaceLanguage, interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
-import { resolveModelScopeWithDiagnostics } from "../src/core/model-resolver.ts";
 import { resolveRouterCandidatePool } from "../src/core/model-router/candidate-pool.ts";
+import { resolveModelScopeWithDiagnostics } from "../src/core/models/model-resolver.ts";
 import { SessionModelScope } from "../src/core/models/session-model-scope.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
 import { AskQuestionDialog } from "../src/core/tools/ask-question.ts";
 import { KeybindingsManager } from "../src/core/util/keybindings.ts";
 import { BotTeamSelectorComponent } from "../src/modes/interactive/components/bot-team-selector.ts";

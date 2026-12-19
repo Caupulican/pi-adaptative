@@ -1,5 +1,5 @@
 /** Narrows accepted memory to current owner-confirmed values that an admitted request actually exposed. */
-import type { OrdinaryReportingRequirements } from "../ordinary-work-policy.ts";
+import type { OrdinaryReportingRequirementsContract as OrdinaryReportingRequirements } from "../../kernel/context-contracts.ts";
 import type { KnowledgeProjection } from "./knowledge-projection.ts";
 import {
 	isReportingKnowledgeKind,

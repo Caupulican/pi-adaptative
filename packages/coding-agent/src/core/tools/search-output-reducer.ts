@@ -11,7 +11,7 @@
  * that do not carry `path:line` (`-l`, `-c`, `--json`, `--files`, no filename, no line number) are
  * never touched.
  */
-import type { CommandFamilyClassification } from "./command-family.ts";
+import type { CommandFamilyClassification } from "../util/command-family.ts";
 import type { OutputReducer, OutputReductionRequest } from "./output-reduction.ts";
 
 const PATH_ONLY_MODE_FLAGS = new Set([

@@ -1,10 +1,8 @@
-/**
- * Provider projection of continuous chat. A fresh window carries the pinned chat view and live turn messages.
- * An eligible follow-up extends an accepted provider prefix and appends its own state and messages.
- */
+/** Provider projection of continuous chat. A fresh window carries the pinned chat view and live turn messages. An eligible follow-up extends an accepted provider prefix and appends its own state and messages. */
 
 import type { TextContent } from "@caupulican/pi-ai";
 import { modelsAreEqual } from "@caupulican/pi-ai/models";
+import type { ContinuousChatAuditContract as ContinuousChatAudit } from "../../kernel/extension-contracts.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentContextPlanFn } from "../../kernel/loop-config.ts";
 import { immutableHistoryMessage, messageSourceOf } from "../../kernel/message-revision.ts";
@@ -15,7 +13,6 @@ import type { AgentMessage } from "../../kernel/types.ts";
 import type { CustodyTarget } from "../context/cache-custody.ts";
 import { cacheLaneKey } from "../context/cache-observation-recorder.ts";
 import { PATH_ALIAS_LEGEND_CUSTOM_TYPE } from "../context/path-alias-table.ts";
-import type { ContinuousChatAudit } from "../extensions/builtin.ts";
 import { isDiscoveredSkillRecord } from "../util/skill-header-record.ts";
 import type { ContinuousChatCacheTextContent, ContinuousChatViewCache } from "./continuous-chat-cache.ts";
 import { replayableAliasLegend, replayableBodyAliases } from "./continuous-chat-history-aliases.ts";
@@ -45,11 +42,7 @@ export function renderContinuousChatTurnState(handle: Pick<IcmTurnHandle, "start
 	return `Current time: ${new Date(handle.startedAt).toISOString()}`;
 }
 
-/**
- * Splits a `<chat>` view into text blocks of four whole lines. The boundary stops at the last whole block before
- * the first unresolved row. The closing tag and partial remainder remain outside it. Host provenance explicitly
- * represents an empty stable prefix, so a missing boundary never falls back to a guessed stability threshold.
- */
+/** Splits a `<chat>` view into text blocks of four whole lines. The boundary stops at the last whole block before the first unresolved row. The closing tag and partial remainder remain outside it. Host provenance explicitly represents an empty stable prefix, so a missing boundary never falls back to a guessed stability threshold. */
 export function renderContinuousChatViewBlocks(view: string, cache: ContinuousChatViewCache): TextContent[] {
 	const lines = view.split("\n");
 	if (lines.pop() !== VIEW_CLOSING_TAG) throw new TypeError("Continuous-chat view must end with its closing tag.");
@@ -83,10 +76,7 @@ export function renderContinuousChatViewBlocks(view: string, cache: ContinuousCh
 	return blocks;
 }
 
-/**
- * Which ICM projection owns the provider wire: the running chat, or the block installed while the chat is unavailable.
- * Absent when no ICM projection is installed, so the session's own history rides the wire.
- */
+/** Which ICM projection owns the provider wire: the running chat, or the block installed while the chat is unavailable. Absent when no ICM projection is installed, so the session's own history rides the wire. */
 export type ContinuousChatWire = { kind: "chat" } | { kind: "blocked"; reason: string };
 
 /** Blocks every provider request while ICM is selected but its required chat is unavailable. */
@@ -99,10 +89,7 @@ export function createBlockedContinuousChatPlanWrapper(
 	};
 }
 
-/**
- * The frame every request of a turn opens with: the turn view, then the turn's live state. Both carry the turn's start
- * instant as their timestamp.
- */
+/** The frame every request of a turn opens with: the turn view, then the turn's live state. Both carry the turn's start instant as their timestamp. */
 export function continuousChatFrameMessages(
 	handle: Pick<IcmTurnHandle, "boundary" | "startedAt">,
 	stateText: string,
@@ -135,12 +122,7 @@ export interface ContinuousChatRequestSource {
 	host: { turns: Pick<IcmTurnCoordinator, "current" | "birthView"> } | undefined;
 }
 
-/**
- * What a request carries under ICM, split for measurement: the frame (including an accepted retained prefix when
- * present) and the running turn's own messages. Between turns no request is
- * sent; the split then previews the next turn, which opens with the latest pinned view and no messages of its own.
- * Absent when no chat projection owns the wire, so the session's own history is what a request carries.
- */
+/** What a request carries under ICM, split for measurement: the frame (including an accepted retained prefix when present) and the running turn's own messages. Between turns no request is sent; the split then previews the next turn, which opens with the latest pinned view and no messages of its own. Absent when no chat projection owns the wire, so the session's own history is what a request carries. */
 export function splitContinuousChatRequest(
 	source: ContinuousChatRequestSource,
 	messages: readonly AgentMessage[],
@@ -169,9 +151,7 @@ export function splitContinuousChatRequest(
 	};
 }
 
-/**
- * Messages used for rule-delivery deduplication. A retained frame can carry earlier tool results and their rule IDs.
- */
+/** Messages used for rule-delivery deduplication. A retained frame can carry earlier tool results and their rule IDs. */
 export function continuousChatRequestHistory(
 	source: ContinuousChatRequestSource,
 	messages: readonly AgentMessage[],
@@ -180,13 +160,7 @@ export function continuousChatRequestHistory(
 	return split ? [...split.frame, ...split.own] : messages;
 }
 
-/**
- * Where the running turn's own messages begin in the planned history. Before any compaction that is the turn's start
- * message. A continuation that resumed at a compaction summary did not apply it: that summary is pre-turn history the
- * view already carries, so the turn's own messages begin right after it (an index past the end while the turn has none
- * yet). After a host compaction scoped to this turn, the start may be summarized away, so the turn begins at that
- * checkpoint's summary, or at the start entry the checkpoint kept directly before it. Throws rather than guess.
- */
+/** Where the running turn's own messages begin in the planned history. Before any compaction that is the turn's start message. A continuation that resumed at a compaction summary did not apply it: that summary is pre-turn history the view already carries, so the turn's own messages begin right after it (an index past the end while the turn has none yet). After a host compaction scoped to this turn, the start may be summarized away, so the turn begins at that checkpoint's summary, or at the start entry the checkpoint kept directly before it. Throws rather than guess. */
 export function resolveContinuousChatTurnStart(
 	handle: IcmTurnHandle,
 	messages: readonly AgentMessage[],
@@ -218,20 +192,14 @@ export function resolveContinuousChatTurnStart(
 	};
 }
 
-/**
- * The frame a turn's requests carry: the carried head and view the turn's first request noted, else the view and state alone
- * (before that request). One source for the dashboard and the context audit, so both show what the wire carries.
- */
+/** The frame a turn's requests carry: the carried head and view the turn's first request noted, else the view and state alone (before that request). One source for the dashboard and the context audit, so both show what the wire carries. */
 function turnFrame(turn: IcmTurnHandle): AgentMessage[] {
 	return turn.frame === undefined
 		? continuousChatFrameMessages(turn, renderContinuousChatTurnState(turn))
 		: [...turn.frame];
 }
 
-/**
- * The running turn as the context audit shows it: its frame, and the session entry its own messages begin at in `messages`
- * (`getEntryId` reads a persisted message's entry), or why that entry is not known.
- */
+/** The running turn as the context audit shows it: its frame, and the session entry its own messages begin at in `messages` (`getEntryId` reads a persisted message's entry), or why that entry is not known. */
 export function continuousChatTurnAudit(
 	turn: IcmTurnHandle,
 	messages: readonly AgentMessage[],
@@ -284,21 +252,14 @@ function isFrameLegend(message: AgentMessage): boolean {
 	return message.role === "custom" && message.customType === PATH_ALIAS_LEGEND_CUSTOM_TYPE;
 }
 
-/**
- * The frame legend's text as the blocks already sent. Text that extends them adds one block holding its new suffix; any other
- * text starts over. The frame text is append-only, so a turn that grows the legend leaves every block sent before byte-identical.
- */
+/** The frame legend's text as the blocks already sent. Text that extends them adds one block holding its new suffix; any other text starts over. The frame text is append-only, so a turn that grows the legend leaves every block sent before byte-identical. */
 function legendBatches(sent: readonly string[], text: string): string[] {
 	const joined = sent.join("");
 	if (text === joined) return [...sent];
 	return text.startsWith(joined) ? [...sent, text.slice(joined.length)] : [text];
 }
 
-/**
- * The wire form of a carried head. Every record but the last is sent as reconciliation holds it. The last one carries the cache
- * boundary on its last block: a frame legend is sent as `legendBlocks` (one text block per append batch, so a block sent before
- * stays byte-identical as the legend grows, and the previous turn's breakpoint still prefix-matches), any other record as one block.
- */
+/** The wire form of a carried head. Every record but the last is sent as reconciliation holds it. The last one carries the cache boundary on its last block: a frame legend is sent as `legendBlocks` (one text block per append batch, so a block sent before stays byte-identical as the legend grows, and the previous turn's breakpoint still prefix-matches), any other record as one block. */
 function carriedHeadWire(records: readonly AgentMessage[], legendBlocks: readonly string[]): AgentMessage[] {
 	const last = records.at(-1);
 	if (last === undefined) return [];
@@ -311,19 +272,7 @@ function carriedHeadWire(records: readonly AgentMessage[], legendBlocks: readonl
 	return [...records.slice(0, -1), immutableHistoryMessage(tail) ?? tail];
 }
 
-/**
- * Projects the installed plan onto the running turn. The base planner receives only the running turn's
- * messages (with `sentPrefixCount` shifted to the turn start) so context GC, path aliasing, prompt
- * enforcement, and transient decisions never inspect or mutate pre-turn durable history that `<chat>`
- * replaced; the wire carries the turn view and state followed by the planned turn messages. The view and
- * state lead the plan as its non-compactable head: compaction can only shrink the turn's own messages.
- * The carried head (skill, authority and task-directory records, then the frame legend) leads the view and is
- * memoized per turn: its records are the ones the first request of the turn carried, so a turn re-derives it
- * only when the next turn starts. Reconciliation reads the carried records as the wire's history.
- * Throws rather than send durable history when no turn is running, the turn start is missing from the
- * request, a compaction summary in the turn is not one this turn applied, or the planned history contains
- * messages outside the running turn.
- */
+/** Projects the installed plan onto the running turn. The base planner receives only the running turn's messages (with `sentPrefixCount` shifted to the turn start) so context GC, path aliasing, prompt enforcement, and transient decisions never inspect or mutate pre-turn durable history that `<chat>` replaced; the wire carries the turn view and state followed by the planned turn messages. The view and state lead the plan as its non-compactable head: compaction can only shrink the turn's own messages. The carried head (skill, authority and task-directory records, then the frame legend) leads the view and is memoized per turn: its records are the ones the first request of the turn carried, so a turn re-derives it only when the next turn starts. Reconciliation reads the carried records as the wire's history. Throws rather than send durable history when no turn is running, the turn start is missing from the request, a compaction summary in the turn is not one this turn applied, or the planned history contains messages outside the running turn. */
 export function createContinuousChatPlanWrapper(
 	source: ContinuousChatProjectionSource,
 ): (base: AgentContextPlanFn) => AgentContextPlanFn {

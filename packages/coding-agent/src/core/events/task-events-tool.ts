@@ -1,6 +1,6 @@
 import { type Static, Type } from "typebox";
 import type { AgentTool } from "../../kernel/index.ts";
-import { createDelegateEventParameterSchemas, executeDelegateEventAction } from "../tools/delegate-events.ts";
+import { createDelegateEventParameterSchemas, executeDelegateEventAction } from "../execution/runtime-ports.ts";
 import type { HostEventControlPort, HostEventControlScope } from "./host-event-control.ts";
 import { MAX_HOST_EVENT_PAGE_ITEMS } from "./host-event-control.ts";
 import { TASK_EVENTS_TOOL_NAME } from "./host-event-tool-names.ts";

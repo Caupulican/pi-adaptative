@@ -1,9 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
-import type { SessionManager } from "../../kernel/node.ts";
 import type {
-	RepositoryWorkEvidenceJournal,
-	RepositoryWorkEvidenceScope,
-} from "../objective-execution/repository-mutation-observer.ts";
+	RepositoryWorkEvidenceJournalRef,
+	RepositoryWorkEvidenceScopeRef,
+} from "../../kernel/goal-policy-contracts.ts";
+import type { SessionManager } from "../../kernel/node.ts";
 import { isSessionAppendAnchorCurrent } from "../storage/session-snapshot.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import type { AddedSuppression } from "./suppression-scan.ts";
@@ -21,6 +21,12 @@ import {
 	type WorkEvidenceOperationOptions,
 	workEvidenceDiagnostic,
 } from "./work-diff.ts";
+
+type RepositoryWorkEvidenceScope = RepositoryWorkEvidenceScopeRef<WorkBaseline>;
+type RepositoryWorkEvidenceJournal = RepositoryWorkEvidenceJournalRef<
+	RepositoryWorkEvidenceScope,
+	WorkEvidenceOperationOptions
+>;
 
 export const WORK_EVIDENCE_CUSTOM_TYPE = "pi_repository_work_evidence";
 

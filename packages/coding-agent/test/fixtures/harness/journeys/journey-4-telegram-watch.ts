@@ -2,12 +2,12 @@ import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { expect } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
-import { outwardDraftStates } from "../../../../src/core/agent-session-edge.ts";
 import {
 	type CiAttemptTerminalEvent,
 	type CiSubject,
 	createCiAttemptTerminalEvent,
 } from "../../../../src/core/events/host-event-contract.ts";
+import { outwardDraftStates } from "../../../../src/core/orchestration/agent-session-edge.ts";
 import { WATCH_AUTO_ARM_CUSTOM_TYPE } from "../../../../src/core/watches/watch-auto-arm.ts";
 import { createCiHostRuntime } from "../../../../src/host/ci/ci-host-event-source.ts";
 import type { CiProvider, CiProviderCollection, CiRepository } from "../../../../src/host/ci/ci-provider.ts";

@@ -1,11 +1,6 @@
-/**
- * The English notices the host writes on screen: the error and warning lines it wraps around a failure, what a
- * compaction and a retry say as they start, end and fall back, and the one-line notices of the start-up checks. Nothing
- * here reaches a model, except the harness notice sentences (`wordedNotice` in `harness-notice.ts`), which the model reads
- * in English while the owner reads them in the interface language: a message that a tool or a provider wrote is handed in
- * whole and keeps its own words.
- */
+/** The English notices the host writes on screen: the error and warning lines it wraps around a failure, what a compaction and a retry say as they start, end and fall back, and the one-line notices of the start-up checks. Nothing here reaches a model, except the harness notice sentences (`wordedNotice` in `harness-notice.ts`), which the model reads in English while the owner reads them in the interface language: a message that a tool or a provider wrote is handed in whole and keeps its own words. */
 
+import type { TurnOriginRecord } from "../../../kernel/turn-origin.ts";
 import type { UnansweredReason } from "../../channels/batch-outcome.ts";
 import type { ChannelGapRecord } from "../../channels/channel-journal.ts";
 import type { KnowledgeNoticeReason } from "../../context/memory-diagnostics.ts";
@@ -13,7 +8,6 @@ import type { HostEventReplayGap } from "../../events/host-event-contract.ts";
 import type { ExternalKeep } from "../../orchestration/retention.ts";
 import type { RetentionHold } from "../../orchestration/retention-eligibility.ts";
 import type { SYSTEM_ONE_NO_ENGINE_CAUSE } from "../../system-one/semantic-plane-health.ts";
-import type { TurnOriginRecord } from "../../turn-origin.ts";
 
 /** What the owner can do about a paused knowledge collection, as the sentence after its cause. */
 const KNOWLEDGE_ACTIONS: Readonly<Record<KnowledgeNoticeReason, string>> = {
@@ -144,10 +138,7 @@ export const NOTICES = {
 		loss === "session-file-gone"
 			? "the session file it was addressed to no longer exists"
 			: "the point of this conversation it was addressed to is missing from the session file, for example lost in a crash before it was written",
-	/**
-	 * The routine states a session's scheduler tells as harness notices (`routine-state-notices.ts`): one sentence each, the
-	 * model's line worded with the English catalogue and the owner's with the interface language.
-	 */
+	/** The routine states a session's scheduler tells as harness notices (`routine-state-notices.ts`): one sentence each, the model's line worded with the English catalogue and the owner's with the interface language. */
 	routineStates: {
 		paused: (routineId: string, after: number) =>
 			`Routine ${routineId} was paused after ${after} failed runs in a row and stays paused until the owner resumes it.`,
@@ -173,10 +164,7 @@ export const NOTICES = {
 			`Routine ${routineId} was removed: the point of this session it was saved at can never be reached again (its session file is gone, or its entry is missing from the session file), so none of its runs could ever report here. Save it again to keep it running.`,
 	},
 
-	/**
-	 * The knowledge collection's paused states (`memory-diagnostics.ts`). `cause` is the domain's English sentence for the
-	 * reason, which the English line keeps.
-	 */
+	/** The knowledge collection's paused states (`memory-diagnostics.ts`). `cause` is the domain's English sentence for the reason, which the English line keeps. */
 	knowledgeCollection: {
 		paused: (reason: KnowledgeNoticeReason, cause: string): string =>
 			`Automatic knowledge collection paused because ${cause}.${KNOWLEDGE_ACTIONS[reason]}`,
@@ -219,10 +207,7 @@ export const NOTICES = {
 	/** System One is configured but has no engine (`session-edge-intent-controller.ts`); its English cause is the domain's own. */
 	systemOneNoEngine: (cause: typeof SYSTEM_ONE_NO_ENGINE_CAUSE) =>
 		`${cause}, so tool calls run under the deterministic gates only, without System One's review of their effects, and goals said in your own words are not recognised; "set a goal: <text>" still sets one.`,
-	/**
-	 * The delegation gate's notices (`system-one/delegation-gate.ts`): a call of a session that directs workers was refused
-	 * as task work (`subject` is the refused operation), or System One could not judge one (`cause` is the error's own words).
-	 */
+	/** The delegation gate's notices (`system-one/delegation-gate.ts`): a call of a session that directs workers was refused as task work (`subject` is the refused operation), or System One could not judge one (`cause` is the error's own words). */
 	delegationGate: {
 		refused: (subject: string) => `This session delegates task work: ${subject}`,
 		unjudged: (cause: string) =>
@@ -236,10 +221,7 @@ export const NOTICES = {
 			"CI results this session had not yet received were dropped: the CI event journal was replaced because it was unreadable or another release started a new one. Check CI directly for results from before now.",
 	},
 
-	/**
-	 * The soul review's notices (`soul-controller.ts`): a held or refused soul.md write or change and how it ended.
-	 * `error` and `reason` are System One's words, handed in whole.
-	 */
+	/** The soul review's notices (`soul-controller.ts`): a held or refused soul.md write or change and how it ended. `error` and `reason` are System One's words, handed in whole. */
 	soul: {
 		holdUnreadable:
 			"An earlier session left a soul.md review hold that could not be read; soul.md was accepted as it is.",
@@ -286,10 +268,7 @@ export const NOTICES = {
 		if (origin.k === "worker-result") return "a worker report carrying third-party words";
 		return origin.channel ? `the ${origin.channel} channel` : "a source whose origin could not be read";
 	},
-	/**
-	 * A held action kept as a draft, as the frame around its bounded action (`keepOutwardDraft`): `classes` its edge
-	 * classes, `origin` worded by `heldActionOrigin`, `grants` the `/edge allow` commands that let such runs do it, or "".
-	 */
+	/** A held action kept as a draft, as the frame around its bounded action (`keepOutwardDraft`): `classes` its edge classes, `origin` worded by `heldActionOrigin`, `grants` the `/edge allow` commands that let such runs do it, or "". */
 	heldDraft: (classes: string, origin: string, grants: string) => ({
 		head: "Held, not run: ",
 		tail: ` (${classes}), asked by ${origin}. Ask for the action explicitly to issue a new call${grants === "" ? "" : `; ${grants} permits future calls`}.`,
@@ -298,10 +277,7 @@ export const NOTICES = {
 	heldDraftsFull: (origin: string, max: number) =>
 		`Held, not run: actions asked by ${origin}; ${max} held actions already wait for you, so no more are recorded. Ask for the action explicitly to issue a new call.`,
 
-	/**
-	 * Why a subscription's usage reading decides what it does (`SubscriptionAllowance`'s cause, `allowanceCauseText`): a
-	 * usage window at the line, or why no reading decides. A limit the provider reports is told in its own words.
-	 */
+	/** Why a subscription's usage reading decides what it does (`SubscriptionAllowance`'s cause, `allowanceCauseText`): a usage window at the line, or why no reading decides. A limit the provider reports is told in its own words. */
 	subscriptionUsage: {
 		window: (percent: number) => `a usage window is at ${percent}%`,
 		noReading: "no usage reading yet",
@@ -315,11 +291,7 @@ export const NOTICES = {
 		noReader: "this session reads no subscription usage",
 	},
 
-	/**
-	 * A channel's notices (`owner-notice-text.ts`, `session-channels.ts`): its state, a held sender, a gap, a reply that
-	 * did not happen and what the daemon's host left. `detail` and a draft's `reason` are the transport's or the record's
-	 * own words, handed in whole.
-	 */
+	/** A channel's notices (`owner-notice-text.ts`, `session-channels.ts`): its state, a held sender, a gap, a reply that did not happen and what the daemon's host left. `detail` and a draft's `reason` are the transport's or the record's own words, handed in whole. */
 	channels: {
 		notConfigured: (name: string) =>
 			`Channel ${name} is registered but not started: no channels.${name} policy in the global or directory-profile settings.`,
@@ -386,10 +358,7 @@ export const NOTICES = {
 		},
 		/** The owner pool's words: what holds owner turns, what the owner's chat is told of it, and its status line. */
 		owner: {
-			/**
-			 * A subscription's usage at the line its turns wait at: the owner's (`bound`) or the provider's (`limit`);
-			 * `detail` what the reading reports and the owner's line, `resetAt` the reset the account reports.
-			 */
+			/** A subscription's usage at the line its turns wait at: the owner's (`bound`) or the provider's (`limit`); `detail` what the reading reports and the owner's line, `resetAt` the reset the account reports. */
 			usageReached: (at: "bound" | "limit", detail: string | undefined, resetAt: string | undefined) =>
 				`the subscription's usage reached its ${at}${detail === undefined ? "" : ` (${detail})`}${resetAt === undefined ? "" : `; it resets at ${resetAt}`}`,
 			/** The subscription's usage (`usageReached`) holds owner messages until its reset. */
@@ -503,10 +472,7 @@ export const NOTICES = {
 		unavailable: (why: string) =>
 			`Routines of closed sessions and channels served while no session is open stop at reboot, and always-on cannot be enabled here: ${why}`,
 	},
-	/**
-	 * What the orchestration store keeps when it is full (`retention.ts`): the store-full notice, and in English the
-	 * refusal a model reads.
-	 */
+	/** What the orchestration store keeps when it is full (`retention.ts`): the store-full notice, and in English the refusal a model reads. */
 	objectiveLimit: {
 		hold: (hold: RetentionHold): string => HOLD_WORDS[hold],
 		keep: (keep: ExternalKeep): string => EXTERNAL_KEEP_WORDS[keep],
@@ -550,10 +516,7 @@ export const NOTICES = {
 	/** A session whose commands run as a worker's closed while some of them still ran: they were ended. */
 	sessionProcessesStopped: (count: number, detail: string) =>
 		`This session closed with ${count} process(es) its commands started still running; they were stopped (${detail}). Its commands leave nothing running after it closes.`,
-	/**
-	 * A model ran out of quota or credit: where the work continues, or why it stopped. `failed` is the model's id, `model`
-	 * a `provider/model` reference.
-	 */
+	/** A model ran out of quota or credit: where the work continues, or why it stopped. `failed` is the model's id, `model` a `provider/model` reference. */
 	billingFailover: {
 		continuing: (failed: string, model: string) => `${failed} quota reached — continuing on ${model}`,
 		halted: (model: string) =>

@@ -1,13 +1,13 @@
 /** Notice routing for subordinate bots and active-view notice scoping across Root, bot, and team chats. */
 
-import { isInternalParentPrompt } from "../../kernel/session/parent-input-custom-types.ts";
-import type { PersistentBotRecord, PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import {
 	HARNESS_NOTICE_CUSTOM_TYPE,
 	type HarnessNoticeKind,
 	harnessNoticeAudience,
 	harnessNoticeDetails,
-} from "../harness-notice.ts";
+} from "../../kernel/harness-notice-contracts.ts";
+import { isInternalParentPrompt } from "../../kernel/session/parent-input-custom-types.ts";
+import type { PersistentBotRecord, PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import { PROACTIVE_NOTE_CUSTOM_TYPE } from "../proactivity/proactivity-review.ts";
 import {
 	abortRoutedBotNotice,

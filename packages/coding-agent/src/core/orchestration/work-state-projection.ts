@@ -2,8 +2,8 @@ import { goalObjectiveId } from "./goal-objective-id.ts";
 
 export { goalObjectiveId, isGoalObjectiveId } from "./goal-objective-id.ts";
 
-import type { BackgroundToolTaskRef } from "../background-tool-task-controller.ts";
-import { collectGoalToolTasks } from "../background-tool-task-views.ts";
+import type { BackgroundToolTaskRef } from "../execution/background-tool-task-controller.ts";
+import { collectGoalToolTasks } from "../execution/background-tool-task-views.ts";
 import { getTrustedRequirementEvidence } from "../goals/goal-acceptance.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import {

@@ -8,6 +8,7 @@ import { type Api, type Model, planToolSchemaDisclosure } from "@caupulican/pi-a
 import type { Agent } from "../kernel/agent.ts";
 import type { CapabilityEnvelope, WorkerClaim } from "../kernel/autonomy-contracts.ts";
 import { estimateTokensFromChars } from "../kernel/compaction/token-budget.ts";
+import type { SemanticDecisionEngine } from "../kernel/decision/engine.ts";
 import { noulProbability } from "../kernel/decision/noul.ts";
 import { createDecisionProgram } from "../kernel/decision/program.ts";
 import type { OwnerInputLedger } from "../kernel/owner-input-ledger.ts";
@@ -27,19 +28,18 @@ import type { ExecutionCharter } from "./autonomy/execution-charter.ts";
 import { formatForegroundEnvelopeObservation } from "./autonomy/foreground-envelope.ts";
 import type { LaneRecord } from "./autonomy/lane-tracker.ts";
 import type { BackgroundLaneController } from "./background-lane-controller.ts";
-import type { BackgroundLaneControllerDeps, RunningAttemptWaitOutcome } from "./background-lane-deps.ts";
 import type { createRetentionDecisionEngine } from "./compaction/retention-decision-engine.ts";
 import type { SelfCompactionController } from "./compaction/self-compaction-controller.ts";
 import type { CurationTelemetrySnapshot } from "./context/brain-curator.ts";
 import { buildContextCompositionReport, type ContextCompositionReport } from "./context/context-composition.ts";
+import type { ContextGcResult } from "./context/context-gc.ts";
 import type { PromptEnforcementReport } from "./context/context-prompt-enforcement.ts";
 import { CONTEXT_VISIBILITY_LONG_CHARS, CONTEXT_VISIBILITY_SHORT_CHARS } from "./context/context-query-visibility.ts";
 import type { MemoryPromptInclusionReport } from "./context/memory-diagnostics.ts";
-import type { ContextGcResult } from "./context-gc.ts";
 import type { ContextPipeline } from "./context-pipeline.ts";
 import type { SessionSemanticUsageDelivery } from "./cost/semantic-usage-delivery.ts";
 import type { SpawnedUsageTotals } from "./cost/usage-records.ts";
-import type { SemanticDecisionEngine } from "./decision/engine.ts";
+import type { SessionSemanticPlaneController } from "./execution/session-semantic-plane-controller.ts";
 import type { ExpertSelectionService } from "./expert-routing/service.ts";
 import type { ContextUsage } from "./extensions/index.ts";
 import type { ForegroundRecoveryController } from "./foreground-recovery-controller.ts";
@@ -81,9 +81,9 @@ import { type ContinuousChatRequestSource, splitContinuousChatRequest } from "./
 import { readContinuousChatSettings, validateContinuousChatSummaryModel } from "./memory/continuous-chat-settings.ts";
 import { sessionContinuousChatSpendMeter } from "./memory/continuous-chat-spend.ts";
 import type { MemoryController } from "./memory-controller.ts";
-import type { ModelRegistry } from "./model-registry.ts";
 import type { AccountModelCatalog } from "./model-router/account-models.ts";
 import type { ModelRouterController } from "./model-router-controller.ts";
+import type { ModelRegistry } from "./models/model-registry.ts";
 import { assertCurrentGoalObjective } from "./objective-execution/current-objective-execution.ts";
 import { createRepoGitDelivery } from "./objective-execution/delivery-proof.ts";
 import type {
@@ -107,6 +107,7 @@ import {
 	SessionOperatorProjection,
 } from "./operator-projection/session-operator-projection.ts";
 import type { AdaptationProjection } from "./operator-projection/types.ts";
+import type { BackgroundLaneControllerDeps, RunningAttemptWaitOutcome } from "./orchestration/background-lane-deps.ts";
 import { getResumableHumanInputSnapshot } from "./orchestration/human-input.ts";
 import { NONTERMINAL_WORKER_ATTEMPT_STATUSES, type TaskRuntimeProjection } from "./orchestration/task-runtime-state.ts";
 import { goalObjectiveId } from "./orchestration/work-state-projection.ts";
@@ -121,11 +122,10 @@ import {
 import { ProviderRequestContextController } from "./provider-request-context-controller.ts";
 import type { ReflectionController } from "./reflection-controller.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
-import type { RuntimeBuilder } from "./runtime-builder.ts";
 import type { SessionEdgeIntentController } from "./session-edge-intent-controller.ts";
-import type { SessionSemanticPlaneController } from "./session-semantic-plane-controller.ts";
+import type { RuntimeBuilderPort } from "./session-runtime-ports.ts";
+import type { SettingsManager } from "./settings/settings-manager.ts";
 import type { ResolvedEdgeSettings, ResolvedLearningPolicySettings } from "./settings/settings-schema.ts";
-import type { SettingsManager } from "./settings-manager.ts";
 import type { SkillVaultController } from "./skill-vault.ts";
 import type { SystemOneSteeringPlane } from "./steering/system-one-steering-plane.ts";
 import { continuousChatSpendFile, orchestrationEventStoreDir } from "./storage/agent-paths.ts";
@@ -432,7 +432,7 @@ export interface SessionAdaptiveRuntimeAttachDeps {
 	objectiveMutationId(): string;
 	readonly repositoryObserver: Pick<RepositoryMutationObserver, "deliveryBlockReason" | "waitForQuiescence">;
 	readonly runtimeBuilder: Pick<
-		RuntimeBuilder,
+		RuntimeBuilderPort,
 		| "observeGoalEvidence"
 		| "goalCompletionSources"
 		| "withTaskDirectoryContext"
@@ -842,7 +842,7 @@ export interface SessionProviderRequestContextOwners {
 	readonly ownerInputs: Pick<OwnerInputLedger, "onDelivered">;
 	readonly modelRouter: () => Pick<ModelRouterController, "projectTurnContext">;
 	readonly reflection: () => Pick<ReflectionController, "previewCurrentTurnCue">;
-	readonly runtimeBuilder: () => Pick<RuntimeBuilder, "previewTaskAutomationContext">;
+	readonly runtimeBuilder: () => Pick<RuntimeBuilderPort, "previewTaskAutomationContext">;
 	readonly extensionRunner: Parameters<MemoryController["createContextProjection"]>[0];
 	readonly getGoalState: () => GoalState | undefined;
 	readonly agentDir: () => string;

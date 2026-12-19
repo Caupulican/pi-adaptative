@@ -16,25 +16,23 @@ import { countsAgainstDollars, type SemanticUsageLedgerIdentity } from "../../ke
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
 import type { AgentContext } from "../../kernel/loop-config.ts";
+import {
+	isolatedCompletionError,
+	logProviderLanePark,
+	providerAdmissionRefusalOf,
+} from "../../kernel/provider-admission-refusal.ts";
 import { projectToolsForProvider } from "../../kernel/provider-tool-projection.ts";
 import { classifyFailure } from "../../kernel/reliability/classifier.ts";
 import type { FailureReason } from "../../kernel/reliability/failure-reason.ts";
 import { computeRetryDelayMs, DEFAULT_RETRY_POLICY, sleepAbortable } from "../../kernel/reliability/retry.ts";
 import { safeErrorMessage } from "../../kernel/types.ts";
+import {
+	type CompletionResponseUsageContract as CompletionResponseUsage,
+	getUsageDeliveryRuntimePort,
+	type ModelBilling,
+	type SessionSemanticUsageDeliveryContract as SessionSemanticUsageDelivery,
+} from "../../kernel/usage-delivery-contracts.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import {
-	CompletionAccountingAdmissionError,
-	CompletionResponseUsage,
-	CompletionUsagePending,
-} from "../cost/completion-response-usage.ts";
-import type { SessionSemanticUsageDelivery } from "../cost/semantic-usage-delivery.ts";
-import { markUndispatchedSummarySpend } from "../cost/semantic-usage-journal.ts";
-import type { ModelBilling } from "../orchestration/risk-budget.ts";
-import {
-	isolatedCompletionError,
-	logProviderLanePark,
-	providerAdmissionRefusalOf,
-} from "../provider-admission/refusal.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import {
 	buildContinuousChatAccountingDiagnostic,
@@ -562,7 +560,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 				let reservedToken: string | undefined = initialClaim.token;
 				let usage: CompletionResponseUsage;
 				try {
-					usage = new CompletionResponseUsage(
+					usage = getUsageDeliveryRuntimePort().createCompletionResponseUsage(
 						usageOwner,
 						"history_summary",
 						DEFAULT_RETRY_POLICY.maxAttempts,
@@ -571,7 +569,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 				} catch (error) {
 					this.settleAccounting(accountingKey, reservedToken, false);
 					reservedToken = undefined;
-					if (!(error instanceof CompletionAccountingAdmissionError)) throw error;
+					if (!getUsageDeliveryRuntimePort().isCompletionAccountingAdmissionError(error)) throw error;
 					throw new ContinuousChatAccountingHold(error);
 				}
 				try {
@@ -586,7 +584,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 						const activeTools = sharesCache && !toolFree ? [...head.tools] : [];
 						let guardRejected = false;
 						let admittedInFlight = false;
-						let accountingRejection: ContinuousChatAccountingHold | CompletionUsagePending | undefined;
+						let accountingRejection: ContinuousChatAccountingHold | Error | undefined;
 						const requestGuard = (
 							requestModel: Model<Api>,
 							requestSignal: AbortSignal | undefined,
@@ -614,8 +612,11 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 								}
 								return undefined;
 							} catch (error) {
-								if (error instanceof ContinuousChatAccountingHold || error instanceof CompletionUsagePending)
-									accountingRejection = error;
+								if (
+									error instanceof ContinuousChatAccountingHold ||
+									getUsageDeliveryRuntimePort().isCompletionUsagePending(error)
+								)
+									accountingRejection = error as ContinuousChatAccountingHold | Error;
 								guardRejected = true;
 								throw error;
 							}
@@ -710,7 +711,10 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 														}
 													},
 													markUndispatched: () =>
-														markUndispatchedSummarySpend(accountingIdentity, admittedToken),
+														getUsageDeliveryRuntimePort().markUndispatchedSummarySpend(
+															accountingIdentity,
+															admittedToken,
+														),
 													metered,
 												},
 											);
@@ -743,7 +747,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 										} catch (error) {
 											admittedInFlight = false;
 											if (token) this.settleAccounting(admittedKey, token, false);
-											if (error instanceof CompletionAccountingAdmissionError) {
+											if (getUsageDeliveryRuntimePort().isCompletionAccountingAdmissionError(error)) {
 												accountingRejection = new ContinuousChatAccountingHold(error);
 												throw accountingRejection;
 											}
@@ -825,7 +829,8 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 				} catch (error) {
 					// A watchdog can return a logical result ahead of the provider ticket. Release the node for
 					// replay once the existing physical response settles, without consuming a model failure.
-					if (error instanceof CompletionUsagePending) throw new ContinuousChatAccountingHold(error);
+					if (getUsageDeliveryRuntimePort().isCompletionUsagePending(error))
+						throw new ContinuousChatAccountingHold(error);
 					throw error;
 				} finally {
 					if (reservedToken !== undefined) this.settleAccounting(accountingKey, reservedToken, false);

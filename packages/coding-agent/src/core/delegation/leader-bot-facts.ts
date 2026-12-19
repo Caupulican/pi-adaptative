@@ -6,6 +6,7 @@
  * decides.
  */
 
+import { entryTurnOrigin } from "../../kernel/turn-origin.ts";
 import { botHomeOf } from "../bots/bot-home.ts";
 import { readBotHomeHost } from "../bots/bot-host-state.ts";
 import { botInboxHoldsMail, botInboxStopWaiting } from "../bots/bot-inbox.ts";
@@ -16,13 +17,12 @@ import type { BotSessionHost } from "../bots/bot-session-host.ts";
 import { BotSpendWindows } from "../bots/bot-spend-window.ts";
 import type { RootBots } from "../bots/root-bots.ts";
 import { DEFAULT_OWNER_QUOTA_MAX_USED_PERCENT } from "../channels/channel-policy.ts";
-import type { ModelRegistry } from "../model-registry.ts";
+import type { ModelRegistry } from "../models/model-registry.ts";
 import { OrchestrationEventStore } from "../orchestration/event-store.ts";
 import { readTaskRuntimeProjection } from "../orchestration/task-runtime-reader.ts";
 import type { SubscriptionAllowancePort } from "../provider-admission/subscription-allowance.ts";
 import { processLockHolder } from "../remote/host-lock.ts";
 import { botHomeHostLockFile } from "../storage/agent-paths.ts";
-import { entryTurnOrigin } from "../turn-origin.ts";
 import type { LeaderControllerDeps } from "./leader-controller-ports.ts";
 import { leaderBotViewOf } from "./leader-delegation.ts";
 import type { PersistentBotTeamStore } from "./persistent-bot-team-store.ts";

@@ -2,8 +2,8 @@ import { expect } from "vitest";
 import {
 	type BackgroundToolTaskRecord,
 	DEFAULT_BACKGROUND_TOOL_TASK_MAX_RUNTIME_MS,
-} from "../../../../src/core/background-tool-task-controller.ts";
-import { loadBackgroundToolTaskRecordsNewestFirst } from "../../../../src/core/background-tool-task-idempotency.ts";
+} from "../../../../src/core/execution/background-tool-task-controller.ts";
+import { loadBackgroundToolTaskRecordsNewestFirst } from "../../../../src/core/execution/background-tool-task-idempotency.ts";
 import { persistGoalAction, replaceGoal } from "../../../../src/core/goals/goal-lifecycle.ts";
 import { createGoalState, type GoalState } from "../../../../src/core/goals/goal-state.ts";
 import { applyGoalAction } from "../../../../src/core/goals/goal-tool-core.ts";

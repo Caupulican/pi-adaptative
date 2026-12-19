@@ -4,9 +4,9 @@ import { createSyntheticSourceInfo, type SourceInfo } from "../kernel/source-inf
 import { pathContains } from "../kernel/utils/paths.ts";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
 import { resolvePath } from "../utils/paths.ts";
-import { readResourceDirectory } from "./resource-traversal.ts";
 import { stripResourceProfileBlocks } from "./settings/resource-profile-blocks.ts";
 import { CONFIG_DIR_NAME } from "./storage/runtime-config.ts";
+import { readResourceDirectory } from "./util/resource-traversal.ts";
 
 /**
  * Represents a prompt template loaded from a markdown file

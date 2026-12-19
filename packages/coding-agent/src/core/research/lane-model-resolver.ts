@@ -1,12 +1,12 @@
 import type { Api, Model } from "@caupulican/pi-ai";
 import { getSupportedThinkingLevels } from "@caupulican/pi-ai/models";
 import type { CapabilityEnvelope } from "../../kernel/autonomy-contracts.ts";
-import { configuredModelCapabilityProfile, type ModelCapabilityProfile } from "../model-capability.ts";
-import type { ModelRegistry } from "../model-registry.ts";
-import { resolveConfiguredModel } from "../model-resolver.ts";
+import { configuredModelCapabilityProfile, type ModelCapabilityProfile } from "../models/model-capability.ts";
 import { isLocalExecutionModel } from "../models/model-endpoint.ts";
+import type { ModelRegistry } from "../models/model-registry.ts";
+import { resolveConfiguredModel } from "../models/model-resolver.ts";
 import { envelopeCeilingUsd, isMeteredSpend } from "../orchestration/risk-budget.ts";
-import type { NormalizedProfile, ProfileRegistry } from "../profile-registry.ts";
+import type { NormalizedProfile, ProfileRegistry } from "../settings/profile-registry.ts";
 import type { ModelCapabilitySettings } from "../settings/settings-schema.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */

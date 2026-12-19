@@ -1,6 +1,6 @@
 import { spawnProcess } from "../../utils/child-process.ts";
 import { waitForOwnedProcessTreeWithTermination } from "../../utils/process-group-wait.ts";
-import type { ToolkitScript } from "./script-registry.ts";
+import type { ToolkitScript } from "../util/script-registry.ts";
 
 /**
  * Toolkit script invocation: the harness owns execution. Fixed argv per runner (never a shell

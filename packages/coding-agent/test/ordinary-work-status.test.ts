@@ -3,12 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AssistantMessage, createEmptyUsage } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
-import type { SessionAutonomyStatus } from "../src/core/autonomy-status/autonomy-status.ts";
-import { formatSessionAutonomyStatus } from "../src/core/autonomy-status/format.ts";
-import {
-	type OrdinaryWorkStatusSnapshot,
-	ordinaryWorkStatusSnapshot,
-} from "../src/core/autonomy-status/ordinary-work.ts";
 import {
 	type ChannelBatchRecord,
 	type ChannelDraftRecord,
@@ -16,7 +10,13 @@ import {
 } from "../src/core/channels/channel-journal.ts";
 import { readOwnerControlStatus } from "../src/core/channels/owner-control.ts";
 import { interfaceLanguage, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
+import type { SessionAutonomyStatus } from "../src/core/operator-projection/autonomy-status.ts";
+import { formatSessionAutonomyStatus } from "../src/core/operator-projection/autonomy-status-format.ts";
 import { DecisionLedgerStore } from "../src/core/operator-projection/decision-ledger-store.ts";
+import {
+	type OrdinaryWorkStatusSnapshot,
+	ordinaryWorkStatusSnapshot,
+} from "../src/core/operator-projection/ordinary-work-status.ts";
 import { OrdinaryWorkController } from "../src/core/ordinary-work-controller.ts";
 import { reviewOrdinaryWork } from "../src/core/ordinary-work-settlement.ts";
 import { ownerChannelTurnOrigin } from "../src/core/turn-origin.ts";

@@ -9,7 +9,7 @@
 import { realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { CapabilityEnvelope } from "../../kernel/autonomy-contracts.ts";
-import { isPathWithinEnvelope } from "../autonomy/envelope-enforcement.ts";
+import { getL2aPolicyRuntimePort } from "../../kernel/l2a-policy-ports.ts";
 import { readBoundedTextFileSync } from "../util/bounded-file.ts";
 import type { CitedFile } from "./citation-verifier.ts";
 
@@ -27,7 +27,8 @@ const ABSENT_PATH_CODES: ReadonlySet<unknown> = new Set(["ENOENT", "ENOTDIR"]);
 export function readScoutCitedFile(path: string, access: CitedFileAccess): CitedFile {
 	const target = isAbsolute(path) ? path : join(access.cwd, path);
 	const allowed = (candidate: string): boolean =>
-		access.envelope === undefined || isPathWithinEnvelope(access.envelope, candidate, access.cwd, access.scopeCwd);
+		access.envelope === undefined ||
+		getL2aPolicyRuntimePort().isPathWithinEnvelope(access.envelope, candidate, access.cwd, access.scopeCwd);
 
 	let real: string;
 	try {

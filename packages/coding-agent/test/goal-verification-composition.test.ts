@@ -5,7 +5,7 @@ import { expect, it, vi } from "vitest";
 import {
 	BackgroundToolTaskController,
 	type BackgroundToolTaskRef,
-} from "../src/core/background-tool-task-controller.ts";
+} from "../src/core/execution/background-tool-task-controller.ts";
 import { decideGoalCompletion, prepareGoalCompletion } from "../src/core/goals/goal-completion-admission.ts";
 import { createGoalState } from "../src/core/goals/goal-state.ts";
 import { sessionGoalCompletionSources } from "../src/core/goals/session-goal-completion.ts";

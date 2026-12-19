@@ -9,12 +9,12 @@ import type {
 	OpenRouterAccountUsage,
 	XaiAccountUsage,
 } from "@caupulican/pi-ai";
-import type { AuthCredential } from "../auth-storage.ts";
 import {
 	backgroundCostBreakdown,
 	type SessionCostSummary,
 	type SessionTaskAndModelSummary,
 } from "../cost/cost-summary.ts";
+import type { AuthCredential } from "../storage/auth-storage.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { describeProviderAccountKey, type UsageKeyConfigSource, usageAccountBinding } from "./account-key.ts";
 import { entryKey } from "./ledger.ts";

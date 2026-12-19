@@ -4,6 +4,11 @@ import type { CapabilityEnvelope } from "../../kernel/autonomy-contracts.ts";
 import type { ExecutionPathAuthority } from "../../kernel/index.ts";
 import { isPathWithinScopeWithDialect, safeRealpathSync } from "../../kernel/path-scope.ts";
 import { awaitPreflight, requireSynchronousPreflight } from "../../kernel/preflight.ts";
+import {
+	isGrantedExtensionToolName,
+	resolveToolCallPathAccess,
+	type ToolPathAccess,
+} from "../../kernel/tool-contracts/tool-capability-policy.ts";
 import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
 import { AgentToolPolicyDeniedError } from "../../kernel/types.ts";
 import {
@@ -12,11 +17,6 @@ import {
 	resolveExecutionPath,
 	toolPathSpellings,
 } from "../../kernel/utils/paths.ts";
-import {
-	isGrantedExtensionToolName,
-	resolveToolCallPathAccess,
-	type ToolPathAccess,
-} from "../tool-capability-policy.ts";
 
 /**
  * Enforce the capability envelope's path grants and exclusions at dispatch, including tools with a bound path authority.

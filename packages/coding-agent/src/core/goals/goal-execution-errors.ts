@@ -7,7 +7,7 @@
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { classifyFailure, isAssistantReplyEmpty } from "../../kernel/reliability/index.ts";
 import { MAX_SESSION_ENTRY_VISIT_COUNT, type SessionManager } from "../../kernel/session/session-manager.ts";
-import { type GoalContinuationTurnOutcome, isInterruptedAssistantStopReason } from "../agent-session-contracts.ts";
+import { type GoalContinuationTurnOutcome, isInterruptedAssistantStopReason } from "../../kernel/session-contracts.ts";
 
 /** Classified reasons that mean the provider, not the harness, ended the turn. */
 const PROVIDER_FAILURE_REASONS: ReadonlySet<string> = new Set([

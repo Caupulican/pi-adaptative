@@ -9,8 +9,9 @@
  */
 
 import { Type } from "typebox";
+import type { ToolDefinitionContract as ToolDefinition } from "../../kernel/extension-contracts.ts";
 import type { AgentToolErrorKind } from "../../kernel/index.ts";
-import type { AgentToolResult, ToolDefinition } from "../extensions/types.ts";
+import type { AgentToolResult } from "../../kernel/types.ts";
 import {
 	TRANSCRIPT_FOREGROUND_READ_MS,
 	TRANSCRIPT_RECALL_RESULT_MARKER,

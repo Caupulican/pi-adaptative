@@ -9,12 +9,12 @@
  */
 
 import {
-	compileDeliveryIntent,
-	type DeliveryAdmission,
-	type DeliveryInitialGitGrant,
-	type DeliveryInitialReleaseGrant,
-	type DeliveryIntent,
-} from "../objective-execution/delivery-intent.ts";
+	type DeliveryAdmissionRef as DeliveryAdmission,
+	type DeliveryInitialGitGrantRef as DeliveryInitialGitGrant,
+	type DeliveryInitialReleaseGrantRef as DeliveryInitialReleaseGrant,
+	type DeliveryIntentRef as DeliveryIntent,
+	getL2bRuntimePort,
+} from "../../kernel/l2b-runtime-ports.ts";
 import type { ProposedAction } from "./authority-envelope.ts";
 
 export const EXECUTION_CHARTER_SCHEMA_VERSION = "1.0" as const;
@@ -194,7 +194,7 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	if (deployMatch?.[1] && !["when", "after", "if", "only"].includes(deployMatch[1])) {
 		deployTargets.add(deployMatch[1]);
 	}
-	const delivery = compileDeliveryIntent({
+	const delivery = getL2bRuntimePort().compileDeliveryIntent({
 		grantCommit,
 		grantPush,
 		grantTag: grantCreateTag,

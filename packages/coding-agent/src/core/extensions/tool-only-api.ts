@@ -1,19 +1,9 @@
-/**
- * The extension API a worker PROCESS gives an extension it loaded only because of a tool grant
- * (`worker-extension-grants.ts`). The grant admits tools, never the rest of the extension: the factory runs
- * whole, so it may register commands, handlers, providers and renderers in its body, but here only
- * `registerTool` for a granted tool name takes effect. Everything else is a recorded no-op: never a throw,
- * because a throw would fail the extension load and withhold the granted tool along with what was refused.
- *
- * The view is an explicit allow-list over `ExtensionAPI`. It is typed as a complete `ExtensionAPI` literal,
- * so a member added to the interface later does not compile until it is classified here; a new capability
- * can never reach a granted extension by default.
- */
+/** The extension API a worker PROCESS gives an extension it loaded only because of a tool grant (`worker-extension-grants.ts`). The grant admits tools, never the rest of the extension: the factory runs whole, so it may register commands, handlers, providers and renderers in its body, but here only `registerTool` for a granted tool name takes effect. Everything else is a recorded no-op: never a throw, because a throw would fail the extension load and withhold the granted tool along with what was refused. The view is an explicit allow-list over `ExtensionAPI`. It is typed as a complete `ExtensionAPI` literal, so a member added to the interface later does not compile until it is classified here; a new capability can never reach a granted extension by default. */
 
 import type { ExecutionContext } from "../../kernel/index.ts";
 import type { ReadonlySessionManager } from "../../kernel/node.ts";
 import { blockedKnowledgeHandoff } from "../memory/knowledge-projection.ts";
-import type { ModelRegistry } from "../model-registry.ts";
+import type { ModelRegistry } from "../models/model-registry.ts";
 import type { Extension, ExtensionAPI, ExtensionContext, ExtensionToolOnlyView, ExtensionUIContext } from "./types.ts";
 
 /** Distinct ignored labels kept per extension; further distinct labels are counted, not stored. */
@@ -52,11 +42,7 @@ function announce(view: ExtensionToolOnlyView, label: string): void {
 	}
 }
 
-/**
- * Record one ignored registration, call or context access in the view's bounded ledger. The first time a
- * distinct label appears it is also announced to the installed sink, so a refusal made later (during a tool
- * call, long after startup) still reaches whoever reports it.
- */
+/** Record one ignored registration, call or context access in the view's bounded ledger. The first time a distinct label appears it is also announced to the installed sink, so a refusal made later (during a tool call, long after startup) still reaches whoever reports it. */
 export function recordToolOnlyIgnored(view: ExtensionToolOnlyView, what: string): void {
 	const label = boundedLabel(what);
 	const seen = view.ignored.get(label);
@@ -70,10 +56,7 @@ export function recordToolOnlyIgnored(view: ExtensionToolOnlyView, what: string)
 	}
 }
 
-/**
- * Install the one receiver of ignored-label notices and replay what the loaded views already ignored (the
- * startup registrations). Replaces any earlier sink. Returns a function that removes this sink.
- */
+/** Install the one receiver of ignored-label notices and replay what the loaded views already ignored (the startup registrations). Replaces any earlier sink. Returns a function that removes this sink. */
 export function onToolOnlyIgnored(sink: (notice: string) => void): () => void {
 	ignoredSink = sink;
 	for (const view of toolOnlyViews.values()) {
@@ -85,11 +68,7 @@ export function onToolOnlyIgnored(sink: (notice: string) => void): () => void {
 	};
 }
 
-/**
- * Mark `extension` as loaded for a tool grant and return its ledger view. Idempotent: a lazy extension is
- * marked when it is created (before its factory has run) so the restricted tool context applies to its very
- * first call. Throws when no granted tool name is given: the caller refuses the grant, it never falls back.
- */
+/** Mark `extension` as loaded for a tool grant and return its ledger view. Idempotent: a lazy extension is marked when it is created (before its factory has run) so the restricted tool context applies to its very first call. Throws when no granted tool name is given: the caller refuses the grant, it never falls back. */
 export function markToolOnlyExtension(extension: Extension, grantedTools: readonly string[]): ExtensionToolOnlyView {
 	if (extension.toolOnly) return extension.toolOnly;
 	const granted = new Set(grantedTools.filter((tool) => typeof tool === "string" && tool.length > 0));
@@ -105,10 +84,7 @@ export function markToolOnlyExtension(extension: Extension, grantedTools: readon
 	return view;
 }
 
-/**
- * Build the restricted view over `api` and record its ledger on `extension.toolOnly`. Throws when the view
- * cannot be built (no granted tool): the caller refuses the grant, it never falls back to `api`.
- */
+/** Build the restricted view over `api` and record its ledger on `extension.toolOnly`. Throws when the view cannot be built (no granted tool): the caller refuses the grant, it never falls back to `api`. */
 export function createToolOnlyExtensionAPI(
 	api: ExtensionAPI,
 	extension: Extension,
@@ -215,11 +191,7 @@ export interface ToolOnlyContextHost {
 /** Property reads a runtime or serializer makes on any object; answering them never reaches the session. */
 const INERT_PROPERTY_KEYS: ReadonlySet<string> = new Set(["then", "toJSON", "inspect", "$$typeof", "asymmetricMatch"]);
 
-/**
- * A stand-in for a session-owned object: only the named members work; any other read or write records the
- * attempt and throws an error naming what was denied, so a tool that needs more learns it, and the parent
- * hears of it, instead of silently receiving the real object.
- */
+/** A stand-in for a session-owned object: only the named members work; any other read or write records the attempt and throws an error naming what was denied, so a tool that needs more learns it, and the parent hears of it, instead of silently receiving the real object. */
 function denyingFacade<T extends object>(
 	label: string,
 	allowed: Record<string, unknown>,
@@ -237,16 +209,7 @@ function denyingFacade<T extends object>(
 	}) as T;
 }
 
-/**
- * The `ctx` a tool-only extension's granted tool receives instead of the worker's full `ExtensionContext`.
- * It is an explicit allow-list typed as a complete `ExtensionContext` literal, so a member added to the
- * interface later does not compile until it is classified here. A tool keeps what it needs to run under the
- * worker's ceilings: the call's working directory, the run's abort signal, and `hasUI: false`. It never gets
- * the UI, the session or its transcript, the model registry or current model, the system prompt, or any way
- * to abort, shut down, compact or reload the session. Members that can only be answered neutrally record the
- * attempt in the extension's ignored ledger and return that neutral answer; members that cannot (the session
- * and model registry objects) record it and throw an error naming what was denied.
- */
+/** The `ctx` a tool-only extension's granted tool receives instead of the worker's full `ExtensionContext`. It is an explicit allow-list typed as a complete `ExtensionContext` literal, so a member added to the interface later does not compile until it is classified here. A tool keeps what it needs to run under the worker's ceilings: the call's working directory, the run's abort signal, and `hasUI: false`. It never gets the UI, the session or its transcript, the model registry or current model, the system prompt, or any way to abort, shut down, compact or reload the session. Members that can only be answered neutrally record the attempt in the extension's ignored ledger and return that neutral answer; members that cannot (the session and model registry objects) record it and throw an error naming what was denied. */
 export function createToolOnlyExtensionContext(
 	view: ExtensionToolOnlyView,
 	host: ToolOnlyContextHost,

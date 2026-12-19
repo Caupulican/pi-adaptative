@@ -14,7 +14,7 @@ import {
 	type ValidationPolicyPack,
 	type ValidationPolicyProvider,
 	validatePolicyPackStructure,
-} from "../hooks/index.ts";
+} from "../../kernel/hooks.ts";
 
 export class PolicyPackValidationError extends Error {
 	readonly errors: readonly string[];

@@ -5,15 +5,15 @@ import type { Message } from "@caupulican/pi-ai";
 import { AssistantMessageEventStream, createEmptyUsage } from "@caupulican/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PromptOptions } from "../src/core/agent-session-contracts.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ExtensionRunner } from "../src/core/extensions/runner.ts";
 import { interfaceText } from "../src/core/language/interface-text.ts";
-import { ModelRegistry } from "../src/core/model-registry.ts";
 import { ModelRouterController } from "../src/core/model-router-controller.ts";
+import { ModelRegistry } from "../src/core/models/model-registry.ts";
 import { expandPromptTemplate } from "../src/core/prompt-templates.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import { ownerInputIdOf } from "../src/kernel/owner-input-stamp.ts";
 import {
 	captureSessionAppendIdentity,

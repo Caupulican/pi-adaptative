@@ -4,7 +4,7 @@
 
 import type { ImageContent } from "@caupulican/pi-ai";
 import { singleLinePreview } from "@caupulican/pi-ai";
-import type { ToolOutputFidelity } from "../tools/tool-output-fidelity.ts";
+import type { ToolOutputFidelity } from "../../kernel/tool-contracts/output-fidelity-contracts.ts";
 import {
 	MAX_CODEMODE_IMAGE_BYTES,
 	MAX_CODEMODE_IMAGES,

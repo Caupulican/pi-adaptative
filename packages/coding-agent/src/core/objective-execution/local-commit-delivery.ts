@@ -3,8 +3,8 @@
  * Quote-aware: `echo git push` is not a push. A real `git push`, including after sudo, is.
  */
 import { execFileSync } from "node:child_process";
+import { isGitExecutableToken, lexShellCommand } from "../../kernel/git-shell-lexer.ts";
 import type { ExecutionCharter } from "../autonomy/execution-charter.ts";
-import { isGitExecutableToken, lexShellCommand } from "./git-shell-lexer.ts";
 
 /** The branch checked out at `cwd`, or undefined when detached or not a git checkout. */
 export function readHeadBranch(cwd: string): string | undefined {
@@ -198,14 +198,11 @@ export function resolveRuleAuthority(classified: {
 	return "unset";
 }
 
-export const RULE_CONFLICT_NOTE =
-	"RULE CONFLICT: this request differs from AGENTS.md or a standing user rule. Ask the user which holds. The user is above AGENTS.md once they choose.";
-
-export const RULE_SETTLED_USER_NOTE =
-	"RULE SETTLEMENT: the user handed this off. System One settled it on the user's request, above the written rule.";
-
-export const RULE_SETTLED_WRITTEN_NOTE =
-	"RULE SETTLEMENT: the user handed this off. System One settled it on the written rule.";
+export {
+	RULE_CONFLICT_NOTE,
+	RULE_SETTLED_USER_NOTE,
+	RULE_SETTLED_WRITTEN_NOTE,
+} from "../../kernel/l2a-policy-ports.ts";
 
 export function resolveDeliveryBinding(
 	current: string | undefined,

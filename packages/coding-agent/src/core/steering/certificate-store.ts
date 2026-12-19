@@ -6,7 +6,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
-import { isWorkerSession } from "../session-role.ts";
+import { isWorkerSession } from "../../kernel/boundary-ports.ts";
 import { isMissingFileError, withFileLock, writeFileAtomic } from "../util/atomic-file.ts";
 import type { CertificateLookupQuery, SteeringCertificate } from "./types.ts";
 

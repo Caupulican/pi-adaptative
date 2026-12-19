@@ -1,7 +1,6 @@
 import type { Usage } from "@caupulican/pi-ai";
 import { REFLECTION_SYSTEM_PROMPT } from "../../kernel/provider-prompt-contracts.ts";
-import { MAX_ACTIVE_SKILL_BODY_BYTES } from "../skill-vault.ts";
-import { MAX_SKILL_DESCRIPTION_LENGTH, MAX_SKILL_NAME_LENGTH } from "../skills.ts";
+import { MAX_ACTIVE_SKILL_BODY_BYTES, MAX_SKILL_DESCRIPTION_LENGTH, MAX_SKILL_NAME_LENGTH } from "../context/skills.ts";
 
 const MAX_REFLECTION_BODY_CHARS = 8_000;
 

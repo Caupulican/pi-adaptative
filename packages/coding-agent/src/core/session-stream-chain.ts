@@ -9,7 +9,6 @@ import { createEmptyUsage } from "@caupulican/pi-ai/usage";
 import type { StreamFn } from "../kernel/index.ts";
 import { type StreamIdleOptions, withStreamIdleWatchdog } from "../kernel/reliability/index.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
-import type { AuthCredential } from "./auth-storage.ts";
 import { accountWindowsFor } from "./fleet/capacity/account-window.ts";
 import type { ModelAdaptationStore } from "./models/adaptation-store.ts";
 import { isLocalExecutionModel } from "./models/model-endpoint.ts";
@@ -46,6 +45,7 @@ import type {
 	StreamStallModelClass,
 	StreamStallSettings,
 } from "./settings/settings-schema.ts";
+import type { AuthCredential } from "./storage/auth-storage.ts";
 import { resolveStreamStallBudget } from "./stream-stall-budget.ts";
 import { constrainStreamIdleToHttpTimeout } from "./util/http-dispatcher.ts";
 

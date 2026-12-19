@@ -1,6 +1,6 @@
+import { isWorkerSession } from "../../kernel/boundary-ports.ts";
 import { MAX_FITNESS_DIAGNOSTIC_CHARS, MAX_FITNESS_DIAGNOSTICS } from "../research/fitness-diagnostic-contract.ts";
 import { type ModelFitnessReport, projectModelFitnessReport } from "../research/model-fitness.ts";
-import { isWorkerSession } from "../session-role.ts";
 import { stateFile } from "../storage/agent-paths.ts";
 import { isPlainRecord, isPositiveSafeInteger, isStringArray } from "../util/value-guards.ts";
 import {

@@ -4,9 +4,9 @@
  */
 
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
+import { branchHoldsTurnRef } from "../../kernel/turn-origin.ts";
 import type { ChannelProvider } from "../gateways/channel-provider.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
-import { branchHoldsTurnRef } from "../turn-origin.ts";
 import { channelServedBy } from "./away-channels.ts";
 import {
 	type BatchBranchSource,

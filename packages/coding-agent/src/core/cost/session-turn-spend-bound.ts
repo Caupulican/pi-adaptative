@@ -21,11 +21,17 @@
  */
 
 import type { Api, Model } from "@caupulican/pi-ai";
+import type { SessionNativeActivityPort } from "../../kernel/session-contracts.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
-import type { AgentSession } from "../agent-session.ts";
 import { HELD_GOAL_STOP_PREFIXES } from "../goals/goal-state.ts";
 import { type InterfaceText, interfaceText } from "../language/interface-text.ts";
-import { observeSessionTurns, reportTurnBoundAbortFailure, stopSessionTurn } from "../session-turn-boundary.ts";
+import {
+	observeSessionTurns,
+	reportTurnBoundAbortFailure,
+	type SessionTurnBoundaryHost,
+	type SessionTurnStopHost,
+	stopSessionTurn,
+} from "../orchestration/session-turn-boundary.ts";
 
 /** Why a model cannot run under a dollar bound, in the owner's words; undefined when it declares a price. */
 export function unpricedModelRefusal(model: Pick<Model<Api>, "provider" | "id" | "costDefaulted">): string | undefined {
@@ -88,16 +94,15 @@ interface SubmissionSpend {
 
 /** Bounds each turn of `session`; returns the unsubscribe. */
 export function boundSessionTurnSpend<Limit extends SpendLimit>(
-	session: Pick<
-		AgentSession,
-		| "subscribe"
-		| "abort"
-		| "selfCompactionHandoff"
-		| "nativeActivity"
-		| "getRecordedCompactionUsd"
-		| "getGoalStateSnapshot"
-		| "saveGoalStateSnapshot"
-	>,
+	session: SessionTurnBoundaryHost &
+		SessionTurnStopHost & {
+			readonly nativeActivity: SessionNativeActivityPort & {
+				readonly foreground: SessionNativeActivityPort["foreground"] & {
+					readonly turnOrigin: { opening(): readonly AgentMessage[] };
+				};
+			};
+			getRecordedCompactionUsd(): number;
+		},
 	bound: SessionTurnSpendBound<Limit>,
 ): () => void {
 	const { foreground } = session.nativeActivity;

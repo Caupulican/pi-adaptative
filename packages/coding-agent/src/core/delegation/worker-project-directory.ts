@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { SessionStorageRoots } from "../../kernel/session/session-bundle-paths.ts";
 import { isAgentIdentity } from "../orchestration/agent-resume.ts";
+import { followedOrchestrationHome, type SessionHomes, sessionHomes } from "../orchestration/orchestration-homes.ts";
 import type { SpecialistContextOwner } from "../orchestration/specialist-context-ownership.ts";
-import { followedOrchestrationHome, type SessionHomes, sessionHomes } from "../orchestration-homes.ts";
 import {
 	type OrchestrationHome,
 	orchestrationSessionDeletionFile,

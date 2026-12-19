@@ -11,7 +11,7 @@
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
 import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
-import type { ToolkitScript } from "../toolkit/script-registry.ts";
+import type { ToolkitScript } from "../util/script-registry.ts";
 
 export const TASK_AUTOMATION_LIFECYCLE_STATES = [
 	"needed",

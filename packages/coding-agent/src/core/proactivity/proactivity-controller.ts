@@ -1,25 +1,29 @@
 import { isDeepStrictEqual } from "node:util";
 import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
 import { strictCanonicalDigest } from "../../kernel/canonical.ts";
-import { truncateWithEllipsis } from "../../kernel/provider-tool-text.ts";
-import type { ParentInputMode, PersistedParentInput } from "../../kernel/session/parent-input-ledger.ts";
-import type { SessionManager } from "../../kernel/session/session-manager.ts";
-import { runOrQueueCustomEntry } from "../../kernel/session-mutation-queue.ts";
-import { SYSTEM_TIMER_PORT } from "../../kernel/timer-port.ts";
-import type { AgentSessionEvent, IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session.ts";
-import { BoundedCompletionUsage } from "../cost/bounded-completion-usage.ts";
-import type { DailyUsageTotals, DailyUsageWindow, ProactivitySpend } from "../cost/daily-usage.ts";
-import { RequestSpendBudget, type SpendBilling } from "../cost/request-spend-budget.ts";
-import { sessionSemanticUsageOf } from "../cost/semantic-usage-delivery.ts";
-import type { SemanticDecisionEngine } from "../decision/engine.ts";
-import type { GoalState } from "../goals/goal-state.ts";
+import type { SemanticDecisionEngine } from "../../kernel/decision/engine.ts";
 import {
 	type HarnessNotice,
 	type HarnessNoticeKind,
 	type HarnessNoticeObservation,
 	wordedNotice,
-} from "../harness-notice.ts";
+} from "../../kernel/harness-notice-contracts.ts";
+import { truncateWithEllipsis } from "../../kernel/provider-tool-text.ts";
+import type { ParentInputMode, PersistedParentInput } from "../../kernel/session/parent-input-ledger.ts";
+import type { SessionManager } from "../../kernel/session/session-manager.ts";
+import { runOrQueueCustomEntry } from "../../kernel/session-mutation-queue.ts";
+import { SYSTEM_TIMER_PORT } from "../../kernel/timer-port.ts";
+import { BoundedCompletionUsage } from "../cost/bounded-completion-usage.ts";
+import type { DailyUsageTotals, DailyUsageWindow, ProactivitySpend } from "../cost/daily-usage.ts";
+import { RequestSpendBudget, type SpendBilling } from "../cost/request-spend-budget.ts";
+import { sessionSemanticUsageOf } from "../cost/semantic-usage-delivery.ts";
+import type { GoalState } from "../goals/goal-state.ts";
 import { isMeteredSpend } from "../orchestration/risk-budget.ts";
+import type {
+	AgentSessionEvent,
+	IsolatedCompletionOptions,
+	IsolatedCompletionResult,
+} from "../orchestration/session-contracts.ts";
 import type { AttemptRuntimeState } from "../orchestration/task-runtime-state.ts";
 import { clampLaneMaxUsd, type LaneModelResolver } from "../research/lane-model-resolver.ts";
 import type { ResolvedProactivityFeedbackSettings, ResolvedProactivitySettings } from "../settings/settings-schema.ts";

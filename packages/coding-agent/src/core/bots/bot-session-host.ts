@@ -38,14 +38,14 @@ import { existsSync } from "node:fs";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { realPathIdentity } from "../../kernel/path-scope.ts";
 import { runSettlesWithin } from "../../kernel/timer-port.ts";
+import { branchHoldsTurnRef } from "../../kernel/turn-origin.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import type { PersistentBotRecord } from "../delegation/persistent-bot-team-store.ts";
 import { OWNER_STOPPED_REASON, WHOLE_FLEET_STOP_SCOPE } from "../delegation/worker-fleet-stop.ts";
+import { createBotMailToolDefinitionViaPort } from "../execution/runtime-ports.ts";
 import { type GoalProgress, unfinishedGoalProgress } from "../goals/goal-progress.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import { liveOwnWatches } from "../routines/routine-holder.ts";
-import { createBotMailToolDefinition } from "../tools/bot-mail.ts";
-import { branchHoldsTurnRef } from "../turn-origin.ts";
 import { runAsyncReleaseSteps } from "../util/resource-release.ts";
 import { OWNER_STOP_CLOCK, type TimerPort } from "../util/timer-port.ts";
 import { readSessionWatchWork, type SessionWatchWork } from "../watches/session-watch-ledger.ts";
@@ -332,7 +332,7 @@ export class BotSessionHost {
 				notify: (agentId, text, mark, deliveryId) => this.notify(agentId, text, mark, deliveryId),
 				recordOutcome: (agentId, summary, replyId) => this.recordOutcome(agentId, summary, replyId),
 				mailTool: (agentId) =>
-					createBotMailToolDefinition(this.mail.port(agentId), (callId, toolName) =>
+					createBotMailToolDefinitionViaPort(this.mail.port(agentId), (callId, toolName) =>
 						this.entries.get(agentId)?.sessionManager.activeProviderToolInvocationIdentity(callId, toolName),
 					),
 				// A host stopped first sends nothing: the next host answers the mail its transcript took (`giveRecord`).

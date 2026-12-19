@@ -16,7 +16,7 @@
  * reservation: the stricter reading.
  */
 
-import type { MeteredMoveGate, MeteredMoveMode } from "../agent-session-model-access.ts";
+import type { MeteredMoveGate, MeteredMoveMode } from "../../kernel/session-contracts.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import {
 	type ChannelJournal,

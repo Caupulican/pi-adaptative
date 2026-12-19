@@ -24,16 +24,20 @@ import type {
 import { recoverGoalUsage } from "./goals/session-goal-state.ts";
 import { interfaceText } from "./language/interface-text.ts";
 import { type OwnerTextRange, ownerPasteRestorer } from "./learning/owner-evidence-ledger.ts";
+import {
+	newSessionStorageRoots,
+	retryOnSessionHomeChange,
+	sessionStorageRootsOfFile,
+} from "./orchestration/orchestration-homes.ts";
 import { SessionBundleLeaseReleaseError, withSessionBundleLeases } from "./orchestration/session-bundle-lifecycle.ts";
 import {
 	refuseHostedSessionFile,
 	SessionReplacementCallbackError,
 	SessionReplacementRuntimeError,
 } from "./orchestration/session-switch-failures.ts";
-import { newSessionStorageRoots, retryOnSessionHomeChange, sessionStorageRootsOfFile } from "./orchestration-homes.ts";
-import type { CreateAgentSessionResult } from "./sdk.ts";
 import { assertSessionCwdExists } from "./session-cwd.ts";
 import { sessionLeaseTarget } from "./session-open-lease.ts";
+import type { CreateAgentSessionResultPort as CreateAgentSessionResult } from "./session-runtime-ports.ts";
 import {
 	createRuntimeShutdownProgress,
 	type RuntimeShutdownProgress,
@@ -41,12 +45,7 @@ import {
 	waitForProcessRuntimeShutdown,
 } from "./session-shutdown.ts";
 
-/**
- * Result returned by runtime creation.
- *
- * The caller gets the created session, its cwd-bound services, and all
- * diagnostics collected during setup.
- */
+/** Result returned by runtime creation. The caller gets the created session, its cwd-bound services, and all diagnostics collected during setup. */
 export interface CreateAgentSessionRuntimeResult extends CreateAgentSessionResult {
 	services: AgentSessionServices;
 	diagnostics: AgentSessionRuntimeDiagnostic[];
@@ -126,10 +125,7 @@ interface PendingDiscard {
 	readonly created: CreatedSession | undefined;
 }
 
-/**
- * A runtime factory that failed after it created the session: the session is handed back, so the runtime disposes it in full
- * (its extensions, shell and usage owner) instead of leaking it. `cause` is the failure itself.
- */
+/** A runtime factory that failed after it created the session: the session is handed back, so the runtime disposes it in full (its extensions, shell and usage owner) instead of leaking it. `cause` is the failure itself. */
 export class CreatedSessionFailure extends Error {
 	readonly session: AgentSession;
 	readonly sessionManager: SessionManager;
@@ -176,10 +172,7 @@ export function prepareAgentSessionRuntime(options: PreparedAgentSessionRuntime)
 	};
 }
 
-/**
- * Disposes a session a failed startup handed back. No runtime exists to take its warnings, so they join the error the caller
- * shows; a failed disposal is reported with the cause rather than replacing it.
- */
+/** Disposes a session a failed startup handed back. No runtime exists to take its warnings, so they join the error the caller shows; a failed disposal is reported with the cause rather than replacing it. */
 async function disposeAbandonedSession(failure: CreatedSessionFailure): Promise<unknown> {
 	const handoff: string[] = [];
 	routeDiscardedSessionUsage(failure.sessionManager, (message) => handoff.push(message));
@@ -226,14 +219,7 @@ interface NewSessionOptions {
 	withSession?: AgentSessionSwitchOptions["withSession"];
 }
 
-/**
- * Prepares resources for a target cwd without constructing a session.
- *
- * The factory closes over process-global fixed inputs, recreates cwd-bound
- * services for the effective cwd, and returns deferred activation. Activation
- * resolves history-sensitive options and creates the AgentSession using its
- * supplied manager, after the preceding session has retired.
- */
+/** Prepares resources for a target cwd without constructing a session. The factory closes over process-global fixed inputs, recreates cwd-bound services for the effective cwd, and returns deferred activation. Activation resolves history-sensitive options and creates the AgentSession using its supplied manager, after the preceding session has retired. */
 export type CreateAgentSessionRuntimeFactory = (options: {
 	cwd: string;
 	agentDir: string;
@@ -374,13 +360,7 @@ function extractUserMessageText(content: string | Array<{ type: string; text?: s
 		.join("");
 }
 
-/**
- * Owns the current AgentSession plus its cwd-bound services.
- *
- * Session replacement methods prepare resources before retiring the current
- * session, then construct its successor. Preparation failure leaves the working
- * session active.
- */
+/** Owns the current AgentSession plus its cwd-bound services. Session replacement methods prepare resources before retiring the current session, then construct its successor. Preparation failure leaves the working session active. */
 export class AgentSessionRuntime implements ActiveSessionContext {
 	private rebindSession?: (session: AgentSession) => Promise<void>;
 	private beforeSessionInvalidate?: () => void;
@@ -449,15 +429,7 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 		this.rebindSession = rebindSession;
 	}
 
-	/**
-	 * Set a synchronous callback that runs after `session_shutdown` handlers finish
-	 * but before the current session is invalidated.
-	 *
-	 * This is for host-owned UI teardown that must not yield to the event loop,
-	 * such as detaching extension-provided TUI components before the old extension
-	 * context becomes stale. Input preservation also runs under the replacement
-	 * leases, while a failed transfer can still veto retirement.
-	 */
+	/** Set a synchronous callback that runs after `session_shutdown` handlers finish but before the current session is invalidated. This is for host-owned UI teardown that must not yield to the event loop, such as detaching extension-provided TUI components before the old extension context becomes stale. Input preservation also runs under the replacement leases, while a failed transfer can still veto retirement. */
 	setBeforeSessionInvalidate(
 		beforeSessionInvalidate?: () => void,
 		prepareSessionRetirement?: PrepareSessionRetirement,
@@ -525,10 +497,7 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 		return session.disposeAndWait({ drainClosingWarnings: false });
 	}
 
-	/**
-	 * Removes the created session file of a rejected replacement, best effort. Only the file goes: its usage-journal sidecar
-	 * holds paid usage with no canonical row, so it stays as unmatched recovery evidence, and its owner's handoff names it.
-	 */
+	/** Removes the created session file of a rejected replacement, best effort. Only the file goes: its usage-journal sidecar holds paid usage with no canonical row, so it stays as unmatched recovery evidence, and its owner's handoff names it. */
 	private removeCreatedSessionFile(sessionFile: string | undefined): void {
 		if (!sessionFile || sessionFile === this.session.sessionFile) return;
 		try {
@@ -538,10 +507,7 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 		}
 	}
 
-	/**
-	 * Routes a discarded candidate's warnings to the surviving session: its owner's handoff once its file is decided, and the
-	 * warnings its own lifecycle holds (raised before this route, or during its shutdown) when they are taken.
-	 */
+	/** Routes a discarded candidate's warnings to the surviving session: its owner's handoff once its file is decided, and the warnings its own lifecycle holds (raised before this route, or during its shutdown) when they are taken. */
 	private beginDiscard(candidate: {
 		session?: AgentSession;
 		sessionManager: SessionManager;
@@ -553,11 +519,7 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 		return { sessionManager: candidate.sessionManager, created: candidate.created };
 	}
 
-	/**
-	 * Decides a discard's file once the candidate is shut down, so the rows its final pass persisted count as kept. The file goes
-	 * only when it is readable and holds no paid row appended after its copy; otherwise it stays, with a notice naming why.
-	 * The owner's handoff is produced with the same disposition.
-	 */
+	/** Decides a discard's file once the candidate is shut down, so the rows its final pass persisted count as kept. The file goes only when it is readable and holds no paid row appended after its copy; otherwise it stays, with a notice naming why. The owner's handoff is produced with the same disposition. */
 	private finishDiscard(discard: PendingDiscard): void {
 		const { created, sessionManager } = discard;
 		disposeDiscardedSessionUsage(sessionManager);
@@ -602,11 +564,7 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 		return this.discardedWarnings.splice(0);
 	}
 
-	/**
-	 * Discards a candidate that never became active. Its owner is routed to the live session first; a session a failed factory
-	 * handed back is then disposed in full (through the path discardPrepared uses); last, its file is decided: removed, or kept
-	 * when it holds paid rows appended after its copy. If the disposal itself fails, both failures are reported.
-	 */
+	/** Discards a candidate that never became active. Its owner is routed to the live session first; a session a failed factory handed back is then disposed in full (through the path discardPrepared uses); last, its file is decided: removed, or kept when it holds paid rows appended after its copy. If the disposal itself fails, both failures are reported. */
 	private async discardCreatedSession(
 		sessionManager: SessionManager,
 		created: CreatedSession | undefined,
@@ -1130,12 +1088,7 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 	}
 }
 
-/**
- * Create the initial runtime from a runtime factory and initial session target.
- *
- * The same factory is stored on the returned AgentSessionRuntime and reused for
- * later /new, /resume, /fork, and import flows.
- */
+/** Create the initial runtime from a runtime factory and initial session target. The same factory is stored on the returned AgentSessionRuntime and reused for later /new, /resume, /fork, and import flows. */
 export async function createAgentSessionRuntime(
 	createRuntime: CreateAgentSessionRuntimeFactory,
 	options: {

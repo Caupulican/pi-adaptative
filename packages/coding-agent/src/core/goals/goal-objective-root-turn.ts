@@ -5,7 +5,7 @@ import {
 	GOAL_CONTINUATION_EVENT,
 	GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE,
 } from "../../kernel/session/parent-input-custom-types.ts";
-import type { GoalContinuationTurnOutcome } from "../agent-session-contracts.ts";
+import type { GoalContinuationTurnOutcome } from "../../kernel/session-contracts.ts";
 import {
 	assertCurrentGoalObjective,
 	type GoalExecutionCustody,

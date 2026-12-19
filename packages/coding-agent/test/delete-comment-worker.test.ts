@@ -1,8 +1,8 @@
 import { join } from "node:path";
 import { expect, it } from "vitest";
+import { loadSkillsFromDir, workerEligibleSkills } from "../src/core/context/skills.ts";
 import { createWorkerSkillAccess } from "../src/core/delegation/worker-skill-access.ts";
 import { SkillVaultController } from "../src/core/skill-vault.ts";
-import { loadSkillsFromDir, workerEligibleSkills } from "../src/core/skills.ts";
 
 it("lets a delegated worker read comment guidance through its design owner", async () => {
 	const { skills } = loadSkillsFromDir({

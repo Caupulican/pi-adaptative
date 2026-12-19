@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { isPathWithinScope, realPathIdentity } from "../../packages/coding-agent/src/core/autonomy/path-scope.ts";
 import { ORCHESTRATION_THINKING_LEVELS } from "../../packages/coding-agent/src/core/orchestration/contracts.ts";
-import { MAX_ACTIVE_SKILL_BODY_BYTES, validateSkillName } from "../../packages/coding-agent/src/core/skills.ts";
+import { MAX_ACTIVE_SKILL_BODY_BYTES, validateSkillName } from "../../packages/coding-agent/src/core/context/skills.ts";
 import { getDirectoryResourceProfileInfo } from "../../packages/coding-agent/src/core/settings/settings-rules.ts";
 import { readBoundedTextFileSync } from "../../packages/coding-agent/src/core/util/bounded-file.ts";
 import { getAgentDir } from "../../packages/coding-agent/src/config.ts";

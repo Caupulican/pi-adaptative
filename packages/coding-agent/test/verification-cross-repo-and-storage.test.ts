@@ -14,7 +14,7 @@ import {
 import { PeerReviewJournal } from "../src/core/expert-routing/peer-review-journal.ts";
 import { PeerSessionStore } from "../src/core/expert-routing/peer-session-store.ts";
 import { TypeSafeEvidenceMaterializer } from "../src/core/review/typesafe-evidence-materializer.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
 import { findCandidateRepository } from "../src/core/system-one/candidate-snapshot.ts";
 import {
 	createSessionVerificationHost,

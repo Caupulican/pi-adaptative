@@ -2,7 +2,6 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import path, { join, sep } from "node:path";
 import { describe, expect, it } from "vitest";
-import { createLaneToolSurface, type LaneToolSurface } from "../src/core/autonomy/lane-tool-surface.ts";
 import type { SessionConfinement } from "../src/core/autonomy/session-confinement.ts";
 import type { WorkerDelegationRequest } from "../src/core/delegation/worker-delegation-request.ts";
 import { authorityDigest, placementOf } from "../src/core/delegation/worker-escalation.ts";
@@ -17,6 +16,7 @@ import {
 	workerHostScope,
 } from "../src/core/delegation/worker-parent-ceiling.ts";
 import { workerRequestForDispatch } from "../src/core/delegation/worker-start-phases.ts";
+import { createLaneToolSurface, type LaneToolSurface } from "../src/core/execution/lane-tool-surface.ts";
 import type { FleetDispatch } from "../src/core/fleet/fleet-types.ts";
 import { createGoalState } from "../src/core/goals/goal-state.ts";
 import type { HostRequirementChecks } from "../src/core/goals/session-requirement-check.ts";

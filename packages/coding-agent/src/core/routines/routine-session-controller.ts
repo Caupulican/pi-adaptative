@@ -3,13 +3,13 @@ import { isDeepStrictEqual } from "node:util";
 import { strictCanonicalDigest } from "../../kernel/canonical.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { NestedCallAdmission } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
+import type { RoutineCallFacts } from "../../kernel/tool-contracts/tool-capability-policy.ts";
+import { type TurnAuthority, turnAuthorityCovers } from "../../kernel/turn-origin.ts";
 import type { WorkerDelegationRequest } from "../delegation/worker-delegation-request.ts";
 import type { WorkerSavedIntent } from "../delegation/worker-saved-intent.ts";
 import { englishText } from "../language/interface-text.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
-import type { RoutineCallFacts } from "../tool-capability-policy.ts";
-import { type TurnAuthority, turnAuthorityCovers } from "../turn-origin.ts";
 import { hostTimeZone } from "./calendar-schedule.ts";
 import { type RoutineAwayHostFacts, routineAwayReadiness } from "./routine-away-readiness.ts";
 import { routineTeamTaskRecipient } from "./routine-bot-recipient.ts";
@@ -84,11 +84,7 @@ interface RoutineSessionDeps extends WatchCheckAdmitter {
 	invocationKey(callId: string): string;
 	/** The session ledger's current position; read only when an event routine is saved. */
 	eventAnchor(): RoutineEventAnchor;
-	/**
-	 * Owner sources recorded in the current run: the model's context holds every one of them while a tool call of the
-	 * run executes. Empty when the owner said nothing in it (a routine result, CI event or other host input opened it)
-	 * or no run is active.
-	 */
+	/** Owner sources recorded in the current run: the model's context holds every one of them while a tool call of the run executes. Empty when the owner said nothing in it (a routine result, CI event or other host input opened it) or no run is active. */
 	ownerTurnSources(): readonly string[];
 	admitSessionClock(
 		command: SessionClockCommand,
@@ -101,10 +97,7 @@ interface RoutineSessionDeps extends WatchCheckAdmitter {
 	isDisposed(): boolean;
 }
 
-/**
- * What a save records of where it was made: a routine that runs workers, the worker authority captured for its runs (which
- * carries the position); a watch or session prompt, the position alone (`routine-save-origin.ts`).
- */
+/** What a save records of where it was made: a routine that runs workers, the worker authority captured for its runs (which carries the position); a watch or session prompt, the position alone (`routine-save-origin.ts`). */
 type RoutineSave = { readonly intent: WorkerSavedIntent } | { readonly watchOrigin: WorkerReceiptOrigin };
 
 /** Select one mode before either capability admission or saving; older worker routines keep their mode on update. */
@@ -337,19 +330,12 @@ export class RoutineSessionController implements RoutineToolPort {
 	): Promise<RoutineToolView> {
 		return this.save(input, expectedRevision, invocationId, signal);
 	}
-	/**
-	 * The embedding host's own creation: no model turn answers it, so no owner turn is required or stamped, and no tool
-	 * call carries it, so a watched command or page is admitted by the watch's own rules alone.
-	 */
+	/** The embedding host's own creation: no model turn answers it, so no owner turn is required or stamped, and no tool call carries it, so a watched command or page is admitted by the watch's own rules alone. */
 	createForHost(input: RoutineToolInput, signal?: AbortSignal): Promise<RoutineToolView> {
 		return this.save(input, undefined, undefined, signal);
 	}
 
-	/**
-	 * Cancels a routine watch an earlier build armed for the session's own wait with its `task_watch` tool (a bot's own
-	 * session): one of its own session's watches that no worker armed, armed at the cancelling turn's `authority` or below
-	 * (`routineWatchAuthority`). A worker's watch is the worker's own (`cancelForWorker`).
-	 */
+	/** Cancels a routine watch an earlier build armed for the session's own wait with its `task_watch` tool (a bot's own session): one of its own session's watches that no worker armed, armed at the cancelling turn's `authority` or below (`routineWatchAuthority`). A worker's watch is the worker's own (`cancelForWorker`). */
 	async cancelForSession(routineId: string, authority: TurnAuthority, signal?: AbortSignal): Promise<void> {
 		this.cancelWatch(
 			routineId,
@@ -496,13 +482,7 @@ export class RoutineSessionController implements RoutineToolPort {
 		return view(saved, this.deps.store, this.deps.awayHost());
 	}
 
-	/**
-	 * What a routine command can start, read before any gate (`ToolCallFacts`): only the store knows whether an existing
-	 * routine runs workers. Only this session's routine at the
-	 * revision the call expects may read as one that does not, since the call's write fails on any other revision; a
-	 * missing, foreign, changed, malformed or unreadable routine reads as running workers. Total on raw arguments;
-	 * undefined for actions that cannot start standing work.
-	 */
+	/** What a routine command can start, read before any gate (`ToolCallFacts`): only the store knows whether an existing routine runs workers. Only this session's routine at the revision the call expects may read as one that does not, since the call's write fails on any other revision; a missing, foreign, changed, malformed or unreadable routine reads as running workers. Total on raw arguments; undefined for actions that cannot start standing work. */
 	callFacts(args: unknown): RoutineCallFacts | undefined {
 		const call = args && typeof args === "object" ? (args as Record<string, unknown>) : undefined;
 		const { routineId, expectedRevision } = call ?? {};
@@ -579,13 +559,7 @@ export class RoutineSessionController implements RoutineToolPort {
 			);
 	}
 
-	/**
-	 * Creates a routine the host derived from the owner's own words: the same parent check, zone default, event
-	 * anchor and store write as a tool save. A direct check retains its session position. A worker is read-only.
-	 * `guard` throws {@link RoutineIntakeBranchChanged} once the owner's branch changed since the request was judged;
-	 * it is checked after admission and again under the store lock, so a request navigated away from creates nothing.
-	 * Widening its authority is a later routine tool update, never intake.
-	 */
+	/** Creates a routine the host derived from the owner's own words: the same parent check, zone default, event anchor and store write as a tool save. A direct check retains its session position. A worker is read-only. `guard` throws {@link RoutineIntakeBranchChanged} once the owner's branch changed since the request was judged; it is checked after admission and again under the store lock, so a request navigated away from creates nothing. Widening its authority is a later routine tool update, never intake. */
 	async createFromIntake(
 		spec: {
 			readonly prompt: string;
@@ -803,12 +777,7 @@ export class RoutineSessionController implements RoutineToolPort {
 		);
 	}
 
-	/**
-	 * The one write of a saved routine for every creation path: the parent check, the calendar zone default, the
-	 * event anchor and the store upsert. A create is `createOnly`; an update names the revision it replaces. A calendar
-	 * rule without a zone takes the host's zone. Edits already carry their saved zone. A tool save records the
-	 * owner sources its model's context held; an intake creation carries the origin it consumes and its branch guard.
-	 */
+	/** The one write of a saved routine for every creation path: the parent check, the calendar zone default, the event anchor and the store upsert. A create is `createOnly`; an update names the revision it replaces. A calendar rule without a zone takes the host's zone. Edits already carry their saved zone. A tool save records the owner sources its model's context held; an intake creation carries the origin it consumes and its branch guard. */
 	private persist(
 		input: RoutineToolInput,
 		save: RoutineSave,
@@ -890,12 +859,7 @@ export class RoutineSessionController implements RoutineToolPort {
 		return view(saved, this.deps.store, this.deps.awayHost());
 	}
 
-	/**
-	 * What a tool save may do in the current run. Standing work is created, changed, restarted or run only on the owner's
-	 * own words: a run a routine result, CI event or other host input opened cannot extend or re-trigger the automation
-	 * that woke it. A wait the model arms for its own work is not a routine: the `watch` tool arms it in any turn
-	 * (`core/watches/`). A watch saved here is the owner's, stamped with the owner sources it answers.
-	 */
+	/** What a tool save may do in the current run. Standing work is created, changed, restarted or run only on the owner's own words: a run a routine result, CI event or other host input opened cannot extend or re-trigger the automation that woke it. A wait the model arms for its own work is not a routine: the `watch` tool arms it in any turn (`core/watches/`). A watch saved here is the owner's, stamped with the owner sources it answers. */
 	private async authorizeToolAction(
 		action: SessionClockCommand["action"],
 		{ routineId, prompt, schedule }: RoutineToolInput,

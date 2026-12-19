@@ -11,8 +11,12 @@ import {
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { isCiAttemptEvent } from "../events/host-event-contract.ts";
 import { HOST_EVENT_KINDS } from "../events/host-event-kinds.ts";
+import type {
+	ParentInputDelivery,
+	ParentInputDeliveryOptions,
+	ParentInputReceipt,
+} from "../orchestration/session-contracts.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
-import type { ParentInputDelivery, ParentInputDeliveryOptions, ParentInputReceipt } from "../parent-input-delivery.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { isEpochMillis, isPlainRecord } from "../util/value-guards.ts";
 import { MAX_CALENDAR_MISSED_COUNT } from "./calendar-schedule.ts";
@@ -52,12 +56,7 @@ export function resultPreview(summary: string): string | undefined {
 export const ROUTINE_RESULT_WAKES_HOLD = "max_result_wakes_per_day_reached";
 export const ROUTINE_INTAKE_NOTICE_TYPE = "routine-intake";
 
-/**
- * Who wrote the words a routine run carries, when not the owner: an event trigger carrying any occurrence of a
- * third-party-authored kind, or a progress brief a third party's run wrote (`progressUntrusted`). It travels with the run,
- * in its worker dispatch and in its result, and derives from the occurrence alone, so a replay and a redelivery carry
- * the same origin.
- */
+/** Who wrote the words a routine run carries, when not the owner: an event trigger carrying any occurrence of a third-party-authored kind, or a progress brief a third party's run wrote (`progressUntrusted`). It travels with the run, in its worker dispatch and in its result, and derives from the occurrence alone, so a replay and a redelivery carry the same origin. */
 export function routineTurnOrigin(
 	occurrence: Pick<RoutineOccurrence, "trigger" | "progressUntrusted">,
 ): TurnOriginRecord | undefined {
@@ -77,11 +76,7 @@ export function routineTurnOrigin(
 /** The channel a routine's prompt to a bot's own session is recorded as having come by. */
 export { ROUTINE_BOT_CHANNEL } from "./routine-bot-reference.ts";
 
-/**
- * The origin a routine's prompt carries into a bot's own session: the routine's (the owner's automation, never the owner's
- * words), or a third party's host event when its occurrence carried a third party's words (`routineTurnOrigin`). Its
- * reference is its occurrence's, so an occurrence delivered again runs one turn of the bot's.
- */
+/** The origin a routine's prompt carries into a bot's own session: the routine's (the owner's automation, never the owner's words), or a third party's host event when its occurrence carried a third party's words (`routineTurnOrigin`). Its reference is its occurrence's, so an occurrence delivered again runs one turn of the bot's. */
 export function routineBotMessageOrigin(
 	occurrence: Pick<RoutineOccurrence, "occurrenceId" | "trigger" | "progressUntrusted">,
 	prompt: string,
@@ -134,13 +129,7 @@ function routineResultContent(flags: { readonly quiet: boolean; readonly holds: 
 	return `${report}\nUse the saved task and this evidence to decide whether the owner needs an update or further work.`;
 }
 
-/**
- * Host identity is separate from the worker's untrusted summary. A quiet result rides with the owner's next turn; every
- * other outcome starts a parent turn unless `held`: the routine-result wake bound was reached when it was first saved, so
- * it rides with the owner's next turn too. A watch firing, and a one-shot watch reaching its end time, wake whoever armed
- * the watch with the event itself (`routine-watch-wake.ts`), never through a worker's summary. The caller repeats a saved
- * input's `held`, so a redelivery after restart presents the same identity and payload.
- */
+/** Host identity is separate from the worker's untrusted summary. A quiet result rides with the owner's next turn; every other outcome starts a parent turn unless `held`: the routine-result wake bound was reached when it was first saved, so it rides with the owner's next turn too. A watch firing, and a one-shot watch reaching its end time, wake whoever armed the watch with the event itself (`routine-watch-wake.ts`), never through a worker's summary. The caller repeats a saved input's `held`, so a redelivery after restart presents the same identity and payload. */
 export function routineParentInput(delivery: RoutineDelivery, held = false): ParentInputDelivery {
 	const { occurrence, result } = delivery;
 	const trigger = occurrence.trigger;
@@ -248,10 +237,7 @@ export function routineParentInput(delivery: RoutineDelivery, held = false): Par
 	);
 }
 
-/**
- * The parent inputs that can carry a stored result to its session: its own input, and the session wake that stands in for
- * the worker that armed its watch when that worker cannot take it (`routine-runtime-assembly.ts`).
- */
+/** The parent inputs that can carry a stored result to its session: its own input, and the session wake that stands in for the worker that armed its watch when that worker cannot take it (`routine-runtime-assembly.ts`). */
 export function routineResultInputIds(delivery: RoutineDelivery): readonly [own: string, sessionWake: string] {
 	const own = `routine:${sha256Json([delivery.occurrence.occurrenceId, delivery.result.digest])}`;
 	return [own, `${own}:session`];
@@ -268,10 +254,7 @@ interface SessionPromptClock {
 	now(): number;
 }
 
-/**
- * An occurrence can wait for the foreground both before and after its canonical append. Check exactly the same
- * saved identity and slot at each handoff, even after the bounded occurrence journal has pruned the result.
- */
+/** An occurrence can wait for the foreground both before and after its canonical append. Check exactly the same saved identity and slot at each handoff, even after the bounded occurrence journal has pruned the result. */
 function currentSessionPrompt(
 	store: Pick<RoutineStorePort, "getRoutine">,
 	details: unknown,
@@ -306,14 +289,7 @@ export function obsoleteSessionPrompt(
 	return !currentSessionPrompt(store, parentInputOriginalDetails(entry), clock.openedAt, clock.now());
 }
 
-/**
- * Delivers `input` through `deliver` only while `owed` holds, read under the transcript lock right before the append,
- * so a delivery settled while it waited for the session (an owner's stop settles the ones it ends) is never delivered
- * too, and resolves `"settled"`. While `stopWaiting` (an owner's stop of the bot whose session this is waits to be
- * taken) nothing is appended either: the delivery fails, to be tried again once the stop, taken, has settled what it
- * covers, so no wake starts a turn across a stop. A replay of an input already saved appends nothing and resolves its
- * receipt.
- */
+/** Delivers `input` through `deliver` only while `owed` holds, read under the transcript lock right before the append, so a delivery settled while it waited for the session (an owner's stop settles the ones it ends) is never delivered too, and resolves `"settled"`. While `stopWaiting` (an owner's stop of the bot whose session this is waits to be taken) nothing is appended either: the delivery fails, to be tried again once the stop, taken, has settled what it covers, so no wake starts a turn across a stop. A replay of an input already saved appends nothing and resolves its receipt. */
 export async function deliverWhileOwed(
 	input: ParentInputDelivery,
 	deliver: (input: ParentInputDelivery, options: ParentInputDeliveryOptions) => Promise<ParentInputReceipt>,
@@ -334,11 +310,7 @@ export async function deliverWhileOwed(
 	}
 }
 
-/**
- * Delivers `input`, a parent input of `delivery`, only while its result is still pending in `store`
- * ({@link deliverWhileOwed}): the store is read again under the transcript lock, so a result an owner's stop marked by
- * its note is never delivered too.
- */
+/** Delivers `input`, a parent input of `delivery`, only while its result is still pending in `store` ({@link deliverWhileOwed}): the store is read again under the transcript lock, so a result an owner's stop marked by its note is never delivered too. */
 export function deliverWhilePending(
 	store: Pick<
 		RoutineStorePort,
@@ -406,12 +378,7 @@ function routineCompletionInput(
 	};
 }
 
-/**
- * The owner-visible notice of one decided intake request, carried with the owner's next turn: the host's plain cadence
- * and every timing part the host chose because the owner left it open, why a request was refused, or which words read
- * as a request the host could not compile. Its identity and payload derive from the retained record alone (the
- * request and how it ended), so a redelivery after restart is the same input; `origin` is captured per delivery.
- */
+/** The owner-visible notice of one decided intake request, carried with the owner's next turn: the host's plain cadence and every timing part the host chose because the owner left it open, why a request was refused, or which words read as a request the host could not compile. Its identity and payload derive from the retained record alone (the request and how it ended), so a redelivery after restart is the same input; `origin` is captured per delivery. */
 export function routineIntakeNotice(
 	record: RoutineIntakeNoticeRecord,
 	origin: WorkerReceiptOrigin,
@@ -455,10 +422,7 @@ export function routineIntakeNoticeId(record: RoutineIntakeNoticeRecord): string
 	return `${ROUTINE_INTAKE_NOTICE_TYPE}:${sha256Json([record.key, record.outcome.kind])}`;
 }
 
-/**
- * Whether a canonical parent input is a result of this routine carried for the owner's next turn for the same cause:
- * a quiet result (`quiet`), or one the wake bound held (`held`).
- */
+/** Whether a canonical parent input is a result of this routine carried for the owner's next turn for the same cause: a quiet result (`quiet`), or one the wake bound held (`held`). */
 export function isCarriedRoutineCompletion(
 	entry: SessionEntry | undefined,
 	routineId: string,

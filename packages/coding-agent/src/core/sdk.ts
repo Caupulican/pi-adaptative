@@ -1,3 +1,4 @@
+import "../entry/register-runtime-ports.ts";
 import { basename } from "node:path";
 import {
 	type Api,
@@ -11,8 +12,10 @@ import { getOAuthProvider } from "@caupulican/pi-ai/oauth";
 import { registerBuiltInApiProviders } from "@caupulican/pi-ai/register-builtins";
 import { Agent } from "../kernel/agent.ts";
 import type { CapabilityEnvelope } from "../kernel/autonomy-contracts.ts";
+import { isWorkerSession } from "../kernel/boundary-ports.ts";
 import { resolveFastModeServiceTier } from "../kernel/fast-mode.ts";
 import { harnessLog } from "../kernel/harness-log.ts";
+import type { IntegrityExtension } from "../kernel/hooks.ts";
 import type { AgentStreamOptions } from "../kernel/loop-config.ts";
 import { createProviderMessageConverter } from "../kernel/messages.ts";
 import { SessionManager } from "../kernel/session/session-manager.ts";
@@ -29,9 +32,7 @@ import {
 import { AgentSession } from "./agent-session.ts";
 import { type SessionHostOptions, sessionHostOptions } from "./agent-session-contracts.ts";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
-import { AuthStorage } from "./auth-storage.ts";
 import { compileExecutionCharter, type ExecutionCharter } from "./autonomy/execution-charter.ts";
-import { registerDefaultToolCatalog } from "./autonomy/lane-tool-surface.ts";
 import type { SessionPrivatePathScope } from "./autonomy/worker-session-private-scope.ts";
 import {
 	BEDROCK_PROVIDER_ID,
@@ -46,51 +47,55 @@ import { sessionSemanticUsageOf } from "./cost/semantic-usage-delivery.ts";
 import { SessionCoworkBinding } from "./cowork/session-binding.ts";
 import { daybreakProgramForRequest } from "./daybreak.ts";
 import { resolveEffectiveCompletionProfile } from "./decision/completion-profile.ts";
-import { DEFAULT_ACTIVE_TOOL_NAMES } from "./default-tool-surface.ts";
+import { registerBashExecutionControllerFactory } from "./execution/bash-execution-port.ts";
+import { DEFAULT_ACTIVE_TOOL_NAMES } from "./execution/default-tool-surface.ts";
+import { registerDefaultToolCatalog } from "./execution/lane-tool-surface.ts";
+import { registerAgentSessionFactory } from "./execution/runtime-ports.ts";
 import { PeerReviewJournal } from "./expert-routing/peer-review-journal.ts";
 import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
 import type { MachineReader } from "./fleet/capacity/machine-room.ts";
 import type { WorkerTerminalDeliveryInterposer } from "./foreground-terminal-handoff-controller.ts";
 import { ObjectivePrimaryBindingError } from "./goals/goal-session-controller.ts";
 import { assertGoalIdentityUnambiguous, GOAL_STATE_CUSTOM_TYPE } from "./goals/session-goal-state.ts";
-import type { IntegrityExtension } from "./hooks/index.ts";
 import { configureHarnessLog } from "./log/configure-harness-log.ts";
-import { ModelRegistry } from "./model-registry.ts";
-import { requestAuthOrThrow } from "./model-registry-contract.ts";
-import { findInitialModel, resolveProfileModelSettings } from "./model-resolver.ts";
 import { accountModelCatalogOf } from "./model-router/account-models.ts";
 import { ModelAdaptationStore } from "./models/adaptation-store.ts";
 import { FitnessStore } from "./models/fitness-store.ts";
+import { ModelRegistry } from "./models/model-registry.ts";
+import { requestAuthOrThrow } from "./models/model-registry-contract.ts";
+import { findInitialModel, resolveProfileModelSettings } from "./models/model-resolver.ts";
+import { materializeRequestAuth } from "./models/request-auth.ts";
 import type { InitialRouterPool } from "./models/session-model-scope.ts";
 import { observeDeliveryAdmission } from "./objective-execution/delivery-intent.ts";
 import type { ExecutionLoopMode, ObjectiveExecutionController } from "./objective-execution/index.ts";
 import { SessionObjectiveRuntime } from "./objective-execution/session-objective-runtime.ts";
 import type { OrchestrationProfile } from "./orchestration/contracts.ts";
 import { resolveConfiguredOrchestrationModel } from "./orchestration/model-binding.ts";
+import { canonicalPath } from "./orchestration/orchestration-homes.ts";
 import {
 	assertOrchestrationProfileOwnsOptions,
 	validateOrchestrationProfile,
 } from "./orchestration/profile-registry.ts";
 import type { RuntimeUpdateController } from "./orchestration/runtime-update-controller.ts";
 import { ownerSessionStorageRoots, type SessionLeaseRole } from "./orchestration/session-bundle-lifecycle.ts";
-import { canonicalPath } from "./orchestration-homes.ts";
+import { resolveSessionStanding, type SessionStanding, sessionCapabilities } from "./orchestration/session-standing.ts";
 import { currentProviderLane } from "./provider-admission/lane-context.ts";
 import type { SubscriptionAllowancePort } from "./provider-admission/subscription-allowance.ts";
 import { getAttributionHeaders } from "./provider-attribution-headers.ts";
-import { materializeRequestAuth } from "./request-auth.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import { DefaultResourceLoader } from "./resource-loader.ts";
+import { RuntimeBuilder, type RuntimeBuilderDeps } from "./runtime-builder.ts";
 import { conditionalPayloadHook } from "./secrets/credential-request-projection.ts";
 import { acquireOpeningSessionLease, observeSessionCleanupRelease } from "./session-open-lease.ts";
-import { isWorkerSession } from "./session-role.ts";
+import { registerRuntimeBuilderFactory } from "./session-runtime-ports.ts";
 import { watchSessionActivation } from "./session-shutdown.ts";
-import { resolveSessionStanding, type SessionStanding, sessionCapabilities } from "./session-standing.ts";
 import { markGuardedProviderHandoffStream } from "./session-stream-chain.ts";
 import { applyResourceProfileOptions, type ResourceProfileOptions } from "./settings/resource-profile-blocks.ts";
+import { SettingsManager } from "./settings/settings-manager.ts";
 import type { ResourceProfileFilterSettings } from "./settings/settings-schema.ts";
-import { SettingsManager } from "./settings-manager.ts";
 import { SystemOneSteeringPlane } from "./steering/system-one-steering-plane.ts";
 import { capabilityArtifactsDir, configFile, steeringCertificatesFile } from "./storage/agent-paths.ts";
+import { AuthStorage } from "./storage/auth-storage.ts";
 import { getAgentDir } from "./storage/runtime-config.ts";
 import { isSystemOneEnabled, type SystemOneProviderChoice, systemOneAccessFromSession } from "./system-one/access.ts";
 import { readGitHead } from "./system-one/candidate-snapshot.ts";
@@ -104,6 +109,17 @@ import { createSessionWorkEvidenceJournal, readGoalWorkDiff } from "./system-one
 import { VERIFICATION_OBLIGATIONS_CUSTOM_TYPE } from "./system-one/verification-obligations.ts";
 import { readWorkRepositoryRoot } from "./system-one/work-diff.ts";
 import { time } from "./timings.ts";
+import { BashExecutionController } from "./tools/bash-execution-controller.ts";
+import "./tools/bot.ts";
+import "./tools/bot-mail.ts";
+import "./tools/codemode.ts";
+import "./tools/nested-tool-call.ts";
+import "./tools/plan.ts";
+import "./tools/shell-execution-session.ts";
+import "./tools/skill-audit.ts";
+import "./tools/task-automation.ts";
+import "./tools/tool-definition-wrapper.ts";
+import "../presentation/theme/theme.ts";
 import type { BashOperations } from "./tools/schemas/bash.ts";
 import { createToolCatalog } from "./tools/surface-builder.ts";
 import { createVisualizeToolDefinition } from "./tools/visualize.ts";
@@ -281,6 +297,7 @@ export interface CreateAgentSessionResult {
 
 // Re-exports
 
+export type { Skill } from "./context/skills.ts";
 export type {
 	ExtensionAPI,
 	ExtensionCommandContext,
@@ -291,7 +308,6 @@ export type {
 	ToolDefinition,
 } from "./extensions/index.ts";
 export type { PromptTemplate } from "./prompt-templates.ts";
-export type { Skill } from "./skills.ts";
 export type { Tool } from "./tools/index.ts";
 
 // Tool factories (for custom cwd) and mutation coordination
@@ -1034,3 +1050,7 @@ export async function openAgentSession(
 		throw error;
 	}
 }
+
+registerAgentSessionFactory({ createAgentSession, openAgentSession });
+registerRuntimeBuilderFactory<RuntimeBuilderDeps, RuntimeBuilder>((deps) => new RuntimeBuilder(deps));
+registerBashExecutionControllerFactory((deps) => new BashExecutionController(deps));

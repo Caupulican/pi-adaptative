@@ -3,12 +3,12 @@
 import { type Api, type Model, modelsAreEqual } from "@caupulican/pi-ai";
 import type { SelectItem } from "@caupulican/pi-tui";
 import type { AgentSession } from "../../core/agent-session.ts";
-import type { AuthStatus } from "../../core/auth-storage.ts";
 import { sameReviewModel } from "../../core/expert-routing/independence.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
-import { findExactModelReferenceMatch } from "../../core/model-resolver.ts";
 import { formatModelRef } from "../../core/models/model-identity.ts";
+import { findExactModelReferenceMatch } from "../../core/models/model-resolver.ts";
 import type { AdvisorSettings } from "../../core/settings/settings-schema.ts";
+import type { AuthStatus } from "../../core/storage/auth-storage.ts";
 import { modelsForDisplay } from "../../presentation/model-catalog.ts";
 import { authStatusDetail } from "../../presentation/oauth-status.ts";
 

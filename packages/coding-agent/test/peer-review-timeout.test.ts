@@ -5,7 +5,7 @@ import { PeerReviewController, type PeerReviewDependencies } from "../src/core/e
 import { PeerReviewJournal } from "../src/core/expert-routing/peer-review-journal.ts";
 import { PeerSessionStore } from "../src/core/expert-routing/peer-session-store.ts";
 import { resolveAdvisorSettings } from "../src/core/settings/model-routing-settings.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 

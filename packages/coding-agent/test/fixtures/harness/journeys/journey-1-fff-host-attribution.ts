@@ -2,7 +2,7 @@ import "../builtin-install.ts";
 import { join, relative, resolve } from "node:path";
 import { expect } from "vitest";
 import { protectedPathScope } from "../../../../src/core/autonomy/protected-path-watch.ts";
-import { SettingsManager } from "../../../../src/core/settings-manager.ts";
+import { SettingsManager } from "../../../../src/core/settings/settings-manager.ts";
 import { configFile, hostTransitionsFile } from "../../../../src/core/storage/agent-paths.ts";
 import { createHarnessFileLister } from "../../../../src/core/system-one/code-duplicates.ts";
 import {

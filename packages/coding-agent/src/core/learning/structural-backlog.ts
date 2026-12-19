@@ -7,7 +7,7 @@
  * agent dir, so no session text enters the repository.
  */
 import { existsSync, readFileSync } from "node:fs";
-import { isWorkerSession } from "../session-role.ts";
+import { isWorkerSession } from "../../kernel/boundary-ports.ts";
 import { stateFile } from "../storage/agent-paths.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isNonNegativeSafeInteger, isPlainRecord, isStringArray } from "../util/value-guards.ts";

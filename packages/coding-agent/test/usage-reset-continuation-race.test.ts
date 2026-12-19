@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AssistantMessage, AssistantMessageEventStream, createEmptyUsage } from "@caupulican/pi-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { DurableCustomMessageTurnController } from "../src/core/durable-custom-message-turn-controller.ts";
 import { FailureCorpusRecorder } from "../src/core/failure-corpus.ts";
 import {
@@ -11,9 +10,10 @@ import {
 	type ForegroundSubmissionLease,
 } from "../src/core/foreground-recovery-controller.ts";
 import type { IcmTurnHandle } from "../src/core/memory/continuous-chat-turn-coordinator.ts";
-import { ModelRegistry } from "../src/core/model-registry.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
-import { UsageResetResume } from "../src/core/usage-reset-resume.ts";
+import { ModelRegistry } from "../src/core/models/model-registry.ts";
+import { UsageResetResume } from "../src/core/provider-admission/usage-reset-resume.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import { RuntimeGenerationAdmission } from "../src/core/util/runtime-generation-admission.ts";
 import { Agent } from "../src/kernel/agent.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";

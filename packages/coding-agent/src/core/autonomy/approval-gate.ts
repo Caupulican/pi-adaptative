@@ -2,7 +2,7 @@ import {
 	formatToolCapabilityRequirement,
 	hasToolCapabilityPolicy,
 	type ToolCallFacts,
-} from "../tool-capability-policy.ts";
+} from "../../kernel/tool-contracts/tool-capability-policy.ts";
 
 export function hasCapabilityPolicyForTool(toolName: string): boolean {
 	return hasToolCapabilityPolicy(toolName);

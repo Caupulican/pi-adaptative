@@ -5,12 +5,24 @@
  */
 
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import type { SkillVaultController } from "../skill-vault.ts";
-import { workerEligibleSkills } from "../skills.ts";
+import { type Skill, workerEligibleSkills } from "../context/skills.ts";
+import type { ReadOnlySkillBroker, SkillReadResultShape, SkillSearchResultShape } from "../execution/runtime-ports.ts";
 import type { ParentExecutionPolicy } from "./parent-execution-context.ts";
 
 /** The vault reads a worker's skill access needs. */
-export type WorkerSkillSource = Pick<SkillVaultController, "createWorkerDiscovery" | "read" | "getSkillsSnapshot">;
+export interface WorkerSkillSource {
+	createWorkerDiscovery(): NonNullable<ReadOnlySkillBroker["headers"]> & {
+		search(
+			query: string,
+			options?: {
+				signal?: AbortSignal;
+				evaluationScope?: { kind: "worker-task"; id: string };
+			},
+		): SkillSearchResultShape | Promise<SkillSearchResultShape>;
+	};
+	read(name: string, requester?: "model" | "user", worker?: boolean): SkillReadResultShape;
+	getSkillsSnapshot(): readonly Skill[];
+}
 
 export function createWorkerSkillAccess(
 	source: WorkerSkillSource,

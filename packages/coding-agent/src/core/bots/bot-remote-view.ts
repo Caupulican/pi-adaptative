@@ -24,7 +24,7 @@ import type { PersistentBotTeamStore } from "../delegation/persistent-bot-team-s
 import type { GoalState } from "../goals/goal-state.ts";
 import { getLatestGoalStateSnapshot } from "../goals/session-goal-state.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import { sessionStorageRootsOfFile } from "../orchestration-homes.ts";
+import { sessionStorageRootsOfFile } from "../orchestration/orchestration-homes.ts";
 import { type HostLockResult, takeProcessLock } from "../remote/host-lock.ts";
 import { botHomeName, botHostLockFile } from "../storage/agent-paths.ts";
 import type { TimerSource } from "../util/timer-port.ts";

@@ -1,12 +1,12 @@
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { workerMachinePathRoots } from "../src/core/delegation/worker-machine-scope.ts";
 import {
 	WorkerWriteReservationScopeError,
 	WorkerWriteReservationStore,
 } from "../src/core/delegation/worker-write-reservation.ts";
 import { WorkerWriteReservationCoordinator } from "../src/core/delegation/worker-write-reservation-coordinator.ts";
+import { workerMachinePathRoots } from "../src/core/util/worker-machine-scope.ts";
 
 const executionRoot = path.resolve(tmpdir(), "pi-worker-scope-workspace");
 const outsideRoot = path.resolve(tmpdir(), "pi-worker-scope-outside");

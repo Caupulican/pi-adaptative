@@ -11,7 +11,7 @@ import { type CommsErrRecord, commsErr } from "../../kernel/comms-records.ts";
 import type { CommsErrCode, CommsHintCode } from "../../kernel/provider-prompt-contracts.ts";
 import { WORKER_BRIEF_GUIDANCE } from "../../kernel/tool-contracts/assign-tool-name.ts";
 import { MAX_WORKER_MESSAGE_CHARS } from "../delegation/worker-agent-message-options.ts";
-import { laneWorkerRefusalSkipRemedy } from "../model-capability.ts";
+import { laneWorkerRefusalSkipRemedy } from "../models/model-capability.ts";
 import { WORKER_CHECKPOINT_CAPACITY } from "../orchestration/checkpoint-retention.ts";
 import { MAX_WORKER_BRIEF_CHARS } from "../orchestration/worker-brief-attachment.ts";
 

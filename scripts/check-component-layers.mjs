@@ -7,7 +7,7 @@
  *   L1 (1): Storage, security, logging, atomic & host utilities (`core/storage`, `core/security`, `core/util`, `core/log`, `core/secrets`, `utils`)
  *   L2A (2): ContextEngine (`core/context`, `core/context-engine`, `core/memory`, `core/compaction`, `core/learning`)
  *   L2B (2): PolicyEngine (`core/decision`, `core/policy-engine`, `core/steering`, `core/system-one`, `core/review`,
- *            `core/autonomy`, `core/autonomy-status`, `core/proof`, `core/supervision`, `core/dedup`, `core/project-rules`, `core/soul`, `core/rule-hooks`)
+ *            `core/autonomy`, `core/proof`, `core/supervision`, `core/dedup`, `core/project-rules`, `core/soul`, `core/rule-hooks`)
  *   L3 (3): ExecutionRuntime & domain services
  *   L4 (4): Thin Session facade (`core/<top-level>`)
  *   L5 (5): Outer surfaces (`core/tools`, `core/cowork`, `modes`, `cli`, `presentation`, `host`)
@@ -70,7 +70,6 @@ const BUCKET_LAYERS = {
 	"core/system-one": "L2B",
 	"core/review": "L2B",
 	"core/autonomy": "L2B",
-	"core/autonomy-status": "L2B",
 	"core/proof": "L2B",
 	"core/supervision": "L2B",
 	"core/dedup": "L2B",

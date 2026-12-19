@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { isAbsolute, resolve } from "node:path";
 import { getKeybindings, Key, matchesKey, Spacer, Text } from "@caupulican/pi-tui";
+import { resolveSkillEntryPath } from "../../../core/context/skill-discovery.ts";
 import { resolveExtensionIndexEntry } from "../../../core/extensions/entry-resolution.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import {
@@ -17,7 +18,6 @@ import type {
 	ResourceProfileKind,
 	ResourceProfileSettings,
 } from "../../../core/settings/settings-schema.ts";
-import { resolveSkillEntryPath } from "../../../core/skill-discovery.ts";
 import { keyText } from "../../../presentation/keybinding-hints.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { DynamicBorder } from "./dynamic-border.ts";

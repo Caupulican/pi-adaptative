@@ -1,11 +1,12 @@
 import { Type } from "typebox";
+import { PROACTIVITY_TOOL_NAME } from "../../kernel/tool-contracts/tool-names.ts";
 import { defineTool, type ToolDefinition } from "../extensions/types.ts";
 import { MAX_PROACTIVITY_PREFERENCES_CHARS } from "../settings/settings-rules.ts";
 import type { ProactivitySettings, ResolvedProactivitySettings } from "../settings/settings-schema.ts";
 import { operationTextResult as result } from "../util/operation-result.ts";
 import { withProactivityChange } from "./proactivity-settings.ts";
 
-export const PROACTIVITY_TOOL_NAME = "proactivity";
+export { PROACTIVITY_TOOL_NAME };
 
 /** The settings this tool reads and writes, declared by the tool itself; the composition root passes the SettingsManager. */
 export interface ProactivityToolSettingsSource {

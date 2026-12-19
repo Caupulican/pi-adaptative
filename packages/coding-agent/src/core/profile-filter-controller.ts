@@ -1,12 +1,4 @@
-/**
- * Resource-profile tool/extension gating + reload-time profile model re-application.
- *
- * Extracted verbatim from agent-session.ts (god-file decomposition). Resolves the active resource
- * profile's tool allow/block filter, filters the runtime extension set (tracking the withheld/inert
- * tallies it owns), reports the /context "withheld by profile" observations, and — on reload —
- * re-applies a profile-bound model/thinking level unless an explicit launch flag set them. Owns the
- * inert-extension warnings and profile-denied-extension count; everything else is read through deps.
- */
+/** Resource-profile tool/extension gating + reload-time profile model re-application. Extracted verbatim from agent-session.ts (god-file decomposition). Resolves the active resource profile's tool allow/block filter, filters the runtime extension set (tracking the withheld/inert tallies it owns), reports the /context "withheld by profile" observations, and — on reload — re-applies a profile-bound model/thinking level unless an explicit launch flag set them. Owns the inert-extension warnings and profile-denied-extension count; everything else is read through deps. */
 
 import { type Api, type Model, resolveModelThinkingLevel } from "@caupulican/pi-ai";
 import type { Agent, ThinkingLevel } from "../kernel/index.ts";
@@ -16,12 +8,12 @@ import {
 	isExtensionPathAllowedForImport,
 } from "./extension-import-authority.ts";
 import type { Extension } from "./extensions/index.ts";
-import type { ModelRegistry } from "./model-registry.ts";
-import { findInitialModel, resolveProfileModelSettings } from "./model-resolver.ts";
+import type { ModelRegistry } from "./models/model-registry.ts";
+import { findInitialModel, resolveProfileModelSettings } from "./models/model-resolver.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
+import type { SettingsManager } from "./settings/settings-manager.ts";
 import { matchesResourceProfilePattern } from "./settings/settings-rules.ts";
 import type { ResourceProfileFilterSettings, ResourceProfileKind } from "./settings/settings-schema.ts";
-import type { SettingsManager } from "./settings-manager.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface ProfileFilterControllerSettingsSource {
@@ -102,11 +94,7 @@ export class ProfileFilterController {
 		this._profileControlledThinking = snapshot.profileControlledThinking;
 	}
 
-	/**
-	 * Resolve the active resource-profile tool allow/block filter from current settings.
-	 * Mirrors the construction-time derivation (settingsManager.getResourceProfileFilter("tools"))
-	 * so reload() can re-apply it after a live settings/profile edit.
-	 */
+	/** Resolve the active resource-profile tool allow/block filter from current settings. Mirrors the construction-time derivation (settingsManager.getResourceProfileFilter("tools")) so reload() can re-apply it after a live settings/profile edit. */
 	deriveToolProfileFilter(): Required<ResourceProfileFilterSettings> {
 		const filter = this.deps.getSettingsManager().getResourceProfileFilter("tools");
 		return { allow: filter.allow ?? [], block: filter.block ?? [] };
@@ -133,11 +121,7 @@ export class ProfileFilterController {
 		);
 	}
 
-	/**
-	 * Decide whether a path has authority to cross the import boundary. Explicit owner loads may
-	 * proceed without a profile, while discovery-driven loads require an active profile grant.
-	 * User disables remain a hard stop for both paths.
-	 */
+	/** Decide whether a path has authority to cross the import boundary. Explicit owner loads may proceed without a profile, while discovery-driven loads require an active profile grant. User disables remain a hard stop for both paths. */
 	isExtensionPathAllowed(extensionPath: string, authority: ExtensionImportAuthority, baseDir = ""): boolean {
 		return isExtensionPathAllowedForImport(this.deps.getSettingsManager(), extensionPath, authority, baseDir);
 	}
@@ -186,20 +170,7 @@ export class ProfileFilterController {
 		});
 	}
 
-	/**
-	 * /context observations for skills/prompts/extensions the active resource profile removed from
-	 * listings — the analog of the withheld-AGENTS.md warning. Strict UAC makes these silently absent,
-	 * so a lean profile's effect on the resource surface stays visible. Counts are profile-scoped
-	 * (skills/prompts via the profile-independent discovery universe filtered by the live profile
-	 * filter; extensions via the runtime filter's denied tally). Empty when nothing is withheld.
-	 *
-	 * Uses `isResourceDeniedByActiveProfile` (profile-only), not `isResourceAllowedByProfile` (which
-	 * also folds in the user's own legacy `disabledResources` list): a plain user-disabled resource
-	 * must never be misattributed to "the active resource profile" — that case is already surfaced by
-	 * the G14 disable-wins warning. With no active profile at all, the helper always reports nothing
-	 * denied, so this naturally stays silent (extensions keep their own runtime-filter-derived count,
-	 * which is already correctly zero absent a profile).
-	 */
+	/** /context observations for skills/prompts/extensions the active resource profile removed from listings — the analog of the withheld-AGENTS.md warning. Strict UAC makes these silently absent, so a lean profile's effect on the resource surface stays visible. Counts are profile-scoped (skills/prompts via the profile-independent discovery universe filtered by the live profile filter; extensions via the runtime filter's denied tally). Empty when nothing is withheld. Uses `isResourceDeniedByActiveProfile` (profile-only), not `isResourceAllowedByProfile` (which also folds in the user's own legacy `disabledResources` list): a plain user-disabled resource must never be misattributed to "the active resource profile" — that case is already surfaced by the G14 disable-wins warning. With no active profile at all, the helper always reports nothing denied, so this naturally stays silent (extensions keep their own runtime-filter-derived count, which is already correctly zero absent a profile). */
 	profileDeniedResourceObservations(): string[] {
 		const settingsManager = this.deps.getSettingsManager();
 		const resourceLoader = this.deps.getResourceLoader();
@@ -228,12 +199,7 @@ export class ProfileFilterController {
 		return observations;
 	}
 
-	/**
-	 * Re-resolve the active resource profile's model/thinking from current settings and apply it.
-	 * Only acts when the profile actually binds model/thinking AND that field was not set by an
-	 * explicit launch flag — so live profile edits apply on reload without clobbering an explicit
-	 * --model/--thinking. A no-op for profiles that don't bind a model.
-	 */
+	/** Re-resolve the active resource profile's model/thinking from current settings and apply it. Only acts when the profile actually binds model/thinking AND that field was not set by an explicit launch flag — so live profile edits apply on reload without clobbering an explicit --model/--thinking. A no-op for profiles that don't bind a model. */
 	async reapplyActiveProfileModelSettings(assertCurrent?: () => void): Promise<void> {
 		if (this.deps.isExplicitModel() && this.deps.isExplicitThinking()) return;
 		const settingsManager = this.deps.getSettingsManager();

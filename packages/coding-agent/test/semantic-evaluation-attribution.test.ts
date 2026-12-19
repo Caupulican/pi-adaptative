@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
+import { SessionSemanticPlaneController } from "../src/core/execution/session-semantic-plane-controller.ts";
 import { SystemOneObserverError, type SystemOneReceipt } from "../src/core/review/system-one-review-port.ts";
-import { SessionSemanticPlaneController } from "../src/core/session-semantic-plane-controller.ts";
 import { SystemOneSteeringPlane } from "../src/core/steering/system-one-steering-plane.ts";
 import { type JevAdapter, SystemOneJevAdapter, type SystemOneReviewerLike } from "../src/core/system-one/adapter.ts";
 

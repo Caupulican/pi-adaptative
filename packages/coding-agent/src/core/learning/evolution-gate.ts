@@ -1,10 +1,10 @@
 /** Assesses bounded autonomous evolution proposals without granting mutation authority. */
 
+import type { SemanticDecisionEngine } from "../../kernel/decision/engine.ts";
+import { booleanAnswer } from "../../kernel/decision/evaluation.ts";
 import { createDecisionProgram } from "../../kernel/decision/program.ts";
+import { getL2aPolicyRuntimePort } from "../../kernel/l2a-policy-ports.ts";
 import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
-import type { SemanticDecisionEngine } from "../decision/engine.ts";
-import { booleanAnswer } from "../decision/evaluation.ts";
-import { redactSecrets } from "../system-one/projector.ts";
 import { isSha256Hex } from "../util/value-guards.ts";
 import type { LearningRollbackKind, LearningRollbackPlan } from "./learning-audit.ts";
 
@@ -90,8 +90,8 @@ export class EvolutionGate {
 		if (!engine) return shape("refine", ["judge_unavailable"], ["Retain the draft for semantic review."]);
 		const state = {
 			kind: proposal.kind,
-			summary: utf8PrefixByBytes(redactSecrets(proposal.summary, userKeys), 2048),
-			evidence: redactSecrets(proposal.evidence, userKeys),
+			summary: utf8PrefixByBytes(getL2aPolicyRuntimePort().redactSecrets(proposal.summary, userKeys), 2048),
+			evidence: getL2aPolicyRuntimePort().redactSecrets(proposal.evidence, userKeys),
 			rollbackPrepared: matches,
 		};
 		if (

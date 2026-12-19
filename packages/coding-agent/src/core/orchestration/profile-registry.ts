@@ -1,5 +1,8 @@
+import {
+	describeToolCapabilityAuthority,
+	resolveProfileToolCapabilities,
+} from "../../kernel/tool-contracts/tool-capability-policy.ts";
 import { formatModelBinding } from "../models/model-identity.ts";
-import { describeToolCapabilityAuthority, resolveProfileToolCapabilities } from "../tool-capability-policy.ts";
 import { deepFreeze } from "../util/deep-freeze.ts";
 import { duplicateStrings, hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
 import { isWorkerAuthorityPath } from "./bounded-string-array.ts";

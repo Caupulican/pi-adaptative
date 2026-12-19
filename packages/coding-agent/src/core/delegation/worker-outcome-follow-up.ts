@@ -2,18 +2,18 @@ import type { Api, Model } from "@caupulican/pi-ai";
 import { getThinkingCapabilities } from "@caupulican/pi-ai/models";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { notifyActivity } from "../../kernel/observer-dispatch.ts";
-import type { WorkerToolManifest } from "../autonomy-status/tool-manifest.ts";
 import type { FleetScheduler } from "../fleet/fleet-types.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import type { HostRequirementChecks } from "../goals/session-requirement-check.ts";
-import type { ModelRegistry } from "../model-registry.ts";
 import {
 	type InitiativeDecision,
 	type InitiativeOpportunity,
 	initiativeEnabled,
 	unavailableInitiative,
 } from "../models/initiative.ts";
+import type { ModelRegistry } from "../models/model-registry.ts";
 import type { OutcomeRankQuery } from "../models/outcome-ledger-store.ts";
+import type { WorkerToolManifest } from "../operator-projection/tool-manifest.ts";
 import { conversationTurnOrigin } from "../orchestration/attempt-agent-identity.ts";
 import type { AttemptLease } from "../orchestration/contracts.ts";
 import type { DurableTaskRuntime } from "../orchestration/task-runtime.ts";

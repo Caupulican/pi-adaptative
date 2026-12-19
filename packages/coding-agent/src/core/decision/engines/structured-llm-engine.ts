@@ -3,12 +3,16 @@ import { Value } from "typebox/value";
 import { RequestSpendRefusal } from "../../../kernel/cost-contracts.ts";
 import type { DecisionEngineCapabilities } from "../../../kernel/decision/capabilities.ts";
 import type { DecisionConfidence } from "../../../kernel/decision/confidence.ts";
+import type { DecisionOptions, SemanticDecisionEngine } from "../../../kernel/decision/engine.ts";
+import {
+	createDecisionEvaluation,
+	type DecisionEvaluation,
+	type DecisionResult,
+} from "../../../kernel/decision/evaluation.ts";
 import { noulBand } from "../../../kernel/decision/noul.ts";
 import type { DecisionDefinition } from "../../../kernel/decision/primitives.ts";
 import type { DecisionProgram } from "../../../kernel/decision/program.ts";
-import type { DecisionOptions, SemanticDecisionEngine } from "../engine.ts";
-import { createDecisionEvaluation, type DecisionEvaluation, type DecisionResult } from "../evaluation.ts";
-import { DecisionEngineProtocolError } from "../protocol-error.ts";
+import { DecisionEngineProtocolError } from "../../../kernel/decision/protocol-error.ts";
 
 /**
  * One structured judgment: the instructions, the program and the state as data. The program is the stable

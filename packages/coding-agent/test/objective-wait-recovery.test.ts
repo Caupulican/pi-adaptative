@@ -1,10 +1,10 @@
 import { expect, it, vi } from "vitest";
 import { AgentSessionWorkState } from "../src/core/agent-session-work-state.ts";
-import type { RunningAttemptWaitOutcome } from "../src/core/background-lane-deps.ts";
 import { EXPIRED_WORKER_RECHECK_MS } from "../src/core/goals/goal-continuation-defaults.ts";
 import { ObjectiveExecutionController } from "../src/core/objective-execution/objective-execution-controller.ts";
 import type { ObjectiveRoute } from "../src/core/objective-execution/objective-route.ts";
 import type { ObjectiveWaitContext } from "../src/core/objective-execution/objective-route-execution.ts";
+import type { RunningAttemptWaitOutcome } from "../src/core/orchestration/background-lane-deps.ts";
 import { emptyProjection } from "../src/core/orchestration/task-runtime-projection.ts";
 import { sameLaneVerificationDirective } from "../src/core/system-one/control-directive.ts";
 

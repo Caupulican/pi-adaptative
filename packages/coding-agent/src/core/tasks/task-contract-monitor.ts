@@ -1,11 +1,19 @@
 /** Deliver one advisory per streak of three completed turns with runnable steps and no active step. */
-import type { AgentSession } from "../agent-session.ts";
-import { observeSessionTurns } from "../session-turn-boundary.ts";
-import { findNextPendingStep, TASK_STEPS_ACTIVE_GUIDANCE } from "./task-state.ts";
+import { observeSessionTurns, type SessionTurnBoundaryHost } from "../orchestration/session-turn-boundary.ts";
+import { findNextPendingStep, TASK_STEPS_ACTIVE_GUIDANCE, type TaskStepsState } from "./task-state.ts";
 
 const TASK_CONTRACT_VIOLATION_THRESHOLD = 3;
 
-export function observeTaskStepsContract(session: AgentSession, isCurrent: () => boolean): () => void {
+export type TaskContractMonitorSession = SessionTurnBoundaryHost & {
+	readonly sessionId: string;
+	getTaskStepsStateSnapshot(): TaskStepsState | undefined;
+	sendCustomMessage(
+		message: { customType: string; content: string; display: boolean },
+		options: { deliverAs: "nextTurn" },
+	): Promise<unknown>;
+};
+
+export function observeTaskStepsContract(session: TaskContractMonitorSession, isCurrent: () => boolean): () => void {
 	let sessionId = session.sessionId;
 	let violations = 0;
 	return observeSessionTurns(session, {

@@ -1,4 +1,4 @@
-import type { BackgroundToolTaskRef } from "../background-tool-task-controller.ts";
+import type { BackgroundToolTaskRef } from "../execution/background-tool-task-controller.ts";
 import type { OpenTaskStepRef } from "../goals/goal-tool-core.ts";
 import { findNextPendingStep, type TaskStep, type TaskStepsState, updateTaskStep } from "../tasks/task-state.ts";
 import { currentPipelineStage } from "./context.ts";

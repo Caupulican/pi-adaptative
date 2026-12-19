@@ -23,7 +23,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 // Static source imports, run with `node --conditions=pi-source`: workspace packages resolve to their
 // sources, never to a gitignored `dist` that can lag behind them (jiti resolves to `dist`).
-import { classifyCommandFamily, commandFamilyLabel } from "../packages/coding-agent/src/core/tools/command-family.ts";
+import { classifyCommandFamily, commandFamilyLabel } from "../packages/coding-agent/src/core/util/command-family.ts";
 import { reduceToolOutput } from "../packages/coding-agent/src/core/tools/output-reduction.ts";
 import { BUNDLED_OUTPUT_RULES } from "../packages/coding-agent/src/core/tools/output-rules.bundled.ts";
 import { createRuleOutputReducer } from "../packages/coding-agent/src/core/tools/output-rules.ts";

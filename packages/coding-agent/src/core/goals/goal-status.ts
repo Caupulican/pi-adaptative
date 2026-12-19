@@ -1,14 +1,8 @@
 /** Goal lifecycle status, stop origins and recovery predicates. */
+import { type GoalStatus, isGoalExecutionActive } from "../../kernel/goal-contracts.ts";
 import type { GoalEvent } from "./goal-state.ts";
 
-export type GoalStatus =
-	| "active"
-	| "paused"
-	| "blocked"
-	| "usage_limited"
-	| "budget_limited"
-	| "completed"
-	| "cancelled";
+export { type GoalStatus, isGoalExecutionActive };
 /**
  * The reason prefixes of a goal held by a stop of its session's own work: the owner's stop of a bot, and a turn stopped at
  * its dollar or time bound or by its supervision. Each is a system stop that no automatic recovery or usage reset resumes
@@ -53,10 +47,6 @@ export function canReopenTerminalGoal(event: GoalEvent): boolean {
 	);
 }
 
-/** One shared lifecycle classification for tools, runtime, persistence, and UI. */
-export function isGoalExecutionActive(status: GoalStatus): status is "active" {
-	return status === "active";
-}
 /** The unfinished statuses that are not running: the goal waits on the owner, a block or a usage limit. */
 export type GoalStoppedStatus = Exclude<GoalStatus, "active" | "completed" | "cancelled" | "budget_limited">;
 export function isGoalResumableStatus(status: GoalStatus): boolean {

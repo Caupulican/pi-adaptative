@@ -30,19 +30,14 @@ import type { OrchestrationHome } from "../../kernel/session/session-bundle-path
 import type { SessionRequestSnapshotInput } from "../../kernel/session/session-manager.ts";
 import type { NestedCallPurpose } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
-import type {
-	AgentSessionEvent,
-	IsolatedCompletionOptions,
-	IsolatedCompletionResult,
-} from "../agent-session-contracts.ts";
 import type { EdgeGrantView } from "../autonomy/edge-policy.ts";
-import type { SharedLaneToolOptions } from "../autonomy/lane-tool-surface.ts";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
 import type { SessionConfinement } from "../autonomy/session-confinement.ts";
 import type { AutonomyTelemetryEvent } from "../autonomy/telemetry-events.ts";
-import type { RunToolManifests } from "../autonomy-status/tool-manifest.ts";
 import type { ArtifactStore } from "../context/context-artifacts.ts";
 import type { PathAliasTable } from "../context/path-alias-table.ts";
+import type { SharedLaneToolOptions } from "../execution/lane-tool-surface.ts";
+import type { ReadOnlySkillBroker, SkillAuditToolOptions } from "../execution/runtime-ports.ts";
 import type { RouteChoiceJudge } from "../expert-routing/system-one-choice.ts";
 import type { MachineReader } from "../fleet/capacity/machine-room.ts";
 import type { GoalState } from "../goals/goal-state.ts";
@@ -50,10 +45,17 @@ import type { HostRequirementChecks } from "../goals/session-requirement-check.t
 import type { KnowledgeGrant, KnowledgeGrantReference } from "../memory/knowledge-grant.ts";
 import type { LaneKnowledgeSelection } from "../memory/lane-knowledge-view.ts";
 import type { LaneMemoryCapacitySource, WorkerMemoryBroker } from "../memory/worker-memory-tools.ts";
-import type { ModelRegistry } from "../model-registry.ts";
+import type { ModelRegistry } from "../models/model-registry.ts";
 import type { RepositoryMutationObserver } from "../objective-execution/repository-mutation-observer.ts";
+import type { RunToolManifests } from "../operator-projection/tool-manifest.ts";
 import type { OrchestrationProfile, OrchestrationThinkingLevel } from "../orchestration/contracts.ts";
 import type { OrchestrationModelUnusableCause } from "../orchestration/model-binding.ts";
+import type {
+	AgentSessionEvent,
+	IsolatedCompletionOptions,
+	IsolatedCompletionResult,
+	ResourceLoaderPort,
+} from "../orchestration/session-contracts.ts";
 import type { PersistedSessionTaskProfileRecord } from "../orchestration/session-task-profile-store.ts";
 import type {
 	AttemptParentWrite,
@@ -66,10 +68,9 @@ import type {
 	WorkerReceiptAnchor,
 	WorkerReceiptOrigin,
 } from "../orchestration/worker-receipt-origin.ts";
-import type { ProfileRegistry } from "../profile-registry.ts";
-import type { ResourceLoader } from "../resource-loader.ts";
 import type { TaskWatchPort } from "../routines/task-watch-tool.ts";
 import type { CredentialExposureBoundary } from "../secrets/credential-exposure-guard.ts";
+import type { ProfileRegistry } from "../settings/profile-registry.ts";
 import type {
 	ModelCapabilitySettings,
 	ModelFavorite,
@@ -87,9 +88,7 @@ import type {
 import type { ResolvedWorkerOutcomeSettings } from "../settings/worker-outcome-settings.ts";
 import type { WorkerProgressObservation } from "../supervision/worker-supervision-coordinator.ts";
 import type { SystemOneSessionSource } from "../system-one/session-source.ts";
-import type { ToolkitScript } from "../toolkit/script-registry.ts";
-import type { ReadOnlySkillBroker } from "../tools/skill.ts";
-import type { SkillAuditToolOptions } from "../tools/skill-audit.ts";
+import type { ToolkitScript } from "../util/script-registry.ts";
 import type { TimerSource } from "../util/timer-port.ts";
 import type { BudgetRefusalReasons } from "./budget-reason-codes.ts";
 import type { WorkerResponseObservation, WorkerToolSelection } from "./worker-attempt-executor.ts";
@@ -140,7 +139,7 @@ export interface ParentExecutionEnvironment {
 	/** The parent's transcript, read-only to worker execution. */
 	getSessionManager(): ParentSessionReader;
 	getSettingsManager(): ParentExecutionSettingsSource;
-	getResourceLoader(): ResourceLoader;
+	getResourceLoader(): ResourceLoaderPort;
 	getActiveOrchestrationProfile?(): OrchestrationProfile | undefined;
 	getModelRegistry(): ModelRegistry;
 	/** The session's timer source: the write-reservation release backoff and the worker retry ladder arm their alarms on its ports. */

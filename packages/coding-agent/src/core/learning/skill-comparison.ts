@@ -2,10 +2,10 @@
 
 import { isDeepStrictEqual } from "node:util";
 import { isPathWithinScope, realPathIdentity } from "../../kernel/path-scope.ts";
-import { ORCHESTRATION_THINKING_LEVELS } from "../orchestration/contracts.ts";
-import { getDirectoryResourceProfileInfo } from "../settings/settings-rules.ts";
-import { computeSkillDigest } from "../skill-repair.ts";
-import { validateSkillName } from "../skills.ts";
+import { directoryResourceProfileHash } from "../../kernel/settings-contracts.ts";
+import { VALID_THINKING_LEVELS as ORCHESTRATION_THINKING_LEVELS } from "../../kernel/thinking-level.ts";
+import { computeSkillDigest } from "../context/skill-repair.ts";
+import { validateSkillName } from "../context/skills.ts";
 import { stateFile } from "../storage/agent-paths.ts";
 import { isMissingFileError, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedTextFileSync } from "../util/bounded-file.ts";
@@ -247,7 +247,7 @@ function validReceipt(row: unknown, projectHash: string): row is SkillComparison
 }
 
 function storage(agentDir: string, cwd: string) {
-	const projectHash = getDirectoryResourceProfileInfo(cwd, agentDir).hash;
+	const projectHash = directoryResourceProfileHash(cwd);
 	const path = stateFile(agentDir, "learning", "skill-comparisons", `${projectHash}.json`);
 	if (!isPathWithinScope(realPathIdentity(path), realPathIdentity(agentDir))) {
 		throw new Error("Skill comparison evidence escaped the private agent directory");

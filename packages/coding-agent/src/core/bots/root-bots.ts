@@ -12,9 +12,9 @@
  */
 
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { AGENT_MAIL_CHANNEL } from "../../kernel/turn-origin.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
 import { botReplyMessageKey, mailIdOfReply, replyTurnOver } from "../delegation/goal-mail.ts";
 import type { LeaderController } from "../delegation/leader-controller.ts";
 import { linkedLeaderMachine } from "../delegation/leader-delegation-ledger.ts";
@@ -28,11 +28,11 @@ import {
 import { WorkerMailLedger } from "../delegation/worker-mail-ledger.ts";
 import { isPendingMessage } from "../delegation/worker-mailbox-obligations.ts";
 import { captureWorkerReceiptOrigin } from "../delegation/worker-receipt-origin.ts";
+import { createBotToolDefinitionViaPort } from "../execution/runtime-ports.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { interfaceText } from "../language/interface-text.ts";
+import type { BackgroundLaneControllerDeps } from "../orchestration/background-lane-deps.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
-import { createBotToolDefinition } from "../tools/bot.ts";
-import { AGENT_MAIL_CHANNEL } from "../turn-origin.ts";
 import type { BotToolPort } from "./bot-creation.ts";
 import { errorText } from "./bot-error-text.ts";
 import type { BotOperatorMessageOptions } from "./bot-operator-message-options.ts";
@@ -114,7 +114,7 @@ export class RootBots {
 
 	/** The orchestrator's `bot` tool. */
 	toolDefinition(): ToolDefinition {
-		return createBotToolDefinition({
+		return createBotToolDefinitionViaPort({
 			...this.ports.tool(),
 			ask: (agentId, message, key) => this.ask(agentId, message, key),
 		});

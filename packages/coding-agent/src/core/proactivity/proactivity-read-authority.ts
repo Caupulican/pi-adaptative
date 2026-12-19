@@ -2,19 +2,19 @@ import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isPathWithinScope } from "../../kernel/path-scope.ts";
-import { getPrivateLaneDeniedPaths } from "../autonomy/lane-private-paths.ts";
-import { readScopeRefusal } from "../autonomy/session-read-scope.ts";
-import { lendableToolSurface } from "../default-tool-surface.ts";
-import type { ParentExecutionContext } from "../delegation/parent-execution-context.ts";
-import { workerMachinePathRoots } from "../delegation/worker-machine-scope.ts";
-import { lendsMemoryReadTool } from "../memory/worker-memory-tools.ts";
-import type { ExecutionGrant, ToolCapabilityManifest } from "../orchestration/contracts.ts";
-import { ExecutionPolicyCompiler } from "../orchestration/policy-compiler.ts";
 import {
 	getToolCapabilityPolicy,
 	requiredEnvelopeCapabilities,
 	resolveProfileToolCapabilities,
-} from "../tool-capability-policy.ts";
+} from "../../kernel/tool-contracts/tool-capability-policy.ts";
+import { getPrivateLaneDeniedPaths } from "../autonomy/lane-private-paths.ts";
+import { readScopeRefusal } from "../autonomy/session-read-scope.ts";
+import type { ParentExecutionContext } from "../delegation/parent-execution-context.ts";
+import { lendableToolSurface } from "../execution/default-tool-surface.ts";
+import { lendsMemoryReadTool } from "../memory/worker-memory-tools.ts";
+import type { ExecutionGrant, ToolCapabilityManifest } from "../orchestration/contracts.ts";
+import { ExecutionPolicyCompiler } from "../orchestration/policy-compiler.ts";
+import { workerMachinePathRoots } from "../util/worker-machine-scope.ts";
 
 export const PROACTIVITY_READ_TOOLS = [
 	"read",

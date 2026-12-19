@@ -1,6 +1,12 @@
 /** Path legend facts and inert control records that may outlive one continuous-chat turn. */
 
 import { COMMS_RECORD_VERSION } from "../../kernel/comms-records.ts";
+import { readPathAliasLegendRecord } from "../../kernel/context-contracts.ts";
+import {
+	type PathAliasLegendEntry,
+	renderPathAliasLegend,
+	renderPathAliasLegendFrame,
+} from "../../kernel/path-alias-legend.ts";
 import {
 	TOOL_FAILURE_LEDGER_CLEARED_TEXT,
 	TOOL_FAILURE_LEDGER_TRANSIENT_KIND,
@@ -11,12 +17,6 @@ import {
 	VERIFICATION_OBLIGATION_TRANSIENT_KIND,
 	VERIFICATION_OBLIGATIONS_CLEARED_TEXT,
 } from "../../kernel/verification-obligations.ts";
-import {
-	type PathAliasLegendEntry,
-	readPathAliasLegendRecord,
-	renderPathAliasLegend,
-	renderPathAliasLegendFrame,
-} from "../comms/host-injection-records.ts";
 import { PATH_ALIAS_LEGEND_CUSTOM_TYPE } from "../context/path-alias-table.ts";
 import { replayableSkillRecord } from "../util/skill-header-record.ts";
 import { isPlainRecord } from "../util/value-guards.ts";

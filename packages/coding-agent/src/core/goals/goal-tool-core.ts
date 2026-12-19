@@ -1,8 +1,8 @@
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { VerificationObligationTracker } from "../../kernel/verification-obligations.ts";
-import type { BackgroundToolTaskRef } from "../background-tool-task-controller.ts";
-import { collectGoalToolTasks } from "../background-tool-task-views.ts";
+import type { BackgroundToolTaskRef } from "../execution/background-tool-task-controller.ts";
+import { collectGoalToolTasks } from "../execution/background-tool-task-views.ts";
 import { MAX_ORCHESTRATION_ACCEPTANCE_CRITERIA as MAX_GOAL_REQUIREMENTS } from "../orchestration/contracts.ts";
 import { taskStepReferencesRequirement } from "../tasks/task-projection.ts";
 import {

@@ -4,6 +4,7 @@ import { detectColorDepth, getCapabilities } from "@caupulican/pi-tui";
 import { Compile } from "typebox/compile";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { getCustomThemesDir, getThemesDir } from "../../core/storage/runtime-config.ts";
+import { registerThemeLoaderPort } from "../../kernel/presentation-contracts.ts";
 import { ansi256ToHex } from "../../utils/ansi-colors.ts";
 import { closeWatcher, watchWithErrorHandler } from "../../utils/fs-watch.ts";
 import { stripBom } from "../../utils/text.ts";
@@ -613,3 +614,9 @@ export function getThemeExportColors(themeName?: string): {
 		return {};
 	}
 }
+
+registerThemeLoaderPort({
+	getResolvedThemeColors,
+	getThemeExportColors,
+	loadThemeFromPath,
+});

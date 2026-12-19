@@ -11,23 +11,23 @@
 
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import nodePath from "node:path";
-import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { loadRepoTiersManifest, type RepoTier } from "../autonomy/repo-tier-policy.ts";
-import { isLocalTestOnDemandActive } from "../autonomy/test-execution-guard.ts";
 import {
+	getL2aPolicyRuntimePort,
+	type OwnerRulePolicy,
+	type RepoTier,
 	RULE_CONFLICT_NOTE,
 	RULE_SETTLED_USER_NOTE,
 	RULE_SETTLED_WRITTEN_NOTE,
-} from "../objective-execution/local-commit-delivery.ts";
-import { normalizeOwnerRule, type OwnerRulePolicy } from "../project-rules/durable-owner-rules.ts";
+} from "../../kernel/l2a-policy-ports.ts";
 import {
 	DEFAULT_LEARNING_POLICY_AGENTS_MD_MAX_BYTES,
 	DEFAULT_LEARNING_POLICY_AGENTS_MD_MAX_LINES,
 	DEFAULT_LEARNING_POLICY_AGENTS_MD_OVERRIDE_DECAY_THRESHOLD,
 	DEFAULT_LEARNING_POLICY_AGENTS_MD_OVERRIDE_WINDOW_DAYS,
 	DEFAULT_LEARNING_POLICY_AGENTS_MD_REJECTION_COOLDOWN_DAYS,
-} from "../settings/settings-rules.ts";
-import type { ResolvedLearningPolicySettings } from "../settings/settings-schema.ts";
+	type ResolvedLearningPolicySettings,
+} from "../../kernel/settings-contracts.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { stateFile } from "../storage/agent-paths.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
@@ -267,8 +267,10 @@ export function detectCodeSupersededSections(input: {
 	explicitRepoTier?: RepoTier;
 	ownerRules?: readonly OwnerRulePolicy[];
 }): AgentsMdProposalItem[] {
-	const hasRepoTierGuard = Boolean(input.explicitRepoTier ?? loadRepoTiersManifest(input.agentDir));
-	const externalTestGuard = isLocalTestOnDemandActive({
+	const hasRepoTierGuard = Boolean(
+		input.explicitRepoTier ?? getL2aPolicyRuntimePort().loadRepoTiersManifest(input.agentDir),
+	);
+	const externalTestGuard = getL2aPolicyRuntimePort().isLocalTestOnDemandActive({
 		ownerRules: input.ownerRules ?? [],
 	});
 	const blocks = parseMarkdownBlocks(input.content).filter((b) => !b.isHeading);
@@ -291,7 +293,9 @@ export function detectCodeSupersededSections(input: {
 		}
 		if (
 			TEST_GUARD_PROSE_RE.test(block.text) ||
-			normalizeOwnerRule(block.text)?.forbid.includes("local_test_execution_without_request")
+			getL2aPolicyRuntimePort()
+				.normalizeOwnerRule(block.text)
+				?.forbid.includes("local_test_execution_without_request")
 		) {
 			testGuardBlocks.push(block);
 		}

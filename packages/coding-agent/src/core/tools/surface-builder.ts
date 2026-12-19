@@ -17,8 +17,8 @@ import { LOOKUP_SUB_TOOL_NAMES, LOOKUP_TOOL_NAME } from "../../kernel/tool-contr
 import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
 import type { CodeModeSourceTool } from "../codemode/catalog.ts";
 import type { ArtifactStore } from "../context/context-artifacts.ts";
-import { STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
 import { BOT_MESSAGE_TOOL_NAME, type BotMessageBroker } from "../delegation/bot-message-contract.ts";
+import { STABLE_SHELL_TOOL_NAME } from "../execution/default-tool-surface.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { OrchestrationExecutionPolicy } from "../orchestration/contracts.ts";
 import { TypeSafeEvidenceMaterializer } from "../review/typesafe-evidence-materializer.ts";

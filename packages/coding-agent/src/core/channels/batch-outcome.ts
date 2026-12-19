@@ -7,18 +7,21 @@ import type { Api, AssistantMessage, Model } from "@caupulican/pi-ai";
 import { assistantAnswerTextParts, isAssistantCommentary } from "../../kernel/assistant-answer.ts";
 import { isOwnerSpokenInputId } from "../../kernel/owner-input-ledger.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
-import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
-import type { MeteredMoveGate } from "../agent-session-model-access.ts";
-import { isMeteredSpend, type ModelBilling } from "../orchestration/risk-budget.ts";
-import { governingOrdinaryWorkOrigin, isUnenrolledOwnerChannelApproval } from "../ordinary-work-late-answer.ts";
-import { ORDINARY_WORK_CONTINUATION_TYPE, ordinaryWorkContinuationRef } from "../ordinary-work-policy.ts";
+import type { MeteredMoveGate } from "../../kernel/session-contracts.ts";
 import {
 	entryTurnOrigin,
 	isDecisiveOrigin,
 	isHostContextEntry,
 	isOutsideInputKind,
 	ownerChannelTurnOrigin,
-} from "../turn-origin.ts";
+} from "../../kernel/turn-origin.ts";
+import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
+import {
+	governingOrdinaryWorkOrigin,
+	isUnenrolledOwnerChannelApproval,
+} from "../orchestration/ordinary-work-late-answer.ts";
+import { ORDINARY_WORK_CONTINUATION_TYPE, ordinaryWorkContinuationRef } from "../orchestration/ordinary-work-policy.ts";
+import { isMeteredSpend, type ModelBilling } from "../orchestration/risk-budget.ts";
 import { type ChannelBatchRecord, DAY_MS } from "./channel-journal.ts";
 import { ownerDollarsApply } from "./owner-channel.ts";
 import {

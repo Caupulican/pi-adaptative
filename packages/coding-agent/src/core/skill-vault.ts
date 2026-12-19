@@ -1,13 +1,11 @@
 import { lstatSync, type Stats } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { minimatch } from "minimatch";
+import type { SemanticDecisionEngine } from "../kernel/decision/engine.ts";
 import { OWNER_PRECEDENCE_POLICY } from "../kernel/provider-prompt-contracts.ts";
 import { composeRequestSystemPrompt } from "../kernel/provider-request-planner.ts";
 import { sealSystemPrompt } from "../kernel/sealed-directives.ts";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
-import type { DeferredColdMutation } from "./context-engine/contracts.ts";
-import type { AccountingOrigin } from "./cost/accounting-evidence.ts";
-import type { SemanticDecisionEngine } from "./decision/engine.ts";
 import {
 	appendSessionSkillExclusion,
 	boundReasonInBytes,
@@ -18,7 +16,25 @@ import {
 	type SessionSkillPolicyPort,
 	type SessionSkillPolicyReader,
 	type SkillExclusionRecord,
-} from "./session-skill-policy.ts";
+} from "./context/session-skill-policy.ts";
+import {
+	inspectSkillFile,
+	repairSkillFile,
+	type SkillInspectResult,
+	type SkillRepairInput,
+	type SkillRepairResult,
+} from "./context/skill-repair.ts";
+import {
+	isWorkerEligibleSkill,
+	MAX_ACTIVE_SKILL_BODY_BYTES,
+	MAX_SKILL_FRONTMATTER_BYTES,
+	type ReportBlockedSkillAlias,
+	type Skill,
+	type SkillFrontmatter,
+	skillFrontmatterMatches,
+} from "./context/skills.ts";
+import type { DeferredColdMutation } from "./context-engine/contracts.ts";
+import type { AccountingOrigin } from "./cost/accounting-evidence.ts";
 import { stripResourceProfileBlocks } from "./settings/resource-profile-blocks.ts";
 import {
 	DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS,
@@ -29,22 +45,6 @@ import {
 	type SkillPromptSection,
 	type SkillSearchResult,
 } from "./skill-header-discovery.ts";
-import {
-	inspectSkillFile,
-	repairSkillFile,
-	type SkillInspectResult,
-	type SkillRepairInput,
-	type SkillRepairResult,
-} from "./skill-repair.ts";
-import {
-	isWorkerEligibleSkill,
-	MAX_ACTIVE_SKILL_BODY_BYTES,
-	MAX_SKILL_FRONTMATTER_BYTES,
-	type ReportBlockedSkillAlias,
-	type Skill,
-	type SkillFrontmatter,
-	skillFrontmatterMatches,
-} from "./skills.ts";
 import { BoundedReadError, readBoundedTextFileSync, sameFileVersion } from "./util/bounded-file.ts";
 
 export type { SkillPromptSection, SkillSearchResult } from "./skill-header-discovery.ts";
@@ -1158,4 +1158,4 @@ export type {
 	SkillRepairInput,
 	SkillRepairResult,
 	SkillRepairSuccess,
-} from "./skill-repair.ts";
+} from "./context/skill-repair.ts";

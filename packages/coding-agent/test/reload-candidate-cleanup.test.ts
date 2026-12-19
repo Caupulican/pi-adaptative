@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
 import { getPendingReloadBlockers, getReloadCoordinationDir } from "../src/core/util/reload-blockers.ts";
 import { createEventBus } from "../src/kernel/event-bus.ts";
 

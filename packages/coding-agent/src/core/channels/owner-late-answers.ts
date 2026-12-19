@@ -6,7 +6,7 @@
  * for the owner to resolve. The request's later turns are charged once, even when all draft slots are occupied.
  */
 import { randomUUID } from "node:crypto";
-import type { OrdinaryLateAnswer, OrdinaryLateSpend } from "../ordinary-work-late-answer.ts";
+import type { OrdinaryLateAnswer, OrdinaryLateSpend } from "../orchestration/ordinary-work-late-answer.ts";
 import { markDraftSent } from "./channel-draft-send.ts";
 import {
 	type ChannelBatchRecord,

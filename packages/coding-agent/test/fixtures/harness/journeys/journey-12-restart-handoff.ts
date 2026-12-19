@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect } from "vitest";
 import { digest } from "../../../../src/core/channels/channel-journal.ts";
-import { ORDINARY_WORK_CONTINUATION_TYPE } from "../../../../src/core/ordinary-work-policy.ts";
+import { ORDINARY_WORK_CONTINUATION_TYPE } from "../../../../src/core/orchestration/ordinary-work-policy.ts";
 import { configFile } from "../../../../src/core/storage/agent-paths.ts";
 import { parentInputOriginalDetails } from "../../../../src/kernel/session/parent-input-ledger.ts";
 import { workerConversationMetadataFile } from "../../../../src/kernel/session/worker-storage-identity.ts";

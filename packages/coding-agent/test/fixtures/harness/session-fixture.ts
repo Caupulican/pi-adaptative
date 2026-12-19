@@ -17,8 +17,6 @@ import {
 	DEFAULT_DISCARD_SCAN_LIMITS,
 	prepareAgentSessionRuntime,
 } from "../../../src/core/agent-session-runtime.ts";
-import { AuthStorage } from "../../../src/core/auth-storage.ts";
-import { registerDefaultToolCatalog } from "../../../src/core/autonomy/lane-tool-surface.ts";
 import { BOT_DAEMON_COMMAND } from "../../../src/core/bots/bot-daemon-command.ts";
 import type { AwayChannelProviderFactory } from "../../../src/core/channels/away-channel-host.ts";
 import {
@@ -39,11 +37,12 @@ import { SEMANTIC_USAGE_CUSTOM_TYPE, semanticUsageReportOf } from "../../../src/
 import { type BotDaemonRun, startBotDaemon } from "../../../src/core/delegation/bot-daemon.ts";
 import { OWN_DAEMON_BUILD } from "../../../src/core/delegation/bot-team-routine-helpers.ts";
 import type { WorkerWriteReservationLease } from "../../../src/core/delegation/worker-write-reservation.ts";
+import { registerDefaultToolCatalog } from "../../../src/core/execution/lane-tool-surface.ts";
 import type { ExtensionFactory } from "../../../src/core/extensions/types.ts";
 import type { MachineFacts } from "../../../src/core/fleet/capacity/machine-room.ts";
 import { isGoalExecutionActive } from "../../../src/core/goals/goal-state.ts";
 import { type MemoryLifecycleDiagnostic, MemoryManager } from "../../../src/core/memory/memory-manager.ts";
-import { ModelRegistry } from "../../../src/core/model-registry.ts";
+import { ModelRegistry } from "../../../src/core/models/model-registry.ts";
 import type { OrchestrationProfile } from "../../../src/core/orchestration/contracts.ts";
 import { getResumableHumanInputSnapshot } from "../../../src/core/orchestration/human-input.ts";
 import { ownerSessionStorageRoots } from "../../../src/core/orchestration/session-bundle-lifecycle.ts";
@@ -56,9 +55,10 @@ import {
 	type CreateAgentSessionResult,
 	createAgentSession,
 } from "../../../src/core/sdk.ts";
+import { SettingsManager } from "../../../src/core/settings/settings-manager.ts";
 import { getDirectoryResourceProfileInfo } from "../../../src/core/settings/settings-rules.ts";
 import type { Settings } from "../../../src/core/settings/settings-schema.ts";
-import { SettingsManager } from "../../../src/core/settings-manager.ts";
+import { AuthStorage } from "../../../src/core/storage/auth-storage.ts";
 import { OPTIONAL_TOOL_INTENT_CUSTOM_TYPE } from "../../../src/core/tool-applicability-gate.ts";
 import type { ToolDef } from "../../../src/core/tools/index.ts";
 import { routeShellContract } from "../../../src/core/tools/shell-contract-router.ts";

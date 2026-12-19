@@ -4,10 +4,17 @@
  * reaches the next frame.
  */
 
+import { type InterfaceText, registerInterfaceTextCatalog } from "../../kernel/interface-text-port.ts";
 import * as EN from "./catalogue-en.ts";
 import type { Language } from "./language.ts";
 
-export type InterfaceText = typeof EN;
+type EnglishCatalogue = typeof EN;
+
+declare module "../../kernel/interface-text-port.ts" {
+	interface InterfaceText extends EnglishCatalogue {}
+}
+
+export type { InterfaceText };
 
 // Check both directions so a translator cannot omit a formatter argument that the caller supplies.
 type TextSignatures<T> = T extends (...args: infer Args) => unknown
@@ -79,3 +86,5 @@ export function onInterfaceLanguageChange(listener: () => void): () => void {
 		listeners.delete(listener);
 	};
 }
+
+registerInterfaceTextCatalog({ englishText, interfaceText });

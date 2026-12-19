@@ -1,7 +1,9 @@
 /** Root-session channel coordinator: providers, admission, turn routing, and outbox-backed replies/drafts. */
 
 import { harnessLog } from "../../kernel/harness-log.ts";
+import * as noticeContracts from "../../kernel/harness-notice-contracts.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
+import { branchHoldsTurnRef } from "../../kernel/turn-origin.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import type { SendUserMessageOptions } from "../extensions/types.ts";
 import {
@@ -10,11 +12,9 @@ import {
 	GatewayRegistry,
 	type JobSchedulerProvider,
 } from "../gateways/channel-provider.ts";
-import { type HarnessNoticeController, transcriptKeepsNotices, wordedNotice } from "../harness-notice.ts";
 import { englishText, interfaceText } from "../language/interface-text.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
 import { channelsDir } from "../storage/agent-paths.ts";
-import { branchHoldsTurnRef } from "../turn-origin.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 import { type AwayChannelServing, awayHostUnmetered } from "./away-channels.ts";
 import {
@@ -238,7 +238,7 @@ export interface SessionChannelsDeps extends SessionChannelsOwnerDeps, Pick<Batc
 	isForegroundBusy(): boolean;
 	sendUserMessage(text: string, options: SendUserMessageOptions): Promise<void>;
 	/** Whether the owner is told (`HarnessNoticeController.observe`); `onLost` fires once if dropped unsaved. */
-	observeNotice: HarnessNoticeController["observe"];
+	observeNotice: noticeContracts.HarnessNoticeController["observe"];
 	warn(message: string): void;
 	isDisposed(): boolean;
 	servesChannels(): boolean;
@@ -933,7 +933,7 @@ export class SessionChannels {
 			expectedHolder: this.expectedHolder(name),
 			now: () => this.now(),
 			withAway: !this.followed.has(name),
-			keepsNotices: transcriptKeepsNotices(this.deps.getSessionManager()),
+			keepsNotices: noticeContracts.transcriptKeepsNotices(this.deps.getSessionManager()),
 			onAwaitTranscript: () => this.awaitTranscript(),
 			afterJournal: (reset) => this.afterJournal(name, reset),
 			observeNotice: this.deps.observeNotice,
@@ -1860,7 +1860,7 @@ export class SessionChannels {
 				if (this.settleBatch(name, batch, "unanswered", outcome.usd, undefined))
 					this.deps.observeNotice("channel-reply", () => ({
 						scope: `${name}:${batch.id}`,
-						state: wordedNotice(`unanswered:${name}:${batch.id}`, (words) =>
+						state: noticeContracts.wordedNotice(`unanswered:${name}:${batch.id}`, (words) =>
 							words.notices.channels.unanswered(name, outcome.reason),
 						),
 					}));

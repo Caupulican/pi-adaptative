@@ -15,10 +15,9 @@ import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { isDecisivelyTrue, type NoulBand, noulBand, settledAnswer } from "../../kernel/decision/noul.ts";
+import { type FffSearchBackendRef as FffSearchBackend, getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
+import { createConcurrencyLimiter } from "../../kernel/tool-contracts/search-contracts.ts";
 import { normalizeSlashes } from "../../kernel/utils/paths.ts";
-import { defaultFffSearchBackend, type FffSearchBackend } from "../tools/fff-search-backend.ts";
-import { resolveManagedSearchTool } from "../tools/managed-search-tool.ts";
-import { createConcurrencyLimiter } from "../tools/search-tool-runtime.ts";
 import { noulProbability } from "./answer-acceptance.ts";
 import { findCandidateRepository } from "./candidate-snapshot.ts";
 import { SYSTEM_ONE_PINNED_MODEL } from "./catalog.ts";
@@ -270,7 +269,7 @@ export interface HarnessFileListerProcessIo {
 export function createHarnessFileLister(
 	backend: Pick<FffSearchBackend, "peekFinder">,
 	processIo: HarnessFileListerProcessIo = {
-		resolveRg: () => resolveManagedSearchTool("rg"),
+		resolveRg: () => getL2bRuntimePort().resolveManagedSearchTool("rg"),
 		execFiles: (command, args, options, callback) => execFile(command, args, options, callback),
 	},
 ): FileLister {
@@ -308,7 +307,8 @@ export function createHarnessFileLister(
 	};
 }
 
-export const harnessFileLister: FileLister = createHarnessFileLister(defaultFffSearchBackend);
+export const harnessFileLister: FileLister = (root, glob, signal) =>
+	createHarnessFileLister(getL2bRuntimePort().defaultFffSearchBackend())(root, glob, signal);
 
 export interface DuplicateCandidate {
 	readonly unit: CodeUnit;

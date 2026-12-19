@@ -6,11 +6,11 @@
  */
 
 import { singleLinePreview } from "@caupulican/pi-ai";
+import type { SemanticEvaluationOccupancy, SemanticEvaluationScope } from "../../kernel/decision/engine.ts";
+import type { DecisionEvaluation } from "../../kernel/decision/evaluation.ts";
 import { type NoulBand, type NoulDirection, noulBand } from "../../kernel/decision/noul.ts";
 import type { Consequence } from "../../kernel/decision/primitives.ts";
 import { choiceProbability, choiceRunnerUp, YES_NO_BANDS, type YesNoFamily } from "../../kernel/decision/thresholds.ts";
-import type { SemanticEvaluationOccupancy, SemanticEvaluationScope } from "../decision/engine.ts";
-import type { DecisionEvaluation } from "../decision/evaluation.ts";
 import type { SystemOneReceipt } from "../review/system-one-review-port.ts";
 import { findPackForCheckpoint } from "../steering/programs.ts";
 import type { SteeringCertificate } from "../steering/types.ts";
@@ -21,7 +21,7 @@ import type { ToolImpact, ValidationStage } from "./types.ts";
 
 export type SemanticEvaluationOutcome = "ok" | "failed" | "cancelled";
 
-export type { SemanticEvaluationOccupancy, SemanticEvaluationScope } from "../decision/engine.ts";
+export type { SemanticEvaluationOccupancy, SemanticEvaluationScope } from "../../kernel/decision/engine.ts";
 
 /** The consequence class a stage's tool impact maps to, for the evaluation record. */
 export function consequenceForImpact(impact: ToolImpact): Consequence {

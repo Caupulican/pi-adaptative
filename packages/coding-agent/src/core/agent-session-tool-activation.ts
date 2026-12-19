@@ -12,9 +12,9 @@ import { wrapToolWithPathAliasExpansion } from "./context/path-alias-tool-wrap.t
 import { PACKED_TOOL_OUTPUT_TOOLS } from "./context/tool-output-packer.ts";
 import type { ContextPipeline } from "./context-pipeline.ts";
 import type { GoalSessionController } from "./goals/goal-session-controller.ts";
-import { type ModelCapabilityProfile, partitionToolNamesForCapability } from "./model-capability.ts";
-import type { RuntimeBuilder } from "./runtime-builder.ts";
+import { type ModelCapabilityProfile, partitionToolNamesForCapability } from "./models/model-capability.ts";
 import type { SessionRuntimeAdmissionController } from "./session-runtime-admission-controller.ts";
+import type { RuntimeBuilderPort } from "./session-runtime-ports.ts";
 import type { SystemPromptBuilder } from "./system-prompt-builder.ts";
 
 export interface AgentSessionToolActivationPorts {
@@ -22,7 +22,7 @@ export interface AgentSessionToolActivationPorts {
 	ownsHistory(): boolean;
 	getModelCapabilityProfile(): ModelCapabilityProfile;
 	model(): Model<Api> | undefined;
-	runtimeBuilder(): RuntimeBuilder;
+	runtimeBuilder(): RuntimeBuilderPort;
 	agent(): Agent;
 	pipeline(): ContextPipeline;
 	pathAliasWrappedTools(): WeakSet<AgentTool>;

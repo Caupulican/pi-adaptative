@@ -21,7 +21,20 @@ export {
 import type { JsonObject, JsonValue, WorkerReportProgress } from "../../kernel/autonomy-contracts.ts";
 import { HARNESS_CAPABILITIES, type HarnessCapability } from "../../kernel/capability-contract.ts";
 import { renderTaskBrief, type TaskBrief } from "../../kernel/comms-records.ts";
-import { VALID_THINKING_LEVELS } from "../../kernel/thinking-level.ts";
+import {
+	AGENT_BINDING_STATUSES,
+	type AgentBindingStatus,
+	MAX_ORCHESTRATION_ATTEMPTS,
+	OBJECTIVE_STATUSES,
+	type ObjectiveStatus,
+	ORCHESTRATION_THINKING_LEVELS,
+	type OrchestrationExecutionPolicy,
+	type OrchestrationThinkingLevel,
+	objectiveTakesNewWork,
+	type ToolCapabilityManifest,
+	WORKER_ROLES,
+	type WorkerRole,
+} from "../../kernel/orchestration-contracts.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import type { ExecutionContext } from "../../kernel/utils/paths.ts";
 import { DEFAULT_MAX_BYTES } from "../../kernel/utils/truncate.ts";
@@ -29,12 +42,22 @@ import { isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";
 import type { WorkerContextForkReference } from "./worker-context-fork-reference.ts";
 
 export { HARNESS_CAPABILITIES, type HarnessCapability } from "../../kernel/capability-contract.ts";
+export {
+	AGENT_BINDING_STATUSES,
+	type AgentBindingStatus,
+	MAX_ORCHESTRATION_ATTEMPTS,
+	OBJECTIVE_STATUSES,
+	type ObjectiveStatus,
+	ORCHESTRATION_THINKING_LEVELS,
+	type OrchestrationExecutionPolicy,
+	type OrchestrationThinkingLevel,
+	objectiveTakesNewWork,
+	type ToolCapabilityManifest,
+	WORKER_ROLES,
+	type WorkerRole,
+};
 
-/**
- * Versioned control-plane contracts. These records are the durable truth exchanged between the
- * deterministic kernel/runtime and replaceable execution-plane workers. They deliberately do not
- * contain callbacks, provider objects, tool implementations, or transcript messages.
- */
+/** Versioned control-plane contracts. These records are the durable truth exchanged between the deterministic kernel/runtime and replaceable execution-plane workers. They deliberately do not contain callbacks, provider objects, tool implementations, or transcript messages. */
 
 export const ORCHESTRATION_SCHEMA_VERSION = 1 as const;
 
@@ -51,25 +74,14 @@ export const MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH = 16 * 1024;
 /** Shared bound for durable worker mailbox replay keys and first-contact dispatches. */
 export const MAX_MAILBOX_IDEMPOTENCY_KEY_CHARS = 2_048;
 
-/**
- * Whether a dispatch's task text states its brief: the brief's own rendering is in the text, whole and unchanged. A brief and
- * its text are one fact stated twice, so a record whose text does not state its brief would name a task the worker was not
- * given. A task started from a brief alone has that rendering as its whole text. The host may frame it instead: a plan
- * step's text puts its header, the plan's title and its inputs around the step's brief, and a rerun's text puts the lines
- * about what is left before the original task.
- */
+/** Whether a dispatch's task text states its brief: the brief's own rendering is in the text, whole and unchanged. A brief and its text are one fact stated twice, so a record whose text does not state its brief would name a task the worker was not given. A task started from a brief alone has that rendering as its whole text. The host may frame it instead: a plan step's text puts its header, the plan's title and its inputs around the step's brief, and a rerun's text puts the lines about what is left before the original task. */
 export function dispatchTextStatesBrief(instructions: string, brief: TaskBrief): boolean {
 	return instructions.includes(renderTaskBrief(brief));
 }
-/**
- * Lifetime ceilings for the retained hot projection. Terminal records and retired bindings stay
- * until retention releases them past the replay floor, so agent bindings and notifications keep
- * headroom above the live 256-agent fleet cap and per-attempt/approval notification pairs.
- */
+/** Lifetime ceilings for the retained hot projection. Terminal records and retired bindings stay until retention releases them past the replay floor, so agent bindings and notifications keep headroom above the live 256-agent fleet cap and per-attempt/approval notification pairs. */
 export const MAX_ORCHESTRATION_AGENT_BINDINGS = 1024;
 export const MAX_ORCHESTRATION_OBJECTIVES = 256;
 export const MAX_ORCHESTRATION_TASKS = 256;
-export const MAX_ORCHESTRATION_ATTEMPTS = 256;
 export const MAX_ORCHESTRATION_CHECKPOINTS = 4_096;
 export const MAX_ORCHESTRATION_APPROVALS = 256;
 /** Approval prompts, terminal handoffs, and custom notices share one hot notification map. */
@@ -98,20 +110,6 @@ export const MAX_ORCHESTRATION_PROCESS_OUTPUT_BYTES = 512 * 1024;
 export const MAX_WORKER_AUTHORITY_PATHS = 64;
 export const MAX_WORKER_SOUL_LENGTH = 16 * 1024;
 
-export const WORKER_ROLES = [
-	"orchestrator",
-	"planner",
-	"explorer",
-	"implementer",
-	"operator",
-	"verifier",
-	"database",
-] as const;
-export type WorkerRole = (typeof WORKER_ROLES)[number];
-
-export const ORCHESTRATION_THINKING_LEVELS = VALID_THINKING_LEVELS;
-export type OrchestrationThinkingLevel = (typeof ORCHESTRATION_THINKING_LEVELS)[number];
-
 export interface OrchestrationModelBinding {
 	provider: string;
 	modelId: string;
@@ -123,13 +121,6 @@ export interface OrchestrationModelPolicy {
 	candidates: readonly OrchestrationModelBinding[];
 }
 
-/** Constrained direct-argv launcher policy. This is allowlisting, not OS/container isolation. */
-export interface OrchestrationExecutionPolicy {
-	allowedExecutables: readonly string[];
-	allowedEnvironmentVariables: readonly string[];
-	maxOutputBytes: number;
-}
-
 /** Legacy lineage limits retained in immutable snapshots; newly compiled native profiles use zeros. */
 export interface OrchestrationDelegationLimits {
 	/** Greatest recovered AgentBindingContract.depth the durable host may retain. */
@@ -138,14 +129,6 @@ export interface OrchestrationDelegationLimits {
 	maxChildrenPerAgent: number;
 	/** Greatest number of recovered non-root identities across this durable session. */
 	maxNestedAgentsPerSession?: number;
-}
-
-export const OBJECTIVE_STATUSES = ["active", "paused", "completed", "cancelled"] as const;
-export type ObjectiveStatus = (typeof OBJECTIVE_STATUSES)[number];
-
-/** Whether an objective takes new tasks and attempts: only an active one does; paused, completed and cancelled refuse them. */
-export function objectiveTakesNewWork(objective: { readonly status: ObjectiveStatus } | undefined): boolean {
-	return objective?.status === "active";
 }
 
 /** Whether an objective is paused: its held work waits until it is resumed (or closed, which releases it). */
@@ -172,9 +155,6 @@ export type AttemptStatus = (typeof ATTEMPT_STATUSES)[number];
 
 export const WORKER_RESULT_STATUSES = ["completed", "partial", "blocked", "failed", "cancelled"] as const;
 export type WorkerResultContractStatus = (typeof WORKER_RESULT_STATUSES)[number];
-
-export const AGENT_BINDING_STATUSES = ["registered", "active", "suspended", "resuming", "retired"] as const;
-export type AgentBindingStatus = (typeof AGENT_BINDING_STATUSES)[number];
 
 /** What an agent's later turns read from turns retention released; written only by `retention.pruned`. */
 export interface AgentPrunedTurns {
@@ -217,22 +197,13 @@ export interface AgentBindingContract extends AgentIdentityContract {
 }
 
 export interface RiskBudget {
-	/**
-	 * Budget-counted tokens, not raw provider totals: input/output/cache-write tokens charge at
-	 * face value, prompt-cache reads at CACHE_READ_BUDGET_WEIGHT (see capability-gateway.ts).
-	 * Charging cache reads fully would turn this into a request counter, since every request
-	 * re-reads the fixed system prompt.
-	 */
+	/** Budget-counted tokens, not raw provider totals: input/output/cache-write tokens charge at face value, prompt-cache reads at CACHE_READ_BUDGET_WEIGHT (see capability-gateway.ts). Charging cache reads fully would turn this into a request counter, since every request re-reads the fixed system prompt. */
 	maxTokens?: number;
 	maxWallClockMs?: number;
 	maxCostUsd?: number;
 	maxAttempts?: number;
 	maxToolCalls?: number;
-	/**
-	 * Dollar ceiling for metered spend only: work on a model whose credential is metered (an API key) is held to it as to
-	 * `maxCostUsd`; a subscription model is bounded by its plan's usage windows instead (`costCeilingUsd`). Read from the
-	 * legacy name `requireApprovalAboveCostUsd`; written only under this one.
-	 */
+	/** Dollar ceiling for metered spend only: work on a model whose credential is metered (an API key) is held to it as to `maxCostUsd`; a subscription model is bounded by its plan's usage windows instead (`costCeilingUsd`). Read from the legacy name `requireApprovalAboveCostUsd`; written only under this one. */
 	maxMeteredCostUsd?: number;
 }
 
@@ -281,16 +252,6 @@ export const MAX_WORKER_RESOURCE_POINTERS = 64;
 export const MAX_WORKER_RESOURCE_PATH_LENGTH = 4096;
 export const MAX_WORKER_RESOURCE_METADATA_NAME_LENGTH = 256;
 
-/** Lightweight metadata catalogued without importing the executable tool module. */
-export interface ToolCapabilityManifest {
-	toolName: string;
-	moduleSpecifier: string;
-	capabilities: readonly HarnessCapability[];
-	roles: readonly WorkerRole[];
-	enforcements: readonly CapabilityEnforcementKind[];
-	sourcePath?: string;
-}
-
 export interface OrchestrationProfile {
 	schemaVersion: typeof ORCHESTRATION_SCHEMA_VERSION;
 	profileId: string;
@@ -299,26 +260,15 @@ export interface OrchestrationProfile {
 	modelPolicy: OrchestrationModelPolicy;
 	capabilityCeiling: readonly HarnessCapability[];
 	toolNames: readonly string[];
-	/**
-	 * The worker edits nothing that exists: its shell runs only commands that change no existing file,
-	 * create files only inside its scratch directory, reach no network and read no private harness file,
-	 * and no write, interpreter, script or network tool is granted. Absent means an ordinary grant.
-	 */
+	/** The worker edits nothing that exists: its shell runs only commands that change no existing file, create files only inside its scratch directory, reach no network and read no private harness file, and no write, interpreter, script or network tool is granted. Absent means an ordinary grant. */
 	readOnly?: boolean;
 	/** The worker keeps its write tools, and its shell follows `readOnly`'s shell rules. Absent means an ordinary shell. */
 	shellReadOnly?: boolean;
 	/** Optional worker cwd and symmetric filesystem focus. Omitted means host-level machine scope. */
 	workspacePath?: string;
-	/**
-	 * Explicit extra write roots beyond the worker's cwd, absolute. A worker writes inside its cwd only;
-	 * every other root is a grant the root names (delegate `writePaths`, or this field). Reads are unaffected.
-	 */
+	/** Explicit extra write roots beyond the worker's cwd, absolute. A worker writes inside its cwd only; every other root is a grant the root names (delegate `writePaths`, or this field). Reads are unaffected. */
 	writePaths?: readonly string[];
-	/**
-	 * The worker's read scope, absolute roots. Present means the worker reads only inside these roots: its read tools,
-	 * `repo_read`, `lookup` and a read-only shell (its own scratch directory aside), in every mode. An empty list reads
-	 * nothing from disk. Absent means the machine scope, or the cwd when `workspacePath` focuses the worker.
-	 */
+	/** The worker's read scope, absolute roots. Present means the worker reads only inside these roots: its read tools, `repo_read`, `lookup` and a read-only shell (its own scratch directory aside), in every mode. An empty list reads nothing from disk. Absent means the machine scope, or the cwd when `workspacePath` focuses the worker. */
 	readPaths?: readonly string[];
 	resourceProfileNames: readonly string[];
 	/** Optional preset-routing metadata retained for authored profiles; never an admission allowlist. */
@@ -355,10 +305,7 @@ export interface WorkerProfileExecutionContract {
 	resourcePointers: readonly ResourcePointer[];
 	/** Resolved resource-profile identity text. Other worker resources are represented by profile tools. */
 	soul?: string;
-	/**
-	 * The soul of the persistent bot this worker runs as. It opens the worker's system prompt before `soul` and belongs
-	 * to this worker alone: a child inherits `soul`, never this.
-	 */
+	/** The soul of the persistent bot this worker runs as. It opens the worker's system prompt before `soul` and belongs to this worker alone: a child inherits `soul`, never this. */
 	botSoul?: string;
 }
 
@@ -382,18 +329,11 @@ export interface WorkerExecutionContract {
 }
 
 /** Durable dispatch metadata. Model/tool choices are retained in the runtime-owned executionContract. */
-/**
- * How a worker's model was chosen at admission. None of these is the router or H-MoE: a worker's
- * model comes from its immutable contract (a resumed or nested worker), the parent's contract
- * (inherited; account routing may move it to another account of the same choice), the owner's
- * model pin policy, the profile's binding, or the caller's explicit authority.
- */
-export const WORKER_MODEL_ROUTE_SOURCES = ["contract", "inherited", "model_pin", "profile", "authority"] as const;
-export type WorkerModelRouteSource = (typeof WORKER_MODEL_ROUTE_SOURCES)[number];
+import { WORKER_MODEL_ROUTE_SOURCES, type WorkerModelRouteSource } from "../../kernel/orchestration-contracts.ts";
 
-/**
- * A managed lane's placement identity, or a native plan attempt’s host-captured step and target. It is host-owned durable correlation.
- */
+export { WORKER_MODEL_ROUTE_SOURCES, type WorkerModelRouteSource };
+
+/** A managed lane's placement identity, or a native plan attempt’s host-captured step and target. It is host-owned durable correlation. */
 export interface ManagedLanePlacement {
 	readonly idempotencyKey: string;
 	readonly plan?: { readonly planId: string; readonly nodeId: string; readonly version: number };
@@ -433,10 +373,7 @@ export interface OrchestrationDispatchRequest {
 	subscriptions?: readonly HostEventSubscriptionInput[];
 	/** Parent lineage captured for this dispatch, never inherited from worker birth identity. */
 	receiptOrigin?: WorkerReceiptOrigin;
-	/**
-	 * Host provenance for this dispatch. Third-party words limit the worker to standing grants. An explicit owner
-	 * origin can qualify it for initiative; missing or legacy provenance does not.
-	 */
+	/** Host provenance for this dispatch. Third-party words limit the worker to standing grants. An explicit owner origin can qualify it for initiative; missing or legacy provenance does not. */
 	turnOrigin?: TurnOriginRecord;
 	/** Host-marked owner chat in a bot or group. A root assignment, routine or peer send never sets this flag. */
 	ownerDirect?: true;
@@ -444,10 +381,7 @@ export interface OrchestrationDispatchRequest {
 	readonly reviewScope?: ReviewScopeSnapshot;
 	profileId: string;
 	instructions: string;
-	/**
-	 * The structured task the root stated, when it used fields; `instructions` then holds the text rendered from it
-	 * at admission. Absent on free-text and legacy dispatches.
-	 */
+	/** The structured task the root stated, when it used fields; `instructions` then holds the text rendered from it at admission. Absent on free-text and legacy dispatches. */
 	brief?: TaskBrief;
 	resourcePointerIds: readonly string[];
 	/** Legacy logical-agent creator retained only to recover previously persisted nested work. */
@@ -482,21 +416,15 @@ export interface OrchestrationDispatchRequest {
 	modelRouteSource?: WorkerModelRouteSource;
 	/** The pin policy layer that supplied the model when `modelRouteSource` is `model_pin`. */
 	modelPinSource?: string;
-	/**
-	 * The runtime agent that wrote the mailbox message this turn runs, when a bot wrote it (the session root has none).
-	 * Provenance only, never dispatch identity: a leader reads it to claim the turns its own messages started.
-	 */
+	/** The runtime agent that wrote the mailbox message this turn runs, when a bot wrote it (the session root has none). Provenance only, never dispatch identity: a leader reads it to claim the turns its own messages started. */
 	senderAgentId?: string;
 	/** The placed job this managed-process lane runs for, when a placer placed it: its placement key. Absent on every other dispatch. */
 	placement?: ManagedLanePlacement;
 }
 
-export type CapabilityEnforcementKind =
-	| "path-scope"
-	| "process-launcher"
-	| "service-proxy"
-	| "memory-broker"
-	| "control-plane";
+import type { CapabilityEnforcementKind } from "../../kernel/tool-contracts/tool-capability-policy.ts";
+
+export type { CapabilityEnforcementKind };
 
 export interface CapabilityDecision {
 	capability: HarnessCapability;
@@ -541,10 +469,7 @@ export interface AttemptRetryState {
 	retriesUsed: number;
 	/** Earliest instant at which the suspended attempt may receive a fresh lease. */
 	notBefore: string;
-	/**
-	 * Of `retriesUsed`, the retries that waited out a subscription's usage reset; absent when none did. They do not spend
-	 * the attempt ceiling: the work did not fail, its plan's usage window was used up.
-	 */
+	/** Of `retriesUsed`, the retries that waited out a subscription's usage reset; absent when none did. They do not spend the attempt ceiling: the work did not fail, its plan's usage window was used up. */
 	resetWaits?: number;
 }
 
@@ -690,12 +615,7 @@ export interface ApprovalResolutionContract {
 	resolvedAt: string;
 }
 
-/**
- * Lifetime of the external process behind a managed-process attempt. This is a fact about the
- * process, not about its work: a turn can reach terminal on a process that stays open, and a
- * process can close long after its last turn settled. Retirement is final for the generation that
- * observed it; a later real dispatch mints a new attempt, which starts retained again.
- */
+/** Lifetime of the external process behind a managed-process attempt. This is a fact about the process, not about its work: a turn can reach terminal on a process that stays open, and a process can close long after its last turn settled. Retirement is final for the generation that observed it; a later real dispatch mints a new attempt, which starts retained again. */
 export const MANAGED_LANE_LIFETIMES = ["retained", "retired"] as const;
 export type ManagedLaneLifetime = (typeof MANAGED_LANE_LIFETIMES)[number];
 

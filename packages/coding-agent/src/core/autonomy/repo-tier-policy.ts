@@ -11,12 +11,13 @@ import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import nodePath from "node:path";
 import type { BeforeToolCallResult } from "../../kernel/index.ts";
+import type { RepoTier, RepoTierOverride, RepoTierRule, RepoTiersManifest } from "../../kernel/l2a-policy-ports.ts";
+import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
 import { findRepositoryGitDirectory, readCommonGitDir } from "../../kernel/path-scope.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { normalizeSlashes } from "../../kernel/utils/paths.ts";
 import type { OwnerRulePolicy } from "../project-rules/durable-owner-rules.ts";
 import { configFile, REPO_TIERS_FILE_NAME } from "../storage/agent-paths.ts";
-import { collectMutatedPaths } from "../tool-gate-controller.ts";
 import { expandPath } from "../util/path-utils.ts";
 import {
 	commandBasename,
@@ -31,31 +32,12 @@ import { thirdPartyProtectedWritePaths } from "./lane-private-paths.ts";
 import type { LocalTestPermission, WorkerTestCaller } from "./local-test-permission.ts";
 import { createLocalTestExecutionChecker } from "./test-execution-guard.ts";
 
-export type RepoTier = "personal" | "shared" | "client";
+export type { RepoTier, RepoTierOverride, RepoTierRule, RepoTiersManifest };
 
 const REPO_TIERS = new Set<RepoTier>(["personal", "shared", "client"]);
 
 export function isRepoTier(value: unknown): value is RepoTier {
 	return typeof value === "string" && REPO_TIERS.has(value as RepoTier);
-}
-
-export interface RepoTierRule {
-	readonly tier: RepoTier;
-	readonly matchPaths?: readonly string[];
-	readonly matchRemotes?: readonly string[];
-}
-
-export interface RepoTierOverride {
-	readonly path: string;
-	readonly tier: RepoTier;
-}
-
-export interface RepoTiersManifest {
-	readonly schemaVersion: 1;
-	readonly defaultTier: RepoTier;
-	readonly precedence: readonly ("overrides" | "client" | "shared" | "personal" | "defaultTier")[];
-	readonly rules: readonly RepoTierRule[];
-	readonly overrides: readonly RepoTierOverride[];
 }
 
 interface CachedManifest {
@@ -505,7 +487,7 @@ export function classifyTier1BoundaryOperations(input: {
 	const ops: EdgeOperation[] = [];
 
 	if (name === "write" || name === "edit" || name === "edit-diff") {
-		for (const pathArg of collectMutatedPaths(name, args)) {
+		for (const pathArg of getL2bRuntimePort().collectMutatedPaths(name, args)) {
 			if (isSecretPath(pathArg)) {
 				ops.push({
 					class: "settings.authority",

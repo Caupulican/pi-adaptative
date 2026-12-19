@@ -16,9 +16,8 @@
  */
 
 import { type NoulDirection, type NoulReading, readNoul } from "../../kernel/decision/noul.ts";
+import type { FindingPair, PlanNodeSpecRef as PlanNodeSpec, ResultPacket } from "../../kernel/plan-contracts.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
-import type { FindingPair, ResultPacket } from "../plan/plan-evidence.ts";
-import type { PlanNodeSpec } from "../plan/plan-graph.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { boundedLine } from "../util/bounded-line.ts";
 import type { OperationEffectEngine, OperationEvaluation } from "./operation-classifier.ts";

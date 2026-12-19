@@ -1,29 +1,8 @@
-/**
- * Context pipeline: the session's per-turn context-shaping subsystem — the observe-only context
- * audit, the shadow prompt-policy plan and its correlation with legacy context-gc, the enforcement
- * pilot, the relevance-curation queue + the fitness-gated curation model resolver / brain-curation
- * drain + compaction pre-digest, the legacy context-gc pass and its packed-artifact reference
- * release, the tool-output artifact store, and the current-context token estimate.
- *
- * Extracted verbatim from agent-session.ts (god-file decomposition). Owns the latest
- * audit/policy/correlation/enforcement/gc reports, the {@link BrainCurator} sidecar and its last
- * skip reasons, and the lazily-built tool-artifact store. Everything else it needs — the turn
- * index, the session log reader, settings manager, model registry, agent/workspace dirs, active tool
- * names, disposed flag, isolated-completion primitive, spawned-usage accounting, and live {@link MemoryManager}
- * are reached through narrow deps accessors rather than the whole AgentSession.
- *
- * Provider-request planning boundary (deliberate): the per-turn stages ({@link estimateCurrentContextTokens},
- * {@link runContextAudit}, {@link runPromptPolicyPlanning}, {@link applyContextGc},
- * {@link correlatePromptPolicyWithContextGc}, {@link runPromptEnforcement},
- * {@link enqueueRelevanceCuration}, {@link maybeDrainBrainCuration}) are invoked from the session's
- * request context controller as one-line delegations, so that controller owns the pass
- * ordering. This controller reaches {@link MemoryController} functionality only through
- * {@link ContextPipelineDeps.getMemoryManager} (never imports it), and MemoryController never imports
- * the pipeline — keeping request planning the one place the two subsystems meet.
- */
+/** Context pipeline: the session's per-turn context-shaping subsystem — the observe-only context audit, the shadow prompt-policy plan and its correlation with legacy context-gc, the enforcement pilot, the relevance-curation queue + the fitness-gated curation model resolver / brain-curation drain + compaction pre-digest, the legacy context-gc pass and its packed-artifact reference release, the tool-output artifact store, and the current-context token estimate. Extracted verbatim from agent-session.ts (god-file decomposition). Owns the latest audit/policy/correlation/enforcement/gc reports, the {@link BrainCurator} sidecar and its last skip reasons, and the lazily-built tool-artifact store. Everything else it needs — the turn index, the session log reader, settings manager, model registry, agent/workspace dirs, active tool names, disposed flag, isolated-completion primitive, spawned-usage accounting, and live {@link MemoryManager} are reached through narrow deps accessors rather than the whole AgentSession. Provider-request planning boundary (deliberate): the per-turn stages ({@link estimateCurrentContextTokens}, {@link runContextAudit}, {@link runPromptPolicyPlanning}, {@link applyContextGc}, {@link correlatePromptPolicyWithContextGc}, {@link runPromptEnforcement}, {@link enqueueRelevanceCuration}, {@link maybeDrainBrainCuration}) are invoked from the session's request context controller as one-line delegations, so that controller owns the pass ordering. This controller reaches {@link MemoryController} functionality only through {@link ContextPipelineDeps.getMemoryManager} (never imports it), and MemoryController never imports the pipeline — keeping request planning the one place the two subsystems meet. */
 
 import { join } from "node:path";
 import type { Api, AssistantMessage, Model, Usage } from "@caupulican/pi-ai";
+import { isWorkerSession } from "../kernel/boundary-ports.ts";
 import { getEffectiveContextWindow } from "../kernel/compaction/compaction.ts";
 import { MessageTokenTotals } from "../kernel/compaction/message-tokens.ts";
 import { TokenBudget } from "../kernel/compaction/token-budget.ts";
@@ -67,6 +46,14 @@ import {
 	type ContextAuditReport,
 	runContextAudit,
 } from "./context/context-audit.ts";
+import {
+	applyContextGc,
+	type ContextGcReport,
+	type ContextGcResult,
+	invalidateStoredContextOriginals,
+	type NormalizedContextGcSettings,
+	type SentPrefixRewriteBatch,
+} from "./context/context-gc.ts";
 import { emptyContextGcReport } from "./context/context-gc-report.ts";
 import { releaseGcPackedArtifactReferences } from "./context/context-packed-artifact-custody.ts";
 import {
@@ -103,27 +90,18 @@ import {
 	SessionToolResultEntries,
 	type SessionToolResultEntrySnapshot,
 } from "./context/session-tool-result-entries.ts";
-import {
-	applyContextGc,
-	type ContextGcReport,
-	type ContextGcResult,
-	invalidateStoredContextOriginals,
-	type NormalizedContextGcSettings,
-	type SentPrefixRewriteBatch,
-} from "./context-gc.ts";
 import type { ParentExecutionPolicy } from "./delegation/parent-execution-context.ts";
 import { projectWorkerTaskMessages } from "./delegation/worker-task-provider-projection.ts";
-import { runIsolatedTextCompletion } from "./isolated-text-completion.ts";
 import type { MemoryManager } from "./memory/memory-manager.ts";
-import type { ModelRegistry } from "./model-registry.ts";
-import { resolveConfiguredModel } from "./model-resolver.ts";
 import { evaluateModelFitness } from "./model-router/fitness-gate.ts";
 import { FitnessStore } from "./models/fitness-store.ts";
+import { runIsolatedTextCompletion } from "./models/isolated-text-completion.ts";
 import { HF_TRANSFORMERS_PROVIDER, OLLAMA_PROVIDER } from "./models/local-registration.ts";
 import { formatModelRef } from "./models/model-identity.ts";
+import type { ModelRegistry } from "./models/model-registry.ts";
+import { resolveConfiguredModel } from "./models/model-resolver.ts";
 import type { CacheDecisionRow } from "./operator-projection/decision-ledger-store.ts";
 import { ProviderRequestContextController } from "./provider-request-context-controller.ts";
-import { isWorkerSession } from "./session-role.ts";
 import { createProcessScratchDirectory, removeProcessScratchDirectory } from "./util/process-scratch.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
@@ -144,11 +122,7 @@ function degradedFields(error: unknown): { errorClass: string; code: string | un
 	};
 }
 
-/**
- * A worker conversation's own context-policy state (agent parity): the audit history and the messages it
- * was last filled for, and its accepted previews. The head-only relevance curator never reaches a
- * lane, and a lane's reports are its own, never the root's inspection state.
- */
+/** A worker conversation's own context-policy state (agent parity): the audit history and the messages it was last filled for, and its accepted previews. The head-only relevance curator never reaches a lane, and a lane's reports are its own, never the root's inspection state. */
 export interface ContextPolicyLane {
 	readonly sessionId: string;
 	readonly auditHistory: ContextAuditHistory;
@@ -168,11 +142,7 @@ export interface ContextGcLane {
 	readonly conversation: string;
 }
 
-/**
- * What the pipeline reads of the session log: audit lookup, gc/artifact storage dirs and the token-estimate
- * compaction anchor. The pipeline never writes the log; a curation record goes through the writer its root caller
- * passes ({@link ContextPipeline.maybeDrainBrainCuration}, {@link ContextPipeline.buildCompactionPreDigest}).
- */
+/** What the pipeline reads of the session log: audit lookup, gc/artifact storage dirs and the token-estimate compaction anchor. The pipeline never writes the log; a curation record goes through the writer its root caller passes ({@link ContextPipeline.maybeDrainBrainCuration}, {@link ContextPipeline.buildCompactionPreDigest}). */
 export type ContextPipelineSessionReader = Pick<
 	SessionManager,
 	"getSessionId" | "getSessionLineageIds" | "getBranch" | "getLeafId" | "getEntry"
@@ -193,24 +163,15 @@ export interface ContextPipelineDeps {
 	getModelRegistry(): ModelRegistry;
 	/** Foreground model currently executing the transformed request. */
 	getModel(): Model<Api> | undefined;
-	/**
-	 * The context size at which compaction always runs for the current model, or undefined when
-	 * compaction is off. Bounds how many requests a context-GC saving on the sent prefix can last.
-	 */
+	/** The context size at which compaction always runs for the current model, or undefined when compaction is off. Bounds how many requests a context-GC saving on the sent prefix can last. */
 	getCompactionTriggerTokens?(): number | undefined;
-	/**
-	 * The live history lineage's requests so far and the median further requests learned from recorded
-	 * lineages (`lineageRemainingRequests`); undefined without a decision ledger.
-	 */
+	/** The live history lineage's requests so far and the median further requests learned from recorded lineages (`lineageRemainingRequests`); undefined without a decision ledger. */
 	estimateLineageRemainingRequests?():
 		| { elapsed: number; remaining: number | undefined; lineages: number }
 		| undefined;
 	/** Records a priced cache decision in the decision ledger. */
 	recordCacheDecision?(decision: Omit<CacheDecisionRow, "sessionId" | "cwd">): void;
-	/**
-	 * Issue the cache custody token for an admitted sent-prefix rewrite: the next request's break is
-	 * priced. `lane` is the custody lane key; omitted, the foreground lane.
-	 */
+	/** Issue the cache custody token for an admitted sent-prefix rewrite: the next request's break is priced. `lane` is the custody lane key; omitted, the foreground lane. */
 	sanctionCacheBreak?(kind: string, reason: string, target?: CustodyTarget): void;
 	/** Root dir the host-keyed {@link FitnessStore} and per-session gc/artifact storage live under. */
 	getAgentDir(): string;
@@ -275,14 +236,7 @@ export class ContextPipeline {
 		this.deps = deps;
 	}
 
-	/**
-	 * Where this session's payload stores (`gc`, `artifacts`, `index`) live. A worker session leaves
-	 * no footprint under the shared agent directory, so its stores sit in a root inside the process's
-	 * leased scratch run (`process-scratch.ts`): disposal removes it, and a process killed before
-	 * disposal leaves a root the next process's scratch sweep removes. Packed originals stay retrievable
-	 * for the life of the session, and the retention sweep that acquiring a store runs can only ever see
-	 * this session's own root.
-	 */
+	/** Where this session's payload stores (`gc`, `artifacts`, `index`) live. A worker session leaves no footprint under the shared agent directory, so its stores sit in a root inside the process's leased scratch run (`process-scratch.ts`): disposal removes it, and a process killed before disposal leaves a root the next process's scratch sweep removes. Packed originals stay retrievable for the life of the session, and the retention sweep that acquiring a store runs can only ever see this session's own root. */
 	private _contextStoreRoot(): string {
 		if (this._contextStorageReleased) throw new Error("Session context storage has been released");
 		if (!isWorkerSession()) return this.deps.getAgentDir();
@@ -306,12 +260,7 @@ export class ContextPipeline {
 		return getContextStoreDir(root, kind, sessionId);
 	}
 
-	/**
-	 * Lease every ancestor context run that still exists, once per pipeline, so the retention sweep
-	 * (which any session's store acquisition runs) cannot remove the artifacts this session's inherited
-	 * records cite while it reads them. A partial failure releases what it took before rethrowing, and
-	 * the next inherited lookup tries again.
-	 */
+	/** Lease every ancestor context run that still exists, once per pipeline, so the retention sweep (which any session's store acquisition runs) cannot remove the artifacts this session's inherited records cite while it reads them. A partial failure releases what it took before rethrowing, and the next inherited lookup tries again. */
 	private _inheritedArtifactStores(): ArtifactStore[] {
 		// A lookup already in flight after disposal must not take leases nothing will release.
 		const acquire = !this.deps.isDisposed();
@@ -369,27 +318,7 @@ export class ContextPipeline {
 		this._pathAliasRuntime?.evictConversation(conversationKey);
 	}
 
-	/**
-	 * Session-scoped, filesystem-backed artifact store for first-capture-then-bound tool
-	 * output (grep/find/run_toolkit_script -- see tool-output-artifacts.md). Lazily created and
-	 * cached so every tool construction in this session shares one store instance.
-	 *
-	 * `packToolOutput()` registers a reference (the packing tool call's id) at pack time
-	 * and fails closed, so packed artifacts are never prematurely collected.
-	 * `releaseGcPackedArtifactReferences()` (called from `applyContextGc()`) hands that
-	 * reference to the retained context original that still cites the artifact once context-gc
-	 * packs the result out of live context (or releases it when no original is kept), and
-	 * opportunistically reclaims now-unreferenced artifacts via `cleanup()`.
-	 * Cross-session retention is enforced when either payload store is first used. Active
-	 * sessions hold PID-marked leases; inactive stores are pruned by age, count, and bytes.
-	 *
-	 * A forked session inherits branch records (background tool task terminals) whose artifacts
-	 * live in its ancestors' stores, so lookups read through to each ancestor session's artifacts
-	 * directory, nearest first, on confirmed absence; every mutation stays on this session's store.
-	 * The first lookup that reaches the ancestors leases their runs until disposal, the same
-	 * first-use protection this session's own run gets; an ancestor's lease failure surfaces on that
-	 * inherited lookup, never on this session's own writes.
-	 */
+	/** Session-scoped, filesystem-backed artifact store for first-capture-then-bound tool output (grep/find/run_toolkit_script -- see tool-output-artifacts.md). Lazily created and cached so every tool construction in this session shares one store instance. `packToolOutput()` registers a reference (the packing tool call's id) at pack time and fails closed, so packed artifacts are never prematurely collected. `releaseGcPackedArtifactReferences()` (called from `applyContextGc()`) hands that reference to the retained context original that still cites the artifact once context-gc packs the result out of live context (or releases it when no original is kept), and opportunistically reclaims now-unreferenced artifacts via `cleanup()`. Cross-session retention is enforced when either payload store is first used. Active sessions hold PID-marked leases; inactive stores are pruned by age, count, and bytes. A forked session inherits branch records (background tool task terminals) whose artifacts live in its ancestors' stores, so lookups read through to each ancestor session's artifacts directory, nearest first, on confirmed absence; every mutation stays on this session's store. The first lookup that reaches the ancestors leases their runs until disposal, the same first-use protection this session's own run gets; an ancestor's lease failure surfaces on that inherited lookup, never on this session's own writes. */
 	getToolArtifactStore(): ArtifactStore {
 		this._toolArtifactStore ??= createLineageArtifactStore(
 			createFileArtifactStore({
@@ -454,10 +383,7 @@ export class ContextPipeline {
 		return { turnIndex: this.deps.getTurnIndex(), artifactStore: this._toolArtifactStore };
 	}
 
-	/**
-	 * A worker conversation's request plan, made with root's own request-context controller on the worker's lane: the
-	 * mechanics every agent needs, none of the head-only steps. Each worker keeps its own context-policy lane.
-	 */
+	/** A worker conversation's request plan, made with root's own request-context controller on the worker's lane: the mechanics every agent needs, none of the head-only steps. Each worker keeps its own context-policy lane. */
 	planWorkerRequest(
 		input: Parameters<NonNullable<ParentExecutionPolicy["planWorkerRequest"]>>[0],
 		getEdgeGrants: () => readonly EdgeGrantView[],
@@ -523,11 +449,7 @@ export class ContextPipeline {
 		return this._latestContextProjection ?? emptyContextProjection(this.deps.getTurnIndex());
 	}
 
-	/**
-	 * Snapshot the durable tool results, this request's transient suffix and currently available evidence.
-	 * Each conversation owns its durable index. Inspection with explicit messages recomputes independently.
-	 * Reading the optional artifact-store field avoids creating storage solely for diagnostics.
-	 */
+	/** Snapshot the durable tool results, this request's transient suffix and currently available evidence. Each conversation owns its durable index. Inspection with explicit messages recomputes independently. Reading the optional artifact-store field avoids creating storage solely for diagnostics. */
 	runContextAudit(
 		messages: AgentMessage[],
 		transients?: readonly AgentMessage[],
@@ -568,23 +490,13 @@ export class ContextPipeline {
 		}
 	}
 
-	/**
-	 * Read-only inspection of the context audit. With `messages`, recomputes fresh against
-	 * the given array (still no mutation of messages/transcript/artifact refs) -- a pure
-	 * full scan, bypassing the hot-path memo (see `_runContextAuditFullScan`); without,
-	 * returns the last report computed during a real transform pass.
-	 */
+	/** Read-only inspection of the context audit. With `messages`, recomputes fresh against the given array (still no mutation of messages/transcript/artifact refs) -- a pure full scan, bypassing the hot-path memo (see `_runContextAuditFullScan`); without, returns the last report computed during a real transform pass. */
 	getContextAuditReport(messages?: AgentMessage[]): ContextAuditReport {
 		if (messages) return this._runContextAuditFullScan(messages);
 		return this._latestContextAuditReport ?? { turnIndex: this.deps.getTurnIndex(), items: [] };
 	}
 
-	/**
-	 * Observe-first shadow/planning pass (see context/context-prompt-policy.ts): re-shapes
-	 * the audit report into a per-item policy plan whose `appliedAction` is always
-	 * "keep_raw" -- this never enforces anything, it only records what the policy engine
-	 * would say. Never throws into a live turn: any failure degrades to an empty report.
-	 */
+	/** Observe-first shadow/planning pass (see context/context-prompt-policy.ts): re-shapes the audit report into a per-item policy plan whose `appliedAction` is always "keep_raw" -- this never enforces anything, it only records what the policy engine would say. Never throws into a live turn: any failure degrades to an empty report. */
 	runPromptPolicyPlanning(auditReport: ContextAuditReport, lane?: ContextPolicyLane): PromptPolicyShadowReport {
 		let report: PromptPolicyShadowReport;
 		try {
@@ -599,22 +511,13 @@ export class ContextPipeline {
 		return report;
 	}
 
-	/**
-	 * Read-only inspection of the shadow policy plan. With `messages`, recomputes fresh
-	 * (audit + plan) against the given array; without, returns the last plan computed
-	 * during a real transform pass. Never mutates messages/transcript/artifact refs.
-	 */
+	/** Read-only inspection of the shadow policy plan. With `messages`, recomputes fresh (audit + plan) against the given array; without, returns the last plan computed during a real transform pass. Never mutates messages/transcript/artifact refs. */
 	getPromptPolicyReport(messages?: AgentMessage[]): PromptPolicyShadowReport {
 		if (messages) return this.runPromptPolicyPlanning(this._runContextAuditFullScan(messages));
 		return this._latestPromptPolicyReport ?? { turnIndex: this.deps.getTurnIndex(), items: [] };
 	}
 
-	/**
-	 * Report-only correlation between the shadow plan just computed this turn and what the
-	 * legacy context-gc pass actually packed. Runs after `applyContextGc()` has already
-	 * produced its report; never influences context-gc itself. Never throws into a live
-	 * turn: any failure degrades to an empty correlation.
-	 */
+	/** Report-only correlation between the shadow plan just computed this turn and what the legacy context-gc pass actually packed. Runs after `applyContextGc()` has already produced its report; never influences context-gc itself. Never throws into a live turn: any failure degrades to an empty correlation. */
 	correlatePromptPolicyWithContextGc(gcReport: ContextGcReport, shadowReport: PromptPolicyShadowReport): void {
 		try {
 			this._latestPromptPolicyGcCorrelation = correlateWithContextGc(shadowReport, gcReport, true);
@@ -631,14 +534,7 @@ export class ContextPipeline {
 		return this._latestPromptPolicyGcCorrelation ?? { turnIndex: this.deps.getTurnIndex(), entries: [] };
 	}
 
-	/**
-	 * Query-time visibility projection (see context/context-prompt-enforcement.ts): opt-in,
-	 * default-disabled hide/short/long/full selection over stale artifact-backed tool outputs.
-	 * Runs after context-GC, but receives the aligned pre-GC source through `context`: unsent
-	 * results can project in place while evidence GC already removed from the stable prefix is
-	 * restored at the request tail without invalidating the provider's prefix cache.
-	 * Never throws into a live turn: any failure degrades to returning `messages` unchanged.
-	 */
+	/** Query-time visibility projection (see context/context-prompt-enforcement.ts): opt-in, default-disabled hide/short/long/full selection over stale artifact-backed tool outputs. Runs after context-GC, but receives the aligned pre-GC source through `context`: unsent results can project in place while evidence GC already removed from the stable prefix is restored at the request tail without invalidating the provider's prefix cache. Never throws into a live turn: any failure degrades to returning `messages` unchanged. */
 	runPromptEnforcement(
 		messages: AgentMessage[],
 		shadowReport: PromptPolicyShadowReport,
@@ -698,11 +594,7 @@ export class ContextPipeline {
 		return result;
 	}
 
-	/**
-	 * Enqueue relevance-scoring jobs for stale, artifact-backed tool outputs the enforcement
-	 * pilot could act on. Pure queueing — the verdicts only ever take effect through the
-	 * asymmetric advisory lever inside enforcePromptPolicy. Never throws into a turn.
-	 */
+	/** Enqueue relevance-scoring jobs for stale, artifact-backed tool outputs the enforcement pilot could act on. Pure queueing — the verdicts only ever take effect through the asymmetric advisory lever inside enforcePromptPolicy. Never throws into a turn. */
 	enqueueRelevanceCuration(messages: AgentMessage[], shadowReport: PromptPolicyShadowReport): void {
 		try {
 			const settings = this.deps.getSettingsManager().getContextCurationSettings();
@@ -783,12 +675,7 @@ export class ContextPipeline {
 		}
 	}
 
-	/**
-	 * Compaction pre-digest gate (design surface 3): everything the drain gate requires PLUS a
-	 * RUNTIME reliability proof — the curator must have run >=5 jobs on this session with a parse
-	 * failure rate <=5% before it is trusted to pre-digest compaction input. Returns undefined
-	 * (verbatim compaction, byte-for-byte today's behavior) whenever any gate refuses.
-	 */
+	/** Compaction pre-digest gate (design surface 3): everything the drain gate requires PLUS a RUNTIME reliability proof — the curator must have run >=5 jobs on this session with a parse failure rate <=5% before it is trusted to pre-digest compaction input. Returns undefined (verbatim compaction, byte-for-byte today's behavior) whenever any gate refuses. */
 	buildCompactionPreDigest(
 		recordEntry: CurationEntryWriter,
 	): ((text: string, signal?: AbortSignal) => Promise<string>) | undefined {
@@ -921,19 +808,9 @@ export class ContextPipeline {
 	applyContextGc(
 		messages: AgentMessage[],
 		writePayloads: boolean,
-		/**
-		 * Messages below this index have already gone out on an accepted provider request and must
-		 * never be rewritten by packing — see `context/prefix-stability.ts`'s `frozenPrefixLength`.
-		 * Required, not defaulted: an omitted mark would silently re-enable rewriting already-sent
-		 * history, exactly the defect this parameter exists to close. A diagnostic caller with no
-		 * live mark to honor (a read-only report/dashboard view) must pass 0 explicitly.
-		 */
+		/** Messages below this index have already gone out on an accepted provider request and must never be rewritten by packing — see `context/prefix-stability.ts`'s `frozenPrefixLength`. Required, not defaulted: an omitted mark would silently re-enable rewriting already-sent history, exactly the defect this parameter exists to close. A diagnostic caller with no live mark to honor (a read-only report/dashboard view) must pass 0 explicitly. */
 		frozenBelow: number,
-		/**
-		 * The lane this history is sent on when it is not the foreground's: a worker conversation packs
-		 * with the same pass, priced on its own model and compaction trigger, sanctioned on its own
-		 * custody lane, and never replaces the foreground's report.
-		 */
+		/** The lane this history is sent on when it is not the foreground's: a worker conversation packs with the same pass, priced on its own model and compaction trigger, sanctioned on its own custody lane, and never replaces the foreground's report. */
 		lane?: ContextGcLane,
 		frame?: AgentContextWire,
 	): ContextGcResult {
@@ -1145,11 +1022,7 @@ export class ContextPipeline {
 /** A packing stage that removes at least this share of the estimated context is logged at info; smaller stages stay at debug. */
 const CONTEXT_GC_INFO_SHARE = 0.2;
 
-/**
- * Harness-log lines for one applied context-GC pass: the sent-prefix pricing verdict, then per packing stage the items
- * and estimated tokens before and after. A stage that removes {@link CONTEXT_GC_INFO_SHARE} of the context is also an
- * info line. The stage tally and the context total are computed only when info is on.
- */
+/** Harness-log lines for one applied context-GC pass: the sent-prefix pricing verdict, then per packing stage the items and estimated tokens before and after. A stage that removes {@link CONTEXT_GC_INFO_SHARE} of the context is also an info line. The stage tally and the context total are computed only when info is on. */
 function logContextGcPass(report: ContextGcReport, conversation: string, getContextTokens: () => number): void {
 	const rewrite = report.sentPrefixRewrite;
 	if (rewrite) {

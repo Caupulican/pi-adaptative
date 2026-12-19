@@ -41,6 +41,7 @@ import {
 	summarizeCodeModeReport,
 } from "../codemode/receipt.ts";
 import { isCodeModeSelfCompactionHandoffCall } from "../compaction/self-compaction.ts";
+import { registerToolSurfaceAdapters } from "../execution/runtime-ports.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { clampPositiveInteger } from "../util/bounded-value.ts";
 import type { NestedCallHost } from "./nested-tool-call.ts";
@@ -563,3 +564,8 @@ export function createCodeModeExecuteTool(
 ): AgentTool<typeof codeModeExecuteSchema, CodeModeToolDetails> {
 	return markPureWireSurface(wrapToolDefinition(createCodeModeExecuteToolDefinition(options)), options.pureSurface);
 }
+
+registerToolSurfaceAdapters({
+	createCodeModeExecuteToolDefinition,
+	createCodeModeSearchToolDefinition,
+});

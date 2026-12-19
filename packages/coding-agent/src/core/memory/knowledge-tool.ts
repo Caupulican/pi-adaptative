@@ -1,8 +1,8 @@
 /** On-demand libraries of accepted knowledge. Scope comes from the host, never from model arguments. */
 
 import { Type } from "typebox";
+import type { ToolDefinitionContract as ToolDefinition } from "../../kernel/extension-contracts.ts";
 import type { AgentToolErrorKind } from "../../kernel/types.ts";
-import type { ToolDefinition } from "../extensions/types.ts";
 import type { OwnerEvidenceCursor, OwnerEvidencePage } from "../learning/owner-evidence-ledger.ts";
 import { SHA256_HEX } from "../util/value-guards.ts";
 import { memoryFailure } from "./history-tool.ts";

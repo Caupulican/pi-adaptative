@@ -13,7 +13,7 @@ import { botNameKey } from "./bot-naming.ts";
 import type { RootTeamCommands } from "./root-team-commands.ts";
 
 /** The root session's tool for creating and listing bots. */
-export const BOT_TOOL_NAME = "bot";
+export { BOT_TOOL_NAME } from "../../kernel/tool-contracts/tool-names.ts";
 
 /** How many live bots one leader may keep; the orchestrator's own are bounded by the owner's attention, not a count. */
 export const MAX_BOTS_PER_LEADER = 12;

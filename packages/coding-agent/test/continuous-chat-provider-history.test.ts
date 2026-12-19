@@ -17,7 +17,7 @@ import {
 } from "../src/core/comms/host-injection-records.ts";
 import { CacheCustody, type CustodyTarget } from "../src/core/context/cache-custody.ts";
 import { cacheLaneKey } from "../src/core/context/cache-observation-recorder.ts";
-import { applyContextGc } from "../src/core/context-gc.ts";
+import { applyContextGc } from "../src/core/context/context-gc.ts";
 import { captureWorkerReceiptOrigin } from "../src/core/delegation/worker-receipt-origin.ts";
 import {
 	type ContinuousChatAppendInput,

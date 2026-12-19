@@ -21,12 +21,12 @@
  */
 import type { HarnessCapability } from "../../kernel/capability-contract.ts";
 import { LOOKUP_TOOL_NAME } from "../../kernel/tool-contracts/lookup-tool-name.ts";
-import { CODEMODE_EXECUTE_TOOL_NAME, CODEMODE_SEARCH_TOOL_NAME } from "../codemode/receipt.ts";
 import {
 	getToolCapabilityPolicy,
 	type ToolCallFacts,
 	toolCapabilityRequirementClauses,
-} from "../tool-capability-policy.ts";
+} from "../../kernel/tool-contracts/tool-capability-policy.ts";
+import { CODEMODE_EXECUTE_TOOL_NAME, CODEMODE_SEARCH_TOOL_NAME } from "../codemode/receipt.ts";
 
 export type RepositoryEffect = "typed_owned_write" | "observe" | "none";
 export type HostRepositoryEffect = "none" | "observe" | "typed_paths";

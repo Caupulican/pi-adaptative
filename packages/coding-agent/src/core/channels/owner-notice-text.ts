@@ -5,10 +5,13 @@
  * catalogue's (`notices.channels`): the model reads them in English, the owner in the interface language.
  */
 
-import { type OrdinaryWorkStatusSnapshot, ordinaryWorkStatusLines } from "../autonomy-status/ordinary-work.ts";
+import { type HarnessNotice, type WordedNotice, wordedNotice } from "../../kernel/harness-notice-contracts.ts";
 import type { ChannelSenderIds } from "../gateways/channel-provider.ts";
-import { type HarnessNotice, type WordedNotice, wordedNotice } from "../harness-notice.ts";
 import { type InterfaceText, interfaceText } from "../language/interface-text.ts";
+import {
+	type OrdinaryWorkStatusSnapshot,
+	ordinaryWorkStatusLines,
+} from "../operator-projection/ordinary-work-status.ts";
 import { allowanceCauseText } from "../provider-admission/subscription-allowance.ts";
 import { MAX_RETAINED_DIAGNOSTIC_CHARS } from "../security/secret-text.ts";
 import { type ChannelAwayUntold, type ChannelJournalState, heldCount } from "./channel-journal.ts";

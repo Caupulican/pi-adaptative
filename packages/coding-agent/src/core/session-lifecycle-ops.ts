@@ -12,6 +12,7 @@ import type { CapabilityEnvelope, LearningDecision, WorkerClaim, WorkerRequest }
 import type { CompactionResult, CompactionSettings } from "../kernel/compaction/compaction.ts";
 import type { CustomMessage } from "../kernel/messages.ts";
 import type { OwnerInputOutcome } from "../kernel/owner-input-ledger.ts";
+import type { BashOperations, BashResult } from "../kernel/tool-contracts/bash-schema.ts";
 import type { ThinkingLevel } from "../kernel/types.ts";
 import { screenAcquisition } from "./acquisition/acquisition-boundary.ts";
 import { installSessionToolArgumentHook } from "./agent-session-agent-hooks.ts";
@@ -23,14 +24,13 @@ import {
 	type ModelCycleResult,
 	type PromptOptions,
 } from "./agent-session-contracts.ts";
-import { enforceSessionEdge } from "./agent-session-edge.ts";
 import { handleRunawayStop, handleToolValidationEscalation } from "./agent-session-guards.ts";
 import { evaluateToolGate } from "./autonomy/gates.ts";
-import { BashExecutionController } from "./bash-execution-controller.ts";
 import { knowledgeCollectionNotice } from "./context/memory-diagnostics.ts";
 import type { MemoryProvider as ContextMemoryProvider } from "./context/memory-provider-contract.ts";
 import { sessionSemanticUsageOf } from "./cost/semantic-usage-delivery.ts";
 import { appendWorkerClaimSnapshot } from "./delegation/session-worker-claim.ts";
+import { createBashExecutionController, disposeShellExecutionSessionAndWait } from "./execution/bash-execution-port.ts";
 import { ExtensionBindingController } from "./extension-binding-controller.ts";
 import type { ContinuousChatAudit } from "./extensions/builtin.ts";
 import type { CompactOptions, SendUserMessageOptions } from "./extensions/index.ts";
@@ -39,10 +39,12 @@ import { isGoalExecutionActive } from "./goals/goal-state.ts";
 import { currentGoalOwner, greetingWorkRefusal } from "./goals/goal-work-admission.ts";
 import { appendLearningDecisionSnapshot } from "./learning/session-learning-decision.ts";
 import { continuousChatTurnAudit, resolveContinuousChatTurnStart } from "./memory/continuous-chat-projection.ts";
-import { evaluateLaneWorkerModelRefusal } from "./model-capability.ts";
-import { resolveLaunchedChildModel } from "./model-resolver.ts";
 import { ModelSelectionController, type ModelSelectionOptions } from "./model-selection-controller.ts";
+import { evaluateLaneWorkerModelRefusal } from "./models/model-capability.ts";
 import { formatModelRef } from "./models/model-identity.ts";
+import { resolveLaunchedChildModel } from "./models/model-resolver.ts";
+import { enforceSessionEdge } from "./orchestration/agent-session-edge.ts";
+import { noteMutatingWorkUnit } from "./orchestration/work-units.ts";
 import type { OrdinaryWorkAbortOptions } from "./ordinary-work-controller.ts";
 import { resumeRecoveredOrdinaryWork } from "./ordinary-work-resume.ts";
 import type { PendingInputHandle, QueuedInput } from "./pending-input-queue-controller.ts";
@@ -61,10 +63,7 @@ import { sessionToolApplicability } from "./tool-applicability-gate.ts";
 import { ToolGateController } from "./tool-gate-controller.ts";
 import { ToolPerformanceStore } from "./tool-selection/tool-performance-store.ts";
 import { ToolSelectionController } from "./tool-selection/tool-selection-controller.ts";
-import type { BashOperations, BashResult } from "./tools/schemas/bash.ts";
-import { disposeShellExecutionSessionAndWait } from "./tools/shell-execution-session.ts";
 import type { RuntimeMutationHandoff } from "./util/runtime-generation-admission.ts";
-import { noteMutatingWorkUnit } from "./work-units.ts";
 
 /** Concrete lifecycle and runtime-operation base class for {@link AgentSession}. */
 export abstract class SessionLifecycleOps extends SessionWiringRuntime {
@@ -238,7 +237,7 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			checkContextWindowUsageWarning: () => this._compaction.checkContextWindowUsageWarning(),
 			getLocalRuntime: (serverUrl) => this._localRuntimeController.getLocalRuntime(serverUrl),
 		});
-		this._bash = new BashExecutionController({
+		this._bash = createBashExecutionController({
 			getAgent,
 			...sm,
 			isStreaming,

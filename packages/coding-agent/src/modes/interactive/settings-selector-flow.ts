@@ -14,14 +14,15 @@ import type { AgentSession } from "../../core/agent-session.ts";
 import { previewWorkerModel } from "../../core/delegation/worker-authority-resolver.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { DEFAULT_AUTO_LEARN_SETTINGS, resolveAutoLearnSettings } from "../../core/learning/auto-learn-settings.ts";
-import type { ModelRegistry } from "../../core/model-registry.ts";
-import { resolveCliModel } from "../../core/model-resolver.ts";
 import { formatRouterCalibrationRow } from "../../core/model-router/calibration.ts";
 import { formatRouterPoolSummary } from "../../core/model-router/candidate-pool.ts";
 import { selectLatestProviderModel } from "../../core/models/latest-model-selector.ts";
 import { formatModelBinding, formatModelRef } from "../../core/models/model-identity.ts";
+import type { ModelRegistry } from "../../core/models/model-registry.ts";
+import { resolveCliModel } from "../../core/models/model-resolver.ts";
 import { resolveWorkerModelPin, type WorkerModelPinPolicy } from "../../core/orchestration/worker-model-pins.ts";
-import type { ProfileRegistry } from "../../core/profile-registry.ts";
+import type { ProfileRegistry } from "../../core/settings/profile-registry.ts";
+import type { PlainSettingKey, SettingsManager } from "../../core/settings/settings-manager.ts";
 import type {
 	AdvisorSettings,
 	AutoLearnSettings,
@@ -52,7 +53,6 @@ import type {
 	WorkerThinkingPolicy,
 } from "../../core/settings/settings-schema.ts";
 import type { WorkerDelegationSettingsPatch } from "../../core/settings/worker-delegation-settings.ts";
-import type { PlainSettingKey, SettingsManager } from "../../core/settings-manager.ts";
 import type { SystemOneProviderChoice } from "../../core/system-one/access.ts";
 import { describeSystemOneAccess } from "../../core/system-one/access.ts";
 import { configureHttpDispatcher, formatHttpIdleTimeoutMs } from "../../core/util/http-dispatcher.ts";

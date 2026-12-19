@@ -5,7 +5,7 @@
 
 import type { ChoiceOption, DecisionDefinition, ScoreLevel } from "../../kernel/decision/primitives.ts";
 import { createDecisionProgram, type DecisionProgram } from "../../kernel/decision/program.ts";
-import { CAPABILITY_KIND_SUPPORT } from "../adaptive/capability-kind-support.ts";
+import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
 import { RESPONSIBILITY_DISPOSITIONS } from "../dedup/types.ts";
 import { getQuestionPack } from "../system-one/catalog.ts";
 import type { ValidationStage } from "../system-one/types.ts";
@@ -379,7 +379,7 @@ export function compileDecisionProgramForCheckpoint(checkpointId: string, state:
 		case "JEV-010": {
 			const levels = Array.isArray(s.suggestedLevels) ? s.suggestedLevels : [];
 			const options: Record<string, ChoiceOption> = Object.create(null);
-			for (const { kind, available, reason } of Object.values(CAPABILITY_KIND_SUPPORT)) {
+			for (const { kind, available, reason } of getL2bRuntimePort().capabilityKindSupport()) {
 				if (levels.includes(kind)) options[kind] = { description: available ? reason : kind.replaceAll("_", " ") };
 			}
 			const count = Object.keys(options).length;

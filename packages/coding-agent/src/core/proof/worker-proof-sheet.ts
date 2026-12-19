@@ -11,10 +11,9 @@
 
 import type { WorkerClaim } from "../../kernel/autonomy-contracts.ts";
 import type { TaskBrief } from "../../kernel/comms-records.ts";
+import { MAX_WORKER_CLAIM_BLOCKER_CHARS } from "../../kernel/delegation-contracts.ts";
+import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
 import type { Outcome } from "../../kernel/worker-outcome-contract.ts";
-import { MAX_WORKER_CLAIM_BLOCKER_CHARS } from "../delegation/worker-claim.ts";
-import { receiptAlias, workerCommandOutcome } from "../delegation/worker-receipts.ts";
-import { resolvedCheckReceipt } from "../delegation/worker-report.ts";
 import { boundedText } from "../util/bounded-line.ts";
 import { buildProofSheet, type ProofCheck, type ProofCommand, type ProofSheetRecord } from "./proof-sheet.ts";
 import { type ProofStakes, readProofStakes } from "./proof-stakes.ts";
@@ -57,7 +56,7 @@ function reviewWorkerClaim({ claim, outcome }: WorkerResult) {
 			continue;
 		}
 		// The receipt the check names, or the latest of its command, read as the delivery verdict reads it.
-		const resolved = resolvedCheckReceipt(check, receipts);
+		const resolved = getL2bRuntimePort().resolvedCheckReceipt(check, receipts);
 		if (!resolved) {
 			inconclusive.push(`check reported ${check.result} without a matching finished host receipt: ${check.command}`);
 			continue;
@@ -66,7 +65,7 @@ function reviewWorkerClaim({ claim, outcome }: WorkerResult) {
 		// The worker's own map of the requirements this receipt evidences (by its id or its alias): its claim, which no count takes as coverage.
 		const claimedCovers = (report?.requirements ?? [])
 			.filter((requirement) =>
-				requirement.evidence.some((ref) => ref === receipt.id || ref === receiptAlias(receipt)),
+				requirement.evidence.some((ref) => ref === receipt.id || ref === getL2bRuntimePort().receiptAlias(receipt)),
 			)
 			.map((requirement) => requirement.id);
 		checks.push({
@@ -117,7 +116,7 @@ export function buildWorkerProofSheet(input: WorkerProofSheetInput): { text: str
 	const receipts = claim?.commandReceipts ?? [];
 	const commands: ProofCommand[] = receipts.map((receipt) => ({
 		command: receipt.command,
-		outcome: workerCommandOutcome(receipt) ?? "unknown",
+		outcome: getL2bRuntimePort().workerCommandOutcome(receipt) ?? "unknown",
 		...(receipt.exitCode !== undefined ? { exitCode: receipt.exitCode } : {}),
 		ref: receipt.id,
 	}));

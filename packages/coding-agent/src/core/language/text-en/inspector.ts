@@ -3,7 +3,7 @@
  * the state words, counts and hints of those rows, and the group names of the team hierarchy.
  */
 
-import type { FixedSectionId } from "../../tools/orchestration-panel.ts";
+import type { FixedSectionId } from "../../../kernel/tool-contracts/tool-helper-contracts.ts";
 import { PANES } from "./panes.ts";
 
 export const INSPECTOR = {

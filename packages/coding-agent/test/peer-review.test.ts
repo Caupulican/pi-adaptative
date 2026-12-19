@@ -24,14 +24,13 @@ import { PeerReviewJournal, scopedReviewId } from "../src/core/expert-routing/pe
 import { recoveredAssessment } from "../src/core/expert-routing/peer-review-session.ts";
 import { PeerSessionStore } from "../src/core/expert-routing/peer-session-store.ts";
 import { setInterfaceLanguage } from "../src/core/language/interface-text.ts";
-import { findExactModelReferenceMatch, resolveCliModel } from "../src/core/model-resolver.ts";
 import { resolveRouterCandidatePool } from "../src/core/model-router/candidate-pool.ts";
+import { findExactModelReferenceMatch, resolveCliModel } from "../src/core/models/model-resolver.ts";
 import { ReflectionController } from "../src/core/reflection-controller.ts";
 import { RuntimeBuilder } from "../src/core/runtime-builder.ts";
 import type { CredentialExposureBoundary } from "../src/core/secrets/credential-exposure-guard.ts";
 import { wrapToolWithCredentialExposureGuard } from "../src/core/secrets/credential-exposure-guard.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
-import { BUILTIN_SLASH_COMMANDS } from "../src/core/slash-commands.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
 import { VerificationCoordinator } from "../src/core/system-one/verification-coordinator.ts";
 import type { SemanticVerificationSnapshot } from "../src/core/system-one/verification-obligations.ts";
 import { createPeerReviewToolDefinition } from "../src/core/tools/peer-review.ts";
@@ -43,6 +42,7 @@ import {
 } from "../src/kernel/session/session-append-receipt.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import { BUILTIN_SLASH_COMMANDS } from "../src/kernel/slash-commands.ts";
 import { sha256Json } from "../src/kernel/utils/sha256.ts";
 import { AdvisorSettingsSubmenu } from "../src/modes/interactive/components/advisor-settings-submenu.ts";
 import { modelPickerOptions } from "../src/modes/interactive/model-picker-options.ts";

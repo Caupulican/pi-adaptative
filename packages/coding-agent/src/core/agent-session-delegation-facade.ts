@@ -1,9 +1,4 @@
-/**
- * Thin query, snapshot, and delegation facade base class for {@link AgentSession}.
- * Houses pass-through getters and delegators (semantic plane, routing preview, curation,
- * verification, edge policy, context diagnostics, analytics, snapshots, lanes, and persistent
- * bots/teams) with zero L4→L5/L6 imports so `agent-session.ts` stays focused on lifecycle wiring.
- */
+/** Thin query, snapshot, and delegation facade base class for {@link AgentSession}. Houses pass-through getters and delegators (semantic plane, routing preview, curation, verification, edge policy, context diagnostics, analytics, snapshots, lanes, and persistent bots/teams) with zero L4→L5/L6 imports so `agent-session.ts` stays focused on lifecycle wiring. */
 
 import type { Api, Model, Usage } from "@caupulican/pi-ai";
 import type { EvidenceBundle, LearningDecision, WorkerClaim, WorkerRequest } from "../kernel/autonomy-contracts.ts";
@@ -28,7 +23,6 @@ import type {
 	SessionStats,
 	WorkerDelegationRunOutcome,
 } from "./agent-session-contracts.ts";
-import type { EdgeGrantDetails } from "./agent-session-edge.ts";
 import { AgentSessionEvents } from "./agent-session-events.ts";
 import { AgentSessionMessageDelivery } from "./agent-session-message-delivery.ts";
 import type { MeteredMoveGate } from "./agent-session-model-access.ts";
@@ -49,13 +43,13 @@ import type {
 } from "./compaction/self-compaction-controller.ts";
 import type { CurationTelemetrySnapshot } from "./context/brain-curator.ts";
 import type { ContextAuditReport } from "./context/context-audit.ts";
+import type { ContextGcReport } from "./context/context-gc.ts";
 import type { ContextProjection } from "./context/context-projection.ts";
 import type { PromptEnforcementReport } from "./context/context-prompt-enforcement.ts";
 import type { PromptPolicyGcCorrelationReport, PromptPolicyShadowReport } from "./context/context-prompt-policy.ts";
 import type { MemoryPromptInclusionReport, TranscriptHistoryStatus } from "./context/memory-diagnostics.ts";
 import type { MemoryRetrievalReport } from "./context/memory-retrieval.ts";
 import type { PathAliasTable } from "./context/path-alias-table.ts";
-import type { ContextGcReport } from "./context-gc.ts";
 import type { ContextPipeline } from "./context-pipeline.ts";
 import type { SessionCostSummary, SessionTaskAndModelSummary } from "./cost/cost-summary.ts";
 import type { DailyUsageTotals } from "./cost/daily-usage.ts";
@@ -80,25 +74,26 @@ import type { LearningAuditRecord } from "./learning/learning-audit.ts";
 import { appendLearningDecisionSnapshot, getLearningDecisionSnapshots } from "./learning/session-learning-decision.ts";
 import type { CurationProposals } from "./learning/skill-curator.ts";
 import type { MemoryOperatorPort } from "./memory-controller.ts";
-import {
-	configuredModelCapabilityProfile,
-	evaluateLaneWorkerModelRefusal,
-	type LaneWorkerRefusal,
-	type ModelCapabilityProfile,
-} from "./model-capability.ts";
-import type { ModelRegistry } from "./model-registry.ts";
-import { resolveLaunchedChildModel } from "./model-resolver.ts";
 import type { AdvisorPoolOptions, RouterCandidatePool } from "./model-router/candidate-pool.ts";
 import type { ModelPoolPolicy } from "./model-router/owner-model-policy.ts";
 import type { LiveRoutePreview, RoutePreview } from "./model-router/route-preview.ts";
 import type { ForegroundRouteSnapshot } from "./model-router-controller.ts";
 import type { ModelToolProbe } from "./models/adaptation-store.ts";
 import type { StoredFitnessReport } from "./models/fitness-store.ts";
+import {
+	configuredModelCapabilityProfile,
+	evaluateLaneWorkerModelRefusal,
+	type LaneWorkerRefusal,
+	type ModelCapabilityProfile,
+} from "./models/model-capability.ts";
 import { formatModelRef } from "./models/model-identity.ts";
+import type { ModelRegistry } from "./models/model-registry.ts";
+import { resolveLaunchedChildModel } from "./models/model-resolver.ts";
 import type { ExecutionLoopMode, ObjectiveExecutionController } from "./objective-execution/index.ts";
 import type { TrustedDeployAdapter } from "./objective-execution/release-delivery.ts";
 import type { DecisionLedgerStore } from "./operator-projection/decision-ledger-store.ts";
 import type { SessionOperatorProjection } from "./operator-projection/session-operator-projection.ts";
+import type { EdgeGrantDetails } from "./orchestration/agent-session-edge.ts";
 import { appendPipelineRunSnapshot, getLatestPipelineRunSnapshot, type PipelineRun } from "./pipelines/index.ts";
 import type { OwnerRulePolicy } from "./project-rules/durable-owner-rules.ts";
 import type { SessionProjectRules } from "./project-rules/session-project-rules.ts";
@@ -376,18 +371,11 @@ export abstract class AgentSessionDelegationFacade extends SessionLifecycleOps {
 			if (this._currentForegroundEnvelope) this._refreshForegroundEnvelope();
 		});
 	}
-	/**
-	 * Skill curator (#32): PROPOSE (never auto-apply) archival of stale reflection-promoted skills and
-	 * consolidation of overlapping ones. The host surfaces these (e.g. a `/curate` command) for approval.
-	 */
+	/** Skill curator (#32): PROPOSE (never auto-apply) archival of stale reflection-promoted skills and consolidation of overlapping ones. The host surfaces these (e.g. a `/curate` command) for approval. */
 	proposeSkillCuration(options?: { staleDays?: number; overlapThreshold?: number }): CurationProposals {
 		return this._skillCurator.proposeCuration(Date.now(), options);
 	}
-	/**
-	 * Session-start auto-curation (#32, default ON): archive stale reflection-promoted skills in one locked batch and
-	 * return the names archived so the host can ANNOUNCE it (never silent). Only where the session curates the owner's
-	 * skills and `curator.autoArchive` is on; restorable via `/curate restore`.
-	 */
+	/** Session-start auto-curation (#32, default ON): archive stale reflection-promoted skills in one locked batch and return the names archived so the host can ANNOUNCE it (never silent). Only where the session curates the owner's skills and `curator.autoArchive` is on; restorable via `/curate restore`. */
 	async runStartupSkillCuration(): Promise<string[]> {
 		if (!this._caps.curatesOwnerSkills) return [];
 		const settings = this.settingsManager.getCuratorSettings();
@@ -432,11 +420,7 @@ export abstract class AgentSessionDelegationFacade extends SessionLifecycleOps {
 	getSemanticVerificationObligations(): readonly SemanticVerificationObligationView[] {
 		return this._semanticPlane.controller?.verification.status().obligations ?? [];
 	}
-	/**
-	 * The operator resolves obligations by their own authority (`/verify dismiss`). The record is a
-	 * user-plane custom message the tracker honours; it is never a passing test, so goal evidence
-	 * that needs a real receipt still needs one. Returns the ids submitted for dismissal.
-	 */
+	/** The operator resolves obligations by their own authority (`/verify dismiss`). The record is a user-plane custom message the tracker honours; it is never a passing test, so goal evidence that needs a real receipt still needs one. Returns the ids submitted for dismissal. */
 	async dismissVerificationObligations(ids: readonly string[], note?: string): Promise<string[]> {
 		const details = this._verificationTracker().createDismissalDetails(ids, note);
 		if (!details) return [];
@@ -510,25 +494,15 @@ export abstract class AgentSessionDelegationFacade extends SessionLifecycleOps {
 	getPromptPolicyGcCorrelation(): PromptPolicyGcCorrelationReport {
 		return this._pipeline.getPromptPolicyGcCorrelation();
 	}
-	/**
-	 * Takes the warnings this session raised while no subscriber was attached, once. A discarded candidate has no subscriber,
-	 * so its host takes them to deliver on the session that survives.
-	 */
+	/** Takes the warnings this session raised while no subscriber was attached, once. A discarded candidate has no subscriber, so its host takes them to deliver on the session that survives. */
 	takeUndeliveredWarnings(): string[] {
 		return this._foregroundLifecycle.drainWarnings();
 	}
-	/**
-	 * Surface one bounded host warning to the session's subscribers (a UI shows it; it never changes the run).
-	 * One raised before anyone subscribes is kept for the first subscriber.
-	 */
+	/** Surface one bounded host warning to the session's subscribers (a UI shows it; it never changes the run). One raised before anyone subscribes is kept for the first subscriber. */
 	emitHostWarning(message: string): void {
 		this._foregroundLifecycle.warn(message);
 	}
-	/**
-	 * The live path-alias table, for expanding aliases back to real paths on any surface a person
-	 * reads (see context/path-alias-display.ts). Aliases are a wire-format token optimization; the
-	 * operator always sees their own paths.
-	 */
+	/** The live path-alias table, for expanding aliases back to real paths on any surface a person reads (see context/path-alias-display.ts). Aliases are a wire-format token optimization; the operator always sees their own paths. */
 	peekPathAliasTable(): PathAliasTable {
 		return this._pipeline.peekDisplayPathAliasTable();
 	}
@@ -672,18 +646,11 @@ export abstract class AgentSessionDelegationFacade extends SessionLifecycleOps {
 	getGoalRuntimeSnapshot(settings: GoalRuntimeSnapshotSettings): GoalRuntimeSnapshot {
 		return this._goals.getRuntimeSnapshot(settings);
 	}
-	/**
-	 * Capability profile derived from the CURRENT session model's own metadata (context window),
-	 * honoring the modelCapability.mode setting ("off" disables, a class name forces).
-	 */
+	/** Capability profile derived from the CURRENT session model's own metadata (context window), honoring the modelCapability.mode setting ("off" disables, a class name forces). */
 	getModelCapabilityProfile(): ModelCapabilityProfile {
 		return configuredModelCapabilityProfile(this.model, this.settingsManager);
 	}
-	/**
-	 * The evidence-driven tier inside the capability class (see capability-tier.ts): the class says
-	 * what a model can carry, the tier says which defaults it has earned. Read from the adaptation
-	 * store so a demotion recorded by an earlier session still applies.
-	 */
+	/** The evidence-driven tier inside the capability class (see capability-tier.ts): the class says what a model can carry, the tier says which defaults it has earned. Read from the adaptation store so a demotion recorded by an earlier session still applies. */
 	getCapabilityTierPolicy(): CapabilityTierPolicy {
 		const demotion = this.model
 			? this._modelAdaptationStore.get(formatModelRef(this.model)).capabilityTier
@@ -692,10 +659,7 @@ export abstract class AgentSessionDelegationFacade extends SessionLifecycleOps {
 			resolveCapabilityTier({ capabilityClass: this.getModelCapabilityProfile().class, demotion }),
 		);
 	}
-	/**
-	 * Whether the CURRENT session model may drive a lane worker. This is the authoritative check a
-	 * launched worker runs on the model it actually resolved; see {@link laneWorkerRefusalFor}.
-	 */
+	/** Whether the CURRENT session model may drive a lane worker. This is the authoritative check a launched worker runs on the model it actually resolved; see {@link laneWorkerRefusalFor}. */
 	getLaneWorkerRefusal(): LaneWorkerRefusal | undefined {
 		return this.laneWorkerRefusalFor(this.model);
 	}

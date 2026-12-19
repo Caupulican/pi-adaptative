@@ -1,35 +1,4 @@
-/**
- * The detached bot daemon: queues due persistent bot and team routines across TUI restarts, runs the routines of
- * closed sessions away (`AwayRoutineSupervisor`), serves the channels the owner named an `awayCwd` for while no
- * session is open (`AwayChannelHosts`), and hosts the bots owed work that no root session takes (`bot-daemon-host.ts`),
- * all on the same away spend bound.
- *
- * A session claims the daemon lease with a fresh token, then launches `pi --bot-daemon <agentDir> <token>` through
- * the stable self-launch target. Sessions do this by themselves: on start while an enabled routine exists, and when a
- * routine is saved (see `BackgroundLaneController`). The owner's user service runs `pi --bot-daemon <agentDir>` at
- * login (see `away-service.ts`): that form claims the lease itself, and exits at once while another daemon holds it.
- * The daemon renews that lease while it is still its own and stops
- * as soon as it is not: released by `/bot daemon stop`, claimed by a later start after this daemon's lease went
- * stale, or taken over by the start of a newer build (an upgrade replaces the daemon of the build it upgraded from).
- * Ownership changes are observed through a watch on the lease directory, and the renewal tick rechecks them; a change the
- * watch cannot read is reported once per cause and left to the tick.
- * Each renewal records the daemon's own process identity (pid, start time, host) and build; the pid the starter recorded at spawn
- * may be a launcher wrapper's and is display data only. Each tick also reseals the store if an older build rewrote it
- * in the shape an earlier inline-script daemon acts on (see `bot-daemon-legacy.ts`), reloads the owner's settings and
- * wakes the away supervisor and the channel hosts, which is when a parent session's or a channel's holder can have died.
- *
- * The daemon process owns ONE credential store and ONE model registry, shared by every parent it hosts away. Each tick
- * reloads them when the owner's `auth.json` or `models.json` changed on disk; an OAuth refresh always reads the stored
- * credential under the file lock, so a long-lived store never posts a superseded refresh token.
- *
- * The daemon reports into its lease record (bounded), and every end is recorded there: `signal` when its process is
- * asked to stop, `failed` with the error that ended it, `released` by the session that stopped it. A lease another
- * start took is that daemon's, so this one exits without writing it. A stop is joined: the renewal and the watch end,
- * the supervisor closes its hosts (a run still executing is suspended and resumed later), then the lease is released.
- *
- * A lock held by another process through every bounded retry (`ELOCKED`) skips one renewal or report write: renewal
- * recurs well inside the lease's stale window, due routines stay due and reports are written on the next tick.
- */
+/** The detached bot daemon: queues due persistent bot and team routines across TUI restarts, runs the routines of closed sessions away (`AwayRoutineSupervisor`), serves the channels the owner named an `awayCwd` for while no session is open (`AwayChannelHosts`), and hosts the bots owed work that no root session takes (`bot-daemon-host.ts`), all on the same away spend bound. A session claims the daemon lease with a fresh token, then launches `pi --bot-daemon <agentDir> <token>` through the stable self-launch target. Sessions do this by themselves: on start while an enabled routine exists, and when a routine is saved (see `BackgroundLaneController`). The owner's user service runs `pi --bot-daemon <agentDir>` at login (see `away-service.ts`): that form claims the lease itself, and exits at once while another daemon holds it. The daemon renews that lease while it is still its own and stops as soon as it is not: released by `/bot daemon stop`, claimed by a later start after this daemon's lease went stale, or taken over by the start of a newer build (an upgrade replaces the daemon of the build it upgraded from). Ownership changes are observed through a watch on the lease directory, and the renewal tick rechecks them; a change the watch cannot read is reported once per cause and left to the tick. Each renewal records the daemon's own process identity (pid, start time, host) and build; the pid the starter recorded at spawn may be a launcher wrapper's and is display data only. Each tick also reseals the store if an older build rewrote it in the shape an earlier inline-script daemon acts on (see `bot-daemon-legacy.ts`), reloads the owner's settings and wakes the away supervisor and the channel hosts, which is when a parent session's or a channel's holder can have died. The daemon process owns ONE credential store and ONE model registry, shared by every parent it hosts away. Each tick reloads them when the owner's `auth.json` or `models.json` changed on disk; an OAuth refresh always reads the stored credential under the file lock, so a long-lived store never posts a superseded refresh token. The daemon reports into its lease record (bounded), and every end is recorded there: `signal` when its process is asked to stop, `failed` with the error that ended it, `released` by the session that stopped it. A lease another start took is that daemon's, so this one exits without writing it. A stop is joined: the renewal and the watch end, the supervisor closes its hosts (a run still executing is suspended and resumed later), then the lease is released. A lock held by another process through every bounded retry (`ELOCKED`) skips one renewal or report write: renewal recurs well inside the lease's stale window, due routines stay due and reports are written on the next tick. */
 
 import { type FSWatcher, statSync } from "node:fs";
 import { basename, dirname, isAbsolute } from "node:path";
@@ -37,20 +6,20 @@ import { warmHostIdentity } from "../../kernel/reliability/host-identity.ts";
 import { ownProcessOwner, type ProcessOwner } from "../../kernel/reliability/owner-identity.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { watchPath } from "../../utils/fs-watch.ts";
-import { AuthStorage } from "../auth-storage.ts";
 import { type BotDaemonHost, startBotDaemonHost } from "../bots/bot-daemon-host.ts";
 import { BotRootHostReader } from "../bots/bot-root-hosts.ts";
 import { AwayChannelHosts, type AwayChannelProviderFactory } from "../channels/away-channel-host.ts";
 import type { MachineFacts } from "../fleet/capacity/machine-room.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import { applyInterfaceLanguage, bindInterfaceLanguage } from "../language/language-binding.ts";
-import { ModelRegistry } from "../model-registry.ts";
+import { ModelRegistry } from "../models/model-registry.ts";
 import { AwayRemoteHub } from "../remote/away-remote-hub.ts";
 import type { AwayEventSourceFactory } from "../routines/away-event-feed.ts";
 import { AwayRoutineSupervisor } from "../routines/away-routine-host.ts";
 import { readAwayCharges } from "../routines/away-spend-charges.ts";
-import { SettingsManager } from "../settings-manager.ts";
+import { SettingsManager } from "../settings/settings-manager.ts";
 import { configFile } from "../storage/agent-paths.ts";
+import { AuthStorage } from "../storage/auth-storage.ts";
 import { repeatEvery, SYSTEM_TIMER_SOURCE, type TimerSource } from "../util/timer-port.ts";
 import {
 	type BotDaemonLeaseClaim,
@@ -88,11 +57,7 @@ function credentialFilesStamp(agentDir: string): string {
 
 export interface BotDaemonInput {
 	readonly agentDir: string;
-	/**
-	 * The environment the owner's `language` setting reads when it is `auto`: given (the daemon's process), what the daemon
-	 * writes for the owner (its reports, the bots' notices) follows that setting from its global settings, read again at
-	 * each reload (`bindInterfaceLanguage`); absent, the process's interface language is left as it is.
-	 */
+	/** The environment the owner's `language` setting reads when it is `auto`: given (the daemon's process), what the daemon writes for the owner (its reports, the bots' notices) follows that setting from its global settings, read again at each reload (`bindInterfaceLanguage`); absent, the process's interface language is left as it is. */
 	readonly languageEnv?: Readonly<Record<string, string | undefined>>;
 	/** The lease token the starting session claimed and passed in argv: the daemon's identity. */
 	readonly token: string;
@@ -104,10 +69,7 @@ export interface BotDaemonInput {
 	readonly owner: ProcessOwner;
 	/** The build each renewal records (this process's package version); a newer build's start replaces the daemon. */
 	readonly build: string | undefined;
-	/**
-	 * Shared credential owners, when the host has them (the daemon process always does); otherwise each parent run away
-	 * builds them as the SDK does. Shared ones are reloaded when the owner's files change.
-	 */
+	/** Shared credential owners, when the host has them (the daemon process always does); otherwise each parent run away builds them as the SDK does. Shared ones are reloaded when the owner's files change. */
 	readonly authStorage?: AuthStorage;
 	readonly modelRegistry?: ModelRegistry;
 	/** The event sources a closed parent's checkout has away (the CI source); without them event routines wait. */
@@ -121,10 +83,7 @@ export interface BotDaemonInput {
 export interface BotDaemonRun {
 	/** Resolves with the process exit code once the daemon stopped and its stop was joined. */
 	readonly exited: Promise<number>;
-	/**
-	 * Stops the daemon (a signal to its process, by default) and resolves with its exit code once joined. A `failed`
-	 * end exits 1.
-	 */
+	/** Stops the daemon (a signal to its process, by default) and resolves with its exit code once joined. A `failed` end exits 1. */
 	stop(end?: Omit<BotDaemonEnd, "at">): Promise<number>;
 }
 
@@ -399,17 +358,7 @@ export function startBotDaemon(input: BotDaemonInput): BotDaemonRun {
 	return { exited, stop: (end = { reason: "signal" }) => stop(end) };
 }
 
-/**
- * Runs the daemon for `pi --bot-daemon <agentDir> <token>`; resolves with the process exit code once it stops. The
- * process entry supplies the event sources and the channel transports.
- *
- * `pi --bot-daemon <agentDir>` is the user service's form (see `away-service.ts`): no session started it, so it claims
- * the lease itself through the claim a session's start uses (replacing a live daemon of an older build), and exits 0 at
- * once while a live daemon of the same or a newer build holds it. On
- * POSIX it then runs the daemon in this process, which the service manager supervises. On Windows it launches the
- * daemon detached and hidden exactly as a session does and exits: the scheduled task's console process would
- * otherwise keep a console window open for the daemon's whole life.
- */
+/** Runs the daemon for `pi --bot-daemon <agentDir> <token>`; resolves with the process exit code once it stops. The process entry supplies the event sources and the channel transports. `pi --bot-daemon <agentDir>` is the user service's form (see `away-service.ts`): no session started it, so it claims the lease itself through the claim a session's start uses (replacing a live daemon of an older build), and exits 0 at once while a live daemon of the same or a newer build holds it. On POSIX it then runs the daemon in this process, which the service manager supervises. On Windows it launches the daemon detached and hidden exactly as a session does and exits: the scheduled task's console process would otherwise keep a console window open for the daemon's whole life. */
 /** What the process entry composes into the daemon: core builds no host source and no channel transport. */
 export interface BotDaemonCommandOptions {
 	readonly eventSources?: AwayEventSourceFactory;

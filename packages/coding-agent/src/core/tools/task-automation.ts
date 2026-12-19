@@ -7,6 +7,7 @@ import {
 	TaskAutomationOperationContractSchema,
 } from "../automation/contracts.ts";
 import type { TaskAutomationController } from "../automation/task-automation-controller.ts";
+import { registerToolSurfaceAdapters } from "../execution/runtime-ports.ts";
 import type { AgentToolUpdateCallback, ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 
 export const taskAutomationSchema = Type.Object(
@@ -286,3 +287,5 @@ export function createTaskAutomationToolDefinition(controller: TaskAutomationCon
 		},
 	};
 }
+
+registerToolSurfaceAdapters({ createTaskAutomationToolDefinition });

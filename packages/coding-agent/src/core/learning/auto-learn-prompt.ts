@@ -1,6 +1,5 @@
 /** Pure Auto Learn prompt rendering, including bounded private comparison feedback. */
-import type { AutoLearnSettings, AutonomyMode, SelfModificationSettings } from "../settings/settings-schema.ts";
-import type { SettingsManager } from "../settings-manager.ts";
+import type { AutoLearnSettings, AutonomyMode, SelfModificationSettings } from "../../kernel/settings-contracts.ts";
 import {
 	AUTO_LEARN_LEARNER_TOOLS,
 	AUTO_LEARN_PROPOSAL_TAG,
@@ -54,7 +53,10 @@ At most ${MAX_AUTO_LEARN_PROPOSALS} proposals, whole block under ${MAX_AUTO_LEAR
 
 /** The main session's eligibility and source ownership define the learner's proposal authority. */
 export function autoLearnAuthorityFromSettings(
-	settings: Pick<SettingsManager, "getAutonomySettings" | "getSelfModificationSettings">,
+	settings: {
+		getAutonomySettings(): { mode: AutonomyMode };
+		getSelfModificationSettings(): SelfModificationSettings;
+	},
 	resolveSource: (settings: SelfModificationSettings) => string | undefined,
 ): string {
 	const selfModification = settings.getSelfModificationSettings();

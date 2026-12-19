@@ -6,17 +6,17 @@
  */
 
 import type { Api, Model } from "@caupulican/pi-ai";
-import { sharedExhaustions } from "../billing-failover-controller.ts";
 import type { PersistentBotRecord } from "../delegation/persistent-bot-team-store.ts";
 import { meteredModelRefusalFacts } from "../delegation/worker-authority-resolver.ts";
-import type { ModelRegistry } from "../model-registry.ts";
+import { sharedExhaustions } from "../models/billing-failover-controller.ts";
+import type { ModelRegistry } from "../models/model-registry.ts";
 import type { OrchestrationModelUnusableCause } from "../orchestration/model-binding.ts";
 import {
 	allowanceExhaustion,
 	heldModelExhaustion,
 	type SubscriptionAllowancePort,
 } from "../provider-admission/subscription-allowance.ts";
-import type { SettingsManager } from "../settings-manager.ts";
+import type { SettingsManager } from "../settings/settings-manager.ts";
 import type { TimerSource } from "../util/timer-port.ts";
 import { botModelChosenByOwner } from "./bot-execution-policy.ts";
 import type { BotModelRefusal } from "./bot-model-refusal.ts";

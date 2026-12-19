@@ -5,13 +5,13 @@
  * routes and answers them; neither imports the other's internals, so both build against these shapes.
  */
 
+import type { MeteredMoveGate } from "../../kernel/session-contracts.ts";
 import type { NestedCallPurpose } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
-import type { MeteredMoveGate } from "../agent-session-model-access.ts";
 import type { EdgeClass } from "../autonomy/edge-policy.ts";
-import type { OrdinaryWorkStatusSnapshot } from "../autonomy-status/ordinary-work.ts";
-import type { OrdinaryWorkAbortIntent } from "../ordinary-work-controller.ts";
-import type { OrdinaryLateAnswer } from "../ordinary-work-late-answer.ts";
+import type { OrdinaryWorkStatusSnapshot } from "../operator-projection/ordinary-work-status.ts";
+import type { OrdinaryLateAnswer } from "../orchestration/ordinary-work-late-answer.ts";
+import type { OrdinaryWorkAbortIntent } from "../orchestration/session-contracts.ts";
 import type { OwnerDecisionSource } from "../owner-decisions/owner-decision-queue.ts";
 import type { SubscriptionAllowance } from "../provider-admission/subscription-allowance.ts";
 

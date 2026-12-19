@@ -12,16 +12,16 @@ import {
 import { type Component, Container, type TUI } from "@caupulican/pi-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
+import { interfaceText } from "../src/core/language/interface-text.ts";
+import type { ModelRegistry } from "../src/core/models/model-registry.ts";
+import type { SettingsManager } from "../src/core/settings/settings-manager.ts";
 import {
 	AuthStorage,
 	type AuthStorageBackend,
 	FileAuthStorageBackend,
 	InMemoryAuthStorageBackend,
 	type ProviderRefreshLease,
-} from "../src/core/auth-storage.ts";
-import { interfaceText } from "../src/core/language/interface-text.ts";
-import type { ModelRegistry } from "../src/core/model-registry.ts";
-import type { SettingsManager } from "../src/core/settings-manager.ts";
+} from "../src/core/storage/auth-storage.ts";
 import { AuthDialogsController } from "../src/modes/interactive/auth-dialogs-controller.ts";
 import { LoginDialogComponent } from "../src/modes/interactive/components/login-dialog.ts";
 import { OAuthSelectorComponent } from "../src/modes/interactive/components/oauth-selector.ts";

@@ -4,8 +4,8 @@
  * while it lasts and removes it when it lifts, and tells the owner once in full words when it starts.
  */
 
-import { sessionSavePausedWords } from "../../core/autonomy-status/format.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
+import { sessionSavePausedWords } from "../../core/operator-projection/autonomy-status-format.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 
 export const SESSION_FENCE_STATUS_KEY = "session-save";

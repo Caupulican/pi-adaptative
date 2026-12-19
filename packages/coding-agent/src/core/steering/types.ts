@@ -4,8 +4,8 @@
  * Worker missions use urn:pi:steering:worker-mission:1.0.
  */
 
+import type { SemanticEvaluationOccupancy } from "../../kernel/decision/engine.ts";
 import type { Consequence } from "../../kernel/decision/primitives.ts";
-import type { SemanticEvaluationOccupancy } from "../decision/engine.ts";
 import type { AuthorityKind } from "../system-one/authority-line.ts";
 
 export class SystemOneSteeringUnavailableError extends Error {

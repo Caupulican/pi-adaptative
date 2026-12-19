@@ -7,14 +7,14 @@
 import { randomUUID } from "node:crypto";
 import { strictCanonicalDigest } from "../../kernel/canonical.ts";
 import type { AccountingOrigin } from "../../kernel/cost-contracts.ts";
+import type { SemanticDecisionEngine } from "../../kernel/decision/engine.ts";
+import type { DecisionEvaluation } from "../../kernel/decision/evaluation.ts";
 import { type NoulBandThresholds, noulProbability, readNoul } from "../../kernel/decision/noul.ts";
 import type { Consequence } from "../../kernel/decision/primitives.ts";
 import { createDecisionProgram, type DecisionProgram } from "../../kernel/decision/program.ts";
 import { CONSEQUENCE_MIN_CONFIDENCE, choiceProbability, STEERING_CUTS } from "../../kernel/decision/thresholds.ts";
-import type { SemanticDecisionEngine } from "../decision/engine.ts";
 import type { DecisionEngineRouter } from "../decision/engine-router.ts";
 import { TypeSafeSystemOneDecisionEngine } from "../decision/engines/typesafe-system-one-engine.ts";
-import type { DecisionEvaluation } from "../decision/evaluation.ts";
 import { isForbiddenRequiredProvenance } from "../decision/policy.ts";
 import { readDisposition } from "../dedup/types.ts";
 import type { JevAdapter } from "../system-one/adapter.ts";

@@ -1,4 +1,6 @@
-import type { SessionCapabilities } from "../session-standing.ts";
+import { type MemoryStanding, servesLaneMemoryFor } from "../../kernel/l2b-context-ports.ts";
+
+export { type MemoryStanding, servesLaneMemoryFor };
 
 export type MemorySurface = "context" | "routing" | "tooling" | "parametric";
 
@@ -7,14 +9,6 @@ export type MemoryProviderEgress = "local" | "external";
 
 export interface MemoryCapabilities {
 	surfaces: MemorySurface[];
-}
-
-/** What the session's memory may do, from its standing (`session-standing.ts`); every provider is initialized with it. */
-export type MemoryStanding = Pick<SessionCapabilities, "readsOwnerMemory" | "ownsMemoryWrites" | "ownsHistory">;
-
-/** Whether a session of this standing lends its workers memory reads: it holds the owner's history or the owner's memory. */
-export function servesLaneMemoryFor(standing: Pick<MemoryStanding, "ownsHistory" | "readsOwnerMemory">): boolean {
-	return standing.ownsHistory || standing.readsOwnerMemory;
 }
 
 export interface MemoryLifecycleContext extends MemoryStanding {

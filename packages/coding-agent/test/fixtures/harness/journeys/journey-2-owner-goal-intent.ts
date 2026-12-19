@@ -1,6 +1,6 @@
 import { expect } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
-import { formatSessionAutonomyStatus } from "../../../../src/core/autonomy-status/format.ts";
+import { formatSessionAutonomyStatus } from "../../../../src/core/operator-projection/autonomy-status-format.ts";
 import { projectActivityLane } from "../../../../src/modes/interactive/components/activity-lane.ts";
 import { buildOperatorPovSegments } from "../../../../src/modes/interactive/components/operator-pov-bar.ts";
 import { createBarrier, text } from "../scripted-provider.ts";

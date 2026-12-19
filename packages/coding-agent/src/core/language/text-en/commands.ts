@@ -1,6 +1,6 @@
 /** English command descriptions, checked against the built-in names and shared by command surfaces. */
 
-import type { BuiltinCommandName } from "../../slash-commands.ts";
+import type { BuiltinCommandName } from "../../../kernel/slash-commands.ts";
 import { APP_NAME } from "../../storage/runtime-config.ts";
 
 export const COMMANDS = {

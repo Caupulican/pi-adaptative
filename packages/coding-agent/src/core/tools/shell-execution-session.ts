@@ -1,6 +1,7 @@
 /** One production lifecycle boundary for every process/state resource owned by a shell session. */
 
 import { settleIndependentLifecycle } from "../../kernel/lifecycle-settlement.ts";
+import { registerShellSessionDisposerPort } from "../execution/bash-execution-port.ts";
 import { disposeShellSessionLanes } from "./shell-lane-pool.ts";
 import { disposePersistentShellSession } from "./shell-session.ts";
 import { disposeWindowsShellEngineSession } from "./windows-shell-engine.ts";
@@ -80,3 +81,8 @@ export function disposeShellExecutionSessionAndWait(
 	inFlightDisposalWaits.set(sessionKey, waitPromise);
 	return waitPromise;
 }
+
+registerShellSessionDisposerPort({
+	disposeShellExecutionSession,
+	disposeShellExecutionSessionAndWait,
+});

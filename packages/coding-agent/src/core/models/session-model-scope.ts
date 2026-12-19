@@ -1,8 +1,8 @@
 /** Keep configured model order separate from live router eligibility and a profile's pinned cycle. */
 import type { Api, Model } from "@caupulican/pi-ai";
-import { type ModelScope, resolveModelScopeWithDiagnostics, type ScopedModel } from "../model-resolver.ts";
 import type { RouterPoolState } from "../model-router/candidate-pool.ts";
 import { formatModelRef } from "./model-identity.ts";
+import { type ModelScope, resolveModelScopeWithDiagnostics, type ScopedModel } from "./model-resolver.ts";
 
 export interface InitialRouterPool {
 	source: Exclude<RouterPoolState["source"], "models_selector">;

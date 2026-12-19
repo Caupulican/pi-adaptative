@@ -23,12 +23,6 @@ import { Type } from "typebox";
 import type { Agent, StreamFn } from "../kernel/index.ts";
 import { resolveProviderRequestAuthOptions } from "../kernel/provider-request-planner.ts";
 import { getProcessWorkRun } from "../utils/work-directory.ts";
-import type { ModelRegistry } from "./model-registry.ts";
-import {
-	MODEL_TOOL_PROTOCOL_VERSION,
-	type ModelToolProtocolResolution,
-	resolveModelToolProtocol,
-} from "./model-tool-protocol.ts";
 import type {
 	ModelAdaptationRule,
 	ModelAdaptationStore,
@@ -37,8 +31,14 @@ import type {
 	NativeToolProbeGrade,
 } from "./models/adaptation-store.ts";
 import { formatModelRef } from "./models/model-identity.ts";
+import type { ModelRegistry } from "./models/model-registry.ts";
+import {
+	MODEL_TOOL_PROTOCOL_VERSION,
+	type ModelToolProtocolResolution,
+	resolveModelToolProtocol,
+} from "./models/model-tool-protocol.ts";
 import type { ModelPerfProfile } from "./models/perf-profile.ts";
-import type { RequestAuth } from "./request-auth.ts";
+import type { RequestAuth } from "./models/request-auth.ts";
 import type { Settings } from "./settings/settings-schema.ts";
 import type { ToolRecoveryLoggerStats } from "./tool-recovery-logger.ts";
 import { formatToolRepairHealthReport } from "./tool-repair-health.ts";

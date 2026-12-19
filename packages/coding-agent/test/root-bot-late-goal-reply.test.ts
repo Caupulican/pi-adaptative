@@ -3,13 +3,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import type { BackgroundLaneControllerDeps } from "../src/core/background-lane-deps.ts";
 import { RootBotReplies, sendRootBotReply } from "../src/core/bots/root-bot-replies.ts";
 import { RootBots, type RootBotsPorts } from "../src/core/bots/root-bots.ts";
 import { LeaderController } from "../src/core/delegation/leader-controller.ts";
 import type { LeaderControllerDeps } from "../src/core/delegation/leader-controller-ports.ts";
 import type { DelegationRecord } from "../src/core/delegation/leader-delegation-ledger.ts";
 import type { GoalMailEnd } from "../src/core/delegation/worker-mail-ledger.ts";
+import type { BackgroundLaneControllerDeps } from "../src/core/orchestration/background-lane-deps.ts";
 import type { ParentInputDelivery } from "../src/core/parent-input-delivery.ts";
 
 it("sends a closed goal's reply to the parent once, never the leader's later goal, and attributes late spend", async () => {

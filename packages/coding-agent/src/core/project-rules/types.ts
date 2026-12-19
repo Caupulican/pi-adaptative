@@ -1,4 +1,4 @@
-import type { RepairWork } from "../objective-execution/objective-repair-work.ts";
+import type { RepairWorkRef as RepairWork } from "../../kernel/goal-policy-contracts.ts";
 
 export type RulePhase = "mutation" | "task_postflight" | "completion";
 export type RuleConsequence = "low" | "medium" | "high" | "critical";

@@ -13,9 +13,9 @@ import { CONTINUOUS_CHAT_FOREGROUND_QUIET_MS } from "../../../../src/core/memory
 import { KNOWLEDGE_JUDGMENT_TOOL_NAME } from "../../../../src/core/memory/knowledge-judgment-runner.ts";
 import { servesLaneMemoryFor } from "../../../../src/core/memory/memory-provider.ts";
 import type { AgentBindingContract } from "../../../../src/core/orchestration/contracts.ts";
+import { sessionCapabilities } from "../../../../src/core/orchestration/session-standing.ts";
 import { formatRuleHook, loadRuleHooks } from "../../../../src/core/rule-hooks/rule-hook-catalog.ts";
 import { SERIAL_CALL_HINT_PREFIX } from "../../../../src/core/serial-call-hint.ts";
-import { sessionCapabilities } from "../../../../src/core/session-standing.ts";
 import { getDirectoryResourceProfileInfo } from "../../../../src/core/settings/settings-rules.ts";
 import type { Settings } from "../../../../src/core/settings/settings-schema.ts";
 import {

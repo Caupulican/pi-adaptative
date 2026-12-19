@@ -37,7 +37,9 @@ const MAX_WORKER_CONTROL_ID_CHARS = 512;
 /** UTF-8 bytes kept of each settled, inconclusive or follow-up value in a status record (head and tail). */
 const MAX_SETTLEMENT_ITEM_BYTES = 120;
 
-export const MAX_DELEGATE_STATUS_OUTPUT_BYTES = 16 * 1024;
+import { MAX_DELEGATE_STATUS_OUTPUT_BYTES } from "../../kernel/tool-contracts/tool-helper-contracts.ts";
+
+export { MAX_DELEGATE_STATUS_OUTPUT_BYTES };
 
 export function projectClaimFindings(findings: readonly Finding[] | undefined): readonly Finding[] {
 	if (!findings || !Array.isArray(findings) || findings.length === 0) return [];

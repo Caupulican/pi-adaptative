@@ -12,15 +12,17 @@ import {
 	type SpendBilling,
 } from "../../kernel/cost-contracts.ts";
 import type { ConfidenceProvenance } from "../../kernel/decision/confidence.ts";
+import type { DecisionOptions, SemanticDecisionEngine } from "../../kernel/decision/engine.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
+import { logProviderLanePark, providerAdmissionRefusalOf } from "../../kernel/provider-admission-refusal.ts";
+import type { AutoLearnSettings, ResolvedLearningPolicySettings } from "../../kernel/settings-contracts.ts";
+import type {
+	SemanticOperationSpending,
+	SessionSemanticUsageDeliveryContract as SessionSemanticUsageDelivery,
+} from "../../kernel/usage-delivery-contracts.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import type { SemanticOperationSpending, SessionSemanticUsageDelivery } from "../cost/semantic-usage-delivery.ts";
-import type { DecisionOptions, SemanticDecisionEngine } from "../decision/engine.ts";
 import { type AutoLearnSettingsSource, readAutoLearnPolicy } from "../learning/auto-learn-settings.ts";
 import type { OwnerEvidenceDescriptor, OwnerEvidenceLedger } from "../learning/owner-evidence-ledger.ts";
-import { logProviderLanePark, providerAdmissionRefusalOf } from "../provider-admission/refusal.ts";
-import type { LaneModelResolver } from "../research/lane-model-resolver.ts";
-import type { AutoLearnSettings, ResolvedLearningPolicySettings } from "../settings/settings-schema.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import {
 	judgeDecision,
@@ -106,7 +108,13 @@ export interface KnowledgeCollectionBinding {
 }
 
 export interface KnowledgeCollectionRuntime {
-	readonly models: Pick<LaneModelResolver, "resolveModel" | "capabilityProfile">;
+	readonly models: {
+		resolveModel(
+			modelRef: string | undefined,
+			options?: { fallback?: Model<Api>; purpose?: string; signal?: AbortSignal },
+		): Model<Api> | undefined;
+		capabilityProfile(model: Model<Api>): unknown;
+	};
 	readonly time: TimerPort;
 	engine(): SemanticDecisionEngine | undefined;
 	isForegroundBusy(): boolean;

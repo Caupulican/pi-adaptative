@@ -1,10 +1,10 @@
 import { expect, it } from "vitest";
-import { computePolicyPackDigest } from "../src/core/hooks/index.ts";
 import {
 	InMemoryValidationPolicyProvider,
 	PolicyPackDigestMismatchError,
 	resolveVerifiedPolicyPack,
 } from "../src/core/system-one/policy-pack.ts";
+import { computePolicyPackDigest } from "../src/kernel/hooks.ts";
 
 it("checks both the provider's advertised digest and the requested policy pin", async () => {
 	const body = { schema_version: "1.0", id: "example", version: "1", stages: [], questions: {} } as const;

@@ -11,7 +11,7 @@
  */
 
 import type { TaskBrief } from "../../kernel/comms-records.ts";
-import { type JoinResult, joinStepGaps } from "../plan/joins.ts";
+import { getL2bRuntimePort, type JoinResultRef as JoinResult } from "../../kernel/l2b-runtime-ports.ts";
 import { buildProofSheet, type ProofSheetRecord } from "./proof-sheet.ts";
 import { highestProofStakes, type ProofStakesLevel, readProofStakes, recordedStakesReading } from "./proof-stakes.ts";
 
@@ -31,7 +31,7 @@ export function buildPlanProofSheet(input: PlanProofSheetInput): { text: string;
 	const { result } = input;
 	const coverage = Object.entries(result.coverage);
 	// Current joins already record failed steps as gaps. Older results can lack those lines.
-	const failedSteps = new Set(joinStepGaps(result.members));
+	const failedSteps = new Set(getL2bRuntimePort().joinStepGaps(result.members));
 	const inconclusive = [
 		...failedSteps,
 		...result.gaps.filter((gap) => !failedSteps.has(gap)),

@@ -3,7 +3,7 @@
  * memory history. Each resolver is pure over the settings slice it is given; the manager delegates to them.
  */
 
-import type { NormalizedContextGcSettings } from "../context-gc.ts";
+import type { NormalizedContextGcSettings } from "../context/context-gc.ts";
 import { clampIntegerSetting, sanitizeIntegerSetting } from "./settings-rules.ts";
 import type {
 	MemoryHistorySettings,

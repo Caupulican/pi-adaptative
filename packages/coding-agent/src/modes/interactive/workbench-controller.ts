@@ -8,7 +8,6 @@ import {
 	wrapTextWithAnsi,
 } from "@caupulican/pi-tui";
 import { isActiveLaneStatus, type LaneRecord } from "../../core/autonomy/lane-tracker.ts";
-import { backgroundToolInvocationObservations } from "../../core/background-tool-task-controller.ts";
 import type { TaskExecutionMetrics } from "../../core/cost/cost-summary.ts";
 import type { LeaderRow } from "../../core/delegation/leader-view.ts";
 import {
@@ -16,6 +15,7 @@ import {
 	type PersistentBotView,
 	sameActiveChatTarget,
 } from "../../core/delegation/persistent-bot-team-store.ts";
+import { backgroundToolInvocationObservations } from "../../core/execution/background-tool-task-controller.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { ForegroundRouteSnapshot } from "../../core/model-router-controller.ts";
 import type { OperatorProjection } from "../../core/operator-projection/types.ts";

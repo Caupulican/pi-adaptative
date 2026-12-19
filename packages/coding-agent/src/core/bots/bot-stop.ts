@@ -29,7 +29,6 @@ import { readSessionHeaderResult } from "../../kernel/session/session-header.ts"
 import { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { declineUsageWaitForOwner, type UsageWakeLog, type UsageWakeWriter } from "../../kernel/usage-wake-record.ts";
-import type { AgentSession } from "../agent-session.ts";
 import type { PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import {
 	type FleetStop,
@@ -44,9 +43,9 @@ import { holdPersistedGoalForOwnerStop, type PersistedGoalStateHost } from "../g
 import { appendGoalStateSnapshot, getLatestGoalStateSnapshot } from "../goals/session-goal-state.ts";
 import { englishText, interfaceText } from "../language/interface-text.ts";
 import { OrchestrationEventStore } from "../orchestration/event-store.ts";
+import { botSessionStorageRoots } from "../orchestration/orchestration-homes.ts";
 import { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
 import { readTaskRuntimeProjection } from "../orchestration/task-runtime-reader.ts";
-import { botSessionStorageRoots } from "../orchestration-homes.ts";
 import { takeProcessLock } from "../remote/host-lock.ts";
 import { endPlacedJobsOfSessions, type PlacedJobCover, placedJobsOfSessionsLeft } from "../remote/job-client.ts";
 import { jobCancelReasonOf } from "../remote/remote-jobs.ts";
@@ -347,7 +346,10 @@ function homeSessionIds(
 export function endLoadedBotWork(
 	agentDir: string,
 	agentId: string,
-	session: Pick<AgentSession, "sessionId" | "backgroundLanes">,
+	session: {
+		readonly sessionId: string;
+		readonly backgroundLanes: { cancelOwnFleet(stop: FleetStop): WorkerStopOutcome };
+	},
 	reasonCode: string,
 	operation: LinkedSessionOperation,
 	ports: LinkNoticePorts,
@@ -507,10 +509,13 @@ export function readClosedBotSession(read: () => SavedBotSession | undefined): C
 
 /** A bot's session loaded in this process, and the transcript it writes, as the owner's stop reaches them. */
 export interface LoadedBotSession {
-	readonly session: Pick<
-		AgentSession,
-		"sessionId" | "getGoalStateSnapshot" | "saveGoalStateSnapshot" | "backgroundLanes"
-	>;
+	readonly session: {
+		readonly sessionId: string;
+		readonly backgroundLanes: {
+			ownWatches(): StopWatchLedger;
+			cancelOwnFleet(stop: FleetStop): WorkerStopOutcome;
+		};
+	} & PersistedGoalStateHost;
 	readonly sessionManager: UsageWakeLog & UsageWakeWriter & StopNoteTranscript;
 }
 

@@ -8,12 +8,12 @@ import {
 	createAgentSessionFromServices,
 	createAgentSessionServices,
 } from "../src/core/agent-session-services.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { createSessionCommandEnvironment } from "../src/core/autonomy/session-command-environment.ts";
 import { interfaceLanguage, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { applyResourceProfileOptions } from "../src/core/settings/resource-profile-blocks.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import { PERSISTENT_MODE_RULE, TASK_OWNERSHIP_RULE } from "../src/kernel/provider-prompt-contracts.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";

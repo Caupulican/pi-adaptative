@@ -2,6 +2,7 @@ import "../builtin-install.ts";
 import { join } from "node:path";
 import { expect } from "vitest";
 import { RUNAWAY_STOP_CUSTOM_TYPE } from "../../../../src/core/agent-session-contracts.ts";
+import { ADVISORY_MAX_SKILL_LINES, FRONT_LOADED_TRIGGER_CHARS } from "../../../../src/core/context/skill-repair.ts";
 import { createGoalState, type GoalState } from "../../../../src/core/goals/goal-state.ts";
 import { appendGoalStateSnapshot } from "../../../../src/core/goals/session-goal-state.ts";
 import {
@@ -10,7 +11,6 @@ import {
 } from "../../../../src/core/orchestration/contracts.ts";
 import { OrchestrationProfileStore } from "../../../../src/core/orchestration/profile-store.ts";
 import { DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS } from "../../../../src/core/skill-header-discovery.ts";
-import { ADVISORY_MAX_SKILL_LINES, FRONT_LOADED_TRIGGER_CHARS } from "../../../../src/core/skill-repair.ts";
 import { createReadToolDefinition } from "../../../../src/core/tools/read.ts";
 import {
 	createReadOperationFactory,

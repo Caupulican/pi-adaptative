@@ -1,5 +1,23 @@
+import type { AccountingOrigin, RequestSpendBudget } from "../../kernel/cost-contracts.ts";
+import {
+	type CompletionUsageRoute,
+	type MaintenanceUsageRoute,
+	SemanticResponseError,
+	type SystemOneReceipt,
+	type SystemOneUsageRoute,
+	semanticFailureReceipts,
+	type TypeSafeUsageReceipt,
+} from "../../kernel/decision/receipt-contract.ts";
 import type { EvaluationInput, EvaluationResponse, REVIEW_CONFIDENCE, ReviewInput } from "./typesafe-contract.ts";
-import type { PricedTypeSafeUsage } from "./typesafe-usage.ts";
+
+export type {
+	CompletionUsageRoute,
+	MaintenanceUsageRoute,
+	SystemOneReceipt,
+	SystemOneUsageRoute,
+	TypeSafeUsageReceipt,
+};
+export { SemanticResponseError, semanticFailureReceipts };
 
 /** Provider-neutral receipt for one transport attempt that may contribute usage or diagnostics. */
 export interface SystemOneTransportAttempt {
@@ -35,20 +53,6 @@ export interface SystemOneStatus {
 	};
 }
 
-/**
- * Where a paid response's usage is charged from. Absent is a System One review; `system_one_tool` is the root systemone tool's
- * review (counted in the session statistics); history and maintenance routes identify their actual summary responses.
- */
-export type MaintenanceUsageRoute =
-	| "compaction"
-	| "branch_summary"
-	| "proactivity"
-	| "knowledge_collection"
-	| "routine_intake";
-/** Physical completion accounting includes ICM while preserving its separate analytics category. */
-export type CompletionUsageRoute = "history_summary" | MaintenanceUsageRoute;
-export type SystemOneUsageRoute = "system_one_tool" | CompletionUsageRoute;
-
 /** A dispatched request whose measured response has not yet reached the usage ledger. */
 export interface UnresolvedUsageRequest {
 	readonly requestId: string;
@@ -69,35 +73,6 @@ export interface HistoryUsageCall {
 	readonly model: string;
 	readonly attempt: number;
 	readonly origin?: AccountingOrigin;
-}
-
-/** The priced usage record handed to the usage sink. `receiptId` is the persistence identity of one response. */
-export interface TypeSafeUsageReceipt extends PricedTypeSafeUsage {
-	/** Dispatch was admitted against explicit model rates, including configured models outside the catalog. */
-	readonly priceKnown?: true;
-	/** Actual provider response time, preserved across deferred delivery. */
-	readonly responseTimestamp?: string;
-	/** Exact host observation time used to recover a history-summary spend after a crash. */
-	readonly summaryAccounting?: { readonly observedAtMs: number };
-	readonly receiptId: string;
-	readonly provider: string;
-	readonly model: string;
-	readonly attempt: number;
-	readonly route?: SystemOneUsageRoute;
-	readonly origin?: AccountingOrigin;
-}
-
-/**
- * The persistence outcome of one paid provider response. `reportId` is identical on every persistence
- * retry, so readers dedupe the usage by it. `payload` is retained so the persistence stage can be retried
- * without a new provider call. `cause` is set only when `status` is `unrecorded`.
- */
-export interface SystemOneReceipt {
-	readonly status: "recorded" | "unrecorded";
-	readonly reportId: string;
-	readonly attempt: number;
-	readonly cause?: string;
-	readonly payload: TypeSafeUsageReceipt;
 }
 
 /**
@@ -167,20 +142,6 @@ export interface SystemOneReviewRecord extends SystemOneEvaluationRecord {
 	readonly expected: Record<string, string>;
 	readonly accepted: boolean;
 	readonly failures: string[];
-}
-
-/** A semantic call can fail after receiving billable responses. Keep their identities across error boundaries. */
-export class SemanticResponseError extends Error {
-	readonly receipts: readonly SystemOneReceipt[];
-
-	constructor(message: string, receipts: readonly SystemOneReceipt[], options?: ErrorOptions) {
-		super(message, options);
-		this.receipts = receipts;
-	}
-}
-
-export function semanticFailureReceipts(error: unknown): readonly SystemOneReceipt[] {
-	return error instanceof SemanticResponseError ? error.receipts : [];
 }
 
 /** Provider-neutral failure retaining the request, every response received, and every paid receipt so far. */
@@ -253,5 +214,3 @@ export interface SystemOneReviewPort {
 		budget?: RequestSpendBudget,
 	): Promise<SystemOneReviewRecord>;
 }
-
-import type { AccountingOrigin, RequestSpendBudget } from "../../kernel/cost-contracts.ts";

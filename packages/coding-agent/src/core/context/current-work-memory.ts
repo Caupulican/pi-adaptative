@@ -1,4 +1,8 @@
-import { type GoalState, isGoalExecutionActive, type Requirement } from "../goals/goal-state.ts";
+import {
+	type GoalStateContract as GoalState,
+	isGoalExecutionActive,
+	type RequirementContract as Requirement,
+} from "../../kernel/goal-contracts.ts";
 import type { MemoryTierCandidate } from "./memory-tier-composer.ts";
 
 export interface CurrentWorkMemoryInput {

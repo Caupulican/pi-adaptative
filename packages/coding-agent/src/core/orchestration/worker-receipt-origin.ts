@@ -1,16 +1,8 @@
+import type { WorkerReceiptAnchor, WorkerReceiptOrigin } from "../../kernel/orchestration-contracts.ts";
 import { readWireRecord } from "../../kernel/wire-record.ts";
 import { MAX_ORCHESTRATION_IDENTIFIER_LENGTH, MAX_WORKER_AUTHORITY_PATH_LENGTH } from "./contracts.ts";
 
-/** Parent lineage that admitted work, independent of a reusable worker's immutable birth context. */
-export interface WorkerReceiptAnchor {
-	readonly sessionId: string;
-	readonly sessionFile?: string;
-	readonly leafId: string | null;
-}
-
-export interface WorkerReceiptOrigin extends WorkerReceiptAnchor {
-	readonly leafId: string;
-}
+export type { WorkerReceiptAnchor, WorkerReceiptOrigin };
 
 /** Only the final enqueue fence receives an identity. Earlier lineage checks are observation-only. */
 export type WorkerReceiptAdmission = (enqueue?: { readonly taskId: string; readonly attemptId: string }) => void;

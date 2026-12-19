@@ -4,7 +4,7 @@
  * has one, the emergency stop of the agent directory, and the model registry a turn's metered spend is read by. The
  * daemon's host for a channel served away builds its own (`away-channel-host.ts`).
  */
-import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
+import type { BackgroundLaneControllerDeps } from "../orchestration/background-lane-deps.ts";
 import { isEmergencyStopEngaged, subscribeEmergencyStop } from "../provider-admission/emergency-stop.ts";
 import { withLinkPolicy } from "../remote/link-policy.ts";
 import type { OwnerTaskPort } from "./owner-task.ts";

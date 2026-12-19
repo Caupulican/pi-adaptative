@@ -1,7 +1,7 @@
 /** A standalone selector owns the terminal until it settles, before a session UI exists. */
 import { type Component, ProcessTerminal, setKeybindings, type TUI } from "@caupulican/pi-tui";
 import { applyInterfaceLanguage } from "../../../core/language/language-binding.ts";
-import type { SettingsManager } from "../../../core/settings-manager.ts";
+import type { SettingsManager } from "../../../core/settings/settings-manager.ts";
 import { KeybindingsManager } from "../../../core/util/keybindings.ts";
 import { initTheme, stopThemeWatcher } from "../../../presentation/theme/theme.ts";
 import { createConfiguredTui, type TerminalSettings } from "../terminal-capability-settings.ts";

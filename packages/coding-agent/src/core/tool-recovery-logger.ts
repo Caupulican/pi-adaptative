@@ -2,10 +2,10 @@ import { randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import type { ToolArgumentValidationTelemetryEvent } from "@caupulican/pi-ai";
 import type { ToolFailurePhase } from "@caupulican/pi-ai/tool-repair-registry";
+import { isWorkerSession } from "../kernel/boundary-ports.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../kernel/timer-port.ts";
 import { readToolFailureTelemetry } from "../kernel/tool-failure-memory.ts";
-import { isWorkerSession } from "./session-role.ts";
 import type { ToolRecoveryLogAckMessage, ToolRecoveryLogWorkerMessage } from "./tool-recovery-log-processor.ts";
 import {
 	createToolArgumentValidationLogRecord,

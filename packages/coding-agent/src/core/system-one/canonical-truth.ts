@@ -3,19 +3,11 @@
  * ExecutionStore is not a second authority: hydrate it from this before every System One stage.
  */
 
+import { type GoalEvidenceRef, isGoalExecutionActive } from "../../kernel/goal-policy-contracts.ts";
+import { type GoalWithCorrectionRef as GoalState, getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
+import type { TaskRuntimeProjectionRef as TaskRuntimeProjection } from "../../kernel/orchestration-contracts.ts";
+import { objectiveTakesNewWork } from "../../kernel/orchestration-contracts.ts";
 import type { VerificationObligationView } from "../../kernel/verification-obligations.ts";
-import { currentRequirementCheckEvidence, getTrustedRequirementEvidence } from "../goals/goal-acceptance.ts";
-import { type GoalEvidenceRef, type GoalState, isGoalExecutionActive } from "../goals/goal-state.ts";
-import { goalEvidenceObservation } from "../goals/requirement-coverage.ts";
-import {
-	currentGoalRequirements,
-	hasCurrentCheckProvenance,
-	hasCurrentWorkerGeneration,
-} from "../goals/requirement-proof.ts";
-import { objectiveTakesNewWork } from "../orchestration/contracts.ts";
-import { isGoalEvidenceMirror } from "../orchestration/goal-evidence-mirror.ts";
-import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
-import { goalObjectiveId } from "../orchestration/work-state-projection.ts";
 import type { CanonicalHydration } from "./execution-state.ts";
 import type {
 	AcceptanceCriterion,
@@ -96,9 +88,10 @@ function verificationKindForCommand(command: string | undefined): VerificationKi
 
 /** Fold live goal, durable objective, and open verifications into one ExecutionStore hydration. */
 export function projectCanonicalTruth(input: CanonicalTruthInput): CanonicalHydration {
+	const port = getL2bRuntimePort();
 	const revision = input.currentRevision || "unversioned";
 	const goal = input.goal;
-	const objectiveId = goal ? goalObjectiveId(goal.goalId) : input.lastRoute?.objective_id;
+	const objectiveId = goal ? port.goalObjectiveId(goal.goalId) : input.lastRoute?.objective_id;
 	const runtimeObjective = objectiveId ? input.runtime?.objectives[objectiveId] : undefined;
 
 	if (!goal && !runtimeObjective) {
@@ -124,7 +117,7 @@ export function projectCanonicalTruth(input: CanonicalTruthInput): CanonicalHydr
 	let acceptance_criteria: AcceptanceCriterion[] = [];
 	if (goal) {
 		for (const requirement of goal.requirements) {
-			const evidence_ids = getTrustedRequirementEvidence(goal, requirement).map((item) => item.id);
+			const evidence_ids = port.getTrustedRequirementEvidence(goal, requirement).map((item) => item.id);
 			acceptance_criteria.push({
 				id: requirement.id,
 				text: requirement.text,
@@ -137,8 +130,8 @@ export function projectCanonicalTruth(input: CanonicalTruthInput): CanonicalHydr
 			});
 			if (!requirement.check) continue;
 			// Measurements retain their outcome. Only accepted proof grants coverage.
-			const latest = currentRequirementCheckEvidence(goal, requirement);
-			const current = latest && hasCurrentWorkerGeneration(goal, latest) ? latest : undefined;
+			const latest = port.currentRequirementCheckEvidence(goal, requirement);
+			const current = latest && port.hasCurrentWorkerGeneration(goal, latest) ? latest : undefined;
 			if (current) currentChecks.add(current.id);
 			verification.push({
 				id: `VR-check-${requirement.id}`,
@@ -177,12 +170,12 @@ export function projectCanonicalTruth(input: CanonicalTruthInput): CanonicalHydr
 			let observed: string | undefined;
 			if (
 				evidence.verified &&
-				hasCurrentWorkerGeneration(goal, evidence) &&
-				hasCurrentCheckProvenance(goal, evidence) &&
+				port.hasCurrentWorkerGeneration(goal, evidence) &&
+				port.hasCurrentCheckProvenance(goal, evidence) &&
 				(evidence.kind !== "check" || currentChecks.has(evidence.id))
 			)
-				observed = input.observeGoalEvidence?.(evidence) ?? goalEvidenceObservation(evidence, undefined);
-			if (evidence.kind === "worker" && hasCurrentWorkerGeneration(goal, evidence) && accepted.has(evidence.id))
+				observed = input.observeGoalEvidence?.(evidence) ?? port.goalEvidenceObservation(evidence, undefined);
+			if (evidence.kind === "worker" && port.hasCurrentWorkerGeneration(goal, evidence) && accepted.has(evidence.id))
 				observed = evidence.summary;
 			observations.push({
 				id: `OBS-${evidence.id}`,
@@ -204,7 +197,7 @@ export function projectCanonicalTruth(input: CanonicalTruthInput): CanonicalHydr
 	for (const item of runtimeObjective?.evidence ?? []) {
 		if (
 			observations.some((observation) => observation.id === `OBS-${item.evidenceId}`) ||
-			(goal && isGoalEvidenceMirror(item, goal.goalId))
+			(goal && port.isGoalEvidenceMirror(item, goal.goalId))
 		)
 			continue;
 		observations.push({
@@ -238,7 +231,7 @@ export function projectCanonicalTruth(input: CanonicalTruthInput): CanonicalHydr
 			proof_obligations: [],
 		});
 	} else {
-		const open = goal && currentGoalRequirements(goal).find((requirement) => requirement.status === "open");
+		const open = goal && port.currentGoalRequirements(goal).find((requirement) => requirement.status === "open");
 		if (open) {
 			plan_steps.push({
 				id: open.id,

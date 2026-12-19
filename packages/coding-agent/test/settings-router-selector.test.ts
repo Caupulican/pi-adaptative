@@ -9,8 +9,8 @@ import {
 	setCapabilities,
 } from "@caupulican/pi-tui";
 import { beforeAll, expect, it, vi } from "vitest";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
 import type { ModelRouterSettings } from "../src/core/settings/settings-schema.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
 import {
 	type SettingsCallbacks,
 	type SettingsConfig,

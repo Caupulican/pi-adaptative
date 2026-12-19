@@ -1,16 +1,16 @@
 import { expect, it, vi } from "vitest";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import {
 	applyPendingProviders,
 	createExtension,
 	createExtensionRuntime,
 } from "../src/core/extensions/factory-runtime.ts";
 import { ExtensionRunner } from "../src/core/extensions/runner.ts";
-import { ModelRegistry } from "../src/core/model-registry.ts";
+import { ModelRegistry } from "../src/core/models/model-registry.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { SkillVaultController } from "../src/core/skill-vault.ts";
-import { listSlashCommands } from "../src/core/slash-commands.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import { listSlashCommands } from "../src/kernel/slash-commands.ts";
 
 it("attributes extension paths to the named temporary source or the local filesystem", () => {
 	expect(createExtension("<sdk:x>", "<sdk:x>").sourceInfo.source).toBe("sdk");

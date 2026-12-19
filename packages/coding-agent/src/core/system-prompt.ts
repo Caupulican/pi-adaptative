@@ -19,7 +19,10 @@ import { codeModePrompt } from "./codemode/wiring.ts";
 import { LEAD_REVIEW_RULE } from "./delegation/review-loop.ts";
 import { getExtensionDescription, getExtensionDisplayName } from "./extension-metadata.ts";
 import type { BuildSystemPromptOptions, Extension } from "./extensions/types.ts";
-import { enforceModelCapabilitySystemPromptBudget, MODEL_CAPABILITY_CHAT_ALLOWED_TOOLS } from "./model-capability.ts";
+import {
+	enforceModelCapabilitySystemPromptBudget,
+	MODEL_CAPABILITY_CHAT_ALLOWED_TOOLS,
+} from "./models/model-capability.ts";
 import { CONFIG_DIR_NAME } from "./storage/runtime-config.ts";
 import { workspaceSnapshotLine } from "./workspace-snapshot.ts";
 

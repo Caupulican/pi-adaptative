@@ -1,17 +1,17 @@
 import { resolve } from "node:path";
 import type { RequestPreflightContext } from "../../kernel/loop-config.ts";
 import { isPathWithinScope, safeRealpathSync } from "../../kernel/path-scope.ts";
-import { toolPathSpellings } from "../../kernel/utils/paths.ts";
-import { BoundedCompletionFailureError } from "../autonomy/bounded-completion.ts";
-import { extractToolPathArguments } from "../autonomy/envelope-enforcement.ts";
-import { isNeverExemptReadPath } from "../autonomy/session-read-scope.ts";
 import {
 	getToolCapabilityPolicy,
 	resolveCapabilityPathAccess,
 	resolveToolCallCapabilities,
 	resolveToolCallPathAccess,
 	type ToolCallFacts,
-} from "../tool-capability-policy.ts";
+} from "../../kernel/tool-contracts/tool-capability-policy.ts";
+import { toolPathSpellings } from "../../kernel/utils/paths.ts";
+import { BoundedCompletionFailureError } from "../autonomy/bounded-completion.ts";
+import { extractToolPathArguments } from "../autonomy/envelope-enforcement.ts";
+import { isNeverExemptReadPath } from "../autonomy/session-read-scope.ts";
 import {
 	ATTEMPT_USAGE_COST_FIELDS,
 	addAttemptUsage,

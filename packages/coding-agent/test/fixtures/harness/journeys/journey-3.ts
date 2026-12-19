@@ -1,5 +1,5 @@
 import "../builtin-install.ts";
-import { DEFAULT_ACTIVE_TOOL_NAMES } from "../../../../src/core/default-tool-surface.ts";
+import { DEFAULT_ACTIVE_TOOL_NAMES } from "../../../../src/core/execution/default-tool-surface.ts";
 import { harnessPath, projectPath } from "../session-fixture.ts";
 import { runJourney3ActAheadPhase } from "./journey-3-act-ahead.ts";
 import { runJourney3ContinuousChatPhase } from "./journey-3-continuous-chat.ts";

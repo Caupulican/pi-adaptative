@@ -1,3 +1,4 @@
+import { isWorkerSession } from "../../kernel/boundary-ports.ts";
 import {
 	encodeHostState,
 	foldKeyedByLargerSample,
@@ -6,7 +7,6 @@ import {
 	type HostStateWriteBehindOptions,
 	isHostFingerprint,
 } from "../models/host-state-store.ts";
-import { isWorkerSession } from "../session-role.ts";
 import { stateFile } from "../storage/agent-paths.ts";
 import {
 	isNonNegativeFinite,

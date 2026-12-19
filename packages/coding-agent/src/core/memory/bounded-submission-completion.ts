@@ -3,12 +3,14 @@ import type { Api, Message, Model } from "@caupulican/pi-ai";
 import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
 import type { Static, TSchema } from "typebox";
 import type { AccountingOrigin, RequestSpendBudget } from "../../kernel/cost-contracts.ts";
+import type { MaintenanceUsageRoute } from "../../kernel/decision/receipt-contract.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
+import { isolatedCompletionError } from "../../kernel/provider-admission-refusal.ts";
 import type { AgentTool } from "../../kernel/types.ts";
-import { BoundedCompletionUsage } from "../cost/bounded-completion-usage.ts";
-import type { SessionSemanticUsageDelivery } from "../cost/semantic-usage-delivery.ts";
-import { isolatedCompletionError } from "../provider-admission/refusal.ts";
-import type { MaintenanceUsageRoute } from "../review/system-one-review-port.ts";
+import {
+	getUsageDeliveryRuntimePort,
+	type SessionSemanticUsageDeliveryContract as SessionSemanticUsageDelivery,
+} from "../../kernel/usage-delivery-contracts.ts";
 
 /** What one caller's submission tool hands back: the kept submission, the model's answer text and the host's record. */
 export interface SubmissionAnswer<Submission> {
@@ -77,7 +79,13 @@ export async function runBoundedSubmissionCompletion<Parameters extends TSchema,
 	input.assertCurrent?.();
 	if (!Number.isSafeInteger(input.maxTokens) || input.maxTokens < 1 || input.maxTokens > input.model.maxTokens)
 		throw new RangeError(`${input.stoppedLabel} requires a valid model output limit.`);
-	const usage = new BoundedCompletionUsage(input.usageOwner, input.lane, input.budget, input.maxTurns, input.origin);
+	const usage = getUsageDeliveryRuntimePort().createBoundedCompletionUsage(
+		input.usageOwner,
+		input.lane,
+		input.budget,
+		input.maxTurns,
+		input.origin,
+	);
 	const capture: { answer?: SubmissionAnswer<Submission>; retentionError?: unknown } = {};
 	let closed = false;
 	const assertOpen = (): void => {

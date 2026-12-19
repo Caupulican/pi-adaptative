@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { applyContextGc } from "../src/core/context-gc.ts";
+import { applyContextGc } from "../src/core/context/context-gc.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { ProviderRequestContextController } from "../src/core/provider-request-context-controller.ts";
 import { appendTaskStepsStateSnapshot, captureSessionTaskStepsContext } from "../src/core/tasks/session-task-state.ts";

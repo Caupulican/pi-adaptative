@@ -27,6 +27,7 @@ import type { Agent, ThinkingLevel } from "../kernel/index.ts";
 import type { CustomMessage } from "../kernel/messages.ts";
 import type { SessionManager } from "../kernel/node.ts";
 import { runOrQueueCustomEntry } from "../kernel/session-mutation-queue.ts";
+import { listSlashCommands, type SlashCommandResources } from "../kernel/slash-commands.ts";
 import { spawnedUsageReportIdPrefix } from "../kernel/spawned-usage.ts";
 import type { ExtensionBindings } from "./agent-session-contracts.ts";
 import type { AgentSessionRuntime } from "./agent-session-runtime.ts";
@@ -52,7 +53,7 @@ import {
 } from "./extensions/managed-lane-records.ts";
 import type { MemoryProvider } from "./extensions/types.ts";
 import { blockedKnowledgeHandoff, type HandoffKnowledgePort } from "./memory/knowledge-projection.ts";
-import type { ModelRegistry } from "./model-registry.ts";
+import type { ModelRegistry } from "./models/model-registry.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
 import type {
 	ResourceProfileFilterSettings,
@@ -60,7 +61,6 @@ import type {
 	ResourceProfileSettings,
 } from "./settings/settings-schema.ts";
 import { RESOURCE_PROFILE_KINDS } from "./settings/settings-schema.ts";
-import { listSlashCommands, type SlashCommandResources } from "./slash-commands.ts";
 import { assertExtensionCustomType } from "./turn-origin.ts";
 import { type RuntimeWorkLease, runtimeGenerationAdmission } from "./util/runtime-generation-admission.ts";
 

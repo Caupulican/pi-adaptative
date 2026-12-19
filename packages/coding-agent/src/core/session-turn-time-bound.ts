@@ -7,14 +7,15 @@
  */
 
 import type { TimerPort } from "../kernel/timer-port.ts";
-import type { AgentSession } from "./agent-session.ts";
 import { HELD_GOAL_STOP_PREFIXES } from "./goals/goal-state.ts";
 import {
 	observeSessionTurns,
 	reportTurnBoundAbortFailure,
+	type SessionTurnBoundaryHost,
 	type SessionTurnStop,
+	type SessionTurnStopHost,
 	stopSessionTurn,
-} from "./session-turn-boundary.ts";
+} from "./orchestration/session-turn-boundary.ts";
 
 export interface SessionTurnTimeBound {
 	/** The bound now, in milliseconds; undefined or 0 when none applies. Read when a turn starts. */
@@ -27,16 +28,10 @@ export interface SessionTurnTimeBound {
 
 /** Bounds each turn of `session` in time; returns the unsubscribe, which also drops a running turn's alarm. */
 export function boundSessionTurnTime(
-	session: Pick<
-		AgentSession,
-		| "subscribe"
-		| "abort"
-		| "getSessionWorkState"
-		| "selfCompactionHandoff"
-		| "nativeActivity"
-		| "getGoalStateSnapshot"
-		| "saveGoalStateSnapshot"
-	>,
+	session: SessionTurnBoundaryHost &
+		SessionTurnStopHost & {
+			getSessionWorkState(): { readonly busy: boolean };
+		},
 	timers: TimerPort,
 	bound: SessionTurnTimeBound,
 ): () => void {

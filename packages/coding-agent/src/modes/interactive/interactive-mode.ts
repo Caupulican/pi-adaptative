@@ -1,7 +1,4 @@
-/**
- * Interactive mode for the coding agent.
- * Handles TUI rendering and user interaction, delegating business logic to AgentSession.
- */
+/** Interactive mode for the coding agent. Handles TUI rendering and user interaction, delegating business logic to AgentSession. */
 
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -42,7 +39,6 @@ import type { FitnessRole } from "../../core/models/fitness-role.ts";
 import { planStepByAttempt } from "../../core/plan/plan-panel.ts";
 import { namedPlanViews } from "../../core/plan/plan-views-named.ts";
 import { formatMissingSessionCwdPrompt, type MissingSessionCwdError } from "../../core/session-cwd.ts";
-import { getSessionRole } from "../../core/session-role.ts";
 import type { SelfModificationSettings } from "../../core/settings/settings-schema.ts";
 import { APP_NAME, APP_TITLE, VERSION } from "../../core/storage/runtime-config.ts";
 import { SessionImageStore } from "../../core/storage/session-image-store.ts";
@@ -50,6 +46,7 @@ import { collectSelfModificationSourceCandidates } from "../../core/system-promp
 import { observeTaskStepsContract } from "../../core/tasks/task-contract-monitor.ts";
 import { configureHttpDispatcher } from "../../core/util/http-dispatcher.ts";
 import { KeybindingsManager } from "../../core/util/keybindings.ts";
+import { getSessionRole } from "../../kernel/boundary-ports.ts";
 import { subscribeHumanInputActivity } from "../../kernel/human-input-activity.ts";
 import { isSavedProactiveDecline } from "../../kernel/message-phase.ts";
 import { getUserMessageText } from "../../kernel/messages.ts";
@@ -744,10 +741,7 @@ export class InteractiveMode {
 		startupChecks.showStartupNoticesIfNeeded(this.startupChecksHost());
 	}
 
-	/**
-	 * Mounts the layout, wires input, and starts the UI. It runs before extensions initialize so
-	 * session_start handlers can use interactive dialogs.
-	 */
+	/** Mounts the layout, wires input, and starts the UI. It runs before extensions initialize so session_start handlers can use interactive dialogs. */
 	private startInteractiveSurface(): void {
 		this.layout.mount();
 		this.ui.setFocus(this.editor);
@@ -852,9 +846,7 @@ export class InteractiveMode {
 		startupChecks.renderProjectTrustWarningIfNeeded(this.startupChecksHost());
 	}
 
-	/**
-	 * Update terminal title with session name and cwd.
-	 */
+	/** Update terminal title with session name and cwd. */
 	private updateTerminalTitle(): void {
 		const cwdBasename = path.basename(this.sessionManager.getCwd());
 		const sessionName = this.sessionManager.getSessionName();
@@ -865,10 +857,7 @@ export class InteractiveMode {
 		}
 	}
 
-	/**
-	 * Run the interactive mode. This is the main entry point.
-	 * Initializes the UI, shows warnings, processes initial messages, and starts the interactive loop.
-	 */
+	/** Run the interactive mode. This is the main entry point. Initializes the UI, shows warnings, processes initial messages, and starts the interactive loop. */
 	async run(): Promise<void> {
 		const notices = interfaceText().notices;
 		await this.init();
@@ -970,11 +959,7 @@ export class InteractiveMode {
 		this.footer.invalidate();
 	}
 
-	/**
-	 * P1m: after a turn completes, compare its actual usage against the previous turn's for
-	 * EVIDENCE of a cache miss (never guesses ahead of the request). Reuses the per-message usage
-	 * already recorded on assistant messages -- no new metering.
-	 */
+	/** P1m: after a turn completes, compare its actual usage against the previous turn's for EVIDENCE of a cache miss (never guesses ahead of the request). Reuses the per-message usage already recorded on assistant messages -- no new metering. */
 	private reportCacheMissNoticeIfEvidenced(): void {
 		if (!this.hasHumanAudience) return;
 		const current = observeCacheStateFromMessages(this.session.messages);
@@ -1035,12 +1020,7 @@ export class InteractiveMode {
 		};
 	}
 
-	/**
-	 * Bound reference to the extension runner's markdown transformer chain (P2g), handed to
-	 * message components so they can re-run it per render width. A bound arrow class field so it
-	 * stays a stable, safely-passable callback (ExtensionRunner#transformMarkdown is a plain
-	 * method, not auto-bound).
-	 */
+	/** Bound reference to the extension runner's markdown transformer chain (P2g), handed to message components so they can re-run it per render width. A bound arrow class field so it stays a stable, safely-passable callback (ExtensionRunner#transformMarkdown is a plain method, not auto-bound). */
 	private readonly transformMarkdownForDisplay: MarkdownTransformFn = (markdown, context) =>
 		this.extensionRunner.transformMarkdown(markdown, context);
 
@@ -1064,9 +1044,7 @@ export class InteractiveMode {
 			options,
 		);
 	}
-	/**
-	 * Initialize the extension system with TUI-based UI context.
-	 */
+	/** Initialize the extension system with TUI-based UI context. */
 	private async bindCurrentSessionExtensions(): Promise<void> {
 		const uiContext = this.hasHumanAudience ? this.extensionUiHost.createExtensionUIContext() : undefined;
 		await this.session.bindExtensions({
@@ -1269,9 +1247,7 @@ export class InteractiveMode {
 		void this.renderInitialMessages();
 	}
 
-	/**
-	 * Get a registered tool definition by name (for custom rendering).
-	 */
+	/** Get a registered tool definition by name (for custom rendering). */
 	private getRegisteredToolDefinition(toolName: string) {
 		return this.session.getToolDefinition(toolName);
 	}
@@ -1350,9 +1326,7 @@ export class InteractiveMode {
 		this.runtimeStatus.updateRuntimeStatus(message);
 	}
 
-	/**
-	 * Reset the working indicator and hidden-thinking label to their built-in defaults.
-	 */
+	/** Reset the working indicator and hidden-thinking label to their built-in defaults. */
 	private resetWorkingIndicators(): void {
 		this.runtimeStatus.resetWorkingIndicators();
 		const streamingMessage = this.events.getStreamingMessage();
@@ -1674,10 +1648,7 @@ export class InteractiveMode {
 			await this.queuedMessages.flushCompactionQueue({ willRetry: event.willRetry });
 		}
 	}
-	/**
-	 * Prompt history rebuilt from the persisted user messages of the branch, oldest first. Each entry keeps the ranges the
-	 * owner pasted in it (`ownerPasteRestorer`, by the entry that holds it), so a recalled message is never resubmitted as typed.
-	 */
+	/** Prompt history rebuilt from the persisted user messages of the branch, oldest first. Each entry keeps the ranges the owner pasted in it (`ownerPasteRestorer`, by the entry that holds it), so a recalled message is never resubmitted as typed. */
 	private setEditorInputHistory(
 		history: readonly { readonly entryId: string | undefined; readonly text: string }[],
 	): void {
@@ -1769,12 +1740,7 @@ export class InteractiveMode {
 		this.liveTranscript.appendStatus(this.getActiveChatContainer(), message, options.requestRender ?? true);
 	}
 
-	/**
-	 * Show a status message in the chat.
-	 *
-	 * If multiple status messages are emitted back-to-back (without anything else being added to the chat),
-	 * we update the previous status line instead of appending new ones to avoid log spam.
-	 */
+	/** Show a status message in the chat. If multiple status messages are emitted back-to-back (without anything else being added to the chat), we update the previous status line instead of appending new ones to avoid log spam. */
 	private showStatus(message: string): void {
 		if (!this.hasHumanAudience) return;
 		this.appendStatusToChat(message);

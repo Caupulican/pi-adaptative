@@ -1,11 +1,10 @@
 import { execFile } from "node:child_process";
 import { relative, resolve } from "node:path";
 import { type Static, Type } from "typebox";
+import { type ArtifactStore, isMissingArtifactMarker } from "../../kernel/l2b-context-ports.ts";
 import { isPathWithinScope, safeRealpathSync } from "../../kernel/path-scope.ts";
 import { toPosixPath } from "../../kernel/utils/paths.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import type { ArtifactStore } from "../context/context-artifacts.ts";
-import { isMissingArtifactMarker } from "../context/context-artifacts.ts";
 import { type CredentialExposureBoundary, isProtectedCredentialPath } from "../secrets/credential-exposure-guard.ts";
 import { redactTypeSafeKeys } from "../security/secret-text.ts";
 import { readBoundedFileSync } from "../util/bounded-file.ts";

@@ -1,9 +1,9 @@
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { IndependentObserverSet } from "../../kernel/observer-dispatch.ts";
-import type { WorkerDelegationRunOutcome } from "../agent-session-contracts.ts";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
 import type { FleetQueue } from "../fleet/fleet-queue.ts";
 import type { WeightClass } from "../fleet/fleet-types.ts";
+import type { WorkerDelegationRunOutcome } from "../orchestration/session-contracts.ts";
 import { registerInFlightWork } from "../util/reload-blockers.ts";
 import { RetainedReleases } from "../util/resource-release.ts";
 import { type RuntimeWorkLease, runtimeGenerationAdmission } from "../util/runtime-generation-admission.ts";
@@ -35,10 +35,7 @@ export interface WorkerDispatchWaitState {
 	since: string;
 }
 
-/**
- * What this scheduler observed for one lane it owned. `unowned` says only that this scheduler holds
- * nothing for that lane -- never that the work completed.
- */
+/** What this scheduler observed for one lane it owned. `unowned` says only that this scheduler holds nothing for that lane -- never that the work completed. */
 export type WorkerLaneOutcome =
 	| { state: "ran"; outcome: WorkerDelegationRunOutcome }
 	| { state: "cancelled"; reasonCode: string; detail?: string }
@@ -104,10 +101,7 @@ interface PendingCancellation {
 
 type CancellationOutcome = Exclude<WorkerLaneOutcome, { state: "ran" }>;
 
-/**
- * Single owner of worker queue and promise transitions. Execution policy and durable lifecycle stay
- * outside; this class only decides when a prepared durable attempt moves from queued to running.
- */
+/** Single owner of worker queue and promise transitions. Execution policy and durable lifecycle stay outside; this class only decides when a prepared durable attempt moves from queued to running. */
 export class WorkerDispatchScheduler {
 	private readonly options: WorkerDispatchSchedulerOptions;
 	/** Queued lanes in the fleet's fair order; priority (verifier) work runs ahead of ordinary work in its flow. */
@@ -136,20 +130,12 @@ export class WorkerDispatchScheduler {
 	private readonly pendingCancellations = new Map<string, PendingCancellation>();
 	/** Publishing a durable cancellation can reenter drain before cancel() returns. */
 	private readonly cancelling = new Set<string>();
-	/**
-	 * The retry owner of retained durable cancellations, keyed by lane. Its backoff alarm retries a cancellation that
-	 * failed to commit even when no other scheduler signal ever arrives (an idle session), so the lane and its reload-gate
-	 * blocker are not held until an unrelated drain.
-	 */
+	/** The retry owner of retained durable cancellations, keyed by lane. Its backoff alarm retries a cancellation that failed to commit even when no other scheduler signal ever arrives (an idle session), so the lane and its reload-gate blocker are not held until an unrelated drain. */
 	private readonly cancellationRetries: RetainedReleases<string>;
 	private readonly reservationBlocked = new Set<string>();
 	private readonly waitStates = new Map<string, WorkerDispatchWaitState>();
 	private readonly queueCapacityListeners = new IndependentObserverSet<() => void>();
-	/**
-	 * Callers awaiting the outcome this scheduler produces for a lane. Entries exist only while an
-	 * observer is waiting: every terminal transition settles and removes its set, so no completed run
-	 * is retained here.
-	 */
+	/** Callers awaiting the outcome this scheduler produces for a lane. Entries exist only while an observer is waiting: every terminal transition settles and removes its set, so no completed run is retained here. */
 	private readonly laneObservers = new Map<string, Set<WorkerLaneObserver>>();
 	private draining = false;
 	private redrainRequested = false;
@@ -202,10 +188,7 @@ export class WorkerDispatchScheduler {
 		return this.queued.has(laneId) ? this.waitStates.get(laneId) : undefined;
 	}
 
-	/**
-	 * Record why a lane just enqueued is not being dispatched, for entrances that queue it without a drain
-	 * (the first drain would otherwise be the only thing that ever explained the wait).
-	 */
+	/** Record why a lane just enqueued is not being dispatched, for entrances that queue it without a drain (the first drain would otherwise be the only thing that ever explained the wait). */
 	noteWait(laneId: string, wait: Extract<WorkerDispatchAdmission, { action: "wait" }>): void {
 		if (this.queued.has(laneId)) this.recordWait(laneId, wait);
 	}
@@ -290,13 +273,7 @@ export class WorkerDispatchScheduler {
 		);
 	}
 
-	/**
-	 * Observe the outcome THIS scheduler reaches for a lane it owns, across every transition it owns:
-	 * preflight rejection, admission cancellation, a dropped queue entry, disposal, and the tracked
-	 * run's own settlement. Register before the transition that could start or settle the lane, so a
-	 * synchronous drain cannot complete unobserved. A lane this scheduler does not own settles
-	 * immediately with `unowned`, which is not a completion claim.
-	 */
+	/** Observe the outcome THIS scheduler reaches for a lane it owns, across every transition it owns: preflight rejection, admission cancellation, a dropped queue entry, disposal, and the tracked run's own settlement. Register before the transition that could start or settle the lane, so a synchronous drain cannot complete unobserved. A lane this scheduler does not own settles immediately with `unowned`, which is not a completion claim. */
 	observeLane(laneId: string, hooks: { onStarted?: (record: LaneRecord) => void } = {}): Promise<WorkerLaneOutcome> {
 		if (!this.ownsLane(laneId)) return Promise.resolve({ state: "unowned" });
 		const deferredGeneration = this.deferred.has(laneId);
@@ -348,10 +325,7 @@ export class WorkerDispatchScheduler {
 		}
 	}
 
-	/**
-	 * Announce the lane's ACTUAL start, after `options.run` accepted it: the run owns the durable
-	 * lease transition, so the record is re-read here instead of replaying the queued one.
-	 */
+	/** Announce the lane's ACTUAL start, after `options.run` accepted it: the run owns the durable lease transition, so the record is re-read here instead of replaying the queued one. */
 	private announceLaneStart(laneId: string): void {
 		const observers = this.laneObservers.get(laneId);
 		if (!observers || observers.size === 0) return;
@@ -447,11 +421,7 @@ export class WorkerDispatchScheduler {
 		return outcome;
 	}
 
-	/**
-	 * The retry owner's attempt. A generation that ended hands its recovery to the next one and frees its reload-gate
-	 * blocker; a failed commit throws so the owner keeps the lane on its backoff; a committed one wakes the queue, whose
-	 * lanes the cancelled one may have been blocking.
-	 */
+	/** The retry owner's attempt. A generation that ended hands its recovery to the next one and frees its reload-gate blocker; a failed commit throws so the owner keeps the lane on its backoff; a committed one wakes the queue, whose lanes the cancelled one may have been blocking. */
 	private retryRetainedCancellation(laneId: string): undefined {
 		const pending = this.pendingCancellations.get(laneId);
 		if (!pending) return undefined;
@@ -483,10 +453,7 @@ export class WorkerDispatchScheduler {
 		}
 	}
 
-	/**
-	 * Durable cancellation owns whether a lane actually ended. The error is returned, not only logged,
-	 * because an observer told "cancelled" when the write failed would be told something untrue.
-	 */
+	/** Durable cancellation owns whether a lane actually ended. The error is returned, not only logged, because an observer told "cancelled" when the write failed would be told something untrue. */
 	private cancelWithOutcome(
 		laneId: string,
 		reasonCode: string,
@@ -775,13 +742,7 @@ export class WorkerDispatchScheduler {
 		this.unsubscribeRuntimeAvailability = undefined;
 	}
 
-	/**
-	 * Shutdown hands the queue back. Every entry is this process's view of a durable attempt that has not started, and
-	 * ending the process interrupts work without cancelling it: each entry leaves the queue with its attempt as it stands,
-	 * for the next controller generation to enqueue again, and every process-local blocker of the entry is released. A
-	 * disposed generation has no future signal, so an observer is told the lane is no longer this scheduler's, which
-	 * claims no completion. A cancellation already under way is finished.
-	 */
+	/** Shutdown hands the queue back. Every entry is this process's view of a durable attempt that has not started, and ending the process interrupts work without cancelling it: each entry leaves the queue with its attempt as it stands, for the next controller generation to enqueue again, and every process-local blocker of the entry is released. A disposed generation has no future signal, so an observer is told the lane is no longer this scheduler's, which claims no completion. A cancellation already under way is finished. */
 	releaseQueued(): void {
 		for (const laneId of this.deferred.keys()) this.settleLaneObservers(laneId, { state: "unowned" }, true);
 		this.deferred.clear();
@@ -812,11 +773,7 @@ export class WorkerDispatchScheduler {
 		}
 	}
 
-	/**
-	 * A control-plane cancellation of a lane this scheduler queued failed durably. Keep the queue entry
-	 * (ownership is withdrawn only once the cancellation commits) and retain the cancellation: the lane
-	 * can no longer dispatch, and every later scheduler signal retries the same reason.
-	 */
+	/** A control-plane cancellation of a lane this scheduler queued failed durably. Keep the queue entry (ownership is withdrawn only once the cancellation commits) and retain the cancellation: the lane can no longer dispatch, and every later scheduler signal retries the same reason. */
 	retainQueuedCancellation(laneId: string, reasonCode: string): boolean {
 		if (!this.queued.has(laneId)) return false;
 		this.retainPendingCancellation(laneId, reasonCode, this.queuedDispatchTokens.get(laneId));

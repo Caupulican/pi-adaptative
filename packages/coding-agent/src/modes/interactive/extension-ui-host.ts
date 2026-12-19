@@ -1,18 +1,4 @@
-/**
- * Extension UI host.
- *
- * Extracted verbatim from interactive-mode.ts (god-file decomposition). Owns the interactive-mode
- * surface of the extension UI API: extension-provided dialogs (selector / confirm / input / multi-line
- * editor / custom component), widget mounting above and below the editor, extension status text, custom
- * footer and header swaps, the custom editor-component swap, keyboard-shortcut wiring, terminal-input
- * listeners, and the `ExtensionUIContext` handed to extensions. It owns exactly the state this cluster
- * mutates (the live dialog components, the widget maps, the terminal-input unsubscribers, the custom
- * footer/header, and the current custom-editor factory) and reaches everything else — the mutable
- * `editor`, the render-core containers, the working-indicator, autocomplete wiring, theme/tools state —
- * through a narrow deps/ui surface rather than the whole InteractiveMode instance. Extensions must see
- * identical behavior, so the render-core operations (working indicator, hidden-thinking label,
- * autocomplete rebuild) stay host-side and are invoked here as delegations.
- */
+/** Extension UI host. Extracted verbatim from interactive-mode.ts (god-file decomposition). Owns the interactive-mode surface of the extension UI API: extension-provided dialogs (selector / confirm / input / multi-line editor / custom component), widget mounting above and below the editor, extension status text, custom footer and header swaps, the custom editor-component swap, keyboard-shortcut wiring, terminal-input listeners, and the `ExtensionUIContext` handed to extensions. It owns exactly the state this cluster mutates (the live dialog components, the widget maps, the terminal-input unsubscribers, the custom footer/header, and the current custom-editor factory) and reaches everything else — the mutable `editor`, the render-core containers, the working-indicator, autocomplete wiring, theme/tools state — through a narrow deps/ui surface rather than the whole InteractiveMode instance. Extensions must see identical behavior, so the render-core operations (working indicator, hidden-thinking label, autocomplete rebuild) stay host-side and are invoked here as delegations. */
 
 import type {
 	AutocompleteProvider,
@@ -61,7 +47,7 @@ import {
 	setTheme,
 	setThemeInstance,
 } from "../../presentation/theme/theme.ts";
-import { getEditorTheme, Theme, theme } from "../../presentation/theme-model.ts";
+import { getEditorTheme, type Theme, theme } from "../../presentation/theme-model.ts";
 import { type CustomEditor, editorWords, expandedEditorText } from "./components/custom-editor.ts";
 import { isExpandable } from "./components/expandable-text.ts";
 import { ExtensionEditorComponent, type ExtensionEditorOptions } from "./components/extension-editor.ts";
@@ -72,12 +58,7 @@ import type { WorkbenchComponent } from "./components/workbench.ts";
 import type { EditorOverlayHost } from "./editor-overlay-host.ts";
 import type { LiveSessionServices } from "./live-session.ts";
 
-/**
- * The narrow slice of InteractiveMode the extension UI host drives. Stable containers and the TUI are
- * passed directly; mutable render-core state (the active editor, built-in header, loading animation,
- * autocomplete wrappers, tools-expansion) is read/written through accessors so InteractiveMode keeps
- * ownership; and render-core / status operations stay host-side and are exposed here as callbacks.
- */
+/** The narrow slice of InteractiveMode the extension UI host drives. Stable containers and the TUI are passed directly; mutable render-core state (the active editor, built-in header, loading animation, autocomplete wrappers, tools-expansion) is read/written through accessors so InteractiveMode keeps ownership; and render-core / status operations stay host-side and are exposed here as callbacks. */
 export interface ExtensionUiHostUi {
 	readonly tui: TUI;
 	readonly overlayHost: EditorOverlayHost;
@@ -155,9 +136,7 @@ export class ExtensionUiHost {
 		if (isExpandable(header)) header.setExpanded(this.ui.getToolsExpanded());
 	}
 
-	/**
-	 * Set up keyboard shortcuts registered by extensions.
-	 */
+	/** Set up keyboard shortcuts registered by extensions. */
 	setupExtensionShortcuts(extensionRunner: ExtensionRunner): void {
 		const shortcuts = extensionRunner.getShortcuts(this.ui.keybindings.getEffectiveConfig());
 		if (shortcuts.size === 0) return;
@@ -211,9 +190,7 @@ export class ExtensionUiHost {
 		};
 	}
 
-	/**
-	 * Set extension status text in the footer.
-	 */
+	/** Set extension status text in the footer. */
 	private setExtensionStatus(key: string, text: string | undefined): void {
 		this.ui.footerDataProvider.setExtensionStatus(key, text);
 		this.ui.tui.requestRender();
@@ -228,9 +205,7 @@ export class ExtensionUiHost {
 		map.delete(key);
 	}
 
-	/**
-	 * Set an extension widget (string array or custom component).
-	 */
+	/** Set an extension widget (string array or custom component). */
 	private setExtensionWidget(
 		key: string,
 		content: string[] | ((tui: TUI, thm: Theme) => DisposableComponent) | undefined,
@@ -308,9 +283,7 @@ export class ExtensionUiHost {
 		tui.requestRender();
 	}
 
-	/**
-	 * Set a custom footer component, or restore the built-in footer.
-	 */
+	/** Set a custom footer component, or restore the built-in footer. */
 	private setExtensionFooter(
 		factory:
 			| ((tui: TUI, thm: Theme, footerData: ReadonlyFooterDataProvider) => Component & { dispose?(): void })
@@ -328,9 +301,7 @@ export class ExtensionUiHost {
 		this.ui.tui.requestRender();
 	}
 
-	/**
-	 * Set a custom header component, or restore the built-in header.
-	 */
+	/** Set a custom header component, or restore the built-in header. */
 	private setExtensionHeader(factory: ((tui: TUI, thm: Theme) => Component & { dispose?(): void }) | undefined): void {
 		// Header may not be initialized yet if called during early initialization
 		const builtInHeader = this.ui.getBuiltInHeader();
@@ -390,9 +361,7 @@ export class ExtensionUiHost {
 		this.extensionTerminalInputUnsubscribers.clear();
 	}
 
-	/**
-	 * Create the ExtensionUIContext for extensions.
-	 */
+	/** Create the ExtensionUIContext for extensions. */
 	createExtensionUIContext(): ExtensionUIContext {
 		return {
 			askQuestions: (request, opts) => this.showHumanInput(request, opts),
@@ -427,8 +396,8 @@ export class ExtensionUiHost {
 			getAllThemes: () => getAvailableThemesWithPaths(),
 			getTheme: (name) => getThemeByName(name),
 			setTheme: (themeOrName) => {
-				if (themeOrName instanceof Theme) {
-					setThemeInstance(themeOrName);
+				if (typeof themeOrName !== "string") {
+					setThemeInstance(themeOrName as Theme);
 					this.ui.tui.requestRender();
 					return { success: true };
 				}
@@ -492,9 +461,7 @@ export class ExtensionUiHost {
 			});
 	}
 
-	/**
-	 * Show a selector for extensions.
-	 */
+	/** Show a selector for extensions. */
 	showExtensionSelector(
 		title: string,
 		options: string[],
@@ -511,9 +478,7 @@ export class ExtensionUiHost {
 		);
 	}
 
-	/**
-	 * Show a confirmation dialog for extensions.
-	 */
+	/** Show a confirmation dialog for extensions. */
 	async showExtensionConfirm(title: string, message: string, opts?: ExtensionUIDialogOptions): Promise<boolean> {
 		const words = interfaceText().interactive;
 		const answers = [words.yes, words.no];
@@ -521,9 +486,7 @@ export class ExtensionUiHost {
 		return result === answers[0];
 	}
 
-	/**
-	 * Show a text input for extensions.
-	 */
+	/** Show a text input for extensions. */
 	private showExtensionInput(
 		title: string,
 		placeholder?: string,
@@ -588,10 +551,7 @@ export class ExtensionUiHost {
 		});
 	}
 
-	/**
-	 * Set a custom editor component from an extension.
-	 * Pass undefined to restore the default editor.
-	 */
+	/** Set a custom editor component from an extension. Pass undefined to restore the default editor. */
 	private setCustomEditorComponent(factory: EditorFactory | undefined): void {
 		this.editorComponentFactory = factory;
 
@@ -666,9 +626,7 @@ export class ExtensionUiHost {
 		this.ui.overlayHost.swap(this.ui.getEditor() as Component);
 	}
 
-	/**
-	 * Show a notification for extensions.
-	 */
+	/** Show a notification for extensions. */
 	private showExtensionNotify(message: string, type?: "info" | "warning" | "error"): void {
 		if (type === "error") {
 			this.ui.showError(message);
@@ -777,9 +735,7 @@ export class ExtensionUiHost {
 		});
 	}
 
-	/**
-	 * Show an extension error in the UI.
-	 */
+	/** Show an extension error in the UI. */
 	showExtensionError(extensionPath: string, error: string, stack?: string): void {
 		const errorMsg = interfaceText().notices.extensionError(extensionPath, error);
 		const errorText = new Text(theme.fg("error", errorMsg), 1, 0);

@@ -23,7 +23,6 @@ import {
 import {
 	applyGoalEvent,
 	type GoalEvidenceKind,
-	type GoalEvidenceOutcome,
 	type GoalEvidenceRef,
 	type GoalState,
 	type GoalStatus,
@@ -53,7 +52,7 @@ import {
 } from "../goals/requirement-coverage.ts";
 import { requirementCoverageProbe } from "../goals/requirement-dependencies.ts";
 import { resolveEvidenceVerified } from "../goals/session-goal-evidence.ts";
-import { laneWorkerRefusalSkipRemedy, WORKER_CAPABILITY_INSUFFICIENT_SKIP_REASON } from "../model-capability.ts";
+import { laneWorkerRefusalSkipRemedy, WORKER_CAPABILITY_INSUFFICIENT_SKIP_REASON } from "../models/model-capability.ts";
 import {
 	type GoalCompletionPresentation,
 	objectiveExecutionSignal,
@@ -292,10 +291,7 @@ export interface GoalToolDetails {
 	 * re-dispatch against an already-bound requirement (`requirement_already_bound`/`bound_lane_indeterminate`).
 	 * The binding is recorded (or, for a guard refusal, left exactly as it was) with no NEW laneId. */
 	dispatchSkipReason?: string;
-	/**
-	 * Set on a completion that reran requirement checks: how many passed and failed in this call.
-	 * A receipt key, so it survives the retention stub that replaces the (large) goal state.
-	 */
+	/** Set on a completion that reran requirement checks: how many passed and failed in this call. A receipt key, so it survives the retention stub that replaces the (large) goal state. */
 	piReceipts?: { requirementChecks: GoalCheckRuns };
 	/** Set on the call that completed the goal: the code-rendered proof sheet shown before the model's summary. */
 	[PROOF_SHEET_DETAILS_KEY]?: ProofSheetRecord;
@@ -308,20 +304,16 @@ export interface GoalCheckRuns {
 	failed: number;
 }
 
-export type GoalToolEvidenceResolution =
-	| { verified: true; toolCallId: string; outcome: GoalEvidenceOutcome; observation?: string }
-	| { verified: false; reason: string };
+import type {
+	GoalToolEvidenceResolution,
+	GoalUserEvidenceResolution,
+} from "../../kernel/tool-contracts/tool-helper-contracts.ts";
 
-export type GoalUserEvidenceResolution =
-	| { verified: true; messageEntryId: string }
-	| { verified: false; reason: string };
+export type { GoalToolEvidenceResolution, GoalUserEvidenceResolution };
 
 export interface GoalToolDependencies extends GoalCompletionSources {
 	executionSignal?(objectiveId: string, activeOnly?: boolean): AbortSignal | undefined;
-	/**
-	 * The proof sheet of the goal this call completed, from the goal record, the account and the changed files the
-	 * completion read. Absent, the completion carries no sheet; a sheet never decides whether the goal completes.
-	 */
+	/** The proof sheet of the goal this call completed, from the goal record, the account and the changed files the completion read. Absent, the completion carries no sheet; a sheet never decides whether the goal completes. */
 	buildCompletionProofSheet?: GoalProofSheetBuilder;
 	/** Full rejected judgment retained by the existing System One evidence paging owner. */
 	retainCompletionEvidence?: (toolCallId: string, decision: FinalCompletionVerdict) => GoalCompletionEvidence;
@@ -338,29 +330,11 @@ export interface GoalToolDependencies extends GoalCompletionSources {
 	): GoalCompletionPresentation | undefined;
 	/** Clock injection for deterministic tests. */
 	now?: () => string;
-	/**
-	 * Read persisted worker claim snapshots (keyed by `WorkerClaim.requestId`, which is the same
-	 * id as the dispatching lane's laneId), for validating kind:"worker" evidence refs. See
-	 * {@link getLaneRecords}. A matching claim that is `parentReviewRequired && !parentReviewedAt`
-	 * verifies `false` -- an unreviewed worker completion must never ungate goal completion through
-	 * the existing verified/complete gate.
-	 */
+	/** Read persisted worker claim snapshots (keyed by `WorkerClaim.requestId`, which is the same id as the dispatching lane's laneId), for validating kind:"worker" evidence refs. See {@link getLaneRecords}. A matching claim that is `parentReviewRequired && !parentReviewedAt` verifies `false` -- an unreviewed worker completion must never ungate goal completion through the existing verified/complete gate. */
 	getWorkerClaimSnapshots?: () => readonly WorkerClaim[];
-	/**
-	 * The durable task runtime, read with {@link getWorkerClaimSnapshots} to decide whether an accepted, reviewed
-	 * worker result covers a requirement, so `dispatch_worker` counts a covered dependency as met.
-	 */
+	/** The durable task runtime, read with {@link getWorkerClaimSnapshots} to decide whether an accepted, reviewed worker result covers a requirement, so `dispatch_worker` counts a covered dependency as met. */
 	getTaskRuntimeSnapshot?: () => TaskRuntimeProjection | undefined;
-	/**
-	 * Tool-layer side effect for a 'dispatch_worker' action when `dispatchTarget` is 'in_process'
-	 * (the default) or when {@link dispatchCollaborationWorker} is not wired: dispatches a real in-process
-	 * worker lane for the given requirement and returns the resulting laneId to bind onto it. When
-	 * the dependency is present but the underlying delegation starter declines (disabled, already at
-	 * capacity, etc.), return `{ skipReason }` instead of a laneId -- a real, non-silent skip that
-	 * the tool response surfaces, distinct from this dependency being altogether unwired (`undefined`
-	 * dep, or the dep returning `undefined`), which records the binding attempt structurally with no
-	 * laneId (a no-op).
-	 */
+	/** Tool-layer side effect for a 'dispatch_worker' action when `dispatchTarget` is 'in_process' (the default) or when {@link dispatchCollaborationWorker} is not wired: dispatches a real in-process worker lane for the given requirement and returns the resulting laneId to bind onto it. When the dependency is present but the underlying delegation starter declines (disabled, already at capacity, etc.), return `{ skipReason }` instead of a laneId -- a real, non-silent skip that the tool response surfaces, distinct from this dependency being altogether unwired (`undefined` dep, or the dep returning `undefined`), which records the binding attempt structurally with no laneId (a no-op). */
 	startWorkerDelegation?: (
 		args: {
 			requirementId: string;
@@ -371,24 +345,7 @@ export interface GoalToolDependencies extends GoalCompletionSources {
 		| { laneId?: string; skipReason?: string }
 		| undefined
 		| Promise<{ laneId?: string; skipReason?: string } | undefined>;
-	/**
-	 * Tool-layer side effect for a 'dispatch_worker' action when `input.dispatchTarget === "collaboration"`:
-	 * dispatches a REAL persistent collaboration worker via the pi_collaboration extension's `fire_task`
-	 * action (core invokes the same tool call the model would make; no faked launch or laneId -- see
-	 * `collaboration-dispatch.ts`'s `dispatchCollaborationWorker`). Selected ONLY when
-	 * BOTH `input.dispatchTarget === "collaboration"` AND this dependency is present; otherwise the EXISTING
-	 * {@link startWorkerDelegation} in-process path runs, byte-identical to before this field existed.
-	 * The honest skip-reason vocabulary this can return: `collaboration_extension_not_loaded`,
-	 * `collaboration_dispatch_failed`, `collaboration_dispatch_incomplete`, `lane_correlation_failed`,
-	 * `worktree_create_failed` (worktree-sync is enabled but the lane-first `create_lane` call was
-	 * refused -- e.g. max lanes reached -- so no fire_task call was ever attempted),
-	 * `worker_capability_insufficient:reason=...;class=...;contextWindow=...` (the model the child will
-	 * resolve is sub-full class, has an undeclared context window, does not declare or prove a native
-	 * tool-call path, or is demoted off it -- see `model-capability.ts`'s `evaluateLaneWorkerModelRefusal`;
-	 * the goal result is then a blocked outcome, never a success. This is the parent's best-effort check,
-	 * refused before any lane/pane side effect -- the dispatched child still refuses authoritatively at
-	 * its own startup regardless, and reports that refusal as a blocked turn).
-	 */
+	/** Tool-layer side effect for a 'dispatch_worker' action when `input.dispatchTarget === "collaboration"`: dispatches a REAL persistent collaboration worker via the pi_collaboration extension's `fire_task` action (core invokes the same tool call the model would make; no faked launch or laneId -- see `collaboration-dispatch.ts`'s `dispatchCollaborationWorker`). Selected ONLY when BOTH `input.dispatchTarget === "collaboration"` AND this dependency is present; otherwise the EXISTING {@link startWorkerDelegation} in-process path runs, byte-identical to before this field existed. The honest skip-reason vocabulary this can return: `collaboration_extension_not_loaded`, `collaboration_dispatch_failed`, `collaboration_dispatch_incomplete`, `lane_correlation_failed`, `worktree_create_failed` (worktree-sync is enabled but the lane-first `create_lane` call was refused -- e.g. max lanes reached -- so no fire_task call was ever attempted), `worker_capability_insufficient:reason=...;class=...;contextWindow=...` (the model the child will resolve is sub-full class, has an undeclared context window, does not declare or prove a native tool-call path, or is demoted off it -- see `model-capability.ts`'s `evaluateLaneWorkerModelRefusal`; the goal result is then a blocked outcome, never a success. This is the parent's best-effort check, refused before any lane/pane side effect -- the dispatched child still refuses authoritatively at its own startup regardless, and reports that refusal as a blocked turn). */
 	dispatchCollaborationWorker?: (
 		args: {
 			requirementId: string;
@@ -403,17 +360,9 @@ export interface GoalToolDependencies extends GoalCompletionSources {
 	/** What the current foreground turn grants a model's start, or why it refuses it. Omitted by direct owner/test callers. */
 	admitWork?: (proposal: GoalWorkProposal, signal?: AbortSignal) => Promise<string | undefined>;
 	authorizeStart?: (input: Pick<GoalToolInput, "userGoal" | "tokenBudget">) => string | GoalStartGrant;
-	/**
-	 * Completion preflight: the refusal a model-driven completion gets while the host's noticed-items rule is not in
-	 * the context (the text starts with the rule's `RULE <id>` line; the refused result lists the id in its details),
-	 * or undefined when the completion may proceed.
-	 * Called once the deterministic completion checks have passed, before the System One judgments.
-	 */
+	/** Completion preflight: the refusal a model-driven completion gets while the host's noticed-items rule is not in the context (the text starts with the rule's `RULE <id>` line; the refused result lists the id in its details), or undefined when the completion may proceed. Called once the deterministic completion checks have passed, before the System One judgments. */
 	getCompletionRuleRefusal?: (toolCallId: string) => RuleHookRefusal | undefined;
-	/**
-	 * grant_edge: record that the operator's instructions cover an edge class. Only called after the
-	 * quote resolved verbatim to a user message; absent when the host has no edge (tests, SDK).
-	 */
+	/** grant_edge: record that the operator's instructions cover an edge class. Only called after the quote resolved verbatim to a user message; absent when the host has no edge (tests, SDK). */
 	grantEdge?: (grant: { class: EdgeClass; quote: string; messageEntryId: string; scopeKey?: string }) => void;
 	/** System One semantic evaluator for goal completion. */
 	getSystemOneController?: () =>
@@ -422,20 +371,11 @@ export interface GoalToolDependencies extends GoalCompletionSources {
 		| undefined;
 	/** Why the session would not run a check (`sessionRequirementCheckViolation`): a check attaches only if it would run. */
 	admitRequirementCheck: (check: RequirementCheck) => string | undefined;
-	/**
-	 * Rerun one requirement check. Wired by the host to {@link runRequirementCheck}; when absent,
-	 * completion cannot prove checked requirements and refuses rather than skipping their checks.
-	 */
+	/** Rerun one requirement check. Wired by the host to {@link runRequirementCheck}; when absent, completion cannot prove checked requirements and refuses rather than skipping their checks. */
 	runRequirementCheck?: (check: RequirementCheck, signal?: AbortSignal) => Promise<RequirementCheckResult>;
-	/**
-	 * Narrow operation scope resolver for toolkit.script grants. Resolves registered script name
-	 * and exact argv to an internal scope key using host registry and execution context.
-	 */
+	/** Narrow operation scope resolver for toolkit.script grants. Resolves registered script name and exact argv to an internal scope key using host registry and execution context. */
 	resolveToolkitScriptScope?: (script: string, args: readonly string[]) => { scopeKey: string } | { error: string };
-	/**
-	 * Resolve the producing call and its authoritative outcome on the active branch. Test evidence
-	 * additionally requires a trusted passing verification receipt; answered calls alone are not proof.
-	 */
+	/** Resolve the producing call and its authoritative outcome on the active branch. Test evidence additionally requires a trusted passing verification receipt; answered calls alone are not proof. */
 	resolveToolEvidence?: (uri: string, kind: "tool" | "test", observe?: boolean) => GoalToolEvidenceResolution;
 	/** Verify an exact user statement against the active branch, never from the model-selected kind. */
 	resolveUserEvidence?: (summary: string, uri?: string) => GoalUserEvidenceResolution;
@@ -621,11 +561,7 @@ async function proveGoalRequirementChecks(
 	};
 }
 
-/**
- * Completion was judged to its end and the answer is no. That is the operation's outcome, not a tool
- * failure: the reasons reach the model verbatim (errorKind operation_outcome) instead of a bounded
- * failure record, so the agent sees every failed check or judgment and what would change it.
- */
+/** Completion was judged to its end and the answer is no. That is the operation's outcome, not a tool failure: the reasons reach the model verbatim (errorKind operation_outcome) instead of a bounded failure record, so the agent sees every failed check or judgment and what would change it. */
 function goalCompletionRefusal(
 	action: GoalToolDetails["action"],
 	message: string,
@@ -639,12 +575,7 @@ function goalCompletionRefusal(
 	return { ...goalExecutionError(action, message, state), errorKind: "operation_outcome" };
 }
 
-/**
- * A completion rejection as one line per failed gate, then what would change it, then the same as structured remedies
- * (`r`, one per gate: its kind from the closed table in `completion-remedies.ts` and its next step). A replayed
- * verdict says System One was not asked again, and `count` above one says how many refusals in a row failed the same
- * gates.
- */
+/** A completion rejection as one line per failed gate, then what would change it, then the same as structured remedies (`r`, one per gate: its kind from the closed table in `completion-remedies.ts` and its next step). A replayed verdict says System One was not asked again, and `count` above one says how many refusals in a row failed the same gates. */
 export function describeCompletionRejection(
 	verdict: Pick<FinalCompletionVerdict, "verdict" | "failed_gates" | "replayed">,
 	count = 1,
@@ -677,16 +608,8 @@ function goalExecutionError(
 	};
 }
 
-/**
- * The model declares that the operator's words grant an edge class. Prose cannot widen authority:
- * the quote must resolve verbatim to a user message on the branch (the provenance check goal
- * evidence uses), and the grant is recorded on the session, where the edge reads it.
- */
-/**
- * The owner extended the goal's scope mid-run ("llama-cpp too"). The objective is extended only on the
- * owner's own complete message, verified on the active branch, and that message is recorded as the
- * amendment's provenance; completion then judges the amended scope instead of the old one.
- */
+/** The model declares that the operator's words grant an edge class. Prose cannot widen authority: the quote must resolve verbatim to a user message on the branch (the provenance check goal evidence uses), and the grant is recorded on the session, where the edge reads it. */
+/** The owner extended the goal's scope mid-run ("llama-cpp too"). The objective is extended only on the owner's own complete message, verified on the active branch, and that message is recorded as the amendment's provenance; completion then judges the amended scope instead of the old one. */
 async function executeAmendGoal(
 	input: GoalToolInput,
 	deps: GoalToolDependencies,
@@ -1436,11 +1359,7 @@ export function createGoalToolDefinition(deps: GoalToolDependencies): GoalToolDe
 	};
 }
 
-/**
- * Build the compact Codex-compatible lifecycle surface as adapters over the authoritative legacy
- * goal executor. The wrappers own no state and duplicate no validation, persistence, accounting,
- * completion gate, or start-authority rule.
- */
+/** Build the compact Codex-compatible lifecycle surface as adapters over the authoritative legacy goal executor. The wrappers own no state and duplicate no validation, persistence, accounting, completion gate, or start-authority rule. */
 export function createGoalLifecycleToolDefinitions(
 	goalTool: GoalToolDefinition,
 	options: { admitRequirementCheck: (check: RequirementCheck) => string | undefined },

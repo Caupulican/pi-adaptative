@@ -19,8 +19,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { parseArgs } from "../src/cli/args.ts";
 import { getBundledPromptsDir, getBundledSkillsDir } from "../src/config.ts";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
+import { loadSkills } from "../src/core/context/skills.ts";
 import { expandPromptTemplate, loadPromptTemplates } from "../src/core/prompt-templates.ts";
-import { loadSkills } from "../src/core/skills.ts";
 import { runPrintMode } from "../src/modes/print-mode.ts";
 
 const BUNDLED_SKILLS_DIR = getBundledSkillsDir();

@@ -1,8 +1,8 @@
 /** Prepares the exact bytes and inverse of a promoted skill, then writes only a new definition. */
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { computeSkillDigest } from "../skill-repair.ts";
-import { MAX_SKILL_NAME_LENGTH } from "../skills.ts";
+import { computeSkillDigest } from "../context/skill-repair.ts";
+import { MAX_SKILL_NAME_LENGTH } from "../context/skills.ts";
 import { resourceDir } from "../storage/agent-paths.ts";
 import { withFileLockSync } from "../util/atomic-file.ts";
 import { withSkillDefinitionLock } from "../util/skill-mutation.ts";

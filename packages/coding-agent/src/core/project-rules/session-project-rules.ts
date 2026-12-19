@@ -10,8 +10,8 @@
 
 import { readFileSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
+import { RULE_CONFLICT_NOTE } from "../../kernel/goal-policy-contracts.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { RULE_CONFLICT_NOTE } from "../objective-execution/local-commit-delivery.ts";
 import type { OwnerRulePolicy } from "./durable-owner-rules.ts";
 import { OWNER_RULE_JUDGED_PHASES, ownerRuleToSemanticRule } from "./durable-owner-rules.ts";
 import {

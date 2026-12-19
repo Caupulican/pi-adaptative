@@ -82,24 +82,24 @@ import {
 	resolvePreserveRecentPairs,
 } from "./compaction/evidence-retention-projection.ts";
 import { IdlePreparation, type IdlePreparationView } from "./compaction/idle-preparation.ts";
+import type { CompactionCacheFacts } from "./context/cache-knowledge.ts";
+import { cacheLaneKey } from "./context/cache-observation-recorder.ts";
+import { packSupersededHostRecords } from "./context/context-gc.ts";
+import { latestAssistantMessage } from "./context/message-text.ts";
+import { estimateRequestEnvelopeTokens } from "./context/prompt-headroom.ts";
+import { type PrefixEpoch, samePrefixEpoch } from "./context-engine/contracts.ts";
+import type { AccountingOrigin } from "./cost/accounting-evidence.ts";
+import type { ExtensionRunner, SessionBeforeCompactResult } from "./extensions/index.ts";
+import type { FailureCorpusRecorder } from "./failure-corpus.ts";
+import { type ContinuousChatWire, resolveContinuousChatTurnStart } from "./memory/continuous-chat-projection.ts";
+import type { IcmTurnHandle } from "./memory/continuous-chat-turn-coordinator.ts";
 import {
 	type CompactionSupport,
 	compactionAuthStream,
 	type LastSentRequest,
 	sameCacheLane,
 	sessionLaneSummarizerRequest,
-} from "./compaction-support.ts";
-import type { CompactionCacheFacts } from "./context/cache-knowledge.ts";
-import { cacheLaneKey } from "./context/cache-observation-recorder.ts";
-import { latestAssistantMessage } from "./context/message-text.ts";
-import { estimateRequestEnvelopeTokens } from "./context/prompt-headroom.ts";
-import { type PrefixEpoch, samePrefixEpoch } from "./context-engine/contracts.ts";
-import { packSupersededHostRecords } from "./context-gc.ts";
-import type { AccountingOrigin } from "./cost/accounting-evidence.ts";
-import type { ExtensionRunner, SessionBeforeCompactResult } from "./extensions/index.ts";
-import type { FailureCorpusRecorder } from "./failure-corpus.ts";
-import { type ContinuousChatWire, resolveContinuousChatTurnStart } from "./memory/continuous-chat-projection.ts";
-import type { IcmTurnHandle } from "./memory/continuous-chat-turn-coordinator.ts";
+} from "./models/compaction-support.ts";
 import { wrapUntrustedText } from "./security/untrusted-boundary.ts";
 import type { RuntimeGenerationAdmission } from "./util/runtime-generation-admission.ts";
 import type { TimerPort } from "./util/timer-port.ts";
@@ -227,18 +227,11 @@ export interface CompactionControllerDeps {
 	settingsManager: CompactionControllerSettingsSource;
 	getModel(): Model<Api> | undefined;
 	getAdaptedSettings(model?: Model<Api>): CompactionSettings;
-	/**
-	 * The ICM projection that owns this session's provider wire (an ICM root session), undefined when none does. Under
-	 * the chat, retained history can be dropped on replan. Durable compaction is scoped to the running turn's
-	 * own entries. The block disables provider requests and compaction.
-	 */
+	/** The ICM projection that owns this session's provider wire (an ICM root session), undefined when none does. Under the chat, retained history can be dropped on replan. Durable compaction is scoped to the running turn's own entries. The block disables provider requests and compaction. */
 	getContinuousChatWire?(): ContinuousChatWire | undefined;
 	/** The running ICM chat turn, if one is running. Read only while {@link getContinuousChatWire} is defined. */
 	getContinuousChatTurn?(): IcmTurnHandle | undefined;
-	/**
-	 * Persists the running turn's messages a host still holds back from the session (a cheap routed turn's prompt, which
-	 * is otherwise committed when its first request is sent), so a compaction that request needs can read them.
-	 */
+	/** Persists the running turn's messages a host still holds back from the session (a cheap routed turn's prompt, which is otherwise committed when its first request is sent), so a compaction that request needs can read them. */
 	commitPendingTurnMessages?(): void;
 	getCompactionModelSetting(): string;
 	resolveModelAndAuth: CompactionSupport["resolveModelAndAuth"];
@@ -268,20 +261,13 @@ export interface CompactionControllerDeps {
 	/** The `compaction-retry` port {@link runCompactionWithRetry} backs off on; defaults to the system timers. */
 	retryTimers?: TimerPort;
 	retentionPlanner?: EvidenceRetentionPlanner;
-	/**
-	 * Live evidence-retention wiring. Absent parts degrade to deterministic pinning only: without a
-	 * decision engine the planner keeps every pair exactly, which is the safe direction.
-	 */
+	/** Live evidence-retention wiring. Absent parts degrade to deterministic pinning only: without a decision engine the planner keeps every pair exactly, which is the safe direction. */
 	getRetentionDecisionEngine?(): RetentionDecisionEngine | undefined;
 	getRetentionPins?(): RetentionPinContext;
 	getRetentionArtifactStore?(): { saveArtifact(name: string, content: string): Promise<string> | string } | undefined;
 	/** Durable audit of what the applied retention plan actually did to this compaction. */
 	persistRetentionAudit?(audit: AppliedRetentionAudit): void;
-	/**
-	 * The session lane's last sent request: its model, the provider context exactly as sent, and the
-	 * history it was planned from. A summarizer on the same lane extends it (see
-	 * `StructuredCompactionRequest.sentContext`) so the provider serves the prefix from cache.
-	 */
+	/** The session lane's last sent request: its model, the provider context exactly as sent, and the history it was planned from. A summarizer on the same lane extends it (see `StructuredCompactionRequest.sentContext`) so the provider serves the prefix from cache. */
 	getLastSentRequest?(): LastSentRequest | undefined;
 	/** Learned cache facts an early compaction is priced with; absent, early compaction has no evidence. */
 	getCacheEconomics?(model: Model<Api>, now: number): CompactionCacheFacts;
@@ -491,13 +477,7 @@ export class CompactionController {
 		return this.deps.getContinuousChatWire?.() !== undefined;
 	}
 
-	/**
-	 * What host compaction may read and replace. Outside ICM that is the whole active branch. Under ICM the provider
-	 * wire never carries history from before the running chat turn (the `<chat>` view replaced it), so compaction is
-	 * scoped to that turn's own entries, from its persisted start entry to the leaf. While the chat is blocked, with no
-	 * running turn, or with a turn whose start cannot be located on the branch, nothing is compactable and the reason
-	 * says why.
-	 */
+	/** What host compaction may read and replace. Outside ICM that is the whole active branch. Under ICM the provider wire never carries history from before the running chat turn (the `<chat>` view replaced it), so compaction is scoped to that turn's own entries, from its persisted start entry to the leaf. While the chat is blocked, with no running turn, or with a turn whose start cannot be located on the branch, nothing is compactable and the reason says why. */
 	private compactionScope(): CompactionScope {
 		if (this.deps.sessionManager.getActiveParentInputWake()?.window?.hasExcludedHistory)
 			return {
@@ -537,11 +517,7 @@ export class CompactionController {
 		return { kind: "turn", turn, startEntryId, entries };
 	}
 
-	/**
-	 * Why `prepareCompaction` found nothing to replace on `branch`, the scope's own branch: the scope's reason when
-	 * nothing is in scope, the running ICM turn when its entries hold nothing compactable yet, otherwise a branch that
-	 * already ends in a checkpoint of all of it, or one too small to compact.
-	 */
+	/** Why `prepareCompaction` found nothing to replace on `branch`, the scope's own branch: the scope's reason when nothing is in scope, the running ICM turn when its entries hold nothing compactable yet, otherwise a branch that already ends in a checkpoint of all of it, or one too small to compact. */
 	private nothingToCompactReason(branch: ReturnType<SessionManager["getBranch"]>): string {
 		const scope = this.compactionScope();
 		if (scope.kind === "none") return scope.reason;
@@ -552,12 +528,7 @@ export class CompactionController {
 			: "nothing to compact (session too small)";
 	}
 
-	/**
-	 * The entry a running turn's compaction scope starts at: the entry of its start message. A continuation that resumed
-	 * at a compaction summary did not apply that summary (it is pre-turn history), so its scope starts at the turn's first
-	 * message of its own. Resolved once per turn: the start entry never changes, while a rebuild after the turn's own
-	 * compaction re-materializes the messages it was found by.
-	 */
+	/** The entry a running turn's compaction scope starts at: the entry of its start message. A continuation that resumed at a compaction summary did not apply that summary (it is pre-turn history), so its scope starts at the turn's first message of its own. Resolved once per turn: the start entry never changes, while a rebuild after the turn's own compaction re-materializes the messages it was found by. */
 	private turnScopeStartEntryId(turn: IcmTurnHandle): { entryId: string } | { reason: string } {
 		if (this.turnScopeStart?.turn === turn) return { entryId: this.turnScopeStart.entryId };
 		const start = turn.startMessage;
@@ -583,12 +554,7 @@ export class CompactionController {
 		return { entryId };
 	}
 
-	/**
-	 * The active branch from `startEntryId` to the leaf, or undefined when the start is not on it. Parent pointers are
-	 * walked from the leaf only until they meet the start entry, or the leaf of the previous walk for the same turn and
-	 * start, whose entries then stand as they were (entries are immutable and that leaf is an ancestor). A request pays
-	 * for the entries appended since the previous one, never for the whole session.
-	 */
+	/** The active branch from `startEntryId` to the leaf, or undefined when the start is not on it. Parent pointers are walked from the leaf only until they meet the start entry, or the leaf of the previous walk for the same turn and start, whose entries then stand as they were (entries are immutable and that leaf is an ancestor). A request pays for the entries appended since the previous one, never for the whole session. */
 	private turnBranchFrom(turn: IcmTurnHandle, startEntryId: string): readonly SessionEntry[] | undefined {
 		const manager = this.deps.sessionManager;
 		const leafId = manager.getLeafId();
@@ -631,11 +597,7 @@ export class CompactionController {
 		return this.turnRequestReleaseContext()?.floorTokens;
 	}
 
-	/**
-	 * Whether a summarizer on the session's own lane reads the lane's last sent request as its cached prefix. Never
-	 * under ICM: every sent request opens with the chat view and turn state, which a checkpoint of the turn must not
-	 * restate, so the summarizer reads the turn's messages alone after the lane's system prompt and tools.
-	 */
+	/** Whether a summarizer on the session's own lane reads the lane's last sent request as its cached prefix. Never under ICM: every sent request opens with the chat view and turn state, which a checkpoint of the turn must not restate, so the summarizer reads the turn's messages alone after the lane's system prompt and tools. */
 	private summarizerReadsSentPrefix(): boolean {
 		return !this.isContinuousChatActive() && !this.deps.sessionManager.getParentCompactionInputs().hasHiddenInputs;
 	}
@@ -754,15 +716,7 @@ export class CompactionController {
 		return new CompactionOperation(trigger, this.deps.sessionManager, assertScope, abort);
 	}
 
-	/**
-	 * Lifecycle records are durable bookkeeping and must not become compaction input or alter the
-	 * loop's trailing-compaction guard. They remain in the real branch so recovery can inspect them.
-	 *
-	 * A plain filter breaks ancestry because retained children still point at removed lifecycle
-	 * parents. Reconnect the already-linear active branch while preserving every real entry id.
-	 * The branch is the compaction scope's: the running ICM turn's entries under ICM, empty when
-	 * nothing is compactable.
-	 */
+	/** Lifecycle records are durable bookkeeping and must not become compaction input or alter the loop's trailing-compaction guard. They remain in the real branch so recovery can inspect them. A plain filter breaks ancestry because retained children still point at removed lifecycle parents. Reconnect the already-linear active branch while preserving every real entry id. The branch is the compaction scope's: the running ICM turn's entries under ICM, empty when nothing is compactable. */
 	private getRawCompactionBranch(): ReturnType<SessionManager["getBranch"]> {
 		const scope = this.compactionScope();
 		const source =
@@ -921,10 +875,7 @@ export class CompactionController {
 		this.active?.operation.abort();
 	}
 
-	/**
-	 * The session is closing: nothing here starts a NEW provider call again (manual or automatic compaction, threshold checks, idle
-	 * preparation), and what is running is aborted. A call already submitted to a provider is a limit of its transport, not of this owner.
-	 */
+	/** The session is closing: nothing here starts a NEW provider call again (manual or automatic compaction, threshold checks, idle preparation), and what is running is aborted. A call already submitted to a provider is a limit of its transport, not of this owner. */
 	close(): void {
 		this.closed = true;
 		this.abort();
@@ -1244,11 +1195,7 @@ export class CompactionController {
 		return result;
 	}
 
-	/**
-	 * A facts-only checkpoint silently replaced the narrative the model was working from. The
-	 * session record already says `fallback`; the owner and the log must hear it too, because the
-	 * next turns will re-read and re-derive everything the lost summary carried.
-	 */
+	/** A facts-only checkpoint silently replaced the narrative the model was working from. The session record already says `fallback`; the owner and the log must hear it too, because the next turns will re-read and re-derive everything the lost summary carried. */
 	private emitDeterministicFallbackWarning(cause: string): void {
 		harnessLog.debug("ui", "a compaction fell back to a facts-only summary", { cause });
 		this.deps.emit({
@@ -1349,11 +1296,7 @@ export class CompactionController {
 		return false;
 	}
 
-	/**
-	 * Recovery drops the failed replies, then compacts and retries. When nothing is in compaction scope it cannot run, so
-	 * it is declined before anything changes: the failed reply stays exactly where the session (or a cheap routed turn's
-	 * buffer, which persists it later) has it. Returns whether it declined.
-	 */
+	/** Recovery drops the failed replies, then compacts and retries. When nothing is in compaction scope it cannot run, so it is declined before anything changes: the failed reply stays exactly where the session (or a cheap routed turn's buffer, which persists it later) has it. Returns whether it declined. */
 	private declineUnscopedRecovery(reason: "overflow" | "provider_recovery"): boolean {
 		const scope = this.compactionScope();
 		if (scope.kind !== "none") return false;
@@ -1393,16 +1336,7 @@ export class CompactionController {
 		return Math.max(calculateContextTokens(assistantMessage.usage), estimatedTokens);
 	}
 
-	/**
-	 * Prefer authoritative branch order; timestamps are only a fallback for reconstructed messages.
-	 *
-	 * Same answer as scanning the whole branch for the message, at the cost of the recent tail: the
-	 * walk from the leaf stops at the compaction (which {@link LatestCompactionEntryScan.find} found on
-	 * this branch), and meeting the assistant's own entry on the way means it came after. A message
-	 * object that is not persisted at all -- a reconstructed one -- is known in O(1) and takes the
-	 * timestamp fallback at once; only a persisted message not seen above the compaction is looked
-	 * for below it.
-	 */
+	/** Prefer authoritative branch order; timestamps are only a fallback for reconstructed messages. Same answer as scanning the whole branch for the message, at the cost of the recent tail: the walk from the leaf stops at the compaction (which {@link LatestCompactionEntryScan.find} found on this branch), and meeting the assistant's own entry on the way means it came after. A message object that is not persisted at all -- a reconstructed one -- is known in O(1) and takes the timestamp fallback at once; only a persisted message not seen above the compaction is looked for below it. */
 	private isAssistantFromBeforeCompaction(
 		assistantMessage: AssistantMessage,
 		compactionEntry: CompactionEntry | null,
@@ -2075,10 +2009,7 @@ export class CompactionController {
 		return undefined;
 	}
 
-	/**
-	 * At the admission gate, continue from a prepared (or in-flight) compaction when cheaper than
-	 * resuming on full history; otherwise cancel it and resume.
-	 */
+	/** At the admission gate, continue from a prepared (or in-flight) compaction when cheaper than resuming on full history; otherwise cancel it and resume. */
 	private async admitPreparedCompaction(
 		model: Model<Api>,
 		requestTokens: number,
@@ -2171,13 +2102,7 @@ export class CompactionController {
 		});
 	}
 
-	/**
-	 * Price an early compaction (see `priceCompaction`) with what this lane has learned: the cache share
-	 * after its real idle gap, the lineage's expected remaining requests, and what past compactions left
-	 * and generated. Without a recorded compaction there is nothing to price it with, and early compaction
-	 * stays passive (the hard boundary still compacts). A deferral is emitted and recorded when the verdict
-	 * changes, not on every request that is still above the early trigger.
-	 */
+	/** Price an early compaction (see `priceCompaction`) with what this lane has learned: the cache share after its real idle gap, the lineage's expected remaining requests, and what past compactions left and generated. Without a recorded compaction there is nothing to price it with, and early compaction stays passive (the hard boundary still compacts). A deferral is emitted and recorded when the verdict changes, not on every request that is still above the early trigger. */
 	private shouldProceedEarlyEconomics(contextTokens: number, model: Model<Api>): boolean {
 		const now = Date.now();
 		const facts = this.deps.getCacheEconomics?.(model, now);

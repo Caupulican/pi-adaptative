@@ -3,7 +3,7 @@ import { expect } from "vitest";
 import { replaceGoal } from "../../../../src/core/goals/goal-lifecycle.ts";
 import { createGoalState } from "../../../../src/core/goals/goal-state.ts";
 import { GATHERED_EVIDENCE_CUSTOM_TYPE } from "../../../../src/core/minion-gathering.ts";
-import { ModelRegistry } from "../../../../src/core/model-registry.ts";
+import { ModelRegistry } from "../../../../src/core/models/model-registry.ts";
 import { goalObjectiveId } from "../../../../src/core/orchestration/work-state-projection.ts";
 import { estimateProviderRequestTokens } from "../../../../src/kernel/provider-request-estimator.ts";
 import { calls, createBarrier, HARNESS_API, HARNESS_PROVIDER, type ScriptStep } from "../scripted-provider.ts";

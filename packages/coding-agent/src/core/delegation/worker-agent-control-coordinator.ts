@@ -3,7 +3,6 @@ import type { AgentHaltRequest } from "../../kernel/index.ts";
 import type { OrchestrationHome } from "../../kernel/session/session-bundle-paths.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { workerControlOf } from "../../kernel/worker-control-stamp.ts";
-import type { WorkerDelegationRunOutcome } from "../agent-session-contracts.ts";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
 import { HostEventError } from "../events/host-event-contract.ts";
 import {
@@ -24,6 +23,7 @@ import { latestAgentAttemptsByDurableOrder, selectedTaskAttempt } from "../orche
 import type { AgentBindingContract, WorkerResultContract } from "../orchestration/contracts.ts";
 import { goalObjectiveId } from "../orchestration/goal-objective-id.ts";
 import type { ModelTransferRecord } from "../orchestration/model-transfer.ts";
+import type { WorkerDelegationRunOutcome } from "../orchestration/session-contracts.ts";
 import type { SpecialistContextClaim } from "../orchestration/specialist-context-ownership.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import {
@@ -152,18 +152,9 @@ export interface WorkerAgentControlCoordinatorOptions extends WorkerAgentWaitOpt
 	peekConversationClaim?(agent: AgentBindingContract): SpecialistContextClaim | undefined;
 	withConversationAdmission?<T>(agent: AgentBindingContract, operation: () => T): T;
 	isControlAvailable(): boolean;
-	/**
-	 * Present on a host that runs only part of its parent's work (a parent opened away): whether this host runs an
-	 * attempt of this agent, so it reconciles the agent's inactive host-event transport. Everything else is judged per
-	 * message by `runsControlMessage`.
-	 */
+	/** Present on a host that runs only part of its parent's work (a parent opened away): whether this host runs an attempt of this agent, so it reconciles the agent's inactive host-event transport. Everything else is judged per message by `runsControlMessage`. */
 	runsAgent?(agentId: string): boolean;
-	/**
-	 * Present with `runsAgent`: whether this host owns this control message. A turn, a reply to it and a root reply to it
-	 * are judged by the request message, since its attempt exists only once the turn is taken. Every other turn, each
-	 * turn queued behind one, every other reply and every message another turn would read stays durable and pending for
-	 * the parent; a task for an agent with such a turn pending is deferred as busy instead of queued behind it.
-	 */
+	/** Present with `runsAgent`: whether this host owns this control message. A turn, a reply to it and a root reply to it are judged by the request message, since its attempt exists only once the turn is taken. Every other turn, each turn queued behind one, every other reply and every message another turn would read stays durable and pending for the parent; a task for an agent with such a turn pending is deferred as busy instead of queued behind it. */
 	runsControlMessage?(messageId: string): boolean;
 	recoveredRequest(attempt: AttemptRuntimeState): WorkerDelegationRequest;
 	run(request: WorkerDelegationRequest, record: LaneRecord): Promise<WorkerDelegationRunOutcome>;
@@ -179,10 +170,7 @@ export interface WorkerAgentControlCoordinatorOptions extends WorkerAgentWaitOpt
 	abortLane(laneId: string, reasonCode: string): void;
 	cancelLane(laneId: string, reasonCode: string, transfer?: ModelTransferRecord): LaneRecord | undefined;
 	taskStartHeadroomSkipReason?(agent: AgentBindingContract): string | undefined;
-	/**
-	 * Why an unsettled specialist whose run ended still holds its resources, when a failed release is the reason:
-	 * `retained` is retried by the host, `abandoned` stays until the session ends. The cause is one bounded line.
-	 */
+	/** Why an unsettled specialist whose run ended still holds its resources, when a failed release is the reason: `retained` is retried by the host, `abandoned` stays until the session ends. The cause is one bounded line. */
 	specialistReleaseHold?(
 		agentId: string,
 	): { readonly kind: "retained" | "abandoned"; readonly cause: string } | undefined;
@@ -213,12 +201,7 @@ export interface WorkerAgentControlResourceSnapshot {
 
 export type { WorkerMailboxConversationMessage } from "./worker-mailbox-admission.ts";
 
-/**
- * Sole owner of model-facing logical-agent controls and their durable inboxes.
- *
- * It deliberately owns no worker execution policy, provider loop, or terminal persistence. Those
- * controller-owned callbacks keep this narrow port from becoming a second lifecycle authority.
- */
+/** Sole owner of model-facing logical-agent controls and their durable inboxes. It deliberately owns no worker execution policy, provider loop, or terminal persistence. Those controller-owned callbacks keep this narrow port from becoming a second lifecycle authority. */
 export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 	private runtimeSnapshot() {
 		return this.options.getLifecycle().getTaskRuntimeSnapshot();
@@ -374,10 +357,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		this.hostEventTransport.reconcileDelivery(delivery);
 	}
 
-	/**
-	 * Called synchronously after fitness/abort admission. Ordinary controls retain their next boundary;
-	 * copies bound to another execution of this agent are settled, never appended by this run.
-	 */
+	/** Called synchronously after fitness/abort admission. Ordinary controls retain their next boundary; copies bound to another execution of this agent are settled, never appended by this run. */
 	consumeHostEventMessages(
 		agentId: string,
 		execution: HostEventConsumingExecution,
@@ -682,10 +662,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		assertGoalWorkerContinuation(this.options, agentId, objectiveId);
 	}
 
-	/**
-	 * Atomically transition one idle persistent agent to a fresh task. There is no await between the
-	 * activity check and durable prepare, so competing model calls cannot turn the loser into steering.
-	 */
+	/** Atomically transition one idle persistent agent to a fresh task. There is no await between the activity check and durable prepare, so competing model calls cannot turn the loser into steering. */
 	startWorkerAgentTask(
 		agentId: string,
 		message: string,
@@ -753,10 +730,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		);
 	}
 
-	/**
-	 * The reason an idle, unsettled specialist takes no turn yet: the failed release that holds it, named with its
-	 * cause, or plain disposal still in progress.
-	 */
+	/** The reason an idle, unsettled specialist takes no turn yet: the failed release that holds it, named with its cause, or plain disposal still in progress. */
 	private cleanupPendingSkipReason(agentId: string): string {
 		const hold = this.options.specialistReleaseHold?.(agentId);
 		return hold ? specialistReleaseSkipReason(hold.kind, agentId, hold.cause) : "worker_cleanup_pending";
@@ -929,10 +903,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		}
 	}
 
-	/**
-	 * The turn a worker's words come from (`senderTurn`): its own running turn, with the goal a delegation filed it under.
-	 * The session root and an idle or unknown sender have none.
-	 */
+	/** The turn a worker's words come from (`senderTurn`): its own running turn, with the goal a delegation filed it under. The session root and an idle or unknown sender have none. */
 	senderTurn(senderAgentId: string | undefined): SenderTurn | undefined {
 		if (!senderAgentId || senderAgentId === this.sessionRootAddress) return undefined;
 		return senderTurn(this.runtimeSnapshot(), senderAgentId);
@@ -971,14 +942,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		this.notifyStateListeners();
 	}
 
-	/**
-	 * Stop a running worker and make it report. The default is a halt: the worker finishes the request
-	 * boundary it is at, is told the parent stopped it, and spends one tool-free request on its own
-	 * report, which reaches the parent through the ordinary terminal handoff. A worker that does not
-	 * reach that boundary within the deadline is cancelled, and the cancellation is what the parent is
-	 * told. `force` keeps the old behavior: suspend and abort at once, nothing is reported, and the
-	 * parent resumes the same task.
-	 */
+	/** Stop a running worker and make it report. The default is a halt: the worker finishes the request boundary it is at, is told the parent stopped it, and spends one tool-free request on its own report, which reaches the parent through the ordinary terminal handoff. A worker that does not reach that boundary within the deadline is cancelled, and the cancellation is what the parent is told. `force` keeps the old behavior: suspend and abort at once, nothing is reported, and the parent resumes the same task. */
 	interruptWorkerAgent(
 		agentId: string,
 		scope: WorkerAgentControlScope = {},
@@ -1090,10 +1054,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		return record;
 	}
 
-	/**
-	 * A terminal task can outlive its reusable agent's assignment. Settle only the cancelled
-	 * attempt still selected by both owners, including when terminal publication is replayed.
-	 */
+	/** A terminal task can outlive its reusable agent's assignment. Settle only the cancelled attempt still selected by both owners, including when terminal publication is replayed. */
 	settleCancelledWorkerSteers(record: LaneRecord): void {
 		if (record.type !== "worker" || record.status !== "canceled" || !record.attemptId) return;
 		const attemptId = record.attemptId;
@@ -1130,10 +1091,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		this.admit(agent, settle);
 	}
 
-	/**
-	 * Fail every ordinary steer the cancelled task never received. A steer that carries a reply
-	 * obligation is kept: its reply is owed regardless of the task it was addressed to.
-	 */
+	/** Fail every ordinary steer the cancelled task never received. A steer that carries a reply obligation is kept: its reply is owed regardless of the task it was addressed to. */
 	private deadLetterUndeliveredSteers(
 		agent: AgentBindingContract,
 		reasonCode: string,
@@ -1152,11 +1110,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		}
 	}
 
-	/**
-	 * Fails the ordinary task message `messageId` while it waits in `agentId`'s mailbox untaken, so publishing the terminal
-	 * of the attempt it was sent to does not start it as a new task (the host's notes to a worker whose attempt ended).
-	 * One its transcript carries was taken, and is acknowledged instead. Whether this call failed it.
-	 */
+	/** Fails the ordinary task message `messageId` while it waits in `agentId`'s mailbox untaken, so publishing the terminal of the attempt it was sent to does not start it as a new task (the host's notes to a worker whose attempt ended). One its transcript carries was taken, and is acknowledged instead. Whether this call failed it. */
 	deadLetterUntakenMessage(agentId: string, messageId: string, reason: string): boolean {
 		const agent = this.requireKnownAgent(agentId);
 		const mailbox = this.getMailbox(agent.agentId);
@@ -1505,10 +1459,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		throw new Error(`Logical worker agent '${target.agentId}' is outside its control subtree.`);
 	}
 
-	/**
-	 * The third party's words a sender carries as it writes: the root's run in progress, or the worker's own turn
-	 * (`agentThirdPartyOrigin`). `undefined` when only the owner's words reached the sender.
-	 */
+	/** The third party's words a sender carries as it writes: the root's run in progress, or the worker's own turn (`agentThirdPartyOrigin`). `undefined` when only the owner's words reached the sender. */
 	senderTurnOrigin(senderAgentId: string | undefined, attemptId?: string): TurnOriginRecord | undefined {
 		if (senderAgentId && senderAgentId !== this.sessionRootAddress)
 			return agentThirdPartyOrigin(this.runtimeSnapshot(), senderAgentId, attemptId);

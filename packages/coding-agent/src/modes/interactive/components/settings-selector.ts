@@ -1,6 +1,6 @@
 import type { Transport } from "@caupulican/pi-ai";
 import { Container, getCapabilities, type SelectItem, type SettingItem, SettingsList } from "@caupulican/pi-tui";
-import { getContextGcSettings } from "../../../core/context-gc.ts";
+import { getContextGcSettings } from "../../../core/context/context-gc.ts";
 import {
 	HMOE_INDEPENDENCE_LEVELS,
 	HMOE_PREFERENCES,

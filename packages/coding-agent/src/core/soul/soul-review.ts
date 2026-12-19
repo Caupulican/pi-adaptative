@@ -1,10 +1,10 @@
+import type { SemanticDecisionEngine } from "../../kernel/decision/engine.ts";
+import { settledBoolean } from "../../kernel/decision/evaluation.ts";
 import type { NoulDirection } from "../../kernel/decision/noul.ts";
 import { createDecisionProgram } from "../../kernel/decision/program.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import type { SemanticDecisionEngine } from "../decision/engine.ts";
+import { englishText, type InterfaceText, interfaceText } from "../../kernel/interface-text-port.ts";
 import { DecisionEngineRouter } from "../decision/engine-router.ts";
-import { settledBoolean } from "../decision/evaluation.ts";
-import { englishText, type InterfaceText, interfaceText } from "../language/interface-text.ts";
 import type { SoulReviewQuestionId } from "./soul-review-clauses.ts";
 
 export type { SoulReviewQuestionId };

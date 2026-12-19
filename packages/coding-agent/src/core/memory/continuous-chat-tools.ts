@@ -7,8 +7,9 @@
 
 import type { ImageContent } from "@caupulican/pi-ai";
 import { type TSchema, Type } from "typebox";
+import type { ToolDefinitionContract as ToolDefinition } from "../../kernel/extension-contracts.ts";
 import { MAX_WORKER_TRANSCRIPT_REFERENCE_CHARACTERS } from "../../kernel/session/worker-transcript-reference.ts";
-import type { AgentToolResult, ToolDefinition } from "../extensions/types.ts";
+import type { AgentToolResult } from "../../kernel/types.ts";
 import {
 	CONTINUOUS_CHAT_ZOOM_IMAGE_MAX_BYTES,
 	CONTINUOUS_CHAT_ZOOM_IMAGE_MAX_COUNT,

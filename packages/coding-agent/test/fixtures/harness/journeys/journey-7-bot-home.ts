@@ -30,7 +30,7 @@ import { markOwedRelease, owedReleases } from "../../../../src/core/bots/bot-owe
 import { continueBotSession } from "../../../../src/core/bots/bot-session-open.ts";
 import { earlierAwayFleetQueueMetadataPath } from "../../../../src/core/fleet/fleet-queue-store.ts";
 import { interfaceText } from "../../../../src/core/language/interface-text.ts";
-import { managerSessionHomeNow } from "../../../../src/core/orchestration-homes.ts";
+import { managerSessionHomeNow } from "../../../../src/core/orchestration/orchestration-homes.ts";
 import { processLockHolder } from "../../../../src/core/remote/host-lock.ts";
 import { botHostLockFile } from "../../../../src/core/storage/agent-paths.ts";
 import { branchHoldsTurnRef, latestBranchOrigin } from "../../../../src/core/turn-origin.ts";

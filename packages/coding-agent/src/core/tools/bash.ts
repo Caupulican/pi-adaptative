@@ -29,11 +29,13 @@ import {
 } from "../../utils/shell.ts";
 import type { ManagedToolResolver } from "../../utils/tools-manager.ts";
 import type { ToolDefinition, ToolRenderResultOptions } from "../extensions/types.ts";
-import type { SettingsManager } from "../settings-manager.ts";
+import type { SettingsManager } from "../settings/settings-manager.ts";
+import { classifyCommandFamily, isAdHocInterpreterProbe } from "../util/command-family.ts";
 import { releaseExclusiveHold, withExclusiveMutationBarrier } from "../util/file-mutation-queue.ts";
+import { classifyShellVerificationCommand } from "../util/shell-test-command.ts";
+import { TestVerificationOutput } from "../util/test-verification-output.ts";
 import { bashBackgroundArguments } from "./bash-background.ts";
 import { createBashRouteServer } from "./bash-route-serve.ts";
-import { classifyCommandFamily, isAdHocInterpreterProbe } from "./command-family.ts";
 import {
 	type FileFailureRecoveryAuthority,
 	selectFileFailureRecoveryAuthority,
@@ -82,8 +84,6 @@ import {
 } from "./shell-output-projection.ts";
 import { prewarmPowerShell, type ShellPrewarmScheduler, scheduleShellPrewarm } from "./shell-prewarm.ts";
 import { acquirePersistentShellSession, buildBashOneShotWire } from "./shell-session.ts";
-import { classifyShellVerificationCommand } from "./shell-test-command.ts";
-import { TestVerificationOutput } from "./test-verification-output.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import {
 	createWindowsShellEngineOperations,
@@ -103,11 +103,7 @@ const MIN_COMMAND_TIMEOUT_SECONDS = 0.1;
 let commandSilenceMsOverride: number | undefined;
 let commandTimeoutMsOverride: number | undefined;
 
-/**
- * The command's wall-clock bound. The default bounds a call the agent waits on; a background run blocks
- * nothing, so without an explicit timeout it gets the ceiling instead: long builds and suites finish,
- * and nothing runs unbounded.
- */
+/** The command's wall-clock bound. The default bounds a call the agent waits on; a background run blocks nothing, so without an explicit timeout it gets the ceiling instead: long builds and suites finish, and nothing runs unbounded. */
 export function resolveCommandTimeoutSeconds(timeout: number | undefined, background = false): number {
 	if (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout <= 0) {
 		if (background) return MAX_COMMAND_TIMEOUT_SECONDS;
@@ -243,12 +239,7 @@ function createLocalShellOperations(
 	return { exec: execOnce };
 }
 
-/**
- * Create bash operations using pi's built-in local shell execution backend.
- *
- * This is useful for extensions that intercept user_bash and still want pi's
- * standard local shell behavior while wrapping or rewriting commands.
- */
+/** Create bash operations using pi's built-in local shell execution backend. This is useful for extensions that intercept user_bash and still want pi's standard local shell behavior while wrapping or rewriting commands. */
 export function createLocalBashOperations(options?: { shellPath?: string; sessionKey?: string }): BashOperations {
 	return createLocalShellOperations("bash", options);
 }
@@ -259,12 +250,7 @@ export function createLocalPowerShellOperations(options?: { shellPath?: string; 
 }
 
 /** Create the platform shell backend without requiring callers or the model to choose a shell. */
-/**
- * The engine could not run this call. When the runtime is unavailable, a command the simple-command
- * PowerShell floor can express runs there; a command that needs the engine fails with the runtime
- * outage AND the floor's own named refusal, so the reader knows both what broke and what would work.
- * Any other engine error is the command's real outcome and is rethrown untouched.
- */
+/** The engine could not run this call. When the runtime is unavailable, a command the simple-command PowerShell floor can express runs there; a command that needs the engine fails with the runtime outage AND the floor's own named refusal, so the reader knows both what broke and what would work. Any other engine error is the command's real outcome and is rethrown untouched. */
 function floorRouteAfterEngineOutage(
 	command: string,
 	platform: NodeJS.Platform,
@@ -283,11 +269,7 @@ export function createLocalPlatformShellOperations(
 	options: {
 		shellPath?: string;
 		commandPrefix?: string;
-		/**
-		 * A caller-owned backend (an extension's `user_bash` operations, a remote executor). On
-		 * Windows it receives the simple-command floor contract and the local engine never runs:
-		 * the engine executes on this machine, which is exactly what a custom backend replaces.
-		 */
+		/** A caller-owned backend (an extension's `user_bash` operations, a remote executor). On Windows it receives the simple-command floor contract and the local engine never runs: the engine executes on this machine, which is exactly what a custom backend replaces. */
 		operations?: BashOperations;
 		/** Test/embedding hook: the PowerShell-tier backend used beside the engine (engine stays on). */
 		floorOperations?: BashOperations;
@@ -372,12 +354,7 @@ export interface ShellSessionContextDeps {
 	getSettingsManager(): Pick<SettingsManager, "getExposeSessionEnvironment">;
 }
 
-/**
- * Build the live shell session identity (P2k) from the running session: sessionId/file, the
- * CURRENT provider/model/thinkingLevel (read fresh, not snapshotted, so a mid-session /model or
- * /thinking change is reflected on the very next command), and whether the setting allows exposing
- * any of it at all.
- */
+/** Build the live shell session identity (P2k) from the running session: sessionId/file, the CURRENT provider/model/thinkingLevel (read fresh, not snapshotted, so a mid-session /model or /thinking change is reflected on the very next command), and whether the setting allows exposing any of it at all. */
 export function buildShellSessionContext(deps: ShellSessionContextDeps): ShellSessionContext {
 	const state = deps.getAgent().state;
 	return {
@@ -395,10 +372,7 @@ function shellQuoteArgument(value: string): string {
 	return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-/**
- * The last non-empty line a probe printed, trimmed of the line ending the shell added. Undefined
- * when the probe printed nothing at all: a missing answer must stay missing, never be guessed.
- */
+/** The last non-empty line a probe printed, trimmed of the line ending the shell added. Undefined when the probe printed nothing at all: a missing answer must stay missing, never be guessed. */
 function lastPrintedLine(output: string): string | undefined {
 	const lines = output.split(/\r?\n/).filter((line) => line.trim().length > 0);
 	return lines.length > 0 ? lines[lines.length - 1].trim() : undefined;
@@ -426,11 +400,7 @@ export interface BashToolOptions {
 	pathFlavor?: ExecutionPathFlavor;
 	/** Platform used to choose the default backend and contract router. Defaults to process.platform. */
 	platform?: NodeJS.Platform;
-	/**
-	 * Custom operations for command execution (a caller-owned backend). Default: local platform
-	 * shell. On Windows a custom backend receives the simple-command floor contract and the local
-	 * engine never runs, since the engine executes on this machine.
-	 */
+	/** Custom operations for command execution (a caller-owned backend). Default: local platform shell. On Windows a custom backend receives the simple-command floor contract and the local engine never runs, since the engine executes on this machine. */
 	operations?: BashOperations;
 	/** Shared backend identity for exact cross-tool recovery with custom operations. */
 	failureRecoveryAuthority?: FileFailureRecoveryAuthority;
@@ -440,24 +410,11 @@ export interface BashToolOptions {
 	shellPath?: string;
 	/** Hook to adjust command, cwd, or env before execution */
 	spawnHook?: BashSpawnHook;
-	/**
-	 * Live shell session identity (P2k), read fresh on every command. Build with
-	 * `buildShellSessionContext`. Omit to keep PI_SESSION_ID/FILE/PROVIDER/MODEL/REASONING_LEVEL
-	 * absent entirely (the delete-first step in getShellEnv still applies either way).
-	 */
+	/** Live shell session identity (P2k), read fresh on every command. Build with `buildShellSessionContext`. Omit to keep PI_SESSION_ID/FILE/PROVIDER/MODEL/REASONING_LEVEL absent entirely (the delete-first step in getShellEnv still applies either way). */
 	getShellSessionContext?: () => ShellSessionContext;
-	/**
-	 * Stable key for this agent's persistent shell session. The host passes its per-agent key so
-	 * the session survives runtime reloads and user `!` commands share it; separately created
-	 * tool instances (subagents) auto-generate their own key and stay isolated.
-	 */
+	/** Stable key for this agent's persistent shell session. The host passes its per-agent key so the session survives runtime reloads and user `!` commands share it; separately created tool instances (subagents) auto-generate their own key and stay isolated. */
 	sessionKey?: string;
-	/**
-	 * Session identity for the shared group lock and the emission-order announcements
-	 * (see file-mutation-queue.ts). This is deliberately NOT `sessionKey`: a task-directory
-	 * invocation rebinds `sessionKey` to its own shell lane, while the lock and the announcements it
-	 * is ordered against belong to the AGENT SESSION. Omitted keeps the process-wide default scope.
-	 */
+	/** Session identity for the shared group lock and the emission-order announcements (see file-mutation-queue.ts). This is deliberately NOT `sessionKey`: a task-directory invocation rebinds `sessionKey` to its own shell lane, while the lock and the announcements it is ordered against belong to the AGENT SESSION. Omitted keeps the process-wide default scope. */
 	mutationScope?: string;
 	/** Session owner within a shared worktree scope; remains stable when a task rebinds `sessionKey`. */
 	mutationAnnouncer?: string;
@@ -473,10 +430,7 @@ export interface BashToolOptions {
 	scheduleWarmup?: ShellPrewarmScheduler;
 	/** Test/embedding hook: override the managed directory used for complete command output. */
 	outputDirectory?: string;
-	/**
-	 * The saved output is reachable only through this shell (a worker's scratch directory, outside its read tool's
-	 * grant), so the broad-search notice names shell readers instead of read offsets.
-	 */
+	/** The saved output is reachable only through this shell (a worker's scratch directory, outside its read tool's grant), so the broad-search notice names shell readers instead of read offsets. */
 	outputReadableByShellOnly?: boolean;
 	/** Injectable managed-tool resolver for local shell preparation. */
 	managedToolResolver?: ManagedToolResolver;

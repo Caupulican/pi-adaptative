@@ -3,12 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AssistantMessage, AssistantMessageEventStream, createEmptyUsage } from "@caupulican/pi-ai";
 import { expect, it } from "vitest";
-import { AuthStorage } from "../src/core/auth-storage.ts";
-import { ModelRegistry } from "../src/core/model-registry.ts";
+import { ModelRegistry } from "../src/core/models/model-registry.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
 import type { CodeModeSettings, ModelCapabilityMode } from "../src/core/settings/settings-schema.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import { projectToolsForProvider } from "../src/kernel/provider-tool-projection.ts";
 
 const cases: { tier: ModelCapabilityMode; codeMode?: CodeModeSettings; noTools?: "all" }[] = [

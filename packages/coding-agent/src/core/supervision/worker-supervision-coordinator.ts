@@ -11,9 +11,9 @@
  * Conforms to GOVERNANCE_LIVE_PATHS.md and RCG-044, RCG-014.
  */
 
+import { MAX_ORCHESTRATION_ATTEMPTS } from "../../kernel/orchestration-contracts.ts";
 import { shellWord } from "../../kernel/tool-contracts/shell-command-parser.ts";
-import { MAX_ORCHESTRATION_ATTEMPTS } from "../orchestration/contracts.ts";
-import { classifyCommandFamily } from "../tools/command-family.ts";
+import { classifyCommandFamily } from "../util/command-family.ts";
 import { isRepeatedWorkerToolInvocation } from "./progress-observation-window.ts";
 import type { LiveWorkerAttempt, WorkerSupervisionAction, WorkerSupervisionSignal } from "./types.ts";
 import type { WorkerSemanticSupervisor } from "./worker-semantic-supervisor.ts";

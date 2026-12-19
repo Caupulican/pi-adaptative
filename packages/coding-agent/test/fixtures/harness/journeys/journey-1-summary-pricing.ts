@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { expect } from "vitest";
-import { ModelRegistry } from "../../../../src/core/model-registry.ts";
+import { ModelRegistry } from "../../../../src/core/models/model-registry.ts";
 import { HARNESS_API, HARNESS_PROVIDER, text } from "../scripted-provider.ts";
 import { type HarnessWorld, SCRIPTED_TRACKS, withDeadline } from "../session-fixture.ts";
 import { icmContinuousStore } from "./shared.ts";

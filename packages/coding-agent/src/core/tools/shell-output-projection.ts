@@ -7,8 +7,8 @@ import {
 	truncateTail,
 } from "../../kernel/utils/truncate.ts";
 import { stripAnsi } from "../../utils/ansi.ts";
+import { isProjectableTestCommand } from "../util/shell-test-command.ts";
 import type { OutputPreview, OutputSnapshot } from "./output-accumulator.ts";
-import { isProjectableTestCommand } from "./shell-test-command.ts";
 
 const MIN_PROJECTABLE_LINES = 24;
 const MIN_PROJECTABLE_BYTES = 4 * 1024;

@@ -4,6 +4,7 @@
  * completion failure the attempt ladder reads.
  */
 import { harnessLog } from "../../kernel/harness-log.ts";
+import type { IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
 import {
 	classifyFailure,
 	computeRetryDelayMs,
@@ -12,7 +13,6 @@ import {
 	sleepAbortable,
 } from "../../kernel/reliability/index.ts";
 import { VERIFICATION_HANDOFF_REQUIRED_ERROR } from "../../kernel/verification-obligations.ts";
-import type { IsolatedCompletionResult } from "../agent-session-contracts.ts";
 import { BoundedCompletionFailureError } from "../autonomy/bounded-completion.ts";
 import { CapabilityGatewayDeniedError } from "../orchestration/capability-gateway.ts";
 import type { TimerPort } from "../util/timer-port.ts";

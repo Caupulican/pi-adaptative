@@ -10,8 +10,25 @@ import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { deriveSpawnedUsageReportId, hasReportableUsage } from "../../kernel/spawned-usage.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { createEmptyUsage } from "../../kernel/usage.ts";
-import type { AgentSession } from "../agent-session.ts";
 import type { MeteredUsageShare, SharesPastEntry } from "../cost/session-usage.ts";
+
+/** Narrow read-only session port for charging bot turn usage without importing `AgentSession`. */
+export interface BotTurnAccountingSession {
+	readonly sessionId: string;
+	readonly model: { readonly provider: string; readonly id: string } | undefined;
+	readonly messages: readonly AgentMessage[];
+	getDurableCumulativeUsage(
+		metered?: { readonly share: MeteredUsageShare; readonly afterEntryId: string | undefined },
+		recordedBy?: number,
+	): {
+		readonly usage: Usage;
+		readonly settled: boolean;
+		readonly history?: "pending" | "unavailable";
+		readonly past?: SharesPastEntry;
+		readonly recordedBy?: Usage;
+	};
+}
+
 import type { SpawnedUsageReceiptDisposition } from "../cost/spawned-usage-receipt.ts";
 import { usageReach, usageSince } from "../cost/usage-delta.ts";
 import { BOT_SESSION_USAGE_LABEL } from "../cost/usage-records.ts";
@@ -51,7 +68,7 @@ function readingKey(usage: Usage): string[] {
  */
 export function botTurnCharge(
 	agentId: string,
-	session: Pick<AgentSession, "model" | "sessionId">,
+	session: Pick<BotTurnAccountingSession, "model" | "sessionId">,
 	instance: string,
 	from: Usage,
 	through: Usage,
@@ -187,7 +204,7 @@ export interface BotTurnAccountingPorts {
  */
 export class BotTurnAccounting {
 	private readonly agentId: string;
-	private readonly session: Pick<AgentSession, "model" | "getDurableCumulativeUsage" | "sessionId" | "messages">;
+	private readonly session: BotTurnAccountingSession;
 	private readonly transcript: Pick<SessionManager, "getHeader" | "getEntries">;
 	private readonly mark: BotChargeMark;
 	private readonly ledger: BotSpendLedger;

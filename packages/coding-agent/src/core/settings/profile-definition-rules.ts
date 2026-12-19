@@ -4,7 +4,7 @@
  * the settings object it is given; the manager chooses the scope and persists the result.
  */
 
-import { validateSkillName } from "../skills.ts";
+import { validateSkillName } from "../context/skills.ts";
 import { isRelativeProfilePath, normalizeResourceProfileNames } from "./settings-rules.ts";
 import type { ProfileDefinitionInput, ResourceProfileSettings, Settings } from "./settings-schema.ts";
 import { RESOURCE_PROFILE_KINDS } from "./settings-schema.ts";

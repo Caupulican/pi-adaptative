@@ -3,9 +3,10 @@
  * session's, fenced to the session manager, id and file it was opened for, and every accepted event lands in the shared
  * task ledger. The coordinator (`BackgroundLaneController`) keeps the open bindings and the last root delivery.
  */
-import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
+
 import type { WorkerDelegationController } from "../delegation/worker-delegation-controller.ts";
 import { captureWorkerReceiptOrigin } from "../delegation/worker-receipt-origin.ts";
+import type { BackgroundLaneControllerDeps } from "../orchestration/background-lane-deps.ts";
 import type { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
 import { type ParentWakeDelivery, parentTurnWakes, parentWakeDelivery } from "../proactivity/proactivity-controller.ts";
 import { captureSessionBinding, isSessionBindingCurrent } from "../storage/session-snapshot.ts";

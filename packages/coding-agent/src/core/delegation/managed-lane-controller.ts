@@ -8,7 +8,6 @@ import type {
 import { type LeaderAction, parseLeaderAction } from "../../kernel/leader-action.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
-import type { AgentSessionEvent } from "../agent-session-contracts.ts";
 import { hostFindingBlockerLine } from "../autonomy/host-findings.ts";
 import { getPrivateLaneDeniedPaths } from "../autonomy/lane-private-paths.ts";
 import {
@@ -39,6 +38,7 @@ import {
 	linkedTurnRole,
 	remoteLeaderRole,
 } from "../orchestration/linked-placement.ts";
+import type { AgentSessionEvent } from "../orchestration/session-contracts.ts";
 import {
 	type AttemptRuntimeState,
 	attemptAwaitingLease,
@@ -106,11 +106,7 @@ export function mapManagedLaneTerminalStatus(status: LaneTerminalStatus): Worker
 	}
 }
 
-/**
- * The reason code a managed terminal report ends its attempt with. A timeout is carried by an exact timeout code, which the
- * lane projection reads: a reported timeout code is kept, any other reported code (or none) makes it the bare `timeout`, and
- * a parent-review hold never replaces it (the review is still named in the claim summary).
- */
+/** The reason code a managed terminal report ends its attempt with. A timeout is carried by an exact timeout code, which the lane projection reads: a reported timeout code is kept, any other reported code (or none) makes it the bare `timeout`, and a parent-review hold never replaces it (the review is still named in the claim summary). */
 function managedTerminalReasonCode(args: {
 	status: LaneTerminalStatus;
 	reportedCode: string | undefined;
@@ -137,15 +133,9 @@ export interface ManagedLaneControllerDeps {
 	getRunTurnOrigin?(): TurnOriginRecord | undefined;
 	getCapabilityEnvelope(): CapabilityEnvelope | undefined;
 	saveWorkerClaimSnapshot(claim: WorkerClaim, request?: WorkerRequest): void;
-	/**
-	 * Findings a worker could not settle, for the owner. Under a handoff they are written to the
-	 * owner's follow-up document and its path is returned; with the owner in the loop, undefined.
-	 */
+	/** Findings a worker could not settle, for the owner. Under a handoff they are written to the owner's follow-up document and its path is returned; with the owner in the loop, undefined. */
 	recordUnsettledForOwner?(items: readonly string[]): string | undefined;
-	/**
-	 * The session's event stream. A usage receipt written raises `usage_updated`, as a spawned usage report does
-	 * (`SessionAnalytics.addSpawnedUsage`): the views redraw and a bot's host charges what its session spent at once.
-	 */
+	/** The session's event stream. A usage receipt written raises `usage_updated`, as a spawned usage report does (`SessionAnalytics.addSpawnedUsage`): the views redraw and a bot's host charges what its session spent at once. */
 	emit?(event: AgentSessionEvent): void;
 	/** Optional only for minimal host embeddings; normal AgentSession integration always supplies this. */
 	addSpawnedUsage?(
@@ -163,11 +153,7 @@ export class ManagedLaneController {
 	private readonly warn: (message: string) => void;
 	private readonly worktreeLanes: WorktreeLaneLifecycle | undefined;
 	private readonly deregisterByLane = new Map<string, () => void>();
-	/**
-	 * Parent-side fingerprints of the harness write-protected set, taken when a managed worker is dispatched and
-	 * compared at its terminal report. The worker is a separate process whose own tool calls this host cannot
-	 * see, and a detector inside it would be under the control of what it watches, so the comparison runs here.
-	 */
+	/** Parent-side fingerprints of the harness write-protected set, taken when a managed worker is dispatched and compared at its terminal report. The worker is a separate process whose own tool calls this host cannot see, and a detector inside it would be under the control of what it watches, so the comparison runs here. */
 	private readonly protectedPathWatches = new Map<string, ProtectedPathWatch>();
 	private readonly worktreeLaneSteps = new Map<string, Promise<void>>();
 	private hydrated = false;
@@ -190,11 +176,7 @@ export class ManagedLaneController {
 		this.worktreeLanes = worktreeLanes;
 	}
 
-	/**
-	 * Adopt every legacy session-branch lane into the durable lifecycle, each independently. One lane
-	 * whose adoption fails must not cost the others theirs or skip reload-blocker registration; it stays
-	 * pending, and the next hydration retries only it. Hydration is complete once no lane is pending.
-	 */
+	/** Adopt every legacy session-branch lane into the durable lifecycle, each independently. One lane whose adoption fails must not cost the others theirs or skip reload-blocker registration; it stays pending, and the next hydration retries only it. Hydration is complete once no lane is pending. */
 	ensureHydrated(): void {
 		if (this.hydrated) return;
 		// Reentrant hydration (a projection read from inside adoption) sees the pass already in progress.
@@ -579,15 +561,7 @@ export class ManagedLaneController {
 		return record;
 	}
 
-	/**
-	 * Charges a placed job's usage that reached its lane after the lane took its end to the attempt the job ran as, under the
-	 * report id that attempt's own terminal charges (`managed-worker:<attemptId>`), so an outcome already charged with the end
-	 * records nothing more. The attempt is the one the record names. A record an older build or a replayed dispatch wrote names
-	 * none: its attempt is then the lane's attempt dispatched with the record's placement, else the lane's selected attempt, the
-	 * one whose terminal took the job's end. "running" while that attempt has not ended, since its own terminal charges it then;
-	 * "unattributed" when the lane holds no attempt the record could name, since a report id no terminal used could charge an
-	 * outcome the end already charged a second time.
-	 */
+	/** Charges a placed job's usage that reached its lane after the lane took its end to the attempt the job ran as, under the report id that attempt's own terminal charges (`managed-worker:<attemptId>`), so an outcome already charged with the end records nothing more. The attempt is the one the record names. A record an older build or a replayed dispatch wrote names none: its attempt is then the lane's attempt dispatched with the record's placement, else the lane's selected attempt, the one whose terminal took the job's end. "running" while that attempt has not ended, since its own terminal charges it then; "unattributed" when the lane holds no attempt the record could name, since a report id no terminal used could charge an outcome the end already charged a second time. */
 	chargeLateReceipt(charge: PlacedLateReceipt): PlacedLateCharge {
 		if (charge.requireDurableMatch && !charge.attemptId) return "unattributed";
 		const attempts = this.lifecycle.getTaskRuntimeSnapshot().attempts;
@@ -663,11 +637,7 @@ export class ManagedLaneController {
 		return received;
 	}
 
-	/**
-	 * Ends a queued managed attempt that never leased: nothing runs for it, so cancelling it settles the record and publishes
-	 * the terminal the way a leased end does. Undefined when the cancel found the attempt no longer unleased; that attempt is
-	 * then leased or ended, and takes nothing more here.
-	 */
+	/** Ends a queued managed attempt that never leased: nothing runs for it, so cancelling it settles the record and publishes the terminal the way a leased end does. Undefined when the cancel found the attempt no longer unleased; that attempt is then leased or ended, and takes nothing more here. */
 	private endUnleased(
 		event: Extract<ManagedLaneEvent, { phase: "terminal" }>,
 		attempt: AttemptRuntimeState,
@@ -702,11 +672,7 @@ export class ManagedLaneController {
 		}
 	}
 
-	/**
-	 * Lane bookkeeping is best-effort and must never fail the ledger transition that triggered it. Steps
-	 * of one managed lane run in the order their reports arrived: a closure that follows a dispatch
-	 * closely must find the lane already bound to this worker, never race the binding.
-	 */
+	/** Lane bookkeeping is best-effort and must never fail the ledger transition that triggered it. Steps of one managed lane run in the order their reports arrived: a closure that follows a dispatch closely must find the lane already bound to this worker, never race the binding. */
 	private runWorktreeLaneStep(laneId: string, step: () => Promise<void> | undefined): void {
 		const previous = this.worktreeLaneSteps.get(laneId) ?? Promise.resolve();
 		const next: Promise<void> = previous

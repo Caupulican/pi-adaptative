@@ -1,14 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { isProvablyObservationalToolCall } from "../../kernel/boundary-ports.ts";
 import { isNoulProbability } from "../../kernel/decision/noul.ts";
 import { choiceProbability } from "../../kernel/decision/thresholds.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
 import {
 	canonicalPathScopeIdentity,
 	matchesReviewScope,
 	resolveReviewPath,
 	safeRealpathSync,
 } from "../../kernel/path-scope.ts";
+import {
+	PEER_DISPOSITION_GUIDANCE,
+	PEER_REVIEW_EVIDENCE_SOURCE,
+	peerReviewId,
+} from "../../kernel/peer-review-contracts.ts";
 import { GOAL_LIFECYCLE_TOOL_NAMES } from "../../kernel/tool-contracts/goal-tool-names.ts";
 import {
 	isEffectfulReadOnlyProgram,
@@ -18,13 +25,6 @@ import {
 import { AgentToolPolicyDeniedError, type AgentToolResult, safeErrorMessage } from "../../kernel/types.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { classifyOutwardEdgeOperations, type EdgeClass } from "../autonomy/edge-policy.ts";
-import {
-	PEER_DISPOSITION_GUIDANCE,
-	PEER_REVIEW_EVIDENCE_SOURCE,
-	peerReviewId,
-} from "../expert-routing/peer-review-contract.ts";
-import { isProvablyObservationalToolCall } from "../model-router/tool-escalation.ts";
-import { toolCallPushesGitAtCwd } from "../objective-execution/local-commit-delivery.ts";
 import type { QuestionPack } from "./catalog.ts";
 import {
 	assertVerificationResolved,
@@ -833,7 +833,7 @@ export class VerificationCoordinator {
 		});
 		if (edges.some(({ class: edge }) => VERIFICATION_HARD_EDGES.has(edge)))
 			assertOperationResolved(relevantObligations[0]);
-		const pushesGit = toolCallPushesGitAtCwd(input.tool, input.args);
+		const pushesGit = getL2bRuntimePort().toolCallPushesGitAtCwd(input.tool, input.args);
 		// These calls gather evidence or enter the canonical completion/obligation gate themselves.
 		const boundedRead = isBoundedLocalShellRecovery(input.tool, input.args);
 		if (!pushesGit && isVerificationRecoveryOperation(input, boundedRead)) return;

@@ -7,18 +7,18 @@
  * jeito.
  */
 
-import type { RoutineStatusItem, StatusUnavailableCause } from "../../autonomy-status/autonomy-status.ts";
+import type { TurnAuthority, TurnOriginKind } from "../../../kernel/turn-origin.ts";
 import type { ChannelServedBy } from "../../channels/away-channels.ts";
 import type { ChannelRuntimeState } from "../../channels/channel-views.ts";
 import type { BotDaemonEnd } from "../../delegation/bot-team-routine-helpers.ts";
 import type { HostEventConnectionView } from "../../events/host-event-contract.ts";
 import type { KnowledgeCollectionInactiveReason } from "../../memory/knowledge-collector.ts";
 import type { InitiativeDecision } from "../../models/initiative.ts";
+import type { RoutineStatusItem, StatusUnavailableCause } from "../../operator-projection/autonomy-status.ts";
 import type { ActAheadPhase } from "../../proactivity/act-ahead-record.ts";
 import type { RoutineDefinitionView } from "../../routines/routine-contract.ts";
 import type { RoutineIntakeInactiveReason, RoutineIntakeStatus } from "../../routines/routine-intake.ts";
 import type { SYSTEM_ONE_NO_ENGINE_CAUSE } from "../../system-one/semantic-plane-health.ts";
-import type { TurnAuthority, TurnOriginKind } from "../../turn-origin.ts";
 import type {
 	AutonomyAuthorityLine,
 	AutonomyAwayChannel,

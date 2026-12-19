@@ -1,12 +1,24 @@
-/**
- * The plan graph: a root's whole decomposition of one goal as nodes and edges, recorded in the orchestration event
- * store and executed by the plan executor. This module is the dependency-free leaf every other plan module reads:
- * the record shapes, the bounds, the code facts F1-F7 checked before a plan is recorded, the topological order and the
- * plan's identity. Nothing here performs I/O or asks System One; judgments live in `system-one/plan-graph-review.ts`
- * and decisions in the executor.
- */
+/** The plan graph: a root's whole decomposition of one goal as nodes and edges, recorded in the orchestration event store and executed by the plan executor. This module is the dependency-free leaf every other plan module reads: the record shapes, the bounds, the code facts F1-F7 checked before a plan is recorded, the topological order and the plan's identity. Nothing here performs I/O or asks System One; judgments live in `system-one/plan-graph-review.ts` and decisions in the executor. */
 
 import { renderTaskBrief, type TaskBrief } from "../../kernel/comms-records.ts";
+import {
+	PLAN_NODE_KINDS,
+	PLAN_OFFERED_JOIN_KINDS,
+	type PlanJoinKind,
+	type PlanJudgmentRef,
+	type PlanNodeKind,
+	planPathExists,
+} from "../../kernel/plan-contracts.ts";
+
+export {
+	PLAN_NODE_KINDS,
+	PLAN_OFFERED_JOIN_KINDS,
+	type PlanJoinKind,
+	type PlanJudgmentRef,
+	type PlanNodeKind,
+	planPathExists,
+};
+
 import { domainSha256 } from "../../kernel/utils/sha256.ts";
 import type { StoredOutcome } from "../../kernel/worker-outcome-contract.ts";
 import { measureVerifyDispatchFloorBytes } from "../delegation/verifier-brief.ts";
@@ -36,34 +48,14 @@ export interface PlanNodeDemand {
 	readonly routeHint?: string;
 }
 
-/**
- * The record version this build writes. Version 2 adds optional fields (step doubts, authority and text digest, join
- * criteria, the fan-out marker); version 3 adds the input each version was stated for (`origins`). Version 4 admits longer inline step
- * intents. Earlier builds keep newer versions as unsupported.
- */
+/** The record version this build writes. Version 2 adds optional fields (step doubts, authority and text digest, join criteria, the fan-out marker); version 3 adds the input each version was stated for (`origins`). Version 4 admits longer inline step intents. Earlier builds keep newer versions as unsupported. */
 export const PLAN_RECORD_VERSION = 4 as const;
 
 /** Record versions this build decodes field by field. */
 export const PLAN_DECODABLE_VERSIONS = [1, 2, 3, 4] as const;
 
-export const PLAN_NODE_KINDS = ["work", "collect", "reduce", "merge", "vote", "race", "verify"] as const;
-export type PlanNodeKind = (typeof PLAN_NODE_KINDS)[number];
-
-/** Kinds that combine the results of the nodes in their `join.members`; every kind except `work`. */
-export type PlanJoinKind = Exclude<PlanNodeKind, "work">;
-
 /** Kinds the harness settles without a worker; reduce and verify run a worker task, merge lands worktrees in code. */
 export const CODE_SETTLED_JOIN_KINDS: readonly PlanJoinKind[] = ["collect", "race", "vote", "merge"];
-
-/** Join kinds a plan may use: every kind the executor settles (`merge` lands its members' worktrees in `plan-merge.ts`). */
-export const PLAN_OFFERED_JOIN_KINDS: readonly PlanJoinKind[] = [
-	"collect",
-	"reduce",
-	"vote",
-	"race",
-	"verify",
-	"merge",
-];
 
 export function isCodeSettledJoin(kind: PlanNodeKind): boolean {
 	return (CODE_SETTLED_JOIN_KINDS as readonly PlanNodeKind[]).includes(kind);
@@ -116,11 +108,7 @@ export const PLAN_LIMITS = {
 	fanoutIntentChars: 600,
 } as const;
 
-/**
- * The land step a merge gives one member: its id is the merge's id, the member's id and the fixed `-land-` infix, bounded by
- * the id limit. A step by this id, after the merge and reading only the member, is that land step (`landStepOf`). A merge
- * reserves these ids: a user step may not take one (`plan-merge.ts`, `reservedLandIdProblems`).
- */
+/** The land step a merge gives one member: its id is the merge's id, the member's id and the fixed `-land-` infix, bounded by the id limit. A step by this id, after the merge and reading only the member, is that land step (`landStepOf`). A merge reserves these ids: a user step may not take one (`plan-merge.ts`, `reservedLandIdProblems`). */
 export function mergeLandNodeId(mergeId: string, member: string): string {
 	return `${mergeId}-land-${member}`.slice(0, PLAN_LIMITS.idChars);
 }
@@ -141,19 +129,13 @@ export interface PlanJoinSpec {
 	readonly members: readonly string[];
 	/** reduce: the question the combined answer answers; vote: what the winner must meet. */
 	readonly criterion?: string;
-	/**
-	 * collect: how many members must succeed before the join settles (the plan tool's `need`); default all. No other
-	 * kind reads it.
-	 */
+	/** collect: how many members must succeed before the join settles (the plan tool's `need`); default all. No other kind reads it. */
 	readonly quorum?: number;
 	/** vote: the rubric every candidate is judged on, one criterion each (`PLAN_LIMITS.criteria` at most). */
 	readonly criteria?: readonly string[];
 }
 
-/**
- * A fan-out member's per-worker authority, typed as the `delegate` start schema types each field (`tools/delegate.ts`
- * and `tools/delegate-events.ts`), so a member starts with exactly the grant its arm was given.
- */
+/** A fan-out member's per-worker authority, typed as the `delegate` start schema types each field (`tools/delegate.ts` and `tools/delegate-events.ts`), so a member starts with exactly the grant its arm was given. */
 export interface PlanNodeAuthority {
 	readonly model?: { readonly provider: string; readonly modelId: string };
 	readonly thinkingLevel?: OrchestrationThinkingLevel;
@@ -188,21 +170,14 @@ export interface PlanNodeSpec {
 	readonly inputs: readonly string[];
 	/** Pure ordering edges, no data. The node's edges are `inputs` and `after` together. */
 	readonly after: readonly string[];
-	/**
-	 * Files or folders the node may change, forward slashes; empty is read-only. Relative to the session directory, or an
-	 * absolute directory outside it (`normalizePlanWriteScope`).
-	 */
+	/** Files or folders the node may change, forward slashes; empty is read-only. Relative to the session directory, or an absolute directory outside it (`normalizePlanWriteScope`). */
 	readonly writeScope: readonly string[];
 	readonly requirementIds: readonly string[];
 	/** From the step's `by`: prefer this bot, leader or machine. */
 	readonly pin?: PlacementPin;
 	readonly effort: "normal" | "deep";
 	readonly join?: PlanJoinSpec;
-	/**
-	 * The plan version that last stated this node's spec. A revise that restates a node with a changed spec, or a held
-	 * node, sets it to the new version; the store then starts the node afresh. An unchanged node keeps its version and
-	 * its running work.
-	 */
+	/** The plan version that last stated this node's spec. A revise that restates a node with a changed spec, or a held node, sets it to the new version; the store then starts the node afresh. An unchanged node keeps its version and its running work. */
 	readonly since: number;
 	/** Display only: the planner's doubts about this step. Never part of the spec, so a doubt never restarts a step. */
 	readonly doubts?: readonly string[];
@@ -210,12 +185,6 @@ export interface PlanNodeSpec {
 	readonly authority?: PlanNodeAuthority;
 	/** Fan-out members only: sha256 hex of the member's full task text, kept beside the record by this digest. */
 	readonly textDigest?: string;
-}
-
-export interface PlanJudgmentRef {
-	readonly program: string;
-	readonly questionId: string;
-	readonly ledgerRef: string;
 }
 
 export interface PlanSubgraphOf {
@@ -248,26 +217,17 @@ export interface PlanRecord {
 	readonly revisedAt: string;
 	/** Set only on a fan-out group (`delegate` slices or race); its retention class is separate from the plans'. */
 	readonly fanout?: PlanFanout;
-	/**
-	 * The input each version a step still names was stated for (`planVersionOrigins`): a step's attempts serve it (its
-	 * spend window, where its receipt is delivered), however much later the step is released.
-	 */
+	/** The input each version a step still names was stated for (`planVersionOrigins`): a step's attempts serve it (its spend window, where its receipt is delivered), however much later the step is released. */
 	readonly origins?: readonly PlanVersionOrigin[];
 }
 
-/**
- * The input one plan version was stated for: the receipt origin of the plan call that stated it, or, for a host revision,
- * that of the step the revision serves.
- */
+/** The input one plan version was stated for: the receipt origin of the plan call that stated it, or, for a host revision, that of the step the revision serves. */
 export interface PlanVersionOrigin {
 	readonly version: number;
 	readonly origin: WorkerReceiptOrigin;
 }
 
-/**
- * The origins a record of `version` keeps: `origin` for `version` itself, and of `prior` only the versions a node of
- * `nodes` still names (`since`), so the list never outgrows the steps.
- */
+/** The origins a record of `version` keeps: `origin` for `version` itself, and of `prior` only the versions a node of `nodes` still names (`since`), so the list never outgrows the steps. */
 export function planVersionOrigins(
 	prior: readonly PlanVersionOrigin[] | undefined,
 	nodes: readonly Pick<PlanNodeSpec, "since">[],
@@ -279,10 +239,7 @@ export function planVersionOrigins(
 	return origin && named.has(version) ? [...kept, { version, origin }] : kept;
 }
 
-/**
- * The input a step serves: the origin of the version that last stated it. Undefined for a version an earlier build
- * recorded (before version 3), whose step takes the transcript leaf it is released at.
- */
+/** The input a step serves: the origin of the version that last stated it. Undefined for a version an earlier build recorded (before version 3), whose step takes the transcript leaf it is released at. */
 export function planNodeOrigin(
 	record: Pick<PlanRecord, "origins">,
 	node: Pick<PlanNodeSpec, "since">,
@@ -290,11 +247,7 @@ export function planNodeOrigin(
 	return record.origins?.find((entry) => entry.version === node.since)?.origin;
 }
 
-/**
- * A record this build keeps by identity only, never refuses and never executes: one a newer build wrote (its version is
- * not one this build decodes), or the identity an older build wrote in place of a record it could not decode when it
- * compacted the session ({@link isPlanLostToOlderBuild}).
- */
+/** A record this build keeps by identity only, never refuses and never executes: one a newer build wrote (its version is not one this build decodes), or the identity an older build wrote in place of a record it could not decode when it compacted the session ({@link isPlanLostToOlderBuild}). */
 export interface PlanFromNewerBuild {
 	readonly v: number;
 	readonly planId: string;
@@ -308,19 +261,12 @@ export function isPlanFromNewerBuild(record: StoredPlanRecord | undefined): reco
 	return record !== undefined && "unsupported" in record;
 }
 
-/**
- * An identity-only record of a version this build decodes: an older build, which read the plan as one from a newer build,
- * compacted the session and wrote its identity in place of the record, so what the plan said is gone and no build will
- * run it. It is history, never an open plan.
- */
+/** An identity-only record of a version this build decodes: an older build, which read the plan as one from a newer build, compacted the session and wrote its identity in place of the record, so what the plan said is gone and no build will run it. It is history, never an open plan. */
 export function isPlanLostToOlderBuild(record: StoredPlanRecord | undefined): record is PlanFromNewerBuild {
 	return isPlanFromNewerBuild(record) && (PLAN_DECODABLE_VERSIONS as readonly number[]).includes(record.v);
 }
 
-/**
- * A plan a newer build wrote and this build keeps by its identity: not lost, since its record and its events are carried
- * verbatim beside each snapshot this build writes (`plan-carry.ts`).
- */
+/** A plan a newer build wrote and this build keeps by its identity: not lost, since its record and its events are carried verbatim beside each snapshot this build writes (`plan-carry.ts`). */
 export function isPlanCarried(record: StoredPlanRecord | undefined): record is PlanFromNewerBuild {
 	return isPlanFromNewerBuild(record) && !isPlanLostToOlderBuild(record);
 }
@@ -433,11 +379,7 @@ export type PlanOrder =
 	| { readonly acyclic: true; readonly order: readonly string[]; readonly levels: ReadonlyMap<string, number> }
 	| { readonly acyclic: false; readonly cycle: readonly string[] };
 
-/**
- * Kahn's sort over `inputs` and `after`, stable in the given order. `levels` is each node's longest-path layer from a
- * source (0-based), which bounds both depth and the width of one ready layer. Edges to unknown ids are ignored here;
- * F1 refuses them.
- */
+/** Kahn's sort over `inputs` and `after`, stable in the given order. `levels` is each node's longest-path layer from a source (0-based), which bounds both depth and the width of one ready layer. Edges to unknown ids are ignored here; F1 refuses them. */
 export function planTopologicalOrder(nodes: readonly Pick<PlanNodeSpec, "id" | "inputs" | "after">[]): PlanOrder {
 	const known = new Set(nodes.map((node) => node.id));
 	const indegree = new Map<string, number>();
@@ -489,26 +431,6 @@ export function planCriticalPath(record: PlanRecord): ReadonlySet<string> {
 	return path;
 }
 
-/** True when a path leads from `from` to `to` over the nodes' edges. */
-export function planPathExists(
-	nodes: readonly Pick<PlanNodeSpec, "id" | "inputs" | "after">[],
-	from: string,
-	to: string,
-): boolean {
-	const byId = new Map(nodes.map((node) => [node.id, node]));
-	const seen = new Set<string>();
-	const stack = [to];
-	while (stack.length > 0) {
-		const id = stack.pop() as string;
-		if (id === from) return true;
-		if (seen.has(id)) continue;
-		seen.add(id);
-		const node = byId.get(id);
-		if (node) stack.push(...planNodeEdges(node));
-	}
-	return false;
-}
-
 /** Windows names an absolute directory by its drive, with either separator, and compares names without case. */
 const WINDOWS_PATHS = process.platform === "win32";
 
@@ -528,13 +450,7 @@ export function planScopeOutsideSession(scope: string): boolean {
 	return WINDOWS_PATHS ? /^[A-Za-z]:\//.test(scope) : scope.startsWith("/");
 }
 
-/**
- * Normalizes one write scope (forward slashes, no leading `./`, no trailing `/`). A relative path stays inside the
- * session directory. An absolute path inside it takes its relative form, so both spellings of one file are one scope
- * (F9); any other absolute path is a directory the step was given outside it, which F11 still refuses when the
- * session's workers may not write there. The session directory itself, `..`, `~`, and backslashes or drive
- * prefixes outside a Windows absolute path are refused.
- */
+/** Normalizes one write scope (forward slashes, no leading `./`, no trailing `/`). A relative path stays inside the session directory. An absolute path inside it takes its relative form, so both spellings of one file are one scope (F9); any other absolute path is a directory the step was given outside it, which F11 still refuses when the session's workers may not write there. The session directory itself, `..`, `~`, and backslashes or drive prefixes outside a Windows absolute path are refused. */
 export function normalizePlanWriteScope(scope: string, maxChars: number, sessionCwd: string): string | undefined {
 	const trimmed = scope.trim();
 	if (trimmed.length === 0 || trimmed.length > maxChars || trimmed.includes("\0") || trimmed.startsWith("~")) {
@@ -558,10 +474,7 @@ export function normalizePlanWriteScope(scope: string, maxChars: number, session
 	return WINDOWS_PATHS ? segments.join("/") : `/${segments.join("/")}`;
 }
 
-/**
- * The first path two write scopes share, or undefined when they share none: equal paths, or one folder holding the
- * other. The path returned is the more specific of the two, the file or folder both steps may change.
- */
+/** The first path two write scopes share, or undefined when they share none: equal paths, or one folder holding the other. The path returned is the more specific of the two, the file or folder both steps may change. */
 export function writeScopesOverlap(a: readonly string[], b: readonly string[]): string | undefined {
 	for (const left of a) {
 		for (const right of b) {
@@ -801,10 +714,7 @@ function checkVerifyDispatchBudget(
 	}
 }
 
-/**
- * Checks code facts F1-F7 over one plan version's nodes. Every failed refusing fact is listed at once; nothing is
- * recorded on a refusal. F7 refuses an unknown requirement id and moves open requirements no node cites to the root.
- */
+/** Checks code facts F1-F7 over one plan version's nodes. Every failed refusing fact is listed at once; nothing is recorded on a refusal. F7 refuses an unknown requirement id and moves open requirements no node cites to the root. */
 export function checkPlanFacts(
 	title: string,
 	nodes: readonly PlanNodeSpec[],
@@ -912,11 +822,7 @@ export function effectivePlanStatus(plan: PlanRuntimeState): PlanStatus | "unsup
 	return plan.closed?.status ?? plan.record.status;
 }
 
-/**
- * F10: edges the goal's own requirement dependencies imply. When node B cites a requirement that depends on a
- * requirement node A cites, B runs after A; the edge is added by code and stated in the tool result. A resulting cycle
- * is refused by F2.
- */
+/** F10: edges the goal's own requirement dependencies imply. When node B cites a requirement that depends on a requirement node A cites, B runs after A; the edge is added by code and stated in the tool result. A resulting cycle is refused by F2. */
 export function goalDependencyEdges(
 	nodes: readonly PlanNodeSpec[],
 	requirements: readonly { readonly id: string; readonly dependencies?: readonly string[] }[],

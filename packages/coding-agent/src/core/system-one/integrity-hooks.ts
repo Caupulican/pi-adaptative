@@ -19,7 +19,7 @@ import type {
 	IntegrityGateResult,
 	IntegrityHookContext,
 	IntegrityHookName,
-} from "../hooks/index.ts";
+} from "../../kernel/hooks.ts";
 
 export interface HookExecutionOptions {
 	signal?: AbortSignal;

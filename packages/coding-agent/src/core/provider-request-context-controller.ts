@@ -31,6 +31,7 @@ import {
 } from "./comms/host-injection-records.ts";
 import { SELF_COMPACTION_GUIDANCE_CUSTOM_TYPE } from "./compaction/self-compaction.ts";
 import type { ContextAuditReport } from "./context/context-audit.ts";
+import type { ContextGcReport, ContextGcResult } from "./context/context-gc.ts";
 import type { ContextProjection } from "./context/context-projection.ts";
 import type { EnforcePromptPolicyResult, PromptEnforcementContext } from "./context/context-prompt-enforcement.ts";
 import type { PromptPolicyShadowReport } from "./context/context-prompt-policy.ts";
@@ -40,7 +41,6 @@ import type { MemoryRetrievalReport } from "./context/memory-retrieval.ts";
 import type { PathAliasSyncResult } from "./context/path-alias-session.ts";
 import { collectWireTexts, PATH_ALIAS_LEGEND_CUSTOM_TYPE } from "./context/path-alias-table.ts";
 import { frozenPrefixLength } from "./context/prefix-stability.ts";
-import type { ContextGcReport, ContextGcResult } from "./context-gc.ts";
 import {
 	ACTIVE_GOAL_CONTEXT_CUSTOM_TYPE,
 	type GoalTurnContext,
@@ -69,12 +69,7 @@ import {
 	replayableDiscoveredSkill,
 } from "./util/skill-header-record.ts";
 
-/**
- * The steps one request's context is planned with. The mechanics every conversation needs (context GC,
- * path aliases, the authority context) are required; the steps that belong to the session's head (its
- * extensions, memory recall, observers, curation, goal, skills, reflection and task context) are
- * optional, so a worker conversation plans with the same controller and simply lacks them.
- */
+/** The steps one request's context is planned with. The mechanics every conversation needs (context GC, path aliases, the authority context) are required; the steps that belong to the session's head (its extensions, memory recall, observers, curation, goal, skills, reflection and task context) are optional, so a worker conversation plans with the same controller and simply lacks them. */
 export interface ProviderRequestContextControllerDeps {
 	transformBase?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
 	transformExtensions?(messages: AgentMessage[]): Promise<{
@@ -132,10 +127,7 @@ export interface ProviderRequestContextControllerDeps {
 	) => Promise<{ readonly changed: boolean; readonly headers: readonly SkillPromptSection[] }>;
 	/** Called when turn-start automatic skill discovery changed the header set so cache custody can sanction it. */
 	onSkillHeadersUpdated?: (reason: string, modelScope?: string) => void;
-	/**
-	 * Edge authority grants the run in progress may use (`effectiveEdgeGrants`: the session's on the owner's own runs and
-	 * outside a run and on a full-authority phone run, fewer on a fenced or guarded phone run); projected after compaction or whenever active.
-	 */
+	/** Edge authority grants the run in progress may use (`effectiveEdgeGrants`: the session's on the owner's own runs and outside a run and on a full-authority phone run, fewer on a fenced or guarded phone run); projected after compaction or whenever active. */
 	getEdgeGrants?(): readonly EdgeGrantView[];
 	/** The request's aliased messages, with the legend the request's wire needs (see {@link PathAliasSyncResult}). */
 	applyPathAliases(messages: AgentMessage[]): PathAliasSyncResult;
@@ -143,10 +135,7 @@ export interface ProviderRequestContextControllerDeps {
 
 export { PATH_ALIAS_LEGEND_CUSTOM_TYPE };
 
-/**
- * Durable record kind prefix of one active skill: `active_skill_context:<name>`, one kind per skill name. The name is the
- * skill's identity and its kind never changes for a loaded skill, so a change re-sends only that skill's record.
- */
+/** Durable record kind prefix of one active skill: `active_skill_context:<name>`, one kind per skill name. The name is the skill's identity and its kind never changes for a loaded skill, so a change re-sends only that skill's record. */
 export const ACTIVE_SKILL_RECORD_KIND_PREFIX = "active_skill_context:";
 export { DISCOVERED_SKILL_RECORD_KIND_PREFIX } from "./util/skill-header-record.ts";
 /** The combined kind the skill context used before it split per skill. Nothing produces it now; a session holding it gets one cleared record. */
@@ -165,10 +154,7 @@ const ACTIVE_SKILL_LEGACY_CLEARED_TEXT =
 	"ACTIVE SKILL CONTEXT: superseded by one record per active skill; the skill records above are the current ones.";
 const ACTIVE_SKILL_EXCLUSIONS_CLEARED_TEXT = "EXCLUDED SKILLS: none. The exclusion record above is no longer current.";
 
-/**
- * Whether a kind on record still needs its cleared record: the kind is on record and its last record is not the cleared text
- * already. A kind never recorded has nothing to clear; a kind already cleared has nothing to append.
- */
+/** Whether a kind on record still needs its cleared record: the kind is on record and its last record is not the cleared text already. A kind never recorded has nothing to clear; a kind already cleared has nothing to append. */
 function clearedRecordNeeded(
 	recorded: ReturnType<typeof recordedTransientKinds>,
 	kind: string,
@@ -257,25 +243,16 @@ function skillTransientMessages(
 /** Durable record kind carrying the session authority and active edge grants projection. */
 export const AUTHORITY_CONTEXT_CUSTOM_TYPE = "authority_context";
 
-/**
- * A conversation summary, by role. This is the one fact the authority decision reads that is not a record kind, so the record
- * index does not answer it.
- */
+/** A conversation summary, by role. This is the one fact the authority decision reads that is not a record kind, so the record index does not answer it. */
 function isConversationSummaryMessage(message: AgentMessage): boolean {
 	return message.role === "compactionSummary" || message.role === "branchSummary";
 }
 
-/**
- * The summary scans of the history and of the extension view, one per array lineage: the two can share a first message while
- * differing after it, so they never reset each other.
- */
+/** The summary scans of the history and of the extension view, one per array lineage: the two can share a first message while differing after it, so they never reset each other. */
 const historySummaryScans = new PrefixFirstMatchByFirstItem<AgentMessage>(isConversationSummaryMessage);
 const viewSummaryScans = new PrefixFirstMatchByFirstItem<AgentMessage>(isConversationSummaryMessage);
 
-/**
- * Whether the history or the extension view holds a conversation summary. Read on every call: each scan validates the array
- * it resumes from by identity and content epoch, so an entry that appeared in place still flips the answer.
- */
+/** Whether the history or the extension view holds a conversation summary. Read on every call: each scan validates the array it resumes from by identity and content epoch, so an entry that appeared in place still flips the answer. */
 export function hasConversationSummaryMarker(
 	messages: readonly AgentMessage[],
 	extensionMessages?: readonly AgentMessage[],
@@ -294,12 +271,7 @@ interface RequestViewScan {
 	readonly directoryRecorded: boolean;
 }
 
-/**
- * One pass over a request's extension view, answering both view questions the planner asks: its summary marker and its
- * directory record. `plan` runs it at most once per plan, on the first question that reaches the view, and reuses the result.
- * The history is not part of this pass; a history that is a different array from the view is read for its summary marker
- * separately, and only when that question needs it.
- */
+/** One pass over a request's extension view, answering both view questions the planner asks: its summary marker and its directory record. `plan` runs it at most once per plan, on the first question that reaches the view, and reuses the result. The history is not part of this pass; a history that is a different array from the view is read for its summary marker separately, and only when that question needs it. */
 function scanRequestView(view: readonly AgentMessage[]): RequestViewScan {
 	let summaryMarker = false;
 	let directoryRecorded = false;
@@ -313,13 +285,7 @@ function scanRequestView(view: readonly AgentMessage[]): RequestViewScan {
 	return { summaryMarker, directoryRecorded };
 }
 
-/**
- * The authority record this request carries: the active grants, the cleared record (no grant), or none. `authorityRecorded` says
- * whether the request's records (the history and its carried head) ever carried an authority record: such a record is current until
- * it is cleared. Both history facts are read only when the grants leave the answer open, so a granted request reads neither.
- * The extension view is not consulted for the authority record: a view is the history minus what a projection drops, and no
- * extension may write this host-reserved kind, so the view holds no authority record the history lacks.
- */
+/** The authority record this request carries: the active grants, the cleared record (no grant), or none. `authorityRecorded` says whether the request's records (the history and its carried head) ever carried an authority record: such a record is current until it is cleared. Both history facts are read only when the grants leave the answer open, so a granted request reads neither. The extension view is not consulted for the authority record: a view is the history minus what a projection drops, and no extension may write this host-reserved kind, so the view holds no authority record the history lacks. */
 function resolveAuthorityContext(
 	getEdgeGrants: (() => readonly EdgeGrantView[]) | undefined,
 	authorityRecorded: () => boolean,
@@ -335,10 +301,7 @@ function resolveAuthorityContext(
 	return undefined;
 }
 
-/**
- * The record kinds a carried head holds for the whole turn: each loaded skill's record, the authority context and the task
- * directory. Every other record stays turn-scoped, since its content changes without an owner or agent action.
- */
+/** The record kinds a carried head holds for the whole turn: each loaded skill's record, the authority context and the task directory. Every other record stays turn-scoped, since its content changes without an owner or agent action. */
 export function isCarriedRecordKind(kind: string): boolean {
 	return (
 		kind.startsWith(ACTIVE_SKILL_RECORD_KIND_PREFIX) ||
@@ -384,10 +347,7 @@ export function composeProviderHistory(
 /** Coordinates replay-safe request context planning and accepted-plan lifecycle commit. */
 export class ProviderRequestContextController {
 	private readonly deps: ProviderRequestContextControllerDeps;
-	/**
-	 * The carried kinds in the order each was first carried, append-only for the session: a head lists its records in this order,
-	 * so a kind that leaves the head does not move the others, and a kind that joins it lands after those already carried.
-	 */
+	/** The carried kinds in the order each was first carried, append-only for the session: a head lists its records in this order, so a kind that leaves the head does not move the others, and a kind that joins it lands after those already carried. */
 	private readonly carryOrder: string[] = [];
 	private lastDiscoveredUserTurnKey: string | undefined;
 	private turnDiscovery: AbortController | undefined;
@@ -398,10 +358,7 @@ export class ProviderRequestContextController {
 		this.deps = deps;
 	}
 
-	/**
-	 * The records a carried head holds, as reconciliation would append each: the active carried-kind records of this request in
-	 * carry order, then the frame legend when one was made.
-	 */
+	/** The records a carried head holds, as reconciliation would append each: the active carried-kind records of this request in carry order, then the frame legend when one was made. */
 	private carriedHeadRecords(
 		transientMessages: readonly AgentMessage[],
 		frameLegend: AgentMessage | undefined,
@@ -420,10 +377,7 @@ export class ProviderRequestContextController {
 		return frameLegend === undefined ? records : [...records, frameLegend];
 	}
 
-	/**
-	 * `wire` is what the request carries to the model outside these messages and this plan's transients (see
-	 * `AgentContextWire`); it is read only to name every alias the model can see.
-	 */
+	/** `wire` is what the request carries to the model outside these messages and this plan's transients (see `AgentContextWire`); it is read only to name every alias the model can see. */
 	async plan(
 		messages: AgentMessage[],
 		sentPrefixCount: number,
@@ -849,12 +803,7 @@ function appendPlanningMessages(history: AgentMessage[], suffix: readonly AgentM
 	return result;
 }
 
-/**
- * Same messages, cheaply: identity first, structural equality only for the elements that differ.
- * Contributors that leave compactable history alone hand back the very same objects, so this is
- * usually an O(n) reference walk; `isDeepStrictEqual` over the whole history was O(bytes) per
- * request for the same answer.
- */
+/** Same messages, cheaply: identity first, structural equality only for the elements that differ. Contributors that leave compactable history alone hand back the very same objects, so this is usually an O(n) reference walk; `isDeepStrictEqual` over the whole history was O(bytes) per request for the same answer. */
 function sameMessagePrefix(left: readonly AgentMessage[], right: readonly AgentMessage[]): boolean {
 	if (left === right) return true;
 	if (left.length < right.length) return false;

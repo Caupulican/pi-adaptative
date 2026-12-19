@@ -6,14 +6,14 @@
  * snapshots. Terminal lane records are persisted separately via `session-lane-record.ts`.
  */
 
-import { deriveWorkerTaskLabel } from "../delegation/worker-task-label.ts";
+import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
 import {
 	AGENT_BINDING_STATUSES,
 	type AgentBindingStatus,
 	ORCHESTRATION_THINKING_LEVELS,
 	type OrchestrationThinkingLevel,
 	type WorkerModelRouteSource,
-} from "../orchestration/contracts.ts";
+} from "../../kernel/orchestration-contracts.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 
 export type LaneType = "research" | "worker" | "learning" | "managed-worker";
@@ -203,7 +203,7 @@ export class LaneTracker {
 			status: "running",
 			startedAt: this._now(),
 		};
-		const label = args.label === undefined ? undefined : deriveWorkerTaskLabel(args.label, "");
+		const label = args.label === undefined ? undefined : getL2bRuntimePort().deriveWorkerTaskLabel(args.label, "");
 		if (label) record.label = label;
 		if (args.goalId !== undefined) record.goalId = args.goalId;
 		if (args.worktreeLaneKey !== undefined) record.worktreeLaneKey = args.worktreeLaneKey;

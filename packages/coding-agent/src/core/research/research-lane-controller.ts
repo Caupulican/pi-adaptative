@@ -2,22 +2,22 @@ import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
 import type { Usage } from "@caupulican/pi-ai/types";
 import type { CapabilityEnvelope, EvidenceBundle } from "../../kernel/autonomy-contracts.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
-import type {
-	AgentSessionEvent,
-	IsolatedCompletionOptions,
-	IsolatedCompletionResult,
-	ResearchLaneRunOutcome,
-} from "../agent-session.ts";
 import { getPrivateLaneDeniedPaths } from "../autonomy/lane-private-paths.ts";
-import { createLaneToolSurface, type LaneToolSurface } from "../autonomy/lane-tool-surface.ts";
 import type { LaneTracker } from "../autonomy/lane-tracker.ts";
 import { appendLaneRecordSnapshot, getLaneRecordSnapshots } from "../autonomy/session-lane-record.ts";
 import { composeSubagentSystemPrompt } from "../autonomy/subagent-prompt.ts";
 import { AUTONOMY_TELEMETRY_EVENT_TYPES, type AutonomyTelemetryEvent } from "../autonomy/telemetry-events.ts";
 import { type WorkerCeilingSource, workerCeilingOf } from "../delegation/worker-parent-ceiling.ts";
+import { createLaneToolSurface, type LaneToolSurface } from "../execution/lane-tool-surface.ts";
 import { type GoalState, isGoalExecutionActive } from "../goals/goal-state.ts";
-import type { NormalizedProfile } from "../profile-registry.ts";
-import type { SessionCapabilities } from "../session-standing.ts";
+import type {
+	AgentSessionEvent,
+	IsolatedCompletionOptions,
+	IsolatedCompletionResult,
+	ResearchLaneRunOutcome,
+} from "../orchestration/session-contracts.ts";
+import type { SessionCapabilities } from "../orchestration/session-standing.ts";
+import type { NormalizedProfile } from "../settings/profile-registry.ts";
 import type {
 	AutonomySettings,
 	ResolvedEdgeSettings,

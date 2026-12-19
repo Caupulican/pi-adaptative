@@ -1,12 +1,12 @@
 import { ANTIGRAVITY_EFFORT_ORDER, type Model, modelsAreEqual } from "@caupulican/pi-ai";
 import type { Api } from "@caupulican/pi-ai/types";
 import { fuzzyFilter, getKeybindings, Spacer, Text, type TUI, visibleWidth } from "@caupulican/pi-tui";
-import type { AuthStatus } from "../../../core/auth-storage.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { antigravityGeminiEffortFamily } from "../../../core/models/antigravity-effort.ts";
 import { isLocalExecutionModel } from "../../../core/models/model-endpoint.ts";
 import { modelIdentityKey } from "../../../core/models/model-identity.ts";
 import type { ModelFavorite } from "../../../core/settings/settings-schema.ts";
+import type { AuthStatus } from "../../../core/storage/auth-storage.ts";
 import { harnessLog } from "../../../kernel/harness-log.ts";
 import { formatSelectorActionHints, keyHint, keyText } from "../../../presentation/keybinding-hints.ts";
 import { catalogSearchTerms, modelOrder } from "../../../presentation/model-catalog.ts";

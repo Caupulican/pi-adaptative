@@ -6,8 +6,8 @@
  * reaching only the gh commands the CI source runs. The daemon starts at once: only a CI source waits for the handover.
  */
 import { createBuiltInChannelProvider } from "../core/channels/built-in-providers.ts";
-import { MAX_DAEMON_CREDENTIAL_BYTES, parseDaemonGhCredentials } from "../core/daemon-environment.ts";
 import { runBotDaemonCommand } from "../core/delegation/bot-daemon.ts";
+import { MAX_DAEMON_CREDENTIAL_BYTES, parseDaemonGhCredentials } from "../core/orchestration/daemon-environment.ts";
 import { type AwayCiCredentials, createCiAwayEventSources } from "./ci/ci-away-event-sources.ts";
 
 /** The starting session writes the payload and ends the pipe at once, so EOF always arrives; a terminal sends none. */

@@ -55,7 +55,7 @@ const COMMS_FILES = [
 	`${SOURCE}/core/provider-request-context-controller.ts`,
 	`${SOURCE}/kernel/transient-records.ts`,
 	`${SOURCE}/kernel/tool-failure-memory.ts`,
-	`${SOURCE}/core/background-tool-task-controller.ts`,
+	`${SOURCE}/core/execution/background-tool-task-controller.ts`,
 ];
 
 const LEGACY_MARKER = "comms-legacy-decoder:";

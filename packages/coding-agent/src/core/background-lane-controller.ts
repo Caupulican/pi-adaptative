@@ -1,15 +1,4 @@
-/**
- * Execution-plane coordinator for goal continuation, research, managed lanes, worker delegation,
- * and model fitness.
- *
- * Focused controllers own lane coordination. This session adapter supplies their dependencies
- * and shares a lane read model with the foreground.
- *
- * Drive-loop boundary (deliberate): the idle triggers ({@link scheduleGoalAutoContinueFromIdle},
- * {@link scheduleResearchLaneFromIdle}) are invoked from the session's prompt tail as one-line
- * delegations; goal auto-continue itself only ever asks the session to `continueGoalLoop`, so this
- * controller never touches `prompt()`, the last-assistant-message, retry, or streaming state.
- */
+/** Execution-plane coordinator for goal continuation, research, managed lanes, worker delegation, and model fitness. Focused controllers own lane coordination. This session adapter supplies their dependencies and shares a lane read model with the foreground. Drive-loop boundary (deliberate): the idle triggers ({@link scheduleGoalAutoContinueFromIdle}, {@link scheduleResearchLaneFromIdle}) are invoked from the session's prompt tail as one-line delegations; goal auto-continue itself only ever asks the session to `continueGoalLoop`, so this controller never touches `prompt()`, the last-assistant-message, retry, or streaming state. */
 
 import { randomUUID } from "node:crypto";
 import type { Api, Model } from "@caupulican/pi-ai";
@@ -26,13 +15,6 @@ import type {
 } from "./agent-session-contracts.ts";
 import { isActiveLaneStatus, isLaneTerminalStatus, type LaneRecord, LaneTracker } from "./autonomy/lane-tracker.ts";
 import { getLatestLaneRecordSnapshots } from "./autonomy/session-lane-record.ts";
-import {
-	type AutonomyStatusSources,
-	readSessionAutonomyStatus,
-	type SessionAutonomyStatus,
-} from "./autonomy-status/autonomy-status.ts";
-import type { BackgroundLaneControllerDeps, RunningAttemptWaitOutcome } from "./background-lane-deps.ts";
-import { replayUnlandedPendingTerminals } from "./background-tool-task-idempotency.ts";
 import { botExecutionRoute, botToolListEntry, leaderDelegationLimits } from "./bots/bot-creation.ts";
 import type { BotDaemonStopResult } from "./bots/bot-daemon-stop.ts";
 import { displayNameFor } from "./bots/bot-naming.ts";
@@ -131,6 +113,8 @@ import type {
 } from "./events/host-event-control.ts";
 import { openHostEventSessionBinding } from "./events/host-event-session-binding.ts";
 import type { HostEventSessionController } from "./events/host-event-session-controller.ts";
+import { replayUnlandedPendingTerminals } from "./execution/background-tool-task-idempotency.ts";
+import { createPlanToolDefinitionViaPort } from "./execution/runtime-ports.ts";
 import type { ManagedLaneEvent, ManagedLaneHostFacts } from "./extensions/managed-lane-records.ts";
 import type { ToolDefinition } from "./extensions/types.ts";
 import { subscriptionAllowancePort } from "./fleet/capacity/allowance-room.ts";
@@ -139,10 +123,16 @@ import type { GoalAutoContinueHold, GoalAutoContinueState } from "./goals/goal-a
 import type { GoalRuntimeSnapshot } from "./goals/goal-runtime-snapshot.ts";
 import type { GoalState } from "./goals/goal-state.ts";
 import { blockedKnowledgeHandoff, type HandoffKnowledgePort } from "./memory/knowledge-projection.ts";
-import { resolveCliModel } from "./model-resolver.ts";
 import type { StoredFitnessReport } from "./models/fitness-store.ts";
+import { resolveCliModel } from "./models/model-resolver.ts";
+import {
+	type AutonomyStatusSources,
+	readSessionAutonomyStatus,
+	type SessionAutonomyStatus,
+} from "./operator-projection/autonomy-status.ts";
 import { subscribeWorkerRouteStarts } from "./operator-projection/worker-route-starts.ts";
 import { workerIdForAttempt } from "./orchestration/attempt-agent-identity.ts";
+import type { BackgroundLaneControllerDeps, RunningAttemptWaitOutcome } from "./orchestration/background-lane-deps.ts";
 import type { OrchestrationEvent, WorkerResultContract } from "./orchestration/contracts.ts";
 import { OrchestrationRetentionController } from "./orchestration/retention-controller.ts";
 import type { RetentionPassDeps } from "./orchestration/retention-pass.ts";
@@ -189,7 +179,6 @@ import { SessionRoutines } from "./routines/session-routines.ts";
 import { joinShutdownOperations } from "./session-shutdown.ts";
 import { orchestrationEventStoreDir } from "./storage/agent-paths.ts";
 import { getActiveSessionBranchEntries } from "./storage/session-snapshot.ts";
-import { createPlanToolDefinition } from "./tools/plan.ts";
 import type { WaitStatusEvent } from "./util/wait.ts";
 import { GithubWatchLink } from "./watches/github-watch-poller.ts";
 import type { WorktreeSyncEngineDeps } from "./worktree-sync/git-engine.ts";
@@ -449,10 +438,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this._getWorkerController().previewWorkerModel(role);
 	}
 
-	/**
-	 * The owner-memory port extensions hand knowledge from: a grant to a lane with no profile of its own (an
-	 * externally managed member) follows the `delegate` worker rule, checked at the grant and again at delivery.
-	 */
+	/** The owner-memory port extensions hand knowledge from: a grant to a lane with no profile of its own (an externally managed member) follows the `delegate` worker rule, checked at the grant and again at delivery. */
 	handoffKnowledge(memory: HandoffKnowledgePort): HandoffKnowledgePort {
 		const workerReadsKnowledge = () => this._getWorkerController().previewWorkerReadsKnowledge();
 		return {
@@ -700,10 +686,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return workerIdForAttempt(this.nativeWorkerForRecord(record)?.attempt) ?? record.laneId;
 	}
 
-	/**
-	 * Acknowledges the terminal of these worker lanes once the job runner has reported their end to the placing machine, so
-	 * the foreground never hears a placed job's worker finish. A lane with no terminal yet is left as it is.
-	 */
+	/** Acknowledges the terminal of these worker lanes once the job runner has reported their end to the placing machine, so the foreground never hears a placed job's worker finish. A lane with no terminal yet is left as it is. */
 	acknowledgePlacedJobTerminals(references: readonly string[]): void {
 		this._placedJobAcks.acknowledge(references);
 	}
@@ -719,10 +702,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		if (terminal.length > 0) this._getWorkerNotificationCoordinator().observeTerminals(terminal);
 	}
 
-	/**
-	 * Backfill a transient terminal through the lifecycle's idempotent outbox before delivery. A restart can only
-	 * replay a stalled handoff if the ledger already holds the notification for its exact attempt.
-	 */
+	/** Backfill a transient terminal through the lifecycle's idempotent outbox before delivery. A restart can only replay a stalled handoff if the ledger already holds the notification for its exact attempt. */
 	private _ensureDurableNotification(record: Pick<LaneRecord, "laneId" | "attemptId">): string | undefined {
 		// A record that names its generation binds to that generation's outbox entry, never the lane's latest.
 		return record.attemptId !== undefined
@@ -911,10 +891,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		this._planExecutor?.reconsider();
 	}
 
-	/**
-	 * Resolve a tracked managed-lane dispatch. The caller's stable id is also the canonical durable
-	 * lane id, so this is an existence check rather than an id translation.
-	 */
+	/** Resolve a tracked managed-lane dispatch. The caller's stable id is also the canonical durable lane id, so this is an existence check rather than an id translation. */
 	resolveManagedLaneId(callerLaneId: string): string | undefined {
 		return this._getManagedLaneController().resolve(callerLaneId);
 	}
@@ -956,17 +933,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this._research.getLastSkipReason();
 	}
 
-	/**
-	 * Abort in-flight research and delegate worker disposal to its single owning controller.
-	 *
-	 * This synchronous body is the LAST provably-safe write window for canceled/in-flight work.
-	 * `dispose()` (agent-session.ts) has already set the session's own disposed flag but has not yet
-	 * returned — no successor session (e.g. a `/reload` adoption) can exist yet, so an append here
-	 * cannot interleave with one; a post-await continuation resuming AFTER this method returns must
-	 * not append (see the disposed branch in `runWorkerDelegationOnce`). Persist FIRST, then
-	 * complete-in-memory, so a throw from one lane's persist cannot skip another's; each persist gets
-	 * its own try/catch — dispose must never throw.
-	 */
+	/** Abort in-flight research and delegate worker disposal to its single owning controller. This synchronous body is the LAST provably-safe write window for canceled/in-flight work. `dispose()` (agent-session.ts) has already set the session's own disposed flag but has not yet returned — no successor session (e.g. a `/reload` adoption) can exist yet, so an append here cannot interleave with one; a post-await continuation resuming AFTER this method returns must not append (see the disposed branch in `runWorkerDelegationOnce`). Persist FIRST, then complete-in-memory, so a throw from one lane's persist cannot skip another's; each persist gets its own try/catch — dispose must never throw. */
 	abortInFlightLanes(): Promise<void> {
 		let workerShutdown = Promise.resolve();
 		this._runTeardownStep("dispose goal auto-continue", () => this._goalAutoContinue.dispose());
@@ -1145,12 +1112,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this._getWorkerController().previewWorkerContract(request);
 	}
 
-	/**
-	 * Run one bounded, read-only research pass and persist its results: evidence bundle snapshot,
-	 * terminal lane record, and spawned-usage cost report (single-hop invariant, idempotent on the
-	 * lane's reportId). Explicit calls (e.g. `/autonomy research`) express user intent and bypass the
-	 * enabled/mode/dedupe gates the idle scheduler enforces; budget and capability gates always apply.
-	 */
+	/** Run one bounded, read-only research pass and persist its results: evidence bundle snapshot, terminal lane record, and spawned-usage cost report (single-hop invariant, idempotent on the lane's reportId). Explicit calls (e.g. `/autonomy research`) express user intent and bypass the enabled/mode/dedupe gates the idle scheduler enforces; budget and capability gates always apply. */
 	runResearchLaneOnce(request?: Parameters<ResearchLaneController["runOnce"]>[0]): Promise<ResearchLaneRunOutcome> {
 		return this._research.runOnce(request);
 	}
@@ -1363,11 +1325,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	): Promise<WorkerDelegationRunOutcome> {
 		return this._getWorkerController().runOnce(request, onStarted, existingRecord);
 	}
-	/**
-	 * Probe a candidate model against the subagent contracts (research/worker/judge/search/ tool-call surfaces) via
-	 * {@link runModelFitnessProbe}. The model must resolve and authenticate; every probe call runs as an isolated
-	 * completion on that model, and probe spend is reported through spawned-usage accounting.
-	 */
+	/** Probe a candidate model against the subagent contracts (research/worker/judge/search/ tool-call surfaces) via {@link runModelFitnessProbe}. The model must resolve and authenticate; every probe call runs as an isolated completion on that model, and probe spend is reported through spawned-usage accounting. */
 	async runModelFitness(args: {
 		model: string;
 		trials?: number;
@@ -1589,11 +1547,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	/** What a root-only lane tool's owner reads about a call's target before the gate (`ToolCallFacts`), by tool name. */
 	readonly toolCallFacts = (toolName: string, args: unknown) => this._routines.callFacts(toolName, args);
 
-	/**
-	 * Saves a routine for this session without the model tool: the tool's validation, saved worker authority capture
-	 * and event anchor, owned by the same session controller. The embedding host calls it on its own authority, so it
-	 * needs no owner-opened turn and marks no owner words as answered.
-	 */
+	/** Saves a routine for this session without the model tool: the tool's validation, saved worker authority capture and event anchor, owned by the same session controller. The embedding host calls it on its own authority, so it needs no owner-opened turn and marks no owner words as answered. */
 	createRoutine(spec: RoutineToolFields, signal?: AbortSignal): Promise<RoutineToolView> {
 		return this._routines.createForHost(spec, signal);
 	}
@@ -1606,10 +1560,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this._daemonKeeper.status();
 	}
 
-	/**
-	 * The session's automatic work at this instant (`autonomy-status/autonomy-status.ts`), read from the owners this
-	 * controller has loaded and the session's own: an owner that is not loaded is reported unavailable, never built.
-	 */
+	/** The session's automatic work at this instant (`autonomy-status/autonomy-status.ts`), read from the owners this controller has loaded and the session's own: an owner that is not loaded is reported unavailable, never built. */
 	readAutonomyStatus(
 		foregroundRun: AutonomyStatusSources["foregroundRun"],
 		harnessNotices: AutonomyStatusSources["harnessNotices"],
@@ -1659,18 +1610,12 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		});
 	}
 
-	/**
-	 * Starts the detached bot daemon (see `bot-daemon-launch.ts`). `held`: another daemon already holds the lease. A
-	 * previous daemon that ended on an error is reported once, by the start that replaces it.
-	 */
+	/** Starts the detached bot daemon (see `bot-daemon-launch.ts`). `held`: another daemon already holds the lease. A previous daemon that ended on an error is reported once, by the start that replaces it. */
 	startPersistentBotDaemon(): BotDaemonLaunchResult {
 		return this._daemonKeeper.start();
 	}
 
-	/**
-	 * Stops the detached daemon and reports what the stop did: the lease it renews is released, and earlier-generation
-	 * daemons are retired as on start, signalling only an identity proven on this host (see `bot-daemon-stop.ts`).
-	 */
+	/** Stops the detached daemon and reports what the stop did: the lease it renews is released, and earlier-generation daemons are retired as on start, signalling only an identity proven on this host (see `bot-daemon-stop.ts`). */
 	stopPersistentBotDaemon(): BotDaemonStopResult {
 		return this._daemonKeeper.stop();
 	}
@@ -1703,10 +1648,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this.botBindings.botOf(runtime);
 	}
 
-	/**
-	 * The live managed lanes (collaboration agents and other externally hosted workers), apart from the bot roster:
-	 * they are not bots and have no chat. Served until a lane record changes.
-	 */
+	/** The live managed lanes (collaboration agents and other externally hosted workers), apart from the bot roster: they are not bots and have no chat. Served until a lane record changes. */
 	listManagedLanes(): ManagedLaneView[] {
 		this._managedLaneViews ??= projectManagedLaneViews(this._rosterLaneRecords());
 		// A placed job's words come from the job store and the fleet, which change without a lane record: described per call.
@@ -1720,9 +1662,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this._laneTracker.getRecords();
 	}
 
-	/**
-	 * An unnamed bot follows worker routing. Named models resolve through the registry, authenticated models first.
-	 */
+	/** An unnamed bot follows worker routing. Named models resolve through the registry, authenticated models first. */
 	resolveModelSpec(rawModel?: string): { provider: string; modelId: string; thinkingLevel?: string } {
 		const fgThinking = this.deps.getForegroundThinkingLevel?.();
 		const reference = rawModel?.trim();
@@ -1820,19 +1760,14 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return () => void this._planChangeListeners.delete(listener);
 	}
 
-	/**
-	 * Every lane tool, the one list the runtime builder offers: a root session's routine, bot, channel reply and plan, a bot's
-	 * own `task_watch` and `plan` (a session that directs workers is given `plan`; its tool list decides whether it is
-	 * active), and a worker's routine tool alone where it has one. A lane whose tool is not open (no routine store, no channel
-	 * policy) is left out.
-	 */
+	/** Every lane tool, the one list the runtime builder offers: a root session's routine, bot, channel reply and plan, a bot's own `task_watch` and `plan` (a session that directs workers is given `plan`; its tool list decides whether it is active), and a worker's routine tool alone where it has one. A lane whose tool is not open (no routine store, no channel policy) is left out. */
 	createBackgroundLaneTools(): ToolDefinition[] {
 		const { managesBots, directsWorkers } = this.deps.standing;
 		return [
 			...this._routines.tools(),
 			managesBots ? this._rootBots.toolDefinition() : undefined,
 			this.createChannelReplyToolDefinition(),
-			directsWorkers ? createPlanToolDefinition(() => this._getPlanExecutor()) : undefined,
+			directsWorkers ? createPlanToolDefinitionViaPort(() => this._getPlanExecutor()) : undefined,
 		].filter((definition): definition is ToolDefinition => definition !== undefined);
 	}
 
@@ -1896,10 +1831,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this._getLeaders();
 	}
 
-	/**
-	 * Every delegation to a leader, read without building the worker runtime: a session that never had orchestration
-	 * state has none, and a session with state reads its store. Actions go through `getLeaders()`, which builds the runtime.
-	 */
+	/** Every delegation to a leader, read without building the worker runtime: a session that never had orchestration state has none, and a session with state reads its store. Actions go through `getLeaders()`, which builds the runtime. */
 	leaderDelegations(): DelegationRecord[] {
 		if (this._leaders) return this._leaders.snapshot();
 		if (!this.deps.standing.managesBots) return [];

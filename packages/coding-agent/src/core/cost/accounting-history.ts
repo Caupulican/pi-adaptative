@@ -13,7 +13,7 @@ import {
 } from "../../kernel/storage/bounded-file.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { legacyBotSystemOneEvidenceDir } from "../bots/bot-home.ts";
-import { orchestrationHomeOfSession, sessionStorageRootsOfDir } from "../orchestration-homes.ts";
+import { orchestrationHomeOfSession, sessionStorageRootsOfDir } from "../orchestration/orchestration-homes.ts";
 import { ignoreMissing, isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
 import {
 	type AccountingEvidenceGroup,

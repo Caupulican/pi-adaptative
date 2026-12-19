@@ -10,9 +10,8 @@
  * written when the release is prepared and removed when it is done, is the debt's durable mark, and what its home still
  * holds of what a release ends is the debt itself.
  */
-import type { AgentSession } from "../agent-session.ts";
 import type { PersistentBotRecord, PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
-import { OWNER_STOPPED_REASON, type WorkerStopOutcome } from "../delegation/worker-fleet-stop.ts";
+import { type FleetStop, OWNER_STOPPED_REASON, type WorkerStopOutcome } from "../delegation/worker-fleet-stop.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { errorText } from "./bot-error-text.ts";
@@ -41,9 +40,15 @@ export interface BotReleasePorts {
 	 * The bot's session this process has loaded, with whether its work holds it loaded (`busy`: the idleness its idle close
 	 * reads, so a release waits on what a close waits on); undefined when none is loaded here.
 	 */
-	loaded(
-		agentId: string,
-	): { readonly session: Pick<AgentSession, "sessionId" | "backgroundLanes">; readonly busy: boolean } | undefined;
+	loaded(agentId: string):
+		| {
+				readonly session: {
+					readonly sessionId: string;
+					readonly backgroundLanes: { cancelOwnFleet(stop: FleetStop): WorkerStopOutcome };
+				};
+				readonly busy: boolean;
+		  }
+		| undefined;
 	/** A load or a close of the bot's session this process runs now (it holds the bot's lock), undefined when none. */
 	settling(agentId: string): Promise<unknown> | undefined;
 	/** The bot's own session as its home saved it, read through a linked pointer or session file; throws when its home does not read. */

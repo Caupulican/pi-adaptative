@@ -12,7 +12,7 @@ import {
 	visibleWidth,
 } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
-import { canonicalPath, sessionStorageRootsOfFile } from "../../../core/orchestration-homes.ts";
+import { canonicalPath, sessionStorageRootsOfFile } from "../../../core/orchestration/orchestration-homes.ts";
 import { deleteForegroundSessionBundle } from "../../../core/session-artifact-bundle.ts";
 import { KeybindingsManager } from "../../../core/util/keybindings.ts";
 import { harnessLog } from "../../../kernel/harness-log.ts";

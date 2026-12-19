@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { type AssistantMessage, createEmptyUsage } from "@caupulican/pi-ai";
 import { Type } from "typebox";
 import { expect, it, vi } from "vitest";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { CODEMODE_EXECUTE_TOOL_NAME } from "../src/core/codemode/receipt.ts";
 import { DEFAULT_SELF_COMPACTION_SETTINGS, deriveSelfCompactionState } from "../src/core/compaction/self-compaction.ts";
 import {
@@ -16,9 +15,10 @@ import {
 	ForegroundRecoveryController,
 	type ForegroundRecoveryControllerDeps,
 } from "../src/core/foreground-recovery-controller.ts";
-import { ModelRegistry } from "../src/core/model-registry.ts";
+import { ModelRegistry } from "../src/core/models/model-registry.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import { RuntimeGenerationAdmission } from "../src/core/util/runtime-generation-admission.ts";
 import { Agent } from "../src/kernel/agent.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";

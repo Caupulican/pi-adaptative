@@ -11,7 +11,7 @@
  * recall is given a fair chance before the loop adapts.
  */
 
-import { tokenize } from "../tools/skill-audit.ts";
+import { tokenizeKeywords as tokenize } from "../../kernel/l2a-policy-ports.ts";
 
 const NEUTRAL_PRIOR = 0.5;
 const ALPHA = 0.3; // EMA weight on the newest outcome

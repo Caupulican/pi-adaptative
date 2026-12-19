@@ -9,7 +9,7 @@ import {
 import {
 	BACKGROUND_TOOL_TASK_CUSTOM_TYPE,
 	loadBackgroundToolTaskRecordsNewestFirst,
-} from "../../../../src/core/background-tool-task-idempotency.ts";
+} from "../../../../src/core/execution/background-tool-task-idempotency.ts";
 import { SessionManager } from "../../../../src/kernel/session/session-manager.ts";
 import { calls, createBarrier, type ScriptedRequest, text } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, withDeadline } from "../session-fixture.ts";

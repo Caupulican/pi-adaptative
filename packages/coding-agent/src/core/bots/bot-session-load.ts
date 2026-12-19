@@ -11,12 +11,11 @@
 import { runAdmissionRefusal } from "../../kernel/run-admission.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { onlyWorkerRetriesWaitBeyond } from "../../kernel/session-work-state.ts";
-import type { AgentSession } from "../agent-session.ts";
 import type { PersistentBotRecord } from "../delegation/persistent-bot-team-store.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { interfaceText } from "../language/interface-text.ts";
+import { observeSessionTurns } from "../orchestration/session-turn-boundary.ts";
 import type { HostLock } from "../remote/host-lock.ts";
-import { observeSessionTurns } from "../session-turn-boundary.ts";
 import { runAsyncReleaseSteps } from "../util/resource-release.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { errorText } from "./bot-error-text.ts";
@@ -27,6 +26,7 @@ import { botNoticeLine } from "./bot-notices.ts";
 import { storeFailure } from "./bot-open-retry.ts";
 import type { BotRemoteView } from "./bot-remote-view.ts";
 import type { BotSessionAdmission } from "./bot-session-admission.ts";
+import type { BotAgentSessionPort } from "./bot-session-build.ts";
 import { createBotAgentSession } from "./bot-session-build.ts";
 import type { BotSender, BotSessionHostPorts } from "./bot-session-host-ports.ts";
 import { openHostedBotSession } from "./bot-session-open.ts";
@@ -41,7 +41,7 @@ import type { BotTurnAccounting } from "./bot-turn-report.ts";
 /** A bot's session loaded in its host, with what the host keeps of it. */
 export interface BotSessionEntry {
 	readonly agentId: string;
-	readonly session: AgentSession;
+	readonly session: BotAgentSessionPort;
 	/** The session's transcript and storage roots (its bundle's orchestration home). */
 	readonly sessionManager: SessionManager;
 	readonly lock: HostLock;
@@ -152,7 +152,7 @@ export class BotSessionLoader {
 			throw new BotSessionHeldError((text) => text.botTeam.botSessionHeld(agentId, taken.owner.pid, sessionId));
 		}
 		const { lock } = taken;
-		let session: AgentSession | undefined;
+		let session: BotAgentSessionPort | undefined;
 		let settings: ReturnType<BotSender["settings"]> | undefined;
 		let built: BotSessionEntry | undefined;
 		// Until its file is open, a failure is a read of the bot's session store; after, only one in its orchestration home

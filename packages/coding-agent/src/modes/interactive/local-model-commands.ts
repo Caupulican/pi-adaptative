@@ -1,15 +1,4 @@
-/**
- * `/models` local-model lifecycle and `/fitness` probe/role-assignment flows
- * extracted from interactive-mode.
- *
- * `/models` is a USER-invoked local-model manager (list/add/remove/stop, never a
- * model-invokable tool); the fitness helpers probe a model on the current host
- * and land a shaped role. The server/selector flows share a `LocalModelHost`
- * seam, while `runFitnessAndAssign`/`assignFitnessRole` take narrow host shapes
- * matching their prototype-driven behaviour tests (fitness-probe-gate,
- * fitness-role-assignment), which keep exercising interactive-mode's thin
- * wrappers unchanged.
- */
+/** `/models` local-model lifecycle and `/fitness` probe/role-assignment flows extracted from interactive-mode. `/models` is a USER-invoked local-model manager (list/add/remove/stop, never a model-invokable tool); the fitness helpers probe a model on the current host and land a shaped role. The server/selector flows share a `LocalModelHost` seam, while `runFitnessAndAssign`/`assignFitnessRole` take narrow host shapes matching their prototype-driven behaviour tests (fitness-probe-gate, fitness-role-assignment), which keep exercising interactive-mode's thin wrappers unchanged. */
 
 import { existsSync, rmSync } from "node:fs";
 import { totalmem } from "node:os";
@@ -19,8 +8,6 @@ import type { Api, Model } from "@caupulican/pi-ai/types";
 import type { Component, Container, TUI } from "@caupulican/pi-tui";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
-import type { ModelRegistry } from "../../core/model-registry.ts";
-import { resolveCliModel } from "../../core/model-resolver.ts";
 import { evaluateSurfaceFitness } from "../../core/model-router/fitness-gate.ts";
 import { DEFAULT_MODEL_SUGGESTIONS, type ModelSuggestion } from "../../core/models/default-model-suggestions.ts";
 import type { FitnessRole } from "../../core/models/fitness-role.ts";
@@ -38,6 +25,8 @@ import {
 } from "../../core/models/local-registration.ts";
 import { formatModelRef } from "../../core/models/model-identity.ts";
 import { matchesInstalledLocalModel, normalizeModelSource } from "../../core/models/model-ref.ts";
+import type { ModelRegistry } from "../../core/models/model-registry.ts";
+import { resolveCliModel } from "../../core/models/model-resolver.ts";
 import { NEEDLE_SMOKE_TOOLS, NeedleRuntime } from "../../core/models/needle-runtime.ts";
 import { installOllamaModel } from "../../core/models/ollama-model-installation.ts";
 import {
@@ -146,11 +135,7 @@ function getNeedleRuntime(): NeedleRuntime {
 	return new NeedleRuntime({ agentDir: getAgentDir() });
 }
 
-/**
- * /models — USER-invoked local model lifecycle (never a model-invokable tool):
- * list/add/remove/stop per local-model-lifecycle-design.md. Removal is explicit-only with
- * full disclosure; a pasted install command is parsed for its ref, never executed.
- */
+/** /models — USER-invoked local model lifecycle (never a model-invokable tool): list/add/remove/stop per local-model-lifecycle-design.md. Removal is explicit-only with full disclosure; a pasted install command is parsed for its ref, never executed. */
 export async function handleModelsCommand(host: LocalModelHost, argsText: string): Promise<void> {
 	const words = interfaceText().localModels.models;
 	const [action = "list", ...rest] = argsText.split(/\s+/).filter(Boolean);
@@ -416,14 +401,7 @@ async function addTransformersModel(host: LocalModelHost, modelId: string, prese
 	await runFitnessAndAssign(host, `${HF_TRANSFORMERS_PROVIDER}/${modelId}`, preselectRole);
 }
 
-/**
- * Zero-setup pipeline for a curated prism llama.cpp model (Bonsai-27B): install the pinned prism
- * llama.cpp runtime (prebuilt release download, no compiler needed), ensure both GGUF files and
- * start llama-server (see `ensurePrismModelFilesThenServe`), register the model, then probe
- * fitness. Mirrors addTransformersModel's shape — each stage checks its own `{ ok }`/
- * `{ runtimeInstalled }` result and stops with an honest status message on failure; nothing
- * continues past a failed stage.
- */
+/** Zero-setup pipeline for a curated prism llama.cpp model (Bonsai-27B): install the pinned prism llama.cpp runtime (prebuilt release download, no compiler needed), ensure both GGUF files and start llama-server (see `ensurePrismModelFilesThenServe`), register the model, then probe fitness. Mirrors addTransformersModel's shape — each stage checks its own `{ ok }`/ `{ runtimeInstalled }` result and stops with an honest status message on failure; nothing continues past a failed stage. */
 async function addPrismLlamaCppModel(
 	host: LocalModelHost,
 	descriptor: PrismModelDescriptor,
@@ -644,17 +622,7 @@ async function uninstallRuntime(host: LocalModelHost, runtimeName: string, confi
 	host.showStatus(words.unknownRuntime(runtimeName));
 }
 
-/**
- * Zero-setup pipeline for needle (see needle-runtime.ts): a standalone 26M-parameter function-call
- * test bench, NOT a chat/executor/lane model — no OpenAI-compatible endpoint, no models.json
- * registration, no /fitness probe. Install the pinned needle clone+venv (menu pick = consent, same
- * doctrine as the Transformers/prism precedents), download and sha256-verify the pickle checkpoint
- * (never called implicitly by installManaged — see the module's SECURITY note: the checkpoint is a
- * pickle file, arbitrary code execution on load by construction, so this is deliberately a separate
- * consent-adjacent step, not folded into install), then run its own smoke test as the honest
- * post-install verification. Each stage checks its own `{ ok }` result and stops with a stage-tagged
- * status on failure; nothing continues past a failed stage.
- */
+/** Zero-setup pipeline for needle (see needle-runtime.ts): a standalone 26M-parameter function-call test bench, NOT a chat/executor/lane model — no OpenAI-compatible endpoint, no models.json registration, no /fitness probe. Install the pinned needle clone+venv (menu pick = consent, same doctrine as the Transformers/prism precedents), download and sha256-verify the pickle checkpoint (never called implicitly by installManaged — see the module's SECURITY note: the checkpoint is a pickle file, arbitrary code execution on load by construction, so this is deliberately a separate consent-adjacent step, not folded into install), then run its own smoke test as the honest post-install verification. Each stage checks its own `{ ok }` result and stops with a stage-tagged status on failure; nothing continues past a failed stage. */
 async function addNeedleModel(host: LocalModelHost): Promise<void> {
 	const words = interfaceText().localModels.models;
 	const runtime = getNeedleRuntime();
@@ -697,15 +665,7 @@ async function addNeedleModel(host: LocalModelHost): Promise<void> {
 	);
 }
 
-/**
- * Wipe pi's needle runtime (clone+venv) and downloaded checkpoint. Unlike the other /models remove
- * flows, there is no models.json entry or fitness report to drop (needle never registers as a model
- * — see the roster entry's rationale) and no server process to stop (every needle invocation is a
- * one-shot runCommand call — see needle-runtime.ts's `dispose()` doc comment); removal is purely
- * deleting the two pi-owned directories. needle-runtime.ts exposes no delete method of its own (its
- * public surface is detect/installManaged/downloadWeights/runFunctionCall/smokeTest/dispose), so
- * this deletes directly via the runtime's own path-derivation methods.
- */
+/** Wipe pi's needle runtime (clone+venv) and downloaded checkpoint. Unlike the other /models remove flows, there is no models.json entry or fitness report to drop (needle never registers as a model — see the roster entry's rationale) and no server process to stop (every needle invocation is a one-shot runCommand call — see needle-runtime.ts's `dispose()` doc comment); removal is purely deleting the two pi-owned directories. needle-runtime.ts exposes no delete method of its own (its public surface is detect/installManaged/downloadWeights/runFunctionCall/smokeTest/dispose), so this deletes directly via the runtime's own path-derivation methods. */
 async function removeNeedleModel(host: LocalModelHost, confirmed: boolean): Promise<void> {
 	const words = interfaceText().localModels.models;
 	const runtime = getNeedleRuntime();
@@ -730,15 +690,7 @@ async function removeNeedleModel(host: LocalModelHost, confirmed: boolean): Prom
 	host.showStatus(words.needleRemoved(runtimeDir, modelsDir));
 }
 
-/**
- * `/models needle <query> [tools-json]` — the actual test surface for needle (see the roster
- * entry's rationale: there is no chat lane to probe it through). `tools-json`, when present, must be
- * the LAST whitespace-split token and start with `[`/`{` (compact JSON, no embedded spaces) —
- * anything else is treated as part of the query and the default smoke-test tool set is used. A fast
- * `detect()`-based pre-check gives friendly install guidance without spawning a doomed process;
- * `runFunctionCall`'s own not-installed/checkpoint-missing pre-flight is still the final honest
- * backstop if state changes between the check and the call.
- */
+/** `/models needle <query> [tools-json]` — the actual test surface for needle (see the roster entry's rationale: there is no chat lane to probe it through). `tools-json`, when present, must be the LAST whitespace-split token and start with `[`/`{` (compact JSON, no embedded spaces) — anything else is treated as part of the query and the default smoke-test tool set is used. A fast `detect()`-based pre-check gives friendly install guidance without spawning a doomed process; `runFunctionCall`'s own not-installed/checkpoint-missing pre-flight is still the final honest backstop if state changes between the check and the call. */
 async function runNeedleQuery(host: LocalModelHost, args: string[]): Promise<void> {
 	const words = interfaceText().localModels.models;
 	if (args.length === 0) {

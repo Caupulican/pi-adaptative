@@ -30,10 +30,10 @@ import {
 	waitForRawStdoutBackpressure,
 	writeRawStdout,
 } from "../../core/output-guard.ts";
-import { listSlashCommands } from "../../core/slash-commands.ts";
 import { disposeHttpDispatcher } from "../../core/util/http-dispatcher.ts";
 import { strictCanonicalDigest } from "../../kernel/canonical.ts";
 import type { OwnerInputEnd } from "../../kernel/owner-input-ledger.ts";
+import { listSlashCommands } from "../../kernel/slash-commands.ts";
 import { describeCause, neutralizeControls, type TerminalWarnings } from "../../kernel/terminal-warnings.ts";
 import { runSettlesWithin, type TimerPort } from "../../kernel/timer-port.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";

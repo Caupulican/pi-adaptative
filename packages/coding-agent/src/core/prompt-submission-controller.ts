@@ -37,8 +37,8 @@ import type { OwnerWords } from "./learning/owner-evidence-ledger.ts";
 import type { LocalPrefixWarmController } from "./local-prefix-warm-controller.ts";
 import type { LocalRuntimeController } from "./local-runtime-controller.ts";
 import type { MemoryController } from "./memory-controller.ts";
-import type { ModelRegistry } from "./model-registry.ts";
 import type { AccountModelCatalog } from "./model-router/account-models.ts";
+import type { ModelRegistry } from "./models/model-registry.ts";
 import { ObjectiveExecutionInterruptedError } from "./objective-execution/current-objective-execution.ts";
 import type { OwnerChannelSession } from "./owner-channel-session.ts";
 import type { PendingInputHandle, PendingInputQueueController } from "./pending-input-queue-controller.ts";
@@ -46,9 +46,9 @@ import { createActivePipelineContextMessage, type PipelineRun } from "./pipeline
 import type { DurableOwnerRuleStore } from "./project-rules/durable-owner-rules.ts";
 import type { ReflectionController } from "./reflection-controller.ts";
 import type { ReflectionTurnLifecycle } from "./reflection-turn-lifecycle.ts";
-import type { RuntimeBuilder } from "./runtime-builder.ts";
 import { carryOwnerWords, fenceOwnerPaste, ownerTypedText } from "./security/owner-paste-boundary.ts";
 import type { OwnerRequestClassificationOutcome } from "./session-edge-intent-controller.ts";
+import type { RuntimeBuilderPort } from "./session-runtime-ports.ts";
 import { runClaimCorrection } from "./session-unsettled-ladder-controller.ts";
 import type { MemorySystem } from "./settings/settings-schema.ts";
 import { resourceDir } from "./storage/agent-paths.ts";
@@ -162,7 +162,7 @@ export interface PromptSubmissionControllerDeps extends OwnerGoalIntentPorts {
 	>;
 	readonly pendingNextTurnMessages: CustomMessage[];
 	readonly systemPromptBuilder: Pick<SystemPromptBuilder, "getBaseSystemPromptOptions">;
-	readonly runtimeBuilder: Pick<RuntimeBuilder, "withTaskDirectoryContext">;
+	readonly runtimeBuilder: Pick<RuntimeBuilderPort, "withTaskDirectoryContext">;
 
 	getExtensionRunner(): Pick<ExtensionRunner, "hasHandlers" | "emitInput" | "emitBeforeAgentStart">;
 	getBaseSystemPrompt(): string;

@@ -1,22 +1,52 @@
+import type { Api, Model, ServiceTier } from "@caupulican/pi-ai";
 import type { SessionManager } from "../kernel/node.ts";
+import type { ThinkingLevel } from "../kernel/types.ts";
 import { resolvePath } from "../utils/paths.ts";
-import { AuthStorage } from "./auth-storage.ts";
 import { bindSavedBedrockScope } from "./bedrock-scope.ts";
+import { createAgentSessionViaPort, openAgentSessionViaPort } from "./execution/runtime-ports.ts";
 import { isExtensionAllowedAtRuntime } from "./extension-import-authority.ts";
 import { applyPendingProviders } from "./extensions/factory-runtime.ts";
+import type { SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
 import { describeToolOnlyIgnored } from "./extensions/tool-only-api.ts";
-import { ModelRegistry } from "./model-registry.ts";
+import { ModelRegistry } from "./models/model-registry.ts";
+import type { InitialRouterPool } from "./models/session-model-scope.ts";
+import type { OrchestrationProfile } from "./orchestration/contracts.ts";
 import { DefaultResourceLoader, type DefaultResourceLoaderOptions, type ResourceLoader } from "./resource-loader.ts";
-import {
-	type CreateAgentSessionOptions,
-	type CreateAgentSessionResult,
-	createAgentSession,
-	openAgentSession,
-} from "./sdk.ts";
+import type { CreateAgentSessionResultPort as CreateAgentSessionResult } from "./session-runtime-ports.ts";
 import type { ResourceProfileOptions } from "./settings/resource-profile-blocks.ts";
-import { SettingsManager } from "./settings-manager.ts";
+import { SettingsManager } from "./settings/settings-manager.ts";
+import type { ResourceProfileFilterSettings } from "./settings/settings-schema.ts";
 import { configFile } from "./storage/agent-paths.ts";
+import { AuthStorage } from "./storage/auth-storage.ts";
 import { getAgentDir } from "./storage/runtime-config.ts";
+
+interface ServiceActivationOptions extends ResourceProfileOptions {
+	activationSignal?: AbortSignal;
+	model?: Model<Api>;
+	thinkingLevel?: ThinkingLevel;
+	serviceTier?: ServiceTier;
+	isExplicitModel?: boolean;
+	isExplicitThinking?: boolean;
+	scopedModels?: Array<{ model: Model<Api>; thinkingLevel?: ThinkingLevel }>;
+	routerPool?: InitialRouterPool;
+	tools?: string[];
+	excludeTools?: string[];
+	noTools?: "all" | "builtin";
+	toolProfileFilter?: ResourceProfileFilterSettings;
+	customTools?: ToolDefinition[];
+	orchestrationProfile?: OrchestrationProfile;
+	sessionStartEvent?: SessionStartEvent;
+}
+
+interface SessionActivationPayload extends ServiceActivationOptions {
+	cwd?: string;
+	agentDir?: string;
+	authStorage?: AuthStorage;
+	settingsManager?: SettingsManager;
+	modelRegistry?: ModelRegistry;
+	resourceLoader?: ResourceLoader;
+	sessionManager?: SessionManager;
+}
 
 /**
  * Non-fatal issues collected while creating services or sessions.
@@ -67,10 +97,10 @@ const activationFields = [
 	"customTools",
 	"orchestrationProfile",
 	"sessionStartEvent",
-] as const satisfies readonly (keyof CreateAgentSessionOptions)[];
+] as const satisfies readonly (keyof ServiceActivationOptions)[];
 type ActivationField = (typeof activationFields)[number];
 
-export interface CreateAgentSessionFromServicesOptions extends Pick<CreateAgentSessionOptions, ActivationField> {
+export interface CreateAgentSessionFromServicesOptions extends Pick<ServiceActivationOptions, ActivationField> {
 	services: AgentSessionServices;
 	sessionManager: SessionManager;
 }
@@ -211,19 +241,22 @@ export async function createAgentSessionServices(
 export async function createAgentSessionFromServices(
 	options: CreateAgentSessionFromServicesOptions,
 ): Promise<CreateAgentSessionResult> {
-	return createAgentSession(sessionOptions(options));
+	return createAgentSessionViaPort<SessionActivationPayload, CreateAgentSessionResult>(sessionOptions(options));
 }
 
 /** The CLI applied the profile before loading extensions and assigning flags. Activate that exact generation. */
 export function activatePreparedCliSession(
 	options: Omit<CreateAgentSessionFromServicesOptions, keyof ResourceProfileOptions>,
 ): Promise<CreateAgentSessionResult> {
-	return openAgentSession(sessionOptions(options), "prepared");
+	return openAgentSessionViaPort<SessionActivationPayload, CreateAgentSessionResult>(
+		sessionOptions(options),
+		"prepared",
+	);
 }
 
-function sessionOptions(options: CreateAgentSessionFromServicesOptions): CreateAgentSessionOptions {
+function sessionOptions(options: CreateAgentSessionFromServicesOptions): SessionActivationPayload {
 	const { cwd, agentDir, authStorage, settingsManager, modelRegistry, resourceLoader } = options.services;
-	const session: CreateAgentSessionOptions = {
+	const session: SessionActivationPayload = {
 		cwd,
 		agentDir,
 		authStorage,

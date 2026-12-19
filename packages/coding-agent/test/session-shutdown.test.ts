@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getModel } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionRuntimeAdmissionController } from "../src/core/session-runtime-admission-controller.ts";
@@ -15,7 +14,8 @@ import {
 	waitForProcessRuntimeShutdown,
 	watchSessionActivation,
 } from "../src/core/session-shutdown.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import { RuntimeGenerationAdmission } from "../src/core/util/runtime-generation-admission.ts";
 import { orchestrationHomeHoldsSession } from "../src/kernel/session/session-bundle-lifecycle.ts";
 import { ownerOrchestrationHome } from "../src/kernel/session/session-bundle-paths.ts";

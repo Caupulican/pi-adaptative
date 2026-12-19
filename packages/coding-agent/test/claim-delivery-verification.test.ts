@@ -1,13 +1,13 @@
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
+import { WORKER_RECEIPTS_CUSTOM_TYPE, workUnitWindow } from "../src/core/orchestration/work-units.ts";
 import {
 	AnswerClaimChecker,
 	claimReceiptFilter,
 	collectClaimReceipts,
 	judgeClaims,
 } from "../src/core/system-one/claim-delivery.ts";
-import { classifyShellVerificationCommand } from "../src/core/tools/shell-test-command.ts";
-import { WORKER_RECEIPTS_CUSTOM_TYPE, workUnitWindow } from "../src/core/work-units.ts";
+import { classifyShellVerificationCommand } from "../src/core/util/shell-test-command.ts";
 import { BACKGROUND_TOOL_COMPLETION_TYPE } from "../src/kernel/background-tool-handoff-text.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";

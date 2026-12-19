@@ -6,12 +6,12 @@
  */
 
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
-import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
 import type { BotRuntimeBindings } from "../bots/bot-runtime-bindings.ts";
 import {
 	CONTINUOUS_CHAT_WORK_REPORT_CUSTOM_TYPE,
 	type ContinuousChatWorkReportEntry,
 } from "../memory/continuous-chat-ingest.ts";
+import type { BackgroundLaneSessionManagerPort } from "../orchestration/background-lane-ports.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import { isFileLockContentionError } from "../util/atomic-file.ts";
 import { recordLiveWorkerReport } from "../util/worker-handoff-provenance.ts";
@@ -40,13 +40,13 @@ export interface WorkerTerminalReportHost {
 
 /** Persists the terminal reports of the worker lanes of one session into its continuous chat. */
 export class WorkerTerminalReport {
-	private readonly deps: Pick<BackgroundLaneControllerDeps, "getSessionManager">;
+	private readonly deps: BackgroundLaneSessionManagerPort;
 	private readonly botBindings: Pick<BotRuntimeBindings, "alias" | "generationContext">;
 	private readonly host: WorkerTerminalReportHost;
 	private readonly publishedOutcomes = new Set<string>();
 
 	constructor(
-		deps: Pick<BackgroundLaneControllerDeps, "getSessionManager">,
+		deps: BackgroundLaneSessionManagerPort,
 		botBindings: Pick<BotRuntimeBindings, "alias" | "generationContext">,
 		host: WorkerTerminalReportHost,
 	) {

@@ -21,7 +21,7 @@ import type { UsageComponent } from "../kernel/usage-components.ts";
 import type { AccountingOrigin } from "./cost/accounting-evidence.ts";
 import type { ExtensionRunner, TreePreparation } from "./extensions/index.ts";
 import { type OwnerTextRange, ownerPasteRestorer } from "./learning/owner-evidence-ledger.ts";
-import type { RequestAuth } from "./request-auth.ts";
+import type { RequestAuth } from "./models/request-auth.ts";
 import type { TimerPort } from "./util/timer-port.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */

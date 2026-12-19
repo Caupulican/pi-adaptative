@@ -1,32 +1,11 @@
 import { isDecisivelyFalse, isDecisivelyTrue } from "../../kernel/decision/noul.ts";
 import { choiceProbability } from "../../kernel/decision/thresholds.ts";
+import type { ObjectiveRouteRef as ObjectiveRoute } from "../../kernel/goal-policy-contracts.ts";
+import type { IntegrityGateResult } from "../../kernel/hooks.ts";
+import * as l2bPorts from "../../kernel/l2b-runtime-ports.ts";
+import * as peerContracts from "../../kernel/peer-review-contracts.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import {
-	lightweightQuestionId,
-	MAX_ROUTE_CHOICE_REQUEST_CHARACTERS,
-	ROUTE_CHOICE_QUESTION_ID,
-	supersededQuestionId,
-	type WorkerTaskFitInput,
-} from "../expert-routing/system-one-choice.ts";
-import {
-	decideWorkerTaskFit,
-	WORKER_TASK_FIT_ADEQUATE_ID,
-	WORKER_TASK_FIT_QUESTIONS,
-	WORKER_TASK_FIT_SUFFICIENT_ID,
-} from "../expert-routing/worker-task-fit-exits.ts";
-import type { IntegrityGateResult } from "../hooks/index.ts";
-import { MODEL_POOLS, type ModelPool, type ModelPoolChange } from "../model-router/owner-model-policy.ts";
-import { ObjectiveExecutionInterruptedError } from "../objective-execution/current-objective-execution.ts";
-import type { ObjectiveRoute } from "../objective-execution/objective-route.ts";
 import { boundOwnerRequest, carriesOwnerPaste, OWNER_REQUEST_CHARACTERS } from "../security/owner-paste-boundary.ts";
-import {
-	MAX_OPTIONAL_TOOL_INTENT_TOOLS,
-	MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS,
-	type OptionalToolIntent,
-	type OptionalToolRequestContext,
-	optionalToolIntentFromAnswers,
-	traceOptionalToolJudgments,
-} from "../tool-applicability-gate.ts";
 import { isSystemOneEnabled } from "./access.ts";
 import type { JevAdapter } from "./adapter.ts";
 import { AuditStore } from "./audit.ts";
@@ -139,7 +118,7 @@ export function normalizeUserRequest(request: string): string | undefined {
 }
 
 export interface UserRequestClassification {
-	readonly optionalToolIntent?: OptionalToolIntent;
+	readonly optionalToolIntent?: l2bPorts.OptionalToolIntentRef;
 	/** Not a clear no: the request may turn a kind of model on or off; ask the pool questions. */
 	readonly mayChangeModelPools: boolean;
 	readonly capabilitiesAuthorized: boolean;
@@ -189,17 +168,25 @@ interface StageValidation {
 
 interface StageExecutionScope {
 	readonly stage: ValidationStage;
-	readonly interruption: () => ObjectiveExecutionInterruptedError["reason"] | undefined;
+	readonly interruption: () => l2bPorts.ObjectiveInterruptionReason | undefined;
 }
-
-export type StageExecutionScopeSource = () => () => ObjectiveExecutionInterruptedError["reason"] | undefined;
+export type StageExecutionScopeSource = () => () => l2bPorts.ObjectiveInterruptionReason | undefined;
 
 /** A completed judgment remains history, but its former goal cannot publish new control. */
-export class SystemOneStageInterruptedError extends ObjectiveExecutionInterruptedError {
-	constructor(stage: ValidationStage, reason: ObjectiveExecutionInterruptedError["reason"]) {
-		super(reason);
-		this.message = `System One ${stage} result was superseded by a goal or session change.`;
-		this.name = "SystemOneStageInterruptedError";
+export class SystemOneStageInterruptedError extends Error {
+	readonly reason: l2bPorts.ObjectiveInterruptionReason;
+	static override [Symbol.hasInstance](value: unknown): boolean {
+		return value instanceof Error && value.name === "SystemOneStageInterruptedError" && "reason" in value;
+	}
+	constructor(stage: ValidationStage, reason: l2bPorts.ObjectiveInterruptionReason) {
+		const message = `System One ${stage} result was superseded by a goal or session change.`;
+		super(message);
+		const err = l2bPorts.getL2bRuntimePort().createStageInterruptedError(stage, reason);
+		err.message = message;
+		err.name = "SystemOneStageInterruptedError";
+		this.reason = reason;
+		// biome-ignore lint/correctness/noConstructorReturn: preserves instanceof ObjectiveExecutionInterruptedError
+		return err as unknown as SystemOneStageInterruptedError;
 	}
 }
 
@@ -585,7 +572,7 @@ export class SystemOneController {
 		options: {
 			capabilitiesPending?: boolean;
 			signal?: AbortSignal;
-			optionalTools?: OptionalToolRequestContext;
+			optionalTools?: l2bPorts.OptionalToolRequestContextRef;
 			optionalToolsOnly?: boolean;
 		} = {},
 	): Promise<UserRequestClassificationOutcome> {
@@ -605,8 +592,8 @@ export class SystemOneController {
 		const optionalTools = options.optionalTools;
 		const optionalToolsFit =
 			optionalTools !== undefined &&
-			userRequest.length <= MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS &&
-			optionalTools.candidates.length <= MAX_OPTIONAL_TOOL_INTENT_TOOLS;
+			userRequest.length <= l2bPorts.MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS &&
+			optionalTools.candidates.length <= l2bPorts.MAX_OPTIONAL_TOOL_INTENT_TOOLS;
 		if (optionalToolsFit)
 			Object.assign(
 				asked,
@@ -636,12 +623,14 @@ export class SystemOneController {
 		const { response, evaluationId } = evaluated;
 		const intentFloor = this.config.thresholds.choice.hard_gate_auto_confidence;
 		const optionalToolIntent = optionalTools
-			? optionalToolIntentFromAnswers(userRequest, optionalTools, response.answers, intentFloor)
+			? l2bPorts
+					.getL2bRuntimePort()
+					.optionalToolIntentFromAnswers(userRequest, optionalTools, response.answers, intentFloor)
 			: undefined;
 		if (evaluationId !== undefined) {
 			const trace =
 				optionalToolsFit && optionalTools
-					? traceOptionalToolJudgments(optionalTools, response.answers, intentFloor)
+					? l2bPorts.getL2bRuntimePort().traceOptionalToolJudgments(optionalTools, response.answers, intentFloor)
 					: [];
 			this.evaluationObserver?.settleOk(
 				evaluationId,
@@ -720,20 +709,20 @@ export class SystemOneController {
 	async evaluateModelPools(
 		request: string,
 		signal?: AbortSignal,
-	): Promise<{ change: ModelPoolChange; doubts: string[] }> {
+	): Promise<{ change: peerContracts.ModelPoolChange; doubts: string[] }> {
 		const state = {
 			user_request: this.projector.redactText(boundOwnerRequest(request.trim(), OWNER_REQUEST_CHARACTERS).text),
 		};
 		const pasted = carriesOwnerPaste(state.user_request);
 		const questions = modelPoolQuestions(pasted);
 		const first = await this.runStageValidation("intake", state, "read_only", [], questions, signal);
-		const change: ModelPoolChange = {};
+		const change: peerContracts.ModelPoolChange = {};
 		const doubts: string[] = [];
 		const followUps: QuestionPack = {};
-		const followUpDirections = new Map<ModelPool, boolean>();
+		const followUpDirections = new Map<peerContracts.ModelPool, boolean>();
 		const reasons: string[] = [];
 		const questionStates: SemanticQuestionState[] = [];
-		for (const pool of MODEL_POOLS) {
+		for (const pool of peerContracts.MODEL_POOLS) {
 			const questionId = `model_pool_${pool}`;
 			const answer = first.answers[questionId] as { choice?: unknown; confidence?: unknown } | undefined;
 			if (answer === undefined) continue;
@@ -971,7 +960,7 @@ export class SystemOneController {
 	): Promise<Record<string, unknown>> {
 		return this.runRouteChoice(
 			input.request,
-			{ [ROUTE_CHOICE_QUESTION_ID]: routeChoiceQuestion(input.options) },
+			{ [peerContracts.ROUTE_CHOICE_QUESTION_ID]: routeChoiceQuestion(input.options) },
 			input.options,
 			signal,
 		);
@@ -984,7 +973,7 @@ export class SystemOneController {
 	 * open answer is recorded without raising a doubt.
 	 */
 	async evaluateWorkerTaskFit(
-		input: WorkerTaskFitInput,
+		input: peerContracts.WorkerTaskFitInput,
 		signal?: AbortSignal,
 		options?: { readonly bound?: boolean },
 	): Promise<Record<string, unknown>> {
@@ -993,24 +982,24 @@ export class SystemOneController {
 			instructions: this.projector.redactText(input.instructions),
 			objective: this.projector.redactText(input.objective),
 		};
-		const ids = [WORKER_TASK_FIT_ADEQUATE_ID, WORKER_TASK_FIT_SUFFICIENT_ID] as const;
+		const ids = [l2bPorts.WORKER_TASK_FIT_ADEQUATE_ID, l2bPorts.WORKER_TASK_FIT_SUFFICIENT_ID] as const;
 		const batches = planEvaluationBatches({
 			count: ids.length,
 			model: this.config.model.production || SYSTEM_ONE_PINNED_MODEL,
 			empty: () => state,
 			withItem: (current) => current,
 			questionId: (index) => ids[index]!,
-			question: (index) => WORKER_TASK_FIT_QUESTIONS[ids[index]!],
+			question: (index) => l2bPorts.getL2bRuntimePort().workerTaskFitQuestions()[ids[index]!],
 		});
 		// Both judgments must read the same evidence under one evaluation identity.
-		if (batches.length !== 1) throw new ModelEvaluationBudgetError(WORKER_TASK_FIT_SUFFICIENT_ID);
+		if (batches.length !== 1) throw new ModelEvaluationBudgetError(l2bPorts.WORKER_TASK_FIT_SUFFICIENT_ID);
 		const { decision, answers, evaluationId } = await this.readStage(
 			"route_choice",
 			batches[0]!.state,
 			signal,
 			batches[0]!.questions,
 		);
-		const fit = decideWorkerTaskFit(answers);
+		const fit = l2bPorts.getL2bRuntimePort().decideWorkerTaskFit(answers);
 		const uncertain = fit.verdict === "open" && options?.bound !== false;
 		const question = `worker_task_fit:${sha256Json(input)}`;
 		const text = `${question}: ${fit.trace}`;
@@ -1041,12 +1030,16 @@ export class SystemOneController {
 		signal?: AbortSignal,
 	): Promise<Record<string, unknown>[]> {
 		const questionId = (index: number) =>
-			index === 0 ? ROUTE_CHOICE_QUESTION_ID : `${ROUTE_CHOICE_QUESTION_ID}_set_${index}`;
+			index === 0
+				? peerContracts.ROUTE_CHOICE_QUESTION_ID
+				: `${peerContracts.ROUTE_CHOICE_QUESTION_ID}_set_${index}`;
 		const questions: QuestionPack = Object.fromEntries(
 			input.optionSets.map((options, index) => [questionId(index), routeChoiceQuestion(options)]),
 		);
 		const answers = await this.runRouteChoice(input.request, questions, input.optionSets[0] ?? [], signal);
-		return input.optionSets.map((_options, index) => ({ [ROUTE_CHOICE_QUESTION_ID]: answers[questionId(index)] }));
+		return input.optionSets.map((_options, index) => ({
+			[peerContracts.ROUTE_CHOICE_QUESTION_ID]: answers[questionId(index)],
+		}));
 	}
 
 	/** The route-choice stage: one request, sealed with what the first question chose among `firstOptions`. */
@@ -1058,13 +1051,13 @@ export class SystemOneController {
 	): Promise<Record<string, unknown>> {
 		const { decision, answers, evaluationId } = await this.runStageValidation(
 			"route_choice",
-			{ request: this.projector.redactText(request.slice(0, MAX_ROUTE_CHOICE_REQUEST_CHARACTERS)) },
+			{ request: this.projector.redactText(request.slice(0, peerContracts.MAX_ROUTE_CHOICE_REQUEST_CHARACTERS)) },
 			"read_only",
 			[],
 			questions,
 			signal,
 		);
-		const first = answers[ROUTE_CHOICE_QUESTION_ID] as { choice?: unknown } | undefined;
+		const first = answers[peerContracts.ROUTE_CHOICE_QUESTION_ID] as { choice?: unknown } | undefined;
 		const chosen = firstOptions.find((option) => option.id === first?.choice);
 		this.sealDecision(decision, "evaluated", evaluationId, [
 			`chose ${chosen?.description.split(";")[0] ?? String(first?.choice)} at P=${String(choiceProbability(first))} of ${firstOptions.length} options`,
@@ -1077,10 +1070,16 @@ export class SystemOneController {
 		input: { readonly models: readonly { id: string; description: string }[] },
 		signal?: AbortSignal,
 	): Promise<Record<string, unknown>> {
-		return this.evaluatePerModel(input.models, lightweightQuestionId, "lightweight", signal, (index) => ({
-			type: "boolean",
-			instructions: `Is \`models.m${index}\` a lightweight variant built for speed and low cost (a flash, mini, lite, fast or spark variant) rather than a full-size model?`,
-		}));
+		return this.evaluatePerModel(
+			input.models,
+			peerContracts.lightweightQuestionId,
+			"lightweight",
+			signal,
+			(index) => ({
+				type: "boolean",
+				instructions: `Is \`models.m${index}\` a lightweight variant built for speed and low cost (a flash, mini, lite, fast or spark variant) rather than a full-size model?`,
+			}),
+		);
 	}
 
 	/** One Noul per model; every bounded question batch retains the entire comparison universe. */
@@ -1088,7 +1087,7 @@ export class SystemOneController {
 		input: { readonly models: readonly { id: string; description: string }[] },
 		signal?: AbortSignal,
 	): Promise<Record<string, unknown>> {
-		return this.evaluatePerModel(input.models, supersededQuestionId, "superseded", signal, (index) => ({
+		return this.evaluatePerModel(input.models, peerContracts.supersededQuestionId, "superseded", signal, (index) => ({
 			type: "boolean",
 			instructions: `Is a later version of the same model as \`models.m${index}\` among \`models\`?`,
 			criteria: {

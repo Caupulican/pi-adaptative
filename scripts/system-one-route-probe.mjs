@@ -11,10 +11,10 @@
 import { formatModelRef } from "../packages/coding-agent/src/core/models/model-identity.ts";
 import { ownerAuthPath } from "./lib/live-auth.mjs";
 import { getAgentDir } from "../packages/coding-agent/src/config.ts";
-import { AuthStorage } from "../packages/coding-agent/src/core/auth-storage.ts";
+import { AuthStorage } from "../packages/coding-agent/src/core/storage/auth-storage.ts";
 import { buildWorkerCapabilityRequest } from "../packages/coding-agent/src/core/expert-routing/request-builder.ts";
 import { ExpertSelectionService } from "../packages/coding-agent/src/core/expert-routing/service.ts";
-import { ModelRegistry } from "../packages/coding-agent/src/core/model-registry.ts";
+import { ModelRegistry } from "../packages/coding-agent/src/core/models/model-registry.ts";
 import { ModelAdaptationStore } from "../packages/coding-agent/src/core/models/adaptation-store.ts";
 import { FitnessStore } from "../packages/coding-agent/src/core/models/fitness-store.ts";
 import { liveSystemOneController } from "./system-one-live.mjs";

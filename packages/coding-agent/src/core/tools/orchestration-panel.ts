@@ -1,82 +1,36 @@
 import type { Component } from "@caupulican/pi-tui";
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@caupulican/pi-tui";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import {
+	FIXED_SECTIONS,
+	type FixedSectionId,
+	isFixedSection,
+	type OrchestrationPanelModel,
+	type OrchestrationPanelNotice,
+	type OrchestrationPanelRow,
+	type OrchestrationRowStatus,
+} from "../../kernel/tool-contracts/tool-helper-contracts.ts";
 import type { Theme, ThemeColor } from "../../presentation/theme-model.ts";
-import { renderTitleBadge, type TitleBadgeStatus } from "../../presentation/tool-title.ts";
+import { renderTitleBadge } from "../../presentation/tool-title.ts";
+
+export {
+	FIXED_SECTIONS,
+	type FixedSectionId,
+	isFixedSection,
+	type OrchestrationPanelModel,
+	type OrchestrationPanelNotice,
+	type OrchestrationPanelRow,
+	type OrchestrationRowStatus,
+};
+
 import type { GoalEvidenceKind, GoalEvidenceRef, Requirement } from "../goals/goal-state.ts";
 import { isTrustedGoalEvidence } from "../goals/goal-state.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import type { TaskStep } from "../tasks/task-state.ts";
 
-export type OrchestrationRowStatus =
-	| "pending"
-	| "queued"
-	| "running"
-	| "in_progress"
-	| "completed"
-	| "succeeded"
-	| "partial"
-	| "blocked"
-	| "failed"
-	| "timeout"
-	| "budget_exhausted"
-	| "cancelled"
-	| "canceled"
-	| "reviewed"
-	| "info";
-
-/** The headings this build draws for itself: identities the code groups and compares rows by, never the words drawn. */
-export const FIXED_SECTIONS = [
-	"requirements",
-	"evidence",
-	"taskSteps",
-	"checks",
-	"peerFindings",
-	"workers",
-	"backgroundTools",
-] as const;
-
-export type FixedSectionId = (typeof FIXED_SECTIONS)[number];
-
-const FIXED_SECTION_SET: ReadonlySet<string> = new Set(FIXED_SECTIONS);
-
-/** Whether a row's heading is one of the fixed identities rather than words its producer owns. */
-export function isFixedSection(section: string): section is FixedSectionId {
-	return FIXED_SECTION_SET.has(section);
-}
-
 /** The words of a heading: the catalogue's for a fixed identity, the producer's own words otherwise. */
 export function sectionHeading(section: string): string {
 	return isFixedSection(section) ? interfaceText().inspector.heading[section] : section;
-}
-
-export interface OrchestrationPanelRow {
-	status: OrchestrationRowStatus;
-	label: string;
-	/** The heading the row sits under: an identity the renderer groups rows by, drawn through `sectionHeading`. */
-	section?: string;
-	meta?: readonly string[];
-	details?: readonly string[];
-}
-
-export interface OrchestrationPanelNotice {
-	status: "info" | "success" | "warning" | "error";
-	text: string;
-}
-
-export interface OrchestrationPanelModel {
-	label: string;
-	action?: string;
-	status?: TitleBadgeStatus;
-	summary?: readonly string[];
-	rows?: readonly OrchestrationPanelRow[];
-	notices?: readonly OrchestrationPanelNotice[];
-	emptyText?: string;
-	hiddenRowCount?: number;
-	/** Full context shown beneath the title. Detailed inspector surfaces wrap this instead of truncating it. */
-	description?: string;
-	/** Preserve complete row/detail text across wrapped lines. Compact tool surfaces keep the legacy one-line form. */
-	wrapRows?: boolean;
 }
 
 interface RowStyle {

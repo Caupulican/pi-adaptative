@@ -32,6 +32,7 @@ import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { isCodeModeMutationTool, isCodeModeParallelDispatch, isCodeModeReadOnlyTool } from "../codemode/receipt.ts";
 import { projectToolData } from "../codemode/tool-data.ts";
 import { PATH_ALIAS_EXPANDER_SYMBOL, type PathAliasExpandableTool } from "../context/path-alias-tool-wrap.ts";
+import { registerToolSurfaceAdapters } from "../execution/runtime-ports.ts";
 import { executedCheck } from "../models/initiative-proof.ts";
 import { isUnchangedToolText } from "../security/untrusted-boundary.ts";
 import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
@@ -357,3 +358,5 @@ export async function startNestedCall(
 		},
 	};
 }
+
+registerToolSurfaceAdapters({ startNestedCall });

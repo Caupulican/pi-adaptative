@@ -8,8 +8,8 @@ import {
 } from "@caupulican/pi-ai/command-code-catalog";
 import { isTruthyEnvFlag } from "../../kernel/utils/environment-flags.ts";
 import { isOfflineModeEnabled } from "../../utils/managed-tool-policy.ts";
-import type { AuthStorage } from "../auth-storage.ts";
 import { cacheFile } from "../storage/agent-paths.ts";
+import type { AuthStorage } from "../storage/auth-storage.ts";
 import { VERSION } from "../storage/runtime-config.ts";
 import { withFileLock, writeFileAtomic } from "../util/atomic-file.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";

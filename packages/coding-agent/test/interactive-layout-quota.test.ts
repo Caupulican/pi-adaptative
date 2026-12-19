@@ -9,10 +9,9 @@ import { type AssistantMessage, CommandCodeAccountError, createEmptyUsage } from
 import { Container } from "@caupulican/pi-tui";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "../src/core/agent-session-contracts.ts";
-import { AuthStorage, InMemoryAuthStorageBackend, type OAuthCredential } from "../src/core/auth-storage.ts";
-import { ExhaustedProviderRegistry } from "../src/core/billing-failover-controller.ts";
 import { CacheClock } from "../src/core/cache-clock.ts";
-import { ModelRegistry } from "../src/core/model-registry.ts";
+import { ExhaustedProviderRegistry } from "../src/core/models/billing-failover-controller.ts";
+import { ModelRegistry } from "../src/core/models/model-registry.ts";
 import {
 	configuredUsageAccount,
 	effectiveAccountKey,
@@ -33,6 +32,7 @@ import {
 	accountUsageApiKey,
 	listAuthenticatedAccounts,
 } from "../src/core/provider-admission/usage-overview.ts";
+import { AuthStorage, InMemoryAuthStorageBackend, type OAuthCredential } from "../src/core/storage/auth-storage.ts";
 import * as configValues from "../src/core/util/resolve-config-value.ts";
 import * as quotaStatus from "../src/modes/interactive/components/usage-window-status.ts";
 import { MAX_QUOTA_WINDOW_AGE_WITHOUT_RESET_MS } from "../src/modes/interactive/components/usage-window-status.ts";

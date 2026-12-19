@@ -32,11 +32,10 @@ import { type GitSource, parseGitUrl } from "../utils/git.ts";
 import { isOfflineModeEnabled } from "../utils/managed-tool-policy.ts";
 import { canonicalizePath, isLocalPath, markPathIgnoredByCloudSync, resolvePath } from "../utils/paths.ts";
 import { getProcessWorkRun } from "../utils/work-directory.ts";
+import { discoverSkillFiles } from "./context/skill-discovery.ts";
 import { isExtensionPathAllowedForImport } from "./extension-import-authority.ts";
 import { resolveExtensionIndexEntry } from "./extensions/entry-resolution.ts";
 import { isStdoutTakenOver } from "./output-guard.ts";
-import { createResourceIgnoreMatcher } from "./resource-ignore.ts";
-import { collectResourceFilesRecursively, readResourceDirectory } from "./resource-traversal.ts";
 import { collectResourceProfileBlocks } from "./settings/resource-profile-blocks.ts";
 import {
 	isResourceOverridePattern,
@@ -50,10 +49,11 @@ import type {
 	ResourceProfileSettings,
 	Settings,
 } from "./settings/settings-schema.ts";
-import { discoverSkillFiles } from "./skill-discovery.ts";
 import { gitDir, npmDir } from "./storage/agent-paths.ts";
 import { CONFIG_DIR_NAME } from "./storage/runtime-config.ts";
 import { createRollingOutputBuffer } from "./util/exec.ts";
+import { createResourceIgnoreMatcher } from "./util/resource-ignore.ts";
+import { collectResourceFilesRecursively, readResourceDirectory } from "./util/resource-traversal.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface PackageManagerSettingsSource {

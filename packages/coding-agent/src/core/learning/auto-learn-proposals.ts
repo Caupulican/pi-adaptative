@@ -9,16 +9,17 @@
  */
 
 import { harnessLog } from "../../kernel/harness-log.ts";
-import type { RepoTier } from "../autonomy/repo-tier-policy.ts";
-import type { OwnerRulePolicy } from "../project-rules/durable-owner-rules.ts";
-import type { GatedWriteOutcome } from "../reflection-controller.ts";
+import type {
+	GatedWriteOutcomeContract as GatedWriteOutcome,
+	OwnerRulePolicy,
+	RepoTier,
+} from "../../kernel/l2a-policy-ports.ts";
+import type { AutoLearnSettings, ResolvedLearningPolicySettings } from "../../kernel/settings-contracts.ts";
+import { checkSkillEvolutionEligibility, isValidSkillName } from "../context/session-skill-policy.ts";
+import type { SkillInspectResult, SkillRepairInput, SkillRepairResult } from "../context/skill-repair.ts";
+import { MAX_ACTIVE_SKILL_BODY_BYTES, MAX_SKILL_DESCRIPTION_LENGTH, MAX_SKILL_NAME_LENGTH } from "../context/skills.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
-import { checkSkillEvolutionEligibility, isValidSkillName } from "../session-skill-policy.ts";
-import type { AutoLearnSettings, ResolvedLearningPolicySettings } from "../settings/settings-schema.ts";
-import type { SkillInspectResult, SkillRepairInput, SkillRepairResult } from "../skill-repair.ts";
-import { MAX_ACTIVE_SKILL_BODY_BYTES } from "../skill-vault.ts";
-import { MAX_SKILL_DESCRIPTION_LENGTH, MAX_SKILL_NAME_LENGTH } from "../skills.ts";
 import { utf8PrefixByBytes } from "../util/bounded-value.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import {

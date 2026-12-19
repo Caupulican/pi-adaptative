@@ -11,7 +11,7 @@ import { buildWorkerSystemPrompt } from "../src/core/delegation/worker-system-pr
 import {
 	deriveModelCapabilityProfile,
 	enforceModelCapabilitySystemPromptBudget,
-} from "../src/core/model-capability.ts";
+} from "../src/core/models/model-capability.ts";
 import { buildSystemPrompt } from "../src/core/system-prompt.ts";
 import { Agent } from "../src/kernel/agent.ts";
 import type {

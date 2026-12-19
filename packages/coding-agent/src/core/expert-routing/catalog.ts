@@ -6,9 +6,9 @@
 import type { Api, Model } from "@caupulican/pi-ai";
 import { getSupportedThinkingLevels } from "@caupulican/pi-ai/models";
 import { resolveCapabilityTier } from "../../kernel/capability-tier.ts";
-import { deriveModelCapabilityProfile } from "../model-capability.ts";
 import type { ModelAdaptationStore } from "../models/adaptation-store.ts";
 import type { FitnessStore } from "../models/fitness-store.ts";
+import { deriveModelCapabilityProfile } from "../models/model-capability.ts";
 import type { ModelPerfProfile } from "../models/perf-profile.ts";
 import { isMeteredSpend } from "../orchestration/risk-budget.ts";
 import type { WorkerModelPinPolicy } from "../orchestration/worker-model-pins.ts";

@@ -5,7 +5,7 @@
  * evaluation, and no path can pair one provider's endpoint with another provider's key.
  */
 
-import { interfaceText } from "../language/interface-text.ts";
+import { interfaceText } from "../../kernel/interface-text-port.ts";
 import { getSystemOneProviderDriver, type SystemOneProviderDriver } from "./provider-driver.ts";
 
 /** Which provider System One authenticates with. `auto` prefers the owner's TypeSafe key, then OpenRouter. */

@@ -8,16 +8,21 @@
  * (`settle`). The host composes them once per loaded session and ends them all with the returned unsubscribe.
  */
 
+import type { SessionNativeActivityPort } from "../../kernel/session-contracts.ts";
+import type { SessionWorkerState } from "../../kernel/session-work-state.ts";
 import { type AgentMessage, safeErrorMessage } from "../../kernel/types.ts";
-import type { AgentSession } from "../agent-session.ts";
 import { boundSessionTurnSpend, type SpendExcess } from "../cost/session-turn-spend-bound.ts";
+import { boundSessionTurnTimeViaPort } from "../execution/runtime-ports.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import type { WorkerRole } from "../orchestration/contracts.ts";
-import { observeSessionTurns } from "../session-turn-boundary.ts";
-import { boundSessionTurnTime } from "../session-turn-time-bound.ts";
+import {
+	observeSessionTurns,
+	type SessionTurnBoundaryHost,
+	type SessionTurnStopHost,
+} from "../orchestration/session-turn-boundary.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import type { BotTurnAccounting } from "./bot-turn-report.ts";
-import { BotTurnSupervision } from "./bot-turn-supervision.ts";
+import { BotTurnSupervision, type SupervisedSession } from "./bot-turn-supervision.ts";
 
 /**
  * One dollar ceiling over a bot's spend per request, with the setting that sets it (the owner's worker bound, the main
@@ -59,7 +64,17 @@ export interface BotSessionTurnPorts {
 
 /** Wires the per-turn owners of a loaded bot session; returns the unsubscribe, which also ends the supervision. */
 export function observeBotSessionTurns(
-	session: AgentSession,
+	session: SessionTurnBoundaryHost &
+		SessionTurnStopHost &
+		SupervisedSession & {
+			readonly nativeActivity: SessionNativeActivityPort & {
+				readonly foreground: SessionNativeActivityPort["foreground"] & {
+					readonly turnOrigin: { opening(): readonly AgentMessage[] };
+				};
+			};
+			getRecordedCompactionUsd(): number;
+			getSessionWorkState(): SessionWorkerState;
+		},
 	turns: BotTurnAccounting,
 	ports: BotSessionTurnPorts,
 ): () => void {
@@ -78,7 +93,7 @@ export function observeBotSessionTurns(
 		holdFailed,
 	});
 	// A turn is bounded in time as a worker's run is, by the owner's workerDelegation.maxWallClockMs as it is now.
-	const unsubscribeTime = boundSessionTurnTime(session, ports.timers, {
+	const unsubscribeTime = boundSessionTurnTimeViaPort(session, ports.timers, {
 		limitMs: () => ports.maxWallClockMs(),
 		onExceeded: (limitMs) => {
 			const reason = words().botTurnOverTime(agentId, String(Math.ceil(limitMs / 1000)));

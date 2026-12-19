@@ -23,16 +23,20 @@ import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { AgentState } from "../../kernel/types.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
-import type { BackgroundToolTaskRecord } from "../background-tool-task-controller.ts";
 import { captureWorkerReceiptOrigin, isWorkerReceiptAnchorCurrent } from "../delegation/worker-receipt-origin.ts";
+import type { BackgroundToolTaskRecord } from "../execution/background-tool-task-controller.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import { isGoalExecutionActive } from "../goals/goal-status.ts";
 import { nativeAgentIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
 import { getResumableHumanInputSnapshot } from "../orchestration/human-input.ts";
+import { ORDINARY_WORK_CONTINUATION_TYPE, ordinaryWorkContinuationRef } from "../orchestration/ordinary-work-policy.ts";
+import type {
+	ParentInputDelivery,
+	ParentInputDeliveryOptions,
+	ParentInputReceipt,
+} from "../orchestration/session-contracts.ts";
+import type { SessionCapabilities } from "../orchestration/session-standing.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
-import { ORDINARY_WORK_CONTINUATION_TYPE, ordinaryWorkContinuationRef } from "../ordinary-work-policy.ts";
-import type { ParentInputDelivery, ParentInputDeliveryOptions, ParentInputReceipt } from "../parent-input-delivery.ts";
-import type { SessionCapabilities } from "../session-standing.ts";
 import { resolveActiveWorkProactivitySettings } from "../settings/proactivity-lane-settings.ts";
 import type { ResolvedProactivitySettings } from "../settings/settings-schema.ts";
 import { getActiveSessionBranchEntries } from "../storage/session-snapshot.ts";

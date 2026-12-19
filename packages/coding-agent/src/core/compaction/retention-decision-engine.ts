@@ -12,12 +12,12 @@
  * from them through `noteTrace`, which reaches the session's evaluation recorder when one is given.
  */
 
+import type { SemanticDecisionEngine } from "../../kernel/decision/engine.ts";
+import type { DecisionResult } from "../../kernel/decision/evaluation.ts";
 import type { NoulDirection } from "../../kernel/decision/noul.ts";
 import type { Consequence, DecisionDefinition } from "../../kernel/decision/primitives.ts";
 import { createDecisionProgram } from "../../kernel/decision/program.ts";
-import type { SemanticDecisionEngine } from "../decision/engine.ts";
-import type { DecisionResult } from "../decision/evaluation.ts";
-import { type SemanticDecisionTrace, traceJudgmentsFromEvaluation } from "../system-one/semantic-evaluation-ledger.ts";
+import { getL2aPolicyRuntimePort, type SemanticDecisionTrace } from "../../kernel/l2a-policy-ports.ts";
 import type { DecisionEngine, DecisionEngineProgram, RetentionAnswer } from "./evidence-retention-planner.ts";
 
 interface RetentionQuestion {
@@ -116,7 +116,7 @@ export function createRetentionDecisionEngine(
 				answers,
 				model: evaluation.engine.model,
 				...(evaluationId !== undefined
-					? { evaluationId, judgments: traceJudgmentsFromEvaluation(evaluation) }
+					? { evaluationId, judgments: getL2aPolicyRuntimePort().traceJudgmentsFromEvaluation(evaluation) }
 					: {}),
 			};
 		},

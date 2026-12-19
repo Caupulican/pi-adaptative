@@ -11,7 +11,6 @@ import type { AgentContextPlan, AgentContextWire } from "../../kernel/index.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import type { EdgeClass, EdgeGrantView } from "../autonomy/edge-policy.ts";
 import type { CacheLaneGuard } from "../context/cache-lane-guard.ts";
-import type { ContextPipeline } from "../context-pipeline.ts";
 import type { ExecutionGrant } from "../orchestration/contracts.ts";
 import type { ParentExecutionPolicy } from "./parent-execution-context.ts";
 import type { WorkerExecutionPlan } from "./worker-execution-policy.ts";
@@ -109,7 +108,12 @@ export function filterWorkerEdgeGrants(
 
 export interface WorkerRequestPlannerDeps {
 	/** Read per request: the foreground builds its pipeline after the worker coordinator. */
-	getPipeline(): Pick<ContextPipeline, "planWorkerRequest">;
+	getPipeline(): {
+		planWorkerRequest(
+			input: Parameters<NonNullable<ParentExecutionPolicy["planWorkerRequest"]>>[0],
+			getEdgeGrants: () => readonly EdgeGrantView[],
+		): Promise<AgentContextPlan>;
+	};
 	readonly guard: CacheLaneGuard;
 	getEdgeGrants(): readonly EdgeGrantView[];
 }

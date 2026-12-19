@@ -27,6 +27,16 @@ export {
 } from "./goal-status.ts";
 
 import { isDeepStrictEqual } from "node:util";
+import type {
+	GoalBlockOrigin,
+	GoalClarification,
+	GoalClarificationCategory,
+	GoalClarificationStatus,
+	GoalEvidenceKind,
+	GoalEvidenceOutcome,
+	GoalEvidenceRef,
+	RequirementStatus,
+} from "../../kernel/goal-policy-contracts.ts";
 import { isNonNegativeSafeInteger, isPlainRecord, isPositiveSafeInteger, isStringArray } from "../util/value-guards.ts";
 import {
 	copyCompletionFindings,
@@ -57,18 +67,16 @@ import {
 } from "./requirement-proof.ts";
 
 export { isTrustedGoalEvidence } from "./requirement-proof.ts";
-
-export type RequirementStatus = "open" | "satisfied" | "blocked";
-/**
- * What an owner clarification asked for. Mirrors `HumanInputCategory`; clarification is INFORMATION
- * and never authority, so no category here widens what the execution charter allows.
- */
-export type GoalClarificationCategory = "information" | "ambiguous_requirement" | "blocked_by_user_decision";
-export type GoalClarificationStatus = "pending" | "answered" | "cancelled";
-/** `check` is host-only: the result of the harness rerunning a requirement's check at completion. */
-export type GoalEvidenceKind = "file" | "test" | "tool" | "user" | "finding" | "worker" | "check";
-export type GoalEvidenceOutcome = "succeeded" | "failed" | "canceled";
-export type GoalBlockOrigin = "system" | "agent";
+export type {
+	GoalBlockOrigin,
+	GoalClarification,
+	GoalClarificationCategory,
+	GoalClarificationStatus,
+	GoalEvidenceKind,
+	GoalEvidenceOutcome,
+	GoalEvidenceRef,
+	RequirementStatus,
+};
 
 export const MAX_GOAL_ID_LENGTH = 128;
 export const MAX_GOAL_OBJECTIVE_LENGTH = 4_000;
@@ -111,70 +119,25 @@ export interface GoalState {
 	lastProgressAt: string;
 	stallTurns: number;
 	blockedReason?: string;
-	/**
-	 * Who blocked the goal: `system` for a `system_stop_goal` block, `agent` for the goal tool's
-	 * `block_goal`. The reducer sets it on every block and drops it on every other status, so it is
-	 * durable across any number of later ledger events, which the bounded event history is not. Only a
-	 * blocked snapshot written before the field existed lacks it; readers fall back to the event scan.
-	 */
+	/** Who blocked the goal: `system` for a `system_stop_goal` block, `agent` for the goal tool's `block_goal`. The reducer sets it on every block and drops it on every other status, so it is durable across any number of later ledger events, which the bounded event history is not. Only a blocked snapshot written before the field existed lacks it; readers fall back to the event scan. */
 	blockedBy?: GoalBlockOrigin;
-	/**
-	 * Cumulative continuation turns submitted for this goal across EVERY `continueGoalLoop`
-	 * invocation for its lifetime (idle-driven auto-continues and manual continues alike) —
-	 * durable via goal-state persistence, so it survives process restarts and idle cycles.
-	 * Optional because snapshots persisted before this field existed carry no value; treat
-	 * `undefined` as `0` everywhere it is read.
-	 */
+	/** Cumulative continuation turns submitted for this goal across EVERY `continueGoalLoop` invocation for its lifetime (idle-driven auto-continues and manual continues alike) — durable via goal-state persistence, so it survives process restarts and idle cycles. Optional because snapshots persisted before this field existed carry no value; treat `undefined` as `0` everywhere it is read. */
 	continuationTurnsUsed?: number;
-	/**
-	 * Observed cumulative active milliseconds owned by foreground execution leases, including
-	 * continuation passes and work after mid-run goal creation. Idle gaps and unrelated work are
-	 * excluded. Same undefined-as-0 note as `continuationTurnsUsed`.
-	 */
+	/** Observed cumulative active milliseconds owned by foreground execution leases, including continuation passes and work after mid-run goal creation. Idle gaps and unrelated work are excluded. Same undefined-as-0 note as `continuationTurnsUsed`. */
 	continuationWallClockMs?: number;
-	/**
-	 * Observed cumulative USD attributed to this goal's own foreground provider responses. Deliberately
-	 * excludes worker/subagent spend, which is reported separately. Same backward-compat note.
-	 */
+	/** Observed cumulative USD attributed to this goal's own foreground provider responses. Deliberately excludes worker/subagent spend, which is reported separately. Same backward-compat note. */
 	continuationSpendUsd?: number;
-	/**
-	 * Observed cumulative USD attributed to WORKER/SUBAGENT spend for this goal's lanes (in-process worker
-	 * usage via `addSpawnedUsage`, out-of-process managed-worker usage via the advisory
-	 * usage claim of the lane's terminal report) — the counterpart this goal's OWN model spend excludes (see
-	 * {@link continuationSpendUsd}). Populated by the runtime that sums lane spend by goalId; this
-	 * field is only the durable slot. Same backward-compat/undefined-as-0 note as the other
-	 * continuation accounting fields. This is advisory telemetry, not an implicit execution limit.
-	 */
+	/** Observed cumulative USD attributed to WORKER/SUBAGENT spend for this goal's lanes (in-process worker usage via `addSpawnedUsage`, out-of-process managed-worker usage via the advisory usage claim of the lane's terminal report) — the counterpart this goal's OWN model spend excludes (see {@link continuationSpendUsd}). Populated by the runtime that sums lane spend by goalId; this field is only the durable slot. Same backward-compat/undefined-as-0 note as the other continuation accounting fields. This is advisory telemetry, not an implicit execution limit. */
 	continuationWorkerSpendUsd?: number;
 	/** Durable acceptance override; avoids depending on an unbounded historical event scan. */
 	acceptanceOverride?: boolean;
-	/**
-	 * Consecutive unrecovered system failure count. Reset only on trusted actual progress
-	 * or explicit owner resume. Unverified progress, adding/reopening requirements, and alternating
-	 * error strings do not reset this counter.
-	 */
+	/** Consecutive unrecovered system failure count. Reset only on trusted actual progress or explicit owner resume. Unverified progress, adding/reopening requirements, and alternating error strings do not reset this counter. */
 	systemFailureStreak?: number;
-	/**
-	 * Runaway/stagnant stop reasons that already received their one automatic recovery since the last
-	 * owner intervention. Bounded by {@link MAX_CONSUMED_RUNAWAY_SIGNATURES}; only an owner resume
-	 * clears it (automatic resumes, provider successes and evidence never do), so a signature that
-	 * stops the run again stays blocked until the owner prompts, and alternating signatures cannot
-	 * re-earn recovery.
-	 */
+	/** Runaway/stagnant stop reasons that already received their one automatic recovery since the last owner intervention. Bounded by {@link MAX_CONSUMED_RUNAWAY_SIGNATURES}; only an owner resume clears it (automatic resumes, provider successes and evidence never do), so a signature that stops the run again stays blocked until the owner prompts, and alternating signatures cannot re-earn recovery. */
 	consumedRunawaySignatures?: readonly string[];
-	/**
-	 * Owner clarifications correlated to this objective, newest last and bounded by
-	 * {@link MAX_GOAL_CLARIFICATIONS}. Durable so a clarification asked before a compaction or a
-	 * restart is still known to the continuation that runs after it. Optional: snapshots persisted
-	 * before clarification correlation existed carry none.
-	 */
+	/** Owner clarifications correlated to this objective, newest last and bounded by {@link MAX_GOAL_CLARIFICATIONS}. Durable so a clarification asked before a compaction or a restart is still known to the continuation that runs after it. Optional: snapshots persisted before clarification correlation existed carry none. */
 	clarifications?: readonly GoalClarification[];
-	/**
-	 * The last refusal of this goal's completion: the fingerprint of what was judged, the failed gates and
-	 * `count`, how many refusals in a row failed the same set of gates. Every completion request reruns the
-	 * code checks on current state; System One is asked again only when what it reads changed (an
-	 * unchanged resubmission replays its last judgment), and a repeat never latches an owner question.
-	 */
+	/** The last refusal of this goal's completion: the fingerprint of what was judged, the failed gates and `count`, how many refusals in a row failed the same set of gates. Every completion request reruns the code checks on current state; System One is asked again only when what it reads changed (an unchanged resubmission replays its last judgment), and a repeat never latches an owner question. */
 	lastCompletionRejection?: GoalCompletionRejection;
 }
 
@@ -186,32 +149,13 @@ export interface GoalCompletionRejection {
 	findingsOmitted?: number;
 	evidence?: GoalCompletionEvidence;
 	evidenceUnavailable?: string;
-	/**
-	 * The failed gate ids, sorted and unique ({@link completionGateSet}). Optional: refusals persisted before the
-	 * repeat count was keyed by gates carry none.
-	 */
+	/** The failed gate ids, sorted and unique ({@link completionGateSet}). Optional: refusals persisted before the repeat count was keyed by gates carry none. */
 	gateSet?: readonly string[];
 	/** Refusals in a row that failed this same set of gates. */
 	count: number;
 }
 
-/** One owner question correlated to this objective, and the owner's own answer to it. */
-export interface GoalClarification {
-	requestId: string;
-	category: GoalClarificationCategory;
-	/** Display text of what was asked (header + question), bounded at write time. */
-	question: string;
-	status: GoalClarificationStatus;
-	requestedAt: string;
-	answeredAt?: string;
-	/** Bounded summary of the owner's answer; the exact answer lives in the human-input snapshot. */
-	answerSummary?: string;
-}
-
-/**
- * An observational command whose result proves a requirement, rerun by the harness at completion.
- * It must pass the read-only shell line (it observes, never changes), so running it is safe.
- */
+/** An observational command whose result proves a requirement, rerun by the harness at completion. It must pass the read-only shell line (it observes, never changes), so running it is safe. */
 export interface RequirementCheck {
 	command: string;
 	/** Exit code that means the requirement holds. Default 0. */
@@ -237,43 +181,12 @@ export interface Requirement {
 	blockedReason?: string;
 	createdAt: string;
 	updatedAt: string;
-	/**
-	 * LaneId of a worker dispatched against this requirement (set by the `dispatch_worker` event).
-	 * Recording a binding never satisfies the requirement by itself -- the worker's own completion
-	 * later populates `"worker"`-kind evidence and prompts an explicit `satisfy_requirement` pass.
-	 */
+	/** LaneId of a worker dispatched against this requirement (set by the `dispatch_worker` event). Recording a binding never satisfies the requirement by itself -- the worker's own completion later populates `"worker"`-kind evidence and prompts an explicit `satisfy_requirement` pass. */
 	boundLaneId?: string;
 	/** IDs of requirements that must be satisfied before dispatch. */
 	dependencies?: readonly string[];
-	/**
-	 * ISO timestamp of the moment `boundLaneId` was most recently bound to a REAL lane -- the clock
-	 * the never-hang wait-timeout (`evaluateGoalContinuation`'s `worker_wait_timeout` reasonCode)
-	 * reads to detect a worker that has hung past `maxWorkerWaitMs`. Stamped ONLY when a
-	 * `dispatch_worker` event carries a lane id; a declined dispatch (no lane) leaves this field
-	 * untouched, so no clock starts for a worker that never actually launched.
-	 */
+	/** ISO timestamp of the moment `boundLaneId` was most recently bound to a REAL lane -- the clock the never-hang wait-timeout (`evaluateGoalContinuation`'s `worker_wait_timeout` reasonCode) reads to detect a worker that has hung past `maxWorkerWaitMs`. Stamped ONLY when a `dispatch_worker` event carries a lane id; a declined dispatch (no lane) leaves this field untouched, so no clock starts for a worker that never actually launched. */
 	boundAt?: string;
-}
-
-export interface GoalEvidenceRef {
-	id: string;
-	kind: GoalEvidenceKind;
-	summary: string;
-	uri?: string;
-	/**
-	 * Whether the host checked the evidence's origin and kind-specific proof at add_evidence time.
-	 * A model-selected kind never grants trust, including "user". Undefined denotes an unchecked ref.
-	 */
-	verified?: boolean;
-	/** Host-observed operation outcome; verifying a failure receipt does not turn it into a success. */
-	outcome?: GoalEvidenceOutcome;
-	/** A direct host check measured outside a worker generation. Older receipts omit this provenance. */
-	directHostCheck?: true;
-	/** Worker generation whose host measurement produced this receipt, when applicable. */
-	sourceAttemptId?: string;
-	/** Host-only scope of a requirement check or accepted worker result. */
-	requirementKey?: string;
-	createdAt: string;
 }
 
 /** A provider model by its provider and id, as the model registry finds it. */
@@ -306,10 +219,7 @@ export type GoalEvent =
 			id: string;
 			/** Instructions the worker was (or will be) dispatched with. */
 			instructions: string;
-			/**
-			 * LaneId returned by the tool-layer dispatch side effect. Undefined when that side effect
-			 * is unwired/stubbed -- the binding is then recorded with no lane target yet.
-			 */
+			/** LaneId returned by the tool-layer dispatch side effect. Undefined when that side effect is unwired/stubbed -- the binding is then recorded with no lane target yet. */
 			laneId?: string;
 			now: string;
 	  }
@@ -763,12 +673,7 @@ function updateRequirement(state: GoalState, id: string, update: (requirement: R
 	state.requirements = requirements;
 }
 
-/**
- * Keeps the clarification ledger within {@link MAX_GOAL_CLARIFICATIONS}. Settled entries are dropped
- * oldest-first so a question still waiting on the owner survives. A ledger that is entirely pending
- * cannot occur while an unanswered question holds control, but the bound is durable and has to hold
- * regardless; the oldest entry then goes, and its exact text is still in the human-input snapshot.
- */
+/** Keeps the clarification ledger within {@link MAX_GOAL_CLARIFICATIONS}. Settled entries are dropped oldest-first so a question still waiting on the owner survives. A ledger that is entirely pending cannot occur while an unanswered question holds control, but the bound is durable and has to hold regardless; the oldest entry then goes, and its exact text is still in the human-input snapshot. */
 function boundGoalClarifications(clarifications: readonly GoalClarification[]): readonly GoalClarification[] {
 	if (clarifications.length <= MAX_GOAL_CLARIFICATIONS) return clarifications;
 	const kept = [...clarifications];

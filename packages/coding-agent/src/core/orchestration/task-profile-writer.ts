@@ -5,9 +5,9 @@ import type { Api, Model } from "@caupulican/pi-ai/types";
 import { sameElements } from "@caupulican/pi-ai/value-guards";
 import { isPathWithinScope } from "../../kernel/path-scope.ts";
 import { PACKED_TOOL_OUTPUT_TOOLS } from "../context/tool-output-packer.ts";
-import { intersectPathScopes, resolveWorkerWorkspacePath } from "../delegation/worker-machine-scope.ts";
-import type { ModelRegistry } from "../model-registry.ts";
+import type { ModelRegistry } from "../models/model-registry.ts";
 import { RuntimeGenerationAdmissionError, runtimeGenerationAdmission } from "../util/runtime-generation-admission.ts";
+import { intersectPathScopes, resolveWorkerWorkspacePath } from "../util/worker-machine-scope.ts";
 import type { OrchestrationModelBinding, OrchestrationProfile, OrchestrationThinkingLevel } from "./contracts.ts";
 import { MAX_ORCHESTRATION_DESCRIPTION_LENGTH } from "./contracts.ts";
 import {

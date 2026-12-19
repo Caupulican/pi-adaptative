@@ -2,13 +2,13 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { captureBackgroundToolImages } from "../src/core/background-tool-images.ts";
 import {
 	createFileArtifactStore,
 	createInMemoryArtifactStore,
 	createLineageArtifactStore,
 	readArtifactRefs,
 } from "../src/core/context/context-artifacts.ts";
+import { captureBackgroundToolImages } from "../src/core/execution/background-tool-images.ts";
 
 const write = { kind: "tool_output", content: "captured", createdAtTurn: 1, reproducible: true } as const;
 

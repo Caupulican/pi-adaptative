@@ -6,12 +6,16 @@
  */
 
 import { randomUUID } from "node:crypto";
+import {
+	type HarnessNoticeKind,
+	type HarnessNoticeObservation,
+	wordedNotice,
+} from "../../kernel/harness-notice-contracts.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { EdgeClass } from "../autonomy/edge-policy.ts";
-import type { OrdinaryWorkStatusSnapshot } from "../autonomy-status/ordinary-work.ts";
 import type { ChannelChoice, ChannelProvider } from "../gateways/channel-provider.ts";
-import { type HarnessNoticeKind, type HarnessNoticeObservation, wordedNotice } from "../harness-notice.ts";
 import { englishText, type InterfaceText } from "../language/interface-text.ts";
+import type { OrdinaryWorkStatusSnapshot } from "../operator-projection/ordinary-work-status.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { shippedChannelDiagnostic } from "./built-in-providers.ts";

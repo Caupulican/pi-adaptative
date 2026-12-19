@@ -1,17 +1,19 @@
-/**
- * Hands-off routine intake. After an owner turn settles, the host reads the owner's own new words once: an explicit
- * standing clock wakes this session. One-time and conditional requests use a read-only worker. Both go through the
- * routine owner with a single accounted spending allowance per pass. Every decision is
- * final in the store write that records it, before the owner is told; the owner is told each one exactly once, with
- * their next turn, from the recorded decision alone.
- */
+/** Hands-off routine intake. After an owner turn settles, the host reads the owner's own new words once: an explicit standing clock wakes this session. One-time and conditional requests use a read-only worker. Both go through the routine owner with a single accounted spending allowance per pass. Every decision is final in the store write that records it, before the owner is told; the owner is told each one exactly once, with their next turn, from the recorded decision alone. */
 import { randomUUID } from "node:crypto";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { strictCanonicalDigest } from "../../kernel/canonical.ts";
+import type { DecisionOptions, SemanticDecisionEngine } from "../../kernel/decision/engine.ts";
 import { readNoul } from "../../kernel/decision/noul.ts";
 import { createDecisionProgram } from "../../kernel/decision/program.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import {
+	type HarnessNoticeKind,
+	type HarnessNoticeObservation,
+	type WordedNotice,
+	wordedNotice,
+} from "../../kernel/harness-notice-contracts.ts";
 import { claimThenEffect } from "../../kernel/outbox.ts";
+import { logProviderLanePark, providerAdmissionRefusalOf } from "../../kernel/provider-admission-refusal.ts";
 import {
 	countsAgainstDollars,
 	RequestSpendBudget,
@@ -19,13 +21,7 @@ import {
 	referenceCountsAgainstDollars,
 	type SpendBilling,
 } from "../cost/request-spend-budget.ts";
-import type { DecisionOptions, SemanticDecisionEngine } from "../decision/engine.ts";
-import {
-	type HarnessNoticeKind,
-	type HarnessNoticeObservation,
-	type WordedNotice,
-	wordedNotice,
-} from "../harness-notice.ts";
+import type { SessionSemanticUsageDelivery } from "../cost/semantic-usage-delivery.ts";
 import {
 	locateOwnerQuote,
 	normalizeOwnerRanges,
@@ -38,9 +34,8 @@ import {
 	type SessionJudgmentHost,
 	sessionJudgment,
 } from "../memory/knowledge-judgment-runner.ts";
+import type { ParentInputDelivery } from "../orchestration/session-contracts.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
-import type { ParentInputDelivery } from "../parent-input-delivery.ts";
-import { logProviderLanePark, providerAdmissionRefusalOf } from "../provider-admission/refusal.ts";
 import { boundedRedactedDiagnosticText, hasMaskableSecretText } from "../security/secret-text.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { hostTimeZone } from "./calendar-schedule.ts";
@@ -175,6 +170,7 @@ export interface RoutineIntakeStatus {
 }
 
 export interface RoutineIntakeDeps extends SessionJudgmentHost {
+	usageOwner(): SessionSemanticUsageDelivery;
 	readonly parentSessionId: string;
 	readonly store: Pick<
 		RoutineStorePort,
@@ -188,10 +184,7 @@ export interface RoutineIntakeDeps extends SessionJudgmentHost {
 	model(): Model<Api> | undefined;
 	systemOne(): SemanticDecisionEngine | undefined;
 	maxEstimatedUsd(): number | undefined;
-	/**
-	 * The model registry's billing: the intake's dollar limits then count metered (API) spend only, and a subscription's
-	 * intake is held by its usage windows instead; every spend counts without it.
-	 */
+	/** The model registry's billing: the intake's dollar limits then count metered (API) spend only, and a subscription's intake is held by its usage windows instead; every spend counts without it. */
 	readonly billing?: SpendBilling;
 	isForegroundBusy(): boolean;
 	/** Foreground activity: every change that can end a busy foreground. */
@@ -204,11 +197,7 @@ export interface RoutineIntakeDeps extends SessionJudgmentHost {
 	/** Whether the session's transcript already holds the parent input with this delivery id. */
 	isDelivered(deliveryId: string): boolean;
 	observeHarnessNotice?(kind: HarnessNoticeKind, read: () => HarnessNoticeObservation | undefined): void;
-	/**
-	 * The workflow paths this session's live CI sources watch, as the attempts they delivered carry them (the source's
-	 * repository view); empty until one was delivered, undefined while no CI source of this session is live. Without a
-	 * list, a request naming a workflow file is refused.
-	 */
+	/** The workflow paths this session's live CI sources watch, as the attempts they delivered carry them (the source's repository view); empty until one was delivered, undefined while no CI source of this session is live. Without a list, a request naming a workflow file is refused. */
 	ciWorkflowPaths?(): readonly string[] | undefined;
 	warn(message: string): void;
 }
@@ -222,10 +211,7 @@ interface Configuration {
 type IntakeRequestOptions = Required<Pick<DecisionOptions, "budget" | "origin">>;
 type PassCounts = { sources: number; created: number; refused: number };
 
-/**
- * No timer or listener survives stop, and stop joins the pass and the announcement in flight. The pass in flight and
- * every notice not yet accepted are retained in the routine store and resume after restart.
- */
+/** No timer or listener survives stop, and stop joins the pass and the announcement in flight. The pass in flight and every notice not yet accepted are retained in the routine store and resume after restart. */
 export class RoutineIntake {
 	private readonly deps: RoutineIntakeDeps;
 	private active = false;
@@ -237,10 +223,7 @@ export class RoutineIntake {
 	private failures: { operationId: string; count: number } | undefined;
 	private last: RoutineIntakeOutcome | undefined;
 	private judge: SessionJudgment | undefined;
-	/**
-	 * The newest owner source this runtime finished with. The store keeps a bounded number of sessions; when another
-	 * session's progress displaced this one's, intake still never reads these sources again while it runs.
-	 */
+	/** The newest owner source this runtime finished with. The store keeps a bounded number of sessions; when another session's progress displaced this one's, intake still never reads these sources again while it runs. */
 	private floor: number | undefined;
 	/** A notice could not be saved: only an outside change (owner words, activity, spending) tries again. */
 	private announceBlocked = false;
@@ -250,10 +233,7 @@ export class RoutineIntake {
 		this.deps = deps;
 	}
 
-	/**
-	 * A persisted session first met by intake starts after its newest owner source, so earlier words are never read
-	 * as new requests; a session persisted later starts from its first source.
-	 */
+	/** A persisted session first met by intake starts after its newest owner source, so earlier words are never read as new requests; a session persisted later starts from its first source. */
 	start(): void {
 		if (this.active) return;
 		this.active = true;
@@ -303,10 +283,7 @@ export class RoutineIntake {
 		};
 	}
 
-	/**
-	 * The model's clock tool call supplies a proposal directly. It needs the owner's current request and the same
-	 * independent intent check as automatic intake, without rerunning the extractor or asking again on each wake.
-	 */
+	/** The model's clock tool call supplies a proposal directly. It needs the owner's current request and the same independent intent check as automatic intake, without rerunning the extractor or asking again on each wake. */
 	async admitSessionClock(
 		command: SessionClockCommand,
 		sourceIds: readonly string[],
@@ -651,14 +628,7 @@ export class RoutineIntake {
 		}
 	}
 
-	/**
-	 * Opens the next pass over the owner's unread sources, oldest first: at most four complete, secret-free sources of
-	 * this session within one character bound. Sources that were in the model's context when it saved a routine with the
-	 * tool, copies from another session, secret-bearing or oversized sources, and sources whose stated words carry no
-	 * timing the host grammar reads (no request could compile from them) are passed over unread; the owner is told once
-	 * when a source that states timing is skipped for a secret or its size. The batch is retained before any request
-	 * starts.
-	 */
+	/** Opens the next pass over the owner's unread sources, oldest first: at most four complete, secret-free sources of this session within one character bound. Sources that were in the model's context when it saved a routine with the tool, copies from another session, secret-bearing or oversized sources, and sources whose stated words carry no timing the host grammar reads (no request could compile from them) are passed over unread; the owner is told once when a source that states timing is skipped for a secret or its size. The batch is retained before any request starts. */
 	private open(): RoutineIntakeBatch | undefined {
 		const state = this.state();
 		const through = this.through(state) ?? -1;
@@ -713,11 +683,7 @@ export class RoutineIntake {
 		return batch;
 	}
 
-	/**
-	 * Extracts once per pass (retained), then decides each request at most once, each decision in its own write. A
-	 * request whose branch moved while it was judged stays undecided for the next pass. Once every request is decided,
-	 * or the pass's allowance is spent, the pass ends in one write that also keeps every notice it owes.
-	 */
+	/** Extracts once per pass (retained), then decides each request at most once, each decision in its own write. A request whose branch moved while it was judged stays undecided for the next pass. Once every request is decided, or the pass's allowance is spent, the pass ends in one write that also keeps every notice it owes. */
 	private async decide(
 		opened: RoutineIntakeBatch,
 		model: Model<Api>,
@@ -759,11 +725,7 @@ export class RoutineIntake {
 		if (batch.requests?.every((intake) => intake.outcome)) this.close(batch);
 	}
 
-	/**
-	 * Ends a pass in one write: its sources are finished, any undecided request is refused for `undecided` (a pass that
-	 * cannot finish), and the notices it owes are kept until the transcript accepts them. A pass that ends before its
-	 * extraction tells the owner once that its sources were not read.
-	 */
+	/** Ends a pass in one write: its sources are finished, any undecided request is refused for `undecided` (a pass that cannot finish), and the notices it owes are kept until the transcript accepts them. A pass that ends before its extraction tells the owner once that its sources were not read. */
 	private close(batch: RoutineIntakeBatch, undecided?: string, unread?: RoutineIntakeNoticeReason): void {
 		const requests = batch.requests?.map((intake) =>
 			intake.outcome || undecided === undefined
@@ -781,14 +743,7 @@ export class RoutineIntake {
 		if (!requests && unread !== undefined) this.notice(() => routineIntakeHarnessNotice(unread));
 	}
 
-	/**
-	 * With System One bound, each source passes its pre-gate first; one extraction request covers every remaining
-	 * source. A proposal survives only when both excerpts are the owner's stated (not shown) words of at least two words
-	 * each and the instruction is more than the timing words; the host grammar, reading the whole stated message, must
-	 * then derive exactly the proposed timing from the timing excerpt, or the request is dropped and the owner told.
-	 * Pasted ranges reach neither the gate nor the extraction. The routine prompt is the owner's original instruction
-	 * span, and its identity is the grounded spans' offsets. At most two requests per source are kept or dropped.
-	 */
+	/** With System One bound, each source passes its pre-gate first; one extraction request covers every remaining source. A proposal survives only when both excerpts are the owner's stated (not shown) words of at least two words each and the instruction is more than the timing words; the host grammar, reading the whole stated message, must then derive exactly the proposed timing from the timing excerpt, or the request is dropped and the owner told. Pasted ranges reach neither the gate nor the extraction. The routine prompt is the owner's original instruction span, and its identity is the grounded spans' offsets. At most two requests per source are kept or dropped. */
 	private async extract(
 		batch: RoutineIntakeBatch,
 		model: Model<Api>,
@@ -905,12 +860,7 @@ export class RoutineIntake {
 		return { requests, dropped };
 	}
 
-	/**
-	 * Decides one request. Undefined when the owner's branch moved while it was judged: the next pass decides it again,
-	 * and a source no longer on the branch passes. A consumed origin is never judged again: its live routine is the
-	 * decision, a deleted one passes. A request that is not explicit passes silently; an explicit one the host could not
-	 * schedule faithfully or within its bounds is refused with a notice.
-	 */
+	/** Decides one request. Undefined when the owner's branch moved while it was judged: the next pass decides it again, and a source no longer on the branch passes. A consumed origin is never judged again: its live routine is the decision, a deleted one passes. A request that is not explicit passes silently; an explicit one the host could not schedule faithfully or within its bounds is refused with a notice. */
 	private async decideRequest(
 		intake: RoutineIntakeRequest,
 		engine: SemanticDecisionEngine,
@@ -1033,12 +983,7 @@ export class RoutineIntake {
 			: { kind: "passed" };
 	}
 
-	/**
-	 * Tells the owner every recorded decision still owed, oldest first, with their next turn: one notice per decision,
-	 * whose identity and payload derive from the record, at the branch the session is on now. A notice the transcript
-	 * already holds is only marked; one whose branch moved while it waited is tried again at once, a bounded number of
-	 * times; any other failure waits for the owner's next activity.
-	 */
+	/** Tells the owner every recorded decision still owed, oldest first, with their next turn: one notice per decision, whose identity and payload derive from the record, at the branch the session is on now. A notice the transcript already holds is only marked; one whose branch moved while it waited is tried again at once, a bounded number of times; any other failure waits for the owner's next activity. */
 	private async announce(signal: AbortSignal): Promise<void> {
 		let attempts = 0;
 		while (!this.announceBlocked && !signal.aborted) {
@@ -1158,10 +1103,7 @@ function substantial(text: string): boolean {
 	return (text.match(/[\p{L}\p{N}]+/gu)?.length ?? 0) >= MIN_QUOTE_WORDS;
 }
 
-/**
- * The owner's message as the paid pre-gate and extraction read it: every pasted range is replaced by a marker, so
- * pasted text, which can never ground a request, is neither paid for nor read as the owner's words.
- */
+/** The owner's message as the paid pre-gate and extraction read it: every pasted range is replaced by a marker, so pasted text, which can never ground a request, is neither paid for nor read as the owner's words. */
 function typedWords(owner: OwnerWords): string {
 	let text = "";
 	let from = 0;

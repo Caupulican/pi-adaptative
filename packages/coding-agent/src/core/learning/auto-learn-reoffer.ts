@@ -23,7 +23,7 @@ export interface AutoLearnReofferPorts {
 	eligible: boolean;
 	retentionWarningAfterMs?: number;
 	handoffs: AutoLearnHandoffStore;
-	applyProposals(set: AutoLearnProposalSet, runId: string): Promise<AutoLearnReportEntry[]>;
+	applyProposals(set: AutoLearnProposalSet, runId: string): Promise<readonly AutoLearnReportEntry[]>;
 	now?: () => number;
 }
 
@@ -105,7 +105,7 @@ export async function reofferAutoLearnProposals(ports: AutoLearnReofferPorts): P
 		} else {
 			try {
 				if (record.skillBaselines) bindAutoLearnSkillBaselines(parsed.set, record.skillBaselines);
-				record.entries = await ports.applyProposals(parsed.set, runId);
+				record.entries = [...(await ports.applyProposals(parsed.set, runId))];
 				record.status = "reported";
 				record.detail = `re-offered at the startup of session ${ports.sessionId}${wasDetail ? ` (originally: ${wasDetail})` : ""}`;
 				delete record.unappliedProposals;

@@ -8,7 +8,7 @@
  * session's watches ({@link SessionArmingNotes.release}) queues it once no stop waits, or drops it when a stop applied
  * since ended the work of its call. In memory, as the note is: a restart tells none.
  */
-import type { SteeredMessage } from "../parent-input-steer.ts";
+import type { SteeredMessage } from "../orchestration/session-contracts.ts";
 
 interface ArmingNote {
 	/** When the call the note follows began, on `OWNER_STOP_CLOCK`. */

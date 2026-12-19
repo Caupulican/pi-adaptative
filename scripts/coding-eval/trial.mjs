@@ -5,21 +5,21 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { AuthStorage } from "../../packages/coding-agent/src/core/auth-storage.ts";
+import { AuthStorage } from "../../packages/coding-agent/src/core/storage/auth-storage.ts";
 import { retainedWorkerTaskSpend } from "../../packages/coding-agent/src/core/cost/worker-task-spend.ts";
 import { isLocalExecutionModel } from "../../packages/coding-agent/src/core/models/model-endpoint.ts";
 import { MODEL_POOL_POLICY_CUSTOM_TYPE } from "../../packages/coding-agent/src/core/model-router/owner-model-policy.ts";
 import { ownerSessionStorageRoots } from "../../packages/coding-agent/src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../../packages/coding-agent/src/kernel/session/session-manager.ts";
-import { ModelRegistry } from "../../packages/coding-agent/src/core/model-registry.ts";
+import { ModelRegistry } from "../../packages/coding-agent/src/core/models/model-registry.ts";
 import {
 	attemptModelBinding,
 	terminalAttemptStatus,
 } from "../../packages/coding-agent/src/core/orchestration/task-runtime-state.ts";
 import { DefaultResourceLoader } from "../../packages/coding-agent/src/core/resource-loader.ts";
 import { createAgentSession } from "../../packages/coding-agent/src/core/sdk.ts";
-import { SettingsManager } from "../../packages/coding-agent/src/core/settings-manager.ts";
-import { loadSkillsFromDir } from "../../packages/coding-agent/src/core/skills.ts";
+import { SettingsManager } from "../../packages/coding-agent/src/core/settings/settings-manager.ts";
+import { loadSkillsFromDir } from "../../packages/coding-agent/src/core/context/skills.ts";
 import { ACTIVE_SKILL_RECORD_KIND_PREFIX } from "../../packages/coding-agent/src/core/provider-request-context-controller.ts";
 import { runGradedTask } from "./comparison.mjs";
 import { caseCatalog, grade, skillSafetyCase } from "./corpus.mjs";

@@ -23,6 +23,7 @@
 
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
+import { entryTurnOrigin, isOutsideInputKind, turnOriginOf } from "../../kernel/turn-origin.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import type { RunCostBound } from "../delegation/parent-execution-context.ts";
 import { parseLocalWorkerProcessOwnerId } from "../delegation/worker-process-owner.ts";
@@ -34,7 +35,6 @@ import {
 	terminalTaskStatus,
 } from "../orchestration/task-runtime-state.ts";
 import { ROUTINE_COMPLETION_TYPE } from "../routines/routine-parent-input.ts";
-import { entryTurnOrigin, isOutsideInputKind, turnOriginOf } from "../turn-origin.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import type { BotSpendCeiling } from "./bot-session-turns.ts";
 import type { BotSpendLedger, SpendWindowRecord } from "./bot-spend-ledger.ts";

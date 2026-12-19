@@ -2,6 +2,7 @@ import type { TSchema } from "typebox";
 import type { AgentTool } from "../../kernel/index.ts";
 import { pureWireMetadata } from "../../kernel/provider-tool-projection.ts";
 import { nativeParallelDispatchMetadata } from "../codemode/receipt.ts";
+import { registerToolSurfaceAdapters } from "../execution/runtime-ports.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 
 function toolMetadata<T extends TSchema, D>(
@@ -54,3 +55,5 @@ export function createToolDefinitionFromAgentTool<TParameters extends TSchema, T
 		execute: async (toolCallId, params, signal, onUpdate) => tool.execute(toolCallId, params, signal, onUpdate),
 	};
 }
+
+registerToolSurfaceAdapters({ wrapToolDefinition });

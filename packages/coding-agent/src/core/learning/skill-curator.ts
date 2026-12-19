@@ -10,9 +10,9 @@
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { computeSkillDigest } from "../skill-repair.ts";
-import { MAX_ACTIVE_SKILL_BODY_BYTES, MAX_SKILL_FRONTMATTER_BYTES } from "../skills.ts";
-import { jaccard, tokenize } from "../tools/skill-audit.ts";
+import { jaccardKeywords as jaccard, tokenizeKeywords as tokenize } from "../../kernel/l2a-policy-ports.ts";
+import { computeSkillDigest } from "../context/skill-repair.ts";
+import { MAX_ACTIVE_SKILL_BODY_BYTES, MAX_SKILL_FRONTMATTER_BYTES } from "../context/skills.ts";
 import { withFileLock, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedTextFileSync } from "../util/bounded-file.ts";
 import { withSkillDefinitionLock } from "../util/skill-mutation.ts";

@@ -11,14 +11,14 @@ import {
 } from "@caupulican/pi-ai";
 import { observeHistoryWork, providerMessagePrefix } from "@caupulican/pi-ai/history-work";
 import { expect, it, vi } from "vitest";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ContextPipeline } from "../src/core/context-pipeline.ts";
 import { nativeTaskControl, projectWorkerAttemptTask } from "../src/core/delegation/worker-transcript-projection.ts";
-import { ModelRegistry } from "../src/core/model-registry.ts";
+import { ModelRegistry } from "../src/core/models/model-registry.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { ProviderRequestContextController } from "../src/core/provider-request-context-controller.ts";
 import { ProviderRequestRuntimeController } from "../src/core/provider-request-runtime-controller.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import { Agent } from "../src/kernel/agent.ts";
 import {
 	estimateCharacterTokens,

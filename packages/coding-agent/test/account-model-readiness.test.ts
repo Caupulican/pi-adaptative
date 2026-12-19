@@ -6,10 +6,10 @@ import { type Api, getModels, type Model } from "@caupulican/pi-ai";
 import { type OAuthProviderInterface, registerOAuthProvider, unregisterOAuthProviders } from "@caupulican/pi-ai/oauth";
 import { providerResponseAccountFor } from "@caupulican/pi-ai/stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AuthStorage } from "../src/core/auth-storage.ts";
-import { clearApiKeyCache, ModelRegistry } from "../src/core/model-registry.ts";
 import { AccountModelCatalog, accountModelCatalogOf } from "../src/core/model-router/account-models.ts";
-import type { RequestAuth } from "../src/core/request-auth.ts";
+import { clearApiKeyCache, ModelRegistry } from "../src/core/models/model-registry.ts";
+import type { RequestAuth } from "../src/core/models/request-auth.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 
 const router: Model<Api> = {
 	id: "readiness-router",

@@ -1,7 +1,7 @@
 import { type Static, Type } from "typebox";
+import { checkSkillEvolutionEligibility } from "../context/session-skill-policy.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { type AutoLearnSettingsSource, readAutoLearnPolicy } from "../learning/auto-learn-settings.ts";
-import { checkSkillEvolutionEligibility } from "../session-skill-policy.ts";
 import type { SkillDiscovery } from "../skill-header-discovery.ts";
 import {
 	MAX_LOADED_SKILLS,

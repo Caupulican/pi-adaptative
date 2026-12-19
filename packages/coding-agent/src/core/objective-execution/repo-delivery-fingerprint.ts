@@ -14,7 +14,7 @@ import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { bindChildProcessAbort, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
 import type { WorkEvidenceOperationOptions } from "../system-one/work-diff.ts";
 import { withoutInheritedGitLocation } from "../util/exec.ts";
-import { parseRepositoryHeadRecord } from "./repository-head-state.ts";
+import { parseRepositoryHeadRecord } from "../util/repository-head-state.ts";
 
 export type RepoDeliveryFingerprint =
 	| {

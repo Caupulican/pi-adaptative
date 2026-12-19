@@ -4,17 +4,17 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { AgentSessionMessageDelivery } from "../src/core/agent-session-message-delivery.ts";
 import { AgentSessionWorkState } from "../src/core/agent-session-work-state.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
-import { runningBackgroundToolTaskCount } from "../src/core/background-tool-task-views.ts";
+import { runningBackgroundToolTaskCount } from "../src/core/execution/background-tool-task-views.ts";
 import { FailureCorpusRecorder } from "../src/core/failure-corpus.ts";
 import { ForegroundRecoveryController } from "../src/core/foreground-recovery-controller.ts";
-import { ModelRegistry } from "../src/core/model-registry.ts";
+import { ModelRegistry } from "../src/core/models/model-registry.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import {
 	createProactiveAngleExecutionPolicyState,
 	PROACTIVE_ANGLE_CUSTOM_TYPE,
 } from "../src/core/proactivity/active-work-proactivity.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import {
 	RuntimeGenerationAdmission,
 	type RuntimeMutationHandoff,

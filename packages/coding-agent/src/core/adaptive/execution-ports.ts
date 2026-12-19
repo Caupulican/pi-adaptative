@@ -16,7 +16,6 @@ import { pathToFileURL } from "node:url";
 import { writeFileAtomicSync } from "../../kernel/storage/atomic-file.ts";
 import { readBoundedTextFileSync } from "../../kernel/storage/bounded-file.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import type { WorkerDelegationRunOutcome } from "../agent-session-contracts.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import type { WorkerDelegationRequest } from "../delegation/worker-delegation-request.ts";
 import { buildObjectiveRoutePrompt } from "../goals/goal-continuation-prompt.ts";
@@ -26,6 +25,7 @@ import {
 	workerRouteAdmission,
 } from "../objective-execution/objective-route.ts";
 import type { OrchestrationThinkingLevel, WorkerResultContract } from "../orchestration/contracts.ts";
+import type { WorkerDelegationRunOutcome } from "../orchestration/session-contracts.ts";
 import type { TaskProfileWriterPort } from "../orchestration/task-profile-writer.ts";
 import { isOrchestrationThinkingLevel } from "../orchestration/thinking-level-guard.ts";
 import { MAX_WORKER_ARTIFACT_HASH_BYTES } from "../orchestration/worker-result-adapter.ts";

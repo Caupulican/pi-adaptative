@@ -25,7 +25,6 @@ import { superviseInteractiveRuntime } from "./cli/runtime-supervision.ts";
 import type { AgentSessionRuntime, CreateAgentSessionRuntimeFactory } from "./core/agent-session-runtime.ts";
 import type { AgentSessionRuntimeDiagnostic } from "./core/agent-session-services.ts";
 import { formatNoModelsAvailableMessage } from "./core/auth-guidance.ts";
-import { AuthStorage } from "./core/auth-storage.ts";
 import { exportWorkerCommitterIdentity } from "./core/autonomy/worker-git-identity.ts";
 import type { BedrockScopeSettingsSource } from "./core/bedrock-scope.ts";
 import { SessionNativePiActivityRuntime } from "./core/collaboration/native-pi-runtime.ts";
@@ -34,8 +33,10 @@ import { onToolOnlyIgnored } from "./core/extensions/tool-only-api.ts";
 import type { ExtensionFactory } from "./core/extensions/types.ts";
 import { applyInterfaceLanguage, bindInterfaceLanguage } from "./core/language/language-binding.ts";
 import { configureTuiDiagnosticWorkDir } from "./core/log/debug-work-run.ts";
-import { formatLaneWorkerRefusal } from "./core/model-capability.ts";
-import type { ModelRegistry } from "./core/model-registry.ts";
+import { collectModelRouterConfigDiagnostics } from "./core/model-router/config-diagnostics.ts";
+import { isCommandCodeReference } from "./core/models/catalog-reference.ts";
+import { formatLaneWorkerRefusal } from "./core/models/model-capability.ts";
+import type { ModelRegistry } from "./core/models/model-registry.ts";
 import {
 	findInitialModel,
 	type ModelResolverModelSource,
@@ -43,16 +44,23 @@ import {
 	resolveCliModel,
 	resolveModelScopeWithDiagnostics,
 	resolveProfileModelSettings,
-} from "./core/model-resolver.ts";
-import { collectModelRouterConfigDiagnostics } from "./core/model-router/config-diagnostics.ts";
-import { isCommandCodeReference } from "./core/models/catalog-reference.ts";
+} from "./core/models/model-resolver.ts";
 import type { OrchestrationProfile } from "./core/orchestration/contracts.ts";
 import { resolveConfiguredOrchestrationModel } from "./core/orchestration/model-binding.ts";
+import { retryOnSessionHomeChange } from "./core/orchestration/orchestration-homes.ts";
 import { OrchestrationProfileStore } from "./core/orchestration/profile-store.ts";
 import { envelopeCostCeilings } from "./core/orchestration/risk-budget.ts";
 import { SessionHostedError } from "./core/orchestration/session-bundle-lifecycle.ts";
+import {
+	continueRecentSession,
+	createSession,
+	forkSession,
+	inMemorySession,
+	listAllSessions,
+	listSessions,
+	openSession,
+} from "./core/orchestration/session-manager-factory.ts";
 import { hostedSessionRefusal, hostedSessionRefusalOf } from "./core/orchestration/session-switch-failures.ts";
-import { retryOnSessionHomeChange } from "./core/orchestration-homes.ts";
 import { restoreStdout, takeOverStdout } from "./core/output-guard.ts";
 import { exitProcess, type ProcessEndReason, thrownDetail } from "./core/process-end-recorder.ts";
 import type { ResumablePayload } from "./core/process-matrix/codes.ts";
@@ -68,26 +76,18 @@ import {
 	MissingSessionCwdError,
 	type SessionCwdIssue,
 } from "./core/session-cwd.ts";
-import {
-	continueRecentSession,
-	createSession,
-	forkSession,
-	inMemorySession,
-	listAllSessions,
-	listSessions,
-	openSession,
-} from "./core/session-manager-factory.ts";
-import { getSessionRole } from "./core/session-role.ts";
 import { SessionSupervisionRuntime } from "./core/session-supervision-runtime.ts";
 import { applyResourceProfileOptions } from "./core/settings/resource-profile-blocks.ts";
+import { SettingsManager } from "./core/settings/settings-manager.ts";
 import { readGlobalProjectTrustDefault } from "./core/settings/settings-storage.ts";
-import { SettingsManager } from "./core/settings-manager.ts";
+import { AuthStorage } from "./core/storage/auth-storage.ts";
 import { ENV_SESSION_DIR, expandTildePath, getAgentDir, VERSION } from "./core/storage/runtime-config.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
 import { ProjectTrustStore, resolveProjectTrust } from "./core/trust-manager.ts";
 import { configureHttpDispatcher, disposeHttpDispatcher } from "./core/util/http-dispatcher.ts";
 import { getBoundWorktreeLaneKey } from "./core/worktree-sync/lane-binding.ts";
 import { CiSessionResource } from "./host/ci/ci-session-resource.ts";
+import { getSessionRole } from "./kernel/boundary-ports.ts";
 import { dropSessionSecretsFromProcess } from "./kernel/harness-environment.ts";
 import { getOrchestrationAgentId } from "./kernel/process-identity.ts";
 import { probeProcessLiveness } from "./kernel/reliability/process-tree.ts";
@@ -345,7 +345,7 @@ export async function prepareFastListModelsRegistry(options: {
 }): Promise<ModelRegistry> {
 	const [{ bindSavedBedrockScope }, { ModelRegistry: Registry }, { configFile }] = await Promise.all([
 		import("./core/bedrock-scope.ts"),
-		import("./core/model-registry.ts"),
+		import("./core/models/model-registry.ts"),
 		import("./core/storage/agent-paths.ts"),
 	]);
 	const registry = options.agentDir
@@ -495,7 +495,10 @@ export interface MainOptions {
 }
 
 export async function main(args: string[], options?: MainOptions) {
-	if (args[0] === "lfm3") return (await import("./cli/lfm3-command.ts")).runLfm3Cli(args.slice(1));
+	if (args[0] === "lfm3") {
+		await import("./core/sdk.ts");
+		return (await import("./cli/lfm3-command.ts")).runLfm3Cli(args.slice(1));
+	}
 	if (args[0] === "accounting-reconcile")
 		return (await import("./cli/reconcile-accounting.ts")).runAccountingReconcileCommand(args.slice(1));
 	if (args[0] === "--collaboration-peer") {
@@ -671,10 +674,12 @@ export async function main(args: string[], options?: MainOptions) {
 	}
 	const [
 		,
+		,
 		{ CreatedSessionFailure, createAgentSessionRuntime, prepareAgentSessionRuntime },
 		{ activatePreparedCliSession, createAgentSessionServices },
 	] = await Promise.all([
 		authRefresh,
+		import("./core/sdk.ts"),
 		import("./core/agent-session-runtime.ts"),
 		import("./core/agent-session-services.ts"),
 	]);

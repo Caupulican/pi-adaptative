@@ -10,14 +10,12 @@ import { readFileSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { WorkerSubmittedReport } from "../../kernel/autonomy-contracts.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import type { FindingPair, ResultPacket } from "../../kernel/plan-contracts.ts";
 import { UNTRUSTED_BOUNDARY_TAG } from "../../kernel/provider-prompt-contracts.ts";
-import {
-	OUTCOME_LIMITS,
-	type Outcome,
-	type OutcomeAssurance,
-	type OutcomeDigest,
-	type OutcomeStatus,
-} from "../../kernel/worker-outcome-contract.ts";
+import { OUTCOME_LIMITS, type Outcome, type OutcomeDigest } from "../../kernel/worker-outcome-contract.ts";
+
+export type { FindingPair, ResultPacket };
+
 import { workerCommandOutcome } from "../delegation/worker-receipts.ts";
 import { currentTaskOf } from "../orchestration/task-successor.ts";
 import { boundedLine } from "../util/bounded-line.ts";
@@ -53,38 +51,6 @@ export function clipBytes(text: string, maxBytes: number): string {
 
 /** The host's claim report of one step's attempt (`workerClaim(taskId, attemptId)?.report`). */
 export type PacketReport = (taskId: string, attemptId: string | undefined) => WorkerSubmittedReport | undefined;
-
-/** One settled step's result as a judgment reads it. Every text field is plain worker words, bounded. */
-export interface ResultPacket {
-	/** The plan step the result belongs to. */
-	readonly nodeId: string;
-	readonly status: OutcomeStatus;
-	readonly changedFiles: readonly string[];
-	/** Requirement ids the step's outcome leaves uncovered. */
-	readonly uncovered: readonly string[];
-	/** The report's own open items. */
-	readonly remaining: readonly string[];
-	/** Each finding with the places its own words name (`findingPlaces`). */
-	readonly findings: readonly { readonly summary: string; readonly cites: readonly string[] }[];
-	readonly receipts: readonly {
-		readonly command: string;
-		readonly exitCode?: number;
-		readonly outcome: "passed" | "failed" | "unknown";
-	}[];
-	readonly assurance: OutcomeAssurance;
-	/** The digest's summary, unfenced, at most {@link PLAN_EXCERPT_BYTES} bytes. */
-	readonly excerpt: string;
-}
-
-/** Two findings from two different steps that cite the same place. `key` names the pair in every reading. */
-export interface FindingPair {
-	readonly a: string;
-	readonly b: string;
-	readonly cite: string;
-	readonly summaryA: string;
-	readonly summaryB: string;
-	readonly key: string;
-}
 
 function isOutcomeDigest(value: unknown, outcomeId: string): value is OutcomeDigest {
 	return (

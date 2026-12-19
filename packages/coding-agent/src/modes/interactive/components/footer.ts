@@ -3,8 +3,8 @@ import { type Component, RenderRevision, truncateToWidth, visibleWidth } from "@
 import type { AgentSession } from "../../../core/agent-session.ts";
 import { formatFooterCostParts } from "../../../core/cost/cost-summary.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
-import type { ModelRegistry } from "../../../core/model-registry.ts";
-import type { SettingsManager } from "../../../core/settings-manager.ts";
+import type { ModelRegistry } from "../../../core/models/model-registry.ts";
+import type { SettingsManager } from "../../../core/settings/settings-manager.ts";
 import { getFastModeStatus } from "../../../kernel/fast-mode.ts";
 import type { ReadonlyFooterDataProvider } from "../../../kernel/footer-data-contract.ts";
 import { messageContentEpoch, messageRevision } from "../../../kernel/message-revision.ts";

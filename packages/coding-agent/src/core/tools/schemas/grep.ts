@@ -1,22 +1,8 @@
-import { type Static, Type } from "typebox";
-import type { SearchOutputDetails } from "../../context/tool-output-packer.ts";
-
-export const grepSchema = Type.Object({
-	pattern: Type.String(),
-	path: Type.Optional(Type.String({ description: "Directory or file (default: current directory)" })),
-	glob: Type.Optional(Type.String({ description: "File glob filter, e.g. '*.ts'" })),
-	ignoreCase: Type.Optional(Type.Boolean()),
-	literal: Type.Optional(Type.Boolean({ description: "Match pattern literally, not as a regex" })),
-	context: Type.Optional(Type.Number({ description: "Lines before and after each match" })),
-	limit: Type.Optional(Type.Number()),
-});
-
-export type GrepToolInput = Static<typeof grepSchema>;
-
-export interface GrepToolDetails extends SearchOutputDetails {
-	matchLimitReached?: number;
-	linesTruncated?: boolean;
-}
+export {
+	type GrepToolDetails,
+	type GrepToolInput,
+	grepSchema,
+} from "../../../kernel/tool-contracts/schema-contracts.ts";
 
 /**
  * Pluggable operations for the grep tool.

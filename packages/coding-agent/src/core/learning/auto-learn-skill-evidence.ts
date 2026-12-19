@@ -2,11 +2,11 @@
 import { accessSync, constants, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { isPathWithinScope } from "../../kernel/path-scope.ts";
+import { directoryResourceProfileHash } from "../../kernel/settings-contracts.ts";
 import { isValidThinkingLevel } from "../../kernel/thinking-level.ts";
+import type { SkillInspectResult, SkillInspectSuccess } from "../context/skill-repair.ts";
 import { boundedRedactedDiagnosticText, cleanRedactBound } from "../security/secret-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
-import { getDirectoryResourceProfileInfo } from "../settings/settings-rules.ts";
-import type { SkillInspectResult, SkillInspectSuccess } from "../skill-repair.ts";
 import { CONFIG_DIR_NAME } from "../storage/runtime-config.ts";
 import { isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import type { AutoLearnHandoffStore } from "./auto-learn-handoff-store.ts";
@@ -76,7 +76,7 @@ export function prepareAutoLearnSkillEvidence(
 	candidate: string,
 ): AutoLearnSkillEvidence {
 	return {
-		projectHash: getDirectoryResourceProfileInfo(context.cwd, context.agentDir).hash,
+		projectHash: directoryResourceProfileHash(context.cwd),
 		model: context.model,
 		thinkingLevel: context.thinkingLevel,
 		baselineDigest: skillBodyDigest(baseline.body),
@@ -217,7 +217,7 @@ export function captureAutoLearnSkillHistory(
 	} catch {
 		history = "\n\nPrior native skill edit history could not be read.";
 	}
-	const projectHash = getDirectoryResourceProfileInfo(context.cwd, context.agentDir).hash;
+	const projectHash = directoryResourceProfileHash(context.cwd);
 	const entries = records.flatMap((record) =>
 		record.entries
 			.filter((entry) => entry.kind === "skill_update" && entry.skillEvidence?.projectHash === projectHash)

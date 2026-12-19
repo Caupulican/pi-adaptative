@@ -5,6 +5,7 @@ import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { readBoundedTextFileSync, sameFileVersion } from "../../kernel/storage/bounded-file.ts";
 import { isPlainRecord } from "../../kernel/utils/value-guards.ts";
 import { MAX_ORCHESTRATION_IDENTIFIER_LENGTH } from "../orchestration/contracts.ts";
+import { WORKER_RECEIPTS_CUSTOM_TYPE } from "../orchestration/work-units.ts";
 import {
 	decodeWorkerReceiptPublication,
 	decodeWorkerReceiptReview,
@@ -16,7 +17,6 @@ import {
 	classifyCustomEntryPersisted,
 	MAX_PERSISTED_CUSTOM_ENTRY_BYTES,
 } from "../storage/session-entry-persistence.ts";
-import { WORKER_RECEIPTS_CUSTOM_TYPE } from "../work-units.ts";
 import { WORKER_CLAIM_CUSTOM_TYPE } from "./session-worker-claim.ts";
 import { isWorkerReceiptAnchorCurrent } from "./worker-receipt-origin.ts";
 

@@ -3,7 +3,6 @@ import { dirname, join, resolve, sep } from "node:path";
 import { expect } from "vitest";
 import { BOT_DAEMON_COMMAND } from "../../../../src/core/bots/bot-daemon-command.ts";
 import { resolveSemanticUsageEntry } from "../../../../src/core/cost/usage-records.ts";
-import { GH_CREDENTIAL_NAMES, parseDaemonGhCredentials } from "../../../../src/core/daemon-environment.ts";
 import { PersistentBotTeamStore } from "../../../../src/core/delegation/persistent-bot-team-store.ts";
 import {
 	appendWorkerClaimSnapshot,
@@ -27,6 +26,10 @@ import {
 	type OrchestrationProfile,
 	toJsonObject,
 } from "../../../../src/core/orchestration/contracts.ts";
+import {
+	GH_CREDENTIAL_NAMES,
+	parseDaemonGhCredentials,
+} from "../../../../src/core/orchestration/daemon-environment.ts";
 import { OrchestrationEventStore } from "../../../../src/core/orchestration/event-store.ts";
 import { OrchestrationProfileStore } from "../../../../src/core/orchestration/profile-store.ts";
 import type { AwayEventSourceFactory } from "../../../../src/core/routines/away-event-feed.ts";

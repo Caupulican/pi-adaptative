@@ -4,7 +4,7 @@ import {
 	type SkillInspectSuccess,
 	type SkillRepairInput,
 	type SkillRepairResult,
-} from "../skill-repair.ts";
+} from "../context/skill-repair.ts";
 import type { EvolutionGate } from "./evolution-gate.ts";
 import { createLearningAuditId, type LearningAuditRecord, type LearningRollbackPlan } from "./learning-audit.ts";
 import { canRestoreSkill, MAX_EVOLUTION_SNAPSHOT_BYTES } from "./learning-rollback-executor.ts";

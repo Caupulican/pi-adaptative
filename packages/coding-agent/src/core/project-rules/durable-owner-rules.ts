@@ -12,46 +12,25 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import {
+	OWNER_RULE_SCHEMA_VERSION,
+	type OwnerForbiddenPractice,
+	type OwnerPreferredPractice,
+	type OwnerRulePhase,
+	type OwnerRulePolicy,
+} from "../../kernel/l2a-policy-ports.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { ownerRulesDir } from "../storage/agent-paths.ts";
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
-import type { RuleConsequence, SemanticRule } from "./types.ts";
+import type { SemanticRule } from "./types.ts";
 
-export const OWNER_RULE_SCHEMA_VERSION = "1.0" as const;
-
-export type OwnerRulePhase = "build" | "adapt" | "verify" | "deliver";
-
-/** Process behaviours an owner rule can forbid, and the vocabulary that names each one. */
-export type OwnerForbiddenPractice =
-	| "tdd_workflow"
-	| "full_suite_per_edit"
-	| "full_repo_gate_per_edit"
-	| "repeated_expensive_green_validation"
-	| "local_test_execution_without_request";
-
-export type OwnerPreferredPractice =
-	| "targeted_compile_or_typecheck"
-	| "smallest_factual_probe"
-	| "batched_implementation"
-	| "milestone_validation";
-
-export interface OwnerRulePolicy {
-	readonly schema_version: typeof OWNER_RULE_SCHEMA_VERSION;
-	readonly id: string;
-	readonly source_message_id?: string;
-	/** The owner's exact words, never paraphrased. */
-	readonly original_text: string;
-	readonly normalized_rule: string;
-	readonly phases: readonly OwnerRulePhase[];
-	readonly consequence: RuleConsequence;
-	readonly forbid: readonly OwnerForbiddenPractice[];
-	readonly prefer: readonly OwnerPreferredPractice[];
-	readonly allow: readonly string[];
-	readonly broad_verification_phases: readonly OwnerRulePhase[];
-	readonly revision: number;
-	readonly created_at: string;
-	readonly updated_at: string;
-}
+export {
+	OWNER_RULE_SCHEMA_VERSION,
+	type OwnerForbiddenPractice,
+	type OwnerPreferredPractice,
+	type OwnerRulePhase,
+	type OwnerRulePolicy,
+};
 
 interface DirectiveMatcher {
 	readonly practice: OwnerForbiddenPractice;

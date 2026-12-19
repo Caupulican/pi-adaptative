@@ -1,19 +1,19 @@
 import { join } from "node:path";
 import { expect } from "vitest";
 import {
-	OUTWARD_DRAFT_CUSTOM_TYPE,
-	type OutwardDraftRecord,
-	outwardDraftStates,
-} from "../../../../src/core/agent-session-edge.ts";
-import { formatSessionAutonomyStatus } from "../../../../src/core/autonomy-status/format.ts";
-import { MAX_TOOL_MANIFEST_RUNS } from "../../../../src/core/autonomy-status/tool-manifest.ts";
-import {
 	githubThreadEventId,
 	type HostEventSink,
 	isCiAttemptEvent,
 	parseGithubThreadEvent,
 } from "../../../../src/core/events/host-event-contract.ts";
 import { HARNESS_NOTICE_CUSTOM_TYPE } from "../../../../src/core/harness-notice.ts";
+import { formatSessionAutonomyStatus } from "../../../../src/core/operator-projection/autonomy-status-format.ts";
+import { MAX_TOOL_MANIFEST_RUNS } from "../../../../src/core/operator-projection/tool-manifest.ts";
+import {
+	OUTWARD_DRAFT_CUSTOM_TYPE,
+	type OutwardDraftRecord,
+	outwardDraftStates,
+} from "../../../../src/core/orchestration/agent-session-edge.ts";
 import {
 	ORCHESTRATION_SCHEMA_VERSION,
 	type OrchestrationProfile,

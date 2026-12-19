@@ -5,9 +5,9 @@
  * session's compactions cost and never another plane's spend recorded meanwhile (System One's, a turn's own messages).
  * Without a captured origin a call keeps its bare source id as its operation and is not in the family.
  */
+import type { AccountingOrigin } from "../../kernel/cost-contracts.ts";
 import type { UsageComponent } from "../../kernel/usage-components.ts";
-import type { AccountingOrigin } from "../cost/accounting-evidence.ts";
-import type { SessionSemanticUsageDelivery } from "../cost/semantic-usage-delivery.ts";
+import type { SessionSemanticUsageDeliveryContract as SessionSemanticUsageDelivery } from "../../kernel/usage-delivery-contracts.ts";
 
 /** The operation family of a compaction's summary calls: each call's receipt is `compaction:<its source id>`. */
 const COMPACTION_OPERATION_PREFIX = "compaction:";

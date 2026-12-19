@@ -14,17 +14,14 @@
 
 import type { Api, Model } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { MODEL_POOLS, type ModelPool, type ModelPoolChange } from "../../kernel/peer-review-contracts.ts";
 import type { ReadonlySessionManager } from "../../kernel/session/session-manager.ts";
 
-export const MODEL_POOLS = ["subscription", "metered", "local"] as const;
-export type ModelPool = (typeof MODEL_POOLS)[number];
+export { MODEL_POOLS, type ModelPool, type ModelPoolChange };
 
 export type ModelPoolPolicy = Readonly<Record<ModelPool, boolean>>;
 
 export const ALL_POOLS_ALLOWED: ModelPoolPolicy = Object.freeze({ subscription: true, metered: true, local: true });
-
-/** A requested change per pool, as the request states it. */
-export type ModelPoolChange = Partial<Record<ModelPool, boolean>>;
 
 export interface ModelPoolFacts {
 	isSubscription(model: Model<Api>): boolean;

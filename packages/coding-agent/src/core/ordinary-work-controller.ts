@@ -17,45 +17,48 @@ import type { SessionManager } from "../kernel/session/session-manager.ts";
 import { visitSessionAncestry } from "../kernel/session/session-tree.ts";
 import type { TurnOriginRecord } from "../kernel/turn-origin-stamp.ts";
 import type { AgentMessage } from "../kernel/types.ts";
-import { type OrdinaryWorkStatusSnapshot, ordinaryWorkStatusSnapshot } from "./autonomy-status/ordinary-work.ts";
 import { textContentPrefix } from "./context/message-text.ts";
 import { getOwnerEvidenceSnapshots, isCompleteOwnerSource, type OwnerWords } from "./learning/owner-evidence-ledger.ts";
 import type { InitiativeOpportunity } from "./models/initiative.ts";
-import type { TaskRuntimeProjection } from "./orchestration/task-runtime-state.ts";
-import type { OrdinaryInitiative } from "./ordinary-initiative.ts";
-import { ordinaryCompletionReports } from "./ordinary-work-completions.ts";
+import {
+	type OrdinaryWorkStatusSnapshot,
+	ordinaryWorkStatusSnapshot,
+} from "./operator-projection/ordinary-work-status.ts";
 import {
 	governingOrdinaryWorkOrigin,
 	type OrdinaryLateAnswer,
 	readOrdinaryLateAnswer,
-} from "./ordinary-work-late-answer.ts";
+} from "./orchestration/ordinary-work-late-answer.ts";
 import {
 	findUnansweredOrdinaryContinuation,
 	ORDINARY_ANSWER_RESERVATION,
 	ORDINARY_INITIATIVE_RESERVATION,
 	ORDINARY_REPORTING_RESERVATION,
 	type OrdinaryReportingRequirements,
-} from "./ordinary-work-policy.ts";
-import { scheduledOrdinaryWorkResume } from "./ordinary-work-resume.ts";
+} from "./orchestration/ordinary-work-policy.ts";
 import {
 	ORDINARY_WORK_LOOKUP_BATCH,
 	type OrdinaryWorkRecord,
 	type OrdinaryWorkStatus,
 	type OrdinaryWorkStore,
 	ordinaryWorkIsTerminal,
-} from "./ordinary-work-store.ts";
+} from "./orchestration/ordinary-work-store.ts";
 import {
 	awaitsLaunchedWork,
 	ORDINARY_WORK_WAIT_RECHECK_MS,
 	ordinaryWorkerWaitDeadline,
 	pendingLaunchedAttempts,
-} from "./ordinary-work-wait.ts";
+} from "./orchestration/ordinary-work-wait.ts";
+import type { TaskRuntimeProjection } from "./orchestration/task-runtime-state.ts";
+import type { OrdinaryInitiative } from "./ordinary-initiative.ts";
+import { ordinaryCompletionReports } from "./ordinary-work-completions.ts";
+import { scheduledOrdinaryWorkResume } from "./ordinary-work-resume.ts";
 import { ownerRequestForJudge } from "./security/owner-paste-boundary.ts";
 import { wrapUntrustedText } from "./security/untrusted-boundary.ts";
 import { entryTurnOrigin, isDecisiveOrigin, matchesOwnerBatch } from "./turn-origin.ts";
 import { alarmAt, SYSTEM_TIMER_PORT, type TimerPort, type TimerSource, type WallAlarm } from "./util/timer-port.ts";
 
-export type { OrdinaryWorkRecord, OrdinaryWorkStatus } from "./ordinary-work-store.ts";
+export type { OrdinaryWorkRecord, OrdinaryWorkStatus } from "./orchestration/ordinary-work-store.ts";
 
 export type OrdinaryWorkAbortIntent = "cancel" | "preserve" | "hold" | "transfer";
 export interface OrdinaryWorkAbortOptions {

@@ -3,12 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Value } from "typebox/value";
 import { expect, it } from "vitest";
+import { loadSkillsFromDir } from "../src/core/context/skills.ts";
 import {
 	MODEL_DEFAULT_THINKING_LEVEL_SCHEMA,
 	ORCHESTRATION_THINKING_LEVEL_SCHEMA,
 } from "../src/core/orchestration/thinking-level-schema.ts";
 import { isThinkingLevel } from "../src/core/settings/settings-rules.ts";
-import { loadSkillsFromDir } from "../src/core/skills.ts";
 import { VALID_THINKING_LEVELS } from "../src/kernel/thinking-level.ts";
 
 it("loads every settings thinking level as a skill hint and ignores invalid hints", () => {

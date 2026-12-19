@@ -9,14 +9,14 @@ import type { WorkerClaim, WorkerHostFinding, WorkerRequest } from "../../kernel
 import { safeRealpathSync } from "../../kernel/path-scope.ts";
 import { toPosixPath } from "../../kernel/utils/paths.ts";
 import { hostFindingBlockerLine, uncertainWorkerMutationFinding } from "../autonomy/host-findings.ts";
-import { isLaneProcessTool } from "../autonomy/lane-tool-surface.ts";
 import {
 	CODEMODE_EXECUTE_TOOL_NAME,
 	codeModeMayHaveChanged,
 	isReadOnlyCodeModeReport,
 	readCodeModeChangedPaths,
 } from "../codemode/receipt.ts";
-import { STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
+import { STABLE_SHELL_TOOL_NAME } from "../execution/default-tool-surface.ts";
+import { isLaneProcessTool } from "../execution/lane-tool-surface.ts";
 import { isProvablyObservationalToolCall } from "../model-router/tool-escalation.ts";
 import type { AttemptRuntimeState } from "../orchestration/task-runtime-state.ts";
 import type { OrchestrationHome } from "../storage/agent-paths.ts";

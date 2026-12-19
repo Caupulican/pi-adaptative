@@ -7,6 +7,7 @@
 
 import { type Static, Type } from "typebox";
 import type { AgentTool } from "../../kernel/index.ts";
+import { DECISION_LEDGER_READ_TOOL_NAME } from "../../kernel/tool-contracts/tool-helper-contracts.ts";
 import type { Theme } from "../../presentation/theme-model.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { DecisionLedgerStore, SemanticEvaluationLedgerRow } from "../operator-projection/decision-ledger-store.ts";
@@ -15,7 +16,8 @@ import { formatCompactDuration } from "../util/format-duration.ts";
 import { renderBoundedTextResult, renderTextComponent } from "./render-utils.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
-export const DECISION_LEDGER_READ_TOOL_NAME = "decision_ledger_read";
+export { DECISION_LEDGER_READ_TOOL_NAME };
+
 const MAX_EVALUATIONS = 50;
 const DEFAULT_EVALUATIONS = 20;
 const MAX_SESSIONS = 20;

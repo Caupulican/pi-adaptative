@@ -2,7 +2,7 @@ import { createEmptyUsage } from "@caupulican/pi-ai";
 import * as fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CacheCustody } from "../src/core/context/cache-custody.ts";
-import { applyContextGc, packSupersededHostRecords } from "../src/core/context-gc.ts";
+import { applyContextGc, packSupersededHostRecords } from "../src/core/context/context-gc.ts";
 import { advanceMessageContentRevision } from "../src/kernel/message-revision.ts";
 import { PrefixFold, takePrefixFoldOperations } from "../src/kernel/prefix-fold.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";

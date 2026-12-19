@@ -8,7 +8,7 @@ import {
 	type ConcurrencyPoolBucket,
 	createConcurrencyLimiter,
 	poolAbortError,
-} from "../tools/search-tool-runtime.ts";
+} from "../../kernel/tool-contracts/search-contracts.ts";
 import {
 	MAX_CODEMODE_CONCURRENT_ADMISSIONS,
 	MAX_CODEMODE_CONCURRENT_CALLS,

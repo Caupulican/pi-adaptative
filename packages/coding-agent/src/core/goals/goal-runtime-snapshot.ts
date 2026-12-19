@@ -5,8 +5,8 @@ import type { AgentMessage } from "../../kernel/index.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { VerificationObligationTracker } from "../../kernel/verification-obligations.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
-import type { BackgroundToolTaskRef } from "../background-tool-task-controller.ts";
 import { getWorkerClaimSnapshots } from "../delegation/session-worker-claim.ts";
+import type { BackgroundToolTaskRef } from "../execution/background-tool-task-controller.ts";
 import { getLearningDecisionSnapshots } from "../learning/session-learning-decision.ts";
 import { evidenceMarkerOf } from "../objective-execution/objective-stall-fingerprint.ts";
 import {

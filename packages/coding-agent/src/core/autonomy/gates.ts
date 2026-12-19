@@ -5,7 +5,7 @@ import {
 	resolveToolCallPathAccess,
 	type ToolCallFacts,
 	toolUsesPathScope,
-} from "../tool-capability-policy.ts";
+} from "../../kernel/tool-contracts/tool-capability-policy.ts";
 import { describeCapabilityRequirementForTool, hasCapabilityPolicyForTool } from "./approval-gate.ts";
 import {
 	assessPathWithinEnvelopeAsync,

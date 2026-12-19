@@ -2,9 +2,11 @@
 
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import type { DecisionOptions } from "../kernel/decision/engine.ts";
 import { harnessLog } from "../kernel/harness-log.ts";
 import { type AgentMessage, createCustomMessage, HOST_TRANSIENT_CLEARED_DETAILS } from "../kernel/index.ts";
 import type { SessionEntriesPersistedEvent } from "../kernel/session/session-manager.ts";
+import type { MemoryActivationCause, MemoryActivationEvent, SystemSwitchScope } from "../kernel/session-contracts.ts";
 import { boundedTextPreview } from "../kernel/text-preview.ts";
 import { HOST_REQUEST_ONLY_DETAILS } from "../kernel/transient-records.ts";
 import { causeHeadline } from "../kernel/utils/error-text.ts";
@@ -55,7 +57,6 @@ import {
 	TRANSCRIPT_MEMORY_PROVIDER_ID,
 	transcriptSummaryBody,
 } from "./context/transcript-memory-provider.ts";
-import type { DecisionOptions } from "./decision/engine.ts";
 import { bindExtensionContextProjection } from "./extensions/extension-context-projection.ts";
 import type { ExtensionRunner } from "./extensions/index.ts";
 import type { MemoryProvider } from "./extensions/types.ts";
@@ -192,7 +193,7 @@ import type {
 	WorkerMemoryReadOptions,
 	WorkerMemorySourceAnswer,
 } from "./memory/worker-memory-tools.ts";
-import type { OrdinaryReportingRequirements } from "./ordinary-work-policy.ts";
+import type { OrdinaryReportingRequirements } from "./orchestration/ordinary-work-policy.ts";
 import type { ProviderRequestRuntimeController } from "./provider-request-runtime-controller.ts";
 import { hasMaskableSecretText } from "./security/secret-text.ts";
 import { getDirectoryResourceProfileInfo, isValidMemorySystem } from "./settings/settings-rules.ts";
@@ -308,10 +309,7 @@ function externalMemoryPolicy(allowed: boolean) {
 }
 
 const MAX_PRE_COMPRESS_MEMORY_CHARS = 4_000;
-/**
- * History reads, zooms and summary lookups under disabled memory retrieval: a typed policy refusal, never an
- * empty success, and the history backend is never touched (no demand start, no read, no egress).
- */
+/** History reads, zooms and summary lookups under disabled memory retrieval: a typed policy refusal, never an empty success, and the history backend is never touched (no demand start, no read, no egress). */
 const POLICY_BLOCKED_HISTORY_READER: TranscriptSourceReader = {
 	search: async () => ({ status: "forbidden", reason: MEMORY_RETRIEVAL_DISABLED_REASON }),
 	readSource: async () => ({ status: "forbidden", reason: MEMORY_RETRIEVAL_DISABLED_REASON }),
@@ -338,28 +336,7 @@ function boundPreCompressMemory(insights: readonly string[]): string {
 	return composeCharBoundedMemoryRecords(candidates, MAX_PRE_COMPRESS_MEMORY_CHARS).text;
 }
 
-/** Which lease check a memory system change asks for: an operator's switch, or the recovery of a missing chat. */
-export type SystemSwitchScope = "switch" | "recovery";
-
-/** What started a memory activation: the session's own (re)initialization, an operator's switch, or a chat recovery. */
-export type MemoryActivationCause = "load" | SystemSwitchScope;
-
-/**
- * One memory activation (`initialize()`): every `start` is followed by exactly one `end` with the same `generation`. `end`
- * says how it settled: `activated` (the selected system serves this session), `failed` (the selected system does not), or
- * `superseded` (a later activation replaced it before it settled). `error` is present whenever the activation threw: the
- * cause its `Memory subsystem init failed` or `Memory registry refresh failed` warning names.
- */
-export type MemoryActivationEvent =
-	| { phase: "start"; generation: number; system: MemorySystem; cause: MemoryActivationCause }
-	| {
-			phase: "end";
-			generation: number;
-			system: MemorySystem;
-			cause: MemoryActivationCause;
-			outcome: "activated" | "failed" | "superseded";
-			error?: string;
-	  };
+export type { MemoryActivationCause, MemoryActivationEvent, SystemSwitchScope };
 
 export interface MemoryControllerDeps {
 	/** Memory-retrieval + prompt-inclusion settings (default-on gates for retrieval and surfacing). */
@@ -374,18 +351,12 @@ export interface MemoryControllerDeps {
 	getCwd(): string;
 	/** This session's id, passed to provider initialization. */
 	getSessionId(): string;
-	/**
-	 * This session's own transcript file, which may live outside the default session directories; the history
-	 * index registers it so a first explicit read sees its committed history. Absent in narrow hosts.
-	 */
+	/** This session's own transcript file, which may live outside the default session directories; the history index registers it so a first explicit read sees its committed history. Absent in narrow hosts. */
 	getSessionFile?(): string | undefined;
 	readonly standing: MemoryStanding;
 	/** Re-derive the tool registry after (re)init so the newly-surfaced memory tools take effect. */
 	refreshToolRegistry(): void;
-	/**
-	 * Acquire the foreground submission lease only when all session work is idle (`switch` vs `recovery`
-	 * differ only when a queued next-turn message is present).
-	 */
+	/** Acquire the foreground submission lease only when all session work is idle (`switch` vs `recovery` differ only when a queued next-turn message is present). */
 	acquireSystemSwitchLease?(scope: SystemSwitchScope): (() => void) | undefined;
 	/** Fires when lease availability may have cleared; returns the unsubscribe callback. */
 	subscribeSystemSwitchLeaseAvailability?(listener: () => void): () => void;
@@ -395,19 +366,13 @@ export interface MemoryControllerDeps {
 	onTurnFrameRebuilt?: ContinuousChatProjectionSource["onTurnFrameRebuilt"];
 	/** Latest active goal state, used for short-term current-work memory. */
 	getGoalState(): GoalState | undefined;
-	/**
-	 * Headroom of the request the memory block will join (prompt already carried, reply reserve) for these
-	 * messages. Absent in narrow hosts: the budget is then bounded by the context window alone.
-	 */
+	/** Headroom of the request the memory block will join (prompt already carried, reply reserve) for these messages. Absent in narrow hosts: the budget is then bounded by the context window alone. */
 	getPromptHeadroom?(messages: readonly AgentMessage[]): PromptHeadroom | undefined;
 	/** The session's operator-facing warning path; managed-memory notices are reported through it. */
 	emitWarning(message: string): void;
 	/** Observes each memory activation's start and end (see {@link MemoryActivationEvent}). Absent in narrow hosts. */
 	onActivation?(event: MemoryActivationEvent): void;
-	/**
-	 * Admission owner for USER.md preference writes (the reflection controller: owner evidence,
-	 * gate, audit). Absent only in narrow hosts; the file-store then labels writes unverified.
-	 */
+	/** Admission owner for USER.md preference writes (the reflection controller: owner evidence, gate, audit). Absent only in narrow hosts; the file-store then labels writes unverified. */
 	admitUserPreference?(request: UserPreferenceAdmissionRequest): Promise<UserPreferenceAdmissionResult>;
 	getUserPreferenceLearning?(): UserPreferenceLearningPort;
 	getOwnerPreferenceAttestations?(): OwnerPreferenceAttestationStore | undefined;
@@ -417,16 +382,9 @@ export interface MemoryControllerDeps {
 	getReportingRequirementClassifier?(): ReportingRequirementClassifier | undefined;
 	/** Resolved after construction because the reflection owner is created after memory. */
 	knowledge?: () => KnowledgeCollectionHost;
-	/**
-	 * Durable-publication events of this session's entries, for incremental history ingestion. The
-	 * returned function unsubscribes. Absent in narrow hosts: recall then covers only what it indexed
-	 * at initialization.
-	 */
+	/** Durable-publication events of this session's entries, for incremental history ingestion. The returned function unsubscribes. Absent in narrow hosts: recall then covers only what it indexed at initialization. */
 	subscribeEntriesPersisted?(listener: (event: SessionEntriesPersistedEvent) => void): () => void;
-	/**
-	 * ICM's project chat ports, supplied by the root session. An ICM root cannot start without them: the chat is its
-	 * memory, so a missing port fails activation instead of falling back to transcript history.
-	 */
+	/** ICM's project chat ports, supplied by the root session. An ICM root cannot start without them: the chat is its memory, so a missing port fails activation instead of falling back to transcript history. */
 	continuousChat?: ContinuousChatHostPorts;
 	/** The provider request runtime the chat projects each turn onto. ICM cannot start without it. */
 	providerRequest?: Pick<ProviderRequestRuntimeController, "setPlanProjection">;
@@ -485,10 +443,7 @@ export class MemoryController {
 	private _localGraphResolved = false;
 	private _latestMemoryRetrievalReport: MemoryRetrievalReport | undefined = undefined;
 	private _latestMemoryPromptInclusionReport: MemoryPromptInclusionReport | undefined = undefined;
-	/**
-	 * Transcript evidence the latest prompt memory block actually admitted, for recall-effectiveness
-	 * scoring. Written by the block composer, consumed (and cleared) once per submitted turn.
-	 */
+	/** Transcript evidence the latest prompt memory block actually admitted, for recall-effectiveness scoring. Written by the block composer, consumed (and cleared) once per submitted turn. */
 	private _admittedRecall: { text: string; query: string } | undefined;
 	/** The latest user turn's retrieval, reused by the turn's later requests (see `runMemoryRetrieval`). */
 	private _turnRetrieval: TurnRetrieval | undefined;
@@ -549,11 +504,7 @@ export class MemoryController {
 		this._reconcileContinuousChat();
 	}
 
-	/**
-	 * Brings the project chat in line with the settings. A missing chat recovers only when idle; a live chat is never
-	 * recycled here, since a settings change can arrive while its turn runs. The summary model is checked through the
-	 * port's own receiver: a detached `validate` throws on every call, which would read as a refused summary model.
-	 */
+	/** Brings the project chat in line with the settings. A missing chat recovers only when idle; a live chat is never recycled here, since a settings change can arrive while its turn runs. The summary model is checked through the port's own receiver: a detached `validate` throws on every call, which would read as a refused summary model. */
 	private _reconcileContinuousChat(): void {
 		if (!this.deps.standing.ownsHistory || this._shutdownPromise !== undefined || this._transitioning) return;
 		if (this.deps.getSettingsManager().getMemorySystem() !== "icm") return;
@@ -566,11 +517,7 @@ export class MemoryController {
 		this._reviewLiveChatSummary(compaction);
 	}
 
-	/**
-	 * Checks the summary model against the live chat. A refusal warns once per distinct reason and the chat keeps running;
-	 * a usable model after a refusal releases the work that refusal blocked. Used on every settings change and when an
-	 * activation ends, since a change made while the activation ran was not seen by the settings handler.
-	 */
+	/** Checks the summary model against the live chat. A refusal warns once per distinct reason and the chat keeps running; a usable model after a refusal releases the work that refusal blocked. Used on every settings change and when an activation ends, since a change made while the activation ran was not seen by the settings handler. */
 	private _reviewLiveChatSummary(compaction: ContinuousChatCompactionAdapterPort): void {
 		if (this._activeMemorySystem !== "icm" || this._continuousChat === undefined) return;
 		compaction.checkAccountingHealth?.();
@@ -604,11 +551,7 @@ export class MemoryController {
 		}
 	}
 
-	/**
-	 * Summary availability is not ownership of the foreground turn: a refused summary model warns once per distinct
-	 * reason and the live chat keeps running. Reinitializing here would dispose the chat while its next provider request
-	 * still uses its projection.
-	 */
+	/** Summary availability is not ownership of the foreground turn: a refused summary model warns once per distinct reason and the live chat keeps running. Reinitializing here would dispose the chat while its next provider request still uses its projection. */
 	private _reportSummaryRefusal(refusal: string): void {
 		if (refusal !== this._summarySettingsFailure) {
 			harnessLog.warn("memory", "summary model refused the chat's compactions", { reason: refusal });
@@ -617,11 +560,7 @@ export class MemoryController {
 		this._summarySettingsFailure = refusal;
 	}
 
-	/**
-	 * A missing host recovers under the idle lease a memory switch uses, with the recovery scope. While the lease is
-	 * refused, the recovery waits on the availability signal and re-checks when it fires, so it never polls. A session
-	 * without a lease has no submission to race, so its host is idle by construction and recovers directly.
-	 */
+	/** A missing host recovers under the idle lease a memory switch uses, with the recovery scope. While the lease is refused, the recovery waits on the availability signal and re-checks when it fires, so it never polls. A session without a lease has no submission to race, so its host is idle by construction and recovers directly. */
 	private _recoverSettingsWhenIdle(): void {
 		this._unsubscribeSettingsRecovery?.();
 		this._unsubscribeSettingsRecovery = undefined;
@@ -736,11 +675,7 @@ export class MemoryController {
 		return visibility.filter(messages, reuseCertifiedHistory);
 	}
 
-	/**
-	 * OKF's own pathways: the file-store writer, reflection writes, persona, extension prefetch and pending
-	 * providers, automatic retrieval, prompt projection (evidence, frontier, persona), pre-compress and turn sync.
-	 * History reads are not among them (see {@link _historyAvailable}).
-	 */
+	/** OKF's own pathways: the file-store writer, reflection writes, persona, extension prefetch and pending providers, automatic retrieval, prompt projection (evidence, frontier, persona), pre-compress and turn sync. History reads are not among them (see {@link _historyAvailable}). */
 	private _legacyMemoryEnabled(): boolean {
 		return (
 			!this._transitioning &&
@@ -984,11 +919,7 @@ export class MemoryController {
 		return this._latestMemoryRetrievalReport ?? emptyMemoryRetrievalReport(0);
 	}
 
-	/**
-	 * Everything besides the memory content revision that decides what a retrieval may return: the retrieval
-	 * settings and the providers extensions contributed. A report or plan produced under another policy is
-	 * not current, whatever the content revision says.
-	 */
+	/** Everything besides the memory content revision that decides what a retrieval may return: the retrieval settings and the providers extensions contributed. A report or plan produced under another policy is not current, whatever the content revision says. */
 	private _retrievalPolicyKey(settings = this.deps.getSettingsManager().getMemoryRetrievalSettings()): string {
 		return JSON.stringify([
 			settings.enabled,
@@ -1142,10 +1073,7 @@ export class MemoryController {
 		}
 	}
 
-	/**
-	 * Which transcript items a composed block admitted. Only a pass that queried history reports a
-	 * count; the recall text is the snippet bodies, without their handles, for effectiveness scoring.
-	 */
+	/** Which transcript items a composed block admitted. Only a pass that queried history reports a count; the recall text is the snippet bodies, without their handles, for effectiveness scoring. */
 	private _admittedTranscript(
 		candidates: readonly MemoryTierCandidate[],
 		includedIds: readonly string[],
@@ -1566,11 +1494,7 @@ export class MemoryController {
 		return this._reportingExposure.current();
 	}
 
-	/**
-	 * Combines the already-stored, no-arg latest reports (never re-queries the provider) into the
-	 * safe, allow-list-projected shape context_audit exposes. See context/memory-diagnostics.ts for
-	 * why this projection is allow-list based rather than a spread-then-delete of the raw report.
-	 */
+	/** Combines the already-stored, no-arg latest reports (never re-queries the provider) into the safe, allow-list-projected shape context_audit exposes. See context/memory-diagnostics.ts for why this projection is allow-list based rather than a spread-then-delete of the raw report. */
 	getMemoryAuditDiagnostics(): {
 		retrieval: MemoryRetrievalDiagnostics;
 		promptInclusion: MemoryPromptInclusionReport;
@@ -1586,11 +1510,7 @@ export class MemoryController {
 		};
 	}
 
-	/**
-	 * Operator view of past-session history recall: index coverage, the transcript provider's slot in
-	 * the latest retrieval pass (with its real failure text) and what the prompt block admitted. Reads
-	 * stored state only; never queries.
-	 */
+	/** Operator view of past-session history recall: index coverage, the transcript provider's slot in the latest retrieval pass (with its real failure text) and what the prompt block admitted. Reads stored state only; never queries. */
 	getTranscriptHistoryStatus(): TranscriptHistoryStatus {
 		const enabled = this.deps.getSettingsManager().getMemoryRetrievalSettings().enabled;
 		const availability: TranscriptHistoryStatus["availability"] = !enabled ? "disabled" : "unavailable";
@@ -1626,11 +1546,7 @@ export class MemoryController {
 		};
 	}
 
-	/**
-	 * Zero-I/O gate for cross-session recall (R3): skip trivial turns (short acks, slash commands) so
-	 * recall only runs when it could plausibly help. The provider's similarity cutoff is the real
-	 * filter — this just avoids the index query on turns that obviously don't warrant it.
-	 */
+	/** Zero-I/O gate for cross-session recall (R3): skip trivial turns (short acks, slash commands) so recall only runs when it could plausibly help. The provider's similarity cutoff is the real filter — this just avoids the index query on turns that obviously don't warrant it. */
 	shouldAttemptRecall(text: string): boolean {
 		if (!this._recallPolicy()) return false;
 		const t = text.trim();
@@ -1659,19 +1575,12 @@ export class MemoryController {
 		return this._legacyMemoryEnabled() && generation === this._memoryGeneration ? result : "";
 	}
 
-	/**
-	 * Applicable owner working preferences for a handoff (in-process worker or external team).
-	 * Retired along with the legacy file-store provider; returns undefined.
-	 */
+	/** Applicable owner working preferences for a handoff (in-process worker or external team). Retired along with the legacy file-store provider; returns undefined. */
 	getHandoffPersonaGuidance(): string | undefined {
 		return undefined;
 	}
 
-	/**
-	 * Exact granted records rendered once for a lane whose only channel is its task text (an externally managed
-	 * worker): the delegated lanes' parser, matcher and whole-record renderer inside a UTF-8 byte bound. A grant
-	 * covers only the included versions. Not-current references are named, never projected or refused.
-	 */
+	/** Exact granted records rendered once for a lane whose only channel is its task text (an externally managed worker): the delegated lanes' parser, matcher and whole-record renderer inside a UTF-8 byte bound. A grant covers only the included versions. Not-current references are named, never projected or refused. */
 	projectKnowledgeForHandoff(input: readonly KnowledgeGrantReference[], maxBytes: number): KnowledgeHandoffProjection {
 		const references = parseKnowledgeGrantReferences(input);
 		const store = this._knowledgeStore;
@@ -1736,19 +1645,7 @@ export class MemoryController {
 		};
 	}
 
-	/**
-	 * One immutable delegated-memory snapshot, sized against the RECEIVING lane (`capacity`): its own window, the
-	 * request it already carries, the reply room it keeps and the tokens it may still spend, never the root
-	 * model's. Equivalent concurrent reads share raw source acquisition; each consumer composes its own output
-	 * and checks its own request revision. Completed reads are discarded, so a later call observes fresh external
-	 * state. A lane whose capacity is unknown or exhausted gets a stated constraint, never an assumption of room.
-	 * OKF lanes also get standing memory, extension recall and the frontier; an ICM lane gets the history query
-	 * and the approved summaries covering its hits. Each source is read by its own standing: OKF's and selected
-	 * knowledge where the session reads the owner's memory, history where it holds the owner's history; a session
-	 * that holds neither (`servesLaneMemory`) states that memory is unavailable. `deadlineAt` belongs to this
-	 * consumer; each physical source flight has its own fixed deadline. Native-only reads exclude opaque extension
-	 * callbacks.
-	 */
+	/** One immutable delegated-memory snapshot, sized against the RECEIVING lane (`capacity`): its own window, the request it already carries, the reply room it keeps and the tokens it may still spend, never the root model's. Equivalent concurrent reads share raw source acquisition; each consumer composes its own output and checks its own request revision. Completed reads are discarded, so a later call observes fresh external state. A lane whose capacity is unknown or exhausted gets a stated constraint, never an assumption of room. OKF lanes also get standing memory, extension recall and the frontier; an ICM lane gets the history query and the approved summaries covering its hits. Each source is read by its own standing: OKF's and selected knowledge where the session reads the owner's memory, history where it holds the owner's history; a session that holds neither (`servesLaneMemory`) states that memory is unavailable. `deadlineAt` belongs to this consumer; each physical source flight has its own fixed deadline. Native-only reads exclude opaque extension callbacks. */
 	readMemorySnapshotForLane(
 		query: string,
 		capacity: LaneMemoryCapacitySource,
@@ -1820,12 +1717,7 @@ export class MemoryController {
 		});
 	}
 
-	/**
-	 * One delegated lane's read-only memory port. Its snapshot reads record which transcript sources and
-	 * summaries the lane was actually shown (admission is per broker, so another lane's handles never carry
-	 * over), and `readSource` opens only those, inside the memory generation and retrieval policy that issued
-	 * them; anything else that changed since is a stale read to repeat, never a delivery.
-	 */
+	/** One delegated lane's read-only memory port. Its snapshot reads record which transcript sources and summaries the lane was actually shown (admission is per broker, so another lane's handles never carry over), and `readSource` opens only those, inside the memory generation and retrieval policy that issued them; anything else that changed since is a stale read to repeat, never a delivery. */
 	createLaneMemoryBroker(
 		capacity: LaneMemoryCapacitySource,
 		laneSelection: () => LaneKnowledgeSelection = () => [],
@@ -2169,10 +2061,7 @@ export class MemoryController {
 		return getDirectoryResourceProfileInfo(this.deps.getCwd(), this.deps.getAgentDir()).hash;
 	}
 
-	/**
-	 * The history reader for one memory generation, in either memory system. A replaced or unsettled generation
-	 * and a child session have none; disabled retrieval answers with a typed policy refusal instead of silence.
-	 */
+	/** The history reader for one memory generation, in either memory system. A replaced or unsettled generation and a child session have none; disabled retrieval answers with a typed policy refusal instead of silence. */
 	private _currentTranscriptReader(generation: number): TranscriptSourceReader | undefined {
 		if (!this._historyAvailable(generation)) return undefined;
 		if (!this.deps.getSettingsManager().getMemoryRetrievalSettings().enabled) return POLICY_BLOCKED_HISTORY_READER;
@@ -2190,18 +2079,12 @@ export class MemoryController {
 		return continuousChatRequestHistory({ wire, host: this.continuousChatHost() }, messages);
 	}
 
-	/**
-	 * The ICM projection that owns the provider wire, whatever the generation's activation state: the chat from the moment
-	 * it is installed, the block while the chat is unavailable, undefined once neither is installed.
-	 */
+	/** The ICM projection that owns the provider wire, whatever the generation's activation state: the chat from the moment it is installed, the block while the chat is unavailable, undefined once neither is installed. */
 	continuousChatWire(): ContinuousChatWire | undefined {
 		return this._continuousChatWire;
 	}
 
-	/**
-	 * The one writer of the ICM provider projection: installs the chat's turn projection, the fail-closed block, or
-	 * nothing, and records which one it installed. A session without a provider request runtime records nothing.
-	 */
+	/** The one writer of the ICM provider projection: installs the chat's turn projection, the fail-closed block, or nothing, and records which one it installed. A session without a provider request runtime records nothing. */
 	private _setContinuousChatWire(
 		wire: { kind: "chat"; host: ContinuousChatHost } | { kind: "blocked"; reason: string } | undefined,
 	): void {
@@ -2234,10 +2117,7 @@ export class MemoryController {
 		this._continuousChatWire = { kind: "chat" };
 	}
 
-	/**
-	 * Opens the project chat for an ICM root generation and takes the project's lease, independent of its summary model.
-	 * Nothing is imported or subscribed yet; `_activateContinuousChat` starts the chat once its block is installed.
-	 */
+	/** Opens the project chat for an ICM root generation and takes the project's lease, independent of its summary model. Nothing is imported or subscribed yet; `_activateContinuousChat` starts the chat once its block is installed. */
 	private async _openContinuousChat(generation: number, signal: AbortSignal): Promise<void> {
 		signal.throwIfAborted();
 		const ports = this.deps.continuousChat;
@@ -2280,10 +2160,7 @@ export class MemoryController {
 		void host.stopped.then(() => this._continuousChatStoppedOnItsOwn(host));
 	}
 
-	/**
-	 * A generation that keeps the live chat re-points it at itself: compactions forget the accepted prefix so they resolve
-	 * the one this generation installs, and the projection stays on the wire, carrying the running turn.
-	 */
+	/** A generation that keeps the live chat re-points it at itself: compactions forget the accepted prefix so they resolve the one this generation installs, and the projection stays on the wire, carrying the running turn. */
 	private _keepContinuousChat(host: ContinuousChatHost): void {
 		const ports = this.deps.continuousChat;
 		if (ports === undefined) throw new Error("A live ICM project chat has no ports to re-point it with.");
@@ -2291,10 +2168,7 @@ export class MemoryController {
 		if (this._continuousChatWire?.kind !== "chat") this._setContinuousChatWire({ kind: "chat", host });
 	}
 
-	/**
-	 * The chat's host stopped without its release. ICM remains fail-closed: provider requests are blocked until recovery
-	 * or an intentional memory-mode change, never silently projected from the old durable transcript.
-	 */
+	/** The chat's host stopped without its release. ICM remains fail-closed: provider requests are blocked until recovery or an intentional memory-mode change, never silently projected from the old durable transcript. */
 	private async _continuousChatStoppedOnItsOwn(host: ContinuousChatHost): Promise<void> {
 		if (this._continuousChat !== host) return;
 		harnessLog.warn("memory", "project chat stopped on its own; provider requests are blocked");
@@ -2317,11 +2191,7 @@ export class MemoryController {
 		}
 	}
 
-	/**
-	 * Starts the opened chat after memory activation has installed its block. The refresh rebuilds the system prompt
-	 * through the memory block, so from here on the prefix a compaction repeats carries the chat block. Then the legacy
-	 * import runs, and dispatch starts last. A failure throws into the activation's own failure path.
-	 */
+	/** Starts the opened chat after memory activation has installed its block. The refresh rebuilds the system prompt through the memory block, so from here on the prefix a compaction repeats carries the chat block. Then the legacy import runs, and dispatch starts last. A failure throws into the activation's own failure path. */
 	private async _activateContinuousChat(generation: number): Promise<void> {
 		const host = this._continuousChat;
 		if (host === undefined || generation !== this._memoryGeneration) return;
@@ -2439,17 +2309,7 @@ export class MemoryController {
 		};
 	}
 
-	/**
-	 * One delegated lane's snapshot, admitted as whole source-labelled records into the ONE allowance resolved
-	 * on the receiving lane: the wrapper, the status and omission lines, standing memory (at most half), the
-	 * history frontier (at most half of the rest) and then the query-relevant records, ranked and fitted by the
-	 * tier composer. Nothing is cut: a record that does not fit is left out (an OKF document or a summary may
-	 * appear as its whole pointer form) and the omission is stated, so a `tx:`/`txn:` handle is never split.
-	 * Every block is charged against the allowance in bytes, tokens and lines, so the blocks together stay inside
-	 * `maxLines` as well. Standing memory, extension recall, OKF documents and the frontier are OKF's
-	 * (`legacy`); an ICM lane's records are its history hits (this session included, as the root's
-	 * history_search) and the approved summaries that cover them.
-	 */
+	/** One delegated lane's snapshot, admitted as whole source-labelled records into the ONE allowance resolved on the receiving lane: the wrapper, the status and omission lines, standing memory (at most half), the history frontier (at most half of the rest) and then the query-relevant records, ranked and fitted by the tier composer. Nothing is cut: a record that does not fit is left out (an OKF document or a summary may appear as its whole pointer form) and the omission is stated, so a `tx:`/`txn:` handle is never split. Every block is charged against the allowance in bytes, tokens and lines, so the blocks together stay inside `maxLines` as well. Standing memory, extension recall, OKF documents and the frontier are OKF's (`legacy`); an ICM lane's records are its history hits (this session included, as the root's history_search) and the approved summaries that cover them. */
 	private async _loadLaneMemorySnapshot(input: {
 		generation: number;
 		revision: number;
@@ -2626,11 +2486,7 @@ export class MemoryController {
 		);
 	}
 
-	/**
-	 * The approved summaries covering a lane's history hits, through the same lookup the root's history_search
-	 * uses, as whole-record candidates (at most `maxNodes`). A lookup that cannot answer is stated with its typed
-	 * status beside the hits; it never hides them and never reads as "no summaries".
-	 */
+	/** The approved summaries covering a lane's history hits, through the same lookup the root's history_search uses, as whole-record candidates (at most `maxNodes`). A lookup that cannot answer is stated with its typed status beside the hits; it never hides them and never reads as "no summaries". */
 	private async _laneSummaryReferences(
 		generation: number,
 		report: MemoryRetrievalReport,
@@ -2697,12 +2553,7 @@ export class MemoryController {
 		this._effectivenessTracker.recordRecallOutcome(recallText, queryText, responseText);
 	}
 
-	/**
-	 * (Re)build the memory subsystem: a fresh MemoryManager (reload-safe), register the bundled
-	 * file-store + any extension-contributed providers, initialize, then surface the memory tools and
-	 * the frozen system-prompt block. Best-effort: never throws into the session lifecycle. Its start and its one end
-	 * reach `onActivation`, so a host observes an activation it did not await (a recovery).
-	 */
+	/** (Re)build the memory subsystem: a fresh MemoryManager (reload-safe), register the bundled file-store + any extension-contributed providers, initialize, then surface the memory tools and the frozen system-prompt block. Best-effort: never throws into the session lifecycle. Its start and its one end reach `onActivation`, so a host observes an activation it did not await (a recovery). */
 	initialize(cause: MemoryActivationCause = "load"): Promise<void> {
 		this._activeMemorySystem = undefined;
 		this._transitioning = true;
@@ -2901,14 +2752,7 @@ export class MemoryController {
 		return this._lifecycleTail;
 	}
 
-	/**
-	 * Managed-file notices (a healed empty file, a drifted file whose writes are now refused) go to
-	 * the operator through the session warning path once per active revision: a reload re-initializes
-	 * the provider and would otherwise repeat the same fact, while a different on-disk revision of the
-	 * same file is a new fact, including a return to an earlier revision (A, B, A reports A twice:
-	 * the file changed again). The map holds one entry per target and kind, never a history. Child
-	 * sessions render no memory and report nothing.
-	 */
+	/** Managed-file notices (a healed empty file, a drifted file whose writes are now refused) go to the operator through the session warning path once per active revision: a reload re-initializes the provider and would otherwise repeat the same fact, while a different on-disk revision of the same file is a new fact, including a return to an earlier revision (A, B, A reports A twice: the file changed again). The map holds one entry per target and kind, never a history. Child sessions render no memory and report nothing. */
 	/** Register a memory provider contributed by an extension; applied on the next memory (re)init. */
 	registerMemoryProvider(provider: MemoryProvider): void {
 		if (!this._pendingMemoryProviders.some((p) => p.name === provider.name)) {

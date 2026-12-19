@@ -16,8 +16,8 @@ import {
 } from "@caupulican/pi-tui";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { sameReviewModel } from "../../core/expert-routing/independence.ts";
-import { exactModelReferenceMatches } from "../../core/model-resolver.ts";
 import { formatModelRef } from "../../core/models/model-identity.ts";
+import { exactModelReferenceMatches } from "../../core/models/model-resolver.ts";
 import type { AdvisorSettings, Settings, SettingsScope } from "../../core/settings/settings-schema.ts";
 import type { ThinkingLevel } from "../../kernel/index.ts";
 import { isValidThinkingLevel } from "../../kernel/thinking-level.ts";

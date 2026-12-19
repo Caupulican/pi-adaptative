@@ -12,8 +12,8 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { CommandFamilyClassification } from "../util/command-family.ts";
 import { isNonNullObject } from "../util/value-guards.ts";
-import type { CommandFamilyClassification } from "./command-family.ts";
 import type { OutputReducer, OutputReductionRequest } from "./output-reduction.ts";
 
 export interface OutputRuleTest {

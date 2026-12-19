@@ -13,20 +13,21 @@
 import { readNoul } from "../../kernel/decision/noul.ts";
 import { RUBRIC_FAIL_MASS, RUBRIC_MEET_MASS, scoreBoundaryMass } from "../../kernel/decision/thresholds.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { OUTCOME_LIMITS, type Outcome } from "../../kernel/worker-outcome-contract.ts";
-import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
-import { clipBytes, type PacketReport, planStepEvidence } from "../plan/plan-evidence.ts";
-import type { PlanNodeSpec, PlanRecord, PlanRuntimeState } from "../plan/plan-graph.ts";
 import {
-	type CandidateReading,
-	decideVote,
-	type RubricReading,
+	type CandidateReadingRef as CandidateReading,
+	getL2bRuntimePort,
+	type PacketReportRef as PacketReport,
+	type PlanNodeSpecRef as PlanNodeSpec,
+	type PlanRecordRef as PlanRecord,
+	type PlanRuntimeStateRef as PlanRuntimeState,
+	type PlanStepEvidenceRef,
+	type RubricReadingRef as RubricReading,
 	VOTE_CANDIDATE_LIMIT,
-	type VoteExit,
-	type VoteStep,
-	voteFacts,
-	voteStep,
-} from "../plan/plan-vote-decision.ts";
+	type VoteExitRef as VoteExit,
+	type VoteStepRef as VoteStep,
+} from "../../kernel/l2b-runtime-ports.ts";
+import type { TaskRuntimeProjectionRef as TaskRuntimeProjection } from "../../kernel/orchestration-contracts.ts";
+import { OUTCOME_LIMITS, type Outcome } from "../../kernel/worker-outcome-contract.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { boundedLine } from "../util/bounded-line.ts";
 import type { OperationEffectEngine, OperationEvaluation } from "./operation-classifier.ts";
@@ -78,7 +79,7 @@ export function rubricProgram(criteria: readonly string[]) {
 }
 
 /** One candidate's evidence: its result packet and the changes its claim report states. */
-export type VoteCandidateEvidence = ReturnType<typeof planStepEvidence>;
+export type VoteCandidateEvidence = PlanStepEvidenceRef;
 
 /** One candidate's reading, with the answered request it came from (undefined when the request was unanswered). */
 export interface RubricJudgment {
@@ -167,7 +168,7 @@ function comparisonCandidate({ memberId, packet, changes }: VoteCandidateEvidenc
 		...packet.findings.map((finding) => finding.summary),
 		...packet.receipts.map((receipt) => `${receipt.command} (${receipt.outcome})`),
 	];
-	const text = [packet.excerpt, clipBytes(details.join("\n"), 600)].filter(Boolean).join("\n");
+	const text = [packet.excerpt, getL2bRuntimePort().clipBytes(details.join("\n"), 600)].filter(Boolean).join("\n");
 	return { nodeId: memberId, evidence: text ? wrapUntrustedText(text, `plan-vote:${memberId}`) : undefined };
 }
 
@@ -195,17 +196,18 @@ export async function judgeVoteStep(
 	},
 ): Promise<VoteJudgement> {
 	input.signal.throwIfAborted();
-	const facts = voteFacts(input.record, input.vote, input.candidates);
-	const pre = decideVote(facts, undefined);
+	const port = getL2bRuntimePort();
+	const facts = port.voteFacts(input.record, input.vote, input.candidates);
+	const pre = port.decideVote(facts, undefined);
 	const candidates =
 		engine && pre.kind === "V0_unjudged"
 			? input.candidates.map(({ nodeId, outcome }) =>
-					planStepEvidence(input.snapshot, input.plan, nodeId, outcome, input.reportOf),
+					port.planStepEvidence(input.snapshot, input.plan, nodeId, outcome, input.reportOf),
 				)
 			: [];
 	const judgments = await judgeCandidates(engine, facts.criteria, candidates, { signal: input.signal });
 	const readings = judgments?.map((judgment) => judgment.reading);
-	const exit = readings ? decideVote(facts, readings) : pre;
+	const exit = readings ? port.decideVote(facts, readings) : pre;
 	const choice =
 		exit.kind === "V5_choose"
 			? await chooseVoteWinner(engine, {
@@ -227,7 +229,7 @@ export async function judgeVoteStep(
 	} else {
 		noteVoteTrace(engine, judgments, exit.kind);
 	}
-	const step = voteStep(exit, choice);
+	const step = port.voteStep(exit, choice);
 	return { judgments, exit, step };
 }
 

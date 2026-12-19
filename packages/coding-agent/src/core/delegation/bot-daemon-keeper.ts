@@ -1,15 +1,6 @@
-/**
- * A root session's keeping of the detached bot daemon (`bot-daemon.ts`): brings it up by itself, with no command, while
- * there is away work for it (enabled routines, channels served away, and bots owed work no process hosts while away work
- * is on) and no daemon holds the lease (or the one holding it is of an older build: an upgrade replaces it), re-ensures it
- * when the lease it last saw would stop being held, with a backoff after a failed ensure, and when bots are let go (by
- * another host, or every bot its process hosted at its detach), reconciles the always-on install where the session owns
- * the host duties, records the environment its directory's watched commands start from for the daemon
- * (`watch-command-base.ts`), reports its status, and starts or stops it on the owner's command. A reason the daemon
- * cannot start is reported once until it changes. Only a root session whose routine runtime runs in the session scope
- * keeps a daemon; a worker process and a session whose channels the daemon serves never do.
- */
+/** A root session's keeping of the detached bot daemon (`bot-daemon.ts`): brings it up by itself, with no command, while there is away work for it (enabled routines, channels served away, and bots owed work no process hosts while away work is on) and no daemon holds the lease (or the one holding it is of an older build: an upgrade replaces it), re-ensures it when the lease it last saw would stop being held, with a backoff after a failed ensure, and when bots are let go (by another host, or every bot its process hosted at its detach), reconciles the always-on install where the session owns the host duties, records the environment its directory's watched commands start from for the daemon (`watch-command-base.ts`), reports its status, and starts or stops it on the owner's command. A reason the daemon cannot start is reported once until it changes. Only a root session whose routine runtime runs in the session scope keeps a daemon; a worker process and a session whose channels the daemon serves never do. */
 
+import { getSessionRole } from "../../kernel/boundary-ports.ts";
 import { type BotDaemonStopResult, stopDetachedBotDaemon } from "../bots/bot-daemon-stop.ts";
 import { errorText } from "../bots/bot-error-text.ts";
 import { botFailureCause } from "../bots/bot-failure-words.ts";
@@ -17,10 +8,9 @@ import { awayChannels, awayChannelsKey } from "../channels/away-channels.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import { readHubConfig } from "../remote/registry.ts";
 import type { AwayService } from "../routines/away-service.ts";
-import { getSessionRole } from "../session-role.ts";
 import { resolveAutonomySettings } from "../settings/autonomy-edge-settings.ts";
 import { resolveRoutineAwaySettings } from "../settings/proactivity-lane-settings.ts";
-import type { SettingsManager } from "../settings-manager.ts";
+import type { SettingsManager } from "../settings/settings-manager.ts";
 import { alarmAt, type TimerPort, type WallAlarm } from "../util/timer-port.ts";
 import { recordWatchCommandBase } from "../watches/watch-command-base.ts";
 import { type BotDaemonLaunchResult, launchDetachedBotDaemon } from "./bot-daemon-launch.ts";
@@ -51,10 +41,7 @@ export interface BotDaemonKeeperPorts {
 	/** Whether the session's standing owns the host duties: only then is the always-on install reconciled. */
 	ownsHostDuties(): boolean;
 	awayService(): AwayService;
-	/**
-	 * How many bots no process hosts are owed work the daemon takes up (`BotSessionHost.botsOwed`), read from the host the
-	 * session attached to; throws when the bots do not list.
-	 */
+	/** How many bots no process hosts are owed work the daemon takes up (`BotSessionHost.botsOwed`), read from the host the session attached to; throws when the bots do not list. */
 	botsOwed(goalsContinue: boolean): number;
 	warn(message: string): void;
 }
@@ -95,23 +82,7 @@ export class BotDaemonKeeper {
 		return this.awayOn() !== this.awayEnabled || awayChannelsKey(this.ports.settings()) !== this.channelsKey;
 	}
 
-	/**
-	 * Brings the detached daemon up by itself, with no command: at session start and on every routine save, while an
-	 * enabled routine, a channel served away (`channels.<name>.awayCwd`) or, while away work is on, a bot owed work no
-	 * process hosts (`awayBots`) exists and no daemon holds the lease, or the
-	 * one holding it is of an older build (an upgrade replaces it; one of the same or a newer build is left alone). The
-	 * claim is idempotent across sessions and processes, so only one start launches. A worker process never starts one.
-	 * A reason the daemon cannot start is reported once. The same points apply `routines.away.autostart` (see
-	 * `away-service.ts`), for the same work.
-	 *
-	 * Every ensure that finds away work arms one alarm at the instant the lease it saw (or its fresh claim) stops being
-	 * held; the alarm runs this again, so a daemon that died mid-session is
-	 * relaunched by that expiry instead of waiting for a save or settings change, and so does a host letting bots go
-	 * (`botsLetGo`). A failed ensure backs off on the same alarm, and so does an ensure whose bots owed work did not count
-	 * (`awayBots`), whatever else it found: the bots may be owed work, so they are counted again. While away work is on,
-	 * an otherwise idle keeper also checks once per lease period: a daemon-held bot is not counted as unhosted, and a
-	 * killed daemon need not change a watched file or have appeared in a roster.
-	 */
+	/** Brings the detached daemon up by itself, with no command: at session start and on every routine save, while an enabled routine, a channel served away (`channels.<name>.awayCwd`) or, while away work is on, a bot owed work no process hosts (`awayBots`) exists and no daemon holds the lease, or the one holding it is of an older build (an upgrade replaces it; one of the same or a newer build is left alone). The claim is idempotent across sessions and processes, so only one start launches. A worker process never starts one. A reason the daemon cannot start is reported once. The same points apply `routines.away.autostart` (see `away-service.ts`), for the same work. Every ensure that finds away work arms one alarm at the instant the lease it saw (or its fresh claim) stops being held; the alarm runs this again, so a daemon that died mid-session is relaunched by that expiry instead of waiting for a save or settings change, and so does a host letting bots go (`botsLetGo`). A failed ensure backs off on the same alarm, and so does an ensure whose bots owed work did not count (`awayBots`), whatever else it found: the bots may be owed work, so they are counted again. While away work is on, an otherwise idle keeper also checks once per lease period: a daemon-held bot is not counted as unhosted, and a killed daemon need not change a watched file or have appeared in a roster. */
 	ensure(): void {
 		const { ports } = this;
 		const store = ports.isDisposed() ? undefined : this.keptStore();
@@ -141,10 +112,7 @@ export class BotDaemonKeeper {
 		}
 	}
 
-	/**
-	 * The session started its routines: the environment a watched command starts from in its directory is recorded for the
-	 * daemon (`recordWatchCommandBase`; a record that could not be written is told), and the daemon ensured.
-	 */
+	/** The session started its routines: the environment a watched command starts from in its directory is recorded for the daemon (`recordWatchCommandBase`; a record that could not be written is told), and the daemon ensured. */
 	sessionStarted(): void {
 		const store = this.ports.isDisposed() ? undefined : this.keptStore();
 		if (store) {
@@ -155,12 +123,7 @@ export class BotDaemonKeeper {
 		this.ensure();
 	}
 
-	/**
-	 * Bots were let go. By another host, while this session runs: the daemon is ensured once for the whole batch, as a
-	 * re-ensure. At this session's detach (`detaching`), its process's host stopped and let every
-	 * bot it hosted go: the daemon is brought up at once, with no re-ensure armed (the session is closing; a root that stays
-	 * keeps re-ensuring it). Never throws.
-	 */
+	/** Bots were let go. By another host, while this session runs: the daemon is ensured once for the whole batch, as a re-ensure. At this session's detach (`detaching`), its process's host stopped and let every bot it hosted go: the daemon is brought up at once, with no re-ensure armed (the session is closing; a root that stays keeps re-ensuring it). Never throws. */
 	botsLetGo(detaching: boolean): void {
 		if (detaching) {
 			const store = this.keptStore();
@@ -175,10 +138,7 @@ export class BotDaemonKeeper {
 		});
 	}
 
-	/**
-	 * The daemon's lease and routine counts, read again from disk, with the bots owed work no process hosts and whether the
-	 * daemon takes them up (away work on, `awayBots`), or why they could not be counted: the lease is shown either way.
-	 */
+	/** The daemon's lease and routine counts, read again from disk, with the bots owed work no process hosts and whether the daemon takes them up (away work on, `awayBots`), or why they could not be counted: the lease is shown either way. */
 	status(): PersistentBotDaemonStatus {
 		const store = this.ports.store();
 		store.reload(true);
@@ -201,10 +161,7 @@ export class BotDaemonKeeper {
 		this.arm(undefined);
 	}
 
-	/**
-	 * Starts the detached bot daemon (see `bot-daemon-launch.ts`). `held`: another daemon already holds the lease. A
-	 * previous daemon that ended on an error is reported once, by the start that replaces it.
-	 */
+	/** Starts the detached bot daemon (see `bot-daemon-launch.ts`). `held`: another daemon already holds the lease. A previous daemon that ended on an error is reported once, by the start that replaces it. */
 	start(): BotDaemonLaunchResult {
 		const launch = launchDetachedBotDaemon({
 			store: this.ports.store(),
@@ -216,10 +173,7 @@ export class BotDaemonKeeper {
 		return launch;
 	}
 
-	/**
-	 * Stops the detached daemon and reports what the stop did: the lease it renews is released, and earlier-generation
-	 * daemons are retired as on start, signalling only an identity proven on this host (see `bot-daemon-stop.ts`).
-	 */
+	/** Stops the detached daemon and reports what the stop did: the lease it renews is released, and earlier-generation daemons are retired as on start, signalling only an identity proven on this host (see `bot-daemon-stop.ts`). */
 	stop(): BotDaemonStopResult {
 		return stopDetachedBotDaemon(this.ports.store(), this.ports.clock());
 	}
@@ -233,12 +187,7 @@ export class BotDaemonKeeper {
 		return store;
 	}
 
-	/**
-	 * Launches the daemon while there is away work and no daemon holds the lease, or the one holding it is of an older build
-	 * this runtime did not launch: the away work found, the reason it could not start (told once until it changes), whether
-	 * the bots owed work did not count (`awayBots`: told on its own, the rest counted all the same) and when the lease left
-	 * behind stops being held (absent when nothing is read).
-	 */
+	/** Launches the daemon while there is away work and no daemon holds the lease, or the one holding it is of an older build this runtime did not launch: the away work found, the reason it could not start (told once until it changes), whether the bots owed work did not count (`awayBots`: told on its own, the rest counted all the same) and when the lease left behind stops being held (absent when nothing is read). */
 	private bringUp(
 		store: PersistentBotTeamStore,
 		clock: TimerPort,
@@ -283,12 +232,7 @@ export class BotDaemonKeeper {
 		return { awayWork, failure, botsUncounted: bots === undefined, leaseHeldUntil };
 	}
 
-	/**
-	 * The bots owed work the daemon takes up (`botsOwed`), counted only while away work is on (`routines.away.enabled`):
-	 * with it off the daemon hosts no bot, none is counted, and the owner is told once, until none is owed, that their work
-	 * waits for a session opening where they work. Undefined when they do not count (the bots or the root hosts' records do
-	 * not list): told once per cause (`botsOwedNotCounted`), until they count again.
-	 */
+	/** The bots owed work the daemon takes up (`botsOwed`), counted only while away work is on (`routines.away.enabled`): with it off the daemon hosts no bot, none is counted, and the owner is told once, until none is owed, that their work waits for a session opening where they work. Undefined when they do not count (the bots or the root hosts' records do not list): told once per cause (`botsOwedNotCounted`), until they count again. */
 	private awayBots(): number | undefined {
 		let owed: number;
 		try {
@@ -309,18 +253,12 @@ export class BotDaemonKeeper {
 		return 0;
 	}
 
-	/**
-	 * Whether away work is on (`routines.away.enabled`) as the daemon reads it, from the owner's global settings alone: no
-	 * project's settings turn the daemon's bot hosting on or off.
-	 */
+	/** Whether away work is on (`routines.away.enabled`) as the daemon reads it, from the owner's global settings alone: no project's settings turn the daemon's bot hosting on or off. */
 	private awayOn(): boolean {
 		return resolveRoutineAwaySettings(this.ports.settings().getGlobalSettings()).enabled;
 	}
 
-	/**
-	 * Whether the daemon continues a bot's unfinished goal on its own (`autonomy.goalAutoContinue`), read as it reads it,
-	 * from the owner's global settings alone: a bot owed only its goal is counted for it only then.
-	 */
+	/** Whether the daemon continues a bot's unfinished goal on its own (`autonomy.goalAutoContinue`), read as it reads it, from the owner's global settings alone: a bot owed only its goal is counted for it only then. */
 	private goalsContinue(): boolean {
 		return resolveAutonomySettings(this.ports.settings().getGlobalSettings()).goalAutoContinue;
 	}

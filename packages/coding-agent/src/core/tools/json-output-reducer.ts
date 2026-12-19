@@ -15,8 +15,8 @@
  */
 
 import type { OutputReductionLevel } from "../../kernel/tool-contracts/output-reduction-types.ts";
+import type { CommandFamilyClassification } from "../util/command-family.ts";
 import { isRecordObject as isObjectRecord } from "../util/value-guards.ts";
-import type { CommandFamilyClassification } from "./command-family.ts";
 import { jsonOutputCanReserialize } from "./json-output-lexemes.ts";
 import { MAX_BUFFERED_REDUCTION_BYTES, type OutputReducer, type OutputReductionRequest } from "./output-reduction.ts";
 

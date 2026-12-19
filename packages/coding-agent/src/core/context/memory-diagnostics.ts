@@ -1,17 +1,9 @@
-/**
- * Safe, leak-free diagnostic projections of the memory-retrieval/prompt-inclusion state,
- * for the context_audit tool (src/core/extensions/builtin.ts). Nothing here queries a
- * provider or touches the OKF directory -- callers must pass in already-computed reports
- * (AgentSession's existing no-arg, latest-stored-only getters).
- *
- * `sanitizeMemoryRetrievalReportForDiagnostics` is ALLOW-LIST based, not deny-list: it
- * builds its output by explicitly copying only known-safe fields, never by spreading the
- * source report and deleting unsafe ones. A spread-then-delete approach would silently
- * re-expose any new content-bearing field added to `MemoryRetrievalReport` later; an
- * allow-list cannot leak a field it was never told to copy.
- */
+/** Safe, leak-free diagnostic projections of the memory-retrieval/prompt-inclusion state, for the context_audit tool (src/core/extensions/builtin.ts). Nothing here queries a provider or touches the OKF directory -- callers must pass in already-computed reports (AgentSession's existing no-arg, latest-stored-only getters). `sanitizeMemoryRetrievalReportForDiagnostics` is ALLOW-LIST based, not deny-list: it builds its output by explicitly copying only known-safe fields, never by spreading the source report and deleting unsafe ones. A spread-then-delete approach would silently re-expose any new content-bearing field added to `MemoryRetrievalReport` later; an allow-list cannot leak a field it was never told to copy. */
 
-import { type HarnessNoticeObservation, wordedNotice } from "../harness-notice.ts";
+import {
+	getContextL2aRuntimePort,
+	type HarnessNoticeObservationContract as HarnessNoticeObservation,
+} from "../../kernel/context-contracts.ts";
 import { type AutoLearnSettingsSource, readAutoLearnPolicy } from "../learning/auto-learn-settings.ts";
 import type { KnowledgeCollectionInactiveReason, KnowledgeCollectionStatus } from "../memory/knowledge-collector.ts";
 import {
@@ -214,10 +206,7 @@ export interface MemoryRetrievalProviderDiagnostics {
 	status: MemoryProviderRetrievalStatus;
 	rejectionReasons: MemoryPolicyRejectionReason[];
 	resultCount: number;
-	/**
-	 * For a failed provider, the leading typed status of its error (`pending`, `unavailable`, ...) or
-	 * `error` when it carries none. The error text itself is never projected: it may embed a path.
-	 */
+	/** For a failed provider, the leading typed status of its error (`pending`, `unavailable`, ...) or `error` when it carries none. The error text itself is never projected: it may embed a path. */
 	failure?: string;
 }
 
@@ -235,12 +224,7 @@ export interface MemoryRetrievalDiagnostics {
 	selectedItemCount: number;
 }
 
-/**
- * Projects a live `MemoryRetrievalReport` down to only safe, bounded metadata. Drops
- * `request.query`, every `results[]`/`contextItems[]` content field, and
- * `providerReports[].error` entirely (never redacted -- redaction logic is itself a place
- * a leak could slip back in).
- */
+/** Projects a live `MemoryRetrievalReport` down to only safe, bounded metadata. Drops `request.query`, every `results[]`/`contextItems[]` content field, and `providerReports[].error` entirely (never redacted -- redaction logic is itself a place a leak could slip back in). */
 export function sanitizeMemoryRetrievalReportForDiagnostics(
 	report: MemoryRetrievalReport,
 	settings: { enabled: boolean; maxResults: number },
@@ -306,10 +290,7 @@ export interface TranscriptHierarchyStatus {
 	acceptedNodes?: number;
 	/** UTF-8 bytes of the accepted nodes' text the coordinator holds resident (each node holds at most 1,024). */
 	catalogBytes?: number;
-	/**
-	 * How approved stored summaries are read right now: through the running coordinator, through the read-only
-	 * view (construction off; reads need no model, admission or egress), refused by policy, or not at all.
-	 */
+	/** How approved stored summaries are read right now: through the running coordinator, through the read-only view (construction off; reads need no model, admission or egress), refused by policy, or not at all. */
 	readAccess?: TranscriptHierarchyReadAccess;
 	/** The real cause behind `readAccess` (operator view only). */
 	readAccessReason?: string;
@@ -317,10 +298,7 @@ export interface TranscriptHierarchyStatus {
 	retention?: TranscriptHierarchyRetention;
 	/** Parents being derived again after a revocation: those ranges are covered by their children meanwhile. */
 	pendingParentRederivations?: number;
-	/**
-	 * Durable terminal-proof capacity: `recorded` proof records (spent and reserved) of `bound`, `reserved` held by
-	 * admitted jobs that have not ended, and the durable saturation hold that keeps new summary work from starting.
-	 */
+	/** Durable terminal-proof capacity: `recorded` proof records (spent and reserved) of `bound`, `reserved` held by admitted jobs that have not ended, and the durable saturation hold that keeps new summary work from starting. */
 	spentAttempts?: TranscriptMemoryStatus["spentAttempts"];
 	lastRevocation?: TranscriptHierarchyRevocation;
 	/** Why the latest committed request did or did not carry the history frontier. */
@@ -331,12 +309,7 @@ export interface TranscriptHierarchyStatus {
 		"revision" | "bytes" | "nodeCount" | "omittedBeforeIndex" | "coveredThroughIndex"
 	>;
 	recentBatches: TranscriptHierarchyBatch[];
-	/**
-	 * The coordinator's latest internal cause (re-admission waits, discarded judgments, unread sources, save
-	 * failures) and the ISO time it was recorded at: one slot the next cause overwrites, not cleared when the
-	 * condition ends. The cause is bounded in bytes, a cut cause ending with a truncation marker. Operator view only:
-	 * it may embed a block reason or a path, so the diagnostic projection never carries it.
-	 */
+	/** The coordinator's latest internal cause (re-admission waits, discarded judgments, unread sources, save failures) and the ISO time it was recorded at: one slot the next cause overwrites, not cleared when the condition ends. The cause is bounded in bytes, a cut cause ending with a truncation marker. Operator view only: it may embed a block reason or a path, so the diagnostic projection never carries it. */
 	lastInternalError?: TranscriptMemoryInternalCause;
 	/** The latest FAULT cause (operator view only): benign events never overwrite it. */
 	activeCause?: TranscriptMemoryInternalCause;
@@ -397,10 +370,7 @@ export interface TranscriptTransportDiagnostics {
 	readTimeouts?: { count: number; lastAt: string };
 }
 
-/**
- * Allow-list projection of the hierarchy: counts and fixed failure classes only, never a cause text or a path
- * (so neither `disabledReason`, `readAccessReason`, failure messages, recovery issues nor `lastInternalError`).
- */
+/** Allow-list projection of the hierarchy: counts and fixed failure classes only, never a cause text or a path (so neither `disabledReason`, `readAccessReason`, failure messages, recovery issues nor `lastInternalError`). */
 export interface TranscriptHierarchyDiagnostics {
 	state: TranscriptHierarchyStatus["state"];
 	counts: Record<string, number>;
@@ -757,11 +727,7 @@ const KNOWLEDGE_INACTIVE_SENTENCES: Readonly<Record<KnowledgeCollectionInactiveR
 	memory_unavailable: "ICM memory is not active",
 };
 
-/**
- * The inactive reasons the harness tells the owner about by itself, each with what the owner can change (the notices
- * catalogue's `knowledgeCollection.paused`). Every other reason is the owner's own switch (`disabled`), transient
- * (`accounting_unresolved`) or not applicable to this session.
- */
+/** The inactive reasons the harness tells the owner about by itself, each with what the owner can change (the notices catalogue's `knowledgeCollection.paused`). Every other reason is the owner's own switch (`disabled`), transient (`accounting_unresolved`) or not applicable to this session. */
 export type KnowledgeNoticeReason = "invalid_settings" | "no_model" | "model_unpriced" | "no_engine";
 
 function isKnowledgeNoticeReason(reason: KnowledgeCollectionInactiveReason): reason is KnowledgeNoticeReason {
@@ -770,11 +736,7 @@ function isKnowledgeNoticeReason(reason: KnowledgeCollectionInactiveReason): rea
 	);
 }
 
-/**
- * The owner notice for one collection status: `clear` when collection is active, undefined for a reason the owner is
- * not told about. A spending hold names the bound that binds, in the order status() takes the minimum; the per-source
- * limit is the resolved one the collector reads.
- */
+/** The owner notice for one collection status: `clear` when collection is active, undefined for a reason the owner is not told about. A spending hold names the bound that binds, in the order status() takes the minimum; the per-source limit is the resolved one the collector reads. */
 export function knowledgeCollectionNotice(
 	status: KnowledgeCollectionStatus,
 	settings: AutoLearnSettingsSource,
@@ -787,15 +749,21 @@ export function knowledgeCollectionNotice(
 			status.sessionMaxUsd !== undefined &&
 			status.sessionMaxUsd - status.spentUsd <= 0
 		)
-			return wordedNotice("budget_exhausted:session", (words) =>
+			return getContextL2aRuntimePort().wordedNotice("budget_exhausted:session", (words) =>
 				words.notices.knowledgeCollection.sessionSpent(KNOWLEDGE_INACTIVE_SENTENCES.budget_exhausted),
 			);
 		if (readAutoLearnPolicy(settings).autoLearn.knowledgeMaxUsd <= 0)
-			return wordedNotice("budget_exhausted:source", (words) => words.notices.knowledgeCollection.sourceUnpaid);
-		return wordedNotice("budget_exhausted:cap", (words) => words.notices.knowledgeCollection.capReached);
+			return getContextL2aRuntimePort().wordedNotice(
+				"budget_exhausted:source",
+				(words) => words.notices.knowledgeCollection.sourceUnpaid,
+			);
+		return getContextL2aRuntimePort().wordedNotice(
+			"budget_exhausted:cap",
+			(words) => words.notices.knowledgeCollection.capReached,
+		);
 	}
 	if (reason === undefined || !isKnowledgeNoticeReason(reason)) return undefined;
-	return wordedNotice(reason, (words) =>
+	return getContextL2aRuntimePort().wordedNotice(reason, (words) =>
 		words.notices.knowledgeCollection.paused(reason, KNOWLEDGE_INACTIVE_SENTENCES[reason]),
 	);
 }

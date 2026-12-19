@@ -5,12 +5,13 @@
  * watches it arms. Any other child session holds none. The scope is fixed when the session is built, so the tool surface
  * built with it offers the session's routine tool from the start.
  */
+
+import type { ToolCallFacts } from "../../kernel/tool-contracts/tool-capability-policy.ts";
 import type { PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import type { WorkerTerminalHandoffRecord } from "../delegation/worker-notification-coordinator.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { GoalWatchFacts } from "../goals/goal-runtime-snapshot.ts";
 import type { GoalState } from "../goals/goal-state.ts";
-import type { ToolCallFacts } from "../tool-capability-policy.ts";
 import type { SessionWatchView } from "../watches/session-watch-service.ts";
 import type { SessionAutoWatchPort } from "../watches/watch-auto-arm.ts";
 import { createWatchTool } from "../watches/watch-tool.ts";

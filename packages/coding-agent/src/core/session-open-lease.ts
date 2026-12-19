@@ -13,12 +13,12 @@ import { readSessionCleanupRelease } from "../kernel/session/session-cleanup-rel
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { AgentSession } from "./agent-session.ts";
 import { type HarnessNotice, wordedNotice } from "./harness-notice.ts";
+import { managerSessionHomeNow } from "./orchestration/orchestration-homes.ts";
 import {
 	acquireSessionBundleLease,
 	type SessionBundleLease,
 	type SessionLeaseRole,
 } from "./orchestration/session-bundle-lifecycle.ts";
-import { managerSessionHomeNow } from "./orchestration-homes.ts";
 
 /** Both initial open and live replacement must recheck the persisted session's home under the lease lock. */
 export function sessionLeaseTarget(manager: SessionManager) {

@@ -4,13 +4,13 @@
  * returned as a plain failure reason; an admitted model comes with the auth and tool-call protocol its requests use.
  */
 import type { Api, Model } from "@caupulican/pi-ai";
-import type { ModelRegistry } from "./model-registry.ts";
-import { resolveCliModel } from "./model-resolver.ts";
 import { evaluateModelFitness, formatFitnessVerdict } from "./model-router/fitness-gate.ts";
-import { resolveModelToolProtocol } from "./model-tool-protocol.ts";
 import { ModelAdaptationStore } from "./models/adaptation-store.ts";
 import { FitnessStore } from "./models/fitness-store.ts";
 import { formatModelRef } from "./models/model-identity.ts";
+import type { ModelRegistry } from "./models/model-registry.ts";
+import { resolveCliModel } from "./models/model-resolver.ts";
+import { resolveModelToolProtocol } from "./models/model-tool-protocol.ts";
 
 export async function resolveScoutModel(
 	modelRegistry: ModelRegistry,

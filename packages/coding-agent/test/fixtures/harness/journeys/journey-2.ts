@@ -1,6 +1,6 @@
 import "../builtin-install.ts";
 import { expect } from "vitest";
-import { DEFAULT_ACTIVE_TOOL_NAMES } from "../../../../src/core/default-tool-surface.ts";
+import { DEFAULT_ACTIVE_TOOL_NAMES } from "../../../../src/core/execution/default-tool-surface.ts";
 import { runJourney2BackgroundAndStallPhase } from "./journey-2-background-and-stall.ts";
 import { runJourney2ContinuousChatPhase } from "./journey-2-continuous-chat.ts";
 import { runJourney2FanoutRacePhase, runJourney2FanoutSlicesPhase } from "./journey-2-fanout.ts";

@@ -5,7 +5,7 @@ import {
 	ordinaryReportingChangedAtSettlement,
 	ordinaryWorkReviewGate,
 	settleOrdinaryReporting,
-} from "./ordinary-work-policy.ts";
+} from "./orchestration/ordinary-work-policy.ts";
 
 interface StopState {
 	count: number;
@@ -295,7 +295,7 @@ export const ordinaryWorkStopModel = defineModel<StopState>({
 	bounds: { maxStates: 1000, maxCrashes: 2, maxDrops: 0 },
 	covers: [
 		{
-			path: "core/ordinary-work-policy.ts",
+			path: "core/orchestration/ordinary-work-policy.ts",
 			symbols: [
 				"ordinaryWorkReviewGate",
 				"ORDINARY_WORK_MAX_CONTINUATIONS",
@@ -305,7 +305,7 @@ export const ordinaryWorkStopModel = defineModel<StopState>({
 			],
 		},
 		{
-			path: "core/ordinary-work-store.ts",
+			path: "core/orchestration/ordinary-work-store.ts",
 			symbols: ["claim", "continuation_count", "ordinaryReportingChangedAtSettlement"],
 		},
 		{ path: "core/ordinary-work-controller.ts", symbols: ["reserveContinuation", "isCurrent", "reportingRevision"] },

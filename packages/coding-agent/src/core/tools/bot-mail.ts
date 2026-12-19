@@ -7,6 +7,7 @@
 import { type Static, type TSchema, Type } from "typebox";
 import { BOT_MAIL_TOOL_NAME } from "../../kernel/tool-contracts/bot-mail-tool-name.ts";
 import type { BotMailPort } from "../bots/bot-mail.ts";
+import { registerToolSurfaceAdapters } from "../execution/runtime-ports.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { operationJsonResult } from "../util/operation-result.ts";
 
@@ -51,3 +52,5 @@ export function createBotMailToolDefinition(
 		},
 	};
 }
+
+registerToolSurfaceAdapters({ createBotMailToolDefinition });

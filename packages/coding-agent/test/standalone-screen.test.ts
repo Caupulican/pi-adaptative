@@ -1,6 +1,6 @@
 import { Container, getCapabilities, getKeybindings, setCapabilities, setKeybindings, TUI } from "@caupulican/pi-tui";
 import { expect, it, vi } from "vitest";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
 import { runStandaloneScreen } from "../src/modes/interactive/standalone/standalone-screen.ts";
 
 it("stops input inside the first completion before another batched key can run", async () => {

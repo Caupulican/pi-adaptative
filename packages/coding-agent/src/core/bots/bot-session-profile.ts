@@ -21,12 +21,16 @@ import { BOT_MAIL_TOOL_NAME } from "../../kernel/tool-contracts/bot-mail-tool-na
 import { BOT_DIRECTOR_TOOL_NAMES } from "../../kernel/tool-contracts/delegate-tool-name.ts";
 import { GOAL_LIFECYCLE_TOOL_NAMES, LEGACY_GOAL_TOOL_NAME } from "../../kernel/tool-contracts/goal-tool-names.ts";
 import { LOOKUP_TOOL_NAME } from "../../kernel/tool-contracts/lookup-tool-name.ts";
+import {
+	requiredEnvelopeCapabilities,
+	toolSurvivesReadOnly,
+} from "../../kernel/tool-contracts/tool-capability-policy.ts";
+import { allToolNames } from "../../kernel/tool-contracts/tool-helper-contracts.ts";
 import { laneCapabilityEnvelope } from "../autonomy/lane-envelope.ts";
 import type { SessionPrivatePathScope } from "../autonomy/worker-session-private-scope.ts";
 import { WORKER_TOOL_ADAPTER_NAMES } from "../autonomy/worker-tool-adapter-registry.ts";
 import { CODEMODE_PROMPT_TOOL_NAMES } from "../codemode/receipt.ts";
 import { SELF_COMPACT_TOOL_NAME } from "../compaction/self-compaction.ts";
-import { mapToolNamesForPlatform, STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
 import type { PersistentBotRecord } from "../delegation/persistent-bot-team-store.ts";
 import {
 	type ContextFileReadScope,
@@ -34,15 +38,14 @@ import {
 	REPO_READ_TOOL_NAME,
 	WRITE_TOOL_NAMES,
 } from "../delegation/worker-execution-policy.ts";
-import type { ModelRegistry } from "../model-registry.ts";
+import { mapToolNamesForPlatform, STABLE_SHELL_TOOL_NAME } from "../execution/default-tool-surface.ts";
+import type { ModelRegistry } from "../models/model-registry.ts";
 import type { OrchestrationThinkingLevel, RiskBudget, WorkerRole } from "../orchestration/contracts.ts";
 import { costCeilingUsd } from "../orchestration/risk-budget.ts";
 import { isOrchestrationThinkingLevel } from "../orchestration/thinking-level-guard.ts";
 import { workerPromptSoul } from "../orchestration/worker-execution-contract.ts";
 import { TASK_WATCH_TOOL_NAME } from "../routines/routine-tool-names.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
-import { requiredEnvelopeCapabilities, toolSurvivesReadOnly } from "../tool-capability-policy.ts";
-import { allToolNames } from "../tools/tool-definition-factory.ts";
 import { checkSoulText } from "../util/agent-identity.ts";
 import { botProfileOf } from "./bot-home.ts";
 import { BotOwnerError } from "./bot-owner-error.ts";

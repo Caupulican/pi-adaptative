@@ -10,7 +10,7 @@ import { goalSourcePosition } from "../goals/session-goal-correction.ts";
 import { assertGoalIdentityUnambiguous } from "../goals/session-goal-state.ts";
 import { OrchestrationEventStore } from "../orchestration/event-store.ts";
 import { goalObjectiveId } from "../orchestration/goal-objective-id.ts";
-import type { SettingsManager } from "../settings-manager.ts";
+import type { SettingsManager } from "../settings/settings-manager.ts";
 import type { OrchestrationHome } from "../storage/agent-paths.ts";
 import type { TimerSource } from "../util/timer-port.ts";
 import { WorkerLifecycle } from "./worker-lifecycle.ts";

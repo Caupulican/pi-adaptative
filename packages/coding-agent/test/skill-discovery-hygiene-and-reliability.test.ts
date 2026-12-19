@@ -11,6 +11,14 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { AUTONOMY_TELEMETRY_EVENT_TYPES, type AutonomyTelemetryEvent } from "../src/core/autonomy/telemetry-events.ts";
 import { AutonomyTelemetry } from "../src/core/autonomy-telemetry.ts";
+import {
+	ADVISORY_MAX_SKILL_LINES,
+	auditSkillHygiene,
+	FRONT_LOADED_TRIGGER_CHARS,
+	inspectSkillFile,
+	repairSkillFile,
+} from "../src/core/context/skill-repair.ts";
+import { loadSkillsFromDir } from "../src/core/context/skills.ts";
 import { createSessionCostSummary } from "../src/core/cost/cost-summary.ts";
 import { decideNextAction } from "../src/core/delegation/worker-escalation-policy.ts";
 import { WORKER_TIMEOUT_BLOCKERS } from "../src/core/delegation/worker-lane-projection.ts";
@@ -29,7 +37,7 @@ import {
 	type ReflectionControllerDeps,
 	SKILL_OVERLAP_CONSOLIDATION_REASON_CODE,
 } from "../src/core/reflection-controller.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
 import {
 	DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS,
 	MAX_DISCOVERED_SKILL_HEADERS,
@@ -37,15 +45,7 @@ import {
 	SkillDiscovery,
 	skillTokenOverlap,
 } from "../src/core/skill-header-discovery.ts";
-import {
-	ADVISORY_MAX_SKILL_LINES,
-	auditSkillHygiene,
-	FRONT_LOADED_TRIGGER_CHARS,
-	inspectSkillFile,
-	repairSkillFile,
-} from "../src/core/skill-repair.ts";
 import { SkillVaultController } from "../src/core/skill-vault.ts";
-import { loadSkillsFromDir } from "../src/core/skills.ts";
 import { createSkillVaultToolDefinition } from "../src/core/tools/skill.ts";
 import { boundReadResult, LOCAL_READ_RESULT_BYTES } from "../src/core/util/read-operation-context.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../src/core/util/timer-port.ts";

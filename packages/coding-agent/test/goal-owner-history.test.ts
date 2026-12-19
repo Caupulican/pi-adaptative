@@ -12,8 +12,8 @@ import {
 	getLatestGoalStateSnapshot,
 	hasRecordedGoalEvidence,
 } from "../src/core/goals/session-goal-state.ts";
+import { currentWorkUnit } from "../src/core/orchestration/work-units.ts";
 import { assertExtensionCustomType } from "../src/core/turn-origin.ts";
-import { currentWorkUnit } from "../src/core/work-units.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { GOAL_OWNER_CORRECTION_CUSTOM_TYPE } from "../src/kernel/session/session-entries.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";

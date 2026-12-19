@@ -7,7 +7,7 @@ import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { visitSessionEntriesAsync } from "../../kernel/session/session-manager.ts";
 import { getSessionEntryUsageComponents } from "../../kernel/usage.ts";
 import { HOST_EVENT_CUSTOM_TYPE } from "../events/host-event-delivery.ts";
-import { steeredDeliveryOf } from "../parent-input-steer.ts";
+import { steeredDeliveryOf } from "../orchestration/session-contracts.ts";
 import { ACT_AHEAD_CUSTOM_TYPE, actAheadAccount, actAheadRecordOf } from "../proactivity/act-ahead-record.ts";
 import { PROACTIVE_NOTE_CUSTOM_TYPE } from "../proactivity/proactivity-review.ts";
 import { ROUTINE_COMPLETION_TYPE } from "../routines/routine-parent-input.ts";

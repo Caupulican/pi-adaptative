@@ -13,7 +13,7 @@ import {
 	type RoutineAwayCharge,
 	type RoutineAwayChargesRead,
 } from "../routines/routine-away-spend.ts";
-import type { SettingsManager } from "../settings-manager.ts";
+import type { SettingsManager } from "../settings/settings-manager.ts";
 import { channelsDir } from "../storage/agent-paths.ts";
 import { isMissingFileError } from "../util/atomic-file.ts";
 import {

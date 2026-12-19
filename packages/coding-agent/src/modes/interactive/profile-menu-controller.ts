@@ -14,16 +14,16 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Api, Model } from "@caupulican/pi-ai";
 import type { SelectItem } from "@caupulican/pi-tui";
+import { validateSkillName } from "../../core/context/skills.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
-import { resolveCliModel } from "../../core/model-resolver.ts";
-import type { NormalizedProfile } from "../../core/profile-registry.ts";
+import { resolveCliModel } from "../../core/models/model-resolver.ts";
 import { resourceProfileSettingsChangedKinds } from "../../core/resource-profile-equality.ts";
+import type { NormalizedProfile } from "../../core/settings/profile-registry.ts";
 import type {
 	ResourceProfileKind,
 	SettingsReloadSnapshot,
 	ProfilePersistenceScope as WritableProfileScope,
 } from "../../core/settings/settings-schema.ts";
-import { validateSkillName } from "../../core/skills.ts";
 import { getAgentDir } from "../../core/storage/runtime-config.ts";
 import { ProfileResourceEditorComponent, resolveResourceEditPath } from "./components/profile-resource-editor.ts";
 import { ProfileSelectorComponent, profileSourceLabel } from "./components/profile-selector.ts";

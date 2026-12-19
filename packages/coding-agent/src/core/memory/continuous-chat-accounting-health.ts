@@ -3,9 +3,11 @@
  * continuous-chat summary accounting holds.
  */
 
+import {
+	getContextL2aRuntimePort,
+	type HarnessNoticeObservationContract as HarnessNoticeObservation,
+} from "../../kernel/context-contracts.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { type HarnessNoticeObservation, wordedNotice } from "../harness-notice.ts";
-import { interfaceText } from "../language/interface-text.ts";
 import type { ContinuousChatAccountingRepairResult, ContinuousChatUnresolvedCircuit } from "./continuous-chat-spend.ts";
 
 export const CONTINUOUS_CHAT_ACCOUNTING_REPAIR_TOKEN = "I-accept-unmeasured-summary-cost";
@@ -61,7 +63,7 @@ export function continuousChatAccountingNotice(
 ): HarnessNoticeObservation {
 	if (diagnostic === undefined) return "clear";
 	const detail = formatContinuousChatAccountingDetail(diagnostic);
-	return wordedNotice(
+	return getContextL2aRuntimePort().wordedNotice(
 		`unresolved:${diagnostic.reasonKey}`,
 		(words) => words.notices.continuousChatAccountingHeld(diagnostic.count, detail),
 		undefined,
@@ -78,7 +80,7 @@ export async function repairContinuousChatAccountingHold(options: {
 	if (!options.acknowledge) {
 		return { ok: false, message: "Memory summary accounting is not available in this session." };
 	}
-	const words = interfaceText().knowledgeCommands.memory;
+	const words = getContextL2aRuntimePort().getInterfaceText().knowledgeCommands.memory;
 	let result: ContinuousChatAccountingRepairResult;
 	try {
 		result = options.acknowledge();

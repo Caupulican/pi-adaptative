@@ -1,6 +1,9 @@
+import {
+	getL2bRuntimePort,
+	type OptionalToolRequestContextRef as OptionalToolRequestContext,
+} from "../../kernel/l2b-runtime-ports.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { OWNER_PASTE_RULE, ownerPasteAware } from "../security/owner-paste-boundary.ts";
-import { type OptionalToolRequestContext, optionalToolRelationAsked } from "../tool-applicability-gate.ts";
 import { REPORTING_REQUIREMENT_CRITERIA, REPORTING_REQUIREMENT_INSTRUCTION } from "./ordinary-reporting.ts";
 import type { ValidationStage } from "./types.ts";
 
@@ -151,7 +154,7 @@ export function ownerWordsScreenQuestion(index: number, pasted: boolean): Questi
  */
 export function optionalToolRequestQuestions(context: OptionalToolRequestContext, pasted: boolean): QuestionPack {
 	const questions: QuestionPack = {};
-	if (optionalToolRelationAsked(context)) {
+	if (getL2bRuntimePort().optionalToolRelationAsked(context)) {
 		questions.optional_tool_task = {
 			type: "choice",
 			instructions: ownerPasteAware(

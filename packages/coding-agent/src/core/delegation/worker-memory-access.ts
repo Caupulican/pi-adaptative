@@ -5,14 +5,21 @@
  * lent exactly what the session's memory serves.
  */
 
-import type { MemoryController } from "../memory-controller.ts";
+import type { KnowledgeGrant, KnowledgeGrantReference } from "../memory/knowledge-grant.ts";
+import type { LaneKnowledgeSelection } from "../memory/lane-knowledge-view.ts";
+import type { LaneMemoryCapacitySource, WorkerMemoryBroker } from "../memory/worker-memory-tools.ts";
 import type { ParentExecutionPolicy } from "./parent-execution-context.ts";
 
 /** The memory controller reads a worker's memory access needs. */
-export type WorkerMemorySource = Pick<
-	MemoryController,
-	"servesLaneMemory" | "createLaneMemoryBroker" | "captureKnowledgeGrant" | "getHandoffPersonaGuidance"
->;
+export interface WorkerMemorySource {
+	servesLaneMemory(): boolean;
+	createLaneMemoryBroker(
+		capacity: LaneMemoryCapacitySource,
+		laneSelection?: () => LaneKnowledgeSelection,
+	): WorkerMemoryBroker;
+	captureKnowledgeGrant(input: readonly KnowledgeGrantReference[]): KnowledgeGrant;
+	getHandoffPersonaGuidance(): string | undefined;
+}
 
 export function createWorkerMemoryAccess(
 	memory: () => WorkerMemorySource,

@@ -12,7 +12,7 @@ import {
 } from "@caupulican/pi-ai";
 import { observeHistoryWork, providerMessagePrefix } from "@caupulican/pi-ai/history-work";
 import { expect, it, vi } from "vitest";
-import { applyContextGc } from "../src/core/context-gc.ts";
+import { applyContextGc } from "../src/core/context/context-gc.ts";
 import { buildWorkerHaltRequest, WorkerLaneHalts } from "../src/core/delegation/worker-halt.ts";
 import { createAgentLoopContinuationState, runAgentLoop } from "../src/kernel/agent-loop.ts";
 import type { AgentContext, AgentContextPlan, AgentLoopConfig, StreamFn } from "../src/kernel/loop-config.ts";

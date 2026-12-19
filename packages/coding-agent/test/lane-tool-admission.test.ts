@@ -5,13 +5,13 @@ import type { AssistantMessage } from "@caupulican/pi-ai";
 import { Type } from "typebox";
 import { describe, expect, it, vi } from "vitest";
 import { LaneToolAdmission } from "../src/core/autonomy/lane-tool-admission.ts";
-import { createLaneToolSurface } from "../src/core/autonomy/lane-tool-surface.ts";
 import { expandParams, type PathAliasTable } from "../src/core/context/path-alias-table.ts";
+import { createLaneToolSurface } from "../src/core/execution/lane-tool-surface.ts";
 import type { ExtensionRunner } from "../src/core/extensions/index.ts";
 import { EMPTY_ATTEMPT_USAGE } from "../src/core/orchestration/attempt-usage.ts";
 import { CapabilityGateway, CapabilityGatewayDeniedError } from "../src/core/orchestration/capability-gateway.ts";
 import type { ExecutionGrant, ToolCapabilityManifest } from "../src/core/orchestration/contracts.ts";
-import { ORDINARY_INITIATIVE_RESERVATION } from "../src/core/ordinary-work-policy.ts";
+import { ORDINARY_INITIATIVE_RESERVATION } from "../src/core/orchestration/ordinary-work-policy.ts";
 import { sessionToolApplicability } from "../src/core/tool-applicability-gate.ts";
 import { ToolGateController } from "../src/core/tool-gate-controller.ts";
 import {

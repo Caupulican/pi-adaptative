@@ -1,17 +1,9 @@
 import { calculateCost, createEmptyUsage, getModels, type KnownProvider, type Usage } from "@caupulican/pi-ai";
 import { estimateTokensFromChars } from "../../kernel/compaction/token-budget.ts";
 import { RequestSpendRefusal } from "../../kernel/cost-contracts.ts";
+import type { PricedTypeSafeUsage, TypeSafeCostProvenance } from "../../kernel/decision/receipt-contract.ts";
 
-export interface TypeSafeCostProvenance {
-	readonly provider: string;
-	readonly model: string;
-}
-
-export interface PricedTypeSafeUsage {
-	readonly usage: Usage;
-	readonly costStatus: "catalog_priced" | "unpriced";
-	readonly costProvenance?: TypeSafeCostProvenance;
-}
+export type { PricedTypeSafeUsage, TypeSafeCostProvenance };
 
 /**
  * A completed model call's usage whose cost the provider stack already computed (a history summary call): the catalog

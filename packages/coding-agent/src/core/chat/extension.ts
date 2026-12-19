@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { isWorkerSession } from "../../kernel/boundary-ports.ts";
 import {
 	CHAT_CUSTOM_MESSAGE_TYPE,
 	CHAT_EXTENSION_NAME,
@@ -7,13 +8,12 @@ import {
 	MAX_REPLY_HOPS,
 } from "../../kernel/chat-constants.ts";
 import type { ReadonlySessionManager } from "../../kernel/session/session-manager.ts";
+import { branchHoldsTurnRef } from "../../kernel/turn-origin.ts";
 import type { ExtensionAPI, ExtensionUIContext } from "../extensions/types.ts";
 import { expiredInboxKey, type InboxExpiredUnread } from "../messaging/inbox.ts";
 import { queuedRecordHoldsOriginRef } from "../orchestration/queued-input-record.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
-import { isWorkerSession } from "../session-role.ts";
 import { getBundledResourcesDir } from "../storage/runtime-config.ts";
-import { branchHoldsTurnRef } from "../turn-origin.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { registerChatCommand } from "./commands.ts";
 import { bindSessionIdentity, createRuntimeIdentity, resolveIdentity } from "./identity.ts";

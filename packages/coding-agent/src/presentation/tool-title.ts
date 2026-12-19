@@ -1,22 +1,9 @@
 import type { Component } from "@caupulican/pi-tui";
 import { truncateToWidth } from "@caupulican/pi-tui";
+import type { TitleBadgeStatus } from "../kernel/tool-contracts/tool-helper-contracts.ts";
 import type { Theme, ThemeColor } from "./theme-model.ts";
 
-export type TitleBadgeStatus =
-	| "pending"
-	| "running"
-	| "success"
-	| "warning"
-	| "error"
-	| "failed"
-	| "failure"
-	| "blocked"
-	| "cancelled"
-	| "persistent"
-	| "idle"
-	| "disabled"
-	| "muted"
-	| "info";
+export type { TitleBadgeStatus };
 
 export interface TitleBadgeSegment {
 	text: string | number | undefined | null;

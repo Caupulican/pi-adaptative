@@ -1,8 +1,10 @@
 import type { Usage } from "@caupulican/pi-ai";
 import type { AgentToolResult } from "../../kernel/index.ts";
-import { EMPTY_ATTEMPT_USAGE, usageDeltaFromProviderUsage } from "../orchestration/attempt-usage.ts";
-
-type BilledUsage = ReturnType<typeof usageDeltaFromProviderUsage>;
+import {
+	type BilledUsageRef as BilledUsage,
+	EMPTY_ATTEMPT_USAGE,
+	getL2bRuntimePort,
+} from "../../kernel/l2b-runtime-ports.ts";
 
 /** One accounting path for service receipts and their later transcript projections. */
 export class LaneToolUsage {
@@ -87,7 +89,7 @@ export class LaneToolUsage {
 		) {
 			throw new Error("Lane tool usage owner is closed.");
 		}
-		const current = usageDeltaFromProviderUsage(usage);
+		const current = getL2bRuntimePort().usageDeltaFromProviderUsage(usage);
 		if (current.costUsd === 0 && !this.knownLocalInvocations.has(toolCallId))
 			this.unpricedInvocations.add(toolCallId);
 		else this.unpricedInvocations.delete(toolCallId);

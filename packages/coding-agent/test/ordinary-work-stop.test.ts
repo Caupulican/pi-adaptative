@@ -11,7 +11,6 @@ import {
 	OwnerEvidenceLedger,
 } from "../src/core/learning/owner-evidence-ledger.ts";
 import { DecisionLedgerStore } from "../src/core/operator-projection/decision-ledger-store.ts";
-import { OrdinaryWorkController } from "../src/core/ordinary-work-controller.ts";
 import {
 	assertOrdinaryDispatch,
 	ORDINARY_WORK_MAX_CONTINUATIONS,
@@ -19,7 +18,8 @@ import {
 	type OrdinaryWorkStopEvidence,
 	ordinaryReportEligible,
 	requiresOrdinaryReportReview,
-} from "../src/core/ordinary-work-policy.ts";
+} from "../src/core/orchestration/ordinary-work-policy.ts";
+import { OrdinaryWorkController } from "../src/core/ordinary-work-controller.ts";
 import { reviewOrdinaryWork } from "../src/core/ordinary-work-settlement.ts";
 import { PLAN_UPDATE_CUSTOM_TYPE } from "../src/core/proof/proof-sheet.ts";
 import { ProviderRequestRuntimeController } from "../src/core/provider-request-runtime-controller.ts";

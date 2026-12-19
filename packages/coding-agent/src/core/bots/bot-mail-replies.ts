@@ -4,9 +4,9 @@
  * bot-to-bot answer before delivery. Replies never open another exchange. Room posts run only in group workers.
  */
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
+import { agentMailTurnOrigin } from "../../kernel/turn-origin.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import { agentMailTurnOrigin } from "../turn-origin.ts";
 import { errorText } from "./bot-error-text.ts";
 import { type BotInboxItem, snapshotBotInboxReply } from "./bot-inbox.ts";
 import { BotReplyUndeliverable } from "./bot-inbox-send.ts";

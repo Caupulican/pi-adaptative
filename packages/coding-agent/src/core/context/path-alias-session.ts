@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { countHistoryWork, inheritHistoryWork, sameUnversionedSequence } from "@caupulican/pi-ai/history-work";
 import { isLiteralCommittedToolReceipt } from "../../kernel/committed-tool-receipt.ts";
 import { COMMS_RECORD_VERSION } from "../../kernel/comms-records.ts";
+import { readPathAliasLegendRecord } from "../../kernel/context-contracts.ts";
 import { readTransientRecordPayload } from "../../kernel/index.ts";
 import { hasLiteralPathEvidence, LegacyPathAliasLegendSanitizer } from "../../kernel/legacy-path-alias-legend.ts";
 import {
@@ -15,17 +16,16 @@ import {
 	unchangedMessagePrefix,
 } from "../../kernel/message-revision.ts";
 import { createCustomMessage } from "../../kernel/messages.ts";
-import { PrefixFold, PrefixFoldByFirstItem } from "../../kernel/prefix-fold.ts";
-import { transientRecordMessageOf } from "../../kernel/transient-records.ts";
-import type { AgentMessage } from "../../kernel/types.ts";
-import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import {
 	PATH_ALIAS_LEGEND_PAUSED_LINE,
 	PATH_ALIAS_LEGEND_RESUMED_LINE,
 	type PathAliasLegendRecord,
-	readPathAliasLegendRecord,
 	renderPathAliasLegendFrame,
-} from "../comms/host-injection-records.ts";
+} from "../../kernel/path-alias-legend.ts";
+import { PrefixFold, PrefixFoldByFirstItem } from "../../kernel/prefix-fold.ts";
+import { transientRecordMessageOf } from "../../kernel/transient-records.ts";
+import type { AgentMessage } from "../../kernel/types.ts";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import {
 	buildPathAliasLegendDelta,
 	buildResumedPathAliasLegend,
@@ -86,11 +86,7 @@ interface PathAliasRecord {
  */
 /** Legend bytes below which the budget never pauses minting (a table this small cannot be the cost). */
 const LEGEND_BUDGET_FLOOR_CHARS = 4096;
-/**
- * The legend may cost up to this multiple of what the aliases saved before minting pauses. One:
- * a legend line that saves less than it costs is a loss the rest of the session keeps paying
- * (measured live: 315 lines minted from directory listings that nothing ever mentioned).
- */
+/** The legend may cost up to this multiple of what the aliases saved before minting pauses. One: a legend line that saves less than it costs is a loss the rest of the session keeps paying (measured live: 315 lines minted from directory listings that nothing ever mentioned). */
 const LEGEND_BUDGET_MARGIN = 1;
 
 export interface PathAliasSyncResult {
@@ -101,24 +97,12 @@ export interface PathAliasSyncResult {
 	messages: AgentMessage[];
 	/** Verify advertised aliases against the live table and the cwd this projection used. */
 	verifyPathAliases?: (entries: readonly { id: string; path: string }[]) => boolean;
-	/**
-	 * The cumulative delta legend record for one request: the aliases the model can see on the wire (these rendered messages,
-	 * plus the request's other `visibleMessages` and `visibleTexts`) that no legend record in the synced history, or on the
-	 * wire, lists. While alias minting is paused, the first request of the pause carries a pause-only record (no lines); a
-	 * request whose history already shows the pause carries nothing more for it, and a delta that lists aliases carries the
-	 * pause line itself. When minting resumes while a pause note is on the wire, the record clears it (`resumed`) and lists the
-	 * aliases pending on that request. Undefined when every visible alias already has a line and no pause note needs a change.
-	 */
+	/** The cumulative delta legend record for one request: the aliases the model can see on the wire (these rendered messages, plus the request's other `visibleMessages` and `visibleTexts`) that no legend record in the synced history, or on the wire, lists. While alias minting is paused, the first request of the pause carries a pause-only record (no lines); a request whose history already shows the pause carries nothing more for it, and a delta that lists aliases carries the pause line itself. When minting resumes while a pause note is on the wire, the record clears it (`resumed`) and lists the aliases pending on that request. Undefined when every visible alias already has a line and no pause note needs a change. */
 	legendFor?(
 		visibleMessages: readonly AgentMessage[],
 		visibleTexts: readonly string[],
 	): PathAliasLegendRecord | undefined;
-	/**
-	 * The cumulative legend of a carried frame: every alias the frame's texts reference, in the order they were first listed
-	 * in this runtime. Its text is append-only (`renderPathAliasLegendFrame`): a frame that lists more aliases starts with the
-	 * text of one that listed fewer, so the carried copy stays a byte prefix of every later one. It carries no pause state;
-	 * the delta legend does.
-	 */
+	/** The cumulative legend of a carried frame: every alias the frame's texts reference, in the order they were first listed in this runtime. Its text is append-only (`renderPathAliasLegendFrame`): a frame that lists more aliases starts with the text of one that listed fewer, so the carried copy stays a byte prefix of every later one. It carries no pause state; the delta legend does. */
 	frameLegend?(frameTexts: readonly string[]): AgentMessage | undefined;
 	/** Commit this request's admitted alias table for tool argument expansion on its conversation. */
 	commitTable?: () => void;
@@ -154,10 +138,7 @@ interface LegendRecordState {
 	readonly resumed: boolean;
 }
 
-/**
- * The alias ids of a legend record written before legend records carried `details.record`: its `<id>=<path>`
- * lines. Such records are already in persisted histories and still name what the model can see.
- */
+/** The alias ids of a legend record written before legend records carried `details.record`: its `<id>=<path>` lines. Such records are already in persisted histories and still name what the model can see. */
 function legacyLegendIds(content: unknown): readonly string[] {
 	if (typeof content !== "string") return [];
 	const ids: string[] = [];
@@ -254,38 +235,18 @@ export class PathAliasRuntime {
 	private loaded = false;
 	private scanned = new Set<string>();
 	private readonly scanFingerprints = new WeakMap<AgentMessage, string>();
-	/**
-	 * Scanned fingerprints the store does not hold yet, and when they were last persisted.
-	 * They are a resume optimization (which messages an earlier process already scanned), so they
-	 * do not need to reach disk on every request: persisting per request was one synchronous
-	 * journaled SQLite write per provider request -- 37% of host time on Windows in the CI profile.
-	 * They land with any alias insert (already a write), at close, and otherwise at most every few
-	 * seconds; a lag only means the next process rescans a few more messages, which is idempotent.
-	 */
+	/** Scanned fingerprints the store does not hold yet, and when they were last persisted. They are a resume optimization (which messages an earlier process already scanned), so they do not need to reach disk on every request: persisting per request was one synchronous journaled SQLite write per provider request -- 37% of host time on Windows in the CI profile. They land with any alias insert (already a write), at close, and otherwise at most every few seconds; a lag only means the next process rescans a few more messages, which is idempotent. */
 	private pendingScanned: string[] = [];
 	private scannedPersistedAt = 0;
 	/** Ids ever rendered in a message: whose mentions the legend budget's savings side counts (`getAliasEconomics`). */
 	private readonly legendIds = new Set<string>();
-	/**
-	 * Characters of every distinct legend record seen in a synced history: the legend budget's cost side. A record is
-	 * one object per conversation it was sent in, so a line re-sent to another conversation, or again after a
-	 * compaction or in a continuous-chat turn, is paid again. A record that lists no alias is not charged, and neither
-	 * is the pause or resume line of one that does: those notes describe minting, and a note charged to the budget that
-	 * pauses minting would keep minting paused.
-	 */
+	/** Characters of every distinct legend record seen in a synced history: the legend budget's cost side. A record is one object per conversation it was sent in, so a line re-sent to another conversation, or again after a compaction or in a continuous-chat turn, is paid again. A record that lists no alias is not charged, and neither is the pause or resume line of one that does: those notes describe minting, and a note charged to the budget that pauses minting would keep minting paused. */
 	private emittedLegendChars = 0;
-	/**
-	 * The aliases a carried frame legend lists, in the order they were first listed. Append-only: an id leaves it only when it
-	 * leaves the table. A restarted runtime rebuilds it from the referenced aliases in table order, so its line order can differ
-	 * from the live runtime's: at most one head cache miss.
-	 */
+	/** The aliases a carried frame legend lists, in the order they were first listed. Append-only: an id leaves it only when it leaves the table. A restarted runtime rebuilds it from the referenced aliases in table order, so its line order can differ from the live runtime's: at most one head cache miss. */
 	private frameLegendOrder: string[] = [];
 	/** Digests of every frame legend content this runtime made, so a legend record is recognized as a frame's. */
 	private readonly frameLegendDigests = new Set<string>();
-	/**
-	 * The characters of the frame legend the cost count holds. The frame text is append-only, so its longest version is every
-	 * character the frame has ever sent once: a version that only extends it adds its new suffix, and a re-sent one adds nothing.
-	 */
+	/** The characters of the frame legend the cost count holds. The frame text is append-only, so its longest version is every character the frame has ever sent once: a version that only extends it adds its new suffix, and a re-sent one adds nothing. */
 	private countedFrameLegendChars = 0;
 	/** The alias ids each wire message references, read once per message object. */
 	private readonly referencedIds = new WeakMap<AgentMessage, ReadonlySet<string>>();
@@ -304,21 +265,13 @@ export class PathAliasRuntime {
 	private pauseNoticeEmitted = false;
 	private foregroundState: ConversationAliasState = this.createConversationState("foreground", true);
 	private readonly workerStates = new Map<string, ConversationAliasState>();
-	/**
-	 * A store that predates reservation persistence (`reservedIds` undefined after load) must have its
-	 * whole history scanned for standalone tokens once, since none of its earlier scans were kept.
-	 * Once per runtime; afterwards the persisted set carries forward and only new texts are scanned.
-	 */
+	/** A store that predates reservation persistence (`reservedIds` undefined after load) must have its whole history scanned for standalone tokens once, since none of its earlier scans were kept. Once per runtime; afterwards the persisted set carries forward and only new texts are scanned. */
 	private reservationHistoryScanned = false;
 	private readonly getCwd: () => string;
 	private readonly getDatabasePath: () => string;
 	private readonly getTurnIndex: () => number;
 
-	/**
-	 * Whether a candidate must exist on disk (from the table's cwd) before it is minted. Production
-	 * keeps this on: a spelling relative to another root would otherwise become an alias that
-	 * resolves to ENOENT. Tests of the table mechanics turn it off to mint synthetic paths.
-	 */
+	/** Whether a candidate must exist on disk (from the table's cwd) before it is minted. Production keeps this on: a spelling relative to another root would otherwise become an alias that resolves to ENOENT. Tests of the table mechanics turn it off to mint synthetic paths. */
 	private readonly requireExistingTargets: boolean;
 
 	constructor(
@@ -700,11 +653,7 @@ export class PathAliasRuntime {
 		return ids;
 	}
 
-	/**
-	 * What the legend records in `messages` list, and whether alias minting is paused in them: a pause note (a record with
-	 * `paused`) stays on the wire until a clearing record (`resumed`) follows it. A frame record and a plain delta say nothing
-	 * about the pause, so they leave it as it was. Read from `details.record`, once per record object.
-	 */
+	/** What the legend records in `messages` list, and whether alias minting is paused in them: a pause note (a record with `paused`) stays on the wire until a clearing record (`resumed`) follows it. A frame record and a plain delta say nothing about the pause, so they leave it as it was. Read from `details.record`, once per record object. */
 	private legendHistory(
 		messages: readonly AgentMessage[],
 		folds: PrefixFoldByFirstItem<AgentMessage, LegendHistoryState>,
@@ -742,12 +691,7 @@ export class PathAliasRuntime {
 		return state;
 	}
 
-	/**
-	 * Counts a legend record's characters into the cost side, once per record object, except that a frame legend counts only the
-	 * characters it adds to the frame: its bytes are paid once from the cached head, and a head that grows by a line pays for that
-	 * line alone. Every other legend record counts per object, as a re-appended delta is paid each time it is sent, less the pause
-	 * or resume line it carries (see {@link legendStateChars}). Until a frame legend exists, no digest is taken.
-	 */
+	/** Counts a legend record's characters into the cost side, once per record object, except that a frame legend counts only the characters it adds to the frame: its bytes are paid once from the cached head, and a head that grows by a line pays for that line alone. Every other legend record counts per object, as a re-appended delta is paid each time it is sent, less the pause or resume line it carries (see {@link legendStateChars}). Until a frame legend exists, no digest is taken. */
 	private countLegendChars(
 		message: Extract<AgentMessage, { role: "custom" }>,
 		record: PathAliasLegendRecord | undefined,
@@ -763,12 +707,7 @@ export class PathAliasRuntime {
 		this.emittedLegendChars += text.length - legendStateChars(record);
 	}
 
-	/**
-	 * The cumulative legend of the frame that leads the wire: every alias `frameTexts` reference, listed in the order this runtime
-	 * first listed them. The aliases one call adds follow in mint order, and the list only grows at the end, so the frame text is
-	 * append-only (`renderPathAliasLegendFrame`). Returned as the record reconciliation would append for it (see
-	 * `transientRecordMessageOf`), so the carried copy and any later reconciled copy are byte-identical.
-	 */
+	/** The cumulative legend of the frame that leads the wire: every alias `frameTexts` reference, listed in the order this runtime first listed them. The aliases one call adds follow in mint order, and the list only grows at the end, so the frame text is append-only (`renderPathAliasLegendFrame`). Returned as the record reconciliation would append for it (see `transientRecordMessageOf`), so the carried copy and any later reconciled copy are byte-identical. */
 	private frameLegendMessage(
 		frameTexts: readonly string[],
 		table: PathAliasTable,
@@ -886,10 +825,7 @@ export class PathAliasRuntime {
 		);
 	}
 
-	/**
-	 * One step of the render fold. A fresh fold reads the frozen spellings of the last render, so a diverged history keeps the
-	 * bytes it already sent; the spellings of this render become the frozen ones once it returns.
-	 */
+	/** One step of the render fold. A fresh fold reads the frozen spellings of the last render, so a diverged history keeps the bytes it already sent; the spellings of this render become the frozen ones once it returns. */
 	private renderMessage(state: RenderState, message: AgentMessage, isForeground: boolean): void {
 		// Host records pass through untouched. The legend defines the aliases: rewriting its own
 		// text turned every alias display back into an alias. Every other host record (memory
@@ -1112,15 +1048,7 @@ export class PathAliasRuntime {
 	}
 }
 
-/**
- * Read-only counterpart to `ensureLoaded()`: loads the table for a session that is not (and must
- * not become) the live one — HTML export, primarily. Skips both of `ensureLoaded`'s write side
- * effects (the `table_cwd` meta backfill for legacy rows, and `createSqlitePathAliasStore`'s
- * schema-creating open) and never mints or extends — that is `sync()`'s job, and calling it here
- * would write new alias rows to a closed session's store. Returns `undefined` when the database
- * file does not exist (an old/foreign session with no alias table); any other failure to open or
- * read it propagates uncaught.
- */
+/** Read-only counterpart to `ensureLoaded()`: loads the table for a session that is not (and must not become) the live one — HTML export, primarily. Skips both of `ensureLoaded`'s write side effects (the `table_cwd` meta backfill for legacy rows, and `createSqlitePathAliasStore`'s schema-creating open) and never mints or extends — that is `sync()`'s job, and calling it here would write new alias rows to a closed session's store. Returns `undefined` when the database file does not exist (an old/foreign session with no alias table); any other failure to open or read it propagates uncaught. */
 export function loadPathAliasTableReadOnly(cwd: string, databasePath: string): PathAliasTable | undefined {
 	const store = openPathAliasStoreReadOnly({ databasePath });
 	if (!store) return undefined;

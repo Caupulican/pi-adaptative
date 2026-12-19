@@ -9,10 +9,10 @@ import {
 	type UserMessage,
 } from "@caupulican/pi-ai";
 import { assistantResultText } from "../../kernel/assistant-answer.ts";
+import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
 import { realPathIdentity } from "../../kernel/path-scope.ts";
 import { estimateProviderRequestTokens } from "../../kernel/provider-request-estimator.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session-contracts.ts";
 import { estimateReplyReserveTokens } from "../context/prompt-headroom.ts";
 import {
 	buildPeerReviewSystemPrompt,

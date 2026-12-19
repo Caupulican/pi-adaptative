@@ -2,6 +2,7 @@ import { existsSync, type FSWatcher, statSync, watch } from "node:fs";
 import { join, resolve } from "node:path";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
+import { isWorkerSession } from "../../kernel/boundary-ports.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { PI_ORCHESTRATION_AGENT_ID_ENV } from "../../kernel/process-identity.ts";
 import { readSessionLeaseHolders } from "../../kernel/session/session-bundle-lifecycle.ts";
@@ -13,17 +14,19 @@ import {
 	encodeWorkerSessionAllowedPaths,
 	PI_WORKER_ALLOWED_PATHS_ENV,
 } from "../autonomy/worker-session-private-scope.ts";
+import {
+	encodeWorkerExtensionToolGrants,
+	PI_WORKER_EXTENSION_TOOLS_ENV,
+} from "../execution/worker-extension-grants.ts";
 import { ManagedLaneRuntimeAdmissionError } from "../extensions/managed-lane-records.ts";
 import type { ExtensionAPI, ExtensionContext } from "../extensions/types.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import { knowledgeGrantReferencesSchema } from "../memory/knowledge-grant.ts";
 import type { KnowledgeHandoffProjection } from "../memory/knowledge-projection.ts";
+import { orchestrationHomeOfSession } from "../orchestration/orchestration-homes.ts";
 import { orchestrationThinkingLevelSchema } from "../orchestration/thinking-level-schema.ts";
-import { orchestrationHomeOfSession } from "../orchestration-homes.ts";
-import { isWorkerSession } from "../session-role.ts";
 import { getAgentDir, getBundledResourcesDir } from "../storage/runtime-config.ts";
 import { readBoundedDirectoryNamesSync, readBoundedTextFileSync } from "../util/bounded-file.ts";
-import { encodeWorkerExtensionToolGrants, PI_WORKER_EXTENSION_TOOLS_ENV } from "../worker-extension-grants.ts";
 import type { CollaborationBackend } from "./backend.ts";
 import { detectHerdrCallerContext, resolveCollaborationBackend } from "./backend-resolver.ts";
 import { CollaborationControlHandoffs } from "./control-handoffs.ts";

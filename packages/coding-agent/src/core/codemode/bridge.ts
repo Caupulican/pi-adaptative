@@ -3,10 +3,19 @@
  */
 
 import type { ImageContent } from "@caupulican/pi-ai";
+import type {
+	NestedCallOutcome as BaseNestedCallOutcome,
+	NestedCallHost,
+	StartedNestedCall,
+} from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
+import type { ToolOutputFidelity } from "../../kernel/tool-contracts/output-fidelity-contracts.ts";
+import { createAssignBatchBinder } from "../../kernel/tool-contracts/tool-helper-contracts.ts";
 import { formatSize, truncateHead } from "../../kernel/utils/truncate.ts";
 import { SELF_COMPACT_TOOL_NAME } from "../compaction/self-compaction.ts";
-import { createAssignBatchBinder } from "../tools/assign-batch-context.ts";
-import { type NestedCallHost, type NestedCallOutcome, startNestedCall } from "../tools/nested-tool-call.ts";
+import { startNestedCallViaPort } from "../execution/runtime-ports.ts";
+
+type NestedCallOutcome = BaseNestedCallOutcome<ToolOutputFidelity>;
+
 import { isPlainRecord } from "../util/value-guards.ts";
 import {
 	type CodeModeSearchInput,
@@ -289,15 +298,28 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 						);
 					},
 					admitCall: () =>
-						startNestedCall(options.host, options.parentToolCallId, id, toolName, rawRecord, executionSignal),
+						startNestedCallViaPort<StartedNestedCall<ToolOutputFidelity>>(
+							options.host,
+							options.parentToolCallId,
+							id,
+							toolName,
+							rawRecord,
+							executionSignal,
+						) as Promise<StartedNestedCall>,
 					onNonReadOnly: () => ledger.markNonReadOnly(),
 					onBodySettled: (started, outcome) => {
 						if (started.isMutation && outcome.bodySucceeded) ledger.recordSettledMutation(started.mutationTarget);
 						if (outcome.verifiedCheck !== undefined) ledger.recordCheck(outcome.verifiedCheck);
-						return settleOutcome(n, toolName, startedCallMs, outcome, callTimeout.signal.aborted);
+						return settleOutcome(
+							n,
+							toolName,
+							startedCallMs,
+							outcome as NestedCallOutcome,
+							callTimeout.signal.aborted,
+						);
 					},
 					onImmediateSettled: (settled) =>
-						settleOutcome(n, toolName, startedCallMs, settled, callTimeout.signal.aborted),
+						settleOutcome(n, toolName, startedCallMs, settled as NestedCallOutcome, callTimeout.signal.aborted),
 				});
 			} catch (error) {
 				if (

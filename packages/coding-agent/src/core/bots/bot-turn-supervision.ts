@@ -10,13 +10,19 @@
  */
 import * as path from "node:path";
 import type { AgentMessage } from "../../kernel/index.ts";
-import type { AgentSession } from "../agent-session.ts";
-import { createSupervision } from "../agent-session-composition.ts";
-import type { AgentSessionEvent } from "../agent-session-contracts.ts";
+import { createSupervisionViaPort } from "../execution/runtime-ports.ts";
 import { HELD_GOAL_STOP_PREFIXES } from "../goals/goal-state.ts";
 import { interfaceText } from "../language/interface-text.ts";
+import type { DecisionLedgerStore } from "../operator-projection/decision-ledger-store.ts";
+import type { SessionOperatorProjection } from "../operator-projection/session-operator-projection.ts";
 import type { WorkerRole } from "../orchestration/contracts.ts";
-import { type SessionTurnObserver, stopSessionTurn } from "../session-turn-boundary.ts";
+import type { AgentSessionEvent } from "../orchestration/session-contracts.ts";
+import {
+	type SessionTurnObserver,
+	type SessionTurnStopHost,
+	stopSessionTurn,
+} from "../orchestration/session-turn-boundary.ts";
+import type { SystemOneSteeringPlane } from "../steering/system-one-steering-plane.ts";
 import { assistantOutputTail, ProgressObservationWindow } from "../supervision/progress-observation-window.ts";
 import type { WorkerSupervisionCoordinator } from "../supervision/worker-supervision-coordinator.ts";
 
@@ -25,22 +31,21 @@ export const BOT_SUPERVISION_STEER_CUSTOM_TYPE = "pi_bot_supervision_steer";
 
 const NO_ISSUES: ReadonlySet<string> = new Set();
 
-type SupervisedSession = Pick<
-	AgentSession,
-	| "sessionId"
-	| "messages"
-	| "isStreaming"
-	| "systemOneEnabled"
-	| "steeringPlane"
-	| "operatorProjection"
-	| "getDecisionLedger"
-	| "sendCustomMessage"
-	| "abort"
-	| "waitForForegroundIdle"
-	| "selfCompactionHandoff"
-	| "getGoalStateSnapshot"
-	| "saveGoalStateSnapshot"
->;
+export type SupervisedSession = SessionTurnStopHost & {
+	readonly sessionId: string;
+	readonly messages: readonly AgentMessage[];
+	readonly isStreaming: boolean;
+	readonly systemOneEnabled: boolean;
+	readonly steeringPlane: SystemOneSteeringPlane | undefined;
+	readonly operatorProjection: Pick<SessionOperatorProjection, "eventBridge">;
+	getDecisionLedger(): DecisionLedgerStore | undefined;
+	sendCustomMessage(
+		message: { customType: string; content: string; display: boolean },
+		options: { triggerTurn: true } | { deliverAs: "steer" },
+	): Promise<unknown>;
+	abort(reason: string): Promise<void>;
+	waitForForegroundIdle(): Promise<void>;
+};
 
 export interface BotTurnSupervisionOptions {
 	readonly agentId: string;
@@ -81,7 +86,7 @@ export class BotTurnSupervision implements SessionTurnObserver {
 	constructor(session: SupervisedSession, options: BotTurnSupervisionOptions) {
 		this.session = session;
 		this.options = options;
-		this.coordinator = createSupervision({
+		this.coordinator = createSupervisionViaPort({
 			sessionManager: { getSessionId: () => session.sessionId },
 			cwd: options.cwd,
 			systemOne: {

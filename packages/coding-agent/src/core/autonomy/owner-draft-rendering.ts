@@ -6,7 +6,7 @@
  */
 
 import { canonicalJson, strictCanonicalDigest, withoutUndefinedMembers } from "../../kernel/canonical.ts";
-import { OWNER_DRAFT_RENDERING_MAX_CHARS } from "../channels/owner-channel-types.ts";
+import { OWNER_DRAFT_RENDERING_MAX_CHARS } from "../../kernel/l2b-tool-ports.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 

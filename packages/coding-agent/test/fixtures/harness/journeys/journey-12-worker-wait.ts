@@ -5,9 +5,9 @@
  * request's stop.
  */
 import { expect } from "vitest";
-import { formatSessionAutonomyStatus } from "../../../../src/core/autonomy-status/format.ts";
-import { ORDINARY_WORK_CONTINUATION_TYPE } from "../../../../src/core/ordinary-work-policy.ts";
-import { ORDINARY_WORK_WORKER_WAIT_MS } from "../../../../src/core/ordinary-work-wait.ts";
+import { formatSessionAutonomyStatus } from "../../../../src/core/operator-projection/autonomy-status-format.ts";
+import { ORDINARY_WORK_CONTINUATION_TYPE } from "../../../../src/core/orchestration/ordinary-work-policy.ts";
+import { ORDINARY_WORK_WORKER_WAIT_MS } from "../../../../src/core/orchestration/ordinary-work-wait.ts";
 import { WALL_ALARM_RECHECK_MS } from "../../../../src/kernel/timer-port.ts";
 import { calls, createBarrier, text } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";

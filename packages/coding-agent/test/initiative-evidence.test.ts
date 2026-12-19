@@ -7,10 +7,13 @@ import { workerLearningResult } from "../src/core/delegation/worker-outcome-lear
 import { initiativeScope } from "../src/core/models/initiative.ts";
 import { InitiativeEdits } from "../src/core/models/initiative-proof.ts";
 import { OutcomeLedgerStore } from "../src/core/models/outcome-ledger-store.ts";
+import {
+	ORDINARY_INITIATIVE_RESERVATION,
+	ORDINARY_WORK_CONTINUATION_TYPE,
+} from "../src/core/orchestration/ordinary-work-policy.ts";
+import type { OrdinaryWorkRecord } from "../src/core/orchestration/ordinary-work-store.ts";
 import { OrdinaryInitiative } from "../src/core/ordinary-initiative.ts";
 import type { OrdinaryWorkEvidence } from "../src/core/ordinary-work-controller.ts";
-import { ORDINARY_INITIATIVE_RESERVATION, ORDINARY_WORK_CONTINUATION_TYPE } from "../src/core/ordinary-work-policy.ts";
-import type { OrdinaryWorkRecord } from "../src/core/ordinary-work-store.ts";
 import { DEFAULT_WORKER_OUTCOME_SETTINGS } from "../src/core/settings/worker-outcome-settings.ts";
 import { collectClaimReceipts, RevisionEvidence } from "../src/core/system-one/claim-delivery.ts";
 import { sessionToolApplicability } from "../src/core/tool-applicability-gate.ts";

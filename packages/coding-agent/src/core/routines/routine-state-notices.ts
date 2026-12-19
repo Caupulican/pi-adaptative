@@ -9,7 +9,7 @@
  * interface language.
  */
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { type HarnessNotice, wordedNotice } from "../harness-notice.ts";
+import { type HarnessNotice, wordedNotice } from "../../kernel/harness-notice-contracts.ts";
 import { type RoutineDefinitionView, type RoutineOccurrence, routineZoneUnsupported } from "./routine-contract.ts";
 import { latestOriginSettlements } from "./routine-origin-reach.ts";
 import { PROMOTED_SNAG_RUNS, promotedRoutineSnags } from "./routine-progress.ts";

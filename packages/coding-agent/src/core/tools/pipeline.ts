@@ -1,6 +1,6 @@
 import { type Static, Type } from "typebox";
 import { createWorkRunId } from "../../utils/work-directory.ts";
-import type { BackgroundToolTaskRef } from "../background-tool-task-controller.ts";
+import type { BackgroundToolTaskRef } from "../execution/background-tool-task-controller.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import type { OpenTaskStepRef } from "../goals/goal-tool-core.ts";

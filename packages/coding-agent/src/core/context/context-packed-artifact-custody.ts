@@ -1,7 +1,7 @@
 /** Transfers the references on packed tool-output artifacts to their retained context original. */
 import type { AgentMessage } from "../../kernel/types.ts";
-import type { ContextGcReport } from "../context-gc.ts";
 import type { ArtifactStore } from "./context-artifacts.ts";
+import type { ContextGcReport } from "./context-gc-report.ts";
 import { getToolResultArtifactIds } from "./context-tool-result.ts";
 import { PACKED_TOOL_OUTPUT_TOOLS } from "./tool-output-packer.ts";
 

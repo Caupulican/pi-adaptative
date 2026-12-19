@@ -12,11 +12,11 @@ import { spawn } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
 import { isPathWithinScope, safeRealpathSync } from "../../kernel/path-scope.ts";
 import { toPosixPath } from "../../kernel/utils/paths.ts";
 import { waitForChildProcessWithTermination } from "../../utils/child-process.ts";
 import { type CredentialExposureBoundary, isProtectedCredentialPath } from "../secrets/credential-exposure-guard.ts";
-import { type ManagedSearchToolOptions, resolveManagedSearchTool } from "../tools/managed-search-tool.ts";
 import { resolveToCwd } from "../util/path-utils.ts";
 import { LocateInputError } from "./locate-input.ts";
 
@@ -174,9 +174,9 @@ async function runRipgrepLocate(
 }
 
 /** The default search: ripgrep with smart case over the given roots, hits streamed and capped. */
-export function ripgrepLocateSearch(options?: ManagedSearchToolOptions): LocateSearch {
+export function ripgrepLocateSearch(options?: { readonly managedToolResolver?: unknown }): LocateSearch {
 	return async (query, roots, cwd, signal) => {
-		const rg = await resolveManagedSearchTool("rg", options?.managedToolResolver);
+		const rg = await getL2bRuntimePort().resolveManagedSearchTool("rg", options?.managedToolResolver);
 		const first = await runRipgrepLocate(rg, query, roots, cwd, false, signal);
 		if (first.regexParseError) {
 			const retry = await runRipgrepLocate(rg, query, roots, cwd, true, signal);

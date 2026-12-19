@@ -10,6 +10,7 @@ import { estimateTokens } from "../kernel/compaction/compaction.ts";
 import type { ProviderRequestSnapshotContext } from "../kernel/loop-config.ts";
 import { capturePublishedMessagePrefix, messageHistoryVersion } from "../kernel/message-revision.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
+import { MAX_DELEGATE_STATUS_OUTPUT_BYTES } from "../kernel/tool-contracts/tool-helper-contracts.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import { causeHeadline } from "../kernel/utils/error-text.ts";
 import type { WorkerDelegationRunOutcome } from "./agent-session-contracts.ts";
@@ -21,7 +22,6 @@ import {
 	resolveEffectiveModelPricing,
 } from "./compaction/early-compaction-economics.ts";
 import type { SelfCompactionReleaseOutcome } from "./compaction/self-compaction.ts";
-import type { LastSentRequest } from "./compaction-support.ts";
 import type { CacheCustody } from "./context/cache-custody.ts";
 import type { CacheKnowledge, CompactionCacheFacts } from "./context/cache-knowledge.ts";
 import { CacheLaneGuard } from "./context/cache-lane-guard.ts";
@@ -40,6 +40,7 @@ import {
 	gatherWithMinions,
 	minionInstructions,
 } from "./minion-gathering.ts";
+import type { LastSentRequest } from "./models/compaction-support.ts";
 import {
 	assertCurrentGoalObjective,
 	ObjectiveExecutionInterruptedError,
@@ -53,7 +54,6 @@ import {
 import type { CacheDecisionRow, DecisionLedgerStore } from "./operator-projection/decision-ledger-store.ts";
 import type { ObjectiveContract } from "./orchestration/contracts.ts";
 import { latestRequestSnapshot } from "./orchestration/request-snapshot-fingerprints.ts";
-import { MAX_DELEGATE_STATUS_OUTPUT_BYTES } from "./tools/delegate-status.ts";
 
 const ZERO_WORKER_PRICING: EffectiveModelPricing = {
 	input: 0,

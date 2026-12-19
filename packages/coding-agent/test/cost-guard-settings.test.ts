@@ -1,7 +1,7 @@
 import { getModel } from "@caupulican/pi-ai/models";
 import { expect, it } from "vitest";
 import { CostGuardController } from "../src/core/cost-guard-controller.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
 
 it("keeps legacy cost limits dormant and normalizes explicit choices before persistence", async () => {
 	const settings = SettingsManager.inMemory({ costGuard: { maxTurnUsd: 1.25 } });

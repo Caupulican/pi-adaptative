@@ -29,11 +29,11 @@
 import { existsSync, type FSWatcher, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import { type HarnessNoticeObservation, wordedNotice } from "../../kernel/harness-notice-contracts.ts";
 import { runSettlesWithin } from "../../kernel/timer-port.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { watchPath } from "../../utils/fs-watch.ts";
 import { BOT_DAEMON_COMMAND } from "../bots/bot-daemon-command.ts";
-import { daemonServiceEnvironment, environmentOnlyCredentialNames } from "../daemon-environment.ts";
 import {
 	daemonLeasePath,
 	isOlderDaemonBuild,
@@ -41,8 +41,8 @@ import {
 	type PersistentBotDaemonStatus,
 } from "../delegation/bot-team-routine-helpers.ts";
 import type { PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
-import { type HarnessNoticeObservation, wordedNotice } from "../harness-notice.ts";
 import { interfaceText } from "../language/interface-text.ts";
+import { daemonServiceEnvironment, environmentOnlyCredentialNames } from "../orchestration/daemon-environment.ts";
 import { getStableSelfLaunchTarget } from "../process-matrix/self-launch-target.ts";
 import type { RoutineAwayAutostart } from "../settings/settings-schema.ts";
 import { configFile, stateFile } from "../storage/agent-paths.ts";

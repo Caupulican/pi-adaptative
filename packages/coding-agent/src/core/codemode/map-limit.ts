@@ -1,6 +1,6 @@
 /** Schedules bounded arrays of VM callbacks with the run's cancellation and allocation limits. */
 import { setMaxListeners } from "node:events";
-import { createConcurrencyLimiter } from "../tools/search-tool-runtime.ts";
+import { createConcurrencyLimiter } from "../../kernel/tool-contracts/search-contracts.ts";
 import { callCallableSync, makeHostFn, promiseValue } from "./builtins-methods.ts";
 import type { ExecContext } from "./evaluator-env.ts";
 import { CodeModeLimitError, CodeModeRuntimeError } from "./limits.ts";

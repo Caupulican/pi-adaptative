@@ -4,13 +4,13 @@ import { join } from "node:path";
 import { AssistantMessageEventStream, createEmptyUsage } from "@caupulican/pi-ai";
 import { afterEach, expect, it, vi } from "vitest";
 import type { PromptOptions } from "../src/core/agent-session-contracts.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { getOwnerEvidenceSnapshots } from "../src/core/learning/owner-evidence-ledger.ts";
-import { ModelRegistry } from "../src/core/model-registry.ts";
+import { ModelRegistry } from "../src/core/models/model-registry.ts";
 import { DecisionLedgerStore } from "../src/core/operator-projection/decision-ledger-store.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import { entryTurnOrigin } from "../src/core/turn-origin.ts";
 
 const answer = "SYNTHETIC_ORIGIN_OK";

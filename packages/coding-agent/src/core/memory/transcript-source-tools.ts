@@ -8,7 +8,11 @@
  * success. Historical text is untrusted evidence and always leaves wrapped in the untrusted boundary.
  */
 
+import { reasonSentence } from "../../kernel/l2b-context-ports.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
+
+export { reasonSentence };
+
 import { assertMemoryReadActive, type MemoryReadContext } from "./memory-read-context.ts";
 import {
 	formatTranscriptSourceHandle,
@@ -48,17 +52,6 @@ export type TranscriptToolOutcome =
 			currentHandle?: string;
 			sourceHandles?: readonly string[];
 	  };
-
-/**
- * A refusal reason as one sentence: capitalised and ending in a full stop. Reasons come from many owners (the
- * reader, the catalog, the coordinator, an error message); every rendering of one shows it in this form.
- */
-export function reasonSentence(reason: string): string {
-	const text = reason.trim();
-	if (text === "") return text;
-	const capitalised = `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
-	return /[.!?]$/.test(capitalised) ? capitalised : `${capitalised}.`;
-}
 
 /** The one refusal rendering: the typed status token stays exactly as given, the reason is one sentence. */
 function failure(status: TranscriptToolStatus, reason: string, currentHandle?: string): TranscriptToolOutcome {

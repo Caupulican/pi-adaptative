@@ -42,7 +42,6 @@ import {
 	captureAutoLearnSkillHistory,
 } from "../../core/learning/auto-learn-skill-evidence.ts";
 import { LessonCandidateStore, ownerLessonAnchors } from "../../core/proof/lesson-candidates.ts";
-import { isWorkerSession, PI_SESSION_ROLE_ENV } from "../../core/session-role.ts";
 import type { AutoLearnSettings, AutonomyMode, SettingsScope } from "../../core/settings/settings-schema.ts";
 import { stateFile } from "../../core/storage/agent-paths.ts";
 import { getAgentDir } from "../../core/storage/runtime-config.ts";
@@ -51,6 +50,7 @@ import { readFileTailSync, sameFileVersion } from "../../core/util/bounded-file.
 import { getInFlightWorkUnits, getPendingReloadBlockers } from "../../core/util/reload-blockers.ts";
 import { describeInFlightWorkUnit } from "../../core/util/runtime-generation-admission.ts";
 import { isRecordObject } from "../../core/util/value-guards.ts";
+import { isWorkerSession, PI_SESSION_ROLE_ENV } from "../../kernel/boundary-ports.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { isProcessAlive } from "../../kernel/process-liveness.ts";
 import { isPositiveSafePid } from "../../kernel/reliability/process-tree.ts";

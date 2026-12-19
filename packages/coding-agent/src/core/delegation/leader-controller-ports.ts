@@ -6,9 +6,9 @@
  */
 import type { TimerPort } from "../../kernel/timer-port.ts";
 import type { BotCreationRequest, CreatedBotView } from "../bots/bot-creation.ts";
+import type { ParentInputDelivery } from "../orchestration/session-contracts.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
-import type { ParentInputDelivery } from "../parent-input-delivery.ts";
 import type { LeaderBotView } from "./leader-delegation.ts";
 import type { LeaderLedgerRuntime } from "./leader-delegation-ledger.ts";
 import type { RequestCostBounds } from "./request-cost-bounds.ts";

@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
+import { emitStoredContextOriginalInvalidation as invalidateStoredContextOriginals } from "../../kernel/context-contracts.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import {
 	acquireExistingWorkRun,
@@ -10,7 +11,6 @@ import {
 	pruneWorkTenant,
 	type WorkRetentionOptions,
 } from "../../utils/work-directory.ts";
-import { invalidateStoredContextOriginals } from "../context-gc.ts";
 
 const DEFAULT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_SESSION_DIRS = 64;

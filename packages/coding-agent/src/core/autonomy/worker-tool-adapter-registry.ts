@@ -1,14 +1,17 @@
 import type { Usage } from "@caupulican/pi-ai";
 import type { TSchema } from "typebox";
+import {
+	BOT_MESSAGE_TOOL_NAME,
+	type BotMessageBrokerRef as BotMessageBroker,
+} from "../../kernel/delegation-contracts.ts";
 import type { AgentTool } from "../../kernel/index.ts";
+import type { ArtifactStore } from "../../kernel/l2b-context-ports.ts";
+import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
 import type { ToolCatalogPort } from "../../kernel/tool-catalog-port.ts";
-import type { ArtifactStore } from "../context/context-artifacts.ts";
-import { BOT_MESSAGE_TOOL_NAME, type BotMessageBroker } from "../delegation/bot-message-contract.ts";
 import type { TypeSafeEvidenceStore } from "../review/typesafe-evidence-store.ts";
 import type { SystemOneReviewer } from "../review/typesafe-reviewer.ts";
 import type { CredentialExposureBoundary } from "../secrets/credential-exposure-guard.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
-import { WORKER_FORBIDDEN_TOOLS, WORKER_LEAF_LANE_ONLY_FORBIDDEN_TOOLS } from "../worker-tool-ceiling.ts";
 
 let defaultToolCatalog: ToolCatalogPort | undefined;
 
@@ -53,10 +56,17 @@ export interface WorkerToolAdapter {
 }
 
 /** Root/session controls are never brokered into a leaf, even when a host registers factories. */
-export const WORKER_TOOL_ADAPTER_FORBIDDEN_NAMES: ReadonlySet<string> = new Set([
-	...WORKER_FORBIDDEN_TOOLS,
-	...WORKER_LEAF_LANE_ONLY_FORBIDDEN_TOOLS,
-]);
+export const WORKER_TOOL_ADAPTER_FORBIDDEN_NAMES: ReadonlySet<string> = {
+	has: (value) => getL2bRuntimePort().workerToolAdapterForbiddenNames().has(value),
+	get size() {
+		return getL2bRuntimePort().workerToolAdapterForbiddenNames().size;
+	},
+	[Symbol.iterator]: () => getL2bRuntimePort().workerToolAdapterForbiddenNames()[Symbol.iterator](),
+	entries: () => getL2bRuntimePort().workerToolAdapterForbiddenNames().entries(),
+	keys: () => getL2bRuntimePort().workerToolAdapterForbiddenNames().keys(),
+	values: () => getL2bRuntimePort().workerToolAdapterForbiddenNames().values(),
+	forEach: (cb, thisArg) => getL2bRuntimePort().workerToolAdapterForbiddenNames().forEach(cb, thisArg),
+} as ReadonlySet<string>;
 
 /** Adapter names with host-owned factories; explicit profiles must have these active in foreground. */
 export const WORKER_TOOL_ADAPTER_NAMES: ReadonlySet<string> = new Set([

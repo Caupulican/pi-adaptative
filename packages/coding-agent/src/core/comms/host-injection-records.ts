@@ -9,8 +9,6 @@
  * forge a tag. Each rendering is a total function of its record: append-on-change compares rendered text.
  */
 
-import type { PathAliasLegendEntry, PathAliasLegendRecord } from "../../kernel/path-alias-legend.ts";
-
 export {
 	PATH_ALIAS_LEGEND_PAUSED_LINE,
 	PATH_ALIAS_LEGEND_RESUMED_LINE,
@@ -21,6 +19,9 @@ export {
 } from "../../kernel/path-alias-legend.ts";
 
 import { COMMS_RECORD_VERSION, type CommsRecordVersion } from "../../kernel/comms-records.ts";
+
+export { readPathAliasLegendRecord } from "../../kernel/context-contracts.ts";
+
 import { quoted, tag } from "../../kernel/tagged-view.ts";
 import type { EdgeGrantView } from "../autonomy/edge-policy.ts";
 import type { TaskDirectoryBinding } from "../tasks/task-directory-state.ts";
@@ -244,29 +245,4 @@ export function buildTaskDirectoryContextRecord(input: {
 	};
 }
 
-// Path-alias legend
-
-/** The legend record a transient record's `details.record` carries, if it is one this version reads. */
-export function readPathAliasLegendRecord(record: unknown): PathAliasLegendRecord | undefined {
-	if (typeof record !== "object" || record === null) return undefined;
-	const candidate = record as Partial<Record<keyof PathAliasLegendRecord, unknown>>;
-	if (candidate.v !== COMMS_RECORD_VERSION || candidate.k !== "path_alias_legend") return undefined;
-	if (candidate.paused !== undefined && typeof candidate.paused !== "boolean") return undefined;
-	if (candidate.resumed !== undefined && typeof candidate.resumed !== "boolean") return undefined;
-	if (!Array.isArray(candidate.entries)) return undefined;
-	const entries: PathAliasLegendEntry[] = [];
-	for (const entry of candidate.entries as unknown[]) {
-		if (typeof entry !== "object" || entry === null) return undefined;
-		const { id, path } = entry as { id?: unknown; path?: unknown };
-		if (typeof id !== "string" || typeof path !== "string") return undefined;
-		entries.push({ id, path });
-	}
-	return {
-		v: COMMS_RECORD_VERSION,
-		k: "path_alias_legend",
-		...(typeof candidate.paused === "boolean" ? { paused: candidate.paused } : {}),
-		...(typeof candidate.resumed === "boolean" ? { resumed: candidate.resumed } : {}),
-		...(candidate.excludesLocalShell === true ? { excludesLocalShell: true as const } : {}),
-		entries,
-	};
-}
+// Path-alias legend (readPathAliasLegendRecord re-exported from kernel/context-contracts.ts)

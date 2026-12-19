@@ -1,11 +1,15 @@
 import type { AssistantMessage } from "@caupulican/pi-ai";
+import {
+	CODEMODE_EXECUTE_TOOL_NAME,
+	type CodeModeExpression as Expression,
+	type CodeModeProgram as Program,
+	parseCodeModeScript,
+	type CodeModeSpreadElement as SpreadElement,
+} from "../../kernel/codemode-contracts.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionEntryIndex } from "../../kernel/session-entry-index.ts";
 import type { AgentToolCall } from "../../kernel/types.ts";
 import { isNonNegativeFinite, isPlainRecord, isRecordObject } from "../../kernel/utils/value-guards.ts";
-import type { Expression, Program, SpreadElement } from "../codemode/ast.ts";
-import { parseScript } from "../codemode/parser.ts";
-import { CODEMODE_EXECUTE_TOOL_NAME } from "../codemode/receipt.ts";
 
 export const SELF_COMPACT_TOOL_NAME = "self_compact";
 export const SELF_COMPACTION_GUIDANCE_CUSTOM_TYPE = "self_compaction_guidance";
@@ -516,14 +520,22 @@ export function batchSelfCompactCalls(assistantMessage: AssistantMessage): Agent
 type ParsedCodeModeSelfCompaction = { kind: "none" } | { kind: "status" } | { kind: "handoff"; note: string };
 
 function staticStringOf(expr: Expression): string | undefined {
-	if (expr.type === "Literal" && typeof expr.value === "string") return expr.value;
-	if (expr.type === "TemplateLiteral" && expr.expressions.length === 0) return expr.quasis[0] ?? "";
+	if (expr.type === "Literal" && "value" in expr && typeof expr.value === "string") return expr.value;
+	if (expr.type === "TemplateLiteral" && "expressions" in expr && "quasis" in expr && expr.expressions.length === 0)
+		return expr.quasis[0] ?? "";
 	if (
 		expr.type === "TaggedTemplateExpression" &&
+		"tag" in expr &&
+		"quasi" in expr &&
 		expr.tag.type === "MemberExpression" &&
+		"optional" in expr.tag &&
+		"computed" in expr.tag &&
+		"object" in expr.tag &&
+		"property" in expr.tag &&
 		!expr.tag.optional &&
 		!expr.tag.computed &&
 		expr.tag.object.type === "Identifier" &&
+		"name" in expr.tag.object &&
 		expr.tag.object.name === "String" &&
 		expr.tag.property === "raw" &&
 		expr.quasi.expressions.length === 0
@@ -535,25 +547,33 @@ function staticStringOf(expr: Expression): string | undefined {
 
 function staticKeyName(raw: string | Expression, computed: boolean): string | undefined {
 	if (!computed) return typeof raw === "string" ? raw : undefined;
-	return typeof raw !== "string" && raw.type === "Literal" && typeof raw.value === "string" ? raw.value : undefined;
+	return typeof raw !== "string" && raw.type === "Literal" && "value" in raw && typeof raw.value === "string"
+		? raw.value
+		: undefined;
 }
 
 function extractCodeModeCallExpression(stmt: Program["body"][number]): Expression | undefined {
 	let expr: Expression;
-	if (stmt.type === "ExpressionStatement") expr = stmt.expression;
-	else if (stmt.type === "ReturnStatement" && stmt.argument !== null) expr = stmt.argument;
+	if (stmt.type === "ExpressionStatement" && "expression" in stmt) expr = stmt.expression;
+	else if (stmt.type === "ReturnStatement" && "argument" in stmt && stmt.argument !== null) expr = stmt.argument;
 	else return undefined;
-	return expr.type === "AwaitExpression" ? expr.argument : expr;
+	return expr.type === "AwaitExpression" && "argument" in expr ? expr.argument : expr;
 }
 
 function extractStaticConstNoteBinding(
 	stmt: Program["body"][number],
 ): { readonly name: string; readonly value: string } | undefined {
-	if (stmt.type !== "VariableDeclaration" || stmt.kind !== "const" || stmt.declarations.length !== 1) {
+	if (
+		stmt.type !== "VariableDeclaration" ||
+		!("kind" in stmt) ||
+		!("declarations" in stmt) ||
+		stmt.kind !== "const" ||
+		stmt.declarations.length !== 1
+	) {
 		return undefined;
 	}
 	const decl = stmt.declarations[0]!;
-	if (decl.id.type !== "IdentifierPattern" || decl.init === null) return undefined;
+	if (decl.id.type !== "IdentifierPattern" || !("name" in decl.id) || decl.init === null) return undefined;
 	if (decl.id.name === "tools" || decl.id.name === "String") return undefined;
 	const value = staticStringOf(decl.init);
 	return value === undefined ? undefined : { name: decl.id.name, value };
@@ -565,7 +585,7 @@ export function parseCodeModeSelfCompaction(toolName: string, args: unknown): Pa
 	}
 	let program: Program;
 	try {
-		program = parseScript(args.code);
+		program = parseCodeModeScript(args.code);
 	} catch {
 		return { kind: "none" };
 	}
@@ -576,10 +596,13 @@ export function parseCodeModeSelfCompaction(toolName: string, args: unknown): Pa
 	const expr = extractCodeModeCallExpression(statements[statements.length - 1]!);
 	if (
 		expr?.type !== "CallExpression" ||
+		!("callee" in expr) ||
 		expr.optional ||
 		expr.callee.type !== "MemberExpression" ||
+		!("property" in expr.callee) ||
 		expr.callee.optional ||
 		expr.callee.object.type !== "Identifier" ||
+		!("name" in expr.callee.object) ||
 		expr.callee.object.name !== "tools"
 	) {
 		return { kind: "none" };
@@ -600,7 +623,7 @@ export function parseCodeModeSelfCompaction(toolName: string, args: unknown): Pa
 		return { kind: "none" };
 	}
 	if (payloadArg === undefined) return boundNote ? { kind: "none" } : { kind: "status" };
-	if (payloadArg.type !== "ObjectExpression") return { kind: "none" };
+	if (payloadArg.type !== "ObjectExpression" || !("properties" in payloadArg)) return { kind: "none" };
 	if (payloadArg.properties.length === 0) return boundNote ? { kind: "none" } : { kind: "status" };
 	if (payloadArg.properties.length !== 1) return { kind: "none" };
 	const prop = payloadArg.properties[0]!;
@@ -608,7 +631,7 @@ export function parseCodeModeSelfCompaction(toolName: string, args: unknown): Pa
 	const keyName = staticKeyName(prop.key, prop.computed);
 	if (keyName?.toLowerCase() !== "note_to_self") return { kind: "none" };
 	const note = boundNote
-		? prop.value.type === "Identifier" && prop.value.name === boundNote.name
+		? prop.value.type === "Identifier" && "name" in prop.value && prop.value.name === boundNote.name
 			? boundNote.value
 			: undefined
 		: staticStringOf(prop.value);

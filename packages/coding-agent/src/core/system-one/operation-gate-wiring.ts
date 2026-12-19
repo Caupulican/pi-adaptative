@@ -4,8 +4,8 @@
  */
 
 import type { ToolCallStartContext } from "../../kernel/index.ts";
+import type { DecisionLedgerPort as DecisionLedgerStore } from "../../kernel/orchestration-contracts.ts";
 import { type EdgeGrantView, isEdgeOperationGranted } from "../autonomy/edge-policy.ts";
-import type { DecisionLedgerStore } from "../operator-projection/decision-ledger-store.ts";
 import type { OperationEffectDurableStore } from "./operation-effect-cache.ts";
 import {
 	type OperationCaller,

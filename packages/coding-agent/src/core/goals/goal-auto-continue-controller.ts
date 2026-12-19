@@ -8,7 +8,7 @@ import type {
 	GoalContinuationLoopOptions,
 	GoalContinuationLoopResult,
 	PromptOptions,
-} from "../agent-session.ts";
+} from "../orchestration/session-contracts.ts";
 import type { AutonomySettings } from "../settings/settings-schema.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 import {

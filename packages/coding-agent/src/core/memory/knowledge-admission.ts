@@ -4,11 +4,18 @@ import { Value } from "typebox/value";
 import { strictCanonicalDigest, withoutUndefinedMembers } from "../../kernel/canonical.ts";
 import { estimateTokensFromChars } from "../../kernel/compaction/token-budget.ts";
 import type { ConfidenceProvenance } from "../../kernel/decision/confidence.ts";
+import type { DecisionOptions, SemanticDecisionEngine } from "../../kernel/decision/engine.ts";
+import type { DecisionEvaluation } from "../../kernel/decision/evaluation.ts";
 import { createDecisionProgram, type DecisionProgram } from "../../kernel/decision/program.ts";
 import { choiceProbability, knowledgeBoolean, meetsKnowledgeFloor } from "../../kernel/decision/thresholds.ts";
+import {
+	REPORTING_REQUIREMENT_CRITERIA,
+	REPORTING_REQUIREMENT_INSTRUCTION,
+	type ReportingRequirementClassification,
+	reportingRequirementClassification,
+} from "../../kernel/l2a-policy-ports.ts";
 import { measureJsonLength } from "../../kernel/provider-request-estimator.ts";
-import type { DecisionOptions, SemanticDecisionEngine } from "../decision/engine.ts";
-import type { DecisionEvaluation } from "../decision/evaluation.ts";
+import type { ResolvedLearningPolicySettings } from "../../kernel/settings-contracts.ts";
 import { evaluateLearningDecision } from "../learning/learning-gate.ts";
 import {
 	isCompleteOwnerSource,
@@ -16,12 +23,6 @@ import {
 	type OwnerEvidenceLedger,
 } from "../learning/owner-evidence-ledger.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
-import type { ResolvedLearningPolicySettings } from "../settings/settings-schema.ts";
-import { REPORTING_REQUIREMENT_CRITERIA, REPORTING_REQUIREMENT_INSTRUCTION } from "../system-one/ordinary-reporting.ts";
-import {
-	type ReportingRequirementClassification,
-	reportingRequirementClassification,
-} from "../system-one/reporting-requirement-admission.ts";
 import { isPlainRecord, isPositiveSafeInteger, isSha256Hex, SHA256_HEX } from "../util/value-guards.ts";
 import { type CitedOwnerWords, ownerCitationRefusal } from "./knowledge-citation.ts";
 import { KnowledgeGrounding } from "./knowledge-grounding.ts";

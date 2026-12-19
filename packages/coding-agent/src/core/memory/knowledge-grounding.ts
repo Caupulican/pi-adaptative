@@ -2,11 +2,11 @@
 
 import { strictCanonicalDigest, withoutUndefinedMembers } from "../../kernel/canonical.ts";
 import { estimateTokensFromChars } from "../../kernel/compaction/token-budget.ts";
+import type { DecisionOptions, SemanticDecisionEngine } from "../../kernel/decision/engine.ts";
+import type { DecisionResult } from "../../kernel/decision/evaluation.ts";
 import { createDecisionProgram } from "../../kernel/decision/program.ts";
 import { choiceProbability, knowledgeBoolean, meetsKnowledgeFloor } from "../../kernel/decision/thresholds.ts";
 import { measureJsonLength } from "../../kernel/provider-request-estimator.ts";
-import type { DecisionOptions, SemanticDecisionEngine } from "../decision/engine.ts";
-import type { DecisionResult } from "../decision/evaluation.ts";
 import {
 	isCompleteOwnerSource,
 	type OwnerEvidenceLedger,

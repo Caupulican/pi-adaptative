@@ -10,14 +10,14 @@ import { buildCommandCodeRequest } from "../../ai/src/providers/command-code-req
 import { createToolNameMap } from "../../ai/src/utils/tool-names.ts";
 import { parseArgs } from "../src/cli/args.ts";
 import { listModels } from "../src/cli/list-models.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
-import { ModelRegistry } from "../src/core/model-registry.ts";
-import { resolveCliModel, resolveModelScopeWithDiagnostics } from "../src/core/model-resolver.ts";
 import { refreshCommandCodeCatalog } from "../src/core/models/command-code-catalog.ts";
+import { ModelRegistry } from "../src/core/models/model-registry.ts";
+import { resolveCliModel, resolveModelScopeWithDiagnostics } from "../src/core/models/model-resolver.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
 import { cacheFile, configFile } from "../src/core/storage/agent-paths.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import { withFileLock } from "../src/core/util/atomic-file.ts";
 import { KeybindingsManager } from "../src/core/util/keybindings.ts";
 import { SessionManager } from "../src/kernel/node.ts";

@@ -29,8 +29,8 @@ import {
 } from "../../core/delegation/persistent-bot-team-store.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { OwnerWords } from "../../core/learning/owner-evidence-ledger.ts";
-import type { ModelRegistry } from "../../core/model-registry.ts";
-import { isModelReference } from "../../core/model-resolver.ts";
+import type { ModelRegistry } from "../../core/models/model-registry.ts";
+import { isModelReference } from "../../core/models/model-resolver.ts";
 import type { WorkerReceiptOrigin } from "../../core/orchestration/worker-receipt-origin.ts";
 import type { RemoteHubController } from "../../core/remote/hub-controller.ts";
 import { routineJobStatusLines } from "../../core/remote/routine-job-results.ts";

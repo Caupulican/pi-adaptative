@@ -7,9 +7,9 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import type { ImageContent } from "@caupulican/pi-ai";
 import type { SessionStats } from "../../core/agent-session.ts";
-import type { SessionAutonomyStatus } from "../../core/autonomy-status/autonomy-status.ts";
 import type { SelfCompactionInfo, SelfCompactionNowOutcome } from "../../core/compaction/self-compaction-controller.ts";
 import type { OwnerTextRange } from "../../core/learning/owner-evidence-ledger.ts";
+import type { SessionAutonomyStatus } from "../../core/operator-projection/autonomy-status.ts";
 import type { BashResult } from "../../core/tools/schemas/bash.ts";
 import type { AgentEvent, AgentMessage, ThinkingLevel } from "../../kernel/index.ts";
 import type { CompactionResult } from "../../kernel/node.ts";

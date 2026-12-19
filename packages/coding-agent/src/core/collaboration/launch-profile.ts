@@ -3,12 +3,16 @@ import type { Usage } from "@caupulican/pi-ai";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
 import type { ThinkingLevel } from "../../kernel/index.ts";
-import { lendableToolSurface, mapToolNamesForPlatform, STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
+import { POLICY_OWNED_RUNTIME_TOOL_NAMES } from "../../kernel/tool-contracts/tool-capability-policy.ts";
+import {
+	lendableToolSurface,
+	mapToolNamesForPlatform,
+	STABLE_SHELL_TOOL_NAME,
+} from "../execution/default-tool-surface.ts";
+import { MAX_WORKER_EXTENSION_TOOL_GRANTS } from "../execution/worker-extension-grants.ts";
+import { isExtensionToolGrantable, isWorkerProcessToolAllowed } from "../execution/worker-tool-ceiling.ts";
 import { ORCHESTRATION_THINKING_LEVEL_SCHEMA } from "../orchestration/thinking-level-schema.ts";
-import { POLICY_OWNED_RUNTIME_TOOL_NAMES } from "../tool-capability-policy.ts";
 import { isRecordObject as isPlainRecord } from "../util/value-guards.ts";
-import { MAX_WORKER_EXTENSION_TOOL_GRANTS } from "../worker-extension-grants.ts";
-import { isExtensionToolGrantable, isWorkerProcessToolAllowed } from "../worker-tool-ceiling.ts";
 
 export type Provider = "pi" | "codex" | "agy" | "claude" | "opencode" | "custom";
 

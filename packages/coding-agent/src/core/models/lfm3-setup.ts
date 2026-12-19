@@ -2,12 +2,23 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { choiceAct, choiceProbability } from "../../kernel/decision/thresholds.ts";
 import { SessionManager } from "../../kernel/session/session-manager.ts";
-import type { AgentSession } from "../agent-session.ts";
-import { AuthStorage } from "../auth-storage.ts";
+import type { ToolProbeReport, ToolProbeResult } from "../orchestration/session-contracts.ts";
+import type { ModelFitnessReport } from "../research/model-fitness.ts";
+
+interface Lfm3FitnessSessionPort {
+	getRouterCandidatePool(): { models: ReadonlyArray<{ provider: string; id: string }> };
+	runModelFitness(args: {
+		model: string;
+		trials?: number;
+	}): Promise<{ started: true; model: string; report: ModelFitnessReport } | { started: false; skipReason: string }>;
+	probeToolCalling(target?: string): Promise<ToolProbeReport>;
+	dispose(): void;
+	disposeAndWait(): Promise<void>;
+}
+
 import { sessionSemanticUsageOf } from "../cost/semantic-usage-delivery.ts";
+import { createAgentSessionViaPort } from "../execution/runtime-ports.ts";
 import { readContinuousChatSettings, validateContinuousChatSummaryModel } from "../memory/continuous-chat-settings.ts";
-import { ModelRegistry } from "../model-registry.ts";
-import { resolveCliModel, resolveProfileModelSettings } from "../model-resolver.ts";
 import { resolveRouterCandidatePool } from "../model-router/candidate-pool.ts";
 import { evaluateSurfaceFitness } from "../model-router/fitness-gate.ts";
 import { OrchestrationProfileStore } from "../orchestration/profile-store.ts";
@@ -15,19 +26,20 @@ import { isMeteredSpend } from "../orchestration/risk-budget.ts";
 import { ownerSessionStorageRoots } from "../orchestration/session-bundle-lifecycle.ts";
 import { type Lfm3FitnessModality, runLfm3ModalityFitness } from "../research/lfm3-modality-fitness.ts";
 import { isProbeAllFailed, projectModelFitnessReport } from "../research/model-fitness.ts";
-import { createAgentSession } from "../sdk.ts";
-import { InMemorySettingsStorage, SettingsManager } from "../settings-manager.ts";
+import { InMemorySettingsStorage, SettingsManager } from "../settings/settings-manager.ts";
 import { stateFile } from "../storage/agent-paths.ts";
+import { AuthStorage } from "../storage/auth-storage.ts";
 import { getProfilesDir } from "../storage/runtime-config.ts";
 import { systemOneAccessFromSession } from "../system-one/access.ts";
 import { createSystemOneAdapter } from "../system-one/session-source.ts";
-import type { ToolProbeResult } from "../tool-protocol-controller.ts";
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { toolExecutionFailure } from "./fitness-tool-gate.ts";
 import { Lfm3MediaClient } from "./lfm3-media.ts";
 import { LFM3_MINIMUM_OLLAMA_VERSION, LFM3_MODELS } from "./lfm3-models.ts";
 import { OllamaRuntime } from "./local-runtime.ts";
+import { ModelRegistry } from "./model-registry.ts";
+import { resolveCliModel, resolveProfileModelSettings } from "./model-resolver.ts";
 import { installOllamaModel } from "./ollama-model-installation.ts";
 
 export interface Lfm3SetupOptions {
@@ -123,7 +135,7 @@ export async function setupLfm3(options: Lfm3SetupOptions): Promise<void> {
 		writeFileAtomicSync(path, `${JSON.stringify({ attempts: [...previous, evidence] }, null, 2)}\n`, { mode: 0o600 });
 	};
 	const checkAbort = () => options.signal?.throwIfAborted();
-	let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+	let session: Lfm3FitnessSessionPort | undefined;
 	const abortSession = () => {
 		runtime.retainForOperation();
 		session?.dispose();
@@ -214,7 +226,7 @@ export async function setupLfm3(options: Lfm3SetupOptions): Promise<void> {
 		const models = resolveLocalModels();
 		const scoped = models.map((model) => ({ model: model! }));
 		const fitnessSettings = createFitnessSettings(settings, refs, options.agentDir, options.cwd);
-		const made = await createAgentSession({
+		const made = await createAgentSessionViaPort<Record<string, unknown>, { session: Lfm3FitnessSessionPort }>({
 			cwd: options.cwd,
 			agentDir: options.agentDir,
 			authStorage: auth,
@@ -246,7 +258,7 @@ export async function setupLfm3(options: Lfm3SetupOptions): Promise<void> {
 			const model = selected[i]!;
 			const ref = refs[i]!;
 			options.log(`Measuring ${ref}`);
-			let outcome: Awaited<ReturnType<AgentSession["runModelFitness"]>> | undefined;
+			let outcome: Awaited<ReturnType<Lfm3FitnessSessionPort["runModelFitness"]>> | undefined;
 			let fitnessError: string | undefined;
 			try {
 				outcome = await session.runModelFitness({ model: ref, trials: options.trials });

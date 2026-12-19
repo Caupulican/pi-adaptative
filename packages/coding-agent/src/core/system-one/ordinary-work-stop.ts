@@ -2,14 +2,13 @@
 
 import { isDecisivelyTrue, readNoul, settledAnswer } from "../../kernel/decision/noul.ts";
 import { choiceAct } from "../../kernel/decision/thresholds.ts";
-import { isPlainRecord } from "../../kernel/utils/value-guards.ts";
 import {
-	ORDINARY_WORK_EVIDENCE_CHARS,
-	type OrdinaryWorkCorrection,
-	type OrdinaryWorkJudgment,
-	type OrdinaryWorkStopEvidence,
-	ordinaryReportEligible,
-} from "../ordinary-work-policy.ts";
+	getL2bRuntimePort,
+	type OrdinaryWorkJudgmentRef as OrdinaryWorkJudgment,
+	type OrdinaryWorkStopEvidenceRef as OrdinaryWorkStopEvidence,
+} from "../../kernel/l2b-runtime-ports.ts";
+import { ORDINARY_WORK_EVIDENCE_CHARS, type OrdinaryWorkCorrection } from "../../kernel/l2b-tool-ports.ts";
+import { isPlainRecord } from "../../kernel/utils/value-guards.ts";
 import { OWNER_REQUEST_CHARACTERS } from "../security/owner-paste-boundary.ts";
 import { cleanRedactBound } from "../security/secret-text.ts";
 import { projectReportingRequirements, reportingRequestSources } from "./ordinary-reporting.ts";
@@ -92,7 +91,7 @@ export function readOrdinaryStopJudgment(
 ): OrdinaryWorkJudgment {
 	const selected = (answers.disposition as { choice?: unknown } | undefined)?.choice;
 	if (choiceAct(answers.disposition, undefined, "consequential") !== "act") return "unverified";
-	if (selected === "actionable" && ordinaryReportEligible(evidence)) {
+	if (selected === "actionable" && getL2bRuntimePort().ordinaryReportEligible(evidence)) {
 		if (settledAnswer(answers.report_ready) === true) return "report_ready";
 		if (
 			bandedNoulAnswer(answers.report_ready, "required_true")?.band === "ambiguous" &&
@@ -209,7 +208,7 @@ export class OrdinaryWorkStopJudge {
 			evidence.reporting?.complete && evidence.reporting.requirements.length && evidence.answer.trim(),
 		);
 		const omit: string[] = [];
-		if (!ordinaryReportEligible(evidence)) omit.push("report_ready");
+		if (!getL2bRuntimePort().ordinaryReportEligible(evidence)) omit.push("report_ready");
 		if (!checkRestriction) omit.push("restricted_presentation");
 		const { answers, seal } = await this.ports.evaluate("ordinary_work_stop", judgeState, omit, signal);
 		const judgment = readOrdinaryStopJudgment(answers, evidence);

@@ -6,9 +6,9 @@
 import { ANTIGRAVITY_EFFORT_ORDER, type Api, type KnownProvider, type Model } from "@caupulican/pi-ai";
 import { getModels, resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
 import { RANKED_THINKING_LEVELS } from "../../kernel/thinking-level.ts";
-import { deriveModelCapabilityProfile } from "../model-capability.ts";
 import type { OrchestrationThinkingLevel } from "../orchestration/contracts.ts";
 import { antigravityGeminiEffortFamily } from "./antigravity-effort.ts";
+import { deriveModelCapabilityProfile } from "./model-capability.ts";
 
 export type LatestModelTier = "default" | "workhorse";
 export type ModelVersion = readonly [number, number, number];

@@ -4,7 +4,7 @@ import { reconcileAccountingFragment } from "../core/cost/accounting-fragments.t
 import { readAccountedSession, reconcileSessionAccounting } from "../core/cost/accounting-history.ts";
 import { aggregateCurrentSessionCostsFromEntries } from "../core/cost/cost-summary.ts";
 import { computeSessionTaskAndModelMetrics } from "../core/cost/task-cost-metrics.ts";
-import { sessionStorageRootsOfFile } from "../core/orchestration-homes.ts";
+import { sessionStorageRootsOfFile } from "../core/orchestration/orchestration-homes.ts";
 import { getAgentDir, getSessionsDir } from "../core/storage/runtime-config.ts";
 import { getDefaultSessionDirCandidates, readSessionHeaderResult } from "../kernel/session/session-manager.ts";
 import { readDirectoryNamesIfPresent } from "../kernel/storage/atomic-file.ts";

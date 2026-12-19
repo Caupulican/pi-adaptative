@@ -17,12 +17,7 @@ import {
 import { DEFAULT_RETRY_POLICY } from "../../kernel/reliability/retry.ts";
 import { readOptionalBoundedTextFileSync } from "../../kernel/storage/bounded-file.ts";
 import { type FaultableFs, nodeFs } from "../../kernel/storage/faultable-fs.ts";
-import {
-	acknowledgeSummarySpend,
-	cancelUndispatchedSummarySpend,
-	readSummarySpendReceipt,
-	requestSummarySpendRecovery,
-} from "../cost/semantic-usage-journal.ts";
+import { getUsageDeliveryRuntimePort } from "../../kernel/usage-delivery-contracts.ts";
 import { isMissingFileError, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { hasOnlyKeys, isEpochMillis, isNonNegativeFinite, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
@@ -104,10 +99,10 @@ export interface ContinuousChatSpendOwnerPort {
 
 /** Receipt storage boundary; production uses the semantic journal, with injection for deterministic fault tests. */
 export interface ContinuousChatSpendJournalPort {
-	read: typeof readSummarySpendReceipt;
-	acknowledge: typeof acknowledgeSummarySpend;
-	cancelUndispatched: typeof cancelUndispatchedSummarySpend;
-	requestRecovery: typeof requestSummarySpendRecovery;
+	read: ReturnType<typeof getUsageDeliveryRuntimePort>["readSummarySpendReceipt"];
+	acknowledge: ReturnType<typeof getUsageDeliveryRuntimePort>["acknowledgeSummarySpend"];
+	cancelUndispatched: ReturnType<typeof getUsageDeliveryRuntimePort>["cancelUndispatchedSummarySpend"];
+	requestRecovery: ReturnType<typeof getUsageDeliveryRuntimePort>["requestSummarySpendRecovery"];
 }
 
 /**
@@ -134,10 +129,10 @@ export class ContinuousChatSpendMeter {
 		owners: ContinuousChatSpendOwnerPort = { own: ownProcessOwner, judge: judgeOwner },
 		fs?: FaultableFs,
 		journal: ContinuousChatSpendJournalPort = {
-			read: readSummarySpendReceipt,
-			acknowledge: acknowledgeSummarySpend,
-			cancelUndispatched: cancelUndispatchedSummarySpend,
-			requestRecovery: requestSummarySpendRecovery,
+			read: (...args) => getUsageDeliveryRuntimePort().readSummarySpendReceipt(...args),
+			acknowledge: (...args) => getUsageDeliveryRuntimePort().acknowledgeSummarySpend(...args),
+			cancelUndispatched: (...args) => getUsageDeliveryRuntimePort().cancelUndispatchedSummarySpend(...args),
+			requestRecovery: (...args) => getUsageDeliveryRuntimePort().requestSummarySpendRecovery(...args),
 		},
 		billing?: SpendBilling,
 	) {

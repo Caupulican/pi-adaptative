@@ -1,12 +1,8 @@
 import { collaborationLaneId } from "../collaboration/job-record.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
-import { type LaneWorkerRefusal, laneWorkerRefusalSkipReason } from "../model-capability.ts";
+import { type LaneWorkerRefusal, laneWorkerRefusalSkipReason } from "../models/model-capability.ts";
 
-/**
- * Dependencies for {@link dispatchCollaborationWorker}, injected from the construction site
- * (`RuntimeBuilder`) so the adapter itself stays a small, unit-testable, faux-tool-driven module
- * with no direct dependency on `AgentSession`/`ExtensionRunner`/`BackgroundLaneController`.
- */
+/** Dependencies for {@link dispatchCollaborationWorker}, injected from the construction site (`RuntimeBuilder`) so the adapter itself stays a small, unit-testable, faux-tool-driven module with no direct dependency on `AgentSession`/`ExtensionRunner`/`BackgroundLaneController`. */
 export interface CollaborationDispatchDeps {
 	/** Look up a registered tool by name -- the SAME seam the model's own tool calls resolve
 	 * through (`AgentSession.getToolDefinition` -> `RuntimeBuilder.getToolDefinition`). `undefined`
@@ -17,46 +13,20 @@ export interface CollaborationDispatchDeps {
 	 * (`ExtensionRunner.createContext()`) -- safe to invoke from the goal/idle path, outside any
 	 * live model turn. */
 	createExtensionContext: () => ExtensionContext;
-	/**
-	 * Confirm that the collaboration extension's caller-chosen lane id (reconstructed below from the
-	 * `fire_task` result's `details.job`) was durably registered by the host. The returned id is
-	 * identity-preserving and is the same value `Requirement.boundLaneId` uses.
-	 */
+	/** Confirm that the collaboration extension's caller-chosen lane id (reconstructed below from the `fire_task` result's `details.job`) was durably registered by the host. The returned id is identity-preserving and is the same value `Requirement.boundLaneId` uses. */
 	resolveManagedLaneId: (callerLaneId: string) => string | undefined;
 	/** Active goal id, threaded onto the `fire_task` call so the dispatched lane is goal-tagged
 	 * (`ManagedLaneEvent.goalId`) -- `undefined` when no goal is active (dispatch still proceeds;
 	 * the resulting lane is simply untagged). */
 	getGoalId: () => string | undefined;
-	/**
-	 * Worktree-sync lane-first dispatch (opt-in -- wired ONLY inside `runtime-builder.ts`'s
-	 * `worktreeSync.enabled` block, via the engine's `createLane`): when present, `dispatchCollaborationWorker`
-	 * creates a fresh worktree-sync lane for this requirement BEFORE issuing any `fire_task` call, so
-	 * a creation refusal aborts cleanly before any collaboration/pane side effect ever runs -- never a
-	 * half-made lane, never a fabricated worktree. On success the dispatched agent's `cwd` is the new
-	 * lane worktree and it carries `worktreeLane` (threaded to the collaboration extension's launch profile --
-	 * see `launch-profile.ts`'s `buildLaunchProfileFlags`). Absent dep -> existing byte-identical
-	 * `params.agents` (no `cwd`/`worktreeLane`), exactly as before this field existed.
-	 */
+	/** Worktree-sync lane-first dispatch (opt-in -- wired ONLY inside `runtime-builder.ts`'s `worktreeSync.enabled` block, via the engine's `createLane`): when present, `dispatchCollaborationWorker` creates a fresh worktree-sync lane for this requirement BEFORE issuing any `fire_task` call, so a creation refusal aborts cleanly before any collaboration/pane side effect ever runs -- never a half-made lane, never a fabricated worktree. On success the dispatched agent's `cwd` is the new lane worktree and it carries `worktreeLane` (threaded to the collaboration extension's launch profile -- see `launch-profile.ts`'s `buildLaunchProfileFlags`). Absent dep -> existing byte-identical `params.agents` (no `cwd`/`worktreeLane`), exactly as before this field existed. */
 	createLaneWorktree?: (args: {
 		goalId?: string;
 		requirementId: string;
 	}) => Promise<{ laneKey: string; worktreePath: string } | { skipReason: string }>;
-	/**
-	 * Release a lane `createLaneWorktree` created when the dispatch then fails (opt-in, wired next to
-	 * `createLaneWorktree`). The lane is freshly created and clean, so the engine's own release (no
-	 * discard confirmation) removes it; a lane that somehow holds work is kept by that same rule. Every
-	 * failure after creation calls this, so a failed dispatch never leaves a lane behind. Resolves
-	 * `undefined` when the lane is gone, else the refusal code that kept it.
-	 */
+	/** Release a lane `createLaneWorktree` created when the dispatch then fails (opt-in, wired next to `createLaneWorktree`). The lane is freshly created and clean, so the engine's own release (no discard confirmation) removes it; a lane that somehow holds work is kept by that same rule. Every failure after creation calls this, so a failed dispatch never leaves a lane behind. Resolves `undefined` when the lane is gone, else the refusal code that kept it. */
 	releaseLaneWorktree?: (laneKey: string) => Promise<string | undefined>;
-	/**
-	 * Lane-worker capability eligibility (opt-in -- wired only from `runtime-builder.ts`, backed by
-	 * `AgentSession.getLaneWorkerRefusal`): checked FIRST, before `createLaneWorktree`, so an
-	 * ineligible model's dispatch is refused before any lane/pane side effect ever runs. This is the
-	 * parent's best-effort check only -- the dispatched child session refuses authoritatively at its
-	 * own startup (main.ts) regardless of what the parent decides here. The dep evaluates the model the
-	 * CHILD will resolve, not the parent's. Absent dep -> no capability check runs.
-	 */
+	/** Lane-worker capability eligibility (opt-in -- wired only from `runtime-builder.ts`, backed by `AgentSession.getLaneWorkerRefusal`): checked FIRST, before `createLaneWorktree`, so an ineligible model's dispatch is refused before any lane/pane side effect ever runs. This is the parent's best-effort check only -- the dispatched child session refuses authoritatively at its own startup (main.ts) regardless of what the parent decides here. The dep evaluates the model the CHILD will resolve, not the parent's. Absent dep -> no capability check runs. */
 	evaluateWorkerLaneRefusal?: () => LaneWorkerRefusal | undefined | Promise<LaneWorkerRefusal | undefined>;
 }
 
@@ -71,14 +41,7 @@ interface CollaborationGuardResultDetails {
 	guard?: { allowed?: boolean };
 }
 
-/**
- * Structurally dispatch ONE persistent collaboration worker agent for a single goal requirement, by
- * invoking the SAME `pi_collaboration` `fire_task` tool call the model itself would make. Core
- * -- not model discretion -- decides WHEN this fires (the goal tool's `dispatchTarget:"collaboration"`
- * routing gates the call). The extension derives an immutable child profile from the parent's
- * admitted worker surface and reserves it durably before launch; no separate approval handshake is
- * involved. Any launch failure is surfaced through the existing `dispatchSkipReason` contract.
- */
+/** Structurally dispatch ONE persistent collaboration worker agent for a single goal requirement, by invoking the SAME `pi_collaboration` `fire_task` tool call the model itself would make. Core -- not model discretion -- decides WHEN this fires (the goal tool's `dispatchTarget:"collaboration"` routing gates the call). The extension derives an immutable child profile from the parent's admitted worker surface and reserves it durably before launch; no separate approval handshake is involved. Any launch failure is surfaced through the existing `dispatchSkipReason` contract. */
 export async function dispatchCollaborationWorker(
 	deps: CollaborationDispatchDeps,
 	args: { requirementId: string; instructions: string },

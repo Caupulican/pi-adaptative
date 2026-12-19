@@ -9,7 +9,7 @@ import type { AgentTool } from "../kernel/types.ts";
 import { HF_TRANSFORMERS_PROVIDER, OLLAMA_PROVIDER } from "./models/local-registration.ts";
 import { isLoopbackModelEndpoint, isPrivateNetworkModelEndpoint } from "./models/model-endpoint.ts";
 import { formatModelRef } from "./models/model-identity.ts";
-import type { RequestAuth } from "./request-auth.ts";
+import type { RequestAuth } from "./models/request-auth.ts";
 
 export interface LocalPrefixWarmControllerDeps {
 	getStreamFn(): StreamFn;

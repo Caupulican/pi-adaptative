@@ -1,5 +1,11 @@
 import { strictCanonicalDigest } from "../../../kernel/canonical.ts";
 import type { DecisionEngineCapabilities } from "../../../kernel/decision/capabilities.ts";
+import type { DecisionOptions, SemanticDecisionEngine } from "../../../kernel/decision/engine.ts";
+import {
+	createDecisionEvaluation,
+	type DecisionEvaluation,
+	type DecisionResult,
+} from "../../../kernel/decision/evaluation.ts";
 import {
 	DEFAULT_NOUL_BAND_THRESHOLDS,
 	isNoulProbability,
@@ -8,14 +14,12 @@ import {
 	noulCertainty,
 } from "../../../kernel/decision/noul.ts";
 import type { DecisionProgram } from "../../../kernel/decision/program.ts";
+import { DecisionEngineProtocolError } from "../../../kernel/decision/protocol-error.ts";
 import { YES_NO_BANDS } from "../../../kernel/decision/thresholds.ts";
 import type { SystemOneReceipt } from "../../review/system-one-review-port.ts";
 import type { JevAdapter } from "../../system-one/adapter.ts";
 import { SYSTEM_ONE_PINNED_MODEL } from "../../system-one/catalog.ts";
 import { type PreparedJevRequest, prepareJevState, type SystemOneRequestTier } from "../../system-one/config.ts";
-import type { DecisionOptions, SemanticDecisionEngine } from "../engine.ts";
-import { createDecisionEvaluation, type DecisionEvaluation, type DecisionResult } from "../evaluation.ts";
-import { DecisionEngineProtocolError } from "../protocol-error.ts";
 
 export class TypeSafeSystemOneDecisionEngine implements SemanticDecisionEngine {
 	readonly id = "typesafe-system-one";

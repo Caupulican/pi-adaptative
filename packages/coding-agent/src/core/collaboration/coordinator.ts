@@ -4,7 +4,7 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import { judgeOwner } from "../../kernel/reliability/owner-identity.ts";
 import { WorkerDirectoryAdmission } from "../delegation/worker-directory-admission.ts";
 import type { ManagedLaneEvent } from "../extensions/managed-lane-records.ts";
-import { WORKER_CAPABILITY_INSUFFICIENT_SKIP_REASON } from "../model-capability.ts";
+import { WORKER_CAPABILITY_INSUFFICIENT_SKIP_REASON } from "../models/model-capability.ts";
 import {
 	type CollaborationBackend,
 	CollaborationBackendError,

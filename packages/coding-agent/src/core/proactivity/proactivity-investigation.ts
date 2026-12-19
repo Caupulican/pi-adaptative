@@ -12,8 +12,8 @@ import { estimateProviderRequestTokens } from "../../kernel/provider-request-est
 import type { TimerPort } from "../../kernel/timer-port.ts";
 import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { createLaneToolSurface, type LaneToolSurface } from "../autonomy/lane-tool-surface.ts";
 import { LaneMemoryCapacityTracker } from "../delegation/lane-memory-capacity.ts";
+import { createLaneToolSurface, type LaneToolSurface } from "../execution/lane-tool-surface.ts";
 import type { MemoryReadReceipt, WorkerMemoryReadOptions } from "../memory/worker-memory-tools.ts";
 import { usageDeltaFromProviderUsage } from "../orchestration/attempt-usage.ts";
 import { costCeilingUsd } from "../orchestration/risk-budget.ts";

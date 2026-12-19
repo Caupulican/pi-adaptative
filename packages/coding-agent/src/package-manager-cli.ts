@@ -1,6 +1,6 @@
 import chalk from "chalk";
 import { DefaultPackageManager } from "./core/package-manager.ts";
-import { SettingsManager } from "./core/settings-manager.ts";
+import { SettingsManager } from "./core/settings/settings-manager.ts";
 import {
 	APP_NAME,
 	detectInstallMethod,

@@ -5,16 +5,16 @@
  * (`wrapToolWithReadScope`), so the same read gets the same verdict wherever it runs, in every execution mode.
  */
 
+import type { HarnessCapability } from "../../kernel/capability-contract.ts";
 import { findRepositoryGitPaths } from "../../kernel/path-scope.ts";
-import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
-import { AgentToolPolicyDeniedError } from "../../kernel/types.ts";
-import { toolPathSpellings } from "../../kernel/utils/paths.ts";
-import type { HarnessCapability } from "../orchestration/contracts.ts";
 import {
 	requiredEnvelopeCapabilities,
 	resolveToolCallPathAccess,
 	type ToolCallFacts,
-} from "../tool-capability-policy.ts";
+} from "../../kernel/tool-contracts/tool-capability-policy.ts";
+import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
+import { AgentToolPolicyDeniedError } from "../../kernel/types.ts";
+import { toolPathSpellings } from "../../kernel/utils/paths.ts";
 import { type EnvelopeScopedTool, extractToolPathArguments } from "./envelope-enforcement.ts";
 import { readScopeRefusal, type SessionReadScope } from "./session-read-scope.ts";
 

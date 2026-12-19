@@ -36,6 +36,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 
 | Module | What it owns |
 |---|---|
+| `kernel/acquisition-contracts.ts` | Pure Layer 0 constants and structural contracts replacing L2B -> L3 acquisition, worktree-sync, and toolkit metadata edges. |
 | `kernel/agent-loop.ts` | Agent loop that works with AgentMessage throughout. |
 | `kernel/agent.ts` | (no header comment) |
 | `kernel/assistant-answer.ts` | Assistant answer text for terminal results, including legacy responses without phase metadata. |
@@ -50,6 +51,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/chat-constants.ts` | Shared chat constants module relocated into its owning architectural layer. |
 | `kernel/cli-command-ids.ts` | Dependency-free subcommand literals dispatched directly by the CLI shim before loading the session program. |
 | `kernel/closing-request.ts` | Selects the input that owns a request, builds tool-free contexts, and deduplicates closing instructions. |
+| `kernel/codemode-contracts.ts` | Pure L0 CodeMode constants, minimal AST contracts, and script-parser port for L2A consumers. |
 | `kernel/committed-tool-receipt.ts` | Literal evidence the host published for one tool-free completion report. |
 | `kernel/comms-records.ts` | Machine records the host sends a model, one canonical record per fact and a tagged line as its model view. |
 | `kernel/compaction/branch-summarization.ts` | Branch summarization for tree navigation. |
@@ -62,31 +64,48 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/compaction/token-budget.ts` | Plan by character count until measured provider usage can calibrate the live context window. |
 | `kernel/compaction/utils.ts` | Shared utilities for compaction and branch summarization. |
 | `kernel/compaction/verification.ts` | (no header comment) |
+| `kernel/context-contracts.ts` | Pure L0 context, session-standing, notice, tool-output-fidelity, and runtime ports for L2A consumers. |
 | `kernel/cost-contracts.ts` | Pure L0 accounting, usage-ledger identity, billing-kind, and request-spend-budget contracts. |
 | `kernel/cost-guard.ts` | Proactive per-turn token cost guard (Hermes-parity superiority item #34). |
 | `kernel/cowork-contracts.ts` | Pure Layer 0 contracts for live cowork review state, verdict events, settings, and managed window handles. |
 | `kernel/decision/capabilities.ts` | Shared capabilities module relocated into its owning architectural layer. |
 | `kernel/decision/confidence.ts` | Shared confidence module relocated into its owning architectural layer. |
+| `kernel/decision/engine.ts` | (no header comment) |
+| `kernel/decision/evaluation.ts` | (no header comment) |
 | `kernel/decision/noul.ts` | Noul is P(the proposition is true), a number in [0, 1]. |
 | `kernel/decision/primitives.ts` | Shared primitives module relocated into its owning architectural layer. |
 | `kernel/decision/program.ts` | Shared program module relocated into its owning architectural layer. |
+| `kernel/decision/protocol-error.ts` | Decision Engine Protocol Error. |
+| `kernel/decision/receipt-contract.ts` | Pure L0 usage-receipt and semantic-response error contracts shared between `kernel/decision/`, `core/review/`, and L2A/L3 accounting consumers. |
 | `kernel/decision/thresholds.ts` | Where every System One answer decides: the one table of cuts, and the readers that apply them. |
 | `kernel/degenerate-assistant-text.ts` | (no header comment) |
+| `kernel/delegation-contracts.ts` | Structural Layer 0 contracts replacing L2B -> L3 `core/delegation/*` and `core/bots/*` type/constant edges without pulling delegation runtime modules into L0 or L2B. |
 | `kernel/diagnostics.ts` | Resource loading diagnostics and first-wins name collisions. |
 | `kernel/event-bus.ts` | Shared event bus module relocated into its owning architectural layer. |
 | `kernel/execution-context.ts` | (no header comment) |
 | `kernel/execution-environment.ts` | Environment names follow the execution backend, independently of path or shell syntax. |
 | `kernel/execution-paths.ts` | (no header comment) |
+| `kernel/extension-contracts.ts` | Pure L0 extension, tool-definition, memory-provider, and audit contracts for lower layers. |
 | `kernel/fast-mode.ts` | Shared fast mode module relocated into its owning architectural layer. |
 | `kernel/footer-data-contract.ts` | Read-only footer data for extensions: the provider's mutators (statuses, provider count, dispose) stay host-side. |
+| `kernel/git-shell-lexer.ts` | Quote-aware split of a shell command into simple segments. |
+| `kernel/goal-contracts.ts` | Pure L0 goal-state contracts shared by context, compaction, and goals without upward edges. |
+| `kernel/goal-policy-contracts.ts` | Structural Layer 0 contracts replacing L2B -> L3 `core/goals/*` and `core/objective-execution/*` type/constant edges without pulling goal/objective runtimes into L0 or L2B. |
 | `kernel/harness-composition-model.ts` | Finite L0 composition model of the harness across turn phase, prompt-prefix custody epoch, speculative idle compaction prep, deferred SkillVault updates, bounded swarm handoff depth, non-blocking TUI overlays, durable cowork review blocks, and crash recovery. |
 | `kernel/harness-environment.ts` | Shared harness environment module relocated into its owning architectural layer. |
 | `kernel/harness-log.ts` | The harness's own log: what it decided and why, so the harness can be improved from evidence. |
+| `kernel/harness-notice-contracts.ts` | Pure Layer 0 contracts, types, and inspection helpers for harness notices. |
+| `kernel/hooks.ts` | Public Execution-Integrity Substrate SDK. |
 | `kernel/host-event-stamp.ts` | (no header comment) |
 | `kernel/human-input-activity.ts` | Shared human input activity module relocated into its owning architectural layer. |
 | `kernel/human-input-request.ts` | Shared human input request module relocated into its owning architectural layer. |
 | `kernel/index.ts` | (no header comment) |
+| `kernel/interface-text-port.ts` | Layer 0 port for active interface text and English catalogue access. |
 | `kernel/isolated-completion.ts` | Pure Layer 0 contracts for isolated child completions, provider admission refusals, and interrupted stop-reason checks. |
+| `kernel/l2a-policy-ports.ts` | Pure L0 policy, reporting-admission, trace, and completion ports consumed by L2A without L2B/L3/L4 edges. |
+| `kernel/l2b-context-ports.ts` | Structural Layer 0 ports and contracts replacing L2B -> L2A context/memory/learning type edges. |
+| `kernel/l2b-runtime-ports.ts` | Pure L0 structural contracts and runtime port registry replacing L2B -> L2A/L3/L4/L5 edges. |
+| `kernel/l2b-tool-ports.ts` | Structural Layer 0 ports, pure constants, and minimal contracts replacing L2B -> L4/L5 type/constant edges without pulling outer surfaces or session facades into L0 or L2B. |
 | `kernel/leader-action.ts` | Validated requests a restricted remote leader may return to its owning hub. |
 | `kernel/legacy-path-alias-legend.ts` | Sanitizes retained legacy (pre-`excludesLocalShell`) `path_alias_legend` records across every model-facing transcript reader so alias entries backed solely by excluded local-only `!!` shell rows (`excludeFromContext: true`) or bare assistant alias echoes never leak onto the wire. |
 | `kernel/lifecycle-settlement.ts` | Attempt every lifecycle terminal, together by default or in settlement order, then preserve their failures. |
@@ -104,6 +123,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/model-output-json.ts` | Recover one JSON object from the response shapes commonly produced by tool-less model calls. |
 | `kernel/node.ts` | (no header comment) |
 | `kernel/observer-dispatch.ts` | Owns membership and synchronous delivery for independent observers. |
+| `kernel/orchestration-contracts.ts` | Structural Layer 0 contracts replacing L2B -> L3 `core/orchestration/*` and `core/operator-projection/*` type/constant edges without pulling execution runtime modules into L0 or L2B. |
 | `kernel/outbox-machine.ts` | Shared outbox claim-effect-settle state reducer. |
 | `kernel/outbox-model.ts` | Finite model of the durable outbox claim-effect-settle protocol. |
 | `kernel/outbox.ts` | Record-before-effect: a durable claim, then the effect, then a durable settle. |
@@ -111,11 +131,15 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/owner-input-stamp.ts` | Stamps an agent message with the identity of the owner input it carries as a non-enumerable symbol property, and reads that identity back. |
 | `kernel/path-alias-legend.ts` | Portable path-alias syntax, model-facing deltas and cumulative frame rendering. |
 | `kernel/path-scope.ts` | Shared path scope module relocated into its owning architectural layer. |
+| `kernel/peer-review-contracts.ts` | Pure Layer 0 constants and structural contracts replacing L2B -> L3 `core/expert-routing/*` and `core/model-router/*` type/constant edges. |
+| `kernel/plan-contracts.ts` | Structural Layer 0 contracts replacing L2B -> L3 `core/plan/*` type/constant edges without pulling plan graph execution modules into L0 or L2B. |
 | `kernel/prefix-fold.ts` | Folds over conversation arrays that resume where they stopped. |
 | `kernel/preflight.ts` | Cancel a caller's read-only preflight wait without abandoning rejection handling or canceling shared provisioning. |
+| `kernel/presentation-contracts.ts` | Pure Layer 0 presentation contracts shared across L3/L4 runtime modules and L5 presentation. |
 | `kernel/process-identity.ts` | Cross-process identity carried by managed child sessions. |
 | `kernel/process-liveness.ts` | Shared process liveness module relocated into its owning architectural layer. |
 | `kernel/project-instruction-isolation.ts` | Shared project instruction isolation module relocated into its owning architectural layer. |
+| `kernel/provider-admission-refusal.ts` | (no header comment) |
 | `kernel/provider-display-names.ts` | Shared provider display names module relocated into its owning architectural layer. |
 | `kernel/provider-message-projection.ts` | Retains accepted per-message provider conversion within a single request scope. |
 | `kernel/provider-prompt-contracts.ts` | Import-free owner for recurring provider contracts. |
@@ -143,6 +167,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/risk-classifier.ts` | Shared risk classifier module relocated into its owning architectural layer. |
 | `kernel/run-admission.ts` | A session host's refusal of a run at its start (`AgentSessionConfig.admitRun`), and how the session's own loops read it: no turn ran, so a goal's continuation neither counts the pass nor stops the goal on it, and the host that refused takes the work up again once its cause clears. |
 | `kernel/sealed-directives.ts` | Sealed directives: the few standing rules the owner wants every agent in every role to hold, for any kind of work, stated once here and written into the front of every provider request's system prompt at the one place agent requests are composed (`materializeContextPlan` in `provider-request-planner.ts`), and at the fe |
+| `kernel/session-contracts.ts` | Pure Layer 0 session contracts, event/outcome shapes, and narrow structural ports shared across execution runtime and domain modules without importing the `AgentSession` facade. |
 | `kernel/session-entry-index.ts` | Shared session entry index module relocated into its owning architectural layer. |
 | `kernel/session-mutation-queue.ts` | Central fence-and-queue helpers for session mutations in `core/` when an asynchronous background append (e.g. |
 | `kernel/session-work-state.ts` | Canonical session work state projection and predicates. |
@@ -193,6 +218,8 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/session/worker-project-enrollment.ts` | (no header comment) |
 | `kernel/session/worker-storage-identity.ts` | (no header comment) |
 | `kernel/session/worker-transcript-reference.ts` | Canonical, path-free references to a worker transcript's immutable birth identity. |
+| `kernel/settings-contracts.ts` | Pure L0 settings schema types, learning-policy defaults, and directory profile root hashing for L2A. |
+| `kernel/slash-commands.ts` | (no header comment) |
 | `kernel/source-info.ts` | Shared source info module relocated into its owning architectural layer. |
 | `kernel/spawned-usage.ts` | Shared spawned usage module relocated into its owning architectural layer. |
 | `kernel/storage/atomic-file.ts` | Shared atomic-file helper: a single lock+tmp+rename implementation reused by every on-disk store that does a read-modify-write against a JSON/text file. |
@@ -220,13 +247,20 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/tool-contracts/lookup-tool-name.ts` | The read-only batch lookup tool: several independent reads, listings, git reads and searches in one call. |
 | `kernel/tool-contracts/ls.ts` | TypeBox schema and result types for the directory-listing `ls` tool. |
 | `kernel/tool-contracts/nested-tool-call-contracts.ts` | Pure Layer 0 contracts for tool calls made from inside another admitted tool call. |
+| `kernel/tool-contracts/output-fidelity-contracts.ts` | Pure Layer 0 contracts for producer clipping and output-reduction metadata. |
 | `kernel/tool-contracts/output-reduction-types.ts` | How hard a reducer may cut. |
 | `kernel/tool-contracts/persisted-output-mask.ts` | Shared persisted output mask module relocated into its owning architectural layer. |
 | `kernel/tool-contracts/plan-tool-name.ts` | A directing session's one call that turns a goal into a running graph of steps. |
+| `kernel/tool-contracts/read-line-window.ts` | Pure Layer 0 character-window continuation helpers for the `read` tool. |
 | `kernel/tool-contracts/read-only-shell-commands.ts` | Shell builtin and verification command rules used by the read-only policy walk. |
 | `kernel/tool-contracts/read-only-shell-policy.ts` | Pure read-only shell command policy and filesystem-effect classifier. |
+| `kernel/tool-contracts/schema-contracts.ts` | Pure Layer 0 input/details schemas for core file and script tools (`edit`, `find`, `grep`, `python`, `read`). |
+| `kernel/tool-contracts/search-contracts.ts` | Pure Layer 0 bounded FIFO concurrency pool helpers shared across L2B, L3, and L5 search/codemode modules. |
 | `kernel/tool-contracts/shell-command-parser.ts` | Pure POSIX/PowerShell command tokenizer and structural AST parser. |
+| `kernel/tool-contracts/tool-capability-policy.ts` | Layer 0 tool capability policy catalogue and pure requirement resolvers. |
 | `kernel/tool-contracts/tool-execution-wrapper.ts` | Pure tool execution decorator wrapping argument checks and result hooks. |
+| `kernel/tool-contracts/tool-helper-contracts.ts` | Pure Layer 0 tool constants, panel shapes, skill-audit token helpers, and batch binder shared across layers. |
+| `kernel/tool-contracts/tool-names.ts` | Pure Layer 0 tool name constants and read/write action partitions shared across capability policy and domain modules without upward layer edges. |
 | `kernel/tool-contracts/write.ts` | TypeBox schema for the file-writing `write` tool. |
 | `kernel/tool-failure-code.ts` | (no header comment) |
 | `kernel/tool-failure-ledger-record.ts` | (no header comment) |
@@ -246,8 +280,10 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/transient-record-decision.ts` | (no header comment) |
 | `kernel/transient-records.ts` | (no header comment) |
 | `kernel/turn-origin-stamp.ts` | Where a message that can open or steer a turn came from, recorded where it enters the session and never classified afterwards. |
+| `kernel/turn-origin.ts` | Layer 0 origin authority model for every message that can open or steer a turn. |
 | `kernel/types.ts` | (no header comment) |
 | `kernel/usage-components.ts` | Captures an actual provider response's usage as an independent usage component and defines the error for a host usage-retention failure. |
+| `kernel/usage-delivery-contracts.ts` | Pure L0 usage-delivery, completion-accounting, and summary-spend journal ports for L2A consumers. |
 | `kernel/usage-wake-record.ts` | The record a session keeps of how a usage-limit wait ended, so a stop the wait already answered is not waited out again after a restart or by the host that opens a closed bot's session for it. |
 | `kernel/usage.ts` | (no header comment) |
 | `kernel/utils/bounded-value.ts` | One primitive for required, trimmed durable text fields shared across control-plane stores. |
@@ -270,7 +306,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/worker-control-stamp.ts` | The typed identity of a message the host wrote into a worker's transcript: a mailbox control message (`steer`, `follow_up`) or the attempt's task prompt (`task`). |
 | `kernel/worker-outcome-contract.ts` | The Outcome contract: one bounded, versioned record of how a unit of delegated work ended, computed by host code from durable facts and never from model prose. |
 
-233 kernel modules, 176 with a header comment.
+269 kernel modules, 208 with a header comment.
 
 ## Controller and session modules (packages/coding-agent/src/core)
 
@@ -281,7 +317,6 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `agent-session-composition.ts` | no | Factory builders for the session coordinator's operator projection, worker supervision, project rules, adaptive-runtime attachment, context-composition dashboard report, and toolkit execution. |
 | `agent-session-contracts.ts` | no | (no header comment) |
 | `agent-session-delegation-facade.ts` | no | Thin query, snapshot, and delegation facade base class for {@link AgentSession}. |
-| `agent-session-edge.ts` | no | The edge, bound to one session: grants live on the branch, and permission checks settle from the authority available to the run. |
 | `agent-session-events.ts` | no | Agent-event routing for the session coordinator: the handler every agent event reaches (extension delivery, persistence, the routed-turn flush, reflection and goal hooks, and the end-of-run cleanups), the bridge that fires each event into the extension runner, and the warning emitter the coordinator's observers share. |
 | `agent-session-guards.ts` | no | Guard handlers the agent loop fires into the session: a runaway stop (a bounded harness guard ended a run) and a tool-validation escalation (repeated identical validation failures). |
 | `agent-session-message-delivery.ts` | no | Delivery of custom and user messages into the session coordinator: a message is steered into a running turn, queued for the next turn, run as a turn of its own, or appended to the transcript, decided under the runtime admission lease. |
@@ -292,9 +327,6 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `agent-session-work-state.ts` | no | Work state of the session coordinator: derives whether the session is busy, blocked, done or faulted in liveness from its foreground, worker, tool, evaluation and goal owners, runs the watchdog that recovers or blocks an orphaned objective, and holds the wait on running workers. |
 | `agent-session.ts` | no | Public coordinator facade for {@link AgentSession}. |
 | `background-lane-controller.ts` | no | Execution-plane coordinator for goal continuation, research, managed lanes, worker delegation, and model fitness. |
-| `background-tool-task-controller.ts` | no | (no header comment) |
-| `bash-execution-controller.ts` | no | Standalone bash-command execution (the `/bash` path + extension-driven bash). |
-| `billing-failover-controller.ts` | no | (no header comment) |
 | `compaction-controller.ts` | no | (no header comment) |
 | `cost-guard-controller.ts` | no | Stateful foreground cost-guard owner. |
 | `durable-custom-message-turn-controller.ts` | no | (no header comment) |
@@ -322,11 +354,10 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `session-cache-controller.ts` | no | A session's prompt-cache controller: the foreground's side of the lane guard (`CacheLaneGuard` holds custody, knowledge, observations and worker conversations' guard), cold-moment transitions, and cache-priced objective executor selection. |
 | `session-edge-intent-controller.ts` | no | Owner request classification, optional-tool intent checkpointing, rule-authority and local-commit delivery bindings, model-pool policy updates, and session edge grants. |
 | `session-runtime-admission-controller.ts` | no | Adapts session lifetime and resource mutation to the shared runtime generation admission owner. |
-| `session-semantic-plane-controller.ts` | no | Session semantic-plane health recorder, evaluation-recording decision-engine wrapper, and lazy SQLite decision-ledger lifecycle. |
 | `session-system-prompt-controller.ts` | no | (no header comment) |
 | `session-unsettled-ladder-controller.ts` | no | Post-turn answer claim verification, owner and worker unsettled-item queues, owner follow-up recording, and goal-completion owner decisions. |
 | `tool-gate-controller.ts` | no | Agent tool-call gate: model-router escalation, autonomy gating, extension tool hooks, and the untrusted-content output boundary. |
 | `tool-protocol-controller.ts` | no | (no header comment) |
 
-51 modules, 2 with a test file of the same name.
+46 modules, 2 with a test file of the same name.
 

@@ -4,6 +4,7 @@
 import { realPathIdentity } from "../../kernel/path-scope.ts";
 import { isProcessAlive } from "../../kernel/process-liveness.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
+import { entryTurnOrigin } from "../../kernel/turn-origin.ts";
 import { type ChannelBatchRecord, ChannelJournal, DAY_MS, digest } from "../channels/channel-journal.ts";
 import { readChannelReply } from "../channels/channel-message.ts";
 import {
@@ -18,7 +19,6 @@ import type { PersistentBotTeamStore } from "../delegation/persistent-bot-team-s
 import { isEmergencyStopEngaged, subscribeEmergencyStop } from "../provider-admission/emergency-stop.ts";
 import { routineBotOccurrenceRef } from "../routines/routine-bot-reference.ts";
 import { cleanRedactBound } from "../security/secret-text.ts";
-import { entryTurnOrigin } from "../turn-origin.ts";
 import { type BotPhoneCommand, readBotInbox, refuseBotInboxMessage } from "./bot-inbox.ts";
 import type { BotSessionEntry } from "./bot-session-load.ts";
 

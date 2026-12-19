@@ -4,13 +4,12 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { join } from "node:path";
 import { isPathWithinScope, safeRealpathSync } from "../../kernel/path-scope.ts";
-import type { AgentSession } from "../agent-session.ts";
-import { getDirectoryResourceProfileInfo } from "../settings/settings-rules.ts";
-import type { SkillInspectResult } from "../skill-repair.ts";
+import { directoryResourceProfileHash } from "../../kernel/settings-contracts.ts";
+import type { SkillInspectResult } from "../context/skill-repair.ts";
 import { stateFile } from "../storage/agent-paths.ts";
 import { getAgentDir, getPackageDir } from "../storage/runtime-config.ts";
 import type { AutoLearnHandoffStore } from "./auto-learn-handoff-store.ts";
-import type { AutoLearnReportEntry } from "./auto-learn-proposals.ts";
+import type { AutoLearnProposalSet, AutoLearnReportEntry } from "./auto-learn-proposals.ts";
 import {
 	isSkillComparisonStudyId,
 	lookupSkillComparison,
@@ -36,7 +35,7 @@ export function exportAutoLearnComparison(input: {
 		!entry.subject
 	)
 		throw new Error("Select a held skill update with comparison evidence");
-	if (evidence.projectHash !== getDirectoryResourceProfileInfo(input.cwd, input.agentDir).hash)
+	if (evidence.projectHash !== directoryResourceProfileHash(input.cwd))
 		throw new Error("Skill comparison belongs to another project");
 	if (!baseline.ok) throw new Error(baseline.message);
 	if (!evidence.thinkingLevel) throw new Error("The held comparison has no thinking level; collect a fresh proposal");
@@ -83,8 +82,16 @@ export interface AutoLearnComparisonContext {
 	handoffs: AutoLearnHandoffStore;
 	tenantsDirectory: string;
 	cwdHash: string;
-	session: Pick<AgentSession, "sessionId" | "applyAutoLearnProposals"> & {
-		skillVault: Pick<AgentSession["skillVault"], "inspect">;
+	session: {
+		readonly sessionId: string;
+		applyAutoLearnProposals(
+			proposalSet: AutoLearnProposalSet,
+			runId: string,
+			options?: { reviewedSkillComparison?: boolean },
+		): Promise<readonly AutoLearnReportEntry[]>;
+		skillVault: {
+			inspect(name: string): SkillInspectResult;
+		};
 	};
 	cwd: string;
 	sourceCheckout?: string;

@@ -7,18 +7,21 @@ import {
 	type ExecutionContext,
 	type ExecutionPathAuthority,
 } from "../../kernel/index.ts";
+import { type CapabilityGatewayRef as CapabilityGateway, getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
+import { CODEMODE_PROMPT_TOOL_NAMES } from "../../kernel/l2b-tool-ports.ts";
+import type { ToolCapabilityManifest } from "../../kernel/orchestration-contracts.ts";
 import { LOOKUP_TOOL_NAME } from "../../kernel/tool-contracts/lookup-tool-name.ts";
 import type { NestedCallPurpose } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import type { ReadOnlyShellLaneScope } from "../../kernel/tool-contracts/read-only-shell-policy.ts";
-import { CODEMODE_PROMPT_TOOL_NAMES } from "../codemode/receipt.ts";
-import { type CapabilityGateway, CapabilityGatewayDeniedError } from "../orchestration/capability-gateway.ts";
-import type { ToolCapabilityManifest } from "../orchestration/contracts.ts";
+import {
+	requiredEnvelopeCapabilities,
+	type ToolCallFacts,
+} from "../../kernel/tool-contracts/tool-capability-policy.ts";
 import {
 	type CredentialExposureBoundary,
 	credentialToolLexicalBlockReason,
 	DENY_MODE_ESCALATION,
 } from "../secrets/credential-exposure-guard.ts";
-import { requiredEnvelopeCapabilities, type ToolCallFacts } from "../tool-capability-policy.ts";
 import { classifyYoloBoundary } from "./edge-policy.ts";
 import { evaluateToolGate } from "./gates.ts";
 import { readOnlyShellRefusal, WORKER_READ_ONLY_SHELL_VOICE } from "./read-only-shell-admission.ts";
@@ -367,7 +370,7 @@ export class LaneToolAdmission {
 		toolName: string,
 		args: unknown,
 	): BeforeToolCallResult {
-		if (error instanceof CapabilityGatewayDeniedError && error.status !== "budget_exhausted") {
+		if (getL2bRuntimePort().isCapabilityGatewayDeniedError(error) && error.status !== "budget_exhausted") {
 			const correction = error.reasonCode === "path_outside_scope" ? this.readCorrection(toolName, args) : undefined;
 			return {
 				...(correction ? { correction } : {}),
@@ -379,7 +382,7 @@ export class LaneToolAdmission {
 		// so a later report cannot turn exhausted authority or failed accounting into success, while
 		// sibling budget exhaustion does not abort work that has already paid its quota charge.
 		if (!signal?.aborted) {
-			if (error instanceof CapabilityGatewayDeniedError && error.status === "budget_exhausted") {
+			if (getL2bRuntimePort().isCapabilityGatewayDeniedError(error) && error.status === "budget_exhausted") {
 				this.budgetFailure ??= { error };
 			} else {
 				this.fatalFailure ??= { error };

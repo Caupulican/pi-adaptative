@@ -12,6 +12,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { isWorkerSession } from "../../kernel/boundary-ports.ts";
 import { CHAT_CONFIG_VERSION } from "../../kernel/chat-constants.ts";
 import {
 	isMissingFileError,
@@ -21,7 +22,6 @@ import {
 } from "../../kernel/storage/atomic-file.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { MessageInbox } from "../messaging/inbox.ts";
-import { isWorkerSession } from "../session-role.ts";
 import { appendBoundedJsonLineSync } from "../util/bounded-jsonl.ts";
 import { assertPrivateWindowsPath, ensurePrivateWindowsDirectory } from "../util/private-windows-state.ts";
 import { isNonNullObject } from "../util/value-guards.ts";

@@ -16,10 +16,10 @@
 
 import { tmpdir } from "node:os";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { englishText, type InterfaceText, interfaceText } from "../../kernel/interface-text-port.ts";
 import type { NestedCallPurpose } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import { getToolExecutionKey } from "../../kernel/tool-failure-memory.ts";
 import type { EdgeOperation } from "../autonomy/edge-policy.ts";
-import { englishText, type InterfaceText, interfaceText } from "../language/interface-text.ts";
 import {
 	askOperation,
 	askOperationBatch,

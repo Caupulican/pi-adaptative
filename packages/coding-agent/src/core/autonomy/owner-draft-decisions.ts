@@ -5,22 +5,31 @@
  * (`consumeOwnerApproval` in `agent-session-edge.ts`). A draft approved again stays approved and nothing is written.
  */
 
-import type { SessionEntry, SessionManager } from "../../kernel/node.ts";
-import { appendCommittedCustomEntry } from "../../kernel/session/session-append-receipt.ts";
-import { AgentToolPolicyDeniedError } from "../../kernel/types.ts";
 import {
-	type EdgeCall,
+	getL2bRuntimePort,
 	OUTWARD_DRAFT_CUSTOM_TYPE,
 	OUTWARD_DRAFT_STATE_CUSTOM_TYPE,
-	type OutwardDraftStateRecord,
-	outwardDraftStates,
-	outwardOperationsDigest,
-	ownerDraftView,
-} from "../agent-session-edge.ts";
-import type { OwnerDecisionBy, OwnerDraftDecisions } from "../channels/owner-channel-types.ts";
-import type { LiveRunOrigin } from "../turn-origin.ts";
-import type { EdgeOperation } from "./edge-policy.ts";
+	type OutwardDraftStateRecordRef as OutwardDraftStateRecord,
+} from "../../kernel/l2b-runtime-ports.ts";
+import type {
+	OwnerDecisionByRef as OwnerDecisionBy,
+	OwnerDraftDecisionsRef,
+	OwnerDraftViewRef,
+} from "../../kernel/l2b-tool-ports.ts";
+import type { SessionEntry, SessionManager } from "../../kernel/node.ts";
+import { appendCommittedCustomEntry } from "../../kernel/session/session-append-receipt.ts";
+import type { NestedCallPurpose } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
+import type { LiveRunOrigin } from "../../kernel/turn-origin.ts";
+import { AgentToolPolicyDeniedError } from "../../kernel/types.ts";
+import type { EdgeClass, EdgeOperation } from "./edge-policy.ts";
 import { ownerCallDigest } from "./owner-draft-rendering.ts";
+
+type EdgeCall = { readonly toolName: string; readonly args: unknown };
+type TypedOwnerDraftView = Omit<OwnerDraftViewRef, "classes" | "purpose"> & {
+	readonly classes: readonly EdgeClass[];
+	readonly purpose?: NestedCallPurpose;
+};
+type OwnerDraftDecisions = Omit<OwnerDraftDecisionsRef, "drafts"> & { drafts(): readonly TypedOwnerDraftView[] };
 
 export interface OwnerDraftDecisionDeps {
 	getBranch(): readonly SessionEntry[];
@@ -37,7 +46,7 @@ export function createOwnerDraftDecisions(deps: OwnerDraftDecisionDeps): OwnerDr
 		const liveRun = deps.getLiveRun?.();
 		const branch = deps.getBranch();
 		const nowMs = deps.now?.() ?? Date.now();
-		const drafts = outwardDraftStates(branch, liveRun?.origin.k === "owner-typed", {
+		const drafts = getL2bRuntimePort().outwardDraftStates(branch, liveRun?.origin.k === "owner-typed", {
 			...(liveRun ? { liveRun } : {}),
 			...(deps.isApprovalDeliveryPending
 				? { isApprovalDeliveryPending: (ref: string) => deps.isApprovalDeliveryPending?.(ref) === true }
@@ -62,7 +71,7 @@ export function createOwnerDraftDecisions(deps: OwnerDraftDecisionDeps): OwnerDr
 		return { draft, append };
 	};
 	return {
-		drafts: () => states().drafts.map(ownerDraftView),
+		drafts: () => states().drafts.map((state) => getL2bRuntimePort().ownerDraftView(state) as TypedOwnerDraftView),
 		approve(draftId, by, policy) {
 			const { draft, append } = decision(draftId, by);
 			if (!draft) return "absent";
@@ -104,7 +113,9 @@ export function registerOutwardDraftRelease(
 ): void {
 	if (!manager.getCustomEntriesOnBranch([OUTWARD_DRAFT_CUSTOM_TYPE]).length) return;
 	const pending = () =>
-		outwardDraftStates(manager.getBranch(), true).filter(({ state }) => state === "pending" || state === "approved");
+		getL2bRuntimePort()
+			.outwardDraftStates(manager.getBranch(), true)
+			.filter(({ state }) => state === "pending" || state === "approved");
 	const candidates = pending().filter(({ record }) => record.toolName === call.toolName);
 	if (!candidates.length) return;
 	const callDigest = ownerCallDigest(call.toolName, call.args);
@@ -114,7 +125,7 @@ export function registerOutwardDraftRelease(
 		if (record.callDigest !== undefined) {
 			if (record.callDigest === callDigest) ids.add(record.id);
 		} else {
-			legacyDigest ??= outwardOperationsDigest(call.toolName, readOperations());
+			legacyDigest ??= getL2bRuntimePort().outwardOperationsDigest(call.toolName, readOperations());
 			if (record.operationsDigest === legacyDigest) ids.add(record.id);
 		}
 	}

@@ -1,10 +1,10 @@
 import { expect, it, vi } from "vitest";
 import { AgentSessionWorkState } from "../src/core/agent-session-work-state.ts";
-import type { RunningAttemptWaitOutcome } from "../src/core/background-lane-deps.ts";
 import { DEFAULT_GOAL_WORKER_WAIT_MS } from "../src/core/goals/goal-continuation-defaults.ts";
 import { ObjectiveExecutionInterruptedError } from "../src/core/objective-execution/current-objective-execution.ts";
 import { ObjectiveWorkerWait } from "../src/core/objective-execution/objective-route-execution.ts";
 import { composeObjectiveRoute } from "../src/core/objective-execution/objective-route-policy.ts";
+import type { RunningAttemptWaitOutcome } from "../src/core/orchestration/background-lane-deps.ts";
 import type { AttemptRuntimeState } from "../src/core/orchestration/task-runtime-state.ts";
 import { harnessLog } from "../src/kernel/harness-log.ts";
 

@@ -15,12 +15,12 @@ import {
 	type BackgroundToolTaskControllerDeps,
 	type BackgroundToolTaskRecord,
 	type BackgroundToolTerminalDeliveryResult,
-} from "./background-tool-task-controller.ts";
+} from "./execution/background-tool-task-controller.ts";
 import {
 	BACKGROUND_TOOL_TASK_CUSTOM_TYPE,
 	BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE,
 	loadBackgroundToolTaskRecordsNewestFirst,
-} from "./background-tool-task-idempotency.ts";
+} from "./execution/background-tool-task-idempotency.ts";
 import type { TimerPort } from "./util/timer-port.ts";
 
 export interface SessionBackgroundToolTaskDeps {

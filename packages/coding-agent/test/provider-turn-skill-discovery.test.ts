@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { applyContextGc } from "../src/core/context-gc.ts";
+import { applyContextGc } from "../src/core/context/context-gc.ts";
 import { ProviderRequestContextController } from "../src/core/provider-request-context-controller.ts";
 
 const userTurn = (text: string) => [{ role: "user" as const, content: text, timestamp: 100 }];

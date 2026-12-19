@@ -1,8 +1,16 @@
+import {
+	type HarnessNoticeKind,
+	type HarnessNoticeObservation,
+	wordedNotice,
+} from "../../kernel/harness-notice-contracts.ts";
 import { expectedSessionAppendDurability } from "../../kernel/session/session-append-receipt.ts";
-import { type HarnessNoticeKind, type HarnessNoticeObservation, wordedNotice } from "../harness-notice.ts";
+import type {
+	ParentInputDelivery,
+	ParentInputDeliveryOptions,
+	ParentInputReceipt,
+} from "../orchestration/session-contracts.ts";
 import type { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
-import type { ParentInputDelivery, ParentInputDeliveryOptions, ParentInputReceipt } from "../parent-input-delivery.ts";
 import type { ParentWakeDelivery } from "../proactivity/proactivity-controller.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import { runtimeGenerationAdmission } from "../util/runtime-generation-admission.ts";

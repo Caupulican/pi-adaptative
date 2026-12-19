@@ -1,17 +1,16 @@
 /** Capture tool-output fidelity once, for stable summary leaves and on-demand inspection in zoom. */
 
 import {
+	getContextL2aRuntimePort,
+	type ToolOutputFidelityContract as ToolOutputFidelity,
+} from "../../kernel/context-contracts.ts";
+import {
 	LOOKUP_MAX_LABEL_CHARS,
 	LOOKUP_TOOL_NAME,
 	MAX_LOOKUP_REQUESTS,
 } from "../../kernel/tool-contracts/lookup-tool-name.ts";
 import { formatStructuredOutputCounts } from "../../kernel/tool-contracts/output-reduction-types.ts";
 import { getToolResultArtifactIds } from "../context/context-tool-result.ts";
-import {
-	parseToolOutputFidelity,
-	type ToolOutputFidelity,
-	toolOutputFidelityFromResult,
-} from "../tools/tool-output-fidelity.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 
 interface LookupSectionReceipt {
@@ -49,7 +48,7 @@ function withLookupSections(
 			index > MAX_LOOKUP_REQUESTS
 		)
 			continue;
-		const producer = parseToolOutputFidelity(item.producer);
+		const producer = getContextL2aRuntimePort().parseToolOutputFidelity(item.producer);
 		const truncated = item.truncated === true;
 		if (!truncated && !producer) continue;
 		const label = receiptText(item.label, LOOKUP_MAX_LABEL_CHARS) ?? "lookup request";
@@ -66,14 +65,18 @@ function withLookupSections(
 }
 
 export function parseContinuousChatToolOutput(value: unknown): ContinuousChatToolOutput | undefined {
-	return withLookupSections(parseToolOutputFidelity(value), isPlainRecord(value) && value.sections, true);
+	return withLookupSections(
+		getContextL2aRuntimePort().parseToolOutputFidelity(value),
+		isPlainRecord(value) && value.sections,
+		true,
+	);
 }
 
 export function continuousChatToolOutputFromResult(
 	tool: string,
 	details: unknown,
 ): ContinuousChatToolOutput | undefined {
-	const base = toolOutputFidelityFromResult(tool, details);
+	const base = getContextL2aRuntimePort().toolOutputFidelityFromResult(tool, details);
 	return tool === LOOKUP_TOOL_NAME && isPlainRecord(details)
 		? withLookupSections(base, details.sections, false)
 		: base;

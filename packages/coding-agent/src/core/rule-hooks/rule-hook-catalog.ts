@@ -1,5 +1,5 @@
+import type { SessionCapabilitiesRef as SessionCapabilities } from "../../kernel/l2b-tool-ports.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import type { SessionCapabilities } from "../session-standing.ts";
 import { RULE_HOOKS } from "./rule-hook-rules.ts";
 
 /**

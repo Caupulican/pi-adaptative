@@ -1,4 +1,4 @@
-import { type GoalState, isGoalExecutionActive } from "../goals/goal-state.ts";
+import { type GoalStateContract as GoalState, isGoalExecutionActive } from "../../kernel/goal-contracts.ts";
 import type { MemoryPromptBudget } from "./memory-prompt-budget.ts";
 import { hasSecretLikeMemoryText } from "./memory-provider-contract.ts";
 

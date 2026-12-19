@@ -15,8 +15,8 @@
 
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
+import { isGitExecutableToken, lexShellCommand } from "../../kernel/git-shell-lexer.ts";
 import { isPathWithinScopeWithDialect, safeRealpathSync } from "../../kernel/path-scope.ts";
-import { isGitExecutableToken, lexShellCommand } from "../objective-execution/git-shell-lexer.ts";
 import { commandPushesGit } from "../objective-execution/local-commit-delivery.ts";
 import type { WorktreeSyncPolicy } from "./codes.ts";
 import {

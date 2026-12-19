@@ -1,10 +1,19 @@
-import { readFileSync, statSync } from "fs";
 import { Minimatch } from "minimatch";
-import { basename, dirname, join, relative, resolve } from "path";
-import { readCommonGitDir } from "../../kernel/path-scope.ts";
+import { basename, dirname, join, relative } from "path";
+import { directoryResourceProfileHash, findDirectoryProfileRoot } from "../../kernel/settings-contracts.ts";
+
+export {
+	DEFAULT_LEARNING_POLICY_AGENTS_MD_MAX_BYTES,
+	DEFAULT_LEARNING_POLICY_AGENTS_MD_MAX_LINES,
+	DEFAULT_LEARNING_POLICY_AGENTS_MD_OVERRIDE_DECAY_THRESHOLD,
+	DEFAULT_LEARNING_POLICY_AGENTS_MD_OVERRIDE_WINDOW_DAYS,
+	DEFAULT_LEARNING_POLICY_AGENTS_MD_REJECTION_COOLDOWN_DAYS,
+	directoryResourceProfileHash,
+	findDirectoryProfileRoot,
+} from "../../kernel/settings-contracts.ts";
+
 import { isValidThinkingLevel as isThinkingLevel, normalizeProfileThinking } from "../../kernel/thinking-level.ts";
 import { toPosixPath } from "../../kernel/utils/paths.ts";
-import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import type { GnuToolsDirSetting } from "../../utils/shell.ts";
 import { stripBom } from "../../utils/text.ts";
@@ -291,16 +300,6 @@ export const DEFAULT_LEARNING_POLICY_REFLECTION_SOURCE_CONFIDENCE = 50;
 
 export const DEFAULT_LEARNING_POLICY_AUTO_APPLY_SUPERSESSIONS = false;
 
-export const DEFAULT_LEARNING_POLICY_AGENTS_MD_MAX_LINES = 80;
-
-export const DEFAULT_LEARNING_POLICY_AGENTS_MD_MAX_BYTES = 4_096;
-
-export const DEFAULT_LEARNING_POLICY_AGENTS_MD_OVERRIDE_DECAY_THRESHOLD = 3;
-
-export const DEFAULT_LEARNING_POLICY_AGENTS_MD_OVERRIDE_WINDOW_DAYS = 30;
-
-export const DEFAULT_LEARNING_POLICY_AGENTS_MD_REJECTION_COOLDOWN_DAYS = 30;
-
 export const DEFAULT_MODEL_CAPABILITY_MODE: ModelCapabilityMode = "auto";
 
 export const MAX_BEDROCK_SCOPE_MODEL_IDS = 16;
@@ -407,47 +406,12 @@ export function deepMergeSettings(base: Settings, overrides: Settings): Settings
 	return result;
 }
 
-/**
- * The main checkout of a linked git worktree, so a worktree lane is the same project as the checkout it was made from
- * (memory, chat and settings follow the project, not the directory). `.git` in a linked worktree is a file naming
- * `<common>/worktrees/<name>`, whose `commondir` file points back at `<common>`; a submodule has no `commondir` and a
- * bare or unreadable layout stays its own directory.
- */
-function mainCheckoutOfLinkedWorktree(root: string): string | undefined {
-	try {
-		const pointer = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(join(root, ".git"), "utf8"))?.[1];
-		if (!pointer) return undefined;
-		const gitDir = resolve(root, pointer);
-		const common = readCommonGitDir(gitDir);
-		return common && basename(common) === ".git" ? dirname(common) : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-export function findDirectoryProfileRoot(cwd: string): string {
-	const start = resolvePath(cwd);
-	let current = start;
-	while (true) {
-		for (const marker of [".git", ".hg", ".svn"]) {
-			try {
-				const found = statSync(join(current, marker), { throwIfNoEntry: false });
-				if (!found) continue;
-				return (found.isFile() && marker === ".git" ? mainCheckoutOfLinkedWorktree(current) : undefined) ?? current;
-			} catch {}
-		}
-		const parent = resolve(current, "..");
-		if (parent === current) return start;
-		current = parent;
-	}
-}
-
 export function getDirectoryResourceProfileInfo(
 	cwd: string,
 	agentDir: string = getAgentDir(),
 ): DirectoryResourceProfileInfo {
 	const root = findDirectoryProfileRoot(cwd);
-	const hash = sha256Hex(root).slice(0, 16);
+	const hash = directoryResourceProfileHash(root);
 	return {
 		root,
 		hash,

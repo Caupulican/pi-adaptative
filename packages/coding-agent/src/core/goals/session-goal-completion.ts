@@ -1,22 +1,12 @@
 /** Session adapters supplying the facts all goal completion paths must join. */
 
+import type { GoalCompletionHostDeps } from "../execution/runtime-ports.ts";
 import { resolveActiveProjectPipelineRun } from "../pipelines/run-state.ts";
-import type { RuntimeBuilderDeps } from "../runtime-builder.ts";
-import { COMPLETION_FINDING_SOURCE, type VerificationCoordinator } from "../system-one/verification-coordinator.ts";
+import { COMPLETION_FINDING_SOURCE } from "../system-one/verification-coordinator.ts";
 import { deriveOpenTaskStepRefs } from "../tasks/task-projection.ts";
 import type { GoalCompletionSources } from "./goal-completion-admission.ts";
 
-export function sessionGoalCompletionSources(
-	host: Pick<
-		RuntimeBuilderDeps,
-		| "getWorkerLaneRecords"
-		| "getVerificationTracker"
-		| "getTaskStepsStateSnapshot"
-		| "getBackgroundToolTasks"
-		| "getPipelineRunSnapshot"
-	> & { getSystemOneController?(): { verification: Pick<VerificationCoordinator, "status"> } | undefined },
-	cwd: () => string,
-): GoalCompletionSources {
+export function sessionGoalCompletionSources(host: GoalCompletionHostDeps, cwd: () => string): GoalCompletionSources {
 	return {
 		getLaneRecords: () => host.getWorkerLaneRecords(),
 		getVerificationTracker: () => host.getVerificationTracker(),

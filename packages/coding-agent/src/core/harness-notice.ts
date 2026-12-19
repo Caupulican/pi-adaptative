@@ -1,14 +1,41 @@
+import {
+	HARNESS_NOTICE_CUSTOM_TYPE,
+	type HarnessNoticeAudience,
+	type HarnessNoticeController as HarnessNoticeControllerPort,
+	type HarnessNoticeDestination,
+	type HarnessNoticeKind,
+	type HarnessNoticeObservation,
+	harnessNoticeDeliveryId,
+	MAX_NOTICE_HEADLINE_CHARS,
+	transcriptKeepsNotices,
+} from "../kernel/harness-notice-contracts.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import { sha256Hex, sha256Json } from "../kernel/utils/sha256.ts";
 import { captureWorkerReceiptOrigin } from "./delegation/worker-receipt-origin.ts";
-import { englishText, type InterfaceText, interfaceText } from "./language/interface-text.ts";
+import "./language/interface-text.ts";
 import type { ParentInputDelivery, ParentInputReceipt } from "./parent-input-delivery.ts";
 import { boundedRedactedDiagnosticText, cleanRedactBound } from "./security/secret-text.ts";
 import { wrapUntrustedText } from "./security/untrusted-boundary.ts";
 import { reportSessionObserverFailures } from "./session-observer-failures.ts";
-import { isPlainRecord } from "./util/value-guards.ts";
 
-export const HARNESS_NOTICE_CUSTOM_TYPE = "harness-notice";
+export {
+	HARNESS_NOTICE_CUSTOM_TYPE,
+	type HarnessNotice,
+	type HarnessNoticeAudience,
+	type HarnessNoticeDestination,
+	type HarnessNoticeKind,
+	type HarnessNoticeObservation,
+	harnessNoticeAudience,
+	harnessNoticeDeliveryId,
+	harnessNoticeDestination,
+	harnessNoticeDetails,
+	harnessNoticeHeadline,
+	MAX_NOTICE_HEADLINE_CHARS,
+	type OwnerNoticeLine,
+	transcriptKeepsNotices,
+	type WordedNotice,
+	wordedNotice,
+} from "../kernel/harness-notice-contracts.ts";
 
 /** Episodes of one state a session can be told about; past it the state is still visible in its status command. */
 const MAX_NOTICE_GENERATIONS = 32;
@@ -20,126 +47,8 @@ const MAX_NOTICE_SAVE_ATTEMPTS = 3;
 const MAX_NOTICE_CONTENTION_RETRIES = 8;
 /** Cap on bounded exponential retry backoff for transient contention or owner-line read failures. */
 const MAX_NOTICE_RETRY_DELAY_MS = 500;
-/** The one-line headline one notice keeps for the owner and the model: wide enough for multi-clause host notices without clipping their remedy. */
-export const MAX_NOTICE_HEADLINE_CHARS = 1_200;
 /** The worker-written detail one notice carries for the model: fenced, and never shown on the owner's surface. */
 const MAX_NOTICE_EVIDENCE_CHARS = 1_200;
-
-/**
- * The automatic capabilities whose owner-actionable inactive states the harness reports by itself. A kind is part of
- * the delivery id, so a name never changes once shipped; its reasons are free stable strings chosen by the capability.
- */
-export type HarnessNoticeKind =
-	| "knowledge-collection"
-	| "proactive-review"
-	| "routine-intake"
-	| "routine-result-wakes"
-	| "routine-paused"
-	| "routine-unschedulable"
-	| "routine-snag"
-	| "routine-origin-lost"
-	| "routine-bot-unreachable"
-	| "routine-away-service"
-	| "host-event-gap"
-	| "host-event-source"
-	| "outward-action-prepared"
-	| "channel-state"
-	| "channel-gap"
-	| "channel-reply"
-	| "channel-sender"
-	| "act-ahead"
-	| "soul-review"
-	| "system-one-engine"
-	| "worker-login"
-	| "fleet-spend-brake"
-	| "review-backlog"
-	| "orchestration-capacity"
-	| "plan-lost"
-	| "session-cleanup-released"
-	| "continuous-chat-accounting";
-
-export type HarnessNoticeAudience = "owner" | "internal";
-
-/**
- * One owner-actionable state: `reason` is its stable identity, `text` its one line in English, which the model reads and
- * the owner too unless `ownerText` words it in the interface language (the same sentence's formatter, given the interface
- * catalogue's words). `evidence` is optional worker-written detail the model reads fenced as data; the owner's surface never
- * shows it, and it is not part of `reason`.
- */
-export interface HarnessNotice {
-	readonly reason: string;
-	readonly text: string;
-	readonly ownerText?: string;
-	readonly evidence?: string;
-	readonly audience?: HarnessNoticeAudience;
-}
-
-/** A notice worded in both languages: the model's English line and the owner's line in the interface language. */
-export type WordedNotice = HarnessNotice & { readonly ownerText: string };
-
-/**
- * A notice whose line one formatter of the catalogue words (the notices area, with the words it names): in English for the
- * model (`text`), in the interface language for the owner (`ownerText`). The same formatter, given each catalogue, so the
- * two never drift.
- */
-export function wordedNotice(
-	reason: string,
-	line: (words: InterfaceText) => string,
-	evidence?: string,
-	audience?: HarnessNoticeAudience,
-): WordedNotice {
-	return {
-		reason,
-		text: line(englishText()),
-		ownerText: line(interfaceText()),
-		...(evidence === undefined ? {} : { evidence }),
-		...(audience === undefined ? {} : { audience }),
-	};
-}
-
-/**
- * What a capability's owner observed at one of its own detection points: a kept state, or proof that the capability
- * works again. A state that is normal flow, transient or the owner's own switch is not observed at all. A kind whose
- * subjects hold their states independently (one per routine) names the subject as `scope`; each scope has its own
- * episodes, so observing one subject never ends or repeats another's.
- */
-export type HarnessNoticeObservation =
-	| HarnessNotice
-	| "clear"
-	| { readonly scope: string; readonly state: HarnessNotice | "clear" };
-
-/**
- * A line a host keeps for the owner of a session that is not theirs to read (a bot's own session: its chat, in every
- * session). It holds the owner's words only, never a notice's evidence, and is never sent to a model.
- */
-export interface OwnerNoticeLine {
-	/** The delivery ids of the notices on the line, so a reopened session finds an episode it already told. */
-	heldIds(): ReadonlySet<string>;
-	/** Puts one notice's owner line on it; `"retry"` on transient lock contention, false when it could not be kept. */
-	keep(notice: {
-		readonly deliveryId: string;
-		readonly kind: HarnessNoticeKind;
-		readonly text: string;
-	}): boolean | "retry";
-}
-
-/**
- * Where a session keeps its notices, decided by its standing (`session-standing.ts` `noticeDestination`): its own
- * transcript, which the owner reads and the model takes with the owner's next turn (a root), or the owner's line its
- * host keeps (a bot). A session with neither keeps none.
- */
-export type HarnessNoticeDestination =
-	| { readonly kind: "transcript" }
-	| { readonly kind: "owner-line"; readonly line: OwnerNoticeLine };
-
-/** The destination a standing's `noticeDestination` names, given the owner's line its host supplied, if any. */
-export function harnessNoticeDestination(
-	kind: "transcript" | "owner-line" | undefined,
-	line: OwnerNoticeLine | undefined,
-): HarnessNoticeDestination | undefined {
-	if (kind === "transcript") return { kind };
-	return kind === "owner-line" && line ? { kind, line } : undefined;
-}
 
 export interface HarnessNoticeDeps {
 	getSessionManager(): SessionManager;
@@ -176,16 +85,6 @@ interface PendingNotice {
 	contentions: number;
 	/** The observers told when this notice is dropped unsaved; emptied once told. */
 	readonly lost: (() => void)[];
-}
-
-/** The id of one episode's notice: replaying a detection, in this process or after restart, finds the saved input. */
-export function harnessNoticeDeliveryId(
-	sessionId: string,
-	kind: HarnessNoticeKind,
-	reason: string,
-	generation: number,
-): string {
-	return `${HARNESS_NOTICE_CUSTOM_TYPE}:${sha256Json([sessionId, kind, reason, generation])}`;
 }
 
 /**
@@ -256,68 +155,7 @@ function harnessNoticeMessage(input: {
 	};
 }
 
-/** The details record of a harness notice (unwrapping any delivered parent-input wrapper), or undefined. */
-export function harnessNoticeDetails(message: {
-	readonly customType: string;
-	readonly details?: unknown;
-}): Record<string, unknown> | undefined {
-	if (message.customType !== HARNESS_NOTICE_CUSTOM_TYPE) return undefined;
-	const details =
-		isPlainRecord(message.details) && "parentInput" in message.details
-			? message.details.originalDetails
-			: message.details;
-	return isPlainRecord(details) ? details : undefined;
-}
-
-/** The declared audience (`"owner"` or `"internal"`) on a harness notice, if any. */
-export function harnessNoticeAudience(message: {
-	readonly customType: string;
-	readonly details?: unknown;
-}): HarnessNoticeAudience | undefined {
-	const audience = harnessNoticeDetails(message)?.audience;
-	return audience === "owner" || audience === "internal" ? audience : undefined;
-}
-
-/**
- * The owner's line of a harness notice, read from the details its saved or delivered message keeps (a delivered input keeps
- * them under the ledger's wrapper). Undefined for any other message, and for a notice saved before headlines were kept.
- */
-export function harnessNoticeHeadline(message: {
-	readonly customType: string;
-	readonly details?: unknown;
-}): string | undefined {
-	const details = harnessNoticeDetails(message);
-	return details && typeof details.headline === "string" ? details.headline : undefined;
-}
-
-/**
- * Whether a notice observed now is saved at once: the durable channel is a persisted root transcript with a persisted
- * anchor. Before it, a notice waits in memory for the session's next saved entry and is lost if the runtime ends first.
- */
-export function transcriptKeepsNotices(
-	manager: Pick<
-		SessionManager,
-		"isPersisted" | "isPersistenceStateUncertain" | "getSessionFile" | "getLeafId" | "isEntryPersisted"
-	>,
-): boolean {
-	if (!manager.isPersisted()) return !manager.isPersistenceStateUncertain();
-	const leafId = manager.getLeafId();
-	return Boolean(manager.getSessionFile() && leafId && manager.isEntryPersisted(leafId));
-}
-
-/**
- * Tells the owner once, at the session's destination (`HarnessNoticeDestination`: with their next turn in its
- * transcript, or on the owner line its host keeps), that an automatic capability stopped for a reason they can act on.
- * It never wakes a turn and never calls a model. Each (session, kind, reason) episode has one durable notice: a second
- * detection or a replay finds the saved input and adds nothing. A new notice for the same reason needs this runtime to
- * have observed the state end (clear or another reason) and return, and the previous notice to have reached the owner.
- * An observed notice is kept in memory until it is saved: a later clear does not drop it, and a session whose first
- * entry is not saved yet saves it with that entry. It is lost when this runtime ends or changes session before that
- * entry, when a newer reason of the same state supersedes it, and, with a warning, when it is the oldest one not being
- * saved past 32 waiting notices or its third save fails. An observer that passed `onLost` hears each such loss once,
- * past the caller's stack; a notice whose save is in flight is lost only if that save fails or never runs.
- */
-export class HarnessNoticeController {
+export class HarnessNoticeController implements HarnessNoticeControllerPort {
 	private readonly deps: HarnessNoticeDeps;
 	/** State per kind, or per kind and scope. */
 	private readonly kinds = new Map<string, KindState>();

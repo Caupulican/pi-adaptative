@@ -49,7 +49,7 @@ export const PI_SESSION_ROLE_ENV = "PI_SESSION_ROLE";
 const PI_WORKTREE_LANE_ENV = "PI_WORKTREE_LANE";
 const WORKTREE_LANE_KEY_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
-// shortcut: mirrors core/session-role.ts & core/worktree-sync/lane-binding.ts until those re-export from kernel.
+// shortcut: mirrors core/worktree-sync/lane-binding.ts until it imports from kernel.
 /** Derive this process's session role from the environment (env-injectable for tests). */
 export function getSessionRole(env: NodeJS.ProcessEnv = process.env): SessionRole {
 	if (env[PI_SESSION_ROLE_ENV] === "worker") return "worker";
@@ -57,6 +57,23 @@ export function getSessionRole(env: NodeJS.ProcessEnv = process.env): SessionRol
 	const lane = env[PI_WORKTREE_LANE_ENV]?.trim();
 	if (lane && WORKTREE_LANE_KEY_PATTERN.test(lane)) return "worker";
 	return "main";
+}
+
+export type TerminalSessionMode = "user" | "worker";
+
+export function isTerminalSessionMode(value: string): value is TerminalSessionMode {
+	return value === "user" || value === "worker";
+}
+
+/** Apply the terminal audience declaration without bypassing worker inference or UAC ceilings. */
+export function setTerminalSessionMode(mode: TerminalSessionMode, env: NodeJS.ProcessEnv = process.env): void {
+	if (mode === "worker") env[PI_SESSION_ROLE_ENV] = "worker";
+	else if (env[PI_SESSION_ROLE_ENV] !== "worker") env[PI_SESSION_ROLE_ENV] = "main";
+}
+
+/** True iff this process is a worker session (lane-bound or explicitly declared). */
+export function isWorkerSession(env: NodeJS.ProcessEnv = process.env): boolean {
+	return getSessionRole(env) === "worker";
 }
 
 /* ── Owner paste-provenance ranges (shared with core/security and core/learning) ── */

@@ -13,8 +13,8 @@
  *   python, run_process and the `worktree_sync` engine's own git calls all inherit it.
  */
 
+import { isWorkerSession } from "../../kernel/boundary-ports.ts";
 import { getOrchestrationAgentId } from "../../kernel/process-identity.ts";
-import { isWorkerSession } from "../session-role.ts";
 
 /** Label of the worker the commands belong to, exported for attribution. */
 export const WORKER_LABEL_ENV = "PI_WORKER_LABEL";

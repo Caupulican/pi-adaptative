@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { link, open, unlink } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { AuthStorage } from "../core/auth-storage.ts";
-import { ModelRegistry } from "../core/model-registry.ts";
 import { derivedLocalModelRef } from "../core/models/context-sizing.ts";
 import { Lfm3MediaClient } from "../core/models/lfm3-media.ts";
 import { LFM3_MODELS } from "../core/models/lfm3-models.ts";
 import { OllamaRuntime } from "../core/models/local-runtime.ts";
 import { matchesInstalledLocalModel } from "../core/models/model-ref.ts";
+import { ModelRegistry } from "../core/models/model-registry.ts";
+import { AuthStorage } from "../core/storage/auth-storage.ts";
 import { getAgentDir } from "../core/storage/runtime-config.ts";
 import { readBoundedFile } from "../kernel/storage/bounded-file.ts";
 

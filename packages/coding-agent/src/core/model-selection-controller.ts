@@ -18,16 +18,16 @@ import type { AgentSessionEvent, ModelCycleResult } from "./agent-session-contra
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import type { ExtensionRunner } from "./extensions/index.ts";
 import { interfaceText } from "./language/interface-text.ts";
-import type { ModelCapabilityProfile } from "./model-capability.ts";
-import type { ModelRegistry } from "./model-registry.ts";
-import type { ScopedModel } from "./model-resolver.ts";
 import { antigravityGeminiEffortFamily } from "./models/antigravity-effort.ts";
 import { FitnessStore } from "./models/fitness-store.ts";
 import { OLLAMA_PROVIDER } from "./models/local-registration.ts";
 import type { OllamaRuntime } from "./models/local-runtime.ts";
+import type { ModelCapabilityProfile } from "./models/model-capability.ts";
 import { isLoopbackModelEndpoint } from "./models/model-endpoint.ts";
 import { formatModelRef } from "./models/model-identity.ts";
 import { matchesInstalledLocalModel } from "./models/model-ref.ts";
+import type { ModelRegistry } from "./models/model-registry.ts";
+import type { ScopedModel } from "./models/model-resolver.ts";
 import { isProbeAllFailed } from "./research/model-fitness.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */

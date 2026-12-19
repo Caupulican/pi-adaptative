@@ -1,7 +1,7 @@
 /**
  * Shared bounded LRU session-list cache with canonical root tuple keys and epoch fencing across selector instances.
  */
-import { canonicalPath } from "../../../core/orchestration-homes.ts";
+import { canonicalPath } from "../../../core/orchestration/orchestration-homes.ts";
 import type { SessionInfo } from "../../../kernel/node.ts";
 
 export type SessionScope = "current" | "all";
