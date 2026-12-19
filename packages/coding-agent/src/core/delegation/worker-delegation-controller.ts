@@ -3228,18 +3228,14 @@ export class WorkerDelegationController {
 		}
 	}
 
-	/**
-	 * Release a settled specialist's cancelled allocation or registered project claim, unless another
-	 * execution holds the specialist or a newer attempt owns the claim.
-	 */
+	/** Release a settled specialist's cancelled allocation or project claim, unless another execution/attempt owns it. */
 	private releaseSettledProjectContextOrThrow(
 		agentId: string,
 		conversation: WorkerConversation | undefined,
 		completedExecution: boolean,
 	): ReleaseAttemptResult {
 		const agent = this.lifecycle.getAgent(agentId);
-		// Required execution cleanup calls only after physical disposal and still owns its one hold.
-		// Do not drop that hold before an attempted project release succeeds, or steal another run's hold.
+		// Execution cleanup still owns its one hold until project release succeeds; never steal another run's hold.
 		if (!this.isSpecialistSettled(agentId) && (!completedExecution || this.executingSpecialistIds.get(agentId) !== 1))
 			return { superseded: `worker ${agentId} is executing` };
 		const latest = agent ? this.lifecycle.getLatestAgentAttempt(agentId) : this.lifecycle.getActiveAttempt(agentId);
@@ -3255,24 +3251,23 @@ export class WorkerDelegationController {
 				this.projectAgents.delete(agentId);
 			}
 		}
-		const claim =
-			agent?.status === "registered" || agent?.status === "retired"
-				? this.projectClaims.get(agent.resumeContext.sessionId)
-				: undefined;
-		if (agent && claim) {
+		const sessionId = agent
+			? agent.status === "registered" || agent.status === "retired"
+				? agent.resumeContext.sessionId
+				: undefined
+			: conversation?.getResumeContext().sessionId;
+		const claim = sessionId ? this.projectClaims.get(sessionId) : undefined;
+		if (sessionId && claim) {
 			const current =
 				conversation ??
-				this.conversations.open({
-					...agentConversation(this.conversationRoots(), agent),
-					projectClaim: claim,
-				});
+				this.conversations.open({ ...agentConversation(this.conversationRoots(), agent!), projectClaim: claim });
 			const released = this.agentControl.releaseQuiescentContext(agentId, () => {
 				this.conversations.releaseProjectContext(current);
-				if (completedExecution && this.projectClaims.get(agent.resumeContext.sessionId) !== claim)
+				if (completedExecution && this.projectClaims.get(sessionId) !== claim)
 					throw new Error(`Worker ${agentId} project release lost its exact owned claim.`);
-				this.projectClaims.delete(agent.resumeContext.sessionId);
+				this.projectClaims.delete(sessionId);
 			});
-			if (completedExecution && released && this.projectClaims.has(agent.resumeContext.sessionId))
+			if (completedExecution && released && this.projectClaims.has(sessionId))
 				throw new Error(`Worker ${agentId} project release retained its completed claim.`);
 		}
 		return "released";
