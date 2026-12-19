@@ -2,7 +2,7 @@ import { type BigIntStats, readFileSync, statSync } from "node:fs";
 import { arch, cpus, platform, totalmem } from "node:os";
 import { resolve } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { withFileLock, withFileLockSync, writeFileAtomic, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { deepFreeze } from "../util/deep-freeze.ts";
 import { isMissingPathError } from "../util/filesystem-errors.ts";
 import { isNonNegativeFinite, isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";
@@ -230,8 +230,6 @@ export class HostStateStore<THostData> {
 	private workingBaseText: string | undefined;
 	private pending: Array<(file: HostStateFile<THostData>) => HostStateMutation<unknown>> = [];
 	private flushTimer: NodeJS.Timeout | undefined;
-	private inFlightFlush: Promise<void> | undefined;
-	private syncFlushRequested = false;
 	private closed = false;
 	private unregisterExitFlush: (() => void) | undefined;
 
@@ -464,10 +462,6 @@ export class HostStateStore<THostData> {
 			clearTimeout(this.flushTimer);
 			this.flushTimer = undefined;
 		}
-		if (this.inFlightFlush) {
-			this.syncFlushRequested = true;
-			return;
-		}
 		if (this.pending.length === 0) {
 			this.discardWorkingState();
 			return;
@@ -490,70 +484,21 @@ export class HostStateStore<THostData> {
 		// A failed close retains batching and its exit hook until the batch is durable.
 		this.flush();
 		this.closed = true;
-		if (!this.inFlightFlush) {
-			this.unregisterExitFlush?.();
-			this.unregisterExitFlush = undefined;
-		}
+		this.unregisterExitFlush?.();
+		this.unregisterExitFlush = undefined;
 	}
 
 	private scheduleFlush(): void {
-		if (!this.writeBehind || this.flushTimer || this.inFlightFlush) return;
+		if (!this.writeBehind || this.flushTimer) return;
 		this.flushTimer = setTimeout(() => {
 			this.flushTimer = undefined;
-			this.startAsyncFlush();
+			try {
+				this.flush();
+			} catch {
+				// A failed batch flush keeps its mutations pending for the next flush.
+			}
 		}, this.writeBehind.debounceMs);
 		this.flushTimer.unref?.();
-	}
-
-	private startAsyncFlush(): void {
-		if (this.inFlightFlush || this.pending.length === 0) return;
-		const host = this.currentHost();
-		let succeeded = false;
-		const task = withFileLock(this.filePath, async () => {
-			if (this.pending.length === 0) return;
-			const batchCount = this.pending.length;
-			const batch = this.pending.slice(0, batchCount);
-			const current = this.load("mutation");
-			const next =
-				this.working && this.parsed?.text === this.workingBaseText
-					? structuredClone(this.working)
-					: this.replayPending(current, batch);
-			const { bounded, text } = this.preparePersistFile(next, host.id);
-			await writeFileAtomic(this.filePath, text);
-			this.recordPersistedFile(bounded, text);
-			this.pending.splice(0, batchCount);
-			if (this.pending.length === 0) {
-				this.discardWorkingState();
-			} else {
-				// Mutations arrived while writeFileAtomic was in flight; rebase onto the persisted text.
-				this.workingBaseText = text;
-				this.working = undefined;
-			}
-			succeeded = true;
-		})
-			.catch(() => {
-				// A failed batch flush keeps its mutations pending for the next flush.
-			})
-			.finally(() => {
-				if (this.inFlightFlush === task) this.inFlightFlush = undefined;
-				if (this.syncFlushRequested) {
-					this.syncFlushRequested = false;
-					if (this.pending.length > 0) {
-						try {
-							this.flush();
-						} catch {
-							// Keep remaining pending mutations queued.
-						}
-					}
-				} else if (succeeded && this.pending.length > 0 && !this.closed) {
-					this.scheduleFlush();
-				}
-				if (this.closed && this.pending.length === 0) {
-					this.unregisterExitFlush?.();
-					this.unregisterExitFlush = undefined;
-				}
-			});
-		this.inFlightFlush = task;
 	}
 
 	private load(access: "read" | "mutation" = "read"): HostStateFile<THostData> {
