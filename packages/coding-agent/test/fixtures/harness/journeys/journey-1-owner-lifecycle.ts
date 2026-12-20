@@ -5,6 +5,9 @@ import { Type } from "typebox";
 import { expect } from "vitest";
 import type { AgentSession, AgentSessionEvent } from "../../../../src/core/agent-session.ts";
 import { textContentPrefix } from "../../../../src/core/context/message-text.ts";
+import { journalSlotOf, readJournal } from "../../../../src/core/cost/semantic-usage-journal.ts";
+import { createSessionManagerLedgerPort } from "../../../../src/core/cost/session-ledger-port.ts";
+import { resolveSemanticUsageEntry } from "../../../../src/core/cost/usage-records.ts";
 import { defineTool } from "../../../../src/core/extensions/types.ts";
 import { HARNESS_NOTICE_CUSTOM_TYPE } from "../../../../src/core/harness-notice.ts";
 import { DecisionLedgerStore } from "../../../../src/core/operator-projection/decision-ledger-store.ts";
@@ -13,6 +16,7 @@ import {
 	CURRENT_TURN_REFLECTION_STATE_CUSTOM_TYPE,
 	type ReflectionController,
 } from "../../../../src/core/reflection-controller.ts";
+import type { UnresolvedUsageRequest } from "../../../../src/core/review/system-one-review-port.ts";
 import {
 	createCredentialBlockMask,
 	isCredentialSecretKey,
@@ -69,7 +73,9 @@ import {
 	backgroundTaskIdOf,
 	CAPTURED_ACCESS,
 	COMPACTION_SUMMARY,
+	captureSupersededReview,
 	commandOf,
+	consumeWarning,
 	delegateResultTexts,
 	dynamicCalls,
 	expectOwnerWords,
@@ -89,11 +95,34 @@ import {
 	requestCarriesMarker,
 	TASK_REQUEST,
 	toolOutcomes,
+	UNKNOWN_HANDOFF,
+	unknownUsageWarning,
 } from "./shared.ts";
 
 /** The owner of the session's reflection cue state: `AgentSession`'s private reflection controller. */
 interface ReflectionCueOwner {
 	readonly _reflection: Pick<ReflectionController, "queueCurrentTurnCue">;
+}
+
+function assertSupersededUsage(manager: SessionManager, unknown: UnresolvedUsageRequest, paid: UnresolvedUsageRequest) {
+	const slot = journalSlotOf(createSessionManagerLedgerPort(manager).identity());
+	expect(readJournal(slot!)?.unresolved).toEqual([unknown]);
+	const receipts = manager.getEntries().flatMap((entry) => {
+		const report = resolveSemanticUsageEntry(entry)?.report;
+		if (!report || (report.reportId !== paid.requestId && report.reportId !== unknown.requestId)) return [];
+		expect(manager.isEntryPersisted(entry.id)).toBe(true);
+		return [report];
+	});
+	expect(receipts, "only the late physical answer is charged, once under its original identity").toMatchObject([
+		{
+			reportId: paid.requestId,
+			attempt: 1,
+			provider: paid.provider,
+			model: paid.model,
+			origin: paid.origin,
+			usage: { input: 10, output: 5, totalTokens: 15 },
+		},
+	]);
 }
 
 export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promise<void> {
@@ -650,6 +679,7 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 	// delivered and before their words settle.
 	let committedNewerIntentId: string | undefined;
 	let intentEntriesBeforeSettle: Array<{ id: string; data: unknown }> = [];
+	let cancelledReviews: { unknown: UnresolvedUsageRequest; paid: UnresolvedUsageRequest } | undefined;
 	if (world.systemOne.enabled) {
 		await withDeadline(trace, "follow-up judgment reached System One", tabPreferenceReached.promise);
 		trace.mark("root", "tab-preference.held");
@@ -685,8 +715,10 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 				},
 			},
 		);
+		const tabWarningMark = world.warnings.length;
 		const olderInput = trace.track(session.followUp(OLDER_OWNER_WORDS));
 		await withDeadline(trace, "older owner evaluation reached System One", olderReached.promise);
+		const unknown = await captureSupersededReview(world, created.sessionManager, tabWarningMark);
 		trace.mark("root", "owner-older.held");
 		world.systemOne.enterPhase("owner-newer", {
 			capabilities_authorized: { kind: "noul", probability: 0.02 },
@@ -696,11 +728,15 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 			full_handoff: { kind: "noul", probability: 0.02 },
 			optional_tool_0: { kind: "choice", choice: "revoke", confidence: 0.97 },
 		});
+		const olderWarningMark = world.warnings.length;
 		await withDeadline(
 			trace,
 			"newer owner input classified and admitted",
 			trace.track(session.followUp(NEWER_OWNER_WORDS)),
 		);
+		const paid = await captureSupersededReview(world, created.sessionManager, olderWarningMark);
+		expect(paid.requestId).not.toBe(unknown.requestId);
+		cancelledReviews = { unknown, paid };
 		// Both admissions are judged and staged: neither input is delivered yet, so neither commits an optional-tool
 		// intent, and the newer input's revocation is not in force before its delivery.
 		expect(
@@ -781,6 +817,7 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 	// Every queued owner input is delivered as its own turn: the wait covers the older and newer turns as well.
 	await withDeadline(trace, "queued inputs settled", session.waitForForegroundIdle());
 	trace.mark("root", "queued-input.delivered");
+	if (cancelledReviews) assertSupersededUsage(created.sessionManager, cancelledReviews.unknown, cancelledReviews.paid);
 	if (world.systemOne.enabled) {
 		// Delivery commits the staged intents: the newer input's judgment already read the older input's words, so its
 		// revocation is the committed policy once both are delivered.
@@ -2564,13 +2601,16 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 		text("probe-control-1", "Control one."),
 		text("probe-control-2", "Control two."),
 	);
+	const closeMark = world.warnings.length;
 	expect(await world.disposeSessionInBody(session), "the main session's disposal must complete").toBeUndefined();
+	consumeWarning(world, closeMark, UNKNOWN_HANDOFF, cancelledReviews ? 1 : 0);
 	// Restore: the session file written to the virtual tree is reopened by its owner and continues the same conversation.
 	const sessionFile = created.sessionManager.getSessionFile();
 	if (sessionFile === undefined) throw new Error("the persisted session has no file");
 	expect(world.io.existsSync(sessionFile), "the session file must be written to the virtual tree").toBe(true);
-	const reopened = (await world.createRootSession("root", { sessionManager: world.openSessionManager(sessionFile) }))
-		.session;
+	const reopenMark = world.warnings.length;
+	const restoredManager = world.openSessionManager(sessionFile);
+	const reopened = (await world.createRootSession("root", { sessionManager: restoredManager })).session;
 	expect(JSON.stringify(reopened.messages), "the reopened history carries the continuation").toContain(
 		"Still on track.",
 	);
@@ -2587,7 +2627,12 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 	world.faultMatrix.witness("owner-input-crash-cut", { control: true });
 	await withDeadline(trace, "reopened turn", reopened.prompt("Continue after the reopen."));
 	await withDeadline(trace, "restored alias turn", reopened.prompt("Read the retry configuration by its alias."));
+	if (cancelledReviews) {
+		assertSupersededUsage(restoredManager, cancelledReviews.unknown, cancelledReviews.paid);
+		consumeWarning(world, reopenMark, unknownUsageWarning(cancelledReviews.unknown.requestId), 1);
+	}
 	expect(await world.disposeSessionInBody(reopened), "the reopened session must dispose cleanly").toBeUndefined();
+	consumeWarning(world, reopenMark, UNKNOWN_HANDOFF, cancelledReviews ? 1 : 0);
 	// Factory lifecycle: a prepare failure inside the path-alias store factory, after its migrations, is surfaced as the
 	// turn's error and must still close the connection the factory opened. No provider reply is involved: the turn fails
 	// before the request is sent, so the probe is not queued.

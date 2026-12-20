@@ -1,6 +1,8 @@
 import { FIRST_TURN, NEUTRAL_TURN, ROUTE_JUDGMENTS } from "./journey-2-judgments.ts";
 import "../builtin-install.ts";
 import { expect } from "vitest";
+import { journalSlotOf, readJournal } from "../../../../src/core/cost/semantic-usage-journal.ts";
+import { createSessionManagerLedgerPort } from "../../../../src/core/cost/session-ledger-port.ts";
 import { persistGoalAction, replaceGoal } from "../../../../src/core/goals/goal-lifecycle.ts";
 import { createGoalState } from "../../../../src/core/goals/goal-state.ts";
 import { applyGoalAction } from "../../../../src/core/goals/goal-tool-core.ts";
@@ -13,6 +15,7 @@ import { verifyGoalRetrievalReplacement } from "./journey-2-goal-retrieval-repla
 import { verifyOwnerGoalIntent } from "./journey-2-owner-goal-intent.ts";
 import { verifyStageReplacement } from "./journey-2-stage-replacement.ts";
 import { verifyToolHandoffOwnership } from "./journey-2-tool-handoff-ownership.ts";
+import { captureSupersededReview, consumeWarning, UNKNOWN_HANDOFF, unknownUsageWarning } from "./shared.ts";
 
 /** Extend journey 2's goal orchestration across a late route judgment and a real goal replacement. */
 export async function verifyGoalReplacementDuringRoute(world: HarnessWorld): Promise<void> {
@@ -118,6 +121,12 @@ async function verifyReplacementVariant(
 			: "goal-cancel-start-during-route";
 	const agentDir = `${world.agentDir}-${label}`;
 	const manager = world.createSessionManager(agentDir);
+	const ledger = createSessionManagerLedgerPort(manager);
+	const slot = journalSlotOf(ledger.identity());
+	if (!slot) throw new Error(`${label}: the replacement witness requires a durable journal`);
+	const unresolved = () => readJournal(slot)?.unresolved ?? [];
+	const abortsDispatch = world.systemOne.enabled && !holdAtPreflight;
+	let cancelledRequest: Awaited<ReturnType<typeof captureSupersededReview>> | undefined;
 	const now = new Date().toISOString();
 	appendGoalStateSnapshot(
 		manager,
@@ -212,6 +221,9 @@ async function verifyReplacementVariant(
 		}
 		const current = session.getGoalStateSnapshot();
 		if (current === undefined) throw new Error(`${label}: no goal A to cancel`);
+		expect(current.goalId).toBe(`${label}-a`);
+		expect(unresolved(), `${label}: A has no earlier unsettled usage`).toEqual([]);
+		const warningMark = world.warnings.length;
 		const replacement = {
 			goalId: `${label}-b`,
 			userGoal: "Inspect the second source boundary.",
@@ -253,6 +265,16 @@ async function verifyReplacementVariant(
 			}
 			expect(stale.submitted, `${label}: stale A cannot submit a continuation`).toBe(false);
 		}
+		// Only a route held at the transport was dispatched. Its abort leaves no measured response.
+		if (abortsDispatch) {
+			cancelledRequest = await captureSupersededReview(world, manager, warningMark);
+			expect(cancelledRequest.origin.goalId).toBe(current.goalId);
+			expect(cancelledRequest.requestId).toBe(`${cancelledRequest.origin.operationId}:1`);
+		}
+		expect(unresolved(), `${label}: only an admitted route can leave an accounting obligation`).toEqual(
+			cancelledRequest ? [cancelledRequest] : [],
+		);
+		expect(world.warnings.slice(warningMark), `${label}: no other warning on supersession`).toEqual([]);
 		expect(world.provider.requests, `${label}: A's late judgment starts no provider request`).toHaveLength(
 			beforeRequests,
 		);
@@ -319,7 +341,16 @@ async function verifyReplacementVariant(
 			}
 		}
 		try {
+			const disposalMark = world.warnings.length;
 			expect(await world.disposeSessionInBody(session), `${label}: root disposes without held work`).toBeUndefined();
+			consumeWarning(world, disposalMark, UNKNOWN_HANDOFF, abortsDispatch ? 1 : 0);
+			expect(unresolved(), `${label}: B and disposal preserve A's exact accounting identity`).toEqual(
+				cancelledRequest ? [cancelledRequest] : [],
+			);
+			if (cancelledRequest) {
+				consumeWarning(world, disposalMark, unknownUsageWarning(cancelledRequest.requestId), 0);
+				expect(ledger.findCanonical(cancelledRequest.requestId)).toBeUndefined();
+			}
 		} catch (error) {
 			failures.push(error);
 		}

@@ -15,7 +15,13 @@ import type { SessionManager } from "../../../../src/kernel/session/session-mana
 import { isPlainRecord } from "../../../../src/kernel/utils/value-guards.ts";
 import { createBarrier, text } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
-import { icmCompactionTasks, icmContinuousSettings, icmWaitForChatIdle } from "./shared.ts";
+import {
+	icmCompactionTasks,
+	icmContinuousSettings,
+	icmWaitForChatIdle,
+	UNKNOWN_HANDOFF,
+	unknownUsageWarning,
+} from "./shared.ts";
 
 /** Custom entries of one type in the session log; an idle collection pass adds none. */
 const countCustom = (sessionManager: SessionManager, customType: string): number =>
@@ -228,10 +234,10 @@ export async function runJourney1LongCollection(world: HarnessWorld): Promise<vo
 			world.warnings.slice(warningMark),
 			"shutdown retains the gated request with explicit unknown usage",
 		).toEqual([
-			`Provider request ${unresolved![0]!.requestId} ended locally with usage still unknown; its original accounting identity is retained in the session journal.`,
+			unknownUsageWarning(unresolved![0]!.requestId),
 			// The cancelled pass had already committed one fact: the owner is told of it as the pass ends.
 			`Learned (behavior): Prefers tabs only when offline.  /knowledge show ${learned!.id.slice(0, 8)}`,
-			"Usage handoff: 0 usage report(s) pending in the session journal, 0 not retained, 0 confirmed row(s) with a journal copy left, 0 unmatched journal(s), 1 request(s) with unknown usage; none is charged to another session.",
+			UNKNOWN_HANDOFF,
 		]);
 		world.warnings.splice(warningMark);
 		release.release();

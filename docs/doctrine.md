@@ -1627,9 +1627,12 @@ Enforced by: packages/coding-agent/test/work-tree-capacity.test.ts, packages/cod
 
 **A review keeps its original accounting identity.** Capture the session and goal before
 asynchronous preparation. Matching requests can share a bounded evaluation. The last departing
-waiter cancels it. A late response may settle a reserved charge once, without publishing a
-decision or resuming work. Only the reviewer owns its retry budget.
-Enforced by: packages/coding-agent/test/typesafe-reviewer.test.ts, packages/coding-agent/test/semantic-evaluation-attribution.test.ts, packages/coding-agent/test/semantic-usage-summary-outbox.test.ts, packages/coding-agent/test/policy-engine-advisory.test.ts, packages/coding-agent/test/web-client-and-cache.test.ts
+waiter cancels it. After dispatch, cancellation leaves the charge unknown until a matching
+receipt arrives. Disclose that uncertainty at cancellation and when reopening the original
+session. A late response may settle its charge once, without publishing a decision or
+resuming work. Only the reviewer owns its retry budget. Batched checkpoints reuse their
+own certificates only after their answers satisfy the declared question types.
+Enforced by: packages/coding-agent/test/typesafe-reviewer.test.ts, packages/coding-agent/test/semantic-evaluation-attribution.test.ts, packages/coding-agent/test/semantic-usage-summary-outbox.test.ts, packages/coding-agent/test/policy-engine-advisory.test.ts, packages/coding-agent/test/web-client-and-cache.test.ts, packages/coding-agent/test/fixtures/harness/journeys/journey-1-owner-lifecycle.ts, packages/coding-agent/test/fixtures/harness/journeys/journey-2-goal-replacement.ts
 
 **One effective profile feeds routing.** Resolve trusted definitions again on reload or a
 trust change, including when the selected name is unchanged. Saved owner choices take priority

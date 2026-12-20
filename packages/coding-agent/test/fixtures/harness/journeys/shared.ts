@@ -7,6 +7,8 @@ import { type AssistantMessage, createEmptyUsage } from "@caupulican/pi-ai";
 import type { CheckOptions, LockOptions, UnlockOptions } from "proper-lockfile";
 import { expect, vi } from "vitest";
 import type { AgentSession, AgentSessionEvent } from "../../../../src/core/agent-session.ts";
+import { journalSlotOf, readJournal } from "../../../../src/core/cost/semantic-usage-journal.ts";
+import { createSessionManagerLedgerPort } from "../../../../src/core/cost/session-ledger-port.ts";
 import { resolveSemanticUsageEntry } from "../../../../src/core/cost/usage-records.ts";
 import { WorkerConversationStore } from "../../../../src/core/delegation/worker-conversation-store.ts";
 import { CONTINUOUS_CHAT_FOREGROUND_QUIET_MS } from "../../../../src/core/memory/continuous-chat-runtime.ts";
@@ -25,6 +27,7 @@ import {
 	workerContextForkFile,
 	workerProjectSpecializationFile,
 } from "../../../../src/core/storage/agent-paths.ts";
+import { getSystemOneProviderDriver } from "../../../../src/core/system-one/provider-driver.ts";
 import type { ExecutionState } from "../../../../src/core/system-one/types.ts";
 import { OPTIONAL_TOOL_INTENT_CUSTOM_TYPE } from "../../../../src/core/tool-applicability-gate.ts";
 import { localFileMutationIntentOperations } from "../../../../src/core/tools/file-mutation-intent.ts";
@@ -1709,6 +1712,49 @@ export async function icmEndForegroundQuiet(world: HarnessWorld): Promise<void> 
 		"exactly the quiet window falls due",
 	).toBe(1);
 	expect(world.timers.armedSnapshot("continuous-chat").some((timer) => timer.handle === quiet.handle)).toBe(false);
+}
+
+export const UNKNOWN_HANDOFF =
+	"Usage handoff: 0 usage report(s) pending in the session journal, 0 not retained, 0 confirmed row(s) with a journal copy left, 0 unmatched journal(s), 1 request(s) with unknown usage; none is charged to another session.";
+
+export function unknownUsageWarning(requestId: string): string {
+	return `Provider request ${requestId} ended locally with usage still unknown; its original accounting identity is retained in the session journal.`;
+}
+
+/** Consume only a diagnostic the witness asserts, including its occurrence count. */
+export function consumeWarning(world: HarnessWorld, mark: number, message: string, count: number): void {
+	const matches = world.warnings.slice(mark).filter((line) => line === message);
+	expect(matches, `expected diagnostic: ${message}`).toHaveLength(count);
+	for (let i = 0; i < count; i++) world.warnings.splice(world.warnings.indexOf(message, mark), 1);
+}
+
+/** Identify the cancelled attempt before its replacement can settle or supersede another one. */
+export async function captureSupersededReview(world: HarnessWorld, manager: SessionManager, mark: number) {
+	const ledger = createSessionManagerLedgerPort(manager);
+	const slot = journalSlotOf(ledger.identity());
+	if (!slot) throw new Error("Superseded owner evaluation has no durable journal");
+	const disclosed = (warnings: readonly string[]) =>
+		readJournal(slot)?.unresolved?.filter((row) => warnings.includes(unknownUsageWarning(row.requestId))) ?? [];
+	await withDeadline(
+		world.trace,
+		"superseded review discloses its unresolved charge",
+		world.whenWarnings(mark, (seen) => disclosed(seen).length > 0),
+	);
+	const attempts = disclosed(world.warnings.slice(mark));
+	expect(attempts).toHaveLength(1);
+	const attempt = attempts[0]!;
+	const driver = getSystemOneProviderDriver("typesafe");
+	expect(attempt).toMatchObject({
+		requestId: expect.stringMatching(/^[0-9a-f-]{36}:1$/),
+		provider: driver.id,
+		model: driver.model,
+		origin: { sessionId: manager.getSessionId() },
+	});
+	expect(attempt.route).toBeUndefined();
+	expect(attempt.undispatched).toBeUndefined();
+	expect(ledger.findCanonical(attempt.requestId)).toBeUndefined();
+	consumeWarning(world, mark, unknownUsageWarning(attempt.requestId), 1);
+	return attempt;
 }
 
 /** The scripted provider stamps every physical reply uniquely, even across concurrent tracks. */

@@ -13,6 +13,7 @@ import { createBarrier, text } from "../scripted-provider.ts";
 import { type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";
 import { runSummaryPricingJourney } from "./journey-1-summary-pricing.ts";
 import {
+	consumeWarning,
 	crashCutChecks,
 	expectOwnerWords,
 	ICM_INTAKE_JUDGMENTS,
@@ -21,22 +22,14 @@ import {
 	icmReadContinuousNodes,
 	icmReadContinuousRecords,
 	icmReadScheduler,
+	UNKNOWN_HANDOFF,
 } from "./shared.ts";
 
 const ACCOUNTING_HOLD = "Memory summaries wait for response usage accounting to recover.";
 const ACCOUNTING_STORAGE = "Memory summaries wait for accounting storage.";
-const UNKNOWN_HANDOFF =
-	"Usage handoff: 0 usage report(s) pending in the session journal, 0 not retained, 0 confirmed row(s) with a journal copy left, 0 unmatched journal(s), 1 request(s) with unknown usage; none is charged to another session.";
 const MISSING_USAGE = "Continuous-chat compaction 0+1 failed: The provider ended without reporting measured usage.";
 const CAP_HOLD =
 	"Memory summaries are paused for today: they have used $0.25 of the $0.10 daily limit. They resume tomorrow or as soon as the limit is raised, and the full history stays readable.";
-
-/** Consume only a diagnostic the witness asserts, including its occurrence count. */
-function consumeWarning(world: HarnessWorld, mark: number, message: string, count: number): void {
-	const matches = world.warnings.slice(mark).filter((line) => line === message);
-	expect(matches, `expected diagnostic: ${message}`).toHaveLength(count);
-	for (let i = 0; i < count; i++) world.warnings.splice(world.warnings.indexOf(message, mark), 1);
-}
 
 /** Both projects must observe the shared unknown before either session starts closing. */
 async function waitForSharedHold(world: HarnessWorld, mark: number): Promise<void> {
