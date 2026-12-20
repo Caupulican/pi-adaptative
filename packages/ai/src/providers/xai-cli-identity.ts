@@ -1,5 +1,4 @@
-import { randomUUID } from "node:crypto";
-import { constants as zlibConstants, zstdCompressSync } from "node:zlib";
+import type * as NodeZlib from "node:zlib";
 import type { AssistantMessage } from "../types.ts";
 import { appendAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
 import { XAI_CLIENT_CONFIG } from "./xai-client-config.generated.ts";
@@ -9,7 +8,9 @@ export const XAI_CLI_VERSION_HEADERS = { "x-grok-client-version": XAI_CLIENT_CON
 export const XAI_ZSTD_MIN_BYTES = 65_536;
 export const XAI_ZSTD_LEVEL = 3;
 
-const XAI_AGENT_ID = randomUUID();
+const getRandomUUID = (): string => globalThis.crypto.randomUUID();
+const XAI_AGENT_ID = getRandomUUID();
+const readEnv = (name: string): string | undefined => (typeof process === "undefined" ? undefined : process.env[name]);
 const XAI_COMPRESSION_HOSTS = new Set(["cli-chat-proxy.grok.com", "api.x.ai"]);
 const XAI_COMPRESSION_DISABLE_ENV = [
 	"HTTPS_PROXY",
@@ -36,7 +37,7 @@ export const REVIEWED_XAI_INSTALLATIONS = Object.freeze([
 ]);
 
 export const xaiAgentId = (): string => XAI_AGENT_ID;
-export const xaiDeploymentId = (): string | undefined => process.env.GROK_DEPLOYMENT_ID?.trim() || undefined;
+export const xaiDeploymentId = (): string | undefined => readEnv("GROK_DEPLOYMENT_ID")?.trim() || undefined;
 
 /** Headers shared by Grok inference and billing requests. */
 export function xaiCliHeaders(userId?: string): Record<string, string> {
@@ -49,7 +50,7 @@ export function xaiCliHeaders(userId?: string): Record<string, string> {
 }
 
 export function isXaiRequestCompressionEnabled(baseUrl: string): boolean {
-	const override = process.env.GROK_REQUEST_COMPRESSION?.trim().toLowerCase();
+	const override = readEnv("GROK_REQUEST_COMPRESSION")?.trim().toLowerCase();
 	if (override === "0" || override === "false" || override === "no" || override === "off") return false;
 	if (override === "1" || override === "true" || override === "yes" || override === "on") return true;
 	let host: string;
@@ -59,7 +60,7 @@ export function isXaiRequestCompressionEnabled(baseUrl: string): boolean {
 		return false;
 	}
 	return (
-		XAI_COMPRESSION_HOSTS.has(host) && !XAI_COMPRESSION_DISABLE_ENV.some((name) => Boolean(process.env[name]?.trim()))
+		XAI_COMPRESSION_HOSTS.has(host) && !XAI_COMPRESSION_DISABLE_ENV.some((name) => Boolean(readEnv(name)?.trim()))
 	);
 }
 
@@ -81,18 +82,22 @@ export function wrapXaiRequestFetch(
 		const headers = new Headers(
 			init?.headers ?? (typeof Request !== "undefined" && input instanceof Request ? input.headers : undefined),
 		);
-		if (!callerReqId && !headers.has("x-grok-req-id")) headers.set("x-grok-req-id", randomUUID());
+		if (!callerReqId && !headers.has("x-grok-req-id")) headers.set("x-grok-req-id", getRandomUUID());
 		if (attempt > 1 && !callerRetry && !headers.has("x-grok-transient-retry")) {
 			headers.set("x-grok-transient-retry", String(attempt - 1));
 		}
 		let body = init?.body;
 		if (body != null && !headers.has("content-encoding") && isXaiRequestCompressionEnabled(baseUrl)) {
 			const raw =
-				typeof body === "string" ? Buffer.from(body, "utf8") : body instanceof Uint8Array ? body : undefined;
-			if (raw && raw.byteLength >= XAI_ZSTD_MIN_BYTES) {
+				typeof body === "string" ? new TextEncoder().encode(body) : body instanceof Uint8Array ? body : undefined;
+			const zlib =
+				typeof process !== "undefined" && typeof process.getBuiltinModule === "function"
+					? (process.getBuiltinModule("node:zlib") as typeof NodeZlib | undefined)
+					: undefined;
+			if (zlib?.zstdCompressSync && raw && raw.byteLength >= XAI_ZSTD_MIN_BYTES) {
 				try {
-					const compressed = zstdCompressSync(raw, {
-						params: { [zlibConstants.ZSTD_c_compressionLevel]: XAI_ZSTD_LEVEL },
+					const compressed = zlib.zstdCompressSync(raw, {
+						params: { [zlib.constants.ZSTD_c_compressionLevel]: XAI_ZSTD_LEVEL },
 					});
 					if (compressed.byteLength < raw.byteLength) {
 						body = compressed;
