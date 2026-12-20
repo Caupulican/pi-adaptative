@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- Direct Anthropic OAuth Messages requests now select the beta route and open with Claude Code's billing-attribution system block (reviewed client version, `cli` entry point, fixed `cch=00000`). Only Pi-owned OAuth requests gain the block, whatever their endpoint; API-key requests and caller-supplied SDK clients keep their system blocks, and custom endpoints keep their route.
+
 ## [0.105.45] - 2026-12-20
 
 ### Changed

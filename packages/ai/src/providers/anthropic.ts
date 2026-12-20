@@ -63,6 +63,8 @@ import {
 	usesAdaptiveAnthropicThinking,
 } from "./anthropic-model-family.ts";
 import {
+	anthropicOAuthMessagesQuery,
+	anthropicOAuthSystemBlocks,
 	buildAnthropicOAuthClientOptions,
 	mergeAnthropicHeaders,
 	resolveAnthropicOAuthAuthentication,
@@ -436,20 +438,6 @@ function appendAnthropicSubscriptionRateLimitDiagnostics(
 		"anthropic-ratelimit-unified-overage-disabled-reason",
 	);
 
-	if (
-		status === undefined &&
-		reset === undefined &&
-		reset5h === undefined &&
-		reset7d === undefined &&
-		fallback === undefined &&
-		representativeClaim === undefined &&
-		overageStatus === undefined &&
-		overageReset === undefined &&
-		overageDisabledReason === undefined
-	) {
-		return;
-	}
-
 	const details: Record<string, unknown> = {
 		...(status !== undefined ? { status } : {}),
 		...(reset !== undefined ? { reset, resetsAt: reset } : {}),
@@ -465,6 +453,7 @@ function appendAnthropicSubscriptionRateLimitDiagnostics(
 			? { "overage-disabled-reason": overageDisabledReason, overageDisabledReason }
 			: {}),
 	};
+	if (Object.keys(details).length === 0) return;
 
 	appendAssistantMessageDiagnostic(output, {
 		type: "anthropic_subscription_rate_limits",
@@ -502,9 +491,8 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 			);
 
 			const initClient = async (key: string | undefined) => {
-				if (!key && !hasAuthorizationHeader(model.headers, options?.headers)) {
+				if (!key && !hasAuthorizationHeader(model.headers, options?.headers))
 					throw new Error(`No API key for provider: ${model.provider}`);
-				}
 
 				if (model.provider === "github-copilot") {
 					const hasImages = hasCopilotVisionInput(context.messages);
@@ -527,24 +515,18 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 					options?.sessionId,
 					cacheSessionId,
 				);
-				if (
-					created.compatibility &&
-					!output.diagnostics?.some((entry) => entry.type === "anthropic_client_compatibility")
-				) {
+				if (created.isOAuthToken && !output.diagnostics?.some((d) => d.type === "anthropic_client_compatibility")) {
+					const { inspection, installedVersion, warning } = created.compatibility;
 					appendAssistantMessageDiagnostic(output, {
 						type: "anthropic_client_compatibility",
 						timestamp: Date.now(),
-						details: {
-							inspection: created.compatibility.inspection,
-							installedVersion: created.compatibility.installedVersion,
-							message: created.compatibility.warning,
-						},
+						details: { inspection, installedVersion, message: warning },
 					});
 				}
 				return created;
 			};
-			let { client, isOAuthToken: isOAuth } = options?.client
-				? { client: options.client, isOAuthToken: false }
+			let created = options?.client
+				? { client: options.client, isOAuthToken: false as const }
 				: await initClient(apiKey);
 			const sessionHeaders = prepareCommandCodeSessionHeaders(model.api, options, model.headers);
 			const preparePayload = async (prior?: {
@@ -553,11 +535,11 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 			}) => {
 				const toolNameMap = createToolNameMap(
 					context.tools ?? [],
-					isOAuth ? { normalizeName: toClaudeCodeName } : undefined,
+					created.isOAuthToken ? { normalizeName: toClaudeCodeName } : undefined,
 				);
 				cacheWriteReservation?.release(false);
 				cacheWriteReservation = undefined;
-				const built = buildParams(model, context, isOAuth, toolNameMap, toolDisclosure, options);
+				const built = buildParams(model, context, created, toolNameMap, toolDisclosure, options);
 				const params = await applyProviderPayloadHook(built.params, model, options?.onPayload, {
 					message: output,
 					accountScope: options?.providerAccountKey,
@@ -580,16 +562,18 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 			response = await executeWithAuthRecovery(model.provider, options, async (replacementKey) => {
 				if (replacementKey) {
 					apiKey = replacementKey;
-					const created = await initClient(apiKey);
-					client = created.client;
-					isOAuth = created.isOAuthToken;
+					created = await initClient(apiKey);
 					payload = await preparePayload(payload);
 				}
+				const { client, isOAuthToken } = created;
 				return payload.send((requestOptions) => {
 					const guarded = wrapSdkClientWireFetch(client, options);
 					if (!guarded.wrapped) prepareProviderWireSend(options);
 					else assertProviderTransportAuthorized(options);
-					return guarded.client.messages.create({ ...payload.params, stream: true }, requestOptions).asResponse();
+					const query = anthropicOAuthMessagesQuery(model.provider, client.baseURL, isOAuthToken);
+					return guarded.client.messages
+						.create({ ...payload.params, stream: true }, { ...requestOptions, ...(query ? { query } : {}) })
+						.asResponse();
 				}, sessionHeaders(client.baseURL));
 			});
 			appendAnthropicSubscriptionRateLimitDiagnostics(output, response.headers);
@@ -790,6 +774,10 @@ function createAnthropicSdkClient(options: AnthropicClientOptions): Anthropic {
 	return new Anthropic({ ...options, dangerouslyAllowBrowser: true });
 }
 
+type AnthropicClient =
+	| { client: Anthropic; isOAuthToken: false }
+	| { client: Anthropic; isOAuthToken: true; compatibility: AnthropicCompatibilitySnapshot };
+
 async function createClient(
 	model: Model<"anthropic-messages">,
 	apiKey: string | undefined,
@@ -802,7 +790,7 @@ async function createClient(
 	dynamicHeaders?: Record<string, string>,
 	sessionId?: string,
 	cacheSessionId?: string,
-): Promise<{ client: Anthropic; isOAuthToken: boolean; compatibility?: AnthropicCompatibilitySnapshot }> {
+): Promise<AnthropicClient> {
 	// Adaptive thinking models have interleaved thinking built in, so skip the beta header.
 	const needsInterleavedBeta = interleavedThinking && !usesAdaptiveAnthropicThinking(model);
 	const betaFeatures: string[] = [];
@@ -825,9 +813,7 @@ async function createClient(
 		return { client, isOAuthToken: false };
 	}
 
-	if (!apiKey) {
-		throw new Error(`No API key for provider: ${model.provider}`);
-	}
+	if (!apiKey) throw new Error(`No API key for provider: ${model.provider}`);
 	const createOAuthClient = async () => {
 		const { options, compatibility } = await buildAnthropicOAuthClientOptions({
 			accessToken: apiKey,
@@ -899,7 +885,7 @@ async function createClient(
 function buildParams(
 	model: Model<"anthropic-messages">,
 	context: Context,
-	isOAuthToken: boolean,
+	created: AnthropicClient,
 	toolNameMap: IndexedToolNameMap,
 	toolDisclosure: ToolSchemaDisclosurePlan,
 	options?: AnthropicOptions,
@@ -929,7 +915,7 @@ function buildParams(
 					model.baseUrl,
 					model.input,
 					model.supportedImageMimeTypes,
-					isOAuthToken,
+					created.isOAuthToken,
 					compat.allowEmptySignature,
 					context.tools?.map((tool) => tool.name),
 					toolDisclosure.mode,
@@ -956,32 +942,12 @@ function buildParams(
 		stream: true,
 	};
 
-	// Subscription authentication requires its protocol identity.
-	if (isOAuthToken) {
-		params.system = [
-			{
-				type: "text",
-				text: "You are Claude Code, Anthropic's official CLI for Claude.",
-				// When the caller has a system prompt, its following marker already caches this identity block.
-				...(cacheControl && !context.systemPrompt ? { cache_control: cacheControl } : {}),
-			},
-		];
-		if (context.systemPrompt) {
-			params.system.push({
-				type: "text",
-				text: sanitizeSurrogates(context.systemPrompt),
-				...(cacheControl ? { cache_control: cacheControl } : {}),
-			});
-		}
-	} else if (context.systemPrompt) {
+	const systemPrompt = context.systemPrompt ? sanitizeSurrogates(context.systemPrompt) : undefined;
+	if (created.isOAuthToken) {
+		params.system = anthropicOAuthSystemBlocks(created.compatibility.identity.version, systemPrompt, cacheControl);
+	} else if (systemPrompt) {
 		// Keep the system and its preceding tools warm across changes in the turn history.
-		params.system = [
-			{
-				type: "text",
-				text: sanitizeSurrogates(context.systemPrompt),
-				...(cacheControl ? { cache_control: cacheControl } : {}),
-			},
-		];
+		params.system = [{ type: "text", text: systemPrompt, ...(cacheControl ? { cache_control: cacheControl } : {}) }];
 	}
 
 	// Temperature is incompatible with extended thinking (adaptive or budget-based),

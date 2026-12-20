@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { get } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import Anthropic from "@anthropic-ai/sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { streamAnthropic } from "../src/providers/anthropic.ts";
 import { getAnthropicOAuthUsage } from "../src/providers/anthropic-account.ts";
@@ -152,6 +153,7 @@ describe("Claude reviewed request identity", () => {
 
 		await getAnthropicOAuthUsage({ accessToken: "oauth-access", fetch: fetchMock });
 
+		expect(request?.url).toBe("https://api.anthropic.com/api/oauth/usage");
 		expect(request?.headers.get("user-agent")).toBe(usageUserAgent);
 	});
 
@@ -184,24 +186,55 @@ describe("Claude reviewed request identity", () => {
 });
 
 describe("Claude request authentication ownership", () => {
-	it("uses stored credential authority and only a prefix check for raw overrides", () => {
-		const context = anthropicOAuthProvider.getRequestContext!({
+	const model: Model<"anthropic-messages"> = {
+		id: "oauth-owner",
+		name: "OAuth owner",
+		api: "anthropic-messages",
+		provider: "anthropic",
+		baseUrl: "https://api.anthropic.com",
+		reasoning: false,
+		input: ["text"],
+		contextWindow: 1000,
+		maxTokens: 100,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	};
+	const rawOAuth = "sk-ant-oat01-raw-override";
+	const storedOAuth = {
+		apiKey: "opaque-access-token",
+		providerRequestContext: anthropicOAuthProvider.getRequestContext!({
 			access: "opaque-access-token",
 			refresh: "opaque-refresh-token",
 			expires: Date.now() + 60_000,
-		});
+		}),
+	};
+
+	it("uses stored credential authority and only a prefix check for raw overrides", () => {
+		const context = storedOAuth.providerRequestContext;
 		expect(resolveAnthropicOAuthAuthentication(context, "opaque-access-token")).toBe(true);
-		expect(resolveAnthropicOAuthAuthentication(undefined, "sk-ant-oat01-raw-override")).toBe(true);
+		expect(resolveAnthropicOAuthAuthentication(undefined, rawOAuth)).toBe(true);
 		expect(resolveAnthropicOAuthAuthentication(undefined, "api-key-containing-sk-ant-oat-inside")).toBe(false);
 		expect(() => resolveAnthropicOAuthAuthentication({ provider: "anthropic" }, "opaque-access-token")).toThrow(
 			"Invalid Anthropic account session",
 		);
 	});
 
-	it("keeps stored OAuth authoritative over a bearer compatibility override", async () => {
+	const attribution = `x-anthropic-billing-header: cc_version=${PACKAGED_ANTHROPIC_IDENTITY.version}; cc_entrypoint=cli; cch=00000;`;
+
+	async function systemTexts(request: Request): Promise<string[]> {
+		const body = (await request.json()) as { system?: { text?: string }[] | string };
+		return typeof body.system === "string" ? [body.system] : (body.system ?? []).map((block) => block.text ?? "");
+	}
+
+	function captureMessages(rejectFirst = false) {
 		const requests: Request[] = [];
 		vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
 			requests.push(new Request(input, init));
+			if (rejectFirst && requests.length === 1) {
+				return Response.json(
+					{ type: "error", error: { type: "authentication_error", message: "retry" } },
+					{ status: 401 },
+				);
+			}
 			const events = [
 				{
 					type: "message_start",
@@ -216,36 +249,78 @@ describe("Claude request authentication ownership", () => {
 				},
 			);
 		});
-		const oauthModel: Model<"anthropic-messages"> = {
-			id: "oauth-owner",
-			name: "OAuth owner",
-			api: "anthropic-messages",
-			provider: "anthropic",
-			baseUrl: "https://unused.invalid",
-			reasoning: false,
-			input: ["text"],
-			contextWindow: 1000,
-			maxTokens: 100,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			compat: { authFormat: "bearer" },
-		};
+		return requests;
+	}
+
+	it("keeps stored OAuth authoritative over a bearer compatibility override", async () => {
+		const requests = captureMessages();
 		await streamAnthropic(
-			oauthModel,
+			{ ...model, baseUrl: "https://unused.invalid", compat: { authFormat: "bearer" } },
 			{ messages: [] },
-			{
-				apiKey: "opaque-access-token",
-				providerRequestContext: anthropicOAuthProvider.getRequestContext!({
-					access: "opaque-access-token",
-					refresh: "opaque-refresh-token",
-					expires: Date.now() + 60_000,
-				}),
-			},
+			storedOAuth,
 		).result();
 
 		expect(requests).toHaveLength(1);
+		expect(requests[0]!.url).toBe("https://unused.invalid/v1/messages");
 		expect(requests[0]!.headers.get("authorization")).toBe("Bearer opaque-access-token");
 		expect(requests[0]!.headers.get("x-api-key")).toBeNull();
 		expect(requests[0]!.headers.get("anthropic-beta")).toContain("oauth-2025-04-20");
+		// Attribution leads the system blocks on every subscription request, whatever the endpoint.
+		expect(await systemTexts(requests[0]!)).toEqual([
+			attribution,
+			"You are Claude Code, Anthropic's official CLI for Claude.",
+		]);
+	});
+
+	it.each(["adapter", "caller"] as const)("scopes raw OAuth routing to the SDK client owner (%s)", async (owner) => {
+		const requests = captureMessages();
+		const client =
+			owner === "caller"
+				? new Anthropic({ apiKey: null, authToken: rawOAuth, baseURL: model.baseUrl, fetch })
+				: undefined;
+		const result = await streamAnthropic(model, { messages: [] }, { apiKey: rawOAuth, client }).result();
+		expect(result.stopReason).toBe("stop");
+		expect(requests).toHaveLength(1);
+		expect(requests[0]!.headers.get("authorization")).toBe(`Bearer ${rawOAuth}`);
+		expect(requests[0]!.url).toBe(`${model.baseUrl}/v1/messages${owner === "adapter" ? "?beta=true" : ""}`);
+		// A caller-owned SDK client keeps its own request shape.
+		expect((await systemTexts(requests[0]!)).some((text) => text.startsWith("x-anthropic-billing-header:"))).toBe(
+			owner === "adapter",
+		);
+	});
+
+	it.each(["https://api.anthropic.com", "https://api.anthropic.com/"])(
+		"preserves the direct OAuth Messages beta query across a 401 retry at %s",
+		async (baseUrl) => {
+			const requests = captureMessages(true);
+			const result = await streamAnthropic(
+				{ ...model, baseUrl },
+				{ messages: [] },
+				{ ...storedOAuth, maxRetries: 0, onAuthRejection: () => "replacement-access-token" },
+			).result();
+			expect(result.stopReason).toBe("stop");
+			const endpoint = "https://api.anthropic.com/v1/messages?beta=true";
+			expect(requests.map((request) => [request.url, request.headers.get("authorization")])).toEqual([
+				[endpoint, "Bearer opaque-access-token"],
+				[endpoint, "Bearer replacement-access-token"],
+			]);
+			for (const request of requests) expect((await systemTexts(request))[0]).toBe(attribution);
+		},
+	);
+
+	it.each([
+		{ provider: "anthropic", baseUrl: model.baseUrl, apiKey: "fixture-api-key" },
+		{ provider: "custom", baseUrl: model.baseUrl, apiKey: rawOAuth },
+		{ provider: "anthropic", baseUrl: "http://api.anthropic.com", apiKey: rawOAuth },
+		{ provider: "anthropic", baseUrl: "https://api.anthropic.com:8443", apiKey: rawOAuth },
+		{ provider: "anthropic", baseUrl: "https://api.anthropic.com/proxy", apiKey: rawOAuth },
+	])("leaves $provider Messages unchanged at $baseUrl outside direct OAuth", async ({ provider, baseUrl, apiKey }) => {
+		const requests = captureMessages();
+		await streamAnthropic({ ...model, provider, baseUrl }, { messages: [] }, { apiKey }).result();
+		expect(requests.map((request) => request.url)).toEqual([`${baseUrl}/v1/messages`]);
+		expect((await systemTexts(requests[0]!)).some((text) => text.startsWith("x-anthropic-billing-header:"))).toBe(
+			false,
+		);
 	});
 });
 

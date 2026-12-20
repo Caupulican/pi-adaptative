@@ -1,6 +1,6 @@
 /**
- * Anthropic request-header ownership: explicit authorization detection, deterministic merging and
- * the Claude Code subscription identity/session headers.
+ * Anthropic OAuth request ownership: authentication detection, query selection, deterministic header
+ * merging and the Claude Code subscription identity/session headers.
  */
 
 import type { ProviderRequestContext } from "../utils/oauth/types.ts";
@@ -32,6 +32,39 @@ export function resolveAnthropicOAuthAuthentication(
 	}
 	// Raw overrides have no credential record. Match Claude Code's bounded environment-token check.
 	return accessToken.startsWith("sk-ant-oat");
+}
+
+/** Select the beta Messages route only for Pi-owned OAuth against the direct Anthropic API. */
+export function anthropicOAuthMessagesQuery(
+	provider: string,
+	baseUrl: string,
+	isOAuth: boolean,
+): { beta: "true" } | undefined {
+	const direct = baseUrl === "https://api.anthropic.com" || baseUrl === "https://api.anthropic.com/";
+	return isOAuth && provider === "anthropic" && direct ? { beta: "true" } : undefined;
+}
+
+/**
+ * System blocks of a subscription request; Claude Code attributes each request ahead of every other block.
+ * shortcut: version, entry point and first-party constant only, without Claude Code's binary-derived
+ * version suffix or per-request session fields.
+ */
+export function anthropicOAuthSystemBlocks<C>(
+	version: string,
+	systemPrompt: string | undefined,
+	cacheControl: C | undefined,
+): { type: "text"; text: string; cache_control?: C }[] {
+	const block = (text: string, cached = true) => ({
+		type: "text" as const,
+		text,
+		...(cached && cacheControl ? { cache_control: cacheControl } : {}),
+	});
+	// The caller's following marker already caches the identity block.
+	return [
+		block(`x-anthropic-billing-header: cc_version=${version}; cc_entrypoint=cli; cch=00000;`, false),
+		block("You are Claude Code, Anthropic's official CLI for Claude.", !systemPrompt),
+		...(systemPrompt ? [block(systemPrompt)] : []),
+	];
 }
 
 export function buildAnthropicOAuthHeaders(
