@@ -539,6 +539,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 				assertCurrentGroupPeer: (agentId) => this._botLifecycle.assertCurrentGroupPeer(agentId),
 				fleetAllowance: subscriptionAllowancePort(() => this.deps.subscriptionAllowance),
 				getWarmSpecialistLimit: this.deps.getWarmSpecialistLimit,
+				getCompiledOrchestratorProfile: this.deps.getCompiledOrchestratorProfile,
 				taskWatches: this._routineAssembly.taskWatches(() => this._routines.current),
 				workerMail: this._rootBots.workerMail,
 			},

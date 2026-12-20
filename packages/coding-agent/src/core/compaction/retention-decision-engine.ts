@@ -12,7 +12,7 @@
  * from them through `noteTrace`, which reaches the session's evaluation recorder when one is given.
  */
 
-import type { SemanticDecisionEngine } from "../../kernel/decision/engine.ts";
+import type { SemanticDecisionEngine, SystemOneRequestTier } from "../../kernel/decision/engine.ts";
 import type { DecisionResult } from "../../kernel/decision/evaluation.ts";
 import type { NoulDirection } from "../../kernel/decision/noul.ts";
 import type { Consequence, DecisionDefinition } from "../../kernel/decision/primitives.ts";
@@ -95,6 +95,8 @@ export function createRetentionDecisionEngine(
 				.map(definitionOf);
 			if (decisions.length === 0) return {};
 
+			const requestedTier = (options as { readonly tier?: SystemOneRequestTier } | undefined)?.tier;
+			const tier = requestedTier ?? (options?.occupancy === "background" ? "advisory" : undefined);
 			const evaluation = await engine.evaluate(
 				createDecisionProgram({ id: program.program_id, decisions }),
 				state ?? {},
@@ -102,6 +104,7 @@ export function createRetentionDecisionEngine(
 					consequence: (options?.consequence as Consequence | undefined) ?? "medium",
 					signal: options?.signal,
 					...(options?.occupancy === undefined ? {} : { occupancy: options.occupancy }),
+					...(tier === undefined ? {} : { tier }),
 					...(options?.selfSettledMiddleBand ? { selfSettledMiddleBand: true } : {}),
 				},
 			);

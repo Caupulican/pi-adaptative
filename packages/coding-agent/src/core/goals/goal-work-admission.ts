@@ -1,7 +1,7 @@
 /** Grounds model-proposed goal work in the original owner input admitted to the current run. */
 
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
-import { ownerMessagesNewestFirst } from "../../kernel/turn-origin.ts";
+import { isGreetingText, ownerMessagesNewestFirst } from "../../kernel/turn-origin.ts";
 import { textContentPrefix } from "../context/message-text.ts";
 import type { OwnerEvidenceLedger, OwnerEvidenceRecord, OwnerWords } from "../learning/owner-evidence-ledger.ts";
 import { ownerRequestForJudge, ownerTypedText, programOverOwnerWords } from "../security/owner-paste-boundary.ts";
@@ -92,8 +92,7 @@ export function currentGoalWorkSource(
 
 /** A greeting alone supplies conversation context without requesting task execution. */
 export function greetingWorkRefusal(owner: OwnerWords | undefined): string | undefined {
-	return owner &&
-		/^(?:hi|hello|hey|oi|olá|ola|bom dia|boa tarde|boa noite)[!.\s]*$/iu.test(ownerTypedText(owner).trim())
+	return owner && isGreetingText(ownerTypedText(owner))
 		? "The current owner input is a greeting. Reply to it before pursuing remembered work."
 		: undefined;
 }

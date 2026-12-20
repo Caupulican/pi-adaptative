@@ -2,19 +2,23 @@
 
 ### Added
 
-- Built-in diagram rendering and a `visualize` tool for turning architecture notes, workflows, and graphs into terminal-friendly diagrams directly in conversation.
-- Managed live cowork review with `lazygit` (`/cowork`), allowing changes to be reviewed and accepted or blocked with decisions returned directly to the active session.
-- Named orchestrator profiles and multi-agent swarm handoffs (`/orchestrator`) for routing coordinated work across models and specialized roles.
+- Built-in diagram and chart rendering with a `visualize` tool (including grouped bars, sparklines, tables, and connected architecture diagrams) available directly in the default tool surface.
+- Managed live cowork review with `lazygit` (`/cowork`), supporting accept, block, pause/resume holds, and cross-platform window launch fallbacks while returning decisions to the active session.
+- Named orchestrator profiles and multi-agent swarm handoffs (`/orchestrator`) with project-scoped activation and cross-provider independence enforcement.
 
 ### Changed
 
-- Read-only status and inspection commands (`/usage`, `/status`, `/changelog`, `/model-fitness`, and related overlays) now open in non-blocking views while a turn is actively running.
-- Streamlined session storage, usage accounting, policy evaluation, and context management into clearer shared layers for faster hot paths and lower memory overhead.
+- Read-only status and inspection commands (`/usage`, `/status`, `/changelog`, `/model-fitness`, `/learn review`, `/task`, `/steps`, `/proactivity prefs`, and related overlays) open in non-blocking floating views while a turn is actively running without displacing active prompts.
+- Faster background and advisory evaluation with bounded timeouts, parallel batch processing, request coalescing, deterministic fast paths for greetings and read-only shell commands, and lower idle overhead.
+- Streamlined session storage, usage accounting, policy evaluation, disk retention cleanup, and context management for faster hot paths and lower memory usage.
 - Automated verification receipts now exclude non-evidence tools, and per-turn background summary retries are capped lower to reduce unnecessary overhead.
 
 ### Fixed
 
-- Preserved prompt cache prefixes more consistently across turns by stabilizing background knowledge updates and active skill context handling.
+- Preserved prompt cache prefixes across turns and resumed sessions by restoring active skill context, fixing stuck frame state, and stabilizing background knowledge updates.
+- Fixed false positives on shell security checks for quoted prose and non-shell `| sha256sum` pipelines while keeping dynamic installer commands and unverified downloads gated.
+- Restored decision ledger WAL truncation after vacuuming and fixed retention planning when recent-pair preservation is set to zero.
+- Fixed `/models list` overwriting lines, `/task` listing drops, `/session` resize double-wrapping, and `/goal` interactive command routing.
 - Scoped request snapshot message metadata to the current turn tail and omitted it for worker transcripts to prevent multi-megabyte session bloat.
 - Awaited remote hub shutdown cleanly during background lane abort so sockets do not linger after close.
 - Improved interactive slash-command routing, keyboard navigation (`Home`, `End`, `g`, `G`) in scrollable cards, and theme method binding across terminal views.

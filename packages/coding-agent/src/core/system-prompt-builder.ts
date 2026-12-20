@@ -15,6 +15,7 @@ import { isCodeModeTool } from "./codemode/receipt.ts";
 import { codeModePrompt } from "./codemode/wiring.ts";
 import { resolveMemoryPromptBudget } from "./context/memory-prompt-budget.ts";
 import { instructionFilePlaces } from "./delegation/worker-parent-ceiling.ts";
+import type { CompiledOrchestratorProfile } from "./execution/swarm/orchestrator-profile-compiler.ts";
 import type { BuildSystemPromptOptions, Extension } from "./extensions/types.ts";
 import type { MemoryManager } from "./memory/memory-manager.ts";
 import { icmGuidance } from "./memory/providers/icm.ts";
@@ -93,6 +94,8 @@ export interface SystemPromptBuilderDeps {
 	getSystemPromptOverride?(): string | undefined;
 	/** The agent's identity (soul.md). Read once per builder so the cached prompt prefix stays stable. */
 	getAgentIdentity?(): AgentIdentity;
+	/** Optional active compiled orchestrator profile (v2); injects a concise 1–2 line summary when set. */
+	getCompiledOrchestratorProfile?(): CompiledOrchestratorProfile | undefined;
 	/** The clock the prompt's date is read from (the session's `system-prompt` timer owner); the system clock if omitted. */
 	promptClock?: Pick<TimerPort, "now">;
 }
@@ -203,6 +206,21 @@ export class SystemPromptBuilder {
 		const soul = this.deps.getSettingsManager().getActiveProfileSoul();
 		if (!soul) return undefined;
 		return `SITUATION SOUL\n${soul}`;
+	}
+
+	private _buildOrchestratorProfilePrompt(): string | undefined {
+		const profile = this.deps.getCompiledOrchestratorProfile?.();
+		if (!profile) return undefined;
+		const roles = Object.keys(profile.roleProfiles).join(", ") || "none";
+		const strategy = profile.modelRouterOverlay.hmoeTeamStrategy;
+		const indepEntries = Object.entries(profile.independenceConstraints);
+		const indep =
+			indepEntries.length > 0
+				? indepEntries.map(([agent, peers]) => `${agent}≠${peers.join("/")}`).join(", ")
+				: profile.modelRouterOverlay.hmoeIndependence && profile.modelRouterOverlay.hmoeIndependence !== "none"
+					? profile.modelRouterOverlay.hmoeIndependence
+					: undefined;
+		return `ORCHESTRATOR PROFILE: ${profile.profileId} (entry: ${profile.entryAgent}, maxHandoffs: ${profile.maxHandoffs}${strategy ? `, strategy: ${strategy}` : ""})\nRoles: ${roles}${indep ? ` | Independence: ${indep}` : ""}`;
 	}
 
 	private _buildSelfModificationPrompt(profile: ModelCapabilityProfile): string | undefined {
@@ -370,6 +388,7 @@ export class SystemPromptBuilder {
 			// R6: situational soul — the active profile's identity prefix, switched atomically with the
 			// profile's capabilities/model. Most prominent, so it comes first.
 			this._buildSituationSoulPrompt(),
+			this._buildOrchestratorProfilePrompt(),
 			this._buildProjectInstructionIsolationPrompt(modelCapability),
 			this._buildModelAdaptationPrompt(),
 			this._buildToolSelectionHintPrompt(validToolNames),

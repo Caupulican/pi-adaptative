@@ -1,10 +1,4 @@
-/**
- * Compiler turning a validated `OrchestratorProfileV2` into runtime overlays and Swarm agents.
- *
- * Emits sparse model-router and advisor overlays, worker model pins, concrete
- * `OrchestrationProfile` records per agent, `SwarmAgent` definitions for direct handoffs,
- * and cross-provider independence constraints.
- */
+/** Compiler turning a validated `OrchestratorProfileV2` into runtime overlays, role profiles, and Swarm agents. */
 
 import type { OrchestratorProfileV2, SwarmAgent } from "../../../kernel/swarm-contracts.ts";
 import type { HmoeIndependence, HmoePreset, HmoeTeamStrategy, HmoeWeights } from "../../expert-routing/vocabulary.ts";
@@ -16,7 +10,13 @@ import {
 	type RiskBudget,
 	type WorkerRole,
 } from "../../orchestration/contracts.ts";
-import type { WorkerModelPinsSettings } from "../../orchestration/worker-model-pins.ts";
+import {
+	type ResolvedWorkerModelPin,
+	resolveWorkerModelPin,
+	type WorkerModelPinPolicy,
+	type WorkerModelPinStart,
+	type WorkerModelPinsSettings,
+} from "../../orchestration/worker-model-pins.ts";
 import type { AdvisorSettings, ModelRouterSettings } from "../../settings/settings-schema.ts";
 
 const DEFAULT_MAX_CONCURRENT = 1;
@@ -39,53 +39,189 @@ export interface CompiledOrchestratorProfile {
 	readonly swarmAgents: Record<string, SwarmAgent>;
 	readonly independenceConstraints: Record<string, readonly string[]>;
 }
-
 export interface CompileOrchestratorProfileOptions {
 	readonly now?: string;
 }
-
-/** Whether two provider identifiers represent distinct providers (case-insensitive trimmed check). */
-export function areProvidersIndependent(leftProvider: string, rightProvider: string): boolean {
-	return leftProvider.trim().toLowerCase() !== rightProvider.trim().toLowerCase();
+export interface ResolveProfileWorkerModelOptions {
+	readonly role: WorkerRole;
+	readonly agentId?: string;
+	readonly excludedProviders?: readonly string[];
+	readonly basePinPolicy?: WorkerModelPinPolicy;
+	readonly modelPinStart?: WorkerModelPinStart;
+}
+export interface ResolvedProfileWorkerModel {
+	readonly binding?: OrchestrationModelBinding;
+	readonly agentId?: string;
+	readonly candidates: readonly OrchestrationModelBinding[];
+	readonly source: "agent-candidate" | "profile-pin" | "base-pin" | "none";
+	readonly independentFromProviders: readonly string[];
+}
+export interface AppliedOrchestratorProfilePolicy {
+	readonly profileId: string;
+	readonly modelRouter: ModelRouterSettings;
+	readonly advisor: AdvisorSettings;
+	readonly modelPinPolicy: WorkerModelPinPolicy;
+	readonly roleProfiles: Record<string, OrchestrationProfile>;
+	readonly independenceConstraints: Record<string, readonly string[]>;
+	readonly hasCrossProviderConstraint: boolean;
 }
 
-function compiledAgentProfileId(orchestratorProfileId: string, agentId: string): string {
-	return `${orchestratorProfileId}.${agentId}`;
+const pickDefined = <T extends object, K extends keyof T>(src: T, keys: readonly K[]): Partial<Pick<T, K>> => {
+	const out: Partial<Pick<T, K>> = {};
+	for (const k of keys) if (src[k] !== undefined) out[k] = src[k];
+	return out;
+};
+
+export const areProvidersIndependent = (left: string, right: string): boolean =>
+	left.trim().toLowerCase() !== right.trim().toLowerCase();
+
+const isIndependentFromAll = (provider: string, excluded: readonly string[]): boolean =>
+	excluded.every((peer) => areProvidersIndependent(provider, peer));
+
+export function assertProviderIndependence(candidate: string, peers: readonly string[], label = "agent"): void {
+	const conflict = peers.find((peer) => !areProvidersIndependent(candidate, peer));
+	if (conflict !== undefined)
+		throw new Error(
+			`Provider independence violation for '${label}': provider '${candidate}' must differ from '${conflict}'.`,
+		);
 }
 
-function compileModelRouterOverlay(profile: OrchestratorProfileV2): ModelRouterSettings {
-	const src = profile.modelRouter;
-	if (!src) return {};
-	const overlay: ModelRouterSettings = {};
-	if (src.enabled !== undefined) overlay.enabled = src.enabled;
-	if (src.selectionMode !== undefined) overlay.selectionMode = src.selectionMode;
-	if (src.poolPreference !== undefined) overlay.poolPreference = src.poolPreference;
-	if (src.cheapModel !== undefined) overlay.cheapModel = src.cheapModel;
-	if (src.mediumModel !== undefined) overlay.mediumModel = src.mediumModel;
-	if (src.expensiveModel !== undefined) overlay.expensiveModel = src.expensiveModel;
-	if (src.cheapThinking !== undefined) overlay.cheapThinking = src.cheapThinking;
-	if (src.mediumThinking !== undefined) overlay.mediumThinking = src.mediumThinking;
-	if (src.expensiveThinking !== undefined) overlay.expensiveThinking = src.expensiveThinking;
-	if (src.hmoePreset !== undefined) overlay.hmoePreset = src.hmoePreset as HmoePreset;
-	if (src.hmoeTeamStrategy !== undefined) overlay.hmoeTeamStrategy = src.hmoeTeamStrategy as HmoeTeamStrategy;
-	if (src.hmoeIndependence !== undefined) overlay.hmoeIndependence = src.hmoeIndependence as HmoeIndependence;
-	if (src.hmoeWeights !== undefined) overlay.hmoeWeights = { ...src.hmoeWeights } as HmoeWeights;
-	return overlay;
+function findProfileAgentForRole(compiled: CompiledOrchestratorProfile, role: WorkerRole, agentId?: string) {
+	if (agentId && compiled.roleProfiles[agentId]) return { agentId, profile: compiled.roleProfiles[agentId] };
+	const entry = compiled.roleProfiles[compiled.entryAgent];
+	if (entry?.role === role) return { agentId: compiled.entryAgent, profile: entry };
+	for (const [id, profile] of Object.entries(compiled.roleProfiles))
+		if (profile.role === role) return { agentId: id, profile };
+	return undefined;
 }
 
-function compileAdvisorOverlay(profile: OrchestratorProfileV2): AdvisorSettings {
-	const src = profile.advisor;
-	if (!src) return {};
-	const overlay: AdvisorSettings = {};
-	if (src.enabled !== undefined) overlay.enabled = src.enabled;
-	if (src.model !== undefined) overlay.model = src.model;
-	if (src.thinkingLevel !== undefined) overlay.thinkingLevel = src.thinkingLevel;
-	if (src.planThinkingLevel !== undefined) overlay.planThinkingLevel = src.planThinkingLevel;
-	if (src.timeoutMs !== undefined) overlay.timeoutMs = src.timeoutMs;
-	return overlay;
+export function hasProfileIndependenceConflict(
+	compiled: CompiledOrchestratorProfile,
+	role: WorkerRole,
+	candidateProvider: string,
+	peerProviders: readonly string[],
+	agentId?: string,
+): boolean {
+	if (peerProviders.length === 0) return false;
+	const match = findProfileAgentForRole(compiled, role, agentId);
+	return Boolean(
+		match &&
+			compiled.independenceConstraints[match.agentId]?.length &&
+			!isIndependentFromAll(candidateProvider, peerProviders),
+	);
 }
 
-/** Compile a validated `OrchestratorProfileV2` into runtime routing overlays and executable agent definitions. */
+export function resolveProfileWorkerModel(
+	compiled: CompiledOrchestratorProfile,
+	options: ResolveProfileWorkerModelOptions,
+): ResolvedProfileWorkerModel {
+	const excluded = options.excludedProviders ?? [];
+	const match = findProfileAgentForRole(compiled, options.role, options.agentId);
+	const independentFromProviders = match ? (compiled.independenceConstraints[match.agentId] ?? []) : [];
+	if (match) {
+		const raw = match.profile.modelPolicy.candidates;
+		const eligible = excluded.length ? raw.filter((c) => isIndependentFromAll(c.provider, excluded)) : raw;
+		return {
+			...(eligible[0] ? { binding: { ...eligible[0] } } : {}),
+			agentId: match.agentId,
+			candidates: eligible.map((c) => ({ ...c })),
+			source: "agent-candidate",
+			independentFromProviders,
+		};
+	}
+	const eligiblePin = (b: OrchestrationModelBinding | undefined) =>
+		b && (!excluded.length || isIndependentFromAll(b.provider, excluded)) ? b : undefined;
+	const pin = eligiblePin(
+		options.modelPinStart?.leaderRuntime === true && compiled.workerModelPins.leader
+			? compiled.workerModelPins.leader
+			: compiled.workerModelPins.roles?.[options.role],
+	);
+	if (pin) return { binding: { ...pin }, candidates: [{ ...pin }], source: "profile-pin", independentFromProviders };
+	const base = options.basePinPolicy
+		? eligiblePin(resolveWorkerModelPin(options.basePinPolicy, options.role, options.modelPinStart)?.binding)
+		: undefined;
+	return base
+		? { binding: { ...base }, candidates: [{ ...base }], source: "base-pin", independentFromProviders }
+		: { candidates: [], source: "none", independentFromProviders };
+}
+
+export function applyOrchestratorProfilePolicy(
+	compiled: CompiledOrchestratorProfile,
+	base: {
+		readonly modelRouter?: ModelRouterSettings;
+		readonly advisor?: AdvisorSettings;
+		readonly modelPinPolicy?: WorkerModelPinPolicy;
+	} = {},
+): AppliedOrchestratorProfilePolicy {
+	const basePolicy = base.modelPinPolicy ?? ({ status: "absent" } as const);
+	let modelPinPolicy: WorkerModelPinPolicy = basePolicy;
+	if (basePolicy.status !== "invalid") {
+		const byRole: Partial<Record<WorkerRole, ResolvedWorkerModelPin>> =
+			basePolicy.status === "active" ? { ...basePolicy.byRole } : {};
+		for (const [role, binding] of Object.entries(compiled.workerModelPins.roles ?? {}) as [
+			WorkerRole,
+			OrchestrationModelBinding,
+		][])
+			byRole[role] ??= { binding: { ...binding }, source: "directoryProfile", tier: "role" };
+		const leader =
+			(basePolicy.status === "active" ? basePolicy.leader : undefined) ??
+			(compiled.workerModelPins.leader
+				? { binding: { ...compiled.workerModelPins.leader }, source: "directoryProfile", tier: "leader" }
+				: undefined);
+		modelPinPolicy =
+			Object.keys(byRole).length > 0 || leader
+				? {
+						status: "active",
+						...(leader ? { leader } : {}),
+						byRole,
+						...(basePolicy.status === "active" && basePolicy.diagnostics
+							? { diagnostics: basePolicy.diagnostics }
+							: {}),
+					}
+				: { status: "absent" };
+	}
+	return {
+		profileId: compiled.profileId,
+		modelRouter: { ...base.modelRouter, ...compiled.modelRouterOverlay },
+		advisor: { ...base.advisor, ...compiled.advisorOverlay },
+		modelPinPolicy,
+		roleProfiles: compiled.roleProfiles,
+		independenceConstraints: compiled.independenceConstraints,
+		hasCrossProviderConstraint: Object.keys(compiled.independenceConstraints).length > 0,
+	};
+}
+
+const ROUTER_KEYS = [
+	"enabled",
+	"selectionMode",
+	"poolPreference",
+	"cheapModel",
+	"mediumModel",
+	"expensiveModel",
+	"cheapThinking",
+	"mediumThinking",
+	"expensiveThinking",
+] as const;
+const ADVISOR_KEYS = ["enabled", "model", "thinkingLevel", "planThinkingLevel", "timeoutMs"] as const;
+
+const compileModelRouterOverlay = ({ modelRouter: src }: OrchestratorProfileV2): ModelRouterSettings =>
+	src
+		? {
+				...pickDefined(src, ROUTER_KEYS),
+				...(src.hmoePreset !== undefined ? { hmoePreset: src.hmoePreset as HmoePreset } : {}),
+				...(src.hmoeTeamStrategy !== undefined
+					? { hmoeTeamStrategy: src.hmoeTeamStrategy as HmoeTeamStrategy }
+					: {}),
+				...(src.hmoeIndependence !== undefined
+					? { hmoeIndependence: src.hmoeIndependence as HmoeIndependence }
+					: {}),
+				...(src.hmoeWeights !== undefined ? { hmoeWeights: { ...src.hmoeWeights } as HmoeWeights } : {}),
+			}
+		: {};
+
+const compileAdvisorOverlay = ({ advisor: src }: OrchestratorProfileV2): AdvisorSettings =>
+	src ? pickDefined(src, ADVISOR_KEYS) : {};
+
 export function compileOrchestratorProfile(
 	profile: OrchestratorProfileV2,
 	options: CompileOrchestratorProfileOptions = {},
@@ -95,84 +231,57 @@ export function compileOrchestratorProfile(
 	const swarmAgents: Record<string, SwarmAgent> = {};
 	const independenceConstraints: Record<string, readonly string[]> = {};
 	const rolePins: Partial<Record<WorkerRole, OrchestrationModelBinding>> = {};
-
-	const entryConfig = profile.agents[profile.entryAgent];
-	const entryPrimary = entryConfig?.modelPolicy.candidates[0];
-	const workerModelPins: WorkerModelPinsSettings = {
-		...(entryPrimary && entryConfig?.role === "orchestrator" ? { leader: { ...entryPrimary } } : {}),
-	};
+	const agentProfileId = (id: string) => `${profile.profileId}.${id}`;
+	const entryCfg = profile.agents[profile.entryAgent];
+	const entryPrimary = entryCfg?.modelPolicy.candidates[0];
+	const workerModelPins: WorkerModelPinsSettings =
+		entryPrimary && entryCfg?.role === "orchestrator" ? { leader: { ...entryPrimary } } : {};
 
 	for (const [agentId, config] of Object.entries(profile.agents)) {
-		const candidates = config.modelPolicy.candidates.map((candidate) => ({ ...candidate }));
-		const primary = candidates[0]!;
+		const candidates = config.modelPolicy.candidates.map((c) => ({ ...c }));
 		const budget: RiskBudget = config.budget ? { ...config.budget } : {};
 		const minLease =
 			budget.maxWallClockMs !== undefined ? budget.maxWallClockMs + LEASE_HEADROOM_MS : DEFAULT_LEASE_TTL_MS;
-		const leaseTtlMs = config.leaseTtlMs ?? minLease;
-		const verificationProfileId = config.verificationAgentId
-			? compiledAgentProfileId(profile.profileId, config.verificationAgentId)
-			: undefined;
-
-		const dispatchProfileIds =
-			config.role === "orchestrator"
-				? config.allowedHandoffs.map((target) => compiledAgentProfileId(profile.profileId, target))
-				: [];
-
 		roleProfiles[agentId] = {
 			schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
-			profileId: compiledAgentProfileId(profile.profileId, agentId),
+			profileId: agentProfileId(agentId),
 			description: config.description,
 			role: config.role,
-			modelPolicy: {
-				mode: config.modelPolicy.mode,
-				candidates,
-			},
+			modelPolicy: { mode: config.modelPolicy.mode, candidates },
 			capabilityCeiling: [...config.capabilities] as HarnessCapability[],
 			toolNames: [...config.toolNames],
 			...(config.readOnly === true ? { readOnly: true } : {}),
 			...(config.shellReadOnly === true ? { shellReadOnly: true } : {}),
 			resourceProfileNames: [],
-			dispatchProfileIds,
+			dispatchProfileIds:
+				config.role === "orchestrator" ? config.allowedHandoffs.map((target) => agentProfileId(target)) : [],
 			delegationLimits: { maxDepth: 0, maxChildrenPerAgent: 0 },
 			budget,
 			maxConcurrent: config.maxConcurrent ?? DEFAULT_MAX_CONCURRENT,
-			leaseTtlMs,
+			leaseTtlMs: config.leaseTtlMs ?? minLease,
 			requireIndependentVerification: config.requireIndependentVerification === true,
-			...(verificationProfileId ? { verificationProfileId } : {}),
+			...(config.verificationAgentId ? { verificationProfileId: agentProfileId(config.verificationAgentId) } : {}),
 			...(profile.sourcePath ? { sourcePath: profile.sourcePath } : {}),
 			createdAt: timestamp,
 			updatedAt: timestamp,
 		};
-
+		const maxTurns = config.maxTurns ?? profile.maxTurnsPerAgent;
 		swarmAgents[agentId] = {
 			id: agentId,
 			role: config.role,
 			description: config.description,
 			instructions: config.instructions ?? config.description,
 			allowedHandoffs: [...config.allowedHandoffs],
-			modelPolicy: {
-				mode: config.modelPolicy.mode,
-				candidates,
-			},
+			modelPolicy: { mode: config.modelPolicy.mode, candidates },
 			...(config.readOnly !== undefined ? { readOnly: config.readOnly } : {}),
-			...(config.maxTurns !== undefined || profile.maxTurnsPerAgent !== undefined
-				? { maxTurns: config.maxTurns ?? profile.maxTurnsPerAgent }
-				: {}),
+			...(maxTurns !== undefined ? { maxTurns } : {}),
 		};
-
-		if (config.requireIndependentProviderFrom && config.requireIndependentProviderFrom.length > 0) {
+		if (config.requireIndependentProviderFrom?.length)
 			independenceConstraints[agentId] = [...config.requireIndependentProviderFrom];
-		}
-
 		// Entry agent wins its role slot if multiple agents share one role.
-		if (!rolePins[config.role] || agentId === profile.entryAgent) {
-			rolePins[config.role] = { ...primary };
-		}
+		if (!rolePins[config.role] || agentId === profile.entryAgent) rolePins[config.role] = { ...candidates[0]! };
 	}
-
-	if (Object.keys(rolePins).length > 0) {
-		workerModelPins.roles = rolePins;
-	}
+	if (Object.keys(rolePins).length > 0) workerModelPins.roles = rolePins;
 
 	return {
 		profileId: profile.profileId,

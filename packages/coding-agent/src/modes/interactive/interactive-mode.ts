@@ -91,6 +91,7 @@ import { CustomEditor, editorWords, recalledMessage } from "./components/custom-
 import { CustomMessageComponent } from "./components/custom-message.ts";
 import { ExpandableText } from "./components/expandable-text.ts";
 import { FooterComponent, type FooterServices } from "./components/footer.ts";
+import { showFloatingSelector } from "./components/inspection-overlay.ts";
 import type { MarkdownTransformFn } from "./components/markdown-transform.ts";
 import { ReplyBylineTracker, replyByline, replyModelRef } from "./components/reply-byline.ts";
 import { SkillInvocationMessageComponent } from "./components/skill-invocation-message.ts";
@@ -2310,18 +2311,12 @@ export class InteractiveMode {
 		});
 	}
 
-	/**
-	 * Shows a selector component in place of the editor.
-	 * @param create Factory that receives a `done` callback and returns the component and focus target
-	 */
+	/** Shows a selector over a live turn (preserving dialogs) or in place of the editor. */
 	private showSelector(
-		create: (done: () => void) => {
-			component: Component;
-			focus: Component;
-			onSuperseded?: () => void;
-		},
+		create: (done: () => void) => { component: Component; focus: Component; onSuperseded?: () => void },
 	): void {
-		this.overlayHost.showSelector(() => this.editor, create);
+		if (!showFloatingSelector(this.session, this.ui, create))
+			this.overlayHost.showSelector(() => this.editor, create);
 	}
 
 	/** Narrow seam shared by the session-picker/tree/fork and model-selector flows. */

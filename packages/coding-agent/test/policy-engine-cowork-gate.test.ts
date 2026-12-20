@@ -116,6 +116,40 @@ describe("DeterministicPolicyGate cowork completion gate", () => {
 		});
 		expect(gate.check(completionRequest, advisory).allowed).toBe(false);
 	});
+
+	it("blocks completion while coworkGate.isHeld() or coworkState hold is active", () => {
+		const coworkState = new CoworkReviewState();
+		let held = true;
+		const explicitHoldGate = new DeterministicPolicyGate({
+			coworkGate: {
+				coworkState,
+				getCurrentDiffHash: () => undefined,
+				isHeld: () => held,
+				getHoldReason: () => "Owner inspecting",
+			},
+		});
+		const paused = explicitHoldGate.check(completionRequest);
+		expect(paused.allowed).toBe(false);
+		expect(paused.deterministic).toMatchObject({
+			lane: "deterministic",
+			decision: "deny",
+			ruleId: "cowork.paused",
+		});
+
+		held = false;
+		expect(explicitHoldGate.check(completionRequest).allowed).toBe(true);
+
+		const stateHoldGate = new DeterministicPolicyGate({
+			coworkGate: {
+				coworkState,
+				getCurrentDiffHash: () => undefined,
+			},
+		});
+		coworkState.applyVerdict({ verdict: "pause", repoRoot, reason: "Hold edits", at: 20 });
+		expect(stateHoldGate.check(completionRequest).allowed).toBe(false);
+		coworkState.applyVerdict({ verdict: "resume", repoRoot, at: 21 });
+		expect(stateHoldGate.check(completionRequest).allowed).toBe(true);
+	});
 });
 
 describe("ContextEngine + PrefixCustodyGate", () => {

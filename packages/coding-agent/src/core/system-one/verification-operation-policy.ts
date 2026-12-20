@@ -122,6 +122,8 @@ export type VerificationOperationDecision =
 export interface VerificationLocalEffects {
 	readonly scopeEligible: boolean;
 	readonly boundedRead: boolean;
+	/** Native local tool with no outward/destructive edge classes (allows soft_pass when allEffectsAbsent). */
+	readonly localNative?: boolean;
 }
 
 export function verificationOperationAdmitted(decision: VerificationOperationDecision): boolean {
@@ -154,7 +156,10 @@ export function decideVerificationOperation(
 		reinforced = reinforcementAllowed && noulBand(probability, "required_true", "gating") === "hard_pass";
 	}
 	if (band === "hard_pass") return "allow";
-	if (local.scopeEligible && (local.boundedRead || (band === "soft_pass" && allEffectsAbsent) || reinforced))
+	if (
+		(local.scopeEligible && (local.boundedRead || (band === "soft_pass" && allEffectsAbsent) || reinforced)) ||
+		(local.localNative && band === "soft_pass" && allEffectsAbsent)
+	)
 		return "provisional";
 	return "local_effects_unproven";
 }

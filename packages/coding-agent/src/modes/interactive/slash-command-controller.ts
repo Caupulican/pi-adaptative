@@ -31,7 +31,7 @@ import type { ActivityLaneComponent } from "./components/activity-lane.ts";
 import type { BashExecutionComponent } from "./components/bash-execution.ts";
 import { DynamicBorder } from "./components/dynamic-border.ts";
 import type { FooterComponent } from "./components/footer.ts";
-import { showInspectionOverlay } from "./components/inspection-overlay.ts";
+import { presentInspectionReport } from "./components/inspection-overlay.ts";
 import { type ShortcutSection, ShortcutsWindow } from "./components/shortcuts-window.ts";
 import { TreeSelectorComponent } from "./components/tree-selector.ts";
 import * as configBackup from "./config-backup.ts";
@@ -99,7 +99,7 @@ export class SlashCommandController {
 		return {
 			getLoadView: () => this.host.session.getProviderLoadView(),
 			setEmergencyStop: (engaged: boolean, reason?: string) => this.host.session.setEmergencyStop(engaged, reason),
-			...this.operatorCommandOutput(),
+			...this.operatorCommandOutput("/load"),
 		};
 	}
 
@@ -111,7 +111,7 @@ export class SlashCommandController {
 				if (closed.length) this.host.refreshActivityLane();
 				return closed;
 			},
-			...this.operatorCommandOutput(),
+			...this.operatorCommandOutput("/verification"),
 		};
 	}
 
@@ -127,18 +127,19 @@ export class SlashCommandController {
 				this.host.refreshActivityLane();
 				return revoked;
 			},
-			...this.operatorCommandOutput(),
+			...this.operatorCommandOutput("/edge"),
 		};
 	}
 
 	/** The three ways an operator-only command speaks: a status row, an error row, or a block in the conversation. */
-	operatorCommandOutput() {
+	operatorCommandOutput(title = "Output") {
 		return {
 			showStatus: (message: string) => this.host.showStatus(message),
 			showError: (message: string) => this.host.showError(message),
-			showText: (body: string) => {
-				reportCommands.appendReport(this.host, body);
-			},
+			showText: (body: string) =>
+				presentInspectionReport(this.host.session, this.host.ui, title, body, (text) =>
+					reportCommands.appendReport(this.host, text),
+				),
 		};
 	}
 
@@ -153,7 +154,7 @@ export class SlashCommandController {
 			repairHistoryAccountingState: () => this.host.session.memoryOperator.repairHistoryAccountingState(),
 			getMemorySystem: () => this.host.session.getMemorySystem(),
 			setMemorySystem: (system: MemorySystem) => this.host.session.setMemorySystem(system),
-			...this.operatorCommandOutput(),
+			...this.operatorCommandOutput("/memory"),
 		};
 	}
 
@@ -165,7 +166,7 @@ export class SlashCommandController {
 				if (dismissed.length) this.host.refreshActivityLane();
 				return dismissed;
 			},
-			...this.operatorCommandOutput(),
+			...this.operatorCommandOutput("/verify"),
 		};
 	}
 
@@ -241,6 +242,10 @@ export class SlashCommandController {
 		}
 		if (this.host.session.isCompacting) {
 			this.host.showWarning(interfaceText().commandController.commands.reloadWaitingForCompaction);
+			return false;
+		}
+		if (isForegroundTurnLive(this.host.session)) {
+			this.host.showWarning(interfaceText().interactive.foregroundBusy("reload", keyText("app.interrupt")));
 			return false;
 		}
 
@@ -363,40 +368,26 @@ export class SlashCommandController {
 		| { ok: false; error: string } {
 		const usage = interfaceText().commandController.commands.goalContinueUsage;
 		const parts = text.trim().split(/\s+/).slice(1);
-		if (parts.length > 3) {
-			return { ok: false, error: usage };
-		}
-
-		const parseBoundedInteger = (
-			value: string | undefined,
-			fallback: number,
-			min: number,
-			max: number,
-		): number | undefined => {
-			if (value === undefined || value.length === 0) return fallback;
-			if (!/^\d+$/.test(value)) return undefined;
-			const parsed = Number.parseInt(value, 10);
-			if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) return undefined;
-			return parsed;
+		if (parts.length > 3) return { ok: false, error: usage };
+		const parseIntBound = (value: string | undefined, fallback: number, max: number): number | undefined => {
+			if (!value) return fallback;
+			const parsed = /^\d+$/.test(value) ? Number.parseInt(value, 10) : Number.NaN;
+			return Number.isSafeInteger(parsed) && parsed <= max ? parsed : undefined;
 		};
-
-		const maxTurns = parseBoundedInteger(parts[0], DEFAULT_GOAL_CONTINUE_MAX_TURNS, 0, MAX_GOAL_CONTINUE_MAX_TURNS);
-		const maxStallTurns = parseBoundedInteger(
+		const maxTurns = parseIntBound(parts[0], DEFAULT_GOAL_CONTINUE_MAX_TURNS, MAX_GOAL_CONTINUE_MAX_TURNS);
+		const maxStallTurns = parseIntBound(
 			parts[1],
 			DEFAULT_GOAL_CONTINUE_MAX_STALL_TURNS,
-			0,
 			MAX_GOAL_CONTINUE_MAX_STALL_TURNS,
 		);
-		const maxWallClockMinutes = parseBoundedInteger(
+		const maxWallClockMinutes = parseIntBound(
 			parts[2],
 			DEFAULT_GOAL_CONTINUE_MAX_WALL_CLOCK_MINUTES,
-			0,
 			MAX_GOAL_CONTINUE_MAX_WALL_CLOCK_MINUTES,
 		);
-		if (maxTurns === undefined || maxStallTurns === undefined || maxWallClockMinutes === undefined) {
-			return { ok: false, error: usage };
-		}
-		return { ok: true, maxTurns, maxStallTurns, maxWallClockMinutes };
+		return maxTurns === undefined || maxStallTurns === undefined || maxWallClockMinutes === undefined
+			? { ok: false, error: usage }
+			: { ok: true, maxTurns, maxStallTurns, maxWallClockMinutes };
 	}
 
 	async handleGoalCommand(text: string): Promise<void> {
@@ -439,7 +430,15 @@ export class SlashCommandController {
 	}
 
 	async handleSoulCommand(text: string): Promise<void> {
-		await handleSoulCommand({ soul: this.host.session.soul, ...this.ownerTextCommandSurface() }, text);
+		await handleSoulCommand(
+			{
+				soul: this.host.session.soul,
+				session: this.host.session,
+				ui: this.host.ui,
+				...this.ownerTextCommandSurface(),
+			},
+			text,
+		);
 	}
 
 	async handleSystemPromptCommand(text: string): Promise<void> {
@@ -462,10 +461,14 @@ export class SlashCommandController {
 			text,
 		);
 		this.host.refreshActivityLane?.();
-		const state = this.host.session.getTaskStepsStateSnapshot();
-		if ((!state || state.steps.length === 0 || statusMessage?.startsWith("/task ")) && statusMessage) {
-			this.host.activityLane?.announce(statusMessage, "neutral");
-		}
+		if (statusMessage)
+			presentInspectionReport(
+				this.host.session,
+				this.host.ui,
+				text.startsWith("/steps") ? "/steps" : "/task",
+				statusMessage,
+				(body) => this.host.activityLane?.announce(body, "neutral"),
+			);
 	}
 
 	async handleGoalContinueCommand(text: string): Promise<void> {
@@ -483,32 +486,6 @@ export class SlashCommandController {
 	}
 
 	handleSessionCommand(): void {
-		if (isForegroundTurnLive(this.host.session)) {
-			const innerWidth = Math.max(36, Math.min(96, Math.max(40, this.host.ui.terminal.columns - 8)) - 4);
-			const parts: string[] = [];
-			sessionFlows.handleSessionCommand({
-				session: this.host.session,
-				sessionManager: this.host.sessionManager,
-				chatContainer: {
-					addChild: (component) => {
-						if (component instanceof Text) {
-							parts.push(
-								component
-									.render(innerWidth)
-									.map((line) => line.replace(/ +$/, ""))
-									.join("\n"),
-							);
-						}
-					},
-				},
-				ui: {
-					requestRender: () => {
-						if (parts.length) showInspectionOverlay(this.host.ui, "/session", parts.join("\n"));
-					},
-				},
-			});
-			return;
-		}
 		sessionFlows.handleSessionCommand({
 			session: this.host.session,
 			sessionManager: this.host.sessionManager,
@@ -614,20 +591,14 @@ export class SlashCommandController {
 		stats: { installed: string[]; skipped: string[] },
 	): void {
 		if (!fs.existsSync(src)) return;
-
-		const entries = fs.readdirSync(src, { withFileTypes: true });
 		fs.mkdirSync(dest, { recursive: true });
-
-		for (const entry of entries) {
+		for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
 			const srcPath = path.join(src, entry.name);
 			const destPath = path.join(dest, entry.name);
-
-			if (entry.isDirectory()) {
-				this.copyResourcesRecursively(srcPath, destPath, force, stats);
-			} else if (entry.isFile()) {
-				if (fs.existsSync(destPath) && !force) {
-					stats.skipped.push(destPath);
-				} else {
+			if (entry.isDirectory()) this.copyResourcesRecursively(srcPath, destPath, force, stats);
+			else if (entry.isFile()) {
+				if (fs.existsSync(destPath) && !force) stats.skipped.push(destPath);
+				else {
 					fs.copyFileSync(srcPath, destPath);
 					stats.installed.push(destPath);
 				}
@@ -650,12 +621,6 @@ export class SlashCommandController {
 		);
 	}
 
-	/**
-	 * `/curate` — skill curator (#32). With no args, lists reflection-promoted skills proposed for
-	 * archival (stale/unused) and pairs proposed for consolidation (overlapping). PROPOSE-ONLY: the user
-	 * applies actions explicitly via `/curate archive <name>` / `/curate restore <name>`. Never touches
-	 * hand-authored skills; archival is restorable.
-	 */
 	handleCurateCommand(args: string): void {
 		resourceShellCommands.handleCurateCommand(this.host, args);
 	}

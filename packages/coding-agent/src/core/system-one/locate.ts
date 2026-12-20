@@ -14,7 +14,7 @@ import type { CredentialExposureBoundary } from "../secrets/credential-exposure-
 import type { JevAdapter } from "./adapter.ts";
 import { type QuestionDefinition, SYSTEM_ONE_PINNED_MODEL, toTypeSafeEvaluationQuestions } from "./catalog.ts";
 import { SYSTEM_ONE_SCAN_CONCURRENCY } from "./code-duplicates.ts";
-import { SYSTEM_ONE_STAGE_DEADLINE_MS } from "./controller.ts";
+import { prepareJevState, resolveSystemOneDeadlineMs, type SystemOneRequestTier } from "./config.ts";
 import {
 	clipLine,
 	collectLocateCandidates,
@@ -225,9 +225,17 @@ export class FileLocator {
 				const bytes = Buffer.byteLength(JSON.stringify({ state: batch.state, questions: wire }));
 				const started = Date.now();
 				try {
+					const prepared = prepareJevState(batch.state);
+					const tier: SystemOneRequestTier = "advisory";
 					const response = await adapter.evaluate(
-						{ state: batch.state, questions: wire },
-						{ impact: "read_only", timeoutMs: SYSTEM_ONE_STAGE_DEADLINE_MS, ...(signal ? { signal } : {}) },
+						{ state: prepared.redactedState, questions: wire },
+						{
+							impact: "read_only",
+							tier,
+							prepared,
+							timeoutMs: resolveSystemOneDeadlineMs(tier),
+							...(signal ? { signal } : {}),
+						},
 					);
 					if (evaluationId !== undefined) observer?.noteResponse?.(evaluationId, response);
 					const scored: LocateMatch[] = [];

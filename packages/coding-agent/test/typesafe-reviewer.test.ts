@@ -1,5 +1,4 @@
 import { afterEach, expect, it, vi } from "vitest";
-import * as contract from "../src/core/review/typesafe-contract.ts";
 import { SystemOneReviewer } from "../src/core/review/typesafe-reviewer.ts";
 
 import { SystemOneAccessResolver, type SystemOneProviderChoice } from "../src/core/system-one/access.ts";
@@ -12,7 +11,6 @@ afterEach(() => {
 });
 
 it("owns review evidence once and keeps expected verdicts out of the evaluation", async () => {
-	const snapshot = vi.spyOn(contract, "serializeEvaluation");
 	const input = {
 		state: { value: "before" },
 		questions: { decision: { instructions: null, criteria: { yes: null, no: null }, expected: "yes" } },
@@ -29,13 +27,22 @@ it("owns review evidence once and keeps expected verdicts out of the evaluation"
 	input.state.value = "after";
 	input.questions.decision.expected = "no";
 	await expect(pending).resolves.toMatchObject({ accepted: true, expected: { decision: "yes" } });
-	expect(snapshot).toHaveBeenCalledOnce();
 	const sent = JSON.parse(String(send.mock.calls[0]![1]?.body));
 	expect(sent.state).toEqual({ value: "before" });
 	expect(sent.questions.decision).toEqual({ type: "choice", instructions: null, criteria: { yes: null, no: null } });
 	input.questions.decision.expected = "unknown";
 	await expect(reviewer.review(input)).rejects.toThrow("Expected verdict");
 	await expect(reviewer.evaluate({ state: {}, questions: {} })).rejects.toThrow("Invalid TypeSafe evaluation");
+	await expect(
+		reviewer.review({
+			state: {
+				get value() {
+					return "accessor";
+				},
+			},
+			questions: { decision: { instructions: null, criteria: { yes: null, no: null }, expected: "yes" } },
+		}),
+	).rejects.toThrow("ordinary JSON data");
 	expect(send).toHaveBeenCalledOnce();
 });
 

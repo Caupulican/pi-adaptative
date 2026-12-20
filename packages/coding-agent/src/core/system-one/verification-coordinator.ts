@@ -2,7 +2,11 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { isProvablyObservationalToolCall } from "../../kernel/boundary-ports.ts";
 import { isNoulProbability } from "../../kernel/decision/noul.ts";
-import { choiceProbability } from "../../kernel/decision/thresholds.ts";
+import {
+	choiceProbability,
+	MIN_REPAIRED_RESOLUTION_CONFIDENCE,
+	MIN_RESOLUTION_CONFIDENCE,
+} from "../../kernel/decision/thresholds.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
 import {
@@ -35,7 +39,6 @@ import { SYSTEM_ONE_TOOL_NAME } from "./tool-names.ts";
 import type { VerificationCalibrationPort } from "./verification-calibration-loop.ts";
 import {
 	captureVerificationArguments,
-	MIN_RESOLUTION_CONFIDENCE,
 	SemanticVerificationObligationTracker,
 	type SemanticVerificationObligationView,
 } from "./verification-obligations.ts";
@@ -412,6 +415,7 @@ function missingResolutionProof(
 	receipts: readonly { id: string; role: string; tool: string }[],
 	disposition: VerificationResolutionRequest["disposition"],
 ) {
+	const minConfidence = disposition === "repaired" ? MIN_REPAIRED_RESOLUTION_CONFIDENCE : MIN_RESOLUTION_CONFIDENCE;
 	const evidenceGap = obligation.source === PEER_REVIEW_EVIDENCE_SOURCE && disposition === "rejected";
 	const conditions = evidenceGap
 		? ["evidence_closes_gap"]
@@ -424,12 +428,12 @@ function missingResolutionProof(
 		// Read on P(the chosen option); a Choice's `confidence` is only a transform of its top probability.
 		const confidence = choiceProbability(answer);
 		const choice = typeof answer?.choice === "string" ? answer.choice : undefined;
-		if (choice === check.choice && confidence !== undefined && confidence >= MIN_RESOLUTION_CONFIDENCE) return [];
+		if (choice === check.choice && confidence !== undefined && confidence >= minConfidence) return [];
 		const judgment = !choice
 			? "not_returned"
 			: confidence === undefined
 				? "invalid_confidence"
-				: confidence < MIN_RESOLUTION_CONFIDENCE
+				: confidence < minConfidence
 					? "uncertain"
 					: choice;
 		return receipts
@@ -859,6 +863,7 @@ export class VerificationCoordinator {
 		const local = {
 			scopeEligible: localScope && (boundedRead || isBoundedLocalShellRecovery(input.tool, input.args, true)),
 			boundedRead: localScope && boundedRead,
+			localNative: localScope,
 		};
 		const operation = {
 			tool: input.tool,
@@ -1004,7 +1009,9 @@ export class VerificationCoordinator {
 				gapProbability !== undefined &&
 				gapProbability >= EVIDENCE_GAP_CLOSES_MIN_PROBABILITY &&
 				answer.noul >= EVIDENCE_GAP_RESOLUTION_MIN_NOUL;
-			const effectiveConfidence = gapCloses ? Math.max(answer.noul, MIN_RESOLUTION_CONFIDENCE) : answer.noul;
+			const minConfidence =
+				input.disposition === "repaired" ? MIN_REPAIRED_RESOLUTION_CONFIDENCE : MIN_RESOLUTION_CONFIDENCE;
+			const effectiveConfidence = gapCloses ? Math.max(answer.noul, minConfidence) : answer.noul;
 			const missingProof = missingResolutionProof(
 				verdict.answers,
 				prepared.obligation,
@@ -1015,9 +1022,7 @@ export class VerificationCoordinator {
 				missingProof
 					.filter(
 						({ judgment, confidence }) =>
-							judgment === NOT_RECOVERY_WORK &&
-							confidence !== undefined &&
-							confidence >= MIN_RESOLUTION_CONFIDENCE,
+							judgment === NOT_RECOVERY_WORK && confidence !== undefined && confidence >= minConfidence,
 					)
 					.map(({ receiptId }) => receiptId),
 			);
@@ -1027,8 +1032,7 @@ export class VerificationCoordinator {
 					id: verdict.id,
 					token: prepared.token,
 					accepted:
-						effectiveConfidence >= MIN_RESOLUTION_CONFIDENCE &&
-						(gapCloses || !evidenceGap || missingProof.length === 0),
+						effectiveConfidence >= minConfidence && (gapCloses || !evidenceGap || missingProof.length === 0),
 					confidence: effectiveConfidence,
 				},
 			});

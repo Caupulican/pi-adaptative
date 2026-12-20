@@ -141,6 +141,7 @@ export async function createSessionSystemOneController(
 		readonly cwd: string;
 		readonly runId: string;
 		readonly hookCoordinator?: SystemOneControllerDeps["hookCoordinator"];
+		readonly getSystemOneFlags?: SystemOneControllerDeps["getSystemOneFlags"];
 	},
 ): Promise<SystemOneController> {
 	const { access, cwd } = input;
@@ -156,5 +157,6 @@ export async function createSessionSystemOneController(
 		adapter,
 		userKeys: await access.keys(),
 		hookCoordinator: input.hookCoordinator,
+		getSystemOneFlags: input.getSystemOneFlags,
 	});
 }

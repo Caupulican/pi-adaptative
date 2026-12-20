@@ -51,7 +51,13 @@ import {
 	terminalProofRef,
 } from "./completion-proof.ts";
 import { completionJudgmentDigest } from "./completion-replay.ts";
-import { DEFAULT_SYSTEM_ONE_CONFIG, type SystemOneConfig } from "./config.ts";
+import {
+	DEFAULT_SYSTEM_ONE_CONFIG,
+	prepareJevState,
+	resolveSystemOneDeadlineMs,
+	type SystemOneConfig,
+	type SystemOneRequestTier,
+} from "./config.ts";
 import {
 	directiveFromPostflight,
 	directiveFromPreflight,
@@ -98,17 +104,13 @@ import {
 } from "./verification-coordinator.ts";
 import { hasRepositoryOutcome, type WorkDiff } from "./work-diff.ts";
 
-/** Asked only when written rules exist. `full_handoff` is not among them: it governs owner questions too. */
+/** Asked only when written rules exist. `full_handoff` also governs owner questions. */
 const RULE_AUTHORITY_QUESTION_IDS: ReadonlySet<string> = new Set([
 	"rules_differ",
 	"overrides_written_rules",
 	"request_holds",
 ]);
-
-/** Leaves room for the owner request when supplied instructions are large. */
 export const USER_REQUEST_RULE_BUDGET = 8_000;
-
-/** The longest owner message the owner-words screen reads (`screenOwnerWords`). */
 const OWNER_SCREEN_CHARACTERS = 1_000;
 
 /** The owner's request as it is classified, or undefined when it carries no content to classify. */
@@ -158,6 +160,7 @@ export interface SystemOneControllerDeps {
 	truthSource?: () => CanonicalHydration | undefined;
 	/** The work under completion as the repository shows it; read once per completion check. */
 	workDiffSource?: (signal?: AbortSignal) => Promise<WorkDiff | undefined> | WorkDiff | undefined;
+	getSystemOneFlags?: () => { enableRetentionEvalV2?: boolean; enablePriorJudges?: boolean } | undefined;
 }
 
 interface StageValidation {
@@ -191,15 +194,18 @@ export class SystemOneStageInterruptedError extends Error {
 }
 
 /**
- * SystemOneController: Top-level orchestrator for System One validation.
- * Enforces the full lifecycle: intake -> preflight -> tool-gate -> postflight -> drift -> completion transaction.
- */
-/**
- * The longest a stage or an intake classification waits for System One, retries and backoff included: p99 of
- * the recorded stage calls is under 3 s. Past it the call is an outage, which each consumer already handles,
- * instead of holding a turn for the transport's own limit (50 s per attempt, retried).
+ * Top-level orchestrator for System One validation: intake -> preflight -> tool-gate -> postflight -> drift -> completion.
+ * Stage/intake deadline defaults to 5s (p99 < 3s) so outages fall through instead of waiting on transport retries.
  */
 export const SYSTEM_ONE_STAGE_DEADLINE_MS = 5_000;
+
+const ADVISORY_STAGES: ReadonlySet<ValidationStage> = new Set([
+	"code_duplicate",
+	"unsettled_item",
+	"route_choice",
+	"intake",
+	"reporting_requirement",
+]);
 
 /** The one question every route choice asks; a set of option sets asks it once per set. */
 function routeChoiceQuestion(options: readonly { id: string; description: string }[]): QuestionDefinition {
@@ -219,6 +225,7 @@ export class SystemOneController {
 	readonly config: SystemOneConfig;
 	readonly hookCoordinator?: IntegrityHookCoordinator;
 	private evaluationObserver?: SemanticEvaluationObserver;
+	private getSystemOneFlags?: SystemOneControllerDeps["getSystemOneFlags"];
 	private uncertaintyPort?: SemanticUncertaintyPort;
 	private truthSource?: () => CanonicalHydration | undefined;
 	private mayHaveObjective?: () => boolean;
@@ -235,6 +242,7 @@ export class SystemOneController {
 		this.config = deps.config ?? DEFAULT_SYSTEM_ONE_CONFIG;
 		this.hookCoordinator = deps.hookCoordinator;
 		this.evaluationObserver = deps.evaluationObserver;
+		this.getSystemOneFlags = deps.getSystemOneFlags;
 		this.truthSource = deps.truthSource;
 		this.workDiffSource = deps.workDiffSource;
 		let verificationRecord: ReturnType<VerificationHost["storage"]["readRecords"]>;
@@ -469,7 +477,15 @@ export class SystemOneController {
 			const questionsHash = hashQuestions(questions);
 			const stateHash = this.store.computeStateHash();
 			const { model, evaluationId } = this.startEvaluation(`system-one:${stage}`, impact);
-			const response = await this.evaluateQuestions(evaluationId, model, stateView, questions, impact, signal);
+			const response = await this.evaluateQuestions(
+				evaluationId,
+				model,
+				stateView,
+				questions,
+				impact,
+				stage,
+				signal,
+			);
 			if (evaluationId !== undefined) this.evaluationObserver?.settleOk(evaluationId);
 
 			const decision: ValidationDecision = {
@@ -509,12 +525,16 @@ export class SystemOneController {
 		state: Record<string, unknown>,
 		questions: Readonly<QuestionPack>,
 		impact: ToolImpact,
+		stage: ValidationStage | undefined,
 		signal?: AbortSignal,
 	) {
 		try {
+			const prepared = prepareJevState(state);
+			const tier: SystemOneRequestTier =
+				impact === "read_only" && stage !== undefined && ADVISORY_STAGES.has(stage) ? "advisory" : "gating";
 			const response = await this.adapter.evaluate(
-				{ model, state, questions: toTypeSafeEvaluationQuestions(questions) },
-				{ impact, timeoutMs: SYSTEM_ONE_STAGE_DEADLINE_MS, signal },
+				{ model, state: prepared.redactedState, questions: toTypeSafeEvaluationQuestions(questions) },
+				{ impact, tier, prepared, timeoutMs: resolveSystemOneDeadlineMs(tier), signal },
 			);
 			if (evaluationId !== undefined) this.evaluationObserver?.noteResponse?.(evaluationId, response);
 			return response;
@@ -527,11 +547,7 @@ export class SystemOneController {
 		}
 	}
 
-	/**
-	 * One read-only request about the owner's words, reported on the session's evaluation sink. A failure
-	 * is `unavailable` and settles the record; the caller settles a successful one once it has read the
-	 * answers.
-	 */
+	/** One read-only request about the owner's words, reported on the session's evaluation sink. */
 	private async evaluateIntake(
 		programId: string,
 		state: Record<string, unknown>,
@@ -543,7 +559,15 @@ export class SystemOneController {
 	> {
 		const { model, evaluationId } = this.startEvaluation(programId, "read_only");
 		try {
-			const response = await this.evaluateQuestions(evaluationId, model, state, questions, "read_only", signal);
+			const response = await this.evaluateQuestions(
+				evaluationId,
+				model,
+				state,
+				questions,
+				"read_only",
+				undefined,
+				signal,
+			);
 			return { status: "evaluated", response, evaluationId };
 		} catch (error) {
 			return { status: "unavailable", reason: error instanceof Error ? error.message : String(error) };
@@ -551,19 +575,8 @@ export class SystemOneController {
 	}
 
 	/**
-	 * One classification of the user request: whether it authorizes work, whether delivery is local
-	 * commits with push forbidden, and how it stands against the written rules.
-	 *
-	 * Only questions whose answer can still change something are asked. Every edge class already
-	 * granted makes `capabilities_authorized` inert; no written rules makes the four rule questions
-	 * inert. An unasked question keeps its neutral answer, so dropping one never changes a verdict.
-	 *
-	 * A failure is reported as `unavailable`, never as "nothing was asked for". The caller must be
-	 * able to tell a classified "no restriction" from a classification that did not run.
-	 * Stage-pack intake below is kept for tests and hooks; production admission is SteeringPlane JEV-001..003.
-	 *
-	 * `optionalToolsOnly` asks the optional-tool questions alone, for words whose owner policy is already judged: the
-	 * policy fields of that outcome are unasked, so they are neutral and are never applied as owner policy.
+	 * Classifies owner request authorization, delivery limits, written-rule standing, and optional tools.
+	 * Unasked questions remain neutral; failures report `unavailable`. Production admission uses JEV-001..003.
 	 */
 	async classifyUserRequest(
 		request: string,
@@ -663,13 +676,7 @@ export class SystemOneController {
 		};
 	}
 
-	/**
-	 * Which of the queued owner messages may carry an instruction: one request, one question per message.
-	 * A message is reported as not carrying one only when the screen's "only small talk" answer is a hard pass; an unsure
-	 * answer or an outage reports it as carrying, so the caller classifies it in full. The screen can
-	 * cost a call, never lose an instruction: a message is read within `OWNER_SCREEN_CHARACTERS`, pasted spans shortened first
-	 * (`boundOwnerRequest`), and one whose typed words alone do not fit is not screened but reported as carrying.
-	 */
+	/** Screens queued owner messages in one request; unsure/outage/oversized messages report as carrying. */
 	async screenOwnerWords(
 		messages: readonly string[],
 		options: { signal?: AbortSignal } = {},
@@ -701,11 +708,7 @@ export class SystemOneController {
 		return { status: "screened", carriesInstruction };
 	}
 
-	/**
-	 * What the request does to each model pool. A pool Choice at 0.90 or above decides; one between
-	 * 0.80 and 0.90 is settled by a narrower yes/no follow-up in a second request, all such pools at
-	 * once; anything lower changes nothing and is reported as a doubt.
-	 */
+	/** Evaluates model pool changes (decide >= 0.90, follow-up [0.80, 0.90), else doubt). */
 	async evaluateModelPools(
 		request: string,
 		signal?: AbortSignal,
@@ -799,11 +802,7 @@ export class SystemOneController {
 		if (directive) this.noteControlDirective(directive);
 	}
 
-	/**
-	 * Ask what the final answer claims, one atomic question per claim kind. Runs with or without a live
-	 * objective: a plain session's answer is the user's delivery too. The receipts are combined with
-	 * these answers in code; System One never judges whether something happened from the answer's own words.
-	 */
+	/** Evaluates what the final answer claims; code combines answers with receipts. */
 	async evaluateAnswerClaims(
 		finalAnswer: string,
 		scope?: AnswerClaimScope,
@@ -825,17 +824,20 @@ export class SystemOneController {
 		return answers;
 	}
 
-	private readonly ordinaryJudge = new OrdinaryWorkStopJudge({
-		redact: (text) => this.projector.redactText(text),
-		evaluate: async (stage, state, omit, signal) => {
-			const { decision, evaluationId, answers } = await this.readStage(stage, state, signal, undefined, omit);
-			return {
-				answers,
-				seal: (result) =>
-					this.sealDecision(decision, result, evaluationId, [...formatAnswerReasons(answers), result]),
-			};
+	private readonly ordinaryJudge = new OrdinaryWorkStopJudge(
+		{
+			redact: (text) => this.projector.redactText(text),
+			evaluate: async (stage, state, omit, signal) => {
+				const { decision, evaluationId, answers } = await this.readStage(stage, state, signal, undefined, omit);
+				return {
+					answers,
+					seal: (result) =>
+						this.sealDecision(decision, result, evaluationId, [...formatAnswerReasons(answers), result]),
+				};
+			},
 		},
-	});
+		{ getEnablePriorJudges: () => this.getSystemOneFlags?.()?.enablePriorJudges },
+	);
 
 	readonly assessReportingRequirement = this.ordinaryJudge.assessReportingRequirement.bind(this.ordinaryJudge);
 	readonly evaluateOrdinaryWorkStop = this.ordinaryJudge.assess.bind(this.ordinaryJudge);
@@ -859,13 +861,16 @@ export class SystemOneController {
 		const batches = planCodeDuplicateBatches(pairs, this.config.model.production || SYSTEM_ONE_PINNED_MODEL, (text) =>
 			this.projector.redactText(text),
 		);
-		for (const batch of batches) {
+		const results = await this.runBounded(
+			batches,
+			(batch) => this.readStage("code_duplicate", batch.state, signal, batch.questions),
+			signal,
+		);
+		for (let i = 0; i < batches.length; i++) {
 			signal?.throwIfAborted();
-			const result = await this.readStage("code_duplicate", batch.state, signal, batch.questions);
+			const result = results[i]!;
 			Object.assign(answers, result.answers);
-			// What the ledger keeps: every judged pair and the probability it is the same job, so a scan or a
-			// later review can track duplicates the way a clone report does.
-			const reasons = batch.indexes.map((index) => {
+			const reasons = batches[i]!.indexes.map((index) => {
 				const { unit, candidate, id } = evidence[index]!;
 				return `${unit.name} (${unit.path}:${unit.line}) vs ${candidate.name} (${candidate.path}:${candidate.line}) P(same job)=${probabilityText(answers[id])}`;
 			});
@@ -874,11 +879,7 @@ export class SystemOneController {
 		return answers;
 	}
 
-	/**
-	 * Whether each piece of evidence shows its statement true, and separately whether it shows it
-	 * false: two one-condition Nouls per item, grouped into bounded requests. Evidence that shows neither
-	 * leaves the item unsettled; that is an answer, not a failure.
-	 */
+	/** Two one-condition Nouls per item (shown true / shown false) grouped into bounded requests. */
 	async evaluateUnsettledItems(
 		checks: readonly { readonly statement: string; readonly evidence: string }[],
 		signal?: AbortSignal,
@@ -901,10 +902,7 @@ export class SystemOneController {
 		);
 	}
 
-	/**
-	 * Whether a question asks for a decision the owner reserves: one Noul per reserved kind, in one
-	 * request. Under a handoff the agents may decide everything else.
-	 */
+	/** One Noul per reserved kind; agents may decide everything else under a handoff. */
 	async evaluateReservedDecision(
 		input: { readonly question: string; readonly request: string },
 		signal?: AbortSignal,
@@ -966,12 +964,7 @@ export class SystemOneController {
 		);
 	}
 
-	/**
-	 * Worker admission judges complete task evidence; it never inherits the 4k route preview cutoff. Two Nouls over the
-	 * same evidence in one request (adequacy and its evidence sufficiency); `decideWorkerTaskFit` owns the exits. An open
-	 * answer on a bound model is a doubt the owner or root may settle; an unbound lane moves to its next candidate, so its
-	 * open answer is recorded without raising a doubt.
-	 */
+	/** Judges worker task fit using complete evidence (adequacy + evidence sufficiency). */
 	async evaluateWorkerTaskFit(
 		input: peerContracts.WorkerTaskFitInput,
 		signal?: AbortSignal,
@@ -1017,11 +1010,7 @@ export class SystemOneController {
 		return isSystemOneEnabled({ getSystemOneSettings: () => this.config });
 	}
 
-	/**
-	 * One Choice per option set over the same request, in ONE request: System One evaluates the questions in
-	 * parallel, so the first pass and every narrower follow-up cost one round trip. Each result is shaped as a
-	 * single route choice's answers, so a caller reads it exactly as it would read `evaluateRouteChoice`.
-	 */
+	/** One Choice per option set over the same request, in a single round trip. */
 	async evaluateRouteChoiceSet(
 		input: {
 			readonly request: string;
@@ -1122,6 +1111,24 @@ export class SystemOneController {
 		return this.evaluateBatches("route_choice", batches, questionId, caption, signal);
 	}
 
+	private async runBounded<T, R>(
+		items: readonly T[],
+		fn: (item: T) => Promise<R>,
+		signal?: AbortSignal,
+	): Promise<R[]> {
+		const out = new Array<R>(items.length);
+		let next = 0;
+		const worker = async () => {
+			while (next < items.length) {
+				const i = next++;
+				signal?.throwIfAborted();
+				out[i] = await fn(items[i]!);
+			}
+		};
+		await Promise.all(Array.from({ length: Math.min(4, items.length) }, worker));
+		return out;
+	}
+
 	/** Record each decision, but publish answers only once all batches finish. */
 	private async evaluateBatches(
 		stage: "unsettled_item" | "route_choice",
@@ -1131,16 +1138,21 @@ export class SystemOneController {
 		signal?: AbortSignal,
 	): Promise<Record<string, unknown>> {
 		const combined: Record<string, unknown> = {};
-		for (const batch of batches) {
+		const results = await this.runBounded(
+			batches,
+			(batch) => this.runStageValidation(stage, batch.state, "read_only", [], batch.questions, signal),
+			signal,
+		);
+		for (let i = 0; i < batches.length; i++) {
 			signal?.throwIfAborted();
-			const result = await this.runStageValidation(stage, batch.state, "read_only", [], batch.questions, signal);
-			const { decision, answers, evaluationId } = result;
-			const reasons = batch.indexes.map(
-				(index) => `${caption(index)}=${probabilityText(answers[questionId(index)])}`,
+			const { decision, answers, evaluationId } = results[i]!;
+			this.sealDecision(
+				decision,
+				"evaluated",
+				evaluationId,
+				batches[i]!.indexes.map((index) => `${caption(index)}=${probabilityText(answers[questionId(index)])}`),
 			);
-			this.sealDecision(decision, "evaluated", evaluationId, reasons);
-			signal?.throwIfAborted();
-			for (const index of batch.indexes) combined[questionId(index)] = answers[questionId(index)];
+			for (const index of batches[i]!.indexes) combined[questionId(index)] = answers[questionId(index)];
 		}
 		return combined;
 	}
@@ -1253,24 +1265,7 @@ export class SystemOneController {
 		}
 	}
 
-	/**
-	 * Two-stage completion transaction.
-	 * R-001: The worker MUST NOT mark a run complete. It may only emit completion_candidate=true.
-	 * R-002: Only the deterministic policy engine may transition phase to complete.
-	 * R-020: Deterministic checks MUST run before semantic checks.
-	 * R-035: A deterministic failure MUST NOT be overridden by Jev.
-	 * R-048: Final completion validation MUST use a fresh cold projection.
-	 * R-049: The worker final summary MUST NOT be the primary state.
-	 * Bug-fix root-cause findings remain recorded advice after deterministic proof.
-	 * R-058: A second completion_challenge pack MUST run after primary completion pack.
-	 * Failed deterministic and external gates still refuse completion.
-	 * R-060: Blocked external dependencies route to blocked_external.
-	 * PI-021: External completion gate runs before terminal transition.
-	 */
-	/**
-	 * What every completion judgment reads: the cold completion projection (outcome evidence per
-	 * criterion; the repository diff only when the goal changed the repository) and whether it did.
-	 */
+	/** Two-stage completion transaction: deterministic gates -> cold primary & challenge packs -> external gates. */
 	/** `changedFiles` is every path of the work diff read for this view; absent when no diff source is bound. */
 	async completionView(
 		signal?: AbortSignal,

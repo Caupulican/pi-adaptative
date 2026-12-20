@@ -3,11 +3,11 @@
 import { pathToFileURL } from "node:url";
 import { isLaneRecord, isLaneTerminalStatus } from "../packages/coding-agent/src/core/autonomy/lane-tracker.ts";
 import { LANE_RECORD_CUSTOM_TYPE } from "../packages/coding-agent/src/core/autonomy/session-lane-record.ts";
-import { COMMS_RECORD_VERSION } from "../packages/coding-agent/src/core/comms/comms-records.ts";
+import { COMMS_RECORD_VERSION } from "../packages/coding-agent/src/kernel/comms-records.ts";
 import { BACKGROUND_WORKER_COMPLETION_CUSTOM_TYPE } from "../packages/coding-agent/src/core/proof/proof-sheet.ts";
-import { ASSIGN_TOOL_NAME } from "../packages/coding-agent/src/core/tools/assign-tool-name.ts";
-import { DELEGATE_TOOL_NAME } from "../packages/coding-agent/src/core/tools/delegate-tool-name.ts";
-import { isVersionOneSessionSnapshotPayload } from "../packages/coding-agent/src/core/session-snapshot.ts";
+import { ASSIGN_TOOL_NAME } from "../packages/coding-agent/src/kernel/tool-contracts/assign-tool-name.ts";
+import { DELEGATE_TOOL_NAME } from "../packages/coding-agent/src/kernel/tool-contracts/delegate-tool-name.ts";
+import { isVersionOneSessionSnapshotPayload } from "../packages/coding-agent/src/core/storage/session-snapshot.ts";
 import {
 	assistantToolCalls,
 	parseSessionStatsArgs,

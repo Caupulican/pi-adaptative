@@ -36,7 +36,7 @@ The owner reads the structure from the picture faster than from prose, and every
 1. Read the real source first. Collect the nodes and edges as a list. Drop anything the owner did not ask about.
 2. Keep one idea per diagram: 12 nodes or fewer, a left-to-right or top-to-bottom main path, no crossing edges where avoidable. Split a large system into a map and one diagram per part.
 3. Name every node with the exact term used in the source. Label every edge with a verb or the data it carries.
-4. Return an inline diagram when that suits the surface and request. If a file is needed, use the requested location or the scratch location below. Add `viewBox`, `<title>` and `role="img"` to SVG.
+4. Prefer the native `visualize` tool for inline terminal previews, SVG diagrams, and offline interactive HTML explainers (writes to `${PI_EXPLAINERS_DIR:-${TMPDIR:-/tmp}/pi-explainers}/<slug>/`). If writing manually, use the requested location or the scratch location below, and add `viewBox`, `<title>` and `role="img"` to SVG.
 5. When execution is permitted and a renderer is available, verify the file and say which checks ran:
    - Mermaid: `mmdc -i <slug>.mmd -o <slug>.svg` (Mermaid CLI) when installed.
    - SVG: `xmllint --noout <slug>.svg`, then `rsvg-convert -o <slug>.png <slug>.svg` or `inkscape` when installed, then view the PNG with the read tool and check overlap, clipping and legibility.

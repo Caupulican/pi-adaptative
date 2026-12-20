@@ -65,7 +65,11 @@ import type { ThinkingLevel } from "../../kernel/index.ts";
 import { SessionManager } from "../../kernel/node.ts";
 import { proactiveAngleWakeEntryIds } from "../../kernel/session/parent-input-ledger.ts";
 import { readSessionHeaderResult } from "../../kernel/session/session-header.ts";
-import { isForegroundTurnLive } from "../../kernel/slash-commands.ts";
+import {
+	BUILTIN_SLASH_COMMANDS_BY_NAME,
+	isForegroundTurnLive,
+	resolveSlashCommandConcurrency,
+} from "../../kernel/slash-commands.ts";
 import { keyText } from "../../presentation/keybinding-hints.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
 import { theme } from "../../presentation/theme-model.ts";
@@ -80,7 +84,7 @@ import { UserMessageSelectorComponent } from "./components/user-message-selector
 import type { ExtensionUiHost } from "./extension-ui-host.ts";
 import { replaceSession, type SessionReplacementHost } from "./session-replacement-errors.ts";
 
-export { handleSessionCommand, type SessionInfoCommandHost } from "./session-info-view.ts";
+export { formatSessionInfo, handleSessionCommand, type SessionInfoCommandHost } from "./session-info-view.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface SessionFlowCommandsSettingsSource {
@@ -865,13 +869,6 @@ function formatGoalStatus(snapshot: ReturnType<AgentSession["getGoalRuntimeSnaps
 	].join("\n");
 }
 
-/**
- * Direct editor controls that do not open a modal or launch another foreground turn.
- * This is delivery policy only; handleGoalCommand owns their lifecycle validation and persistence.
- */
-const IMMEDIATE_GOAL_CONTROL_PATTERN =
-	/^\/goal(?: +(?:status|resume|pause|complete|clear|close|cancel|reopen(?: +\S+)?))?$/;
-
 /** The router passes direct /goal invocations only. Changes that start new work need an idle session. */
 export async function tryHandleGoalEditorSubmit(
 	text: string,
@@ -882,7 +879,13 @@ export async function tryHandleGoalEditorSubmit(
 		showError(message: string): void;
 	},
 ): Promise<boolean> {
-	if (host.session.getSessionWorkState().foregroundBusy && !IMMEDIATE_GOAL_CONTROL_PATTERN.test(text)) return false;
+	const goalCmd = BUILTIN_SLASH_COMMANDS_BY_NAME.get("goal");
+	const goalArgs = text.replace(/^\/goal(?:\s+|$)/, "");
+	if (
+		host.session.getSessionWorkState().foregroundBusy &&
+		(!goalCmd || resolveSlashCommandConcurrency(goalCmd, goalArgs) !== "always")
+	)
+		return false;
 	host.editor.setText("");
 	try {
 		await host.handleGoalCommand(text);

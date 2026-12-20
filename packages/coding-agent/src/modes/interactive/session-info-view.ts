@@ -7,6 +7,7 @@ import type { AgentSession } from "../../core/agent-session.ts";
 import { hasCostSummarySignal } from "../../core/cost/cost-summary.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { theme } from "../../presentation/theme-model.ts";
+import { presentInspectionReport } from "./components/inspection-overlay.ts";
 import { appendReport, formatCacheBreaks, formatCostReport, type ReportRenderHost } from "./report-commands.ts";
 
 export interface SessionInfoCommandHost extends ReportRenderHost {
@@ -18,7 +19,7 @@ export interface SessionInfoCommandHost extends ReportRenderHost {
 	readonly sessionManager: { getSessionName: () => string | undefined };
 }
 
-export function handleSessionCommand(host: SessionInfoCommandHost): void {
+export function formatSessionInfo(host: Pick<SessionInfoCommandHost, "session" | "sessionManager">): string {
 	const words = interfaceText().sessions.info;
 	const stats = host.session.getSessionStats();
 	const sessionName = host.sessionManager.getSessionName();
@@ -55,7 +56,11 @@ export function handleSessionCommand(host: SessionInfoCommandHost): void {
 	const costLines = hasCostSummarySignal(costs)
 		? ["", theme.bold(words.cost), formatCostReport(costs), "", theme.bold(words.modelRouter)]
 		: ["", "", theme.bold(words.modelRouter)];
-	const info = [...lines, ...costLines, host.session.getModelRouterStatus(label)].join("\n");
+	return [...lines, ...costLines, host.session.getModelRouterStatus(label)].join("\n");
+}
 
-	appendReport(host, info);
+export function handleSessionCommand(host: SessionInfoCommandHost): void {
+	presentInspectionReport(host.session, host.ui, "/session", formatSessionInfo(host), (body) =>
+		appendReport(host, body),
+	);
 }

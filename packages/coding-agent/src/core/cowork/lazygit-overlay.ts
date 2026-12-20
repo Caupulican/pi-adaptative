@@ -11,20 +11,19 @@ import { runBoundedCommand, spawnProcessSync } from "../../utils/child-process.t
 import { writeFileAtomic } from "../util/atomic-file.ts";
 import { normalizeCoworkRelPath } from "./review-state.ts";
 
-/** Quotes a scalar safely for YAML (every JSON string is a valid YAML double-quoted scalar). */
-export function yamlQuote(value: string): string {
-	return JSON.stringify(value);
-}
+export const yamlQuote = (value: string): string => JSON.stringify(value);
+export const shSingleQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
+const psSingleQuote = (value: string): string => `'${value.replaceAll("'", "''")}'`;
 
-/** Quotes a single POSIX shell argument safely. */
-export function shSingleQuote(value: string): string {
-	return `'${value.replaceAll("'", "'\\''")}'`;
-}
-
-export function defaultLazygitUserConfigPath(env: NodeJS.ProcessEnv = process.env): string {
-	const xdg = env.XDG_CONFIG_HOME?.trim();
-	const base = xdg || join(homedir(), ".config");
-	return join(base, "lazygit", "config.yml");
+export function defaultLazygitUserConfigPath(
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): string {
+	if (platform === "win32") {
+		return join(env.APPDATA?.trim() || join(homedir(), "AppData", "Roaming"), "lazygit", "config.yml");
+	}
+	if (platform === "darwin") return join(homedir(), "Library", "Application Support", "lazygit", "config.yml");
+	return join(env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config"), "lazygit", "config.yml");
 }
 
 export interface LazygitOverlayOptions {
@@ -33,66 +32,84 @@ export interface LazygitOverlayOptions {
 	piExecutable: string;
 	piArgsPrefix?: readonly string[];
 	refreshIntervalSeconds?: number;
+	platform?: NodeJS.Platform;
 }
 
-function buildMenuCommand(piCommand: string, repoPath: string, withFile: boolean): string {
-	const repoFlag = `--repo ${shSingleQuote(repoPath)}`;
-	const fileFlag = withFile ? " --file {{.SelectedFile.Name | quote}}" : "";
+function buildMenuCommand(piCommand: string, repoPath: string, withFile: boolean, platform: NodeJS.Platform): string {
+	const isWin = platform === "win32";
+	const repoArg = `--repo ${(isWin ? psSingleQuote : shSingleQuote)(repoPath)}`;
+	const fileArg = withFile
+		? isWin
+			? " --file '{{.SelectedFile.Name}}'"
+			: " --file {{.SelectedFile.Name | quote}}"
+		: "";
+	const run = `${isWin ? "& " : ""}${piCommand} --cowork-verdict --verdict`;
+	const noFileMsg = "Select a file in the Files or Staging panel to block.";
+	const entries: Array<[string, string]> = [
+		["accept", withFile ? `${run} accept ${repoArg}${fileArg}` : `${run} accept_all ${repoArg}`],
+		["accept_all", `${run} accept_all ${repoArg}`],
+		[
+			"block",
+			withFile
+				? `${run} block ${repoArg}${fileArg} --reason ${isWin ? "$d" : '"$detail"'}`
+				: isWin
+					? `[Console]::Error.WriteLine('${noFileMsg}'); exit 1`
+					: `printf '%s\\n' "${noFileMsg}" >&2; exit 1`,
+		],
+		["comment", `${run} comment ${repoArg}${fileArg} --note ${isWin ? "$d" : '"$detail"'}`],
+		["pause_toggle", `${run} pause --toggle-hold ${repoArg}`],
+	];
+	if (isWin) {
+		const ps = [
+			"$a = '{{.Form.Action}}'",
+			"$d = '{{.Form.Detail}}'",
+			"switch ($a) {",
+			...entries.map(([k, body]) => `  '${k}' { ${body} }`),
+			"}",
+		].join("; ");
+		return `powershell -NoProfile -Command ${JSON.stringify(ps)}`;
+	}
 	return [
 		"action={{.Form.Action | quote}}",
 		"detail={{.Form.Detail | quote}}",
 		'case "$action" in',
-		withFile
-			? `accept) ${piCommand} --cowork-verdict --verdict accept ${repoFlag}${fileFlag} ;;`
-			: `accept) ${piCommand} --cowork-verdict --verdict accept_all ${repoFlag} ;;`,
-		`accept_all) ${piCommand} --cowork-verdict --verdict accept_all ${repoFlag} ;;`,
-		withFile
-			? `block) ${piCommand} --cowork-verdict --verdict block ${repoFlag}${fileFlag} --reason "$detail" ;;`
-			: `block) printf '%s\\n' "Select a file in the Files or Staging panel to block." >&2; exit 1 ;;`,
-		`comment) ${piCommand} --cowork-verdict --verdict comment ${repoFlag}${fileFlag} --note "$detail" ;;`,
-		`pause_toggle) ${piCommand} --cowork-verdict --verdict pause --toggle-hold ${repoFlag} ;;`,
+		...entries.map(([k, body]) => `${k}) ${body} ;;`),
 		"esac",
 	].join("\n");
 }
 
 function renderCustomCommand(context: "files" | "staging" | "commits", command: string): string {
-	return [
-		`  - key: "V"`,
-		`    context: ${yamlQuote(context)}`,
-		`    description: "Pi Cowork review"`,
-		`    output: "log"`,
-		`    prompts:`,
-		`      - type: "menu"`,
-		`        key: "Action"`,
-		`        title: "Pi Cowork"`,
-		`        options:`,
-		`          - name: "Accept selected file"`,
-		`            value: "accept"`,
-		`          - name: "Accept all modified files in repo"`,
-		`            value: "accept_all"`,
-		`          - name: "Block selected file"`,
-		`            value: "block"`,
-		`          - name: "Comment on file & steer Pi live"`,
-		`            value: "comment"`,
-		`          - name: "Pause / Resume Pi & Swarm"`,
-		`            value: "pause_toggle"`,
-		`      - type: "input"`,
-		`        key: "Detail"`,
-		`        title: "Reason / Note (for block or comment; Enter to skip)"`,
-		`        initialValue: ""`,
-		`    command: ${yamlQuote(command)}`,
-	].join("\n");
+	return `  - key: "V"
+    context: ${yamlQuote(context)}
+    description: "Pi Cowork review"
+    output: "log"
+    prompts:
+      - type: "menu"
+        key: "Action"
+        title: "Pi Cowork"
+        options:
+          - { name: "Accept selected file", value: "accept" }
+          - { name: "Accept all modified files in repo", value: "accept_all" }
+          - { name: "Block selected file", value: "block" }
+          - { name: "Comment on file & steer Pi live", value: "comment" }
+          - { name: "Pause / Resume Pi & Swarm", value: "pause_toggle" }
+      - type: "input"
+        key: "Detail"
+        title: "Reason / Note (for block or comment; Enter to skip)"
+        initialValue: ""
+    command: ${yamlQuote(command)}`;
 }
 
-/** Writes `<sessionCoworkDir>/cowork-overlay.yml` (mode 0600) and returns its absolute path. */
+/** Writes `<sessionCoworkDir>/cowork-overlay-<shortHash>.yml` (mode 0600) and returns its absolute path. */
 export async function writeLazygitOverlay(options: LazygitOverlayOptions): Promise<string> {
 	mkdirSync(options.sessionCoworkDir, { recursive: true, mode: 0o700 });
-	const overlayPath = join(options.sessionCoworkDir, "cowork-overlay.yml");
+	const overlayPath = join(options.sessionCoworkDir, `cowork-overlay-${sha256Hex(options.repoPath).slice(0, 12)}.yml`);
+	const platform = options.platform ?? process.platform;
 	const refresh = Math.max(1, Math.min(60, Math.round(options.refreshIntervalSeconds ?? 2)));
-	const prefix = (options.piArgsPrefix ?? []).map(shSingleQuote);
-	const piCommand = [shSingleQuote(options.piExecutable), ...prefix].join(" ");
-	const fileCmd = buildMenuCommand(piCommand, options.repoPath, true);
-	const commitCmd = buildMenuCommand(piCommand, options.repoPath, false);
+	const quote = platform === "win32" ? psSingleQuote : shSingleQuote;
+	const piCommand = [quote(options.piExecutable), ...(options.piArgsPrefix ?? []).map(quote)].join(" ");
+	const fileCmd = buildMenuCommand(piCommand, options.repoPath, true, platform);
+	const commitCmd = buildMenuCommand(piCommand, options.repoPath, false, platform);
 	const content = [
 		"# Session-scoped Pi cowork overlay (auto-generated; never modifies user lazygit config).",
 		"refresher:",
@@ -116,42 +133,36 @@ export interface BuildLazygitArgsInput {
 /** Builds layered lazygit invocation arguments (`-ucf <userConfig>,<overlay>` when user config exists). */
 export function buildLazygitArgs(input: BuildLazygitArgsInput): string[] {
 	const userConfig = input.userConfigPath ?? defaultLazygitUserConfigPath();
-	const configArg = userConfig && existsSync(userConfig) ? `${userConfig},${input.overlayPath}` : input.overlayPath;
-	return ["-p", input.repoPath, "-ucf", configArg];
+	return [
+		"-p",
+		input.repoPath,
+		"-ucf",
+		userConfig && existsSync(userConfig) ? `${userConfig},${input.overlayPath}` : input.overlayPath,
+	];
 }
 
-/** Computes a SHA-256 diff hash for a repo-relative file via `git diff -- <file>`. */
+/** Computes a SHA-256 diff hash for a repo-relative file via `git diff [HEAD] -- <file>`. */
 export async function computeFileDiffHash(repoPath: string, file: string): Promise<string | undefined> {
 	const rel = normalizeCoworkRelPath(file);
 	if (!rel) return undefined;
-	const result = await runBoundedCommand("git", ["-C", repoPath, "diff", "HEAD", "--", rel], {
-		timeoutMs: 5000,
-	});
-	if (result.reason !== "exited" || result.code !== 0) {
-		const fallback = await runBoundedCommand("git", ["-C", repoPath, "diff", "--", rel], {
-			timeoutMs: 5000,
-		});
-		if (fallback.reason !== "exited" || fallback.code !== 0) return undefined;
-		return sha256Hex(fallback.stdout);
+	for (const ref of [["HEAD"], []]) {
+		const res = await runBoundedCommand("git", ["-C", repoPath, "diff", ...ref, "--", rel], { timeoutMs: 5000 });
+		if (res.reason === "exited" && res.code === 0) return sha256Hex(res.stdout);
 	}
-	return sha256Hex(result.stdout);
+	return undefined;
 }
 
 /** Synchronous diff hash helper for completion gates (`CoworkReviewState.isCompletionBlocked`). */
 export function computeFileDiffHashSync(repoPath: string, file: string): string | undefined {
 	const rel = normalizeCoworkRelPath(file);
 	if (!rel) return undefined;
-	const result = spawnProcessSync("git", ["-C", repoPath, "diff", "HEAD", "--", rel], {
-		encoding: "utf8",
-		timeout: 5000,
-		windowsHide: true,
-	});
-	if (result.status === 0 && typeof result.stdout === "string") return sha256Hex(result.stdout);
-	const fallback = spawnProcessSync("git", ["-C", repoPath, "diff", "--", rel], {
-		encoding: "utf8",
-		timeout: 5000,
-		windowsHide: true,
-	});
-	if (fallback.status === 0 && typeof fallback.stdout === "string") return sha256Hex(fallback.stdout);
+	for (const ref of [["HEAD"], []]) {
+		const res = spawnProcessSync("git", ["-C", repoPath, "diff", ...ref, "--", rel], {
+			encoding: "utf8",
+			timeout: 5000,
+			windowsHide: true,
+		});
+		if (res.status === 0 && typeof res.stdout === "string") return sha256Hex(res.stdout);
+	}
 	return undefined;
 }

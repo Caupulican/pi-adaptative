@@ -71,7 +71,7 @@ export class ProviderRequestRuntimeController {
 	private pendingSentEnvelope: RequestEnvelopeSnapshot | undefined;
 	private usageEnvelopeAnchor: UsageEnvelopeAnchor | undefined;
 	private planProjection: ((base: AgentContextPlanFn) => AgentContextPlanFn) | undefined;
-	private activeFrame: { frame: TurnFrame; cleanup(): void } | undefined;
+	private activeFrame: { frame: TurnFrame; committed: boolean; cleanup(): void } | undefined;
 	private unsubscribeAgent: (() => void) | undefined;
 
 	constructor(deps: ProviderRequestRuntimeControllerDeps) {
@@ -79,12 +79,20 @@ export class ProviderRequestRuntimeController {
 	}
 
 	private beginFrame(signal: AbortSignal | undefined): TurnFrame | undefined {
-		if (!this.deps.contextEngine || this.activeFrame || signal?.aborted) return undefined;
+		if (!this.deps.contextEngine || signal?.aborted) return undefined;
+		if (this.activeFrame) {
+			if (!this.activeFrame.committed) return undefined;
+			this.settleFrame(this.activeFrame.frame, "rollback");
+		}
 		try {
 			const frame = this.deps.contextEngine.beginTurn();
 			const onAbort = () => this.settleFrame(frame, "rollback");
 			signal?.addEventListener("abort", onAbort, { once: true });
-			this.activeFrame = { frame, cleanup: () => signal?.removeEventListener("abort", onAbort) };
+			this.activeFrame = {
+				frame,
+				committed: false,
+				cleanup: () => signal?.removeEventListener("abort", onAbort),
+			};
 			return frame;
 		} catch {
 			return undefined;
@@ -96,6 +104,7 @@ export class ProviderRequestRuntimeController {
 		try {
 			if (action === "commit") {
 				frame.commit();
+				this.activeFrame.committed = true;
 				return;
 			}
 			if (action === "accept") {
@@ -299,7 +308,12 @@ export class ProviderRequestRuntimeController {
 					const plan = await (this.planProjection?.(sessionPlanContext) ?? sessionPlanContext)(request, signal);
 					if (!frame) return plan;
 					const wrap = (fn: (() => void) | undefined, action: "commit" | "accept" | "rollback") => () => {
-						fn?.();
+						try {
+							fn?.();
+						} catch (error) {
+							this.settleFrame(frame, "rollback");
+							throw error;
+						}
 						this.settleFrame(frame, action);
 					};
 					return {
@@ -407,7 +421,10 @@ export class ProviderRequestRuntimeController {
 			this.unsubscribeAgent = agent.subscribe(
 				(e) => {
 					const m = e.type === "message_end" ? e.message : undefined;
-					if (m?.role === "assistant" && (m.stopReason === "error" || m.stopReason === "aborted"))
+					if (
+						e.type === "agent_end" ||
+						(m?.role === "assistant" && (m.stopReason === "error" || m.stopReason === "aborted"))
+					)
 						this.settleFrame(this.activeFrame?.frame, "rollback");
 				},
 				{ publishesMessageEdits: true },

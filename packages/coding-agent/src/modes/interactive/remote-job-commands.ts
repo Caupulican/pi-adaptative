@@ -12,6 +12,7 @@ import type { PlacerJobRecord } from "../../core/remote/job-store.ts";
 import { placedJobTerminal } from "../../core/remote/outcome-adapter.ts";
 import { LINK_PEER_TRUSTS, type LinkPeerSettings, updateLinkPeerSettings } from "../../core/remote/registry.ts";
 import type { RemoteJobs } from "../../core/remote/remote-jobs.ts";
+import { type InspectionOverlayUi, presentInspectionReport } from "./components/inspection-overlay.ts";
 
 const JOB_COMMANDS = new Set(["jobs", "run", "cancel", "hold", "release", "trust", "accept", "rotate"]);
 const SHOWN_JOBS = 10;
@@ -21,6 +22,8 @@ export function isJobCommand(sub: string): boolean {
 }
 
 interface JobCommandHost {
+	readonly session?: object;
+	readonly ui?: InspectionOverlayUi;
 	showStatus(text: string): void;
 	showWarning(text: string): void;
 }
@@ -89,7 +92,9 @@ export async function runJobCommand(
 	const words = interfaceText().machines.jobs;
 	const jobs = hub.jobs;
 	if (!jobs) return host.showWarning(words.unavailable);
-	if (sub === "jobs") return host.showStatus(jobsText(jobs));
+	if (sub === "jobs") {
+		return presentInspectionReport(host.session, host.ui, "/remote", jobsText(jobs), (body) => host.showStatus(body));
+	}
 	const name = rest[0] ?? "";
 	if (sub === "rotate") {
 		const rotated = hub.rotate(name);

@@ -168,6 +168,10 @@ export const ADVISORY_NOUL_BAND_THRESHOLDS: NoulBandThresholds = Object.freeze({
 	requiredFalse: Object.freeze({ hardPassMax: 0.25, softPassMax: 0.25, hardFailMin: 0.75 }),
 });
 
+/** Resolution confidence floor for verification obligations (and lower floor when a deterministic repair+recheck chain holds). */
+export const MIN_RESOLUTION_CONFIDENCE = 0.85;
+export const MIN_REPAIRED_RESOLUTION_CONFIDENCE = 0.8;
+
 /** Choice probability floor and runner-up margin for `JEV-WORKER-SUPERVISION` (`worker_state`). */
 export const SUPERVISION_CHOICE_MIN_PROB = 0.75;
 export const SUPERVISION_CHOICE_MIN_MARGIN = 0.15;

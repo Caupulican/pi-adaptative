@@ -26,6 +26,9 @@ function copy(pattern, binaryDirectory, options = { dereference: true }) {
 }
 
 if (mode === "--build") {
+	for (const file of ["package.json", "README.md", "CHANGELOG.md"]) {
+		rmSync(join(output, file), { force: true });
+	}
 	for (const entry of new Set(Object.values(manifest.bin))) {
 		const file = join(root, entry);
 		const permissions = statSync(file).mode;

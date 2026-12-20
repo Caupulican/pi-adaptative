@@ -297,7 +297,8 @@ export class OperationGate {
 			if (triage.kind === "decided") continue;
 			const key = this.verdictKey(caller, call.toolName, call.args, triage);
 			if (pending.has(key)) continue;
-			if (this.rememberedEffects(engine, call.toolName, triage)) continue;
+			const remembered = this.rememberedEffects(engine, call.toolName, triage);
+			if (remembered && operationHasNoEffect(remembered)) continue;
 			todo.push({ key, toolName: call.toolName, triage });
 		}
 		if (todo.length === 0) return;

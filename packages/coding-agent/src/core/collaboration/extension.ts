@@ -863,6 +863,7 @@ export function piCollaborationExtension(pi: ExtensionAPI, options: Collaboratio
 	});
 	pi.registerCommand("pi-collaboration", {
 		description: "Show persistent collaboration provider readiness.",
+		concurrency: "always",
 		handler: async (_args, ctx) => {
 			ctx.ui.notify(JSON.stringify(await providers.list()), "info");
 		},

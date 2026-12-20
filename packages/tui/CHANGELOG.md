@@ -2,7 +2,11 @@
 
 ### Added
 
-- Added box-drawing diagram rendering for Mermaid fenced code blocks inside Markdown output.
+- Added box-drawing diagram rendering for Mermaid fenced code blocks inside Markdown output, with boxed vertical layouts, quote-aware statement splitting, and accurate directional arrows across narrow panes.
+
+### Fixed
+
+- Preserved active prompt dialogs when floating read-only overlays take or yield focus.
 
 ## [0.105.40] - 2026-12-18
 

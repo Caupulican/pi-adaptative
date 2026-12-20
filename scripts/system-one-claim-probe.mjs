@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { choiceAct, choiceProbability } from "../packages/coding-agent/src/core/decision/thresholds.ts";
+import { choiceAct, choiceProbability } from "../packages/coding-agent/src/kernel/decision/thresholds.ts";
 import { CLAIM_QUESTION_IDS } from "../packages/coding-agent/src/core/system-one/claim-delivery.ts";
 import { liveSystemOneController } from "./system-one-live.mjs";
 

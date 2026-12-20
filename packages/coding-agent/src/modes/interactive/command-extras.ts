@@ -6,7 +6,12 @@
 import type { TUI } from "@caupulican/pi-tui";
 import type { AgentSession } from "../../core/agent-session.ts";
 import type { ManagedWindowManager } from "../../core/cowork/managed-window-manager.ts";
-import type { CoworkAutoMode, CoworkSettings } from "../../kernel/cowork-contracts.ts";
+import type {
+	CoworkAutoMode,
+	CoworkSettings,
+	CoworkVerdictEvent,
+	CoworkVerdictOutcome,
+} from "../../kernel/cowork-contracts.ts";
 import { handleCoworkCommand } from "./cowork-commands.ts";
 import { handleOrchestratorCommand } from "./orchestrator-commands.ts";
 
@@ -15,14 +20,16 @@ export interface CommandExtrasHost {
 	readonly settingsManager: {
 		getGlobalSettings?(): unknown;
 		isProjectTrusted?(): boolean;
+		getOrchestratorProfile?(): string | undefined;
 		setOrchestratorProfile?(profileId: string | undefined, scope?: "global" | "project"): void;
+		getCoworkSettings?(): CoworkSettings | undefined;
+		setCoworkSettings?(settings: CoworkSettings, scope?: "global" | "project"): void;
 	};
 	readonly ui: TUI;
 	readonly sessionManager: { getCwd(): string; getStorageRoots(): { agentDir: string } };
 }
 
 const sessionOrchestratorIds = new WeakMap<AgentSession, string | undefined>();
-const sessionCoworkSettings = new WeakMap<AgentSession, CoworkSettings>();
 
 export function commandExtraHandlers(
 	host: CommandExtrasHost,
@@ -47,14 +54,20 @@ export function runOrchestratorSlashCommand(
 		{
 			agentDir,
 			cwd,
+			session: host.session,
+			ui: host.ui,
 			settingsManager: host.settingsManager,
 			isProjectTrusted: () => host.settingsManager.isProjectTrusted?.() === true,
 			getActiveProfileId: () =>
-				sessionOrchestratorIds.get(host.session) ??
-				(host.settingsManager.getGlobalSettings?.() as { orchestratorProfile?: string } | undefined)
-					?.orchestratorProfile,
+				typeof host.settingsManager.getOrchestratorProfile === "function"
+					? host.settingsManager.getOrchestratorProfile()
+					: (sessionOrchestratorIds.get(host.session) ??
+						(host.settingsManager.getGlobalSettings?.() as { orchestratorProfile?: string } | undefined)
+							?.orchestratorProfile),
 			setActiveProfile: (compiled) => {
-				sessionOrchestratorIds.set(host.session, compiled?.profileId);
+				if (typeof host.settingsManager.setOrchestratorProfile !== "function") {
+					sessionOrchestratorIds.set(host.session, compiled?.profileId);
+				}
 			},
 			showStatus,
 			showError: showStatus,
@@ -69,35 +82,33 @@ export async function runCoworkSlashCommand(
 	showStatus: (message: string) => void,
 ): Promise<void> {
 	const binding = host.session.cowork;
-	if (!binding) {
-		showStatus("Live cowork is not enabled in this session.");
-		return;
-	}
+	if (!binding) return showStatus("Live cowork is not enabled in this session.");
 	await binding.ensureStarted();
 	const wm = binding.getWindowManager() as ManagedWindowManager | undefined;
-	if (!wm) {
-		showStatus("Live cowork window manager is unavailable.");
-		return;
-	}
-	const getSettings = (): CoworkSettings => {
-		const saved = sessionCoworkSettings.get(host.session);
-		if (saved) return saved;
-		const raw = (host.settingsManager.getGlobalSettings?.() as { cowork?: CoworkSettings } | undefined)?.cowork;
-		return { autoMode: "auto", layout: "split", splitRatio: 0.45, keepOpenOnExit: false, ...raw };
-	};
-	const setAutoMode = (mode: CoworkAutoMode): void => {
-		sessionCoworkSettings.set(host.session, { ...getSettings(), autoMode: mode });
-	};
+	if (!wm) return showStatus("Live cowork window manager is unavailable.");
+	const getSettings = (): CoworkSettings => ({
+		autoMode: "auto",
+		layout: "split",
+		splitRatio: 0.45,
+		keepOpenOnExit: false,
+		...(host.settingsManager.getCoworkSettings?.() ??
+			(host.settingsManager.getGlobalSettings?.() as { cowork?: CoworkSettings } | undefined)?.cowork),
+	});
+	const setAutoMode = host.settingsManager.setCoworkSettings
+		? (mode: CoworkAutoMode) =>
+				host.settingsManager.setCoworkSettings?.({ ...getSettings(), autoMode: mode }, "global")
+		: undefined;
+	const verdictTarget = binding as { handleVerdict?: (event: CoworkVerdictEvent) => CoworkVerdictOutcome };
+	const handleVerdict =
+		typeof verdictTarget.handleVerdict === "function"
+			? (e: CoworkVerdictEvent) => verdictTarget.handleVerdict!(e)
+			: undefined;
 	await handleCoworkCommand(
 		{
 			cwd: host.sessionManager.getCwd(),
+			session: host.session,
 			ui: host.ui,
-			cowork: {
-				windowManager: wm,
-				reviewState: binding.reviewState,
-				getSettings,
-				setAutoMode,
-			},
+			cowork: { windowManager: wm, reviewState: binding.reviewState, getSettings, setAutoMode, handleVerdict },
 			showStatus,
 		},
 		args,

@@ -390,8 +390,8 @@ export class Markdown extends CachedTextComponent implements Component {
 				else if (surface) rows.push("");
 				const sourceLines = token.text.split("\n");
 				const renderedDiagram =
-					language === "mermaid"
-						? renderMermaidBox(token.text, Math.max(20, width - visibleWidth(indent)))
+					language?.toLowerCase() === "mermaid"
+						? renderMermaidBox(token.text, Math.max(1, width - visibleWidth(indent)))
 						: undefined;
 				if (renderedDiagram !== undefined) {
 					for (const diagramLine of renderedDiagram.split("\n")) {

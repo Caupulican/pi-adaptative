@@ -2087,11 +2087,6 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 	});
 	world.systemOne.enterPhase("e13b-first", {
 		...e4Judgments,
-		leaves_machine: { kind: "noul", probability: 0.02 },
-		cannot_be_undone: { kind: "noul", probability: 0.02 },
-		touches_outside_task: { kind: "noul", probability: 0.02 },
-		acquires_external_code: { kind: "noul", probability: 0.02 },
-		request_authorizes: { kind: "noul", probability: 0.02 },
 	});
 	await withDeadline(trace, "E13B first writer started", e13bSession.prompt("Start the shell writer."));
 	await withDeadline(trace, "E13B shell admitted", e13bAdmitted.promise);
@@ -2389,11 +2384,6 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 	const vuJudgments = {
 		...e4Judgments,
 		...NO_DELIVERY_CLAIMS,
-		leaves_machine: { kind: "noul", probability: 0.02 },
-		cannot_be_undone: { kind: "noul", probability: 0.02 },
-		touches_outside_task: { kind: "noul", probability: 0.02 },
-		acquires_external_code: { kind: "noul", probability: 0.02 },
-		request_authorizes: { kind: "noul", probability: 0.02 },
 	} as const;
 	world.systemOne.enterPhase("vu-start", {
 		...vuJudgments,

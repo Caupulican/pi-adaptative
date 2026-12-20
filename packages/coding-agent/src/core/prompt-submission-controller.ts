@@ -205,6 +205,7 @@ export interface PromptSubmissionControllerDeps extends OwnerGoalIntentPorts {
 	claimCorrection(turnOpening: AgentMessage, signal?: AbortSignal): Promise<string | undefined> | undefined;
 	flushOwnerItems(lease?: ForegroundSubmissionLease): Promise<void>;
 	scheduleIdleWork(options: PromptOptions | undefined, afterPrompt: boolean): void;
+	readonly settingsManager?: { getSystemOneFlags?(): { enablePriorJudges?: boolean } | undefined };
 	readonly workState: Pick<AgentSessionWorkState, "settlePrompt" | "cancelSettlement">;
 }
 
@@ -219,7 +220,9 @@ export class PromptSubmissionController {
 
 	constructor(deps: PromptSubmissionControllerDeps) {
 		this.deps = deps;
-		this.ownerGoalIntent = new OwnerGoalIntent(deps);
+		this.ownerGoalIntent = new OwnerGoalIntent(deps, {
+			enablePriorJudges: deps.settingsManager?.getSystemOneFlags?.()?.enablePriorJudges,
+		});
 	}
 
 	get isPreparingSubmission(): boolean {
@@ -238,10 +241,15 @@ export class PromptSubmissionController {
 		return this.lastUserRequestValue;
 	}
 
-	/**
-	 * The owner's words submitted through `steer()`/`followUp()`: accepted exactly as a prompt's words are (see `acceptInput`),
-	 * under the next owner submission order. Returns the identity and the order their judgment carries.
-	 */
+	private isAlwaysCommand(resolved: {
+		command: { concurrency?: "always" | "idle_only" | ((args: string) => "always" | "idle_only") };
+		args: string;
+	}): boolean {
+		const policy = resolved.command.concurrency;
+		return (typeof policy === "function" ? policy(resolved.args) : policy) === "always";
+	}
+
+	/** Owner-facing words for `steer()`/`followUp()`, accepted under the next owner submission order. */
 	acceptQueuedOwnerWords(
 		kind: "steer" | "followUp",
 		text: string,
@@ -250,15 +258,7 @@ export class PromptSubmissionController {
 		return { inputId: this.acceptInput(kind, { text }, acceptedOrder).inputId, acceptedOrder };
 	}
 
-	/**
-	 * Accept one input: its identity is minted now and every effect it has is registered against it in the ledger. Owner
-	 * words (`acceptedOrder` defined; an extension's message or a host-authored turn is not the owner speaking) wait,
-	 * registered, for a judgment to carry them, and become owner policy and the answer to an operator blocker when the input
-	 * is delivered, never before: an input taken back, held or cancelled first decides nothing. However the input ends
-	 * undelivered, its words are released. `words.pasted` marks what the owner pasted: only typed words decide anything.
-	 * `stillOwner` (an owner channel's `full`) is asked again at delivery: words delivered once it answers false are
-	 * released and marked `lapsed`, so they become no owner policy and no owner rule.
-	 */
+	/** Mint input identity, register ledger effects, and apply owner words only on delivery (never pasted/lapsed). */
 	private acceptInput(
 		source: OwnerInputSource,
 		words: OwnerWords,
@@ -358,15 +358,7 @@ export class PromptSubmissionController {
 		return this.deps.earlyDisplayedUserMessages;
 	}
 
-	/**
-	 * Send a prompt to the agent.
-	 * - Handles extension commands (registered via pi.registerCommand) immediately, even during streaming
-	 * - Expands file-based prompt templates by default
-	 * - During streaming, queues via steer() or followUp() based on streamingBehavior option
-	 * - Validates model and API key before sending (when not streaming)
-	 * @throws Error if streaming and no streamingBehavior specified
-	 * @throws Error if no model selected or no API key available (when not streaming)
-	 */
+	/** Send a prompt: extension commands run immediately, templates expand, streaming queues, idle validates model/key. */
 	async prompt(text: string, options?: PromptOptions, runtimeLease?: RuntimeWorkLease): Promise<void> {
 		// A third party's message names its origin; one that cannot is refused here, before it is accepted or queued.
 		const originError = options?.origin === undefined ? undefined : sendUserMessageOriginError(options.origin);
@@ -382,8 +374,18 @@ export class PromptSubmissionController {
 		)
 			throw new TypeError("An owner-channel submission names no other origin, source, kept input or pasted range.");
 		if (options?.origin && options.source !== "extension") options = { ...options, source: "extension" };
-		// Owner-channel words are the owner's but not typed: no submission order (owner policy, owner rules) unless the
-		// channel holds full authority (`OwnerChannelSubmission.full`). An approval turn takes the untrusted path.
+		const fastCmd =
+			!ownerChannel &&
+			(options?.processSlashCommands ?? options?.expandPromptTemplates ?? true) &&
+			this.deps.pendingQueue.resolveExtensionCommand(text);
+		if (fastCmd && this.isAlwaysCommand(fastCmd)) {
+			if (options?.signal?.aborted) return;
+			await this.deps.pendingQueue.executeExtensionCommand(fastCmd, runtimeLease);
+			options?.onDispatched?.();
+			options?.preflightResult?.(true);
+			return;
+		}
+		// Owner-channel words are the owner's but not typed; full authority (`OwnerChannelSubmission.full`) grants order.
 		const channelWords = ownerChannel !== undefined && !ownerChannel.approval;
 		const fullChannelWords = channelWords && ownerChannel.full?.() === true;
 		const untrusted = options?.source === "extension" || ownerChannel?.approval === true;
@@ -392,9 +394,7 @@ export class PromptSubmissionController {
 			options?.internalContextType || untrusted || (channelWords && !fullChannelWords)
 				? undefined
 				: ++this.ownerSubmissionOrder;
-		// Its identity, minted at acceptance for every source: the message carries it, and persistence delivers it.
-		// A hidden internal turn has none. Its words are judged where their outcome is read (first tool call or queued),
-		// waiting registered until carried or released; owner-channel words are the owner's text after the header line.
+		// Minted per submission; hidden internal turns carry none. Owner-channel text starts after the header line.
 		const ownerWords: OwnerWords = channelWords
 			? { text: ownerChannel.ownerText }
 			: { text, ...(options?.pasted?.length ? { pasted: options.pasted } : {}) };
@@ -439,9 +439,7 @@ export class PromptSubmissionController {
 							ownerChannel?.origin,
 						)
 				: undefined;
-		// An input that does not queue here runs as its own turn: it is recorded from now until it is delivered or ends, so a
-		// crash or a restart while its turn is prepared restores it held. One that queues later is the queued record's then.
-		// It is recorded before a kept input it replaces leaves the queued record, so no cut between the two loses its words.
+		// Kept before removing replaced queued input so no cut loses words; runs as own turn until queued.
 		if (input && !queuedOwnerInput)
 			this.deps.pendingQueue.trackOwnTurn(
 				input.inputId,
@@ -685,9 +683,7 @@ export class PromptSubmissionController {
 		const submissionSignal = options?.signal;
 		// The input queued at submission, if any; one queued here later is `lifecycle.queued` only.
 		const queuedOwnerInput = lifecycle.queued;
-		// Fast path for a submission cancelled before it ever started: nothing has been built, painted or
-		// queued yet, so there is nothing to unwind. The authoritative check is the one just before the
-		// run, which also covers an abort arriving during the preflight awaits below.
+		/** Fast path: cancelled before building/painting/queuing anything; final check before run catches preflight aborts. */
 		if (submissionSignal?.aborted) return;
 		this.deps.toolProtocol.applyRepairLayerSettings();
 		this.deps.localPrefixWarm.cancel();
@@ -736,7 +732,7 @@ export class PromptSubmissionController {
 			}
 			const command = processSlashCommands && this.deps.pendingQueue.resolveExtensionCommand(text);
 			if (command) {
-				const always = "concurrency" in command && command.concurrency === "always";
+				const always = this.isAlwaysCommand(command);
 				if (this.deps.isStreaming() && !always && (options?.streamingBehavior || options?.source === "extension")) {
 					this.deps.pendingQueue.queueExtensionCommand(text);
 					this.deps.emitQueueUpdate();

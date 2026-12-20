@@ -3,6 +3,7 @@
 import type { SemanticDecisionEngine, SemanticEvaluationScope } from "../kernel/decision/engine.ts";
 import { transientRecordDigest } from "../kernel/transient-record-decision.ts";
 import type { TransientRecordPayload } from "../kernel/transient-records.ts";
+import { isGreetingText } from "../kernel/turn-origin.ts";
 import { sha256Json } from "../kernel/utils/sha256.ts";
 import { triggerWords } from "./context/skill-triggers.ts";
 import type { Skill } from "./context/skills.ts";
@@ -20,9 +21,19 @@ export const EMPTY_SKILL_PROMPT_SECTIONS: readonly SkillPromptSection[] = Object
 
 const MAX_SEARCH_DESCRIPTION_CHARS = 240;
 const MAX_SKILL_SEARCH_QUERY_CHARS = 500;
-const MAX_SEMANTIC_SKILL_CANDIDATES = 200;
+const MAX_SEMANTIC_SKILL_CANDIDATES = 48;
 const TURN_REFRESH_THROTTLE_MS = 30_000;
 const BARE_ACK_RE = /^(?:ok|yes|no|thanks|continue|proceed|done|lgtm|sure|go|yep|nope|sim|nao|não|obrigado)[.!?\s]*$/iu;
+const SHORT_NON_ACTION_CHAT_RE =
+	/^(?:hi|hello|hey|yo|sup|oi|ol[aá]|bom\s+dia|boa\s+tarde|boa\s+noite|good\s+(?:morning|afternoon|evening|night)|how\s+are\s+you|tudo\s+bem|thanks?|thank\s+you|obrigad[oa]|valeu|cool|nice|great|awesome|perfect|sweet|got\s+it|understood|makes\s+sense|fair|agreed|sounds\s+good|lol|haha|hehe|hmm+|huh|oh|ah|wow|bye|goodbye|tchau|see\s+you|cheers|ping|pong|ok|okay|k|kk+|yep|yeah|yup|nope|nah|sure|fine|alright|sim|n[aã]o|blz|beleza)[.!?,;\s]*$/iu;
+
+function isNonActionSkillChat(query: string, terms: ReadonlySet<string>): boolean {
+	return (
+		BARE_ACK_RE.test(query) ||
+		isGreetingText(query) ||
+		(terms.size <= 1 && (SHORT_NON_ACTION_CHAT_RE.test(query) || query.length <= 3))
+	);
+}
 export const MAX_DISCOVERED_SKILL_HEADERS = 8;
 export const DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS = 3;
 export const NEAR_DUPLICATE_SKILL_OVERLAP = 0.7;
@@ -525,8 +536,11 @@ export class SkillDiscovery {
 			if (found) return found;
 		}
 		if (prepared.ranked.length === 0) return { candidates: [] };
-		if (!source) {
-			this.semanticRanking.clear();
+		if (
+			!source ||
+			(prepared.ranked[0]?.score === 0 && (BARE_ACK_RE.test(normalizedQuery) || isGreetingText(query)))
+		) {
+			if (!source) this.semanticRanking.clear();
 			return this.lexicalResult(prepared.ranked, "unavailable");
 		}
 		const deadline = this.deps.now() + SKILL_RANKING_TIMEOUT_MS;
@@ -651,7 +665,7 @@ export class SkillDiscovery {
 				collect(candidateSkill, "lexical");
 			}
 			const semanticCandidates = legacy.candidates;
-			if (picked.size === 0 && semanticCandidates.length > 0 && !BARE_ACK_RE.test(normalizedQuery)) {
+			if (picked.size === 0 && semanticCandidates.length > 0 && !isNonActionSkillChat(normalizedQuery, terms)) {
 				const source = this.semanticSource();
 				if (source) {
 					const generation = this.generation;

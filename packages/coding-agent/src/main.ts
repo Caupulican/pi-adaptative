@@ -992,7 +992,6 @@ export async function main(args: string[], options?: MainOptions) {
 	// Session-owned supervision is replaced with /new, /resume, and /fork. This keeps notices,
 	// process identity, orphan recovery, and worktree watchers bound to the active session instead
 	// of retaining the initial session after it has been disposed.
-	let retentionSweep: Promise<void> | undefined;
 	if (runsSession) {
 		void session.prewarmShell();
 		const supervision = new SessionSupervisionRuntime({
@@ -1009,16 +1008,13 @@ export async function main(args: string[], options?: MainOptions) {
 		await supervision.start(session, runtime);
 		// Once per main-session process, after this session's process-matrix entry is registered, so
 		// its own and every live peer's bundle is already protected. Bounded; never fails startup.
-		if (getSessionRole() === "main") {
-			// Interactive startup never waits for the sweep (up to 1,024 bundles across every home); its diagnostics reach the session
-			// as warnings, since stderr output would corrupt the running UI. Every other mode awaits it, so an exit
-			// cannot cut a removal short.
-			const interactiveStart = appMode === "interactive";
+		// One-shot print/json runs skip the sweep; interactive/rpc runs fire it off the critical path.
+		if (getSessionRole() === "main" && appMode !== "print" && appMode !== "json") {
 			const report = (message: string): void => {
 				if (appMode === "interactive") session.emitHostWarning(message);
 				else console.error(chalk.yellow(`Warning: ${message}`));
 			};
-			retentionSweep = sweepSessionBundles({
+			void sweepSessionBundles({
 				agentDir,
 				currentSessionId: runtime.sessionManager.getSessionId(),
 			}).then(
@@ -1029,7 +1025,6 @@ export async function main(args: string[], options?: MainOptions) {
 					report(`session bundle retention failed: ${causeHeadline(error)}`.slice(0, 240));
 				},
 			);
-			if (!interactiveStart) await retentionSweep;
 		}
 	}
 
@@ -1055,8 +1050,6 @@ export async function main(args: string[], options?: MainOptions) {
 		if (stdinContent !== undefined && appMode === "interactive") {
 			appMode = "print";
 			hasHumanUI = false;
-			// Piped input turned this run non-interactive: warnings go to stderr and exit must not cut the sweep.
-			await retentionSweep;
 		}
 	}
 	time("readPipedStdin");

@@ -704,6 +704,7 @@ export async function openAgentSession(
 						cwd,
 						runId: sessionManager.getSessionId(),
 						hookCoordinator,
+						getSystemOneFlags: () => settingsManager.getSystemOneFlags(),
 					});
 			}
 

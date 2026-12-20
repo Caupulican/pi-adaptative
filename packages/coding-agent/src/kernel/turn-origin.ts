@@ -701,3 +701,10 @@ export function isForegroundOriginAuthorized(
 	}
 	return callerAuthorized?.() !== false;
 }
+
+const GREETING_TEXT_RE = /^(?:hi|hello|hey|oi|olá|ola|bom dia|boa tarde|boa noite)[!.\s]*$/iu;
+
+/** Whether `text` is a standalone greeting carrying conversation context without a task request. */
+export function isGreetingText(text: string): boolean {
+	return GREETING_TEXT_RE.test(text.trim());
+}

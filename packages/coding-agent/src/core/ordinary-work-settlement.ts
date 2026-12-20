@@ -1,6 +1,7 @@
 /** Settles a live stop or recovered ordinary request against its canonical receipts while the foreground owns dispatch. */
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { assistantAnswerTextParts } from "../kernel/assistant-answer.ts";
+import { isGreetingText } from "../kernel/turn-origin.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import { isPlainRecord } from "../kernel/utils/value-guards.ts";
 import { RUNAWAY_STOP_CUSTOM_TYPE } from "./agent-session-contracts.ts";
@@ -30,6 +31,8 @@ import type { SettlementJudges } from "./system-one/settlement-judges.ts";
 import { toolResultEvidence } from "./system-one/unsettled-ladder.ts";
 import { type RunTurnOrigin, turnOriginOf } from "./turn-origin.ts";
 
+const ORDINARY_STOP_REVIEW_TIMEOUT_MS = 15_000;
+
 interface ReviewOptions {
 	expected: OrdinaryWorkRecord;
 	signal: AbortSignal;
@@ -39,6 +42,7 @@ interface ReviewOptions {
 	answer?: AssistantMessage;
 	missingFinal?: boolean;
 	requireFreshCompletion?: boolean;
+	timeoutMs?: number;
 }
 
 function visibleAnswer(message: AssistantMessage | undefined): string {
@@ -272,10 +276,20 @@ export async function reviewOrdinaryWork(
 		receipts: receiptParts.join("\n"),
 	};
 	const count = options.atRoundCap ? ORDINARY_WORK_MAX_CONTINUATIONS : held.continuationCount;
-	const judgment =
-		(await withinPlanRequestBound((bounded) => judges.decideOrdinaryWorkStop(projection, count, bounded), {
-			deadline: signal,
-		})) ?? "review_timed_out";
+	const cleanStop = terminal?.stopReason === "stop" && text.trim().length > 0;
+	const isGreeting =
+		cleanStop &&
+		resultCount === 0 &&
+		reports.length === 0 &&
+		!expected.reason &&
+		!reporting?.requirements.length &&
+		isGreetingText(evidence.request);
+	const judgment = isGreeting
+		? "fulfilled"
+		: ((await withinPlanRequestBound((bounded) => judges.decideOrdinaryWorkStop(projection, count, bounded), {
+				deadline: signal,
+				timeoutMs: options.timeoutMs ?? ORDINARY_STOP_REVIEW_TIMEOUT_MS,
+			})) ?? "review_timed_out");
 	if (signal.aborted || !work.isCurrent(held)) return;
 	if (!mayDispatch()) {
 		work.checkpoint(held, { status: "unverified", reason: "review_superseded" });

@@ -39,7 +39,7 @@ it("lists installed generations newest first without treating parameter sizes as
 		} as unknown as LocalModelHost;
 		await handleModelsCommand(host, "list");
 		expect(host.showError).not.toHaveBeenCalled();
-		const lines = showStatus.mock.calls.map(([line]) => line);
+		const lines = showStatus.mock.calls.flatMap(([line]) => String(line).split("\n"));
 		expect(lines.filter((line) => line.includes("qwen"))).toEqual([
 			expect.stringContaining("qwen3.8:27b"),
 			expect.stringContaining("qwen3-1.7B"),

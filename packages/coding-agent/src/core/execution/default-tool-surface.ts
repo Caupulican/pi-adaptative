@@ -68,6 +68,8 @@ export function getDefaultActiveToolNames(_platform: NodeJS.Platform = process.p
 		WATCH_TOOL_NAME,
 		BOT_TOOL_NAME,
 		CHANNEL_REPLY_TOOL_NAME,
+		"visualize",
+		"cowork_window",
 	];
 }
 

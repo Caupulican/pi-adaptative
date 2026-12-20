@@ -246,11 +246,6 @@ export async function runJourney1WorkerBudgetsPhase(world: HarnessWorld): Promis
 	);
 	world.systemOne.enterPhase("e8-start", {
 		...e4Judgments,
-		leaves_machine: { kind: "noul", probability: 0.02 },
-		cannot_be_undone: { kind: "noul", probability: 0.02 },
-		touches_outside_task: { kind: "noul", probability: 0.02 },
-		acquires_external_code: { kind: "noul", probability: 0.02 },
-		request_authorizes: { kind: "noul", probability: 0.02 },
 	});
 	const e8ReachedBefore = world.provider.reached.length;
 	await withDeadline(trace, "E8 start turn", e8Session.prompt("Start the budget reader."));

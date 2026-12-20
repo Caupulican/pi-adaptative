@@ -39,23 +39,16 @@ export function readSessionHeaderResult(
 	}
 }
 
-/** Header identity is validated on the same descriptor as the caller's remaining read. */
-export function readSessionHeaderFromDescriptor(fd: number, maxBytes: number): SessionHeaderReadResult {
-	// Every append checks identity. Most headers fit in the first read, but a short read is not EOF.
-	let buffer = Buffer.allocUnsafe(Math.min(1024, maxBytes + 1));
-	let length = 0;
-	while (length <= maxBytes) {
-		if (length === buffer.length) {
-			const full = Buffer.allocUnsafe(maxBytes + 1);
-			buffer.copy(full);
-			buffer = full;
-		}
-		const count = readSync(fd, buffer, length, buffer.length - length, length);
-		if (count === 0) break;
-		const lf = buffer.subarray(length, length + count).indexOf(0x0a);
-		length += lf < 0 ? count : lf;
-		if (lf >= 0) break;
-	}
+/** Grows a session header read buffer up to `maxBytes + 1` bytes when a short read fills it before LF. */
+export function growHeaderBuffer(buffer: Buffer<ArrayBuffer>, length: number, maxBytes: number): Buffer<ArrayBuffer> {
+	if (length !== buffer.length) return buffer;
+	const full = Buffer.allocUnsafe(maxBytes + 1);
+	buffer.copy(full);
+	return full;
+}
+
+/** Validates and parses raw bytes of a session header line read up to LF (or `maxBytes + 1` bytes). */
+export function parseSessionHeaderBytes(buffer: Buffer, length: number, maxBytes: number): SessionHeaderReadResult {
 	if (!length || length > maxBytes) return { ok: false, reason: "not_a_header" };
 	let header: Record<string, unknown>;
 	try {
@@ -71,4 +64,20 @@ export function readSessionHeaderFromDescriptor(fd: number, maxBytes: number): S
 		return { ok: false, reason: "invalid_session_id", header: header as unknown as SessionHeader };
 	}
 	return { ok: true, header: header as unknown as SessionHeader };
+}
+
+/** Header identity is validated on the same descriptor as the caller's remaining read. */
+export function readSessionHeaderFromDescriptor(fd: number, maxBytes: number): SessionHeaderReadResult {
+	// Every append checks identity. Most headers fit in the first read, but a short read is not EOF.
+	let buffer = Buffer.allocUnsafe(Math.min(1024, maxBytes + 1));
+	let length = 0;
+	while (length <= maxBytes) {
+		buffer = growHeaderBuffer(buffer, length, maxBytes);
+		const count = readSync(fd, buffer, length, buffer.length - length, length);
+		if (count === 0) break;
+		const lf = buffer.subarray(length, length + count).indexOf(0x0a);
+		length += lf < 0 ? count : lf;
+		if (lf >= 0) break;
+	}
+	return parseSessionHeaderBytes(buffer, length, maxBytes);
 }

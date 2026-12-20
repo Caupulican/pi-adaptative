@@ -35,7 +35,7 @@ it("keeps overlapping effect judgments under their own answering models", async 
 	const calls = ["one", "two", "unattributed"].map((word) => ({
 		toolName: "bash",
 		cwd,
-		args: { command: `echo ${word}` },
+		args: { command: `node -e ${JSON.stringify(word)}` },
 	}));
 	// Without owner words prewarm issues separate calls, whose answers settle in the same microtask turn.
 	gate.prewarm(calls, caller);
@@ -78,7 +78,7 @@ it.each(["turn", "abort"])("discards a pending operation after %s without publis
 		}),
 	});
 	const check = (signal?: AbortSignal) =>
-		gate.check("bash", { command: "echo one" }, process.cwd(), { actor: "root", thirdParty: true }, signal);
+		gate.check("bash", { command: 'node -e "0"' }, process.cwd(), { actor: "root", thirdParty: true }, signal);
 	const pending = check(controller.signal);
 	await started.promise;
 	if (change === "turn") turn = "two";
@@ -107,7 +107,7 @@ it("keeps a late delegation judgment out of a later turn even when the original 
 		getOrchestrationDirectories: () => [],
 		notify: () => {},
 	});
-	const check = () => gate.check("bash", { command: "echo one" }, process.cwd());
+	const check = () => gate.check("bash", { command: 'node -e "0"' }, process.cwd());
 	const pending = check();
 	turn = "next";
 	await check();

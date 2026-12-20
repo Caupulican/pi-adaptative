@@ -9,9 +9,13 @@ import { interfaceText } from "../../core/language/interface-text.ts";
 import type { SoulController } from "../../core/soul/soul-controller.ts";
 import { formatSoulReview } from "../../core/soul/soul-review.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import type { ForegroundTurnSessionLike } from "../../kernel/slash-commands.ts";
+import { type InspectionOverlayUi, presentInspectionReport } from "./components/inspection-overlay.ts";
 
 export interface SoulCommandHost {
 	soul: SoulController;
+	readonly session?: ForegroundTurnSessionLike;
+	readonly ui?: InspectionOverlayUi;
 	promptForEdit(title: string, prefill: string): Promise<string | undefined>;
 	showStatus(message: string): void;
 	showError(message: string): void;
@@ -62,11 +66,14 @@ export async function handleSoulCommand(host: SoulCommandHost, text: string): Pr
 			host.showStatus(words.saved(saved.bytes));
 			return;
 		}
-		case "show": {
-			const current = soul.read();
-			host.showStatus(current ?? words.missing(soul.path));
-			return;
-		}
+		case "show":
+			return presentInspectionReport(
+				host.session,
+				host.ui,
+				"/soul",
+				soul.read() ?? words.missing(soul.path),
+				(body) => host.showStatus(body),
+			);
 		case "review": {
 			const report = await soul.review();
 			if (report.kind === "missing") host.showStatus(words.reviewMissing(report.path));
@@ -76,8 +83,9 @@ export async function handleSoulCommand(host: SoulCommandHost, text: string): Pr
 			return;
 		}
 		case "history":
-			host.showStatus(formatHistory(soul));
-			return;
+			return presentInspectionReport(host.session, host.ui, "/soul", formatHistory(soul), (body) =>
+				host.showStatus(body),
+			);
 		case "restore": {
 			const n = Number(rest[0]);
 			if (rest.length !== 1 || !Number.isInteger(n) || n < 1) {

@@ -77,4 +77,8 @@ export function installCodecBuiltins(
 	globals.sha256 = makeHostFn("sha256", (_self, args) =>
 		budget.trackString(sha256Hex(codecText(args[0], budget, "digest"))),
 	);
+	globals.shQuote = makeHostFn("shQuote", (_self, args) => {
+		const input = codecText(args[0], budget, "digest");
+		return budget.trackString(`'${input.replace(/'/g, "'\\''")}'`);
+	});
 }

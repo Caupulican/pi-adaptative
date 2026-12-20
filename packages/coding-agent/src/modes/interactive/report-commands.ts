@@ -17,7 +17,7 @@ import type { SettingsManager } from "../../core/settings/settings-manager.ts";
 import { getDebugLogPath } from "../../core/storage/runtime-config.ts";
 import { writeFileAtomicSync } from "../../core/util/atomic-file.ts";
 import type { KeybindingsManager } from "../../core/util/keybindings.ts";
-import { type ForegroundTurnSessionLike, isForegroundTurnLive } from "../../kernel/slash-commands.ts";
+import type { ForegroundTurnSessionLike } from "../../kernel/slash-commands.ts";
 import { formatKeyText, keyDisplayText } from "../../presentation/keybinding-hints.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
 import { theme } from "../../presentation/theme-model.ts";
@@ -28,7 +28,7 @@ import { ArminComponent } from "./components/armin.ts";
 import { DaxnutsComponent } from "./components/daxnuts.ts";
 import { DynamicBorder } from "./components/dynamic-border.ts";
 import { EarendilAnnouncementComponent } from "./components/earendil-announcement.ts";
-import { canShowInspectionOverlay, showInspectionOverlay } from "./components/inspection-overlay.ts";
+import { presentInspectionReport } from "./components/inspection-overlay.ts";
 import { selfCompactionGauge } from "./components/self-compaction-gauge.ts";
 import type { ShortcutRow, ShortcutSection } from "./components/shortcuts-window.ts";
 
@@ -164,12 +164,13 @@ export function formatSelfCompactionInfo(session: Pick<AgentSession, "getSelfCom
 }
 
 export function handleSelfCompactInfoCommand(host: SelfCompactionReportHost): void {
-	const info = formatSelfCompactionInfo(host.session);
-	if (isForegroundTurnLive(host.session) && canShowInspectionOverlay(host.ui)) {
-		showInspectionOverlay(host.ui as TUI, "/self-compact-info", info);
-		return;
-	}
-	appendReport(host, info);
+	presentInspectionReport(
+		host.session,
+		host.ui,
+		"/self-compact-info",
+		formatSelfCompactionInfo(host.session),
+		(body) => appendReport(host, body),
+	);
 }
 
 export function handleUsageCommand(host: UsageReportHost): void {
@@ -182,156 +183,151 @@ export function handleUsageCommand(host: UsageReportHost): void {
 	const costGuardSettings = host.settingsManager.getCostGuardSettings();
 	const activeModel = host.session.model;
 	const usingSubscription = activeModel ? host.modelRegistry.isUsingSubscription(activeModel) : false;
-	const isChatGptSubscription = usingSubscription && activeModel?.provider === "openai-codex";
-
-	let info = `${theme.bold(text.title)}\n\n`;
-	info += `${theme.bold(text.sessionTokens)}\n`;
-	info += `${theme.fg("dim", text.input)} ${localeNumber(stats.tokens.input)}\n`;
-	info += `${theme.fg("dim", text.output)} ${localeNumber(stats.tokens.output)}\n`;
-	info += `${theme.fg("dim", text.cacheRead)} ${localeNumber(stats.tokens.cacheRead)}\n`;
-	info += `${theme.fg("dim", text.cacheWrite)} ${localeNumber(stats.tokens.cacheWrite)}\n`;
-	info += `${theme.fg("dim", text.total)} ${localeNumber(stats.tokens.total)}\n`;
+	const dim = (label: string) => theme.fg("dim", label);
 	const cacheBreaks = formatCacheBreaks(stats.cacheBreaks);
-	if (cacheBreaks) info += `${cacheBreaks}\n`;
-
-	info += `\n${theme.bold(text.costTitle)}\n`;
-	info += `${formatCostReport(costs, usingSubscription)}\n\n`;
+	const parts = [
+		theme.bold(text.title),
+		"",
+		theme.bold(text.sessionTokens),
+		`${dim(text.input)} ${localeNumber(stats.tokens.input)}`,
+		`${dim(text.output)} ${localeNumber(stats.tokens.output)}`,
+		`${dim(text.cacheRead)} ${localeNumber(stats.tokens.cacheRead)}`,
+		`${dim(text.cacheWrite)} ${localeNumber(stats.tokens.cacheWrite)}`,
+		`${dim(text.total)} ${localeNumber(stats.tokens.total)}`,
+		...(cacheBreaks ? [cacheBreaks] : []),
+		"",
+		theme.bold(text.costTitle),
+		formatCostReport(costs, usingSubscription),
+		"",
+	];
 
 	const ledger = host.session.backgroundLanes.getTaskRuntimeSnapshot();
-	if (ledger) {
-		const workers = retainedWorkerTaskSpend(ledger);
-		if (workers.settledTasks > 0) {
-			info += `${text.workerTaskSpend(usd(workers.recordedUsd, 4), workers.attempts, workers.settledTasks, workers.acceptedTasks)}\n`;
-			if (workers.missingCosts || workers.missingOutcomes)
-				info += `${text.workerTaskEvidenceMissing(workers.missingCosts, workers.missingOutcomes)}\n`;
-			else if (workers.perAcceptedUsd !== undefined)
-				info += `${text.workerTaskUnitCost(usd(workers.perAcceptedUsd, 4))}\n`;
-			else info += `${text.workerTaskNoAcceptances}\n`;
-			info += "\n";
-		}
+	const workers = ledger ? retainedWorkerTaskSpend(ledger) : undefined;
+	if (workers && workers.settledTasks > 0) {
+		parts.push(
+			text.workerTaskSpend(
+				usd(workers.recordedUsd, 4),
+				workers.attempts,
+				workers.settledTasks,
+				workers.acceptedTasks,
+			),
+			workers.missingCosts || workers.missingOutcomes
+				? text.workerTaskEvidenceMissing(workers.missingCosts, workers.missingOutcomes)
+				: workers.perAcceptedUsd !== undefined
+					? text.workerTaskUnitCost(usd(workers.perAcceptedUsd, 4))
+					: text.workerTaskNoAcceptances,
+			"",
+		);
 	}
 
 	const taskMetrics = host.session.getTaskAndModelMetrics();
 	if (taskMetrics && (taskMetrics.tasks.length > 0 || taskMetrics.models.length > 0)) {
 		if (taskMetrics.unassignedCostUsd > 0)
-			info += `${theme.fg("dim", text.unassignedReceipts)} $${usd(taskMetrics.unassignedCostUsd, 4)}${text.noTaskIdentity}\n`;
+			parts.push(`${dim(text.unassignedReceipts)} $${usd(taskMetrics.unassignedCostUsd, 4)}${text.noTaskIdentity}`);
 		if (taskMetrics.currentTask) {
 			const ct = taskMetrics.currentTask;
 			const stepsPart =
 				ct.stepsTotal !== undefined && ct.stepsCompleted !== undefined
 					? text.steps(ct.stepsCompleted, ct.stepsTotal)
 					: "";
-			info += `${theme.bold(text.taskMetricsTitle)}\n`;
-			info += `${theme.fg("dim", text.currentTask)} ${ct.title}${text.taskStatus(ct.status)}\n`;
-			info += `${theme.fg("dim", text.durationRounds)} ${ct.timingEstimated ? "~" : ""}${text.durationDetail(formatCompactTaskDuration(ct.activeMs), formatCompactTaskDuration(ct.wallMs), ct.rounds, ct.toolCalls)}${stepsPart}\n`;
-			if (ct.goalActiveMs !== undefined)
-				info += `${theme.fg("dim", text.goalClock)} ${formatCompactTaskDuration(ct.goalActiveMs)}\n`;
-			if (ct.workerActiveMs !== undefined)
-				info += `${theme.fg("dim", text.workerActive)} ${formatCompactTaskDuration(ct.workerActiveMs)}\n`;
-			const icmPart = ct.icmCostUsd > 0 ? text.icmPart(`$${usd(ct.icmCostUsd, 4)}`) : "";
-			info += `${theme.fg("dim", text.taskCost)} ${text.taskCostDetail(`$${usd(ct.totalCostUsd, 4)}`, `$${usd(ct.rootCostUsd, 4)}`, `$${usd(ct.subagentCostUsd, 4)}`, icmPart)}\n\n`;
+			parts.push(
+				theme.bold(text.taskMetricsTitle),
+				`${dim(text.currentTask)} ${ct.title}${text.taskStatus(ct.status)}`,
+				`${dim(text.durationRounds)} ${ct.timingEstimated ? "~" : ""}${text.durationDetail(formatCompactTaskDuration(ct.activeMs), formatCompactTaskDuration(ct.wallMs), ct.rounds, ct.toolCalls)}${stepsPart}`,
+				...(ct.goalActiveMs !== undefined
+					? [`${dim(text.goalClock)} ${formatCompactTaskDuration(ct.goalActiveMs)}`]
+					: []),
+				...(ct.workerActiveMs !== undefined
+					? [`${dim(text.workerActive)} ${formatCompactTaskDuration(ct.workerActiveMs)}`]
+					: []),
+				`${dim(text.taskCost)} ${text.taskCostDetail(`$${usd(ct.totalCostUsd, 4)}`, `$${usd(ct.rootCostUsd, 4)}`, `$${usd(ct.subagentCostUsd, 4)}`, ct.icmCostUsd > 0 ? text.icmPart(`$${usd(ct.icmCostUsd, 4)}`) : "")}`,
+				"",
+			);
 		}
 		if (taskMetrics.models.length > 0) {
-			info += `${theme.bold(text.modelBreakdownTitle)}\n`;
-			for (const row of taskMetrics.models.slice(0, 8)) {
-				info += `${theme.fg("dim", text.modelLabel(row.model, plainLabel(row.role)))} $${usd(row.costUsd, 4)}${text.modelUsage(row.calls, row.role === "subagent", localeNumber(row.tokens))}\n`;
-			}
-			info += "\n";
+			parts.push(
+				theme.bold(text.modelBreakdownTitle),
+				...taskMetrics.models
+					.slice(0, 8)
+					.map(
+						(row) =>
+							`${dim(text.modelLabel(row.model, plainLabel(row.role)))} $${usd(row.costUsd, 4)}${text.modelUsage(row.calls, row.role === "subagent", localeNumber(row.tokens))}`,
+					),
+				"",
+			);
 		}
 	}
 
-	const processMemory = getProcessMemoryMb();
-	info += `${theme.bold(text.processTitle)}\n`;
-	info += `${theme.fg("dim", text.memory)} ${text.memoryDetail(String(processMemory.rssMb), String(processMemory.heapUsedMb), String(processMemory.externalMb))}\n\n`;
-
-	info += `${theme.bold(text.optimizationTitle)}\n`;
-	const contextPercent = context?.percent;
-	const contextTokens = context?.tokens;
-	if (
-		context &&
-		contextPercent !== undefined &&
-		contextPercent !== null &&
-		contextTokens !== undefined &&
-		contextTokens !== null
-	) {
-		info += `${theme.fg("dim", text.context)} ${text.contextDetail(contextPercent.toFixed(1), localeNumber(contextTokens), localeNumber(context.contextWindow))}\n`;
-	} else {
-		info += `${theme.fg("dim", text.context)} ${text.contextUnknown}\n`;
-	}
-	info += `${theme.fg("dim", text.autoCompaction)} ${host.session.autoCompactionEnabled ? text.enabled : text.disabled}\n`;
-	const compactionGates = stats.compactionGates ?? {
+	const mem = getProcessMemoryMb();
+	const gates = stats.compactionGates ?? {
 		gateFailures: 0,
 		deterministicGapFills: 0,
 		compactionsWithGateFailures: 0,
 		checks: {},
 	};
-	info += `${theme.fg("dim", text.gateFailures)} ${text.gateFailuresDetail(compactionGates.gateFailures, compactionGates.deterministicGapFills)}\n`;
-	const failingChecks = Object.entries(compactionGates.checks).sort(
-		([leftName, left], [rightName, right]) => right.failures - left.failures || leftName.localeCompare(rightName),
+	const failingChecks = Object.entries(gates.checks).sort(
+		([ln, l], [rn, r]) => r.failures - l.failures || ln.localeCompare(rn),
+	);
+	parts.push(
+		theme.bold(text.processTitle),
+		`${dim(text.memory)} ${text.memoryDetail(String(mem.rssMb), String(mem.heapUsedMb), String(mem.externalMb))}`,
+		"",
+		theme.bold(text.optimizationTitle),
+		`${dim(text.context)} ${context?.percent != null && context.tokens != null ? text.contextDetail(context.percent.toFixed(1), localeNumber(context.tokens), localeNumber(context.contextWindow)) : text.contextUnknown}`,
+		`${dim(text.autoCompaction)} ${host.session.autoCompactionEnabled ? text.enabled : text.disabled}`,
+		`${dim(text.gateFailures)} ${text.gateFailuresDetail(gates.gateFailures, gates.deterministicGapFills)}`,
 	);
 	if (failingChecks.length > 0) {
-		const visibleChecks = failingChecks.slice(0, 3).map(([check, checkStats]) => {
-			let score = "";
-			if (checkStats.minScore !== undefined && checkStats.maxScore !== undefined) {
-				const range =
-					checkStats.minScore === checkStats.maxScore
-						? checkStats.minScore.toFixed(2)
-						: `${checkStats.minScore.toFixed(2)}-${checkStats.maxScore.toFixed(2)}`;
-				const threshold =
-					checkStats.threshold === undefined
-						? ""
-						: ` ${checkStats.comparator === "maximum" ? ">" : "<"} ${checkStats.threshold.toFixed(2)}`;
-				score = ` (${range}${threshold})`;
-			}
-			return `${plainLabel(check)} x${checkStats.failures}${score}`;
+		const visible = failingChecks.slice(0, 3).map(([check, cs]) => {
+			if (cs.minScore === undefined || cs.maxScore === undefined) return `${plainLabel(check)} x${cs.failures}`;
+			const range =
+				cs.minScore === cs.maxScore
+					? cs.minScore.toFixed(2)
+					: `${cs.minScore.toFixed(2)}-${cs.maxScore.toFixed(2)}`;
+			const thresh =
+				cs.threshold === undefined ? "" : ` ${cs.comparator === "maximum" ? ">" : "<"} ${cs.threshold.toFixed(2)}`;
+			return `${plainLabel(check)} x${cs.failures} (${range}${thresh})`;
 		});
-		if (failingChecks.length > visibleChecks.length) {
-			visibleChecks.push(text.moreChecks(failingChecks.length - visibleChecks.length));
-		}
-		info += `${theme.fg("dim", text.failingChecks)} ${visibleChecks.join("; ")}\n`;
+		if (failingChecks.length > visible.length) visible.push(text.moreChecks(failingChecks.length - visible.length));
+		parts.push(`${dim(text.failingChecks)} ${visible.join("; ")}`);
 	}
-	if (!costGuardSettings.enabled) {
-		info += `${theme.fg("dim", text.costGuard)} ${text.disabled}\n`;
-	} else if (isChatGptSubscription) {
-		info += `${theme.fg("dim", text.costGuard)} ${text.costGuardNotApplicable}\n`;
-	} else if (costGuard) {
-		const status = costGuard.over ? text.costGuardOver : text.costGuardOk;
-		info += `${theme.fg("dim", text.costGuard)} ${text.costGuardMeasured(status, usd(costGuard.estUsd, 4), usd(costGuard.thresholdUsd, 4), costGuard.action)}\n`;
-	} else {
-		info += `${theme.fg("dim", text.costGuard)} ${text.costGuardPending}\n`;
-	}
+	parts.push(
+		`${dim(text.costGuard)} ${
+			!costGuardSettings.enabled
+				? text.disabled
+				: usingSubscription && activeModel?.provider === "openai-codex"
+					? text.costGuardNotApplicable
+					: costGuard
+						? text.costGuardMeasured(
+								costGuard.over ? text.costGuardOver : text.costGuardOk,
+								usd(costGuard.estUsd, 4),
+								usd(costGuard.thresholdUsd, 4),
+								costGuard.action,
+							)
+						: text.costGuardPending
+		}`,
+	);
 	const hostTurn = host.session.hostTurnReasoning.getLastDecision();
-	const loweredHostTurns = host.session.hostTurnReasoning.getLoweredRequestCount();
-	if (hostTurn) {
-		const effect = hostTurn.held
-			? text.hostTurnHeld(hostTurn.sessionLevel, hostTurn.resolvedLevel)
-			: hostTurn.lowered
-				? text.hostTurnLowered(hostTurn.sessionLevel, hostTurn.resolvedLevel)
-				: text.hostTurnInherited;
-		const last = hostTurn.customType ? plainLabel(hostTurn.customType) : text.hostTurnLastNone;
-		info += `${theme.fg("dim", text.hostTurn)} ${effect}${text.hostTurnDetail(loweredHostTurns, last)}\n`;
-	} else {
-		info += `${theme.fg("dim", text.hostTurn)} ${text.hostTurnNone}\n`;
-	}
-	info += `${theme.fg("dim", text.autoLearn)} ${autoLearn.enabled ? text.enabled : text.disabled}\n`;
-	info += `${theme.fg("dim", text.scavengerModel)} ${autoLearn.model || text.activeModel}\n`;
-	info += `${interfaceText().autoLearn.reflection(host.session.automaticReflectionEnabled, autoLearn.complexTaskToolCalls)}\n`;
-	info += `${theme.fg("dim", text.concurrency)} ${text.concurrencyDetail(autoLearn.maxConcurrentLearners)}\n\n`;
-
-	info += `${theme.bold(text.modelRouter)}\n`;
-	info += `${host.session.getModelRouterStatus((label) => theme.fg("dim", label))}\n\n`;
-
-	info += `${theme.bold(text.manualControls)}\n`;
-	info += `${theme.fg("dim", "/compact")}: ${text.manualCompact}\n`;
-	info += `${theme.fg("dim", "/settings")}: ${text.manualSettings}\n`;
-	info += `${theme.fg("dim", "/auto-learn status|run")}: ${text.manualAutoLearn}\n`;
-	info += `${theme.fg("dim", "/context")}: ${text.manualContext}\n`;
-
-	if (isForegroundTurnLive(host.session) && canShowInspectionOverlay(host.ui)) {
-		showInspectionOverlay(host.ui as TUI, "/cost", info);
-		return;
-	}
-	appendReport(host, info);
+	const hostTurnLine = hostTurn
+		? `${hostTurn.held ? text.hostTurnHeld(hostTurn.sessionLevel, hostTurn.resolvedLevel) : hostTurn.lowered ? text.hostTurnLowered(hostTurn.sessionLevel, hostTurn.resolvedLevel) : text.hostTurnInherited}${text.hostTurnDetail(host.session.hostTurnReasoning.getLoweredRequestCount(), hostTurn.customType ? plainLabel(hostTurn.customType) : text.hostTurnLastNone)}`
+		: text.hostTurnNone;
+	parts.push(
+		`${dim(text.hostTurn)} ${hostTurnLine}`,
+		`${dim(text.autoLearn)} ${autoLearn.enabled ? text.enabled : text.disabled}`,
+		`${dim(text.scavengerModel)} ${autoLearn.model || text.activeModel}`,
+		interfaceText().autoLearn.reflection(host.session.automaticReflectionEnabled, autoLearn.complexTaskToolCalls),
+		`${dim(text.concurrency)} ${text.concurrencyDetail(autoLearn.maxConcurrentLearners)}`,
+		"",
+		theme.bold(text.modelRouter),
+		host.session.getModelRouterStatus(dim),
+		"",
+		theme.bold(text.manualControls),
+		`${dim("/compact")}: ${text.manualCompact}`,
+		`${dim("/settings")}: ${text.manualSettings}`,
+		`${dim("/auto-learn status|run")}: ${text.manualAutoLearn}`,
+		`${dim("/context")}: ${text.manualContext}`,
+	);
+	presentInspectionReport(host.session, host.ui, "/cost", parts.join("\n"), (body) => appendReport(host, body));
 }
 
 export function handleChangelogCommand(host: ChangelogReportHost): void {
@@ -347,17 +343,15 @@ export function handleChangelogCommand(host: ChangelogReportHost): void {
 					.join("\n\n")
 			: text.empty;
 
-	if (host.session && isForegroundTurnLive(host.session) && canShowInspectionOverlay(host.ui)) {
-		showInspectionOverlay(host.ui as TUI, "/changelog", changelogMarkdown);
-		return;
-	}
-	appendReport(
-		host,
-		new DynamicBorder(),
-		new Text(theme.bold(theme.fg("accent", text.title)), 1, 0),
-		new Spacer(1),
-		new Markdown(changelogMarkdown, 1, 1, host.getMarkdownThemeWithSettings()),
-		new DynamicBorder(),
+	presentInspectionReport(host.session, host.ui, "/changelog", changelogMarkdown, (body) =>
+		appendReport(
+			host,
+			new DynamicBorder(),
+			new Text(theme.bold(theme.fg("accent", text.title)), 1, 0),
+			new Spacer(1),
+			new Markdown(body, 1, 1, host.getMarkdownThemeWithSettings()),
+			new DynamicBorder(),
+		),
 	);
 }
 
@@ -498,7 +492,10 @@ export function handleDebugCommand(host: DebugReportHost): void {
 
 	writeFileAtomicSync(debugLogPath, debugData, { mode: 0o600 });
 
-	appendReport(host, new Text(`${theme.fg("accent", text.written)}\n${theme.fg("muted", debugLogPath)}`, 1, 1));
+	const message = `${theme.fg("accent", text.written)}\n${theme.fg("muted", debugLogPath)}`;
+	presentInspectionReport(host.session, host.ui, "/debug", message, (body) =>
+		appendReport(host, new Text(body, 1, 1)),
+	);
 }
 
 export function handleArminSaysHi(host: ReportRenderHost & { readonly ui: TUI }): void {

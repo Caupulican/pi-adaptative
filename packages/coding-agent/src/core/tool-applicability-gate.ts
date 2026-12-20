@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { asRecord } from "@caupulican/pi-ai/value-guards";
-import { choiceProbability } from "../kernel/decision/thresholds.ts";
+import { CHOICE_ACT, choiceProbability } from "../kernel/decision/thresholds.ts";
 import type { AgentMessage, BeforeToolCallResult } from "../kernel/index.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { SourceInfo } from "../kernel/source-info.ts";
@@ -179,6 +179,7 @@ export function readOptionalToolIntent(value: unknown): OptionalToolIntent | und
  * passes its configured value; this default is the same number, not a second owner of it.
  */
 export const DEFAULT_INTENT_CONFIDENCE_FLOOR = DEFAULT_SYSTEM_ONE_CONFIG.thresholds.choice.hard_gate_auto_confidence;
+const TASK_RELATION_FLOOR = CHOICE_ACT.route.minProbability;
 const TASK_RELATIONS = ["continue", "replace", "end", "uncertain"];
 const TOOL_DECISIONS = ["request", "revoke", "unchanged", "uncertain"];
 
@@ -241,7 +242,7 @@ export function traceOptionalToolJudgments(
 ): { question: string; uncertain: boolean; text: string }[] {
 	return [
 		...(optionalToolRelationAsked(context)
-			? [describeJudgment("optional_tool_task", answers.optional_tool_task, TASK_RELATIONS, floor)]
+			? [describeJudgment("optional_tool_task", answers.optional_tool_task, TASK_RELATIONS, TASK_RELATION_FLOOR)]
 			: []),
 		...context.candidates.map((candidate, index) => {
 			const trace = describeJudgment(
@@ -262,7 +263,7 @@ export function optionalToolIntentFromAnswers(
 	floor: number = DEFAULT_INTENT_CONFIDENCE_FLOOR,
 ): OptionalToolIntent {
 	const relation = optionalToolRelationAsked(context)
-		? intentChoice(answers.optional_tool_task, TASK_RELATIONS, floor)
+		? intentChoice(answers.optional_tool_task, TASK_RELATIONS, TASK_RELATION_FLOOR)
 		: "replace";
 	const unresolved: OptionalToolIntent = {
 		version: 1,

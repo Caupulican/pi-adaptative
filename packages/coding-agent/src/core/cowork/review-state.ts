@@ -11,34 +11,24 @@ import type {
 	CoworkVerdictEvent,
 	CoworkVerdictOutcome,
 } from "../../kernel/cowork-contracts.ts";
+import { computeFileDiffHashSync } from "./lazygit-overlay.ts";
 
-/**
- * Normalizes a repo-relative file path for cowork verdict keys and rejects traversal,
- * absolute paths, drive-prefixed paths, empty paths, and NUL bytes.
- */
+/** Normalizes a repo-relative file path; rejects traversal, absolute, drive-prefixed, empty, and NUL paths. */
 export function normalizeCoworkRelPath(file: string): string | undefined {
 	if (!file || file.includes("\0")) return undefined;
 	const slash = file.replaceAll("\\", "/").trim();
 	if (!slash || slash.startsWith("/") || /^[A-Za-z]:/.test(slash)) return undefined;
-	const normalized = posix.normalize(slash);
-	if (
-		!normalized ||
-		normalized === "." ||
-		normalized === ".." ||
-		normalized.startsWith("../") ||
-		normalized.startsWith("/")
-	) {
-		return undefined;
-	}
-	return normalized;
+	const norm = posix.normalize(slash);
+	if (!norm || norm === "." || norm === ".." || norm.startsWith("../") || norm.startsWith("/")) return undefined;
+	return norm;
 }
 
-function normalizeRepoRoot(repoRoot: string): string {
-	return resolve(repoRoot);
-}
+const reviewKey = (repoRoot: string, relFile: string) => `${resolve(repoRoot)}::${relFile}`;
 
-function reviewKey(repoRoot: string, relFile: string): string {
-	return `${normalizeRepoRoot(repoRoot)}::${relFile}`;
+function requireRelFile(file: string | undefined, verdict: string): string {
+	const rel = file ? normalizeCoworkRelPath(file) : undefined;
+	if (!rel) throw new Error(`Cowork ${verdict} verdict requires a valid repo-relative file path.`);
+	return rel;
 }
 
 export class CoworkReviewState implements CoworkReviewStatePort {
@@ -48,15 +38,14 @@ export class CoworkReviewState implements CoworkReviewStatePort {
 	private holdReason: string | undefined;
 
 	applyVerdict(event: CoworkVerdictEvent): CoworkVerdictOutcome {
-		const repoRoot = normalizeRepoRoot(event.repoRoot);
+		const repoRoot = resolve(event.repoRoot);
 		const acceptedFiles: string[] = [];
 		const clearedBlocks: string[] = [];
 		let blockedFile: string | undefined;
 
 		switch (event.verdict) {
 			case "accept": {
-				const rel = event.file ? normalizeCoworkRelPath(event.file) : undefined;
-				if (!rel) throw new Error("Cowork accept verdict requires a valid repo-relative file path.");
+				const rel = requireRelFile(event.file, "accept");
 				const key = reviewKey(repoRoot, rel);
 				this.acceptedHashes.set(key, event.diffHash ?? "");
 				acceptedFiles.push(rel);
@@ -65,7 +54,7 @@ export class CoworkReviewState implements CoworkReviewStatePort {
 			}
 			case "accept_all": {
 				for (const [key, block] of this.blockedFiles) {
-					if (normalizeRepoRoot(block.repoRoot) !== repoRoot) continue;
+					if (resolve(block.repoRoot) !== repoRoot) continue;
 					this.acceptedHashes.set(key, block.diffHash);
 					this.blockedFiles.delete(key);
 					acceptedFiles.push(block.file);
@@ -73,21 +62,19 @@ export class CoworkReviewState implements CoworkReviewStatePort {
 				}
 				const rel = event.file ? normalizeCoworkRelPath(event.file) : undefined;
 				if (rel) {
-					const key = reviewKey(repoRoot, rel);
-					this.acceptedHashes.set(key, event.diffHash ?? "");
+					this.acceptedHashes.set(reviewKey(repoRoot, rel), event.diffHash ?? "");
 					if (!acceptedFiles.includes(rel)) acceptedFiles.push(rel);
 				}
 				break;
 			}
 			case "block": {
-				const rel = event.file ? normalizeCoworkRelPath(event.file) : undefined;
-				if (!rel) throw new Error("Cowork block verdict requires a valid repo-relative file path.");
+				const rel = requireRelFile(event.file, "block");
 				const key = reviewKey(repoRoot, rel);
 				const record: CoworkBlockRecord = {
 					repoRoot,
 					...(event.worktreePath ? { worktreePath: resolve(event.worktreePath) } : {}),
 					file: rel,
-					diffHash: event.diffHash ?? "",
+					diffHash: event.diffHash?.trim() || computeFileDiffHashSync(repoRoot, rel) || "",
 					reason: event.reason?.trim() || "Blocked in cowork review",
 					...(event.agentId ? { agentId: event.agentId } : {}),
 					at: event.at,
@@ -98,7 +85,6 @@ export class CoworkReviewState implements CoworkReviewStatePort {
 				break;
 			}
 			case "comment":
-				// Comments steer live work without changing acceptance or block gates.
 				break;
 			case "pause":
 				this.coworkHold = true;
@@ -109,7 +95,6 @@ export class CoworkReviewState implements CoworkReviewStatePort {
 				this.holdReason = undefined;
 				break;
 		}
-
 		return {
 			verdict: event.verdict,
 			acceptedFiles,
@@ -124,16 +109,16 @@ export class CoworkReviewState implements CoworkReviewStatePort {
 		repoRoot: string,
 		getCurrentDiffHash: (repoRoot: string, file: string) => string | undefined,
 	): CoworkBlockRecord[] {
-		const targetRoot = normalizeRepoRoot(repoRoot);
+		const checkAll = !repoRoot || repoRoot === "*";
+		const targetRoot = checkAll ? "" : resolve(repoRoot);
 		const active: CoworkBlockRecord[] = [];
 		for (const [key, block] of this.blockedFiles) {
-			if (normalizeRepoRoot(block.repoRoot) !== targetRoot) continue;
+			if (!checkAll && resolve(block.repoRoot) !== targetRoot) continue;
 			const currentHash = getCurrentDiffHash(block.repoRoot, block.file);
-			if (currentHash === block.diffHash) {
+			if (currentHash === block.diffHash || (block.diffHash === "" && currentHash === undefined)) {
 				active.push({ ...block });
 			} else {
-				// Auto-clear stale blocks once the file's diff has actually changed.
-				this.blockedFiles.delete(key);
+				this.blockedFiles.delete(key); // Auto-clear stale blocks once the file's diff has actually changed.
 			}
 		}
 		return active;
@@ -149,8 +134,7 @@ export class CoworkReviewState implements CoworkReviewStatePort {
 
 	getAcceptedHash(repoRoot: string, file: string): string | undefined {
 		const rel = normalizeCoworkRelPath(file);
-		if (!rel) return undefined;
-		return this.acceptedHashes.get(reviewKey(repoRoot, rel));
+		return rel ? this.acceptedHashes.get(reviewKey(repoRoot, rel)) : undefined;
 	}
 
 	clearAllBlocks(): number {
@@ -160,13 +144,10 @@ export class CoworkReviewState implements CoworkReviewStatePort {
 	}
 
 	snapshot(): CoworkReviewSnapshot {
-		const hashes: Record<string, string> = {};
-		for (const [key, hash] of this.acceptedHashes) hashes[key] = hash;
-		const blocked = [...this.blockedFiles.values()].map((entry) => ({ ...entry }));
 		return {
 			acceptedCount: this.acceptedHashes.size,
-			acceptedHashes: hashes,
-			blockedFiles: blocked,
+			acceptedHashes: Object.fromEntries(this.acceptedHashes),
+			blockedFiles: [...this.blockedFiles.values()].map((entry) => ({ ...entry })),
 			coworkHold: this.coworkHold,
 			...(this.holdReason ? { holdReason: this.holdReason } : {}),
 		};

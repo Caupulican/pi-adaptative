@@ -1,13 +1,20 @@
 /**
  * `/cowork [open|close|auto|manual|off|status|accept|clear-blocks]` interactive command handler.
- * Renders status in a floating read-only overlay (with status-line fallback) and declares
- * `concurrency: "always"` so live review controls stay responsive during running turns.
+ * Renders status in the shared scrollable `InspectionOverlay` during live foreground turns
+ * (with status-line fallback) and declares `concurrency: "always"` so live review controls stay
+ * responsive during running turns.
  */
 
-import { type Component, Container, type OverlayHandle, type OverlayOptions, Text, type TUI } from "@caupulican/pi-tui";
 import type { ManagedWindowManager } from "../../core/cowork/managed-window-manager.ts";
-import type { CoworkAutoMode, CoworkReviewStatePort, CoworkSettings } from "../../kernel/cowork-contracts.ts";
-import { DynamicBorder } from "./components/dynamic-border.ts";
+import type {
+	CoworkAutoMode,
+	CoworkReviewStatePort,
+	CoworkSettings,
+	CoworkVerdictEvent,
+	CoworkVerdictOutcome,
+} from "../../kernel/cowork-contracts.ts";
+import type { ForegroundTurnSessionLike } from "../../kernel/slash-commands.ts";
+import { presentInspectionReport } from "./components/inspection-overlay.ts";
 
 export const COWORK_COMMAND_META = {
 	name: "cowork",
@@ -18,35 +25,16 @@ export const COWORK_COMMAND_META = {
 
 export interface CoworkCommandHost {
 	readonly cwd: string;
-	readonly ui?: Pick<TUI, "requestRender"> & {
-		showOverlay?: (component: Component, options?: OverlayOptions) => OverlayHandle;
-	};
+	readonly session?: ForegroundTurnSessionLike;
+	readonly ui?: unknown;
 	readonly cowork?: {
 		windowManager: Pick<ManagedWindowManager, "open" | "status" | "closeAll">;
 		reviewState: CoworkReviewStatePort;
 		getSettings?: () => CoworkSettings;
 		setAutoMode?: (mode: CoworkAutoMode) => void;
+		handleVerdict?: (event: CoworkVerdictEvent) => CoworkVerdictOutcome;
 	};
 	showStatus(message: string): void;
-}
-
-class ReadOnlyCoworkOverlay extends Container {
-	private readonly onClose: () => void;
-
-	constructor(lines: readonly string[], onClose: () => void) {
-		super();
-		this.onClose = onClose;
-		this.addChild(new DynamicBorder());
-		this.addChild(new Text(lines.join("\n"), 1, 0));
-		this.addChild(new Text("Press Escape, Enter, or q to close.", 1, 0));
-		this.addChild(new DynamicBorder());
-	}
-
-	handleInput(data: string): void {
-		if (data === "\x1b" || data === "q" || data === "Q" || data === "\r" || data === "\n") {
-			this.onClose();
-		}
-	}
 }
 
 export function formatCoworkStatusLines(host: CoworkCommandHost): string[] {
@@ -78,21 +66,6 @@ export function formatCoworkStatusLines(host: CoworkCommandHost): string[] {
 	return lines;
 }
 
-function showReadOnlyOverlay(host: CoworkCommandHost, lines: readonly string[]): void {
-	const showOverlay = host.ui?.showOverlay;
-	if (!showOverlay) {
-		host.showStatus(lines.join("\n"));
-		return;
-	}
-	let handle: OverlayHandle | undefined;
-	const overlay = new ReadOnlyCoworkOverlay(lines, () => {
-		handle?.hide();
-		host.ui?.requestRender();
-	});
-	handle = showOverlay(overlay, { width: "80%", maxHeight: "80%", anchor: "center" });
-	host.ui?.requestRender();
-}
-
 export async function handleCoworkCommand(host: CoworkCommandHost, argsText: string): Promise<void> {
 	const trimmed = argsText.trim().replace(/^\/cowork(?:\s+|$)/i, "");
 	const subcommand = trimmed.split(/\s+/)[0]?.toLowerCase() || "status";
@@ -105,8 +78,13 @@ export async function handleCoworkCommand(host: CoworkCommandHost, argsText: str
 
 	switch (subcommand) {
 		case "status":
-			showReadOnlyOverlay(host, formatCoworkStatusLines(host));
-			return;
+			return presentInspectionReport(
+				host.session,
+				host.ui,
+				"Cowork",
+				formatCoworkStatusLines(host).join("\n"),
+				(body) => host.showStatus(body),
+			);
 		case "open": {
 			const settings = cowork.getSettings?.();
 			const handle = await cowork.windowManager.open({
@@ -137,11 +115,8 @@ export async function handleCoworkCommand(host: CoworkCommandHost, argsText: str
 			return;
 		}
 		case "accept": {
-			const outcome = cowork.reviewState.applyVerdict({
-				verdict: "accept_all",
-				repoRoot: host.cwd,
-				at: Date.now(),
-			});
+			const event: CoworkVerdictEvent = { verdict: "accept_all", repoRoot: host.cwd, at: Date.now() };
+			const outcome = cowork.handleVerdict ? cowork.handleVerdict(event) : cowork.reviewState.applyVerdict(event);
 			host.showStatus(
 				outcome.acceptedFiles.length > 0
 					? `Accepted ${outcome.acceptedFiles.length} blocked file(s) in cowork review.`
@@ -151,6 +126,19 @@ export async function handleCoworkCommand(host: CoworkCommandHost, argsText: str
 		}
 		case "clear-blocks": {
 			const cleared = cowork.reviewState.clearAllBlocks();
+			if (cowork.handleVerdict) {
+				if (cowork.reviewState.isHeld()) {
+					cowork.handleVerdict({ verdict: "resume", repoRoot: host.cwd, at: Date.now() });
+				}
+				if (cleared > 0) {
+					cowork.handleVerdict({
+						verdict: "comment",
+						repoRoot: host.cwd,
+						note: `Cleared ${cleared} cowork block(s); completion gate unblocked.`,
+						at: Date.now(),
+					});
+				}
+			}
 			host.showStatus(`Cleared ${cleared} cowork block(s).`);
 			return;
 		}

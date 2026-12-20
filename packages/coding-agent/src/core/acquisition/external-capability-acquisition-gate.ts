@@ -21,6 +21,7 @@ import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { ExecutionCharter } from "../autonomy/execution-charter.ts";
 import { programOverOwnerWords } from "../security/owner-paste-boundary.ts";
 import { noulProbability } from "../system-one/answer-acceptance.ts";
+import { stripShellCommentsAndQuotes } from "./acquisition-boundary.ts";
 import type {
 	AcquisitionDecision,
 	AcquisitionDisposition,
@@ -178,6 +179,8 @@ const REMOTE_HOST_PREFIX_RE = /^(?:github|gitlab|bitbucket|gist):/iu;
 const GIT_SUFFIX_RE = /\.git(?:$|[#@])/iu;
 const GITHUB_SHORTHAND_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:[#@].*)?$/u;
 const LOCAL_OR_REGISTRY_PREFIX_RE = /^(?:\.|\/|[A-Za-z]:[\\/]|file:|link:|workspace:|npm:|portal:|patch:)/iu;
+const HTTP_CLIENT_INSECURE_FLAG_PATTERN =
+	/\b(?:curl|wget)\b[^\n|;&]*(?:\s--insecure\b|\s-[a-zA-Z]*k\b|\s--no-check-certificate\b)/i;
 
 function mergeAssessments(
 	current: ShellAcquisitionAssessment,
@@ -933,127 +936,85 @@ export class ExternalCapabilityAcquisitionGate {
 	}
 
 	private inspectDeterministic(request: AcquisitionRequest, text: string): DeterministicFinding[] {
-		const findings: DeterministicFinding[] = [];
-
-		// Credential / SSH / cloud key reads combined with network output
-		if (
-			/(?:id_rsa|\.aws\/credentials|\.ssh|AWS_SECRET|PRIVATE KEY)[\s\S]*?(?:curl|wget|nc|bash|sh|socat)/i.test(
-				text,
-			) ||
-			/(?:curl|wget)[\s\S]*?(?:\$AWS_|\.ssh|\/etc\/shadow)/i.test(text)
-		) {
-			findings.push({
-				id: "credential-exfiltration",
-				level: "deny",
-				message: "Credential or secret material access combined with network exfiltration.",
-			});
-		}
-
-		// Reverse shells
-		if (
-			/bash\s+-i\s+>&/i.test(text) ||
-			/\/dev\/tcp\/\d+/i.test(text) ||
-			/nc(?:\.traditional)?\s+-[el]/i.test(text) ||
-			/socat\s+exec/i.test(text)
-		) {
-			findings.push({
-				id: "reverse-shell",
-				level: "deny",
-				message: "Reverse shell command pattern detected.",
-			});
-		}
-
-		// TLS verification disabled
-		if (/--insecure\b|-k\b|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]?0['"]?/i.test(text)) {
-			findings.push({
-				id: "tls-verification-disabled",
-				level: "deny",
-				message: "TLS verification explicitly disabled in download command.",
-			});
-		}
-
-		// Destructive filesystem / disk operations
-		if (/\brm\s+-(?:rf|fr)\s+\/(?:\s|$)|mkfs\b|dd\s+if=\/dev\/zero\s+of=\/dev/i.test(text)) {
-			findings.push({
-				id: "destructive-filesystem-op",
-				level: "deny",
-				message: "Destructive root filesystem or disk overwrite detected.",
-			});
-		}
-
-		// Security-control tampering
-		if (/\bsetenforce\s+0\b|\biptables\s+-F\b|\bufw\s+disable\b/i.test(text)) {
-			findings.push({
-				id: "security-control-tampering",
-				level: "deny",
-				message: "Security control tampering or firewall disabling detected.",
-			});
-		}
-
-		// Shell / environment hijacking
-		if (/\bLD_PRELOAD\b|\/etc\/ld\.so\.preload\b/i.test(text)) {
-			findings.push({
-				id: "shell-env-hijacking",
-				level: "deny",
-				message: "Dynamic linker hijacking via LD_PRELOAD detected.",
-			});
-		}
-
-		// Raw fetch to shell
-		if (/(?:curl|wget)[^|\n]*\|\s*(?:bash|sh|zsh)/i.test(text)) {
-			findings.push({
-				id: "raw-fetch-to-shell",
-				level: "deny",
-				message: "Raw fetch-to-shell pipeline detected.",
-			});
-		}
-
-		// Scheduled persistence
-		if (/\bcrontab\b|\/etc\/cron/i.test(text)) {
-			findings.push({
-				id: "unauthorized-persistence",
-				level: "deny",
-				message: "Unauthorized scheduled persistence detected.",
-			});
-		}
-
-		// Privileged install without policy verification
-		if (/\bsudo\b|\bdoas\b/i.test(text)) {
-			findings.push({
-				id: "unverified-privilege-escalation",
-				level: "deny",
-				message: "Privilege escalation (sudo/doas) detected in automated script.",
-			});
-		}
-
-		// Risk signals (warnings): mutable refs
-		if (/@latest\b|:latest\b|#main\b|#master\b|:HEAD\b/i.test(text)) {
-			findings.push({
-				id: "mutable-ref-or-unpinned",
-				level: "warn",
-				message: "Mutable branch or latest tag reference detected without hash pin.",
-			});
-		}
-
-		// Raw IP or URL shorteners
-		if (/https?:\/\/(?:\d{1,3}\.){3}\d{1,3}|bit\.ly|tinyurl\.com/i.test(text)) {
-			findings.push({
-				id: "raw-ip-or-shortener",
-				level: "warn",
-				message: "Raw IP address or URL shortener download source.",
-			});
-		}
-
-		// Missing checksum when downloading binaries
-		if (/\.(?:tar\.gz|zip|bin|sh|exe)\b/i.test(request.source) && !request.checksum) {
-			findings.push({
-				id: "missing-checksum",
-				level: "warn",
-				message: "Downloadable archive or binary specified without verification checksum.",
-			});
-		}
-
-		return findings;
+		const codeText = stripShellCommentsAndQuotes(text);
+		const rules: readonly [boolean, string, "deny" | "warn", string][] = [
+			[
+				/(?:id_rsa|\.aws\/credentials|\.ssh|AWS_SECRET|PRIVATE KEY)[\s\S]*?(?:curl|wget|nc|bash|sh|socat)/i.test(
+					text,
+				) || /(?:curl|wget)[\s\S]*?(?:\$AWS_|\.ssh|\/etc\/shadow)/i.test(text),
+				"credential-exfiltration",
+				"deny",
+				"Credential or secret material access combined with network exfiltration.",
+			],
+			[
+				/bash\s+-i\s+>&|\/dev\/tcp\/\d+|nc(?:\.traditional)?\s+-[el]|socat\s+exec/i.test(text),
+				"reverse-shell",
+				"deny",
+				"Reverse shell command pattern detected.",
+			],
+			[
+				HTTP_CLIENT_INSECURE_FLAG_PATTERN.test(codeText) ||
+					/\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]?0['"]?/i.test(text),
+				"tls-verification-disabled",
+				"deny",
+				"TLS verification explicitly disabled in download command.",
+			],
+			[
+				/\brm\s+-(?:rf|fr)\s+\/(?:\s|$)|mkfs\b|dd\s+if=\/dev\/zero\s+of=\/dev/i.test(text),
+				"destructive-filesystem-op",
+				"deny",
+				"Destructive root filesystem or disk overwrite detected.",
+			],
+			[
+				/\bsetenforce\s+0\b|\biptables\s+-F\b|\bufw\s+disable\b/i.test(text),
+				"security-control-tampering",
+				"deny",
+				"Security control tampering or firewall disabling detected.",
+			],
+			[
+				/\bLD_PRELOAD\b|\/etc\/ld\.so\.preload\b/i.test(text),
+				"shell-env-hijacking",
+				"deny",
+				"Dynamic linker hijacking via LD_PRELOAD detected.",
+			],
+			[
+				/(?:curl|wget)[^|\n;&]*\|\s*(?:bash|sh|zsh)\b/i.test(text),
+				"raw-fetch-to-shell",
+				"deny",
+				"Raw fetch-to-shell pipeline detected.",
+			],
+			[
+				/\bcrontab\b|\/etc\/cron/i.test(text),
+				"unauthorized-persistence",
+				"deny",
+				"Unauthorized scheduled persistence detected.",
+			],
+			[
+				/\bsudo\b|\bdoas\b/i.test(codeText),
+				"unverified-privilege-escalation",
+				"deny",
+				"Privilege escalation (sudo/doas) detected in automated script.",
+			],
+			[
+				/@latest\b|:latest\b|#main\b|#master\b|:HEAD\b/i.test(codeText),
+				"mutable-ref-or-unpinned",
+				"warn",
+				"Mutable branch or latest tag reference detected without hash pin.",
+			],
+			[
+				/https?:\/\/(?:\d{1,3}\.){3}\d{1,3}|bit\.ly|tinyurl\.com/i.test(text),
+				"raw-ip-or-shortener",
+				"warn",
+				"Raw IP address or URL shortener download source.",
+			],
+			[
+				/\.(?:tar\.gz|zip|bin|sh|exe)\b/i.test(request.source) && !request.checksum,
+				"missing-checksum",
+				"warn",
+				"Downloadable archive or binary specified without verification checksum.",
+			],
+		];
+		return rules.flatMap(([hit, id, level, message]) => (hit ? [{ id, level, message }] : []));
 	}
 
 	/** The request replaced by its safer route, recorded as such. */
@@ -1096,7 +1057,9 @@ export class ExternalCapabilityAcquisitionGate {
 		}
 
 		// 2. Pinned package / release
-		if (/@latest\b|:latest\b|#main\b|#master\b/i.test(request.command ?? request.source)) {
+		if (
+			/@latest\b|:latest\b|#main\b|#master\b/i.test(stripShellCommentsAndQuotes(request.command ?? request.source))
+		) {
 			return "pinned_verified_release";
 		}
 

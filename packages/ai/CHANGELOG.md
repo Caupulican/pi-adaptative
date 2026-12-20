@@ -2,6 +2,7 @@
 
 ### Fixed
 
+- Recognized "quota exhausted" provider error wording alongside "quota exceeded" so rate-limit waits and failovers classify accurately.
 - Command Code requests now honor configured timeouts, recover cleanly from expired authentication including paused turns, and retry zero-output mid-stream drops without duplicating start events.
 - xAI / Grok responses align the conversation header and prompt cache key while respecting caller overrides.
 - OpenAI Codex WebSocket connections retry connection-limit closes and fall back cleanly when no output has been produced yet.

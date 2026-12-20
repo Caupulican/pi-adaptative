@@ -1030,6 +1030,11 @@ it("runs beforeContinue once and allows retry rounds after transcript mutation",
 			prepareRun: async () => {},
 			afterRun: async () => {},
 		});
+		agent.subscribe((event) => {
+			if (event.type === "message_end" && event.message.role === "assistant") {
+				foreground.observeAssistant(event.message);
+			}
+		});
 		let initialCondition = true;
 		const beforeContinue = vi.fn(() => {
 			if (!initialCondition) return false;
@@ -3473,7 +3478,7 @@ it("carries live owner-channel authorization into usage-reset wakes and skips re
 		});
 		const midLocalErr2: AssistantMessage = { ...typedColdRefusal, timestamp: 441 };
 		const midLocalErr2Id = midLocalMgr.appendMessage(midLocalErr2);
-		midLocalMgr.appendProviderRequestTerminal("req-mid-2", "interrupted");
+		midLocalMgr.appendProviderRequestTerminal("req-mid-2", "error", midLocalErr2Id);
 		midLocalMgr.appendRequestSnapshot({
 			requestId: "req-mid-3",
 			reason: "resume",

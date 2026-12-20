@@ -105,9 +105,10 @@ import type { RuntimeGenerationAdmission } from "./util/runtime-generation-admis
 import type { TimerPort } from "./util/timer-port.ts";
 import { type WaitStatusEvent, waitFor } from "./util/wait.ts";
 
-/** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
+/** The settings this module reads, passed by the composition root. */
 export interface CompactionControllerSettingsSource {
 	getRetrySettings(): { enabled: boolean; maxRetries: number; baseDelayMs: number };
+	getSystemOneFlags?(): { enableRetentionEvalV2?: boolean; enablePriorJudges?: boolean } | undefined;
 }
 
 export type { AutoCompactionReason };
@@ -227,11 +228,11 @@ export interface CompactionControllerDeps {
 	settingsManager: CompactionControllerSettingsSource;
 	getModel(): Model<Api> | undefined;
 	getAdaptedSettings(model?: Model<Api>): CompactionSettings;
-	/** The ICM projection that owns this session's provider wire (an ICM root session), undefined when none does. Under the chat, retained history can be dropped on replan. Durable compaction is scoped to the running turn's own entries. The block disables provider requests and compaction. */
+	/** The ICM projection that owns this session's wire (undefined when none does). */
 	getContinuousChatWire?(): ContinuousChatWire | undefined;
-	/** The running ICM chat turn, if one is running. Read only while {@link getContinuousChatWire} is defined. */
+	/** Running ICM chat turn; read only while {@link getContinuousChatWire} is defined. */
 	getContinuousChatTurn?(): IcmTurnHandle | undefined;
-	/** Persists the running turn's messages a host still holds back from the session (a cheap routed turn's prompt, which is otherwise committed when its first request is sent), so a compaction that request needs can read them. */
+	/** Persists pending turn messages held back before the first request is sent. */
 	commitPendingTurnMessages?(): void;
 	getCompactionModelSetting(): string;
 	resolveModelAndAuth: CompactionSupport["resolveModelAndAuth"];
@@ -280,7 +281,7 @@ export interface CompactionControllerDeps {
 		savingUsd?: number;
 		detail?: Readonly<Record<string, number | string>>;
 	}): void;
-	/** Current prefix epoch for binding idle preparations; defaults to lane + compaction counter. */
+	/** Current prefix epoch for binding idle preparations. */
 	getPrefixEpoch?(model: Model<Api>): PrefixEpoch;
 	/** Records an applied compaction's measured effect on the session model's lane. */
 	recordCompactionOutcome?(outcome: {
@@ -391,15 +392,11 @@ export class CompactionController {
 	);
 	constructor(deps: CompactionControllerDeps = {} as CompactionControllerDeps) {
 		this.deps = deps;
-		if (deps?.retentionPlanner) {
-			this.retentionPlanner = deps.retentionPlanner;
-		}
+		if (deps?.retentionPlanner) this.retentionPlanner = deps.retentionPlanner;
 	}
 
 	getRetentionPlanner(): EvidenceRetentionPlanner {
-		if (!this.retentionPlanner) {
-			this.retentionPlanner = this.deps?.retentionPlanner ?? new EvidenceRetentionPlanner();
-		}
+		this.retentionPlanner ??= this.deps?.retentionPlanner ?? new EvidenceRetentionPlanner();
 		return this.retentionPlanner;
 	}
 
@@ -424,9 +421,11 @@ export class CompactionController {
 		if (toolPairs.length === 0) return;
 
 		try {
+			const enableRetentionEvalV2 = this.deps.settingsManager?.getSystemOneFlags?.()?.enableRetentionEvalV2;
 			const plan = await this.getRetentionPlanner().plan({
 				toolPairs,
 				decisionEngine,
+				...(enableRetentionEvalV2 !== undefined ? { enableRetentionEvalV2 } : {}),
 				unresolvedProofObligations: pins.unresolvedProofObligations,
 				preserveRecentCount: resolvePreserveRecentPairs(pins),
 				artifactStore: this.deps.getRetentionArtifactStore?.(),

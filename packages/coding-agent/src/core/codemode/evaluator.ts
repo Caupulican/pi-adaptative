@@ -80,6 +80,7 @@ export interface ConfinedExecutionOptions {
 	readonly globals?: Record<string, unknown>;
 	readonly signal?: AbortSignal;
 	readonly timeoutMs?: number;
+	readonly hardTimeoutMs?: number;
 	readonly maxSteps?: number;
 	readonly maxAllocations?: number;
 	readonly maxStringBytes?: number;
@@ -716,7 +717,11 @@ export async function runConfinedScript(
 	if (options?.signal?.aborted) throw new CodeModeLimitError("Script execution aborted");
 
 	const rawTimeoutMs = options?.timeoutMs ?? DEFAULT_CODEMODE_TIMEOUT_SECONDS * 1000;
-	const timeoutMs = Math.max(1, Math.min(rawTimeoutMs, MAX_CODEMODE_TIMEOUT_SECONDS * 1000));
+	const baseTimeoutMs = Math.max(1, Math.min(rawTimeoutMs, MAX_CODEMODE_TIMEOUT_SECONDS * 1000));
+	const timeoutMs = Math.max(
+		baseTimeoutMs,
+		Math.min(options?.hardTimeoutMs ?? baseTimeoutMs, MAX_CODEMODE_TIMEOUT_SECONDS * 2 * 1000),
+	);
 	const program: Program = parseScript(code);
 	const statements = program.body.filter((statement) => statement.type !== "EmptyStatement");
 	const expression =

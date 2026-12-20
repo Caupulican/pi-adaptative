@@ -1124,7 +1124,7 @@ export interface RegisteredCommand {
 	name: string;
 	sourceInfo: SourceInfo;
 	description?: string;
-	concurrency?: "always" | "idle_only";
+	concurrency?: "always" | "idle_only" | ((args: string) => "always" | "idle_only");
 	getArgumentCompletions?: (argumentPrefix: string) => AutocompleteItem[] | null | Promise<AutocompleteItem[] | null>;
 	handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 }

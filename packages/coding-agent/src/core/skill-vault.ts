@@ -562,6 +562,12 @@ export class SkillVaultController {
 		return this.discovery.previewSkillHeaders();
 	}
 
+	/** Restores previously discovered skill headers from transcript history so resumed turns keep order and identity. */
+	restoreSkillHeaders(readRecord: Parameters<SkillDiscovery["restoreSkillHeaders"]>[0]): void {
+		this.syncExclusions();
+		this.discovery.restoreSkillHeaders(readRecord);
+	}
+
 	createWorkerDiscovery(): SkillDiscovery {
 		this.syncExclusions();
 		return this.createDiscovery(true);

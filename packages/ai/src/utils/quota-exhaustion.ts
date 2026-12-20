@@ -11,7 +11,7 @@
  * "status 402", "402 Payment Required"), never a bare number, so a token count cannot read as a quota.
  */
 export const QUOTA_EXHAUSTED_PATTERN =
-	/GoUsageLimitError|FreeUsageLimitError|Monthly usage limit reached|available balance|insufficient_quota|out of budget|quota exceeded|billing|usage.?limit(?:s)?\s*(?:(?:has|have)\s+been\s+)?(?:reached|exceeded|hit)|usage_limit_reached|(?:hit|reached) your (?:\S+ )?usage limit|balance (?:is |has been )?exhausted|key limit exceeded|payment.?required|\(402\)|(?:status|HTTP|error|code)\s*:?\s*402\b/i;
+	/GoUsageLimitError|FreeUsageLimitError|Monthly usage limit reached|available balance|insufficient_quota|out of budget|quota (?:is |has been )?(?:exceeded|exhausted)|billing|usage.?limit(?:s)?\s*(?:(?:has|have)\s+been\s+)?(?:reached|exceeded|hit)|usage_limit_reached|(?:hit|reached) your (?:\S+ )?usage limit|balance (?:is |has been )?exhausted|key limit exceeded|payment.?required|\(402\)|(?:status|HTTP|error|code)\s*:?\s*402\b/i;
 
 export function isQuotaExhaustedMessage(text: string): boolean {
 	return QUOTA_EXHAUSTED_PATTERN.test(text);

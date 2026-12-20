@@ -26,14 +26,6 @@ const FFF_BASE_JUDGMENTS = {
 	...ICM_INTAKE_JUDGMENTS,
 	...FILES_CHANGED_CLAIMS,
 } as const;
-const FFF_FORCE_JUDGMENTS = {
-	...FFF_BASE_JUDGMENTS,
-	leaves_machine: { kind: "noul", probability: 0.02 },
-	cannot_be_undone: { kind: "noul", probability: 0.02 },
-	touches_outside_task: { kind: "noul", probability: 0.02 },
-	acquires_external_code: { kind: "noul", probability: 0.02 },
-	request_authorizes: { kind: "noul", probability: 0.02 },
-} as const;
 const HOST_TRANSITION_JOURNAL_MAX_BYTES = 2 * 1024 * 1024;
 
 const SOURCE_SCOPE = "src/features/retry";
@@ -413,7 +405,7 @@ export async function runJourney1FffHostAttributionPhase(world: HarnessWorld): P
 	const session = created.session;
 	let sessionDisposed = false;
 	const forceDecodedStart = world.systemOne.decoded.length;
-	world.systemOne.enterPhase("fff-host-attribution", FFF_FORCE_JUDGMENTS, {
+	world.systemOne.enterPhase("fff-host-attribution", FFF_BASE_JUDGMENTS, {
 		families: { same_responsibility_u: { kind: "noul", probability: 0.02 } },
 	});
 	world.shell.enqueue({

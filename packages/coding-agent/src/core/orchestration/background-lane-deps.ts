@@ -68,6 +68,9 @@ export interface BackgroundLaneControllerDeps
 	 */
 	readonly subscriptionAllowance: SubscriptionAllowancePort;
 	readonly getWarmSpecialistLimit?: () => number | undefined;
+	readonly getCompiledOrchestratorProfile?: () =>
+		| import("../execution/swarm/orchestrator-profile-compiler.ts").CompiledOrchestratorProfile
+		| undefined;
 	/** The session's transcript writer; worker execution receives only its reader and the transcript writes derived here. */
 	getSessionManager(): SessionManager;
 	/** The full settings manager: this coordinator hands it to every lane, each of which reads only its own port. */

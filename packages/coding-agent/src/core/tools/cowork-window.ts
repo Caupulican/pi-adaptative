@@ -62,9 +62,9 @@ export function createCoworkWindowToolDefinition(port: CoworkWindowToolPort): To
 	return {
 		name: COWORK_WINDOW_TOOL_NAME,
 		label: "Cowork Window",
-		description:
-			"Manage the owner's live cowork review window (lazygit diff pane or token-gated HTML preview bar). Actions: open_diff, open_preview, focus, status, request_review, close.",
+		description: "Manage the live cowork review window (lazygit diff pane or HTML preview bar).",
 		promptSnippet: "Open, focus, inspect, or close the live cowork review window",
+		neverDefer: true,
 		parameters: coworkWindowSchema,
 		async execute(_toolCallId, input: CoworkWindowInput, signal) {
 			if (signal?.aborted) throw signal.reason;

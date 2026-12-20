@@ -151,7 +151,7 @@ export function pruneDecisionLedger(
 						: free > pages * 0.25 && pages >= MIN_VACUUM_PAGES;
 				if (shouldVacuum) {
 					database.exec("VACUUM");
-					database.exec("PRAGMA wal_checkpoint(PASSIVE)");
+					database.exec("PRAGMA wal_checkpoint(TRUNCATE)");
 				} else if (reclaim === "threshold-vacuum") {
 					database.exec("PRAGMA wal_checkpoint(PASSIVE)");
 				}

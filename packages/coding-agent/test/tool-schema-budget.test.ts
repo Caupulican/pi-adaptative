@@ -51,8 +51,10 @@ const laterTools = {
 	watch: 1510,
 	knowledge: 720,
 	plan: 510,
+	visualize: 420,
 	lookup: 390,
 	bot: 340,
+	cowork_window: 210,
 	assign: 170,
 	proactivity: 170,
 	tool_search: 65,
@@ -168,8 +170,8 @@ function checkCatalog(tools: Tool[], source: Tool, eager: number, deferred: numb
 		check(name, characters(byName.get(name)!), limit);
 	const total = tools.reduce((sum, tool) => sum + characters(tool), 0);
 	expect(eager + deferred).toBe(total);
-	check("full root including deferred schemas", total, 15_900);
-	check("resident schemas including tool_search", eager, 8_650);
+	check("full root including deferred schemas", total, 16_550);
+	check("resident schemas including tool_search", eager, 9_300);
 
 	const costs = new Map(included.map((name) => [name, characters(byName.get(name)!)]));
 	const delegate = delegateBudget(get("delegate"), source);
@@ -297,7 +299,7 @@ it("keeps the projected root schema within the delegate, base and aggregate doct
 			} = discloseToolSchemas(model, { tools, messages: [] }, { appendActivated: true });
 			expect(plan.mode).toBe("harness");
 			const disclosed = context.tools!.reduce((sum, tool) => sum + characters(tool), 0);
-			check("first request including the deferred catalog", disclosed, 9000);
+			check("first request including the deferred catalog", disclosed, 9650);
 			for (const tool of tools) if (tool.neverDefer) expect(plan.eagerToolNames.has(tool.name)).toBe(true);
 			const { eagerSchemaCharacters, deferredSchemaCharacters } = plan.metrics;
 			checkCatalog(

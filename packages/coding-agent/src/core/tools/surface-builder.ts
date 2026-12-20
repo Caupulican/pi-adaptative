@@ -31,6 +31,7 @@ import { createArtifactRetrieveTool } from "./artifact-retrieve.ts";
 import { type BashToolOptions, createBashTool } from "./bash.ts";
 import { createBotMessageToolDefinition } from "./bot-message.ts";
 import { type CodeModeExecuteToolOptions, createCodeModeExecuteTool, createCodeModeSearchTool } from "./codemode.ts";
+import { type CoworkWindowToolPort, createCoworkWindowToolDefinition } from "./cowork-window.ts";
 import { createEditTool, type EditToolOptions } from "./edit.ts";
 import { FileMutationIntentController } from "./file-mutation-intent.ts";
 import { createFindTool, type FindToolOptions } from "./find.ts";
@@ -55,6 +56,7 @@ import {
 import { createSystemOneToolDefinition } from "./systemone.ts";
 import { createToolSchemaSearchDefinition } from "./tool_search.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
+import { createVisualizeToolDefinition, type VisualizeToolOptions } from "./visualize.ts";
 import { createWebSearchTool } from "./web-search.ts";
 import { createWebFetchTool } from "./webfetch.ts";
 import { createWriteTool } from "./write.ts";
@@ -164,6 +166,24 @@ function createBuiltInToolFactories(spec: ToolSurfaceSpec): ReadonlyMap<string, 
 				})()
 			: []),
 		[TOOL_SCHEMA_SEARCH_NAME, () => wrapToolDefinition(createToolSchemaSearchDefinition())],
+		[
+			"visualize",
+			() =>
+				wrapToolDefinition(
+					createVisualizeToolDefinition(spec.sharedOptions.visualize as VisualizeToolOptions | undefined),
+				),
+		],
+		...(spec.sharedOptions.coworkWindow
+			? ([
+					[
+						"cowork_window",
+						() =>
+							wrapToolDefinition(
+								createCoworkWindowToolDefinition(spec.sharedOptions.coworkWindow as CoworkWindowToolPort),
+							),
+					],
+				] as const)
+			: []),
 		[
 			PYTHON_LANE_TOOL_NAME,
 			() =>

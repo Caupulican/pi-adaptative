@@ -148,7 +148,7 @@ export async function verifyCancelledWorkerCleanReopen(world: HarnessWorld): Pro
 					expect(request.state).toMatchObject({ instructions, objective: "Inspect the first limits boundary." });
 					return;
 				}
-				if (!isPlainRecord(request.state) || request.state.user_request !== "Hello.")
+				if (!isPlainRecord(request.state) || request.state.user_request !== "Check the limits boundary.")
 					throw new Error(`${label}: classification did not observe the actual warm owner words`);
 			},
 			onAdmit: () => {
@@ -181,7 +181,11 @@ export async function verifyCancelledWorkerCleanReopen(world: HarnessWorld): Pro
 		const warmReply = "The limits boundary remains under inspection.";
 		const warmRequestsBefore = world.provider.requests.length;
 		world.provider.enqueue("root", text(`${label}-persist-parent`, warmReply));
-		await withDeadline(world.trace, `${label}: real parent reply`, owner.session.prompt("Hello."));
+		await withDeadline(
+			world.trace,
+			`${label}: real parent reply`,
+			owner.session.prompt("Check the limits boundary."),
+		);
 		await withDeadline(world.trace, `${label}: parent reply settles`, owner.session.waitForForegroundIdle());
 		const persistedFile = owner.sessionManager.getSessionFile();
 		if (!persistedFile) throw new Error(`${label}: parent reply has no canonical file`);

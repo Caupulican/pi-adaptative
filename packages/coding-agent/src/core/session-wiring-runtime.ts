@@ -88,6 +88,9 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 	private _orchestratorProfileInitialized = false;
 	private _lastOrchestratorProfileId: string | undefined;
 	protected _cachedWarmSpecialistLimit: number | undefined;
+	protected _cachedCompiledOrchestratorProfile:
+		| import("./execution/swarm/orchestrator-profile-compiler.ts").CompiledOrchestratorProfile
+		| undefined;
 
 	constructor(config: AgentSessionConfig) {
 		super(config);
@@ -142,8 +145,8 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 					ports,
 				}),
 		};
-		const claimCorrection: SessionWiringCore["_unsettledLadder"]["claimCorrection"] = (opening) =>
-			this._unsettledLadder.claimCorrection(opening);
+		const claimCorrection: SessionWiringCore["_unsettledLadder"]["claimCorrection"] = (opening, signal) =>
+			this._unsettledLadder.claimCorrection(opening, signal);
 		const flushOwnerItems: SessionWiringCore["_unsettledLadder"]["flushOwnerItems"] = (lease) =>
 			this._unsettledLadder.flushOwnerItems(lease);
 		this._backgroundLanes = new BackgroundLaneController({
@@ -158,6 +161,7 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			readMachine: config.machineFacts,
 			getActiveOrchestrationProfile: () => config.orchestrationProfile,
 			getWarmSpecialistLimit: () => this._cachedWarmSpecialistLimit,
+			getCompiledOrchestratorProfile: () => this._cachedCompiledOrchestratorProfile,
 			subscriptionAllowance: this._subscriptionAllowance,
 			getCredentialExposureBoundary: () => this._runtimeBuilder.credentialExposureBoundary,
 			getSessionConfinement: () => this._runtimeBuilder.sessionConfinement,
@@ -654,7 +658,7 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 					action: "completion",
 					subject: this.sessionManager.getSessionId(),
 					cwd: this._cwd,
-					repoRoot: this._cwd,
+					repoRoot: "",
 				});
 				return decision.allowed
 					? { allowed: true }
@@ -1096,6 +1100,7 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 		this._lastOrchestratorProfileId = profileId;
 		if (!profileId) {
 			this._cachedWarmSpecialistLimit = undefined;
+			this._cachedCompiledOrchestratorProfile = undefined;
 			return;
 		}
 		try {
@@ -1104,12 +1109,17 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 				cwd: this._cwd,
 				projectTrusted: this.settingsManager.isProjectTrusted(),
 			}).byId.get(profileId);
-			this._cachedWarmSpecialistLimit = profile
-				? compileOrchestratorProfile(profile).warmSpecialistLimit
-				: undefined;
+			const compiled = profile ? compileOrchestratorProfile(profile) : undefined;
+			this._cachedCompiledOrchestratorProfile = compiled;
+			this._cachedWarmSpecialistLimit = compiled?.warmSpecialistLimit;
 		} catch {
+			this._cachedCompiledOrchestratorProfile = undefined;
 			this._cachedWarmSpecialistLimit = undefined;
 		}
+	}
+
+	protected override _getCompiledOrchestratorProfile() {
+		return this._cachedCompiledOrchestratorProfile;
 	}
 
 	protected _continuousChatPrefixHead(): ReturnType<typeof continuousChatPrefixOf> {

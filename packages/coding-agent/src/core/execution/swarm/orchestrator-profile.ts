@@ -18,6 +18,7 @@ import {
 } from "../../../kernel/swarm-contracts.ts";
 import { HMOE_INDEPENDENCE_LEVELS, HMOE_PRESETS, HMOE_TEAM_STRATEGIES } from "../../expert-routing/vocabulary.ts";
 import { HARNESS_CAPABILITIES, ORCHESTRATION_THINKING_LEVELS, WORKER_ROLES } from "../../orchestration/contracts.ts";
+import { getBundledResourcesDir } from "../../storage/runtime-config.ts";
 import { readBoundedDirectoryNamesSync, readBoundedTextFileSync } from "../../util/bounded-file.ts";
 import { isPlainRecord } from "../../util/value-guards.ts";
 
@@ -251,8 +252,10 @@ export function parseOrchestratorProfileV2(
 	};
 }
 
-/** Resolve the bundled orchestrator presets directory relative to this module (works in `src/` and `dist/`). */
+/** Resolve the bundled orchestrator presets directory (standalone binary, `src/`, or `dist/`). */
 export function getBundledOrchestratorProfilesDir(): string {
+	const resourceDir = join(getBundledResourcesDir(), "profiles", "orchestrators");
+	if (existsSync(resourceDir)) return resourceDir;
 	return resolve(dirname(fileURLToPath(import.meta.url)), "../../../bundled-resources/profiles/orchestrators");
 }
 

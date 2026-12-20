@@ -8,7 +8,7 @@
  *
  * usage: node --conditions=pi-source scripts/system-one-ladder-probe.mjs
  */
-import { isDecisivelyFalse } from "../packages/coding-agent/src/core/decision/noul.ts";
+import { isDecisivelyFalse } from "../packages/coding-agent/src/kernel/decision/noul.ts";
 import { groundConsultAnswer } from "../packages/coding-agent/src/core/system-one/owner-question-routing.ts";
 import { RESERVED_DECISION_KINDS, verdictAt } from "../packages/coding-agent/src/core/system-one/unsettled-ladder.ts";
 import { liveSystemOneController } from "./system-one-live.mjs";

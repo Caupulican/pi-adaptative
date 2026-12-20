@@ -14,6 +14,12 @@
  * dependent. The newest message is always classified in full: it is the one the work serves.
  */
 
+import { isGreetingText } from "../../kernel/turn-origin.ts";
+
+function isTrivialPolicyMessage(request: string): boolean {
+	return isGreetingText(request.trim());
+}
+
 /**
  * One delivered owner message waiting for its owner policy. `request` is the owner's words as the judgment reads them
  * (`ownerRequestForJudge`: pasted spans inside the untrusted boundary), never the ledger's `OwnerWords` with its ranges:
@@ -122,8 +128,12 @@ export class OwnerPolicyQueue<Judgment = never> {
 		if (batch.length === 0) return;
 		const latest = mode === "latest" ? batch.pop() : undefined;
 		const order = latest ? [...batch, latest] : batch;
+		// Deterministically set aside greetings and bare acknowledgments without screening or classifying them.
+		const trivial = new Set(
+			order.filter((words) => words.judgment === undefined && isTrivialPolicyMessage(words.request)),
+		);
 		// Words judged at submission are applied as judged: screening them would judge them a second time.
-		const screened = batch.filter((words) => words.judgment === undefined);
+		const screened = batch.filter((words) => words.judgment === undefined && !trivial.has(words));
 		let done = 0;
 		let activeSignal = signal;
 		try {
@@ -137,6 +147,11 @@ export class OwnerPolicyQueue<Judgment = never> {
 			signal?.throwIfAborted();
 			for (const [index, words] of order.entries()) {
 				signal?.throwIfAborted();
+				if (trivial.has(words)) {
+					this.deps.setAside(words);
+					done = index + 1;
+					continue;
+				}
 				// An unavailable screen, or one that is not sure, classifies the message in full.
 				if (words !== latest && words.judgment === undefined && !(carries?.[screened.indexOf(words)] ?? true)) {
 					this.deps.setAside(words);

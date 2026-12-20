@@ -9,9 +9,11 @@ import type { AgentSession } from "../../core/agent-session.ts";
 import type { DelegationRecord } from "../../core/delegation/leader-delegation-ledger.ts";
 import { currentDelegationFor, leaderRow, leaderRows } from "../../core/delegation/leader-view.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
+import { type InspectionOverlayUi, presentInspectionReport } from "./components/inspection-overlay.ts";
 
 export interface LeaderCommandsHost {
 	readonly session: Pick<AgentSession, "backgroundLanes">;
+	readonly ui?: InspectionOverlayUi;
 	showStatus(message: string): void;
 	showError(message: string): void;
 }
@@ -72,10 +74,14 @@ export async function handleLeadCommand(host: LeaderCommandsHost, text: string):
 	try {
 		const name = (alias: string) => displayName(host, alias);
 		const backgroundLanes = host.session.backgroundLanes;
-		if (action === "list" && target === undefined) {
-			host.showStatus(formatLeaderList(backgroundLanes.leaderDelegations(), name));
-			return;
-		}
+		if (action === "list" && target === undefined)
+			return presentInspectionReport(
+				host.session,
+				host.ui,
+				"/lead",
+				formatLeaderList(backgroundLanes.leaderDelegations(), name),
+				(body) => host.showStatus(body),
+			);
 		if (target === undefined || extra.length > 0 || !(ACTIONS as readonly string[]).includes(action)) {
 			host.showError(words.usage);
 			return;
@@ -85,10 +91,10 @@ export async function handleLeadCommand(host: LeaderCommandsHost, text: string):
 			const record =
 				currentDelegationFor(records, target) ??
 				records.filter((candidate) => candidate.charter.leader === target).at(-1);
-			if (record) {
-				host.showStatus(formatLeaderGoal(record, name));
-				return;
-			}
+			if (record)
+				return presentInspectionReport(host.session, host.ui, "/lead", formatLeaderGoal(record, name), (body) =>
+					host.showStatus(body),
+				);
 			const notLeader = notALeaderText(host, target);
 			host.showStatus(notLeader ?? words.ledNothing(name(target)));
 			return;

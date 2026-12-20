@@ -21,7 +21,7 @@ import { keyText } from "../../presentation/keybinding-hints.ts";
 import type { AuthDialogsController } from "./auth-dialogs-controller.ts";
 import type { BotTeamChatController, ChatEditorDraft } from "./bot-team-chat-controller.ts";
 import { expandedEditorText } from "./components/custom-editor.ts";
-import { showInspectionOverlay } from "./components/inspection-overlay.ts";
+import { canShowLiveInspectionOverlay, showInspectionOverlay } from "./components/inspection-overlay.ts";
 import { handleEdgeCommand } from "./edge-commands.ts";
 import { handleFastModeCommand } from "./fast-mode-command.ts";
 import { handleKnowledgeCommand } from "./knowledge-commands.ts";
@@ -65,6 +65,14 @@ export interface EditorSubmitHost extends SlashCommandHost, QueuedMessageHost {
 	deliverUserInput(submission: UserInputSubmission): void;
 }
 
+function isExtensionCommandAlways(
+	cmd: { concurrency?: "always" | "idle_only" | ((args: string) => "always" | "idle_only") } | undefined,
+	args: string,
+): boolean {
+	if (!cmd?.concurrency) return false;
+	return (typeof cmd.concurrency === "function" ? cmd.concurrency(args) : cmd.concurrency) === "always";
+}
+
 export class EditorSubmitRouter {
 	private readonly commands: ReadonlyMap<string, EditorAction>;
 	private readonly host: EditorSubmitHost;
@@ -85,9 +93,9 @@ export class EditorSubmitRouter {
 		const candidate = BUILTIN_SLASH_COMMANDS_BY_NAME.get(slash.name);
 		const extensionCmd = this.host.extensionRunner?.getCommand(slash.name);
 		const hasArgs = slash.args.trim().length > 0;
-		if (candidate?.exact && hasArgs) return extensionCmd?.concurrency === "always";
+		if (candidate?.exact && hasArgs) return isExtensionCommandAlways(extensionCmd, slash.args);
 		if (candidate) return resolveSlashCommandConcurrency(candidate, slash.args) === "always";
-		return extensionCmd?.concurrency === "always";
+		return isExtensionCommandAlways(extensionCmd, slash.args);
 	}
 
 	/** Routes one submitted editor text; the first matching branch below decides. */
@@ -115,6 +123,11 @@ export class EditorSubmitRouter {
 		const builtinConcurrency = builtin && slash ? resolveSlashCommandConcurrency(builtin, slash.args) : undefined;
 		const action = slash && (!hasArgs || builtin) ? this.commands.get(slash.name) : undefined;
 		if (slash && action && builtinConcurrency === "always") return action(text, slash.args, pasted);
+		if (slash?.name === "goal" && builtinConcurrency === "idle_only" && isForegroundTurnLive(this.host.session)) {
+			this.host.editor.setText(text, pasted);
+			this.host.showWarning(interfaceText().interactive.foregroundBusy("goal", keyText("app.interrupt")));
+			return;
+		}
 		if (
 			slash?.name === "goal" &&
 			(await sessionFlows.tryHandleGoalEditorSubmit(text, {
@@ -209,7 +222,7 @@ export class EditorSubmitRouter {
 			return;
 		}
 		if (!builtin && slash && extensionCmd) {
-			if (extensionCmd.concurrency === "always") {
+			if (isExtensionCommandAlways(extensionCmd, slash.args)) {
 				this.host.editor.addToHistory?.(original.text, original.pasted);
 				this.host.editor.setText("");
 				try {
@@ -359,7 +372,7 @@ function editorCommands(host: EditorSubmitHost, commands: SlashCommandController
 		autonomy: after((text) => host.handleAutonomyCommand(text)),
 		status: before(async () => {
 			const report = formatSessionAutonomyStatus(await host.session.autonomyStatus());
-			if (isForegroundTurnLive(host.session)) showInspectionOverlay(host.ui, "/status", report);
+			if (canShowLiveInspectionOverlay(host.session, host.ui)) showInspectionOverlay(host.ui, "/status", report);
 			else showStatus(report);
 		}),
 		plan: before((text) => {
@@ -368,7 +381,7 @@ function editorCommands(host: EditorSubmitHost, commands: SlashCommandController
 				{
 					listPlans: () => namedPlanViews(ledger, host.runtimeHost.services.agentDir),
 					getGoalStateSnapshot: () => host.session.getGoalStateSnapshot(),
-					...commands.operatorCommandOutput(),
+					...commands.operatorCommandOutput("/plan"),
 				},
 				text,
 			);
@@ -380,7 +393,7 @@ function editorCommands(host: EditorSubmitHost, commands: SlashCommandController
 					...(host.hasHumanAudience
 						? { askQuestions: (request) => host.extensionUiHost.createExtensionUIContext().askQuestions(request) }
 						: {}),
-					...commands.operatorCommandOutput(),
+					...commands.operatorCommandOutput("/quiz"),
 				},
 				text,
 			),
@@ -390,6 +403,7 @@ function editorCommands(host: EditorSubmitHost, commands: SlashCommandController
 				{
 					session: host.session,
 					settingsManager: host.settingsManager,
+					ui: host.ui,
 					showStatus,
 				},
 				text,
@@ -398,14 +412,14 @@ function editorCommands(host: EditorSubmitHost, commands: SlashCommandController
 		verify: before((text) => handleVerifyCommand(commands.verifyHost(), text)),
 		memory: before((text) => handleMemoryCommand(commands.memoryCommandHost(), text)),
 		knowledge: before((text) =>
-			handleKnowledgeCommand({ session: host.session, ...commands.operatorCommandOutput() }, text),
+			handleKnowledgeCommand({ session: host.session, ...commands.operatorCommandOutput("/knowledge") }, text),
 		),
 		taste: before((text) =>
 			handleTasteCommand(
 				{
 					session: host.session,
 					cwd: host.sessionManager.getCwd(),
-					...commands.operatorCommandOutput(),
+					...commands.operatorCommandOutput("/taste"),
 				},
 				text,
 			),
@@ -420,7 +434,7 @@ function editorCommands(host: EditorSubmitHost, commands: SlashCommandController
 		}),
 		context: after(() => {
 			const report = host.session.formatContextCompositionDashboard();
-			if (isForegroundTurnLive(host.session)) showInspectionOverlay(host.ui, "/context", report);
+			if (canShowLiveInspectionOverlay(host.session, host.ui)) showInspectionOverlay(host.ui, "/context", report);
 			else showStatus(report);
 		}),
 		sysprompt: before((text) => commands.handleSystemPromptCommand(text)),
@@ -468,7 +482,7 @@ function editorCommands(host: EditorSubmitHost, commands: SlashCommandController
 		teams: team,
 		lead: before((text) =>
 			handleLeadCommand(
-				{ session: host.session, showStatus, showError: (message) => host.showError(message) },
+				{ session: host.session, ui: host.ui, showStatus, showError: (message) => host.showError(message) },
 				text,
 			),
 		),

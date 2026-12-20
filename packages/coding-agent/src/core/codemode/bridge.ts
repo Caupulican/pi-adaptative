@@ -54,6 +54,7 @@ export interface CodeModeBridgeOptions {
 	readonly cwd?: string;
 	readonly signal?: AbortSignal;
 	readonly allowSelfCompactionHandoff?: boolean;
+	readonly onActivity?: () => void;
 	readonly onProgress?: (snapshot: () => CodeModeReport) => void;
 }
 
@@ -278,6 +279,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 			callTimer.unref?.();
 			callTimers.add(callTimer);
 			const callSignal = AbortSignal.any([runSignal, callTimeout.signal]);
+			options.onActivity?.();
 			const id = `${options.parentToolCallId}#${n}`;
 			const policy = classifyCallPolicy(toolName, initialTool, rawRecord);
 			const executionSignal =

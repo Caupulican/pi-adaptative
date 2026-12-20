@@ -10,11 +10,13 @@ import { interfaceText } from "../../core/language/interface-text.ts";
 import { getAgentDir, getShareViewerUrl } from "../../core/storage/runtime-config.ts";
 import { isSavedProactiveDecline } from "../../kernel/message-phase.ts";
 import type { SessionManager } from "../../kernel/node.ts";
+import type { ForegroundTurnSessionLike } from "../../kernel/slash-commands.ts";
 import { theme } from "../../presentation/theme-model.ts";
-import { spawnProcess, spawnProcessSync, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
+import { spawnProcess, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
 import { copyToClipboard } from "../../utils/clipboard.ts";
 import { acquireWorkRun } from "../../utils/work-directory.ts";
 import { BorderedLoader } from "./components/bordered-loader.ts";
+import { canShowLiveInspectionOverlay } from "./components/inspection-overlay.ts";
 import type { EditorOverlayHost } from "./editor-overlay-host.ts";
 import type { ExtensionUiHost } from "./extension-ui-host.ts";
 import { appendReport, type ReportRenderHost } from "./report-commands.ts";
@@ -36,7 +38,7 @@ export interface ImportCommandHost extends SessionReplacementHost {
 export interface ShareCommandHost {
 	showError(message: string): void;
 	showStatus(message: string): void;
-	readonly session: Pick<AgentSession, "exportToHtml">;
+	readonly session: Pick<AgentSession, "exportToHtml"> & Partial<ForegroundTurnSessionLike>;
 	readonly ui: TUI;
 	readonly overlayHost: EditorOverlayHost;
 	readonly editor: EditorComponent;
@@ -62,46 +64,25 @@ export interface NameCommandHost extends ReportRenderHost {
 }
 
 function getPathCommandArgument(text: string, command: PathCommand): string | undefined {
-	if (text === command) {
-		return undefined;
+	if (!text.startsWith(`${command} `)) return undefined;
+	const args = text.slice(command.length + 1).trimStart();
+	if (!args) return undefined;
+	if (args[0] === '"' || args[0] === "'") {
+		const end = args.indexOf(args[0], 1);
+		return end < 0 ? undefined : args.slice(1, end);
 	}
-	if (!text.startsWith(`${command} `)) {
-		return undefined;
-	}
-
-	const argsString = text.slice(command.length + 1).trimStart();
-	if (!argsString) {
-		return undefined;
-	}
-
-	const firstChar = argsString[0];
-	if (firstChar === '"' || firstChar === "'") {
-		const closingQuoteIndex = argsString.indexOf(firstChar, 1);
-		if (closingQuoteIndex < 0) {
-			return undefined;
-		}
-		return argsString.slice(1, closingQuoteIndex);
-	}
-
-	const firstWhitespaceIndex = argsString.search(/\s/);
-	if (firstWhitespaceIndex < 0) {
-		return argsString;
-	}
-	return argsString.slice(0, firstWhitespaceIndex);
+	const space = args.search(/\s/);
+	return space < 0 ? args : args.slice(0, space);
 }
 
 export async function handleExportCommand(host: ExportCommandHost, text: string): Promise<void> {
 	const words = interfaceText().sessions.io;
 	const outputPath = getPathCommandArgument(text, "/export");
-
 	try {
-		if (outputPath?.endsWith(".jsonl")) {
-			const filePath = host.session.exportToJsonl(outputPath);
-			host.showStatus(words.exported(filePath));
-		} else {
-			const filePath = await host.session.exportToHtml(outputPath);
-			host.showStatus(words.exported(filePath));
-		}
+		const filePath = outputPath?.endsWith(".jsonl")
+			? host.session.exportToJsonl(outputPath)
+			: await host.session.exportToHtml(outputPath);
+		host.showStatus(words.exported(filePath));
 	} catch (error: unknown) {
 		host.showError(words.exportFailed(error instanceof Error ? error.message : words.unknownError));
 	}
@@ -110,20 +91,9 @@ export async function handleExportCommand(host: ExportCommandHost, text: string)
 export async function handleImportCommand(host: ImportCommandHost, text: string): Promise<void> {
 	const words = interfaceText().sessions.io;
 	const inputPath = getPathCommandArgument(text, "/import");
-	if (!inputPath) {
-		host.showError(words.importUsage);
-		return;
-	}
-
-	const confirmed = await host.extensionUiHost.showExtensionConfirm(
-		words.importTitle,
-		words.importQuestion(inputPath),
-	);
-	if (!confirmed) {
-		host.showStatus(words.importCancelled);
-		return;
-	}
-
+	if (!inputPath) return host.showError(words.importUsage);
+	if (!(await host.extensionUiHost.showExtensionConfirm(words.importTitle, words.importQuestion(inputPath))))
+		return host.showStatus(words.importCancelled);
 	await replaceSession(host, {
 		replace: async (cwd) => {
 			try {
@@ -149,18 +119,29 @@ const MAX_GIST_COMMAND_OUTPUT = 16 * 1024;
 
 export async function handleShareCommand(host: ShareCommandHost): Promise<void> {
 	const words = interfaceText().sessions.io;
-	const authResult = spawnProcessSync("gh", ["auth", "status"], {
-		encoding: "utf8",
-		maxBuffer: 1024 * 1024,
-		timeout: GH_AUTH_TIMEOUT_MS,
+	let authError: Error | undefined;
+	const authChild = spawnProcess("gh", ["auth", "status"], {
+		detached: process.platform !== "win32",
+		stdio: ["ignore", "ignore", "ignore"],
 		windowsHide: true,
 	});
-	if (authResult.error) {
-		const code = (authResult.error as NodeJS.ErrnoException).code;
-		host.showError(code === "ENOENT" ? words.ghMissing : words.ghAuthCheckFailed(authResult.error.message));
+	authChild.on("error", (error) => {
+		authError = error;
+	});
+	const authTerminal = await waitForChildProcessWithTermination(authChild, {
+		timeoutMs: GH_AUTH_TIMEOUT_MS,
+		killGraceMs: GIST_KILL_GRACE_MS,
+	});
+	if (authError) {
+		const code = (authError as NodeJS.ErrnoException).code;
+		host.showError(code === "ENOENT" ? words.ghMissing : words.ghAuthCheckFailed(authError.message));
 		return;
 	}
-	if (authResult.status !== 0) {
+	if (authTerminal.reason === "timeout") {
+		host.showError(words.ghAuthCheckFailed("timed out"));
+		return;
+	}
+	if (authTerminal.code !== 0) {
 		host.showError(words.ghNotLoggedIn);
 		return;
 	}
@@ -184,24 +165,36 @@ export async function handleShareCommand(host: ShareCommandHost): Promise<void> 
 	let restored = false;
 	let aborted = false;
 	let superseded = false;
+	let overlayHandle: ReturnType<TUI["showOverlay"]> | undefined;
 	const restoreEditor = () => {
 		if (restored) return;
 		restored = true;
 		loader.dispose();
-		if (!superseded) host.overlayHost.swap(host.editor, { render: "none" });
+		if (overlayHandle) {
+			overlayHandle.hide();
+			overlayHandle = undefined;
+		} else if (!superseded) {
+			host.overlayHost.swap(host.editor, { render: "none" });
+		}
 	};
 	loader.onAbort = () => {
 		aborted = true;
 		restoreEditor();
 		if (!superseded) host.showStatus(words.shareCancelled);
 	};
-	host.overlayHost.swap(loader, {
-		onUnmount: () => {
-			if (restored) return;
-			superseded = true;
-			loader.cancel();
-		},
-	});
+	const onDismiss = () => {
+		if (restored) return;
+		superseded = true;
+		loader.cancel();
+	};
+	if (canShowLiveInspectionOverlay(host.session, host.ui)) {
+		overlayHandle = host.ui.showOverlay(loader, {
+			anchor: "center",
+			width: Math.min(72, Math.max(40, host.ui.terminal.columns - 8)),
+			minWidth: 40,
+			onRemove: onDismiss,
+		});
+	} else host.overlayHost.swap(loader, { onUnmount: onDismiss });
 
 	try {
 		let stdout = "";
@@ -225,28 +218,14 @@ export async function handleShareCommand(host: ShareCommandHost): Promise<void> 
 
 		if (terminal.reason === "aborted" || aborted) return;
 		restoreEditor();
-		if (terminal.reason === "timeout") {
-			host.showError(words.gistTimedOut);
-			return;
-		}
-		if (terminal.code !== 0) {
-			host.showError(words.gistFailed(stderr.trim()));
-			return;
-		}
-
+		if (terminal.reason === "timeout") return host.showError(words.gistTimedOut);
+		if (terminal.code !== 0) return host.showError(words.gistFailed(stderr.trim()));
 		const gistUrl = stdout.trim();
 		const gistId = gistUrl.split("/").pop();
-		if (!gistId) {
-			host.showError(words.gistIdUnparsed);
-			return;
-		}
-
-		const previewUrl = getShareViewerUrl(gistId);
-		host.showStatus(words.shareUrls({ url: previewUrl, gistUrl }));
+		if (!gistId) return host.showError(words.gistIdUnparsed);
+		host.showStatus(words.shareUrls({ url: getShareViewerUrl(gistId), gistUrl }));
 	} catch (error: unknown) {
-		if (!aborted) {
-			host.showError(words.gistCreateFailed(error instanceof Error ? error.message : words.unknownError));
-		}
+		if (!aborted) host.showError(words.gistCreateFailed(error instanceof Error ? error.message : words.unknownError));
 	} finally {
 		restoreEditor();
 		cleanupWorkRun();
@@ -259,11 +238,7 @@ export async function handleCopyCommand(host: CopyCommandHost): Promise<void> {
 	const text =
 		selectionText ??
 		latestAssistantText(host.session.messages, (message) => !isSavedProactiveDecline(host.sessionManager, message));
-	if (!text) {
-		host.showError(words.nothingToCopy);
-		return;
-	}
-
+	if (!text) return host.showError(words.nothingToCopy);
 	try {
 		await copyToClipboard(text);
 		host.showStatus(selectionText !== undefined ? words.copiedSelection : words.copiedLast);
@@ -284,7 +259,6 @@ export async function handleNameCommand(host: NameCommandHost, text: string): Pr
 		}
 		return;
 	}
-
 	await host.session.setSessionNameAsync(name);
 	appendReport(host, theme.fg("dim", words.sessionNameSet(name)));
 }

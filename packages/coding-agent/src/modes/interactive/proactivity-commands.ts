@@ -15,6 +15,7 @@ import type {
 } from "../../core/settings/settings-schema.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
+import { type InspectionOverlayUi, presentInspectionReport } from "./components/inspection-overlay.ts";
 
 /** The settings this module reads and writes, declared by the module itself; the composition root passes the SettingsManager. */
 export interface ProactivityCommandsSettingsSource {
@@ -25,6 +26,7 @@ export interface ProactivityCommandsSettingsSource {
 export interface ProactivityHost {
 	readonly session: Pick<AgentSession, "backgroundLanes">;
 	readonly settingsManager: ProactivityCommandsSettingsSource;
+	readonly ui?: InspectionOverlayUi;
 	showStatus(message: string): void;
 }
 
@@ -104,10 +106,14 @@ export function formatProactivityStatus(host: Pick<ProactivityHost, "settingsMan
 export function handleProactivityCommand(host: ProactivityHost, text: string): void {
 	const labels = interfaceText().autonomyCommands.proactivity;
 	const action = text.slice("/proactivity".length).trim() || "status";
-	if (action === "status") {
-		host.showStatus(formatProactivityStatus(host));
-		return;
-	}
+	if (action === "status")
+		return void presentInspectionReport(
+			host.session,
+			host.ui,
+			"/proactivity",
+			formatProactivityStatus(host),
+			(body) => host.showStatus(body),
+		);
 	const settings = host.settingsManager.getProactivitySettings();
 	if (action === "on" || action === "off") {
 		host.settingsManager.setProactivitySettings(withProactivityChange(settings, { enabled: action === "on" }));
@@ -142,10 +148,11 @@ export function handleProactivityCommand(host: ProactivityHost, text: string): v
 	if (action === "prefs" || action.startsWith("prefs ")) {
 		const words = action.slice("prefs".length).trim();
 		if (words.length === 0) {
-			host.showStatus(
-				settings.preferences.length > 0 ? labels.preferencesShown(settings.preferences) : labels.noPreferences,
+			const body =
+				settings.preferences.length > 0 ? labels.preferencesShown(settings.preferences) : labels.noPreferences;
+			return void presentInspectionReport(host.session, host.ui, "/proactivity", body, (text) =>
+				host.showStatus(text),
 			);
-			return;
 		}
 		const preferences = words === "clear" ? "" : words;
 		if (preferences.length > MAX_PROACTIVITY_PREFERENCES_CHARS) {

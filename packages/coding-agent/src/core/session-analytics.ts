@@ -184,11 +184,10 @@ export class SessionAnalytics {
 
 	constructor(deps: SessionAnalyticsDeps) {
 		this.deps = deps;
-		const usageLedger = this.ensureUsageLedger();
 		this.accountingHistory = new SessionAccountingHistory({
 			getSession: () => deps.getSessionManager(),
 			isDisposed: () => deps.isDisposed?.() ?? false,
-			...(usageLedger ? { usageLedger } : {}),
+			getUsageLedger: () => this.ensureUsageLedger(),
 			onUpdated: () => {
 				this._currentSessionCostCache = undefined;
 				this._costSummaryCache = undefined;

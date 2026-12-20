@@ -20,8 +20,13 @@ import { getAgentDir } from "../../core/storage/runtime-config.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
 import type { AutoLearnController } from "./auto-learn-controller.ts";
+import { presentInspectionReport } from "./components/inspection-overlay.ts";
 import { presentModelFitnessOutcome } from "./model-fitness-presentation.ts";
 import { appendReport, type ReportRenderHost } from "./report-commands.ts";
+
+function showAutonomyReport(host: AutonomyHost, title: string, body: string): void {
+	presentInspectionReport(host.session, host.ui, title, body, (text) => appendReport(host, text));
+}
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface AutonomyCommandsSettingsSource {
@@ -76,20 +81,16 @@ export function handleAutonomyCommand(host: AutonomyHost, text: string): void {
 		host.showStatus(words.modeSet(mode, mode === "full"));
 		return;
 	}
-	if (action === "status") {
-		appendReport(host, formatAutonomyStatus(host));
-		return;
-	}
-	if (action === "diagnostics") {
-		appendReport(host, formatAutonomyDiagnostics(host.session.getAutonomyDiagnosticSnapshot()));
-		return;
-	}
+	if (action === "status") return void showAutonomyReport(host, "/autonomy", formatAutonomyStatus(host));
+	if (action === "diagnostics")
+		return void showAutonomyReport(
+			host,
+			"/autonomy",
+			formatAutonomyDiagnostics(host.session.getAutonomyDiagnosticSnapshot()),
+		);
 	if (action.startsWith("rollback")) {
 		const auditId = action.slice("rollback".length).trim();
-		if (!auditId) {
-			host.showStatus(words.rollbackUsage);
-			return;
-		}
+		if (!auditId) return void host.showStatus(words.rollbackUsage);
 		void host.session
 			.rollbackLearningWrite(auditId)
 			.then((result) => {
@@ -97,30 +98,22 @@ export function handleAutonomyCommand(host: AutonomyHost, text: string): void {
 					harnessLog.debug("ui", "a learning rollback was skipped", { auditId, reason: result.reason });
 				host.showStatus(result.ok ? words.rolledBack(auditId) : words.rollbackSkipped(plainLabel(result.reason)));
 			})
-			.catch((error: unknown) => {
-				const message = error instanceof Error ? error.message : String(error);
-				host.showStatus(words.rollbackFailed(message));
-			});
+			.catch((error: unknown) =>
+				host.showStatus(words.rollbackFailed(error instanceof Error ? error.message : String(error))),
+			);
 		return;
 	}
 	if (action.startsWith("fitness")) {
-		const rest = action.slice("fitness".length).trim().split(/\s+/).filter(Boolean);
-		const modelPattern = rest[0];
-		if (!modelPattern) {
-			host.showStatus(words.fitnessUsage);
-			return;
-		}
-		const trials = rest[1] ? Number(rest[1]) : undefined;
+		const [modelPattern, rawTrials] = action.slice("fitness".length).trim().split(/\s+/).filter(Boolean);
+		if (!modelPattern) return void host.showStatus(words.fitnessUsage);
+		const trials = rawTrials ? Number(rawTrials) : undefined;
 		host.showStatus(words.fitnessRunning(modelPattern));
 		void host.session
 			.runModelFitness({ model: modelPattern, trials: Number.isFinite(trials) ? trials : undefined })
-			.then((outcome) => {
-				presentModelFitnessOutcome(host, outcome);
-			})
-			.catch((error: unknown) => {
-				const message = error instanceof Error ? error.message : String(error);
-				host.showStatus(words.fitnessFailed(message));
-			});
+			.then((outcome) => presentModelFitnessOutcome(host, outcome))
+			.catch((error: unknown) =>
+				host.showStatus(words.fitnessFailed(error instanceof Error ? error.message : String(error))),
+			);
 		return;
 	}
 	if (action === "research") {
@@ -130,47 +123,38 @@ export function handleAutonomyCommand(host: AutonomyHost, text: string): void {
 			.then((outcome) => {
 				if (!outcome.started) {
 					harnessLog.debug("ui", "research lane skipped", { skipReason: outcome.skipReason });
-					host.showStatus(words.researchSkipped(plainLabel(outcome.skipReason ?? "unknown")));
-					return;
+					return host.showStatus(words.researchSkipped(plainLabel(outcome.skipReason ?? "unknown")));
 				}
-				const status = outcome.record?.status ?? "unknown";
 				const reason = outcome.record?.reasonCode
 					? words.researchReason(plainLabel(outcome.record.reasonCode))
 					: "";
-				host.showStatus(words.researchResult(status, reason));
+				host.showStatus(words.researchResult(outcome.record?.status ?? "unknown", reason));
 			})
-			.catch((error: unknown) => {
-				const message = error instanceof Error ? error.message : String(error);
-				host.showStatus(words.researchLaneFailed(message));
-			});
+			.catch((error: unknown) =>
+				host.showStatus(words.researchLaneFailed(error instanceof Error ? error.message : String(error))),
+			);
 		return;
 	}
 	host.showStatus(words.usage);
 }
 
 function handleAgentsMdStewardshipCommand(host: AutonomyHost, argsText: string): void {
-	const [subcommand = "review", ...rest] = argsText.trim().split(/\s+/).filter(Boolean);
-	const proposalId = rest[0] ?? "";
+	const [subcommand = "review", proposalId = ""] = argsText.trim().split(/\s+/).filter(Boolean);
 	const agentDir = getAgentDir();
 	const learningPolicy = host.settingsManager.getLearningPolicySettings?.();
 	if (subcommand === "apply") {
 		try {
-			const res = applyApprovedAgentsMdProposal({ agentDir, proposalId, approvedByOwner: true });
-			host.showStatus(res.reason);
+			host.showStatus(applyApprovedAgentsMdProposal({ agentDir, proposalId, approvedByOwner: true }).reason);
 		} catch (error) {
 			host.showStatus(error instanceof Error ? error.message : String(error));
 		}
 		return;
 	}
-	if (subcommand === "reject" || subcommand === "dismiss") {
-		const res = rejectAgentsMdProposal({
-			agentDir,
-			proposalId,
-			cooldownDays: learningPolicy?.agentsMdRejectionCooldownDays,
-		});
-		host.showStatus(res.reason);
-		return;
-	}
+	if (subcommand === "reject" || subcommand === "dismiss")
+		return void host.showStatus(
+			rejectAgentsMdProposal({ agentDir, proposalId, cooldownDays: learningPolicy?.agentsMdRejectionCooldownDays })
+				.reason,
+		);
 	if (subcommand === "review" || subcommand === "status") {
 		const result = reviewAgentsMdStewardship({
 			agentDir,
@@ -178,12 +162,8 @@ function handleAgentsMdStewardshipCommand(host: AutonomyHost, argsText: string):
 			learningPolicy,
 			explicitRepoTier: host.settingsManager.getEdgeSettings?.().repoTier,
 		});
-		if (!result.proposal) {
-			host.showStatus("No pending AGENTS.md stewardship updates.");
-			return;
-		}
-		appendReport(host, formatAgentsMdStewardshipProposal(result.proposal));
-		return;
+		if (!result.proposal) return void host.showStatus("No pending AGENTS.md stewardship updates.");
+		return void showAutonomyReport(host, "/learn", formatAgentsMdStewardshipProposal(result.proposal));
 	}
 	host.showStatus("Usage: /learn [review|apply <id>|reject <id>]");
 }
@@ -208,7 +188,13 @@ export function handleAutoLearnCommand(host: AutonomyHost, text: string): void {
 		}
 		try {
 			if (operation === "comparison") {
-				host.showStatus(host.autoLearn.describeSkillComparison(runId!, index));
+				presentInspectionReport(
+					host.session,
+					host.ui,
+					"/auto-learn",
+					host.autoLearn.describeSkillComparison(runId!, index),
+					(body) => host.showStatus(body),
+				);
 			} else if (operation === "export-comparison") {
 				host.showStatus(host.autoLearn.exportSkillComparison(runId!, index));
 			} else {
@@ -226,9 +212,6 @@ export function handleAutoLearnCommand(host: AutonomyHost, text: string): void {
 		host.showStatus(host.autoLearn.launchManualAutoLearn());
 		return;
 	}
-	if (action === "status") {
-		appendReport(host, host.autoLearn.formatAutoLearnStatus());
-		return;
-	}
+	if (action === "status") return void showAutonomyReport(host, "/auto-learn", host.autoLearn.formatAutoLearnStatus());
 	host.showStatus(interfaceText().autonomyCommands.autonomy.autoLearnUsage);
 }

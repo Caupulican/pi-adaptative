@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
 import type { CoworkVerdictEvent, CoworkVerdictKind, CoworkVerdictOutcome } from "../../kernel/cowork-contracts.ts";
+import { computeFileDiffHashSync } from "./lazygit-overlay.ts";
 import { normalizeCoworkRelPath } from "./review-state.ts";
 
 export const COWORK_SOCKET_ENV = "PI_COWORK_SOCKET";
@@ -48,8 +49,12 @@ type WireVerdictPayload = Static<typeof coworkVerdictPayloadSchema>;
 
 export function coworkSocketPath(agentDir: string, sessionId: string): string {
 	const safeId = sessionId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 80) || "session";
-	return join(agentDir, "run", `cowork-${safeId}.sock`);
+	return process.platform === "win32"
+		? `\\\\.\\pipe\\pi-cowork-${safeId}`
+		: join(agentDir, "run", `cowork-${safeId}.sock`);
 }
+
+const isNamedPipe = (socketPath: string) => process.platform === "win32" && socketPath.startsWith("\\\\.\\pipe\\");
 
 function constantTimeEquals(expected: string, actual: string): boolean {
 	const a = Buffer.from(expected, "utf8");
@@ -67,6 +72,13 @@ function unlinkSocketIfPresent(socketPath: string): void {
 		if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return;
 		throw error;
 	}
+}
+
+function tryCleanupSocket(socketPath: string): void {
+	if (isNamedPipe(socketPath)) return;
+	try {
+		unlinkSocketIfPresent(socketPath);
+	} catch {}
 }
 
 export type CoworkVerdictHandler =
@@ -95,6 +107,7 @@ export class CoworkBridge {
 	readonly token: string;
 	private readonly server: Server;
 	private readonly sockets: Set<Socket>;
+	private readonly onExit: () => void;
 	private closed = false;
 
 	private constructor(socketPath: string, token: string, server: Server, sockets: Set<Socket>) {
@@ -102,15 +115,19 @@ export class CoworkBridge {
 		this.token = token;
 		this.server = server;
 		this.sockets = sockets;
+		this.onExit = () => tryCleanupSocket(this.socketPath);
+		process.on("exit", this.onExit);
 	}
 
 	static async start(options: CoworkBridgeOptions): Promise<CoworkBridge> {
 		const socketPath = options.socketPath ?? coworkSocketPath(options.agentDir, options.sessionId);
-		const dir = dirname(socketPath);
-		mkdirSync(dir, { recursive: true, mode: 0o700 });
-		if (lstatSync(dir).isSymbolicLink()) throw new Error(`Cowork socket directory cannot be a symlink: ${dir}`);
-		unlinkSocketIfPresent(socketPath);
-
+		const namedPipe = isNamedPipe(socketPath);
+		if (!namedPipe) {
+			const dir = dirname(socketPath);
+			mkdirSync(dir, { recursive: true, mode: 0o700 });
+			if (lstatSync(dir).isSymbolicLink()) throw new Error(`Cowork socket directory cannot be a symlink: ${dir}`);
+			unlinkSocketIfPresent(socketPath);
+		}
 		const token = randomBytes(32).toString("hex");
 		const sockets = new Set<Socket>();
 		const server = createServer((socket) => {
@@ -153,7 +170,6 @@ export class CoworkBridge {
 				);
 			});
 		});
-
 		await new Promise<void>((resolve, reject) => {
 			server.once("error", reject);
 			server.listen(socketPath, () => {
@@ -161,7 +177,7 @@ export class CoworkBridge {
 				resolve();
 			});
 		});
-		if (process.platform !== "win32") chmodSync(socketPath, 0o600);
+		if (!namedPipe && process.platform !== "win32") chmodSync(socketPath, 0o600);
 		return new CoworkBridge(socketPath, token, server, sockets);
 	}
 
@@ -176,14 +192,11 @@ export class CoworkBridge {
 	async close(): Promise<void> {
 		if (this.closed) return;
 		this.closed = true;
+		process.off("exit", this.onExit);
 		for (const socket of this.sockets) socket.destroy();
 		this.sockets.clear();
 		await new Promise<void>((resolve) => this.server.close(() => resolve()));
-		try {
-			unlinkSocketIfPresent(this.socketPath);
-		} catch {
-			// Best-effort cleanup if the socket was already removed externally.
-		}
+		tryCleanupSocket(this.socketPath);
 	}
 }
 
@@ -213,12 +226,15 @@ async function handleWirePayload(
 	}
 	const verdict: CoworkVerdictKind =
 		payload.toggleHold && options.isHeld ? (options.isHeld() ? "resume" : "pause") : payload.verdict;
+	const diffHash =
+		payload.diffHash?.trim() ||
+		(verdict === "block" && normalizedFile ? computeFileDiffHashSync(payload.repoRoot, normalizedFile) : undefined);
 	const event: CoworkVerdictEvent = {
 		verdict,
 		repoRoot: payload.repoRoot,
 		...(payload.worktreePath ? { worktreePath: payload.worktreePath } : {}),
 		...(normalizedFile ? { file: normalizedFile } : {}),
-		...(payload.diffHash ? { diffHash: payload.diffHash } : {}),
+		...(diffHash ? { diffHash } : {}),
 		...(payload.reason ? { reason: payload.reason } : {}),
 		...(payload.note ? { note: payload.note } : {}),
 		...(payload.agentId ? { agentId: payload.agentId } : {}),
@@ -259,8 +275,7 @@ export async function sendCoworkVerdict(
 	}
 	const { socketPath: _s, token: _t, timeoutMs = 3000, ...fields } = input;
 	const windowId = fields.windowId ?? env[COWORK_WINDOW_ID_ENV];
-	const payload = { token, ...fields, ...(windowId ? { windowId } : {}), at: Date.now() };
-	const encoded = `${JSON.stringify(payload)}\n`;
+	const encoded = `${JSON.stringify({ token, ...fields, ...(windowId ? { windowId } : {}), at: Date.now() })}\n`;
 	if (Buffer.byteLength(encoded, "utf8") > MAX_COWORK_PAYLOAD_BYTES) {
 		return { ok: false, error: "Verdict payload exceeds 16 KiB limit." };
 	}

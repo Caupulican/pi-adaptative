@@ -184,7 +184,9 @@ export async function runJourney4OrchestrationGatePhase(world: HarnessWorld): Pr
 		// Turn 2: System One reads the root's shell call as task work: refused, and nothing reaches the shell.
 		world.provider.enqueue(
 			"root",
-			calls("j4-shell-build", [{ id: "j4-shell-1", name: "bash", arguments: { command: "echo j4-root-build" } }]),
+			calls("j4-shell-build", [
+				{ id: "j4-shell-1", name: "bash", arguments: { command: 'node -e "j4-root-build"' } },
+			]),
 			{
 				name: "j4-shell-refused",
 				check: (request) => {
@@ -195,7 +197,7 @@ export async function runJourney4OrchestrationGatePhase(world: HarnessWorld): Pr
 						);
 					}
 					expect(
-						world.shell.requests.filter((request) => request.command === "echo j4-root-build"),
+						world.shell.requests.filter((request) => request.command === 'node -e "j4-root-build"'),
 						"the refused shell call never reached the shell",
 					).toHaveLength(0);
 					world.faultMatrix.witness("OR2", { control: false });
@@ -216,14 +218,16 @@ export async function runJourney4OrchestrationGatePhase(world: HarnessWorld): Pr
 		// Turn 3: the same tool for an inspection System One reads as no task work: it runs.
 		world.shell.enqueue({
 			name: "j4-root-inspect",
-			command: "echo j4-inspect",
+			command: 'node -e "j4-inspect"',
 			cwd: HARNESS_PROJECT_CWD,
 			output: "j4-inspect\n",
 			exitCode: 0,
 		});
 		world.provider.enqueue(
 			"root",
-			calls("j4-shell-inspect", [{ id: "j4-inspect-1", name: "bash", arguments: { command: "echo j4-inspect" } }]),
+			calls("j4-shell-inspect", [
+				{ id: "j4-inspect-1", name: "bash", arguments: { command: 'node -e "j4-inspect"' } },
+			]),
 			{
 				name: "j4-inspected",
 				check: (request) => {

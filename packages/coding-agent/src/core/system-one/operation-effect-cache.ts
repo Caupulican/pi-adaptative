@@ -65,8 +65,13 @@ function completeReading(raw: Record<string, number | null> | undefined): Operat
 	return reading as OperationEffectReading;
 }
 
+interface CachedEffectEntry {
+	readonly reading: OperationEffectReading;
+	readonly cachedAt: number;
+}
+
 export class OperationEffectCache {
-	private readonly memory = new Map<string, OperationEffectReading>();
+	private readonly memory = new Map<string, CachedEffectEntry>();
 	private readonly options: OperationEffectCacheOptions;
 
 	constructor(options: OperationEffectCacheOptions = {}) {
@@ -74,24 +79,29 @@ export class OperationEffectCache {
 	}
 
 	get(key: string): OperationEffectReading | undefined {
+		const now = (this.options.now ?? Date.now)();
+		const notBefore = now - (this.options.ttlMs ?? OPERATION_EFFECT_TTL_MS);
 		const held = this.memory.get(key);
 		if (held) {
-			this.memory.delete(key);
-			this.memory.set(key, held);
-			return held;
+			if (held.cachedAt < notBefore) {
+				this.memory.delete(key);
+			} else {
+				this.memory.delete(key);
+				this.memory.set(key, held);
+				return held.reading;
+			}
 		}
 		const store = this.options.durable?.();
 		if (!store) return undefined;
-		const now = (this.options.now ?? Date.now)();
 		let raw: Record<string, number | null> | undefined;
 		try {
-			raw = store.read(key, now - (this.options.ttlMs ?? OPERATION_EFFECT_TTL_MS));
+			raw = store.read(key, notBefore);
 		} catch (error) {
 			this.options.onDurableFailure?.(error);
 			return undefined;
 		}
 		const reading = completeReading(raw);
-		if (reading) this.remember(key, reading);
+		if (reading) this.remember(key, reading, now);
 		return reading;
 	}
 
@@ -99,18 +109,20 @@ export class OperationEffectCache {
 	set(key: string, model: string, effects: OperationEffectReading): void {
 		const reading = completeReading(effects as Record<string, number | null>);
 		if (!reading) return;
-		this.remember(key, reading);
+		const now = (this.options.now ?? Date.now)();
+		this.remember(key, reading, now);
 		const store = this.options.durable?.();
 		if (!store) return;
 		try {
-			store.write(key, model, reading as Record<string, number | null>, (this.options.now ?? Date.now)());
+			store.write(key, model, reading as Record<string, number | null>, now);
 		} catch (error) {
 			this.options.onDurableFailure?.(error);
 		}
 	}
 
-	private remember(key: string, reading: OperationEffectReading): void {
-		this.memory.set(key, reading);
+	private remember(key: string, reading: OperationEffectReading, cachedAt: number): void {
+		this.memory.delete(key);
+		this.memory.set(key, { reading, cachedAt });
 		const max = this.options.maxEntries ?? DEFAULT_MAX_ENTRIES;
 		while (this.memory.size > max) {
 			const oldest = this.memory.keys().next().value;

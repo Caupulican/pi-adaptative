@@ -11,7 +11,13 @@ import { isRecordObject } from "../utils/value-guards.ts";
 import { validateLoadedLifecycleEntries } from "./lifecycle-ledger.ts";
 import type { SessionEntry } from "./session-entries.ts";
 import { MAX_SESSION_LINE_CHARS } from "./session-entry-limits.ts";
-import { readSessionHeaderFromDescriptor, readSessionHeaderResult, type SessionHeader } from "./session-header.ts";
+import {
+	growHeaderBuffer,
+	parseSessionHeaderBytes,
+	readSessionHeaderFromDescriptor,
+	readSessionHeaderResult,
+	type SessionHeader,
+} from "./session-header.ts";
 import { assertValidSessionId, MAX_SESSION_HEADER_BYTES } from "./session-identity.ts";
 import type { FileEntry } from "./session-manager-types.ts";
 
@@ -271,6 +277,24 @@ function grownFrom(before: Stats, after: Stats): boolean {
 	return after.dev === before.dev && after.ino === before.ino && after.size >= before.size;
 }
 
+async function readSessionHeaderFromFileHandle(
+	file: Awaited<ReturnType<typeof open>>,
+	maxBytes: number,
+): Promise<SessionHeader | undefined> {
+	let buffer = Buffer.allocUnsafe(Math.min(1024, maxBytes + 1));
+	let length = 0;
+	while (length <= maxBytes) {
+		buffer = growHeaderBuffer(buffer, length, maxBytes);
+		const { bytesRead } = await file.read(buffer, length, buffer.length - length, length);
+		if (bytesRead === 0) break;
+		const lf = buffer.subarray(length, length + bytesRead).indexOf(0x0a);
+		length += lf < 0 ? bytesRead : lf;
+		if (lf >= 0) break;
+	}
+	const result = parseSessionHeaderBytes(buffer, length, maxBytes);
+	return result.ok ? result.header : undefined;
+}
+
 export async function visitSessionEntriesAsync(
 	filePath: string,
 	selectLine: (line: string) => boolean,
@@ -292,8 +316,8 @@ export async function visitSessionEntriesAsync(
 		const unchanged = (after: Stats): boolean => (prefix ? grownFrom(before, after) : sameFileVersion(before, after));
 		if (!unchanged(await stat(filePath)))
 			throw new FileSnapshotChangedError("Session file changed while opening it.");
-		const headerResult = readSessionHeaderFromDescriptor(file.fd, MAX_SESSION_HEADER_BYTES);
-		if (!headerResult.ok) throw new InvalidSessionHeaderError();
+		const header = await readSessionHeaderFromFileHandle(file, MAX_SESSION_HEADER_BYTES);
+		if (!header) throw new InvalidSessionHeaderError();
 		const buffer = Buffer.allocUnsafe(SESSION_READ_BUFFER_SIZE);
 		let position = 0;
 		const consume = (line: string): void => {
@@ -323,7 +347,7 @@ export async function visitSessionEntriesAsync(
 		}
 		if (!unchanged(await file.stat()) || !unchanged(await stat(filePath)))
 			throw new FileSnapshotChangedError("Session file changed while reading it; reopen it before retrying.");
-		return headerResult.header;
+		return header;
 	} finally {
 		await file.close();
 	}

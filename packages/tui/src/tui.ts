@@ -249,6 +249,7 @@ type OverlayStackEntry = {
 	options?: OverlayOptions;
 	preFocus: Component | null;
 	hidden: boolean;
+	hiddenByFocus?: boolean;
 	focusOrder: number;
 };
 
@@ -385,10 +386,7 @@ export class TUI extends Container {
 		return this.clearOnShrink;
 	}
 
-	/**
-	 * Set whether to trigger full re-render when content shrinks.
-	 * By default only the changed and vacated rows are repainted.
-	 */
+	/** Trigger full re-render on shrink (default repaints only changed/vacated rows). */
 	setClearOnShrink(enabled: boolean): void {
 		this.clearOnShrink = enabled;
 	}
@@ -404,17 +402,14 @@ export class TUI extends Container {
 	}
 
 	setFocus(component: Component | null): void {
-		this.setFocusInternal({ component, overlayFocusRestore: "clear" });
+		this.setFocusInternal(component, "clear");
 		this.syncMouseSuspension();
 	}
 
-	private setFocusInternal({
-		component,
-		overlayFocusRestore,
-	}: {
-		component: Component | null;
-		overlayFocusRestore: OverlayFocusRestorePolicy;
-	}): void {
+	private setFocusInternal(
+		component: Component | null,
+		overlayFocusRestore: OverlayFocusRestorePolicy = "clear",
+	): void {
 		const previousFocus = this.focusedComponent;
 		let nextFocus = component;
 		const previousFocusedOverlay = previousFocus
@@ -422,10 +417,12 @@ export class TUI extends Container {
 			: undefined;
 		const nextFocusIsOverlay = nextFocus ? this.overlayStack.some((entry) => entry.component === nextFocus) : false;
 		const restoreState = this.getVisibleOverlayFocusRestore();
+		let visibilityChanged = false;
 		if (nextFocus && !nextFocusIsOverlay) {
 			if (restoreState.status === "blocked" && restoreState.blockedBy === previousFocus) {
 				if (restoreState.resume.status === "focus-target" || !this.isComponentMounted(restoreState.blockedBy)) {
 					nextFocus = this.resolveBlockedOverlayFocusResume(restoreState);
+					visibilityChanged = true;
 				} else {
 					this.overlayFocusRestore = {
 						status: "blocked",
@@ -440,6 +437,8 @@ export class TUI extends Container {
 				restoreState.overlay === previousFocusedOverlay &&
 				!this.isOverlayFocusAncestor(previousFocusedOverlay, nextFocus)
 			) {
+				previousFocusedOverlay.hiddenByFocus = true;
+				visibilityChanged = true;
 				this.overlayFocusRestore = {
 					status: "blocked",
 					overlay: previousFocusedOverlay,
@@ -450,30 +449,31 @@ export class TUI extends Container {
 		} else if (nextFocus === null) {
 			if (restoreState.status === "blocked" && restoreState.blockedBy === previousFocus) {
 				nextFocus = this.resolveBlockedOverlayFocusResume(restoreState);
+				visibilityChanged = true;
 			} else if (overlayFocusRestore === "clear") {
+				if (this.overlayFocusRestore.status !== "inactive" && this.overlayFocusRestore.overlay.hiddenByFocus)
+					visibilityChanged = true;
 				this.clearOverlayFocusRestore();
 			}
 		}
-
-		if (isFocusable(this.focusedComponent)) {
-			this.focusedComponent.focused = false;
-		}
-
+		if (isFocusable(this.focusedComponent)) this.focusedComponent.focused = false;
 		this.focusedComponent = nextFocus;
-
-		if (isFocusable(nextFocus)) {
-			nextFocus.focused = true;
-		}
-
+		if (isFocusable(nextFocus)) nextFocus.focused = true;
 		const focusedOverlay = nextFocus
-			? this.overlayStack.find((entry) => entry.component === nextFocus && this.isOverlayVisible(entry))
+			? this.overlayStack.find((entry) => entry.component === nextFocus && this.isOverlayVisible(entry, true))
 			: undefined;
 		if (focusedOverlay) {
+			if (focusedOverlay.hiddenByFocus) {
+				focusedOverlay.hiddenByFocus = false;
+				visibilityChanged = true;
+			}
 			this.overlayFocusRestore = { status: "eligible", overlay: focusedOverlay };
 		}
+		if (visibilityChanged) this.requestRender();
 	}
 
 	private clearOverlayFocusRestore(): void {
+		if (this.overlayFocusRestore.status !== "inactive") this.overlayFocusRestore.overlay.hiddenByFocus = false;
 		this.overlayFocusRestore = { status: "inactive" };
 	}
 
@@ -484,7 +484,10 @@ export class TUI extends Container {
 	}
 
 	private resolveBlockedOverlayFocusResume(restoreState: BlockedOverlayFocusRestoreState): Component | null {
-		if (restoreState.resume.status === "restore-overlay") return restoreState.overlay.component;
+		if (restoreState.resume.status === "restore-overlay") {
+			restoreState.overlay.hiddenByFocus = false;
+			return restoreState.overlay.component;
+		}
 		this.clearOverlayFocusRestore();
 		return restoreState.resume.target;
 	}
@@ -492,7 +495,7 @@ export class TUI extends Container {
 	private getVisibleOverlayFocusRestore(): OverlayFocusRestoreState {
 		const restoreState = this.overlayFocusRestore;
 		if (restoreState.status === "inactive") return restoreState;
-		if (!this.overlayStack.includes(restoreState.overlay) || !this.isOverlayVisible(restoreState.overlay)) {
+		if (!this.overlayStack.includes(restoreState.overlay) || !this.isOverlayVisible(restoreState.overlay, true)) {
 			return { status: "inactive" };
 		}
 		return restoreState;
@@ -641,13 +644,10 @@ export class TUI extends Container {
 		return this.overlayStack.some((o) => this.isOverlayVisible(o));
 	}
 
-	/** Check if an overlay entry is currently visible */
-	private isOverlayVisible(entry: OverlayStackEntry): boolean {
-		if (entry.hidden) return false;
-		if (entry.options?.visible) {
-			return entry.options.visible(this.terminal.columns, this.terminal.rows);
-		}
-		return true;
+	/** True if overlay entry is visible (pass `ignoreFocusHide` to keep focus-blocked overlays tracked). */
+	private isOverlayVisible(entry: OverlayStackEntry, ignoreFocusHide = false): boolean {
+		if (entry.hidden || (!ignoreFocusHide && entry.hiddenByFocus)) return false;
+		return entry.options?.visible ? entry.options.visible(this.terminal.columns, this.terminal.rows) : true;
 	}
 
 	/** Find the visual-frontmost visible capturing overlay, if any */
@@ -928,7 +928,7 @@ export class TUI extends Container {
 			if (topVisible) {
 				this.setFocus(topVisible.component);
 			} else {
-				this.setFocusInternal({ component: focusedOverlay.preFocus, overlayFocusRestore: "preserve" });
+				this.setFocusInternal(focusedOverlay.preFocus, "preserve");
 			}
 		}
 

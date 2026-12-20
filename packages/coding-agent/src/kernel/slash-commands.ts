@@ -82,10 +82,22 @@ export function resolveSlashCommandConcurrency(cmd: BuiltinSlashCommand, args: s
 const alwaysForArgs =
 	(...allowed: string[]) =>
 	(args: string): SlashCommandConcurrency => {
-		const trimmed = args.trim();
-		if (!trimmed) return allowed.includes("") ? "always" : "idle_only";
-		return allowed.includes(trimmed) && !/\s/.test(trimmed) ? "always" : "idle_only";
+		const normalized = args.trim().replace(/\s+/g, " ");
+		return allowed.includes(normalized) ? "always" : "idle_only";
 	};
+
+const goalConcurrency = (args: string): SlashCommandConcurrency => {
+	const normalized = args.trim().replace(/\s+/g, " ");
+	return /^(?:|status|resume|pause|complete|clear|close|cancel|reopen(?: \S+)?)$/.test(normalized)
+		? "always"
+		: "idle_only";
+};
+
+const autoLearnConcurrency = (args: string): SlashCommandConcurrency => {
+	const normalized = args.trim().replace(/\s+/g, " ");
+	if (["", "status", "agents-md", "agents-md review", "agents-md status"].includes(normalized)) return "always";
+	return /^comparison [A-Za-z0-9._-]+ \d+$/.test(normalized) ? "always" : "idle_only";
+};
 
 /** Every built-in command, as a literal tuple so the command names survive as a union type: the interface text catalogue is keyed by that union, which makes a command without owner-facing text a compile error. */
 export const BUILTIN_SLASH_COMMANDS = [
@@ -95,7 +107,7 @@ export const BUILTIN_SLASH_COMMANDS = [
 	{ name: "status", exact: true, concurrency: "always", duringWork: "local" },
 	{ name: "plan", concurrency: "always", duringWork: "local" },
 	{ name: "quiz", concurrency: "always", duringWork: "local" },
-	{ name: "proactivity", concurrency: alwaysForArgs("", "status") },
+	{ name: "proactivity", concurrency: alwaysForArgs("", "status", "prefs") },
 	{ name: "verify", concurrency: "always", duringWork: "local" },
 	{ name: "memory", concurrency: "always", duringWork: "local" },
 	{ name: "knowledge", concurrency: "always", duringWork: "local" },
@@ -103,21 +115,21 @@ export const BUILTIN_SLASH_COMMANDS = [
 	{ name: "edge", concurrency: "always", duringWork: "local" },
 	{ name: "load", concurrency: "always", duringWork: "local" },
 	{ name: "estop", concurrency: "always", duringWork: "local" },
-	{ name: "models", concurrency: "always", duringWork: "local" },
-	{ name: "fitness", concurrency: "always", duringWork: "local" },
+	{ name: "models", concurrency: alwaysForArgs("", "list") },
+	{ name: "fitness", concurrency: "idle_only" },
 	{ name: "context", exact: true, concurrency: "always", duringWork: "local" },
-	{ name: "sysprompt", concurrency: alwaysForArgs("") },
-	{ name: "soul", concurrency: alwaysForArgs("", "show", "history") },
+	{ name: "sysprompt", concurrency: "idle_only" },
+	{ name: "soul", concurrency: alwaysForArgs("show", "history") },
 	{ name: "toolhealth", exact: true, concurrency: "always", duringWork: "local" },
 	{ name: "toolprobe", concurrency: "idle_only" },
 	{ name: "toolrule-remove", concurrency: "idle_only" },
 	{ name: "toolprotocol-reset", concurrency: "idle_only" },
-	{ name: "auto-learn", concurrency: alwaysForArgs("", "status") },
-	{ name: "learn", concurrency: alwaysForArgs("", "status") },
-	{ name: "goal", concurrency: "idle_only" },
+	{ name: "auto-learn", concurrency: autoLearnConcurrency },
+	{ name: "learn", concurrency: alwaysForArgs("", "status", "review") },
+	{ name: "goal", concurrency: goalConcurrency },
 	{ name: "goal-continue", concurrency: "idle_only" },
-	{ name: "task", concurrency: alwaysForArgs("") },
-	{ name: "steps", concurrency: alwaysForArgs("") },
+	{ name: "task", concurrency: alwaysForArgs("", "list", "all", "list all", "list --all") },
+	{ name: "steps", concurrency: alwaysForArgs("", "list", "all", "list all", "list --all") },
 	{ name: "chat", concurrency: "always", duringWork: "local" },
 	{ name: "bot", concurrency: "always", duringWork: "local" },
 	{ name: "lead", concurrency: "always", duringWork: "local" },
@@ -133,7 +145,7 @@ export const BUILTIN_SLASH_COMMANDS = [
 	{ name: "daybreak", concurrency: alwaysForArgs("status") },
 	{ name: "fast", concurrency: alwaysForArgs("status") },
 	{ name: "ultrafast", concurrency: alwaysForArgs("status") },
-	{ name: "profiles", concurrency: "always", duringWork: "local" },
+	{ name: "profiles", concurrency: "idle_only" },
 	{ name: "scoped-models", exact: true, concurrency: "always", duringWork: "local" },
 	{ name: "export", concurrency: "always", duringWork: "local" },
 	{ name: "import", concurrency: "idle_only" },
@@ -148,7 +160,7 @@ export const BUILTIN_SLASH_COMMANDS = [
 	{ name: "fork", concurrency: "idle_only" },
 	{ name: "clone", concurrency: "idle_only" },
 	{ name: "tree", exact: true, concurrency: "always", duringWork: "local" },
-	{ name: "trust", exact: true, concurrency: "always", duringWork: "local" },
+	{ name: "trust", exact: true, concurrency: "idle_only" },
 	{ name: "login", concurrency: "idle_only" },
 	{ name: "logout", concurrency: "idle_only" },
 	{ name: "new", concurrency: "idle_only" },

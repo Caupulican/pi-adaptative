@@ -38,11 +38,24 @@ OUTPUT
 - Preserve conditions, negations, identifiers, commands, errors and numbers. Explain irreversible steps and security risks. Name material assumptions, blockers and unverified work.
 - ${LONG_ANSWER_LABELS} Use HTML for complex diagrams and comparisons.`;
 
-const VISUAL_COWORK_SECTION = `
-
-VISUAL & LIVE COWORK
-- Proactively call \`visualize\` for flows, architectures, state machines, benchmarks, and comparisons (TUI charts, Mermaid/SVG diagrams, flow films, or offline interactive HTML).
-- Use \`cowork_window\` for managed \`lazygit\` live code-modification review and honor owner \`accept\`, \`block\`, and \`comment\` verdicts.`;
+function visualCoworkSection(activeTools: readonly string[]): string {
+	const hasVisualize = activeTools.includes("visualize");
+	const hasCowork = activeTools.includes("cowork_window");
+	if (!hasVisualize && !hasCowork) return "";
+	const lines = [
+		...(hasVisualize
+			? [
+					"- Proactively call `visualize` for flows, architectures, state machines, benchmarks, and comparisons (TUI charts, Mermaid/SVG diagrams, flow films, or offline interactive HTML).",
+				]
+			: []),
+		...(hasCowork
+			? [
+					"- Use `cowork_window` for managed `lazygit` live code-modification review and honor owner `accept`, `block`, and `comment` verdicts.",
+				]
+			: []),
+	];
+	return `\n\nVISUAL & LIVE COWORK\n${lines.join("\n")}`;
+}
 
 function operatingRules(full: boolean, extraPrinciples: readonly string[]): string {
 	const rules = [
@@ -229,7 +242,7 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 			? `\n\n${directorRolePrompt({ ...options.directorRole, plan: activeTools.includes(PLAN_TOOL_NAME), configDir: CONFIG_DIR_NAME })}`
 			: "";
 	const explanationStyle = renderExplanationStyleRule(normalizeSteStrictness(options.steStrictness));
-	const styleContract = canAct ? OUTPUT_POLICY + (fullPrompt ? VISUAL_COWORK_SECTION : "") : "";
+	const styleContract = canAct ? OUTPUT_POLICY + (fullPrompt ? visualCoworkSection(activeTools) : "") : "";
 	// Told only where the tool is active: the host rejects a call to a tool that is not.
 	const lookupRule =
 		activeTools.includes(LOOKUP_TOOL_NAME) && !activeTools.includes("execute") ? `\n- ${LOOKUP_BATCH_RULE}` : "";

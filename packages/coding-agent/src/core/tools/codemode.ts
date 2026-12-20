@@ -96,7 +96,7 @@ const codeModeExecuteSchema = Type.Object(
 		}),
 		timeout: Type.Optional(
 			Type.Number({
-				description: `Wall-clock timeout in seconds (default ${DEFAULT_CODEMODE_TIMEOUT_SECONDS}, max ${MAX_CODEMODE_TIMEOUT_SECONDS}).`,
+				description: `Idle watchdog timeout in seconds, reset on tool activity (default ${DEFAULT_CODEMODE_TIMEOUT_SECONDS}, max ${MAX_CODEMODE_TIMEOUT_SECONDS}, hard ceiling ${MAX_CODEMODE_TIMEOUT_SECONDS * 2}s).`,
 			}),
 		),
 		maxCalls: Type.Optional(
@@ -153,51 +153,27 @@ function resolveCodeModeTimeoutMs(timeoutSeconds: number | undefined): number {
 }
 
 function serializeValue(value: unknown): string | undefined {
-	if (value === undefined) return undefined;
-	if (typeof value === "string") return value;
+	if (value === undefined || typeof value === "string") return value;
 	try {
-		const pretty = boundedJson(value, {
-			maxBytes: MAX_OUTPUT_BYTES,
-			maxNodes: MAX_OUTPUT_BYTES,
-			space: 2,
-			preview: true,
-		});
-		if (pretty !== undefined) return pretty;
+		return boundedJson(value, { maxBytes: MAX_OUTPUT_BYTES, maxNodes: MAX_OUTPUT_BYTES, space: 2, preview: true });
 	} catch {
 		return "[result exceeds the JSON output budget or is not serializable]";
 	}
-	return undefined;
 }
 
 function formatBoundedCodeModeOutput(body: string, summaryLine?: string): string {
 	const suffix = summaryLine?.trim() ?? "";
 	const combined = body && suffix ? `${body}\n\n${suffix}` : body || suffix;
-	if (!combined || Buffer.byteLength(combined, "utf8") <= MAX_OUTPUT_BYTES) {
-		return combined;
-	}
-	if (!suffix) {
-		const noticeReserve = 80;
-		const head = truncateHead(body, {
-			maxBytes: Math.max(0, MAX_OUTPUT_BYTES - noticeReserve),
-			maxLines: Number.MAX_SAFE_INTEGER,
-		});
-		const result = head.truncated
-			? `${head.content}\n[output truncated: ${formatSize(head.outputBytes)} of ${formatSize(head.totalBytes)} shown]`
-			: head.content;
-		return Buffer.byteLength(result, "utf8") <= MAX_OUTPUT_BYTES
-			? result
-			: truncateHead(result, { maxBytes: MAX_OUTPUT_BYTES, maxLines: Number.MAX_SAFE_INTEGER }).content;
-	}
-	const noticeReserve = 80;
-	const suffixReserve = Buffer.byteLength(suffix, "utf8") + 2;
-	const bodyBudget = MAX_OUTPUT_BYTES - suffixReserve - noticeReserve;
+	if (!combined || Buffer.byteLength(combined, "utf8") <= MAX_OUTPUT_BYTES) return combined;
+	const suffixReserve = suffix ? Buffer.byteLength(suffix, "utf8") + 2 : 0;
+	const bodyBudget = MAX_OUTPUT_BYTES - suffixReserve - 80;
 	if (bodyBudget > 0 && body) {
 		const head = truncateHead(body, { maxBytes: bodyBudget, maxLines: Number.MAX_SAFE_INTEGER });
 		const notice = head.truncated
 			? `[output truncated: ${formatSize(head.outputBytes)} of ${formatSize(head.totalBytes)} shown]`
 			: "";
 		const boundedBody = head.content && notice ? `${head.content}\n${notice}` : head.content || notice;
-		const assembled = boundedBody ? `${boundedBody}\n\n${suffix}` : suffix;
+		const assembled = boundedBody && suffix ? `${boundedBody}\n\n${suffix}` : boundedBody || suffix;
 		if (Buffer.byteLength(assembled, "utf8") <= MAX_OUTPUT_BYTES) return assembled;
 	}
 	return truncateHead(combined, { maxBytes: MAX_OUTPUT_BYTES, maxLines: Number.MAX_SAFE_INTEGER }).content;
@@ -208,25 +184,20 @@ function classifyExecutionFailure(error: unknown): {
 	errorKind: AgentToolErrorKind;
 	message: string;
 } {
-	if (error instanceof CodeModeSyntaxError) {
+	if (error instanceof CodeModeSyntaxError)
 		return {
 			failureCode: "codemode_syntax",
 			errorKind: "tool_failure",
 			message: `${error.message}. Submit JavaScript directly; use String.raw\`...\` only inside bash/regex arguments with backslashes (or write deeply nested scripts to a file), then fix the JavaScript before retrying.`,
 		};
-	}
-	if (error instanceof CodeModeSecurityError) {
+	if (error instanceof CodeModeSecurityError)
 		return { failureCode: "codemode_security", errorKind: "tool_failure", message: error.message };
-	}
-	if (error instanceof CodeModeLimitError) {
+	if (error instanceof CodeModeLimitError)
 		return { failureCode: "codemode_limit", errorKind: "tool_failure", message: error.message };
-	}
-	if (error instanceof ToolError) {
+	if (error instanceof ToolError)
 		return { failureCode: `codemode_tool_${error.kind}`, errorKind: "operation_outcome", message: error.message };
-	}
-	if (error instanceof CodeModeRuntimeError) {
+	if (error instanceof CodeModeRuntimeError)
 		return { failureCode: "codemode_runtime", errorKind: "operation_outcome", message: error.message };
-	}
 	const message =
 		error instanceof Error
 			? error.name && !error.message.startsWith(`${error.name}:`)
@@ -238,17 +209,15 @@ function classifyExecutionFailure(error: unknown): {
 	return { failureCode: "codemode_error", errorKind: "tool_failure", message };
 }
 
-function readOnlyEmptyReport(): CodeModeReport {
-	return {
-		tools: [],
-		calls: 0,
-		byTool: {},
-		outcomes: { ok: 0, refused: 0, error: 0, limit: 0, cancelled: 0 },
-		ms: 0,
-		trace: [],
-		readOnly: true,
-	};
-}
+const readOnlyEmptyReport = (): CodeModeReport => ({
+	tools: [],
+	calls: 0,
+	byTool: {},
+	outcomes: { ok: 0, refused: 0, error: 0, limit: 0, cancelled: 0 },
+	ms: 0,
+	trace: [],
+	readOnly: true,
+});
 
 type RunInterruption = "cancelled" | "deadline";
 
@@ -369,9 +338,9 @@ export function createCodeModeExecuteToolDefinition(
 		executionMode: "sequential",
 		description:
 			"Run JavaScript in a confined VM with `tools` and `search`. Batch file reads, searches, parallel async calls, and multi-step edits in one call instead of round-tripping.",
-		promptSnippet: `Execute JavaScript in a confined VM with tools.* (shared deadline ${DEFAULT_CODEMODE_TIMEOUT_SECONDS}s by default, ${MAX_CODEMODE_TIMEOUT_SECONDS}s max). ${NESTED_EXECUTION_GUIDANCE} Shell descendants can keep a call open even with nohup or disown. Check server readiness separately.`,
+		promptSnippet: `Execute JavaScript in a confined VM with tools.* (idle watchdog ${DEFAULT_CODEMODE_TIMEOUT_SECONDS}s by default, ${MAX_CODEMODE_TIMEOUT_SECONDS}s max, hard ceiling ${MAX_CODEMODE_TIMEOUT_SECONDS * 2}s). ${NESTED_EXECUTION_GUIDANCE} Shell descendants can keep a call open even with nohup or disown. Check server readiness separately.`,
 		promptGuidelines: [
-			"Batch multi-file reads, searches, and disjoint-file edits in parallel inside execute() with Promise.allSettled(...) (uncaught Promise.all rejections cancel siblings), use String.raw`...` inside bash/regex arguments with backslashes, and return only the distilled result. Submit executable JavaScript directly.",
+			"Batch multi-file reads, searches, and disjoint-file edits in parallel inside execute() with Promise.allSettled(...) (uncaught Promise.all rejections cancel siblings), use shQuote(value) for POSIX shell arguments and String.raw`...` inside regex/bash literals with backslashes, and return only the distilled result. Submit executable JavaScript directly.",
 			"Every tools.<name>(args) call returns Promise<string> (or rejects with ToolRefused, ToolFailed, ToolLimit, or ToolCancelled); search(queryOrOpts) / tools.search(queryOrOpts) returns { total, matches, text }.",
 		],
 		parameters: codeModeExecuteSchema,
@@ -392,12 +361,41 @@ export function createCodeModeExecuteToolDefinition(
 					throw new Error("Provide non-empty JavaScript code to execute.");
 				}
 				const timeoutMs = resolveCodeModeTimeoutMs(input.timeout);
+				const hardCeilingMs = Math.max(timeoutMs, MAX_CODEMODE_TIMEOUT_SECONDS * 2 * 1000);
+				const hardCeilingAt = Date.now() + hardCeilingMs;
 				const maxCalls = clampPositiveInteger(input.maxCalls, DEFAULT_CODEMODE_MAX_CALLS, 1, MAX_CODEMODE_CALLS);
 				const timeout = new AbortController();
 				const grantedTools = options.getTools();
 				const host = options.getHost?.() ?? REFUSING_NESTED_HOST;
 				let lastProgressAt = -Infinity;
+				const armWatchdog = (): void => {
+					if (deadline !== undefined) clearTimeout(deadline);
+					if (timeout.signal.aborted || signal?.aborted) return;
+					const remaining = hardCeilingAt - Date.now();
+					if (remaining <= 0) {
+						timeout.abort(
+							new CodeModeLimitError(
+								`Code Mode exceeded its ${hardCeilingMs / 1000}s hard ceiling. ${NESTED_EXECUTION_GUIDANCE}`,
+							),
+						);
+						return;
+					}
+					deadline = setTimeout(
+						() => {
+							const hitCeiling = Date.now() >= hardCeilingAt - 50;
+							timeout.abort(
+								new CodeModeLimitError(
+									hitCeiling
+										? `Code Mode exceeded its ${hardCeilingMs / 1000}s hard ceiling. ${NESTED_EXECUTION_GUIDANCE}`
+										: `Code Mode exceeded its ${timeoutMs / 1000}s deadline without progress. ${NESTED_EXECUTION_GUIDANCE}`,
+								),
+							);
+						},
+						Math.min(timeoutMs, remaining),
+					);
+				};
 				const emitProgress = (snapshot: () => CodeModeReport): void => {
+					armWatchdog();
 					if (!onUpdate) return;
 					const now = Date.now();
 					if (now - lastProgressAt < PROGRESS_THROTTLE_MS) return;
@@ -409,13 +407,7 @@ export function createCodeModeExecuteToolDefinition(
 					});
 				};
 
-				deadline = setTimeout(() => {
-					timeout.abort(
-						new CodeModeLimitError(
-							`Code Mode exceeded its ${timeoutMs / 1000}s deadline. ${NESTED_EXECUTION_GUIDANCE}`,
-						),
-					);
-				}, timeoutMs);
+				armWatchdog();
 				const runSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
 				const bridge = createCodeModeBridge({
 					host,
@@ -425,6 +417,7 @@ export function createCodeModeExecuteToolDefinition(
 					cwd: options.getCwd?.(),
 					signal: runSignal,
 					allowSelfCompactionHandoff: isCodeModeSelfCompactionHandoffCall(CODEMODE_EXECUTE_TOOL_NAME, input),
+					onActivity: armWatchdog,
 					onProgress: emitProgress,
 				});
 				try {
@@ -435,6 +428,7 @@ export function createCodeModeExecuteToolDefinition(
 						},
 						signal: runSignal,
 						timeoutMs,
+						hardTimeoutMs: hardCeilingMs,
 					});
 					await bridge.drain(runSignal, 250);
 					runSignal.throwIfAborted();

@@ -461,7 +461,11 @@ export class ToolGateController {
 		const opening = context.requestOpening;
 		const requestRefusal = this.deps.currentRequestWorkRefusal?.();
 		if (requestRefusal) return blockedCall(toolCall.name, "owner_request", { block: true, reason: requestRefusal });
-		await this.deps.settleOwnerPolicy?.(signal);
+		const skipOwnerPolicy =
+			!this.deps.runsGuardedRemoteOwner?.() &&
+			(toolCall.name === "read" || toolCall.name === "grep" || toolCall.name === "ls" || toolCall.name === "find") &&
+			this.deps.isToolReadOnly?.(toolCall.name) === true;
+		if (!skipOwnerPolicy) await this.deps.settleOwnerPolicy?.(signal);
 		signal?.throwIfAborted();
 		const yolo = this.deps.getExecutionMode?.() === "yolo" && this.deps.runsGuardedRemoteOwner?.() !== true;
 		const selfCompactionBlock = this.deps.gateSelfCompaction?.(toolCall.name, assistantMessage, args);

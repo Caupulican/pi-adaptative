@@ -529,15 +529,14 @@ export async function runJourney1ProactivityPhase(world: HarnessWorld): Promise<
 
 	// Preferences are a normal model tool, but only a settled owner confirmation may change them.
 	const settings = off.settingsManager;
-	let toolTurns = 0;
 	const toolTurn = async (
 		label: string,
 		action: string,
 		expected: string,
 		preferencesText?: string,
 	): Promise<void> => {
-		// Only the first tool turn inherits the unscreened greeting. Each tool call then drains its own policy.
-		world.systemOne.enterPhase(label, toolTurns++ === 0 ? PREVIOUS_TURN_JUDGMENTS : OWNER_POLICY_JUDGMENTS);
+		// The prior "Hello." greeting is deterministically set aside without a `carries_0` screen call.
+		world.systemOne.enterPhase(label, OWNER_POLICY_JUDGMENTS);
 		world.provider.enqueue(
 			"root",
 			calls(`${label}-call`, [

@@ -9,6 +9,7 @@ import { type JoinLinkState, joinStateFor } from "../../core/remote/link-context
 import { isMachineName } from "../../core/remote/protocol.ts";
 import { enrollJoin, listJoins, parseAddress, removeJoin, renameIdentity } from "../../core/remote/registry.ts";
 import { SEALED_FEATURE } from "../../core/remote/session-keys.ts";
+import { type InspectionOverlayUi, presentInspectionReport } from "./components/inspection-overlay.ts";
 import { isJobCommand, runJobCommand } from "./remote-job-commands.ts";
 
 export interface RemoteCommandPort {
@@ -18,6 +19,8 @@ export interface RemoteCommandPort {
 }
 
 export interface RemoteCommandHost {
+	readonly session?: object;
+	readonly ui?: InspectionOverlayUi;
 	showStatus(text: string): void;
 	showWarning(text: string): void;
 }
@@ -103,8 +106,9 @@ export async function runRemoteCommand(
 		switch (sub) {
 			case "":
 			case "status":
-				host.showStatus(statusText(port));
-				return;
+				return presentInspectionReport(host.session, host.ui, "/remote", statusText(port), (body) =>
+					host.showStatus(body),
+				);
 			case "listen": {
 				const bound = await hub.listen(rest[1] ?? "127.0.0.1", rest[0] === undefined ? undefined : Number(rest[0]));
 				const where = hub.status().listening;

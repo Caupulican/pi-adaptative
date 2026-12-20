@@ -45,7 +45,7 @@ import {
 	validateTypeSafeInput,
 } from "./typesafe-contract.ts";
 import { encodeSystemOneImageRequest } from "./typesafe-image-transport.ts";
-import { coalesceTypeSafeRequest, getTypeSafeDispatcher } from "./typesafe-pool.ts";
+import { getTypeSafeDispatcher } from "./typesafe-pool.ts";
 import { priceTypeSafeUsage, projectTypeSafeRequestCost } from "./typesafe-usage.ts";
 
 export type { SystemOneReceipt, TypeSafeUsageReceipt } from "./system-one-review-port.ts";
@@ -55,6 +55,66 @@ type PooledRequestInit = RequestInit & { dispatcher?: Undici.Dispatcher };
 
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 256 * 1024;
+
+interface CoalescedEntry<T> {
+	readonly controller: AbortController;
+	readonly promise: Promise<T>;
+	waiters: number;
+}
+
+const coalescedInFlight = new Map<string, CoalescedEntry<unknown>>();
+
+function abortError(signal: AbortSignal): unknown {
+	return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+}
+
+function coalesceWithSignal<T>(
+	key: string,
+	signal: AbortSignal | undefined,
+	fn: (sharedSignal: AbortSignal) => Promise<T>,
+): Promise<T> {
+	if (signal?.aborted) return Promise.reject(abortError(signal));
+	let entry = coalescedInFlight.get(key) as CoalescedEntry<T> | undefined;
+	if (!entry) {
+		const controller = new AbortController();
+		const created: CoalescedEntry<T> = {
+			controller,
+			waiters: 0,
+			promise: Promise.resolve()
+				.then(() => fn(controller.signal))
+				.finally(() => {
+					if (coalescedInFlight.get(key) === created) coalescedInFlight.delete(key);
+				}),
+		};
+		coalescedInFlight.set(key, created);
+		entry = created;
+	}
+	const active = entry;
+	active.waiters++;
+	let released = false;
+	const release = (aborted: boolean, reason?: unknown) => {
+		if (released) return;
+		released = true;
+		if (--active.waiters <= 0 && aborted && !active.controller.signal.aborted) active.controller.abort(reason);
+	};
+	if (!signal) return active.promise.finally(() => release(false));
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => {
+			release(true, signal.reason);
+			reject(abortError(signal));
+		};
+		const settle = (done: () => void) => {
+			signal.removeEventListener("abort", onAbort);
+			release(false);
+			done();
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		active.promise.then(
+			(v) => settle(() => resolve(v)),
+			(e) => settle(() => reject(e)),
+		);
+	});
+}
 
 function requestDeadline(ms: number, signal?: AbortSignal) {
 	const timeout = new AbortController();
@@ -454,7 +514,7 @@ export class SystemOneReviewer {
 		const imageRequest = vision ? await encodeSystemOneImageRequest(safeRequest) : undefined;
 		signal?.throwIfAborted();
 		const requestSha256 = sha256Hex(body);
-		const execute = async (): Promise<SystemOneEvaluationRecord> => {
+		const execute = async (execSignal: AbortSignal | undefined): Promise<SystemOneEvaluationRecord> => {
 			const receipts: SystemOneReceipt[] = [];
 			// A receipt the sink does not record stays unrecorded for its owner to retry; the answer it priced is still returned.
 			const recordReceipt = (lease: SystemOneUsageLease, payload: TypeSafeUsageReceipt): SystemOneReceipt => {
@@ -476,7 +536,7 @@ export class SystemOneReviewer {
 				};
 			};
 			const deadlineMs = resolveSystemOneDeadlineMs(meta?.tier ?? "gating", meta?.timeoutMs);
-			const combined = requestDeadline(deadlineMs, signal);
+			const combined = requestDeadline(deadlineMs, execSignal);
 			const started = Date.now();
 			let attempts = 0;
 			const transportAttempts: SystemOneTransportAttempt[] = [];
@@ -689,12 +749,12 @@ export class SystemOneReviewer {
 				lease?.release();
 			}
 		};
-		if (!vision && !budget && !onRequestAdmitted && !onResponse && !signal) {
+		if (!vision && !budget && !onRequestAdmitted && !onResponse) {
 			const coalesceKey = prepared?.programHash
 				? `${endpoint}\0${prepared.programHash}\0${prepared.stateHash}`
 				: `${endpoint}\0${requestSha256}`;
-			return coalesceTypeSafeRequest(coalesceKey, execute);
+			return coalesceWithSignal(coalesceKey, signal, (sharedSignal) => execute(sharedSignal));
 		}
-		return execute();
+		return execute(signal);
 	}
 }

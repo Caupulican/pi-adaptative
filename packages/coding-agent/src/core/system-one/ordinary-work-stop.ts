@@ -163,16 +163,22 @@ interface OrdinaryStopJudgePorts {
 	): Promise<{ answers: Readonly<Record<string, unknown>>; seal(result: string): void }>;
 }
 
-function priorJudgesEnabled(override?: boolean): boolean {
+export interface OrdinaryStopJudgeOptions {
+	readonly enablePriorJudges?: boolean;
+	readonly getEnablePriorJudges?: () => boolean | undefined;
+}
+
+function priorJudgesEnabled(options?: OrdinaryStopJudgeOptions): boolean {
+	const override = options?.getEnablePriorJudges?.() ?? options?.enablePriorJudges;
 	return override ?? process.env.PI_DISABLE_PRIOR_JUDGES !== "1";
 }
 
 export class OrdinaryWorkStopJudge {
 	private readonly ports: OrdinaryStopJudgePorts;
-	private readonly enablePriorJudges?: boolean;
-	constructor(ports: OrdinaryStopJudgePorts, options?: { readonly enablePriorJudges?: boolean }) {
+	private readonly options?: OrdinaryStopJudgeOptions;
+	constructor(ports: OrdinaryStopJudgePorts, options?: OrdinaryStopJudgeOptions) {
 		this.ports = ports;
-		this.enablePriorJudges = options?.enablePriorJudges;
+		this.options = options;
 	}
 
 	async classify(text: string, signal?: AbortSignal): Promise<boolean | undefined> {
@@ -181,7 +187,7 @@ export class OrdinaryWorkStopJudge {
 	}
 
 	async assessReportingRequirement(text: string, signal?: AbortSignal): Promise<ReportingRequirementClassification> {
-		if (!priorJudgesEnabled(this.enablePriorJudges)) return "unavailable";
+		if (!priorJudgesEnabled(this.options)) return "unavailable";
 		if (signal?.aborted || !text.trim() || text.length > OWNER_REQUEST_CHARACTERS || this.ports.redact(text) !== text)
 			return "unavailable";
 		const { answers, seal } = await this.ports.evaluate("reporting_requirement", { preference: text }, [], signal);
@@ -193,7 +199,7 @@ export class OrdinaryWorkStopJudge {
 	async assess(evidence: OrdinaryWorkStopEvidence, signal?: AbortSignal) {
 		const state = ordinaryStopState(evidence, this.ports.redact);
 		if (!state) return { judgment: "unverified" as const, state };
-		if (!priorJudgesEnabled(this.enablePriorJudges)) {
+		if (!priorJudgesEnabled(this.options)) {
 			return {
 				judgment: "unverified" as const,
 				provisionalReportingReview: false,

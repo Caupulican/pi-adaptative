@@ -907,6 +907,7 @@ export function createSessionProviderRequestContext(
 		getGoalState: owners.getGoalState,
 		previewTaskStepsContext: () => captureSessionTaskStepsContext(owners.sessionManager),
 		skillVault,
+		skillDiscovery: skillVault,
 		discoverTurnSkillHeaders: (prompt, signal) => skillVault.discoverForTurnPrompt(prompt, { signal }),
 		onSkillHeadersUpdated: owners.onSkillHeadersUpdated,
 		getGoalTurnContext: () => goals.getGoalTurnContext(),

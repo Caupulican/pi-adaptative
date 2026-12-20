@@ -42,6 +42,11 @@ import { type HostEventSubscriptionInput, parseHostEventSubscriptions } from "..
 import { disposeShellExecutionSessionAndWait } from "../execution/bash-execution-port.ts";
 import { mapToolNamesForPlatform, STABLE_SHELL_TOOL_NAME } from "../execution/default-tool-surface.ts";
 import { createLaneToolSurface } from "../execution/lane-tool-surface.ts";
+import {
+	applyOrchestratorProfilePolicy,
+	type CompiledOrchestratorProfile,
+	hasProfileIndependenceConflict,
+} from "../execution/swarm/orchestrator-profile-compiler.ts";
 import { chooseHostRouteProfile, MAX_ROUTE_CHOICE_REQUEST_CHARACTERS } from "../expert-routing/system-one-choice.ts";
 import { exhaustedTaskFitReason, type WorkerTaskFitVerdict } from "../expert-routing/worker-task-fit-exits.ts";
 import { formatWorkerTaskFitnessFailure } from "../expert-routing/worker-task-fitness.ts";
@@ -364,6 +369,8 @@ export interface WorkerDelegationControllerDeps extends ParentExecutionContext {
 	observeHarnessNotice?(kind: HarnessNoticeKind, read: () => HarnessNoticeObservation | undefined): boolean;
 	/** Optional per-key warm specialist pool cap (e.g. from the active compiled OrchestratorProfileV2). */
 	getWarmSpecialistLimit?(): number | undefined;
+	/** Optional active compiled OrchestratorProfileV2; supplies worker pins and independence checks. */
+	getCompiledOrchestratorProfile?(): CompiledOrchestratorProfile | undefined;
 }
 
 interface PreparedWorkerAttempt {
@@ -405,13 +412,7 @@ type InFlightWorkerLedger = {
 
 export type { WorkerDelegationResourceSnapshot } from "./worker-delegation-resource-snapshot.ts";
 
-/**
- * A worker resource release this controller retains for retry.
- * - `execution`: a physically settled run whose bookkeeping or project release failed. It still holds its specialist
- *   execution hold and project claim; the retry resumes from the failed steps, then releases the claim and the hold.
- * - `project`: a project claim released outside an execution (a cancelled child, a settled admission) whose release
- *   failed. Retained so the claim is not left to the next owner while this process still owns it.
- */
+/** A worker resource release retained for retry: `execution` holds specialist/project claims until failed steps clear; `project` retains a failed claim release. */
 type RetainedWorkerRelease =
 	| {
 			readonly kind: "execution";
@@ -476,35 +477,18 @@ export class WorkerDelegationController {
 	private readonly notifications: WorkerNotificationCoordinator;
 	private readonly scheduler: WorkerDispatchScheduler;
 	private readonly laneAbortControllers = new Map<string, AbortController>();
-	/**
-	 * Attempts admission already cleared past the local-foreground hold. Preflight finishes after the
-	 * clearance, so a foreground turn that began in between must not park an attempt that was admitted
-	 * while the foreground was idle. Dropped when the attempt starts running.
-	 */
+	/** Attempts cleared past the local-foreground hold before preflight finishes; dropped when running starts. */
 	private readonly foregroundHoldCleared = new Set<string>();
 	private readonly shellSessionKeys = new Set<string>();
 	/** Sole logical-agent control/mailbox owner; execution only calls its narrow delivery hooks. */
 	private readonly agentControl: WorkerAgentControlCoordinator;
 	readonly modelHandoffs: WorkerModelHandoffCoordinator;
 	private readonly publishedTerminalAttemptIds = new Set<string>();
-	/**
-	 * Specialists whose execution has not fully released its resources yet. An entry is added before
-	 * the attempt runs and removed only after the execution `finally` has awaited
-	 * `toolSurface.dispose()`, so it outlives the durable terminal, the in-flight ledger entry and the
-	 * lane abort controller -- all of which are cleared earlier. Every entrance (start, runOnce,
-	 * explicit control, mailbox reconciliation) consults this one set; it schedules nothing.
-	 */
+	/** Specialists still holding execution resources until `finally` finishes `toolSurface.dispose()`. */
 	private readonly executingSpecialistIds = new Map<string, number>();
-	/**
-	 * Releases that failed while this owner is live, keyed `execution:<attemptId>` or `project:<agentId>`. Their retry
-	 * backs off on the write-reservation release timers; a success wakes the mailbox turns, waits and queued starts
-	 * that were waiting for the specialist. Shutdown gives them one last pass.
-	 */
+	/** Failed releases retried on write-reservation timers and once more at shutdown (`execution:<attemptId>` / `project:<agentId>`). */
 	private readonly retainedReleases: RetainedReleases<RetainedWorkerRelease>;
-	/**
-	 * Specialists whose physically settled run kept its hold because a release no retry can repeat failed (the tool
-	 * surface's disposal, a fenced reservation release). Their hold stays until shutdown; a refused start names this cause.
-	 */
+	/** Settled specialists retaining their hold until shutdown after a non-retryable release failure. */
 	private readonly abandonedReleaseCauses = new Map<string, string>();
 	/** Retired workers' worktree lane releases in flight; shutdown joins them before their retained retries' last pass. */
 	private readonly laneReleaseTasks = new Set<Promise<void>>();
@@ -969,11 +953,7 @@ export class WorkerDelegationController {
 		);
 	}
 
-	/**
-	 * One retry of a retained release. An execution resumes from its failed bookkeeping steps, then releases its
-	 * project claim and finally its hold; a step that throws keeps the rest for the next retry. A project release
-	 * that an execution or a newer attempt owns now is superseded.
-	 */
+	/** Retry a retained release from its failed bookkeeping steps (or release a superseded project claim). */
 	private retryRetainedRelease(release: RetainedWorkerRelease): ReleaseAttemptResult {
 		if (release.kind === "project")
 			return this.releaseSettledProjectContextOrThrow(release.agentId, undefined, false);
@@ -986,10 +966,7 @@ export class WorkerDelegationController {
 		return "released";
 	}
 
-	/**
-	 * Why a settled specialist still holds its execution resources, when a release failure is the reason; the cause is
-	 * one bounded line, as every refusal and receipt that names it reports it.
-	 */
+	/** Bounded cause why a settled specialist still holds execution resources after a release failure. */
 	private specialistReleaseHold(agentId: string): { kind: "retained" | "abandoned"; cause: string } | undefined {
 		const retained = this.retainedReleases
 			.entriesSnapshot()
@@ -1154,11 +1131,7 @@ export class WorkerDelegationController {
 		return this.outcomeFollowUp.hasActivity;
 	}
 
-	/**
-	 * Ends a running lane the host stopped, with what the host itself knows: the files the worker
-	 * changed before it stopped and what it spent. The worker never got to speak, so the summary says
-	 * so and the parent is not left to guess what a cancelled worker touched.
-	 */
+	/** End a host-stopped running lane using observed changed files and spend. */
 	private persistCancelledClaim(
 		laneId: string,
 		ledger: InFlightWorkerLedger,
@@ -1521,15 +1494,17 @@ export class WorkerDelegationController {
 		return this.providerLimitStore.read(key) !== undefined;
 	}
 
-	/**
-	 * The model a fresh worker for `role` would run on now, by the same choice admission makes: the
-	 * owner's pin for the role, else account routing, else the foreground model. A route's executor
-	 * choice prices the worker on it.
-	 */
+	private effectiveModelPinPolicy(): WorkerModelPinPolicy {
+		const base = this.deps.getSettingsManager().getWorkerModelPinPolicy();
+		const profile = this.deps.getCompiledOrchestratorProfile?.();
+		return profile ? applyOrchestratorProfilePolicy(profile, { modelPinPolicy: base }).modelPinPolicy : base;
+	}
+
+	/** The model a fresh worker for `role` would run on now: owner/profile pin, account routing, or foreground model. */
 	previewWorkerModel(role: WorkerRole = "implementer"): Model<Api> | undefined {
 		const foregroundModel = this.deps.getModel();
 		if (!foregroundModel) return undefined;
-		const modelPinPolicy = this.deps.getSettingsManager().getWorkerModelPinPolicy();
+		const modelPinPolicy = this.effectiveModelPinPolicy();
 		return previewWorkerModel({
 			foregroundModel,
 			pin: resolveWorkerModelPin(modelPinPolicy, role)?.binding,
@@ -1541,13 +1516,7 @@ export class WorkerDelegationController {
 		});
 	}
 
-	/**
-	 * Whether a fresh root `delegate` call granting knowledge would be admitted under the owner's current policy: the
-	 * shipment admission resolves now (the configured default profile, else the session-derived surface; YOLO
-	 * included) for a request naming the memory read tool, as a knowledge grant must, then the same plan predicate
-	 * admission applies. A lane with no profile of its own (an externally managed member) inherits this rule. A
-	 * policy that cannot be resolved grants nothing.
-	 */
+	/** Whether a fresh root `delegate` call granting knowledge would be admitted under current policy. */
 	previewWorkerReadsKnowledge(): boolean {
 		const settings = this.deps.getSettingsManager().getWorkerDelegationSettings();
 		let base: ResolvedWorkerProfile | undefined;
@@ -1801,9 +1770,7 @@ export class WorkerDelegationController {
 		if (!this.deps.isDelegateToolActive()) return { ok: false, skipReason: "delegate_tool_inactive" };
 		const settings = this.deps.getSettingsManager().getWorkerDelegationSettings();
 		if (!settings.enabled) return { ok: false, skipReason: "worker_delegation_disabled" };
-		const modelPinPolicy = pinnedContract
-			? ({ status: "absent" } as const)
-			: this.deps.getSettingsManager().getWorkerModelPinPolicy();
+		const modelPinPolicy = pinnedContract ? ({ status: "absent" } as const) : this.effectiveModelPinPolicy();
 		if (modelPinPolicy.status === "invalid") return { ok: false, skipReason: "worker_model_pins_invalid" };
 		const parentAgent = request.parentAgentId ? this.lifecycle.getAgent(request.parentAgentId) : undefined;
 		if (request.parentAgentId && !parentAgent) return { ok: false, skipReason: "orchestration_parent_agent_unknown" };
@@ -1917,6 +1884,19 @@ export class WorkerDelegationController {
 		if (this.deps.isModelAllowed?.(shipment.model) === false) {
 			return { ok: false, skipReason: "worker_model_disallowed" };
 		}
+		const activeProfile = this.deps.getCompiledOrchestratorProfile?.();
+		if (
+			activeProfile &&
+			excludeLeadModels.length > 0 &&
+			hasProfileIndependenceConflict(
+				activeProfile,
+				effectiveRole,
+				shipment.model.provider,
+				excludeLeadModels.map((item) => item.provider),
+			)
+		) {
+			return { ok: false, skipReason: "independent_verifier_provider_collision" };
+		}
 		if (parentContract) {
 			const narrowed = narrowWorkerShipmentContext(shipment, parentContract.worker);
 			if (!narrowed.ok) return narrowed;
@@ -1954,6 +1934,15 @@ export class WorkerDelegationController {
 		}
 		if (verifierShipment && this.deps.isModelAllowed?.(verifierShipment.model) === false) {
 			return { ok: false, skipReason: "independent_verifier_unavailable:worker_model_disallowed" };
+		}
+		if (
+			verifierShipment &&
+			activeProfile &&
+			hasProfileIndependenceConflict(activeProfile, verifierShipment.profile.role, verifierShipment.model.provider, [
+				shipment.model.provider,
+			])
+		) {
+			return { ok: false, skipReason: "independent_verifier_unavailable:provider_collision" };
 		}
 		const capability = configuredModelCapabilityProfile(shipment.model, this.deps.getSettingsManager());
 		if (!capability.backgroundLanesEnabled) {
@@ -3992,7 +3981,7 @@ export class WorkerDelegationController {
 			const current = this.resolveWorkerAdmission(request);
 			const binding = prior.executionContract?.worker.modelBinding;
 			const model = binding ? this.deps.getModelRegistry().find(binding.provider, binding.modelId) : undefined;
-			const modelPinPolicy = this.deps.getSettingsManager().getWorkerModelPinPolicy();
+			const modelPinPolicy = this.effectiveModelPinPolicy();
 			if (
 				current.ok &&
 				binding &&

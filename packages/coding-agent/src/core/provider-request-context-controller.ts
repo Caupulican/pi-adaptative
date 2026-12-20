@@ -116,7 +116,8 @@ export interface ProviderRequestContextControllerDeps {
 	getGoalTurnContext?(): GoalTurnContext | undefined;
 	/** Why automatic continuation is stopped for a lasting reason, in one sentence for the model; undefined while it is not. */
 	getGoalAutoContinueNote?(): string | undefined;
-	skillVault?: Pick<SkillVaultController, "captureRequestContext" | "acceptRequestContext">;
+	skillVault?: Pick<SkillVaultController, "captureRequestContext" | "acceptRequestContext"> &
+		Partial<Pick<SkillDiscovery, "restoreSkillHeaders">>;
 	skillDiscovery?: Pick<SkillDiscovery, "previewSkillHeaders" | "restoreSkillHeaders">;
 	/** Only a worker with a reply broker can recover an open request after its original row is summarized. */
 	openReplyCount?: () => number;
@@ -402,9 +403,10 @@ export class ProviderRequestContextController {
 			carriedSubset.length === 0 ? messages : [...carriedSubset, ...messages];
 		const recorded = recordedTransientKinds(requestRecords);
 		const recordedHeaders = wire.discoveredSkillRecords ?? recorded;
-		this.deps.skillDiscovery?.restoreSkillHeaders((id) =>
-			recordedHeaders.get(DISCOVERED_SKILL_RECORD_KIND_PREFIX + id),
-		);
+		const restoreHeaders =
+			this.deps.skillDiscovery?.restoreSkillHeaders.bind(this.deps.skillDiscovery) ??
+			this.deps.skillVault?.restoreSkillHeaders?.bind(this.deps.skillVault);
+		restoreHeaders?.((id) => recordedHeaders.get(DISCOVERED_SKILL_RECORD_KIND_PREFIX + id));
 		// The view's facts come from one pass over the view, run by the first question that reaches the view and reused for the
 		// rest of this plan. A plan that asks neither question (a granted authority, no directory to judge) runs no pass.
 		let viewScan: RequestViewScan | undefined;

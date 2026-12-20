@@ -29,6 +29,18 @@ import { GoalTokenBudgetParseError, parseExplicitGoalStartAuthority } from "./na
 /** The tail of the previous assistant answer a short reply ("yes, do that") may refer to. */
 const PREVIOUS_ANSWER_CHARACTERS = 1_500;
 
+const BARE_ACK_RE =
+	/^(?:ok|okay|k|kk+|yes|no|yep|yeah|yup|nope|nah|thanks?|thank\s+you|done|lgtm|sure|fine|alright|cool|nice|great|awesome|perfect|got\s+it|understood|sounds\s+good|sim|n[aã]o|obrigad[oa]|valeu|blz|beleza|bye|tchau|lol|haha|hehe|hmm+)[.!?\s]*$/iu;
+const SHORT_INFORMATIONAL_QUESTION_RE =
+	/^(?:what|why|when|where|who|which|how\s+(?:does|do|did|is|are|was|were|to\b)|is|are|was|were|does|did|o\s+que|qual|quais|como\s+(?:funciona|é|s[aã]o|fazer)|quando|onde|por\s+que|quem|quanto)\b[^;\n?]*\?$/iu;
+
+function isTrivialNonGoalMessage(typed: string): boolean {
+	const trimmed = typed.trim();
+	if (!trimmed) return true;
+	if (BARE_ACK_RE.test(trimmed)) return true;
+	return trimmed.length <= 120 && SHORT_INFORMATIONAL_QUESTION_RE.test(trimmed);
+}
+
 export const OWNER_GOAL_INTENT_PROGRAM = {
 	schema_version: "2.0",
 	program_id: "S1-OWNER-GOAL-INTENT",
@@ -129,7 +141,7 @@ export class OwnerGoalIntent {
 	 */
 	noteDelivered(words: OwnerWords, entryId: string, previousAnswer: AssistantMessage | undefined): void {
 		this.latestOwnerEntryId = entryId;
-		if (greetingWorkRefusal(words)) return;
+		if (greetingWorkRefusal(words) || isTrivialNonGoalMessage(ownerTypedText(words))) return;
 		const request = ownerRequestForJudge(words);
 		const objective = objectiveOf(words);
 		if (request === undefined || objective === undefined || statesGoalExplicitly(ownerTypedText(words))) return;
@@ -221,6 +233,12 @@ export class OwnerGoalIntent {
 	): Promise<OwnerGoalIntentExit> {
 		const bounded = previousAnswer.slice(-PREVIOUS_ANSWER_CHARACTERS);
 		let evaluation: OperationEvaluation;
+		const options: Parameters<typeof evaluateGoalJudgment>[3] & { readonly tier: "advisory" } = {
+			consequence: "medium",
+			signal: this.closing.signal,
+			occupancy: "background",
+			tier: "advisory",
+		};
 		try {
 			evaluation = await evaluateGoalJudgment(
 				engine,
@@ -236,11 +254,7 @@ export class OwnerGoalIntent {
 						: {}),
 				},
 				// Detached from the turn, so it never holds the foreground: a turn that waits for the session to go idle does not wait for it.
-				{
-					consequence: "medium",
-					signal: this.closing.signal,
-					occupancy: "background",
-				},
+				options,
 			);
 		} catch (error) {
 			// An outage starts no goal, and the owner is told once per session.

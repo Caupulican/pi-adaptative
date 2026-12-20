@@ -54,6 +54,7 @@ import type { ThinkingLevel } from "../../kernel/index.ts";
 import { modelsForDisplay } from "../../presentation/model-catalog.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
 import { FitnessRoleSelectorComponent } from "./components/fitness-role-selector.ts";
+import { presentInspectionReport } from "./components/inspection-overlay.ts";
 import {
 	MODEL_ROUTER_THINKING_INHERIT_VALUE,
 	ModelRouterThinkingSelectorComponent,
@@ -136,61 +137,52 @@ function getNeedleRuntime(): NeedleRuntime {
 	return new NeedleRuntime({ agentDir: getAgentDir() });
 }
 
-/** /models — USER-invoked local model lifecycle (never a model-invokable tool): list/add/remove/stop per local-model-lifecycle-design.md. Removal is explicit-only with full disclosure; a pasted install command is parsed for its ref, never executed. */
+/** /models — USER-invoked local model lifecycle (list/add/remove/stop); removal requires explicit confirm. */
 export async function handleModelsCommand(host: LocalModelHost, argsText: string): Promise<void> {
 	const words = interfaceText().localModels.models;
 	const [action = "list", ...rest] = argsText.split(/\s+/).filter(Boolean);
 	try {
-		if (action === "suggest" || action === "suggestions") {
-			showModelSuggestionSelector(host);
-			return;
-		}
+		if (action === "suggest" || action === "suggestions") return showModelSuggestionSelector(host);
 		if (action === "stop") {
 			const stopped = host.session.getLocalRuntime().stop();
 			let stoppedTransformers = 0;
-			for (const model of host.modelRegistry
-				.getAll()
-				.filter((entry) => entry.provider === HF_TRANSFORMERS_PROVIDER)) {
-				if (host.session.getTransformersRuntime(model.id, model.baseUrl).stop().stopped) stoppedTransformers++;
-			}
-			// Only touch the prism runtime when a pi-managed prism model is actually registered —
-			// never construct/stop it on a session that never used one. isPiManagedPrismLlamaCppModel
-			// is the SAME discriminator the readiness gate uses, so this never reaches for a user's own
-			// hand-configured llama-cpp entry (e.g. the built-in llama-cpp/local catalog model).
-			const hasPiManagedPrismModel = host.modelRegistry
-				.getAll()
-				.some((entry) => isPiManagedPrismLlamaCppModel(entry));
-			const stoppedPrism = hasPiManagedPrismModel && host.session.getPrismLlamaCppRuntime().stop().stopped;
-			const stoppedAny = stopped.stopped || stoppedTransformers > 0 || stoppedPrism;
-			host.showStatus(stoppedAny ? words.stopStopped(stoppedTransformers, stoppedPrism) : words.stopNone);
-			return;
+			for (const model of host.modelRegistry.getAll())
+				if (
+					model.provider === HF_TRANSFORMERS_PROVIDER &&
+					host.session.getTransformersRuntime(model.id, model.baseUrl).stop().stopped
+				)
+					stoppedTransformers++;
+			// Only touch the prism runtime when a pi-managed prism model is registered (never user's own llama-cpp entry).
+			const stoppedPrism =
+				host.modelRegistry.getAll().some(isPiManagedPrismLlamaCppModel) &&
+				host.session.getPrismLlamaCppRuntime().stop().stopped;
+			return host.showStatus(
+				stopped.stopped || stoppedTransformers > 0 || stoppedPrism
+					? words.stopStopped(stoppedTransformers, stoppedPrism)
+					: words.stopNone,
+			);
 		}
-
 		if (action === "import") {
-			const imported = host.session.getLocalRuntime().importUserModels();
-			host.showStatus(
+			const imp = host.session.getLocalRuntime().importUserModels();
+			return host.showStatus(
 				words.imported({
-					sourceDir: imported.sourceDir,
-					targetDir: imported.targetDir,
-					manifests: imported.manifestsImported,
-					hardlinked: imported.blobsHardlinked,
-					copied: imported.blobsCopied,
-					skipped: imported.blobsSkipped + imported.manifestsSkipped,
+					sourceDir: imp.sourceDir,
+					targetDir: imp.targetDir,
+					manifests: imp.manifestsImported,
+					hardlinked: imp.blobsHardlinked,
+					copied: imp.blobsCopied,
+					skipped: imp.blobsSkipped + imp.manifestsSkipped,
 				}),
 			);
-			return;
 		}
-
 		if (action === "needle") {
 			if (rest.length === 0) {
 				host.showStatus(words.needleUsage);
 				host.showStatus(words.needleToolsHint);
 				return;
 			}
-			await runNeedleQuery(host, rest);
-			return;
+			return await runNeedleQuery(host, rest);
 		}
-
 		if (action === "add") {
 			const rawRef = rest.join(" ");
 			if (!rawRef) {
@@ -198,51 +190,36 @@ export async function handleModelsCommand(host: LocalModelHost, argsText: string
 				host.showStatus(words.addSuggestHint);
 				return;
 			}
-			await addModel(host, rawRef);
-			return;
+			return await addModel(host, rawRef);
 		}
-
 		if (action === "remove" || action === "unregister" || action === "uninstall" || action === "purge") {
-			const ref = rest[0];
-			const confirmed = rest[1] === "confirm";
-			if (!ref) {
-				host.showStatus(words.removalUsage(action));
-				return;
-			}
-			const uninstall = action === "uninstall" || action === "purge";
+			const [ref, confirm] = rest;
+			if (!ref) return host.showStatus(words.removalUsage(action));
+			const confirmed = confirm === "confirm";
 			const source = normalizeModelSource(ref);
-			if (source.type === "transformers" || source.type === "prism-llamacpp") {
-				removeManagedModel(host, source.modelId, source.type, uninstall, confirmed);
-			} else if (source.type === "needle") {
-				await removeNeedleModel(host, confirmed);
-			} else {
-				await removeLocalModel(host, ref, confirmed);
-			}
-			return;
+			if (source.type === "transformers" || source.type === "prism-llamacpp")
+				return removeManagedModel(
+					host,
+					source.modelId,
+					source.type,
+					action === "uninstall" || action === "purge",
+					confirmed,
+				);
+			return source.type === "needle"
+				? await removeNeedleModel(host, confirmed)
+				: await removeLocalModel(host, ref, confirmed);
 		}
-
 		if (action === "uninstall-runtime") {
-			const runtime = rest[0];
-			const confirmed = rest[1] === "confirm";
-			if (!runtime) {
-				host.showStatus(words.uninstallRuntimeUsage);
-				return;
-			}
-			await uninstallRuntime(host, runtime, confirmed);
-			return;
+			if (!rest[0]) return host.showStatus(words.uninstallRuntimeUsage);
+			return await uninstallRuntime(host, rest[0], rest[1] === "confirm");
 		}
-
 		if (action === "enable" || action === "disable") {
 			const runtime = rest[0];
-			if (runtime !== "ollama" && runtime !== "llamacpp" && runtime !== "transformers") {
-				host.showStatus(words.enableUsage(action));
-				return;
-			}
+			if (runtime !== "ollama" && runtime !== "llamacpp" && runtime !== "transformers")
+				return host.showStatus(words.enableUsage(action));
 			host.settingsManager.setLocalRuntimeEnabled(runtime, action === "enable");
-			host.showStatus(words.runtimeEnabled(runtime, action === "enable"));
-			return;
+			return host.showStatus(words.runtimeEnabled(runtime, action === "enable"));
 		}
-
 		await listLocalModels(host);
 	} catch (error) {
 		host.showError(error instanceof Error ? error.message : String(error));
@@ -323,7 +300,7 @@ async function listLocalModels(host: LocalModelHost): Promise<void> {
 		...(transformersLines.length > 0 ? [words.transformersHeader, ...transformersLines] : []),
 		words.listCommands,
 	];
-	for (const line of lines) host.showStatus(line);
+	presentInspectionReport(host.session, host.ui, "/models", lines.join("\n"), (body) => host.showStatus(body));
 }
 
 async function addLocalModel(host: LocalModelHost, pullRef: string, preselectRole?: FitnessRole): Promise<void> {
@@ -359,50 +336,26 @@ async function addTransformersModel(host: LocalModelHost, modelId: string, prese
 	let status = await runtime.detect();
 	if (!status.runtimeInstalled) {
 		host.showStatus(words.installingTransformers(modelId, String(status.venvDir)));
-		const installed = await runtime.installManaged((progress) =>
-			host.showStatus(words.progress("transformers", progress)),
-		);
-		if (!installed.ok) {
-			host.showStatus(words.transformersInstallFailed(String(installed.error)));
-			return;
-		}
+		const installed = await runtime.installManaged((p) => host.showStatus(words.progress("transformers", p)));
+		if (!installed.ok) return void host.showStatus(words.transformersInstallFailed(String(installed.error)));
 		status = await runtime.detect();
 	}
-	if (!status.runtimeInstalled) {
-		host.showStatus(words.transformersUnavailable(String(status.venvDir)));
-		return;
-	}
-
-	const downloaded = await runtime.downloadModel((progress) =>
-		host.showStatus(words.progress(modelId, String(progress))),
-	);
-	if (!downloaded.ok) {
-		host.showStatus(words.downloadFailed(String(downloaded.error)));
-		return;
-	}
-
+	if (!status.runtimeInstalled) return void host.showStatus(words.transformersUnavailable(String(status.venvDir)));
+	const downloaded = await runtime.downloadModel((p) => host.showStatus(words.progress(modelId, String(p))));
+	if (!downloaded.ok) return void host.showStatus(words.downloadFailed(String(downloaded.error)));
 	const started = await runtime.start();
 	if (!started.started && started.reason !== "already_running") {
 		harnessLog.debug("ui", "the Transformers sidecar did not start", { reason: started.reason });
-		host.showStatus(words.sidecarStartFailed(plainLabel(String(started.reason))));
-		return;
+		return void host.showStatus(words.sidecarStartFailed(plainLabel(String(started.reason))));
 	}
-
-	const registration = registerTransformersModel({
-		agentDir: getAgentDir(),
-		modelId,
-		baseUrl: runtime.baseUrl,
-	});
-	if (!registration.ok) {
-		reportRefusedRegistration(host, registration, words.notAutoRegistered);
-		return;
-	}
+	const registration = registerTransformersModel({ agentDir: getAgentDir(), modelId, baseUrl: runtime.baseUrl });
+	if (!registration.ok) return void reportRefusedRegistration(host, registration, words.notAutoRegistered);
 	host.modelRegistry.refresh();
 	host.showStatus(words.registeredAs(modelId, `${HF_TRANSFORMERS_PROVIDER}/${modelId}`));
 	await runFitnessAndAssign(host, `${HF_TRANSFORMERS_PROVIDER}/${modelId}`, preselectRole);
 }
 
-/** Zero-setup pipeline for a curated prism llama.cpp model (Bonsai-27B): install the pinned prism llama.cpp runtime (prebuilt release download, no compiler needed), ensure both GGUF files and start llama-server (see `ensurePrismModelFilesThenServe`), register the model, then probe fitness. Mirrors addTransformersModel's shape — each stage checks its own `{ ok }`/ `{ runtimeInstalled }` result and stops with an honest status message on failure; nothing continues past a failed stage. */
+/** Zero-setup pipeline for a curated prism llama.cpp model: install runtime, ensure GGUFs, serve, register, probe. */
 async function addPrismLlamaCppModel(
 	host: LocalModelHost,
 	descriptor: PrismModelDescriptor,
@@ -415,20 +368,13 @@ async function addPrismLlamaCppModel(
 	let status = await runtime.detect();
 	if (!status.runtimeInstalled) {
 		host.showStatus(words.installingPrism(descriptor.displayName, runtime.runtimeDir()));
-		const installed = await runtime.installManaged((progress) =>
-			host.showStatus(words.progress("prism-llamacpp", String(progress))),
+		const installed = await runtime.installManaged((p) =>
+			host.showStatus(words.progress("prism-llamacpp", String(p))),
 		);
-		if (!installed.ok) {
-			host.showStatus(words.prismInstallFailed(String(installed.error)));
-			return;
-		}
+		if (!installed.ok) return void host.showStatus(words.prismInstallFailed(String(installed.error)));
 		status = await runtime.detect();
 	}
-	if (!status.runtimeInstalled) {
-		host.showStatus(words.prismUnavailable(runtime.runtimeDir()));
-		return;
-	}
-
+	if (!status.runtimeInstalled) return void host.showStatus(words.prismUnavailable(runtime.runtimeDir()));
 	const numCtx = derivePrismLlamaCppNumCtx(totalmem());
 	const served = await ensurePrismModelFilesThenServe(
 		runtime,
@@ -443,10 +389,8 @@ async function addPrismLlamaCppModel(
 				: served.stage === "mmproj-download"
 					? words.visionDownloadFailed
 					: words.llamaServerStartFailed;
-		host.showStatus(`${label}: ${served.error}`);
-		return;
+		return void host.showStatus(`${label}: ${served.error}`);
 	}
-
 	const registration = registerPrismLlamaCppModel({
 		agentDir: getAgentDir(),
 		modelId,
@@ -454,10 +398,7 @@ async function addPrismLlamaCppModel(
 		contextWindow: numCtx,
 		servedContextWindow: numCtx,
 	});
-	if (!registration.ok) {
-		reportRefusedRegistration(host, registration, words.servedNotRegistered);
-		return;
-	}
+	if (!registration.ok) return void reportRefusedRegistration(host, registration, words.servedNotRegistered);
 	host.modelRegistry.refresh();
 	host.showStatus(words.registeredAs(descriptor.displayName, `${PRISM_LLAMACPP_PROVIDER}/${modelId}`));
 	await runFitnessAndAssign(host, `${PRISM_LLAMACPP_PROVIDER}/${modelId}`, preselectRole);
@@ -623,7 +564,7 @@ async function uninstallRuntime(host: LocalModelHost, runtimeName: string, confi
 	host.showStatus(words.unknownRuntime(runtimeName));
 }
 
-/** Zero-setup pipeline for needle (see needle-runtime.ts): a standalone 26M-parameter function-call test bench, NOT a chat/executor/lane model — no OpenAI-compatible endpoint, no models.json registration, no /fitness probe. Install the pinned needle clone+venv (menu pick = consent, same doctrine as the Transformers/prism precedents), download and sha256-verify the pickle checkpoint (never called implicitly by installManaged — see the module's SECURITY note: the checkpoint is a pickle file, arbitrary code execution on load by construction, so this is deliberately a separate consent-adjacent step, not folded into install), then run its own smoke test as the honest post-install verification. Each stage checks its own `{ ok }` result and stops with a stage-tagged status on failure; nothing continues past a failed stage. */
+/** Zero-setup pipeline for needle (26M function-call bench; no registration or /fitness probe). */
 async function addNeedleModel(host: LocalModelHost): Promise<void> {
 	const words = interfaceText().localModels.models;
 	const runtime = getNeedleRuntime();
@@ -666,7 +607,7 @@ async function addNeedleModel(host: LocalModelHost): Promise<void> {
 	);
 }
 
-/** Wipe pi's needle runtime (clone+venv) and downloaded checkpoint. Unlike the other /models remove flows, there is no models.json entry or fitness report to drop (needle never registers as a model — see the roster entry's rationale) and no server process to stop (every needle invocation is a one-shot runCommand call — see needle-runtime.ts's `dispose()` doc comment); removal is purely deleting the two pi-owned directories. needle-runtime.ts exposes no delete method of its own (its public surface is detect/installManaged/downloadWeights/runFunctionCall/smokeTest/dispose), so this deletes directly via the runtime's own path-derivation methods. */
+/** Delete pi's needle runtime and checkpoint directories (no models.json entry or server process). */
 async function removeNeedleModel(host: LocalModelHost, confirmed: boolean): Promise<void> {
 	const words = interfaceText().localModels.models;
 	const runtime = getNeedleRuntime();
@@ -691,7 +632,7 @@ async function removeNeedleModel(host: LocalModelHost, confirmed: boolean): Prom
 	host.showStatus(words.needleRemoved(runtimeDir, modelsDir));
 }
 
-/** `/models needle <query> [tools-json]` — the actual test surface for needle (see the roster entry's rationale: there is no chat lane to probe it through). `tools-json`, when present, must be the LAST whitespace-split token and start with `[`/`{` (compact JSON, no embedded spaces) — anything else is treated as part of the query and the default smoke-test tool set is used. A fast `detect()`-based pre-check gives friendly install guidance without spawning a doomed process; `runFunctionCall`'s own not-installed/checkpoint-missing pre-flight is still the final honest backstop if state changes between the check and the call. */
+/** `/models needle <query> [tools-json]`: trailing compact JSON token overrides default smoke-test tools. */
 async function runNeedleQuery(host: LocalModelHost, args: string[]): Promise<void> {
 	const words = interfaceText().localModels.models;
 	if (args.length === 0) {
@@ -701,15 +642,8 @@ async function runNeedleQuery(host: LocalModelHost, args: string[]): Promise<voi
 
 	const runtime = getNeedleRuntime();
 	const status = await runtime.detect();
-	if (!status.installed) {
-		host.showStatus(words.needleNotInstalled);
-		return;
-	}
-	if (!status.checkpointPresent) {
-		host.showStatus(words.needleCheckpointMissing);
-		return;
-	}
-
+	if (!status.installed) return void host.showStatus(words.needleNotInstalled);
+	if (!status.checkpointPresent) return void host.showStatus(words.needleCheckpointMissing);
 	let tools: unknown = NEEDLE_SMOKE_TOOLS;
 	let toolsJsonParsed = false;
 	const last = args[args.length - 1];
@@ -722,19 +656,12 @@ async function runNeedleQuery(host: LocalModelHost, args: string[]): Promise<voi
 		}
 	}
 	const query = (toolsJsonParsed ? args.slice(0, -1) : args).join(" ");
-	if (!query.trim()) {
-		host.showStatus(words.needleUsage);
-		return;
-	}
-
+	if (!query.trim()) return void host.showStatus(words.needleUsage);
 	host.showStatus(words.needleRunning(query));
 	const startedAt = Date.now();
 	const result = await runtime.runFunctionCall({ query, tools });
 	const latencyMs = Date.now() - startedAt;
-	if (!result.ok) {
-		host.showStatus(words.needleCallFailed(latencyMs, result.error, result.rawOutput));
-		return;
-	}
+	if (!result.ok) return void host.showStatus(words.needleCallFailed(latencyMs, result.error, result.rawOutput));
 	host.showStatus(words.needleCall(latencyMs, result.call.name, JSON.stringify(result.call.arguments)));
 }
 
@@ -811,45 +738,25 @@ export function showFitnessModelSelector(host: LocalModelHost): void {
 	});
 }
 
-/** Resolve the routed model's supported thinking levels for a fitness-assignment flow, with a safe fallback. */
 function getModelThinkingLevels(
 	modelRegistry: LocalModelCommandsModelSource | undefined,
 	modelRef: string,
 ): ThinkingLevel[] {
-	if (!modelRegistry) {
-		return [...MODEL_ROUTER_THINKING_FALLBACK_LEVELS];
-	}
-	const resolved = resolveCliModel({ cliModel: modelRef, modelRegistry });
-	if (!resolved.model) {
-		return [...MODEL_ROUTER_THINKING_FALLBACK_LEVELS];
-	}
-	return getSupportedThinkingLevels(resolved.model);
+	const model = modelRegistry && resolveCliModel({ cliModel: modelRef, modelRegistry }).model;
+	return model ? getSupportedThinkingLevels(model) : [...MODEL_ROUTER_THINKING_FALLBACK_LEVELS];
 }
 
-function getModelRouterThinkingField(role: FitnessRole): ModelRouterThinkingField | undefined {
-	if (role === "router-cheap") {
-		return "cheapThinking";
-	}
-	if (role === "router-medium") {
-		return "mediumThinking";
-	}
-	if (role === "router-expensive") {
-		return "expensiveThinking";
-	}
-	if (role === "executor") {
-		return "executorThinking";
-	}
-	return undefined;
-}
+const ROUTER_THINKING_FIELDS: Partial<Record<FitnessRole, ModelRouterThinkingField>> = {
+	"router-cheap": "cheapThinking",
+	"router-medium": "mediumThinking",
+	"router-expensive": "expensiveThinking",
+	executor: "executorThinking",
+};
 
 function promptForModelRouterThinking(host: RunFitnessHost, modelRef: string, role: FitnessRole): void {
-	const thinkingField = getModelRouterThinkingField(role);
-	if (!thinkingField) {
-		return;
-	}
-
-	const modelRegistry = host.modelRegistry;
-	const availableLevels = getModelThinkingLevels(modelRegistry, modelRef);
+	const thinkingField = ROUTER_THINKING_FIELDS[role];
+	if (!thinkingField) return;
+	const availableLevels = getModelThinkingLevels(host.modelRegistry, modelRef);
 	const settings = host.settingsManager.getModelRouterSettings();
 	const configuredThinking = settings[thinkingField];
 	const currentThinking =
@@ -969,38 +876,35 @@ function toolRoleFailure(role: FitnessRole, probe: ToolProbeResult | undefined):
 /** Persist a role assignment from the post-probe selector into the matching settings. */
 export function assignFitnessRole(host: AssignRoleHost, modelRef: string, role: FitnessRole): void {
 	const words = interfaceText().localModels.fitness;
-	if (role === "none") {
-		host.showStatus(words.roleNone(modelRef));
-		return;
-	}
+	if (role === "none") return void host.showStatus(words.roleNone(modelRef));
 	if (role === "curator") {
-		const current = host.settingsManager.getContextCurationSettings();
-		host.settingsManager.setContextCurationSettings({ ...current, enabled: true, model: modelRef });
-		host.showStatus(words.roleCurator(modelRef));
-		return;
-	}
-	if (role === "executor") {
-		const router = host.settingsManager.getModelRouterSettings();
-		host.settingsManager.setModelRouterSettings({ ...router, executorModel: modelRef });
-		const hint = router.enabled ? "" : words.routerDisabledHint;
-		host.showStatus(words.roleExecutor(modelRef, hint));
-		return;
+		host.settingsManager.setContextCurationSettings({
+			...host.settingsManager.getContextCurationSettings(),
+			enabled: true,
+			model: modelRef,
+		});
+		return void host.showStatus(words.roleCurator(modelRef));
 	}
 	if (role === "scout") {
 		host.settingsManager.setScoutSettings({ enabled: true, model: modelRef });
-		host.showStatus(words.roleScout(modelRef));
-		return;
+		return void host.showStatus(words.roleScout(modelRef));
 	}
 	const router = host.settingsManager.getModelRouterSettings();
 	const field =
-		role === "router-cheap"
-			? "cheapModel"
-			: role === "router-medium"
-				? "mediumModel"
-				: role === "router-expensive"
-					? "expensiveModel"
-					: "learningModel";
+		role === "executor"
+			? "executorModel"
+			: role === "router-cheap"
+				? "cheapModel"
+				: role === "router-medium"
+					? "mediumModel"
+					: role === "router-expensive"
+						? "expensiveModel"
+						: "learningModel";
 	host.settingsManager.setModelRouterSettings({ ...router, [field]: modelRef });
 	const hint = router.enabled ? "" : words.routerDisabledHint;
-	host.showStatus(words.roleSet(modelRef, role.replace("router-", "router "), hint));
+	host.showStatus(
+		role === "executor"
+			? words.roleExecutor(modelRef, hint)
+			: words.roleSet(modelRef, role.replace("router-", "router "), hint),
+	);
 }

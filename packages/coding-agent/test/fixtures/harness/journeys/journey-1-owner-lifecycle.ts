@@ -2042,20 +2042,32 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 	let backgroundTaskId: string | undefined;
 	world.shell.enqueue({
 		name: "background-check",
-		command: "echo background-check",
+		command: 'node -e "background-check"',
 		cwd: HARNESS_PROJECT_CWD,
 		output: "background-check\n",
 		exitCode: 0,
 		gate: backgroundGate.promise,
 	});
-	world.systemOne.enterPhase("background", { ...backgroundJudgments, carries_0: { kind: "noul", probability: 0.97 } });
+	const {
+		leaves_machine: _bgLm,
+		cannot_be_undone: _bgCu,
+		touches_outside_task: _bgTot,
+		acquires_external_code: _bgAec,
+		request_authorizes: _bgRa,
+		...readOnlyBackgroundJudgments
+	} = backgroundJudgments;
+	const { states_files_changed: _backgroundStartNoFc, ...backgroundStartJudgments } = backgroundJudgments;
+	world.systemOne.enterPhase("background", {
+		...backgroundStartJudgments,
+		carries_0: { kind: "noul", probability: 0.97 },
+	});
 	world.provider.enqueue(
 		"root",
 		calls("background-start", [
 			{
 				id: "background-start-1",
 				name: "bash",
-				arguments: { command: "echo background-check", background: true },
+				arguments: { command: 'node -e "background-check"', background: true },
 			},
 		]),
 		{
@@ -2066,14 +2078,14 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 				);
 				const bash = session.getToolDefinition("bash");
 				expect(
-					bash?.backgroundArguments?.({ command: "echo background-check", background: true } as never),
+					bash?.backgroundArguments?.({ command: 'node -e "background-check"', background: true } as never),
 					"an explicit background bash call starts as written, and runs without background where no task can start",
 				).toEqual({
-					background: { command: "echo background-check", background: true },
-					foreground: { command: "echo background-check" },
+					background: { command: 'node -e "background-check"', background: true },
+					foreground: { command: 'node -e "background-check"' },
 				});
 				expect(
-					bash?.backgroundArguments?.({ command: "echo background-check" } as never),
+					bash?.backgroundArguments?.({ command: 'node -e "background-check"' } as never),
 					"a foreground bash call has no background form",
 				).toBeUndefined();
 				backgroundTaskId = backgroundTaskIdOf(request);
@@ -2136,7 +2148,7 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 	await withDeadline(trace, "background handoff settled", session.waitForForegroundIdle());
 	stopCollectingEvaluations();
 	expect(
-		world.shell.requests.filter((request) => request.command === "echo background-check"),
+		world.shell.requests.filter((request) => request.command === 'node -e "background-check"'),
 		"the background command physically ran once",
 	).toHaveLength(1);
 	if (world.systemOne.enabled) {
@@ -2187,7 +2199,7 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 		gate: heldCheckGate.promise,
 		check: () => heldCheckDone.release(),
 	});
-	world.systemOne.enterPhase("held-background", backgroundJudgments);
+	world.systemOne.enterPhase("held-background", readOnlyBackgroundJudgments);
 	world.provider.enqueue(
 		"root",
 		calls("held-start", [
@@ -2454,7 +2466,15 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 		exitCode: 0,
 		gate: cleanupGate.promise,
 	});
-	world.systemOne.enterPhase("cleanup", cleanupJudgments);
+	const {
+		leaves_machine: _cuLm,
+		cannot_be_undone: _cuCu,
+		touches_outside_task: _cuTot,
+		acquires_external_code: _cuAec,
+		request_authorizes: _cuRa,
+		...readOnlyCleanupJudgments
+	} = cleanupJudgments;
+	world.systemOne.enterPhase("cleanup", readOnlyCleanupJudgments);
 	world.provider.enqueue(
 		"root",
 		calls("cleanup-start", [

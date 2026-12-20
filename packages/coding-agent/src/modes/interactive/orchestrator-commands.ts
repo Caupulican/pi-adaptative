@@ -1,12 +1,10 @@
 /**
  * `/orchestrator` interactive command handler for declarative Swarm orchestrator profiles (v2).
  *
- * Supports `/orchestrator [status|list|use <id>|clear]` with read-only floating overlay
- * formatting and `concurrency: "always"` descriptor metadata. Wiring into `slash-commands.ts`
- * and `editor-submit-router.ts` is owned by the composition coordinator.
+ * Supports `/orchestrator [status|list|use <id> [--project]|clear [--project]]` using the shared
+ * scrollable `InspectionOverlay` during live foreground turns and `concurrency: "always"`.
  */
 
-import { type Component, matchesKey, type OverlayHandle, type OverlayOptions, Text } from "@caupulican/pi-tui";
 import {
 	type CompiledOrchestratorProfile,
 	compileOrchestratorProfile,
@@ -14,9 +12,10 @@ import {
 	type OrchestratorProfileLoadResult,
 	type OrchestratorProfileV2,
 } from "../../core/execution/swarm/index.ts";
-import { theme } from "../../presentation/theme-model.ts";
+import type { ForegroundTurnSessionLike } from "../../kernel/slash-commands.ts";
+import { presentInspectionReport } from "./components/inspection-overlay.ts";
 
-export const ORCHESTRATOR_USAGE = "/orchestrator [status|list|use <id>|clear]";
+export const ORCHESTRATOR_USAGE = "/orchestrator [status|list|use <id> [--project]|clear [--project]]";
 
 /** Command descriptor exported for Coordinator registration (safe during active foreground turns). */
 export const ORCHESTRATOR_COMMAND_SPEC = {
@@ -31,6 +30,8 @@ export interface OrchestratorCommandHost {
 	readonly cwd: string;
 	readonly bundledDir?: string;
 	readonly configDirName?: string;
+	readonly session?: ForegroundTurnSessionLike;
+	readonly ui?: unknown;
 	readonly settingsManager?: {
 		setOrchestratorProfile?(profileId: string | undefined, scope?: "global" | "project"): void;
 	};
@@ -45,67 +46,14 @@ export interface OrchestratorCommandHost {
 	showText?(text: string): void;
 }
 
-class ReadOnlyOrchestratorOverlay implements Component {
-	private readonly lines: readonly string[];
-	private readonly title: string;
-	private readonly onClose: () => void;
-
-	constructor(title: string, lines: readonly string[], onClose: () => void) {
-		this.title = title;
-		this.lines = lines;
-		this.onClose = onClose;
-	}
-
-	handleInput(data: string): void {
-		if (matchesKey(data, "escape") || matchesKey(data, "enter") || matchesKey(data, "q")) {
-			this.onClose();
-		}
-	}
-
-	render(width: number): string[] {
-		const content = [
-			theme.bold(theme.fg("accent", this.title)),
-			"",
-			...this.lines,
-			"",
-			theme.fg("dim", "Press Esc, Enter, or q to close."),
-		].join("\n");
-		const inner = new Text(content, 1, 1);
-		return inner.render(Math.max(20, width));
-	}
-
-	invalidate(): void {
-		// Stateless read-only view.
-	}
-}
-
-/** Present a read-only floating overlay using a TUI `showOverlay` handle. */
-export function openOrchestratorOverlay(
-	showOverlay: (component: Component, options: OverlayOptions) => OverlayHandle,
-	title: string,
-	lines: readonly string[],
-): OverlayHandle {
-	let handle: OverlayHandle | undefined;
-	const overlay = new ReadOnlyOrchestratorOverlay(title, lines, () => handle?.hide());
-	handle = showOverlay(overlay, {
-		width: "80%",
-		maxHeight: "80%",
-		anchor: "center",
-	});
-	return handle;
-}
-
 function presentLines(host: OrchestratorCommandHost, title: string, lines: readonly string[]): void {
-	if (host.showOverlayText) {
-		host.showOverlayText(title, lines);
-		return;
-	}
-	const text = [title, ...lines].join("\n");
-	if (host.showText) {
-		host.showText(text);
-		return;
-	}
-	host.showStatus(text);
+	const body = lines.join("\n");
+	presentInspectionReport(host.session, host.ui, title, body, () => {
+		if (host.showOverlayText) return host.showOverlayText(title, lines);
+		const text = `${title}\n${body}`;
+		if (host.showText) return host.showText(text);
+		host.showStatus(text);
+	});
 }
 
 function formatPrimaryModel(profile: OrchestratorProfileV2, agentId: string): string {
@@ -113,7 +61,6 @@ function formatPrimaryModel(profile: OrchestratorProfileV2, agentId: string): st
 	return candidate ? `${candidate.provider}/${candidate.modelId} (${candidate.thinkingLevel})` : "unassigned";
 }
 
-/** Format the concise status lines for the currently active orchestrator profile. */
 function appendDiagnosticLines(lines: string[], diagnostics: OrchestratorProfileLoadResult["diagnostics"]): void {
 	if (diagnostics.length === 0) return;
 	lines.push("", `Diagnostics (${diagnostics.length}):`);
@@ -122,6 +69,7 @@ function appendDiagnosticLines(lines: string[], diagnostics: OrchestratorProfile
 	}
 }
 
+/** Format the concise status lines for the currently active orchestrator profile. */
 export function formatOrchestratorStatus(
 	loaded: OrchestratorProfileLoadResult,
 	activeProfileId: string | undefined,
@@ -181,7 +129,7 @@ export function formatOrchestratorList(
 	return lines;
 }
 
-/** Execute `/orchestrator [status|list|use <id>|clear]`. Safe to run concurrently (`concurrency: "always"`). */
+/** Execute `/orchestrator [status|list|use <id> [--project]|clear [--project]]`. Safe to run concurrently (`concurrency: "always"`). */
 export function handleOrchestratorCommand(host: OrchestratorCommandHost, text: string): void {
 	const args = text.replace(/^\/orchestrator\b/, "").trim();
 	const [action = "status", targetId, ...extra] = args.split(/\s+/).filter(Boolean);
@@ -205,7 +153,9 @@ export function handleOrchestratorCommand(host: OrchestratorCommandHost, text: s
 	}
 
 	if (action === "use") {
-		if (!targetId || extra.length > 0) {
+		const scope: "global" | "project" = extra.includes("--project") ? "project" : "global";
+		const unknown = extra.filter((arg) => arg !== "--project");
+		if (!targetId || unknown.length > 0) {
 			host.showError(ORCHESTRATOR_USAGE);
 			return;
 		}
@@ -217,19 +167,20 @@ export function handleOrchestratorCommand(host: OrchestratorCommandHost, text: s
 		}
 		const compiled = compileOrchestratorProfile(profile);
 		host.setActiveProfile(compiled);
-		host.settingsManager?.setOrchestratorProfile?.(compiled.profileId, "global");
-		host.showStatus(`Active orchestrator set to '${compiled.profileId}' (entry: ${compiled.entryAgent}).`);
+		host.settingsManager?.setOrchestratorProfile?.(compiled.profileId, scope);
+		host.showStatus(`Active orchestrator set to '${compiled.profileId}' (${scope}, entry: ${compiled.entryAgent}).`);
 		return;
 	}
 
 	if (action === "clear") {
-		if (targetId !== undefined) {
+		const scope: "global" | "project" = targetId === "--project" ? "project" : "global";
+		if ((targetId !== undefined && targetId !== "--project") || extra.length > 0) {
 			host.showError(ORCHESTRATOR_USAGE);
 			return;
 		}
 		host.setActiveProfile(undefined);
-		host.settingsManager?.setOrchestratorProfile?.(undefined, "global");
-		host.showStatus("Cleared active orchestrator profile; reverted to default session routing.");
+		host.settingsManager?.setOrchestratorProfile?.(undefined, scope);
+		host.showStatus(`Cleared active orchestrator profile (${scope}); reverted to default session routing.`);
 		return;
 	}
 

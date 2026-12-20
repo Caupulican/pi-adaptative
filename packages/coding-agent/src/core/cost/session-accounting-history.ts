@@ -6,12 +6,7 @@ import { FileSnapshotChangedError } from "../../kernel/storage/bounded-file.ts";
 import { legacyBotSystemOneEvidenceDir } from "../bots/bot-home.ts";
 import { sessionStorageRootsOfDir } from "../orchestration/orchestration-homes.ts";
 import { orchestrationEventStoreDir, typeSafeEvidenceDir } from "../storage/agent-paths.ts";
-import {
-	formatUtcDay,
-	type SessionProjectionBus,
-	type SessionUsageLedger,
-	sessionProjectionBus,
-} from "../storage/index.ts";
+import type { SessionUsageLedger } from "../storage/index.ts";
 import { captureSessionBinding, isSessionBindingCurrent, type SessionBinding } from "../storage/session-snapshot.ts";
 import { accountingProjectionPath } from "./accounting-evidence.ts";
 import { readAccountingProjection, reconcileSessionAccounting } from "./accounting-history.ts";
@@ -65,7 +60,7 @@ export class SessionAccountingHistory {
 		onUpdated(): void;
 		onError(error: unknown): void;
 		readonly usageLedger?: SessionUsageLedger;
-		readonly projectionBus?: SessionProjectionBus;
+		readonly getUsageLedger?: () => SessionUsageLedger | undefined;
 	};
 
 	constructor(deps: SessionAccountingHistory["deps"]) {
@@ -99,11 +94,22 @@ export class SessionAccountingHistory {
 		const behind = Boolean(
 			hadScheduled || hadTimer || wasUnloadedWithoutLoad || state.needsRefresh || state.deferred,
 		);
-		if (!behind) return;
-		try {
-			await reconcileSessionAccounting(state.session.getStorageRoots(), file);
-		} catch {
-			// Best-effort flush on close.
+		if (behind) {
+			try {
+				const projection = await reconcileSessionAccounting(state.session.getStorageRoots(), file);
+				if (projection.sessionId === state.sessionId) {
+					this.recordReconciledUsage(
+						state,
+						file,
+						projectHistoricalAccounting(state.session.getEntries(), projection),
+						projection.groups.some((group) => Boolean(group.pendingReports?.length)),
+					);
+				}
+			} catch {
+				// Best-effort flush on close.
+			}
+		} else if (state.loaded) {
+			this.recordReconciledUsage(state, file, state.entries);
 		}
 	}
 
@@ -274,48 +280,40 @@ export class SessionAccountingHistory {
 		return Boolean(legacyDir && existsSync(legacyDir));
 	}
 
+	private getLedger(): SessionUsageLedger | undefined {
+		return this.deps.usageLedger ?? this.deps.getUsageLedger?.();
+	}
+
 	private recordUsageDeltas(state: HistoryState, entries: readonly SessionEntry[]): void {
-		const ledger = this.deps.usageLedger;
-		const bus = this.deps.projectionBus ?? sessionProjectionBus;
+		const ledger = this.getLedger();
+		if (!ledger) return;
 		try {
 			const { deltas } = buildSessionUsageDeltas(state.sessionId, entries);
-			if (deltas.length === 0) return;
-			const inserted = ledger ? ledger.appendDeltas(deltas) : deltas.length;
-			if (inserted <= 0) return;
-			const latestAt = deltas.reduce((max, row) => Math.max(max, row.occurredAt), 0);
-			bus.publish("usage:delta", {
-				sessionId: state.sessionId,
-				dayUtc: formatUtcDay(latestAt),
-				eventCount: inserted,
-				occurredAt: latestAt,
-				...(state.sessionFile ? { sourceFile: state.sessionFile } : {}),
-			});
+			if (deltas.length > 0) ledger.appendDeltas(deltas);
 		} catch {
 			// Best-effort ledger write: JSONL scan remains the durable fallback.
 		}
 	}
 
-	private recordReconciledUsage(state: HistoryState, file: string, entries: readonly SessionEntry[]): void {
-		const ledger = this.deps.usageLedger;
-		const bus = this.deps.projectionBus ?? sessionProjectionBus;
+	private recordReconciledUsage(
+		state: HistoryState,
+		file: string,
+		entries: readonly SessionEntry[],
+		hasPendingReports = state.hasPendingReports,
+	): void {
+		const ledger = this.getLedger();
+		if (!ledger) return;
 		try {
-			if (ledger) {
-				const { deltas, hasRanged } = buildSessionUsageDeltas(state.sessionId, entries);
-				const fileStat = statSync(file);
-				ledger.appendDeltas(deltas, {
-					sourceFile: resolve(file),
-					sessionId: state.sessionId,
-					sourceSize: fileStat.size,
-					sourceMtimeMs: fileStat.mtimeMs,
-					complete: !hasRanged && !state.hasPendingReports,
-					hasFragment: false,
-					updatedAt: Date.now(),
-				});
-			}
-			bus.publish("usage:reconciled", {
+			const { deltas, hasRanged } = buildSessionUsageDeltas(state.sessionId, entries);
+			const fileStat = statSync(file);
+			ledger.appendDeltas(deltas, {
+				sourceFile: resolve(file),
 				sessionId: state.sessionId,
-				revision: state.projectionRevision,
-				sourceFile: file,
+				sourceSize: fileStat.size,
+				sourceMtimeMs: fileStat.mtimeMs,
+				complete: !hasRanged && !hasPendingReports,
+				hasFragment: false,
+				updatedAt: Date.now(),
 			});
 		} catch {
 			// Best-effort ledger reconciliation: JSONL scan remains the durable fallback.
@@ -380,6 +378,7 @@ export class SessionAccountingHistory {
 					if (!this.isCurrent(state)) return;
 					state.failed = false;
 					state.backoffMs = INITIAL_RETRY_BACKOFF_MS;
+					this.recordReconciledUsage(state, file, state.entries, false);
 					updated = true;
 					return;
 				}

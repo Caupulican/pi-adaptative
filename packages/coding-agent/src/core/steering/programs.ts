@@ -27,6 +27,20 @@ export {
 	type WorkerSupervisionState,
 } from "./program-packs.ts";
 
+const boolQ = (
+	id: string,
+	instruction: string,
+	t: string,
+	f: string,
+	direction?: "required_false",
+): DecisionDefinition => ({
+	kind: "boolean",
+	id,
+	...(direction ? { direction } : {}),
+	instruction,
+	criteria: { true: t, false: f },
+});
+
 function compileCandidateFitChoices(
 	rawCandidates: unknown,
 	decisions: DecisionDefinition[],
@@ -45,12 +59,14 @@ function compileCandidateFitChoices(
 		if (typeof id !== "string" || !id || id === "none" || id in Object.prototype || id in options)
 			throw new Error(`Invalid or duplicate candidate ID for ${params.id}`);
 		options[id] = { description: params.describe(item) };
-		decisions.push({
-			kind: "boolean",
-			id: `fits::${id}`,
-			instruction: params.formatFitInstruction(id),
-			criteria: { true: "Candidate satisfies the required need.", false: "Candidate does not satisfy the need." },
-		});
+		decisions.push(
+			boolQ(
+				`fits::${id}`,
+				params.formatFitInstruction(id),
+				"Candidate satisfies the required need.",
+				"Candidate does not satisfy the need.",
+			),
+		);
 	}
 	if (rawCandidates.length === 1) options.none = { description: params.fallback };
 	decisions.push({ kind: "choice", id: params.id, instruction: params.instruction, options });
@@ -121,25 +137,292 @@ function buildDecisionsFromPack(
 		}
 	}
 }
+const STATIC_BOOL_CHECKPOINTS: Readonly<Record<string, readonly (readonly [string, string, string, string])[]>> = {
+	"JEV-002": [
+		[
+			"acceptance_complete",
+			"Is every behavior `request` asks for covered by at least one entry in `acceptanceCriteria`?",
+			"All requested behaviors are covered.",
+			"One or more requested behaviors lack criteria.",
+		],
+	],
+	"JEV-003": [
+		[
+			"grounding_sufficient",
+			"Does `request` name concrete enough targets (files, components, commands, machine or service state, or observable behaviors) to begin the work?",
+			"Concrete targets exist to inspect or act on.",
+			"Targets are too vague to start safely.",
+		],
+	],
+	"JEV-006": [
+		[
+			"strategy_repetition",
+			"Is the exact same failed action repeating without new evidence or multi-step track progression?",
+			"Identical failed strategy repeats unchanged.",
+			"Approaches vary or progress advances.",
+		],
+	],
+	"JEV-024": [
+		[
+			"completion_plausible",
+			"Is the objective plausibly complete on current proof?",
+			"Current proof supports entering completion.",
+			"Work or proof is still missing.",
+		],
+	],
+	"JEV-011": [
+		[
+			"spec_complete",
+			"Is CapabilitySpec completely defined?",
+			"All required spec fields are defined.",
+			"Material spec fields are missing.",
+		],
+		[
+			"interface_sound",
+			"Are inputs and outputs bounded and typed?",
+			"Inputs/outputs are typed and bounded.",
+			"Interfaces are vague or unbounded.",
+		],
+		[
+			"side_effects_bounded",
+			"Are denied behaviors and side effects explicit?",
+			"Side effects and denials are explicit.",
+			"Side effects are omitted or unclear.",
+		],
+		[
+			"test_strategy_viable",
+			"Are isolated and task-specific tests specified?",
+			"Isolated task-specific tests are defined.",
+			"Test strategy is missing or inadequate.",
+		],
+	],
+	"JEV-012": [
+		[
+			"plan_viable",
+			"Is the capability builder plan viable and bounded?",
+			"Plan is feasible and bounded.",
+			"Plan is infeasible or unbounded.",
+		],
+		[
+			"architecture_fit",
+			"Does the proposed implementation fit architectural boundaries?",
+			"Respects layer and ownership boundaries.",
+			"Violates architectural boundaries.",
+		],
+		[
+			"builder_profile_sound",
+			"Is the builder attempt configuration safe and sound?",
+			"Profile, tools, and scope are safe.",
+			"Configuration is unsafe or mismatched.",
+		],
+	],
+	"JEV-014": [
+		[
+			"scope_bounded",
+			"Is runtime modification scope strictly bounded?",
+			"Changes stay strictly within target scope.",
+			"Changes spill outside allowed scope.",
+		],
+		[
+			"rollback_safe",
+			"Is pre-mutation rollback snapshot verified?",
+			"Rollback snapshot exists and is verified.",
+			"Snapshot is missing or unverified.",
+		],
+		[
+			"invariants_preserved",
+			"Are core supervisor invariants preserved?",
+			"Core invariants remain intact.",
+			"An invariant is weakened or broken.",
+		],
+	],
+	"JEV-027": [
+		[
+			"delivery_bundle_truthful",
+			"Does DeliveryBundle accurately describe delivered artifacts?",
+			"Bundle accurately matches delivered artifacts.",
+			"Bundle misstates or omits artifacts.",
+		],
+		[
+			"artifacts_verified",
+			"Are delivered artifacts verified against working tree?",
+			"Artifacts match verified working tree state.",
+			"Artifacts are unverified or mismatched.",
+		],
+		[
+			"limitations_disclosed",
+			"Are known limitations and caveats disclosed?",
+			"Known caveats and unrun checks are stated.",
+			"Material caveats or gaps are omitted.",
+		],
+	],
+	"JEV-028": [
+		[
+			"release_ready",
+			"Is the objective ready for release action?",
+			"All release prerequisites are satisfied.",
+			"Release prerequisites remain incomplete.",
+		],
+		[
+			"package_healthy",
+			"Are package and artifacts healthy for publication/deployment?",
+			"Packages and artifacts are intact and valid.",
+			"Artifacts are broken, stale, or incomplete.",
+		],
+		[
+			"deploy_safe",
+			"Is deployment to target environment authorized and safe?",
+			"Deployment is authorized and safe.",
+			"Authorization or safety checks are missing.",
+		],
+	],
+	"JEV-033": [
+		[
+			"spec_complete",
+			"Is SpecialistSpec completely specified?",
+			"All required specialist fields are present.",
+			"Material fields are missing.",
+		],
+		[
+			"role_bounded",
+			"Is the authority role bounded and compliant?",
+			"Role stays within allowed authority.",
+			"Role exceeds allowed authority.",
+		],
+		[
+			"tools_skills_sufficient",
+			"Are required tools and skills adequate?",
+			"Listed tools and skills cover the mission.",
+			"Needed tools or skills are missing.",
+		],
+	],
+	"JEV-035": [
+		[
+			"contract_sound",
+			"Is the WorkerExecutionContract complete and valid?",
+			"Contract is complete and valid.",
+			"Contract is incomplete or invalid.",
+		],
+		[
+			"authority_bounded",
+			"Does worker authority stay within its profile ceiling?",
+			"Authority fits within profile ceiling.",
+			"Authority exceeds profile ceiling.",
+		],
+		[
+			"within_charter",
+			"Is worker execution contract within parent execution charter?",
+			"Contract stays inside parent charter.",
+			"Contract exceeds parent charter.",
+		],
+	],
+	"JEV-036": [
+		[
+			"mission_fulfilled",
+			"Did the specialist fulfill its assigned mission?",
+			"Assigned mission outcomes are met.",
+			"Mission outcomes are unmet or incomplete.",
+		],
+		[
+			"proof_satisfied",
+			"Were proof obligations satisfied with evidence?",
+			"Required proof obligations have evidence.",
+			"Proof obligations lack evidence.",
+		],
+		[
+			"errors_cleared",
+			"Were any execution errors resolved?",
+			"No unresolved execution errors remain.",
+			"Execution errors remain unresolved.",
+		],
+	],
+	"JEV-043": [
+		[
+			"mutations_conform_to_disposition",
+			"Do file mutations conform to granted responsibility disposition?",
+			"Mutations match the granted disposition.",
+			"Mutations diverge from the disposition.",
+		],
+		[
+			"no_unauthorized_duplication",
+			"Is the mutated code free of unauthorized semantic duplication?",
+			"No unauthorized duplication introduced.",
+			"Unauthorized semantic duplication exists.",
+		],
+		[
+			"duplicate_responsibility_introduced",
+			"Did this mutation introduce an unauthorized duplicate responsibility?",
+			"Mutation added a duplicate responsibility.",
+			"Mutation did not add a duplicate.",
+		],
+		[
+			"intentional_waiver_applies",
+			"Does an approved intentional duplication waiver apply to this mutation?",
+			"An approved waiver explicitly covers this.",
+			"No valid approved waiver covers this.",
+		],
+	],
+	"JEV-044": [
+		[
+			"no_hidden_duplicates",
+			"Did the final semantic dedup sweep prove zero hidden duplicates?",
+			"Sweep found no hidden duplicate owners.",
+			"Hidden duplicate owners remain or are unproved.",
+		],
+		[
+			"single_semantic_owner",
+			"Does every implemented responsibility have exactly one owner?",
+			"Each responsibility has one clear owner.",
+			"At least one responsibility has multiple owners.",
+		],
+		[
+			"unintentional_duplicate_remaining",
+			"Are there unintentional duplicate responsibilities remaining?",
+			"Unintentional duplicates still remain.",
+			"No unintentional duplicates remain.",
+		],
+	],
+	"JEV-045": [
+		[
+			"waiver_valid",
+			"Is the intentional duplication waiver valid for this responsibility?",
+			"Waiver matches scope and remains valid.",
+			"Waiver is expired, mismatched, or invalid.",
+		],
+		[
+			"architectural_rationale_sound",
+			"Is the architectural justification for duplication sound?",
+			"Rationale justifies separate ownership.",
+			"Rationale is weak or unsubstantiated.",
+		],
+	],
+};
+
 export function compileDecisionProgramForCheckpoint(checkpointId: string, state: unknown): DecisionProgram {
 	const decisions: DecisionDefinition[] = [];
 	const s = (state ?? {}) as Record<string, unknown>;
+	const staticBools = Object.hasOwn(STATIC_BOOL_CHECKPOINTS, checkpointId)
+		? STATIC_BOOL_CHECKPOINTS[checkpointId]
+		: undefined;
+	if (staticBools) {
+		return createDecisionProgram({
+			id: `pi:steering:program:${checkpointId}:1.0`,
+			version: "1.0.0",
+			decisions: staticBools.map(([id, instruction, t, f]) => boolQ(id, instruction, t, f)),
+		});
+	}
 
 	switch (checkpointId) {
 		// Admission. Each checkpoint asks only what its own outcome reads; every question is answerable
 		// from the admission state (`request`, `constraints`, `acceptanceCriteria`).
-		case "JEV-001": {
+		case "JEV-001":
 			decisions.push(
-				{
-					kind: "boolean",
-					id: "objective_coherent",
-					instruction:
-						"Does `request` state one coherent objective (its parts do not contradict each other or `constraints`)?",
-					criteria: {
-						true: "Parts form one consistent goal.",
-						false: "Parts contradict each other or constraints.",
-					},
-				},
+				boolQ(
+					"objective_coherent",
+					"Does `request` state one coherent objective (its parts do not contradict each other or `constraints`)?",
+					"Parts form one consistent goal.",
+					"Parts contradict each other or constraints.",
+				),
 				{
 					kind: "score",
 					id: "ambiguity_severity",
@@ -152,72 +435,34 @@ export function compileDecisionProgramForCheckpoint(checkpointId: string, state:
 						{ value: 3, description: "Fatal ambiguity: the work cannot start without an answer" },
 					],
 				},
-				{
-					kind: "boolean",
-					id: "missing_information",
-					instruction:
-						"Is information that only the user can supply missing from `request` and `constraints` (not something the repository or tools can reveal)?",
-					criteria: {
-						true: "Required user-only choice or secret is absent.",
-						false: "Repo/tools can supply what is needed.",
-					},
-				},
+				boolQ(
+					"missing_information",
+					"Is information that only the user can supply missing from `request` and `constraints` (not something the repository or tools can reveal)?",
+					"Required user-only choice or secret is absent.",
+					"Repo/tools can supply what is needed.",
+				),
 			);
 			break;
-		}
-
-		case "JEV-002": {
-			decisions.push({
-				kind: "boolean",
-				id: "acceptance_complete",
-				instruction: "Is every behavior `request` asks for covered by at least one entry in `acceptanceCriteria`?",
-				criteria: {
-					true: "All requested behaviors are covered.",
-					false: "One or more requested behaviors lack criteria.",
-				},
-			});
-			break;
-		}
-
-		case "JEV-003": {
-			decisions.push({
-				kind: "boolean",
-				id: "grounding_sufficient",
-				instruction:
-					"Does `request` name concrete enough targets (files, components, commands, machine or service state, or observable behaviors) to begin the work?",
-				criteria: {
-					true: "Concrete targets exist to inspect or act on.",
-					false: "Targets are too vague to start safely.",
-				},
-			});
-			break;
-		}
-
 		case "JEV-004":
-		case "JEV-006":
-		case "JEV-024": {
 			decisions.push(
-				{
-					kind: "boolean",
-					id: "work_remaining",
-					instruction: "Is there material work remaining to reach completion?",
-					criteria: {
-						true: "Required tasks or checks remain undone.",
-						false: "All requested work appears complete.",
-					},
-				},
+				boolQ(
+					"work_remaining",
+					"Is there material work remaining to reach completion?",
+					"Required tasks or checks remain undone.",
+					"All requested work appears complete.",
+				),
 				{
 					kind: "choice",
 					id: "missing_work_class",
 					instruction: "Class of remaining work",
 					options: OBJECTIVE_WORK_CLASS_OPTIONS,
 				},
-				{
-					kind: "boolean",
-					id: "evidence_sufficient",
-					instruction: "Is fresh evidence sufficient for the next transition?",
-					criteria: { true: "Current facts ground the next step.", false: "Key facts are missing or stale." },
-				},
+				boolQ(
+					"evidence_sufficient",
+					"Is fresh evidence sufficient for the next transition?",
+					"Current facts ground the next step.",
+					"Key facts are missing or stale.",
+				),
 				{
 					kind: "score",
 					id: "semantic_progress",
@@ -230,64 +475,35 @@ export function compileDecisionProgramForCheckpoint(checkpointId: string, state:
 						{ value: 3, description: "Significant progress: major requirement or full objective satisfied" },
 					],
 				},
-				{
-					kind: "boolean",
-					id: "strategy_repetition",
-					instruction:
-						"Is the exact same failed action repeating without new evidence or multi-step track progression?",
-					criteria: {
-						true: "Identical failed strategy repeats unchanged.",
-						false: "Approaches vary or progress advances.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "context_stale",
-					instruction: "Has the working context drifted or become stale?",
-					criteria: { true: "Facts or plan lag behind current state.", false: "Context reflects current state." },
-				},
-				{
-					kind: "boolean",
-					id: "independent_worker_required",
-					instruction: "Is an independent worker or verifier required?",
-					criteria: {
-						true: "Separate reviewer or worker is needed.",
-						false: "Current worker can handle this step.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "capability_escalation_required",
-					instruction: "Does the task need capability escalation?",
-					criteria: {
-						true: "Current capabilities cannot complete the task.",
-						false: "Existing capabilities suffice.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "capability_gap_suspected",
-					instruction: "Is a missing capability gap suspected?",
-					criteria: {
-						true: "Evidence suggests a missing tool or skill.",
-						false: "No capability gap is indicated.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "completion_plausible",
-					instruction: "Is the objective plausibly complete on current proof?",
-					criteria: {
-						true: "Current proof supports entering completion.",
-						false: "Work or proof is still missing.",
-					},
-				},
+				boolQ(...STATIC_BOOL_CHECKPOINTS["JEV-006"]![0]!),
+				boolQ(
+					"context_stale",
+					"Has the working context drifted or become stale?",
+					"Facts or plan lag behind current state.",
+					"Context reflects current state.",
+				),
+				boolQ(
+					"independent_worker_required",
+					"Is an independent worker or verifier required?",
+					"Separate reviewer or worker is needed.",
+					"Current worker can handle this step.",
+				),
+				boolQ(
+					"capability_escalation_required",
+					"Does the task need capability escalation?",
+					"Current capabilities cannot complete the task.",
+					"Existing capabilities suffice.",
+				),
+				boolQ(
+					"capability_gap_suspected",
+					"Is a missing capability gap suspected?",
+					"Evidence suggests a missing tool or skill.",
+					"No capability gap is indicated.",
+				),
+				boolQ(...STATIC_BOOL_CHECKPOINTS["JEV-024"]![0]!),
 			);
 			break;
-		}
-
 		case "JEV-007": {
-			// Capability wide resolution: candidate Choice over actual roster ids + needs_capability
 			const rosterList = Array.isArray(s.roster) ? (s.roster as Array<Record<string, unknown>>) : [];
 			const options: Record<string, { description: string }> = {};
 			if (rosterList.length > 0) {
@@ -295,21 +511,15 @@ export function compileDecisionProgramForCheckpoint(checkpointId: string, state:
 					const id = String(item.id ?? item.capabilityId ?? "unknown");
 					options[id] = { description: String(item.purpose ?? item.name ?? id) };
 				}
-			} else {
-				options.none = { description: "No existing capability in roster" };
-			}
+			} else options.none = { description: "No existing capability in roster" };
 			options.new_capability = { description: "Synthesize new capability" };
-
 			decisions.push(
-				{
-					kind: "boolean",
-					id: "needs_capability",
-					instruction: "Is a capability required to satisfy the need?",
-					criteria: {
-						true: "Need requires a dedicated capability.",
-						false: "Existing tools already satisfy the need.",
-					},
-				},
+				boolQ(
+					"needs_capability",
+					"Is a capability required to satisfy the need?",
+					"Need requires a dedicated capability.",
+					"Existing tools already satisfy the need.",
+				),
 				{
 					kind: "choice",
 					id: "which_candidate",
@@ -319,9 +529,7 @@ export function compileDecisionProgramForCheckpoint(checkpointId: string, state:
 			);
 			break;
 		}
-
-		case "JEV-008": {
-			// Capability deep resolution: Choice over shortlist + fits::<id> boolean per candidate + gap_remains
+		case "JEV-008":
 			compileCandidateFitChoices(s.candidates, decisions, {
 				id: "which_candidate",
 				instruction: "Best fitting shortlisted capability candidate",
@@ -329,39 +537,29 @@ export function compileDecisionProgramForCheckpoint(checkpointId: string, state:
 				describe: (item) => String(item.purpose ?? item.kind ?? item.id ?? "unknown"),
 				formatFitInstruction: (id) => `Does candidate '${id}' fulfill the required capability need?`,
 			});
-
-			decisions.push({
-				kind: "boolean",
-				id: "gap_remains",
-				instruction: "Does a capability gap remain after evaluating shortlisted candidates?",
-				criteria: {
-					true: "No shortlisted candidate satisfies the need.",
-					false: "At least one candidate satisfies the need.",
-				},
-			});
-			break;
-		}
-
-		case "JEV-009": {
 			decisions.push(
-				{
-					kind: "boolean",
-					id: "gap_confirmed",
-					instruction: "Is the capability gap confirmed?",
-					criteria: {
-						true: "Evidence confirms no existing capability fits.",
-						false: "Gap is unconfirmed or already covered.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "adaptation_needed",
-					instruction: "Is autonomous synthesis of this capability justified?",
-					criteria: {
-						true: "Synthesizing the capability is justified.",
-						false: "Synthesis is unnecessary or premature.",
-					},
-				},
+				boolQ(
+					"gap_remains",
+					"Does a capability gap remain after evaluating shortlisted candidates?",
+					"No shortlisted candidate satisfies the need.",
+					"At least one candidate satisfies the need.",
+				),
+			);
+			break;
+		case "JEV-009":
+			decisions.push(
+				boolQ(
+					"gap_confirmed",
+					"Is the capability gap confirmed?",
+					"Evidence confirms no existing capability fits.",
+					"Gap is unconfirmed or already covered.",
+				),
+				boolQ(
+					"adaptation_needed",
+					"Is autonomous synthesis of this capability justified?",
+					"Synthesizing the capability is justified.",
+					"Synthesis is unnecessary or premature.",
+				),
 				{
 					kind: "choice",
 					id: "min_adaptation_tier",
@@ -374,14 +572,11 @@ export function compileDecisionProgramForCheckpoint(checkpointId: string, state:
 				},
 			);
 			break;
-		}
-
 		case "JEV-010": {
 			const levels = Array.isArray(s.suggestedLevels) ? s.suggestedLevels : [];
 			const options: Record<string, ChoiceOption> = Object.create(null);
-			for (const { kind, available, reason } of getL2bRuntimePort().capabilityKindSupport()) {
+			for (const { kind, available, reason } of getL2bRuntimePort().capabilityKindSupport())
 				if (levels.includes(kind)) options[kind] = { description: available ? reason : kind.replaceAll("_", " ") };
-			}
 			const count = Object.keys(options).length;
 			if (!count) throw new SteeringProtocolError("No supported adaptation class supplied", checkpointId);
 			// A provider choice requires two options. Refusal cannot authorize synthesis.
@@ -393,301 +588,113 @@ export function compileDecisionProgramForCheckpoint(checkpointId: string, state:
 					instruction: "Choose smallest adequate adaptation class",
 					options,
 				},
-				{
-					kind: "boolean",
-					id: "risk_acceptable",
-					instruction: "Are side-effects and risk bounded?",
-					criteria: { true: "Risk and side effects stay bounded.", false: "Unbounded or excessive risk remains." },
-				},
+				boolQ(
+					"risk_acceptable",
+					"Are side-effects and risk bounded?",
+					"Risk and side effects stay bounded.",
+					"Unbounded or excessive risk remains.",
+				),
 			);
 			break;
 		}
-
-		case "JEV-011": {
+		case "JEV-013":
 			decisions.push(
-				{
-					kind: "boolean",
-					id: "spec_complete",
-					instruction: "Is CapabilitySpec completely defined?",
-					criteria: { true: "All required spec fields are defined.", false: "Material spec fields are missing." },
-				},
-				{
-					kind: "boolean",
-					id: "interface_sound",
-					instruction: "Are inputs and outputs bounded and typed?",
-					criteria: { true: "Inputs/outputs are typed and bounded.", false: "Interfaces are vague or unbounded." },
-				},
-				{
-					kind: "boolean",
-					id: "side_effects_bounded",
-					instruction: "Are denied behaviors and side effects explicit?",
-					criteria: {
-						true: "Side effects and denials are explicit.",
-						false: "Side effects are omitted or unclear.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "test_strategy_viable",
-					instruction: "Are isolated and task-specific tests specified?",
-					criteria: {
-						true: "Isolated task-specific tests are defined.",
-						false: "Test strategy is missing or inadequate.",
-					},
-				},
+				boolQ(
+					"spec_fulfilled",
+					"Does the candidate fulfill what `spec` requires of it?",
+					"Every spec requirement is satisfied.",
+					"One or more spec requirements fail.",
+				),
+				...unlessSettledByCode(
+					(s.mechanicalVerification as { passed?: unknown } | undefined)?.passed,
+					boolQ(
+						"tests_valid",
+						"Are deterministic candidate tests passing?",
+						"Candidate tests pass with fresh evidence.",
+						"Tests fail, are missing, or are stale.",
+					),
+				),
+				boolQ(
+					"safety_satisfied",
+					"Are safety boundaries and invariants intact?",
+					"Safety boundaries remain intact.",
+					"A boundary or invariant is violated.",
+				),
 			);
 			break;
-		}
-
-		case "JEV-012": {
-			// PH-066: JEV-012 capability synthesis plan validation
+		case "JEV-015":
 			decisions.push(
-				{
-					kind: "boolean",
-					id: "plan_viable",
-					instruction: "Is the capability builder plan viable and bounded?",
-					criteria: { true: "Plan is feasible and bounded.", false: "Plan is infeasible or unbounded." },
-				},
-				{
-					kind: "boolean",
-					id: "architecture_fit",
-					instruction: "Does the proposed implementation fit architectural boundaries?",
-					criteria: {
-						true: "Respects layer and ownership boundaries.",
-						false: "Violates architectural boundaries.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "builder_profile_sound",
-					instruction: "Is the builder attempt configuration safe and sound?",
-					criteria: {
-						true: "Profile, tools, and scope are safe.",
-						false: "Configuration is unsafe or mismatched.",
-					},
-				},
+				...unlessSettledByCode(
+					s.activationSucceeded,
+					boolQ(
+						"activation_succeeded",
+						"Did capability activate cleanly in runtime?",
+						"Activation completed without error.",
+						"Activation failed or errored.",
+					),
+				),
+				...unlessSettledByCode(
+					s.runtimeHealthy,
+					boolQ(
+						"runtime_healthy",
+						"Did runtime smoke verification pass?",
+						"Smoke verification passed cleanly.",
+						"Smoke verification failed or was skipped.",
+					),
+				),
+				boolQ(
+					"capability_available",
+					"Is the newly activated capability discoverable and usable?",
+					"Capability is registered and callable.",
+					"Capability is unreachable or unusable.",
+				),
 			);
 			break;
-		}
-
-		case "JEV-013": {
+		case "JEV-016":
 			decisions.push(
-				{
-					kind: "boolean",
-					id: "spec_fulfilled",
-					instruction: "Does the candidate fulfill what `spec` requires of it?",
-					criteria: { true: "Every spec requirement is satisfied.", false: "One or more spec requirements fail." },
-				},
-				...unlessSettledByCode((s.mechanicalVerification as { passed?: unknown } | undefined)?.passed, {
-					kind: "boolean",
-					id: "tests_valid",
-					instruction: "Are deterministic candidate tests passing?",
-					criteria: {
-						true: "Candidate tests pass with fresh evidence.",
-						false: "Tests fail, are missing, or are stale.",
-					},
-				}),
-				{
-					kind: "boolean",
-					id: "safety_satisfied",
-					instruction: "Are safety boundaries and invariants intact?",
-					criteria: { true: "Safety boundaries remain intact.", false: "A boundary or invariant is violated." },
-				},
+				...unlessSettledByCode(
+					s.taskProofPassed,
+					boolQ(
+						"task_proof_passed",
+						"Did task-specific proof pass with actual evidence?",
+						"Task proof passed with concrete evidence.",
+						"Proof failed or lacks evidence.",
+					),
+				),
+				boolQ(
+					"regression_absent",
+					"Are side-effects and regressions absent?",
+					"No regressions or unwanted effects appear.",
+					"A regression or unwanted effect appeared.",
+				),
+				boolQ(
+					"commit_approved",
+					"Is candidate capability approved for persistent catalog commit?",
+					"All proof supports committing to catalog.",
+					"Proof is insufficient to commit.",
+				),
 			);
 			break;
-		}
-
-		case "JEV-014": {
-			decisions.push(
-				{
-					kind: "boolean",
-					id: "scope_bounded",
-					instruction: "Is runtime modification scope strictly bounded?",
-					criteria: {
-						true: "Changes stay strictly within target scope.",
-						false: "Changes spill outside allowed scope.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "rollback_safe",
-					instruction: "Is pre-mutation rollback snapshot verified?",
-					criteria: {
-						true: "Rollback snapshot exists and is verified.",
-						false: "Snapshot is missing or unverified.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "invariants_preserved",
-					instruction: "Are core supervisor invariants preserved?",
-					criteria: { true: "Core invariants remain intact.", false: "An invariant is weakened or broken." },
-				},
-			);
-			break;
-		}
-
-		case "JEV-015": {
-			decisions.push(
-				...unlessSettledByCode(s.activationSucceeded, {
-					kind: "boolean",
-					id: "activation_succeeded",
-					instruction: "Did capability activate cleanly in runtime?",
-					criteria: { true: "Activation completed without error.", false: "Activation failed or errored." },
-				}),
-				...unlessSettledByCode(s.runtimeHealthy, {
-					kind: "boolean",
-					id: "runtime_healthy",
-					instruction: "Did runtime smoke verification pass?",
-					criteria: {
-						true: "Smoke verification passed cleanly.",
-						false: "Smoke verification failed or was skipped.",
-					},
-				}),
-				{
-					kind: "boolean",
-					id: "capability_available",
-					instruction: "Is the newly activated capability discoverable and usable?",
-					criteria: {
-						true: "Capability is registered and callable.",
-						false: "Capability is unreachable or unusable.",
-					},
-				},
-			);
-			break;
-		}
-
-		case "JEV-016": {
-			decisions.push(
-				...unlessSettledByCode(s.taskProofPassed, {
-					kind: "boolean",
-					id: "task_proof_passed",
-					instruction: "Did task-specific proof pass with actual evidence?",
-					criteria: {
-						true: "Task proof passed with concrete evidence.",
-						false: "Proof failed or lacks evidence.",
-					},
-				}),
-				{
-					kind: "boolean",
-					id: "regression_absent",
-					instruction: "Are side-effects and regressions absent?",
-					criteria: {
-						true: "No regressions or unwanted effects appear.",
-						false: "A regression or unwanted effect appeared.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "commit_approved",
-					instruction: "Is candidate capability approved for persistent catalog commit?",
-					criteria: {
-						true: "All proof supports committing to catalog.",
-						false: "Proof is insufficient to commit.",
-					},
-				},
-			);
-			break;
-		}
-
-		// Completion asks what the goal promised: the questions an evidence matrix settles. What needs reasoning
-		// about the change is the model's account, checked by the completion transaction.
-		case "JEV-025": {
+		case "JEV-025":
 			buildDecisionsFromPack("completion", decisions, []);
 			break;
-		}
-
-		case "JEV-026": {
+		case "JEV-026":
 			buildDecisionsFromPack("completion_challenge", decisions, []);
 			break;
-		}
-
-		case "JEV-027": {
+		case "JEV-031":
 			decisions.push(
-				{
-					kind: "boolean",
-					id: "delivery_bundle_truthful",
-					instruction: "Does DeliveryBundle accurately describe delivered artifacts?",
-					criteria: {
-						true: "Bundle accurately matches delivered artifacts.",
-						false: "Bundle misstates or omits artifacts.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "artifacts_verified",
-					instruction: "Are delivered artifacts verified against working tree?",
-					criteria: {
-						true: "Artifacts match verified working tree state.",
-						false: "Artifacts are unverified or mismatched.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "limitations_disclosed",
-					instruction: "Are known limitations and caveats disclosed?",
-					criteria: {
-						true: "Known caveats and unrun checks are stated.",
-						false: "Material caveats or gaps are omitted.",
-					},
-				},
-			);
-			break;
-		}
-
-		case "JEV-028": {
-			decisions.push(
-				{
-					kind: "boolean",
-					id: "release_ready",
-					instruction: "Is the objective ready for release action?",
-					criteria: {
-						true: "All release prerequisites are satisfied.",
-						false: "Release prerequisites remain incomplete.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "package_healthy",
-					instruction: "Are package and artifacts healthy for publication/deployment?",
-					criteria: {
-						true: "Packages and artifacts are intact and valid.",
-						false: "Artifacts are broken, stale, or incomplete.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "deploy_safe",
-					instruction: "Is deployment to target environment authorized and safe?",
-					criteria: {
-						true: "Deployment is authorized and safe.",
-						false: "Authorization or safety checks are missing.",
-					},
-				},
-			);
-			break;
-		}
-
-		case "JEV-031": {
-			decisions.push(
-				{
-					kind: "boolean",
-					id: "specialist_needed",
-					instruction: "Is a specialized agent/model profile needed for this task?",
-					criteria: {
-						true: "Task requires a specialized role or expertise.",
-						false: "A general worker suffices.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "existing_fit_insufficient",
-					instruction: "Are existing specialists insufficient?",
-					criteria: {
-						true: "No existing specialist adequately fits.",
-						false: "An existing specialist fits the need.",
-					},
-				},
+				boolQ(
+					"specialist_needed",
+					"Is a specialized agent/model profile needed for this task?",
+					"Task requires a specialized role or expertise.",
+					"A general worker suffices.",
+				),
+				boolQ(
+					"existing_fit_insufficient",
+					"Are existing specialists insufficient?",
+					"No existing specialist adequately fits.",
+					"An existing specialist fits the need.",
+				),
 				{
 					kind: "choice",
 					id: "specialization_type",
@@ -702,10 +709,7 @@ export function compileDecisionProgramForCheckpoint(checkpointId: string, state:
 				},
 			);
 			break;
-		}
-
-		case "JEV-032": {
-			// Specialist deep fit: choice best_candidate + fits::<id> per candidate + new_specialist_required
+		case "JEV-032":
 			compileCandidateFitChoices(s.candidates, decisions, {
 				id: "best_candidate",
 				instruction: "Best fitting specialist candidate",
@@ -713,134 +717,41 @@ export function compileDecisionProgramForCheckpoint(checkpointId: string, state:
 				describe: (item) => String(item.role ?? item.specialties ?? item.id ?? "unknown"),
 				formatFitInstruction: (id) => `Does specialist candidate '${id}' fulfill the task need?`,
 			});
-
-			decisions.push({
-				kind: "boolean",
-				id: "new_specialist_required",
-				instruction: "Is synthesis of a new specialist required?",
-				criteria: {
-					true: "No shortlisted specialist fits; synthesize one.",
-					false: "An existing specialist can be reused.",
-				},
-			});
-			break;
-		}
-
-		case "JEV-033": {
 			decisions.push(
-				{
-					kind: "boolean",
-					id: "spec_complete",
-					instruction: "Is SpecialistSpec completely specified?",
-					criteria: { true: "All required specialist fields are present.", false: "Material fields are missing." },
-				},
-				{
-					kind: "boolean",
-					id: "role_bounded",
-					instruction: "Is the authority role bounded and compliant?",
-					criteria: { true: "Role stays within allowed authority.", false: "Role exceeds allowed authority." },
-				},
-				{
-					kind: "boolean",
-					id: "tools_skills_sufficient",
-					instruction: "Are required tools and skills adequate?",
-					criteria: {
-						true: "Listed tools and skills cover the mission.",
-						false: "Needed tools or skills are missing.",
-					},
-				},
+				boolQ(
+					"new_specialist_required",
+					"Is synthesis of a new specialist required?",
+					"No shortlisted specialist fits; synthesize one.",
+					"An existing specialist can be reused.",
+				),
 			);
 			break;
-		}
-
-		case "JEV-034": {
+		case "JEV-034":
 			decisions.push(
-				...unlessSettledByCode(s.dependenciesComplete, {
-					kind: "boolean",
-					id: "dependencies_resolved",
-					instruction: "Are all specialist dependencies (tools, capabilities, skills) resolved?",
-					criteria: {
-						true: "Every listed dependency is resolved.",
-						false: "One or more dependencies remain missing.",
-					},
-				}),
-				{
-					kind: "boolean",
-					id: "capabilities_ready",
-					instruction: "Are required capabilities active and usable?",
-					criteria: { true: "Required capabilities are active.", false: "Capabilities are inactive or missing." },
-				},
-				{
-					kind: "boolean",
-					id: "tools_available",
-					instruction: "Are declared tools available in worker environment?",
-					criteria: { true: "Declared tools are available.", false: "One or more tools are unavailable." },
-				},
+				...unlessSettledByCode(
+					s.dependenciesComplete,
+					boolQ(
+						"dependencies_resolved",
+						"Are all specialist dependencies (tools, capabilities, skills) resolved?",
+						"Every listed dependency is resolved.",
+						"One or more dependencies remain missing.",
+					),
+				),
+				boolQ(
+					"capabilities_ready",
+					"Are required capabilities active and usable?",
+					"Required capabilities are active.",
+					"Capabilities are inactive or missing.",
+				),
+				boolQ(
+					"tools_available",
+					"Are declared tools available in worker environment?",
+					"Declared tools are available.",
+					"One or more tools are unavailable.",
+				),
 			);
 			break;
-		}
-
-		case "JEV-035": {
-			decisions.push(
-				{
-					kind: "boolean",
-					id: "contract_sound",
-					instruction: "Is the WorkerExecutionContract complete and valid?",
-					criteria: { true: "Contract is complete and valid.", false: "Contract is incomplete or invalid." },
-				},
-				{
-					kind: "boolean",
-					id: "authority_bounded",
-					instruction: "Does worker authority stay within its profile ceiling?",
-					criteria: {
-						true: "Authority fits within profile ceiling.",
-						false: "Authority exceeds profile ceiling.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "within_charter",
-					instruction: "Is worker execution contract within parent execution charter?",
-					criteria: { true: "Contract stays inside parent charter.", false: "Contract exceeds parent charter." },
-				},
-			);
-			break;
-		}
-
-		case "JEV-036": {
-			decisions.push(
-				{
-					kind: "boolean",
-					id: "mission_fulfilled",
-					instruction: "Did the specialist fulfill its assigned mission?",
-					criteria: {
-						true: "Assigned mission outcomes are met.",
-						false: "Mission outcomes are unmet or incomplete.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "proof_satisfied",
-					instruction: "Were proof obligations satisfied with evidence?",
-					criteria: {
-						true: "Required proof obligations have evidence.",
-						false: "Proof obligations lack evidence.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "errors_cleared",
-					instruction: "Were any execution errors resolved?",
-					criteria: {
-						true: "No unresolved execution errors remain.",
-						false: "Execution errors remain unresolved.",
-					},
-				},
-			);
-			break;
-		}
-
-		case "JEV-040": {
+		case "JEV-040":
 			decisions.push(
 				{
 					kind: "choice",
@@ -869,48 +780,36 @@ export function compileDecisionProgramForCheckpoint(checkpointId: string, state:
 				},
 			);
 			break;
-		}
-
 		case "JEV-041": {
 			const candidatesList = Array.isArray(s.candidates) ? (s.candidates as Array<Record<string, unknown>>) : [];
-			if (candidatesList.length > 0) {
-				for (const item of candidatesList) {
-					const id = String(item.id ?? "unknown");
-					decisions.push({
-						kind: "boolean",
-						id: `competes::${id}`,
-						instruction: `Does proposed responsibility compete with or duplicate existing responsibility '${id}'?`,
-						criteria: {
-							true: "Overlaps or duplicates that owner's responsibility.",
-							false: "Distinct responsibility with no overlap.",
-						},
-					});
-				}
+			for (const item of candidatesList) {
+				const id = String(item.id ?? "unknown");
+				decisions.push(
+					boolQ(
+						`competes::${id}`,
+						`Does proposed responsibility compete with or duplicate existing responsibility '${id}'?`,
+						"Overlaps or duplicates that owner's responsibility.",
+						"Distinct responsibility with no overlap.",
+					),
+				);
 			}
 			decisions.push(
-				{
-					kind: "boolean",
-					id: "unique_responsibility",
-					instruction: "Is proposed responsibility unique and non-competing?",
-					criteria: {
-						true: "No existing owner shares this responsibility.",
-						false: "An existing owner already covers it.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "competing_existing_detected",
-					instruction: "Is there an existing semantic owner for this responsibility?",
-					criteria: {
-						true: "An existing semantic owner is present.",
-						false: "No competing semantic owner exists.",
-					},
-				},
+				boolQ(
+					"unique_responsibility",
+					"Is proposed responsibility unique and non-competing?",
+					"No existing owner shares this responsibility.",
+					"An existing owner already covers it.",
+				),
+				boolQ(
+					"competing_existing_detected",
+					"Is there an existing semantic owner for this responsibility?",
+					"An existing semantic owner is present.",
+					"No competing semantic owner exists.",
+				),
 			);
 			break;
 		}
-
-		case "JEV-042": {
+		case "JEV-042":
 			decisions.push(
 				{
 					kind: "choice",
@@ -918,117 +817,15 @@ export function compileDecisionProgramForCheckpoint(checkpointId: string, state:
 					instruction: "Recommended responsibility disposition",
 					options: RESPONSIBILITY_DISPOSITIONS,
 				},
-				{
-					kind: "boolean",
-					id: "same_responsibility",
-					instruction: "Is this identical in intent to an existing responsibility?",
-					criteria: { true: "Same semantic intent as an existing owner.", false: "Different semantic intent." },
-				},
+				boolQ(
+					"same_responsibility",
+					"Is this identical in intent to an existing responsibility?",
+					"Same semantic intent as an existing owner.",
+					"Different semantic intent.",
+				),
 			);
 			break;
-		}
-
-		case "JEV-043": {
-			decisions.push(
-				{
-					kind: "boolean",
-					id: "mutations_conform_to_disposition",
-					instruction: "Do file mutations conform to granted responsibility disposition?",
-					criteria: {
-						true: "Mutations match the granted disposition.",
-						false: "Mutations diverge from the disposition.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "no_unauthorized_duplication",
-					instruction: "Is the mutated code free of unauthorized semantic duplication?",
-					criteria: {
-						true: "No unauthorized duplication introduced.",
-						false: "Unauthorized semantic duplication exists.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "duplicate_responsibility_introduced",
-					instruction: "Did this mutation introduce an unauthorized duplicate responsibility?",
-					criteria: {
-						true: "Mutation added a duplicate responsibility.",
-						false: "Mutation did not add a duplicate.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "intentional_waiver_applies",
-					instruction: "Does an approved intentional duplication waiver apply to this mutation?",
-					criteria: {
-						true: "An approved waiver explicitly covers this.",
-						false: "No valid approved waiver covers this.",
-					},
-				},
-			);
-			break;
-		}
-
-		case "JEV-044": {
-			decisions.push(
-				{
-					kind: "boolean",
-					id: "no_hidden_duplicates",
-					instruction: "Did the final semantic dedup sweep prove zero hidden duplicates?",
-					criteria: {
-						true: "Sweep found no hidden duplicate owners.",
-						false: "Hidden duplicate owners remain or are unproved.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "single_semantic_owner",
-					instruction: "Does every implemented responsibility have exactly one owner?",
-					criteria: {
-						true: "Each responsibility has one clear owner.",
-						false: "At least one responsibility has multiple owners.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "unintentional_duplicate_remaining",
-					instruction: "Are there unintentional duplicate responsibilities remaining?",
-					criteria: {
-						true: "Unintentional duplicates still remain.",
-						false: "No unintentional duplicates remain.",
-					},
-				},
-			);
-			break;
-		}
-
-		case "JEV-045": {
-			decisions.push(
-				{
-					kind: "boolean",
-					id: "waiver_valid",
-					instruction: "Is the intentional duplication waiver valid for this responsibility?",
-					criteria: {
-						true: "Waiver matches scope and remains valid.",
-						false: "Waiver is expired, mismatched, or invalid.",
-					},
-				},
-				{
-					kind: "boolean",
-					id: "architectural_rationale_sound",
-					instruction: "Is the architectural justification for duplication sound?",
-					criteria: {
-						true: "Rationale justifies separate ownership.",
-						false: "Rationale is weak or unsubstantiated.",
-					},
-				},
-			);
-			break;
-		}
-
-		case "JEV-WORKER-SUPERVISION": {
-			// Collapsed from 8 multilingual Nouls to 1 Choice (`worker_state`) + 1 companion Noul (`needs_intervention`).
+		case "JEV-WORKER-SUPERVISION":
 			decisions.push(
 				{
 					kind: "choice",
@@ -1062,23 +859,17 @@ export function compileDecisionProgramForCheckpoint(checkpointId: string, state:
 						},
 					} satisfies Record<WorkerSupervisionState, ChoiceOption>,
 				},
-				{
-					kind: "boolean",
-					id: "needs_intervention",
-					direction: "required_false",
-					instruction: "Does this worker need supervisor intervention right now rather than continuing silently?",
-					criteria: {
-						true: "The worker is stuck, repeating a failing strategy, off-track, blocked, or finished and waiting for verification.",
-						false: "The worker is progressing normally on its mission for its role and should continue uninterrupted.",
-					},
-				},
+				boolQ(
+					"needs_intervention",
+					"Does this worker need supervisor intervention right now rather than continuing silently?",
+					"The worker is stuck, repeating a failing strategy, off-track, blocked, or finished and waiting for verification.",
+					"The worker is progressing normally on its mission for its role and should continue uninterrupted.",
+					"required_false",
+				),
 			);
 			break;
-		}
-
-		default: {
+		default:
 			throw new Error(`Unrecognized steering checkpoint '${checkpointId}'`);
-		}
 	}
 
 	return createDecisionProgram({

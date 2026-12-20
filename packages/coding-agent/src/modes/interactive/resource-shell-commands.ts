@@ -20,6 +20,7 @@ import type { SettingsScope } from "../../core/settings/settings-schema.ts";
 import { getAgentDir } from "../../core/storage/runtime-config.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { BashExecutionComponent } from "./components/bash-execution.ts";
+import { presentInspectionReport } from "./components/inspection-overlay.ts";
 import { confirmResourceChange, type InteractiveSelectionHost } from "./interactive-selection-prompts.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
@@ -44,6 +45,7 @@ export interface InstallResourcesHost extends InteractiveSelectionHost {
 
 export interface CurateCommandHost {
 	readonly session: Pick<AgentSession, "archivePromotedSkill" | "restorePromotedSkill" | "proposeSkillCuration">;
+	readonly ui?: TUI;
 	showStatus(message: string): void;
 }
 
@@ -68,98 +70,54 @@ export async function handleInstallResourcesCommand(host: InstallResourcesHost, 
 	const words = interfaceText().resources;
 	try {
 		const tokens = argsString.split(/\s+/).filter(Boolean);
-		let force = false;
-		let dir = "";
-		for (const t of tokens) {
-			if (t === "--force") {
-				force = true;
-			} else {
-				dir = t;
-			}
-		}
-
-		if (!dir) {
-			host.showError(words.install.usage);
-			return;
-		}
-
+		const force = tokens.includes("--force");
+		const dir = tokens.findLast((t) => t !== "--force") ?? "";
+		if (!dir) return host.showError(words.install.usage);
 		const canonical = host.settingsManager.canonicalizePath(dir);
-		if (!canonical || !fs.existsSync(canonical)) {
-			host.showError(words.install.missingDir(dir));
-			return;
-		}
-
-		const trustedRoots = host.settingsManager.getTrustedResourceRoots();
-		const trusted = trustedRoots.includes(canonical);
-
-		if (!trusted) {
+		if (!canonical || !fs.existsSync(canonical)) return host.showError(words.install.missingDir(dir));
+		if (!host.settingsManager.getTrustedResourceRoots().includes(canonical)) {
 			const trust = await confirmResourceChange(host, {
 				title: words.install.trustTitle,
 				description: words.install.trustDescription(canonical),
 				acceptDescription: words.install.trustAccept,
 				rejectDescription: words.install.trustReject,
 			});
-
-			if (!trust) {
-				host.showStatus(words.install.aborted);
-				return;
-			}
-
+			if (!trust) return host.showStatus(words.install.aborted);
 			host.settingsManager.addTrustedResourceRoot(canonical, "global");
 		}
-
-		const subdirs = ["skills", "extensions", "prompts", "themes", "profiles", "agents"];
 		const stats = { installed: [] as string[], skipped: [] as string[] };
 		const userAgentDir = getAgentDir();
-
-		for (const sub of subdirs) {
+		for (const sub of ["skills", "extensions", "prompts", "themes", "profiles", "agents"]) {
 			const srcSub = path.join(canonical, sub);
-			const destSub = path.join(userAgentDir, sub);
-			if (fs.existsSync(srcSub)) {
-				host.copyResourcesRecursively(srcSub, destSub, force, stats);
-			}
+			if (fs.existsSync(srcSub)) host.copyResourcesRecursively(srcSub, path.join(userAgentDir, sub), force, stats);
 		}
-
-		const installedCount = stats.installed.length;
-		const skippedCount = stats.skipped.length;
-		host.showStatus(words.install.complete(installedCount, skippedCount));
-
+		host.showStatus(words.install.complete(stats.installed.length, stats.skipped.length));
 		await host.handleReloadCommand();
 	} catch (error) {
 		host.showError(error instanceof Error ? error.message : String(error));
 	}
 }
 
-/**
- * `/curate` — skill curator (#32). With no args, lists reflection-promoted skills proposed for
- * archival (stale/unused) and pairs proposed for consolidation (overlapping). PROPOSE-ONLY: the user
- * applies actions explicitly via `/curate archive <name>` / `/curate restore <name>`. Never touches
- * hand-authored skills; archival is restorable.
- */
+/** `/curate`: list (propose-only) or archive/restore reflection-promoted skills. */
 export function handleCurateCommand(host: CurateCommandHost, args: string): void {
 	const words = interfaceText().resources.curate;
 	const [sub, name] = args.split(/\s+/, 2);
-	if (sub === "archive" && name) {
-		host.showStatus(host.session.archivePromotedSkill(name) ? words.archived(name) : words.archiveFailed(name));
-		return;
-	}
-	if (sub === "restore" && name) {
-		host.showStatus(host.session.restorePromotedSkill(name) ? words.restored(name) : words.restoreFailed(name));
-		return;
-	}
+	if (sub === "archive" && name)
+		return void host.showStatus(
+			host.session.archivePromotedSkill(name) ? words.archived(name) : words.archiveFailed(name),
+		);
+	if (sub === "restore" && name)
+		return void host.showStatus(
+			host.session.restorePromotedSkill(name) ? words.restored(name) : words.restoreFailed(name),
+		);
 	const proposals = host.session.proposeSkillCuration();
-	if (proposals.archive.length === 0 && proposals.consolidate.length === 0) {
-		host.showStatus(words.empty);
-		return;
-	}
-	const lines: string[] = [words.header];
-	for (const a of proposals.archive) {
-		lines.push(words.archiveProposal(a.name, a.reason));
-	}
-	for (const c of proposals.consolidate) {
-		lines.push(words.mergeProposal(c.names[0], c.names[1], (c.overlap * 100) | 0));
-	}
-	host.showStatus(lines.join("\n"));
+	if (proposals.archive.length === 0 && proposals.consolidate.length === 0) return void host.showStatus(words.empty);
+	const lines = [
+		words.header,
+		...proposals.archive.map((a) => words.archiveProposal(a.name, a.reason)),
+		...proposals.consolidate.map((c) => words.mergeProposal(c.names[0], c.names[1], (c.overlap * 100) | 0)),
+	];
+	presentInspectionReport(host.session, host.ui, "/curate", lines.join("\n"), (body) => host.showStatus(body));
 }
 
 export async function handleBashCommand(

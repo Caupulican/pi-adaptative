@@ -11,6 +11,37 @@ import type { ExternalCapabilityAcquisitionGate } from "./external-capability-ac
 import { classifyPackageInstall } from "./external-capability-acquisition-gate.ts";
 import type { AcquisitionDecision } from "./types.ts";
 
+/** Strips shell comments and literal single/double-quoted segments (preserving `$(...)` in double quotes). */
+export function stripShellCommentsAndQuotes(text: string): string {
+	let out = "";
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i]!;
+		if (ch === "\\" && i + 1 < text.length) {
+			out += text.slice(i, i + 2);
+			i++;
+		} else if (ch === "'") {
+			for (out += " ", i++; i < text.length && text[i] !== "'"; i++);
+			out += " ";
+		} else if (ch === '"') {
+			for (out += " ", i++; i < text.length && text[i] !== '"'; i++) {
+				if (text[i] === "\\" && i + 1 < text.length) i++;
+				else if (text[i] === "$" && text[i + 1] === "(") {
+					let depth = 1;
+					for (out += " $(", i += 2; i < text.length && depth > 0; out += text[i++]!)
+						depth += text[i] === "(" ? 1 : text[i] === ")" ? -1 : 0;
+					out += " ";
+					i--;
+				}
+			}
+			out += " ";
+		} else if (ch === "#" && (i === 0 || /[\s;|&(]/.test(text[i - 1]!))) {
+			while (i < text.length && text[i] !== "\n") i++;
+			if (i < text.length) out += "\n";
+		} else out += ch;
+	}
+	return out;
+}
+
 /** Tools whose arguments can start an external acquisition. */
 const ACQUISITION_CAPABLE_TOOLS: readonly string[] = ["bash", "run_process", "python", "powershell"];
 
@@ -22,7 +53,7 @@ const ACQUISITION_CAPABLE_TOOLS: readonly string[] = ["bash", "run_process", "py
 const NETWORK_FETCH_PATTERN =
 	/https?:\/\/[^\s'"`|<>;()]+\.(?:sh|ps1|py|tar\.gz|tgz|zip|exe|bin|deb|rpm|pkg|msi|dmg|appimage|whl|jar)\b/i;
 const GENERIC_HTTP_URL_PATTERN = /https?:\/\/[^\s'"`|<>;()]+/i;
-const FETCH_TO_SHELL_PATTERN = /(?:curl|wget|iwr|irm)[^|\n]*\|\s*(?:bash|sh|zsh|pwsh|powershell|iex)/i;
+const FETCH_TO_SHELL_PATTERN = /(?:curl|wget|iwr|irm)[^|\n;&]*\|\s*(?:bash|sh|zsh|pwsh|powershell|iex)\b/i;
 
 /**
  * Indicators that an unresolved shell command actually involves external acquisition, download,

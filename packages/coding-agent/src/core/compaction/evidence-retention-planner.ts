@@ -315,7 +315,7 @@ export class EvidenceRetentionPlanner {
 		const preserveRecentThreshold =
 			input.preserveRecentCount !== undefined && input.preserveRecentCount > 0
 				? Math.max(0, totalPairs - input.preserveRecentCount)
-				: -1;
+				: Number.POSITIVE_INFINITY;
 
 		for (let i = 0; i < totalPairs; i++) {
 			const pair = input.toolPairs[i]!;

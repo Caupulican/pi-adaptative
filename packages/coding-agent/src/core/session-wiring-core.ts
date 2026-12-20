@@ -63,6 +63,7 @@ import type { DurableCustomMessageTurnController } from "./durable-custom-messag
 import type { BackgroundToolTaskController } from "./execution/background-tool-task-controller.ts";
 import type { BashExecutionPort } from "./execution/bash-execution-port.ts";
 import { SessionSemanticPlaneController } from "./execution/session-semantic-plane-controller.ts";
+import type { CompiledOrchestratorProfile } from "./execution/swarm/orchestrator-profile-compiler.ts";
 import type { ExtensionBindingController } from "./extension-binding-controller.ts";
 import type {
 	ExtensionCommandContextActions,
@@ -386,6 +387,8 @@ export abstract class SessionWiringCore {
 						coworkGate: {
 							coworkState: { isCompletionBlocked: (repoRoot) => [...cowork.activeBlocks(repoRoot)] },
 							getCurrentDiffHash: () => undefined,
+							isHeld: () => cowork.reviewState.isHeld(),
+							getHoldReason: () => cowork.reviewState.getHoldReason(),
 						},
 					}
 				: undefined,
@@ -704,6 +707,7 @@ export abstract class SessionWiringCore {
 			getFullSkills: () => skillsForSessionRole(this._resourceLoader.getSkills().skills),
 			refreshSkills: (onBlocked) => this._resourceLoader.refreshSkills?.(onBlocked),
 			requestLiveRefresh: (apply) => this._cache.liveReload.deferWhileBusy("skills-vault", apply),
+			onColdMutationDeferred: (fn) => this._contextEngine.enqueueColdDeferral(fn),
 			getSemanticEngine: () => this._semanticPlane.recordingSemanticEngine(),
 			getSemanticProvider: () => config.systemOne?.provider ?? this.settingsManager.getSystemOneSettings().provider,
 			getSearchOrigin: () => this._semanticUsage.captureOrigin(),
@@ -779,6 +783,7 @@ export abstract class SessionWiringCore {
 			getSessionConfinement: () => this._runtimeBuilder.sessionConfinement,
 			getSystemPromptOverride: () => this.ownerSystemPrompt.get(),
 			getAgentIdentity: () => config.agentIdentity ?? readAgentIdentity(this._agentDir),
+			getCompiledOrchestratorProfile: () => this._getCompiledOrchestratorProfile(),
 			promptClock: config.timers.port("system-prompt"),
 		});
 		this.ownerSystemPrompt = new SessionSystemPromptController({
@@ -1122,6 +1127,9 @@ export abstract class SessionWiringCore {
 	}
 	protected _refreshBaseSystemPrompt(): boolean {
 		return false;
+	}
+	protected _getCompiledOrchestratorProfile(): CompiledOrchestratorProfile | undefined {
+		return undefined;
 	}
 	protected _reloadWithAuthority(_o?: unknown): Promise<void> {
 		return Promise.resolve();

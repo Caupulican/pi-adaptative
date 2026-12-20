@@ -167,3 +167,83 @@ it("offers each callable extension alias and the built-in once alongside the act
 	expect(names?.filter((name) => name === "new" || name.startsWith("new:"))).toEqual(["new", "new:1", "new:2"]);
 	expect(names?.filter((name) => name.startsWith("skill:"))).toEqual(["skill:visible"]);
 });
+
+it("unlocks read-only multi-token subcommands while busy and guards mutating commands", async () => {
+	const { router, host, commands, queue } = editorRoute(true);
+	Object.assign(host, {
+		handleAutoLearnCommand: vi.fn(),
+		handleModelsCommand: vi.fn(),
+		showFitnessModelSelector: vi.fn(),
+		showTrustSelector: vi.fn(),
+		settingsManager: { getProactivitySettings: () => ({ preferences: "" }) },
+		extensionRunner: {
+			getCommand: (name: string) =>
+				name === "pi-collaboration"
+					? { concurrency: "always" }
+					: name === "pi-chat"
+						? { concurrency: (args: string) => (args.trim() === "status" ? "always" : "idle_only") }
+						: undefined,
+		},
+		session: {
+			...host.session,
+			prompt: vi.fn(),
+		},
+		refreshAutonomyFooterStatus: vi.fn(),
+	});
+	Object.assign(commands, {
+		handleTaskCommand: vi.fn(),
+		handleSoulCommand: vi.fn(),
+		handleSystemPromptCommand: vi.fn(),
+		handleProfilesCommand: vi.fn(),
+	});
+
+	for (const cmd of [
+		"/learn review",
+		"/task list",
+		"/task all",
+		"/task list all",
+		"/task list --all",
+		"/steps list",
+		"/steps all",
+		"/steps list all",
+		"/steps list --all",
+		"/proactivity prefs",
+		"/auto-learn agents-md",
+		"/auto-learn agents-md review",
+		"/auto-learn agents-md status",
+		"/auto-learn comparison run-1 0",
+		"/models list",
+		"/soul show",
+		"/soul history",
+		"/pi-collaboration",
+		"/pi-chat status",
+	]) {
+		expect(router.isAlwaysConcurrentCommand(cmd)).toBe(true);
+	}
+
+	for (const cmd of [
+		"/profiles",
+		"/profiles dev",
+		"/trust",
+		"/sysprompt",
+		"/soul",
+		"/models add llama3",
+		"/fitness",
+		"/goal edit",
+		"/auto-learn run",
+	]) {
+		expect(router.isAlwaysConcurrentCommand(cmd)).toBe(false);
+		host.showWarning.mockClear();
+		host.editor.setText.mockClear();
+		queue.submitLiveMessage.mockClear();
+		await router.route(cmd);
+		expect(host.showWarning).toHaveBeenCalledOnce();
+		expect(host.editor.setText).toHaveBeenCalledWith(cmd, []);
+		expect(queue.submitLiveMessage).not.toHaveBeenCalled();
+	}
+
+	expect(router.isAlwaysConcurrentCommand("/pi-chat setup")).toBe(false);
+	queue.submitLiveMessage.mockClear();
+	await router.route("/pi-chat setup");
+	expect(queue.submitLiveMessage).toHaveBeenCalledOnce();
+});

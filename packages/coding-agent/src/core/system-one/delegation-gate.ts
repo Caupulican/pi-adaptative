@@ -19,6 +19,10 @@ import { interfaceText } from "../../kernel/interface-text-port.ts";
 import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
 import type { SessionStandingRef as SessionStanding } from "../../kernel/l2b-tool-ports.ts";
 import type { SessionManager } from "../../kernel/node.ts";
+import {
+	isEffectfulReadOnlyProgram,
+	readOnlyShellPrograms,
+} from "../../kernel/tool-contracts/read-only-shell-policy.ts";
 import { getToolExecutionKey } from "../../kernel/tool-failure-memory.ts";
 import { CONFIG_DIR_NAME } from "../storage/runtime-config.ts";
 import { evidencedAnswer, noulProbability } from "./answer-acceptance.ts";
@@ -139,7 +143,12 @@ export class DelegationGate {
 		const engine = this.deps.getEngine();
 		const command =
 			toolName === "run_process" ? processArgv(args)?.join(" ") : getL2bRuntimePort().commandFromToolArgs(args);
-		if (!engine || !command) return undefined;
+		if (!command) return undefined;
+		if (toolName === "bash" || toolName === "powershell") {
+			const programs = readOnlyShellPrograms(command, toolName === "powershell" ? "powershell" : "posix");
+			if (programs?.every((name) => !isEffectfulReadOnlyProgram(name))) return undefined;
+		}
+		if (!engine) return undefined;
 		const { verdicts, assertCurrent } = this.turns.current(this.deps);
 		const key = `${toolName}\u0000${getToolExecutionKey(toolName, args)}`;
 		let taskWork = verdicts.get(key);

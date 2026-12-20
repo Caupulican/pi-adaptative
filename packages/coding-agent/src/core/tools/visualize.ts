@@ -44,9 +44,9 @@ const visualizeSchema = Type.Object({
 		Type.Literal("flow_film"),
 		Type.Literal("interactive_html"),
 	]),
-	title: Type.String({ description: "Short title for the chart, diagram, or explainer." }),
-	slug: Type.Optional(Type.String({ description: "Optional artifact directory slug (sanitized to [a-z0-9_-])." })),
-	subtitle: Type.Optional(Type.String({ description: "Optional subtitle or reading guide." })),
+	title: Type.String(),
+	slug: Type.Optional(Type.String()),
+	subtitle: Type.Optional(Type.String()),
 	chartType: Type.Optional(
 		Type.Union([
 			Type.Literal("bar"),
@@ -62,9 +62,9 @@ const visualizeSchema = Type.Object({
 			Type.Literal("architecture"),
 		]),
 	),
-	unit: Type.Optional(Type.String({ description: "Optional numeric unit (e.g. ms, %, KB)." })),
-	width: Type.Optional(Type.Number({ description: "Target terminal width in columns (default 80)." })),
-	mermaid: Type.Optional(Type.String({ description: "Mermaid diagram source for diagram or flow_film." })),
+	unit: Type.Optional(Type.String()),
+	width: Type.Optional(Type.Number()),
+	mermaid: Type.Optional(Type.String()),
 	graph: Type.Optional(
 		Type.Object({
 			direction: Type.Optional(Type.Union([Type.Literal("TD"), Type.Literal("LR")])),
@@ -91,10 +91,14 @@ const visualizeSchema = Type.Object({
 		}),
 	),
 	flowSpec: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
-	data: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+	data: Type.Optional(
+		Type.Record(Type.String(), Type.Unknown(), {
+			description: "items | labels+series | values | rows+cols+matrix | headers+rows | layers+nodes+edges",
+		}),
+	),
 	coworkReview: Type.Optional(
 		Type.Object({
-			endpoint: Type.String({ description: "Loopback HTTP endpoint for accept/block/comment review actions." }),
+			endpoint: Type.String(),
 			token: Type.Optional(Type.String()),
 			artifactId: Type.Optional(Type.String()),
 		}),
@@ -237,13 +241,18 @@ function toHtmlChartKind(chartType?: VisualizeInput["chartType"]): HtmlChartKind
 		case "sankey":
 		case "treemap":
 		case "architecture":
+		case "grouped_bar":
+		case "sparkline":
+		case "table":
 		case "bar":
 			return chartType;
-		case "grouped_bar":
-			return "bar";
 		default:
 			return "bar";
 	}
+}
+
+function resolveNodeExecutable(): string {
+	return typeof (process.versions as { bun?: string }).bun === "string" ? "node" : process.execPath;
 }
 
 async function runFlowFilm(
@@ -255,13 +264,14 @@ async function runFlowFilm(
 	const warnings: string[] = [];
 	const specPath = join(outDir, "spec.json");
 	const htmlPath = join(outDir, "index.html");
+	const nodeBin = resolveNodeExecutable();
 	if (input.flowSpec) {
 		await writeFile(specPath, `${JSON.stringify(input.flowSpec, null, 2)}\n`, "utf8");
 	} else if (input.mermaid) {
 		const mmdPath = join(outDir, "diagram.mmd");
 		await writeFile(mmdPath, `${input.mermaid}\n`, "utf8");
 		const { stdout } = await execFileAsync(
-			"node",
+			nodeBin,
 			[scriptPath, "import", mmdPath, "--out", specPath, "--title", input.title],
 			{ timeout: 15_000, signal },
 		);
@@ -270,7 +280,7 @@ async function runFlowFilm(
 		warnings.push("flow_film requires flowSpec or mermaid source; falling back to static preview.");
 		return { warnings };
 	}
-	await execFileAsync("node", [scriptPath, "html", specPath, "--out", htmlPath], { timeout: 15_000, signal });
+	await execFileAsync(nodeBin, [scriptPath, "html", specPath, "--out", htmlPath], { timeout: 15_000, signal });
 	return { htmlPath, specPath, warnings };
 }
 
@@ -281,9 +291,9 @@ export function createVisualizeToolDefinition(
 	return {
 		name: "visualize",
 		label: "Visualize",
-		description:
-			"Render terminal charts, Mermaid/SVG diagrams, explain-flow animations, or offline interactive HTML visualizations. Writes artifacts under PI_EXPLAINERS_DIR/<slug>/ and returns an inline TUI preview with clickable file links.",
+		description: "Render TUI charts, Mermaid/SVG diagrams, flow films, or offline HTML under PI_EXPLAINERS_DIR.",
 		promptSnippet: "Render TUI charts, Mermaid/SVG diagrams, flow films, or offline HTML visuals",
+		neverDefer: true,
 		parameters: visualizeSchema,
 		async execute(_toolCallId, input, signal) {
 			signal?.throwIfAborted();

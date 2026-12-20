@@ -23,6 +23,7 @@ import type { ThinkingLevel } from "../../kernel/index.ts";
 import { isValidThinkingLevel } from "../../kernel/thinking-level.ts";
 import { formatAdvisorSummary } from "./components/advisor-settings-submenu.ts";
 import { DynamicBorder } from "./components/dynamic-border.ts";
+import { presentInspectionReport } from "./components/inspection-overlay.ts";
 import { createSelectorList, handleSelectorFilterInput } from "./components/selector-list.ts";
 import { mountModelSearch, SelectSubmenu, scopeLabel, screenText } from "./components/settings-submenu-primitives.ts";
 import { modelPickerOptions } from "./model-picker-options.ts";
@@ -81,39 +82,29 @@ export function clearAdvisorOverride(
 	return effective;
 }
 
+const PEER_SCOPES: Record<string, SettingsScope> = {
+	global: "global",
+	project: "project",
+	dir: "directoryProfile",
+	directory: "directoryProfile",
+	directoryprofile: "directoryProfile",
+};
+
 function parsePeerScope(token: string): SettingsScope | undefined {
-	switch (token.toLowerCase()) {
-		case "global":
-			return "global";
-		case "project":
-			return "project";
-		case "dir":
-		case "directory":
-		case "directoryprofile":
-			return "directoryProfile";
-		default:
-			return undefined;
-	}
+	return PEER_SCOPES[token.toLowerCase()];
 }
 
 function parsePeerCommandArgs(argsText: string): { scope?: SettingsScope; actionTokens: string[] } {
-	const stripped = argsText.trim().replace(/^\/(?:peer|advisor)(?:\s+|$)/i, "");
-	const tokens = stripped.split(/\s+/).filter(Boolean);
+	const tokens = argsText
+		.trim()
+		.replace(/^\/(?:peer|advisor)(?:\s+|$)/i, "")
+		.split(/\s+/)
+		.filter(Boolean);
 	if (tokens.length === 0) return { actionTokens: [] };
-
 	const firstScope = parsePeerScope(tokens[0]!);
-	if (firstScope) {
-		return { scope: firstScope, actionTokens: tokens.slice(1) };
-	}
-
-	if (tokens.length > 1) {
-		const lastScope = parsePeerScope(tokens[tokens.length - 1]!);
-		if (lastScope) {
-			return { scope: lastScope, actionTokens: tokens.slice(0, -1) };
-		}
-	}
-
-	return { actionTokens: tokens };
+	if (firstScope) return { scope: firstScope, actionTokens: tokens.slice(1) };
+	const lastScope = tokens.length > 1 ? parsePeerScope(tokens[tokens.length - 1]!) : undefined;
+	return lastScope ? { scope: lastScope, actionTokens: tokens.slice(0, -1) } : { actionTokens: tokens };
 }
 
 function formatAdvisorValue(settings: AdvisorSettings | undefined): string {
@@ -238,17 +229,14 @@ function showPeerStatus(host: PeerCommandHost): void {
 		`Lead model: ${lead ? `${formatModelRef(lead)} (${host.session.thinkingLevel})` : "none"}`,
 	];
 
-	if (effective.error) {
-		lines.push(`Configuration error: ${effective.error}`);
-	}
-
-	if (!controller || !options) {
+	if (effective.error) lines.push(`Configuration error: ${effective.error}`);
+	if (!controller || !options)
 		lines.push("Eligible peers: unavailable (peer review controller inactive in this session)");
-	} else if (options.peers.length === 0) {
+	else if (options.peers.length === 0)
 		lines.push(
 			`Eligible peers: none (${options.reason ?? "no eligible models under current lead/auth/quota/scope"})`,
 		);
-	} else {
+	else {
 		const preview = options.peers.slice(0, 12).map((peer) => `${peer.ref} [${peer.thinkingLevels.join("/")}]`);
 		const remainder = options.peers.length > 12 ? ` (+${options.peers.length - 12} more)` : "";
 		lines.push(`Eligible peers (${options.peers.length}): ${preview.join(", ")}${remainder}`);
@@ -289,7 +277,7 @@ function showPeerStatus(host: PeerCommandHost): void {
 		lines.push("Journal reviews: 0");
 	}
 
-	host.showStatus(lines.join("\n"));
+	presentInspectionReport(host.session, host.ui, "/peer", lines.join("\n"), (body) => host.showStatus(body));
 }
 
 function reasoningLevelsForModel(model: Model<Api>): ThinkingLevel[] {
@@ -328,14 +316,12 @@ function buildPickerOptions(
 		},
 	];
 
-	if (hasOverride) {
+	if (hasOverride)
 		items.push({
 			value: PICKER_CLEAR_VALUE,
 			label: `Clear ${scopeLabel(targetScope)} override`,
 			description: `Remove ${scopeLabel(targetScope)} override and inherit parent scope`,
 		});
-	}
-
 	const catalog = modelPickerOptions(host.session.modelRegistry, host.session.model, effective);
 	return { items: items.concat(catalog.items), modelsByRef: catalog.modelsByRef };
 }
@@ -426,15 +412,10 @@ class PeerModelPickerComponent extends Container implements Focusable {
 		const model = this.modelsByRef.get(value);
 		if (!model) {
 			this.done();
-			this.host.showError(`Model "${value}" is no longer available.`);
-			return;
+			return void this.host.showError(`Model "${value}" is no longer available.`);
 		}
-
-		if (!isReasoningPeerModel(model)) {
-			savePeerSelection(this.host, this.targetScope, model, undefined, this.done);
-			return;
-		}
-
+		if (!isReasoningPeerModel(model))
+			return void savePeerSelection(this.host, this.targetScope, model, undefined, this.done);
 		this.openEffortStep(model);
 	}
 
@@ -502,69 +483,45 @@ export async function handlePeerCommand(host: PeerCommandHost, argsText: string)
 	const { scope, actionTokens } = parsePeerCommandArgs(argsText);
 	const targetScope: SettingsScope = scope ?? host.settingsManager.getAdvisorSettingsScope() ?? "global";
 
-	if (actionTokens.length === 0) {
-		host.showSelector((done) => {
+	if (actionTokens.length === 0)
+		return void host.showSelector((done) => {
 			const picker = new PeerModelPickerComponent(host, targetScope, done);
 			return { component: picker, focus: picker };
 		});
-		return;
-	}
-
 	const primary = actionTokens[0]!.toLowerCase();
-	if (primary === "status" && actionTokens.length === 1) {
-		showPeerStatus(host);
-		return;
-	}
-
-	if ((primary === "auto" || primary === "off") && actionTokens.length === 1) {
-		savePeerSelection(host, targetScope, primary);
-		return;
-	}
-
+	if (primary === "status" && actionTokens.length === 1) return void showPeerStatus(host);
+	if ((primary === "auto" || primary === "off") && actionTokens.length === 1)
+		return void savePeerSelection(host, targetScope, primary);
 	if (primary === "clear" && actionTokens.length === 1) {
 		const clearScope = scope ?? host.settingsManager.getAdvisorSettingsScope();
-		if (!clearScope) {
-			host.showStatus("No peer override is currently active.");
-			return;
-		}
+		if (!clearScope) return void host.showStatus("No peer override is currently active.");
 		clearAdvisorOverride(host.settingsManager, clearScope, (message) => host.showStatus(message));
 		return;
 	}
-
-	if (actionTokens.length > 2) {
-		host.showError("Usage: /peer [global|project|dir] [status|auto|off|clear|<provider/model> [effort]]");
-		return;
-	}
-
+	if (actionTokens.length > 2)
+		return void host.showError("Usage: /peer [global|project|dir] [status|auto|off|clear|<provider/model> [effort]]");
 	const modelQuery = actionTokens[0]!;
 	const effortToken = actionTokens[1]?.toLowerCase();
 	const matches = exactModelReferenceMatches(modelQuery, host.session.modelRegistry.getAll());
-	if (matches.length > 1 && !modelQuery.includes("/")) {
-		const refs = matches.map(formatModelRef).join(", ");
-		host.showError(`Model "${modelQuery}" matches multiple providers: ${refs}. Specify <provider/model>.`);
-		return;
-	}
-	if (matches.length !== 1) {
-		host.showError(`Model "${modelQuery}" was not found. Run /peer to pick from configured models.`);
-		return;
-	}
+	if (matches.length > 1 && !modelQuery.includes("/"))
+		return void host.showError(
+			`Model "${modelQuery}" matches multiple providers: ${matches.map(formatModelRef).join(", ")}. Specify <provider/model>.`,
+		);
+	if (matches.length !== 1)
+		return void host.showError(`Model "${modelQuery}" was not found. Run /peer to pick from configured models.`);
 	const resolvedModel = matches[0]!;
-
 	let thinkingLevel: ThinkingLevel | undefined;
 	if (effortToken !== undefined) {
 		const supported = getSupportedThinkingLevels(resolvedModel);
-		if (!isValidThinkingLevel(effortToken)) {
-			host.showError(`Unsupported thinking level "${actionTokens[1]}". Use one of: ${supported.join(", ")}.`);
-			return;
-		}
-		if (!supported.includes(effortToken)) {
-			host.showError(
+		if (!isValidThinkingLevel(effortToken))
+			return void host.showError(
+				`Unsupported thinking level "${actionTokens[1]}". Use one of: ${supported.join(", ")}.`,
+			);
+		if (!supported.includes(effortToken))
+			return void host.showError(
 				`Model ${formatModelRef(resolvedModel)} does not support "${effortToken}". Supported: ${supported.join(", ")}.`,
 			);
-			return;
-		}
 		thinkingLevel = effortToken;
 	}
-
 	savePeerSelection(host, targetScope, resolvedModel, thinkingLevel);
 }

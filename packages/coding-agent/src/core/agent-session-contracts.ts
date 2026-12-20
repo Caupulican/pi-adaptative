@@ -311,7 +311,7 @@ export function initSessionCowork(
 	args: {
 		sessionManager: Pick<SessionManager, "getSessionId" | "getCwd">;
 		agentDir: string;
-		settingsManager: { getGlobalSettings?(): unknown };
+		settingsManager: { getCoworkSettings?(): CoworkSettings | undefined; getGlobalSettings?(): unknown };
 		onOwnerSteer: (text: string) => void;
 		onOwnerFollowUp: (text: string) => void;
 	},
@@ -322,6 +322,7 @@ export function initSessionCowork(
 		agentDir: args.agentDir,
 		getCwd: () => args.sessionManager.getCwd(),
 		getSettings: () =>
+			args.settingsManager.getCoworkSettings?.() ??
 			(args.settingsManager.getGlobalSettings?.() as { cowork?: CoworkSettings } | undefined)?.cowork ?? {
 				autoMode: "auto",
 			},

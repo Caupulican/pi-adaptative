@@ -146,6 +146,8 @@ const TOOL_CAPABILITY_POLICIES = new Map<string, ToolCapabilityPolicy>([
 	[BOT_MAIL_TOOL_NAME, policy([["workflow.message"]], "control-plane")],
 	["improvement_loop", policy([["process.exec", "tests.execute"]], "process-launcher")],
 	["task_automation", policy([["process.exec", "tests.execute"]], "process-launcher")],
+	["visualize", policy([["workflow.plan"]], "control-plane")],
+	["cowork_window", policy([["workflow.plan"]], "control-plane")],
 ]);
 
 const NON_CANONICAL_POLICY_TOOL_NAMES: ReadonlySet<string> = new Set(["edit-diff", "powershell", "shell"]);

@@ -12,7 +12,12 @@ import type { DecisionEvaluation } from "../../kernel/decision/evaluation.ts";
 import { type NoulBandThresholds, noulProbability, readNoul } from "../../kernel/decision/noul.ts";
 import type { Consequence } from "../../kernel/decision/primitives.ts";
 import { createDecisionProgram, type DecisionProgram } from "../../kernel/decision/program.ts";
-import { CONSEQUENCE_MIN_CONFIDENCE, choiceProbability, STEERING_CUTS } from "../../kernel/decision/thresholds.ts";
+import {
+	CONSEQUENCE_MIN_CONFIDENCE,
+	choiceProbability,
+	STEERING_CUTS,
+	YES_NO_BANDS,
+} from "../../kernel/decision/thresholds.ts";
 import type { DecisionEngineRouter } from "../decision/engine-router.ts";
 import { TypeSafeSystemOneDecisionEngine } from "../decision/engines/typesafe-system-one-engine.ts";
 import { isForbiddenRequiredProvenance } from "../decision/policy.ts";
@@ -312,21 +317,17 @@ export class SystemOneSteeringPlane {
 	}
 
 	/**
-	 * Does this answer carry a yes?
-	 *
-	 * With no `threshold` the calibrated band decides: `hard_pass` and `soft_pass` are a yes,
-	 * `hard_fail` is a no, and an `ambiguous` answer is neither -- it is recorded as a doubt and
-	 * reported as a no here, so the checkpoint does not proceed on it. A doubt is not a failure:
-	 * `evaluateSemanticOutcome` turns a checkpoint whose only problem is doubt into `gather_more`,
-	 * which looks again rather than rejecting the work.
-	 *
-	 * A `threshold` is a deliberate per-checkpoint cut from `STEERING_CUTS` (JEV-004/JEV-024's
-	 * `outcomeCompletionPlausible`, JEV-013's `specFulfilled`) and reads the probability directly, as
-	 * the doctrine requires. There is no 0.5 default: a coin flip is ignorance, and it used to pass here.
-	 *
-	 * Every asked question has a result (`certify` rejects a program result that is missing), so an
-	 * answer without a probability is malformed, not undecided: it is a no, as it always was.
+	 * Reads a yes/no answer: calibrated band by default (ambiguous pushes a doubt -> `gather_more`),
+	 * or direct probability comparison when a checkpoint supplies a `STEERING_CUTS` threshold.
 	 */
+	/** Whether a negative defect predicate is present: P <= 0.50 passes cleanly with no doubt. */
+	private isDefectPresent(ans: unknown, predicate: string): boolean {
+		if (ans == null || typeof ans !== "object") return Boolean(ans);
+		const band = readNoul(ans, "required_false", YES_NO_BANDS.operation_effect);
+		if (band === "ambiguous") this.openDoubts.push(predicate);
+		return band === "hard_fail";
+	}
+
 	private isTruthy(ans: unknown, threshold?: number, predicate?: string): boolean {
 		if (ans == null) return false;
 		if (typeof threshold === "number") {
@@ -405,7 +406,7 @@ export class SystemOneSteeringPlane {
 				) {
 					failed.push("ambiguity_severity_acceptable");
 				}
-				if (this.isTruthy(answers.missing_information, undefined, "missing_information")) {
+				if (this.isDefectPresent(answers.missing_information, "missing_information")) {
 					failed.push("no_missing_information");
 				}
 				// Only a decisively incoherent objective ends admission. Ambiguity and missing information
@@ -436,7 +437,7 @@ export class SystemOneSteeringPlane {
 			}
 
 			case "JEV-006": {
-				if (this.isTruthy(answers.strategy_repetition, undefined, "strategy_repetition")) {
+				if (this.isDefectPresent(answers.strategy_repetition, "strategy_repetition")) {
 					failed.push("no_strategy_repetition");
 					outcome = "replan";
 				}
@@ -558,7 +559,7 @@ export class SystemOneSteeringPlane {
 
 			case "JEV-041": {
 				requireTrue("unique_responsibility");
-				if (this.isTruthy(answers.competing_existing_detected, undefined, "competing_existing_detected"))
+				if (this.isDefectPresent(answers.competing_existing_detected, "competing_existing_detected"))
 					failed.push("no_competing_existing_detected");
 				if (failed.length > 0) outcome = "fail";
 				break;
@@ -577,14 +578,9 @@ export class SystemOneSteeringPlane {
 				requireIfAsked("mutations_conform_to_disposition");
 				requireIfAsked("no_unauthorized_duplication");
 				if (
-					this.isTruthy(
-						answers.duplicate_responsibility_introduced,
-						undefined,
-						"duplicate_responsibility_introduced",
-					)
-				) {
+					this.isDefectPresent(answers.duplicate_responsibility_introduced, "duplicate_responsibility_introduced")
+				)
 					failed.push("no_duplicate_responsibility_introduced");
-				}
 				if (failed.length > 0) outcome = "repair";
 				break;
 			}

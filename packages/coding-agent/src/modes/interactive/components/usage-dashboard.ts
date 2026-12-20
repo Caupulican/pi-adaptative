@@ -1,4 +1,4 @@
-import { type Component, getKeybindings, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
+import { type Component, getKeybindings, matchesKey, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import {
 	type AccountOverview,
@@ -414,13 +414,14 @@ export class UsageDashboardComponent implements Component {
 		const keys = getKeybindings();
 		if (this.frame.scroll(data, true)) {
 			this.options.requestRender?.();
-		} else if (data === "r" || data === "R") this.options.onAction("refresh");
-		else if ((data === "x" || data === "X") && this.canRedeemReset) this.options.onAction("reset");
+		} else if (matchesKey(data, "r") || matchesKey(data, "shift+r")) this.options.onAction("refresh");
+		else if ((matchesKey(data, "x") || matchesKey(data, "shift+x")) && this.canRedeemReset)
+			this.options.onAction("reset");
 		else if (
 			keys.matches(data, "tui.select.cancel") ||
 			keys.matches(data, "tui.select.confirm") ||
-			data === "q" ||
-			data === "Q"
+			matchesKey(data, "q") ||
+			matchesKey(data, "shift+q")
 		)
 			this.options.onAction("close");
 	}

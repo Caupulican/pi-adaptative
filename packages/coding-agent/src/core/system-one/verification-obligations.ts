@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { MIN_REPAIRED_RESOLUTION_CONFIDENCE, MIN_RESOLUTION_CONFIDENCE } from "../../kernel/decision/thresholds.ts";
 import { canonicalPathScopeIdentity } from "../../kernel/path-scope.ts";
 import { MAX_SESSION_HEADER_BYTES } from "../../kernel/session/session-manager.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
@@ -35,7 +36,8 @@ const READ_INSPECTION_TOOLS: ReadonlySet<string> = new Set([
 	"zoom",
 ]);
 const MAX_REMEDIATION_RECEIPTS = 16;
-export const MIN_RESOLUTION_CONFIDENCE = 0.93;
+
+export { MIN_REPAIRED_RESOLUTION_CONFIDENCE, MIN_RESOLUTION_CONFIDENCE };
 
 export type VerificationReceiptRole = "reproduction" | "repair" | "recheck";
 export type VerificationDisposition = "rejected" | "repaired";
@@ -1135,7 +1137,9 @@ export class SemanticVerificationObligationTracker {
 		}
 		const selected = prepared.receipts;
 		const proofFingerprint = resolutionProofFingerprint(branchKey, snapshot, input, selected);
-		if (input.judgment.confidence < MIN_RESOLUTION_CONFIDENCE || !input.judgment.accepted) {
+		const minConfidence =
+			input.disposition === "repaired" ? MIN_REPAIRED_RESOLUTION_CONFIDENCE : MIN_RESOLUTION_CONFIDENCE;
+		if (input.judgment.confidence < minConfidence || !input.judgment.accepted) {
 			if (snapshot.judgedTokens.length >= MAX_JUDGED_TOKENS)
 				return { resolved: false, reason: "judgment_history_capacity_reached" };
 			this.save(
@@ -1149,7 +1153,7 @@ export class SemanticVerificationObligationTracker {
 				},
 				false,
 			);
-			if (input.judgment.confidence < MIN_RESOLUTION_CONFIDENCE)
+			if (input.judgment.confidence < minConfidence)
 				return { resolved: false, reason: "judgment_confidence_below_threshold" };
 			return { resolved: false, reason: "judgment_did_not_accept_resolution" };
 		}

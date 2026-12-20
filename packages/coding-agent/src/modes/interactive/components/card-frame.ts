@@ -4,8 +4,8 @@ import { theme } from "../../../presentation/theme-model.ts";
 /** The scroll step a key asks for, or undefined when the key does not scroll. `vim` also accepts j and k. */
 function scrollDelta(data: string, pageRows: number, vim: boolean): number | undefined {
 	const keys = getKeybindings();
-	if (keys.matches(data, "tui.select.up") || (vim && data === "k")) return -1;
-	if (keys.matches(data, "tui.select.down") || (vim && data === "j")) return 1;
+	if (keys.matches(data, "tui.select.up") || (vim && matchesKey(data, "k"))) return -1;
+	if (keys.matches(data, "tui.select.down") || (vim && matchesKey(data, "j"))) return 1;
 	if (keys.matches(data, "tui.select.pageUp")) return -pageRows;
 	if (keys.matches(data, "tui.select.pageDown")) return pageRows;
 	return undefined;
@@ -31,9 +31,9 @@ export class CardFrame {
 
 	scroll(data: string, vim: boolean): boolean {
 		const jump =
-			matchesKey(data, Key.home) || (vim && data === "g")
+			matchesKey(data, Key.home) || (vim && matchesKey(data, "g"))
 				? 0
-				: matchesKey(data, Key.end) || (vim && data === "G")
+				: matchesKey(data, Key.end) || (vim && matchesKey(data, "shift+g"))
 					? this.maxOffset
 					: undefined;
 		if (jump !== undefined) {

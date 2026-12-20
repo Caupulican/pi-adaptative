@@ -11,6 +11,9 @@ export type SemanticEvaluationScope =
 /** Execution ownership is independent of the task identity whose evidence is judged. */
 export type SemanticEvaluationOccupancy = "foreground" | "background";
 
+/** Request deadline tier: advisory calls use the shorter timeout budget. */
+export type SystemOneRequestTier = "advisory" | "gating";
+
 export interface DecisionOptions {
 	/** Synchronous checkpoint immediately before each physical semantic request is dispatched. */
 	readonly onRequestAdmitted?: (requestId: string) => void;
@@ -20,6 +23,7 @@ export interface DecisionOptions {
 	readonly signal?: AbortSignal;
 	readonly consequence?: Consequence;
 	readonly timeoutMs?: number;
+	readonly tier?: SystemOneRequestTier;
 	readonly evaluationScope?: SemanticEvaluationScope;
 	/** Omitted evaluations retain foreground ownership; advisory background work opts out explicitly. */
 	readonly occupancy?: SemanticEvaluationOccupancy;

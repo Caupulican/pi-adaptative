@@ -400,24 +400,11 @@ export class BotTeamChatController {
 		const [arg] = splitHead(rest);
 		const port = this.host.getSessionPort();
 
-		if (arg.length === 0) {
-			this.host.openSelectorModal();
-			return;
-		}
-		if (arg === "root" || arg === "brain") {
-			await this.switchTarget(ROOT_TARGET);
-			return;
-		}
-		if (arg.startsWith("team:")) {
-			await this.openTeam(arg.slice(5), port);
-			return;
-		}
-		if (!arg.startsWith("bot:") && port.getPersistentTeam(arg)) {
-			await this.openTeam(arg, port);
-			return;
-		}
-		const botId = arg.startsWith("bot:") ? arg.slice(4) : arg;
-		await this.openBot(botId, port);
+		if (arg.length === 0) return void this.host.openSelectorModal();
+		if (arg === "root" || arg === "brain") return await this.switchTarget(ROOT_TARGET);
+		if (arg.startsWith("team:")) return await this.openTeam(arg.slice(5), port);
+		if (!arg.startsWith("bot:") && port.getPersistentTeam(arg)) return await this.openTeam(arg, port);
+		await this.openBot(arg.startsWith("bot:") ? arg.slice(4) : arg, port);
 	}
 
 	/** `/remote ...`: machines joined to this session as bots, and hubs this session joined. */
@@ -430,7 +417,7 @@ export class BotTeamChatController {
 		await runRemoteCommand(
 			rawText,
 			{ hub: lanes.getRemoteHub(), reloadChannels: () => lanes.channels.reload() },
-			this.host,
+			{ ...this.host, session: this.host.getSessionPort(), ui: this.host.ui },
 		);
 	}
 
@@ -516,16 +503,10 @@ export class BotTeamChatController {
 					return this.renameBot(rest, port);
 				case "stop": {
 					const [id] = splitHead(rest);
-					const normId = normalizeBotOrTeamId(id, "agentId");
-					const result = port.stopPersistentBot(normId);
-					if (result.stopped) {
-						this.host.showStatus(result.detail);
-					} else {
-						this.host.showWarning(result.detail);
-					}
-					if (!this.isRootChatActive()) {
-						await this.refreshActiveChatView();
-					}
+					const result = port.stopPersistentBot(normalizeBotOrTeamId(id, "agentId"));
+					if (result.stopped) this.host.showStatus(result.detail);
+					else this.host.showWarning(result.detail);
+					if (!this.isRootChatActive()) await this.refreshActiveChatView();
 					return;
 				}
 				case "retire": {
@@ -1020,48 +1001,48 @@ export class BotTeamChatController {
 				schedule: clock,
 				prompt,
 			};
-			if (kind === "bot") {
-				const agentId = targetId;
-				const bot = store.getBot(agentId);
-				if (!bot || bot.retired) {
-					this.host.showWarning(interfaceText().botTeam.botNotFound(agentId));
-					return;
-				}
-				if (!port.backgroundLanes) throw new Error("Save the bot schedule from its project session.");
-				const routine = store.upsertRoutine({
-					...schedule,
-					target: { kind: "bot", agentId },
-					...port.backgroundLanes.captureBotScheduleOrigin(),
-				});
-				const saved = interfaceText().botTeam.routineScheduledBot(
-					routine.routineId,
-					agentId,
-					routineScheduleLabel(routine),
-				);
-				this.host.showStatus(
-					`${saved}\n${formatRoutineList([routine], port.backgroundLanes?.routineAwayReader?.())}`,
-				);
-			} else {
-				const teamId = targetId;
-				const team = port.getPersistentTeam(teamId);
-				if (!team) {
-					this.host.showWarning(interfaceText().botTeam.teamNotFoundSchedule(teamId));
-					return;
-				}
-				const routine = store.upsertRoutine({
-					...schedule,
-					target: captureTeamScheduleTarget(team),
-					teamProjectCwd: port.backgroundLanes.captureBotScheduleOrigin().botProjectCwd,
-				});
-				const saved = interfaceText().botTeam.routineScheduledTeam(
-					routine.routineId,
-					teamId,
-					routineScheduleLabel(routine),
-				);
-				this.host.showStatus(
-					`${saved}\n${formatRoutineList([routine], port.backgroundLanes?.routineAwayReader?.())}`,
-				);
-			}
+			const saved =
+				kind === "bot"
+					? (() => {
+							const bot = store.getBot(targetId);
+							if (!bot || bot.retired)
+								return this.host.showWarning(interfaceText().botTeam.botNotFound(targetId));
+							if (!port.backgroundLanes) throw new Error("Save the bot schedule from its project session.");
+							const routine = store.upsertRoutine({
+								...schedule,
+								target: { kind: "bot", agentId: targetId },
+								...port.backgroundLanes.captureBotScheduleOrigin(),
+							});
+							return {
+								routine,
+								text: interfaceText().botTeam.routineScheduledBot(
+									routine.routineId,
+									targetId,
+									routineScheduleLabel(routine),
+								),
+							};
+						})()
+					: (() => {
+							const team = port.getPersistentTeam(targetId);
+							if (!team) return this.host.showWarning(interfaceText().botTeam.teamNotFoundSchedule(targetId));
+							const routine = store.upsertRoutine({
+								...schedule,
+								target: captureTeamScheduleTarget(team),
+								teamProjectCwd: port.backgroundLanes.captureBotScheduleOrigin().botProjectCwd,
+							});
+							return {
+								routine,
+								text: interfaceText().botTeam.routineScheduledTeam(
+									routine.routineId,
+									targetId,
+									routineScheduleLabel(routine),
+								),
+							};
+						})();
+			if (!saved) return;
+			this.host.showStatus(
+				`${saved.text}\n${formatRoutineList([saved.routine], port.backgroundLanes?.routineAwayReader?.())}`,
+			);
 			this.host.ui.requestRender();
 			return;
 		}
@@ -1078,48 +1059,37 @@ export class BotTeamChatController {
 			case "":
 			case "status": {
 				const status = port.getPersistentBotDaemonStatus?.() ?? port.getBotTeamStore?.().getDaemonStatus();
-				if (!status) {
-					this.host.showWarning(interfaceText().botTeam.daemonStatusUnavailable);
-					return;
-				}
-				this.host.showStatus(describeBotDaemonStatusLines(status, port).join("\n"));
-				return;
+				return status
+					? this.host.showStatus(describeBotDaemonStatusLines(status, port).join("\n"))
+					: this.host.showWarning(interfaceText().botTeam.daemonStatusUnavailable);
 			}
 			case "service": {
 				const awayService = port.backgroundLanes?.getAwayService();
-				if (!awayService) {
-					this.host.showWarning(interfaceText().botTeam.awayServiceUnavailable);
-					return;
-				}
+				if (!awayService) return this.host.showWarning(interfaceText().botTeam.awayServiceUnavailable);
 				const [action] = splitHead(subRest);
-				if (action === "" || action === "status") {
-					this.host.showStatus((await awayService.status()).join("\n"));
-					return;
-				}
+				if (action === "" || action === "status")
+					return this.host.showStatus((await awayService.status()).join("\n"));
 				if (action === "install" || action === "uninstall") {
-					const outcome = action === "install" ? await awayService.install() : await awayService.uninstall();
-					if (outcome.ok) this.host.showStatus(outcome.detail);
-					else this.host.showWarning(outcome.detail);
-					return;
+					const out = await awayService[action]();
+					return out.ok ? this.host.showStatus(out.detail) : this.host.showWarning(out.detail);
 				}
-				this.host.showWarning(interfaceText().botTeam.daemonServiceUsage);
-				return;
+				return this.host.showWarning(interfaceText().botTeam.daemonServiceUsage);
 			}
-			case "start": {
-				const res = port.startPersistentBotDaemon?.();
-				if (!res) return void this.host.showWarning(interfaceText().botTeam.daemonStartUnavailable);
-				const detail = describeBotDaemonLaunch(res.outcome, interfaceText());
-				if (res.started) this.host.showStatus(detail);
-				else this.host.showWarning(detail);
-				return;
-			}
+			case "start":
 			case "stop": {
-				const res = port.stopPersistentBotDaemon?.();
-				if (!res) return void this.host.showWarning(interfaceText().botTeam.daemonStopUnavailable);
-				const detail = describeBotDaemonStop(res.outcome, interfaceText().botTeam);
-				if (res.stopped) this.host.showStatus(detail);
-				else this.host.showWarning(detail);
-				return;
+				const words = interfaceText().botTeam;
+				const res = sub === "start" ? port.startPersistentBotDaemon?.() : port.stopPersistentBotDaemon?.();
+				if (!res)
+					return this.host.showWarning(
+						sub === "start" ? words.daemonStartUnavailable : words.daemonStopUnavailable,
+					);
+				const detail =
+					"started" in res
+						? describeBotDaemonLaunch(res.outcome, interfaceText())
+						: describeBotDaemonStop(res.outcome, words);
+				return ("started" in res ? res.started : res.stopped)
+					? this.host.showStatus(detail)
+					: this.host.showWarning(detail);
 			}
 			case "tick": {
 				const res = await port.tickPersistentRoutines?.();

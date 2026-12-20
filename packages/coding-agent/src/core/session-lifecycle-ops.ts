@@ -376,6 +376,7 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 		});
 		this._promptSubmission = new PromptSubmissionController({
 			holdsGoalTools: () => this._runtimeBuilder.holdsGoalTools(),
+			settingsManager: this.settingsManager,
 			agent: this.agent,
 			sessionManager: this.sessionManager,
 			pendingQueue: this._pendingQueue,

@@ -40,7 +40,7 @@ export function presentModelFitnessOutcome(
 		isForegroundTurnLive(host.session) &&
 		canShowInspectionOverlay(host.ui)
 	) {
-		showInspectionOverlay(host.ui as TUI, "/model-fitness", report);
+		showInspectionOverlay(host.ui as TUI, "/fitness", report);
 		return true;
 	}
 	appendReport(host, report);

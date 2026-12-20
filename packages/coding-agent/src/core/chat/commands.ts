@@ -119,6 +119,10 @@ function showPeers(pi: ExtensionAPI, runtime: ChatRuntime): void {
 export function registerChatCommand(pi: ExtensionAPI, runtime: ChatRuntime): void {
 	pi.registerCommand(CHAT_EXTENSION_NAME, {
 		description: "Manage pi-chat, the local peer-agent message mesh",
+		concurrency: (args) => {
+			const subcommand = args.trim().split(/\s+/)[0] || "help";
+			return subcommand === "status" || subcommand === "peers" || subcommand === "help" ? "always" : "idle_only";
+		},
 		getArgumentCompletions: (prefix) => {
 			const filtered = SUBCOMMANDS.filter((item) => item.startsWith(prefix.trim()));
 			return filtered.length > 0 ? filtered.map((item) => ({ value: item, label: item })) : null;

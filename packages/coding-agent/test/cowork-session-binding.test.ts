@@ -23,6 +23,7 @@ function makeBinding(
 	settings: CoworkSettings,
 	overrides?: {
 		sessionId?: string;
+		interactiveTty?: boolean;
 		onOwnerSteer?: (text: string, event: CoworkVerdictEvent) => void;
 		onOwnerFollowUp?: (text: string, event: CoworkVerdictEvent) => void;
 		onWarning?: (message: string) => void;
@@ -33,6 +34,7 @@ function makeBinding(
 		agentDir,
 		getCwd: () => cwd,
 		getSettings: () => settings,
+		interactiveTty: overrides?.interactiveTty,
 		onOwnerSteer: overrides?.onOwnerSteer ?? (() => {}),
 		onOwnerFollowUp: overrides?.onOwnerFollowUp ?? (() => {}),
 		onWarning: overrides?.onWarning,
@@ -267,14 +269,66 @@ describe("SessionCoworkBinding lifecycle and auto-open", () => {
 		});
 		binding.handleVerdict({ verdict: "accept", repoRoot: repoDir, file: "src/index.ts", diffHash: "h1", at: 3 });
 		binding.handleVerdict({ verdict: "accept_all", repoRoot: repoDir, at: 4 });
+		binding.handleVerdict({ verdict: "pause", repoRoot: repoDir, reason: "Checking diffs", at: 5 });
+		binding.handleVerdict({ verdict: "resume", repoRoot: repoDir, note: "Looks good", at: 6 });
 
-		expect(steers).toHaveLength(2);
+		expect(steers).toHaveLength(3);
 		expect(steers[0]).toContain("[cowork block]");
 		expect(steers[0]).toContain("Missing check");
 		expect(steers[1]).toContain("[cowork comment]");
-		expect(followUps).toHaveLength(2);
+		expect(steers[2]).toContain("[cowork pause]");
+		expect(steers[2]).toContain("Checking diffs");
+		expect(followUps).toHaveLength(3);
 		expect(followUps[0]).toContain("[cowork accepted]");
 		expect(followUps[1]).toContain("[cowork accepted]");
+		expect(followUps[2]).toContain("[cowork resume]");
+		expect(followUps[2]).toContain("Looks good");
+	});
+
+	it("keeps block verdicts without explicit diffHash active until accepted or diff changes", () => {
+		const state = new CoworkReviewState();
+		const repo = makeTempDir();
+		tempDirs.push(repo);
+		state.applyVerdict({
+			verdict: "block",
+			repoRoot: repo,
+			file: "src/unhashed.ts",
+			reason: "Needs review",
+			at: 20,
+		});
+		// Non-git temp dir yields undefined hash; block must remain active instead of silently clearing.
+		expect(state.isCompletionBlocked(repo, () => undefined)).toHaveLength(1);
+		// Accepting clears the block.
+		state.applyVerdict({ verdict: "accept", repoRoot: repo, file: "src/unhashed.ts", at: 21 });
+		expect(state.isCompletionBlocked(repo, () => undefined)).toEqual([]);
+	});
+
+	it("gates auto-spawn on interactive TTY", async () => {
+		const agentDir = makeTempDir();
+		tempDirs.push(agentDir);
+		const repo = makeTempDir();
+		tempDirs.push(repo);
+		const openSpy = vi.spyOn(ManagedWindowManager.prototype, "open").mockResolvedValue({
+			id: "cw-tty",
+			kind: "diff",
+			backend: "overlay",
+			repoOrWorktreePath: resolve(repo),
+			title: "Pi Diff Cowork",
+			owned: true,
+			openedAt: Date.now(),
+		});
+		const nonTty = makeBinding(
+			agentDir,
+			repo,
+			{ autoMode: "auto", preferredBackend: "overlay" },
+			{ sessionId: "sess-nontty", interactiveTty: false },
+		);
+		nonTty.notifyCodeModified(repo);
+		await new Promise<void>((r) => setImmediate(r));
+		expect(openSpy).not.toHaveBeenCalled();
+		expect(nonTty.getWindowManager()).toBeUndefined();
+		expect(existsSync(coworkSocketPath(agentDir, "sess-nontty"))).toBe(false);
+		await nonTty.dispose();
 	});
 
 	it("stays silent in off mode and opens at most once per repo in auto mode without spawning external tools", async () => {
@@ -319,7 +373,7 @@ describe("SessionCoworkBinding lifecycle and auto-open", () => {
 			agentDir,
 			repoA,
 			{ autoMode: "auto", preferredBackend: "overlay" },
-			{ sessionId: "sess-auto" },
+			{ sessionId: "sess-auto", interactiveTty: true },
 		);
 		try {
 			const openedA = waitForOpen();

@@ -20,23 +20,6 @@
  */
 
 import type { RequestPrefixEvidence } from "../../kernel/session/session-entries.ts";
-import {
-	PrefixCustodyGate,
-	type PrefixMutation,
-	type PrefixMutationDecision,
-	type PromptPrefix,
-} from "../context-engine/index.ts";
-
-function custodyKindForMutation(kind: PrefixMutation["kind"]): string {
-	switch (kind) {
-		case "compact":
-			return "compaction";
-		case "cold_skill_swap":
-			return "skill";
-		default:
-			return kind;
-	}
-}
 
 export type CacheBreakClassification =
 	| { readonly classification: "append" }
@@ -94,25 +77,6 @@ export class CacheCustody {
 	private readonly queue: DeferredBreak[] = [];
 	private readonly reasoning = new Map<string, { sent: string | undefined; base: string | undefined }>();
 	private readonly lastSent = new Map<string, Pick<CustodyRequestFacts, "reasoning" | "prompt">>();
-	private readonly prefixGate = new PrefixCustodyGate();
-
-	/** Validate a structured PrefixMutation against the current PromptPrefix without mutating custody state. */
-	validatePrefixMutation(prefix: PromptPrefix, mutation: PrefixMutation): PrefixMutationDecision {
-		return this.prefixGate.validate(prefix, mutation);
-	}
-
-	/** Validate/apply a PrefixMutation and sanction its custody token when it advances the prefix epoch. */
-	applyPrefixMutation(
-		prefix: PromptPrefix,
-		mutation: PrefixMutation,
-		target: CustodyTarget = {},
-	): { readonly decision: PrefixMutationDecision; readonly prefix: PromptPrefix } {
-		const result = this.prefixGate.apply(prefix, mutation);
-		if (result.decision.allowed && result.decision.advancesEpoch) {
-			this.sanction(custodyKindForMutation(mutation.kind), result.decision.reason, target);
-		}
-		return result;
-	}
 
 	/** Issue a token: the conversation's next request (on `lane`, or any lane) may break the prefix for `kind`. */
 	sanction(kind: string, reason: string, target: CustodyTarget = {}): void {

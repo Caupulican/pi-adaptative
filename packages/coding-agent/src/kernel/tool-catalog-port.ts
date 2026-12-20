@@ -103,6 +103,8 @@ export interface LaneToolOptionsBag {
 	readonly repoRead?: Readonly<object>;
 	readonly edit?: Readonly<object>;
 	readonly artifactStore?: unknown;
+	readonly visualize?: unknown;
+	readonly coworkWindow?: unknown;
 }
 
 /** Specification describing one isolated lane's concrete built-in tool factories. */

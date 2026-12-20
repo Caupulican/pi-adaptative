@@ -1,14 +1,11 @@
 /**
  * Root-session binding for managed `lazygit` live cowork: starts `CoworkBridge`, owns
- * `CoworkReviewState` and `ManagedWindowManager`, auto-opens a diff window on the first
- * code modification in a repo when configured (`auto`), routes verdicts back into the
- * root session as owner-controlled steer/follow-up messages, and tears everything down
- * cleanly on session disposal.
+ * `CoworkReviewState` and `ManagedWindowManager`, auto-opens on first edit when `autoMode === "auto"`,
+ * routes verdicts as steer/follow-up messages, and cleans up on session disposal.
  */
 
 import { resolve } from "node:path";
 import type {
-	CoworkSettings,
 	CoworkVerdictEvent,
 	CoworkVerdictOutcome,
 	ManagedWindowHandle,
@@ -21,7 +18,19 @@ import { computeFileDiffHashSync } from "./lazygit-overlay.ts";
 import { ManagedWindowManager } from "./managed-window-manager.ts";
 import { CoworkReviewState } from "./review-state.ts";
 
-export type SessionCoworkBindingDeps = SessionCoworkFactoryHooks;
+export type SessionCoworkBindingDeps = SessionCoworkFactoryHooks & {
+	readonly interactiveTty?: boolean;
+};
+
+function resolveCurrentPiInvocation(): { piExecutable: string; piArgsPrefix: string[] } {
+	const entry = process.argv[1];
+	const isStandaloneBun =
+		typeof (process.versions as { bun?: string }).bun === "string" &&
+		Boolean(entry?.startsWith("/$bunfs/") || entry?.startsWith("B:/~BUN/"));
+	return isStandaloneBun || !entry
+		? { piExecutable: process.execPath, piArgsPrefix: [] }
+		: { piExecutable: process.execPath, piArgsPrefix: [resolve(entry)] };
+}
 
 export class SessionCoworkBinding implements SessionCoworkPort {
 	readonly reviewState = new CoworkReviewState();
@@ -40,8 +49,9 @@ export class SessionCoworkBinding implements SessionCoworkPort {
 		if (this.disposed) return Promise.resolve();
 		this.startPromise ??= this._start().catch((error: unknown) => {
 			this.startPromise = undefined;
-			const msg = error instanceof Error ? error.message : String(error);
-			this.deps.onWarning?.(`Live cowork bridge could not start: ${msg}`);
+			this.deps.onWarning?.(
+				`Live cowork bridge could not start: ${error instanceof Error ? error.message : String(error)}`,
+			);
 		});
 		return this.startPromise;
 	}
@@ -53,16 +63,15 @@ export class SessionCoworkBinding implements SessionCoworkPort {
 			isHeld: () => this.reviewState.snapshot().coworkHold,
 			onVerdict: (event) => this.handleVerdict(event),
 		});
-		if (this.disposed) {
-			await bridge.close();
-			return;
-		}
+		if (this.disposed) return void (await bridge.close());
 		this.bridge = bridge;
 		this.windowManager = new ManagedWindowManager({
 			sessionId: this.deps.sessionId,
 			agentDir: this.deps.agentDir,
 			bridge,
 			getSettings: this.deps.getSettings,
+			...resolveCurrentPiInvocation(),
+			onWarning: this.deps.onWarning,
 		});
 	}
 
@@ -73,26 +82,31 @@ export class SessionCoworkBinding implements SessionCoworkPort {
 	handleVerdict(event: CoworkVerdictEvent): CoworkVerdictOutcome {
 		const outcome = this.reviewState.applyVerdict(event);
 		const scope = event.file ? `${event.file} (${event.repoRoot})` : event.repoRoot;
+		const text = event.note?.trim() || event.reason?.trim();
+		const steer = (msg: string) => this.deps.onOwnerSteer(msg, event);
+		const followUp = (msg: string) => this.deps.onOwnerFollowUp(msg, event);
 		if (event.verdict === "block") {
-			const detail = event.reason ? `: ${event.reason}` : "";
-			this.deps.onOwnerSteer(
-				`[cowork block] Owner blocked ${scope}${detail}. Do not commit or declare completion until revised or accepted.`,
-				event,
+			steer(
+				`[cowork block] Owner blocked ${scope}${event.reason ? `: ${event.reason}` : ""}. Do not commit or declare completion until revised or accepted.`,
 			);
 		} else if (event.verdict === "comment") {
-			this.deps.onOwnerSteer(`[cowork comment] Owner on ${scope}: ${event.note ?? event.reason ?? ""}`, event);
+			steer(`[cowork comment] Owner on ${scope}: ${event.note ?? event.reason ?? ""}`);
 		} else if (event.verdict === "accept" || event.verdict === "accept_all") {
-			const note = event.note ? ` (${event.note})` : "";
-			this.deps.onOwnerFollowUp(`[cowork accepted] Owner accepted ${scope}${note}.`, event);
+			followUp(`[cowork accepted] Owner accepted ${scope}${event.note ? ` (${event.note})` : ""}.`);
+		} else if (event.verdict === "pause") {
+			steer(
+				`[cowork pause] ${event.reason?.trim() || event.note?.trim() || "Paused from cowork review"}. Hold work and do not continue mutating or completing until resumed.`,
+			);
+		} else if (event.verdict === "resume") {
+			followUp(`[cowork resume] Owner resumed cowork review${text ? `: ${text}` : ""}. Continue open work.`);
 		}
 		return outcome;
 	}
 
 	/** Auto-spawns or reuses one managed lazygit pane on the first code modification in a repo. */
 	notifyCodeModified(repoPath?: string): void {
-		if (this.disposed) return;
-		const settings: CoworkSettings = this.deps.getSettings();
-		if (settings.autoMode !== "auto") return;
+		if (this.disposed || this.deps.getSettings().autoMode !== "auto") return;
+		if (!(this.deps.interactiveTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY))) return;
 		const target = resolve(repoPath ?? this.deps.getCwd());
 		if (this.openedAutoRepos.has(target)) return;
 		this.openedAutoRepos.add(target);
@@ -101,15 +115,14 @@ export class SessionCoworkBinding implements SessionCoworkPort {
 			.then((handle: ManagedWindowHandle | undefined) => {
 				if (!handle) this.openedAutoRepos.delete(target);
 			})
-			.catch(() => {
-				this.openedAutoRepos.delete(target);
-			});
+			.catch(() => this.openedAutoRepos.delete(target));
 	}
 
 	/** Deterministic check for completion/commit gates: active blocks whose diff hash is unchanged. */
 	activeBlocks(repoRoot?: string) {
-		const target = resolve(repoRoot ?? this.deps.getCwd());
-		return this.reviewState.isCompletionBlocked(target, (root, file) => computeFileDiffHashSync(root, file));
+		return this.reviewState.isCompletionBlocked(repoRoot ? resolve(repoRoot) : "", (root, file) =>
+			computeFileDiffHashSync(root, file),
+		);
 	}
 
 	createToolDefinition() {
@@ -120,30 +133,25 @@ export class SessionCoworkBinding implements SessionCoworkPort {
 					if (!this.windowManager) throw new Error("Cowork window manager is unavailable.");
 					return this.windowManager.open(spec);
 				},
-				focus: async (kind, repoOrWorktreePath) =>
-					this.windowManager ? this.windowManager.focus(kind, repoOrWorktreePath) : false,
+				focus: async (kind, path) => (this.windowManager ? this.windowManager.focus(kind, path) : false),
 				close: async (windowId) => (this.windowManager ? this.windowManager.close(windowId) : false),
 				closeAll: async () => {
-					if (this.windowManager) await this.windowManager.closeAll();
+					await this.windowManager?.closeAll();
 				},
 				status: () => this.windowManager?.status() ?? { windows: [], activeCount: 0 },
 			},
 			reviewState: this.reviewState,
 			getCwd: this.deps.getCwd,
 			getSettings: this.deps.getSettings,
-			onReviewRequested: (info) => {
-				const reason = info.reason ? ` (${info.reason})` : "";
-				this.deps.onWarning?.(`Cowork review requested for ${info.path}${reason}.`);
-			},
+			onReviewRequested: (info) =>
+				this.deps.onWarning?.(`Cowork review requested for ${info.path}${info.reason ? ` (${info.reason})` : ""}.`),
 		});
 	}
 
 	async dispose(): Promise<void> {
 		if (this.disposed) return;
 		this.disposed = true;
-		if (!this.deps.getSettings().keepOpenOnExit) {
-			await this.windowManager?.closeAll().catch(() => {});
-		}
+		if (!this.deps.getSettings().keepOpenOnExit) await this.windowManager?.closeAll().catch(() => {});
 		await this.bridge?.close().catch(() => {});
 		this.windowManager = undefined;
 		this.bridge = undefined;

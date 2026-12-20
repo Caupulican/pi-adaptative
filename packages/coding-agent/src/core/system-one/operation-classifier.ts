@@ -14,11 +14,15 @@
 
 import { existsSync, realpathSync, statSync } from "node:fs";
 import nodePath from "node:path";
-import type { SemanticEvaluationOccupancy } from "../../kernel/decision/engine.ts";
+import type { SemanticEvaluationOccupancy, SystemOneRequestTier } from "../../kernel/decision/engine.ts";
 import { type NoulReading, noulBand } from "../../kernel/decision/noul.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
 import { safeRealpathSync } from "../../kernel/path-scope.ts";
+import {
+	isEffectfulReadOnlyProgram,
+	readOnlyShellPrograms,
+} from "../../kernel/tool-contracts/read-only-shell-policy.ts";
 import { isRelativeLabel } from "../../kernel/utils/paths.ts";
 import { classifyAllEdgeOperations, shellInvocations } from "../autonomy/edge-policy.ts";
 import { programOverOwnerWords } from "../security/owner-paste-boundary.ts";
@@ -236,6 +240,10 @@ export function triageOperation(input: {
 			? outsideWriteOperation(input.toolName, input.args, input.cwd, [input.scopeCwd, input.tempDir])
 			: describedOperation(input.toolName, input.args);
 	if (!operation) return { kind: "decided" };
+	if (input.toolName === "bash" || input.toolName === "powershell") {
+		const programs = readOnlyShellPrograms(operation, input.toolName === "powershell" ? "powershell" : "posix");
+		if (programs?.every((name) => !isEffectfulReadOnlyProgram(name))) return { kind: "decided" };
+	}
 	return {
 		kind: "judged",
 		operationKind,
@@ -289,7 +297,12 @@ export interface OperationEffectEngine {
 			readonly decisions: readonly unknown[];
 		},
 		state?: Record<string, unknown>,
-		options?: { consequence?: string; signal?: AbortSignal; occupancy?: SemanticEvaluationOccupancy },
+		options?: {
+			consequence?: string;
+			signal?: AbortSignal;
+			occupancy?: SemanticEvaluationOccupancy;
+			tier?: SystemOneRequestTier;
+		},
 	): Promise<OperationEvaluation>;
 	/** Attaches the decision made from an evaluation to its ledger row; absent when nothing records traces. */
 	noteTrace?(evaluationId: string, trace: SemanticDecisionTrace): void;
@@ -442,28 +455,57 @@ function operationCall(input: OperationCall) {
 	};
 }
 
+const MAX_OP_BATCH_QUESTIONS = 25;
+const MAX_OP_BATCH_STATE_BYTES = 24 * 1024;
+const MAX_OP_BATCH_ENTRIES = Math.max(1, Math.floor(MAX_OP_BATCH_QUESTIONS / (OPERATION_EFFECT_IDS.length + 1)));
+
 /**
- * The same questions for several operations in one request (the calls of one assistant message): each
- * operation gets its own copy of the program, its answers keyed `c<index>_<question>` and its
+ * The same questions for several operations in bounded requests (<= 25 questions, <= 24 KiB state each):
+ * each operation gets its own copy of the program, its answers keyed `c<index>_<question>` and its
  * instructions pointing at `operations[<index>]`. Returned per operation under the plain question ids.
  */
 export async function askOperationBatch(
 	engine: OperationEffectEngine,
 	input: OperationCall & { readonly entries: readonly OperationEntry[] },
 ): Promise<Record<string, unknown>[]> {
+	if (input.entries.length === 0) return [];
 	const call = operationCall(input);
-	const decisions = input.entries.flatMap((_entry, index) =>
-		call.program.decisions.map((decision) => ({
-			id: `c${index}_${decision.id}`,
-			instruction: decision.instruction.replaceAll("`operation.", `\`operations[${index}].`),
-		})),
-	);
-	const state = { operations: input.entries.map(operationState), request: call.request };
-	const evaluation = await engine.evaluate({ ...call.program, decisions }, state, call.options);
-	const answers = call.answers(evaluation);
-	return input.entries.map((_entry, index) =>
-		Object.fromEntries([...OPERATION_EFFECT_IDS, OPERATION_REQUEST_ID].map((id) => [id, answers[`c${index}_${id}`]])),
-	);
+	const requestBytes = Buffer.byteLength(JSON.stringify({ request: call.request }));
+	const chunks: { entry: OperationEntry; index: number }[][] = [];
+	let current: { entry: OperationEntry; index: number }[] = [];
+	let currentBytes = requestBytes;
+	for (const [index, entry] of input.entries.entries()) {
+		const opBytes = Buffer.byteLength(JSON.stringify(operationState(entry))) + 1;
+		if (
+			current.length > 0 &&
+			(current.length >= MAX_OP_BATCH_ENTRIES || currentBytes + opBytes > MAX_OP_BATCH_STATE_BYTES)
+		) {
+			chunks.push(current);
+			current = [];
+			currentBytes = requestBytes;
+		}
+		current.push({ entry, index });
+		currentBytes += opBytes;
+	}
+	if (current.length > 0) chunks.push(current);
+	const results = new Array<Record<string, unknown>>(input.entries.length);
+	for (const chunk of chunks) {
+		const decisions = chunk.flatMap(({ entry: _entry, index: _index }, localIndex) =>
+			call.program.decisions.map((decision) => ({
+				id: `c${localIndex}_${decision.id}`,
+				instruction: decision.instruction.replaceAll("`operation.", `\`operations[${localIndex}].`),
+			})),
+		);
+		const state = { operations: chunk.map(({ entry }) => operationState(entry)), request: call.request };
+		const evaluation = await engine.evaluate({ ...call.program, decisions }, state, call.options);
+		const answers = call.answers(evaluation);
+		for (const [localIndex, { index }] of chunk.entries()) {
+			results[index] = Object.fromEntries(
+				[...OPERATION_EFFECT_IDS, OPERATION_REQUEST_ID].map((id) => [id, answers[`c${localIndex}_${id}`]]),
+			);
+		}
+	}
+	return results;
 }
 
 export function readOperationEffects(answers: Record<string, unknown>): OperationEffectReading {
@@ -497,31 +539,24 @@ export function verdictFromReadings(
 	actor: "root" | "worker",
 ): OperationVerdict {
 	const established = OPERATION_EFFECT_IDS.filter((id) => effectReading(effects[id]) === "hard_fail");
-	const unsettled = OPERATION_EFFECT_IDS.filter((id) => {
-		const reading = effectReading(effects[id]);
-		return reading === "ambiguous" || reading === "unasked";
-	});
+	const unsettled = OPERATION_EFFECT_IDS.filter((id) => ["ambiguous", "unasked"].includes(effectReading(effects[id])));
 	harnessLog.debug("edge", "system one read an operation's effects", () => ({
 		actor,
 		established,
 		unsettled,
 		request: asked,
 	}));
-	if (established.length === 0 && unsettled.length === 0) {
+	if (!established.length && !unsettled.length)
 		return { action: "proceed", finding: "System One found no effect beyond the task", notable: false };
-	}
-	const described =
-		established.length > 0
-			? established.map((id) => EFFECT_WORDS[id]).join(", ")
-			: `possibly ${unsettled.map((id) => EFFECT_WORDS[id]).join(", possibly ")}`;
+	const described = established.length
+		? established.map((id) => EFFECT_WORDS[id]).join(", ")
+		: `possibly ${unsettled.map((id) => EFFECT_WORDS[id]).join(", possibly ")}`;
 	const request = asked === undefined ? "unasked" : noulBand(asked, REQUEST_READING.direction, REQUEST_READING.family);
-	if (request === "hard_pass" || request === "soft_pass") {
+	if (request === "hard_pass" || request === "soft_pass")
 		return { action: "proceed", finding: `${described}; the owner's request asks for it`, notable: true };
-	}
 	const clearlyNot = request === "hard_fail";
-	const reading: JudgmentReading = established.length > 0 && clearlyNot ? "fail" : "ambiguous";
 	return {
-		action: operationAction(reading, actor),
+		action: operationAction(established.length > 0 && clearlyNot ? "fail" : "ambiguous", actor),
 		finding: `${described}; ${clearlyNot ? "the owner's request does not ask for it" : "the owner's request does not settle it"}`,
 		notable: true,
 	};
