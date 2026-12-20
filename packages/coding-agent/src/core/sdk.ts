@@ -1,13 +1,6 @@
 import "../entry/register-runtime-ports.ts";
 import { basename } from "node:path";
-import {
-	type Api,
-	type Model,
-	resolveModelThinkingLevel,
-	retiredDaybreakModelError,
-	type ServiceTier,
-	streamSimple,
-} from "@caupulican/pi-ai";
+import { type Api, type Model, resolveModelThinkingLevel, type ServiceTier, streamSimple } from "@caupulican/pi-ai";
 import { getOAuthProvider } from "@caupulican/pi-ai/oauth";
 import { registerBuiltInApiProviders } from "@caupulican/pi-ai/register-builtins";
 import { Agent } from "../kernel/agent.ts";
@@ -63,7 +56,7 @@ import { ModelAdaptationStore } from "./models/adaptation-store.ts";
 import { FitnessStore } from "./models/fitness-store.ts";
 import { ModelRegistry } from "./models/model-registry.ts";
 import { requestAuthOrThrow } from "./models/model-registry-contract.ts";
-import { findInitialModel, resolveProfileModelSettings } from "./models/model-resolver.ts";
+import { findInitialModel, resolveProfileModelSettings, resolveSavedModel } from "./models/model-resolver.ts";
 import { materializeRequestAuth } from "./models/request-auth.ts";
 import type { InitialRouterPool } from "./models/session-model-scope.ts";
 import { observeDeliveryAdmission } from "./objective-execution/delivery-intent.ts";
@@ -431,6 +424,14 @@ export async function openAgentSession(
 		}
 		let model = orchestrationModel?.model ?? options.model;
 		let modelFallbackMessage: string | undefined;
+		// A saved model can be newer than the bundle, particularly on the first launch after an upgrade.
+		if (!model && capabilities.liveOwnerTurns) {
+			const saved = hasExistingSession ? savedModel : undefined;
+			const provider = saved?.provider ?? settingsManager.getDefaultProvider();
+			const id = saved?.modelId ?? settingsManager.getDefaultModel();
+			if (provider === "command-code" && id && !modelRegistry.find(provider, id))
+				await modelRegistry.refreshModelCatalog?.("lookup");
+		}
 
 		let thinkingLevel = orchestrationModel?.binding.thinkingLevel ?? options.thinkingLevel;
 
@@ -449,9 +450,12 @@ export async function openAgentSession(
 
 		// If session has data, try to restore model from it
 		if (!model && hasExistingSession && savedModel) {
-			const retired = retiredDaybreakModelError(savedModel.provider, savedModel.modelId);
-			if (retired) throw new Error(retired);
-			const restoredModel = modelRegistry.find(savedModel.provider, savedModel.modelId);
+			const { model: restoredModel, error } = resolveSavedModel(
+				savedModel.provider,
+				savedModel.modelId,
+				modelRegistry,
+			);
+			if (error) throw new Error(error);
 			if (restoredModel && modelRegistry.hasConfiguredAuth(restoredModel)) {
 				model = restoredModel;
 			}

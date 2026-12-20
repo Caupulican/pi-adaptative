@@ -1,5 +1,6 @@
 /** Newest-first ordering for model catalogs and their search results. */
 import { fuzzyFilter } from "@caupulican/pi-tui";
+import { interfaceText } from "../core/language/interface-text.ts";
 import {
 	compareVersionsDesc,
 	type ModelVersion,
@@ -58,11 +59,21 @@ export function modelsForDisplay<T>(models: readonly T[], id: (model: T) => stri
 interface CatalogSearchMetadata {
 	catalogAliases?: readonly string[];
 	catalogMinimumPlan?: string;
+	catalogHidden?: true;
+	costDefaulted?: boolean;
+}
+
+/** Runtime-only hidden choices remain visibly distinct from the provider's ordinary catalog. */
+export function catalogVisibilityLabel(model: CatalogSearchMetadata): string {
+	if (!model.catalogHidden) return "";
+	const text = interfaceText().selectors.model;
+	return text.catalogHidden + (model.costDefaulted ? ` · ${text.catalogUnpriced}` : "");
 }
 
 export function catalogSearchTerms(model: CatalogSearchMetadata): string {
-	const plan = model.catalogMinimumPlan ?? "";
-	return model.catalogAliases?.length ? plan + " " + model.catalogAliases.join(" ") : plan;
+	const visibility = catalogVisibilityLabel(model);
+	const plan = (model.catalogMinimumPlan ?? "") + (visibility ? ` ${visibility}` : "");
+	return model.catalogAliases?.length ? `${plan} ${model.catalogAliases.join(" ")}` : plan;
 }
 
 /** The CLI and command completions search the same model and provider names. */

@@ -1989,10 +1989,13 @@ provider order, tool support and pricing when several providers share the same f
 refresh and the Command Code sync stage public metadata without reading saved logins. They compare
 provider and model ID together before publishing. Catalogs must parse as TypeScript and each
 model key must be a string literal. Malformed data or a missing provider stops the refresh.
+A withdrawn route with a documented compatibility decision must stop explicit selection,
+scope resolution and restoration before alias, custom-model or default fallback. A model
+defined explicitly under that exact identity still resolves. Other providers remain independent.
 A provider alias resolves to its canonical model only within that provider. A public plan
 label cannot authorize a request. Incomplete pricing stays marked, and reported cost wins even
 when the provider reports zero.
-Enforced by: packages/coding-agent/test/migration-layout.test.ts; packages/ai/test/client-identity-sync.test.ts; packages/ai/test/model-catalog-generation.test.ts; packages/ai/test/command-code-catalog.test.ts; packages/ai/test/model-catalog-compatibility.test.ts; packages/ai/test/image-model-catalog-generation.test.ts; packages/ai/test/openrouter-image-usage.test.ts
+Enforced by: packages/coding-agent/test/migration-layout.test.ts; packages/ai/test/client-identity-sync.test.ts; packages/ai/test/model-catalog-generation.test.ts; packages/ai/test/command-code-catalog.test.ts; packages/ai/test/model-catalog-compatibility.test.ts; packages/ai/test/image-model-catalog-generation.test.ts; packages/ai/test/openrouter-image-usage.test.ts; packages/coding-agent/test/list-models-scope.test.ts
 
 **Command Code honors cancellation until the response body finishes.** Receiving headers ends
 the native generation request timer. The caller's abort signal stays connected to the fetch
@@ -2007,22 +2010,36 @@ send `CommandCode-Session-Id` only on Command Code's Provider and Inference endp
 replacement client must match the endpoint again before it receives the header.
 Enforced by: packages/ai/test/command-code.test.ts; packages/ai/test/command-code-compatible-session.test.ts; packages/coding-agent/test/command-code-transport.test.ts; packages/coding-agent/test/worker-conversation-cache-retention.test.ts
 
-**Command Code discovery updates public metadata, not account access.** An active login lets
-explicit listing, picking or Command Code CLI selection revalidate the public catalog. No key,
-project settings or account header goes to discovery. Offline mode never requests a refresh.
-The generator and registry share admission and pricing rules. An invalid response or failed save
-keeps the last usable snapshot or bundled rows. Apply local overrides and provider scopes after
-projection. An explicit Command Code ID must resolve within that provider, never by copying a
-sibling model's limits or falling back to a different service. Preview an explicit key's
-catalog before selection and validate the exact identity and provider scope again before
-binding. Listing models never binds a key. A newer model command or overlay supersedes
+**Command Code discovery updates public metadata and preserves account access.** Active
+OAuth sessions share one anonymous refresh per registry. Session and selection checks
+use a five-minute freshness limit. Discovery and missed lookups use one minute. Listing
+forces revalidation. Honor the service interval within one minute to a day. Share one
+transfer, recheck disk under lock, validate ETags, retain unchanged versions and carry
+server backoff across triggers. Changing credentials only stops the poller when access
+becomes ineligible. The final session cancels and drains pending work. Discovery sends no
+key, project settings or account headers. Offline mode never requests a refresh.
+Updated lists preserve the open picker's focus and search. Superseded or closed pickers
+discard late results. A publication never switches the selected model. Rolling back local
+registrations preserves newer catalog data and restores the correct request headers.
+The generator and registry share admission and pricing rules. Only a local opt-in exposes
+supported hidden entries from the native client catalog to explicit selection. Hidden entries
+stay out of the bundle, default ranking, wildcard scopes and bulk additions. A missing price
+on a hidden entry is marked unknown. A malformed price disqualifies it. A pinned hidden
+peer only admits that exact identity through the existing peer and scope policy.
+An invalid response or failed save keeps the last usable snapshot or bundled rows.
+Apply local overrides and provider scopes after projection. An explicit Command Code ID
+must resolve within that provider, never by copying a sibling model's limits or falling
+back to a different service. A missing saved Command Code identity requires a new selection
+unless the provider still resolves it as a declared alias. Preview an explicit key's catalog
+before selection and validate the exact identity and provider scope again before binding.
+Listing models never binds a key. A newer model command or overlay supersedes
 pending discovery. At commit, resolve scoped registry models by current identity, preserving
 caller-owned definitions and explicit effort choices. A retired ID cannot become an alias
 or default through cycling. Cycle from the current slot even if that model has been retired.
 When the slot is absent, start at the first or last eligible entry according to direction.
 Select a sole remaining alternative once. Without an alternative, leave the session unchanged.
 A normal editor close commits the latest outstanding scope edit.
-Enforced by: packages/ai/test/command-code-catalog.test.ts; packages/coding-agent/test/command-code-catalog.test.ts; packages/coding-agent/test/interactive-selector-composition.test.ts
+Enforced by: packages/ai/test/command-code-catalog.test.ts; packages/coding-agent/test/command-code-catalog.test.ts; packages/coding-agent/test/interactive-selector-composition.test.ts; packages/coding-agent/test/peer-review.test.ts
 
 **Sign-in state describes the active credential and its local lifetime.** A runtime override wins
 for requests. Logout shows the saved credential it would remove. A refused renewal leaves an

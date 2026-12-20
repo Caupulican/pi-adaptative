@@ -242,6 +242,80 @@ it("selects the refreshed price, not the scoped model snapshot", async () => {
 	expect(select).toHaveBeenCalledExactlyOnceWith(current);
 });
 
+it("keeps the open picker focused on the latest catalog and drops late results after disposal", async () => {
+	useModelKeys();
+	const original = pickerModel("example/flash", "command-code");
+	const retired = pickerModel("example/withdrawn", "command-code");
+	const current = { ...original, cost: { input: 7, output: 5, cacheRead: 1, cacheWrite: 0 } };
+	const models = [original, retired];
+	const registry = pickerRegistry(models);
+	const unsubscribe = vi.fn();
+	let publish!: () => void;
+	registry.subscribeRefresh = (listener) => {
+		publish = listener;
+		return unsubscribe;
+	};
+	const stale = Promise.withResolvers<Model<Api>[]>();
+	const closing = Promise.withResolvers<Model<Api>[]>();
+	const available = vi.spyOn(registry, "getAvailable");
+	const select = vi.fn();
+	let render = Promise.withResolvers<void>();
+	const requestRender = vi.fn(() => render.resolve());
+	const picker = new ModelSelectorComponent(
+		{ requestRender } as unknown as TUI,
+		original,
+		SettingsManager.inMemory(),
+		registry,
+		[],
+		select,
+		vi.fn(),
+	);
+	await render.promise;
+	picker.focused = true;
+	for (const key of "example") picker.handleInput(key);
+	render = Promise.withResolvers<void>();
+	available.mockReturnValueOnce(stale.promise);
+	publish();
+	models.splice(0, models.length, current);
+	publish();
+	await render.promise;
+	stale.resolve([retired]);
+	await stale.promise;
+	expect(picker.getSearchInput().focused).toBe(true);
+	expect(picker.getSearchInput().getValue()).toBe("example");
+	expect(stripVTControlCharacters(picker.render(180).join("\n"))).not.toContain("withdrawn");
+	picker.handleInput("\r");
+	expect(select).toHaveBeenCalledExactlyOnceWith(current);
+	expect(registry.refreshForDiscovery).toHaveBeenCalledTimes(1);
+	available.mockReturnValueOnce(closing.promise);
+	publish();
+	picker.dispose();
+	picker.dispose();
+	requestRender.mockClear();
+	closing.resolve([retired]);
+	await closing.promise;
+	publish();
+	await Promise.resolve();
+	expect(unsubscribe).toHaveBeenCalledTimes(1);
+	expect(available).toHaveBeenCalledTimes(4);
+	expect(requestRender).not.toHaveBeenCalled();
+});
+
+it("reports a withdrawn route without offering an alias or switching the session", async () => {
+	const id = "z-ai/glm-4.5v";
+	const sibling = { ...pickerModel("z-ai/glm-4.6v", "openrouter"), catalogAliases: [id] };
+	const host = {
+		session: { setModel: vi.fn() },
+		getModelCandidates: async () => [sibling],
+		showSelector: vi.fn(),
+		showError: vi.fn(),
+	};
+	await handleModelCommand(host as unknown as SessionFlowHost, `openrouter/${id}`);
+	expect(host.showError).toHaveBeenCalledWith(expect.stringContaining(`openrouter/${id}`));
+	expect(host.showSelector).not.toHaveBeenCalled();
+	expect(host.session.setModel).not.toHaveBeenCalled();
+});
+
 it.each(["new", "updated", "retired", "restricted", "switched"])(
 	"resolves direct Command Code choices against the current session and catalog: %s",
 	async (state) => {
@@ -460,6 +534,26 @@ it("merges matching releases across providers without losing the selected model'
 	expect(rows[2]).toContain("claude-opus-4-8 ✓ [anthropic");
 	picker.handleInput("\r");
 	expect(select).toHaveBeenCalledExactlyOnceWith(models[1]);
+});
+
+it("labels hidden choices in both pickers and leaves them out of bulk scope additions", async () => {
+	const visible = pickerModel("regular", "command-code");
+	const manual = { ...pickerModel("extra", "command-code"), catalogHidden: true as const, costDefaulted: true };
+	const allModels = [visible, manual];
+	const { picker, rendered, select } = modelPicker(allModels);
+	await rendered;
+	for (const key of "unpriced") picker.handleInput(key);
+	expect(stripVTControlCharacters(picker.render(180).join("\n"))).toMatch(/extra.*hidden.*unpriced/);
+	picker.handleInput("\r");
+	expect(select).toHaveBeenCalledExactlyOnceWith(manual);
+	const callbacks = { onChange: vi.fn(), onPersist: vi.fn(), onCancel: vi.fn() };
+	const editor = new ScopedModelsSelectorComponent({ allModels, enabledModelIds: ["offline/saved"] }, callbacks);
+	editor.handleInput("\x01");
+	expect(callbacks.onChange).toHaveBeenLastCalledWith(["offline/saved", "command-code/regular"]);
+	for (const key of "extra") editor.handleInput(key);
+	expect(stripVTControlCharacters(editor.render(180).join("\n"))).toMatch(/extra.*hidden.*unpriced/);
+	editor.handleInput("\r");
+	expect(callbacks.onChange).toHaveBeenLastCalledWith(["offline/saved", "command-code/regular", "command-code/extra"]);
 });
 
 it("keeps newest-first rows after clearing search while preserving the saved cycle order", () => {

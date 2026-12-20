@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { OAuthCredentials, OAuthProviderInterface } from "@caupulican/pi-ai/oauth";
 import type { Api, Model } from "@caupulican/pi-ai/types";
-import { findProviderModelReplacement } from "./catalog-reference.ts";
+import { findProviderModelReplacement, type ModelCatalogOptions } from "./catalog-reference.ts";
 import { modelIdentityKey } from "./model-identity.ts";
 
 /** One detached execution path for account-derived model changes, including caller-owned definitions. */
@@ -60,11 +60,16 @@ export class RequestModelSnapshots {
 		return cloned;
 	}
 
-	conversationalModels(models: Model<Api>[], allowed?: (model: Model<Api>) => boolean): Model<Api>[] {
+	conversationalModels(
+		models: Model<Api>[],
+		options?: ModelCatalogOptions,
+		allowed?: (model: Model<Api>) => boolean,
+	): Model<Api>[] {
 		const listed: Model<Api>[] = [];
 		for (let i = 0; i < models.length; i++) {
 			const model = models[i]!;
-			if (model.kind === "judge" || (allowed && !allowed(model))) continue;
+			if (model.kind === "judge" || (model.catalogHidden && !options?.includeHidden) || (allowed && !allowed(model)))
+				continue;
 			listed.push(this.detachModelAt(i, models));
 		}
 		return listed;

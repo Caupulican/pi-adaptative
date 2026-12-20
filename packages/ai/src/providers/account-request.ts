@@ -28,11 +28,12 @@ export interface AccountJsonRequest {
 
 export const MAX_ACCOUNT_RETRY_AFTER_MS = 15 * 60_000;
 
-function retryAfterMs(response: Response): number | undefined {
+export function retryAfterMs(response: Response, maxMs?: number): number | undefined {
 	const raw = response.headers.get("retry-after")?.trim();
 	if (!raw) return undefined;
-	const seconds = /^\d{1,6}$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw) - Date.now();
-	return Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds, MAX_ACCOUNT_RETRY_AFTER_MS) : undefined;
+	const seconds = maxMs === undefined ? /^\d{1,6}$/ : /^\d+$/;
+	const delay = seconds.test(raw) ? Number(raw) * 1000 : Date.parse(raw) - Date.now();
+	return delay > 0 ? Math.min(delay, maxMs ?? MAX_ACCOUNT_RETRY_AFTER_MS) : undefined;
 }
 
 export async function readBoundedResponseText(response: Response, maxBytes: number): Promise<string | undefined> {
@@ -45,14 +46,12 @@ export async function readBoundedResponseText(response: Response, maxBytes: numb
 	let complete = false;
 	try {
 		while (true) {
-			const next = await reader.read();
-			if (next.done) {
-				complete = true;
-				break;
-			}
-			bytes += next.value.byteLength;
+			const { done, value } = await reader.read();
+			complete = done;
+			if (done) break;
+			bytes += value.byteLength;
 			if (bytes > maxBytes) return undefined;
-			parts.push(decoder.decode(next.value, { stream: true }));
+			parts.push(decoder.decode(value, { stream: true }));
 		}
 		parts.push(decoder.decode());
 		return parts.join("");
@@ -60,15 +59,6 @@ export async function readBoundedResponseText(response: Response, maxBytes: numb
 		if (!complete) await reader.cancel().catch(() => {});
 		reader.releaseLock();
 	}
-}
-
-async function readBoundedText(response: Response, request: AccountJsonRequest): Promise<string> {
-	const limit = request.maxResponseBytes ?? MAX_ACCOUNT_RESPONSE_BYTES;
-	const text = await readBoundedResponseText(response, limit);
-	if (text === undefined) {
-		throw new request.errorType(`${request.label} response exceeded the ${limit / 1024} KiB limit`, response.status);
-	}
-	return text;
 }
 
 export async function requestBoundedAccountJson(request: AccountJsonRequest): Promise<unknown> {
@@ -82,13 +72,13 @@ export async function requestBoundedAccountJson(request: AccountJsonRequest): Pr
 	});
 	if (!response.ok) {
 		await response.body?.cancel().catch(() => {});
-		throw new request.errorType(
-			`${request.label} request failed (HTTP ${response.status})`,
-			response.status,
-			retryAfterMs(response),
-		);
+		const { status } = response;
+		throw new request.errorType(`${request.label} request failed (HTTP ${status})`, status, retryAfterMs(response));
 	}
-	const text = await readBoundedText(response, request);
+	const limit = request.maxResponseBytes ?? MAX_ACCOUNT_RESPONSE_BYTES;
+	const text = await readBoundedResponseText(response, limit);
+	if (text === undefined)
+		throw new request.errorType(`${request.label} response exceeded the ${limit / 1024} KiB limit`, response.status);
 	try {
 		return JSON.parse(text) as unknown;
 	} catch {

@@ -2,9 +2,10 @@
 
 import type { Model, ModelCost, ModelCostTier, ThinkingLevelMap } from "../types.ts";
 import { isRecord } from "../utils/value-guards.ts";
-import { readBoundedResponseText } from "./account-request.ts";
+import { AccountRequestError, readBoundedResponseText, retryAfterMs } from "./account-request.ts";
 import { commandCodeCatalogPlan } from "./command-code-plans.ts";
 
+export { AccountRequestError };
 export const COMMAND_CODE_PROVIDER = "command-code";
 export const COMMAND_CODE_BASE_URL = "https://api.commandcode.ai";
 export const COMMAND_CODE_CATALOG_URL = `${COMMAND_CODE_BASE_URL}/provider/v1/models?view=client`;
@@ -43,6 +44,7 @@ export interface CommandCodeCatalogModel {
 	name: string;
 	catalogMinimumPlan?: string;
 	catalogAliases?: readonly string[];
+	catalogHidden?: true;
 	contextWindow: number;
 	maxOutputTokens: number | null;
 	/** `null` when the service declares no limit on what the model takes. */
@@ -102,8 +104,10 @@ function readPricing(value: unknown): CatalogPricing | undefined {
 	return { ...rates, contextTiers: tiers };
 }
 
-/** Visible model data, after the catalogue has validated its identity. */
-function readModel(id: string, value: Record<string, unknown>): CommandCodeCatalogModel | string {
+/** After identity validation, an unknown behavior profile is unsupported, not malformed. */
+function readModel(id: string, value: Record<string, unknown>): CommandCodeCatalogModel | string | undefined {
+	if (typeof value.behaviorProfile !== "string" || !value.behaviorProfile) return `${id}: missing behavior profile`;
+	if (!SUPPORTED_PROFILES.has(value.behaviorProfile)) return undefined;
 	const { name, context_length, maxOutputTokens, inputModalities, reasoningEfforts, minimumPlan } = value;
 	if (typeof name !== "string" || !name.trim() || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)) return `${id}: no name`;
 	if (!isCount(context_length)) return `${id}: no context window`;
@@ -117,21 +121,27 @@ function readModel(id: string, value: Record<string, unknown>): CommandCodeCatal
 			(reasoningEfforts.length > 0 && !NAMED_EFFORTS.some((level) => reasoningEfforts.includes(level))))
 	)
 		return `${id}: unreadable reasoning efforts`;
+	const pricing = readPricing(value.pricing);
+	if (value.pricing != null && !pricing) return `${id}: unreadable pricing`;
 	return {
 		id,
 		name,
+		...(value.hidden === true ? { catalogHidden: true } : {}),
 		catalogMinimumPlan: typeof minimumPlan === "string" ? commandCodeCatalogPlan(minimumPlan) : undefined,
 		contextWindow: context_length,
 		maxOutputTokens,
 		inputModalities,
 		reasoningEfforts: reasoningEfforts ?? [],
-		pricing: readPricing(value.pricing),
+		pricing,
 		upstream: readUpstream(value.display),
 	};
 }
 
 /** Refuse malformed visible entries rather than publishing a silently incomplete catalogue. */
-export function readCommandCodeCatalog(body: unknown): CommandCodeCatalogModel[] {
+export function readCommandCodeCatalog(
+	body: unknown,
+	options?: { includeHidden?: boolean; warn?: (message: string) => void },
+): CommandCodeCatalogModel[] {
 	if (!isRecord(body)) throw new Error("Command Code catalogue: the body is not an object");
 	if (body.schemaVersion !== CATALOG_SCHEMA_VERSION) {
 		throw new Error(
@@ -158,15 +168,13 @@ export function readCommandCodeCatalog(body: unknown): CommandCodeCatalogModel[]
 		if (entry.hidden !== undefined && typeof entry.hidden !== "boolean") {
 			throw new Error(`Command Code catalogue: ${entry.id}: hidden is not a boolean`);
 		}
-		if (entry.hidden === true) continue;
-		if (typeof entry.behaviorProfile !== "string" || !entry.behaviorProfile) {
-			throw new Error(`Command Code catalogue: ${entry.id}: missing behavior profile`);
-		}
-		if (!SUPPORTED_PROFILES.has(entry.behaviorProfile)) continue;
+		if (entry.hidden === true && options?.includeHidden !== true) continue;
 		const model = readModel(entry.id, entry);
-		if (typeof model === "string") throw new Error(`Command Code catalogue: ${model}`);
-		if (entry.pricing != null && !model.pricing) {
-			throw new Error(`Command Code catalogue: ${entry.id}: unreadable pricing`);
+		if (model === undefined) continue;
+		if (typeof model === "string") {
+			if (!entry.hidden) throw new Error(`Command Code catalogue: ${model}`);
+			options?.warn?.(`Command Code catalogue: ${model}; hidden model left out`);
+			continue;
 		}
 		if (aliases.length) model.catalogAliases = [...aliases];
 		models.push(model);
@@ -177,7 +185,11 @@ export function readCommandCodeCatalog(body: unknown): CommandCodeCatalogModel[]
 const VERSION_TOKEN = /^[A-Za-z0-9._-]{1,128}$/;
 
 /** Reject missing metadata or a snapshot that no longer contains its own selectable default. */
-export function projectCommandCodeCatalog(body: unknown, warn: (message: string) => void = () => {}) {
+export function projectCommandCodeCatalog(
+	body: unknown,
+	warn: (message: string) => void = () => {},
+	options?: { includeHidden?: boolean },
+) {
 	if (
 		!isRecord(body) ||
 		body.object !== "list" ||
@@ -189,10 +201,10 @@ export function projectCommandCodeCatalog(body: unknown, warn: (message: string)
 		throw new Error("Command Code catalogue: invalid snapshot metadata");
 	}
 	const defaultId = body.roles.default;
-	const models = commandCodeModels(readCommandCodeCatalog(body), warn);
+	const models = commandCodeModels(readCommandCodeCatalog(body, { ...options, warn }), warn);
 	if (
 		typeof defaultId !== "string" ||
-		!models.some((m) => m.id === defaultId || m.catalogAliases?.includes(defaultId))
+		!models.some((m) => !m.catalogHidden && (m.id === defaultId || m.catalogAliases?.includes(defaultId)))
 	) {
 		throw new Error("Command Code catalogue: default model unavailable");
 	}
@@ -207,13 +219,15 @@ export async function fetchCommandCodeCatalog(signal: AbortSignal, version?: str
 		headers.set("if-none-match", `"${version}"`);
 	}
 	const response = await fetch(COMMAND_CODE_CATALOG_URL, { headers, signal, redirect: "error", credentials: "omit" });
-	if (response.status === 304 && version !== undefined) {
+	const { status } = response;
+	if (status === 304 && version !== undefined) {
 		const etag = response.headers.get("etag");
 		if (etag === null || etag === headers.get("if-none-match")) return undefined;
 	}
-	if (response.status !== 200) {
-		await response.body?.cancel();
-		throw new Error(`Command Code catalog request failed: ${response.status}`);
+	if (status !== 200) {
+		await response.body?.cancel().catch(() => {});
+		const wait = status === 429 || status === 503 ? retryAfterMs(response, 4 * 86_400_000) : undefined;
+		throw new AccountRequestError(`Command Code catalog request failed: ${status}`, status, wait);
 	}
 	const text = await readBoundedResponseText(response, COMMAND_CODE_CATALOG_BYTES);
 	signal.throwIfAborted();
@@ -263,7 +277,7 @@ export function commandCodeModels(
 ): Model<"command-code-generate">[] {
 	const models: Model<"command-code-generate">[] = [];
 	for (const entry of catalog) {
-		if (!entry.pricing) {
+		if (!entry.pricing && !entry.catalogHidden) {
 			warn(`Command Code catalogue: ${entry.id} has no list price; left out`);
 			continue;
 		}
@@ -276,12 +290,15 @@ export function commandCodeModels(
 			provider: COMMAND_CODE_PROVIDER,
 			baseUrl: COMMAND_CODE_BASE_URL,
 			...(entry.catalogAliases ? { catalogAliases: entry.catalogAliases } : {}),
+			...(entry.catalogHidden ? { catalogHidden: true } : {}),
 			...(entry.catalogMinimumPlan ? { catalogMinimumPlan: entry.catalogMinimumPlan } : {}),
 			reasoning,
 			...(reasoning ? { thinkingLevelMap: toThinkingLevelMap(entry.reasoningEfforts) } : {}),
 			input: takesImages ? ["text", "image"] : ["text"],
 			...(entry.upstream ? { upstream: entry.upstream } : {}),
-			cost: toCost(entry.pricing),
+			...(entry.pricing
+				? { cost: toCost(entry.pricing) }
+				: { cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, costDefaulted: true }),
 			contextWindow: entry.contextWindow,
 			maxTokens: Math.min(entry.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS, entry.contextWindow),
 		});

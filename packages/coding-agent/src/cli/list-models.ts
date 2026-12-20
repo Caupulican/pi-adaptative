@@ -1,115 +1,71 @@
-/**
- * List available models with optional fuzzy search
- */
+/** Print matching models with the provider's plan and selection hints when available. */
 
 import type { Api, Model } from "@caupulican/pi-ai";
 import chalk from "chalk";
 import { formatNoModelsAvailableMessage } from "../core/auth-guidance.ts";
-import { createModelSearch } from "../presentation/model-catalog.ts";
+import type { ModelCatalogOptions } from "../core/models/catalog-reference.ts";
+import { catalogVisibilityLabel, createModelSearch } from "../presentation/model-catalog.ts";
 
 /** The model registry members this module uses, declared by the module itself; the composition root passes the ModelRegistry. */
 export interface ListModelsModelSource {
-	getAvailable(): Model<Api>[];
+	getAvailable(options?: ModelCatalogOptions): Model<Api>[];
 	getError(): string | undefined;
 }
 
-/**
- * Format a number as human-readable (e.g., 200000 -> "200K", 1000000 -> "1M")
- */
 function formatTokenCount(count: number): string {
-	if (count >= 1_000_000) {
-		const millions = count / 1_000_000;
-		return millions % 1 === 0 ? `${millions}M` : `${millions.toFixed(1)}M`;
-	}
-	if (count >= 1_000) {
-		const thousands = count / 1_000;
-		return thousands % 1 === 0 ? `${thousands}K` : `${thousands.toFixed(1)}K`;
-	}
-	return count.toString();
+	if (count < 1000) return count.toString();
+	const millions = count >= 1_000_000;
+	const scaled = count / (millions ? 1_000_000 : 1000);
+	return `${Number.isInteger(scaled) ? scaled : scaled.toFixed(1)}${millions ? "M" : "K"}`;
 }
 
-/**
- * List available models, optionally filtered by search pattern
- */
 export async function listModels(modelRegistry: ListModelsModelSource, searchPattern?: string): Promise<void> {
 	const loadError = modelRegistry.getError();
 	if (loadError) {
 		console.error(chalk.yellow(`Warning: errors loading models.json:\n${loadError}`));
 	}
 
-	const models = modelRegistry.getAvailable();
+	const models = modelRegistry.getAvailable({ includeHidden: true });
 
 	if (models.length === 0) {
 		console.log(formatNoModelsAvailableMessage());
 		return;
 	}
 
-	const searchModels = createModelSearch();
-	const filteredModels = searchModels(models, searchPattern);
+	const filteredModels = createModelSearch()(models, searchPattern);
 
 	if (filteredModels.length === 0) {
 		console.log(`No models matching "${searchPattern}"`);
 		return;
 	}
 
-	// Calculate column widths
-	const rows = filteredModels.map((m) => ({
-		provider: m.provider,
-		model: m.id,
-		context: formatTokenCount(m.contextWindow),
-		maxOut: formatTokenCount(m.maxTokens),
-		thinking: m.reasoning ? "yes" : "no",
-		images: m.input.includes("image") ? "yes" : "no",
-		textTools: m.textToolCallProtocol ? "yes" : "no",
-		catalogPlan: m.catalogMinimumPlan,
-	}));
-	const showCatalogPlan = rows.some((row) => row.catalogPlan);
-
-	const headers = {
-		provider: "provider",
-		model: "model",
-		context: "context",
-		maxOut: "max-out",
-		thinking: "thinking",
-		images: "images",
-		textTools: "text-tools",
-	};
-
-	const widths = {
-		provider: Math.max(headers.provider.length, ...rows.map((r) => r.provider.length)),
-		model: Math.max(headers.model.length, ...rows.map((r) => r.model.length)),
-		context: Math.max(headers.context.length, ...rows.map((r) => r.context.length)),
-		maxOut: Math.max(headers.maxOut.length, ...rows.map((r) => r.maxOut.length)),
-		thinking: Math.max(headers.thinking.length, ...rows.map((r) => r.thinking.length)),
-		images: Math.max(headers.images.length, ...rows.map((r) => r.images.length)),
-		textTools: Math.max(headers.textTools.length, ...rows.map((r) => r.textTools.length)),
-	};
-
-	// Print header
-	const headerLine = [
-		headers.provider.padEnd(widths.provider),
-		headers.model.padEnd(widths.model),
-		headers.context.padEnd(widths.context),
-		headers.maxOut.padEnd(widths.maxOut),
-		headers.thinking.padEnd(widths.thinking),
-		headers.images.padEnd(widths.images),
-		headers.textTools.padEnd(widths.textTools),
-		...(showCatalogPlan ? ["catalog-plan"] : []),
-	].join("  ");
-	console.log(headerLine);
-
-	// Print rows
-	for (const row of rows) {
-		const line = [
-			row.provider.padEnd(widths.provider),
-			row.model.padEnd(widths.model),
-			row.context.padEnd(widths.context),
-			row.maxOut.padEnd(widths.maxOut),
-			row.thinking.padEnd(widths.thinking),
-			row.images.padEnd(widths.images),
-			row.textTools.padEnd(widths.textTools),
-			...(showCatalogPlan ? [row.catalogPlan ?? "-"] : []),
-		].join("  ");
-		console.log(line);
+	const showPlan = filteredModels.some((model) => model.catalogMinimumPlan);
+	const showStatus = filteredModels.some((model) => model.catalogHidden);
+	const headers = ["provider", "model", "context", "max-out", "thinking", "images", "text-tools"];
+	if (showPlan) headers.push("catalog-plan");
+	if (showStatus) headers.push("catalog-status");
+	const rows = [headers];
+	const widths = headers.map((label) => label.length);
+	for (const model of filteredModels) {
+		const row = [
+			model.provider,
+			model.id,
+			formatTokenCount(model.contextWindow),
+			formatTokenCount(model.maxTokens),
+			model.reasoning ? "yes" : "no",
+			model.input.includes("image") ? "yes" : "no",
+			model.textToolCallProtocol ? "yes" : "no",
+		];
+		if (showPlan) row.push(model.catalogMinimumPlan ?? "-");
+		if (showStatus) row.push(catalogVisibilityLabel(model) || "-");
+		for (let index = 0; index < row.length; index++) widths[index] = Math.max(widths[index], row[index].length);
+		rows.push(row);
 	}
+	for (const row of rows)
+		console.log(
+			row
+				.map((cell, index) => cell.padEnd(widths[index]))
+				.join("  ")
+				.trimEnd(),
+		);
 }

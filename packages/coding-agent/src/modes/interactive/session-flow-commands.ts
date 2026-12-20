@@ -38,7 +38,7 @@ import { refusedGoalActionText } from "../../core/goals/goal-refusal.ts";
 import { isGoalExecutionActive, isGoalResumableStatus } from "../../core/goals/goal-state.ts";
 import { applyGoalAction } from "../../core/goals/goal-tool-core.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
-import { isCommandCodeReference } from "../../core/models/catalog-reference.ts";
+import { isCommandCodeReference, withdrawnModelError } from "../../core/models/catalog-reference.ts";
 import type { ModelRegistry } from "../../core/models/model-registry.ts";
 import { findExactModelReferenceMatch } from "../../core/models/model-resolver.ts";
 import { modelScopeEditor } from "../../core/models/session-model-scope.ts";
@@ -249,7 +249,7 @@ export async function showModelsSelector(host: SessionFlowHost): Promise<"mounte
 	try {
 		await host.modelRegistry.refreshForDiscovery();
 		if (!intent.isCurrent() || session.modelScope.selection !== selection) return "superseded";
-		allModels = host.modelRegistry.getAvailable();
+		allModels = host.modelRegistry.getAvailable({ includeHidden: true });
 		const patterns = selection === undefined ? host.settingsManager.getEnabledModels() : selection;
 		editor = await modelScopeEditor(allModels, patterns);
 	} catch (error) {
@@ -674,8 +674,11 @@ export async function handleModelCommand(host: SessionFlowHost, searchTerm?: str
 	const intent = beginModelSelection(host);
 	try {
 		const qualified = isCommandCodeReference(searchTerm);
-		let model = qualified ? undefined : findExactModelReferenceMatch(searchTerm, await host.getModelCandidates());
+		const candidates = qualified ? [] : await host.getModelCandidates();
 		if (!intent.isCurrent()) return;
+		const error = withdrawnModelError(undefined, searchTerm, candidates);
+		if (error) return host.showError(error);
+		let model = findExactModelReferenceMatch(searchTerm, candidates);
 		let discovery: Promise<void> | undefined;
 		if (qualified || model?.provider === "command-code") {
 			// An exact selection bypasses the picker. Resolve it again with current prices and permissions.
@@ -685,7 +688,7 @@ export async function handleModelCommand(host: SessionFlowHost, searchTerm?: str
 			const scope = session.scopedModels;
 			const unrestricted = scope.length === 0 && session.modelScope.selection == null;
 			const available = host.modelRegistry
-				.getAvailable()
+				.getAvailable({ includeHidden: qualified })
 				.filter(
 					(item) =>
 						item.provider === "command-code" &&

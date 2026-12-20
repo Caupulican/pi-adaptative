@@ -177,6 +177,7 @@ export type ModelOverride = Static<typeof ModelOverrideSchema>;
 
 export const ProviderConfigSchema = Type.Object({
 	name: Type.Optional(Type.String({ minLength: 1 })),
+	includeHiddenModels: Type.Optional(Type.Boolean()),
 	baseUrl: Type.Optional(Type.String({ minLength: 1 })),
 	apiKey: Type.Optional(Type.String({ minLength: 1 })),
 	api: Type.Optional(Type.String({ minLength: 1 })),
@@ -193,8 +194,46 @@ export const ModelsConfigSchema = Type.Object({
 
 export type ModelsConfig = Static<typeof ModelsConfigSchema>;
 
+/** Validate local provider definitions before accepting any overrides or request configuration. */
+export function validateModelProviders(config: ModelsConfig, builtIns: ReadonlySet<string>): void {
+	for (const [provider, definition] of Object.entries(config.providers)) {
+		const { models = [], modelOverrides, includeHiddenModels, baseUrl, apiKey, compat, headers } = definition;
+		const builtIn = builtIns.has(provider);
+		if (includeHiddenModels !== undefined && provider !== "command-code")
+			throw new Error(`Provider ${provider}: "includeHiddenModels" is only supported by Command Code.`);
+		if (!models.length) {
+			if (
+				includeHiddenModels !== undefined ||
+				baseUrl ||
+				headers ||
+				compat ||
+				Object.keys(modelOverrides ?? {}).length
+			)
+				continue;
+			throw new Error(
+				`Provider ${provider}: must specify "baseUrl", "headers", "compat", "modelOverrides", or "models".`,
+			);
+		}
+		// Built-in providers inherit connection details from their catalog and credential store.
+		if (!builtIn && !baseUrl)
+			throw new Error(`Provider ${provider}: "baseUrl" is required when defining custom models.`);
+		if (!builtIn && !apiKey)
+			throw new Error(`Provider ${provider}: "apiKey" is required when defining custom models.`);
+		for (const model of models) {
+			if (!model.id) throw new Error(`Provider ${provider}: model missing "id"`);
+			const label = `Provider ${provider}, model ${model.id}`;
+			if (!builtIn && !definition.api && !model.api)
+				throw new Error(`${label}: no "api" specified. Set at provider or model level.`);
+			if (model.contextWindow !== undefined && model.contextWindow <= 0)
+				throw new Error(`${label}: invalid contextWindow`);
+			if (model.maxTokens !== undefined && model.maxTokens <= 0) throw new Error(`${label}: invalid maxTokens`);
+		}
+	}
+}
+
 /** Provider override config (baseUrl, compat) without request auth/headers */
 export interface ProviderOverride {
+	modelOverrides?: Map<string, ModelOverride>;
 	baseUrl?: string;
 	compat?: Model<Api>["compat"];
 }

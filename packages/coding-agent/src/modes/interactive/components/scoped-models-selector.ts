@@ -3,7 +3,7 @@ import { fuzzyFilter, getKeybindings, Key, matchesKey, Spacer, Text } from "@cau
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { formatModelRef } from "../../../core/models/model-identity.ts";
 import { keyText } from "../../../presentation/keybinding-hints.ts";
-import { modelOrder } from "../../../presentation/model-catalog.ts";
+import { catalogSearchTerms, catalogVisibilityLabel, modelOrder } from "../../../presentation/model-catalog.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import {
@@ -48,6 +48,7 @@ export interface ModelsCallbacks {
  */
 export class ScopedModelsSelectorComponent extends SearchableListSurface {
 	private readonly modelsById = new Map<string, ModelItem>();
+	private readonly automaticIds: string[] = [];
 	private readonly catalog: ModelItem[];
 	private readonly order = modelOrder<ModelItem>((item) => item.fullId);
 	private enabledOrder: EnabledOrder = null;
@@ -66,7 +67,9 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 		// Bulk edits use the registry's order. Only the visible catalog follows version order.
 		for (const model of config.allModels) {
 			const fullId = formatModelRef(model);
-			this.modelsById.set(fullId, { fullId, model, searchText: `${model.id} ${model.provider} ${model.name}` });
+			if (!model.catalogHidden) this.automaticIds.push(fullId);
+			const searchText = `${model.id} ${model.provider} ${model.name} ${catalogSearchTerms(model)}`;
+			this.modelsById.set(fullId, { fullId, model, searchText });
 		}
 		const enabled = modelCycleOrder(config.enabledModelIds);
 		this.catalog = [
@@ -102,9 +105,11 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 	private getFooterText(): string {
 		const text = interfaceText().selectors.scopedModels;
 		const unavailableCount = this.items.length - this.modelsById.size;
-		const countText = this.enabledOrder
-			? text.enabledCount(this.enabledOrder.size - unavailableCount, this.modelsById.size, unavailableCount)
-			: text.allEnabled;
+		const count = this.enabledOrder ? this.enabledOrder.size - unavailableCount : this.automaticIds.length;
+		const countText =
+			!this.enabledOrder && count === this.modelsById.size
+				? text.allEnabled
+				: text.enabledCount(count, this.modelsById.size, unavailableCount);
 		const parts = [
 			`${keyText("tui.select.confirm")} ${text.toggleHint}`,
 			`${keyText("app.models.enableAll")} ${text.allHint}`,
@@ -131,7 +136,7 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 
 	private changeMany(enable: boolean, targets?: ReadonlySet<string>): void {
 		if (!enable) {
-			const next = new Set(targets ? (this.enabledOrder?.keys() ?? this.modelsById.keys()) : []);
+			const next = new Set(targets ? (this.enabledOrder?.keys() ?? this.automaticIds) : []);
 			if (targets) for (const id of targets) next.delete(id);
 			this.change(next);
 			return;
@@ -143,7 +148,7 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 			return;
 		}
 		const next = new Set(this.enabledOrder.keys());
-		for (const id of this.modelsById.keys()) if (!targets || targets.has(id)) next.add(id);
+		for (const id of this.automaticIds) if (!targets || targets.has(id)) next.add(id);
 		this.change(next);
 	}
 
@@ -163,10 +168,13 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 			const providerBadge = theme.fg("muted", item.model ? ` [${item.model.provider}]` : text.unavailableBadge);
 			const position = this.enabledOrder?.get(item.fullId);
 			const cycleBadge = position === undefined ? "" : theme.fg("muted", ` · ${text.cyclePosition(position)}`);
+			const visibility = item.model && catalogVisibilityLabel(item.model);
 			this.appendToggleRow(
 				isSelected,
-				modelText + providerBadge + cycleBadge,
-				!item.model ? false : this.enabledOrder?.has(item.fullId),
+				modelText + providerBadge + cycleBadge + (visibility ? theme.fg("muted", ` [${visibility}]`) : ""),
+				item.model
+					? (this.enabledOrder?.has(item.fullId) ?? (item.model.catalogHidden ? false : undefined))
+					: false,
 			);
 		});
 
@@ -215,8 +223,12 @@ export class ScopedModelsSelectorComponent extends SearchableListSurface {
 		if (kb.matches(data, "app.models.toggleProvider")) {
 			if (item?.model) {
 				const provider = item.model.provider;
-				const ids = this.catalog.filter((row) => row.model?.provider === provider).map((row) => row.fullId);
 				const enabled = this.enabledOrder;
+				const ids = this.catalog
+					.filter(
+						(row) => row.model?.provider === provider && (!row.model.catalogHidden || enabled?.has(row.fullId)),
+					)
+					.map((row) => row.fullId);
 				this.changeMany(!!enabled && ids.some((id) => !enabled.has(id)), new Set(ids));
 			}
 			return;

@@ -474,6 +474,7 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			this._observeKnowledgeCollection();
 		});
 		this._localPrefixWarm.schedule(this.agent.state.model);
+		if (this._caps.liveOwnerTurns) this._stopCatalogRefresh = this._modelRegistry.watchModelCatalog?.();
 	}
 
 	protected override _saveTaskStepsStateSnapshot(state: Parameters<typeof appendTaskStepsStateSnapshot>[1]): string {
@@ -560,6 +561,7 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 		safely(() => this._usageReset.dispose());
 		safely(() => this._backgroundLanes.clearResearchLaneTimer());
 		safely(() => this._unsubscribeIdleOccupancy?.());
+		if (this._stopCatalogRefresh) track(this._stopCatalogRefresh);
 		this._unsubscribeIdleOccupancy = undefined;
 		safely(() => this.soul.close());
 		safely(() => this._harnessNotices.close());

@@ -16,6 +16,7 @@ import {
 } from "@caupulican/pi-tui";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { sameReviewModel } from "../../core/expert-routing/independence.ts";
+import { isCommandCodeReference } from "../../core/models/catalog-reference.ts";
 import { formatModelRef } from "../../core/models/model-identity.ts";
 import { exactModelReferenceMatches } from "../../core/models/model-resolver.ts";
 import type { AdvisorSettings, Settings, SettingsScope } from "../../core/settings/settings-schema.ts";
@@ -502,7 +503,8 @@ export async function handlePeerCommand(host: PeerCommandHost, argsText: string)
 		return void host.showError("Usage: /peer [global|project|dir] [status|auto|off|clear|<provider/model> [effort]]");
 	const modelQuery = actionTokens[0]!;
 	const effortToken = actionTokens[1]?.toLowerCase();
-	const matches = exactModelReferenceMatches(modelQuery, host.session.modelRegistry.getAll());
+	const models = host.session.modelRegistry.getAll({ includeHidden: isCommandCodeReference(modelQuery) });
+	const matches = exactModelReferenceMatches(modelQuery, models);
 	if (matches.length > 1 && !modelQuery.includes("/"))
 		return void host.showError(
 			`Model "${modelQuery}" matches multiple providers: ${matches.map(formatModelRef).join(", ")}. Specify <provider/model>.`,

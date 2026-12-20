@@ -136,6 +136,8 @@ export const SELECTORS = {
 		effortDetail: (level: string | undefined, lower: string, higher: string) =>
 			`  Effort: ${level}  ${lower} / ${higher}`,
 		modelName: (name: string) => `  Model Name: ${name}`,
+		catalogHidden: "hidden · manual selection",
+		catalogUnpriced: "unpriced",
 		catalogPlan: (plan: string) => `catalog plan · ${plan}`,
 		emptyMatching: "  No matching models",
 		emptyFavorites: (key: string, allScope: string) => `  No pinned models. ${key} pin/unpin a model in ${allScope}.`,

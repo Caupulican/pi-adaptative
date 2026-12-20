@@ -40,11 +40,29 @@ Run `pi auth check --no-refresh --json` for a local report without renewing toke
 - `refreshRefused` means you should sign in again. The current access token can remain valid until it expires. `metadataStale` signals that the provider's account data needs an update.
 - A runtime API key takes priority for this process. `/logout` shows the saved login that removal would affect. If Pi could only save a login for this session, the selector says so.
 
-With an active Command Code OAuth login, run `pi --list-models command-code` to check for new models. Listing models, opening the picker or scope editor, and selecting Command Code with `/model`, `--provider`, `--model` or `--models` check the public catalog when the cache is stale (normally 15 minutes). For example: `pi --model command-code/deepseek/deepseek-v4.1-flash`. Discovery sends no login or project data. It does not run on ordinary startup or with an API key override. If the three-second refresh times out or fails, Pi uses the last valid catalog for this version, or the bundled models if there is no cache. `--offline` uses local data only. Set `CMD_DISABLE_REMOTE_MODEL_CATALOG=1` to use the bundled catalog without the remote cache.
+With an active Command Code OAuth login, live sessions revalidate the anonymous client catalog automatically. Session startup and selecting Command Code request a check when the last check is at least five minutes old. Opening the picker or scope editor and looking up an exact Command Code model use a one-minute age limit. Run `pi --list-models command-code` to force revalidation, or select a model with `pi --model command-code/deepseek/deepseek-v4.1-flash`. Concurrent refreshes share one request. Conditional requests use the cached catalog version as an ETag.
+
+The service supplies the polling interval, bounded between one minute and 24 hours, with a 15-minute default. Polls add jitter and back off after failures, including retry timing returned with HTTP 429 or 503. CLI listing waits up to three seconds and exact lookup up to two seconds. A live session can finish a shared refresh in the background after a picker stops waiting. Refreshes update the catalog and open model picker without switching the active model. Scope edits preserve exact selections and revalidate them before use.
+
+Catalog requests send no login or project data and make no inference calls. An API key override uses the bundled catalog and explicit local definitions. Failed or invalid refreshes retain the last valid catalog for this Pi version, or the bundled models when no valid cache exists. `--offline` uses local data only. Set `CMD_DISABLE_REMOTE_MODEL_CATALOG=1` to use the bundled catalog without the remote cache.
 
 When you specify Command Code with `--api-key`, Pi selects from the bundled catalog and your configured overrides even if a saved login has a different cached list. Listing previews the models without binding the key. If you change your selection while discovery is running, the latest choice wins. Cycling skips models removed by a refresh.
 
-Use a published ID, a published alias or a model you defined explicitly in `models.json`. Pi does not infer a dated revision from a “latest” label. The CLI and model picker show plan hints when available. An explicit `command-code/<alias>` selects the service's canonical model with its own price and limits. The CLI names the resolved model. Hidden models and extra alias rows stay out of the list.
+Use a published ID, a published alias or a model you defined explicitly in `models.json`. Pi does not infer a dated revision from a “latest” label. The CLI and model picker show plan hints when available. An explicit `command-code/<alias>` selects the service's canonical model with its own price and limits. The CLI names the resolved model. Aliases share one listing with the canonical ID.
+
+The [native client catalog](https://api.commandcode.ai/provider/v1/models?view=client) also includes models marked hidden. To see them with your saved Command Code login, merge this entry into the existing `providers` object in `~/.pi/agent/models.json`.
+
+```json
+{
+  "providers": {
+    "command-code": { "includeHiddenModels": true }
+  }
+}
+```
+
+Run `pi --list-models command-code` or open `/model`. Select a hidden row directly or use its full `command-code/<id>` reference. Provider defaults, wildcard scopes and bulk additions skip hidden rows. The service decides access. An unpriced label means the catalog supplies no price and the request may still incur charges.
+
+Remove the option or set it to `false` to hide these entries again. If a saved Command Code model disappears and the service lists no alias for it, Pi asks you to choose a model with `--model`. This also applies when you disable a hidden model you previously saved.
 
 Pi manages Command Code session IDs automatically. Native `/v1/generate` requests keep the parent’s `x-session-id`. Each worker has its own `threadId`, which stays stable across retries and follow-ups. This requires no settings change and leaves credit and billing preferences alone.
 
@@ -334,10 +352,10 @@ model surface.
 export CLOUDFLARE_API_KEY=...           # or use /login
 export CLOUDFLARE_ACCOUNT_ID=...
 export CLOUDFLARE_GATEWAY_ID=...        # create at dash.cloudflare.com → AI → AI Gateway
-pi --provider cloudflare-ai-gateway --model "claude-sonnet-4-5"
+pi --provider cloudflare-ai-gateway --model "claude-sonnet-4-6"
 ```
 
-Routes to OpenAI, Anthropic, and Workers AI through Cloudflare AI Gateway. Workers AI uses the Unified API (`/compat`) and prefixed model IDs (`workers-ai/@cf/...`). OpenAI uses the OpenAI passthrough route (`/openai`) with native OpenAI model IDs such as `gpt-5.1`. Anthropic uses the Anthropic passthrough route (`/anthropic`) with native Anthropic model IDs such as `claude-sonnet-4-5`.
+Routes to OpenAI, Anthropic, and Workers AI through Cloudflare AI Gateway. Workers AI uses the Unified API (`/compat`) and prefixed model IDs (`workers-ai/@cf/...`). OpenAI uses the OpenAI passthrough route (`/openai`) with native OpenAI model IDs such as `gpt-5.1`. Anthropic uses the Anthropic passthrough route (`/anthropic`) with native Anthropic model IDs such as `claude-sonnet-4-6`.
 
 AI Gateway authentication uses `CLOUDFLARE_API_KEY` as `cf-aig-authorization`. Upstream authentication can be one of:
 

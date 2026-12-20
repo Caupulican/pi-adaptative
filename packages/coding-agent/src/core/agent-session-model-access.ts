@@ -91,6 +91,8 @@ export class AgentSessionModelAccess {
 	 * A refusal follows the sending account. The current turn can move only while it still uses that account and model.
 	 */
 	async replaceUnsupportedModel(message: AssistantMessage, signal?: AbortSignal): Promise<string | undefined> {
+		if (message.provider === "command-code" && !signal?.aborted)
+			void this.ports.modelRegistry().refreshModelCatalog?.("lookup");
 		const receipt = getProviderResponseAccount(message);
 		if (!receipt) return undefined;
 		const accounts = this.ports.accountModels();
@@ -267,6 +269,7 @@ export class AgentSessionModelAccess {
 			const selected = this.ports.agent().state.model;
 			if (selected?.provider === model.provider && selected.id === model.id) {
 				this.recordTalker(model, ["model selected"]);
+				if (model.provider === "command-code") void this.ports.modelRegistry().refreshModelCatalog?.("session");
 			}
 		});
 	}

@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+### Changed
+
+- Added 74 text catalog entries and one image model. Removed 32 text catalog entries. Cloudflare AI Gateway no longer lists `claude-sonnet-4-5` or `o4-mini`, and OpenRouter no longer lists `z-ai/glm-4.5v`. Updated the SDK examples to select current models explicitly.
+- Command Code catalog projection can include hidden entries on request. Entries with unknown prices carry `costDefaulted`. Anonymous conditional catalog requests expose HTTP 429 and 503 retry timing to the refresh owner.
+
 ## [0.105.44] - 2026-12-20
 
 ### Fixed

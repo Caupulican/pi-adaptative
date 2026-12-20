@@ -3,8 +3,13 @@ import { afterEach, expect, it, vi } from "vitest";
 // Exercise the real feed adapter without invoking the executable's catalog publication step.
 vi.mock("../scripts/model-catalog-generation-policy.ts", () => ({ runModelCatalogGeneration: vi.fn() }));
 
+import * as commandCode from "../scripts/command-code-catalog.ts";
 import { loadModelsDevData } from "../scripts/generate-models.ts";
+import { catalogPairs } from "../scripts/model-catalog-compatibility.ts";
+import { runModelCatalogGeneration } from "../scripts/model-catalog-generation-policy.ts";
 import { parseOpenRouterCatalogCost } from "../scripts/openrouter-catalog-metadata.ts";
+
+const generate = vi.mocked(runModelCatalogGeneration).mock.calls[0][0].generate;
 
 afterEach(() => {
 	vi.unstubAllGlobals();
@@ -149,6 +154,38 @@ it("applies provider exclusions before emitting models with the same source IDs"
 		["kimi-coding", "kimi-for-coding"],
 		["xiaomi", "mimo-v2-flash"],
 	]);
+});
+
+it("retains Kimi only when the Cloudflare gateway still has a live catalog", async () => {
+	vi.spyOn(console, "log").mockImplementation(() => {});
+	vi.spyOn(console, "warn").mockImplementation(() => {});
+	vi.spyOn(commandCode, "loadCommandCodeModels").mockResolvedValue([
+		{
+			id: "fixture",
+			name: "Fixture",
+			api: "command-code-generate",
+			provider: "command-code",
+			baseUrl: "https://example.invalid",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 8192,
+			maxTokens: 1024,
+		},
+	]);
+	const gateway = "cloudflare-ai-gateway";
+	const models: Record<string, { tool_call: boolean }> = {};
+	const feeds = new Map<string, unknown>([
+		["models.dev", { openai: { models: { fixture: { tool_call: true } } }, [gateway]: { models } }],
+		["openrouter.ai", { data: [{ id: "fixture", name: "Fixture", supported_parameters: ["tools"] }] }],
+		["ai-gateway.vercel.sh", { data: [{ id: "fixture", tags: ["tool-use"] }] }],
+	]);
+	vi.stubGlobal("fetch", async (url: string) => Response.json(feeds.get(new URL(url).hostname)));
+	expect(catalogPairs(await generate()).has(gateway)).toBe(false);
+	models["openai/example"] = { tool_call: true };
+	expect(catalogPairs(await generate()).get(gateway)).toEqual(
+		new Set(["example", "workers-ai/@cf/moonshotai/kimi-k2.6"]),
+	);
 });
 
 it("takes Together's wire options and effort map from the same model family", async () => {

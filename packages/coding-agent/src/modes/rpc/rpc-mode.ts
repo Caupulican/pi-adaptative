@@ -634,7 +634,9 @@ export async function runRpcMode(
 			// =================================================================
 
 			case "set_model": {
-				const models = await runtimeHost.services.modelRegistry.getAvailable();
+				const { modelRegistry } = runtimeHost.services;
+				if (command.provider === "command-code") await modelRegistry.refreshModelCatalog?.("lookup");
+				const models = await modelRegistry.getAvailable({ includeHidden: true });
 				const model = models.find((m) => m.provider === command.provider && m.id === command.modelId);
 				if (!model) {
 					return error(id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
@@ -652,7 +654,9 @@ export async function runRpcMode(
 			}
 
 			case "get_available_models": {
-				const models = await runtimeHost.services.modelRegistry.getAvailable();
+				const { modelRegistry } = runtimeHost.services;
+				await modelRegistry.refreshModelCatalog?.("lookup");
+				const models = await modelRegistry.getAvailable({ includeHidden: true });
 				return success(id, "get_available_models", { models });
 			}
 

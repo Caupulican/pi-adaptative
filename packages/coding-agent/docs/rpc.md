@@ -259,7 +259,7 @@ Messages are `AgentMessage` objects (see [Message Types](#message-types)).
 Switch to a specific model.
 
 ```json
-{"type": "set_model", "provider": "anthropic", "modelId": "claude-sonnet-4-20250514"}
+{"type": "set_model", "provider": "anthropic", "modelId": "claude-sonnet-4-6"}
 ```
 
 Response contains the full [Model](#model) object:
@@ -299,7 +299,10 @@ The `model` field is a full [Model](#model) object.
 
 #### get_available_models
 
-List all configured models.
+List all configured models. With an active Command Code login, listing and selecting a
+Command Code ID share a bounded catalog check. If you [enable hidden models](providers.md),
+these entries carry `catalogHidden: true`. Use their exact IDs with `set_model`. The list
+describes catalog entries and cannot confirm access under your plan.
 
 ```json
 {"type": "get_available_models"}
@@ -1481,15 +1484,15 @@ Source files:
 
 ```json
 {
-  "id": "claude-sonnet-4-20250514",
-  "name": "Claude Sonnet 4",
+  "id": "claude-sonnet-4-6",
+  "name": "Claude Sonnet 4.6",
   "api": "anthropic-messages",
   "provider": "anthropic",
   "baseUrl": "https://api.anthropic.com",
   "reasoning": true,
   "input": ["text", "image"],
-  "contextWindow": 200000,
-  "maxTokens": 16384,
+  "contextWindow": 1000000,
+  "maxTokens": 128000,
   "cost": {
     "input": 3.0,
     "output": 15.0,
@@ -1524,7 +1527,7 @@ The `content` field can be a string or an array of `TextContent`/`ImageContent` 
   ],
   "api": "anthropic-messages",
   "provider": "anthropic",
-  "model": "claude-sonnet-4-20250514",
+  "model": "claude-sonnet-4-6",
   "usage": {
     "input": 100,
     "output": 50,

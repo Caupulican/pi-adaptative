@@ -59,22 +59,20 @@ export interface ModelRegistryReloadSnapshot {
  * The model registry as the extension API and other contracts see it: every public member of
  * `ModelRegistry`, which implements it, so the contract cannot drift from the class.
  */
-export interface ModelRegistryContract {
+export interface ModelRegistryContract extends ModelResolverModelSource {
 	readonly authStorage: AuthStorage;
 	refresh(): void;
 	refreshForDiscovery(): Promise<void>;
+	watchModelCatalog?(): () => Promise<void>;
+	refreshModelCatalog?(reason: "session" | "lookup"): Promise<void>;
 	runtimeKeyModelSource(provider: string): ModelResolverModelSource & { getError(): string | undefined };
 	resolveRuntimeKeyModel(model: Model<Api>): Model<Api>;
 	resolveSelectionModel(model: Model<Api>): Model<Api> | undefined;
 	subscribeRefresh?(listener: () => void): () => void;
 	getError(): string | undefined;
-	getAll(): Model<Api>[];
 	getKnownCredentialValues(): string[];
-	getAvailable(): Model<Api>[];
 	setProviderModelScope(provider: string, modelIds: Iterable<string> | undefined): void;
 	getProviderModelScope(provider: string): string[] | undefined;
-	find(provider: string, modelId: string): Model<Api> | undefined;
-	hasConfiguredAuth(model: Model<Api>): boolean;
 	getAuthenticatedProviders(): string[];
 	canUseResolvedRequestAuth(
 		model: Model<Api>,
@@ -112,28 +110,8 @@ export function cloneProviderConfigInput(config: ProviderConfigInput): ProviderC
 		...config,
 		headers: config.headers ? { ...config.headers } : undefined,
 		oauth: config.oauth ? { ...config.oauth } : undefined,
-		models: config.models?.map((model) => ({
-			...model,
-			thinkingLevelMap: model.thinkingLevelMap ? { ...model.thinkingLevelMap } : undefined,
-			input: [...model.input],
-			cost: { ...model.cost },
-			headers: model.headers ? { ...model.headers } : undefined,
-			compat: model.compat ? { ...model.compat } : undefined,
-		})),
-		modelOverrides: config.modelOverrides
-			? Object.fromEntries(
-					Object.entries(config.modelOverrides).map(([modelId, override]) => [
-						modelId,
-						{
-							...override,
-							thinkingLevelMap: override.thinkingLevelMap ? { ...override.thinkingLevelMap } : undefined,
-							input: override.input ? [...override.input] : undefined,
-							cost: override.cost ? { ...override.cost } : undefined,
-							headers: override.headers ? { ...override.headers } : undefined,
-							compat: override.compat ? { ...override.compat } : undefined,
-						},
-					]),
-				)
-			: undefined,
+		// Model data is declarative. OAuth and stream callbacks above retain their identity.
+		models: structuredClone(config.models),
+		modelOverrides: structuredClone(config.modelOverrides),
 	};
 }

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { findCatalogAlias, getSupportedThinkingLevels } from "../src/models.ts";
 import { formatCommandCodePlanLabel, getCommandCodePlanMonthlyCredits } from "../src/providers/command-code-account.ts";
 import {
+	AccountRequestError,
 	COMMAND_CODE_CATALOG_BYTES,
 	commandCodeModels,
 	fetchCommandCodeCatalog,
@@ -27,6 +28,13 @@ const row = {
 	},
 };
 const catalog = (...data: unknown[]) => ({ schemaVersion: 1, data });
+const snapshot = {
+	...catalog(row),
+	object: "list",
+	catalogVersion: "v1",
+	refreshAfterSeconds: 900,
+	roles: { default: row.id },
+};
 const read = readCommandCodeCatalog;
 
 describe("Command Code catalog admission", () => {
@@ -83,14 +91,56 @@ describe("Command Code catalog admission", () => {
 		expect(() => read(catalog({ ...row, name: "broken\nrow" }))).toThrow("name");
 	});
 
-	it("refuses incomplete snapshots and header-unsafe versions", () => {
-		const snapshot = {
-			...catalog(row),
-			object: "list",
-			catalogVersion: "v1",
-			refreshAfterSeconds: 900,
-			roles: { default: row.id },
+	it("includes hidden rows only on opt-in and distinguishes omitted prices from declared rates", () => {
+		const hidden = { ...row, hidden: true, id: "hidden", aliases: ["old-hidden"] };
+		const { pricing: _pricing, ...unpriced } = hidden;
+		const body = {
+			...snapshot,
+			data: [
+				row,
+				hidden,
+				{ ...unpriced, id: "missing", aliases: [] },
+				{ ...unpriced, id: "null", aliases: [], pricing: null },
+				{ ...row, id: "visible-unpriced", aliases: [], pricing: null },
+			],
 		};
+		const [visible] = projectCommandCodeCatalog(snapshot).models;
+		expect(projectCommandCodeCatalog(body).models).toEqual([visible]);
+		const { models } = projectCommandCodeCatalog(body, undefined, { includeHidden: true });
+		expect(models.map((m) => m.id)).toEqual([row.id, hidden.id, "missing", "null"]);
+		expect(models[0]).toEqual(visible);
+		expect(models[1]).toEqual({ ...visible, id: hidden.id, catalogAliases: hidden.aliases, catalogHidden: true });
+		for (const model of models.slice(2)) {
+			expect(model).toMatchObject({
+				catalogHidden: true,
+				costDefaulted: true,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			});
+		}
+		for (const id of [hidden.id, ...hidden.aliases, "missing", "visible-unpriced"]) {
+			expect(() =>
+				projectCommandCodeCatalog({ ...body, roles: { default: id } }, undefined, { includeHidden: true }),
+			).toThrow("default model unavailable");
+		}
+	});
+
+	it("isolates unsupported or malformed hidden metadata while enforcing unique identities", () => {
+		const warn = vi.fn();
+		const hidden = { ...row, hidden: true, aliases: [] };
+		const project = (...entries: unknown[]) =>
+			projectCommandCodeCatalog({ ...snapshot, data: [row, ...entries] }, warn, { includeHidden: true });
+		const { models } = project(
+			{ ...hidden, id: "future", behaviorProfile: "future-v2" },
+			{ ...hidden, id: "missing-profile", behaviorProfile: null },
+			{ ...hidden, id: "invalid-context", context_length: 0 },
+			{ ...hidden, id: "invalid-price", pricing: { ...rates, inputCost: -1 } },
+		);
+		expect(models).toEqual(projectCommandCodeCatalog(snapshot).models);
+		expect(warn).toHaveBeenCalledTimes(3);
+		expect(() => project({ ...hidden, id: row.aliases[0] })).toThrow("duplicate id");
+	});
+
+	it("refuses incomplete snapshots and header-unsafe versions", () => {
 		expect(projectCommandCodeCatalog(snapshot).models[0].id).toBe(row.id);
 		for (const reasoningEfforts of [null, [], ["high"], ["high", "future"]]) {
 			const { models } = projectCommandCodeCatalog({ ...snapshot, data: [{ ...row, reasoningEfforts }] });
@@ -108,23 +158,28 @@ describe("Command Code catalog admission", () => {
 		}
 	});
 
-	it("bounds the response and rejects redirects, partial content and unmatched revalidation", async () => {
-		const request = vi.spyOn(globalThis, "fetch");
-		try {
-			for (const response of [
-				new Response(null, { status: 304 }),
-				new Response(null, { status: 302 }),
-				new Response("{}", { status: 206 }),
-				new Response(`${" ".repeat(COMMAND_CODE_CATALOG_BYTES)}{}`),
-			]) {
-				request.mockResolvedValueOnce(response);
-				await expect(fetchCommandCodeCatalog(new AbortController().signal)).rejects.toThrow();
-			}
-			request.mockResolvedValueOnce(new Response(null, { status: 304, headers: { etag: '"other"' } }));
-			await expect(fetchCommandCodeCatalog(new AbortController().signal, "v1")).rejects.toThrow();
-		} finally {
-			request.mockRestore();
+	it("bounds catalog responses and limits Retry-After to 429 and 503", async ({ onTestFinished }) => {
+		const get = vi.spyOn(globalThis, "fetch");
+		onTestFinished(() => get.mockRestore());
+		const signal = new AbortController().signal;
+		for (const [status, retry, retryAfterMs] of [
+			[304, "2", undefined],
+			[302, "3", undefined],
+			[206, "4", undefined],
+			[429, "1800", 1_800_000],
+			[503, new Date(Date.now() + 5 * 86_400_000).toUTCString(), 345_600_000],
+			[503, "invalid", undefined],
+		] as const) {
+			const headers = { "retry-after": retry };
+			get.mockResolvedValueOnce(new Response(status === 304 ? null : "{}", { status, headers }));
+			const result = fetchCommandCodeCatalog(signal);
+			await expect(result).rejects.toBeInstanceOf(AccountRequestError);
+			await expect(result).rejects.toMatchObject({ status, retryAfterMs });
 		}
+		get.mockResolvedValueOnce(new Response(`${" ".repeat(COMMAND_CODE_CATALOG_BYTES)}{}`));
+		await expect(fetchCommandCodeCatalog(signal)).rejects.toThrow("too large");
+		get.mockResolvedValueOnce(new Response(null, { status: 304, headers: { etag: '"other"' } }));
+		await expect(fetchCommandCodeCatalog(signal, "v1")).rejects.toMatchObject({ status: 304 });
 	});
 
 	it("rejects duplicate IDs even when either row is hidden", () => {

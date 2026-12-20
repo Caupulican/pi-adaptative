@@ -148,6 +148,8 @@ export const SELECTORS = {
 		effortDetail: (level: string | undefined, lower: string, higher: string) =>
 			`  Esforço: ${level}  ${lower} / ${higher}`,
 		modelName: (name: string) => `  Nome do modelo: ${name}`,
+		catalogHidden: "oculto · seleção manual",
+		catalogUnpriced: "sem preço cadastrado",
 		catalogPlan: (plan: string) => `plano no catálogo · ${plan}`,
 		emptyMatching: "  Nenhum modelo corresponde",
 		emptyFavorites: (key: string, allScope: string) =>

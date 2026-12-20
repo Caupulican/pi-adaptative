@@ -9,15 +9,7 @@ import {
 	registerOAuthProvider,
 	unregisterOAuthProviders,
 } from "@caupulican/pi-ai/oauth";
-import type {
-	AnthropicMessagesCompat,
-	Api,
-	KnownProvider,
-	Model,
-	OpenAICompletionsCompat,
-	OpenAIResponsesCompat,
-	SimpleStreamOptions,
-} from "@caupulican/pi-ai/types";
+import type { Api, KnownProvider, Model, OpenAICompletionsCompat, SimpleStreamOptions } from "@caupulican/pi-ai/types";
 import { formatValidationPath } from "@caupulican/pi-ai/validation-path";
 import { existsSync, readFileSync } from "fs";
 import { dirname, join } from "path";
@@ -46,7 +38,8 @@ import {
 	resolveConfigValueOrThrow,
 	resolveConfigValueUncached,
 } from "../util/resolve-config-value.ts";
-import { cachedCommandCodeModels, commandCodeCatalogPath, refreshCommandCodeCatalog } from "./command-code-catalog.ts";
+import type { ModelCatalogOptions } from "./catalog-reference.ts";
+import { CommandCodeCatalog, cachedCommandCodeCatalog, commandCodeCatalogPath } from "./command-code-catalog.ts";
 import { modelIdentityKey } from "./model-identity.ts";
 import {
 	cloneProviderConfigInput,
@@ -61,6 +54,7 @@ import {
 	ModelsConfigSchema,
 	type ProviderOverride,
 	type ProviderRequestConfig,
+	validateModelProviders,
 } from "./models-config-schema.ts";
 import { bindRegistryRequestHeaders, hasAuthenticationHeaders, hasUsableRequestAuth } from "./request-auth.ts";
 import { applyOAuthModelModifier, RequestModelSnapshots } from "./request-model-snapshots.ts";
@@ -68,20 +62,26 @@ import { applyOAuthModelModifier, RequestModelSnapshots } from "./request-model-
 // Schema for custom model definition
 const DEFAULT_MODEL_CONTEXT_WINDOW = 128000;
 const DEFAULT_MODEL_MAX_TOKENS = 16384;
-/**
- * Context window, tool-call transport and output cap of a user-configured model definition. A value
- * the definition does not declare is filled with a default AND marked as such, so lane-worker
- * eligibility can tell a declared window / tool-call path from a placeholder.
- */
-function resolveModelLimitsAndToolCalling(modelDef: {
-	contextWindow?: number;
-	textToolCallProtocol?: boolean;
-	maxTokens?: number;
-}): Pick<
-	Model<Api>,
-	"contextWindow" | "contextWindowDefaulted" | "textToolCallProtocol" | "toolCallingUndeclared" | "maxTokens"
-> {
+/** Keep assumed limits distinguishable from explicit declarations when selecting workers. */
+function configuredModel(
+	provider: string,
+	modelDef: NonNullable<ProviderConfigInput["models"]>[number],
+	api: Api,
+	baseUrl: string,
+): Model<Api> {
 	return {
+		id: modelDef.id,
+		name: modelDef.name,
+		provider,
+		api,
+		baseUrl,
+		reasoning: modelDef.reasoning,
+		defaultThinkingLevel: modelDef.defaultThinkingLevel,
+		thinkingLevelMap: modelDef.thinkingLevelMap,
+		input: modelDef.input,
+		cost: modelDef.cost,
+		headers: undefined,
+		compat: modelDef.compat,
 		contextWindow: modelDef.contextWindow ?? DEFAULT_MODEL_CONTEXT_WINDOW,
 		...(modelDef.contextWindow === undefined ? { contextWindowDefaulted: true } : {}),
 		textToolCallProtocol: modelDef.textToolCallProtocol,
@@ -99,81 +99,32 @@ function migrateLegacyRegisterProviderConfigValue(providerName: string, field: s
 	return `$${value}`;
 }
 
-function migrateLegacyRegisterProviderHeaders(
-	providerName: string,
-	field: string,
-	headers: Record<string, string> | undefined,
-): Record<string, string> | undefined {
-	if (!headers) return undefined;
-	let migratedHeaders: Record<string, string> | undefined;
-	for (const [key, value] of Object.entries(headers)) {
-		const migratedValue = migrateLegacyRegisterProviderConfigValue(providerName, `${field} header "${key}"`, value);
-		if (migratedValue === value) continue;
-		migratedHeaders ??= { ...headers };
-		migratedHeaders[key] = migratedValue;
-	}
-	return migratedHeaders ?? headers;
-}
-
-function migrateLegacyRegisterProviderConfigValues(
-	providerName: string,
-	config: ProviderConfigInput,
-): ProviderConfigInput {
-	let migratedConfig: ProviderConfigInput | undefined;
-
-	const setMigratedConfigValue = <TKey extends keyof ProviderConfigInput>(
-		key: TKey,
-		value: ProviderConfigInput[TKey],
-	) => {
-		migratedConfig ??= { ...config };
-		migratedConfig[key] = value;
+/** Migrate only the detached registry copy, including credentials in per-model headers. */
+function migrateLegacyRegisterProviderConfigValues(provider: string, input: ProviderConfigInput): ProviderConfigInput {
+	const config = cloneProviderConfigInput(input);
+	const migrate = (field: string, headers?: Record<string, string>) => {
+		if (!headers) return;
+		for (const [key, value] of Object.entries(headers))
+			headers[key] = migrateLegacyRegisterProviderConfigValue(provider, `${field} header "${key}"`, value);
 	};
-
-	if (config.apiKey) {
-		const apiKey = migrateLegacyRegisterProviderConfigValue(providerName, "apiKey", config.apiKey);
-		if (apiKey !== config.apiKey) {
-			setMigratedConfigValue("apiKey", apiKey);
-		}
-	}
-
-	const headers = migrateLegacyRegisterProviderHeaders(providerName, "headers", config.headers);
-	if (headers !== config.headers) {
-		setMigratedConfigValue("headers", headers);
-	}
-
-	if (config.models) {
-		let models: ProviderConfigInput["models"] | undefined;
-		for (let index = 0; index < config.models.length; index++) {
-			const model = config.models[index];
-			const modelHeaders = migrateLegacyRegisterProviderHeaders(
-				providerName,
-				`model "${model.id}" headers`,
-				model.headers,
-			);
-			if (modelHeaders === model.headers) continue;
-			models ??= [...config.models];
-			models[index] = { ...model, headers: modelHeaders };
-		}
-		if (models) {
-			setMigratedConfigValue("models", models);
-		}
-	}
-
-	return migratedConfig ?? config;
+	if (config.apiKey) config.apiKey = migrateLegacyRegisterProviderConfigValue(provider, "apiKey", config.apiKey);
+	migrate("headers", config.headers);
+	for (const model of config.models ?? []) migrate(`model "${model.id}" headers`, model.headers);
+	return config;
 }
 
 /** Result of loading custom models from models.json */
 interface CustomModelsResult {
 	models: Model<Api>[];
-	/** Providers with baseUrl/headers/apiKey overrides for built-in models */
+	includeHiddenCommandCode?: boolean;
 	overrides: Map<string, ProviderOverride>;
-	/** Per-model overrides: provider -> modelId -> override */
-	modelOverrides: Map<string, Map<string, ModelOverride>>;
+	requests?: ReadonlyMap<string, ProviderRequestConfig>;
+	headers?: ReadonlyMap<string, Record<string, string>>;
 	error: string | undefined;
 }
 
 function emptyCustomModelsResult(error?: string): CustomModelsResult {
-	return { models: [], overrides: new Map(), modelOverrides: new Map(), error };
+	return { models: [], overrides: new Map(), error };
 }
 
 function mergeCompat(
@@ -182,29 +133,15 @@ function mergeCompat(
 ): Model<Api>["compat"] | undefined {
 	if (!overrideCompat) return baseCompat;
 
-	const base = baseCompat as OpenAICompletionsCompat | OpenAIResponsesCompat | AnthropicMessagesCompat | undefined;
-	const override = overrideCompat as OpenAICompletionsCompat | OpenAIResponsesCompat | AnthropicMessagesCompat;
-	const merged = { ...base, ...override } as OpenAICompletionsCompat | OpenAIResponsesCompat | AnthropicMessagesCompat;
-
-	const baseCompletions = base as OpenAICompletionsCompat | undefined;
-	const overrideCompletions = override as OpenAICompletionsCompat;
-	const mergedCompletions = merged as OpenAICompletionsCompat;
-
-	if (baseCompletions?.openRouterRouting || overrideCompletions.openRouterRouting) {
-		mergedCompletions.openRouterRouting = {
-			...baseCompletions?.openRouterRouting,
-			...overrideCompletions.openRouterRouting,
-		};
-	}
-
-	if (baseCompletions?.vercelGatewayRouting || overrideCompletions.vercelGatewayRouting) {
-		mergedCompletions.vercelGatewayRouting = {
-			...baseCompletions?.vercelGatewayRouting,
-			...overrideCompletions.vercelGatewayRouting,
-		};
-	}
-
-	return merged as Model<Api>["compat"];
+	// These are the only nested routing fields. All other compatibility fields replace their base.
+	const base = baseCompat as OpenAICompletionsCompat | undefined;
+	const override = overrideCompat as OpenAICompletionsCompat;
+	const merged = { ...base, ...override };
+	if (base?.openRouterRouting || override.openRouterRouting)
+		merged.openRouterRouting = { ...base?.openRouterRouting, ...override.openRouterRouting };
+	if (base?.vercelGatewayRouting || override.vercelGatewayRouting)
+		merged.vercelGatewayRouting = { ...base?.vercelGatewayRouting, ...override.vercelGatewayRouting };
+	return merged;
 }
 
 /**
@@ -263,7 +200,12 @@ function applyModelOverride(model: Model<Api>, override: ModelOverride): Model<A
 export const clearApiKeyCache = clearConfigValueCache;
 type OAuthModifier = OAuthProviderInterface["modifyModels"];
 type ProviderAuthScan = { models: Model<Api>[]; revision: number; results: Map<string, boolean> };
-type CatalogBase = { config: CustomModelsResult; commandCodePath?: string; models: Model<Api>[] };
+type CatalogBase = {
+	config: CustomModelsResult;
+	commandCodePath?: string;
+	catalogVersion?: string;
+	models: Model<Api>[];
+};
 const reloadSources = new WeakMap<
 	ModelRegistryReloadSnapshot,
 	{ modifiers: Map<string, OAuthModifier>; base: CatalogBase }
@@ -295,11 +237,19 @@ export class ModelRegistry implements ModelRegistryContract {
 	readonly authStorage: AuthStorage;
 	private readonly modelsJsonPath: string | undefined;
 	private readonly agentDir: string | undefined;
+	private readonly catalog: CommandCodeCatalog;
 
 	private constructor(authStorage: AuthStorage, modelsJsonPath: string | undefined) {
 		this.authStorage = authStorage;
 		this.modelsJsonPath = modelsJsonPath ? normalizePath(modelsJsonPath) : undefined;
 		this.agentDir = this.modelsJsonPath && dirname(this.modelsJsonPath);
+		this.catalog = new CommandCodeCatalog(this.agentDir, authStorage, (catalog) => {
+			const path = this.commandCodePath;
+			if (!path || this.base.catalogVersion === catalog.version) return;
+			const base = this.loadBaseModels(path, this.base.config, catalog);
+			this.publishModels(this.computeModels(this.registeredProviders, undefined, base));
+			this.notifyRefresh();
+		});
 		this.base = this.loadBaseModels(this.commandCodePath);
 		this.recomputeModels();
 	}
@@ -330,6 +280,10 @@ export class ModelRegistry implements ModelRegistryContract {
 		}
 
 		this.recomputeModels();
+		this.notifyRefresh();
+	}
+
+	private notifyRefresh(): void {
 		this.refreshListeners.notify(
 			(listener) => listener(),
 			() => process.stderr.write("Model registry refresh observer failed.\n"),
@@ -343,9 +297,17 @@ export class ModelRegistry implements ModelRegistryContract {
 		return this.base.config.error;
 	}
 
-	/** Refresh public metadata only for an explicit picker, never for synchronous reloads. */
+	watchModelCatalog() {
+		return this.catalog.watch();
+	}
+
+	refreshModelCatalog(reason: "session" | "lookup"): Promise<void> {
+		return this.catalog.refresh(reason);
+	}
+
+	/** Only an explicit picker reloads local definitions and provider registrations. */
 	async refreshForDiscovery(): Promise<void> {
-		await refreshCommandCodeCatalog(this.agentDir, this.authStorage);
+		await this.catalog.refresh();
 		this.refresh();
 	}
 
@@ -360,10 +322,14 @@ export class ModelRegistry implements ModelRegistryContract {
 		return cred?.type === "oauth" ? cred : undefined;
 	}
 
-	private computeModels(registeredProviders: ReadonlyMap<string, ProviderConfigInput>, withoutOAuthProvider?: string) {
+	private computeModels(
+		registeredProviders: ReadonlyMap<string, ProviderConfigInput>,
+		withoutOAuthProvider?: string,
+		source = this.base,
+	) {
 		// Reapply the original local configuration when access changes, even during provider registration.
 		const path = withoutOAuthProvider === "command-code" ? undefined : this.commandCodePath;
-		const base = this.base.commandCodePath === path ? this.base : this.loadBaseModels(path, this.base.config);
+		const base = source.commandCodePath === path ? source : this.loadBaseModels(path, source.config);
 		let models = base.models.slice();
 		const synced = new Map<string, OAuthCredential | undefined>();
 		const modifiers = new Map<string, OAuthModifier>();
@@ -466,22 +432,25 @@ export class ModelRegistry implements ModelRegistryContract {
 	private loadBaseModels(
 		commandCodePath: string | undefined,
 		config = this.modelsJsonPath ? this.loadCustomModels(this.modelsJsonPath) : emptyCustomModelsResult(),
+		discovered = cachedCommandCodeCatalog(commandCodePath),
 	): CatalogBase {
-		const discovered = cachedCommandCodeModels(commandCodePath);
 		const merged = getProviders().flatMap((provider) => {
-			const models = provider === "command-code" && discovered ? discovered : getModels(provider);
+			const models =
+				provider === "command-code" && discovered
+					? discovered.models.filter((model) => !model.catalogHidden || config.includeHiddenCommandCode)
+					: getModels(provider);
 			const providerOverride = config.overrides.get(provider);
-			const perModelOverrides = config.modelOverrides.get(provider);
 
 			return models.map((base) => {
-				const model = providerOverride
-					? {
-							...base,
-							baseUrl: providerOverride.baseUrl ?? base.baseUrl,
-							compat: mergeCompat(base.compat, providerOverride.compat),
-						}
-					: base;
-				const override = perModelOverrides?.get(base.id);
+				const model =
+					providerOverride?.baseUrl || providerOverride?.compat
+						? {
+								...base,
+								baseUrl: providerOverride.baseUrl ?? base.baseUrl,
+								compat: mergeCompat(base.compat, providerOverride.compat),
+							}
+						: base;
+				const override = providerOverride?.modelOverrides?.get(base.id);
 				return override ? applyModelOverride(model, override) : model;
 			});
 		});
@@ -490,7 +459,7 @@ export class ModelRegistry implements ModelRegistryContract {
 			if (existingIndex >= 0) merged[existingIndex] = customModel;
 			else merged.push(customModel);
 		}
-		return { config, commandCodePath, models: merged };
+		return { config, commandCodePath, catalogVersion: discovered?.version, models: merged };
 	}
 
 	private loadCustomModels(modelsJsonPath: string): CustomModelsResult {
@@ -514,31 +483,51 @@ export class ModelRegistry implements ModelRegistryContract {
 
 			const config = parsed as ModelsConfig;
 
-			// Additional validation
-			this.validateConfig(config);
+			validateModelProviders(config, new Set(getProviders()));
 
 			const overrides = new Map<string, ProviderOverride>();
-			const modelOverrides = new Map<string, Map<string, ModelOverride>>();
-
-			for (const [providerName, providerConfig] of Object.entries(config.providers)) {
-				if (providerConfig.baseUrl || providerConfig.compat) {
-					overrides.set(providerName, {
-						baseUrl: providerConfig.baseUrl,
-						compat: providerConfig.compat,
-					});
-				}
-
-				this.storeProviderRequestConfig(providerName, providerConfig);
-
-				if (providerConfig.modelOverrides) {
-					modelOverrides.set(providerName, new Map(Object.entries(providerConfig.modelOverrides)));
-					for (const [modelId, modelOverride] of Object.entries(providerConfig.modelOverrides)) {
-						this.storeModelHeaders(providerName, modelId, modelOverride.headers);
-					}
+			const models: Model<Api>[] = [];
+			for (const [provider, definition] of Object.entries(config.providers)) {
+				const { baseUrl, compat } = definition;
+				overrides.set(provider, {
+					baseUrl,
+					compat,
+					modelOverrides: this.storeProviderRequestConfig(provider, definition),
+				});
+				if (!definition.models?.length) continue;
+				const defaults = getModels(provider as KnownProvider)[0];
+				for (const model of definition.models) {
+					const api = model.api ?? definition.api ?? defaults?.api;
+					const url = model.baseUrl ?? baseUrl ?? defaults?.baseUrl;
+					if (!api || !url) continue;
+					this.storeModelHeaders(provider, model.id, model.headers);
+					const configured = configuredModel(
+						provider,
+						{
+							...model,
+							name: model.name ?? model.id,
+							reasoning: model.reasoning ?? false,
+							input: model.input ?? ["text"],
+							cost: model.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+							compat: mergeCompat(compat, model.compat),
+						},
+						api,
+						url,
+					);
+					if (!model.cost) configured.costDefaulted = true;
+					configured.samplingParams = model.samplingParams;
+					models.push(configured);
 				}
 			}
-
-			return { models: this.parseModels(config), overrides, modelOverrides, error: undefined };
+			const includeHiddenCommandCode = config.providers["command-code"]?.includeHiddenModels;
+			return {
+				models,
+				includeHiddenCommandCode,
+				overrides,
+				error: undefined,
+				requests: new Map(this.providerRequestConfigs),
+				headers: new Map(this.modelRequestHeaders),
+			};
 		} catch (error) {
 			if (error instanceof SyntaxError) {
 				return emptyCustomModelsResult(
@@ -551,117 +540,27 @@ export class ModelRegistry implements ModelRegistryContract {
 		}
 	}
 
-	private validateConfig(config: ModelsConfig): void {
-		const builtInProviders = new Set<string>(getProviders());
-
-		for (const [providerName, providerConfig] of Object.entries(config.providers)) {
-			const isBuiltIn = builtInProviders.has(providerName);
-			const hasProviderApi = !!providerConfig.api;
-			const models = providerConfig.models ?? [];
-			const hasModelOverrides =
-				providerConfig.modelOverrides && Object.keys(providerConfig.modelOverrides).length > 0;
-
-			if (models.length === 0) {
-				// Override-only config: needs baseUrl, headers, compat, modelOverrides, or some combination.
-				if (!providerConfig.baseUrl && !providerConfig.headers && !providerConfig.compat && !hasModelOverrides) {
-					throw new Error(
-						`Provider ${providerName}: must specify "baseUrl", "headers", "compat", "modelOverrides", or "models".`,
-					);
-				}
-			} else if (!isBuiltIn) {
-				// Non-built-in providers with custom models require endpoint + auth.
-				if (!providerConfig.baseUrl) {
-					throw new Error(`Provider ${providerName}: "baseUrl" is required when defining custom models.`);
-				}
-				if (!providerConfig.apiKey) {
-					throw new Error(`Provider ${providerName}: "apiKey" is required when defining custom models.`);
-				}
-			}
-			// Built-in providers with custom models: baseUrl/apiKey/api are optional,
-			// inherited from built-in models. Auth comes from env vars / auth storage.
-
-			for (const modelDef of models) {
-				const hasModelApi = !!modelDef.api;
-
-				if (!hasProviderApi && !hasModelApi && !isBuiltIn) {
-					throw new Error(
-						`Provider ${providerName}, model ${modelDef.id}: no "api" specified. Set at provider or model level.`,
-					);
-				}
-				// For built-in providers, api is optional — inherited from built-in models.
-
-				if (!modelDef.id) throw new Error(`Provider ${providerName}: model missing "id"`);
-				// Validate contextWindow/maxTokens only if provided (they have defaults)
-				if (modelDef.contextWindow !== undefined && modelDef.contextWindow <= 0)
-					throw new Error(`Provider ${providerName}, model ${modelDef.id}: invalid contextWindow`);
-				if (modelDef.maxTokens !== undefined && modelDef.maxTokens <= 0)
-					throw new Error(`Provider ${providerName}, model ${modelDef.id}: invalid maxTokens`);
-			}
-		}
-	}
-
-	private parseModels(config: ModelsConfig): Model<Api>[] {
-		const models: Model<Api>[] = [];
-
-		for (const [providerName, providerConfig] of Object.entries(config.providers)) {
-			const modelDefs = providerConfig.models ?? [];
-			if (modelDefs.length === 0) continue; // Override-only, no custom models
-
-			const builtInDefaults = getModels(providerName as KnownProvider)[0];
-
-			for (const modelDef of modelDefs) {
-				const api = modelDef.api ?? providerConfig.api ?? builtInDefaults?.api;
-				if (!api) continue;
-
-				const baseUrl = modelDef.baseUrl ?? providerConfig.baseUrl ?? builtInDefaults?.baseUrl;
-				if (!baseUrl) continue;
-
-				const compat = mergeCompat(providerConfig.compat, modelDef.compat);
-				this.storeModelHeaders(providerName, modelDef.id, modelDef.headers);
-
-				const defaultCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-				models.push({
-					id: modelDef.id,
-					name: modelDef.name ?? modelDef.id,
-					api: api as Api,
-					provider: providerName,
-					baseUrl,
-					reasoning: modelDef.reasoning ?? false,
-					defaultThinkingLevel: modelDef.defaultThinkingLevel,
-					thinkingLevelMap: modelDef.thinkingLevelMap,
-					input: (modelDef.input ?? ["text"]) as ("text" | "image")[],
-					cost: modelDef.cost ?? defaultCost,
-					...(modelDef.cost === undefined ? { costDefaulted: true } : {}),
-					...resolveModelLimitsAndToolCalling(modelDef),
-					samplingParams: modelDef.samplingParams,
-					headers: undefined,
-					compat,
-				} as Model<Api>);
-			}
-		}
-
-		return models;
-	}
-
 	private startAuthScan(): ProviderAuthScan {
 		return { models: this.models, revision: this.authStorage.changeRevision, results: new Map() };
 	}
 
-	/** Built-in and custom conversational models. Only find() resolves System One judges by ID. */
-	getAll(): Model<Api>[] {
+	/** Automatic callers see public choices. Only find() resolves System One judges by ID. */
+	getAll(options?: ModelCatalogOptions): Model<Api>[] {
 		this.syncOAuthModels();
-		return this.requestModels.conversationalModels(this.models);
+		return this.requestModels.conversationalModels(this.models, options);
 	}
 
 	/** Share stable auth checks within one listing. Scope and headers belong to each model. */
-	getAvailable(): Model<Api>[] {
+	getAvailable(options?: ModelCatalogOptions): Model<Api>[] {
 		this.syncOAuthModels();
-		return this.availableModels(this.models);
+		return this.availableModels(this.models, options);
 	}
 
-	private availableModels(models: Model<Api>[], keyProvider?: string): Model<Api>[] {
+	private availableModels(models: Model<Api>[], options?: ModelCatalogOptions, keyProvider?: string): Model<Api>[] {
 		const scan = this.startAuthScan();
-		return this.requestModels.conversationalModels(models, (model) => this.hasScopedAuth(model, scan, keyProvider));
+		return this.requestModels.conversationalModels(models, options, (model) =>
+			this.hasScopedAuth(model, scan, keyProvider),
+		);
 	}
 
 	/** Known request credentials for the exposure boundary, without refreshing providers or running commands. */
@@ -777,20 +676,19 @@ export class ModelRegistry implements ModelRegistryContract {
 	}
 
 	private storeProviderRequestConfig(
-		providerName: string,
-		config: {
-			apiKey?: string;
-			headers?: Record<string, string>;
-			authHeader?: boolean;
-		},
-	): void {
-		if (!config.apiKey && !config.headers && !config.authHeader) return;
-
-		this.providerRequestConfigs.set(providerName, {
-			apiKey: config.apiKey,
-			headers: config.headers,
-			authHeader: config.authHeader,
-		});
+		provider: string,
+		{
+			apiKey,
+			headers,
+			authHeader,
+			modelOverrides,
+		}: ProviderRequestConfig & Pick<ProviderConfigInput, "modelOverrides">,
+	) {
+		if (apiKey || headers || authHeader) this.providerRequestConfigs.set(provider, { apiKey, headers, authHeader });
+		if (!modelOverrides) return;
+		const overrides = new Map(Object.entries(modelOverrides));
+		for (const [id, override] of overrides) this.storeModelHeaders(provider, id, override.headers);
+		return overrides;
 	}
 
 	private storeModelHeaders(providerName: string, modelId: string, headers?: Record<string, string>): void {
@@ -818,8 +716,8 @@ export class ModelRegistry implements ModelRegistryContract {
 			return this.catalogWithoutOAuth(provider);
 		};
 		return {
-			getAll: () => this.requestModels.conversationalModels(catalog()),
-			getAvailable: () => this.availableModels(catalog(), provider),
+			getAll: (options?: ModelCatalogOptions) => this.requestModels.conversationalModels(catalog(), options),
+			getAvailable: (options?: ModelCatalogOptions) => this.availableModels(catalog(), options, provider),
 			find: (name: string, id: string) => this.requestModels.find(catalog(), name, id),
 			hasConfiguredAuth: (model: Model<Api>) => this.hasScopedAuth(model, undefined, provider),
 			isModelInProviderScope: (model: Model<Api>) => this.isModelInProviderScope(model),
@@ -1055,11 +953,16 @@ export class ModelRegistry implements ModelRegistryContract {
 		const nextRegisteredProviders = new Map(this.registeredProviders);
 		nextRegisteredProviders.set(providerName, mergedConfig);
 		const computed = this.computeModels(nextRegisteredProviders);
-		if (migratedConfig.models && migratedConfig.models.length > 0 && existing?.models) {
-			for (const oldModel of existing.models) {
-				if (!existing.modelOverrides?.[oldModel.id]?.headers)
-					this.storeModelHeaders(providerName, oldModel.id, undefined);
-			}
+		if (existing) {
+			// Reapply the whole registration over disk, including headers a replacement no longer supplies.
+			const { requests, headers } = computed.base.config;
+			const local = requests?.get(providerName);
+			if (local) this.providerRequestConfigs.set(providerName, local);
+			else this.providerRequestConfigs.delete(providerName);
+			const restore = (id: string) =>
+				this.storeModelHeaders(providerName, id, headers?.get(modelIdentityKey(providerName, id)));
+			for (const { id } of existing.models ?? []) restore(id);
+			for (const id of Object.keys(existing.modelOverrides ?? {})) restore(id);
 		}
 		this.applyProviderRequestConfig(providerName, mergedConfig);
 		this.registeredProviders = nextRegisteredProviders;
@@ -1094,13 +997,15 @@ export class ModelRegistry implements ModelRegistryContract {
 			this.registerProviderIntegrations(providerName, config);
 		this.syncedOAuthCredentials = cloneMapValues(snapshot.syncedOAuthCredentials, cloneOptionalCred);
 		const restored = reloadSources.get(snapshot);
-		this.base = restored
+		// Roll back local registrations without reverting a concurrently refreshed catalog.
+		const reuse = restored && restored.base.catalogVersion === this.base.catalogVersion;
+		this.base = reuse
 			? { ...restored.base, models: cloneModels(snapshot.baseModels) }
-			: this.loadBaseModels(this.commandCodePath, this.base.config);
+			: this.loadBaseModels(this.commandCodePath, restored?.base.config ?? this.base.config);
 		this.syncedOAuthModifiers = new Map(restored?.modifiers);
 		this.syncedAuthRevision = -1;
 		this.syncedOAuthProviders = [];
-		if (!restored || this.hasUnsyncedOAuthModels()) this.recomputeModels();
+		if (!reuse || this.hasUnsyncedOAuthModels()) this.recomputeModels();
 		else
 			this.publishModels({
 				base: this.base,
@@ -1110,15 +1015,7 @@ export class ModelRegistry implements ModelRegistryContract {
 			});
 	}
 
-	/**
-	 * Unregister a previously registered provider.
-	 *
-	 * Removes the provider from the registry and reloads models from disk so that
-	 * built-in models overridden by this provider are restored to their original state.
-	 * Also resets dynamic OAuth and API stream registrations before reapplying
-	 * remaining dynamic providers.
-	 * Has no effect if the provider was never registered.
-	 */
+	/** Restore original models and keep the remaining API and OAuth registrations. */
 	unregisterProvider(providerName: string): void {
 		this.unregisterProviders([providerName]);
 	}
@@ -1132,14 +1029,10 @@ export class ModelRegistry implements ModelRegistryContract {
 		if (changed) this.refresh();
 	}
 
-	/**
-	 * Merge a provider config with any existing registered config for the same provider.
-	 * Defined values in the incoming config override existing ones; undefined values are
-	 * preserved from the stored config.
-	 */
+	/** Undefined fields retain their previous registration. */
 	private mergeRegisteredProviderConfig(providerName: string, config: ProviderConfigInput): ProviderConfigInput {
 		const existing = this.registeredProviders.get(providerName);
-		if (!existing) return cloneProviderConfigInput(config);
+		if (!existing) return config;
 		const merged = cloneProviderConfigInput(existing);
 		for (const k of Object.keys(config) as (keyof ProviderConfigInput)[]) {
 			if (config[k] !== undefined) (merged as Record<string, unknown>)[k] = config[k];
@@ -1147,7 +1040,7 @@ export class ModelRegistry implements ModelRegistryContract {
 		if (config.models === undefined && config.baseUrl !== undefined && merged.models) {
 			merged.models = merged.models.map((model) => ({ ...model, baseUrl: config.baseUrl }));
 		}
-		return cloneProviderConfigInput(merged);
+		return merged;
 	}
 
 	private validateProviderConfig(providerName: string, config: ProviderConfigInput): void {
@@ -1210,16 +1103,7 @@ export class ModelRegistry implements ModelRegistryContract {
 		this.registerProviderIntegrations(providerName, config);
 
 		this.storeProviderRequestConfig(providerName, config);
-		if (config.modelOverrides) {
-			for (const [modelId, modelOverride] of Object.entries(config.modelOverrides)) {
-				this.storeModelHeaders(providerName, modelId, modelOverride.headers);
-			}
-		}
-		if (config.models && config.models.length > 0) {
-			for (const modelDef of config.models) {
-				this.storeModelHeaders(providerName, modelDef.id, modelDef.headers);
-			}
-		}
+		for (const { id, headers } of config.models ?? []) this.storeModelHeaders(providerName, id, headers);
 	}
 
 	private applyRegisteredProviderModels(
@@ -1227,49 +1111,23 @@ export class ModelRegistry implements ModelRegistryContract {
 		providerName: string,
 		config: ProviderConfigInput,
 	): Model<Api>[] {
-		const modelOverrides = config.modelOverrides ? new Map(Object.entries(config.modelOverrides)) : undefined;
-		let nextModels = models;
-
-		if (config.models && config.models.length > 0) {
-			// Full replacement: remove existing models for this provider
-			nextModels = nextModels.filter((m) => m.provider !== providerName);
-
-			// Parse and add new models
-			for (const modelDef of config.models) {
-				const api = modelDef.api || config.api;
-
-				const model = {
-					id: modelDef.id,
-					name: modelDef.name,
-					api: api as Api,
-					provider: providerName,
-					baseUrl: modelDef.baseUrl ?? config.baseUrl!,
-					reasoning: modelDef.reasoning,
-					defaultThinkingLevel: modelDef.defaultThinkingLevel,
-					thinkingLevelMap: modelDef.thinkingLevelMap,
-					input: modelDef.input as ("text" | "image")[],
-					cost: modelDef.cost,
-					...resolveModelLimitsAndToolCalling(modelDef),
-					headers: undefined,
-					compat: modelDef.compat,
-				} as Model<Api>;
-				const modelOverride = modelOverrides?.get(model.id);
-				nextModels.push(structuredClone(modelOverride ? applyModelOverride(model, modelOverride) : model));
-			}
-		} else if (config.baseUrl || config.headers || modelOverrides) {
-			// Override-only: update concrete existing models. Request headers are resolved per request.
-			nextModels = nextModels.map((m) => {
-				if (m.provider !== providerName) return m;
-				const updated = {
-					...m,
-					baseUrl: config.baseUrl ?? m.baseUrl,
-				};
-				const modelOverride = modelOverrides?.get(m.id);
-				return structuredClone(modelOverride ? applyModelOverride(updated, modelOverride) : updated);
-			});
+		const overrides = config.modelOverrides;
+		const project = (model: Model<Api>) => {
+			const override = overrides && Object.hasOwn(overrides, model.id) && overrides[model.id];
+			return structuredClone(override ? applyModelOverride(model, override) : model);
+		};
+		if (!config.models?.length) {
+			if (!config.baseUrl && !config.headers && !overrides) return models;
+			return models.map((m) =>
+				m.provider === providerName ? project({ ...m, baseUrl: config.baseUrl ?? m.baseUrl }) : m,
+			);
 		}
-
-		return nextModels;
+		const next = models.filter((m) => m.provider !== providerName);
+		for (const def of config.models) {
+			const model = configuredModel(providerName, def, def.api || config.api!, def.baseUrl ?? config.baseUrl!);
+			next.push(project(model));
+		}
+		return next;
 	}
 }
 

@@ -54,7 +54,7 @@ import { branchPoolPolicyReader, ModelPoolPolicyView } from "../model-router/own
 import { isLocalOrManagedRouterModel } from "../model-router/tool-escalation.ts";
 import { expiryFromRetryAfter, sharedExhaustions } from "../models/billing-failover-controller.ts";
 import { ModelRegistry } from "../models/model-registry.ts";
-import { resolveModelScopeWithDiagnostics } from "../models/model-resolver.ts";
+import { resolveModelScopeWithDiagnostics, resolveSavedModel } from "../models/model-resolver.ts";
 import { edgeRecordsOnBranch, sessionEdgeGrants, standingEdgeGrants } from "../orchestration/agent-session-edge.ts";
 import { selectedTaskAttempt } from "../orchestration/attempt-ordering.ts";
 import { followedOrchestrationHome, sessionHomeNow, sessionHomes } from "../orchestration/orchestration-homes.ts";
@@ -238,8 +238,21 @@ export async function openAwayParentContext(input: AwayParentContextInput): Prom
 
 		// The parent's own model, restored as the SDK restores a session's model.
 		const savedModel = current.reader.buildSessionContext().model;
-		const restored = savedModel ? modelRegistry.find(savedModel.provider, savedModel.modelId) : undefined;
+		const { model: restored, error } = resolveSavedModel(savedModel?.provider, savedModel?.modelId, modelRegistry);
+		if (error) throw new AwayParentUnavailable(error);
 		const parentModel = restored && modelRegistry.hasConfiguredAuth(restored) ? restored : undefined;
+
+		// Validate the owner's scope before creating an ephemeral session with its own defaults.
+		const patterns = settings.getEnabledModels();
+		let routerPool: RouterPoolState | undefined;
+		if (patterns !== undefined) {
+			const scope = await resolveModelScopeWithDiagnostics(patterns, modelRegistry);
+			for (const diagnostic of scope.diagnostics) {
+				if (diagnostic.type === "error") throw new AwayParentUnavailable(diagnostic.message);
+				input.report(diagnostic.message);
+			}
+			routerPool = { source: "enabled_models", models: scope.scopedModels.map((scoped) => scoped.model) };
+		}
 
 		// The model-call vehicle: its own settings and minimal loader, so building it changes nothing this context reads.
 		ephemeral = (
@@ -272,14 +285,6 @@ export async function openAwayParentContext(input: AwayParentContextInput): Prom
 		).session;
 		const modelCalls = ephemeral;
 
-		// The router pool as the foreground derives it from the owner's enabled models (main.ts).
-		const patterns = settings.getEnabledModels();
-		let routerPool: RouterPoolState | undefined;
-		if (patterns !== undefined) {
-			const scope = await resolveModelScopeWithDiagnostics(patterns, modelRegistry);
-			for (const diagnostic of scope.diagnostics) input.report(diagnostic.message);
-			routerPool = { source: "enabled_models", models: scope.scopedModels.map((scoped) => scoped.model) };
-		}
 		const isAllocatable = (model: Model<Api>): boolean =>
 			!settings.getModelRouterSettings().enabled ||
 			isModelInRouterPool(

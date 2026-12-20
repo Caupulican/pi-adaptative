@@ -851,6 +851,8 @@ export interface Model<TApi extends Api> {
 	serviceTiers?: readonly ModelServiceTier[];
 	/** Provider-declared alternative IDs for this canonical catalog row, scoped to its provider. */
 	catalogAliases?: readonly string[];
+	/** Hidden by the provider's public client catalog, included by local opt-in only. */
+	catalogHidden?: true;
 	/** Public catalog plan label for display only. A listed model conveys no account entitlement. */
 	catalogMinimumPlan?: string;
 	defaultServiceTier?: string;

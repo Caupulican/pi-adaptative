@@ -9,7 +9,7 @@ import type { ModelRegistry } from "../../core/models/model-registry.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { BUILTIN_SLASH_COMMANDS, BUILTIN_SLASH_COMMANDS_BY_NAME } from "../../kernel/slash-commands.ts";
 import type { SourceInfo } from "../../kernel/source-info.ts";
-import { createModelSearch } from "../../presentation/model-catalog.ts";
+import { catalogVisibilityLabel, createModelSearch } from "../../presentation/model-catalog.ts";
 import { parseGitUrl } from "../../utils/git.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
@@ -80,7 +80,7 @@ export function createBaseAutocompleteProvider(host: AutocompleteProviderHost): 
 			const models =
 				host.session.scopedModels.length > 0
 					? host.session.scopedModels.map((s) => s.model)
-					: host.modelRegistry.getAvailable();
+					: host.modelRegistry.getAvailable({ includeHidden: true });
 
 			const filtered = searchModels(models, prefix);
 			if (filtered.length === 0) return null;
@@ -88,7 +88,7 @@ export function createBaseAutocompleteProvider(host: AutocompleteProviderHost): 
 			return filtered.map((item) => ({
 				value: formatModelRef(item),
 				label: item.id,
-				description: item.provider,
+				description: item.catalogHidden ? `${item.provider} · ${catalogVisibilityLabel(item)}` : item.provider,
 			}));
 		};
 	}

@@ -1,7 +1,7 @@
 {
 	"description": "Ratchet for TypeScript source over the line limit. Each value is the file line count when it was last checked; a listed file may only shrink. Lower a value when a split lands; never raise one. Enforced by scripts/check-file-size.mjs (in check:static). The agent-session.ts coordinator ceiling is enforced by scripts/check-coordinator-boundaries.mjs.",
 	"limit": 1200,
-	"totalLimit": 736349,
+	"totalLimit": 736321,
 	"files": {
 		"packages/coding-agent/src/core/delegation/worker-delegation-controller.ts": 5998,
 		"packages/coding-agent/src/kernel/session/session-manager.ts": 3254,
@@ -55,7 +55,6 @@
 		"packages/coding-agent/src/core/chat/mesh.ts": 1356,
 		"packages/coding-agent/src/core/foreground-recovery-controller.ts": 1291,
 		"packages/ai/src/providers/amazon-bedrock.ts": 1289,
-		"packages/coding-agent/src/core/models/model-registry.ts": 1284,
 		"packages/coding-agent/src/core/steering/system-one-steering-plane.ts": 1204,
 		"packages/coding-agent/src/core/improvement-loop.ts": 1288
 	}

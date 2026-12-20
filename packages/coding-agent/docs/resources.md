@@ -86,7 +86,7 @@ Besides inline settings, a profile can live as a standalone JSON file in `~/.pi/
   "modelRouter": {
     "enabled": true,
     "cheapModel": "anthropic/claude-haiku-4-5",
-    "expensiveModel": "anthropic/claude-sonnet-4-5",
+    "expensiveModel": "anthropic/claude-sonnet-4-6",
     "learningModel": "anthropic/claude-haiku-4-5"
   },
   "resources": {

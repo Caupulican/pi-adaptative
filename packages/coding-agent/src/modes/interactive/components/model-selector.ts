@@ -3,13 +3,14 @@ import type { Api } from "@caupulican/pi-ai/types";
 import { fuzzyFilter, getKeybindings, Spacer, Text, type TUI, visibleWidth } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { antigravityGeminiEffortFamily } from "../../../core/models/antigravity-effort.ts";
+import type { ModelCatalogOptions } from "../../../core/models/catalog-reference.ts";
 import { isLocalExecutionModel } from "../../../core/models/model-endpoint.ts";
 import { modelIdentityKey } from "../../../core/models/model-identity.ts";
 import type { ModelFavorite } from "../../../core/settings/settings-schema.ts";
 import type { AuthStatus } from "../../../core/storage/auth-storage.ts";
 import { harnessLog } from "../../../kernel/harness-log.ts";
 import { formatSelectorActionHints, keyHint, keyText } from "../../../presentation/keybinding-hints.ts";
-import { catalogSearchTerms, modelOrder } from "../../../presentation/model-catalog.ts";
+import { catalogSearchTerms, catalogVisibilityLabel, modelOrder } from "../../../presentation/model-catalog.ts";
 import { authStatusDetail } from "../../../presentation/oauth-status.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { isOfflineModeEnabled } from "../../../utils/managed-tool-policy.ts";
@@ -19,7 +20,8 @@ import { clampSelectorIndex, SearchableListSurface, SelectorListState } from "./
 /** The model registry members this module uses, declared by the module itself; the composition root passes the ModelRegistry. */
 export interface ModelSelectorModelSource {
 	find(provider: string, modelId: string): Model<Api> | undefined;
-	getAvailable(): Model<Api>[];
+	getAvailable(options?: ModelCatalogOptions): Model<Api>[] | Promise<Model<Api>[]>;
+	subscribeRefresh?(listener: () => void): () => void;
 	getError(): string | undefined;
 	refreshForDiscovery(): Promise<void>;
 	isUsingSubscription(model: Model<Api>): boolean;
@@ -186,6 +188,9 @@ export class ModelSelectorComponent extends SearchableListSurface {
 	private allGroupsExpanded = false;
 	private loading = true;
 	private lastQuery = "";
+	private loadRevision = 0;
+	private disposed = false;
+	private unsubscribeRefresh?: () => void;
 
 	constructor(
 		tui: TUI,
@@ -238,34 +243,45 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		// Add bottom border
 		this.addChild(new DynamicBorder());
 
-		// Load models and do initial render
-		this.loadModels(discovery).then(() => {
-			this.loading = false;
-			this.refreshScope(this.scope, true);
-			tui.requestRender();
+		const redraw = (initial = false, pending?: Promise<void>) => {
+			void this.loadModels(pending).then((revision) => {
+				if (revision !== this.loadRevision || this.disposed) return;
+				this.loading = false;
+				this.refreshScope(this.scope, initial);
+				tui.requestRender();
+			});
+		};
+		this.unsubscribeRefresh = modelRegistry.subscribeRefresh?.(() => {
+			if (!this.disposed) redraw(this.loading);
 		});
+		redraw(true, discovery ?? modelRegistry.refreshForDiscovery());
 	}
 
-	private async loadModels(discovery?: Promise<void>): Promise<void> {
-		let models: Model<Api>[];
+	dispose(): void {
+		if (this.disposed) return;
+		this.disposed = true;
+		this.unsubscribeRefresh?.();
+		this.unsubscribeRefresh = undefined;
+	}
 
+	private async loadModels(discovery?: Promise<void>): Promise<number | undefined> {
+		const revision = ++this.loadRevision;
+		const current = () => !this.disposed && revision === this.loadRevision;
+		let models: Model<Api>[];
 		try {
-			// A failed exact /model lookup and its fallback picker are one discovery attempt.
-			await (discovery ?? this.modelRegistry.refreshForDiscovery());
+			if (discovery) await discovery;
+			if (!current()) return undefined;
+			models = await this.modelRegistry.getAvailable({ includeHidden: true });
+			if (!current()) return undefined;
 			this.providerAuth.clear();
-			// Built-in models still work when models.json failed to load.
 			const loadError = this.modelRegistry.getError();
-			if (loadError) {
-				harnessLog.debug("ui", "models.json could not be loaded", () => ({ error: loadError }));
-				this.errorMessage = interfaceText().selectors.model.loadFailed;
-			}
-			models = await this.modelRegistry.getAvailable();
+			this.errorMessage = loadError ? interfaceText().selectors.model.loadFailed : undefined;
+			if (loadError) harnessLog.debug("ui", "models.json could not be loaded", () => ({ error: loadError }));
 		} catch (error) {
-			harnessLog.debug("ui", "the model list could not be loaded", () => ({
-				error: error instanceof Error ? error.message : String(error),
-			}));
+			if (!current()) return undefined;
+			harnessLog.debug("ui", "the model list could not be loaded", () => ({ error: String(error) }));
 			this.errorMessage = interfaceText().selectors.model.listFailed;
-			return;
+			return revision;
 		}
 
 		this.allModels = groupAntigravityModels(models, this.currentModel);
@@ -277,6 +293,7 @@ export class ModelSelectorComponent extends SearchableListSurface {
 			}),
 			this.currentModel,
 		);
+		return revision;
 	}
 
 	private refreshFavoriteKeys(): void {
@@ -319,7 +336,7 @@ export class ModelSelectorComponent extends SearchableListSurface {
 			info = { category: "local", badge: text.badgeLocal, label };
 		else info = { category: "api", badge: apiBadge(status), label };
 		const detail = authStatusDetail(status)?.text;
-		if (detail) info.badge += " · " + detail;
+		if (detail) info.badge += ` · ${detail}`;
 		this.providerAuth.set(cacheKey, info);
 		return info;
 	}
@@ -387,6 +404,7 @@ export class ModelSelectorComponent extends SearchableListSurface {
 			if (!this.searchInput.getValue()) preferred = items.find((item) => this.isCurrent(item));
 		}
 		this.filterModels(preferred && modelIdentityKey(preferred.provider, preferred.id), scopeChanged);
+		if (!initial && !scopeChanged && selected?.kind === "group") this.rebuildRows({ groupKey: selected.group.key });
 		if (scopeChanged) {
 			this.scopeText.setText(this.getScopeText());
 			this.scopeHintText.setText(this.getScopeHintText());
@@ -526,7 +544,8 @@ export class ModelSelectorComponent extends SearchableListSurface {
 				const checkmark = this.isCurrent(item) ? theme.fg("success", " ✓") : "";
 				const auth = this.authInfo(item);
 				const provider = this.allOpen() ? theme.fg("muted", ` [${auth.label} · ${auth.badge}]`) : "";
-				line = `${prefix}  ${favoriteMark}${modelText}${checkmark}${provider}`;
+				const visibility = catalogVisibilityLabel(item.model);
+				line = `${prefix}  ${favoriteMark}${modelText}${checkmark}${provider}${visibility ? theme.fg("muted", ` [${visibility}]`) : ""}`;
 			}
 			const rowText = isSelected && theme.hasBg("selectedBg") ? theme.bg("selectedBg", `${line} `) : line;
 

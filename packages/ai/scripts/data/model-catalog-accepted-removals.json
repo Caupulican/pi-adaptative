@@ -6,11 +6,16 @@
 		"o1": "No provider pi generates lists o1 any more (models.dev, OpenRouter and Vercel AI Gateway, checked 2026-11-27). The repo still names it only as the o-series family prefix in expert routing (custom deployments may still carry the id) and as a TypeScript variable in a tsc output fixture. Neither reads the catalog."
 	},
 	"cloudflare-ai-gateway": {
+		"claude-sonnet-4-5": "Anthropic retired the undated Sonnet 4.5 ID on 2026-11-30. Cloudflare uses Anthropic passthrough. The gateway and subagent examples were updated, and old route references must fail explicitly.",
 		"gpt-5": "Absent from the models.dev Cloudflare AI Gateway list on 2026-12-15. Remaining references are other providers, offline fixtures and a judge example.",
 		"gpt-5-mini": "Absent from the models.dev Cloudflare AI Gateway list on 2026-12-15. The README example explicitly selects OpenAI.",
-		"o3": "Absent from the models.dev Cloudflare AI Gateway list on 2026-12-15. Remaining references are family classification and TypeScript fixtures."
+		"o3": "Absent from the models.dev Cloudflare AI Gateway list on 2026-12-15. Remaining references are family classification and TypeScript fixtures.",
+		"o4-mini": "OpenAI shut down o4-mini on 2026-10-23. Cloudflare uses the OpenAI passthrough. The version parser comment does not require a live model, and old route references must fail explicitly."
 	},
 	"openai": {
 		"o1": "No provider pi generates lists o1 any more (models.dev, OpenRouter and Vercel AI Gateway, checked 2026-11-27). The repo still names it only as the o-series family prefix in expert routing (custom deployments may still carry the id) and as a TypeScript variable in a tsc output fixture. Neither reads the catalog."
+	},
+	"openrouter": {
+		"z-ai/glm-4.5v": "The OpenRouter model list omitted this ID and its endpoint list was empty on 2026-12-20. The SDK example was updated, and old route references must fail explicitly."
 	}
 }

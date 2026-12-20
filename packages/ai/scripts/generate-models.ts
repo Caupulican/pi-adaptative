@@ -1411,14 +1411,14 @@ async function generateModels() {
 		});
 	}
 
-	// Retain referenced public model ids when upstream catalogues delist them.
-	if (!hasIndexedModel("cloudflare-ai-gateway", "workers-ai/@cf/moonshotai/kimi-k2.6")) {
+	// Retain Kimi only for a populated gateway. A missing provider must fail the refresh guard.
+	if (Object.hasOwn(providers, "cloudflare-ai-gateway")) {
 		registerModel({
 			id: "workers-ai/@cf/moonshotai/kimi-k2.6",
 			name: "Kimi K2.6",
 			api: "openai-completions",
 			provider: "cloudflare-ai-gateway",
-			baseUrl: "https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}/compat",
+			baseUrl: CLOUDFLARE_AI_GATEWAY_COMPAT_BASE_URL,
 			compat: { sendSessionAffinityHeaders: true },
 			reasoning: true,
 			input: ["text", "image"],

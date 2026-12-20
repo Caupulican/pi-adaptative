@@ -31,6 +31,34 @@ This review covers public model data and local state handling only. The packaged
 identities remain at their separately reviewed versions. No live sign-in or account access
 is established by a catalog comparison.
 
+## Catalog refresh, December 20, 2026
+
+The [Command Code client catalog](https://api.commandcode.ai/provider/v1/models?view=client)
+listed 115 visible IDs matching the [provider list](https://api.commandcode.ai/provider/v1/models).
+It marked 24 additional entries hidden, six without prices. The public bundle includes the
+visible entries. A local opt-in exposes supported hidden entries for explicit selection.
+The list does not establish account access.
+
+The refresh adds 74 text catalog entries and one image model. It removes 32 text catalog entries.
+Command Code's anonymous catalog is revalidated by live OAuth sessions, with one shared
+request per registry and cross-process cache locking. Session and model selection checks use
+a five-minute age limit. Discovery and exact lookup use one minute. CLI listing forces a
+bounded refresh. ETag revalidation and the service's one-minute to 24-hour interval limit
+network work. Polling defaults to 15 minutes, adds jitter and backs off on failure, including
+HTTP 429 and 503 retry timing. Offline mode and the disable flag suppress requests.
+
+New catalogs update the registry and an open model picker while preserving the active
+model. Scope edits retain exact choices and validate them before use. Hidden models require
+the local opt-in documented in the [provider guide](../packages/coding-agent/docs/providers.md).
+They stay out of automatic defaults, wildcard scopes and bulk additions. Missing prices stay
+unknown. The public generated catalog continues to include visible supported priced rows.
+
+Cloudflare AI Gateway lost the passthrough routes for
+[Anthropic Sonnet 4.5](https://platform.claude.com/docs/en/about-claude/model-deprecations)
+and [OpenAI o4-mini](https://developers.openai.com/api/docs/deprecations) after their upstream
+retirements. OpenRouter listed [no GLM 4.5V endpoints](https://openrouter.ai/api/v1/models/z-ai/glm-4.5v/endpoints)
+at refresh time. Pi requires an explicit new choice for a missing route.
+
 ## Command Code 1.99.1 static client review, December 18, 2026
 
 In `dist/cli.mjs` 1.99.1, `createNodeHarnessSession` binds the owner to the transport.

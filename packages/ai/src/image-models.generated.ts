@@ -302,6 +302,17 @@ export const IMAGE_MODELS = {
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			costDefaulted: true,
 		} satisfies ImagesModel<"openrouter-images">,
+		"meta/muse-image-2": {
+			id: "meta/muse-image-2",
+			name: "Meta: Muse Image 2",
+			api: "openrouter-images",
+			provider: "openrouter",
+			baseUrl: "https://openrouter.ai/api/v1",
+			input: ["text", "image"],
+			output: ["image"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			costDefaulted: true,
+		} satisfies ImagesModel<"openrouter-images">,
 		"microsoft/mai-image-2.6": {
 			id: "microsoft/mai-image-2.6",
 			name: "Microsoft AI: MAI-Image-2.6",

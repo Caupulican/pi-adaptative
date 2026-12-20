@@ -236,6 +236,25 @@ describe("independent peer review", () => {
 		]);
 	});
 
+	it("admits only the selected hidden peer and keeps automatic pools public", () => {
+		const hidden = { ...peer, provider: "command-code", id: "example/a", catalogHidden: true as const };
+		const sibling = { ...hidden, id: "example/b" };
+		const registry = {
+			getAvailable: (options?: { includeHidden?: boolean }) =>
+				options?.includeHidden ? [lead, hidden, sibling] : [lead],
+		};
+		const opts = { favorites: [], includeAllAuthenticatedWhenNoFavorites: true };
+		const selected = { ...opts, selectedAdvisorRef: "command-code/example/a" };
+		expect(resolveRouterCandidatePool(undefined, registry, opts).models).toEqual([lead]);
+		expect(resolveRouterCandidatePool(undefined, registry, selected).models).toEqual([lead, hidden]);
+		const scope = { source: "cli_models" as const, models: [lead] };
+		expect(resolveRouterCandidatePool(scope, registry, selected).models).toEqual([lead]);
+		expect(
+			resolveRouterCandidatePool(scope, registry, { ...selected, bypassScopedModelsForSelectedAdvisor: true })
+				.models,
+		).toEqual([lead, hidden]);
+	});
+
 	it("keeps auth, quota and enablement gates while accepting the same model in a separate session", () => {
 		const { controller, deps, settings } = reviewHarness();
 		expect(controller.options().peers.map((p) => p.ref)).toEqual([peerRef]);

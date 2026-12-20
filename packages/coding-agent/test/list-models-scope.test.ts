@@ -104,6 +104,55 @@ it("does not rebuild a retired Daybreak ID as a custom model or silently restore
 	expect(resolveCliModel({ cliModel: "codex/custom-id", modelRegistry: registry }).model?.id).toBe("custom-id");
 });
 
+it.each([
+	["cloudflare-ai-gateway", "claude-sonnet-4-5"],
+	["cloudflare-ai-gateway", "o4-mini"],
+	["openrouter", "z-ai/glm-4.5v"],
+])("does not invent a route, resolve a sibling, or restore a default for withdrawn %s/%s", async (provider, id) => {
+	const other: Model<"openai-completions"> = {
+		provider: "other",
+		id,
+		name: id,
+		api: "openai-completions",
+		baseUrl: "https://other.invalid",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 8192,
+		maxTokens: 1024,
+	};
+	const sibling = { ...other, provider, id: `${id}-latest`, catalogAliases: [id] };
+	const models = [sibling, other, { ...other, id: `${provider}/${id}` }];
+	const registry = {
+		getAll: () => models,
+		getAvailable: () => models,
+		hasConfiguredAuth: () => true,
+		find: (p: string, name: string) => models.find((m) => m.provider === p && m.id === name),
+	};
+	const ref = `${provider}/${id}`;
+	for (const flags of [{ cliProvider: provider, cliModel: id }, { cliModel: ref }, { cliModel: `${ref}:high` }]) {
+		const result = resolveCliModel({ ...flags, modelRegistry: registry });
+		expect(result).toMatchObject({ model: undefined, retired: true, error: expect.stringContaining(ref) });
+	}
+	const settings = { getDefaultProvider: () => provider, getDefaultModel: () => id };
+	expect(findInitialModel(settings, registry, [{ model: sibling }]).error).toContain(ref);
+	const scope = await resolveModelScopeWithDiagnostics([`${ref}:high`], registry);
+	expect(scope.scopedModels).toEqual([]);
+	expect(scope.diagnostics).toMatchObject([{ type: "error", code: "retired" }]);
+	const previous = new Map([[ref, "high" as const]]);
+	const refreshed = await resolveModelScopeWithDiagnostics(previous, registry);
+	expect(refreshed.diagnostics).toEqual([
+		{ type: "error", code: "retired", message: expect.stringContaining(ref), pattern: ref },
+	]);
+	expect(refreshed.selection).toEqual(previous);
+	expect(refreshed.scopedModels).toEqual([]);
+	expect(resolveCliModel({ cliModel: `other/${id}`, modelRegistry: registry }).model).toBe(other);
+	const explicit = { ...other, provider, baseUrl: "https://local.invalid" };
+	models.push(explicit);
+	expect(resolveCliModel({ cliModel: ref, modelRegistry: registry }).model).toBe(explicit);
+	expect(findInitialModel(settings, registry).model).toBe(explicit);
+});
+
 it("shows published plan hints only when the filtered catalog supplies one", async () => {
 	const models = ["command-code", "fixture"].map(
 		(provider) =>
@@ -118,6 +167,7 @@ it("shows published plan hints only when the filtered catalog supplies one", asy
 	);
 	const registry = { getAvailable: () => models, getError: () => undefined };
 	const mixed = await captureListModelsOutput(registry);
+	expect(mixed).not.toContain("catalog-status");
 	expect(mixed).toContain("catalog-plan");
 	expect(mixed).toMatch(/command-code\s+sample.*GOAT/);
 	expect(mixed).toMatch(/fixture\s+sample.*-$/m);

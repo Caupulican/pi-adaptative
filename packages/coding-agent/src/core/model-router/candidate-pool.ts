@@ -2,7 +2,7 @@ import type { Api, Model } from "@caupulican/pi-ai";
 import { modelsAreEqual } from "@caupulican/pi-ai/models";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import { findProviderModelReplacement } from "../models/catalog-reference.ts";
+import { findProviderModelReplacement, type ModelCatalogOptions } from "../models/catalog-reference.ts";
 import { formatModelBinding, formatModelRef, modelIdentityKey } from "../models/model-identity.ts";
 import {
 	MAX_ORCHESTRATION_MODEL_ID_LENGTH,
@@ -114,7 +114,7 @@ export interface AdvisorPoolOptions {
 /** Pure projection of the session's pool provenance onto the live registry. */
 export function resolveRouterCandidatePool(
 	pool: RouterPoolState | undefined,
-	registry: { getAvailable(): Model<Api>[] },
+	registry: { getAvailable(options?: ModelCatalogOptions): Model<Api>[] },
 	options: {
 		favorites: readonly { provider: string; modelId: string }[];
 		/** Explicit advisor choice only; does not change favorites or the caller's hard model scope. */
@@ -137,7 +137,8 @@ export function resolveRouterCandidatePool(
 		});
 	};
 
-	const available = filterDisabled(registry.getAvailable());
+	const selectedAdvisorRef = options.selectedAdvisorRef?.trim();
+	const available = filterDisabled(registry.getAvailable({ includeHidden: !!selectedAdvisorRef }));
 	const availableKeys = new Set(available.map((model) => modelIdentityKey(model.provider, model.id)));
 	const resolvedFavoriteKeys = new Set<string>();
 	for (const favorite of options.favorites) {
@@ -152,12 +153,12 @@ export function resolveRouterCandidatePool(
 		}
 	}
 	const scopedKeys = pool && new Set(pool.models.map((model) => modelIdentityKey(model.provider, model.id)));
-	const selectedAdvisorRef = options.selectedAdvisorRef?.trim();
 	const includeAllAvailable =
 		options.favorites.length === 0 && options.includeAllAuthenticatedWhenNoFavorites === true;
 	const models = available.filter((model) => {
 		const key = modelIdentityKey(model.provider, model.id);
 		const isSelectedAdvisor = selectedAdvisorRef === formatModelRef(model);
+		if (model.catalogHidden && !isSelectedAdvisor) return false;
 		const inBasePool = includeAllAvailable || resolvedFavoriteKeys.has(key) || isSelectedAdvisor;
 		const inScope =
 			!scopedKeys ||

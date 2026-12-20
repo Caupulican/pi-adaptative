@@ -12,7 +12,12 @@ import { parseArgs } from "../src/cli/args.ts";
 import { listModels } from "../src/cli/list-models.ts";
 import { refreshCommandCodeCatalog } from "../src/core/models/command-code-catalog.ts";
 import { ModelRegistry } from "../src/core/models/model-registry.ts";
-import { resolveCliModel, resolveModelScopeWithDiagnostics } from "../src/core/models/model-resolver.ts";
+import {
+	findInitialModel,
+	resolveCliModel,
+	resolveDefaultModelForProvider,
+	resolveModelScopeWithDiagnostics,
+} from "../src/core/models/model-resolver.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SettingsManager } from "../src/core/settings/settings-manager.ts";
@@ -20,6 +25,7 @@ import { cacheFile, configFile } from "../src/core/storage/agent-paths.ts";
 import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import { withFileLock } from "../src/core/util/atomic-file.ts";
 import { KeybindingsManager } from "../src/core/util/keybindings.ts";
+import { SYSTEM_TIMER_PORT } from "../src/core/util/timer-port.ts";
 import { SessionManager } from "../src/kernel/node.ts";
 import {
 	bindCliRuntimeKey,
@@ -125,6 +131,316 @@ it("refreshes before listing and resolves a newly published alias to its actual 
 		resolveCliModel({ cliModel: "command-code/deepseek/deepseek-v4.1-flash-1214", modelRegistry: registry }).model,
 	).toBeUndefined();
 	expect(request).toHaveBeenCalledTimes(1);
+});
+
+it("forces list revalidation but preserves an unchanged version and its original metadata", async () => {
+	const { dir, storage, request, read } = setup();
+	request.mockResolvedValueOnce(Response.json(snapshot));
+	await refreshCliCommandCodeCatalog({ listModels: provider }, dir, storage);
+	await refreshCliCommandCodeCatalog({ provider }, dir, storage);
+	expect(request).toHaveBeenCalledTimes(1);
+	request.mockResolvedValueOnce(Response.json({ ...snapshot, data: [row] }));
+	await refreshCliCommandCodeCatalog({ listModels: provider }, dir, storage);
+	expect(request).toHaveBeenCalledTimes(2);
+	expect(new Headers(request.mock.calls[1][1]?.headers).get("if-none-match")).toBe('"v1"');
+	expect(read().body).toEqual(snapshot);
+});
+
+it("shares one live catalog and adopts price and identity changes without rolling them back on extension reload", async () => {
+	const { storage, modelsFile, request, read } = setup();
+	let now = Date.now();
+	vi.spyOn(Date, "now").mockImplementation(() => now);
+	const schedule = vi.spyOn(SYSTEM_TIMER_PORT, "setTimeout");
+	const clear = vi.spyOn(SYSTEM_TIMER_PORT, "clearTimeout");
+	const registry = ModelRegistry.create(storage, modelsFile);
+	const updated = vi.fn();
+	registry.subscribeRefresh(updated);
+	registry.registerProvider(provider, { modelOverrides: { [flash]: { name: "Local" } } });
+	request.mockResolvedValueOnce(Response.json(snapshot));
+	const first = registry.watchModelCatalog();
+	const last = registry.watchModelCatalog();
+	onTestFinished(last);
+	await registry.refreshModelCatalog("session");
+	expect(request).toHaveBeenCalledTimes(1);
+	expect(updated).toHaveBeenCalledTimes(1);
+	const previous = registry.find(provider, added)!;
+	expect(previous).toBeDefined();
+	const saved = registry.createReloadSnapshot();
+	await first();
+	await first();
+	now += 61_000;
+	await registry.refreshModelCatalog("session");
+	expect(request).toHaveBeenCalledTimes(1);
+	request.mockResolvedValueOnce(new Response(null, { status: 304 }));
+	await registry.refreshModelCatalog("lookup");
+	expect(request).toHaveBeenCalledTimes(2);
+	expect(read().checkedAt).toBe(now);
+	expect(updated).toHaveBeenCalledTimes(1);
+	const [poll, delay] = schedule.mock.calls.at(-1)!;
+	SYSTEM_TIMER_PORT.clearTimeout(schedule.mock.results.at(-1)!.value);
+	expect(delay).toBeGreaterThanOrEqual(900_000);
+	expect(delay).toBeLessThanOrEqual(1_080_000);
+	now += delay;
+	request.mockResolvedValueOnce(
+		Response.json({
+			...snapshot,
+			catalogVersion: "v2",
+			refreshAfterSeconds: 1,
+			data: [{ ...row, pricing: { ...row.pricing, inputCost: 7 } }],
+		}),
+	);
+	poll();
+	await registry.refreshModelCatalog("session");
+	expect(request).toHaveBeenCalledTimes(3);
+	expect(updated).toHaveBeenCalledTimes(2);
+	registry.restoreReloadSnapshot(saved);
+	expect(registry.resolveSelectionModel(previous)).toBeUndefined();
+	expect(registry.find(provider, flash)).toMatchObject({ name: "Local", cost: { input: 7 } });
+	const delayAfterUpdate = schedule.mock.calls.at(-1)![1];
+	expect(delayAfterUpdate).toBeGreaterThanOrEqual(60_000);
+	expect(delayAfterUpdate).toBeLessThanOrEqual(72_000);
+	const timer = schedule.mock.results.at(-1)!.value;
+	await last();
+	expect(clear).toHaveBeenCalledWith(timer);
+});
+
+it("retains backoff across picker requests and auth reloads, caps retries and resets after a 304", async () => {
+	const { dir, storage, modelsFile, request, read, expire } = setup();
+	let now = Date.now();
+	vi.spyOn(Date, "now").mockImplementation(() => now);
+	const schedule = vi.spyOn(SYSTEM_TIMER_PORT, "setTimeout");
+	request.mockResolvedValueOnce(Response.json({ ...snapshot, refreshAfterSeconds: 120 }));
+	await refreshCommandCodeCatalog(dir, storage);
+	expire();
+	const old = read();
+	const registry = ModelRegistry.create(storage, modelsFile);
+	request.mockResolvedValueOnce(new Response(null, { status: 429, headers: { "retry-after": "350" } }));
+	const close = registry.watchModelCatalog();
+	onTestFinished(close);
+	await registry.refreshModelCatalog("session");
+	const wait = schedule.mock.calls.at(-1)![1];
+	expect(wait).toBeGreaterThanOrEqual(350_000);
+	expect(wait).toBeLessThanOrEqual(420_000);
+	now += 310_000;
+	storage.reload();
+	await registry.refreshForDiscovery();
+	await registry.refreshModelCatalog("session");
+	expect(request).toHaveBeenCalledTimes(2);
+	expect(read()).toEqual(old);
+	expect(schedule.mock.calls.at(-1)![1]).toBe(wait - 310_000);
+	now += wait - 310_000;
+	request.mockResolvedValueOnce(new Response(null, { status: 503, headers: { "retry-after": "7200" } }));
+	await registry.refreshModelCatalog("lookup");
+	expect(request).toHaveBeenCalledTimes(3);
+	const [retry, delay] = schedule.mock.calls.at(-1)!;
+	SYSTEM_TIMER_PORT.clearTimeout(schedule.mock.results.at(-1)!.value);
+	expect(delay).toBe(480_000);
+	now += delay;
+	request.mockResolvedValueOnce(new Response(null, { status: 304 }));
+	retry();
+	await registry.refreshModelCatalog("session");
+	expect(read().checkedAt).toBe(now);
+	expect(request).toHaveBeenCalledTimes(4);
+	expect(schedule.mock.calls.at(-1)![1]).toBeLessThanOrEqual(144_000);
+});
+
+it.each(["shutdown", "logout", "runtime-key"])(
+	"drains a late response after %s without publishing it",
+	async (reason) => {
+		const { storage, modelsFile, request, cache } = setup();
+		const registry = ModelRegistry.create(storage, modelsFile);
+		const started = Promise.withResolvers<AbortSignal>();
+		const reply = Promise.withResolvers<Response>();
+		request.mockImplementationOnce((_input, init) => {
+			started.resolve(init!.signal!);
+			return reply.promise;
+		});
+		const close = registry.watchModelCatalog();
+		const signal = await started.promise;
+		storage.reload();
+		expect(signal.aborted).toBe(false);
+		if (reason === "logout") storage.logout(provider);
+		if (reason === "runtime-key") storage.setRuntimeApiKey(provider, "fixture");
+		expect(signal.aborted).toBe(reason !== "shutdown");
+		const closed = vi.fn();
+		const draining = close().then(closed);
+		expect(signal.aborted).toBe(true);
+		await Promise.resolve();
+		expect(closed).not.toHaveBeenCalled();
+		reply.resolve(Response.json(snapshot));
+		await draining;
+		expect(closed).toHaveBeenCalledTimes(1);
+		expect(request).toHaveBeenCalledTimes(1);
+		expect(() => readFileSync(cache)).toThrow(/ENOENT/);
+		expect(registry.find(provider, added)).toBeUndefined();
+	},
+);
+
+it("waits for an aborted refresh before publishing a replacement after immediate sign-in", async () => {
+	const { storage, modelsFile, request, read } = setup();
+	const schedule = vi.spyOn(SYSTEM_TIMER_PORT, "setTimeout");
+	const registry = ModelRegistry.create(storage, modelsFile);
+	const credential = storage.get(provider)!;
+	const updated = vi.fn();
+	registry.subscribeRefresh(updated);
+	const started = Promise.withResolvers<AbortSignal>();
+	const reply = Promise.withResolvers<Response>();
+	request
+		.mockImplementationOnce((_url, init) => {
+			started.resolve(init!.signal!);
+			return reply.promise;
+		})
+		.mockResolvedValueOnce(Response.json({ ...snapshot, catalogVersion: "replacement" }));
+	const close = registry.watchModelCatalog();
+	onTestFinished(close);
+	const signal = await started.promise;
+	storage.logout(provider);
+	storage.set(provider, credential);
+	expect(signal.aborted).toBe(true);
+	const ready = registry.refreshModelCatalog("session");
+	await Promise.resolve();
+	expect(request).toHaveBeenCalledTimes(1);
+	reply.resolve(Response.json({ ...snapshot, catalogVersion: "superseded", data: [row] }));
+	await ready;
+	expect(request).toHaveBeenCalledTimes(2);
+	expect(read().body.catalogVersion).toBe("replacement");
+	expect(registry.find(provider, added)).toBeDefined();
+	expect(updated).toHaveBeenCalledTimes(1);
+	expect(schedule.mock.calls.filter(([, delay]) => delay >= 900_000)).toHaveLength(1);
+});
+
+it("restores the disk request headers when a registration drops its model override", async () => {
+	const { storage, modelsFile, request } = setup();
+	const local = { headers: { "x-fixture": "disk-value" } };
+	writeFileSync(modelsFile, JSON.stringify({ providers: { [provider]: { modelOverrides: { [flash]: local } } } }));
+	request.mockResolvedValueOnce(Response.json(snapshot));
+	const registry = ModelRegistry.create(storage, modelsFile);
+	await registry.refreshForDiscovery();
+	const headers = { "x-fixture": "extension-value" };
+	registry.registerProvider(provider, { modelOverrides: { [flash]: { headers }, [added]: { headers } } });
+	headers["x-fixture"] = "late-mutation";
+	const auth = (id: string) => registry.getApiKeyAndHeaders(registry.find(provider, id)!);
+	const active = await auth(flash);
+	expect(active).toMatchObject({ ok: true, headers: { "x-fixture": "extension-value" } });
+	registry.registerProvider(provider, { modelOverrides: {} });
+	for (const reload of [false, true]) {
+		if (reload) registry.refresh();
+		expect(await auth(flash)).toMatchObject({ ok: true, ...local });
+		const restored = await auth(added);
+		expect(restored.ok).toBe(true);
+		expect(restored.ok && restored.headers?.["x-fixture"]).toBeUndefined();
+	}
+});
+
+it("projects local hidden choices from the same cache without changing automatic selection or access", async () => {
+	const { storage, modelsFile, request, read } = setup();
+	const id = "example/extra:free";
+	const alias = "example/earlier:free";
+	const data = [row, { ...row, id, hidden: true, aliases: [alias], pricing: null }];
+	request.mockResolvedValueOnce(Response.json({ ...snapshot, data }));
+	const registry = ModelRegistry.create(storage, modelsFile);
+	await registry.refreshForDiscovery();
+	const original = read();
+	const byId = () => registry.getAvailable({ includeHidden: true }).filter((m) => m.provider === provider);
+	expect(byId().map((m) => m.id)).toEqual([flash]);
+	expect(registry.find(provider, id)).toBeUndefined();
+
+	const configure = (includeHiddenModels: boolean) => {
+		writeFileSync(modelsFile, JSON.stringify({ providers: { [provider]: { includeHiddenModels } } }));
+		registry.refresh();
+		expect(registry.getError()).toBeUndefined();
+	};
+	configure(true);
+	const selected = registry.find(provider, alias)!;
+	const settings = { getDefaultProvider: () => provider, getDefaultModel: () => alias };
+	expect(findInitialModel(settings, registry).model).toEqual(selected);
+	expect(selected).toMatchObject({ id, catalogHidden: true, costDefaulted: true, contextWindow: row.context_length });
+	expect(byId().map((m) => m.id)).toEqual([flash, id]);
+	expect(registry.getAvailable()).not.toContainEqual(selected);
+	expect(registry.getAll()).not.toContainEqual(selected);
+	expect(resolveDefaultModelForProvider(provider, [selected])).toBeUndefined();
+	const resolve = (cliModel?: string, cliProvider?: string) =>
+		resolveCliModel({ cliProvider, cliModel, modelRegistry: registry });
+	expect(resolve(undefined, provider).model?.id).toBe(flash);
+	expect(resolve(id, provider).model).toEqual(selected);
+	expect(resolve(`${provider}/${alias}:high`)).toMatchObject({ model: selected, thinkingLevel: "high" });
+	expect(resolve("extra", provider).model).toBeUndefined();
+	expect(resolve(id).model).toBeUndefined();
+	const glob = await resolveModelScopeWithDiagnostics([`${provider}/**`], registry);
+	expect(glob.scopedModels.map(({ model }) => model.id)).toEqual([flash]);
+	const scope = await resolveModelScopeWithDiagnostics([`${provider}/${alias}:high`], registry);
+	expect(scope.scopedModels).toEqual([{ model: selected, thinkingLevel: "high" }]);
+	expect((await resolveModelScopeWithDiagnostics(scope.selection, registry)).scopedModels).toEqual(scope.scopedModels);
+	const output = vi.spyOn(console, "log").mockImplementation(() => {});
+	await listModels(registry, alias);
+	expect(output.mock.calls.flat().join("\n")).toContain("catalog-status");
+	expect(output.mock.calls.flat().join("\n")).toMatch(/example\/extra:free.*hidden.*unpriced/);
+
+	registry.setProviderModelScope(provider, [flash]);
+	expect(byId().map((m) => m.id)).toEqual([flash]);
+	expect(resolve(id, provider).model).toBeUndefined();
+	registry.setProviderModelScope(provider, undefined);
+	expect(registry.runtimeKeyModelSource(provider).find(provider, id)).toBeUndefined();
+	configure(false);
+	const restored = findInitialModel(settings, registry);
+	expect(restored.model).toBeUndefined();
+	expect(restored.error).toContain(`${provider}/${alias}`);
+	expect(registry.resolveSelectionModel(selected)).toBeUndefined();
+	expect(registry.find(provider, alias)).toBeUndefined();
+	configure(true);
+	expect(registry.find(provider, id)).toEqual(selected);
+	storage.logout(provider);
+	expect(registry.find(provider, id)).toBeUndefined();
+	expect(read()).toEqual(original);
+	expect(request).toHaveBeenCalledTimes(1);
+});
+
+it("limits the hidden flag to Command Code and marks incomplete price overrides as unknown", async () => {
+	const { storage, modelsFile, request } = setup();
+	writeFileSync(modelsFile, JSON.stringify({ providers: { openai: { includeHiddenModels: true } } }));
+	const registry = ModelRegistry.create(storage, modelsFile);
+	expect(registry.getError()).toContain("only supported by Command Code");
+	const id = "example/hidden";
+	const data = [row, { ...row, id, hidden: true, pricing: null }];
+	request.mockResolvedValueOnce(Response.json({ ...snapshot, data }));
+	await registry.refreshForDiscovery();
+	const configure = (cost: Record<string, number>) => {
+		const modelOverrides = { [id]: { cost } };
+		writeFileSync(
+			modelsFile,
+			JSON.stringify({ providers: { [provider]: { includeHiddenModels: true, modelOverrides } } }),
+		);
+		registry.refresh();
+		expect(registry.getError()).toBeUndefined();
+		return registry.find(provider, id)!;
+	};
+	expect(configure({ input: 1 })).toMatchObject({ catalogHidden: true, costDefaulted: true });
+	const cost = { input: 1, output: 2, cacheRead: 3, cacheWrite: 4 };
+	const priced = configure(cost);
+	expect(priced).toMatchObject({ catalogHidden: true, cost });
+	expect(priced.costDefaulted).toBeUndefined();
+});
+
+it("does not let an opted-in hidden choice survive a refresh that withdraws the row", async () => {
+	const { storage, modelsFile, request, expire } = setup();
+	writeFileSync(modelsFile, JSON.stringify({ providers: { [provider]: { includeHiddenModels: true } } }));
+	request.mockResolvedValueOnce(Response.json(snapshot));
+	const registry = ModelRegistry.create(storage, modelsFile);
+	await registry.refreshForDiscovery();
+	const selected = registry.find(provider, "hidden")!;
+	expect(selected.catalogHidden).toBe(true);
+	expire();
+	request.mockResolvedValueOnce(Response.json({ ...snapshot, catalogVersion: "v2", data: [row] }));
+	await registry.refreshForDiscovery();
+	expect(registry.resolveSelectionModel(selected)).toBeUndefined();
+	expect((await registry.getApiKeyAndHeaders(selected)).ok).toBe(false);
+	const restored = findInitialModel(
+		{ getDefaultProvider: () => provider, getDefaultModel: () => selected.id },
+		registry,
+	);
+	expect(restored.error).toContain(`${provider}/${selected.id}`);
+	expect(restored.model).toBeUndefined();
+	expect(registry.find(provider, flash)).toBeDefined();
 });
 
 it("checks only explicit subscription discovery before CLI selection", async () => {

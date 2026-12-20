@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+### Added
+
+- With a saved Command Code login, set `providers.command-code.includeHiddenModels` in `models.json` to list and select hidden models from the native client catalog. Pi labels missing prices and keeps hidden entries out of automatic selection.
+
+### Changed
+
+- Added 74 text catalog entries and one image model. Removed 32 text catalog entries.
+- Active Command Code OAuth sessions now revalidate the anonymous catalog automatically. Listing forces a bounded refresh, model discovery checks recent data, and polling shares requests with ETag validation and backoff. The picker updates when new data arrives while the active model stays selected.
+
+### Fixed
+
+- Explicit selections, saved defaults and session restores now ask for a new choice when a withdrawn Cloudflare Sonnet 4.5, Cloudflare o4-mini or OpenRouter GLM 4.5V route is missing.
+- A missing saved Command Code model now requires a new choice unless the service still lists the saved ID as an alias.
+- Replacing a registered model override now restores the underlying local request headers as soon as the override is removed.
+
 ## [0.105.44] - 2026-12-20
 
 ### Added

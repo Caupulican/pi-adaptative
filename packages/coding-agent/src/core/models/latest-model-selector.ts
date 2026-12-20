@@ -69,21 +69,12 @@ const DEFAULT_EFFORT_PREFERENCE: readonly string[] = ["high", "medium", "xhigh",
 
 /** Native provider catalogs may expose identity and presets without context or price metadata. */
 export type LatestModelCandidate = Pick<Model<Api>, "id" | "provider"> &
-	Partial<Pick<Model<Api>, "name" | "input" | "contextWindow" | "reasoning" | "defaultThinkingLevel" | "cost">>;
-
-interface ParsedModelFeatures<T extends LatestModelCandidate = LatestModelCandidate> {
-	readonly model: T;
-	readonly lineage: string;
-	readonly hasVersion: boolean;
-	readonly version: ModelVersion;
-	readonly isPreview: boolean;
-	readonly isAlias: boolean;
-	readonly isLatestAlias: boolean;
-	readonly workhorseAffinity: number;
-	readonly flagshipAffinity: number;
-	readonly effortRank: number;
-	readonly blendedCost: number;
-}
+	Partial<
+		Pick<
+			Model<Api>,
+			"name" | "input" | "contextWindow" | "reasoning" | "defaultThinkingLevel" | "cost" | "catalogHidden"
+		>
+	>;
 
 /** Whether a catalog model is eligible to run an agentic text/coding turn. Never softened as a fallback. */
 export function isEligibleAgentModel(
@@ -219,7 +210,7 @@ function workhorseAffinityOf(leaf: string, lineage: string): number {
 }
 
 /** How strongly a model belongs to the provider's flagship/default tier. */
-function flagshipAffinityOf(leaf: string, lineage: string): number {
+function flagshipAffinityOf(leaf: string, lineage: string, workhorseAffinity: number): number {
 	if (hasToken(leaf, /(?:^|[-_.])(opus|sol|neon|devstral|kimi-for-coding)(?:$|[-_.])/)) return 4;
 	if (lineage === "gpt" && hasToken(leaf, /(?:^|[-_.])pro(?:$|[-_.])/)) {
 		// Ultra-premium `gpt-*-pro` endpoints are specialized high-cost tiers; keep general/sol ahead when equal gen.
@@ -227,8 +218,8 @@ function flagshipAffinityOf(leaf: string, lineage: string): number {
 	}
 	if (hasToken(leaf, /(?:^|[-_.])(pro|max|sonnet|argon|carbon|terra|astra|ultra)(?:$|[-_.])/)) return 3;
 	if (hasToken(leaf, /(?:^|[-_.])fable(?:$|[-_.])/)) return 2;
-	if (workhorseAffinityOf(leaf, lineage) === 0) return 3;
-	if (workhorseAffinityOf(leaf, lineage) >= 2) return 1;
+	if (workhorseAffinity === 0) return 3;
+	if (workhorseAffinity >= 2) return 1;
 	return 0;
 }
 
@@ -256,9 +247,10 @@ function parseFeatures<T extends LatestModelCandidate>(
 	model: T,
 	tier: LatestModelTier,
 	preferredEffort?: OrchestrationThinkingLevel,
-): ParsedModelFeatures<T> {
+) {
 	const { withoutDate, snapshot, hasVersion, version } = parseModelVersionTuple(model.id);
 	const lineage = modelLineageOf(withoutDate);
+	const workhorseAffinity = workhorseAffinityOf(withoutDate, lineage);
 	const isLatestAlias = withoutDate === "latest" || withoutDate.endsWith("-latest");
 	const input = Number.isFinite(model.cost?.input) ? (model.cost?.input ?? 0) : 0;
 	const output = Number.isFinite(model.cost?.output) ? (model.cost?.output ?? 0) : 0;
@@ -271,12 +263,13 @@ function parseFeatures<T extends LatestModelCandidate>(
 		isPreview: PREVIEW_MODEL_PATTERN.test(withoutDate),
 		isAlias: isLatestAlias || !snapshot,
 		isLatestAlias,
-		workhorseAffinity: workhorseAffinityOf(withoutDate, lineage),
-		flagshipAffinity: flagshipAffinityOf(withoutDate, lineage),
+		affinity: tier === "workhorse" ? workhorseAffinity : flagshipAffinityOf(withoutDate, lineage, workhorseAffinity),
 		effortRank: effortPreferenceRank(model, tier, preferredEffort),
 		blendedCost,
 	};
 }
+
+type ParsedModelFeatures = Readonly<ReturnType<typeof parseFeatures>>;
 
 function compareStableId(a: ParsedModelFeatures, b: ParsedModelFeatures): number {
 	return a.model.id < b.model.id ? -1 : a.model.id > b.model.id ? 1 : 0;
@@ -286,9 +279,7 @@ function compareStableId(a: ParsedModelFeatures, b: ParsedModelFeatures): number
  * Narrow each lineage in `candidates` to its latest major generation so an older recognized workhorse (e.g. Gemini 4
  * Hydrogen) never shadows a newer generation whose codename is not yet in the keyword table (e.g. Gemini 5).
  */
-function keepLatestGenerationPerLineage<T extends LatestModelCandidate>(
-	candidates: readonly ParsedModelFeatures<T>[],
-): ParsedModelFeatures<T>[] {
+function keepLatestGenerationPerLineage<T extends ParsedModelFeatures>(candidates: readonly T[]): T[] {
 	const maxMajorByLineage = new Map<string, number>();
 	for (const candidate of candidates) {
 		if (!candidate.hasVersion) continue;
@@ -309,40 +300,28 @@ function compareTierCandidates(
 	b: ParsedModelFeatures,
 	tier: LatestModelTier,
 	singleLineage: boolean,
-	preferEffort = false,
+	preferEffort: boolean,
 ): number {
-	const aAffinity = tier === "workhorse" ? a.workhorseAffinity : a.flagshipAffinity;
-	const bAffinity = tier === "workhorse" ? b.workhorseAffinity : b.flagshipAffinity;
 	const threshold = tier === "workhorse" ? 3 : 2;
-	const aPrimary = aAffinity >= threshold ? 1 : 0;
-	const bPrimary = bAffinity >= threshold ? 1 : 0;
-	if (bPrimary !== aPrimary) return bPrimary - aPrimary;
-	if (singleLineage) {
-		const versionDelta = compareVersionsDesc(a.version, b.version);
-		if (versionDelta !== 0) return versionDelta;
-	}
-	if (bAffinity !== aAffinity) return bAffinity - aAffinity;
-	if (!singleLineage) {
-		const versionDelta = compareVersionsDesc(a.version, b.version);
-		if (versionDelta !== 0) return versionDelta;
-	}
+	const primary = Number(b.affinity >= threshold) - Number(a.affinity >= threshold);
+	if (primary) return primary;
+	const affinity = b.affinity - a.affinity;
+	const version = compareVersionsDesc(a.version, b.version);
+	// Versions take precedence over tier affinity only within one lineage.
+	const rank = singleLineage ? version || affinity : affinity || version;
+	if (rank) return rank;
 	if (!!a.model.reasoning !== !!b.model.reasoning) return a.model.reasoning ? -1 : 1;
 	if (a.isPreview !== b.isPreview) return a.isPreview ? 1 : -1;
 	if (a.isAlias !== b.isAlias) return a.isAlias ? -1 : 1;
 	if (tier === "workhorse") {
 		if (preferEffort && b.effortRank !== a.effortRank) return b.effortRank - a.effortRank;
 		if (a.blendedCost !== b.blendedCost) return a.blendedCost - b.blendedCost;
-		if (b.effortRank !== a.effortRank) return b.effortRank - a.effortRank;
-		if (b.model.contextWindow !== a.model.contextWindow)
-			return (b.model.contextWindow ?? 0) - (a.model.contextWindow ?? 0);
-	} else {
-		if (a.isLatestAlias !== b.isLatestAlias) return a.isLatestAlias ? -1 : 1;
-		if (b.effortRank !== a.effortRank) return b.effortRank - a.effortRank;
-		if (b.model.contextWindow !== a.model.contextWindow)
-			return (b.model.contextWindow ?? 0) - (a.model.contextWindow ?? 0);
-		// For the default/flagship tier, higher price breaks remaining ties toward the stronger model.
-		if (a.blendedCost !== b.blendedCost) return b.blendedCost - a.blendedCost;
-	}
+	} else if (a.isLatestAlias !== b.isLatestAlias) return a.isLatestAlias ? -1 : 1;
+	if (b.effortRank !== a.effortRank) return b.effortRank - a.effortRank;
+	if (b.model.contextWindow !== a.model.contextWindow)
+		return (b.model.contextWindow ?? 0) - (a.model.contextWindow ?? 0);
+	// For the default/flagship tier, higher price breaks remaining ties toward the stronger model.
+	if (tier !== "workhorse" && a.blendedCost !== b.blendedCost) return b.blendedCost - a.blendedCost;
 	return compareStableId(a, b);
 }
 
@@ -358,7 +337,9 @@ export function selectLatestProviderModel<T extends LatestModelCandidate>(
 	options: LatestModelSelectionOptions = {},
 ): T | undefined {
 	const tier = options.tier ?? "default";
-	const eligible = models.filter((model) => model.provider === provider && isEligibleAgentModel(model, options));
+	const eligible = models.filter(
+		(model) => model.provider === provider && !model.catalogHidden && isEligibleAgentModel(model, options),
+	);
 	if (eligible.length === 0) return undefined;
 
 	const parsed = eligible.map((model) => parseFeatures(model, tier, options.preferredEffort));
@@ -368,17 +349,10 @@ export function selectLatestProviderModel<T extends LatestModelCandidate>(
 	const latestGeneration = keepLatestGenerationPerLineage(scoped);
 	const singleLineage = new Set(latestGeneration.map((entry) => entry.lineage)).size === 1;
 
-	if (tier === "workhorse") {
-		const recognized = latestGeneration.filter((entry) => entry.workhorseAffinity > 0);
-		const pool = recognized.length > 0 ? recognized : latestGeneration;
-		pool.sort((a, b) =>
-			compareTierCandidates(a, b, "workhorse", singleLineage, options.preferredEffort !== undefined),
-		);
-		return pool[0]?.model;
-	}
-
-	const pool = [...latestGeneration];
-	pool.sort((a, b) => compareTierCandidates(a, b, "default", singleLineage));
+	const recognized = tier === "workhorse" ? latestGeneration.filter((entry) => entry.affinity > 0) : undefined;
+	const pool = recognized?.length ? recognized : latestGeneration;
+	const preferEffort = tier === "workhorse" && options.preferredEffort !== undefined;
+	pool.sort((a, b) => compareTierCandidates(a, b, tier, singleLineage, preferEffort));
 	return pool[0]?.model;
 }
 

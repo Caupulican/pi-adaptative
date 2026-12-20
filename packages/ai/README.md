@@ -501,13 +501,15 @@ Many models support thinking/reasoning capabilities where they can show their in
 import { getModel, streamSimple, completeSimple } from '@caupulican/pi-ai';
 
 // Many models across providers support thinking/reasoning
-const model = getModel('anthropic', 'claude-sonnet-4-20250514');
-// or getModel('openai', 'gpt-5-mini');
+const model = getModel('anthropic', 'claude-sonnet-4-6');
+// or getModel('openai', 'gpt-5.4-mini');
 // or getModel('google', 'gemini-2.5-flash');
 // or getModel('xai', 'grok-4.6');
 // or getModel('groq', 'openai/gpt-oss-20b');
 // or getModel('cerebras', 'gpt-oss-120b');
-// or getModel('openrouter', 'z-ai/glm-4.5v');
+// or getModel('openrouter', 'z-ai/glm-4.6v');
+
+if (!model) throw new Error('Anthropic Sonnet 4.6 is unavailable in this catalog');
 
 // Check if model supports reasoning
 if (model.reasoning) {
@@ -516,7 +518,7 @@ if (model.reasoning) {
 
 // Use the simplified reasoning option
 const response = await completeSimple(model, {
-  messages: [{ role: 'user', content: 'Solve: 2x + 5 = 13' }]
+  messages: [{ role: 'user', content: 'Solve: 2x + 5 = 13', timestamp: Date.now() }]
 }, {
   reasoning: 'medium'  // 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
 });
@@ -538,22 +540,25 @@ For fine-grained control, use the provider-specific options:
 ```typescript
 import { getModel, complete } from '@caupulican/pi-ai';
 
-// OpenAI Reasoning (o3, gpt-5)
-const openaiModel = getModel('openai', 'gpt-5-mini');
+// OpenAI Reasoning (GPT-5.4 Mini)
+const openaiModel = getModel('openai', 'gpt-5.4-mini');
+if (!openaiModel) throw new Error('OpenAI GPT-5.4 Mini is unavailable in this catalog');
 await complete(openaiModel, context, {
   reasoningEffort: 'medium',
   reasoningSummary: 'detailed'  // OpenAI Responses API only
 });
 
-// Anthropic Thinking (Claude Sonnet 4)
-const anthropicModel = getModel('anthropic', 'claude-sonnet-4-20250514');
+// Anthropic Thinking (Claude Sonnet 4.6)
+const anthropicModel = getModel('anthropic', 'claude-sonnet-4-6');
+if (!anthropicModel) throw new Error('Anthropic Sonnet 4.6 is unavailable in this catalog');
 await complete(anthropicModel, context, {
   thinkingEnabled: true,
-  thinkingBudgetTokens: 8192  // Optional token limit
+  effort: 'medium'  // Adaptive thinking effort
 });
 
 // Google Gemini Thinking
 const googleModel = getModel('google', 'gemini-2.5-flash');
+if (!googleModel) throw new Error('Google Gemini 2.5 Flash is unavailable in this catalog');
 await complete(googleModel, context, {
   thinking: {
     enabled: true,
@@ -961,31 +966,34 @@ If `compat` is not set, the library falls back to URL-based detection. If `compa
 Models are typed by their API, which keeps the model metadata accurate. Provider-specific option types are enforced when you call the provider functions directly. The generic `stream` and `complete` functions accept `StreamOptions` with additional provider fields.
 
 ```typescript
-import { streamAnthropic, type AnthropicOptions } from '@caupulican/pi-ai';
+import { getModel, streamAnthropic, type AnthropicOptions, type Model } from '@caupulican/pi-ai';
 
-// TypeScript knows this is an Anthropic model
-const claude = getModel('anthropic', 'claude-sonnet-4-20250514');
+// Narrow the catalog lookup to the API required by streamAnthropic
+const claude = getModel('anthropic', 'claude-sonnet-4-6');
+if (!claude || claude.api !== 'anthropic-messages') throw new Error('Anthropic Sonnet 4.6 is unavailable');
 
 const options: AnthropicOptions = {
   thinkingEnabled: true,
-  thinkingBudgetTokens: 2048
+  effort: 'medium'
 };
 
-await streamAnthropic(claude, context, options);
+// The API check above validates this provider-specific model type.
+const stream = streamAnthropic(claude as Model<'anthropic-messages'>, context, options);
+const response = await stream.result();
 ```
 
 ## Cross-Provider Handoffs
 
-The library supports seamless handoffs between different LLM providers within the same conversation. This allows you to switch models mid-conversation while preserving context, including thinking blocks, tool calls, and tool results.
+The library supports seamless handoffs between different LLM providers within the same conversation. This allows you to switch models mid-conversation while carrying conversation text, tool calls, and tool results through provider-specific transformations.
 
 ### How It Works
 
 When messages from one provider are sent to a different provider, the library automatically transforms them for compatibility:
 
 - **User and tool result messages** are passed through unchanged
-- **Assistant messages from the same provider/API** are preserved as-is
-- **Assistant messages from different providers** have their thinking blocks converted to text with `<thinking>` tags
-- **Tool calls and regular text** are preserved unchanged
+- **Thinking blocks for the same model** retain their signatures for replay
+- **Thinking text sent to another model** becomes plain text. Opaque redacted thinking is omitted
+- **Tool calls and regular text** are retained with provider-specific compatibility adjustments
 
 ### Example: Multi-Provider Conversation
 
@@ -993,26 +1001,29 @@ When messages from one provider are sent to a different provider, the library au
 import { getModel, complete, Context } from '@caupulican/pi-ai';
 
 // Start with Claude
-const claude = getModel('anthropic', 'claude-sonnet-4-20250514');
+const claude = getModel('anthropic', 'claude-sonnet-4-6');
+if (!claude) throw new Error('Anthropic Sonnet 4.6 is unavailable in this catalog');
 const context: Context = {
   messages: []
 };
 
-context.messages.push({ role: 'user', content: 'What is 25 * 18?' });
+context.messages.push({ role: 'user', content: 'What is 25 * 18?', timestamp: Date.now() });
 const claudeResponse = await complete(claude, context, {
   thinkingEnabled: true
 });
 context.messages.push(claudeResponse);
 
-// Switch to GPT-5 - it will see Claude's thinking as <thinking> tagged text
-const gpt5 = getModel('openai', 'gpt-5-mini');
-context.messages.push({ role: 'user', content: 'Is that calculation correct?' });
+// Switch to GPT-5.4 Mini, which receives Claude's readable thinking as plain text
+const gpt5 = getModel('openai', 'gpt-5.4-mini');
+if (!gpt5) throw new Error('OpenAI GPT-5.4 Mini is unavailable in this catalog');
+context.messages.push({ role: 'user', content: 'Is that calculation correct?', timestamp: Date.now() });
 const gptResponse = await complete(gpt5, context);
 context.messages.push(gptResponse);
 
 // Switch to Gemini
 const gemini = getModel('google', 'gemini-2.5-flash');
-context.messages.push({ role: 'user', content: 'What was the original question?' });
+if (!gemini) throw new Error('Google Gemini 2.5 Flash is unavailable in this catalog');
+context.messages.push({ role: 'user', content: 'What was the original question?', timestamp: Date.now() });
 const geminiResponse = await complete(gemini, context);
 ```
 
@@ -1041,11 +1052,12 @@ import { Context, getModel, complete } from '@caupulican/pi-ai';
 const context: Context = {
   systemPrompt: 'You are a helpful assistant.',
   messages: [
-    { role: 'user', content: 'What is TypeScript?' }
+    { role: 'user', content: 'What is TypeScript?', timestamp: Date.now() }
   ]
 };
 
 const model = getModel('openai', 'gpt-4o-mini');
+if (!model) throw new Error('OpenAI GPT-4o Mini is unavailable in this catalog');
 const response = await complete(model, context);
 context.messages.push(response);
 
@@ -1058,10 +1070,11 @@ localStorage.setItem('conversation', serialized);
 
 // Later: deserialize and continue the conversation
 const restored: Context = JSON.parse(localStorage.getItem('conversation')!);
-restored.messages.push({ role: 'user', content: 'Tell me more about its type system' });
+restored.messages.push({ role: 'user', content: 'Tell me more about its type system', timestamp: Date.now() });
 
 // Continue with any model
-const newModel = getModel('anthropic', 'claude-3-5-haiku-20241022');
+const newModel = getModel('anthropic', 'claude-haiku-4-5-20251001');
+if (!newModel) throw new Error('Anthropic Haiku 4.5 is unavailable in this catalog');
 const continuation = await complete(newModel, restored);
 ```
 
@@ -1075,10 +1088,11 @@ The library supports browser environments. You must pass the API key explicitly 
 import { getModel, complete } from '@caupulican/pi-ai';
 
 // API key must be passed explicitly in browser
-const model = getModel('anthropic', 'claude-3-5-haiku-20241022');
+const model = getModel('anthropic', 'claude-haiku-4-5-20251001');
+if (!model) throw new Error('Anthropic Haiku 4.5 is unavailable in this catalog');
 
 const response = await complete(model, {
-  messages: [{ role: 'user', content: 'Hello!' }]
+  messages: [{ role: 'user', content: 'Hello!', timestamp: Date.now() }]
 }, {
   apiKey: 'your-api-key'
 });

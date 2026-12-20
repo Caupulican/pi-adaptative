@@ -199,6 +199,7 @@ export abstract class SessionWiringCore {
 	protected readonly _modelScope: SessionModelScope;
 	protected _unsubscribeAgent?: () => void;
 	protected _unsubscribeSettingsChanges?: () => void;
+	protected _stopCatalogRefresh?: () => Promise<void>;
 	protected _eventListeners: readonly AgentSessionEventListener[] = [];
 	protected readonly _onClosingWarnings: (warnings: readonly string[]) => void;
 	protected _extensionsChangedListeners: Array<() => void> = [];

@@ -210,7 +210,7 @@ Fitness applicability is intentionally split by autonomy level:
     "enabled": true,
     "fitnessGate": true,
     "cheapModel": "openrouter/google/gemini-flash-latest",
-    "mediumModel": "anthropic/claude-sonnet-4-5",
+    "mediumModel": "anthropic/claude-sonnet-4-6",
     "expensiveModel": "openai-codex/gpt-5.5",
     "learningModel": "anthropic/claude-haiku-4-5"
   }
@@ -1037,7 +1037,7 @@ Zero-footprint repo/directory overlays live under `~/.pi/agent/profiles/director
 ```json
 {
   "defaultProvider": "anthropic",
-  "defaultModel": "claude-sonnet-4-20250514",
+  "defaultModel": "claude-sonnet-4-6",
   "defaultThinkingLevel": "medium",
   "theme": "dark",
   "compaction": {

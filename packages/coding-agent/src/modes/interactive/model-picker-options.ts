@@ -9,7 +9,7 @@ import { formatModelRef } from "../../core/models/model-identity.ts";
 import { findExactModelReferenceMatch } from "../../core/models/model-resolver.ts";
 import type { AdvisorSettings } from "../../core/settings/settings-schema.ts";
 import type { AuthStatus } from "../../core/storage/auth-storage.ts";
-import { modelsForDisplay } from "../../presentation/model-catalog.ts";
+import { catalogVisibilityLabel, modelsForDisplay } from "../../presentation/model-catalog.ts";
 import { authStatusDetail } from "../../presentation/oauth-status.ts";
 
 type Registry = AgentSession["modelRegistry"];
@@ -92,7 +92,7 @@ export function modelPickerOptions(
 	modelsByRef: Map<string, Model<Api>>;
 } {
 	registry.refresh();
-	const available = registry.getAvailable();
+	const available = registry.getAvailable({ includeHidden: true });
 	const modelsByRef = new Map<string, Model<Api>>();
 	if (advisor) {
 		for (const model of available) modelsByRef.set(formatModelRef(model), model);
@@ -132,6 +132,8 @@ export function modelPickerOptions(
 		}
 		parts.push(provider, label + (!advisor && current ? interfaceText().autoLearn.current : ""));
 		if (state.detail) parts.push(state.detail);
+		const visibility = catalogVisibilityLabel(model);
+		if (visibility) parts.push(visibility);
 		if (model.catalogMinimumPlan) parts.push(interfaceText().selectors.model.catalogPlan(model.catalogMinimumPlan));
 		if (model.name && model.name !== model.id) parts.push(model.name);
 		return {

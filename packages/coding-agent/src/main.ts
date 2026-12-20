@@ -309,7 +309,7 @@ export function bindCliRuntimeKey(
 	return resolved;
 }
 
-/** @internal Public discovery precedes both CLI registries, not ordinary session startup. */
+/** @internal Explicit CLI choices need their catalog before the session can start. */
 export async function refreshCliCommandCodeCatalog(
 	parsed: CliModelTarget,
 	agentDir: string,
@@ -319,7 +319,7 @@ export async function refreshCliCommandCodeCatalog(
 	if (parsed.listModels === undefined && !selectsCommandCode(parsed) && !parsed.models?.some(isCommandCodeReference))
 		return;
 	const { refreshCommandCodeCatalog } = await import("./core/models/command-code-catalog.ts");
-	await refreshCommandCodeCatalog(agentDir, authStorage);
+	await refreshCommandCodeCatalog(agentDir, authStorage, parsed.listModels !== undefined ? "list" : "lookup");
 }
 
 /** @internal Fast `--list-models` gate: only bypass extension loading when no explicit extensions or factories are requested. */
@@ -401,7 +401,10 @@ export function buildSessionOptions(
 	const profile = resolveProfileModelSettings(settingsManager, modelRegistry, cwd, options);
 	if (profile.warning) diagnostics.push({ type: "warning", message: profile.warning });
 	if (profile.error)
-		diagnostics.push({ type: "warning", message: `Active profile model resolution error: ${profile.error}` });
+		diagnostics.push({
+			type: profile.retired ? "error" : "warning",
+			message: `Active profile model resolution error: ${profile.error}`,
+		});
 	options.model = profile.model;
 	options.thinkingLevel = profile.thinkingLevel;
 
@@ -783,7 +786,7 @@ export async function main(args: string[], options?: MainOptions) {
 				modelPatterns !== undefined
 					? await resolveModelScopeWithDiagnostics(modelPatterns, modelSource)
 					: undefined;
-			for (const { message } of scope?.diagnostics ?? []) diagnostics.push({ type: "warning", message });
+			for (const { type, message } of scope?.diagnostics ?? []) diagnostics.push({ type, message });
 			return prepareAgentSessionRuntime({
 				activate: async (freshManager, activationSignal) => {
 					const { options: sessionOptions, diagnostics: sessionOptionDiagnostics } = buildSessionOptions(
