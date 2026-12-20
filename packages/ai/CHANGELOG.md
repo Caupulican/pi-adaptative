@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Updated xAI / Grok client identity to `1.0.116`, sent full session and request correlation headers with caller-override precedence (including `x-grok-user-id` and stripping stale user headers across account switches), enabled zstd request compression for large bodies on direct xAI endpoints with proxy/CA opt-out and plain-JSON fallback, recorded xAI response metadata headers as diagnostics, and parsed extended xAI billing metadata (`subscription_tier`, `isUnifiedBillingUser`, `billingPeriodStart`, `billingPeriodEnd`, and `history`).
+
 ## [0.105.41] - 2026-12-20
 
 ### Fixed

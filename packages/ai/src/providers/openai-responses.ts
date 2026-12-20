@@ -34,6 +34,7 @@ import {
 	terminateAssistantStreamWithError,
 	wrapProviderWireFetch,
 } from "./provider-runtime.ts";
+import { appendXaiResponseDiagnostics, wrapXaiRequestFetch } from "./xai-cli-identity.ts";
 import { resolveXaiBuildModelId } from "./xai-responses-policy.ts";
 
 const OPENAI_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode", "fugu"]);
@@ -128,15 +129,17 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses", OpenAIRes
 			const cacheRetention = resolveCacheRetention(options?.cacheRetention);
 			const promptCacheKey = resolvePromptCacheKey(cacheRetention, options);
 			const compat = getCompat(model);
+			const baseUrl = resolveOpenAIResponsesBaseUrl(model) ?? model.baseUrl;
+			const baseFetch = wrapProviderWireFetch(options);
 			const makeClient = (key: string) =>
 				createOpenAIClient(model, key, {
-					baseUrl: resolveOpenAIResponsesBaseUrl(model),
+					baseUrl,
 					context,
 					callerHeaders: options?.headers,
 					session: promptCacheKey
 						? { id: promptCacheKey, format: compat.sessionAffinityFormat, includeLegacyAffinity: false }
 						: undefined,
-					fetch: wrapProviderWireFetch(options),
+					fetch: model.provider === "xai" ? wrapXaiRequestFetch(baseFetch, baseUrl, options?.headers) : baseFetch,
 				});
 			const client = makeClient(apiKey);
 			const { params: payload, toolNameMap } = buildParams(model, context, options, compat, cacheRetention);
@@ -157,6 +160,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses", OpenAIRes
 				options,
 				(replacementKey) => send(replacementKey ? makeClient(replacementKey) : client),
 			);
+			if (model.provider === "xai") appendXaiResponseDiagnostics(output, response.headers);
 			await beginAssistantResponseStream(stream, output, response, model, options?.onResponse);
 
 			await processResponsesStream(openaiStream, output, stream, model, {

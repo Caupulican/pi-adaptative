@@ -526,8 +526,15 @@ function usd(value: number): string {
 }
 
 export function xaiUsageSnapshot(usage: XaiAccountUsage): Omit<AccountUsageSnapshot, "observedAt" | "source"> {
-	const label = usage.periodType === "WEEKLY" ? "weekly" : usage.periodType === "MONTHLY" ? "monthly" : "usage";
+	const label =
+		usage.periodType === "WEEKLY" || usage.periodType === "USAGE_PERIOD_TYPE_WEEKLY"
+			? "weekly"
+			: usage.periodType === "MONTHLY" || usage.periodType === "USAGE_PERIOD_TYPE_MONTHLY"
+				? "monthly"
+				: "usage";
+	const resetsAt = usage.resetsAt ?? usage.billingPeriodEnd;
 	const details: string[] = [];
+	if (usage.subscriptionTier) details.push(`tier ${usage.subscriptionTier}`);
 	if (usage.onDemandEnabled !== undefined) details.push(`on-demand ${usage.onDemandEnabled ? "enabled" : "disabled"}`);
 	if (usage.onDemandUsedCents !== undefined) details.push(`on-demand ${usd(usage.onDemandUsedCents / 100)} used`);
 	if (usage.onDemandCapCents !== undefined) details.push(`on-demand cap ${usd(usage.onDemandCapCents / 100)}`);
@@ -541,7 +548,7 @@ export function xaiUsageSnapshot(usage: XaiAccountUsage): Omit<AccountUsageSnaps
 						{
 							label,
 							usedPercent: usage.usedPercent,
-							...(usage.resetsAt !== undefined ? { resetsAt: usage.resetsAt } : {}),
+							...(resetsAt !== undefined ? { resetsAt } : {}),
 						},
 					],
 		...(usage.prepaidBalanceCents !== undefined

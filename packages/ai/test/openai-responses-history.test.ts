@@ -1,3 +1,4 @@
+import { zstdDecompressSync } from "node:zlib";
 import type { ResponseOutputMessage, ResponseStreamEvent } from "openai/resources/responses/responses.js";
 import { Type } from "typebox";
 import { expect, it, vi } from "vitest";
@@ -11,6 +12,11 @@ import {
 	processResponsesStream,
 } from "../src/providers/openai-responses-shared.ts";
 import { buildClampedSimpleOptions, createAssistantMessage } from "../src/providers/provider-runtime.ts";
+import {
+	isXaiRequestCompressionEnabled,
+	wrapXaiRequestFetch,
+	XAI_ZSTD_MIN_BYTES,
+} from "../src/providers/xai-cli-identity.ts";
 import type { Message, Model } from "../src/types.ts";
 import { createEmptyUsage } from "../src/usage.ts";
 import { AssistantMessageEventStream } from "../src/utils/event-stream.ts";
@@ -295,28 +301,56 @@ it("clamps xai/grok-4.7 reasoning 'off' to 'low' instead of falling back to 'hig
 	expect(clampedReasoning).toBe("low");
 });
 
-it("aligns xai x-grok-conv-id and prompt_cache_key to the clamped promptCacheKey and respects overrides", async () => {
+it("aligns xai sampler headers and prompt_cache_key, respects overrides, compresses large bodies with zstd, and records response metadata", async () => {
 	const xaiModel: Model<"openai-responses"> = {
 		...model,
 		provider: "xai",
 		id: "grok-4.7",
-		baseUrl: "https://api.x.ai/v1",
+		baseUrl: "https://cli-chat-proxy.grok.com/v1",
 	};
 	const overridden = buildOpenAIClientHeaders(xaiModel, "k", {
+		context: { messages: [user("hello"), createAssistantMessage(xaiModel), user("next")] },
 		session: { id: "derived-key", format: "openai", includeLegacyAffinity: false },
-		callerHeaders: { "x-grok-conv-id": "caller-override" },
+		callerHeaders: {
+			"x-grok-conv-id": "caller-override",
+			"x-grok-session-id": "session-override",
+			"x-grok-conv-group-id": "group-override",
+			"x-grok-agent-id": "agent-override",
+			"x-grok-turn-idx": "9",
+			"x-grok-deployment-id": "deploy-override",
+		},
 	});
 	expect(overridden["x-grok-conv-id"]).toBe("caller-override");
+	expect(overridden["x-grok-session-id"]).toBe("session-override");
+	expect(overridden["x-grok-conv-group-id"]).toBe("group-override");
+	expect(overridden["x-grok-agent-id"]).toBe("agent-override");
+	expect(overridden["x-grok-turn-idx"]).toBe("9");
+	expect(overridden["x-grok-deployment-id"]).toBe("deploy-override");
 
+	vi.stubEnv("GROK_DEPLOYMENT_ID", "deploy-42");
 	let capturedHeaders: Headers | undefined;
 	let capturedBody: Record<string, unknown> | undefined;
 	vi.stubGlobal(
 		"fetch",
 		vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
 			capturedHeaders = new Headers(init?.headers);
-			capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+			const rawBody =
+				init?.body instanceof Uint8Array
+					? capturedHeaders.get("content-encoding") === "zstd"
+						? zstdDecompressSync(init.body).toString("utf8")
+						: Buffer.from(init.body).toString("utf8")
+					: String(init?.body ?? "{}");
+			capturedBody = JSON.parse(rawBody) as Record<string, unknown>;
 			const sse = `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { status: "completed", output: [] } })}\n\n`;
-			return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+			return new Response(sse, {
+				status: 200,
+				headers: {
+					"content-type": "text/event-stream",
+					"x-grok-context-window": "500000",
+					"x-grok-max-completion-tokens": "65536",
+					"x-models-etag": '"etag-v1"',
+				},
+			});
 		}),
 	);
 	try {
@@ -329,7 +363,20 @@ it("aligns xai x-grok-conv-id and prompt_cache_key to the clamped promptCacheKey
 		expect(result.stopReason).toBe("stop");
 		expect(typeof capturedBody?.prompt_cache_key).toBe("string");
 		expect(capturedHeaders?.get("x-grok-conv-id")).toBe(capturedBody?.prompt_cache_key);
+		expect(capturedHeaders?.get("x-grok-session-id")).toBe(capturedBody?.prompt_cache_key);
+		expect(capturedHeaders?.get("x-grok-conv-group-id")).toBe(capturedBody?.prompt_cache_key);
+		expect(capturedHeaders?.get("x-grok-agent-id")).toBeTruthy();
+		expect(capturedHeaders?.get("x-grok-req-id")).toBeTruthy();
+		expect(capturedHeaders?.get("x-grok-turn-idx")).toBe("0");
+		expect(capturedHeaders?.get("x-grok-deployment-id")).toBe("deploy-42");
+		expect(capturedHeaders?.get("x-grok-transient-retry")).toBeNull();
+		expect(capturedHeaders?.get("content-encoding")).toBeNull();
 		expect(capturedHeaders?.get("session_id")).toBe(capturedBody?.prompt_cache_key);
+		expect(result.diagnostics?.find((d) => d.type === "xai_response_metadata")?.details).toEqual({
+			contextWindow: 500000,
+			maxCompletionTokens: 65536,
+			modelsEtag: '"etag-v1"',
+		});
 
 		await streamOpenAIResponses(
 			xaiModel,
@@ -338,7 +385,30 @@ it("aligns xai x-grok-conv-id and prompt_cache_key to the clamped promptCacheKey
 		).result();
 		expect(capturedBody?.prompt_cache_key).toBeUndefined();
 		expect(capturedHeaders?.get("x-grok-conv-id")).toBeNull();
+		expect(capturedHeaders?.get("x-grok-session-id")).toBeNull();
+		expect(capturedHeaders?.get("x-grok-conv-group-id")).toBeNull();
+
+		const largePayload = JSON.stringify({ text: "a".repeat(XAI_ZSTD_MIN_BYTES + 2048) });
+		const seen: Array<{ headers: Headers; body: unknown }> = [];
+		const wrapped = wrapXaiRequestFetch(async (_url, init) => {
+			seen.push({ headers: new Headers(init?.headers), body: init?.body });
+			return new Response("ok");
+		}, xaiModel.baseUrl);
+		await wrapped(xaiModel.baseUrl, { method: "POST", body: largePayload });
+		await wrapped(xaiModel.baseUrl, { method: "POST", body: '{"small":true}' });
+		expect(seen[0]?.headers.get("content-encoding")).toBe("zstd");
+		expect(seen[0]?.headers.get("x-grok-transient-retry")).toBeNull();
+		expect(zstdDecompressSync(seen[0]?.body as Uint8Array).toString("utf8")).toBe(largePayload);
+		expect(seen[1]?.headers.get("content-encoding")).toBeNull();
+		expect(seen[1]?.headers.get("x-grok-transient-retry")).toBe("1");
+
+		vi.stubEnv("GROK_REQUEST_COMPRESSION", "0");
+		expect(isXaiRequestCompressionEnabled(xaiModel.baseUrl)).toBe(false);
+		vi.unstubAllEnvs();
+		vi.stubEnv("HTTPS_PROXY", "http://127.0.0.1:8080");
+		expect(isXaiRequestCompressionEnabled(xaiModel.baseUrl)).toBe(false);
 	} finally {
 		vi.unstubAllGlobals();
+		vi.unstubAllEnvs();
 	}
 });

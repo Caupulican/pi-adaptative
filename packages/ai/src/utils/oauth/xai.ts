@@ -601,7 +601,12 @@ export const xaiOAuthProvider: OAuthProviderInterface = {
 		const email = trimmedString(credentials.email);
 		return models.map((model) => {
 			if (model.provider !== "xai" || model.api !== "openai-responses") return model;
-			const { "x-userid": _previousUserId, "x-email": _previousEmail, ...preservedHeaders } = model.headers ?? {};
+			const {
+				"x-userid": _previousUserId,
+				"x-grok-user-id": _previousGrokUserId,
+				"x-email": _previousEmail,
+				...preservedHeaders
+			} = model.headers ?? {};
 			return {
 				...model,
 				baseUrl: XAI_CLI_PROXY_BASE_URL,

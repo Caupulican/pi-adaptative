@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Surfaced xAI subscription tier and billing period end reset timestamps in usage snapshots.
+
 ## [0.105.41] - 2026-12-20
 
 ### Added

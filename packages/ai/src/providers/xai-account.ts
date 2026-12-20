@@ -7,6 +7,13 @@ export class XaiAccountError extends AccountRequestError {
 	override name = "XaiAccountError";
 }
 
+export interface XaiBillingPeriodUsage {
+	billingCycle?: { year?: number; month?: number };
+	includedUsedCents?: number;
+	onDemandUsedCents?: number;
+	totalUsedCents?: number;
+}
+
 export interface XaiAccountUsage {
 	usedPercent?: number;
 	periodType?: string;
@@ -16,6 +23,11 @@ export interface XaiAccountUsage {
 	onDemandUsedCents?: number;
 	prepaidBalanceCents?: number;
 	onDemandEnabled?: boolean;
+	isUnifiedBillingUser?: boolean;
+	billingPeriodStart?: number;
+	billingPeriodEnd?: number;
+	subscriptionTier?: string;
+	history?: XaiBillingPeriodUsage[];
 }
 
 export interface XaiAccountRequestOptions {
@@ -25,21 +37,65 @@ export interface XaiAccountRequestOptions {
 	fetch?: typeof fetch;
 }
 
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const MAX_BILLING_HISTORY_ENTRIES = 24;
+const invalidField = (field: string) => new XaiAccountError(`xAI billing response has an invalid ${field}`);
+
 function optionalString(value: unknown, field: string): string | undefined {
 	if (value === undefined || value === null) return undefined;
-	if (typeof value !== "string" || value.length > 256) {
-		throw new XaiAccountError(`xAI billing response has an invalid ${field}`);
-	}
+	if (typeof value !== "string" || value.length > 256) throw invalidField(field);
 	return value;
 }
 
 function optionalCents(value: unknown, field: string): number | undefined {
 	if (value === undefined || value === null) return undefined;
-	// Billing amounts contain signed integer cents in a val object.
-	if (!isRecord(value) || typeof value.val !== "number" || !Number.isSafeInteger(value.val)) {
-		throw new XaiAccountError(`xAI billing response has an invalid ${field}`);
-	}
+	if (!isRecord(value) || typeof value.val !== "number" || !Number.isSafeInteger(value.val)) throw invalidField(field);
 	return value.val;
+}
+
+function optionalIsoTimestamp(value: unknown, field: string): number | undefined {
+	const raw = optionalString(value, field);
+	if (raw === undefined) return undefined;
+	const parsed = ISO_TIMESTAMP_RE.test(raw) ? Date.parse(raw) : Number.NaN;
+	if (!Number.isFinite(parsed)) throw invalidField(field);
+	return parsed;
+}
+
+function optionalInt(value: unknown, field: string): number | undefined {
+	if (value === undefined || value === null) return undefined;
+	if (typeof value !== "number" || !Number.isSafeInteger(value)) throw invalidField(field);
+	return value;
+}
+
+function optionalBoolean(value: unknown, field: string): boolean | undefined {
+	if (value === undefined || value === null) return undefined;
+	if (typeof value !== "boolean") throw invalidField(field);
+	return value;
+}
+
+function parseBillingHistory(value: unknown): XaiBillingPeriodUsage[] | undefined {
+	if (value === undefined || value === null) return undefined;
+	if (!Array.isArray(value) || value.length > MAX_BILLING_HISTORY_ENTRIES) throw invalidField("history");
+	return value.map((entry, index) => {
+		const prefix = `history[${index}]`;
+		if (!isRecord(entry)) throw invalidField(prefix);
+		const item: XaiBillingPeriodUsage = {};
+		if (entry.billingCycle !== undefined && entry.billingCycle !== null) {
+			if (!isRecord(entry.billingCycle)) throw invalidField(`${prefix}.billingCycle`);
+			const year = optionalInt(entry.billingCycle.year, `${prefix}.billingCycle.year`);
+			const month = optionalInt(entry.billingCycle.month, `${prefix}.billingCycle.month`);
+			item.billingCycle = { ...(year !== undefined ? { year } : {}), ...(month !== undefined ? { month } : {}) };
+		}
+		for (const [field, target] of [
+			["includedUsed", "includedUsedCents"],
+			["onDemandUsed", "onDemandUsedCents"],
+			["totalUsed", "totalUsedCents"],
+		] as const) {
+			const cents = optionalCents(entry[field], `${prefix}.${field}`);
+			if (cents !== undefined) item[target] = cents;
+		}
+		return item;
+	});
 }
 
 export async function getXaiAccountUsage(options: XaiAccountRequestOptions): Promise<XaiAccountUsage> {
@@ -76,24 +132,16 @@ export async function getXaiAccountUsage(options: XaiAccountRequestOptions): Pro
 			!Number.isFinite(config.creditUsagePercent) ||
 			config.creditUsagePercent < 0
 		) {
-			throw new XaiAccountError("xAI billing response has an invalid creditUsagePercent");
+			throw invalidField("creditUsagePercent");
 		}
 		usage.usedPercent = config.creditUsagePercent;
 	}
 	if (config.currentPeriod !== undefined && config.currentPeriod !== null) {
-		if (!isRecord(config.currentPeriod))
-			throw new XaiAccountError("xAI billing response has an invalid currentPeriod");
+		if (!isRecord(config.currentPeriod)) throw invalidField("currentPeriod");
 		const type = optionalString(config.currentPeriod.type, "currentPeriod.type");
-		const end = optionalString(config.currentPeriod.end, "currentPeriod.end");
+		const end = optionalIsoTimestamp(config.currentPeriod.end, "currentPeriod.end");
 		if (type) usage.periodType = type;
-		if (end !== undefined) {
-			const resetsAt = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(end)
-				? Date.parse(end)
-				: Number.NaN;
-			if (!Number.isFinite(resetsAt))
-				throw new XaiAccountError("xAI billing response has an invalid currentPeriod.end");
-			usage.resetsAt = resetsAt;
-		}
+		if (end !== undefined) usage.resetsAt = end;
 	}
 	for (const [field, target] of [
 		["monthlyLimit", "monthlyLimitCents"],
@@ -104,11 +152,20 @@ export async function getXaiAccountUsage(options: XaiAccountRequestOptions): Pro
 		const cents = optionalCents(config[field], field);
 		if (cents !== undefined) usage[target] = cents;
 	}
-	if (json.on_demand_enabled !== undefined && json.on_demand_enabled !== null) {
-		if (typeof json.on_demand_enabled !== "boolean")
-			throw new XaiAccountError("xAI billing response has an invalid on_demand_enabled");
-		usage.onDemandEnabled = json.on_demand_enabled;
-	}
+	const isUnifiedBillingUser = optionalBoolean(config.isUnifiedBillingUser, "isUnifiedBillingUser");
+	const billingPeriodStart = optionalIsoTimestamp(config.billingPeriodStart, "billingPeriodStart");
+	const billingPeriodEnd = optionalIsoTimestamp(config.billingPeriodEnd, "billingPeriodEnd");
+	const history = parseBillingHistory(config.history);
+	const onDemandEnabled = optionalBoolean(json.on_demand_enabled, "on_demand_enabled");
+	const subscriptionTier = optionalString(json.subscription_tier, "subscription_tier");
+	Object.assign(usage, {
+		...(isUnifiedBillingUser !== undefined ? { isUnifiedBillingUser } : {}),
+		...(billingPeriodStart !== undefined ? { billingPeriodStart } : {}),
+		...(billingPeriodEnd !== undefined ? { billingPeriodEnd } : {}),
+		...(history !== undefined ? { history } : {}),
+		...(onDemandEnabled !== undefined ? { onDemandEnabled } : {}),
+		...(subscriptionTier !== undefined ? { subscriptionTier } : {}),
+	});
 	if (
 		usage.usedPercent === undefined &&
 		usage.monthlyLimitCents === undefined &&

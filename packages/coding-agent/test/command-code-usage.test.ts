@@ -6,7 +6,7 @@
 
 import { fetchCommandCodeAccountUsage } from "@caupulican/pi-ai";
 import { describe, expect, it, vi } from "vitest";
-import { commandCodeUsageSnapshot } from "../src/core/provider-admission/usage-overview.ts";
+import { commandCodeUsageSnapshot, xaiUsageSnapshot } from "../src/core/provider-admission/usage-overview.ts";
 
 describe("Command Code usage snapshot projection", () => {
 	it("projects 5h, weekly, monthly, and orgLimits windows while keeping purchased/free credits in balance", async () => {
@@ -121,6 +121,22 @@ describe("Command Code usage snapshot projection", () => {
 					detail: "$50.00 of $50.00/week",
 				},
 			],
+		});
+	});
+
+	it("surfaces xAI subscriptionTier, maps protobuf periodType enums, and falls back to billingPeriodEnd for resetsAt", () => {
+		const end = Date.parse("2027-01-01T00:00:00.000Z");
+		expect(
+			xaiUsageSnapshot({
+				usedPercent: 25,
+				periodType: "USAGE_PERIOD_TYPE_WEEKLY",
+				billingPeriodEnd: end,
+				subscriptionTier: "SuperGrok",
+				onDemandEnabled: false,
+			}),
+		).toEqual({
+			windows: [{ label: "weekly", usedPercent: 25, resetsAt: end }],
+			details: ["tier SuperGrok", "on-demand disabled"],
 		});
 	});
 });

@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getXaiAccountUsage } from "../src/providers/xai-account.ts";
 import { pollOAuthDeviceCodeFlow } from "../src/utils/oauth/device-code.ts";
 import type { OAuthLoginCallbacks } from "../src/utils/oauth/types.ts";
-import { loginXai, refreshXaiToken } from "../src/utils/oauth/xai.ts";
+import { loginXai, refreshXaiToken, xaiOAuthProvider } from "../src/utils/oauth/xai.ts";
 import { verifyXaiIdToken } from "../src/utils/oauth/xai-oidc.ts";
 
 const XAI_CLIENT_ID = "b1a00492-073a-47ea-816f-4c329264a828";
@@ -559,5 +560,125 @@ describe("Grok device login", () => {
 			},
 		});
 		await expect(login).rejects.toThrow("Login cancelled");
+	});
+});
+
+describe("xAI OAuth modifyModels identity headers", () => {
+	it("sets pinned 1.0.116 identity headers and strips stale user headers across account switches", () => {
+		const baseModel = {
+			id: "grok-4.7",
+			name: "Grok 4.7",
+			api: "openai-responses" as const,
+			provider: "xai" as const,
+			baseUrl: "https://api.x.ai/v1",
+			reasoning: true,
+			input: ["text"] as ("text" | "image")[],
+			cost: { input: 2, output: 6, cacheRead: 0.5, cacheWrite: 0 },
+			contextWindow: 500_000,
+			maxTokens: 500_000,
+			headers: {
+				"x-userid": "stale-user",
+				"x-grok-user-id": "stale-grok-user",
+				"x-email": "stale@example.test",
+				"x-custom": "keep",
+			},
+		};
+		const [withUser] = xaiOAuthProvider.modifyModels!([baseModel], {
+			access: "access",
+			refresh: "refresh",
+			expires: 1,
+			userId: "user-42",
+			email: "user@example.test",
+		});
+		expect(withUser?.headers).toMatchObject({
+			"x-custom": "keep",
+			"x-grok-client-version": "1.0.116",
+			"x-userid": "user-42",
+			"x-grok-user-id": "user-42",
+			"x-email": "user@example.test",
+		});
+		const [withoutUser] = xaiOAuthProvider.modifyModels!([baseModel], {
+			access: "access",
+			refresh: "refresh",
+			expires: 1,
+		});
+		expect(withoutUser?.headers?.["x-custom"]).toBe("keep");
+		expect(withoutUser?.headers?.["x-grok-client-version"]).toBe("1.0.116");
+		expect(withoutUser?.headers).not.toHaveProperty("x-userid");
+		expect(withoutUser?.headers).not.toHaveProperty("x-grok-user-id");
+		expect(withoutUser?.headers).not.toHaveProperty("x-email");
+	});
+
+	it("parses extended xAI billing metadata and rejects malformed fields", async () => {
+		const valid = await getXaiAccountUsage({
+			accessToken: "token",
+			userId: "user-42",
+			fetch: vi.fn<typeof fetch>().mockResolvedValue(
+				Response.json({
+					on_demand_enabled: true,
+					subscription_tier: "SuperGrok",
+					config: {
+						creditUsagePercent: 12.5,
+						isUnifiedBillingUser: true,
+						billingPeriodStart: "2026-12-01T00:00:00Z",
+						billingPeriodEnd: "2027-01-01T00:00:00Z",
+						prepaidBalance: { val: 1500 },
+						history: [
+							{
+								billingCycle: { year: 2026, month: 11 },
+								includedUsed: { val: 500 },
+								onDemandUsed: { val: 100 },
+								totalUsed: { val: 600 },
+							},
+						],
+					},
+				}),
+			),
+		});
+		expect(valid).toEqual({
+			usedPercent: 12.5,
+			prepaidBalanceCents: 1500,
+			onDemandEnabled: true,
+			isUnifiedBillingUser: true,
+			billingPeriodStart: Date.parse("2026-12-01T00:00:00Z"),
+			billingPeriodEnd: Date.parse("2027-01-01T00:00:00Z"),
+			subscriptionTier: "SuperGrok",
+			history: [
+				{
+					billingCycle: { year: 2026, month: 11 },
+					includedUsedCents: 500,
+					onDemandUsedCents: 100,
+					totalUsedCents: 600,
+				},
+			],
+		});
+
+		await expect(
+			getXaiAccountUsage({
+				accessToken: "token",
+				fetch: vi.fn<typeof fetch>().mockResolvedValue(
+					Response.json({
+						config: {
+							creditUsagePercent: 1,
+							billingPeriodEnd: "not-a-timestamp",
+						},
+					}),
+				),
+			}),
+		).rejects.toThrow("billingPeriodEnd");
+
+		await expect(
+			getXaiAccountUsage({
+				accessToken: "token",
+				fetch: vi.fn<typeof fetch>().mockResolvedValue(
+					Response.json({
+						config: {
+							creditUsagePercent: 1,
+							history: [{ billingCycle: { year: "2026" } }],
+						},
+					}),
+				),
+			}),
+		).rejects.toThrow("history[0].billingCycle.year");
 	});
 });
