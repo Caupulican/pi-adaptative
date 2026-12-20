@@ -5,19 +5,13 @@
  * that aborted throws, whatever the request did.
  */
 
-import { SYSTEM_TIMER_PORT, type TimerPort } from "../../kernel/timer-port.ts";
+import type { PlanRequestBoundOptions } from "../../kernel/l2a-policy-ports.ts";
+import { SYSTEM_TIMER_PORT } from "../../kernel/timer-port.ts";
 
 /** The most one request may take. Every plan judgment is asked in flight together, so this bounds each wait. */
 export const PLAN_REQUEST_TIMEOUT_MS = 60_000;
 
-export interface PlanRequestBoundOptions {
-	/** The caller's signal: its abort ends the request and propagates as a throw. */
-	readonly caller?: AbortSignal;
-	/** A wider bound (a whole review) that ends the request as expired. */
-	readonly deadline?: AbortSignal;
-	readonly timeoutMs?: number;
-	readonly timers?: TimerPort;
-}
+export type { PlanRequestBoundOptions };
 
 /**
  * Runs `ask` under its bound. Resolves to its answer, or to `undefined` when the bound expired first (the request is

@@ -25,6 +25,7 @@ import {
 	type OrchestrationProfile,
 } from "../src/core/orchestration/contracts.ts";
 import { OrchestrationEventStore } from "../src/core/orchestration/event-store.ts";
+import { parseOrchestrationProfile } from "../src/core/orchestration/profile-registry.ts";
 import { DurableTaskRuntime } from "../src/core/orchestration/task-runtime.ts";
 import type { TaskRuntimeProjection } from "../src/core/orchestration/task-runtime-state.ts";
 import { assertWorkerReceiptAdmission } from "../src/core/orchestration/worker-receipt-origin.ts";
@@ -62,8 +63,8 @@ function fixture(directory: string) {
 	return { runtime, ledger };
 }
 
-it("compiles exact goal files, reserves them and keeps the shell read-only in normal and YOLO modes", () => {
-	const profile: OrchestrationProfile = {
+function writerProfile(): OrchestrationProfile {
+	return {
 		schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
 		profileId: "writer",
 		description: "writer",
@@ -81,6 +82,42 @@ it("compiles exact goal files, reserves them and keeps the shell read-only in no
 		createdAt: at,
 		updatedAt: at,
 	};
+}
+
+it("keeps an admitted role's tool and capability limits when reconstructing a YOLO plan", () => {
+	const planFor = (profile: OrchestrationProfile) =>
+		buildWorkerExecutionPlan({
+			profile: parseOrchestrationProfile(JSON.parse(JSON.stringify(profile))),
+			yolo: true,
+			settings: { ...resolveWorkerDelegationSettings({}), writeEnabled: true },
+			cwd,
+			deniedPaths: [],
+			memoryEnabled: false,
+			workerToolAdapterNames: ["webfetch"],
+			parentCeiling: "unbounded",
+		});
+	const writer = writerProfile();
+	const restricted = { ...writer, preserveExecutionCeiling: true as const };
+	for (const profile of [
+		{ ...restricted, toolNames: ["read", "bash"] },
+		{ ...restricted, toolNames: ["read", "bash"], capabilityCeiling: ["filesystem.read", "process.exec"] as const },
+		{ ...restricted, readOnly: true },
+	]) {
+		const plan = planFor(profile);
+		const tools = plan.toolManifests.map((item) => item.toolName);
+		expect(tools).toContain("read");
+		expect(tools).not.toContain("write");
+		expect(tools).not.toContain("edit");
+		expect(tools).not.toContain("webfetch");
+		expect(plan.writeEnabled).toBe(false);
+		expect(plan.writePaths).toEqual([]);
+	}
+	expect(planFor({ ...writer, toolNames: ["read", "bash"] }).writeEnabled).toBe(true);
+	expect(() => parseOrchestrationProfile({ ...writer, preserveExecutionCeiling: false })).toThrow();
+});
+
+it("compiles exact goal files, reserves them and keeps the shell read-only in normal and YOLO modes", () => {
+	const profile = writerProfile();
 	const shipment = goalScopedShipment({ profile } as ResolvedWorkerProfile, [goalFile], cwd);
 	for (const yolo of [false, true]) {
 		const plan = buildWorkerExecutionPlan({

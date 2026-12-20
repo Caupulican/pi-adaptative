@@ -80,6 +80,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/decision/thresholds.ts` | Where every System One answer decides: the one table of cuts, and the readers that apply them. |
 | `kernel/degenerate-assistant-text.ts` | (no header comment) |
 | `kernel/delegation-contracts.ts` | Structural Layer 0 contracts replacing L2B -> L3 `core/delegation/*` and `core/bots/*` type/constant edges without pulling delegation runtime modules into L0 or L2B. |
+| `kernel/delivery-intent.ts` | Immutable delivery grants, checkout observations and exact delivery actions shared by admission and execution. |
 | `kernel/diagnostics.ts` | Resource loading diagnostics and first-wins name collisions. |
 | `kernel/event-bus.ts` | Shared event bus module relocated into its owning architectural layer. |
 | `kernel/execution-context.ts` | (no header comment) |
@@ -233,6 +234,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/tagged-view.ts` | Value primitives of the tagged model views the host renders from its records (the tool-failure ledger, the host injections in `core/comms/host-injection-records.ts`). |
 | `kernel/terminal-warnings.ts` | Where the warnings of a session that closes go when no live session can show them. |
 | `kernel/text-preview.ts` | Shared text preview module relocated into its owning architectural layer. |
+| `kernel/theme-schema.ts` | Defines the theme JSON schema and derives foreground and background tokens for all theme consumers. |
 | `kernel/thinking-level.ts` | Shared thinking level module relocated into its owning architectural layer. |
 | `kernel/timer-port.ts` | Session alarms and bounded waits run on the same timer port as provider requests. |
 | `kernel/tool-call-arguments.ts` | The arguments a tool call runs with. |
@@ -306,7 +308,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/worker-control-stamp.ts` | The typed identity of a message the host wrote into a worker's transcript: a mailbox control message (`steer`, `follow_up`) or the attempt's task prompt (`task`). |
 | `kernel/worker-outcome-contract.ts` | The Outcome contract: one bounded, versioned record of how a unit of delegated work ended, computed by host code from durable facts and never from model prose. |
 
-269 kernel modules, 208 with a header comment.
+271 kernel modules, 210 with a header comment.
 
 ## Controller and session modules (packages/coding-agent/src/core)
 

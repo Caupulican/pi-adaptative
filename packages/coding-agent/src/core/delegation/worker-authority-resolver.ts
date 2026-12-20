@@ -19,6 +19,7 @@ import {
 	mapToolNamesForPlatform,
 	STABLE_SHELL_TOOL_NAME,
 } from "../execution/default-tool-surface.ts";
+import { areProvidersIndependent } from "../execution/swarm/orchestrator-profile-compiler.ts";
 import {
 	lendsMemoryReadTool,
 	WORKER_CHAT_NAVIGATION_TOOL_NAME_SET,
@@ -50,6 +51,7 @@ import {
 	type OrchestrationModelUnusableCause,
 	resolvePinnedOrchestrationModelResolution,
 } from "../orchestration/model-binding.ts";
+import { intersectRiskBudgets } from "../orchestration/risk-budget.ts";
 import { workerPromptSoul } from "../orchestration/worker-execution-contract.ts";
 import { LEAF_WORKER_DELEGATION_LIMITS } from "../orchestration/worker-fleet-limits.ts";
 import { DEFAULT_WORKER_DELEGATION_ACCOUNT, DEFAULT_WORKER_DELEGATION_THINKING } from "../settings/settings-rules.ts";
@@ -107,11 +109,13 @@ const DEFAULT_CAPABILITIES: readonly HarnessCapability[] = [
 	"semantic.judge",
 ];
 export interface WorkerAuthorityResolutionInput {
-	/** Bypass the parent/profile execution surface while retaining model and lifecycle identity. */
+	/** Bypass the parent execution surface while retaining selected role ceilings and lifecycle identity. */
 	yolo?: boolean;
 	authority?: WorkerDelegationAuthorityRequest;
 	planStep?: WorkerDelegationRequest["planStep"];
 	base?: ResolvedWorkerProfile;
+	/** A selected orchestrator role controls model order and review and narrows the caller's execution authority. */
+	orchestratorRole?: ResolvedWorkerProfile;
 	modelPin?: OrchestrationModelBinding;
 	/** A model the harness itself chose for this worker (a route judgment, a lane re-admission, a reused worker's last binding). It leads the routed order and the rest of that order stays as fallbacks: it is never an owner pin. Ignored when routing no longer offers it; where nothing is routed it binds as given. */
 	routeChoice?: OrchestrationModelBinding;
@@ -160,6 +164,7 @@ export type WorkerAuthorityRequest = Pick<
 	| "planStep"
 	| "foregroundModel"
 	| "base"
+	| "orchestratorRole"
 	| "modelPin"
 	| "routeChoice"
 	| "excludeLeadModels"
@@ -265,6 +270,11 @@ export function bindCompiledWorker(
 	botSoul: string | undefined,
 	systemPromptMaxChars: number | undefined,
 ): { ok: true; shipment: ResolvedWorkerProfile } | { ok: false; skipReason: string } {
+	if (
+		verifier?.verifierProviderPolicy?.requireIndependentProvider &&
+		!areProvidersIndependent(worker.model.provider, verifier.model.provider)
+	)
+		return { ok: false, skipReason: "independent_verifier_unavailable:provider_collision" };
 	const shipment = verifier ? bindCompiledVerifierIdentity(worker, verifier.profile.profileId) : worker;
 	if (botSoul === undefined) return { ok: true, shipment };
 	const checked = checkSoulText(botSoul);
@@ -731,6 +741,7 @@ function planBinding(
 	if (
 		input.planStep?.deep !== true ||
 		input.modelPin ||
+		input.orchestratorRole ||
 		input.base ||
 		input.authority?.thinkingLevel !== undefined ||
 		isDeepStrictEqual(input.routeChoice, binding)
@@ -745,10 +756,15 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 	const isModelExhausted = (model: Model<Api>) => input.modelUnusableCause(model) !== undefined;
 	const meteredRefusal = explicitMeteredModelRefusal(input);
 	if (meteredRefusal) return { ok: false, reason: meteredRefusal };
+	const roleProfile = input.orchestratorRole;
+	const executionCeilings = [
+		roleProfile?.profile,
+		input.base?.profile.preserveExecutionCeiling ? input.base.profile : undefined,
+	].filter((profile): profile is OrchestrationProfile => profile !== undefined);
 	const selected = selectModelBinding(
 		input.modelPin,
 		input.authority,
-		input.base,
+		roleProfile ?? input.base,
 		input.foregroundModel,
 		input.foregroundThinkingLevel,
 		input.foregroundThinkingPolicy ?? DEFAULT_WORKER_DELEGATION_THINKING,
@@ -757,7 +773,7 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 		isModelExhausted,
 		input.isModelLimited,
 		input.isModelAllowed,
-		input.routeChoice,
+		roleProfile ? undefined : input.routeChoice,
 		input.rankRoutedModels,
 	);
 	if (!selected) {
@@ -836,13 +852,14 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 		}
 	}
 	const modelBinding = planBinding(input, resolvedModel.model, resolvedModel.binding);
+	const requiredBinding = input.modelPin ?? roleProfile?.modelBinding;
 	if (
-		input.modelPin &&
+		requiredBinding &&
 		((input.authority?.model !== undefined &&
-			(input.authority.model.provider !== input.modelPin.provider ||
-				input.authority.model.modelId !== input.modelPin.modelId)) ||
+			(input.authority.model.provider !== requiredBinding.provider ||
+				input.authority.model.modelId !== requiredBinding.modelId)) ||
 			(input.authority?.thinkingLevel !== undefined &&
-				input.authority.thinkingLevel !== input.modelPin.thinkingLevel))
+				input.authority.thinkingLevel !== requiredBinding.thinkingLevel))
 	) {
 		return {
 			ok: false,
@@ -913,6 +930,12 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 		deriveModelCapabilityProfile({ contextWindow: resolvedModel.model.contextWindow }),
 		resolvedModel.model,
 	);
+	for (const ceiling of executionCeilings) {
+		const roleTools = new Set(mapToolNamesForPlatform(ceiling.toolNames));
+		for (let i = uniqueToolNames.length - 1; i >= 0; i--) {
+			if (!roleTools.has(uniqueToolNames[i]!)) uniqueToolNames.splice(i, 1);
+		}
+	}
 	// Worker shell is a host guarantee, independent of the parent's surface and task-level narrowing.
 	if (!uniqueToolNames.includes(STABLE_SHELL_TOOL_NAME)) uniqueToolNames.push(STABLE_SHELL_TOOL_NAME);
 	if (input.authority?.toolNames?.includes("delegate")) {
@@ -979,9 +1002,16 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 	) {
 		capabilities.add("repo.read");
 	}
+	for (const profile of executionCeilings) {
+		const ceiling = new Set(profile.capabilityCeiling);
+		for (const capability of capabilities) if (!ceiling.has(capability)) capabilities.delete(capability);
+	}
 	// readOnly is the caller's promise that this worker edits nothing. It is not a permission check,
 	// so YOLO keeps it: the parent may be relying on it to run workers side by side.
-	const readOnly = input.authority?.readOnly === true || input.base?.profile.readOnly === true;
+	const readOnly =
+		input.authority?.readOnly === true ||
+		input.base?.profile.readOnly === true ||
+		roleProfile?.profile.readOnly === true;
 	const authorityPathBase = workerAuthorityPathBase(
 		input.cwd ?? process.cwd(),
 		input.authority?.path,
@@ -997,6 +1027,7 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 	const shellReadOnly =
 		!readOnly &&
 		(input.authority?.shellReadOnly === true ||
+			roleProfile?.profile.shellReadOnly === true ||
 			input.base?.profile.shellReadOnly === true ||
 			readPaths !== undefined);
 	if (readOnly) {
@@ -1030,7 +1061,11 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 	) {
 		toolNames.push("artifact_retrieve");
 	}
-	const budget = structuredClone(input.authority?.budget ?? input.base?.profile.budget ?? {});
+	const budget = intersectRiskBudgets(
+		input.authority?.budget ?? {},
+		input.base?.profile.budget ?? {},
+		roleProfile?.profile.budget ?? {},
+	);
 	const floorFailure = tokenBudgetFloorFailure(budget.maxTokens);
 	if (floorFailure) return { ok: false, reason: floorFailure };
 	const role = defaultWorkerRole(input.authority, input.base);
@@ -1054,7 +1089,22 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 		]),
 	];
 	const now = new Date().toISOString();
+	const review = input.base?.profile.requireIndependentVerification ? input.base.profile : roleProfile?.profile;
+	const verifierProviderPolicy =
+		role === "verifier"
+			? input.base?.verifierProviderPolicy?.requireIndependentProvider
+				? input.base.verifierProviderPolicy
+				: (roleProfile?.verifierProviderPolicy ?? input.base?.verifierProviderPolicy)
+			: undefined;
+	const maxConcurrent = Math.min(
+		input.base?.profile.maxConcurrent ?? Number.MAX_SAFE_INTEGER,
+		roleProfile?.profile.maxConcurrent ?? Number.MAX_SAFE_INTEGER,
+	);
+	const preserveExecutionCeiling = executionCeilings.length > 0;
 	const descriptor = {
+		...(preserveExecutionCeiling ? { preserveExecutionCeiling: true } : {}),
+		...(verifierProviderPolicy ? { verifierProviderPolicy } : {}),
+		...(roleProfile ? { maxConcurrent, roleLeaseTtlMs: roleProfile.profile.leaseTtlMs } : {}),
 		baseProfileId: input.base?.profile.profileId ?? null,
 		role,
 		readOnly,
@@ -1073,14 +1123,15 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 		resourceProfileNames: input.base?.profile.resourceProfileNames ?? [],
 		dispatchProfileIds: input.base?.profile.dispatchProfileIds ?? [],
 		executionPolicy: input.base?.profile.executionPolicy ?? null,
-		requireIndependentVerification: input.base?.profile.requireIndependentVerification ?? false,
-		verificationProfileId: input.base?.profile.verificationProfileId ?? null,
+		requireIndependentVerification: review?.requireIndependentVerification ?? false,
+		verificationProfileId: review?.verificationProfileId ?? null,
 	};
 	const maxWallClockMs = budget.maxWallClockMs ?? 0;
 	const wallClockLeaseTtlMs =
 		maxWallClockMs > Number.MAX_SAFE_INTEGER - 30_000 ? Number.MAX_SAFE_INTEGER : maxWallClockMs + 30_000;
 	const profile: OrchestrationProfile = {
 		schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+		...(preserveExecutionCeiling ? { preserveExecutionCeiling: true } : {}),
 		profileId: input.base?.profile.profileId ?? "",
 		description: input.base?.profile.description ?? "Admission-time adaptive agent authority",
 		role,
@@ -1102,12 +1153,13 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 		...(reportsProgress ? { reportsProgress } : {}),
 		...(reportsLeaderActions ? { reportsLeaderActions: true as const } : {}),
 		budget,
-		maxConcurrent: input.base?.profile.maxConcurrent ?? Number.MAX_SAFE_INTEGER,
-		leaseTtlMs: Math.max(input.base?.profile.leaseTtlMs ?? 0, wallClockLeaseTtlMs, 90_000),
-		requireIndependentVerification: input.base?.profile.requireIndependentVerification ?? false,
-		...(input.base?.profile.verificationProfileId
-			? { verificationProfileId: input.base.profile.verificationProfileId }
-			: {}),
+		maxConcurrent,
+		leaseTtlMs: Math.min(
+			Math.max(input.base?.profile.leaseTtlMs ?? 0, wallClockLeaseTtlMs, 90_000),
+			...executionCeilings.map((profile) => profile.leaseTtlMs),
+		),
+		requireIndependentVerification: descriptor.requireIndependentVerification,
+		...(review?.verificationProfileId ? { verificationProfileId: review.verificationProfileId } : {}),
 		createdAt: input.base?.profile.createdAt ?? now,
 		updatedAt: input.base?.profile.updatedAt ?? now,
 	};
@@ -1116,6 +1168,7 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 	return {
 		ok: true,
 		shipment: {
+			...(verifierProviderPolicy ? { verifierProviderPolicy } : {}),
 			model: resolvedModel.model,
 			modelBinding,
 			profile,

@@ -1,6 +1,8 @@
 /** Settles a live stop or recovered ordinary request against its canonical receipts while the foreground owns dispatch. */
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { assistantAnswerTextParts } from "../kernel/assistant-answer.ts";
+import { HARNESS_NOTICE_CUSTOM_TYPE } from "../kernel/harness-notice-contracts.ts";
+import { messageSourceOf } from "../kernel/message-revision.ts";
 import { isGreetingText } from "../kernel/turn-origin.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import { isPlainRecord } from "../kernel/utils/value-guards.ts";
@@ -17,9 +19,11 @@ import {
 	ORDINARY_WORK_EVIDENCE_CHARS,
 	ORDINARY_WORK_MAX_CONTINUATIONS,
 	type OrdinaryWorkStopEvidence,
+	ordinaryWorkContinuationRef,
 } from "./orchestration/ordinary-work-policy.ts";
 import { ordinaryCompletionReports } from "./ordinary-work-completions.ts";
 import type { OrdinaryWorkController, OrdinaryWorkRecord } from "./ordinary-work-controller.ts";
+import type { CompletionHold } from "./policy-engine/deterministic-gate.ts";
 
 export { findUnansweredOrdinaryContinuation };
 
@@ -427,6 +431,44 @@ export function ordinaryOpening(message: AgentMessage | undefined): boolean {
 	if (message.role === "custom") return message.customType === ORDINARY_WORK_CONTINUATION_TYPE;
 	const kind = turnOriginOf(message)?.k;
 	return kind === "owner-typed" || kind === "owner-channel";
+}
+
+/** A blocked owner turn is waiting for review, not an interrupted turn to restart automatically. */
+export function settleCompletionHold(
+	work: OrdinaryWorkController | undefined,
+	origin: RunTurnOrigin,
+	opening: AgentMessage | undefined,
+	hold: CompletionHold,
+): AgentMessage | undefined {
+	if (hold.notice)
+		return {
+			role: "custom",
+			customType: HARNESS_NOTICE_CUSTOM_TYPE,
+			display: false,
+			content: hold.notice,
+			timestamp: Date.now(),
+		};
+	const live = origin.live()?.origin.k;
+	if (!work || !opening || !ordinaryOpening(opening) || (live !== "owner-typed" && live !== "owner-channel")) return;
+	const current = work.current();
+	if (current?.status !== "active" || work.activeOpeningEntryId() !== current.openingEntryId) return;
+	if (opening.role === "custom") {
+		const ref = ordinaryWorkContinuationRef(opening.details);
+		if (
+			ref?.sessionId !== current.sessionId ||
+			ref.openingEntryId !== current.openingEntryId ||
+			ref.generation !== current.generation
+		)
+			return;
+	} else {
+		const id = work.manager().getMessageEntryId(messageSourceOf(opening));
+		if (
+			!id ||
+			(id !== current.openingEntryId && !work.evidence(current)?.ownerInputs.some((input) => input.entryId === id))
+		)
+			return;
+	}
+	work.checkpoint(current, { status: "owner_needed", reason: hold.ruleId });
 }
 
 export function reviewForegroundStop(

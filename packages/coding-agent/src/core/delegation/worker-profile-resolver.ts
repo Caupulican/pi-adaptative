@@ -1,5 +1,11 @@
 import type { Api, Model } from "@caupulican/pi-ai";
 import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
+import {
+	type CompiledOrchestratorProfile,
+	findProfileAgentForRole,
+	hasProfileIndependenceConflict,
+	resolveProfileProviderPolicy,
+} from "../execution/swarm/orchestrator-profile-compiler.ts";
 import { sameReviewModel } from "../expert-routing/independence.ts";
 import { configuredModelCapabilityProfile, filterToolNamesForCapability } from "../models/model-capability.ts";
 import { formatModelBinding, formatModelRef } from "../models/model-identity.ts";
@@ -12,6 +18,8 @@ import {
 	type ResourcePointer,
 	type ReviewScopeSnapshot,
 	type WorkerProfileExecutionContract,
+	type WorkerRole,
+	type WorkerVerifierProviderPolicy,
 } from "../orchestration/contracts.ts";
 import {
 	formatOrchestrationModelRefusals,
@@ -41,6 +49,7 @@ export interface ResolvedWorkerProfile {
 	model: Model<Api>;
 	modelBinding: OrchestrationModelBinding;
 	profile: OrchestrationProfile;
+	verifierProviderPolicy?: WorkerVerifierProviderPolicy;
 	/** Metadata-only pointers admitted from the profile-linked resource configuration. */
 	resourcePointers: readonly ResourcePointer[];
 	soul?: string;
@@ -156,7 +165,10 @@ export interface WorkerProfileResolverOptions {
 	cwd: string;
 	getSettingsManager(): WorkerProfileResolverSettingsSource;
 	getResourceLoader(): WorkerResourceCatalogResourceLoader;
-	getModelRegistry(): ModelRegistry;
+	getModelRegistry(): Pick<ModelRegistry, "find" | "getAvailable" | "hasConfiguredAuth" | "isModelInProviderScope">;
+	getCompiledOrchestratorProfile?(): CompiledOrchestratorProfile | undefined;
+	isModelAllowed?(model: Model<Api>): boolean;
+	isModelLimited?(model: Model<Api>): boolean;
 	modelUnusableCause(model: Model<Api>): OrchestrationModelUnusableCause | undefined;
 	getTaskProfileStore(): SessionTaskProfileStore;
 	onDiagnostic(message: string): void;
@@ -224,9 +236,115 @@ export class WorkerProfileResolver {
 
 	resolveVerifier(
 		workerProfile: OrchestrationProfile,
+		pin?: OrchestrationModelBinding,
+		subjectProvider?: string,
 	): { ok: true; resolved: ResolvedWorkerProfile } | { ok: false; reason: string } {
+		const active = this.options.getCompiledOrchestratorProfile?.();
+		const verifierId =
+			active &&
+			Object.keys(active.roleProfiles).find(
+				(id) => active.roleProfiles[id]!.profileId === workerProfile.verificationProfileId,
+			);
+		const peerProviders = subjectProvider ? [subjectProvider] : [];
+		if (active && verifierId && workerProfile.requireIndependentVerification) {
+			const profile = active.roleProfiles[verifierId]!;
+			if (profile.role !== "verifier") return { ok: false, reason: "verification_profile_role_mismatch" };
+			return this.bindRolePreset(active, { profile, resourcePointers: [] }, pin, peerProviders, verifierId);
+		}
 		const preset = this.resolveVerifierPreset(workerProfile);
-		return preset.ok ? this.bindPreset(preset.resolved) : preset;
+		if (!preset.ok) return preset;
+		return active
+			? this.bindRolePreset(active, preset.resolved, pin, peerProviders)
+			: this.bindPreset(preset.resolved, pin);
+	}
+
+	/** Bots and workers share a role's routing and review requirements while keeping their own grant. */
+	bindWorkerPolicy(
+		preset: ResolvedWorkerProfilePreset | undefined,
+		role: WorkerRole,
+		pin?: OrchestrationModelBinding,
+		peerProviders?: readonly string[],
+		leaderRuntime?: boolean,
+	):
+		| { ok: true; base?: ResolvedWorkerProfile; orchestratorRole?: ResolvedWorkerProfile }
+		| { ok: false; reason: string } {
+		const active = this.bindOrchestratorRole(role, pin, peerProviders, leaderRuntime);
+		if (active && !active.ok) return active;
+		const base = preset && this.bindPreset(preset, pin ?? active?.resolved.modelBinding);
+		if (base && !base.ok) return base;
+		return { ok: true, base: base?.resolved, orchestratorRole: active?.resolved };
+	}
+
+	/** Select the active role's model without replacing an inherited worker grant. An owner pin stays fixed. */
+	bindOrchestratorRole(
+		role: WorkerRole,
+		pin?: OrchestrationModelBinding,
+		peerProviders?: readonly string[],
+		leaderRuntime?: boolean,
+	): { ok: true; resolved: ResolvedWorkerProfile } | { ok: false; reason: string } | undefined {
+		const active = this.options.getCompiledOrchestratorProfile?.();
+		if (!active) return undefined;
+		const selection = findProfileAgentForRole(active, role, undefined, leaderRuntime);
+		if (!selection) return undefined;
+		const { profile } = selection;
+		return this.bindRolePreset(active, { profile, resourcePointers: [] }, pin, peerProviders, selection.agentId);
+	}
+
+	private bindRolePreset(
+		active: CompiledOrchestratorProfile,
+		preset: ResolvedWorkerProfilePreset,
+		pin: OrchestrationModelBinding | undefined,
+		peerProviders: readonly string[] | undefined,
+		agentId?: string,
+	) {
+		const eligible = this.eligibleRoleProfile(active, preset.profile, peerProviders, pin, agentId);
+		if (!eligible.ok) return eligible;
+		const bound = this.bindPreset({ ...preset, profile: eligible.profile }, pin);
+		if (bound.ok && eligible.verifierProviderPolicy)
+			bound.resolved.verifierProviderPolicy = eligible.verifierProviderPolicy;
+		return bound;
+	}
+
+	private eligibleRoleProfile(
+		active: CompiledOrchestratorProfile | undefined,
+		profile: OrchestrationProfile,
+		peerProviders: readonly string[] | undefined,
+		pin?: OrchestrationModelBinding,
+		agentId?: string,
+		admitted?: WorkerVerifierProviderPolicy,
+	):
+		| { ok: true; profile: OrchestrationProfile; verifierProviderPolicy?: WorkerVerifierProviderPolicy }
+		| { ok: false; reason: string } {
+		const verifierProviderPolicy =
+			profile.role === "verifier"
+				? resolveProfileProviderPolicy(active, profile.role, agentId, admitted)
+				: undefined;
+		// Only a preview omits the subject list. A real verification must establish who did the work.
+		if (verifierProviderPolicy?.requireIndependentProvider && peerProviders?.length === 0)
+			return { ok: false, reason: "independent_verifier_subject_provider_unknown" };
+		const independent = (binding: OrchestrationModelBinding) =>
+			!peerProviders ||
+			!hasProfileIndependenceConflict(
+				active,
+				profile.role,
+				binding.provider,
+				peerProviders,
+				agentId,
+				verifierProviderPolicy,
+			);
+		const eligible = (pin ? [pin] : profile.modelPolicy.candidates).filter(independent);
+		if (!eligible.length) return { ok: false, reason: "provider_collision" };
+		const registry = this.options.getModelRegistry();
+		const candidates = eligible.filter((binding) => {
+			const model = registry.find(binding.provider, binding.modelId);
+			return !model || this.options.isModelAllowed?.(model) !== false;
+		});
+		if (!candidates.length) return { ok: false, reason: "worker_model_disallowed" };
+		return {
+			ok: true,
+			profile: { ...profile, modelPolicy: { ...profile.modelPolicy, candidates } },
+			verifierProviderPolicy,
+		};
 	}
 
 	resolveVerifierPreset(
@@ -352,10 +470,15 @@ export class WorkerProfileResolver {
 		pin?: OrchestrationModelBinding,
 		skipModelRefs?: ReadonlySet<string>,
 		runHold?: (model: Model<Api>) => OrchestrationModelUnusableCause | undefined,
+		selection = preset.profile,
 	): { ok: true; resolved: ResolvedWorkerProfile } | { ok: false; reason: string } {
-		const unusable = (model: Model<Api>) => runHold?.(model) ?? this.options.modelUnusableCause(model);
+		const unusable = (model: Model<Api>) =>
+			runHold?.(model) ??
+			this.options.modelUnusableCause(model) ??
+			(!pin && selection.modelPolicy.mode === "ordered-fallback" && this.options.isModelLimited?.(model)
+				? ("model_quota_exhausted" as const)
+				: undefined);
 		// Only selection sees a shortened queue. The admitted profile keeps its full policy for later attempts.
-		let selection = preset.profile;
 		if (!pin && skipModelRefs?.size && selection.modelPolicy.mode === "ordered-fallback") {
 			const { candidates } = selection.modelPolicy;
 			const remaining = candidates.filter((binding) => !skipModelRefs.has(formatModelBinding(binding)));
@@ -391,12 +514,28 @@ export class WorkerProfileResolver {
 		skipModelRefs?: ReadonlySet<string>,
 		/** Why a model is held off for the attempt's run (`ParentExecutionPolicy.runModelHold`); read before the host's cause. */
 		runHold?: (model: Model<Api>) => OrchestrationModelUnusableCause | undefined,
+		peerProviders: readonly string[] = [],
 	): { ok: true; resolved: ResolvedWorkerProfile } | { ok: false; reason: string } {
 		// Admission already fixed this contract. Live host controls may revoke execution, but mutable
 		// profile files cannot retroactively redefine the model, resources, or authority snapshot.
 		const pin = contract.profile.modelPolicy.mode === "ordered-fallback" ? undefined : contract.modelBinding;
-		const result = this.bindModel(contract, pin, skipModelRefs, runHold);
+		const active = contract.profile.role === "verifier" ? this.options.getCompiledOrchestratorProfile?.() : undefined;
+		const eligible =
+			active || contract.verifierProviderPolicy
+				? this.eligibleRoleProfile(
+						active,
+						contract.profile,
+						peerProviders,
+						pin,
+						undefined,
+						contract.verifierProviderPolicy,
+					)
+				: undefined;
+		if (eligible && !eligible.ok) return eligible;
+		const result = this.bindModel(contract, pin, skipModelRefs, runHold, eligible?.profile);
 		if (!result.ok) return result;
+		if (eligible?.verifierProviderPolicy)
+			result.resolved.verifierProviderPolicy = { ...eligible.verifierProviderPolicy };
 		const { profile, model } = result.resolved;
 		profile.toolNames = filterToolNamesForCapability(
 			profile.toolNames,

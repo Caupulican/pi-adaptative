@@ -337,9 +337,9 @@ export function composeProviderHistory(
 				: (second.compressionPolicy ?? first.compressionPolicy),
 		acceptProviderHistory:
 			first.acceptProviderHistory && second.acceptProviderHistory
-				? () => {
-						first.acceptProviderHistory!();
-						second.acceptProviderHistory!();
+				? (count?: number) => {
+						first.acceptProviderHistory!(count);
+						second.acceptProviderHistory!(count);
 					}
 				: (second.acceptProviderHistory ?? first.acceptProviderHistory),
 	};
@@ -385,7 +385,7 @@ export class ProviderRequestContextController {
 		signal?: AbortSignal,
 		wire: AgentContextWire = {},
 		modelScope?: string,
-	): Promise<AgentContextPlan> {
+	): Promise<AgentContextPlan & Pick<ContextGcReport, "sentPrefixRewrite">> {
 		const planSequence = ++this.planSequence;
 		const transformed = this.deps.transformBase ? await this.deps.transformBase(messages, signal) : messages;
 		const extensionPlan = this.deps.transformExtensions
@@ -750,11 +750,12 @@ export class ProviderRequestContextController {
 					? messages
 					: compactableMessages,
 			compressionPolicy: history.compressionPolicy,
+			sentPrefixRewrite: previewGc.report.sentPrefixRewrite,
 			acceptProviderHistory:
 				(history.acceptProviderHistory || returnBriefPlan?.commit) &&
-				(() => {
+				((count) => {
 					if (committed) {
-						history.acceptProviderHistory?.();
+						history.acceptProviderHistory?.(count);
 						returnBriefPlan?.commit?.();
 					}
 				}),

@@ -8,6 +8,7 @@ import {
 	composeRequestSystemPrompt,
 	isContextPlanDispatchCurrent,
 	narrowRequestMaxTokens,
+	releaseContextPlan,
 } from "../kernel/provider-request-planner.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import { isPlainRecord } from "../kernel/utils/value-guards.ts";
@@ -71,54 +72,9 @@ export class ProviderRequestRuntimeController {
 	private pendingSentEnvelope: RequestEnvelopeSnapshot | undefined;
 	private usageEnvelopeAnchor: UsageEnvelopeAnchor | undefined;
 	private planProjection: ((base: AgentContextPlanFn) => AgentContextPlanFn) | undefined;
-	private activeFrame: { frame: TurnFrame; committed: boolean; cleanup(): void } | undefined;
-	private unsubscribeAgent: (() => void) | undefined;
 
 	constructor(deps: ProviderRequestRuntimeControllerDeps) {
 		this.deps = deps;
-	}
-
-	private beginFrame(signal: AbortSignal | undefined): TurnFrame | undefined {
-		if (!this.deps.contextEngine || signal?.aborted) return undefined;
-		if (this.activeFrame) {
-			if (!this.activeFrame.committed) return undefined;
-			this.settleFrame(this.activeFrame.frame, "rollback");
-		}
-		try {
-			const frame = this.deps.contextEngine.beginTurn();
-			const onAbort = () => this.settleFrame(frame, "rollback");
-			signal?.addEventListener("abort", onAbort, { once: true });
-			this.activeFrame = {
-				frame,
-				committed: false,
-				cleanup: () => signal?.removeEventListener("abort", onAbort),
-			};
-			return frame;
-		} catch {
-			return undefined;
-		}
-	}
-
-	private settleFrame(frame: TurnFrame | undefined, action: "commit" | "accept" | "rollback"): void {
-		if (!frame || this.activeFrame?.frame !== frame) return;
-		try {
-			if (action === "commit") {
-				frame.commit();
-				this.activeFrame.committed = true;
-				return;
-			}
-			if (action === "accept") {
-				frame.accept();
-				this.deps.contextEngine?.markWarm();
-			} else frame.rollback();
-		} catch {
-			if (action !== "rollback") {
-				this.settleFrame(frame, "rollback");
-				return;
-			}
-		}
-		this.activeFrame?.cleanup();
-		this.activeFrame = undefined;
 	}
 
 	/** A caller-supplied context transformation may retain or mutate the legacy source rows. */
@@ -239,13 +195,11 @@ export class ProviderRequestRuntimeController {
 		};
 		const previousShouldStopAfterTurn = this.previousShouldStopAfterTurn?.bind(agent);
 
-		// Forward the whole request object to `previousPlanContext` instead of rebuilding a
-		// `{ messages, attempt }` literal from destructured parts: a request field this wrapper
-		// doesn't itself read (the required `sentPrefixCount`, and any field added after it) must
-		// still reach the wrapped hook unchanged. A destructure-and-rebuild silently drops whatever
-		// wasn't named at the time it was written -- which is exactly how `sentPrefixCount` itself
-		// went missing here before this fix.
+		const engine = this.deps.contextEngine;
 		const sessionPlanContext: AgentContextPlanFn = async (request, signal) => {
+			// A preview must not displace an in-flight request or publish a prefix change.
+			let epoch = engine?.epoch;
+			let frame: TurnFrame | undefined;
 			const basePlan = previousPlanContext
 				? await previousPlanContext(request, signal)
 				: {
@@ -253,13 +207,6 @@ export class ProviderRequestRuntimeController {
 							? await previousTransformContext(request.messages, signal)
 							: request.messages,
 					};
-			// `request.sentPrefixCount` indexes `request.messages`. In this codebase's actual wiring
-			// `previousPlanContext`/`previousTransformContext` are never installed before this
-			// controller (nothing sets `agent.planContext`/`agent.transformContext` first), so
-			// `basePlan.messages` is `request.messages` unchanged and the mark applies directly. If a
-			// future previous hook ever DOES reshape messages, `ProviderRequestContextController.plan`
-			// re-anchors the mark by reference (`frozenPrefixLength`) rather than trusting the raw
-			// index, so a misaligned mark here degrades to under-freezing, never to a corrupted rewrite.
 			const sessionPlan = await this.deps.context.plan(
 				basePlan.messages,
 				request.sentPrefixCount,
@@ -273,12 +220,33 @@ export class ProviderRequestRuntimeController {
 					? this.deps.ordinaryWork?.enrollCurrentOwner()
 					: undefined;
 			const revision = reportingRevision(opening, reservation);
-			const revisionCurrent = () => !revision || this.deps.ordinaryWork?.reportingRevision(reservation) === revision;
+			let settled = false;
+			const release = (kind: "discard" | "rejectProviderHistory") => {
+				if (settled) return;
+				settled = true;
+				if (frame) engine?.rollbackTurn(frame);
+				releaseContextPlan(sessionPlan, kind);
+				releaseContextPlan(basePlan, kind);
+			};
+			const revisionCurrent = () =>
+				!settled &&
+				engine?.epoch === epoch &&
+				(!revision || this.deps.ordinaryWork?.reportingRevision(reservation) === revision);
+			const history = composeProviderHistory(basePlan, sessionPlan);
 			const isCurrent = () =>
 				revisionCurrent() && basePlan.isCurrent?.() !== false && sessionPlan.isCurrent?.() !== false;
 			return {
 				...sessionPlan,
-				...composeProviderHistory(basePlan, sessionPlan),
+				compressionPolicy: history.compressionPolicy,
+				acceptProviderHistory: engine
+					? (count) => {
+							if (!frame || !engine.isCurrent(frame) || signal?.aborted) return;
+							history.acceptProviderHistory?.(count);
+							engine.acceptTurn(frame, count);
+							settled = true;
+						}
+					: history.acceptProviderHistory,
+				rejectProviderHistory: () => release("rejectProviderHistory"),
 				transientMessages: [...(basePlan.transientMessages ?? []), ...(sessionPlan.transientMessages ?? [])],
 				transientSystemPrompt: composeRequestSystemPrompt(
 					composeRequestSystemPrompt(basePlan.transientSystemPrompt, sessionPlan.transientSystemPrompt),
@@ -286,86 +254,39 @@ export class ProviderRequestRuntimeController {
 				),
 				isCurrent,
 				isDispatchCurrent: () =>
-					revisionCurrent() && isContextPlanDispatchCurrent(basePlan) && isContextPlanDispatchCurrent(sessionPlan),
+					(!frame || engine?.isCurrent(frame) === true) &&
+					revisionCurrent() &&
+					isContextPlanDispatchCurrent(basePlan) &&
+					isContextPlanDispatchCurrent(sessionPlan),
 				prepareCommit: () => {
 					if (!isCurrent()) return false;
 					return basePlan.prepareCommit?.() !== false && sessionPlan.prepareCommit?.() !== false;
 				},
 				commit: () => {
+					if (engine) {
+						if (engine.epoch !== epoch) throw new Error("The planned prompt prefix changed before commit");
+						frame = engine.commitRequest(request.model, sessionPlan.sentPrefixRewrite, signal);
+						epoch = frame.baseEpoch;
+					}
 					basePlan.commit?.();
 					sessionPlan.commit?.();
 				},
-				discard: () => {
-					sessionPlan.discard?.();
-					basePlan.discard?.();
-				},
+				discard: () => release("discard"),
 			};
 		};
 		this.installedPlanContext = projectParentInputs(
-			async (request, signal) => {
-				const frame = this.beginFrame(signal);
-				try {
-					const plan = await (this.planProjection?.(sessionPlanContext) ?? sessionPlanContext)(request, signal);
-					if (!frame) return plan;
-					const wrap = (fn: (() => void) | undefined, action: "commit" | "accept" | "rollback") => () => {
-						try {
-							fn?.();
-						} catch (error) {
-							this.settleFrame(frame, "rollback");
-							throw error;
-						}
-						this.settleFrame(frame, action);
-					};
-					return {
-						...plan,
-						commit: wrap(plan.commit, "commit"),
-						discard: wrap(plan.discard, "rollback"),
-						acceptProviderHistory: wrap(plan.acceptProviderHistory, "accept"),
-					};
-				} catch (error) {
-					this.settleFrame(frame, "rollback");
-					throw error;
-				}
-			},
+			(request, signal) => (this.planProjection?.(sessionPlanContext) ?? sessionPlanContext)(request, signal),
 			this.deps.parentInputs,
 			() => this.deps.getSubmissionEpoch(),
 		);
-		// `transformContext` carries no `attempt`/`sentPrefixCount` of its own -- it is a strictly
-		// narrower legacy hook (messages in, messages out) that this controller keeps wired only so
-		// a config built WITHOUT `planContext` still degrades to something reasonable. INVESTIGATED,
-		// not defaulted for convenience: `sentPrefixCount: 0` is not a placeholder here, it is the
-		// only value that can be correct at this call site, for two independent reasons traced
-		// through both packages (cross-package planContext routing fix).
-		//
-		// 1. This call is unreachable from any live production path today. `buildContextPlan`
-		//    (`provider-request-planner.ts`) only falls back to `config.transformContext` when
-		//    `config.planContext` is unset; `Agent.createLoopConfig()` (`agent.ts`) always copies
-		//    BOTH `this.planContext` and `this.transformContext` from the same instance, and this
-		//    controller always installs both together (`install()` above) -- so the foreground loop
-		//    never takes the fallback branch. No isolated/child completion threads this installed
-		//    `transformContext` through either (the only other consumer, `reflection-controller.ts`'s
-		//    `runIsolatedCompletion`, uses a caller-supplied `opts.transformContext`, never this one,
-		//    and never sets `planContext` on that config at all). Confirmed by grepping every
-		//    `.transformContext(` call in both packages.
-		// 2. Even if a future caller invoked `agent.transformContext(...)` directly, this class has
-		//    no way to answer "how much of `messages` has already gone out on a provider request":
-		//    that count lives in `Agent`'s private session-scoped prefix state (`agent.ts`, carried
-		//    across prompts and dropped only when the history is replaced) and is never exposed
-		//    outside the class. There is no cross-package accessor for it.
-		//
-		// `0` is also the SAFE direction to be wrong in if this ever does become reachable: per
-		// `AgentContextPlanRequest`'s own contract, a too-low count only makes the sanitizer more
-		// conservative about what it may rewrite (a cache-cost regression), never licenses it to
-		// touch bytes that were genuinely already sent (which a too-HIGH count could do). If this
-		// hook is ever wired to a real caller, that caller must supply its own tracked
-		// `sentPrefixCount` -- this wrapper cannot synthesize one.
+		// Legacy previews have no durable prefix mark and always discard their plan.
 		this.installedTransformContext = async (messages, signal) => {
 			const plan = await this.installedPlanContext?.({ messages, attempt: 0, sentPrefixCount: 0 }, signal);
 			if (!plan) return messages;
 			try {
 				return [...plan.messages, ...(plan.transientMessages ?? [])];
 			} finally {
-				plan.discard?.();
+				releaseContextPlan(plan, "discard");
 			}
 		};
 		this.installedAdmission = async (request, signal) => {
@@ -417,19 +338,6 @@ export class ProviderRequestRuntimeController {
 		agent.admitProviderRequest = this.installedAdmission;
 		agent.resolveResponseMode = this.installedResponseMode;
 		agent.shouldStopAfterTurn = this.installedShouldStopAfterTurn;
-		if (this.deps.contextEngine) {
-			this.unsubscribeAgent = agent.subscribe(
-				(e) => {
-					const m = e.type === "message_end" ? e.message : undefined;
-					if (
-						e.type === "agent_end" ||
-						(m?.role === "assistant" && (m.stopReason === "error" || m.stopReason === "aborted"))
-					)
-						this.settleFrame(this.activeFrame?.frame, "rollback");
-				},
-				{ publishesMessageEdits: true },
-			);
-		}
 	}
 
 	/**
@@ -454,9 +362,7 @@ export class ProviderRequestRuntimeController {
 		if (agent.shouldStopAfterTurn === this.installedShouldStopAfterTurn) {
 			agent.shouldStopAfterTurn = this.previousShouldStopAfterTurn;
 		}
-		this.unsubscribeAgent?.();
-		this.unsubscribeAgent = undefined;
-		this.settleFrame(this.activeFrame?.frame, "rollback");
+		this.deps.contextEngine?.rollbackTurn();
 		this.planProjection = undefined;
 		this.installedTransformContext = undefined;
 		this.installedPlanContext = undefined;

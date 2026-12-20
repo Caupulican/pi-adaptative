@@ -3,6 +3,8 @@
  * Zero imports from outer layers so every surface shares one minimal contract.
  */
 
+import type { OrchestrationHome } from "./session/session-bundle-paths.ts";
+
 export type CoworkVerdictKind = "accept" | "accept_all" | "block" | "comment" | "pause" | "resume";
 
 export interface CoworkVerdictEvent {
@@ -98,14 +100,32 @@ export interface ManagedWindowHandle {
 	readonly tmuxTarget?: string;
 	readonly url?: string;
 	readonly overlayPath?: string;
+	/** A lazygit configuration was written, but no terminal was launched. */
+	readonly configurationOnly?: true;
 	readonly owned: boolean;
 	readonly openedAt: number;
 	readonly lastFocusedAt?: number;
 }
 
+/** The command and tool use the same lazy window owner, even before a bridge has started. */
+export interface CoworkWindowManagerPort {
+	open(spec: ManagedWindowSpec): Promise<ManagedWindowHandle>;
+	focus(kind: ManagedWindowKind, repoOrWorktreePath: string): Promise<boolean>;
+	close(windowId: string): Promise<boolean>;
+	closeAll(): Promise<void>;
+	status(): { windows: ManagedWindowHandle[]; activeCount: number };
+}
+
+export interface CoworkCommandPort {
+	readonly windowManager: Pick<CoworkWindowManagerPort, "open" | "status" | "closeAll">;
+	getSettings(): CoworkSettings | undefined;
+	handleVerdict(event: CoworkVerdictEvent): CoworkVerdictOutcome;
+}
+
 /** Narrow root-session cowork port injected from Layer 6 so `AgentSession` (L4) never imports `core/cowork` (L5). */
 export interface SessionCoworkPort {
 	readonly reviewState: CoworkReviewStatePort;
+	readonly commandPort?: CoworkCommandPort;
 	ensureStarted(): Promise<void>;
 	getWindowManager(): unknown;
 	notifyCodeModified(repoPath?: string): void;
@@ -117,6 +137,8 @@ export interface SessionCoworkPort {
 /** Callbacks `AgentSession` supplies when constructing the root session's cowork binding. */
 export interface SessionCoworkFactoryHooks {
 	readonly sessionId: string;
+	readonly getSessionId?: () => string;
+	readonly getReviewHome?: () => OrchestrationHome | undefined;
 	readonly agentDir: string;
 	readonly getCwd: () => string;
 	readonly getSettings: () => CoworkSettings;

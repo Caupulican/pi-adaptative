@@ -5,16 +5,8 @@
 
 import type { Usage } from "@caupulican/pi-ai";
 import type { ExecutionContext, ExecutionPathAuthority } from "./execution-context.ts";
-import type { AgentTool, AgentToolResult } from "./types.ts";
-
-/** Minimal tool metadata shape shared across autonomy and policy layers without importing `core/tools/*`. */
-export interface ToolMetadata {
-	readonly name: string;
-	readonly label?: string;
-	readonly description: string;
-	readonly readOnly?: boolean;
-	readonly neverDefer?: boolean;
-}
+import type { NestedCallHost } from "./tool-contracts/nested-tool-call-contracts.ts";
+import type { AgentTool } from "./types.ts";
 
 /** Pure Layer 0 shell spawn context passed to bash spawn hooks without importing `core/tools/bash.ts`. */
 export interface BashSpawnContext {
@@ -25,52 +17,6 @@ export interface BashSpawnContext {
 
 /** Pure Layer 0 hook transforming a shell spawn context before command execution. */
 export type BashSpawnHook = (context: BashSpawnContext) => BashSpawnContext;
-
-/** Structural equivalent of a watch/nested-call purpose carried into admission checks. */
-export interface ToolNestedCallPurpose {
-	readonly kind: "watch_check";
-	readonly watchId: string;
-	readonly parentToolName: string;
-}
-
-/** One sub-call a carrying tool (e.g. `lookup`, `execute`) asks its surface to admit. */
-export interface ToolNestedCall {
-	readonly id: string;
-	readonly toolName: string;
-	readonly args: Record<string, unknown>;
-	readonly executionContext?: ExecutionContext;
-	readonly pathAuthority?: ExecutionPathAuthority;
-	readonly purpose?: ToolNestedCallPurpose;
-}
-
-export interface ToolNestedCallAdmission {
-	readonly kind: "admitted";
-	start(): void;
-	finish(
-		result: AgentToolResult<unknown>,
-		isError: boolean,
-		signal?: AbortSignal,
-	): Promise<{ content: AgentToolResult<unknown>["content"]; details?: unknown; isError: boolean }>;
-	abandon(): void;
-	consume(): void;
-}
-
-export interface ToolNestedCallRefusal {
-	readonly kind: "refused";
-	readonly reason: string;
-	readonly correction?: string;
-}
-
-export type ToolNestedCallAdmitter = (
-	parentToolCallId: string,
-	call: ToolNestedCall,
-	signal?: AbortSignal,
-) => Promise<ToolNestedCallAdmission | ToolNestedCallRefusal>;
-
-export interface ToolNestedCallHost {
-	resolveTool(name: string): AgentTool | undefined;
-	admit: ToolNestedCallAdmitter;
-}
 
 export type ToolExecutionDecorator<T extends { execute: (...args: never[]) => unknown }> = (
 	executor: T,
@@ -119,15 +65,10 @@ export interface ToolSurfaceSpec {
 	readonly processMaxWallClockMs?: number;
 	readonly shellSessionKey?: string;
 	readonly readOnlyBash?: boolean;
-	readonly nestedHost?: ToolNestedCallHost;
+	readonly nestedHost?: NestedCallHost;
 	readonly getNestedTools?: () => readonly AgentTool[];
 	readonly codeModeExecuteOptions?: unknown;
 	readonly excludeGrepFile?: (file: string) => boolean;
-}
-
-/** Metadata descriptor for a host-brokered worker tool adapter. */
-export interface WorkerToolAdapterDescriptor extends ToolMetadata {
-	readonly source?: string;
 }
 
 /** Host-owned inputs available while constructing one fresh worker tool via a registered adapter. */

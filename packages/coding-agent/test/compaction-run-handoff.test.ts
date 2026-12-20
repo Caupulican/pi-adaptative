@@ -10,25 +10,42 @@ import {
 	SelfCompactionController,
 	type SelfCompactionControllerDeps,
 } from "../src/core/compaction/self-compaction-controller.ts";
+import { CoworkReviewState } from "../src/core/cowork/review-state.ts";
 import { FailureCorpusRecorder } from "../src/core/failure-corpus.ts";
 import {
 	ForegroundRecoveryController,
 	type ForegroundRecoveryControllerDeps,
 } from "../src/core/foreground-recovery-controller.ts";
 import { ModelRegistry } from "../src/core/models/model-registry.ts";
+import { DecisionLedgerStore } from "../src/core/operator-projection/decision-ledger-store.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
+import { OrdinaryWorkController } from "../src/core/ordinary-work-controller.ts";
+import { DeterministicPolicyGate } from "../src/core/policy-engine/deterministic-gate.ts";
 import { SettingsManager } from "../src/core/settings/settings-manager.ts";
 import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import { RuntimeGenerationAdmission } from "../src/core/util/runtime-generation-admission.ts";
 import { Agent } from "../src/kernel/agent.ts";
+import type { OwnerInputId } from "../src/kernel/owner-input-ledger.ts";
+import { stampOwnerInput } from "../src/kernel/owner-input-stamp.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import { stampTurnOrigin } from "../src/kernel/turn-origin-stamp.ts";
 import type { AgentTool } from "../src/kernel/types.ts";
 import { calls, ScriptedProvider, text } from "./fixtures/harness/scripted-provider.ts";
 
 function foregroundHarness(
 	agent: Agent,
 	directory: string,
-	options: Pick<ForegroundRecoveryControllerDeps, "hasPendingCompactionHandoff" | "settleRuntimeUpdate">,
+	options: Partial<
+		Pick<
+			ForegroundRecoveryControllerDeps,
+			| "hasPendingCompactionHandoff"
+			| "settleRuntimeUpdate"
+			| "checkCompletionPolicy"
+			| "ordinaryWork"
+			| "settingsManager"
+			| "emit"
+		>
+	>,
 ) {
 	const holdUndeliveredQueue = vi.fn();
 	const foreground = new ForegroundRecoveryController({
@@ -50,6 +67,128 @@ function foregroundHarness(
 	});
 	return { foreground, holdUndeliveredQueue };
 }
+
+it("returns paused and unchanged reviews to the owner even with no round cap", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "pi-review-stop-"));
+	const agent = new Agent({ initialState: { model: new ScriptedProvider().model("cowork") } });
+	const state = new CoworkReviewState();
+	const gate = new DeterministicPolicyGate({
+		coworkGate: { coworkState: state, getCurrentDiffHash: () => "unchanged" },
+	});
+	const emit = vi.fn();
+	const { foreground } = foregroundHarness(agent, directory, {
+		emit,
+		settingsManager: SettingsManager.inMemory({ autonomy: { maxStallTurns: 0 } }),
+		checkCompletionPolicy: (submission) => gate.checkCompletion({ subject: "test", repoRoot: directory }, submission),
+	});
+	const opening = { role: "user", content: "Finish the review", timestamp: 1 } as const;
+	const correction = vi.spyOn(agent, "continueWith").mockImplementation(async () => {
+		if (correction.mock.calls.length > 1) throw new Error("Repeated automatic correction.");
+		foreground.observeAssistant(handoffAssistantMessage("Still unchanged", 3));
+	});
+	const prompt = vi
+		.spyOn(agent, "prompt")
+		.mockImplementation(async () => foreground.observeAssistant(handoffAssistantMessage("Finished", 2)));
+	try {
+		state.applyVerdict({ verdict: "block", repoRoot: directory, file: "held.ts", diffHash: "unchanged", at: 1 });
+		state.applyVerdict({ verdict: "pause", repoRoot: directory, at: 2 });
+		await foreground.runAgentPrompt(opening);
+		expect(correction).not.toHaveBeenCalled();
+		expect(emit).toHaveBeenCalledWith({ type: "warning", message: expect.stringContaining("paused") });
+		state.applyVerdict({ verdict: "resume", repoRoot: directory, at: 3 });
+		prompt.mockImplementationOnce(async () => foreground.observeAssistant(handoffAssistantMessage("", 3, "aborted")));
+		await foreground.runAgentPrompt(opening);
+		expect(correction).not.toHaveBeenCalled();
+		await foreground.runAgentPrompt(opening);
+		expect(correction).toHaveBeenCalledOnce();
+		expect(correction.mock.calls[0]?.[0]).toMatchObject({
+			role: "custom",
+			content: expect.stringContaining("held.ts"),
+		});
+		expect(emit).toHaveBeenCalledWith({ type: "warning", message: expect.stringContaining("held.ts") });
+		state.applyVerdict({ verdict: "accept", repoRoot: directory, file: "held.ts", at: 4 });
+		emit.mockClear();
+		await foreground.runAgentPrompt(opening);
+		expect(correction).toHaveBeenCalledOnce();
+		expect(emit).not.toHaveBeenCalledWith(expect.objectContaining({ type: "warning" }));
+		expect(foreground.isForegroundOccupied).toBe(false);
+	} finally {
+		foreground.shutdown();
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+it.each(["paused", "during-review", "queued", "cancelled", "switched"] as const)(
+	"protects the linked owner request when review is %s",
+	async (scenario) => {
+		const directory = mkdtempSync(join(tmpdir(), "pi-review-owner-"));
+		const ledger = new DecisionLedgerStore({ databasePath: join(directory, "decisions.sqlite") });
+		let manager = SessionManager.create(directory, ownerSessionStorageRoots(directory));
+		const work = new OrdinaryWorkController({
+			getSessionManager: () => manager,
+			getStore: () => ledger.ordinaryWork,
+			isEnabled: () => true,
+		});
+		const agent = new Agent({ initialState: { model: new ScriptedProvider().model("cowork-owner") } });
+		const enroll = (message: { role: "user"; content: string; timestamp: number }) => {
+			const id = `prompt:cowork-${message.timestamp}` as OwnerInputId;
+			stampOwnerInput(message, id);
+			stampTurnOrigin(message, { v: 1, k: "owner-typed" });
+			work.noteOwnerInput({ id, message, entryId: manager.appendMessage(message) });
+		};
+		let paused = true;
+		const cancel = new AbortController();
+		const queued = { role: "user", content: "Resume with a new request", timestamp: 4 } as const;
+		const judge = vi.fn(async () => {
+			await Promise.resolve();
+			paused = true;
+			if (scenario === "queued") agent.followUp(queued);
+			if (scenario === "cancelled") cancel.abort();
+			if (scenario === "switched") {
+				manager = SessionManager.create(directory, ownerSessionStorageRoots(directory));
+				enroll(queued);
+			}
+			return "fulfilled" as const;
+		});
+		const { foreground } = foregroundHarness(agent, directory, {
+			ordinaryWork: { work, judges: { decideOrdinaryWorkStop: judge }, mayReview: () => true },
+			checkCompletionPolicy: () => (paused ? { ruleId: "cowork.paused", reason: "Owner reviewing" } : undefined),
+		});
+		const answer = handoffAssistantMessage("Ready for review", 3);
+		vi.spyOn(agent, "prompt").mockImplementation(async () => foreground.observeAssistant(answer));
+		const deliver = vi.spyOn(agent, "continue").mockImplementation(async () => {
+			expect(agent.peekQueuedStart()).toBe(queued);
+			agent.clearAllQueues();
+		});
+		const correction = vi.spyOn(agent, "continueWith").mockRejectedValue(new Error("Unexpected automatic prompt."));
+		try {
+			const opening = { role: "user", content: "Inspect the first change", timestamp: 1 } as const;
+			const other = { role: "user", content: "A different request", timestamp: 2 } as const;
+			stampTurnOrigin(other, { v: 1, k: "owner-typed" });
+			enroll(opening);
+			await foreground.runAgentPrompt(other);
+			expect(work.current()?.status).toBe("active");
+			expect(judge).not.toHaveBeenCalled();
+			paused = scenario === "paused";
+			manager.appendMessage(answer);
+			await foreground.runAgentPrompt(opening, undefined, cancel.signal);
+			expect(judge).toHaveBeenCalledTimes(scenario === "paused" ? 0 : 1);
+			if (scenario === "paused")
+				expect(work.current()).toMatchObject({ status: "owner_needed", reason: "cowork.paused" });
+			else if (scenario === "cancelled") expect(work.current()).toBeDefined();
+			else if (scenario === "switched")
+				expect(work.current()).toMatchObject({ status: "active", sessionId: manager.getSessionId() });
+			else expect(work.current()).toMatchObject({ status: "unverified", reason: "review_superseded" });
+			expect(deliver).toHaveBeenCalledTimes(scenario === "queued" ? 1 : 0);
+			expect(correction).not.toHaveBeenCalled();
+		} finally {
+			foreground.shutdown();
+			work.dispose();
+			ledger.close();
+			rmSync(directory, { recursive: true, force: true });
+		}
+	},
+);
 
 it.each(["handoff", "stalled"] as const)("stops before another provider round on %s delivery", async (scenario) => {
 	const directory = mkdtempSync(join(tmpdir(), "pi-queue-delivery-"));

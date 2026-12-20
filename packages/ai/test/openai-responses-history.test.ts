@@ -354,6 +354,13 @@ it("aligns xai sampler headers and prompt_cache_key, respects overrides, compres
 		}),
 	);
 	try {
+		for (const proxy of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"]) {
+			vi.stubEnv(proxy, undefined);
+			vi.stubEnv(proxy.toLowerCase(), undefined);
+		}
+		vi.stubEnv("GROK_REQUEST_COMPRESSION", undefined);
+		vi.stubEnv("GROK_EXTRA_CA_BUNDLE", undefined);
+		vi.stubEnv("NODE_EXTRA_CA_CERTS", undefined);
 		const rawKey = `grok-cache-${"x".repeat(80)}`;
 		const result = await streamOpenAIResponses(
 			xaiModel,
@@ -404,11 +411,23 @@ it("aligns xai sampler headers and prompt_cache_key, respects overrides, compres
 
 		vi.stubEnv("GROK_REQUEST_COMPRESSION", "0");
 		expect(isXaiRequestCompressionEnabled(xaiModel.baseUrl)).toBe(false);
-		vi.unstubAllEnvs();
+		vi.stubEnv("GROK_REQUEST_COMPRESSION", undefined);
 		vi.stubEnv("HTTPS_PROXY", "http://127.0.0.1:8080");
+		expect(isXaiRequestCompressionEnabled(xaiModel.baseUrl)).toBe(false);
+		vi.stubEnv("HTTPS_PROXY", undefined);
+		vi.stubEnv("NODE_EXTRA_CA_CERTS", "custom-ca.pem");
 		expect(isXaiRequestCompressionEnabled(xaiModel.baseUrl)).toBe(false);
 	} finally {
 		vi.unstubAllGlobals();
 		vi.unstubAllEnvs();
 	}
+});
+
+it("loads the xAI module without Web Crypto until the first request needs an agent ID", async () => {
+	vi.resetModules();
+	vi.stubGlobal("crypto", undefined);
+	const { xaiAgentId } = await import("../src/providers/xai-cli-identity.ts").finally(() => vi.unstubAllGlobals());
+	const id = xaiAgentId();
+	expect(id).toBeTruthy();
+	expect(xaiAgentId()).toBe(id);
 });

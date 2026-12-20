@@ -109,21 +109,48 @@ it.each(["failed", "cancelled"])("retains a paid response on a %s steering evalu
 	);
 });
 
-it("keeps the paid response from an earlier adapter attempt when a retry answers", async () => {
-	const model = "jev-1.13.0";
-	const evaluate = vi
-		.fn<SystemOneReviewerLike["evaluate"]>()
-		.mockRejectedValueOnce(new SystemOneObserverError("network error", undefined, [receipt(1)]))
-		.mockResolvedValueOnce({
-			request: { model },
-			response: { model, answers: {} },
-			elapsedMs: 1,
-			receipts: [receipt(2)],
-		});
-	const adapter = new SystemOneJevAdapter({ evaluate }, undefined, {
-		getApiKey: () => "fixture-key",
-		sleep: async () => {},
+it.each([true, false])("pins the initiating usage origin before key lookup (explicit %s)", async (explicit) => {
+	const origin = { sessionId: "one", entryId: "before", goalId: "first" };
+	const captureUsageOrigin = vi.fn(() => origin);
+	const evaluate = vi.fn<SystemOneReviewerLike["evaluate"]>(async ({ model }) => ({
+		request: { model: model! },
+		response: { model: model!, answers: {} },
+		elapsedMs: 1,
+	}));
+	const adapter = new SystemOneJevAdapter({ evaluate, captureUsageOrigin }, undefined, {
+		getApiKey: async () => {
+			origin.entryId = "after";
+			origin.goalId = "second";
+			return "fixture-key";
+		},
 	});
+	await adapter.evaluate({ state: {}, questions: {} }, explicit ? { origin } : undefined);
+	expect(captureUsageOrigin).toHaveBeenCalledTimes(explicit ? 0 : 1);
+	expect(evaluate.mock.calls[0]?.[3]).toEqual({ sessionId: "one", entryId: "before", goalId: "first" });
+});
+
+it("forwards all paid reviewer attempts without buying an adapter retry", async () => {
+	const model = "jev-1.13.0";
+	const evaluate = vi.fn<SystemOneReviewerLike["evaluate"]>().mockResolvedValueOnce({
+		request: { model },
+		response: { model, answers: {} },
+		elapsedMs: 1,
+		receipts: [receipt(1), receipt(2)],
+	});
+	const adapter = new SystemOneJevAdapter({ evaluate }, undefined, { getApiKey: () => "fixture-key" });
 	const answer = await adapter.evaluate({ state: {}, questions: {} });
 	expect(answer.receipts).toEqual([receipt(1), receipt(2)]);
+	expect(evaluate).toHaveBeenCalledOnce();
+});
+
+it("keeps terminal paid receipts without retrying the failed reviewer", async () => {
+	const evaluate = vi
+		.fn<SystemOneReviewerLike["evaluate"]>()
+		.mockRejectedValueOnce(new SystemOneObserverError("network error", undefined, [receipt(1)]));
+	const adapter = new SystemOneJevAdapter({ evaluate }, undefined, { getApiKey: () => "fixture-key" });
+	await expect(adapter.evaluate({ state: {}, questions: {} })).rejects.toMatchObject({
+		kind: "unavailable",
+		receipts: [receipt(1)],
+	});
+	expect(evaluate).toHaveBeenCalledOnce();
 });

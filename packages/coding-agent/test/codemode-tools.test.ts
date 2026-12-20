@@ -49,6 +49,7 @@ import { createGrepTool } from "../src/core/tools/grep.ts";
 import { type NestedCallHost, startNestedCall } from "../src/core/tools/nested-tool-call.ts";
 import { createReadTool } from "../src/core/tools/read.ts";
 import { bashSchema } from "../src/core/tools/schemas/bash.ts";
+import { createVisualizeToolDefinition } from "../src/core/tools/visualize.ts";
 import { createWriteTool } from "../src/core/tools/write.ts";
 import { withFileMutationQueue } from "../src/core/util/file-mutation-queue.ts";
 import type { AgentContext, AgentTool, AgentToolCall } from "../src/kernel/index.ts";
@@ -409,6 +410,18 @@ it("returns the complete JSON schema even when its description exceeds a compact
 	const tool = { ...fixtureTool("read", (path) => path), parameters: schema };
 	const result = await createCodeModeSearchTool(() => [tool]).execute("schema", { query: "read", detail: "full" });
 	expect(result.content[0]).toMatchObject({ text: expect.stringContaining(`schema=${JSON.stringify(schema)}`) });
+});
+
+it("finds the granted table renderer by its data keys without expanding compact results", () => {
+	const tools = [createVisualizeToolDefinition()];
+	const query = "interactive_html headers rows";
+	const result = searchCodeModeCatalog(tools, { query, detail: "compact" });
+	expect(result.matches.map((match) => match.name)).toEqual(["visualize"]);
+	expect(result.matches[0]).not.toHaveProperty("parameters");
+	expect(result.text).not.toContain("headers+rows");
+	expect(searchCodeModeCatalog(tools, { query: `${query} unmatched` }).total).toBe(0);
+	tools.pop();
+	expect(searchCodeModeCatalog(tools, { query }).total).toBe(0);
 });
 
 it("advertises only the foreground form inside execute and keeps standalone handoff intact", async () => {

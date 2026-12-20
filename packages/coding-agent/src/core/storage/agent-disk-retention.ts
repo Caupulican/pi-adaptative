@@ -1,10 +1,11 @@
 /** Prunes rebuildable transform files, expired work runs, orphaned cowork run artifacts, and stale state logs/backups. */
 
-import { lstat, opendir, readFile, rm, unlink } from "node:fs/promises";
-import { createConnection } from "node:net";
+import { lstat, opendir, rmdir, unlink } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { stateDir } from "../../kernel/storage/paths.ts";
 import { getWorkRoot, isPortablePathSegment, pruneWorkTenant } from "../../utils/work-directory.ts";
+import { coworkRunDir, coworkRunsDir, coworkSocketPath, isCoworkOverlayName } from "./agent-paths.ts";
+import { withIdleCoworkEndpoint } from "./cowork-endpoint.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const lastTransformSweep = new Map<string, number>();
@@ -61,49 +62,25 @@ async function pruneTransformCache(dir: string, now: number): Promise<void> {
 	await pruneFilesByBudget(files, now, 14 * DAY_MS, 512, 32 * 1024 * 1024);
 }
 
-function isPidAlive(pid: number): boolean {
-	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		return Boolean(error && typeof error === "object" && "code" in error && error.code === "EPERM");
+async function pruneCoworkOverlays(dir: string, socketPath: string, now: number): Promise<void> {
+	const files: FileEntry[] = [];
+	for await (const entry of await opendir(dir)) {
+		if (files.length >= 64 || !entry.isFile() || !isCoworkOverlayName(entry.name)) return;
+		const path = join(dir, entry.name);
+		const info = await lstat(path);
+		if (!info.isFile() || now - info.mtimeMs <= DAY_MS) return;
+		files.push({ path, mtimeMs: info.mtimeMs, size: info.size });
 	}
-}
-
-function isStaleUnixSocket(socketPath: string): Promise<boolean> {
-	return new Promise<boolean>((resolve) => {
-		let settled = false;
-		const finish = (stale: boolean): void => {
-			if (settled) return;
-			settled = true;
-			socket.destroy();
-			resolve(stale);
-		};
-		const socket = createConnection({ path: socketPath });
-		socket.setTimeout(250, () => finish(false));
-		socket.once("connect", () => finish(false));
-		socket.once("error", (e: NodeJS.ErrnoException) => finish(e.code === "ECONNREFUSED" || e.code === "ENOENT"));
+	// The live bridge is a sibling socket or a Windows named pipe, never inside the overlay directory.
+	if (!files.length) return;
+	await withIdleCoworkEndpoint(socketPath, dir, async () => {
+		await pruneFilesByBudget(files, now, DAY_MS, Infinity, Infinity);
+		await rmdir(dir);
 	});
 }
 
-async function hasLiveCoworkArtifact(dir: string): Promise<boolean> {
-	let scanned = 0;
-	for await (const entry of await opendir(dir).catch(() => [])) {
-		if (++scanned > 64) return true;
-		const path = join(dir, entry.name);
-		const info = await lstat(path).catch(() => undefined);
-		if (!info) continue;
-		if (info.isSocket() && !(await isStaleUnixSocket(path))) return true;
-		if (info.isFile() && (entry.name === "pid" || entry.name.endsWith(".pid"))) {
-			if (isPidAlive(Number.parseInt((await readFile(path, "utf8").catch(() => "")).trim(), 10))) return true;
-		}
-	}
-	return false;
-}
-
 async function pruneOrphanedCoworkRunArtifacts(agentDir: string, now: number): Promise<void> {
-	const runDir = join(agentDir, "run");
+	const runDir = coworkRunsDir(agentDir);
 	const rootStat = await lstat(runDir).catch(() => undefined);
 	if (!rootStat?.isDirectory() || rootStat.isSymbolicLink()) return;
 	let scanned = 0;
@@ -113,10 +90,17 @@ async function pruneOrphanedCoworkRunArtifacts(agentDir: string, now: number): P
 		const target = join(runDir, entry.name);
 		const info = await lstat(target).catch(() => undefined);
 		if (!info || info.isSymbolicLink()) continue;
-		if (info.isSocket() && now - info.mtimeMs >= 60_000 && (await isStaleUnixSocket(target))) {
-			await unlink(target).catch(() => undefined);
-		} else if (info.isDirectory() && now - info.mtimeMs >= DAY_MS && !(await hasLiveCoworkArtifact(target))) {
-			await rm(target, { recursive: true, force: true }).catch(() => undefined);
+		const id = entry.name.slice("cowork-".length);
+		if (
+			info.isSocket() &&
+			now - info.mtimeMs >= 60_000 &&
+			target === coworkSocketPath(agentDir, id.slice(0, -".sock".length))
+		) {
+			await withIdleCoworkEndpoint(target, target, async (current) => {
+				if (current?.dev === info.dev && current.ino === info.ino) await unlink(target);
+			}).catch(() => undefined);
+		} else if (info.isDirectory() && now - info.mtimeMs >= DAY_MS && target === coworkRunDir(agentDir, id)) {
+			await pruneCoworkOverlays(target, coworkSocketPath(agentDir, id), now).catch(() => undefined);
 		}
 	}
 }

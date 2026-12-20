@@ -8,13 +8,13 @@
  * produce an AuthorityBlockRecord and trigger alternative route search without mid-run prompts.
  */
 
-import {
-	type DeliveryAdmissionRef as DeliveryAdmission,
-	type DeliveryInitialGitGrantRef as DeliveryInitialGitGrant,
-	type DeliveryInitialReleaseGrantRef as DeliveryInitialReleaseGrant,
-	type DeliveryIntentRef as DeliveryIntent,
-	getL2bRuntimePort,
-} from "../../kernel/l2b-runtime-ports.ts";
+import type {
+	DeliveryAdmission,
+	DeliveryInitialGitGrant,
+	DeliveryInitialReleaseGrant,
+	DeliveryIntent,
+} from "../../kernel/delivery-intent.ts";
+import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
 import type { ProposedAction } from "./authority-envelope.ts";
 
 export const EXECUTION_CHARTER_SCHEMA_VERSION = "1.0" as const;

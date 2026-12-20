@@ -3,72 +3,10 @@
 import type { ColorDepth } from "@caupulican/pi-tui";
 import type { ThinkingLevel } from "./index.ts";
 import type { SourceInfo } from "./source-info.ts";
+import type { ThemeBg, ThemeColor } from "./theme-schema.ts";
 
 export type ColorMode = ColorDepth;
-export type ThemeBg =
-	| "selectedBg"
-	| "userMessageBg"
-	| "customMessageBg"
-	| "toolPendingBg"
-	| "toolSuccessBg"
-	| "toolErrorBg"
-	| "workbenchSurface"
-	| "toolDiffAddedBg"
-	| "toolDiffRemovedBg"
-	| "codeBlockBg"
-	| "codeBlockActiveBg"
-	| "inlineCodeBg"
-	| "selectionBg";
-
-export type ThemeColor =
-	| "accent"
-	| "border"
-	| "borderAccent"
-	| "borderMuted"
-	| "success"
-	| "error"
-	| "warning"
-	| "muted"
-	| "dim"
-	| "text"
-	| "thinkingText"
-	| "userMessageText"
-	| "customMessageText"
-	| "customMessageLabel"
-	| "toolTitle"
-	| "toolOutput"
-	| "mdHeading"
-	| "mdLink"
-	| "mdLinkUrl"
-	| "mdCode"
-	| "mdCodeBlock"
-	| "mdCodeBlockBorder"
-	| "mdQuote"
-	| "mdQuoteBorder"
-	| "mdHr"
-	| "mdListBullet"
-	| "mdBold"
-	| "mdItalic"
-	| "mdReference"
-	| "toolDiffAdded"
-	| "toolDiffRemoved"
-	| "toolDiffContext"
-	| "syntaxComment"
-	| "syntaxKeyword"
-	| "syntaxFunction"
-	| "syntaxVariable"
-	| "syntaxString"
-	| "syntaxNumber"
-	| "syntaxType"
-	| "syntaxOperator"
-	| "syntaxPunctuation"
-	| "thinkingOff"
-	| "thinkingMinimal"
-	| "thinkingLow"
-	| "thinkingMedium"
-	| "thinkingHigh"
-	| "thinkingXhigh"
-	| "bashMode";
+export type { ThemeBg, ThemeColor };
 
 /** Structural surface contract implemented by `presentation/theme-model.ts`'s `Theme` class. */
 export interface ThemeContract {

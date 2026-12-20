@@ -534,7 +534,8 @@ export function xaiUsageSnapshot(usage: XaiAccountUsage): Omit<AccountUsageSnaps
 				: "usage";
 	const resetsAt = usage.resetsAt ?? usage.billingPeriodEnd;
 	const details: string[] = [];
-	if (usage.subscriptionTier) details.push(`tier ${usage.subscriptionTier}`);
+	const tier = providerText(usage.subscriptionTier ?? "");
+	if (tier) details.push(`tier ${tier}`);
 	if (usage.onDemandEnabled !== undefined) details.push(`on-demand ${usage.onDemandEnabled ? "enabled" : "disabled"}`);
 	if (usage.onDemandUsedCents !== undefined) details.push(`on-demand ${usd(usage.onDemandUsedCents / 100)} used`);
 	if (usage.onDemandCapCents !== undefined) details.push(`on-demand cap ${usd(usage.onDemandCapCents / 100)}`);

@@ -1,9 +1,25 @@
 ## [Unreleased]
 
+### Added
+
+- Node SDK hosts can parse, compile, and run an orchestrator profile with their own agent callbacks using `runCompiledOrchestratorProfile`. See the [SDK example](https://github.com/Caupulican/pi-adaptative/blob/main/packages/coding-agent/docs/sdk.md#running-an-orchestrator-profile-in-a-host-application).
+
+### Changed
+
+- Custom orchestrator profiles must pair `requireIndependentVerification: true` with a `verificationAgentId` that names a verifier. Verifiers cannot require another verifier. Run `/orchestrator list` to check for skipped profiles.
+
 ### Fixed
 
 - The usage dashboard now combines account and response readings, hides expired windows and holds, and shows the reading age during failed or pending refreshes.
 - Command Code shows a remaining monthly balance without assuming 0% usage when the allowance and spend are unknown.
+- Cancelling a Command Code request interrupts a stalled response body. xAI tier labels are sanitized for display.
+- A usage reset stays with the account and credit you confirmed, even if you change accounts while it finishes. Escape dismisses the progress view after confirmation.
+- Daily usage counts overlapping live and archived receipts once. Pi upgrades the local usage index to version 2 and leaves saved sessions intact. Older Pi versions read the session files directly after a downgrade, which can take longer.
+- Warm prompts survive idle notifications. Queued skill changes apply once, and late responses cannot overwrite a newer request's cache state.
+- Named orchestrator profiles respect explicit model choices, worker limits, and independent review across retries. Reloads and project trust changes refresh the active profile.
+- System One shares matching reviews, bounds stalled requests, and attributes a late charge to the original work.
+- Cowork blocks and pauses survive reopening a saved session. Closing a window keeps review active. A second process cannot take over a live review bridge.
+- Floating selectors restore focus on dismissal. Chart previews validate their data before writing files, and cancelling a flow film stops further rendering.
 
 ## [0.105.43] - 2026-12-20
 

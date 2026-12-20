@@ -42,7 +42,7 @@ import type { DeliveryState, SessionOperatorProjection } from "./operator-projec
 import type { AdaptationProjection } from "./operator-projection/types.ts";
 import type { PromptSubmissionController } from "./prompt-submission-controller.ts";
 import type { PromptTemplate } from "./prompt-templates.ts";
-import { resolveProviderAccountKey } from "./provider-admission/account-key.ts";
+import { effectiveAccountKey } from "./provider-admission/account-key.ts";
 import { engageEmergencyStop, liftEmergencyStop } from "./provider-admission/emergency-stop.ts";
 import { buildProviderLoadView, type ProviderLoadView } from "./provider-admission/load-view.ts";
 import type { RestoredUsageWait } from "./provider-admission/usage-reset-resume.ts";
@@ -204,14 +204,13 @@ export class AgentSession extends AgentSessionDelegationFacade {
 		);
 	}
 
-	/** Clears recorded exhaustions and usage-window limits after redeeming a subscription reset. */
-	noteSubscriptionUsageReset(provider: string): void {
+	/** Immediate notifications apply to the current account. Async redemptions must supply the captured key. */
+	noteSubscriptionUsageReset(provider: string, expectedAccountKey?: string): void {
+		const accountKey = effectiveAccountKey(this._modelRegistry.authStorage, provider, this._modelRegistry);
+		if (expectedAccountKey !== undefined && expectedAccountKey !== accountKey) return;
 		this._foregroundRecovery.clearProviderExhaustion(provider);
-		this._providerLimitStore.clear(resolveProviderAccountKey(this._modelRegistry.authStorage, provider), [
-			"usage_window",
-			"rate_limit",
-		]);
-		this._usageReset.noteUsageReset(provider);
+		this._providerLimitStore.clear(accountKey, ["usage_window", "rate_limit"]);
+		this._usageReset.noteUsageReset(provider, accountKey);
 	}
 
 	/** Owner-screen confirmation; absent when no host UI is bound. */

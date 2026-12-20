@@ -145,6 +145,15 @@ describe("Command Code usage snapshot projection", () => {
 		).toMatchObject([{ id: "monthly", usedPercent: 100 }]);
 	});
 
+	it("keeps xAI tier labels on one line and omits empty labels after cleanup", () => {
+		expect(xaiUsageSnapshot({ subscriptionTier: " \u001b[31mSuper\nGrok\u001b[0m " }).details).toEqual([
+			"tier Super Grok",
+		]);
+		expect(xaiUsageSnapshot({ subscriptionTier: "\n\u001b[0m", onDemandEnabled: false }).details).toEqual([
+			"on-demand disabled",
+		]);
+	});
+
 	it("surfaces xAI subscriptionTier, maps protobuf periodType enums, and falls back to billingPeriodEnd for resetsAt", () => {
 		const end = Date.parse("2027-01-01T00:00:00.000Z");
 		expect(

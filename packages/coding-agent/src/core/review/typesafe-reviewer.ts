@@ -10,8 +10,9 @@ import {
 	RequestSpendRefusal,
 } from "../../kernel/cost-contracts.ts";
 import { choiceProbability } from "../../kernel/decision/thresholds.ts";
+import { awaitPreflight, awaitWithSignal } from "../../kernel/preflight.ts";
 import { classifyFailure } from "../../kernel/reliability/index.ts";
-import { sha256Hex } from "../../kernel/utils/sha256.ts";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import type { CredentialExposureBoundary } from "../secrets/credential-exposure-guard.ts";
 import { redactCredentialContent } from "../secrets/credential-model-content.ts";
 import { redactTypeSafeKeys, TYPESAFE_API_CREDENTIAL } from "../security/secret-text.ts";
@@ -56,64 +57,45 @@ type PooledRequestInit = RequestInit & { dispatcher?: Undici.Dispatcher };
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 256 * 1024;
 
-interface CoalescedEntry<T> {
+interface CoalescedEntry {
 	readonly controller: AbortController;
-	readonly promise: Promise<T>;
+	readonly promise: Promise<SystemOneEvaluationRecord>;
 	waiters: number;
 }
 
-const coalescedInFlight = new Map<string, CoalescedEntry<unknown>>();
-
-function abortError(signal: AbortSignal): unknown {
-	return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
-}
-
-function coalesceWithSignal<T>(
+function coalesceWithSignal(
+	inFlight: Map<string, CoalescedEntry>,
 	key: string,
 	signal: AbortSignal | undefined,
-	fn: (sharedSignal: AbortSignal) => Promise<T>,
-): Promise<T> {
-	if (signal?.aborted) return Promise.reject(abortError(signal));
-	let entry = coalescedInFlight.get(key) as CoalescedEntry<T> | undefined;
+	execute: (sharedSignal: AbortSignal) => Promise<SystemOneEvaluationRecord>,
+): Promise<SystemOneEvaluationRecord> {
+	signal?.throwIfAborted();
+	let entry = inFlight.get(key);
 	if (!entry) {
 		const controller = new AbortController();
-		const created: CoalescedEntry<T> = {
-			controller,
-			waiters: 0,
-			promise: Promise.resolve()
-				.then(() => fn(controller.signal))
-				.finally(() => {
-					if (coalescedInFlight.get(key) === created) coalescedInFlight.delete(key);
-				}),
-		};
-		coalescedInFlight.set(key, created);
-		entry = created;
+		const promise = Promise.resolve()
+			.then(() => {
+				controller.signal.throwIfAborted();
+				return execute(controller.signal);
+			})
+			.finally(() => {
+				if (inFlight.get(key)?.promise === promise) inFlight.delete(key);
+			});
+		entry = { controller, promise, waiters: 0 };
+		inFlight.set(key, entry);
 	}
-	const active = entry;
-	active.waiters++;
-	let released = false;
-	const release = (aborted: boolean, reason?: unknown) => {
-		if (released) return;
-		released = true;
-		if (--active.waiters <= 0 && aborted && !active.controller.signal.aborted) active.controller.abort(reason);
+	const shared = entry;
+	shared.waiters++;
+	if (!signal) return shared.promise;
+	// Leave synchronously, before the queued dispatch or another waiter can join this flight.
+	const leave = () => {
+		if (--shared.waiters === 0 && inFlight.get(key) === shared) {
+			inFlight.delete(key);
+			shared.controller.abort(signal.reason);
+		}
 	};
-	if (!signal) return active.promise.finally(() => release(false));
-	return new Promise<T>((resolve, reject) => {
-		const onAbort = () => {
-			release(true, signal.reason);
-			reject(abortError(signal));
-		};
-		const settle = (done: () => void) => {
-			signal.removeEventListener("abort", onAbort);
-			release(false);
-			done();
-		};
-		signal.addEventListener("abort", onAbort, { once: true });
-		active.promise.then(
-			(v) => settle(() => resolve(v)),
-			(e) => settle(() => reject(e)),
-		);
-	});
+	signal.addEventListener("abort", leave, { once: true });
+	return awaitWithSignal(shared.promise, signal).finally(() => signal.removeEventListener("abort", leave));
 }
 
 function requestDeadline(ms: number, signal?: AbortSignal) {
@@ -127,6 +109,11 @@ function requestDeadline(ms: number, signal?: AbortSignal) {
 			combined.cleanup();
 		},
 	};
+}
+
+function closeUnreadBody(response: Response): Response {
+	void response.body?.cancel().catch(() => {});
+	return response;
 }
 
 type ReviewerInputs = { review: ReviewInput; evaluation: EvaluationInput };
@@ -254,6 +241,7 @@ export class SystemOneReviewer {
 	readonly requestLifecycle = true;
 	readonly requestBudget = true;
 	private readonly deps: SystemOneReviewerDeps;
+	private readonly inFlight = new Map<string, CoalescedEntry>();
 	private readonly driver: SystemOneProviderDriver;
 	private verified?: { provider: string; key: string };
 
@@ -298,7 +286,8 @@ export class SystemOneReviewer {
 	}
 
 	async status(signal?: AbortSignal) {
-		const { driver, model, key, setup, disabled } = await this.connection();
+		const { driver, model, key, setup, disabled } = await awaitPreflight(() => this.connection(), signal);
+		signal?.throwIfAborted();
 		const providerName = driver.displayName;
 		const capabilities = {
 			images: Boolean(driver.visionModel),
@@ -334,7 +323,8 @@ export class SystemOneReviewer {
 					const dispatcher = getTypeSafeDispatcher(modelsEndpoint);
 					if (dispatcher) init.dispatcher = dispatcher;
 				}
-				const response = await (this.deps.fetch ?? fetch)(modelsEndpoint, init);
+				const pending = (this.deps.fetch ?? fetch)(modelsEndpoint, init).then(closeUnreadBody);
+				const response = await awaitWithSignal(pending, combined.signal);
 				if (response.ok) {
 					this.verified = { provider: driver.id, key };
 				} else if (this.authenticationRejected(response.status, driver.id, key)) {
@@ -448,13 +438,15 @@ export class SystemOneReviewer {
 		meta?: SystemOneEvaluationMeta,
 		snapshotValidated = false,
 	): Promise<SystemOneEvaluationRecord> {
-		const evaluationId = randomUUID();
-		const initiatingOrigin = origin ?? this.captureUsageOrigin();
-		const capturedOrigin = initiatingOrigin
-			? Object.freeze({ ...initiatingOrigin, operationId: initiatingOrigin.operationId ?? evaluationId })
-			: undefined;
-		signal?.throwIfAborted();
-		const { driver, model: scalarModel, key, setup, disabled } = await this.connection();
+		const source = origin ?? this.captureUsageOrigin();
+		const initiatingOrigin = source && { ...source };
+		const {
+			driver,
+			model: scalarModel,
+			key,
+			setup,
+			disabled,
+		} = await awaitPreflight(() => this.connection(), signal);
 		if (disabled) throw new SystemOneDisabledError();
 		const vision =
 			snapshot.assets !== undefined || Object.values(snapshot.questions).some((question) => question.type === "box");
@@ -465,8 +457,10 @@ export class SystemOneReviewer {
 				`${driver.displayName} image evaluation is unsupported; configure TypeSafe explicitly for vision`,
 			);
 		const model = vision ? driver.visionModel! : scalarModel;
-		signal?.throwIfAborted();
-		const sensitiveValues = (await this.deps.credentialBoundary?.getSensitiveValues?.()) ?? [];
+		const sensitiveValues = await awaitPreflight(
+			() => Promise.resolve(this.deps.credentialBoundary?.getSensitiveValues?.() ?? []),
+			signal,
+		);
 		signal?.throwIfAborted();
 		const providerName = driver.displayName;
 		const endpoint = this.deps.endpoint ?? driver.decisionsEndpoint;
@@ -514,7 +508,12 @@ export class SystemOneReviewer {
 		const imageRequest = vision ? await encodeSystemOneImageRequest(safeRequest) : undefined;
 		signal?.throwIfAborted();
 		const requestSha256 = sha256Hex(body);
+		const deadlineMs = resolveSystemOneDeadlineMs(meta?.tier ?? "gating", meta?.timeoutMs);
 		const execute = async (execSignal: AbortSignal | undefined): Promise<SystemOneEvaluationRecord> => {
+			const evaluationId = randomUUID();
+			const capturedOrigin = initiatingOrigin
+				? Object.freeze({ ...initiatingOrigin, operationId: initiatingOrigin.operationId ?? evaluationId })
+				: undefined;
 			const receipts: SystemOneReceipt[] = [];
 			// A receipt the sink does not record stays unrecorded for its owner to retry; the answer it priced is still returned.
 			const recordReceipt = (lease: SystemOneUsageLease, payload: TypeSafeUsageReceipt): SystemOneReceipt => {
@@ -535,7 +534,6 @@ export class SystemOneReviewer {
 					payload,
 				};
 			};
-			const deadlineMs = resolveSystemOneDeadlineMs(meta?.tier ?? "gating", meta?.timeoutMs);
 			const combined = requestDeadline(deadlineMs, execSignal);
 			const started = Date.now();
 			let attempts = 0;
@@ -562,16 +560,22 @@ export class SystemOneReviewer {
 						if (unmeasuredAttempt) budget?.fail("A previous semantic attempt has no valid priced usage.");
 						budget?.assertAffordable(projectTypeSafeRequestCost(driver.id, request.model, body));
 						const receiptId = `${evaluationId}:${attempts + 1}`;
-						if ((budget || onRequestAdmitted) && lease?.beginRequest && capturedOrigin) {
-							lease.beginRequest({
-								requestId: receiptId,
-								provider: driver.id,
-								model: request.model,
-								origin: capturedOrigin,
-								startedAt: new Date().toISOString(),
-							});
+						const dispatchedAt = Date.now();
+						const reserveRequest = (phase?: "dispatched") => {
+							if (!lease?.beginRequest || !capturedOrigin) return;
+							lease.beginRequest(
+								{
+									requestId: receiptId,
+									provider: driver.id,
+									model: request.model,
+									origin: capturedOrigin,
+									startedAt: new Date(dispatchedAt).toISOString(),
+								},
+								phase,
+							);
 							unresolvedRequestId = receiptId;
-						}
+						};
+						if (budget || onRequestAdmitted) reserveRequest();
 						try {
 							budget?.beginRequest(receiptId);
 							onRequestAdmitted?.(receiptId);
@@ -592,7 +596,48 @@ export class SystemOneReviewer {
 						raw = undefined;
 						const attempt: SystemOneTransportAttempt = { attempt: attempts };
 						transportAttempts.push(attempt);
-						let response: Response;
+						const consume = async (response: Response, late = false) => {
+							if (!response.body) throw new Error(`Empty ${providerName} response`);
+							const settlement = late ? requestDeadline(deadlineMs) : undefined;
+							let responseBytes: Buffer;
+							try {
+								responseBytes = await readBoundedResponse(
+									response,
+									MAX_RESPONSE_BYTES,
+									() => new Error(`${providerName} response exceeds 256 KiB`),
+									settlement?.signal ?? combined.signal,
+								);
+							} finally {
+								settlement?.cleanup();
+							}
+							const decoded = decodeReviewResponse(responseBytes.toString("utf8"), key, redact);
+							// Valid usage is priced and recorded even for a rejected body: the provider charged for it.
+							const reportedUsage = getEvaluationUsage(decoded.raw);
+							if (reportedUsage) {
+								const priced = priceTypeSafeUsage(driver.id, request.model, reportedUsage);
+								if (priced.costStatus === "catalog_priced") {
+									if (!late) unmeasuredAttempt = false;
+									budget?.record(receiptId, priced.usage.cost.total, priced.usage.totalTokens);
+								}
+								if (lease) {
+									const receipt = recordReceipt(lease, {
+										...priced,
+										receiptId,
+										provider: driver.id,
+										model: request.model,
+										attempt: attempt.attempt,
+										...(capturedOrigin ? { origin: capturedOrigin } : {}),
+									});
+									if (!late) receipts.push(receipt);
+									if (receipt.status === "unrecorded")
+										budget?.fail("Semantic usage persistence is not confirmed.");
+								}
+							}
+							return decoded;
+						};
+						let pending: Promise<Response> | undefined;
+						let response: Response | undefined;
+						let decoded: ReturnType<typeof decodeReviewResponse>;
 						try {
 							const init: PooledRequestInit = {
 								method: "POST",
@@ -609,8 +654,23 @@ export class SystemOneReviewer {
 								const dispatcher = getTypeSafeDispatcher(endpoint);
 								if (dispatcher) init.dispatcher = dispatcher;
 							}
-							response = await (this.deps.fetch ?? fetch)(endpoint, init);
+							pending = (this.deps.fetch ?? fetch)(endpoint, init);
+							response = await awaitWithSignal(pending, combined.signal);
+							attempt.status = response.status;
+							decoded = await consume(response);
 						} catch (error) {
+							if (pending && combined.signal?.aborted) {
+								// A late response may settle its charge, but never publish a verdict or trigger retry.
+								if (!response) {
+									const settlement = lease
+										? pending.then((late) => consume(late, true))
+										: pending.then(closeUnreadBody);
+									void settlement.catch(() => {});
+								}
+								if (!unresolvedRequestId) reserveRequest("dispatched");
+								throw error;
+							}
+							if (response) throw error;
 							const failure = classifyFailure({
 								message: error instanceof Error ? error.message : String(error),
 								aborted: combined.signal?.aborted,
@@ -625,38 +685,8 @@ export class SystemOneReviewer {
 								headers: undefined,
 							});
 						}
-						attempt.status = response.status;
-						if (!response.body) throw new Error(`Empty ${providerName} response`);
-						const responseBytes = await readBoundedResponse(
-							response,
-							MAX_RESPONSE_BYTES,
-							() => new Error(`${providerName} response exceeds 256 KiB`),
-						);
-						const decoded = decodeReviewResponse(responseBytes.toString("utf8"), key, redact);
 						raw = decoded.raw;
 						attempt.response = raw;
-						// Valid usage is priced and recorded even for a rejected body: the provider charged for it.
-						const reportedUsage = getEvaluationUsage(raw);
-						if (reportedUsage) {
-							const priced = priceTypeSafeUsage(driver.id, request.model, reportedUsage);
-							if (priced.costStatus === "catalog_priced") {
-								unmeasuredAttempt = false;
-								budget?.record(receiptId, priced.usage.cost.total, priced.usage.totalTokens);
-							}
-							if (lease) {
-								const receipt = recordReceipt(lease, {
-									...priced,
-									receiptId,
-									provider: driver.id,
-									model: request.model,
-									attempt: attempts,
-									...(capturedOrigin ? { origin: capturedOrigin } : {}),
-								});
-								receipts.push(receipt);
-								if (receipt.status === "unrecorded")
-									budget?.fail("Semantic usage persistence is not confirmed.");
-							}
-						}
 						if (unmeasuredAttempt) budget?.fail("A semantic response has no valid priced usage.");
 						budget?.endRequest(receiptId);
 						try {
@@ -750,10 +780,9 @@ export class SystemOneReviewer {
 			}
 		};
 		if (!vision && !budget && !onRequestAdmitted && !onResponse) {
-			const coalesceKey = prepared?.programHash
-				? `${endpoint}\0${prepared.programHash}\0${prepared.stateHash}`
-				: `${endpoint}\0${requestSha256}`;
-			return coalesceWithSignal(coalesceKey, signal, (sharedSignal) => execute(sharedSignal));
+			// Only share the same wire request under the same account, usage owner and deadline.
+			const coalesceKey = sha256Json([driver.id, endpoint, key, requestSha256, initiatingOrigin, deadlineMs]);
+			return coalesceWithSignal(this.inFlight, coalesceKey, signal, execute);
 		}
 		return execute(signal);
 	}

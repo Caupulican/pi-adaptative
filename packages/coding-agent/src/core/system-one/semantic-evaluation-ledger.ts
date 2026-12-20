@@ -8,9 +8,14 @@
 import { singleLinePreview } from "@caupulican/pi-ai";
 import type { SemanticEvaluationOccupancy, SemanticEvaluationScope } from "../../kernel/decision/engine.ts";
 import type { DecisionEvaluation } from "../../kernel/decision/evaluation.ts";
-import { type NoulBand, type NoulDirection, noulBand } from "../../kernel/decision/noul.ts";
+import { type NoulBand, noulBand } from "../../kernel/decision/noul.ts";
 import type { Consequence } from "../../kernel/decision/primitives.ts";
-import { choiceProbability, choiceRunnerUp, YES_NO_BANDS, type YesNoFamily } from "../../kernel/decision/thresholds.ts";
+import { choiceProbability, choiceRunnerUp, YES_NO_BANDS } from "../../kernel/decision/thresholds.ts";
+import type {
+	SemanticDecisionTrace,
+	SemanticTraceJudgment,
+	SemanticTraceReading,
+} from "../../kernel/l2a-policy-ports.ts";
 import type { SystemOneReceipt } from "../review/system-one-review-port.ts";
 import { findPackForCheckpoint } from "../steering/programs.ts";
 import type { SteeringCertificate } from "../steering/types.ts";
@@ -91,53 +96,12 @@ export interface SemanticEvaluationRecord extends SemanticEvaluationStart {
 	readonly trace?: SemanticDecisionTrace;
 }
 
-/** A code gate on the way to a decision: what it read, and whether it was the one that decided. */
-export interface SemanticTraceGate {
-	readonly id: string;
-	readonly result: string;
-	readonly decided: boolean;
-}
-
-/** One System One judgment as code read it. */
-export interface SemanticTraceJudgment {
-	readonly id: string;
-	readonly kind: "yes_no" | "choice" | "score" | "set";
-	/** Yes/no: P(true). Choice: P(chosen option). Score: the boundary mass the decision read. */
-	readonly p?: number;
-	/** What the reading settled: a noul band, a Choice act reading, a Score reading, or `unasked`. */
-	readonly band?: string;
-	readonly selected?: string;
-	readonly runnerUp?: { readonly option: string; readonly p: number };
-	/** This judgment drove the result. */
-	readonly drove?: boolean;
-	/**
-	 * Yes/no: the family whose cuts the consumer read it under, and the end it required. With `p` they let a
-	 * changed cut re-decide the row offline; `band` is then the consumer's band, not the engine's default.
-	 */
-	readonly family?: YesNoFamily;
-	readonly direction?: NoulDirection;
-}
-
-/** How a consumer reads one yes/no judgment: the family's cuts and the end it requires. */
-export interface SemanticTraceReading {
-	readonly family: YesNoFamily;
-	readonly direction: NoulDirection;
-}
-
-/**
- * One decision, diagnosable: the gates code applied, the judgments with their probabilities (which one
- * drove it), and the code-computed facts. With it "was the judgment wrong, or the rule?" has an answer.
- */
-export interface SemanticDecisionTrace {
-	readonly decision: string;
-	readonly gates?: readonly SemanticTraceGate[];
-	readonly judgments?: readonly SemanticTraceJudgment[];
-	readonly facts?: readonly string[];
-	/** The ordered decision exit that fired (for example `steer`, `doubt`, `sound`, `proceed`, `confirm`). */
-	readonly exit?: string;
-	/** The judgments were reused (a certificate or answer cache), not asked again. */
-	readonly cached?: boolean;
-}
+export type {
+	SemanticDecisionTrace,
+	SemanticTraceGate,
+	SemanticTraceJudgment,
+	SemanticTraceReading,
+} from "../../kernel/l2a-policy-ports.ts";
 
 export const TRACE_LIMITS = Object.freeze({ gates: 8, judgments: 16, facts: 8, text: 120 });
 

@@ -98,6 +98,9 @@ interface AgentSession {
   cycleModel(): Promise<ModelCycleResult | undefined>;
   cycleThinkingLevel(): Promise<ThinkingLevel | undefined>;
 
+  // Notify Pi of an observed reset. For an async redemption, pass the account key captured at confirmation.
+  noteSubscriptionUsageReset(provider: string, expectedAccountKey?: string): void;
+
   // State access
   agent: Agent;
   model: Model | undefined;
@@ -204,6 +207,61 @@ unsubscribe();
 session = runtime.session;
 unsubscribe = session.subscribe(() => {});
 ```
+
+### Running an orchestrator profile in a host application
+
+Use `parseOrchestratorProfileV2` on a decoded JSON object, then compile the validated profile. The Node SDK can run that profile independently of an `AgentSession`. It leaves the session's active `/orchestrator` setting unchanged.
+
+This example transfers a topic between two agents using a local callback. It makes no model or network calls.
+
+```typescript
+import {
+  compileOrchestratorProfile,
+  parseOrchestratorProfileV2,
+  runCompiledOrchestratorProfile,
+} from "@caupulican/pi-adaptative";
+
+const defaults = {
+  modelPolicy: {
+    mode: "fixed",
+    candidates: [{ provider: "host", modelId: "example", thinkingLevel: "off" }],
+  },
+  capabilities: [],
+  toolNames: [],
+};
+const profile = compileOrchestratorProfile(parseOrchestratorProfileV2({
+  schemaVersion: 2,
+  profileId: "review",
+  name: "Review",
+  description: "Send a topic to a reviewer",
+  entryAgent: "planner",
+  maxHandoffs: 1,
+  agents: {
+    planner: { ...defaults, role: "planner", description: "Choose a topic", allowedHandoffs: ["reviewer"] },
+    reviewer: { ...defaults, role: "verifier", description: "Receive the topic", allowedHandoffs: [] },
+  },
+}));
+
+const result = await runCompiledOrchestratorProfile({
+  profile,
+  input: "Session recovery",
+  runAgentTurn: async ({ agent, messages, contextVariables }) => {
+    if (agent.id === "planner") {
+      return { toolCalls: [{
+        name: "handoff",
+        arguments: { target: "reviewer", contextPatch: { topic: messages[0]!.content } },
+      }] };
+    }
+    return { text: `Ready to review ${contextVariables.topic}` };
+  },
+});
+if (result.error) throw new Error(result.error.message);
+console.log(result.finalText);
+```
+
+The runner enforces allowed transfer targets, handoff and turn limits, and a 64 KiB limit on shared JSON context. A call can lower the profile's `maxHandoffs` and each agent's effective turn limit with `maxTurnsPerAgent`. Pass an `AbortSignal` as `signal` to stop scheduling work. Callbacks should honor that signal to cancel work they have already started. The result includes the events, transfer records and final context snapshot.
+
+Your host supplies `runAgentTurn` and chooses any models it calls. It also enforces provider independence, review requirements, costs and permissions. A profile grants no access by itself. Only built-in transfers run without an `executeTool` callback. For ordinary tools, authorize each request in that callback and return a `contextPatch` for shared changes. Direct writes to the store invalidate the pending turn. If you omit the callback, an ordinary tool request produces an error event with code `unknown_tool` and feedback to the agent.
 
 ### Prompting and Message Queueing
 
@@ -1209,6 +1267,15 @@ createAgentSession
 createAgentSessionRuntime
 prepareAgentSessionRuntime
 AgentSessionRuntime
+
+// Host-managed profiles
+parseOrchestratorProfileV2
+compileOrchestratorProfile
+runCompiledOrchestratorProfile
+type OrchestratorProfileV2
+type CompiledOrchestratorProfile
+type ExecutionProfileRunOptions
+type ExecutionRunResult
 
 // Auth and Models
 AuthStorage

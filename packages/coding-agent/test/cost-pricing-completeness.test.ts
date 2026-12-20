@@ -1,7 +1,8 @@
 import { mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { projectHistoricalAccounting } from "../src/core/cost/accounting-projection.ts";
 import {
 	accumulateCurrentSessionCostsFromEntries,
 	aggregateCurrentSessionCostsFromEntries,
@@ -11,6 +12,7 @@ import {
 import {
 	aggregateDailyUsageAsync,
 	aggregateDailyUsageFromEntries,
+	buildSessionUsageDeltas,
 	formatDailyUsageBreakdown,
 } from "../src/core/cost/daily-usage.ts";
 import { aggregateCumulativeUsageFromSessionEntries } from "../src/core/cost/session-usage.ts";
@@ -23,6 +25,12 @@ import {
 	type SemanticUsageReport,
 	SPAWNED_USAGE_CUSTOM_TYPE,
 } from "../src/core/cost/usage-records.ts";
+import {
+	openSqliteStore,
+	readSqliteUserVersion,
+	SESSION_USAGE_LEDGER_SCHEMA_VERSION,
+	SessionUsageLedger,
+} from "../src/core/storage/index.ts";
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
 import { createEmptyUsage } from "../src/kernel/usage.ts";
 
@@ -100,6 +108,196 @@ it("counts a live pending receipt once before and after its file and canonical r
 	expect(await expectDailyParity([semantic("earlier", 3)], [start])).toMatchObject({ sessions: 1, ownCost: 5 });
 });
 
+async function writeUsageArchive(directory: string, entries: SessionEntry[]): Promise<string> {
+	const file = join(directory, "archived.jsonl");
+	const recorded = new Date(window.startMs);
+	const header = { type: "session", id: "archived", timestamp: recorded.toISOString(), cwd: directory };
+	await writeFile(file, `${[header, ...entries].map((row) => JSON.stringify(row)).join("\n")}\n`);
+	await utimes(file, recorded, recorded);
+	return file;
+}
+
+it("deduplicates live and pending receipts only against the indexed sessions and time window actually counted", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "daily-usage-ledger-"));
+	const store = openSqliteStore({ databasePath: ":memory:" });
+	try {
+		const ledger = new SessionUsageLedger(store.database);
+		const shared = semantic("shared", 1) as Extract<SessionEntry, { type: "custom" }>;
+		shared.data = { reportId: shared.id, usage: (shared.data as SemanticUsageReport).usage, route: "proactivity" };
+		const priorDay = { ...semantic("prior", 2), timestamp: new Date(window.startMs - 1).toISOString() };
+		const archived = await writeUsageArchive(directory, [shared, priorDay]);
+		const worker = { ...semantic("current", 4), id: "worker", customType: SPAWNED_USAGE_CUSTOM_TYPE };
+		const live = {
+			filePath: join(directory, "live.jsonl"),
+			entries: [shared, semantic("prior", 2), worker, semantic("current", 8)],
+		};
+		const held = semantic("held", 16) as Extract<SessionEntry, { type: "custom" }>;
+		const pending = [{ ...(held.data as SemanticUsageReport), responseTimestamp: held.timestamp }];
+		const scan = () => aggregateDailyUsageAsync(directory, false, window, live, pending, ledger);
+		const expected = await scan();
+		expect(expected).toMatchObject({
+			ownCost: 27,
+			spawnedCost: 4,
+			reports: 1,
+			sessions: 2,
+			proactivityCost: 1,
+			modelUnknownTokens: 10,
+			modelUnknownOperations: 1,
+			apiEquivalentPartial: true,
+		});
+		expect(ledger.getSessionSource(archived)?.complete).toBe(true);
+		ledger.appendDeltas(buildSessionUsageDeltas("live", live.entries).deltas);
+		ledger.appendDeltas(buildSessionUsageDeltas("outside-scope", [held]).deltas);
+		const ids = ["semantic:shared", "semantic:prior", "semantic:current", "spawned:current", "semantic:held"];
+		expect(ledger.readWindowTotals(window, () => ["archived"], ids)?.includedEventIds).toEqual(
+			new Set(["semantic:shared"]),
+		);
+		expect(await scan()).toEqual(expected);
+		store.close();
+		// Losing access to the index must leave the authoritative file scan usable.
+		expect(await scan()).toEqual(expected);
+	} finally {
+		store.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+it("reads source certifications, charged IDs and totals from one snapshot after collecting live usage", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "daily-usage-snapshot-"));
+	const databasePath = join(directory, "ledger.sqlite");
+	const reader = openSqliteStore({ databasePath });
+	const writer = openSqliteStore({ databasePath });
+	try {
+		const ledger = new SessionUsageLedger(reader.database);
+		const concurrent = new SessionUsageLedger(writer.database);
+		const archived = await writeUsageArchive(directory, [semantic("archived", 1)]);
+		await aggregateDailyUsageAsync(directory, false, window, undefined, [], ledger);
+		const order: string[] = [];
+		const entries = [semantic("live", 2)];
+		const live = {
+			filePath: join(directory, "live.jsonl"),
+			get entries() {
+				order.push("live");
+				return entries;
+			},
+		};
+		const original = ledger.getSessionSource.bind(ledger);
+		vi.spyOn(ledger, "getSessionSource").mockImplementationOnce((file) => {
+			const source = original(file)!;
+			order.push(reader.database.isTransaction ? "snapshot" : "unprotected");
+			concurrent.appendDeltas(buildSessionUsageDeltas("archived", [semantic("live", 8)]).deltas);
+			return source;
+		});
+		const read = vi.spyOn(ledger, "readWindowTotals");
+		const result = await aggregateDailyUsageAsync(directory, false, window, live, [], ledger);
+		expect(order[0]).toBe("live");
+		expect(order.at(-1)).toBe("snapshot");
+		expect(concurrent.getSessionSource(archived)).toMatchObject({ complete: false, updatedAt: 0 });
+		expect(read).toHaveReturnedWith(expect.objectContaining({ ownCost: 1, includedEventIds: new Set() }));
+		expect(result).toMatchObject({ ownCost: 3, sessions: 2 });
+	} finally {
+		writer.close();
+		reader.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+it("retains receipts but isolates v2 certifications from an already-open v1 writer", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "daily-usage-upgrade-"));
+	const databasePath = join(directory, "ledger.sqlite");
+	const legacy = openSqliteStore({ databasePath });
+	const store = openSqliteStore({ databasePath });
+	try {
+		const entry = semantic("keep", 3);
+		const archived = await writeUsageArchive(directory, [entry]);
+		const scan = (ledger: SessionUsageLedger) =>
+			aggregateDailyUsageAsync(directory, false, window, undefined, [], ledger);
+		const original = new SessionUsageLedger(legacy.database);
+		const expected = await scan(original);
+		const source = original.getSessionSource(archived)!;
+		expect(source.complete).toBe(true);
+		// Restore v1's layout and keep its prepared statements alive across the other handle's upgrade.
+		legacy.database.exec(`
+			DROP TRIGGER session_usage_ledger_invalidate_v2;
+			DROP INDEX session_usage_ledger_certified_v2;
+			ALTER TABLE session_usage_ledger_sources_v2 RENAME TO session_usage_ledger_sessions;
+			CREATE INDEX session_usage_ledger_sessions_id ON session_usage_ledger_sessions (session_id);
+			PRAGMA user_version = 1;
+		`);
+		const certify = legacy.database.prepare(`
+			INSERT INTO session_usage_ledger_sessions VALUES (?, 'archived', ?, ?, 1, 0, ?)
+			ON CONFLICT(source_file) DO UPDATE SET complete = 1, updated_at = excluded.updated_at
+		`);
+		const append = legacy.database.prepare(`
+			INSERT OR IGNORE INTO session_usage_ledger (event_id, session_id, day_utc, occurred_at, model_key, kind, own_cost)
+			VALUES (?, 'archived', '2026-11-20', ?, '', 'semantic', 9)
+		`);
+		const upgraded = new SessionUsageLedger(store.database);
+		expect(readSqliteUserVersion(store.database)).toBe(SESSION_USAGE_LEDGER_SCHEMA_VERSION);
+		expect(upgraded.getSessionSource(archived)).toBeUndefined();
+		expect(upgraded.appendDeltas(buildSessionUsageDeltas("archived", [entry]).deltas)).toBe(0);
+		expect(await scan(upgraded)).toEqual(expected);
+		append.run("semantic:keep", window.startMs);
+		expect(new SessionUsageLedger(store.database).getSessionSource(archived)?.complete).toBe(true);
+		expect(() => openSqliteStore({ databasePath, schemaVersion: 1 })).toThrow(/Unsupported SQLite schema version/);
+		append.run("semantic:unexpected", window.startMs);
+		certify.run(archived, source.sourceSize, source.sourceMtimeMs, Date.now());
+		expect(upgraded.getSessionSource(archived)).toMatchObject({ complete: false, updatedAt: 0 });
+		expect(await scan(upgraded)).toEqual(expected);
+		expect(upgraded.getSessionSource(archived)?.complete).toBe(false);
+		const future = SESSION_USAGE_LEDGER_SCHEMA_VERSION + 1;
+		store.database.exec(`PRAGMA user_version = ${future}`);
+		expect(() => new SessionUsageLedger(store.database)).toThrow(/Unsupported SQLite schema version/);
+		expect(readSqliteUserVersion(store.database)).toBe(future);
+		expect(upgraded.getSessionSource(archived)?.complete).toBe(false);
+	} finally {
+		legacy.close();
+		store.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+it("keeps a reconciled worker breakdown from counting alongside the original parent charge", () => {
+	const store = openSqliteStore({ databasePath: ":memory:" });
+	try {
+		const ledger = new SessionUsageLedger(store.database);
+		const source = {
+			sourceFile: "parent.jsonl",
+			sessionId: "parent",
+			sourceSize: 512,
+			sourceMtimeMs: 1,
+			complete: true,
+			hasFragment: false,
+		};
+		const raw = semantic("receipt", 5) as Extract<SessionEntry, { type: "custom" }>;
+		const entry = { ...raw, customType: SPAWNED_USAGE_CUSTOM_TYPE };
+		const { usage, reportId } = entry.data as SemanticUsageReport;
+		const projected = projectHistoricalAccounting([entry], {
+			version: 1,
+			sessionId: source.sessionId,
+			source: { path: source.sourceFile, size: source.sourceSize, sha256: "0".repeat(64) },
+			createdAt: entry.timestamp,
+			groups: [
+				{
+					reportIds: [reportId],
+					evidence: [],
+					components: [{ usage, sourceId: "reply", timestamp: entry.timestamp }],
+				},
+			],
+		});
+		const index = (entries: readonly SessionEntry[]) =>
+			ledger.appendDeltas(buildSessionUsageDeltas(source.sessionId, entries).deltas, source);
+		index([entry]);
+		index([entry]);
+		expect(ledger.getSessionSource(source.sourceFile)?.complete).toBe(true);
+		index(projected);
+		expect(ledger.getSessionSource(source.sourceFile)?.complete).toBe(false);
+		expect(aggregateDailyUsageFromEntries(projected, window).spawnedCost).toBe(5);
+	} finally {
+		store.close();
+	}
+});
+
 it("counts bot overlap and replay once across cost readers while keeping history in its own id namespace", async () => {
 	const entry = semantic("job", 2) as Extract<SessionEntry, { type: "custom" }>;
 	const report = { ...(entry.data as SemanticUsageReport), route: "history_summary" as const };
@@ -145,6 +343,10 @@ it("counts bot overlap and replay once across cost readers while keeping history
 
 	// The earlier day owns the first three units, even when read after today's overlapping range.
 	const yesterday = { ...range(0, 3), timestamp: new Date(window.startMs - 1).toISOString() };
+	expect(buildSessionUsageDeltas("parent", [yesterday, { ...entry, data: report }])).toMatchObject({
+		hasRanged: true,
+		deltas: [{ ownCost: 0, spawnedCost: 2, historySummaryCost: 2, reports: 1 }],
+	});
 	expect(
 		await expectDailyParity([range(1, 5), yesterday], [{ ...report, responseTimestamp: entry.timestamp }]),
 	).toMatchObject({
@@ -153,6 +355,8 @@ it("counts bot overlap and replay once across cost readers while keeping history
 		historySummaryCost: 2,
 		reports: 2,
 		totalTokens: 12,
+		modelUnknownTokens: 2,
+		modelUnknownOperations: 1,
 	});
 });
 
@@ -221,6 +425,11 @@ it.each([undefined, 0])("distinguishes an absent receipt price from an explicit 
 	};
 	expect(computeSessionTaskAndModelMetrics({ entries: [entry] }).apiEquivalentPartial).toBe(costUsd === undefined);
 	expect(aggregateDailyUsageFromEntries([entry], window).apiEquivalentPartial === true).toBe(costUsd === undefined);
+	expect(buildSessionUsageDeltas("parent", [entry]).deltas[0]).toMatchObject({
+		apiEquivalentPartial: costUsd === undefined,
+		modelUnknownOperations: 0,
+		reports: 1,
+	});
 	expect(aggregateCurrentSessionCostsFromEntries([entry]).apiEquivalentPartial === true).toBe(costUsd === undefined);
 });
 

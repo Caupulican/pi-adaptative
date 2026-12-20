@@ -17,7 +17,11 @@ import {
 	type WorkerModelMoveReason,
 	workerModelMoveReason,
 } from "./worker-credential-health.ts";
-import type { ResolvedWorkerProfile, WorkerProfileResolver } from "./worker-profile-resolver.ts";
+import {
+	type ResolvedWorkerProfile,
+	verifierExcludeLeadModels,
+	type WorkerProfileResolver,
+} from "./worker-profile-resolver.ts";
 
 import type { WorkerRecoveryCoordinator, WorkerRetryScheduleResult } from "./worker-recovery-coordinator.ts";
 
@@ -48,14 +52,23 @@ export class WorkerModelFailover {
 	resolveContract(
 		contract: WorkerProfileExecutionContract,
 		attempt: AttemptRuntimeState | undefined,
+		peerProviders?: readonly string[],
 	): ReturnType<WorkerProfileResolver["resolveContract"]> {
 		const hold = this.ports.runModelHold;
+		if (attempt && contract.profile.role === "verifier" && !peerProviders?.length) {
+			const snapshot = this.ports.snapshot();
+			const task = snapshot.tasks[attempt.taskId]?.task;
+			peerProviders = verifierExcludeLeadModels(snapshot.attempts, task ?? {}, attempt).map(
+				(model) => model.provider,
+			);
+		}
 		return this.ports
 			.resolver()
 			.resolveContract(
 				contract,
 				attempt ? this.ports.unfitFor(attempt.attemptId) : undefined,
 				attempt && hold ? (model) => hold(attempt, this.ports.snapshot(), model) : undefined,
+				peerProviders,
 			);
 	}
 

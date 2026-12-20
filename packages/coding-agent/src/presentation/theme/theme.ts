@@ -5,11 +5,11 @@ import { Compile } from "typebox/compile";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { getCustomThemesDir, getThemesDir } from "../../core/storage/runtime-config.ts";
 import { registerThemeLoaderPort } from "../../kernel/presentation-contracts.ts";
+import { type ColorValue, isThemeBackground, type ThemeJson, ThemeJsonSchema } from "../../kernel/theme-schema.ts";
 import { ansi256ToHex } from "../../utils/ansi-colors.ts";
 import { closeWatcher, watchWithErrorHandler } from "../../utils/fs-watch.ts";
 import { stripBom } from "../../utils/text.ts";
 import { type ColorMode, hexToRgb, setGlobalTheme, Theme, type ThemeBg, type ThemeColor } from "../theme-model.ts";
-import { type ColorValue, isThemeBackground, type ThemeJson, ThemeJsonSchema } from "./theme-schema.ts";
 
 const BUILTIN_THEME_NAMES = new Set(["dark", "light", "matrix-machine"]);
 

@@ -12,14 +12,19 @@ import type { AgentEvent, AgentMessage } from "../kernel/types.ts";
 import type { FailureCorpusRecorder } from "./failure-corpus.ts";
 import { ForegroundSubmission, type ForegroundSubmissionLease } from "./foreground-submission.ts";
 import { FOREGROUND_WAIT_OVERDUE_MS, watchForegroundWait } from "./foreground-wait.ts";
-import { HARNESS_NOTICE_CUSTOM_TYPE } from "./harness-notice.ts";
 import type { IcmTurnCoordinator } from "./memory/continuous-chat-turn-coordinator.ts";
 import type { ModelRouterFailoverStatus } from "./model-router/status.ts";
 import type { BillingFailoverControllerDeps } from "./models/billing-failover-controller.ts";
 import { BillingFailoverController, ExhaustedProviderRegistry } from "./models/billing-failover-controller.ts";
 import type { ModelRegistry } from "./models/model-registry.ts";
 import { RunToolManifests } from "./operator-projection/tool-manifest.ts";
-import { type ForegroundOrdinaryWork, ordinaryOpening, reviewForegroundStop } from "./ordinary-work-settlement.ts";
+import {
+	type ForegroundOrdinaryWork,
+	ordinaryOpening,
+	reviewForegroundStop,
+	settleCompletionHold,
+} from "./ordinary-work-settlement.ts";
+import type { CompletionHold } from "./policy-engine/deterministic-gate.ts";
 import type { AutonomySettings, FailoverSettings } from "./settings/settings-schema.ts";
 import { isForegroundOriginAuthorized, RunTurnOrigin, turnOriginOf } from "./turn-origin.ts";
 import { runAsyncReleaseSteps, runReleaseSteps } from "./util/resource-release.ts";
@@ -54,7 +59,7 @@ type ForegroundRecoveryEvent =
 
 type ForegroundRoundDecision =
 	| { kind: "recover" | "runtime" | "unauthorized" }
-	| { kind: "ordinary"; message: AgentMessage }
+	| { kind: "ordinary"; message?: AgentMessage }
 	| { kind: "stop"; reason?: "runtime" | "usage" };
 
 /** Ephemeral authority for accepting input; borrowed runtime work remains the caller's responsibility. */
@@ -125,7 +130,7 @@ export interface ForegroundRecoveryControllerDeps
 	isCompacting?: () => boolean;
 	isExtendedBusy?: () => boolean;
 	hasPendingIdleContinuation?: () => boolean;
-	readonly checkCompletionPolicy?: () => { readonly allowed: boolean; readonly summary?: string } | undefined;
+	readonly checkCompletionPolicy?: (submission?: ForegroundSubmissionLease) => CompletionHold | undefined;
 }
 
 /** Owns the complete logical foreground run plus retry/failover/compaction recovery ordering. */
@@ -929,13 +934,17 @@ export class ForegroundRecoveryController {
 			};
 			chatTurn?.markStart(mode === "continue" ? this.continuationStartOf() : this.promptStartOf(messages));
 			const opening = mode === "continue" ? [] : [messages ?? []].flat();
-			const ownerOpening = ordinaryOpening(
+			const ownerOpening =
 				mode === "continue"
 					? (this.deps.agent.peekQueuedStart() ?? this.deps.agent.state.messages.at(-1))
-					: opening.at(-1),
-			);
+					: opening.at(-1);
+			const work = this.deps.checkCompletionPolicy && this.deps.ordinaryWork?.work;
+			const sessionId = work?.manager().getSessionId();
 			const available = () =>
-				!unauthorized() && !this.deps.agent.hasQueuedMessages() && !this.input?.hasHandableInput();
+				!unauthorized() &&
+				!this.deps.agent.hasQueuedMessages() &&
+				!this.input?.hasHandableInput() &&
+				work?.manager().getSessionId() === sessionId;
 			let goalLoopRounds = 1;
 			const atRoundCap = (): boolean => maxGoalLoopRounds !== 0 && goalLoopRounds >= maxGoalLoopRounds;
 			const decideNextRound = async (): Promise<ForegroundRoundDecision> => {
@@ -957,40 +966,18 @@ export class ForegroundRecoveryController {
 				if (recovery === "recover") return { kind: "recover" };
 				if (failed) await this.settleRuntimeUpdate(owner, signal);
 				if (recovery === "usage_limit_stop") return { kind: "stop", reason: "usage" };
-				if (failed) return { kind: "stop" };
+				if (failed || answer?.stopReason === "aborted") return { kind: "stop" };
 				const next = await reviewForegroundStop(
 					this.deps.ordinaryWork,
 					this.turnOrigin,
-					ownerOpening,
+					ordinaryOpening(ownerOpening),
 					answer,
 					signal,
 					atRoundCap(),
-					available,
+					() => available() && !this.deps.checkCompletionPolicy?.(),
 					(message) => this.deps.emit({ type: "warning", message }),
 				);
-				if (next) return { kind: "ordinary", message: next };
-				const policy = this.deps.checkCompletionPolicy?.();
-				if (policy && !policy.allowed) {
-					if (!atRoundCap() && available()) {
-						return {
-							kind: "ordinary",
-							message: {
-								role: "custom",
-								customType: HARNESS_NOTICE_CUSTOM_TYPE,
-								display: false,
-								content:
-									policy.summary ??
-									"Completion is blocked by an active live cowork review block. Address the blocked file(s) or wait for owner approval.",
-								timestamp: Date.now(),
-							},
-						};
-					}
-					this.deps.emit({
-						type: "warning",
-						message: policy.summary ?? "Completion blocked by live cowork review.",
-					});
-				}
-				return { kind: "stop" };
+				return { kind: "ordinary", message: next };
 			};
 			let stoppedReason: "runtime" | "usage" | undefined;
 			this.activeRunAuthorized = isAuthorized;
@@ -1019,17 +1006,22 @@ export class ForegroundRecoveryController {
 				}
 				if (this.deps.hasPendingCompactionHandoff?.()) break;
 				// Recheck the authority and queue after every awaited decision, just before dispatch.
+				let continuation: AgentMessage | undefined;
 				if (next.kind === "ordinary") {
-					if (atRoundCap() || !available()) break;
+					if (!available()) break;
+					const hold = this.deps.checkCompletionPolicy?.(atRoundCap() ? undefined : lease);
+					continuation = hold ? settleCompletionHold(work, this.turnOrigin, ownerOpening, hold) : next.message;
+					if (hold && !continuation) this.deps.emit({ type: "warning", message: hold.reason });
+					if (!continuation || atRoundCap() || !available()) break;
 				} else if (cancelUnauthorized()) {
 					if (this.isClosing(signal)) return;
 					break;
 				}
 				if (next.kind !== "runtime") goalLoopRounds++;
 				owner.advance("execute", atRoundCap() ? undefined : signal);
-				if (next.kind === "ordinary") {
+				if (continuation) {
 					this.lastAssistantMessage = undefined;
-					await this.deps.agent.continueWith(next.message);
+					await this.deps.agent.continueWith(continuation);
 				} else await this.deps.agent.continue();
 			}
 			// Clear open retry windows before any stranded delivery round runs.

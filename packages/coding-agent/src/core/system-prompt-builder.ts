@@ -31,6 +31,7 @@ import type {
 	AdvisorSettings,
 	CodeModeSettings,
 	MemorySystem,
+	ModelRouterSettings,
 	ResolvedWorkerDelegationSettings,
 } from "./settings/settings-schema.ts";
 import { CONFIG_DIR_NAME } from "./storage/runtime-config.ts";
@@ -48,6 +49,8 @@ const MAX_WITHHELD_ENTRIES = 8;
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface SystemPromptBuilderSettingsSource {
 	getAdvisorSettings?(): AdvisorSettings;
+	getCompiledOrchestratorProfile?(): CompiledOrchestratorProfile | undefined;
+	getModelRouterSettings?(): ModelRouterSettings;
 	getCodeModeSettings?(): CodeModeSettings;
 	getActiveProfileSoul(): string | undefined;
 	getMemorySystem(): MemorySystem;
@@ -94,8 +97,6 @@ export interface SystemPromptBuilderDeps {
 	getSystemPromptOverride?(): string | undefined;
 	/** The agent's identity (soul.md). Read once per builder so the cached prompt prefix stays stable. */
 	getAgentIdentity?(): AgentIdentity;
-	/** Optional active compiled orchestrator profile (v2); injects a concise 1–2 line summary when set. */
-	getCompiledOrchestratorProfile?(): CompiledOrchestratorProfile | undefined;
 	/** The clock the prompt's date is read from (the session's `system-prompt` timer owner); the system clock if omitted. */
 	promptClock?: Pick<TimerPort, "now">;
 }
@@ -209,18 +210,20 @@ export class SystemPromptBuilder {
 	}
 
 	private _buildOrchestratorProfilePrompt(): string | undefined {
-		const profile = this.deps.getCompiledOrchestratorProfile?.();
+		const settings = this.deps.getSettingsManager();
+		const profile = settings.getCompiledOrchestratorProfile?.();
 		if (!profile) return undefined;
-		const roles = Object.keys(profile.roleProfiles).join(", ") || "none";
-		const strategy = profile.modelRouterOverlay.hmoeTeamStrategy;
+		const roles = [...new Set(Object.values(profile.roleProfiles).map((role) => role.role))].join(", ");
+		const router = settings.getModelRouterSettings?.();
+		const strategy = router?.enabled && router.hmoeTeamStrategy;
 		const indepEntries = Object.entries(profile.independenceConstraints);
 		const indep =
 			indepEntries.length > 0
 				? indepEntries.map(([agent, peers]) => `${agent}≠${peers.join("/")}`).join(", ")
-				: profile.modelRouterOverlay.hmoeIndependence && profile.modelRouterOverlay.hmoeIndependence !== "none"
-					? profile.modelRouterOverlay.hmoeIndependence
+				: router?.enabled && router.hmoeIndependence && router.hmoeIndependence !== "none"
+					? router.hmoeIndependence
 					: undefined;
-		return `ORCHESTRATOR PROFILE: ${profile.profileId} (entry: ${profile.entryAgent}, maxHandoffs: ${profile.maxHandoffs}${strategy ? `, strategy: ${strategy}` : ""})\nRoles: ${roles}${indep ? ` | Independence: ${indep}` : ""}`;
+		return `ORCHESTRATOR PROFILE: ${profile.profileId}${strategy ? ` (strategy: ${strategy})` : ""}\nWorker roles: ${roles}${indep ? ` | Independence: ${indep}` : ""}`;
 	}
 
 	private _buildSelfModificationPrompt(profile: ModelCapabilityProfile): string | undefined {

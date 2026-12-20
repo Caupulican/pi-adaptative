@@ -1,7 +1,4 @@
-import {
-	getL2bRuntimePort,
-	type OptionalToolRequestContextRef as OptionalToolRequestContext,
-} from "../../kernel/l2b-runtime-ports.ts";
+import { getL2bRuntimePort, type OptionalToolRequestContext } from "../../kernel/l2b-runtime-ports.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { OWNER_PASTE_RULE, ownerPasteAware } from "../security/owner-paste-boundary.ts";
 import { REPORTING_REQUIREMENT_CRITERIA, REPORTING_REQUIREMENT_INSTRUCTION } from "./ordinary-reporting.ts";

@@ -93,13 +93,13 @@ export type SystemOneUsageOutcome =
 
 /** The usage slots of one evaluation: each paid response is recorded through it, and unused slots are released. */
 export interface SystemOneUsageLease {
-	/** Persist request identity before dispatch. Required for requests sharing a spending budget. */
-	beginRequest?(request: UnresolvedUsageRequest): void;
+	/** Budgeted calls reserve before dispatch. An ordinary call needs a reservation if it outlives its caller. */
+	beginRequest?(request: UnresolvedUsageRequest, phase?: "dispatched"): void;
 	/** Remove only this lease's reservation when its caller proves no transport was invoked. Never a usage receipt. */
 	cancelUndispatchedRequest?(requestId: string): void;
 	/** Records one paid response. Never throws: a failure is an `unretained` outcome. */
 	record(receipt: TypeSafeUsageReceipt): SystemOneUsageOutcome;
-	/** Returns the slots no response used. Idempotent. */
+	/** Returns unused slots. Each outstanding beginRequest ID may still settle once after release. */
 	release(): void;
 }
 

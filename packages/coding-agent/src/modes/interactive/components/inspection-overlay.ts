@@ -2,6 +2,7 @@
 import {
 	type Component,
 	getKeybindings,
+	isFocusable,
 	matchesKey,
 	type OverlayHandle,
 	type TUI,
@@ -11,6 +12,7 @@ import {
 import { type ForegroundTurnSessionLike, isForegroundTurnLive } from "../../../kernel/slash-commands.ts";
 import { primaryKeyText } from "../../../presentation/keybinding-hints.ts";
 import { theme } from "../../../presentation/theme-model.ts";
+import { prepareSelector, type SelectorFactory } from "../editor-overlay-host.ts";
 import { CardFrame } from "./card-frame.ts";
 
 export type InspectionOverlayUi = Pick<TUI, "showOverlay" | "terminal" | "requestRender">;
@@ -24,7 +26,13 @@ export interface InspectionOverlayOptions {
 }
 
 const activeOverlays = new WeakMap<InspectionOverlayUi, OverlayHandle>();
-const activeSelectors = new WeakMap<InspectionOverlayUi, { hide(): void; supersede(): void }>();
+const activeSelectors = new WeakMap<InspectionOverlayUi, OverlayHandle>();
+
+/** Release the previous session's selectors and reports without dismissing unrelated prompts. */
+export function closeInspectionOverlays(ui: InspectionOverlayUi): void {
+	activeOverlays.get(ui)?.hide();
+	activeSelectors.get(ui)?.hide();
+}
 
 function mountOverlay(ui: InspectionOverlayUi, component: Component, onRemove: () => void): OverlayHandle {
 	const width = Math.min(96, Math.max(40, ui.terminal.columns - 8));
@@ -104,62 +112,48 @@ export function canShowLiveInspectionOverlay(session: unknown, ui: unknown): ui 
 	);
 }
 
+/** Preserve the layout of the outer dialog while forwarding input and focus to its selected control. */
+function selectorSurface(component: Component, focus: Component): Component {
+	if (component === focus) return component;
+	const surface: Component & { focused: boolean } = {
+		render: (width) => component.render(width),
+		renderInViewport: component.renderInViewport?.bind(component),
+		invalidate: () => component.invalidate(),
+		handleInput: focus.handleInput?.bind(focus),
+		pasteText: focus.pasteText?.bind(focus),
+		wantsKeyRelease: focus.wantsKeyRelease,
+		get focused() {
+			return isFocusable(focus) && focus.focused;
+		},
+		set focused(value: boolean) {
+			if (isFocusable(focus)) focus.focused = value;
+		},
+	};
+	return surface;
+}
+
 /** Show a selector in a floating overlay during a live foreground turn; returns false if unavailable. */
-export function showFloatingSelector(
-	session: unknown,
-	ui: unknown,
-	create: (done: () => void) => { component: Component; focus: Component; onSuperseded?: () => void },
-): boolean {
-	if (!canShowLiveInspectionOverlay(session, ui)) return false;
-	const host = ui as InspectionOverlayUi;
-	activeSelectors.get(host)?.supersede();
-	let settled = false;
+export function showFloatingSelector(session: unknown, ui: InspectionOverlayUi, create: SelectorFactory): boolean {
+	if (!canShowLiveInspectionOverlay(session, ui)) {
+		activeSelectors.get(ui)?.hide();
+		return false;
+	}
 	let handle: OverlayHandle | undefined;
-	const mounted = create(() => {
-		if (settled) return;
-		settled = true;
-		handle?.hide();
-		host.requestRender();
-	});
-	if (settled) return true;
-	const wrapper: Component & { focused?: boolean } = {
-		render: (w) => mounted.component.render(w),
-		invalidate: () => mounted.component.invalidate(),
-		handleInput: (d) => mounted.focus.handleInput?.(d),
-	};
-	let isFocused = false;
-	Object.defineProperty(wrapper, "focused", {
-		get: () => isFocused,
-		set: (v: boolean) => {
-			isFocused = v;
-			if ("focused" in mounted.focus) (mounted.focus as { focused: boolean }).focused = v;
-		},
-		enumerable: true,
-		configurable: true,
-	});
-	if (typeof mounted.focus.pasteText === "function") wrapper.pasteText = (t) => mounted.focus.pasteText?.(t);
-	if (mounted.focus.wantsKeyRelease) wrapper.wantsKeyRelease = true;
-	const settle = () => {
-		if (!settled) {
-			settled = true;
-			mounted.onSuperseded?.();
-		}
-	};
-	const entry = {
-		hide: () => handle?.hide(),
-		supersede: () => {
-			if (!settled) {
-				handle?.hide();
-				settle();
-			}
-		},
-	};
-	handle = mountOverlay(host, wrapper, () => {
-		if (activeSelectors.get(host) === entry) activeSelectors.delete(host);
-		settle();
-	});
-	activeSelectors.set(host, entry);
-	host.requestRender();
+	const mounted = prepareSelector(create, () => handle?.hide());
+	if (!mounted) return true;
+	const previous = activeSelectors.get(ui);
+	try {
+		handle = mountOverlay(ui, selectorSurface(mounted.component, mounted.focus), () => {
+			if (activeSelectors.get(ui) === handle) activeSelectors.delete(ui);
+			mounted.onUnmount();
+		});
+	} catch (error) {
+		mounted.onUnmount();
+		throw error;
+	}
+	// Install first so a failed replacement keeps the old selector and a reentrant cleanup sees its successor.
+	activeSelectors.set(ui, handle);
+	previous?.hide();
 	return true;
 }
 

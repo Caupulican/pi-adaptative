@@ -19,7 +19,13 @@ import {
 	type SwarmHandoffToolSpec,
 	type SwarmToolResult,
 } from "../../../kernel/swarm-contracts.ts";
-import { OrchestrationContextStore, OrchestrationContextStoreError } from "./context-store.ts";
+import { raceAbort } from "../../../kernel/tool-contracts/abortable-queue-wait.ts";
+import { isNonNegativeSafeInteger, isPlainRecord } from "../../../kernel/utils/value-guards.ts";
+import {
+	type ContextPatchReceipt,
+	OrchestrationContextStore,
+	OrchestrationContextStoreError,
+} from "./context-store.ts";
 
 const DEFAULT_MAX_TURNS_PER_AGENT = 12;
 const DEFAULT_MAX_TOTAL_TURNS = 64;
@@ -103,32 +109,6 @@ function sanitizeToolSuffix(id: string): string {
 		.replace(/^_+|_+$/g, "");
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-	const proto = Object.getPrototypeOf(value);
-	return proto === Object.prototype || proto === null;
-}
-
-function failResult(
-	finalAgentId: string,
-	finalText: string,
-	handoffs: readonly SwarmHandoffRecord[],
-	contextStore: OrchestrationContextStore,
-	code: string,
-	message: string,
-	aborted?: boolean,
-): SwarmRunResult {
-	return {
-		finalAgentId,
-		finalText,
-		handoffCount: handoffs.length,
-		handoffs,
-		contextSnapshot: contextStore.snapshot(),
-		...(aborted ? { aborted: true } : {}),
-		error: { code, message },
-	};
-}
-
 /** Generate typed `transfer_to_<role>` and unified `handoff` tool specs strictly from `agent.allowedHandoffs`. */
 export function buildHandoffTools(agent: SwarmAgent): SwarmHandoffToolSpec[] {
 	const allowed = [...new Set(agent.allowedHandoffs)];
@@ -185,7 +165,7 @@ export function parseHandoffToolCall(
 		typeof args.reason === "string" && args.reason.trim() ? args.reason.trim() : `Transferred via ${toolName}`;
 	let contextPatch: SwarmContextPatch | undefined;
 	if (args.contextPatch !== undefined) {
-		if (!isPlainObject(args.contextPatch))
+		if (!isPlainRecord(args.contextPatch))
 			return { error: `Tool '${toolName}' contextPatch must be a plain object.` };
 		contextPatch = args.contextPatch as SwarmContextPatch;
 	}
@@ -214,75 +194,105 @@ export class SwarmHandoffLoop {
 		const maxTotalTurns = options.maxTotalTurns ?? DEFAULT_MAX_TOTAL_TURNS;
 		const handoffs: SwarmHandoffRecord[] = [];
 
-		if (!Object.hasOwn(options.agents, options.entryAgentId)) {
-			const message = `Entry agent '${options.entryAgentId}' does not exist in Swarm agents.`;
-			yield { type: "error", code: "missing_entry_agent", message, timestamp: now() };
-			return failResult(options.entryAgentId, "", handoffs, contextStore, "missing_entry_agent", message);
-		}
-
-		let activeAgent = options.agents[options.entryAgentId]!;
-		let handoffDepth = 0;
+		const { signal } = options;
+		const turns = new Map<string, number>();
 		let totalTurns = 0;
-		let agentTurns = 0;
-		let seq = 0;
+		let cursor = contextStore.cursor;
 		let lastText = "";
+		let activeAgent = Object.hasOwn(options.agents, options.entryAgentId)
+			? options.agents[options.entryAgentId]
+			: undefined;
 		const messages: SwarmMessage[] = [{ role: "user", content: options.input }];
 
-		yield {
-			type: "start",
-			entryAgentId: activeAgent.id,
-			contextRevision: contextStore.getRevision(),
-			timestamp: now(),
-		};
-		yield { type: "agent_switch", toAgentId: activeAgent.id, handoffDepth, timestamp: now() };
+		function* fail(code: string, message: string): Generator<SwarmEvent, SwarmRunResult, void> {
+			const agentId = activeAgent?.id;
+			const contextSnapshot = contextStore.snapshot();
+			yield { type: "error", ...(agentId ? { agentId } : {}), code, message, timestamp: now() };
+			return {
+				finalAgentId: agentId ?? options.entryAgentId,
+				finalText: lastText,
+				handoffCount: handoffs.length,
+				handoffs,
+				contextSnapshot,
+				...(code === "aborted" ? { aborted: true } : {}),
+				error: { code, message },
+			};
+		}
 
-		while (true) {
-			if (options.signal?.aborted) {
-				const message = "Swarm execution aborted by caller signal.";
-				yield { type: "error", agentId: activeAgent.id, code: "aborted", message, timestamp: now() };
-				return failResult(activeAgent.id, lastText, handoffs, contextStore, "aborted", message, true);
-			}
-			const perAgentLimit = activeAgent.maxTurns ?? defaultMaxTurnsPerAgent;
-			if (totalTurns >= maxTotalTurns || agentTurns >= perAgentLimit) {
-				const code = totalTurns >= maxTotalTurns ? "max_total_turns" : "max_agent_turns";
-				const message =
-					code === "max_total_turns"
-						? `Swarm exceeded max total turns (${maxTotalTurns}).`
-						: `Agent '${activeAgent.id}' exceeded max turns (${perAgentLimit}).`;
-				yield { type: "error", agentId: activeAgent.id, code, message, timestamp: now() };
-				return failResult(activeAgent.id, lastText, handoffs, contextStore, code, message);
-			}
+		const stale = () => fail("context_changed", "Shared context changed while this Swarm run was pending.");
 
-			totalTurns += 1;
-			agentTurns += 1;
-			const handoffTools = this.buildHandoffTools(activeAgent);
-			const turn = await options.runAgentTurn({
-				agent: activeAgent,
-				messages,
-				contextVariables: contextStore.getAll(),
+		function turnLimit(agent: SwarmAgent) {
+			if (!isNonNegativeSafeInteger(maxTotalTurns) || totalTurns >= maxTotalTurns)
+				return fail("max_total_turns", `Swarm exceeded max total turns (${maxTotalTurns}).`);
+			const limit = agent.maxTurns ?? defaultMaxTurnsPerAgent;
+			if (!isNonNegativeSafeInteger(limit) || (turns.get(agent.id) ?? 0) >= limit)
+				return fail("max_agent_turns", `Agent '${agent.id}' exceeded max turns (${limit}).`);
+			return undefined;
+		}
+
+		async function waitForStep<T>(pending: Promise<T>): Promise<T | undefined> {
+			try {
+				return await raceAbort(pending, signal);
+			} catch (error) {
+				if (!signal?.aborted) throw error;
+				return undefined;
+			}
+		}
+
+		if (!activeAgent)
+			return yield* fail(
+				"missing_entry_agent",
+				`Entry agent '${options.entryAgentId}' does not exist in Swarm agents.`,
+			);
+		if (!signal?.aborted) {
+			yield {
+				type: "start",
+				entryAgentId: activeAgent.id,
 				contextRevision: contextStore.getRevision(),
-				handoffTools,
-				handoffDepth,
-				signal: options.signal,
-			});
+				timestamp: now(),
+			};
+			if (!signal?.aborted)
+				yield { type: "agent_switch", toAgentId: activeAgent.id, handoffDepth: 0, timestamp: now() };
+		}
+
+		run: while (!signal?.aborted) {
+			if (cursor !== contextStore.cursor) return yield* stale();
+			const limit = turnLimit(activeAgent);
+			if (limit) return yield* limit;
+			totalTurns += 1;
+			turns.set(activeAgent.id, (turns.get(activeAgent.id) ?? 0) + 1);
+			const handoffTools = this.buildHandoffTools(activeAgent);
+			const turn = await waitForStep(
+				options.runAgentTurn({
+					agent: activeAgent,
+					messages,
+					contextVariables: contextStore.getAll(),
+					contextRevision: contextStore.getRevision(),
+					handoffTools,
+					handoffDepth: handoffs.length,
+					signal,
+				}),
+			);
+			if (!turn || signal?.aborted) break;
+			if (cursor !== contextStore.cursor) return yield* stale();
 			if (turn.text) {
 				lastText = turn.text;
 				messages.push({ role: "assistant", agentId: activeAgent.id, content: turn.text });
 			}
 			if (turn.stopReason === "error") {
 				const message = turn.error ?? `Agent '${activeAgent.id}' failed without an error message.`;
-				yield { type: "error", agentId: activeAgent.id, code: "agent_turn_error", message, timestamp: now() };
-				return failResult(activeAgent.id, lastText, handoffs, contextStore, "agent_turn_error", message);
+				return yield* fail("agent_turn_error", message);
 			}
 
 			const toolCalls = turn.toolCalls ?? [];
 			if (toolCalls.length === 0) {
+				const contextSnapshot = contextStore.snapshot();
 				yield {
 					type: "complete",
 					finalAgentId: activeAgent.id,
 					finalText: lastText,
 					handoffCount: handoffs.length,
-					contextRevision: contextStore.getRevision(),
+					contextRevision: contextSnapshot.revision,
 					timestamp: now(),
 				};
 				return {
@@ -290,12 +300,13 @@ export class SwarmHandoffLoop {
 					finalText: lastText,
 					handoffCount: handoffs.length,
 					handoffs,
-					contextSnapshot: contextStore.snapshot(),
+					contextSnapshot,
 				};
 			}
 
-			let nextHandoff: { target: string; reason: string; patchedKeys: readonly string[] } | undefined;
 			for (const call of toolCalls) {
+				if (signal?.aborted) break run;
+				if (cursor !== contextStore.cursor) return yield* stale();
 				const parsedHandoff = parseHandoffToolCall(handoffTools, call.name, call.arguments);
 				let toolResult: SwarmToolResult;
 				if (parsedHandoff !== undefined) {
@@ -322,13 +333,18 @@ export class SwarmHandoffLoop {
 						...(parsedHandoff.contextPatch ? { contextPatch: parsedHandoff.contextPatch } : {}),
 					};
 				} else if (options.executeTool) {
-					toolResult = await options.executeTool({
-						agent: activeAgent,
-						toolName: call.name,
-						args: call.arguments,
-						contextStore,
-						signal: options.signal,
-					});
+					const result = await waitForStep(
+						options.executeTool({
+							agent: activeAgent,
+							toolName: call.name,
+							args: call.arguments,
+							contextStore,
+							signal,
+						}),
+					);
+					if (!result || signal?.aborted) break run;
+					if (cursor !== contextStore.cursor) return yield* stale();
+					toolResult = result;
 				} else {
 					const message = `No executor configured for tool '${call.name}'.`;
 					yield { type: "error", agentId: activeAgent.id, code: "unknown_tool", message, timestamp: now() };
@@ -336,100 +352,94 @@ export class SwarmHandoffLoop {
 					continue;
 				}
 
-				let patchedKeys: readonly string[] = [];
-				if (toolResult.contextPatch) {
-					try {
-						const receipt = contextStore.applyPatch(toolResult.contextPatch, activeAgent.id, ++seq);
-						patchedKeys = [...receipt.patchedKeys, ...receipt.deletedKeys];
-						yield {
-							type: "context_patch",
-							actor: receipt.actor,
-							seq: receipt.seq,
-							revision: receipt.revision,
-							patchedKeys: receipt.patchedKeys,
-							deletedKeys: receipt.deletedKeys,
-							timestamp: now(),
-						};
-					} catch (error) {
-						const message = error instanceof OrchestrationContextStoreError ? error.message : String(error);
-						yield {
-							type: "error",
-							agentId: activeAgent.id,
-							code: "context_patch_rejected",
-							message,
-							timestamp: now(),
-						};
-						return failResult(
-							activeAgent.id,
-							lastText,
-							handoffs,
-							contextStore,
-							"context_patch_rejected",
-							message,
+				const targetId = toolResult.handoffTo;
+				if (targetId !== undefined) {
+					if (!activeAgent.allowedHandoffs.includes(targetId))
+						return yield* fail(
+							"handoff_denied",
+							`Agent '${activeAgent.id}' is not allowed to hand off to '${targetId}'.`,
 						);
-					}
+					if (!Object.hasOwn(options.agents, targetId))
+						return yield* fail(
+							"missing_handoff_target",
+							`Handoff target '${targetId}' does not exist in Swarm agents.`,
+						);
+					if (!isNonNegativeSafeInteger(maxHandoffs) || handoffs.length >= maxHandoffs)
+						return yield* fail(
+							"max_handoffs",
+							`Swarm reached maxHandoffs (${maxHandoffs}) before transferring to '${targetId}'.`,
+						);
+					const targetLimit = turnLimit(options.agents[targetId]!);
+					if (targetLimit) return yield* targetLimit;
 				}
 
+				// Commit the admitted transfer and patch together before a consumer can pause the stream.
+				const actor = activeAgent.id;
+				let receipt: ContextPatchReceipt | undefined;
+				if (toolResult.contextPatch !== undefined || targetId !== undefined) {
+					try {
+						receipt = contextStore.commitStep(actor, toolResult.contextPatch, targetId !== undefined);
+						cursor = contextStore.cursor;
+					} catch (error) {
+						const message = error instanceof OrchestrationContextStoreError ? error.message : String(error);
+						return yield* fail("context_patch_rejected", message);
+					}
+				}
+				let record: SwarmHandoffRecord | undefined;
+				if (targetId !== undefined) {
+					record = {
+						seq: cursor.lastSeq!,
+						fromAgentId: actor,
+						toAgentId: targetId,
+						reason: toolResult.handoffReason ?? `Transferred from '${actor}' to '${targetId}'.`,
+						contextRevision: contextStore.getRevision(),
+						patchedKeys: receipt ? [...receipt.patchedKeys, ...receipt.deletedKeys] : [],
+						timestamp: now(),
+					};
+					handoffs.push(record);
+					activeAgent = options.agents[targetId]!;
+					if (options.onHandoff) await waitForStep(Promise.resolve(options.onHandoff(record)));
+				}
+				if (receipt) {
+					yield {
+						type: "context_patch",
+						actor,
+						seq: receipt.seq,
+						revision: receipt.revision,
+						patchedKeys: receipt.patchedKeys,
+						deletedKeys: receipt.deletedKeys,
+						timestamp: now(),
+					};
+				}
 				yield {
 					type: "tool_result",
-					agentId: activeAgent.id,
+					agentId: actor,
 					toolName: call.name,
 					value: toolResult.value,
-					...(toolResult.handoffTo !== undefined ? { handoffTo: toolResult.handoffTo } : {}),
+					...(targetId !== undefined ? { handoffTo: targetId } : {}),
 					timestamp: now(),
 				};
-				messages.push({ role: "tool", agentId: activeAgent.id, toolName: call.name, content: toolResult.value });
-
-				if (toolResult.handoffTo !== undefined) {
-					const targetId = toolResult.handoffTo;
-					const allowed = activeAgent.allowedHandoffs.includes(targetId);
-					if (!allowed || !Object.hasOwn(options.agents, targetId)) {
-						const code = allowed ? "missing_handoff_target" : "handoff_denied";
-						const message =
-							code === "handoff_denied"
-								? `Agent '${activeAgent.id}' is not allowed to hand off to '${targetId}'.`
-								: `Handoff target '${targetId}' does not exist in Swarm agents.`;
-						yield { type: "error", agentId: activeAgent.id, code, message, timestamp: now() };
-						return failResult(activeAgent.id, lastText, handoffs, contextStore, code, message);
-					}
-					if (handoffDepth >= maxHandoffs) {
-						const message = `Swarm reached maxHandoffs (${maxHandoffs}) before transferring to '${targetId}'.`;
-						yield { type: "error", agentId: activeAgent.id, code: "max_handoffs", message, timestamp: now() };
-						return failResult(activeAgent.id, lastText, handoffs, contextStore, "max_handoffs", message);
-					}
-					nextHandoff = {
-						target: targetId,
-						reason: toolResult.handoffReason ?? `Transferred from '${activeAgent.id}' to '${targetId}'.`,
-						patchedKeys,
+				messages.push({ role: "tool", agentId: actor, toolName: call.name, content: toolResult.value });
+				if (record) {
+					messages.push({
+						role: "user",
+						content: `[Handoff from ${actor} to ${activeAgent.id}] ${record.reason}`,
+					});
+					yield { type: "handoff", record, handoffDepth: handoffs.length };
+					if (signal?.aborted) break run;
+					if (cursor !== contextStore.cursor) return yield* stale();
+					yield {
+						type: "agent_switch",
+						fromAgentId: actor,
+						toAgentId: activeAgent.id,
+						handoffDepth: handoffs.length,
+						timestamp: now(),
 					};
 					break;
 				}
 			}
-
-			if (nextHandoff) {
-				const fromAgentId = activeAgent.id;
-				handoffDepth += 1;
-				const record: SwarmHandoffRecord = {
-					seq: ++seq,
-					fromAgentId,
-					toAgentId: nextHandoff.target,
-					reason: nextHandoff.reason,
-					contextRevision: contextStore.getRevision(),
-					patchedKeys: nextHandoff.patchedKeys,
-					timestamp: now(),
-				};
-				handoffs.push(record);
-				await options.onHandoff?.(record);
-				activeAgent = options.agents[nextHandoff.target]!;
-				agentTurns = 0;
-				messages.push({
-					role: "user",
-					content: `[Handoff from ${fromAgentId} to ${activeAgent.id}] ${record.reason}`,
-				});
-				yield { type: "handoff", record, handoffDepth };
-				yield { type: "agent_switch", fromAgentId, toAgentId: activeAgent.id, handoffDepth, timestamp: now() };
-			}
 		}
+		return yield* fail("aborted", "Swarm execution aborted by caller signal.");
 	}
 
 	/** Drain `runAndStream` and return the final result alongside all captured events. */

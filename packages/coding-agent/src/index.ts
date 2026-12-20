@@ -81,6 +81,23 @@ export {
 } from "./core/events/host-event-contract.ts";
 export type { HostEventPage, HostEventQuery, HostEventSubscriptionView } from "./core/events/host-event-control.ts";
 export { mapToolNamesForPlatform } from "./core/execution/default-tool-surface.ts";
+export {
+	type ExecutionProfileRunOptions,
+	type ExecutionRunResult,
+	runCompiledOrchestratorProfile,
+} from "./core/execution/runtime.ts";
+export {
+	type CompiledOrchestratorProfile,
+	compileOrchestratorProfile,
+	type OrchestratorProfileV2,
+	OrchestratorProfileValidationError,
+	parseOrchestratorProfileV2,
+	type SwarmAgentTurnInput,
+	type SwarmAgentTurnOutput,
+	type SwarmEvent,
+	type SwarmToolExecutionInput,
+	type SwarmToolResult,
+} from "./core/execution/swarm/index.ts";
 export { WORKER_FORBIDDEN_TOOLS } from "./core/execution/worker-tool-ceiling.ts";
 // Harness Mixture of Experts (H-MoE) Expert Routing Substrate
 export * from "./core/expert-routing/index.ts";

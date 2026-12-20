@@ -14,11 +14,12 @@ import { stripBom } from "../../utils/text.ts";
 import { type ChannelPolicyResolution, resolveChannelPolicies } from "../channels/channel-policy.ts";
 import { resolveSelfCompactionSettings, type SelfCompactionSettings } from "../compaction/self-compaction.ts";
 import { getContextGcSettings } from "../context/context-gc.ts";
+import { loadOrchestratorProfiles } from "../execution/swarm/orchestrator-profile.ts";
 import { DEFAULT_AUTO_LEARN_SETTINGS } from "../learning/auto-learn-settings.ts";
 import { compileWorkerModelPinPolicy, type WorkerModelPinPolicy } from "../orchestration/worker-model-pins.ts";
 import { resolveActAheadSettings, resolveProactivityFeedbackSettings } from "../proactivity/proactivity-settings.ts";
 import { getAgentDir } from "../storage/runtime-config.ts";
-import { isSystemOneEnabled, type SystemOneProviderChoice } from "../system-one/access.ts";
+import type { SystemOneProviderChoice } from "../system-one/access.ts";
 import type { FileEncodingRule } from "../util/file-encoding-metadata.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS } from "../util/http-dispatcher.ts";
 import type { ToolkitScript } from "../util/script-registry.ts";
@@ -43,6 +44,7 @@ import {
 	resolveWorktreeSyncSettings,
 } from "./fleet-capacity-settings.ts";
 import {
+	assertLocalModelPool,
 	clearAdvisorSettingFromRecord,
 	resolveAdvisorSettings,
 	resolveBedrockScopeSettings,
@@ -51,7 +53,12 @@ import {
 	resolveModelRouterSettings,
 	resolveSystemOneSettings,
 } from "./model-routing-settings.ts";
-import { resolveLeaderSettings, resolveOrchestrationRetention } from "./orchestration-settings.ts";
+import {
+	type OrchestratorSelection,
+	resolveLeaderSettings,
+	resolveOrchestrationRetention,
+	resolveOrchestratorSelection,
+} from "./orchestration-settings.ts";
 import {
 	resolveProactivitySettings,
 	resolveResearchLaneSettings,
@@ -100,7 +107,7 @@ import {
 	MAX_REVIEW_WAITING_NOTICE_AT,
 	matchesResourceProfilePattern,
 	mergeResourceProfileFilters,
-	mergeWorkerDelegationLayers,
+	mergeSettingsLayers,
 	normalizeActiveResourceProfiles,
 	normalizeBedrockScopeSettings,
 	normalizeResourceProfileNames,
@@ -242,6 +249,7 @@ export class SettingsManager {
 	private globalSettingsLoadError: Error | null = null; // Track if global settings file had parse errors
 	/** An unset `modelRouter.enabled`: off until the session reports that it has System One. */
 	private modelRouterDefaultEnabled = false;
+	private orchestratorSelection?: OrchestratorSelection;
 	private projectSettingsLoadError: Error | null = null; // Track if project settings file had parse errors
 	private resolvedSelfCompaction: { key: string; value: SelfCompactionSettings } | undefined;
 	private advisorSettingsRevision = 0;
@@ -278,7 +286,7 @@ export class SettingsManager {
 		this.reportWorkerDelegationDiagnostics("project", this.projectSettings);
 		this.reportWorkerDelegationDiagnostics("directoryProfile", this.directoryProfileSettings);
 		this.settings = this.mergeEffectiveSettings();
-		this.observedAdvisorSettings = JSON.stringify(this.getAdvisorSettings());
+		this.observedAdvisorSettings = this.advisorRevisionKey();
 		// Reported at construction as well as from the getter so the startup drain in main.ts
 		// shows it, rather than only a later request-time read.
 		this.reportLegacyStreamStallScopeDiagnostic();
@@ -381,29 +389,12 @@ export class SettingsManager {
 	}
 
 	private mergeEffectiveSettings(globalSettings: Settings = this.globalSettings): Settings {
-		let merged = deepMergeSettings(globalSettings, this.projectSettings);
-		merged = deepMergeSettings(merged, this.directoryProfileSettings);
-		for (const layer of [globalSettings, this.projectSettings, this.directoryProfileSettings]) {
-			if (Object.hasOwn(layer, "advisor")) merged.advisor = structuredClone(layer.advisor);
-		}
-		// Favorites are deliberately global user preferences; project and directory overlays must
-		// never shadow the canonical list or make a pin disappear when changing repositories.
-		if (globalSettings.modelFavorites !== undefined) merged.modelFavorites = globalSettings.modelFavorites;
-		else delete merged.modelFavorites;
-		const workerDelegation = mergeWorkerDelegationLayers(
-			globalSettings.workerDelegation,
-			this.projectSettings.workerDelegation,
-			this.directoryProfileSettings.workerDelegation,
+		return mergeSettingsLayers(
+			globalSettings,
+			this.projectSettings,
+			this.directoryProfileSettings,
+			this.runtimeResourceProfiles,
 		);
-		if (workerDelegation) merged.workerDelegation = workerDelegation;
-		else delete merged.workerDelegation;
-		if (this.runtimeResourceProfiles !== undefined) {
-			merged = deepMergeSettings(merged, {
-				activeResourceProfile: this.runtimeResourceProfiles,
-				activeResourceProfiles: this.runtimeResourceProfiles,
-			});
-		}
-		return merged;
 	}
 
 	private recomputeSettings(): void {
@@ -430,7 +421,7 @@ export class SettingsManager {
 	}
 
 	private notifyChanges(): void {
-		const advisor = JSON.stringify(this.getAdvisorSettings());
+		const advisor = this.advisorRevisionKey();
 		if (advisor !== this.observedAdvisorSettings) {
 			this.observedAdvisorSettings = advisor;
 			this.advisorSettingsRevision += 1;
@@ -684,6 +675,7 @@ export class SettingsManager {
 			this.recordError("directoryProfile", directoryProfileLoad.error);
 		}
 
+		this.orchestratorSelection = undefined;
 		this.recomputeSettings();
 	}
 
@@ -698,6 +690,7 @@ export class SettingsManager {
 			inlineResourceProfileDefinitions: structuredClone(this.inlineResourceProfileDefinitions),
 			discoveredResourceProfileDefinitions: structuredClone(this.discoveredResourceProfileDefinitions),
 			effectiveSettings: structuredClone(this.settings),
+			orchestratorSelection: this.orchestratorSelection,
 			projectTrusted: this.projectTrusted,
 			modifiedFields: new Set(this.modifiedFields),
 			modifiedNestedFields: structuredClone(this.modifiedNestedFields),
@@ -720,6 +713,7 @@ export class SettingsManager {
 		this.inlineResourceProfileDefinitions = structuredClone(snapshot.inlineResourceProfileDefinitions);
 		this.discoveredResourceProfileDefinitions = structuredClone(snapshot.discoveredResourceProfileDefinitions);
 		this.settings = structuredClone(snapshot.effectiveSettings);
+		this.orchestratorSelection = snapshot.orchestratorSelection;
 		this.projectTrusted = snapshot.projectTrusted;
 		this.modifiedFields = new Set(snapshot.modifiedFields);
 		this.modifiedNestedFields = structuredClone(snapshot.modifiedNestedFields);
@@ -1165,38 +1159,7 @@ export class SettingsManager {
 		};
 		// Build the effective candidate without publishing a transient settings change.
 		const projected = this.mergeEffectiveSettings(next);
-		const profileRouter = this.getProfileModelRouterSettings();
-		const router = { ...projected.modelRouter, ...profileRouter };
-		const enabled = projected.enabledModels;
-		if (
-			projected.defaultProvider !== "ollama" ||
-			projected.defaultModel !== next.defaultModel ||
-			projected.defaultThinkingLevel !== "off" ||
-			projected.localRuntimes?.ollama?.enabled === false ||
-			projected.systemOne?.enabled !== true ||
-			projected.workerDelegation?.account !== "same" ||
-			projected.contextPolicy?.memory?.history?.allowExternalSummaryEgress !== false ||
-			!isSystemOneEnabled({ getSystemOneSettings: () => projected.systemOne ?? {} }) ||
-			!enabled ||
-			enabled.length !== refs.length ||
-			enabled.some((ref, i) => ref !== refs[i]) ||
-			router.enabled !== true ||
-			router.selectionMode !== "auto" ||
-			router.fitnessGate !== true ||
-			[router.cheapThinking, router.mediumThinking, router.expensiveThinking, router.executorThinking].some(
-				(level) => level !== "off",
-			) ||
-			[router.cheapModel, router.mediumModel, router.expensiveModel].some(
-				(ref) => ref !== undefined && ref.trim() !== "",
-			) ||
-			router.executorModel !== primary ||
-			router.learningModel !== primary
-		) {
-			throw new Error(
-				"Project, directory or active profile settings override the requested local model configuration",
-			);
-		}
-
+		assertLocalModelPool(projected, this.effectiveModelRouter(projected), refs, next.defaultModel);
 		signal?.throwIfAborted();
 		return next;
 	}
@@ -1417,12 +1380,17 @@ export class SettingsManager {
 		return { subscriptionHop: this.settings.failover?.subscriptionHop ?? true };
 	}
 
-	private getProfileModelRouterSettings(): ModelRouterSettings | undefined {
+	private effectiveModelRouter(settings: Settings) {
 		const merged: ModelRouterSettings = {};
 		for (const profile of this.resolveActiveResourceProfiles().reverse()) {
 			if (profile?.modelRouter) Object.assign(merged, profile.modelRouter);
 		}
-		return Object.keys(merged).length > 0 ? merged : undefined;
+		return resolveModelRouterSettings(
+			settings.modelRouter,
+			this.modelRouterDefaultEnabled,
+			merged,
+			this.getCompiledOrchestratorProfile()?.modelRouterOverlay,
+		);
 	}
 
 	/** What an unset `modelRouter.enabled` means for this session: routing is on when the session has System One to judge it, off otherwise. The session sets it once it knows; an explicit setting wins. */
@@ -1431,11 +1399,9 @@ export class SettingsManager {
 	}
 
 	getModelRouterSettings(scope?: SettingsScope) {
-		return resolveModelRouterSettings(
-			(scope ? this.scopeRecord(scope) : this.settings).modelRouter,
-			this.modelRouterDefaultEnabled,
-			scope ? undefined : this.getProfileModelRouterSettings(),
-		);
+		return scope
+			? resolveModelRouterSettings(this.scopeRecord(scope).modelRouter, this.modelRouterDefaultEnabled)
+			: this.effectiveModelRouter(this.settings);
 	}
 
 	setModelRouterSettings(settings: ModelRouterSettings, scope: SettingsScope = "global"): void {
@@ -1518,11 +1484,34 @@ export class SettingsManager {
 	}
 
 	getOrchestratorProfile(): string | undefined {
-		return this.settings.orchestratorProfile;
+		const id = this.settings.orchestratorProfile;
+		return typeof id === "string" ? id.trim() || undefined : undefined;
+	}
+
+	getOrchestratorProfiles() {
+		const profiles = this.storage.getProfilesDir?.();
+		return loadOrchestratorProfiles({
+			agentDir: profiles ? dirname(profiles) : undefined,
+			cwd: this.storage.getProfileResolutionBaseDir?.(),
+			projectTrusted: this.projectTrusted,
+		});
+	}
+
+	getCompiledOrchestratorProfile() {
+		this.orchestratorSelection = resolveOrchestratorSelection(
+			this.getOrchestratorProfile(),
+			this.projectTrusted,
+			this.orchestratorSelection,
+			this,
+		);
+		return this.orchestratorSelection?.compiled;
 	}
 
 	setOrchestratorProfile(profileId: string | undefined, scope: SettingsScope = "global"): void {
-		this.updateGlobalOrProjectSection(scope, "orchestratorProfile", () => profileId);
+		this.updateGlobalOrProjectSection(scope, "orchestratorProfile", () => {
+			this.orchestratorSelection = undefined;
+			return profileId;
+		});
 	}
 
 	getCoworkSettings(): CoworkSettings | undefined {
@@ -2294,7 +2283,11 @@ export class SettingsManager {
 	}
 
 	getAdvisorSettings(): AdvisorSettings & { enabled: boolean; error?: string } {
-		return resolveAdvisorSettings(this.settings);
+		return resolveAdvisorSettings(this.settings, this.getCompiledOrchestratorProfile()?.advisorOverlay);
+	}
+
+	private advisorRevisionKey(): string {
+		return JSON.stringify([this.getAdvisorSettingsScope(), this.getAdvisorSettings()]);
 	}
 
 	getAdvisorSettingsScope(): SettingsScope | undefined {

@@ -130,11 +130,6 @@ export interface RepairWorkRef {
 	readonly independent_worker_required?: boolean;
 }
 
-export interface RepositoryWorkBaselineRef {
-	readonly root: string;
-	readonly revision: string;
-}
-
 export type RepositoryEffectRef = "typed_owned_write" | "observe" | "none";
 
 export interface RepositoryWorkEvidenceScopeRef<TBaseline = unknown> {

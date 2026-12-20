@@ -39,7 +39,7 @@ import type { LanguageSetting } from "../language/language.ts";
 import type { WorkerModelPinsSettings } from "../orchestration/worker-model-pins.ts";
 import type { SystemOneProviderChoice } from "../system-one/access.ts";
 import type { ToolkitScript } from "../util/script-registry.ts";
-import type { OrchestrationSettings } from "./orchestration-settings.ts";
+import type { OrchestrationSettings, OrchestratorSelection } from "./orchestration-settings.ts";
 import type { WorkerOutcomeSettings } from "./worker-outcome-settings.ts";
 
 export interface CompactionSettings {
@@ -560,6 +560,8 @@ export interface ToolkitSettings {
 
 export type ModelCapabilityMode = "auto" | "off" | "full" | "lean" | "minimal" | "chat";
 
+export const MAX_ADVISOR_TIMEOUT_MS = 3_600_000;
+
 export interface AdvisorSettings {
 	enabled?: boolean;
 	/** Exact provider/model reference; absent lets the root choose for each review. */
@@ -865,6 +867,7 @@ export interface SettingsReloadSnapshot {
 	inlineResourceProfileDefinitions: Record<string, ProfileDefinitionInput>;
 	discoveredResourceProfileDefinitions: Record<string, ResourceProfileSettings>;
 	effectiveSettings: Settings;
+	orchestratorSelection?: OrchestratorSelection;
 	projectTrusted: boolean;
 	modifiedFields: Set<keyof Settings>;
 	modifiedNestedFields: Map<keyof Settings, Set<string>>;

@@ -14,6 +14,8 @@ import { basename, dirname, join, relative } from "node:path";
 import { expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.ts";
 import { createWorkerRunEnvironment } from "../src/core/autonomy/worker-run-environment.ts";
+import { CoworkBridge } from "../src/core/cowork/bridge.ts";
+import { writeLazygitOverlay } from "../src/core/cowork/lazygit-overlay.ts";
 import { CONTINUOUS_CHAT_SCHEMA_VERSION } from "../src/core/memory/continuous-chat-contracts.ts";
 import { pruneOrphanedChatImagesLocked } from "../src/core/memory/continuous-chat-image-retention.ts";
 import {
@@ -31,6 +33,7 @@ import {
 	pruneInactiveRuntimeGenerations,
 	scheduleTransformCacheRetention,
 } from "../src/core/storage/agent-disk-retention.ts";
+import { coworkRunDir } from "../src/core/storage/agent-paths.ts";
 import { constructSqliteDatabase } from "../src/core/storage/sqlite-database.ts";
 import {
 	MAX_TOOL_PERFORMANCE_HOSTS,
@@ -450,6 +453,35 @@ it("preserves live work leases while expiring builds and bounding runtime genera
 		build.release();
 		runtime.release();
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("preserves active cowork overlays and reclaims only orphaned generated files", async () => {
+	const agentDir = mkdtempSync(join(tmpdir(), "cw-"));
+	const sessionId = basename(agentDir);
+	const sessionCoworkDir = coworkRunDir(agentDir, sessionId);
+	const unrelated = coworkRunDir(agentDir, "other");
+	let bridge: CoworkBridge | undefined;
+	try {
+		bridge = await CoworkBridge.start({ agentDir, sessionId, onVerdict: () => {} });
+		const overlay = await writeLazygitOverlay({
+			sessionCoworkDir,
+			repoPath: agentDir,
+			piExecutable: process.execPath,
+		});
+		mkdirSync(unrelated, { recursive: true });
+		const note = join(unrelated, "notes.txt");
+		writeFileSync(note, "preserve");
+		const now = Date.now() + 2 * 86_400_000;
+		await pruneExpiredAgentWork(agentDir, now);
+		expect(existsSync(overlay)).toBe(true);
+		await bridge.close();
+		await pruneExpiredAgentWork(agentDir, now);
+		expect(existsSync(sessionCoworkDir)).toBe(false);
+		expect(readFileSync(note, "utf8")).toBe("preserve");
+	} finally {
+		await bridge?.close();
+		rmSync(agentDir, { recursive: true, force: true });
 	}
 });
 

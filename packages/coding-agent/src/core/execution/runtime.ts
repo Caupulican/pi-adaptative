@@ -31,6 +31,7 @@ export type ExecutionProfileRunOptions = Omit<
 	readonly maxHandoffs?: number;
 	readonly maxTurnsPerAgent?: number;
 };
+export type ExecutionRunResult = Awaited<ReturnType<SwarmHandoffLoop["run"]>>;
 export interface ExecutionInboxDrainResult {
 	readonly delivered: number;
 	readonly retried: number;
@@ -48,19 +49,27 @@ export class ExecutionRuntime {
 		this.inbox = options.inbox ?? (options.inboxOptions ? new MessageInbox(options.inboxOptions) : undefined);
 	}
 
-	run(options: ExecutionRunOptions): Promise<SwarmRunResult & { readonly events: readonly SwarmEvent[] }> {
+	run(options: ExecutionRunOptions): Promise<ExecutionRunResult> {
 		return this.handoffLoop.run({ ...options, contextStore: options.contextStore ?? this.contextStore });
 	}
-	runProfile(
-		options: ExecutionProfileRunOptions,
-	): Promise<SwarmRunResult & { readonly events: readonly SwarmEvent[] }> {
+	runProfile(options: ExecutionProfileRunOptions): Promise<ExecutionRunResult> {
 		const { profile, entryAgentId, maxHandoffs, maxTurnsPerAgent, ...rest } = options;
+		// Explicit agent budgets can differ from the profile default. A call can only narrow them.
+		const agents =
+			maxTurnsPerAgent === undefined
+				? profile.swarmAgents
+				: Object.fromEntries(
+						Object.entries(profile.swarmAgents).map(([id, agent]) => {
+							const budget = agent.maxTurns ?? profile.maxTurnsPerAgent ?? maxTurnsPerAgent;
+							return [id, { ...agent, maxTurns: Math.min(budget, maxTurnsPerAgent) }] as const;
+						}),
+					);
 		return this.run({
 			...rest,
-			agents: profile.swarmAgents,
+			agents,
 			entryAgentId: entryAgentId ?? profile.entryAgent,
-			maxHandoffs: maxHandoffs ?? profile.maxHandoffs,
-			maxTurnsPerAgent: maxTurnsPerAgent ?? profile.maxTurnsPerAgent,
+			maxHandoffs: Math.min(maxHandoffs ?? profile.maxHandoffs, profile.maxHandoffs),
+			maxTurnsPerAgent: profile.maxTurnsPerAgent,
 		});
 	}
 	runAndStream(options: ExecutionRunOptions): AsyncGenerator<SwarmEvent, SwarmRunResult, void> {
@@ -115,7 +124,6 @@ export class ExecutionRuntime {
 	}
 }
 
-export const runCompiledOrchestratorProfile = (
-	options: ExecutionProfileRunOptions,
-): Promise<SwarmRunResult & { readonly events: readonly SwarmEvent[] }> =>
+/** Run a supplied profile using only the host’s agent and tool callbacks. */
+export const runCompiledOrchestratorProfile = (options: ExecutionProfileRunOptions): Promise<ExecutionRunResult> =>
 	new ExecutionRuntime({ contextStore: options.contextStore }).runProfile(options);

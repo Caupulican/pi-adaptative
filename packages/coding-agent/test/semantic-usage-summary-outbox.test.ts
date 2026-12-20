@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -401,6 +401,141 @@ function fixtureReceipt() {
 		costStatus: "catalog_priced",
 	};
 }
+
+it.each([false, true])("settles exactly one reserved late receipt (journal unavailable %s)", (unavailable) => {
+	const { directory, delivery, identity, receipt: summary } = fixture();
+	try {
+		const receipt = { ...summary, route: undefined, summaryAccounting: undefined };
+		const lease = delivery.begin(undefined, receipt.origin);
+		const reservation = {
+			requestId: receipt.receiptId,
+			provider: receipt.provider,
+			model: receipt.model,
+			origin: receipt.origin!,
+			startedAt: new Date().toISOString(),
+		};
+		if (unavailable) {
+			const slot = journalSlotOf(identity)!;
+			mkdirSync(slot.path);
+			expect(() => lease.beginRequest!(reservation)).toThrow();
+			lease.beginRequest!(reservation, "dispatched");
+			rmSync(slot.path, { recursive: true });
+		} else lease.beginRequest!(reservation);
+		lease.release();
+		expect(lease.record({ ...receipt, receiptId: "wrong" })).toMatchObject({ kind: "unretained" });
+		expect(delivery.snapshot().unresolved).toBe(1);
+		expect(lease.record(receipt)).toMatchObject({ kind: "physically_recorded" });
+		expect(delivery.snapshot().unresolved).toBe(0);
+		expect(lease.record(receipt)).toMatchObject({ kind: "unretained" });
+	} finally {
+		delivery.dispose();
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+function releasePendingReview(state: Pick<ReturnType<typeof fixture>, "delivery" | "receipt">) {
+	const { receipt: summary, delivery } = state;
+	const receipt = { ...summary, route: undefined, summaryAccounting: undefined };
+	const lease = delivery.begin(undefined, { ...receipt.origin!, goalId: undefined });
+	const reservation = {
+		requestId: receipt.receiptId,
+		provider: receipt.provider,
+		model: receipt.model,
+		origin: receipt.origin!,
+		startedAt: new Date().toISOString(),
+	};
+	lease.beginRequest!(reservation);
+	lease.release();
+	delivery.dispose();
+	return { lease, receipt, reservation };
+}
+
+it.each([false, true])("keeps a late in-memory receipt on its original manager identity (changed %s)", (changed) => {
+	const directory = mkdtempSync(join(tmpdir(), "pi-late-usage-"));
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(directory), directory);
+	let delivery = sessionSemanticUsageOf(manager);
+	try {
+		const { lease, receipt } = releasePendingReview({
+			delivery,
+			receipt: {
+				...fixtureReceipt(),
+				route: undefined,
+				costStatus: "catalog_priced",
+				origin: { sessionId: manager.getSessionId(), operationId: "summary:codec" },
+			},
+		});
+		if (changed) manager.newSession();
+		delivery = sessionSemanticUsageOf(manager);
+		expect(lease.record(receipt).kind).toBe(changed ? "unretained" : "physically_recorded");
+		expect(delivery.hasUsageReceipt(receipt.receiptId)).toBe(!changed);
+	} finally {
+		delivery.dispose();
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+it.each(["same manager", "reopened file", "discarded candidate"])(
+	"delivers the original lease's late charge into the live replacement (%s)",
+	(order) => {
+		const state = fixture();
+		const { directory, identity } = state;
+		const roots = ownerSessionStorageRoots(join(directory, "agent"));
+		let replacement = state.delivery;
+		try {
+			const { lease, receipt } = releasePendingReview(state);
+			const manager = order === "same manager" ? state.manager : SessionManager.open(identity.sessionFile!, roots);
+			replacement = sessionSemanticUsageOf(manager);
+			if (order === "discarded candidate")
+				sessionSemanticUsageOf(SessionManager.open(identity.sessionFile!, roots)).dispose();
+			expect(replacement.snapshot().unresolved).toBe(1);
+			const changed = vi.fn();
+			replacement.subscribeSpending(changed);
+			expect(lease.record(receipt)).toMatchObject({ kind: "physically_recorded" });
+			expect(changed).toHaveBeenCalled();
+			expect(replacement.snapshot().unresolved).toBe(0);
+			expect(replacement.spending("summary:", receipt.receiptId)).toEqual({
+				totalUsd: 0.25,
+				operationUsd: 0.25,
+				unresolved: false,
+			});
+			expect(lease.record(receipt)).toMatchObject({ kind: "unretained" });
+			expect(
+				manager
+					.getEntries()
+					.filter((entry) => entry.type === "custom" && entry.customType === SEMANTIC_USAGE_CUSTOM_TYPE),
+			).toHaveLength(1);
+		} finally {
+			replacement.dispose();
+			rmSync(directory, { recursive: true, force: true });
+		}
+	},
+);
+
+it("keeps the original journal when another file has the same session and pending request IDs", () => {
+	const state = fixture();
+	const roots = ownerSessionStorageRoots(join(state.directory, "agent"));
+	let foreign = state.delivery;
+	try {
+		const { lease, receipt, reservation } = releasePendingReview(state);
+		const otherFile = join(state.directory, "sessions", "other.jsonl");
+		copyFileSync(state.identity.sessionFile!, otherFile);
+		foreign = sessionSemanticUsageOf(SessionManager.open(otherFile, roots));
+		const other = foreign.begin(undefined, receipt.origin);
+		other.beginRequest!(reservation);
+		other.release();
+		expect(lease.record(receipt)).toMatchObject({ kind: "durably_pending" });
+		expect(foreign.snapshot().unresolved).toBe(1);
+		expect(foreign.spending("summary:", receipt.receiptId)).toEqual({
+			totalUsd: 0,
+			operationUsd: 0,
+			unresolved: true,
+		});
+		expect(readJournal(journalSlotOf(state.identity)!)?.records).toMatchObject([{ reportId: receipt.receiptId }]);
+	} finally {
+		foreign.dispose();
+		rmSync(state.directory, { recursive: true, force: true });
+	}
+});
 
 it("exposes unresolved dispatched usage across owner recovery and clears it on a measured free receipt", () => {
 	const state = fixture();

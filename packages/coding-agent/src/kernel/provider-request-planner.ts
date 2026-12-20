@@ -339,6 +339,17 @@ export function isContextPlanDispatchCurrent(plan: Pick<AgentContextPlan, "isDis
 	return current === true;
 }
 
+/** A failed release must neither hide the dispatch error nor interrupt another plan's cleanup. */
+export function releaseContextPlan(plan: AgentContextPlan, kind: "discard" | "rejectProviderHistory"): void {
+	const warn = () => harnessLog.warn("context", "Provider history cleanup failed", { kind });
+	try {
+		const result: unknown = plan[kind]?.();
+		if (result !== undefined) void Promise.resolve(result).catch(warn);
+	} catch {
+		warn();
+	}
+}
+
 /** Auth and host model preparation share one ordering for planned and direct requests. */
 export async function resolveProviderRequestOptions(
 	config: Parameters<typeof resolveProviderRequestAuthOptions>[0] &
@@ -881,6 +892,12 @@ export async function startPlannedAgentProviderRequestWithId(
 			if (disturbance) config.onSentPrefixDisturbance(disturbance);
 		}
 		let keepPlan = false;
+		let rejected = false;
+		const rejectHistory = () => {
+			if (rejected) return;
+			rejected = true;
+			releaseContextPlan(plan, "rejectProviderHistory");
+		};
 		let discardPreflight: (() => void) | undefined;
 		try {
 			signal?.throwIfAborted();
@@ -1040,7 +1057,8 @@ export async function startPlannedAgentProviderRequestWithId(
 			// already lowered both marks to the shared prefix (`lowerPrefixMarksToSharedPrefix`). Both marks
 			// are updated identically here - they diverge only in WHEN they get reset
 			// (see ProviderRequestPrefixState in types.ts), not in how they grow within a run/session.
-			advancePrefixMarks(config, sourceContext.messages.length);
+			const sentCount = sourceContext.messages.length;
+			advancePrefixMarks(config, sentCount);
 			requestAuth.requestGuard?.(config.model, signal);
 			plan.commit?.();
 			const lastSource = sourceContext.messages.at(-1);
@@ -1073,7 +1091,7 @@ export async function startPlannedAgentProviderRequestWithId(
 							? sourceContext
 							: { ...sourceContext, messages: sourceContext.messages.slice() },
 					sourceBoundary: {
-						count: sourceContext.messages.length,
+						count: sentCount,
 						last: lastSource,
 						lastRevision: lastSource ? messageContentRevision(lastSource) : undefined,
 					},
@@ -1135,18 +1153,20 @@ export async function startPlannedAgentProviderRequestWithId(
 							)
 						: streamFunction(config.model, providerContext, providerOptions),
 			)) as Awaited<ReturnType<StreamFn>>;
-			if (acceptProjection || plan.acceptProviderHistory) {
+			if (acceptProjection || plan.acceptProviderHistory || plan.rejectProviderHistory) {
 				// A stream object can also represent a pre-dispatch guard/redaction refusal. Retain only
 				// when this request has a provider result that can be used by the next turn.
 				void stream
 					.result()
 					.then((message) => {
-						if (message.stopReason !== "error" && message.stopReason !== "aborted" && !signal?.aborted) {
-							acceptProjection?.();
-							plan.acceptProviderHistory?.();
+						if (message.stopReason === "error" || message.stopReason === "aborted" || signal?.aborted) {
+							rejectHistory();
+							return;
 						}
+						acceptProjection?.();
+						plan.acceptProviderHistory?.(sentCount);
 					})
-					.catch(() => undefined);
+					.catch(rejectHistory);
 			}
 			return {
 				requestId,
@@ -1157,12 +1177,15 @@ export async function startPlannedAgentProviderRequestWithId(
 				...(responseMode === "answer_only" ? { responseMode } : {}),
 				observeAssistant: plan.providerHistory?.observeAssistant,
 			};
+		} catch (error) {
+			if (keepPlan) rejectHistory();
+			throw error;
 		} finally {
 			if (!keepPlan) {
 				try {
 					discardPreflight?.();
 				} finally {
-					plan.discard?.();
+					releaseContextPlan(plan, "discard");
 				}
 			}
 		}

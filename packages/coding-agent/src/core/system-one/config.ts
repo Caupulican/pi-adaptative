@@ -19,7 +19,6 @@ export interface PreparedJevRequest {
 	readonly canonicalStateJson: string;
 	readonly stateHash: string;
 	readonly redactedState: unknown;
-	readonly programHash?: string;
 }
 
 /** Optional transport metadata passed outside `EvaluationInput` so strict contract validation stays intact. */

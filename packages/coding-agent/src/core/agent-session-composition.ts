@@ -109,6 +109,7 @@ import {
 import type { AdaptationProjection } from "./operator-projection/types.ts";
 import type { BackgroundLaneControllerDeps, RunningAttemptWaitOutcome } from "./orchestration/background-lane-deps.ts";
 import { getResumableHumanInputSnapshot } from "./orchestration/human-input.ts";
+import type { SupervisionWiringDeps } from "./orchestration/session-contracts.ts";
 import { NONTERMINAL_WORKER_ATTEMPT_STATUSES, type TaskRuntimeProjection } from "./orchestration/task-runtime-state.ts";
 import { goalObjectiveId } from "./orchestration/work-state-projection.ts";
 import { ReturnBriefController } from "./owner-decisions/return-brief-controller.ts";
@@ -130,7 +131,7 @@ import type { SkillVaultController } from "./skill-vault.ts";
 import type { SystemOneSteeringPlane } from "./steering/system-one-steering-plane.ts";
 import { continuousChatSpendFile, orchestrationEventStoreDir } from "./storage/agent-paths.ts";
 import { WorkerSemanticSupervisor } from "./supervision/worker-semantic-supervisor.ts";
-import { type WorkerControlPort, WorkerSupervisionCoordinator } from "./supervision/worker-supervision-coordinator.ts";
+import { WorkerSupervisionCoordinator } from "./supervision/worker-supervision-coordinator.ts";
 import { SystemOneDisabledError } from "./system-one/access.ts";
 import { sameLaneVerificationDirective } from "./system-one/control-directive.ts";
 import type { SystemOneController } from "./system-one/controller.ts";
@@ -219,23 +220,7 @@ export function createSessionOperatorProjection(deps: SessionOperatorProjectionW
 	});
 }
 
-/** What live supervision reaches in the session that runs it: System One's steering, its notices and its ledger. */
-export interface SupervisionWiringDeps {
-	readonly sessionManager: Pick<SessionManager, "getSessionId">;
-	readonly cwd: string;
-	/** System One availability and steering plane; semantic supervision is skipped when System One is off. */
-	readonly systemOne: {
-		readonly enabled: boolean;
-		readonly steeringPlane: SystemOneSteeringPlane | undefined;
-	};
-	/** The levers over the observed loop: a worker's lane, or a bot session's own turn. */
-	readonly control: WorkerControlPort;
-	emit(event: AgentSessionEvent): void;
-	getOperatorProjection(): Pick<SessionOperatorProjection, "eventBridge">;
-	getDecisionLedger(): Pick<DecisionLedgerStore, "recordSupervisionAction"> | undefined;
-	/** Whether an observed attempt is still running; a verdict that settles after it ended is stale. */
-	isAttemptLive(attemptId: string): boolean;
-}
+export type { SupervisionWiringDeps };
 
 export interface SessionWorkerSupervisionWiringDeps extends Omit<SupervisionWiringDeps, "control" | "isAttemptLive"> {
 	readonly systemOneWorkerControl: Pick<SystemOneWorkerControl, "steerWorker" | "cancelWorker">;

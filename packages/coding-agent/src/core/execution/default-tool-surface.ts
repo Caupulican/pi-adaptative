@@ -12,6 +12,7 @@
  */
 
 import { TOOL_SCHEMA_SEARCH_NAME } from "@caupulican/pi-ai";
+import { STABLE_SHELL_TOOL_NAME } from "../../kernel/l2b-tool-ports.ts";
 import { ASSIGN_TOOL_NAME } from "../../kernel/tool-contracts/assign-tool-name.ts";
 import { GOAL_LIFECYCLE_TOOL_NAMES, LEGACY_GOAL_TOOL_NAME } from "../../kernel/tool-contracts/goal-tool-names.ts";
 import { LOOKUP_TOOL_NAME } from "../../kernel/tool-contracts/lookup-tool-name.ts";
@@ -23,7 +24,7 @@ import { CODEMODE_PROMPT_TOOL_NAMES } from "../codemode/receipt.ts";
 import { PROACTIVITY_TOOL_NAME } from "../proactivity/proactivity-tool.ts";
 import { ROUTINE_TOOL_NAME, WATCH_TOOL_NAME } from "../routines/routine-tool-names.ts";
 
-export const STABLE_SHELL_TOOL_NAME = "bash" as const;
+export { STABLE_SHELL_TOOL_NAME };
 
 export function getDefaultActiveToolNames(_platform: NodeJS.Platform = process.platform): readonly string[] {
 	return [

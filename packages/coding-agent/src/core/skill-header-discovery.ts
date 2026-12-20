@@ -27,12 +27,8 @@ const BARE_ACK_RE = /^(?:ok|yes|no|thanks|continue|proceed|done|lgtm|sure|go|yep
 const SHORT_NON_ACTION_CHAT_RE =
 	/^(?:hi|hello|hey|yo|sup|oi|ol[aá]|bom\s+dia|boa\s+tarde|boa\s+noite|good\s+(?:morning|afternoon|evening|night)|how\s+are\s+you|tudo\s+bem|thanks?|thank\s+you|obrigad[oa]|valeu|cool|nice|great|awesome|perfect|sweet|got\s+it|understood|makes\s+sense|fair|agreed|sounds\s+good|lol|haha|hehe|hmm+|huh|oh|ah|wow|bye|goodbye|tchau|see\s+you|cheers|ping|pong|ok|okay|k|kk+|yep|yeah|yup|nope|nah|sure|fine|alright|sim|n[aã]o|blz|beleza)[.!?,;\s]*$/iu;
 
-function isNonActionSkillChat(query: string, terms: ReadonlySet<string>): boolean {
-	return (
-		BARE_ACK_RE.test(query) ||
-		isGreetingText(query) ||
-		(terms.size <= 1 && (SHORT_NON_ACTION_CHAT_RE.test(query) || query.length <= 3))
-	);
+function isNonActionSkillChat(query: string): boolean {
+	return BARE_ACK_RE.test(query) || isGreetingText(query) || SHORT_NON_ACTION_CHAT_RE.test(query);
 }
 export const MAX_DISCOVERED_SKILL_HEADERS = 8;
 export const DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS = 3;
@@ -278,12 +274,15 @@ const OUTPUT_FORMAT_SKILL_ROUTES: ReadonlyArray<{ readonly skill: string; readon
 	},
 ];
 
-/**
- * Highest-priority format skill demanded by a query (`explain-flow > explain-html > explain-diagram > explain-video`).
- */
-function demandedFormatSkill(query: string): string | undefined {
-	return OUTPUT_FORMAT_SKILL_ROUTES.find((route) => route.demands.some((demand) => positiveMatch(query, demand)))
-		?.skill;
+function prepareSkillQuery(rawQuery: string) {
+	const query = rawQuery.trim().slice(0, MAX_SKILL_SEARCH_QUERY_CHARS);
+	const normalizedQuery = query.normalize("NFKC").toLowerCase();
+	const explicitFormat = query
+		? OUTPUT_FORMAT_SKILL_ROUTES.find((route) =>
+				route.demands.some((demand) => positiveMatch(normalizedQuery, demand)),
+			)?.skill
+		: undefined;
+	return { query, normalizedQuery, explicitFormat };
 }
 
 const TEAM_DESIGN_SKILL = "design-bot-team";
@@ -411,6 +410,7 @@ export class SkillDiscovery {
 
 	clear(): void {
 		this.selected.clear();
+		this.restored = false;
 		this.headerProjection = undefined;
 		this.catalog = undefined;
 		this.recentRank = undefined;
@@ -504,10 +504,8 @@ export class SkillDiscovery {
 
 	async search(rawQuery: string, options: SkillDiscoveryOptions = {}): Promise<SkillSearchResult> {
 		options.signal?.throwIfAborted();
-		const query = rawQuery.trim().slice(0, MAX_SKILL_SEARCH_QUERY_CHARS);
+		const { query, normalizedQuery, explicitFormat } = prepareSkillQuery(rawQuery);
 		if (!query) return { candidates: [] };
-		const normalizedQuery = query.normalize("NFKC").toLowerCase();
-		const explicitFormat = demandedFormatSkill(normalizedQuery);
 		let eligible = this.deps.getEligibleSkills();
 		const generation = this.generation;
 		const direct = this.findDirect(eligible, normalizedQuery, explicitFormat);
@@ -599,12 +597,11 @@ export class SkillDiscovery {
 		options: SkillDiscoveryOptions & { readonly limit?: number } = {},
 	): Promise<readonly SkillHeader[]> {
 		options.signal?.throwIfAborted();
-		const query = rawQuery.trim().slice(0, MAX_SKILL_SEARCH_QUERY_CHARS);
+		const { query, normalizedQuery, explicitFormat } = prepareSkillQuery(rawQuery);
 		if (!query) return [];
 		const limit = Math.max(1, Math.min(options.limit ?? MAX_DISCOVERED_SKILL_HEADERS, MAX_DISCOVERED_SKILL_HEADERS));
-		const normalizedQuery = query.normalize("NFKC").toLowerCase();
-		const explicitFormat = demandedFormatSkill(normalizedQuery);
 		let eligible = this.deps.getEligibleSkills();
+		const generation = this.generation;
 		const previousWorkflow = this.workflowRevision;
 		const picked = new Map<string, SkillHeader>();
 		const pickedSkills: Skill[] = [];
@@ -620,7 +617,7 @@ export class SkillDiscovery {
 		let direct = this.findDirect(eligible, normalizedQuery, explicitFormat);
 		if (direct) collect(direct.skill, direct.ranking);
 		const terms = searchTerms(query);
-		if (terms.size > 0 && picked.size < limit) {
+		if (terms.size > 0 && picked.size < limit && !isNonActionSkillChat(normalizedQuery)) {
 			let prepared = this.prepareSearch(this.captureCatalog(eligible), normalizedQuery, terms);
 			const canRefresh =
 				this.lastDiscoverRefreshAt === 0 ||
@@ -629,6 +626,7 @@ export class SkillDiscovery {
 				this.lastDiscoverRefreshAt = this.deps.now();
 				this.deps.refreshSkills();
 				eligible = this.deps.getEligibleSkills();
+				if (generation !== this.generation) return [];
 				direct = this.findDirect(eligible, normalizedQuery, explicitFormat);
 				if (direct) collect(direct.skill, direct.ranking);
 				prepared = this.prepareSearch(this.captureCatalog(eligible), normalizedQuery, terms);
@@ -665,10 +663,9 @@ export class SkillDiscovery {
 				collect(candidateSkill, "lexical");
 			}
 			const semanticCandidates = legacy.candidates;
-			if (picked.size === 0 && semanticCandidates.length > 0 && !isNonActionSkillChat(normalizedQuery, terms)) {
+			if (picked.size === 0 && semanticCandidates.length > 0 && (terms.size > 1 || normalizedQuery.length > 3)) {
 				const source = this.semanticSource();
 				if (source) {
-					const generation = this.generation;
 					const semantic = await this.semanticRanking.rank({
 						source,
 						query,
@@ -692,7 +689,7 @@ export class SkillDiscovery {
 			}
 		}
 		// An older semantic search must not remove a more recent selection, including a repeated choice.
-		if (this.workflowRevision === previousWorkflow) this.clearWorkflowHeader();
+		if (generation === this.generation && this.workflowRevision === previousWorkflow) this.clearWorkflowHeader();
 		return [...picked.values()];
 	}
 

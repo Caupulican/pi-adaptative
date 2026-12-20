@@ -115,9 +115,8 @@ export class TypeSafeSystemOneDecisionEngine implements SemanticDecisionEngine {
 
 		// Digested before the paid call, so a state the digest cannot read fails before anything is spent.
 		const programDigest = strictCanonicalDigest(questions);
-		const preparedState = options?.preparedState ?? prepareJevState(state);
-		const stateDigest = preparedState.stateHash;
-		const prepared: PreparedJevRequest = { ...preparedState, programHash: programDigest };
+		const prepared = options?.preparedState ?? prepareJevState(state);
+		const stateDigest = prepared.stateHash;
 		const startTime = Date.now();
 		const response = await this.adapter.evaluate(
 			{

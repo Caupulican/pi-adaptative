@@ -10,6 +10,7 @@ import type { ThinkingLevel } from "./types.ts";
 export const SWARM_CONTEXT_MAX_BYTES = 64 * 1024;
 /** Current schema version for declarative orchestrator profile documents. */
 export const ORCHESTRATOR_PROFILE_V2_SCHEMA_VERSION = 2 as const;
+export const ORCHESTRATOR_PROFILE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 /** Default maximum number of direct agent-to-agent handoffs per Swarm run. */
 export const DEFAULT_SWARM_MAX_HANDOFFS = 12;
 /** Maximum nesting depth allowed when validating Swarm JSON values. */

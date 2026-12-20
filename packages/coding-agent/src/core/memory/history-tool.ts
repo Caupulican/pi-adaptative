@@ -11,6 +11,7 @@
 import { Type } from "typebox";
 import type { ToolDefinitionContract as ToolDefinition } from "../../kernel/extension-contracts.ts";
 import type { AgentToolErrorKind } from "../../kernel/index.ts";
+import { historyRefusalKind } from "../../kernel/l2b-context-ports.ts";
 import type { AgentToolResult } from "../../kernel/types.ts";
 import {
 	TRANSCRIPT_FOREGROUND_READ_MS,
@@ -127,15 +128,7 @@ export function memoryFailure(
 	};
 }
 
-/**
- * The error kind of a typed history refusal, for the root tool and the worker's `memory_read` alike. A `pending`
- * read did not run to completion (the index is still starting), so it is a tool failure, which the shared
- * not-ready class admits once unchanged; every other typed refusal is the completed answer for that request or
- * handle, delivered verbatim, and repeating it unchanged cannot change it.
- */
-export function historyRefusalKind(status: string): AgentToolErrorKind {
-	return status === "pending" ? "tool_failure" : "operation_outcome";
-}
+export { historyRefusalKind };
 
 /** A history outcome as a tool result, marked as recalled history whether it succeeded or was refused. */
 export function historyOutcomeResult(outcome: TranscriptToolOutcome): AgentToolResult<Record<string, unknown>> {

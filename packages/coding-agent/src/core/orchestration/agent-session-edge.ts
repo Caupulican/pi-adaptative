@@ -3,6 +3,12 @@
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { type HarnessNotice, wordedNotice } from "../../kernel/harness-notice-contracts.ts";
 import { type BeforeToolCallResult, MAX_TOOL_FAILURE_DIAGNOSTIC_CHARS } from "../../kernel/index.ts";
+import {
+	OUTWARD_DRAFT_CUSTOM_TYPE,
+	OUTWARD_DRAFT_STATE_CUSTOM_TYPE,
+	type OutwardDraftStateRecord,
+	type OwnerDecisionByRecord,
+} from "../../kernel/l2b-runtime-ports.ts";
 import type { SessionEntry } from "../../kernel/node.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { isNestedCallPurpose, type NestedCallPurpose } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
@@ -255,9 +261,6 @@ export function originLabel(origin: TurnOriginRecord): string {
 	return englishText().notices.heldActionOrigin(origin);
 }
 
-export const OUTWARD_DRAFT_CUSTOM_TYPE = "pi_outward_draft";
-/** A kept draft's later state (`OutwardDraftStateRecord`), apart from the drafts themselves. */
-export const OUTWARD_DRAFT_STATE_CUSTOM_TYPE = "pi_outward_draft_state";
 /** Pending drafts one branch keeps; past it the gate still prepares (refuses to run) but keeps no further draft. */
 export const MAX_OUTWARD_DRAFTS = 64;
 
@@ -297,38 +300,12 @@ export interface OutwardDraftRecord {
 	readonly purpose?: NestedCallPurpose;
 }
 
-/** Who decided on a draft from an owner channel: the channel, the sender's digest, the delivery ref, the event's digest. */
-export interface OwnerDecisionByRecord {
-	readonly channel: string;
-	readonly senderDigest: string;
-	readonly ref: string;
-	readonly eventDigest: string;
-}
-
-/** A kept draft's recorded state. `released` is written at the start of the matching terminal or approved call; `approved` and `denied` are the owner's answers from an owner channel. Dismissal and expiry are not written: they follow from the branch and the clock. */
-export type OutwardDraftStateRecord =
-	| {
-			readonly version: 1;
-			readonly id: string;
-			readonly state: "released";
-			readonly at: string;
-			readonly alsoReleased?: readonly string[];
-	  }
-	| {
-			readonly version: 1;
-			readonly id: string;
-			readonly state: "approved";
-			readonly at: string;
-			readonly callDigest: string;
-			readonly by: OwnerDecisionByRecord;
-	  }
-	| {
-			readonly version: 1;
-			readonly id: string;
-			readonly state: "denied";
-			readonly at: string;
-			readonly by: OwnerDecisionByRecord;
-	  };
+export {
+	OUTWARD_DRAFT_CUSTOM_TYPE,
+	OUTWARD_DRAFT_STATE_CUSTOM_TYPE,
+	type OutwardDraftStateRecord,
+	type OwnerDecisionByRecord,
+};
 
 /** Reads to derive a draft's approval and expiry: the live run's decisive origin and the delivery queue. */
 export interface OutwardDraftStateContext {

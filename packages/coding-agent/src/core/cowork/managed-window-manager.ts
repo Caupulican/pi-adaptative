@@ -3,8 +3,8 @@
  * Reuses one window per `(kind, repoOrWorktreePath)` and cascades Herdr -> tmux -> browser -> overlay.
  */
 
-import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, lstatSync, readdirSync, readFileSync, rmdirSync, unlinkSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { homedir } from "node:os";
 import { join, relative, resolve } from "node:path";
@@ -18,6 +18,7 @@ import type {
 	ManagedWindowSpec,
 } from "../../kernel/cowork-contracts.ts";
 import { type BoundedCommandRunner, runBoundedCommand, spawnProcess } from "../../utils/child-process.ts";
+import { openBrowser } from "../../utils/open-browser.ts";
 import { samePaneOccupant } from "../collaboration/backend.ts";
 import { detectHerdrCallerContext, type HerdrCallerContext } from "../collaboration/backend-resolver.ts";
 import {
@@ -26,7 +27,8 @@ import {
 	subscribeHerdrPaneEvents,
 } from "../collaboration/herdr-channel.ts";
 import { herdrRecord, parseHerdrPane } from "../collaboration/herdr-codec.ts";
-import { type CoworkBridge, MAX_COWORK_PAYLOAD_BYTES, sendCoworkVerdict } from "./bridge.ts";
+import { coworkRunDir, isCoworkOverlayName } from "../storage/agent-paths.ts";
+import { type CoworkBridge, coworkTokenEquals, MAX_COWORK_PAYLOAD_BYTES, sendCoworkVerdict } from "./bridge.ts";
 import { buildLazygitArgs, shSingleQuote, writeLazygitOverlay } from "./lazygit-overlay.ts";
 
 interface DiffOpenCtx {
@@ -84,12 +86,6 @@ function makeHandle(
 	return { id, kind, backend, repoOrWorktreePath, title, owned: true, openedAt: Date.now(), ...extra };
 }
 
-function tokenEquals(expected: string, actual: string): boolean {
-	const a = Buffer.from(expected, "utf8");
-	const b = Buffer.from(actual, "utf8");
-	return a.length === b.length && timingSafeEqual(a, b);
-}
-
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
 	res.writeHead(status, { "content-type": "application/json" });
 	res.end(JSON.stringify(payload));
@@ -119,21 +115,6 @@ function buildPreviewHtml(title: string, repoPath: string, token: string, hasRaw
 <script>const tok=${JSON.stringify(token)},repoRoot=${JSON.stringify(repoPath)};async function s(v,g){const d=document.getElementById('d').value,f=document.getElementById('f').value.trim();const r=await fetch('/verdict?token='+encodeURIComponent(tok),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({verdict:v,repoRoot,file:f||undefined,reason:v==='block'?d:undefined,note:v==='comment'?d:undefined,toggleHold:Boolean(g)})});const j=await r.json();document.getElementById('st').textContent=j.ok?'sent: '+(j.outcome?.verdict||v):'err: '+(j.error||'failed');}</script></body></html>`;
 }
 
-async function defaultOpenBrowser(url: string): Promise<boolean> {
-	const isWin = process.platform === "win32";
-	const cmd = process.platform === "darwin" ? "open" : isWin ? "cmd" : "xdg-open";
-	try {
-		spawnProcess(cmd, isWin ? ["/c", "start", "", url] : [url], {
-			detached: true,
-			stdio: "ignore",
-			windowsHide: true,
-		}).unref();
-		return true;
-	} catch {
-		return false;
-	}
-}
-
 export class ManagedWindowManager {
 	private readonly opts: ManagedWindowManagerOptions;
 	private readonly sessionCoworkDir: string;
@@ -142,38 +123,56 @@ export class ManagedWindowManager {
 	private readonly detectHerdr: typeof detectHerdrCallerContext;
 	private readonly connectHerdr: typeof connectHerdrChannel;
 	private readonly getSettings: () => CoworkSettings;
-	private readonly openBrowser: (url: string) => Promise<boolean>;
 	private readonly entries = new Map<string, ManagedEntry>();
 	private readonly keyToId = new Map<string, string>();
 	private nextSeq = 1;
+	private pending = Promise.resolve();
+	private shutdown?: Promise<void>;
 
 	constructor(opts: ManagedWindowManagerOptions) {
 		this.opts = opts;
-		const safeSession = opts.sessionId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 80) || "session";
-		this.sessionCoworkDir = join(opts.agentDir ?? join(homedir(), ".pi", "agent"), "run", `cowork-${safeSession}`);
+		this.sessionCoworkDir = coworkRunDir(opts.agentDir ?? join(homedir(), ".pi", "agent"), opts.sessionId);
 		this.env = opts.env ?? process.env;
 		this.run = opts.run ?? runBoundedCommand;
 		this.detectHerdr = opts.detectHerdr ?? detectHerdrCallerContext;
 		this.connectHerdr = opts.connectHerdr ?? connectHerdrChannel;
 		this.getSettings = opts.getSettings ?? (() => ({ autoMode: "manual" }));
-		this.openBrowser = opts.openBrowser ?? defaultOpenBrowser;
 	}
 
-	private async runOk(cmd: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs: number) {
-		const out = await this.run(cmd, args, { env, timeoutMs });
+	/** Window creation and teardown share one session directory. A close must observe every earlier open. */
+	private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+		const result = this.pending.then(operation);
+		this.pending = result.then(
+			() => {},
+			() => {},
+		);
+		return result;
+	}
+
+	private async runOk(cmd: string, args: string[], env: NodeJS.ProcessEnv, operation: "open" | "control" = "control") {
+		const out = await this.run(cmd, args, { env, timeoutMs: operation === "open" ? 10000 : 5000 });
+		if (operation === "open" && out.reason !== "not_found" && (out.reason !== "exited" || out.code === null))
+			throw new Error(
+				`Cowork ${cmd} pane creation was not confirmed (${out.reason}). Check the terminal before retrying.`,
+			);
 		return out.reason === "exited" && out.code === 0 ? out.stdout : undefined;
 	}
 
-	async open(spec: ManagedWindowSpec): Promise<ManagedWindowHandle> {
+	open(spec: ManagedWindowSpec): Promise<ManagedWindowHandle> {
+		return this.enqueue(() => this.openWindow(spec));
+	}
+
+	private async openWindow(spec: ManagedWindowSpec): Promise<ManagedWindowHandle> {
+		if (this.shutdown) throw new Error("Cowork window manager is disposed.");
 		const repoPath = resolve(spec.repoOrWorktreePath);
 		const key = windowKey(spec.kind, repoPath);
 		const existingId = this.keyToId.get(key);
 		const existing = existingId ? this.entries.get(existingId) : undefined;
 		if (existing) {
-			if (await this.isEntryAlive(existing)) {
-				existing.handle = { ...existing.handle, lastFocusedAt: Date.now() };
-				await this.focusHandle(existing);
-				return existing.handle;
+			if ((await this.isEntryAlive(existing)) && this.entries.get(existing.handle.id) === existing) {
+				if (existing.previewServer) return existing.handle;
+				await this.focus(spec.kind, repoPath);
+				if (this.entries.get(existing.handle.id) === existing) return existing.handle;
 			}
 			this.deregister(existing.handle.id);
 		} else if (existingId) {
@@ -187,6 +186,7 @@ export class ManagedWindowManager {
 			spec.kind === "preview" || preferred === "browser"
 				? await this.openBrowserWindow(id, key, spec, repoPath, title)
 				: await this.openDiffWindow(id, key, repoPath, title, spec, preferred, settings);
+		if (entry.handle.configurationOnly) return entry.handle;
 		this.entries.set(id, entry);
 		this.keyToId.set(key, id);
 		return entry.handle;
@@ -220,9 +220,13 @@ export class ManagedWindowManager {
 			layout: spec.layout ?? settings.layout ?? "split",
 			ratio: clampRatio(spec.splitRatio ?? settings.splitRatio),
 		};
-		const overlayEntry = (owned = true): ManagedEntry => ({
+		const overlayEntry = (configurationOnly = true): ManagedEntry => ({
 			key,
-			handle: makeHandle(id, "diff", "overlay", repoPath, title, { overlayPath, owned }),
+			handle: makeHandle(id, "diff", "overlay", repoPath, title, {
+				overlayPath,
+				owned: false,
+				...(configurationOnly ? { configurationOnly: true } : {}),
+			}),
 		});
 		if (preferred !== "overlay" && !findBinaryOnPath("lazygit", this.env)) {
 			this.opts.onWarning?.(
@@ -243,7 +247,7 @@ export class ManagedWindowManager {
 						: undefined;
 			if (entry) return entry;
 		}
-		if (preferred !== "overlay" && this.trySpawnExternalTerminal(repoPath, lgArgs, ctx.winEnv))
+		if (preferred !== "overlay" && (await this.trySpawnExternalTerminal(repoPath, lgArgs, ctx.winEnv)))
 			return overlayEntry(false);
 		if (preferred !== "overlay") {
 			this.opts.onWarning?.(
@@ -253,11 +257,11 @@ export class ManagedWindowManager {
 		return overlayEntry();
 	}
 
-	private trySpawnExternalTerminal(
+	private async trySpawnExternalTerminal(
 		repoPath: string,
 		lgArgs: readonly string[],
 		winEnv: Record<string, string>,
-	): boolean {
+	): Promise<boolean> {
 		const candidates =
 			process.platform === "win32"
 				? [{ bin: "wt", args: ["-d", repoPath, "lazygit", ...lgArgs] }]
@@ -269,13 +273,20 @@ export class ManagedWindowManager {
 		for (const { bin, args } of candidates) {
 			if (!findBinaryOnPath(bin, this.env)) continue;
 			try {
-				spawnProcess(bin, args, {
+				const child = spawnProcess(bin, args, {
 					env: { ...this.env, ...winEnv },
 					detached: true,
 					stdio: "ignore",
 					windowsHide: true,
-				}).unref();
-				return true;
+				});
+				const started = await new Promise<boolean>((ready) => {
+					child.once("error", () => ready(false));
+					child.once("spawn", () => ready(true));
+				});
+				if (started) {
+					child.unref();
+					return true;
+				}
 			} catch {}
 		}
 		return false;
@@ -283,8 +294,8 @@ export class ManagedWindowManager {
 
 	private async isEntryAlive(entry: ManagedEntry): Promise<boolean> {
 		if (entry.handle.backend !== "tmux" || !entry.handle.tmuxTarget) return true;
-		const stdout = await this.runOk("tmux", ["list-panes", "-a", "-F", "#{pane_id}"], this.env, 5000);
-		if (stdout === undefined) return false;
+		const stdout = await this.runOk("tmux", ["list-panes", "-a", "-F", "#{pane_id}"], this.env);
+		if (stdout === undefined) throw new Error("Cannot verify the existing cowork tmux pane.");
 		return new Set(
 			stdout
 				.split("\n")
@@ -305,56 +316,60 @@ export class ManagedWindowManager {
 			ctx.layout === "tab"
 				? ["tab", "create", "--workspace", caller.workspaceId, ...common]
 				: ["pane", "split", caller.paneId, "--direction", "right", "--ratio", String(ctx.ratio), ...common];
-		let stdout = await this.runOk(exe, baseArgs, runEnv, 10000);
+		let stdout = await this.runOk(exe, baseArgs, runEnv, "open");
 		if (stdout === undefined && ctx.layout === "split") {
 			stdout = await this.runOk(
 				exe,
 				baseArgs.filter((arg, idx) => arg !== "--ratio" && baseArgs[idx - 1] !== "--ratio"),
 				runEnv,
-				10000,
+				"open",
 			);
 		}
 		if (stdout === undefined) return undefined;
-		let parsedPane: ReturnType<typeof parseHerdrPane>;
-		try {
-			const result = herdrRecord(herdrRecord(JSON.parse(stdout)).result);
-			parsedPane = parseHerdrPane(result.pane ?? result.root_pane);
-		} catch {
-			return undefined;
-		}
+		// A successful create with a malformed reply may have opened a pane. Never replay it.
+		const result = herdrRecord(herdrRecord(JSON.parse(stdout)).result);
+		const parsedPane = parseHerdrPane(result.pane ?? result.root_pane);
+		const handle = makeHandle(ctx.id, "diff", "herdr", ctx.repoPath, ctx.title, {
+			paneId: parsedPane.paneId,
+			terminalId: parsedPane.terminalId,
+			workspaceId: parsedPane.workspaceId,
+			tabId: parsedPane.tabId,
+			overlayPath: ctx.overlayPath,
+		});
+		const controller = new AbortController();
+		// The connection owns this signal for its entire lifetime. Only startup has a five-second deadline.
+		const deadline = setTimeout(() => controller.abort(), 5000);
+		let closed = false;
 		let channel: HerdrEventChannel | undefined;
-		let unsubscribe: (() => void) | undefined;
+		let off: (() => void) | undefined;
+		const unsubscribe = () => {
+			off?.();
+			channel?.close();
+		};
 		try {
-			channel = await this.connectHerdr(caller.socketPath, AbortSignal.timeout(5000));
-			const off = channel.onEvent((raw) => {
-				const ev = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-				const data = ev.data && typeof ev.data === "object" ? (ev.data as Record<string, unknown>) : {};
-				if (data.pane_id === parsedPane.paneId && (ev.event === "pane_closed" || ev.event === "pane_exited")) {
+			channel = await this.connectHerdr(caller.socketPath, controller.signal);
+			off = channel.onEvent((raw) => {
+				const ev = herdrRecord(raw);
+				if (ev.event !== "pane_closed" && ev.event !== "pane_exited") return;
+				if (herdrRecord(ev.data).pane_id === parsedPane.paneId) {
+					closed = true;
 					this.deregister(ctx.id);
 				}
 			});
-			unsubscribe = () => {
-				off();
-				channel?.close();
-			};
 			await subscribeHerdrPaneEvents(channel, parsedPane.paneId);
-			await channel.request("pane.send_input", { pane_id: parsedPane.paneId, text: ctx.lgCmd, keys: ["enter"] });
+			const current = herdrRecord(await channel.request("pane.get", { pane_id: parsedPane.paneId }));
+			if (!samePaneOccupant(parseHerdrPane(current.pane), parsedPane)) closed = true;
+			if (!closed)
+				await channel.request("pane.send_input", { pane_id: parsedPane.paneId, text: ctx.lgCmd, keys: ["enter"] });
+			if (!closed) return { key: ctx.key, herdrCaller: caller, unsubscribe, handle };
+			unsubscribe();
 		} catch {
-			unsubscribe?.();
-			return undefined;
+			unsubscribe();
+			if (!closed) await this.closeOwnedHerdrPane(caller, handle);
+		} finally {
+			clearTimeout(deadline);
 		}
-		return {
-			key: ctx.key,
-			herdrCaller: caller,
-			unsubscribe,
-			handle: makeHandle(ctx.id, "diff", "herdr", ctx.repoPath, ctx.title, {
-				paneId: parsedPane.paneId,
-				terminalId: parsedPane.terminalId,
-				workspaceId: parsedPane.workspaceId,
-				tabId: parsedPane.tabId,
-				overlayPath: ctx.overlayPath,
-			}),
-		};
+		return undefined;
 	}
 
 	private async tryOpenTmux(ctx: DiffOpenCtx): Promise<ManagedEntry | undefined> {
@@ -372,8 +387,9 @@ export class ManagedWindowManager {
 			...envArgs(ctx.winEnv, "-e"),
 			ctx.lgCmd,
 		];
-		const target = (await this.runOk("tmux", args, this.env, 10000))?.trim();
-		if (!target) return undefined;
+		const target = (await this.runOk("tmux", args, this.env, "open"))?.trim();
+		if (target === undefined) return undefined;
+		if (!/^%\d+$/.test(target)) throw new Error("tmux did not identify the new cowork pane. Check the terminal.");
 		return {
 			key: ctx.key,
 			handle: makeHandle(ctx.id, "diff", "tmux", ctx.repoPath, ctx.title, {
@@ -398,7 +414,11 @@ export class ManagedWindowManager {
 				? candidate
 				: undefined;
 		const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-			void this.handlePreviewRequest(req, res, previewToken, title, repoPath, rawPath, id);
+			void this.handlePreviewRequest(req, res, previewToken, title, repoPath, rawPath, id).catch(() => {
+				// A close can interrupt a pending request body while the preview server is being disposed.
+				if (!res.destroyed && !res.headersSent)
+					sendJson(res, 400, { ok: false, error: "Invalid preview request." });
+			});
 		});
 		await new Promise<void>((resolveReady, rejectReady) => {
 			server.once("error", rejectReady);
@@ -409,8 +429,18 @@ export class ManagedWindowManager {
 		});
 		const addr = server.address();
 		const url = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}/?token=${previewToken}`;
-		void this.openBrowser(url);
+		void this.launchBrowser(url);
 		return { key, previewServer: server, handle: makeHandle(id, spec.kind, "browser", repoPath, title, { url }) };
+	}
+
+	private async launchBrowser(url: string): Promise<boolean> {
+		try {
+			if (this.opts.openBrowser) return await this.opts.openBrowser(url);
+			openBrowser(url);
+			return true;
+		} catch {
+			return false;
+		}
 	}
 
 	private async handlePreviewRequest(
@@ -424,7 +454,7 @@ export class ManagedWindowManager {
 	): Promise<void> {
 		const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
 		const headerToken = typeof req.headers["x-pi-cowork-token"] === "string" ? req.headers["x-pi-cowork-token"] : "";
-		if (!tokenEquals(expectedToken, headerToken || parsed.searchParams.get("token") || "")) {
+		if (!coworkTokenEquals(expectedToken, headerToken || parsed.searchParams.get("token") || "")) {
 			return sendJson(res, 403, { ok: false, error: "Unauthorized preview token." });
 		}
 		if (parsed.pathname === "/raw" && rawPath) {
@@ -480,27 +510,23 @@ export class ManagedWindowManager {
 		if (entry.handle.backend === "herdr" && entry.herdrCaller && entry.handle.paneId) {
 			const env = { ...this.env, HERDR_SOCKET_PATH: entry.herdrCaller.socketPath };
 			return (
-				(await this.runOk(
-					entry.herdrCaller.binPath ?? "herdr",
-					["pane", "focus", entry.handle.paneId],
-					env,
-					5000,
-				)) !== undefined
+				(await this.runOk(entry.herdrCaller.binPath ?? "herdr", ["pane", "focus", entry.handle.paneId], env)) !==
+				undefined
 			);
 		}
 		if (entry.handle.backend === "tmux" && entry.handle.tmuxTarget) {
-			return (
-				(await this.runOk("tmux", ["select-pane", "-t", entry.handle.tmuxTarget], this.env, 5000)) !== undefined
-			);
+			return (await this.runOk("tmux", ["select-pane", "-t", entry.handle.tmuxTarget], this.env)) !== undefined;
 		}
-		return Boolean(entry.handle.url || entry.handle.backend === "overlay");
+		return entry.handle.url ? this.launchBrowser(entry.handle.url) : false;
 	}
 
 	async focus(kind: ManagedWindowKind, repoOrWorktreePath: string): Promise<boolean> {
+		if (this.shutdown) return false;
 		const id = this.keyToId.get(windowKey(kind, repoOrWorktreePath));
 		const entry = id ? this.entries.get(id) : undefined;
 		if (!entry) return false;
 		const ok = await this.focusHandle(entry);
+		if (this.entries.get(entry.handle.id) !== entry) return false;
 		if (ok) entry.handle = { ...entry.handle, lastFocusedAt: Date.now() };
 		return ok;
 	}
@@ -524,13 +550,22 @@ export class ManagedWindowManager {
 		return entry;
 	}
 
-	async close(windowId: string): Promise<boolean> {
+	close(windowId: string): Promise<boolean> {
+		if (this.shutdown) return Promise.resolve(false);
+		return this.enqueue(() => this.closeWindow(windowId));
+	}
+
+	private async closeWindow(windowId: string, keepPane = false): Promise<boolean> {
 		const entry = this.deregister(windowId);
 		if (!entry) return false;
 		if (entry.previewServer) {
-			await new Promise<void>((r) => entry.previewServer!.close(() => r()));
+			const server = entry.previewServer;
+			await new Promise<void>((done) => {
+				server.close(() => done());
+				server.closeAllConnections?.();
+			});
 		}
-		if (!entry.handle.owned) return false;
+		if (!entry.handle.owned || keepPane) return false;
 		if (entry.handle.backend === "herdr" && entry.herdrCaller && entry.handle.paneId) {
 			await this.closeOwnedHerdrPane(entry.herdrCaller, entry.handle);
 		} else if (entry.handle.backend === "tmux" && entry.handle.tmuxTarget) {
@@ -544,7 +579,7 @@ export class ManagedWindowManager {
 		const exe = caller.binPath ?? "herdr";
 		const runEnv = { ...this.env, HERDR_SOCKET_PATH: caller.socketPath };
 		// Verify exact pane+terminal occupant before closing so a foreign replacement is never killed.
-		const stdout = await this.runOk(exe, ["pane", "get", handle.paneId], runEnv, 5000);
+		const stdout = await this.runOk(exe, ["pane", "get", handle.paneId], runEnv);
 		if (stdout === undefined) return;
 		try {
 			const pane = parseHerdrPane(herdrRecord(herdrRecord(JSON.parse(stdout)).result).pane);
@@ -555,10 +590,27 @@ export class ManagedWindowManager {
 		await this.run(exe, ["pane", "close", handle.paneId], { env: runEnv, timeoutMs: 5000 });
 	}
 
-	async closeAll(): Promise<void> {
-		for (const id of [...this.entries.keys()]) await this.close(id);
+	closeAll(): Promise<void> {
+		return this.shutdown ?? this.enqueue(() => this.closeWindows(false));
+	}
+
+	dispose(): Promise<void> {
+		this.shutdown ??= this.enqueue(() => this.closeWindows(this.getSettings().keepOpenOnExit === true));
+		return this.shutdown;
+	}
+
+	private async closeWindows(keepPanes: boolean): Promise<void> {
+		const closed = await Promise.allSettled([...this.entries.keys()].map((id) => this.closeWindow(id, keepPanes)));
+		for (const result of closed)
+			if (result.status === "rejected")
+				this.opts.onWarning?.(`Failed to close cowork window: ${String(result.reason)}`);
+		if (keepPanes) return;
 		try {
-			rmSync(this.sessionCoworkDir, { recursive: true, force: true });
+			if (!lstatSync(this.sessionCoworkDir, { throwIfNoEntry: false })?.isDirectory()) return;
+			for (const file of readdirSync(this.sessionCoworkDir, { withFileTypes: true })) {
+				if (file.isFile() && isCoworkOverlayName(file.name)) unlinkSync(join(this.sessionCoworkDir, file.name));
+			}
+			rmdirSync(this.sessionCoworkDir);
 		} catch {}
 	}
 }

@@ -1,5 +1,5 @@
 /**
- * Dedicated Undici transport pool and in-flight request coalescer for System One (Jev) calls.
+ * Dedicated Undici transport pool for System One (Jev) calls.
  * Reuses HTTP/2-capable keep-alive connections to api.typesafe.ai (or the configured endpoint origin)
  * and falls back to EnvHttpProxyAgent only when a proxy environment variable is set.
  */
@@ -25,7 +25,6 @@ const PROXY_ENV_KEYS = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy",
 
 const originPools = new Map<string, Undici.Pool>();
 let proxyAgent: Undici.EnvHttpProxyAgent | undefined;
-const inFlightRequests = new Map<string, Promise<unknown>>();
 
 function hasProxyEnv(): boolean {
 	for (const key of PROXY_ENV_KEYS) {
@@ -94,22 +93,4 @@ export async function closeTypeSafePool(): Promise<void> {
 	await Promise.allSettled(
 		dispatchers.map((dispatcher) => (typeof dispatcher.close === "function" ? dispatcher.close() : undefined)),
 	);
-}
-
-/**
- * Coalesces concurrent identical in-flight requests keyed by `(endpoint, programHash, stateHash)`.
- * Always removes the key on settlement so subsequent requests execute fresh.
- */
-export function coalesceTypeSafeRequest<T>(key: string, fn: () => Promise<T>): Promise<T> {
-	const active = inFlightRequests.get(key);
-	if (active) return active as Promise<T>;
-	const promise = Promise.resolve()
-		.then(fn)
-		.finally(() => {
-			if (inFlightRequests.get(key) === promise) {
-				inFlightRequests.delete(key);
-			}
-		});
-	inFlightRequests.set(key, promise);
-	return promise;
 }

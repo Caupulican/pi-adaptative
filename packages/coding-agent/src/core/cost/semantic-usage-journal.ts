@@ -3,6 +3,7 @@ import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { truncateWithEllipsis } from "../../kernel/provider-tool-text.ts";
 import { isSessionIdentity, visitSessionEntriesAsync } from "../../kernel/session/session-manager.ts";
+import type { SummarySpendReceiptRead } from "../../kernel/usage-delivery-contracts.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import type { TypeSafeUsageReceipt, UnresolvedUsageRequest } from "../review/system-one-review-port.ts";
 import {
@@ -150,20 +151,8 @@ export interface JournalDocument {
 	readonly unresolved?: readonly UnresolvedUsageRequest[];
 }
 
-export type SummarySpendReceiptRead =
-	| {
-			readonly kind: "known";
-			readonly costUsd: number;
-			readonly observedAtMs: number;
-			readonly summarySpendPending: boolean;
-			/** The model the receipt's summary ran on, as the receipt names it; a read that names none is counted as metered. */
-			readonly provider?: string;
-			readonly model?: string;
-	  }
-	| { readonly kind: "unresolved" | "missing" | "unknown"; readonly reason?: string }
-	| { readonly kind: "undispatched" };
-
 export type { UnresolvedUsageRequest } from "../review/system-one-review-port.ts";
+export type { SummarySpendReceiptRead };
 
 export function sameUnresolvedRequest(a: UnresolvedUsageRequest, b: UnresolvedUsageRequest): boolean {
 	const { undispatched: _ua, ...restA } = a;

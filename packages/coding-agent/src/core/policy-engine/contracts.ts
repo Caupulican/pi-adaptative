@@ -51,7 +51,8 @@ export interface PolicyDecision {
 }
 
 /** Narrow port matching `CoworkReviewStatePort.isCompletionBlocked()` from `kernel/cowork-contracts.ts`. */
-export type CoworkCompletionGatePort = Pick<CoworkReviewStatePort, "isCompletionBlocked">;
+export type CoworkCompletionGatePort = Pick<CoworkReviewStatePort, "isCompletionBlocked"> &
+	Partial<Pick<CoworkReviewStatePort, "isHeld" | "getHoldReason">>;
 
 export interface CoworkCompletionGateOptions {
 	readonly coworkState: CoworkCompletionGatePort;

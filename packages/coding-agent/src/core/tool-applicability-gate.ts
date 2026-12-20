@@ -2,6 +2,14 @@ import { resolve } from "node:path";
 import { asRecord } from "@caupulican/pi-ai/value-guards";
 import { CHOICE_ACT, choiceProbability } from "../kernel/decision/thresholds.ts";
 import type { AgentMessage, BeforeToolCallResult } from "../kernel/index.ts";
+import {
+	MAX_OPTIONAL_TOOL_INTENT_TOOLS,
+	MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS,
+	type OptionalToolCandidate,
+	type OptionalToolIdentity,
+	type OptionalToolIntent,
+	type OptionalToolRequestContext,
+} from "../kernel/l2b-runtime-ports.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { SourceInfo } from "../kernel/source-info.ts";
 import {
@@ -62,44 +70,16 @@ export function sessionToolApplicability(host: {
 }
 
 export const OPTIONAL_TOOL_INTENT_CUSTOM_TYPE = "optional_tool_intent";
-export const MAX_OPTIONAL_TOOL_INTENT_TOOLS = 32;
-export const MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS = 4_000;
 export const MAX_PENDING_OPTIONAL_TOOL_REQUESTS = 8;
 
-export interface OptionalToolIdentity {
-	readonly toolName: string;
-	readonly sourcePath: string;
-}
-
-export interface OptionalToolCandidate extends OptionalToolIdentity {
-	readonly aliases: readonly string[];
-}
-
-export interface OptionalToolIntent {
-	readonly version: 1;
-	/**
-	 * `paused`: the owner's latest words are still being classified. `unresolved`: the host asked and got
-	 * no usable answer (outage, no evaluator, uncertain or sub-threshold judgment). `classified`: the
-	 * owner's intent for each optional tool is known.
-	 */
-	readonly status: "paused" | "unresolved" | "classified";
-	readonly taskRequest: string;
-	/** The tools the owner asked for by name or by what they provide; a record, not a permission. */
-	readonly allowedTools: readonly OptionalToolIdentity[];
-	/**
-	 * Classified intents only: tools the owner forbade or withdrew. The only tools the gate blocks: the
-	 * owner cannot list the tools a task will need, so a tool they neither asked for nor forbade runs.
-	 */
-	readonly revokedTools?: readonly OptionalToolIdentity[];
-	readonly pendingRequests?: readonly string[];
-	readonly resumeIntent?: OptionalToolIntent;
-}
-
-export interface OptionalToolRequestContext {
-	readonly candidates: readonly OptionalToolCandidate[];
-	readonly previous: OptionalToolIntent | undefined;
-	readonly pendingRequests?: readonly string[];
-}
+export {
+	MAX_OPTIONAL_TOOL_INTENT_TOOLS,
+	MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS,
+	type OptionalToolCandidate,
+	type OptionalToolIdentity,
+	type OptionalToolIntent,
+	type OptionalToolRequestContext,
+};
 
 function readToolIdentities(value: unknown): OptionalToolIdentity[] | undefined {
 	if (!Array.isArray(value) || value.length > MAX_OPTIONAL_TOOL_INTENT_TOOLS) return undefined;

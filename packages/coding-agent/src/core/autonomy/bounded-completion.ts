@@ -1,5 +1,11 @@
+import type {
+	BoundedCompletion,
+	BoundedCompletionFailureStatus,
+	BoundedCompletionOutcome,
+	BoundedCompletionRequest,
+} from "../../kernel/l2a-policy-ports.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
-import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
+import { SYSTEM_TIMER_PORT } from "../util/timer-port.ts";
 
 /**
  * Shared wall-clock/cancellation envelope for one-shot lane completions (research and delegated workers).
@@ -7,13 +13,7 @@ import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
  * injected completion, and maps every failure to a stable status/reasonCode pair. Never throws.
  */
 
-export interface BoundedCompletion {
-	text: string;
-	costUsd: number;
-	stopReason: string;
-}
-
-export type BoundedCompletionFailureStatus = "canceled" | "timeout" | "failed" | "budget_exhausted";
+export type { BoundedCompletion, BoundedCompletionFailureStatus, BoundedCompletionOutcome };
 
 /**
  * Typed failure crossing the executor boundary. Policy owners use this instead of forcing the
@@ -35,12 +35,6 @@ export class BoundedCompletionFailureError extends Error {
 		this.status = status;
 		this.reasonCode = reasonCode;
 	}
-}
-
-export interface BoundedCompletionOutcome {
-	/** Present when the executor settled; may coexist with `failure` when an abort raced the result. */
-	completion?: BoundedCompletion;
-	failure?: { status: BoundedCompletionFailureStatus; reasonCode: string; detail?: string };
 }
 
 /**
@@ -96,14 +90,7 @@ function executorFailure(error: unknown): BoundedCompletionOutcome["failure"] {
 	return { status: "failed", reasonCode: "completion_error", ...(detail ? { detail } : {}) };
 }
 
-export async function runBoundedCompletion(args: {
-	/** Wall-clock budget in milliseconds; 0 disables. */
-	maxWallClockMs: number;
-	timers?: TimerPort;
-	/** External cancellation (e.g. session disposal). */
-	signal?: AbortSignal;
-	execute: (signal: AbortSignal) => Promise<BoundedCompletion>;
-}): Promise<BoundedCompletionOutcome> {
+export async function runBoundedCompletion(args: BoundedCompletionRequest): Promise<BoundedCompletionOutcome> {
 	const timeoutController = new AbortController();
 	let resolveAbort!: () => void;
 	const abortPromise = new Promise<{ kind: "abort" }>((resolve) => {

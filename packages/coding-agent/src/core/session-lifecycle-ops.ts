@@ -2,7 +2,7 @@
  * Lifecycle, late runtime initialization, model switching, prompt/queue/abort, compaction, memory,
  * bash, branch, and reload operations for {@link AgentSession}. Extends {@link SessionWiringRuntime}
  * and owns `dispose()`, `_disposeSettledRuntime()`, `_switchSessionModel()`, `cycleModel()`,
- * `reapplyActiveProfileModelSettings()`, `_syncContextEngineLane()`, and extension-binding ops.
+ * `reapplyActiveProfileModelSettings()`, and extension-binding ops.
  */
 
 import type { Api, ImageContent, Model, TextContent } from "@caupulican/pi-ai";
@@ -54,7 +54,6 @@ import { PromptSubmissionController } from "./prompt-submission-controller.ts";
 import { SessionAnalytics } from "./session-analytics.ts";
 import { createSessionShutdownTracker, settleClosingSessionMemory } from "./session-shutdown.ts";
 import { SessionTreeNavigator, type TreeNavigationResult } from "./session-tree-navigator.ts";
-import { laneFingerprintForModel } from "./session-wiring-core.ts";
 import { SessionWiringRuntime } from "./session-wiring-runtime.ts";
 import type { MemorySystem } from "./settings/settings-schema.ts";
 import { changesPlan, reviewPlan } from "./system-one/plan-review.ts";
@@ -207,6 +206,7 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			onBranchChanged: () => {
 				void this._humanInput.invalidate("session branch changed");
 				this._branchGeneration++;
+				this._cache.resetHistory();
 				this._semanticPlane.health.settleAdvisoryDoubts();
 				this._goals.executionCustody.changed();
 				this._backgroundLanes.signalWorkerReceiptDelivery("branch");
@@ -469,7 +469,6 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			includeAllExtensionTools: true,
 		});
 		this._unsubscribeSettingsChanges = this.settingsManager.subscribeChanges(() => {
-			this._refreshOrchestratorProfileCache();
 			this._compaction.reconcileIdlePreparationSettings();
 			this._cache.refreshSettingsPrompt();
 			this._observeKnowledgeCollection();
@@ -733,7 +732,10 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 		const current = this.model;
 		if (!current) return;
 		const refreshed = this._modelRegistry.find(current.provider, current.id);
-		if (refreshed && refreshed !== current) this.agent.state.model = refreshed;
+		if (refreshed && refreshed !== current) {
+			this.agent.state.model = refreshed;
+			this._contextEngine.selectLane(refreshed);
+		}
 	}
 
 	async setModel(model: Model<Api>, options: ModelSelectionOptions = {}): Promise<void> {
@@ -757,17 +759,6 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 		}
 	}
 
-	protected _syncContextEngineLane(model: Model<Api> | undefined, reason: string): void {
-		const nextLaneFingerprint = laneFingerprintForModel(model);
-		if (this._contextEngine.epoch.laneFingerprint === nextLaneFingerprint) return;
-		this._contextEngine.applyMutation({
-			kind: "lane_reset",
-			expectedEpoch: this._contextEngine.epoch,
-			nextLaneFingerprint,
-			reason,
-		});
-	}
-
 	protected override async _switchSessionModel(
 		model: Model<Api>,
 		options: ModelSelectionOptions,
@@ -775,7 +766,7 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 	): Promise<void> {
 		this._compaction.cancelIdlePreparation();
 		await this._modelSelection.setModel(model, options, assertCurrent);
-		this._syncContextEngineLane(this.agent.state.model, "model switch");
+		this._contextEngine.selectLane(this.agent.state.model);
 		this._localPrefixWarm.schedule(this.agent.state.model);
 	}
 
@@ -787,7 +778,7 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			const activeToolNames = this._requestedActiveToolNames ?? this.getActiveToolNames();
 			this._runtimeBuilder.refreshToolRegistry({ activeToolNames, includeAllExtensionTools: true });
 			if (!modelsAreEqual(previousModel, this.model)) {
-				this._syncContextEngineLane(this.model, "profile model reload");
+				this._contextEngine.selectLane(this.model);
 				this._localPrefixWarm.schedule(this.model);
 			}
 		} finally {
@@ -801,7 +792,7 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			const result = await this._modelSelection.cycleModel(direction, () => reader.assertCurrent());
 			if (result) {
 				await this._modelAccess.recordSelectedTalker(result.model, () => reader.assertCurrent());
-				this._syncContextEngineLane(result.model, "model cycle");
+				this._contextEngine.selectLane(result.model);
 			}
 			this._localPrefixWarm.schedule(result?.model);
 			return result;
@@ -1070,6 +1061,7 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 				this._reflection.invalidateCurrentTurnCueStateCache();
 				this.agent.state.messages = this.sessionManager.buildSessionContext().messages;
 				this.agent.resetSanitizerPrefixHorizon();
+				this._cache.resetHistory();
 				this._compaction.cancelIdlePreparation();
 			},
 		});

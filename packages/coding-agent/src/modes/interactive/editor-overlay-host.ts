@@ -1,5 +1,39 @@
 import type { Component, Container } from "@caupulican/pi-tui";
 
+export type SelectorFactory = (done: () => void) => {
+	component: Component & { dispose?(): void };
+	focus: Component;
+	onSuperseded?: () => void;
+};
+
+/** The same selector can live in the editor or in a floating window. Only removal without done supersedes it. */
+export function prepareSelector(create: SelectorFactory, close: () => void) {
+	let settled = false;
+	let mounted = false;
+	const selector = create(() => {
+		if (settled) return;
+		settled = true;
+		if (mounted) close();
+	});
+	const onUnmount = () => {
+		const superseded = !settled;
+		settled = true;
+		try {
+			selector.component.dispose?.();
+		} catch {
+			// A cleanup failure cannot prevent settlement.
+		}
+		if (superseded) selector.onSuperseded?.();
+	};
+	// Creation can finish synchronously, before there is a window to close.
+	if (settled) {
+		onUnmount();
+		return undefined;
+	}
+	mounted = true;
+	return { component: selector.component, focus: selector.focus, onUnmount };
+}
+
 /** Focus operation the host performs after mounting a component. */
 export type EditorOverlayFocusMode = "set" | "restore";
 
@@ -102,34 +136,11 @@ export class EditorOverlayHost {
 	}
 
 	/** Mount a callback-driven selector and settle it if another overlay supersedes it. */
-	showSelector(
-		getRestoreComponent: () => Component,
-		create: (done: () => void) => {
-			component: Component;
-			focus: Component;
-			onSuperseded?: () => void;
-		},
-	): void {
-		let settled = false;
-		const done = () => {
-			if (settled) return;
-			settled = true;
+	showSelector(getRestoreComponent: () => Component, create: SelectorFactory): void {
+		const mounted = prepareSelector(create, () => {
 			this.swap(getRestoreComponent(), { focusMode: "restore", render: "none" });
-		};
-		const mounted = create(done);
-		this.swap(mounted.component, {
-			focus: mounted.focus,
-			onUnmount: () => {
-				const superseded = !settled;
-				settled = true;
-				try {
-					(mounted.component as Component & { dispose?: () => void }).dispose?.();
-				} catch {
-					// A cleanup failure cannot prevent settlement.
-				}
-				if (superseded) mounted.onSuperseded?.();
-			},
 		});
+		if (mounted) this.swap(mounted.component, { focus: mounted.focus, onUnmount: mounted.onUnmount });
 	}
 
 	/** Settle and remove the currently mounted component without mounting a replacement. */

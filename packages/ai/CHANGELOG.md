@@ -3,6 +3,7 @@
 ### Fixed
 
 - Command Code now honors cancellation while reading a response body when a request timeout is configured.
+- Importing providers no longer requires Web Crypto before the first xAI request.
 
 ## [0.105.43] - 2026-12-20
 

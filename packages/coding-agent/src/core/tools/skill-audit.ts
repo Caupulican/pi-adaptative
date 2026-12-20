@@ -9,7 +9,13 @@ import {
 	tokenize,
 } from "../../kernel/tool-contracts/tool-helper-contracts.ts";
 import { loadSkills, type Skill } from "../context/skills.ts";
-import { registerToolSurfaceAdapters } from "../execution/runtime-ports.ts";
+import {
+	registerToolSurfaceAdapters,
+	type SkillAuditReport,
+	type SkillAuditRunOptions,
+	type SkillAuditToolOptions,
+	type SkillSummary,
+} from "../execution/runtime-ports.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { getAgentDir } from "../storage/runtime-config.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -22,48 +28,12 @@ export {
 	DEFAULT_WORKER_SKILL_AUDIT_MAX_DRAFT_FIELD_CHARS,
 	DEFAULT_WORKER_SKILL_AUDIT_MAX_SKILLS,
 	jaccard,
+	type SkillAuditReport,
+	type SkillAuditRunOptions,
+	type SkillAuditToolOptions,
+	type SkillSummary,
 	tokenize,
 };
-
-export interface SkillSummary {
-	name: string;
-	description: string;
-	path: string;
-	scope: string;
-	keywords: string[];
-}
-
-export interface SkillAuditReport {
-	generatedAt: string;
-	skills: SkillSummary[];
-	nearDuplicates: Array<{
-		a: string;
-		b: string;
-		similarity: number;
-		reason: string;
-	}>;
-	compartmentWarnings: Array<{
-		skill: string;
-		path: string;
-		reason: string;
-	}>;
-	nameCollisions: Array<{
-		name: string;
-		paths: string[];
-	}>;
-	truncated?: boolean;
-	recommendations?: string[];
-}
-
-export interface SkillAuditRunOptions {
-	signal?: AbortSignal;
-	/** Maximum number of host-provided skills considered by a bounded worker audit. */
-	maxSkills?: number;
-	/** Maximum number of pair comparisons performed by a bounded worker audit. */
-	maxComparisonPairs?: number;
-	/** Maximum characters accepted in each draft field before any discovery or comparison work. */
-	maxDraftFieldChars?: number;
-}
 
 function throwIfAborted(signal: AbortSignal | undefined): void {
 	if (signal?.aborted) throw new Error("Operation aborted");
@@ -204,17 +174,6 @@ export type SkillAuditInput = Static<typeof skillAuditSchema>;
 
 export interface SkillAuditToolDetails {
 	reportPath?: string;
-}
-
-export interface SkillAuditToolOptions {
-	/** Host-owned metadata source. Omitted uses the foreground global discovery path. */
-	getSkills?: () => readonly Skill[];
-	/** Redacts host paths in the structured report before they can reach a worker. */
-	redactPath?: (path: string) => string;
-	/** Optional host-enforced bounds used by worker adapters; foreground callers remain unbounded. */
-	maxSkills?: number;
-	maxComparisonPairs?: number;
-	maxDraftFieldChars?: number;
 }
 
 export function createSkillAuditToolDefinition(

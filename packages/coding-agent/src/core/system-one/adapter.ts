@@ -4,10 +4,10 @@ import {
 	type RequestSpendBudget,
 	RequestSpendRefusal,
 } from "../../kernel/cost-contracts.ts";
+import { awaitPreflight } from "../../kernel/preflight.ts";
 import {
 	SemanticResponseError,
 	SystemOneInvalidResponseError,
-	SystemOneObserverError,
 	type SystemOneReceipt,
 	SystemOneReviewError,
 	type SystemOneReviewResponseObserver,
@@ -71,6 +71,7 @@ export interface JevAdapter {
 export interface SystemOneReviewerLike {
 	readonly requestLifecycle?: true;
 	readonly requestBudget?: true;
+	captureUsageOrigin?(): AccountingOrigin | undefined;
 	evaluate(
 		input: { model?: string; state: unknown; questions: Record<string, unknown> },
 		signal?: AbortSignal,
@@ -151,7 +152,7 @@ export function classifyJevFailure(error: unknown, aborted: boolean): JevFailure
 	}
 	const text = error instanceof Error ? `${error.name} ${error.message}` : String(error);
 	if (/AbortError|aborted/i.test(text)) return "cancelled";
-	if (/timeout|ETIMEDOUT/i.test(text)) return "timeout";
+	if (/timeout|timed out|ETIMEDOUT/i.test(text)) return "timeout";
 	if (/\bHTTP\s+(?:400|422)\b/i.test(text)) return "invalid_request";
 	if (/\b429\b|rate limit/i.test(text)) return "rate_limit";
 	if (/\b401\b|\b403\b|\b503\b|ECONNREFUSED|unavailable|ENOTFOUND/i.test(text)) return "unavailable";
@@ -159,7 +160,6 @@ export function classifyJevFailure(error: unknown, aborted: boolean): JevFailure
 }
 
 export interface SystemOneJevAdapterDeps {
-	sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 	/** The session's System One access, resolved per evaluation: provider, pinned model and key. */
 	access?: SystemOneAccessResolver;
 	/** A fixed connection's key, when no access resolver is given. */
@@ -210,14 +210,39 @@ export class SystemOneJevAdapter implements JevAdapter {
 			throw new RequestSpendRefusal("The selected semantic reviewer cannot enforce a request budget.");
 		const started = Date.now();
 		const impact = options?.impact ?? "read_only";
+		const source = options?.origin ?? this.reviewer.captureUsageOrigin?.();
+		const origin = source && { ...source };
+
+		const timeoutMs = options?.timeoutMs;
+		const deadline = timeoutMs !== undefined ? AbortSignal.timeout(timeoutMs) : undefined;
+		const signal =
+			deadline && options?.signal ? AbortSignal.any([options.signal, deadline]) : (deadline ?? options?.signal);
+		const timedOut = (receipts?: readonly SystemOneReceipt[]) =>
+			new JevAdapterFailure(
+				"timeout",
+				`System One evaluation exceeded its ${timeoutMs} ms budget`,
+				impact,
+				undefined,
+				receipts,
+			);
+
+		const prepare = async <T>(read: () => T | Promise<T>) => {
+			try {
+				return await awaitPreflight(() => Promise.resolve(read()), signal);
+			} catch (error) {
+				if (deadline?.aborted && !options?.signal?.aborted) throw timedOut();
+				throw error;
+			}
+		};
 
 		// 1. Mandatory user credential requirement: always require non-empty user API key (no bypass, no fallback)
 		let driver = this.driver;
 		let targetModel = input.model ?? this.pinnedModel;
 		let userKey: string | undefined;
 		let credentialHint = driver.formatSetupHelp();
-		if (this.deps.access) {
-			const outcome = await this.deps.access.resolve();
+		const access = this.deps.access;
+		if (access) {
+			const outcome = await prepare(() => access.resolve());
 			if (outcome.kind === "ready") {
 				({ driver } = outcome.access);
 				userKey = outcome.access.apiKey;
@@ -227,7 +252,7 @@ export class SystemOneJevAdapter implements JevAdapter {
 				targetModel = outcome.access.model;
 			} else if (outcome.kind === "disabled") throw new SystemOnePreSendError(outcome.setup);
 			else credentialHint = outcome.setup;
-		} else userKey = (await this.deps.getApiKey?.())?.trim();
+		} else userKey = (await prepare(() => this.deps.getApiKey?.()))?.trim();
 		if (!userKey) {
 			throw new SystemOnePreSendError(
 				`${driver.displayName} System One requires an API key configured by the user (${credentialHint}). No fallback or default credential is permitted.`,
@@ -238,7 +263,7 @@ export class SystemOneJevAdapter implements JevAdapter {
 		const userKeys: string[] = [];
 		if (userKey) userKeys.push(userKey);
 		if (this.deps.getUserKeys) {
-			const extra = await this.deps.getUserKeys();
+			const extra = await prepare(() => this.deps.getUserKeys!());
 			for (const k of extra) {
 				const trimmed = k?.trim();
 				if (trimmed) userKeys.push(trimmed);
@@ -272,36 +297,8 @@ export class SystemOneJevAdapter implements JevAdapter {
 		}
 
 		// Single bounded retry layer lives inside the reviewer; the adapter executes one call per evaluation.
-		let owedReceipts: readonly SystemOneReceipt[] = [];
-		const timeoutMs = options?.timeoutMs;
-		const deadline = timeoutMs !== undefined ? AbortSignal.timeout(timeoutMs) : undefined;
-		const signal =
-			deadline && options?.signal ? AbortSignal.any([options.signal, deadline]) : (deadline ?? options?.signal);
-		const timedOut = () =>
-			new JevAdapterFailure(
-				"timeout",
-				`System One evaluation exceeded its ${timeoutMs} ms budget`,
-				impact,
-				undefined,
-				owedReceipts.length > 0 ? owedReceipts : undefined,
-			);
-		const abortedWithReceipts = (error: unknown) =>
-			owedReceipts.length > 0
-				? new JevAdapterFailure(
-						"cancelled",
-						error instanceof Error ? error.message : String(error),
-						impact,
-						error,
-						owedReceipts,
-					)
-				: error;
-
 		if (deadline?.aborted && !options?.signal?.aborted) throw timedOut();
-		try {
-			options?.signal?.throwIfAborted();
-		} catch (aborted) {
-			throw abortedWithReceipts(aborted);
-		}
+		options?.signal?.throwIfAborted();
 
 		try {
 			const meta: SystemOneEvaluationMeta | undefined =
@@ -320,7 +317,7 @@ export class SystemOneJevAdapter implements JevAdapter {
 				},
 				signal,
 				undefined,
-				options?.origin,
+				origin,
 				options?.budget,
 				options?.onRequestAdmitted,
 				meta,
@@ -366,30 +363,17 @@ export class SystemOneJevAdapter implements JevAdapter {
 				receipts,
 			};
 		} catch (error) {
-			if (isRequestSpendRefusal(error)) {
-				if (owedReceipts.length > 0)
-					throw new SystemOneObserverError("System One spending suspended", error, [
-						...owedReceipts,
-						...semanticFailureReceipts(error),
-					]);
-				throw error;
-			}
+			if (isRequestSpendRefusal(error)) throw error;
 			// A usage lease refused before payment is not an outage: nothing was sent, so it is neither classified nor retried.
 			if (error instanceof SystemOneUsageRefusal || error instanceof SystemOneDisabledError) {
-				if (owedReceipts.length) throw new SystemOneObserverError(error.message, error, owedReceipts);
 				throw new SystemOnePreSendError(error.message);
 			}
-			if (error instanceof SystemOneReviewError || error instanceof SystemOneObserverError) {
-				owedReceipts = [...owedReceipts, ...error.receipts];
-			}
-			if (error instanceof JevAdapterFailure) {
-				throw error;
-			}
-			if (deadline?.aborted && !options?.signal?.aborted) throw timedOut();
-			if (options?.signal?.aborted) throw abortedWithReceipts(error);
+			if (error instanceof JevAdapterFailure) throw error;
+			const aborted = options?.signal?.aborted === true;
+			if (deadline?.aborted && !aborted) throw timedOut(semanticFailureReceipts(error));
+			if (aborted && !semanticFailureReceipts(error).length) throw error;
 			const original = error instanceof Error ? error.message : String(error);
-			const kind = classifyJevFailure(error, false);
-			throw new JevAdapterFailure(kind, original, impact, error, owedReceipts.length > 0 ? owedReceipts : undefined);
+			throw new JevAdapterFailure(classifyJevFailure(error, aborted), original, impact, error);
 		}
 	}
 }

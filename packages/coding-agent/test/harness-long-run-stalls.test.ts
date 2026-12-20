@@ -29,6 +29,7 @@ import {
 import { CompactionController, type CompactionControllerDeps } from "../src/core/compaction-controller.ts";
 import { CacheLaneGuard } from "../src/core/context/cache-lane-guard.ts";
 import { cacheLaneKey } from "../src/core/context/cache-observation-recorder.ts";
+import { ContextEngine, laneFingerprintForModel } from "../src/core/context-engine/index.ts";
 import { sessionSemanticUsageOf } from "../src/core/cost/semantic-usage-delivery.ts";
 import { WorkerConversationStore } from "../src/core/delegation/worker-conversation-store.ts";
 import { goalContextRecord } from "../src/core/goals/compact-goal-context.ts";
@@ -771,6 +772,35 @@ describe("harness long-run stall and failure regressions", () => {
 		expect(reported).toEqual([
 			"pi: Runtime generation did not become ready before its startup deadline. (the runtime process was terminated by SIGTERM (exit status 143) and left no message.)",
 		]);
+	});
+
+	it("drains deferred skills once without flushing the prompt until compaction", () => {
+		const engine = new ContextEngine({
+			laneFingerprint: laneFingerprintForModel(handoffModel),
+			warm: true,
+			sentPrefixCount: 4,
+		});
+		const pending = ["changed skill"];
+		const advancePromptDate = vi.fn(() => true);
+		const refreshBaseSystemPrompt = vi.fn();
+		const cache = new SessionCacheController({
+			contextEngine: engine,
+			drainDeferredSkills: () => pending.splice(0),
+			getModel: () => handoffModel,
+			advancePromptDate,
+			refreshBaseSystemPrompt,
+		} as unknown as SessionCacheControllerDeps);
+		const flush = vi.spyOn(cache.custody, "flushColdMoment");
+		cache.finishForegroundTurn();
+		cache.finishForegroundTurn();
+		expect(engine.currentPrefix).toMatchObject({ epoch: { epoch: 1 }, warm: true, sentPrefixCount: 4 });
+		expect(flush).not.toHaveBeenCalled();
+		expect(advancePromptDate).not.toHaveBeenCalled();
+		cache.onSelfCompactionTurnReleased();
+		expect(flush).toHaveBeenCalledExactlyOnceWith("self-compaction");
+		expect(advancePromptDate).toHaveBeenCalledTimes(1);
+		expect(refreshBaseSystemPrompt).toHaveBeenCalledTimes(1);
+		expect(engine.currentPrefix).toMatchObject({ epoch: { epoch: 2 }, warm: false, sentPrefixCount: 0 });
 	});
 
 	it("skips transcript and lineage reads when idle compaction lacks usage or a learned outcome", () => {
@@ -1580,7 +1610,10 @@ describe("harness long-run stall and failure regressions", () => {
 		"checkpoint error",
 		"close on start receipt",
 		"close on checkpoint receipt",
-	] as const)("owns prepared compaction across synchronous %s", async (action) => {
+		"missing epoch",
+		"stale epoch",
+		"changed endpoint",
+	] as const)("owns prepared compaction across %s", async (action) => {
 		const receipt =
 			action === "close on start receipt"
 				? "compaction_start"
@@ -1596,7 +1629,9 @@ describe("harness long-run stall and failure regressions", () => {
 		manager.appendMessage(messages[0]!);
 		const firstKeptEntryId = manager.appendMessage(messages[1]!);
 		const { api, provider, id } = handoffModel;
+		const engine = new ContextEngine({ laneFingerprint: laneFingerprintForModel(handoffModel) });
 		manager.appendCustomEntry(COMPACTION_PREPARED_CUSTOM_TYPE, {
+			...(action === "missing epoch" ? {} : { prefixEpoch: engine.epoch }),
 			result: {
 				summary: "prepared",
 				firstKeptEntryId,
@@ -1607,6 +1642,9 @@ describe("harness long-run stall and failure regressions", () => {
 			preparedAt: 1,
 			settingsKey: JSON.stringify({ settings, compactionModel: "", parentInputProjection: 1 }),
 		});
+		if (action === "stale epoch") engine.resetHistory();
+		const requestModel =
+			action === "changed endpoint" ? { ...handoffModel, baseUrl: "https://different.invalid" } : handoffModel;
 		function publicationFailure(entryId: string): never {
 			const identity = captureSessionAppendIdentity(manager.getSessionId(), manager.getSessionFile(), [
 				manager.getEntry(entryId)!,
@@ -1628,6 +1666,7 @@ describe("harness long-run stall and failure regressions", () => {
 		const controller = new CompactionController({
 			sessionManager: manager,
 			agent: { state: { messages, tools: [] }, hasQueuedMessages: () => false },
+			getPrefixEpoch: (model: Model<Api>) => engine.epochFor(model),
 			getAdaptedSettings: () => settings,
 			getCompactionModelSetting: () => "",
 			getModel: () => handoffModel,
@@ -1655,12 +1694,18 @@ describe("harness long-run stall and failure regressions", () => {
 				}
 			});
 		const decision = await controller.admitProviderRequest({
-			model: handoffModel,
+			model: requestModel,
 			nonCompactableTokens: 1000,
 			requestTokens: 50000,
 			attempt: 0,
 		});
 		await controller.settled();
+		if (action === "missing epoch" || action === "stale epoch" || action === "changed endpoint") {
+			expect(decision.action).toBe("send");
+			expect(started).toEqual([]);
+			expect(manager.getBranch().some((entry) => entry.type === "compaction")).toBe(false);
+			return;
+		}
 		expect(started).toEqual([true]);
 		expect(closedOnReceipt).toBe(Boolean(receipt));
 		if (action === "checkpoint error") expect(await joined).toBe(false);

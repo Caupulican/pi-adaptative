@@ -196,6 +196,7 @@ export const REPORTS = {
 		confirmNo: "Não, voltar",
 		chooseAnother: "Escolher outro reset",
 		resetting: "Zerando o uso da assinatura OpenAI...",
+		dismissReset: "fechar (o reset continua)",
 		nothingToReset: "O uso da sua assinatura OpenAI não precisa de reset agora.",
 		creditGone: "Esse reset de limite de uso não está mais disponível.",
 		resetFailed: (error: string) => `Não foi possível zerar o uso da assinatura OpenAI: ${error}`,

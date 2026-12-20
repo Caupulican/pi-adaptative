@@ -1,20 +1,10 @@
-import type { Usage } from "@caupulican/pi-ai";
-import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
+import type {
+	IsolatedCompletionRunner,
+	IsolatedTextCompletionOptions,
+	IsolatedTextCompletionResult,
+} from "../orchestration/session-contracts.ts";
 
-export interface IsolatedCompletionRunner {
-	runIsolatedCompletion(options: IsolatedCompletionOptions): Promise<IsolatedCompletionResult>;
-}
-
-export type IsolatedTextCompletionOptions = Omit<IsolatedCompletionOptions, "messages"> & {
-	userPrompt: string;
-};
-
-export interface IsolatedTextCompletionResult {
-	text: string;
-	costUsd: number;
-	stopReason: string;
-	usage: Usage;
-}
+export type { IsolatedCompletionRunner, IsolatedTextCompletionOptions, IsolatedTextCompletionResult };
 
 /** Run one child-owned text prompt and project the shared route/curation result shape. */
 export async function runIsolatedTextCompletion(

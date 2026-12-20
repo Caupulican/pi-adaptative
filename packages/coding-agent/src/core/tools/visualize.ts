@@ -14,7 +14,6 @@ import { getCapabilities, hyperlink } from "@caupulican/pi-tui";
 import { type Static, Type } from "typebox";
 import {
 	type CoworkReviewConfig,
-	type HtmlChartKind,
 	isLoopbackReviewEndpoint,
 	renderInteractiveHtml,
 } from "../../presentation/visual/html-templates.ts";
@@ -25,6 +24,7 @@ import {
 } from "../../presentation/visual/mermaid-canvas.ts";
 import {
 	type BarChartDatum,
+	clampChartWidth,
 	type GroupedBarSeries,
 	renderBarChart,
 	renderComparisonTable,
@@ -177,7 +177,9 @@ function formatArtifactLink(artifact: VisualizeArtifact): string {
 }
 
 function asArray<T>(value: unknown): readonly T[] {
-	return Array.isArray(value) ? (value as readonly T[]) : [];
+	if (value === undefined) return [];
+	if (!Array.isArray(value)) throw new Error("Chart data fields must be arrays.");
+	return value as readonly T[];
 }
 
 function renderChartPreview(input: VisualizeInput, width: number): string {
@@ -232,25 +234,6 @@ function renderChartPreview(input: VisualizeInput, width: number): string {
 	}
 }
 
-function toHtmlChartKind(chartType?: VisualizeInput["chartType"]): HtmlChartKind {
-	switch (chartType) {
-		case "line":
-		case "area":
-		case "scatter":
-		case "heatmap":
-		case "sankey":
-		case "treemap":
-		case "architecture":
-		case "grouped_bar":
-		case "sparkline":
-		case "table":
-		case "bar":
-			return chartType;
-		default:
-			return "bar";
-	}
-}
-
 function resolveNodeExecutable(): string {
 	return typeof (process.versions as { bun?: string }).bun === "string" ? "node" : process.execPath;
 }
@@ -265,22 +248,22 @@ async function runFlowFilm(
 	const specPath = join(outDir, "spec.json");
 	const htmlPath = join(outDir, "index.html");
 	const nodeBin = resolveNodeExecutable();
+	const run = (args: string[]) => {
+		signal?.throwIfAborted();
+		return execFileAsync(nodeBin, [scriptPath, ...args], { timeout: 15_000, signal });
+	};
 	if (input.flowSpec) {
-		await writeFile(specPath, `${JSON.stringify(input.flowSpec, null, 2)}\n`, "utf8");
+		await writeFile(specPath, `${JSON.stringify(input.flowSpec, null, 2)}\n`, { signal });
 	} else if (input.mermaid) {
 		const mmdPath = join(outDir, "diagram.mmd");
-		await writeFile(mmdPath, `${input.mermaid}\n`, "utf8");
-		const { stdout } = await execFileAsync(
-			nodeBin,
-			[scriptPath, "import", mmdPath, "--out", specPath, "--title", input.title],
-			{ timeout: 15_000, signal },
-		);
+		await writeFile(mmdPath, `${input.mermaid}\n`, { signal });
+		const { stdout } = await run(["import", mmdPath, "--out", specPath, "--title", input.title]);
 		if (stdout.trim()) warnings.push(...stdout.trim().split("\n").slice(1, 5));
 	} else {
 		warnings.push("flow_film requires flowSpec or mermaid source; falling back to static preview.");
 		return { warnings };
 	}
-	await execFileAsync(nodeBin, [scriptPath, "html", specPath, "--out", htmlPath], { timeout: 15_000, signal });
+	await run(["html", specPath, "--out", htmlPath]);
 	return { htmlPath, specPath, warnings };
 }
 
@@ -297,7 +280,7 @@ export function createVisualizeToolDefinition(
 		parameters: visualizeSchema,
 		async execute(_toolCallId, input, signal) {
 			signal?.throwIfAborted();
-			const width = Math.max(32, Math.floor(input.width ?? options.defaultWidth ?? 80));
+			const width = Math.max(32, clampChartWidth(input.width ?? options.defaultWidth));
 			const slug = sanitizeVisualSlug(input.slug ?? input.title);
 			const warnings: string[] = [];
 			const artifacts: VisualizeArtifact[] = [];
@@ -307,6 +290,11 @@ export function createVisualizeToolDefinition(
 			const registerArtifact = (kind: VisualizeArtifact["kind"], filePath: string) => {
 				artifacts.push({ kind, path: filePath, url: pathToFileURL(filePath).href });
 			};
+			const saveGraph = async (outDir: string, graph: DiagramGraphSpec) => {
+				const svgPath = join(outDir, "diagram.svg");
+				await writeFile(svgPath, renderDiagramSvg(graph, { title: input.title }), { signal });
+				registerArtifact("svg", svgPath);
+			};
 
 			if (input.kind === "tui_chart") {
 				preview = renderChartPreview(input, width);
@@ -314,13 +302,11 @@ export function createVisualizeToolDefinition(
 				const outDir = await ensureArtifactDir(resolveExplainersRoot(options.explainersDir), slug);
 				if (input.graph) {
 					preview = renderDiagramTerminal(input.graph, width);
-					const svgPath = join(outDir, "diagram.svg");
-					await writeFile(svgPath, renderDiagramSvg(input.graph, { title: input.title }), "utf8");
-					registerArtifact("svg", svgPath);
+					await saveGraph(outDir, input.graph);
 				} else if (input.mermaid) {
 					preview = renderDiagramTerminal(input.mermaid, width);
 					const mmdPath = join(outDir, "diagram.mmd");
-					await writeFile(mmdPath, `${input.mermaid}\n`, "utf8");
+					await writeFile(mmdPath, `${input.mermaid}\n`, { signal });
 					registerArtifact("mermaid", mmdPath);
 				} else {
 					throw new Error("diagram visualization requires either `mermaid` or `graph`.");
@@ -344,16 +330,18 @@ export function createVisualizeToolDefinition(
 							engine = "explain-flow";
 						}
 					} catch (error) {
+						signal?.throwIfAborted();
 						warnings.push(`explain-flow failed: ${error instanceof Error ? error.message : String(error)}`);
 					}
 				}
-				if (artifacts.length === 0 && input.graph) {
-					const svgPath = join(outDir, "diagram.svg");
-					await writeFile(svgPath, renderDiagramSvg(input.graph, { title: input.title }), "utf8");
-					registerArtifact("svg", svgPath);
-				}
+				if (artifacts.length === 0 && input.graph) await saveGraph(outDir, input.graph);
 			} else {
-				const outDir = await ensureArtifactDir(resolveExplainersRoot(options.explainersDir), slug);
+				const htmlKind = input.chartType ?? (input.graph ? "architecture" : "bar");
+				if (input.graph && htmlKind !== "architecture")
+					throw new Error(
+						"An interactive graph requires chartType `architecture`. For other charts, supply `data` alone.",
+					);
+				preview = input.graph ? renderDiagramTerminal(input.graph, width) : renderChartPreview(input, width);
 				let coworkReview: CoworkReviewConfig | undefined;
 				if (input.coworkReview) {
 					if (isLoopbackReviewEndpoint(input.coworkReview.endpoint)) {
@@ -364,11 +352,9 @@ export function createVisualizeToolDefinition(
 						);
 					}
 				}
-				const htmlKind = input.graph && !input.chartType ? "architecture" : toHtmlChartKind(input.chartType);
-				const htmlData =
-					htmlKind === "architecture" && input.graph
-						? { layers: input.graph.layers ?? [], nodes: input.graph.nodes, edges: input.graph.edges }
-						: (input.data ?? {});
+				const htmlData = input.graph
+					? { layers: input.graph.layers ?? [], nodes: input.graph.nodes, edges: input.graph.edges }
+					: (input.data ?? {});
 				const html = renderInteractiveHtml({
 					kind: htmlKind,
 					title: input.title,
@@ -377,12 +363,13 @@ export function createVisualizeToolDefinition(
 					data: htmlData,
 					coworkReview,
 				});
+				const outDir = await ensureArtifactDir(resolveExplainersRoot(options.explainersDir), slug);
 				const htmlPath = join(outDir, "index.html");
-				await writeFile(htmlPath, html, "utf8");
+				await writeFile(htmlPath, html, { signal });
 				registerArtifact("html", htmlPath);
-				preview = input.graph ? renderDiagramTerminal(input.graph, width) : renderChartPreview(input, width);
 			}
 
+			signal?.throwIfAborted();
 			const lines = [preview];
 			if (artifacts.length > 0) {
 				lines.push("", "Artifacts:");

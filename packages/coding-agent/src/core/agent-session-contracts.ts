@@ -309,7 +309,7 @@ export function initSessionCowork(
 	factory: SessionCoworkFactory | undefined,
 	ownsProcessSingletons: boolean,
 	args: {
-		sessionManager: Pick<SessionManager, "getSessionId" | "getCwd">;
+		sessionManager: Pick<SessionManager, "getSessionId" | "getCwd" | "getStorageRoots" | "isPersisted">;
 		agentDir: string;
 		settingsManager: { getCoworkSettings?(): CoworkSettings | undefined; getGlobalSettings?(): unknown };
 		onOwnerSteer: (text: string) => void;
@@ -319,6 +319,9 @@ export function initSessionCowork(
 	if (!ownsProcessSingletons || !factory) return undefined;
 	return factory({
 		sessionId: args.sessionManager.getSessionId(),
+		getSessionId: () => args.sessionManager.getSessionId(),
+		getReviewHome: () =>
+			args.sessionManager.isPersisted() ? args.sessionManager.getStorageRoots().orchestrationHome : undefined,
 		agentDir: args.agentDir,
 		getCwd: () => args.sessionManager.getCwd(),
 		getSettings: () =>

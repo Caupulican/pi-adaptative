@@ -5,13 +5,8 @@
  * scrollable `InspectionOverlay` during live foreground turns and `concurrency: "always"`.
  */
 
-import {
-	type CompiledOrchestratorProfile,
-	compileOrchestratorProfile,
-	loadOrchestratorProfiles,
-	type OrchestratorProfileLoadResult,
-	type OrchestratorProfileV2,
-} from "../../core/execution/swarm/index.ts";
+import type { OrchestratorProfileLoadResult } from "../../core/execution/swarm/index.ts";
+import type { SettingsManager } from "../../core/settings/settings-manager.ts";
 import type { ForegroundTurnSessionLike } from "../../kernel/slash-commands.ts";
 import { presentInspectionReport } from "./components/inspection-overlay.ts";
 
@@ -25,19 +20,22 @@ export const ORCHESTRATOR_COMMAND_SPEC = {
 	concurrency: "always",
 } as const;
 
+export type OrchestratorCommandSettings = Pick<
+	SettingsManager,
+	| "getOrchestratorProfile"
+	| "getOrchestratorProfiles"
+	| "getCompiledOrchestratorProfile"
+	| "setOrchestratorProfile"
+	| "getModelRouterSettings"
+	| "getAdvisorSettings"
+	| "getWorkerModelPinPolicy"
+	| "getWorkerDelegationSettings"
+>;
+
 export interface OrchestratorCommandHost {
-	readonly agentDir: string;
-	readonly cwd: string;
-	readonly bundledDir?: string;
-	readonly configDirName?: string;
 	readonly session?: ForegroundTurnSessionLike;
 	readonly ui?: unknown;
-	readonly settingsManager?: {
-		setOrchestratorProfile?(profileId: string | undefined, scope?: "global" | "project"): void;
-	};
-	isProjectTrusted(): boolean;
-	getActiveProfileId(): string | undefined;
-	setActiveProfile(compiled: CompiledOrchestratorProfile | undefined): void;
+	readonly settingsManager: OrchestratorCommandSettings;
 	showStatus(message: string): void;
 	showError(message: string): void;
 	/** Preferred floating read-only overlay display; falls back to `showText` when omitted. */
@@ -56,11 +54,6 @@ function presentLines(host: OrchestratorCommandHost, title: string, lines: reado
 	});
 }
 
-function formatPrimaryModel(profile: OrchestratorProfileV2, agentId: string): string {
-	const candidate = profile.agents[agentId]?.modelPolicy.candidates[0];
-	return candidate ? `${candidate.provider}/${candidate.modelId} (${candidate.thinkingLevel})` : "unassigned";
-}
-
 function appendDiagnosticLines(lines: string[], diagnostics: OrchestratorProfileLoadResult["diagnostics"]): void {
 	if (diagnostics.length === 0) return;
 	lines.push("", `Diagnostics (${diagnostics.length}):`);
@@ -72,39 +65,65 @@ function appendDiagnosticLines(lines: string[], diagnostics: OrchestratorProfile
 /** Format the concise status lines for the currently active orchestrator profile. */
 export function formatOrchestratorStatus(
 	loaded: OrchestratorProfileLoadResult,
-	activeProfileId: string | undefined,
+	settings: OrchestratorCommandSettings,
 ): string[] {
-	if (!activeProfileId) {
-		return [
-			"Active orchestrator: none (default session routing)",
-			`Available profiles: ${loaded.profiles.length}`,
-			...(loaded.diagnostics.length > 0
-				? [`Diagnostics: ${loaded.diagnostics.length} skipped/invalid file(s)`]
-				: []),
-			`Usage: ${ORCHESTRATOR_USAGE}`,
-		];
-	}
-	const profile = loaded.byId.get(activeProfileId);
+	const id = settings.getOrchestratorProfile();
+	const profile = settings.getCompiledOrchestratorProfile();
 	if (!profile) {
-		return [
-			`Active orchestrator: ${activeProfileId} (not found in current profile layers)`,
-			`Use '/orchestrator clear' or '/orchestrator use <id>' to switch.`,
+		const lines = [
+			"Active orchestrator: none (default session routing)",
+			...(id
+				? [`Configured profile '${id}' is unavailable. Use /orchestrator clear or choose another profile.`]
+				: []),
+			`Available profiles: ${loaded.profiles.length}`,
 		];
+		appendDiagnosticLines(lines, loaded.diagnostics);
+		lines.push("", `Usage: ${ORCHESTRATOR_USAGE}`);
+		return lines;
 	}
+
+	const router = settings.getModelRouterSettings();
+	const peer = settings.getAdvisorSettings();
+	const pins = settings.getWorkerModelPinPolicy();
+	const source = loaded.byId.get(profile.profileId);
+	const origin =
+		source?.sourcePath === profile.roleProfiles[profile.entryAgent]?.sourcePath ? source?.sourceScope : undefined;
 	const lines = [
-		`Active: ${profile.name} (${profile.profileId}) [${profile.sourceScope ?? "unknown"}]`,
-		profile.description,
-		`Entry: ${profile.entryAgent} · maxHandoffs: ${profile.maxHandoffs}${profile.warmSpecialistLimit !== undefined ? ` · warmSpecialists: ${profile.warmSpecialistLimit}` : ""}`,
+		`Active orchestrator: ${profile.name} (${profile.profileId})${origin ? ` [${origin}]` : ""}`,
 		"",
-		"Agents:",
+		"Live session settings",
+		`  Model router · ${router.enabled ? [router.selectionMode, router.poolPreference, router.hmoeTeamStrategy].filter(Boolean).join(" · ") : "disabled"}`,
+		`  Peer review · ${peer.error ?? (peer.enabled ? (peer.model ?? "agent chooses") : "disabled")}`,
+		`  Worker delegation · ${settings.getWorkerDelegationSettings().enabled ? "enabled" : "disabled"}`,
+		`  Worker model pins · ${pins.status}`,
 	];
-	for (const [agentId, agent] of Object.entries(profile.agents)) {
-		const handoffs = agent.allowedHandoffs.length > 0 ? ` -> [${agent.allowedHandoffs.join(", ")}]` : "";
-		const indep =
-			agent.requireIndependentProviderFrom && agent.requireIndependentProviderFrom.length > 0
-				? ` · distinct-provider(${agent.requireIndependentProviderFrom.join(", ")})`
-				: "";
-		lines.push(`  • ${agentId} (${agent.role}): ${formatPrimaryModel(profile, agentId)}${handoffs}${indep}`);
+	if (profile.warmSpecialistLimit !== undefined)
+		lines.push(`  Warm specialists per pool · up to ${profile.warmSpecialistLimit}`);
+	lines.push(
+		"",
+		"Worker role candidates and limits",
+		"Owner pins take priority. At launch, Pi checks model eligibility and limits each role to the parent's grant.",
+	);
+	for (const [agentId, role] of Object.entries(profile.roleProfiles)) {
+		const models = role.modelPolicy.candidates.map(
+			(model) => `${model.provider}/${model.modelId} (${model.thinkingLevel})`,
+		);
+		const limits = [`${role.toolNames.length} listed tools`];
+		if (role.readOnly) limits.push("read-only");
+		if (role.shellReadOnly) limits.push("read-only shell");
+		if (role.requireIndependentVerification) limits.push("independent verification required");
+		const peers = profile.independenceConstraints[agentId];
+		if (peers?.length) limits.push(`distinct provider from ${peers.join(", ")}`);
+		lines.push(`  • ${agentId} (${role.role}) · ${limits.join(" · ")}`, `    ${models.join(" → ")}`);
+	}
+	lines.push(
+		"",
+		"Direct handoff graph · separate Swarm runtime",
+		"Selecting a profile does not start direct handoffs.",
+		`  Entry · ${profile.entryAgent} · up to ${profile.maxHandoffs} transfers`,
+	);
+	for (const agent of Object.values(profile.swarmAgents)) {
+		if (agent.allowedHandoffs.length) lines.push(`  • ${agent.id} → ${agent.allowedHandoffs.join(", ")}`);
 	}
 	appendDiagnosticLines(lines, loaded.diagnostics);
 	return lines;
@@ -122,7 +141,7 @@ export function formatOrchestratorList(
 		const marker = profile.profileId === activeProfileId ? "●" : "·";
 		const scope = profile.sourceScope ?? "unknown";
 		const agentCount = Object.keys(profile.agents).length;
-		return `${marker} ${profile.profileId} [${scope}] (${agentCount} agent${agentCount === 1 ? "" : "s"}, maxHandoffs=${profile.maxHandoffs}) — ${profile.description}`;
+		return `${marker} ${profile.profileId} [${scope}] (${agentCount} agent${agentCount === 1 ? "" : "s"}, direct handoff limit ${profile.maxHandoffs}) — ${profile.description}`;
 	});
 	appendDiagnosticLines(lines, loaded.diagnostics);
 	lines.push("", `Usage: ${ORCHESTRATOR_USAGE}`);
@@ -133,56 +152,47 @@ export function formatOrchestratorList(
 export function handleOrchestratorCommand(host: OrchestratorCommandHost, text: string): void {
 	const args = text.replace(/^\/orchestrator\b/, "").trim();
 	const [action = "status", targetId, ...extra] = args.split(/\s+/).filter(Boolean);
-	const loaded = loadOrchestratorProfiles({
-		agentDir: host.agentDir,
-		cwd: host.cwd,
-		projectTrusted: host.isProjectTrusted(),
-		bundledDir: host.bundledDir,
-		configDirName: host.configDirName,
-	});
-	const activeProfileId = host.getActiveProfileId();
+	const settings = host.settingsManager;
+	const loaded = settings.getOrchestratorProfiles();
 
 	if (action === "status") {
-		presentLines(host, "Orchestrator Status", formatOrchestratorStatus(loaded, activeProfileId));
+		presentLines(host, "Orchestrator Status", formatOrchestratorStatus(loaded, settings));
 		return;
 	}
 
 	if (action === "list") {
-		presentLines(host, "Orchestrator Profiles", formatOrchestratorList(loaded, activeProfileId));
+		presentLines(
+			host,
+			"Orchestrator Profiles",
+			formatOrchestratorList(loaded, settings.getCompiledOrchestratorProfile()?.profileId),
+		);
 		return;
 	}
 
-	if (action === "use") {
-		const scope: "global" | "project" = extra.includes("--project") ? "project" : "global";
-		const unknown = extra.filter((arg) => arg !== "--project");
-		if (!targetId || unknown.length > 0) {
-			host.showError(ORCHESTRATOR_USAGE);
-			return;
-		}
-		const profile = loaded.byId.get(targetId);
-		if (!profile) {
-			const available = loaded.profiles.map((entry) => entry.profileId).join(", ") || "none";
-			host.showError(`Unknown orchestrator profile '${targetId}'. Available: ${available}`);
-			return;
-		}
-		const compiled = compileOrchestratorProfile(profile);
-		host.setActiveProfile(compiled);
-		host.settingsManager?.setOrchestratorProfile?.(compiled.profileId, scope);
-		host.showStatus(`Active orchestrator set to '${compiled.profileId}' (${scope}, entry: ${compiled.entryAgent}).`);
+	const flags = action === "clear" && targetId ? [targetId, ...extra] : extra;
+	if (
+		(action !== "use" && action !== "clear") ||
+		(action === "use" && !targetId) ||
+		flags.length > 1 ||
+		(flags.length && flags[0] !== "--project")
+	) {
+		host.showError(ORCHESTRATOR_USAGE);
 		return;
 	}
-
-	if (action === "clear") {
-		const scope: "global" | "project" = targetId === "--project" ? "project" : "global";
-		if ((targetId !== undefined && targetId !== "--project") || extra.length > 0) {
-			host.showError(ORCHESTRATOR_USAGE);
-			return;
-		}
-		host.setActiveProfile(undefined);
-		host.settingsManager?.setOrchestratorProfile?.(undefined, scope);
-		host.showStatus(`Cleared active orchestrator profile (${scope}); reverted to default session routing.`);
+	const scope = flags.length ? "project" : "global";
+	const id = action === "use" ? targetId : undefined;
+	if (id && !loaded.byId.has(id)) {
+		const available = loaded.profiles.map((entry) => entry.profileId).join(", ") || "none";
+		host.showError(`Unknown orchestrator profile '${id}'. Available: ${available}`);
 		return;
 	}
-
-	host.showError(ORCHESTRATOR_USAGE);
+	try {
+		settings.setOrchestratorProfile(id, scope);
+	} catch (error) {
+		host.showError(error instanceof Error ? error.message : String(error));
+		return;
+	}
+	const effective = settings.getCompiledOrchestratorProfile()?.profileId;
+	const status = id ? `Set ${scope} orchestrator to '${id}'.` : `Cleared ${scope} orchestrator.`;
+	host.showStatus(`${status} Active orchestrator: ${effective ?? "none (default session routing)"}.`);
 }

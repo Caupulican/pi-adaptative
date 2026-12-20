@@ -10,16 +10,13 @@
 import { randomUUID } from "node:crypto";
 import { withoutHarnessLaunchEnv } from "../../kernel/harness-environment.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import type { Agent, BashExecutionMessage } from "../../kernel/index.ts";
-import type { SessionManager } from "../../kernel/node.ts";
+import type { BashExecutionMessage } from "../../kernel/index.ts";
 import { SessionAppendCommittedError } from "../../kernel/session/session-append-receipt.ts";
-import type { BashOperations, BashResult } from "../../kernel/tool-contracts/bash-schema.ts";
+import type { BashResult } from "../../kernel/tool-contracts/bash-schema.ts";
 import { getShellEnv } from "../../utils/shell.ts";
-import type { ManagedToolResolver } from "../../utils/tools-manager.ts";
 import { classifyYoloBoundary } from "../autonomy/edge-policy.ts";
-import type { SessionCommandEnvironment } from "../autonomy/session-command-environment.ts";
-import type { ResolvedEdgeSettings } from "../settings/settings-schema.ts";
-import { readShellSettings, type ShellSettingsSource } from "../settings/tool-runtime-settings.ts";
+import type { BashExecutionControllerDeps, BashExecutionOptions } from "../execution/bash-execution-port.ts";
+import { readShellSettings } from "../settings/tool-runtime-settings.ts";
 import { buildShellSessionContext, createLocalPlatformShellOperations, resolveCommandTimeoutSeconds } from "./bash.ts";
 import { executeBashWithOperations } from "./bash-executor.ts";
 import { prepareManagedShellEnvironment } from "./managed-shell-preparation.ts";
@@ -27,39 +24,11 @@ import { acquireShellSessionLanes } from "./shell-lane-pool.ts";
 import { prewarmPowerShell } from "./shell-prewarm.ts";
 import { createWindowsShellEngineOperations } from "./windows-shell-engine.ts";
 
-/** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
-export interface BashExecutionControllerSettingsSource extends ShellSettingsSource {
-	getEdgeSettings(): ResolvedEdgeSettings;
-	getExposeSessionEnvironment(): boolean;
-}
-
-export interface BashExecutionControllerDeps {
-	getAgent(): Agent;
-	getSessionManager(): SessionManager;
-	getSettingsManager(): BashExecutionControllerSettingsSource;
-	/** Whether the agent is currently streaming — defers appending a bash result if so. */
-	isStreaming(): boolean;
-	/** Per-agent persistent shell session key — user `!` commands share the agent's shell state. */
-	getShellSessionKey?(): string;
-	shellEnvironment: SessionCommandEnvironment["shellEnvironment"];
-	/** The host's configured shell backend, shared with model-facing tools and worker lanes. */
-	getShellOperations?(): BashOperations | undefined;
-	/** Exact-value redaction applied before owner shell results enter model/session history. */
-	redactSensitiveText?(text: string): string;
-}
-
-export interface BashExecutionOptions {
-	excludeFromContext?: boolean;
-	operations?: BashOperations;
-	/** Injectable target platform for tests and embedded runtimes. */
-	platform?: NodeJS.Platform;
-	/** Wall-clock timeout in seconds; non-positive values use the bounded default. */
-	timeout?: number;
-	/** Route complex/state-mutating Bash constructs to the Python engine on Windows. Default: true. */
-	pythonEngine?: boolean;
-	/** Injectable managed-tool resolver for local shell preparation. */
-	managedToolResolver?: ManagedToolResolver;
-}
+export type {
+	BashExecutionControllerDeps,
+	BashExecutionControllerSettingsSource,
+	BashExecutionOptions,
+} from "../execution/bash-execution-port.ts";
 
 export class BashExecutionController {
 	private _bashAbortControllers = new Set<AbortController>();

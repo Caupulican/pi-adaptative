@@ -6,9 +6,10 @@
 
 import { resolve } from "node:path";
 import type {
+	CoworkCommandPort,
 	CoworkVerdictEvent,
 	CoworkVerdictOutcome,
-	ManagedWindowHandle,
+	CoworkWindowManagerPort,
 	SessionCoworkFactoryHooks,
 	SessionCoworkPort,
 } from "../../kernel/cowork-contracts.ts";
@@ -17,6 +18,7 @@ import { CoworkBridge } from "./bridge.ts";
 import { computeFileDiffHashSync } from "./lazygit-overlay.ts";
 import { ManagedWindowManager } from "./managed-window-manager.ts";
 import { CoworkReviewState } from "./review-state.ts";
+import { sessionReviewStore } from "./review-store.ts";
 
 export type SessionCoworkBindingDeps = SessionCoworkFactoryHooks & {
 	readonly interactiveTty?: boolean;
@@ -32,41 +34,73 @@ function resolveCurrentPiInvocation(): { piExecutable: string; piArgsPrefix: str
 		: { piExecutable: process.execPath, piArgsPrefix: [resolve(entry)] };
 }
 
+interface CoworkSession {
+	readonly id: string;
+	readonly root: string | undefined;
+	readonly review: CoworkReviewState;
+	readonly autoRepos: Set<string>;
+	starting?: Promise<void>;
+	bridge?: CoworkBridge;
+	manager?: ManagedWindowManager;
+}
+
 export class SessionCoworkBinding implements SessionCoworkPort {
-	readonly reviewState = new CoworkReviewState();
 	private readonly deps: SessionCoworkBindingDeps;
-	private bridge: CoworkBridge | undefined;
-	private windowManager: ManagedWindowManager | undefined;
-	private readonly openedAutoRepos = new Set<string>();
-	private startPromise: Promise<void> | undefined;
+	private current?: CoworkSession;
+	private retired = Promise.resolve();
 	private disposed = false;
 
 	constructor(deps: SessionCoworkBindingDeps) {
 		this.deps = deps;
 	}
 
+	private session(): CoworkSession {
+		if (this.disposed) throw new Error("Cowork session is disposed.");
+		const id = this.deps.getSessionId?.() ?? this.deps.sessionId;
+		const home = this.deps.getReviewHome?.();
+		if (this.current?.id === id && this.current.root === home?.root) return this.current;
+		this.retire();
+		this.current = {
+			id,
+			root: home?.root,
+			review: new CoworkReviewState(home ? sessionReviewStore(home, id) : undefined, computeFileDiffHashSync),
+			autoRepos: new Set(),
+		};
+		return this.current;
+	}
+
+	get reviewState(): CoworkReviewState {
+		return this.session().review;
+	}
+
 	ensureStarted(): Promise<void> {
 		if (this.disposed) return Promise.resolve();
-		this.startPromise ??= this._start().catch((error: unknown) => {
-			this.startPromise = undefined;
+		const session = this.session();
+		session.starting ??= this.start(session).catch((error: unknown) => {
+			session.starting = undefined;
 			this.deps.onWarning?.(
 				`Live cowork bridge could not start: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		});
-		return this.startPromise;
+		return session.starting;
 	}
 
-	private async _start(): Promise<void> {
+	private async start(session: CoworkSession): Promise<void> {
+		await this.retired;
+		if (this.current !== session) return;
 		const bridge = await CoworkBridge.start({
 			agentDir: this.deps.agentDir,
-			sessionId: this.deps.sessionId,
-			isHeld: () => this.reviewState.snapshot().coworkHold,
-			onVerdict: (event) => this.handleVerdict(event),
+			sessionId: session.id,
+			isHeld: () => session.review.isHeld(),
+			onVerdict: (event) => {
+				if (this.session() !== session) throw new Error("The cowork session has changed.");
+				return this.handleVerdict(event);
+			},
 		});
-		if (this.disposed) return void (await bridge.close());
-		this.bridge = bridge;
-		this.windowManager = new ManagedWindowManager({
-			sessionId: this.deps.sessionId,
+		if (this.current !== session) return bridge.close();
+		session.bridge = bridge;
+		session.manager = new ManagedWindowManager({
+			sessionId: session.id,
 			agentDir: this.deps.agentDir,
 			bridge,
 			getSettings: this.deps.getSettings,
@@ -76,7 +110,7 @@ export class SessionCoworkBinding implements SessionCoworkPort {
 	}
 
 	getWindowManager(): ManagedWindowManager | undefined {
-		return this.windowManager;
+		return this.disposed ? undefined : this.session().manager;
 	}
 
 	handleVerdict(event: CoworkVerdictEvent): CoworkVerdictOutcome {
@@ -108,39 +142,52 @@ export class SessionCoworkBinding implements SessionCoworkPort {
 		if (this.disposed || this.deps.getSettings().autoMode !== "auto") return;
 		if (!(this.deps.interactiveTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY))) return;
 		const target = resolve(repoPath ?? this.deps.getCwd());
-		if (this.openedAutoRepos.has(target)) return;
-		this.openedAutoRepos.add(target);
-		void this.ensureStarted()
-			.then(() => this.windowManager?.open({ kind: "diff", repoOrWorktreePath: target }))
-			.then((handle: ManagedWindowHandle | undefined) => {
-				if (!handle) this.openedAutoRepos.delete(target);
-			})
-			.catch(() => this.openedAutoRepos.delete(target));
+		const session = this.session();
+		if (session.autoRepos.has(target)) return;
+		session.autoRepos.add(target);
+		void this.windowManager.open({ kind: "diff", repoOrWorktreePath: target }).catch((error: unknown) => {
+			if (!session.manager) session.autoRepos.delete(target);
+			else if (this.current === session) this.deps.onWarning?.(`Cowork auto-open failed: ${String(error)}`);
+		});
 	}
 
 	/** Deterministic check for completion/commit gates: active blocks whose diff hash is unchanged. */
 	activeBlocks(repoRoot?: string) {
-		return this.reviewState.isCompletionBlocked(repoRoot ? resolve(repoRoot) : "", (root, file) =>
-			computeFileDiffHashSync(root, file),
-		);
+		return this.reviewState.isCompletionBlocked(repoRoot ?? "", computeFileDiffHashSync);
 	}
 
+	private readonly windowManager: CoworkWindowManagerPort = {
+		open: async (spec) => {
+			const session = this.session();
+			await this.ensureStarted();
+			if (this.session() !== session || !session.manager) throw new Error("Cowork window manager is unavailable.");
+			const handle = await session.manager.open(spec);
+			if (this.session() !== session) throw new Error("The cowork session has changed.");
+			return handle;
+		},
+		focus: async (kind, path) => this.getWindowManager()?.focus(kind, path) ?? false,
+		close: async (windowId) => this.getWindowManager()?.close(windowId) ?? false,
+		closeAll: async () => {
+			const session = this.session();
+			await session.starting;
+			if (this.current === session) await session.manager?.closeAll();
+		},
+		status: () => this.getWindowManager()?.status() ?? { windows: [], activeCount: 0 },
+	};
+
+	readonly commandPort: CoworkCommandPort = {
+		windowManager: this.windowManager,
+		getSettings: () => this.deps.getSettings(),
+		handleVerdict: (event) => this.handleVerdict(event),
+	};
+
 	createToolDefinition() {
+		const binding = this;
 		return createCoworkWindowToolDefinition({
-			windowManager: {
-				open: async (spec) => {
-					await this.ensureStarted();
-					if (!this.windowManager) throw new Error("Cowork window manager is unavailable.");
-					return this.windowManager.open(spec);
-				},
-				focus: async (kind, path) => (this.windowManager ? this.windowManager.focus(kind, path) : false),
-				close: async (windowId) => (this.windowManager ? this.windowManager.close(windowId) : false),
-				closeAll: async () => {
-					await this.windowManager?.closeAll();
-				},
-				status: () => this.windowManager?.status() ?? { windows: [], activeCount: 0 },
+			windowManager: this.windowManager,
+			get reviewState() {
+				return binding.reviewState;
 			},
-			reviewState: this.reviewState,
 			getCwd: this.deps.getCwd,
 			getSettings: this.deps.getSettings,
 			onReviewRequested: (info) =>
@@ -148,12 +195,29 @@ export class SessionCoworkBinding implements SessionCoworkPort {
 		});
 	}
 
-	async dispose(): Promise<void> {
-		if (this.disposed) return;
+	private retire(): void {
+		const session = this.current;
+		if (!session) return;
+		this.current = undefined;
+		// Keep the endpoint claimed until cleanup can no longer touch a successor's overlays.
+		const close = async () => {
+			try {
+				await session.manager?.dispose();
+			} finally {
+				await session.bridge?.close();
+			}
+		};
+		this.retired = Promise.allSettled([this.retired, session.starting, close()]).then((outcomes) => {
+			for (const outcome of outcomes) {
+				if (outcome.status === "rejected")
+					this.deps.onWarning?.(`Cowork cleanup failed: ${String(outcome.reason)}`);
+			}
+		});
+	}
+
+	dispose(): Promise<void> {
 		this.disposed = true;
-		if (!this.deps.getSettings().keepOpenOnExit) await this.windowManager?.closeAll().catch(() => {});
-		await this.bridge?.close().catch(() => {});
-		this.windowManager = undefined;
-		this.bridge = undefined;
+		this.retire();
+		return this.retired;
 	}
 }

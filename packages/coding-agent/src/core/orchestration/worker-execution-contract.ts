@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { decodeExecutionContext, type ExecutionContext } from "../../kernel/index.ts";
+import { ORCHESTRATOR_PROFILE_ID_PATTERN } from "../../kernel/swarm-contracts.ts";
 import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
 import { isWorkerAuthorityPath, parseBoundedStringArray } from "./bounded-string-array.ts";
 import {
@@ -22,6 +23,7 @@ import {
 	type WorkerExecutionAuthorityContract,
 	type WorkerExecutionContract,
 	type WorkerProfileExecutionContract,
+	type WorkerVerifierProviderPolicy,
 } from "./contracts.ts";
 import { OrchestrationProfileError, parseOrchestrationProfile } from "./profile-registry.ts";
 import { intersectRiskBudgets, parseRiskBudget } from "./risk-budget.ts";
@@ -214,6 +216,7 @@ function parseProfileContract(value: unknown, label: string): WorkerProfileExecu
 			"profile",
 			"modelBinding",
 			"authority",
+			"verifierProviderPolicy",
 			"executionContext",
 			"resourcePointers",
 			"soul",
@@ -232,6 +235,23 @@ function parseProfileContract(value: unknown, label: string): WorkerProfileExecu
 		);
 	}
 	const modelBinding = parseModelBinding(value.modelBinding, label);
+	let verifierProviderPolicy: WorkerVerifierProviderPolicy | undefined;
+	const policy = value.verifierProviderPolicy;
+	if (policy !== undefined) {
+		if (
+			profile.role !== "verifier" ||
+			!isPlainRecord(policy) ||
+			!hasOnlyKeys(policy, ["agentId", "requireIndependentProvider"]) ||
+			typeof policy.agentId !== "string" ||
+			!ORCHESTRATOR_PROFILE_ID_PATTERN.test(policy.agentId) ||
+			typeof policy.requireIndependentProvider !== "boolean"
+		)
+			throw new WorkerExecutionContractError(`${label} verifier provider policy is invalid.`);
+		verifierProviderPolicy = {
+			agentId: policy.agentId,
+			requireIndependentProvider: policy.requireIndependentProvider,
+		};
+	}
 	if (!profile.modelPolicy.candidates.some((candidate) => isDeepStrictEqual(candidate, modelBinding))) {
 		throw new WorkerExecutionContractError(`${label} model binding is not declared by its profile.`);
 	}
@@ -254,6 +274,7 @@ function parseProfileContract(value: unknown, label: string): WorkerProfileExecu
 		profile,
 		modelBinding,
 		authority,
+		...(verifierProviderPolicy ? { verifierProviderPolicy } : {}),
 		...(executionContext ? { executionContext } : {}),
 		resourcePointers,
 		...(soul !== undefined ? { soul } : {}),
@@ -300,6 +321,7 @@ interface ResolvedProfileSource {
 	profile: OrchestrationProfile;
 	modelBinding: OrchestrationModelBinding;
 	authority: WorkerExecutionAuthorityContract;
+	verifierProviderPolicy?: WorkerVerifierProviderPolicy;
 	executionContext?: ExecutionContext;
 	resourcePointers?: readonly ResourcePointer[];
 	soul?: string;
@@ -312,6 +334,7 @@ function snapshotResolvedProfile(source: ResolvedProfileSource): WorkerProfileEx
 		profile: snapshotProfile(source.profile),
 		modelBinding: structuredClone(source.modelBinding),
 		authority: structuredClone(source.authority),
+		...(source.verifierProviderPolicy ? { verifierProviderPolicy: source.verifierProviderPolicy } : {}),
 		...(source.executionContext ? { executionContext: structuredClone(source.executionContext) } : {}),
 		resourcePointers: structuredClone(source.resourcePointers ?? []),
 		...(source.soul ? { soul: source.soul } : {}),

@@ -18,23 +18,18 @@
  * An open vote returns the reports to the root. Checks already declared in the graph settle from their recorded verdicts.
  */
 
-import type { NoulReading } from "../../kernel/decision/noul.ts";
+import {
+	type CandidateReading,
+	type RubricReading,
+	VOTE_CANDIDATE_LIMIT,
+	type VoteExit,
+	type VoteStep,
+} from "../../kernel/l2b-runtime-ports.ts";
 import type { Outcome } from "../../kernel/worker-outcome-contract.ts";
 import type { PlanNodeSpec, PlanRecord } from "./plan-graph.ts";
 import { voteCriteria } from "./plan-revision.ts";
 
-/** Most candidates a vote judges; a vote with more reads all. */
-export const VOTE_CANDIDATE_LIMIT = 8;
-
-/** One criterion's reading: met (the Score mass at level 2 or above reaches the meet cut), failed, or open. */
-export type RubricReading = "meets" | "fails" | "open";
-
-/** One candidate's readings: its evidence sufficiency, and one reading per criterion in the vote's criterion order. */
-export interface CandidateReading {
-	readonly memberId: string;
-	readonly sufficient: NoulReading;
-	readonly criteria: readonly RubricReading[];
-}
+export { type CandidateReading, type RubricReading, VOTE_CANDIDATE_LIMIT, type VoteExit, type VoteStep };
 
 /** A candidate's code facts, read from the record and its outcome. */
 export interface VoteCandidateFacts {
@@ -48,20 +43,6 @@ export interface VoteFacts {
 	readonly criteria: readonly string[];
 	readonly candidates: readonly VoteCandidateFacts[];
 }
-
-export type VoteExit =
-	| { readonly kind: "too_many" }
-	| { readonly kind: "V0_unjudged" }
-	| { readonly kind: "V1_divergent" }
-	| { readonly kind: "V2_evidence_open"; readonly members: readonly string[]; readonly gaps: readonly string[] }
-	| { readonly kind: "V4_winner"; readonly memberId: string }
-	| { readonly kind: "V5_choose"; readonly eligible: readonly string[] }
-	| { readonly kind: "V6_none_eligible"; readonly gaps: readonly string[] };
-
-/** A supported winner or the reasons the root must decide from the candidate reports. */
-export type VoteStep =
-	| { readonly kind: "winner"; readonly memberId: string }
-	| { readonly kind: "read_all"; readonly gaps: readonly string[] };
 
 /** A vote's facts: its criteria, and each candidate's writing step and the files it changed. */
 export function voteFacts(

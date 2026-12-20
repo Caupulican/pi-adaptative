@@ -3,10 +3,8 @@
  * continuous-chat summary accounting holds.
  */
 
-import {
-	getContextL2aRuntimePort,
-	type HarnessNoticeObservationContract as HarnessNoticeObservation,
-} from "../../kernel/context-contracts.ts";
+import { getContextL2aRuntimePort } from "../../kernel/context-contracts.ts";
+import type { HarnessNoticeObservation } from "../../kernel/harness-notice-contracts.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { ContinuousChatAccountingRepairResult, ContinuousChatUnresolvedCircuit } from "./continuous-chat-spend.ts";
 

@@ -230,11 +230,22 @@ likely (47% against a 9% baseline).
 Both foreground and worker lanes use the same learned compaction costs. Each supplies its own
 history and request overhead. Idle work owns one wake or one admitted job. Cancelling a job
 keeps its runtime reader until cleanup finishes. A prepared summary can be applied only to
-the branch, model, scope and settings it describes. A provider reading supplies an absolute
+the branch, model, endpoint, prefix epoch, scope and settings it describes. A missing epoch
+invalidates a saved preparation. A preview cannot replace a committed request. Only that request's
+usable response can publish a priced rewrite, using the durable row count captured at dispatch.
+Late replies, errors, cancellations and branch changes leave its replacement alone.
+A provider reading supplies an absolute
 context budget only for its matching checkpoint, timestamp and token count. New measured
 cache evidence refreshes estimates on its provider while keeping account and wire policies
 separate. An unfinished history counts through its last request, including a tied ending.
-Enforced by: packages/coding-agent/src/core/context/cache-custody.ts; packages/coding-agent/src/core/context/cache-lane-guard.ts; packages/coding-agent/src/core/session-cache-controller.ts; packages/coding-agent/test/harness-long-run-stalls.test.ts; packages/coding-agent/test/idle-compaction.test.ts; packages/coding-agent/test/context-audit-history.test.ts; packages/coding-agent/test/cache-expiry-policy.test.ts
+Enforced by: packages/coding-agent/src/core/context/cache-custody.ts; packages/coding-agent/src/core/context/cache-lane-guard.ts; packages/coding-agent/src/core/session-cache-controller.ts; packages/coding-agent/test/foreground-history-work.test.ts; packages/coding-agent/test/harness-long-run-stalls.test.ts; packages/coding-agent/test/idle-compaction.test.ts; packages/coding-agent/test/context-audit-history.test.ts; packages/coding-agent/test/cache-expiry-policy.test.ts
+
+**Each daily charge has one source.** Collect the live session once. Verify archived sources,
+select the reporting window and match live receipts within one database snapshot. A replacement
+projection can supersede a stored charge. Only the exact receipt set of a complete source earns a
+certification. An old certification or a new receipt requires reconciliation against session history.
+An unavailable index leaves the file-based calculation usable.
+Enforced by: packages/coding-agent/test/cost-pricing-completeness.test.ts
 
 **A live knowledge replacement authorizes only its own proved wire interval.** The request planner
 marks the exact final provider-message range occupied by request-only projections. A replacement may
@@ -700,6 +711,12 @@ Enforced by: prose only
 is still a different tool and can re-admit the read.
 Enforced by: prose only
 
+**A chart preview describes its saved view.** Search includes bounded field descriptions so a
+request for table columns or rows can find the tool. Check chart data and the requested graph kind
+before creating output. Rendering stays within terminal bounds. Cancellation stops film generation
+before another renderer can start.
+Enforced by: packages/coding-agent/test/visualize.test.ts, packages/coding-agent/test/codemode-tools.test.ts
+
 ## Guards
 
 **The edge asks once; instructions, the session or the machine grant it, and nothing else in the
@@ -870,8 +887,13 @@ Enforced by: packages/coding-agent/src/modes/interactive/queued-message-controll
 
 **Worker selection respects a supplied role pin.** The provider, model and thinking
 level must all match within the allowed pool. Shared model names keep separate provider
-evidence. Ranking uses outcomes for the requested role.
-Enforced by: packages/coding-agent/test/worker-adaptive-routing.test.ts
+evidence. Ranking uses outcomes for the requested role. A named orchestrator profile supplies
+ordered candidates inside the allowed pool. An explicit owner pin stays fixed. The selected role
+narrows the worker's tools, capabilities, time, concurrency and spending limits within the host
+grant. Preserve those limits in the saved execution profile, including for resumed YOLO runs.
+A required verifier keeps its admitted provider separation on retries, even after
+a profile change. A replacement profile may tighten that requirement.
+Enforced by: packages/coding-agent/test/worker-adaptive-routing.test.ts, packages/coding-agent/test/orchestrator-profile.test.ts, packages/coding-agent/test/goal-worker-ceiling.test.ts
 
 **One admitted turn owns the current goal instruction.** An assigned route determines the action.
 The wake explains why the turn started and the branch checklist supplies progress. The host
@@ -1080,6 +1102,20 @@ restore the previous session, or report failed
 recovery. Shutdown prevents an unfinished activation from committing. Cleanup failures cannot
 undo a completed activation or a successful restoration.
 Enforced by: packages/coding-agent/test/agent-session-runtime.test.ts; packages/coding-agent/test/queued-message-send-now.test.ts
+
+**A review belongs to its root session.** Persist pause and rejected file diffs with the
+session. A failed read cannot clear a block. Clear it on owner acceptance or a proven change
+from the rejected diff. A second bridge or a retention pass must leave an active endpoint alone.
+A late pane callback cannot take ownership of a replacement session's window. A pause or an
+unchanged rejection cannot sustain automatic prompts while the owner is reviewing the diff.
+Enforced by: packages/coding-agent/test/cowork-session-binding.test.ts, packages/coding-agent/test/state-store-retention.test.ts, packages/coding-agent/test/policy-engine-cowork-gate.test.ts, packages/coding-agent/test/compaction-run-handoff.test.ts
+
+**Inspection preserves the active prompt.** A dismissed overlay releases its subscriptions and
+focus. A stale refresh cannot reopen it or mutate another account. Show partial provider readings
+as partial, expire elapsed windows and keep account credits separate. A reset follows the confirmed
+account and credit through settlement. After submission, dismissing the progress view leaves the
+redemption in flight. Response cancellation remains effective after Command Code returns headers.
+Enforced by: packages/coding-agent/test/interactive-selector-composition.test.ts, packages/coding-agent/test/usage-dashboard-account-switch.test.ts, packages/coding-agent/test/usage-reset-commands.test.ts, packages/coding-agent/test/usage-reset-credit-rotation.test.ts, packages/coding-agent/test/command-code-usage.test.ts, packages/ai/test/command-code.test.ts
 
 **The live view is not the audit log.** The workbench counts open peer findings, missing evidence and
 other checks separately. Use `/verification list` for those details and `/verify list` for retained
@@ -1588,6 +1624,19 @@ Whole-batch admission accounts for reuse and existing attempts before starting a
 Enforced by: packages/coding-agent/test/work-tree-capacity.test.ts, packages/coding-agent/test/work-tree-adapters.test.ts, packages/coding-agent/test/worker-batch-tree.test.ts
 
 ## System One
+
+**A review keeps its original accounting identity.** Capture the session and goal before
+asynchronous preparation. Matching requests can share a bounded evaluation. The last departing
+waiter cancels it. A late response may settle a reserved charge once, without publishing a
+decision or resuming work. Only the reviewer owns its retry budget.
+Enforced by: packages/coding-agent/test/typesafe-reviewer.test.ts, packages/coding-agent/test/semantic-evaluation-attribution.test.ts, packages/coding-agent/test/semantic-usage-summary-outbox.test.ts, packages/coding-agent/test/policy-engine-advisory.test.ts, packages/coding-agent/test/web-client-and-cache.test.ts
+
+**One effective profile feeds routing.** Resolve trusted definitions again on reload or a
+trust change, including when the selected name is unchanged. Saved owner choices take priority
+over defaults. A suggested advisor stays inside the allowed pool. Interactive delegates use the
+worker admission path. In host-driven Swarm runs, a handoff must be permitted, fit the remaining
+limits and publish one context update. Restore invalidates outstanding work on the old snapshot.
+Enforced by: packages/coding-agent/test/orchestrator-settings.test.ts, packages/coding-agent/test/orchestrator-profile.test.ts, packages/coding-agent/test/swarm-handoff-loop.test.ts
 
 **Route judgments run only while the choice is open.** Reconcile live facts before skipping the
 evaluation. An accepted preflight directive or repeated strategy on unchanged evidence can already
@@ -2104,6 +2153,9 @@ intent instead of ranking a workflow on its exclusion prose. Exact lookup and ex
 retain their normal eligibility checks. Unconfigured resources share the remaining turn slots.
 Pi-chat only suggests its local peer guide for mesh requests. Mere references to a team or
 worker mailbox do not select it. Keep effectful guides out of workers.
+Skip automatic matching and rescans for bare conversation. Keep exact skill names discoverable.
+Reconcile queued model selections once at the next turn boundary. Owner choices supersede
+pending changes. An idle notification alone cannot flush a warm prompt or advance its date.
 Cache turn discovery only after it succeeds. A failed lookup can retry and a superseded lookup
 cannot replace a newer selection. An accepted workflow load replaces unpinned model-selected
 workflows outside the current batch, including when it narrows a previous batch. Keep owner
@@ -2195,6 +2247,7 @@ Enforced by: packages/coding-agent/src/kernel/reliability/infra-degradation.ts; 
 
 | Date | Change |
 |---|---|
+| 2026-12-20 | Bound prompt acceptance to a dispatch, restored profile and review constraints across retries, and tied daily usage and advisory charges to the original account and session. Added controls for floating views, chart output and skill selection. |
 | 2026-12-16 | Bound worker progress, protect failure evidence, scope test permission to delivered tasks and clarify review, compaction and history recovery. |
 | 2026-12-15 | Pin earned initiative, worker reuse and retirement, focused rosters, idle review priorities and durable advisory settlement. |
 | 2026-12-15 | Made goal instructions turn-scoped, reconciled timeout recovery with live work, and pinned delivery retry and interrupted queue ownership. Defined owner-authorized clocks, local daily windows and the last point a queued check can expire. |

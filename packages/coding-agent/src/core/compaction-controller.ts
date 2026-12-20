@@ -282,7 +282,7 @@ export interface CompactionControllerDeps {
 		detail?: Readonly<Record<string, number | string>>;
 	}): void;
 	/** Current prefix epoch for binding idle preparations. */
-	getPrefixEpoch?(model: Model<Api>): PrefixEpoch;
+	getPrefixEpoch(model: Model<Api>): PrefixEpoch;
 	/** Records an applied compaction's measured effect on the session model's lane. */
 	recordCompactionOutcome?(outcome: {
 		model: Model<Api>;
@@ -299,7 +299,7 @@ interface PreparedCompactionRecord {
 	readonly result: CompactionResult;
 	readonly lane: { readonly provider: string; readonly id: string; readonly api: string };
 	readonly settingsKey: string;
-	readonly prefixEpoch?: PrefixEpoch;
+	readonly prefixEpoch: PrefixEpoch;
 	readonly preparedAt: number;
 }
 
@@ -364,7 +364,6 @@ export class CompactionController {
 	/** The last early-compaction verdict (`proceed` or its deferral reason), so a deferral is reported once. */
 	private lastEarlyVerdictKey: string | undefined;
 	private readonly idle = new IdlePreparation();
-	private idleEpoch = 0;
 	private readonly messageTokens = new MessageTokenTotals();
 	private compactableHistory: { key: string; value: boolean } | undefined;
 	/** The running ICM turn's entries from its start to the leaf, remembered with the leaf they were walked to. */
@@ -1800,7 +1799,7 @@ export class CompactionController {
 			detail: { prefixTokens, prepareAtMs: plan.prepareAtMs, holder },
 		});
 		const settingsKey = this.idlePreparationKey(settings);
-		const prefixEpoch = this.currentPrefixEpoch(model);
+		const prefixEpoch = this.deps.getPrefixEpoch(model);
 		this.idle.arm(
 			{ state: "armed", prepareAt: now + plan.prepareAtMs, valueUsd: plan.valueUsd },
 			settingsKey,
@@ -1888,7 +1887,7 @@ export class CompactionController {
 		if (
 			!model ||
 			!sameCacheLane(model, plannedModel) ||
-			!samePrefixEpoch(prefixEpoch, this.currentPrefixEpoch(model)) ||
+			!samePrefixEpoch(prefixEpoch, this.deps.getPrefixEpoch(model)) ||
 			!settings.enabled ||
 			this.idlePreparationKey(settings) !== settingsKey ||
 			this.deps.getExtensionRunner().hasHandlers("session_before_compact") ||
@@ -1903,7 +1902,7 @@ export class CompactionController {
 		const readLeafId = this.deps.sessionManager.getLeafEntry()?.id;
 		const preparation = this.prepareCompactionWithPackedHostRecords(this.getRawCompactionBranch(), settings);
 		if (!preparation || readLeafId === undefined) return false;
-		const valid = () => this.leadsFrom(readLeafId) && samePrefixEpoch(prefixEpoch, this.currentPrefixEpoch(model));
+		const valid = () => this.leadsFrom(readLeafId) && samePrefixEpoch(prefixEpoch, this.deps.getPrefixEpoch(model));
 		setStillValid?.(valid);
 		const summarizer = this.deps.resolveModel(model);
 		let auth = await this.deps.resolveModelAndAuth(summarizer, model);
@@ -1995,7 +1994,8 @@ export class CompactionController {
 					record.settingsKey !== settingsKey ||
 					!record.result ||
 					record.result.scopeStartEntryId !== scopeStartEntryId ||
-					(record.prefixEpoch && !samePrefixEpoch(record.prefixEpoch, this.currentPrefixEpoch(model))) ||
+					!record.prefixEpoch ||
+					!samePrefixEpoch(record.prefixEpoch, this.deps.getPrefixEpoch(model)) ||
 					lane.provider !== model.provider ||
 					lane.id !== model.id ||
 					lane.api !== model.api
@@ -2017,7 +2017,7 @@ export class CompactionController {
 	): Promise<boolean> {
 		if (this.closed || this.isRunning()) return false;
 		const now = Date.now();
-		this.idle.invalidateIfEpochMismatch(this.currentPrefixEpoch(model));
+		this.idle.invalidateIfEpochMismatch(this.deps.getPrefixEpoch(model));
 		if (this.idle.job) this.idle.cancel({ state: "resumed", fresh: false, at: now });
 		const sessionId = this.deps.sessionManager.getSessionId();
 		const recorded = this.findPreparedCompaction(model, settingsKey);
@@ -2085,11 +2085,6 @@ export class CompactionController {
 			return operation.decision();
 		});
 		return decision.checkpointId !== undefined;
-	}
-
-	private currentPrefixEpoch(model: Model<Api>): PrefixEpoch {
-		const ext = this.deps.getPrefixEpoch?.(model);
-		return ext ?? { epoch: this.idleEpoch, laneFingerprint: cacheLaneKey(model.api, model.provider, model.id) };
 	}
 
 	private idlePreparationKey(settings: CompactionSettings): string {
@@ -2264,7 +2259,6 @@ export class CompactionController {
 			applied.usageReceiptOwned,
 			operation.beginApply(applied, receipt),
 		);
-		this.idleEpoch++;
 		if (this.closed) return compactionEntryId;
 		// Telemetry only: the messages compaction could shrink, before and after. A turn whose start no longer resolves
 		// measures as empty here; the chat projection refuses that turn's next request with the precise reason.

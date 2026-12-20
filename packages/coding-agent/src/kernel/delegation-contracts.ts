@@ -19,15 +19,3 @@ export interface BotMessageBrokerRef {
 	reply(messageId: string, message: string, teamId?: string, invocationId?: string): unknown;
 	askRoot?(question: string, invocationId?: string): Promise<unknown>;
 }
-
-/** Minimal structural surface of `core/delegation/worker-parent-ceiling.ts` `WorkerCeilingSource`. */
-export interface WorkerCeilingSourceRef {
-	getSessionConfinement?():
-		| {
-				readonly readRoots?: readonly string[];
-				readonly writeRoots?: readonly string[];
-				readonly deniedRoots?: readonly string[];
-		  }
-		| undefined;
-	getForegroundToolNames?(): readonly string[];
-}

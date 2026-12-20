@@ -15,20 +15,23 @@ import {
 	ORCHESTRATOR_PROFILE_V2_SCHEMA_VERSION,
 	type OrchestratorProfileScope,
 	type OrchestratorProfileV2,
+	ORCHESTRATOR_PROFILE_ID_PATTERN as PROFILE_ID_PATTERN,
 } from "../../../kernel/swarm-contracts.ts";
 import { HMOE_INDEPENDENCE_LEVELS, HMOE_PRESETS, HMOE_TEAM_STRATEGIES } from "../../expert-routing/vocabulary.ts";
 import { HARNESS_CAPABILITIES, ORCHESTRATION_THINKING_LEVELS, WORKER_ROLES } from "../../orchestration/contracts.ts";
-import { getBundledResourcesDir } from "../../storage/runtime-config.ts";
+import {
+	MAX_ADVISOR_TIMEOUT_MS,
+	MODEL_ROUTER_POOL_PREFERENCES,
+	MODEL_ROUTER_SELECTION_MODES,
+} from "../../settings/settings-schema.ts";
+import { CONFIG_DIR_NAME, getBundledResourcesDir } from "../../storage/runtime-config.ts";
 import { readBoundedDirectoryNamesSync, readBoundedTextFileSync } from "../../util/bounded-file.ts";
 import { isPlainRecord } from "../../util/value-guards.ts";
 
-const PROFILE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_PROFILE_FILE_BYTES = 256 * 1024;
 const MAX_PROFILE_DIR_ENTRIES = 128;
 const MAX_HANDOFFS_LIMIT = 64;
-const MAX_ADVISOR_TIMEOUT_MS = 3_600_000;
-const DEFAULT_CONFIG_DIR_NAME = ".pi";
 
 const literalUnion = <T extends readonly string[]>(values: T) => Type.Union(values.map((v) => Type.Literal(v)));
 const ThinkingLevelSchema = literalUnion(ORCHESTRATION_THINKING_LEVELS);
@@ -68,8 +71,8 @@ const RiskBudgetSchema = Type.Object(
 const ModelRouterOverlaySchema = Type.Object(
 	{
 		enabled: Type.Optional(Type.Boolean()),
-		selectionMode: Type.Optional(literalUnion(["manual", "auto", "hybrid"] as const)),
-		poolPreference: Type.Optional(literalUnion(["subscription-first", "balanced"] as const)),
+		selectionMode: Type.Optional(literalUnion(MODEL_ROUTER_SELECTION_MODES)),
+		poolPreference: Type.Optional(literalUnion(MODEL_ROUTER_POOL_PREFERENCES)),
 		cheapModel: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
 		mediumModel: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
 		expensiveModel: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
@@ -154,8 +157,9 @@ export interface OrchestratorProfileLoadResult {
 }
 
 export interface LoadOrchestratorProfilesOptions {
-	readonly agentDir: string;
-	readonly cwd: string;
+	/** Omitted roots are never inferred from the host environment (e.g. in-memory settings). */
+	readonly agentDir?: string;
+	readonly cwd?: string;
 	readonly projectTrusted: boolean;
 	readonly bundledDir?: string;
 	readonly configDirName?: string;
@@ -233,8 +237,12 @@ export function parseOrchestratorProfileV2(
 			if (peer === agentId) fail(`Agent '${agentId}' cannot require provider independence from itself.`);
 			if (!agentIds.has(peer)) fail(`Agent '${agentId}' references unknown independence target '${peer}'.`);
 		}
-		if (agent.verificationAgentId !== undefined && !agentIds.has(agent.verificationAgentId)) {
-			fail(`Agent '${agentId}' references unknown verificationAgentId '${agent.verificationAgentId}'.`);
+		if (agent.requireIndependentVerification) {
+			if (agent.role === "verifier") fail(`Verifier '${agentId}' cannot require another verifier.`);
+			if (!agent.verificationAgentId || profile.agents[agent.verificationAgentId]?.role !== "verifier")
+				fail(`Agent '${agentId}' requires a verificationAgentId naming a verifier.`);
+		} else if (agent.verificationAgentId !== undefined) {
+			fail(`Agent '${agentId}' cannot declare verificationAgentId without requiring verification.`);
 		}
 		if (
 			agent.budget?.maxWallClockMs !== undefined &&
@@ -294,23 +302,25 @@ function loadProfilesFromDirectory(
 /** Load orchestrator profiles with precedence: global > trusted project > bundled. */
 export function loadOrchestratorProfiles(options: LoadOrchestratorProfilesOptions): OrchestratorProfileLoadResult {
 	const diagnostics: OrchestratorProfileDiagnostic[] = [];
-	const configDirName = options.configDirName ?? DEFAULT_CONFIG_DIR_NAME;
+	const configDirName = options.configDirName ?? CONFIG_DIR_NAME;
 	const bundledDir = options.bundledDir ?? getBundledOrchestratorProfilesDir();
-	const projectDir = join(resolve(options.cwd), configDirName, "profiles", "orchestrators");
-	const globalDir = join(resolve(options.agentDir), "profiles", "orchestrators");
+	const projectDir = options.cwd && join(resolve(options.cwd), configDirName, "profiles", "orchestrators");
+	const globalDir = options.agentDir && join(resolve(options.agentDir), "profiles", "orchestrators");
 
 	const byId = new Map<string, OrchestratorProfileV2>();
 	for (const p of loadProfilesFromDirectory(bundledDir, "bundled", diagnostics)) byId.set(p.profileId, p);
-	if (options.projectTrusted) {
+	if (projectDir && options.projectTrusted) {
 		for (const p of loadProfilesFromDirectory(projectDir, "project", diagnostics)) byId.set(p.profileId, p);
-	} else if (existsSync(projectDir)) {
+	} else if (projectDir && existsSync(projectDir)) {
 		diagnostics.push({
 			scope: "project",
 			path: projectDir,
 			message: "Project orchestrator profiles were skipped because the project is untrusted.",
 		});
 	}
-	for (const p of loadProfilesFromDirectory(globalDir, "global", diagnostics)) byId.set(p.profileId, p);
+	if (globalDir) {
+		for (const p of loadProfilesFromDirectory(globalDir, "global", diagnostics)) byId.set(p.profileId, p);
+	}
 
 	const profiles = [...byId.values()].sort((left, right) => left.profileId.localeCompare(right.profileId));
 	return { profiles, byId, diagnostics };

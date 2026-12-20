@@ -264,6 +264,8 @@ export interface OrchestrationProfile {
 	readOnly?: boolean;
 	/** The worker keeps its write tools, and its shell follows `readOnly`'s shell rules. Absent means an ordinary shell. */
 	shellReadOnly?: boolean;
+	/** Keep this admitted tool and capability ceiling in every execution mode, including recovery. */
+	preserveExecutionCeiling?: true;
 	/** Optional worker cwd and symmetric filesystem focus. Omitted means host-level machine scope. */
 	workspacePath?: string;
 	/** Explicit extra write roots beyond the worker's cwd, absolute. A worker writes inside its cwd only; every other root is a grant the root names (delegate `writePaths`, or this field). Reads are unaffected. */
@@ -293,12 +295,19 @@ export interface OrchestrationProfile {
 	updatedAt: string;
 }
 
+/** The exact verifier role and its admission-time constraint survive profile changes and model failover. */
+export interface WorkerVerifierProviderPolicy {
+	readonly agentId: string;
+	readonly requireIndependentProvider: boolean;
+}
+
 /** Admission-time worker profile materialization. Profile files are never consulted after this is persisted. */
 export interface WorkerProfileExecutionContract {
 	schemaVersion: typeof ORCHESTRATION_SCHEMA_VERSION;
 	profile: OrchestrationProfile;
 	modelBinding: OrchestrationModelBinding;
 	authority: WorkerExecutionAuthorityContract;
+	verifierProviderPolicy?: WorkerVerifierProviderPolicy;
 	/** Native directory identity captured before fresh dispatch; absent only on historical contracts. */
 	executionContext?: ExecutionContext;
 	/** Metadata-only resources fixed at admission; their content remains lazy and non-durable. */

@@ -27,7 +27,6 @@ import type {
 	ModelAdaptationRule,
 	ModelAdaptationStore,
 	ModelToolProbe,
-	ModelToolProbeVerdict,
 	NativeToolProbeGrade,
 } from "./models/adaptation-store.ts";
 import { formatModelRef } from "./models/model-identity.ts";
@@ -39,6 +38,7 @@ import {
 } from "./models/model-tool-protocol.ts";
 import type { ModelPerfProfile } from "./models/perf-profile.ts";
 import type { RequestAuth } from "./models/request-auth.ts";
+import type { ToolProbeReport, ToolProbeResult } from "./orchestration/session-contracts.ts";
 import type { Settings } from "./settings/settings-schema.ts";
 import type { ToolRecoveryLoggerStats } from "./tool-recovery-logger.ts";
 import { formatToolRepairHealthReport } from "./tool-repair-health.ts";
@@ -91,21 +91,7 @@ const NATIVE_TOOL_PROBE_READ_TOOL = {
 	parameters: Type.Object({ path: Type.String() }),
 } satisfies Tool;
 
-/** Incomplete trials are reported, never persisted as capability evidence. */
-export type ToolProbeVerdict = ModelToolProbeVerdict | "inconclusive";
-
-export interface ToolProbeResult {
-	model: string;
-	verdict: ToolProbeVerdict;
-	variant?: TextToolProtocolVariant;
-	nativeGrade?: NativeToolProbeGrade;
-	diagnostic?: string;
-}
-
-export interface ToolProbeReport {
-	results: ToolProbeResult[];
-	table: string;
-}
+export type { ToolProbeReport, ToolProbeResult, ToolProbeVerdict } from "./orchestration/session-contracts.ts";
 
 export interface ToolProtocolControllerDeps {
 	agent: Agent;

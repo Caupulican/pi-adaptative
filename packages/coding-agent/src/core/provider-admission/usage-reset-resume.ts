@@ -173,11 +173,11 @@ export class UsageResetResume {
 		return goal !== undefined && goalUsageStop(goal) !== undefined;
 	}
 
-	/** The owner redeemed a usage reset for `provider`: a wait on it ends now, and a later limit is offered again. */
-	noteUsageReset(provider: string): void {
+	/** Wake the provider wait and allow another credit notice for the account that redeemed a reset. */
+	noteUsageReset(provider: string, accountKey: string): void {
 		if (provider === "openai-codex") {
 			this.cancelCreditRead();
-			this.resetOffered.clear();
+			this.resetOffered.delete(accountKey);
 		}
 		const pending = this.pending;
 		if (pending?.provider === provider) this.arm(pending, this.deps.clock.now());

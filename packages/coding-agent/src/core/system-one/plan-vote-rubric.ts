@@ -14,17 +14,17 @@ import { readNoul } from "../../kernel/decision/noul.ts";
 import { RUBRIC_FAIL_MASS, RUBRIC_MEET_MASS, scoreBoundaryMass } from "../../kernel/decision/thresholds.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import {
-	type CandidateReadingRef as CandidateReading,
+	type CandidateReading,
 	getL2bRuntimePort,
 	type PacketReportRef as PacketReport,
 	type PlanNodeSpecRef as PlanNodeSpec,
 	type PlanRecordRef as PlanRecord,
 	type PlanRuntimeStateRef as PlanRuntimeState,
 	type PlanStepEvidenceRef,
-	type RubricReadingRef as RubricReading,
+	type RubricReading,
 	VOTE_CANDIDATE_LIMIT,
-	type VoteExitRef as VoteExit,
-	type VoteStepRef as VoteStep,
+	type VoteExit,
+	type VoteStep,
 } from "../../kernel/l2b-runtime-ports.ts";
 import type { TaskRuntimeProjectionRef as TaskRuntimeProjection } from "../../kernel/orchestration-contracts.ts";
 import { OUTCOME_LIMITS, type Outcome } from "../../kernel/worker-outcome-contract.ts";

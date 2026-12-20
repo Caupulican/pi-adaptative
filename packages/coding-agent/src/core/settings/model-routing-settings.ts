@@ -6,6 +6,7 @@
 
 import type { ThinkingLevel } from "../../kernel/index.ts";
 import { modelIdentityKey } from "../models/model-identity.ts";
+import { isSystemOneEnabled } from "../system-one/access.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 import {
 	DEFAULT_MODEL_CAPABILITY_MODE,
@@ -26,21 +27,61 @@ import type {
 	ResolvedSystemOneSettings,
 	Settings,
 } from "./settings-schema.ts";
+import { MAX_ADVISOR_TIMEOUT_MS } from "./settings-schema.ts";
 
-/** Merge validated sparse overrides after defaults so false survives and missing fields inherit. */
+/** Orchestration supplies defaults. Explicit settings and active resource pins keep their existing priority. */
 export function resolveModelRouterSettings(
 	settings: ModelRouterSettings | undefined,
 	defaultEnabled: boolean,
 	profileSettings?: ModelRouterSettings,
+	orchestratorDefaults?: ModelRouterSettings,
 ): ResolvedModelRouterSettings {
 	return {
 		enabled: defaultEnabled,
 		selectionMode: DEFAULT_MODEL_ROUTER_SELECTION_MODE,
 		poolPreference: DEFAULT_MODEL_ROUTER_POOL_PREFERENCE,
 		fitnessGate: false,
+		...orchestratorDefaults,
 		...normalizeModelRouterSettings(settings),
 		...profileSettings,
 	};
+}
+
+/** Refuse a local pool when an effective profile or settings layer would route its work elsewhere. */
+export function assertLocalModelPool(
+	projected: Settings,
+	router: ResolvedModelRouterSettings,
+	refs: readonly string[],
+	expectedModel: string,
+): void {
+	const primary = refs[0]!;
+	const enabled = projected.enabledModels;
+	if (
+		projected.defaultProvider !== "ollama" ||
+		projected.defaultModel !== expectedModel ||
+		projected.defaultThinkingLevel !== "off" ||
+		projected.localRuntimes?.ollama?.enabled === false ||
+		projected.systemOne?.enabled !== true ||
+		projected.workerDelegation?.account !== "same" ||
+		projected.contextPolicy?.memory?.history?.allowExternalSummaryEgress !== false ||
+		!isSystemOneEnabled({ getSystemOneSettings: () => projected.systemOne ?? {} }) ||
+		!enabled ||
+		enabled.length !== refs.length ||
+		enabled.some((ref, i) => ref !== refs[i]) ||
+		router.enabled !== true ||
+		router.selectionMode !== "auto" ||
+		router.fitnessGate !== true ||
+		[router.cheapThinking, router.mediumThinking, router.expensiveThinking, router.executorThinking].some(
+			(level) => level !== "off",
+		) ||
+		[router.cheapModel, router.mediumModel, router.expensiveModel].some(
+			(ref) => ref !== undefined && ref.trim() !== "",
+		) ||
+		router.executorModel !== primary ||
+		router.learningModel !== primary
+	) {
+		throw new Error("Project, directory or active profile settings override the requested local model configuration");
+	}
 }
 
 /** System One's enablement, provider choice, and the loop and completion modes when they hold a known value. */
@@ -89,11 +130,18 @@ export interface ResolvedAdvisorSettings extends AdvisorSettings {
 	error?: string;
 }
 
-const MAX_ADVISOR_TIMEOUT_MS = 3_600_000;
+/** Only a saved advisor pin qualifies for the selected-model exception to favorites and session scope. */
+export function explicitAdvisorRef(settings: Pick<Settings, "advisor">, selectedRef?: string): string | undefined {
+	return selectedRef && resolveAdvisorSettings(settings).model === selectedRef ? selectedRef : undefined;
+}
 
 /** The peer advisor settings, or the reason they are off when the stored value is malformed. */
-export function resolveAdvisorSettings(settings: Pick<Settings, "advisor">): ResolvedAdvisorSettings {
-	const configured = settings.advisor as
+export function resolveAdvisorSettings(
+	settings: Pick<Settings, "advisor">,
+	orchestratorDefaults?: AdvisorSettings,
+): ResolvedAdvisorSettings {
+	// An explicit section replaces every inherited field. Invalid explicit settings must still fail closed.
+	const configured = (settings.advisor === undefined ? orchestratorDefaults : settings.advisor) as
 		| (AdvisorSettings & { timeoutMs?: unknown; planThinkingLevel?: unknown })
 		| undefined;
 	if (configured === undefined) return { enabled: true };
@@ -114,7 +162,10 @@ export function resolveAdvisorSettings(settings: Pick<Settings, "advisor">): Res
 			configured.timeoutMs <= 0 ||
 			configured.timeoutMs > MAX_ADVISOR_TIMEOUT_MS)
 	)
-		return { enabled: false, error: "Peer timeoutMs must be a positive finite number up to 3600000." };
+		return {
+			enabled: false,
+			error: `Peer timeoutMs must be a positive finite number up to ${MAX_ADVISOR_TIMEOUT_MS}.`,
+		};
 	if (configured.planThinkingLevel !== undefined && !isThinkingLevel(configured.planThinkingLevel))
 		return { enabled: false, error: "Peer planThinkingLevel is unsupported." };
 	return {

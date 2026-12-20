@@ -196,6 +196,7 @@ export const REPORTS = {
 		confirmNo: "No, go back",
 		chooseAnother: "Choose a different reset",
 		resetting: "Resetting OpenAI subscription usage...",
+		dismissReset: "dismiss (reset continues)",
 		nothingToReset: "Your OpenAI subscription usage does not need a reset right now.",
 		creditGone: "That usage limit reset is no longer available.",
 		resetFailed: (error: string) => `Couldn't reset OpenAI subscription usage: ${error}`,

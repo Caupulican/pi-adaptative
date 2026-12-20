@@ -500,8 +500,10 @@ export interface AgentContextPlan {
 	providerHistory?: AgentProviderHistoryPlan;
 	/** Effective host-side message compression policy for the projected history. */
 	compressionPolicy?: string;
-	/** Publish host compression state after the provider returns a usable result. */
-	acceptProviderHistory?: () => void;
+	/** Publish compression state with the frozen source extent after the provider returns a usable result. */
+	acceptProviderHistory?: (sentPrefixCount?: number) => void;
+	/** Release this committed attempt on dispatch failure, stream rejection or cancellation. */
+	rejectProviderHistory?: () => void;
 	/** The path projection's live proof that a retained mapping still names the same path. */
 	verifyPathAliases?: (entries: readonly { id: string; path: string }[]) => boolean;
 	transientMessages?: AgentMessage[];

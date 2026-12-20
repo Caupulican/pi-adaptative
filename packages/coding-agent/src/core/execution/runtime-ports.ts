@@ -43,7 +43,7 @@ import type {
 	AwayResourcesResultPort,
 	AwayResourcesRole,
 	DefaultResourceLoaderOptionsPort,
-	GoalLoopControllerDepsPort,
+	GoalLoopControllerDeps,
 	GoalLoopControllerPort,
 	IsolatedCompletionRunner,
 	IsolatedTextCompletionOptions,
@@ -51,7 +51,7 @@ import type {
 	ReloadableResourceLoaderPort,
 	SessionTurnTimeBound,
 	SessionTurnTimeBoundHost,
-	SupervisionWiringDepsPort,
+	SupervisionWiringDeps,
 } from "../orchestration/session-contracts.ts";
 import type { PipelineRun } from "../pipelines/index.ts";
 import type { PlanExecutorPort } from "../plan/plan-executor-port.ts";
@@ -149,8 +149,11 @@ export interface SkillAuditToolOptions {
 
 export interface SkillAuditRunOptions {
 	signal?: AbortSignal;
+	/** Maximum number of host-provided skills considered by a bounded worker audit. */
 	maxSkills?: number;
+	/** Maximum number of pair comparisons performed by a bounded worker audit. */
 	maxComparisonPairs?: number;
+	/** Maximum characters accepted in each draft field before any discovery or comparison work. */
 	maxDraftFieldChars?: number;
 }
 
@@ -479,7 +482,7 @@ export interface L3SessionRuntimePorts {
 		timers: TimerPort,
 		bound: SessionTurnTimeBound,
 	) => () => void;
-	createSupervision?: (deps: SupervisionWiringDepsPort) => WorkerSupervisionCoordinator;
+	createSupervision?: (deps: SupervisionWiringDeps) => WorkerSupervisionCoordinator;
 	createSteerAwareWait?: (
 		sessionId: string | undefined,
 		signal: AbortSignal | undefined,
@@ -489,7 +492,7 @@ export interface L3SessionRuntimePorts {
 		contextFiles: ReadonlyArray<{ path: string; content?: string }>,
 		options: { deferContents: boolean; canRead: boolean },
 	) => string;
-	createGoalLoopController?: (deps: GoalLoopControllerDepsPort) => GoalLoopControllerPort;
+	createGoalLoopController?: (deps: GoalLoopControllerDeps) => GoalLoopControllerPort;
 	goalBudgetExhaustion?: (state: GoalState) => string | undefined;
 	runIsolatedTextCompletion?: (
 		runner: IsolatedCompletionRunner,
@@ -542,7 +545,7 @@ export function boundSessionTurnTimeViaPort(
 	return requireL3SessionPort("boundSessionTurnTime")(session, timers, bound);
 }
 
-export function createSupervisionViaPort(deps: SupervisionWiringDepsPort): WorkerSupervisionCoordinator {
+export function createSupervisionViaPort(deps: SupervisionWiringDeps): WorkerSupervisionCoordinator {
 	return requireL3SessionPort("createSupervision")(deps);
 }
 
@@ -561,7 +564,7 @@ export function formatContextFilesForPromptViaPort(
 	return requireL3SessionPort("formatContextFilesForPrompt")(contextFiles, options);
 }
 
-export function createGoalLoopControllerViaPort(deps: GoalLoopControllerDepsPort): GoalLoopControllerPort {
+export function createGoalLoopControllerViaPort(deps: GoalLoopControllerDeps): GoalLoopControllerPort {
 	return requireL3SessionPort("createGoalLoopController")(deps);
 }
 

@@ -1,7 +1,6 @@
 /** Compiler turning a validated `OrchestratorProfileV2` into runtime overlays, role profiles, and Swarm agents. */
 
 import type { OrchestratorProfileV2, SwarmAgent } from "../../../kernel/swarm-contracts.ts";
-import type { HmoeIndependence, HmoePreset, HmoeTeamStrategy, HmoeWeights } from "../../expert-routing/vocabulary.ts";
 import {
 	type HarnessCapability,
 	ORCHESTRATION_SCHEMA_VERSION,
@@ -9,14 +8,15 @@ import {
 	type OrchestrationProfile,
 	type RiskBudget,
 	type WorkerRole,
+	type WorkerVerifierProviderPolicy,
 } from "../../orchestration/contracts.ts";
 import {
-	type ResolvedWorkerModelPin,
 	resolveWorkerModelPin,
 	type WorkerModelPinPolicy,
 	type WorkerModelPinStart,
 	type WorkerModelPinsSettings,
 } from "../../orchestration/worker-model-pins.ts";
+import { normalizeModelRouterSettings } from "../../settings/settings-rules.ts";
 import type { AdvisorSettings, ModelRouterSettings } from "../../settings/settings-schema.ts";
 
 const DEFAULT_MAX_CONCURRENT = 1;
@@ -56,21 +56,6 @@ export interface ResolvedProfileWorkerModel {
 	readonly source: "agent-candidate" | "profile-pin" | "base-pin" | "none";
 	readonly independentFromProviders: readonly string[];
 }
-export interface AppliedOrchestratorProfilePolicy {
-	readonly profileId: string;
-	readonly modelRouter: ModelRouterSettings;
-	readonly advisor: AdvisorSettings;
-	readonly modelPinPolicy: WorkerModelPinPolicy;
-	readonly roleProfiles: Record<string, OrchestrationProfile>;
-	readonly independenceConstraints: Record<string, readonly string[]>;
-	readonly hasCrossProviderConstraint: boolean;
-}
-
-const pickDefined = <T extends object, K extends keyof T>(src: T, keys: readonly K[]): Partial<Pick<T, K>> => {
-	const out: Partial<Pick<T, K>> = {};
-	for (const k of keys) if (src[k] !== undefined) out[k] = src[k];
-	return out;
-};
 
 export const areProvidersIndependent = (left: string, right: string): boolean =>
 	left.trim().toLowerCase() !== right.trim().toLowerCase();
@@ -86,29 +71,49 @@ export function assertProviderIndependence(candidate: string, peers: readonly st
 		);
 }
 
-function findProfileAgentForRole(compiled: CompiledOrchestratorProfile, role: WorkerRole, agentId?: string) {
-	if (agentId && compiled.roleProfiles[agentId]) return { agentId, profile: compiled.roleProfiles[agentId] };
+export function findProfileAgentForRole(
+	compiled: CompiledOrchestratorProfile,
+	role: WorkerRole,
+	agentId?: string,
+	leaderRuntime?: boolean,
+) {
+	if (agentId && compiled.roleProfiles[agentId]?.role === role)
+		return { agentId, profile: compiled.roleProfiles[agentId] };
 	const entry = compiled.roleProfiles[compiled.entryAgent];
-	if (entry?.role === role) return { agentId: compiled.entryAgent, profile: entry };
+	if (entry?.role === role || (leaderRuntime && entry?.role === "orchestrator"))
+		return { agentId: compiled.entryAgent, profile: entry };
 	for (const [id, profile] of Object.entries(compiled.roleProfiles))
 		if (profile.role === role) return { agentId: id, profile };
 	return undefined;
 }
 
+/** A live profile may add a provider restriction, but cannot revoke the admitted one. */
+export function resolveProfileProviderPolicy(
+	compiled: CompiledOrchestratorProfile | undefined,
+	role: WorkerRole,
+	agentId?: string,
+	admitted?: WorkerVerifierProviderPolicy,
+): WorkerVerifierProviderPolicy | undefined {
+	if (admitted?.requireIndependentProvider || !compiled) return admitted;
+	const match = findProfileAgentForRole(compiled, role, agentId ?? admitted?.agentId);
+	if (!match) return admitted;
+	return {
+		agentId: match.agentId,
+		requireIndependentProvider: Boolean(compiled.independenceConstraints[match.agentId]?.length),
+	};
+}
+
 export function hasProfileIndependenceConflict(
-	compiled: CompiledOrchestratorProfile,
+	compiled: CompiledOrchestratorProfile | undefined,
 	role: WorkerRole,
 	candidateProvider: string,
 	peerProviders: readonly string[],
 	agentId?: string,
+	admitted?: WorkerVerifierProviderPolicy,
 ): boolean {
 	if (peerProviders.length === 0) return false;
-	const match = findProfileAgentForRole(compiled, role, agentId);
-	return Boolean(
-		match &&
-			compiled.independenceConstraints[match.agentId]?.length &&
-			!isIndependentFromAll(candidateProvider, peerProviders),
-	);
+	const policy = resolveProfileProviderPolicy(compiled, role, agentId, admitted);
+	return Boolean(policy?.requireIndependentProvider && !isIndependentFromAll(candidateProvider, peerProviders));
 }
 
 export function resolveProfileWorkerModel(
@@ -116,8 +121,17 @@ export function resolveProfileWorkerModel(
 	options: ResolveProfileWorkerModelOptions,
 ): ResolvedProfileWorkerModel {
 	const excluded = options.excludedProviders ?? [];
-	const match = findProfileAgentForRole(compiled, options.role, options.agentId);
+	const match = findProfileAgentForRole(compiled, options.role, options.agentId, options.modelPinStart?.leaderRuntime);
 	const independentFromProviders = match ? (compiled.independenceConstraints[match.agentId] ?? []) : [];
+	const none = { candidates: [], source: "none" as const, independentFromProviders };
+	if (options.basePinPolicy?.status === "invalid") return none;
+	const base =
+		options.basePinPolicy &&
+		resolveWorkerModelPin(options.basePinPolicy, options.role, options.modelPinStart)?.binding;
+	if (base) {
+		if (!isIndependentFromAll(base.provider, excluded)) return none;
+		return { binding: { ...base }, candidates: [{ ...base }], source: "base-pin", independentFromProviders };
+	}
 	if (match) {
 		const raw = match.profile.modelPolicy.candidates;
 		const eligible = excluded.length ? raw.filter((c) => isIndependentFromAll(c.provider, excluded)) : raw;
@@ -129,98 +143,14 @@ export function resolveProfileWorkerModel(
 			independentFromProviders,
 		};
 	}
-	const eligiblePin = (b: OrchestrationModelBinding | undefined) =>
-		b && (!excluded.length || isIndependentFromAll(b.provider, excluded)) ? b : undefined;
-	const pin = eligiblePin(
+	const pin =
 		options.modelPinStart?.leaderRuntime === true && compiled.workerModelPins.leader
 			? compiled.workerModelPins.leader
-			: compiled.workerModelPins.roles?.[options.role],
-	);
-	if (pin) return { binding: { ...pin }, candidates: [{ ...pin }], source: "profile-pin", independentFromProviders };
-	const base = options.basePinPolicy
-		? eligiblePin(resolveWorkerModelPin(options.basePinPolicy, options.role, options.modelPinStart)?.binding)
-		: undefined;
-	return base
-		? { binding: { ...base }, candidates: [{ ...base }], source: "base-pin", independentFromProviders }
-		: { candidates: [], source: "none", independentFromProviders };
+			: compiled.workerModelPins.roles?.[options.role];
+	return pin && isIndependentFromAll(pin.provider, excluded)
+		? { binding: { ...pin }, candidates: [{ ...pin }], source: "profile-pin", independentFromProviders }
+		: none;
 }
-
-export function applyOrchestratorProfilePolicy(
-	compiled: CompiledOrchestratorProfile,
-	base: {
-		readonly modelRouter?: ModelRouterSettings;
-		readonly advisor?: AdvisorSettings;
-		readonly modelPinPolicy?: WorkerModelPinPolicy;
-	} = {},
-): AppliedOrchestratorProfilePolicy {
-	const basePolicy = base.modelPinPolicy ?? ({ status: "absent" } as const);
-	let modelPinPolicy: WorkerModelPinPolicy = basePolicy;
-	if (basePolicy.status !== "invalid") {
-		const byRole: Partial<Record<WorkerRole, ResolvedWorkerModelPin>> =
-			basePolicy.status === "active" ? { ...basePolicy.byRole } : {};
-		for (const [role, binding] of Object.entries(compiled.workerModelPins.roles ?? {}) as [
-			WorkerRole,
-			OrchestrationModelBinding,
-		][])
-			byRole[role] ??= { binding: { ...binding }, source: "directoryProfile", tier: "role" };
-		const leader =
-			(basePolicy.status === "active" ? basePolicy.leader : undefined) ??
-			(compiled.workerModelPins.leader
-				? { binding: { ...compiled.workerModelPins.leader }, source: "directoryProfile", tier: "leader" }
-				: undefined);
-		modelPinPolicy =
-			Object.keys(byRole).length > 0 || leader
-				? {
-						status: "active",
-						...(leader ? { leader } : {}),
-						byRole,
-						...(basePolicy.status === "active" && basePolicy.diagnostics
-							? { diagnostics: basePolicy.diagnostics }
-							: {}),
-					}
-				: { status: "absent" };
-	}
-	return {
-		profileId: compiled.profileId,
-		modelRouter: { ...base.modelRouter, ...compiled.modelRouterOverlay },
-		advisor: { ...base.advisor, ...compiled.advisorOverlay },
-		modelPinPolicy,
-		roleProfiles: compiled.roleProfiles,
-		independenceConstraints: compiled.independenceConstraints,
-		hasCrossProviderConstraint: Object.keys(compiled.independenceConstraints).length > 0,
-	};
-}
-
-const ROUTER_KEYS = [
-	"enabled",
-	"selectionMode",
-	"poolPreference",
-	"cheapModel",
-	"mediumModel",
-	"expensiveModel",
-	"cheapThinking",
-	"mediumThinking",
-	"expensiveThinking",
-] as const;
-const ADVISOR_KEYS = ["enabled", "model", "thinkingLevel", "planThinkingLevel", "timeoutMs"] as const;
-
-const compileModelRouterOverlay = ({ modelRouter: src }: OrchestratorProfileV2): ModelRouterSettings =>
-	src
-		? {
-				...pickDefined(src, ROUTER_KEYS),
-				...(src.hmoePreset !== undefined ? { hmoePreset: src.hmoePreset as HmoePreset } : {}),
-				...(src.hmoeTeamStrategy !== undefined
-					? { hmoeTeamStrategy: src.hmoeTeamStrategy as HmoeTeamStrategy }
-					: {}),
-				...(src.hmoeIndependence !== undefined
-					? { hmoeIndependence: src.hmoeIndependence as HmoeIndependence }
-					: {}),
-				...(src.hmoeWeights !== undefined ? { hmoeWeights: { ...src.hmoeWeights } as HmoeWeights } : {}),
-			}
-		: {};
-
-const compileAdvisorOverlay = ({ advisor: src }: OrchestratorProfileV2): AdvisorSettings =>
-	src ? pickDefined(src, ADVISOR_KEYS) : {};
 
 export function compileOrchestratorProfile(
 	profile: OrchestratorProfileV2,
@@ -250,6 +180,7 @@ export function compileOrchestratorProfile(
 			modelPolicy: { mode: config.modelPolicy.mode, candidates },
 			capabilityCeiling: [...config.capabilities] as HarnessCapability[],
 			toolNames: [...config.toolNames],
+			preserveExecutionCeiling: true,
 			...(config.readOnly === true ? { readOnly: true } : {}),
 			...(config.shellReadOnly === true ? { shellReadOnly: true } : {}),
 			resourceProfileNames: [],
@@ -291,8 +222,8 @@ export function compileOrchestratorProfile(
 		maxHandoffs: profile.maxHandoffs,
 		...(profile.maxTurnsPerAgent !== undefined ? { maxTurnsPerAgent: profile.maxTurnsPerAgent } : {}),
 		...(profile.warmSpecialistLimit !== undefined ? { warmSpecialistLimit: profile.warmSpecialistLimit } : {}),
-		modelRouterOverlay: compileModelRouterOverlay(profile),
-		advisorOverlay: compileAdvisorOverlay(profile),
+		modelRouterOverlay: normalizeModelRouterSettings(profile.modelRouter) ?? {},
+		advisorOverlay: { ...profile.advisor },
 		workerModelPins,
 		roleProfiles,
 		swarmAgents,

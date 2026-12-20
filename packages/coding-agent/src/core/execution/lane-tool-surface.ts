@@ -16,7 +16,7 @@ import {
 	WORKER_MEMORY_BROKER_TOOL_NAMES,
 	WORKER_MEMORY_READ_TOOL_NAME,
 	type WorkerMemoryBrokerRef as WorkerMemoryBroker,
-	type WorkerMemoryReadOptionsRef as WorkerMemoryReadOptions,
+	type WorkerMemoryReadOptions,
 } from "../../kernel/l2b-context-ports.ts";
 import type { CodeModeSettings, NormalizedProfileRef as NormalizedProfile } from "../../kernel/l2b-tool-ports.ts";
 import {
@@ -32,12 +32,8 @@ import type {
 } from "../../kernel/orchestration-contracts.ts";
 import { safeRealpathSync } from "../../kernel/path-scope.ts";
 import { RECALLED_HISTORY_DETAIL_KEY as TRANSCRIPT_RECALL_RESULT_MARKER } from "../../kernel/session/message-retention.ts";
-import type {
-	ToolCatalogPort,
-	ToolMutationIntentHandle,
-	ToolNestedCallHost,
-	ToolNestedCallPurpose,
-} from "../../kernel/tool-catalog-port.ts";
+import type { ToolCatalogPort, ToolMutationIntentHandle } from "../../kernel/tool-catalog-port.ts";
+import type { NestedCallHost, NestedCallPurpose } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import { toolSurvivesReadOnly } from "../../kernel/tool-contracts/tool-capability-policy.ts";
 import { resolveInstalledManagedTool } from "../../utils/tools-manager.ts";
 import {
@@ -190,7 +186,7 @@ export interface LaneToolSurface {
 		toolName: string,
 		args: unknown,
 		signal?: AbortSignal,
-		purpose?: ToolNestedCallPurpose,
+		purpose?: NestedCallPurpose,
 	): Promise<BeforeToolCallResult | undefined>;
 	/** What the lane's grant fixed about its commands and pages, for what the host keeps doing for it after it ends. */
 	shellFacts: LaneShellFacts;
@@ -301,7 +297,7 @@ export interface LaneToolSurfaceOptions {
 		args: unknown,
 		cwd: string,
 		/** What a host call is made for (a watch's check), for the operation gate's notice. */
-		purpose?: ToolNestedCallPurpose,
+		purpose?: NestedCallPurpose,
 	) => Promise<BeforeToolCallResult | undefined> | BeforeToolCallResult | undefined;
 	/** Synchronous authority check of final arguments immediately before physical execution. */
 	checkBeforeStart?: (toolName: string, args: unknown, cwd: string) => BeforeToolCallResult | undefined;
@@ -352,7 +348,7 @@ function createLaneTools(
 	workerToolAdapters?: WorkerToolAdapterRegistry,
 	bindTool?: (tool: AgentTool) => AgentTool,
 	shared: SharedLaneToolOptions = {},
-	nestedHost?: ToolNestedCallHost,
+	nestedHost?: NestedCallHost,
 	getNestedTools?: () => readonly AgentTool[],
 	readOnlyBash = false,
 	onCredentialGuardedTool?: (toolName: string) => void,
@@ -865,7 +861,7 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 		if (errors.length === 1) throw errors[0];
 		if (errors.length) throw new AggregateError(errors, "Lane tool observers failed to settle.");
 	};
-	const nestedHost: ToolNestedCallHost = {
+	const nestedHost: NestedCallHost = {
 		resolveTool: (name) => laneToolsByName.get(name),
 		admit: async (parentToolCallId, call, signal) => {
 			if (!isWorkerCodeModeChild(call.toolName)) {

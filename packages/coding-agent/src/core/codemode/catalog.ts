@@ -471,6 +471,27 @@ function parseSelectNames(query: string): readonly string[] | undefined {
 	return names.length > 0 ? names : [];
 }
 
+// Record-valued fields describe their accepted keys in prose, which the compact signature omits.
+const searchHints = new WeakMap<CodeModeToolEntry, string>();
+
+function parameterHints(entry: CodeModeToolEntry): string {
+	const cached = searchHints.get(entry);
+	if (cached !== undefined) return cached;
+	const schema = entry.parameters;
+	const hints: string[] = [];
+	if (isPlainRecord(schema) && isPlainRecord(schema.properties)) {
+		for (const key of Object.keys(schema.properties).slice(0, MAX_OBJECT_FIELDS)) {
+			const field = schema.properties[key];
+			if (isPlainRecord(field) && typeof field.description === "string") {
+				hints.push(field.description.slice(0, MAX_SUMMARY_CHARS));
+			}
+		}
+	}
+	const text = hints.join(" ").toLowerCase();
+	searchHints.set(entry, text);
+	return text;
+}
+
 function scoreEntry(entry: CodeModeToolEntry, queryLower: string, tokens: readonly string[]): number {
 	const nameLower = entry.name.toLowerCase();
 	const callLower = entry.callPath.toLowerCase();
@@ -481,7 +502,7 @@ function scoreEntry(entry: CodeModeToolEntry, queryLower: string, tokens: readon
 	const combined = `${nameLower} ${callLower} ${nsLower} ${catLower} ${summaryLower} ${sigLower}`;
 
 	for (const token of tokens) {
-		if (!combined.includes(token)) return 0;
+		if (!combined.includes(token) && !parameterHints(entry).includes(token)) return 0;
 	}
 
 	let score = 1;

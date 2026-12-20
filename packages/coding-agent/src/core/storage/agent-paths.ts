@@ -18,6 +18,7 @@
  *   state/     durable machine state (model adaptation/fitness, tool performance,
  *              learning observations, trust decisions, config backups, …)                 -- stateDir/stateFile
  *   cache/     rebuildable, safe to delete (tool-path probes, jiti transform cache, uv)    -- cacheDir/cacheFile
+ *   run/       session-scoped cowork bridge sockets and generated lazygit overlays
  *   work/      transient/scratch, delegated to work-directory.ts (tenant/run/lease),
  *              including context/sessions/<session-id>/{gc,artifacts}                     -- re-exported below
  *   runtimes/<kind>  models/<kind>                                                         -- runtimesDir/modelsDir
@@ -105,6 +106,8 @@ export const BOTS_DIR_NAME = "bots";
 /** `<agentDir>/collaboration` -- the collaboration backend's own configuration (`collaboration/herdr/config.toml`). */
 export const COLLABORATION_DIR_NAME = "collaboration";
 
+const COWORK_RUNS_DIR_NAME = "run";
+
 export const REPO_TIERS_FILE_NAME = "repo-tiers.json";
 
 /** Root entries reserved for user-authored configuration and memory. */
@@ -147,6 +150,7 @@ export const AGENT_ROOT_DIRECTORY_NAMES = [
 	"cache",
 	"bin",
 	"work",
+	COWORK_RUNS_DIR_NAME,
 	"runtimes",
 	"models",
 	"sessions",
@@ -518,6 +522,36 @@ export function harnessLogDir(agentDir: string): string {
 /** `<agentDir>/collaboration` -- the collaboration backend's own configuration. */
 export function collaborationDir(agentDir: string): string {
 	return join(agentDir, COLLABORATION_DIR_NAME);
+}
+
+export function coworkRunsDir(agentDir: string): string {
+	return join(agentDir, COWORK_RUNS_DIR_NAME);
+}
+
+export function coworkReviewFile(home: OrchestrationHome, sessionId: string): string {
+	return join(orchestrationSessionDir(home, sessionId), "cowork-review.json");
+}
+
+function coworkRunName(sessionId: string): string {
+	return `cowork-${sessionId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 80) || "session"}`;
+}
+
+export function coworkRunDir(agentDir: string, sessionId: string): string {
+	return join(coworkRunsDir(agentDir), coworkRunName(sessionId));
+}
+
+export function coworkSocketPath(agentDir: string, sessionId: string): string {
+	return process.platform === "win32"
+		? `\\\\.\\pipe\\pi-${coworkRunName(sessionId)}`
+		: `${coworkRunDir(agentDir, sessionId)}.sock`;
+}
+
+export function coworkOverlayName(repoPath: string): string {
+	return `cowork-overlay-${sha256Hex(repoPath).slice(0, 12)}.yml`;
+}
+
+export function isCoworkOverlayName(name: string): boolean {
+	return /^cowork-overlay-[a-f0-9]{12}\.yml$/.test(name);
 }
 
 /** `<agentDir>/bin` -- managed executable helpers (fd, rg, jq, uv). */

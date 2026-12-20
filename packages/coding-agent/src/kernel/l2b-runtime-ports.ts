@@ -3,6 +3,12 @@
 import type { Usage } from "@caupulican/pi-ai";
 import type { WorkerCommandReceipt, WorkerReportCheck, WorkerSubmittedReport } from "./autonomy-contracts.ts";
 import type { NoulReading } from "./decision/noul.ts";
+import type {
+	DeliveryAdmission,
+	DeliveryInitialGitGrant,
+	DeliveryInitialReleaseGrant,
+	DeliveryIntent,
+} from "./delivery-intent.ts";
 import type { GoalEvidenceRef, GoalStateRef } from "./goal-policy-contracts.ts";
 import type { ArtifactStore } from "./l2b-context-ports.ts";
 import type { OrdinaryReportingRequirements, OrdinaryReportingVerdict, OwnerDraftViewRef } from "./l2b-tool-ports.ts";
@@ -14,9 +20,11 @@ import type { Outcome, OutcomeAssurance, OutcomeStatus } from "./worker-outcome-
 
 /* ── Pure L0 constants shared across L2B and L3/L4 ── */
 export const OUTWARD_DRAFT_CUSTOM_TYPE = "pi_outward_draft";
+/** A kept draft's later state (`OutwardDraftStateRecord`), apart from the drafts themselves. */
 export const OUTWARD_DRAFT_STATE_CUSTOM_TYPE = "pi_outward_draft_state";
 export const MAX_OPTIONAL_TOOL_INTENT_TOOLS = 32;
 export const MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS = 4_000;
+/** Most candidates a vote judges; a vote with more reads all. */
 export const VOTE_CANDIDATE_LIMIT = 8;
 export const WORKER_TASK_FIT_ADEQUATE_ID = "worker_task_fit_adequate";
 export const WORKER_TASK_FIT_SUFFICIENT_ID = "worker_task_fit_sufficient";
@@ -36,67 +44,17 @@ export type ObjectiveInterruptionReason =
 	| "goal_replaced"
 	| "goal_changed"
 	| "continuation_changed";
-export interface DeliveryAdmissionRef {
-	readonly upstream: { readonly remote: string; readonly ref: string } | null;
-	readonly baselineDirty: boolean;
-	readonly detached: boolean;
-	readonly packageName?: string;
-	readonly packageVersion?: string;
-	readonly packagePrivate?: boolean;
-	readonly registry?: string;
-	readonly repoRoot?: string;
-	readonly npmCommand?: readonly string[];
-}
-export interface DeliveryInitialGitGrantRef {
-	readonly commit?: boolean;
-	readonly push?: boolean;
-	readonly force_push?: boolean;
-	readonly create_branch?: boolean;
-	readonly create_tag?: boolean;
-	readonly push_remote?: string;
-	readonly push_ref?: string;
-	readonly tag_name?: string;
-	readonly tag_push?: boolean;
-	readonly commit_message?: string;
-}
-export interface DeliveryInitialReleaseGrantRef {
-	readonly package_publish?: boolean;
-	readonly github_release?: boolean;
-	readonly deploy_targets?: readonly string[];
-	readonly package_name?: string;
-	readonly package_version?: string;
-	readonly package_registry?: string;
-	readonly github_repository?: string;
-	readonly github_tag?: string;
-	readonly deploy_adapters?: readonly { readonly target: string; readonly adapterId: string }[];
-}
-export interface DeliveryIntentRef {
-	readonly git: {
-		readonly commit: false | { readonly exact: true; readonly message?: string };
-		readonly push: false | { readonly exact: true; readonly remote: string; readonly ref: string };
-		readonly tag:
-			| false
-			| { readonly exact: true; readonly name: string; readonly push: boolean; readonly remote?: string };
-	};
-	readonly packagePublish:
-		| false
-		| { readonly packageName: string; readonly version: string; readonly registry?: string };
-	readonly deploy: readonly { readonly target: string; readonly adapterId: string }[];
-	readonly githubRelease: false | { readonly repository: string; readonly tag: string };
-	readonly unresolved: readonly {
-		readonly action: "push" | "tag" | "tag_push" | "package_publish" | "github_release";
-		readonly error: string;
-	}[];
-	readonly baselineDirty: boolean;
-}
 
-export interface OwnerDecisionByRecordRef {
+/** Who decided on a draft from an owner channel: the channel, the sender's digest, the delivery ref, the event's digest. */
+export interface OwnerDecisionByRecord {
 	readonly channel: string;
 	readonly senderDigest: string;
 	readonly ref: string;
 	readonly eventDigest: string;
 }
-export type OutwardDraftStateRecordRef =
+
+/** A kept draft's recorded state. `released` is written at the start of the matching terminal or approved call; `approved` and `denied` are the owner's answers from an owner channel. Dismissal and expiry are not written: they follow from the branch and the clock. */
+export type OutwardDraftStateRecord =
 	| {
 			readonly version: 1;
 			readonly id: string;
@@ -110,15 +68,16 @@ export type OutwardDraftStateRecordRef =
 			readonly state: "approved";
 			readonly at: string;
 			readonly callDigest: string;
-			readonly by: OwnerDecisionByRecordRef;
+			readonly by: OwnerDecisionByRecord;
 	  }
 	| {
 			readonly version: 1;
 			readonly id: string;
 			readonly state: "denied";
 			readonly at: string;
-			readonly by: OwnerDecisionByRecordRef;
+			readonly by: OwnerDecisionByRecord;
 	  };
+
 export interface OutwardDraftStateViewRef {
 	readonly record: {
 		readonly version: 1;
@@ -136,7 +95,7 @@ export interface OutwardDraftStateViewRef {
 	};
 	readonly state: OwnerDraftViewRef["state"];
 	readonly unexpiredState: Exclude<OwnerDraftViewRef["state"], "expired">;
-	readonly approval?: { readonly callDigest: string; readonly by: OwnerDecisionByRecordRef };
+	readonly approval?: { readonly callDigest: string; readonly by: OwnerDecisionByRecord };
 }
 export interface CapabilityGatewayRef {
 	checkToolCallEligibility(manifest: ToolCapabilityManifest, toolName: string, args: unknown, facts?: unknown): void;
@@ -190,27 +149,41 @@ export interface JoinResultRef {
 	readonly artifact: string;
 	readonly stakes?: "low" | "elevated" | "high";
 }
-export interface OptionalToolIdentityRef {
+export interface OptionalToolIdentity {
 	readonly toolName: string;
 	readonly sourcePath: string;
 }
-export interface OptionalToolCandidateRef extends OptionalToolIdentityRef {
+
+export interface OptionalToolCandidate extends OptionalToolIdentity {
 	readonly aliases: readonly string[];
 }
-export interface OptionalToolIntentRef {
+
+export interface OptionalToolIntent {
 	readonly version: 1;
+	/**
+	 * `paused`: the owner's latest words are still being classified. `unresolved`: the host asked and got
+	 * no usable answer (outage, no evaluator, uncertain or sub-threshold judgment). `classified`: the
+	 * owner's intent for each optional tool is known.
+	 */
 	readonly status: "paused" | "unresolved" | "classified";
 	readonly taskRequest: string;
-	readonly allowedTools: readonly OptionalToolIdentityRef[];
-	readonly revokedTools?: readonly OptionalToolIdentityRef[];
+	/** The tools the owner asked for by name or by what they provide; a record, not a permission. */
+	readonly allowedTools: readonly OptionalToolIdentity[];
+	/**
+	 * Classified intents only: tools the owner forbade or withdrew. The only tools the gate blocks: the
+	 * owner cannot list the tools a task will need, so a tool they neither asked for nor forbade runs.
+	 */
+	readonly revokedTools?: readonly OptionalToolIdentity[];
 	readonly pendingRequests?: readonly string[];
-	readonly resumeIntent?: OptionalToolIntentRef;
+	readonly resumeIntent?: OptionalToolIntent;
 }
-export interface OptionalToolRequestContextRef {
-	readonly candidates: readonly OptionalToolCandidateRef[];
-	readonly previous: OptionalToolIntentRef | undefined;
+
+export interface OptionalToolRequestContext {
+	readonly candidates: readonly OptionalToolCandidate[];
+	readonly previous: OptionalToolIntent | undefined;
 	readonly pendingRequests?: readonly string[];
 }
+
 export interface EditRef {
 	oldText: string;
 	newText: string;
@@ -270,13 +243,17 @@ export interface OrdinaryWorkStopEvidenceRef {
 		readonly resultEnd: number;
 	}[];
 }
-export type RubricReadingRef = "meets" | "fails" | "open";
-export interface CandidateReadingRef {
+/** One criterion's reading: met (the Score mass at level 2 or above reaches the meet cut), failed, or open. */
+export type RubricReading = "meets" | "fails" | "open";
+
+/** One candidate's readings: its evidence sufficiency, and one reading per criterion in the vote's criterion order. */
+export interface CandidateReading {
 	readonly memberId: string;
 	readonly sufficient: NoulReading;
-	readonly criteria: readonly RubricReadingRef[];
+	readonly criteria: readonly RubricReading[];
 }
-export type VoteExitRef =
+
+export type VoteExit =
 	| { readonly kind: "too_many" }
 	| { readonly kind: "V0_unjudged" }
 	| { readonly kind: "V1_divergent" }
@@ -284,9 +261,12 @@ export type VoteExitRef =
 	| { readonly kind: "V4_winner"; readonly memberId: string }
 	| { readonly kind: "V5_choose"; readonly eligible: readonly string[] }
 	| { readonly kind: "V6_none_eligible"; readonly gaps: readonly string[] };
-export type VoteStepRef =
+
+/** A supported winner or the reasons the root must decide from the candidate reports. */
+export type VoteStep =
 	| { readonly kind: "winner"; readonly memberId: string }
 	| { readonly kind: "read_all"; readonly gaps: readonly string[] };
+
 export interface PlanNodeSpecRef {
 	readonly id: string;
 	readonly intent: string;
@@ -331,10 +311,10 @@ export interface L2bRuntimePort {
 		grantPublish: boolean;
 		grantGithubRelease: boolean;
 		deployTargets: readonly string[];
-		git?: DeliveryInitialGitGrantRef;
-		release?: DeliveryInitialReleaseGrantRef;
-		admission?: DeliveryAdmissionRef;
-	}): DeliveryIntentRef;
+		git?: DeliveryInitialGitGrant;
+		release?: DeliveryInitialReleaseGrant;
+		admission?: DeliveryAdmission;
+	}): DeliveryIntent;
 	isCapabilityGatewayDeniedError(
 		error: unknown,
 	): error is Error & { readonly status: string; readonly reasonCode: string };
@@ -404,15 +384,15 @@ export interface L2bRuntimePort {
 		goalId: string,
 	): boolean;
 	goalObjectiveId(goalId: string): string;
-	optionalToolRelationAsked(context: OptionalToolRequestContextRef): boolean;
+	optionalToolRelationAsked(context: OptionalToolRequestContext): boolean;
 	optionalToolIntentFromAnswers(
 		userRequest: string,
-		context: OptionalToolRequestContextRef,
+		context: OptionalToolRequestContext,
 		answers: Readonly<Record<string, unknown>>,
 		floor?: number,
-	): OptionalToolIntentRef | undefined;
+	): OptionalToolIntent | undefined;
 	traceOptionalToolJudgments(
-		context: OptionalToolRequestContextRef,
+		context: OptionalToolRequestContext,
 		answers: Readonly<Record<string, unknown>>,
 		floor?: number,
 	): { question: string; uncertain: boolean; text: string }[];
@@ -456,8 +436,8 @@ export interface L2bRuntimePort {
 		vote: PlanNodeSpecRef,
 		candidates: readonly { readonly nodeId: string; readonly outcome: Outcome }[],
 	): { readonly criteria: readonly string[]; readonly candidates: readonly unknown[] };
-	decideVote(facts: unknown, readings: readonly CandidateReadingRef[] | undefined): VoteExitRef;
-	voteStep(exit: VoteExitRef, choice?: string): VoteStepRef;
+	decideVote(facts: unknown, readings: readonly CandidateReading[] | undefined): VoteExit;
+	voteStep(exit: VoteExit, choice?: string): VoteStep;
 	toolCallPushesGitAtCwd(toolName: string, args: unknown): boolean;
 }
 let registeredL2bPort: L2bRuntimePort | undefined;

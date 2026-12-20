@@ -1,27 +1,39 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CoworkBridge, coworkSocketPath, sendCoworkVerdict } from "../src/core/cowork/bridge.ts";
 import { ManagedWindowManager } from "../src/core/cowork/managed-window-manager.ts";
 import { CoworkReviewState, normalizeCoworkRelPath } from "../src/core/cowork/review-state.ts";
 import { SessionCoworkBinding } from "../src/core/cowork/session-binding.ts";
+import { coworkReviewFile, ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
+import type { AgentSessionConfig } from "../src/index.ts";
 import type {
 	CoworkSettings,
 	CoworkVerdictEvent,
 	ManagedWindowHandle,
 	ManagedWindowSpec,
+	SessionCoworkFactoryHooks,
 } from "../src/kernel/cowork-contracts.ts";
+import { type CommandExtrasHost, runCoworkSlashCommand } from "../src/modes/interactive/command-extras.ts";
+import { handleCoworkCommand } from "../src/modes/interactive/cowork-commands.ts";
+import type { BoundedCommandRunner } from "../src/utils/child-process.ts";
 
 function makeTempDir(): string {
 	return mkdtempSync(join(tmpdir(), "pi-cw-"));
+}
+
+async function expectBridgeListening(socketPath: string, listening: boolean): Promise<void> {
+	const reply = await sendCoworkVerdict({ socketPath, token: "unknown", verdict: "pause", repoRoot: tmpdir() });
+	expect(reply.ok).toBe(false);
+	expect(reply.error).toMatch(listening ? /Unauthorized cowork token/ : /Cowork bridge error/);
 }
 
 function makeBinding(
 	agentDir: string,
 	cwd: string,
 	settings: CoworkSettings,
-	overrides?: {
+	overrides?: Pick<SessionCoworkFactoryHooks, "getSessionId" | "getReviewHome"> & {
 		sessionId?: string;
 		interactiveTty?: boolean;
 		onOwnerSteer?: (text: string, event: CoworkVerdictEvent) => void;
@@ -31,6 +43,8 @@ function makeBinding(
 ): SessionCoworkBinding {
 	return new SessionCoworkBinding({
 		sessionId: overrides?.sessionId ?? "sess-cowork-1",
+		getSessionId: overrides?.getSessionId,
+		getReviewHome: overrides?.getReviewHome,
 		agentDir,
 		getCwd: () => cwd,
 		getSettings: () => settings,
@@ -72,6 +86,7 @@ describe("CoworkReviewState", () => {
 			at: 1,
 		});
 		expect(blockedA.blockedFile).toBe("src/a.ts");
+		expect(state.isCompletionBlocked(repoA, () => undefined)).toHaveLength(1);
 		expect(state.isCompletionBlocked(repoA, getHash)).toEqual([
 			expect.objectContaining({ repoRoot: repoA, file: "src/a.ts", diffHash: "hash-a1", reason: "Needs guard" }),
 		]);
@@ -165,7 +180,7 @@ describe("SessionCoworkBinding lifecycle and auto-open", () => {
 		}
 	});
 
-	it("starts and disposes the Unix socket bridge cleanly in a temp agentDir", async () => {
+	it("starts and disposes the local bridge cleanly in a temp agentDir", async () => {
 		const agentDir = makeTempDir();
 		tempDirs.push(agentDir);
 		const repoDir = makeTempDir();
@@ -175,16 +190,287 @@ describe("SessionCoworkBinding lifecycle and auto-open", () => {
 		const binding = makeBinding(agentDir, repoDir, { autoMode: "manual", keepOpenOnExit: false }, { sessionId });
 
 		await binding.ensureStarted();
-		expect(existsSync(sockPath)).toBe(true);
+		await expectBridgeListening(sockPath, true);
 		expect(binding.getWindowManager()).toBeDefined();
 
 		// Idempotent start keeps the same socket intact.
 		await binding.ensureStarted();
-		expect(existsSync(sockPath)).toBe(true);
+		await expectBridgeListening(sockPath, true);
 
 		await binding.dispose();
-		expect(existsSync(sockPath)).toBe(false);
+		await expectBridgeListening(sockPath, false);
 		expect(binding.getWindowManager()).toBeUndefined();
+	});
+
+	it("seals a binding even when disposal races bridge startup", async () => {
+		const dir = makeTempDir();
+		tempDirs.push(dir);
+		const binding = makeBinding(dir, dir, { autoMode: "manual" });
+		await Promise.all([binding.ensureStarted(), binding.dispose()]);
+		await binding.ensureStarted();
+		expect(binding.getWindowManager()).toBeUndefined();
+		await expectBridgeListening(coworkSocketPath(dir, "sess-cowork-1"), false);
+	});
+
+	it("lets owners inspect, accept and close without starting a window or bridge", async () => {
+		const dir = makeTempDir();
+		tempDirs.push(dir);
+		const binding = makeBinding(dir, dir, { autoMode: "off" });
+		const host = {
+			session: { cowork: binding },
+			sessionManager: { getCwd: () => dir },
+			settingsManager: {},
+		} as unknown as CommandExtrasHost;
+		const status = vi.fn();
+		const start = vi.spyOn(binding, "ensureStarted");
+		try {
+			binding.handleVerdict({ verdict: "block", repoRoot: dir, file: "a.ts", diffHash: "h1", at: 1 });
+			await runCoworkSlashCommand(host, "status", status);
+			expect(status).toHaveBeenCalledWith(expect.stringContaining("Active blocks: 1"));
+			await runCoworkSlashCommand(host, "accept", status);
+			await runCoworkSlashCommand(host, "close", status);
+			expect(binding.reviewState.snapshot().blockedFiles).toEqual([]);
+			expect(start).not.toHaveBeenCalled();
+		} finally {
+			await binding.dispose();
+		}
+	});
+
+	it("keeps the public SDK factory compatible with an opaque window manager and no verdict callback", async () => {
+		const dir = makeTempDir();
+		tempDirs.push(dir);
+		const reviewState = new CoworkReviewState();
+		const manager = {
+			open: vi.fn(async () => ({ backend: "tmux", tmuxTarget: "%5" })),
+			closeAll: vi.fn(async () => {}),
+			status: () => ({ windows: [], activeCount: 0 }),
+		};
+		const ensureStarted = vi.fn(async () => {});
+		const getWindowManager = vi.fn<() => unknown>(() => manager);
+		const createCowork: NonNullable<AgentSessionConfig["createCowork"]> = () => ({
+			reviewState,
+			ensureStarted,
+			getWindowManager,
+			notifyCodeModified: () => {},
+			activeBlocks: () => reviewState.snapshot().blockedFiles,
+			createToolDefinition: () => undefined,
+			dispose: async () => {},
+		});
+		const binding = createCowork({
+			sessionId: "legacy",
+			agentDir: dir,
+			getCwd: () => dir,
+			getSettings: () => ({ autoMode: "manual" }),
+			onOwnerSteer: () => {},
+			onOwnerFollowUp: () => {},
+		});
+		const host = {
+			session: { cowork: binding },
+			sessionManager: { getCwd: () => dir },
+			settingsManager: { getCoworkSettings: () => ({ autoMode: "manual" }) },
+		} as unknown as CommandExtrasHost;
+		const status = vi.fn();
+		await runCoworkSlashCommand(host, "open", status);
+		expect(binding.ensureStarted).toHaveBeenCalledBefore(getWindowManager);
+		expect(binding.getWindowManager()).toBe(manager);
+		expect(manager.open).toHaveBeenCalledWith(expect.objectContaining({ repoOrWorktreePath: dir }));
+		await runCoworkSlashCommand(host, "close", status);
+		expect(manager.closeAll).toHaveBeenCalledOnce();
+		getWindowManager.mockReturnValue({ open: manager.open });
+		reviewState.applyVerdict({ verdict: "block", repoRoot: dir, file: "a.ts", diffHash: "h1", at: 1 });
+		reviewState.applyVerdict({ verdict: "pause", repoRoot: dir, at: 2 });
+		await runCoworkSlashCommand(host, "status", status);
+		expect(status).toHaveBeenCalledWith(expect.stringContaining("Managed windows: unavailable"));
+		await runCoworkSlashCommand(host, "open", status);
+		expect(manager.open).toHaveBeenCalledOnce();
+		await runCoworkSlashCommand(host, "accept", status);
+		expect(binding.activeBlocks()).toEqual([]);
+		await runCoworkSlashCommand(host, "clear-blocks", status);
+		expect(reviewState.isHeld()).toBe(true);
+	});
+
+	it("does not displace a live bridge during simultaneous starts or unlink a foreign file", async () => {
+		const agentDir = makeTempDir();
+		tempDirs.push(agentDir);
+		const options = { agentDir, sessionId: "competing-bridges", onVerdict: () => {} };
+		const starts = await Promise.allSettled([CoworkBridge.start(options), CoworkBridge.start(options)]);
+		const live = starts.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
+		try {
+			expect(live).toHaveLength(1);
+			const bridge = live[0]!;
+			await expect(CoworkBridge.start(options)).rejects.toThrow(/in use|unavailable/);
+			expect(
+				await sendCoworkVerdict({
+					socketPath: bridge.socketPath,
+					token: bridge.token,
+					repoRoot: agentDir,
+					verdict: "pause",
+				}),
+			).toMatchObject({ ok: true });
+			const socketPath = join(agentDir, "foreign.sock");
+			writeFileSync(socketPath, "unchanged");
+			await expect(CoworkBridge.start({ ...options, socketPath })).rejects.toThrow();
+			expect(readFileSync(socketPath, "utf8")).toBe("unchanged");
+		} finally {
+			await Promise.all(live.map((bridge) => bridge.close()));
+		}
+	});
+
+	it("keeps a prepared overlay out of live windows and preserves unrelated files on cleanup", async () => {
+		const dir = makeTempDir();
+		tempDirs.push(dir);
+		const binding = makeBinding(dir, dir, { autoMode: "manual", preferredBackend: "overlay" });
+		await binding.ensureStarted();
+		const manager = binding.getWindowManager()!;
+		const spec = { kind: "diff", repoOrWorktreePath: dir } as const;
+		let overlayPath: string;
+		try {
+			const handle = await manager.open(spec);
+			overlayPath = handle.overlayPath!;
+			expect(handle).toMatchObject({ owned: false, configurationOnly: true });
+			expect(manager.status().activeCount).toBe(0);
+			expect(await manager.focus("diff", dir)).toBe(false);
+			const showStatus = vi.fn();
+			await handleCoworkCommand(
+				{ cwd: dir, cowork: { windowManager: manager, reviewState: binding.reviewState }, showStatus },
+				"/cowork open",
+			);
+			expect(showStatus).toHaveBeenCalledWith(expect.stringContaining("No pane opened"));
+			const sibling = join(dirname(overlayPath), "unrelated.txt");
+			writeFileSync(sibling, "preserved");
+			await manager.closeAll();
+			expect(existsSync(overlayPath)).toBe(false);
+			expect(existsSync(sibling)).toBe(true);
+		} finally {
+			await binding.dispose();
+		}
+		await expect(manager.open(spec)).rejects.toThrow(/disposed/);
+		writeFileSync(overlayPath, "successor");
+		await manager.closeAll();
+		expect(readFileSync(overlayPath, "utf8")).toBe("successor");
+	});
+
+	it("serializes concurrent opens and closeAll without leaving a preview server behind", async () => {
+		const agentDir = makeTempDir();
+		tempDirs.push(agentDir);
+		const sessionId = "preview";
+		const bridge = await CoworkBridge.start({ agentDir, sessionId, onVerdict: () => {} });
+		const openBrowser = vi.fn(async () => true);
+		const manager = new ManagedWindowManager({ agentDir, sessionId, bridge, openBrowser });
+		const spec = { kind: "preview", repoOrWorktreePath: agentDir } as const;
+		try {
+			const [first, second] = await Promise.all([manager.open(spec), manager.open(spec), manager.closeAll()]);
+			expect(first.id).toBe(second.id);
+			expect(openBrowser).toHaveBeenCalledTimes(1);
+			expect(manager.status().activeCount).toBe(0);
+		} finally {
+			await manager.dispose();
+			await bridge.close();
+		}
+	});
+
+	it("keeps an admitted Herdr subscription live and never replays a timed-out creation", async () => {
+		const agentDir = makeTempDir();
+		tempDirs.push(agentDir);
+		const sessionId = "herdr-review";
+		const bridge = await CoworkBridge.start({ agentDir, sessionId, onVerdict: () => {} });
+		writeFileSync(join(agentDir, "lazygit"), "");
+		const pane = { pane_id: "child", terminal_id: "terminal", tab_id: "tab", workspace_id: "workspace" };
+		const caller = { paneId: "caller", tabId: "tab", workspaceId: "workspace", socketPath: join(agentDir, "herdr") };
+		const run = vi.fn<BoundedCommandRunner>(async () => ({
+			reason: "exited" as const,
+			code: 0,
+			stdout: JSON.stringify({ result: { pane } }),
+			stderr: "",
+		}));
+		let emit: (event: unknown) => void = () => {};
+		const observers: AbortSignal[] = [];
+		const disconnect = vi.fn();
+		const manager = new ManagedWindowManager({
+			agentDir,
+			sessionId,
+			bridge,
+			env: { PATH: agentDir, HERDR_ENV: "1" },
+			detectHerdr: async () => ({ status: "owned", caller }),
+			connectHerdr: async (_path, signal) => {
+				observers.push(signal);
+				return {
+					onEvent: (listener) => {
+						emit = listener;
+						return () => {};
+					},
+					request: async () => ({ pane }),
+					close: disconnect,
+				};
+			},
+			run,
+		});
+		const spec = { kind: "diff", repoOrWorktreePath: agentDir } as const;
+		try {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+				const controller = new AbortController();
+				setTimeout(() => controller.abort(), ms);
+				return controller.signal;
+			});
+			expect(await manager.open(spec)).toMatchObject({ paneId: "child", terminalId: "terminal" });
+			vi.advanceTimersByTime(6000);
+			expect(observers[0]?.aborted).toBe(false);
+			emit({ event: "pane_closed", data: { pane_id: "child" } });
+			expect(manager.status().activeCount).toBe(0);
+			expect(disconnect).toHaveBeenCalledOnce();
+			vi.useRealTimers();
+			run.mockClear();
+			run.mockResolvedValueOnce({ reason: "timeout", code: null, stdout: "", stderr: "" });
+			await expect(manager.open(spec)).rejects.toThrow(/not confirmed/);
+			expect(run).toHaveBeenCalledOnce();
+		} finally {
+			vi.useRealTimers();
+			await manager.dispose();
+			await bridge.close();
+		}
+	});
+
+	it("recovers holds and blocks only for the active durable session and rejects stale automatic clearance", () => {
+		const dir = makeTempDir();
+		tempDirs.push(dir);
+		const home = ownerOrchestrationHome(dir);
+		let sessionId = "session-a";
+		const resume = () =>
+			makeBinding(
+				dir,
+				dir,
+				{ autoMode: "off" },
+				{
+					getSessionId: () => sessionId,
+					getReviewHome: () => home,
+				},
+			);
+		const first = resume();
+		const block = { verdict: "block", repoRoot: dir, file: "a.ts", diffHash: "h1", at: 1 } as const;
+		first.handleVerdict(block);
+		first.handleVerdict({ verdict: "pause", repoRoot: dir, reason: "Inspecting", at: 2 });
+		sessionId = "session-b";
+		expect(first.reviewState.snapshot()).toMatchObject({ blockedFiles: [], coworkHold: false });
+		sessionId = "session-a";
+		const reopened = resume();
+		expect(reopened.reviewState.getHoldReason()).toBe("Inspecting");
+		expect(reopened.reviewState.isCompletionBlocked(dir, () => undefined)).toHaveLength(1);
+		expect(() =>
+			reopened.reviewState.isCompletionBlocked(dir, () => {
+				first.handleVerdict({ ...block, diffHash: "h2", at: 3 });
+				return "h2";
+			}),
+		).toThrow(/changed/);
+		expect(reopened.reviewState.isCompletionBlocked(dir, () => "h2")).toHaveLength(1);
+		expect(reopened.reviewState.isCompletionBlocked(dir, () => "h3")).toEqual([]);
+		reopened.handleVerdict({ verdict: "resume", repoRoot: dir, at: 4 });
+		expect(resume().reviewState.snapshot()).toMatchObject({ blockedFiles: [], coworkHold: false });
+		writeFileSync(
+			coworkReviewFile(home, sessionId),
+			JSON.stringify({ version: 1, sessionId: "session-b", blockedFiles: [] }),
+		);
+		expect(() => first.reviewState.isHeld()).toThrow(/Invalid cowork review state/);
 	});
 
 	it("routes authenticated verdicts over CoworkBridge and cleans up socket on close", async () => {
@@ -200,7 +486,7 @@ describe("SessionCoworkBinding lifecycle and auto-open", () => {
 			onVerdict: (event) => state.applyVerdict(event),
 		});
 		try {
-			expect(existsSync(bridge.socketPath)).toBe(true);
+			await expectBridgeListening(bridge.socketPath, true);
 			const badReply = await sendCoworkVerdict({
 				socketPath: bridge.socketPath,
 				token: "wrong-token",
@@ -232,7 +518,7 @@ describe("SessionCoworkBinding lifecycle and auto-open", () => {
 		} finally {
 			await bridge.close();
 		}
-		expect(existsSync(bridge.socketPath)).toBe(false);
+		await expectBridgeListening(bridge.socketPath, false);
 	});
 
 	it("routes handleVerdict events to owner steer and follow-up callbacks", () => {
@@ -286,7 +572,8 @@ describe("SessionCoworkBinding lifecycle and auto-open", () => {
 	});
 
 	it("keeps block verdicts without explicit diffHash active until accepted or diff changes", () => {
-		const state = new CoworkReviewState();
+		const readDiff = vi.fn(() => undefined);
+		const state = new CoworkReviewState(undefined, readDiff);
 		const repo = makeTempDir();
 		tempDirs.push(repo);
 		state.applyVerdict({
@@ -296,7 +583,10 @@ describe("SessionCoworkBinding lifecycle and auto-open", () => {
 			reason: "Needs review",
 			at: 20,
 		});
-		// Non-git temp dir yields undefined hash; block must remain active instead of silently clearing.
+		expect(readDiff).toHaveBeenCalledWith(repo, "src/unhashed.ts");
+		// An unavailable baseline must remain blocked until a change is observable or explicitly accepted.
+		expect(state.isCompletionBlocked(repo, () => undefined)).toHaveLength(1);
+		expect(state.isCompletionBlocked(repo, () => "first-readable")).toMatchObject([{ diffHash: "first-readable" }]);
 		expect(state.isCompletionBlocked(repo, () => undefined)).toHaveLength(1);
 		// Accepting clears the block.
 		state.applyVerdict({ verdict: "accept", repoRoot: repo, file: "src/unhashed.ts", at: 21 });
@@ -327,7 +617,7 @@ describe("SessionCoworkBinding lifecycle and auto-open", () => {
 		await new Promise<void>((r) => setImmediate(r));
 		expect(openSpy).not.toHaveBeenCalled();
 		expect(nonTty.getWindowManager()).toBeUndefined();
-		expect(existsSync(coworkSocketPath(agentDir, "sess-nontty"))).toBe(false);
+		await expectBridgeListening(coworkSocketPath(agentDir, "sess-nontty"), false);
 		await nonTty.dispose();
 	});
 
@@ -366,7 +656,7 @@ describe("SessionCoworkBinding lifecycle and auto-open", () => {
 		await new Promise<void>((r) => setImmediate(r));
 		expect(openSpy).not.toHaveBeenCalled();
 		expect(offBinding.getWindowManager()).toBeUndefined();
-		expect(existsSync(coworkSocketPath(agentDir, "sess-off"))).toBe(false);
+		await expectBridgeListening(coworkSocketPath(agentDir, "sess-off"), false);
 		await offBinding.dispose();
 
 		const autoBinding = makeBinding(
@@ -396,6 +686,6 @@ describe("SessionCoworkBinding lifecycle and auto-open", () => {
 		} finally {
 			await autoBinding.dispose();
 		}
-		expect(existsSync(coworkSocketPath(agentDir, "sess-auto"))).toBe(false);
+		await expectBridgeListening(coworkSocketPath(agentDir, "sess-auto"), false);
 	});
 });

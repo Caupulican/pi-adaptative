@@ -8,11 +8,11 @@ import type {
 	OpenAICodexRateLimitResetCredits,
 } from "@caupulican/pi-ai";
 import { consumeOpenAICodexRateLimitResetCredit, listOpenAICodexRateLimitResetCredits } from "@caupulican/pi-ai";
-import type { Component, TUI } from "@caupulican/pi-tui";
+import type { TUI } from "@caupulican/pi-tui";
 import type { AgentSessionEvent } from "../../core/agent-session-contracts.ts";
 import type { SessionCostSummary, SessionTaskAndModelSummary } from "../../core/cost/cost-summary.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
-import { effectiveAccountKey } from "../../core/provider-admission/account-key.ts";
+import { effectiveAccountKey, fenceRecoveredProviderApiKey } from "../../core/provider-admission/account-key.ts";
 import type { AccountUsageMonitor } from "../../core/provider-admission/account-usage-monitor.ts";
 import type { ProviderLoadView } from "../../core/provider-admission/load-view.ts";
 import {
@@ -24,12 +24,12 @@ import {
 	type UsageOverview,
 	type UsageOverviewRegistry,
 } from "../../core/provider-admission/usage-overview.ts";
-import { isForegroundTurnLive } from "../../kernel/slash-commands.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import { stripAnsi } from "../../utils/ansi.ts";
 import { BorderedLoader } from "./components/bordered-loader.ts";
 import { UsageActionSelectorComponent } from "./components/usage-action-selector.ts";
 import { UsageDashboardComponent } from "./components/usage-dashboard.ts";
+import type { SelectorFactory } from "./editor-overlay-host.ts";
 
 const ACCOUNT_REQUEST_TIMEOUT_MS = 15_000;
 
@@ -46,14 +46,10 @@ export interface UsageCommandHost {
 	readonly modelRegistry: UsageSessionModelRegistry;
 	readonly session: {
 		readonly sessionId?: string;
-		readonly isStreaming?: boolean;
-		readonly isCompacting?: boolean;
-		readonly isRetrying?: boolean;
-		getForegroundActivity?(): { epoch?: number };
 		subscribe?(listener: (event: AgentSessionEvent) => void): () => void;
 		readonly model: Model<Api> | undefined;
-		/** A redeemed reset: the provider's recorded limits no longer hold, so it is routed to again. */
-		noteSubscriptionUsageReset(provider: string): void;
+		/** Only the account that redeemed a reset can resume after its limits clear. */
+		noteSubscriptionUsageReset(provider: string, accountKey: string): void;
 		getCostSummary(): Pick<
 			SessionCostSummary,
 			| "currentCost"
@@ -74,9 +70,9 @@ export interface UsageCommandHost {
 	};
 	readonly usageMonitor: AccountUsageMonitor;
 	readonly ui?: TUI;
-	showSelector(
-		create: (done: () => void) => { component: Component; focus: Component; onSuperseded?: () => void },
-	): void;
+	/** Confirm this command still belongs to the visible session and its model registry. */
+	isCurrent(): boolean;
+	showSelector(create: SelectorFactory): void;
 	showStatus(message: string): void;
 	showError(message: string): void;
 	requestRender(): void;
@@ -95,6 +91,8 @@ export interface OpenAICodexUsageResetClient {
 }
 
 type UsageResetAuth = {
+	accountKey: string;
+	isCurrent(): boolean;
 	accessToken: string;
 	baseUrl?: string;
 	credentialHeaders: Record<string, string> | undefined;
@@ -140,147 +138,48 @@ function isAbortError(error: unknown): boolean {
 	return error instanceof Error && error.name === "AbortError";
 }
 
-type ResetLoaderResult<T> =
-	| { cancelled: true; dismissed: boolean; superseded: boolean }
-	| { cancelled: false; dismissed: boolean; superseded: boolean; value: T };
+type ResetLoaderResult<T> = { cancelled: true } | { cancelled: false; value: T };
 
-const pendingResetRedemptions = new WeakMap<object, Map<string, string>>();
-
-function redemptionKey(option: ResetCreditOption): string {
-	return option.creditId ?? option.value;
-}
-
-function getPendingRedemptionId(host: UsageCommandHost, option: ResetCreditOption): string | undefined {
-	const key = redemptionKey(option);
-	return pendingResetRedemptions.get(host.session)?.get(key) ?? pendingResetRedemptions.get(host)?.get(key);
-}
-
-function setPendingRedemptionId(host: UsageCommandHost, option: ResetCreditOption, id: string): void {
-	const key = redemptionKey(option);
-	for (const owner of [host.session, host] as const) {
-		let store = pendingResetRedemptions.get(owner);
-		if (!store) {
-			store = new Map();
-			pendingResetRedemptions.set(owner, store);
-		}
-		store.set(key, id);
-	}
-}
-
-function clearPendingRedemptionId(host: UsageCommandHost, option: ResetCreditOption): void {
-	const key = redemptionKey(option);
-	pendingResetRedemptions.get(host.session)?.delete(key);
-	pendingResetRedemptions.get(host)?.delete(key);
-}
-
-function isUsageForegroundLive(host: UsageCommandHost): boolean {
-	return isForegroundTurnLive({
-		isStreaming: host.session.isStreaming === true,
-		isCompacting: host.session.isCompacting === true,
-		isRetrying: host.session.isRetrying === true,
-		getForegroundActivity: host.session.getForegroundActivity
-			? () => host.session.getForegroundActivity!()
-			: undefined,
-	});
-}
-
-function mountUsageOverlay(
-	host: UsageCommandHost,
-	create: (done: () => void) => { component: Component; focus: Component; onSuperseded?: () => void },
-): void {
-	if (!host.ui || !isUsageForegroundLive(host)) {
-		host.showSelector(create);
-		return;
-	}
-	const ui = host.ui;
-	let handle: ReturnType<TUI["showOverlay"]> | undefined;
-	let settled = false;
-	let onSuperseded: (() => void) | undefined;
-	const done = () => {
-		if (settled) return;
-		settled = true;
-		handle?.hide();
-	};
-	const mounted = create(done);
-	onSuperseded = mounted.onSuperseded;
-	handle = ui.showOverlay(mounted.component, {
-		anchor: "center",
-		width: Math.min(96, Math.max(40, ui.terminal.columns - 8)),
-		minWidth: 40,
-		maxHeight: "85%",
-		onRemove: () => {
-			const superseded = !settled;
-			settled = true;
-			try {
-				(mounted.component as Component & { dispose?: () => void }).dispose?.();
-			} catch {
-				// A cleanup failure cannot prevent settlement.
-			}
-			if (superseded) onSuperseded?.();
-		},
-	});
-}
+/** An uncertain redemption is retried only for the same account and credit, even for backend-selected credits. */
+const pendingResetRedemptions = new WeakMap<UsageCommandHost["session"], Map<string, string>>();
 
 async function runWithResetLoader<T>(
 	host: UsageCommandHost,
 	message: string,
 	work: (signal?: AbortSignal) => Promise<T>,
-	options?: { abortOnDismiss?: boolean },
+	onConfirmedDismiss?: () => void,
 ): Promise<ResetLoaderResult<T>> {
-	const abortOnDismiss = options?.abortOnDismiss !== false;
-	if (!host.ui) {
-		host.showStatus(message);
-		return { cancelled: false, dismissed: false, superseded: false, value: await work() };
-	}
 	const ui = host.ui;
+	if (!ui) {
+		host.showStatus(message);
+		return { cancelled: false, value: await work() };
+	}
+	// Only the lookup can be cancelled. Once confirmed, dismissal must leave the redemption running.
+	const lookup = onConfirmedDismiss ? undefined : new AbortController();
 	let closeLoader = () => {};
-	let signal: AbortSignal | undefined;
-	let cancelled = false;
-	let dismissed = false;
-	let superseded = false;
-	const lookupAbort = abortOnDismiss ? new AbortController() : undefined;
-	mountUsageOverlay(host, (done) => {
-		const loader = new BorderedLoader(ui, theme, message, { cancellable: true });
-		signal = lookupAbort ? AbortSignal.any([loader.signal, lookupAbort.signal]) : undefined;
-		closeLoader = () => {
-			loader.dispose();
-			done();
-		};
+	const dismiss = () => {
+		lookup?.abort();
+		onConfirmedDismiss?.();
+	};
+	host.showSelector((done) => {
+		const loader = new BorderedLoader(ui, theme, message, {
+			cancelLabel: onConfirmedDismiss ? interfaceText().reports.usageMenu.dismissReset : undefined,
+		});
+		closeLoader = done;
 		loader.onAbort = () => {
-			dismissed = true;
-			if (abortOnDismiss) {
-				cancelled = true;
-				lookupAbort?.abort();
-			}
-			loader.dispose();
+			dismiss();
 			done();
 		};
-		return {
-			component: loader,
-			focus: loader,
-			onSuperseded: () => {
-				superseded = true;
-				if (abortOnDismiss) {
-					cancelled = true;
-					lookupAbort?.abort();
-				}
-				loader.dispose();
-			},
-		};
+		return { component: loader, focus: loader, onSuperseded: dismiss };
 	});
 	try {
-		const value = await work(signal);
-		if (abortOnDismiss && (cancelled || superseded || signal?.aborted)) {
-			return { cancelled: true, dismissed, superseded };
-		}
-		return { cancelled: false, dismissed, superseded, value };
+		const value = await work(lookup?.signal);
+		return lookup?.signal.aborted ? { cancelled: true } : { cancelled: false, value };
 	} catch (error) {
-		if (abortOnDismiss && (cancelled || superseded || signal?.aborted || isAbortError(error))) {
-			return { cancelled: true, dismissed, superseded };
-		}
+		if (lookup && (lookup.signal.aborted || isAbortError(error))) return { cancelled: true };
 		throw error;
 	} finally {
-		if (!dismissed && !superseded) closeLoader();
+		closeLoader();
 	}
 }
 
@@ -343,7 +242,7 @@ export function resetCreditOptions(summary: OpenAICodexRateLimitResetCredits): R
  */
 function codexSubscriptionModel(host: UsageCommandHost): Model<Api> | undefined {
 	const registry = host.modelRegistry;
-	return registry.getAll().find((model) => model.provider === "openai-codex" && registry.isUsingOAuth(model));
+	return registry.getAll().find((model) => model.provider === OPENAI_CODEX_PROVIDER && registry.isUsingOAuth(model));
 }
 
 function canRedeemReset(account: AuthenticatedAccount): boolean {
@@ -374,28 +273,26 @@ function buildOverview(host: UsageCommandHost, accounts: readonly AuthenticatedA
 function openUsageDashboard(host: UsageCommandHost, client: OpenAICodexUsageResetClient): void {
 	const registry = host.modelRegistry;
 	const currentAccountKey = (provider: string) => effectiveAccountKey(registry.authStorage, provider, registry);
-	mountUsageOverlay(host, (done) => {
+	host.showSelector((done) => {
 		let open = true;
 		const session = host.session;
-		const sessionId = session.sessionId;
 		let refreshGeneration = 0;
 		const subscriptions: Array<(() => void) | undefined> = [];
 		const dispose = () => {
 			open = false;
 			for (const unsubscribe of subscriptions.splice(0)) unsubscribe?.();
 		};
-		const isCurrent = () => {
-			if (!open) return false;
-			if (host.modelRegistry === registry && host.session === session && session.sessionId === sessionId)
-				return true;
-			dispose();
-			return false;
-		};
-		const initialAccounts = listAuthenticatedAccounts(registry);
 		const close = () => {
 			dispose();
 			done();
 		};
+		const isCurrent = () => {
+			if (!open) return false;
+			if (host.isCurrent()) return true;
+			close();
+			return false;
+		};
+		const initialAccounts = listAuthenticatedAccounts(registry);
 		const update = (accounts = listAuthenticatedAccounts(registry)) => {
 			dashboard.update(buildOverview(host, accounts), accounts.some(canRedeemReset));
 			host.requestRender();
@@ -449,19 +346,27 @@ async function loadResetCredits(host: UsageCommandHost, client: OpenAICodexUsage
 		return;
 	}
 
+	const registry = host.modelRegistry;
+	const currentAccount = () => effectiveAccountKey(registry.authStorage, model.provider, registry);
+	const accountKey = currentAccount();
+	const isCurrent = () => host.isCurrent() && registry.isUsingOAuth(model) && currentAccount() === accountKey;
 	try {
 		const loaded = await runWithResetLoader(host, text.checking, async (signal) => {
-			const accessToken = await host.modelRegistry.getApiKeyForProvider(model.provider);
+			const key = await registry.getApiKeyForProvider(model.provider);
+			if (signal?.aborted || !isCurrent()) return undefined;
+			const accessToken = fenceRecoveredProviderApiKey(registry.authStorage, model.provider, key, accountKey);
 			if (!accessToken) throw new Error(text.credentialsUnavailable);
 			const auth = {
+				accountKey,
+				isCurrent,
 				accessToken,
 				baseUrl: model.baseUrl,
-				credentialHeaders: openAICodexCredentialHeaders(host.modelRegistry, accessToken),
+				credentialHeaders: openAICodexCredentialHeaders(registry, accessToken),
 			};
 			const summary = await client.list(accountRequestOptions(auth, signal));
 			return { auth, summary };
 		});
-		if (loaded.cancelled || loaded.dismissed || loaded.superseded) return;
+		if (loaded.cancelled || !loaded.value || !isCurrent()) return;
 		const { auth, summary } = loaded.value;
 		const options = resetCreditOptions(summary);
 		if (summary.availableCount === 0 || options.length === 0) {
@@ -470,16 +375,14 @@ async function loadResetCredits(host: UsageCommandHost, client: OpenAICodexUsage
 		}
 		showResetCreditPicker(host, client, auth, summary.availableCount, options);
 	} catch (error) {
-		host.showError(text.loadFailed(formatError(error)));
+		if (isCurrent()) host.showError(text.loadFailed(formatError(error)));
 	}
 }
 
 function mountResetActionSelector(
 	host: UsageCommandHost,
-	build: (
-		isCurrent: () => boolean,
-		close: () => void,
-	) => {
+	auth: UsageResetAuth,
+	build: (close: () => void) => {
 		title: string;
 		subtitle?: string;
 		items: Array<{ value: string; label: string; description?: string }>;
@@ -487,15 +390,20 @@ function mountResetActionSelector(
 		onSelect: (value: string) => void;
 	},
 ): void {
-	mountUsageOverlay(host, (done) => {
+	if (!auth.isCurrent()) return;
+	host.showSelector((done) => {
 		let current = true;
-		const close = () => {
-			if (!current) return false;
+		let unsubscribe: (() => void) | undefined;
+		const dispose = () => {
 			current = false;
-			done();
-			return true;
+			unsubscribe?.();
 		};
-		const spec = build(() => current, close);
+		const close = () => {
+			if (!current) return;
+			dispose();
+			done();
+		};
+		const spec = build(close);
 		const selector = new UsageActionSelectorComponent({
 			title: spec.title,
 			subtitle: spec.subtitle,
@@ -503,19 +411,19 @@ function mountResetActionSelector(
 			initialSelectedIndex: spec.initialSelectedIndex,
 			onSelect: (value) => {
 				if (!current) return;
+				if (!auth.isCurrent()) {
+					close();
+					return;
+				}
 				spec.onSelect(value);
 			},
-			onCancel: () => {
-				close();
-			},
+			onCancel: close,
 		});
-		return {
-			component: selector,
-			focus: selector,
-			onSuperseded: () => {
-				current = false;
-			},
-		};
+		unsubscribe = host.modelRegistry.authStorage.onDidChange?.(() => {
+			if (!auth.isCurrent()) close();
+		});
+		if (!current) unsubscribe?.();
+		return { component: selector, focus: selector, onSuperseded: dispose };
 	});
 }
 
@@ -527,7 +435,7 @@ function showResetCreditPicker(
 	options: ResetCreditOption[],
 ): void {
 	const text = interfaceText().reports.usageMenu;
-	mountResetActionSelector(host, (_isCurrent, close) => ({
+	mountResetActionSelector(host, auth, (close) => ({
 		title: text.pickerTitle,
 		subtitle: text.pickerSubtitle(availableCount),
 		items: [
@@ -556,8 +464,7 @@ function showResetConfirmation(
 	option: ResetCreditOption,
 ): void {
 	const text = interfaceText().reports.usageMenu;
-	const redeemRequestId = getPendingRedemptionId(host, option) ?? randomUUID();
-	mountResetActionSelector(host, (_isCurrent, close) => ({
+	mountResetActionSelector(host, auth, (close) => ({
 		title: text.confirmTitle,
 		subtitle: text.confirmSubtitle(option.title, option.detail),
 		items: [
@@ -568,8 +475,7 @@ function showResetConfirmation(
 		onSelect: (value) => {
 			close();
 			if (value === "confirm") {
-				setPendingRedemptionId(host, option, redeemRequestId);
-				void consumeResetCredit(host, client, auth, option, redeemRequestId);
+				void consumeResetCredit(host, client, auth, option);
 			} else {
 				showResetCreditPicker(host, client, auth, availableCount, options);
 			}
@@ -582,30 +488,34 @@ async function consumeResetCredit(
 	client: OpenAICodexUsageResetClient,
 	auth: UsageResetAuth,
 	option: ResetCreditOption,
-	redeemRequestId: string,
 ): Promise<void> {
+	if (!auth.isCurrent()) return;
 	const text = interfaceText().reports.usageMenu;
-	setPendingRedemptionId(host, option, redeemRequestId);
+	const pending = pendingResetRedemptions.get(host.session) ?? new Map<string, string>();
+	pendingResetRedemptions.set(host.session, pending);
+	const key = JSON.stringify([auth.accountKey, option.creditId]);
+	const redeemRequestId = pending.get(key) ?? randomUUID();
+	pending.set(key, redeemRequestId);
 	let dismissed = false;
-	let superseded = false;
 	try {
 		// Confirmation commits custody: Escape or supersession dismisses only the loader, never cancelling settlement.
 		const run = await runWithResetLoader(
 			host,
 			text.resetting,
 			() => client.consume(accountRequestOptions(auth), redeemRequestId, option.creditId),
-			{ abortOnDismiss: false },
+			() => {
+				dismissed = true;
+			},
 		);
-		dismissed = run.dismissed;
-		superseded = run.superseded;
-		if (run.cancelled) return;
+		if (run.cancelled || pending.get(key) !== redeemRequestId) return;
 		const result = run.value;
-		clearPendingRedemptionId(host, option);
+		pending.delete(key);
+		if (!auth.isCurrent()) return;
 		switch (result.outcome) {
 			case "reset":
 			case "already_redeemed":
-				host.session.noteSubscriptionUsageReset("openai-codex");
-				await refreshAfterReset(host, client, auth);
+				host.session.noteSubscriptionUsageReset(OPENAI_CODEX_PROVIDER, auth.accountKey);
+				if (auth.isCurrent()) await refreshAfterReset(host, client, auth);
 				return;
 			case "nothing_to_reset":
 				host.showStatus(text.nothingToReset);
@@ -615,10 +525,9 @@ async function consumeResetCredit(
 				return;
 		}
 	} catch (error) {
+		if (pending.get(key) !== redeemRequestId || !auth.isCurrent()) return;
 		host.showError(text.resetFailed(formatError(error)));
-		if (!dismissed && !superseded) {
-			showResetRetry(host, client, auth, option, redeemRequestId);
-		}
+		if (!dismissed) showResetRetry(host, client, auth, option);
 	}
 }
 
@@ -630,9 +539,9 @@ async function refreshAfterReset(
 	const text = interfaceText().reports.usageMenu;
 	try {
 		const summary = await client.list(accountRequestOptions(auth));
-		host.showStatus(text.afterReset(summary.availableCount));
+		if (auth.isCurrent()) host.showStatus(text.afterReset(summary.availableCount));
 	} catch {
-		host.showStatus(text.afterResetStale);
+		if (auth.isCurrent()) host.showStatus(text.afterResetStale);
 	}
 }
 
@@ -641,10 +550,9 @@ function showResetRetry(
 	client: OpenAICodexUsageResetClient,
 	auth: UsageResetAuth,
 	option: ResetCreditOption,
-	redeemRequestId: string,
 ): void {
 	const text = interfaceText().reports.usageMenu;
-	mountResetActionSelector(host, (_isCurrent, close) => ({
+	mountResetActionSelector(host, auth, (close) => ({
 		title: text.retryTitle,
 		subtitle: text.retrySubtitle,
 		items: [
@@ -654,7 +562,7 @@ function showResetRetry(
 		initialSelectedIndex: 1,
 		onSelect: (value) => {
 			close();
-			if (value === "retry") void consumeResetCredit(host, client, auth, option, redeemRequestId);
+			if (value === "retry") void consumeResetCredit(host, client, auth, option);
 		},
 	}));
 }

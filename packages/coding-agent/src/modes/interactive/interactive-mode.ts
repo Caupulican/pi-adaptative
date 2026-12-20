@@ -91,7 +91,7 @@ import { CustomEditor, editorWords, recalledMessage } from "./components/custom-
 import { CustomMessageComponent } from "./components/custom-message.ts";
 import { ExpandableText } from "./components/expandable-text.ts";
 import { FooterComponent, type FooterServices } from "./components/footer.ts";
-import { showFloatingSelector } from "./components/inspection-overlay.ts";
+import { closeInspectionOverlays, showFloatingSelector } from "./components/inspection-overlay.ts";
 import type { MarkdownTransformFn } from "./components/markdown-transform.ts";
 import { ReplyBylineTracker, replyByline, replyModelRef } from "./components/reply-byline.ts";
 import { SkillInvocationMessageComponent } from "./components/skill-invocation-message.ts";
@@ -104,7 +104,7 @@ import {
 import { ToolExecutionComponent, type ToolExecutionResult } from "./components/tool-execution.ts";
 import { openTranscriptOverlay } from "./components/transcript-overlay.ts";
 import { UserMessageComponent } from "./components/user-message.ts";
-import { EditorOverlayHost } from "./editor-overlay-host.ts";
+import { EditorOverlayHost, type SelectorFactory } from "./editor-overlay-host.ts";
 import { composeEditorPlaceholder } from "./editor-placeholder.ts";
 import { type EditorSubmitHost, EditorSubmitRouter } from "./editor-submit-router.ts";
 import { ExtensionUiHost } from "./extension-ui-host.ts";
@@ -1165,6 +1165,7 @@ export class InteractiveMode {
 
 	private async rebindCurrentSession(): Promise<void> {
 		this.subscriptionGeneration++;
+		closeInspectionOverlays(this.ui);
 		this.unsubscribeHumanInputActivity?.();
 		this.unsubscribeHumanInputActivity = undefined;
 		this.unsubscribePersistenceFence?.();
@@ -2312,9 +2313,7 @@ export class InteractiveMode {
 	}
 
 	/** Shows a selector over a live turn (preserving dialogs) or in place of the editor. */
-	private showSelector(
-		create: (done: () => void) => { component: Component; focus: Component; onSuperseded?: () => void },
-	): void {
+	private showSelector(create: SelectorFactory): void {
 		if (!showFloatingSelector(this.session, this.ui, create))
 			this.overlayHost.showSelector(() => this.editor, create);
 	}
@@ -2628,6 +2627,7 @@ export class InteractiveMode {
 		attempt(() => loadingAnimation?.stop());
 		attempt(() => this.authDialogs.cancelActiveDialog());
 		attempt(() => this.extensionUiHost.resetExtensionUI());
+		attempt(() => closeInspectionOverlays(this.ui));
 		attempt(() => this.overlayHost.unmount());
 		attempt(() => this.activityLane?.dispose());
 		attempt(() => this.footer.dispose());

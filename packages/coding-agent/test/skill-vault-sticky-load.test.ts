@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { loadSkillsFromDir } from "../src/core/context/skills.ts";
 import { SkillVaultController } from "../src/core/skill-vault.ts";
+import { createSkillVaultToolDefinition } from "../src/core/tools/skill.ts";
 
 function writeSkill(root: string, name: string, body: string): string {
 	const directory = join(root, name);
@@ -38,6 +39,88 @@ it("keeps the accepted skill body, pin and usage across repeated loads", () => {
 		expect(vault.status().slots[0]).toMatchObject({ loadedAtMs: 0, useCount: 2 });
 		expect(onSkillUsed).toHaveBeenCalledTimes(1);
 		expect(vault.getContextRevision()).toBeGreaterThan(revision);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it("coalesces warm skill commands once without publishing pending pins or losing live usage", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-warm-skills-"));
+	try {
+		for (const name of ["owner", "first", "second", "third", "fourth"]) writeSkill(root, name, name);
+		const { skills } = loadSkillsFromDir({ dir: root, source: "user" });
+		const vault = new SkillVaultController({ getSkills: () => skills, isWarmTurn: () => true });
+		const tool = createSkillVaultToolDefinition(vault);
+		expect(vault.load("owner", "user", true).ok).toBe(true);
+		expect(vault.loadMany(["first", "second"], "model").ok).toBe(true);
+		vault.commitSkillSections();
+		const before = vault.captureRequestContext();
+		const queued = await tool.execute(
+			"replace",
+			{ action: "load", name: "third", pin: true },
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		expect(queued.content).toMatchObject([{ text: expect.stringContaining("queued") }]);
+		expect(queued.details).toMatchObject({ result: { deferred: true, pinned: false } });
+		expect(queued.details).not.toHaveProperty("result.evicted");
+		const unload = await tool.execute(
+			"unload",
+			{ action: "unload", name: "second" },
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		expect(unload.content).toMatchObject([{ text: expect.stringContaining("queued") }]);
+		expect(vault.load("fourth", "model")).toMatchObject({ deferred: true });
+		expect(vault.captureRequestContext()).toBe(before);
+		expect(vault.getLoadedSkillNames()).toEqual(["owner", "first", "second"]);
+		vault.acceptRequestContext(before);
+		expect(vault.pendingDeferredCount()).toBe(1);
+		expect(vault.drainDeferredAtColdMoment()).toEqual(["cold_skill_swap"]);
+		expect(vault.drainDeferredAtColdMoment()).toEqual([]);
+		expect(vault.getContextRevision()).toBe(before.revision + 1);
+		expect(vault.status().slots).toMatchObject([
+			{ name: "owner", useCount: 2, pinned: true },
+			{ name: "third", state: "loaded_pending", pinned: true },
+			{ name: "fourth", state: "loaded_pending" },
+		]);
+		expect(vault.unload("owner")).toMatchObject({ deferred: true });
+		expect(vault.load("first", "user")).toMatchObject({ ok: true, evicted: ["fourth"] });
+		expect(vault.pendingDeferredCount()).toBe(0);
+		expect(vault.previewSkillSections().map((slot) => slot.name)).toEqual(["owner", "third", "first"]);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it("drops deferred skill changes when the target is revoked or the session changes", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-warm-skill-policy-"));
+	try {
+		for (const name of ["first", "second", "third", "replacement"]) writeSkill(root, name, name);
+		const { skills } = loadSkillsFromDir({ dir: root, source: "user" });
+		let sessionId = "original";
+		const vault = new SkillVaultController({
+			getSkills: () => skills,
+			isWarmTurn: () => true,
+			getSessionManager: () => ({
+				getSessionId: () => sessionId,
+				getEntryCount: () => 0,
+				getEntriesSince: () => [],
+			}),
+		});
+		expect(vault.loadMany(["first", "second", "third"], "model").ok).toBe(true);
+		const initial = vault.commitSkillSections();
+		expect(vault.load("replacement", "model")).toMatchObject({ deferred: true });
+		writeSkill(root, "replacement", "Changed while this selection was queued.");
+		expect(vault.drainDeferredAtColdMoment()).toEqual([]);
+		expect(vault.previewSkillSections()).toBe(initial);
+		expect(vault.load("replacement", "model")).toMatchObject({ deferred: true });
+		sessionId = "next";
+		expect(vault.drainDeferredAtColdMoment()).toEqual([]);
+		expect(vault.previewSkillSections()).toEqual([]);
+		expect(vault.getLoadedSkillNames()).toEqual([]);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

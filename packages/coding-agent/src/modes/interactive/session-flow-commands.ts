@@ -82,12 +82,13 @@ import { TreeSelectorComponent } from "./components/tree-selector.ts";
 import { TrustSelectorComponent } from "./components/trust-selector.ts";
 import { UserMessageSelectorComponent } from "./components/user-message-selector.ts";
 import type { ExtensionUiHost } from "./extension-ui-host.ts";
+import type { OrchestratorCommandSettings } from "./orchestrator-commands.ts";
 import { replaceSession, type SessionReplacementHost } from "./session-replacement-errors.ts";
 
 export { formatSessionInfo, handleSessionCommand, type SessionInfoCommandHost } from "./session-info-view.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
-export interface SessionFlowCommandsSettingsSource {
+export interface SessionFlowCommandsSettingsSource extends OrchestratorCommandSettings {
 	getBranchSummarySkipPrompt(): boolean;
 	getEnabledModels(): string[] | undefined;
 	getModelFavorites(): ModelFavorite[];

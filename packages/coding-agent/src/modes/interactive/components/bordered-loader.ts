@@ -1,4 +1,5 @@
 import { CancellableLoader, Container, Loader, Spacer, Text, type TUI } from "@caupulican/pi-tui";
+import { interfaceText } from "../../../core/language/interface-text.ts";
 import { keyHint } from "../../../presentation/keybinding-hints.ts";
 import type { Theme } from "../../../presentation/theme-model.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
@@ -8,7 +9,7 @@ export class BorderedLoader extends Container {
 	private readonly loader: Loader;
 	private readonly cancellation: CancellableLoader | AbortController;
 
-	constructor(tui: TUI, theme: Theme, message: string, options?: { cancellable?: boolean }) {
+	constructor(tui: TUI, theme: Theme, message: string, options?: { cancellable?: boolean; cancelLabel?: string }) {
 		super();
 		const cancellable = options?.cancellable ?? true;
 		const borderColor = (s: string) => theme.fg("border", s);
@@ -26,7 +27,13 @@ export class BorderedLoader extends Container {
 		this.addChild(this.loader);
 		if (this.cancellation instanceof CancellableLoader) {
 			this.addChild(new Spacer(1));
-			this.addChild(new Text(keyHint("tui.select.cancel", "cancel"), 1, 0));
+			this.addChild(
+				new Text(
+					keyHint("tui.select.cancel", options?.cancelLabel ?? interfaceText().selectors.shared.cancel),
+					1,
+					0,
+				),
+			);
 		}
 		this.addChild(new Spacer(1));
 		this.addChild(new DynamicBorder(borderColor));

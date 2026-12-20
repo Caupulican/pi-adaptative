@@ -1,7 +1,14 @@
+import type {
+	MemoryReadReceipt,
+	MemoryReadSourceReference,
+	WorkerMemoryReadOptions,
+	WorkerMemorySourceAnswer,
+} from "../../kernel/l2b-context-ports.ts";
 import {
 	CONTINUOUS_CHAT_DATE_TOOL_NAME,
 	CONTINUOUS_CHAT_NAVIGATION_TOOL_NAMES,
 	CONTINUOUS_CHAT_ZOOM_TOOL_NAME,
+	isRootMemoryReadAction,
 	lendsMemoryReadTool,
 	ROOT_MEMORY_HISTORY_ACTIONS,
 	ROOT_MEMORY_LIST_ACTION,
@@ -22,7 +29,10 @@ export {
 	CONTINUOUS_CHAT_DATE_TOOL_NAME,
 	CONTINUOUS_CHAT_NAVIGATION_TOOL_NAMES,
 	CONTINUOUS_CHAT_ZOOM_TOOL_NAME,
+	isRootMemoryReadAction,
 	lendsMemoryReadTool,
+	type MemoryReadReceipt,
+	type MemoryReadSourceReference,
 	ROOT_MEMORY_HISTORY_ACTIONS,
 	ROOT_MEMORY_LIST_ACTION,
 	ROOT_MEMORY_READ_ACTIONS,
@@ -33,16 +43,14 @@ export {
 	WORKER_MEMORY_BROKER_TOOL_NAMES,
 	WORKER_MEMORY_READ_TOOL_NAME,
 	WORKER_ROOT_MEMORY_TOOL_NAMES,
+	type WorkerMemoryReadOptions,
+	type WorkerMemorySourceAnswer,
 };
 /** Actions that change durable memory. */
 export const ROOT_MEMORY_WRITE_ACTIONS = ["add", "replace", "remove"] as const;
 
 export function isRootMemoryHistoryAction(action: unknown): action is RootMemoryHistoryAction {
 	return ROOT_MEMORY_HISTORY_ACTIONS.some((candidate) => candidate === action);
-}
-
-export function isRootMemoryReadAction(action: unknown): boolean {
-	return ROOT_MEMORY_READ_ACTIONS.some((candidate) => candidate === action);
 }
 
 /**
@@ -65,41 +73,6 @@ export interface LaneMemoryCapacity {
 
 /** The lane's live capacity, or undefined while it has sent no request (its capacity is then unknown). */
 export type LaneMemoryCapacitySource = () => LaneMemoryCapacity | undefined;
-
-export interface MemoryReadSourceReference {
-	readonly kind: "transcript" | "summary" | "knowledge" | "managed" | "icm";
-	readonly ref: string;
-	readonly revision: string;
-}
-
-export interface MemoryReadReceipt {
-	readonly id: string;
-	readonly kind: "search" | "source" | "navigation";
-	readonly sources: readonly MemoryReadSourceReference[];
-	readonly textDigest: string;
-	readonly complete: boolean;
-	readonly disposition: "read" | "refused" | "unavailable";
-	/** Source/policy freshness only; later receiving-request capacity revisions do not invalidate evidence. */
-	isCurrent(): boolean;
-	/** Caller supplies its reserved revalidation deadline. Does not issue a new evidence receipt. */
-	revalidate(options: WorkerMemoryReadOptions): Promise<boolean>;
-}
-
-export interface WorkerMemoryReadOptions {
-	readonly signal?: AbortSignal;
-	readonly deadlineAt?: number;
-	/** Host-only restriction; ordinary callers retain their existing provider behavior. */
-	readonly admission?: "native-only";
-	/** Maximum decoded image bytes admitted by navigation; zero retains descriptors without loading images. */
-	readonly maxImageBytes?: number;
-	readonly observe?: (receipt: MemoryReadReceipt) => void;
-}
-
-/**
- * One worker source read's answer: the page or expansion text, or a typed refusal (`memory_source_<status>: ...`)
- * that the worker sees verbatim, exact-source pointers included, exactly as the root sees its history refusals.
- */
-export type WorkerMemorySourceAnswer = { ok: true; text: string } | { ok: false; status: string; text: string };
 
 /**
  * One delegated lane's read-only memory port. `read` returns a source-labeled snapshot; `readSource`

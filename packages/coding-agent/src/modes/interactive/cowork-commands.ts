@@ -5,13 +5,11 @@
  * responsive during running turns.
  */
 
-import type { ManagedWindowManager } from "../../core/cowork/managed-window-manager.ts";
 import type {
 	CoworkAutoMode,
+	CoworkCommandPort,
 	CoworkReviewStatePort,
-	CoworkSettings,
 	CoworkVerdictEvent,
-	CoworkVerdictOutcome,
 } from "../../kernel/cowork-contracts.ts";
 import type { ForegroundTurnSessionLike } from "../../kernel/slash-commands.ts";
 import { presentInspectionReport } from "./components/inspection-overlay.ts";
@@ -27,12 +25,9 @@ export interface CoworkCommandHost {
 	readonly cwd: string;
 	readonly session?: ForegroundTurnSessionLike;
 	readonly ui?: unknown;
-	readonly cowork?: {
-		windowManager: Pick<ManagedWindowManager, "open" | "status" | "closeAll">;
+	readonly cowork?: Partial<CoworkCommandPort> & {
 		reviewState: CoworkReviewStatePort;
-		getSettings?: () => CoworkSettings;
 		setAutoMode?: (mode: CoworkAutoMode) => void;
-		handleVerdict?: (event: CoworkVerdictEvent) => CoworkVerdictOutcome;
 	};
 	showStatus(message: string): void;
 }
@@ -42,18 +37,18 @@ export function formatCoworkStatusLines(host: CoworkCommandHost): string[] {
 	if (!cowork) {
 		return ["Cowork", "Status: unavailable in this session."];
 	}
-	const { windows, activeCount } = cowork.windowManager.status();
+	const status = cowork.windowManager?.status();
 	const snapshot = cowork.reviewState.snapshot();
 	const settings = cowork.getSettings?.();
 	const lines = [
 		"Cowork",
-		`Mode: ${settings?.autoMode ?? "manual"}`,
+		`Mode: ${settings?.autoMode ?? "unavailable"}`,
 		`Hold: ${snapshot.coworkHold ? `paused (${snapshot.holdReason ?? "owner hold"})` : "running"}`,
 		`Accepted files: ${snapshot.acceptedCount}`,
 		`Active blocks: ${snapshot.blockedFiles.length}`,
-		`Managed windows: ${activeCount}`,
+		`Managed windows: ${status?.activeCount ?? "unavailable"}`,
 	];
-	for (const w of windows) {
+	for (const w of status?.windows ?? []) {
 		const target = w.url ?? w.paneId ?? w.tmuxTarget ?? w.overlayPath ?? w.repoOrWorktreePath;
 		lines.push(`  - [${w.id}] ${w.kind} (${w.backend}): ${target}`);
 	}
@@ -85,7 +80,13 @@ export async function handleCoworkCommand(host: CoworkCommandHost, argsText: str
 				formatCoworkStatusLines(host).join("\n"),
 				(body) => host.showStatus(body),
 			);
+		case "close":
 		case "open": {
+			if (!cowork.windowManager) return host.showStatus("Live cowork window manager is unavailable.");
+			if (subcommand === "close") {
+				await cowork.windowManager.closeAll();
+				return host.showStatus("Closed all Pi-owned cowork windows.");
+			}
 			const settings = cowork.getSettings?.();
 			const handle = await cowork.windowManager.open({
 				kind: "diff",
@@ -94,14 +95,14 @@ export async function handleCoworkCommand(host: CoworkCommandHost, argsText: str
 				splitRatio: settings?.splitRatio,
 				preferredBackend: settings?.preferredBackend,
 			});
+			if (handle.configurationOnly) {
+				host.showStatus(`Cowork prepared the lazygit configuration at ${handle.overlayPath}. No pane opened.`);
+				return;
+			}
 			const where = handle.paneId ?? handle.tmuxTarget ?? handle.url ?? handle.overlayPath ?? handle.id;
 			host.showStatus(`Cowork window open (${handle.backend}): ${where}`);
 			return;
 		}
-		case "close":
-			await cowork.windowManager.closeAll();
-			host.showStatus("Closed all Pi-owned cowork windows.");
-			return;
 		case "auto":
 		case "manual":
 		case "off": {

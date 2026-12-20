@@ -211,7 +211,7 @@ export class SessionAnalytics {
 			if (!agentDir) return undefined;
 			const handle = openSqliteStore({
 				databasePath: stateFile(agentDir, "session-usage-ledger.sqlite"),
-				schemaVersion: SESSION_USAGE_LEDGER_SCHEMA_VERSION,
+				maxSchemaVersion: SESSION_USAGE_LEDGER_SCHEMA_VERSION,
 			});
 			this.usageLedgerHandle = handle;
 			this.usageLedger = new SessionUsageLedger(handle.database);

@@ -13,6 +13,7 @@
  * (a master that predates this channel, or an endpoint that could not be bound).
  */
 
+import { once } from "node:events";
 import { mkdirSync, rmSync } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -53,13 +54,7 @@ export async function startPresenceBeacon(
 			// A SIGKILLed master of this same session leaves its socket file behind.
 			rmSync(endpoint, { force: true });
 		}
-		await new Promise<void>((resolve, reject) => {
-			server.once("error", reject);
-			server.listen(endpoint, () => {
-				server.off("error", reject);
-				resolve();
-			});
-		});
+		await once(server.listen(endpoint), "listening");
 	} catch (error) {
 		harnessLog.warn("process", "the presence endpoint is unavailable; workers fall back to polling", {
 			code: error instanceof Error && "code" in error ? String(error.code) : "unknown",

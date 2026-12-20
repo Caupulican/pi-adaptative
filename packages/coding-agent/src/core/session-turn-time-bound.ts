@@ -8,6 +8,7 @@
 
 import type { TimerPort } from "../kernel/timer-port.ts";
 import { HELD_GOAL_STOP_PREFIXES } from "./goals/goal-state.ts";
+import type { SessionTurnTimeBound } from "./orchestration/session-contracts.ts";
 import {
 	observeSessionTurns,
 	reportTurnBoundAbortFailure,
@@ -17,14 +18,7 @@ import {
 	stopSessionTurn,
 } from "./orchestration/session-turn-boundary.ts";
 
-export interface SessionTurnTimeBound {
-	/** The bound now, in milliseconds; undefined or 0 when none applies. Read when a turn starts. */
-	limitMs(): number | undefined;
-	/** A turn ran past `limitMs`: the owner-facing reason its turn is aborted with. */
-	onExceeded(limitMs: number): string;
-	/** The hold of the goal the stopped turn served did not save (`stopSessionTurn`). */
-	holdFailed(error: unknown): void;
-}
+export type { SessionTurnTimeBound };
 
 /** Bounds each turn of `session` in time; returns the unsubscribe, which also drops a running turn's alarm. */
 export function boundSessionTurnTime(

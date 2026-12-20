@@ -8,10 +8,10 @@ import { type Static, type TSchema, Type } from "typebox";
 import type {
 	CoworkReviewStatePort,
 	CoworkSettings,
+	CoworkWindowManagerPort,
 	ManagedWindowHandle,
 	ManagedWindowKind,
 } from "../../kernel/cowork-contracts.ts";
-import type { ManagedWindowManager } from "../cowork/managed-window-manager.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { operationJsonResult } from "../util/operation-result.ts";
 
@@ -51,7 +51,7 @@ const coworkWindowSchema = Type.Object(
 type CoworkWindowInput = Static<typeof coworkWindowSchema>;
 
 export interface CoworkWindowToolPort {
-	windowManager: Pick<ManagedWindowManager, "open" | "focus" | "status" | "close" | "closeAll">;
+	windowManager: CoworkWindowManagerPort;
 	reviewState: CoworkReviewStatePort;
 	getCwd(): string;
 	getSettings?: () => CoworkSettings;
@@ -72,29 +72,6 @@ export function createCoworkWindowToolDefinition(port: CoworkWindowToolPort): To
 			const settings = port.getSettings?.();
 
 			switch (input.action) {
-				case "open_diff": {
-					const window = await port.windowManager.open({
-						kind: "diff",
-						repoOrWorktreePath: targetPath,
-						title: input.title,
-						layout: settings?.layout,
-						splitRatio: settings?.splitRatio,
-						preferredBackend: settings?.preferredBackend,
-						agentId: input.agentId,
-					});
-					return operationJsonResult({ action: "open_diff", window });
-				}
-				case "open_preview": {
-					const window = await port.windowManager.open({
-						kind: "preview",
-						repoOrWorktreePath: targetPath,
-						previewPath: input.previewPath,
-						title: input.title,
-						preferredBackend: "browser",
-						agentId: input.agentId,
-					});
-					return operationJsonResult({ action: "open_preview", window });
-				}
 				case "focus": {
 					const kind: ManagedWindowKind = input.previewPath ? "preview" : "diff";
 					const focused = await port.windowManager.focus(kind, targetPath);
@@ -108,16 +85,22 @@ export function createCoworkWindowToolDefinition(port: CoworkWindowToolPort): To
 						review: port.reviewState.snapshot(),
 					});
 				}
+				case "open_diff":
+				case "open_preview":
 				case "request_review": {
+					const preview = input.action === "open_preview";
 					const window = await port.windowManager.open({
-						kind: "diff",
+						kind: preview ? "preview" : "diff",
 						repoOrWorktreePath: targetPath,
-						title: input.title ?? "Pi Review Requested",
+						previewPath: preview ? input.previewPath : undefined,
+						title: input.title ?? (input.action === "request_review" ? "Pi Review Requested" : undefined),
 						layout: settings?.layout,
 						splitRatio: settings?.splitRatio,
-						preferredBackend: settings?.preferredBackend,
+						preferredBackend: preview ? "browser" : settings?.preferredBackend,
 						agentId: input.agentId,
 					});
+					signal?.throwIfAborted();
+					if (input.action !== "request_review") return operationJsonResult({ action: input.action, window });
 					port.onReviewRequested?.({
 						path: targetPath,
 						...(input.reason ? { reason: input.reason } : {}),

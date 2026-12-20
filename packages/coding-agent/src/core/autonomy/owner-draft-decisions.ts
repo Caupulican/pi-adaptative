@@ -9,7 +9,7 @@ import {
 	getL2bRuntimePort,
 	OUTWARD_DRAFT_CUSTOM_TYPE,
 	OUTWARD_DRAFT_STATE_CUSTOM_TYPE,
-	type OutwardDraftStateRecordRef as OutwardDraftStateRecord,
+	type OutwardDraftStateRecord,
 } from "../../kernel/l2b-runtime-ports.ts";
 import type {
 	OwnerDecisionByRef as OwnerDecisionBy,

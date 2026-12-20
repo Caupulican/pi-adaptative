@@ -1,3 +1,5 @@
+/** Defines the theme JSON schema and derives foreground and background tokens for all theme consumers. */
+
 import { type Static, Type } from "typebox";
 
 const ColorValueSchema = Type.Union([

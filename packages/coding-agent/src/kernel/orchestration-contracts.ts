@@ -111,11 +111,13 @@ export interface WorkerReceiptOrigin extends WorkerReceiptAnchor {
 	readonly leafId: string;
 }
 
+/** One shell-gate decision: where its answer came from (`jev` asked System One, `cache` reused an effect reading, `outage` System One could not answer), what was decided and how long the call waited. The measurement a cache or a deterministic table is judged by. */
 export interface OperationGateDecisionRow {
 	readonly sessionId: string;
 	readonly cwd: string;
 	readonly decidedAt: number;
 	readonly tool: string;
+	/** A digest of the canonical operation identity; the command itself is never stored. */
 	readonly identityHash: string;
 	readonly source: "jev" | "cache" | "outage";
 	readonly action: "proceed" | "confirm" | "refuse";
@@ -185,8 +187,4 @@ export interface TaskRuntimeProjectionRef {
 	readonly tasks: Readonly<Record<string, unknown>>;
 	readonly attempts: Readonly<Record<string, unknown>>;
 	readonly plans: Readonly<Record<string, unknown>>;
-}
-
-export interface OrchestrationDiagnosticDetails {
-	readonly metadata?: JsonObject;
 }

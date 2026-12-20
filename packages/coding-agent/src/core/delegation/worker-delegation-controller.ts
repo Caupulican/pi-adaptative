@@ -43,7 +43,6 @@ import { disposeShellExecutionSessionAndWait } from "../execution/bash-execution
 import { mapToolNamesForPlatform, STABLE_SHELL_TOOL_NAME } from "../execution/default-tool-surface.ts";
 import { createLaneToolSurface } from "../execution/lane-tool-surface.ts";
 import {
-	applyOrchestratorProfilePolicy,
 	type CompiledOrchestratorProfile,
 	hasProfileIndependenceConflict,
 } from "../execution/swarm/orchestrator-profile-compiler.ts";
@@ -1430,6 +1429,9 @@ export class WorkerDelegationController {
 			getSettingsManager: () => this.deps.getSettingsManager(),
 			getResourceLoader: () => this.deps.getResourceLoader(),
 			getModelRegistry: () => this.deps.getModelRegistry(),
+			getCompiledOrchestratorProfile: () => this.deps.getCompiledOrchestratorProfile?.(),
+			isModelAllowed: (model) => this.deps.isModelAllowed?.(model) !== false,
+			isModelLimited: (model) => this.isAccountLimited(model),
 			modelUnusableCause: (model) => this.deps.modelUnusableCause(model),
 			getTaskProfileStore: () => this.getTaskProfileStore(),
 			onDiagnostic: (message) => this.safeWarn(message),
@@ -1494,20 +1496,20 @@ export class WorkerDelegationController {
 		return this.providerLimitStore.read(key) !== undefined;
 	}
 
-	private effectiveModelPinPolicy(): WorkerModelPinPolicy {
-		const base = this.deps.getSettingsManager().getWorkerModelPinPolicy();
-		const profile = this.deps.getCompiledOrchestratorProfile?.();
-		return profile ? applyOrchestratorProfilePolicy(profile, { modelPinPolicy: base }).modelPinPolicy : base;
-	}
-
 	/** The model a fresh worker for `role` would run on now: owner/profile pin, account routing, or foreground model. */
 	previewWorkerModel(role: WorkerRole = "implementer"): Model<Api> | undefined {
 		const foregroundModel = this.deps.getModel();
 		if (!foregroundModel) return undefined;
-		const modelPinPolicy = this.effectiveModelPinPolicy();
+		const modelPinPolicy = this.deps.getSettingsManager().getWorkerModelPinPolicy();
+		if (modelPinPolicy.status === "invalid") return undefined;
+		const pin = resolveWorkerModelPin(modelPinPolicy, role)?.binding;
+		const active =
+			this.deps.getCompiledOrchestratorProfile?.() &&
+			this.getWorkerProfileResolver().bindOrchestratorRole(role, pin);
+		if (active) return active.ok ? active.resolved.model : undefined;
 		return previewWorkerModel({
 			foregroundModel,
-			pin: resolveWorkerModelPin(modelPinPolicy, role)?.binding,
+			pin,
 			routing: this.deps.getSettingsManager().getWorkerAccountRouting(),
 			role,
 			modelRegistry: this.deps.getModelRegistry(),
@@ -1638,12 +1640,11 @@ export class WorkerDelegationController {
 	private resolveRequiredVerifier(
 		profile: OrchestrationProfile,
 		modelPinPolicy: WorkerModelPinPolicy,
+		subjectProvider?: string,
 	): { ok: true; shipment?: ResolvedWorkerProfile } | { ok: false; skipReason: string } {
 		if (!profile.requireIndependentVerification) return { ok: true };
-		const preset = this.getWorkerProfileResolver().resolveVerifierPreset(profile);
-		if (!preset.ok) return { ok: false, skipReason: `independent_verifier_unavailable:${preset.reason}` };
 		const modelPin = resolveWorkerModelPin(modelPinPolicy, "verifier");
-		const resolved = this.getWorkerProfileResolver().bindPreset(preset.resolved, modelPin?.binding);
+		const resolved = this.getWorkerProfileResolver().resolveVerifier(profile, modelPin?.binding, subjectProvider);
 		if (!resolved.ok) {
 			const reason = pinnedModelSkipReason(modelPin, "verifier", resolved.reason);
 			return { ok: false, skipReason: `independent_verifier_unavailable:${reason}` };
@@ -1718,7 +1719,7 @@ export class WorkerDelegationController {
 				resolveAuthority: (input) => this.resolveWorkerAuthority(input),
 				isModelAllowed: (model) => this.deps.isModelAllowed?.(model) !== false,
 				isMetered: (model) => isMeteredSpend(model, this.deps.getModelRegistry()),
-				requiredVerifier: (profile, policy) => this.resolveRequiredVerifier(profile, policy),
+				requiredVerifier: (profile, policy, provider) => this.resolveRequiredVerifier(profile, policy, provider),
 				plan: (profile, settings) => this.buildWorkerExecutionPlan(profile, settings),
 				systemPromptMaxChars: (model) =>
 					configuredModelCapabilityProfile(model, this.deps.getSettingsManager()).systemPromptMaxChars,
@@ -1770,7 +1771,9 @@ export class WorkerDelegationController {
 		if (!this.deps.isDelegateToolActive()) return { ok: false, skipReason: "delegate_tool_inactive" };
 		const settings = this.deps.getSettingsManager().getWorkerDelegationSettings();
 		if (!settings.enabled) return { ok: false, skipReason: "worker_delegation_disabled" };
-		const modelPinPolicy = pinnedContract ? ({ status: "absent" } as const) : this.effectiveModelPinPolicy();
+		const modelPinPolicy = pinnedContract
+			? ({ status: "absent" } as const)
+			: this.deps.getSettingsManager().getWorkerModelPinPolicy();
 		if (modelPinPolicy.status === "invalid") return { ok: false, skipReason: "worker_model_pins_invalid" };
 		const parentAgent = request.parentAgentId ? this.lifecycle.getAgent(request.parentAgentId) : undefined;
 		if (request.parentAgentId && !parentAgent) return { ok: false, skipReason: "orchestration_parent_agent_unknown" };
@@ -1807,16 +1810,27 @@ export class WorkerDelegationController {
 			if (!parsed.ok) return parsed;
 			authority = parsed.authority;
 		}
+		const excludeLeadModels = verifierExcludeLeadModels(
+			this.lifecycle.getTaskRuntimeSnapshot().attempts,
+			request,
+			admittedAttempt,
+		);
+		const peerProviders = excludeLeadModels.map((item) => item.provider);
 		let baseShipment: ResolvedWorkerProfile | undefined;
 		let basePreset: ResolvedWorkerProfilePreset | undefined;
 		if (pinnedContract) {
-			const pinned = this.modelFailover.resolveContract(pinnedContract.worker, admittedAttempt);
+			const pinned = this.modelFailover.resolveContract(pinnedContract.worker, admittedAttempt, peerProviders);
 			if (!pinned.ok) return { ok: false, skipReason: pinned.reason };
 			baseShipment = pinned.resolved;
 		} else {
 			const inherited = reuseContract ?? (!request.profileId ? parentContract : undefined);
 			if (inherited) {
-				const resolved = this.getWorkerProfileResolver().resolveContract(inherited.worker);
+				const resolved = this.getWorkerProfileResolver().resolveContract(
+					inherited.worker,
+					undefined,
+					undefined,
+					peerProviders,
+				);
 				if (!resolved.ok) return { ok: false, skipReason: resolved.reason };
 				baseShipment = resolved.resolved;
 			} else if (request.profileId || settings.orchestrationProfile) {
@@ -1832,21 +1846,21 @@ export class WorkerDelegationController {
 		const modelPinBypass: WorkerRole | undefined = isPinBypass(modelPinPolicy, effectiveRole, request)
 			? effectiveRole
 			: undefined;
-		if (basePreset) {
-			const bound = this.getWorkerProfileResolver().bindPreset(basePreset, modelPin?.binding);
-			if (!bound.ok) {
-				return {
-					ok: false,
-					skipReason: pinnedModelSkipReason(modelPin, effectiveRole, bound.reason),
-				};
-			}
-			baseShipment = bound.resolved;
-		}
-		const excludeLeadModels = verifierExcludeLeadModels(
-			this.lifecycle.getTaskRuntimeSnapshot().attempts,
-			request,
-			admittedAttempt,
-		);
+		const activeProfile = this.deps.getCompiledOrchestratorProfile?.();
+		const binding =
+			(basePreset || activeProfile) && !pinnedContract && !reuseContract
+				? this.getWorkerProfileResolver().bindWorkerPolicy(
+						basePreset,
+						effectiveRole,
+						modelPin?.binding,
+						peerProviders,
+						request.leaderRuntime,
+					)
+				: undefined;
+		if (binding && !binding.ok)
+			return { ok: false, skipReason: pinnedModelSkipReason(modelPin, effectiveRole, binding.reason) };
+		baseShipment ??= binding?.base;
+		const orchestratorRole = binding?.orchestratorRole;
 		const adaptive = pinnedContract
 			? { ok: true as const, shipment: baseShipment! }
 			: this.resolveWorkerAuthority({
@@ -1855,6 +1869,7 @@ export class WorkerDelegationController {
 					executionCwd,
 					...(request.turnOrigin?.thirdParty === true ? { thirdParty: true } : {}),
 					...(baseShipment ? { base: baseShipment } : {}),
+					orchestratorRole,
 					...(modelPin ? { modelPin: modelPin.binding } : selectedBinding ? { routeChoice: selectedBinding } : {}),
 					...(excludeLeadModels.length > 0 ? { excludeLeadModels } : {}),
 					...(request.delegationLimits ? { delegationLimits: request.delegationLimits } : {}),
@@ -1884,15 +1899,14 @@ export class WorkerDelegationController {
 		if (this.deps.isModelAllowed?.(shipment.model) === false) {
 			return { ok: false, skipReason: "worker_model_disallowed" };
 		}
-		const activeProfile = this.deps.getCompiledOrchestratorProfile?.();
 		if (
-			activeProfile &&
-			excludeLeadModels.length > 0 &&
 			hasProfileIndependenceConflict(
 				activeProfile,
 				effectiveRole,
 				shipment.model.provider,
-				excludeLeadModels.map((item) => item.provider),
+				peerProviders,
+				undefined,
+				shipment.verifierProviderPolicy,
 			)
 		) {
 			return { ok: false, skipReason: "independent_verifier_provider_collision" };
@@ -1914,13 +1928,15 @@ export class WorkerDelegationController {
 		let verifierShipment: ResolvedWorkerProfile | undefined;
 		const verifierContract = pinnedContract?.verifier ?? reuseContract?.verifier;
 		if (verifierContract) {
-			const verifier = this.getWorkerProfileResolver().resolveContract(verifierContract);
+			const verifier = this.getWorkerProfileResolver().resolveContract(verifierContract, undefined, undefined, [
+				shipment.model.provider,
+			]);
 			if (!verifier.ok) {
 				return { ok: false, skipReason: `independent_verifier_unavailable:${verifier.reason}` };
 			}
 			verifierShipment = verifier.resolved;
 		} else {
-			const verifier = this.resolveRequiredVerifier(shipment.profile, modelPinPolicy);
+			const verifier = this.resolveRequiredVerifier(shipment.profile, modelPinPolicy, shipment.model.provider);
 			if (!verifier.ok) return verifier;
 			verifierShipment = verifier.shipment;
 		}
@@ -1934,15 +1950,6 @@ export class WorkerDelegationController {
 		}
 		if (verifierShipment && this.deps.isModelAllowed?.(verifierShipment.model) === false) {
 			return { ok: false, skipReason: "independent_verifier_unavailable:worker_model_disallowed" };
-		}
-		if (
-			verifierShipment &&
-			activeProfile &&
-			hasProfileIndependenceConflict(activeProfile, verifierShipment.profile.role, verifierShipment.model.provider, [
-				shipment.model.provider,
-			])
-		) {
-			return { ok: false, skipReason: "independent_verifier_unavailable:provider_collision" };
 		}
 		const capability = configuredModelCapabilityProfile(shipment.model, this.deps.getSettingsManager());
 		if (!capability.backgroundLanesEnabled) {
@@ -2091,7 +2098,7 @@ export class WorkerDelegationController {
 				modelPinBinding: modelPin?.binding,
 				authorityModel: authority?.model,
 				shipmentModel: shipment.model,
-				hasBasePreset: Boolean(basePreset),
+				hasBasePreset: Boolean(basePreset || orchestratorRole),
 			}),
 			...(modelPin && !pinnedContract ? { modelPinSource: modelPin.source } : {}),
 			...(modelPinBypass ? { modelPinBypass } : {}),
@@ -3717,6 +3724,7 @@ export class WorkerDelegationController {
 			request.reuseAgentId ||
 			request.parentAgentId ||
 			request.verificationOfTaskId ||
+			admission.modelRouteSource === "profile" ||
 			settingsManager.getWorkerDelegationSettings().orchestrationProfile ||
 			resolveWorkerModelPin(modelPinPolicy, admission.shipment.profile.role, request)
 		)
@@ -3729,6 +3737,7 @@ export class WorkerDelegationController {
 			model: this.deps.getModel(),
 			thinking: this.deps.getForegroundThinkingLevel?.(),
 			pin: settingsManager.getWorkerModelPinPolicy(),
+			orchestratorProfile: this.deps.getCompiledOrchestratorProfile?.()?.profileId,
 			routing: settingsManager.getWorkerAccountRouting(),
 			thinkingPolicy: settingsManager.getWorkerThinkingPolicy(),
 			settings: settingsManager.getWorkerDelegationSettings(),
@@ -3981,9 +3990,10 @@ export class WorkerDelegationController {
 			const current = this.resolveWorkerAdmission(request);
 			const binding = prior.executionContract?.worker.modelBinding;
 			const model = binding ? this.deps.getModelRegistry().find(binding.provider, binding.modelId) : undefined;
-			const modelPinPolicy = this.effectiveModelPinPolicy();
+			const modelPinPolicy = this.deps.getSettingsManager().getWorkerModelPinPolicy();
 			if (
 				current.ok &&
+				current.modelRouteSource !== "profile" &&
 				binding &&
 				!this.deps.getSettingsManager().getWorkerDelegationSettings().orchestrationProfile &&
 				!resolveWorkerModelPin(modelPinPolicy, current.shipment.profile.role, request) &&

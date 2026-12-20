@@ -32,13 +32,14 @@ import type { ResolvedWorkerDelegationSettings } from "../settings/settings-sche
 
 /** What the bot's compile is resolved by: the main session's profile resolver, authority rules, verifier and plan builder. */
 export interface BotSessionCompilePorts {
-	resolver(): Pick<WorkerProfileResolver, "resolvePreset" | "bindPreset">;
+	resolver(): Pick<WorkerProfileResolver, "resolvePreset" | "bindWorkerPolicy">;
 	settings(): ResolvedWorkerDelegationSettings;
 	modelPinPolicy(): WorkerModelPinPolicy;
 	/** The worker authority rules over a bound profile: the bot's model stance and read-only grant, the foreground's ceiling. */
 	resolveAuthority(input: {
 		authority?: WorkerDelegationAuthorityRequest;
-		base: ResolvedWorkerProfile;
+		base?: ResolvedWorkerProfile;
+		orchestratorRole?: ResolvedWorkerProfile;
 		modelPin?: ResolvedWorkerModelPin["binding"];
 	}): WorkerAuthorityResolution;
 	isModelAllowed(model: Model<Api>): boolean;
@@ -48,6 +49,7 @@ export interface BotSessionCompilePorts {
 	requiredVerifier(
 		profile: OrchestrationProfile,
 		policy: WorkerModelPinPolicy,
+		subjectProvider: string,
 	): { ok: true; shipment?: ResolvedWorkerProfile } | { ok: false; skipReason: string };
 	/** The execution plan the lanes build for a profile. */
 	plan(profile: OrchestrationProfile, settings: ResolvedWorkerDelegationSettings): WorkerExecutionPlan;
@@ -93,11 +95,14 @@ function bindProfile(
 	if (!preset.ok) return { ok: false, skipReason: preset.reason };
 	const role = authority?.role ?? preset.resolved.profile.role;
 	const pin = resolveWorkerModelPin(policy, role, request);
-	const bound = ports.resolver().bindPreset(preset.resolved, pin?.binding);
+	const bound = ports
+		.resolver()
+		.bindWorkerPolicy(preset.resolved, role, pin?.binding, undefined, request.leaderRuntime);
 	if (!bound.ok) return { ok: false, skipReason: pinnedModelSkipReason(pin, role, bound.reason) };
 	const held = ports.resolveAuthority({
 		...(authority ? { authority } : {}),
-		base: bound.resolved,
+		base: bound.base,
+		orchestratorRole: bound.orchestratorRole,
 		...(pin ? { modelPin: pin.binding } : {}),
 	});
 	if (!held.ok) return { ok: false, skipReason: pinnedModelSkipReason(pin, role, held.reason) };
@@ -114,7 +119,7 @@ export function compileBotSessionContract(
 	const bound = bindProfile(ports, request, policy);
 	if (!bound.ok) return bound;
 	const settings = ports.settings();
-	const verifier = ports.requiredVerifier(bound.shipment.profile, policy);
+	const verifier = ports.requiredVerifier(bound.shipment.profile, policy, bound.shipment.model.provider);
 	if (!verifier.ok) return verifier;
 	if (verifier.shipment && !ports.isModelAllowed(verifier.shipment.model))
 		return { ok: false, skipReason: "independent_verifier_unavailable:worker_model_disallowed" };

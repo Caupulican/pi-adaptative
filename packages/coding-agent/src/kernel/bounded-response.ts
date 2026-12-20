@@ -27,7 +27,8 @@ export async function readBoundedResponse(
 			size = next;
 		}
 	} finally {
-		await reader.cancel().catch(() => {});
+		// Cancellation closes pending reads synchronously, but an upstream cleanup promise can stall.
+		void reader.cancel().catch(() => {});
 		reader.releaseLock();
 	}
 }

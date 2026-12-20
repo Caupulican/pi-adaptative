@@ -385,6 +385,33 @@ export function isWorkbenchGraphView(value: unknown): value is WorkbenchGraphVie
 	return WORKBENCH_GRAPH_VIEWS.some((view) => view === value);
 }
 
+/** Resolve persisted layers without applying runtime profiles to a writable settings record. */
+export function mergeSettingsLayers(
+	global: Settings,
+	project: Settings,
+	directory: Settings,
+	runtime?: string[],
+): Settings {
+	const merged = deepMergeSettings(deepMergeSettings(global, project), directory);
+	// An explicit peer choice replaces the whole section, including any lower layer's model pin.
+	for (const layer of [global, project, directory]) {
+		if (Object.hasOwn(layer, "advisor")) merged.advisor = structuredClone(layer.advisor);
+	}
+	// Favorites are global owner preferences. Local settings cannot shadow the canonical list.
+	if (global.modelFavorites !== undefined) merged.modelFavorites = global.modelFavorites;
+	else delete merged.modelFavorites;
+	const delegation = mergeWorkerDelegationLayers(
+		global.workerDelegation,
+		project.workerDelegation,
+		directory.workerDelegation,
+	);
+	if (delegation) merged.workerDelegation = delegation;
+	else delete merged.workerDelegation;
+	return runtime === undefined
+		? merged
+		: deepMergeSettings(merged, { activeResourceProfile: runtime, activeResourceProfiles: runtime });
+}
+
 /** Deep merge settings: project/overrides take precedence, nested objects merge recursively */
 export function deepMergeSettings(base: Settings, overrides: Settings): Settings {
 	const result: Settings = { ...base };

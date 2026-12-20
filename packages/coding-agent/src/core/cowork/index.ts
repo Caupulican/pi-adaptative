@@ -35,7 +35,6 @@ export {
 export {
 	type BuildLazygitArgsInput,
 	buildLazygitArgs,
-	computeFileDiffHash,
 	computeFileDiffHashSync,
 	defaultLazygitUserConfigPath,
 	type LazygitOverlayOptions,

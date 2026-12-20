@@ -50,8 +50,8 @@ export class PrefixCustodyGate {
 		}
 		switch (mutation.kind) {
 			case "append":
-				if (!Number.isFinite(mutation.addedMessages) || mutation.addedMessages < 0) {
-					return reject("invalid_append", `append addedMessages must be non-negative finite`);
+				if (!Number.isSafeInteger(mutation.addedMessages) || mutation.addedMessages < 0) {
+					return reject("invalid_append", `append addedMessages must be a non-negative safe integer`);
 				}
 				return {
 					allowed: true,
@@ -114,47 +114,11 @@ export class PrefixCustodyGate {
 	): { readonly decision: PrefixMutationDecision; readonly prefix: PromptPrefix } {
 		const decision = this.validate(current, mutation);
 		if (!decision.allowed) return { decision, prefix: current };
-		switch (mutation.kind) {
-			case "append":
-				return {
-					decision,
-					prefix: {
-						...current,
-						sentPrefixCount: current.sentPrefixCount + Math.floor(mutation.addedMessages),
-					},
-				};
-			case "gc_pack":
-				return {
-					decision,
-					prefix: decision.advancesEpoch ? { ...current, epoch: decision.nextEpoch } : current,
-				};
-			case "compact":
-				return {
-					decision,
-					prefix: {
-						epoch: decision.nextEpoch,
-						sentPrefixCount: current.sentPrefixCount,
-						warm: false,
-					},
-				};
-			case "cold_skill_swap":
-				return {
-					decision,
-					prefix: {
-						...current,
-						epoch: decision.nextEpoch,
-						warm: false,
-					},
-				};
-			case "lane_reset":
-				return {
-					decision,
-					prefix: {
-						epoch: decision.nextEpoch,
-						sentPrefixCount: 0,
-						warm: false,
-					},
-				};
+		if (mutation.kind === "append") {
+			return { decision, prefix: { ...current, sentPrefixCount: current.sentPrefixCount + mutation.addedMessages } };
 		}
+		const epoch = decision.nextEpoch;
+		const reset = mutation.kind === "compact" || mutation.kind === "lane_reset";
+		return { decision, prefix: reset ? { epoch, sentPrefixCount: 0, warm: false } : { ...current, epoch } };
 	}
 }

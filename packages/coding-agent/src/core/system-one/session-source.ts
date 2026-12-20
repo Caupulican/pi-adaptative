@@ -126,7 +126,6 @@ export function createSystemOneAdapter({
 	const adapter = new SystemOneJevAdapter(reviewer, createSystemOneConfig({ enabled: true }), {
 		access,
 		getUserKeys: () => access.keys(),
-		sleep: retrySleep,
 	});
 	return { adapter, reviewer };
 }

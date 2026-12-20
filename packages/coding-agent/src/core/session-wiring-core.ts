@@ -51,11 +51,11 @@ import { AutonomyTelemetry } from "./autonomy-telemetry.ts";
 import type { BackgroundLaneController } from "./background-lane-controller.ts";
 import type { SelfCompactionController } from "./compaction/self-compaction-controller.ts";
 import type { CompactionController } from "./compaction-controller.ts";
-import { cacheLaneKey, historyLineage } from "./context/cache-observation-recorder.ts";
+import { historyLineage } from "./context/cache-observation-recorder.ts";
 import type { ArtifactStore } from "./context/context-artifacts.ts";
 import { latestAssistantMessage } from "./context/message-text.ts";
 import { skillsForSessionRole } from "./context/skills.ts";
-import { ContextEngine } from "./context-engine/index.ts";
+import { ContextEngine, laneFingerprintForModel } from "./context-engine/index.ts";
 import type { ContextPipeline } from "./context-pipeline.ts";
 import type { SessionSemanticUsageDelivery } from "./cost/semantic-usage-delivery.ts";
 import { CostGuardController } from "./cost-guard-controller.ts";
@@ -63,7 +63,6 @@ import type { DurableCustomMessageTurnController } from "./durable-custom-messag
 import type { BackgroundToolTaskController } from "./execution/background-tool-task-controller.ts";
 import type { BashExecutionPort } from "./execution/bash-execution-port.ts";
 import { SessionSemanticPlaneController } from "./execution/session-semantic-plane-controller.ts";
-import type { CompiledOrchestratorProfile } from "./execution/swarm/orchestrator-profile-compiler.ts";
 import type { ExtensionBindingController } from "./extension-binding-controller.ts";
 import type {
 	ExtensionCommandContextActions,
@@ -179,10 +178,6 @@ import type { TimerSource } from "./util/timer-port.ts";
 export type SessionRuntimeBuilder = ReturnType<
 	ConstructorParameters<typeof AgentSessionToolActivation>[0]["runtimeBuilder"]
 >;
-
-export function laneFingerprintForModel(model: Model<Api> | undefined): string {
-	return model ? cacheLaneKey(model.api, model.provider, model.id) : "unassigned";
-}
 
 /** Phase 1 session wiring base class owning core fields and foundational controllers. */
 export abstract class SessionWiringCore {
@@ -670,6 +665,7 @@ export abstract class SessionWiringCore {
 			if (this.agent.state.thinkingLevel !== resolved.binding.thinkingLevel)
 				this.sessionManager.appendThinkingLevelChange(resolved.binding.thinkingLevel as ThinkingLevel);
 			this.agent.state.model = resolved.model;
+			this._contextEngine.selectLane(resolved.model);
 			this.agent.state.thinkingLevel = resolved.binding.thinkingLevel as ThinkingLevel;
 			this.settingsManager.setRuntimeResourceProfiles([...config.orchestrationProfile.resourceProfileNames]);
 		}
@@ -702,12 +698,12 @@ export abstract class SessionWiringCore {
 			});
 		}
 		this._skillVault = new SkillVaultController({
-			isWarmTurn: () => !this._cache.isSystemPromptCold(),
+			isWarmTurn: () =>
+				!this._disposed && this._foregroundRecovery.isForegroundOccupied && !this._cache.isSystemPromptCold(),
 			getSkills: () => skillsForSessionRole(this._resourceLoader.getActiveSkills()),
 			getFullSkills: () => skillsForSessionRole(this._resourceLoader.getSkills().skills),
 			refreshSkills: (onBlocked) => this._resourceLoader.refreshSkills?.(onBlocked),
 			requestLiveRefresh: (apply) => this._cache.liveReload.deferWhileBusy("skills-vault", apply),
-			onColdMutationDeferred: (fn) => this._contextEngine.enqueueColdDeferral(fn),
 			getSemanticEngine: () => this._semanticPlane.recordingSemanticEngine(),
 			getSemanticProvider: () => config.systemOne?.provider ?? this.settingsManager.getSystemOneSettings().provider,
 			getSearchOrigin: () => this._semanticUsage.captureOrigin(),
@@ -783,7 +779,6 @@ export abstract class SessionWiringCore {
 			getSessionConfinement: () => this._runtimeBuilder.sessionConfinement,
 			getSystemPromptOverride: () => this.ownerSystemPrompt.get(),
 			getAgentIdentity: () => config.agentIdentity ?? readAgentIdentity(this._agentDir),
-			getCompiledOrchestratorProfile: () => this._getCompiledOrchestratorProfile(),
 			promptClock: config.timers.port("system-prompt"),
 		});
 		this.ownerSystemPrompt = new SessionSystemPromptController({
@@ -1012,6 +1007,12 @@ export abstract class SessionWiringCore {
 		this._skillCuratorInstance ??= new SkillCurator(resourceDir("skills", this._agentDir));
 		return this._skillCuratorInstance;
 	}
+	/** Archive a promoted skill for manual curation or an exact rollback. Refresh the inventory only after a move. */
+	archivePromotedSkill(name: string, expectedDigest?: string): boolean {
+		const archived = this._skillCurator.archiveSkill(name, expectedDigest);
+		if (archived) this._resourceLoader.refreshSkills?.();
+		return archived;
+	}
 	protected _getModelCapabilityProfile() {
 		return configuredModelCapabilityProfile(this.agent.state.model, this.settingsManager);
 	}
@@ -1127,9 +1128,6 @@ export abstract class SessionWiringCore {
 	}
 	protected _refreshBaseSystemPrompt(): boolean {
 		return false;
-	}
-	protected _getCompiledOrchestratorProfile(): CompiledOrchestratorProfile | undefined {
-		return undefined;
 	}
 	protected _reloadWithAuthority(_o?: unknown): Promise<void> {
 		return Promise.resolve();

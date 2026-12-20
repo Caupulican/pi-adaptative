@@ -4,6 +4,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { getSessionRole, type SessionRole } from "../../kernel/boundary-ports.ts";
 import type { CacheDecisionRecord, CacheObservationRecord, CompactionOutcomeRecord } from "../../kernel/cache-lane.ts";
+import type { OperationGateDecisionRow } from "../../kernel/orchestration-contracts.ts";
 import { getParentPid } from "../../kernel/process-identity.ts";
 import { readCacheExpiryPolicy } from "../context/cache-observation-recorder.ts";
 import type { CacheExpiryPolicy, RecordedLineage } from "../context/cache-survival.ts";
@@ -98,20 +99,7 @@ export type CacheDecisionRow = CacheDecisionRecord;
 /** One applied compaction's measured effect on a lane: the context before and after, and the tokens the summarizer generated. What a compaction on that lane is expected to leave and to cost is learned here. */
 export type CompactionOutcomeRow = CompactionOutcomeRecord;
 
-/** One shell-gate decision: where its answer came from (`jev` asked System One, `cache` reused an effect reading, `outage` System One could not answer), what was decided and how long the call waited. The measurement a cache or a deterministic table is judged by. */
-export interface OperationGateDecisionRow {
-	readonly sessionId: string;
-	readonly cwd: string;
-	readonly decidedAt: number;
-	readonly tool: string;
-	/** A digest of the canonical operation identity; the command itself is never stored. */
-	readonly identityHash: string;
-	readonly source: "jev" | "cache" | "outage";
-	readonly action: "proceed" | "confirm" | "refuse";
-	readonly notable: boolean;
-	readonly finding: string;
-	readonly durationMs: number;
-}
+export type { OperationGateDecisionRow };
 
 /** One worker-supervision verdict and what became of it: the action System One's answers (or the deterministic churn check) led to, whether the control surface accepted it, and the evidence size it rested on. The measurement for how often supervision intervenes and whether the interventions landed. */
 export interface SupervisionActionRow {

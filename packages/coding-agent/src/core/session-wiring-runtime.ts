@@ -1,7 +1,7 @@
 /**
  * Phase 2 session wiring base class for {@link AgentSession}.
- * Extends {@link SessionWiringCore} to construct background lanes (with cached `OrchestratorProfileV2`
- * `warmSpecialistLimit`), memory, compaction, context pipeline, recovery, terminal handoffs, model router,
+ * Extends {@link SessionWiringCore} to construct background lanes, memory, compaction,
+ * context pipeline, recovery, terminal handoffs, model router,
  * foreground lifecycle, reflection, `RuntimeBuilder`, extension bindings, and analytics.
  */
 
@@ -36,7 +36,6 @@ import { createWorkerRequestPlanner } from "./delegation/worker-request-planner.
 import { createWorkerSettlementPolicy } from "./delegation/worker-settlement-policy.ts";
 import { createWorkerSkillAccess } from "./delegation/worker-skill-access.ts";
 import { DurableCustomMessageTurnController } from "./durable-custom-message-turn-controller.ts";
-import { compileOrchestratorProfile, loadOrchestratorProfiles } from "./execution/swarm/index.ts";
 import type { ContinuousChatAudit } from "./extensions/builtin.ts";
 import type { CompactOptions, ToolDefinition } from "./extensions/index.ts";
 import { FailureCorpusRecorder } from "./failure-corpus.ts";
@@ -69,6 +68,7 @@ import { appendEvidenceBundleSnapshot, getLatestEvidenceBundleSnapshot } from ".
 import { createRuntimeBuilderViaPort, type RuntimeReloadOptions } from "./session-runtime-ports.ts";
 import { isRawStreamSimpleFn } from "./session-stream-chain.ts";
 import { SessionWiringCore } from "./session-wiring-core.ts";
+import { explicitAdvisorRef } from "./settings/model-routing-settings.ts";
 import { stateFile } from "./storage/agent-paths.ts";
 import { getActiveSessionBranchEntries } from "./storage/session-snapshot.ts";
 import { sessionOwnerFollowUpWriter } from "./system-one/owner-question-routing.ts";
@@ -82,20 +82,13 @@ import { runtimeGenerationAdmission } from "./util/runtime-generation-admission.
 import type { WaitStatusEvent } from "./util/wait.ts";
 import { buildWorktreeSyncEngineDeps } from "./worktree-sync/runtime.ts";
 
-/** Phase 2 session wiring base class owning runtime controllers, `RuntimeBuilder`, and live profile cache. */
+/** Phase 2 session wiring base class owning runtime controllers and `RuntimeBuilder`. */
 export abstract class SessionWiringRuntime extends SessionWiringCore {
 	protected readonly _shellOperations: AgentSessionConfig["shellOperations"];
-	private _orchestratorProfileInitialized = false;
-	private _lastOrchestratorProfileId: string | undefined;
-	protected _cachedWarmSpecialistLimit: number | undefined;
-	protected _cachedCompiledOrchestratorProfile:
-		| import("./execution/swarm/orchestrator-profile-compiler.ts").CompiledOrchestratorProfile
-		| undefined;
 
 	constructor(config: AgentSessionConfig) {
 		super(config);
 		this._shellOperations = config.shellOperations;
-		this._refreshOrchestratorProfileCache();
 		const {
 			getSessionManager,
 			getSettingsManager,
@@ -160,8 +153,8 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			getTimers: () => config.timers,
 			readMachine: config.machineFacts,
 			getActiveOrchestrationProfile: () => config.orchestrationProfile,
-			getWarmSpecialistLimit: () => this._cachedWarmSpecialistLimit,
-			getCompiledOrchestratorProfile: () => this._cachedCompiledOrchestratorProfile,
+			getWarmSpecialistLimit: () => this.settingsManager.getCompiledOrchestratorProfile()?.warmSpecialistLimit,
+			getCompiledOrchestratorProfile: () => this.settingsManager.getCompiledOrchestratorProfile(),
 			subscriptionAllowance: this._subscriptionAllowance,
 			getCredentialExposureBoundary: () => this._runtimeBuilder.credentialExposureBoundary,
 			getSessionConfinement: () => this._runtimeBuilder.sessionConfinement,
@@ -518,7 +511,7 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			getLastSentRequest: () => this._cache.lastSentRequest,
 			getCacheEconomics: (model, now) => this._cache.compactionEconomics(model, now),
 			recordCacheDecision: (decision) => this._cache.recordDecision(decision),
-			getPrefixEpoch: () => this._contextEngine.epoch,
+			getPrefixEpoch: (model) => this._contextEngine.epochFor(model),
 			recordCompactionOutcome: (outcome) => this._cache.recordCompactionOutcome(outcome),
 		});
 		this._selfCompaction = new SelfCompactionController({
@@ -653,23 +646,15 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 				(this._semanticPlane.controller?.isEvaluating ?? false) ||
 				this._semanticPlane.health.hasForegroundEvaluations(),
 			hasPendingIdleContinuation: () => this._hasPendingIdleContinuation(isOwnIdleContinuationAdmission()),
-			checkCompletionPolicy: () => {
-				const decision = this._completionPolicyGate.check({
-					action: "completion",
-					subject: this.sessionManager.getSessionId(),
-					cwd: this._cwd,
-					repoRoot: "",
-				});
-				return decision.allowed
-					? { allowed: true }
-					: {
-							allowed: false,
-							summary:
-								decision.deterministic.decision === "deny"
-									? decision.deterministic.reason
-									: "Completion blocked by policy",
-						};
-			},
+			checkCompletionPolicy: (submission) =>
+				this._completionPolicyGate.checkCompletion(
+					{
+						subject: this.sessionManager.getSessionId(),
+						cwd: this._cwd,
+						repoRoot: "",
+					},
+					submission,
+				),
 			prepareRun: async () => {
 				config.admitRun?.();
 				this.agent.state.systemPrompt = this._systemPromptBuilder.enforceSystemPromptBudget(
@@ -701,7 +686,7 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 		});
 		const unsubscribeQueuedWorkers = this._foregroundRecovery.subscribeActivity(() => {
 			if (this._foregroundRecovery.isForegroundOccupied) return;
-			this._cache.atColdMoment("foreground turn boundary");
+			if (!this._disposed) this._cache.finishForegroundTurn();
 			this._backgroundLanes.drainQueuedWorkerDelegations();
 			this._observeKnowledgeCollection();
 		});
@@ -886,11 +871,7 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			isDisposed,
 			getReflectionSignal: () => this._reflectionAbort.signal,
 			resolveTextToolCallProtocol: (model) => this._toolProtocol.resolveModelToolProtocol(model).protocol,
-			archivePromotedSkill: (name, expectedDigest) => {
-				const archived = this._skillCurator.archiveSkill(name, expectedDigest);
-				if (archived) this._resourceLoader.refreshSkills?.();
-				return archived;
-			},
+			archivePromotedSkill: (name, expectedDigest) => this.archivePromotedSkill(name, expectedDigest),
 			refreshLiveSkills: () => this._cache.refreshLiveSkills(() => this._resourceLoader.refreshSkills?.()),
 			getEvolutionEngine: () => this._semanticPlane.recordingSemanticEngine(),
 			getEvolutionUserKeys: () => this._runtimeBuilder.credentialExposureBoundary.getSensitiveValues?.(),
@@ -927,7 +908,11 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			getScopedModelCandidates: (
 				selectedRef: Parameters<SessionWiringRuntime["_getRouterCandidatePool"]>[0],
 				options: Parameters<SessionWiringRuntime["_getRouterCandidatePool"]>[1],
-			) => this._edgeIntent.modelPolicy.allowed(this._getRouterCandidatePool(selectedRef, options).models),
+			) =>
+				this._edgeIntent.modelPolicy.allowed(
+					this._getRouterCandidatePool(explicitAdvisorRef(this.settingsManager.settings, selectedRef), options)
+						.models,
+				),
 			skillVault: this._skillVault,
 			getExtensionRunner,
 			setExtensionRunner: (runner: typeof this._extensionRunner) => {
@@ -1090,36 +1075,6 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 				this._localRuntimeController.reconcile(this._modelAccess.modelsForRuntimeReconcile()),
 		});
 		this._initLateRuntime(config, claimCorrection, flushOwnerItems);
-	}
-
-	/** Cache the active OrchestratorProfileV2 warmSpecialistLimit on init and profile-id change only. */
-	protected _refreshOrchestratorProfileCache(): void {
-		const profileId = this.settingsManager.getOrchestratorProfile();
-		if (this._orchestratorProfileInitialized && profileId === this._lastOrchestratorProfileId) return;
-		this._orchestratorProfileInitialized = true;
-		this._lastOrchestratorProfileId = profileId;
-		if (!profileId) {
-			this._cachedWarmSpecialistLimit = undefined;
-			this._cachedCompiledOrchestratorProfile = undefined;
-			return;
-		}
-		try {
-			const profile = loadOrchestratorProfiles({
-				agentDir: this._agentDir,
-				cwd: this._cwd,
-				projectTrusted: this.settingsManager.isProjectTrusted(),
-			}).byId.get(profileId);
-			const compiled = profile ? compileOrchestratorProfile(profile) : undefined;
-			this._cachedCompiledOrchestratorProfile = compiled;
-			this._cachedWarmSpecialistLimit = compiled?.warmSpecialistLimit;
-		} catch {
-			this._cachedCompiledOrchestratorProfile = undefined;
-			this._cachedWarmSpecialistLimit = undefined;
-		}
-	}
-
-	protected override _getCompiledOrchestratorProfile() {
-		return this._cachedCompiledOrchestratorProfile;
 	}
 
 	protected _continuousChatPrefixHead(): ReturnType<typeof continuousChatPrefixOf> {

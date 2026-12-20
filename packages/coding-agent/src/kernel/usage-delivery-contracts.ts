@@ -96,6 +96,7 @@ export type SummarySpendReceiptRead =
 			readonly costUsd: number;
 			readonly observedAtMs: number;
 			readonly summarySpendPending: boolean;
+			/** The model the receipt's summary ran on, as the receipt names it; a read that names none is counted as metered. */
 			readonly provider?: string;
 			readonly model?: string;
 	  }

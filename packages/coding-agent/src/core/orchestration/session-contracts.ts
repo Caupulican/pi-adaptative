@@ -370,6 +370,7 @@ export interface SteeredMessage {
 
 export type OrdinaryWorkAbortIntent = "cancel" | "preserve" | "hold" | "transfer";
 
+/** Incomplete trials are reported, never persisted as capability evidence. */
 export type ToolProbeVerdict = ModelToolProbeVerdict | "inconclusive";
 
 export interface ToolProbeResult {
@@ -400,7 +401,7 @@ export interface IsolatedTextCompletionResult {
 	usage: Usage;
 }
 
-export interface GoalLoopControllerDepsPort {
+export interface GoalLoopControllerDeps {
 	getGoalRuntimeSnapshot(settings: GoalRuntimeSnapshotSettings): GoalRuntimeSnapshot;
 	prompt(
 		text: string,
@@ -426,8 +427,11 @@ export interface GoalLoopControllerPort {
 }
 
 export interface SessionTurnTimeBound {
+	/** The bound now, in milliseconds; undefined or 0 when none applies. Read when a turn starts. */
 	limitMs(): number | undefined;
+	/** A turn ran past `limitMs`: the owner-facing reason its turn is aborted with. */
 	onExceeded(limitMs: number): string;
+	/** The hold of the goal the stopped turn served did not save (`stopSessionTurn`). */
 	holdFailed(error: unknown): void;
 }
 
@@ -443,17 +447,21 @@ export type SessionTurnTimeBoundHost = {
 } & PersistedGoalStateHost &
 	({ queueMutation<T>(fn: () => T): Promise<T> } | { readonly sessionManager?: SessionMutationQueueTarget });
 
-export interface SupervisionWiringDepsPort {
+/** What live supervision reaches in the session that runs it: System One's steering, its notices and its ledger. */
+export interface SupervisionWiringDeps {
 	readonly sessionManager: Pick<SessionManager, "getSessionId">;
 	readonly cwd: string;
+	/** System One availability and steering plane; semantic supervision is skipped when System One is off. */
 	readonly systemOne: {
 		readonly enabled: boolean;
 		readonly steeringPlane: SystemOneSteeringPlane | undefined;
 	};
+	/** The levers over the observed loop: a worker's lane, or a bot session's own turn. */
 	readonly control: WorkerControlPort;
 	emit(event: AgentSessionEvent): void;
 	getOperatorProjection(): Pick<SessionOperatorProjection, "eventBridge">;
 	getDecisionLedger(): Pick<DecisionLedgerStore, "recordSupervisionAction"> | undefined;
+	/** Whether an observed attempt is still running; a verdict that settles after it ended is stale. */
 	isAttemptLive(attemptId: string): boolean;
 }
 

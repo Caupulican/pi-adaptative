@@ -1,9 +1,7 @@
 /** Safe, leak-free diagnostic projections of the memory-retrieval/prompt-inclusion state, for the context_audit tool (src/core/extensions/builtin.ts). Nothing here queries a provider or touches the OKF directory -- callers must pass in already-computed reports (AgentSession's existing no-arg, latest-stored-only getters). `sanitizeMemoryRetrievalReportForDiagnostics` is ALLOW-LIST based, not deny-list: it builds its output by explicitly copying only known-safe fields, never by spreading the source report and deleting unsafe ones. A spread-then-delete approach would silently re-expose any new content-bearing field added to `MemoryRetrievalReport` later; an allow-list cannot leak a field it was never told to copy. */
 
-import {
-	getContextL2aRuntimePort,
-	type HarnessNoticeObservationContract as HarnessNoticeObservation,
-} from "../../kernel/context-contracts.ts";
+import { getContextL2aRuntimePort } from "../../kernel/context-contracts.ts";
+import type { HarnessNoticeObservation } from "../../kernel/harness-notice-contracts.ts";
 import { type AutoLearnSettingsSource, readAutoLearnPolicy } from "../learning/auto-learn-settings.ts";
 import type { KnowledgeCollectionInactiveReason, KnowledgeCollectionStatus } from "../memory/knowledge-collector.ts";
 import {

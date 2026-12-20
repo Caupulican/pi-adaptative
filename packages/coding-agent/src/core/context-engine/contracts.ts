@@ -1,4 +1,4 @@
-/** Pure Layer 2A contracts for prompt-prefix epochs, sanctioned mutations, turn frames, and contributors. */
+/** Pure Layer 2A contracts for prompt-prefix epochs, sanctioned mutations, turn frames, and dispatch ownership. */
 
 /** Monotonic epoch identifying one immutable sent-prefix lineage on a provider lane. */
 export interface PrefixEpoch {
@@ -58,39 +58,12 @@ export type PrefixMutation =
 			readonly reason: string;
 	  };
 
-export type TurnFramePhase = "open" | "committed" | "accepted" | "rolled_back";
-
-/** One turn's transactional prefix frame over a base {@link PrefixEpoch}. */
+/** Object identity distinguishes two attempts on the same prefix. */
 export interface TurnFrame {
 	readonly id: string;
 	readonly baseEpoch: PrefixEpoch;
-	readonly phase: TurnFramePhase;
-	readonly mutations: readonly PrefixMutation[];
-	readonly resultingEpoch: PrefixEpoch;
-	commit(): TurnFrame;
-	accept(nextEpoch?: PrefixEpoch): TurnFrame;
-	rollback(): TurnFrame;
-}
-
-/** Deferred mutation waiting for the next cold boundary before rewriting sent bytes. */
-export interface DeferredColdMutation {
-	readonly kind: string;
-	readonly reason: string;
-	readonly apply: () => void;
-}
-
-/** Contributor participating in a turn frame without upward layer coupling. */
-export interface TurnContributor {
-	readonly id: string;
-	prepare?(frame: TurnFrame): readonly PrefixMutation[] | undefined;
-	accept?(frame: TurnFrame): void;
-	rollback?(frame: TurnFrame): void;
 }
 
 export function samePrefixEpoch(a: PrefixEpoch, b: PrefixEpoch): boolean {
 	return a.epoch === b.epoch && a.laneFingerprint === b.laneFingerprint;
-}
-
-export function prefixEpochKey(epoch: PrefixEpoch): string {
-	return `${epoch.laneFingerprint}#${epoch.epoch}`;
 }

@@ -380,12 +380,6 @@ export abstract class AgentSessionDelegationFacade extends SessionLifecycleOps {
 		if (!settings.autoArchive) return [];
 		return this._skillCurator.autoArchiveStale(Date.now(), { staleDays: settings.staleDays });
 	}
-	/** Archive a promoted skill into `skills/.archive/` (restorable, non-destructive). Returns true if moved. */
-	archivePromotedSkill(name: string, expectedDigest?: string): boolean {
-		const archived = this._skillCurator.archiveSkill(name, expectedDigest);
-		if (archived) this._resourceLoader.refreshSkills?.();
-		return archived;
-	}
 	/** Restore a previously-archived promoted skill. Returns true if moved back. */
 	restorePromotedSkill(name: string): boolean {
 		const restored = this._skillCurator.restoreSkill(name);

@@ -1,7 +1,7 @@
 /**
  * Bounded, atomic, prototype-safe shared context store for Swarm handoffs.
  *
- * Enforces a 64 KiB serialized JSON ceiling (default), recursively rejects prototype keys
+ * Enforces a 64 KiB serialized JSON ceiling, recursively rejects prototype keys
  * and non-JSON values, commits patches atomically, and exposes snapshot/restore for replay.
  */
 
@@ -38,6 +38,11 @@ export interface OrchestrationContextStoreOptions {
 	readonly maxBytes?: number;
 }
 
+function assertActor(actor: string): void {
+	if (typeof actor !== "string" || !actor.trim())
+		throw new OrchestrationContextStoreError("Context actor must be a non-empty string.");
+}
+
 function assertSafeKey(key: string, label: string): void {
 	if (!key) throw new OrchestrationContextStoreError(`${label} contains an empty key.`);
 	if (FORBIDDEN_KEYS.has(key))
@@ -63,7 +68,7 @@ function validateAndCloneJson(value: unknown, label: string, depth: number, seen
 	seen.add(value);
 	try {
 		if (Array.isArray(value)) {
-			return value.map((entry, idx) => validateAndCloneJson(entry, `${label}[${idx}]`, depth + 1, seen));
+			return Array.from(value, (entry, idx) => validateAndCloneJson(entry, `${label}[${idx}]`, depth + 1, seen));
 		}
 		if (!isPlainRecord(value)) throw new OrchestrationContextStoreError(`${label} must be a plain JSON object.`);
 		const clone: Record<string, JsonValue> = {};
@@ -104,15 +109,15 @@ function assertWithinBudget(variables: ContextVariables, maxBytes: number, label
 export class OrchestrationContextStore {
 	readonly maxBytes: number;
 	private variables: ContextVariables = {};
-	private revision = 0;
+	private head: Omit<SwarmContextSnapshot, "variables"> = Object.freeze({ revision: 0 });
 	private byteSize = 2; // "{}"
-	private lastActor: string | undefined;
-	private lastSeq: number | undefined;
 
 	constructor(options: OrchestrationContextStoreOptions = {}) {
 		const maxBytes = options.maxBytes ?? SWARM_CONTEXT_MAX_BYTES;
-		if (!Number.isSafeInteger(maxBytes) || maxBytes < 2) {
-			throw new OrchestrationContextStoreError("Context store maxBytes must be a safe integer >= 2.");
+		if (!Number.isSafeInteger(maxBytes) || maxBytes < 2 || maxBytes > SWARM_CONTEXT_MAX_BYTES) {
+			throw new OrchestrationContextStoreError(
+				`Context store maxBytes must be an integer from 2 through ${SWARM_CONTEXT_MAX_BYTES}.`,
+			);
 		}
 		this.maxBytes = maxBytes;
 		if (options.initial !== undefined) {
@@ -124,12 +129,14 @@ export class OrchestrationContextStore {
 
 	/** Apply a JSON patch atomically; `null` deletes the named key. Throws without mutating on error. */
 	applyPatch(patch: SwarmContextPatch, actor: string, seq: number): ContextPatchReceipt {
-		if (typeof actor !== "string" || !actor.trim()) {
-			throw new OrchestrationContextStoreError("Context patch actor must be a non-empty string.");
-		}
+		assertActor(actor);
 		if (!isNonNegativeSafeInteger(seq)) {
 			throw new OrchestrationContextStoreError("Context patch seq must be a non-negative safe integer.");
 		}
+		if (this.head.lastSeq !== undefined && seq <= this.head.lastSeq)
+			throw new OrchestrationContextStoreError("Context patch sequence must advance.");
+		if (this.head.revision === Number.MAX_SAFE_INTEGER)
+			throw new OrchestrationContextStoreError("Context revision exhausted.");
 		if (!isPlainRecord(patch)) throw new OrchestrationContextStoreError("Context patch must be a plain object.");
 
 		const next: ContextVariables = structuredClone(this.variables);
@@ -153,10 +160,20 @@ export class OrchestrationContextStore {
 
 		this.byteSize = assertWithinBudget(next, this.maxBytes, "Swarm context patch");
 		this.variables = next;
-		this.revision += 1;
-		this.lastActor = actor;
-		this.lastSeq = seq;
-		return { actor, seq, revision: this.revision, patchedKeys, deletedKeys, byteSize: this.byteSize };
+		const revision = this.head.revision + 1;
+		this.head = Object.freeze({ revision, lastActor: actor, lastSeq: seq });
+		return { actor, seq, revision, patchedKeys, deletedKeys, byteSize: this.byteSize };
+	}
+
+	/** @internal Reserve both sequence numbers before publishing a patch paired with a transfer. */
+	commitStep(actor: string, patch: SwarmContextPatch | undefined, transfer: boolean): ContextPatchReceipt | undefined {
+		if (patch === undefined) assertActor(actor);
+		const seq = (this.head.lastSeq ?? 0) + 1;
+		const lastSeq = transfer && patch !== undefined ? seq + 1 : seq;
+		if (!Number.isSafeInteger(lastSeq)) throw new OrchestrationContextStoreError("Swarm sequence exhausted.");
+		const receipt = patch === undefined ? undefined : this.applyPatch(patch, actor, seq);
+		if (transfer) this.head = Object.freeze({ revision: this.head.revision, lastActor: actor, lastSeq });
+		return receipt;
 	}
 
 	get(key: string): JsonValue | undefined {
@@ -169,8 +186,13 @@ export class OrchestrationContextStore {
 		return structuredClone(this.variables);
 	}
 
+	/** @internal Identity changes on every write, including restores at the same revision. */
+	get cursor(): Omit<SwarmContextSnapshot, "variables"> {
+		return this.head;
+	}
+
 	getRevision(): number {
-		return this.revision;
+		return this.head.revision;
 	}
 
 	getByteSize(): number {
@@ -179,32 +201,29 @@ export class OrchestrationContextStore {
 
 	/** Produce a detached, JSON-safe snapshot suitable for durable checkpoints and replay. */
 	snapshot(): SwarmContextSnapshot {
-		return {
-			revision: this.revision,
-			variables: structuredClone(this.variables),
-			...(this.lastActor !== undefined ? { lastActor: this.lastActor } : {}),
-			...(this.lastSeq !== undefined ? { lastSeq: this.lastSeq } : {}),
-		};
+		return { ...this.head, variables: structuredClone(this.variables) };
 	}
 
 	/** Atomically restore state from a validated snapshot. Leaves current state intact if invalid. */
 	restore(snapshot: SwarmContextSnapshot): void {
 		if (!isPlainRecord(snapshot))
 			throw new OrchestrationContextStoreError("Context snapshot must be a plain object.");
-		if (!isNonNegativeSafeInteger(snapshot.revision)) {
+		const { revision, lastActor, lastSeq, variables } = snapshot;
+		if (!isNonNegativeSafeInteger(revision)) {
 			throw new OrchestrationContextStoreError("Context snapshot revision must be a non-negative safe integer.");
 		}
-		if (snapshot.lastActor !== undefined && (typeof snapshot.lastActor !== "string" || !snapshot.lastActor.trim())) {
-			throw new OrchestrationContextStoreError("Context snapshot lastActor must be a non-empty string.");
-		}
-		if (snapshot.lastSeq !== undefined && !isNonNegativeSafeInteger(snapshot.lastSeq)) {
+		if (lastActor !== undefined) assertActor(lastActor);
+		if (lastSeq !== undefined && !isNonNegativeSafeInteger(lastSeq)) {
 			throw new OrchestrationContextStoreError("Context snapshot lastSeq must be a non-negative safe integer.");
 		}
-		const next = validateVariables(snapshot.variables, "snapshot.variables");
+		const next = validateVariables(variables, "snapshot.variables");
+		const head = Object.freeze({
+			revision,
+			...(lastActor !== undefined ? { lastActor } : {}),
+			...(lastSeq !== undefined ? { lastSeq } : {}),
+		});
 		this.byteSize = assertWithinBudget(next, this.maxBytes, "Context snapshot");
 		this.variables = next;
-		this.revision = snapshot.revision;
-		this.lastActor = snapshot.lastActor;
-		this.lastSeq = snapshot.lastSeq;
+		this.head = head;
 	}
 }

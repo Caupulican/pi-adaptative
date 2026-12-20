@@ -7,7 +7,8 @@ import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { runBoundedCommand, spawnProcessSync } from "../../utils/child-process.ts";
+import { spawnProcessSync } from "../../utils/child-process.ts";
+import { coworkOverlayName } from "../storage/agent-paths.ts";
 import { writeFileAtomic } from "../util/atomic-file.ts";
 import { normalizeCoworkRelPath } from "./review-state.ts";
 
@@ -103,7 +104,7 @@ function renderCustomCommand(context: "files" | "staging" | "commits", command: 
 /** Writes `<sessionCoworkDir>/cowork-overlay-<shortHash>.yml` (mode 0600) and returns its absolute path. */
 export async function writeLazygitOverlay(options: LazygitOverlayOptions): Promise<string> {
 	mkdirSync(options.sessionCoworkDir, { recursive: true, mode: 0o700 });
-	const overlayPath = join(options.sessionCoworkDir, `cowork-overlay-${sha256Hex(options.repoPath).slice(0, 12)}.yml`);
+	const overlayPath = join(options.sessionCoworkDir, coworkOverlayName(options.repoPath));
 	const platform = options.platform ?? process.platform;
 	const refresh = Math.max(1, Math.min(60, Math.round(options.refreshIntervalSeconds ?? 2)));
 	const quote = platform === "win32" ? psSingleQuote : shSingleQuote;
@@ -141,28 +142,15 @@ export function buildLazygitArgs(input: BuildLazygitArgsInput): string[] {
 	];
 }
 
-/** Computes a SHA-256 diff hash for a repo-relative file via `git diff [HEAD] -- <file>`. */
-export async function computeFileDiffHash(repoPath: string, file: string): Promise<string | undefined> {
-	const rel = normalizeCoworkRelPath(file);
-	if (!rel) return undefined;
-	for (const ref of [["HEAD"], []]) {
-		const res = await runBoundedCommand("git", ["-C", repoPath, "diff", ...ref, "--", rel], { timeoutMs: 5000 });
-		if (res.reason === "exited" && res.code === 0) return sha256Hex(res.stdout);
-	}
-	return undefined;
-}
-
 /** Synchronous diff hash helper for completion gates (`CoworkReviewState.isCompletionBlocked`). */
 export function computeFileDiffHashSync(repoPath: string, file: string): string | undefined {
 	const rel = normalizeCoworkRelPath(file);
 	if (!rel) return undefined;
-	for (const ref of [["HEAD"], []]) {
-		const res = spawnProcessSync("git", ["-C", repoPath, "diff", ...ref, "--", rel], {
-			encoding: "utf8",
-			timeout: 5000,
-			windowsHide: true,
-		});
-		if (res.status === 0 && typeof res.stdout === "string") return sha256Hex(res.stdout);
-	}
-	return undefined;
+	// A failed HEAD read cannot be substituted with an index diff: the baselines differ.
+	const res = spawnProcessSync("git", ["-C", repoPath, "--literal-pathspecs", "diff", "HEAD", "--", rel], {
+		encoding: "utf8",
+		timeout: 5000,
+		windowsHide: true,
+	});
+	return !res.error && res.status === 0 && typeof res.stdout === "string" ? sha256Hex(res.stdout) : undefined;
 }

@@ -292,6 +292,7 @@ export function buildWorkerExecutionPlan(args: {
 	const profile: OrchestrationProfile = ceiling
 		? { ...args.profile, capabilityCeiling: capabilitiesUnderCeiling(args.profile.capabilityCeiling, ceiling) }
 		: args.profile;
+	const expandSurface = args.yolo === true && profile.preserveExecutionCeiling !== true;
 	const parentCwd = resolveWorkerWorkspacePath(args.cwd, args.cwd);
 	const cwd = profile.workspacePath
 		? resolveWorkerWorkspacePath(parentCwd, profile.workspacePath)
@@ -346,7 +347,7 @@ export function buildWorkerExecutionPlan(args: {
 	const profileToolNames = new Set(
 		mapToolNamesForPlatform(profile.toolNames).filter((name) => !WORKER_ROOT_MEMORY_TOOL_NAMES.has(name)),
 	);
-	if (args.yolo)
+	if (expandSurface)
 		for (const name of [
 			...READ_TOOL_NAMES,
 			REPO_READ_TOOL_NAME,
@@ -359,19 +360,20 @@ export function buildWorkerExecutionPlan(args: {
 			profileToolNames.add(name);
 	const grantsRead =
 		!readScopeNone &&
-		(args.yolo ||
+		(expandSurface ||
 			profile.capabilityCeiling.includes("filesystem.read") ||
 			profile.capabilityCeiling.includes("worktree.read"));
-	const grantsRepoRead = !readScopeNone && (args.yolo || profile.capabilityCeiling.includes("repo.read"));
+	const grantsRepoRead = !readScopeNone && (expandSurface || profile.capabilityCeiling.includes("repo.read"));
 	const writeEligible =
-		(args.yolo ? !readOnly : args.settings.writeEnabled && profile.capabilityCeiling.some(isWriteCapability)) &&
-		!(ceiling && readOnly);
+		!readOnly &&
+		(expandSurface ||
+			((args.yolo || args.settings.writeEnabled) && profile.capabilityCeiling.some(isWriteCapability)));
 	const memoryEligible =
 		args.memoryEnabled &&
 		WORKER_MEMORY_BROKER_TOOL_NAMES.some((name) => profileToolNames.has(name)) &&
 		profile.capabilityCeiling.includes("memory.query");
 	const processEligible =
-		args.yolo ||
+		expandSurface ||
 		profile.capabilityCeiling.includes("process.exec") ||
 		profile.capabilityCeiling.includes("tests.execute");
 	const processToolNames = processEligible
@@ -385,7 +387,7 @@ export function buildWorkerExecutionPlan(args: {
 	// outputs), in YOLO too: its reads are the named scope, and those stores are not in it.
 	const adapterToolNames = (args.workerToolAdapterNames ?? []).filter(
 		(name) =>
-			(args.yolo || profileToolNames.has(name)) &&
+			(expandSurface || profileToolNames.has(name)) &&
 			(!readOnly || toolSurvivesReadOnly(name)) &&
 			!(readConfined && READ_BY_NAME_ADAPTER_TOOLS.has(name)),
 	);
@@ -408,7 +410,7 @@ export function buildWorkerExecutionPlan(args: {
 		...enabledAdapterToolNames,
 	];
 	const toolManifests = buildLaneToolManifests(
-		args.yolo
+		expandSurface
 			? {
 					...profile,
 					toolNames: [...new Set([...profile.toolNames, ...enabledToolNames])],
@@ -500,7 +502,10 @@ export function compileWorkerExecutionGrant(args: {
 		role: args.profile.role,
 		requiredCapabilities: args.plan.requiredCapabilities,
 		requestedCapabilities: args.plan.requiredCapabilities,
-		authorityCapabilities: args.yolo ? args.plan.requiredCapabilities : args.profile.capabilityCeiling,
+		authorityCapabilities:
+			args.yolo && !args.profile.preserveExecutionCeiling
+				? args.plan.requiredCapabilities
+				: args.profile.capabilityCeiling,
 		requestedTools: args.plan.toolManifests.map((manifest) => manifest.toolName),
 		toolManifests: args.plan.toolManifests,
 		resources: args.resources,

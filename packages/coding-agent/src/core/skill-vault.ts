@@ -33,7 +33,6 @@ import {
 	type SkillFrontmatter,
 	skillFrontmatterMatches,
 } from "./context/skills.ts";
-import type { DeferredColdMutation } from "./context-engine/contracts.ts";
 import type { AccountingOrigin } from "./cost/accounting-evidence.ts";
 import { stripResourceProfileBlocks } from "./settings/resource-profile-blocks.ts";
 import {
@@ -102,7 +101,7 @@ export type SkillLoadResult =
 			/** The load asked to pin this skill but the pin cap was already spent; it is resident unpinned. */
 			pinCapReached?: true;
 			evicted?: string[];
-			/** Deferred to the next cold moment instead of rewriting an already-sent prefix during a warm turn. */
+			/** The selection is queued until the current turn ends. */
 			deferred?: true;
 	  }
 	| {
@@ -174,10 +173,8 @@ export interface SkillVaultControllerOptions {
 	 * opened read-only) and refuses an exclusion rather than keeping one the session never records.
 	 */
 	appendPolicyEntry?: SessionSkillPolicyPort["appendCustomEntry"];
-	/** Returns true when a warm turn is active and prefix-rewriting skill mutations must wait for a cold moment. */
+	/** Active skill replacements wait until the warm turn ends. */
 	isWarmTurn?: () => boolean;
-	/** Optional observer invoked whenever a skill mutation is queued for the next cold moment. */
-	onColdMutationDeferred?: (entry: DeferredColdMutation) => void;
 }
 
 function skillContent(skill: Skill, { body, bodyBytes, file }: Extract<SkillBodyReadResult, { ok: true }>) {
@@ -283,8 +280,8 @@ export class SkillVaultController {
 	private getSessionManager: (() => SessionSkillPolicyReader | undefined) | undefined;
 	private readonly appendPolicyEntry: SessionSkillPolicyPort["appendCustomEntry"] | undefined;
 	private readonly isWarmTurn: (() => boolean) | undefined;
-	private readonly onColdMutationDeferred: ((entry: DeferredColdMutation) => void) | undefined;
-	private readonly deferredColdMutations: DeferredColdMutation[] = [];
+	/** A single bounded selection. Later commands edit it without changing the current request. */
+	private deferredSlots?: Map<string, SkillSlotState>;
 	private cachedSessionId: string | undefined;
 	private lastReplayedIndex = 0;
 	private exclusions = new Map<string, SkillExclusionRecord>();
@@ -319,7 +316,6 @@ export class SkillVaultController {
 		this.getSessionManager = options.getSessionManager;
 		this.appendPolicyEntry = options.appendPolicyEntry;
 		this.isWarmTurn = options.isWarmTurn;
-		this.onColdMutationDeferred = options.onColdMutationDeferred;
 		this.discovery = this.createDiscovery(false);
 	}
 
@@ -331,6 +327,8 @@ export class SkillVaultController {
 			const isInitialBind = this.cachedSessionId === undefined;
 			const hadPriorState = this.slots.size > 0 || this.exclusions.size > 0;
 			this.slots.clear();
+			this.deferredSlots = undefined;
+			this.unloadReason = undefined;
 			this.discovery.clear();
 			this.workPaths.clear();
 			this.pathsRevision++;
@@ -344,6 +342,7 @@ export class SkillVaultController {
 		}
 		const currentCount = sm.getEntryCount();
 		if (currentCount < this.lastReplayedIndex) {
+			this.deferredSlots = undefined;
 			if (this.exclusions.size > 0) this.invalidateRequestContext();
 			this.exclusions.clear();
 			this.lastReplayedIndex = 0;
@@ -695,6 +694,8 @@ export class SkillVaultController {
 		this.syncExclusions();
 		const sessionId = this.cachedSessionId;
 		this.reconcile(now);
+		// An explicit owner choice applies to the visible skills and supersedes queued model changes.
+		const selected = requester === "user" ? this.slots : this.selectionForUpdate(now);
 		const names = new Set(rawNames.map((name) => name.trim()).filter(Boolean));
 		if (names.size === 0) return { ok: false, reason: "not_found", message: "skill load requires an exact name" };
 		if (names.size > MAX_LOADED_SKILLS) {
@@ -714,7 +715,7 @@ export class SkillVaultController {
 				failed.push({ name, ...skill });
 				continue;
 			}
-			const resident = this.slots.get(name);
+			const resident = selected.get(name);
 			if (resident?.skill.filePath === skill.filePath && resident.skill.baseDir === skill.baseDir) {
 				prepared.set(name, { ...resident, skill, requester });
 				continue;
@@ -743,38 +744,9 @@ export class SkillVaultController {
 			};
 		}
 		const admissionLimit = Math.min(maxBodyBytes, this.resolveMaxBodyBytes());
-		if (aggregateBodyBytes(prepared) > admissionLimit) {
-			return {
-				ok: false,
-				reason: "capacity",
-				message: `Requested skill bodies exceed the shared ${admissionLimit}-byte budget; choose a smaller set.`,
-			};
-		}
-		// A rescan for a later member can revoke or replace an earlier member. Recheck the
-		// complete admission against the current session and resource inventory before publishing it.
-		const skills = this.getSkills();
-		this.syncExclusions();
-		if (this.cachedSessionId !== sessionId) {
-			return {
-				ok: false,
-				reason: "read_failed",
-				message: "Session changed during skill admission; retry the load.",
-			};
-		}
-		for (const slot of prepared.values()) {
-			if (this.exclusions.has(slot.skill.name)) return this.exclusionError(slot.skill.name);
-			if (
-				typeof this.reconcileSlot(slot, skills, admissionLimit, now) === "string" ||
-				!this.isCurrentSkillFile(slot)
-			) {
-				return {
-					ok: false,
-					reason: "read_failed",
-					message: "Skill resources changed during batch admission; retry the complete set.",
-				};
-			}
-		}
-		const next = new Map(this.slots);
+		const failure = this.validateSelection(prepared, admissionLimit, now, sessionId);
+		if (failure) return failure;
+		const next = new Map(selected);
 		const preparedNames = new Set(prepared.keys());
 		const evicted: string[] = [];
 		// The admitted batch sets the workflow even when it selects one already loaded member of a previous batch.
@@ -793,7 +765,7 @@ export class SkillVaultController {
 		}
 		for (const [name, slot] of prepared) {
 			// Re-authorize a model request above, but keep an earlier owner selection across a repeated load.
-			if (this.slots.get(name)?.requester === "user") slot.requester = "user";
+			if (selected.get(name)?.requester === "user") slot.requester = "user";
 			next.set(name, slot);
 		}
 		while (next.size > MAX_LOADED_SKILLS || aggregateBodyBytes(next) > admissionLimit) {
@@ -818,27 +790,7 @@ export class SkillVaultController {
 				next.set(name, pinned);
 			}
 		}
-		for (const slot of prepared.values()) this.loadedSkillNames.add(slot.skill.name);
-		const sameSections =
-			next.size === this.slots.size &&
-			[...prepared].every(
-				([name, slot]) => this.slots.get(name)?.promptSection.section === slot.promptSection.section,
-			);
-		let deferred = false;
-		if (sameSections) this.slots = next;
-		else if (
-			this.wouldRewriteActivePrefix(next) &&
-			this.deferIfWarm("cold_skill_swap", "skill swap deferred during warm turn", () => {
-				this.syncExclusions();
-				const filtered = new Map(next);
-				for (const name of filtered.keys()) {
-					if (this.exclusions.has(name)) filtered.delete(name);
-				}
-				this.replaceState(filtered);
-			})
-		) {
-			deferred = true;
-		} else this.replaceState(next);
+		const deferred = this.select(next, requester === "model");
 		return {
 			ok: true,
 			results: [...prepared.values()].map((slot, index) => ({
@@ -846,9 +798,9 @@ export class SkillVaultController {
 				state: slot.state,
 				name: slot.skill.name,
 				baseDir: slot.skill.baseDir,
-				pinned: slot.pinned,
+				pinned: deferred ? (this.slots.get(slot.skill.name)?.pinned ?? false) : slot.pinned,
 				...(pinCapReached.has(slot.skill.name) ? { pinCapReached: true as const } : {}),
-				...(index === prepared.size - 1 && evicted.length > 0 ? { evicted } : {}),
+				...(!deferred && index === prepared.size - 1 && evicted.length > 0 ? { evicted } : {}),
 				...(deferred ? { deferred: true as const } : {}),
 			})),
 			...(failed.length > 0 ? { failed } : {}),
@@ -856,60 +808,107 @@ export class SkillVaultController {
 	}
 
 	unload(name?: string): { ok: true; unloaded: string[]; deferred?: true } {
-		this.reconcile(this.now());
+		const now = this.now();
+		this.reconcile(now);
+		const selected = this.selectionForUpdate(now);
 		const target = name?.trim();
-		const unloaded = !target ? [...this.slots.keys()] : this.slots.has(target) ? [target] : [];
+		const unloaded = !target ? [...selected.keys()] : selected.has(target) ? [target] : [];
 		if (unloaded.length > 0) {
-			const next = new Map(this.slots);
+			const next = new Map(selected);
 			for (const slotName of unloaded) next.delete(slotName);
-			if (
-				this.wouldRewriteActivePrefix(next) &&
-				this.deferIfWarm(
-					"cold_skill_swap",
-					`skill unload (${unloaded.join(", ")}) deferred during warm turn`,
-					() => {
-						const current = new Map(this.slots);
-						let changed = false;
-						for (const slotName of unloaded) changed = current.delete(slotName) || changed;
-						if (changed) this.replaceState(current, "explicit");
-					},
-				)
-			) {
-				return { ok: true, unloaded: [], deferred: true };
-			}
-			this.replaceState(next, "explicit");
+			if (this.select(next, true)) return { ok: true, unloaded: [], deferred: true };
 		}
 		return { ok: true, unloaded };
 	}
 
-	/** Number of prefix-rewriting skill mutations waiting for the next cold moment. */
+	/** Pending loads and unloads publish together as a single replacement. */
 	pendingDeferredCount(): number {
-		return this.deferredColdMutations.length;
+		this.syncExclusions();
+		return this.deferredSlots ? 1 : 0;
 	}
 
-	/** Apply all deferred skill mutations together at a cold moment and return their kinds. */
 	drainDeferredAtColdMoment(_reason?: string): readonly string[] {
-		if (this.deferredColdMutations.length === 0) return [];
-		const drained = this.deferredColdMutations.splice(0);
-		for (const entry of drained) entry.apply();
-		return drained.map((entry) => entry.kind);
+		if (!this.deferredSlots) return [];
+		const now = this.now();
+		this.reconcile(now);
+		const next = this.selectionForUpdate(now);
+		if (next === this.slots) return [];
+		this.select(next, false);
+		return ["cold_skill_swap"];
 	}
 
-	private wouldRewriteActivePrefix(next: ReadonlyMap<string, SkillSlotState>): boolean {
-		for (const [name, slot] of this.slots) {
-			if (slot.state === "active" && next.get(name)?.promptSection.section !== slot.promptSection.section) {
+	/** A later catalog refresh or a waiting turn can revoke a member before publication. */
+	private validateSelection(
+		slots: ReadonlyMap<string, SkillSlotState>,
+		limit: number,
+		now: number,
+		sessionId: string | undefined,
+	): SkillLoadFailure | undefined {
+		if (aggregateBodyBytes(slots) > limit) {
+			return {
+				ok: false,
+				reason: "capacity",
+				message: `Requested skill bodies exceed the shared ${limit}-byte budget; choose a smaller set.`,
+			};
+		}
+		const skills = this.getSkills();
+		this.syncExclusions();
+		if (this.cachedSessionId !== sessionId) {
+			return {
+				ok: false,
+				reason: "read_failed",
+				message: "Session changed during skill admission; retry the load.",
+			};
+		}
+		for (const slot of slots.values()) {
+			if (this.exclusions.has(slot.skill.name)) return this.exclusionError(slot.skill.name);
+			if (typeof this.reconcileSlot(slot, skills, limit, now) === "string" || !this.isCurrentSkillFile(slot)) {
+				return {
+					ok: false,
+					reason: "read_failed",
+					message: "Skill resources changed during batch admission; retry the complete set.",
+				};
+			}
+		}
+		return undefined;
+	}
+
+	private selectionForUpdate(now: number): Map<string, SkillSlotState> {
+		const next = this.deferredSlots;
+		if (!next) return this.slots;
+		// Keep usage recorded since staging, including pending slots that became active.
+		for (const [name, slot] of next) {
+			const live = this.slots.get(name);
+			if (live?.promptSection === slot.promptSection) {
+				next.set(name, { ...live, pinned: slot.pinned, requester: slot.requester });
+			}
+		}
+		if (this.validateSelection(next, this.resolveMaxBodyBytes(), now, this.cachedSessionId)) {
+			this.deferredSlots = undefined;
+			return this.slots;
+		}
+		return next;
+	}
+
+	private select(next: Map<string, SkillSlotState>, allowDeferral: boolean): boolean {
+		if (allowDeferral) {
+			for (const [name, slot] of this.slots) {
+				if (slot.state !== "active" || next.get(name)?.promptSection === slot.promptSection) continue;
+				if (!this.isWarmTurn?.()) break;
+				this.deferredSlots = next;
 				return true;
 			}
 		}
+		this.deferredSlots = undefined;
+		for (const name of next.keys()) this.loadedSkillNames.add(name);
+		const live = this.slots.values();
+		if (
+			next.size === this.slots.size &&
+			[...next.values()].every((slot) => live.next().value?.promptSection === slot.promptSection)
+		)
+			this.slots = next;
+		else this.replaceState(next, next.size === 0 ? "explicit" : undefined);
 		return false;
-	}
-
-	private deferIfWarm(kind: string, reason: string, apply: () => void): boolean {
-		if (!this.isWarmTurn?.()) return false;
-		const entry: DeferredColdMutation = { kind, reason, apply };
-		this.deferredColdMutations.push(entry);
-		this.onColdMutationDeferred?.(entry);
-		return true;
 	}
 
 	status(): SkillVaultStatus {

@@ -1,5 +1,5 @@
 /** Drives the session's bounded continuation. A routed cycle can move work without submitting a root turn. */
-import type { AgentRunawayStopInfo } from "../kernel/loop-config.ts";
+
 import { createEmptyPassRunawayTracker } from "../kernel/reliability/empty-turn-guard.ts";
 import { isContinuationNotAdmitted } from "../kernel/run-admission.ts";
 import type {
@@ -12,13 +12,14 @@ import type {
 } from "./agent-session-contracts.ts";
 import { buildGoalContinuationPrompt } from "./goals/goal-continuation-prompt.ts";
 import { GoalBudgetExhaustedError } from "./goals/goal-execution-errors.ts";
-import type { GoalRuntimeSnapshot, GoalRuntimeSnapshotSettings } from "./goals/goal-runtime-snapshot.ts";
+import type { GoalRuntimeSnapshot } from "./goals/goal-runtime-snapshot.ts";
 import { type GoalState, isGoalExecutionActive } from "./goals/goal-state.ts";
 import {
 	ObjectiveExecutionInterruptedError,
 	sameGoalExecution,
 	sameGoalInstance,
 } from "./objective-execution/current-objective-execution.ts";
+import type { GoalLoopControllerDeps } from "./orchestration/session-contracts.ts";
 
 export function goalBudgetExhaustion(state: GoalState): string | undefined {
 	if (
@@ -31,20 +32,7 @@ export function goalBudgetExhaustion(state: GoalState): string | undefined {
 	return undefined;
 }
 
-export interface GoalLoopControllerDeps {
-	getGoalRuntimeSnapshot(settings: GoalRuntimeSnapshotSettings): GoalRuntimeSnapshot;
-	prompt(
-		text: string,
-		goal: GoalState,
-		decision: GoalRuntimeSnapshot["continuation"],
-	): Promise<GoalContinuationTurnOutcome | undefined>;
-	reopenUnsupportedCompletion?(): boolean;
-	recordGoalContinuationFailure(error: unknown, goal: GoalState): void;
-	markGoalBudgetLimited(reason: string): void;
-	notifyContinuationEvaluated?(snapshot: GoalRuntimeSnapshot): Promise<void> | void;
-	onEmptyContinuationRunaway?(info: AgentRunawayStopInfo): void;
-	hasActiveSelfCompaction?(): boolean;
-}
+export type { GoalLoopControllerDeps };
 
 type LoopPass = GoalContinuationOnceResult & { stopReason?: GoalContinuationLoopStopReason };
 

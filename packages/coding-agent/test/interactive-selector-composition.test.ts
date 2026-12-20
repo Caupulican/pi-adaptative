@@ -1,13 +1,15 @@
 import { stripVTControlCharacters } from "node:util";
 import type { Api, Model } from "@caupulican/pi-ai";
 import {
+	Container,
 	CURSOR_MARKER,
 	getKeybindings,
+	InputOnlyTerminal,
 	libraryText,
 	SettingsList,
 	setKeybindings,
 	setLibraryText,
-	type TUI,
+	TUI,
 } from "@caupulican/pi-tui";
 import { beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { interfaceLanguage, interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
@@ -19,6 +21,11 @@ import { AskQuestionDialog } from "../src/core/tools/ask-question.ts";
 import { KeybindingsManager } from "../src/core/util/keybindings.ts";
 import { BotTeamSelectorComponent } from "../src/modes/interactive/components/bot-team-selector.ts";
 import { ExtensionSelectorComponent } from "../src/modes/interactive/components/extension-selector.ts";
+import {
+	closeInspectionOverlays,
+	showFloatingSelector,
+	showInspectionOverlay,
+} from "../src/modes/interactive/components/inspection-overlay.ts";
 import {
 	ModelSelectorComponent,
 	type ModelSelectorModelSource,
@@ -1118,6 +1125,85 @@ it("requires room for the complete trust target and its action before accepting 
 	expect(frame[1]).toContain("Do not trust");
 	picker.handleInput("\r");
 	expect(select).toHaveBeenCalledExactlyOnceWith(false);
+});
+
+it("preserves bounded choices, settles floating selectors once and restores the underlying prompt", () => {
+	useModelKeys();
+	const ui = new TUI(new InputOnlyTerminal());
+	const prompt = new Container();
+	ui.addChild(prompt);
+	ui.setFocus(prompt);
+	const live = { isStreaming: true, isCompacting: false, isRetrying: false };
+	const superseded = vi.fn();
+	const dispose = vi.fn();
+	const selected = vi.fn();
+	const mount = () =>
+		showFloatingSelector(live, ui, (done) => {
+			const picker = new UsageActionSelectorComponent({
+				title: "Choose",
+				subtitle: "long explanation ".repeat(24),
+				items: [
+					{ label: "Continue", value: "continue" },
+					{ label: "Stop", value: "stop" },
+				],
+				initialSelectedIndex: 1,
+				onSelect: (value) => {
+					selected(value);
+					done();
+				},
+				onCancel: done,
+			});
+			return {
+				component: Object.assign(picker, { dispose }),
+				focus: picker.getSelectList(),
+				onSuperseded: superseded,
+			};
+		});
+	expect(mount()).toBe(true);
+	const surface = ui.getFocusedComponent()!;
+	expect(stripVTControlCharacters(surface.renderInViewport!(40, 2).join("\n"))).toContain("→ Stop");
+	surface.handleInput?.("\x1b[A");
+	surface.handleInput?.("\r");
+	expect(selected).toHaveBeenCalledExactlyOnceWith("continue");
+	expect(dispose).toHaveBeenCalledOnce();
+	expect(superseded).not.toHaveBeenCalled();
+	expect(ui.getFocusedComponent()).toBe(prompt);
+
+	mount();
+	mount();
+	expect(superseded).toHaveBeenCalledOnce();
+	ui.hideOverlay();
+	expect(superseded).toHaveBeenCalledTimes(2);
+	expect(dispose).toHaveBeenCalledTimes(3);
+	expect(ui.getFocusedComponent()).toBe(prompt);
+	showFloatingSelector(live, ui, (done) => {
+		done();
+		return { component: Object.assign(new Container(), { dispose }), focus: prompt, onSuperseded: superseded };
+	});
+	expect(ui.hasOverlay()).toBe(false);
+	expect(dispose).toHaveBeenCalledTimes(4);
+	expect(superseded).toHaveBeenCalledTimes(2);
+});
+
+it("releases live selectors when a turn goes idle or the session is replaced without closing unrelated prompts", () => {
+	const ui = new TUI(new InputOnlyTerminal());
+	const prompt = new Container();
+	ui.showOverlay(prompt);
+	const live = { isStreaming: true, isCompacting: false, isRetrying: false };
+	const superseded = vi.fn();
+	const picker = new Container();
+	const create = () => ({ component: picker, focus: picker, onSuperseded: superseded });
+	showFloatingSelector(live, ui, create);
+	expect(showFloatingSelector({ ...live, isStreaming: false }, ui, create)).toBe(false);
+	expect(ui.getFocusedComponent()).toBe(prompt);
+	expect(superseded).toHaveBeenCalledOnce();
+	showFloatingSelector(live, ui, create);
+	showInspectionOverlay(ui, "/status", "old session");
+	closeInspectionOverlays(ui);
+	expect(ui.getFocusedComponent()).toBe(prompt);
+	expect(superseded).toHaveBeenCalledTimes(2);
+	ui.hideOverlay();
+	expect(ui.hasOverlay()).toBe(false);
 });
 
 it("keeps the active choice above long usage explanations and thinking shortcut hints", () => {

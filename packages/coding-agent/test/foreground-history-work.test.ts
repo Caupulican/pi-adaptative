@@ -11,6 +11,7 @@ import {
 } from "@caupulican/pi-ai";
 import { observeHistoryWork, providerMessagePrefix } from "@caupulican/pi-ai/history-work";
 import { expect, it, vi } from "vitest";
+import { ContextEngine, laneFingerprintForModel } from "../src/core/context-engine/index.ts";
 import { ContextPipeline } from "../src/core/context-pipeline.ts";
 import { nativeTaskControl, projectWorkerAttemptTask } from "../src/core/delegation/worker-transcript-projection.ts";
 import { ModelRegistry } from "../src/core/models/model-registry.ts";
@@ -365,6 +366,191 @@ it("keeps overlapping worker plans scoped and publishes a preview only after a s
 	}
 });
 
+function installPlan(
+	agent: Agent,
+	parentInputs: SessionManager,
+	contextEngine: ContextEngine,
+	context: Pick<ProviderRequestContextController, "plan">,
+) {
+	const runtime = new ProviderRequestRuntimeController({
+		agent,
+		context,
+		contextEngine,
+		compaction: { admitProviderRequest: async () => ({ action: "send" }), measureLiveContextTokens: () => 0 },
+		parentInputs,
+		getSubmissionEpoch: () => undefined,
+		admitGoalRequest: () => undefined,
+		maxOutputTokens: () => model.maxTokens,
+		shouldStopGoalExecutionAfterTurn: () => false,
+	});
+	runtime.install();
+	return runtime;
+}
+
+it("settles only the committed attempt on the current endpoint and branch", async () => {
+	const engine = new ContextEngine({
+		laneFingerprint: laneFingerprintForModel(model),
+		sentPrefixCount: 1,
+		warm: true,
+	});
+	const session = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
+	const agent = new Agent();
+	const base = vi.fn();
+	const projection = vi.fn();
+	agent.planContext = async ({ messages }) => ({ messages, acceptProviderHistory: base });
+	const runtime = installPlan(agent, session, engine, {
+		plan: async (messages) => ({
+			messages,
+			sentPrefixRewrite: {
+				earliestIndex: 0,
+				packCount: 1,
+				savedTokens: 2,
+				rewrittenTokens: 3,
+				admit: true,
+				reason: "priced",
+			},
+			acceptProviderHistory: projection,
+		}),
+	});
+	const messages: Message[] = [{ role: "user", content: "Continue", timestamp: 0 }];
+	const plan = (signal?: AbortSignal) =>
+		agent.planContext!({ messages, model, attempt: 0, sentPrefixCount: 1 }, signal);
+	const abort = new AbortController();
+	const first = await plan(abort.signal);
+	first.commit!();
+	const preview = await plan();
+	preview.discard!();
+	expect(first.isDispatchCurrent!()).toBe(true);
+	const current = await plan();
+	current.commit!();
+	expect(first.isDispatchCurrent!()).toBe(false);
+	abort.abort();
+	first.discard!();
+	first.rejectProviderHistory!();
+	first.acceptProviderHistory!(9);
+	expect(current.isDispatchCurrent!()).toBe(true);
+	expect(base).not.toHaveBeenCalled();
+	expect(engine.epoch.epoch).toBe(0);
+	current.acceptProviderHistory!(2);
+	current.acceptProviderHistory!(10);
+	expect(base).toHaveBeenCalledExactlyOnceWith(2);
+	expect(projection).toHaveBeenCalledExactlyOnceWith(2);
+	expect(engine.currentPrefix).toMatchObject({ epoch: { epoch: 1 }, sentPrefixCount: 2, warm: true });
+
+	for (const invalidate of [
+		() => engine.resetHistory(),
+		() => engine.selectLane({ ...model, baseUrl: "https://other.invalid" }),
+		() => runtime.dispose(),
+	]) {
+		const stale = await plan();
+		stale.commit!();
+		invalidate();
+		expect(stale.isDispatchCurrent!()).toBe(false);
+		stale.acceptProviderHistory!(42);
+		expect(engine.currentPrefix).toMatchObject({ sentPrefixCount: 0, warm: false });
+		expect(base).toHaveBeenCalledTimes(1);
+	}
+	expect(engine.epoch.laneFingerprint).not.toContain("https://");
+});
+
+it("releases each composed owner once and preserves the original dispatch failure", async () => {
+	const agent = new Agent();
+	const session = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
+	const engine = new ContextEngine({ laneFingerprint: laneFingerprintForModel(model) });
+	const base = vi.fn();
+	const fail = vi.fn(() => {
+		throw new Error("release failed");
+	});
+	agent.planContext = async ({ messages }) => ({ messages, rejectProviderHistory: base, discard: base });
+	installPlan(agent, session, engine, {
+		plan: async (messages) => ({ messages, rejectProviderHistory: fail, discard: fail }),
+	});
+	const messages: Message[] = [{ role: "user", content: "Begin", timestamp: 1 }];
+	const preview = await agent.planContext!({ model, messages, attempt: 0, sentPrefixCount: 0 });
+	preview.discard!();
+	preview.discard!();
+	expect(fail).toHaveBeenCalledTimes(1);
+	expect(base).toHaveBeenCalledTimes(1);
+	const dispatchError = new Error("snapshot failed");
+	await expect(
+		startPlannedAgentProviderRequestWithId(
+			{ systemPrompt: "Session", messages, tools: [] },
+			{
+				model,
+				providerAccountKey: "foreground-fixture",
+				convertToLlm,
+				planContext: agent.planContext,
+				onProviderRequestSnapshot: () => {
+					throw dispatchError;
+				},
+			},
+			undefined,
+			() => {
+				throw new Error("The provider must not start.");
+			},
+		),
+	).rejects.toBe(dispatchError);
+	expect(fail).toHaveBeenCalledTimes(2);
+	expect(base).toHaveBeenCalledTimes(2);
+	expect(engine.currentPrefix.warm).toBe(false);
+});
+
+it.each(["error", "aborted", "stop"] as const)(
+	"freezes the dispatched source extent on a %s response",
+	async (stopReason) => {
+		const agent = new Agent();
+		const session = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
+		const engine = new ContextEngine({ laneFingerprint: laneFingerprintForModel(model) });
+		const accepted = vi.fn();
+		const rejected = vi.fn(() => {
+			throw new Error("release failed");
+		});
+		installPlan(agent, session, engine, {
+			plan: async (messages) => ({ messages, acceptProviderHistory: accepted, rejectProviderHistory: rejected }),
+		});
+		const source: AgentContext = {
+			systemPrompt: "Session",
+			messages: [{ role: "user", content: "Begin", timestamp: 1 }],
+			tools: [],
+		};
+		const stream = new AssistantMessageEventStream();
+		const request = await startPlannedAgentProviderRequestWithId(
+			source,
+			{
+				model,
+				providerAccountKey: "foreground-fixture",
+				convertToLlm,
+				planContext: agent.planContext,
+			},
+			undefined,
+			() => stream,
+		);
+		const reply = {
+			role: "assistant" as const,
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			content: [],
+			usage: createEmptyUsage(),
+			stopReason,
+			timestamp: 2,
+		};
+		source.messages.push(reply);
+		if (stopReason === "stop") stream.push({ type: "done", reason: stopReason, message: reply });
+		else stream.push({ type: "error", reason: stopReason, error: reply });
+		await request.stream.result();
+		if (stopReason === "stop") {
+			expect(accepted).toHaveBeenCalledExactlyOnceWith(1);
+			expect(rejected).not.toHaveBeenCalled();
+			expect(engine.currentPrefix).toMatchObject({ sentPrefixCount: 1, warm: true });
+		} else {
+			expect(accepted).not.toHaveBeenCalled();
+			expect(rejected).toHaveBeenCalledTimes(1);
+			expect(engine.currentPrefix).toMatchObject({ sentPrefixCount: 0, warm: false });
+		}
+	},
+);
+
 it.each([100, 1_000, 10_000])(
 	"keeps the foreground plan on the accepted prefix across %i tool results",
 	async (results) => {
@@ -434,16 +620,8 @@ it.each([100, 1_000, 10_000])(
 			};
 			for (let index = 0; index < results; index++) appendToolExchange(index);
 			const agent = new Agent();
-			new ProviderRequestRuntimeController({
-				agent,
-				context: controller,
-				compaction: { admitProviderRequest: async () => ({ action: "send" }), measureLiveContextTokens: () => 0 },
-				parentInputs: sessionManager,
-				getSubmissionEpoch: () => undefined,
-				admitGoalRequest: () => undefined,
-				maxOutputTokens: () => model.maxTokens,
-				shouldStopGoalExecutionAfterTurn: () => false,
-			}).install();
+			const engine = new ContextEngine({ laneFingerprint: laneFingerprintForModel(model) });
+			installPlan(agent, sessionManager, engine, controller);
 			const source: AgentContext = { systemPrompt: "Follow the owner.", messages, tools: [] };
 			const config: AgentLoopConfig = {
 				model,
@@ -490,11 +668,13 @@ it.each([100, 1_000, 10_000])(
 				content: [{ text: expect.stringContaining("[Context GC packed") }],
 			});
 			const acceptedRows = messages.length;
+			expect(engine.currentPrefix).toMatchObject({ warm: true, sentPrefixCount: acceptedRows });
 			expect(initial.messages).toHaveLength(acceptedRows);
 			appendToolExchange(results);
 			const appendedRows = messages.length - acceptedRows;
 			const work = observeHistoryWork(messages);
 			const accepted = await send();
+			expect(engine.currentPrefix.sentPrefixCount).toBe(acceptedRows + appendedRows);
 			expect(accepted.messages[2]).toEqual(initial.messages[2]);
 			expect(accepted.messages).toHaveLength(acceptedRows + appendedRows);
 			expect(providerMessagePrefix(accepted.messages)).toEqual({ previous: initial.messages, count: acceptedRows });

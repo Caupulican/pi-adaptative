@@ -1,4 +1,5 @@
 import { BACKGROUND_TOOL_COMPLETION_TYPE } from "../../kernel/background-tool-handoff-text.ts";
+import type { WorkUnitRecord } from "../../kernel/l2b-tool-ports.ts";
 import { sessionHistoryMessage } from "../../kernel/session/session-context-builder.ts";
 import { GOAL_STATE_CUSTOM_TYPE, type SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
@@ -14,15 +15,7 @@ import { isPlainRecord } from "../util/value-guards.ts";
  */
 export const WORK_UNIT_CUSTOM_TYPE = "work_unit";
 
-export interface WorkUnitRecord {
-	readonly kind: "declared" | "enforced";
-	readonly goalId?: string;
-	/** The branch entry the unit started after: everything recorded after it belongs to the unit. */
-	readonly startEntryId: string | null;
-	readonly openedAt: number;
-	/** What opened it: the goal's objective or the first mutating tool. */
-	readonly reason: string;
-}
+export type { WorkUnitRecord };
 
 type WorkUnitBranch = Pick<SessionManager, "getLeafEntry" | "getEntry" | "getEntryCount">;
 

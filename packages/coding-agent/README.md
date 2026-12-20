@@ -193,6 +193,12 @@ Type `/` in the editor to trigger commands. [Extensions](#extensions) can regist
 | `/model` | Switch models |
 | `/scoped-models` | Enable/disable models for Ctrl+P cycling |
 | `/settings` | Thinking level, theme, message delivery, transport |
+| `/usage` | Inspect session tokens, costs, context and available account limits |
+| `/usage reset` | Choose an available OpenAI Codex subscription credit and confirm a rate limit reset |
+| `/orchestrator`, `/orchestrator list` | Inspect the active profile or list available profiles |
+| `/orchestrator use <id> [--project]`, `/orchestrator clear [--project]` | Select or clear a profile globally or for a trusted project |
+| `/cowork`, `/cowork open`, `/cowork close` | Inspect review status, request a lazygit diff window or close Pi-managed windows |
+| `/cowork auto`, `/cowork manual`, `/cowork off` | Set the review window opening mode |
 | `/resume` | Pick from previous sessions |
 | `/new` | Start a new session |
 | `/name <name>` | Set session display name |
@@ -208,6 +214,16 @@ Type `/` in the editor to trigger commands. [Extensions](#extensions) can regist
 | `/hotkeys` | Show all keyboard shortcuts |
 | `/changelog` | Display version history |
 | `/quit` | Quit pi |
+
+**Usage resets** apply to the signed-in Codex account even when another model is active. After you confirm, Esc dismisses the progress display and redemption continues.
+
+To try an **orchestrator profile**, run `/orchestrator use balanced-swarm --project`. Pi also bundles `budget-fleet`, `cross-provider-verify` and `solo-fast`. A trusted project's selection overrides the global selection. For duplicate profile IDs, Pi prefers global definitions, then trusted project definitions, then bundled ones.
+
+Profiles supply routing and peer review defaults and set model candidates and limits for new workers. Explicit settings and model pins take priority. Workers stay within the parent's permissions. Only the host can start direct Swarm handoffs.
+
+For **live review**, run `/cowork open` in the root session. If lazygit or a supported terminal is unavailable, Pi reports the configuration file it prepared. Use `/cowork accept` to accept blocked changes in the current repository. `/cowork clear-blocks` clears all session blocks and releases a review hold.
+
+Ask Pi to use the **`visualize` tool** in a normal prompt. Try “Show these timings as a terminal bar chart and comparison table” or “Save these results as an interactive offline HTML chart and give me the file link.”
 
 ### Keyboard Shortcuts
 

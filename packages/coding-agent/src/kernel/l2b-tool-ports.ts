@@ -73,8 +73,10 @@ export interface SessionCapabilitiesRef {
 export interface WorkUnitRecord {
 	readonly kind: "declared" | "enforced";
 	readonly goalId?: string;
+	/** The branch entry the unit started after: everything recorded after it belongs to the unit. */
 	readonly startEntryId: string | null;
 	readonly openedAt: number;
+	/** What opened it: the goal's objective or the first mutating tool. */
 	readonly reason: string;
 }
 

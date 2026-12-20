@@ -1,14 +1,12 @@
 /** Capture tool-output fidelity once, for stable summary leaves and on-demand inspection in zoom. */
 
-import {
-	getContextL2aRuntimePort,
-	type ToolOutputFidelityContract as ToolOutputFidelity,
-} from "../../kernel/context-contracts.ts";
+import { getContextL2aRuntimePort } from "../../kernel/context-contracts.ts";
 import {
 	LOOKUP_MAX_LABEL_CHARS,
 	LOOKUP_TOOL_NAME,
 	MAX_LOOKUP_REQUESTS,
 } from "../../kernel/tool-contracts/lookup-tool-name.ts";
+import type { ToolOutputFidelity } from "../../kernel/tool-contracts/output-fidelity-contracts.ts";
 import { formatStructuredOutputCounts } from "../../kernel/tool-contracts/output-reduction-types.ts";
 import { getToolResultArtifactIds } from "../context/context-tool-result.ts";
 import { isPlainRecord } from "../util/value-guards.ts";

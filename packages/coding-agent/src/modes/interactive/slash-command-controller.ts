@@ -521,10 +521,14 @@ export class SlashCommandController {
 
 	handleUsageMenuCommand(text: string): void {
 		const registry = this.host.modelRegistry;
+		const session = this.host.session;
+		const sessionId = session.sessionId;
 		usageCommands.handleUsageMenuCommand(
 			{
 				modelRegistry: registry,
-				session: this.host.session,
+				session,
+				isCurrent: () =>
+					this.host.session === session && this.host.modelRegistry === registry && session.sessionId === sessionId,
 				usageMonitor: getSharedAccountUsageMonitor(registry),
 				ui: this.host.ui,
 				showSelector: (create) => this.host.showSelector(create),

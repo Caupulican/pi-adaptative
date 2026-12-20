@@ -117,7 +117,7 @@ function fixture(transport: (request: Request) => Response | Promise<Response>) 
 		warn,
 		dispose,
 		stop: () => resume.runStopped(message, quota),
-		redeem: () => resume.noteUsageReset("openai-codex"),
+		redeem: () => resume.noteUsageReset("openai-codex", `openai-codex#synthetic-credit-${account}`),
 		useAccount: (next: string) => {
 			account = next;
 			revision += 1;
@@ -159,6 +159,24 @@ describe("automatic reset-credit offers follow the current account", () => {
 		expect(f.requests.map(accountOf)).toEqual(["synthetic-credit-A", "synthetic-credit-B"]);
 		expect(f.requests[1]?.url).toContain("/account-B/backend-api/wham/rate-limit-reset-credits");
 		expect(f.warn.mock.calls).toEqual([[notice(2)], [notice(3)]]);
+	});
+
+	it("redeeming B reopens only B's offer and preserves A's prior notice", async () => {
+		const f = fixture((request) => credits(accountOf(request) === "synthetic-credit-A" ? 2 : 3));
+		f.stop();
+		await vi.waitFor(() => expect(f.warn).toHaveBeenCalledWith(notice(2)));
+		f.useAccount("B");
+		f.stop();
+		await vi.waitFor(() => expect(f.warn).toHaveBeenCalledWith(notice(3)));
+		f.redeem();
+		f.useAccount("A");
+		f.stop();
+		await settle();
+		expect(f.requests).toHaveLength(2);
+		f.useAccount("B");
+		f.stop();
+		await vi.waitFor(() => expect(f.warn.mock.calls).toEqual([[notice(2)], [notice(3)], [notice(3)]]));
+		expect(f.requests.map(accountOf)).toEqual(["synthetic-credit-A", "synthetic-credit-B", "synthetic-credit-B"]);
 	});
 
 	it("deduplicates repeated refusals while the same current account read is pending", async () => {

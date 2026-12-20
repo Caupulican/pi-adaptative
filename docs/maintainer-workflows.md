@@ -93,7 +93,7 @@ can be excluded when unrelated private integration data is outside the requested
 
 Client identity updates use bounded static evidence; do not turn that evidence into a broader compatibility claim. The delivered review scope is the committed Pi source diff. External analysis helpers, comparison JSON, binaries, frame dumps, normalized records and baseline artifacts live outside this repository and do not ship in Pi; their results are not claimed as independently reverified by the release. A release carries only the reviewed constants and exact installation hashes committed here.
 
-For the current Antigravity, Grok CLI and Command Code updates:
+The following notes describe the v0.105.40 review. For later client identities, see the [AI changelog](../packages/ai/CHANGELOG.md) and the corresponding committed provider configuration.
 
 - Antigravity 1.5.26 is admitted only as exact image SHA-256 `e3750a6a1ff2fe9270e1ba85fecb3299e425aea6c372b8cc3ae4781803c83d82`. The release makes no claim about OAuth owner slices, normalized digests, ELF range mapping, decoded upstream user-agent references or full upstream user-agent/version construction; `antigravity/cli/1.5.26` is Pi's configured convention.
 - Grok CLI 1.0.106 is admitted only as exact image SHA-256 `73e6e0dcb737e85ead1f463073fae12662262493e4bbc4df5368042ae0bfa1cd`. The release makes no claim about marker-reference ownership, FDE/frame attribution, request construction, version use as a header value, refresh migration or control flow.

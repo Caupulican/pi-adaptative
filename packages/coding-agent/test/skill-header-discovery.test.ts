@@ -362,9 +362,9 @@ it("reuses frontmatter by file version and still rediscovers changes under curre
 	}
 });
 
-it("keeps team intake across follow-ups and clears superseded workflow records on the wire", async () => {
+it.each([false, true])("appends only superseded workflow records on the wire (warm turn %s)", async (warm) => {
 	const skills = loadSkillsFromDir({ dir: getBundledSkillsDir(), source: "user" }).skills;
-	const vault = new SkillVaultController({ getSkills: () => skills });
+	const vault = new SkillVaultController({ getSkills: () => skills, isWarmTurn: () => warm });
 	const planner = new ProviderRequestContextController({
 		skillVault: vault,
 		applyContextGc: (messages) => applyContextGc(messages, { enabled: false }),
@@ -386,7 +386,12 @@ it("keeps team intake across follow-ups and clears superseded workflow records o
 		await vault.discoverForTurnPrompt(answer);
 		expect(vault.previewSkillSections().map(({ name }) => name)).toEqual([first, team]);
 	}
-	expect(vault.load(team, "model")).toMatchObject({ ok: true, evicted: [first] });
+	const load = vault.load(team, "model");
+	if (warm) {
+		expect(load).toMatchObject({ ok: true, deferred: true });
+		expect(vault.previewSkillSections().map(({ name }) => name)).toEqual([first, team]);
+		expect(vault.drainDeferredAtColdMoment()).toEqual(["cold_skill_swap"]);
+	} else expect(load).toMatchObject({ ok: true, evicted: [first] });
 	const narrowed = await planner.plan(records, records.length);
 	const slots = adaptHostTransients(narrowed.transientMessages ?? []).slots;
 	const delta = reconcileTransientRecords(records, slots, records).records;
@@ -396,7 +401,11 @@ it("keeps team intake across follow-ups and clears superseded workflow records o
 	expect(slots).toContainEqual(
 		expect.objectContaining({ kind: ACTIVE_SKILL_RECORD_KIND_PREFIX + first, content: undefined }),
 	);
-	vault.unload(team);
+	const unload = vault.unload(team);
+	if (warm) {
+		expect(unload).toMatchObject({ deferred: true, unloaded: [] });
+		expect(vault.drainDeferredAtColdMoment()).toEqual(["cold_skill_swap"]);
+	}
 	const history = [...records, ...delta];
 	const withdrawn = await planner.plan(history, history.length);
 	const cleared = adaptHostTransients(withdrawn.transientMessages ?? []).slots;
@@ -667,6 +676,44 @@ it.each(["current", "description", "location", "provider", "engine", "paths", "r
 	},
 );
 
+it("restores a returning session's headers without accepting another session's pending search", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-skill-resume-"));
+	try {
+		writeSkill(root, "chart-review", "Guidance for reviewing charts.");
+		const { skills } = loadSkillsFromDir({ dir: root, source: "user" });
+		const { engine, evaluate, resolveMatch } = pendingSkillMatch();
+		let session = "original";
+		const vault = new SkillVaultController({
+			getSkills: () => skills,
+			getSessionManager: () => ({ getSessionId: () => session, getEntryCount: () => 0, getEntriesSince: () => [] }),
+			getSemanticEngine: () => engine,
+		});
+		const planner = new ProviderRequestContextController({
+			skillVault: vault,
+			applyContextGc: (messages) => applyContextGc(messages, { enabled: false }),
+			applyPathAliases: (messages) => ({ messages }),
+		});
+		await vault.search("chart-review");
+		const first = await planner.plan([], 0);
+		const { records } = reconcileTransientRecords([], adaptHostTransients(first.transientMessages ?? []).slots, []);
+		expect(records).toHaveLength(1);
+		session = "other";
+		await planner.plan([], 0);
+		expect(vault.previewSkillHeaders()).toEqual([]);
+		const pending = vault.search("assess the plot");
+		expect(evaluate).toHaveBeenCalledOnce();
+		session = "original";
+		const resumed = await planner.plan(records, records.length);
+		resolveMatch();
+		expect((await pending).candidates).toEqual([]);
+		expect(vault.previewSkillHeaders()).toMatchObject([{ name: "chart-review" }]);
+		const replay = adaptHostTransients(resumed.transientMessages ?? []).slots;
+		expect(reconcileTransientRecords(records, replay, records).records).toEqual([]);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 it("shares an identical in-flight judgment without letting one caller cancel the other", async () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-shared-skill-search-"));
 	try {
@@ -863,10 +910,10 @@ it("automatically discovers up to top-3 distinct skill headers once per user tur
 	}
 });
 
-it("skips semantic fallback on bare conversational acks, throttles refreshes, and arms outage cooldown", async () => {
+it("skips automatic ranking on bare chat, throttles actionable refreshes, and arms outage cooldown", async () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-skill-cooldown-"));
 	try {
-		writeSkill(root, "deploy-helper", "Guidance for deployment rollouts.");
+		writeSkill(root, "deploy-helper", "Continue deployment rollouts after the OK signal.");
 		const { skills } = loadSkillsFromDir({ dir: root, source: "user" });
 		let nowMs = 1_000;
 		const refreshSkills = vi.fn();
@@ -882,11 +929,12 @@ it("skips semantic fallback on bare conversational acks, throttles refreshes, an
 			workPathsRevision: () => 0,
 			now: () => nowMs,
 		});
-		for (const ack of ["ok", "thanks", "sim", "continue", "lgtm"]) {
+		for (const ack of ["ok", "thanks", "sim", "continue", "lgtm", "hello!", "sounds good", "thank you"]) {
 			expect(await discovery.discoverTopK(ack)).toEqual([]);
 		}
 		expect(evaluate).not.toHaveBeenCalled();
-		expect(refreshSkills).toHaveBeenCalledTimes(1);
+		expect(refreshSkills).not.toHaveBeenCalled();
+		expect(discovery.previewSkillHeaders()).toEqual([]);
 
 		await discovery.discoverTopK("assess the cluster rollout");
 		expect(evaluate).toHaveBeenCalledTimes(1);

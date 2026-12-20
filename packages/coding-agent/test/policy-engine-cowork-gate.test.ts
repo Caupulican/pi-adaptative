@@ -150,6 +150,49 @@ describe("DeterministicPolicyGate cowork completion gate", () => {
 		coworkState.applyVerdict({ verdict: "resume", repoRoot, at: 21 });
 		expect(stateHoldGate.check(completionRequest).allowed).toBe(true);
 	});
+
+	it("counts only new owner rejections on dispatch, independently for each submission", () => {
+		const state = new CoworkReviewState();
+		let currentHash: string | undefined;
+		const gate = new DeterministicPolicyGate({
+			coworkGate: { coworkState: state, getCurrentDiffHash: () => currentHash },
+		});
+		const lease = {};
+		state.applyVerdict({ verdict: "block", repoRoot, file: "one.ts", at: 10 });
+		expect(gate.checkCompletion(completionRequest)?.notice).toBeUndefined();
+		expect(gate.checkCompletion(completionRequest, lease)?.notice).toContain("one.ts");
+		currentHash = "baseline";
+		expect(gate.checkCompletion(completionRequest, lease)?.notice).toBeUndefined();
+		state.applyVerdict({ verdict: "block", repoRoot, file: "two.ts", at: 11 });
+		const added = gate.checkCompletion(completionRequest, lease);
+		expect(added?.notice).toContain("two.ts");
+		expect(added?.notice).not.toContain("one.ts");
+		state.applyVerdict({ verdict: "accept", repoRoot, file: "two.ts", at: 12 });
+		expect(gate.checkCompletion(completionRequest, lease)?.notice).toBeUndefined();
+		expect(gate.checkCompletion(completionRequest, {})?.notice).toContain("one.ts");
+		state.applyVerdict({ verdict: "pause", repoRoot, at: 13 });
+		expect(gate.checkCompletion(completionRequest, {})?.notice).toBeUndefined();
+		state.applyVerdict({ verdict: "resume", repoRoot, at: 14 });
+		currentHash = "revised";
+		expect(gate.checkCompletion(completionRequest, lease)).toBeUndefined();
+	});
+
+	it("denies completion without a corrective prompt when the saved review cannot be verified", () => {
+		const state = new CoworkReviewState({
+			load: () => {
+				throw new Error("unreadable storage");
+			},
+			save: () => {},
+		});
+		const gate = new DeterministicPolicyGate({
+			coworkGate: { coworkState: state, getCurrentDiffHash: () => undefined },
+		});
+		expect(gate.check(completionRequest).allowed).toBe(false);
+		const hold = gate.checkCompletion(completionRequest, {});
+		expect(hold?.ruleId).toBe("cowork.unavailable");
+		expect(hold?.notice).toBeUndefined();
+		expect(gate.check({ ...completionRequest, action: "tool_call" }).allowed).toBe(true);
+	});
 });
 
 describe("ContextEngine + PrefixCustodyGate", () => {

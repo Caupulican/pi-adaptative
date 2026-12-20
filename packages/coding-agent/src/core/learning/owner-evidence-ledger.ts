@@ -1,5 +1,6 @@
 /** Original-owner evidence shared by reflection and durable knowledge learning. */
 
+import { normalizeOwnerRanges, type OwnerTextRange, type OwnerWords } from "../../kernel/boundary-ports.ts";
 import { isCompatibleOwnerSourceEntry } from "../../kernel/owner-input-ledger.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
@@ -50,24 +51,7 @@ export interface OwnerEvidenceRecord {
 export interface OwnerEvidenceEntry
 	extends Pick<OwnerEvidenceRecord, "sessionId" | "sourceId" | "entryId" | "createdAt" | "text" | "pasted"> {}
 
-/** A range of the owner's original text in UTF-16 code-unit offsets, `end` exclusive. */
-export interface OwnerTextRange {
-	readonly start: number;
-	readonly end: number;
-}
-
-/**
- * The owner's original words with the ranges of them they pasted: what every shown-versus-stated decision reads. A
- * record or entry is one; passing only its text would drop the pasted ranges, so the shared functions take this.
- */
-export interface OwnerWords {
-	readonly text: string;
-	readonly pasted?: readonly OwnerTextRange[];
-}
-
-import { normalizeOwnerRanges } from "../../kernel/boundary-ports.ts";
-
-export { normalizeOwnerRanges };
+export { normalizeOwnerRanges, type OwnerTextRange, type OwnerWords };
 
 /** The part of `ranges` inside `[start, end)` of a text, in offsets of that slice. */
 export function sliceOwnerRanges(

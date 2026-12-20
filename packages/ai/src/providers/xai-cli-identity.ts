@@ -9,7 +9,7 @@ export const XAI_ZSTD_MIN_BYTES = 65_536;
 export const XAI_ZSTD_LEVEL = 3;
 
 const getRandomUUID = (): string => globalThis.crypto.randomUUID();
-const XAI_AGENT_ID = getRandomUUID();
+let agentId: string | undefined;
 const readEnv = (name: string): string | undefined => (typeof process === "undefined" ? undefined : process.env[name]);
 const XAI_COMPRESSION_HOSTS = new Set(["cli-chat-proxy.grok.com", "api.x.ai"]);
 const XAI_COMPRESSION_DISABLE_ENV = [
@@ -36,7 +36,7 @@ export const REVIEWED_XAI_INSTALLATIONS = Object.freeze([
 	Object.freeze({ version: "1.0.116", sha256: "96b7d436d7405eb8b4da5ad5fd9f97c900b8d63175682aa41db119a5ec1c29c0" }),
 ]);
 
-export const xaiAgentId = (): string => XAI_AGENT_ID;
+export const xaiAgentId = (): string => (agentId ??= getRandomUUID());
 export const xaiDeploymentId = (): string | undefined => readEnv("GROK_DEPLOYMENT_ID")?.trim() || undefined;
 
 /** Headers shared by Grok inference and billing requests. */

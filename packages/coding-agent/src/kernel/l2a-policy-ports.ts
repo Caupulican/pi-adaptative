@@ -100,35 +100,51 @@ export const RULE_SETTLED_USER_NOTE =
 export const RULE_SETTLED_WRITTEN_NOTE =
 	"RULE SETTLEMENT: the user handed this off. System One settled it on the written rule.";
 
+/** A code gate on the way to a decision: what it read, and whether it was the one that decided. */
 export interface SemanticTraceGate {
 	readonly id: string;
 	readonly result: string;
 	readonly decided: boolean;
 }
 
+/** One System One judgment as code read it. */
 export interface SemanticTraceJudgment {
 	readonly id: string;
 	readonly kind: "yes_no" | "choice" | "score" | "set";
+	/** Yes/no: P(true). Choice: P(chosen option). Score: the boundary mass the decision read. */
 	readonly p?: number;
+	/** What the reading settled: a noul band, a Choice act reading, a Score reading, or `unasked`. */
 	readonly band?: string;
 	readonly selected?: string;
 	readonly runnerUp?: { readonly option: string; readonly p: number };
+	/** This judgment drove the result. */
 	readonly drove?: boolean;
+	/**
+	 * Yes/no: the family whose cuts the consumer read it under, and the end it required. With `p` they let a
+	 * changed cut re-decide the row offline; `band` is then the consumer's band, not the engine's default.
+	 */
 	readonly family?: YesNoFamily;
 	readonly direction?: NoulDirection;
 }
 
+/** How a consumer reads one yes/no judgment: the family's cuts and the end it requires. */
 export interface SemanticTraceReading {
 	readonly family: YesNoFamily;
 	readonly direction: NoulDirection;
 }
 
+/**
+ * One decision, diagnosable: the gates code applied, the judgments with their probabilities (which one
+ * drove it), and the code-computed facts. With it "was the judgment wrong, or the rule?" has an answer.
+ */
 export interface SemanticDecisionTrace {
 	readonly decision: string;
 	readonly gates?: readonly SemanticTraceGate[];
 	readonly judgments?: readonly SemanticTraceJudgment[];
 	readonly facts?: readonly string[];
+	/** The ordered decision exit that fired (for example `steer`, `doubt`, `sound`, `proceed`, `confirm`). */
 	readonly exit?: string;
+	/** The judgments were reused (a certificate or answer cache), not asked again. */
 	readonly cached?: boolean;
 }
 
@@ -141,26 +157,35 @@ export interface BoundedCompletion {
 export type BoundedCompletionFailureStatus = "canceled" | "timeout" | "failed" | "budget_exhausted";
 
 export interface BoundedCompletionOutcome {
+	/** Present when the executor settled; may coexist with `failure` when an abort raced the result. */
 	completion?: BoundedCompletion;
 	failure?: { status: BoundedCompletionFailureStatus; reasonCode: string; detail?: string };
 }
 
 export interface BoundedCompletionRequest {
+	/** Wall-clock budget in milliseconds; 0 disables. */
 	maxWallClockMs: number;
 	timers?: TimerPort;
+	/** External cancellation (e.g. session disposal). */
 	signal?: AbortSignal;
 	execute: (signal: AbortSignal) => Promise<BoundedCompletion>;
 }
 
+/**
+ * One structured judgment: the instructions, the program and the state as data. The program is the stable
+ * part of a judgment of its kind and comes first, so the request prefix through it can be cached.
+ */
 export interface StructuredJudgmentRequest {
 	readonly systemPrompt: string;
 	readonly program: string;
 	readonly state: string;
 }
 
+/** A language-model transport that returns the submitted arguments, or throws; it never invents them. */
 export interface LlmCompletionRunner {
 	readonly requestLifecycle?: true;
 	readonly requestBudget?: true;
+	/** Estimated state tokens one judgment can carry beside its instructions and answer. */
 	readonly maxStateTokens: number;
 	judge(
 		request: StructuredJudgmentRequest,
@@ -169,7 +194,9 @@ export interface LlmCompletionRunner {
 }
 
 export interface PlanRequestBoundOptions {
+	/** The caller's signal: its abort ends the request and propagates as a throw. */
 	readonly caller?: AbortSignal;
+	/** A wider bound (a whole review) that ends the request as expired. */
 	readonly deadline?: AbortSignal;
 	readonly timeoutMs?: number;
 	readonly timers?: TimerPort;

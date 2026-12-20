@@ -239,6 +239,8 @@ it("keeps bounded binary reads exact across growth, overflow and interrupted rea
 	await expect(readBoundedResponse({ body: overflowing }, 10)).rejects.toThrow("Response exceeds 10 bytes");
 	expect(cancel).toHaveBeenCalledOnce();
 	expect(overflowing.locked).toBe(false);
+	const upstream = Promise.withResolvers<void>();
+	cancel.mockReturnValueOnce(upstream.promise);
 	const interrupted = new ReadableStream<Uint8Array>({ cancel });
 	const controller = new AbortController();
 	const reading = readBoundedResponse({ body: interrupted }, 10, undefined, controller.signal);
@@ -246,4 +248,5 @@ it("keeps bounded binary reads exact across growth, overflow and interrupted rea
 	await expect(reading).rejects.toThrow("stopped");
 	expect(cancel).toHaveBeenCalledTimes(2);
 	expect(interrupted.locked).toBe(false);
+	upstream.reject(new Error("late cleanup failure"));
 });

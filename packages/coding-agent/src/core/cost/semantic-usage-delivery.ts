@@ -8,6 +8,7 @@ import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../../kernel/timer-port.ts";
 import { addUsage } from "../../kernel/usage.ts";
 import { MaintenanceUsageRetentionError, type UsageComponent } from "../../kernel/usage-components.ts";
+import type { SemanticOperationSpending } from "../../kernel/usage-delivery-contracts.ts";
 import {
 	type CompletionUsageRoute,
 	type HistoryUsageCall,
@@ -21,7 +22,7 @@ import {
 	type TypeSafeUsageReceipt,
 } from "../review/system-one-review-port.ts";
 import { priceCompletedUsage } from "../review/typesafe-usage.ts";
-import { parseTypeSafeUsageReceipt } from "../review/typesafe-usage-receipt-codec.ts";
+import { parseAccountingOrigin, parseTypeSafeUsageReceipt } from "../review/typesafe-usage-receipt-codec.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import type { AccountingOrigin } from "./accounting-evidence.ts";
 import { captureSessionAccountingOrigin } from "./accounting-origin.ts";
@@ -112,13 +113,7 @@ export interface SemanticUsageProjection {
 }
 
 export type SpendCounts = (spend: { readonly provider: string; readonly model: string }) => boolean;
-/** Original-session spending for one durable family of operations and one exact operation. */
-export interface SemanticOperationSpending {
-	readonly totalUsd: number;
-	readonly operationUsd: number;
-	/** Unknown charges or an unreadable baseline prevent admission of more spending. */
-	readonly unresolved: boolean;
-}
+export type { SemanticOperationSpending };
 
 /** What a discard does with a candidate's own file: removed, kept as evidence, or none (the candidate owns no file). */
 export type DiscardDisposition = "removed" | "kept" | "none";
@@ -177,8 +172,6 @@ export interface SessionSemanticUsageDelivery extends SystemOneUsageSink {
 	/** Attempts one last delivery, then releases the timers and listeners. The sidecar keeps what is not confirmed. */
 	dispose(): void;
 }
-
-/** Semantic usage delivery keeps at most 1024 held records in memory across reopen. */
 
 interface HeldReceipt {
 	readonly payload: TypeSafeUsageReceipt;
@@ -272,7 +265,7 @@ function unretained(
 /** Leases hand their unused slots back through this, so the owner's reservation count stays exact. */
 interface LeaseOwner {
 	assertCurrent(identity: SemanticUsageLedgerIdentity): void;
-	beginRequest(identity: SemanticUsageLedgerIdentity, request: UnresolvedUsageRequest): void;
+	beginRequest(identity: SemanticUsageLedgerIdentity, request: UnresolvedUsageRequest, phase?: "dispatched"): void;
 	cancelUndispatchedRequest(identity: SemanticUsageLedgerIdentity, requestId: string): void;
 	recordLease(identity: SemanticUsageLedgerIdentity, receipt: TypeSafeUsageReceipt): SemanticUsageOutcome;
 	returnSlots(count: number, route: SystemOneUsageRoute | undefined): void;
@@ -300,10 +293,10 @@ class SemanticUsageLease implements MaintenanceUsageLease {
 		this.identity = identity;
 		this.unused = slots;
 		this.route = route;
-		this.origin = Object.freeze({ ...origin });
+		this.origin = Object.freeze(origin);
 	}
 
-	beginRequest(request: UnresolvedUsageRequest): void {
+	beginRequest(request: UnresolvedUsageRequest, phase?: "dispatched"): void {
 		if (this.released || this.admitting || this.unused < 1 || this.requests.has(request.requestId))
 			throw new SystemOneUsageRefusal("No reserved usage slot is available for this request");
 		// Hold this slot separately while callbacks can release the lease's other unused slots.
@@ -311,22 +304,19 @@ class SemanticUsageLease implements MaintenanceUsageLease {
 		this.unused -= 1;
 		let transferred = false;
 		try {
-			this.owner.beginRequest(this.identity, {
-				...request,
-				route: this.route ?? request.route,
-				origin: this.origin,
-			});
+			const owned = { ...request, route: this.route ?? request.route, origin: this.origin };
+			this.owner.beginRequest(this.identity, owned, phase);
 			transferred = true;
-			if (this.released) {
+			if (this.released && phase !== "dispatched") {
 				this.owner.cancelUndispatchedRequest(this.identity, request.requestId);
 				throw new SystemOneUsageRefusal("The usage lease ended during request admission");
 			}
-			this.requests.add(request.requestId);
 		} finally {
 			this.admitting = false;
 			if (transferred || this.released) this.owner.returnSlots(1, this.route);
 			else this.unused += 1;
 		}
+		this.requests.add(request.requestId);
 	}
 
 	assertCurrent(): void {
@@ -344,7 +334,7 @@ class SemanticUsageLease implements MaintenanceUsageLease {
 	}
 
 	record(receipt: TypeSafeUsageReceipt): SystemOneUsageOutcome {
-		if (this.released) {
+		if (this.released && !this.requests.has(receipt.receiptId)) {
 			return { kind: "unretained", cause: "the usage lease was released before its response was recorded" };
 		}
 		if (!this.requests.delete(receipt.receiptId) && this.unused > 0) {
@@ -366,18 +356,13 @@ class SemanticUsageLease implements MaintenanceUsageLease {
 	}
 }
 
-/**
- * The single owner of one session manager's paid-usage delivery. Every paid response is retained in the session's
- * sidecar before its canonical row is appended, and its held record is released once the identical row is read back.
- * Journal writes are skipped while their operation is not ready; the ledger step never is. All state changes are
- * synchronous. Ledger listeners only schedule a microtask, and failed journal operations retry on one backoff alarm of the owner's port
- * timer, which is also the only wake-up while the journal is failing.
- *
- * Bounds: the journal holds at most 1024 records on disk (refused as capacity past that). In memory the held set can reach
- * 2048: a recovery adopts up to 1024 journal records beside up to 1024 obligations admitted while the journal was unreadable.
- */
+/** Live journals only. Several managers can briefly own the same file during session replacement. */
+const journalOwners = new Set<SemanticUsageDelivery>();
+
+/** Retains each paid receipt until its identical ledger row is confirmed. Retry uses the session clock. */
 class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner {
 	private readonly capture: () => AccountingOrigin;
+	private readonly currentManagerOwner: () => SemanticUsageDelivery | undefined;
 	private readonly ledger: SemanticUsageLedgerPort;
 	/** The `semantic-usage` owner's port: the retry backoff waits on the session's clock, never on the global timers. */
 	readonly timers: TimerPort;
@@ -426,11 +411,17 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 	private deferredHandoff: ((disposition: DiscardDisposition) => void) | undefined;
 	private overflow: { usage: Usage; reports: number } | undefined;
 
-	constructor(ledger: SemanticUsageLedgerPort, timers: TimerPort, capture?: () => AccountingOrigin) {
+	constructor(
+		ledger: SemanticUsageLedgerPort,
+		timers: TimerPort,
+		capture: () => AccountingOrigin,
+		currentManagerOwner: () => SemanticUsageDelivery | undefined,
+	) {
 		this.ledger = ledger;
 		this.timers = timers;
 		this.bound = ledger.identity();
-		this.capture = capture ?? (() => ({ sessionId: this.bound.sessionId }));
+		this.capture = capture;
+		this.currentManagerOwner = currentManagerOwner;
 		this.boundSlot = journalSlotOf(this.bound);
 		if (this.bound.persisted)
 			this.unsubscribers.push(
@@ -463,6 +454,7 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		// Recovery runs before this owner can take any paid work. A persisted session with an unsafe id still gets the ledger
 		// step (its rows are confirmed); it only has no journal copy.
 		if (this.bound.persisted) this.runReconcile();
+		if (this.boundSlot) journalOwners.add(this);
 	}
 
 	get disposed(): boolean {
@@ -473,12 +465,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		return captureSummarySpendIdentity(this.ledger, this.bound, this.isDisposed);
 	}
 
-	/**
-	 * Paid work is refused once held plus reserved reaches 1022 (1024 minus one evaluation's three slots): the held set counts
-	 * unretained reports too. Otherwise it refuses only when the owner has ended, or
-	 * when the session identity moved on. An unreadable or unwritable journal never refuses: its receipts are disclosed as
-	 * unretained, and the owner keeps retrying the journal.
-	 */
 	captureOrigin(): AccountingOrigin {
 		return Object.freeze({ ...this.capture() });
 	}
@@ -508,7 +494,9 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			);
 		}
 		const identity = this.ledger.identity();
-		if (origin.sessionId !== identity.sessionId)
+		const normalized = parseAccountingOrigin(origin);
+		if (!normalized) throw new SystemOneUsageRefusal("Invalid System One usage origin");
+		if (normalized.sessionId !== identity.sessionId)
 			throw new SystemOneUsageRefusal("System One usage origin belongs to a different session");
 		if (!sameIdentity(identity, this.bound))
 			throw new SystemOneUsageRefusal("System One usage cannot be recorded: the session identity changed");
@@ -538,7 +526,7 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		}
 		this.reserved += maxResponses;
 		if (route === "history_summary") this.historyReserved += maxResponses;
-		return new SemanticUsageLease(this, identity, maxResponses, origin, route);
+		return new SemanticUsageLease(this, identity, maxResponses, normalized, route);
 	}
 
 	returnSlots(count: number, route: SystemOneUsageRoute | undefined): void {
@@ -559,40 +547,50 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		return ids.size;
 	}
 
-	beginRequest(identity: SemanticUsageLedgerIdentity, request: UnresolvedUsageRequest): void {
-		this.assertCurrent(identity);
+	beginRequest(identity: SemanticUsageLedgerIdentity, request: UnresolvedUsageRequest, phase?: "dispatched"): void {
+		const reservation = parseUnresolvedUsageRequest(request);
 		if (
-			!parseUnresolvedUsageRequest(request) ||
+			!sameIdentity(identity, this.bound) ||
+			!reservation ||
 			request.origin.sessionId !== identity.sessionId ||
 			this.unresolved.has(request.requestId)
 		)
 			throw new SystemOneUsageRefusal("Request usage identity is invalid or no longer active");
-		const slot = journalSlotOf(identity);
-		if (identity.persisted && !slot) throw new SystemOneUsageRefusal("Request usage has no durable journal");
-		this.ledger.materialize();
-		// Persistence listeners can synchronously replace or end the originating session.
-		this.assertCurrent(identity);
-		if (this.boundSlot)
-			this.writeJournal(
-				"retain",
-				this.boundSlot,
-				(current) => {
-					const base = current ?? emptyJournal(this.boundSlot!, request.startedAt);
-					if (
-						base.records.some((record) => record.reportId === request.requestId) ||
-						base.unresolved?.some((other) => other.requestId === request.requestId)
-					)
-						throw new SystemOneUsageRefusal("Request usage identity is already retained");
-					return { ...base, updatedAt: request.startedAt, unresolved: [...(base.unresolved ?? []), request] };
-				},
-				undefined,
-			);
-		this.unresolved.set(request.requestId, structuredClone(request));
+		let memoryOnly = false;
+		try {
+			this.assertCurrent(identity);
+			if (identity.persisted && !this.boundSlot)
+				throw new SystemOneUsageRefusal("Request usage has no durable journal");
+			this.ledger.materialize();
+			// Persistence listeners can synchronously replace or end the originating session.
+			this.assertCurrent(identity);
+			if (this.boundSlot)
+				this.writeJournal(
+					"retain",
+					this.boundSlot,
+					(current) => {
+						const base = current ?? emptyJournal(this.boundSlot!, request.startedAt);
+						if (
+							base.records.some((record) => record.reportId === request.requestId) ||
+							base.unresolved?.some((other) => other.requestId === request.requestId)
+						)
+							throw new SystemOneUsageRefusal("Request usage identity is already retained");
+						return { ...base, updatedAt: request.startedAt, unresolved: [...(base.unresolved ?? []), request] };
+					},
+					undefined,
+				);
+		} catch (error) {
+			if (phase !== "dispatched") throw error;
+			// Work already sent stays visible even if its journal cannot be written.
+			memoryOnly = true;
+		}
+		this.unresolved.set(request.requestId, reservation);
+		if (memoryOnly) this.reportUnresolvedRequest(request.requestId, true);
 		this.revision += 1;
 		this.notifySpending();
 		try {
-			// Journal recovery and spending listeners can invalidate admission after the write.
-			this.assertCurrent(identity);
+			// Listeners can invalidate admission, but a request already on the wire cannot be retired as unsent.
+			if (phase !== "dispatched") this.assertCurrent(identity);
 		} catch (error) {
 			try {
 				this.cancelUndispatchedRequest(identity, request.requestId);
@@ -681,12 +679,12 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		);
 	}
 
-	reportUnresolvedRequest(requestId: string): void {
+	reportUnresolvedRequest(requestId: string, memoryOnly = false): void {
 		if (!this.unresolved.has(requestId) || this.warnedRequests.has(requestId)) return;
 		this.warnedRequests.add(requestId);
 		try {
 			this.warn(
-				`Provider request ${requestId} ended locally with usage still unknown; its original accounting identity is retained${this.boundSlot ? " in the session journal" : " in memory only"}.`,
+				`Provider request ${requestId} ended locally with usage still unknown; its original accounting identity is retained${this.boundSlot && !memoryOnly ? " in the session journal" : " in memory only"}.`,
 			);
 		} catch {
 			// A host diagnostic callback cannot discard a retained accounting obligation.
@@ -972,6 +970,7 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			this.runReconcile();
 		} finally {
 			this.isDisposed = true;
+			journalOwners.delete(this);
 			for (const off of this.unsubscribers.splice(0)) off();
 			this.meterCancelledRequests.clear();
 			this.retryTimer = this.clearTimer(this.retryTimer);
@@ -1042,6 +1041,19 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 	private recordReceipt(identity: SemanticUsageLedgerIdentity, receipt: TypeSafeUsageReceipt): SemanticUsageOutcome {
 		const request = this.unresolved.get(receipt.receiptId);
 		if (request && !requestMatchesReceipt(request, receipt)) return this.conflict(receipt);
+		if (request && this.isDisposed) {
+			// Reopened managers share a persisted identity. In memory only the same manager is eligible.
+			const owners = identity.persisted ? [...journalOwners].reverse() : [this.currentManagerOwner()];
+			for (const owner of owners) {
+				if (!owner || owner.disposed || !sameIdentity(identity, owner.bound)) continue;
+				if (!sameIdentity(identity, owner.ledger.identity())) continue;
+				const pending = owner.unresolved.get(receipt.receiptId);
+				if (pending && (pending.undispatched || !sameUnresolvedRequest(request, pending))) continue;
+				if (owner.ledger.findCanonical(receipt.receiptId)?.conflictingDuplicate) return owner.conflict(receipt);
+				if (pending || !identity.persisted) return owner.recordLease(identity, receipt);
+				if (owner.hasUsageReceipt(receipt.receiptId)) return owner.confirm(receipt);
+			}
+		}
 		const report = semanticUsageReportOf(receipt);
 		if (
 			receipt.summaryAccounting !== undefined &&
@@ -1776,12 +1788,7 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		);
 	}
 
-	/**
-	 * The kernel fences the manager on a failed write, whichever entry made it. The fence is one fact for the session and is
-	 * told once. Retained receipts held before it still carry the earlier deferred wording, so they are told the fence now.
-	 * `steppingId` is the receipt whose step found or caused the fence: its caller (or the reconcile pass) tells it with its own
-	 * pending outcome, so it is not told again here. Nothing is emitted when no other retained receipt is held.
-	 */
+	/** Warn once for each held usage route affected by the failed write. Its own pending outcome reports the current receipt. */
 	private noteLedgerFence(steppingId?: string): void {
 		if (this.fenceCause !== undefined) return;
 		this.fenceCause = UNCERTAIN_LEDGER_CAUSE;
@@ -1821,45 +1828,33 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 
 const deliveries = new WeakMap<SessionManager, SemanticUsageDelivery>();
 
-/**
- * The one usage owner of a session manager. The reviewer, the admission path and the session share it, so a session
- * has one owner; a disposed owner is replaced by a fresh one that recovers the same journal.
- */
+/** A fresh owner recovers the disposed session's journal and inherits its retry clock. */
 export function sessionSemanticUsageOf(manager: SessionManager, timers?: TimerPort): SessionSemanticUsageDelivery {
 	const existing = deliveries.get(manager);
 	if (existing && !existing.disposed) return existing;
-	// A replacement keeps its disposed owner's clock: a caller without a port never moves the retry to the system clock.
 	const delivery = new SemanticUsageDelivery(
 		createSessionManagerLedgerPort(manager),
 		timers ?? existing?.timers ?? SYSTEM_TIMER_PORT,
 		() => captureSessionAccountingOrigin(manager),
+		() => deliveries.get(manager),
 	);
 	deliveries.set(manager, delivery);
 	return delivery;
 }
 
-/**
- * Disposes a discarded session's owner (idempotent): its final reconcile runs here, so the runtime decides the session file
- * only after it. Never creates an owner.
- */
+/** Each discard step addresses only the existing owner. Final reconciliation precedes the file decision. */
 export function disposeDiscardedSessionUsage(manager: SessionManager): void {
 	deliveries.get(manager)?.dispose();
 }
 
-/** Produces a discarded session's routed handoff with the runtime's file decision. Never creates an owner. */
 export function finishDiscardedSessionUsage(manager: SessionManager, disposition: DiscardDisposition): void {
 	deliveries.get(manager)?.emitDiscardHandoff(disposition);
 }
 
-/** Releases a discarded session's owner from the route once its warnings are taken. Never creates an owner. */
 export function releaseDiscardedSessionUsage(manager: SessionManager): void {
 	deliveries.get(manager)?.detachDiagnostics();
 }
 
-/**
- * Routes a discarded session's owner warnings (its dispose handoff, and any buffered before the route) to `warn`. Never
- * creates an owner: a session that never had one has no warnings to route, and creating one would recover the journal again.
- */
 export function routeDiscardedSessionUsage(manager: SessionManager, warn: (message: string) => void): void {
 	deliveries.get(manager)?.routeDiscardedWarnings(warn);
 }

@@ -49,16 +49,40 @@ export interface ComparisonTableOptions extends ChartCommonOptions {
 	readonly alignRight?: readonly boolean[];
 }
 
-function clampWidth(width?: number, fallback = 80): number {
-	return Math.max(24, Math.floor(Number.isFinite(width) && width ? width : fallback));
+// Width comes from tool arguments and determines both the sampling array and the plot grid.
+export function clampChartWidth(width?: number): number {
+	return Math.max(24, Math.min(512, Math.floor(Number.isFinite(width) && width ? width : 80)));
 }
 
-function finite(value: number): number {
-	return Number.isFinite(value) ? value : 0;
+function valueRange(values: readonly number[]): [number, number] {
+	let min = values[0] ?? 0;
+	let max = values[0] ?? 1;
+	for (const value of values) {
+		if (!Number.isFinite(value)) throw new Error("Chart values must be finite numbers.");
+		min = Math.min(min, value);
+		max = Math.max(max, value);
+	}
+	if (!Number.isFinite(max - min)) throw new Error("Chart range is too large.");
+	return [min, max];
 }
 
-function fmtNum(value: number, unit = ""): string {
-	const v = finite(value);
+function maxMagnitude(values: readonly number[]): number {
+	const [min, max] = valueRange(values);
+	return Math.max(Math.abs(min), Math.abs(max)) || 1;
+}
+
+function labelWidth(label: string): number {
+	if (typeof label !== "string") throw new Error("Chart labels must be strings.");
+	return visibleWidth(label);
+}
+
+function widest(labels: readonly string[], limit: number): number {
+	let width = 0;
+	for (const label of labels) width = Math.max(width, labelWidth(label));
+	return Math.min(limit, width);
+}
+
+function fmtNum(v: number, unit = ""): string {
 	const formatted = Number.isInteger(v)
 		? String(v)
 		: Math.abs(v) >= 100
@@ -71,7 +95,11 @@ function fmtNum(value: number, unit = ""): string {
 
 function fitText(text: string, maxCols: number): string {
 	if (maxCols <= 0) return "";
-	return visibleWidth(text) <= maxCols ? text : truncateToWidth(text, maxCols, "…");
+	return labelWidth(text) <= maxCols ? text : truncateToWidth(text, maxCols, "…");
+}
+
+function noData(title: string | undefined, width: number): string {
+	return title ? `${fitText(title, width)}\n(no data)` : "(no data)";
 }
 
 function padRight(text: string, cols: number): string {
@@ -104,24 +132,21 @@ function barFill(ratio: number, maxCols: number): string {
 
 /** Renders a horizontal Unicode bar chart bounded to `options.width`. */
 export function renderBarChart(items: readonly BarChartDatum[], options: ChartCommonOptions = {}): string {
-	if (items.length === 0) return options.title ? `${options.title}\n(no data)` : "(no data)";
-	const width = clampWidth(options.width);
+	const width = clampChartWidth(options.width);
+	if (items.length === 0) return noData(options.title, width);
 	const lines: string[] = [];
 	if (options.title) lines.push(fitText(options.title, width));
-	const values = items.map((d) => finite(d.value));
-	const maxVal = Math.max(0, ...values.map((v) => Math.abs(v))) || 1;
+	const values = items.map((d) => d?.value);
+	const maxVal = maxMagnitude(values);
 	const formattedValues = values.map((v, i) => {
 		const base = fmtNum(v, options.unit);
 		return items[i]!.note ? `${base} ${items[i]!.note}` : base;
 	});
-	const labelCol = Math.min(
-		Math.max(6, Math.floor(width * 0.3)),
-		Math.max(...items.map((d) => visibleWidth(d.label))),
+	const labelCol = widest(
+		items.map((d) => d.label),
+		Math.floor(width * 0.3),
 	);
-	const valCol = Math.min(
-		Math.max(4, Math.floor(width * 0.25)),
-		Math.max(...formattedValues.map((v) => visibleWidth(v))),
-	);
+	const valCol = widest(formattedValues, Math.floor(width * 0.25));
 	const barWidth = Math.max(6, width - labelCol - valCol - 4);
 	for (let i = 0; i < items.length; i++) {
 		const ratio = Math.abs(values[i]!) / maxVal;
@@ -139,26 +164,32 @@ export function renderGroupedBarChart(
 	series: readonly GroupedBarSeries[],
 	options: ChartCommonOptions = {},
 ): string {
-	if (labels.length === 0 || series.length === 0) return options.title ? `${options.title}\n(no data)` : "(no data)";
-	const width = clampWidth(options.width);
+	const width = clampChartWidth(options.width);
+	if (labels.length === 0 || series.length === 0) return noData(options.title, width);
+	if (series.some((s) => !Array.isArray(s?.values) || s.values.length !== labels.length))
+		throw new Error("Each series needs one value per label.");
+	const maxVal = maxMagnitude(series.flatMap((s) => s.values));
 	const lines: string[] = [];
 	if (options.title) lines.push(fitText(options.title, width));
 	const legend = series.map((s, idx) => `${paint("■", idx, options.color)} ${s.name}`).join("  ");
 	lines.push(fitText(legend, width));
-	const maxVal = Math.max(0, ...series.flatMap((s) => s.values.map((v) => Math.abs(finite(v))))) || 1;
-	const labelCol = Math.min(Math.max(6, Math.floor(width * 0.28)), Math.max(...labels.map((l) => visibleWidth(l))));
-	const seriesCol = Math.min(12, Math.max(...series.map((s) => visibleWidth(s.name))));
+	const labelCol = widest(labels, Math.floor(width * 0.28));
+	const seriesCol = widest(
+		series.map((s) => s.name),
+		Math.min(12, Math.floor(width * 0.2)),
+	);
 	const prefixCol = labelCol + 1 + seriesCol;
 	const valCol = 10;
-	const barWidth = Math.max(6, width - prefixCol - valCol - 3);
+	const barWidth = Math.max(3, width - prefixCol - valCol - 3);
 	for (let r = 0; r < labels.length; r++) {
 		for (let s = 0; s < series.length; s++) {
-			const val = finite(series[s]!.values[r] ?? 0);
+			const val = series[s]!.values[r]!;
 			const groupLabel = s === 0 ? padRight(labels[r]!, labelCol) : " ".repeat(labelCol);
 			const sLabel = padRight(series[s]!.name, seriesCol);
 			const bar = barFill(Math.abs(val) / maxVal, barWidth);
+			const value = fitText(fmtNum(val, options.unit), width - prefixCol - barWidth - 2);
 			lines.push(
-				`${groupLabel} ${dim(sLabel, options.color)}${dim("│", options.color)}${paint(padRight(bar, barWidth), s, options.color)} ${fmtNum(val, options.unit)}`,
+				`${groupLabel} ${dim(sLabel, options.color)}${dim("│", options.color)}${paint(padRight(bar, barWidth), s, options.color)} ${value}`,
 			);
 		}
 		if (r < labels.length - 1) lines.push("");
@@ -168,21 +199,19 @@ export function renderGroupedBarChart(
 
 /** Renders a compact single-line Unicode sparkline using eighth-height block characters. */
 export function renderSparkline(values: readonly number[], options: SparklineOptions = {}): string {
-	if (values.length === 0) return options.label ? `${options.label}: (no data)` : "(no data)";
-	const width = clampWidth(options.width);
-	const clean = values.map(finite);
-	const min = Math.min(...clean);
-	const max = Math.max(...clean);
+	const width = clampChartWidth(options.width);
+	if (values.length === 0) return options.label ? fitText(`${options.label}: (no data)`, width) : "(no data)";
+	const [min, max] = valueRange(values);
 	const span = max - min;
-	const prefix = options.label ? `${options.label} ` : "";
-	const suffix = options.showRange ? ` [${fmtNum(min)}..${fmtNum(max)}]` : "";
+	const suffix = options.showRange ? fitText(` [${fmtNum(min)}..${fmtNum(max)}]`, width - 1) : "";
+	const prefix = options.label ? fitText(`${options.label} `, width - visibleWidth(suffix) - 1) : "";
 	const avail = Math.max(1, width - visibleWidth(prefix) - visibleWidth(suffix));
 	const sampled =
-		clean.length <= avail
-			? clean
+		values.length <= avail
+			? values
 			: Array.from({ length: avail }, (_, i) => {
-					const idx = Math.round((i / Math.max(1, avail - 1)) * (clean.length - 1));
-					return clean[idx]!;
+					const idx = Math.round((i / Math.max(1, avail - 1)) * (values.length - 1));
+					return values[idx]!;
 				});
 	const chars = sampled
 		.map((v) => {
@@ -199,21 +228,22 @@ export function renderSparkline(values: readonly number[], options: SparklineOpt
 
 /** Renders a multi-row Unicode line plot sampled to fit `options.width` and `options.height`. */
 export function renderLineChart(values: readonly number[], options: LineChartOptions = {}): string {
-	if (values.length === 0) return options.title ? `${options.title}\n(no data)` : "(no data)";
-	const width = clampWidth(options.width);
-	const height = Math.max(4, Math.min(20, Math.floor(options.height ?? 8)));
-	const clean = values.map(finite);
-	const min = Math.min(...clean);
-	const max = Math.max(...clean);
+	const width = clampChartWidth(options.width);
+	if (values.length === 0) return noData(options.title, width);
+	const height = Math.max(4, Math.min(20, Math.floor(Number.isFinite(options.height) ? options.height! : 8)));
+	const [min, max] = valueRange(values);
 	const span = max - min || 1;
-	const yLabelW = Math.max(visibleWidth(fmtNum(max, options.unit)), visibleWidth(fmtNum(min, options.unit)), 4);
-	const plotW = Math.max(8, width - yLabelW - 2);
+	const yLabelW = Math.min(
+		width - 10,
+		Math.max(visibleWidth(fmtNum(max, options.unit)), visibleWidth(fmtNum(min, options.unit)), 4),
+	);
+	const plotW = width - yLabelW - 2;
 	const sampled = Array.from({ length: plotW }, (_, x) => {
-		const pos = clean.length === 1 ? 0 : (x / Math.max(1, plotW - 1)) * (clean.length - 1);
+		const pos = (x / (plotW - 1)) * (values.length - 1);
 		const lo = Math.floor(pos);
-		const hi = Math.min(clean.length - 1, Math.ceil(pos));
+		const hi = Math.min(values.length - 1, Math.ceil(pos));
 		const t = pos - lo;
-		return clean[lo]! * (1 - t) + clean[hi]! * t;
+		return values[lo]! * (1 - t) + values[hi]! * t;
 	});
 	const grid: string[][] = Array.from({ length: height }, () => Array(plotW).fill(" "));
 	let prevRow: number | undefined;
@@ -239,13 +269,13 @@ export function renderLineChart(values: readonly number[], options: LineChartOpt
 				: r === height - 1
 					? fmtNum(min, options.unit)
 					: r === Math.floor(height / 2)
-						? fmtNum((max + min) / 2, options.unit)
+						? fmtNum(max / 2 + min / 2, options.unit)
 						: "";
 		lines.push(`${padLeft(yVal, yLabelW)} ${dim("│", options.color)}${paint(grid[r]!.join(""), 0, options.color)}`);
 	}
 	lines.push(`${" ".repeat(yLabelW)} ${dim(`└${"─".repeat(plotW)}`, options.color)}`);
 	if (options.labels && options.labels.length >= 2) {
-		const first = fitText(options.labels[0]!, Math.floor(plotW / 2));
+		const first = fitText(options.labels[0]!, Math.floor((plotW - 1) / 2));
 		const last = fitText(options.labels[options.labels.length - 1]!, Math.floor(plotW / 2));
 		const gap = Math.max(1, plotW - visibleWidth(first) - visibleWidth(last));
 		lines.push(`${" ".repeat(yLabelW + 2)}${first}${" ".repeat(gap)}${last}`);
@@ -260,22 +290,23 @@ export function renderHeatmap(
 	matrix: readonly (readonly number[])[],
 	options: HeatmapOptions = {},
 ): string {
-	if (rows.length === 0 || cols.length === 0) return options.title ? `${options.title}\n(no data)` : "(no data)";
-	const width = clampWidth(options.width);
-	const flat = matrix.flat().map(finite);
-	const min = flat.length ? Math.min(...flat) : 0;
-	const max = flat.length ? Math.max(...flat) : 1;
+	const width = clampChartWidth(options.width);
+	if (rows.length === 0 || cols.length === 0) return noData(options.title, width);
+	if (matrix.length !== rows.length || matrix.some((row) => !Array.isArray(row) || row.length !== cols.length))
+		throw new Error("Heatmap matrix dimensions must match the row and column labels.");
+	const [min, max] = valueRange(matrix.flat());
 	const span = max - min || 1;
-	const rowLabelW = Math.min(Math.max(4, Math.floor(width * 0.25)), Math.max(...rows.map((r) => visibleWidth(r))));
-	const cellW = Math.max(3, Math.min(options.showValues ? 7 : 4, Math.floor((width - rowLabelW - 2) / cols.length)));
+	const rowLabelW = widest(rows, Math.floor(width * 0.25));
+	const visibleCols = cols.slice(0, Math.floor((width - rowLabelW) / 4));
+	const cellW = Math.min(options.showValues ? 7 : 4, Math.floor((width - rowLabelW) / visibleCols.length) - 1);
 	const lines: string[] = [];
 	if (options.title) lines.push(fitText(options.title, width));
-	const header = `${" ".repeat(rowLabelW)} ${cols.map((c) => padLeft(c, cellW)).join(" ")}`;
+	const header = `${" ".repeat(rowLabelW)} ${visibleCols.map((c) => padLeft(c, cellW)).join(" ")}`;
 	lines.push(fitText(header, width));
 	for (let r = 0; r < rows.length; r++) {
 		const cells: string[] = [];
-		for (let c = 0; c < cols.length; c++) {
-			const val = finite(matrix[r]?.[c] ?? 0);
+		for (let c = 0; c < visibleCols.length; c++) {
+			const val = matrix[r]![c]!;
 			const norm = Math.max(0, Math.min(1, (val - min) / span));
 			const shade = HEAT_SHADES[Math.min(HEAT_SHADES.length - 1, Math.round(norm * (HEAT_SHADES.length - 1)))]!;
 			const text = options.showValues ? padLeft(fmtNum(val), cellW) : shade.repeat(cellW);
@@ -284,7 +315,13 @@ export function renderHeatmap(
 		}
 		lines.push(`${padRight(rows[r]!, rowLabelW)} ${cells.join(" ")}`);
 	}
-	lines.push(dim(`scale: ${fmtNum(min, options.unit)} (low) → ${fmtNum(max, options.unit)} (high)`, options.color));
+	if (visibleCols.length < cols.length) lines.push(`… ${cols.length - visibleCols.length} more columns`);
+	lines.push(
+		dim(
+			fitText(`scale: ${fmtNum(min, options.unit)} (low) → ${fmtNum(max, options.unit)} (high)`, width),
+			options.color,
+		),
+	);
 	return lines.join("\n");
 }
 
@@ -294,16 +331,18 @@ export function renderComparisonTable(
 	rows: readonly (readonly (string | number)[])[],
 	options: ComparisonTableOptions = {},
 ): string {
-	if (headers.length === 0) return options.title ? `${options.title}\n(no data)` : "(no data)";
-	const width = clampWidth(options.width);
-	const colCount = headers.length;
+	const width = clampChartWidth(options.width);
+	if (headers.length === 0) return noData(options.title, width);
+	const visibleHeaders = headers.slice(0, Math.floor((width - 1) / 6));
+	const colCount = visibleHeaders.length;
+	if (rows.some((row) => !Array.isArray(row))) throw new Error("Table rows must be arrays.");
 	const strRows = rows.map((row) =>
 		Array.from({ length: colCount }, (_, c) => {
 			const cell = row[c];
-			return cell === undefined ? "" : typeof cell === "number" ? fmtNum(cell) : cell;
+			return typeof cell === "number" ? fmtNum(cell) : String(cell ?? "");
 		}),
 	);
-	const widths = headers.map((h, c) => Math.max(visibleWidth(h), ...strRows.map((r) => visibleWidth(r[c]!)), 2));
+	const widths = visibleHeaders.map((h, c) => Math.max(widest([h, ...strRows.map((r) => r[c]!)], width), 2));
 	const overhead = colCount * 3 + 1;
 	let total = widths.reduce((a, b) => a + b, 0) + overhead;
 	while (total > width) {
@@ -313,18 +352,20 @@ export function renderComparisonTable(
 		widths[maxIdx] = widths[maxIdx]! - 1;
 		total--;
 	}
-	const isRight = (c: number) =>
-		options.alignRight?.[c] ?? (strRows.length > 0 && rows.every((r) => typeof r[c] === "number"));
+	const rightAligned = visibleHeaders.map(
+		(_, c) => options.alignRight?.[c] ?? (strRows.length > 0 && rows.every((r) => typeof r[c] === "number")),
+	);
 	const border = (left: string, mid: string, right: string) =>
 		`${left}${widths.map((w) => "─".repeat(w + 2)).join(mid)}${right}`;
 	const renderRow = (cells: readonly string[]) =>
-		`│ ${cells.map((cell, c) => (isRight(c) ? padLeft(cell, widths[c]!) : padRight(cell, widths[c]!))).join(" │ ")} │`;
+		`│ ${cells.map((cell, c) => (rightAligned[c] ? padLeft(cell, widths[c]!) : padRight(cell, widths[c]!))).join(" │ ")} │`;
 	const out: string[] = [];
 	if (options.title) out.push(fitText(options.title, width));
 	out.push(dim(border("┌", "┬", "┐"), options.color));
-	out.push(renderRow(headers));
+	out.push(renderRow(visibleHeaders));
 	out.push(dim(border("├", "┼", "┤"), options.color));
 	for (const row of strRows) out.push(renderRow(row));
 	out.push(dim(border("└", "┴", "┘"), options.color));
+	if (colCount < headers.length) out.push(`… ${headers.length - colCount} more columns`);
 	return out.join("\n");
 }

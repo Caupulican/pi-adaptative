@@ -356,6 +356,7 @@ export function parseOrchestrationProfile(value: unknown, sourcePath?: string): 
 			"toolNames",
 			"readOnly",
 			"shellReadOnly",
+			"preserveExecutionCeiling",
 			"workspacePath",
 			"writePaths",
 			"readPaths",
@@ -441,6 +442,7 @@ export function parseOrchestrationProfile(value: unknown, sourcePath?: string): 
 		(value.reportsProgress !== undefined && typeof value.reportsProgress !== "boolean") ||
 		(value.reportsLeaderActions !== undefined && (value.reportsLeaderActions !== true || value.readOnly !== true)) ||
 		(value.shellReadOnly !== undefined && typeof value.shellReadOnly !== "boolean") ||
+		(value.preserveExecutionCeiling !== undefined && value.preserveExecutionCeiling !== true) ||
 		(value.workspacePath !== undefined && typeof value.workspacePath !== "string") ||
 		(value.writePaths !== undefined && !isStringArray(value.writePaths, MAX_WORKER_AUTHORITY_PATH_LENGTH)) ||
 		(value.readPaths !== undefined && !isStringArray(value.readPaths, MAX_WORKER_AUTHORITY_PATH_LENGTH)) ||
@@ -472,6 +474,7 @@ export function parseOrchestrationProfile(value: unknown, sourcePath?: string): 
 		toolNames: value.toolNames,
 		...(value.readOnly === true ? { readOnly: true } : {}),
 		...(value.shellReadOnly === true ? { shellReadOnly: true } : {}),
+		...(value.preserveExecutionCeiling === true ? { preserveExecutionCeiling: true } : {}),
 		...(typeof value.workspacePath === "string" ? { workspacePath: value.workspacePath } : {}),
 		...(Array.isArray(value.writePaths) && value.writePaths.length > 0 ? { writePaths: value.writePaths } : {}),
 		// An empty read scope is a scope (it reads nothing), so only an absent field is left out.

@@ -4,8 +4,9 @@ import type {
 	OpenAICodexConsumeRateLimitResetResult,
 	OpenAICodexRateLimitResetCredits,
 } from "@caupulican/pi-ai";
-import type { Component, TUI } from "@caupulican/pi-tui";
+import type { TUI } from "@caupulican/pi-tui";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { AgentSession } from "../src/core/agent-session.ts";
 import {
 	englishText,
 	interfaceText,
@@ -13,8 +14,10 @@ import {
 	setInterfaceLanguage,
 } from "../src/core/language/interface-text.ts";
 import type { AccountUsageMonitor } from "../src/core/provider-admission/account-usage-monitor.ts";
+import { AuthStorage } from "../src/core/storage/auth-storage.ts";
 import { UsageActionSelectorComponent } from "../src/modes/interactive/components/usage-action-selector.ts";
 import { WorkbenchPane } from "../src/modes/interactive/components/workbench-pane.ts";
+import { prepareSelector } from "../src/modes/interactive/editor-overlay-host.ts";
 import {
 	handleUsageMenuCommand,
 	type OpenAICodexUsageResetClient,
@@ -43,22 +46,45 @@ const CODEX_MODEL = {
 	maxTokens: 16_384,
 } as unknown as Model<"openai-codex-responses">;
 
+const credits: OpenAICodexRateLimitResetCredits = {
+	availableCount: 1,
+	credits: [
+		{
+			id: "credit-1",
+			status: "available",
+			resetType: "codex_rate_limits",
+			grantedAt: "2026-12-01T00:00:00Z",
+		},
+	],
+};
+
 function createHostHarness() {
-	let currentOverlay: { component: Component; focus: Component; onSuperseded?: () => void } | null = null;
+	let currentOverlay: NonNullable<ReturnType<typeof prepareSelector>> | null = null;
 	const statuses: string[] = [];
 	const errors: string[] = [];
 	const noteSubscriptionUsageReset = vi.fn();
+	const authStorage = AuthStorage.inMemory();
+	const useAccount = (accountId: string) =>
+		authStorage.set(CODEX_MODEL.provider, {
+			type: "oauth",
+			accountId,
+			access: `synthetic-${accountId}`,
+			refresh: "synthetic",
+			expires: Date.now() + 3_600_000,
+		});
+	useAccount("A");
 
 	const host: UsageCommandHost = {
+		isCurrent: () => true,
 		modelRegistry: {
 			getAll: () => [CODEX_MODEL],
-			getApiKeyForProvider: async () => "oauth-token-1",
+			getApiKeyForProvider: async () => {
+				const credential = authStorage.get(CODEX_MODEL.provider);
+				return credential?.type === "oauth" ? credential.access : undefined;
+			},
 			isUsingOAuth: () => true,
 			isUsingSubscription: () => true,
-			authStorage: {
-				get: () => undefined,
-				getOAuthRequestHeaders: () => undefined,
-			},
+			authStorage,
 		} as unknown as UsageCommandHost["modelRegistry"],
 		session: {
 			sessionId: "sess-1",
@@ -82,15 +108,13 @@ function createHostHarness() {
 		usageMonitor: {} as AccountUsageMonitor,
 		ui: { requestRender: vi.fn() } as unknown as TUI,
 		showSelector: vi.fn((create) => {
-			if (currentOverlay) {
-				currentOverlay.onSuperseded?.();
+			currentOverlay?.onUnmount();
+			const mounted = prepareSelector(create, () => {
+				if (currentOverlay !== mounted) return;
 				currentOverlay = null;
-			}
-			const done = () => {
-				if (currentOverlay === created) currentOverlay = null;
-			};
-			const created = create(done);
-			currentOverlay = created;
+				mounted?.onUnmount();
+			});
+			currentOverlay = mounted ?? null;
 		}),
 		showStatus: (msg) => statuses.push(msg),
 		showError: (msg) => errors.push(msg),
@@ -109,6 +133,15 @@ function createHostHarness() {
 		errors,
 		noteSubscriptionUsageReset,
 		sendInput,
+		useAccount,
+		confirmReset: async (client: OpenAICodexUsageResetClient) => {
+			handleUsageMenuCommand(host, "/usage reset", client);
+			await flushMicrotasks();
+			expect(currentOverlay?.component).toBeInstanceOf(UsageActionSelectorComponent);
+			sendInput("\r");
+			sendInput("\x1b[A");
+			sendInput("\r");
+		},
 		getOverlay: () => currentOverlay,
 		mountReplacementOverlay: () => {
 			host.showSelector(() => ({
@@ -123,20 +156,31 @@ function flushMicrotasks(): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+it("keeps the SDK's immediate reset and refuses a delayed reset for a previous account", () => {
+	const { host, useAccount } = createHostHarness();
+	const exhaustion = vi.fn();
+	const clear = vi.fn();
+	const wake = vi.fn();
+	const session = Object.assign(Object.create(AgentSession.prototype) as AgentSession, {
+		_modelRegistry: host.modelRegistry,
+		_foregroundRecovery: { clearProviderExhaustion: exhaustion },
+		_providerLimitStore: { clear },
+		_usageReset: { noteUsageReset: wake },
+	});
+	useAccount("B");
+	session.noteSubscriptionUsageReset(CODEX_MODEL.provider, "openai-codex#A");
+	expect(exhaustion).not.toHaveBeenCalled();
+	expect(clear).not.toHaveBeenCalled();
+	expect(wake).not.toHaveBeenCalled();
+	session.noteSubscriptionUsageReset(CODEX_MODEL.provider);
+	expect(exhaustion).toHaveBeenCalledExactlyOnceWith("openai-codex");
+	expect(clear).toHaveBeenCalledExactlyOnceWith("openai-codex#B", ["usage_window", "rate_limit"]);
+	expect(wake).toHaveBeenCalledExactlyOnceWith("openai-codex", "openai-codex#B");
+});
+
 describe("Usage reset custody (M9, M10) and interface localization (L6)", () => {
 	it("keeps confirmed usage reset settlement and idempotent redeem ID across Escape dismissal (M9)", async () => {
 		const { host, errors, noteSubscriptionUsageReset, sendInput, getOverlay } = createHostHarness();
-		const credits: OpenAICodexRateLimitResetCredits = {
-			availableCount: 1,
-			credits: [
-				{
-					id: "credit-1",
-					status: "available",
-					resetType: "codex_rate_limits",
-					grantedAt: "2026-12-01T00:00:00Z",
-				},
-			],
-		};
 
 		const redeemIds: string[] = [];
 		let consumeSignal: AbortSignal | undefined;
@@ -176,6 +220,7 @@ describe("Usage reset custody (M9, M10) and interface localization (L6)", () => 
 		await vi.waitFor(() => expect(redeemIds).toHaveLength(1));
 
 		// Press Escape while BorderedLoader is visible.
+		expect(getOverlay()?.component.render(100).join("\n")).toContain(interfaceText().reports.usageMenu.dismissReset);
 		sendInput("\x1b");
 		expect(getOverlay()).toBeNull();
 		expect(consumeSignal).toBeDefined();
@@ -183,7 +228,7 @@ describe("Usage reset custody (M9, M10) and interface localization (L6)", () => 
 
 		resolveConsume({ outcome: "reset", windowsReset: 2 });
 		await vi.waitFor(() => expect(noteSubscriptionUsageReset).toHaveBeenCalledTimes(1));
-		expect(noteSubscriptionUsageReset).toHaveBeenCalledWith("openai-codex");
+		expect(noteSubscriptionUsageReset).toHaveBeenCalledWith("openai-codex", "openai-codex#A");
 
 		// Flow 2: Confirm -> dismiss loader -> consume fails (unknown outcome) -> re-open reuses exact same redeemRequestId!
 		handleUsageMenuCommand(host, "/usage reset", client);
@@ -195,6 +240,7 @@ describe("Usage reset custody (M9, M10) and interface localization (L6)", () => 
 		sendInput("\x1b"); // dismiss loader
 		rejectConsume(new Error("socket closed"));
 		await vi.waitFor(() => expect(errors.length).toBeGreaterThan(0));
+		expect(getOverlay()).toBeNull();
 
 		handleUsageMenuCommand(host, "/usage reset", client);
 		await vi.waitFor(() => expect(getOverlay()?.component).toBeInstanceOf(UsageActionSelectorComponent));
@@ -229,6 +275,7 @@ describe("Usage reset custody (M9, M10) and interface localization (L6)", () => 
 		handleUsageMenuCommand(host, "/usage reset", client);
 		await vi.waitFor(() => expect(listSignal).toBeDefined());
 		expect(listSignal!.aborted).toBe(false);
+		expect(getOverlay()?.component.render(100).join("\n")).toContain(interfaceText().selectors.shared.cancel);
 
 		// Replace the loader overlay with a newer overlay before client.list resolves.
 		mountReplacementOverlay();
@@ -236,17 +283,7 @@ describe("Usage reset custody (M9, M10) and interface localization (L6)", () => 
 		expect(listSignal?.aborted).toBe(true);
 
 		// Stale lookup resolves late -> must NOT replace the newer overlay with the credit picker.
-		resolveList({
-			availableCount: 1,
-			credits: [
-				{
-					id: "credit-1",
-					status: "available",
-					resetType: "codex_rate_limits",
-					grantedAt: "2026-12-01T00:00:00Z",
-				},
-			],
-		});
+		resolveList(credits);
 		await flushMicrotasks();
 		expect(getOverlay()).toBe(replacement);
 		expect(errors).toEqual([]);
@@ -259,6 +296,103 @@ describe("Usage reset custody (M9, M10) and interface localization (L6)", () => 
 		rejectList(new Error("late failure"));
 		await flushMicrotasks();
 		expect(getOverlay()).toBe(replacement2);
+		expect(errors).toEqual([]);
+	});
+
+	it("rejects a credential resolved for a different account before listing resets", async () => {
+		const { host, getOverlay, errors } = createHostHarness();
+		vi.spyOn(host.modelRegistry, "getApiKeyForProvider").mockResolvedValue("synthetic-B");
+		const client = { list: vi.fn(), consume: vi.fn() };
+		handleUsageMenuCommand(host, "/usage reset", client);
+		await flushMicrotasks();
+		expect(client.list).not.toHaveBeenCalled();
+		expect(getOverlay()).toBeNull();
+		expect(errors).toHaveLength(1);
+	});
+
+	it.each(["lookup", "picker", "confirmation"])("closes a stale %s after account rotation", async (stage) => {
+		const { host, useAccount, getOverlay, sendInput, statuses, errors } = createHostHarness();
+		const lookup = Promise.withResolvers<OpenAICodexRateLimitResetCredits>();
+		const client = { list: vi.fn(() => lookup.promise), consume: vi.fn() };
+		handleUsageMenuCommand(host, "/usage reset", client);
+		await flushMicrotasks();
+		expect(client.list).toHaveBeenCalledOnce();
+		if (stage !== "lookup") {
+			lookup.resolve(credits);
+			await flushMicrotasks();
+			expect(getOverlay()?.component).toBeInstanceOf(UsageActionSelectorComponent);
+			if (stage === "confirmation") sendInput("\r");
+		}
+		const previous = getOverlay();
+		useAccount("B");
+		if (stage === "lookup") lookup.resolve(credits);
+		await flushMicrotasks();
+		expect(getOverlay()).toBeNull();
+		previous?.focus.handleInput?.("\x1b[A");
+		previous?.focus.handleInput?.("\r");
+		expect(client.consume).not.toHaveBeenCalled();
+		expect(getOverlay()).toBeNull();
+		expect(statuses).toEqual([]);
+		expect(errors).toEqual([]);
+	});
+
+	it.each(["success", "failure"])("ignores late redemption %s after an account change", async (outcome) => {
+		const { confirmReset, useAccount, noteSubscriptionUsageReset, getOverlay, statuses, errors } =
+			createHostHarness();
+		const redemption = Promise.withResolvers<OpenAICodexConsumeRateLimitResetResult>();
+		const client = {
+			list: vi.fn(async () => credits),
+			consume: vi
+				.fn<OpenAICodexUsageResetClient["consume"]>()
+				.mockReturnValueOnce(redemption.promise)
+				.mockResolvedValue({ outcome: "no_credit", windowsReset: 0 }),
+		};
+		await confirmReset(client);
+		expect(client.consume).toHaveBeenCalledOnce();
+		useAccount("B");
+		if (outcome === "success") redemption.resolve({ outcome: "reset", windowsReset: 2 });
+		else redemption.reject(new Error("late response"));
+		await flushMicrotasks();
+		expect(noteSubscriptionUsageReset).not.toHaveBeenCalled();
+		expect(client.list).toHaveBeenCalledOnce();
+		expect(getOverlay()).toBeNull();
+		expect(statuses).toEqual([]);
+		expect(errors).toEqual([]);
+
+		// Both accounts can have a credit with the same ID. Only A can resume its uncertain request.
+		await confirmReset(client);
+		await flushMicrotasks();
+		useAccount("A");
+		await confirmReset(client);
+		await flushMicrotasks();
+		const ids = client.consume.mock.calls.map(([, id]) => id);
+		expect(ids).toHaveLength(3);
+		expect(ids[1]).not.toBe(ids[0]);
+		if (outcome === "failure") expect(ids[2]).toBe(ids[0]);
+		else expect(ids[2]).not.toBe(ids[0]);
+	});
+
+	it.each(["success", "failure"])("suppresses late post-reset refresh %s on another account", async (outcome) => {
+		const { confirmReset, useAccount, noteSubscriptionUsageReset, statuses, errors } = createHostHarness();
+		const refresh = Promise.withResolvers<OpenAICodexRateLimitResetCredits>();
+		const client = {
+			list: vi
+				.fn<OpenAICodexUsageResetClient["list"]>()
+				.mockResolvedValueOnce(credits)
+				.mockReturnValue(refresh.promise),
+			consume: vi
+				.fn<OpenAICodexUsageResetClient["consume"]>()
+				.mockResolvedValue({ outcome: "reset", windowsReset: 2 }),
+		};
+		await confirmReset(client);
+		await flushMicrotasks();
+		expect(noteSubscriptionUsageReset).toHaveBeenCalledWith("openai-codex", "openai-codex#A");
+		expect(client.list).toHaveBeenCalledTimes(2);
+		useAccount("B");
+		if (outcome === "success") refresh.resolve(credits);
+		else refresh.reject(new Error("late refresh"));
+		await flushMicrotasks();
+		expect(statuses).toEqual([]);
 		expect(errors).toEqual([]);
 	});
 

@@ -79,7 +79,7 @@ export interface SessionCacheControllerDeps {
 	prepareLiveReload?(): Promise<void>;
 	liveExtensionChange?(path: string | undefined, action: "unload" | "load" | "reconcile"): Promise<void>;
 	advancePromptDate(): boolean;
-	drainDeferredSkills?(reason: string): void;
+	drainDeferredSkills?(reason: string): readonly string[];
 	refreshBaseSystemPrompt(): boolean;
 	resetSanitizerPrefixHorizon(): void;
 	previewWorkerModel(role?: "explorer" | "implementer"): Model<Api> | undefined;
@@ -213,15 +213,38 @@ export class SessionCacheController {
 		}
 	}
 
+	/** Superseding skill records append at a turn boundary. Idle alone does not expire a warm system prompt. */
+	finishForegroundTurn(): void {
+		this.drainSkills("foreground turn boundary");
+	}
+
+	private drainSkills(reason: string): void {
+		if (this.deps.drainDeferredSkills?.(reason).length) {
+			const engine = this.deps.contextEngine;
+			engine?.applyMutation({ kind: "cold_skill_swap", expectedEpoch: engine.epoch, atColdBoundary: true, reason });
+		}
+	}
+
+	resetHistory(): void {
+		this.lastSentRequest = undefined;
+		this.deps.contextEngine?.resetHistory();
+	}
+
+	private compacted(reason: string): void {
+		const engine = this.deps.contextEngine;
+		engine?.applyMutation({ kind: "compact", expectedEpoch: engine.epoch, explicit: true, reason });
+		this.lastSentRequest = undefined;
+		this.atColdMoment(reason);
+	}
+
 	/**
 	 * A cold moment: every surface change that waited applies, and the prompt's pinned date advances to
 	 * today. Each is sanctioned for the next request.
 	 */
 	atColdMoment(reason: string): void {
 		this.custody.flushColdMoment(reason);
-		this.deps.contextEngine?.markCold();
 		this.deps.contextEngine?.drainColdMoment(reason);
-		this.deps.drainDeferredSkills?.(reason);
+		this.drainSkills(reason);
 		if (this.deps.advancePromptDate()) {
 			this.custody.sanction("date", `the prompt's date advanced (${reason})`);
 			this.deps.refreshBaseSystemPrompt();
@@ -272,7 +295,7 @@ export class SessionCacheController {
 		// A compaction rewrites the history every lane sends: the next request's break is sanctioned, and it
 		// is a cold moment for every surface change that waited.
 		this.custody.sanction("compaction", "a compaction replaced the history");
-		this.atColdMoment("compaction");
+		this.compacted("compaction");
 		// The compacted history replaces the one the sent-prefix marks were counting: none of it has been
 		// sent in this form. Without the reset the monotone mark kept the pre-compaction count, so the whole
 		// new history read as already sent (no context-GC packing, no sanitizer dedup) until it regrew past
@@ -298,7 +321,7 @@ export class SessionCacheController {
 	 */
 	onSelfCompactionTurnReleased(outcome?: SelfCompactionReleaseOutcome): void {
 		this.custody.sanction("compaction", "self-compaction released the turn context");
-		this.atColdMoment("self-compaction");
+		this.compacted("self-compaction");
 		const model = this.deps.getModel();
 		if (
 			outcome &&

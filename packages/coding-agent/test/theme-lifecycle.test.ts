@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR, getCustomThemesDir, getThemesDir } from "../src/config.ts";
+import { ThemeJsonSchema } from "../src/kernel/theme-schema.ts";
 import {
 	getResolvedThemeColors,
 	initTheme,
@@ -12,7 +13,6 @@ import {
 	setTheme,
 	stopThemeWatcher,
 } from "../src/presentation/theme/theme.ts";
-import { ThemeJsonSchema } from "../src/presentation/theme/theme-schema.ts";
 import { getEditorTheme, getMarkdownTheme, getSettingsListTheme, theme } from "../src/presentation/theme-model.ts";
 import { fsWatchSeam } from "../src/utils/fs-watch.ts";
 

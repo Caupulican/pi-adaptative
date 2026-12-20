@@ -17,7 +17,7 @@ import {
 const DEFAULT_BUSY_TIMEOUT_MS = 5_000;
 const MAX_SQL_PARAMS = 900;
 
-export const SESSION_USAGE_LEDGER_SCHEMA_VERSION = 1;
+export const SESSION_USAGE_LEDGER_SCHEMA_VERSION = 2;
 
 export const SESSION_USAGE_LEDGER_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS session_usage_ledger (
@@ -54,7 +54,8 @@ CREATE INDEX IF NOT EXISTS session_usage_ledger_day ON session_usage_ledger (day
 CREATE INDEX IF NOT EXISTS session_usage_ledger_session_model ON session_usage_ledger (session_id, day_utc, model_key);
 CREATE INDEX IF NOT EXISTS session_usage_ledger_occurred ON session_usage_ledger (occurred_at, session_id);
 
-CREATE TABLE IF NOT EXISTS session_usage_ledger_sessions (
+-- Running v1 clients still write session_usage_ledger_sessions. Only v2 may certify a source.
+CREATE TABLE IF NOT EXISTS session_usage_ledger_sources_v2 (
 	source_file TEXT PRIMARY KEY NOT NULL,
 	session_id TEXT NOT NULL,
 	source_size INTEGER NOT NULL,
@@ -64,7 +65,15 @@ CREATE TABLE IF NOT EXISTS session_usage_ledger_sessions (
 	updated_at INTEGER NOT NULL
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS session_usage_ledger_sessions_id ON session_usage_ledger_sessions (session_id);
+CREATE INDEX IF NOT EXISTS session_usage_ledger_certified_v2
+	ON session_usage_ledger_sources_v2 (session_id) WHERE complete = 1;
+
+-- Receipts are shared with v1 writers. An ignored replay never fires this trigger.
+CREATE TRIGGER IF NOT EXISTS session_usage_ledger_invalidate_v2 AFTER INSERT ON session_usage_ledger
+BEGIN
+	UPDATE session_usage_ledger_sources_v2 SET complete = 0, updated_at = 0
+	WHERE session_id = NEW.session_id AND complete = 1;
+END;
 `;
 
 export type SqliteStoreStatement = SqliteStatement;
@@ -97,6 +106,11 @@ export function readSqliteUserVersion(database: SqliteStoreDatabase): number {
 }
 
 export const withStoreTransaction = withSqliteTransaction;
+
+function assertSupportedVersion(version: number, maxVersion: number): void {
+	if (version > maxVersion)
+		throw new Error(`Unsupported SQLite schema version ${version}; current runtime supports up to ${maxVersion}`);
+}
 
 /**
  * Opens a SQLite store with unified WAL, busy_timeout, optional cache_size, and schema-version
@@ -131,11 +145,7 @@ export function openSqliteStore(options: SqliteStoreOptions): SqliteStoreHandle 
 		}
 		const currentVersion = readSqliteUserVersion(database);
 		const maxVersion = options.maxSchemaVersion ?? options.schemaVersion;
-		if (maxVersion !== undefined && currentVersion > maxVersion && !options.migrate) {
-			throw new Error(
-				`Unsupported SQLite schema version ${currentVersion}; current runtime supports up to ${maxVersion}`,
-			);
-		}
+		if (maxVersion !== undefined && !options.migrate) assertSupportedVersion(currentVersion, maxVersion);
 		if (!options.readOnly && options.migrate) {
 			options.migrate(database, currentVersion);
 		} else if (!options.readOnly && options.schemaVersion !== undefined && currentVersion < options.schemaVersion) {
@@ -240,7 +250,8 @@ export interface SessionUsageLedgerTotals {
 	readonly routineResultTurnWakes: number;
 	readonly actAheadAttempts: number;
 	readonly actAheadUsd: number;
-	readonly semanticEventIds: readonly string[];
+	/** Only incoming report IDs whose charges are already in these totals. */
+	readonly includedEventIds: ReadonlySet<string>;
 }
 
 export function formatUtcDay(timestampMs: number): string {
@@ -270,7 +281,11 @@ export function ensureSessionUsageLedgerSchema(database: SqliteStoreDatabase): v
 	withStoreTransaction(
 		database,
 		() => {
+			const version = readSqliteUserVersion(database);
+			assertSupportedVersion(version, SESSION_USAGE_LEDGER_SCHEMA_VERSION);
 			database.exec(SESSION_USAGE_LEDGER_SCHEMA_SQL);
+			if (version < SESSION_USAGE_LEDGER_SCHEMA_VERSION)
+				database.exec(`PRAGMA user_version = ${SESSION_USAGE_LEDGER_SCHEMA_VERSION}`);
 		},
 		"Session usage ledger schema",
 	);
@@ -286,7 +301,7 @@ const INSERT_DELTA_SQL = `INSERT OR IGNORE INTO session_usage_ledger (
 	act_ahead_attempts, act_ahead_usd, source_fragment
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
-const UPSERT_SOURCE_SQL = `INSERT INTO session_usage_ledger_sessions (
+const UPSERT_SOURCE_SQL = `INSERT INTO session_usage_ledger_sources_v2 (
 	source_file, session_id, source_size, source_mtime_ms, complete, has_fragment, updated_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(source_file) DO UPDATE SET
@@ -313,6 +328,7 @@ export class SessionUsageLedger {
 		return withStoreTransaction(
 			this.database,
 			() => {
+				const fresh = source?.complete && !this.hasSessionRows(source.sessionId);
 				let inserted = 0;
 				const insert = this.database.statement(INSERT_DELTA_SQL);
 				for (const row of rows) {
@@ -347,21 +363,35 @@ export class SessionUsageLedger {
 					) as { changes?: unknown } | undefined;
 					if (typeof result?.changes === "number" && result.changes > 0) inserted += result.changes;
 				}
-				if (source) this.writeSourceRow(source);
+				if (source) {
+					const complete =
+						source.complete &&
+						((fresh && inserted === rows.length) || this.matchesSource(source.sessionId, rows));
+					this.writeSourceRow({ ...source, complete });
+				}
 				return inserted;
 			},
 			"Session usage ledger append",
 		);
 	}
 
-	markSessionIndexed(source: SessionUsageLedgerSourceRow): void {
-		this.writeSourceRow(source);
+	/** Only a full reconciliation supplies a source. Superseded receipts stay in the append-only
+	 * ledger, so a projection with different event IDs must use its authoritative file instead. */
+	private matchesSource(sessionId: string, rows: readonly SessionUsageLedgerDeltaRow[]): boolean {
+		const expected = new Set(rows.map((row) => row.eventId));
+		const stored = this.database
+			.statement("SELECT event_id FROM session_usage_ledger WHERE session_id = ? LIMIT ?")
+			.all(sessionId, expected.size + 1);
+		return (
+			stored.length === expected.size &&
+			stored.every(({ event_id }) => typeof event_id === "string" && expected.has(event_id))
+		);
 	}
 
 	getSessionSource(sourceFile: string): SessionUsageLedgerSourceRow | undefined {
 		const row = this.database
 			.statement(
-				"SELECT source_file, session_id, source_size, source_mtime_ms, complete, has_fragment, updated_at FROM session_usage_ledger_sessions WHERE source_file = ?",
+				"SELECT source_file, session_id, source_size, source_mtime_ms, complete, has_fragment, updated_at FROM session_usage_ledger_sources_v2 WHERE source_file = ?",
 			)
 			.get(sourceFile);
 		if (!row || typeof row.source_file !== "string" || typeof row.session_id !== "string") return undefined;
@@ -376,7 +406,7 @@ export class SessionUsageLedger {
 		};
 	}
 
-	hasSessionRows(sessionId: string): boolean {
+	private hasSessionRows(sessionId: string): boolean {
 		return (
 			this.database
 				.statement("SELECT 1 AS present FROM session_usage_ledger WHERE session_id = ? LIMIT 1")
@@ -384,18 +414,29 @@ export class SessionUsageLedger {
 		);
 	}
 
-	/** Returns the subset of `eventIds` already recorded in the append-only ledger (primary-key lookup). */
-	findExistingEventIds(eventIds: readonly string[]): Set<string> {
+	private includedEventIds(
+		window: { readonly startMs: number; readonly endMs: number },
+		sessionIds: ReadonlySet<string>,
+		eventIds: readonly string[],
+	): Set<string> {
 		const found = new Set<string>();
 		const unique = [...new Set(eventIds)];
 		for (let offset = 0; offset < unique.length; offset += MAX_SQL_PARAMS) {
 			const chunk = unique.slice(offset, offset + MAX_SQL_PARAMS);
 			const placeholders = chunk.map(() => "?").join(", ");
 			const rows = this.database
-				.prepare(`SELECT event_id FROM session_usage_ledger WHERE event_id IN (${placeholders})`)
-				.all(...chunk);
+				.prepare(
+					`SELECT event_id, session_id FROM session_usage_ledger
+					WHERE occurred_at >= ? AND occurred_at < ? AND event_id IN (${placeholders})`,
+				)
+				.all(Math.trunc(window.startMs), Math.trunc(window.endMs), ...chunk);
 			for (const row of rows) {
-				if (typeof row.event_id === "string") found.add(row.event_id);
+				if (
+					typeof row.event_id === "string" &&
+					typeof row.session_id === "string" &&
+					sessionIds.has(row.session_id)
+				)
+					found.add(row.event_id);
 			}
 		}
 		return found;
@@ -403,10 +444,28 @@ export class SessionUsageLedger {
 
 	readWindowTotals(
 		window: { readonly startMs: number; readonly endMs: number },
-		sessionIds: readonly string[],
-		includeSemanticIds = false,
+		selectSessions: (getSource: SessionUsageLedger["getSessionSource"]) => readonly string[] | undefined,
+		reportEventIds: readonly string[] = [],
+	): SessionUsageLedgerTotals | undefined {
+		// Source certifications, deduplication and charges must all describe the same snapshot.
+		return withStoreTransaction(
+			this.database,
+			() => {
+				const sessionIds = selectSessions((path) => this.getSessionSource(path));
+				if (!sessionIds?.length) return undefined;
+				const covered = new Set(sessionIds);
+				return this.aggregateWindow(window, [...covered], this.includedEventIds(window, covered, reportEventIds));
+			},
+			"Session usage ledger totals",
+			"read",
+		);
+	}
+
+	private aggregateWindow(
+		window: { readonly startMs: number; readonly endMs: number },
+		uniqueIds: readonly string[],
+		includedEventIds: ReadonlySet<string>,
 	): SessionUsageLedgerTotals {
-		const uniqueIds = [...new Set(sessionIds)];
 		let rowCount = 0;
 		let ownCost = 0;
 		let spawnedCost = 0;
@@ -431,7 +490,6 @@ export class SessionUsageLedger {
 		const spendSessions = new Set<string>();
 		const spendFragments = new Set<string>();
 		const proactivityByModel = new Map<string, number>();
-		const semanticEventIds: string[] = [];
 
 		for (let offset = 0; offset < uniqueIds.length; offset += MAX_SQL_PARAMS) {
 			const chunk = uniqueIds.slice(offset, offset + MAX_SQL_PARAMS);
@@ -515,18 +573,6 @@ export class SessionUsageLedger {
 				if (typeof row.model_key !== "string") continue;
 				proactivityByModel.set(row.model_key, (proactivityByModel.get(row.model_key) ?? 0) + Number(row.usd ?? 0));
 			}
-			if (includeSemanticIds) {
-				const ids = this.database
-					.prepare(
-						`SELECT event_id FROM session_usage_ledger
-						WHERE occurred_at >= ? AND occurred_at < ? AND session_id IN (${placeholders})
-							AND kind = 'semantic' AND event_id LIKE 'semantic:%'`,
-					)
-					.all(...params);
-				for (const row of ids) {
-					if (typeof row.event_id === "string") semanticEventIds.push(row.event_id);
-				}
-			}
 		}
 
 		return {
@@ -554,16 +600,8 @@ export class SessionUsageLedger {
 			routineResultTurnWakes,
 			actAheadAttempts,
 			actAheadUsd,
-			semanticEventIds,
+			includedEventIds,
 		};
-	}
-
-	readSessionWindowTotals(
-		sessionId: string,
-		window: { readonly startMs: number; readonly endMs: number },
-		includeSemanticIds = false,
-	): SessionUsageLedgerTotals {
-		return this.readWindowTotals(window, [sessionId], includeSemanticIds);
 	}
 
 	private writeSourceRow(source: SessionUsageLedgerSourceRow): void {

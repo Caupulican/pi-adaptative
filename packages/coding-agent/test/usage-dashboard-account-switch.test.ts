@@ -140,8 +140,11 @@ it("re-enumerates accounts on updates and ignores superseded or disposed dashboa
 		.mockImplementation(() => new Promise<void>((resolve) => pending.push(resolve)));
 	const update = vi.spyOn(UsageDashboardComponent.prototype, "update");
 	let dashboard!: UsageDashboardComponent;
+	const done = vi.fn();
+	let current = true;
 	const events = new Set<(event: AgentSessionEvent) => void>();
 	const host: UsageCommandHost = {
+		isCurrent: () => current,
 		modelRegistry: registry,
 		usageMonitor,
 		session: {
@@ -173,7 +176,7 @@ it("re-enumerates accounts on updates and ignores superseded or disposed dashboa
 			},
 		},
 		showSelector: (create) => {
-			dashboard = create(vi.fn()).component as UsageDashboardComponent;
+			dashboard = create(done).component as UsageDashboardComponent;
 		},
 		showError: vi.fn(),
 		showStatus: vi.fn(),
@@ -213,6 +216,17 @@ it("re-enumerates accounts on updates and ignores superseded or disposed dashboa
 		expect(events.size).toBe(0);
 		expect(update).not.toHaveBeenCalled();
 		expect(refresh).toHaveBeenCalledTimes(3);
+
+		handleUsageMenuCommand(host);
+		current = false;
+		update.mockClear();
+		pending[3]!();
+		await Promise.resolve();
+		expect(done).toHaveBeenCalledOnce();
+		expect(events.size).toBe(0);
+		expect(update).not.toHaveBeenCalled();
+		dashboard.handleInput("q");
+		expect(done).toHaveBeenCalledOnce();
 	} finally {
 		dashboard?.dispose();
 		vi.restoreAllMocks();

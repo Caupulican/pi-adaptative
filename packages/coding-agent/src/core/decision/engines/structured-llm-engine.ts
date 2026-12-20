@@ -13,16 +13,9 @@ import { noulBand } from "../../../kernel/decision/noul.ts";
 import type { DecisionDefinition } from "../../../kernel/decision/primitives.ts";
 import type { DecisionProgram } from "../../../kernel/decision/program.ts";
 import { DecisionEngineProtocolError } from "../../../kernel/decision/protocol-error.ts";
+import type { LlmCompletionRunner } from "../../../kernel/l2a-policy-ports.ts";
 
-/**
- * One structured judgment: the instructions, the program and the state as data. The program is the stable
- * part of a judgment of its kind and comes first, so the request prefix through it can be cached.
- */
-export interface StructuredJudgmentRequest {
-	readonly systemPrompt: string;
-	readonly program: string;
-	readonly state: string;
-}
+export type { LlmCompletionRunner, StructuredJudgmentRequest } from "../../../kernel/l2a-policy-ports.ts";
 
 /**
  * The one submission shape every judgment uses, whatever its program: the tool a judge is offered stays
@@ -58,18 +51,6 @@ export const STRUCTURED_JUDGMENT_SUBMISSION_SCHEMA = Type.Object(
 	},
 	{ additionalProperties: false },
 );
-
-/** A language-model transport that returns the submitted arguments, or throws; it never invents them. */
-export interface LlmCompletionRunner {
-	readonly requestLifecycle?: true;
-	readonly requestBudget?: true;
-	/** Estimated state tokens one judgment can carry beside its instructions and answer. */
-	readonly maxStateTokens: number;
-	judge(
-		request: StructuredJudgmentRequest,
-		options?: Pick<DecisionOptions, "budget" | "origin" | "onRequestAdmitted" | "signal">,
-	): Promise<unknown>;
-}
 
 const SYSTEM_PROMPT = [
 	"You are a semantic judge. Answer every decision of the supplied program about the supplied state.",

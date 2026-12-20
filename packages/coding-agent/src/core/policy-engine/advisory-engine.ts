@@ -3,6 +3,7 @@
  * Strictly bounded by timeout, fails open or defers, and carries zero hard-stop authority.
  */
 
+import { awaitWithSignal } from "../../kernel/preflight.ts";
 import type { AdvisoryVerdict, PolicyRequest } from "./contracts.ts";
 
 export const DEFAULT_ADVISORY_TIMEOUT_MS = 2_000;
@@ -66,7 +67,7 @@ export class AdvisoryPolicyEngine {
 
 		const combinedSignal = signal ? AbortSignal.any([signal, timeoutController.signal]) : timeoutController.signal;
 		try {
-			const result = await this.evaluator.evaluate(request, combinedSignal);
+			const result = await awaitWithSignal(this.evaluator.evaluate(request, combinedSignal), combinedSignal);
 			if (!result) {
 				return {
 					lane: "advisory",

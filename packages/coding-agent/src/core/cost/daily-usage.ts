@@ -132,16 +132,40 @@ function isInsideWindow(timestamp: number, window: DailyUsageWindow): boolean {
 	return timestamp >= window.startMs && timestamp < window.endMs;
 }
 
-function addUsage(
-	totals: Pick<DailyUsageTotals, "input" | "output" | "cacheRead" | "cacheWrite" | "totalTokens" | "costEstimate">,
-	usage: Usage,
-): void {
-	totals.input += usage.input;
-	totals.output += usage.output;
-	totals.cacheRead += usage.cacheRead;
-	totals.cacheWrite += usage.cacheWrite;
-	totals.totalTokens += usage.totalTokens;
-	if (usage.cost.estimate === "base-rates") totals.costEstimate = "base-rates";
+/** Price the effective share after range settlement, or the entire record for an ordinary receipt. */
+function priceDailyUsage(record: DailyUsageSpendRecord, usage: Usage) {
+	const cost = resolveEffectiveEntryCost(usage, record);
+	if (!cost) return undefined;
+	const unknownModel =
+		record.receiptPriceKnown === undefined && hasUnknownUsageModel(usage, record.provider, record.model);
+	const spawned = record.kind === "spawned" || record.historySummary;
+	return {
+		ownCost: spawned ? 0 : cost.total,
+		spawnedCost: spawned ? cost.total : 0,
+		historySummaryCost: record.historySummary ? cost.total : 0,
+		proactivityCost: record.proactivity ? cost.total : 0,
+		reportedTotalCost: cost.reportedTotal,
+		reports: spawned ? 1 : 0,
+		modelUnknownTokens: unknownModel ? usage.totalTokens : 0,
+		modelUnknownOperations: unknownModel ? 1 : 0,
+		apiEquivalentPartial: !(record.receiptPriceKnown ?? cost.pricingComplete) || unknownModel,
+		costEstimateBaseRates: cost.estimated,
+	};
+}
+
+function addDailyPrice(totals: DailyUsageTotals, price: NonNullable<ReturnType<typeof priceDailyUsage>>): void {
+	totals.ownCost += price.ownCost;
+	totals.spawnedCost += price.spawnedCost;
+	totals.historySummaryCost += price.historySummaryCost;
+	totals.proactivityCost += price.proactivityCost;
+	totals.reportedTotalCost = (totals.reportedTotalCost ?? 0) + price.reportedTotalCost;
+	totals.reports += price.reports;
+	if (price.modelUnknownOperations > 0) {
+		totals.modelUnknownTokens = (totals.modelUnknownTokens ?? 0) + price.modelUnknownTokens;
+		totals.modelUnknownOperations = (totals.modelUnknownOperations ?? 0) + price.modelUnknownOperations;
+	}
+	if (price.apiEquivalentPartial) totals.apiEquivalentPartial = true;
+	if (price.costEstimateBaseRates) totals.costEstimate = "base-rates";
 }
 
 /**
@@ -149,8 +173,7 @@ function addUsage(
  * range that counts (`sweepChargedRanges`, once every source is read).
  */
 interface DailyUsageSeen {
-	readonly spawned: Set<string>;
-	readonly semantic: Set<string>;
+	readonly reportIds: Set<string>;
 	ranged: ReadonlyMap<DailyUsageRecord, Usage | undefined>;
 }
 
@@ -176,14 +199,15 @@ function countSource(totals: DailyUsageTotals, counts: DailyUsageSourceKind): vo
 class DailyUsageCount {
 	private readonly totals: DailyUsageTotals;
 	private readonly window: DailyUsageWindow;
-	private readonly seen: DailyUsageSeen = { spawned: new Set(), semantic: new Set(), ranged: new Map() };
+	private readonly seen: DailyUsageSeen;
 	private readonly held: DailyUsageSource[] = [];
 	private ranged: DailyUsageRecord[] = [];
 	private used = false;
 
-	constructor(totals: DailyUsageTotals, window: DailyUsageWindow) {
+	constructor(totals: DailyUsageTotals, window: DailyUsageWindow, includedEventIds?: ReadonlySet<string>) {
 		this.totals = totals;
 		this.window = window;
+		this.seen = { reportIds: new Set(includedEventIds), ranged: new Map() };
 	}
 
 	/** Counts one record of the source being read; one that charges a range waits for `finish`. */
@@ -250,43 +274,18 @@ function addDailyUsageRecord(
 	const ranged = record.kind === "spawned" && record.range !== undefined;
 	const usage = ranged ? seen.ranged.get(record) : record.usage;
 	if (!usage) return false;
-	const ids = ranged
-		? undefined
-		: record.kind === "spawned"
-			? seen.spawned
-			: record.kind === "semantic"
-				? seen.semantic
-				: undefined;
-	if (record.reportId && ids?.has(record.reportId)) return false;
-	const resolved = resolveEffectiveEntryCost(usage, {
-		model: record.model,
-		provider: record.provider,
-		kind: record.kind,
-		perResponse: record.perResponse,
-		costStatus: record.costStatus,
-		priceKnown: record.priceKnown,
-	});
-	if (!resolved) return false;
-	if (record.reportId) ids?.add(record.reportId);
-	if (!(record.receiptPriceKnown ?? resolved.pricingComplete)) totals.apiEquivalentPartial = true;
-	if (record.receiptPriceKnown === undefined && hasUnknownUsageModel(usage, record.provider, record.model)) {
-		totals.modelUnknownTokens = (totals.modelUnknownTokens ?? 0) + usage.totalTokens;
-		totals.modelUnknownOperations = (totals.modelUnknownOperations ?? 0) + 1;
-		totals.apiEquivalentPartial = true;
-	}
-	const costTotal = resolved.total;
-	totals.reportedTotalCost = (totals.reportedTotalCost ?? 0) + resolved.reportedTotal;
-	if (record.kind === "spawned" || record.historySummary) {
-		totals.spawnedCost += costTotal;
-		totals.reports++;
-	} else totals.ownCost += costTotal;
-	if (record.historySummary) totals.historySummaryCost += costTotal;
-	if (record.proactivity) {
-		totals.proactivityCost += costTotal;
-		addProactivitySpend(totals.proactivitySpend, record, costTotal);
-	}
-	if (resolved?.estimated) totals.costEstimate = "base-rates";
-	addUsage(totals, usage);
+	const reportId = ranged ? undefined : reportEventId(record);
+	if (reportId && seen.reportIds.has(reportId)) return false;
+	const price = priceDailyUsage(record, usage);
+	if (!price) return false;
+	if (reportId) seen.reportIds.add(reportId);
+	addDailyPrice(totals, price);
+	if (record.proactivity) addProactivitySpend(totals.proactivitySpend, record, price.proactivityCost);
+	totals.input += usage.input;
+	totals.output += usage.output;
+	totals.cacheRead += usage.cacheRead;
+	totals.cacheWrite += usage.cacheWrite;
+	totals.totalTokens += usage.totalTokens;
 	return true;
 }
 
@@ -531,15 +530,10 @@ function backfillLedgerSession(
 	}
 }
 
-function ledgerEventIdForRecord(
-	sessionId: string,
-	entryId: string,
-	recordIndex: number,
-	record: DailyUsageRecord,
-): string {
-	if (record.kind === "spawned" && record.reportId) return `spawned:${record.reportId}`;
-	if (record.kind === "semantic" && record.reportId) return `semantic:${record.reportId}`;
-	return `${record.kind}:${sessionId}:${entryId}:${recordIndex}`;
+function reportEventId(record: DailyUsageRecord): string | undefined {
+	return (record.kind === "spawned" || record.kind === "semantic") && record.reportId
+		? `${record.kind}:${record.reportId}`
+		: undefined;
 }
 
 /**
@@ -597,7 +591,7 @@ export function buildSessionUsageDeltas(
 			const occurredAt = Date.parse(record.timestamp);
 			if (!Number.isFinite(occurredAt)) continue;
 			const dayUtc = formatUtcDay(occurredAt);
-			const eventId = ledgerEventIdForRecord(sessionId, entry.id, recordIndex, record);
+			const eventId = reportEventId(record) ?? `${record.kind}:${sessionId}:${entry.id}:${recordIndex}`;
 			if (record.kind === "wake") {
 				deltas.push(
 					makeZeroDelta(eventId, dayUtc, occurredAt, "wake", {
@@ -621,36 +615,17 @@ export function buildSessionUsageDeltas(
 				hasRanged = true;
 				continue;
 			}
-			const resolved = resolveEffectiveEntryCost(record.usage, {
-				model: record.model,
-				provider: record.provider,
-				kind: record.kind,
-				perResponse: record.perResponse,
-				costStatus: record.costStatus,
-				priceKnown: record.priceKnown,
-			});
-			if (!resolved) continue;
-			const unknownModel =
-				record.receiptPriceKnown === undefined && hasUnknownUsageModel(record.usage, record.provider, record.model);
-			const isSpawnedBucket = record.kind === "spawned" || record.historySummary;
+			const price = priceDailyUsage(record, record.usage);
+			if (!price) continue;
 			deltas.push(
 				makeZeroDelta(eventId, dayUtc, occurredAt, record.kind, {
+					...price,
 					modelKey: formatLedgerModelKey(record.provider, record.model),
-					ownCost: isSpawnedBucket ? 0 : resolved.total,
-					spawnedCost: isSpawnedBucket ? resolved.total : 0,
-					historySummaryCost: record.historySummary ? resolved.total : 0,
-					proactivityCost: record.proactivity ? resolved.total : 0,
-					reportedTotalCost: resolved.reportedTotal,
 					inputTokens: record.usage.input,
 					outputTokens: record.usage.output,
 					cacheReadTokens: record.usage.cacheRead,
 					cacheWriteTokens: record.usage.cacheWrite,
 					totalTokens: record.usage.totalTokens,
-					reports: isSpawnedBucket ? 1 : 0,
-					modelUnknownTokens: unknownModel ? record.usage.totalTokens : 0,
-					modelUnknownOperations: unknownModel ? 1 : 0,
-					apiEquivalentPartial: !(record.receiptPriceKnown ?? resolved.pricingComplete) || unknownModel,
-					costEstimateBaseRates: Boolean(resolved.estimated) || record.usage.cost.estimate === "base-rates",
 				}),
 			);
 		}
@@ -659,16 +634,11 @@ export function buildSessionUsageDeltas(
 }
 
 const LEDGER_SUM_KEYS = [
-	"ownCost",
-	"spawnedCost",
-	"historySummaryCost",
-	"proactivityCost",
 	"input",
 	"output",
 	"cacheRead",
 	"cacheWrite",
 	"totalTokens",
-	"reports",
 	"sessions",
 	"proactiveTurnWakes",
 	"hostEventTurnWakes",
@@ -678,16 +648,11 @@ const LEDGER_SUM_KEYS = [
 ] as const;
 
 function mergeLedgerTotals(totals: DailyUsageTotals, lt: SessionUsageLedgerTotals): void {
+	addDailyPrice(totals, lt);
 	for (const key of LEDGER_SUM_KEYS) totals[key] += lt[key];
 	for (const spend of lt.proactivitySpend)
 		addProactivitySpend(totals.proactivitySpend, parseLedgerModelKey(spend.modelKey), spend.usd);
-	totals.reportedTotalCost = (totals.reportedTotalCost ?? 0) + lt.reportedTotalCost;
 	if (lt.fragments > 0) totals.fragments = (totals.fragments ?? 0) + lt.fragments;
-	if (lt.modelUnknownTokens > 0) totals.modelUnknownTokens = (totals.modelUnknownTokens ?? 0) + lt.modelUnknownTokens;
-	if (lt.modelUnknownOperations > 0)
-		totals.modelUnknownOperations = (totals.modelUnknownOperations ?? 0) + lt.modelUnknownOperations;
-	if (lt.apiEquivalentPartial) totals.apiEquivalentPartial = true;
-	if (lt.costEstimateBaseRates) totals.costEstimate = "base-rates";
 }
 
 interface CandidateUsageFile {
@@ -696,56 +661,50 @@ interface CandidateUsageFile {
 	readonly revision: { readonly size: number; readonly mtimeMs: number };
 	readonly projectionMtimeMs: number;
 	readonly fragmentMtimeMs: number;
+	needsBackfill?: boolean;
 }
 
-async function tryAggregateFromLedger(
+function tryAggregateFromLedger(
 	ledger: SessionUsageLedger,
 	candidates: readonly CandidateUsageFile[],
 	window: DailyUsageWindow,
-	liveSession?: LiveSessionDailyUsageSource,
-	pending: readonly SemanticUsageReport[] = [],
-): Promise<DailyUsageTotals | undefined> {
+	liveRecords: readonly DailyUsageRecord[],
+	pending: readonly SemanticUsageReport[],
+): DailyUsageTotals | undefined {
 	const nonLive = candidates.filter((candidate) => !candidate.isLiveSource);
 	if (nonLive.length === 0) return undefined;
-	const coveredSessionIds: string[] = [];
-	try {
-		for (const candidate of nonLive) {
-			const indexed = ledger.getSessionSource(resolve(candidate.filePath));
-			if (!indexed?.complete) return undefined;
-			if (indexed.sourceSize !== candidate.revision.size || indexed.sourceMtimeMs !== candidate.revision.mtimeMs) {
-				return undefined;
-			}
-			const sidecarMtimeMs = Math.max(candidate.projectionMtimeMs, candidate.fragmentMtimeMs);
-			if (sidecarMtimeMs > (indexed.updatedAt ?? 0)) return undefined;
-			coveredSessionIds.push(indexed.sessionId);
-		}
-		const liveRecords = liveSession ? await liveUsageRecords(liveSession) : [];
-		if (liveRecords.some((record) => record.kind === "spawned" && record.range !== undefined)) return undefined;
-		const dedupeIds: string[] = [];
-		for (const record of liveRecords) {
-			if (record.kind === "spawned" && record.reportId) dedupeIds.push(`spawned:${record.reportId}`);
-			else if (record.kind === "semantic" && record.reportId) dedupeIds.push(`semantic:${record.reportId}`);
-		}
-		for (const report of pending) dedupeIds.push(`semantic:${report.reportId}`);
-		const existingIds = dedupeIds.length > 0 ? ledger.findExistingEventIds(dedupeIds) : new Set<string>();
-		const totals = createZeroTotals();
-		mergeLedgerTotals(totals, ledger.readWindowTotals(window, coveredSessionIds));
-		const count = new DailyUsageCount(totals, window);
-		for (const record of liveRecords) {
-			if (
-				(record.kind === "spawned" && record.reportId && existingIds.has(`spawned:${record.reportId}`)) ||
-				(record.kind === "semantic" && record.reportId && existingIds.has(`semantic:${record.reportId}`))
-			) {
-				continue;
-			}
-			count.record(record);
-		}
-		const filteredPending = pending.filter((report) => !existingIds.has(`semantic:${report.reportId}`));
-		return count.finish(filteredPending);
-	} catch {
-		// Graceful fallback to JSONL scan if SQLite ledger query fails or is unavailable.
-		return undefined;
+	const dedupeIds: string[] = [];
+	for (const record of liveRecords) {
+		if (record.kind === "spawned" && record.range) return undefined;
+		const eventId = reportEventId(record);
+		if (eventId) dedupeIds.push(eventId);
 	}
+	for (const report of pending) dedupeIds.push(`semantic:${report.reportId}`);
+	const indexed = ledger.readWindowTotals(
+		window,
+		(getSource) => {
+			const coveredSessionIds: string[] = [];
+			for (const candidate of nonLive) {
+				const source = getSource(resolve(candidate.filePath));
+				candidate.needsBackfill =
+					!source?.updatedAt ||
+					source.sourceSize !== candidate.revision.size ||
+					source.sourceMtimeMs !== candidate.revision.mtimeMs ||
+					candidate.projectionMtimeMs > source.updatedAt;
+				if (candidate.needsBackfill || !source?.complete || source.hasFragment || candidate.fragmentMtimeMs)
+					continue;
+				coveredSessionIds.push(source.sessionId);
+			}
+			return coveredSessionIds.length === nonLive.length ? coveredSessionIds : undefined;
+		},
+		dedupeIds,
+	);
+	if (!indexed) return undefined;
+	const totals = createZeroTotals();
+	mergeLedgerTotals(totals, indexed);
+	const count = new DailyUsageCount(totals, window, indexed.includedEventIds);
+	for (const record of liveRecords) count.record(record);
+	return count.finish(pending);
 }
 
 /**
@@ -799,9 +758,15 @@ export async function aggregateDailyUsageAsync(
 			});
 		}
 	}
+	const liveRecords = liveSession ? await liveUsageRecords(liveSession) : [];
 	if (ledger) {
-		const fastTotals = await tryAggregateFromLedger(ledger, candidates, window, liveSession, pending);
-		if (fastTotals) return fastTotals;
+		try {
+			const fastTotals = tryAggregateFromLedger(ledger, candidates, window, liveRecords, pending);
+			if (fastTotals) return fastTotals;
+		} catch {
+			// The authoritative file scan must not depend on a second query to an unavailable ledger.
+			ledger = undefined;
+		}
 	}
 	for (const candidate of candidates) {
 		const { filePath, isLiveSource, revisionFull: revision, projectionRevision, fragmentRevision } = candidate;
@@ -814,10 +779,10 @@ export async function aggregateDailyUsageAsync(
 		const key = `${revision.dev}:${revision.ino}:${revision.size}:${revision.mtimeMs}:${revision.ctimeMs}:${projKey}:${fragKey}`;
 		let records: DailyUsageRecord[];
 		if (isLiveSource && liveSession) {
-			records = await liveUsageRecords(liveSession);
+			records = liveRecords;
 		} else {
 			const cached = fileUsageCache.get(filePath);
-			const needsLedgerBackfill = Boolean(ledger && !ledger.getSessionSource(resolve(filePath))?.complete);
+			const needsLedgerBackfill = Boolean(ledger && candidate.needsBackfill && !fragmentRevision);
 			if (cached?.key === key && (!projectionRevision || !cached.pending) && !needsLedgerBackfill) {
 				records = cached.records;
 			} else {
@@ -881,7 +846,7 @@ export async function aggregateDailyUsageAsync(
 		const source = count.sourceEnded(fragmentRevision ? "fragment" : "session");
 		if (isLiveSource) liveSource = source;
 	}
-	if (liveSession && !liveSource) for (const record of await liveUsageRecords(liveSession)) count.record(record);
+	if (liveSession && !liveSource) for (const record of liveRecords) count.record(record);
 	return count.finish(pending, liveSource);
 }
 

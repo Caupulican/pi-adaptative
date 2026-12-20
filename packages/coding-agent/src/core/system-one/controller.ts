@@ -120,7 +120,7 @@ export function normalizeUserRequest(request: string): string | undefined {
 }
 
 export interface UserRequestClassification {
-	readonly optionalToolIntent?: l2bPorts.OptionalToolIntentRef;
+	readonly optionalToolIntent?: l2bPorts.OptionalToolIntent;
 	/** Not a clear no: the request may turn a kind of model on or off; ask the pool questions. */
 	readonly mayChangeModelPools: boolean;
 	readonly capabilitiesAuthorized: boolean;
@@ -585,7 +585,7 @@ export class SystemOneController {
 		options: {
 			capabilitiesPending?: boolean;
 			signal?: AbortSignal;
-			optionalTools?: l2bPorts.OptionalToolRequestContextRef;
+			optionalTools?: l2bPorts.OptionalToolRequestContext;
 			optionalToolsOnly?: boolean;
 		} = {},
 	): Promise<UserRequestClassificationOutcome> {

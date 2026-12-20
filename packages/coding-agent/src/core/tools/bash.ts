@@ -7,6 +7,7 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import type { Agent } from "../../kernel/index.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { createSilenceWatchdog } from "../../kernel/reliability/index.ts";
+import type { BashSpawnContext, BashSpawnHook } from "../../kernel/tool-catalog-port.ts";
 import { type AgentTool, AgentToolExecutionError } from "../../kernel/types.ts";
 import type { ExecutionPathFlavor } from "../../kernel/utils/paths.ts";
 import { sha256Base64Url } from "../../kernel/utils/sha256.ts";
@@ -340,13 +341,7 @@ export function createLocalPlatformShellOperations(
 	};
 }
 
-export interface BashSpawnContext {
-	command: string;
-	cwd: string;
-	env: NodeJS.ProcessEnv;
-}
-
-export type BashSpawnHook = (context: BashSpawnContext) => BashSpawnContext;
+export type { BashSpawnContext, BashSpawnHook };
 
 export interface ShellSessionContextDeps {
 	getAgent(): Agent;

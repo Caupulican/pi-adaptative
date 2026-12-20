@@ -85,7 +85,7 @@ export type SkillToolInput = Static<typeof skillSchema>;
 export type SkillToolDetails =
 	| { action: "search"; result: SkillSearchResult }
 	| { action: "load"; result: SkillLoadResult; results?: SkillLoadResult[]; failed?: SkillBatchFailure[] }
-	| { action: "unload"; result: { ok: true; unloaded: string[] } }
+	| { action: "unload"; result: ReturnType<SkillVaultController["unload"]> }
 	| { action: "status"; result: SkillVaultStatus }
 	| { action: "exclude"; result: SkillExcludeResult; evolution?: { eligible: boolean; reason: string } }
 	| { action: "inspect"; result: SkillInspectResult }
@@ -174,6 +174,7 @@ function searchText(result: SkillSearchResult, headerInContext: boolean): string
 }
 
 function loadText(result: Extract<SkillLoadResult, { ok: true }>): string {
+	if (result.deferred) return `Skill change for ${result.name} queued until this turn ends.`;
 	const pin = result.pinned
 		? " (pinned)"
 		: result.pinCapReached
@@ -283,7 +284,9 @@ export function createSkillVaultToolDefinition(
 						content: [
 							{
 								type: "text" as const,
-								text: `skill unloaded: ${result.unloaded.length > 0 ? result.unloaded.join(", ") : "none"}`,
+								text: result.deferred
+									? "Skill unload queued until this turn ends."
+									: `skill unloaded: ${result.unloaded.length > 0 ? result.unloaded.join(", ") : "none"}`,
 							},
 						],
 						details: { action: "unload" as const, result },

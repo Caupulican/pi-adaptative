@@ -159,6 +159,7 @@ import {
 import { CredentialManager } from "./secrets/credential-manager.ts";
 import { resolveCredentialProject } from "./secrets/credential-project.ts";
 import { discoverCredentialMigrationSources } from "./secrets/credential-source-discovery.ts";
+import type { RuntimeReloadOptions } from "./session-runtime-ports.ts";
 import { matchesResourceProfilePattern } from "./settings/settings-rules.ts";
 import type {
 	AutoLearnSettings,
@@ -256,9 +257,7 @@ import { resolveToCwd } from "./util/path-utils.ts";
 import { assertReloadQuiescent } from "./util/reload-blockers.ts";
 import {
 	RuntimeGenerationAdmissionError,
-	type RuntimeMutationHandoff,
 	type RuntimeMutationLease,
-	type RuntimeWorkLease,
 	runtimeGenerationAdmission,
 } from "./util/runtime-generation-admission.ts";
 import type { ToolkitScript } from "./util/script-registry.ts";
@@ -607,12 +606,7 @@ interface RuntimeToolAccessPolicy {
 	allows(name: string): boolean;
 }
 
-export interface RuntimeReloadOptions {
-	ownerCommandLease?: RuntimeWorkLease;
-	ownerHandoff?: RuntimeMutationHandoff;
-	/** Session resynchronization belongs inside the same generation transaction as the rebuild. */
-	beforeReload?: () => void;
-}
+export type { RuntimeReloadOptions };
 
 /**
  * Owns the tool-registry build and the self-modification-safe extension reload extracted from

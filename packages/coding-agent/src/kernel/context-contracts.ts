@@ -2,9 +2,10 @@
 
 import type { Api, Model } from "@caupulican/pi-ai";
 import { COMMS_RECORD_VERSION } from "./comms-records.ts";
+import type { HarnessNoticeAudience, WordedNotice } from "./harness-notice-contracts.ts";
 import type { PathAliasLegendEntry, PathAliasLegendRecord } from "./path-alias-legend.ts";
 import type { SessionEntry } from "./session/session-entries.ts";
-import type { OutputReductionDetails } from "./tool-contracts/output-reduction-types.ts";
+import type { ToolOutputFidelity } from "./tool-contracts/output-fidelity-contracts.ts";
 import type { TurnOriginRecord } from "./turn-origin-stamp.ts";
 
 export interface SentPrefixRewriteBatchContract {
@@ -12,16 +13,6 @@ export interface SentPrefixRewriteBatchContract {
 	packCount: number;
 	savedTokens: number;
 	rewrittenTokens: number;
-}
-
-export interface ContextGcReportContract<TRecord = unknown, TVerdict = Record<string, unknown>> {
-	enabled: boolean;
-	packedCount: number;
-	originalTokens: number;
-	packedTokens: number;
-	savedTokens: number;
-	records: TRecord[];
-	sentPrefixRewrite?: SentPrefixRewriteBatchContract & TVerdict;
 }
 
 type StoredContextOriginalInvalidationListener = (targetDir: string) => void;
@@ -73,48 +64,6 @@ export interface OrdinaryReportingRequirementsContract {
 	readonly requirements: readonly { readonly id: string; readonly text: string }[];
 	readonly complete: boolean;
 	isCurrent(): boolean;
-}
-
-export type HarnessNoticeAudienceContract = "owner" | "internal";
-
-export interface HarnessNoticeContract {
-	readonly reason: string;
-	readonly text: string;
-	readonly ownerText?: string;
-	readonly evidence?: string;
-	readonly audience?: HarnessNoticeAudienceContract;
-}
-
-export type WordedNoticeContract = HarnessNoticeContract & { readonly ownerText: string };
-export type HarnessNoticeObservationContract =
-	| HarnessNoticeContract
-	| "clear"
-	| { readonly scope: string; readonly state: HarnessNoticeContract | "clear" };
-
-export type ToolOutputReductionReceipt = Pick<
-	OutputReductionDetails,
-	"inputBytes" | "outputBytes" | "omittedLines" | "rawPath" | "omittedItems" | "clippedStrings"
->;
-
-export interface ToolOutputFidelityContract {
-	clipped?: true;
-	artifactId?: string;
-	artifactIds?: readonly string[];
-	outputReduction?: ToolOutputReductionReceipt;
-	stderrReduction?: ToolOutputReductionReceipt;
-}
-
-export interface WorkerResponseHistoryContract {
-	readonly messages: readonly unknown[];
-	readonly prefixLen: number;
-	readonly [key: string]: unknown;
-}
-
-export interface WorkerResponseObservationContract<TSnapshot = unknown, THistory = Record<string, unknown>> {
-	readonly agentId: string;
-	readonly snapshot: TSnapshot | undefined;
-	readonly requestOpenedAt: number | undefined;
-	readonly history: THistory;
 }
 
 export interface BackgroundToolInvocationObservation {
@@ -175,8 +124,8 @@ export interface ContextL2aRuntimePort {
 		reason: string,
 		line: (words: NoticeWordsContract) => string,
 		evidence?: string,
-		audience?: HarnessNoticeAudienceContract,
-	): WordedNoticeContract;
+		audience?: HarnessNoticeAudience,
+	): WordedNotice;
 	getInterfaceText(): NoticeWordsContract;
 	entryTurnOrigin(entry: SessionEntry): TurnOriginRecord | undefined;
 	isLocalExecutionModel(model: Pick<Model<Api>, "provider" | "baseUrl">): boolean;
@@ -184,8 +133,8 @@ export interface ContextL2aRuntimePort {
 		message: { readonly customType: string; readonly details?: unknown },
 		options?: { requireCompleteBatch?: boolean },
 	): BackgroundToolInvocationObservation[];
-	parseToolOutputFidelity(value: unknown): ToolOutputFidelityContract | undefined;
-	toolOutputFidelityFromResult(tool: string, details: unknown): ToolOutputFidelityContract | undefined;
+	parseToolOutputFidelity(value: unknown): ToolOutputFidelity | undefined;
+	toolOutputFidelityFromResult(tool: string, details: unknown): ToolOutputFidelity | undefined;
 }
 
 let registeredContextPort: ContextL2aRuntimePort | undefined;
