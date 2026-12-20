@@ -1942,6 +1942,11 @@ label cannot authorize a request. Incomplete pricing stays marked, and reported 
 when the provider reports zero.
 Enforced by: packages/coding-agent/test/migration-layout.test.ts; packages/ai/test/client-identity-sync.test.ts; packages/ai/test/model-catalog-generation.test.ts; packages/ai/test/command-code-catalog.test.ts; packages/ai/test/model-catalog-compatibility.test.ts; packages/ai/test/image-model-catalog-generation.test.ts; packages/ai/test/openrouter-image-usage.test.ts
 
+**Command Code honors cancellation until the response body finishes.** Receiving headers ends
+the native generation request timer. The caller's abort signal stays connected to the fetch
+because a stalled body can leave the reader waiting indefinitely after the first event.
+Enforced by: packages/ai/test/command-code.test.ts
+
 **Command Code keeps conversation identity independent of cache retention.** Native generation
 sends the owner in `x-session-id` and a UUID in `threadId`. Workers share their parent's transport
 owner and retain their own thread across retries, follow-ups and model changes. Each anonymous

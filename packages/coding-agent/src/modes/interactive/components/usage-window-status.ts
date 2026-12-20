@@ -238,13 +238,17 @@ export function quotaSelectionExpiresAt(snapshot: QuotaSnapshot, now: number): n
 	return expiresAt;
 }
 
+export function liveUsageWindows(snapshot: QuotaSnapshot, now: number): ObservedUsageWindow[] {
+	return snapshot.windows.filter((window) => validWindowExpiry(window, snapshot.observedAt, now) !== undefined);
+}
+
 export function selectQuotaWindows(
 	snapshot: QuotaSnapshot | undefined,
 	now: number,
 	modelId?: string,
 ): ActiveQuotaWindows | undefined {
 	if (!snapshot) return undefined;
-	const valid = snapshot.windows.filter((window) => validWindowExpiry(window, snapshot.observedAt, now) !== undefined);
+	const valid = liveUsageWindows(snapshot, now);
 	const model = modelId ? words(modelId) : undefined;
 	const fiveHour = pickWindow(valid, "5h", model);
 	const weekly = pickWindow(valid, "7d", model);

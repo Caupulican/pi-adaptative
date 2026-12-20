@@ -2,6 +2,7 @@
 import { stripVTControlCharacters } from "node:util";
 import { expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "../src/core/agent-session-contracts.ts";
+import { interfaceText } from "../src/core/language/interface-text.ts";
 import { ModelRegistry } from "../src/core/models/model-registry.ts";
 import { effectiveAccountKey } from "../src/core/provider-admission/account-key.ts";
 import { AccountUsageMonitor } from "../src/core/provider-admission/account-usage-monitor.ts";
@@ -11,32 +12,23 @@ import { UsageDashboardComponent } from "../src/modes/interactive/components/usa
 import { handleUsageMenuCommand, type UsageCommandHost } from "../src/modes/interactive/usage-commands.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
 
-it("orders provider cards by active, limited, ordinary and quiet accounts and bounds the shared gauges", () => {
+const account = (displayName: string, data: Partial<AccountOverview> = {}): AccountOverview => ({
+	displayName,
+	provider: "provider",
+	accountKey: displayName,
+	accountLabel: "",
+	auth: "api_key",
+	canRedeemReset: false,
+	fetch: { kind: "unsupported" },
+	inflight: { foreground: 0, worker: 0, background: 0 },
+	...data,
+});
+
+function renderDashboard(accounts: AccountOverview[], now = 0): string {
 	initTheme("dark");
-	const account = (displayName: string, data: Partial<AccountOverview> = {}): AccountOverview => ({
-		displayName,
-		provider: "provider",
-		accountKey: displayName,
-		accountLabel: "",
-		auth: "api_key",
-		canRedeemReset: false,
-		fetch: { kind: "unsupported" },
-		inflight: { foreground: 0, worker: 0, background: 0 },
-		...data,
-	});
 	const cost = { costUsd: 0, subagentCostUsd: 0, icmCostUsd: 0 };
-	const accounts = [
-		account("QuietCard"),
-		account("BusyCard", { inflight: { foreground: 0, worker: 1, background: 0 } }),
-		account("HighCard", {
-			fetch: {
-				kind: "pending",
-				last: { observedAt: 0, source: "account_api", windows: [{ label: "Quota", usedPercent: 121 }] },
-			},
-		}),
-		account("ActiveCard", { active: true }),
-	];
 	const dashboard = new UsageDashboardComponent({
+		now: () => now,
 		overview: {
 			at: 0,
 			today: cost,
@@ -52,12 +44,81 @@ it("orders provider cards by active, limited, ordinary and quiet accounts and bo
 		canRedeemReset: false,
 		onAction: vi.fn(),
 	});
-	const text = stripVTControlCharacters(dashboard.render(180).join("\n"));
+	return stripVTControlCharacters(dashboard.render(180).join("\n"));
+}
+
+it("orders provider cards by active, limited, ordinary and quiet accounts and bounds the shared gauges", () => {
+	const accounts = [
+		account("QuietCard"),
+		account("BusyCard", { inflight: { foreground: 0, worker: 1, background: 0 } }),
+		account("HighCard", {
+			fetch: {
+				kind: "pending",
+				last: { observedAt: 0, source: "account_api", windows: [{ label: "Quota", usedPercent: 121 }] },
+			},
+		}),
+		account("ActiveCard", { active: true }),
+	];
+	const text = renderDashboard(accounts);
 	expect(text.match(/\w+Card/g)).toEqual(["ActiveCard", "HighCard", "BusyCard", "QuietCard"]);
 	expect(text).toContain("██████░░░░░░");
 	expect(text).toContain("████████████ 121%");
 	expect(accounts[0]?.displayName).toBe("QuietCard");
 });
+
+it("uses the newer usage observation and drops expired windows and holds before ranking cards", () => {
+	const now = 16 * 60_000;
+	const text = renderDashboard(
+		[
+			account("BusyCard", { inflight: { foreground: 0, worker: 1, background: 0 } }),
+			account("QuotaCard", {
+				limit: { reason: "rate_limit", until: now },
+				fetch: {
+					kind: "failed",
+					error: "unavailable",
+					at: now,
+					last: {
+						source: "account_api",
+						observedAt: 0,
+						plan: "Pro",
+						windows: [
+							{ label: "five_hour", usedPercent: 95, resetsAt: now + 60_000 },
+							{ label: "weekly", usedPercent: 100, resetsAt: now },
+							{ label: "Old quota", usedPercent: 94 },
+							{ label: "Monthly", usedPercent: 42, resetsAt: now + 60_000 },
+						],
+					},
+				},
+				passive: { source: "response_headers", observedAt: now, windows: [{ label: "5h", usedPercent: 16 }] },
+			}),
+		],
+		now,
+	);
+	expect(text.match(/\w+Card/g)).toEqual(["BusyCard", "QuotaCard"]);
+	expect(text).toContain("Pro");
+	expect(text).toContain("16%");
+	expect(text).toContain("42%");
+	expect(text).not.toMatch(/95%|100%|94%|rate limit/);
+});
+
+it.each(["failed", "pending"] as const)(
+	"shows the age of retained usage while %s and preserves the update time",
+	(kind) => {
+		const last = { source: "account_api" as const, observedAt: 0, windows: [] };
+		const text = renderDashboard(
+			[
+				account("QuotaCard", {
+					fetch: kind === "failed" ? { kind, last, at: 1, error: "unavailable" } : { kind, last },
+				}),
+			],
+			16 * 60_000,
+		);
+		const words = interfaceText().reports.dashboard;
+		expect(text).toContain(words.updated(new Date(0).toTimeString().slice(0, 8)));
+		expect(text).toContain(kind === "failed" ? words.fetchFailed : words.refreshing);
+		expect(text).toContain(words.stale("16m"));
+	},
+);
 
 it("re-enumerates accounts on updates and ignores superseded or disposed dashboard refreshes", async () => {
 	const provider = "openai-codex";

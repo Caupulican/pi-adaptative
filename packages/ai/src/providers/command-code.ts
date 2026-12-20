@@ -9,7 +9,6 @@
 
 import { calculateCost } from "../models.ts";
 import type { AssistantMessage, Context, Model, SimpleStreamOptions, StreamFunction, StreamOptions } from "../types.ts";
-import { combineAbortSignals } from "../utils/abort-signals.ts";
 import { appendAssistantMessageDiagnostic, singleLinePreview } from "../utils/diagnostics.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { parseStreamingJsonState } from "../utils/json-parse.ts";
@@ -202,7 +201,11 @@ async function postGenerate(
 ): Promise<Response> {
 	signal?.throwIfAborted();
 	const timeoutController = timeoutMs && timeoutMs > 0 ? new AbortController() : undefined;
-	const combined = timeoutController ? combineAbortSignals([signal, timeoutController.signal]) : undefined;
+	// The timer ends at headers, but fetch must still receive caller cancellation while reading the body.
+	const requestSignal =
+		timeoutController && signal
+			? AbortSignal.any([signal, timeoutController.signal])
+			: (timeoutController?.signal ?? signal);
 	const timeoutError = () => new CommandCodeError(`Command Code timed out after ${timeoutMs}ms`, { retryable: true });
 	const timer = timeoutController ? setTimeout(() => timeoutController.abort(timeoutError()), timeoutMs) : undefined;
 	try {
@@ -215,7 +218,7 @@ async function postGenerate(
 				redirect: "error",
 				headers,
 				body,
-				signal: combined?.signal ?? signal,
+				signal: requestSignal,
 			});
 		} catch (error) {
 			signal?.throwIfAborted();
@@ -234,7 +237,6 @@ async function postGenerate(
 		return response;
 	} finally {
 		if (timer !== undefined) clearTimeout(timer);
-		combined?.cleanup();
 	}
 }
 

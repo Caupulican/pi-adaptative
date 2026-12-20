@@ -7,6 +7,7 @@ import {
 } from "../../../core/provider-admission/usage-overview.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { CardFrame } from "./card-frame.ts";
+import { liveUsageWindows, mergeUsageSnapshots } from "./usage-window-status.ts";
 
 export const USAGE_STALE_AFTER_MS = 15 * 60_000;
 
@@ -66,15 +67,17 @@ function filledBar(usedPercent: number): string {
 	return "█".repeat(filled) + "░".repeat(cells - filled);
 }
 
-function dashboardAccount(account: AccountOverview) {
-	const snapshot = latestUsageSnapshot(account.fetch) ?? account.passive;
+function dashboardAccount(account: AccountOverview, now: number) {
+	const snapshot = mergeUsageSnapshots(latestUsageSnapshot(account.fetch), account.passive);
+	const windows = snapshot ? liveUsageWindows(snapshot, now) : [];
+	const limit = account.limit && account.limit.until > now ? account.limit : undefined;
 	const totalInflight = account.inflight.foreground + account.inflight.worker + account.inflight.background;
-	const nearLimit = snapshot?.windows.length ? Math.max(...snapshot.windows.map((w) => w.usedPercent)) >= 80 : false;
+	const nearLimit = windows.some((window) => window.usedPercent >= 80);
 	let rank = 3;
 	if (account.active) rank = 1;
-	else if (account.limit !== undefined || snapshot?.limitReached !== undefined || nearLimit) rank = 2;
+	else if (limit !== undefined || snapshot?.limitReached !== undefined || nearLimit) rank = 2;
 	else if (account.fetch.kind === "unsupported" && !account.passive && totalInflight === 0) rank = 4;
-	return { account, snapshot, totalInflight, nearLimit, rank };
+	return { account, snapshot, windows, limit, totalInflight, rank };
 }
 
 function sessionRootCost(session: UsageOverview["session"]): number {
@@ -154,10 +157,10 @@ function formatProviderCardLines(overview: UsageOverview, width: number, now: nu
 		return [theme.fg("dim", text.noCredentials)];
 	}
 
-	const sorted = overview.accounts.map(dashboardAccount).sort((a, b) => a.rank - b.rank);
+	const sorted = overview.accounts.map((account) => dashboardAccount(account, now)).sort((a, b) => a.rank - b.rank);
 	const result: string[] = [];
 	const quiet: string[] = [];
-	for (const { account, snapshot, totalInflight, nearLimit, rank } of sorted) {
+	for (const { account, snapshot, windows, limit, totalInflight, rank } of sorted) {
 		if (rank === 4) {
 			quiet.push(`${account.displayName} (${authWords[account.auth] ?? account.auth})`);
 			continue;
@@ -165,7 +168,7 @@ function formatProviderCardLines(overview: UsageOverview, width: number, now: nu
 		if (result.length > 0) result.push("");
 		const bullet = account.active
 			? theme.fg("accent", "●")
-			: account.limit || snapshot?.limitReached || nearLimit
+			: rank === 2
 				? theme.fg("warning", "▲")
 				: theme.fg("dim", "○");
 		const authLabel = authWords[account.auth] ?? account.auth;
@@ -184,7 +187,8 @@ function formatProviderCardLines(overview: UsageOverview, width: number, now: nu
 			badges.push(theme.fg("dim", text.refreshing));
 		} else if (account.fetch.kind === "failed") {
 			badges.push(theme.fg("warning", text.fetchFailed));
-		} else if (snapshot) {
+		}
+		if (snapshot) {
 			const age = now - snapshot.observedAt;
 			badges.push(
 				age > USAGE_STALE_AFTER_MS
@@ -205,9 +209,9 @@ function formatProviderCardLines(overview: UsageOverview, width: number, now: nu
 			result.push(truncateToWidth(leftHeader, width, "…"));
 		}
 
-		if (snapshot && snapshot.windows.length > 0) {
-			const labelWidth = Math.min(24, Math.max(0, ...snapshot.windows.map((w) => visibleWidth(w.label))));
-			for (const w of snapshot.windows) {
+		if (windows.length > 0) {
+			const labelWidth = Math.min(24, Math.max(0, ...windows.map((w) => visibleWidth(w.label))));
+			for (const w of windows) {
 				const label = theme.fg("text", padLabel(w.label, labelWidth));
 				const tone = percentTone(w.usedPercent);
 				const bar = tone(filledBar(w.usedPercent));
@@ -218,9 +222,9 @@ function formatProviderCardLines(overview: UsageOverview, width: number, now: nu
 			}
 		}
 
-		if (account.limit) {
+		if (limit) {
 			result.push(
-				`    ${theme.fg("warning", text.limitedUntil(clock(account.limit.until), account.limit.reason.replace(/_/g, " "), span(account.limit.until - now)))}`,
+				`    ${theme.fg("warning", text.limitedUntil(clock(limit.until), limit.reason.replace(/_/g, " "), span(limit.until - now)))}`,
 			);
 		}
 		if (snapshot?.limitReached) {
@@ -446,7 +450,7 @@ export class UsageDashboardComponent implements Component {
 		].join(" · ");
 		return this.frame.render(width, {
 			title: theme.bold(theme.fg("text", text.title)),
-			updated: text.updated(clock(now)),
+			updated: text.updated(clock(this.overview.at)),
 			pinned: formatKpiRows(this.overview, inner),
 			rows: content,
 			bodyRows: Math.max(1, Math.min(content.length, budget - 5)),

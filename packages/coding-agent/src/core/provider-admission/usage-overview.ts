@@ -645,53 +645,38 @@ export function commandCodeUsageSnapshot(
 			: undefined;
 	const monthlyResetsAt = usage.subscription?.currentPeriodEnd;
 
-	if (
-		planCap !== undefined &&
-		planCap > 0 &&
-		(hasBillingPlan || (monthlyRemaining !== undefined && monthlyRemaining > 0))
-	) {
-		if (monthlyRemaining !== undefined) {
-			const cap = Math.max(planCap, monthlyRemaining);
-			const used = Math.max(0, cap - monthlyRemaining);
+	const details: string[] = [];
+	const knownCap = planCap !== undefined && planCap > 0 ? planCap : undefined;
+	const monthly = {
+		id: "monthly",
+		label: "Monthly included",
+		...(monthlyResetsAt !== undefined ? { resetsAt: monthlyResetsAt } : {}),
+	};
+	if (monthlyRemaining !== undefined && (monthlyRemaining > 0 || hasBillingPlan)) {
+		// A positive balance alone says nothing about the percentage consumed.
+		const cap =
+			knownCap !== undefined
+				? Math.max(knownCap, monthlyRemaining)
+				: monthlyRemaining > 0 && billingPeriodSpent !== undefined
+					? monthlyRemaining + billingPeriodSpent
+					: undefined;
+		if (cap !== undefined) {
 			windows.push({
-				id: "monthly",
-				label: "Monthly included",
-				usedPercent: monthlyRemaining <= 0 ? 100 : clampPercent((used / cap) * 100),
-				...(monthlyResetsAt !== undefined ? { resetsAt: monthlyResetsAt } : {}),
+				...monthly,
+				usedPercent: clampPercent(((cap - monthlyRemaining) / cap) * 100),
 				detail: `${usd(monthlyRemaining)} of ${usd(cap)} left`,
 			});
-		} else if (billingPeriodSpent !== undefined) {
-			windows.push({
-				id: "monthly",
-				label: "Monthly included",
-				usedPercent: billingPeriodSpent >= planCap ? 100 : clampPercent((billingPeriodSpent / planCap) * 100),
-				...(monthlyResetsAt !== undefined ? { resetsAt: monthlyResetsAt } : {}),
-				detail: `${usd(billingPeriodSpent)} of ${usd(planCap)} used`,
-			});
-		}
-	} else if (monthlyRemaining !== undefined && (monthlyRemaining > 0 || hasBillingPlan)) {
-		if (monthlyRemaining <= 0) {
-			windows.push({
-				id: "monthly",
-				label: "Monthly included",
-				usedPercent: 100,
-				...(monthlyResetsAt !== undefined ? { resetsAt: monthlyResetsAt } : {}),
-				detail: "$0.00 left",
-			});
+		} else if (monthlyRemaining === 0) {
+			windows.push({ ...monthly, usedPercent: 100, detail: "$0.00 left" });
 		} else {
-			const spent = billingPeriodSpent ?? 0;
-			const cap = monthlyRemaining + spent;
-			windows.push({
-				id: "monthly",
-				label: "Monthly included",
-				usedPercent: clampPercent((spent / cap) * 100),
-				...(monthlyResetsAt !== undefined ? { resetsAt: monthlyResetsAt } : {}),
-				detail:
-					billingPeriodSpent !== undefined
-						? `${usd(monthlyRemaining)} of ${usd(cap)} left`
-						: `${usd(monthlyRemaining)} left`,
-			});
+			details.push(`monthly included ${usd(monthlyRemaining)} left`);
 		}
+	} else if (hasBillingPlan && knownCap !== undefined && billingPeriodSpent !== undefined) {
+		windows.push({
+			...monthly,
+			usedPercent: clampPercent((billingPeriodSpent / knownCap) * 100),
+			detail: `${usd(billingPeriodSpent)} of ${usd(knownCap)} used`,
+		});
 	}
 
 	for (const [index, orgLimit] of usage.whoami.orgLimits.entries()) {
@@ -723,7 +708,6 @@ export function commandCodeUsageSnapshot(
 	const extraCreditsUsd = (credits?.purchasedCredits ?? 0) + (credits?.freeCredits ?? 0);
 	const balance = hasExtraCredits ? `extra credits ${usd(extraCreditsUsd)} USD` : undefined;
 
-	const details: string[] = [];
 	if (summary) {
 		const prefix = summary.periodBasis === "billing-period" ? "billing period" : "usage summary";
 		if (summary.totalCost !== undefined && summary.totalCount !== undefined) {

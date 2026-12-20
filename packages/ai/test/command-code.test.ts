@@ -371,6 +371,33 @@ describe("Command Code provider regressions", () => {
 			expect(output.errorMessage).toContain("Command Code timed out after 250ms");
 		});
 
+		it("keeps caller cancellation connected to a stalled body after the fetch timeout is cleared", async () => {
+			const caller = new AbortController();
+			const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+				const body = new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(new TextEncoder().encode('{"type":"text-delta","text":"Partial"}\n'));
+						init?.signal?.addEventListener("abort", () => controller.error(init.signal?.reason), { once: true });
+					},
+				});
+				return new Response(body);
+			});
+			vi.stubGlobal("fetch", fetchMock);
+			const stream = streamCommandCode(makeModel(), makeContext(), {
+				apiKey: "cc-test-key",
+				signal: caller.signal,
+				timeoutMs: 30_000,
+			});
+			for await (const event of stream) {
+				if (event.type === "text_delta") {
+					caller.abort();
+					expect(fetchMock.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+				}
+			}
+			expect((await stream.result()).stopReason).toBe("aborted");
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+		});
+
 		it("recovers from HTTP 401 via onAuthRejection and keeps the refreshed key on pause_turn continuations", async () => {
 			const seenAuth: Array<string | null> = [];
 			let call = 0;

@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+### Fixed
+
+- The usage dashboard now combines account and response readings, hides expired windows and holds, and shows the reading age during failed or pending refreshes.
+- Command Code shows a remaining monthly balance without assuming 0% usage when the allowance and spend are unknown.
+
 ## [0.105.43] - 2026-12-20
 
 ### Changed

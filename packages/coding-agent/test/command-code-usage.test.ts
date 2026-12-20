@@ -6,6 +6,7 @@
 
 import { fetchCommandCodeAccountUsage } from "@caupulican/pi-ai";
 import { describe, expect, it, vi } from "vitest";
+import { decideSubscriptionAllowance } from "../src/core/provider-admission/subscription-allowance.ts";
 import { commandCodeUsageSnapshot, xaiUsageSnapshot } from "../src/core/provider-admission/usage-overview.ts";
 
 describe("Command Code usage snapshot projection", () => {
@@ -122,6 +123,26 @@ describe("Command Code usage snapshot projection", () => {
 				},
 			],
 		});
+	});
+
+	it("keeps the allowance unknown when only the remaining monthly balance is known", () => {
+		const usage = {
+			whoami: { user: {}, orgLimits: [] },
+			subscription: { status: "active" },
+			billingCredits: { credits: { monthlyCredits: 12 } },
+		};
+		const snapshot = commandCodeUsageSnapshot(usage);
+		expect(snapshot.details).toEqual(["monthly included $12.00 left"]);
+		expect(decideSubscriptionAllowance({ ...snapshot, observedAt: 1, source: "account_api" }, 1, 90)).toMatchObject({
+			kind: "unknown",
+			cause: "noWindow",
+		});
+		expect(commandCodeUsageSnapshot({ ...usage, usageSummary: { totalCost: 0 } }).windows).toMatchObject([
+			{ id: "monthly", usedPercent: 0 },
+		]);
+		expect(
+			commandCodeUsageSnapshot({ ...usage, billingCredits: { credits: { monthlyCredits: 0 } } }).windows,
+		).toMatchObject([{ id: "monthly", usedPercent: 100 }]);
 	});
 
 	it("surfaces xAI subscriptionTier, maps protobuf periodType enums, and falls back to billingPeriodEnd for resetsAt", () => {
