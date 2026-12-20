@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Subscription clients now present Claude Code 2.1.353 and AGY 1.6.1 identities. Command Code stays on 1.99.1.
+
 ## [0.105.42] - 2026-12-20
 
 ### Changed

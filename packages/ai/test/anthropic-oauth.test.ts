@@ -156,7 +156,7 @@ describe("Claude reviewed request identity", () => {
 	});
 
 	it("packages the reviewed external CLI identity for OAuth usage", () => {
-		expect(PACKAGED_ANTHROPIC_IDENTITY.usageUserAgent).toBe("claude-cli/2.1.334 (external, cli)");
+		expect(PACKAGED_ANTHROPIC_IDENTITY.usageUserAgent).toBe("claude-cli/2.1.353 (external, cli)");
 		expect(PACKAGED_ANTHROPIC_IDENTITY.usageUserAgent).toBe(PACKAGED_ANTHROPIC_IDENTITY.messagesUserAgent);
 	});
 
@@ -444,6 +444,31 @@ describe("Claude authorization", () => {
 			messagesUserAgent: "claude-cli/2.1.334 (external, cli)",
 			usageUserAgent: "claude-cli/2.1.334 (external, cli)",
 		});
+	});
+
+	it("selects installed Claude 2.1.353 only for its reviewed digest", async () => {
+		const { AnthropicCompatibilityResolver } = await vi.importActual<
+			typeof import("../src/providers/anthropic-identity.ts")
+		>("../src/providers/anthropic-identity.ts");
+		const current = REVIEWED_CLAUDE_INSTALLATIONS.find((row) => row.version === "2.1.353")!;
+		expect(current.sha256).toBe("6c8bbf41f69362e84ab62bfc261cd6d191de8c8c004fe4c4a93774e4c08df399");
+		expect(current.oauth).toBe(ANTHROPIC_OAUTH_PROTOCOL);
+		const selected = await new AnthropicCompatibilityResolver({
+			inspect: async () => ({ status: "inspected", sha256: current.sha256 }),
+		}).resolve("reviewed-2.1.353");
+		expect(selected).toMatchObject({ inspection: "reviewed", source: "installed" });
+		expect(selected.identity).toEqual({
+			version: "2.1.353",
+			messagesUserAgent: "claude-cli/2.1.353 (external, cli)",
+			usageUserAgent: "claude-cli/2.1.353 (external, cli)",
+		});
+		const changed = `${current.sha256.slice(0, -1)}${current.sha256.endsWith("9") ? "8" : "9"}`;
+		const rejected = await new AnthropicCompatibilityResolver({
+			inspect: async () => ({ status: "inspected", sha256: changed }),
+		}).resolve("changed-2.1.353");
+		expect(rejected).toMatchObject({ inspection: "unreviewed", source: "packaged" });
+		expect(rejected.installedVersion).toBeUndefined();
+		expect(rejected.identity).toBe(PACKAGED_ANTHROPIC_IDENTITY);
 	});
 
 	it("requests the privacy grant only for profiles whose interactive login enables it", () => {

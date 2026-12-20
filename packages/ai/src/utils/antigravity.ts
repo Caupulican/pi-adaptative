@@ -77,6 +77,10 @@ export const REVIEWED_ANTIGRAVITY_INSTALLATIONS = Object.freeze([
 		version: "1.5.26",
 		sha256: "e3750a6a1ff2fe9270e1ba85fecb3299e425aea6c372b8cc3ae4781803c83d82",
 	}),
+	Object.freeze({
+		version: "1.6.1",
+		sha256: "93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57",
+	}),
 ]);
 
 export function antigravityObject(value: unknown): Record<string, unknown> {

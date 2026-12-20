@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Recognize installed Claude Code 2.1.353 and AGY 1.6.1. Packaged subscription identity is now `claude-cli/2.1.353 (external, cli)` for Messages and usage, and `antigravity/cli/1.6.1`. OAuth grants and the user-agent shapes are unchanged. Command Code remains 1.99.1; its installed bundle matches the reviewed release.
+
 ## [0.105.42] - 2026-12-20
 
 ### Changed
