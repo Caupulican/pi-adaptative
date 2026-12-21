@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- Knowledge collection: an extraction that ended without a candidate submission is now retried after a delay within the retry bound, like a failed request, instead of waiting for a configuration change.
+
 ## [0.105.45] - 2026-12-20
 
 ### Added

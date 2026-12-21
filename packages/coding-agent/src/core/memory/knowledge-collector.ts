@@ -950,17 +950,17 @@ export class KnowledgeCollector {
 			// A paid attempt with an unknown outcome is never replayed: its work is keyed by model and engine, so only a
 			// configuration change can give the source new work.
 			const refusal = providerAdmissionRefusalOf(error);
+			const code = error instanceof KnowledgeExtractionRefusal ? error.code : undefined;
 			if (error instanceof KnowledgeWorkUnresolved) hold("configuration:unresolved_work");
 			else if (isRequestSpendRefusal(error)) hold("configuration:spending");
-			else if (error instanceof KnowledgeExtractionRefusal) hold(`configuration:${error.code}`);
-			// A request refused at provider admission was never sent: the source waits for the time admission reopens,
-			// without spending its retry bound, instead of trying again into the same refusal.
+			else if (code !== undefined && code !== "missing_submission") hold(`configuration:${code}`);
+			// A request refused at provider admission was never sent: the source waits until admission reopens, at no retry cost.
 			else if (refusal) {
 				logProviderLanePark("knowledge_collection", refusal);
 				hold("provider:refused", refusal.retryAt);
 			}
-			// A failed request may be transient: it is tried again after a delay, within the retry bound.
-			else hold("context:collection_failed", this.deps.time.now() + RETRY_DELAY_MS);
+			// A failed request or a reading without a submission may be transient: it is tried again after a delay, within the retry bound.
+			else hold(`context:${code ?? "collection_failed"}`, this.deps.time.now() + RETRY_DELAY_MS);
 			return false;
 		} finally {
 			journal.release(claim);
