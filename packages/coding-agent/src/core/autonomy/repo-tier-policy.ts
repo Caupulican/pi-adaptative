@@ -354,7 +354,15 @@ function expandShellVars(raw: string, vars: ReadonlyMap<string, string>): string
 
 function isTempOrScratchPath(resolved: string, extraScratchDirs: readonly string[]): boolean {
 	if (nodePath.basename(resolved) === ".git") return false;
-	const roots = ["/tmp", tmpdir(), ...(process.env.TMPDIR ? [process.env.TMPDIR] : []), ...extraScratchDirs];
+	const parsedRoot = nodePath.parse(resolved).root;
+	const tmpOnDrive = parsedRoot ? nodePath.join(parsedRoot, "tmp") : "/tmp";
+	const roots = [
+		"/tmp",
+		tmpOnDrive,
+		tmpdir(),
+		...(process.env.TMPDIR ? [process.env.TMPDIR] : []),
+		...extraScratchDirs,
+	];
 	return roots.some((root) => {
 		const abs = nodePath.resolve(root);
 		return resolved !== abs && pathContains(abs, resolved);

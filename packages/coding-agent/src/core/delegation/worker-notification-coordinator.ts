@@ -508,11 +508,15 @@ export class WorkerNotificationCoordinator {
 			}
 			this.completeDelivery(batch);
 		});
+		let failed = false;
 		this.deliveryTail = delivery
-			.catch((error: unknown) => this.failDelivery(batch, error))
+			.catch((error: unknown) => {
+				failed = true;
+				this.failDelivery(batch, error);
+			})
 			.finally(() => {
 				this.deliveryActive = false;
-				if (!this.disposed && this.pending.size > 0) this.schedule();
+				if (!this.disposed && !failed && this.pending.size > 0 && this.retryAlarm === undefined) this.schedule();
 			});
 	}
 }

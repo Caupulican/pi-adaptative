@@ -17,7 +17,11 @@ import { type SteeringPlane, WorkerSemanticSupervisor } from "../src/core/superv
 import { SYSTEM_TIMER_PORT } from "../src/core/util/timer-port.ts";
 import { classifyStartedCall } from "../src/core/watches/watch-auto-arm.ts";
 import type { AgentMessage, AgentTool } from "../src/kernel/index.ts";
-import { createToolFailureMemoryTracker, sanitizeToolFailureContext } from "../src/kernel/tool-failure-memory.ts";
+import {
+	createToolFailureMemoryTracker,
+	rememberToolFailure,
+	sanitizeToolFailureContext,
+} from "../src/kernel/tool-failure-memory.ts";
 
 const NOW = "2026-12-21T12:00:00.000Z";
 
@@ -83,6 +87,45 @@ describe("session stall recovery regressions", () => {
 			gate.resolve();
 			for (let i = 0; i < 10; i++) await Promise.resolve();
 			expect(batches).toEqual([["w1"], ["w2", "w3"]]);
+		} finally {
+			coordinator.dispose();
+		}
+	});
+
+	it("preserves the retry backoff alarm when notify() rejects", async () => {
+		const delays: number[] = [];
+		const cleared: unknown[] = [];
+		let timerSeq = 0;
+		const coordinator = new WorkerNotificationCoordinator({
+			timers: {
+				now: () => 0,
+				setTimeout: (_fn, delayMs) => {
+					delays.push(delayMs);
+					return ++timerSeq;
+				},
+				clearTimeout: (handle) => {
+					cleared.push(handle);
+				},
+			},
+			getWorkerRecords: () => [],
+			emitStatus: vi.fn(),
+			notify: async () => {
+				throw new Error("delivery refused");
+			},
+			warn: vi.fn(),
+			markDurableDelivered: vi.fn(),
+		});
+		try {
+			coordinator.recordTerminal({
+				laneId: "w-retry",
+				type: "worker" as const,
+				attemptId: "a-retry",
+				status: "succeeded" as const,
+				completedAt: NOW,
+			});
+			for (let i = 0; i < 10; i++) await Promise.resolve();
+			expect(delays).toContain(100);
+			expect(cleared).toEqual([]);
 		} finally {
 			coordinator.dispose();
 		}
@@ -158,11 +201,19 @@ describe("session stall recovery regressions", () => {
 		try {
 			const repoA = join(root, "repo-a");
 			const repoB = join(root, "repo-b");
-			const cdPush = classifyStartedCall("bash", { command: `cd ${repoA} && git push origin main` }, root);
+			const cdPush = classifyStartedCall(
+				"bash",
+				{ command: `cd ${repoA.replace(/\\/g, "/")} && git push origin main` },
+				root,
+			);
 			expect(cdPush?.pushes).toBe(true);
 			expect(cdPush?.pushDirs).toEqual([repoA]);
 
-			const flagPush = classifyStartedCall("bash", { command: `git -C ${repoB} push origin main` }, root);
+			const flagPush = classifyStartedCall(
+				"bash",
+				{ command: `git -C ${repoB.replace(/\\/g, "/")} push origin main` },
+				root,
+			);
 			expect(flagPush?.pushes).toBe(true);
 			expect(flagPush?.pushDirs).toEqual([repoB]);
 		} finally {
@@ -182,8 +233,8 @@ describe("session stall recovery regressions", () => {
 			for (const command of [
 				"cd /tmp/work && rm -f out.txt",
 				"R=/tmp/work; rm -f $R/out.txt",
-				`rm -rf ${join(agentDir, "work", "scratch", "tmp-run")}`,
-				`cd ${repo} && rm -rf __pycache__`,
+				`rm -rf ${join(agentDir, "work", "scratch", "tmp-run").replace(/\\/g, "/")}`,
+				`cd ${repo.replace(/\\/g, "/")} && rm -rf __pycache__`,
 			]) {
 				expect(
 					classifyTier1BoundaryOperations({
@@ -412,6 +463,16 @@ describe("session stall recovery regressions", () => {
 		sanitizeToolFailureContext(execHistory, "");
 		expect(createToolFailureMemoryTracker(execHistory).size).toBe(0);
 
+		const authRecord = rememberToolFailure(
+			new Map(),
+			"bash",
+			{ command: "git push --force" },
+			"rejected",
+			"owner_authorization_required",
+			"Ask the owner before retrying.",
+			"Blocked: owner authorization required",
+			"policy",
+		);
 		const authHistory: AgentMessage[] = [
 			{
 				role: "assistant",
@@ -436,7 +497,7 @@ describe("session stall recovery regressions", () => {
 				toolName: "bash",
 				timestamp: 2,
 				isError: true,
-				details: { failureCode: "owner_authorization_required", phase: "policy" },
+				details: { piToolFailureMemory: authRecord },
 				content: [{ type: "text", text: "Blocked: owner authorization required" }],
 			},
 			{ role: "user", content: "Next user turn", timestamp: 3 },
