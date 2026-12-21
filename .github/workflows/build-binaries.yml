@@ -461,7 +461,8 @@ jobs:
           NOTES_FILE="${WORK_DIR}/release-notes.md"
           mkdir -p "${WORK_DIR}"
           awk "/^## \[${VERSION}\]/{flag=1; next} /^## \[/{flag=0} flag" packages/coding-agent/CHANGELOG.md > "${NOTES_FILE}"
-          if [ ! -s "${NOTES_FILE}" ]; then
+          # An empty section still yields a blank line, so a size test alone lets an empty note through.
+          if ! grep -q '[^[:space:]]' "${NOTES_FILE}"; then
             echo "::error::No changelog entry found for ${VERSION} in packages/coding-agent/CHANGELOG.md; refusing to publish a release with placeholder notes." >&2
             exit 1
           fi
