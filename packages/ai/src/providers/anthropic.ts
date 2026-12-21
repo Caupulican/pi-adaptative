@@ -64,9 +64,8 @@ import {
 } from "./anthropic-model-family.ts";
 import {
 	anthropicOAuthMessagesQuery,
-	anthropicOAuthSystemBlocks,
+	anthropicSystemBlocks,
 	buildAnthropicOAuthClientOptions,
-	mergeAnthropicHeaders,
 	resolveAnthropicOAuthAuthentication,
 } from "./anthropic-oauth-headers.ts";
 import { AnthropicUsageAccumulator } from "./anthropic-usage.ts";
@@ -808,7 +807,7 @@ async function createClient(
 			apiKey: null,
 			authToken: null,
 			baseURL: model.provider === "cloudflare-ai-gateway" ? resolveCloudflareBaseUrl(model) : model.baseUrl,
-			defaultHeaders: mergeAnthropicHeaders(protocolHeaders, model.headers, optionsHeaders),
+			defaultHeaders: { ...protocolHeaders, ...model.headers, ...optionsHeaders },
 		});
 		return { client, isOAuthToken: false };
 	}
@@ -838,16 +837,14 @@ async function createClient(
 			apiKey: null,
 			authToken: null,
 			baseURL: resolveCloudflareBaseUrl(model),
-			defaultHeaders: mergeAnthropicHeaders(
-				{
-					...protocolHeaders,
-					"cf-aig-authorization": `Bearer ${apiKey}`,
-					"x-api-key": null,
-					Authorization: null,
-				},
-				model.headers,
-				optionsHeaders,
-			),
+			defaultHeaders: {
+				...protocolHeaders,
+				"cf-aig-authorization": `Bearer ${apiKey}`,
+				"x-api-key": null,
+				Authorization: null,
+				...model.headers,
+				...optionsHeaders,
+			},
 		});
 
 		return { client, isOAuthToken: false };
@@ -859,7 +856,7 @@ async function createClient(
 			apiKey: null,
 			authToken: apiKey,
 			baseURL: model.baseUrl,
-			defaultHeaders: mergeAnthropicHeaders(protocolHeaders, model.headers, dynamicHeaders, optionsHeaders),
+			defaultHeaders: { ...protocolHeaders, ...model.headers, ...dynamicHeaders, ...optionsHeaders },
 		});
 
 		return { client, isOAuthToken: false };
@@ -876,7 +873,7 @@ async function createClient(
 		apiKey,
 		authToken: null,
 		baseURL: model.baseUrl,
-		defaultHeaders: mergeAnthropicHeaders(protocolHeaders, sessionAffinityHeaders, model.headers, optionsHeaders),
+		defaultHeaders: { ...protocolHeaders, ...sessionAffinityHeaders, ...model.headers, ...optionsHeaders },
 	});
 
 	return { client, isOAuthToken: false };
@@ -943,12 +940,8 @@ function buildParams(
 	};
 
 	const systemPrompt = context.systemPrompt ? sanitizeSurrogates(context.systemPrompt) : undefined;
-	if (created.isOAuthToken) {
-		params.system = anthropicOAuthSystemBlocks(created.compatibility.identity.version, systemPrompt, cacheControl);
-	} else if (systemPrompt) {
-		// Keep the system and its preceding tools warm across changes in the turn history.
-		params.system = [{ type: "text", text: systemPrompt, ...(cacheControl ? { cache_control: cacheControl } : {}) }];
-	}
+	const system = anthropicSystemBlocks(created, context.messages, systemPrompt, cacheControl);
+	if (system) params.system = system;
 
 	// Temperature is incompatible with extended thinking (adaptive or budget-based),
 	// and some newer Anthropic models reject it entirely.

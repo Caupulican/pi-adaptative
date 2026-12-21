@@ -8,7 +8,7 @@
 import { isAccountHeaderValue, readBoundedResponseText } from "../../providers/account-request.ts";
 import type { AnthropicOAuthProtocol } from "../../providers/anthropic-compatibility-profile.ts";
 import { resolveAnthropicCompatibility } from "../../providers/anthropic-identity.ts";
-import { anthropicOAuthRequestContext } from "../../providers/anthropic-oauth-headers.ts";
+import { ANTHROPIC_OAUTH_CONTEXT } from "../../providers/anthropic-oauth-headers.ts";
 import { isRecord } from "../value-guards.ts";
 import { startAnthropicCallback } from "./anthropic-callback.ts";
 import { awaitAuthorizationInput } from "./authorization-input.ts";
@@ -449,7 +449,7 @@ export const anthropicOAuthProvider: OAuthProviderInterface = {
 	},
 
 	getRequestContext() {
-		return anthropicOAuthRequestContext();
+		return ANTHROPIC_OAUTH_CONTEXT;
 	},
 
 	mergeRefreshCommit(current, posted, received) {

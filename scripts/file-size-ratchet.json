@@ -1,7 +1,7 @@
 {
 	"description": "Ratchet for TypeScript source over the line limit. Each value is the file line count when it was last checked; a listed file may only shrink. Lower a value when a split lands; never raise one. Enforced by scripts/check-file-size.mjs (in check:static). The agent-session.ts coordinator ceiling is enforced by scripts/check-coordinator-boundaries.mjs.",
 	"limit": 1200,
-	"totalLimit": 736320,
+	"totalLimit": 736318,
 	"files": {
 		"packages/coding-agent/src/core/delegation/worker-delegation-controller.ts": 5998,
 		"packages/coding-agent/src/kernel/session/session-manager.ts": 3254,
@@ -45,7 +45,7 @@
 		"packages/coding-agent/src/core/tools/goal.ts": 1444,
 		"packages/coding-agent/src/core/tools/bash.ts": 1300,
 		"packages/coding-agent/src/core/worktree-sync/git-engine.ts": 1389,
-		"packages/ai/src/providers/anthropic.ts": 1259,
+		"packages/ai/src/providers/anthropic.ts": 1252,
 		"packages/coding-agent/src/core/prompt-submission-controller.ts": 1341,
 		"packages/coding-agent/src/core/models/local-runtime.ts": 1384,
 		"packages/coding-agent/src/core/session-edge-intent-controller.ts": 1296,

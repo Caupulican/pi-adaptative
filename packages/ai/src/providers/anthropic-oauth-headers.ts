@@ -1,24 +1,13 @@
-/**
- * Anthropic OAuth request ownership: authentication detection, query selection, deterministic header
- * merging and the Claude Code subscription identity/session headers.
- */
+/** Anthropic OAuth request ownership: authentication detection, query selection, the request's system
+ * blocks and the Claude Code subscription identity/session headers. */
 
+import { createHash } from "node:crypto";
 import type { ProviderRequestContext } from "../utils/oauth/types.ts";
 import { isAccountHeaderValue } from "./account-request.ts";
 import type { AnthropicCompatibilitySnapshot } from "./anthropic-identity.ts";
 
-const ANTHROPIC_OAUTH_CONTEXT = Object.freeze({ provider: "anthropic", authentication: "oauth" } as const);
-
-export function mergeAnthropicHeaders(
-	...headerSources: (Record<string, string | null> | undefined)[]
-): Record<string, string | null> {
-	return Object.assign({}, ...headerSources.filter((headers) => headers !== undefined));
-}
-
 /** The credential owner, rather than token spelling, marks stored Anthropic subscription OAuth. */
-export function anthropicOAuthRequestContext(): ProviderRequestContext {
-	return ANTHROPIC_OAUTH_CONTEXT;
-}
+export const ANTHROPIC_OAUTH_CONTEXT = Object.freeze({ provider: "anthropic", authentication: "oauth" } as const);
 
 export function resolveAnthropicOAuthAuthentication(
 	context: ProviderRequestContext | undefined,
@@ -44,24 +33,40 @@ export function anthropicOAuthMessagesQuery(
 	return isOAuth && provider === "anthropic" && direct ? { beta: "true" } : undefined;
 }
 
-/**
- * System blocks of a subscription request; Claude Code attributes each request ahead of every other block.
- * shortcut: version, entry point and first-party constant only, without Claude Code's binary-derived
- * version suffix or per-request session fields.
- */
-export function anthropicOAuthSystemBlocks<C>(
+/** Claude Code's version suffix: the first three hex characters of the SHA-256 of the salt `59cf53e54c78`
+ * (2.1.337 and 2.1.353), the characters at positions 4, 7 and 20 of the first user text (`0` when absent)
+ * and the version. Verified against captured 2.1.353 requests. */
+function claudeVersionFingerprint(
+	messages: readonly { role?: string; content?: string | { type?: string; text?: unknown }[] }[] | undefined,
 	version: string,
+): string {
+	const content = messages?.find((message) => message.role === "user")?.content;
+	const text = typeof content === "string" ? content : content?.find((part) => part.type === "text")?.text;
+	const characters = [4, 7, 20].map((index) => (typeof text === "string" ? text[index] : "") || "0").join("");
+	return createHash("sha256").update(`59cf53e54c78${characters}${version}`).digest("hex").slice(0, 3);
+}
+
+/** System blocks of a request. A subscription request leads with Claude Code's attribution block.
+ * shortcut: `cch` stays the 2.1.337 constant and the session fields stay omitted; 2.1.353 sends a
+ * five-hex `cch` per process whose rule is unknown. Upgrade when that rule is established. */
+export function anthropicSystemBlocks<C>(
+	created: { isOAuthToken: false } | { isOAuthToken: true; compatibility: { identity: { version: string } } },
+	messages: readonly { role?: string; content?: string | { type?: string; text?: unknown }[] }[] | undefined,
 	systemPrompt: string | undefined,
 	cacheControl: C | undefined,
-): { type: "text"; text: string; cache_control?: C }[] {
+): { type: "text"; text: string; cache_control?: C }[] | undefined {
 	const block = (text: string, cached = true) => ({
 		type: "text" as const,
 		text,
 		...(cached && cacheControl ? { cache_control: cacheControl } : {}),
 	});
+	// Keep the system and its preceding tools warm across changes in the turn history.
+	if (!created.isOAuthToken) return systemPrompt ? [block(systemPrompt)] : undefined;
+	const version = created.compatibility.identity.version;
+	const fingerprint = claudeVersionFingerprint(messages, version);
 	// The caller's following marker already caches the identity block.
 	return [
-		block(`x-anthropic-billing-header: cc_version=${version}; cc_entrypoint=cli; cch=00000;`, false),
+		block(`x-anthropic-billing-header: cc_version=${version}.${fingerprint}; cc_entrypoint=cli; cch=00000;`, false),
 		block("You are Claude Code, Anthropic's official CLI for Claude.", !systemPrompt),
 		...(systemPrompt ? [block(systemPrompt)] : []),
 	];

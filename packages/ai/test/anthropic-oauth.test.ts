@@ -15,7 +15,8 @@ import {
 import { resolveAnthropicCompatibility } from "../src/providers/anthropic-identity.ts";
 import { resolveAnthropicOAuthAuthentication } from "../src/providers/anthropic-oauth-headers.ts";
 import { ClaudeInstallationInspector } from "../src/providers/claude-installation.ts";
-import type { Model } from "../src/types.ts";
+import type { Context, Model } from "../src/types.ts";
+import { createEmptyUsage } from "../src/usage.ts";
 import { anthropicOAuthProvider, loginAnthropic } from "../src/utils/oauth/anthropic.ts";
 import { startAnthropicCallback } from "../src/utils/oauth/anthropic-callback.ts";
 
@@ -218,7 +219,8 @@ describe("Claude request authentication ownership", () => {
 		);
 	});
 
-	const attribution = `x-anthropic-billing-header: cc_version=${PACKAGED_ANTHROPIC_IDENTITY.version}; cc_entrypoint=cli; cch=00000;`;
+	// Without a user message every fingerprint position reads `0`.
+	const attribution = `x-anthropic-billing-header: cc_version=${PACKAGED_ANTHROPIC_IDENTITY.version}.05d; cc_entrypoint=cli; cch=00000;`;
 
 	async function systemTexts(request: Request): Promise<string[]> {
 		const body = (await request.json()) as { system?: { text?: string }[] | string };
@@ -270,6 +272,38 @@ describe("Claude request authentication ownership", () => {
 			attribution,
 			"You are Claude Code, Anthropic's official CLI for Claude.",
 		]);
+	});
+
+	it("suffixes the version from the first user text like captured Claude Code 2.1.353", async () => {
+		const user = (content: unknown, timestamp = 1) =>
+			({ role: "user", content, timestamp }) as Context["messages"][number];
+		const assistant: Context["messages"][number] = {
+			role: "assistant",
+			model: model.id,
+			api: model.api,
+			provider: model.provider,
+			timestamp: 0,
+			stopReason: "stop",
+			usage: createEmptyUsage(),
+			content: [{ type: "text", text: "earlier answer" }],
+		};
+		const p1 = "abcdefghijklmnopqrstuvwxyz0123456789";
+		const p2 = "0123456789abcdefghijklmnopqrstuvwxyz";
+		const captures: [Context["messages"], string][] = [
+			[[user(p1)], "b89"],
+			[[user([{ type: "text", text: p2 }])], "b33"],
+			// The first user message decides: earlier non-user turns are skipped and later user turns ignored.
+			[[assistant, user(p1)], "b89"],
+			[[user(p2), user(p1, 2)], "b33"],
+			[[user("abc")], "05d"],
+		];
+		for (const [messages, suffix] of captures) {
+			const requests = captureMessages();
+			await streamAnthropic(model, { messages }, storedOAuth).result();
+			expect((await systemTexts(requests[0]!))[0]).toBe(
+				`x-anthropic-billing-header: cc_version=${PACKAGED_ANTHROPIC_IDENTITY.version}.${suffix}; cc_entrypoint=cli; cch=00000;`,
+			);
+		}
 	});
 
 	it.each(["adapter", "caller"] as const)("scopes raw OAuth routing to the SDK client owner (%s)", async (owner) => {
