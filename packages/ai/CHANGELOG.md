@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- Claude Code's billing-attribution system block is now limited to stored subscription credentials and requests to Anthropic's direct API. A raw OAuth token sent through a custom endpoint or another provider keeps its prior routing and system blocks, as the 0.105.46 notes state.
+
 ## [0.105.46] - 2026-12-21
 
 ### Changed

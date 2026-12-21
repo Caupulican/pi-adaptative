@@ -22,15 +22,9 @@ export function resolveAnthropicOAuthAuthentication(
 	return accessToken.startsWith("sk-ant-oat");
 }
 
-/** Select the beta Messages route only for Pi-owned OAuth against the direct Anthropic API. */
-export function anthropicOAuthMessagesQuery(
-	provider: string,
-	baseUrl: string,
-	isOAuth: boolean,
-): { beta: "true" } | undefined {
-	const direct = baseUrl === "https://api.anthropic.com" || baseUrl === "https://api.anthropic.com/";
-	return isOAuth && provider === "anthropic" && direct ? { beta: "true" } : undefined;
-}
+/** Anthropic's own API base, with or without the trailing slash. */
+export const isDirectAnthropicBaseUrl = (baseUrl: string) =>
+	baseUrl === "https://api.anthropic.com" || baseUrl === "https://api.anthropic.com/";
 
 /** Claude Code's version suffix: the first three hex characters of the SHA-256 of the salt `59cf53e54c78`
  * (2.1.337 and 2.1.353), the characters at positions 4, 7 and 20 of the first user text (`0` when absent)
@@ -47,11 +41,14 @@ function claudeVersionFingerprint(
 	return createHash("sha256").update(`59cf53e54c78${characters}${version}`).digest("hex").slice(0, 3);
 }
 
-/** System blocks of a request. A subscription request leads with Claude Code's attribution block.
+/** System blocks of a request. A stored credential or the direct API is attributed and leads with Claude Code's
+ * attribution block; a raw token sent elsewhere keeps the identity block only.
  * shortcut: `cch` stays the 2.1.337 constant and the session fields stay omitted; 2.1.353 sends a
  * five-hex `cch` per process whose rule is unknown. Upgrade when that rule is established. */
 export function anthropicSystemBlocks<C>(
-	created: { isOAuthToken: false } | { isOAuthToken: true; compatibility: { identity: { version: string } } },
+	created:
+		| { isOAuthToken: false }
+		| { isOAuthToken: true; attributed: boolean; compatibility: { identity: { version: string } } },
 	messages: readonly { role?: string; content?: string | { type?: string; text?: unknown }[] }[] | undefined,
 	systemPrompt: string | undefined,
 	cacheControl: C | undefined,
@@ -64,10 +61,12 @@ export function anthropicSystemBlocks<C>(
 	// Keep the system and its preceding tools warm across changes in the turn history.
 	if (!created.isOAuthToken) return systemPrompt ? [block(systemPrompt)] : undefined;
 	const version = created.compatibility.identity.version;
-	const fingerprint = claudeVersionFingerprint(messages, version);
-	// The caller's following marker already caches the identity block.
+	const fingerprint = created.attributed ? claudeVersionFingerprint(messages, version) : undefined;
+	const attribution =
+		fingerprint && `x-anthropic-billing-header: cc_version=${version}.${fingerprint}; cc_entrypoint=cli; cch=00000;`;
+	// The caller's following marker already caches the attribution and identity blocks.
 	return [
-		block(`x-anthropic-billing-header: cc_version=${version}.${fingerprint}; cc_entrypoint=cli; cch=00000;`, false),
+		...(attribution ? [block(attribution, false)] : []),
 		block("You are Claude Code, Anthropic's official CLI for Claude.", !systemPrompt),
 		...(systemPrompt ? [block(systemPrompt)] : []),
 	];

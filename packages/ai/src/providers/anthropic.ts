@@ -63,9 +63,9 @@ import {
 	usesAdaptiveAnthropicThinking,
 } from "./anthropic-model-family.ts";
 import {
-	anthropicOAuthMessagesQuery,
 	anthropicSystemBlocks,
 	buildAnthropicOAuthClientOptions,
+	isDirectAnthropicBaseUrl,
 	resolveAnthropicOAuthAuthentication,
 } from "./anthropic-oauth-headers.ts";
 import { AnthropicUsageAccumulator } from "./anthropic-usage.ts";
@@ -569,7 +569,10 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 					const guarded = wrapSdkClientWireFetch(client, options);
 					if (!guarded.wrapped) prepareProviderWireSend(options);
 					else assertProviderTransportAuthorized(options);
-					const query = anthropicOAuthMessagesQuery(model.provider, client.baseURL, isOAuthToken);
+					// The beta route is only for Pi-owned OAuth against the direct Anthropic API.
+					const direct =
+						isOAuthToken && model.provider === "anthropic" && isDirectAnthropicBaseUrl(client.baseURL);
+					const query = direct ? { beta: "true" } : undefined;
 					return guarded.client.messages
 						.create({ ...payload.params, stream: true }, { ...requestOptions, ...(query ? { query } : {}) })
 						.asResponse();
@@ -768,14 +771,15 @@ type AnthropicClientOptions = Pick<NonNullable<ConstructorParameters<typeof Anth
 	defaultHeaders: Record<string, string | null>;
 };
 
-function createAnthropicSdkClient(options: AnthropicClientOptions): Anthropic {
+/** An ordinary SDK client: none of the subscription routing, attribution or identity applies. */
+function createPlainClient(options: AnthropicClientOptions): AnthropicClient {
 	prepareCommandCodeDefaults("anthropic-messages", options.baseURL, options.defaultHeaders);
-	return new Anthropic({ ...options, dangerouslyAllowBrowser: true });
+	return { client: new Anthropic({ ...options, dangerouslyAllowBrowser: true }), isOAuthToken: false };
 }
 
 type AnthropicClient =
 	| { client: Anthropic; isOAuthToken: false }
-	| { client: Anthropic; isOAuthToken: true; compatibility: AnthropicCompatibilitySnapshot };
+	| { client: Anthropic; isOAuthToken: true; attributed: boolean; compatibility: AnthropicCompatibilitySnapshot };
 
 async function createClient(
 	model: Model<"anthropic-messages">,
@@ -803,13 +807,12 @@ async function createClient(
 	};
 
 	if (!apiKey && hasAuthorizationHeader(model.headers, optionsHeaders)) {
-		const client = createAnthropicSdkClient({
+		return createPlainClient({
 			apiKey: null,
 			authToken: null,
 			baseURL: model.provider === "cloudflare-ai-gateway" ? resolveCloudflareBaseUrl(model) : model.baseUrl,
 			defaultHeaders: { ...protocolHeaders, ...model.headers, ...optionsHeaders },
 		});
-		return { client, isOAuthToken: false };
 	}
 
 	if (!apiKey) throw new Error(`No API key for provider: ${model.provider}`);
@@ -823,7 +826,10 @@ async function createClient(
 			sessionId,
 			getCompatibility,
 		});
-		return { client: createAnthropicSdkClient(options), isOAuthToken: true as const, compatibility };
+		const attributed =
+			model.provider === "anthropic" &&
+			(isDirectAnthropicBaseUrl(options.baseURL) || providerRequestContext !== undefined);
+		return { client: createPlainClient(options).client, isOAuthToken: true as const, attributed, compatibility };
 	};
 
 	// The stored credential owner outranks a model compatibility override. Otherwise authFormat
@@ -833,7 +839,7 @@ async function createClient(
 	}
 
 	if (model.provider === "cloudflare-ai-gateway") {
-		const client = createAnthropicSdkClient({
+		return createPlainClient({
 			apiKey: null,
 			authToken: null,
 			baseURL: resolveCloudflareBaseUrl(model),
@@ -846,20 +852,16 @@ async function createClient(
 				...optionsHeaders,
 			},
 		});
-
-		return { client, isOAuthToken: false };
 	}
 
 	// Anthropic-compatible bearer endpoints and Copilot share the same SDK auth shape.
 	if (getAnthropicCompat(model).authFormat === "bearer" || model.provider === "github-copilot") {
-		const client = createAnthropicSdkClient({
+		return createPlainClient({
 			apiKey: null,
 			authToken: apiKey,
 			baseURL: model.baseUrl,
 			defaultHeaders: { ...protocolHeaders, ...model.headers, ...dynamicHeaders, ...optionsHeaders },
 		});
-
-		return { client, isOAuthToken: false };
 	}
 
 	if (resolveAnthropicOAuthAuthentication(undefined, apiKey)) return createOAuthClient();
@@ -869,14 +871,12 @@ async function createClient(
 		cacheSessionId && getAnthropicCompat(model).sendSessionAffinityHeaders
 			? { "x-session-affinity": cacheSessionId }
 			: {};
-	const client = createAnthropicSdkClient({
+	return createPlainClient({
 		apiKey,
 		authToken: null,
 		baseURL: model.baseUrl,
 		defaultHeaders: { ...protocolHeaders, ...sessionAffinityHeaders, ...model.headers, ...optionsHeaders },
 	});
-
-	return { client, isOAuthToken: false };
 }
 
 function buildParams(

@@ -342,6 +342,21 @@ describe("Claude request authentication ownership", () => {
 		},
 	);
 
+	it.each(["https://api.anthropic.com", "https://api.anthropic.com/"])(
+		"attributes a raw OAuth token at the direct API %s",
+		async (baseUrl) => {
+			const requests = captureMessages();
+			await streamAnthropic({ ...model, baseUrl }, { messages: [] }, { apiKey: rawOAuth }).result();
+			// Attribution and the beta route agree on the direct API.
+			expect(requests[0]!.url).toBe("https://api.anthropic.com/v1/messages?beta=true");
+			expect(requests[0]!.headers.get("authorization")).toBe(`Bearer ${rawOAuth}`);
+			expect(await systemTexts(requests[0]!)).toEqual([
+				attribution,
+				"You are Claude Code, Anthropic's official CLI for Claude.",
+			]);
+		},
+	);
+
 	it.each([
 		{ provider: "anthropic", baseUrl: model.baseUrl, apiKey: "fixture-api-key" },
 		{ provider: "custom", baseUrl: model.baseUrl, apiKey: rawOAuth },
@@ -352,8 +367,12 @@ describe("Claude request authentication ownership", () => {
 		const requests = captureMessages();
 		await streamAnthropic({ ...model, provider, baseUrl }, { messages: [] }, { apiKey }).result();
 		expect(requests.map((request) => request.url)).toEqual([`${baseUrl}/v1/messages`]);
-		expect((await systemTexts(requests[0]!)).some((text) => text.startsWith("x-anthropic-billing-header:"))).toBe(
-			false,
+		// Routing keeps its prior shape; only the attribution stays with the direct API.
+		const oauth = apiKey === rawOAuth;
+		expect(requests[0]!.headers.get("authorization")).toBe(oauth ? `Bearer ${rawOAuth}` : null);
+		expect(requests[0]!.headers.get("x-api-key")).toBe(oauth ? null : apiKey);
+		expect(await systemTexts(requests[0]!)).toEqual(
+			oauth ? ["You are Claude Code, Anthropic's official CLI for Claude."] : [],
 		);
 	});
 });
