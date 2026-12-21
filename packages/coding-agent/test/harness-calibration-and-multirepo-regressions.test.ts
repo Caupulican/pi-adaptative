@@ -390,7 +390,16 @@ describe("harness calibration and multi-repo regressions", () => {
 					({
 						goalId: "g1",
 						status: "active",
-						requirements: [{ id: "r1", text: "Wait for CI workflow to finish", status: "open" }],
+						evidence: [],
+						requirements: [
+							{
+								id: "r1",
+								text: "Wait for CI workflow to finish",
+								status: "open",
+								createdAt: NOW,
+								evidenceIds: [],
+							},
+						],
 					}) as never,
 				linked: () => new Set(),
 				saved: () => [],
@@ -398,7 +407,9 @@ describe("harness calibration and multi-repo regressions", () => {
 					done.resolve(judgment.answer);
 				},
 				now: () => 1_000,
-				warn: vi.fn(),
+				warn: (message) => {
+					done.reject(new Error(message));
+				},
 				isDisposed: () => false,
 			});
 			try {
