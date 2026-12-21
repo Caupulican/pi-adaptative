@@ -564,7 +564,7 @@ describe("Grok device login", () => {
 });
 
 describe("xAI OAuth modifyModels identity headers", () => {
-	it("sets pinned 1.0.116 identity headers and strips stale user headers across account switches", () => {
+	it("sets pinned 1.0.116 inference headers and strips stale account headers across account switches", () => {
 		const baseModel = {
 			id: "grok-4.7",
 			name: "Grok 4.7",
@@ -593,10 +593,15 @@ describe("xAI OAuth modifyModels identity headers", () => {
 		expect(withUser?.headers).toMatchObject({
 			"x-custom": "keep",
 			"x-grok-client-version": "1.0.116",
-			"x-userid": "user-42",
-			"x-grok-user-id": "user-42",
-			"x-email": "user@example.test",
+			"x-grok-client-mode": "interactive",
+			"x-authenticateresponse": "authenticate-response",
+			"x-grok-client-identifier": "grok-shell",
+			"x-grok-model-override": "grok-4.7",
+			"user-agent": expect.stringMatching(/^grok-shell\/1\.0\.116 \((linux|darwin|win32); (x86_64|arm64)\)$/),
 		});
+		expect(withUser?.headers).not.toHaveProperty("x-userid");
+		expect(withUser?.headers).not.toHaveProperty("x-grok-user-id");
+		expect(withUser?.headers).not.toHaveProperty("x-email");
 		const [withoutUser] = xaiOAuthProvider.modifyModels!([baseModel], {
 			access: "access",
 			refresh: "refresh",
@@ -607,6 +612,10 @@ describe("xAI OAuth modifyModels identity headers", () => {
 		expect(withoutUser?.headers).not.toHaveProperty("x-userid");
 		expect(withoutUser?.headers).not.toHaveProperty("x-grok-user-id");
 		expect(withoutUser?.headers).not.toHaveProperty("x-email");
+		expect(withUser?.headers?.["user-agent"]).toMatch(
+			/^grok-shell\/1\.0\.116 \((linux|darwin|win32); (x86_64|arm64)\)$/,
+		);
+		expect(withoutUser?.headers?.["user-agent"]).toBe(withUser?.headers?.["user-agent"]);
 	});
 
 	it("parses extended xAI billing metadata and rejects malformed fields", async () => {
@@ -680,5 +689,27 @@ describe("xAI OAuth modifyModels identity headers", () => {
 				),
 			}),
 		).rejects.toThrow("history[0].billingCycle.year");
+	});
+
+	it("sends account-only identity and the pinned user agent on the billing GET", async () => {
+		let headers: Headers | undefined;
+		await getXaiAccountUsage({
+			accessToken: "fixture-access-token",
+			userId: "user-42",
+			fetch: vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+				headers = new Headers(init?.headers);
+				return Response.json({ config: { creditUsagePercent: 1 } });
+			}),
+		});
+		expect(headers?.get("x-userid")).toBe("user-42");
+		expect(headers?.get("x-grok-client-version")).toBe("1.0.116");
+		expect(headers?.get("x-grok-client-mode")).toBe("interactive");
+		expect(headers?.get("user-agent")).toMatch(/^grok-shell\/1\.0\.116 \((linux|darwin|win32); (x86_64|arm64)\)$/);
+		expect(headers?.get("x-xai-token-auth")).toBeTruthy();
+		expect(headers?.get("x-grok-user-id")).toBeNull();
+		expect(headers?.get("x-email")).toBeNull();
+		expect(headers?.get("x-authenticateresponse")).toBeNull();
+		expect(headers?.get("x-grok-client-identifier")).toBeNull();
+		expect(headers?.get("traceparent")).toBeNull();
 	});
 });

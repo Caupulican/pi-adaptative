@@ -3,6 +3,7 @@
 ### Changed
 
 - Command Code generate requests now carry the client's `x-cli-surface: cli` and `traceparent` headers (a caller-supplied value is kept, and one request's retries share one trace), and a session without an id starts with a UUIDv4 like the client. The project slug, workspace facts and taste learning stay unsent.
+- xAI / Grok requests now match the captured Grok CLI 1.0.116 request identity: account-only `x-userid` (no `x-grok-user-id` or email on inference), a deterministic per-session `x-grok-conv-group-id`, a 1-based `x-grok-turn-idx`, a persisted `x-grok-agent-id` under the xAI data directory, a per-request W3C `traceparent` on inference POSTs, the `grok-shell/1.0.116 (<platform>; <arch>)` user agent on authenticated requests, and no `x-grok-deployment-id` or generic session-affinity headers on inference.
 
 ### Fixed
 

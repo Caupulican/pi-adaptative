@@ -1,13 +1,12 @@
 import type * as NodeZlib from "node:zlib";
 import type { AssistantMessage } from "../types.ts";
 import { appendAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
+import { shortHash } from "../utils/hash.ts";
 import { XAI_CLIENT_CONFIG } from "./xai-client-config.generated.ts";
-
 export const XAI_CLI_PROXY_BASE_URL = "https://cli-chat-proxy.grok.com/v1";
 export const XAI_CLI_VERSION_HEADERS = { "x-grok-client-version": XAI_CLIENT_CONFIG.version } as const;
 export const XAI_ZSTD_MIN_BYTES = 65_536;
 export const XAI_ZSTD_LEVEL = 3;
-
 const getRandomUUID = (): string => globalThis.crypto.randomUUID();
 let agentId: string | undefined;
 const readEnv = (name: string): string | undefined => (typeof process === "undefined" ? undefined : process.env[name]);
@@ -36,16 +35,51 @@ export const REVIEWED_XAI_INSTALLATIONS = Object.freeze([
 	Object.freeze({ version: "1.0.116", sha256: "96b7d436d7405eb8b4da5ad5fd9f97c900b8d63175682aa41db119a5ec1c29c0" }),
 ]);
 
-export const xaiAgentId = (): string => (agentId ??= getRandomUUID());
-export const xaiDeploymentId = (): string | undefined => readEnv("GROK_DEPLOYMENT_ID")?.trim() || undefined;
+function persistentXaiAgentId(): string | undefined {
+	if (typeof process === "undefined" || typeof process.getBuiltinModule !== "function") return undefined;
+	const fs = process.getBuiltinModule("node:fs");
+	const dir = readEnv("GROK_HOME")?.trim() || `${process.getBuiltinModule("node:os").homedir()}/.grok`;
+	const file = `${dir}/agent_id`;
+	const read = (): string | undefined => {
+		try {
+			const value = fs.readFileSync(file, "utf8").trim();
+			return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value) ? value : undefined;
+		} catch {
+			return undefined;
+		}
+	};
+	const existing = read();
+	if (existing) return existing;
+	const id = getRandomUUID();
+	try {
+		fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(file, id, { encoding: "utf8", mode: 0o600, flag: "wx" });
+		return id;
+	} catch {
+		return read() ?? id; // shortcut: two first-ever starts within one write can keep different ids.
+	}
+}
 
-/** Headers shared by Grok inference and billing requests. */
+export const xaiAgentId = (): string => (agentId ??= persistentXaiAgentId() ?? getRandomUUID());
+
+export function xaiConvGroupId(sessionId: string): string {
+	// shortcut: conv-group-id derivation unverified, replace when the real rule is known.
+	const crypto = typeof process === "undefined" ? undefined : process.getBuiltinModule?.("node:crypto");
+	if (!crypto?.createHash) return shortHash(`xai-conv-group:${sessionId}`);
+	const hex = crypto.createHash("sha256").update(`xai-conv-group:${sessionId}`).digest("hex");
+	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+/** Headers shared by authenticated Grok inference and billing requests. */
 export function xaiCliHeaders(userId?: string): Record<string, string> {
+	// shortcut: the platform strings were captured on linux x86_64 only; confirm them on other systems.
+	const { platform, arch } = typeof process === "undefined" ? { platform: "linux", arch: "x64" } : process;
 	return {
 		...XAI_CLI_VERSION_HEADERS,
 		"X-XAI-Token-Auth": "xai-grok-cli",
 		"x-grok-client-mode": "interactive",
-		...(userId ? { "x-userid": userId, "x-grok-user-id": userId } : {}),
+		"user-agent": `grok-shell/${XAI_CLIENT_CONFIG.version} (${platform}; ${arch === "arm64" ? "arm64" : "x86_64"})`,
+		...(userId ? { "x-userid": userId } : {}),
 	};
 }
 
@@ -77,14 +111,22 @@ export function wrapXaiRequestFetch(
 	let attempt = 0;
 	const callerReqId = hasCallerHeader(callerHeaders, "x-grok-req-id");
 	const callerRetry = hasCallerHeader(callerHeaders, "x-grok-transient-retry");
+	const callerTraceparent = hasCallerHeader(callerHeaders, "traceparent");
 	return (input, init) => {
 		attempt++;
-		const headers = new Headers(
-			init?.headers ?? (typeof Request !== "undefined" && input instanceof Request ? input.headers : undefined),
-		);
+		const request = typeof Request !== "undefined" && input instanceof Request ? input : undefined;
+		const headers = new Headers(init?.headers ?? request?.headers);
 		if (!callerReqId && !headers.has("x-grok-req-id")) headers.set("x-grok-req-id", getRandomUUID());
 		if (attempt > 1 && !callerRetry && !headers.has("x-grok-transient-retry")) {
 			headers.set("x-grok-transient-retry", String(attempt - 1));
+		}
+		const method = (init?.method ?? request?.method ?? "GET").toUpperCase();
+		if (method === "POST" && !callerTraceparent && !headers.has("traceparent")) {
+			const [traceId, spanId] = [
+				getRandomUUID().replaceAll("-", ""),
+				getRandomUUID().replaceAll("-", "").slice(0, 16),
+			];
+			headers.set("traceparent", `00-${traceId}-${spanId}-01`);
 		}
 		let body = init?.body;
 		if (body != null && !headers.has("content-encoding") && isXaiRequestCompressionEnabled(baseUrl)) {

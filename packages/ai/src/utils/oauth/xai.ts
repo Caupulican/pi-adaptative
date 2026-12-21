@@ -1,5 +1,4 @@
 /** xAI OAuth browser/OIDC and device-code flows. */
-
 import { XAI_CLI_PROXY_BASE_URL, XAI_CLI_VERSION_HEADERS, xaiCliHeaders } from "../../providers/xai-cli-identity.ts";
 import type { Api, Model } from "../../types.ts";
 import { asRecord, trimmedString } from "../value-guards.ts";
@@ -46,19 +45,8 @@ const XAI_DEVICE_FLOW_HEADERS = {
 	...XAI_CLI_VERSION_HEADERS,
 	"x-grok-client-surface": "cli",
 } as const;
-const XAI_CLI_PROXY_HEADERS = {
-	"x-authenticateresponse": "authenticate-response",
-	"x-grok-client-identifier": "grok-shell",
-} as const;
-
 type JsonObject = Record<string, unknown>;
-
-type OAuthHttpResponse = {
-	ok: boolean;
-	status: number;
-	body: JsonObject;
-};
-
+type OAuthHttpResponse = { ok: boolean; status: number; body: JsonObject };
 type XaiOAuth2Config = {
 	issuer: string;
 	clientId: string;
@@ -67,7 +55,6 @@ type XaiOAuth2Config = {
 	principalType?: string;
 	principalId?: string;
 };
-
 type XaiBrowserConfig = {
 	issuer: string;
 	clientId: string;
@@ -77,7 +64,6 @@ type XaiBrowserConfig = {
 	principalId?: string;
 	referrer?: string;
 };
-
 type XaiDeviceCode = {
 	deviceCode: string;
 	userCode: string;
@@ -86,20 +72,16 @@ type XaiDeviceCode = {
 	intervalSeconds?: number;
 	expiresInSeconds: number;
 };
-
 class XaiOAuthHttpError extends Error {
 	readonly status: number;
-
 	constructor(message: string, status: number) {
 		super(message);
 		this.name = "XaiOAuthHttpError";
 		this.status = status;
 	}
 }
-
 class XaiOAuthRequestError extends XaiOAuthHttpError {
 	readonly code?: string;
-
 	constructor(action: string, response: OAuthHttpResponse) {
 		const error = typeof response.body.error === "string" ? response.body.error : undefined;
 		const description =
@@ -110,15 +92,11 @@ class XaiOAuthRequestError extends XaiOAuthHttpError {
 		this.code = error;
 	}
 }
-
 function requiredString(body: JsonObject, field: string): string {
 	const value = body[field];
-	if (typeof value !== "string" || value.length === 0) {
-		throw new Error(`Invalid xAI OAuth response field: ${field}`);
-	}
+	if (typeof value !== "string" || value.length === 0) throw new Error(`Invalid xAI OAuth response field: ${field}`);
 	return value;
 }
-
 function positiveInteger(body: JsonObject, field: string): number {
 	const value = body[field];
 	if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
@@ -303,21 +281,13 @@ function credentialsFromTokenResponse(
 	);
 	const userId = identityValue(body, ["user_id", "userId", "sub"], trustedClaims) ?? trimmedString(previous?.userId);
 	const email = identityValue(body, ["email"], trustedClaims) ?? trimmedString(previous?.email);
-	return {
-		...credentials,
-		...(userId ? { userId } : {}),
-		...(email ? { email } : {}),
-	};
+	return { ...credentials, ...(userId ? { userId } : {}), ...(email ? { email } : {}) };
 }
 
 async function requestDeviceCode(config: XaiOAuth2Config, signal?: AbortSignal): Promise<XaiDeviceCode> {
 	const response = await postForm(
 		oauthEndpoint(config.issuer, "/oauth2/device/code"),
-		{
-			client_id: config.clientId,
-			scope: config.scopes.join(" "),
-			referrer: "grok-build",
-		},
+		{ client_id: config.clientId, scope: config.scopes.join(" "), referrer: "grok-build" },
 		{ signal, headers: XAI_DEVICE_FLOW_HEADERS, statusWithoutBody: 404 },
 	);
 	if (!response.ok) throw new XaiOAuthRequestError("device authorization", response);
@@ -337,11 +307,7 @@ async function pollForTokens(
 		poll: async () => {
 			const response = await postForm(
 				oauthEndpoint(config.issuer, "/oauth2/token"),
-				{
-					grant_type: DEVICE_CODE_GRANT,
-					client_id: config.clientId,
-					device_code: device.deviceCode,
-				},
+				{ grant_type: DEVICE_CODE_GRANT, client_id: config.clientId, device_code: device.deviceCode },
 				{ signal, headers: XAI_DEVICE_FLOW_HEADERS },
 			);
 			if (response.ok) {
@@ -596,9 +562,7 @@ export const xaiOAuthProvider: OAuthProviderInterface = {
 	refreshToken: (credentials, options) =>
 		refreshXaiToken(credentials.refresh, { previous: credentials, signal: options?.signal }),
 	getApiKey: (credentials) => credentials.access,
-	modifyModels(models: Model<Api>[], credentials: OAuthCredentials): Model<Api>[] {
-		const userId = trimmedString(credentials.userId);
-		const email = trimmedString(credentials.email);
+	modifyModels(models: Model<Api>[]): Model<Api>[] {
 		return models.map((model) => {
 			if (model.provider !== "xai" || model.api !== "openai-responses") return model;
 			const {
@@ -612,16 +576,12 @@ export const xaiOAuthProvider: OAuthProviderInterface = {
 				baseUrl: XAI_CLI_PROXY_BASE_URL,
 				headers: {
 					...preservedHeaders,
-					...xaiCliHeaders(userId),
-					...XAI_CLI_PROXY_HEADERS,
+					...xaiCliHeaders(),
+					"x-authenticateresponse": "authenticate-response",
+					"x-grok-client-identifier": "grok-shell",
 					"x-grok-model-override": model.id,
-					...(email ? { "x-email": email } : {}),
 				},
-				compat: {
-					...model.compat,
-					requestFormat: "xai-cli",
-					supportsLongCacheRetention: false,
-				},
+				compat: { ...model.compat, requestFormat: "xai-cli", supportsLongCacheRetention: false },
 			};
 		});
 	},

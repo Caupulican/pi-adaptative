@@ -1,3 +1,6 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
 import type { ResponseOutputMessage, ResponseStreamEvent } from "openai/resources/responses/responses.js";
 import { Type } from "typebox";
@@ -16,6 +19,7 @@ import {
 	isXaiRequestCompressionEnabled,
 	wrapXaiRequestFetch,
 	XAI_ZSTD_MIN_BYTES,
+	xaiConvGroupId,
 } from "../src/providers/xai-cli-identity.ts";
 import type { Message, Model } from "../src/types.ts";
 import { createEmptyUsage } from "../src/usage.ts";
@@ -317,7 +321,6 @@ it("aligns xai sampler headers and prompt_cache_key, respects overrides, compres
 			"x-grok-conv-group-id": "group-override",
 			"x-grok-agent-id": "agent-override",
 			"x-grok-turn-idx": "9",
-			"x-grok-deployment-id": "deploy-override",
 		},
 	});
 	expect(overridden["x-grok-conv-id"]).toBe("caller-override");
@@ -325,9 +328,7 @@ it("aligns xai sampler headers and prompt_cache_key, respects overrides, compres
 	expect(overridden["x-grok-conv-group-id"]).toBe("group-override");
 	expect(overridden["x-grok-agent-id"]).toBe("agent-override");
 	expect(overridden["x-grok-turn-idx"]).toBe("9");
-	expect(overridden["x-grok-deployment-id"]).toBe("deploy-override");
 
-	vi.stubEnv("GROK_DEPLOYMENT_ID", "deploy-42");
 	let capturedHeaders: Headers | undefined;
 	let capturedBody: Record<string, unknown> | undefined;
 	vi.stubGlobal(
@@ -371,14 +372,21 @@ it("aligns xai sampler headers and prompt_cache_key, respects overrides, compres
 		expect(typeof capturedBody?.prompt_cache_key).toBe("string");
 		expect(capturedHeaders?.get("x-grok-conv-id")).toBe(capturedBody?.prompt_cache_key);
 		expect(capturedHeaders?.get("x-grok-session-id")).toBe(capturedBody?.prompt_cache_key);
-		expect(capturedHeaders?.get("x-grok-conv-group-id")).toBe(capturedBody?.prompt_cache_key);
+		expect(capturedHeaders?.get("x-grok-conv-group-id")).toBe(xaiConvGroupId(String(capturedBody?.prompt_cache_key)));
+		expect(capturedHeaders?.get("x-grok-conv-group-id")).not.toBe(capturedBody?.prompt_cache_key);
 		expect(capturedHeaders?.get("x-grok-agent-id")).toBeTruthy();
 		expect(capturedHeaders?.get("x-grok-req-id")).toBeTruthy();
-		expect(capturedHeaders?.get("x-grok-turn-idx")).toBe("0");
-		expect(capturedHeaders?.get("x-grok-deployment-id")).toBe("deploy-42");
+		expect(capturedHeaders?.get("x-grok-turn-idx")).toBe("1");
+		expect(capturedHeaders?.get("traceparent")).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
+		expect(capturedHeaders?.get("x-grok-deployment-id")).toBeNull();
+		expect(capturedHeaders?.get("x-userid")).toBeNull();
+		expect(capturedHeaders?.get("x-grok-user-id")).toBeNull();
+		expect(capturedHeaders?.get("x-email")).toBeNull();
+		expect(capturedHeaders?.get("x-grok-client-surface")).toBeNull();
 		expect(capturedHeaders?.get("x-grok-transient-retry")).toBeNull();
 		expect(capturedHeaders?.get("content-encoding")).toBeNull();
-		expect(capturedHeaders?.get("session_id")).toBe(capturedBody?.prompt_cache_key);
+		expect(capturedHeaders?.get("session_id")).toBeNull();
+		expect(capturedHeaders?.get("x-client-request-id")).toBeNull();
 		expect(result.diagnostics?.find((d) => d.type === "xai_response_metadata")?.details).toEqual({
 			contextWindow: 500000,
 			maxCompletionTokens: 65536,
@@ -405,6 +413,9 @@ it("aligns xai sampler headers and prompt_cache_key, respects overrides, compres
 		await wrapped(xaiModel.baseUrl, { method: "POST", body: '{"small":true}' });
 		expect(seen[0]?.headers.get("content-encoding")).toBe("zstd");
 		expect(seen[0]?.headers.get("x-grok-transient-retry")).toBeNull();
+		expect(seen[0]?.headers.get("traceparent")).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
+		expect(seen[1]?.headers.get("traceparent")).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
+		expect(seen[1]?.headers.get("traceparent")).not.toBe(seen[0]?.headers.get("traceparent"));
 		expect(zstdDecompressSync(seen[0]?.body as Uint8Array).toString("utf8")).toBe(largePayload);
 		expect(seen[1]?.headers.get("content-encoding")).toBeNull();
 		expect(seen[1]?.headers.get("x-grok-transient-retry")).toBe("1");
@@ -423,11 +434,29 @@ it("aligns xai sampler headers and prompt_cache_key, respects overrides, compres
 	}
 });
 
-it("loads the xAI module without Web Crypto until the first request needs an agent ID", async () => {
+it("persists the agent ID in the xAI data directory across module instances", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-xai-agent-"));
 	vi.resetModules();
+	vi.stubEnv("GROK_HOME", dir);
 	vi.stubGlobal("crypto", undefined);
-	const { xaiAgentId } = await import("../src/providers/xai-cli-identity.ts").finally(() => vi.unstubAllGlobals());
-	const id = xaiAgentId();
-	expect(id).toBeTruthy();
-	expect(xaiAgentId()).toBe(id);
+	try {
+		const firstModule = await import("../src/providers/xai-cli-identity.ts").finally(() => vi.unstubAllGlobals());
+		const id = firstModule.xaiAgentId();
+		expect(id).toBeTruthy();
+		expect(readFileSync(join(dir, "agent_id"), "utf8")).toBe(id);
+		vi.resetModules();
+		const secondModule = await import("../src/providers/xai-cli-identity.ts");
+		expect(secondModule.xaiAgentId()).toBe(id);
+		// A malformed file is never used as the identity and is left as it was.
+		const malformed = mkdtempSync(join(dir, "malformed-"));
+		writeFileSync(join(malformed, "agent_id"), "not-an-id\nsecond line");
+		vi.stubEnv("GROK_HOME", malformed);
+		vi.resetModules();
+		const thirdModule = await import("../src/providers/xai-cli-identity.ts");
+		expect(thirdModule.xaiAgentId()).toMatch(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+		expect(readFileSync(join(malformed, "agent_id"), "utf8")).toBe("not-an-id\nsecond line");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+		vi.unstubAllEnvs();
+	}
 });
