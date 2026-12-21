@@ -132,6 +132,9 @@ export function antigravityHeaders(
 		Authorization: `Bearer ${token}`,
 		"Content-Type": "application/json",
 		"User-Agent": `${userAgentPrefix} (aidev_client${system}; auth_method=consumer)`,
+		// AGY 1.6.1 installs this on its transport for every request (CLIAuthProvider.SetHTTPHeaders); consumer sign-in
+		// always yields `consumer`. shortcut: no business track, Pi supports consumer OAuth only.
+		"X-Aicode-Account-Track": "consumer",
 	};
 }
 

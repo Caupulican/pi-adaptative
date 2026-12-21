@@ -18,5 +18,8 @@ describe("Antigravity installed identity", () => {
 		expect(antigravityHeaders("token", { platform: "linux", arch: "x64" })["User-Agent"]).toBe(
 			"antigravity/cli/1.6.1 (aidev_client; os_type=linux; arch=amd64; auth_method=consumer)",
 		);
+		expect(antigravityHeaders("token", { platform: "linux", arch: "x64" })["X-Aicode-Account-Track"]).toBe(
+			"consumer",
+		);
 	});
 });
