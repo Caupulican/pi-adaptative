@@ -7,7 +7,6 @@
 
 ### Fixed
 
-- Antigravity requests now carry `X-Aicode-Account-Track: consumer`, which AGY 1.6.1 installs on its transport for every request with a consumer sign-in. The conditional `X-Goog-Request-Reason` header and the conditional user-agent pieces are still not sent: their values for a consumer sign-in are not established. AGY account and reporting endpoints are not called.
 - The Claude Code version suffix no longer imports `node:crypto` statically, which broke the browser bundle check in CI.
 - The Claude Code billing-attribution block now carries the version suffix that Claude Code derives from the first user text (characters 4, 7 and 20, a fixed salt, SHA-256 prefix), matching requests captured from Claude Code 2.1.353. `cch` stays `00000`; 2.1.353 sends a per-process value whose rule is not known.
 - Direct Anthropic OAuth Messages requests now select the beta route and open with Claude Code's billing-attribution system block (reviewed client version, `cli` entry point, fixed `cch=00000`). Only Pi-owned OAuth requests gain the block, whatever their endpoint; API-key requests and caller-supplied SDK clients keep their system blocks, and custom endpoints keep their route.
