@@ -2,7 +2,16 @@
 
 ### Added
 
-- Added Claude Opus 5.6 (`claude-opus-5-6`) and Claude Sonnet 5.6 (`claude-sonnet-5-6`) support via `@caupulican/pi-ai` and updated the reviewed Claude Code subscription identity to `2.1.354`.
+- Added Claude Opus 5.6 (`claude-opus-5-6`) and Claude Sonnet 5.6 (`claude-sonnet-5-6`) support via `@caupulican/pi-ai` (including Amazon Bedrock inference profiles and Converse `temperature` omission) and updated the reviewed Claude Code subscription identity to `2.1.354`.
+
+### Changed
+
+- `S1-GOAL-OUTSIDE-WAIT` (`GoalOutsideWait`) now carries explicit decision criteria and uses the advisory `0.70` evidence-sufficiency floor while keeping `0.90`/`0.10` thresholds on `waits_on_outside_state`.
+
+### Fixed
+
+- `AnthropicMessagesCompatSchema` now accepts `authFormat` (`"api-key"` / `"bearer"`) and `allowEmptySignature` in `models.json`, matching `AnthropicMessagesCompat` and docs.
+- `KnowledgeStore` schema v7 automatically re-queues legacy `evidence:ungrounded` holds to `pending` while preserving retained manifests and pending candidates for re-evaluation under the `0.70` proposal floor.
 
 ## [0.105.49] - 2026-12-21
 

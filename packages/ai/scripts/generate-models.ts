@@ -17,6 +17,7 @@ import {
 	isAnthropicOpus55,
 	isAnthropicOpus56,
 	isAnthropicSonnet56,
+	isAnthropicTemperatureUnsupportedModel,
 } from "../src/providers/anthropic-model-family.ts";
 import { gemini4ArgonThinkingMetadata, isGemini3FlashModel, isGemini3ProModel, isGemini4ArgonModel, isGemma4Model } from "../src/providers/google-model-family.ts";
 import type {
@@ -480,22 +481,6 @@ function supportsUltraThinkingAlias(model: Model<Api>): boolean {
 
 function isGoogleThinkingApi(model: Model<any>): boolean {
 	return model.api === "google-generative-ai" || model.api === "google-vertex";
-}
-
-function isAnthropicTemperatureUnsupportedModel(modelId: string): boolean {
-	const id = modelId.toLowerCase();
-	return (
-		id.includes("opus-4-7") ||
-		id.includes("opus-4.7") ||
-		id.includes("opus-4-8") ||
-		id.includes("opus-4.8") ||
-		id.includes("opus-5") ||
-		id.includes("opus.5") ||
-		id.includes("sonnet-5-5") ||
-		id.includes("sonnet-5.5") ||
-		isAnthropicSonnet56(id) ||
-		isAnthropicHaiku55(id)
-	);
 }
 
 function mergeAnthropicMessagesCompat(model: Model<Api>, compat: AnthropicMessagesCompat): void {
@@ -1500,6 +1485,44 @@ async function generateModels() {
 			contextWindow: 200000,
 			maxTokens: 128000,
 		});
+	}
+
+	// Add missing Claude Opus 5.6 and Sonnet 5.6 Bedrock inference profiles until models.dev includes them.
+	if (Object.hasOwn(providers, "amazon-bedrock")) {
+		const bedrock56Profiles: Array<{
+			id: string;
+			name: string;
+			cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
+		}> = [
+			{ id: "global.anthropic.claude-opus-5-6", name: "Claude Opus 5.6 (Global)", cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 } },
+			{ id: "anthropic.claude-opus-5-6", name: "Claude Opus 5.6", cost: { input: 4.4, output: 22, cacheRead: 0.22, cacheWrite: 5.5 } },
+			{ id: "us.anthropic.claude-opus-5-6", name: "Claude Opus 5.6 (US)", cost: { input: 4.4, output: 22, cacheRead: 0.22, cacheWrite: 5.5 } },
+			{ id: "eu.anthropic.claude-opus-5-6", name: "Claude Opus 5.6 (EU)", cost: { input: 4.4, output: 22, cacheRead: 0.22, cacheWrite: 5.5 } },
+			{ id: "au.anthropic.claude-opus-5-6", name: "Claude Opus 5.6 (AU)", cost: { input: 4.4, output: 22, cacheRead: 0.22, cacheWrite: 5.5 } },
+			{ id: "jp.anthropic.claude-opus-5-6", name: "Claude Opus 5.6 (JP)", cost: { input: 4.4, output: 22, cacheRead: 0.22, cacheWrite: 5.5 } },
+			{ id: "global.anthropic.claude-sonnet-5-6", name: "Claude Sonnet 5.6 (Global)", cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 } },
+			{ id: "anthropic.claude-sonnet-5-6", name: "Claude Sonnet 5.6", cost: { input: 2.2, output: 11, cacheRead: 0.11, cacheWrite: 2.75 } },
+			{ id: "us.anthropic.claude-sonnet-5-6", name: "Claude Sonnet 5.6 (US)", cost: { input: 2.2, output: 11, cacheRead: 0.11, cacheWrite: 2.75 } },
+			{ id: "eu.anthropic.claude-sonnet-5-6", name: "Claude Sonnet 5.6 (EU)", cost: { input: 2.2, output: 11, cacheRead: 0.11, cacheWrite: 2.75 } },
+			{ id: "au.anthropic.claude-sonnet-5-6", name: "Claude Sonnet 5.6 (AU)", cost: { input: 2.2, output: 11, cacheRead: 0.11, cacheWrite: 2.75 } },
+			{ id: "jp.anthropic.claude-sonnet-5-6", name: "Claude Sonnet 5.6 (JP)", cost: { input: 2.2, output: 11, cacheRead: 0.11, cacheWrite: 2.75 } },
+			{ id: "ca.anthropic.claude-sonnet-5-6", name: "Claude Sonnet 5.6 (Canada)", cost: { input: 2.2, output: 11, cacheRead: 0.11, cacheWrite: 2.75 } },
+		];
+		for (const profile of bedrock56Profiles) {
+			if (hasIndexedModel("amazon-bedrock", profile.id)) continue;
+			registerModel({
+				id: profile.id,
+				name: profile.name,
+				api: "bedrock-converse-stream",
+				provider: "amazon-bedrock",
+				baseUrl: getBedrockBaseUrl(profile.id),
+				reasoning: true,
+				input: ["text", "image"],
+				cost: profile.cost,
+				contextWindow: 1_000_000,
+				maxTokens: 128_000,
+			});
+		}
 	}
 
 	for (const version of ["4.6", "4.7", "4.8"]) {

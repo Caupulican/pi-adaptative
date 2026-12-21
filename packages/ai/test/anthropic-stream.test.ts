@@ -2,7 +2,10 @@ import Anthropic from "@anthropic-ai/sdk";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { observeHistoryWork, registerProviderMessagePrefix } from "../src/history-work.ts";
+import { MODELS } from "../src/models.generated.ts";
+import { streamBedrock } from "../src/providers/amazon-bedrock.ts";
 import { streamAnthropic, streamSimpleAnthropic } from "../src/providers/anthropic.ts";
+import { isAnthropicTemperatureUnsupportedModel } from "../src/providers/anthropic-model-family.ts";
 import { registerBuiltInApiProviders } from "../src/providers/register-builtins.ts";
 import { buildBaseOptions } from "../src/providers/simple-options.ts";
 import { getProviderResponseAccount, ProviderResponseAccountScope, stream } from "../src/stream.ts";
@@ -394,4 +397,85 @@ describe("Anthropic wire stream", () => {
 		expect(cancelled).toBe(true);
 		expect(body.locked).toBe(false);
 	});
+});
+
+describe("Bedrock Claude 5.6 profiles and temperature guard", () => {
+	it("classifies unsupported temperature models by ID and display name", () => {
+		for (const value of [
+			"claude-opus-4-7",
+			"claude-opus-4-8",
+			"claude-opus-5-5",
+			"global.anthropic.claude-opus-5-6",
+			"us.anthropic.claude-sonnet-5-6",
+			"claude-sonnet-5-5",
+			"claude-haiku-5-5",
+		]) {
+			expect(isAnthropicTemperatureUnsupportedModel(value)).toBe(true);
+		}
+		expect(isAnthropicTemperatureUnsupportedModel("opaque-id", "Claude Opus 5.6")).toBe(true);
+		expect(isAnthropicTemperatureUnsupportedModel("opaque-id", "Claude Sonnet 5.5")).toBe(true);
+		for (const value of ["claude-sonnet-4-6", "claude-opus-4-6", "claude-sonnet-5"]) {
+			expect(isAnthropicTemperatureUnsupportedModel(value)).toBe(false);
+		}
+	});
+
+	it("publishes Claude Opus 5.6 and Sonnet 5.6 Bedrock inference profiles with expected pricing and thinking metadata", () => {
+		const bedrock = MODELS["amazon-bedrock"];
+		const expected = [
+			["global.anthropic.claude-opus-5-6", 4, 20, 0.2, 5],
+			["anthropic.claude-opus-5-6", 4.4, 22, 0.22, 5.5],
+			["us.anthropic.claude-opus-5-6", 4.4, 22, 0.22, 5.5],
+			["eu.anthropic.claude-opus-5-6", 4.4, 22, 0.22, 5.5],
+			["global.anthropic.claude-sonnet-5-6", 2, 10, 0.1, 2.5],
+			["anthropic.claude-sonnet-5-6", 2.2, 11, 0.11, 2.75],
+			["us.anthropic.claude-sonnet-5-6", 2.2, 11, 0.11, 2.75],
+			["eu.anthropic.claude-sonnet-5-6", 2.2, 11, 0.11, 2.75],
+		] as const;
+		for (const [id, input, output, cacheRead, cacheWrite] of expected) {
+			const entry = bedrock[id];
+			expect(entry, id).toMatchObject({
+				api: "bedrock-converse-stream",
+				provider: "amazon-bedrock",
+				defaultThinkingLevel: "medium",
+				contextWindow: 1_000_000,
+				maxTokens: 128_000,
+				cost: { input, output, cacheRead, cacheWrite },
+			});
+			expect(entry.thinkingLevelMap?.off).toBeNull();
+		}
+	});
+
+	it.each(["global.anthropic.claude-opus-5-6", "us.anthropic.claude-sonnet-5-6", "global.anthropic.claude-opus-4-7"])(
+		"omits inferenceConfig.temperature on Bedrock Converse payloads for %s",
+		async (id) => {
+			const captured: Record<string, unknown>[] = [];
+			const target: Model<"bedrock-converse-stream"> = {
+				id,
+				name: id,
+				api: "bedrock-converse-stream",
+				provider: "amazon-bedrock",
+				baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
+				reasoning: true,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 1_000_000,
+				maxTokens: 128_000,
+			};
+			const result = await streamBedrock(
+				target,
+				{ messages: [] },
+				{
+					temperature: 0.4,
+					region: "us-east-1",
+					onPayload: (payload) => {
+						captured.push(payload as Record<string, unknown>);
+						throw new Error("stop-before-network");
+					},
+				},
+			).result();
+			expect(result.stopReason).toBe("error");
+			expect(captured).toHaveLength(1);
+			expect(captured[0].inferenceConfig).not.toHaveProperty("temperature");
+		},
+	);
 });

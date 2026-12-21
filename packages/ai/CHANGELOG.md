@@ -3,11 +3,16 @@
 ### Added
 
 - Added Claude Opus 5.6 (`claude-opus-5-6`) and Claude Sonnet 5.6 (`claude-sonnet-5-6`) catalog entries (`1M` context, `128k` max output, `defaultThinkingLevel: "medium"`, `xhigh`/`max` effort, `off: null`, `supportsTemperature: false`, and mandatory adaptive thinking detection by ID or display name).
+- Added Amazon Bedrock inference profile entries for Claude Opus 5.6 (`global`, base, `us`, `eu`, `au`, `jp`) and Claude Sonnet 5.6 (`global`, base, `us`, `eu`, `au`, `jp`, `ca`) with global base pricing and 1.1x regional pricing until `models.dev` publishes them.
 
 ### Changed
 
 - Marked `claude-sonnet-5-5` as `supportsTemperature: false` to match upstream catalog compatibility.
 - Admitted reviewed Claude Code `2.1.354` digest (`90de4f327e39b750d9592f5c5254b398f43b5dbc6faa91dc688b7006966ed7e5`) and updated the packaged subscription identity to `claude-cli/2.1.354 (external, cli)`. OAuth endpoints, scopes, billing salt, and user-agent shape are unchanged.
+
+### Fixed
+
+- Amazon Bedrock Converse requests now omit `inferenceConfig.temperature` for Claude Opus 4.7+, Sonnet 5.5/5.6, and Haiku 5.5 via the shared `isAnthropicTemperatureUnsupportedModel` helper.
 
 ## [0.105.49] - 2026-12-21
 

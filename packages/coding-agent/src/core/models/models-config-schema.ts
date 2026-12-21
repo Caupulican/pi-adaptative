@@ -113,12 +113,14 @@ const OpenAICodexResponsesCompatSchema = Type.Object(nativeToolSearchCompat);
 
 export const AnthropicMessagesCompatSchema = Type.Object({
 	...nativeToolSearchCompat,
+	authFormat: Type.Optional(Type.Union([Type.Literal("api-key"), Type.Literal("bearer")])),
 	supportsEagerToolInputStreaming: Type.Optional(Type.Boolean()),
 	supportsLongCacheRetention: Type.Optional(Type.Boolean()),
 	sendSessionAffinityHeaders: Type.Optional(Type.Boolean()),
 	supportsCacheControlOnTools: Type.Optional(Type.Boolean()),
 	supportsTemperature: Type.Optional(Type.Boolean()),
 	forceAdaptiveThinking: Type.Optional(Type.Boolean()),
+	allowEmptySignature: Type.Optional(Type.Boolean()),
 });
 
 export const ProviderCompatSchema = Type.Union([

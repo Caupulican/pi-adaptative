@@ -53,6 +53,7 @@ import {
 	isAnthropicAdaptiveThinkingModel,
 	isAnthropicClaudeModel,
 	isAnthropicHaiku55,
+	isAnthropicTemperatureUnsupportedModel,
 	mapAnthropicThinkingEffort,
 } from "./anthropic-model-family.ts";
 import { getRecoverableBedrockSsoError } from "./bedrock-sso.ts";
@@ -203,8 +204,9 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream", BedrockOpt
 					inferenceConfig: {
 						...(inferenceMaxTokens !== undefined && { maxTokens: inferenceMaxTokens }),
 						...(options.temperature !== undefined &&
-							!isAnthropicHaiku55(model.id) &&
-							!isAnthropicHaiku55(model.name) && { temperature: options.temperature }),
+							!isAnthropicTemperatureUnsupportedModel(model.id, model.name) && {
+								temperature: options.temperature,
+							}),
 					},
 					toolConfig: convertToolConfig(context.tools, options.toolChoice, toolNameMap),
 					additionalModelRequestFields: buildAdditionalModelRequestFields(model, options),
@@ -541,15 +543,8 @@ function getModelMatchCandidates(modelId: string, modelName?: string): string[] 
 }
 
 function supportsNativeXhighEffort(model: Model<"bedrock-converse-stream">): boolean {
-	const candidates = getModelMatchCandidates(model.id, model.name);
-	return candidates.some(
-		(s) =>
-			s.includes("opus-4-7") ||
-			s.includes("opus-4-8") ||
-			s.includes("opus-5") ||
-			s.includes("sonnet-5") ||
-			s.includes("fable-5") ||
-			isAnthropicHaiku55(s),
+	return getModelMatchCandidates(model.id, model.name).some(
+		(s) => /opus-4-[78]|opus-5|sonnet-5|fable-5/.test(s) || isAnthropicHaiku55(s),
 	);
 }
 
@@ -584,12 +579,7 @@ function supportsPromptCaching(model: Model<"bedrock-converse-stream">): boolean
 		return false;
 	}
 	// Claude 5 models
-	if (
-		candidates.some(
-			(s) => s.includes("fable-5") || s.includes("opus-5") || s.includes("sonnet-5") || isAnthropicHaiku55(s),
-		)
-	)
-		return true;
+	if (candidates.some((s) => /fable-5|opus-5|sonnet-5/.test(s) || isAnthropicHaiku55(s))) return true;
 	// Claude 4.x models (opus-4, sonnet-4, haiku-4)
 	if (candidates.some((s) => s.includes("-4-"))) return true;
 	// Claude 3.7 Sonnet

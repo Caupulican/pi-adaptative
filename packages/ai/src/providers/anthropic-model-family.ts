@@ -24,6 +24,13 @@ export function isAnthropicSonnet56(value: string): boolean {
 	return /sonnet-5-6(?:[-/]|$)/.test(normalizeAnthropicModelName(value));
 }
 
+/** Claude Opus 4.7+, Sonnet 5.5/5.6, and Haiku 5.5 reject explicit temperature values. */
+export function isAnthropicTemperatureUnsupportedModel(id: string, name?: string): boolean {
+	const matches = (value: string) =>
+		/opus-4-[78]|opus-5|sonnet-5-[56]/.test(normalizeAnthropicModelName(value)) || isAnthropicHaiku55(value);
+	return matches(id) || (!!name && matches(name));
+}
+
 function normalizeAnthropicModelName(value: string): string {
 	return value.toLowerCase().replace(/[\s_.:]+/g, "-");
 }

@@ -1,19 +1,15 @@
 /**
- * Goal outside wait: whether an open requirement of the session's goal waits on state outside the session (a CI run, a
- * release, a deployment, a review, another process), so that the goal's continuation tells the model to read that state and
- * follow it with a watch bound to the requirement instead of spending passes on it. Code decides the facts (an active goal,
- * an open requirement no watch was ever bound to, a bound engine, no live watch at decision time); System One answers the
- * one semantic question code cannot, with an evidence-sufficiency question beside it. The judgment is taken when one of the
- * session's own watches ends, off the turn, once per goal, requirement and requirement text, and saved in the session's
- * watch ledger, which a restart reads back; the goal's runtime snapshot reads the saved answers
- * (`GoalWatchFacts.waitsOutside`), so the continuation decision stays synchronous. Nothing is written to the goal's state. With System One off or out, only bound watches count.
+ * Goal outside wait: whether an open requirement waits on outside state (CI, release, deployment, review, another process),
+ * so continuation tells the model to read that state and bind a watch instead of spending passes. Code decides facts;
+ * System One answers off-turn once per goal, requirement, and text, persisted in the watch ledger for synchronous snapshots.
  */
 
+import { YES_NO_BANDS } from "../../kernel/decision/thresholds.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
-import { evidencedAnswer, noulProbability } from "../system-one/answer-acceptance.ts";
+import { ACCEPT_ABSENCE_AT, ACCEPT_AT, noulProbability } from "../system-one/answer-acceptance.ts";
 import type { OperationEffectEngine, OperationEvaluation } from "../system-one/operation-classifier.ts";
 import { noteDecisionTrace } from "../system-one/semantic-evaluation-ledger.ts";
 import type { RequirementWaitAnswer, SessionRequirementJudgment } from "../watches/session-watch-ledger.ts";
@@ -31,16 +27,24 @@ export const GOAL_OUTSIDE_WAIT_PROGRAM = {
 			id: "waits_on_outside_state",
 			instruction:
 				"Is `requirement` met only once something outside this session reaches a state that the session's own next step cannot bring about, such as a CI run or workflow finishing, a release being published, a deployment, a review or another process, so that working on it now means waiting on that state?",
+			criteria: {
+				true: "The requirement depends on an external process, system, or event outside this session reaching a state the session's next step cannot directly complete (for example CI/workflow completion, release publication, deployment, review, or an external service/process).",
+				false: "The requirement can be fulfilled directly by work inside this session (such as editing files, running local checks/builds, answering, or summarizing) without waiting on an external state transition.",
+			},
 		},
 		{
 			id: "requirement_evidence_sufficient",
 			instruction:
-				"Does `requirement` say enough to tell whether it waits on such outside state? Answer no when it is too terse to tell or refers to text that is not shown.",
+				"Can you tell from `requirement` whether fulfilling it waits on outside state? Concise goal requirements that name a concrete task, check, release, or local deliverable are sufficient; answer no only when it is cut off or an opaque fragment.",
+			criteria: {
+				true: "The requirement names a concrete task, deliverable, check, external event, or end state well enough to judge whether fulfilling it waits on outside state, even if written concisely.",
+				false: "The requirement is cut off, garbled, or an opaque placeholder with no readable action or target state.",
+			},
 		},
 	],
 } as const;
 
-/** Why a requirement was or was not taken to wait on outside state, in the order the exits are tried. */
+/** Why a requirement was or was not taken to wait on outside state, in order. */
 type GoalOutsideWaitExit = "unasked" | RequirementWaitAnswer;
 
 const DRIVING_QUESTIONS: Readonly<Record<RequirementWaitAnswer, readonly string[]>> = {
@@ -51,41 +55,31 @@ const DRIVING_QUESTIONS: Readonly<Record<RequirementWaitAnswer, readonly string[
 };
 
 export interface GoalOutsideWaitPorts {
-	/** The session's batched-question engine; absent while System One is off or has none bound. */
 	engine(): OperationEffectEngine | undefined;
-	/** The session's goal as its branch holds it now. */
 	goal(): GoalState | undefined;
-	/** The requirements of `goalId` a watch was ever bound to: their link answers the question, so they are not asked. */
 	linked(goalId: string): ReadonlySet<string>;
-	/** The answers the session saved (its watch ledger), a restart's included. */
 	saved(): readonly SessionRequirementJudgment[];
-	/** Saves an answer in place of an earlier one to its question; a failure to write is the ledger's to report. */
 	save(judgment: SessionRequirementJudgment): void;
-	/** The time an answer is stamped with. */
 	now(): number;
 	warn(message: string): void;
 	isDisposed(): boolean;
 }
 
-/** One requirement's question, keyed by its goal, its id and its text: changed words are a new question. */
 function questionKey(goalId: string, requirement: Requirement): string {
 	return sha256Json([goalId, requirementKey(requirement)]);
 }
 
 export class GoalOutsideWait {
 	private readonly ports: GoalOutsideWaitPorts;
-	/** The pass in flight; a watch that ends during it asks for one more pass after it. */
 	private pass: Promise<void> | undefined;
 	private passAgain = false;
 	private outageReported = false;
-	/** Cancels the pass in flight: before dispatch it never sends, in flight its request is aborted. */
 	private readonly closing = new AbortController();
 
 	constructor(ports: GoalOutsideWaitPorts) {
 		this.ports = ports;
 	}
 
-	/** One of the session's own watches ended: asks, without waiting, about each open requirement not yet asked. */
 	noteWatchEnded(): void {
 		if (this.closing.signal.aborted || this.ports.isDisposed()) return;
 		if (this.pass) {
@@ -103,7 +97,6 @@ export class GoalOutsideWait {
 		});
 	}
 
-	/** The open requirements of `state` judged, at p >= 0.90 on sufficient evidence, to wait on outside state. */
 	waitsOutside(state: GoalState): string[] {
 		const answers = this.answers();
 		return currentGoalRequirements(state).flatMap((requirement) =>
@@ -113,18 +106,15 @@ export class GoalOutsideWait {
 		);
 	}
 
-	/** The saved answers, by question. */
 	private answers(): Map<string, RequirementWaitAnswer> {
 		return new Map(this.ports.saved().map((judgment) => [judgment.question, judgment.answer]));
 	}
 
-	/** Stops the pass in flight and joins it; none starts after. */
 	async stop(): Promise<void> {
 		this.closing.abort();
 		while (this.pass) await this.pass;
 	}
 
-	/** The facts that call for a question: an active goal, an engine, and open requirements no watch was bound to. */
 	private unasked(): { engine: OperationEffectEngine; goalId: string; requirements: Requirement[] } | undefined {
 		const goal = this.ports.goal();
 		const engine = this.ports.engine();
@@ -158,6 +148,12 @@ export class GoalOutsideWait {
 	}
 
 	private async judge(engine: OperationEffectEngine, requirement: Requirement): Promise<GoalOutsideWaitExit> {
+		const options: Parameters<typeof evaluateGoalJudgment>[3] & { readonly tier: "advisory" } = {
+			consequence: "low",
+			signal: this.closing.signal,
+			occupancy: "background",
+			tier: "advisory",
+		};
 		const evaluation: OperationEvaluation = await evaluateGoalJudgment(
 			engine,
 			GOAL_OUTSIDE_WAIT_PROGRAM,
@@ -166,15 +162,23 @@ export class GoalOutsideWait {
 					nonce: sha256Hex(requirement.text).slice(0, 32),
 				}),
 			},
-			{
-				consequence: "low",
-				signal: this.closing.signal,
-				occupancy: "background",
-			},
+			options,
 		);
 		const waits = noulProbability(evaluation.answers?.waits_on_outside_state);
 		const sufficient = noulProbability(evaluation.answers?.requirement_evidence_sufficient);
-		const exit = evidencedAnswer(waits, sufficient, "waits_outside", "within_session");
+		// Live ledger measured 0/11 evaluations reaching 0.90 on `requirement_evidence_sufficient` (max 0.61).
+		// Outside-wait hints write no goal state and fail closed on `waits_on_outside_state`, so sufficiency
+		// uses the advisory 0.70 floor while `waits_on_outside_state` keeps the 0.90 / 0.10 cuts.
+		const exit: GoalOutsideWaitExit =
+			waits === undefined || sufficient === undefined
+				? "unasked"
+				: sufficient < YES_NO_BANDS.advisory.requiredTrue.hardPass
+					? "evidence_insufficient"
+					: waits >= ACCEPT_AT
+						? "waits_outside"
+						: waits <= ACCEPT_ABSENCE_AT
+							? "within_session"
+							: "open";
 		harnessLog.info("goal-outside-wait", "a goal requirement was judged for an outside wait", () => ({
 			exit,
 			waitsOnOutsideState: waits ?? null,
@@ -187,7 +191,6 @@ export class GoalOutsideWait {
 		return exit;
 	}
 
-	/** An outage leaves the goal following only bound watches; the owner is told once per session. */
 	private reportOutage(error: unknown): void {
 		if (this.closing.signal.aborted || this.ports.isDisposed() || this.outageReported) return;
 		this.outageReported = true;

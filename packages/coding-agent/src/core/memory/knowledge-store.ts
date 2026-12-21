@@ -36,7 +36,7 @@ import { KNOWLEDGE_WINDOW_SCHEMA } from "./knowledge-window-journal.ts";
 import { KNOWLEDGE_WORK_SCHEMA, KnowledgeWorkJournal } from "./knowledge-work-journal.ts";
 import { MemoryMutationAdmission } from "./memory-mutation-admission.ts";
 
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 7;
 const MAX_QUERY_TERMS = 8;
 /**
  * Forgotten identities keep only their digest: the plaintext subject/key is erased, so no later identity judgment can
@@ -47,7 +47,9 @@ const SCHEMA_V5 = `ALTER TABLE meta ADD COLUMN forget_fence TEXT;
 UPDATE meta SET forget_fence=(SELECT max(evidence_after) FROM entries WHERE body IS NULL) WHERE id=1;
 UPDATE entries SET identity=NULL WHERE body IS NULL;`;
 /** Held sources count their retries, so a source that keeps failing stops buying work even on a zero-priced model. */
-const SCHEMA_V6 = `ALTER TABLE collection_sources ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+const SCHEMA_V6 = `ALTER TABLE collection_sources ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;`;
+/** Re-queue legacy ungrounded holds once for re-evaluation under the 0.70 proposal floor without discarding manifests. */
+const SCHEMA_V7 = `UPDATE collection_sources SET status='pending',hold_code=NULL,dependency=NULL,retry_at=NULL WHERE status='held' AND hold_code='evidence:ungrounded';
 PRAGMA user_version=${SCHEMA_VERSION};`;
 
 function terms(text: string): string[] {
@@ -172,7 +174,8 @@ export class KnowledgeStore implements KnowledgeStorePort {
 						) STRICT; ${KNOWLEDGE_COLLECTION_SCHEMA}`);
 						if (lockedVersion < 4) db.exec(`${KNOWLEDGE_WORK_SCHEMA} ${KNOWLEDGE_WINDOW_SCHEMA}`);
 						if (lockedVersion < 5) db.exec(SCHEMA_V5);
-						db.exec(SCHEMA_V6);
+						if (lockedVersion < 6) db.exec(SCHEMA_V6);
+						db.exec(SCHEMA_V7);
 					});
 				if (migratedFrom !== undefined)
 					harnessLog.info("memory", "knowledge store schema migrated", { from: migratedFrom, to: SCHEMA_VERSION });

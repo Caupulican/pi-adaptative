@@ -2,10 +2,13 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type } from "typebox";
+import { Value } from "typebox/value";
 import { describe, expect, it, vi } from "vitest";
+import { GOAL_OUTSIDE_WAIT_PROGRAM, GoalOutsideWait } from "../src/core/goals/goal-outside-wait.ts";
 import { OWNER_GOAL_INTENT_PROGRAM, OwnerGoalIntent } from "../src/core/goals/owner-goal-intent.ts";
 import { KnowledgeAdmission } from "../src/core/memory/knowledge-admission.ts";
 import { KnowledgeStore } from "../src/core/memory/knowledge-store.ts";
+import { AnthropicMessagesCompatSchema } from "../src/core/models/models-config-schema.ts";
 import { buildReviewPrompt, countSessionReviewStarts } from "../src/core/proactivity/proactivity-review.ts";
 import {
 	isOrdinaryFieldSecretKey,
@@ -13,6 +16,7 @@ import {
 	mockCredentialFields,
 } from "../src/core/secrets/credential-content-mock.ts";
 import { wrapToolWithCredentialExposureGuard } from "../src/core/secrets/credential-exposure-guard.ts";
+import { constructSqliteDatabase } from "../src/core/storage/sqlite-database.ts";
 import { formatAnswerReasons } from "../src/core/system-one/claim-delivery.ts";
 import { readOrdinaryStopJudgment } from "../src/core/system-one/ordinary-work-stop.ts";
 import { isBoundedLocalShellRecovery } from "../src/core/system-one/verification-coordinator.ts";
@@ -363,6 +367,121 @@ describe("harness calibration and multi-repo regressions", () => {
 			stopB();
 			expect(link.followsCi).toBe(false);
 		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("calibrates GoalOutsideWait with advisory 0.70 sufficiency and explicit criteria", async () => {
+		expect(GOAL_OUTSIDE_WAIT_PROGRAM.decisions.every((d) => "criteria" in d)).toBe(true);
+		const runCase = async (waits: number, sufficient: number) => {
+			const saved: Array<{ answer: string }> = [];
+			const checker = new GoalOutsideWait({
+				engine: () =>
+					({
+						evaluate: async () => ({
+							status: "ok",
+							answers: {
+								waits_on_outside_state: { noul: waits },
+								requirement_evidence_sufficient: { noul: sufficient },
+							},
+						}),
+					}) as never,
+				goal: () =>
+					({
+						goalId: "g1",
+						status: "active",
+						requirements: [{ id: "r1", text: "Wait for CI workflow to finish", status: "open" }],
+					}) as never,
+				linked: () => new Set(),
+				saved: () => [],
+				save: (judgment) => {
+					saved.push({ answer: judgment.answer });
+				},
+				now: () => 1_000,
+				warn: vi.fn(),
+				isDisposed: () => false,
+			});
+			checker.noteWatchEnded();
+			await checker.stop();
+			return saved[0]?.answer;
+		};
+		expect(await runCase(0.94, 0.72)).toBe("waits_outside");
+		expect(await runCase(0.94, 0.69)).toBe("evidence_insufficient");
+		expect(await runCase(0.85, 0.85)).toBe("open");
+	});
+
+	it("accepts authFormat and allowEmptySignature in AnthropicMessagesCompatSchema", () => {
+		expect(
+			Value.Check(AnthropicMessagesCompatSchema, {
+				authFormat: "bearer",
+				allowEmptySignature: true,
+				supportsTemperature: false,
+				forceAdaptiveThinking: true,
+			}),
+		).toBe(true);
+		expect(Value.Check(AnthropicMessagesCompatSchema, { authFormat: "api-key" })).toBe(true);
+		expect(Value.Check(AnthropicMessagesCompatSchema, { authFormat: "invalid" })).toBe(false);
+	});
+
+	it("migrates KnowledgeStore v6 to v7 by re-queueing only legacy evidence:ungrounded holds intact", () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-know-v7-"));
+		const dbPath = join(root, "memory", "knowledge.sqlite");
+		let reopened: KnowledgeStore | undefined;
+		try {
+			const initial = KnowledgeStore.open(root);
+			initial.close();
+			constructSqliteDatabase({ databasePath: dbPath }, (db) => {
+				db.exec("PRAGMA user_version = 6;");
+				const ungroundedId = "1".repeat(64);
+				const spendingId = "2".repeat(64);
+				const opId = "3".repeat(64);
+				const digest = "4".repeat(64);
+				const manifest = JSON.stringify([opId]);
+				db.prepare(
+					"INSERT INTO collection_sources(id,source,digest,scope,extractor,status,manifest,manifest_digest,hold_code,dependency,retry_at,attempts) VALUES(?,?,?,?,?,'held',?,?,?,?,12345,1)",
+				).run(
+					ungroundedId,
+					"s1/e1",
+					digest,
+					"{}",
+					"owner-knowledge-v1",
+					manifest,
+					digest,
+					"evidence:ungrounded",
+					digest,
+				);
+				db.prepare(
+					"INSERT INTO collection_candidates(operation_id,source_id,digest,body,outcome) VALUES(?,?,?,?, 'pending')",
+				).run(opId, ungroundedId, digest, '{"action":"remember"}');
+				db.prepare(
+					"INSERT INTO collection_sources(id,source,digest,scope,extractor,status,hold_code,dependency,retry_at,attempts) VALUES(?,?,?,?,?,'held',?,?,99999,0)",
+				).run(spendingId, "s1/e2", digest, "{}", "owner-knowledge-v1", "configuration:spending", digest);
+			});
+			reopened = KnowledgeStore.open(root);
+			reopened.close();
+			reopened = undefined;
+			const state = constructSqliteDatabase({ databasePath: dbPath }, (db) => ({
+				version: db.prepare("PRAGMA user_version").get()?.user_version,
+				ungrounded: db
+					.prepare("SELECT status,hold_code,dependency,retry_at,manifest FROM collection_sources WHERE id=?")
+					.get("1".repeat(64)),
+				spending: db.prepare("SELECT status,hold_code FROM collection_sources WHERE id=?").get("2".repeat(64)),
+				candidate: db
+					.prepare("SELECT outcome,body FROM collection_candidates WHERE operation_id=?")
+					.get("3".repeat(64)),
+			}));
+			expect(state.version).toBe(7);
+			expect(state.ungrounded).toEqual({
+				status: "pending",
+				hold_code: null,
+				dependency: null,
+				retry_at: null,
+				manifest: JSON.stringify(["3".repeat(64)]),
+			});
+			expect(state.candidate).toEqual({ outcome: "pending", body: '{"action":"remember"}' });
+			expect(state.spending).toEqual({ status: "held", hold_code: "configuration:spending" });
+		} finally {
+			reopened?.close();
 			rmSync(root, { recursive: true, force: true });
 		}
 	});
