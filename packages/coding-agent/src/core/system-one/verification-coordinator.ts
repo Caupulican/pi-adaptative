@@ -21,6 +21,7 @@ import {
 	peerReviewId,
 } from "../../kernel/peer-review-contracts.ts";
 import { GOAL_LIFECYCLE_TOOL_NAMES } from "../../kernel/tool-contracts/goal-tool-names.ts";
+import { isLocalBinCheck } from "../../kernel/tool-contracts/read-only-shell-commands.ts";
 import {
 	isEffectfulReadOnlyProgram,
 	readOnlyShellPrograms,
@@ -185,10 +186,7 @@ export function isBoundedLocalShellRecovery(tool: string, args: unknown, admitVe
 		executions.unjudged.length === 0 &&
 		executions.invocations.every(
 			([program]) =>
-				program !== undefined &&
-				(!/[\\/]/u.test(program) ||
-					(admitVerificationChecks &&
-						/^(?:\.[\\/])?node_modules[\\/]\.bin[\\/](?:biome|tsc)(?:\.cmd)?$/iu.test(program))),
+				program !== undefined && (!/[\\/]/u.test(program) || (admitVerificationChecks && isLocalBinCheck(program))),
 		)
 	);
 }

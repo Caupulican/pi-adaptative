@@ -3,7 +3,7 @@ import { type Dirent, existsSync, readdirSync, statSync } from "node:fs";
 import * as nodePath from "node:path";
 import { globIterateSync } from "glob";
 import { findRepositoryGitPaths, isPathWithinScope, physicalPathSync, safeRealpathSync } from "../path-scope.ts";
-import { gitSubcommandViolation, limitedShellCommand } from "./read-only-shell-commands.ts";
+import { gitSubcommandViolation, isLocalBinCheck, limitedShellCommand } from "./read-only-shell-commands.ts";
 import {
 	afterWrapperOptions as afterOptions,
 	extractNestedExpansionScripts,
@@ -2158,7 +2158,7 @@ function programViolation(
 		const reach = networkReach(args);
 		if (reach) return `${reach} reaches the network and this worker holds no network grant`;
 	}
-	if (/[\\/]/u.test(program)) {
+	if (/[\\/]/u.test(program) && !(context.admitVerificationChecks && !lane && isLocalBinCheck(program))) {
 		const expanded = lane ? expandLaneWord(program, context.dialect, lane) : program;
 		if (expanded === undefined || !nodePath.isAbsolute(expanded))
 			return `it runs ${program} from a relative or variable path, which may not be the program its name says`;

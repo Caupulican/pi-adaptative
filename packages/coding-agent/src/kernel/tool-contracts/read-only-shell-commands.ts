@@ -157,10 +157,7 @@ function safeShellSet(args: readonly string[]): boolean {
 	return true;
 }
 
-/**
- * A type check a requirement check may run: `tsc --noEmit` emits nothing but may write its own incremental build
- * cache, as a test run writes its runner's caches. Options that create files, build projects or never finish are not.
- */
+/** `tsc --noEmit` options that create files, build projects, or never finish are rejected. */
 const TSC_CHECK_EFFECT_RE = /^(?:--init|--build|-b|--watch|-w|--generateTrace|--tsBuildInfoFile)(?:=|$)/u;
 const TSC_SAFE_FLAGS = new Set(["--noEmit", "--noErrorTruncation", "--skipLibCheck", "--pretty"]);
 const BIOME_CHECK_SUBCOMMANDS = new Set(["check", "lint", "ci"]);
@@ -315,6 +312,14 @@ function cargoVerificationViolation(args: readonly string[]): string | null | un
 	});
 }
 
+const LOCAL_VERIFICATION_BIN_RE = /^(?:\.[\\/])?node_modules[\\/]\.bin[\\/](biome|tsc)(?:\.cmd)?$/iu;
+
+/** Matches exact repo-local `node_modules/.bin/{biome,tsc}` (optional `./` prefix and `.cmd` suffix). */
+export function isLocalBinCheck(program: string, tool?: "biome" | "tsc"): boolean {
+	const match = LOCAL_VERIFICATION_BIN_RE.exec(program);
+	return match !== null && (tool === undefined || match[1]!.toLowerCase() === tool);
+}
+
 /** Undefined leaves the command to the general rules. Null admits this specialized command. */
 export function limitedShellCommand(
 	name: string,
@@ -327,11 +332,11 @@ export function limitedShellCommand(
 			: "set may only enable errexit, nounset or pipefail";
 	if (name === "type" && context.dialect === "posix") return safePosixType(args.slice(1));
 	if (context.admitVerificationChecks) {
-		const isLocalBin = (tool: string) =>
-			args[0] === tool ||
-			new RegExp(`^(?:\\.[\\\\/])?node_modules[\\\\/]\\.bin[\\\\/]${tool}(?:\\.cmd)?$`, "iu").test(args[0] ?? "");
-		if (name === "tsc" && isLocalBin("tsc")) return tscVerificationViolation(args);
-		if (name === "biome" && isLocalBin("biome")) return biomeVerificationViolation(args);
+		const base = name.replace(/\.cmd$/u, "");
+		if (base === "tsc" && (args[0] === "tsc" || isLocalBinCheck(args[0] ?? "", "tsc")))
+			return tscVerificationViolation(args);
+		if (base === "biome" && (args[0] === "biome" || isLocalBinCheck(args[0] ?? "", "biome")))
+			return biomeVerificationViolation(args);
 		if (name === "cargo" && args[0] === "cargo") return cargoVerificationViolation(args);
 	}
 	if (name === "tsc" && context.admitTestRuns) {

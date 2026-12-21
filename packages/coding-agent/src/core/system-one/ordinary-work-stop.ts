@@ -96,8 +96,8 @@ export function readOrdinaryStopJudgment(
 		if (bandedNoulAnswer(answers.report_ready, "required_true")?.band === "ambiguous") {
 			if (bandedNoulAnswer(answers.evidence_sufficient, "required_true")?.band === "soft_pass")
 				return "report_review_needed";
-			if (!isDecisivelyTrue(answers.evidence_sufficient)) return "unverified";
 		}
+		return isDecisivelyTrue(answers.evidence_sufficient) ? "actionable" : "unverified";
 	}
 	if (selected === "fulfilled") {
 		if (settledAnswer(answers.evidence_sufficient) !== true) return "unverified";
@@ -229,7 +229,7 @@ export class OrdinaryWorkStopJudge {
 				judgment === "unverified" &&
 				(answers.disposition as { choice?: unknown } | undefined)?.choice === "fulfilled" &&
 				choiceAct(answers.disposition, undefined, "consequential") === "act" &&
-				bandedNoulAnswer(answers.evidence_sufficient, "required_true")?.band === "soft_pass" &&
+				isDecisivelyTrue(answers.evidence_sufficient, ADVISORY_NOUL_BAND_THRESHOLDS) &&
 				facts.terminalStopReason === "stop" &&
 				facts.finalAnswerPresent &&
 				evidence.answer.trim() &&

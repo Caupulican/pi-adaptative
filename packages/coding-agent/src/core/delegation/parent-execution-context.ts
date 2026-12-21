@@ -168,10 +168,7 @@ export interface ParentExecutionEnvironment {
 	taskWatches?: TaskWatchPort;
 }
 
-/**
- * One run's shared dollar bound (`ParentExecutionPolicy.runCostBound`): on the run's metered spend, the only spend a dollar
- * bound counts by the owner's cost rule.
- */
+/** One run's shared metered dollar bound (`ParentExecutionPolicy.runCostBound`). */
 export interface RunCostBound {
 	readonly runId: string;
 	readonly maxCostUsd?: number;

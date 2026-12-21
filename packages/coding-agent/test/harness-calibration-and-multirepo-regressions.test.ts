@@ -141,7 +141,11 @@ describe("harness calibration and multi-repo regressions", () => {
 					engine: {
 						id: "stub",
 						model: "stub",
-						capabilities: () => ({ requestLifecycle: false }),
+						capabilities: () => ({
+							requestLifecycle: false,
+							maxStateTokens: 32_000,
+							confidenceProvenance: "native_calibrated",
+						}),
 						evaluate: async () => ({
 							engine: { confidence_provenance: "native_calibrated" },
 							results: {
