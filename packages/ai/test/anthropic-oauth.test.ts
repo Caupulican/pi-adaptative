@@ -13,7 +13,10 @@ import {
 	REVIEWED_CLAUDE_INSTALLATIONS,
 } from "../src/providers/anthropic-compatibility-profile.ts";
 import { resolveAnthropicCompatibility } from "../src/providers/anthropic-identity.ts";
-import { resolveAnthropicOAuthAuthentication } from "../src/providers/anthropic-oauth-headers.ts";
+import {
+	anthropicSystemBlocks,
+	resolveAnthropicOAuthAuthentication,
+} from "../src/providers/anthropic-oauth-headers.ts";
 import { ClaudeInstallationInspector } from "../src/providers/claude-installation.ts";
 import type { Context, Model } from "../src/types.ts";
 import { createEmptyUsage } from "../src/usage.ts";
@@ -159,7 +162,7 @@ describe("Claude reviewed request identity", () => {
 	});
 
 	it("packages the reviewed external CLI identity for OAuth usage", () => {
-		expect(PACKAGED_ANTHROPIC_IDENTITY.usageUserAgent).toBe("claude-cli/2.1.353 (external, cli)");
+		expect(PACKAGED_ANTHROPIC_IDENTITY.usageUserAgent).toBe("claude-cli/2.1.354 (external, cli)");
 		expect(PACKAGED_ANTHROPIC_IDENTITY.usageUserAgent).toBe(PACKAGED_ANTHROPIC_IDENTITY.messagesUserAgent);
 	});
 
@@ -274,7 +277,7 @@ describe("Claude request authentication ownership", () => {
 		]);
 	});
 
-	it("suffixes the version from the first user text like captured Claude Code 2.1.353", async () => {
+	it("suffixes the version from the first user text using the captured 2.1.353 rule", async () => {
 		const user = (content: unknown, timestamp = 1) =>
 			({ role: "user", content, timestamp }) as Context["messages"][number];
 		const assistant: Context["messages"][number] = {
@@ -289,19 +292,33 @@ describe("Claude request authentication ownership", () => {
 		};
 		const p1 = "abcdefghijklmnopqrstuvwxyz0123456789";
 		const p2 = "0123456789abcdefghijklmnopqrstuvwxyz";
-		const captures: [Context["messages"], string][] = [
-			[[user(p1)], "b89"],
-			[[user([{ type: "text", text: p2 }])], "b33"],
+		const captures: [Context["messages"], string, string][] = [
+			[[user(p1)], "b89", "e"],
+			[[user([{ type: "text", text: p2 }])], "b33", "1"],
 			// The first user message decides: earlier non-user turns are skipped and later user turns ignored.
-			[[assistant, user(p1)], "b89"],
-			[[user(p2), user(p1, 2)], "b33"],
-			[[user("abc")], "05d"],
+			[[assistant, user(p1)], "b89", "e"],
+			[[user(p2), user(p1, 2)], "b33", "1"],
+			[[user("abc")], "05d", "0"],
 		];
-		for (const [messages, suffix] of captures) {
+		for (const [messages, suffix353, chars] of captures) {
+			const blocks353 = anthropicSystemBlocks(
+				{ isOAuthToken: true, attributed: true, compatibility: { identity: { version: "2.1.353" } } },
+				messages,
+				undefined,
+				undefined,
+			);
+			expect(blocks353?.[0]?.text).toBe(
+				`x-anthropic-billing-header: cc_version=2.1.353.${suffix353}; cc_entrypoint=cli; cch=00000;`,
+			);
+			const key = chars === "e" ? "ehu" : chars === "1" ? "14k" : "000";
+			const expectedSuffix = createHash("sha256")
+				.update(`59cf53e54c78${key}${PACKAGED_ANTHROPIC_IDENTITY.version}`)
+				.digest("hex")
+				.slice(0, 3);
 			const requests = captureMessages();
 			await streamAnthropic(model, { messages }, storedOAuth).result();
 			expect((await systemTexts(requests[0]!))[0]).toBe(
-				`x-anthropic-billing-header: cc_version=${PACKAGED_ANTHROPIC_IDENTITY.version}.${suffix}; cc_entrypoint=cli; cch=00000;`,
+				`x-anthropic-billing-header: cc_version=${PACKAGED_ANTHROPIC_IDENTITY.version}.${expectedSuffix}; cc_entrypoint=cli; cch=00000;`,
 			);
 		}
 	});
@@ -572,6 +589,31 @@ describe("Claude authorization", () => {
 			messagesUserAgent: "claude-cli/2.1.334 (external, cli)",
 			usageUserAgent: "claude-cli/2.1.334 (external, cli)",
 		});
+	});
+
+	it("selects installed Claude 2.1.354 only for its reviewed digest", async () => {
+		const { AnthropicCompatibilityResolver } = await vi.importActual<
+			typeof import("../src/providers/anthropic-identity.ts")
+		>("../src/providers/anthropic-identity.ts");
+		const current = REVIEWED_CLAUDE_INSTALLATIONS.find((row) => row.version === "2.1.354")!;
+		expect(current.sha256).toBe("90de4f327e39b750d9592f5c5254b398f43b5dbc6faa91dc688b7006966ed7e5");
+		expect(current.oauth).toBe(ANTHROPIC_OAUTH_PROTOCOL);
+		const selected = await new AnthropicCompatibilityResolver({
+			inspect: async () => ({ status: "inspected", sha256: current.sha256 }),
+		}).resolve("reviewed-2.1.354");
+		expect(selected).toMatchObject({ inspection: "reviewed", source: "installed" });
+		expect(selected.identity).toEqual({
+			version: "2.1.354",
+			messagesUserAgent: "claude-cli/2.1.354 (external, cli)",
+			usageUserAgent: "claude-cli/2.1.354 (external, cli)",
+		});
+		const changed = `${current.sha256.slice(0, -1)}${current.sha256.endsWith("5") ? "4" : "5"}`;
+		const rejected = await new AnthropicCompatibilityResolver({
+			inspect: async () => ({ status: "inspected", sha256: changed }),
+		}).resolve("changed-2.1.354");
+		expect(rejected).toMatchObject({ inspection: "unreviewed", source: "packaged" });
+		expect(rejected.installedVersion).toBeUndefined();
+		expect(rejected.identity).toBe(PACKAGED_ANTHROPIC_IDENTITY);
 	});
 
 	it("selects installed Claude 2.1.353 only for its reviewed digest", async () => {

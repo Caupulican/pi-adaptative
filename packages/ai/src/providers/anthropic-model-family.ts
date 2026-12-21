@@ -11,8 +11,17 @@ export function isAnthropicHaiku55(value: string): boolean {
 
 /** Claude Opus 5.5 always reasons, including when the thinking field is omitted. */
 export function isAnthropicOpus55(value: string): boolean {
-	const normalized = normalizeAnthropicModelName(value);
-	return /opus-5-5(?:[-/]|$)/.test(normalized);
+	return /opus-5-5(?:[-/]|$)/.test(normalizeAnthropicModelName(value));
+}
+
+/** Recognize native IDs, gateway IDs and display names for Claude Opus 5.6. */
+export function isAnthropicOpus56(value: string): boolean {
+	return /opus-5-6(?:[-/]|$)/.test(normalizeAnthropicModelName(value));
+}
+
+/** Recognize native IDs, gateway IDs and display names for Claude Sonnet 5.6. */
+export function isAnthropicSonnet56(value: string): boolean {
+	return /sonnet-5-6(?:[-/]|$)/.test(normalizeAnthropicModelName(value));
 }
 
 function normalizeAnthropicModelName(value: string): string {
@@ -21,7 +30,8 @@ function normalizeAnthropicModelName(value: string): string {
 
 /** Mandatory reasoning follows model identity even when a custom catalog omits compatibility metadata. */
 export function requiresAnthropicThinking(model: Model<"anthropic-messages">): boolean {
-	return isAnthropicOpus55(model.id) || isAnthropicOpus55(model.name);
+	const needs = (value: string) => isAnthropicOpus55(value) || isAnthropicOpus56(value) || isAnthropicSonnet56(value);
+	return needs(model.id) || needs(model.name);
 }
 
 export function usesAdaptiveAnthropicThinking(model: Model<"anthropic-messages">): boolean {

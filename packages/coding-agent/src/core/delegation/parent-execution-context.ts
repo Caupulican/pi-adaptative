@@ -99,10 +99,7 @@ import type { WorkerTerminalHandoff } from "./worker-terminal-handoff-coordinato
 
 /** The settings worker execution reads, declared here; the composition root passes the SettingsManager. */
 export interface ParentExecutionSettingsSource {
-	/**
-	 * Announces every effective-settings transition, from a setter or from a reload. The fleet reads its settings at
-	 * each decision, so a change is what re-decides the starts that were queued under the old ones.
-	 */
+	/** Announces effective-settings transitions so queued starts re-evaluate under updated policy. */
 	subscribeChanges(listener: () => void): () => void;
 	getCompactionSettings(): ResolvedCompactionSettings;
 	getEdgeSettings(): ResolvedEdgeSettings;
@@ -186,23 +183,17 @@ export interface ParentExecutionPolicy {
 	isSystemOneEnabled?(): boolean;
 	/** The choices the session's System One runs on (the provider it was told to use, its transport); its workers review on them. */
 	readonly systemOne?: { readonly source?: SystemOneSessionSource };
-	/**
-	 * Plan a worker request's context with root's request-context controller on the worker's lane:
-	 * context GC priced on the worker's model and retention trigger, path aliases, the authority context.
-	 */
+	/** Plans worker request context with root's controller on the worker's lane. */
 	planWorkerRequest?(input: {
 		agentId: string;
 		model: Model<Api>;
 		compactionTriggerTokens: number | undefined;
 		messages: AgentMessage[];
 		sentPrefixCount: number;
-		/** The worker's own tool surface: what its lane's context policy can rely on (a retrieval tool). */
 		toolNames: readonly string[];
 		skillDiscovery?: ReadOnlySkillBroker["headers"];
-		/** Counts this worker's currently answerable requests without re-delivering any mail. */
 		openReplyCount?: () => number;
 		signal?: AbortSignal;
-		/** What the request carries to the model outside `messages` (`AgentContextPlanRequest.wire`). */
 		wire?: AgentContextWire;
 	}): Promise<AgentContextPlan>;
 	/** The cache guard for worker lanes: each accepted worker provider request, as its recorded snapshot. */
@@ -211,10 +202,7 @@ export interface ParentExecutionPolicy {
 	observeWorkerResponse?(message: AssistantMessage, observation: WorkerResponseObservation): void;
 	/** Tool selection for a worker's model and tools, sharing root's evidence store. */
 	createWorkerToolSelection?(model: Model<Api>, tools: readonly AgentTool[]): WorkerToolSelection;
-	/**
-	 * Whether an early compaction of a worker conversation pays for itself now: the same priced verdict
-	 * root's session lane decides with, on the worker conversation's own cache facts.
-	 */
+	/** Same priced early-compaction verdict as root's lane, using the worker conversation's cache facts. */
 	admitWorkerEarlyCompaction?(input: {
 		agentId: string;
 		model: Model<Api>;
@@ -231,15 +219,9 @@ export interface ParentExecutionPolicy {
 	}): void;
 	/** Record a model a worker ran out of quota, where root's billing failover records its own. */
 	markModelExhausted?(model: Model<Api>, retryAfterMs?: number): void;
-	/**
-	 * Whether this session lends its workers memory reads: it holds the owner's history or the owner's memory. A
-	 * worker of a session that holds neither is offered no memory read.
-	 */
+	/** True when this session lends its workers read-only history or memory access. */
 	servesLaneMemory(): boolean;
-	/**
-	 * A fresh read-only memory port for one lane; the handles it admits never reach another lane. Reads are
-	 * sized against `capacity`: the receiving lane's own request, never the root model's.
-	 */
+	/** Read-only memory port for one lane, sized against `capacity` (never the root model's). */
 	createLaneMemoryBroker(
 		capacity: LaneMemoryCapacitySource,
 		knowledgeReferences?: () => LaneKnowledgeSelection,

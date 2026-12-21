@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+
+- Added Claude Opus 5.6 (`claude-opus-5-6`) and Claude Sonnet 5.6 (`claude-sonnet-5-6`) support via `@caupulican/pi-ai` and updated the reviewed Claude Code subscription identity to `2.1.354`.
+
 ## [0.105.49] - 2026-12-21
 
 ### Changed

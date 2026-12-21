@@ -38,39 +38,46 @@ it("preserves independent routing and continuation identities through simple str
 });
 
 describe("Anthropic wire stream", () => {
-	it.each(["simple-high", "simple-off", "explicit-effort"] as const)(
-		"preserves mandatory Opus 5.5 thinking on a custom deployment for %s",
-		async (route) => {
-			const deployment = { ...model, name: "Claude Opus 5.5" };
-			const bodies: Record<string, unknown>[] = [];
-			vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-				bodies.push(await new Request(input, init).json());
-				return new Response(frame(start) + frame({ type: "message_stop" }), {
-					headers: { "content-type": "text/event-stream" },
-				});
+	it.each([
+		["Claude Opus 5.5", "simple-high"],
+		["Claude Opus 5.5", "simple-off"],
+		["Claude Opus 5.5", "explicit-effort"],
+		["Claude Opus 5.6", "simple-high"],
+		["Claude Opus 5.6", "simple-off"],
+		["Claude Opus 5.6", "explicit-effort"],
+		["Claude Sonnet 5.6", "simple-high"],
+		["Claude Sonnet 5.6", "simple-off"],
+		["Claude Sonnet 5.6", "explicit-effort"],
+	] as const)("preserves mandatory %s thinking on a custom deployment for %s", async (modelName, route) => {
+		const deployment = { ...model, name: modelName };
+		const bodies: Record<string, unknown>[] = [];
+		vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+			bodies.push(await new Request(input, init).json());
+			return new Response(frame(start) + frame({ type: "message_stop" }), {
+				headers: { "content-type": "text/event-stream" },
 			});
-			const options = { apiKey: "local-key", maxTokens: 37, temperature: 0.5 };
-			const context = { messages: [] };
-			const response =
-				route === "explicit-effort"
-					? streamAnthropic(deployment, context, { ...options, thinkingEnabled: false, effort: "high" })
-					: streamSimpleAnthropic(deployment, context, {
-							...options,
-							reasoning: route === "simple-high" ? "high" : "off",
-						});
-			await response.result();
-			expect(bodies).toHaveLength(1);
-			expect(bodies[0].max_tokens).toBe(37);
-			expect(bodies[0]).not.toHaveProperty("temperature");
-			if (route === "simple-off") {
-				expect(bodies[0]).not.toHaveProperty("thinking");
-				expect(bodies[0]).not.toHaveProperty("output_config");
-			} else {
-				expect(bodies[0].thinking).toMatchObject({ type: "adaptive" });
-				expect(bodies[0].output_config).toMatchObject({ effort: "high" });
-			}
-		},
-	);
+		});
+		const options = { apiKey: "local-key", maxTokens: 37, temperature: 0.5 };
+		const context = { messages: [] };
+		const response =
+			route === "explicit-effort"
+				? streamAnthropic(deployment, context, { ...options, thinkingEnabled: false, effort: "high" })
+				: streamSimpleAnthropic(deployment, context, {
+						...options,
+						reasoning: route === "simple-high" ? "high" : "off",
+					});
+		await response.result();
+		expect(bodies).toHaveLength(1);
+		expect(bodies[0].max_tokens).toBe(37);
+		expect(bodies[0]).not.toHaveProperty("temperature");
+		if (route === "simple-off") {
+			expect(bodies[0]).not.toHaveProperty("thinking");
+			expect(bodies[0]).not.toHaveProperty("output_config");
+		} else {
+			expect(bodies[0].thinking).toMatchObject({ type: "adaptive" });
+			expect(bodies[0].output_config).toMatchObject({ effort: "high" });
+		}
+	});
 
 	it.each(["adapter", "caller"] as const)(
 		"checks refusal provenance when the %s owns the SDK client",

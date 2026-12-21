@@ -11,7 +11,13 @@ import {
 	CLOUDFLARE_WORKERS_AI_BASE_URL,
 } from "../src/providers/cloudflare.ts";
 import { detectOpenRouterCacheControlFormat } from "../src/providers/openrouter-cache.ts";
-import { isAnthropicAdaptiveThinkingModel, isAnthropicHaiku55, isAnthropicOpus55 } from "../src/providers/anthropic-model-family.ts";
+import {
+	isAnthropicAdaptiveThinkingModel,
+	isAnthropicHaiku55,
+	isAnthropicOpus55,
+	isAnthropicOpus56,
+	isAnthropicSonnet56,
+} from "../src/providers/anthropic-model-family.ts";
 import { gemini4ArgonThinkingMetadata, isGemini3FlashModel, isGemini3ProModel, isGemini4ArgonModel, isGemma4Model } from "../src/providers/google-model-family.ts";
 import type {
 	AnthropicMessagesCompat,
@@ -485,6 +491,9 @@ function isAnthropicTemperatureUnsupportedModel(modelId: string): boolean {
 		id.includes("opus-4.8") ||
 		id.includes("opus-5") ||
 		id.includes("opus.5") ||
+		id.includes("sonnet-5-5") ||
+		id.includes("sonnet-5.5") ||
+		isAnthropicSonnet56(id) ||
 		isAnthropicHaiku55(id)
 	);
 }
@@ -563,10 +572,10 @@ function applyThinkingLevelMetadata(model: Model<any>, modelId = model.id): void
 	) {
 		mergeThinkingLevelMap(model, { xhigh: "xhigh", max: "max" });
 	}
-	if (isAnthropicHaiku55(modelId) || isAnthropicOpus55(modelId)) {
+	if (isAnthropicHaiku55(modelId) || isAnthropicOpus55(modelId) || isAnthropicOpus56(modelId) || isAnthropicSonnet56(modelId)) {
 		model.defaultThinkingLevel = "medium";
 	}
-	if (isAnthropicOpus55(modelId)) {
+	if (isAnthropicOpus55(modelId) || isAnthropicOpus56(modelId) || isAnthropicSonnet56(modelId)) {
 		mergeThinkingLevelMap(model, { off: null });
 	}
 	if (modelId.includes("fable-5")) {
