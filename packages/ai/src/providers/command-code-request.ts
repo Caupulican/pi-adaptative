@@ -1,9 +1,7 @@
 /**
  * The request Command Code's generate route takes: pi's context as that route's messages, tools and system sections,
- * under the headers of the client release whose protocol this speaks.
- *
- * The route takes workspace facts beside the conversation. Pi's own system prompt already carries the ones the
- * model needs, so none of the user's project (its path, its files, its git state) is sent there.
+ * under the identity headers of the client release whose protocol this speaks. None of the user's project (its path,
+ * its files, its git state) is sent: pi's own system prompt already carries what the model needs.
  */
 
 import type {
@@ -93,6 +91,8 @@ export const MAX_PINNED_SESSION_DATES = 256;
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const pinnedSessionDates = new Map<string, string>();
 
+const today = (): string => new Date().toISOString().slice(0, 10);
+
 function pinSessionDate(sessionId: string, date: string): string {
 	if (!pinnedSessionDates.has(sessionId) && pinnedSessionDates.size >= MAX_PINNED_SESSION_DATES) {
 		const oldest = pinnedSessionDates.keys().next().value;
@@ -102,22 +102,12 @@ function pinSessionDate(sessionId: string, date: string): string {
 	return date;
 }
 
-/**
- * Resolves `config.date` (`YYYY-MM-DD`), which the service substitutes into its upstream system prompt: a conversation
- * keeps its first turn's date across UTC midnight unless an explicit cold-moment `sessionDate` advances it.
- */
+/** `config.date` (`YYYY-MM-DD`), substituted into the service's upstream system prompt, pinned per conversation. */
 function resolveCommandCodeDate(settings: CommandCodeRequestSettings): string {
 	const explicit = settings.sessionDate?.trim();
 	const sessionKey = settings.sessionId?.trim();
-	if (explicit && ISO_DATE.test(explicit)) {
-		return sessionKey ? pinSessionDate(sessionKey, explicit) : explicit;
-	}
-	if (sessionKey) {
-		const pinned = pinnedSessionDates.get(sessionKey);
-		if (pinned !== undefined) return pinned;
-		return pinSessionDate(sessionKey, new Date().toISOString().slice(0, 10));
-	}
-	return new Date().toISOString().slice(0, 10);
+	if (explicit && ISO_DATE.test(explicit)) return sessionKey ? pinSessionDate(sessionKey, explicit) : explicit;
+	return sessionKey ? pinSessionDate(sessionKey, pinnedSessionDates.get(sessionKey) ?? today()) : today();
 }
 
 /** Tool call ids of other providers can carry characters and lengths this route's upstream providers refuse. */
@@ -200,11 +190,6 @@ function toWireMessages(messages: readonly Message[], toolNameMap: ToolNameMap):
 	return wire;
 }
 
-// The caller's cap narrows the model's own cap; nothing widens it.
-function outputCap(model: Model<"command-code-generate">, settings: CommandCodeRequestSettings): number {
-	return Math.min(settings.maxTokens ?? model.maxTokens, model.maxTokens);
-}
-
 /**
  * Whether the model's tools go out with nullable optional parameters. The service applies strict function schemas to
  * its OpenAI upstream, where every declared property is required, so "not set" must be a value the model can send.
@@ -238,11 +223,13 @@ export function buildCommandCodeRequest(
 	settings: CommandCodeRequestSettings,
 ): CommandCodeRequestBody {
 	const caching = settings.cacheRetention !== "none";
+	// The caller's cap narrows the model's own cap; nothing widens it.
+	const maxTokens = Math.min(settings.maxTokens ?? model.maxTokens, model.maxTokens);
 	const params: CommandCodeRequestBody["params"] = {
 		model: model.id,
 		messages: toWireMessages(transformMessages(context.messages, model, normalizeToolCallId), toolNameMap),
 		tools: toolsForUpstream(model, context, toolNameMap),
-		max_tokens: outputCap(model, settings),
+		max_tokens: maxTokens,
 		stream: true,
 	};
 	if (context.systemPrompt) {
@@ -276,6 +263,16 @@ export function buildCommandCodeRequest(
 	return body;
 }
 
+/** Lowercase hex of `words` random 32-bit words, filled as the client's tracer fills its ids. */
+function randomHex(words: number): string {
+	const hex = Array.from({ length: words }, () =>
+		Math.floor(Math.random() * 0x100000000)
+			.toString(16)
+			.padStart(8, "0"),
+	).join("");
+	return /^0+$/.test(hex) ? `${hex.slice(0, -1)}1` : hex; // an all-zero id ends in 1, as the tracer corrects it
+}
+
 /** The headers of one generate request; caller headers may add to them but never replace the key. */
 export function commandCodeHeaders(apiKey: string, sessionId: string, extra?: Record<string, string>): Headers {
 	const defaults = { ...extra };
@@ -290,5 +287,8 @@ export function commandCodeHeaders(apiKey: string, sessionId: string, extra?: Re
 	headers.set("x-project-slug", "pi");
 	headers.set("x-taste-learning", "false");
 	headers.set("x-session-id", sessionId);
+	// The client names its surface (cli, rpc, acp) and traces each generate request; a caller's value stands.
+	if (!headers.has("x-cli-surface")) headers.set("x-cli-surface", "cli");
+	if (!headers.has("traceparent")) headers.set("traceparent", `00-${randomHex(4)}-${randomHex(2)}-01`);
 	return headers;
 }

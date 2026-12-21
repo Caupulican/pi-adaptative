@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Command Code generate requests now carry the client's `x-cli-surface: cli` and `traceparent` headers (a caller-supplied value is kept, and one request's retries share one trace), and a session without an id starts with a UUIDv4 like the client. The project slug, workspace facts and taste learning stay unsent.
+
 ### Fixed
 
 - The Claude Code version suffix no longer imports `node:crypto` statically, which broke the browser bundle check in CI.

@@ -9,7 +9,11 @@ import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { streamCommandCode, streamSimpleCommandCode } from "../src/providers/command-code.ts";
 import { fetchCommandCodeAccountUsage } from "../src/providers/command-code-account.ts";
-import { buildCommandCodeRequest, type CommandCodeRequestBody } from "../src/providers/command-code-request.ts";
+import {
+	buildCommandCodeRequest,
+	type CommandCodeRequestBody,
+	commandCodeHeaders,
+} from "../src/providers/command-code-request.ts";
 import { resolveCommandCodeSessionId } from "../src/providers/command-code-session.ts";
 import type { Context, Model, ToolCall } from "../src/types.ts";
 import { createToolNameMap } from "../src/utils/tool-names.ts";
@@ -221,6 +225,20 @@ describe("Command Code provider regressions", () => {
 			const generatedB = await resolveCommandCodeSessionId("   ");
 			expect(generatedA).toMatch(RFC_UUID_PATTERN);
 			expect(generatedB).toMatch(RFC_UUID_PATTERN);
+			// The client starts an unowned session with UUIDv4; uuidv7 is only the fallback where randomUUID is missing.
+			const version = (id: Promise<string>) => id.then((value) => value[14]);
+			const crypto = globalThis.crypto;
+			if (typeof crypto?.randomUUID === "function") {
+				expect(await version(resolveCommandCodeSessionId())).toBe("4");
+				expect(await version(resolveCommandCodeSessionId("   "))).toBe("4");
+			}
+			// A crypto object without randomUUID, then no crypto object at all: both fall back to uuidv7.
+			for (const fallback of [{ getRandomValues: crypto?.getRandomValues?.bind(crypto) }, undefined]) {
+				vi.stubGlobal("crypto", fallback);
+				expect(await version(resolveCommandCodeSessionId())).toBe("7");
+				expect(await version(resolveCommandCodeSessionId("   "))).toBe("7");
+			}
+			vi.unstubAllGlobals();
 			expect(generatedA).not.toBe(generatedB);
 		});
 
@@ -259,10 +277,77 @@ describe("Command Code provider regressions", () => {
 			for (const { headers, body, url } of posts) {
 				expect(url).toBe("https://api.commandcode.ai/v1/generate");
 				expect(headers.get("x-command-code-version")).toBe("1.99.1");
+				expect(headers.get("x-cli-surface")).toBe("cli");
+				expect(headers.get("traceparent")).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
 				expect(headers.get("x-session-id")).toBe(owner);
 				expect(headers.has("CommandCode-Session-Id")).toBe(false);
 				expect(body.config.date).toBe("2026-12-15");
 				expect(body.promptCache).toBe("off");
+			}
+		});
+
+		it("defaults the surface and traceparent, keeps a caller's values, and reuses one trace across a retry", async () => {
+			const traceparent = /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/;
+			const seen: Array<[string | null, string | null]> = [];
+			vi.stubGlobal(
+				"fetch",
+				vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+					const headers = new Headers(init?.headers);
+					seen.push([headers.get("x-cli-surface"), headers.get("traceparent")]);
+					return seen.length % 2 === 1
+						? ndjsonResponse([])
+						: ndjsonResponse([{ type: "finish", finishReason: "stop" }]);
+				}),
+			);
+			const options = { apiKey: "<mocked:apiKey>", maxRetries: 1, maxRetryDelayMs: 1 };
+			expect((await streamCommandCode(makeModel(), makeContext(), options).result()).stopReason).toBe("stop");
+			expect((await streamCommandCode(makeModel(), makeContext(), options).result()).stopReason).toBe("stop");
+			expect(seen).toHaveLength(6);
+			// Two calls without caller headers: the default surface, one generated trace per call, kept across the retry.
+			for (const [surface, trace] of seen.slice(0, 4)) {
+				expect(surface).toBe("cli");
+				expect(trace).toMatch(traceparent);
+			}
+			expect(seen[1]).toEqual(seen[0]);
+			expect(seen[3]).toEqual(seen[2]);
+			expect(seen[3][1]).not.toBe(seen[0][1]);
+			expect(
+				(
+					await streamCommandCode(makeModel(), makeContext(), {
+						...options,
+						headers: {
+							"X-Cli-Surface": "rpc",
+							TRACEPARENT: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+						},
+					}).result()
+				).stopReason,
+			).toBe("stop");
+			expect(seen.slice(4)).toEqual([
+				["rpc", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"],
+				["rpc", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"],
+			]);
+		});
+
+		it("ends an all-zero trace or span id with 1 and leaves nonzero random words alone", () => {
+			const random = vi.spyOn(Math, "random");
+			const draw = (...words: number[]) => {
+				random.mockReset();
+				for (const word of words) random.mockReturnValueOnce(word);
+			};
+			const traceparent = () =>
+				commandCodeHeaders("test-key", "018f4a7c-8d3b-7e10-9a2b-3c4d5e6f7081").get("traceparent");
+			try {
+				const eight = `${"80000000".repeat(4)}-${"80000000".repeat(2)}`;
+				draw(0, 0, 0, 0, 0.5, 0.5);
+				expect(traceparent()).toBe(`00-${"0".repeat(31)}1-${"80000000".repeat(2)}-01`);
+				draw(0.5, 0.5, 0.5, 0.5, 0, 0);
+				expect(traceparent()).toBe(`00-${"80000000".repeat(4)}-${"0".repeat(15)}1-01`);
+				draw(0, 0, 0, 0, 0, 0);
+				expect(traceparent()).toBe(`00-${"0".repeat(31)}1-${"0".repeat(15)}1-01`);
+				draw(0.5, 0.5, 0.5, 0.5, 0.5, 0.5);
+				expect(traceparent()).toBe(`00-${eight}-01`);
+			} finally {
+				random.mockRestore();
 			}
 		});
 

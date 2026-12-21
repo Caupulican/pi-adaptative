@@ -37,7 +37,7 @@ function fallbackSessionDigest(input: string): Uint8Array {
 /** Keep existing UUIDs and derive portable wire IDs for opaque host labels. An unowned call is a single turn. */
 export async function resolveCommandCodeSessionId(sessionId?: string): Promise<string> {
 	const trimmed = sessionId?.trim();
-	if (!trimmed) return uuidv7();
+	if (!trimmed) return globalThis.crypto?.randomUUID?.() ?? uuidv7(); // the client starts an unowned session with UUIDv4
 	if (isCommandCodeThreadId(trimmed)) return trimmed;
 	const subtle = globalThis.crypto?.subtle;
 	const digest = subtle
