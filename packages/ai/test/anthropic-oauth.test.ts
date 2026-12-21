@@ -223,7 +223,11 @@ describe("Claude request authentication ownership", () => {
 	});
 
 	// Without a user message every fingerprint position reads `0`.
-	const attribution = `x-anthropic-billing-header: cc_version=${PACKAGED_ANTHROPIC_IDENTITY.version}.05d; cc_entrypoint=cli; cch=00000;`;
+	const emptySuffix = createHash("sha256")
+		.update(`59cf53e54c78000${PACKAGED_ANTHROPIC_IDENTITY.version}`)
+		.digest("hex")
+		.slice(0, 3);
+	const attribution = `x-anthropic-billing-header: cc_version=${PACKAGED_ANTHROPIC_IDENTITY.version}.${emptySuffix}; cc_entrypoint=cli; cch=00000;`;
 
 	async function systemTexts(request: Request): Promise<string[]> {
 		const body = (await request.json()) as { system?: { text?: string }[] | string };
@@ -293,12 +297,12 @@ describe("Claude request authentication ownership", () => {
 		const p1 = "abcdefghijklmnopqrstuvwxyz0123456789";
 		const p2 = "0123456789abcdefghijklmnopqrstuvwxyz";
 		const captures: [Context["messages"], string, string][] = [
-			[[user(p1)], "b89", "e"],
-			[[user([{ type: "text", text: p2 }])], "b33", "1"],
+			[[user(p1)], "b89", "ehu"],
+			[[user([{ type: "text", text: p2 }])], "b33", "47k"],
 			// The first user message decides: earlier non-user turns are skipped and later user turns ignored.
-			[[assistant, user(p1)], "b89", "e"],
-			[[user(p2), user(p1, 2)], "b33", "1"],
-			[[user("abc")], "05d", "0"],
+			[[assistant, user(p1)], "b89", "ehu"],
+			[[user(p2), user(p1, 2)], "b33", "47k"],
+			[[user("abc")], "05d", "000"],
 		];
 		for (const [messages, suffix353, chars] of captures) {
 			const blocks353 = anthropicSystemBlocks(
@@ -310,9 +314,8 @@ describe("Claude request authentication ownership", () => {
 			expect(blocks353?.[0]?.text).toBe(
 				`x-anthropic-billing-header: cc_version=2.1.353.${suffix353}; cc_entrypoint=cli; cch=00000;`,
 			);
-			const key = chars === "e" ? "ehu" : chars === "1" ? "14k" : "000";
 			const expectedSuffix = createHash("sha256")
-				.update(`59cf53e54c78${key}${PACKAGED_ANTHROPIC_IDENTITY.version}`)
+				.update(`59cf53e54c78${chars}${PACKAGED_ANTHROPIC_IDENTITY.version}`)
 				.digest("hex")
 				.slice(0, 3);
 			const requests = captureMessages();
