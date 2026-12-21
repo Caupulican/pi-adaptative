@@ -1,7 +1,6 @@
 /** Anthropic OAuth request ownership: authentication detection, query selection, the request's system
  * blocks and the Claude Code subscription identity/session headers. */
 
-import { createHash } from "node:crypto";
 import type { ProviderRequestContext } from "../utils/oauth/types.ts";
 import { isAccountHeaderValue } from "./account-request.ts";
 import type { AnthropicCompatibilitySnapshot } from "./anthropic-identity.ts";
@@ -43,6 +42,8 @@ function claudeVersionFingerprint(
 	const content = messages?.find((message) => message.role === "user")?.content;
 	const text = typeof content === "string" ? content : content?.find((part) => part.type === "text")?.text;
 	const characters = [4, 7, 20].map((index) => (typeof text === "string" ? text[index] : "") || "0").join("");
+	// Loaded at call time: a static import would put a built-in module into the browser bundle.
+	const { createHash } = process.getBuiltinModule("node:crypto");
 	return createHash("sha256").update(`59cf53e54c78${characters}${version}`).digest("hex").slice(0, 3);
 }
 
@@ -77,19 +78,14 @@ export function buildAnthropicOAuthHeaders(
 	userAgent: string,
 	sessionId?: string,
 ): Record<string, string> {
-	const headers: Record<string, string> = {
+	return {
 		accept: "application/json",
 		"anthropic-dangerous-direct-browser-access": "true",
 		"anthropic-beta": ["claude-code-20250219", "oauth-2025-04-20", ...betaFeatures].join(","),
 		"user-agent": userAgent,
 		"x-app": "cli",
+		...(isAccountHeaderValue(sessionId, 200) ? { "X-Claude-Code-Session-Id": sessionId } : {}),
 	};
-
-	if (isAccountHeaderValue(sessionId, 200)) {
-		headers["X-Claude-Code-Session-Id"] = sessionId;
-	}
-
-	return headers;
 }
 
 /** Build the SDK boundary options and reviewed identity as one OAuth-owned snapshot. */
