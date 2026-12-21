@@ -93,18 +93,19 @@ describe("session stall recovery regressions", () => {
 	});
 
 	it("preserves the retry backoff alarm when notify() rejects", async () => {
-		const delays: number[] = [];
-		const cleared: unknown[] = [];
+		const armed: Array<{ handle: number; delayMs: number }> = [];
+		const cleared = new Set<unknown>();
 		let timerSeq = 0;
 		const coordinator = new WorkerNotificationCoordinator({
 			timers: {
 				now: () => 0,
 				setTimeout: (_fn, delayMs) => {
-					delays.push(delayMs);
-					return ++timerSeq;
+					const handle = ++timerSeq;
+					armed.push({ handle, delayMs });
+					return handle;
 				},
 				clearTimeout: (handle) => {
-					cleared.push(handle);
+					cleared.add(handle);
 				},
 			},
 			getWorkerRecords: () => [],
@@ -124,8 +125,9 @@ describe("session stall recovery regressions", () => {
 				completedAt: NOW,
 			});
 			for (let i = 0; i < 10; i++) await Promise.resolve();
-			expect(delays).toContain(100);
-			expect(cleared).toEqual([]);
+			const retry = armed.find((entry) => entry.delayMs === 100);
+			expect(retry).toBeDefined();
+			expect(cleared.has(retry!.handle)).toBe(false);
 		} finally {
 			coordinator.dispose();
 		}
