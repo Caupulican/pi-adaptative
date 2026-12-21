@@ -460,10 +460,29 @@ jobs:
           WORK_DIR="${RUNNER_TEMP}/pi-adaptative/release"
           NOTES_FILE="${WORK_DIR}/release-notes.md"
           mkdir -p "${WORK_DIR}"
-          awk "/^## \[${VERSION}\]/{flag=1; next} /^## \[/{flag=0} flag" packages/coding-agent/CHANGELOG.md > "${NOTES_FILE}"
-          # An empty section still yields a blank line, so a size test alone lets an empty note through.
+          # A release can change any package, so the notes combine its section from every package changelog.
+          PACKAGES=()
+          SECTIONS=()
+          for CHANGELOG in packages/*/CHANGELOG.md; do
+            PACKAGE="$(basename "$(dirname "${CHANGELOG}")")"
+            SECTION="$(awk -v version="${VERSION}" 'index($0, "## [" version "]") == 1 { flag = 1; next } /^## \[/ { flag = 0 } flag' "${CHANGELOG}")"
+            if grep -q '[^[:space:]]' <<< "${SECTION}"; then
+              PACKAGES+=("${PACKAGE}")
+              SECTIONS+=("${SECTION}")
+            fi
+          done
+          {
+            for INDEX in "${!PACKAGES[@]}"; do
+              # One contributing package keeps the notes unlabelled, as before; several are labelled by package.
+              if (( ${#PACKAGES[@]} > 1 )); then
+                printf '## %s\n' "${PACKAGES[INDEX]}"
+              fi
+              printf '%s\n\n' "${SECTIONS[INDEX]}"
+            done
+          } > "${NOTES_FILE}"
+          # An empty section yields only blank lines, so a size test alone lets an empty note through.
           if ! grep -q '[^[:space:]]' "${NOTES_FILE}"; then
-            echo "::error::No changelog entry found for ${VERSION} in packages/coding-agent/CHANGELOG.md; refusing to publish a release with placeholder notes." >&2
+            echo "::error::No changelog entry found for ${VERSION} in any packages/*/CHANGELOG.md; refusing to publish a release with placeholder notes." >&2
             exit 1
           fi
 
