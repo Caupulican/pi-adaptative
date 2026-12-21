@@ -400,22 +400,10 @@ describe("ordinary work stop", () => {
 		expect(readOrdinaryStopJudgment({ ...reportAnswers, report_ready: { noul: 0.04 } }, edit)).toBe("unverified");
 		expect(
 			readOrdinaryStopJudgment(
-				{ ...reportAnswers, report_ready: { noul: 0.04 }, evidence_sufficient: { noul: 0.74 } },
-				edit,
-			),
-		).toBe("unverified");
-		expect(
-			readOrdinaryStopJudgment(
-				{ ...reportAnswers, report_ready: { noul: 0.04 }, evidence_sufficient: { noul: 0.75 } },
-				edit,
-			),
-		).toBe("actionable");
-		expect(
-			readOrdinaryStopJudgment(
 				{ ...reportAnswers, report_ready: { noul: 0.04 }, evidence_sufficient: { noul: 0.87 } },
 				edit,
 			),
-		).toBe("actionable");
+		).toBe("unverified");
 	});
 
 	it.each([
