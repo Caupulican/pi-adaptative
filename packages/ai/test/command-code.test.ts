@@ -302,7 +302,7 @@ describe("Command Code provider regressions", () => {
 			const options = { apiKey: "<mocked:apiKey>", maxRetries: 1, maxRetryDelayMs: 1 };
 			expect((await streamCommandCode(makeModel(), makeContext(), options).result()).stopReason).toBe("stop");
 			expect((await streamCommandCode(makeModel(), makeContext(), options).result()).stopReason).toBe("stop");
-			expect(seen).toHaveLength(6);
+			expect(seen).toHaveLength(4);
 			// Two calls without caller headers: the default surface, one generated trace per call, kept across the retry.
 			for (const [surface, trace] of seen.slice(0, 4)) {
 				expect(surface).toBe("cli");
