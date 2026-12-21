@@ -16,7 +16,7 @@ import {
 	mockCredentialFields,
 } from "../src/core/secrets/credential-content-mock.ts";
 import { wrapToolWithCredentialExposureGuard } from "../src/core/secrets/credential-exposure-guard.ts";
-import { constructSqliteDatabase } from "../src/core/storage/sqlite-database.ts";
+import { openSqliteDatabase } from "../src/core/storage/sqlite-database.ts";
 import { formatAnswerReasons } from "../src/core/system-one/claim-delivery.ts";
 import { readOrdinaryStopJudgment } from "../src/core/system-one/ordinary-work-stop.ts";
 import { isBoundedLocalShellRecovery } from "../src/core/system-one/verification-coordinator.ts";
@@ -374,7 +374,7 @@ describe("harness calibration and multi-repo regressions", () => {
 	it("calibrates GoalOutsideWait with advisory 0.70 sufficiency and explicit criteria", async () => {
 		expect(GOAL_OUTSIDE_WAIT_PROGRAM.decisions.every((d) => "criteria" in d)).toBe(true);
 		const runCase = async (waits: number, sufficient: number) => {
-			const saved: Array<{ answer: string }> = [];
+			const done = Promise.withResolvers<string>();
 			const checker = new GoalOutsideWait({
 				engine: () =>
 					({
@@ -395,15 +395,18 @@ describe("harness calibration and multi-repo regressions", () => {
 				linked: () => new Set(),
 				saved: () => [],
 				save: (judgment) => {
-					saved.push({ answer: judgment.answer });
+					done.resolve(judgment.answer);
 				},
 				now: () => 1_000,
 				warn: vi.fn(),
 				isDisposed: () => false,
 			});
-			checker.noteWatchEnded();
-			await checker.stop();
-			return saved[0]?.answer;
+			try {
+				checker.noteWatchEnded();
+				return await done.promise;
+			} finally {
+				await checker.stop();
+			}
 		};
 		expect(await runCase(0.94, 0.72)).toBe("waits_outside");
 		expect(await runCase(0.94, 0.69)).toBe("evidence_insufficient");
@@ -430,46 +433,68 @@ describe("harness calibration and multi-repo regressions", () => {
 		try {
 			const initial = KnowledgeStore.open(root);
 			initial.close();
-			constructSqliteDatabase({ databasePath: dbPath }, (db) => {
-				db.exec("PRAGMA user_version = 6;");
+			const seedDb = openSqliteDatabase({ databasePath: dbPath });
+			try {
+				seedDb.exec("PRAGMA user_version = 6;");
 				const ungroundedId = "1".repeat(64);
 				const spendingId = "2".repeat(64);
 				const opId = "3".repeat(64);
 				const digest = "4".repeat(64);
 				const manifest = JSON.stringify([opId]);
-				db.prepare(
-					"INSERT INTO collection_sources(id,source,digest,scope,extractor,status,manifest,manifest_digest,hold_code,dependency,retry_at,attempts) VALUES(?,?,?,?,?,'held',?,?,?,?,12345,1)",
-				).run(
-					ungroundedId,
-					"s1/e1",
-					digest,
-					"{}",
-					"owner-knowledge-v1",
-					manifest,
-					digest,
-					"evidence:ungrounded",
-					digest,
-				);
-				db.prepare(
-					"INSERT INTO collection_candidates(operation_id,source_id,digest,body,outcome) VALUES(?,?,?,?, 'pending')",
-				).run(opId, ungroundedId, digest, '{"action":"remember"}');
-				db.prepare(
-					"INSERT INTO collection_sources(id,source,digest,scope,extractor,status,hold_code,dependency,retry_at,attempts) VALUES(?,?,?,?,?,'held',?,?,99999,0)",
-				).run(spendingId, "s1/e2", digest, "{}", "owner-knowledge-v1", "configuration:spending", digest);
-			});
+				seedDb
+					.prepare(
+						"INSERT INTO collection_sources(id,source,digest,scope,extractor,status,manifest,manifest_digest,hold_code,dependency,retry_at,attempts) VALUES(?,?,?,?,?,'held',?,?,?,?,12345,1)",
+					)
+					.run(
+						ungroundedId,
+						"s1/e1",
+						digest,
+						"{}",
+						"owner-knowledge-v1",
+						manifest,
+						digest,
+						"evidence:ungrounded",
+						digest,
+					);
+				seedDb
+					.prepare(
+						"INSERT INTO collection_candidates(operation_id,source_id,digest,body,outcome) VALUES(?,?,?,?, 'pending')",
+					)
+					.run(opId, ungroundedId, digest, '{"action":"remember"}');
+				seedDb
+					.prepare(
+						"INSERT INTO collection_sources(id,source,digest,scope,extractor,status,hold_code,dependency,retry_at,attempts) VALUES(?,?,?,?,?,'held',?,?,99999,0)",
+					)
+					.run(spendingId, "s1/e2", digest, "{}", "owner-knowledge-v1", "configuration:spending", digest);
+			} finally {
+				seedDb[Symbol.dispose]();
+			}
 			reopened = KnowledgeStore.open(root);
 			reopened.close();
 			reopened = undefined;
-			const state = constructSqliteDatabase({ databasePath: dbPath }, (db) => ({
-				version: db.prepare("PRAGMA user_version").get()?.user_version,
-				ungrounded: db
-					.prepare("SELECT status,hold_code,dependency,retry_at,manifest FROM collection_sources WHERE id=?")
-					.get("1".repeat(64)),
-				spending: db.prepare("SELECT status,hold_code FROM collection_sources WHERE id=?").get("2".repeat(64)),
-				candidate: db
-					.prepare("SELECT outcome,body FROM collection_candidates WHERE operation_id=?")
-					.get("3".repeat(64)),
-			}));
+			const readDb = openSqliteDatabase({ databasePath: dbPath });
+			let state: {
+				version: unknown;
+				ungrounded: Record<string, unknown> | undefined;
+				spending: Record<string, unknown> | undefined;
+				candidate: Record<string, unknown> | undefined;
+			};
+			try {
+				state = {
+					version: readDb.prepare("PRAGMA user_version").get()?.user_version,
+					ungrounded: readDb
+						.prepare("SELECT status,hold_code,dependency,retry_at,manifest FROM collection_sources WHERE id=?")
+						.get("1".repeat(64)),
+					spending: readDb
+						.prepare("SELECT status,hold_code FROM collection_sources WHERE id=?")
+						.get("2".repeat(64)),
+					candidate: readDb
+						.prepare("SELECT outcome,body FROM collection_candidates WHERE operation_id=?")
+						.get("3".repeat(64)),
+				};
+			} finally {
+				readDb[Symbol.dispose]();
+			}
 			expect(state.version).toBe(7);
 			expect(state.ungrounded).toEqual({
 				status: "pending",
