@@ -7,6 +7,7 @@
  */
 
 import type { AssistantMessage } from "@caupulican/pi-ai";
+import { YES_NO_BANDS } from "../../kernel/decision/thresholds.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { CustomMessage } from "../../kernel/messages.ts";
 import { LEGACY_GOAL_TOOL_NAME } from "../../kernel/tool-contracts/goal-tool-names.ts";
@@ -16,7 +17,7 @@ import { interfaceText } from "../language/interface-text.ts";
 import type { OwnerWords } from "../learning/owner-evidence-ledger.ts";
 import { ownerRequestForJudge, ownerTypedText, programOverOwnerWords } from "../security/owner-paste-boundary.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
-import { evidencedAnswer, noulProbability } from "../system-one/answer-acceptance.ts";
+import { noulProbability } from "../system-one/answer-acceptance.ts";
 import { assistantAnswerText } from "../system-one/claim-delivery.ts";
 import type { OperationEffectEngine, OperationEvaluation } from "../system-one/operation-classifier.ts";
 import { noteDecisionTrace } from "../system-one/semantic-evaluation-ledger.ts";
@@ -50,11 +51,19 @@ export const OWNER_GOAL_INTENT_PROGRAM = {
 			id: "sets_standing_outcome",
 			instruction:
 				"Does `owner_message` ask the agent to keep working toward a stated end state until that state is reached, an outcome to pursue over several turns, rather than a question, one bounded action or conversation? `previous_assistant_answer`, when present, only shows what a short reply refers to.",
+			criteria: {
+				true: "The owner directs the agent to drive a multi-step end state to completion across turns, such as finishing an implementation, monitoring a release until published, matching parity with another client, or resolving all remaining issues.",
+				false: "The owner asks a question, requests a single bounded command or edit, discusses options, gives a bare acknowledgment, or replies without setting a multi-turn end state.",
+			},
 		},
 		{
 			id: "message_evidence_sufficient",
 			instruction:
-				"Does `owner_message`, read with `previous_assistant_answer` when it refers to it, show enough to tell whether it asks for such an outcome? Answer no when it refers to text that is not shown, is cut off or has no words of its own.",
+				"Can you tell from `owner_message` (and `previous_assistant_answer` when it is a short reply) whether the owner asks for a multi-turn standing outcome or a bounded turn/question?",
+			criteria: {
+				true: "The directive or question intent is readable on its own or with `previous_assistant_answer`, including references to ongoing session work such as 'this implementation', 'this release', or 'all issues'.",
+				false: "The text is cut off, unreadable, or content-free (such as a bare option letter like 'A' with no matching context).",
+			},
 		},
 	],
 } as const;
@@ -263,7 +272,19 @@ export class OwnerGoalIntent {
 		}
 		const standing = noulProbability(evaluation.answers?.sets_standing_outcome);
 		const sufficient = noulProbability(evaluation.answers?.message_evidence_sufficient);
-		const exit = evidencedAnswer(standing, sufficient, "standing_outcome", "not_standing_outcome");
+		// Live ledger measured 0/274 evaluations reaching 0.90 on `message_evidence_sufficient` (max 0.87).
+		// Starting a goal grants no extra budget or permissions and fails closed on `sets_standing_outcome`,
+		// so sufficiency uses the advisory 0.70 floor while `sets_standing_outcome` keeps the 0.90 / 0.10 cuts.
+		const exit: OwnerGoalIntentExit =
+			standing === undefined || sufficient === undefined
+				? "unasked"
+				: sufficient < YES_NO_BANDS.advisory.requiredTrue.hardPass
+					? "evidence_insufficient"
+					: standing >= 0.9
+						? "standing_outcome"
+						: standing <= 0.1
+							? "not_standing_outcome"
+							: "open";
 		harnessLog.info("owner-goal-intent", "an owner message was judged for a standing outcome", () => ({
 			exit,
 			standingOutcome: standing ?? null,

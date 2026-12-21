@@ -41,6 +41,7 @@ export interface ActAheadRecord {
 	readonly spentUsd?: number;
 	readonly laneKey?: string;
 	readonly lanePath?: string;
+	readonly repoRoot?: string;
 	/** `working`: the worker's task. */
 	readonly taskId?: string;
 	readonly basis?: ActAheadBasis;

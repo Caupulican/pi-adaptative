@@ -7,7 +7,12 @@ import type { ConfidenceProvenance } from "../../kernel/decision/confidence.ts";
 import type { DecisionOptions, SemanticDecisionEngine } from "../../kernel/decision/engine.ts";
 import type { DecisionEvaluation } from "../../kernel/decision/evaluation.ts";
 import { createDecisionProgram, type DecisionProgram } from "../../kernel/decision/program.ts";
-import { choiceProbability, knowledgeBoolean, meetsKnowledgeFloor } from "../../kernel/decision/thresholds.ts";
+import {
+	choiceProbability,
+	KNOWLEDGE_PROPOSAL_FLOOR,
+	knowledgeBoolean,
+	meetsKnowledgeFloor,
+} from "../../kernel/decision/thresholds.ts";
 import {
 	REPORTING_REQUIREMENT_CRITERIA,
 	REPORTING_REQUIREMENT_INSTRUCTION,
@@ -123,6 +128,7 @@ export type KnowledgeHoldCode =
 	| "secret"
 	| "capacity"
 	| "ungrounded"
+	| "proposal_candidate"
 	| "automatic_disabled"
 	| "forget_not_requested"
 	| "insufficient_observations"
@@ -621,8 +627,22 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 			knowledgeBoolean(groundedProbability, longGrounding?.confidence ?? grounded?.confidence) !== true ||
 			!meetsKnowledgeFloor(basisProbability) ||
 			(basis !== "explicit" && basis !== "inferred")
-		)
-			return held("ungrounded", "evidence", "The proposed knowledge is not sufficiently grounded");
+		) {
+			if (
+				input.action === "remember" &&
+				!existing &&
+				(basis === "explicit" || basis === "inferred") &&
+				groundedProbability >= KNOWLEDGE_PROPOSAL_FLOOR &&
+				basisProbability >= KNOWLEDGE_PROPOSAL_FLOOR
+			)
+				return held("proposal_candidate", "never", "Grounded below auto-admission floor; offer as owner proposal");
+			// Single immutable owner messages cannot gain new grounding on later store revisions.
+			return held(
+				"ungrounded",
+				originals.length === 1 && !existing ? "never" : "evidence",
+				"The proposed knowledge is not sufficiently grounded",
+			);
+		}
 		const requested = judged?.answers.requested;
 		const explicitlyRequested =
 			longGrounding?.requested ?? knowledgeBoolean(requested?.probabilityTrue, requested?.confidence) === true;

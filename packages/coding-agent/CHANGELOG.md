@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+### Changed
+
+- Automatic goal detection now includes explicit classification criteria and uses the advisory sufficiency threshold while keeping the high standing-outcome bar, so clear multi-turn directives start goals reliably.
+- Ordinary stop review now carries up to 24,000 characters of complete receipts, clarifies how trimmed earlier exploration calls are weighed, aligns sufficiency cutoffs with observed evaluator calibration, and logs choice probabilities alongside confidence scores.
+- Proactive review limits now reset on a rolling one-hour window instead of permanently capping a session, and idle reviews now see failed tool results, CI/worker/watch notices, and active work summaries.
+- Knowledge proposals now use a 0.70 grounding floor for owner-reviewable suggestions while keeping 0.90 for automatic admission, and `/knowledge proposals`, `/knowledge accept`, and `/knowledge reject` let you review every kind of queued proposal.
+
+### Fixed
+
+- Verification recovery no longer blocks native local operations solely on the non-adverse missing-effects diagnostic, and admits repo-local `node_modules/.bin/biome` and `node_modules/.bin/tsc` checks during recovery.
+- Ordinary non-credential output no longer masks bare `key` fields or corrupts `==`/`===` comparisons, and built-in `execute` and `knowledge` tools preserve nested source and knowledge fields without double-masking.
+- Non-git parent workspaces containing multiple repositories now discover child CI repositories, route commit watches and triggers per repository, and resolve the matching repository when acting ahead on CI failures.
+
 ## [0.105.48] - 2026-12-21
 
 ### Fixed

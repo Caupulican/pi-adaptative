@@ -396,7 +396,7 @@ export class RoutineRuntimeAssembly {
 		armingContext: () => AutoArmContext,
 	): WatchAutoArmPort {
 		return {
-			ciTriggers: () => this.host.githubWatches().ciTriggers,
+			ciTriggers: (dir?: string) => this.host.githubWatches().ciTriggersFor(dir),
 			github: () => this.host.githubWatches().current,
 			armingContext,
 			armedOn: (source, armer) => sessionWatches.armedOn(source, armer),

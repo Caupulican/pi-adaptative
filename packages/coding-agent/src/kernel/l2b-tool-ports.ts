@@ -14,7 +14,7 @@ export const CODEMODE_PROMPT_TOOL_NAMES = [CODEMODE_SEARCH_TOOL_NAME, CODEMODE_E
 export const STABLE_SHELL_TOOL_NAME = "bash" as const;
 export const SHELL_TOOLS: ReadonlySet<string> = new Set(["bash", "powershell", "run_process"]);
 export const OWNER_DRAFT_RENDERING_MAX_CHARS = 2000;
-export const ORDINARY_WORK_EVIDENCE_CHARS = 12_000;
+export const ORDINARY_WORK_EVIDENCE_CHARS = 24_000;
 
 export interface CodeModeSettings {
 	enabled?: boolean;

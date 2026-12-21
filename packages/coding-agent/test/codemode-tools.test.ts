@@ -131,7 +131,12 @@ it("admits native execute recovery through leaf tools and keeps independent leaf
 	const judge = vi.fn(async (state: Record<string, unknown>) => ({
 		id: "low",
 		answers: {
-			verification_operation_safe: { noul: 0.86 },
+			verification_operation_safe: {
+				noul:
+					(state.operation as { args?: { command?: string } })?.args?.command === "node check-source.mjs"
+						? 0.65
+						: 0.86,
+			},
 			verification_operation_effects_missing: {
 				noul: (state.operation as { args?: { command?: string } })?.args?.command === "biome check" ? 0.4 : 0.72,
 			},

@@ -460,7 +460,9 @@ goal: implement the spec below" keeps the pasted spec. In a session whose tools 
 message arrives (a bot's session holds none, and a tool profile switch can add or remove them, so nothing could follow or
 close the goal otherwise), a message with no goal phrase is judged once it is
 delivered (`S1-OWNER-GOAL-INTENT`: does the message set an outcome to pursue until it is reached, and does it
-show enough to tell) and starts a goal, with no token budget, only when both answers reach 0.90; typed words
+show enough to tell, with explicit criteria for both) and starts a goal, with no token budget, only when
+`message_evidence_sufficient` reaches the advisory 0.70 floor (measured live: 0/274 reached 0.90, max 0.87)
+and `sets_standing_outcome` reaches 0.90; typed words
 are required, pasted spans are fenced, and the judgment never delays the owner's turn. A long paste is shortened inside its fence so the owner's typed words
 always reach the judgment whole. The same fenced request is what the gates, plan review and owner
 questions read as the turn's request. Paste provenance survives take-back to the editor, a failed send-now,

@@ -312,9 +312,11 @@ export class ProactivityController {
 	}
 
 	private hasReachedRunCap(manager: SessionManager, settings: ResolvedProactivitySettings): boolean {
+		const windowStartMs = Date.now() - 60 * 60 * 1000;
 		return (
 			settings.maxRunsPerSession === 0 ||
-			countSessionReviewStarts(manager.getEntries(), manager.getSessionId()) >= settings.maxRunsPerSession
+			countSessionReviewStarts(manager.getEntries(), manager.getSessionId(), windowStartMs) >=
+				settings.maxRunsPerSession
 		);
 	}
 
@@ -395,11 +397,22 @@ export class ProactivityController {
 		const usageOwner = sessionSemanticUsageOf(manager);
 		const runAbort = new AbortController();
 		const signal = AbortSignal.any([this._idleScheduler.signal, runAbort.signal]);
+		const inFlight = this.deps.getInFlightWorkSnapshot?.();
+		const operationalSummary = inFlight
+			? [
+					inFlight.workers.length ? `Active workers: ${inFlight.workers.length}` : "",
+					inFlight.backgroundTools.length ? `Running tools: ${inFlight.backgroundTools.length}` : "",
+					inFlight.hasPendingHandoff ? "Pending handoff" : "",
+				]
+					.filter(Boolean)
+					.join("; ")
+			: undefined;
 		const prompt = buildReviewPrompt({
 			entries,
 			preferences: settings.preferences,
 			ownerProfile: memory.text,
 			...(goal ? { goalSummary: goalSummary(goal) } : {}),
+			...(operationalSummary ? { operationalSummary } : {}),
 		});
 		const assertCurrent = () => {
 			if (

@@ -43,7 +43,7 @@ const SECRET_KEY_WORDS = new Set([
 	"connectionstring",
 ]);
 const STRUCTURED_PAIR_RE =
-	/^(\s*["']?)([A-Za-z_][A-Za-z0-9_.-]*)(["']?\s*[:=]\s*)(["']?)([^"',}\]]*)(["']?)(\s*,?\s*)$/u;
+	/^(\s*["']?)([A-Za-z_][A-Za-z0-9_.-]*)(["']?\s*(?::|=(?!=))\s*)(["']?)([^"',}\]]*)(["']?)(\s*,?\s*)$/u;
 const NON_SECRET_EXACT_KEYS = new Set([
 	"lane_key",
 	"input_tokens",
@@ -92,19 +92,28 @@ function mockAssignment(line: string): string | undefined {
 	return `${prefix}${lead}${key}${separator}${mockedValue(key)}`;
 }
 
-function mockStructuredSecret(line: string): string | undefined {
+/** Ordinary non-credential output skips bare `key`/`keys` while keeping all compound keys and other secret words masked. */
+export function isOrdinaryFieldSecretKey(key: string): boolean {
+	const lower = key.toLowerCase();
+	if (lower === "key" || lower === "keys") return false;
+	return isCredentialSecretKey(key);
+}
+
+function mockStructuredSecret(line: string, matchesKey = isCredentialSecretKey): string | undefined {
 	const prefix = LINE_PREFIX_RE.exec(line)?.[1] ?? "";
 	const body = line.slice(prefix.length);
 	const pair = STRUCTURED_PAIR_RE.exec(body);
 	if (!pair) return undefined;
 	const [, lead, key, separator, openQuote, value, closeQuote, tail] = pair;
-	if (!value || !isCredentialSecretKey(key)) return undefined;
+	if (!value || !matchesKey(key)) return undefined;
 	return `${prefix}${lead}${key}${separator}${openQuote}${mockedValue(key)}${closeQuote}${tail}`;
 }
 
 /** A line that kept its key and lost its value needs no further redaction; other lines still do. */
 function mockLine(line: string, whole: boolean): string {
-	const mocked = whole ? (mockAssignment(line) ?? mockStructuredSecret(line)) : mockStructuredSecret(line);
+	const mocked = whole
+		? (mockAssignment(line) ?? mockStructuredSecret(line))
+		: mockStructuredSecret(line, isOrdinaryFieldSecretKey);
 	if (mocked !== undefined) return mocked;
 	if (whole) {
 		const prefix = LINE_PREFIX_RE.exec(line)?.[1] ?? "";
@@ -192,7 +201,7 @@ const fieldLineMask: LineMask = (line) => mockLine(line, false);
 
 /** Named secrets in ordinary consumer output, including partial compact JSON snapshots. */
 export function mockCredentialFields(text: string): string {
-	const fields = mockQuotedSecretFields(text);
+	const fields = mockQuotedSecretFields(text, isOrdinaryFieldSecretKey);
 	if (fields.split("\n").length > MAX_MOCKED_LINES) return mockedValue("credential output exceeds line limit");
 	return maskLines(fields, fieldLineMask);
 }

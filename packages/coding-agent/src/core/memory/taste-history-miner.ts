@@ -10,7 +10,7 @@ import type { Api, Model } from "@caupulican/pi-ai";
 import { type Static, Type } from "typebox";
 import type { AccountingOrigin, RequestSpendBudget } from "../../kernel/cost-contracts.ts";
 import { createDecisionProgram, type DecisionProgram } from "../../kernel/decision/program.ts";
-import { KNOWLEDGE_FLOOR } from "../../kernel/decision/thresholds.ts";
+import { KNOWLEDGE_PROPOSAL_FLOOR } from "../../kernel/decision/thresholds.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
 import type { SessionSemanticUsageDeliveryContract as SessionSemanticUsageDelivery } from "../../kernel/usage-delivery-contracts.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
@@ -240,7 +240,8 @@ async function judgeProposals(
 	};
 	const judged = await judge(program, state, input.signal);
 	const kept = proposals.filter(
-		(_proposal, index) => (judged.answers[`${DECISION_ID_PREFIX}${index}`]?.probabilityTrue ?? 0) >= KNOWLEDGE_FLOOR,
+		(_proposal, index) =>
+			(judged.answers[`${DECISION_ID_PREFIX}${index}`]?.probabilityTrue ?? 0) >= KNOWLEDGE_PROPOSAL_FLOOR,
 	);
 	return { kept, notShown: proposals.length - kept.length };
 }

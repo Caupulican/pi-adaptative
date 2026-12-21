@@ -18,6 +18,7 @@ import {
 } from "../../core/memory/knowledge-record.ts";
 import { redactKnownSecrets } from "../../core/security/secret-text.ts";
 import { isSha256Hex } from "../../core/util/value-guards.ts";
+import { acceptProposalCommand, proposalsText, rejectProposalCommand } from "./taste-commands.ts";
 
 export interface KnowledgeCommandHost {
 	readonly session: Pick<AgentSession, "memoryOperator" | "ownerConfirm">;
@@ -27,7 +28,7 @@ export interface KnowledgeCommandHost {
 }
 
 export const KNOWLEDGE_COMMAND_USAGE =
-	"/knowledge list [<kind>|global|project] [<after-id>] · /knowledge show <id> [<citation-offset>] · /knowledge history <id> [<before-revision>] · /knowledge correct <id> <new value> · /knowledge forget <id>";
+	"/knowledge list [<kind>|global|project] [<after-id>] · /knowledge show <id> [<citation-offset>] · /knowledge history <id> [<before-revision>] · /knowledge correct <id> <new value> · /knowledge forget <id> · /knowledge proposals · /knowledge accept <id> · /knowledge reject <id>";
 
 const LIST_PAGE = 10;
 const HISTORY_PAGE = 5;
@@ -254,6 +255,17 @@ export async function handleKnowledgeCommand(host: KnowledgeCommandHost, text: s
 				return;
 			}
 			host.showText(action === "show" ? showText(record, position ?? 0) : historyText(controls, record, position));
+			return;
+		}
+		if (action === "proposals") {
+			if (rest.length > 0) host.showError(KNOWLEDGE_COMMAND_USAGE);
+			else host.showText(proposalsText(controls, false));
+			return;
+		}
+		if (action === "accept" || action === "reject") {
+			if (rest.length !== 1) host.showError(KNOWLEDGE_COMMAND_USAGE);
+			else if (action === "accept") await acceptProposalCommand(host, controls, text, rest[0], false);
+			else rejectProposalCommand(host, controls, rest[0], false);
 			return;
 		}
 		if (action === "forget") {

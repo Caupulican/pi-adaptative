@@ -99,7 +99,7 @@ export interface ActAheadControllerDeps {
 	};
 	/** Worktree-sync engine deps rooted at `cwd`; undefined when worktree-sync is off. */
 	engineDeps(cwd: string): WorktreeSyncEngineDeps | undefined;
-	cwd(): string;
+	cwd(event?: CiAttemptTerminalEvent): string;
 	sessionId(): string;
 	aggregateDay(): Promise<Pick<DailyUsageTotals, "actAheadAttempts" | "actAheadUsd">>;
 	/** The host's CI failure evidence reader while a CI source runs. */
@@ -115,11 +115,11 @@ interface Episode {
 }
 
 type EpisodeBase = Pick<ActAheadRecord, "episode" | "eventId" | "headSha">;
-type EpisodeLane = Pick<ActAheadRecord, "laneKey" | "lanePath">;
+type EpisodeLane = Pick<ActAheadRecord, "laneKey" | "lanePath" | "repoRoot">;
 
 function laneOf(episode: Episode): EpisodeLane {
 	const record = episode.records.find((candidate) => candidate.laneKey !== undefined);
-	return { laneKey: record?.laneKey, lanePath: record?.lanePath };
+	return { laneKey: record?.laneKey, lanePath: record?.lanePath, repoRoot: record?.repoRoot };
 }
 
 interface CheckRun {
@@ -290,7 +290,7 @@ export class ActAheadController {
 		const base = { episode: actAheadEpisodeId(event.eventId), eventId: event.eventId, headSha: event.headSha };
 		// A checkout acting ahead cannot work in (worktree-sync off, not a git repository) has no episode: nothing is
 		// recorded, and the attempt is not considered again in this session.
-		const engine = this.deps.engineDeps(this.deps.cwd());
+		const engine = this.deps.engineDeps(this.deps.cwd(event));
 		const context = engine ? await resolveRepoContext(engine) : undefined;
 		if (!engine || !context || "code" in context) {
 			this.unworkable.add(event.eventId);
@@ -341,7 +341,7 @@ export class ActAheadController {
 			}));
 			return this.append({ ...base, phase: "abandoned", failureKey, reason: `lane_${created.code}` });
 		}
-		const lane = { laneKey: created.lane.laneKey, lanePath: created.lane.worktreePath };
+		const lane = { laneKey: created.lane.laneKey, lanePath: created.lane.worktreePath, repoRoot: context.topLevel };
 		this.append({ ...base, phase: "armed", failureKey, ...lane });
 		linkDependencies(context.topLevel, lane.lanePath);
 		const first = await runCheck(engine, check, lane.lanePath, settings, signal);
@@ -431,7 +431,7 @@ export class ActAheadController {
 	private async validate(base: EpisodeBase, lane: EpisodeLane, admitted: ActAheadRecord): Promise<string | undefined> {
 		const signal = this.abort.signal;
 		const settings = this.deps.settings();
-		const engine = this.deps.engineDeps(this.deps.cwd());
+		const engine = this.deps.engineDeps(admitted.repoRoot ?? lane.lanePath ?? this.deps.cwd());
 		if (!engine || !lane.lanePath || !existsSync(lane.lanePath)) return "lane_missing";
 		const context = await resolveRepoContext(engine);
 		if ("code" in context) return `repository_${context.code}`;
@@ -509,7 +509,7 @@ export class ActAheadController {
 	/** Discards the episode's lane; a release that fails is reported, and the lane stays for worktree-sync to show. */
 	private async releaseLane(lane: EpisodeLane): Promise<void> {
 		if (!lane.laneKey) return;
-		const engine = this.deps.engineDeps(this.deps.cwd());
+		const engine = this.deps.engineDeps(lane.repoRoot ?? lane.lanePath ?? this.deps.cwd());
 		if (!engine) return;
 		const laneKey = lane.laneKey;
 		try {

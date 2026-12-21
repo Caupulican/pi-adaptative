@@ -13,7 +13,8 @@
  * reader, which a reopening session offers only once its CI resource started, it waits up to one read interval for it,
  * then fails, so a watch nothing can read still ends.
  */
-import type { CiAttemptTerminalEvent } from "../events/host-event-contract.ts";
+import nodePath from "node:path";
+import type { CiAttemptIdentity, CiAttemptTerminalEvent } from "../events/host-event-contract.ts";
 import type { RoutineHostEventFeed } from "../routines/routine-contract.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import type {
@@ -35,9 +36,15 @@ export const GITHUB_WATCH_FAILING_AFTER = 5;
  * checkout's CI source runs (a `ci` watch is read from it) with the reading of its workflow's triggers, and the commits
  * the session's `ci` watches wait on, which that source collects. Listeners hear every change of any of them.
  */
+interface CiFollower {
+	readonly triggers: CiPushTriggers;
+	readonly root?: string;
+	readonly matchesIdentity?: (identity: CiAttemptIdentity) => boolean;
+}
+
 export class GithubWatchLink {
 	private reader: GithubWatchReader | undefined;
-	private readonly ciFollowers: CiPushTriggers[] = [];
+	private readonly ciFollowers: CiFollower[] = [];
 	private commits: () => readonly string[] = () => [];
 	private readonly listeners = new Set<() => void>();
 
@@ -52,12 +59,16 @@ export class GithubWatchLink {
 		};
 	}
 
-	/**
-	 * The checkout's CI source runs, so a `ci` watch's commit is collected, and `triggers` tells whether its workflow runs
-	 * for a push; the returned function ends that.
-	 */
-	followCi(triggers: CiPushTriggers): () => void {
-		const follower = { runsOnPush: triggers.runsOnPush.bind(triggers) };
+	/** Register a CI source follower; optional `root`/`matchesIdentity` disambiguate multi-repo workspaces. */
+	followCi(
+		triggers: CiPushTriggers,
+		meta?: { readonly root?: string; readonly matchesIdentity?: (identity: CiAttemptIdentity) => boolean },
+	): () => void {
+		const follower: CiFollower = {
+			triggers: { runsOnPush: triggers.runsOnPush.bind(triggers) },
+			...(meta?.root ? { root: nodePath.resolve(meta.root) } : {}),
+			...(meta?.matchesIdentity ? { matchesIdentity: meta.matchesIdentity } : {}),
+		};
 		this.ciFollowers.push(follower);
 		this.changed();
 		return () => {
@@ -83,7 +94,29 @@ export class GithubWatchLink {
 
 	/** Whether the followed CI workflow runs for a push, while the CI source follows the checkout. */
 	get ciTriggers(): CiPushTriggers | undefined {
-		return this.ciFollowers.at(-1);
+		return this.ciTriggersFor();
+	}
+
+	/** Longest-prefix match for `dir` across followed repos, falling back to the last rootless follower. */
+	ciTriggersFor(dir?: string): CiPushTriggers | undefined {
+		if (dir) {
+			const resolved = nodePath.resolve(dir);
+			let best: CiFollower | undefined;
+			for (const follower of this.ciFollowers) {
+				if (!follower.root) continue;
+				const rel = nodePath.relative(follower.root, resolved);
+				if (rel !== ".." && !rel.startsWith(`..${nodePath.sep}`) && !nodePath.isAbsolute(rel)) {
+					if (!best?.root || follower.root.length > best.root.length) best = follower;
+				}
+			}
+			if (best) return best.triggers;
+		}
+		return (this.ciFollowers.findLast((f) => !f.root) ?? (dir ? undefined : this.ciFollowers.at(-1)))?.triggers;
+	}
+
+	/** Return the local repo root owning a CI attempt identity, if a follower matches it. */
+	repoRootFor(identity: CiAttemptIdentity): string | undefined {
+		return this.ciFollowers.findLast((f) => f.root && f.matchesIdentity?.(identity))?.root;
 	}
 
 	/** The commits the session's live `ci` watches wait on, for the CI source to collect as subjects of its own. */

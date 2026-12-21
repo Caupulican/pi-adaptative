@@ -39,14 +39,22 @@ function reviewOrigin(entry: SessionEntry): ProactivityReviewOrigin | undefined 
 		: undefined;
 }
 
-/** Count starts across all branches. Responses without a matching start establish one review per recorded origin. */
-export function countSessionReviewStarts(entries: readonly SessionEntry[], sessionId: string): number {
+/** Count starts across all branches within the optional rolling window. Responses without a matching start count once per origin. */
+export function countSessionReviewStarts(
+	entries: readonly SessionEntry[],
+	sessionId: string,
+	sinceMs?: number,
+): number {
 	let starts = 0;
 	const startOrigins = new Set<string | undefined>();
 	const responseOrigins = new Set<string | undefined>();
 	for (const entry of entries) {
 		const origin = reviewOrigin(entry);
 		if (origin?.sessionId !== sessionId || entry.type !== "custom") continue;
+		if (sinceMs !== undefined) {
+			const at = Date.parse(entry.timestamp);
+			if (Number.isFinite(at) && at < sinceMs) continue;
+		}
 		if (entry.customType === PROACTIVITY_REVIEW_START_CUSTOM_TYPE) {
 			starts++;
 			startOrigins.add(origin.entryId);
@@ -242,11 +250,32 @@ interface EntryText {
 	readonly text: string;
 }
 
+const OPERATIONAL_CUSTOM_MESSAGE_TYPES = new Set([
+	"host-event",
+	"background-worker-completion",
+	"background-tool-completion",
+	"routine-completion",
+	"watch-auto-arm",
+	"harness-notice",
+]);
+
 function conversationEntries(entries: readonly SessionEntry[]): EntryText[] {
 	const texts: EntryText[] = [];
 	for (const entry of entries) {
+		if (entry.type === "custom_message" && OPERATIONAL_CUSTOM_MESSAGE_TYPES.has(entry.customType)) {
+			const raw = typeof entry.content === "string" ? entry.content : messageContentText(entry.content);
+			const text = raw.trim().slice(0, 400);
+			if (text.length > 0) texts.push({ role: "external", text: `[${entry.customType}]: ${text}` });
+			continue;
+		}
 		if (entry.type !== "message") continue;
 		const { role } = entry.message;
+		if (role === "toolResult" && entry.message.isError) {
+			const text = messageContentText(entry.message.content).trim().slice(0, 300);
+			if (text.length > 0)
+				texts.push({ role: "external", text: `[toolResult ${entry.message.toolName} ERROR]: ${text}` });
+			continue;
+		}
 		if (role !== "user" && role !== "assistant") continue;
 		const text = messageContentText(entry.message.content).trim();
 		if (text.length > 0)
@@ -263,33 +292,45 @@ function conversationEntries(entries: readonly SessionEntry[]): EntryText[] {
 	return texts;
 }
 
+function isOperationalActivityEntry(entry: SessionEntry): boolean {
+	return (
+		(entry.type === "custom_message" &&
+			(entry.customType === "host-event" || entry.customType === "background-worker-completion")) ||
+		(entry.type === "message" && entry.message.role === "toolResult" && entry.message.isError)
+	);
+}
+
 /**
- * Count owner inputs newer than the most advanced review origin this branch records. Responses can
- * settle out of order or after the owner turn that interrupted them. An off-branch origin counts
- * only the owner inputs its path shares with the active branch.
+ * Count owner inputs newer than the most advanced review origin this branch records. When the session
+ * already has at least one owner turn, new operational arrivals (CI, worker completions, tool errors)
+ * also count so long autonomous stretches are not starved of proactive review.
  */
 export function ownerTurnsSinceLastReview(
 	entries: readonly SessionEntry[],
 	pathTo: (entryId: string) => readonly SessionEntry[],
 ): number {
-	const ownerTurnsAt = new Map<string, number>();
+	const countAt = new Map<string, number>();
 	const origins = new Set<string>();
-	let turns = 0;
+	let ownerTurns = 0;
+	let activity = 0;
 	for (const entry of entries) {
-		if (entry.type === "message" && entry.ownerInputId !== undefined && isOwnerSpokenInputId(entry.ownerInputId))
-			turns++;
-		ownerTurnsAt.set(entry.id, turns);
+		if (entry.type === "message" && entry.ownerInputId !== undefined && isOwnerSpokenInputId(entry.ownerInputId)) {
+			ownerTurns++;
+			activity++;
+		} else if (ownerTurns > 0 && isOperationalActivityEntry(entry)) {
+			activity++;
+		}
+		countAt.set(entry.id, activity);
 		const origin = reviewOrigin(entry);
 		if (origin?.entryId !== undefined) origins.add(origin.entryId);
 	}
+	if (ownerTurns === 0) return 0;
 	let reviewed = 0;
 	for (const origin of origins) {
-		const shared = ownerTurnsAt.has(origin)
-			? origin
-			: pathTo(origin).findLast((entry) => ownerTurnsAt.has(entry.id))?.id;
-		if (shared !== undefined) reviewed = Math.max(reviewed, ownerTurnsAt.get(shared)!);
+		const shared = countAt.has(origin) ? origin : pathTo(origin).findLast((entry) => countAt.has(entry.id))?.id;
+		if (shared !== undefined) reviewed = Math.max(reviewed, countAt.get(shared)!);
 	}
-	return turns - reviewed;
+	return activity - reviewed;
 }
 
 /** Digests of notes already delivered on this branch, and the newest few as text for the review. */
@@ -310,12 +351,24 @@ export function priorNotes(entries: readonly SessionEntry[]): { digests: Set<str
 	return { digests: new Set(texts.map((text) => noteDigest({ text }))), recent: texts.slice(-MAX_PRIOR_NOTES_SHOWN) };
 }
 
+function recentActAheadSummary(entries: readonly SessionEntry[]): string {
+	const lines: string[] = [];
+	for (const entry of entries) {
+		if (entry.type !== "custom" || entry.customType !== "act-ahead" || !isPlainRecord(entry.data)) continue;
+		const phase = typeof entry.data.phase === "string" ? entry.data.phase : "unknown";
+		const id = typeof entry.data.eventId === "string" ? entry.data.eventId.slice(0, 16) : "";
+		lines.push(`- ${id} (${phase})`);
+	}
+	return lines.slice(-5).join("\n");
+}
+
 /** The review's user prompt: newest conversation text within the bound, earlier notes, and the owner's preferences. */
 export function buildReviewPrompt(input: {
 	entries: readonly SessionEntry[];
 	preferences: string;
 	ownerProfile: string;
 	goalSummary?: string;
+	operationalSummary?: string;
 }): string {
 	const turns = conversationEntries(input.entries).slice(-MAX_REVIEW_MESSAGES);
 	const lines: string[] = [];
@@ -331,6 +384,7 @@ export function buildReviewPrompt(input: {
 		used += clipped.length;
 	}
 	const prior = priorNotes(input.entries).recent;
+	const actAhead = recentActAheadSummary(input.entries);
 	const sections = [
 		input.preferences.length > 0
 			? `Owner's standing preferences (override priority order only when requested):\n${input.preferences}`
@@ -339,6 +393,8 @@ export function buildReviewPrompt(input: {
 			? `What is known about the owner:\n${input.ownerProfile.slice(0, MAX_REVIEW_PROFILE_CHARS)}`
 			: "",
 		input.goalSummary ? `Goal and current status:\n${input.goalSummary.slice(0, MAX_REVIEW_GOAL_CHARS)}` : "",
+		input.operationalSummary ? `In-flight operational work:\n${input.operationalSummary.slice(0, 1_200)}` : "",
+		actAhead ? `Recent CI act-ahead records:\n${actAhead}` : "",
 		prior.length > 0
 			? `Notes already raised (do not repeat):\n${prior.map((text) => `- ${normalizeNoteText(text, MAX_NOTE_TEXT_CHARS)}`).join("\n")}`
 			: "",

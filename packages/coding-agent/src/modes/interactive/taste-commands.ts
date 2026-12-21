@@ -12,6 +12,7 @@ import type { KnowledgeOwnerControls } from "../../core/memory/knowledge-admissi
 import type { KnowledgeProposal } from "../../core/memory/knowledge-proposal-journal.ts";
 import {
 	isKnowledgePrefix,
+	type KnowledgeKind,
 	type KnowledgeRecord,
 	MAX_KNOWLEDGE_PAGE_SIZE,
 } from "../../core/memory/knowledge-record.ts";
@@ -133,37 +134,52 @@ function proposalBlock(proposal: KnowledgeProposal): string {
 	].join("\n");
 }
 
-function proposalsText(controls: KnowledgeOwnerControls): string {
+export function proposalsText(controls: KnowledgeOwnerControls, tasteOnly = true): string {
 	const words = interfaceText().knowledgeCommands.taste;
-	const pending = controls.store.proposals.listPending(controls.scope.project).filter(isTaste);
-	if (pending.length === 0) return words.noProposals;
-	return [words.proposalsTitle, "", words.proposalsIntro, "", ...pending.map(proposalBlock)].join("\n");
+	const pending = controls.store.proposals.listPending(controls.scope.project);
+	const filtered = tasteOnly ? pending.filter(isTaste) : pending;
+	if (filtered.length === 0) return words.noProposals;
+	return [words.proposalsTitle, "", words.proposalsIntro, "", ...filtered.map(proposalBlock)].join("\n");
 }
 
 /** One proposal by id prefix, still pending; an unknown, ambiguous or decided one is an error that changes nothing. */
-function pendingProposal(controls: KnowledgeOwnerControls, token: string | undefined): KnowledgeProposal | string {
+function pendingProposal(
+	controls: KnowledgeOwnerControls,
+	token: string | undefined,
+	tasteOnly = true,
+): KnowledgeProposal | string {
 	const words = interfaceText().knowledgeCommands.taste;
 	if (!token || !isKnowledgePrefix(token)) return words.needProposalId;
 	const found = controls.store.proposals.resolve(controls.scope.project, token);
 	if (found.length === 0) return words.noProposalStartsWith(token);
 	if (found.length > 1) return words.ambiguousProposal(token);
 	const [proposal] = found;
-	if (!isTaste(proposal!)) return words.notTasteProposal(token.slice(0, SHORT_ID));
+	if (tasteOnly && !isTaste(proposal!)) return words.notTasteProposal(token.slice(0, SHORT_ID));
 	return proposal!.status === "pending" ? proposal! : words.alreadyDecided(token.slice(0, SHORT_ID), proposal!.status);
 }
 
-async function acceptCommand(
-	host: TasteCommandHost,
+function requirePendingProposal(
+	host: KnowledgeCommandHost,
+	controls: KnowledgeOwnerControls,
+	token: string | undefined,
+	tasteOnly: boolean,
+) {
+	const proposal = pendingProposal(controls, token, tasteOnly);
+	if (typeof proposal !== "string") return proposal;
+	host.showError(proposal);
+	return undefined;
+}
+
+export async function acceptProposalCommand(
+	host: KnowledgeCommandHost,
 	controls: KnowledgeOwnerControls,
 	command: string,
 	token: string | undefined,
+	tasteOnly = true,
 ): Promise<void> {
 	const words = interfaceText().knowledgeCommands.taste;
-	const proposal = pendingProposal(controls, token);
-	if (typeof proposal === "string") {
-		host.showError(proposal);
-		return;
-	}
+	const proposal = requirePendingProposal(host, controls, token, tasteOnly);
+	if (!proposal) return;
 	const content = proposal.content!;
 	const scope = proposal.project ? "project" : "global";
 	const confirmed = await confirmKnowledgeChange(host, command, words.acceptTitle, () =>
@@ -175,7 +191,7 @@ async function acceptCommand(
 	);
 	if (!confirmed) return;
 	// The dialog can stay open while another session decides the same proposal.
-	const current = pendingProposal(controls, proposal.id);
+	const current = pendingProposal(controls, proposal.id, tasteOnly);
 	if (typeof current === "string") {
 		host.showError(words.unchanged(current));
 		return;
@@ -184,7 +200,7 @@ async function acceptCommand(
 	// a crash between the two replays the fact's receipt and then marks the proposal.
 	const outcome = controls.command({
 		action: "state",
-		kind: TASTE_KIND,
+		kind: (tasteOnly ? TASTE_KIND : proposal.kind) as KnowledgeKind,
 		scope,
 		subject: content.subject,
 		key: content.key,
@@ -199,16 +215,21 @@ async function acceptCommand(
 	host.showStatus(words.accepted(proposal.id.slice(0, SHORT_ID), outcome.id.slice(0, SHORT_ID)));
 }
 
-function rejectCommand(host: TasteCommandHost, controls: KnowledgeOwnerControls, token: string | undefined): void {
+export function rejectProposalCommand(
+	host: KnowledgeCommandHost,
+	controls: KnowledgeOwnerControls,
+	token: string | undefined,
+	tasteOnly = true,
+): void {
 	const words = interfaceText().knowledgeCommands.taste;
-	const proposal = pendingProposal(controls, token);
-	if (typeof proposal === "string") {
-		host.showError(proposal);
-		return;
-	}
+	const proposal = requirePendingProposal(host, controls, token, tasteOnly);
+	if (!proposal) return;
 	controls.store.proposals.decide(proposal.id, "rejected");
 	host.showStatus(words.rejected(proposal.id.slice(0, SHORT_ID)));
 }
+
+const acceptCommand = acceptProposalCommand;
+const rejectCommand = rejectProposalCommand;
 
 export async function handleTasteCommand(host: TasteCommandHost, text: string): Promise<void> {
 	const args = text

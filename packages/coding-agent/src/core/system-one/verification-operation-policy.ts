@@ -1,5 +1,6 @@
 /** Verification admission bands, side questions, and optional calibrated rejection. */
-import { isNoulProbability, noulBand, readAskedNoul } from "../../kernel/decision/noul.ts";
+import { isDecisivelyTrue, isNoulProbability, noulBand, readAskedNoul } from "../../kernel/decision/noul.ts";
+import { ADVISORY_NOUL_BAND_THRESHOLDS } from "../../kernel/decision/thresholds.ts";
 import type { QuestionPack } from "./catalog.ts";
 
 export const OPERATION_RECOVERY_GUIDANCE =
@@ -140,12 +141,12 @@ export function decideVerificationOperation(
 	if (!isNoulProbability(primary)) return "judgment_probability_missing_or_invalid";
 	const band = readAskedNoul(answers, PRIMARY_QUESTION, "required_true", "gating");
 	if (band === "hard_fail") return "primary_hard_fail";
-	let allEffectsAbsent = true;
+	let adverseClear = true;
 	for (const { id, adverse } of OPERATION_SIDE_QUESTIONS) {
 		const effect = readAskedNoul(answers, id, "required_false", "operation_effect");
 		if (adverse && effect === "hard_fail") return "adverse_side_question";
 		if (adverse && effect === "unasked") return "side_question_missing";
-		allEffectsAbsent &&= effect === "hard_pass";
+		if (adverse && effect !== "hard_pass") adverseClear = false;
 	}
 	let reinforced = false;
 	if (weights) {
@@ -156,9 +157,13 @@ export function decideVerificationOperation(
 		reinforced = reinforcementAllowed && noulBand(probability, "required_true", "gating") === "hard_pass";
 	}
 	if (band === "hard_pass") return "allow";
+	// `verification_operation_effects_missing` is non-adverse guidance: classifying from { tool, args, cwd }
+	// without script source made it >= 0.69 on 159/159 live calls, permanently blocking `localNative`.
+	// Gate provisional native/scoped calls on adverse-question absence + the advisory primary floor (0.75).
+	const advisoryPass = isDecisivelyTrue(answers[PRIMARY_QUESTION], ADVISORY_NOUL_BAND_THRESHOLDS);
 	if (
-		(local.scopeEligible && (local.boundedRead || (band === "soft_pass" && allEffectsAbsent) || reinforced)) ||
-		(local.localNative && band === "soft_pass" && allEffectsAbsent)
+		(local.scopeEligible && (local.boundedRead || (advisoryPass && adverseClear) || reinforced)) ||
+		(local.localNative && advisoryPass && adverseClear)
 	)
 		return "provisional";
 	return "local_effects_unproven";

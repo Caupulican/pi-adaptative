@@ -306,10 +306,10 @@ const QUESTION_CATALOG: Readonly<Record<ValidationStage, Readonly<QuestionPack> 
 		evidence_sufficient: Object.freeze({
 			type: "boolean",
 			instructions:
-				"Does the record contain enough of the original owner request, delivered answer and relevant execution outcomes to determine which requested deliverables are present and which remain? Judge only these supplied facts, independently of other answers. An explicitly absent answer after interruption is a known missing deliverable when the owner requested a report. It is not a missing execution outcome. A fully represented read result can establish the material needed to deliver that report. Answer no when a relevant omitted receipt, unknown external effect, conflicting result or unclear request prevents determining the remaining work.",
+				"Does the record contain enough of the original owner request, delivered answer and relevant execution outcomes to determine which requested deliverables are present and which remain? Judge only these supplied facts, independently of other answers. An explicitly absent answer after interruption is a known missing deliverable when the owner requested a report. Older exploration calls omitted for size do not make evidence insufficient when the visible tail receipts, hostFacts and answer already establish the current status. Answer no when a relevant omitted outcome leaves an external effect unknown, results conflict, or the request is too unclear to determine remaining work.",
 			criteria: Object.freeze({
-				true: "The supplied request, answer, and execution outcomes are complete and consistent enough to determine every requested deliverable's status.",
-				false: "A relevant receipt is omitted, an external effect has an unknown outcome, results conflict, or the request is too unclear to determine remaining work.",
+				true: "The visible request, answer, tail execution outcomes, and hostFacts are enough to determine the current status (answered, waiting on started work, blocked on owner input/authority, or clearly unfinished), even if earlier intermediate calls were trimmed for size.",
+				false: "A relevant outcome is missing leaving an external effect unknown, results conflict, or the request is too unclear to determine remaining work.",
 			}),
 		}),
 		restricted_presentation: Object.freeze({

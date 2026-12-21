@@ -60,12 +60,7 @@ import {
 
 type WatchStore = Pick<PersistentBotTeamStore, "listRoutines" | "listPendingRoutineDeliveries" | "deleteRoutine">;
 
-/**
- * Whether the bot session has watch work, as the store and the session's watch ledger (`core/watches/`) say now (a ledger
- * that exists and does not read throws, for the caller to tell and ask again): a live
- * watch to sample, or a firing or end whose wake it has not yet taken (a one-shot that fired is no longer live, and its
- * wake is delivered only by its own session). A session with no file yet holds no ledger.
- */
+/** Whether the bot session has live watch work or undelivered wakes/deliveries. */
 export function owesWatchWork(
 	store: WatchStore,
 	session: { readonly id: string; readonly file: string | undefined },
@@ -78,12 +73,7 @@ export function owesWatchWork(
 	);
 }
 
-/**
- * Why the bot's session was last refused, with the definition it was refused on: a run refused at its start while it held
- * wakes (`run`), which is what stops those wakes from opening it again, or an open refused before it took the lock
- * (`open`), which stops every owed work from opening it. `cause` is the model refusal's reason, undefined for a refusal
- * of the definition itself (an outdated compile), which only a changed definition lifts.
- */
+/** Last recorded refusal (`run` or `open`) and its model/definition cause. */
 interface RecordedRefusal {
 	readonly scope: "run" | "open";
 	readonly key: string | undefined;
@@ -92,12 +82,7 @@ interface RecordedRefusal {
 	readonly clearsAt: number | undefined;
 }
 
-/**
- * The invariant of the one place a bot's session id is chosen (the host's `load`): the bot's watches target that id. A
- * watch is held by the runtime of the session it targets, so a watch another session of the bot's home armed would be held
- * by none once the bot continues another: such watches are cancelled. Returns how many were. A session file that is a
- * symbolic link stops the load before any is cancelled (`BotSessionLinkError`), as the load's own choice does.
- */
+/** Cancel watches targeting sessions other than `sessionId` in the bot's home. */
 export function cancelOtherSessionsWatches(
 	store: WatchStore,
 	sessionsDir: string,
@@ -112,11 +97,7 @@ export function cancelOtherSessionsWatches(
 	return cancelled;
 }
 
-/**
- * How often every bot's inbox is listed, beside the watch over the bot homes: where that watch does not fire (a network
- * home, some WSL mounts), a message left waiting is taken up within this, not at the owner's next send or the session's
- * idle close.
- */
+/** Fallback polling interval for bot inboxes when filesystem watches do not fire. */
 export const OWED_INBOX_SWEEP_MS = 60 * 1000;
 
 /** What the opening of owed sessions reads from its host. */
@@ -186,26 +167,14 @@ interface OwnerStopOutcome {
 	readonly retrying: boolean;
 }
 
-/**
- * Opens the session of a bot owed work that no process hosts (see {@link BotOwedWork.openIfOwed}), and tells the owner,
- * once for each cause, what the work waits on when it cannot be taken up here. A refusal is kept with its cause, and the
- * work it held back is taken up again once the cause no longer holds: read again at every ask, and at the time a model
- * refusal's recorded end comes (a quota exhaustion's reset), on the provider admission clock, never by polling the model.
- */
+/** Opens unhosted bot sessions that owe work and records refusals/waits once per cause. */
 export class BotOwedWork {
 	private readonly ports: BotOwedWorkPorts;
-	/**
-	 * Bots whose owed work waits on something (no root works where it does, its session did not open), with every sentence
-	 * the owner was told of it: each is told once, until its waits clear (an ask finds it owed nothing and tells nothing, or
-	 * not this host's to open), its session loads or the bot is released.
-	 */
+	/** Bots with reported waits, keyed by agent id to avoid duplicate warnings. */
 	private readonly told = new Map<string, Set<string>>();
-	/** What the owner was told of a bot the periodic listing failed on: each cause told once, forgotten once it lists clean. */
+	/** Reported periodic-listing failures, cleared when listing succeeds. */
 	private readonly sweepTold = new Map<string, Set<string>>();
-	/**
-	 * Each bot whose ask to open (`openIfOwed`) runs now (its reads, and the open it started until that settles), and
-	 * whether another ask for it came meanwhile (`swept` when every such ask was the periodic listing's).
-	 */
+	/** In-flight `openIfOwed` passes per bot. */
 	private readonly asking = new Map<string, AskPass>();
 	/** The wakes the bots' session files hold unrun. */
 	private readonly wakes = new UnrunWakeLedger();
@@ -213,11 +182,7 @@ export class BotOwedWork {
 	private readonly refusals = new Map<string, RecordedRefusal>();
 	/** The alarm at the recorded end of a bot's model refusal. */
 	private readonly alarms = new Map<string, WallAlarm>();
-	/**
-	 * An open that failed for another reason than its model (an unreadable session file, a directory gone): what defined it
-	 * and the inbox files it was opened for. The periodic listing does not open it again while both are the same; an attach,
-	 * a host change or a record change does.
-	 */
+	/** Last non-model open failure key/inbox fingerprint to avoid tight sweep retries. */
 	private readonly failedOpens = new Map<string, { readonly key: string | undefined; readonly inbox: string }>();
 	/** The periodic listing of the bots' inboxes (see {@link sweepInboxes}). */
 	private sweep: RepeatingAlarm | undefined;
@@ -238,20 +203,11 @@ export class BotOwedWork {
 	private readonly usageDue = new Set<string>();
 	/** The alarm at the next time a bot's workers come due (a retry, an unbound lease's term), with its time. */
 	private readonly retryWaits = new Map<string, { readonly at: number; readonly alarm: WallAlarm }>();
-	/**
-	 * The items each bot's bundle held to deliver when its session last closed here (`closed`): the session's open could not
-	 * deliver them, so they do not open the session again.
-	 */
+	/** Delivery items already offered when the bot last closed here. */
 	private readonly offered = new Map<string, ReadonlySet<string>>();
-	/**
-	 * The stops waiting for each bot when applying them last failed here, and the cause the owner was told of it
-	 * ({@link applyOwnerStop}, `botFailureCause`).
-	 */
+	/** Last stop-application failure per bot and reported cause. */
 	private readonly failedStops = new Map<string, { readonly key: string; readonly cause: string }>();
-	/**
-	 * The owner's stops this process could not record, held until a take applies them; its opens of a bot take them too.
-	 * They are its process's and agent directory's, kept across its hosts (`bot-session-registry.ts`).
-	 */
+	/** Owner stops this process could not yet persist, shared across hosts. */
 	readonly unrecorded: UnrecordedBotStops;
 
 	constructor(ports: BotOwedWorkPorts, unrecorded: UnrecordedBotStops) {
@@ -265,20 +221,13 @@ export class BotOwedWork {
 		});
 	}
 
-	/**
-	 * The bot's session failed to open with `error`: whether it is opened again after a backoff (a cause that passes on
-	 * its own, `botOpenFailure`, not past its cap).
-	 */
+	/** Schedule retry for transient open failures within retry caps. */
 	openLater(agentId: string, error: unknown): boolean {
 		const failure = botOpenFailure(error);
 		return failure !== undefined && this.openRetries.arm(agentId, cappedFailure(failure));
 	}
 
-	/**
-	 * Why owed work waits for the bot's session, which failed to open with `error`.
-	 * A sender that shows it (`shown`: the send's `waitsFor`) has told the owner, so it counts as
-	 * told; else the owner is told here. Either way an open asked again for the same cause tells nothing more.
-	 */
+	/** Record and report why owed work waits on a failed open. */
 	waitsForOpen(agentId: string, error: unknown, shown = false): string {
 		const reason = botFailureText(agentId, error);
 		const text = interfaceText().botTeam.botWatchesNotResumed(agentId, reason);
@@ -287,11 +236,7 @@ export class BotOwedWork {
 		return reason;
 	}
 
-	/**
-	 * A run of the bot's session, built on `key`, was refused at its start with `error`, whatever it held (wakes, its goal's
-	 * continuation, which stops for none): what it is owed does not open the session again until the definition or the cause
-	 * changes, and the retake takes it up once the cause clears; its close keeps the goal mark it had (`closed`).
-	 */
+	/** Record a run refusal so owed work waits until definition or cause changes. */
 	refused(agentId: string, key: string, error: unknown): void {
 		this.record(agentId, "run", key, error);
 	}
@@ -301,10 +246,7 @@ export class BotOwedWork {
 		this.forgetRefusal(agentId);
 	}
 
-	/**
-	 * The bot's session loaded: what it was owed is its own now (its own usage wait and worker retries take their times up),
-	 * and its file and bundle are read again when next asked.
-	 */
+	/** Reset cached waits and retry state once the bot session loads. */
 	loaded(agentId: string): void {
 		this.told.delete(agentId);
 		this.wakes.forget(agentId);
@@ -314,13 +256,7 @@ export class BotOwedWork {
 		this.forgetOwedTimes(agentId);
 	}
 
-	/**
-	 * The bot's session closed here, its bundle's writes done: the items the bundle holds to deliver now are what the session
-	 * could not deliver while it ran (a receipt or an end an owner that only a live session registers holds, a parent write
-	 * whose import keeps failing), so it opens the session for none of them; only an item not among them does. The goal its
-	 * file holds now is one its continuation ended without (`BotClosedGoals`, kept in its home), so it does not open the
-	 * session again either, here or in a process that starts later; a mark its home refused is told once per cause.
-	 */
+	/** Snapshot undelivered items and closed-goal state when a bot session closes here. */
 	closed(agentId: string): void {
 		const { ports } = this;
 		// A host that stopped is owed nothing here.
@@ -350,13 +286,7 @@ export class BotOwedWork {
 		this.unhosted(agentId, saved);
 	}
 
-	/**
-	 * Whether the workers of the bot's loaded session `sessionId`, whose bundle is in `home`, owe it execution now
-	 * (`owesWorkerExecutionAt`): queued or resumable work, a retry due, a lease its recovery takes back. Its idle close waits
-	 * for them; what it holds to deliver does not hold it (its own deliveries take that up while it runs). Read through the
-	 * bundle ledger (a replay only once the store committed); a bundle that does not read owes nothing here, and the owner
-	 * is told once.
-	 */
+	/** Whether a loaded bot's workers owe execution now. */
 	owesLoadedExecution(agentId: string, home: OrchestrationHome, sessionId: string): boolean {
 		const read = this.workerWork.read(agentId, home, sessionId);
 		if (read.kind === "unreadable" && read.fresh) this.notReadable(agentId, read.error);
@@ -686,14 +616,7 @@ export class BotOwedWork {
 		this.armRetake(agentId, undefined);
 	}
 
-	/**
-	 * Takes the bot's work refused for a model cause up again at `clearsAt`, when the cause is known to end then, else
-	 * one sweep interval (`OWED_INBOX_SWEEP_MS`) on: a cause with no known end (the day's away bound held by runs that end
-	 * with no set time, an account listing) ends by a change no alarm observes. Such a retake leaves a session loaded here
-	 * as it is while it is still refused (`refusedNow`), never closing and opening it again for nothing, and arms the next;
-	 * an ask still refused arms the next as well (`stillRefused`). A record that does not read keeps it waiting, told once
-	 * per cause. A refusal of the definition itself waits for its change. Any earlier alarm ends.
-	 */
+	/** Retake refused bot work at `clearsAt` or after `OWED_INBOX_SWEEP_MS`. */
 	private armRetake(agentId: string, refused: Pick<RecordedRefusal, "cause" | "clearsAt"> | undefined): void {
 		this.alarms.get(agentId)?.stop();
 		this.alarms.delete(agentId);
@@ -720,12 +643,7 @@ export class BotOwedWork {
 		}
 	}
 
-	/**
-	 * Whether the refusal recorded for the bot still holds back what it is owed: the same definition, refused for the same
-	 * cause now. When it does and the cause's end as recorded now differs from the one armed (a reset can be recorded
-	 * later), or no retake is armed (the one a cause with no known end armed has fired), the retake is armed again; the same
-	 * end keeps its alarm.
-	 */
+	/** True when the recorded refusal still matches the bot's definition and model refusal. */
 	private stillRefused(agentId: string, record: PersistentBotRecord, sender: BotSender, onlyWakes: boolean): boolean {
 		const recorded = this.refusals.get(agentId);
 		if (!recorded || (recorded.scope === "run" && !onlyWakes)) return false;
@@ -740,24 +658,7 @@ export class BotOwedWork {
 		return true;
 	}
 
-	/**
-	 * Opens the bot's session when no process hosts it and it is owed: its home's session holds live watches or a fired
-	 * watch's wake not yet taken, its workers owe it work (execution, `owesWorkerExecutionAt`, or something to deliver it has not been offered: only its own recovery takes it up), the
-	 * usage wait {@link armOwedAt} armed has ended, its file holds a wake it accepted and never ran (a turn refused at its
-	 * start: only its own recovery runs it), its file holds an unfinished goal its load takes up (`goalOwed`, where the
-	 * settings it opens with continue a goal on their own), or its inbox holds messages another process sent. The next time its workers
-	 * come due is armed here. A watch is sampled and its wake delivered
-	 * only by its own session, and an inbox is taken only by the host of the session, so a process that starts, sees a host
-	 * let the bot go or die, or rebuilds a session on a changed record takes them up again. A session with watches is opened
-	 * only by a process working in the directory it worked in (a watch's relative path reads against it); one owed only its
-	 * inbox (a bot whose session never ran is owed nothing else), also by a process working where a waiting message was
-	 * sent from. Another process that opened it first is not a failure. `swept` (the periodic listing asks) skips a bot
-	 * whose last open failed on what defines it now and the inbox files waiting now. Asks for the bot made while one runs
-	 * (a host change the home watch reports as it starts, when this ask's read starts it; any change while the open it
-	 * started is pending) are gathered into one more pass after it settles, which reads the bot again: two passes at once
-	 * would share one open and arm its next attempt twice, and dropping the later ask would miss a change made after the
-	 * running one read the bot.
-	 */
+	/** Opens an unhosted bot session when owed work exists, coalescing concurrent asks into one follow-up pass. */
 	private openIfOwed(agentId: string, swept = false): void {
 		const running = this.asking.get(agentId);
 		if (running) {
@@ -803,17 +704,7 @@ export class BotOwedWork {
 		}
 	}
 
-	/**
-	 * How many bots no process hosts are owed work the bot daemon takes up (`bot-daemon-host.ts`): what an ask opens a
-	 * session for ({@link owedTerms}), now or at a time already known (its workers' next retry, the time its saved session
-	 * continues what a usage limit stopped). Not counted: a bot a host holds, this one included (loaded or opening here); one
-	 * working where a root session hosting bots works, this host's own while it runs (`senderIn`) or another process's
-	 * (`BotRootHostReader`), which opens it there; one only a root opens (made from a profile, `botProfileNeedsRoot`). A bot whose files do not read counts by what read,
-	 * and the owner is told once per cause. It reads the host's records, not whether the host runs, so a root's detach reads
-	 * it after its host let its bots go (`BotSessionHostPorts.botsLetGo`). `goalsContinue`: whether the daemon continues
-	 * an unfinished goal on its own (`autonomy.goalAutoContinue` in the owner's global settings, the only ones it reads); a
-	 * bot owed only its goal counts while it does.
-	 */
+	/** Count unhosted bots owed daemon-eligible work now or at a scheduled retry/usage reset. */
 	owedCount(goalsContinue: boolean): number {
 		const { ports } = this;
 		const bots = ports.store().listBots();
@@ -853,12 +744,7 @@ export class BotOwedWork {
 		);
 	}
 
-	/**
-	 * What a bot no process hosts is owed, as its store, home and files say now: what an ask opens its session for
-	 * ({@link askOpen}) and what the daemon's keeper counts ({@link owedCount}). `worked`: its saved session, when it ran in a
-	 * directory. `stopWaiting`: a stop the owner wrote waits for a host, holding back its workers and its usage wait. A read
-	 * that fails leaves the rest of what it is owed, and goes to `failed`.
-	 */
+	/** Collect owed work across store, home, and saved session files. */
 	private owedTerms(
 		agentId: string,
 		worked: WorkedSession | undefined,
@@ -1033,20 +919,7 @@ export class BotOwedWork {
 		});
 	}
 
-	/**
-	 * Applies the owner's stop waiting for the bot while no process hosts it (`applyUnhostedBotStop`); its usage wait and
-	 * alarms end with it. `inbox` names the stops waiting in its inbox, as the caller listed them (undefined when they did
-	 * not list: only a stop held here is applied then). A stop it could not apply keeps waiting, holding back the work it
-	 * stops, and the owner is told once per stops waiting and cause (a failed take keeps a held stop held); a stop that does
-	 * not read stops nothing and holds nothing back;
-	 * `swept` (the periodic listing asks) tries it again only once the stops waiting change; a failure that passes on its own
-	 * (`botOpenFailure`) is tried again after the backoff of the bot's next open (`retrying`). The owner's
-	 * stop of a bot this process does not host writes the stop (`requestBotStop`) and asks the bot open ({@link ownerStopped}),
-	 * which calls this; a host holding the bot takes it instead. A stop that could not be written is held
-	 * (`UnrecordedBotStops`) and applied with the ones waiting, the messages sent before it refused, here or by this
-	 * process's open of the bot, ending the work there was when it was made; while another process holds the bot's lock, it
-	 * is recorded late for that process to take (`UnrecordedBotStops.recordLate`).
-	 */
+	/** Apply any waiting or unrecorded owner stop for an unhosted bot. */
 	applyOwnerStop(agentId: string, swept: boolean, inbox: readonly string[] | undefined): OwnerStopOutcome {
 		const none: OwnerStopOutcome = { waits: false, failed: false, retrying: false };
 		if (this.ports.stopped() || this.ports.hostedHere(agentId)) return none;
@@ -1102,16 +975,7 @@ export class BotOwedWork {
 		}
 	}
 
-	/**
-	 * The owner's stop of a bot this process does not host, made from `from`: dated now, with the work there is as it is
-	 * dated (`readStopScope`), and written (`requestBotStop`), which covers a stop held for the bot ({@link
-	 * UnrecordedBotStops.drop}), or held scoped to that work when it cannot be (told to the owner, then {@link
-	 * UnrecordedBotStops.hold}; dropped and told when that work did not read); the bot is asked open, which applies the
-	 * stops waiting first. A written stop is
-	 * taken by the host running the bot, if one does: that host is returned, for the owner to be told where the stop went.
-	 * It never throws, so the owner's stop of this process's other work goes on: a read that fails is told to the owner, the
-	 * open's as a later pass's is, the host's as the one place the stop went that could not be named.
-	 */
+	/** Record an owner stop for an unhosted bot (falling back to `unrecorded` if unwritable) and request open. */
 	ownerStopped(agentId: string, from: OwnerStopRequest["from"]): RemoteBotHost | undefined {
 		const agentDir = this.ports.agentDir();
 		const [words, made] = [interfaceText().botTeam, readStopScope(agentDir, agentId)];

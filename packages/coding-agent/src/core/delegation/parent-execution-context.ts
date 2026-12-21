@@ -257,24 +257,16 @@ export interface ParentExecutionPolicy {
 	getSkillAuditSource?(): Pick<SkillAuditToolOptions, "getSkills"> &
 		Required<Pick<SkillAuditToolOptions, "redactPath">>;
 	runIsolatedCompletion(opts: IsolatedCompletionOptions): Promise<IsolatedCompletionResult>;
-	/**
-	 * Parent admitted edge grants for worker edge authorization without interactive prompts; with `standingOnly`, only
-	 * the owner's standing grants, which alone cover a worker carrying a third party's words.
-	 */
+	/** Parent edge grants; with `standingOnly`, only standing owner grants (for workers carrying third-party words). */
 	getEdgeGrants?(standingOnly?: boolean): readonly EdgeGrantView[];
 	/** Settles the owner's queued words before a worker call reads the parent's grants or delivery limit. */
 	settleOwnerPolicy?(): Promise<void>;
-	/**
-	 * System One's operation gate for a worker's call the deterministic gates cannot decide (refused unless granted).
-	 * `thirdParty` is the worker's own authority: its attempt carries a third party's words, so no owner request is read
-	 * and only the owner's standing grants authorize the call.
-	 */
+	/** System One operation gate for worker calls; `thirdParty` restricts grants to standing owner grants. */
 	checkOperation?(
 		toolName: string,
 		args: unknown,
 		cwd: string,
 		thirdParty: boolean,
-		/** What the call is made for (a watch's check), named by the gate's notice. */
 		purpose?: NestedCallPurpose,
 	): Promise<{ block: true; reason: string } | undefined>;
 	/** Set when the parent task is bound to local commits. Workers refuse git push on this branch. */
@@ -287,91 +279,48 @@ export interface ParentExecutionPolicy {
 		origin: TurnOriginRecord | undefined,
 		receipt: WorkerReceiptOrigin | undefined,
 	): BeforeToolCallResult | undefined;
-	/**
-	 * The parent's semantic duplicate review of code a worker's edit or write added. Its note is appended
-	 * to that tool result so the worker reuses existing logic, exactly as the root's own edits are steered.
-	 */
+	/** Parent semantic duplicate review note appended to worker edit/write results. */
 	reviewNewCode?(input: {
 		toolName: string;
 		args: unknown;
 		cwd: string;
 		signal?: AbortSignal;
 	}): Promise<string | undefined>;
-	/**
-	 * Blockers for a worker's report from its own transcript: claims the transcript's tool results
-	 * contradict, and a verifier's acceptance its own transcript does not back. Any blocker makes the
-	 * claim need parent review instead of being accepted.
-	 */
+	/** Flags transcript-contradicted worker claims for parent review. */
 	reviewWorkerReport?(input: {
 		summary: string;
 		messages: readonly Message[];
 		verifierVerdict?: "accepted" | "rejected";
 		hostVerifiedChecks?: readonly WorkerCommandReceipt[];
 	}): Promise<readonly string[]>;
-	/**
-	 * The unsettled-item ladder for a worker's `inconclusive` findings: System One, then a stronger
-	 * model with System One, over the worker's own transcript. What stays open is returned for the
-	 * owner, and under a handoff is already written to the owner's follow-up document.
-	 */
+	/** Unsettled-item ladder for a worker's `inconclusive` findings over its transcript. */
 	settleInconclusive?(input: {
 		items: readonly string[];
 		messages: readonly Message[];
 		signal?: AbortSignal;
-		/** The worker attempt the findings came from: what stays open is that attempt's parent write. */
 		attemptId?: string;
 	}): Promise<{ settled: readonly string[]; unsettled: readonly string[]; ownerFollowUp?: string }>;
-	/**
-	 * Present on a host that runs only part of its parent's work (a parent opened away runs only its routine runs):
-	 * restart recovery, verification dispatch, recovered terminals and mailbox adoption act only on the attempts this
-	 * admits, and every other attempt stays durable for the parent. Absent, the host runs all of its parent's work.
-	 */
+	/** Filters which attempts a partial host (e.g. away host) executes and recovers. */
 	runsAttempt?(attempt: AttemptRuntimeState, snapshot: TaskRuntimeProjection): boolean;
-	/**
-	 * Present with `runsAttempt`: whether a pending worker mailbox turn, named by its control message id, is a run this
-	 * host runs. A turn has no attempt until it is taken, so it is admitted by its message; every other turn stays
-	 * pending for the parent.
-	 */
+	/** Filters which pending worker mailbox turns a partial host owns. */
 	runsControlMessage?(controlMessageId: string): boolean;
-	/**
-	 * Present on a host that bounds one run's spend, asked for each attempt as it starts: every metered attempt of the run
-	 * (subject, retries and verifier; the bound `includes` them) shares one budget of `maxCostUsd` over the run's metered
-	 * spend, priced before each provider request on top of the attempt's own agent tree budget. A subscription attempt is
-	 * not held to it: its plan's usage windows are. Absent, undefined for an attempt, or no ceiling set, only the agent tree
-	 * budget applies in its place. `metered`: whether the attempt spends metered dollars on the model it starts on (or its
-	 * start fails over to), so a host whose wider bound reserves runs reserves this one before it spends.
-	 */
+	/** Shared metered run cost ceiling across subject, retries, and verifier attempts. */
 	runCostBound?(
 		attempt: AttemptRuntimeState,
 		snapshot: TaskRuntimeProjection,
 		metered: boolean,
 	): RunCostBound | undefined;
-	/**
-	 * Present on a host whose wider spend bound a run may not fit: why `model` is held off now for the run `attempt`
-	 * serves (a run away admitted reserving nothing is held off metered models while the away day bound has no room for
-	 * it: `away_day_spend_bound_full`, or `away_day_spend_bound_unread` while its charges do not read). The attempt's
-	 * model resolution skips it as it skips an exhausted candidate, so a failover does not move to it and the worker waits
-	 * on its own model. Undefined: not held.
-	 */
+	/** Optional host hold reason when `model` cannot currently serve `attempt` under wider spend bounds. */
 	runModelHold?(
 		attempt: AttemptRuntimeState,
 		snapshot: TaskRuntimeProjection,
 		model: Model<Api>,
 	): OrchestrationModelUnusableCause | undefined;
-	/**
-	 * Present on a host whose workers must read inside one directory (a parent opened away: the parent's own): every
-	 * worker's read scope is that directory, whatever its profile or the edge mode, and a read-only worker's shell reads
-	 * nothing outside it but its own scratch directory. Absent, a worker reads what its profile and mode grant.
-	 */
+	/** Optional read-root confinement for workers on away hosts. */
 	workerReadRoot?(): string;
-	/**
-	 * The ceiling the session holds over every worker it starts, read at each worker plan (`worker-parent-ceiling.ts`):
-	 * "unbounded" where it lends the owner's reach, else its own reach, in every mode.
-	 */
+	/** Session ceiling read at each worker plan (`worker-parent-ceiling.ts`). */
 	workerCeiling(): WorkerCeiling;
-	/**
-	 * The session's record of its workers' mail to bots (`WorkerMailLedger`): the spend a goal's mail made, which the goal's
-	 * request bounds count, and which mailbox messages each running attempt read, told as it reads them.
-	 */
+	/** Record of workers' mail spend and read mailbox messages (`WorkerMailLedger`). */
 	workerMail: WorkerMailPort;
 	/** The owner's live model policy; a worker bound to a model it disallows is reallocated. */
 	isModelAllowed?(model: Model<Api>): boolean;
@@ -389,14 +338,9 @@ export interface ForegroundStateReaders {
 	/** Live worker supervision hook; one observation per executed worker tool call. */
 	observeWorkerProgress?(observation: WorkerProgressObservation, signal?: AbortSignal): Promise<unknown> | unknown;
 	getGoalStateSnapshot(): GoalState | undefined;
-	/** Current foreground submission epoch, or undefined when none is held. Read once, at genuine
-	 * lane-creation time in `prepareWorkerAttempt`, to stamp the new lane's owner epoch via
-	 * `WorkerNotificationCoordinator.noteAttemptOwnerEpoch` -- see that method's doc comment. */
+	/** Current foreground submission epoch, read once in `prepareWorkerAttempt` to stamp the lane's owner epoch. */
 	getCurrentSubmissionEpoch?(): number | undefined;
-	/**
-	 * The project chat's view a worker is born with, before its task: the delegating turn's pinned view, or the latest
-	 * turn's when none runs. Undefined while no ICM chat runs.
-	 */
+	/** Pinned delegating turn's (or latest) project chat birth view; undefined when no ICM chat runs. */
 	getContinuousChatBirthView?(): { view: string; timestamp: number } | undefined;
 	/** The origin of the run in progress (`RunTurnOrigin`): a worker the root starts or writes to now carries its taint. */
 	getRunTurnOrigin?(): TurnOriginRecord | undefined;
@@ -418,73 +362,41 @@ export type ParentSessionReader = Pick<
 	| "getSessionFile"
 >;
 
-/**
- * Names the attempt a parent write belongs to, so a host that does not own the parent transcript records it on that
- * attempt. `parentWriteId` is set only by the parent's import of such a record and is stored with the entry it
- * appends, which is how a repeated import finds that the write already landed.
- */
+/** Identifies the attempt and idempotency key for a recorded parent transcript write. */
 export interface ParentWriteOrigin {
 	attemptId?: string;
 	parentWriteId?: string;
 }
 
-/**
- * A recorded write the parent imports: `imported` once its entry is physically persisted, `pending` while it may still
- * land, `refused` (reported once) when this parent can never land it.
- */
+/** Import result for a recorded parent write: persisted (`imported`), retryable (`pending`), or rejected once (`refused`). */
 export type ParentWriteImport = "imported" | "pending" | "refused";
 
-/**
- * Every write worker execution makes into its parent. The foreground port appends to the parent transcript at once,
- * exactly as the session always has. A host that does not own the parent transcript records each transcript write on
- * its attempt instead (`attempt.parent_write_recorded`), and the parent imports those records on open.
- */
+/** Every write worker execution makes into its parent (foreground appends immediately; isolated hosts record for import). */
 export interface ParentWritePort {
 	emit(event: AgentSessionEvent): void;
 	/** Steer a notice to the owning parent session (a custom message that may trigger a turn). */
 	notifyParentSession?(customType: string, text: string, origin?: ParentWriteOrigin): void;
 	notifyWorkerTerminalHandoff(records: readonly WorkerTerminalHandoffRecord[]): Promise<void>;
 	emitAutonomyTelemetry(event: AutonomyTelemetryEvent): void;
-	/**
-	 * `options.cwd` is the directory the claim's relative `changedFiles` resolve against (the worker's own
-	 * execution directory); the parent-review marker is re-derived against it, so a worker in a task directory or a
-	 * worktree lane is judged against its own scope and not the process's.
-	 */
+	/** `options.cwd` resolves relative `changedFiles` against the worker's execution directory for parent-review scoping. */
 	saveWorkerClaimSnapshot(
 		claim: WorkerClaim,
 		request?: WorkerRequest,
 		options?: { cwd?: string } & ParentWriteOrigin,
 	): void;
-	/**
-	 * A terminal handoff the parent has taken: the project chat logs the attempt's claim once, as its `[name]` report.
-	 * A failed write is returned, never thrown, so the handoff stays retained and is offered again.
-	 */
+	/** Logs a taken terminal handoff's claim once; returns `{ ok: false }` instead of throwing so it can be retried. */
 	reportWorkerTerminal?(handoff: Readonly<WorkerTerminalHandoff>): { ok: true } | { ok: false; reason: string };
 	/** The compatibility lane-record projection of a published terminal. */
 	appendLaneRecordSnapshot(record: LaneRecord): void;
-	/**
-	 * The host's own checks of its goal's requirements, run for one worker attempt as the goal's session runs its own
-	 * commands (its credential guard, read-only shell line and command environment), and the proof a passing one records.
-	 */
+	/** Host requirement checks run under the goal session's credential guard, read-only shell line, and environment. */
 	readonly requirementChecks: HostRequirementChecks;
 	/** A session task profile, created only by the root's delegate tool. */
 	appendSessionTaskProfile(record: PersistedSessionTaskProfileRecord): void;
-	/**
-	 * The lineage a parentless worker's receipts publish under, captured before admission can await. An empty branch
-	 * gets an explicit anchor entry; a dispatch whose origin is already pinned (a saved intent) never calls this.
-	 */
+	/** Captures the lineage a parentless worker's receipts publish under before admission can await. */
 	captureReceiptOrigin(assertOuterCurrent?: WorkerReceiptAdmission, anchor?: WorkerReceiptAnchor): WorkerReceiptOrigin;
-	/**
-	 * Present only on the host that owns the parent transcript: import one write another host recorded on `attemptId`,
-	 * exactly once. It runs before that attempt's terminal is published here, so the published terminal reads the
-	 * imported claim. It never throws: a failure is reported once and the write stays `pending`, and a write this parent
-	 * can never land is reported once and `refused`, so it cannot hold its attempt's terminal.
-	 */
+	/** Owning-parent-only idempotent import of a write recorded on `attemptId`; never throws. */
 	importParentWrite?(attemptId: string, write: AttemptParentWrite): ParentWriteImport;
-	/**
-	 * Findings a worker could not settle, kept by the parent for the owner's review at its next turn boundary. A host
-	 * without the parent's owner queue records them for the parent to import; it never drops them.
-	 */
+	/** Records unsettled worker findings for the owner's review at the next turn boundary (or import). */
 	recordUnsettledForOwner(items: readonly string[], origin?: ParentWriteOrigin): string | undefined;
 	addSpawnedUsage(
 		usage: Usage,

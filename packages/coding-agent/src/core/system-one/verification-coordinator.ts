@@ -183,7 +183,13 @@ export function isBoundedLocalShellRecovery(tool: string, args: unknown, admitVe
 	const executions = shellExecutions(args.command, dialect);
 	return (
 		executions.unjudged.length === 0 &&
-		executions.invocations.every(([program]) => program !== undefined && !/[\\/]/u.test(program))
+		executions.invocations.every(
+			([program]) =>
+				program !== undefined &&
+				(!/[\\/]/u.test(program) ||
+					(admitVerificationChecks &&
+						/^(?:\.[\\/])?node_modules[\\/]\.bin[\\/](?:biome|tsc)(?:\.cmd)?$/iu.test(program))),
+		)
 	);
 }
 

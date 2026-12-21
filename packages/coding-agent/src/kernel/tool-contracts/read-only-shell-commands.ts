@@ -327,8 +327,11 @@ export function limitedShellCommand(
 			: "set may only enable errexit, nounset or pipefail";
 	if (name === "type" && context.dialect === "posix") return safePosixType(args.slice(1));
 	if (context.admitVerificationChecks) {
-		if (name === "tsc" && args[0] === "tsc") return tscVerificationViolation(args);
-		if (name === "biome" && args[0] === "biome") return biomeVerificationViolation(args);
+		const isLocalBin = (tool: string) =>
+			args[0] === tool ||
+			new RegExp(`^(?:\\.[\\\\/])?node_modules[\\\\/]\\.bin[\\\\/]${tool}(?:\\.cmd)?$`, "iu").test(args[0] ?? "");
+		if (name === "tsc" && isLocalBin("tsc")) return tscVerificationViolation(args);
+		if (name === "biome" && isLocalBin("biome")) return biomeVerificationViolation(args);
 		if (name === "cargo" && args[0] === "cargo") return cargoVerificationViolation(args);
 	}
 	if (name === "tsc" && context.admitTestRuns) {

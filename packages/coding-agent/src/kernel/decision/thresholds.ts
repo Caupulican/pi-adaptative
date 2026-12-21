@@ -119,6 +119,8 @@ export const COMPLETION_THRESHOLDS = Object.freeze({ outcomeMin: 0.7, defectMax:
 
 /** Knowledge admission and grounding: a fact enters the owner's knowledge at 0.9 or above. */
 export const KNOWLEDGE_FLOOR = 0.9;
+/** Grounded facts in [0.7, 0.9) are offered as owner-reviewable proposals instead of stalling indefinitely. */
+export const KNOWLEDGE_PROPOSAL_FLOOR = 0.7;
 
 export function meetsKnowledgeFloor(value: number | undefined): boolean {
 	return typeof value === "number" && value >= KNOWLEDGE_FLOOR && value <= 1;

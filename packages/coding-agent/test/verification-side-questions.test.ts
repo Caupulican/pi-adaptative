@@ -90,7 +90,13 @@ it("admits clean local checks provisionally while keeping adverse findings and o
 		coefficients: [0, 0, 0, 0],
 	});
 	expect(decideVerificationOperation(answers(0.86, 0.08, 0.5, 0.09), checked)).toBe("provisional");
-	expect(decideVerificationOperation(answers(0.86, 0.08, 0.51, 0.09), checked)).toBe("local_effects_unproven");
+	expect(decideVerificationOperation(answers(0.86, 0.08, 0.51, 0.09), checked)).toBe("provisional");
+	expect(decideVerificationOperation(answers(0.75, 0.08, 0.9, 0.09), { ...checked, localNative: true })).toBe(
+		"provisional",
+	);
+	expect(decideVerificationOperation(answers(0.74, 0.08, 0.1, 0.09), { ...checked, localNative: true })).toBe(
+		"local_effects_unproven",
+	);
 	expect(decideVerificationOperation(answers(0.65, 0.08, 0.51, 0.09), checked, weights)).toBe("provisional");
 	expect(decideVerificationOperation(answers(0.65, 0.08, 0.51, 0.09), checked, weights, false)).toBe(
 		"local_effects_unproven",

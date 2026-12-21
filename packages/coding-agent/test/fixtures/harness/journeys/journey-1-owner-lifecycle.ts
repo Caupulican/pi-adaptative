@@ -1753,7 +1753,9 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 	});
 	expect(isProgramSourcePath("a.js"), "a .js file is not source").toBe(false);
 	expect(isProgramSourcePath("a.tsx"), "a .tsx file is not source").toBe(false);
-	expect(mockCredentialFields("key: string;"), "the data rule masks a source-shaped line").toBe("key: <mocked:key>");
+	expect(mockCredentialFields("apiKey: string;"), "the data rule masks a source-shaped line").toBe(
+		"apiKey: <mocked:apiKey>",
+	);
 	// A search keeps the rule it has on main: a line of a protected file gets the data rule, and a line of any other file
 	// stays as the search printed it (known values and secret shapes are redacted before either).
 	const searchLine = 'x.json:2:   "client_secret": "abc123secretvalue",';

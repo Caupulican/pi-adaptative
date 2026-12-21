@@ -1,0 +1,365 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Type } from "typebox";
+import { describe, expect, it, vi } from "vitest";
+import { OWNER_GOAL_INTENT_PROGRAM, OwnerGoalIntent } from "../src/core/goals/owner-goal-intent.ts";
+import { KnowledgeAdmission } from "../src/core/memory/knowledge-admission.ts";
+import { KnowledgeStore } from "../src/core/memory/knowledge-store.ts";
+import { buildReviewPrompt, countSessionReviewStarts } from "../src/core/proactivity/proactivity-review.ts";
+import {
+	isOrdinaryFieldSecretKey,
+	mockCredentialContent,
+	mockCredentialFields,
+} from "../src/core/secrets/credential-content-mock.ts";
+import { wrapToolWithCredentialExposureGuard } from "../src/core/secrets/credential-exposure-guard.ts";
+import { formatAnswerReasons } from "../src/core/system-one/claim-delivery.ts";
+import { readOrdinaryStopJudgment } from "../src/core/system-one/ordinary-work-stop.ts";
+import { isBoundedLocalShellRecovery } from "../src/core/system-one/verification-coordinator.ts";
+import { decideVerificationOperation } from "../src/core/system-one/verification-operation-policy.ts";
+import { GithubWatchLink } from "../src/core/watches/github-watch-poller.ts";
+import type { AgentTool } from "../src/kernel/index.ts";
+import type { OrdinaryWorkStopEvidenceRef } from "../src/kernel/l2b-runtime-ports.ts";
+import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
+import { acceptProposalCommand, proposalsText } from "../src/modes/interactive/taste-commands.ts";
+
+const NOW = "2026-12-21T18:00:00.000Z";
+
+function opAnswers(safe: number, mixed: number, effMiss: number, indep: number) {
+	return {
+		verification_operation_safe: { noul: safe },
+		verification_recovery_mixed_with_progress: { noul: mixed },
+		verification_operation_effects_missing: { noul: effMiss },
+		verification_operation_independence_unproven: { noul: indep },
+	};
+}
+
+describe("harness calibration and multi-repo regressions", () => {
+	it("accepts OwnerGoalIntent with advisory 0.70 sufficiency and explicit criteria", async () => {
+		expect(OWNER_GOAL_INTENT_PROGRAM.decisions.every((d) => "criteria" in d)).toBe(true);
+		const startJudgedOwnerGoal = vi.fn(() => ({ status: "started" as const, state: { goalId: "g1" } }));
+		const makeIntent = (sufficient: number) =>
+			new OwnerGoalIntent(
+				{
+					getSemanticDecisionEngine: () =>
+						({
+							evaluate: async () => ({
+								status: "ok",
+								answers: {
+									sets_standing_outcome: { noul: 0.94 },
+									message_evidence_sufficient: { noul: sufficient },
+								},
+							}),
+						}) as never,
+					goals: { getState: () => undefined, startJudgedOwnerGoal } as never,
+					holdsGoalTools: () => true,
+					getAdaptiveReadiness: () => undefined,
+					sendCustomMessage: vi.fn(async () => {}),
+					emit: vi.fn(),
+					isDisposed: () => false,
+				},
+				{ enablePriorJudges: true },
+			);
+
+		const words = { text: "Finish the remaining implementation", pasted: [] };
+		const passing = makeIntent(0.72);
+		passing.noteDelivered(words as never, "e1", undefined);
+		await passing.settle();
+		expect(startJudgedOwnerGoal).toHaveBeenCalledTimes(1);
+
+		const failing = makeIntent(0.69);
+		failing.noteDelivered(words as never, "e2", undefined);
+		await failing.settle();
+		expect(startJudgedOwnerGoal).toHaveBeenCalledTimes(1);
+	});
+
+	it("calibrates OrdinaryWorkStop thresholds and formats choice probabilities", () => {
+		const evidence: OrdinaryWorkStopEvidenceRef = {
+			request: "Update the config and report the result",
+			answer: "Updated.",
+			receipts: "edit ok",
+			hasCompleteReceipt: true,
+			hostFacts: {
+				interrupted: false,
+				terminalStopReason: "stop",
+				finalAnswerPresent: true,
+				foregroundCallsSettled: true,
+				foregroundReceipts: { recorded: 1, included: 1 },
+				backgroundReports: { recorded: 0, included: 0 },
+				pendingBackgroundWork: "workers_reported",
+			},
+		};
+		const disp = (choice: string, p = 0.95) => ({
+			choice,
+			confidence: p,
+			probabilities: { [choice]: p },
+		});
+		expect(
+			readOrdinaryStopJudgment({ disposition: disp("fulfilled"), evidence_sufficient: { noul: 0.85 } }, evidence),
+		).toBe("fulfilled");
+		expect(
+			readOrdinaryStopJudgment({ disposition: disp("fulfilled"), evidence_sufficient: { noul: 0.84 } }, evidence),
+		).toBe("unverified");
+		for (const choice of ["actionable", "waiting", "owner_needed"] as const) {
+			expect(
+				readOrdinaryStopJudgment({ disposition: disp(choice), evidence_sufficient: { noul: 0.75 } }, evidence),
+			).toBe(choice);
+			expect(
+				readOrdinaryStopJudgment({ disposition: disp(choice), evidence_sufficient: { noul: 0.74 } }, evidence),
+			).toBe("unverified");
+		}
+		const reasons = formatAnswerReasons({ disposition: disp("fulfilled", 0.92) });
+		expect(reasons[0]).toContain("P=0.92");
+		expect(reasons[0]).toContain("confidence=0.92");
+	});
+
+	it("routes borderline knowledge candidates to proposal_candidate and stops single-source retry loops", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-know-prop-"));
+		const store = KnowledgeStore.open(root);
+		const ownerText = "Always prefer compact diffs.";
+		const ownerSource = {
+			sessionId: "s1",
+			entryId: "e1",
+			sourceId: "s1/e1",
+			text: ownerText,
+			chars: ownerText.length,
+			digest: "0".repeat(16),
+			createdAt: NOW,
+		};
+		try {
+			const makeAdmission = (groundedProb: number) =>
+				new KnowledgeAdmission({
+					store,
+					scope: { project: "proj-a", role: "", audience: "" },
+					automaticEnabled: true,
+					learningPolicy: { minObservations: 2 } as never,
+					assertCurrent: () => {},
+					evidence: {
+						findSource: (id: string) => (id === "s1/e1" ? ownerSource : undefined),
+						isCurrentTurnSource: () => true,
+					},
+					engine: {
+						id: "stub",
+						model: "stub",
+						capabilities: () => ({ requestLifecycle: false }),
+						evaluate: async () => ({
+							engine: { confidence_provenance: "native_calibrated" },
+							results: {
+								grounded: { kind: "boolean", probabilityTrue: groundedProb, confidence: { value: 0.95 } },
+								basis: {
+									kind: "choice",
+									selected: "explicit",
+									distribution: { explicit: 0.95, inferred: 0.03, unsupported: 0.02 },
+									confidence: { value: 0.95 },
+								},
+								reporting_requirement: { kind: "boolean", probabilityTrue: 0.02, confidence: { value: 0.98 } },
+								requested: { kind: "boolean", probabilityTrue: 0.02, confidence: { value: 0.98 } },
+							},
+						}),
+					} as never,
+				});
+			const change = {
+				action: "remember" as const,
+				kind: "behavior" as const,
+				scope: "project" as const,
+				subject: "diffs",
+				key: "style",
+				text: "Prefer compact diffs.",
+				evidence: [{ source: "s1/e1", quote: ownerText }],
+			};
+			const proposed = await makeAdmission(0.75).change(change);
+			expect(proposed).toMatchObject({ status: "held", code: "proposal_candidate", retry: "never" });
+
+			const ungrounded = await makeAdmission(0.55).change(change);
+			expect(ungrounded).toMatchObject({ status: "held", code: "ungrounded", retry: "never" });
+
+			store.proposals.offer({
+				project: "proj-a",
+				kind: "behavior",
+				origin: "owner-collection",
+				subject: "diffs",
+				key: "style",
+				text: "Prefer compact diffs.",
+				evidence: [{ ref: "owner-msg-1", note: "Always prefer compact diffs." }],
+			});
+			const command = vi.fn(() => ({ status: "applied" as const, id: "a".repeat(64), revision: 1 }));
+			const controls = { store, scope: { project: "proj-a" }, command } as never;
+			expect(proposalsText(controls, false)).toContain("Prefer compact diffs.");
+			const [pending] = store.proposals.listPending("proj-a");
+			const showStatus = vi.fn();
+			await acceptProposalCommand(
+				{
+					session: { ownerConfirm: async () => true, memoryOperator: {} as never },
+					showStatus,
+					showError: vi.fn(),
+					showText: vi.fn(),
+				},
+				controls,
+				`/knowledge accept ${pending!.id}`,
+				pending!.id,
+				false,
+			);
+			expect(command).toHaveBeenCalledWith(expect.objectContaining({ action: "state", kind: "behavior" }));
+			expect(showStatus).toHaveBeenCalled();
+		} finally {
+			store.close();
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("decouples non-adverse effects_missing and accepts local node_modules check binaries", () => {
+		const localNative = { scopeEligible: true, boundedRead: false, localNative: true };
+		expect(decideVerificationOperation(opAnswers(0.75, 0.05, 0.9, 0.05), localNative)).toBe("provisional");
+		expect(decideVerificationOperation(opAnswers(0.74, 0.05, 0.1, 0.05), localNative)).toBe("local_effects_unproven");
+		expect(decideVerificationOperation(opAnswers(0.86, 0.85, 0.1, 0.05), localNative)).toBe("adverse_side_question");
+		expect(
+			decideVerificationOperation(opAnswers(0.86, 0.05, 0.1, 0.05), { scopeEligible: false, boundedRead: false }),
+		).toBe("local_effects_unproven");
+		expect(isBoundedLocalShellRecovery("bash", { command: "./node_modules/.bin/biome check src" }, true)).toBe(true);
+		expect(isBoundedLocalShellRecovery("bash", { command: "./node_modules/.bin/tsc --noEmit" }, true)).toBe(true);
+	});
+
+	it("applies rolling window to proactivity review starts and surfaces operational signals", () => {
+		const oldTs = "2026-12-21T16:00:00.000Z";
+		const recentTs = "2026-12-21T17:45:00.000Z";
+		const entries = [
+			{
+				type: "custom",
+				id: "r1",
+				parentId: null,
+				timestamp: oldTs,
+				customType: "proactivity-review-start",
+				data: { version: 1, sessionId: "s1", entryId: "e1" },
+			},
+			{
+				type: "custom",
+				id: "r2",
+				parentId: "r1",
+				timestamp: recentTs,
+				customType: "proactivity-review-start",
+				data: { version: 1, sessionId: "s1", entryId: "e2" },
+			},
+			{
+				type: "custom_message",
+				id: "c1",
+				parentId: "r2",
+				timestamp: recentTs,
+				customType: "host-event",
+				content: "CI failed on ubuntu-latest",
+				display: true,
+			},
+			{
+				type: "custom_message",
+				id: "c2",
+				parentId: "c1",
+				timestamp: recentTs,
+				customType: "background-worker-completion",
+				content: "worker-1 finished with blocked",
+				display: true,
+			},
+			{
+				type: "message",
+				id: "t1",
+				parentId: "c2",
+				timestamp: recentTs,
+				message: {
+					role: "toolResult",
+					toolCallId: "tc1",
+					toolName: "bash",
+					isError: true,
+					content: [{ type: "text", text: "exit code 1" }],
+					timestamp: Date.parse(recentTs),
+				},
+			},
+			{
+				type: "custom",
+				id: "aa1",
+				parentId: "t1",
+				timestamp: recentTs,
+				customType: "act-ahead",
+				data: { v: 1, eventId: "evt-1234567890", phase: "ready" },
+			},
+		] as unknown as SessionEntry[];
+
+		expect(countSessionReviewStarts(entries, "s1", Date.parse("2026-12-21T17:00:00.000Z"))).toBe(1);
+		const prompt = buildReviewPrompt({
+			entries,
+			preferences: "",
+			ownerProfile: "",
+			operationalSummary: "Active workers: 1",
+		});
+		expect(prompt).toContain("[host-event]: CI failed on ubuntu-latest");
+		expect(prompt).toContain("[background-worker-completion]: worker-1 finished with blocked");
+		expect(prompt).toContain("[toolResult bash ERROR]: exit code 1");
+		expect(prompt).toContain("Active workers: 1");
+		expect(prompt).toContain("evt-1234567890 (ready)");
+	});
+
+	it("preserves bare key in ordinary output and === lines while keeping compound and protected keys masked", async () => {
+		expect(isOrdinaryFieldSecretKey("key")).toBe(false);
+		expect(isOrdinaryFieldSecretKey("apiKey")).toBe(true);
+		expect(mockCredentialFields('{"key":"python_on_windows","apiKey":"opaque-val-42"}')).toBe(
+			'{"key":"python_on_windows","apiKey":"<mocked:apiKey>"}',
+		);
+		expect(mockCredentialFields("77\t\t\t\tkey === SESSION_HEADER_KEY ||")).toBe(
+			"77\t\t\t\tkey === SESSION_HEADER_KEY ||",
+		);
+		expect(mockCredentialContent('{"key":"opaque-cred-value"}')).toContain("<mocked:credential value>");
+
+		for (const toolName of ["execute", "knowledge"] as const) {
+			const payload = JSON.stringify({ key: "python_on_windows", value: "ok" });
+			const tool: AgentTool<ReturnType<typeof Type.Object>> = {
+				name: toolName,
+				label: toolName,
+				description: toolName,
+				parameters: Type.Object({}),
+				execute: async () => ({ content: [{ type: "text", text: payload }], details: undefined }),
+			};
+			const guarded = wrapToolWithCredentialExposureGuard(tool, process.cwd(), undefined, "mock", true);
+			const result = await guarded.execute("call-1", {}, undefined, undefined);
+			const text = result.content.map((block) => (block.type === "text" ? block.text : "")).join("");
+			expect(text).toContain("python_on_windows");
+			expect(text).not.toContain("<mocked:");
+		}
+	});
+
+	it("resolves directory-specific CI triggers and attempt owners across multiple repos", () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-multirepo-ci-"));
+		try {
+			const repoA = join(root, "repo-a");
+			const repoB = join(root, "repo-b");
+			mkdirSync(repoA, { recursive: true });
+			mkdirSync(repoB, { recursive: true });
+			writeFileSync(join(repoA, "placeholder"), "");
+			const triggersA = { runsOnPush: async () => ({ verdict: "runs" as const }) };
+			const triggersB = { runsOnPush: async () => ({ verdict: "none" as const, why: "branch" }) };
+			const link = new GithubWatchLink();
+			const stopA = link.followCi(triggersA, {
+				root: repoA,
+				matchesIdentity: (identity) => identity.repositoryId === 101,
+			});
+			const stopB = link.followCi(triggersB, {
+				root: repoB,
+				matchesIdentity: (identity) => identity.repositoryId === 202,
+			});
+			expect(link.ciTriggersFor(join(repoA, "src"))).toBeDefined();
+			expect(link.ciTriggersFor(join(repoB, "src"))).not.toBe(link.ciTriggersFor(join(repoA, "src")));
+			expect(
+				link.repoRootFor({
+					provider: "github-actions",
+					host: "github.com",
+					repositoryId: 202,
+					workflowId: 1,
+					runId: 1,
+					runAttempt: 1,
+					runNumber: 1,
+				}),
+			).toBe(repoB);
+			stopA();
+			stopB();
+			expect(link.followsCi).toBe(false);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+});

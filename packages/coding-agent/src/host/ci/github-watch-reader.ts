@@ -404,13 +404,14 @@ export class GithubWatchHostReader implements GithubWatchReader {
 	ciSubjects(shas: readonly string[]): readonly CiSubject[] {
 		const repository = this.ciRepository;
 		if (!repository) {
-			if (shas.length > 0) this.readCiRepository();
+			if (shas.length > 0) this.primeCiRepository();
 			return [];
 		}
 		return shas.map((headSha) => ciSubjectFor(repository, headSha));
 	}
 
-	private readCiRepository(): void {
+	/** Starts resolving the checkout's CI repository metadata in the background (idempotent while in flight or cached). */
+	primeCiRepository(): void {
 		if (this.ciRepositoryRead) return;
 		this.ciRepositoryRead = true;
 		void this.ci.repository(AbortSignal.timeout(60_000)).then(
@@ -423,6 +424,11 @@ export class GithubWatchHostReader implements GithubWatchReader {
 				this.ciRepositoryRead = false;
 			},
 		);
+	}
+
+	/** Return the cached CI repository metadata once resolved, without triggering I/O. */
+	currentCiRepository() {
+		return this.ciRepository;
 	}
 
 	/** Hears when the checkout's CI repository was read, so the CI source re-reads its subjects. */

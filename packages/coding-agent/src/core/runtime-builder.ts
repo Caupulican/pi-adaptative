@@ -561,11 +561,7 @@ export interface RuntimeBuilderDeps
 		usage: Usage,
 		opts: { label?: string; sourceSessionId?: string; reportId: string },
 	): string | undefined;
-	/** Whether the model a launched child `pi` process will resolve (its explicit `selection`, else its
-	 * own startup resolution -- `AgentSession.getLaunchedWorkerLaneRefusal`) may drive a lane worker --
-	 * consulted BEFORE a goal→collaboration dispatch so an ineligible model's dispatch is refused before
-	 * any lane/pane side effect (`tools/collaboration-dispatch.ts`'s `evaluateWorkerLaneRefusal`).
-	 * `undefined` means eligible. */
+	/** Returns refusal reason if a child `pi` worker's resolved model is ineligible for lane work. */
 	getLaneWorkerRefusal(selection?: {
 		provider?: string;
 		model?: string;
@@ -585,16 +581,7 @@ export interface RuntimeBuilderDeps
 	getExtensionShutdownHandler(): ShutdownHandler | undefined;
 	getExtensionErrorListener(): ExtensionErrorListener | undefined;
 
-	/**
-	 * Stop any pi-spawned local (Ollama/Transformers/prism llama.cpp) runtime the host's
-	 * LocalRuntimeController is holding open that no longer applies under the just-reloaded
-	 * configuration — e.g. `LocalRuntimeController.reconcile(eligibleModels)`, with `eligibleModels`
-	 * derived from whatever the host still routes to post-reload (foreground model + any configured
-	 * router tier). Called ONLY after `_reloadOnce()` commits successfully — never on a rolled-back
-	 * reload, since a rollback restores the PREVIOUS configuration and nothing became ineligible.
-	 * Optional: a host that hasn't wired a LocalRuntimeController through here yet sees no behavior
-	 * change — a local runtime this builder doesn't know about is simply left alone, never guessed at.
-	 */
+	/** Stop spawned local runtimes no longer eligible after a committed reload. */
 	reconcileLocalRuntimes?(): void;
 }
 
@@ -1123,20 +1110,21 @@ export class RuntimeBuilder {
 		if (!this.deps.getBaseToolsOverride()) this._applyBackgroundLaneTools(toolAccess);
 
 		const registeredTools = this.deps.getExtensionRunner().getAllRegisteredTools();
+		const memoryTools = this.deps.memory
+			.getMemoryManager()
+			.getToolDefinitions()
+			.filter((definition) => isAllowedTool(definition.name))
+			.map((definition) => ({
+				definition,
+				sourceInfo: createSyntheticSourceInfo(`<memory:${definition.name}>`, { source: "sdk" }),
+			}));
 		const allCustomTools = [
 			...registeredTools,
 			...this.deps.getCustomTools().map((definition) => ({
 				definition,
 				sourceInfo: createSyntheticSourceInfo(`<sdk:${definition.name}>`, { source: "sdk" }),
 			})),
-			// Memory subsystem provider tools (e.g. file-store's `memory` tool).
-			...this.deps.memory
-				.getMemoryManager()
-				.getToolDefinitions()
-				.map((definition) => ({
-					definition,
-					sourceInfo: createSyntheticSourceInfo(`<memory:${definition.name}>`, { source: "sdk" }),
-				})),
+			...memoryTools,
 		].filter((tool) => isAllowedTool(tool.definition.name));
 		const baseToolSource = this.deps.getBaseToolsOverride() ? "sdk" : "builtin";
 		const definitionRegistry = new Map<string, ToolDefinitionEntry>(
@@ -1169,7 +1157,12 @@ export class RuntimeBuilder {
 		this._toolPromptGuidelines = guidelines;
 		const runner = this.deps.getExtensionRunner();
 		const getExecutionContext = () => this._taskDirectories.executionContext;
-		const wrappedExtensionTools = wrapRegisteredTools(allCustomTools, runner, getExecutionContext);
+		const wrappedMemoryTools = wrapRegisteredTools(memoryTools, runner, getExecutionContext);
+		const wrappedExtensionTools = wrapRegisteredTools(
+			allCustomTools.filter((tool) => !memoryTools.includes(tool)),
+			runner,
+			getExecutionContext,
+		);
 		const wrappedBuiltInTools = wrapRegisteredTools(
 			Array.from(this._baseToolDefinitions.values())
 				.filter((definition) => isAllowedTool(definition.name))
@@ -1183,9 +1176,11 @@ export class RuntimeBuilder {
 			getExecutionContext,
 		);
 		const toolRegistry = new Map<string, AgentTool>();
-		// Both cross the guard boundary; extensions override built-ins, and SDK override replaces all built-ins.
-		const harnessTools = new Set<AgentTool>(this.deps.getBaseToolsOverride() ? [] : wrappedBuiltInTools);
-		for (const tool of [...wrappedBuiltInTools, ...wrappedExtensionTools]) {
+		// Extensions override built-ins; built-in memory tools keep harness ownership unless overridden.
+		const harnessTools = new Set<AgentTool>(
+			this.deps.getBaseToolsOverride() ? [] : [...wrappedBuiltInTools, ...wrappedMemoryTools],
+		);
+		for (const tool of [...wrappedBuiltInTools, ...wrappedMemoryTools, ...wrappedExtensionTools]) {
 			let bound = tool;
 			if (tool.name === "task_steps") bound = { ...tool, executionMode: "sequential" };
 			// SDK overrides may own remote or virtual backends. Only their explicit binder can admit them.
@@ -1246,12 +1241,7 @@ export class RuntimeBuilder {
 		}
 		for (const name of persistentAutoActivated) nextActiveToolNames.push(name);
 
-		// Strict UAC: the active profile is the COMPLETE grant, so a tool the profile names
-		// explicitly is itself a request for that tool — it must ACTIVATE from the registry even
-		// if the session never requested it. Without this, activation is only ever the requested
-		// defaults ∩ allow-list, and a profile granting non-default tools (a search-only profile's
-		// grep/find) yields an empty or truncated tool set on load and /reload. A blanket "*"
-		// stays grant-only: activation then still derives from the request/defaults above.
+		// Under strict UAC, explicitly named profile tools activate from the registry; "*" stays grant-only.
 		const explicitAllowPatterns = toolProfileFilter?.allow.filter((pattern) => pattern !== "*") ?? [];
 		if (explicitAllowPatterns.length > 0) {
 			const boundPatterns = new Set<string>();
@@ -2259,14 +2249,7 @@ export class RuntimeBuilder {
 		};
 	}
 
-	/**
-	 * Unified reload-gate quiescence check: refuses the caller's action (message-prefixed by
-	 * `action`) while the agent is streaming, is compacting, or ANY background work unit is still
-	 * registered in the in-process quiesce registry — background lanes (research/worker/
-	 * model-fitness), a context-scout run, or an isolated completion (see reload-blockers.ts). Every
-	 * live-op entry point below calls this so they refuse identically; this is a synchronous refusal
-	 * (not a wait/poll) — callers retry via the same coalescing `reload()` already provides.
-	 */
+	/** Synchronous reload quiescence check across streaming, compaction, and in-process background work. */
 	private _assertReloadQuiescent(action: string): void {
 		assertReloadQuiescent(this.deps.getAgentDir(), this.deps.isStreaming(), this.deps.isCompacting(), action);
 	}
@@ -2285,14 +2268,9 @@ export class RuntimeBuilder {
 			let previousShutdownStarted = false;
 			try {
 				await this.deps.getSettingsManager().reload();
-				// Re-derive the resource-profile tool filter from the freshly reloaded settings.
-				// Unlike skills/prompts/themes (which re-filter through the resource loader on every
-				// reload), the tool filter is held on the session, so without this a live edit to the
-				// active profile's tools allow/block — or switching the active profile — would not
-				// apply on /reload and allowed tools would stay missing.
+				// Re-derive the tool filter from the freshly reloaded settings generation.
 				this.deps.setToolProfileFilter(this.deps.profileFilter().deriveToolProfileFilter());
-				// Resource discovery must consume this exact settings generation. A second settings read here
-				// could combine profile state from one generation with resources from the next.
+				// Consume the same settings generation during resource discovery.
 				await writer.runCandidateCallback(previousRunner, () =>
 					this.deps.getResourceLoader().reload({
 						failOnExtensionErrors: true,

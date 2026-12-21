@@ -400,10 +400,22 @@ describe("ordinary work stop", () => {
 		expect(readOrdinaryStopJudgment({ ...reportAnswers, report_ready: { noul: 0.04 } }, edit)).toBe("unverified");
 		expect(
 			readOrdinaryStopJudgment(
-				{ ...reportAnswers, report_ready: { noul: 0.04 }, evidence_sufficient: { noul: 0.87 } },
+				{ ...reportAnswers, report_ready: { noul: 0.04 }, evidence_sufficient: { noul: 0.74 } },
 				edit,
 			),
 		).toBe("unverified");
+		expect(
+			readOrdinaryStopJudgment(
+				{ ...reportAnswers, report_ready: { noul: 0.04 }, evidence_sufficient: { noul: 0.75 } },
+				edit,
+			),
+		).toBe("actionable");
+		expect(
+			readOrdinaryStopJudgment(
+				{ ...reportAnswers, report_ready: { noul: 0.04 }, evidence_sufficient: { noul: 0.87 } },
+				edit,
+			),
+		).toBe("actionable");
 	});
 
 	it.each([
@@ -757,7 +769,7 @@ describe("ordinary stop canonical host evidence", () => {
 						role: "toolResult",
 						toolName: tool.name,
 						toolCallId: "read-report",
-						content: [{ type: "text", text: scenario === "omitted" ? "x".repeat(13_000) : "Report title" }],
+						content: [{ type: "text", text: scenario === "omitted" ? "x".repeat(25_000) : "Report title" }],
 						isError: false,
 						timestamp: 3,
 					});
@@ -1143,16 +1155,23 @@ describe("owner-confirmed reporting requirements", () => {
 				finalAnswerPresent: true,
 			},
 		};
-		const { judges, consult } = fulfilledJudge(verdict("missing", answered), 0.91);
+		const { judges, consult } = fulfilledJudge(verdict("missing", answered), 0.83);
 		expect(await judges.decideOrdinaryWorkStop(base, 0, signal)).toMatchObject({ responseMode: "answer_only" });
 		expect(await judges.decideOrdinaryWorkStop(base, ORDINARY_WORK_MAX_CONTINUATIONS, signal)).toBe("limited");
 		expect(
-			await fulfilledJudge(verdict("met", corrected), 0.92).judges.decideOrdinaryWorkStop(
+			await fulfilledJudge(verdict("met", corrected), 0.84).judges.decideOrdinaryWorkStop(
 				{ ...base, answer: corrected },
 				0,
 				signal,
 			),
 		).toBe("unverified");
+		expect(
+			await fulfilledJudge(verdict("met", corrected), 0.85).judges.decideOrdinaryWorkStop(
+				{ ...base, answer: corrected },
+				0,
+				signal,
+			),
+		).toBe("fulfilled");
 		consult.mockClear();
 		expect(await judges.decideOrdinaryWorkStop({ ...base, receiptSources: [] }, 0, signal)).toBe("unverified");
 		expect(consult).not.toHaveBeenCalled();

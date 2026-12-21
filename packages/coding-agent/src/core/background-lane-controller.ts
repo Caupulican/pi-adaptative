@@ -1485,7 +1485,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 					isMeteredSpend(this.previewWorkerModel() ?? this.deps.getModel(), this.deps.getModelRegistry()),
 			},
 			engineDeps: (cwd) => this._worktreeEngineDeps(cwd),
-			cwd: () => this.deps.getCwd(),
+			cwd: (event) => (event && this.githubWatches.repoRootFor(event.identity)) || this.deps.getCwd(),
 			sessionId: () => this.deps.getSessionId(),
 			aggregateDay: this.aggregateDay,
 			evidence: () => this._ciFailureEvidence,

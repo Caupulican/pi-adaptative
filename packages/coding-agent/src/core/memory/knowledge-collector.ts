@@ -33,6 +33,11 @@ import {
 import { EMPTY_CHANGE_DIGEST, type KnowledgeChangeDigest, withAppliedChange } from "./knowledge-announcement.ts";
 import { type KnowledgeCollectionClaim, knowledgeCollectionSourceIdentity } from "./knowledge-collection-journal.ts";
 import { extractKnowledgeCandidates, KnowledgeExtractionRefusal } from "./knowledge-extractor.ts";
+import {
+	MAX_PROPOSAL_EVIDENCE,
+	MAX_PROPOSAL_EVIDENCE_NOTE_CHARS,
+	MAX_PROPOSAL_EVIDENCE_REF_CHARS,
+} from "./knowledge-proposal-journal.ts";
 import { type KnowledgeRecord, type KnowledgeScope, knowledgeId, MAX_KNOWLEDGE_PAGE_SIZE } from "./knowledge-record.ts";
 import type { KnowledgeStore } from "./knowledge-store.ts";
 import type { KnowledgeReadSource } from "./knowledge-tool.ts";
@@ -917,6 +922,26 @@ export class KnowledgeCollector {
 						progress.applied++;
 						progress.changes = withAppliedChange(progress.changes, admitted);
 						if (admitted.action === "forget") return true;
+					} else if (admitted.code === "proposal_candidate" && candidate.change?.action === "remember") {
+						const change = candidate.change;
+						const offered = this.deps.store.proposals.offer({
+							project: change.scope === "project" ? this.deps.scope.project : "",
+							kind: change.kind,
+							origin: "owner-collection",
+							subject: change.subject,
+							key: change.key,
+							text: change.text,
+							evidence: change.evidence.slice(0, MAX_PROPOSAL_EVIDENCE).map((citation) => ({
+								ref: citation.source.slice(0, MAX_PROPOSAL_EVIDENCE_REF_CHARS),
+								note: citation.quote.slice(0, MAX_PROPOSAL_EVIDENCE_NOTE_CHARS),
+							})),
+						});
+						if (offered.status === "offered" || offered.status === "known") {
+							journal.acknowledge(claim, operation, "rejected");
+							progress.rejected++;
+						} else {
+							candidateHold = "evidence:proposal_queue_full";
+						}
 					} else if (admitted.retry === "never") {
 						journal.acknowledge(claim, operation, "rejected");
 						progress.rejected++;

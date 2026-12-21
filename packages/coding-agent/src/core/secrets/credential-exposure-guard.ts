@@ -781,7 +781,14 @@ function* toolCredentialAssessment(
 ): CredentialWalk<CredentialExposureAssessment> {
 	const base = yield* baseCredentialAssessment(toolName, args, paths, grepSkipsProtectedFiles);
 	if (base.kind !== "none") return base;
-	if (harnessTool && (toolName === "lookup" || toolName === "search" || toolName === "tool_search"))
+	if (
+		harnessTool &&
+		(toolName === "lookup" ||
+			toolName === "search" ||
+			toolName === "tool_search" ||
+			toolName === "execute" ||
+			toolName === "knowledge")
+	)
 		return { kind: "sections" };
 	const programSource = harnessTool ? callPrintsProgramSource(toolName, args) : undefined;
 	if (programSource === undefined) return base;

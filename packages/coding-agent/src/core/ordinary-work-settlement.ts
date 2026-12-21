@@ -206,7 +206,7 @@ export async function reviewOrdinaryWork(
 	const toolResults = evidence.messages.filter((message) => message.role === "toolResult");
 	const resultCount = toolResults.length;
 	const note =
-		"Only the listed receipts are evidence. Omitted results cannot establish success, failure, or missing work.";
+		"Earlier receipts were omitted for size and are summarized below; judge only the listed receipts and summary.";
 	const label = "Background reports from the matching producers:";
 	let available = ORDINARY_WORK_EVIDENCE_CHARS - note.length - label.length - 4;
 	const background: string[] = [];

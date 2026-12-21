@@ -1,15 +1,55 @@
+import { execFile } from "node:child_process";
+import { existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import type { AgentSession } from "../../core/agent-session.ts";
 import type { ActiveSessionContext, AgentSessionRuntimeResource } from "../../core/agent-session-runtime.ts";
 import type { CiStatusSource, CiStatusView } from "../../core/ci-status-view.ts";
+import type { CiFailureEvidenceReader } from "../../core/proactivity/act-ahead-record.ts";
+import type { GithubWatchReader } from "../../core/watches/github-watch-source.ts";
 import { IndependentObserverSet } from "../../kernel/observer-dispatch.ts";
 import { HostEventSessionResource } from "../host-event-session-resource.ts";
 import { createCiHostRuntime } from "./ci-host-event-source.ts";
+import { CI_WORKFLOW, sameCiWorkflow } from "./ci-provider.ts";
 import { type CiGitPaths, ciDiagnostic, readCiStatusView, resolveCiGitPathsAsync } from "./ci-status-record.ts";
 import { CiWorkflowTriggers } from "./ci-workflow-triggers.ts";
 import { createCiCommandPort } from "./github-actions-ci-provider.ts";
 import { GithubWatchHostReader } from "./github-watch-reader.ts";
 
 const STATUS_CACHE_MS = 1000;
+const MAX_MULTI_REPO_CHILDREN = 16;
+
+function discoverChildCiRepos(parentCwd: string): string[] {
+	try {
+		return readdirSync(parentCwd, { withFileTypes: true })
+			.filter((entry) => entry.isDirectory() && !entry.isSymbolicLink() && !entry.name.startsWith("."))
+			.map((entry) => join(parentCwd, entry.name))
+			.filter((dir) => existsSync(join(dir, ".git")) && existsSync(join(dir, ".github", "workflows", CI_WORKFLOW)))
+			.slice(0, MAX_MULTI_REPO_CHILDREN);
+	} catch {
+		return [];
+	}
+}
+
+function probeCommit(
+	root: string,
+	sha: string,
+	cache: Map<string, boolean | Promise<boolean>>,
+	onFound: () => void,
+): boolean | Promise<boolean> {
+	const key = `${root}\0${sha}`;
+	const known = cache.get(key);
+	if (known !== undefined) return known;
+	const pending = new Promise<boolean>((resolve) => {
+		execFile("git", ["cat-file", "-e", `${sha}^{commit}`], { cwd: root, timeout: 5_000 }, (err) => {
+			const found = !err;
+			cache.set(key, found);
+			if (found) onFound();
+			resolve(found);
+		});
+	});
+	cache.set(key, pending);
+	return pending;
+}
 
 /**
  * The interactive host owns process/network discovery and publishes only typed facts to the core.
@@ -27,50 +67,164 @@ export class CiSessionResource implements AgentSessionRuntimeResource, CiStatusS
 		this.events = new HostEventSessionResource({
 			openSink: (session, signal) => session.backgroundLanes.openHostEventSession(signal),
 			createSources: async (session, active, signal) => {
-				const paths = await resolveCiGitPathsAsync(active.sessionManager.getCwd(), signal);
+				const cwd = active.sessionManager.getCwd();
+				const paths = await resolveCiGitPathsAsync(cwd, signal);
 				signal.throwIfAborted();
 				this.setPaths(paths);
 				signal.addEventListener("abort", () => this.setPaths(undefined), { once: true });
-				// The session's typed GitHub watches read GitHub from its working directory while this resource runs.
 				const watches = session.backgroundLanes.githubWatches;
-				const commands = createCiCommandPort(active.sessionManager.getCwd(), onDiagnostic);
-				const reader = new GithubWatchHostReader(commands);
-				signal.addEventListener("abort", watches.provideReader(reader), { once: true });
-				// `proactivity.ciEvents: false` stops CI discovery (git reads and GitHub calls) for host events.
-				if (!paths || !active.services.settingsManager.getProactivitySettings().ciEvents) return [];
-				const runtime = await createCiHostRuntime({
-					cwd: active.sessionManager.getCwd(),
-					paths,
-					signal,
-					onDiagnostic,
-					// The commits the session's `ci` watches wait on are collected beside its tasks' subscriptions.
-					getSubscribedSubjects: () => [
-						...session.backgroundLanes.getHostEventSubjects(),
-						...reader.ciSubjects(watches.ciShas()),
-					],
-					subscribeSubjects: (listener) => {
-						const stops = [
-							session.backgroundLanes.subscribeOrchestrationStore(listener),
-							watches.subscribe(listener),
-							reader.subscribe(listener),
-						];
-						return () => {
-							for (const stop of stops) stop();
-						};
+				const ciEnabled = active.services.settingsManager.getProactivitySettings().ciEvents;
+				const attachRepo = async (
+					repoCwd: string,
+					repoPaths: CiGitPaths,
+					filterShas: (shas: readonly string[]) => readonly string[],
+					provideEvidence: (ev: CiFailureEvidenceReader) => () => void,
+					existing?: {
+						commands: ReturnType<typeof createCiCommandPort>;
+						reader: GithubWatchHostReader;
 					},
-					// GitHub routines need this same source, so they watch only a checkout with the CI workflow.
-					getGithubInterests: () => session.backgroundLanes.getGithubInterests(),
-					subscribeGithubInterests: (listener) => session.backgroundLanes.subscribeRoutineDefinitions(listener),
-					// Acting ahead reads a failed run's evidence through this source; core never imports the host.
-					provideFailureEvidence: (reader) => session.backgroundLanes.provideCiFailureEvidence(reader),
-				});
-				signal.throwIfAborted();
-				if (!runtime) return [];
-				const unsubscribe = runtime.subscribeStatus(() => this.notify());
-				signal.addEventListener("abort", unsubscribe, { once: true });
-				// The host arms a pushed commit's `ci` watch only when the workflow's triggers do not rule its run out.
-				signal.addEventListener("abort", watches.followCi(new CiWorkflowTriggers(commands)), { once: true });
-				return [runtime.source];
+				) => {
+					const repoCommands = existing?.commands ?? createCiCommandPort(repoCwd, onDiagnostic);
+					const repoReader = existing?.reader ?? new GithubWatchHostReader(repoCommands);
+					const runtime = await createCiHostRuntime({
+						cwd: repoCwd,
+						paths: repoPaths,
+						signal,
+						onDiagnostic,
+						getSubscribedSubjects: () => [
+							...session.backgroundLanes.getHostEventSubjects(),
+							...repoReader.ciSubjects(filterShas(watches.ciShas())),
+						],
+						subscribeSubjects: (listener) => {
+							const stops = [
+								session.backgroundLanes.subscribeOrchestrationStore(listener),
+								watches.subscribe(listener),
+								repoReader.subscribe(listener),
+							];
+							return () => {
+								for (const stop of stops) stop();
+							};
+						},
+						getGithubInterests: () => session.backgroundLanes.getGithubInterests(),
+						subscribeGithubInterests: (listener) => session.backgroundLanes.subscribeRoutineDefinitions(listener),
+						provideFailureEvidence: provideEvidence,
+					});
+					signal.throwIfAborted();
+					return runtime ? { runtime, repoCommands, repoReader } : undefined;
+				};
+				const followRepo = (
+					repoPaths: CiGitPaths,
+					repoCommands: ReturnType<typeof createCiCommandPort>,
+					repoReader: GithubWatchHostReader,
+				) => {
+					signal.addEventListener(
+						"abort",
+						watches.followCi(new CiWorkflowTriggers(repoCommands), {
+							root: repoPaths.root,
+							matchesIdentity: (identity) => {
+								const repo = repoReader.currentCiRepository();
+								return repo !== undefined && sameCiWorkflow(repo, identity);
+							},
+						}),
+						{ once: true },
+					);
+				};
+				if (paths) {
+					const commands = createCiCommandPort(cwd, onDiagnostic);
+					const reader = new GithubWatchHostReader(commands);
+					signal.addEventListener("abort", watches.provideReader(reader), { once: true });
+					if (!ciEnabled) return [];
+					const attached = await attachRepo(
+						cwd,
+						paths,
+						(shas) => shas,
+						(ev) => session.backgroundLanes.provideCiFailureEvidence(ev),
+						{ commands, reader },
+					);
+					if (!attached) return [];
+					signal.addEventListener(
+						"abort",
+						attached.runtime.subscribeStatus(() => this.notify()),
+						{ once: true },
+					);
+					followRepo(paths, attached.repoCommands, attached.repoReader);
+					return [attached.runtime.source];
+				}
+				const fallbackReader = new GithubWatchHostReader(createCiCommandPort(cwd, onDiagnostic));
+				const children = ciEnabled ? discoverChildCiRepos(cwd) : [];
+				if (children.length === 0) {
+					signal.addEventListener("abort", watches.provideReader(fallbackReader), { once: true });
+					return [];
+				}
+				const commitCache = new Map<string, boolean | Promise<boolean>>();
+				const ownsCommit = (root: string, sha: string) =>
+					probeCommit(root, sha, commitCache, () => watches.changed()) === true;
+				const repoEntries: Array<{ root: string; reader: GithubWatchHostReader }> = [];
+				const evidenceReaders: CiFailureEvidenceReader[] = [];
+				const sources = [];
+				for (const childDir of children) {
+					const childPaths = await resolveCiGitPathsAsync(childDir, signal);
+					signal.throwIfAborted();
+					if (!childPaths) continue;
+					const attached = await attachRepo(
+						childPaths.root,
+						childPaths,
+						(shas) => shas.filter((sha) => ownsCommit(childPaths.root, sha)),
+						(ev) => {
+							evidenceReaders.push(ev);
+							return () => {
+								const index = evidenceReaders.indexOf(ev);
+								if (index >= 0) evidenceReaders.splice(index, 1);
+							};
+						},
+					);
+					if (!attached) continue;
+					repoEntries.push({ root: childPaths.root, reader: attached.repoReader });
+					followRepo(childPaths, attached.repoCommands, attached.repoReader);
+					attached.repoReader.primeCiRepository();
+					sources.push(attached.runtime.source);
+				}
+				if (sources.length === 0) {
+					signal.addEventListener("abort", watches.provideReader(fallbackReader), { once: true });
+					return [];
+				}
+				signal.addEventListener(
+					"abort",
+					session.backgroundLanes.provideCiFailureEvidence(async (event, evSignal) => {
+						for (const ev of evidenceReaders) {
+							const found = await ev(event, evSignal);
+							if (found !== undefined) return found;
+						}
+						return undefined;
+					}),
+					{ once: true },
+				);
+				const compositeReader: GithubWatchReader = {
+					observe: (repo, items, obsSignal) => fallbackReader.observe(repo, items, obsSignal),
+					observeCi: async (sha, carried, obsSignal) => {
+						let owner = fallbackReader;
+						for (const entry of repoEntries) {
+							if (await probeCommit(entry.root, sha, commitCache, () => watches.changed())) {
+								owner = entry.reader;
+								break;
+							}
+						}
+						return owner.observeCi(sha, carried, obsSignal);
+					},
+					failedCiJob: async (identity, jobSignal) =>
+						(
+							repoEntries.find((entry) => {
+								const repo = entry.reader.currentCiRepository();
+								return repo !== undefined && sameCiWorkflow(repo, identity);
+							})?.reader ?? fallbackReader
+						).failedCiJob(identity, jobSignal),
+					runsCreatedSince: (repo, since, narrow, listSignal) =>
+						fallbackReader.runsCreatedSince(repo, since, narrow, listSignal),
+					releasedBefore: (repo, tag, since, relSignal) =>
+						fallbackReader.releasedBefore(repo, tag, since, relSignal),
+				};
+				signal.addEventListener("abort", watches.provideReader(compositeReader), { once: true });
+				return sources;
 			},
 		});
 	}

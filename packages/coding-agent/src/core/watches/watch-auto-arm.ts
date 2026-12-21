@@ -75,7 +75,7 @@ export interface AutoArmContext {
 /** The session's watches as the host arms them (`SessionWatchService`, for the session or a worker, telling the owner). */
 export interface WatchAutoArmPort {
 	/** How the host reads whether the checkout's CI workflow runs for a push, while its CI source follows the checkout (a `ci` watch is read from that source); undefined while it does not. */
-	ciTriggers(): CiPushTriggers | undefined;
+	ciTriggers(dir?: string): CiPushTriggers | undefined;
 	/** The host's reader of GitHub while it offers one: a run or a release watch is read through it, and what a call started is told apart through it from what was there before the call. */
 	github(): GithubWatchReader | undefined;
 	armingContext(): AutoArmContext;
@@ -643,7 +643,6 @@ export class WatchAutoArm {
 				planned.set(subject, { source, deadlineMs, ...(caveat === undefined ? {} : { caveat }) });
 		};
 		const leave = (source: GithubWatchSource, why: string) => unwatched.push(`${subjectOf(source)} (${why})`);
-		const ciTriggers = port.ciTriggers();
 		const reader = port.github();
 		const signal = AbortSignal.any([AbortSignal.timeout(DISPATCH_LISTING_TIMEOUT_MS), port.closing]);
 		if (call.pushes || call.releases)
@@ -665,12 +664,17 @@ export class WatchAutoArm {
 					continue;
 				}
 				let sha: string | undefined;
+				let resolvedDir: string | undefined;
 				for (const dir of [...call.pushDirs, this.deps.cwd()]) {
 					sha = await resolveCommit(dir, ref.revision);
-					if (sha) break;
+					if (sha) {
+						resolvedDir = dir;
+						break;
+					}
 				}
 				if (!sha) continue;
 				const source: GithubWatchSource = { type: "ci", sha };
+				const ciTriggers = port.ciTriggers(resolvedDir);
 				if (!ciTriggers) {
 					leave(source, NO_CI_SOURCE);
 					continue;

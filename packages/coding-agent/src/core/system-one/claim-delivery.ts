@@ -565,7 +565,9 @@ export function claimReceiptFilter(events: readonly ClaimReceiptEvent[]): {
 /** Format raw Jev choice/probability answers for evaluation ledger reasons. */
 export function formatAnswerReasons(answers: Readonly<Record<string, unknown>>): string[] {
 	return Object.entries(answers).map(([id, answer]) => {
-		const typed = answer as { choice?: unknown; confidence?: unknown } | undefined;
+		const typed = answer as
+			| { choice?: unknown; confidence?: unknown; probabilities?: Readonly<Record<string, unknown>> }
+			| undefined;
 		if (typeof typed?.choice === "string") {
 			const confidence =
 				typeof typed.confidence === "number" &&
@@ -574,7 +576,12 @@ export function formatAnswerReasons(answers: Readonly<Record<string, unknown>>):
 				typed.confidence <= 1
 					? typed.confidence.toFixed(2)
 					: "none";
-			return `${id} choice=${typed.choice} confidence=${confidence}`;
+			const rawProb = typed.probabilities?.[typed.choice];
+			const prob =
+				typeof rawProb === "number" && Number.isFinite(rawProb) && rawProb >= 0 && rawProb <= 1
+					? rawProb.toFixed(2)
+					: undefined;
+			return `${id} choice=${typed.choice}${prob === undefined ? "" : ` P=${prob}`} confidence=${confidence}`;
 		}
 		return `${id} P=${probabilityText(answer)}`;
 	});

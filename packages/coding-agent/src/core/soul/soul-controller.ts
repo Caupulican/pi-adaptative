@@ -166,12 +166,7 @@ function block(reason: string): BeforeToolCallResult {
 	return { block: true, reason: reason.slice(0, MAX_BLOCK_REASON_CHARS) };
 }
 
-/**
- * The whole document a `write` or `edit` call would leave in the file, or why it cannot be judged. A `write` carries it
- * inline. An `edit` is applied to the current text by the edit tool's own planner (`planEditsToNormalizedContent`,
- * `applyEditMatchPlanToSource`), so the screen and the review judge exactly what the file will hold, name and body
- * together. An edit that does not apply is left to the edit tool, which fails it with its own message.
- */
+/** Computes the resulting document for a `write` or `edit` call on `soul.md`. */
 function resultingDocument(
 	toolName: string,
 	args: Record<string, unknown>,
@@ -194,15 +189,7 @@ function resultingDocument(
 	}
 }
 
-/**
- * Everything the harness does with `<agentDir>/soul.md` after the prompt is built: the gate that screens and has System
- * One review the root agent's writes, the owner's edit, review and restore, and the history both write into.
- *
- * Every write passes the deterministic screen (`checkSoulText`). Only an agent write is also judged by the soul-review
- * program, and only while System One is configured; an owner write is the owner's authority and skips the judgment.
- * While System One is configured, an agent write or change is never taken in unreviewed: when its review fails or times
- * out it is held (a write is not written, a change on disk is not accepted) and reviewed again when System One answers.
- */
+/** Manages `<agentDir>/soul.md` screening, System One review, owner editing, holds, and versioned history. */
 export class SoulController {
 	private readonly deps: SoulControllerDeps;
 	private readonly historyStore: SoulHistory;
@@ -285,13 +272,7 @@ export class SoulController {
 		this.persistHold();
 	}
 
-	/**
-	 * Keeps what is unreviewed on disk across a session that ends without `close()`: the change a failed review holds, or
-	 * the revert a refused lock deferred. A hold is written when it begins and removed when it settles; without it the
-	 * next session would take the file as it finds it, and an unreviewed agent write would become the accounted text. A
-	 * held write is not on disk and is only lost with the session. Two sessions of one agent directory holding at once
-	 * keep the later hold. A hold that cannot be kept is said in plain words.
-	 */
+	/** Persist unreviewed on-disk changes or deferred reverts in `held.json` across unclean exits. */
 	private persistHold(): void {
 		const awaiting = this.heldChange;
 		const verdict = this.heldVerdict;
@@ -320,11 +301,7 @@ export class SoulController {
 		}
 	}
 
-	/**
-	 * Takes up the hold an earlier session left (`SoulWatch` already baselined on the text before it): an unreviewed text
-	 * is held for review again, a deleted file is put back by its deferred revert, and a hold for a revision the file no
-	 * longer has is dropped (what changed it since is the owner's).
-	 */
+	/** Restore a hold left by a previous session. */
 	private resumeHold(read: SoulHoldRead): void {
 		if (read.kind === "none") return;
 		if (read.kind === "unreadable") {
@@ -426,15 +403,7 @@ export class SoulController {
 		};
 	}
 
-	/**
-	 * Admission of a root tool call: the file is reconciled with the accounted revision before the call can touch it. A
-	 * difference with no other call running happened between calls, so it is the owner's (adopted, not judged). While
-	 * another call runs, a difference may be its write and is left to settlement. A call refused after admission leaves at
-	 * its invocation cleanup; entries older than the longest plausible call are dropped as well, for a caller that passes
-	 * no cleanup, so a call that never settles cannot hold the check off. A held change the
-	 * owner's accounting moved past, or one the file moved off between calls, is dropped first (owner priority); a held
-	 * review is retried here at most every {@link HELD_RETRY_SPACING_MS}, never awaited.
-	 */
+	/** Reconcile `soul.md` before a root tool call starts; idle diffs are adopted as owner edits. */
 	private admit(call: AgentToolCall): void {
 		const now = Date.now();
 		const restart = this.restartNotice;
@@ -460,22 +429,7 @@ export class SoulController {
 		if (now - this.lastRetryAt >= HELD_RETRY_SPACING_MS) this.retryHeld();
 	}
 
-	/**
-	 * The tool gate for the root agent's `write` and `edit` calls on `soul.md`: the deterministic screen on every such
-	 * write, then the System One judgment while System One is configured. Outcomes: all good allows (and replaces a held
-	 * write, whose text is kept as `withheld`; the owner is told at settlement whether the newer write landed); an adverse
-	 * answer blocks with its codes; an unsettled answer blocks with "simplify the text" and the same text gets one retry;
-	 * an evaluation that fails or times out blocks the call, holds the text (replacing an older held one) and tells the
-	 * owner once per episode: the harness reviews it again when System One answers and writes it itself if the review
-	 * allows it. A review the call's own abort cancelled blocks and holds nothing. An engine that can never run the review,
-	 * or System One configured with no engine bound, refuses the write and tells the owner it is a configuration fault.
-	 * Only while System One is not configured (turned off, or never set up) is a non-empty write taken unreviewed. After close no
-	 * soul.md write is taken.
-	 *
-	 * `registerCleanup` is the invocation's end: it runs when the call is refused (by this gate or a later one), abandoned
-	 * or finalized. A call that never reaches settlement leaves {@link running} there, so it cannot hold changes off as
-	 * its own after it ended.
-	 */
+	/** Gate root `write`/`edit` calls on `soul.md` via deterministic screen and System One review. */
 	async checkWrite(
 		call: AgentToolCall,
 		args: unknown,
@@ -607,26 +561,7 @@ export class SoulController {
 		return undefined;
 	}
 
-	/**
-	 * The check after every tool call of the root agent, which makes the gate complete: whatever wrote `soul.md`, the
-	 * file is reconciled with the last revision the harness accounted for (one `stat`; the text is read and hashed only
-	 * when the stamp moved). Every call reconciles at admission, so a difference found there happened between calls and
-	 * is adopted as the owner's (no judgment, no revert). A difference found here, relative to that baseline, happened
-	 * while calls were running and is attributed to them: to this call, or to a parallel sibling whose change is seen
-	 * first (whichever settles first reports it). It is judged like a gated write, on the revision observed:
-	 * - an allowed gated write is recorded from the text on disk once its call succeeded;
-	 * - any other change goes through the deterministic screen and, while System One is configured, the soul review; if
-	 *   it fails either, the accounted-for text (for a gated write whose text another writer replaced: the reviewed text)
-	 *   is written back, a typed `reverted` entry is recorded, the owner is told and the model gets a notice; a review
-	 *   that fails or times out holds the change (`AwaitingReview`): it stays on disk, is neither adopted nor recorded,
-	 *   and is reviewed again when System One answers; after close no review starts (one in flight is aborted) and the
-	 *   change is reverted instead, its text kept as `withheld`, since nothing would review it later;
-	 * - a deletion is put back the same way, as a `removed` entry.
-	 * A verdict holds for one revision only. It is committed under the soul lock after the file is read again; if the
-	 * file moved during the review the verdict is discarded and the new revision is reconciled the same way (a bounded
-	 * number of times, then adopted with a warning). Returns the notice for the tool result when something was reverted.
-	 * The offending text is on disk from its write until it is reverted.
-	 */
+	/** Reconcile `soul.md` after every root tool call, reverting unauthorized or failed-review changes. */
 	settleWrite(call: AgentToolCall, succeeded: boolean): Promise<string | undefined> {
 		return this.serialized(() => this.settle(call, succeeded));
 	}
@@ -1050,14 +985,7 @@ export class SoulController {
 		this.deps.observeHarnessNoticeOrWarn("soul-review", () => ({ scope, state }));
 	}
 
-	/**
-	 * The session ends: nothing is reviewed after it (reviews in flight are aborted, later settlements start none), and,
-	 * while System One is configured, no unreviewed agent text stays on disk. A held write is kept as a `withheld` history
-	 * entry. A change on disk no review settled (the held change, or a newer revision while calls still run) is reverted
-	 * to the accounted text with its text kept as `withheld`; a running call's allowed write landing is left to its
-	 * settlement, and a change no call can have made is the owner's. When the soul lock is held elsewhere the change
-	 * stays on disk with a warning. Nothing held is applied by a later session.
-	 */
+	/** Abort pending reviews and revert unreviewed agent edits on session close. */
 	close(): void {
 		if (this.closed) return;
 		try {
@@ -1123,12 +1051,7 @@ export class SoulController {
 		return this.verdictAction(text, standing, restoreTo, { kind: "accept", reviewer: "unreviewed" });
 	}
 
-	/**
-	 * Runs `action` under the soul lock, only if the file still is the revision the verdict was made on, and accounts for
-	 * the file as `action` left it: the text, digest and stamp advance together, after the history entry. `stale`: the
-	 * file is not the observed revision (nothing was written or advanced). `deferred`: the lock stayed held elsewhere
-	 * (nothing was written or advanced either; the caller owns the obligation).
-	 */
+	/** Run `action` under the soul lock only if `observed` still matches the file digest. */
 	private commit(
 		observed: SoulRevision,
 		action: () => string | undefined,
@@ -1172,13 +1095,7 @@ export class SoulController {
 		}
 	}
 
-	/**
-	 * Finishes a verdict the lock refused, before anything else is accounted for. Its authority is the exact revision it
-	 * was made on and the accounting baseline it was made against: if the file is a newer revision, or an owner save
-	 * advanced the accounting, it is dropped (owner priority). Otherwise the commit is tried again; after
-	 * {@link MAX_DEFERRED_ATTEMPTS} tries or {@link DEFERRED_TTL_MS} the revision is adopted with a warning and a typed
-	 * `unresolved` entry, so no obligation outlives its bound. Returns the notice of a revert that completed.
-	 */
+	/** Retry a lock-deferred verdict while its revision and owner baseline still match. */
 	private resolveDeferred(): string | undefined {
 		const deferred = this.deferred;
 		if (!deferred) return undefined;
@@ -1267,13 +1184,7 @@ export class SoulController {
 		}
 	}
 
-	/**
-	 * Puts the accounted-for text back (or removes a file that did not exist), records it as `event`, and tells the owner.
-	 * Ordered so a crash leaves a usable state: the text to restore is stored as a version first, then the file is
-	 * replaced atomically, then the history entry is appended. A crash after the replace leaves the right file and no
-	 * entry for it (the next write records it as a baseline); a crash before it leaves the offending file, which the
-	 * next load screens and the next session treats as the starting state.
-	 */
+	/** Restore `restoreTo` (or delete if undefined), record history, and warn the owner. */
 	private revert(restoreTo: string | undefined, event: "reverted" | "removed", message: string): string {
 		if (restoreTo !== undefined) this.historyStore.keep(restoreTo);
 		if (restoreTo === undefined) {
@@ -1305,12 +1216,7 @@ export class SoulController {
 		});
 	}
 
-	/**
-	 * Every history read-modify-write goes through the soul lock, because the history file is rewritten whole and its
-	 * versions pruned: an unlocked writer could drop a concurrent entry and delete its version. Inside a locked
-	 * operation it runs directly; outside, it takes the lock, and when the lock stays held elsewhere the entry is kept
-	 * (bounded) and written by the next locked operation instead of being lost.
-	 */
+	/** Persist a history entry under the soul lock, deferring if locked elsewhere. */
 	private recordAudit(input: HistoryRecord): void {
 		if (this.withLock(() => this.historyStore.record(input)).held) return;
 		this.deferredAudit.push(input);
@@ -1318,14 +1224,7 @@ export class SoulController {
 		this.deps.emitWarning("soul.md history is locked by another session; the entry is written at the next chance.");
 	}
 
-	/**
-	 * An owner write, or the harness writing a reviewed held agent write. `basedOn` is the revision the writer started
-	 * from (the text the panel was opened on, the file a held write was proposed on): the write is refused when the file
-	 * is no longer that text, so a competing change is never replaced unseen. `accountedOnly` (a held write) also refuses
-	 * a file that is not the accounted revision, so a change no settlement judged yet is never replaced either. The check
-	 * and the replace happen under the soul lock; the text is stored, then the file replaced, then the entry appended, and
-	 * the accounting advances to the bytes actually written. An owner write counts as an owner change.
-	 */
+	/** Write screened soul text under lock when optional `basedOn` preconditions still match. */
 	private write(
 		text: string,
 		author: SoulAuthor,

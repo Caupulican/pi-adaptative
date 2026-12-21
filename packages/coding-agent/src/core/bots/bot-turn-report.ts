@@ -59,13 +59,7 @@ function readingKey(usage: Usage): string[] {
 	].map(String);
 }
 
-/**
- * The charge of what the session spent between its cumulative usage readings `from` and `through` (each field of
- * `through` at or past `from`'s): undefined when the session has no model or spent nothing reportable between them.
- * Its report id is derived from the range it covers (the session, the instance of its file, and every field of both ends),
- * so the same range is always the same charge, and a file created again under the same id never repeats an earlier one's; the report names the range's end, so the root holds how far the charges reach, and `recordedAt`,
- * when the range was fixed: the day it counts on, in whichever root's file holds it.
- */
+/** Derives a charge for cumulative usage between `from` and `through`, keyed deterministically by range. */
 export function botTurnCharge(
 	agentId: string,
 	session: Pick<BotTurnAccountingSession, "model" | "sessionId">,
@@ -99,24 +93,13 @@ export function botTurnCharge(
 	};
 }
 
-/**
- * The metered part of a charge costing `usage` (`BotChargeReport.meteredUsd`) when the shares the session's records hold
- * past the last charge's entry read `past` (`sharesPastEntry`): their metered part, each share read once, when it is first
- * charged, so a share charged before is never read again under the models and billing of now (a worker's attempt that
- * moved or left the projection, a subscription logged in or out); and the part of the charge's cost they do not explain
- * (a history that loaded after its shares were passed, a range that reached a share's cost only now), as metered, which is
- * never laxer; at most the charge's cost. With no entry known charged (an earlier build's ledger, a watermark read back),
- * every share is past it: as much of the charge as the session spent metered at all.
- */
+/** Metered share of a charge given `past` shares recorded after the last charge entry. */
 export function botChargeMeteredPart(usage: Usage, past: Pick<SharesPastEntry, "usd" | "meteredUsd">): number {
 	const cost = usage.cost.total;
 	return Math.min(cost, past.meteredUsd + Math.max(0, cost - past.usd));
 }
 
-/**
- * The words of the newest assistant message that has any, written at or after `since`: the outcome of the turn that
- * began then. Read by time, so a compaction during the turn does not hide its answer.
- */
+/** Newest assistant message text written at or after `since`. */
 export function lastAssistantText(messages: readonly AgentMessage[], since: number): string {
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
@@ -133,75 +116,27 @@ export function lastAssistantText(messages: readonly AgentMessage[], since: numb
 
 /** Where one bot session's turns report: the root's cost view, the store's outcome, and the owner's warnings. */
 export interface BotTurnAccountingPorts {
-	/**
-	 * Delivers a charge to the cost view of the root the bot answers now, once per report id: `persisted` once the root's
-	 * file holds it (`deliverSpawnedUsageReceipt`). Throws a failure to record it.
-	 */
+	/** Deliver a charge once per report id; throws on failure. */
 	charge(usage: Usage, report: BotChargeReport): SpawnedUsageReceiptDisposition;
-	/**
-	 * How far the roots of the process hold the charges of file instance `instance` of bot session `sessionId` in the
-	 * files written since `since` (ms since the epoch), the charges they hold unwritten and the files that could not be
-	 * read (`botChargesHeld`); rejects when no root answers.
-	 */
+	/** Check which charges for `instance`/`sessionId` are held in roots written since `since`. */
 	chargesHeld(sessionId: string, instance: string, since: number): Promise<BotChargesHeld>;
-	/** Calls `listener` with the charges the answering root's file holds as each of its writes lands; returns the unsubscribe. */
+	/** Subscribe to persisted charge report ids on answering roots. */
 	chargesPersisted(listener: (rootSessionId: string, reportIds: readonly string[]) => void): () => void;
-	/** The session of the root the bot answers now; none when no root session hosts it (the daemon, whose ledger holds its charges). */
+	/** Current answering root session id, if any. */
 	rootSessionId(): string | undefined;
-	/**
-	 * Whether the root the bot answers now keeps a session file: one that keeps none (`--no-session`, an in-memory SDK
-	 * session) holds a charge as it holds its own spend, only while it lives: the charge is settled when it takes it.
-	 */
+	/** Whether the answering root persists a session file. */
 	rootKeepsFile(): boolean;
-	/**
-	 * A charge was not recorded: the owner is told why, once until a charge reaches the root again (it is delivered again
-	 * with the next charge).
-	 */
+	/** Warn once per outage when a charge cannot be recorded. */
 	chargeNotRecorded(reason: string): void;
-	/**
-	 * A read-back read roots' files or directories as holding none of the session's charges (they could not be read): the
-	 * owner is told of each once per session load, once the watermark read back is adopted, the first ones by name
-	 * (`named`) and the rest counted (`more`); the ranges they hold may be charged again.
-	 */
+	/** Report unreadable root files/directories encountered during charge read-back. */
 	chargesUnread(named: readonly BotChargeUnread[], more: number): void;
-	/**
-	 * How far the root holds the session's charges could not be marked in its transcript (`BotChargeMark`): the owner is
-	 * told why, once until a mark is kept again.
-	 */
+	/** Warn once when a `BotChargeMark` cannot be written. */
 	markNotKept(reason: string): void;
 	/** Records a turn's last words as the bot's outcome: its roster summary, reply identity, and unread mark. */
 	outcome(summary: string, replyId?: string): void;
 }
 
-/**
- * One bot session's spend and turns as its host counts them. The charge follows the session's recorded cumulative usage
- * (`getDurableCumulativeUsage`: never the System One usage not recorded yet), not its turns: what the session spent past
- * the watermark of its spend ledger (`BotChargeState`) is charged at each turn end and each time the session's usage
- * grows (a worker's usage receipt), so spend that lands between turns, a compaction between runs, or a turn cut by a crash
- * is charged once, whenever it lands. The watermark only moves forward, field by field: a reading short of it in some field
- * (a history still loading, or one whose load failed) charges only the fields that passed it, and the rest once the
- * reading reaches past it, so nothing is charged twice and nothing is dropped. Each charge fixes its range first: the
- * charge (its usage, the report id its range derives, the range's end and when it was fixed, and the metered part of its
- * cost, each share read once, as it is first charged, past the last charge's entry, `botChargeMeteredPart`) joins the ledger's pending
- * charges and the watermark moves to the range's end, in one write, before the charge is delivered; it leaves the pending
- * charges once the root's file holds it, either at once or when the root's write lands (a root holds a charge unwritten
- * until it writes its file; a root that keeps no file holds it as it holds its own spend, for as long as it lives, so the
- * charge is settled when it takes it and counts nowhere once that root ends). Every charge delivers the pending
- * ones again first, in order, so a range a root lost is appended again before any later one; the root's report-id index
- * keeps one it holds from being appended twice, and its readers take each charge's range (`from` to `through`) once
- * however often and wherever it is recorded (`ChargedRanges`). At each turn's end and at the session's close, how far the
- * root's files hold the session's charges is marked in the bot's own transcript (`BotChargeMark`). Ranges reach the root
- * in order: while an earlier one fails to be delivered, later ones are fixed and wait behind it. A reopen delivers the
- * pending charges again under their own ids. A session the ledger holds no watermark for (a new bot, a new session
- * file or one created again under the same id: each file instance has a watermark of its own, `botSessionInstance`; a
- * ledger whose watermark was lost) never starts one at what it spent: a session that recorded no reportable usage
- * starts at zero (none of its spend can have been charged), any other at the furthest of how far the roots' files hold its
- * charges (`botChargesHeld`), its transcript's mark, what it had recorded when a record of the daemon's charges was set
- * aside (`BotChargesHeld.lostBefore`), and the ledger's pending charges of it, the charges a live root holds
- * unwritten taken back as pending; nothing is charged until that read-back lands. The turn's last words written since its
- * start are its outcome, reported once per turn on the boundary every per-turn count of the session reads
- * (`observeSessionTurns`).
- */
+/** Tracks one bot session's cumulative spend via monotonic per-instance watermarks and ordered pending-charge delivery. */
 export class BotTurnAccounting {
 	private readonly agentId: string;
 	private readonly session: BotTurnAccountingSession;
