@@ -36,15 +36,18 @@ export function reuseRefusal(
 /** The placed-worker line, which says so when the harness moved the task off an incompatible worker. */
 export function reuseAcceptedMessage(input: {
 	agentId: string;
-	record?: { agentId?: string; laneId?: string };
+	record?: { agentId?: string; laneId?: string; modelRef?: string; thinkingLevel?: string };
 	waiting?: string;
 	routedFrom?: string;
 }): string {
 	const lane = `(lane ${input.record?.laneId ?? "queued"}${input.waiting ? `; ${input.waiting}` : ""})`;
+	const model = input.record?.modelRef
+		? `; effective model ${input.record.modelRef}, thinking ${input.record.thinkingLevel ?? "unknown"}`
+		: "";
 	const reroute = input.routedFrom
 		? `; the harness rerouted it from worker ${input.routedFrom}, which could not take those options`
 		: "";
-	return `worker ${input.record?.agentId ?? input.agentId} accepted this task with its own admitted binding ${lane}${reroute}`;
+	return `worker ${input.record?.agentId ?? input.agentId} accepted this task with its own admitted binding ${lane}${model}${reroute}`;
 }
 
 /** True when the refusal only says the named worker's options did not fit, so the work is still startable. */

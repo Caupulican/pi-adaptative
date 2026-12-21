@@ -298,8 +298,12 @@ function formatRecord(
 ): FormattedRecordResult {
 	const builder = new RecordTextBudgetBuilder(maxRecordBytes);
 	const boundedLaneId = record.laneId.slice(0, MAX_WORKER_CONTROL_ID_CHARS);
+	const agentTag =
+		record.agentId && record.agentId !== record.laneId
+			? ` (agent ${record.agentId.slice(0, MAX_WORKER_CONTROL_ID_CHARS)})`
+			: "";
 	const headerLines: string[] = [
-		`${boundedLaneId}: ${formattedRecordStatus(record)}${formatDelegateStatusLive(record)}`,
+		`${boundedLaneId}${agentTag}: ${formattedRecordStatus(record)}${formatDelegateStatusLive(record)}`,
 	];
 	if (record.reasonDetail)
 		headerLines.push(
@@ -815,7 +819,10 @@ export function executeDelegateStatusAction(
 		};
 	}
 
-	const recentRecords = records.slice(-10);
+	const recentRecords = [
+		...records.filter((record) => isActiveLaneStatus(record.status)),
+		...records.filter((record) => !isActiveLaneStatus(record.status)).slice(-10),
+	];
 	const recentLaneIds = new Set(recentRecords.map((record) => record.laneId));
 	const queued = records.filter((record) => record.status === "queued").length;
 	const running = records.filter((record) => record.status === "running").length;

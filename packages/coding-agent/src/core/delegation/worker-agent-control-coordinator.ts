@@ -180,9 +180,7 @@ export interface WorkerAgentControlCoordinatorOptions extends WorkerAgentWaitOpt
 	captureReceiptOrigin?(): WorkerReceiptOrigin;
 	/** The origin of the root's run in progress: a message the root writes now carries its third party's words. */
 	getRunTurnOrigin?(): TurnOriginRecord | undefined;
-	/** Mirrors `WorkerNotificationCoordinator.noteAttemptOwnerEpoch` -- called only when
-	 * `prepareAgentTurn` reports `created: true`, never for a replayed control message returning an
-	 * attempt that may predate the current process. */
+	/** Mirrors `WorkerNotificationCoordinator.noteAttemptOwnerEpoch` — called only when `prepareAgentTurn` reports `created: true`. */
 	noteAttemptOwnerEpoch?(attemptId: string, ownerEpoch: number): void;
 	/** How long an interrupted worker gets to reach a request boundary and report. */
 	haltReportDeadlineMs?(): number;
@@ -628,8 +626,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 	): { started: boolean; steering: boolean; messageId: string; record?: LaneRecord; skipReason?: string } {
 		rejectGenericReplyOptions(options);
 		if (this.activityForAgent(agent) === "active") {
-			// A delegation's words are queued as a follow-up, never a steer: the live turn reads them only when it would stop
-			// (its follow-up read), inside that turn; words no turn read start one of their own, filed under that delegation.
+			// Queue delegated messages as follow-ups so live turns finish their scope first.
 			const delegated =
 				options.delegationObjectiveId !== undefined ||
 				this.senderTurn(options.senderAgentId)?.objectiveId !== undefined;
@@ -649,7 +646,14 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 					skipReason: "worker_message_already_finalized",
 				};
 			}
-			return { started: false, steering: !delegated, messageId: queued.messageId };
+			const activeAttempt = this.latestAgentAttempt(agent);
+			const activeRecord = activeAttempt ? this.options.getLifecycle().getRecord(activeAttempt.taskId) : undefined;
+			return {
+				started: false,
+				steering: !delegated,
+				messageId: queued.messageId,
+				...(activeRecord ? { record: activeRecord } : {}),
+			};
 		}
 		if (agent.status !== "registered") {
 			return unstartedTask(`agent_${agent.status}`);
@@ -678,8 +682,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			throw new Error(
 				"A goal cannot start an untagged new task on an existing worker; use a goal-scoped follow-up.",
 			);
-		// Bounded ids only: what rides the durable mailbox must survive a restart without carrying a
-		// copy of the goal state, whose own durable objective is admitted below before the message is.
+		// Keep bounded goal ids only; the durable objective is synchronized below before enqueueing.
 		const { goal, ...correlation } = options.newTask ?? {};
 		const task = normalizeAgentTurnTask(
 			options.dependsOnTaskIds,
@@ -689,9 +692,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			const messageId = workerAgentMessageId(this.options.parentSessionId, options.idempotencyKey);
 			const admittedOwner = admittedSpecialistForControlMessage(this.runtimeSnapshot(), messageId);
 			if (admittedOwner && admittedOwner !== agent.agentId) {
-				// This caller turn already admitted work on another specialist; re-aiming it here would
-				// silently start different work under a receipt that means something else. No message id
-				// is returned: nothing was accepted into THIS specialist's mailbox.
+				// Reject replay targeting a different specialist without returning a message id.
 				return unstartedTask("worker_task_replay_target_conflict");
 			}
 			const replay = this.replayWorkerAgentTask(agent.agentId, message, options.idempotencyKey, messageId, task);
@@ -708,8 +709,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		if (this.options.isSpecialistSettled?.(agent.agentId) === false) {
 			return unstartedTask(this.cleanupPendingSkipReason(agent.agentId));
 		}
-		// A turn this host does not own (the parent's) is pending first on this agent: the agent is the parent's until that
-		// turn runs, so nothing is queued behind it here.
+		// Defer to parent when it owns an earlier pending turn on this agent.
 		const runsControlMessage = this.options.runsControlMessage;
 		if (
 			runsControlMessage &&
@@ -753,8 +753,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 				);
 			}
 			this.assertAttemptDependencyIdentity(attempt, task.dependsOnTaskIds ?? []);
-			// Require both durable intent (including new work vs continuation) and the task's actual
-			// correlation. A pruned message still has its receipt. Missing evidence cannot prove a replay.
+			// Require matching durable intent and correlation; missing evidence cannot prove a replay.
 			if (
 				this.getMailbox(agentId).matchesControlIntent(messageId, { content: message, task }) !== true ||
 				!this.hasMatchingNewTaskCorrelation(attempt, task.newTask)
@@ -814,10 +813,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 				message,
 				options,
 				task,
-				// The goal's acceptance criteria are durable orchestration state that an accepted message
-				// needs on recovery, so they are still written BEFORE the message. The mailbox calls this
-				// only once it has ruled out every deterministic refusal (bounds, replay identity, pending
-				// capacity, encoded-byte admission), so a refused start no longer leaves a new objective.
+				// Persist goal state before the message once deterministic mailbox refusals have passed.
 				newTaskGoal || newTask?.objectiveRouteOrigin
 					? () => {
 							const lifecycle = this.options.getLifecycle();
@@ -876,8 +872,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			attempt.dispatch.controlForkMode === newTask.controlForkMode &&
 			isDeepStrictEqual([...(attempt.dispatch.requirementIds ?? [])], [...(newTask.requirementIds ?? [])]) &&
 			isDeepStrictEqual([...task.acceptanceCriterionIds], [...(newTask.acceptanceCriterionIds ?? [])]) &&
-			// The selected resources are part of the same declaration; a different selection is
-			// different work even when goal and requirements match.
+			// Different resource selections are distinct work even when goal/requirements match.
 			isDeepStrictEqual([...attempt.dispatch.resourcePointerIds], [...(newTask.resourcePointerIds ?? [])]) &&
 			isDeepStrictEqual(attempt.dispatch.knowledgeReferences ?? [], newTask.knowledgeReferences ?? []) &&
 			isDeepStrictEqual(attempt.dispatch.subscriptions ?? [], newTask.subscriptions ?? [])
@@ -964,15 +959,13 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 				normalizeWorkerHaltReason(options.message),
 				this.options.haltReportDeadlineMs?.() ?? DEFAULT_WORKER_DELEGATION_HALT_REPORT_DEADLINE_MS,
 				() => {
-					// The worker is inside something that outlived the deadline. Its state is retained; the
-					// parent hears about the cancellation through the same terminal handoff.
+					// Deadline elapsed; cancel the lane so the parent receives the terminal handoff.
 					const reason = options.deadlineCode ?? "interrupt_report_deadline";
 					this.options.abortLane(laneId, reason);
 					try {
 						this.options.cancelLane(laneId, reason);
 					} catch (error) {
-						// This runs on a timer, where a throw escapes as an uncaught exception that no owner can
-						// act on. The abort above was already signalled; report why the durable cancel did not commit.
+						// Timer callback cannot throw uncaught; report durable cancel failure after abort.
 						this.options.warn?.(
 							`Worker ${laneId} halt deadline cancellation failed after its abort: ${error instanceof Error ? error.message : String(error)}`,
 						);
@@ -1006,6 +999,14 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		scope: WorkerAgentControlScope = {},
 	): { started: boolean; record?: LaneRecord; skipReason?: string; waitReason?: string } {
 		const { attempt } = this.controlledAgentAttempt(agentId, scope);
+		if (attempt && (attempt.status === "running" || attempt.status === "queued" || attempt.status === "leased")) {
+			const activeRecord = this.options.getLifecycle().getRecord(attempt.taskId);
+			return {
+				started: false,
+				...(activeRecord ? { record: activeRecord } : {}),
+				skipReason: "agent_already_running",
+			};
+		}
 		if (attempt?.status !== "suspended") return { started: false, skipReason: "agent_not_suspended" };
 		const record = this.options.getLifecycle().getRecord(attempt.taskId);
 		if (!record) return { started: false, skipReason: "orchestration_projection_missing" };
@@ -1387,8 +1388,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		}
 		const receiptOrigin = this.runtimeSnapshot().attempts[args.terminalAttemptId]?.dispatch.receiptOrigin;
 		const turnOrigin = this.senderTurnOrigin(args.childAgentId, args.terminalAttemptId);
-		// A nested child's handoff belongs to the goal it ran for: the leader's turn that reports it is that goal's turn, not
-		// the session's, and a steer would be absorbed into a turn that may not be the goal's.
+		// Keep nested child handoffs scoped to the goal they ran for.
 		const delegationObjectiveId = this.delegationOfAttempt(args.terminalAttemptId);
 		this.assertGoalContinuation(parent.agentId, delegationObjectiveId);
 		// Admitted as every send is: an idle parent holds no claim on its project conversation, and its mailbox needs one.

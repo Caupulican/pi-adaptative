@@ -628,10 +628,11 @@ function selectModelBinding(
 
 /** The role a worker runs as when the caller names none: an authored role, else the base profile's, else what the grant makes it. A `readOnly` worker cannot change files, so it explores and reports; judging it as an implementer is what made supervision call a healthy review "stalled". */
 export function defaultWorkerRole(
-	authority: Pick<WorkerDelegationAuthorityRequest, "role" | "readOnly"> | undefined,
+	authority: Pick<WorkerDelegationAuthorityRequest, "role" | "readOnly" | "shellReadOnly" | "readPaths"> | undefined,
 	base?: Pick<ResolvedWorkerProfile, "profile">,
 ): WorkerRole {
-	return authority?.role ?? base?.profile.role ?? (authority?.readOnly ? "explorer" : "implementer");
+	const constrainedRead = authority?.readOnly || authority?.shellReadOnly || authority?.readPaths !== undefined;
+	return authority?.role ?? base?.profile.role ?? (constrainedRead ? "explorer" : "implementer");
 }
 
 const ADAPTIVE_PROFILE_PREFIX = "adaptive-";

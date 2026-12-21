@@ -78,16 +78,9 @@ export const CONTROL_PLANE_TOOL_NAMES: ReadonlySet<string> = new Set([
 	"ask_question",
 ]);
 
-/**
- * Tools that run sub-calls of other tools (a `lookup`'s requests, an `execute` script’s calls); the gate keeps
- * the admitted call's context for them (see `admitNested`).
- */
+/** Tools that run sub-calls under the admitted parent call's context. */
 const NESTED_ADMISSION_TOOL_NAMES: ReadonlySet<string> = new Set([LOOKUP_TOOL_NAME, CODEMODE_EXECUTE_TOOL_NAME]);
-/**
- * Calls whose context the gate keeps for sub-calls: the carrying tools above, and a routine save, a `watch` arming or a
- * session's own `task_watch`, whose watched command or page is admitted as the call its check would make before the
- * watch is armed (`watch-check-admission.ts`).
- */
+/** Carrying tools plus routine/watch armings admitted via `watch-check-admission.ts`. */
 const NESTED_PARENT_TOOL_NAMES: ReadonlySet<string> = new Set([
 	...NESTED_ADMISSION_TOOL_NAMES,
 	ROUTINE_TOOL_NAME,
@@ -140,11 +133,7 @@ function existingObservationCwd(targetDirectory: string): string {
 export interface ToolGateControllerDeps {
 	/** Whether the current owner input requests any task work. */
 	currentRequestWorkRefusal?(): string | undefined;
-	/**
-	 * Execution permission mode. YOLO skips the permission checks (envelope, acquisition, extension
-	 * vetoes, script authorization, edge prompts, System One review) and keeps self-regulation: context
-	 * compaction, router escalation, the local-commit branch rule and project-rule acceptance.
-	 */
+	/** YOLO skips permission checks but keeps self-regulation (compaction, router escalation, commit branch, project rules). */
 	getExecutionMode?(): "guarded" | "yolo";
 	gateSelfCompaction?(
 		toolName: string,
@@ -165,17 +154,11 @@ export interface ToolGateControllerDeps {
 		args: unknown,
 		opening?: AgentContext["requestOpening"],
 	): BeforeToolCallResult | undefined;
-	/**
-	 * Rule hooks: the standing rules a successful trigger call delivers once per context, appended to that
-	 * call's result (see rule-hooks/rule-hook-delivery.ts).
-	 */
+	/** Standing rules delivered once per context on trigger tool results. */
 	ruleHooks?: RuleHookDelivery;
 	/** Observe an execution only after all pre-execution gates and extension hooks allow it. */
 	getToolSelectionController?(): ToolSelectionController | undefined;
-	/**
-	 * The edge: an operation class the operator has not granted asks once (or is blocked when no
-	 * one can answer); a granted class and ordinary work return undefined.
-	 */
+	/** Edge gate for ungranted operation classes. */
 	checkEdge?(
 		toolName: string,
 		args: unknown,
@@ -185,16 +168,9 @@ export interface ToolGateControllerDeps {
 		purpose?: NestedCallPurpose,
 		registerStart?: (start: () => void) => void,
 	): Promise<BeforeToolCallResult | undefined>;
-	/**
-	 * Soul gate of a root session: `checkWrite` screens and has System One review the root agent's write or edit of
-	 * `<agentDir>/soul.md`, and `settleWrite` reconciles the file once the call has finished (see
-	 * soul/soul-controller.ts). Not a permission check, so YOLO does not skip it. Absent in a worker session.
-	 */
+	/** Root-session soul.md write review/reconciliation; not skipped in YOLO. */
 	soulGate?: Pick<SoulController, "checkWrite" | "settleWrite">;
-	/**
-	 * System One's operation gate: an operation the deterministic gates cannot decide is judged, then
-	 * runs, asks the operator, or is refused (see system-one/operation-gate.ts).
-	 */
+	/** System One operation gate for operations deterministic gates cannot decide. */
 	checkOperation?(
 		toolName: string,
 		args: unknown,
@@ -203,38 +179,20 @@ export interface ToolGateControllerDeps {
 		/** What a sub-call is made for, named to the operator if the call is held. */
 		purpose?: NestedCallPurpose,
 	): Promise<BeforeToolCallResult | undefined>;
-	/**
-	 * Whether the run in progress is not the owner's own terminal run (it carries a third party's words, or it was opened
-	 * from an owner channel): YOLO does not skip `checkOperation` for it.
-	 */
+	/** True when running outside the owner's terminal (YOLO does not skip `checkOperation`). */
 	runsOutsideOwnerTerminal?(): boolean;
-	/**
-	 * Whether the run in progress was opened from an owner channel: YOLO stands for the owner at the terminal, so on such a
-	 * run it skips no gate (envelope, acquisition screening, extension blocks, direct-script gate, System One hooks).
-	 */
+	/** True for owner-channel runs (YOLO skips no gate). */
 	runsGuardedRemoteOwner?(): boolean;
-	/**
-	 * Settles the owner's approval a remote-owner call claimed at the edge or the operation gate: `started` when the call's
-	 * body starts (its draft is released durably; a release that cannot be written throws an `AgentToolPolicyDeniedError`
-	 * and the body does not start), false when a later gate refused it, a check threw or the loop dropped the admitted call
-	 * before its body started (only the claim is freed: the approval stays for a call that runs). A call that claimed none,
-	 * or one already settled, is a no-op. Without the loop's start and cleanup hooks the call is settled at admission.
-	 */
+	/** Settles a remote-owner call's approval claim on start or refusal/drop. */
 	settleApprovedCall?(args: unknown, started: boolean): void;
-	/**
-	 * The delegation gate: the root orchestrates, so a call that is task work is refused with the way to delegate it
-	 * (see system-one/delegation-gate.ts). It steers, it does not authorize, so YOLO does not skip it.
-	 */
+	/** Delegation steering gate (not skipped in YOLO). */
 	checkDelegation?(
 		toolName: string,
 		args: unknown,
 		executionCwd: string | undefined,
 		signal: AbortSignal | undefined,
 	): Promise<BeforeToolCallResult | undefined>;
-	/**
-	 * The owner's words decide what a call may do (grants, a delivery limit, a forbidden tool). They are
-	 * classified lazily, so this settles them before the first gate reads any of that state.
-	 */
+	/** Settle lazy owner-policy classification before gates read it. */
 	settleOwnerPolicy?(signal: AbortSignal | undefined): Promise<void>;
 	/** An admitted tool call that may change the world (see `isMutatingToolCall`): the work boundary. */
 	noteMutatingCall?(toolName: string, assistantMessage: AssistantMessage): void;
@@ -244,24 +202,15 @@ export interface ToolGateControllerDeps {
 	localCommitBranch?(): string | undefined;
 	/** Deterministic guard blocking unsolicited local test execution unless requested in the active owner turn. */
 	checkLocalTestExecution?(toolName: string, args: unknown, executionCwd?: string): BeforeToolCallResult | undefined;
-	/**
-	 * The edge classes an admitted call carries (empty for ordinary work), for the delivery projection. What it returns
-	 * ends the note when the call is released: a sub-call has no execution end event of its own.
-	 */
+	/** Records an admitted call's edge classes; returns a release callback for sub-calls. */
 	noteEdgeOperations?(toolCallId: string, classes: readonly EdgeClass[]): (() => void) | undefined;
-	/**
-	 * Session identity of the group lock this call's announcement belongs to
-	 * (see file-mutation-queue.ts). Omitted retires in the process-wide default scope.
-	 */
+	/** Group-lock session scope (see file-mutation-queue.ts). */
 	getMutationScope?(): string;
 	/** Owner of provider-local call ids within the shared mutation scope. */
 	getMutationAnnouncer?(): string;
 	/** Direct script execution gate: intercepts shell/process execution of registered automation scripts. */
 	checkDirectScriptExecution?(toolName: string, args: unknown, cwd?: string): BeforeToolCallResult | undefined;
-	/**
-	 * External-acquisition gate, at the real execution boundary: a command that fetches, installs or
-	 * executes external code is screened before it runs.
-	 */
+	/** External-acquisition gate before fetching/installing/executing external code. */
 	checkExternalAcquisition?(
 		toolName: string,
 		args: unknown,
@@ -269,26 +218,16 @@ export interface ToolGateControllerDeps {
 	): Promise<BeforeToolCallResult | undefined>;
 	/** System One semantic control plane controller, if active for this session/run. */
 	getSystemOneController?(): SystemOneController | undefined;
-	/**
-	 * Semantic duplicate review of the code a successful edit/write added. Returns a note appended to the
-	 * tool result (the edit stands; the model is steered to reuse the existing logic), or undefined.
-	 */
+	/** Semantic duplicate review for successful edits/writes; returns an appended note. */
 	reviewNewCode?(input: {
 		toolName: string;
 		args: unknown;
 		cwd: string;
 		signal?: AbortSignal;
 	}): Promise<string | undefined>;
-	/**
-	 * System One's review of a plan the model just published or changed (task_steps set/intake/add).
-	 * Returns a steer appended to the tool result, or undefined when the plan passes.
-	 */
+	/** Plan review hook for task_steps set/intake/add. */
 	reviewPlan?(input: { toolName: string; args: unknown }): Promise<string | undefined>;
-	/**
-	 * Mutation-acceptance rule hook. A blocking violation converts the mutation's own result into an
-	 * error carrying the violation, so the transition does not proceed on an accepted mutation; a rule
-	 * left unsettled keeps the result and appends the note naming what to check.
-	 */
+	/** Mutation-acceptance rule hook; blocking violations turn the result into an error. */
 	validateMutationAcceptance?(input: {
 		toolName: string;
 		changedFiles: readonly string[];
@@ -308,6 +247,8 @@ export interface ToolGateControllerDeps {
 	toolCallFacts?(toolName: string, args: unknown): ToolCallFacts | undefined;
 	/** Current minted path-alias table for expanding post-hook alias rewrites before policy checks. */
 	getPathAliasTable?(): PathAliasTable | undefined;
+	onNestedToolStart?(toolCallId: string, toolName: string, args: unknown): void;
+	onNestedToolEnd?(toolCallId: string, result: unknown): void;
 }
 
 /** File paths a mutation tool call names in its own arguments. */
@@ -383,10 +324,7 @@ export class ToolGateController {
 			hostEffect: this.deps.hostRepositoryEffect?.(toolName),
 		});
 		if (effect === "none") return undefined;
-		// Direct typed mutations name their exact targets. Observe each target's parent repository,
-		// including absolute paths admitted by PathAuthority outside the session launch folder.
-		// Shell commands stay rooted at their admitted invocation cwd; parsing commands for `cd`
-		// would confuse intent with the process's actual repository scope.
+		// Observe each typed mutation's parent repo; shell commands stay rooted at invocation cwd.
 		const baseCwd = invocationCwd ?? this.deps.getCwd();
 		const declaredOwnedPaths =
 			effect === "typed_owned_write"
@@ -535,10 +473,7 @@ export class ToolGateController {
 		// Session model selection may change during a provider response or any awaited hook.
 		const modelRef = `${assistantMessage.provider}/${assistantMessage.model}`;
 
-		// The capability envelope is evaluated before extension hooks on the raw arguments and, when
-		// `tool_call` extension hooks rewrite `args` in place, once more on the post-hook arguments.
-		// It is PUBLISHED once in `finally`: the pre-hook denial when it rejects, otherwise the final
-		// outcome. A call cancelled before any evaluation completes leaves none.
+		// Evaluate envelope before hooks (and re-run on post-hook mutations); publish once in `finally`.
 		const envelope = yolo ? undefined : structuredClone(this.deps.getCapabilityEnvelope());
 		const evaluateEnvelope = async (currentArgs: unknown): Promise<GateOutcome> => {
 			signal?.throwIfAborted();
@@ -577,8 +512,7 @@ export class ToolGateController {
 			const denied = blockedBy(terminalOutcome);
 			if (denied) return denied;
 
-			// External acquisition is screened before any extension hook can rewrite the command, so the
-			// bytes the gate judged are the bytes that would have run.
+			// Screen external acquisition before extension hooks can rewrite the command.
 			const acquisitionBlock = await checkAcquisitionPolicy(checkedPreHookArgs);
 			if (acquisitionBlock) return acquisitionBlock;
 
@@ -604,9 +538,7 @@ export class ToolGateController {
 				}
 				if (!yolo && extensionResult?.block) return blockedCall(toolCall.name, "extension", extensionResult);
 
-				// 3. Post-hook arguments: snapshot hookInput, expand minted path aliases (except execute),
-				// re-run arg policy and re-evaluate the capability envelope on the detached copy when
-				// `tool_call` hooks mutated arguments, then commit into `args` in place.
+				// 3. Post-hook arguments: snapshot, expand aliases (except execute), re-run gates if mutated.
 				const postHookArgs = snapshotPlainData(hookInput);
 				if (postHookArgs === NON_PLAIN || !isPlainContainer(postHookArgs) || postHookArgs.kind !== "object") {
 					return blockNonPlainHookArgs(
@@ -809,9 +741,7 @@ export class ToolGateController {
 			return yolo ? undefined : extensionResult;
 		} finally {
 			try {
-				// An admitted call keeps the owner approval it claimed until its body starts (the draft is released then, and
-				// a release that cannot be written stops the start) or the loop drops it unstarted (its preparation cleanup
-				// frees the approval and writes nothing).
+				// Keep claimed owner approval until body start (release) or unstarted drop (free claim).
 				if (admitted && registerStart && registerCleanup) {
 					registerStart(() => this.deps.settleApprovedCall?.(args, true));
 					registerCleanup(() => this.deps.settleApprovedCall?.(args, false));
@@ -822,21 +752,13 @@ export class ToolGateController {
 						await this.deps.repositoryObserver?.finish({ token, operationSucceeded: false });
 					}
 				}
-				// A later abort does not invalidate a decision the envelope already made; the pre-hook
-				// evaluation above either completed (and is published) or threw before this block exists.
+				// Record pre-hook envelope decision even if aborted later.
 				if (envelope) this.deps.recordGateOutcome(terminalOutcome);
 			}
 		}
 	};
 
-	/**
-	 * Admission of one sub-call of an admitted parent call (a lookup's requests, a script's tool calls). The sub-call is a call like any
-	 * other: it goes through `beforeToolCall` with its own tool name, arguments and binding, under the parent's real
-	 * request, so the envelope, path authority, router, extension hooks, edge, operation, delegation, soul and
-	 * System One checks all apply to it as they would to a standalone call; an admitted one is closed through
-	 * `afterToolCall` (result hooks, selection and terminal records). A parent this gate did not admit has no context
-	 * to lend, so every sub-call of it is refused.
-	 */
+	/** Admits a parent tool's sub-call through the full gate stack under the parent's request context. */
 	readonly admitNested: NestedCallAdmitter = async (parentToolCallId, child, signal) => {
 		const parent = this.nestedParents.get(parentToolCallId);
 		if (!parent) return { kind: "refused", reason: "the call that asked for this was not admitted for sub-requests" };
@@ -921,8 +843,10 @@ export class ToolGateController {
 			kind: "admitted",
 			start: () => {
 				for (const onStart of starts.splice(0)) onStart();
+				this.deps.onNestedToolStart?.(toolCall.id, toolCall.name, toolCall.arguments);
 			},
 			finish: async (result, isError, finishSignal) => {
+				this.deps.onNestedToolEnd?.(toolCall.id, result);
 				try {
 					const finalized = await this.finishToolCall(
 						{
@@ -963,10 +887,7 @@ export class ToolGateController {
 		_signal: Parameters<AfterToolCall>[1],
 		options?: { readonly skipUntrustedFence?: boolean },
 	): ReturnType<AfterToolCall> {
-		// Execution terminal for the emission-order announcement the reservation made: this call can no
-		// longer start a file mutation, so a sibling exclusive run emitted after it must stop waiting.
-		// Retired first and synchronously, before any hook here can throw -- a write rejected by its own
-		// preflight would otherwise park a later bash in the same batch for the rest of the turn.
+		// Retire reservation announcement first so a later bash in the same batch cannot hang if a hook throws.
 		retireToolCall(toolCall, this.deps.getMutationScope?.(), this.deps.getMutationAnnouncer?.());
 		const invocation = this.admittedInvocations.get(toolCall);
 		this.admittedInvocations.delete(toolCall);
@@ -1004,9 +925,7 @@ export class ToolGateController {
 				}
 			}
 
-			// Untrusted-content boundary: structurally fence output from attacker-controllable sources
-			// (web/search, subagents, recall, third-party tools) so injection payloads are framed as data.
-			// First-party tools (read/grep/find/ls/edit/write/bash) are trusted and pass through unchanged.
+			// Fence output from untrusted sources; first-party tools pass through unchanged.
 			const fencedContent = fenceToolOutput(toolCall.name, content);
 			if (!options?.skipUntrustedFence) content = fencedContent;
 
@@ -1039,9 +958,7 @@ export class ToolGateController {
 					tool: toolCall.name,
 				});
 			}
-			// Mutation acceptance: project rules are evaluated on the files this call actually changed,
-			// before the successful result is accepted into the transcript. A blocking violation makes
-			// this result an error; the RepairWork it queued is durable on the session.
+			// Evaluate project mutation-acceptance rules before accepting changed files into history.
 			if (!resolvedIsError) {
 				const changedFiles = collectMutatedPaths(toolCall.name, args);
 				if (changedFiles.length > 0 && this.deps.validateMutationAcceptance) {

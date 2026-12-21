@@ -177,6 +177,7 @@
 		"packages/coding-agent/test/session-routine-tool-binding.test.ts",
 		"packages/coding-agent/test/session-selector-cache.test.ts",
 		"packages/coding-agent/test/session-shutdown.test.ts",
+		"packages/coding-agent/test/session-stall-recovery-regressions.test.ts",
 		"packages/coding-agent/test/session-watch-transitions.test.ts",
 		"packages/coding-agent/test/session-work-state.test.ts",
 		"packages/coding-agent/test/settings-router-selector.test.ts",

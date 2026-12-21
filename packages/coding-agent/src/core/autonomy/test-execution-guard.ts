@@ -40,6 +40,11 @@ const NODE_PKG_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
 const SAFE_SCRIPT_PREFIXES = ["check:static", "check", "build", "lint", "typecheck", "format"];
 const LOCAL_TRIAL_NAME =
 	/(?:^|[./:_-])(?:tests?|e2e|vitest|jest|playwright|cypress|pytest|probes?|bench(?:mark)?s?|stress|soak|fuzz)(?:$|[./:_-])/i;
+const TEST_DIR_SEGMENT = /(?:^|\/)(?:__tests__|tests?|e2e)\//i;
+function matchesTrialScriptPath(scriptPath: string): boolean {
+	const normalized = scriptPath.replace(/\\/g, "/");
+	return LOCAL_TRIAL_NAME.test(commandBasename(normalized)) || TEST_DIR_SEGMENT.test(normalized);
+}
 const MAX_SCANNED_PACKAGE_SCRIPTS = 64;
 const MAX_PACKAGE_MANIFEST_BYTES = 1024 * 1024;
 
@@ -130,10 +135,7 @@ function classifySingleInvocation(
 			))
 	)
 		return argv[index];
-	if (
-		LOCAL_TRIAL_NAME.test(argv[index]!.replace(/\\/g, "/")) &&
-		/\.(?:[cm]?[jt]s|py|sh|ps1|cmd|bat)$/i.test(argv[index]!)
-	) {
+	if (matchesTrialScriptPath(argv[index]!) && /\.(?:[cm]?[jt]s|py|sh|ps1|cmd|bat)$/i.test(argv[index]!)) {
 		return argv[index];
 	}
 
@@ -152,11 +154,7 @@ function classifySingleInvocation(
 	if (tool === "node" && rest.some((arg) => arg === "--test" || arg.startsWith("--test="))) return "node --test";
 	if (["node", "tsx", "ts-node", "python", "python3", "py", "bash", "sh", "pwsh", "powershell"].includes(tool)) {
 		const script = pos[0];
-		if (
-			script &&
-			LOCAL_TRIAL_NAME.test(script.replace(/\\/g, "/")) &&
-			/\.(?:[cm]?[jt]s|py|sh|ps1|cmd|bat)$/i.test(script)
-		) {
+		if (script && matchesTrialScriptPath(script) && /\.(?:[cm]?[jt]s|py|sh|ps1|cmd|bat)$/i.test(script)) {
 			return `${tool} ${script}`;
 		}
 	}

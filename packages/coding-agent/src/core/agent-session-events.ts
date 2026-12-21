@@ -144,6 +144,14 @@ export class AgentSessionEvents {
 		}
 	}
 
+	noteNestedToolStart(toolCallId: string, toolName: string, args: unknown): void {
+		this.autoWatches.noteStart(toolCallId, toolName, args);
+	}
+
+	noteNestedToolEnd(toolCallId: string, result: unknown): void {
+		this.autoWatches.noteEnd(toolCallId, result);
+	}
+
 	async handleAgentEvent(event: AgentEvent): Promise<void> {
 		if (event.type === "agent_end") {
 			this.ports.runtimeUpdates().noteRunEnd(this.ports.agent().signal);

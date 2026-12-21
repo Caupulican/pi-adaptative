@@ -39,12 +39,19 @@ export function pendingLaunchedAttempts(
 	entries: readonly SessionEntry[],
 ): AttemptRuntimeState[] {
 	const scope = new Set(entries.map((entry) => entry.id));
+	const pendingNotificationAttempts = new Set(
+		Object.values(snapshot.notifications)
+			.filter((n) => n.status === "pending" && n.attemptId !== undefined)
+			.map((n) => n.attemptId!),
+	);
 	return Object.values(snapshot.attempts).filter((attempt) => {
 		const origin = attempt.dispatch.receiptOrigin;
 		return (
 			origin?.sessionId === sessionId &&
 			scope.has(origin.leafId) &&
-			(!terminalAttemptStatus(attempt.status) || modelTransferIsPending(attempt.modelTransfer))
+			(!terminalAttemptStatus(attempt.status) ||
+				modelTransferIsPending(attempt.modelTransfer) ||
+				pendingNotificationAttempts.has(attempt.attemptId))
 		);
 	});
 }

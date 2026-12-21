@@ -85,9 +85,8 @@ const WORKER_STATE_SET: ReadonlySet<string> = new Set(WORKER_SUPERVISION_STATES)
 
 /** Coarse timing bucket kept in the cached state instead of volatile `elapsedMs` / monotonic counters. */
 function projectIdleBand(attempt: LiveWorkerAttempt): IdleBand {
-	if (attempt.isStalled) return "stalled";
-	if (attempt.elapsedMs >= 120_000 || (attempt.callsSinceLastChangeOrSteer ?? 0) >= 6) return "stalled";
-	if (attempt.elapsedMs >= 30_000 || (attempt.callsSinceLastChangeOrSteer ?? 0) >= 3) return "slow";
+	if (attempt.isStalled || (attempt.callsSinceLastChangeOrSteer ?? 0) >= 6) return "stalled";
+	if ((attempt.callsSinceLastChangeOrSteer ?? 0) >= 3) return "slow";
 	return "fresh";
 }
 
@@ -377,6 +376,17 @@ export class WorkerSemanticSupervisor {
 			const interventionClear = parsed.interventionReading === "hard_pass";
 			const workerState = parsed.workerState;
 
+			const applyPostSteer = () => {
+				if (!this.steerGraceElapsed(attempt.attemptId, attempt.toolCalls)) {
+					reasonCodes.push("steer_grace_pending");
+				} else if (!attempt.isStalled && !attempt.isRepeating) {
+					reasonCodes.push("reroute_without_observed_stall");
+				} else {
+					action = "stop_and_reroute";
+					summaryEvent = "Worker rerouted · progress stalled after steering";
+					reasonCodes.push("worker_stalled_repeated_reroute");
+				}
+			};
 			if (workerState === "blocked" && !interventionClear) {
 				action = "mark_external_block";
 				summaryEvent = "External block detected · worker is waiting on external dependencies";
@@ -390,16 +400,14 @@ export class WorkerSemanticSupervisor {
 					action = "steer_now";
 					summaryEvent = "Worker redirected now · work off the mission";
 					reasonCodes.push("worker_off_track_steer_now");
-				} else if (!this.steerGraceElapsed(attempt.attemptId, attempt.toolCalls)) {
-					reasonCodes.push("steer_grace_pending");
 				} else {
-					action = "stop_and_reroute";
-					summaryEvent = "Worker rerouted · progress stalled after steering";
-					reasonCodes.push("worker_stalled_repeated_reroute");
+					applyPostSteer();
 				}
 			} else if (
 				((workerState === "stuck" || workerState === "repeating") && !interventionClear) ||
-				(interventionAdverse && workerState !== "progressing")
+				(interventionAdverse &&
+					workerState !== "progressing" &&
+					(workerState !== undefined || attempt.isStalled || attempt.isRepeating))
 			) {
 				// FR-065: Anti-oscillation (one steer + grace period, then stop and reroute).
 				if (priorSteeringCount === 0) {
@@ -409,18 +417,12 @@ export class WorkerSemanticSupervisor {
 							? "Worker steering initiated · strategy repeating"
 							: "Worker steering initiated · progress stalled or insufficient";
 					reasonCodes.push("worker_stuck_steer_once");
-				} else if (!this.steerGraceElapsed(attempt.attemptId, attempt.toolCalls)) {
-					reasonCodes.push("steer_grace_pending");
-				} else if (!attempt.isStalled && !attempt.isRepeating) {
-					reasonCodes.push("reroute_without_observed_stall");
 				} else {
-					action = "stop_and_reroute";
-					summaryEvent = "Worker rerouted · progress stalled after steering";
-					reasonCodes.push("worker_stalled_repeated_reroute");
+					applyPostSteer();
 				}
 			} else {
 				reasonCodes.push("worker_progressing_normally");
-				if (!(attempt.callsSinceLastChangeOrSteer ?? 0) && workerState === "progressing" && interventionClear) {
+				if (workerState === "progressing" && interventionClear) {
 					this.clearRecoveredSteering(attempt, priorSteeringCount);
 				}
 			}

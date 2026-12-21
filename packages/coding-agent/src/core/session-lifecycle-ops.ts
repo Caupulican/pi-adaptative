@@ -373,6 +373,8 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 				this._runtimeBuilder.getToolSourceInfo(n)?.source === "builtin"
 					? this._backgroundLanes.toolCallFacts(n, a)
 					: undefined,
+			onNestedToolStart: (id, name, args) => this._agentEvents.noteNestedToolStart(id, name, args),
+			onNestedToolEnd: (id, result) => this._agentEvents.noteNestedToolEnd(id, result),
 		});
 		this._promptSubmission = new PromptSubmissionController({
 			holdsGoalTools: () => this._runtimeBuilder.holdsGoalTools(),

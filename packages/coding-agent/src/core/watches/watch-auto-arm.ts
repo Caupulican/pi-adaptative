@@ -1,6 +1,7 @@
 /** The host's own arming of the session's waits on what its tool calls start outside it: a `git push` from the session's checkout arms a `ci` watch on each commit it pushed (while the host's CI source follows the checkout, and unless the CI workflow's triggers settle that it does not run for the push, which the armer is told instead), a pushed version tag a `release` watch, and a `gh workflow run` or a release script (`npm run release*` and its pnpm, yarn and bun forms) a `github_run` watch on each Actions run URL its output names that GitHub created after the call began (a run or a release only while the host offers its reader of GitHub). A `gh workflow run` whose output names no run (older gh prints none) is followed by listing that workflow's dispatched runs created since the call began, a few times over two minutes, until GitHub lists one. A pushed tag whose release existed before the call arms nothing. Each is armed once per subject and recipient (a subject already watched by a watch that wakes the same recipient is left alone), for whoever made the call: the session, under the authority of the turn the call ran in and charged to the entry it was made at (both read when the call started), or a worker runtime, in its own slots and under ids of its own, its wakes going to it, so a worker is woken by its own watch though the session waits on the same subject. Each tells its result on the owner's phone besides waking its armer, the result told once however many watches wait on its subject (a commit's CI armed though its triggers did not settle a run tells its timeout to the armer only: the owner was promised no result). A call that began before an owner's stop arms nothing after the stop, and nothing of that call is told to anyone once the stop applied, whether the stop refused an arming ({@link OwnerStopArmingRefusal}) or came while the call's arming was in flight ({@link WatchAutoArmPort.stopEnded}): the stop is the owner's decision, not a subject the armer must act on. A session's note told before the stop and not yet taken by a run is taken back from its queue when the stop is applied, and one told while a stop of the bot waits to be taken is held until it is ({@link SessionAutoWatchPort.tellNote}). What was armed, what is still looked for and what was not armed (and why: nothing reads it, it was there before the call, the slots are full) is told to the armer in one note per call, its lines split by whether they ask anything of the armer ({@link WatchAutoArmNote}). Arms are made one call at a time, in the order the calls ended, so two calls naming one subject arm it once; a read of GitHub that waits for a run to be listed waits outside that order. A session's call handed off to the background is read when its task reaches its terminal, from the task's output; a worker's lane hands no call off, and reads each call when its body ends, from its own result. */
 
 import { execFile } from "node:child_process";
+import nodePath from "node:path";
 import { lexShellCommand } from "../../kernel/git-shell-lexer.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
@@ -127,6 +128,7 @@ interface StartedCall {
 	/** When the call began on `OWNER_STOP_CLOCK`, the clock an owner's stop is dated on: what it started after a stop is not armed. */
 	readonly stopClockStartedAt: number;
 	readonly pushes: boolean;
+	readonly pushDirs: readonly string[];
 	readonly dispatches: readonly DispatchedWorkflow[];
 	readonly releases: boolean;
 }
@@ -222,14 +224,73 @@ function runsReleaseScript(tokens: readonly string[]): boolean {
 }
 
 /** What a call starting now may start outside the session; undefined for a call that starts nothing a watch reads. */
+function resolveGitPushDir(segment: readonly string[], currentCwd: string): string | undefined {
+	if (segment[0] !== "git") return undefined;
+	let dir = currentCwd;
+	for (let i = 1; i < segment.length; i++) {
+		const token = segment[i] ?? "";
+		if (token === "--") {
+			i++;
+			return segment[i]?.toLowerCase() === "push" ? dir : undefined;
+		}
+		if (token === "-C" && segment[i + 1]) {
+			dir = nodePath.resolve(dir, segment[++i]!);
+			continue;
+		}
+		if (token.startsWith("-C") && token.length > 2) {
+			dir = nodePath.resolve(dir, token.slice(2));
+			continue;
+		}
+		if (
+			token === "-c" ||
+			token === "--git-dir" ||
+			token === "--work-tree" ||
+			token === "--namespace" ||
+			token === "--exec-path"
+		) {
+			i++;
+			continue;
+		}
+		if (token.startsWith("-")) continue;
+		return token.toLowerCase() === "push" ? dir : undefined;
+	}
+	return undefined;
+}
+
+function pushDirectories(toolName: string, args: unknown, baseCwd: string): readonly string[] {
+	const name = toolName.toLowerCase();
+	if (name === "run_process" || name === "run-process") {
+		const rec = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
+		const exe = typeof rec.executable === "string" ? executableName(rec.executable) : "";
+		const procArgs = Array.isArray(rec.args) ? rec.args.filter((x): x is string => typeof x === "string") : [];
+		const cwd = typeof rec.cwd === "string" && rec.cwd ? nodePath.resolve(baseCwd, rec.cwd) : baseCwd;
+		const dir = resolveGitPushDir([exe, ...procArgs], cwd);
+		return dir ? [dir] : [];
+	}
+	const dirs: string[] = [];
+	let currentCwd = baseCwd;
+	for (const seg of commandSegments(toolName, args).map(invoked)) {
+		if (seg[0] === "cd" && seg[1] && !seg[1].startsWith("-")) {
+			currentCwd = nodePath.resolve(currentCwd, seg[1]);
+			continue;
+		}
+		const dir = resolveGitPushDir(seg, currentCwd);
+		if (dir && !dirs.includes(dir)) dirs.push(dir);
+	}
+	return dirs;
+}
+
 export function classifyStartedCall(
 	toolName: string,
 	args: unknown,
+	cwd = process.cwd(),
 ): Omit<StartedCall, "startedAt" | "stopClockStartedAt"> | undefined {
 	const segments = commandSegments(toolName, args).map(invoked);
+	const pushDirs = pushDirectories(toolName, args, cwd);
 	const call = {
 		toolName,
-		pushes: toolCallPushesGitAtCwd(toolName, args),
+		pushes: pushDirs.length > 0 || toolCallPushesGitAtCwd(toolName, args),
+		pushDirs,
 		dispatches: segments.flatMap((segment) => {
 			const dispatch = dispatchedWorkflow(segment);
 			return dispatch ? [dispatch] : [];
@@ -369,7 +430,7 @@ export class WatchAutoArm {
 
 	/** A tool call starts: one that may start outside work is remembered until it ends. */
 	noteStart(toolCallId: string, toolName: string, args: unknown): void {
-		const call = classifyStartedCall(toolName, args);
+		const call = classifyStartedCall(toolName, args, this.deps.cwd());
 		const port = call && this.deps.port();
 		if (call && port)
 			this.started.set(toolCallId, {
@@ -603,7 +664,11 @@ export class WatchAutoArm {
 					}
 					continue;
 				}
-				const sha = await resolveCommit(this.deps.cwd(), ref.revision);
+				let sha: string | undefined;
+				for (const dir of [...call.pushDirs, this.deps.cwd()]) {
+					sha = await resolveCommit(dir, ref.revision);
+					if (sha) break;
+				}
 				if (!sha) continue;
 				const source: GithubWatchSource = { type: "ci", sha };
 				if (!ciTriggers) {

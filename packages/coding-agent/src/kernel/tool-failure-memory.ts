@@ -1500,7 +1500,7 @@ function resolveToolFailures(fold: FailureFoldState, identity?: ToolOperationIde
 				(failure.record.correctedExecutionKey === identity.executionKey ||
 					resolvesOnSingleSameToolSuccess(failure.record));
 			if (failure.laterCalls < LATER_CALLS_THAT_RESOLVE && !resolvedBySingleSuccess) continue;
-		} else if (!failure.laterSuccess) {
+		} else if (!failure.laterSuccess && failure.record.failureCode === "owner_authorization_required") {
 			continue;
 		}
 		fold.active.delete(failureKey);

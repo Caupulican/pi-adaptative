@@ -525,7 +525,7 @@ export function parentWakeContent(
 	scope?: ParentInputWake["scope"],
 ): string {
 	if (scope === ROUTINE_SESSION_PROMPT_TYPE) return `${parentWakeMarker(wakeId)}\n[Scheduled check]`;
-	return `${parentWakeMarker(wakeId)}\nRespond to these background deliveries above without continuing a goal: ${JSON.stringify(inputs.map(({ deliveryId }) => deliveryId))}`;
+	return `${parentWakeMarker(wakeId)}\nAct on these background deliveries above per their instructions (separate from any active goal): ${JSON.stringify(inputs.map(({ deliveryId }) => deliveryId))}`;
 }
 
 export function parentWakeMarker(wakeId: string): string {

@@ -8,14 +8,15 @@
  */
 
 import { readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import nodePath from "node:path";
+import { lexShellCommand } from "../../kernel/git-shell-lexer.ts";
 import type { BeforeToolCallResult } from "../../kernel/index.ts";
 import type { RepoTier, RepoTierOverride, RepoTierRule, RepoTiersManifest } from "../../kernel/l2a-policy-ports.ts";
 import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
 import { findRepositoryGitDirectory, readCommonGitDir } from "../../kernel/path-scope.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
-import { normalizeSlashes } from "../../kernel/utils/paths.ts";
+import { normalizeSlashes, pathContains } from "../../kernel/utils/paths.ts";
 import type { OwnerRulePolicy } from "../project-rules/durable-owner-rules.ts";
 import { configFile, REPO_TIERS_FILE_NAME } from "../storage/agent-paths.ts";
 import { expandPath } from "../util/path-utils.ts";
@@ -189,11 +190,7 @@ function ruleMatches(rule: RepoTierRule, cwd: string, remotes: readonly string[]
 	return false;
 }
 
-/**
- * Resolve the effective repository trust tier for `cwd`.
- * Returns `undefined` when neither `explicitTier` nor `<agentDir>/repo-tiers.json` is present so
- * environments without a configured repo-tier manifest preserve default edge behavior.
- */
+/** Resolve effective repo trust tier for `cwd`, or `undefined` when unconfigured. */
 export function resolveRepoTier(input: {
 	cwd: string;
 	agentDir: string;
@@ -333,11 +330,44 @@ function isGitWorktreeDiscard(subcommand: string, rest: readonly string[]): bool
 	}
 }
 
+const REBUILDABLE_CACHE_DIRS = new Set([
+	"__pycache__",
+	".pytest_cache",
+	".mypy_cache",
+	".ruff_cache",
+	".vitest",
+	".turbo",
+	".next",
+	".nuxt",
+]);
+const SHELL_VAR_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
+const SHELL_VAR_REF_RE = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g;
+
+function expandShellVars(raw: string, vars: ReadonlyMap<string, string>): string {
+	return raw.replace(SHELL_VAR_REF_RE, (full, braced?: string, plain?: string) => {
+		const key = braced ?? plain ?? "";
+		return (
+			vars.get(key) ?? (key === "TMPDIR" || key === "TMP" || key === "TEMP" ? (process.env[key] ?? tmpdir()) : full)
+		);
+	});
+}
+
+function isTempOrScratchPath(resolved: string, extraScratchDirs: readonly string[]): boolean {
+	if (nodePath.basename(resolved) === ".git") return false;
+	const roots = ["/tmp", tmpdir(), ...(process.env.TMPDIR ? [process.env.TMPDIR] : []), ...extraScratchDirs];
+	return roots.some((root) => {
+		const abs = nodePath.resolve(root);
+		return resolved !== abs && pathContains(abs, resolved);
+	});
+}
+
 function classifyShellArgv(
 	argv: readonly string[],
 	cwd: string,
 	scopeCwd: string,
 	repoTier: RepoTier,
+	scratchDirs: readonly string[] = [],
+	shellVars: ReadonlyMap<string, string> = new Map(),
 ): EdgeOperation[] {
 	if (argv.length === 0) return [];
 	const tool = commandBasename(argv[0]!);
@@ -449,31 +479,25 @@ function classifyShellArgv(
 
 	if (DELETE_TOOLS.has(tool) || (tool === "find" && rest.includes("-delete"))) {
 		for (const target of positionalArgs(rest)) {
-			if (target.startsWith("/tmp/") || target === "/tmp") continue;
-			const resolved = nodePath.resolve(cwd, expandPath(target));
-			if (nodePath.basename(resolved) === ".git" || !findRepositoryGitDirectory(resolved, "readable")) {
-				if (
-					!resolved.startsWith(nodePath.resolve(scopeCwd)) ||
-					nodePath.basename(resolved) === ".git" ||
-					!findRepositoryGitDirectory(scopeCwd, "readable")
-				) {
-					ops.push({
-						class: "destructive.fs",
-						operation: joined,
-						reason: `deletes non-git path ${target} (Tier 1)`,
-					});
-					break;
-				}
-			}
+			const resolved = nodePath.resolve(cwd, expandPath(expandShellVars(target, shellVars)));
+			if (isTempOrScratchPath(resolved, scratchDirs)) continue;
+			const base = nodePath.basename(resolved);
+			const inGitRepo = base !== ".git" && Boolean(findRepositoryGitDirectory(resolved, "readable"));
+			if (inGitRepo) continue;
+			if (
+				repoTier === "personal" &&
+				REBUILDABLE_CACHE_DIRS.has(base) &&
+				pathContains(nodePath.resolve(scopeCwd), resolved)
+			)
+				continue;
+			ops.push({ class: "destructive.fs", operation: joined, reason: `deletes non-git path ${target} (Tier 1)` });
+			break;
 		}
 	}
 	return ops;
 }
 
-/**
- * Classify Tier 1 operations for a tool call given an active `repoTier`.
- * Returns `[]` for Tier 2 (`personal`) reversible work (ordinary edits, commits, non-force pushes).
- */
+/** Classify Tier 1 operations for a tool call under `repoTier` (`[]` for personal Tier 2 work). */
 export function classifyTier1BoundaryOperations(input: {
 	toolName: string;
 	args: unknown;
@@ -481,6 +505,7 @@ export function classifyTier1BoundaryOperations(input: {
 	scopeCwd: string;
 	repoTier: RepoTier;
 	protectedWrites?: ProtectedWritePaths;
+	scratchDirs?: readonly string[];
 }): EdgeOperation[] {
 	const name = input.toolName.toLowerCase();
 	const args = input.args && typeof input.args === "object" ? (input.args as Record<string, unknown>) : {};
@@ -505,8 +530,35 @@ export function classifyTier1BoundaryOperations(input: {
 		return ops;
 	}
 
+	const scratchDirs = input.scratchDirs ?? [];
+	const cmd = typeof args.command === "string" ? args.command : undefined;
+	if ((name === "bash" || name === "shell" || name === "powershell") && cmd !== undefined) {
+		const lexed = lexShellCommand(cmd);
+		if (lexed.ok) {
+			let currentCwd = input.cwd;
+			const vars = new Map<string, string>();
+			for (const rawSeg of lexed.segments) {
+				let i = 0;
+				while (i < rawSeg.length) {
+					const assign = SHELL_VAR_ASSIGN_RE.exec(rawSeg[i]!);
+					if (!assign) break;
+					vars.set(assign[1]!, expandShellVars(assign[2]!, vars));
+					i++;
+				}
+				const seg = rawSeg.slice(i);
+				if (seg.length === 0) continue;
+				const cmdName = commandBasename(seg[0]!);
+				if ((cmdName === "cd" || cmdName === "pushd" || cmdName === "chdir") && seg[1] && !seg[1].startsWith("-")) {
+					currentCwd = nodePath.resolve(currentCwd, expandPath(expandShellVars(seg[1], vars)));
+					continue;
+				}
+				ops.push(...classifyShellArgv(seg, currentCwd, input.scopeCwd, input.repoTier, scratchDirs, vars));
+			}
+			return ops;
+		}
+	}
 	for (const argv of extractToolShellArgvs(name, args)) {
-		ops.push(...classifyShellArgv(argv, input.cwd, input.scopeCwd, input.repoTier));
+		ops.push(...classifyShellArgv(argv, input.cwd, input.scopeCwd, input.repoTier, scratchDirs));
 	}
 	return ops;
 }
@@ -514,13 +566,10 @@ export function classifyTier1BoundaryOperations(input: {
 export interface RepoTierBoundaryDeps {
 	getRepoTier?(): RepoTier | undefined;
 	getCwd(): string;
+	getAgentDir?(): string;
 	getProtectedWritePaths?(): ProtectedWritePaths;
 }
 
-/**
- * Enforce Tier 1 repo-tier operations before YOLO short-circuits.
- * Runs use their existing grants or receive a refusal immediately.
- */
 export function enforceRepoTierBoundary(
 	deps: RepoTierBoundaryDeps,
 	toolName: string,
@@ -531,6 +580,7 @@ export function enforceRepoTierBoundary(
 	const repoTier = deps.getRepoTier?.();
 	if (!repoTier) return undefined;
 	const scopeCwd = deps.getCwd();
+	const agentDir = deps.getAgentDir?.();
 	const ops = classifyTier1BoundaryOperations({
 		toolName,
 		args,
@@ -538,6 +588,7 @@ export function enforceRepoTierBoundary(
 		scopeCwd,
 		repoTier,
 		protectedWrites: deps.getProtectedWritePaths?.(),
+		scratchDirs: agentDir ? [nodePath.join(agentDir, "work", "scratch")] : [],
 	});
 	if (ops.length === 0) return undefined;
 	const grants = getGrants();
@@ -546,7 +597,7 @@ export function enforceRepoTierBoundary(
 	return {
 		block: true,
 		failureCode: "owner_authorization_required",
-		reason: `Tier 1 gate (${repoTier} repo): ${ungranted.operation} — ${ungranted.reason}. No existing owner grant covers this action.`,
+		reason: `Tier 1 gate (${repoTier} repo): ${ungranted.operation} — ${ungranted.reason} [edgeClass: ${ungranted.class}]. No existing owner grant covers ${ungranted.class}. If the owner already authorized this in chat, record it with goal({ action: "grant_edge", edgeClass: "${ungranted.class}", quote: "<exact owner words>" }); otherwise ask the owner or use /edge allow ${ungranted.class}.`,
 	};
 }
 
@@ -561,7 +612,11 @@ export function createSessionBoundaryGates(
 	},
 	localTests: LocalTestPermission,
 ): {
-	readonly edgeDeps: { getRepoTier: () => RepoTier | undefined; getProtectedWritePaths: () => ProtectedWritePaths };
+	readonly edgeDeps: {
+		getRepoTier: () => RepoTier | undefined;
+		getAgentDir: () => string;
+		getProtectedWritePaths: () => ProtectedWritePaths;
+	};
 	checkLocalTestExecution: (
 		toolName: string,
 		args: unknown,
@@ -594,6 +649,7 @@ export function createSessionBoundaryGates(
 			{
 				getRepoTier: () => resolveRepoTierForCwd(executionCwd),
 				getCwd: () => executionCwd,
+				getAgentDir: deps.getAgentDir,
 				getProtectedWritePaths: () => getProtectedWritePaths(executionCwd),
 			},
 			toolName,
@@ -602,7 +658,11 @@ export function createSessionBoundaryGates(
 			getGrants,
 		);
 	return {
-		edgeDeps: { getRepoTier: () => resolveRepoTierForCwd(), getProtectedWritePaths: () => getProtectedWritePaths() },
+		edgeDeps: {
+			getRepoTier: () => resolveRepoTierForCwd(),
+			getAgentDir: deps.getAgentDir,
+			getProtectedWritePaths: () => getProtectedWritePaths(),
+		},
 		checkLocalTestExecution,
 		checkWorkerBoundary: (toolName, args, executionCwd, getGrants, worker) =>
 			checkLocalTestExecution(toolName, args, executionCwd, worker) ??

@@ -622,11 +622,7 @@ const EXACT_ACTION_ALLOWED_FIELDS = {
 	subscriptions: ["action", "taskId", "expectedRevision", "subscriptions", "cursor", "maxMessages"],
 } as const satisfies Record<DelegateAction, readonly DelegateInputField[]>;
 
-/**
- * The `s` of an input refusal: the action's required fields (each alternative the advertised schema accepts), its
- * optional fields and one minimal valid call, read from the advertised schema and the action's field list. Bounded
- * so the whole refusal fits the kernel's failure-evidence bound, where the model reads it.
- */
+/** Bounded schema fragment for input refusals (required/optional fields and a minimal call). */
 function delegateSchemaFragment(action: DelegateAction): string {
 	const alternatives = delegateSchema.anyOf
 		.filter((alternative) => alternative.properties.action.const === action)
@@ -652,18 +648,7 @@ function delegateSchemaFragment(action: DelegateAction): string {
 		: `${fragment.slice(0, MAX_DELEGATE_SCHEMA_FRAGMENT_CHARS - 1)}…`;
 }
 
-/**
- * Wrong-field input that CARRIES A PAYLOAD is corrected by name instead of being deleted. Deleting
- * these produced a downstream error that never named the field the model actually sent
- * (`agentIds` -> `delegate cancel requires agentId`). A plural spelling on a singular lifecycle
- * action ALWAYS rejects: adopting `agentIds: [one]` would make it work sometimes, which is the
- * ambiguity these actions exist to avoid. Spellings with exactly one reading are absorbed instead
- * (`task` on follow_up/send is the message, `agentId` on status is that agent's latest lane,
- * `message` on interrupt is queued for the paused worker) — see sanitizeExactActionInput and the
- * executor. A lossless spelling in the closed alias map is applied and reported in `n`, never
- * silently; authority fields are never aliased. Every other disallowed field is refused by name
- * (`E_FIELD`) with the action's schema and a removal patch, never deleted.
- */
+/** Wrong-field payload corrections; plural lifecycle selectors reject, single-meaning spellings absorb, others refuse via `E_FIELD`. */
 const EXACT_ACTION_FIELD_CORRECTIONS: ReadonlyArray<{
 	readonly actions: readonly DelegateAction[];
 	readonly field: DelegateInputField;
@@ -758,11 +743,7 @@ function foldedBriefInput(input: DelegateToolInput): DelegateToolInput {
 	return { ...rest, instructions: parts.join("\n\n") } as DelegateToolInput;
 }
 
-/**
- * A `start` that states its task in fields: exactly one of `goal` or `instructions`, the other fields only with
- * `goal`, each inside its budget. The worker's task text is rendered from the record and replaces `instructions`
- * for every reader after this point; the record travels beside it as the dispatch `brief`.
- */
+/** Renders structured `start` brief fields into `instructions` and attaches `brief`. */
 function resolveTaskBrief(
 	input: DelegateToolInput,
 	action: DelegateAction,
@@ -1009,11 +990,7 @@ interface DelegateCallRefusal {
 	readonly overrides?: RejectionOverrides;
 }
 
-/**
- * Every check of a `delegate` call that reads only its input and the caller's fixed action list, in the order the
- * executor applies them. Pure: the executor runs it before any host call, and a refusal it returns is the same for
- * the same input.
- */
+/** Pure input screening run before any host call. */
 function screenDelegateInput(
 	originalInput: DelegateToolInput,
 	availableActions: readonly DelegateAction[],
@@ -1035,11 +1012,7 @@ function screenDelegateInput(
 			skipReason: "action_unavailable",
 		});
 	}
-	// A wait for several workers is wait_many however the caller spelled it: waiting is
-	// read-only, so the plural never means anything else (unlike cancel/interrupt/resume/retire,
-	// whose plural spelling stays refused). Measured live: `wait` with agentIds was refused, the
-	// corrected call came a turn later, and the failure ledger rode every request after it. A
-	// plural wait without a mode waits for all of them.
+	// Plural `wait` is unambiguously `wait_many` (read-only); default mode to `all`.
 	const pluralWait =
 		requestedAction === "wait" &&
 		originalInput.agentIds !== undefined &&
@@ -1218,11 +1191,7 @@ function screenDelegateInput(
 	};
 }
 
-/**
- * The refusal record of a screened call. An input refusal carries the action's schema fragment `s` and its remedies
- * `r`; `occurrence` (from the repeated-rejection detector) leads the second with the repeat and turns the third and
- * later into a block with a plain reason. A refusal that reads state is the bare record.
- */
+/** Refusal record for a screened call; input refusals include schema fragment `s` and remedies `r`. */
 function screenedRefusalRecord(
 	refusal: DelegateCallRefusal,
 	input: DelegateToolInput,
@@ -1291,11 +1260,7 @@ export interface DelegateDispatchToolDetails {
 	/** Why an admitted worker has not started yet (for example the foreground hold); it starts without further action. */
 	waitReason?: string;
 	replayed?: boolean;
-	/**
-	 * Set when a pin policy is active, the effective role had no pin, and this delegation requested
-	 * an explicit model — the owner's model pin was evaded, not merely inapplicable. Diagnostics
-	 * only: admission was never blocked on this. Value is the effective role that bypassed the pin.
-	 */
+	/** Diagnostic-only: effective role that bypassed an active pin policy without a role-specific pin. */
 	modelPinBypass?: string;
 }
 
@@ -1361,11 +1326,7 @@ function withNormalizations(result: DelegateToolResult, normalized: readonly str
 	};
 }
 
-/**
- * The executor's boundary: every input-only check runs first ({@link screenDelegateInput}). A refused input is
- * counted by its signature, so the repeat leads the second refusal and the third identical one is blocked; a
- * screened call runs and its result reports the spellings the host absorbed.
- */
+/** Executor boundary: screens input first, tracks repeated refusals, and reports absorbed spellings. */
 function screenedExecution(
 	availableActions: readonly DelegateAction[],
 	rejections: RepeatedRejectionDetector,
@@ -1452,11 +1413,7 @@ export interface DelegateToolDependencies {
 	caller: DelegateCaller;
 	/** Host-owned durable turn identity used only by actions that can mutate worker mailboxes. */
 	resolveMessageReplayScope?: () => { sessionId: string; branchId: string };
-	/**
-	 * The parent's CURRENT goal, read at dispatch. A task started now belongs to the goal the parent
-	 * is pursuing now; without this port a reused specialist would inherit whatever goal it happened
-	 * to run first. Host-owned: the model never supplies goal state.
-	 */
+	/** Host-owned current goal snapshot read at dispatch so reused workers track the active goal. */
 	getGoalStateSnapshot?: () => GoalState | undefined;
 }
 
@@ -1610,12 +1567,7 @@ function normalizeDelegateCaller(value: unknown): DelegateCaller {
 	throw new TypeError("A valid delegate caller is required.");
 }
 
-/**
- * `scopeKind` selects which part of the host scope bounds the identity. Mailbox coordination is
- * branch-scoped, but a START's durable identity must survive the session leaf moving on: the leaf
- * advances with every appended entry, so a replay that arrives after the task settled would
- * otherwise key differently and admit the same call twice.
- */
+/** Scopes replay idempotency: session-scoped for `start` so leaf movement doesn't duplicate dispatches. */
 function messageIdempotencyKey(
 	caller: DelegateCaller,
 	scope: { sessionId: string; branchId: string },
@@ -2676,7 +2628,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 									type: "text" as const,
 									text: outcome.started
 										? `worker ${agentId} resumed with its admitted transcript and authority${outcome.waitReason ? `; it has not started yet, waiting on ${outcome.waitReason}` : ""}`
-										: `worker ${agentId} was not resumed (${outcome.skipReason ?? "unknown"})`,
+										: `worker ${agentId} was not resumed (${outcome.skipReason ?? "unknown"})${outcome.record ? `; active lane ${outcome.record.laneId} (${outcome.record.status})` : ""}`,
 								},
 							],
 							details: {
@@ -2810,22 +2762,40 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 					}
 					const replayKey = messageIdempotencyKey(caller, replayScope, toolCallId, "start", "session");
 					if (validatedReuse) {
-						const start = (recipient?: string) => {
-							const request = buildDelegateStartRequest({
-								instructions,
-								...(brief ? { brief } : {}),
-								toolInput: recipient ? input : { ...input, agentId: undefined },
-								dispatchCwd: deps.getDispatchCwd?.(),
-								requirementIds,
-								...(recipient ? { reuseAgentId: recipient, messageReplayKey: replayKey } : {}),
-								...(dependsOnTaskIds ? { dependsOnTaskIds } : {}),
-							});
-							return deps.startWorkerDelegation(request, signal);
-						};
+						const start = (recipient?: string, toolInput = input) =>
+							deps.startWorkerDelegation(
+								buildDelegateStartRequest({
+									instructions,
+									...(brief ? { brief } : {}),
+									toolInput: recipient ? toolInput : { ...toolInput, agentId: undefined },
+									dispatchCwd: deps.getDispatchCwd?.(),
+									requirementIds,
+									...(recipient ? { reuseAgentId: recipient, messageReplayKey: replayKey } : {}),
+									...(dependsOnTaskIds ? { dependsOnTaskIds } : {}),
+								}),
+								signal,
+							);
 						let validated = await start(agentId);
 						let routedFrom: string | undefined;
 						if (!validated.started && isIncompatibleReuse(validated.skipReason)) {
-							const fallback = await start();
+							const priorModelRef =
+								input.model === undefined
+									? (workerScope ? control.listWorkerAgents(workerScope) : control.listWorkerAgents()).find(
+											(a) => a.agentId === agentId,
+										)?.modelRef
+									: undefined;
+							const slash = priorModelRef?.indexOf("/") ?? -1;
+							const fallbackInput =
+								priorModelRef && slash > 0
+									? {
+											...input,
+											model: {
+												provider: priorModelRef.slice(0, slash),
+												modelId: priorModelRef.slice(slash + 1),
+											},
+										}
+									: input;
+							const fallback = await start(undefined, fallbackInput);
 							if (fallback.started) {
 								validated = fallback;
 								routedFrom = agentId;

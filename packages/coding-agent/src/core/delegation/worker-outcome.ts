@@ -495,7 +495,7 @@ function collectSourceCodes(
 }
 
 const FINDING_BLOCKERS: Readonly<Record<WorkerHostFindingCode, BlockerCode>> = {
-	overlap: "scope_denied",
+	overlap: "unverified_result",
 	protected_path: "scope_denied",
 	omitted: "evidence_missing",
 	mutation_uncertain: "unverified_result",

@@ -75,6 +75,7 @@ export interface SessionEdgeDeps {
 	getRepoTier?(): RepoTier | undefined;
 	appendCustomEntry(customType: string, data: unknown): void;
 	getCwd(): string;
+	getAgentDir?(): string;
 	/** Session capabilities used by host integrations. */
 	readonly standing: Pick<SessionCapabilities, "asksOwnerLive">;
 	/** Whether the worktree currently holds changes at paths this session never wrote. Resolves the `unowned_worktree_changes` condition. Absent means the state cannot be read, and a conditional operation then stays ordinary work rather than asking on a state nobody established. */

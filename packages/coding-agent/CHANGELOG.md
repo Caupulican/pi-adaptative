@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Fixed
+
+- Background worker completions arriving during an active delivery now coalesce into a single batched handoff, and ordinary work waits until pending terminal notifications are delivered.
+- Detached background wake notices now instruct the session to act on deliveries directly while keeping them separate from any active goal.
+- Auto-watch detection now follows `cd` and `git -C` push directories and observes nested tool executions so pushed commits arm CI watches from multi-repository workspaces.
+- Repository boundary checks now resolve shell variables and directory changes for temporary, scratch, and personal rebuildable cache cleanup, display enforced grant classes and recovery instructions in refusals, and align reported run grants with enforced owner grants.
+- Local test execution guarding now matches trial filenames and test directory segments instead of parent folder names.
+- Worker supervision no longer marks long-running progressing workers stalled on wall-clock duration alone, clears steering state on recovery, avoids premature reroutes without observed stall or repetition, and defaults read-constrained workers to the explorer role.
+- Delegated worker reuse now reports the effective model and thinking level, preserves the prior worker's model on incompatible-reuse fallback, keeps active lanes visible in status output with their agent IDs, and reports active lanes when refusing to resume a running worker.
+- Overlapping worker file findings now report as unverified results instead of scope denials, tool search results preserve schema signature fields under exposure guarding, and abandoned non-authorization tool failures clear on a new user turn.
+
 ## [0.105.47] - 2026-12-21
 
 ## [0.105.46] - 2026-12-21

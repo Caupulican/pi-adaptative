@@ -389,9 +389,10 @@ export class SessionEdgeIntentController {
 		this.claimedApprovals.delete(draftId);
 	}
 
-	/** The grants the run in progress may use (`effectiveEdgeGrants`), which its authority context names to the model. */
+	/** The grants the run in progress may use (`ownerEdgeGrants` when a repo tier gate is active, else `effectiveEdgeGrants`). */
 	getRunEdgeGrants(): EdgeGrantView[] {
-		return effectiveEdgeGrants(this.edgeDeps());
+		const deps = this.edgeDeps();
+		return deps.getRepoTier?.() ? ownerEdgeGrants(deps, deps.getRunOrigin?.()) : effectiveEdgeGrants(deps);
 	}
 
 	/** Skip deferred System One owner-policy classification during `[proactive-angle]` wakes. */
@@ -1012,17 +1013,11 @@ export class SessionEdgeIntentController {
 		const controller = this.deps.getSystemOneController();
 		if (!controller) return undefined;
 		if (outcome.status === "skipped") return undefined;
-		// A superseded judgment holds no owner policy, and is not an evaluator outage: the owner-policy queue judges those
-		// words' policy itself (see its `classify`), so this judgment is never applied in its place.
+		// Superseded judgments hold no owner policy and are not outages.
 		if ("superseded" in outcome && outcome.superseded) return undefined;
 		if (outcome.status === "unavailable") {
-			// Unknown is not a handoff: an owner question goes to the owner.
 			if (this.decidesOwnerAxis("handoff", acceptedOrder)) this.handoffValue = false;
-			// The binding is left exactly as it was -- but a silent "nothing changed" would read as a
-			// classified "the user imposed nothing", which is how a stated no-push limit gets lost.
-			// The model is told the limit was not registered so it honours the request itself. Once
-			// per outage, not once per turn: the note stays true while the outage lasts, and
-			// re-appending it every turn is the trailing-record churn the append-only prefix avoids.
+			// Emit outage note once so repeated turns preserve the append-only prefix.
 			const firstOfOutage = !this.deliveryClassificationUnavailable;
 			this.deliveryClassificationUnavailable = true;
 			return firstOfOutage
@@ -1047,8 +1042,7 @@ export class SessionEdgeIntentController {
 		const decidesRules = this.decidesOwnerAxis("rule_authority", acceptedOrder);
 		if (decidesRules) this.ruleAuthorityValue = resolveRuleAuthority(classified);
 		if (classified.capabilitiesAuthorized) {
-			// Read where the outcome applies: a judgment applied later than it was made grants only what is still off. A
-			// model's reading of the owner's words is not standing: it never lets a third party's words act.
+			// Apply non-standing grants for missing classes when owner words authorize capabilities.
 			const granted = new Set(this.getEdgeGrants().map((grant) => grant.class));
 			for (const edgeClass of EDGE_CLASSES) {
 				if (edgeClass === "git.publish" && this.localCommitBranchValue !== undefined) continue;

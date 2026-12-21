@@ -5,22 +5,10 @@ import type { TimerPort } from "../util/timer-port.ts";
 import { isOwnerStoppedEnd } from "./worker-fleet-stop.ts";
 
 const FAILED_TERMINAL_STATUSES: ReadonlySet<LaneTerminalStatus> = new Set(["failed", "timeout", "budget_exhausted"]);
-/**
- * "partial", "blocked", and "canceled" are neither an outright infra failure nor a clean success —
- * each needs the parent's attention (review a partial/blocked claim, or simply note an explicit
- * stop), but folding them into `failedSinceFlush` would misclassify them as harness failures (the
- * exact bug 78a2158dd fixed in the other direction). Leaving them out of every tally instead made
- * them invisible: a blocked worker previously reported completedSinceFlush:0, failedSinceFlush:0 —
- * counted nowhere. Every LaneTerminalStatus must land in exactly one of the three tallies below.
- */
+/** "partial", "blocked", and "canceled" require parent review rather than counting as harness failures. */
 const ATTENTION_TERMINAL_STATUSES: ReadonlySet<LaneTerminalStatus> = new Set(["partial", "blocked", "canceled"]);
 
-/**
- * The most one handoff may hold the serialized delivery tail. A re-dispatch on this timer used to create a duplicate
- * consumer of the same handoff, so expiry never re-dispatches: the batch stays in `inFlight` (still the one consumer
- * of its key, still outstanding and durably pending), the tail moves on to the next handoff, and the late settlement of
- * the original notify() still completes or retries that batch.
- */
+/** Expiry never re-dispatches; the batch stays in `inFlight` while the delivery tail advances. */
 const HANDOFF_DEADLINE_MS = 1_800_000;
 const HANDOFF_RETAINED = Symbol("handoff retained");
 const MAX_OBSERVED_TERMINALS = 512;
@@ -37,31 +25,9 @@ export interface WorkerTerminalHandoffRecord {
 	goalId?: string;
 	/** Runtime-only receipt. Observation consumes delivery, never mutation review. */
 	observedAt?: string;
-	/**
-	 * Foreground submission epoch that owned the worker lane at start, mirroring
-	 * `BackgroundToolTaskRecord.ownerEpoch` (background-tool-task-controller.ts) so
-	 * `ForegroundTerminalHandoffController.resolveWake` can gate both delivery kinds uniformly.
-	 * Populated via `noteAttemptOwnerEpoch` at the three lane/attempt-creation surfaces that mint
-	 * genuinely new work: `WorkerDelegationController.prepareWorkerAttempt`'s fresh-creation branch
-	 * (ordinary in-process worker dispatch), `ManagedLaneController.record`'s dispatch phase (managed /
-	 * external-process workers, e.g. managed-workers), and `WorkerAgentControlCoordinator`'s mailbox-turn
-	 * call site (a persistent worker agent's follow-up turn), gated there on
-	 * `WorkerLifecycle.prepareAgentTurn`'s own `created` signal -- a replayed control message returns
-	 * an attempt that may predate the current process, shape-identical to a fresh mint otherwise, and
-	 * must never be re-stamped with the current epoch. Deliberately NOT threaded into
-	 * `DelegationOrchestrationLedger`/`PrepareDelegationInput` -- that path is durably persisted
-	 * (`objectiveId`, `OrchestrationEventStore`, restart-fenced), and a submission epoch is
-	 * process-local and meaningless after a restart, so it is carried on this coordinator's own
-	 * runtime-only side map instead, exactly mirroring `observedAt`'s treatment. Absent ownership (a
-	 * legacy/resumed lane, a replayed mailbox turn, or any future surface that forgets to call
-	 * `noteAttemptOwnerEpoch`) safely routes through the idle path -- it is a missed latency optimization,
-	 * never a correctness risk.
-	 */
+	/** Process-local foreground submission epoch captured at genuine creation via `noteAttemptOwnerEpoch`. */
 	ownerEpoch?: number;
-	/**
-	 * The owner started this turn by talking to the bot in its own chat (`/bot msg`, a group message): the bot's answer
-	 * belongs to that chat. Runtime-only, like `ownerEpoch`; an absent flag is the root's own work and wakes it.
-	 */
+	/** Set for owner-direct bot chat turns so replies stay in that chat instead of waking the root. */
 	ownerDirect?: true;
 }
 
@@ -80,10 +46,7 @@ interface PendingWorkerNotification {
 	key: string;
 	record: WorkerTerminalHandoffRecord;
 	durableNotificationId?: string;
-	/**
-	 * Already counted in a status event. A failed delivery returns the notification to `pending` and
-	 * redelivers it, but its terminal is not new any more, so a later status event must not count it again.
-	 */
+	/** Already counted in a status event; retries must not double-count. */
 	reportedInStatus?: boolean;
 }
 
@@ -150,30 +113,14 @@ export class WorkerNotificationCoordinator {
 	private readonly options: WorkerNotificationCoordinatorOptions;
 	private readonly warn: (message: string) => void;
 	private readonly pending = new Map<string, PendingWorkerNotification>();
-	/**
-	 * Notifications currently being attempted by notify() — moved here from `pending` the instant
-	 * delivery starts, never cleared until notify() is CONFIRMED to have settled (success or
-	 * failure). If notify() never settles, this remains the durable, externally-visible record of
-	 * what's stuck: a batch must never be reachable ONLY through the one promise closure that may
-	 * never resolve (that closure is what previously starved every worker queued behind it, with
-	 * no trace of the lost batch anywhere). getOutstandingRecords() exposes `pending ∪ inFlight` so
-	 * an owning caller can durably persist and replay them across a process restart.
-	 */
+	/** Active `notify()` batches; cleared only on settlement so stuck handoffs stay visible in `getOutstandingRecords()`. */
 	private readonly inFlight = new Map<string, PendingWorkerNotification>();
 	private readonly observedTerminals = new Map<string, string>();
-	/**
-	 * Foreground submission epoch owning an exact attempt, recorded once at creation by whichever
-	 * creation surface minted it (`WorkerDelegationController.prepareWorkerAttempt`,
-	 * `ManagedLaneController.record`'s dispatch phase) via `noteAttemptOwnerEpoch`. Read and consumed
-	 * exactly once, in `recordTerminal`, when that attempt's terminal record is built. A refresh of
-	 * the same pending terminal retains its captured epoch. An attempt with no entry (never noted, or a resumed/legacy/cross-process lane
-	 * whose creation surface could not establish current ownership) yields `ownerEpoch: undefined` on
-	 * the resulting `WorkerTerminalHandoffRecord`, which is the correct, safe default: absent
-	 * ownership routes the handoff through the idle delivery path, never the boundary fold.
-	 */
+	/** Process-local attempt owner epochs consumed once in `recordTerminal`. */
 	private readonly attemptOwnerEpochs = new Map<string, number>();
 	private scheduled = false;
 	private disposed = false;
+	private deliveryActive = false;
 	private deliveryTail = Promise.resolve();
 	private retryAlarm: NotificationAlarm | undefined;
 	private readonly alarms = new Set<NotificationAlarm>();
@@ -194,13 +141,7 @@ export class WorkerNotificationCoordinator {
 		return [...this.pending.values(), ...this.inFlight.values()].map((notification) => notification.record);
 	}
 
-	/**
-	 * Record the foreground submission epoch that owned `attemptId` at the moment its creation surface
-	 * minted it. Call exactly once, at genuine lane creation -- never on a retry/resume/drain of an
-	 * already-tracked attempt, the same discipline `goalId` already follows on this same record. An attempt
-	 * never noted here (legacy, resumed, or a creation surface with no start-time capture wired yet)
-	 * simply has no entry, which `recordTerminal` treats as absent ownership, not a match.
-	 */
+	/** Record the foreground submission epoch for a freshly minted `attemptId` (never on replay/retry). */
 	noteAttemptOwnerEpoch(attemptId: string, ownerEpoch: number): void {
 		if (this.disposed) return;
 		if (!this.attemptOwnerEpochs.has(attemptId)) this.attemptOwnerEpochs.set(attemptId, ownerEpoch);
@@ -214,9 +155,7 @@ export class WorkerNotificationCoordinator {
 			if (durableNotificationId && !inFlight.durableNotificationId) {
 				inFlight.durableNotificationId = durableNotificationId;
 			}
-			// A terminal can be observed again while its handoff is still awaiting the parent. Keep
-			// the existing receipt and consumer: replacing it in `pending` would enqueue a second
-			// wake as soon as the first delivery settles.
+			// Keep existing in-flight receipt so a second observation cannot enqueue a duplicate wake.
 			return;
 		}
 		if (isOwnerStoppedEnd(record)) {
@@ -225,9 +164,7 @@ export class WorkerNotificationCoordinator {
 		}
 		const observedAt = this.observedTerminals.get(key);
 		if (observedAt) this.rememberObserved(key, observedAt);
-		// Consumed exactly once, here, at the same point `goalId` is read off the durable projection --
-		// see `noteAttemptOwnerEpoch`'s doc comment for why an absent entry must never be treated as epoch 0
-		// or any other sentinel; it is simply omitted, same as `goalId` is omitted when absent.
+		// Consume once; absent entries stay undefined (never sentinel 0).
 		const pending = this.pending.get(key);
 		const resolvedDurableId = durableNotificationId ?? pending?.durableNotificationId;
 		const ownerEpoch =
@@ -257,11 +194,7 @@ export class WorkerNotificationCoordinator {
 		this.schedule();
 	}
 
-	/**
-	 * An end the owner's stop made: the owner already sees the stop, so it is recorded delivered at once and wakes no one, its
-	 * captured ownership dropped and the status flushed. An acknowledgment that fails stays pending in the ledger; the replay
-	 * of the next open records it again.
-	 */
+	/** Owner-stopped ends settle immediately without waking the parent. */
 	private settleOwnerStopped(
 		record: WorkerTerminalHandoffRecord,
 		key: string,
@@ -318,6 +251,7 @@ export class WorkerNotificationCoordinator {
 	dispose(): void {
 		this.disposed = true;
 		this.scheduled = false;
+		this.deliveryActive = false;
 		this.retryAlarm = undefined;
 		const alarms = [...this.alarms];
 		this.alarms.clear();
@@ -381,10 +315,7 @@ export class WorkerNotificationCoordinator {
 		clearWorkerTimer(this.options, alarm.timer, alarm.label);
 	}
 
-	/**
-	 * Waits for `work` at most HANDOFF_DEADLINE_MS. On expiry it logs and reports the batch as retained: `work` keeps
-	 * running and is never re-dispatched, but it no longer holds the delivery tail.
-	 */
+	/** Wait up to HANDOFF_DEADLINE_MS; on expiry keep `work` retained without re-dispatching. */
 	private async waitForHandoff<T>(work: Promise<T>, laneIds: readonly string[]): Promise<T | typeof HANDOFF_RETAINED> {
 		const expired = Promise.withResolvers<typeof HANDOFF_RETAINED>();
 		const alarm: NotificationAlarm = { label: "Background worker handoff deadline timer" };
@@ -407,9 +338,7 @@ export class WorkerNotificationCoordinator {
 
 	/** A confirmed delivery: the batch leaves the outbox and its durable receipts are acknowledged. */
 	private completeDelivery(batch: readonly PendingWorkerNotification[]): void {
-		// Disposal clears the process-local outbox but deliberately leaves its durable receipt
-		// pending for the next session owner. A late notifier must not write through the retired
-		// lifecycle after a replacement session may already have opened the same ledger.
+		// Disposal keeps durable receipts pending for the next session owner.
 		if (this.disposed) return;
 		for (const notification of batch) this.inFlight.delete(notification.key);
 		notifyActivity(this.options.onActivityChanged, this.warn);
@@ -426,9 +355,7 @@ export class WorkerNotificationCoordinator {
 		try {
 			this.options.markDurableDelivered(durableIds);
 		} catch (error) {
-			// Delivery is already confirmed. Retrying notify() would wake the parent twice just
-			// to repair a separate durable acknowledgment; keep the ledger pending for a future
-			// replay and make the acknowledgment failure observable instead.
+			// Delivery already succeeded; surface the ack failure without re-waking the parent.
 			this.warn(
 				`Background worker durable handoff acknowledgment failed after delivery: ${
 					error instanceof Error ? error.message : String(error)
@@ -454,6 +381,27 @@ export class WorkerNotificationCoordinator {
 	private flush(): void {
 		this.scheduled = false;
 		if (this.disposed) return;
+		if (this.deliveryActive) {
+			// Hold pending terminals together while the current delivery occupies the tail so concurrent completions coalesce into one batch.
+			try {
+				const workerRecords = this.options.getWorkerRecords();
+				this.options.emitStatus({
+					active: workerRecords.filter((record) => record.status === "queued" || record.status === "running")
+						.length,
+					queued: workerRecords.filter((record) => record.status === "queued").length,
+					running: workerRecords.filter((record) => record.status === "running").length,
+					completedSinceFlush: 0,
+					failedSinceFlush: 0,
+					attentionSinceFlush: 0,
+					terminalSinceFlush: [],
+				});
+			} catch (error) {
+				this.warn(
+					`Background worker status projection failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+			return;
+		}
 		let batch = [...this.pending.values()];
 		this.pending.clear();
 		// Claim before any observer can reenter recordTerminal or snapshot the outbox.
@@ -543,11 +491,9 @@ export class WorkerNotificationCoordinator {
 			return;
 		}
 		const batchRecords = batch.map((notification) => notification.record);
+		this.deliveryActive = true;
 		const delivery = this.deliveryTail.then(async () => {
 			if (this.disposed) return;
-			// A foreground lease wait is an in-flight side effect, not a failed attempt. Re-dispatching it
-			// on a wall-clock timer creates concurrent consumers that later persist the same handoff.
-			// Explicit rejection remains retryable; process restart replays the durable pending record.
 			const notifying = this.options.notify(batchRecords);
 			const outcome = await this.waitForHandoff(
 				notifying,
@@ -562,6 +508,11 @@ export class WorkerNotificationCoordinator {
 			}
 			this.completeDelivery(batch);
 		});
-		this.deliveryTail = delivery.catch((error: unknown) => this.failDelivery(batch, error));
+		this.deliveryTail = delivery
+			.catch((error: unknown) => this.failDelivery(batch, error))
+			.finally(() => {
+				this.deliveryActive = false;
+				if (!this.disposed && this.pending.size > 0) this.schedule();
+			});
 	}
 }
