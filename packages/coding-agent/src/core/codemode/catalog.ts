@@ -37,6 +37,7 @@ const MAX_UNION_MEMBERS = 12;
 const MAX_SUMMARY_CHARS = 140;
 const DEFAULT_SEARCH_LIMIT = 20;
 const MAX_SEARCH_LIMIT = 50;
+const EMPTY_SEARCH_INDEX_CHARS = 2_000;
 
 const CORE_TOOL_CATEGORIES: Readonly<Record<string, string>> = {
 	read: "files",
@@ -535,7 +536,6 @@ function toSearchMatch(entry: CodeModeToolEntry, detail: "compact" | "full"): Co
 }
 
 function formatSearchText(total: number, matches: readonly CodeModeSearchMatch[], detail: "compact" | "full"): string {
-	if (total === 0) return "No matching tools found.";
 	const shownNote = matches.length < total ? ` (showing ${matches.length})` : "";
 	const lines = [`Found ${total} tool${total === 1 ? "" : "s"}${shownNote}:`];
 	for (const match of matches) {
@@ -563,17 +563,10 @@ export function searchCodeModeCatalog(
 		typeof input.limit === "number" && Number.isFinite(input.limit) ? Math.trunc(input.limit) : DEFAULT_SEARCH_LIMIT;
 	const limit = Math.max(1, Math.min(MAX_SEARCH_LIMIT, rawLimit));
 
-	let filtered = catalog.filter((entry) => {
-		if (namespaceFilter && entry.namespace.toLowerCase() !== namespaceFilter) return false;
-		if (
-			categoryFilter &&
-			entry.category.toLowerCase() !== categoryFilter &&
-			entry.namespace.toLowerCase() !== categoryFilter
-		) {
-			return false;
-		}
-		return true;
-	});
+	// The prompt index labels groups by category or namespace, so either filter accepts either label.
+	const inGroup = (entry: CodeModeToolEntry, group: string | undefined) =>
+		!group || entry.namespace.toLowerCase() === group || entry.category.toLowerCase() === group;
+	let filtered = catalog.filter((entry) => inGroup(entry, namespaceFilter) && inGroup(entry, categoryFilter));
 
 	const query = input.query?.trim() ?? "";
 	if (query.length > 0) {
@@ -598,7 +591,9 @@ export function searchCodeModeCatalog(
 
 	const total = filtered.length;
 	const matches = filtered.slice(0, limit).map((entry) => toSearchMatch(entry, detail));
-	return { total, matches, text: formatSearchText(total, matches, detail) };
+	if (total > 0) return { total, matches, text: formatSearchText(total, matches, detail) };
+	const index = buildBoundedCodeModeIndex(tools, EMPTY_SEARCH_INDEX_CHARS) || "none";
+	return { total, matches, text: `No tool matches every word and filter. Available tools:\n${index}` };
 }
 
 /**
@@ -618,4 +613,19 @@ export function buildCodeModePromptIndex(tools: readonly CodeModeSourceTool[]): 
 		.sort(([left], [right]) => left.localeCompare(right))
 		.map(([group, names]) => `${group}: ${[...new Set(names)].sort((a, b) => a.localeCompare(b)).join(", ")}`)
 		.join("\n");
+}
+
+/** The index cut to `budget` characters: whole lines, then a shortened line if 24 characters remain. A cut ends in "…". */
+export function buildBoundedCodeModeIndex(tools: readonly CodeModeSourceTool[], budget: number): string {
+	let index = "";
+	for (const line of buildCodeModePromptIndex(tools).split("\n")) {
+		if (index.length + line.length + 1 <= budget) {
+			index += `${line}\n`;
+			continue;
+		}
+		const remaining = budget - index.length - 1;
+		index = remaining >= 24 ? `${index}${line.slice(0, remaining - 1).trimEnd()}…` : index && `${index.trimEnd()}…`;
+		break;
+	}
+	return index.trimEnd();
 }

@@ -6,6 +6,7 @@ import type { AssistantMessage } from "@caupulican/pi-ai";
 import { Type } from "typebox";
 import { expect, it, vi } from "vitest";
 import {
+	buildBoundedCodeModeIndex,
 	buildCodeModePromptIndex,
 	renderTsType,
 	resolveCodeModeToolByName,
@@ -253,7 +254,11 @@ it("groups prompt names by category and namespace without reading tool schemas",
 	const readSchema = vi.fn(() => argumentsSchema);
 	Object.defineProperty(tools[0]!, "parameters", { get: readSchema });
 
-	expect(buildCodeModePromptIndex(tools)).toBe("files: edit, read\nmcp_git: issue\nnotes: get, set");
+	const index = "files: edit, read\nmcp_git: issue\nnotes: get, set";
+	expect(buildCodeModePromptIndex(tools)).toBe(index);
+	expect(buildBoundedCodeModeIndex(tools, index.length + 1)).toBe(index);
+	expect(buildBoundedCodeModeIndex(tools, index.length)).toBe("files: edit, read\nmcp_git: issue…");
+	expect(buildBoundedCodeModeIndex(tools, 10)).toBe("");
 	expect(readSchema).not.toHaveBeenCalled();
 });
 
@@ -272,6 +277,9 @@ it("discovers exact TS signatures and detached full schemas by query, category a
 	expect(text).toMatchObject({ text: expect.stringContaining('"properties"') });
 	const entries = searchCodeModeCatalog(tools, { detail: "full", category: "files" }).matches;
 	expect(entries.map((x) => x.name).sort()).toEqual(["edit", "read"]);
+	expect(searchCodeModeCatalog(tools, { detail: "full", namespace: "files" }).matches).toEqual(entries);
+	const missed = searchCodeModeCatalog(tools, { query: "absent" });
+	expect(missed).toMatchObject({ total: 0, matches: [], text: expect.stringContaining("files: edit, read") });
 	expect(entries[0]!.parameters).toEqual(argumentsSchema);
 	expect(entries[0]!.parameters).not.toBe(argumentsSchema);
 	const result = await execute.execute("execute", {

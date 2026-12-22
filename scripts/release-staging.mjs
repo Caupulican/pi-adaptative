@@ -82,20 +82,25 @@ export function partitionReleasePaths(changedPaths, repoRoot = ".") {
 	};
 }
 
-/** Prefer a successful run for a SHA over an earlier cancelled/failed one. */
+/**
+ * The run that decides for one commit, from its runs newest first. A cancelled duplicate decides nothing while
+ * another run exists, and an older success never hides a newer failure.
+ */
+export function decisiveRun(runs) {
+	return runs.find((run) => run.status !== "completed" || run.conclusion !== "cancelled") ?? runs[0];
+}
+
+/** The state of a SHA's decisive run; `runs` is newest first, as `gh run list` returns it. */
 export function pickWorkflowConclusion(runs, sha) {
-	const matches = runs.filter((run) => run.headSha === sha);
-	if (matches.some((run) => run.conclusion === "success")) return { state: "completed", conclusion: "success" };
-	const active = matches.find((run) => run.status !== "completed");
-	if (active) return { state: "pending", status: active.status };
-	const done = matches.find((run) => run.status === "completed");
-	if (done) return { state: "completed", conclusion: done.conclusion };
-	return { state: "missing" };
+	const run = decisiveRun(runs.filter((entry) => entry.headSha === sha));
+	if (!run) return { state: "missing" };
+	if (run.status !== "completed") return { state: "pending", status: run.status };
+	return { state: "completed", conclusion: run.conclusion };
 }
 
 /**
  * The release gate's verdict on main's own CI for the exact commit a release would start from.
- * Main CI runs the current build/check matrix and explicit provider regressions. A release built
+ * Main CI runs the build/check matrix, the provider regressions and the harness journeys. A release built
  * on a red main ships known failures into the tag's repeated quality gate.
  */
 export function mainCiGateDecision(runs, sha) {

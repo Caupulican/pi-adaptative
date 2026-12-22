@@ -187,6 +187,8 @@ describe("repo-tier two-tier approval policy", () => {
 		);
 		expect(blocked?.block).toBe(true);
 		expect(blocked?.reason).toContain("Tier 1 gate (client repo)");
+		// Failure records shorten a refusal from its end, so the way to record a chat approval comes first.
+		expect(blocked?.reason).toMatch(/goal\(\{ action: "grant_edge".*Not run: /);
 	});
 
 	it("resolves directory-profile edge.repoTier before global without trusting repo settings", () => {

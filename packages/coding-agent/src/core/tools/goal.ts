@@ -134,7 +134,7 @@ const goalSchema = Type.Object(
 				EDGE_CLASSES.map((edgeClass) => Type.Literal(edgeClass)),
 				{
 					description:
-						"grant_edge: record an owner grant for a gated edgeClass (such as package.publish, git.publish, destructive.fs, or toolkit.script) using the operator's exact authorizing words. A granted class is not asked again.",
+						"grant_edge: record an owner grant for a gated edgeClass (such as package.publish, git.publish, destructive.fs, or toolkit.script) using the complete message in which the owner authorized it. A granted class is not asked again.",
 				},
 			),
 		),

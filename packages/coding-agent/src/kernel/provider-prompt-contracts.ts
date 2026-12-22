@@ -12,10 +12,10 @@ export const OWNER_PRECEDENCE_POLICY = "Owner instructions override conflicting 
  * (system-prompt.ts) render it once per capability class; tool text states only each tool's own limits.
  */
 export const OWNER_AUTHORIZATION_RULE =
-	"YOLO: Gather available evidence, decide routine details and act within existing grants without asking again. Ask only for a necessary fact, decision or permission the owner alone can provide.";
+	"YOLO: Gather available evidence, decide routine details and act within existing grants without asking again. Ask only for a necessary fact, decision or permission the owner alone can provide. Check an option's consequences before asking the owner to choose it.";
 
 export const TASK_OWNERSHIP_RULE =
-	"Own the requested outcome through delivery. Keep going while an authorized step remains. Do not stop at a plan or an offer to help. For questions, reviews or plans alone, answer without making changes.";
+	"Own the requested outcome through delivery. Keep going while an authorized step remains. Do not stop at a plan or an offer to help. When a request covers everything, list its full scope first and report each item as done, open or unknown. For questions, reviews or plans alone, answer without making changes.";
 
 export const FOLLOW_THROUGH_RULE =
 	"After a failure, check what took effect and try a different permitted approach. Finish independent work. Verify the requested result before claiming success.";

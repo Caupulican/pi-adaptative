@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
 	collectChangedPaths,
 	computeReleaseAllowlist,
+	decisiveRun,
 	mainCiGateDecision,
 	matchesReleaseCandidateSubject,
 	parsePorcelainPath,
@@ -106,6 +107,19 @@ test("pickWorkflowConclusion prefers success over a cancelled run on the same SH
 		pickWorkflowConclusion([{ headSha: sha, status: "in_progress", conclusion: null }], sha),
 		{ state: "pending", status: "in_progress" },
 	);
+});
+
+test("an older success or a cancelled duplicate never hides the newest concluded run", () => {
+	const sha = "abc";
+	const run = (conclusion) => ({ headSha: sha, status: "completed", conclusion });
+	assert.deepEqual(mainCiGateDecision([run("cancelled"), run("failure"), run("success")], sha), {
+		verdict: "red",
+		conclusion: "failure",
+	});
+	// A retry on the same commit replaces the failure before it.
+	assert.deepEqual(mainCiGateDecision([run("success"), run("failure")], sha), { verdict: "green" });
+	assert.equal(decisiveRun([run("cancelled")]).conclusion, "cancelled");
+	assert.equal(decisiveRun([]), undefined);
 });
 
 test("release candidate subjects include an explicit repair without matching unrelated commits", () => {

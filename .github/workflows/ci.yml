@@ -1,6 +1,6 @@
 name: CI
 
-# Normal CI runs builds, static checks and the harness journeys only.
+# Every run covers builds, static checks, the provider regressions and the harness journeys.
 # Explicitly authorized release calls additionally supply the unchanged release verifier's evidence.
 on:
   push:
@@ -20,7 +20,7 @@ on:
         required: false
         type: string
       full_suite:
-        description: Kept for callers; normal CI tests remain limited to the harness journeys
+        description: Kept for callers; normal CI tests remain limited to the provider regressions and harness journeys
         required: false
         type: boolean
         default: false
@@ -51,7 +51,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
-    timeout-minutes: ${{ inputs.release_verification == true && 25 || 20 }}
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -126,7 +126,6 @@ jobs:
           cmp "$source_assets/extensions/pi-chat/index.ts" "$assets/extensions/pi-chat/index.ts"
 
       - name: Provider regressions
-        if: inputs.release_verification == true
         run: npm run check:provider-regressions
 
       - name: Performance regressions

@@ -605,7 +605,7 @@ export function enforceRepoTierBoundary(
 	return {
 		block: true,
 		failureCode: "owner_authorization_required",
-		reason: `Tier 1 gate (${repoTier} repo): ${ungranted.operation} — ${ungranted.reason} [edgeClass: ${ungranted.class}]. No existing owner grant covers ${ungranted.class}. If the owner already authorized this in chat, record it with goal({ action: "grant_edge", edgeClass: "${ungranted.class}", quote: "<exact owner words>" }); otherwise ask the owner or use /edge allow ${ungranted.class}.`,
+		reason: `Tier 1 gate (${repoTier} repo): authorized in chat? Call goal({ action: "grant_edge", edgeClass: "${ungranted.class}", quote: "<complete owner message>" }). Otherwise ask the owner, who can type /edge allow ${ungranted.class}. Not run: ${ungranted.operation} — ${ungranted.reason} [edgeClass: ${ungranted.class}].`,
 	};
 }
 

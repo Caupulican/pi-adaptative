@@ -340,7 +340,7 @@ export function createCodeModeExecuteToolDefinition(
 			"Run JavaScript in a confined VM with `tools` and `search`. Batch file reads, searches, parallel async calls, and multi-step edits in one call instead of round-tripping.",
 		promptSnippet: `Execute JavaScript in a confined VM with tools.* (idle watchdog ${DEFAULT_CODEMODE_TIMEOUT_SECONDS}s by default, ${MAX_CODEMODE_TIMEOUT_SECONDS}s max, hard ceiling ${MAX_CODEMODE_TIMEOUT_SECONDS * 2}s). ${NESTED_EXECUTION_GUIDANCE} Shell descendants can keep a call open even with nohup or disown. Check server readiness separately.`,
 		promptGuidelines: [
-			"Batch multi-file reads, searches, and disjoint-file edits in parallel inside execute() with Promise.allSettled(...) (uncaught Promise.all rejections cancel siblings), use shQuote(value) for POSIX shell arguments and String.raw`...` inside regex/bash literals with backslashes, and return only the distilled result. Submit executable JavaScript directly.",
+			"Batch multi-file reads, searches, and disjoint-file edits in parallel inside execute() with Promise.allSettled(...) (uncaught Promise.all rejections cancel siblings), use shQuote(value) for POSIX shell arguments and String.raw`...` inside regex/bash literals with backslashes (JavaScript still evaluates dollar-brace placeholders there: write shell variables as $NAME), and return only the distilled result. Submit executable JavaScript directly.",
 			"Every tools.<name>(args) call returns Promise<string> (or rejects with ToolRefused, ToolFailed, ToolLimit, or ToolCancelled); search(queryOrOpts) / tools.search(queryOrOpts) returns { total, matches, text }.",
 		],
 		parameters: codeModeExecuteSchema,

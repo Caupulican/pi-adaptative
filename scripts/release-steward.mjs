@@ -36,7 +36,7 @@ import {
 	validateNotes,
 	verifiedBreakingEvidence,
 } from "./release-steward-rules.mjs";
-import { matchesReleaseCandidateSubject, releaseCandidateSubjects } from "./release-staging.mjs";
+import { decisiveRun, matchesReleaseCandidateSubject, releaseCandidateSubjects } from "./release-staging.mjs";
 
 const NOTES_MARKER = "<!-- release-steward:summary -->";
 const MODEL_TIMEOUT_MS = 60_000;
@@ -231,10 +231,10 @@ async function decide() {
 	const mainTip = safe("tip of main", () => ghJson(`repos/${repo}/branches/main`).commit.sha);
 	const tipCi = safe("ci.yml runs", () => {
 		const runs = ghJson(`repos/${repo}/actions/workflows/ci.yml/runs?head_sha=${sha}&per_page=20`).workflow_runs;
-		const latest = runs
-			.filter((entry) => entry.event !== "pull_request")
-			.sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
-		return latest ? { status: latest.status, conclusion: latest.conclusion, id: latest.id } : undefined;
+		const run = decisiveRun(
+			runs.filter((entry) => entry.event !== "pull_request").sort((a, b) => b.created_at.localeCompare(a.created_at)),
+		);
+		return run ? { status: run.status, conclusion: run.conclusion, id: run.id } : undefined;
 	});
 	const activeRuns = safe("release workflow runs", () =>
 		["release.yml", "build-binaries.yml"].flatMap((workflow) =>

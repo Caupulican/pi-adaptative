@@ -10,7 +10,7 @@ import {
 } from "../execution/runtime-ports.ts";
 import type { AdvisorSettings, CodeModeSettings } from "../settings/settings-schema.ts";
 import {
-	buildCodeModePromptIndex,
+	buildBoundedCodeModeIndex,
 	CODEMODE_EXCLUDED_META_TOOLS,
 	type CodeModeSourceTool,
 	resolveCodeModeToolByName,
@@ -58,21 +58,8 @@ export function codeModePrompt(
 		sections.push(
 			"CODE MODE is your primary native tool interface. Use search by query, category or namespace for exact TypeScript signatures. Submit JavaScript directly to execute, calling tools.name(args) or tools.ns.name(args). Batch independent reads, searches, and disjoint-file edits with Promise.allSettled(...) (uncaught Promise.all rejections cancel siblings; same-file mutations auto-serialize). Use String.raw`...` inside bash/regex arguments that contain backslashes. Wrapping the entire script in a string executes no code. Typed results expose .data and retain their text behavior. Use tools.mapLimit(items, concurrency, fn) for bounded batches. YAML, diff, and sha256 are pure local helpers. Return a concise value or log the values you need. Catch ToolRefused, ToolFailed and ToolLimit.",
 		);
-		let index = "";
-		for (const line of buildCodeModePromptIndex(tools).split("\n")) {
-			if (!line) continue;
-			const nextLen = index.length + line.length + 1;
-			if (nextLen <= indexBudget) {
-				index += `${line}\n`;
-				continue;
-			}
-			const remaining = indexBudget - index.length - 1;
-			if (remaining >= 24) {
-				index += `${line.slice(0, remaining - 1).trimEnd()}…\n`;
-			}
-			break;
-		}
-		if (index.trim()) sections.push(index.trimEnd());
+		const index = buildBoundedCodeModeIndex(tools, indexBudget);
+		if (index) sections.push(index);
 	}
 	if (names.includes("peer") && advisor?.enabled !== false) {
 		const call = names.includes(CODEMODE_EXECUTE_TOOL_NAME)

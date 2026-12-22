@@ -1186,5 +1186,5 @@ export function thirdPartyEdgeRefusal(operations: readonly EdgeOperation[]): { r
 
 /** The reason a blocked call carries: what stopped it and each way to grant it, pointers first. */
 export function edgeBlockReason(operation: EdgeOperation): string {
-	return `Edge [${EDGE_CONFIRMATION_REQUIRED}]: ${operation.operation} — ${operation.class} (${operation.reason}) No existing owner grant covers this action. Grant: /edge allow ${operation.class} (operator), or goal grant_edge with edgeClass "${operation.class}" and the operator's exact words (instructions). Continue with authorized work and report the blocked action. Do not retry unchanged.`;
+	return `Edge [${EDGE_CONFIRMATION_REQUIRED}]: authorized in chat? Call goal grant_edge with edgeClass "${operation.class}" and the owner's complete message as quote. Otherwise the owner can type /edge allow ${operation.class}. Not run: ${operation.operation} — ${operation.class} (${operation.reason}) Continue with authorized work and report the blocked action. Do not retry unchanged.`;
 }

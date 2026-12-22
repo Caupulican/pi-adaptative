@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+### Changed
+
+- Owner-approval refusals (Tier 1 and edge) now state the `goal grant_edge` call first, so a shortened refusal still shows how to record an approval already given in chat, and they ask for the owner's complete message, which is what the grant check verifies.
+- CodeMode `search` accepts a category name such as `files` in `namespace`, and lists the available tools when nothing matches.
+- The root prompt asks for the full scope and a per-item status when a request covers everything, and for a consequence check before the owner is asked to choose an option.
+
 ## [0.105.50] - 2026-12-21
 
 ### Added

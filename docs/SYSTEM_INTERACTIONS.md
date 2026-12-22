@@ -848,9 +848,8 @@ and one saw a transient undefined local variable. The frozen worker family subse
 green release result. Its JSON is `/tmp/pi-harness-release-regressions-2026-11-12.json`.
 
 `check:harness-regressions` explicitly lists every new focused fixture, including the initially red
-restart witness, and is called by the existing release-only `check:provider-regressions` step.
-Normal CI retains its journeys-only policy. The exact-tag Linux/Windows release matrix must execute
-these fixtures; no pass-with-no-tests option or skipped-file exception is allowed.
+restart witness, and is called by the `check:provider-regressions` step, which every `ci.yml` run executes.
+The exact-tag Linux/Windows release matrix must execute these fixtures; no pass-with-no-tests option or skipped-file exception is allowed.
 
 ### Remaining release requirements
 
@@ -880,7 +879,7 @@ The final pricing repair's aggregate result is
 `/tmp/pi-harness-release-regressions-2026-11-12-final.json`. The architect's subsequent source review
 found no remaining confirmed issue in the repaired families. Luna's independent release procedure
 review found a contradictory historical authorization sentence; the workflow documentation now
-distinguishes ordinary journeys-only CI from an explicitly owner-authorized exact-tag release.
+distinguishes ordinary CI from an explicitly owner-authorized exact-tag release.
 
 The final `npm run check` completed successfully after the pricing repair; its clone coverage and
 limits match the preceding report. No guard baseline, scanner sensitivity or size ceiling was raised.
