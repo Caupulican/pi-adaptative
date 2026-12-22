@@ -1,6 +1,6 @@
 name: CI
 
-# Every run covers builds, static checks, the provider regressions and the harness journeys.
+# Every run covers builds, static checks, the release staging tests, the provider regressions and the harness journeys.
 # Explicitly authorized release calls additionally supply the unchanged release verifier's evidence.
 on:
   push:
@@ -104,6 +104,10 @@ jobs:
         if: runner.os == 'Linux'
         # Run the same bounded search and full chart checks, sharing the latter with the exhaustive search.
         run: npm run check:static -- --explore
+
+      # The release gate's run selection and staged-path rules. They need no build, and their paths differ by platform.
+      - name: Release staging tests
+        run: node --test scripts/release-staging.test.mjs
 
       # Deterministic CI: builds are hermetic by default (see
       # packages/ai/scripts/model-catalog-generation-policy.ts) and use the COMMITTED model
