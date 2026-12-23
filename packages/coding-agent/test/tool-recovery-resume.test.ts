@@ -1,7 +1,11 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import {
+	isolatedValidationHook,
+	recordIsolatedToolExecutionFailure,
+} from "../src/core/isolated-completion-telemetry.ts";
 import { ToolRecoveryLogger } from "../src/core/tool-recovery-logger.ts";
 import { updatePersistedToolRecoveryStats } from "../src/core/tool-recovery-stats.ts";
 
@@ -76,4 +80,53 @@ it("resumes after the saved summary and the rotated tail, without replaying dupl
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+it("routes isolated validation and execution failures without double-logging foreground models", () => {
+	const fgHook = vi.fn();
+	const recordVal = vi.fn();
+	const recordFail = vi.fn();
+	const logger = {
+		recordToolArgumentValidation: recordVal,
+		recordToolExecutionFailure: recordFail,
+	};
+	const event = {
+		outcome: "repaired" as const,
+		tool: "edit",
+		failureModes: [],
+		repairsApplied: [],
+		taught: "none" as const,
+		executionOutcome: "succeeded" as const,
+	};
+	isolatedValidationHook(true, { onToolArgumentValidation: fgHook }, logger)?.(event);
+	expect(fgHook).toHaveBeenCalledTimes(1);
+	expect(recordVal).not.toHaveBeenCalled();
+
+	isolatedValidationHook(false, { onToolArgumentValidation: fgHook }, logger)?.(event);
+	expect(fgHook).toHaveBeenCalledTimes(1);
+	expect(recordVal).toHaveBeenCalledWith(event);
+
+	recordIsolatedToolExecutionFailure(
+		{
+			type: "tool_execution_end",
+			toolCallId: "t1",
+			toolName: "bash",
+			result: { details: { exitCode: 1 } },
+			isError: true,
+		},
+		{ provider: "p", id: "worker-m" },
+		logger,
+	);
+	expect(recordFail).toHaveBeenCalledWith({
+		provider: "p",
+		model: "worker-m",
+		tool: "bash",
+		details: { exitCode: 1 },
+	});
+	recordIsolatedToolExecutionFailure(
+		{ type: "tool_execution_end", toolCallId: "t2", toolName: "bash", result: {}, isError: false },
+		{ provider: "p", id: "worker-m" },
+		logger,
+	);
+	expect(recordFail).toHaveBeenCalledTimes(1);
 });

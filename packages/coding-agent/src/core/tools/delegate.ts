@@ -64,6 +64,7 @@ import {
 	MAX_FANOUT_PARTITION_SLICES,
 	MAX_FANOUT_RACE_CANDIDATES,
 } from "../delegation/worker-fanout-header.ts";
+import { formatRetiredLaneOutcome, type WorkerLaneReleaseOutcome } from "../delegation/worker-lane-isolation.ts";
 import { isReceiptTool } from "../delegation/worker-receipts.ts";
 import type { QueuedWorkerAttemptOutcome } from "../delegation/worker-start-phases.ts";
 import type { WorkerTaskSessionView } from "../delegation/worker-task-view.ts";
@@ -492,8 +493,7 @@ function createDelegateSchema(actions: readonly DelegateAction[]) {
 		},
 		{ additionalProperties: false },
 	);
-	// Keep action requirements in the advertised schema so malformed calls are classified by
-	// shared preflight before any adapter runs. Direct internal calls retain defensive checks.
+	// Keep action requirements in schema for shared preflight; internal calls keep defensive checks.
 	const requiredFields = {
 		start: ["instructions"],
 		tasks: [],
@@ -662,17 +662,14 @@ const EXACT_ACTION_FIELD_CORRECTIONS: ReadonlyArray<{
 			`delegate ${action} does not accept agentIds. Nothing was inspected or acknowledged. Use one agentId or one exact laneId per call; omit selectors only for a status overview.`,
 	},
 	{
-		// `wait` is not here: waiting is read-only, so a plural wait can only mean wait_many and is
-		// normalized to it before this table runs (see the action resolution in the executor).
+		// `wait` is read-only; plural wait normalizes to `wait_many` before this table runs.
 		actions: ["cancel", "interrupt", "resume", "retire", "handoff"],
 		field: "agentIds",
 		correction: (action) =>
 			`delegate ${action} does not accept field agentIds. Nothing was executed. Use singular agentId — one call per worker.`,
 		counterpart: { field: "agentId", conflict: "Both agentIds and agentId were sent; keep only agentId." },
 	},
-	// follow_up and send continue the worker's current task and carry only a message. A task field sent
-	// with one would change what the call means, so it is refused rather than deleted: deleting it ran the
-	// next task under the previous task's requirement ids, and its report was checked against the wrong ones.
+	// Refuse `task` on follow_up/send instead of deleting it (deleting could hijack prior requirement ids).
 	...(["requirementId", "requirementIds", "dependsOn"] as const).map((field) => ({
 		actions: ["follow_up", "send"] as readonly DelegateAction[],
 		field,
@@ -688,10 +685,7 @@ interface ActionViolation {
 	readonly overrides?: RejectionOverrides;
 }
 
-/**
- * Runs against the ORIGINAL input before any deletion or adoption, so a mapped violation can never
- * follow a partial sanitization and the verdict never depends on object-key order.
- */
+/** Runs on raw input before sanitization so verdicts never depend on key order or partial mutation. */
 function correctExactActionInput(input: DelegateToolInput, action: DelegateAction): ActionViolation | undefined {
 	for (const entry of EXACT_ACTION_FIELD_CORRECTIONS) {
 		if (!entry.actions.includes(action)) continue;
@@ -719,10 +713,7 @@ function capBriefLine(text: string, max: number): string {
 	return text.length <= max ? text : `${text.slice(0, max - 3).trimEnd()}...`;
 }
 
-/**
- * The brief as plain instructions: the goal, the instructions and the detail fields (note, refs, done when, out of scope,
- * evid, out), in that order.
- */
+/** Brief as plain instructions: goal, instructions, then detail fields in order. */
 function foldedBriefInput(input: DelegateToolInput): DelegateToolInput {
 	const { goal, note, refs, doneWhen, outOfScope, evid, out, instructions, ...rest } = input as DelegateToolInput & {
 		evid?: unknown;
@@ -752,8 +743,7 @@ function resolveTaskBrief(
 	const companion = (["note", "refs", "doneWhen", "outOfScope", "evid", "out"] as const).find(
 		(field) => input[field] !== undefined,
 	);
-	// Detail fields without a goal, and a goal that is not one clean line or that comes with instructions, are one brief in
-	// plain words: nothing is rejected for how the model split its own text (the record form stays for a one-line goal).
+	// Keep record form only for a standalone one-line goal; fold other combinations into one plain brief.
 	if (input.goal === undefined) return companion === undefined ? { input } : { input: foldedBriefInput(input) };
 	// The C1 and DEL controls cannot sit in a brief's one line: they are stripped before the goal is routed and checked.
 	const goal = input.goal.replace(/[\u007f-\u009f]/gu, "");
@@ -803,10 +793,7 @@ function resolveTaskBrief(
 	return { input: { ...input, instructions: renderTaskBrief(brief) }, brief };
 }
 
-/**
- * The input an action accepts: refused by name, or with each absorbed spelling of the closed alias map moved to its
- * canonical field and listed in `normalized` as `from->to`, so the result reports it.
- */
+/** Accept input per action: refuse unknown fields or fold closed aliases into canonical fields with `normalized`. */
 function sanitizeExactActionInput(
 	input: DelegateToolInput,
 	action: DelegateAction,
@@ -835,8 +822,7 @@ function sanitizeExactActionInput(
 		if ((action === "follow_up" || action === "send") && field === "task") {
 			const taskText = typeof exactInput.task === "string" ? exactInput.task : "";
 			const messageText = typeof exactInput.message === "string" ? exactInput.message.trim() : "";
-			// `task` is the start/profile_create brief on the shared schema; on a message action
-			// it can only be the message. Both fields together is a conflict; drop neither.
+			// On message actions `task` maps to `message`; supplying both conflicts.
 			if (taskText.trim() && !messageText) {
 				exactInput.message = exactInput.task;
 				delete exactInput.task;
@@ -877,9 +863,7 @@ function sanitizeExactActionInput(
 		if (action === "start" && field === "task") {
 			const taskText = typeof exactInput.task === "string" ? exactInput.task : "";
 			const instructionsText = exactInput.instructions;
-			// `task` is a profile_create field on the shared schema. A start that only
-			// populated it still has the worker brief — use it. Both fields together is a
-			// conflict; do not drop either.
+			// On start, `task` substitutes for brief only when alone; both together conflicts.
 			if (taskText.trim()) {
 				exactInput.instructions = instructionsText?.trim() ? `${taskText}\n\n${instructionsText}` : taskText;
 				delete exactInput.task;
@@ -956,9 +940,7 @@ function sanitizeExactActionInput(
 				},
 			};
 		}
-		// Every other field outside the action's list and outside the closed alias map is refused by name, with the
-		// action's schema and a removal patch: deleting it and proceeding ran a call the model did not write, and the
-		// reply never said which of its fields the host ignored.
+		// Refuse fields outside the action list and closed alias map by name with removal patch.
 		return {
 			input: exactInput,
 			violation: {
@@ -1362,10 +1344,7 @@ function screenedExecution(
 	});
 }
 
-/**
- * A refusal: nothing ran. The record is the canonical fact; the content is its tagged model view, with the `s` and
- * `r` lines of an input refusal after it.
- */
+/** Refusal record plus tagged model view (with `s`/`r` lines on input refusals). */
 function refusalResult(err: DelegateErrRecord, details: DelegateToolDetails, errorKind?: "operation_outcome") {
 	return {
 		content: [
@@ -1403,6 +1382,7 @@ export interface DelegateToolDependencies {
 	/** Active owner settings only; omitted/absent preserves the existing lean prompt verbatim. */
 	workerModelPinPolicy?: WorkerModelPinPolicy;
 	workerAgentControl?: WorkerAgentControlPort;
+	awaitRetiredLaneRelease?: (agentId: string) => Promise<WorkerLaneReleaseOutcome | undefined>;
 	/** Effective tools and capabilities the host compiled for a lane, shown once on start. */
 	describeWorkerGrant?: (laneId: string) => WorkerGrantSummary | undefined;
 	/** Root-only bounded lane inspection and durable mutation-review acknowledgement. */
@@ -1436,10 +1416,7 @@ function queuedWaitLine(record: LaneRecord | undefined): string | undefined {
 	return record?.status === "queued" && record.waitReason ? `waiting: ${record.waitReason}` : undefined;
 }
 
-/**
- * First line of a start result. The model chose the worker's tools, model, and path; this is the host's answer to what it
- * actually compiled, what the starting session's ceiling withheld (never narrowed silently), and why a queued lane waits.
- */
+/** First line of a start result: compiled tools/model/path, ceiling withholdings, and queue wait reason. */
 function describeStartedWorker(
 	{ record, similarLaneIds, modelMoves, parentCeilingHolds }: StartedWorker,
 	grant: WorkerGrantSummary | undefined,
@@ -1474,10 +1451,7 @@ function describeStartedWorker(
 
 const MAX_IDLE_SPECIALISTS_LISTED = 5;
 
-/**
- * Said at the moment a fresh worker is minted: the specialists that already exist, are idle, and were
- * passed over. Waking one keeps its history and costs no new context; the model routes, so it is told.
- */
+/** Note idle specialists passed over when minting a fresh worker so the model can route reuse. */
 function describeIdleSpecialists(agents: readonly WorkerAgentView[]): string | undefined {
 	if (agents.length === 0) return undefined;
 	const listed = agents.slice(0, MAX_IDLE_SPECIALISTS_LISTED).map((agent) => {
@@ -1692,10 +1666,7 @@ function boundedWaitTimeoutProjection(observes: string, nextAction: string) {
 	};
 }
 
-/**
- * A wait the owner's input ended before what it waited for arrived. It is neither a timeout nor a stall: the wait
- * returned so the input is not held behind it, and the waited work keeps going.
- */
+/** Wait interrupted by owner input (neither timeout nor stall; waited work continues). */
 function waitSteeredProjection(observes: string, awaited: string) {
 	return {
 		steered: true as const,
@@ -1795,11 +1766,7 @@ function workerTaskSessionJson(
 	);
 }
 
-/**
- * The single normalization from one `delegate start` call to the host request. Both start entrances
- * -- anonymous and explicitly named with options -- describe the same admitted command, so they build
- * it here instead of each repeating the authority, fork and task-context shaping.
- */
+/** Shared normalization from `delegate start` (anonymous or named) to the host request. */
 function buildDelegateStartRequest(input: {
 	instructions: string;
 	/** The structured task `instructions` was rendered from; stored beside it on the dispatch. */
@@ -1812,8 +1779,7 @@ function buildDelegateStartRequest(input: {
 	reuseAgentId?: string;
 }): WorkerDelegationRequest {
 	const tool = input.toolInput;
-	// A requirement is met on a command receipt or a recorded change. A read-only worker whose tools run no command has neither,
-	// so its report could never meet a requirement: refuse the dispatch instead of burning a run that ends needs_more.
+	// Refuse requirement-bound read-only workers without a command tool (could never produce proof).
 	if (
 		input.requirementIds.length > 0 &&
 		tool.readOnly === true &&
@@ -1836,8 +1802,7 @@ function buildDelegateStartRequest(input: {
 		...(profileId ? { profileId } : {}),
 		...(authority ? { authority } : {}),
 		...(tool.forkTurns ? { forkTurns: tool.forkTurns } : {}),
-		// A named recipient is already the caller's routing decision and runs alongside any other worker;
-		// parallelWork only asks for a separate context when no recipient is named.
+		// A named recipient runs alongside others; `parallelWork` only splits anonymous dispatches.
 		...(tool.parallelWork && !tool.agentId ? { parallelWork: tool.parallelWork } : {}),
 		...(input.dependsOnTaskIds || input.requirementIds.length > 0
 			? {
@@ -1891,8 +1856,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 				expanded,
 			});
 		},
-		// The kernel shows the model a failed call's record, not the call's own result; the refusal view (its reason, and
-		// for an input refusal the schema fragment and remedies) reaches the model as that record's evidence.
+		// Attach the refusal view as record evidence because the kernel shows failed records, not results.
 		failureRecovery: {
 			getFailureEvidence: (_params, failure) => failure.message,
 			getValidationCorrection: (args) => delegateValidationCorrection(args, availableActions),
@@ -1974,8 +1938,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 					let resolvedFromAgent: string | undefined;
 					let modelTransfer: ModelTransferRecord | undefined;
 					if (!laneId && agentId) {
-						// An agent identity names its latest task lane; a status question about an agent
-						// has that one exact answer, so it is resolved instead of refused.
+						// Resolve an agent id to its latest task lane so status queries get one exact answer.
 						const resolver = deps.workerAgentControl?.resolveWorkerAgentLane;
 						if (!resolver) {
 							return invalid(
@@ -2538,9 +2501,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 								details,
 							);
 						}
-						// An accepted message waits in the mailbox while its worker is suspended, running or still
-						// releasing resources; the host starts it when the worker is idle again. A failed release
-						// names what the turn waits for instead: the host's retry, or nothing in this session.
+						// Queue accepted messages while busy/releasing; name what holds the turn on a failed release.
 						const releaseHold = parseSpecialistReleaseHold(outcome.skipReason);
 						const waitsForIdle =
 							!outcome.started &&
@@ -2643,34 +2604,29 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 						};
 					}
 					if (action === "retire") {
-						if (!deps.workerAgentControl) {
+						if (!deps.workerAgentControl)
 							return invalid("delegate retire is unavailable", {
 								started: false,
 								action,
 								agentId,
 								skipReason: "worker_agent_control_unavailable",
 							});
-						}
-						const retireOptions = input.force === true ? { discardPending: true } : undefined;
-						const outcome = retireOptions
-							? deps.workerAgentControl.retireWorkerAgent(agentId, workerScope, retireOptions)
-							: workerScope
-								? deps.workerAgentControl.retireWorkerAgent(agentId, workerScope)
-								: deps.workerAgentControl.retireWorkerAgent(agentId);
+						const opts = { suppressLaneNotice: true, ...(input.force === true && { discardPending: true }) };
+						const outcome = deps.workerAgentControl.retireWorkerAgent(agentId, workerScope, opts);
+						const lane = deps.awaitRetiredLaneRelease
+							? await deps.awaitRetiredLaneRelease(agentId)
+							: await deps.workerAgentControl.awaitRetiredLaneRelease?.(agentId);
+						const note = formatRetiredLaneOutcome(agentId, lane);
+						const kept =
+							lane?.kind === "abandoned" ? { keptLaneKey: lane.laneKey, keptLaneCause: lane.cause } : undefined;
 						return {
 							content: [
 								{
 									type: "text" as const,
-									text: `worker ${agentId} ${outcome.replayed ? "was already retired" : "retired"}; binding and transcript retained`,
+									text: `worker ${agentId} ${outcome.replayed ? "was already retired" : "retired"}; binding and transcript retained${note ? `\n${note}` : ""}`,
 								},
 							],
-							details: {
-								started: true,
-								action,
-								agentId,
-								accepted: true,
-								replayed: outcome.replayed,
-							},
+							details: { started: true, action, agentId, accepted: true, replayed: outcome.replayed, ...kept },
 						};
 					}
 					if (!deps.workerAgentControl)
@@ -2702,11 +2658,9 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 						},
 					};
 				}
-				// Persistent reuse: start with agentId dispatches this task onto the existing worker's
-				// durable conversation instead of silently minting a context-free fresh agent.
+				// Reuse the named worker's durable conversation instead of minting a fresh agent.
 				if (agentId && (input.slices !== undefined || input.race !== undefined)) {
-					// A named recipient is one worker's persistent context; a fan-out starts fresh ones. The
-					// recipient is never silently dropped to make the call work.
+					// Never drop a named recipient to fan out.
 					return invalid(
 						"delegate slices/race start fresh workers and cannot name an agentId; drop agentId, or start the named worker without slices/race",
 						{ started: false, action, agentId, skipReason: "fanout_agent_id_conflict" },
@@ -2748,9 +2702,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 						input.knowledge,
 						input.subscriptions,
 					].some((field) => field !== undefined);
-					// Explicit options on a named worker are not refused unheard: the host compiles them and
-					// admits the start only if they describe that worker's own effective specialization.
-					// Anything else is different work and is reported as incompatible, not duplicated.
+					// Compile explicit options on a named worker; admit only if matching its specialization.
 					const replayScope = deps.resolveMessageReplayScope?.();
 					if (!replayScope) {
 						return invalid("delegate start with agentId requires a durable message replay scope", {
@@ -2838,8 +2790,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 						...(workerScope ?? {}),
 						...(dependsOnTaskIds ? { dependsOnTaskIds } : {}),
 						idempotencyKey: replayKey,
-						// An explicit start is new work on this specialist, correlated to the goal that is
-						// current right now; `follow_up` remains the intentional continuation.
+						// Explicit start correlates new work to the current goal (`follow_up` continues).
 						newTask: {
 							...(currentGoal ? { goal: currentGoal } : {}),
 							...(requirementIds.length > 0 ? { requirementIds } : {}),
@@ -2903,9 +2854,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 					};
 				}
 				if (input.readOnly && input.toolNames) {
-					// readOnly narrows the capability set before tools are matched against it, so an
-					// explicit shell/write/network tool can never be granted. Say so here, before a lane
-					// exists, instead of failing the dispatch with a capability code the model has to decode.
+					// Reject explicit shell/write/network tools with readOnly before lane creation.
 					const { excluded } = partitionToolsForReadOnly(input.toolNames);
 					if (excluded.length > 0) {
 						return invalid(
@@ -2963,8 +2912,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 					toolInput: input,
 					dispatchCwd: deps.getDispatchCwd?.(),
 					requirementIds,
-					// Host-owned replay identity for this exact tool call: a replay of the same call must
-					// return the same task, whether it is still running or already settled.
+					// Replay identity for this call returns the same task whether running or settled.
 					...(anonymousReplayScope
 						? {
 								messageReplayKey: messageIdempotencyKey(

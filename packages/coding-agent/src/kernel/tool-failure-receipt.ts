@@ -21,7 +21,7 @@ export type ToolReceiptValue =
 export type AgentToolFailureReceipt = Readonly<Record<string, ToolReceiptValue>>;
 
 /** Objects and arrays may nest at most this many levels, the receipt's own object being level 1. */
-const MAX_RECEIPT_DEPTH = 3;
+const MAX_RECEIPT_DEPTH = 4;
 const MAX_RECEIPT_KEYS = 16;
 const MAX_RECEIPT_ITEMS = 32;
 const MAX_RECEIPT_STRING_CHARS = 512;

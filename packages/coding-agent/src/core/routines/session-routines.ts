@@ -11,7 +11,7 @@ import type { PersistentBotTeamStore } from "../delegation/persistent-bot-team-s
 import type { WorkerTerminalHandoffRecord } from "../delegation/worker-notification-coordinator.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { GoalWatchFacts } from "../goals/goal-runtime-snapshot.ts";
-import type { GoalState } from "../goals/goal-state.ts";
+import { type GoalState, isGoalExecutionActive } from "../goals/goal-state.ts";
 import type { SessionWatchView } from "../watches/session-watch-service.ts";
 import type { SessionAutoWatchPort } from "../watches/watch-auto-arm.ts";
 import { createWatchTool } from "../watches/watch-tool.ts";
@@ -62,6 +62,7 @@ export class SessionRoutines {
 		goals: {
 			boundTo: (goalId: string) => this.runtime?.goalWatches.boundTo(goalId) ?? [],
 			anyLive: () => this.runtime?.goalWatches.anyLive() ?? false,
+			liveRemainingMs: () => this.runtime?.goalWatches.liveRemainingMs?.(),
 			waitsOutside: (state: GoalState) => this.runtime?.goalWatches.waitsOutside(state) ?? [],
 		} satisfies GoalWatchFacts,
 		subscribe: (listener: () => void): (() => void) => {
@@ -173,6 +174,11 @@ export class SessionRoutines {
 		if (!runtime) return { dispatched: [], failed: [] };
 		if (routineIdFilter) runtime.scheduler.run(routineIdFilter, undefined, commandId);
 		return runtime.scheduler.tick();
+	}
+
+	/** Triggers off-turn outside-wait checks when an active goal starts stalling. */
+	noteGoalChanged(goal: GoalState): void {
+		if (isGoalExecutionActive(goal.status) && goal.stallTurns >= 1) this.runtime?.noteGoalChanged?.(goal);
 	}
 
 	/** Stops the runtime and joins it; nothing to join when none was built. */

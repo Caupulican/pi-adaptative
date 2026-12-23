@@ -1310,3 +1310,159 @@ describe("active_skill_context:* prefix retention and refusal codes", () => {
 		expect(authRebuilds.at(-1)).toContain("fixed_head_changed");
 	});
 });
+
+describe("B1–B5 regressions", () => {
+	it("retains GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE and distinguishes no_previous_accepted from continuation_unproven", async () => {
+		const { replayableBodyAliases } = await import("../src/core/memory/continuous-chat-history-aliases.ts");
+		const { GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE } = await import(
+			"../src/kernel/session/parent-input-custom-types.ts"
+		);
+		const goalMsg = createCustomMessage(
+			GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE,
+			"Continue goal.",
+			false,
+			undefined,
+			new Date(0).toISOString(),
+		);
+		expect(replayableBodyAliases([goalMsg], false)).toEqual([]);
+
+		const f = fixture(true);
+		const rebuilds: string[] = [];
+		f.controls.onTurnFrameRebuilt = (reason) => rebuilds.push(reason);
+		await f.begin("Turn 1.");
+		await f.send();
+		f.controls.covered = false;
+		await f.begin("Turn 2.");
+		await f.send();
+		expect(rebuilds.at(-1)).toContain("continuation_unproven");
+
+		const f2 = fixture(true);
+		f2.controls.budget = 1_000_000;
+		const rebuilds2: string[] = [];
+		f2.controls.onTurnFrameRebuilt = (reason) => rebuilds2.push(reason);
+		await f2.begin("y".repeat(800_000));
+		await f2.send();
+		await f2.begin("Fresh turn.");
+		await f2.send();
+		expect(rebuilds2.at(-1)).toContain("no_previous_accepted");
+	});
+
+	it("retains active and pointer tool failure ledger mid-turn and refuses missing_control_clear cross-turn", async () => {
+		const { TOOL_FAILURE_LEDGER_TRANSIENT_KIND, TOOL_FAILURE_LEDGER_CLEARED_TEXT } = await import(
+			"../src/kernel/tool-failure-memory.ts"
+		);
+		const { classifyReplayableControl } = await import("../src/core/memory/continuous-chat-history-aliases.ts");
+		const activeLedger = createCustomMessage(
+			TOOL_FAILURE_LEDGER_TRANSIENT_KIND,
+			`ACTIVE FAILURE${TRANSIENT_RECORD_SUPERSEDING_NOTE}`,
+			false,
+			{ superseding: true },
+			new Date(10).toISOString(),
+		);
+		const pointerLedger = createCustomMessage(
+			TOOL_FAILURE_LEDGER_TRANSIENT_KIND,
+			"failure ledger unchanged",
+			false,
+			{ pointer: true },
+			new Date(11).toISOString(),
+		);
+		const clearedLedger = createCustomMessage(
+			TOOL_FAILURE_LEDGER_TRANSIENT_KIND,
+			`${TOOL_FAILURE_LEDGER_CLEARED_TEXT}${TRANSIENT_RECORD_SUPERSEDING_NOTE}`,
+			false,
+			{ superseding: true },
+			new Date(12).toISOString(),
+		);
+		expect(classifyReplayableControl(activeLedger as Extract<AgentMessage, { role: "custom" }>)).toBe("active");
+		expect(classifyReplayableControl(pointerLedger as Extract<AgentMessage, { role: "custom" }>)).toBe("active");
+		expect(classifyReplayableControl(clearedLedger as Extract<AgentMessage, { role: "custom" }>)).toBe("cleared");
+		expect(
+			classifyReplayableControl(
+				createCustomMessage(
+					TOOL_FAILURE_LEDGER_TRANSIENT_KIND,
+					`ACTIVE FAILURE${TRANSIENT_RECORD_SUPERSEDING_NOTE}`,
+					false,
+					{ superseding: true, ...transientRecordPackedDetails({}, "context_gc") },
+					new Date(13).toISOString(),
+				) as Extract<AgentMessage, { role: "custom" }>,
+			),
+		).toBeUndefined();
+
+		const f = fixture(true);
+		const rebuilds: string[] = [];
+		f.controls.onTurnFrameRebuilt = (reason) => rebuilds.push(reason);
+		f.transient.push(activeLedger);
+		await f.begin("Turn 1.");
+		await f.send();
+		f.transient.length = 0;
+		await f.begin("Turn 2 without clear.");
+		await f.send();
+		expect(rebuilds.at(-1)).toContain("missing_control_clear");
+	});
+
+	it("keeps cached prefix when total tokens pass 192k with small optional history, but drops cross-turn optional history >192k", async () => {
+		const f = fixture(true);
+		f.controls.budget = 1_000_000;
+		const rebuilds: string[] = [];
+		f.controls.onTurnFrameRebuilt = (reason) => rebuilds.push(reason);
+		await f.begin("Old window.");
+		await f.send();
+		await f.begin("x".repeat(800_000));
+		await f.send();
+		expect(JSON.stringify(f.wires.at(-1))).toContain("Old window.");
+		await f.send();
+		expect(JSON.stringify(f.wires.at(-1))).toContain("Old window.");
+		expect(rebuilds).toEqual([]);
+
+		const f2 = fixture(true);
+		f2.controls.budget = 1_000_000;
+		const rebuilds2: string[] = [];
+		f2.controls.onTurnFrameRebuilt = (reason) => rebuilds2.push(reason);
+		await f2.begin("y".repeat(400_000));
+		await f2.send();
+		await f2.begin("z".repeat(400_000));
+		await f2.send();
+		await f2.begin("Next turn.");
+		await f2.send();
+		expect(JSON.stringify(f2.wires.at(-1))).not.toContain("y".repeat(100));
+		expect(rebuilds2.at(-1)).toContain("history_token_limit=");
+	});
+
+	it("removes # Compactions from foreground system prompt and preserves compaction instructions", async () => {
+		const {
+			CONTINUOUS_CHAT_COMPACTION_INSTRUCTIONS,
+			CONTINUOUS_CHAT_COMPACTION_SYSTEM_PROMPT,
+			CONTINUOUS_CHAT_SYSTEM_PROMPT,
+		} = await import("../src/core/memory/continuous-chat-prompt.ts");
+		expect(CONTINUOUS_CHAT_SYSTEM_PROMPT).not.toContain("\n# Compactions");
+		expect(CONTINUOUS_CHAT_SYSTEM_PROMPT).toContain("Unless a user message begins with '# Compactions'");
+		expect(CONTINUOUS_CHAT_COMPACTION_SYSTEM_PROMPT).toContain(CONTINUOUS_CHAT_COMPACTION_INSTRUCTIONS);
+	});
+
+	it("keeps contiguous ranges live within a turn, resets across beginTurn, and supports bounded backlog catch-up", async () => {
+		const { ContinuousChatSummaryDemand, MAX_SUMMARY_REQUESTS_PER_WAVE } = await import(
+			"../src/core/memory/continuous-chat-summary-demand.ts"
+		);
+		const demand = new ContinuousChatSummaryDemand();
+		demand.observe({ firstMessage: 10, end: 15 });
+		demand.observe({ firstMessage: 15, end: 20 });
+		expect(demand.admission({ level: 0, ordinal: 12 }, () => false).reserve()).toBeDefined();
+		expect(demand.admission({ level: 0, ordinal: 16 }, () => false).reserve()).toBeDefined();
+
+		// beginTurn demotes prior-turn items into backlog capped at 1 per wave for metered models.
+		demand.beginTurn(20);
+		demand.observe({ firstMessage: 20, end: 28 });
+		const oldItem = { level: 0, ordinal: 2 };
+		const prevTurnItem = { level: 0, ordinal: 15 };
+		expect(demand.admission(prevTurnItem, () => false).reserve()).toBeDefined();
+		expect(demand.admission({ level: 0, ordinal: 16 }, () => false).reserve()).toBeUndefined();
+		expect(demand.admission(oldItem, () => false).reserve()).toBeUndefined();
+
+		// Unmetered/overflow catch-up allows up to MAX_SUMMARY_REQUESTS_PER_WAVE old items per wave.
+		demand.beginTurn(28, MAX_SUMMARY_REQUESTS_PER_WAVE);
+		for (let i = 0; i < MAX_SUMMARY_REQUESTS_PER_WAVE; i++) {
+			expect(demand.admission(oldItem, () => false).reserve()).toBeDefined();
+		}
+		expect(demand.admission(oldItem, () => false).reserve()).toBeUndefined();
+	});
+});

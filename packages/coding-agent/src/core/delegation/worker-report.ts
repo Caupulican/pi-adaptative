@@ -141,7 +141,10 @@ function submitReportSchema(blockerCodes: readonly WorkerDeclarableBlocker[]) {
 								description:
 									"Copy the exact path from a host file-change receipt or its changed-file list. Relative paths use the worker's working directory even after shell cd.",
 							}),
-							what: Type.String(),
+							what: Type.String({
+								minLength: 1,
+								description: "Short summary of what changed in this file.",
+							}),
 							serves: Type.Optional(
 								Type.Array(Type.String(), { description: "Requirement ids this change serves." }),
 							),
@@ -191,7 +194,19 @@ function submitReportSchema(blockerCodes: readonly WorkerDeclarableBlocker[]) {
 			findings: Type.Optional(
 				Type.Array(
 					Type.Object(
-						{ summary: Type.String(), confidence: Type.Optional(Type.Number()) },
+						{
+							summary: Type.String({
+								minLength: 1,
+								description: "One concrete, verified finding.",
+							}),
+							confidence: Type.Optional(
+								Type.Number({
+									minimum: 0,
+									maximum: 1,
+									description: "Confidence score from 0 to 1 (default 0.5).",
+								}),
+							),
+						},
 						{ additionalProperties: false },
 					),
 				),
@@ -233,12 +248,7 @@ function submitReportSchemaWithProgress(blockerCodes: readonly WorkerDeclarableB
 	);
 }
 
-/**
- * The typed flags a worker's report schema depends on, read from its durable contract: a delegation runtime (granted
- * children) may declare `needs_root_answer`, a leaf may not; a routine's run may send the `progress` section, no other
- * worker may. The live tool, the recovery check and the tool factory all take their schema from `submitReportParametersFor`,
- * so the three cannot disagree.
- */
+/** Report schema flags from durable contract (shared by live tool, recovery check, and factory via `submitReportParametersFor`). */
 export interface WorkerReportCapabilities {
 	readonly rootAnswer: boolean;
 	readonly progress: boolean;
@@ -342,10 +352,7 @@ function clipped(values: readonly string[] | undefined, maximumCount: number, ma
 	return result;
 }
 
-/**
- * The refusal a report's reason codes meet, or undefined when they are a valid list. The one rule for the live tool and the
- * recovery check: a refused call is a tool error, and a persisted call that meets it is not a recovered report.
- */
+/** Refusal message for invalid report reason codes (shared by live tool and recovery check). */
 export function reasonCodesRefusal(reasonCodes: readonly string[] | undefined): string | undefined {
 	return reasonCodes === undefined || isVerdictReasonCodeList(reasonCodes)
 		? undefined
@@ -358,8 +365,7 @@ export function submittedReportFromArguments(
 	capabilities: WorkerReportCapabilities,
 	receipts: readonly WorkerCommandReceipt[] = [],
 ): SubmittedWorkerReport {
-	// The one place submitted arguments become a report (the live tool and the recovery check both call it): a worker whose
-	// compiled contract does not grant `progress` is refused here, whatever schema the call was checked against.
+	// Single argument-to-report conversion: refuse `progress` here unless granted by the contract.
 	if (args.progress !== undefined && !capabilities.progress)
 		throw new Error("submit_report.progress is not granted to this worker; send the report without it.");
 	const leaderAction = args.leaderAction === undefined ? undefined : parseLeaderAction(args.leaderAction);
@@ -432,8 +438,7 @@ export function submittedReportFromArguments(
 				)
 					throw new Error("Each submit_report check needs a host receiptId or exact command.");
 				const cited = receiptId ? indexedReceipts?.get(receiptId) : undefined;
-				// With an ID, only this attempt's recorded command may appear as proof. A worker's
-				// redundant display text cannot change the command the parent reads or judges.
+				// With an ID, only this attempt's recorded command may serve as proof.
 				const command = receiptId
 					? {
 							command: cited?.command ?? "Command unavailable for cited receipt",
@@ -466,11 +471,7 @@ export function submittedReportFromArguments(
 	};
 }
 
-/**
- * The per-attempt report tool. It has no side effect beyond recording the arguments and ends the run
- * after its result; it is not part of the worker's granted tool surface, so the grant, the gateway and
- * the operation gate never see it, and the executor admits it by name.
- */
+/** Per-attempt report tool (records args and ends run); excluded from grant/gateway and admitted by name. */
 export function createSubmitReportTool(
 	capture: WorkerReportCapture,
 	capabilities: WorkerReportCapabilities,
@@ -481,7 +482,7 @@ export function createSubmitReportTool(
 		label: "Submit report",
 		readOnly: true,
 		description:
-			"Report what you did, each requirement's status and evidence, command checks, host-recorded files and remaining work. Copy host receipts for checks or use checks: [] for file tools only. Calling this ends your task. A plain text answer is accepted but cannot be checked against host records.",
+			"Report what you did, each requirement's status and evidence, command checks (checks: [{ receiptId, result }] or [] for file tools only), host-recorded changes (changes: [{ file, what }]), findings (findings: [{ summary, confidence }]) and remaining work. Calling this ends your task. A plain text answer is accepted but cannot be checked against host records.",
 		parameters: submitReportParametersFor(capabilities),
 		execute: async (toolCallId, params) => {
 			capture.submitted = submittedReportFromArguments(params, capabilities, receipts);
@@ -527,11 +528,7 @@ type CheckEvidence =
 	| { kind: "missing" | "ambiguous" | "unavailable" | "mismatch" | "incomplete" }
 	| { kind: "resolved"; receipt: WorkerCommandReceipt; outcome: "passed" | "failed" };
 
-/**
- * A check that names no receipt is the host's own record of the very same command: receipts and checks carry the digest
- * of the exact command, so equal digests identify it (the latest run when it ran more than once). A check with no
- * exact match stays without a receipt and is reported as such.
- */
+/** Match an unnamed check to the latest host receipt with the same exact command digest. */
 function citedByCommand(check: WorkerReportCheck, receipts: readonly WorkerCommandReceipt[]): WorkerReportCheck {
 	if (check.receiptId || !check.commandDigest) return check;
 	const latest = receipts.filter((receipt) => receipt.commandDigest === check.commandDigest).at(-1);
@@ -551,11 +548,7 @@ function resolveCheckEvidence(
 	return outcome ? { kind: "resolved", receipt, outcome } : { kind: "incomplete" };
 }
 
-/**
- * The host's own reading of one reported check: the finished receipt it resolves to (the receipt the check names, or the latest
- * receipt of the same command when it names none) and that receipt's outcome. Undefined when no finished host receipt matches
- * the check. Proof sheets read checks through this, so they judge a check exactly as the host's delivery verdict does.
- */
+/** Host reading of a reported check (named or digest-matched finished receipt and outcome); shared with proof sheets. */
 export function resolvedCheckReceipt(
 	check: WorkerReportCheck,
 	receipts: readonly WorkerCommandReceipt[],
@@ -639,11 +632,7 @@ const RECORD_CITATION_REASON_CODES: ReadonlySet<string> = new Set([
 	"requirement_evidence_incomplete",
 ]);
 
-/**
- * Whether a verdict is worth one more worker turn. Only missing or contradicted proof is: a requirement
- * the worker honestly reports as partial or not met has nothing left to prove, and pressing it for more
- * would push a truthful report toward a different one. That verdict still reaches the root as it is.
- */
+/** Whether a verdict warrants another turn (only missing or contradicted proof, never honest partial/not-met). */
 export function worthAFollowUpTurn(verdict: WorkerHostVerdict): boolean {
 	return (
 		(verdict.verdict === "needs_more" || verdict.verdict === "rejected") &&
@@ -661,13 +650,16 @@ export function buildNeedsMoreRequest(
 	const citesRecord = verdict.reasonCodes.some(
 		(code) => code.startsWith("check_") || RECORD_CITATION_REASON_CODES.has(code),
 	);
-	const recorded =
-		receipts.length > 0 && citesRecord
+	const recorded = !citesRecord
+		? []
+		: receipts.length > 0
 			? [
-					"Commands the host recorded. Copy the relevant checks entry, leaving command out. Use its receiptId in requirement evidence if it supports that requirement:",
-					...receipts.slice(-12).map(receiptLine),
+					`Commands the host recorded${receipts.length > 24 ? ` (showing latest 24 of ${receipts.length}; ${receipts.length - 24} earlier omitted)` : ""}. Copy the relevant checks entry, leaving command out. Use its receiptId in requirement evidence if it supports that requirement:`,
+					...receipts.slice(-24).map(receiptLine),
 				]
-			: [];
+			: [
+					"No command receipts were recorded for this attempt. Resubmit with checks: [] (describe reads/searches in summary).",
+				];
 	const repairChanges = verdict.reasonCodes.some(
 		(code) => code === "change_not_recorded" || code === "unreported_changes",
 	);
@@ -698,8 +690,7 @@ function verdict(
 		verdict: kind,
 		coveredRequirementIds: [...(parts.covered ?? [])],
 		...(parts.allRequirementsCovered !== undefined ? { allRequirementsCovered: parts.allRequirementsCovered } : {}),
-		// A claim keeps a missing line of at most MAX_WORKER_REPORT_TEXT_CHARS and rejects a longer one, so each is bounded
-		// here: a line quotes a path, a list of paths or a worker's note, any of which can reach that bound alone.
+		// Bound each line to MAX_WORKER_REPORT_TEXT_CHARS because quoted paths/notes can hit the cap alone.
 		missing: [...(parts.missing ?? [])]
 			.slice(0, MAX_WORKER_REPORT_ENTRIES)
 			.map((line) => boundedText(line, MAX_WORKER_REPORT_TEXT_CHARS)),
@@ -709,11 +700,7 @@ function verdict(
 	};
 }
 
-/**
- * Check a submitted report against the host's records, in code. Contradicted claims reject; named
- * proof that is missing needs more; otherwise the report is accepted. Nothing here reads the worker's
- * prose: a check passes only if its receipt says so, a changed file only if the host recorded it.
- */
+/** Verify a submitted report purely against host receipts and recorded file changes (never prose). */
 export function judgeSubmittedReport(input: {
 	submitted: SubmittedWorkerReport;
 	context: WorkerReportContext;
@@ -746,7 +733,9 @@ export function judgeSubmittedReport(input: {
 			reasons.push("check_without_receipt");
 		} else if (evidence.kind === "missing") {
 			missing.push(
-				`check ${quotedSpan(check.command)} cites receipt ${check.receiptId}, which the host has no record of`,
+				input.receipts.length === 0
+					? `check cites unknown receipt ${check.receiptId}. No command receipts were recorded for this attempt. Resubmit with checks: [] (describe reads/searches in summary).`
+					: `check cites receipt ${check.receiptId}, which the host has no record of`,
 			);
 			reasons.push("check_unknown_receipt");
 		} else if (evidence.kind === "ambiguous") {
@@ -785,9 +774,7 @@ export function judgeSubmittedReport(input: {
 		}
 	}
 
-	// One adjudicated-evidence rule for a requirement: a cited receipt counts only when the host's own record of
-	// it shows a pass, and a cited file only when the host recorded that change. The worker's `checks` list plays no
-	// part: a command it left out of `checks` is judged here by its receipt all the same.
+	// Adjudicate requirements purely from passing host receipts and recorded file changes, ignoring `checks`.
 	const adjudicate = (ref: string): EvidenceAdjudication => {
 		if (receipts.has(ref)) {
 			const receipt = receipts.get(ref);
@@ -837,17 +824,14 @@ export function judgeSubmittedReport(input: {
 			missing.push(`requirement ${id} is ${entry.status}${entry.note ? `: ${entry.note}` : ""}`);
 			reasons.push(`requirement_${entry.status}`);
 		} else if (!entry.note?.trim()) {
-			// Not applicable is the worker's own claim and the host cannot check it: it needs a stated reason, and even with
-			// one it resolves the requirement without covering it, so no coverage rests on it.
+			// Not-applicable claims require a stated reason and resolve without adding coverage.
 			missing.push(`requirement ${id} is reported not_applicable with no reason`);
 			reasons.push("requirement_not_applicable_without_reason");
 		}
 	}
 	const allRequirementsCovered =
 		context.requirementIds.length > 0 && context.requirementIds.every((id) => covered.includes(id));
-	// An entry for an id the task never declared covers nothing and usually means a mistyped id whose real requirement
-	// is also reported missing above: it is named so the worker can correct or remove it. A task with no declared ids
-	// has nothing to compare against.
+	// Flag undeclared requirement ids (likely typos) when the task declared ids.
 	if (context.requirementIds.length > 0) {
 		const unknownIds = [
 			...new Set(
@@ -883,11 +867,7 @@ export function judgeSubmittedReport(input: {
 	return verdict("accepted", { covered, reasonCodes: ["report_matches_receipts"], allRequirementsCovered }, now);
 }
 
-/**
- * Whether an accepted report may receive the one optional initiative pass: the work is finished and
- * accepted, the host recorded changed files, the worker named a concrete regression risk, nothing
- * remains open, and no verifier, routine run or leader bears the report.
- */
+/** Whether an accepted, changed, non-verifier/routine/leader report with a concrete risk qualifies for initiative. */
 export function reportOffersInitiativePass(input: {
 	submitted: SubmittedWorkerReport;
 	verdict: WorkerHostVerdict;
@@ -911,10 +891,7 @@ export function reportOffersInitiativePass(input: {
 	);
 }
 
-/**
- * Unique host receipts cited by resolved checks. Keep identity and outcome until the transcript
- * reader reaches each invocation; aggregate counts would duplicate tests and lose execution order.
- */
+/** Unique host receipts cited by resolved checks, keeping identity and outcome in execution order. */
 export function hostVerifiedChecks(claim: {
 	readonly report?: WorkerSubmittedReport;
 	readonly commandReceipts?: readonly WorkerCommandReceipt[];
@@ -933,11 +910,7 @@ export function hostVerifiedChecks(claim: {
 	return verified.length > 0 ? verified : undefined;
 }
 
-/**
- * What System One's claim check reads for a claim: the summary, plus every statement a submitted report
- * makes about its requirements and changes. The check already judges a worker's stated claims against the
- * worker's own tool results; a structured report adds claims it should see, and no second judge is built.
- */
+/** Claim text fed to System One's claim check (summary plus structured requirement and change claims). */
 export function workerReportClaimText(claim: {
 	readonly summary: string;
 	readonly report?: WorkerSubmittedReport;

@@ -1,7 +1,12 @@
 /** The stop judge's bounded evidence projection and the consequential Choice it may settle. */
 
 import { isDecisivelyTrue, readNoul, settledAnswer } from "../../kernel/decision/noul.ts";
-import { ADVISORY_NOUL_BAND_THRESHOLDS, choiceAct } from "../../kernel/decision/thresholds.ts";
+import {
+	ADVISORY_NOUL_BAND_THRESHOLDS,
+	CHOICE_RUNNER_UP_MARGIN,
+	choiceAct,
+	YES_NO_BANDS,
+} from "../../kernel/decision/thresholds.ts";
 import {
 	getL2bRuntimePort,
 	type OrdinaryWorkJudgmentRef as OrdinaryWorkJudgment,
@@ -90,7 +95,10 @@ export function readOrdinaryStopJudgment(
 	evidence: OrdinaryWorkStopEvidence,
 ): OrdinaryWorkJudgment {
 	const selected = (answers.disposition as { choice?: unknown } | undefined)?.choice;
-	if (choiceAct(answers.disposition, undefined, "consequential") !== "act") return "unverified";
+	const isTerminalWaitOrOwner = selected === "waiting" || selected === "owner_needed";
+	const risk = isTerminalWaitOrOwner ? "reversible" : "consequential";
+	const actOptions = isTerminalWaitOrOwner ? { minMargin: CHOICE_RUNNER_UP_MARGIN } : undefined;
+	if (choiceAct(answers.disposition, undefined, risk, actOptions) !== "act") return "unverified";
 	if (selected === "actionable" && getL2bRuntimePort().ordinaryReportEligible(evidence)) {
 		if (settledAnswer(answers.report_ready) === true) return "report_ready";
 		if (bandedNoulAnswer(answers.report_ready, "required_true")?.band === "ambiguous") {
@@ -107,7 +115,8 @@ export function readOrdinaryStopJudgment(
 	}
 	// Live ledger measured 0/37 detailed stops reaching 0.93 on `evidence_sufficient` (max 0.92).
 	// `actionable` only opens a bounded independent review; `waiting`/`owner_needed` take no autonomous action.
-	if (!isDecisivelyTrue(answers.evidence_sufficient, ADVISORY_NOUL_BAND_THRESHOLDS)) return "unverified";
+	const sufficiencyThresholds = isTerminalWaitOrOwner ? YES_NO_BANDS.advisory : ADVISORY_NOUL_BAND_THRESHOLDS;
+	if (!isDecisivelyTrue(answers.evidence_sufficient, sufficiencyThresholds)) return "unverified";
 	if (selected === "actionable" || selected === "waiting" || selected === "owner_needed") return selected;
 	return "unverified";
 }

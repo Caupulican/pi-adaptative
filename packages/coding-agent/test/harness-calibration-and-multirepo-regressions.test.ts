@@ -17,10 +17,15 @@ import {
 } from "../src/core/secrets/credential-content-mock.ts";
 import { wrapToolWithCredentialExposureGuard } from "../src/core/secrets/credential-exposure-guard.ts";
 import { openSqliteDatabase } from "../src/core/storage/sqlite-database.ts";
+import { getQuestionPack, optionalToolRequestQuestions } from "../src/core/system-one/catalog.ts";
 import { formatAnswerReasons } from "../src/core/system-one/claim-delivery.ts";
 import { readOrdinaryStopJudgment } from "../src/core/system-one/ordinary-work-stop.ts";
 import { isBoundedLocalShellRecovery } from "../src/core/system-one/verification-coordinator.ts";
-import { decideVerificationOperation } from "../src/core/system-one/verification-operation-policy.ts";
+import {
+	decideVerificationOperation,
+	OPERATION_QUESTIONS,
+} from "../src/core/system-one/verification-operation-policy.ts";
+import { optionalToolIntentFromAnswers } from "../src/core/tool-applicability-gate.ts";
 import { GithubWatchLink } from "../src/core/watches/github-watch-poller.ts";
 import type { AgentTool } from "../src/kernel/index.ts";
 import type { OrdinaryWorkStopEvidenceRef } from "../src/kernel/l2b-runtime-ports.ts";
@@ -104,17 +109,80 @@ describe("harness calibration and multi-repo regressions", () => {
 		expect(
 			readOrdinaryStopJudgment({ disposition: disp("fulfilled"), evidence_sufficient: { noul: 0.84 } }, evidence),
 		).toBe("unverified");
-		for (const choice of ["actionable", "waiting", "owner_needed"] as const) {
+		expect(
+			readOrdinaryStopJudgment({ disposition: disp("actionable"), evidence_sufficient: { noul: 0.75 } }, evidence),
+		).toBe("actionable");
+		expect(
+			readOrdinaryStopJudgment({ disposition: disp("actionable"), evidence_sufficient: { noul: 0.74 } }, evidence),
+		).toBe("unverified");
+		expect(
+			readOrdinaryStopJudgment(
+				{ disposition: disp("actionable", 0.89), evidence_sufficient: { noul: 0.9 } },
+				evidence,
+			),
+		).toBe("unverified");
+		for (const choice of ["waiting", "owner_needed"] as const) {
 			expect(
-				readOrdinaryStopJudgment({ disposition: disp(choice), evidence_sufficient: { noul: 0.75 } }, evidence),
+				readOrdinaryStopJudgment(
+					{
+						disposition: { choice, confidence: 0.7, probabilities: { [choice]: 0.7, fulfilled: 0.3 } },
+						evidence_sufficient: { noul: 0.7 },
+					},
+					evidence,
+				),
 			).toBe(choice);
 			expect(
-				readOrdinaryStopJudgment({ disposition: disp(choice), evidence_sufficient: { noul: 0.74 } }, evidence),
+				readOrdinaryStopJudgment({ disposition: disp(choice, 0.7), evidence_sufficient: { noul: 0.69 } }, evidence),
+			).toBe("unverified");
+			expect(
+				readOrdinaryStopJudgment(
+					{
+						disposition: { choice, confidence: 0.7, probabilities: { [choice]: 0.7, fulfilled: 0.6 } },
+						evidence_sufficient: { noul: 0.8 },
+					},
+					evidence,
+				),
 			).toBe("unverified");
 		}
+		const stopPack = getQuestionPack("ordinary_work_stop");
+		expect((stopPack.disposition.criteria as Record<string, string>).fulfilled).toContain("asking what to do next");
+		expect((stopPack.disposition.criteria as Record<string, string>).owner_needed).toContain(
+			"Do not choose owner_needed",
+		);
 		const reasons = formatAnswerReasons({ disposition: disp("fulfilled", 0.92) });
 		expect(reasons[0]).toContain("P=0.92");
 		expect(reasons[0]).toContain("confidence=0.92");
+	});
+
+	it("calibrates optional tool relation margin and operation-policy criteria", () => {
+		const candidate = { toolName: "trello", sourcePath: "/ext/trello.ts", aliases: ["trello"] };
+		const previous = {
+			version: 1 as const,
+			status: "classified" as const,
+			taskRequest: "List trello cards",
+			allowedTools: [{ toolName: "trello", sourcePath: "/ext/trello.ts" }],
+		};
+		const ctx = { candidates: [candidate], previous };
+		const questions = optionalToolRequestQuestions(ctx, false);
+		expect(questions.optional_tool_0?.instructions).toContain("ignoring `previous_optional_tool_intent`");
+		const continued = optionalToolIntentFromAnswers("Now filter to urgent cards", ctx, {
+			optional_tool_task: { choice: "continue", probabilities: { continue: 0.72, replace: 0.28 } },
+			optional_tool_0: { choice: "unchanged", probabilities: { unchanged: 0.95, request: 0.05 } },
+		});
+		expect(continued.status).toBe("classified");
+		expect(continued.allowedTools).toEqual(previous.allowedTools);
+		const tightMargin = optionalToolIntentFromAnswers("Switch topic", ctx, {
+			optional_tool_task: { choice: "continue", probabilities: { continue: 0.72, replace: 0.6 } },
+			optional_tool_0: { choice: "unchanged", probabilities: { unchanged: 0.95, request: 0.05 } },
+		});
+		expect(tightMargin.status).toBe("unresolved");
+		const opQuestions = OPERATION_QUESTIONS as Record<string, { criteria?: { true: string; false: string } }>;
+		expect(opQuestions.verification_operation_safe?.criteria).toBeDefined();
+		expect(opQuestions.verification_recovery_mixed_with_progress?.criteria).toBeDefined();
+		expect(opQuestions.verification_operation_independence_unproven?.criteria).toBeDefined();
+		expect(opQuestions.verification_operation_independence_unproven?.criteria?.false).toContain(
+			"directly investigates, reproduces, repairs, or rechecks",
+		);
 	});
 
 	it("routes borderline knowledge candidates to proposal_candidate and stops single-source retry loops", async () => {
@@ -437,8 +505,8 @@ describe("harness calibration and multi-repo regressions", () => {
 		expect(Value.Check(AnthropicMessagesCompatSchema, { authFormat: "invalid" })).toBe(false);
 	});
 
-	it("migrates KnowledgeStore v6 to v7 by re-queueing only legacy evidence:ungrounded holds intact", () => {
-		const root = mkdtempSync(join(tmpdir(), "pi-know-v7-"));
+	it("migrates KnowledgeStore v6 to v8 re-queueing ungrounded, unresolved_work, and identity_ambiguous holds", () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-know-v8-"));
 		const dbPath = join(root, "memory", "knowledge.sqlite");
 		let reopened: KnowledgeStore | undefined;
 		try {
@@ -451,6 +519,9 @@ describe("harness calibration and multi-repo regressions", () => {
 				const spendingId = "2".repeat(64);
 				const opId = "3".repeat(64);
 				const digest = "4".repeat(64);
+				const unresolvedId = "5".repeat(64);
+				const ambiguousId = "6".repeat(64);
+				const staleWorkId = "7".repeat(64);
 				const manifest = JSON.stringify([opId]);
 				seedDb
 					.prepare(
@@ -477,6 +548,21 @@ describe("harness calibration and multi-repo regressions", () => {
 						"INSERT INTO collection_sources(id,source,digest,scope,extractor,status,hold_code,dependency,retry_at,attempts) VALUES(?,?,?,?,?,'held',?,?,99999,0)",
 					)
 					.run(spendingId, "s1/e2", digest, "{}", "owner-knowledge-v1", "configuration:spending", digest);
+				seedDb
+					.prepare(
+						"INSERT INTO collection_sources(id,source,digest,scope,extractor,status,hold_code,dependency,retry_at,attempts) VALUES(?,?,?,?,?,'held',?,?,99999,0)",
+					)
+					.run(unresolvedId, "s1/e3", digest, "{}", "owner-knowledge-v1", "configuration:unresolved_work", digest);
+				seedDb
+					.prepare(
+						"INSERT INTO collection_sources(id,source,digest,scope,extractor,status,hold_code,dependency,retry_at,attempts) VALUES(?,?,?,?,?,'held',?,?,99999,0)",
+					)
+					.run(ambiguousId, "s1/e4", digest, "{}", "owner-knowledge-v1", "context:identity_ambiguous", digest);
+				seedDb
+					.prepare(
+						"INSERT INTO knowledge_work(id,request_id,owner,window,kind,barrier,state,result,result_digest,outcome,started_at) VALUES(?,?,?,?,?,NULL,'started',NULL,NULL,NULL,NULL)",
+					)
+					.run(staleWorkId, "req-stale", unresolvedId, digest, "extraction");
 			} finally {
 				seedDb[Symbol.dispose]();
 			}
@@ -488,6 +574,9 @@ describe("harness calibration and multi-repo regressions", () => {
 				version: unknown;
 				ungrounded: Record<string, unknown> | undefined;
 				spending: Record<string, unknown> | undefined;
+				unresolved: Record<string, unknown> | undefined;
+				ambiguous: Record<string, unknown> | undefined;
+				staleWork: Record<string, unknown> | undefined;
 				candidate: Record<string, unknown> | undefined;
 			};
 			try {
@@ -499,6 +588,13 @@ describe("harness calibration and multi-repo regressions", () => {
 					spending: readDb
 						.prepare("SELECT status,hold_code FROM collection_sources WHERE id=?")
 						.get("2".repeat(64)),
+					unresolved: readDb
+						.prepare("SELECT status,hold_code FROM collection_sources WHERE id=?")
+						.get("5".repeat(64)),
+					ambiguous: readDb
+						.prepare("SELECT status,hold_code FROM collection_sources WHERE id=?")
+						.get("6".repeat(64)),
+					staleWork: readDb.prepare("SELECT state FROM knowledge_work WHERE id=?").get("7".repeat(64)),
 					candidate: readDb
 						.prepare("SELECT outcome,body FROM collection_candidates WHERE operation_id=?")
 						.get("3".repeat(64)),
@@ -506,7 +602,7 @@ describe("harness calibration and multi-repo regressions", () => {
 			} finally {
 				readDb[Symbol.dispose]();
 			}
-			expect(state.version).toBe(7);
+			expect(state.version).toBe(8);
 			expect(state.ungrounded).toEqual({
 				status: "pending",
 				hold_code: null,
@@ -514,6 +610,9 @@ describe("harness calibration and multi-repo regressions", () => {
 				retry_at: null,
 				manifest: JSON.stringify(["3".repeat(64)]),
 			});
+			expect(state.unresolved).toEqual({ status: "pending", hold_code: null });
+			expect(state.ambiguous).toEqual({ status: "pending", hold_code: null });
+			expect(state.staleWork).toEqual({ state: "retired" });
 			expect(state.candidate).toEqual({ outcome: "pending", body: '{"action":"remember"}' });
 			expect(state.spending).toEqual({ status: "held", hold_code: "configuration:spending" });
 		} finally {

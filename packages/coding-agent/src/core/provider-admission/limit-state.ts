@@ -2,6 +2,7 @@ import { readFileSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { type AssistantMessage, getProviderRetryDirective } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { isProcessAlive } from "../../kernel/process-liveness.ts";
 import {
 	type ProviderAdmissionRefusal,
 	ProviderAdmissionRefusedError,
@@ -14,7 +15,12 @@ import { isPlainRecord } from "../util/value-guards.ts";
 import { describeProviderAccountKey, splitProviderAccountKey } from "./account-key.ts";
 import { retainDirectoryWatch } from "./admission-watch.ts";
 import { providerAdmissionDir } from "./ledger.ts";
-import { providerRecordPath, providerRecordPaths, readProviderAdmissionRecord } from "./record-storage.ts";
+import {
+	providerRecordPath,
+	providerRecordPaths,
+	pruneOrphanedAtomicTempsSync,
+	readProviderAdmissionRecord,
+} from "./record-storage.ts";
 
 /** Machine-wide "this provider is limited until T" state, shared by every pi process on the agent directory. The first process to receive a 429, an overload, or an exhausted subscription window records the reset time; every other process consults it BEFORE sending, so a limit observed once is not rediscovered by every worker and every retry ladder on the box. Why: a provider request that is going to be refused still counts against the account's request budget, and each retry ladder retries it several times. Measured 2026-09-11 on the owner's box, eight requests to one account were in flight at once with no process aware of the others. A record always carries a reset the provider stated or a retry policy chose; nothing here invents a cooldown. A successful response clears a rate-limit or overload record (the provider is serving again); a usage-window record is refreshed by the provider's own window snapshots. */
 
@@ -106,6 +112,14 @@ function parseUsageRecord(raw: Buffer): ProviderUsageRecord | undefined {
 	}
 }
 
+function removeCorruptUsageFile(path: string): void {
+	try {
+		rmSync(path, { force: true });
+	} catch {
+		// Best-effort cleanup of a corrupt usage record.
+	}
+}
+
 export { splitProviderAccountKey };
 
 /** Thrown instead of sending when a provider is limited for longer than the lane may wait. The message is shaped for the reliability classifier: it names the rate limit and carries the remaining delay as "retry after N seconds", so the owner's retry controller and a worker's retry ladder both sleep until the recorded reset with no request sent. `retryAt` carries the same reset for callers that wait on their own timer. */
@@ -176,7 +190,7 @@ export class ProviderLimitStore {
 				...(this.sessionId ? { sessionId: this.sessionId } : {}),
 				...(input.detail ? { detail: input.detail.slice(0, MAX_DETAIL_LENGTH) } : {}),
 			};
-			writeFileAtomicSync(path, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+			writeFileAtomicSync(path, `${JSON.stringify(record)}\n`, { mode: 0o600, flush: true });
 			harnessLog.info("provider", "a provider limit was recorded", () => ({
 				provider: describeProviderAccountKey(provider),
 				reason: input.reason,
@@ -271,6 +285,7 @@ export class ProviderLimitStore {
 	}
 
 	list(): ProviderLimitRecord[] {
+		pruneOrphanedAtomicTempsSync(this.limitsDir, isProcessAlive, this.pid);
 		const records: ProviderLimitRecord[] = [];
 		for (const path of providerRecordPaths(this.limitsDir)) {
 			const record = this.liveLimit(path);
@@ -288,7 +303,7 @@ export class ProviderLimitStore {
 			...(credits ? { credits } : {}),
 		};
 		const path = providerRecordPath(this.usageDir, provider);
-		writeFileAtomicSync(path, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+		writeFileAtomicSync(path, `${JSON.stringify(record)}\n`, { mode: 0o600, flush: true });
 		changedRecords.notify(path);
 		return record;
 	}
@@ -302,7 +317,9 @@ export class ProviderLimitStore {
 			const record = hit ? cached.record : parseUsageRecord(raw);
 			if (!hit) {
 				this.usageCache.delete(path);
-				if (record && raw.byteLength <= MAX_USAGE_CACHE_ENTRY_BYTES) {
+				if (!record) {
+					removeCorruptUsageFile(path);
+				} else if (raw.byteLength <= MAX_USAGE_CACHE_ENTRY_BYTES) {
 					if (this.usageCache.size >= MAX_USAGE_CACHE_ENTRIES) {
 						const oldest = this.usageCache.keys().next().value;
 						if (oldest !== undefined) this.usageCache.delete(oldest);
@@ -318,11 +335,13 @@ export class ProviderLimitStore {
 	}
 
 	listUsage(): ProviderUsageRecord[] {
+		pruneOrphanedAtomicTempsSync(this.usageDir, isProcessAlive, this.pid);
 		const records: ProviderUsageRecord[] = [];
 		for (const path of providerRecordPaths(this.usageDir)) {
 			try {
 				const record = parseUsageRecord(readFileSync(path));
 				if (record) records.push(record);
+				else removeCorruptUsageFile(path);
 			} catch {
 				// A half-written usage file is not evidence.
 			}

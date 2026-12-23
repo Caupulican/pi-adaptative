@@ -260,7 +260,7 @@ import {
 } from "./worker-fit-route.ts";
 import { buildWorkerHostExecutionPlan, workerToolAdapterNames } from "./worker-host-execution-plan.ts";
 import { assertInitialPeerRecipient, retainInitialPeerFence } from "./worker-initial-peer.ts";
-import type { WorkerLaneIsolation } from "./worker-lane-isolation.ts";
+import type { WorkerLaneIsolation, WorkerLaneReleaseOutcome } from "./worker-lane-isolation.ts";
 import { attemptVerification, latestTaskAttempt, projectWorkerAttemptLaneRecord } from "./worker-lane-projection.ts";
 import { WorkerLeaseHeartbeat } from "./worker-lease-heartbeat.ts";
 import { type PendingVerificationRecovery, WorkerLifecycle } from "./worker-lifecycle.ts";
@@ -489,14 +489,12 @@ export class WorkerDelegationController {
 	private readonly retainedReleases: RetainedReleases<RetainedWorkerRelease>;
 	/** Settled specialists retaining their hold until shutdown after a non-retryable release failure. */
 	private readonly abandonedReleaseCauses = new Map<string, string>();
-	/** Retired workers' worktree lane releases in flight; shutdown joins them before their retained retries' last pass. */
 	private readonly laneReleaseTasks = new Set<Promise<void>>();
-	/** Retired workers' worktree lane releases that failed and may pass on a retry, keyed by agent id. */
+	private readonly retiredLaneReleases = new Map<string, Promise<WorkerLaneReleaseOutcome | undefined>>();
 	private readonly laneReleases: AsyncRetainedReleases<{
 		readonly isolation: WorkerLaneIsolation;
 		readonly cwd: string;
 		readonly agentId: string;
-		/** The retired worker's latest attempt: a kept-lane notice is that attempt's parent write. */
 		readonly attemptId: string;
 	}>;
 	/** The session's fleet: room, the queue's order and capacity yields; this controller materializes and runs its lanes. */
@@ -782,14 +780,14 @@ export class WorkerDelegationController {
 			abortLane: (laneId, reasonCode) => this.laneAbortControllers.get(laneId)?.abort(reasonCode),
 			haltReportDeadlineMs: () => this.deps.getSettingsManager().getWorkerDelegationSettings().haltReportDeadlineMs,
 			messagesRead: (agentId, attemptId, ids) => this.deps.workerMail.messagesRead?.(agentId, attemptId, ids),
-			onAgentRetired: (agentId, replayed) => this.handleAgentRetired(agentId, replayed),
+			onAgentRetired: (agentId, replayed, options?: { suppressLaneNotice?: boolean }) =>
+				this.handleAgentRetired(agentId, replayed, options),
 			cancelLane: (laneId, reasonCode, transfer) => {
 				// A worker that was running reports what it changed even though it never got to speak.
 				const inFlight = this.inFlightLedgers.get(laneId);
 				const attemptStatus = inFlight ? this.lifecycle.getActiveAttempt(laneId)?.status : undefined;
 				let terminal: LaneRecord | undefined;
-				// The durable cancellation commits before the scheduler gives up the lane's queue entry: a
-				// failed write must not leave a lane durably queued that no scheduler entry owns any more.
+				// Commit durable cancel before dropping the scheduler queue entry.
 				try {
 					if (inFlight && isLeasedOrRunningAttemptStatus(attemptStatus)) {
 						this.runTeardownStep(
@@ -809,8 +807,7 @@ export class WorkerDelegationController {
 						terminal = this.lifecycle.cancel(laneId, reasonCode, undefined, transfer);
 					}
 				} catch (error) {
-					// The lane is still owned and still durably live. A queued entry stays queued but can no
-					// longer dispatch; the scheduler retries this cancellation on its next signal.
+					// Queued entry stays owned and un-dispatchable; next signal retries cancellation.
 					if (this.scheduler.retainQueuedCancellation(laneId, reasonCode)) {
 						this.safeWarn(
 							`Worker ${laneId} cancellation failed; it stays queued and the cancellation is retried: ${causeHeadline(error)}`,
@@ -819,10 +816,7 @@ export class WorkerDelegationController {
 					throw error;
 				}
 				this.scheduler.dropQueued(laneId);
-				// A running lane keeps its write reservation until its run has actually stopped: the
-				// abort is asynchronous, and an in-flight edit or shell command can still write. The
-				// run's own `finally` releases it (fenced to that attempt), and a queued worker waiting on
-				// the same paths is woken by that release.
+				// Keep write reservation until async abort finishes; the run's `finally` releases it and wakes waiters.
 				if (!this.workerAbort.signal.aborted && !this.hasExecutingWorkerResources(laneId))
 					this.writeReservations.release(laneId);
 				if (terminal) this.publishTerminalRecord(terminal);
@@ -938,8 +932,7 @@ export class WorkerDelegationController {
 			this.agentControl.signalStateChanged();
 			if (!this.deps.isDisposed() && !this.workerAbort.signal.aborted) this.scheduler.drain(true);
 		});
-		// Admission holds every queued worker while the machine-wide emergency stop exists, and a raised setting is what a
-		// queued start waited for; nothing else drains an idle queue. Both wakes re-decide the whole queue.
+		// Re-decide the whole queue on emergency-stop clear or raised setting.
 		this.stopQueueWakes = startWorkerQueueWakes(
 			{
 				agentDir: () => this.deps.getAgentDir(),
@@ -1021,8 +1014,7 @@ export class WorkerDelegationController {
 			try {
 				this.publishTerminalRecord(outcome.record);
 			} catch (error) {
-				// The durable cancellation is authoritative. Publication remains recoverable from its
-				// pending notification and must not make the scheduler requeue a terminal attempt.
+				// Durable cancellation is authoritative; pending notifications must not requeue it.
 				this.safeWarn(`Failed to publish canceled worker ${laneId}: ${causeHeadline(error)}`);
 			}
 			if (!this.deps.isDisposed()) this.scheduler.drain();
@@ -1038,9 +1030,7 @@ export class WorkerDelegationController {
 	): boolean {
 		if (!this.ownsProjectLane(laneId)) return false;
 		try {
-			// Direct runs may never be scheduler-tracked, and a failed disposal keeps its physical hold.
-			// Neither cancellation nor a rejected scheduler result proves the reservation is releasable.
-			// Shutdown releases queued/preflight reservations through the strict bulk owner after joining.
+			// Failed disposal keeps its physical hold; shutdown releases queued/preflight holds after joining.
 			if (!this.workerAbort.signal.aborted && !this.hasExecutingWorkerResources(laneId))
 				this.writeReservations.release(laneId);
 		} catch (error) {
@@ -1185,13 +1175,10 @@ export class WorkerDelegationController {
 		this.retainedReleases.close();
 		this.laneReleases.close();
 		this.runTeardownStep("abort worker execution", () => this.workerAbort.abort());
-		// Abort makes further tool admission impossible. Seal every already-admitted mutation before
-		// restart suspension snapshots the conversation; the bounded executor may not resume in time.
+		// Seal admitted mutations after abort before restart suspension snapshots the conversation.
 		for (const [laneId, ledger] of this.inFlightLedgers)
 			this.runTeardownStep(`seal worker mutation state ${laneId} during teardown`, ledger.sealChangedFiles);
-		// Bound attempts have an authoritative transcript and agent identity. A normal owner-session
-		// shutdown is an execution interruption, not an explicit worker cancellation: fence it into
-		// suspended state before the abort continuation can observe the signal.
+		// Fence bound attempts into suspended state on normal shutdown before abort unwinds.
 		this.runTeardownStep("persist worker restart suspension during teardown", () =>
 			this.lifecycle.suspendBoundInProcessAttemptsForRestart(this.agentControl.getProcessOwnerId()),
 		);
@@ -1209,9 +1196,7 @@ export class WorkerDelegationController {
 			});
 			if (!ownsLane) continue;
 			const ledger = this.inFlightLedgers.get(record.laneId);
-			// The close interrupts work, it does not cancel it (`worker-close-handoff.ts`): a queued attempt and a suspended
-			// one stay as they are. onStarted may dispose after the lease binds but before the execution ledger exists, so
-			// the attempt's own state, rather than ledger presence, owns restart recovery.
+			// Close interrupts without cancelling (`worker-close-handoff.ts`); attempt state owns restart recovery.
 			if (stays) {
 				this.inFlightLedgers.delete(record.laneId);
 				continue;
@@ -1239,9 +1224,7 @@ export class WorkerDelegationController {
 		const shellShutdowns: Promise<void>[] = [];
 		for (const shellSessionKey of this.shellSessionKeys) {
 			try {
-				// The shared execution owner synchronously kills every shell tier and lane, then resolves
-				// only after physical child close (or its bounded watchdog). Session teardown awaits the
-				// returned aggregate instead of letting worker processes escape as detached cleanup.
+				// Shared execution owner kills every shell tier/lane and waits for child close (or watchdog).
 				shellShutdowns.push(disposeShellExecutionSessionAndWait(shellSessionKey));
 			} catch (error) {
 				this.shutdownErrors.add(error);
@@ -1257,7 +1240,6 @@ export class WorkerDelegationController {
 		]).then(async (results) => {
 			for (const result of results) if (result.status === "rejected") this.shutdownErrors.add(result.reason);
 			// Close late-cleanup admission in the same turn that observes the final empty set.
-			// Any physical completion admitted earlier has registered its cleanup and is joined here.
 			await this.joinWorkerCompletions(true);
 			if (this.pendingPhysicalCleanups.size > 0) {
 				const identities = [...this.pendingPhysicalCleanups]
@@ -1270,8 +1252,7 @@ export class WorkerDelegationController {
 					),
 				);
 			}
-			// Every admitted cleanup has joined: a retained hold or claim is released now or reported with its cause, and a
-			// hold that stays keeps its lane's reservation for the dead-owner reaper.
+			// Release retained holds/claims now or report causes; remaining holds stay for the dead-owner reaper.
 			this.runTeardownStep("release retained worker resources", () => {
 				const failures = this.retainedReleases.retry({ report: false, lastChance: true });
 				if (failures.length === 0) return;
@@ -1291,9 +1272,7 @@ export class WorkerDelegationController {
 			if (this.executingSpecialistIds.size > 0) {
 				this.shutdownErrors.add(new Error("Worker shutdown retained unresolved specialist execution resources."));
 			}
-			// Admission is closed and every owned continuation has joined. Only a successful physical
-			// shutdown may reserve unfinished contexts for this parent; failed cleanup keeps the busy claim.
-			// Retired worktree releases are separate retained artifacts, not suspended execution resources.
+			// Reserve unfinished contexts only after successful cleanup (retired worktree releases stay separate).
 			if (this.shutdownErrors.size === 0 && this.retainedReleases.size === 0) {
 				this.runTeardownStep("handoff unfinished worker contexts", () =>
 					handoffUnfinishedContexts({
@@ -1381,15 +1360,13 @@ export class WorkerDelegationController {
 	}
 
 	private runAdmittedWorker<T>(run: () => Promise<T>, aborted: () => T, signal?: AbortSignal): Promise<T> {
-		// Register before invoking admission: onStarted or another synchronous host callback may
-		// initiate disposal before the async method returns its promise to this caller.
+		// Register before admission in case sync callbacks dispose before the promise returns.
 		const completion = Promise.withResolvers<T>();
 		this.retainWorkerCompletion(completion.promise);
 		void (async () => {
 			const runtime = runtimeGenerationAdmission(this.deps.getAgentDir());
 			const admissionSignal = signal ? AbortSignal.any([this.workerAbort.signal, signal]) : this.workerAbort.signal;
-			// The scheduler observes durable start/refusal as soon as runOnce returns. Preserve
-			// that prefix when admitted; only an actual replacement may defer preparation.
+			// Keep prefix when admitted so scheduler sees start/refusal immediately; only replacements defer.
 			const immediate = admissionSignal.aborted ? undefined : runtime.tryAdmitWork(WORKER_ADMISSION);
 			const runtimeLease =
 				immediate ??
@@ -1412,8 +1389,7 @@ export class WorkerDelegationController {
 	private stopQueueWakes: (() => void) | undefined;
 
 	private async joinWorkerCompletions(finalizePhysicalCleanup = false): Promise<void> {
-		// Settlements may finish an already-admitted start's cleanup. Await that work's actual promise;
-		// neither durable terminals nor absence from the scheduler prove the resource owner has ended.
+		// Await the actual cleanup promise of already-admitted starts, not durable terminal state.
 		while (this.workerCompletions.size > 0) {
 			const results = await Promise.allSettled([...this.workerCompletions.keys()]);
 			for (const result of results) if (result.status === "rejected") this.shutdownErrors.add(result.reason);
@@ -1649,8 +1625,7 @@ export class WorkerDelegationController {
 			const reason = pinnedModelSkipReason(modelPin, "verifier", resolved.reason);
 			return { ok: false, skipReason: `independent_verifier_unavailable:${reason}` };
 		}
-		// Fresh verifier profiles pass through the same shipment admission owner as fresh workers.
-		// Recovery-pinned verifier contracts bypass this path and preserve their immutable grant.
+		// Fresh verifiers use worker shipment admission; recovery-pinned contracts keep their immutable grant.
 		const admitted = resolveWorkerAuthority({
 			base: resolved.resolved,
 			...(modelPin ? { modelPin: modelPin.binding } : {}),
@@ -2025,8 +2000,7 @@ export class WorkerDelegationController {
 			if (references.length > 0) {
 				if (!workerPlanReadsKnowledge(executionPlan))
 					return { ok: false, skipReason: "worker_knowledge_capability_required" };
-				// Retained tasks keep exact references; the broker projects unavailable records as cleared.
-				// Only fresh tasks re-admit current record content.
+				// Retained tasks keep exact references (projected cleared if unavailable); fresh tasks re-admit.
 				if (!retainedAttempt && !request.savedIntent) {
 					knowledgeGrant = request.knowledge ? this.knowledgeGrants.get(request.knowledge) : undefined;
 					if (!knowledgeGrant) {
@@ -2116,9 +2090,7 @@ export class WorkerDelegationController {
 	}
 
 	private publishTerminalObserversBestEffort(record: LaneRecord): void {
-		// DurableTaskRuntime plus the notification outbox/mailbox own terminal acceptance. The lane
-		// snapshot is a compatibility projection and telemetry is an observer; neither may reopen an
-		// accepted handoff or suppress its in-process publication fence.
+		// DurableTaskRuntime + outbox/mailbox own terminal acceptance; snapshot/telemetry cannot reopen it.
 		try {
 			this.deps.appendLaneRecordSnapshot(record);
 		} catch (error) {
@@ -2259,11 +2231,7 @@ export class WorkerDelegationController {
 		for (const record of directRecords) this.publishTerminalRecord(record);
 	}
 
-	/**
-	 * A subject's claim was stored while its independent verification was pending. Once a verifier has
-	 * settled it, that pending blocker no longer holds: restate it from the verdict, re-judged by the
-	 * same gate, so the parent's handoff, status and goal evidence read the review state that is true.
-	 */
+	/** Restate a subject's pending claim from the settled verifier verdict through the same gate. */
 	/** One generation's claim as the parent holds it, its pending outbox claim included (a non-parent host records there). */
 	private workerClaimSnapshot(taskId: string, attemptId: string): WorkerClaimSnapshotPayload | undefined {
 		return readWorkerClaimSnapshotForAttempt(
@@ -2356,11 +2324,7 @@ export class WorkerDelegationController {
 		}
 	}
 
-	/**
-	 * The one retry of a failed race-loser cancel, taken on the next terminal or drain event (never a timer).
-	 * A loser that has since ended is forgotten; one that survives the retry stays a finding on the group
-	 * (`delegate status` and every member's handoff) until it ends.
-	 */
+	/** Single retry of failed race-loser cancels on the next terminal/drain event (never a timer). */
 	private retryRaceCancels(): void {
 		if (this.raceCancelFailures.size === 0) return;
 		const groups = deriveFanoutGroups(this.lifecycle.getTaskRuntimeSnapshot());
@@ -2377,13 +2341,7 @@ export class WorkerDelegationController {
 		}
 	}
 
-	/**
-	 * A race member's accepted result wins: the candidates still queued or running are cancelled through
-	 * the ordinary cancel path, with the winner's lane in the reason so each one's own terminal handoff
-	 * attributes it. Only an accepted terminal triggers this (a result awaiting independent verification
-	 * projects as running), a later accepted candidate that finished anyway is attributed, never
-	 * cancelled, and the sweep is idempotent because it acts only on candidates that are still pending.
-	 */
+	/** Cancel pending race losers when a winner's accepted result lands (idempotent; attributes winner's lane). */
 	private settleFanoutRace(record: LaneRecord): void {
 		if (record.status !== "succeeded") return;
 		const group = fanoutGroupOfLane(this.getFanoutGroups(), record.laneId);
@@ -2406,8 +2364,7 @@ export class WorkerDelegationController {
 	private publishTerminalRecord(record: LaneRecord): void {
 		if (!isLaneTerminalStatus(record.status)) return;
 		const { record: current, attempt, childAgentId, parentAgentId } = this.resolveTerminalRecord(record);
-		// Writes another host recorded for this attempt (its claim first) land before its terminal is published; the
-		// next recovery pass imports them and publishes. A foreground attempt never records any.
+		// Remote writes land before terminal publication; next recovery pass imports and publishes.
 		if (this.holdsParentWrites(attempt)) return;
 		record = current;
 		this.agentControl.rejectInitialPeer(childAgentId, attempt, record.reasonCode ?? "worker_terminal");
@@ -2440,12 +2397,7 @@ export class WorkerDelegationController {
 		this.agentControl.signalStateChanged();
 	}
 
-	/**
-	 * A pre-execution denial still owns a prepared durable lane. Publish its terminal projection at
-	 * this boundary: immediate callers have no scheduler promise to observe and must not wait for a
-	 * future recovery read to receive the handoff. Repeated late cancellation paths are inert via
-	 * the attempt-id publication fence above.
-	 */
+	/** Publish terminal projection for a pre-execution denial immediately (repeat cancels are fenced inert). */
 	private cancelAndPublish(laneId: string, reasonCode: string, detail?: string): LaneRecord | undefined {
 		if (!this.ownsProjectLane(laneId)) return undefined;
 		const record = this.lifecycle.cancel(laneId, reasonCode, detail);
@@ -2510,12 +2462,7 @@ export class WorkerDelegationController {
 				restored = true;
 				return true;
 			}
-			// "blocked" is the only nonterminal outcome here: the caller is still legitimately
-			// yielded and must retry restore() later, so its bookkeeping must survive. Every other
-			// exit — granted, no reservation to restore, or "denied" below — is terminal and must
-			// always release the yield bookkeeping, even when "denied" throws. An entry left behind
-			// on that throw path permanently over-counts the fleet's running room for the rest of
-			// this attempt's life, silently admitting one worker more than the room allows.
+			// Only "blocked" keeps yield bookkeeping; all terminal exits (even throwing "denied") must release it.
 			let stillBlocked = false;
 			const releaseYield = () => {
 				this.fleet.forgetYield(attempt.attemptId);
@@ -2543,10 +2490,7 @@ export class WorkerDelegationController {
 					}
 				}
 				releaseYield();
-				// An availability generation restores every current waiter before its owner drains the
-				// ordinary queue. Re-entering the scheduler here would let an earlier waiter consume a
-				// later waiter's released scope. Other restore paths still need this immediate drain,
-				// but the restored caller must count against capacity before admission runs.
+				// Restore all waiters in an availability generation before draining so earlier waiters don't steal scopes.
 				if (!this.deps.isDisposed() && !this.writeReservations.isDeliveringAvailability()) {
 					this.scheduler.drain(true);
 				}
@@ -2579,8 +2523,7 @@ export class WorkerDelegationController {
 			resolveAdmission: (request, attempt) =>
 				this.resolveWorkerAdmission(request, attempt.dispatch.executionContract, undefined, attempt),
 			modelOf: (admission) => admission.shipment.model,
-			// An attempt on the foreground's local model waits for the foreground turn to end, whichever entrance
-			// admitted it and whichever signal drains the queue; the turn's release drains the scheduler.
+			// Park attempts contending with the foreground local model until the foreground turn releases.
 			holdsForForeground: (attempt, admission) => {
 				if (this.foregroundHoldCleared.has(attempt.attemptId)) return false;
 				if (this.holdsForLocalForeground(admission.shipment.model)) return true;
@@ -2685,12 +2628,7 @@ export class WorkerDelegationController {
 		return this.conversations.open(agentConversation(this.conversationRoots(), agent));
 	}
 
-	/**
-	 * The messages a worker is born with, before its task: the project chat's view while ICM runs, then the turns the
-	 * fork mode selects. The view is the root's own prompt text, not forked history, so `forkTurns` keeps its mode,
-	 * boundary and selection unchanged. A verifier is born with no chat view: it judges its subject independently.
-	 * `view` reports whether the leading message is that view, so the snapshot can declare it.
-	 */
+	/** Worker birth messages: optional ICM chat view (omitted for verifiers) plus `forkTurns`; `view` flags presence. */
 	private workerBirth(
 		request: WorkerDelegationRequest,
 		mode: SanitizedContextForkMode,
@@ -2794,13 +2732,7 @@ export class WorkerDelegationController {
 		});
 	}
 
-	/**
-	 * One admission owner for every ordinary worker request. `freshIdentity` separates the checks that
-	 * every request must pass -- permission, model policy, goal dependencies, authority, directory,
-	 * projection and queue headroom -- from the slots a NEW logical identity consumes. A reused turn
-	 * consumes no implementation identity, so a full fleet must not hide an idle compatible
-	 * specialist behind a capacity refusal.
-	 */
+	/** Shared admission owner; `freshIdentity` skips new-identity slot limits when reusing an idle specialist. */
 	private admitNewWorkerRequest(
 		request: WorkerDelegationRequest,
 		pinnedContract?: WorkerExecutionContract,
@@ -2915,8 +2847,7 @@ export class WorkerDelegationController {
 		}
 		// A named target must be the specialist that actually owns the admitted task.
 		if (request.reuseAgentId && request.reuseAgentId !== workerIdForAttempt(admitted)) return false;
-		// Replay compares the admitted command's declaration, not a newly captured parent snapshot.
-		// Missing historical evidence cannot prove equality to a current command.
+		// Replay compares against the admitted command's declaration, not a new parent snapshot.
 		if (admitted.dispatch.controlForkMode !== JSON.stringify(this.workerContextForkMode(request, admittedContract))) {
 			return false;
 		}
@@ -3008,8 +2939,7 @@ export class WorkerDelegationController {
 			return value;
 		};
 		if (request.attemptOf) {
-			// A rung is a new attempt of its source task: it reopens the source's worker conversation from the birth fork
-			// reference the source's last attempt recorded, under the same task id.
+			// A rung reopens the source worker conversation from its recorded birth fork ref under the same task id.
 			const snapshot = lifecycle.getTaskRuntimeSnapshot();
 			const source = snapshot.tasks[request.attemptOf.taskId];
 			const birthOfSource = snapshot.attempts[source?.attemptIds.at(-1) ?? ""]?.dispatch.birthContextForkReference;
@@ -3200,11 +3130,7 @@ export class WorkerDelegationController {
 		}
 	}
 
-	/**
-	 * Release a settled specialist's project claim (and a cancelled allocation). A completed execution's release
-	 * throws, since its caller keeps the hold and claim until it succeeds. Any other release that fails is retained
-	 * and retried on the release backoff: the claim stays owned by this live process, never dropped.
-	 */
+	/** Release a specialist's project claim (throws on completed execution; otherwise retains and retries on backoff). */
 	private releaseSettledProjectContext(
 		agentId: string,
 		conversation?: WorkerConversation,
@@ -3324,11 +3250,7 @@ export class WorkerDelegationController {
 		}
 	}
 
-	/**
-	 * Is this specialist's durable context readable right now? A compatible specialist whose transcript
-	 * cannot be opened is a bounded failure about that specialist -- never a reason to quietly create a
-	 * second one and abandon its history.
-	 */
+	/** Fail boundedly if a compatible specialist's context is unreadable rather than duplicating its identity. */
 	private isSpecialistContextReadable(
 		agent: Pick<AgentBindingContract, "agentId" | "resumeContext" | "contextOrigin">,
 	): boolean {
@@ -3341,20 +3263,14 @@ export class WorkerDelegationController {
 		}
 	}
 
-	/**
-	 * Resolve a replayed caller turn against the command it actually admitted. Compilation has already
-	 * happened, so the comparison sees this request's effective grant, not the words it was written
-	 * with. An exact replay returns the original task -- inert, even after it settled; anything else is
-	 * a different request and is refused before any durable write.
-	 */
+	/** Match a replayed turn against its compiled admitted command; exact replays return inert, others refuse. */
 	private resolveReplayedCommand(
 		request: WorkerDelegationRequest,
 		admission: FreshWorkerAdmission,
 	): { kind: "none" } | { kind: "replay"; record: LaneRecord } | { kind: "conflict"; skipReason: string } {
 		const admitted = this.replayedWorkerAttempt(request.messageReplayKey);
 		if (!admitted) return { kind: "none" };
-		// Replay returns an existing receipt without executing work. Compare the recorded path intent;
-		// fresh execution separately requires physical directory identity through resolveSpecialistReuse.
+		// Replay compares recorded path intent; fresh execution verifies physical identity in resolveSpecialistReuse.
 		const namespaceKeyOf = (root: string | undefined) => (root === undefined ? "" : `root:${root}`);
 		const candidate = describeWorkerSpecialization(
 			admission.executionContract,
@@ -3375,11 +3291,7 @@ export class WorkerDelegationController {
 		return attempt !== undefined && conversationTurnOrigin(snapshot, attempt)?.thirdParty === true;
 	}
 
-	/**
-	 * The one specialization decision every ordinary native entrance shares. It runs on the CURRENT
-	 * compiled contract -- after authority resolution and directory capture -- so what is compared is
-	 * the effective admission this request would receive, not the words it was written with.
-	 */
+	/** Shared specialization decision run on the compiled effective contract after authority/directory capture. */
 	private async resolveSpecialistReuse(
 		request: WorkerDelegationRequest,
 		admission: FreshWorkerAdmission,
@@ -3394,8 +3306,7 @@ export class WorkerDelegationController {
 			return { outcome: "unavailable", skipReason: "worker_parallel_intent_invalid" };
 		}
 		const forkMode = this.workerContextForkMode(request, admission.executionContract);
-		// An explicit fork is identified by the request it was admitted with. The live chat view and the selected history
-		// grow with the chat, so comparing them would retire every explicit-fork specialist as the chat grows.
+		// Match explicit forks by admitted request, not live growing chat view/history.
 		const forkRequest = JSON.stringify(forkMode);
 		const roots = new Set<string>(workerSpecializationWorkspaceRoots(this.lifecycle.getTaskRuntimeSnapshot()));
 		for (const profile of [admission.executionContract.worker, admission.executionContract.verifier]) {
@@ -3414,8 +3325,7 @@ export class WorkerDelegationController {
 					),
 				);
 			} catch (error) {
-				// An identity that cannot be resolved is not evidence of difference. Refuse in bounded
-				// terms rather than treat an unproven workspace as a new one and duplicate its context.
+				// Refuse unresolved identity boundedly rather than treating it as a new workspace.
 				this.safeWarn(`Worker workspace identity is unavailable for ${root}: ${causeHeadline(error)}`);
 				return { outcome: "unavailable", skipReason: "worker_specialist_namespace_unavailable" };
 			}
@@ -3431,8 +3341,7 @@ export class WorkerDelegationController {
 			admission.executionContract.worker.authority.cwd,
 			laneMemo,
 		);
-		// Every await above could have outlived this request: recheck the owner's live state before the
-		// decision is allowed to bind anything.
+		// Recheck live owner state after async waits before binding anything.
 		if (this.workerSessionChanged(sessionId)) {
 			return { outcome: "unavailable", skipReason: "worker_directory_session_changed" };
 		}
@@ -3445,11 +3354,9 @@ export class WorkerDelegationController {
 			// A root nobody resolved cannot prove identity with anything, including itself.
 			return resolved ?? `unresolved:${root}:${randomUUID()}`;
 		};
-		// Read durable state AFTER the asynchronous identity resolution: another start in this process
-		// may have admitted its own specialist while those reads were outstanding.
+		// Re-read durable state after async identity resolution in case another start registered meanwhile.
 		const snapshot = this.lifecycle.getTaskRuntimeSnapshot();
-		// The worktree lane is read from the durable dispatch on BOTH sides of the comparison: an
-		// in-process native dispatch records none today, and ambient process state is not a dispatch.
+		// Compare worktree lanes from durable dispatch on both sides, never ambient process state.
 		const candidate = describeWorkerSpecialization(
 			admission.executionContract,
 			admission.resourcePointerIds,
@@ -3497,9 +3404,7 @@ export class WorkerDelegationController {
 							return this.matchesWorkerBirth(birth, forkRequest, request, forkMode, admission.executionPlan);
 						},
 						namespaceKeyOf,
-						// A specialist that was started in its own worktree lane is matched by everything but its directory,
-						// and only when its bound lane was made from the candidate's repository. Reusing it continues the
-						// worker in its own lane; no other worker's lane can be reached this way.
+						// Match lane-bound specialists apart from directory when their lane came from this repository.
 						matches: (specialization, specialist, specialistId) =>
 							sameWorkerSpecialization(specialization, specialist) ||
 							(laneRepositories.specialists.get(specialistId) !== undefined &&
@@ -3514,9 +3419,7 @@ export class WorkerDelegationController {
 						...(independentParallelIntent ? { independentParallelIntent: true } : {}),
 					});
 		if (request.reuseAgentId) {
-			// The caller named a specialist and described its work explicitly. Equal effective options
-			// are honoured only after compilation proves they match that specialist; they are never
-			// ignored, and they never start different work somewhere else.
+			// Honor explicit options on a named specialist only when compilation matches it.
 			return decision.outcome === "reuse" && decision.agentId === request.reuseAgentId
 				? decision
 				: {
@@ -3549,8 +3452,7 @@ export class WorkerDelegationController {
 						)
 							return false;
 						if (bindingStatuses.length !== 1 && ownership.state === "idle") {
-							// Setup can enroll a transcript before its first agent binding is registered.
-							// A cancelled, never-leased birth task proves this is that window, not lost live state.
+							// Cancelled never-leased birth task proves setup enrolled the transcript before registration.
 							const birthAttempt = ownerLifecycle.getActiveAttempt(reference.logicalAgentId);
 							if (
 								bindingStatuses.length !== 0 ||
@@ -3595,8 +3497,7 @@ export class WorkerDelegationController {
 			};
 		}
 		if (decision.outcome !== "reuse") return decision;
-		// A reused turn consumes no implementation identity, but its retained contract can still
-		// require a fresh verifier; that reservation is still owned by the fleet limits.
+		// Reused turns consume no identity slot, but a required verifier still counts against fleet limits.
 		const reusable = evaluateReusableWorkerTaskAdmission(this.lifecycle.getTaskRuntimeSnapshot(), decision.agentId);
 		return reusable.ok ? decision : { outcome: "unavailable", skipReason: reusable.reasonCode };
 	}
@@ -3838,10 +3739,7 @@ export class WorkerDelegationController {
 		return checked.ok ? { ...checked, modelRouteSource: "inherited" } : checked;
 	}
 
-	/**
-	 * Admit a reuse, `attemptOf` rerun, or replay in its prior worker's worktree lane when that lane still exists, so
-	 * contract comparison and reuse see one directory; when the lane is gone, the caller's directory stays.
-	 */
+	/** Reuse a prior worker's existing worktree lane during reuse/rerun/replay so contract comparison matches. */
 	private async adoptPriorLaneDirectory(
 		request: WorkerDelegationRequest,
 		priorDispatch: OrchestrationDispatchRequest | undefined,
@@ -3857,14 +3755,7 @@ export class WorkerDelegationController {
 		}
 	}
 
-	/**
-	 * Move a fresh writing worker into its own worktree lane. The lane becomes the worker's execution directory
-	 * (the caller's `request.executionContext` is replaced) and the directory admission is redone for it, so the
-	 * immutable execution contract pins the lane and a restarted worker resumes there. Returns `shared` unchanged
-	 * (the worker keeps the shared checkout) when isolation is off or not applicable, and when the lane cannot be
-	 * completed; an unusable lane is removed first, so a failed isolation leaves no lane behind. A request for
-	 * `worktree` is never run shared: when no lane can carry it, the admission is refused with `worktree_unavailable`.
-	 */
+	/** Move a fresh writing worker into its own worktree lane (falls back to `shared`, or refuses `worktree` with `worktree_unavailable`). */
 	private async isolateFreshWriter(
 		request: WorkerDelegationRequest,
 		shared: FreshWorkerAdmission,
@@ -4052,8 +3943,7 @@ export class WorkerDelegationController {
 				}
 			}
 			if (reuse.outcome === "unavailable") return { kind: "refused", skipReason: reuse.skipReason };
-			// An unbound route moves to its next ranked candidate on an inadequate or open judgment; a pinned route is judged once
-			// and refused with its own reason. Candidates run out into the blocker the judgments name, never an unconfirmed model.
+			// Unbound routes advance past inadequate/open candidates; pinned routes judge once and refuse.
 			const fitVerdicts: WorkerTaskFitVerdict[] = [];
 			const judgedModelRefs = new Set<string>();
 			let fitnessFailure = await this.fitRoute.check(request, shared, signal);
@@ -4065,8 +3955,7 @@ export class WorkerDelegationController {
 				judgedModelRefs.add(formatModelBinding(shared.shipment.modelBinding));
 				const next = this.fitRoute.nextCandidate(request, shared, judgedModelRefs);
 				if (!next) return { kind: "refused", skipReason: exhaustedTaskFitReason(fitVerdicts) };
-				// The loop moved to a new candidate: its specialist reuse is judged again and the route-selected flags, which
-				// described the previous candidate, no longer apply.
+				// Re-evaluate specialist reuse and clear route-selected flags for the new candidate.
 				release();
 				shared = next;
 				reuse = await this.resolveSpecialistReuse(request, shared, signal);
@@ -4110,8 +3999,7 @@ export class WorkerDelegationController {
 					return { kind: "refused", skipReason: "worker_route_selection_stale" };
 				}
 			}
-			// A fresh writing worker works in its own worktree lane when worktree-sync is enabled and the checkout
-			// allows it, so its repository writes cannot land on the shared checkout's branch or race another worker.
+			// Isolate fresh writing workers in their own worktree lane when worktree-sync allows it.
 			const isolated = await this.isolateFreshWriter(request, shared, signal);
 			if (!isolated.ok) return { kind: "refused", skipReason: isolated.skipReason };
 			createdWorktree = isolated.createdWorktree;
@@ -4166,8 +4054,7 @@ export class WorkerDelegationController {
 		inheritWorkerReceiptAdmission(request.receiptOrigin, capturedRequest.receiptOrigin);
 		if (existing) return capturedRequest;
 		const replay = this.replayedWorkerAttempt(request.messageReplayKey);
-		// A third party's words travel to every worker a worker that read them starts: a child, or its replay, carries the
-		// origin of the attempt that asked for it; the taint is only ever added here, never removed.
+		// Propagate third-party origin taint to child workers; taint is monotonic and never stripped here.
 		if (replay) {
 			capturedRequest.receiptOrigin = replay.dispatch.receiptOrigin;
 			capturedRequest.turnOrigin ??= replay.dispatch.turnOrigin;
@@ -4270,11 +4157,7 @@ export class WorkerDelegationController {
 		);
 	}
 
-	/**
-	 * A delegation runtime's child start (a leader's brokered bot): admitted through the same start every worker takes, under
-	 * the leader's contract. Refused when the leader is unknown or grants no children; the child's limits are intersected
-	 * with the leader's and its write paths must lie inside the leader's write roots.
-	 */
+	/** Admit a leader's brokered child worker intersected with the leader's limits and write roots. */
 	admitNested(start: NestedWorkerStart, signal?: AbortSignal): Promise<NestedWorkerStartOutcome> {
 		const parent = this.lifecycle.getAgent(start.parentAgentId);
 		if (!parent) return Promise.resolve({ started: false, skipReason: "orchestration_parent_agent_unknown" });
@@ -4304,8 +4187,7 @@ export class WorkerDelegationController {
 			);
 			boundedSignal.throwIfAborted();
 			if (this.workerSessionChanged(sessionId)) return { ok: false, skipReason: "worker_directory_session_changed" };
-			// Recheck live capacity and authority after asynchronous filesystem admission. The
-			// captured contract pins execution identity; current policy may only narrow its grant.
+			// Recheck live capacity/authority after async FS admission (policy may only narrow the contract).
 			const current = this.admitNewWorkerRequest(
 				{ ...request, profileId: executionContract.worker.profile.profileId },
 				executionContract,
@@ -4324,21 +4206,13 @@ export class WorkerDelegationController {
 		}
 	}
 
-	/**
-	 * One local model serves one request at a time: a worker on the same local runtime as the
-	 * foreground waits for the foreground turn to end instead of starting mid-turn. Every dispatch
-	 * entrance (fresh start, reused start, follow_up, resume) asks this one question.
-	 */
+	/** Whether a worker contending with the foreground local model must wait for the foreground turn to end. */
 	private contendsWithLocalForeground(workerModel: Model<Api>): boolean {
 		const foreground = this.deps.getModel();
 		return foreground !== undefined && isLocalExecutionModel(foreground) && isLocalExecutionModel(workerModel);
 	}
 
-	/**
-	 * The one local-model hold predicate: the worker's model contends with the local foreground and a
-	 * foreground turn is held right now. Admission parks a queued or suspended attempt on it; the turn's
-	 * release is the wake.
-	 */
+	/** Local-model hold predicate: true while worker contends with an active foreground turn. */
 	private holdsForLocalForeground(workerModel: Model<Api>): boolean {
 		return this.contendsWithLocalForeground(workerModel) && this.deps.getCurrentSubmissionEpoch?.() !== undefined;
 	}
@@ -4438,8 +4312,7 @@ export class WorkerDelegationController {
 		record: LaneRecord,
 		onStarted?: (record: LaneRecord) => void,
 	): Promise<WorkerDelegationRunOutcome> {
-		// Awaiting a local-model hold inside its foreground turn deadlocks. Use the hold predicate: a lane
-		// waiting on another dependency may acquire that hold next. Accept it queued until the turn releases.
+		// Accept queued instead of awaiting a local-model hold inside its own foreground turn (deadlock).
 		if (this.laneHeldForLocalForeground(record.laneId)) {
 			return { started: true, record: this.lifecycle.getRecord(record.laneId) ?? record };
 		}
@@ -4456,8 +4329,7 @@ export class WorkerDelegationController {
 			case "failed":
 				throw settled.error;
 			default: {
-				// The scheduler never owned this lane (already settled, or dispatched elsewhere). Report
-				// its current durable projection; that is an acceptance, never a completion claim.
+				// Lane not scheduler-owned; report its durable projection as acceptance, never completion.
 				const current = this.lifecycle.getRecord(record.laneId) ?? record;
 				return { started: true, record: current };
 			}
@@ -4546,8 +4418,7 @@ export class WorkerDelegationController {
 	private async validateWorkerDirectory(record: LaneRecord): Promise<string | undefined> {
 		const sessionId = this.deps.getSessionId();
 		try {
-			// Reconcile while the scheduler still owns the queued entry. Reconciling after its
-			// removal can rediscover this mailbox turn and enqueue a second start of the same attempt.
+			// Reconcile while scheduler still owns the entry so it cannot enqueue a duplicate attempt.
 			this.recovery.recover();
 			const attempt = this.lifecycle.getActiveAttempt(record.laneId);
 			const contract = attempt?.dispatch.executionContract;
@@ -4657,10 +4528,7 @@ export class WorkerDelegationController {
 		onPrepared(prepared.record);
 		const { lifecycle } = this;
 		if (!prepared.attempt) return { started: false, skipReason: "orchestration_attempt_missing" };
-		// A worker serving a third party's words reads none of the owner's memory, as a third-party run of the parent
-		// reads none: an attempt that starts tainted is planned, granted and offered no memory tool. One granted the
-		// broker before a steer tainted it keeps that grant's plan when it is recovered (a durable grant is never
-		// rebound): its broker reads no facts and `checkEdge` refuses the broker tools, as before it was suspended.
+		// Tainted workers get no owner-memory tool; pre-steer recovered brokers read nothing and fail `checkEdge`.
 		const grantedMemory =
 			prepared.attempt.grant?.allowedTools.some((toolName) => WORKER_MEMORY_BROKER_TOOL_NAME_SET.has(toolName)) ===
 			true;
@@ -4728,8 +4596,7 @@ export class WorkerDelegationController {
 			grant = compiled.grant;
 		}
 		const immutableProfile = immutableWorker.profile;
-		// Follow-up tasks deliberately receive unique task ids while retaining the original logical
-		// agent id in dispatch metadata. Never derive a new agent identity from a follow-up task id.
+		// Follow-ups use unique task ids while keeping the original logical agent id in dispatch metadata.
 		const agentId = workerIdForAttempt(prepared.attempt) ?? prepared.record.laneId;
 		const registeredAgent = lifecycle.getAgent(agentId);
 		if (prepared.attempt.agentId && !registeredAgent) {
@@ -4797,8 +4664,7 @@ export class WorkerDelegationController {
 			this.safeWarn(`Worker start failed: ${causeHeadline(error)}`);
 			return { started: false, skipReason };
 		}
-		// The account window and metered reservation are taken when the attempt is leased, never while it only queues:
-		// a queued lane counting its own claim against the window it waits on could never be admitted.
+		// Take account window and metered reservation at lease time, never while queued (avoids self-blocking).
 		this.fleet.noteAdmitted(prepared.record.laneId, prepared.attempt.attemptId, model, budgetObjectiveId);
 		const verifierWarning = verifierSameModelWarning(
 			lifecycle.getTaskRuntimeSnapshot().attempts,
@@ -4944,9 +4810,7 @@ export class WorkerDelegationController {
 				}
 			: undefined;
 		const getAliasTable = this.deps.getPathAliasTable;
-		// A process tool (bash, python, run_process) is a host-trust boundary the structural write protection does
-		// not cover: its changes to the harness write-protected set are attributed to this worker and reach the
-		// parent through the claim, never refused (see autonomy/protected-path-watch.ts).
+		// Attribute process-tool changes to write-protected paths via claim without refusing (autonomy/protected-path-watch.ts).
 		const protectedPathWatch = executionPlan.processEnabled
 			? new ProtectedPathWatch(startedRecord.laneId, executionPlan.cwd, this.deps.getAgentDir())
 			: undefined;
@@ -5012,8 +4876,7 @@ export class WorkerDelegationController {
 			onWorkerProcessesReaped: (processes) => {
 				const message = describeReapedWorkerProcesses(startedRecord.laneId, processes);
 				this.safeWarn(message);
-				// The UI warning is not enough: the parent model also needs to know a worker's process was stopped. A placed
-				// job's worker is the job runner's: its end reaches the placing machine, and this session is not steered by it.
+				// Notify parent model when a worker process is stopped (except placed jobs owned by runner).
 				if (
 					placedJobRef(
 						this.lifecycle.getTaskRuntimeSnapshot().attempts[durableHandle.attemptId]?.dispatch.turnOrigin,
@@ -5045,9 +4908,7 @@ export class WorkerDelegationController {
 				const { carriesThirdParty, refusal } = checkWorkerBoundary(toolName, args, executionCwd);
 				if (refusal) return refusal;
 				const edgeGrants = this.deps.getEdgeGrants?.(carriesThirdParty) ?? [];
-				// YOLO is no grant: a run carrying a third party's words acts only under the owner's standing grants, on
-				// the session gate's outward classification (`enforceThirdPartyEdge`), refused instead of prepared. The
-				// session's closed table of reading actions is not applied: it names the parent's tools, not a worker's.
+				// Under third-party taint, YOLO is ignored; use standing grants via `enforceThirdPartyEdge`.
 				if (carriesThirdParty) {
 					runManifest?.noteThirdParty();
 					// The broker granted before a steer tainted the attempt reads the owner's memory: refused from then on.
@@ -5169,12 +5030,7 @@ export class WorkerDelegationController {
 		const laneAbortController = new AbortController();
 		this.laneAbortControllers.set(startedRecord.laneId, laneAbortController);
 		const workerSignal = AbortSignal.any([this.workerAbort.signal, laneAbortController.signal]);
-		// Fenced to the exact attemptId/leaseId/fencingToken captured here, at heartbeat start —
-		// never re-resolved by laneId. `lifecycle.renewLease(laneId, ...)` looks up whatever attempt
-		// is CURRENTLY active for that lane, so a heartbeat left running past its own attempt's life
-		// (e.g. after a retry replaced it under a fresh fence) would trivially "renew" a lease it
-		// does not own, defeating lease expiry as the abandonment signal for the attempt that
-		// actually owns it.
+		// Fence heartbeat to this exact attempt/lease/token so stale heartbeats cannot renew a newer attempt.
 		const heartbeatAttemptId = durableHandle.attemptId;
 		const heartbeatLeaseId = durableHandle.leaseId;
 		const heartbeatFencingToken = durableHandle.fencingToken;
@@ -5195,8 +5051,7 @@ export class WorkerDelegationController {
 			},
 		});
 
-		// Registered through physical cleanup so the reload gate also waits for a late completion.
-		// The final release callback is shared with retained cleanup; a bounded timeout cannot release it.
+		// Register via physical cleanup for the reload gate; bounded timeouts cannot release the shared callback.
 		const deregisterInFlight = registerInFlightWork(
 			this.deps.getAgentDir(),
 			"lane",
@@ -5328,13 +5183,10 @@ export class WorkerDelegationController {
 			...(this.deps.recordObjectiveMutation ? { recordObjectiveMutation: this.deps.recordObjectiveMutation } : {}),
 			...(this.deps.reviewNewCode ? { reviewNewCode: this.deps.reviewNewCode } : {}),
 		});
-		// Held for this specialist across the whole execution and released only after the finally has
-		// awaited tool-surface disposal: a terminal record is not evidence that its resources are gone.
-		// The one cleanup closure owns this hold across both normal and late physical settlement.
+		// Keep specialist hold until `finally` finishes tool-surface disposal (shared with late settlement).
 		const cleanupErrors = new Set<unknown>();
 		const releaseSpecialist = this.beginSpecialistExecution(agentId);
-		// The physical run has ended: its reload registration and runtime admission end with it, whatever happens to the hold,
-		// the project claim and the reservation, which a failed release keeps. Both releases are idempotent.
+		// Physical run ended: end reload registration/runtime admission idempotently regardless of failed hold release.
 		const releasePhysicalLifetime = (): void => {
 			deregisterInFlight();
 			releaseExecution();
@@ -5378,11 +5230,7 @@ export class WorkerDelegationController {
 					this.safeWarn(`Worker mutation payload cleanup failed: ${causeHeadline(error)}`);
 				}
 				const shuttingDown = this.deps.isDisposed() || this.workerAbort.signal.aborted;
-				// A child may still write while tool disposal waits for its physical close. Keep its
-				// fenced reservation until that release succeeds, including when shutdown fails. Once
-				// the run is physically settled, a failed durable release is owned and retried by the
-				// reservation coordinator, so it does not hold the specialist or its project claim. A release
-				// that fails while the owner shuts down is not retried by anyone: it keeps all three.
+				// Keep fenced reservation during disposal; after settlement, retry owner owns failed durable releases (unless shutting down).
 				if (toolsReleased) {
 					// Peers may still publish claims while a child is closing or after disposal fails.
 					runRetryableStep("end worker write overlap", () => this.writeOverlaps.end(durableHandle.attemptId));
@@ -5398,8 +5246,7 @@ export class WorkerDelegationController {
 						cleanupErrors,
 					);
 				}
-				// A failed synchronous cancellation publication must remain required cleanup even
-				// when shutdown has already stopped the terminal recovery owner.
+				// Keep failed sync cancel publication as required cleanup even during shutdown.
 				runRetryableStep("settle cancelled worker steers", () => {
 					const terminal = projectWorkerAttemptLaneRecord(
 						lifecycle.getTaskRuntimeSnapshot(),
@@ -5407,8 +5254,7 @@ export class WorkerDelegationController {
 					);
 					if (terminal) this.agentControl.settleCancelledWorkerSteers(terminal);
 				});
-				// Failed cleanup leaves resource ownership unresolved. Keep both the local execution
-				// hold and the durable project claim until that ownership can be resolved.
+				// Keep local execution hold and durable project claim when cleanup fails.
 				if (cleanupErrors.size === 0) {
 					try {
 						this.releaseSettledProjectContext(agentId, conversation, true);
@@ -5423,8 +5269,7 @@ export class WorkerDelegationController {
 					const failures = [...cleanupErrors];
 					const cause = failures.map(causeHeadline).join("; ");
 					if (failures.every((error) => retryable.has(error)) && !this.retainedReleases.closed) {
-						// Live and repeatable: the hold and the claim are retained, not stranded. The retry owner
-						// resumes from the failed steps and wakes everything waiting on this specialist when it succeeds.
+						// Retained hold/claim stay live; retry owner resumes failed steps and wakes waiters on success.
 						releaseTransferred = true;
 						this.retainedReleases.retain(
 							`execution:${durableHandle.attemptId}`,
@@ -5434,13 +5279,11 @@ export class WorkerDelegationController {
 						this.safeWarn(`Worker ${agentId} resource release failed; retrying: ${cause}`);
 						cleanupErrors.clear();
 					} else {
-						// Nothing can repeat this release (the tool surface's disposal, a fenced reservation): the
-						// hold stays until shutdown, and a refused start names the cause instead of a running worker.
+						// Non-retryable release keeps hold until shutdown and names the cause on refused starts.
 						this.abandonedReleaseCauses.set(agentId, cause);
 					}
 				}
-				// Notification failures remain reportable but cannot reacquire released resources or
-				// strand runtime admission. A retained release owns the complete final-release callback.
+				// Notification failures cannot reacquire released resources or strand runtime admission.
 				const resourcesReleased = cleanupErrors.size === 0 && !releaseTransferred;
 				if (resourcesReleased) releaseSpecialist();
 				this.runTeardownStep("signal worker cleanup", () => this.agentControl.signalStateChanged(), cleanupErrors);
@@ -5502,15 +5345,12 @@ export class WorkerDelegationController {
 				// The lane's registration records which worker owns it (a no-op when the cwd is no lane, or another worker's).
 				if (!prepared.attempt?.modelTransferSourceAttemptId)
 					await this.laneIsolation?.bind(executionPlan.cwd, agentId);
-				// Resolve credentials before repository observation: a rejected or expired account fails admission without
-				// paying for a checkout-wide snapshot first. The executor resolves again at the provider boundary, so refreshed
-				// credentials are never pinned here. The start result waits for this point (startSettlement), naming the model.
+				// Resolve credentials before repo snapshot; executor re-resolves fresh credentials at provider boundary.
 				if (!recoveredTerminal) {
 					const requestAuth = await this.deps.getModelRegistry().getApiKeyAndHeaders(model);
 					workerSignal.throwIfAborted();
 					if (!requestAuth.ok) {
-						// A new model needs its own admission, fleet window, budget, tool surface and fitness
-						// decision. Release this run and resume through the scheduler under its next fence.
+						// New models need fresh admission/window/budget/tools; release and resume under next fence.
 						leaseHeartbeat.stop();
 						leaseHeartbeat.assertHealthy();
 						const retry = scheduleRetry("credential", {
@@ -5575,9 +5415,7 @@ export class WorkerDelegationController {
 					}),
 				);
 				if (receiptFacts.status === "captured") initiative.report(revision);
-				// Attempt ladder: a retryable bounded failure suspends and re-enqueues instead of
-				// terminalizing, resuming from the persisted transcript under a fresh fence.
-				// A halted run is the parent's own stop: its report is the outcome, never a failure to retry.
+				// Retryable failures suspend/re-enqueue under a fresh fence; halted runs keep their report.
 				if (
 					rawOutcome.laneStatus === "failed" &&
 					!executionResult.haltDelivered &&
@@ -5594,11 +5432,9 @@ export class WorkerDelegationController {
 					orchestrationProfile.requireIndependentVerification &&
 					orchestrationProfile.role !== "verifier" &&
 					rawOutcome.claim.status === "completed";
-				// An honest "could not settle this" climbs the ladder before anyone relies on it; what stays
-				// open reaches the owner as it happens, not only the parent.
+				// Climb the ladder on honest uncertainty before relaying unresolved items to the owner.
 				const inconclusive = rawOutcome.claim.inconclusive ?? [];
-				// A requirement-bound item stays open on its requirement (the coverage projection reads it as inconclusive); only
-				// the free items go to the settlement ladder and, from there, to the owner.
+				// Requirement-bound items stay on their requirement; only free items enter the settlement ladder.
 				const requirementBound = new Set(
 					(rawOutcome.claim.report?.inconclusiveRequirements ?? []).map((entry) => entry.item),
 				);
@@ -5633,8 +5469,7 @@ export class WorkerDelegationController {
 				const settledOutcome = settledClaim
 					? rejudgedOutcome(rawOutcome, workerRequest, executionPlan.cwd, settledClaim, taskScope)
 					: rawOutcome;
-				// Every completed report is checked against its own receipts, including the ones that already
-				// need parent review because they changed files: those are the reports that matter most.
+				// Check every completed report against its receipts, including changed-file reports awaiting review.
 				const reportBlockers =
 					settledOutcome.claim.status === "completed"
 						? ((await this.deps
@@ -5674,9 +5509,7 @@ export class WorkerDelegationController {
 									blockers: [...(settledOutcome.claim.blockers ?? []), ...reportBlockers],
 								},
 							};
-				// What the host itself observed, attributed to this worker and never blocking it: a file another
-				// concurrently running worker also changed, and a change to the harness write-protected set made
-				// while one of its process tools ran. Both reach the parent as blockers and require its review.
+				// Surface concurrent worker edits and protected-path process changes as non-blocking parent blockers.
 				const hostFindings = [
 					...(this.inFlightLedgers.get(startedRecord.laneId)?.getHostFindings() ?? []),
 					...(laneFinding ? [laneFinding] : []),
@@ -5706,16 +5539,14 @@ export class WorkerDelegationController {
 							claim: withVerificationPending({ ...reviewedOutcome.claim, parentReviewRequired: true }),
 						}
 					: reviewedOutcome;
-				// The host names the generation this claim belongs to; an identity the report carried is
-				// never kept. Finalization, the persisted snapshot and the returned outcome share this claim.
+				// Host assigns generation id; never keep a report-supplied identity.
 				const outcome: WorkerRunOutcome = {
 					...gatedOutcome,
 					claim: { ...gatedOutcome.claim, terminalAttemptId: durableHandle.attemptId },
 					...(admission.modelPinBypass ? { modelPinBypass: admission.modelPinBypass } : {}),
 				};
 
-				// Never persist against a disposed session: abortInFlightLanes() already finalized and consumed the ledger,
-				// so .complete() below is a no-op with no duplicate persistence or notification.
+				// Never persist against a disposed session (`abortInFlightLanes()` already consumed the ledger).
 				if (this.deps.isDisposed()) {
 					const record = lifecycle.getRecord(startedRecord.laneId);
 					return { started: true, record, outcome };
@@ -5787,8 +5618,7 @@ export class WorkerDelegationController {
 							)
 						: { started: false as const, skipReason: "independent_verifier_unavailable" };
 					if (verifierStart.started) {
-						// The durable verifier dispatch is now the terminal-work owner. The subject remains
-						// blocked and emits no compatibility terminal snapshot until reconciliation.
+						// Verifier dispatch owns terminal work; keep subject blocked until reconciliation.
 						terminalRecords.length = 0;
 						this.scheduler.drain();
 					} else {
@@ -5810,8 +5640,7 @@ export class WorkerDelegationController {
 				const fenceSuperseded =
 					durableState?.lease !== undefined && durableState.lease.fencingToken !== durableHandle.fencingToken;
 				if (durableState?.status === "suspended" || fenceSuperseded) {
-					// Disposal/reload fences agent-bound work before its aborted completion unwinds. Do not
-					// convert that resumable interruption into a terminal claim or cancellation.
+					// Disposal/reload fences agent-bound work; don't turn interruption into terminal claim/cancel.
 					return { started: true, record: lifecycle.getRecord(startedRecord.laneId) };
 				}
 				if (
@@ -5850,8 +5679,7 @@ export class WorkerDelegationController {
 							`Failed to persist durable worker failure ${startedRecord.laneId}: ${workerFailureDetail(persistError)}`,
 						);
 					}
-					// Saved only once the fenced failure is durable: a snapshot must never claim a terminal
-					// the runtime did not record.
+					// Persist snapshot only after the fenced failure is durable.
 					if (finalized) {
 						try {
 							this.deps.saveWorkerClaimSnapshot(failureClaim, workerRequest, {
@@ -5914,8 +5742,7 @@ export class WorkerDelegationController {
 				throw error;
 			},
 		);
-		// Every execution entrance reaches this owner, including direct runOnce callers that never
-		// register with the scheduler. Retain the exact promise containing physical resource cleanup.
+		// Retain exact physical-cleanup promise for every execution entrance including direct `runOnce`.
 		this.retainWorkerCompletion(completion, true);
 		return {
 			started: true,
@@ -5927,42 +5754,49 @@ export class WorkerDelegationController {
 	}
 
 	/** Evict worker alias state unconditionally, then run idempotent lane release so replay finishes failed releases. */
-	private handleAgentRetired(agentId: string, replayed: boolean): void {
+	private handleAgentRetired(agentId: string, replayed: boolean, options?: { suppressLaneNotice?: boolean }): void {
 		this.deps.evictWorkerAliasState?.(agentId);
 		if (!replayed || this.pendingRetiredLaneReleases.has(agentId)) {
 			this.pendingRetiredLaneReleases.add(agentId);
-			this.releaseRetiredAgentLane(agentId);
+			void this.releaseRetiredAgentLane(agentId, options);
 			this.pendingRetiredLaneReleases.delete(agentId);
 		}
 	}
 
-	/**
-	 * A retired worker no longer needs the worktree lane it worked in: release it when nothing would be lost. Driven
-	 * by the retirement itself (never polled); the lane is found from the worker's pinned execution directory.
-	 */
-	releaseRetiredAgentLane(agentId: string): void {
-		const isolation = this.laneIsolation;
-		const turn = this.lifecycle.getAgentTurnBasis(agentId);
+	releaseRetiredAgentLane(
+		agentId: string,
+		options?: { suppressLaneNotice?: boolean },
+	): Promise<WorkerLaneReleaseOutcome | undefined> {
+		const isolation = this.laneIsolation,
+			turn = this.lifecycle.getAgentTurnBasis(agentId);
 		const cwd = turn?.dispatch.executionContract?.worker.authority.cwd;
-		if (!isolation || !turn || !cwd) return;
-		// Owned, never fire-and-forget: a release that may pass later is retained, and shutdown joins every one.
-		const task = (async () => {
-			try {
-				await isolation.release(cwd, agentId, turn.attemptId);
-			} catch (error) {
-				const cause = causeHeadline(error);
+		if (!isolation || !turn || !cwd) return Promise.resolve(undefined);
+		const outcomeTask = isolation
+			.release(cwd, agentId, turn.attemptId, options?.suppressLaneNotice ? { notifyParent: false } : undefined)
+			.catch((error): undefined => {
 				this.laneReleases.retain(`lane:${agentId}`, { isolation, cwd, agentId, attemptId: turn.attemptId }, error);
-				this.safeWarn(`Retired worker ${agentId}'s worktree lane release failed; retrying: ${cause}`);
-			}
-		})();
+				this.safeWarn(
+					`Retired worker ${agentId}'s worktree lane release failed; retrying: ${causeHeadline(error)}`,
+				);
+				return undefined;
+			});
+		this.retiredLaneReleases?.set(agentId, outcomeTask);
+		const oldest =
+			this.retiredLaneReleases && this.retiredLaneReleases.size > 64
+				? this.retiredLaneReleases.keys().next().value
+				: undefined;
+		if (oldest !== undefined) this.retiredLaneReleases.delete(oldest);
+		const task = outcomeTask.then(() => undefined);
 		this.laneReleaseTasks.add(task);
 		void task.finally(() => this.laneReleaseTasks.delete(task));
+		return outcomeTask;
 	}
-
-	/**
-	 * Join every lane release in flight, then give the retained ones a last pass. A lane still unreleased stays
-	 * registered, kept for the parent's `worktree_sync release_lane`, and is disclosed as such.
-	 */
+	async awaitRetiredLaneRelease(agentId: string): Promise<WorkerLaneReleaseOutcome | undefined> {
+		const task = this.retiredLaneReleases.get(agentId);
+		const result = await task?.catch(() => undefined);
+		if (task && this.retiredLaneReleases.get(agentId) === task) this.retiredLaneReleases.delete(agentId);
+		return result;
+	}
 	private async settleLaneReleases(): Promise<void> {
 		for (const agentId of [...this.pendingRetiredLaneReleases]) {
 			try {

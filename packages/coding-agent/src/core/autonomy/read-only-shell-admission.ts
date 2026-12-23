@@ -25,7 +25,7 @@ export interface ReadOnlyShellVoice {
 export const WORKER_READ_ONLY_SHELL_VOICE: ReadOnlyShellVoice = {
 	subject: "worker",
 	advice:
-		"Read, search and inspect freely; write scratch output only under $TMPDIR (this worker's own scratch directory, removed when it ends); report any change, network access or private file that is needed to the parent instead of reaching it.",
+		'Read, search and inspect freely; write scratch output only under $TMPDIR (this worker\'s own scratch directory, removed when it ends); report any change, network access or private file that is needed to the parent instead of reaching it. If this grant limit prevents completing the task, stop and call submit_report({ status: "blocked", blockerCode: "scope_denied", ... }).',
 };
 
 /** What a refusal tells a read-only session to do instead, as its network grant allows. */

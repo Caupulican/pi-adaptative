@@ -6,7 +6,11 @@ import type { SessionConfinement } from "../src/core/autonomy/session-confinemen
 import type { WorkerDelegationRequest } from "../src/core/delegation/worker-delegation-request.ts";
 import { authorityDigest, placementOf } from "../src/core/delegation/worker-escalation.ts";
 import { buildWorkerExecutionPlan } from "../src/core/delegation/worker-execution-policy.ts";
-import { relocatedInto, WorkerLaneIsolation } from "../src/core/delegation/worker-lane-isolation.ts";
+import {
+	formatRetiredLaneOutcome,
+	relocatedInto,
+	WorkerLaneIsolation,
+} from "../src/core/delegation/worker-lane-isolation.ts";
 import { type Outcome, publishOutcome } from "../src/core/delegation/worker-outcome.ts";
 import { WorkerOutcomeFollowUp } from "../src/core/delegation/worker-outcome-follow-up.ts";
 import {
@@ -895,5 +899,30 @@ describe("worktree lane escalation authority digest and read scope", () => {
 		const placement2 = placementOf(lane2Src, checkoutRoot, { isLane: true, root: lane2Root }, true)!;
 		const digest2 = authorityDigest(makeAuthority(lane2Src, [lane2Src, lane2Root], [lane2Src]), placement2);
 		expect(digest2).toBe(capturedDispatch.escalation.authorityDigest);
+	});
+
+	it("formats retired lane outcomes only when a lane was kept", () => {
+		expect(formatRetiredLaneOutcome("w-1", undefined)).toBeUndefined();
+		expect(formatRetiredLaneOutcome("w-1", { kind: "released" })).toBeUndefined();
+		expect(formatRetiredLaneOutcome("w-1", { kind: "superseded", detail: "other owner" })).toBeUndefined();
+		expect(
+			formatRetiredLaneOutcome("w-1", {
+				kind: "abandoned",
+				cause: "uncommitted changes",
+				reaper: "worktree_sync release_lane laneKey=lane-1",
+				laneKey: "lane-1",
+			}),
+		).toBe(
+			"Worktree lane 'lane-1' was kept after retiring w-1: uncommitted changes (worktree_sync release_lane laneKey=lane-1).",
+		);
+		expect(
+			formatRetiredLaneOutcome("w-1", {
+				kind: "abandoned",
+				cause: "repository unavailable",
+				reaper: "worktree_sync reconcile",
+			}),
+		).toBe(
+			"Worktree lane for this worker was kept after retiring w-1: repository unavailable (worktree_sync reconcile).",
+		);
 	});
 });

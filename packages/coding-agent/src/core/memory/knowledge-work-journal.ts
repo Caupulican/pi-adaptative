@@ -1,13 +1,6 @@
 /**
  * Retained semantic work on the canonical knowledge connection; never a separate spend ledger.
- *
- * `started`: a physical request was admitted and no usable result was retained; automatic replay is refused, even after
- * its charge settles, because the provider may have produced a result nobody received (an abort, an ended process).
- * Only the caller that saw its own request end in a received, measured failure releases the cell: that outcome is
- * known, so trying again is not a replay of an unknown one.
- * `complete`: the typed result is retained and reused without another request.
- * `retired`: a content-free identity whose value is no longer retained (its owner finished with it, or forgetting
- * erased it). Work that is needed again is new paid work, bounded by the caller's existing spending owner.
+ * States: `started` (unsettled, no auto-replay), `complete` (reused), `retired` (payload cleared).
  */
 
 import { strictCanonicalDigest } from "../../kernel/canonical.ts";
@@ -16,6 +9,7 @@ import type { DecisionEvaluation } from "../../kernel/decision/evaluation.ts";
 import type { DecisionProgram } from "../../kernel/decision/program.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
 import { type SqliteDatabase, withSqliteTransaction } from "../storage/sqlite-database.ts";
+import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 import { isSha256Hex } from "../util/value-guards.ts";
 
 export const KNOWLEDGE_WORK_SCHEMA = `CREATE TABLE knowledge_work (
@@ -23,7 +17,8 @@ export const KNOWLEDGE_WORK_SCHEMA = `CREATE TABLE knowledge_work (
  kind TEXT NOT NULL CHECK(kind IN ('extraction','grounding')), barrier TEXT,
  state TEXT NOT NULL CHECK(state IN ('started','complete','retired')),
  result TEXT CHECK(result IS NULL OR length(result)<=256000), result_digest TEXT,
- outcome TEXT CHECK(outcome IS NULL OR outcome IN ('complete','subdivide','judged','forgotten'))
+ outcome TEXT CHECK(outcome IS NULL OR outcome IN ('complete','subdivide','judged','forgotten')),
+ started_at INTEGER
 ) STRICT;
 CREATE INDEX knowledge_work_owner ON knowledge_work(owner,window,kind);`;
 
@@ -33,53 +28,45 @@ export interface KnowledgeWorkIdentity {
 	readonly window: string;
 	readonly kind: "extraction" | "grounding";
 }
-
-/** The caller's coverage transaction retires only work whose resumable payload is no longer needed. */
 export function retireKnowledgeExtraction(db: SqliteDatabase, owner: string, window: string): void {
 	db.prepare(
 		"UPDATE knowledge_work SET state='retired',result=NULL WHERE owner=? AND window=? AND kind='extraction' AND state='complete'",
 	).run(owner, window);
 }
 
-/**
- * Forgetting erases retained extraction payloads, which may quote forgotten content. Grounding verdicts are
- * content-free and keyed by their exact candidate, target revision and policy; the store's forgetting rules
- * still refuse forgotten evidence at commit. Unresolved physical requests keep their identity.
- */
+/** Erases complete extraction payloads on forget; grounding verdicts are content-free and stay fenced at commit. */
 export function eraseKnowledgeWorkValues(db: SqliteDatabase): void {
 	db.prepare(
 		"UPDATE knowledge_work SET result=NULL,state='retired',outcome='forgotten' WHERE kind='extraction' AND state='complete'",
 	).run();
 }
 
-/** A paid attempt whose outcome is unknown: it is never replayed automatically. */
 export class KnowledgeWorkUnresolved extends Error {}
-
 export interface KnowledgeWorkCache {
 	read(id: string): unknown;
 	attempt(
 		work: readonly KnowledgeWorkIdentity[],
 		signal?: AbortSignal,
-	): {
-		readonly admitted: boolean;
-		admit(requestId: string): void;
-		settle(): void;
-	};
+	): { readonly admitted: boolean; admit(requestId: string): void; settle(): void };
 	complete(id: string, result: unknown, outcome?: "complete" | "subdivide" | "judged"): void;
-	/** Resolves a started request whose result must not be retained; it can be requested again later. */
 	discard(id: string, outcome?: "forgotten" | null): void;
 	barrier(): string | null;
-	/** Results this process retained so far; a caller compares two readings to learn whether its work progressed. */
 	retainedCount(): number;
 }
 
 export class KnowledgeWorkJournal implements KnowledgeWorkCache {
 	private readonly db: SqliteDatabase;
 	private readonly hasUsageReceipt: (requestId: string) => boolean;
+	private readonly time: Pick<TimerPort, "now">;
 	private retained = 0;
-	constructor(db: SqliteDatabase, hasUsageReceipt: (requestId: string) => boolean = () => false) {
+	constructor(
+		db: SqliteDatabase,
+		hasUsageReceipt: (requestId: string) => boolean = () => false,
+		time: Pick<TimerPort, "now"> = SYSTEM_TIMER_PORT,
+	) {
 		this.db = db;
 		this.hasUsageReceipt = hasUsageReceipt;
+		this.time = time;
 	}
 	read(id: string): unknown {
 		const row = this.db.prepare("SELECT state,result,result_digest FROM knowledge_work WHERE id=?").get(id);
@@ -113,7 +100,6 @@ export class KnowledgeWorkJournal implements KnowledgeWorkCache {
 			},
 		};
 	}
-	/** All identities begin together or none does; only retired identities may begin again. */
 	private beginBatch(work: readonly KnowledgeWorkIdentity[], requestId: string): void {
 		if (!work.length || work.length > 32 || new Set(work.map((item) => item.id)).size !== work.length)
 			throw new Error("Invalid knowledge work batch");
@@ -129,19 +115,36 @@ export class KnowledgeWorkJournal implements KnowledgeWorkCache {
 			this.db,
 			() => {
 				const barrier = this.barrier();
+				const startedAt = this.time.now();
 				const existing = this.db.prepare("SELECT state,kind FROM knowledge_work WHERE id=?");
 				const insert = this.db.prepare(
-					"INSERT OR REPLACE INTO knowledge_work VALUES(?,?,?,?,?,?,'started',NULL,NULL,NULL)",
+					"INSERT OR REPLACE INTO knowledge_work(id,request_id,owner,window,kind,barrier,state,result,result_digest,outcome,started_at) VALUES(?,?,?,?,?,?,'started',NULL,NULL,NULL,?)",
 				);
 				for (const item of work) {
 					const row = existing.get(item.id);
 					if (row && (row.state !== "retired" || row.kind !== item.kind))
 						throw new Error("Knowledge work already has a retained or unresolved attempt");
-					insert.run(item.id, requestId, item.owner, item.window, item.kind, barrier);
+					insert.run(item.id, requestId, item.owner, item.window, item.kind, barrier, startedAt);
 				}
 			},
 			"Knowledge work batch admission",
 		);
+	}
+	/** Retire unclaimed `started` rows older than `maxAgeMs` (or legacy rows lacking `started_at`). */
+	reapStaleStarted(maxAgeMs = 10 * 60_000): number {
+		const now = this.time.now();
+		const cutoff = now - maxAgeMs;
+		const info = this.db
+			.prepare(
+				`UPDATE knowledge_work SET state='retired',result=NULL,result_digest=NULL,outcome=NULL
+				WHERE state='started' AND (started_at IS NULL OR started_at<=?)
+				AND NOT EXISTS (
+					SELECT 1 FROM collection_sources cs
+					WHERE cs.id=knowledge_work.owner AND cs.status='claimed' AND cs.expires>?
+				)`,
+			)
+			.run(cutoff, now) as { changes?: number | bigint } | undefined;
+		return Number(info?.changes ?? 0);
 	}
 	complete(id: string, result: unknown, outcome: "complete" | "subdivide" | "judged" = "judged"): void {
 		const text = JSON.stringify(result);
@@ -170,7 +173,6 @@ export class KnowledgeWorkJournal implements KnowledgeWorkCache {
 			"Knowledge work result",
 		);
 	}
-	/** Retires a started cell: `forgotten` when a forget fenced its result, no outcome when its request ended without one. */
 	discard(id: string, outcome: "forgotten" | null = null, request?: string): void {
 		this.db
 			.prepare(

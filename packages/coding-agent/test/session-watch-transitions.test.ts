@@ -1,5 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { createCiAttemptTerminalEvent } from "../src/core/events/host-event-contract.ts";
+import { applyGoalEvent, createGoalState } from "../src/core/goals/goal-state.ts";
+import { admitRequirementWatchBinding } from "../src/core/goals/requirement-watch-binding.ts";
 import { enforceSessionEdge, type SessionEdgeDeps } from "../src/core/orchestration/agent-session-edge.ts";
 import { ROUTINE_COMPLETION_TYPE } from "../src/core/routines/routine-parent-input.ts";
 import { RunTurnOrigin, type TurnAuthority } from "../src/core/turn-origin.ts";
@@ -10,6 +12,7 @@ import {
 } from "../src/core/watches/session-watch-ledger.ts";
 import { SessionWatchService } from "../src/core/watches/session-watch-service.ts";
 import { sessionWatchWakeDetails, sessionWatchWakeText } from "../src/core/watches/session-watch-wakes.ts";
+import { createWatchTool } from "../src/core/watches/watch-tool.ts";
 import { parentInputMessage } from "../src/kernel/session/parent-input-ledger.ts";
 import { sha256Hex } from "../src/kernel/utils/sha256.ts";
 
@@ -247,4 +250,118 @@ it("checks coverage against the ledger after synchronous commit listeners", () =
 		ledger.commit([]);
 	});
 	expect(service.claimCi(event)).toBe(false);
+});
+
+it("forwards watchMeta and computes ownLiveRemainingMs across live own watches", async () => {
+	const now = () => 100;
+	const ledger = new SessionWatchLedger({ sessionId: "s", path: () => undefined, now, warn: vi.fn() });
+	const admitRequirementBinding = vi.fn(async () => undefined);
+	const service = new SessionWatchService({
+		sessionId: "s",
+		ledger,
+		timers: { now, setTimeout: vi.fn(), clearTimeout: vi.fn() },
+		checks: { admitWatch: (condition) => condition, admitSubCall: vi.fn(), holdsTool: () => true },
+		admitRequirementBinding,
+		legacyAgentWatches: () => 0,
+		legacyWorkerWatches: () => 0,
+		workerRuntimeLive: () => true,
+		subscribeWorkers: () => () => {},
+		deliverToSession: async () => "delivered",
+		wakeWorker: vi.fn(),
+		armingEntry: () => undefined,
+		warnOwner: vi.fn(),
+		stopWaiting: () => false,
+		isDisposed: () => false,
+		warn: vi.fn(),
+	});
+	const view = await service.arm({
+		watchId: "ci-run",
+		purpose: "Wait for release CI",
+		onFire: "Verify run conclusion",
+		condition: { type: "github_run", repo: "org/repo", runId: 42 },
+		expiresAt: 600,
+		armedBy: { kind: "session", authority: "owner" },
+		forRequirement: { goalId: "g", requirementId: "r1" },
+		parentToolName: "watch",
+	});
+	expect(view.forRequirement).toBeUndefined();
+	expect(admitRequirementBinding).toHaveBeenCalledWith(
+		{ goalId: "g", requirementId: "r1" },
+		{ type: "github_run", repo: "org/repo", runId: 42 },
+		undefined,
+		{ watchId: "ci-run", purpose: "Wait for release CI", onFire: "Verify run conclusion" },
+	);
+	expect(service.ownLiveRemainingMs(100)).toBe(500);
+});
+
+it("admits watch binding at advisory 0.70 with host metadata and reports bindingRejected from watch tool", async () => {
+	const goal = applyGoalEvent(createGoalState({ goalId: "g", userGoal: "Ship v2", now: "2026-11-05T00:00:00.000Z" }), {
+		type: "add_requirement",
+		id: "r1",
+		text: "Wait for CI run 42",
+		now: "2026-11-05T00:00:00.000Z",
+	});
+	const evaluate = vi.fn(async () => ({
+		answers: { necessary_wait: { noul: 0.72 } },
+	}));
+	const inspectGithubRun = vi.fn(async () => ({ name: "CI", headBranch: "main", status: "in_progress" }));
+	const admitted = await admitRequirementWatchBinding({
+		binding: { goalId: "g", requirementId: "r1" },
+		condition: { type: "github_run", repo: "org/repo", runId: 42 },
+		goal: () => goal,
+		engine: { evaluate } as never,
+		watchMeta: { watchId: "ci-42", purpose: "Release CI", onFire: "Check result" },
+		inspectGithubRun,
+	});
+	expect(admitted).toMatchObject({ goalId: "g", requirementId: "r1" });
+	expect(inspectGithubRun).toHaveBeenCalledWith("org/repo", 42, expect.any(AbortSignal));
+	const [program, inputs] = evaluate.mock.calls[0] as unknown as [
+		{ decisions: Array<{ criteria?: { true: string; false: string } }> },
+		Record<string, string>,
+	];
+	expect(program.decisions[0]?.criteria).toBeDefined();
+	expect(inputs.goal_objective).toContain("Ship v2");
+	expect(inputs.github_run_metadata).toContain("main");
+	expect(inputs.watch_context).toContain("Release CI");
+
+	const tool = createWatchTool(() => ({
+		arm: async () => ({
+			watchId: "ci-42",
+			status: "live",
+			condition: { type: "github_run", repo: "org/repo", runId: 42 },
+			onFire: "Check result",
+			armedAt: "2026-11-05T00:00:00.000Z",
+			expiresAt: "2026-11-05T01:00:00.000Z",
+			armedBy: { kind: "session" },
+			lastObservation: "unobserved",
+			pendingWakes: 0,
+		}),
+		list: () => [],
+		get: () => undefined,
+		cancel: () => {
+			throw new Error("unused");
+		},
+		cancelOwn: async () => {},
+		now: () => 0,
+	}));
+	const res = await tool.execute(
+		"call-1",
+		{
+			action: "arm",
+			watchId: "ci-42",
+			source: { type: "github_run", repo: "org/repo", runId: 42 },
+			onFire: "Check result",
+			forRequirement: "r1",
+			deadline: "10m",
+		},
+		undefined,
+		undefined,
+		undefined as never,
+	);
+	const parsed = JSON.parse((res.content[0] as { type: "text"; text: string }).text);
+	expect(parsed).toMatchObject({
+		bindingRejected: true,
+		requestedRequirement: "r1",
+	});
+	expect(parsed.warning).toContain("unbound observation");
 });

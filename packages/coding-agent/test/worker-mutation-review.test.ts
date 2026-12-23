@@ -22,6 +22,7 @@ import { readWorkerActionMutationProgress, WorkerActionJournal } from "../src/co
 import {
 	type WorkerWriteEvidence,
 	workerExecutionEvidence,
+	workerToolCompletionNote,
 	workerWriteCitation,
 } from "../src/core/delegation/worker-attempt-tools.ts";
 import {
@@ -854,6 +855,7 @@ describe("worker mutation review", () => {
 		expect(direct).toEqual({ kind: "direct", recordedPath: "direct.ts" });
 		expect(workerWriteCitation(direct, true)).toBeUndefined();
 		expect(workerWriteCitation(direct, false)).toContain('Use "direct.ts" as submit_report.changes[].file.');
+		expect(workerWriteCitation(direct, false)).toContain('{ file: "direct.ts", what: "<short summary>" }');
 	});
 
 	it("keeps command receipts and uncertainty for opaque help commands without claiming a file change", () => {
@@ -952,5 +954,95 @@ describe("worker mutation review", () => {
 		tracker.seal();
 		expect(tracker.finding()).toBeUndefined();
 		expect(conversation.getMutationProgress("git-ls-remote").uncertain).toBe(false);
+	});
+
+	it("uses readOnlyShellPrograms for bash mutation uncertainty and surfaces actionable empty-receipt checks", () => {
+		const conversation = workerConversation(sessionManager());
+		const tracker = new WorkerMutationEvidence({
+			attemptId: "ro-bash",
+			cwd: process.cwd(),
+			shellReadOnly: false,
+			store: conversation,
+			onPersistenceFailure: (message) => {
+				throw new Error(message);
+			},
+		});
+		tracker.start("ro-1", "bash", { command: "git status && rg -n foo src" });
+		tracker.end("ro-1", { content: [], isError: false });
+		tracker.seal();
+		expect(tracker.finding()).toBeUndefined();
+
+		const mutating = workerConversation(sessionManager());
+		const mutTracker = new WorkerMutationEvidence({
+			attemptId: "rw-bash",
+			cwd: process.cwd(),
+			shellReadOnly: false,
+			store: mutating,
+			onPersistenceFailure: (message) => {
+				throw new Error(message);
+			},
+		});
+		mutTracker.start("rw-1", "bash", { command: "touch created.txt" });
+		mutTracker.end("rw-1", { content: [], isError: false });
+		mutTracker.seal();
+		expect(mutTracker.finding()?.code).toBe("mutation_uncertain");
+
+		const carrierReceipts = new Map<string, string>([
+			[
+				"exec-1",
+				'Host command receipts recorded in this execute call (last 12): {"receiptId":"c-abc","result":"passed"}.',
+			],
+		]);
+		const note = workerToolCompletionNote({
+			toolCallId: "exec-1",
+			carrierReceipts,
+			duplicateNote: "dup note",
+			mutation: { kind: "direct", recordedPath: "a.ts" },
+			isError: false,
+			reportHandshake: true,
+		});
+		expect(note).toContain("dup note");
+		expect(note).toContain("c-abc");
+		expect(note).toContain('{ file: "a.ts", what: "<short summary>" }');
+		expect(carrierReceipts.has("exec-1")).toBe(false);
+
+		const capture: WorkerReportCapture = {};
+		const tool = createSubmitReportTool(capture, { rootAnswer: false, progress: false }, []);
+		expect(
+			Value.Check(tool.parameters, { status: "completed", summary: "ok", changes: [{ file: "a.ts", what: "" }] }),
+		).toBe(false);
+		expect(
+			Value.Check(tool.parameters, {
+				status: "completed",
+				summary: "ok",
+				findings: [{ summary: "f", confidence: 1.5 }],
+			}),
+		).toBe(false);
+		const emptyVerdict = judgeSubmittedReport({
+			context: { writeCapable: false, verifier: false, requirementIds: [] },
+			cwd: process.cwd(),
+			receipts: [],
+			changedFiles: [],
+			submitted: {
+				status: "completed",
+				summary: "read only",
+				blockers: [],
+				inconclusive: [],
+				findings: [],
+				reasonCodes: [],
+				report: {
+					requirements: [],
+					checks: [{ command: "Command unavailable for cited receipt", receiptId: "c-missing", result: "passed" }],
+					changes: [],
+					assumptions: [],
+					regressions: [],
+					remaining: [],
+				},
+			},
+		});
+		expect(emptyVerdict.reasonCodes).toContain("check_unknown_receipt");
+		expect(emptyVerdict.missing[0]).not.toContain("Command unavailable for cited receipt");
+		expect(emptyVerdict.missing[0]).toContain("Resubmit with checks: []");
+		expect(buildNeedsMoreRequest(emptyVerdict, [], [])).toContain("Resubmit with checks: []");
 	});
 });

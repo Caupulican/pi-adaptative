@@ -19,6 +19,7 @@ import {
 import type { AgentMessage } from "../../kernel/types.ts";
 import { isActiveSkillRecord, isReplayableSkillRecord, replayableSkillRecord } from "../util/skill-header-record.ts";
 import {
+	classifyReplayableControl,
 	mergeRetainedAliases,
 	renderRetainedAliasAdditions,
 	replayableBodyAliases,
@@ -26,17 +27,13 @@ import {
 import { ContinuousChatMessageDependencies, MAX_RETAINED_MESSAGES } from "./continuous-chat-message-dependencies.ts";
 import type { IcmTurnHandle } from "./continuous-chat-turn-coordinator.ts";
 
-// Bound the amount of optional data this owner keeps alive even for very large context windows.
 const MAX_HISTORY_INPUT_TOKENS = 192_000;
 const MAX_RETAINED_HANDOFF_ATTEMPTS = 128;
 
 export interface ProviderHistoryContinuation {
-	/** The proven current handoff and the pinned view rows that account for its new chat work. */
 	readonly work?: { readonly text: string; isCurrent(): boolean };
-	/** An accepted turn can outlive the branch on which its proactive wake settled. */
 	readonly settledWake?: { readonly wakeId: string; isCurrent(): boolean };
 }
-
 export interface ProviderHistoryRetentionSource {
 	proveContinuation(
 		previous: IcmTurnHandle,
@@ -63,26 +60,38 @@ export interface ProviderHistoryFrame {
 	verifyAliases: AgentContextPlan["verifyPathAliases"];
 }
 
-interface HandoffEvidence {
+export interface HandoffEvidence {
 	readonly keys: readonly string[];
 	isCurrent(): boolean;
 }
-
+const NOTE_EVIDENCE_SINK = Symbol("pi.providerHistory.noteEvidence");
+type NoteEvidenceSink = (evidence: readonly HandoffEvidence[]) => void;
+export function attachProviderHistoryNoteEvidence(
+	plan: AgentProviderHistoryPlan,
+	evidence: readonly HandoffEvidence[],
+): void {
+	const sink = (plan as { [NOTE_EVIDENCE_SINK]?: NoteEvidenceSink })[NOTE_EVIDENCE_SINK];
+	sink?.(evidence);
+}
 interface HistoryOffer {
 	messages: Message[];
 	requestOnly: ProviderHistoryCandidate["requestOnly"];
 	frameLength: number;
 	skillHeaders: ReadonlyMap<string, string>;
+	activeControls: ReadonlySet<string>;
 	handoffs: readonly HandoffEvidence[];
 	model: Model<Api>;
 	tokens: number;
+	freshTokens?: number;
+	midTurn?: boolean;
 }
 
 interface HistoryLimit {
 	readonly reason: "history_message_limit" | "history_token_limit" | "optional_history_budget";
 	readonly measured: number;
+	readonly freshTokens?: number;
+	readonly midTurn?: boolean;
 }
-
 interface AcceptedRequest {
 	handle: IcmTurnHandle;
 	dependencies: ContinuousChatMessageDependencies;
@@ -92,6 +101,7 @@ interface AcceptedRequest {
 	requestOnly: ProviderHistoryCandidate["requestOnly"];
 	fixedHead: readonly Message[];
 	skillHeaders: ReadonlyMap<string, string>;
+	activeControls: ReadonlySet<string>;
 	lastInput?: AgentMessage;
 	aliases: readonly PathAliasLegendEntry[];
 	verifyAliases: ProviderHistoryFrame["verifyAliases"];
@@ -105,12 +115,11 @@ interface PreviousTurn {
 	terminal: NonNullable<AcceptedRequest["terminal"]>;
 	history: readonly AgentMessage[];
 }
-
 interface RetentionPlan extends AgentProviderHistoryPlan {
 	isCurrent(): boolean;
 	readonly refusalReason?: string;
+	[NOTE_EVIDENCE_SINK]?: NoteEvidenceSink;
 }
-
 function equalJson(left: unknown, right: unknown): boolean {
 	if (left === right) return true;
 	try {
@@ -144,12 +153,10 @@ function equalWireMessages(left: readonly Message[], right: readonly Message[], 
 }
 
 type CustomMessage = Extract<AgentMessage, { role: "custom" }>;
-
 function wasDelivered(record: CustomMessage, delivered: Message): boolean {
 	const wire = convertToLlm([record])[0];
 	return !!wire && delivered.timestamp === wire.timestamp && equalWireMessages([delivered], [wire], true);
 }
-
 function fixedFrameEvidence(candidate: ProviderHistoryCandidate, frame: ProviderHistoryFrame) {
 	const fixedHead: Message[] = [];
 	const fixedIndices: number[] = [];
@@ -170,7 +177,6 @@ function fixedFrameEvidence(candidate: ProviderHistoryCandidate, frame: Provider
 	return { fixedHead, fixedIndices };
 }
 
-/** Match host-owned skill records to the exact rows about to be delivered. */
 function skillHeaderRows(candidate: ProviderHistoryCandidate, frame: ProviderHistoryFrame) {
 	const records = new Map<number, CustomMessage[]>();
 	for (const rows of [frame.head, frame.turnMessages, candidate.transientTail]) {
@@ -199,6 +205,16 @@ function applySkillHeader(headers: Map<string, string>, kind: string, digest: st
 	return true;
 }
 
+function applyControlTransitions(active: Set<string>, messages: readonly AgentMessage[]): Set<string> {
+	for (const message of messages) {
+		if (message.role !== "custom") continue;
+		const state = classifyReplayableControl(message);
+		if (state === "active") active.add(message.customType);
+		else if (state === "cleared") active.delete(message.customType);
+	}
+	return active;
+}
+
 function providerHistoryScope(candidate: ProviderHistoryCandidate): string | undefined {
 	return providerMessageProjectionScope({
 		model: candidate.model,
@@ -215,11 +231,9 @@ function hasImages(messages: readonly Message[]): boolean {
 		(message) => Array.isArray(message.content) && message.content.some((block) => block.type === "image"),
 	);
 }
-
 function emptyFailedTerminal(message: AssistantMessage): boolean {
 	return (message.stopReason === "error" || message.stopReason === "aborted") && message.content.length === 0;
 }
-
 function sameTerminal(provider: AssistantMessage, final: AssistantMessage, model: Model<Api>): boolean {
 	return (
 		provider.stopReason === final.stopReason &&
@@ -261,7 +275,6 @@ function bindHandoffWork(
 ): HandoffEvidence {
 	return { keys: opening.keys, isCurrent: () => opening.isCurrent() && work.isCurrent() };
 }
-
 function handoffsCurrent(handoffs: readonly HandoffEvidence[]): boolean {
 	try {
 		return handoffs.every((handoff) => handoff.isCurrent());
@@ -269,7 +282,6 @@ function handoffsCurrent(handoffs: readonly HandoffEvidence[]): boolean {
 		return false;
 	}
 }
-
 function admissibleHandoffs(handoffs: readonly HandoffEvidence[]): boolean {
 	const seen = new Set<string>();
 	for (const { keys } of handoffs) {
@@ -280,7 +292,6 @@ function admissibleHandoffs(handoffs: readonly HandoffEvidence[]): boolean {
 	}
 	return handoffsCurrent(handoffs);
 }
-
 function indexedAliases(aliases: ReadonlyMap<string, string>): PathAliasLegendEntry[] {
 	return [...aliases].map(([id, path]) => ({ id, path }));
 }
@@ -315,14 +326,15 @@ export class ContinuousChatProviderHistory {
 		let continuation: ProviderHistoryContinuation | undefined;
 		let handoff: HandoffEvidence | undefined;
 		let receipts: HandoffEvidence[] = [];
+		let noteEvidence: readonly HandoffEvidence[] = [];
 		const opening = messages[start];
 		const durableOpening = opening && sourceMessage ? sourceMessage(opening) : opening;
 		const handoffEvidence = (retain?: PreviousTurn): readonly HandoffEvidence[] => {
 			const prior = retain?.request.handoffs ?? [];
 			const worker = handoff && retain && continuation?.work ? bindHandoffWork(handoff, continuation.work) : handoff;
 			const settled = retain && continuation?.settledWake;
-			if (!worker && !settled && receipts.length === 0) return prior;
-			const evidence = [...prior, ...receipts];
+			if (!worker && !settled && receipts.length === 0 && noteEvidence.length === 0) return prior;
+			const evidence = [...prior, ...receipts, ...noteEvidence];
 			if (worker) evidence.push(worker);
 			if (settled) evidence.push({ keys: [`settled:${settled.wakeId}`], isCurrent: settled.isCurrent });
 			return evidence;
@@ -349,7 +361,9 @@ export class ContinuousChatProviderHistory {
 					!aliasesCurrent(aliases) ||
 					(aliases.length > 0 && previous.request.verifyAliases?.(aliases) !== true) ||
 					(offeredAliases !== undefined && !aliasesCurrent(offeredAliases)) ||
-					(selected !== undefined && this.tokenLimit(selected.model, selected.tokens) !== undefined)
+					(selected !== undefined &&
+						this.tokenLimit(selected.model, selected.tokens, selected.freshTokens, selected.midTurn) !==
+							undefined)
 				)
 					return undefined;
 				return this.source.proveContinuation(
@@ -373,6 +387,9 @@ export class ContinuousChatProviderHistory {
 
 		return {
 			trackDependencies: (messages) => dependencies.add(messages),
+			[NOTE_EVIDENCE_SINK]: (evidence: readonly HandoffEvidence[]) => {
+				noteEvidence = evidence;
+			},
 			get refusalReason() {
 				return refusalReason;
 			},
@@ -453,7 +470,11 @@ export class ContinuousChatProviderHistory {
 				if (!local || !aliasesCurrent(aliases)) return undefined;
 				offeredAliases = indexedAliases(local);
 				continuation = prove();
-				if (!previous || !continuation) {
+				if (!previous) {
+					refusalReason = "no_previous_accepted";
+					return undefined;
+				}
+				if (!continuation) {
 					refusalReason = "continuation_unproven";
 					return undefined;
 				}
@@ -479,6 +500,7 @@ export class ContinuousChatProviderHistory {
 				);
 				if (extension && "reason" in extension) {
 					declined = { candidate, limit: extension };
+					refusalReason = `${extension.reason}=${extension.measured}`;
 					return undefined;
 				}
 				selected = extension;
@@ -496,7 +518,12 @@ export class ContinuousChatProviderHistory {
 				active === this.active &&
 				dependencies.isCurrent() &&
 				(declined?.limit.reason !== "optional_history_budget" ||
-					this.tokenLimit(declined.candidate.model, declined.limit.measured) !== undefined) &&
+					this.tokenLimit(
+						declined.candidate.model,
+						declined.limit.measured,
+						declined.limit.freshTokens,
+						declined.limit.midTurn,
+					) !== undefined) &&
 				handoffsCurrent(selected?.handoffs ?? handoffEvidence()) &&
 				(selected ? authorized() : offeredAliases === undefined || aliasesCurrent(offeredAliases)),
 			accept: (candidate, messages, lastSource) => {
@@ -563,10 +590,13 @@ export class ContinuousChatProviderHistory {
 				const stableMessages = certified ? messages : this.copyMessages(messages);
 				if (!stableMessages) return;
 				const skillHeaders = new Map<string, string>();
+				const activeControls = new Set<string>();
 				if (!retained) {
 					for (const { kind, digest } of skillHeaderRows(candidate, frame).values()) {
 						applySkillHeader(skillHeaders, kind, digest);
 					}
+					applyControlTransitions(activeControls, frame.turnMessages);
+					applyControlTransitions(activeControls, candidate.transientTail);
 				}
 				committed = {
 					handle,
@@ -577,6 +607,7 @@ export class ContinuousChatProviderHistory {
 					requestOnly: retained?.requestOnly ?? candidate.requestOnly,
 					fixedHead: fixed.fixedIndices.map((index) => frameMessages[index]!),
 					skillHeaders: retained?.skillHeaders ?? skillHeaders,
+					activeControls: retained?.activeControls ?? activeControls,
 					lastInput: lastSource,
 					aliases: offeredAliases,
 					verifyAliases: frame.verifyAliases,
@@ -614,25 +645,17 @@ export class ContinuousChatProviderHistory {
 		const request = this.accepted;
 		const terminal = request?.terminal;
 		const first = request?.handle.startMessage;
-		if (
-			!request ||
-			!terminal ||
-			!first ||
-			(emptyFailedTerminal(terminal.wire) && request.envelope.hasRequestOnlySuffix) ||
-			request.handle.latestCompaction ||
-			request.handle.turnId + 1 !== handle.turnId
-		)
-			return undefined;
+		if (!request || !terminal || !first) return undefined;
+		if (emptyFailedTerminal(terminal.wire) && request.envelope.hasRequestOnlySuffix) return undefined;
+		if (request.handle.latestCompaction || request.handle.turnId + 1 !== handle.turnId) return undefined;
 		const terminalRow = messages[start - 1];
 		if (!terminalRow) return undefined;
 		const terminalSource = messageSourceOf(terminalRow);
-		if (
-			terminalSource !== messageSourceOf(terminal.durable) &&
-			(!emptyFailedTerminal(terminal.wire) ||
-				!request.lastInput ||
-				terminalSource !== messageSourceOf(request.lastInput))
-		)
-			return undefined;
+		const matchesLast =
+			emptyFailedTerminal(terminal.wire) &&
+			!!request.lastInput &&
+			terminalSource === messageSourceOf(request.lastInput);
+		if (terminalSource !== messageSourceOf(terminal.durable) && !matchesLast) return undefined;
 		const firstSource = messageSourceOf(first);
 		for (let index = start - 1, count = 1; index >= 0 && count <= MAX_RETAINED_MESSAGES; index--, count++) {
 			if (messageSourceOf(messages[index]!) !== firstSource) continue;
@@ -724,6 +747,23 @@ export class ContinuousChatProviderHistory {
 				return undefined;
 			}
 		}
+		const midTurn = this.active?.previous === previous;
+		const seenControls = new Set<string>();
+		for (const message of [...frame.turnMessages, ...candidate.transientTail]) {
+			if (message.role !== "custom") continue;
+			if (classifyReplayableControl(message) !== undefined) seenControls.add(message.customType);
+		}
+		if (!midTurn && previous.request.activeControls.size > 0) {
+			for (const kind of previous.request.activeControls) {
+				if (!seenControls.has(kind)) {
+					onRefusal?.("missing_control_clear");
+					return undefined;
+				}
+			}
+		}
+		const activeControls = new Set(previous.request.activeControls);
+		applyControlTransitions(activeControls, frame.turnMessages);
+		applyControlTransitions(activeControls, candidate.transientTail);
 		const predecessor = candidate.certifiedWire ? previous.request.dispatched : undefined;
 		const stableTail = predecessor ? this.copyMessages(tail) : undefined;
 		const certified = !!predecessor && !!stableTail && !hasImages(stableTail);
@@ -736,10 +776,12 @@ export class ContinuousChatProviderHistory {
 			markImageFreeProviderMessages(messages);
 		}
 		const context = { ...fresh, messages };
-		const tokens = this.measureHistory(candidate, context, certified);
+		const freshTokens = estimateProviderRequestTokens(candidate.context, candidate.model);
+		if (!Number.isFinite(freshTokens)) return undefined;
+		const tokens = this.measureHistory(candidate, context, certified, { freshTokens, midTurn });
 		if (typeof tokens !== "number") {
 			// A budget exit cannot explain a concurrent rewrite inside the running turn.
-			if (tokens && this.active?.previous === previous) {
+			if (tokens && midTurn) {
 				const sent = this.accepted?.messages.slice(previous.request.messages.length);
 				if (!sent || !equalWireMessages(sent, tail.slice(0, sent.length))) return undefined;
 			}
@@ -750,9 +792,12 @@ export class ContinuousChatProviderHistory {
 			requestOnly: previous.request.requestOnly,
 			frameLength,
 			skillHeaders: headers,
+			activeControls,
 			handoffs,
 			model: candidate.model,
 			tokens,
+			freshTokens,
+			midTurn,
 		};
 	}
 
@@ -770,6 +815,7 @@ export class ContinuousChatProviderHistory {
 		candidate: ProviderHistoryCandidate,
 		context: Context,
 		imageFree = false,
+		options?: { readonly freshTokens?: number; readonly midTurn?: boolean },
 	): number | HistoryLimit | undefined {
 		if (!candidate.nativeHistory || candidate.accountKey === undefined) return undefined;
 		if (context.messages.length >= MAX_RETAINED_MESSAGES)
@@ -777,12 +823,24 @@ export class ContinuousChatProviderHistory {
 		if (!imageFree && hasImages(context.messages)) return undefined;
 		const tokens = estimateProviderRequestTokens(context, candidate.model);
 		if (!Number.isFinite(tokens)) return undefined;
-		return this.tokenLimit(candidate.model, tokens) ?? tokens;
+		return this.tokenLimit(candidate.model, tokens, options?.freshTokens, options?.midTurn) ?? tokens;
 	}
 
-	private tokenLimit(model: Model<Api>, tokens: number): HistoryLimit | undefined {
-		if (tokens > MAX_HISTORY_INPUT_TOKENS) return { reason: "history_token_limit", measured: tokens };
-		if (this.source.allowsHistoryTokens?.(model, tokens) ?? tokens <= model.contextWindow / 3) return undefined;
-		return { reason: "optional_history_budget", measured: tokens };
+	private allowsOptionalHistory(model: Model<Api>, tokens: number): boolean {
+		return this.source.allowsHistoryTokens?.(model, tokens) ?? tokens <= model.contextWindow / 3;
+	}
+
+	private tokenLimit(
+		model: Model<Api>,
+		tokens: number,
+		freshTokens?: number,
+		midTurn = false,
+	): HistoryLimit | undefined {
+		const optionalTokens = freshTokens === undefined ? tokens : Math.max(0, tokens - freshTokens);
+		if (!midTurn && optionalTokens > MAX_HISTORY_INPUT_TOKENS) {
+			return { reason: "history_token_limit", measured: optionalTokens, freshTokens, midTurn };
+		}
+		if (this.allowsOptionalHistory(model, tokens)) return undefined;
+		return { reason: "optional_history_budget", measured: tokens, freshTokens, midTurn };
 	}
 }

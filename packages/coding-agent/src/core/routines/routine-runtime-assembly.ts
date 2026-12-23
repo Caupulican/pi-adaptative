@@ -137,6 +137,8 @@ export interface RoutineRuntime {
 	readonly autoWatches: SessionAutoWatchPort;
 	/** The session's watches as its goal's continuation reads them, with System One's saved judgments of outside waits. */
 	readonly goalWatches: GoalWatchFacts;
+	/** Schedules an off-turn outside-wait judgment when an active goal reaches stall state. */
+	noteGoalChanged?(goal: { readonly status: string; readonly stallTurns: number }): void;
 	stop(): Promise<void>;
 }
 
@@ -595,13 +597,17 @@ export class RoutineRuntimeAssembly {
 			timers,
 			checks,
 			requirementIsCurrent: (binding) => boundRequirement(this.deps.getGoalStateSnapshot(), binding) !== undefined,
-			admitRequirementBinding: (binding, condition, signal) =>
+			admitRequirementBinding: (binding, condition, signal, watchMeta) =>
 				admitRequirementWatchBinding({
 					binding,
 					condition,
 					goal: () => this.deps.getGoalStateSnapshot(),
 					engine: this.deps.systemOne.semanticDecisionEngine(),
 					signal,
+					watchMeta,
+					inspectGithubRun: (repo, runId, inspectSignal) =>
+						this.host.githubWatches().current?.inspectRun?.(repo, runId, inspectSignal) ??
+						Promise.resolve(undefined),
 				}),
 			legacyAgentWatches: () =>
 				(scope === "own-watches" ? heldWatchCount : agentArmedWatchCount)(
@@ -822,16 +828,26 @@ export class RoutineRuntimeAssembly {
 			warn: this.warn,
 			isDisposed: this.isDisposed,
 		});
-		// One of the session's own watches ending is when its goal's open requirements are asked whether they wait outside.
+		// One of the session's own watches arming or ending is when its goal's open requirements are asked whether they wait outside.
+		const ownLiveKeys = () =>
+			sessionWatches
+				.list()
+				.filter((watch) => watch.status === "live" && watch.armedBy.kind !== "worker")
+				.map((watch) => `${watch.watchId}:${watch.armedAt}`);
 		let endedSeen = new Set(sessionWatches.endedOwn());
+		let liveSeen = new Set(ownLiveKeys());
 		const unfollowEnded = sessionWatches.subscribe(() => {
 			const ended = sessionWatches.endedOwn();
-			if (ended.some((incarnationId) => !endedSeen.has(incarnationId))) outsideWait.noteWatchEnded();
+			const live = ownLiveKeys();
+			if (ended.some((incarnationId) => !endedSeen.has(incarnationId)) || live.some((key) => !liveSeen.has(key)))
+				outsideWait.scheduleCheck();
 			endedSeen = new Set(ended);
+			liveSeen = new Set(live);
 		});
 		const goalWatches: GoalWatchFacts = {
 			boundTo: (goalId) => sessionWatches.boundTo(goalId),
 			anyLive: () => sessionWatches.ownLive(),
+			liveRemainingMs: () => sessionWatches.ownLiveRemainingMs(),
 			waitsOutside: (state) => outsideWait.waitsOutside(state),
 		};
 		const githubWatchPoller = new GithubWatchPoller({
@@ -1036,6 +1052,10 @@ export class RoutineRuntimeAssembly {
 			watchPort,
 			autoWatches,
 			goalWatches,
+			noteGoalChanged: (goal) => {
+				if (goal.stallTurns >= 1 && (sessionWatches.ownLive() || sessionWatches.endedOwn().length > 0))
+					outsideWait.scheduleCheck();
+			},
 			stop,
 		};
 	}

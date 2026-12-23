@@ -14,6 +14,7 @@ import { randomBytes } from "node:crypto";
 import { readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { realPathIdentity } from "../../kernel/path-scope.ts";
+import { isProcessAlive } from "../../kernel/process-liveness.ts";
 import {
 	isOwnerProvenDeadOnThisMachine,
 	isProcessOwnerRecord,
@@ -23,7 +24,7 @@ import {
 } from "../../kernel/reliability/owner-identity.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import { botRootHostsDir } from "../storage/agent-paths.ts";
-import { isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { atomicTemporaryOwnerPid, isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { errorText } from "./bot-error-text.ts";
 import { botFailureCause } from "./bot-failure-words.ts";
@@ -43,7 +44,8 @@ interface BotRootHostRecord {
 export function publishBotRootHost(agentDir: string, cwd: string): () => unknown {
 	const file = join(botRootHostsDir(agentDir), `${randomBytes(8).toString("hex")}.json`);
 	const record: BotRootHostRecord = { version: 1, owner: ownProcessOwner(), cwd };
-	writeFileAtomicSync(file, `${JSON.stringify(record, null, 1)}\n`, { mode: 0o600 });
+	writeFileAtomicSync(file, `${JSON.stringify(record, null, 1)}\n`, { mode: 0o600, flush: true });
+	pruneDeadBotRootHosts(agentDir);
 	return () => {
 		try {
 			rmSync(file, { force: true });
@@ -54,50 +56,76 @@ export function publishBotRootHost(agentDir: string, cwd: string): () => unknown
 	};
 }
 
-function readRecord(file: string): BotRootHostRecord | undefined {
+type ReadRecordResult =
+	| { readonly kind: "ok"; readonly record: BotRootHostRecord }
+	| { readonly kind: "missing" }
+	| { readonly kind: "future" }
+	| { readonly kind: "corrupt" };
+
+function readRecord(file: string): ReadRecordResult {
 	let value: unknown;
 	try {
 		value = JSON.parse(readFileSync(file, "utf8"));
-	} catch {
-		// Removed since it was listed, or not written whole: it names no live root.
-		return undefined;
+	} catch (error) {
+		return isMissingFileError(error) ? { kind: "missing" } : { kind: "corrupt" };
 	}
+	if (isPlainRecord(value) && typeof value.version === "number" && value.version > 1) return { kind: "future" };
 	return isPlainRecord(value) &&
 		value.version === 1 &&
 		isProcessOwnerRecord(value.owner) &&
 		typeof value.cwd === "string"
-		? { version: 1, owner: value.owner, cwd: value.cwd }
-		: undefined;
+		? { kind: "ok", record: { version: 1, owner: value.owner, cwd: value.cwd } }
+		: { kind: "corrupt" };
 }
 
 /**
- * The directories (`realPathIdentity`) live root sessions host bots in, read now; records of processes proven gone are
- * removed, and one whose removal fails is skipped and handed to `notRemoved`. Throws when the directory exists and
- * cannot be listed.
+ * The directories (`realPathIdentity`) live root sessions host bots in, read now; corrupt records, records of processes
+ * proven gone, and dead-PID atomic temp files are removed, and one whose removal fails is skipped and handed to
+ * `notRemoved`. Future record versions (`version > 1`) are preserved. Throws when the directory exists and cannot be listed.
  */
 function readBotRootHostPlaces(agentDir: string, notRemoved: (file: string, error: unknown) => void): Set<string> {
 	const dir = botRootHostsDir(agentDir);
 	let names: string[];
 	try {
-		names = readdirSync(dir).filter((name) => name.endsWith(".json"));
+		names = readdirSync(dir);
 	} catch (error) {
 		if (isMissingFileError(error)) return new Set();
 		throw error;
 	}
+	const removeBestEffort = (file: string): void => {
+		try {
+			rmSync(file, { force: true });
+		} catch (error) {
+			notRemoved(file, error);
+		}
+	};
 	const places = new Set<string>();
 	for (const name of names) {
 		const file = join(dir, name);
-		const record = readRecord(file);
-		if (!record) continue;
-		if (judgeOwner(record.owner) === "alive") places.add(realPathIdentity(record.cwd));
-		else if (isOwnerProvenDeadOnThisMachine(record.owner))
-			try {
-				rmSync(file, { force: true });
-			} catch (error) {
-				notRemoved(file, error);
+		if (name.endsWith(".json")) {
+			const result = readRecord(file);
+			if (result.kind === "missing" || result.kind === "future") continue;
+			if (result.kind === "corrupt") {
+				removeBestEffort(file);
+				continue;
 			}
+			if (judgeOwner(result.record.owner) === "alive") places.add(realPathIdentity(result.record.cwd));
+			else if (isOwnerProvenDeadOnThisMachine(result.record.owner)) removeBestEffort(file);
+			continue;
+		}
+		const pid = atomicTemporaryOwnerPid(name);
+		if (pid !== undefined && pid !== process.pid && !isProcessAlive(pid)) removeBestEffort(file);
 	}
 	return places;
+}
+
+/** Best-effort startup/publish cleanup of corrupt root-host records, dead-owner records, and dead-PID temp files. */
+export function pruneDeadBotRootHosts(agentDir: string): void {
+	try {
+		readBotRootHostPlaces(agentDir, () => {});
+	} catch {
+		// Best-effort cleanup; readers surface listing failures directly.
+	}
 }
 
 /**

@@ -30,7 +30,7 @@ import {
 import type { ContinuousChatNavigationSource } from "./continuous-chat-navigation.ts";
 import type { ContinuousChatClaim } from "./continuous-chat-scheduler.ts";
 import type { ContinuousChatStore, ContinuousChatTurnSnapshot } from "./continuous-chat-store.ts";
-import { ContinuousChatSummaryDemand } from "./continuous-chat-summary-demand.ts";
+import { ContinuousChatSummaryDemand, MAX_SUMMARY_REQUESTS_PER_WAVE } from "./continuous-chat-summary-demand.ts";
 import { continuousChatNodeContextEnd, continuousChatNodeLabel } from "./continuous-chat-tree.ts";
 import {
 	CONTINUOUS_CHAT_MAX_CONCURRENT_COMPACTIONS,
@@ -44,43 +44,25 @@ export interface ContinuousChatTurnBoundary {
 	readonly visibility: ContinuousChatTurnSnapshot["visibility"];
 	readonly totalMessages: number;
 	readonly viewRevision: number;
-	/** Rendered `<chat>` of messages [0, totalMessages). It excludes the arriving user message. */
 	readonly view: string;
 	readonly viewCache: ContinuousChatViewCache;
-	/** `view` collapsed to the causal view's budget: the view a worker is born with. */
 	readonly birthView: string;
 	readonly birthViewCache: ContinuousChatViewCache;
-	/** Idempotent no-op release hook retained on the boundary handle. */
 	release(): void;
 }
 
-/**
- * How long the foreground must stay quiet after its turn ends before summaries resume: a follow-up turn started within
- * it keeps them waiting, so the burst of a conversation's turns is one pause.
- */
 export const CONTINUOUS_CHAT_FOREGROUND_QUIET_MS = 2_000;
-
-/** Leave room inside the session's five-second memory shutdown budget for post-abort drain and lease release. */
 export const CONTINUOUS_CHAT_CLOSE_GRACE_MS = 2_500;
-/** Bound the post-abort drain wait so stop() completes within 4,000 ms total before lease release. */
 const CONTINUOUS_CHAT_ABORT_DRAIN_MS = 1_500;
-
-/** The earliest a hold's wake fires, so a hold that still reports itself at its own wake cannot spin dispatch. */
 const CONTINUOUS_CHAT_HOLD_MIN_WAKE_MS = 1_000;
 
 function waitingForSummary(hold: ContinuousChatDispatchHold | undefined): boolean {
 	return hold?.reasons.length === 1 && hold.reasons[0] === "in-flight";
 }
 
-/**
- * The foreground turn phase as the runtime sees it, the pair the knowledge collector takes too. A turn pins its view
- * when it starts and excludes its own messages, so a summary of them cannot reach that turn; claiming one while it runs
- * only contends with it.
- */
+/** Foreground turn phase port; summaries wait while a turn runs so they don't contend with its pinned view. */
 export interface ContinuousChatForegroundPort {
-	/** A turn is being prepared, running or stopping. */
 	isForegroundBusy(): boolean;
-	/** Calls the listener whenever the phase changes. Returns the unsubscribe. */
 	subscribeForegroundActivity(listener: () => void): () => void;
 }
 
@@ -98,16 +80,8 @@ export interface ContinuousChatRuntimeOptions {
 	port: ContinuousChatCompactionPort;
 	prefixHead: () => ContinuousChatCompactionPrefixHead;
 	warn: (message: string, hold?: ContinuousChatDispatchHold) => void;
-	/** Names this session in the project lease, so a refused session can see which session holds the chat. */
 	label?: string;
-	/** Retained work-claim releases' backoff; absent means `SYSTEM_TIMER_PORT`. */
 	timers?: TimerPort;
-	/**
-	 * Aborts when the owning session closes, before `stop()`; the port admits no compaction request after it. From then
-	 * on nothing new is claimed, and a port error of a compaction already running is its cancellation: the claim is
-	 * released for the next owner, never recorded as a failure. A request already admitted still completes and publishes,
-	 * and appends stay open until `stop()`, so queued records still finish.
-	 */
 	closing?: AbortSignal;
 }
 
@@ -117,19 +91,13 @@ export class ContinuousChatRuntime {
 	private readonly prefixHead: () => ContinuousChatCompactionPrefixHead;
 	private readonly warn: ContinuousChatRuntimeOptions["warn"];
 	private readonly timers: TimerPort;
-	/** Set by `followForeground`. Absent: no turn is known, and dispatch is never held for one. */
 	private foreground: ContinuousChatForegroundPort | undefined;
 	private unfollowForeground: (() => void) | undefined;
-	/** The quiet window after a turn ends; a claim waits while it is pending. */
 	private quietTimer: unknown;
-	/** The pause is logged once per hold, not once per pump. */
 	private foregroundPauseLogged = false;
-	/** The port's hold (daily limit, provider limit) is told once per hold, not once per pump. */
 	private holdNoticed: string | undefined;
 	private activeHold: ContinuousChatDispatchHold | undefined;
-	/** Wakes dispatch when the port's hold may have lifted; armed while a pass ends on that hold. */
 	private holdAlarm: WallAlarm | undefined;
-	/** Resolves once, when this runtime stops accepting work: at `stop()`, or when its lease is lost. Never rejects. */
 	readonly stopped: Promise<void>;
 	private resolveStopped: () => void = () => undefined;
 	private readonly listeners = new Set<(event: ContinuousChatRuntimeEvent) => void>();
@@ -139,21 +107,14 @@ export class ContinuousChatRuntime {
 	private serialTail: Promise<void> = Promise.resolve();
 	private nextBoundaryId = 0;
 	private started = false;
-	/** A fresh, empty session can open the project's queue without taking on its model spend. */
 	private readonly summaries = new ContinuousChatSummaryDemand();
 	private stopping = false;
-	/** Restart holds stop new claims without cutting already paid requests. */
 	private dispatchHolds = 0;
-	/** Set once the store reports its lease lost. Nothing is written after it; claimed work is left for recovery. */
 	private leaseLost = false;
 	private pumping = false;
 	private pumpRequested = false;
 	private pumpTask: Promise<void> = Promise.resolve();
-	/**
-	 * Claims whose release or failure record could not be written. The queue still counts each one as running, so a
-	 * leaked claim would hold a compaction slot for good: each is retried on a backoff and on every dispatch pass, and
-	 * a success wakes background dispatch.
-	 */
+	/** Claims whose release/failure write failed; retried on backoff and on every pump so slots never leak. */
 	private readonly workReleases: AsyncRetainedReleases<{
 		readonly item: ContinuousChatClaim;
 		readonly abandonment: ContinuousChatWorkAbandonment;
@@ -173,7 +134,6 @@ export class ContinuousChatRuntime {
 			retryOwner: "continuous-chat runtime",
 			timers: this.timers,
 			release: async ({ item, abandonment }) => {
-				// After a lost lease the store refuses every write: the next owner's startup recovery requeues the claim.
 				if (this.leaseLost)
 					return { abandoned: "the runtime lease was lost", reaper: "the next owner's startup recovery" };
 				await this.recordAbandonment(item, abandonment);
@@ -193,16 +153,10 @@ export class ContinuousChatRuntime {
 			reportListenerFailure: (error) =>
 				this.warn(`Continuous-chat work release wake failed: ${safeErrorMessage(error, "unknown error")}`),
 		});
-		// A recorded claim frees its slot for background dispatch.
 		this.workReleases.subscribe(() => this.requestPump());
 	}
 
-	/**
-	 * Takes the project's runtime lease, then runs startup recovery, which may requeue work a dead owner left claimed.
-	 * Only one session per project may run the chat: a live or unprovable owner rejects this call once with
-	 * `ContinuousChatLeaseHeldError`, and nothing is retried. Dispatch begins at `start()`. A lease lost later stops the
-	 * runtime (see `handleLeaseLost`); `stop()` releases the lease.
-	 */
+	/** Acquires the project runtime lease and recovers claims; rejects once if another owner holds the lease. */
 	static async open(options: ContinuousChatRuntimeOptions, signal?: AbortSignal): Promise<ContinuousChatRuntime> {
 		signal?.throwIfAborted();
 		const runtime = new ContinuousChatRuntime(options);
@@ -230,14 +184,18 @@ export class ContinuousChatRuntime {
 		return runtime;
 	}
 
-	/** The only path that logs a message. */
 	async append(input: ContinuousChatAppendInput): Promise<ContinuousChatAppendResult> {
 		const [result] = await this.appendMany([input]);
 		if (result === undefined) throw new TypeError("Continuous-chat append produced no result.");
 		return result;
 	}
 
-	/** Logs up to CONTINUOUS_CHAT_MAX_BULK_INPUTS messages in one locked publication. A batch whose every unit is already logged is answered at once. */
+	private backlogBudget(snapshot?: Pick<ContinuousChatTurnSnapshot, "batchPending">): number {
+		const port = this.port as { allowsBoundedBacklogCatchup?(): boolean };
+		return snapshot?.batchPending === true || port.allowsBoundedBacklogCatchup?.() === true
+			? MAX_SUMMARY_REQUESTS_PER_WAVE
+			: 1;
+	}
 	async appendMany(
 		inputs: readonly ContinuousChatAppendInput[],
 		origin: "conversation" | "history" = "conversation",
@@ -246,11 +204,10 @@ export class ContinuousChatRuntime {
 		const answered = await this.answerIfLogged(inputs);
 		if (!answered) return this.serial(() => this.tryAppend(inputs, origin));
 		// An interrupted current session gets one recovery request. Replaying history never earns a wave.
-		if (origin === "conversation" && this.summaries.observe()) this.requestPump();
+		if (origin === "conversation" && this.summaries.observe(undefined, this.backlogBudget())) this.requestPump();
 		return answered;
 	}
 
-	/** Every unit of every input is already logged: the read-only answer. Undefined when any unit is new. */
 	private async answerIfLogged(
 		inputs: readonly ContinuousChatAppendInput[],
 	): Promise<ContinuousChatAppendResult[] | undefined> {
@@ -269,11 +226,7 @@ export class ContinuousChatRuntime {
 		return logged.map((records) => ({ revision, records, deduplicated: true }));
 	}
 
-	/**
-	 * Pins the available persisted view in append order. Summary readiness is not root-turn readiness: the view
-	 * represents unbuilt nodes with pending references, and zoom can read their original messages immediately.
-	 * A new turn releases failed background work for retry but never joins those model calls.
-	 */
+	/** Pins the available view in append order without waiting on background summaries (pending nodes use zoom). */
 	async reserveTurnBoundary(signal?: AbortSignal): Promise<ContinuousChatTurnBoundary> {
 		this.assertRunning();
 		signal?.throwIfAborted();
@@ -287,16 +240,13 @@ export class ContinuousChatRuntime {
 			this.assertRunning();
 			signal?.throwIfAborted();
 			this.nextBoundaryId++;
-			this.summaries.beginTurn(snapshot.totalMessages);
+			this.summaries.beginTurn(snapshot.totalMessages, this.backlogBudget(snapshot));
 			this.requestPump();
 			return this.boundaryFor(snapshot);
 		});
 	}
 
-	/**
-	 * Makes failed work retry-eligible and dispatches it, as an arrival with no turn: used when a refused summary model
-	 * becomes usable again. A stopped runtime has nothing to retry; a lost lease was already reported.
-	 */
+	/** Releases failed work for retry and dispatches it (no-op when stopped or lease lost). */
 	async retryFailedWork(): Promise<void> {
 		if (this.stopping) return;
 		try {
@@ -305,32 +255,24 @@ export class ContinuousChatRuntime {
 			if (this.leaseLost) return;
 			throw error;
 		}
-		this.summaries.retry();
+		this.summaries.retry(this.backlogBudget());
 		this.requestPump();
 	}
 
 	subscribe(listener: (event: ContinuousChatRuntimeEvent) => void): () => void {
 		this.listeners.add(listener);
-		return () => {
-			this.listeners.delete(listener);
-		};
+		return () => void this.listeners.delete(listener);
 	}
-
 	navigationSource(): ContinuousChatNavigationSource {
 		return this.store;
 	}
-
 	start(): void {
 		if (this.started || this.stopping) return;
 		this.started = true;
 		this.requestPump();
 	}
 
-	/**
-	 * Holds new claims while the foreground has a turn and for `CONTINUOUS_CHAT_FOREGROUND_QUIET_MS` after it ends.
-	 * Pending work keeps its place and the next pump after the window takes it; a compaction already running is never
-	 * cancelled, and `stop` never waits on the window. Called once by the owner of the turns, before `start`.
-	 */
+	/** Holds new claims during a foreground turn and its quiet window; does not cancel running compactions. */
 	followForeground(foreground: ContinuousChatForegroundPort): void {
 		if (this.foreground !== undefined) throw new Error("Continuous-chat runtime already follows a foreground.");
 		if (this.stopping) return;
@@ -338,7 +280,6 @@ export class ContinuousChatRuntime {
 		this.unfollowForeground = foreground.subscribeForegroundActivity(() => this.onForegroundActivity());
 	}
 
-	/** A phase change: a turn cancels the pending window; the end of the last one arms it. */
 	private onForegroundActivity(): void {
 		if (this.stopping || this.foreground === undefined) return;
 		if (this.quietTimer !== undefined) this.timers.clearTimeout(this.quietTimer);
@@ -357,10 +298,7 @@ export class ContinuousChatRuntime {
 		}, CONTINUOUS_CHAT_FOREGROUND_QUIET_MS);
 	}
 
-	/**
-	 * The port's hold may have lifted without an arrival or a turn: the daily limit was raised, so dispatch is tried at once.
-	 * Nothing happens unless a pass ended on a hold, so a setting change that does not concern the hold starts no work.
-	 */
+	/** Wakes dispatch immediately when a pass ended on a hold that may now be lifted (e.g. raised spend limit). */
 	holdMayHaveLifted(): void {
 		if (!this.holdAlarm) return;
 		this.clearHoldAlarm();
@@ -385,13 +323,9 @@ export class ContinuousChatRuntime {
 		this.holdAlarm = undefined;
 		this.activeHold = undefined;
 	}
-
-	/** A turn is in progress, or one ended less than the quiet window ago. */
 	private foregroundHeld(): boolean {
 		return this.foreground?.isForegroundBusy() === true || this.quietTimer !== undefined;
 	}
-
-	/** With admission closed, join any outstanding claim before taking the final set of jobs. */
 	private async joinWork(): Promise<void> {
 		await this.pumpTask;
 		await Promise.all(this.jobs.values());
@@ -435,10 +369,7 @@ export class ContinuousChatRuntime {
 		}
 	}
 
-	/**
-	 * Close admission first. On session exit let already paid work settle before aborting it. A reload or lost
-	 * lease still cancels immediately. Keep the lease while releasing claims and recording measured usage.
-	 */
+	/** Closes admission, lets paid work settle on exit before aborting, flushes releases, then frees the lease. */
 	async stop(): Promise<void> {
 		this.stopAccepting();
 		const drained = this.joinWork();
@@ -468,21 +399,15 @@ export class ContinuousChatRuntime {
 		this.reportLeaseRelease(await this.store.releaseRuntimeLease(), "at stop");
 	}
 
-	/** A lease release that did not complete is retained by the store (its exit hook stays); say so once. */
 	private reportLeaseRelease(outcome: ReleaseOutcome, when: string): void {
-		if (outcome.kind === "retained") {
+		if (outcome.kind === "retained")
 			this.warn(
 				`Continuous-chat lease could not be released ${when} (${outcome.cause}); its removal is retried, and it is removed at process exit.`,
 			);
-		} else if (outcome.kind === "superseded") {
+		else if (outcome.kind === "superseded")
 			this.warn(`Continuous-chat lease was not released ${when}: ${outcome.detail}.`);
-		}
 	}
 
-	/**
-	 * The store found its lease taken or removed. Dispatch stops and in-flight compactions are aborted. Their results
-	 * and claims are not written, since the store refuses every write once the lease is lost.
-	 */
 	private handleLeaseLost(): void {
 		if (this.leaseLost) return;
 		this.leaseLost = true;
@@ -495,8 +420,6 @@ export class ContinuousChatRuntime {
 		this.stopAccepting();
 		this.abort.abort(reason);
 	}
-
-	/** Stops accepting work. `stopped` resolves at the first call; later calls change nothing. */
 	private stopAccepting(): void {
 		this.stopping = true;
 		this.unfollowForeground?.();
@@ -506,12 +429,9 @@ export class ContinuousChatRuntime {
 		this.clearHoldAlarm();
 		this.resolveStopped();
 	}
-
 	private assertRunning(): void {
 		if (this.stopping) throw new Error("Continuous-chat runtime is stopped.");
 	}
-
-	/** Runs one runtime-level step at a time, in arrival order. Waiting never happens inside a step. */
 	private serial<T>(run: () => Promise<T>): Promise<T> {
 		const result = this.serialTail.then(run);
 		this.serialTail = result.then(
@@ -540,7 +460,7 @@ export class ContinuousChatRuntime {
 		const grew = end > firstNewId;
 		if (origin === "conversation" || grew) {
 			const fresh = origin === "conversation" && grew ? { firstMessage: firstNewId, end } : undefined;
-			if (this.summaries.observe(fresh) || grew) this.requestPump();
+			if (this.summaries.observe(fresh, this.backlogBudget()) || grew) this.requestPump();
 		}
 		return results;
 	}
@@ -568,13 +488,9 @@ export class ContinuousChatRuntime {
 			}
 		}
 	}
-
-	/** New claims may be dispatched: the runtime is not stopping, no restart holds it, and its owning session is not closing. */
 	private dispatchOpen(): boolean {
 		return !this.stopping && this.dispatchHolds === 0 && this.closing?.aborted !== true;
 	}
-
-	/** Starts a dispatch pass unless one is running. A pass that is running re-checks once more before it exits. */
 	private requestPump(): void {
 		if (!this.started || !this.dispatchOpen()) return;
 		this.pumpRequested = true;
@@ -662,10 +578,7 @@ export class ContinuousChatRuntime {
 				return;
 			}
 			this.startJob(item, scope === "local");
-			// Each claim ends a macrotask turn, whatever its awaits cost: a backlog whose store and model reads resolve in
-			// microtasks would otherwise hold timers and other I/O for its whole length. The loop condition re-checks dispatch,
-			// close and stop, so the yield is also their check point. A counter here would not fire: each pass claims one job,
-			// since completions re-enter through `requestPump`.
+			// Yield a macrotask per claim so microtask-resolved backlogs cannot starve timers or stop checks.
 			await yieldToEventLoop();
 		}
 	}

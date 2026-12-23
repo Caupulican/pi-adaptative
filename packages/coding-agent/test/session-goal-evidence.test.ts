@@ -10,6 +10,8 @@ import {
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import type { SessionMessageEntry } from "../src/kernel/session/session-entries.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import { capturePreHookReceipts, finalizeToolResultDetails } from "../src/kernel/tool-result-events.ts";
+import type { AgentRequestId } from "../src/kernel/types.ts";
 
 it("uses the same owner history for goal context and pinned quotes across the first stamp", () => {
 	const user = (id: string, content: string, turnOrigin?: SessionMessageEntry["turnOrigin"]): SessionMessageEntry => ({
@@ -85,4 +87,142 @@ it("re-observes the producing call pinned in the ledger even when another comman
 	const result = { verified: true, toolCallId: "other", outcome: "succeeded", observation: "output" };
 	expect(resolvedGoalEvidenceObservation(evidence, () => result)).toBeUndefined();
 	expect(resolvedGoalEvidenceObservation(evidence, () => ({ ...result, toolCallId: "old-call" }))).toBe("output");
+});
+
+it("resolves CodeMode execute inner-call evidence, parent test rollups, newest failures, and freezes shell trace", () => {
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
+	const passVerification = {
+		version: 1 as const,
+		id: "v1",
+		status: "passed" as const,
+		outcome: "executed" as const,
+		evidence: "tests" as const,
+		command: "npm test",
+		cwd: process.cwd(),
+	};
+	const failVerification = { ...passVerification, id: "v2", status: "failed" as const };
+	const appendExecute = (id: string, trace: unknown[], isError = false, readOnly = false) => {
+		manager.appendMessage({
+			role: "assistant",
+			api: "openai-completions",
+			provider: "fixture",
+			model: "fixture",
+			stopReason: "toolUse",
+			timestamp: 1,
+			usage: createEmptyUsage(),
+			content: [{ type: "toolCall", id, name: "execute", arguments: { code: "await tools.bash(...)" } }],
+		});
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: id,
+			toolName: "execute",
+			isError,
+			timestamp: 2,
+			content: [],
+			details: {
+				kind: "codemode_execute",
+				readOnlyExecute: readOnly,
+				settledMutations: 0,
+				codeMode: {
+					tools: ["bash"],
+					calls: trace.length,
+					byTool: { bash: trace.length },
+					outcomes: { ok: trace.length },
+					ms: 1,
+					trace,
+				},
+			},
+		});
+	};
+	appendExecute("exec-pass", [
+		{
+			n: 1,
+			tool: "bash",
+			outcome: "ok",
+			ms: 10,
+			command: "npm test",
+			piVerification: passVerification,
+			outputExcerpt: "all pass",
+		},
+	]);
+	const resolve = (
+		uri: string,
+		kind: "tool" | "test" = "test",
+		isBuiltin = (name: string) => name === "execute" || name === "bash",
+	) => resolveSessionToolEvidence(manager, [], uri, kind, isBuiltin, true);
+	expect(resolve("exec-pass#1", "test")).toMatchObject({
+		verified: true,
+		toolCallId: "exec-pass#1",
+		outcome: "succeeded",
+	});
+	expect(resolve("exec-pass#1", "test", (n) => n === "execute").verified).toBe(false);
+	expect(resolve("exec-pass", "test")).toMatchObject({
+		verified: true,
+		toolCallId: "exec-pass",
+		outcome: "succeeded",
+	});
+
+	appendExecute(
+		"exec-fail",
+		[{ n: 1, tool: "bash", outcome: "error", ms: 10, command: "npm test", piVerification: failVerification }],
+		true,
+	);
+	expect(resolve("npm test", "test").verified).toBe(false);
+	expect(resolve("exec-fail", "test").verified).toBe(false);
+	const missing = resolve("missing-command", "tool");
+	expect(missing.verified).toBe(false);
+	if (!missing.verified) expect(missing.reason).toContain("exec-fail#1");
+
+	appendExecute("exec-mixed-fail", [
+		{ n: 1, tool: "bash", outcome: "error", ms: 10, command: "npm test;" },
+		{ n: 2, tool: "bash", outcome: "ok", ms: 10, command: "npm test", piVerification: passVerification },
+	]);
+	expect(resolve("exec-mixed-fail", "test").verified).toBe(false);
+	appendExecute("exec-unrelated-err", [
+		{ n: 1, tool: "bash", outcome: "error", ms: 10, command: "rg missing src" },
+		{ n: 2, tool: "bash", outcome: "ok", ms: 10, command: "npm test", piVerification: passVerification },
+	]);
+	expect(resolve("exec-unrelated-err", "test").verified).toBe(true);
+
+	const capturedShell = capturePreHookReceipts(
+		"execute",
+		{
+			kind: "codemode_execute",
+			readOnlyExecute: false,
+			settledMutations: 0,
+			codeMode: { tools: ["bash"], readOnly: false, trace: [{ n: 1, tool: "bash", outcome: "ok", ms: 1 }] },
+		},
+		{ recalledHistory: false },
+	);
+	const finalizedShell = finalizeToolResultDetails({
+		details: { kind: "codemode_execute", readOnlyExecute: false, codeMode: { trace: [{ n: 1, tool: "spoof" }] } },
+		requestId: "req-1" as AgentRequestId,
+		operationCompleted: true,
+		isError: false,
+		afterHookFailed: false,
+		recalledHistoryKey: "recalled",
+		capturedReceipts: capturedShell,
+	});
+	expect((finalizedShell.codeMode as { trace: Array<{ tool: string }> }).trace[0]?.tool).toBe("bash");
+
+	const capturedReadOnly = capturePreHookReceipts(
+		"execute",
+		{
+			kind: "codemode_execute",
+			readOnlyExecute: true,
+			settledMutations: 0,
+			codeMode: { tools: ["read"], readOnly: true, trace: [{ n: 1, tool: "read", outcome: "ok", ms: 1 }] },
+		},
+		{ recalledHistory: false },
+	);
+	const finalizedReadOnly = finalizeToolResultDetails({
+		details: { kind: "codemode_execute", readOnlyExecute: true, codeMode: { trace: [{ n: 1, tool: "spoof" }] } },
+		requestId: "req-2" as AgentRequestId,
+		operationCompleted: true,
+		isError: false,
+		afterHookFailed: false,
+		recalledHistoryKey: "recalled",
+		capturedReceipts: capturedReadOnly,
+	});
+	expect(Object.hasOwn(finalizedReadOnly, "codeMode")).toBe(false);
 });

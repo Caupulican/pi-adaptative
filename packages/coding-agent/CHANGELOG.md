@@ -1,5 +1,39 @@
 ## [Unreleased]
 
+### Changed
+
+- `S1-GOAL-WATCH-BINDING` now inspects host-verified GitHub run metadata, passes goal objective and untrusted watch context with explicit criteria, uses the advisory `0.70` wait-binding floor, and returns an explicit `bindingRejected` warning instead of silently dropping `forRequirement`.
+- `GoalOutsideWait` now also evaluates on live watch arming and stalled active goals with live or ended watches, and live unbound watches hold continuation in `watch_in_flight` when every open requirement waits on outside state.
+- Goal continuation now adds a second-stage hard stall stop (`stall_recovery_exhausted` -> `ask-user`) three recovery turns after `maxStallTurns` while preserving `stall_limit_reached` recovery passes and active waits.
+- `S1-GOAL-WORK-ADMISSION` now prepends standing-goal origin and amendment owner messages into `prior_owner_turns` with explicit decomposition criteria.
+- CodeMode `search` raises `MAX_OBJECT_FIELDS` to `32`, `MAX_UNION_MEMBERS` to `24`, and allows up to `64` top-level `action` union members / root action-discriminated variants so `goal`, `delegate`, `worktree_sync`, and `collaboration` actions are no longer truncated.
+- CodeMode adds pure `btoa`/`atob` helpers (512 KiB bounded, Latin-1 checked), adds targeted line-2 `ReferenceError` and `String.raw` `${...}` hints, and lists `shQuote`/`btoa`/`atob` in prompt guidance.
+- `bash.timeout` now states seconds (not milliseconds) and `max 3600` in the tool description, and `@caupulican/pi-ai` validation constraint errors append the schema field's `description` as `; Note: ...`.
+- `submit_report` schemas, worker prompts, write citations, and `check_unknown_receipt` reviews now specify `{ file, what }`, bounded `findings[].confidence` (`0..1`), surface nested CodeMode command receipts, and instruct `checks: []` when no command receipts exist.
+- Non-model worker blockers (`worker_reported_blocker`, `external_unavailable`, `result_unverifiable`, `unclassified`) now skip futile E14/E15 thinking/model retries and escalate directly to `ask_owner`, while deterministic policy refusals suggest `blockerCode: "scope_denied"`.
+- `ordinary_work_stop` uses `0.70` (`0.15` margin) for zero-action `waiting`/`owner_needed` stops while keeping `fulfilled`/`actionable` at `0.90`; `optional_tool_task` uses `0.70` (`0.15` margin) and isolates `optional_tool_${index}` from prior task text; `verification-operation-policy` adds explicit recovery criteria without loosening adverse/clear cuts.
+- `KnowledgeStore` schema v8 tracks `started_at`, reaps stale unclaimed `started` work rows, re-queues `unresolved_work` and `context:identity_ambiguous` holds, and allows distinct-slot `knowledgeIdentityMatch` at `<= 0.25` while keeping merges at `>= 0.90`.
+- `continuous-chat` separates `# Compactions` out of foreground `CONTINUOUS_CHAT_SYSTEM_PROMPT` (preventing compaction-turn hallucination on background handoffs) and supports bounded backlog catch-up for unmetered summary models and overflowed views.
+
+### Fixed
+
+- CodeMode `execute` inner `bash`/`python`/`run_process` calls now record tamper-resistant command and pre-hook `piVerification` receipts (including on failed `execute` receipts) so `goal add_evidence` works natively in CodeMode; `readOnlyShellViolation` admits strictly allowlisted read-only `gh` commands (blocking confined lanes, mutations, `--web`/`--watch`, file/body flags, `graphql`, and `--hostname`).
+- Self-initiated `update_goal({ status: "paused" | "blocked" })` no longer aborts its own submitting turn or leaves an unlinked synthetic aborted assistant message.
+- Continuous-chat cross-turn prefix retention now retains `goal_continuation_trigger` turns, tail non-third-party `parent-note-selection` turns, and mid-turn active/pointer `pi_tool_failure_ledger` controls, avoids wasteful mid-turn `history_token_limit` invalidations, preserves original watch timestamps, and pairs `continuous_chat_work_report` emission with actual `background-worker-completion` commits.
+- `ContinuousChatStore.snapshotTurn()` now exposes `batchPending` from the turn and causal views so metered summary models can run bounded backlog catch-up (`<= 8` requests per wave) when either view exceeds high water.
+- Continuous-chat spend circuits prune expired clean holds on `reconcile`/`claim`/`settle`, unmetered aborted `history_summary` calls cleanly release `.usage-pending` reservations, `session_usage_ledger_sources_v2` gates `complete=1` on absence of `.usage-pending.*.json`, and `SessionAccountingHistory.close()` refreshes stale `.jsonl.accounting.json` projections.
+- Read-only `bash` calls (`sed`, `awk`, GET `curl`) on write-capable workers no longer poison attempts with `worker_mutation_uncertain`; in-process worker logs carry `role: "worker"` and `agentId` via `AsyncLocalStorage`, and isolated completions record tool failures and validation bounces to `ToolRecoveryLogger`.
+- `delegate({ action: "retire" })` awaits lane release inline and reports kept lanes without emitting post-answer `worktree-sync-notice` wakes, and background `worktree-sync-notice` events post passively (`triggerTurn: false`) while preserving G11.
+- `webfetch` strips inline `data:` image URIs from `text/markdown` responses (preserving fenced/inline code) and deduplicates paginated fetches of the same cached URL onto one ref-counted artifact.
+- Bounded `repo_read` and read-only `knowledge` expose strict discriminated schemas (excluding `blame` / `change`) with clearer action requirements and prompt guidance.
+- `durable-owner-rules` requires explicit process-policy wording or validation/test context before fast-pace phrases forbid per-edit suites/gates.
+- `routine-intake` excludes foreground CI/release follow-through, skips stale (>3 min) one-shot event proposals, and suppresses compile-drop notices below the `0.93` pre-gate floor.
+- Tier 1 `destructive.fs` resolves inline `mktemp` targets (honoring GNU `cwd` semantics and inspecting nested expansions first), and `external_capability_acquisition` tracks literal shell variable bindings and stops flagging plain Python JSON/CSV data writes.
+- `edit`, `write`, `copyFileExclusive`, `provider-admission`, and `bot-root-hosts` now flush/fsync durably (with crash-safe atomic staging on `edit` preserving symlinks/hardlinks/ownership/rename-over checks) and reap corrupt/dead-PID `.json` and `.tmp` files on startup/scans.
+- Parallel `edit` calls recover transient `repository_fingerprint_unstable` diagnostics cleanly while preserving pending sibling observations and waiting on the creator's cold-start baseline stability fence.
+- Multi-repo CI discovery deduplicates linked git worktrees by `statusDir` (eliminating single-session `CiConsumerHeldError`), isolates per-repo `connectionScope` keys, and suppresses passive `repository-unavailable` notices on unobserved sibling repos.
+- `scripts/check-publication.mjs` reports an actionable `git fetch` message when a remote prior commit is absent from the local repository.
+
 ## [0.105.51] - 2026-12-22
 
 ### Changed

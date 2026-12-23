@@ -187,7 +187,7 @@ export interface WorkerAgentControlCoordinatorOptions extends WorkerAgentWaitOpt
 	/** Told which mailbox messages a running attempt read into its turn (`WorkerMailPort.messagesRead`). */
 	messagesRead?: WorkerMailPort["messagesRead"];
 	/** Host cleanup hook invoked once when a logical worker agent is retired (or on replay). */
-	onAgentRetired?(agentId: string, replayed: boolean): void;
+	onAgentRetired?(agentId: string, replayed: boolean, options?: { suppressLaneNotice?: boolean }): void;
 }
 
 export interface WorkerAgentControlResourceSnapshot {
@@ -676,8 +676,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		const agent = this.findSessionPeer(agentId, options);
 		if (!agent) return unstartedTask("unknown_agent");
 		this.assertControlScope(agent, options);
-		// A new-task command has its own correlation and does not carry the caller's delegation. It must not
-		// silently turn a bounded goal's work into an untagged task on a persistent worker.
+		// New-task commands carry their own correlation and must not untag a bounded goal's worker task.
 		if (this.senderTurn(options.callerAgentId)?.objectiveId)
 			throw new Error(
 				"A goal cannot start an untagged new task on an existing worker; use a goal-scoped follow-up.",
@@ -1164,9 +1163,10 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		options: WorkerAgentRetireOptions = {},
 	): WorkerAgentRetireResult {
 		this.requireControl();
+		const retiredOptions = options.suppressLaneNotice ? { suppressLaneNotice: true } : undefined;
 		let target = this.requireControllableAgent(agentId, scope);
 		if (target.status === "retired") {
-			this.options.onAgentRetired?.(target.agentId, true);
+			this.options.onAgentRetired?.(target.agentId, true, retiredOptions);
 			return { agent: this.workerAgentView(target), retired: true, replayed: true };
 		}
 		const activity = this.activityForAgent(target);
@@ -1226,7 +1226,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			retired = this.options.getLifecycle().retireAgent(target.agentId);
 		});
 		if (!retired) throw new Error(`Logical worker agent '${target.agentId}' has an open mailbox obligation.`);
-		this.options.onAgentRetired?.(target.agentId, false);
+		this.options.onAgentRetired?.(target.agentId, false, retiredOptions);
 		this.notifyStateChangedBestEffort();
 		return { agent: this.workerAgentView(retired), retired: true, replayed: false };
 	}

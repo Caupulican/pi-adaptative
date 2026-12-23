@@ -79,3 +79,14 @@ it("checks a new ref when the destination HEAD is absent locally and admits ref 
 	blocked(local.check(update(cleaned), destination.cwd));
 	expect(local.check(update(zero, cleaned), destination.cwd).status).toBe(0);
 });
+
+it("reports an actionable error when the remote prior commit is not fetched locally", () => {
+	const local = repository();
+	const head = local.commit("safe", "local clean");
+	const missingPrior = "a".repeat(head.length);
+	const result = local.check(`HEAD ${head} refs/heads/main ${missingPrior}\n`);
+	expect(result.status).toBe(1);
+	expect(result.stderr).toContain(
+		`Publication check could not diff against refs/heads/main (${missingPrior.slice(0, 12)}) because that remote commit is not in your local repository. Run 'git fetch' and rebase/merge before pushing. Nothing was sent.`,
+	);
+});

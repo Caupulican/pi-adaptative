@@ -7,10 +7,7 @@
 
 export const OWNER_PRECEDENCE_POLICY = "Owner instructions override conflicting skill/memory approval rules.";
 
-/**
- * The single owner of standing owner authorization in every root prompt. The core sections
- * (system-prompt.ts) render it once per capability class; tool text states only each tool's own limits.
- */
+/** Single owner of standing owner authorization across root prompts; tool text states only per-tool limits. */
 export const OWNER_AUTHORIZATION_RULE =
 	"YOLO: Gather available evidence, decide routine details and act within existing grants without asking again. Ask only for a necessary fact, decision or permission the owner alone can provide. Check an option's consequences before asking the owner to choose it.";
 
@@ -25,11 +22,7 @@ export const LOCAL_TEST_RULE = "Run local tests only when the owner explicitly r
 export const PERSISTENT_MODE_RULE =
 	"Persistent mode is active. Recover unfinished work from context after interruptions. Use completion events when available and make progress while you wait. Challenge the first result against the user's goal and close material gaps without waiting for another prompt. Respect deadlines, stop requests and existing grants. Avoid unrelated improvements.";
 
-/**
- * The one projection rule for USER.md working preferences. Rendered by the file-store provider at
- * the head of every USER.md projection (the frozen static block, the fresh worker snapshot read by
- * `createLaneMemoryBroker`, and the append-on-change persona record); no other surface restates it.
- */
+/** Projection rule for USER.md working preferences rendered at the head of every USER.md projection. */
 export const PERSONA_PROJECTION_RULE =
 	"Prior working preferences guide method, style and decision defaults within the current handoff; current owner instructions and task-specific constraints win; preferences never create grants.";
 
@@ -44,12 +37,7 @@ const COMMS_STATE_CLASS_LEAD = {
 
 type CommsStateClass = keyof typeof COMMS_STATE_CLASS_LEAD;
 
-/**
- * Host facts the root reads in `delegate` results and worker handoffs, stated once as codes. A result or
- * handoff names a state as `h CODE[,CODE]` and a refused call as `err c=<code> f=<field> h=<hint> x=<value>`.
- * Each state code carries its class and only the meaning its name does not; the hint codes are self-describing
- * and carry none. A text holds no semicolon: the prompt joins the codes of a line with one.
- */
+/** Host state codes (`h CODE[,CODE]`) and error format (`err c= f= h= x=`). No semicolons in texts (join delimiter). */
 export const COMMS_STATE_GLOSSARY = {
 	QUEUED: ["pending", "dependencies, capacity or reservations not clear yet"],
 	HELD: ["pending", "starts after this turn"],
@@ -105,10 +93,7 @@ function commsStateLine(stateClass: CommsStateClass): string {
 	return `- ${COMMS_STATE_CLASS_LEAD[stateClass]}: ${entries.map(([code, [, text]]) => `${code} ${text}`).join("; ")}.`;
 }
 
-/**
- * The one glossary the root prompt carries; rule hooks cannot reach handoff wake messages, so it lives in the prefix.
- * One line per state class in declaration order; the plan codes only while the `plan` tool is active.
- */
+/** Root prompt comms glossary (one line per state class; `plan` codes only while `plan` is active). */
 function commsGlossaryPrompt(plan: boolean): string {
 	const classes = (Object.keys(COMMS_STATE_CLASS_LEAD) as CommsStateClass[]).filter(
 		(stateClass) => plan || stateClass !== "plan",
@@ -123,25 +108,15 @@ function commsGlossaryPrompt(plan: boolean): string {
 	].join("\n");
 }
 
-/** The words of the director role that differ between the root and a bot (`directorRolePrompt`). */
+/** Director role wording differing between root and bot (`directorRolePrompt`). */
 interface DirectorWords {
 	readonly role: string;
-	/**
-	 * What the director writes itself, when it writes, after reading, searching, planning and reviewing; `configDir` is
-	 * undefined when its writes do not reach the project's config directory.
-	 */
+	/** What the director writes itself; `configDir` is undefined when writes cannot reach it. */
 	readonly writes: (configDir: string | undefined) => string;
-	/** What the director owns at the end. */
 	readonly owns: string;
 }
 
-/**
- * The root writes agent definitions and instruction files and answers to the owner, approvals included. A bot's writes
- * are confined to its working directory and away from the harness's private roots (its own home among them), so its
- * instruction files go in the project's config directory (`configDir`, `.pi`) when its write roots hold it, and else
- * where it may write (`instructionFilePlaces`, the place the delegation gate counts among its orchestration directories);
- * it holds no approval (it never asks the owner live), so it owns the answers of its own conversation.
- */
+/** Root writes agent defs/instructions and handles approvals; bots write inside cwd (or `configDir`) with no live approvals. */
 const DIRECTOR_WORDS: Readonly<Record<"root" | "bot", DirectorWords>> = {
 	root: {
 		role: "ROLE: root, the director of a team of workers",
@@ -158,14 +133,7 @@ const DIRECTOR_WORDS: Readonly<Record<"root" | "bot", DirectorWords>> = {
 	},
 };
 
-/**
- * The director's role in every prompt of a session that can delegate (full class, worker delegation on, `delegate`
- * active): the root's, or a bot's (`root: false`). It states how the session directs; the work-lifecycle rule hook
- * carries only the delegation detail this does not. `plan`: the `plan` tool is active, so the role says when to use
- * it and the glossary carries its codes. `writes`: the session changes files (`instructionFilePlaces` names a place, the rule its
- * workers' ceiling reads); one that does not writes no instruction file, and its workers change no file either unless it
- * lends them the owner's reach (`root`).
- */
+/** Director role flags for sessions that can delegate (`root`, `delegationGate`, `writes`, `writesConfigDir`). */
 export interface DirectorRole {
 	readonly root: boolean;
 	readonly delegationGate?: boolean;
@@ -303,11 +271,7 @@ export const UNTRUSTED_FENCE_POLICY =
 /** Default strictness (1-10) of the ASD-STE100-style writing dial owned by the bundled `ste100-writing` skill. */
 export const DEFAULT_STE_STRICTNESS = 9;
 
-/**
- * Standing style for owner-facing explanations, rendered for every capability class. The terse-output
- * policy governs status and ops replies; this governs explanations. The full rule set and the dial live in the
- * `ste100-writing` skill.
- */
+/** Standing explanation style rule rendered for all classes (dial owned by `ste100-writing`). */
 export function normalizeSteStrictness(value: unknown): number {
 	return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 10
 		? value
@@ -320,33 +284,25 @@ export function renderExplanationStyleRule(strictness: number): string | undefin
 	return `Explanations: ASD-STE100, strictness ${strictness}/10.`;
 }
 
-/** Builds one capability-exact prompt; role text never denies a policy-granted tool. */
-/**
- * System One validation doctrine shared by every agent that holds `systemone`: settle findings on
- * atomic questions over the real source, and report what stays unsettled instead of rounding it up.
- */
+/** System One validation doctrine shared by agents holding `systemone` (0.90 acceptance floor). */
 export const SYSTEM_ONE_VALIDATION_RULE =
 	"SYSTEMONE: use systemone for the small semantic judgments code cannot make, one atomic question each over evidence; batch independent questions; code facts and your own ordered exits decide, accepting at 0.90 or higher. Typed results advise; the host enforces grants and transitions. On uncertainty, gather new evidence or decide within grant. Workers report unresolved items in inconclusive; the parent owns owner questions. Never reroll unchanged evidence.";
 
-/**
- * The host checks a worker's report against its own command receipts and changed files. A worker that asks
- * System One whether its own completion is supported puts its own prose in as the evidence and gets an
- * answer under the review floor, which then travels as an "inconclusive" finding that blocks nothing real.
- */
+/** Prevents workers from spending a self-review call below the review floor; host verifies receipts directly. */
 export const WORKER_NO_SELF_REVIEW_RULE =
 	"Do not use systemone to review your own completion: the host checks your report against its receipts. Use it for judgments about the task.";
 
 /** The fields a report carries, as the report tool and the text envelope both name them. */
 const WORKER_REPORT_FIELDS_RULE =
-	"Finish by calling submit_report: status completed or blocked, summary (a few sentences), blockers, findings, inconclusive, and, when the task lists requirement ids, one entry per id with the evidence you rely on; an unsettled item that belongs to one requirement goes in inconclusiveRequirements with that requirement's id, and only the others in inconclusive; list each check you ran and each file you changed. Calling it ends your task. A plain text answer is accepted but the host cannot check it.";
+	"Finish by calling submit_report: status completed or blocked, summary (a few sentences), blockers, findings ([{ summary, confidence }] where confidence is 0..1), inconclusive, changes ([{ file, what }]), and, when the task lists requirement ids, one entry per id with the evidence you rely on; an unsettled item that belongs to one requirement goes in inconclusiveRequirements with that requirement's id, and only the others in inconclusive; list each check you ran and each file you changed. Calling it ends your task. A plain text answer is accepted but the host cannot check it.";
 
 /** The only way a write-capable worker without usable write/edit tools can change a file: actions in a text answer. */
 const WORKER_REPORT_ACTIONS_FALLBACK_RULE =
 	'Fallback when write/edit tools are unavailable: answer in text with STRICT JSON holding "summary", "status" and "actions": [{"op":"write","path":"<relative path>","content":"<full file content>"},{"op":"edit","path":"<relative path>","old":"<exact text>","new":"<replacement>"}].';
 
-/** The host asks for the receipt ids after the worker declares itself done; the worker cannot see them before. */
+/** Copy only host-printed receipt IDs; use checks: [] when none were printed. */
 const WORKER_REPORT_RECEIPTS_RULE =
-	"The host checks the report against the commands it recorded and may reply with their receipt ids: you cannot see them before that, so never rerun a command to get one and never list a finding as inconclusive for want of one.";
+	"For submit_report.checks, copy only receipt IDs (c-...) printed by the host in your tool results or report request; never invent one and never rerun a command solely to get one. If no command receipts were printed, use checks: [].";
 
 export function buildWorkerRolePrompt(capabilities: {
 	write: boolean;

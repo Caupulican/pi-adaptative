@@ -419,3 +419,130 @@ it("refuses ambiguous, retired, partially pasted or unterminated names without b
 	const quoted = fixture(owner('She wrote "Ask bot Mara Vale to check every 30 minutes."'));
 	expect(quoted.intake.namedRecipientFromSources(["one"])).toBeUndefined();
 });
+
+it("suppresses compile-drop notices when intake pre-gate was not hard_pass and skips stale one-shot event proposals", async () => {
+	const staleText = "When CI finishes next time, check the logs.";
+	const staleSource: OwnerEvidenceRecord = {
+		sessionId: "parent",
+		sourceId: "stale-ci",
+		entryId: "stale-ci",
+		text: staleText,
+		chars: staleText.length,
+		digest: "digest-stale",
+		createdAt: new Date(now - 5 * 60_000).toISOString(),
+	};
+	const records: unknown[] = [];
+	let state: { through?: number; batch?: unknown; unannounced?: unknown[] } | undefined;
+	const evaluate = vi.fn(async () => ({
+		results: {
+			requests_automation: { kind: "boolean", probabilityTrue: 0.78, confidence: { value: 0.9 } },
+		},
+	}));
+	const usage = {
+		spending: () => ({ unresolved: false, totalUsd: 0, operationUsd: 0 }),
+		subscribeSpending: () => () => {},
+		captureOrigin: () => ({ sessionId: "parent", leafId: "stale-ci" }),
+		recordUsage: vi.fn(),
+	};
+	const judge = {
+		id: "judge",
+		model: "fixture/judge",
+		capabilities: () => ({ requestBudget: true }),
+		evaluate,
+	};
+	const deps = {
+		parentSessionId: "parent",
+		store: {
+			reload: () => {},
+			getRoutine: () => undefined,
+			getRoutineIntakeSession: () => state,
+			hasRoutineIntakeOrigin: () => false,
+			recordRoutineIntake: (
+				_sid: string,
+				_at: number,
+				change: { through?: number; batch?: unknown; announce?: unknown[] },
+			) => {
+				records.push(change);
+				if (change.batch !== undefined) state = { ...state, batch: change.batch ?? undefined };
+				if (change.through !== undefined) state = { ...state, through: change.through };
+				if (change.announce) state = { ...state, unannounced: [...(state?.unannounced ?? []), ...change.announce] };
+			},
+		},
+		evidence: {
+			subscribe: () => () => {},
+			readSources: (cursor?: string) => (cursor ? [] : [{ ...staleSource, recordId: "r1", complete: true }]),
+			findSource: (id: string) => (id === staleSource.sourceId ? staleSource : undefined),
+			listOwnerEvidence: () => [staleSource],
+		},
+		time: {
+			now: () => now,
+			setTimeout: (fn: () => void, ms: number) => {
+				if (ms <= 2_000) queueMicrotask(fn);
+				return 1;
+			},
+			clearTimeout: () => {},
+		},
+		hostInactiveReason: () => undefined,
+		model: () => ({ provider: "fixture", id: "model", maxTokens: 4096, costDefaulted: false }),
+		systemOne: () => judge,
+		usageOwner: () => usage,
+		maxEstimatedUsd: () => 1,
+		isForegroundBusy: () => false,
+		subscribeActivity: () => () => {},
+		captureOrigin: () => ({ sessionId: "parent", leafId: "stale-ci" }),
+		captureBranchGuard: () => () => {},
+		deliver: vi.fn(async () => {}),
+		isDelivered: () => false,
+		warn: vi.fn(),
+		runIsolatedCompletion: async ({
+			tools,
+		}: {
+			tools?: { name: string; execute: (id: string, args: unknown) => Promise<unknown> }[];
+		}) => {
+			const submit = tools?.[0];
+			if (submit) {
+				await submit.execute("tc1", {
+					messages: [
+						{
+							id: "m1",
+							requests: [
+								{
+									instruction: "check the logs",
+									when: "When CI finishes next time",
+									timing: { kind: "event" },
+									lasts: "next_time_only",
+								},
+								{
+									instruction: "check the logs",
+									when: "When CI finishes next time",
+									timing: { kind: "interval", every: 10, unit: "minute" },
+								},
+							],
+						},
+					],
+				});
+			}
+			return {
+				stopReason: "stop",
+				text: "",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+			};
+		},
+	} as unknown as RoutineIntakeDeps;
+	const intake = new RoutineIntake(deps);
+	// Pre-initialize floor before staleSource so start() reads staleSource as unread.
+	state = { through: now - 10 * 60_000 };
+	intake.start();
+	for (let i = 0; i < 20; i++) await Promise.resolve();
+	await intake.settled();
+	await intake.stop();
+	expect(evaluate).toHaveBeenCalledTimes(1);
+	expect(state?.unannounced).toBeUndefined();
+});

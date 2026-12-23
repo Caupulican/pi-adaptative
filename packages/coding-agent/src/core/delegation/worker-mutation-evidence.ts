@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { WorkerClaim, WorkerHostFinding, WorkerRequest } from "../../kernel/autonomy-contracts.ts";
 import { safeRealpathSync } from "../../kernel/path-scope.ts";
+import { readOnlyShellPrograms } from "../../kernel/tool-contracts/read-only-shell-policy.ts";
 import { toPosixPath } from "../../kernel/utils/paths.ts";
 import { hostFindingBlockerLine, uncertainWorkerMutationFinding } from "../autonomy/host-findings.ts";
 import {
@@ -17,7 +18,6 @@ import {
 } from "../codemode/receipt.ts";
 import { STABLE_SHELL_TOOL_NAME } from "../execution/default-tool-surface.ts";
 import { isLaneProcessTool } from "../execution/lane-tool-surface.ts";
-import { isProvablyObservationalToolCall } from "../model-router/tool-escalation.ts";
 import type { AttemptRuntimeState } from "../orchestration/task-runtime-state.ts";
 import type { OrchestrationHome } from "../storage/agent-paths.ts";
 import { boundedText } from "../util/bounded-line.ts";
@@ -58,6 +58,12 @@ function writeTarget(cwd: string, toolName: string, args: unknown): string | und
 	return normalizeMutationPath(cwd, rawPath);
 }
 
+function isNonMutatingShellCall(args: unknown): boolean {
+	if (!isRecordObject(args) || typeof args.command !== "string") return false;
+	const trimmed = args.command.trim();
+	return trimmed.length > 0 && readOnlyShellPrograms(trimmed, "posix") !== undefined;
+}
+
 /** A physically started operation can invalidate a report even if it failed or the carrier later failed. */
 export function mayInvalidateWorkerReport(
 	tool: string,
@@ -82,8 +88,7 @@ export function mayInvalidateWorkerReport(
 		);
 	}
 	return (
-		isLaneProcessTool(tool) &&
-		(tool !== STABLE_SHELL_TOOL_NAME || (!shellReadOnly && !isProvablyObservationalToolCall(tool, args)))
+		isLaneProcessTool(tool) && (tool !== STABLE_SHELL_TOOL_NAME || (!shellReadOnly && !isNonMutatingShellCall(args)))
 	);
 }
 

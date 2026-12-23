@@ -29,3 +29,11 @@ export const DEFAULT_GOAL_WORKER_WAIT_MS = 3_600_000; // 60 minutes
 
 /** An expired deadline prompts reconciliation. Work still held by a live owner gets a short recheck. */
 export const EXPIRED_WORKER_RECHECK_MS = 60_000;
+
+/** Extra recovery turns permitted after `maxStallTurns` before escalating to `stall_recovery_exhausted`. */
+export const STALL_RECOVERY_GRACE_TURNS = 3;
+
+/** Two-stage hard stop turn count: 0 when unbounded, else `maxStallTurns + min(maxStallTurns, 3)`. */
+export function hardStallStopTurns(maxStallTurns: number): number {
+	return maxStallTurns <= 0 ? 0 : maxStallTurns + Math.min(maxStallTurns, STALL_RECOVERY_GRACE_TURNS);
+}

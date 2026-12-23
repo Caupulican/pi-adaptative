@@ -2731,3 +2731,83 @@ it("uses the same numeric parsers for globals and Number through both destructur
 		),
 	).resolves.toMatchObject({ value: [true, true, 3, 2.5] });
 });
+
+it("renders full action enums and root action-discriminated unions while keeping non-action unions capped", () => {
+	const manyActions = Array.from({ length: 30 }, (_, i) => `act_${i}`);
+	const goalLike = {
+		type: "object",
+		properties: {
+			action: { enum: manyActions },
+			mode: { enum: Array.from({ length: 30 }, (_, i) => `m_${i}`) },
+			...Object.fromEntries(Array.from({ length: 28 }, (_, i) => [`field_${i}`, { type: "string" }])),
+		},
+	};
+	const renderedGoal = renderTsType(goalLike);
+	expect(renderedGoal).toContain('"act_29"');
+	expect(renderedGoal).toContain("field_27?: string");
+	expect(renderedGoal).toContain('"m_23" | ...');
+	expect(renderedGoal).not.toContain('"m_24"');
+
+	const delegateLike = {
+		anyOf: manyActions.map((name) => ({
+			type: "object",
+			properties: { action: { const: name } },
+			required: ["action"],
+		})),
+	};
+	const renderedDelegate = renderTsType(delegateLike);
+	expect(renderedDelegate).toContain('"act_29"');
+	expect(renderedDelegate).not.toContain("...");
+
+	expect(renderTsType({ enum: manyActions })).toContain('"act_23" | ...');
+});
+
+it("adds targeted ReferenceError hints and includes codeMode report on failed execute", async () => {
+	const read = fixtureTool("read", () => {
+		throw new Error("boom");
+	});
+	const { execute } = surface([read]);
+
+	let rawErr: unknown;
+	try {
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: intentionally passes literal ${SHELL_VAR} inside String.raw
+		await execute.execute("ref-raw", { code: "return String.raw`echo ${SHELL_VAR}`;" });
+	} catch (error) {
+		rawErr = error;
+	}
+	const rawMsg = rawErr instanceof Error ? rawErr.message : String(rawErr);
+	expect(rawMsg.startsWith("ReferenceError: SHELL_VAR is not defined")).toBe(true);
+	expect(rawMsg).toContain("String.raw");
+	expect(rawMsg).toContain("do NOT write \\${");
+
+	let bufferErr: unknown;
+	try {
+		await execute.execute("ref-buffer", { code: 'return Buffer.from("x");' });
+	} catch (error) {
+		bufferErr = error;
+	}
+	const bufferMsg = bufferErr instanceof Error ? bufferErr.message : String(bufferErr);
+	expect(bufferMsg.startsWith("ReferenceError: Buffer is not defined")).toBe(true);
+	expect(bufferMsg).toContain("shQuote, btoa, atob");
+
+	let failedWithCalls: unknown;
+	try {
+		await execute.execute("fail-with-report", { code: 'await tools.read({path:"a.txt"});' });
+	} catch (error) {
+		failedWithCalls = error;
+	}
+	expect(failedWithCalls).toMatchObject({
+		details: { kind: "codemode_execute" },
+		receipt: {
+			codeMode: {
+				calls: 1,
+				outcomes: { error: 1 },
+			},
+		},
+	});
+
+	const prompt = codeModePrompt(["search", "execute"], [read]);
+	expect(prompt).toContain("shQuote");
+	expect(prompt).toContain("btoa");
+	expect(prompt).toContain("atob");
+});

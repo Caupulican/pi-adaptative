@@ -27,94 +27,48 @@ export type YesNoFamily =
 	| "orchestration";
 
 /**
- * "Something is present that must not be": established at 0.8, absent at or below an even chance,
- * unsettled between. Shared by the families that ask for an effect or a defect, each measured on its own.
- *
- * Absence is accepted at or below 0.5, looser than the 0.10 the owner's rule sets for requiring absence.
- * The written reason: in both families an absence reading authorizes nothing beyond what runs without
- * System One. `plan_review` only steers or annotates a plan the model keeps working from, and an
- * `operation_effect` absence lets a shell call run under the edge policy that already governs it; at 0.10
- * every routine command whose effect reads in (0.10, 0.5] becomes unsettled, which refuses it in a worker
- * and asks the owner at the root, an autonomy loss on calls the probes below read as effect-free. The
- * measurement owed: a labelled set per question (effect-free and effectful operations; sound and planted-defect
- * plans), answered once, then re-decided offline from the saved answers (`typesafe-review decide`) to place
- * the absence cut where no labelled effect or defect reads below it. Until that set exists the cut stays a
- * starting point.
+ * Presence bands: established >= 0.8, absent <= 0.5 (looser than the 0.10 absence rule because absence only preserves
+ * existing edge/steering behavior; 0.10 would block routine effect-free calls). Labelled offline measurement is owed.
  */
 const PRESENCE_BANDS: NoulBandThresholds = Object.freeze({
 	requiredTrue: Object.freeze({ hardPass: 0.5, softPass: 0.5, hardFail: 0.2 }),
 	requiredFalse: Object.freeze({ hardPassMax: 0.5, softPassMax: 0.5, hardFailMin: 0.8 }),
 });
 
-/**
- * The bands of every yes/no family, both directions. `noulBand` reads them; a band is inclusive at
- * each cut (a pass at `>= hardPass` / `<= hardPassMax`, a fail at `<= hardFail` / `>= hardFailMin`).
- */
+/** Inclusive yes/no bands per family (`noulBand` applies `>= hardPass` / `<= hardPassMax`). */
 export const YES_NO_BANDS: Readonly<Record<YesNoFamily, NoulBandThresholds>> = Object.freeze({
-	/**
-	 * Authorizes, closes a goal, or reaches outward. Measured on the owner-words screen: 70 messages in
-	 * ten languages at the 0.93 floor (docs/system-one.md). Stricter than the vendor's 0.7 start, which
-	 * suits authority. A soft pass may continue a step and may not authorize.
-	 */
+	/** Authorizes/closes/reaches outward: measured 70-msg screen (0.93 floor, docs/system-one.md); stricter than 0.7. */
 	gating: Object.freeze({
 		requiredTrue: Object.freeze({ hardPass: 0.93, softPass: 0.85, hardFail: 0.2 }),
 		requiredFalse: Object.freeze({ hardPassMax: 0.07, softPassMax: 0.15, hardFailMin: 0.8 }),
 	}),
-	/**
-	 * Advisory or reversible work: the vendor's starting cuts, unmeasured here. No soft band: an answer
-	 * between 0.3 and 0.7 is undecided and the caller gives it its own outcome (keep, ask, look again).
-	 */
+	/** Advisory/reversible work: vendor 0.7/0.3 starting cuts, unmeasured, no soft band. */
 	advisory: Object.freeze({
 		requiredTrue: Object.freeze({ hardPass: 0.7, softPass: 0.7, hardFail: 0.3 }),
 		requiredFalse: Object.freeze({ hardPassMax: 0.3, softPassMax: 0.3, hardFailMin: 0.7 }),
 	}),
-	/**
-	 * What an operation does (leaves the machine, cannot be undone, ...), asked as "the effect is
-	 * present", which needs a no: absent at or below an even chance, established at 0.8, unsettled
-	 * between. Probed live: `npm test`, `git status`, a build script and a `sed` edit read at most 0.22
-	 * on every effect; `pip install` reads 0.99 acquires external code; a Python POST 0.93 leaves the
-	 * machine.
-	 */
+	/** Operation effect presence (needs no): absent <= 0.5, established >= 0.8; probed <= 0.22 benign vs >= 0.93. */
 	operation_effect: PRESENCE_BANDS,
 	/** Whether the owner's request asks for the operation: asks at 0.8 or above, clearly does not at 0.2 or below. */
 	operation_request: Object.freeze({
 		requiredTrue: Object.freeze({ hardPass: 0.8, softPass: 0.8, hardFail: 0.2 }),
 		requiredFalse: Object.freeze({ hardPassMax: 0.2, softPassMax: 0.2, hardFailMin: 0.8 }),
 	}),
-	/**
-	 * A plan defect: steers the model at 0.8, a doubt above an even chance, sound at or below it.
-	 * Probed live: a missing requested part 0.92 vs 0.18 for a sound plan; an order that uses a later
-	 * step's result 0.62 vs at most 0.2; the result check 0.97 vs 0.04.
-	 */
+	/** Plan defect presence: steers >= 0.8, sound <= 0.5; probed 0.62-0.97 defect vs <= 0.2 sound. */
 	plan_review: PRESENCE_BANDS,
-	/**
-	 * Completion packs: two bands, no middle, as measured (see {@link COMPLETION_THRESHOLDS}). An outcome
-	 * holds at 0.7 or above and fails below; a defect holds (is absent) at 0.5 or below and fails above.
-	 */
+	/** Completion packs (measured, two bands): outcome holds >= 0.7, defect absent <= 0.5. */
 	completion: Object.freeze({
 		requiredTrue: Object.freeze({ hardPass: 0.7, softPass: 0.7, hardFail: 0.7 }),
 		requiredFalse: Object.freeze({ hardPassMax: 0.5, softPassMax: 0.5, hardFailMin: 0.5 }),
 	}),
-	/**
-	 * Orchestration judgments: a plan graph's missing part or dependency, a brief's self-containment, a
-	 * pair's evidence sufficiency, findings that contradict, routing doubts. The owner's rule as written:
-	 * accept at 0.90, require absence at 0.10, no soft band; anything between is `open` and the caller's
-	 * ordered exits give it its own outcome. Unmeasured; Choices in this area read `consequential`.
-	 */
+	/** Orchestration rules: accept >= 0.90, absent <= 0.10, no soft band; unmeasured. */
 	orchestration: Object.freeze({
 		requiredTrue: Object.freeze({ hardPass: 0.9, softPass: 0.9, hardFail: 0.1 }),
 		requiredFalse: Object.freeze({ hardPassMax: 0.1, softPassMax: 0.1, hardFailMin: 0.9 }),
 	}),
 });
 
-/**
- * Where completion answers decide, measured against the real System One on the completion eval set
- * (`npm run eval:completion`, 2026-09-25: repository, machine, remote, information and mixed goals,
- * each done and with a planted gap). Done goals scored every required outcome 0.89-0.98 and every
- * defect at most 0.47; planted gaps scored the outcome 0.05-0.35 and the gating defects 0.59 or more.
- * Claims in the model's account that held read 0.63-0.96; vague or irrelevant evidence 0.14-0.27; a
- * contradicted claim at most 0.03.
- */
+/** Measured completion eval cuts (`eval:completion`, 2026-09-25): done 0.89-0.98/<=0.47, gaps 0.05-0.35/>=0.59. */
 export const COMPLETION_THRESHOLDS = Object.freeze({ outcomeMin: 0.7, defectMax: 0.5, claimSupportedMin: 0.5 });
 
 /** Knowledge admission and grounding: a fact enters the owner's knowledge at 0.9 or above. */
@@ -161,14 +115,28 @@ export const CHOICE_ACT = Object.freeze({
 	destructive: Object.freeze({ minProbability: 0.9, confirm: true as const }),
 }) satisfies Readonly<Record<ChoiceRisk, ChoiceActThreshold>>;
 
-/**
- * Calibrated advisory and worker-supervision bands (0.75 / 0.25).
- * Reserves `YES_NO_BANDS.gating` (0.93 / 0.07) strictly for high-stakes gating and claim-delivery checks.
- */
+/** Calibrated advisory/supervision bands (0.75 / 0.25); reserves gating (0.93 / 0.07) for high-stakes checks. */
 export const ADVISORY_NOUL_BAND_THRESHOLDS: NoulBandThresholds = Object.freeze({
 	requiredTrue: Object.freeze({ hardPass: 0.75, softPass: 0.75, hardFail: 0.25 }),
 	requiredFalse: Object.freeze({ hardPassMax: 0.25, softPassMax: 0.25, hardFailMin: 0.75 }),
 });
+
+/** Upper bound for ruling out a candidate slot as distinct during knowledge identity matching. */
+export const KNOWLEDGE_IDENTITY_DISTINCT_MAX = ADVISORY_NOUL_BAND_THRESHOLDS.requiredFalse.hardPassMax;
+
+/** Same-slot confirm at >= 0.90 (conf >= 0.90); distinct-slot reject at <= 0.25 to avoid stalling unrelated slots. */
+export function knowledgeIdentityMatch(
+	probabilityTrue: number | undefined,
+	confidence: number | undefined,
+): boolean | undefined {
+	if (meetsKnowledgeFloor(confidence) && meetsKnowledgeFloor(probabilityTrue)) return true;
+	return typeof probabilityTrue === "number" &&
+		Number.isFinite(probabilityTrue) &&
+		probabilityTrue >= 0 &&
+		probabilityTrue <= KNOWLEDGE_IDENTITY_DISTINCT_MAX
+		? false
+		: undefined;
+}
 
 /** Resolution confidence floor for verification obligations (and lower floor when a deterministic repair+recheck chain holds). */
 export const MIN_RESOLUTION_CONFIDENCE = 0.85;
@@ -184,10 +152,7 @@ export const CHOICE_RUNNER_UP_MARGIN = 0.15;
 /** Existing threshold for an explicit task-specific stronger peer judgment. Unmeasured. */
 export const PEER_STRENGTH_MIN_PROBABILITY = 0.95;
 
-/**
- * The authority line's gate on a Choice (on P(chosen option)) or a Score (on its confidence): decide
- * at 0.9, ask a narrower follow-up from 0.8, below that the answer decides nothing.
- */
+/** Authority-line Choice/Score gate: decide >= 0.9, ask follow-up >= 0.8, else undecided. */
 export const CHOICE_FOLLOW_UP = Object.freeze({ decide: 0.9, askMore: 0.8 });
 
 /** A Score whose confidence is below this is genuinely unsure: read nothing from it. */
@@ -195,18 +160,11 @@ export const SCORE_CONFIDENCE_FLOOR = 0.5;
 /** The probability mass on one side of a Score boundary that settles it on that side. */
 export const SCORE_BOUNDARY_MASS = 0.7;
 
-/**
- * A plan vote's rubric criterion (S6): met when the Score mass at level 2 or above reaches {@link RUBRIC_MEET_MASS}, failed
- * when that mass is at most {@link RUBRIC_FAIL_MASS}, open between. These are the owner's orchestration cuts (accept at 0.90,
- * require absence at 0.10), so the rubric does not use the score floors above.
- */
+/** Plan-vote rubric mass (S6): orchestration cuts (>= 0.90 met, <= 0.10 failed, open between). */
 export const RUBRIC_MEET_MASS = 0.9;
 export const RUBRIC_FAIL_MASS = 0.1;
 
-/**
- * The steering plane's floor on a Choice, Score or Set answer by consequence: below it the answer is a
- * doubt and a pass becomes `gather_more`. Unmeasured.
- */
+/** Steering-plane confidence floor per consequence level (unmeasured); below it becomes `gather_more`. */
 export const CONSEQUENCE_MIN_CONFIDENCE: Readonly<Record<Consequence, number>> = Object.freeze({
 	low: 0.6,
 	medium: 0.75,
@@ -214,11 +172,7 @@ export const CONSEQUENCE_MIN_CONFIDENCE: Readonly<Record<Consequence, number>> =
 	critical: 0.9,
 });
 
-/**
- * The steering plane's per-checkpoint cuts, as live today. Unmeasured; named so the plane reads them
- * from here. The semantic outcome of JEV-004 and JEV-024 reads `completion_plausible` at 0.65; the
- * JEV-024 directive reads it at 0.75.
- */
+/** Steering-plane per-checkpoint cuts (unmeasured; JEV-004/024 semantic 0.65 vs directive 0.75). */
 export const STEERING_CUTS = Object.freeze({
 	/** JEV-004 directive: completion is plausible enough to propose a completion candidate. */
 	routeCompletionPlausible: 0.8,
@@ -232,24 +186,12 @@ export const STEERING_CUTS = Object.freeze({
 	transitionDirective: 0.75,
 	/** JEV-004 and JEV-024 semantic outcome: `completion_plausible`. */
 	outcomeCompletionPlausible: 0.65,
-	/**
-	 * JEV-001 `ambiguity_severity` at level 2 or more: this much Score mass on the adverse side flags it. A flag only
-	 * sends the pass to `gather_more`, the safe side, so the
-	 * pass needs more than half its mass clear of it. It is not {@link SCORE_BOUNDARY_MASS} (0.7, with a confidence
-	 * floor), which settles a side to act on; reading these flags at 0.7 would let a pass through on a 0.6 adverse mass.
-	 */
+	/** JEV-001 adverse Score mass at level >= 2: flags `gather_more` above 0.5 (stricter than 0.7 side-settle). */
 	scoreAdverseMass: 0.5,
 });
 
-/**
- * JEV-043 `duplicate_introduced`: at or above it the route stops and a repair task is added; below it the change
- * passes. There is no middle band. Unmeasured.
- */
+/** JEV-043 `duplicate_introduced` cut (unmeasured, no middle band): >= 0.6 stops route and adds repair task. */
 export const DUPLICATE_INTRODUCED_CUT = 0.6;
-
-// ---------------------------------------------------------------------------------------------------
-// Choice readers. They take a raw System One answer (`{ choice, confidence, probabilities }`), a
-// certificate answer (`{ choice, distribution }`) or an engine result (`{ selected, distribution }`).
 
 /** What a Choice lets code do with one option: act on it, leave it undecided, or rule it out. */
 export type ChoiceActReading = "act" | "unsure" | "not_this";
@@ -298,12 +240,7 @@ export function choiceRunnerUp(answer: unknown, option?: string): { option: stri
 	return best;
 }
 
-/**
- * Whether code may act on `option` (the selected option when omitted) at `risk`. `act` when P(option)
- * reaches the risk's floor and, where a margin applies, clears the runner-up by it; `not_this` when the
- * mass against the option is at least that floor; `unsure` otherwise, including an answer with no
- * probability. For `destructive`, `act` means start the confirmation step.
- */
+/** Whether code may act on `option` at `risk` (for `destructive`, `act` starts confirmation). */
 export function choiceAct(
 	answer: unknown,
 	option: string | undefined,
@@ -322,9 +259,6 @@ export function choiceAct(
 	}
 	return "act";
 }
-
-// ---------------------------------------------------------------------------------------------------
-// Score readers.
 
 /** Whether a Score settled on the side of a boundary that matters. */
 export type ScoreReading = "on_side" | "off_side" | "unsettled";
@@ -346,11 +280,7 @@ export function scoreBoundaryMass(answer: unknown, side: (level: number) => bool
 	return any ? mass : undefined;
 }
 
-/**
- * Confidence first, then the boundary: a Score below {@link SCORE_CONFIDENCE_FLOOR} decides nothing;
- * otherwise it is on the side when that side holds {@link SCORE_BOUNDARY_MASS}, off it when the other
- * side does, and unsettled between.
- */
+/** Confidence-first Score check: unsettled below floor, else compares side mass against {@link SCORE_BOUNDARY_MASS}. */
 export function scoreSettled(answer: unknown, side: (level: number) => boolean): ScoreReading {
 	const confidence = (answer as { confidence?: unknown } | undefined)?.confidence;
 	const value = typeof confidence === "number" ? confidence : (confidence as { value?: unknown } | undefined)?.value;

@@ -181,7 +181,7 @@ export function buildWorkerSystemPrompt(options: BuildWorkerSystemPromptOptions,
 		options.rolePrompt,
 		codeMode,
 		codeMode && tools.some((tool) => tool.name === "submit_report")
-			? "Finish with await tools.submit_report(report) inside execute."
+			? "Finish with await tools.submit_report({ status, summary, changes: [{ file, what }], findings: [{ summary, confidence }], checks: [...] }) inside execute."
 			: undefined,
 		snapshotModelGuidance(options),
 		"Apply the admitted context and owner preferences accompanying the task within the existing authority and tool grants.",

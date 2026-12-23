@@ -79,7 +79,7 @@ export type SessionWatchCaller =
 	  }
 	| { readonly kind: "worker"; readonly runtimeId: string };
 
-/** Whether `caller` holds watch `record`, to read or end it: a worker runtime its own; a turn a watch the session armed at the turn's authority or below, and a worker's only from an owner's turn. So a third party's run, or one opened from an owner channel, never reads or ends a watch an owner's turn armed, nor its plan. */
+/** True when `caller` may read or cancel `record` (never widens authority across owner/third-party boundaries). */
 export function callerHoldsWatch(record: SessionWatchRecord, caller: SessionWatchCaller): boolean {
 	if (caller.kind === "worker")
 		return record.armedBy.kind === "worker" && record.armedBy.runtimeId === caller.runtimeId;
@@ -100,13 +100,13 @@ export interface SessionWatchArmRequest {
 	readonly tellOwner?: boolean;
 	/** A `ci` watch on a commit CI was not known to run for when armed: its timeout is told to the armer, not the phone. */
 	readonly ciRunUnknown?: boolean;
-	/** When the call the host arms this after began, on `OWNER_STOP_CLOCK` (the host's own arming, `watch-auto-arm.ts`): an owner's stop applied here at or after then refuses it, since the stop ended the work that call belongs to, and the record keeps it, so a stop made before the arming and applied after it ends the watch. */
+	/** Call start time on `OWNER_STOP_CLOCK` for auto-armed watches so a concurrent owner stop refuses/ends it. */
 	readonly callStartedAt?: number;
 	/** The goal requirement the watch waits for: the goal's continuation waits on it while it is live. */
 	readonly forRequirement?: SessionWatchRequirement;
 	/** The entry the arming answers to, when read before the arming (the host's for a call it read later); else the session's latest. */
 	readonly served?: SessionWatchServed;
-	/** The session's tool call that arms it: a command's or page's check is admitted by the session's gate as its sub-call. A worker's arming has none, since the worker's own gate admitted the check before it asked. */
+	/** Arming tool call id for check admission; omitted for worker armings (already admitted by worker gate). */
 	readonly toolCallId?: string;
 	readonly parentToolName: string;
 }
@@ -149,6 +149,7 @@ export interface SessionWatchServiceDeps {
 		binding: SessionWatchRequirement,
 		condition: SessionWatchSource,
 		signal?: AbortSignal,
+		watchMeta?: { readonly watchId: string; readonly purpose?: string; readonly onFire: string },
 	): Promise<SessionWatchRequirement | undefined>;
 	/** Live routine watches an earlier build armed without the owner's words: they hold slots of the same bound. */
 	legacyAgentWatches(): number;
@@ -158,7 +159,7 @@ export interface SessionWatchServiceDeps {
 	workerRuntimeLive(runtimeId: string): boolean;
 	/** Tells the listener of every change of the session's worker runtimes. */
 	subscribeWorkers(listener: () => void): () => void;
-	/** Wakes the session with one parent input (steer mode); resolves once it is durable. `owed` is read under the transcript's lock right before the append: a wake no longer owed (the owner's stop settled it meanwhile) appends nothing and resolves `"settled"`. A host note ({@link SessionWatchService.noteSession}) carries no details. */
+	/** Deliver one steer parent input; resolves `"settled"` if `owed()` turns false under the lock. */
 	deliverToSession(
 		deliveryId: string,
 		content: string,
@@ -293,7 +294,7 @@ export class SessionWatchService implements WatchObservationStore {
 		return this.deps.ledger.get(watchId) !== undefined;
 	}
 
-	/** The owner's stop made at `stopAt` (a bot's): the watches the session armed by then end and the wakes they are owed are settled without a turn, a wake its transcript already carries (`carried`) marked by that input ({@link endWatchesArmedByStop}), and the host's notes on the session's calls begun by then that no run took yet are taken back from its queue ({@link SessionArmingNotes.endByStop}). A failure throws, with the ledger as it was. */
+	/** End watches armed by `stopAt` and settle their owed wakes without turning; takes back matching arming notes. */
 	endArmedByStop(stopAt: number, carried: (deliveryId: string) => boolean): { ended: number; settled: number } {
 		// Recorded before the ledger is touched: the owner stopped at `stopAt` whether or not the write succeeds, and a call
 		// begun by then arms nothing after it either way.
@@ -304,14 +305,14 @@ export class SessionWatchService implements WatchObservationStore {
 		return outcome;
 	}
 
-	/** Tells the session a note of the host's that asks for action: what it left unwatched for a worker's calls once the worker stopped reading its mailbox (`worker-host-tools.ts`). Delivered after the owed wakes and as they are: never appended while an owner's stop of the bot waits to be taken (tried again until it is), and no longer owed once a stop applied here ended the work of the call it follows (begun at `callStartedAt`, on `OWNER_STOP_CLOCK`). In memory, as the note was before: a restart does not tell it. */
+	/** Queue an in-memory host note delivered after owed wakes while no owner stop ended `callStartedAt`. */
 	noteSession(deliveryId: string, content: string, callStartedAt: number): void {
 		if (!this.active) return;
 		this.notes.set(deliveryId, { content, callStartedAt });
 		this.drain();
 	}
 
-	/** Tells the session the host's note on its own call begun at `callStartedAt` (`watch-auto-arm.ts`) through `steer` ({@link SessionArmingNotes}): held while an owner's stop of the bot waits, as a wake is, tried again with the wakes, and taken back from the session's queue by a stop applied here that ends the call's work; nothing is told of a call such a stop already ended. Resolves once the note is durable, or with nothing once a stop took it back or dropped it. */
+	/** Deliver or hold an auto-arming note for `callStartedAt`; resolves immediately if ended by an owner stop. */
 	tellArmingNote(callStartedAt: number, steer: () => SteeredMessage): Promise<void> {
 		if (this.stopEnded(callStartedAt)) return Promise.resolve();
 		const told = this.armingNotes.tell(callStartedAt, steer);
@@ -330,7 +331,7 @@ export class SessionWatchService implements WatchObservationStore {
 		return record && callerHoldsWatch(record, caller) ? view(record) : undefined;
 	}
 
-	/** Arms one watch. A command or page the session arms is admitted by the session's gate as a sub-call of the arming call (`watch-check-admission.ts`); a worker's was admitted by its own gate, and is admitted here under its scope and the session's authority together. The slots are counted again after the admission, just before the write. */
+	/** Arm one watch after admission checks and slot-limit enforcement (rechecked before commit). */
 	async arm(request: SessionWatchArmRequest, signal?: AbortSignal): Promise<SessionWatchView> {
 		this.check(signal);
 		this.requireRoom(request);
@@ -361,7 +362,11 @@ export class SessionWatchService implements WatchObservationStore {
 		try {
 			const binding =
 				request.forRequirement && this.deps.admitRequirementBinding
-					? await this.deps.admitRequirementBinding(request.forRequirement, admitted.condition, signal)
+					? await this.deps.admitRequirementBinding(request.forRequirement, admitted.condition, signal, {
+							watchId: request.watchId,
+							...(request.purpose === undefined ? {} : { purpose: request.purpose }),
+							onFire: request.onFire,
+						})
 					: request.forRequirement;
 			if (request.forRequirement && !binding)
 				this.deps.warnOwner(
@@ -495,6 +500,23 @@ export class SessionWatchService implements WatchObservationStore {
 	/** Whether a watch the session armed for itself, not a worker's, still waits (its deadline read included). */
 	ownLive(nowMs = this.deps.timers.now()): boolean {
 		return this.deps.ledger.list().some((record) => record.armedBy.kind !== "worker" && this.armed(record, nowMs));
+	}
+
+	/** Earliest remaining wait in milliseconds across live own watches, or undefined when none wait. */
+	ownLiveRemainingMs(nowMs = this.deps.timers.now()): number | undefined {
+		let earliest: number | undefined;
+		for (const record of this.deps.ledger.list()) {
+			if (record.armedBy.kind === "worker" || !this.armed(record, nowMs)) continue;
+			const remaining =
+				nowMs < record.expiresAt
+					? record.expiresAt - nowMs
+					: Math.max(
+							1,
+							(this.deadlineReads.get(record.incarnationId)?.since ?? nowMs) + GITHUB_WATCH_POLL_MS - nowMs,
+						);
+			if (earliest === undefined || remaining < earliest) earliest = remaining;
+		}
+		return earliest;
 	}
 
 	/** The incarnations of the session's own watches that ended: one not seen before fired, timed out or was cancelled. */
@@ -657,7 +679,7 @@ export class SessionWatchService implements WatchObservationStore {
 		return "fired";
 	}
 
-	/** Fires every live `ci` watch on a CI attempt's commit with that attempt's result, in one read and one write, and answers whether a watch the session armed (a worker's wakes reach the worker) holds that attempt's result as one its wake tells, so the root delivery of the same result would be the session's second copy of it (`HostEventSessionController`). Coverage is the record's own result, never a watch's liveness read at one instant and its firing made at another. A failed attempt's first failed job is read after the firing (`ciJobsAwaited`), and the wake waits for that read. The event says no time the attempt completed at, so a watch past its end time waiting for its deadline read is not fired by it: it carries the result, which its wake tells whether that read fires it or it times out. So a record holding a done reading of the attempt covers it whether it fired, timed out (its timed-out wake tells that reading) or still awaits its deadline read; a cancelled one wakes nobody and covers nothing. */
+	/** Fire live `ci` watches matching the event's commit in one commit and report whether a session watch covers it. */
 	claimCi(event: CiAttemptTerminalEvent): boolean {
 		const nowMs = this.deps.timers.now();
 		const onCommit = (record: SessionWatchRecord) =>

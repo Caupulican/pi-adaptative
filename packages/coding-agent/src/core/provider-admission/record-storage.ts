@@ -1,7 +1,12 @@
 import { existsSync, lstatSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { readDirectoryNamesIfPresentSync, readTextIfPresent, withFileLockSync } from "../util/atomic-file.ts";
+import {
+	atomicTemporaryOwnerPid,
+	readDirectoryNamesIfPresentSync,
+	readTextIfPresent,
+	withFileLockSync,
+} from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 
 export function safeSegment(value: string): string {
@@ -42,7 +47,30 @@ export function readProviderAdmissionRecord(path: string, malformed: "discard" |
 	try {
 		return JSON.parse(content) as unknown;
 	} catch {
-		if (malformed === "discard") rmSync(path, { force: true });
+		if (malformed === "discard") {
+			try {
+				rmSync(path, { force: true });
+			} catch {
+				// Best-effort cleanup of a corrupt record.
+			}
+		}
 		return undefined;
+	}
+}
+
+/** Remove orphaned atomic-write temporary files left behind by dead processes. */
+export function pruneOrphanedAtomicTempsSync(
+	directory: string,
+	isAlive: (pid: number) => boolean,
+	ownPid: number,
+): void {
+	for (const name of readDirectoryNamesIfPresentSync(directory)) {
+		const pid = atomicTemporaryOwnerPid(name);
+		if (pid === undefined || pid === ownPid || isAlive(pid)) continue;
+		try {
+			rmSync(join(directory, name), { force: true });
+		} catch {
+			// Best-effort cleanup of a crashed writer's temporary file.
+		}
 	}
 }

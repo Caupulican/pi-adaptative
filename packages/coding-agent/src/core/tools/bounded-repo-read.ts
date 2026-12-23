@@ -67,7 +67,9 @@ export async function executeBoundedRepoRead(operation: ReadOperation, input: Re
 	const paths = input.paths ?? [];
 	if (paths.length > 16) throw new Error("Bounded repo_read accepts at most 16 explicit paths");
 	if (["status", "diff", "show", "ls-files"].includes(input.action) && paths.length === 0)
-		throw new Error("Bounded repo_read requires explicit file or directory paths for this action");
+		throw new Error(
+			`Bounded repo_read requires explicit literal paths (minItems: 1; do not pass '.') for ${input.action} (required for status, diff, show, ls-files; optional for log and rev-parse).`,
+		);
 	for (const path of paths) {
 		const local = relative(runDir, resolve(runDir, path));
 		if (

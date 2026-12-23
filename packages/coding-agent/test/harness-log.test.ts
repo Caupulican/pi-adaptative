@@ -69,3 +69,35 @@ it("rotates before crossing the configured limit and prunes only managed segment
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("scopes role and agentId via withContext across async boundaries and bounds oversized agentId", async () => {
+	vi.stubEnv("PI_LOG_LEVEL", "info");
+	vi.stubEnv("PI_LOG_CATEGORIES", undefined);
+	const append = vi.fn<(batch: string, bytes: number) => void>();
+	harnessLog.configure({ append, role: "main" });
+	await harnessLog.withContext({ role: "worker", agentId: "w-1" }, async () => {
+		harnessLog.info("workers", "start");
+		await Promise.resolve();
+		harnessLog.info("workers", "after await");
+		harnessLog.withContext({ role: "verifier" }, () => {
+			harnessLog.info("workers", "nested");
+		});
+		harnessLog.withContext({ agentId: "x".repeat(2500) }, () => {
+			harnessLog.info("workers", "oversized");
+		});
+	});
+	harnessLog.info("workers", "outside");
+	harnessLog.flush();
+	const lines = append.mock.calls[0]![0].trimEnd()
+		.split("\n")
+		.map((line) => JSON.parse(line) as { msg: string; role: string; agentId?: string });
+	expect(lines.find((line) => line.msg === "start")).toMatchObject({ role: "worker", agentId: "w-1" });
+	expect(lines.find((line) => line.msg === "after await")).toMatchObject({ role: "worker", agentId: "w-1" });
+	expect(lines.find((line) => line.msg === "nested")).toMatchObject({ role: "verifier", agentId: "w-1" });
+	expect(lines.find((line) => line.msg === "oversized")).toMatchObject({
+		role: "worker",
+		agentId: "oversized-agent-id",
+	});
+	expect(lines.find((line) => line.msg === "outside")).toMatchObject({ role: "main" });
+	expect(lines.find((line) => line.msg === "outside")?.agentId).toBeUndefined();
+});

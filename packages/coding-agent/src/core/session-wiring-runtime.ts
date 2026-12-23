@@ -190,15 +190,7 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			...sessionHostLaneDeps(config),
 			getModelCapabilityProfile: () => this._getModelCapabilityProfile(),
 			emit,
-			notifyWorkerTerminalHandoff: (records) => {
-				for (const record of records) {
-					this._backgroundLanes.persistWorkerTerminalReport(
-						this._backgroundLanes.workerAgentIdForRecord(record),
-						record,
-					);
-				}
-				return this._terminalHandoffs.notifyWorkers(records);
-			},
+			notifyWorkerTerminalHandoff: (records) => this._terminalHandoffs.notifyWorkers(records),
 			routineScope: () => this._caps.routineScope,
 			sendUserMessage: (text, options) => this._deliverUserMessage(text, options),
 			ownerChannel: this.ownerChannel,
@@ -234,7 +226,9 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			aggregateUsageWindow: (window) => this._analytics.aggregateUsageWindow(window),
 			subscribeForegroundActivity: (listener) => this._foregroundRecovery.subscribeActivity(listener),
 			notifyParentSession: (customType, text, origin) =>
-				this._messageDelivery.steerSessionNotice(customType, text, origin?.parentWriteId),
+				customType === "worktree-sync-notice"
+					? this._messageDelivery.postSessionNotice(customType, text, origin?.parentWriteId)
+					: this._messageDelivery.steerSessionNotice(customType, text, origin?.parentWriteId),
 			...createWorkerMemoryAccess(() => this._memory),
 			getArtifactStore: () => this._getToolArtifactStore(),
 			...createWorkerSkillAccess(this._skillVault),
@@ -759,6 +753,14 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			flushOwnerItems,
 			sendCustomMessage: (message, options, lease) =>
 				this._messageDelivery.deliverCustomMessage(message, options, lease),
+			onBeforeCommitWorkerHandoff: (records) => {
+				for (const record of records) {
+					this._backgroundLanes.persistWorkerTerminalReport(
+						this._backgroundLanes.workerAgentIdForRecord(record),
+						record,
+					);
+				}
+			},
 			warn,
 			interposeWorkerDelivery: config.workerTerminalDelivery,
 		});
@@ -883,6 +885,7 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			ensureModelReady: (model) => this._localRuntimeController.ensureIsolatedModelReady(model),
 			addSpawnedUsage: (usage, opts) => this._analytics.addSpawnedUsage(usage, opts),
 			saveLearningDecisionSnapshot: (decision) => this._saveLearningDecisionSnapshot(decision),
+			getToolRecoveryLogger: () => this._toolRecoveryLogger,
 		});
 		this._reflectionTurnLifecycle = new ReflectionTurnLifecycle({
 			prompt: (text, options) => this._promptWithRuntimeLease(text, options),

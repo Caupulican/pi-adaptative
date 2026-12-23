@@ -17,7 +17,7 @@ import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bund
 import { evidencedAnswer } from "../src/core/system-one/answer-acceptance.ts";
 import type { SemanticDecisionEngine } from "../src/kernel/decision/engine.ts";
 import { createDecisionProgram } from "../src/kernel/decision/program.ts";
-import { knowledgeBoolean } from "../src/kernel/decision/thresholds.ts";
+import { knowledgeBoolean, knowledgeIdentityMatch } from "../src/kernel/decision/thresholds.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 
 it("requires sufficient evidence before accepting either answer at its inclusive threshold", () => {
@@ -187,6 +187,69 @@ it("requires the promised checkpoint, retains a completed judgment and fences an
 		expect(calls).toBe(3);
 	} finally {
 		store.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("applies knowledgeIdentityMatch distinct upper bound while keeping knowledgeBoolean strict", () => {
+	expect(knowledgeIdentityMatch(0.9, 0.9)).toBe(true);
+	expect(knowledgeIdentityMatch(0.25, 0.5)).toBe(false);
+	expect(knowledgeIdentityMatch(0.0, undefined)).toBe(false);
+	expect(knowledgeIdentityMatch(0.251, 1)).toBeUndefined();
+	expect(knowledgeIdentityMatch(0.899, 1)).toBeUndefined();
+	expect(knowledgeIdentityMatch(0.95, 0.899)).toBeUndefined();
+});
+
+it("reaps stale unclaimed started knowledge work and discards measured crashed attempts on read", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-knowledge-reap-"));
+	let nowMs = 1_000_000;
+	const clock = { now: () => nowMs };
+	const store = KnowledgeStore.open(dir, clock, (id) => id === "measured-crash");
+	const workId = "a".repeat(64);
+	const measuredId = "b".repeat(64);
+	const ownerId = "c".repeat(64);
+	const windowId = "d".repeat(64);
+	try {
+		const staleAttempt = store.work.attempt([{ id: workId, owner: ownerId, window: windowId, kind: "extraction" }]);
+		staleAttempt.admit("unmeasured-crash");
+		expect(store.work.reapStaleStarted()).toBe(0);
+		nowMs += 10 * 60_000;
+		expect(store.work.reapStaleStarted()).toBe(1);
+		expect(store.work.read(workId)).toBeUndefined();
+
+		const measuredAttempt = store.work.attempt([
+			{ id: measuredId, owner: ownerId, window: windowId, kind: "grounding" },
+		]);
+		measuredAttempt.admit("measured-crash");
+		// Interrupted started work refuses automatic replay even when its usage receipt is known; only settle() or 10m reap clears it.
+		expect(() => store.work.read(measuredId)).toThrow(KnowledgeWorkUnresolved);
+		measuredAttempt.settle();
+		expect(store.work.read(measuredId)).toBeUndefined();
+	} finally {
+		store.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("keeps an unmeasured follow-up request unresolved across restart when the first request was measured", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-knowledge-multi-crash-"));
+	const workId = "e".repeat(64);
+	const ownerId = "c".repeat(64);
+	const windowId = "d".repeat(64);
+	const hasReceipt = (id: string) => id === "r1-measured" || id === "r3-measured";
+	let store: KnowledgeStore | undefined = KnowledgeStore.open(dir, undefined, hasReceipt);
+	try {
+		const attempt = store.work.attempt([{ id: workId, owner: ownerId, window: windowId, kind: "extraction" }]);
+		attempt.admit("r1-measured");
+		attempt.admit("r2-unmeasured");
+		attempt.admit("r3-measured");
+		store.close();
+		store = undefined;
+		// Restart without in-process unmeasuredInProcess state.
+		store = KnowledgeStore.open(dir, undefined, hasReceipt);
+		expect(() => store!.work.read(workId)).toThrow(KnowledgeWorkUnresolved);
+	} finally {
+		store?.close();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

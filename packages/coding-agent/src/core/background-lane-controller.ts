@@ -188,7 +188,6 @@ export type { SessionChannelsView } from "./channels/session-channels.ts";
 export { clampLaneMaxUsd } from "./research/lane-model-resolver.ts";
 
 export class BackgroundLaneController implements WorkerAgentControlPort {
-	/** The session's registered channel providers, their admission and reply routing. */
 	readonly channels: SessionChannels;
 	private readonly _laneRecordListeners = new IndependentObserverSet<(records: readonly LaneRecord[]) => void>();
 	private _laneRecordsNotifyQueued = false;
@@ -885,10 +884,10 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	synchronizeGoalState(goal: GoalState): void {
 		if (this._workers) this._workers.synchronizeGoalState(goal);
 		else {
-			const lifecycle = this._orchestrationCore.existing()?.lifecycle;
-			const changed = lifecycle?.synchronizeGoalState(goal);
+			const changed = this._orchestrationCore.existing()?.lifecycle?.synchronizeGoalState(goal);
 			if (this._workerLifecycle && changed?.length) this._replayPendingTerminals(this._workerLifecycle, () => true);
 		}
+		this._routines.noteGoalChanged(goal);
 		this._planExecutor?.reconsider();
 	}
 
@@ -1266,6 +1265,9 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	retireWorkerAgent(...args: Parameters<WorkerAgentControlPort["retireWorkerAgent"]>) {
 		return this._agentControl().retireWorkerAgent(...args);
 	}
+	awaitRetiredLaneRelease(agentId: string) {
+		return this._workers?.awaitRetiredLaneRelease(agentId) ?? Promise.resolve(undefined);
+	}
 
 	resolveWorkerAgentLane(agentId: string, scope?: WorkerAgentControlScope): WorkerAgentLaneResolution | undefined {
 		return this._agentControl().resolveWorkerAgentLane?.(agentId, scope);
@@ -1313,7 +1315,6 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this._agentControl().broadcastWorkerAgentMessage(agentIds, message, options);
 	}
 
-	/** Run one worker immediately; used by focused integrations and tests. */
 	async runWorkerDelegationOnce(
 		request: WorkerDelegationRequest,
 		onStarted?: (record: LaneRecord) => void,
@@ -1466,8 +1467,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			isForegroundBusy: () => this.deps.isForegroundBusy(),
 			subscribeForegroundActivity: (listener) => this.deps.subscribeForegroundActivity(listener),
 			settings: () => this.deps.getSettingsManager().getActAheadSettings(),
-			// Acting ahead never builds the worker ledger to look for a failure: host events exist only once a host-event
-			// session built it, and an unfinished episode builds it through `workers` to finish.
+			// Acting ahead never builds the worker ledger to look for a failure; host events only exist once built.
 			hostEvents: {
 				feed: () => (this._workerLifecycle ? this._hostEventFeed().feed() : { events: [], replayGaps: "" }),
 				subscribe: this._hostEventFeed().subscribe,
@@ -1621,7 +1621,6 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return !!this._workers || !!this._workerLifecycle || accessExistingWorkerStore(this._orchestrationStoreDir);
 	}
 
-	/** The session's orchestration event store directory, in the session's orchestration home. */
 	private readonly _orchestrationStoreDir = () =>
 		orchestrationEventStoreDir(this.deps.getOrchestrationHome(), this.deps.getSessionId());
 

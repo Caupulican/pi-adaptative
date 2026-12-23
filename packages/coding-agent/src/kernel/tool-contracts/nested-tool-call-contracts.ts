@@ -4,6 +4,7 @@
  */
 import type { ImageContent } from "@caupulican/pi-ai";
 import type { AgentTool, AgentToolResult, ExecutionContext, ExecutionPathAuthority } from "../index.ts";
+import type { VerificationRecord } from "../verification-obligations.ts";
 
 /**
  * What a sub-call is made for, named to the operator when the call is held: the check a watch would make, by the watch
@@ -102,6 +103,10 @@ export type NestedCallStatus = "ok" | "error" | "refused";
 export interface NestedOutputEvidence<TProducer = unknown> {
 	/** Host result before the reporting hook; not projected to the script. */
 	verifiedCheck?: boolean;
+	/** Host-verified record captured before result hooks; dropped if a hook mutates it. */
+	piVerification?: VerificationRecord;
+	/** Bounded, secret-redacted output excerpt for shell/script inner calls. */
+	outputExcerpt?: string;
 	producer?: TProducer;
 	data?: Record<string, unknown>;
 	readContinuation?: string;

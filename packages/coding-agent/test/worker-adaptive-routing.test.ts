@@ -624,3 +624,40 @@ it("filters expert outcomes by their recorded worker role before applying the re
 	expect(await store.getOutcomes({ role: "absent" })).toEqual([]);
 	expect(await store.getOutcomes()).toEqual([reviewer, implementer]);
 });
+
+it("skips E14 and E15 for non-model blockers and asks the owner at E18", () => {
+	const base: LadderFacts = {
+		scope: "lane",
+		nodeId: "task",
+		status: "blocked",
+		blocker: "worker_reported_blocker",
+		coverage: {
+			required: ["r1"],
+			covered: [],
+			uncovered: [{ id: "r1", reason: "not_met" }],
+		},
+		writeCapable: false,
+		modelRef: "harness/primary",
+		thinking: "low",
+		thinkingLevels: { supportedLevels: ["low", "high"] },
+		modelBound: false,
+		candidates: [{ modelRef: "harness/fallback" }],
+		triedModelRefs: [],
+		escalations: [],
+		settings: { enabled: true, maxRungs: 2 },
+		executor: true,
+		hostCheckable: [],
+		budgetLeft: true,
+	};
+	for (const blocker of [
+		"worker_reported_blocker",
+		"external_unavailable",
+		"result_unverifiable",
+		"unclassified",
+	] as const) {
+		const decision = decideNextAction({ ...base, blocker });
+		expect(decision.nextAction.kind).toBe("ask_owner");
+		expect(decision.exit).toBe("E18");
+		expect(decision.trace).toEqual(expect.arrayContaining(["E14:non_model_blocker", "E15:non_model_blocker", "E18"]));
+	}
+});

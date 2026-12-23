@@ -42,7 +42,7 @@ export const bashSchema = Type.Object({
 	timeout: Type.Optional(
 		Type.Number({
 			maximum: MAX_COMMAND_TIMEOUT_SECONDS,
-			description: `Wall-clock timeout in seconds, not milliseconds. Default ${DEFAULT_COMMAND_TIMEOUT_SECONDS} (${MAX_COMMAND_TIMEOUT_SECONDS} for a background run); also bounds commands that keep producing output.`,
+			description: `Wall-clock timeout in seconds (not milliseconds), max ${MAX_COMMAND_TIMEOUT_SECONDS}. Default ${DEFAULT_COMMAND_TIMEOUT_SECONDS} (${MAX_COMMAND_TIMEOUT_SECONDS} for a background run); also bounds commands that keep producing output.`,
 		}),
 	),
 	background: Type.Optional(

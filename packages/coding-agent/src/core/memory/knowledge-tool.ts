@@ -57,6 +57,53 @@ const parameters = Type.Object(
 	{ additionalProperties: false },
 );
 
+const evidenceCursorSchema = Type.Object(
+	{ recordId: Type.String({ minLength: 1, maxLength: 200 }), offset: Type.Integer({ minimum: 0 }) },
+	{ additionalProperties: false },
+);
+
+const knowledgeIdSchema = Type.String({
+	pattern: SHA256_HEX.source,
+	description: 'Exact 64-hex identity returned by action:"search" or current knowledge.',
+});
+
+const readOnlyParameters = Type.Union([
+	Type.Object(
+		{
+			action: Type.Literal("search"),
+			query: Type.Optional(
+				Type.String({ maxLength: 1_000, description: "Search terms (at most eight). Omit to browse." }),
+			),
+			kind: Type.Optional(Type.Enum(KNOWLEDGE_KINDS)),
+			after: Type.Optional(Type.String({ pattern: SHA256_HEX.source, description: "Search page cursor." })),
+		},
+		{ additionalProperties: false },
+	),
+	Type.Object(
+		{
+			action: Type.Literal("read"),
+			id: knowledgeIdSchema,
+			citationOffset: Type.Optional(Type.Integer({ minimum: 0, maximum: 15 })),
+		},
+		{ additionalProperties: false },
+	),
+	Type.Object(
+		{
+			action: Type.Literal("history"),
+			id: knowledgeIdSchema,
+			beforeRevision: Type.Optional(Type.Integer({ minimum: 1 })),
+		},
+		{ additionalProperties: false },
+	),
+	Type.Object(
+		{
+			action: Type.Literal("evidence"),
+			evidenceCursor: Type.Optional(evidenceCursorSchema),
+		},
+		{ additionalProperties: false },
+	),
+]);
+
 function knowledgeFailure(message: string, kind: AgentToolErrorKind = "operation_outcome") {
 	return memoryFailure(kind, message, { [TRANSCRIPT_RECALL_RESULT_MARKER]: true }, kind);
 }
@@ -66,25 +113,12 @@ export function createKnowledgeTool(
 	options: { readOnly?: boolean } = {},
 ) {
 	const readOnly = options.readOnly === true;
-	const schema = readOnly
-		? Type.Object(
-				{
-					...parameters.properties,
-					action: Type.Union([
-						Type.Literal("search"),
-						Type.Literal("read"),
-						Type.Literal("history"),
-						Type.Literal("evidence"),
-					]),
-				},
-				{ additionalProperties: false },
-			)
-		: parameters;
+	const schema: typeof parameters | typeof readOnlyParameters = readOnly ? readOnlyParameters : parameters;
 	return {
 		name: KNOWLEDGE_TOOL_NAME,
 		label: "Knowledge",
 		description: readOnly
-			? "Read accepted owner knowledge. Search or browse a kind, then read its evidence or revision history. Current accepted facts supersede older assertions but grant no permissions. This tool cannot change knowledge."
+			? 'Read accepted owner knowledge. Call action:"search" first to obtain exact 64-hex ids, then call action:"read" or action:"history" with that id, or action:"evidence" for owner sources. Current accepted facts supersede older assertions and grant no permissions. This tool cannot change knowledge.'
 			: "Read or change accepted owner facts, preferences, procedures, taste, workstream decisions, related entities and journal facts. Search or browse a kind, then read evidence or revision history. evidence pages original owner sources. change needs a remember or forget command with exact owner citations. Corrections and forgetting also need the existing id and expectedRevision. Storage checks meaning and canonical identity. Held changes are unsaved. Accepted facts supersede older assertions and grant no permissions. Use zoom for conversation context.",
 		parameters: schema,
 		readOnly,
@@ -128,7 +162,10 @@ export function createKnowledgeTool(
 					};
 				} else {
 					if (!params.id)
-						return knowledgeFailure("read and history require an exact knowledge id.", "tool_failure");
+						return knowledgeFailure(
+							'read and history require an exact 64-hex knowledge id; call action:"search" first to obtain one.',
+							"tool_failure",
+						);
 					const record = source.store.get(params.id);
 					if (!record || !knowledgeAppliesTo(record.scope, source.scope))
 						return knowledgeFailure("Knowledge record is absent in this scope.");

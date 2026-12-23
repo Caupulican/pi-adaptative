@@ -281,15 +281,9 @@ export interface GoalToolDetails {
 	messageEntryId?: string;
 	/** Set on 'grant_edge' when a narrow toolkit operation scope was resolved and granted. */
 	scopeKey?: string;
-	/** Set on 'dispatch_worker' when a worker lane actually started; mirrors the requirement's
-	 * new `boundLaneId`. The in-process route by default, or a real persistent collaboration lane when
-	 * `dispatchTarget:"collaboration"` was selected and routed -- see {@link GoalToolDependencies.dispatchCollaborationWorker}. */
+	/** Set on 'dispatch_worker' when a worker lane started; mirrors `boundLaneId`. */
 	dispatchedLaneId?: string;
-	/** Set on 'dispatch_worker' when no worker was dispatched: a wired dependency declined (e.g. worker
-	 * delegation disabled, already at capacity, or an honest collaboration skip reason -- see
-	 * {@link GoalToolDependencies.dispatchCollaborationWorker}), or the indeterminate-binding guard refused a
-	 * re-dispatch against an already-bound requirement (`requirement_already_bound`/`bound_lane_indeterminate`).
-	 * The binding is recorded (or, for a guard refusal, left exactly as it was) with no NEW laneId. */
+	/** Set on 'dispatch_worker' when no worker started (declined dependency or indeterminate-binding guard). */
 	dispatchSkipReason?: string;
 	/** Set on a completion that reran requirement checks: how many passed and failed in this call. A receipt key, so it survives the retention stub that replaces the (large) goal state. */
 	piReceipts?: { requirementChecks: GoalCheckRuns };
@@ -330,11 +324,11 @@ export interface GoalToolDependencies extends GoalCompletionSources {
 	): GoalCompletionPresentation | undefined;
 	/** Clock injection for deterministic tests. */
 	now?: () => string;
-	/** Read persisted worker claim snapshots (keyed by `WorkerClaim.requestId`, which is the same id as the dispatching lane's laneId), for validating kind:"worker" evidence refs. See {@link getLaneRecords}. A matching claim that is `parentReviewRequired && !parentReviewedAt` verifies `false` -- an unreviewed worker completion must never ungate goal completion through the existing verified/complete gate. */
+	/** Read persisted worker claim snapshots keyed by `WorkerClaim.requestId` (matching `laneId`). */
 	getWorkerClaimSnapshots?: () => readonly WorkerClaim[];
-	/** The durable task runtime, read with {@link getWorkerClaimSnapshots} to decide whether an accepted, reviewed worker result covers a requirement, so `dispatch_worker` counts a covered dependency as met. */
+	/** Durable task runtime snapshot paired with worker claims for dependency coverage. */
 	getTaskRuntimeSnapshot?: () => TaskRuntimeProjection | undefined;
-	/** Tool-layer side effect for a 'dispatch_worker' action when `dispatchTarget` is 'in_process' (the default) or when {@link dispatchCollaborationWorker} is not wired: dispatches a real in-process worker lane for the given requirement and returns the resulting laneId to bind onto it. When the dependency is present but the underlying delegation starter declines (disabled, already at capacity, etc.), return `{ skipReason }` instead of a laneId -- a real, non-silent skip that the tool response surfaces, distinct from this dependency being altogether unwired (`undefined` dep, or the dep returning `undefined`), which records the binding attempt structurally with no laneId (a no-op). */
+	/** Dispatches an in-process worker lane; returns `{ laneId }`, `{ skipReason }`, or `undefined` if unwired. */
 	startWorkerDelegation?: (
 		args: {
 			requirementId: string;
@@ -345,7 +339,7 @@ export interface GoalToolDependencies extends GoalCompletionSources {
 		| { laneId?: string; skipReason?: string }
 		| undefined
 		| Promise<{ laneId?: string; skipReason?: string } | undefined>;
-	/** Tool-layer side effect for a 'dispatch_worker' action when `input.dispatchTarget === "collaboration"`: dispatches a REAL persistent collaboration worker via the pi_collaboration extension's `fire_task` action (core invokes the same tool call the model would make; no faked launch or laneId -- see `collaboration-dispatch.ts`'s `dispatchCollaborationWorker`). Selected ONLY when BOTH `input.dispatchTarget === "collaboration"` AND this dependency is present; otherwise the EXISTING {@link startWorkerDelegation} in-process path runs, byte-identical to before this field existed. The honest skip-reason vocabulary this can return: `collaboration_extension_not_loaded`, `collaboration_dispatch_failed`, `collaboration_dispatch_incomplete`, `lane_correlation_failed`, `worktree_create_failed` (worktree-sync is enabled but the lane-first `create_lane` call was refused -- e.g. max lanes reached -- so no fire_task call was ever attempted), `worker_capability_insufficient:reason=...;class=...;contextWindow=...` (the model the child will resolve is sub-full class, has an undeclared context window, does not declare or prove a native tool-call path, or is demoted off it -- see `model-capability.ts`'s `evaluateLaneWorkerModelRefusal`; the goal result is then a blocked outcome, never a success. This is the parent's best-effort check, refused before any lane/pane side effect -- the dispatched child still refuses authoritatively at its own startup regardless, and reports that refusal as a blocked turn). */
+	/** Dispatches a persistent collaboration worker when `dispatchTarget === "collaboration"`. */
 	dispatchCollaborationWorker?: (
 		args: {
 			requirementId: string;
@@ -599,29 +593,24 @@ export function describeCompletionRejection(
 function goalExecutionError(
 	action: GoalToolDetails["action"],
 	message: string,
-	state: GoalState | undefined,
+	state?: GoalState,
 ): { content: Array<{ type: "text"; text: string }>; details: GoalToolDetails; isError: true } {
 	return {
 		content: [{ type: "text", text: `goal ${action} failed: ${message}` }],
-		details: { action, applied: false, error: message, state },
+		details: { action, applied: false, error: message, ...(state !== undefined ? { state } : {}) },
 		isError: true,
 	};
 }
 
-/** The model declares that the operator's words grant an edge class. Prose cannot widen authority: the quote must resolve verbatim to a user message on the branch (the provenance check goal evidence uses), and the grant is recorded on the session, where the edge reads it. */
-/** The owner extended the goal's scope mid-run ("llama-cpp too"). The objective is extended only on the owner's own complete message, verified on the active branch, and that message is recorded as the amendment's provenance; completion then judges the amended scope instead of the old one. */
+/** Extend an active goal's objective only from a verbatim owner message verified on the active branch. */
 async function executeAmendGoal(
 	input: GoalToolInput,
 	deps: GoalToolDependencies,
 	now: () => string,
 	signal?: AbortSignal,
 ): Promise<{ content: { type: "text"; text: string }[]; details: GoalToolDetails; isError?: boolean }> {
-	const fail = (error: string) => ({
-		content: [{ type: "text" as const, text: `goal amend_goal failed: ${error}` }],
-		details: { action: "amend_goal" as const, applied: false, error },
-		isError: true,
-	});
 	const state = deps.getGoalState();
+	const fail = (error: string) => goalExecutionError("amend_goal", error, undefined);
 	if (!state || !isGoalExecutionActive(state.status)) return fail("there is no active goal to amend.");
 	const userGoal = input.userGoal?.trim() ?? "";
 	if (!userGoal) return fail("userGoal must state the amended objective.");
@@ -700,40 +689,24 @@ function executeGrantEdge(
 ): { content: { type: "text"; text: string }[]; details: GoalToolDetails; isError?: boolean } {
 	const edgeClass = input.edgeClass;
 	const quote = input.quote?.trim() ?? "";
-	const fail = (error: string) => ({
-		content: [{ type: "text" as const, text: `goal grant_edge failed: ${error}` }],
-		details: { action: "grant_edge" as const, applied: false, error },
-		isError: true,
-	});
+	const fail = (error: string) => goalExecutionError("grant_edge", error, undefined);
 	if (!edgeClass || !isEdgeClass(edgeClass)) return fail(`edgeClass must be one of ${EDGE_CLASSES.join(", ")}.`);
 
 	const hasToolkitScript = input.toolkitScript !== undefined;
 	const hasToolkitArgs = input.toolkitArgs !== undefined;
-
-	if ((hasToolkitScript || hasToolkitArgs) && edgeClass !== "toolkit.script") {
+	if ((hasToolkitScript || hasToolkitArgs) && edgeClass !== "toolkit.script")
 		return fail("toolkitScript and toolkitArgs selectors are only valid for edgeClass 'toolkit.script'.");
-	}
-
 	const trimmedScript = input.toolkitScript?.trim();
-	if (hasToolkitScript && (!trimmedScript || trimmedScript.length === 0)) {
-		return fail("toolkitScript cannot be empty.");
-	}
-
-	if (hasToolkitArgs && !trimmedScript) {
-		return fail("toolkitArgs requires toolkitScript to be specified.");
-	}
-
+	if (hasToolkitScript && !trimmedScript) return fail("toolkitScript cannot be empty.");
+	if (hasToolkitArgs && !trimmedScript) return fail("toolkitArgs requires toolkitScript to be specified.");
 	let scopeKey: string | undefined;
 	if (trimmedScript) {
-		if (!deps.resolveToolkitScriptScope) {
+		if (!deps.resolveToolkitScriptScope)
 			return fail(
 				"resolveToolkitScriptScope is unavailable in this session; cannot resolve narrow toolkit scope without host port.",
 			);
-		}
 		const resolvedScope = deps.resolveToolkitScriptScope(trimmedScript, input.toolkitArgs ?? []);
-		if ("error" in resolvedScope) {
-			return fail(resolvedScope.error);
-		}
+		if ("error" in resolvedScope) return fail(resolvedScope.error);
 		scopeKey = resolvedScope.scopeKey;
 	}
 
@@ -866,24 +839,12 @@ export function createGoalToolDefinition(deps: GoalToolDependencies): GoalToolDe
 			}
 			// A start carries what the turn grants it: the owner's token budget (null drops the model's) and owner source.
 			const grant = input.action === "start" ? deps.authorizeStart?.(input) : undefined;
-			if (typeof grant === "string") {
-				return {
-					content: [{ type: "text", text: `goal start failed: ${grant}` }],
-					details: { action: "start", applied: false, error: grant },
-					isError: true,
-				};
-			}
+			if (typeof grant === "string") return goalExecutionError("start", grant, undefined);
 			const normalizedInput =
 				typeof grant?.tokenBudget === "number" ? { ...input, tokenBudget: grant.tokenBudget } : { ...input };
 			if (grant?.tokenBudget === null) delete normalizedInput.tokenBudget;
 			const mapped = toGoalAction(normalizedInput, grant?.ownerSourceId);
-			if ("error" in mapped) {
-				return {
-					content: [{ type: "text" as const, text: `goal ${input.action} failed: ${mapped.error}` }],
-					details: { action: input.action, applied: false, error: mapped.error },
-					isError: true,
-				};
-			}
+			if ("error" in mapped) return goalExecutionError(input.action, mapped.error, undefined);
 
 			if (mapped.action === "add_requirement") {
 				const standing = deps.getGoalState();
@@ -891,7 +852,12 @@ export function createGoalToolDefinition(deps: GoalToolDependencies): GoalToolDe
 					signal = objectiveExecutionSignal(deps, goalObjectiveId(standing.goalId), signal);
 					signal?.throwIfAborted();
 					const refusal = await deps.admitWork?.(
-						{ objective: mapped.text, standingObjective: standing.userGoal },
+						{
+							objective: mapped.text,
+							standingObjective: standing.userGoal,
+							standingOwnerSourceId: standing.ownerSourceId,
+							standingAmendmentEntryId: standing.amendmentOwnerEntryId,
+						},
 						signal,
 					);
 					if (refusal) return goalExecutionError(input.action, refusal, standing);
@@ -909,13 +875,7 @@ export function createGoalToolDefinition(deps: GoalToolDependencies): GoalToolDe
 			let action: GoalAction = mapped;
 			if ((action.action === "add_requirement" || action.action === "set_requirement_check") && action.check) {
 				const violation = deps.admitRequirementCheck(action.check);
-				if (violation) {
-					return {
-						content: [{ type: "text" as const, text: `goal ${input.action} failed: ${violation}` }],
-						details: { action: input.action, applied: false, error: violation },
-						isError: true,
-					};
-				}
+				if (violation) return goalExecutionError(input.action, violation, undefined);
 			}
 			const evidenceState = action.action === "add_evidence" ? deps.getGoalState() : undefined;
 			let evidenceFailureReason: string | undefined;
@@ -951,21 +911,13 @@ export function createGoalToolDefinition(deps: GoalToolDependencies): GoalToolDe
 					uri,
 				};
 			}
-			// Honest dispatch reporting: distinguish "dispatched" (laneId), "declined" (skipReason --
-			// the dependency IS wired but the underlying delegation starter refused, e.g. disabled or
-			// already at capacity), and "unwired" (no dependency at all) -- never collapse a real
-			// decline into a silent no-laneId no-op indistinguishable from the dep being absent.
+			// Distinguish dispatched (laneId), declined (skipReason), and unwired dispatch deps.
 			let dispatchNote: string | undefined;
 			let dispatchSkipReason: string | undefined;
-			// Indeterminate-binding dedupe guard: checked BEFORE any dispatch side effect, for BOTH
-			// routes. A requirement already bound to a lane that is either still live (a plain
-			// duplicate) or whose liveness/outcome cannot be determined at all (for example, a legacy
-			// snapshot with no lane record or worker result) must never be
-			// re-dispatched silently; only a CONFIRMED terminal outcome allows a legitimate retry.
+			// Refuse re-dispatch while bound lane is live or indeterminate (only confirmed terminal allows retry).
 			let dispatchGuardRefused = false;
 			if (action.action === "dispatch_worker") {
-				// Captured into a `const` so the "dispatch_worker" narrowing survives into the closures
-				// below -- TS does not narrow a `let`-bound outer variable across a callback boundary.
+				// Capture into `const` so TS keeps the "dispatch_worker" narrowing inside closures.
 				const dispatchAction = action;
 				const boundRequirement = deps
 					.getGoalState()
@@ -1049,11 +1001,9 @@ export function createGoalToolDefinition(deps: GoalToolDependencies): GoalToolDe
 				}
 			}
 
-			// Parallel evidence may extend the same goal while verification waits. Rebase only across
-			// those additions; replacements and other transitions still invalidate the observation.
+			// Rebase only across parallel evidence additions; replacements still invalidate.
 			const latest = deps.getGoalState();
-			// Requirement checks the completion below reruns: every outcome of that completion reports them,
-			// so the runs are a mechanical receipt the end-of-turn claim check can read.
+			// Report rerun checks as a receipt so the end-of-turn claim check can read them.
 			let checkRuns: GoalCheckRuns | undefined;
 			let completionAdvisories: FinalCompletionVerdict["advisories"];
 			// What the proof sheet of a completion this call makes reads: the account and the files the completion saw.
@@ -1091,20 +1041,13 @@ export function createGoalToolDefinition(deps: GoalToolDependencies): GoalToolDe
 						)
 					: undefined;
 			let nextState: GoalState;
-			// The action the response summarizes: a combined add_evidence + satisfy reads as the
-			// satisfy it performed, so the requirement-linked task-step nudge still reaches the model.
+			// Combined add_evidence + satisfy summarizes as the satisfy it performed.
 			let summaryAction: GoalAction = action;
 			if (action.action === "dispatch_worker" && dispatchGuardRefused) {
-				// Short-circuit: the guard refused before any dispatch attempt -- never call
-				// applyGoalAction for this turn, so the requirement's existing `boundLaneId` is
-				// preserved exactly as-is rather than clobbered to `undefined` by the reducer's
-				// unconditional `boundLaneId: event.laneId` write (goal-state.ts's dispatch_worker case).
-				// `current` is guaranteed defined here: the guard only refuses when a requirement with
-				// a `boundLaneId` was found on it.
+				// Short-circuit so the reducer does not overwrite the existing boundLaneId with undefined.
 				nextState = current as GoalState;
 			} else {
-				// Checked requirements are proven by the harness rerunning their checks, never by the
-				// agent's account: every result is recorded as check evidence before anything is judged.
+				// Checks are rerun by the harness and recorded before completion is judged.
 				if (action.action === "complete" && current && isGoalExecutionActive(current.status)) {
 					const proven = await proveGoalRequirementChecks(current, deps, now, signal);
 					checkRuns = proven.runs;
@@ -1127,9 +1070,7 @@ export function createGoalToolDefinition(deps: GoalToolDependencies): GoalToolDe
 					return withCheckRuns(refusal(input.action, result.error, current));
 				}
 				if (result.state.status === "completed") {
-					// One place for every model-driven completion: goal `complete`, `increment` with nothing left to
-					// satisfy and update_goal `complete` all end here. The refusal returns before saveGoalState, so the
-					// goal (an increment included) stays exactly as it was, and the repeated call is admitted at once.
+					// Hold every model-driven completion before saveGoalState until the noticed-items rule is loaded.
 					const ruleRefusal = deps.getCompletionRuleRefusal?.(toolCallId);
 					if (ruleRefusal) {
 						return withCheckRuns({
@@ -1187,8 +1128,7 @@ export function createGoalToolDefinition(deps: GoalToolDependencies): GoalToolDe
 							let evidence: GoalCompletionEvidence | undefined;
 							let evidenceUnavailable: string | undefined;
 							try {
-								// A replay is retained too (no System One cost): a code-only refusal between the judgment and
-								// its replay changes the fingerprint, and nothing would carry the earlier retention forward.
+								// Retain replays too so a code-only refusal cannot drop the earlier retention.
 								evidence = deps.retainCompletionEvidence?.(toolCallId, completionDecision);
 							} catch (error) {
 								evidenceUnavailable =
@@ -1349,8 +1289,7 @@ export function createGoalToolDefinition(deps: GoalToolDependencies): GoalToolDe
 					...(action.action === "dispatch_worker" && action.laneId ? { dispatchedLaneId: action.laneId } : {}),
 					...(action.action === "dispatch_worker" && !action.laneId ? { dispatchSkipReason } : {}),
 				},
-				// A worker refused for its model's capability is a blocked outcome, never a success: the
-				// requirement stays unbound and the granular reason reaches the model verbatim.
+				// Model capability refusal is a blocked outcome, never a success.
 				...(dispatchSkipReason?.startsWith(WORKER_CAPABILITY_INSUFFICIENT_SKIP_REASON)
 					? { isError: true as const, errorKind: "operation_outcome" as const }
 					: {}),
@@ -1373,8 +1312,7 @@ export function createGoalLifecycleToolDefinitions(
 		neverDefer: true,
 		parameters: createGoalSchema,
 		async execute(toolCallId, input: Static<typeof createGoalSchema>, signal, onUpdate, context) {
-			// All or nothing: a check the goal could never run refuses the whole call before the goal
-			// exists, instead of leaving a started goal holding only the requirements before it.
+			// All or nothing: refuse before creating the goal if any check cannot run.
 			for (const requirement of input.requirements ?? []) {
 				if (typeof requirement === "string" || !requirement.check) continue;
 				const violation = options.admitRequirementCheck(requirement.check);

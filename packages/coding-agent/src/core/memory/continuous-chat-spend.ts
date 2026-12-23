@@ -35,13 +35,9 @@ import {
 	type SpendState,
 } from "./continuous-chat-spend-recovery.ts";
 
-/** What the chat's background summaries may spend per day on metered (API) models when the setting is unset. */
 export const DEFAULT_CONTINUOUS_CHAT_COMPACTION_MAX_USD_PER_DAY = 10;
 export const CONTINUOUS_CHAT_ACCOUNTING_COOLDOWN_MS = DEFAULT_RETRY_POLICY.maxDelayMs;
-
 export type ContinuousChatUnresolvedReason = "unknown_usage" | "abandoned_claim" | "pending_ack";
-
-/** Milliseconds of cooldown (zero admits work), or a live request holding the physical slot. */
 export type ContinuousChatAccountingWait = number | "in-flight";
 
 export interface ContinuousChatUnresolvedCircuit {
@@ -65,23 +61,17 @@ const MAX_SCOPE_PENDING_CANCELS = 256;
 const MAX_SCOPE_PENDING_CANCEL_BYTES = 64 * 1024;
 const ZERO_TOKEN = "00000000-0000-0000-0000-000000000000";
 const LEGACY_CANCEL_SCOPE = "__legacy__";
-
 function serializeScopeCancels(entries: readonly PendingCancel[]): string {
 	return JSON.stringify({ version: 1, entries });
 }
 
-/** A physical request is already outstanding, or its accounting is cooling down. */
 export class ContinuousChatAccountingBusy extends Error {}
-
-/** A dead physical request has no safely reconciled usage evidence. */
 export class ContinuousChatAccountingUnresolved extends Error {
 	constructor() {
 		super("Memory summaries wait for an earlier request's usage receipt to be reconciled.");
 		this.name = "ContinuousChatAccountingUnresolved";
 	}
 }
-
-/** A replacement may have committed; the caller must retain this token until it can settle it. */
 export class ContinuousChatAccountingClaimWriteError extends Error {
 	readonly token: string;
 	constructor(token: string, cause: unknown) {
@@ -90,14 +80,10 @@ export class ContinuousChatAccountingClaimWriteError extends Error {
 		this.token = token;
 	}
 }
-
-/** Liveness is injectable so ownership decisions share the host's one authority. */
 export interface ContinuousChatSpendOwnerPort {
 	own(): ProcessOwner;
 	judge(owner: ProcessOwner): OwnerStanding;
 }
-
-/** Receipt storage boundary; production uses the semantic journal, with injection for deterministic fault tests. */
 export interface ContinuousChatSpendJournalPort {
 	read: ReturnType<typeof getUsageDeliveryRuntimePort>["readSummarySpendReceipt"];
 	acknowledge: ReturnType<typeof getUsageDeliveryRuntimePort>["acknowledgeSummarySpend"];
@@ -105,12 +91,7 @@ export interface ContinuousChatSpendJournalPort {
 	requestRecovery: ReturnType<typeof getUsageDeliveryRuntimePort>["requestSummarySpendRecovery"];
 }
 
-/**
- * Account-shared summary spend and physical request custody. Each model/session identity has one physical slot,
- * reducing background concurrency from eight jobs to one per identity so an unrecorded failure cannot race another
- * process. The locked claim is written before dispatch, and only its token can settle it. Dead owners are re-parked;
- * live, foreign and unknown owners remain fenced. Unknown historical journal obligations are not resolved here.
- */
+/** Shared per-identity summary spend meter and physical slot lock; dead owners re-park, live/unknown stay fenced. */
 export class ContinuousChatSpendMeter {
 	private readonly file: string;
 	private readonly maxUsdPerDay: () => number;
@@ -118,7 +99,6 @@ export class ContinuousChatSpendMeter {
 	private readonly owners: ContinuousChatSpendOwnerPort;
 	private readonly fs: FaultableFs | undefined;
 	private readonly journal: ContinuousChatSpendJournalPort;
-	/** The model registry a recovered receipt's model is read by; without it every recovered charge is metered. */
 	private readonly billing: SpendBilling | undefined;
 	private readonly futilePriorDayRecovery = new Map<string, string>();
 	private recoveryPending = false;
@@ -150,13 +130,22 @@ export class ContinuousChatSpendMeter {
 	private read(): SpendState {
 		return readContinuousChatSpendState(this.file, () => this.today());
 	}
-
 	private save(state: SpendState): void {
 		if (state.pendingCancels && state.pendingCancels.length === 0) delete state.pendingCancels;
 		const serialized = JSON.stringify(state);
 		if (Buffer.byteLength(serialized, "utf8") > MAX_STATE_BYTES)
 			throw new Error("Continuous-chat accounting state exceeds its byte limit.");
 		writeFileAtomicSync(this.file, serialized, this.fs ? { fs: this.fs } : undefined);
+	}
+	private pruneExpiredCleanHolds(state: SpendState, now = this.timers.now()): boolean {
+		let pruned = false;
+		for (const [key, circuit] of Object.entries(state.circuits)) {
+			if (circuit.status === "held" && !circuit.pendingAck && !circuit.pendingCancel && circuit.until <= now) {
+				delete state.circuits[key];
+				pruned = true;
+			}
+		}
+		return pruned;
 	}
 	private rollover(state: SpendState): void {
 		const day = this.today();
@@ -166,20 +155,11 @@ export class ContinuousChatSpendMeter {
 			if (!Number.isFinite(state.archivedMeasuredUsd)) throw new Error("Continuous-chat archived spend overflow.");
 			state.day = day;
 			state.usd = 0;
-			const now = this.timers.now();
-			for (const [key, circuit] of Object.entries(state.circuits)) {
-				if (circuit.status === "held" && !circuit.pendingAck && !circuit.pendingCancel && circuit.until <= now) {
-					delete state.circuits[key];
-				}
-			}
+			this.pruneExpiredCleanHolds(state, this.timers.now());
 		}
 	}
 
-	/**
-	 * Counts one measured summary charge on its day. `metered` is false for a summary on a subscription model: its plan's
-	 * usage windows hold it, so the daily dollar total does not count it. A charge recovered from a receipt after its
-	 * process died is read by the model its receipt names (`recoveredMetered`).
-	 */
+	/** Records one measured summary charge; `metered: false` skips daily USD totals for subscription models. */
 	private addMeasured(
 		state: SpendState,
 		token: string,
@@ -218,11 +198,8 @@ export class ContinuousChatSpendMeter {
 	}
 	private settlementHeadroomBytes(circuits: Record<string, Circuit>): number {
 		let activeCount = 0;
-		for (const circuit of Object.values(circuits)) {
-			if (circuit.status === "reserved" || circuit.status === "flight" || circuit.status === "unknown") {
-				activeCount++;
-			}
-		}
+		for (const c of Object.values(circuits))
+			if (c.status === "reserved" || c.status === "flight" || c.status === "unknown") activeCount++;
 		return activeCount > 0
 			? activeCount * SETTLEMENT_HEADROOM_PER_ACTIVE_BYTES + SETTLEMENT_TOTALS_HEADROOM_BYTES
 			: 0;
@@ -344,9 +321,7 @@ export class ContinuousChatSpendMeter {
 							if (nb > destLimit || nk > maxNewCount || (dp.has(nb) && (dp.get(nb)?.len ?? 0) <= nk)) continue;
 							updates.push([nb, { idx: item.idx, entry: item.entry, len: nk, prev: node }]);
 						}
-						for (const [nb, nextNode] of updates) {
-							dp.set(nb, nextNode);
-						}
+						for (const [nb, nextNode] of updates) dp.set(nb, nextNode);
 						for (const [nb, nextNode] of updates) {
 							if (nb + emptyKeyBonus < neededSourceBytes) continue;
 							const chosenEntries: PendingCancel[] = [];
@@ -417,11 +392,7 @@ export class ContinuousChatSpendMeter {
 		if (circuit.status === "held") return Math.max(0, circuit.until - this.timers.now());
 		return "in-flight";
 	}
-
-	/**
-	 * Whether a recovered receipt's charge is metered: by the model it names (`receiptCountsAgainstDollars`); a receipt
-	 * that names none, or a meter given no billing, counts it as metered.
-	 */
+	/** True when a recovered receipt is metered (unknown model or missing billing counts as metered). */
 	private recoveredMetered(receipt: { readonly provider?: string; readonly model?: string }): boolean {
 		const { provider, model } = receipt;
 		return (
@@ -431,7 +402,6 @@ export class ContinuousChatSpendMeter {
 			receiptCountsAgainstDollars({ provider, model }, this.billing)
 		);
 	}
-
 	private cancelDir(): string {
 		return `${this.file}.cancels`;
 	}
@@ -542,9 +512,7 @@ export class ContinuousChatSpendMeter {
 					if (remaining.length !== entries.length) this.writeScopeCancels(scopeKey, remaining);
 				});
 			}
-		} catch {
-			/* Keep pending cancellations intact so a subsequent reconcile retries semantic cancellation. */
-		}
+		} catch {}
 	}
 
 	private listCancelScopeKeys(): string[] {
@@ -563,11 +531,9 @@ export class ContinuousChatSpendMeter {
 			.map((name) => name.slice(0, -".json".length))
 			.sort();
 	}
-
 	hasPendingRecovery(): boolean {
 		return this.recoveryPending;
 	}
-
 	private maybeRequestRecovery(
 		identity: SemanticUsageLedgerIdentity,
 		token: string,
@@ -599,29 +565,28 @@ export class ContinuousChatSpendMeter {
 		this.recoveryPending = false;
 		const includes = (key: string, circuit: Circuit): boolean =>
 			only === undefined || (key === only.key && circuit.token === only.token);
-		const { pendingCancels, abandoned } = this.locked((state) => ({
-			pendingCancels: {
-				legacy: (state.pendingCancels ?? []).flatMap((entry) =>
-					only === undefined || entry.token === only.token ? [structuredClone(entry)] : [],
-				),
-				held: Object.entries(state.circuits).flatMap(([key, circuit]) =>
-					includes(key, circuit) && circuit.status === "held" && circuit.pendingCancel !== undefined
-						? [{ key, token: circuit.token, identity: structuredClone(circuit.pendingCancel) }]
+		const { pendingCancels, abandoned } = this.locked((state) => {
+			if (this.pruneExpiredCleanHolds(state)) this.save(state);
+			return {
+				pendingCancels: {
+					legacy: (state.pendingCancels ?? []).flatMap((entry) =>
+						only === undefined || entry.token === only.token ? [structuredClone(entry)] : [],
+					),
+					held: Object.entries(state.circuits).flatMap(([key, circuit]) =>
+						includes(key, circuit) && circuit.status === "held" && circuit.pendingCancel !== undefined
+							? [{ key, token: circuit.token, identity: structuredClone(circuit.pendingCancel) }]
+							: [],
+					),
+				},
+				abandoned: Object.entries(state.circuits).flatMap(([key, circuit]) =>
+					includes(key, circuit) && circuit.status === "reserved" && this.owners.judge(circuit.owner) === "dead"
+						? [{ key, circuit: structuredClone(circuit) }]
 						: [],
 				),
-			},
-			abandoned: Object.entries(state.circuits).flatMap(([key, circuit]) =>
-				includes(key, circuit) && circuit.status === "reserved" && this.owners.judge(circuit.owner) === "dead"
-					? [{ key, circuit: structuredClone(circuit) }]
-					: [],
-			),
-		}));
-		for (const { token, identity } of pendingCancels.legacy) {
-			this.clearPendingCancel(token, identity);
-		}
-		for (const { key, token, identity } of pendingCancels.held) {
-			this.clearPendingCancel(token, identity, key);
-		}
+			};
+		});
+		for (const { token, identity } of pendingCancels.legacy) this.clearPendingCancel(token, identity);
+		for (const { key, token, identity } of pendingCancels.held) this.clearPendingCancel(token, identity, key);
 		for (const scopeKey of only ? [only.key] : this.listCancelScopeKeys()) {
 			let entries: PendingCancel[];
 			try {
@@ -642,15 +607,10 @@ export class ContinuousChatSpendMeter {
 					);
 				});
 			});
-			for (const { token, identity } of actionableEntries) {
-				this.clearPendingCancel(token, identity, scopeKey);
-			}
+			for (const { token, identity } of actionableEntries) this.clearPendingCancel(token, identity, scopeKey);
 		}
-		// First pass charges newly recovered receipts; the second can acknowledge those same records.
-		for (const { key, circuit } of abandoned) {
-			if (!circuit.identity) continue;
-			this.retireUnsettledCircuit(key, circuit.token, circuit.identity, true);
-		}
+		for (const { key, circuit } of abandoned)
+			if (circuit.identity) this.retireUnsettledCircuit(key, circuit.token, circuit.identity, true);
 		const unreadable = new Map<string, string>();
 		for (let pass = 0; pass < 2; pass++) {
 			const candidates = this.locked((state) =>
@@ -779,10 +739,7 @@ export class ContinuousChatSpendMeter {
 			: undefined;
 	}
 
-	/**
-	 * Inspect all unresolved accounting circuits that are currently holding summary admission.
-	 * Safe read-only diagnostic helper: never weakens locks or reveals raw session file paths.
-	 */
+	/** Read-only diagnostic of unresolved circuits holding summary admission (never exposes raw session paths). */
 	inspectUnresolved(): ContinuousChatUnresolvedCircuit[] {
 		return this.locked((state) => {
 			const results: ContinuousChatUnresolvedCircuit[] = [];
@@ -812,11 +769,7 @@ export class ContinuousChatSpendMeter {
 			return results;
 		});
 	}
-
-	/**
-	 * Explicitly clear owner-acknowledged unresolved circuits after attempting receipt reconciliation first.
-	 * Live or foreign/unknown-owner claims are left fenced so active processes are never disturbed.
-	 */
+	/** Clears owner-acknowledged unresolved circuits after attempting reconciliation; live/foreign claims stay fenced. */
 	acknowledgeUnresolved(): ContinuousChatAccountingRepairResult {
 		try {
 			this.reconcile();
@@ -854,11 +807,7 @@ export class ContinuousChatSpendMeter {
 			return { cleared, remaining, tokens };
 		});
 	}
-	/**
-	 * Daily spend hold on a summary whose spend is `metered` (`countsAgainstDollars` of its model; a caller that names no
-	 * model's spend is metered). A subscription summary is held by its plan's usage windows, never by this limit. Invalid
-	 * state is never treated as zero.
-	 */
+	/** Daily USD spend hold for metered summaries; invalid state never reads as zero. */
 	hold(metered = true): string | undefined {
 		this.reconcile();
 		const limit = this.maxUsdPerDay();
@@ -879,7 +828,6 @@ export class ContinuousChatSpendMeter {
 		this.reconcile();
 		return this.locked((state) => this.remaining(state, key));
 	}
-	/** Recheck shared account rules under the same lock as each admission transition; the daily limit holds metered spend. */
 	private assertAccountAdmission(state: SpendState, validatedDay: string, metered: boolean): void {
 		if (Object.values(state.circuits).some((item) => this.unresolvedReason(item) !== undefined))
 			throw new ContinuousChatAccountingUnresolved();
@@ -905,6 +853,7 @@ export class ContinuousChatSpendMeter {
 					throw new ContinuousChatAccountingBusy();
 				}
 			}
+			this.pruneExpiredCleanHolds(state);
 			const token = randomUUID();
 			const incoming: Circuit = { status: "reserved", token, owner: this.owners.own(), identity: reference };
 			this.ensureRoom(state, key, incoming);
@@ -917,7 +866,6 @@ export class ContinuousChatSpendMeter {
 			return token;
 		});
 	}
-	/** Fence the exact reservation as potentially sent before crossing the physical transport boundary. */
 	attempt(key: string, token: string, metered = true): void {
 		this.reconcile();
 		this.locked((state, validatedDay) => {
@@ -928,10 +876,7 @@ export class ContinuousChatSpendMeter {
 			this.save(state);
 		});
 	}
-	/**
-	 * Atomically count measured cost once and settle only the exact outstanding physical claim. The daily total counts the
-	 * cost only when `metered`; the receipt to acknowledge keeps it whole either way.
-	 */
+	/** Records measured cost once and settles the exact physical claim (`metered` gates daily USD total only). */
 	settle(
 		key: string,
 		token: string,
@@ -989,6 +934,7 @@ export class ContinuousChatSpendMeter {
 					...(cancelIdentity ? { pendingCancel: cancelIdentity } : {}),
 				};
 			}
+			this.pruneExpiredCleanHolds(state);
 			this.saveProtected(state, key);
 			const settled = state.circuits[key];
 			return {
@@ -1004,7 +950,6 @@ export class ContinuousChatSpendMeter {
 	}
 }
 
-/** A session's meter: the shared journal and process owners, with the model registry its recovered receipts are read by. */
 export function sessionContinuousChatSpendMeter(
 	file: string,
 	maxUsdPerDay: () => number,

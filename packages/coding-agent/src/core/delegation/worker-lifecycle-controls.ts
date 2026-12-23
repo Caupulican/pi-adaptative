@@ -20,4 +20,6 @@ export interface WorkerAgentRetireResult {
 export interface WorkerAgentRetireOptions {
 	/** Dead-letter the agent's undelivered control messages instead of refusing to retire. */
 	discardPending?: boolean;
+	/** Suppress the detached worktree-sync-notice wake when the caller awaits and reports lane release inline. */
+	suppressLaneNotice?: boolean;
 }

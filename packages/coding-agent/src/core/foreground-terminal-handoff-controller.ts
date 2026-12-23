@@ -65,13 +65,10 @@ import { recordLiveWorkerHandoff } from "./util/worker-handoff-provenance.ts";
 
 export type BackgroundActivitySummaryKind = "agent" | "task";
 export type BackgroundActivitySummaryStatus = "success" | "attention" | "failed" | "canceled";
-
 export interface BackgroundActivitySummaryItem {
 	id: string;
 	status: BackgroundActivitySummaryStatus;
 }
-
-/** Provider-neutral counts retained when the detailed handoff is bounded. */
 export interface BackgroundActivitySummaryContract {
 	kind: BackgroundActivitySummaryKind;
 	totalCount: number;
@@ -92,7 +89,6 @@ export function createBackgroundActivitySummaryContract(
 		canceledCount: items.filter((item) => item.status === "canceled").length,
 	};
 }
-
 export function isBackgroundActivitySummaryContract(value: unknown): value is BackgroundActivitySummaryContract {
 	if (!isRecordObject(value)) return false;
 	const counts = ["totalCount", "attentionCount", "failedCount", "canceledCount"] as const;
@@ -129,15 +125,10 @@ interface ForegroundTerminalHandoffControllerDeps {
 	getGoalStateSnapshot():
 		| (Pick<GoalState, "goalId" | "status"> & Partial<Pick<GoalState, "requirements">>)
 		| undefined;
-	/** The orchestration projection the recommended disposition reads; absent leaves open-task facts unknown. */
 	getTaskRuntimeSnapshot?(): TaskRuntimeProjection | undefined;
-	/** The claim of the exact generation when `attemptId` is given; never another generation's. */
 	getWorkerClaimSnapshot?(laneId: string, attemptId?: string): WorkerClaimSnapshotPayload | undefined;
-	/** The result of the exact generation when `attemptId` is given; never another generation's. */
 	getWorkerResult?(laneId: string, attemptId?: string): Pick<WorkerResultContract, "artifacts"> | undefined;
-	/** The fan-out groups of this session's lanes: a block of a grouped lane names its coverage and its race winner. */
 	getWorkerFanoutGroups?(): readonly FanoutGroupReport[];
-	/** The bot whose runtime a lane is, by id and the name its record shows; undefined for a lane that is no bot's. */
 	getWorkerBot?(laneId: string): { agentId: string; displayName?: string } | undefined;
 	startCustomMessageTurn(
 		message: Pick<CustomMessage<unknown>, "customType" | "content" | "display" | "details">,
@@ -152,17 +143,13 @@ interface ForegroundTerminalHandoffControllerDeps {
 		options: { triggerTurn: false; deliverAs: "followUp" },
 		lease: ForegroundSubmissionLease,
 	): Promise<void>;
-	/** Owner items buffered while no foreground turn ran; a handoff that wakes no turn flushes them under its lease. */
 	flushOwnerItems(lease: ForegroundSubmissionLease): Promise<void>;
 	warn(message: string): void;
-	/** The embedder's interposition on each worker terminal delivery; absent delivers directly. */
 	interposeWorkerDelivery?: WorkerTerminalDeliveryInterposer;
+	onBeforeCommitWorkerHandoff?: (records: readonly WorkerTerminalHandoffRecord[]) => void;
 }
 
-/**
- * Runs around one worker terminal delivery: `deliver` performs it and settles once the parent has it. Rejecting without
- * calling `deliver` is a failed handoff; the worker notification outbox keeps the records and retries them on its backoff.
- */
+/** Interposer around one worker terminal delivery; rejecting keeps records in the outbox for backoff retry. */
 export type WorkerTerminalDeliveryInterposer = (
 	records: readonly WorkerTerminalHandoffRecord[],
 	deliver: () => Promise<void>,
@@ -174,48 +161,32 @@ interface TerminalDeliveryPlan {
 	message: TerminalCustomMessage;
 	wakeParent: boolean;
 	goalId?: string;
-	/**
-	 * Foreground submission epoch that owned every record in this delivery, or undefined when that
-	 * is not established (no records carry one, or they disagree). `flushProviderBoundary` folds
-	 * only when this equals the CURRENT submission's epoch -- see `resolveWake`.
-	 */
 	ownerEpoch?: number;
-	/** Exact background tool revisions whose output this plan's message carries in full. */
 	deliveredTerminals?: readonly BackgroundToolTerminalIdentity[];
+	workerRecords?: readonly WorkerTerminalHandoffRecord[];
 }
-
-/** Terminal revisions read by a delivery; a plan that delivered no tool output reports none. */
 type DeliveryReceipt = readonly BackgroundToolTerminalIdentity[];
-
 export interface ForegroundTerminalHandoffResourceSnapshot {
 	readonly pendingDeliveries: number;
 	readonly activeDeliveryIdentities: number;
 }
-
 interface PendingTerminalDelivery {
 	prepare(): TerminalDeliveryPlan | undefined;
 	resolve(receipt: DeliveryReceipt): void;
 	reject(error: unknown): void;
 }
-
 const NOTHING_DELIVERED: DeliveryReceipt = [];
-
 const MAX_DELIVERED_TERMINAL_IDENTITIES = 512;
 const ATTENTION_CLAIM_STATUSES: ReadonlySet<LaneTerminalStatus> = new Set(["blocked", "partial"]);
 const MAX_ATTENTION_CLAIM_SUMMARY_BYTES = 16 * 1024;
-
 interface TranscriptReviewTarget {
-	/** Native transcript owner of this exact attempt. A follow-up lane can have a different id. */
 	transcriptAgentId?: string;
-	/** Host state codes for this lane. The glossary lives in the root prompt. */
 	h?: readonly CommsStateCode[];
 }
 
 function transcriptReviewAgent(record: TranscriptReviewTarget): string | undefined {
 	return record.h?.includes("READ_ALL") ? record.transcriptAgentId : undefined;
 }
-
-/** The reading guidance for a woken parent: each lane's own Next line carries its step. */
 function workerHandoffGuidanceLine(
 	records: readonly (TranscriptReviewTarget & { nextStep?: WorkerNextStep })[],
 	omitted: number,
@@ -230,7 +201,6 @@ function workerHandoffGuidanceLine(
 	return `Review the supplied outcomes and verify any claims before acting. Use delegate { action: "status", laneId } if more detail is needed.${missing}${advice}${review} Continue or replan the parent task.`;
 }
 
-/** `Next: <plain step>; <how to act on the worker>. <reason>` -- one line per lane, chosen from the typed next action. */
 function describeHandoffNextStep(nextStep: WorkerNextStep, hostVerdict: WorkerHostVerdict | undefined): string {
 	const advised = workerDispositionAdviceFromStep(nextStep);
 	return `Next: ${nextActionPhrase(nextStep.nextAction)}; ${workerDispositionGuidance(advised, hostVerdict)}. ${advised.reason}`;
@@ -243,17 +213,11 @@ export function buildForegroundWorkerTerminalHandoffContent(
 		reasonCode?: string;
 		reasonDetail?: string;
 		outputArtifact?: ArtifactContract;
-		/** Host-written fan-out group line; reason codes inside it are already identifier-sanitized. */
 		fanout?: string;
-		/** The bot this lane is the runtime of, when a persistent bot owns it: the root asked that bot, so it is named. Absent for a delegate worker. */
 		bot?: { agentId: string; displayName?: string };
-		/** The host's judgment of the claim against the receipts; names the missing proof a follow-up asks for. */
 		hostVerdict?: WorkerHostVerdict;
-		/** The host-computed outcome of this exact attempt. */
 		outcome?: Outcome;
-		/** The typed next step for the worker; the root decides. */
 		nextStep?: WorkerNextStep;
-		/** The host's proof sheet for this worker, carried to whoever started it. */
 		proofSheet?: { text: string };
 		claim?: {
 			summary?: string;
@@ -275,12 +239,10 @@ export function buildForegroundWorkerTerminalHandoffContent(
 	return [
 		"Background worker terminal handoff:",
 		...included.flatMap((record) => {
-			// A verifier's reason codes ride in the lane reason, so only identifier characters pass: the header
-			// line cannot carry free text a worker chose.
+			// Only identifier characters pass in reasonCode so worker text cannot inject into the header line.
 			const reason = record.reasonCode ? ` reason=${handoffReasonCode(record.reasonCode)}` : "";
 			const lines = [`- ${record.laneId}: ${record.status}${reason}`];
-			// The bot's own id is an identifier; its display name is free text the caller chose, so it stays on one line and bounded.
-			// A lane no bot owns is a delegate worker: it is named as the worker it is, never as a bot.
+			// Bot id is an identifier; displayName is caller-supplied free text, bounded to one line.
 			if (record.bot) {
 				const name = boundedUtf8Text(record.bot.displayName?.replace(/[\r\n]+/g, " ").trim() ?? "", 80);
 				lines.push(`  Bot: ${record.bot.agentId}${name && name !== record.bot.agentId ? ` (${name})` : ""}`);
@@ -303,8 +265,7 @@ export function buildForegroundWorkerTerminalHandoffContent(
 			if (record.outcome) lines.push(`  ${describeOutcomeForHandoff(record.outcome)}`);
 			if (record.claim?.summary) {
 				const source = `worker-claim:${record.laneId}`;
-				// A verifier's rejection is the finding the receiving agent must reproduce: it is carried
-				// as fully as a blocked or partial claim, never cut to the one-line success form.
+				// Rejected verifications keep the full bounded summary like blocked/partial claims.
 				const summary =
 					ATTENTION_CLAIM_STATUSES.has(record.status) || record.claim.verification?.verdict === "rejected"
 						? boundedUtf8Text(record.claim.summary, MAX_ATTENTION_CLAIM_SUMMARY_BYTES)
@@ -358,12 +319,9 @@ export class ForegroundTerminalHandoffController {
 	private readonly pending = new Set<PendingTerminalDelivery>();
 	private readonly terminalDeliveries = new Map<string, Promise<DeliveryReceipt>>();
 	private readonly deliveredTerminalIdentities = new Set<string>();
-
 	constructor(deps: ForegroundTerminalHandoffControllerDeps) {
 		this.deps = deps;
 	}
-
-	/** Pending records and actual delivery lifetime differ; the bounded replay cache is intentionally retained. */
 	getResourceSnapshot(): ForegroundTerminalHandoffResourceSnapshot {
 		return {
 			pendingDeliveries: this.pending.size,
@@ -384,11 +342,7 @@ export class ForegroundTerminalHandoffController {
 		await (this.deps.interposeWorkerDelivery ? this.deps.interposeWorkerDelivery(records, deliver) : deliver());
 	}
 
-	/**
-	 * Resolves with the receipt of what the delivered wake-up read: the ids whose output it carried
-	 * in full, restricted to this call's own records. The message is built from the records still
-	 * unread at delivery time, so the receipt reflects the delivery, never the request.
-	 */
+	/** Resolves with delivered tool-output identities still unread at delivery time (restricted to caller's records). */
 	async notifyTools(
 		records: readonly BackgroundToolTaskRecord[],
 		wakeParent: boolean,
@@ -420,16 +374,11 @@ export class ForegroundTerminalHandoffController {
 					continue;
 				}
 				if (!plan.wakeParent) continue;
-				// Fold only into a request belonging to the submission that started the task. An
-				// absent owner epoch (legacy/resumed/cross-process record, or a batch whose records
-				// disagree) must NEVER satisfy this check, even when no submission is currently held
-				// either -- checked as its own guard, ahead of and independent of the equality
-				// comparison, so `undefined === undefined` can never read as a match by construction.
-				// A rejected delivery is left exactly as `!plan.wakeParent` already leaves one: still
-				// in `this.pending`, still eligible for the idle route on its own turn.
+				// Fold only on matching defined epoch; absent/mixed epochs never satisfy this check (leave queued for idle).
 				if (plan.ownerEpoch === undefined || plan.ownerEpoch !== this.deps.foreground.getCurrentSubmissionEpoch()) {
 					continue;
 				}
+				if (plan.workerRecords?.length) this.deps.onBeforeCommitWorkerHandoff?.(plan.workerRecords);
 				this.pending.delete(pending);
 				void this.deps
 					.enqueueCustomMessageTurn(plan.message)
@@ -531,12 +480,14 @@ export class ForegroundTerminalHandoffController {
 		try {
 			if (!plan) return;
 			if (plan.wakeParent) {
+				if (plan.workerRecords?.length) this.deps.onBeforeCommitWorkerHandoff?.(plan.workerRecords);
 				const started = await this.deps.startCustomMessageTurn(plan.message, lease, plan.goalId);
 				this.releaseAfterTurn(started.completion, lease, "background terminal handoff turn");
 				releaseLease = false;
 				return;
 			}
 			try {
+				if (plan.workerRecords?.length) this.deps.onBeforeCommitWorkerHandoff?.(plan.workerRecords);
 				await this.deps.sendCustomMessage(plan.message, { triggerTurn: false, deliverAs: "followUp" }, lease);
 			} catch (error) {
 				if (!(error instanceof SessionAppendCommittedError)) throw error;
@@ -632,8 +583,7 @@ export class ForegroundTerminalHandoffController {
 			...(nextStep ? { recommendedDisposition: workerDispositionAdviceFromStep(nextStep) } : {}),
 		}));
 		const wake = this.resolveWake(unread);
-		// A report of work a third party's words reached opens a third-party run (`customTurnOrigin`).
-		// A Path A verifier reconciles into its subject's result, which carries the single worker proof sheet for that work.
+		// Path A verifiers fold into their subject's result, which carries the single proof sheet.
 		const sheetRecords = included.filter((record) => {
 			const attempt = record.attemptId !== undefined ? snapshot?.attempts[record.attemptId] : undefined;
 			const task = snapshot?.tasks[attempt?.taskId ?? record.laneId]?.task;
@@ -670,8 +620,7 @@ export class ForegroundTerminalHandoffController {
 						record.attemptId ? attempt.attemptId === record.attemptId : attempt.taskId === record.laneId,
 					) && conversationTurnOrigin(snapshot, attempt)?.thirdParty === true,
 			);
-		// The sheet rides with its own record, so whoever started this worker reads the proof in the
-		// handoff content itself rather than in an owner-only details field.
+		// Ride the proof sheet inside the handoff content so the caller reads it without owner-only details.
 		const delivered = included.map((record) => {
 			const text = handoffProofTextByLane.get(record.laneId);
 			const attempt = record.attemptId ? snapshot?.attempts[record.attemptId] : undefined;
@@ -698,11 +647,11 @@ export class ForegroundTerminalHandoffController {
 		if (!thirdParty) recordLiveWorkerHandoff(details, content, included, unread.length);
 		return {
 			message: { customType: BACKGROUND_WORKER_COMPLETION_CUSTOM_TYPE, content, display: true, details },
+			workerRecords: unread,
 			...wake,
 		};
 	}
 
-	/** The proof sheet of one included worker result, from its claim, outcome and dispatch. */
 	private workerProofSheet(
 		record: {
 			laneId: string;
@@ -728,10 +677,7 @@ export class ForegroundTerminalHandoffController {
 		});
 	}
 
-	/**
-	 * The recorded outcome of this exact attempt. The lifecycle records it before the notification is enqueued, so a
-	 * missing one is computed from the same facts here (never written) and logged as a recording gap.
-	 */
+	/** Recorded outcome of this attempt; computes (never writes) a fallback and logs if absent. */
 	private terminalOutcome(
 		laneId: string,
 		attemptId: string | undefined,
@@ -762,7 +708,6 @@ export class ForegroundTerminalHandoffController {
 		return computed;
 	}
 
-	/** The next step for one worker's end; an unreachable host fact stays unknown and keeps the worker. */
 	private nextStep(
 		claim: WorkerClaimSnapshotPayload["claim"],
 		laneId: string,
@@ -818,9 +763,7 @@ export class ForegroundTerminalHandoffController {
 		}[],
 	): Pick<TerminalDeliveryPlan, "wakeParent" | "goalId" | "ownerEpoch"> {
 		const goal = this.deps.getGoalStateSnapshot();
-		// What the owner asked a bot in its own chat is answered there: the root reads it with its next turn but is not
-		// woken to redo, widen or route around it (a bot that refused a write by its role stays refused). A turn that
-		// failed for a harness reason still wakes it.
+		// Owner-direct bot replies do not wake the root unless the turn failed for a harness reason.
 		const ownersOwn =
 			records.length > 0 && records.every((record) => record.ownerDirect === true && record.status !== "failed");
 		const wakeParent =
@@ -828,10 +771,7 @@ export class ForegroundTerminalHandoffController {
 			records.some(
 				(record) => !record.goalId || (goal?.goalId === record.goalId && isGoalExecutionActive(goal.status)),
 			);
-		// A batch's owner epoch is established only when every record in it agrees -- mixed or
-		// partially-unknown ownership must fall back to the safe idle route for the whole batch
-		// rather than fold on a majority or a first-seen value. See rule 4 of the delivery-boundary
-		// spec: absent ownership must never be treated as a match.
+		// Batch ownerEpoch is established only when every record agrees; mixed/absent falls back to idle.
 		const firstEpoch = records[0]?.ownerEpoch;
 		const ownerEpoch =
 			firstEpoch !== undefined && records.every((record) => record.ownerEpoch === firstEpoch)

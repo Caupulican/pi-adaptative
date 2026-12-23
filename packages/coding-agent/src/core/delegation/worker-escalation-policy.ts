@@ -1,12 +1,13 @@
 import { stepThinkingLevel, type ThinkingCapabilities } from "@caupulican/pi-ai/models";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import type {
-	AbandonReason,
-	BlockerCode,
-	NextAction,
-	OutcomeScope,
-	OutcomeStatus,
-	RequirementCoverage,
+import {
+	type AbandonReason,
+	BLOCKER_ATTRIBUTION,
+	type BlockerCode,
+	type NextAction,
+	type OutcomeScope,
+	type OutcomeStatus,
+	type RequirementCoverage,
 } from "../../kernel/worker-outcome-contract.ts";
 import type { OrchestrationThinkingLevel } from "../orchestration/contracts.ts";
 
@@ -229,6 +230,9 @@ export function decideNextAction(facts: LadderFacts): LadderDecision {
 		if (room !== undefined) {
 			skip("E14", room);
 			if (room === "budget") return askOwner("E10b", BUDGET_SPENT_QUESTION);
+		} else if (BLOCKER_ATTRIBUTION[blocker] !== "model") {
+			skip("E14", "non_model_blocker");
+			skip("E15", "non_model_blocker");
 		} else {
 			// Partial progress after a timeout permits a repeat only at the same supported effort.
 			const timeStop = blocker === "time_exhausted";

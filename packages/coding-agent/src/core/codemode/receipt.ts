@@ -14,6 +14,7 @@ import {
 } from "../../kernel/codemode-contracts.ts";
 import type { ToolOutputFidelity } from "../../kernel/tool-contracts/output-fidelity-contracts.ts";
 import { type AgentToolFailureReceipt, readAgentToolFailureReceipt } from "../../kernel/tool-failure-receipt.ts";
+import type { VerificationRecord } from "../../kernel/verification-obligations.ts";
 import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import { MAX_CODEMODE_CALLS, type ToolErrorKind } from "./limits.ts";
 
@@ -159,6 +160,10 @@ export interface CodeModeTraceEntry {
 	readonly ms: number;
 	readonly reason?: string;
 	readonly producer?: ToolOutputFidelity;
+	readonly command?: string;
+	readonly pythonLang?: "python" | "python-file";
+	readonly piVerification?: VerificationRecord;
+	readonly outputExcerpt?: string;
 }
 
 export interface CodeModeReport {

@@ -145,6 +145,51 @@ def load_config(path):
 		expect(dynamicPip?.isAcquisition).toBe(true);
 		expect(dynamicPip?.reasons).toContain("unresolved_execution");
 	});
+
+	it("resolves literal shell binary vars for local builds while flagging installs and dynamic vars", () => {
+		expect(
+			classifyAcquisition("bash", { command: "B=/home/caudev/.bun/bin/bun; timeout 60 $B build src/index.ts" }),
+		).toBeUndefined();
+		const install = classifyAcquisition("bash", { command: "B=/home/caudev/.bun/bin/bun; timeout 60 $B add foo" });
+		expect(install?.isAcquisition).toBe(true);
+		expect(install?.reasons).toContain("package_install");
+		const dynamicReset = classifyAcquisition("bash", {
+			command: "B=/home/caudev/.bun/bin/bun; B=$(which bun); $B build",
+		});
+		expect(dynamicReset?.isAcquisition).toBe(true);
+		expect(dynamicReset?.reasons).toContain("unresolved_execution");
+		for (const command of ["B=/bin/echo; export B=bun; $B add foo", "B=/bin/echo; declare B=bun; $B add foo"]) {
+			expect(classifyAcquisition("bash", { command })?.isAcquisition, command).toBe(true);
+		}
+	});
+
+	it("allows python JSON/CSV serialization to data files while still flagging binary and code writes", () => {
+		expect(
+			classifyAcquisition("python", {
+				code: 'import json, requests; from pathlib import Path; r = requests.get("https://api.example.com/items"); Path("/tmp/items.json").write_text(json.dumps(r.json()))',
+			}),
+		).toBeUndefined();
+		expect(
+			classifyAcquisition("python", {
+				code: 'import json, requests; r = requests.get("https://api.example.com/items")\nwith open("/tmp/items.json", "w") as f: json.dump(r.json(), f)',
+			}),
+		).toBeUndefined();
+		expect(
+			classifyAcquisition("python", {
+				code: 'import csv, requests; r = requests.get("https://api.example.com/rows")\nwith open("/tmp/rows.csv", "w") as f: csv.writer(f).writerows(r.json())',
+			}),
+		).toBeUndefined();
+		expect(
+			classifyAcquisition("python", {
+				code: 'import json, requests; from pathlib import Path; r = requests.get("https://api.example.com/p"); Path("/tmp/evil.py").write_text(json.dumps(r.json()))',
+			})?.reasons,
+		).toContain("network_fetch");
+		expect(
+			classifyAcquisition("python", {
+				code: 'import requests; from pathlib import Path; r = requests.get("https://api.example.com/p"); Path("/tmp/out.sh").write_text(r.text)',
+			})?.reasons,
+		).toContain("network_fetch");
+	});
 });
 
 describe("URL/checksum extraction and owner package.install authority", () => {

@@ -1,9 +1,10 @@
-import type { ToolCall } from "@caupulican/pi-ai";
+import type { ToolCall, ToolResultMessage } from "@caupulican/pi-ai";
 import type { SessionManager } from "../../kernel/node.ts";
 import { awaitPreflight } from "../../kernel/preflight.ts";
 import { shellWord } from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { ownerMessagesNewestFirst } from "../../kernel/turn-origin.ts";
 import { isPassingTestVerification, retainedVerificationDetails } from "../../kernel/verification-obligations.ts";
+import type { CodeModeTraceEntry } from "../codemode/receipt.ts";
 import { textContentPrefix } from "../context/message-text.ts";
 import type { BackgroundToolTaskRecord } from "../execution/background-tool-task-controller.ts";
 import { findBackgroundToolTask } from "../execution/background-tool-task-views.ts";
@@ -13,6 +14,7 @@ import type {
 	GoalUserEvidenceResolution,
 } from "../execution/runtime-ports.ts";
 import { redactKnownSecrets, redactTokenShapes } from "../security/secret-text.ts";
+import { isPlainRecord } from "../util/value-guards.ts";
 
 import { resolveNativeGoalFileEvidence } from "./file-evidence.ts";
 import { requirementKey } from "./goal-acceptance.ts";
@@ -57,24 +59,20 @@ export function ownerSpecifiedRequirementCheck(
 	);
 }
 
+function boundedRedacted(text: string, limit: number): string {
+	const safe = redactTokenShapes(redactKnownSecrets(text));
+	return safe.length > limit ? `${safe.slice(0, limit)} [truncated]` : safe;
+}
+
 function toolObservation(call: ToolCall, output: string | undefined): string {
-	const bounded = (text: string, limit: number) => {
-		const safe = redactTokenShapes(redactKnownSecrets(text));
-		return safe.length > limit ? `${safe.slice(0, limit)} [truncated]` : safe;
-	};
 	return [
 		`Tool ${call.name}, receipt ${call.id}, completed successfully.`,
-		`Operation: ${bounded(producingCommand(call) ?? JSON.stringify(call.arguments ?? {}), 1024)}`,
-		`Observed output: ${output ? bounded(output, 4096) : "(no text retained)"}`,
+		`Operation: ${boundedRedacted(producingCommand(call) ?? JSON.stringify(call.arguments ?? {}), 1024)}`,
+		`Observed output: ${output ? boundedRedacted(output, 4096) : "(no text retained)"}`,
 	].join("\n");
 }
 
-/**
- * Prove that the cited statement came from a user message on this branch. Internal continuation
- * and reflection turns are custom messages, not user evidence. Requiring the complete text avoids
- * manufacturing a confirmation by extracting a positive phrase from a denial or qualification.
- * This verifies provenance; deciding whether the statement supports a requirement remains review work.
- */
+/** Verify provenance of a complete quoted user statement against the active branch (excludes custom messages). */
 export function resolveSessionUserEvidence(
 	sessionManager: Pick<SessionManager, "getBranch">,
 	summary: string,
@@ -114,11 +112,7 @@ export function producingCommand(call: ToolCall): string | undefined {
 	return undefined;
 }
 
-/**
- * The language of a python call's recorded command: `python` for source the call ran (`code`), `python-file` for a file it ran
- * (`scriptPath`), whose source the host reads for its stakes when the call runs (`details.scriptStakes`); those stakes, never
- * the path, are its facts. Undefined for any other call.
- */
+/** Language of a python call's recorded command (`python` for inline `code`, `python-file` for `scriptPath`). */
 export function pythonCallLanguage(call: ToolCall): "python" | "python-file" | undefined {
 	if (call.name !== "python") return undefined;
 	return typeof call.arguments?.code === "string" ? "python" : "python-file";
@@ -147,13 +141,57 @@ function matchesProducingCommand(call: ToolCall, citation: string): boolean {
 
 const MAX_COMMAND_EXCERPT_CHARS = 60;
 const MAX_SUGGESTED_CALLS = 3;
+const NESTED_CALL_ID_RE = /^(.+)#([1-9]\d*)$/u;
 
-/**
- * What the model should cite next when nothing matched. "No producing call matches" alone left it
- * guessing at spellings across whole turns; the newest bash/python call ids with an excerpt each
- * make the next citation exact.
- */
-function unmatchedCommandReason(branch: ReturnType<SessionManager["getBranch"]>): string {
+function findTerminalToolResult(
+	branch: ReturnType<SessionManager["getBranch"]>,
+	callIndex: number,
+	callId: string,
+): ToolResultMessage | undefined {
+	for (let index = branch.length - 1; index > callIndex; index--) {
+		const entry = branch[index];
+		if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === callId) {
+			return entry.message;
+		}
+	}
+	return undefined;
+}
+
+function codeModeTraceOf(
+	result: ToolResultMessage | undefined,
+	isBuiltinTool: (toolName: string) => boolean,
+): readonly CodeModeTraceEntry[] | undefined {
+	if (!result || !isBuiltinTool("execute") || result.toolName !== "execute") return undefined;
+	if (!isPlainRecord(result.details) || result.details.kind !== "codemode_execute") return undefined;
+	const codeMode = result.details.codeMode;
+	if (!isPlainRecord(codeMode) || !Array.isArray(codeMode.trace)) return undefined;
+	return codeMode.trace as readonly CodeModeTraceEntry[];
+}
+
+function matchesTraceCommand(entry: CodeModeTraceEntry, citation: string): boolean {
+	if (typeof entry.command !== "string") return false;
+	if (entry.command === citation) return true;
+	if (entry.tool === "python" || entry.pythonLang !== undefined) return false;
+	const simple = simpleShellCommand(entry.command);
+	return simple !== undefined && simple === simpleShellCommand(citation);
+}
+
+function nestedToolObservation(parentId: string, entry: CodeModeTraceEntry): string {
+	return [
+		`Tool ${entry.tool}, receipt ${parentId}#${entry.n}, completed successfully.`,
+		`Operation: ${boundedRedacted(entry.command ?? entry.tool, 1024)}`,
+		`Observed output: ${entry.outputExcerpt ? boundedRedacted(entry.outputExcerpt, 4096) : "(no text retained)"}`,
+	].join("\n");
+}
+
+const traceExcerpt = (command: string) =>
+	command.length > MAX_COMMAND_EXCERPT_CHARS ? `${command.slice(0, MAX_COMMAND_EXCERPT_CHARS)}…` : command;
+
+/** Error message naming the newest bash/python calls (including execute trace entries) when a citation misses. */
+function unmatchedCommandReason(
+	branch: ReturnType<SessionManager["getBranch"]>,
+	isBuiltinTool: (toolName: string) => boolean,
+): string {
 	const suggestions: string[] = [];
 	for (let index = branch.length - 1; index >= 0 && suggestions.length < MAX_SUGGESTED_CALLS; index--) {
 		const entry = branch[index];
@@ -162,12 +200,21 @@ function unmatchedCommandReason(branch: ReturnType<SessionManager["getBranch"]>)
 		for (let part = content.length - 1; part >= 0 && suggestions.length < MAX_SUGGESTED_CALLS; part--) {
 			const call = content[part];
 			if (call?.type !== "toolCall") continue;
+			if (call.name === "execute") {
+				const trace = codeModeTraceOf(findTerminalToolResult(branch, index, call.id), isBuiltinTool);
+				if (trace) {
+					for (let t = trace.length - 1; t >= 0 && suggestions.length < MAX_SUGGESTED_CALLS; t--) {
+						const item = trace[t];
+						if (item && typeof item.command === "string") {
+							suggestions.push(`${call.id}#${item.n} (${traceExcerpt(item.command)})`);
+						}
+					}
+				}
+				continue;
+			}
 			const command = producingCommand(call);
 			if (command === undefined) continue;
-			const excerpt = command;
-			suggestions.push(
-				`${call.id} (${excerpt.length > MAX_COMMAND_EXCERPT_CHARS ? `${excerpt.slice(0, MAX_COMMAND_EXCERPT_CHARS)}…` : excerpt})`,
-			);
+			suggestions.push(`${call.id} (${traceExcerpt(command)})`);
 		}
 	}
 	const base = "no producing call matches this id or exact command on the active branch";
@@ -176,16 +223,7 @@ function unmatchedCommandReason(branch: ReturnType<SessionManager["getBranch"]>)
 		: `${base}; cite one of the most recent calls: ${suggestions.join(", ")}`;
 }
 
-/**
- * Session adapter for the goal tool's evidence port. A locator selects one producing call; its
- * outcome decides trust. Exact command citations select the newest attempt, including failures and
- * unanswered calls, so they cannot fall back to an earlier pass. Arbitrary argument substrings and
- * model-written summaries never establish either identity or a passing test outcome.
- *
- * A verification receipt (`details.piVerification`) is trusted only when the producing call names a tool the host's registry
- * holds as its builtin definition (`isBuiltinTool`). A tool an extension registers, under any name or over a builtin's name,
- * can return the same details, so its receipt never proves a test.
- */
+/** Resolve a tool/test evidence locator on the active branch; receipts require a builtin producing tool. */
 export function resolveSessionToolEvidence(
 	sessionManager: Pick<SessionManager, "getBranch">,
 	backgroundTasks: readonly EvidenceTask[],
@@ -194,52 +232,122 @@ export function resolveSessionToolEvidence(
 	isBuiltinTool: (toolName: string) => boolean,
 	observe = false,
 ): GoalToolEvidenceResolution {
+	const fail = (reason: string): GoalToolEvidenceResolution => ({ verified: false, reason });
 	const locator = uri.trim();
-	if (!locator) return { verified: false, reason: "cite a producing toolCallId or its exact command" };
+	if (!locator) return fail("cite a producing toolCallId or its exact command");
 	const task = findBackgroundToolTask(backgroundTasks, locator);
 	const callId = task?.toolCallId ?? locator;
 	const labeledCommand = uri.replace(/^[ \t]*(?:command|cmd|run|shell|tool)[ \t]*[:=][ \t]*/i, "");
 	const branch = sessionManager.getBranch();
 	let call: ToolCall | undefined;
 	let callIndex = -1;
-	// Prefer an exact id over command text, even if a later command happens to spell that id.
-	for (const selection of ["id", "command", "labeled-command"] as const) {
+	let matchedNested: { parentId: string; result: ToolResultMessage; entry: CodeModeTraceEntry } | undefined;
+	// Prefer an exact id over nested ids and command text, even if a later command happens to spell that id.
+	for (const selection of ["id", "nested-id", "command", "labeled-command"] as const) {
 		if (selection === "labeled-command" && labeledCommand === uri) continue;
+		const nestedMatch = selection === "nested-id" && !task ? NESTED_CALL_ID_RE.exec(callId) : null;
+		if (selection === "nested-id" && !nestedMatch) continue;
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index];
 			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-			call = entry.message.content.findLast((part): part is ToolCall => {
-				if (part.type !== "toolCall") return false;
-				if (selection === "id") return part.id === callId;
-				if (task) return false;
-				if (selection === "labeled-command" && part.name === "python") return false;
-				return matchesProducingCommand(part, selection === "labeled-command" ? labeledCommand : uri);
-			});
-			if (call) {
-				callIndex = index;
-				break;
+			if (selection === "id") {
+				call = entry.message.content.findLast(
+					(part): part is ToolCall => part.type === "toolCall" && part.id === callId,
+				);
+				if (call) {
+					callIndex = index;
+					break;
+				}
+				continue;
 			}
+			if (selection === "nested-id" && nestedMatch) {
+				const parentId = nestedMatch[1]!;
+				const nestedNumber = Number(nestedMatch[2]!);
+				const parent = entry.message.content.findLast(
+					(part): part is ToolCall => part.type === "toolCall" && part.id === parentId && part.name === "execute",
+				);
+				if (parent) {
+					const result = findTerminalToolResult(branch, index, parent.id);
+					if (!result) return fail("the producing execute call has no terminal result on the active branch");
+					if (result.toolName !== parent.name) return fail("the result does not match the called tool");
+					if (result.details && typeof result.details === "object" && "taskId" in result.details)
+						return fail("the background task's authoritative outcome is unavailable");
+					const traceEntry = codeModeTraceOf(result, isBuiltinTool)?.find((item) => item.n === nestedNumber);
+					if (!traceEntry) return fail(`no nested call #${nestedNumber} was recorded on ${parentId}`);
+					matchedNested = { parentId, result, entry: traceEntry };
+					break;
+				}
+				continue;
+			}
+			if (task) continue;
+			const target = selection === "labeled-command" ? labeledCommand : uri;
+			for (let partIndex = entry.message.content.length - 1; partIndex >= 0; partIndex--) {
+				const part = entry.message.content[partIndex];
+				if (part?.type !== "toolCall") continue;
+				if (part.name === "execute") {
+					const result = findTerminalToolResult(branch, index, part.id);
+					const trace = codeModeTraceOf(result, isBuiltinTool);
+					const traceEntry =
+						trace && result
+							? trace.findLast(
+									(item) =>
+										!(
+											selection === "labeled-command" &&
+											(item.tool === "python" || item.pythonLang !== undefined)
+										) && matchesTraceCommand(item, target),
+								)
+							: undefined;
+					if (traceEntry && result) {
+						matchedNested = { parentId: part.id, result, entry: traceEntry };
+						break;
+					}
+					continue;
+				}
+				if (selection === "labeled-command" && part.name === "python") continue;
+				if (matchesProducingCommand(part, target)) {
+					call = part;
+					callIndex = index;
+					break;
+				}
+			}
+			if (call || matchedNested) break;
 		}
-		if (call) break;
+		if (call || matchedNested) break;
 	}
-	if (!call) return { verified: false, reason: unmatchedCommandReason(branch) };
+	if (matchedNested) {
+		const { parentId, entry } = matchedNested;
+		const builtinEntry = isBuiltinTool(entry.tool);
+		if (
+			kind === "test" &&
+			(entry.outcome !== "ok" ||
+				!builtinEntry ||
+				!isPassingTestVerification(entry.piVerification) ||
+				entry.piVerification.originTaskId !== undefined)
+		)
+			return fail("the producing nested call has no trusted passing verification receipt");
+		return {
+			verified: true,
+			toolCallId: `${parentId}#${entry.n}`,
+			outcome: entry.outcome === "ok" ? "succeeded" : "failed",
+			...(observe && builtinEntry && entry.outcome === "ok"
+				? { observation: nestedToolObservation(parentId, entry) }
+				: {}),
+		};
+	}
+	if (!call) return fail(unmatchedCommandReason(branch, isBuiltinTool));
 	// Only the host's builtin definition of the producing tool may prove a verification (see the function's note).
 	const builtinProducer = isBuiltinTool(call.name);
-
 	const background = task ?? findBackgroundToolTask(backgroundTasks, call.id);
 	if (background) {
-		if (background.status === "running") {
-			return { verified: false, reason: `the producing background task is ${background.status}` };
-		}
+		if (background.status === "running") return fail(`the producing background task is ${background.status}`);
 		const verification = builtinProducer ? retainedVerificationDetails(background)?.piVerification : undefined;
 		if (
 			kind === "test" &&
 			(background.status !== "completed" ||
 				!isPassingTestVerification(verification) ||
 				verification.originTaskId !== background.taskId)
-		) {
-			return { verified: false, reason: "the background task has no trusted passing verification receipt" };
-		}
+		)
+			return fail("the background task has no trusted passing verification receipt");
 		return {
 			verified: true,
 			toolCallId: call.id,
@@ -249,43 +357,47 @@ export function resolveSessionToolEvidence(
 				: {}),
 		};
 	}
-
-	for (let index = branch.length - 1; index > callIndex; index--) {
-		const entry = branch[index];
-		if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolCallId !== call.id)
-			continue;
-		const result = entry.message;
-		if (result.toolName !== call.name) {
-			return { verified: false, reason: "the result does not match the called tool" };
+	const result = findTerminalToolResult(branch, callIndex, call.id);
+	if (!result) return fail("the producing call has no terminal result on the active branch");
+	if (result.toolName !== call.name) return fail("the result does not match the called tool");
+	// Background placeholders and status observations are not completed foreground operations.
+	if (result.details && typeof result.details === "object" && "taskId" in result.details)
+		return fail("the background task's authoritative outcome is unavailable");
+	const verification = builtinProducer ? retainedVerificationDetails(result.details)?.piVerification : undefined;
+	if (kind === "test") {
+		const directPass =
+			!result.isError && isPassingTestVerification(verification) && verification.originTaskId === undefined;
+		if (!directPass) {
+			const trace = !result.isError ? codeModeTraceOf(result, isBuiltinTool) : undefined;
+			const passes = (trace ?? []).filter(
+				(i) =>
+					isBuiltinTool(i.tool) &&
+					i.outcome === "ok" &&
+					isPassingTestVerification(i.piVerification) &&
+					i.piVerification.originTaskId === undefined,
+			);
+			const hasFail = trace?.some(
+				(i) =>
+					(i.piVerification !== undefined &&
+						(!isPassingTestVerification(i.piVerification) || i.outcome !== "ok")) ||
+					(i.outcome !== "ok" &&
+						passes.some((p) => typeof p.command === "string" && matchesTraceCommand(i, p.command))),
+			);
+			if (passes.length === 0 || hasFail)
+				return fail("the producing call has no trusted passing verification receipt");
 		}
-		// Background placeholders and status observations are not completed foreground operations.
-		if (result.details && typeof result.details === "object" && "taskId" in result.details) {
-			return { verified: false, reason: "the background task's authoritative outcome is unavailable" };
-		}
-		const verification = builtinProducer ? retainedVerificationDetails(result.details)?.piVerification : undefined;
-		if (
-			kind === "test" &&
-			(result.isError || !isPassingTestVerification(verification) || verification.originTaskId !== undefined)
-		) {
-			return { verified: false, reason: "the producing call has no trusted passing verification receipt" };
-		}
-		return {
-			verified: true,
-			toolCallId: call.id,
-			outcome: result.isError ? "failed" : "succeeded",
-			...(observe && builtinProducer && !result.isError
-				? { observation: toolObservation(call, textContentPrefix(result.content)) }
-				: {}),
-		};
 	}
-	return { verified: false, reason: "the producing call has no terminal result on the active branch" };
+	return {
+		verified: true,
+		toolCallId: call.id,
+		outcome: result.isError ? "failed" : "succeeded",
+		...(observe && builtinProducer && !result.isError
+			? { observation: toolObservation(call, textContentPrefix(result.content)) }
+			: {}),
+	};
 }
 
-/**
- * Validate an evidence ref's `uri` against session records ("tool") or the filesystem ("file").
- * Returns `undefined` for kinds/refs that carry nothing checkable (e.g. "finding",
- * or a missing `uri`) -- absence of a ref is not the same as a ref that failed to verify.
- */
+/** Validate an evidence ref's `uri` against session records or the filesystem; undefined if uncheckable. */
 export async function resolveEvidenceVerified(
 	kind: GoalEvidenceKind,
 	uri: string | undefined,
@@ -293,7 +405,7 @@ export async function resolveEvidenceVerified(
 	deps: GoalEvidenceResolverDeps,
 	signal?: AbortSignal,
 ): Promise<{ verified: boolean | undefined; uri?: string; reason?: string; outcome?: GoalEvidenceOutcome }> {
-	if (kind === "file" && uri) {
+	if (kind === "file" && uri)
 		return awaitPreflight(
 			() =>
 				deps.resolveFileEvidence
@@ -301,22 +413,21 @@ export async function resolveEvidenceVerified(
 					: resolveNativeGoalFileEvidence(uri, deps.cwd?.() ?? process.cwd(), signal),
 			signal,
 		);
-	}
 	if (kind === "user") {
-		const resolved = deps.resolveUserEvidence?.(summary, uri);
-		if (!resolved) return { verified: false, reason: "user-statement verification is unavailable" };
-		return resolved.verified
-			? { verified: true, uri: `user-message:${resolved.messageEntryId}` }
-			: { verified: false, reason: resolved.reason };
+		const r = deps.resolveUserEvidence?.(summary, uri);
+		if (!r) return { verified: false, reason: "user-statement verification is unavailable" };
+		return r.verified
+			? { verified: true, uri: `user-message:${r.messageEntryId}` }
+			: { verified: false, reason: r.reason };
 	}
 	const trimmedUri = uri?.trim();
 	if (!trimmedUri) return { verified: undefined };
 	if (kind === "tool" || kind === "test") {
-		const resolved = deps.resolveToolEvidence?.(uri!, kind);
-		if (!resolved) return { verified: false, reason: "session evidence verification is unavailable" };
-		return resolved.verified
-			? { verified: true, uri: resolved.toolCallId, outcome: resolved.outcome }
-			: { verified: false, reason: resolved.reason };
+		const r = deps.resolveToolEvidence?.(uri!, kind);
+		if (!r) return { verified: false, reason: "session evidence verification is unavailable" };
+		return r.verified
+			? { verified: true, uri: r.toolCallId, outcome: r.outcome }
+			: { verified: false, reason: r.reason };
 	}
 	if (kind === "worker") {
 		if (!deps.getLaneRecords || !deps.getWorkerClaimSnapshots) return { verified: false };
@@ -325,14 +436,9 @@ export async function resolveEvidenceVerified(
 		if (!record) return { verified: false };
 		const claim = deps.getWorkerClaimSnapshots().find((candidate) => candidate.requestId === laneId);
 		if (!claim) return { verified: false };
-		// An unreviewed mutation (parentReviewRequired && no parentReviewedAt) can never verify true --
-		// this is what stops an unreviewed worker completion from ungating goal completion through
-		// the existing verified/complete gate (goal-tool-core's isVerifiedOrUserEvidence/complete).
+		// Unreviewed mutations (parentReviewRequired && !parentReviewedAt) cannot verify true.
 		if (claim.parentReviewRequired === true && claim.parentReviewedAt === undefined) return { verified: false };
-		// The host's own check of the report can refuse what the worker's status claims: a report whose
-		// stated claims are contradicted or missing named proof does not verify a requirement. Absent (an
-		// older claim, or one with nothing to check) and `accepted` verify as before; `unverified` (a text
-		// answer after a report request) stands as it always did, because nothing was checked either way.
+		// Host verdict can refuse a worker's completion claim; absent/`accepted`/`unverified` pass through.
 		const verdict = claim.hostVerdict?.verdict;
 		if (verdict === "needs_more" || verdict === "rejected" || verdict === "blocked") return { verified: false };
 		return { verified: claim.status === "completed" };

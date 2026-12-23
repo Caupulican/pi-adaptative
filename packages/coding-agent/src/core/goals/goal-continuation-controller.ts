@@ -1,6 +1,6 @@
 /** Derive one action or wait for a goal from its lifecycle, live work and remaining requirements. */
 import { getUnprovenGoalRequirementIds } from "./goal-acceptance.ts";
-import { EXPIRED_WORKER_RECHECK_MS } from "./goal-continuation-defaults.ts";
+import { EXPIRED_WORKER_RECHECK_MS, hardStallStopTurns } from "./goal-continuation-defaults.ts";
 import { currentGoalExecutorRefusal, executorAdmissionExhausted } from "./goal-executor-refusal.ts";
 import { isSystemBlockedGoal } from "./goal-lifecycle.ts";
 import type { GoalState, Requirement } from "./goal-state.ts";
@@ -24,12 +24,7 @@ function getBoundInFlightRequirements(
 	);
 }
 
-/**
- * When every bound in-flight requirement's wait ends. A requirement's deadline is `maxWorkerWaitMs` after its binding, or
- * after its worker's attempt may run again when that is later (`retryOffsetMs`, keyed by the bound lane, negative once
- * the retry passed): a worker waiting out a subscription's usage reset is waiting correctly, and its full wait counts from
- * its resumption, while it is suspended and once it runs again.
- */
+/** Wait deadline for bound in-flight requirements (`maxWorkerWaitMs` after binding or later retry offset). */
 function workerWaitTiming(
 	requirements: readonly Requirement[],
 	now: string | undefined,
@@ -55,12 +50,7 @@ function workerWaitTiming(
 		: { timedOut: false, resumeAt: new Date(recoveryAtMs).toISOString() };
 }
 
-/**
- * A plan wait from what is left of it. `remainingMs` is measured on the orchestration clock that stamped the plan's last
- * movement, so the timeout is decided there and needs no reading of `now`. The resume instant is `now` plus what is left,
- * on the continuation clock that arms the wake. A wait with nothing left has timed out; without a remaining time it has no
- * deadline, as a worker wait does without a clock.
- */
+/** Plan wait deadline derived from remaining orchestration-clock ms and continuation `now`. */
 function planWaitTiming(
 	remainingMs: number | undefined,
 	now: string | undefined,
@@ -72,12 +62,7 @@ function planWaitTiming(
 	return { timedOut: false, resumeAt: new Date(nowMs + remainingMs).toISOString() };
 }
 
-/**
- * A watch bound to one of the goal's requirements (the `watch` tool's `forRequirement`), as the session's watch ledger holds
- * it: the latest armed for that requirement. Live while it still waits, with what is left of that wait in milliseconds on
- * the routines clock its end time is on (before its end time, until that time; a GitHub watch past it awaiting its last
- * read, until that read is due to settle, or one read interval); else how it ended.
- */
+/** Latest watch bound to a goal requirement (`forRequirement`), with remaining ms on the routines clock while live. */
 export interface GoalBoundWatch {
 	readonly requirementId: string;
 	readonly definitionKey?: string;
@@ -99,11 +84,7 @@ export function boundWatchesOf(
 	};
 }
 
-/**
- * The wait on live bound watches: each wakes the session with its result or, at its end time, with what it last saw, so
- * the loop has nothing to do until then. The resume instant (the earliest end time, turned from the routines clock's
- * remaining time into the continuation clock) only recovers a lost wake, as a plan wait's deadline does.
- */
+/** Wait decision for live bound watches; `resumeAt` recovers a lost wake. */
 function watchWait(
 	live: readonly GoalBoundWatch[],
 	baseDecision: GoalContinuationBaseDecision,
@@ -142,6 +123,7 @@ export type GoalContinuationReasonCode =
 	| "goal_budget_limited"
 	| "goal_cancelled"
 	| "stall_limit_reached"
+	| "stall_recovery_exhausted"
 	| "goal_completion_required"
 	| "acceptance_evidence_required"
 	| "blocked_requirements_present"
@@ -231,11 +213,7 @@ function boundWorkerContinuation(args: {
 	};
 }
 
-/**
- * The decision while steps of the goal's running plan are in flight: the loop waits on the plan as it does on a bound
- * worker. The plan's own wake is the primary one; the stable deadline (the plan's last movement plus the worker wait limit)
- * recovers a lost wake and ends a plan that has stopped moving, as a worker wait ends. Undefined when no step is in flight.
- */
+/** Wait decision while steps of the goal's running plan are in flight; undefined when none are. */
 function planContinuation(args: {
 	stepsInFlight: number | undefined;
 	inFlightStepIds?: readonly string[];
@@ -273,97 +251,37 @@ export function evaluateGoalContinuation(args: {
 	state?: GoalState;
 	identityConflict?: string;
 	settings: GoalContinuationSettings;
-	/**
-	 * LaneIds currently queued/running AND tagged with THIS goal's id (see `LaneRecord.goalId`).
-	 * When an open requirement is bound (`Requirement.boundLaneId`) to one of these lanes, the
-	 * goal is WAITING on that worker rather than stalled or ready for another pass: the loop must not
-	 * submit a hollow continuation prompt (which would waste a turn while no parent work can advance),
-	 * and the idle scheduler must not race a re-dispatch against the same open requirement. Optional
-	 * so every pre-existing (in-flight-unaware) caller keeps compiling and behaving unchanged.
-	 */
+	/** Queued/running laneIds tagged with this goal's id (`LaneRecord.goalId`). */
 	inFlightGoalLaneIds?: ReadonlySet<string>;
 	/** A queued, leased or suspended attempt still belongs to the scheduler or retry owner. */
 	admissionPendingLaneIds?: ReadonlySet<string>;
-	/**
-	 * Current time as an ISO string, paired with `maxWorkerWaitMs` to detect a bound in-flight
-	 * requirement that has hung past its deadline (see below). Optional so every pre-existing
-	 * caller that omits it keeps behaving byte-identically -- the goal waits indefinitely, exactly
-	 * as before this field existed.
-	 */
+	/** Current ISO time, paired with `maxWorkerWaitMs` for worker wait timeouts. */
 	now?: string;
-	/**
-	 * Maximum milliseconds a bound in-flight requirement (`Requirement.boundAt`) may wait before
-	 * this returns `action:"continue"`/`reasonCode:"worker_wait_timeout"` for autonomous recovery
-	 * instead of `"waiting"` -- a worker that is alive-but-hung past its deadline must not wait
-	 * forever. Only takes effect when BOTH `now` and this are supplied; recovery fires only once EVERY
-	 * bound-in-flight open requirement has individually passed `boundAt + maxWorkerWaitMs`, so a
-	 * goal with a mix of fresh and stale bindings keeps waiting on the fresh one.
-	 */
+	/** Max ms every bound in-flight requirement may wait past `boundAt` before escalating to `worker_wait_timeout`. */
 	maxWorkerWaitMs?: number;
-	/**
-	 * Bound lanes (`Requirement.boundLaneId`) whose in-flight worker attempt was given a later retry (suspended for it, or
-	 * leased and running after it), with the retry's offset from now in milliseconds (negative once it passed), measured
-	 * on the orchestration clock that stamped the retry. The worker wait of such a lane counts from that retry instead of
-	 * from its binding when later, so a worker waiting out a usage reset is not given up on, nor once it runs again.
-	 */
+	/** Bound lanes with a later retry offset (ms from now on the orchestration clock). */
 	workerRetryOffsetMs?: ReadonlyMap<string, number>;
-	/**
-	 * Bound lanes (`Requirement.boundLaneId` -- SAME id-space as `inFlightGoalLaneIds`, not the raw
-	 * worktree-sync `laneKey`) whose worktree-sync lane has a rebase stopped on conflicts
-	 * (`LaneFacts.rebaseInProgress`). The caller (`goal-runtime-snapshot.ts`) is responsible for
-	 * translating live per-worktree-lane status into this id-space by matching each status entry's
-	 * own `boundLaneId` against the requirement -- this function stays pure and never resolves a
-	 * worktree laneKey itself, exactly like `inFlightGoalLaneIds` never resolves a herdr job id.
-	 * Checked BEFORE the waiting branch (see `lane_sync_conflict` below): a stalled-but-conflicted
-	 * worker must get the resolve directive, not silently wait forever. Optional so every
-	 * pre-existing caller keeps compiling and behaving byte-identically when omitted or empty.
-	 */
+	/** Bound `Requirement.boundLaneId` values with a worktree-sync rebase stopped on conflicts. */
 	laneSyncConflictLaneKeys?: ReadonlySet<string>;
-	/**
-	 * Bound lanes (`Requirement.boundLaneId`, same id-space note as {@link laneSyncConflictLaneKeys})
-	 * whose worktree-sync lane is stale and must sync with current main before further work
-	 * (`sync_required`, i.e. NOT already covered by `laneSyncConflictLaneKeys` -- a lane with a
-	 * rebase in progress is reported as a conflict, never double-counted here). Checked BEFORE the
-	 * waiting branch, same precedence rationale as above. Optional so every pre-existing caller keeps
-	 * compiling and behaving byte-identically when omitted or empty.
-	 */
+	/** Bound `Requirement.boundLaneId` values requiring rebase sync (disjoint from conflicts). */
 	syncRequiredLaneKeys?: ReadonlySet<string>;
-	/**
-	 * Background tool_task ids that are still running and cited by this goal's evidence or by
-	 * linked open task_steps. The loop must wait for those terminals the same way it waits on
-	 * a bound worker — a handoff stub is not completion.
-	 */
+	/** Running background `tool_task` ids cited by this goal or its linked open steps. */
 	inFlightToolTaskIds?: ReadonlySet<string>;
-	/**
-	 * Steps of this goal's running plan that the plan moves by itself: running, starting, or ready (being released or
-	 * decided now). The plan executor wakes the root with each combined result and whenever a step needs it, so while any
-	 * is in flight the loop waits as it does for a bound worker, whether or not the goal has an open requirement. A step
-	 * that is held or unable to move does not hold the loop, so a plan that cannot go on never parks the goal.
-	 */
+	/** In-flight steps of this goal's running plan (running, admitted, or ready). */
 	planStepsInFlight?: number;
-	/** IDs of the in-flight plan steps counted in `planStepsInFlight`, named when the plan wait times out. */
+	/** IDs of in-flight plan steps counted in `planStepsInFlight`. */
 	planInFlightStepIds?: readonly string[];
-	/**
-	 * What is left of the running plan's wait, in milliseconds, measured on the orchestration clock that stamped the plan's
-	 * last movement (a release, a settlement, a hold or a join): the snapshot computes it as that movement plus
-	 * `maxWorkerWaitMs`, minus the orchestration clock's reading now. Its deadline is therefore fixed while the plan is quiet.
-	 */
+	/** Remaining ms on the running plan's wait on the orchestration clock. */
 	planRemainingMs?: number;
-	/**
-	 * Verification obligations still failed on the branch. Once nothing else stands between the
-	 * goal and completion, they are the operator's call — rerun the check or `/verify dismiss` —
-	 * not a reason to keep spending continuation turns on an answer the host will never accept.
-	 */
+	/** Verification obligations still failed on the branch. */
 	activeVerificationIds?: readonly string[];
-	/**
-	 * The watches bound to the goal's requirements, the latest per requirement (`GoalWatchFacts.boundTo`). While every open
-	 * requirement waits on a live one, the loop waits for its wake as it does for a bound worker; a requirement still open
-	 * after its watch ended is work to act on.
-	 */
+	/** Latest watches bound to this goal's requirements (`GoalWatchFacts.boundTo`). */
 	boundWatches?: readonly GoalBoundWatch[];
 	isCovered?: (requirementId: string) => boolean;
 	/** Whether a watch the session armed for itself still waits. */
 	sessionWatchLive?: boolean;
+	/** Earliest remaining milliseconds across live own watches, when any exist. */
+	sessionWatchRemainingMs?: number;
 	/** Open requirements System One judged, at p >= 0.90, to wait on state outside the session (`goal-outside-wait.ts`). */
 	outsideWaitRequirementIds?: readonly string[];
 }): GoalContinuationDecision {
@@ -407,49 +325,26 @@ export function evaluateGoalContinuation(args: {
 		satisfiedRequirementIds,
 	};
 
-	if (args.identityConflict)
-		return {
-			...baseDecision,
-			action: "waiting",
-			reasonCode: "goal_identity_conflict",
-			message: args.identityConflict,
-		};
-	if (state.status === "completed") {
-		return {
-			...baseDecision,
-			action: "finalize",
-			reasonCode: "goal_completed",
-			message: "The goal is marked as completed.",
-		};
-	}
+	const decide = (
+		action: GoalContinuationAction,
+		reasonCode: GoalContinuationReasonCode,
+		message: string,
+		extra?: Partial<GoalContinuationDecision>,
+	): GoalContinuationDecision => ({ ...baseDecision, action, reasonCode, message, ...extra });
 
-	if (state.status === "paused") {
-		return {
-			...baseDecision,
-			action: "stop",
-			reasonCode: "goal_paused",
-			message: "The goal is paused by the owner.",
-		};
-	}
+	if (args.identityConflict) return decide("waiting", "goal_identity_conflict", args.identityConflict);
+	if (state.status === "completed") return decide("finalize", "goal_completed", "The goal is marked as completed.");
+	if (state.status === "paused") return decide("stop", "goal_paused", "The goal is paused by the owner.");
 
 	if (state.status === "blocked") {
-		// Explicit owner blocks stay distinguishable and prompt the operator immediately.
-		if (!isSystemBlockedGoal(state)) {
-			return {
-				...baseDecision,
-				action: "ask-user",
-				reasonCode: "goal_blocked",
-				message: state.blockedReason
-					? `The goal is blocked: ${state.blockedReason}`
-					: "The goal is explicitly blocked.",
-			};
-		}
+		const blockedMsg = state.blockedReason
+			? `The goal is blocked: ${state.blockedReason}`
+			: "The goal is explicitly blocked.";
+		if (!isSystemBlockedGoal(state)) return decide("ask-user", "goal_blocked", blockedMsg);
 
-		// A system-originated block (transient provider failure, runaway guard, temporary tool
-		// unavailability) is recoverable. If independent work is running, wait on it.
-		const boundInFlightRequirements = getBoundInFlightRequirements(state.requirements, args.inFlightGoalLaneIds);
+		// A system-originated block is recoverable; wait on any independent work still running.
 		const blockedWorkerContinuation = boundWorkerContinuation({
-			boundInFlightRequirements,
+			boundInFlightRequirements: getBoundInFlightRequirements(state.requirements, args.inFlightGoalLaneIds),
 			admissionPending: args.admissionPendingLaneIds,
 			baseDecision,
 			now: args.now,
@@ -459,60 +354,85 @@ export function evaluateGoalContinuation(args: {
 				"A system interruption occurred, but a worker is dispatched against an open requirement; waiting for it before stopping.",
 		});
 		if (blockedWorkerContinuation) return blockedWorkerContinuation;
-		if (args.inFlightToolTaskIds && args.inFlightToolTaskIds.size > 0) {
+		if (args.inFlightToolTaskIds?.size)
+			return decide(
+				"waiting",
+				"tool_task_in_flight",
+				`A system interruption occurred, but background tool_task(s) ${[...args.inFlightToolTaskIds].join(", ")} are still running; waiting before continuing.`,
+			);
+		if (watched.live.length > 0)
+			return watchWait(
+				watched.live,
+				baseDecision,
+				args.now,
+				`A system interruption occurred, but watch(es) ${namedWatches(watched.live)} still wait on outside work for open requirements; waiting for their wake before stopping.`,
+			);
+		return decide("ask-user", "goal_blocked", blockedMsg);
+	}
+
+	if (state.status === "usage_limited")
+		return decide(
+			"ask-user",
+			"goal_usage_limited",
+			"The goal stopped after the active provider reached a usage limit.",
+		);
+	if (state.status === "budget_limited")
+		return decide("stop", "goal_budget_limited", "The goal exhausted its configured budget.");
+	if (state.status === "cancelled") return decide("stop", "goal_cancelled", "The goal has been cancelled.");
+
+	const hardStop = hardStallStopTurns(args.settings.maxStallTurns);
+	const stallExhaustedDecision = () =>
+		decide(
+			"ask-user",
+			"stall_recovery_exhausted",
+			`The goal remained unchanged for ${state.stallTurns} turns, exhausting its recovery grace after the ${args.settings.maxStallTurns}-turn threshold. Owner input or a changed plan is required before continuing. ${SHARED_PREMISE_CHECK}`,
+		);
+	const boundLiveIds = new Set(watched.live.map((item) => item.requirementId));
+	const outsideOpenIds = args.sessionWatchLive
+		? (args.outsideWaitRequirementIds ?? []).filter((id) => openRequirementIds.includes(id))
+		: [];
+	const hasUnboundOutsideWait = outsideOpenIds.some((id) => !boundLiveIds.has(id));
+	const unboundWatchCovered =
+		hasUnboundOutsideWait &&
+		openRequirementIds.length > 0 &&
+		openRequirementIds.every((id) =>
+			projectRunnableRequirements(
+				state.requirements,
+				new Set([...boundLiveIds, ...outsideOpenIds]),
+				args.isCovered ?? (() => false),
+				admissionTime,
+			).waitingOnWatch.has(id),
+		);
+	const allOpenWaitingOnBoundWatch =
+		waitingOnWatch.size > 0 && openRequirementIds.every((id) => waitingOnWatch.has(id));
+	const watchWaitDecision = (): GoalContinuationDecision | undefined => {
+		if (allOpenWaitingOnBoundWatch) {
+			return watchWait(
+				watched.live,
+				baseDecision,
+				args.now,
+				`Every open requirement waits on a live watch: ${namedWatches(watched.live)}. Each wakes you with its result, or with what it last saw when its deadline passes.`,
+			);
+		}
+		if (unboundWatchCovered) {
+			const remaining = [
+				...watched.live.flatMap((watch) => (watch.remainingMs === undefined ? [] : [watch.remainingMs])),
+				...(args.sessionWatchRemainingMs === undefined ? [] : [args.sessionWatchRemainingMs]),
+			];
+			const timing = planWaitTiming(
+				remaining.length > 0 ? Math.max(1, Math.min(...remaining)) : undefined,
+				args.now,
+			);
 			return {
 				...baseDecision,
 				action: "waiting",
-				reasonCode: "tool_task_in_flight",
-				message: `A system interruption occurred, but background tool_task(s) ${[...args.inFlightToolTaskIds].join(", ")} are still running; waiting before continuing.`,
+				reasonCode: "watch_in_flight",
+				message: `Every open requirement waits on live watch(es) covering outside work (${[...new Set([...boundLiveIds, ...outsideOpenIds])].join(", ")}). Each wakes you when it ends.`,
+				...(timing.resumeAt ? { resumeAt: timing.resumeAt } : {}),
 			};
 		}
-		const blockedWatches = watched.live;
-		if (blockedWatches.length > 0) {
-			return watchWait(
-				blockedWatches,
-				baseDecision,
-				args.now,
-				`A system interruption occurred, but watch(es) ${namedWatches(blockedWatches)} still wait on outside work for open requirements; waiting for their wake before stopping.`,
-			);
-		}
-
-		return {
-			...baseDecision,
-			action: "ask-user",
-			reasonCode: "goal_blocked",
-			message: state.blockedReason
-				? `The goal is blocked: ${state.blockedReason}`
-				: "The goal is explicitly blocked.",
-		};
-	}
-
-	if (state.status === "usage_limited") {
-		return {
-			...baseDecision,
-			action: "ask-user",
-			reasonCode: "goal_usage_limited",
-			message: "The goal stopped after the active provider reached a usage limit.",
-		};
-	}
-
-	if (state.status === "budget_limited") {
-		return {
-			...baseDecision,
-			action: "stop",
-			reasonCode: "goal_budget_limited",
-			message: "The goal exhausted its configured budget.",
-		};
-	}
-
-	if (state.status === "cancelled") {
-		return {
-			...baseDecision,
-			action: "stop",
-			reasonCode: "goal_cancelled",
-			message: "The goal has been cancelled.",
-		};
-	}
+		return undefined;
+	};
 
 	const objectiveRefusal = currentGoalExecutorRefusal(state, admissionTime);
 	if (objectiveRefusal)
@@ -525,51 +445,48 @@ export function evaluateGoalContinuation(args: {
 			resumeAt: objectiveRefusal.retryAt,
 		};
 
-	// Worktree-sync directives take precedence over the "waiting" branch below: a worker whose bound
-	// lane is conflicted or stale is NOT merely in-flight-and-quiet -- it needs an explicit directive
-	// (resolve conflicts, or sync) delivered through the continuation prompt, and a stalled-but-stale
-	// worker must never be left waiting indefinitely for a sync it was never told to run. Conflict is
-	// checked first: a lane with a rebase already stopped on conflicts cannot usefully be told to
-	// "sync" again (that lane's `sync_required` flag is never set while `rebaseInProgress` is true --
-	// see `goal-runtime-snapshot.ts` -- so the two sets below are disjoint by construction, not by a
-	// priority check here).
-	const laneSyncConflictLaneKeys = args.laneSyncConflictLaneKeys;
-	const conflictedRequirements = laneSyncConflictLaneKeys
-		? state.requirements.filter(
-				(requirement) =>
-					requirement.status === "open" &&
-					requirement.boundLaneId !== undefined &&
-					laneSyncConflictLaneKeys.has(requirement.boundLaneId),
-			)
-		: [];
-	if (conflictedRequirements.length > 0) {
+	// Worktree-sync directives precede waiting; conflict and sync_required sets are disjoint by construction.
+	const laneSyncContinuation = (
+		laneKeys: ReadonlySet<string> | undefined,
+		reasonCode: "lane_sync_conflict" | "lane_sync_required",
+		formatMessage: (ids: string) => string,
+	): GoalContinuationDecision | undefined => {
+		if (!laneKeys) return undefined;
+		const reqs = state.requirements.filter(
+			(r) => r.status === "open" && r.boundLaneId !== undefined && laneKeys.has(r.boundLaneId),
+		);
+		if (reqs.length === 0) return undefined;
+		if (
+			hardStop > 0 &&
+			state.stallTurns >= hardStop &&
+			!args.planStepsInFlight &&
+			!args.inFlightToolTaskIds?.size &&
+			!watchWaitDecision()
+		)
+			return stallExhaustedDecision();
+		const syncRequirementIds = reqs.map((r) => r.id);
 		return {
 			...baseDecision,
 			action: "continue",
-			reasonCode: "lane_sync_conflict",
-			syncRequirementIds: conflictedRequirements.map((requirement) => requirement.id),
-			message: `Requirement(s) ${conflictedRequirements.map((requirement) => requirement.id).join(", ")} are bound to a worktree-sync lane with a rebase stopped on conflicts; resolve via worktree_sync action:"continue" (or "abort_sync") before this goal can progress further.`,
+			reasonCode,
+			syncRequirementIds,
+			message: formatMessage(syncRequirementIds.join(", ")),
 		};
-	}
-
-	const syncRequiredLaneKeys = args.syncRequiredLaneKeys;
-	const syncRequiredRequirements = syncRequiredLaneKeys
-		? state.requirements.filter(
-				(requirement) =>
-					requirement.status === "open" &&
-					requirement.boundLaneId !== undefined &&
-					syncRequiredLaneKeys.has(requirement.boundLaneId),
-			)
-		: [];
-	if (syncRequiredRequirements.length > 0) {
-		return {
-			...baseDecision,
-			action: "continue",
-			reasonCode: "lane_sync_required",
-			syncRequirementIds: syncRequiredRequirements.map((requirement) => requirement.id),
-			message: `Requirement(s) ${syncRequiredRequirements.map((requirement) => requirement.id).join(", ")} are bound to a worktree-sync lane that must rebase current main before further work; deliver worktree_sync action:"sync" to the bound worker, or run it directly for an idle lane.`,
-		};
-	}
+	};
+	const laneSyncDecision =
+		laneSyncContinuation(
+			args.laneSyncConflictLaneKeys,
+			"lane_sync_conflict",
+			(ids) =>
+				`Requirement(s) ${ids} are bound to a worktree-sync lane with a rebase stopped on conflicts; resolve via worktree_sync action:"continue" (or "abort_sync") before this goal can progress further.`,
+		) ??
+		laneSyncContinuation(
+			args.syncRequiredLaneKeys,
+			"lane_sync_required",
+			(ids) =>
+				`Requirement(s) ${ids} are bound to a worktree-sync lane that must rebase current main before further work; deliver worktree_sync action:"sync" to the bound worker, or run it directly for an idle lane.`,
+		);
+	if (laneSyncDecision) return laneSyncDecision;
 
 	// A running plan under the goal holds the loop whether or not a requirement is open: a goal recorded without
 	// requirements, or one whose requirements are all closed, has put its remaining work into the plan just the same.
@@ -582,15 +499,9 @@ export function evaluateGoalContinuation(args: {
 		maxWorkerWaitMs: args.maxWorkerWaitMs,
 	});
 
-	// A worker is dispatched (queued/running) against an open requirement this goal owns — wait
-	// for it rather than submit a hollow pass or let the stall counter judge the goal unproductive.
-	// Checked BEFORE the stall check so an in-flight worker always wins over an accumulated stall
-	// count: the goal isn't stalled, it's actively being worked by something other than this loop.
+	// Wait on bound workers before checking stall count so active workers never look stalled.
 	const boundInFlightRequirements = getBoundInFlightRequirements(state.requirements, args.inFlightGoalLaneIds);
-	// Never-hang backstop: a worker alive-but-hung past its deadline must return control to the
-	// autonomous parent for inspection and recovery instead of waiting forever. Only evaluated when
-	// the caller supplies BOTH a clock reading and a deadline; recovers only once EVERY bound-in-flight
-	// requirement has individually timed out, so one fresh binding keeps the goal legitimately waiting.
+	// Never-hang backstop once every bound in-flight requirement has passed its deadline.
 	const workerContinuation = boundWorkerContinuation({
 		boundInFlightRequirements,
 		admissionPending: args.admissionPendingLaneIds,
@@ -611,85 +522,65 @@ export function evaluateGoalContinuation(args: {
 		return workerContinuation;
 	if (planWait?.action === "waiting") return planWait;
 	if (workerContinuation?.action === "waiting") return workerContinuation;
-	if (args.inFlightToolTaskIds?.size) {
-		return {
-			...baseDecision,
-			action: "waiting",
-			reasonCode: "tool_task_in_flight",
-			message: `Background tool_task(s) ${[...args.inFlightToolTaskIds].join(", ")} are still running; wait once via tool_task before continuing or completing.`,
-		};
-	}
+	if (args.inFlightToolTaskIds?.size)
+		return decide(
+			"waiting",
+			"tool_task_in_flight",
+			`Background tool_task(s) ${[...args.inFlightToolTaskIds].join(", ")} are still running; wait once via tool_task before continuing or completing.`,
+		);
+	const activeWatchWait = watchWaitDecision();
+	if (activeWatchWait) return activeWatchWait;
+	if (hardStop > 0 && state.stallTurns >= hardStop) return stallExhaustedDecision();
 	if (workerContinuation) return workerContinuation;
 	if (planWait) return planWait;
 
-	// Only active goals may recover repeated requirement blockers; lifecycle stops above retain
-	// authority over their preserved requirement history. Recovery is not permission to abandon work.
+	// Only active goals may recover repeated requirement blockers; lifecycle stops above keep authority.
 	const MAX_REQUIREMENT_BLOCKS = 3;
 	const exhaustedIds = new Set(state.requirements.filter(executorAdmissionExhausted).map((item) => item.id));
 	for (const reqId of blockedRequirementIds) {
 		if (exhaustedIds.has(reqId)) continue;
 		const blockCount = state.events.filter((e) => e.type === "block_requirement" && e.id === reqId).length;
-
-		if (blockCount >= MAX_REQUIREMENT_BLOCKS) {
-			return {
-				...baseDecision,
-				action: "continue",
-				reasonCode: "stall_limit_reached",
-				message: `Requirement '${reqId}' has been blocked ${blockCount} times. Inspect the blocker evidence and use a distinct recovery approach; ask the owner only when the blocker is a verified owner/approval boundary. ${SHARED_PREMISE_CHECK}`,
-			};
-		}
+		if (blockCount >= MAX_REQUIREMENT_BLOCKS)
+			return decide(
+				"continue",
+				"stall_limit_reached",
+				`Requirement '${reqId}' has been blocked ${blockCount} times. Inspect the blocker evidence and use a distinct recovery approach; ask the owner only when the blocker is a verified owner/approval boundary. ${SHARED_PREMISE_CHECK}`,
+			);
 	}
 
 	if (openRequirementIds.length === 0) {
-		if (blockedRequirementIds.length > 0 && blockedRequirementIds.every((id) => exhaustedIds.has(id))) {
-			return {
-				...baseDecision,
-				action: "ask-user",
-				reasonCode: "executor_admission_exhausted",
-				message:
-					"Every remaining requirement exhausted its three executor admissions. Restore an eligible executor or revise its scope, then resume the goal.",
-			};
-		}
-		if (blockedRequirementIds.length > 0) {
-			return {
-				...baseDecision,
-				action: "continue",
-				reasonCode: "blocked_requirements_present",
-				message:
-					"All remaining legacy goal requirements are blocked. Verify each blocker, reopen recoverable work, and ask the owner only for a proven owner/approval boundary.",
-			};
-		}
+		if (blockedRequirementIds.length > 0 && blockedRequirementIds.every((id) => exhaustedIds.has(id)))
+			return decide(
+				"ask-user",
+				"executor_admission_exhausted",
+				"Every remaining requirement exhausted its three executor admissions. Restore an eligible executor or revise its scope, then resume the goal.",
+			);
+		if (blockedRequirementIds.length > 0)
+			return decide(
+				"continue",
+				"blocked_requirements_present",
+				"All remaining legacy goal requirements are blocked. Verify each blocker, reopen recoverable work, and ask the owner only for a proven owner/approval boundary.",
+			);
 		const unprovenRequirementIds = getUnprovenGoalRequirementIds(state);
-		if (unprovenRequirementIds.length > 0) {
-			return {
-				...baseDecision,
-				action: "continue",
-				reasonCode: "acceptance_evidence_required",
-				message: `Requirement(s) ${unprovenRequirementIds.join(", ")} still need trusted acceptance evidence.`,
-			};
-		}
-
-		const activeVerificationIds = args.activeVerificationIds;
-		if (activeVerificationIds && activeVerificationIds.length > 0) {
-			// A red check is ordinary iteration, not a stopping point: compiles and tests fail many
-			// times before work lands. Asking the operator here threw away the autonomy the goal exists
-			// for. The loop keeps going; the runaway and stall guards bound it, and only an
-			// environment failure is the operator's to dismiss.
-			return {
-				...baseDecision,
-				action: "continue",
-				reasonCode: "verification_repair_required",
-				message: `Verification obligation(s) ${activeVerificationIds.join(", ")} are red. Read the failing output, find why it broke, repair the owning code, then rerun the same check in the same directory; the goal completes only after it passes. If the failure is environmental (missing toolchain, package, network, permissions), attempt authorized recovery within granted capabilities first; ask the operator or request /verify dismissal only when authorized recovery is exhausted, ungranted, or requires a proven owner/approval boundary.`,
-			};
-		}
+		if (unprovenRequirementIds.length > 0)
+			return decide(
+				"continue",
+				"acceptance_evidence_required",
+				`Requirement(s) ${unprovenRequirementIds.join(", ")} still need trusted acceptance evidence.`,
+			);
+		if (args.activeVerificationIds?.length)
+			// Red checks are ordinary iteration; keep repairing under stall/runaway guards.
+			return decide(
+				"continue",
+				"verification_repair_required",
+				`Verification obligation(s) ${args.activeVerificationIds.join(", ")} are red. Read the failing output, find why it broke, repair the owning code, then rerun the same check in the same directory; the goal completes only after it passes. If the failure is environmental (missing toolchain, package, network, permissions), attempt authorized recovery within granted capabilities first; ask the operator or request /verify dismissal only when authorized recovery is exhausted, ungranted, or requires a proven owner/approval boundary.`,
+			);
 		if (state.requirements.length > 0)
-			return {
-				...baseDecision,
-				action: "continue",
-				reasonCode: "goal_completion_required",
-				message:
-					"All requirements are proven. Mark the goal complete only after confirming no required work remains.",
-			};
+			return decide(
+				"continue",
+				"goal_completion_required",
+				"All requirements are proven. Mark the goal complete only after confirming no required work remains.",
+			);
 	}
 
 	const heldIds = new Set([...waitingOnExecutor, ...waitingOnWatch]);
@@ -703,73 +594,47 @@ export function evaluateGoalContinuation(args: {
 			.map((item) => item.executorRefusal!.retryAt)
 			.sort()[0];
 		if (!retryAt && watched.live.length === 0)
-			return {
-				...baseDecision,
-				action: "ask-user",
-				reasonCode: "executor_admission_exhausted",
-				message:
-					"Executor admission was refused three times for the remaining scope. Change the requirement or restore the required executor before retrying.",
-			};
-		return {
-			...baseDecision,
-			action: "waiting",
-			reasonCode: "executor_admission_backoff",
-			message:
-				"The remaining work waits on an eligible executor or a bound watch. Admission will be retried at its deadline.",
-			...(retryAt ? { resumeAt: retryAt } : {}),
-		};
-	}
-
-	// Every open requirement waits on outside work a live watch follows: a pass now has nothing to advance.
-	if (waitingOnWatch.size > 0 && openRequirementIds.every((id) => waitingOnWatch.has(id))) {
-		return watchWait(
-			watched.live,
-			baseDecision,
-			args.now,
-			`Every open requirement waits on a live watch: ${namedWatches(watched.live)}. Each wakes you with its result, or with what it last saw when its deadline passes.`,
+			return decide(
+				"ask-user",
+				"executor_admission_exhausted",
+				"Executor admission was refused three times for the remaining scope. Change the requirement or restore the required executor before retrying.",
+			);
+		return decide(
+			"waiting",
+			"executor_admission_backoff",
+			"The remaining work waits on an eligible executor or a bound watch. Admission will be retried at its deadline.",
+			retryAt ? { resumeAt: retryAt } : undefined,
 		);
 	}
 
-	if (args.settings.maxStallTurns > 0 && state.stallTurns >= args.settings.maxStallTurns) {
-		return {
-			...baseDecision,
-			action: "continue",
-			reasonCode: "stall_limit_reached",
-			message: `The goal has reached the recovery threshold of ${args.settings.maxStallTurns} unchanged turns. Do not repeat the same operation: inspect failure evidence, use a different approach, tool, or route, and keep working unless a true owner/approval boundary is proven. ${SHARED_PREMISE_CHECK}`,
-		};
-	}
-
-	if (watched.ended.length > 0) {
-		return {
-			...baseDecision,
-			action: "continue",
-			reasonCode: "goal_active",
-			endedWatches: watched.ended,
-			message: `Watch(es) ${namedWatches(watched.ended)} ended while their requirement is still open. Act on each result: record the requirement's evidence when the outside work succeeded; repair it when it failed; when it is still pending, arm a new watch on it with forRequirement.`,
-		};
-	}
-
+	if (args.settings.maxStallTurns > 0 && state.stallTurns >= args.settings.maxStallTurns)
+		return decide(
+			"continue",
+			"stall_limit_reached",
+			`The goal has reached the recovery threshold of ${args.settings.maxStallTurns} unchanged turns. Do not repeat the same operation: inspect failure evidence, use a different approach, tool, or route, and keep working unless a true owner/approval boundary is proven. ${SHARED_PREMISE_CHECK}`,
+		);
+	if (watched.ended.length > 0)
+		return decide(
+			"continue",
+			"goal_active",
+			`Watch(es) ${namedWatches(watched.ended)} ended while their requirement is still open. Act on each result: record the requirement's evidence when the outside work succeeded; repair it when it failed; when it is still pending, arm a new watch on it with forRequirement.`,
+			{ endedWatches: watched.ended },
+		);
 	// System One judged these requirements to wait on outside state, and nothing the session armed follows any of it.
 	const linked = new Set([...watched.live, ...watched.ended].map((watch) => watch.requirementId));
 	const unwatched = args.sessionWatchLive
 		? []
 		: (args.outsideWaitRequirementIds ?? []).filter((id) => openRequirementIds.includes(id) && !linked.has(id));
-	if (unwatched.length > 0) {
-		return {
-			...baseDecision,
-			action: "continue",
-			reasonCode: "goal_active",
-			unwatchedRequirementIds: unwatched,
-			message: `Requirement(s) ${unwatched.join(", ")} wait on state outside the session, and no watch follows it. Read that state now; while it is still pending, arm a watch on it with forRequirement set to the requirement and end the turn instead of polling.`,
-		};
-	}
-
-	return {
-		...baseDecision,
-		action: "continue",
-		reasonCode: "goal_active",
-		message: state.requirements.length
-			? "The goal is active and making progress."
-			: "The compact goal record is active.",
-	};
+	if (unwatched.length > 0)
+		return decide(
+			"continue",
+			"goal_active",
+			`Requirement(s) ${unwatched.join(", ")} wait on state outside the session, and no watch follows it. Read that state now; while it is still pending, arm a watch on it with forRequirement set to the requirement and end the turn instead of polling.`,
+			{ unwatchedRequirementIds: unwatched },
+		);
+	return decide(
+		"continue",
+		"goal_active",
+		state.requirements.length ? "The goal is active and making progress." : "The compact goal record is active.",
+	);
 }

@@ -133,3 +133,68 @@ it("avoids full-snapshot bloat on no-op observations while preserving crash reco
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("recovers transient snapshot diagnostics even when sibling observations are pending, while rejecting unrecoverable ones", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-session-work-diff-race-"));
+	try {
+		initGitRepo(dir);
+		const roots = ownerSessionStorageRoots(dir);
+		const manager = SessionManager.create(dir, roots);
+		const journal = createSessionWorkEvidenceJournal(() => manager);
+		const objectiveId = "obj-race";
+
+		const baseline = await journal.ensureBaseline(objectiveId, dir);
+		const scope = journal.getWorkEvidence(objectiveId)[0]!;
+		await journal.openObservation(objectiveId, baseline.repositoryRoot, "obs-live", {
+			effect: "typed_owned_write",
+			branchAnchor: baseline.branchAnchor,
+		});
+		await journal.recordObservedChange(objectiveId, baseline.repositoryRoot, ["tracked.txt"], {
+			operationSucceeded: false,
+			effect: "typed_owned_write",
+			observedMutation: true,
+			diagnostic: "repository_fingerprint_unavailable",
+			branchAnchor: baseline.branchAnchor,
+		});
+		// Re-open the live sibling marker so pendingObservationIds is non-empty alongside the recoverable diagnostic.
+		await journal.openObservation(objectiveId, baseline.repositoryRoot, "obs-sibling", {
+			effect: "typed_owned_write",
+			branchAnchor: baseline.branchAnchor,
+		});
+		const retried = await journal.ensureBaseline(objectiveId, dir);
+		expect(retried.baselineStatus).toBe("captured");
+		expect(retried.created).toBe(false);
+		const recoveredScope = journal.getWorkEvidence(objectiveId)[0]!;
+		expect(recoveredScope.diagnostic).toBe("repository_observation_terminal_missing");
+		expect(recoveredScope.pendingObservationIds).toEqual(["obs-live", "obs-sibling"]);
+		expect(recoveredScope.pathScope).toBe("repository");
+		expect(recoveredScope.baseline).toEqual(scope.baseline);
+
+		// A recoverable diagnostic without any pending observation is also cleared by recoverObservations.
+		await journal.closeObservation(objectiveId, baseline.repositoryRoot, "obs-live", baseline.branchAnchor);
+		await journal.closeObservation(objectiveId, baseline.repositoryRoot, "obs-sibling", baseline.branchAnchor);
+		await journal.recordObservedChange(objectiveId, baseline.repositoryRoot, [], {
+			operationSucceeded: false,
+			effect: "observe",
+			observedMutation: true,
+			diagnostic: "repository_fingerprint_unstable",
+			branchAnchor: baseline.branchAnchor,
+		});
+		await journal.recoverObservations(objectiveId, []);
+		expect(journal.getWorkEvidence(objectiveId)[0]?.diagnostic).toBeUndefined();
+
+		// Non-recoverable diagnostic must still block further baseline capture.
+		await journal.recordObservedChange(objectiveId, baseline.repositoryRoot, [], {
+			operationSucceeded: false,
+			effect: "observe",
+			observedMutation: true,
+			diagnostic: "baseline_capture_unstable",
+			branchAnchor: baseline.branchAnchor,
+		});
+		await expect(journal.ensureBaseline(objectiveId, dir)).rejects.toThrow(
+			/Recover the original repository baseline before further mutation/,
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { AgentSession } from "../../core/agent-session.ts";
 import type { ActiveSessionContext, AgentSessionRuntimeResource } from "../../core/agent-session-runtime.ts";
 import type { CiStatusSource, CiStatusView } from "../../core/ci-status-view.ts";
@@ -23,8 +23,7 @@ function discoverChildCiRepos(parentCwd: string): string[] {
 		return readdirSync(parentCwd, { withFileTypes: true })
 			.filter((entry) => entry.isDirectory() && !entry.isSymbolicLink() && !entry.name.startsWith("."))
 			.map((entry) => join(parentCwd, entry.name))
-			.filter((dir) => existsSync(join(dir, ".git")) && existsSync(join(dir, ".github", "workflows", CI_WORKFLOW)))
-			.slice(0, MAX_MULTI_REPO_CHILDREN);
+			.filter((dir) => existsSync(join(dir, ".git")) && existsSync(join(dir, ".github", "workflows", CI_WORKFLOW)));
 	} catch {
 		return [];
 	}
@@ -83,6 +82,7 @@ export class CiSessionResource implements AgentSessionRuntimeResource, CiStatusS
 						commands: ReturnType<typeof createCiCommandPort>;
 						reader: GithubWatchHostReader;
 					},
+					multiRepo?: { connectionScope: string },
 				) => {
 					const repoCommands = existing?.commands ?? createCiCommandPort(repoCwd, onDiagnostic);
 					const repoReader = existing?.reader ?? new GithubWatchHostReader(repoCommands);
@@ -91,6 +91,7 @@ export class CiSessionResource implements AgentSessionRuntimeResource, CiStatusS
 						paths: repoPaths,
 						signal,
 						onDiagnostic,
+						...(multiRepo ? { connectionScope: multiRepo.connectionScope, suppressPassiveNotices: true } : {}),
 						getSubscribedSubjects: () => [
 							...session.backgroundLanes.getHostEventSubjects(),
 							...repoReader.ciSubjects(filterShas(watches.ciShas())),
@@ -162,14 +163,42 @@ export class CiSessionResource implements AgentSessionRuntimeResource, CiStatusS
 				const repoEntries: Array<{ root: string; reader: GithubWatchHostReader }> = [];
 				const evidenceReaders: CiFailureEvidenceReader[] = [];
 				const sources = [];
+				const resolvedChildren: CiGitPaths[] = [];
 				for (const childDir of children) {
 					const childPaths = await resolveCiGitPathsAsync(childDir, signal);
 					signal.throwIfAborted();
-					if (!childPaths) continue;
+					if (childPaths) resolvedChildren.push(childPaths);
+				}
+				resolvedChildren.sort((a, b) => {
+					const aMain = a.gitDir === a.commonDir ? 0 : 1;
+					const bMain = b.gitDir === b.commonDir ? 0 : 1;
+					return aMain - bMain || a.root.localeCompare(b.root);
+				});
+				const usedLabels = new Set<string>();
+				const uniqueRepoLabel = (root: string): string => {
+					const base = basename(root) || root;
+					let label = base;
+					for (let n = 2; usedLabels.has(label); n++) label = `${base}-${n}`;
+					usedLabels.add(label);
+					return label;
+				};
+				const attachedByStatusDir = new Map<
+					string,
+					{ attached: NonNullable<Awaited<ReturnType<typeof attachRepo>>>; roots: string[] }
+				>();
+				for (const childPaths of resolvedChildren.slice(0, MAX_MULTI_REPO_CHILDREN)) {
+					const shared = attachedByStatusDir.get(childPaths.statusDir);
+					if (shared) {
+						shared.roots.push(childPaths.root);
+						repoEntries.push({ root: childPaths.root, reader: shared.attached.repoReader });
+						followRepo(childPaths, shared.attached.repoCommands, shared.attached.repoReader);
+						continue;
+					}
+					const roots = [childPaths.root];
 					const attached = await attachRepo(
 						childPaths.root,
 						childPaths,
-						(shas) => shas.filter((sha) => ownsCommit(childPaths.root, sha)),
+						(shas) => shas.filter((sha) => roots.some((root) => ownsCommit(root, sha))),
 						(ev) => {
 							evidenceReaders.push(ev);
 							return () => {
@@ -177,8 +206,11 @@ export class CiSessionResource implements AgentSessionRuntimeResource, CiStatusS
 								if (index >= 0) evidenceReaders.splice(index, 1);
 							};
 						},
+						undefined,
+						{ connectionScope: `ci:${uniqueRepoLabel(childPaths.root)}` },
 					);
 					if (!attached) continue;
+					attachedByStatusDir.set(childPaths.statusDir, { attached, roots });
 					repoEntries.push({ root: childPaths.root, reader: attached.repoReader });
 					followRepo(childPaths, attached.repoCommands, attached.repoReader);
 					attached.repoReader.primeCiRepository();

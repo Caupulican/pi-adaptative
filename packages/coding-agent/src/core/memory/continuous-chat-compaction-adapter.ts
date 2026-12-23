@@ -46,7 +46,10 @@ import type {
 } from "./continuous-chat-compaction.ts";
 import { ContinuousChatAccountingHold } from "./continuous-chat-compaction.ts";
 import { renderContinuousChatViewBlocks } from "./continuous-chat-projection.ts";
-import { CONTINUOUS_CHAT_SYSTEM_PROMPT } from "./continuous-chat-prompt.ts";
+import {
+	CONTINUOUS_CHAT_COMPACTION_INSTRUCTIONS,
+	CONTINUOUS_CHAT_COMPACTION_SYSTEM_PROMPT,
+} from "./continuous-chat-prompt.ts";
 import type { ContinuousChatSummaryModelResolution } from "./continuous-chat-settings.ts";
 import {
 	ContinuousChatAccountingBusy,
@@ -59,19 +62,15 @@ import {
 import type { ContinuousChatSummaryAdmission } from "./continuous-chat-summary-demand.ts";
 import type { ContinuousChatNodeCoordinate } from "./continuous-chat-tree.ts";
 
-/** The exact system prompt, tools and model of a provider request. A compaction on the same model repeats all three. */
 export interface ContinuousChatPrefixSnapshot {
 	systemPrompt: string;
 	tools: readonly Tool[];
 	model: CacheLaneModel | undefined;
 }
-
-/** The model and thinking level a node opened with; every request of the node runs on exactly these. */
 interface PinnedSummary {
 	model: Model<Api>;
 	thinkingLevel: Extract<ContinuousChatSummaryModelResolution, { ok: true }>["thinkingLevel"];
 }
-
 function userText(text: string): Message {
 	return { role: "user", content: [{ type: "text", text }], timestamp: Date.now() };
 }
@@ -87,67 +86,43 @@ export function continuousChatPrefixOf(
 	};
 }
 
-/**
- * The accepted provider prefix. The accepted-request hook records it. Until a request is accepted, `resolve` falls back
- * to the agent's current prefix, which is what the next request will send.
- */
+/** Accepted provider prefix snapshot; falls back to the agent's current prefix until recorded. */
 export class ContinuousChatPrefixSource {
 	private accepted: ContinuousChatPrefixSnapshot | undefined;
-
-	/** Records what an accepted provider request sent: its system prompt and tools, and the model that cached them. */
 	record(context: { systemPrompt?: string; tools?: readonly Tool[] }, model: CacheLaneModel): void {
 		this.accepted = { systemPrompt: context.systemPrompt ?? "", tools: context.tools ?? [], model };
 	}
-
-	/** Discards the recorded snapshot, so `resolve` falls back to the agent's current prefix again. */
 	reset(): void {
 		this.accepted = undefined;
 	}
-
 	current(): ContinuousChatPrefixSnapshot | undefined {
 		return this.accepted;
 	}
-
 	resolve(fallback: () => ContinuousChatPrefixSnapshot): ContinuousChatPrefixSnapshot {
 		return this.accepted ?? fallback();
 	}
 }
 
-/** Background compaction port. `validate()` reports availability without controlling chat activation. */
 export interface ContinuousChatCompactionAdapterPort extends ContinuousChatCompactionPort {
-	/** Throws one actionable Error when the configured summary model cannot run the chat's compactions. */
 	validate(): void;
-	/** Read-only inspection of any owner-actionable unresolved accounting hold. */
 	inspectAccountingHold?(): ContinuousChatAccountingHoldDiagnostic | undefined;
-	/** Inspects accounting health, logging and publishing any transition into or out of an owner-actionable hold. */
 	checkAccountingHealth?(): ContinuousChatAccountingHoldDiagnostic | undefined;
-	/** Operator-acknowledged clearing of unrecoverable spend holds. */
 	acknowledgeAccountingHold?(): ContinuousChatAccountingRepairResult;
+	allowsBoundedBacklogCatchup?(): boolean;
 }
 
 export interface ContinuousChatCompactionAdapterDeps {
-	/** The owner's isolated completion, `ReflectionController.runIsolatedCompletion`. */
 	complete(options: IsolatedCompletionOptions): Promise<IsolatedCompletionResult>;
-	/** The getter the runtime also receives as `prefixHead`, so a compaction and its job agree on the snapshot. */
 	prefixHead(): ContinuousChatPrefixSnapshot;
-	/** The configured summary model, checked now: setting, registry, egress and thinking level. */
 	summary(): ContinuousChatSummaryModelResolution;
-	/** Resolved once when a job opens, so physical responses retain their original session owner. */
 	usage(): SessionSemanticUsageDelivery;
-	/** The summaries' daily spend, shared across projects: new claims wait once its limit is reached. */
 	spend: ContinuousChatSpendMeter;
-	/**
-	 * The model registry's billing: the daily limit then counts and holds metered summaries only, and a summary on a
-	 * subscription model is held by its plan's usage windows instead.
-	 */
 	billing?: ModelBilling;
-	/** Notifies the session when a summary model fails at runtime so `summary()` can self-heal onto a healthy model. */
 	onModelFailure?(
 		model: Model<Api>,
 		errorMessage: string | undefined,
 		account?: ProviderResponseAccount,
 	): void | Promise<void>;
-	/** Called when owner-actionable unresolved accounting holds appear, change, or clear. */
 	onAccountingHoldObserved?(diagnostic: ContinuousChatAccountingHoldDiagnostic | undefined): void;
 }
 
@@ -186,15 +161,12 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 	private accountingKey(model: CacheLaneModel, sessionId: string): string {
 		return sha256Json([sessionId, model.provider, model.id, model.api, model.baseUrl]);
 	}
-
 	private accountingKeys(model: CacheLaneModel, sessionId: string, metered: boolean): string[] {
 		if (metered) return [this.accountingKey(model, sessionId)];
 		return Array.from({ length: UNMETERED_SUMMARY_SLOTS }, (_, slot) =>
 			sha256Json([sessionId, model.provider, model.id, model.api, model.baseUrl, slot]),
 		);
 	}
-
-	/** Whether a summary on `model` counts against the daily dollar limit (`countsAgainstDollars`). */
 	private metered(model: Model<Api> | undefined): boolean {
 		return countsAgainstDollars(model, this.deps.billing);
 	}
@@ -238,9 +210,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 				this.pendingSettlements.delete(token);
 				try {
 					pending.onSettled?.();
-				} catch {
-					/* Deferred cleanup failure must not block remaining settlements. */
-				}
+				} catch {}
 			} catch (error) {
 				// The persisted claim remains the fence; the next dispatch poll retries the same settlement.
 				if (!pending.warned) {
@@ -334,7 +304,6 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 	validate(): void {
 		this.summaryModel();
 	}
-
 	private inspectAccountingHoldStatus():
 		| { readonly ok: true; readonly diagnostic: ContinuousChatAccountingHoldDiagnostic | undefined }
 		| { readonly ok: false } {
@@ -349,7 +318,6 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 		const status = this.inspectAccountingHoldStatus();
 		return status.ok ? status.diagnostic : undefined;
 	}
-
 	checkAccountingHealth(): ContinuousChatAccountingHoldDiagnostic | undefined {
 		const status = this.inspectAccountingHoldStatus();
 		if (!status.ok) return undefined;
@@ -387,7 +355,10 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 		this.checkAccountingHealth();
 		return result;
 	}
-
+	allowsBoundedBacklogCatchup(): boolean {
+		const summary = this.deps.summary();
+		return summary.ok && !this.metered(summary.model);
+	}
 	dispatchHold(): ContinuousChatDispatchHold | undefined {
 		const meter = this.deps.spend;
 		const summary = this.deps.summary();
@@ -469,7 +440,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 			api,
 			baseUrl,
 			summary.thinkingLevel,
-			shared ? prefix.systemPrompt : CONTINUOUS_CHAT_SYSTEM_PROMPT,
+			shared ? prefix.systemPrompt : CONTINUOUS_CHAT_COMPACTION_SYSTEM_PROMPT,
 			shared ? prefix.tools : [],
 		]);
 	}
@@ -477,17 +448,13 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 	private summaryModel(): Model<Api> {
 		return this.summaryResolution().model;
 	}
-
 	private summaryResolution(): Extract<ContinuousChatSummaryModelResolution, { ok: true }> {
 		const summary = this.deps.summary();
 		if (!summary.ok) throw new Error(summary.reason);
 		return summary;
 	}
 
-	/**
-	 * Throws unless the summary configuration resolves, now, to the model and thinking level the node opened with. An
-	 * attempted substitution is logged at warn and fails the attempt in plain words; nothing is sent to the other model.
-	 */
+	/** Throws unless summary config still resolves to the pinned model and thinking level. */
 	private assertPinned(pinned: PinnedSummary, signal: AbortSignal | undefined): void {
 		signal?.throwIfAborted();
 		const current = this.summaryResolution();
@@ -511,13 +478,6 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 		);
 	}
 
-	/**
-	 * The job's own system prompt and tools are not sent: the accepted request's snapshot is, when the summary model
-	 * shares its cache, and the chat's stable system prompt without tools otherwise. Every send is an independent request:
-	 * the node's causal view, its task, and only the latest correction note when the send carries one. No earlier reply
-	 * (thinking included) and no earlier note is replayed. Every physical request reserves its own durable receipt
-	 * before dispatch, bound to the job and node, even if the logical completion is cancelled.
-	 */
 	open(
 		prefix: ContinuousChatCompactionPrefix,
 		target: ContinuousChatNodeCoordinate,
@@ -536,7 +496,6 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 			throw new ContinuousChatAccountingHold(error);
 		}
 		const node = `node-${target.level}-${target.ordinal}`;
-		// A background node can summarize several tasks. Its execution-time goal is not its billing owner.
 		const origin = { sessionId: capturedOrigin.sessionId, operationId: `${jobId}:${node}` };
 		const head = this.deps.prefixHead();
 		const { model: pinnedModel, thinkingLevel: pinnedThinking } = this.summaryResolution();
@@ -574,14 +533,17 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 				}
 				try {
 					let attempt = 0;
-					const request: Message[] = [view, userText(task)];
-					if (correction !== undefined) request.push(userText(correction));
 					const runTurn = async (toolFree = false) => {
 						this.assertPinned(pinned, signal);
 						const { model, thinkingLevel } = pinned;
 						const sharesCache = head.model !== undefined && sameCacheLane(head.model, model);
-						const systemPrompt = sharesCache ? head.systemPrompt : CONTINUOUS_CHAT_SYSTEM_PROMPT;
+						const systemPrompt = sharesCache ? head.systemPrompt : CONTINUOUS_CHAT_COMPACTION_SYSTEM_PROMPT;
 						const activeTools = sharesCache && !toolFree ? [...head.tools] : [];
+						const request: Message[] = [
+							view,
+							userText(sharesCache ? `${CONTINUOUS_CHAT_COMPACTION_INSTRUCTIONS}\n\n${task}` : task),
+						];
+						if (correction !== undefined) request.push(userText(correction));
 						let guardRejected = false;
 						let admittedInFlight = false;
 						let accountingRejection: ContinuousChatAccountingHold | Error | undefined;
@@ -604,12 +566,11 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 									usage.assertAvailable();
 								}
 								this.assertPinned(pinned, requestSignal);
-								if (!sameCacheLane(pinned.model, requestModel)) {
+								if (!sameCacheLane(pinned.model, requestModel))
 									this.refuseSubstitution(pinned, {
 										model: requestModel,
 										thinkingLevel: pinned.thinkingLevel,
 									});
-								}
 								return undefined;
 							} catch (error) {
 								if (
@@ -699,7 +660,6 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 													receiptId: admittedToken,
 													observedAtMs: () => observedAtMs,
 													admitPhysical: () => {
-														// Session closure can overtake asynchronous provider admission.
 														closing?.throwIfAborted();
 														returnReservation = admission?.reserve();
 														if (admission && !returnReservation) throw new ContinuousChatAccountingHold();
@@ -721,11 +681,9 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 											admittedInFlight = true;
 											return {
 												complete: (message) => {
-													// Freeze host observation time before the usage journal performs synchronous I/O.
 													observedAtMs = this.timers.now();
 													terminal = message.stopReason;
 													if (terminal === "error") {
-														// A diagnostic must never interrupt settlement or log the provider's text.
 														try {
 															failure = classifyFailure({
 																message: message.errorMessage ?? "",
@@ -811,9 +769,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 							(result.stopReason === "toolUse" || assistant?.content.some((block) => block.type === "toolCall"))
 						) {
 							toolFree = true;
-						} else {
-							break;
-						}
+						} else break;
 						turn = await runTurn(toolFree);
 					}
 					const { completion: result, assistant } = turn;
@@ -822,13 +778,10 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 						const reason = result.errorMessage ?? "no error message";
 						throw new Error(`Continuous-chat compaction stopped (${result.stopReason}): ${reason}`);
 					}
-					if (assistant.content.some((block) => block.type === "toolCall")) {
+					if (assistant.content.some((block) => block.type === "toolCall"))
 						throw new Error("Continuous-chat compaction called a tool; compactions are tool-free.");
-					}
 					return result.text;
 				} catch (error) {
-					// A watchdog can return a logical result ahead of the provider ticket. Release the node for
-					// replay once the existing physical response settles, without consuming a model failure.
 					if (getUsageDeliveryRuntimePort().isCompletionUsagePending(error))
 						throw new ContinuousChatAccountingHold(error);
 					throw error;
@@ -841,7 +794,6 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 	}
 }
 
-/** Builds the compaction port that the runtime and the chat host receive. */
 export function createContinuousChatCompactionAdapter(
 	deps: ContinuousChatCompactionAdapterDeps,
 ): ContinuousChatCompactionAdapterPort {

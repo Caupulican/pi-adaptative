@@ -41,7 +41,7 @@ import {
 	bindWorkerAttemptTools,
 	type WorkerWriteEvidence,
 	workerExecutionEvidence,
-	workerWriteCitation,
+	workerToolCompletionNote,
 } from "./worker-attempt-tools.ts";
 import type { WorkerPeerDispatch } from "./worker-control-transcript.ts";
 import { WorkerConversationOwnershipError } from "./worker-conversation-revision.ts";
@@ -123,10 +123,7 @@ type WorkerCompletionInput = Parameters<WorkerRunnerOptions["complete"]>[0];
 /** Provider/child-loop settlement has no process kill tier; its grace is independent of shell disposal. */
 const WORKER_PHYSICAL_SETTLEMENT_GRACE_MS = 5_000;
 
-/**
- * Tool selection for one worker conversation, the same learning root runs: the evidence-gated hints
- * learned for the worker's model, and each tool call recorded into the shared evidence store.
- */
+/** Per-worker tool selection learning: evidence-gated hints for the worker's model plus shared call recording. */
 export interface WorkerToolSelection {
 	hints(): string | undefined;
 	begin(toolCallId: string, toolName: string, args: unknown): void;
@@ -208,17 +205,9 @@ export interface WorkerAttemptExecutorOptions {
 	timers?: TimerSource;
 	/** Observer invoked when a worker wall-clock stop is attributed to provider infra degradation. */
 	onInfraDegraded?: WorkerRunnerOptions["onInfraDegraded"];
-	/**
-	 * Live worker supervision. Called once per executed tool call with what actually happened on this
-	 * attempt. Supervision is advisory: it never blocks the call it observes, and a failure inside it
-	 * is swallowed by its own owner rather than failing the worker.
-	 */
+	/** Advisory per-tool-call live supervision; never blocks or fails the observed worker. */
 	observeWorkerProgress?(observation: WorkerProgressObservation, signal?: AbortSignal): Promise<unknown> | unknown;
-	/**
-	 * Plan one request's context with root's own request-context controller, on this conversation's
-	 * lane (context GC, path aliases, the authority context; the head-only steps absent).
-	 * `sentPrefixCount` indexes `messages`.
-	 */
+	/** Plan request context on this conversation's lane (without head-only steps); `sentPrefixCount` indexes `messages`. */
 	planRequest?(
 		messages: AgentMessage[],
 		sentPrefixCount: number,
@@ -248,11 +237,7 @@ export interface WorkerAttemptExecutorOptions {
 	}): void;
 }
 
-/**
- * Constructs one execution exactly once. The caller registers {@link ledger} before calling
- * {@link run}, allowing synchronous disposal to observe mutations and cumulative usage while the
- * provider/tool loop is suspended.
- */
+/** Build one execution once so callers register {@link ledger} before {@link run} for disposal visibility. */
 export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOptions): {
 	ledger: WorkerAttemptExecutionLedger;
 	flushUsage(): void;
@@ -296,8 +281,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 			};
 			let completion: Promise<Output>;
 			try {
-				// Registration precedes any synchronous host callback. Return the actual call promise;
-				// its task rejection still counts as physical settlement for the independent join.
+				// Register before sync callbacks; return call promise so rejections still settle the join.
 				completion = execute(input);
 			} catch (error) {
 				void settle();
@@ -409,10 +393,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 	);
 	const attemptTools = workerAttemptProviderTools(options.model, boundTools);
 	const progressWindow = new ProgressObservationWindow(changedFiles.size);
-	/**
-	 * One live supervision observation per executed tool call. The deterministic churn check runs
-	 * first, because repeated broad validation with no new implementation needs no semantic judgment.
-	 */
+	/** One live supervision check per tool call; deterministic churn check runs before semantic judgment. */
 	const observeToolCall = async (toolName: string, args: unknown, isError: boolean): Promise<void> => {
 		if (!options.observeWorkerProgress) return;
 		const facts = progressWindow.record({ name: toolName, args, isError }, changedFiles, toolIssues);
@@ -433,10 +414,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 			outputTail,
 			...facts,
 		};
-		// Supervision runs beside the worker, never in front of it: the assessment is a System One round trip and
-		// the worker's next tool call does not wait for it. A steer it decides reaches the worker through the
-		// session's worker control at its next turn boundary (or interrupts it now); a verdict that settles after
-		// its attempt ended is fenced at that control boundary. Supervision must not fail the worker it observes.
+		// Async side-car supervision: never blocks/fails the worker; late steers fence at the control boundary.
 		void Promise.resolve()
 			.then(() => options.observeWorkerProgress?.(observation, options.signal))
 			.catch(() => undefined);
@@ -542,8 +520,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 		}
 	};
 	const remainingAttemptTokens = (): number | undefined => options.toolSurface.gateway?.remainingAttemptTokenBudget();
-	// A worker turn is capped by the model's own output limit, never by the lane summary cap: a
-	// claim envelope with findings, or a write tool call carrying a file, does not fit 2048 tokens.
+	// Cap worker turns at the model's output limit, not the 2048-token lane summary cap.
 	const workerOutputTokenCeiling = resolveWorkerOutputTokenCeiling(options.model);
 	// The request about to be sent rides with each reservation: a budget that bounds a run's spend prices it.
 	const reserveProviderBudget = async (
@@ -581,8 +558,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 					undefined,
 					undefined,
 					{
-						// The summarizer extends the worker lane's own last request (its system prompt, tools and
-						// messages exactly as sent) on the same cache, like root's summarizer on the session lane.
+						// Summarizer extends the worker lane's own last request on the same cache.
 						...(() => {
 							const structuredRequest = lastSent
 								? sessionLaneSummarizerRequest({
@@ -642,8 +618,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 							try {
 								let completion: IsolatedCompletionResult;
 								try {
-									// A structured request (cache retained) is the lane's own sent prefix plus one
-									// instruction: sent as is, on the worker lane's affinity. Otherwise a standalone prompt.
+									// Structured cached request reuses sent prefix + instruction; otherwise standalone prompt.
 									const structured =
 										requestOptions.cacheRetention !== undefined && requestOptions.cacheRetention !== "none";
 									completion = await runIsolatedCompletion({
@@ -733,789 +708,770 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 		async run(): Promise<WorkerAttemptExecutionResult> {
 			if (ran) throw new Error("A worker attempt executor may run only once.");
 			ran = true;
-			transcriptStartEntry = options.conversation.transcriptEntryCount;
-			const runStartedAt = Date.now();
-			harnessLog.info("workers", "a worker attempt started", () => ({
-				agentId: options.agentId,
-				taskId: options.durableHandle.taskId,
-				attemptId: options.durableHandle.attemptId,
-				role: options.grant.role,
-				model: options.model.id,
-			}));
-			try {
-				const gateway = options.toolSurface.gateway;
-				if (!gateway) throw new Error("Worker execution requires a capability gateway with durable accounting.");
-				// Bind only on run. Admission can replace an unrun executor with a fallback model.
-				options.toolSurface.toolUsage.bindCheckpoint(() => {
-					gateway.flushUsage();
-				});
-				gateway.bindUsageAccounting(
-					new WorkerUsageAccounting({
-						port: options.lifecycle.beginUsageAccounting(options.durableHandle, options.initialUsage),
-						warn: options.warn,
-						label: `Worker ${options.laneId}`,
-						afterRecord: () => gateway.publishUsage(),
-						timers: accountingTimers,
-					}),
-				);
-				if (options.signal) observeUsageSignal(options.signal);
-				options.signal?.throwIfAborted();
-				const earlierSession = options.conversation.previousAttemptParentSession(options.durableHandle.attemptId);
-				options.conversation.beginAttemptUsage(options.durableHandle.attemptId, options.parentSessionId);
-				if (!options.hasPersistedUsageCheckpoint) {
-					checkpointUsage("Persisted deterministic cumulative usage baseline for the durable worker transcript.");
-				}
-				const rawOutcome = await runWorker({
-					request: options.request,
-					earlierSession: earlierSession !== undefined && earlierSession !== options.parentSessionId,
-					maxUsd: options.request.maxEstimatedUsd,
-					maxWallClockMs: options.grant.budget.maxWallClockMs ?? 0,
-					usageReportId: options.usageReportId,
-					sealChangedFiles,
-					interruptedByParent: () => options.agentControl.deliveredLaneHalt(options.laneId),
-					signal: options.signal,
-					cwd: options.cwd,
-					processCapable: options.processCapable,
-					systemOneCapable: options.toolSurface.allowedTools.includes(SYSTEM_ONE_TOOL_NAME),
-					reportTool: reportHandshake,
-					...(options.onInfraDegraded ? { onInfraDegraded: options.onInfraDegraded } : {}),
-					timers: attemptTimers,
-					...(options.verificationSubjectTaskId
-						? { verificationSubjectTaskId: options.verificationSubjectTaskId }
-						: {}),
-					...(options.applyActions
-						? {
-								applyActions: (actions: readonly WorkerAction[]) => {
-									const report = options.applyActions!(actions, actionJournal);
-									mutations.recordActions(report);
-									return report;
-								},
-							}
-						: {}),
-					complete: trackPhysicalCompletion(async (input: WorkerCompletionInput) => {
-						const { rolePrompt, userPrompt, signal } = input;
-						observeUsageSignal(signal);
-						if (options.recoveredTerminal) {
-							if (options.recoveredTerminal.attemptId !== options.durableHandle.attemptId)
-								throw new WorkerCompletionProtocolError(
-									"Recovered worker terminal belongs to another attempt.",
-								);
-							reportFollowUp.recover(options.recoveredTerminal.submittedReport);
-							for (const blocker of options.recoveredTerminal.blockers) toolIssues.add(blocker);
-							for (const receipt of options.recoveredTerminal.commandReceipts)
-								appendCommandReceipt(commandReceipts, { ...receipt });
-							checkpointUsage("Reused the persisted terminal worker assistant response after recovery.");
-							return projectCompletion(options.recoveredTerminal, currentUsage().costUsd);
-						}
-						const retentionPolicy = createRetentionPolicy(signal);
-						const planRequest = wrapPlanRequestWithEdgeScope(options);
-						let activeProviderTurn: WorkerProviderTurnProtocol | undefined;
-						const closeActiveProviderTurn = (): void => {
-							const active = activeProviderTurn;
-							activeProviderTurn = undefined;
-							active?.close();
-						};
-						options.toolSurface.gateway?.assertBudgetAvailable("worker_provider_completion");
-						const availableTokens = remainingAttemptTokens();
-						if (availableTokens !== undefined && availableTokens <= 0) {
-							throw new Error("Worker token budget exhausted before provider completion.");
-						}
-						const peerPrompt = peerTaskPrompt(options.dispatch, userPrompt, input.userPromptBody);
-						const { systemPrompt, cacheOptions } = prepareWorkerAttemptPrompt(
-							options,
-							rolePrompt,
-							attemptTools,
-							(taskContext) =>
-								options.conversation.ensureAttemptUserPrompt(
-									options.durableHandle.attemptId,
-									peerPrompt?.text ?? userPrompt,
-									peerPrompt ? peerPrompt.body : input.userPromptBody,
-									peerPrompt ? peerPrompt.context(taskContext) : taskContext,
-									peerPrompt?.control ?? nativeTaskControl(options, input),
-								),
-						);
-						let completion: IsolatedCompletionResult;
-						const attemptProviderCompletion = async (): Promise<IsolatedCompletionResult> => {
-							const transcriptCommit = options.conversation.beginTranscriptCommit();
-							const { history } = transcriptCommit;
-							const birth = options.conversation.readBirthView();
-							workerCache = cacheOptions(history, earlierSession !== undefined, birth);
-							const historyLength = history.length;
-							const transcriptCursor = transcriptCommit.cursor;
-							const durableCallbackMessages: WorkerTranscriptMessage[] = [];
-							const consumedHostMessages = new WeakSet<object>();
-							const admitMailboxMessages = (
-								messages: readonly WorkerMailboxConversationMessage[],
-							): AgentMessage[] => {
-								const accepted = options.agentControl.consumeHostEventMessages(
-									options.agentId,
-									options.durableHandle,
-									options.conversation,
-									messages,
-								);
-								return accepted.map(({ message }) => {
-									if (workerControlOf(message)?.k === "host_event") consumedHostMessages.add(message);
-									else if (isAuthenticParentFollowUp(message, options.dispatch.controlMessageId)) {
-										reportFollowUp.clearInitiativeRestrictions();
-										if (edits) edits.restricted = false;
-									}
-									return message;
-								});
-							};
-							let currentRequest:
-								| {
-										requestId: string;
-										assistant?: AssistantMessage;
-										callIds: Set<string>;
-										persisted: boolean;
-								  }
-								| undefined;
-							let callbackFailed = false;
-							let callbackFailure: unknown;
-							const retainCallbackFailure = (error: unknown): void => {
-								if (callbackFailed) return;
-								callbackFailed = true;
-								callbackFailure = error;
-							};
-							const providerTurn = new WorkerProviderTurnProtocol({
-								acquireReservation: (request) =>
-									reserveProviderBudget(
-										workerOutputTokenCeiling,
-										"worker_provider_completion",
-										signal,
-										request,
-									),
-								signal,
-								onFailure: retainCallbackFailure,
-								...workerProviderBilling(options.toolSurface.gateway),
-							});
-							activeProviderTurn = providerTurn;
-							const assertProviderTurn = (): void => {
-								if (activeProviderTurn !== providerTurn)
-									throw new WorkerCompletionProtocolError(
-										"Worker callback belongs to a closed provider attempt.",
-									);
-							};
-							const requireRequest = (requestId: string | undefined) => {
-								assertProviderTurn();
-								if (!currentRequest || currentRequest.requestId !== requestId)
-									throw new WorkerCompletionProtocolError(
-										"Worker callback belongs to a stale or missing provider request.",
-									);
-								return currentRequest;
-							};
-							const persistToolRequest = (message: AssistantMessage, requestId: string | undefined): void => {
-								signal.throwIfAborted();
-								const request = requireRequest(requestId);
-								const toolCallIds = message.content.flatMap((content) =>
-									content.type === "toolCall" ? [content.id] : [],
-								);
-								if (toolCallIds.length === 0) return;
-								if (
-									new Set(toolCallIds).size !== toolCallIds.length ||
-									(request.callIds.size > 0 &&
-										(request.callIds.size !== toolCallIds.length ||
-											toolCallIds.some((id) => !request.callIds.has(id))))
-								)
-									throw new WorkerCompletionProtocolError(
-										"Worker tool request call identities changed or are duplicated.",
-									);
-								if (request.persisted) return;
-								const observed = request.assistant;
-								if (observed) {
-									if (!isDeepStrictEqual(observed.usage, message.usage)) {
-										throw new WorkerCompletionProtocolError(
-											"Worker tool request changed its already accounted provider usage.",
-										);
-									}
-								} else providerTurn.accountAssistantMessage(message);
-								options.toolSurface.gateway?.flushUsage();
-								options.conversation.appendMessage(message);
-								request.persisted = true;
-								request.callIds = new Set(toolCallIds);
-								request.assistant = undefined;
-								checkpointUsage("Persisted worker assistant tool request and its cumulative provider usage.");
-								providerTurn.consumeToolAssistantAndRelease();
-								durableCallbackMessages.push(message);
-							};
-							const preparedTools = new Map<string, { requestId: string; name: string; args: unknown }>();
-							const admittedCalls = new Set<string>();
-							const successfulMutations = new Map<string, WorkerWriteEvidence>();
-							let stopAdmission: (() => void) | undefined;
-							let stopExecution: (() => void) | undefined;
-							let committed = false;
-							const abortTranscriptCursor = (): void => {
-								providerTurn.close();
-								options.conversation.abortTranscriptCommit(transcriptCursor);
-							};
-							signal.addEventListener("abort", abortTranscriptCursor, { once: true });
-							try {
-								signal.throwIfAborted();
-								stopAdmission = options.toolSurface.onToolAdmitted(({ toolCallId, toolName, args }) => {
-									signal.throwIfAborted();
-									if (callbackBoundarySealed)
-										throw new WorkerCompletionProtocolError(
-											"Worker tool admission arrived after execution closed.",
-										);
-									const prepared = preparedTools.get(toolCallId);
-									if (!prepared || prepared.name !== toolName || !isDeepStrictEqual(prepared.args, args))
-										throw new WorkerCompletionProtocolError(
-											"Worker execution does not match its prepared tool request.",
-										);
-									requireRequest(prepared.requestId);
-									preparedTools.delete(toolCallId);
-									checkpointUsage(`Authorized worker tool '${toolName}' under its durable grant.`);
-									options.toolSelection?.begin(toolCallId, toolName, args);
-									if (options.toolSelection) admittedToolSelectionIds.add(toolCallId);
-									admittedCalls.add(toolCallId);
-								});
-								stopExecution = options.toolSurface.onToolExecution(
-									workerExecutionEvidence({
-										admittedCalls,
-										mutations,
-										successfulMutations,
-										commandReceipts,
-										reportHandshake,
-										reportCapture,
-										requestId: () => requireRequest(currentRequest?.requestId).requestId,
-										restrictNestedTool: (toolName, args) => reportFollowUp.restrictToolCall(toolName, args),
-									}),
-								);
-								let result: IsolatedCompletionResult;
-								let warmup: Awaited<ReturnType<typeof reserveWorkerPrefix>>;
-								const requestPrefix = options.conversation.requestPrefix(history, transcriptCursor);
-								try {
-									result = await runIsolatedCompletion({
-										prefixState: requestPrefix.state,
-										historyState: requestPrefix.historyState,
-										returnMessageSuffix: true,
-										systemPrompt,
-										history,
-										mapProviderMessages: birth ? (rows) => markWorkerBirthBoundary(rows, birth) : undefined,
-										messages: [],
-										model: options.model,
-										thinkingLevel: options.thinkingLevel,
-										maxTokens: Math.min(
-											workerOutputTokenCeiling,
-											availableTokens ?? Number.POSITIVE_INFINITY,
-										),
-										tools: attemptTools,
-										requestPreflight: (request) => providerTurn.requestPreflight(request),
-										// One durable request_snapshot per accepted provider request, so the worker's
-										// request start and reasoning level survive in its own conversation.
-										onProviderRequestSnapshot: async (context) => {
-											signal.throwIfAborted();
-											assertProviderTurn();
-											if (currentRequest && currentRequest.callIds.size > 0 && !currentRequest.persisted)
-												throw new WorkerCompletionProtocolError(
-													"Worker provider request advanced before its tool assistant was persisted.",
-												);
-											const { snapshot } = options.conversation.appendRequestSnapshot(context);
-											reportFollowUp.beginRequest();
-											currentRequest = {
-												requestId: snapshot.requestId,
-												callIds: new Set(),
-												persisted: false,
-											};
-											const firstRequest = lastRequest === undefined;
-											lastRequest = { snapshot, openedAt: Date.now() };
-											if (firstRequest)
-												warmup = await reserveWorkerPrefix(context, signal, timers.port("worker-prefix"));
-											lastSent = {
-												model: context.model as Model<Api>,
-												context: context.context,
-												sourceBoundary: context.sourceBoundary ?? {
-													count: context.sourceContext.messages.length,
-													last: context.sourceContext.messages.at(-1),
-												},
-											};
-											options.onRequestAccepted?.(context.context);
-											options.observeWorkerRequest?.(
-												options.agentId,
-												snapshot,
-												firstRequest ? estimateWorkerPrefixTokens(context.context) : undefined,
-											);
-										},
-										beforeToolCall: async (context, toolSignal) => {
-											try {
-												signal.throwIfAborted();
-												persistToolRequest(context.assistantMessage, context.requestId);
-												options.toolSurface.assertHealthy();
-												// The report tool records arguments and ends the run; it is not a granted tool.
-												if (context.toolCall.name === SUBMIT_REPORT_TOOL_NAME) return undefined;
-												if (WORKER_HOST_TOOL_NAMES.has(context.toolCall.name)) {
-													const restricted = reportFollowUp.restrictToolCall(
-														context.toolCall.name,
-														context.args,
-													);
-													return restricted?.block ? restricted : undefined;
-												}
-												const decision = await options.toolSurface.beforeToolCall(context, toolSignal);
-												signal.throwIfAborted();
-												requireRequest(context.requestId);
-												if (!decision?.block) {
-													const restricted = reportFollowUp.restrictToolCall(
-														context.toolCall.name,
-														context.args,
-													);
-													if (restricted?.block) return restricted;
-													if (
-														preparedTools.has(context.toolCall.id) ||
-														admittedCalls.has(context.toolCall.id)
-													)
-														throw new WorkerCompletionProtocolError(
-															"Worker tool request is already prepared or executing.",
-														);
-													preparedTools.set(context.toolCall.id, {
-														requestId: requireRequest(context.requestId).requestId,
-														name: context.toolCall.name,
-														args: structuredClone(context.args),
-													});
-													context.registerCleanup?.(() => {
-														preparedTools.delete(context.toolCall.id);
-														admittedCalls.delete(context.toolCall.id);
-														successfulMutations.delete(context.toolCall.id);
-														if (admittedToolSelectionIds.delete(context.toolCall.id))
-															options.toolSelection?.discard(context.toolCall.id);
-													});
-												}
-												return decision;
-											} catch (error) {
-												retainCallbackFailure(error);
-												throw error;
-											}
-										},
-										afterToolCall: async ({ toolCall, args, result, isError, requestId }) => {
-											try {
-												requireRequest(requestId);
-												if (callbackBoundarySealed) {
-													signal.throwIfAborted();
-													throw new WorkerCompletionProtocolError(
-														"Worker tool completion arrived after its changed-file boundary was sealed.",
-													);
-												}
-												options.toolSurface.assertHealthy();
-												if (!admittedCalls.delete(toolCall.id)) return undefined;
-												signal.throwIfAborted();
-												options.toolSelection?.complete(toolCall.id, !isError, result.content);
-												admittedToolSelectionIds.delete(toolCall.id);
-												const mutation = successfulMutations.get(toolCall.id);
-												successfulMutations.delete(toolCall.id);
-												const duplicateNote =
-													mutation?.kind === "direct" && !isError && options.reviewNewCode
-														? await options.reviewNewCode({
-																toolName: toolCall.name,
-																args,
-																cwd: options.cwd,
-																signal,
-															})
-														: undefined;
-												signal.throwIfAborted();
-												const request = requireRequest(requestId);
-												const receiptNote = recordCommandReceipt(
-													commandReceipts,
-													{
-														requestId: request.requestId,
-														toolCallId: toolCall.id,
-														toolName: toolCall.name,
-														args,
-														isError,
-														result,
-													},
-													reportHandshake,
-												);
-												await observeToolCall(toolCall.name, args, isError);
-												const writeNote = reportHandshake && workerWriteCitation(mutation, isError);
-												const fenced = fenceToolOutput(toolCall.name, result.content);
-												if (!duplicateNote && !receiptNote && !writeNote)
-													return fenced === result.content ? undefined : { content: fenced };
-												const content = fenced.slice();
-												if (duplicateNote) content.push({ type: "text", text: duplicateNote });
-												if (receiptNote) content.push({ type: "text", text: receiptNote });
-												if (writeNote) content.push({ type: "text", text: writeNote });
-												return { content };
-											} catch (error) {
-												retainCallbackFailure(error);
-												throw error;
-											}
-										},
-										onMessage: (message, origin) => {
-											try {
-												if (signal.aborted && message.role === "assistant" && origin !== "local") {
-													providerTurn.close();
-													providerTurn.accountLateAssistantMessage(message);
-													options.toolSurface.gateway?.flushUsage();
-												}
-												if (signal.aborted && message.role === "toolResult") {
-													options.toolSurface.toolUsage.settle(message.toolCallId, message.usage);
-												}
-												signal.throwIfAborted();
-												assertProviderTurn();
-												if (message.role === "assistant" && origin !== "local") {
-													requireRequest(currentRequest?.requestId);
-													warmup?.release(
-														message.stopReason !== "error" && message.stopReason !== "aborted",
-													);
-													warmup = undefined;
-													providerTurn.accountAssistantMessage(message);
-													options.toolSurface.gateway?.flushUsage();
-													// Every provider response, tool use included, against the history its request carried
-													// (this response is not persisted yet).
-													options.observeWorkerResponse?.(message, {
-														agentId: options.agentId,
-														snapshot: lastRequest?.snapshot,
-														requestOpenedAt: lastRequest?.openedAt,
-														history: options.conversation.cacheResponseHistory(),
-													});
-												}
-												// Failed/aborted streams can retain partial tool calls, but the loop never
-												// executes them. Their terminal callback must account and persist the response now.
-												if (
-													message.role === "assistant" &&
-													message.stopReason !== "error" &&
-													message.stopReason !== "aborted" &&
-													message.content.some((content) => content.type === "toolCall")
-												) {
-													// Known calls are normalized before beforeToolCall and persist from that hook.
-													// Retain the request only so immediate unknown/malformed results can close the
-													// transcript without freezing pre-repair arguments into durable history.
-													if (!currentRequest)
-														throw new WorkerCompletionProtocolError(
-															"Worker tool assistant has no provider request.",
-														);
-													currentRequest.assistant = message;
-													currentRequest.callIds = new Set(
-														message.content.flatMap((content) =>
-															content.type === "toolCall" ? [content.id] : [],
-														),
-													);
-													return;
-												}
-												if (message.role === "toolResult") {
-													const request = requireRequest(
-														retainedToolInvocation(message.details)?.requestId,
-													);
-													if (!request.callIds.has(message.toolCallId))
-														throw new WorkerCompletionProtocolError(
-															"Worker tool result does not belong to its provider request.",
-														);
-													if (!request.persisted && request.assistant)
-														persistToolRequest(request.assistant, request.requestId);
-												}
-												if (message.role === "toolResult") {
-													// Validate before persistence and retain billed usage if the append fails.
-													// Tool service usage is separate from assistant reservation epochs.
-													options.toolSurface.toolUsage.settle(message.toolCallId, message.usage);
-												}
-												if (workerControlOf(message)?.k === "host_event") {
-													if (!consumedHostMessages.delete(message))
-														throw new WorkerCompletionProtocolError(
-															"Worker host event was not durably admitted at this boundary.",
-														);
-												} else {
-													options.conversation.appendMessage(message, origin);
-													options.agentControl.acknowledgeMailboxMessage(options.agentId, message);
-												}
-												if (message.role === "assistant" && origin !== "local") {
-													checkpointUsage(
-														"Persisted worker assistant response and its cumulative provider usage.",
-													);
-													providerTurn.consumeTerminalAssistantAndHold();
-												}
-												if (message.role === "toolResult")
-													checkpointUsage(`Persisted worker tool result '${message.toolCallId}'.`);
-												durableCallbackMessages.push(message);
-											} catch (error) {
-												retainCallbackFailure(error);
-												throw error;
-											}
-										},
-										getSteeringMessages: async (): Promise<AgentMessage[]> => {
-											try {
-												signal.throwIfAborted();
-												const includeFollowUp = firstMailboxPoll;
-												firstMailboxPoll = false;
-												const messages = options.agentControl.mailboxMessagesForConversation(
-													options.agentId,
-													options.conversation,
-													includeFollowUp,
-													options.durableHandle.objectiveId,
-												);
-												await checkParentMessages(messages, signal);
-												signal.throwIfAborted();
-												return admitMailboxMessages(messages);
-											} catch (error) {
-												retainCallbackFailure(error);
-												throw error;
-											}
-										},
-										// The parent's halt: taken once, at the next request boundary.
-										getHaltRequest: () => options.agentControl.takeLaneHalt(options.laneId),
-										// The loop's last read of the mailbox settles the host's notes in the same step.
-										getFollowUpMessages: (followUpState): Promise<AgentMessage[]> =>
-											readWorkerFollowUp({
-												signal,
-												read: () =>
-													options.agentControl.mailboxMessagesForConversation(
-														options.agentId,
-														options.conversation,
-														true,
-														options.durableHandle.objectiveId,
-													),
-												check: (messages) => checkParentMessages(messages, signal),
-												admit: admitMailboxMessages,
-												// Asked once, and never when the run has no provider budget left for it.
-												report: () => {
-													options.toolSurface.assertHealthy();
-													return reportHandshake ? reportFollowUp.followUp(followUpState) : [];
-												},
-												settle: hostTools.settle,
-											}).catch((error: unknown) => {
-												retainCallbackFailure(error);
-												throw error;
-											}),
-										// The same per-request projection root gets: the conversation's own retention
-										// compaction, then context GC packing what went stale, priced on this lane.
-										planContext: async ({
-											model: requestModel,
-											messages,
-											sentPrefixCount,
-											wire,
-											measureRequest,
-										}: AgentContextPlanRequest) => {
-											planningMessages = messages;
-											const retain = async (
-												policy: WorkerConversationRetentionPolicy,
-												fallback: AgentMessage[],
-											): Promise<AgentMessage[]> => {
-												try {
-													signal.throwIfAborted();
-													const retained = await options.conversation.compactProviderContext(
-														policy,
-														signal,
-													);
-													signal.throwIfAborted();
-													if (
-														retained.contextUsage.tokens > policy.maxContextTokens &&
-														!retentionWarningEmitted
-													) {
-														retentionWarningEmitted = true;
-														options.warn(
-															`Worker ${options.laneId} has one retained turn larger than its context policy; the complete request still needs a capacity check.`,
-														);
-													}
-													if (
-														retained.status !== "compacted_verified" &&
-														retained.status !== "compacted_deterministic"
-													) {
-														return fallback;
-													}
-													if (retained.compacted) {
-														options.recordCompactionOutcome?.({
-															tokensBefore: retained.compacted.tokensBefore,
-															tokensAfter: retained.compacted.tokensAfter,
-															outputTokens: retained.compacted.usage?.output ?? 0,
-														});
-													}
-													const compacted = retained.context.messages;
-													return sanitizeToolFailureContext(
-														compacted,
-														"",
-														frozenPrefixLength(messages, sentPrefixCount, compacted),
-													).messages;
-												} catch (error) {
-													if (signal.aborted) {
-														retainCallbackFailure(error);
-														signal.throwIfAborted();
-													}
-													if (error instanceof WorkerConversationOwnershipError) {
-														retainCallbackFailure(error);
-														throw error;
-													}
-													if (!retentionWarningEmitted) {
-														retentionWarningEmitted = true;
-														options.warn(
-															`Worker context retention failed: ${error instanceof Error ? error.message : String(error)}`,
-														);
-													}
-													return fallback;
-												}
-											};
-											let retained = retentionPolicy ? await retain(retentionPolicy, messages) : messages;
-											let capacityPolicy = retentionPolicy;
-											let previousTokens = Number.POSITIVE_INFINITY;
-											for (let recovery = 0; ; recovery++) {
-												signal.throwIfAborted();
-												const frozenBelow = frozenPrefixLength(messages, sentPrefixCount, retained);
-												const plan: AgentContextPlan = planRequest
-													? await planRequest(retained, frozenBelow, signal, wire)
-													: { messages: projectWorkerTaskMessages(retained) };
-												const projectKnowledge = options.knowledgeBroker?.projectKnowledge;
-												if (!projectKnowledge) return plan;
-												if (!measureRequest) {
-													plan.discard?.();
-													throw new Error("Worker knowledge requires current request measurement.");
-												}
-												const fitted = await appendWorkerKnowledgeContext({
-													plan,
-													model: requestModel ?? options.model,
-													measureRequest,
-													projectKnowledge,
-													compactionReserveTokens: options.knowledgeCompactionReserveTokens ?? 0,
-													maxOutputTokens: workerOutputTokenCeiling,
-													remainingTokenAllowance: () =>
-														options.toolSurface.gateway?.remainingContextTokenBudget(),
-													signal,
-												});
-												if (fitted.kind === "ready") return fitted.plan;
-												plan.discard?.();
-												if (!capacityPolicy || recovery >= 3 || fitted.promptTokens >= previousTokens)
-													throw new Error(
-														`Worker context capacity exhausted: current status requires ${fitted.promptTokens} estimated tokens, limit ${fitted.limitTokens}, after ${recovery} retention retries.`,
-													);
-												previousTokens = fitted.promptTokens;
-												const deficit = fitted.promptTokens - fitted.limitTokens;
-												const target = Math.max(
-													2,
-													Math.min(
-														capacityPolicy.maxContextTokens - 1,
-														estimateContextTokens(retained).tokens - deficit,
-													),
-												);
-												capacityPolicy = {
-													...capacityPolicy,
-													maxContextTokens: target,
-													keepRecentTokens: Math.min(
-														capacityPolicy.keepRecentTokens,
-														Math.floor(target / 2),
-													),
-												};
-												planningMessages = retained;
-												retained = await retain(capacityPolicy, retained);
-											}
-										},
-										signal,
-										...workerCache,
-										laneKind: "worker",
-										conversationId: `${options.parentSessionId}/worker:${options.agentId}`,
-									});
-								} catch (error) {
-									providerTurn.close();
-									if (signal.aborted) throw error;
-									if (callbackFailed) throw workerCompletionCallbackFailure(callbackFailure);
-									throw error;
-								} finally {
-									warmup?.release(false);
-								}
-								try {
-									options.toolSurface.assertHealthy();
-									providerTurn.assertEverySuccessfulPreflightConsumed();
-								} catch (error) {
-									retainCallbackFailure(error);
-								}
-								const supplementalUsage = providerTurn.accountUnverifiedResultUsageDelta(result.usage);
-								options.toolSurface.gateway?.flushUsage();
-								signal.throwIfAborted();
-								if (supplementalUsage) {
-									checkpointUsage(
-										"Persisted supplemental provider result usage before rejecting unverified completion evidence.",
-									);
-								}
-								providerTurn.close();
-								if (callbackFailed) throw workerCompletionCallbackFailure(callbackFailure);
-								providerTurn.assertProviderOutputPreflight();
-								const evidenced = callbackEvidencedCompletion(
-									result,
-									historyLength,
-									durableCallbackMessages,
-									reportHandshake ? SUBMIT_REPORT_TOOL_NAME : undefined,
-									reportCapture.endCarrierCallId,
-								);
-								signal.throwIfAborted();
-								const appended = options.conversation.commitTranscript(transcriptCursor, evidenced.suffix, {
-									appendMissing: false,
-								});
-								if (appended !== 0)
-									throw new WorkerConversationOwnershipError(
-										"Worker callback transcript verification unexpectedly appended missing messages.",
-									);
-								committed = true;
-								return evidenced.completion;
-							} finally {
-								stopAdmission?.();
-								stopExecution?.();
-								signal.removeEventListener("abort", abortTranscriptCursor);
-								providerTurn.close();
-								if (activeProviderTurn === providerTurn) activeProviderTurn = undefined;
-								if (!committed) options.conversation.abortTranscriptCommit(transcriptCursor);
-							}
-						};
-						try {
-							completion = await runProviderCompletionWithBackoff({
-								attempt: attemptProviderCompletion,
-								onAttemptFailure: closeActiveProviderTurn,
-								provider: options.model.provider,
-								laneId: options.laneId,
-								warn: options.warn,
-								...(signal ? { signal } : {}),
-								timers: timers.port("worker-provider-retry"),
-							});
-						} finally {
-							closeActiveProviderTurn();
-						}
-						const cumulativeUsage = checkpointUsage(
-							"Verified the callback-persisted worker conversation terminal suffix.",
-						);
-						// A replacement or further work can change the evidence. Never reuse an earlier
-						// accepted verdict, and never lose a typed report merely because correction ended in text.
-						return projectCompletion(completion, cumulativeUsage.costUsd);
-					}),
-				});
-				stopUsageClock();
-				const usage = checkpointUsage("Persisted final cumulative worker usage before terminal result.");
-				const failedOutcome = ["failed", "timeout", "budget_exhausted"].includes(rawOutcome.laneStatus);
-				harnessLog.log(failedOutcome ? "warn" : "info", "workers", "a worker attempt finished", () => ({
-					agentId: options.agentId,
-					attemptId: options.durableHandle.attemptId,
-					laneStatus: rawOutcome.laneStatus,
-					reasonCode: rawOutcome.reasonCode,
-					accepted: rawOutcome.accepted,
-					costUsd: rawOutcome.costUsd,
-					changedFiles: changedFiles.size,
-					durationMs: Date.now() - runStartedAt,
-				}));
-				const outputArtifact = terminalOutput
-					? captureWorkerTerminalOutputArtifact({
-							orchestrationHome: options.orchestrationHome,
-							parentSessionId: options.parentSessionId,
-							attemptId: options.durableHandle.attemptId,
-							text: terminalOutput,
-							createdAt: new Date().toISOString(),
-						})
-					: undefined;
-				return {
-					rawOutcome,
-					transcriptStartEntry,
-					haltDelivered: options.agentControl.deliveredLaneHalt(options.laneId) !== undefined,
-					usage,
-					changedFiles: [...changedFiles],
-					...(outputArtifact ? { outputArtifact } : {}),
-				};
-			} catch (error) {
-				harnessLog.warn("workers", "a worker attempt ended with an error", () => ({
-					agentId: options.agentId,
-					attemptId: options.durableHandle.attemptId,
-					aborted: options.signal?.aborted === true,
-					durationMs: Date.now() - runStartedAt,
-				}));
-				throw error;
-			} finally {
-				// Settled already when the loop read its mailbox last; an abnormal end settles here, before the terminal.
-				hostTools.settle();
-				flushFinalWorkerUsage(stopUsageClock, options.toolSurface.gateway);
-				for (const signal of usageSignals) signal.removeEventListener("abort", stopUsageClock);
-				usageSignals.clear();
-			}
+			return harnessLog.withContext({ role: "worker", agentId: options.agentId }, runAttempt);
 		},
 	};
+	async function runAttempt(): Promise<WorkerAttemptExecutionResult> {
+		transcriptStartEntry = options.conversation.transcriptEntryCount;
+		const runStartedAt = Date.now();
+		harnessLog.info("workers", "a worker attempt started", () => ({
+			agentId: options.agentId,
+			taskId: options.durableHandle.taskId,
+			attemptId: options.durableHandle.attemptId,
+			role: options.grant.role,
+			model: options.model.id,
+		}));
+		try {
+			const gateway = options.toolSurface.gateway;
+			if (!gateway) throw new Error("Worker execution requires a capability gateway with durable accounting.");
+			// Bind only on run. Admission can replace an unrun executor with a fallback model.
+			options.toolSurface.toolUsage.bindCheckpoint(() => {
+				gateway.flushUsage();
+			});
+			gateway.bindUsageAccounting(
+				new WorkerUsageAccounting({
+					port: options.lifecycle.beginUsageAccounting(options.durableHandle, options.initialUsage),
+					warn: options.warn,
+					label: `Worker ${options.laneId}`,
+					afterRecord: () => gateway.publishUsage(),
+					timers: accountingTimers,
+				}),
+			);
+			if (options.signal) observeUsageSignal(options.signal);
+			options.signal?.throwIfAborted();
+			const earlierSession = options.conversation.previousAttemptParentSession(options.durableHandle.attemptId);
+			options.conversation.beginAttemptUsage(options.durableHandle.attemptId, options.parentSessionId);
+			if (!options.hasPersistedUsageCheckpoint) {
+				checkpointUsage("Persisted deterministic cumulative usage baseline for the durable worker transcript.");
+			}
+			const rawOutcome = await runWorker({
+				request: options.request,
+				earlierSession: earlierSession !== undefined && earlierSession !== options.parentSessionId,
+				maxUsd: options.request.maxEstimatedUsd,
+				maxWallClockMs: options.grant.budget.maxWallClockMs ?? 0,
+				usageReportId: options.usageReportId,
+				sealChangedFiles,
+				interruptedByParent: () => options.agentControl.deliveredLaneHalt(options.laneId),
+				signal: options.signal,
+				cwd: options.cwd,
+				processCapable: options.processCapable,
+				systemOneCapable: options.toolSurface.allowedTools.includes(SYSTEM_ONE_TOOL_NAME),
+				reportTool: reportHandshake,
+				...(options.onInfraDegraded ? { onInfraDegraded: options.onInfraDegraded } : {}),
+				timers: attemptTimers,
+				...(options.verificationSubjectTaskId
+					? { verificationSubjectTaskId: options.verificationSubjectTaskId }
+					: {}),
+				...(options.applyActions
+					? {
+							applyActions: (actions: readonly WorkerAction[]) => {
+								const report = options.applyActions!(actions, actionJournal);
+								mutations.recordActions(report);
+								return report;
+							},
+						}
+					: {}),
+				complete: trackPhysicalCompletion(async (input: WorkerCompletionInput) => {
+					const { rolePrompt, userPrompt, signal } = input;
+					observeUsageSignal(signal);
+					if (options.recoveredTerminal) {
+						if (options.recoveredTerminal.attemptId !== options.durableHandle.attemptId)
+							throw new WorkerCompletionProtocolError("Recovered worker terminal belongs to another attempt.");
+						reportFollowUp.recover(options.recoveredTerminal.submittedReport);
+						for (const blocker of options.recoveredTerminal.blockers) toolIssues.add(blocker);
+						for (const receipt of options.recoveredTerminal.commandReceipts)
+							appendCommandReceipt(commandReceipts, { ...receipt });
+						checkpointUsage("Reused the persisted terminal worker assistant response after recovery.");
+						return projectCompletion(options.recoveredTerminal, currentUsage().costUsd);
+					}
+					const retentionPolicy = createRetentionPolicy(signal);
+					const planRequest = wrapPlanRequestWithEdgeScope(options);
+					let activeProviderTurn: WorkerProviderTurnProtocol | undefined;
+					const closeActiveProviderTurn = (): void => {
+						const active = activeProviderTurn;
+						activeProviderTurn = undefined;
+						active?.close();
+					};
+					options.toolSurface.gateway?.assertBudgetAvailable("worker_provider_completion");
+					const availableTokens = remainingAttemptTokens();
+					if (availableTokens !== undefined && availableTokens <= 0) {
+						throw new Error("Worker token budget exhausted before provider completion.");
+					}
+					const peerPrompt = peerTaskPrompt(options.dispatch, userPrompt, input.userPromptBody);
+					const { systemPrompt, cacheOptions } = prepareWorkerAttemptPrompt(
+						options,
+						rolePrompt,
+						attemptTools,
+						(taskContext) =>
+							options.conversation.ensureAttemptUserPrompt(
+								options.durableHandle.attemptId,
+								peerPrompt?.text ?? userPrompt,
+								peerPrompt ? peerPrompt.body : input.userPromptBody,
+								peerPrompt ? peerPrompt.context(taskContext) : taskContext,
+								peerPrompt?.control ?? nativeTaskControl(options, input),
+							),
+					);
+					let completion: IsolatedCompletionResult;
+					const attemptProviderCompletion = async (): Promise<IsolatedCompletionResult> => {
+						const transcriptCommit = options.conversation.beginTranscriptCommit();
+						const { history } = transcriptCommit;
+						const birth = options.conversation.readBirthView();
+						workerCache = cacheOptions(history, earlierSession !== undefined, birth);
+						const historyLength = history.length;
+						const transcriptCursor = transcriptCommit.cursor;
+						const durableCallbackMessages: WorkerTranscriptMessage[] = [];
+						const consumedHostMessages = new WeakSet<object>();
+						const admitMailboxMessages = (
+							messages: readonly WorkerMailboxConversationMessage[],
+						): AgentMessage[] => {
+							const accepted = options.agentControl.consumeHostEventMessages(
+								options.agentId,
+								options.durableHandle,
+								options.conversation,
+								messages,
+							);
+							return accepted.map(({ message }) => {
+								if (workerControlOf(message)?.k === "host_event") consumedHostMessages.add(message);
+								else if (isAuthenticParentFollowUp(message, options.dispatch.controlMessageId)) {
+									reportFollowUp.clearInitiativeRestrictions();
+									if (edits) edits.restricted = false;
+								}
+								return message;
+							});
+						};
+						let currentRequest:
+							| {
+									requestId: string;
+									assistant?: AssistantMessage;
+									callIds: Set<string>;
+									persisted: boolean;
+							  }
+							| undefined;
+						let callbackFailed = false;
+						let callbackFailure: unknown;
+						const retainCallbackFailure = (error: unknown): void => {
+							if (callbackFailed) return;
+							callbackFailed = true;
+							callbackFailure = error;
+						};
+						const providerTurn = new WorkerProviderTurnProtocol({
+							acquireReservation: (request) =>
+								reserveProviderBudget(workerOutputTokenCeiling, "worker_provider_completion", signal, request),
+							signal,
+							onFailure: retainCallbackFailure,
+							...workerProviderBilling(options.toolSurface.gateway),
+						});
+						activeProviderTurn = providerTurn;
+						const assertProviderTurn = (): void => {
+							if (activeProviderTurn !== providerTurn)
+								throw new WorkerCompletionProtocolError(
+									"Worker callback belongs to a closed provider attempt.",
+								);
+						};
+						const requireRequest = (requestId: string | undefined) => {
+							assertProviderTurn();
+							if (!currentRequest || currentRequest.requestId !== requestId)
+								throw new WorkerCompletionProtocolError(
+									"Worker callback belongs to a stale or missing provider request.",
+								);
+							return currentRequest;
+						};
+						const persistToolRequest = (message: AssistantMessage, requestId: string | undefined): void => {
+							signal.throwIfAborted();
+							const request = requireRequest(requestId);
+							const toolCallIds = message.content.flatMap((content) =>
+								content.type === "toolCall" ? [content.id] : [],
+							);
+							if (toolCallIds.length === 0) return;
+							if (
+								new Set(toolCallIds).size !== toolCallIds.length ||
+								(request.callIds.size > 0 &&
+									(request.callIds.size !== toolCallIds.length ||
+										toolCallIds.some((id) => !request.callIds.has(id))))
+							)
+								throw new WorkerCompletionProtocolError(
+									"Worker tool request call identities changed or are duplicated.",
+								);
+							if (request.persisted) return;
+							const observed = request.assistant;
+							if (observed) {
+								if (!isDeepStrictEqual(observed.usage, message.usage)) {
+									throw new WorkerCompletionProtocolError(
+										"Worker tool request changed its already accounted provider usage.",
+									);
+								}
+							} else providerTurn.accountAssistantMessage(message);
+							options.toolSurface.gateway?.flushUsage();
+							options.conversation.appendMessage(message);
+							request.persisted = true;
+							request.callIds = new Set(toolCallIds);
+							request.assistant = undefined;
+							checkpointUsage("Persisted worker assistant tool request and its cumulative provider usage.");
+							providerTurn.consumeToolAssistantAndRelease();
+							durableCallbackMessages.push(message);
+						};
+						const preparedTools = new Map<string, { requestId: string; name: string; args: unknown }>();
+						const admittedCalls = new Set<string>();
+						const successfulMutations = new Map<string, WorkerWriteEvidence>();
+						const carrierReceipts = new Map<string, string>();
+						let stopAdmission: (() => void) | undefined;
+						let stopExecution: (() => void) | undefined;
+						let committed = false;
+						const abortTranscriptCursor = (): void => {
+							providerTurn.close();
+							options.conversation.abortTranscriptCommit(transcriptCursor);
+						};
+						signal.addEventListener("abort", abortTranscriptCursor, { once: true });
+						try {
+							signal.throwIfAborted();
+							stopAdmission = options.toolSurface.onToolAdmitted(({ toolCallId, toolName, args }) => {
+								signal.throwIfAborted();
+								if (callbackBoundarySealed)
+									throw new WorkerCompletionProtocolError(
+										"Worker tool admission arrived after execution closed.",
+									);
+								const prepared = preparedTools.get(toolCallId);
+								if (!prepared || prepared.name !== toolName || !isDeepStrictEqual(prepared.args, args))
+									throw new WorkerCompletionProtocolError(
+										"Worker execution does not match its prepared tool request.",
+									);
+								requireRequest(prepared.requestId);
+								preparedTools.delete(toolCallId);
+								checkpointUsage(`Authorized worker tool '${toolName}' under its durable grant.`);
+								options.toolSelection?.begin(toolCallId, toolName, args);
+								if (options.toolSelection) admittedToolSelectionIds.add(toolCallId);
+								admittedCalls.add(toolCallId);
+							});
+							stopExecution = options.toolSurface.onToolExecution(
+								workerExecutionEvidence({
+									admittedCalls,
+									mutations,
+									successfulMutations,
+									carrierReceipts,
+									commandReceipts,
+									reportHandshake,
+									reportCapture,
+									requestId: () => requireRequest(currentRequest?.requestId).requestId,
+									restrictNestedTool: (toolName, args) => reportFollowUp.restrictToolCall(toolName, args),
+								}),
+							);
+							let result: IsolatedCompletionResult;
+							let warmup: Awaited<ReturnType<typeof reserveWorkerPrefix>>;
+							const requestPrefix = options.conversation.requestPrefix(history, transcriptCursor);
+							try {
+								result = await runIsolatedCompletion({
+									prefixState: requestPrefix.state,
+									historyState: requestPrefix.historyState,
+									returnMessageSuffix: true,
+									systemPrompt,
+									history,
+									mapProviderMessages: birth ? (rows) => markWorkerBirthBoundary(rows, birth) : undefined,
+									messages: [],
+									model: options.model,
+									thinkingLevel: options.thinkingLevel,
+									maxTokens: Math.min(workerOutputTokenCeiling, availableTokens ?? Number.POSITIVE_INFINITY),
+									tools: attemptTools,
+									requestPreflight: (request) => providerTurn.requestPreflight(request),
+									// Persist one request_snapshot per accepted request so start/reasoning survive.
+									onProviderRequestSnapshot: async (context) => {
+										signal.throwIfAborted();
+										assertProviderTurn();
+										if (currentRequest && currentRequest.callIds.size > 0 && !currentRequest.persisted)
+											throw new WorkerCompletionProtocolError(
+												"Worker provider request advanced before its tool assistant was persisted.",
+											);
+										const { snapshot } = options.conversation.appendRequestSnapshot(context);
+										reportFollowUp.beginRequest();
+										currentRequest = {
+											requestId: snapshot.requestId,
+											callIds: new Set(),
+											persisted: false,
+										};
+										const firstRequest = lastRequest === undefined;
+										lastRequest = { snapshot, openedAt: Date.now() };
+										if (firstRequest)
+											warmup = await reserveWorkerPrefix(context, signal, timers.port("worker-prefix"));
+										lastSent = {
+											model: context.model as Model<Api>,
+											context: context.context,
+											sourceBoundary: context.sourceBoundary ?? {
+												count: context.sourceContext.messages.length,
+												last: context.sourceContext.messages.at(-1),
+											},
+										};
+										options.onRequestAccepted?.(context.context);
+										options.observeWorkerRequest?.(
+											options.agentId,
+											snapshot,
+											firstRequest ? estimateWorkerPrefixTokens(context.context) : undefined,
+										);
+									},
+									beforeToolCall: async (context, toolSignal) => {
+										try {
+											signal.throwIfAborted();
+											persistToolRequest(context.assistantMessage, context.requestId);
+											options.toolSurface.assertHealthy();
+											// The report tool records arguments and ends the run; it is not a granted tool.
+											if (context.toolCall.name === SUBMIT_REPORT_TOOL_NAME) return undefined;
+											if (WORKER_HOST_TOOL_NAMES.has(context.toolCall.name)) {
+												const restricted = reportFollowUp.restrictToolCall(
+													context.toolCall.name,
+													context.args,
+												);
+												return restricted?.block ? restricted : undefined;
+											}
+											const decision = await options.toolSurface.beforeToolCall(context, toolSignal);
+											signal.throwIfAborted();
+											requireRequest(context.requestId);
+											if (!decision?.block) {
+												const restricted = reportFollowUp.restrictToolCall(
+													context.toolCall.name,
+													context.args,
+												);
+												if (restricted?.block) return restricted;
+												if (
+													preparedTools.has(context.toolCall.id) ||
+													admittedCalls.has(context.toolCall.id)
+												)
+													throw new WorkerCompletionProtocolError(
+														"Worker tool request is already prepared or executing.",
+													);
+												preparedTools.set(context.toolCall.id, {
+													requestId: requireRequest(context.requestId).requestId,
+													name: context.toolCall.name,
+													args: structuredClone(context.args),
+												});
+												context.registerCleanup?.(() => {
+													preparedTools.delete(context.toolCall.id);
+													admittedCalls.delete(context.toolCall.id);
+													successfulMutations.delete(context.toolCall.id);
+													carrierReceipts.delete(context.toolCall.id);
+													if (admittedToolSelectionIds.delete(context.toolCall.id))
+														options.toolSelection?.discard(context.toolCall.id);
+												});
+											}
+											return decision;
+										} catch (error) {
+											retainCallbackFailure(error);
+											throw error;
+										}
+									},
+									afterToolCall: async ({ toolCall, args, result, isError, requestId }) => {
+										try {
+											requireRequest(requestId);
+											if (callbackBoundarySealed) {
+												signal.throwIfAborted();
+												throw new WorkerCompletionProtocolError(
+													"Worker tool completion arrived after its changed-file boundary was sealed.",
+												);
+											}
+											options.toolSurface.assertHealthy();
+											if (!admittedCalls.delete(toolCall.id)) return undefined;
+											signal.throwIfAborted();
+											options.toolSelection?.complete(toolCall.id, !isError, result.content);
+											admittedToolSelectionIds.delete(toolCall.id);
+											const mutation = successfulMutations.get(toolCall.id);
+											successfulMutations.delete(toolCall.id);
+											const duplicateNote =
+												mutation?.kind === "direct" && !isError && options.reviewNewCode
+													? await options.reviewNewCode({
+															toolName: toolCall.name,
+															args,
+															cwd: options.cwd,
+															signal,
+														})
+													: undefined;
+											signal.throwIfAborted();
+											const request = requireRequest(requestId);
+											const receiptNote = recordCommandReceipt(
+												commandReceipts,
+												{
+													requestId: request.requestId,
+													toolCallId: toolCall.id,
+													toolName: toolCall.name,
+													args,
+													isError,
+													result,
+												},
+												reportHandshake,
+											);
+											await observeToolCall(toolCall.name, args, isError);
+											const note = workerToolCompletionNote({
+												toolCallId: toolCall.id,
+												carrierReceipts,
+												duplicateNote,
+												receiptNote,
+												mutation,
+												isError,
+												reportHandshake,
+											});
+											const fenced = fenceToolOutput(toolCall.name, result.content);
+											if (!note) return fenced === result.content ? undefined : { content: fenced };
+											return { content: [...fenced, { type: "text", text: note }] };
+										} catch (error) {
+											retainCallbackFailure(error);
+											throw error;
+										}
+									},
+									onMessage: (message, origin) => {
+										try {
+											if (signal.aborted && message.role === "assistant" && origin !== "local") {
+												providerTurn.close();
+												providerTurn.accountLateAssistantMessage(message);
+												options.toolSurface.gateway?.flushUsage();
+											}
+											if (signal.aborted && message.role === "toolResult") {
+												options.toolSurface.toolUsage.settle(message.toolCallId, message.usage);
+											}
+											signal.throwIfAborted();
+											assertProviderTurn();
+											if (message.role === "assistant" && origin !== "local") {
+												requireRequest(currentRequest?.requestId);
+												warmup?.release(message.stopReason !== "error" && message.stopReason !== "aborted");
+												warmup = undefined;
+												providerTurn.accountAssistantMessage(message);
+												options.toolSurface.gateway?.flushUsage();
+												// Evaluate every provider response against the history its request carried.
+												options.observeWorkerResponse?.(message, {
+													agentId: options.agentId,
+													snapshot: lastRequest?.snapshot,
+													requestOpenedAt: lastRequest?.openedAt,
+													history: options.conversation.cacheResponseHistory(),
+												});
+											}
+											// Failed/aborted streams skip partial tool calls; account and persist response now.
+											if (
+												message.role === "assistant" &&
+												message.stopReason !== "error" &&
+												message.stopReason !== "aborted" &&
+												message.content.some((content) => content.type === "toolCall")
+											) {
+												// Known calls persist from beforeToolCall; retain request only for immediate malformed/unknown closes.
+												if (!currentRequest)
+													throw new WorkerCompletionProtocolError(
+														"Worker tool assistant has no provider request.",
+													);
+												currentRequest.assistant = message;
+												currentRequest.callIds = new Set(
+													message.content.flatMap((content) =>
+														content.type === "toolCall" ? [content.id] : [],
+													),
+												);
+												return;
+											}
+											if (message.role === "toolResult") {
+												const request = requireRequest(retainedToolInvocation(message.details)?.requestId);
+												if (!request.callIds.has(message.toolCallId))
+													throw new WorkerCompletionProtocolError(
+														"Worker tool result does not belong to its provider request.",
+													);
+												if (!request.persisted && request.assistant)
+													persistToolRequest(request.assistant, request.requestId);
+											}
+											if (message.role === "toolResult") {
+												// Validate before persistence and retain billed usage if append fails.
+												options.toolSurface.toolUsage.settle(message.toolCallId, message.usage);
+											}
+											if (workerControlOf(message)?.k === "host_event") {
+												if (!consumedHostMessages.delete(message))
+													throw new WorkerCompletionProtocolError(
+														"Worker host event was not durably admitted at this boundary.",
+													);
+											} else {
+												options.conversation.appendMessage(message, origin);
+												options.agentControl.acknowledgeMailboxMessage(options.agentId, message);
+											}
+											if (message.role === "assistant" && origin !== "local") {
+												checkpointUsage(
+													"Persisted worker assistant response and its cumulative provider usage.",
+												);
+												providerTurn.consumeTerminalAssistantAndHold();
+											}
+											if (message.role === "toolResult")
+												checkpointUsage(`Persisted worker tool result '${message.toolCallId}'.`);
+											durableCallbackMessages.push(message);
+										} catch (error) {
+											retainCallbackFailure(error);
+											throw error;
+										}
+									},
+									getSteeringMessages: async (): Promise<AgentMessage[]> => {
+										try {
+											signal.throwIfAborted();
+											const includeFollowUp = firstMailboxPoll;
+											firstMailboxPoll = false;
+											const messages = options.agentControl.mailboxMessagesForConversation(
+												options.agentId,
+												options.conversation,
+												includeFollowUp,
+												options.durableHandle.objectiveId,
+											);
+											await checkParentMessages(messages, signal);
+											signal.throwIfAborted();
+											return admitMailboxMessages(messages);
+										} catch (error) {
+											retainCallbackFailure(error);
+											throw error;
+										}
+									},
+									// The parent's halt: taken once, at the next request boundary.
+									getHaltRequest: () => options.agentControl.takeLaneHalt(options.laneId),
+									// The loop's last read of the mailbox settles the host's notes in the same step.
+									getFollowUpMessages: (followUpState): Promise<AgentMessage[]> =>
+										readWorkerFollowUp({
+											signal,
+											read: () =>
+												options.agentControl.mailboxMessagesForConversation(
+													options.agentId,
+													options.conversation,
+													true,
+													options.durableHandle.objectiveId,
+												),
+											check: (messages) => checkParentMessages(messages, signal),
+											admit: admitMailboxMessages,
+											// Asked once, and never when the run has no provider budget left for it.
+											report: () => {
+												options.toolSurface.assertHealthy();
+												return reportHandshake ? reportFollowUp.followUp(followUpState) : [];
+											},
+											settle: hostTools.settle,
+										}).catch((error: unknown) => {
+											retainCallbackFailure(error);
+											throw error;
+										}),
+									// Apply per-request retention compaction and context GC priced on this lane.
+									planContext: async ({
+										model: requestModel,
+										messages,
+										sentPrefixCount,
+										wire,
+										measureRequest,
+									}: AgentContextPlanRequest) => {
+										planningMessages = messages;
+										const retain = async (
+											policy: WorkerConversationRetentionPolicy,
+											fallback: AgentMessage[],
+										): Promise<AgentMessage[]> => {
+											try {
+												signal.throwIfAborted();
+												const retained = await options.conversation.compactProviderContext(policy, signal);
+												signal.throwIfAborted();
+												if (
+													retained.contextUsage.tokens > policy.maxContextTokens &&
+													!retentionWarningEmitted
+												) {
+													retentionWarningEmitted = true;
+													options.warn(
+														`Worker ${options.laneId} has one retained turn larger than its context policy; the complete request still needs a capacity check.`,
+													);
+												}
+												if (
+													retained.status !== "compacted_verified" &&
+													retained.status !== "compacted_deterministic"
+												) {
+													return fallback;
+												}
+												if (retained.compacted) {
+													options.recordCompactionOutcome?.({
+														tokensBefore: retained.compacted.tokensBefore,
+														tokensAfter: retained.compacted.tokensAfter,
+														outputTokens: retained.compacted.usage?.output ?? 0,
+													});
+												}
+												const compacted = retained.context.messages;
+												return sanitizeToolFailureContext(
+													compacted,
+													"",
+													frozenPrefixLength(messages, sentPrefixCount, compacted),
+												).messages;
+											} catch (error) {
+												if (signal.aborted) {
+													retainCallbackFailure(error);
+													signal.throwIfAborted();
+												}
+												if (error instanceof WorkerConversationOwnershipError) {
+													retainCallbackFailure(error);
+													throw error;
+												}
+												if (!retentionWarningEmitted) {
+													retentionWarningEmitted = true;
+													options.warn(
+														`Worker context retention failed: ${error instanceof Error ? error.message : String(error)}`,
+													);
+												}
+												return fallback;
+											}
+										};
+										let retained = retentionPolicy ? await retain(retentionPolicy, messages) : messages;
+										let capacityPolicy = retentionPolicy;
+										let previousTokens = Number.POSITIVE_INFINITY;
+										for (let recovery = 0; ; recovery++) {
+											signal.throwIfAborted();
+											const frozenBelow = frozenPrefixLength(messages, sentPrefixCount, retained);
+											const plan: AgentContextPlan = planRequest
+												? await planRequest(retained, frozenBelow, signal, wire)
+												: { messages: projectWorkerTaskMessages(retained) };
+											const projectKnowledge = options.knowledgeBroker?.projectKnowledge;
+											if (!projectKnowledge) return plan;
+											if (!measureRequest) {
+												plan.discard?.();
+												throw new Error("Worker knowledge requires current request measurement.");
+											}
+											const fitted = await appendWorkerKnowledgeContext({
+												plan,
+												model: requestModel ?? options.model,
+												measureRequest,
+												projectKnowledge,
+												compactionReserveTokens: options.knowledgeCompactionReserveTokens ?? 0,
+												maxOutputTokens: workerOutputTokenCeiling,
+												remainingTokenAllowance: () =>
+													options.toolSurface.gateway?.remainingContextTokenBudget(),
+												signal,
+											});
+											if (fitted.kind === "ready") return fitted.plan;
+											plan.discard?.();
+											if (!capacityPolicy || recovery >= 3 || fitted.promptTokens >= previousTokens)
+												throw new Error(
+													`Worker context capacity exhausted: current status requires ${fitted.promptTokens} estimated tokens, limit ${fitted.limitTokens}, after ${recovery} retention retries.`,
+												);
+											previousTokens = fitted.promptTokens;
+											const deficit = fitted.promptTokens - fitted.limitTokens;
+											const target = Math.max(
+												2,
+												Math.min(
+													capacityPolicy.maxContextTokens - 1,
+													estimateContextTokens(retained).tokens - deficit,
+												),
+											);
+											capacityPolicy = {
+												...capacityPolicy,
+												maxContextTokens: target,
+												keepRecentTokens: Math.min(capacityPolicy.keepRecentTokens, Math.floor(target / 2)),
+											};
+											planningMessages = retained;
+											retained = await retain(capacityPolicy, retained);
+										}
+									},
+									signal,
+									...workerCache,
+									laneKind: "worker",
+									conversationId: `${options.parentSessionId}/worker:${options.agentId}`,
+								});
+							} catch (error) {
+								providerTurn.close();
+								if (signal.aborted) throw error;
+								if (callbackFailed) throw workerCompletionCallbackFailure(callbackFailure);
+								throw error;
+							} finally {
+								warmup?.release(false);
+							}
+							try {
+								options.toolSurface.assertHealthy();
+								providerTurn.assertEverySuccessfulPreflightConsumed();
+							} catch (error) {
+								retainCallbackFailure(error);
+							}
+							const supplementalUsage = providerTurn.accountUnverifiedResultUsageDelta(result.usage);
+							options.toolSurface.gateway?.flushUsage();
+							signal.throwIfAborted();
+							if (supplementalUsage) {
+								checkpointUsage(
+									"Persisted supplemental provider result usage before rejecting unverified completion evidence.",
+								);
+							}
+							providerTurn.close();
+							if (callbackFailed) throw workerCompletionCallbackFailure(callbackFailure);
+							providerTurn.assertProviderOutputPreflight();
+							const evidenced = callbackEvidencedCompletion(
+								result,
+								historyLength,
+								durableCallbackMessages,
+								reportHandshake ? SUBMIT_REPORT_TOOL_NAME : undefined,
+								reportCapture.endCarrierCallId,
+							);
+							signal.throwIfAborted();
+							const appended = options.conversation.commitTranscript(transcriptCursor, evidenced.suffix, {
+								appendMissing: false,
+							});
+							if (appended !== 0)
+								throw new WorkerConversationOwnershipError(
+									"Worker callback transcript verification unexpectedly appended missing messages.",
+								);
+							committed = true;
+							return evidenced.completion;
+						} finally {
+							stopAdmission?.();
+							stopExecution?.();
+							signal.removeEventListener("abort", abortTranscriptCursor);
+							providerTurn.close();
+							if (activeProviderTurn === providerTurn) activeProviderTurn = undefined;
+							if (!committed) options.conversation.abortTranscriptCommit(transcriptCursor);
+						}
+					};
+					try {
+						completion = await runProviderCompletionWithBackoff({
+							attempt: attemptProviderCompletion,
+							onAttemptFailure: closeActiveProviderTurn,
+							provider: options.model.provider,
+							laneId: options.laneId,
+							warn: options.warn,
+							...(signal ? { signal } : {}),
+							timers: timers.port("worker-provider-retry"),
+						});
+					} finally {
+						closeActiveProviderTurn();
+					}
+					const cumulativeUsage = checkpointUsage(
+						"Verified the callback-persisted worker conversation terminal suffix.",
+					);
+					// Never reuse an earlier accepted verdict or drop a typed report when correction ends in text.
+					return projectCompletion(completion, cumulativeUsage.costUsd);
+				}),
+			});
+			stopUsageClock();
+			const usage = checkpointUsage("Persisted final cumulative worker usage before terminal result.");
+			const failedOutcome = ["failed", "timeout", "budget_exhausted"].includes(rawOutcome.laneStatus);
+			harnessLog.log(failedOutcome ? "warn" : "info", "workers", "a worker attempt finished", () => ({
+				agentId: options.agentId,
+				attemptId: options.durableHandle.attemptId,
+				laneStatus: rawOutcome.laneStatus,
+				reasonCode: rawOutcome.reasonCode,
+				accepted: rawOutcome.accepted,
+				costUsd: rawOutcome.costUsd,
+				changedFiles: changedFiles.size,
+				durationMs: Date.now() - runStartedAt,
+			}));
+			const outputArtifact = terminalOutput
+				? captureWorkerTerminalOutputArtifact({
+						orchestrationHome: options.orchestrationHome,
+						parentSessionId: options.parentSessionId,
+						attemptId: options.durableHandle.attemptId,
+						text: terminalOutput,
+						createdAt: new Date().toISOString(),
+					})
+				: undefined;
+			return {
+				rawOutcome,
+				transcriptStartEntry,
+				haltDelivered: options.agentControl.deliveredLaneHalt(options.laneId) !== undefined,
+				usage,
+				changedFiles: [...changedFiles],
+				...(outputArtifact ? { outputArtifact } : {}),
+			};
+		} catch (error) {
+			harnessLog.warn("workers", "a worker attempt ended with an error", () => ({
+				agentId: options.agentId,
+				attemptId: options.durableHandle.attemptId,
+				aborted: options.signal?.aborted === true,
+				durationMs: Date.now() - runStartedAt,
+			}));
+			throw error;
+		} finally {
+			// Settled already when the loop read its mailbox last; an abnormal end settles here, before the terminal.
+			hostTools.settle();
+			flushFinalWorkerUsage(stopUsageClock, options.toolSurface.gateway);
+			for (const signal of usageSignals) signal.removeEventListener("abort", stopUsageClock);
+			usageSignals.clear();
+		}
+	}
 }

@@ -117,11 +117,9 @@ function createLocalShellOperations(
 	shellName: PlatformShellToolName,
 	options?: { shellPath?: string; sessionKey?: string },
 ): BashOperations {
-	// A session key selects the persistent per-agent backend. An explicit custom shell path keeps
-	// per-command spawning: persistent sessions assume the resolved platform shell's flag set.
+	// Session key selects the persistent backend; custom shellPath keeps per-command spawning.
 	const sessionKey = options?.sessionKey;
-	// The per-command spawn. It is the whole backend without a session key, and it is also where a
-	// detached call runs on a session-keyed backend: one spawn implementation, never a second copy.
+	// Single spawn path shared by standalone backends and detached calls on session-keyed backends.
 	const execOnce: BashOperations["exec"] = async (command, cwd, { onData, signal, timeout, env }) => {
 		const { shell, args } = getShellConfig(options?.shellPath, shellName);
 		try {
@@ -189,17 +187,13 @@ function createLocalShellOperations(
 		}
 	};
 	if (sessionKey !== undefined && !options?.shellPath) {
-		// The POSIX bash session reports and owns its own working directory, so the lane pool is the
-		// cwd authority for it and shares that directory across lanes. A PowerShell session's
-		// directory belongs to WindowsShellState, which the Windows tier resolves before the call:
-		// substituting the pool's directory there would fight that authority.
+		// POSIX bash owns its cwd via the lane pool; PowerShell cwd belongs to WindowsShellState.
 		const poolOwnsCwd = shellName === "bash";
 		return {
 			exec: async (command, cwd, execOptions) => {
 				const { onData, signal, timeout, env, forceCwd, detached } = execOptions;
 				const lanes = acquireShellSessionLanes(sessionKey);
-				// Checked before a lane is taken: a detached command never takes one, not even to be skipped, and
-				// runs with the session's exports, as the foreground call would have.
+				// Detached commands never take a lane and carry the session's exports.
 				if (detached === true) return execOnce(lanes.withExports(command), cwd, execOptions);
 				try {
 					await fsAccess(cwd, constants.F_OK);
@@ -207,9 +201,7 @@ function createLocalShellOperations(
 					throw new Error(missingWorkingDirectoryMessage(cwd, shellName));
 				}
 				if (signal?.aborted) throw new Error("aborted");
-				// Every lane starts each command where the pool is standing. A lane whose last request
-				// was somewhere else re-enters that directory, exactly as the single session did when a
-				// host-pinned directory differed from its last request.
+				// Start each command where the pool currently stands unless forceCwd is set.
 				const laneCwd = poolOwnsCwd && forceCwd !== true ? (lanes.currentCwd ?? cwd) : cwd;
 				const silenceMs = commandSilenceMsOverride ?? DEFAULT_COMMAND_SILENCE_MS;
 				const hasWallClock = timeout !== undefined && timeout > 0;
@@ -223,12 +215,10 @@ function createLocalShellOperations(
 						forceCwd,
 						timeoutSeconds: hasWallClock ? timeout : undefined,
 						silenceMs: !hasWallClock && silenceMs > 0 ? silenceMs : undefined,
-						// Exports are the session's, not the lane's: the lane applies what other lanes
-						// exported since its last command and contributes what this command changes.
+						// Apply exports from other lanes and record any changed by this command.
 						exportLedger: lanes.exports,
 					});
-					// Last completion wins: the directory the shell reports is where the whole pool
-					// stands from now on.
+					// Last completion wins for the shared pool cwd.
 					if (poolOwnsCwd && result.cwd) lanes.currentCwd = result.cwd;
 					return result;
 				} finally {
@@ -250,8 +240,7 @@ export function createLocalPowerShellOperations(options?: { shellPath?: string; 
 	return createLocalShellOperations("powershell", options);
 }
 
-/** Create the platform shell backend without requiring callers or the model to choose a shell. */
-/** The engine could not run this call. When the runtime is unavailable, a command the simple-command PowerShell floor can express runs there; a command that needs the engine fails with the runtime outage AND the floor's own named refusal, so the reader knows both what broke and what would work. Any other engine error is the command's real outcome and is rethrown untouched. */
+/** Create the platform shell backend; on runtime outage falls back to the PowerShell floor when expressible. */
 function floorRouteAfterEngineOutage(
 	command: string,
 	platform: NodeJS.Platform,
@@ -290,8 +279,7 @@ export function createLocalPlatformShellOperations(
 			sessionKey: options.sessionKey,
 		});
 	const pythonEngineEnabled = options.pythonEngine !== false && options.operations === undefined;
-	// One factory instance is one fallback tenant. Production agent sessions always pass their
-	// stable key; standalone callers that omit it must never collapse into a process-global engine.
+	// Fallback tenant key for standalone callers; agent sessions always pass a stable key.
 	const engineSessionKey = options.sessionKey ?? `platform-shell-operations:${randomUUID()}`;
 	const engineOperations =
 		platform === "win32" && pythonEngineEnabled
@@ -305,19 +293,14 @@ export function createLocalPlatformShellOperations(
 			if (platform === "win32") {
 				let route = routeShellContract(command, platform, { pythonEngine: pythonEngineEnabled });
 				if (route.kind === "unsupported") throw new Error(route.error);
-				// The engine is the sole state mutator (D4); the floor (engine off, or the engine's
-				// runtime unavailable) reads the SAME session state so a `cd`/`export` the engine
-				// made is observed by the very next floor call.
+				// Floor reads the same WindowsShellState so engine cd/export persist across tiers.
 				const state = getOrCreateWindowsShellState(engineSessionKey);
 				resolvedCwd = previewEffectiveCwd(state, cwd, execOptions.forceCwd);
 				resolvedExecOptions = { ...execOptions, env: mergeEffectiveEnv(state, execOptions.env ?? getShellEnv()) };
 				if (route.kind === "python-engine") {
 					try {
 						if (!engineOperations) throw new Error("Windows shell engine is not configured");
-						// The engine owns the state transition and resolves the original host cwd
-						// exactly once. Passing the already state-adjusted cwd here would make the
-						// engine mistake its own `cd` result for a host cwd change on the next call.
-						// The operator's commandPrefix is bash grammar here, prepended to the source.
+						// Pass raw host cwd so the engine resolves its own cd transition once.
 						const engineCommand = options.commandPrefix
 							? `${options.commandPrefix}\n${route.command}`
 							: route.command;
@@ -379,9 +362,7 @@ export function resolveSpawnContext(
 	spawnHook?: BashSpawnHook,
 	getShellSessionContext?: () => ShellSessionContext,
 ): BashSpawnContext {
-	// Delete-first-then-repopulate (getShellEnv) must run BEFORE the spawn hook: a nested pi must
-	// never inherit its parent's identity, and a hook (e.g. credential injection) must only ever see
-	// an already-correct base environment, never patch around a missing one.
+	// Delete-first (getShellEnv) runs before the spawn hook so nested pi never inherits parent identity.
 	const baseContext: BashSpawnContext = {
 		command,
 		cwd,
@@ -557,8 +538,7 @@ function createShellToolDefinition(
 	const toolName = "bash";
 	const sessionKey = options?.sessionKey ?? `bash-tool:${randomUUID()}`;
 	const mutationScope = options?.mutationScope;
-	// Only the host-supplied key identifies announced calls. A generated standalone shell key must
-	// remain in the unowned compatibility namespace used by callers that do not announce tool calls.
+	// Only the host-supplied announcer identifies announced calls; standalone keys stay unowned.
 	const mutationAnnouncer = options?.mutationAnnouncer;
 	const ops =
 		options?.operations ??
@@ -571,20 +551,13 @@ function createShellToolDefinition(
 	);
 	const commandPrefix = options?.commandPrefix;
 	const spawnHook = options?.spawnHook;
-	// Family filters (the git filter) spawn the tool directly instead of going through the shell, so
-	// they need the real shell backend (no custom operations) and a command the shell would have run
-	// verbatim (no prefix). A spawn hook that only adjusts env or cwd keeps them on: its result is
-	// checked per call, and a hook that rewrites the command text turns them off for that call. The
-	// output-only stages (test projection, verification classification) never depend on this.
+	// Family filters require the real backend and no commandPrefix; env/cwd hooks keep them enabled.
 	const familyFiltersAllowed = options?.operations === undefined && !commandPrefix;
-	// Output reduction: on unless the operator turned it off (settings or PI_TOOL_FILTER_DISABLED=1).
-	// Rules are loaded once per tool instance: bundled, then the user file, then the project file.
+	// Output reduction runs unless disabled (settings or PI_TOOL_FILTER_DISABLED=1).
 	const reductionEnabled = outputReductionEnabled(options?.outputReduction);
 	const reductionLevel = () => resolveOutputReductionLevel(options?.outputReduction?.level);
 	const reductionOptions = reductionEnabled ? loadToolOutputReducers(cwd, options?.outputReduction) : undefined;
-	// Where the POSIX lane pool is standing ($PWD after the last command that reported one): a
-	// filtered run must happen where the shell is, not where the tool was created. The pool owns it
-	// so every lane and every tool instance on this session key sees the same directory.
+	// Pool cwd tracks where the POSIX shell stands so filtered runs execute there.
 	const sessionLanes = acquireShellSessionLanes(sessionKey);
 	const routeServer = createBashRouteServer(cwd);
 	const routesWindowsContract = contractPlatform === "win32";
@@ -610,7 +583,7 @@ function createShellToolDefinition(
 	return {
 		name: toolName,
 		label: toolName,
-		description: `${contractDescription} Returns stdout and stderr as a head+tail preview within ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB; recognized test runners and large search, compiler and JSON output are reduced to a bounded projection.`,
+		description: `${contractDescription} Optional timeout is in seconds (default ${DEFAULT_COMMAND_TIMEOUT_SECONDS}, max ${MAX_COMMAND_TIMEOUT_SECONDS}), not milliseconds. Returns stdout and stderr as a head+tail preview within ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB; recognized test runners and large search, compiler and JSON output are reduced to a bounded projection.`,
 		promptSnippet: "Run shell commands",
 		neverDefer: true,
 		parameters: bashSchema,
@@ -633,18 +606,11 @@ function createShellToolDefinition(
 		) {
 			if (command.includes("\0")) throw new Error("Shell command cannot contain NUL bytes.");
 			const searchScope = assessShellSearchScope(command, cwd);
-			// A broad scan is not refused: it runs with its output routed to a managed file, exactly as
-			// the explicit broadSearch route does, and the result says why. Refusing it cost a turn and
-			// armed the failure ledger in every live session that tried one (3 of 15 refusals measured),
-			// for an outcome the route already makes safe: nothing of the scan reaches the context
-			// except the path and a bounded view.
+			// Route broad scans to a managed file instead of refusing them.
 			const routeBroadSearchOutput = searchScope.kind === "broad";
 			const autoRoutedReason =
 				searchScope.kind === "broad" && broadSearch !== BROAD_SEARCH_OUTPUT_ROUTE ? searchScope.reason : undefined;
-			// Output-only stages: the test projector for recognized runners, otherwise the reduction
-			// pipeline (generic cleaning, then a family or rule reducer) streaming over the same seam.
-			// Neither depends on how the command is executed. The model's `fullOutput` and the operator's
-			// `toolOutput.reduction: "off"` (or PI_TOOL_FILTER_DISABLED=1) skip both for the call.
+			// Output-only stage: test projector for recognized runners, else generic reduction pipeline.
 			let outputProjector: ShellOutputProjectorLike | undefined =
 				routeBroadSearchOutput || fullOutput === true || !reductionEnabled
 					? undefined
@@ -853,9 +819,7 @@ function createShellToolDefinition(
 			};
 
 			const appendStatus = (text: string, status: string) => `${text ? `${text}\n\n` : ""}${status}`;
-			// The shell ran the command to completion and is reporting the process's own status. That is
-			// the observation the caller asked for — a red test run, a search that matched nothing, a
-			// false predicate — so it is an operation outcome, never a failure of this tool.
+			// Non-zero exit is the command's observation (operation_outcome), not a tool failure.
 			const createExitError = (
 				text: string,
 				exitCode: number,
@@ -879,9 +843,7 @@ function createShellToolDefinition(
 			};
 			const effectiveTimeoutSeconds = resolveCommandTimeoutSeconds(timeout, background === true);
 
-			// One execution path for the shell: routing on the Windows contract, the operator's command
-			// prefix, the spawn hook, the session env, the mutation barrier. The main command and the
-			// `cd` a filtered git run replays into the session both go through it.
+			// Shared execution path for the main command and filtered-git cd replay.
 			const runInSession = async (
 				source: string,
 				onData: (data: Buffer) => void,
@@ -892,17 +854,12 @@ function createShellToolDefinition(
 				let engineRoute = false;
 				let effectiveCwd = cwd;
 				if (!routesWindowsContract && detached && !options?.forceCwd) {
-					// A detached command starts where the session is standing, not at the project root: it
-					// is the shell the agent is in, minus the shared session. The Windows contract reads
-					// the same current directory out of the session state below.
+					// Detached commands start at the session cwd instead of the project root.
 					effectiveCwd = sessionLanes.currentCwd ?? cwd;
 				}
 				if (routesWindowsContract) {
 					const route = routeShellContract(source, contractPlatform, { pythonEngine: pythonEngineEnabled });
-					// `floorCommand` is the tool's own spelling of this program in the floor's grammar.
-					// The router translates MODEL-authored Bash for the floor and refuses what it cannot
-					// express there; a program the tool wrote itself needs no translation and its
-					// refusal is not the router's to give. The engine speaks Bash, so it keeps `source`.
+					// Tool-authored floorCommand skips model-Bash translation when the router refuses.
 					engineRoute = route.kind === "python-engine";
 					if (route.kind === "unsupported") {
 						if (execution?.floorCommand === undefined) throw new Error(route.error);
@@ -912,16 +869,11 @@ function createShellToolDefinition(
 					} else {
 						backendCommand = execution?.floorCommand ?? route.command;
 					}
-					// The engine is the sole state mutator (D4); the floor (engine off, or the engine's
-					// runtime unavailable) reads the SAME session state so a `cd`/`export` the engine
-					// made is observed by the very next floor call.
+					// Floor reads the same WindowsShellState so engine cd/export persist across tiers.
 					effectiveCwd = previewEffectiveCwd(getOrCreateWindowsShellState(sessionKey), cwd, options?.forceCwd);
 				}
 				const prepareSpawn = async (backend: string) => {
-					// The operator's commandPrefix runs where the command runs: in the engine it is bash
-					// grammar prepended to the source; on the floor (engine off, or its runtime gone) it
-					// is the PowerShell snippet it always was. Dropping it on one tier would silently
-					// lose a configured setting.
+					// Prepend operator commandPrefix in the target tier's grammar.
 					const resolvedCommand = commandPrefix ? `${commandPrefix}\n${backend}` : backend;
 					const spawnContext = resolveSpawnContext(
 						resolvedCommand,
@@ -946,8 +898,7 @@ function createShellToolDefinition(
 					if (routesWindowsContract && !engine && !detached) {
 						resolveEffectiveCwd(getOrCreateWindowsShellState(sessionKey), cwd, options?.forceCwd);
 					}
-					// A foreground engine owns host intent; a detached engine starts from the previewed
-					// session directory in private state. An intentional hook cwd override owns its request.
+					// Detached engine starts from previewed state cwd; explicit hook cwd overrides.
 					const requestedCwd =
 						engine && !detached && target.spawnContext.cwd === effectiveCwd ? cwd : target.spawnContext.cwd;
 					return (engine && engineOperations ? engineOperations : ops).exec(
@@ -968,9 +919,7 @@ function createShellToolDefinition(
 					try {
 						return await execute(true, prepared);
 					} catch (error) {
-						// The engine is gone. A tool-authored program already carries its floor spelling;
-						// anything else is model text the router has to translate, and an error that is
-						// not the engine's outage is the command's own outcome and is rethrown there.
+						// On engine outage, run tool-authored floorCommand or re-route model text.
 						let floorCommand: string;
 						if (execution?.floorCommand === undefined) {
 							floorCommand = floorRouteAfterEngineOutage(source, contractPlatform, error).command;
@@ -983,16 +932,7 @@ function createShellToolDefinition(
 						return execute(false, prepared);
 					}
 				};
-				// Shell commands cannot statically declare which files they mutate, so the
-				// actual execution takes the coarse exclusive barrier: it waits for
-				// in-flight edit/write mutations to drain and blocks new ones meanwhile.
-				//
-				// A background call takes the same barrier and releases it the instant its own body starts:
-				// it still runs after the writes its own message emitted before it, but nothing stays
-				// parked behind it for the rest of its life. Holding it parked every sibling bash/python
-				// behind a command nobody is waiting for (measured live: turns hung for up to 30 minutes).
-				// `holdId` also lets a later handoff drop the barrier for a foreground command that
-				// becomes a session task after it already started (see releaseExclusiveHold).
+				// Coarse exclusive barrier; background calls release immediately on start via holdId.
 				const result = await withExclusiveMutationBarrier(
 					async () => {
 						if (background === true) releaseExclusiveHold(toolCallId, mutationScope, mutationAnnouncer);
@@ -1006,10 +946,7 @@ function createShellToolDefinition(
 					},
 				);
 				const { resolvedCommand, spawnContext } = prepared;
-				// The lane pool records the directory of every command it ran itself. A caller-supplied
-				// backend is invisible to it, so the tool records that backend's report here instead -
-				// and a detached command's cd never moved the session, so its report is not recorded
-				// at all.
+				// Record caller-supplied backend cwd (detached commands never move the session).
 				if (options?.operations !== undefined && !routesWindowsContract && !detached && result.cwd) {
 					sessionLanes.currentCwd = result.cwd;
 				}
@@ -1018,8 +955,7 @@ function createShellToolDefinition(
 					signal: result.signal ?? null,
 					cwd: result.cwd,
 					spawnCwd: spawnContext.cwd,
-					// Per-command adapters run in the supplied cwd. Stateful adapters report their
-					// admission cwd explicitly; an unavailable report must not become a guessed cwd.
+					// Stateful adapters report admission cwd explicitly; never guess an unavailable report.
 					initialCwd: "initialCwd" in result ? result.initialCwd : spawnContext.cwd,
 					verificationCommand: spawnContext.command === resolvedCommand && !commandPrefix ? source : undefined,
 				};
@@ -1030,10 +966,7 @@ function createShellToolDefinition(
 				const filterContext = familyFiltersAllowed
 					? resolveSpawnContext(command, cwd, spawnHook, options?.getShellSessionContext)
 					: undefined;
-				// Route stage: the guards that wrap this tool already admitted the command text, so an exact
-				// plain read or listing is answered by the read tool here and any other command reaches the
-				// shell below. Only where the shell is a local POSIX one the command would have run in
-				// verbatim; a background run is a shell by definition.
+				// Plain reads/listings route to the read tool on local POSIX foreground calls.
 				if (
 					filterContext &&
 					filterContext.command === command &&
@@ -1076,8 +1009,7 @@ function createShellToolDefinition(
 								return createExitError(cdText, exitCode ?? 1, reportedCwd, exitDetails(exitCode));
 							};
 							if (background === true) {
-								// Ask the detached shell for its directory without moving the session.
-								// The PowerShell floor needs its own spelling of the Bash probe.
+								// Detached probe reports directory without moving session; PowerShell floor uses its own syntax.
 								const probe = await runInSession(`${cdCommand} && pwd`, collectCd, {
 									detached: true,
 									floorCommand: `Set-Location -LiteralPath '${git.cd.path.replaceAll("'", "''")}'; (Get-Location).Path`,
@@ -1104,8 +1036,7 @@ function createShellToolDefinition(
 						);
 						if (res.exitCode !== 0) {
 							const text = raw ? formatOutput(raw).text : toolText;
-							// A spilled query has no complete stream in this accumulator. Preserve the retained
-							// error signature without writing its head to a second recovery file.
+							// Spilled queries keep the raw-output signature without writing a second recovery file.
 							const retainedSignature = raw ? undefined : sha256Base64Url(res.rawOut);
 							throw createExitError(text, res.exitCode, gitCwd, exitDetails(res.exitCode), retainedSignature);
 						}
@@ -1131,8 +1062,7 @@ function createShellToolDefinition(
 						throw new Error(appendStatus(text, "Command aborted"));
 					}
 					if (err instanceof Error && err.message.startsWith("timeout:")) {
-						// The command ran and did not finish in the time the caller allowed: that is the
-						// operation's own status, like a non-zero exit, not a failure of this tool.
+						// Timeout is the operation's own outcome, like a non-zero exit.
 						const timeoutSecs = err.message.split(":")[1];
 						harnessLog.warn("tools", "a shell command timed out", { timeoutSeconds: timeoutSecs });
 						throw new AgentToolExecutionError(
@@ -1169,8 +1099,7 @@ function createShellToolDefinition(
 								workspaceRoot: cwd,
 								flavor: pathFlavor,
 							});
-				// CDPATH and other shell state can redirect a syntactically simple cd. A reported
-				// location must agree before the canonical identity can certify that project.
+				// Reported location must agree with the canonical cwd (CDPATH can redirect simple cd).
 				const actualVerificationCwd = routesWindowsContract ? reportedCwd : sessionCwd;
 				const verificationContextMatches =
 					verification?.cwd === undefined ||
@@ -1182,8 +1111,7 @@ function createShellToolDefinition(
 						: undefined;
 				const isNonZeroFailure = exitCode !== 0 && exitCode !== null;
 				const { text: outputText, details } = formatOutput(snapshot, "(no output)", projection, isNonZeroFailure);
-				// Actual backend frames own reported cwd, including detached engine frames. Backends
-				// without a final directory report fall back to their own invocation, never shared state.
+				// Backends without a final directory report fall back to their own invocation cwd.
 				if (snapshot.truncation.truncated) {
 					harnessLog.warn("tools", "shell output was truncated", {
 						totalBytes: snapshot.truncation.totalBytes,

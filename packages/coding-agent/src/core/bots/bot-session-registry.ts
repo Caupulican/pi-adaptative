@@ -1,18 +1,4 @@
-/**
- * One bot session host per process and agent directory. Every root session of the process attaches to the same host, so
- * two roots in one process never run two sessions of one bot, nor refuse each other a bot as if another process ran it
- * (the lock record names the host that holds it, not only the process). What is the process's answers from any attached
- * root (the store, model rules, spend bound, System One, clock): the root attached last that is still attached. A message
- * carries the root it came from as its sender (`BotSender`): the directory a bot it loads works in, what a profile compiles
- * to and the settings storage a bot reads there, and where its turns' spend goes; once that root detaches, the
- * root attached last answers. A bot's settings read their storage again after a change any attached root announces and when
- * a root attaches, so a root that replaces the one the bot loaded from (a new or resumed session) is followed from its
- * attach, and no root's detach leaves them stale; a root working in the bot's directory also hands it its project trust.
- * How far the roots hold a bot's charges is read from every attached root, since each may hold one it took while it
- * answered. The last root to detach stops the host, then tells its own keeper of the bot daemon that every bot it hosted
- * was let go (`botsLetGo`), as the attached root is told when another host lets one go. A child session (a bot's own
- * session, a worker) hosts no bots: it gets a host of its own that no other session shares.
- */
+/** One bot session host per process and agent directory; last attached root answers, child sessions stay isolated. */
 import { resolve } from "node:path";
 import { realPathIdentity } from "../../kernel/path-scope.ts";
 import { interfaceText } from "../language/interface-text.ts";
@@ -21,7 +7,7 @@ import { withBotAwayChargesReach } from "./bot-away-charges.ts";
 import { type BotChargeHolder, botChargesHeld } from "./bot-charges-held.ts";
 import { errorText } from "./bot-error-text.ts";
 import { LinkedSessionNotices } from "./bot-link-notices.ts";
-import { publishBotRootHost } from "./bot-root-hosts.ts";
+import { pruneDeadBotRootHosts, publishBotRootHost } from "./bot-root-hosts.ts";
 import { type BotSessionDelivery, BotSessionHost } from "./bot-session-host.ts";
 import type { BotHostProcessKeeps, BotSender, BotSessionHostPorts } from "./bot-session-host-ports.ts";
 import { UnrecordedBotStops } from "./bot-stop.ts";
@@ -62,23 +48,10 @@ interface SharedHost extends AttachedRoots {
 
 const hosts = new Map<string, SharedHost>();
 
-/**
- * What each agent directory's hosts in this process keep across one another (`BotHostProcessKeeps`): the owner's stops the
- * process could not record, what the owner was told of the work a stop or release left behind a symbolic link, and why
- * each bot's session state was told as kept in the owner's home. A root's host and the one that replaces it (a new,
- * resumed or forked session detaches the old root before the new one attaches) hold the same, kept for the process, so a
- * replaced host neither loses a stop nor tells a notice again. A child session's host keeps its own while it runs and hands
- * the stops it still holds to these as it stops (`UnrecordedBotStops.adopt`).
- */
+/** Per-agentDir process-wide stops/notices shared across replacement root hosts (`UnrecordedBotStops.adopt`). */
 const processKeeps = new Map<string, BotHostProcessKeeps>();
 
-/**
- * A runtime of agent directory `agentDir` quits, its root session detached: the owner's stops its hosts hold unrecorded
- * (its root's, kept for the process and agent directory, and those its child sessions' hosts handed over as they stopped)
- * are recorded one last time (`UnrecordedBotStops.recordAtQuit`), and none is held after it. While another root of the
- * process still holds that host they stay its own, for its runtime's quit. Another agent directory's are never touched.
- * What the owner is told of each, once. Never throws.
- */
+/** Records any held owner stops once when the last root host for `agentDir` quits. Never throws. */
 export function recordHeldBotStopsAtQuit(agentDir: string): string[] {
 	const key = resolve(agentDir);
 	return hosts.has(key) ? [] : (processKeeps.get(key)?.unrecorded.recordAtQuit() ?? []);
@@ -104,10 +77,7 @@ export interface BotSessionAttachment {
 	readonly delivery: BotSessionDelivery;
 	/** Observes the bots' session changes while this root stays attached (see `BotSessionHost.subscribe`). */
 	subscribe(listener: (change: readonly string[]) => void): () => void;
-	/**
-	 * Opens the bots owed work that no process takes (`BotSessionHost.openOwed`), recording this root as one hosting bots
-	 * (`publishBotRootHost`): the daemon leaves the bots that work in its directory to it until it detaches.
-	 */
+	/** Opens owed bots no process takes and publishes this root host (`publishBotRootHost`). */
 	hostOwed(): void;
 	/** Detaches the root; the last root's detach stops the host and resolves once its sessions closed. */
 	detach(): Promise<void>;
@@ -163,13 +133,7 @@ function senderOf(shared: AttachedRoots, root: BotSessionRootPorts): BotSender {
 	};
 }
 
-/**
- * Reads the storage again after each change `root`'s manager announces; returns that reread. A change is announced
- * before its write is queued, so the write is awaited from the next microtask, then the settings are read from the
- * storage it reached. A root working in the follower's directory holds the owner's trust decision for its project
- * settings (`/trust` changes it without a write the storage shows), so the follower takes it first. A write or a read that
- * fails leaves the bots on the settings they had, and the owner is told.
- */
+/** Rereads storage after a root's manager change (next microtask after `flush()`), syncing trust first. */
 function follow(follower: SettingsFollower, root: BotSessionRootPorts): () => void {
 	const main = root.settingsManager();
 	const reread = () =>
@@ -227,6 +191,7 @@ export function attachBotSessionHost(ports: BotSessionRootPorts, root: boolean):
 	const key = resolve(ports.agentDir());
 	let shared = root ? hosts.get(key) : undefined;
 	if (!shared || shared.stopping) {
+		if (root) pruneDeadBotRootHosts(ports.agentDir());
 		const attachedRoots: AttachedRoots = { roots: [], followers: new Set() };
 		// A root attached while the previous host stops gets a new one that builds no session before that stop ended: the
 		// locks the stopping host still holds are free by then.

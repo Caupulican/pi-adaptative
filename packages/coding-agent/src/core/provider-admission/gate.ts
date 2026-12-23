@@ -139,8 +139,14 @@ export function openProviderAdmission(
 	source: TimerSource,
 ): { ledger: ProviderAdmissionLedger; limits: ProviderLimitStore } {
 	const timers = source.port("provider-admission");
+	const ledger = new ProviderAdmissionLedger(agentDir, { sessionId, timers });
+	try {
+		ledger.pruneStale();
+	} catch {
+		// Best-effort startup cleanup; never block session activation.
+	}
 	return {
-		ledger: new ProviderAdmissionLedger(agentDir, { sessionId, timers }),
+		ledger,
 		limits: new ProviderLimitStore(agentDir, { sessionId, now: () => timers.now() }),
 	};
 }

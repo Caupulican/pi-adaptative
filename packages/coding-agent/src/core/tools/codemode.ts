@@ -13,6 +13,7 @@ import {
 	readAgentToolPolicyDeniedError,
 } from "../../kernel/index.ts";
 import { CODEMODE_PURE_WIRE_SYMBOL } from "../../kernel/provider-tool-projection.ts";
+import { type AgentToolFailureReceipt, readAgentToolFailureReceipt } from "../../kernel/tool-failure-receipt.ts";
 import { formatSize, truncateHead } from "../../kernel/utils/truncate.ts";
 import { boundedJson } from "../codemode/bounded-json.ts";
 import { createCodeModeBridge } from "../codemode/bridge.ts";
@@ -92,7 +93,8 @@ const codeModeExecuteSchema = Type.Object(
 			minLength: 1,
 			maxLength: MAX_SCRIPT_BYTES,
 			description:
-				"JavaScript script run in a confined VM with `tools` and `search`. Submit executable JavaScript directly. Supports async/await, top-level await, and top-level `return <value>`. Prefer Promise.allSettled(...) for independent batches (uncaught Promise.all rejection cancels siblings) and String.raw`...` inside bash/regex arguments with backslashes. Every `tools.<name>(args)` returns `Promise<string>` (or rejects with ToolRefused / ToolFailed / ToolLimit / ToolCancelled).",
+				// biome-ignore lint/suspicious/noTemplateCurlyInString: documents JavaScript template syntax inside String.raw
+				"JavaScript script run in a confined VM with `tools` and `search`. Submit executable JavaScript directly. Supports async/await, top-level await, and top-level `return <value>`. Prefer Promise.allSettled(...) for independent batches (uncaught Promise.all rejection cancels siblings), shQuote(value) for POSIX shell arguments, and String.raw`...` inside bash/regex arguments with backslashes (JavaScript still evaluates ${...} and ends at unescaped backticks there; do not write \\${ inside String.raw). Every `tools.<name>(args)` returns `Promise<string>` (or rejects with ToolRefused / ToolFailed / ToolLimit / ToolCancelled).",
 		}),
 		timeout: Type.Optional(
 			Type.Number({
@@ -119,10 +121,7 @@ export interface CodeModeToolDetails {
 	readonly valuePreview?: string;
 }
 
-/**
- * Marker attached to `execute` when Pure Code Mode is active so `projectToolsForProvider`
- * can identify the pure-wire surface without relying solely on tool-name checks.
- */
+/** Marker attached to `execute` when Pure Code Mode is active so provider projection identifies it directly. */
 export { CODEMODE_PURE_WIRE_SYMBOL } from "../../kernel/provider-tool-projection.ts";
 
 const PROGRESS_THROTTLE_MS = 150;
@@ -179,17 +178,95 @@ function formatBoundedCodeModeOutput(body: string, summaryLine?: string): string
 	return truncateHead(combined, { maxBytes: MAX_OUTPUT_BYTES, maxLines: Number.MAX_SAFE_INTEGER }).content;
 }
 
-function classifyExecutionFailure(error: unknown): {
+const ABSENT_HOST_GLOBALS: ReadonlySet<string> = new Set([
+	"globalThis",
+	"Buffer",
+	"process",
+	"require",
+	"fetch",
+	"TextEncoder",
+	"TextDecoder",
+	"setTimeout",
+	"setInterval",
+	"fs",
+	"path",
+	"window",
+	"self",
+	"global",
+]);
+
+const REFERENCE_ERROR_RE = /^ReferenceError:\s*([A-Za-z_$][A-Za-z0-9_$]*)\s+is not defined\b/;
+const IDENT_CHAR_RE = /[A-Za-z0-9_$]/;
+
+function isIdentifierReference(expr: string, name: string): boolean {
+	for (let from = 0; from <= expr.length - name.length; ) {
+		const idx = expr.indexOf(name, from);
+		if (idx < 0) return false;
+		const before = expr[idx - 1] ?? "";
+		const after = expr[idx + name.length] ?? "";
+		if (!IDENT_CHAR_RE.test(before) && before !== "." && !IDENT_CHAR_RE.test(after)) return true;
+		from = idx + 1;
+	}
+	return false;
+}
+
+function hasTemplateInterpolationFor(code: string | undefined, name: string): boolean {
+	if (!code) return false;
+	for (let pos = 0; pos < code.length; ) {
+		const start = code.indexOf("${", pos);
+		if (start < 0) return false;
+		let depth = 1;
+		let cursor = start + 2;
+		while (cursor < code.length && depth > 0 && cursor - start <= 512) {
+			if (code[cursor] === "{") depth++;
+			else if (code[cursor] === "}") depth--;
+			cursor++;
+		}
+		if (depth === 0 && isIdentifierReference(code.slice(start + 2, cursor - 1), name)) return true;
+		pos = start + 2;
+	}
+	return false;
+}
+
+function referenceErrorHints(message: string, code: string | undefined): string {
+	const name = REFERENCE_ERROR_RE.exec(message)?.[1];
+	if (!name) return "";
+	const hints: string[] = [];
+	if (hasTemplateInterpolationFor(code, name)) {
+		hints.push(
+			code?.includes("String.raw`")
+				? `Hint: '${name}' was evaluated inside \${...}. In String.raw\`...\`, JavaScript still evaluates \${...} and stops at unescaped backticks—do NOT write \\\${ inside String.raw; use $NAME for shell variables, shQuote(value), or string concatenation.`
+				: `Hint: '${name}' was evaluated inside a template literal \${...}. Write shell variables as $NAME, quote values with shQuote(value), or concatenate plain strings.`,
+		);
+	}
+	if (ABSENT_HOST_GLOBALS.has(name)) {
+		hints.push(
+			`Hint: '${name}' is not available in the confined Code Mode VM. Available pure helpers: tools.*, search, JSON, YAML, diff, sha256, shQuote, btoa, atob, URL, URLSearchParams, encodeURIComponent.`,
+		);
+	}
+	return hints.length ? `\n${hints.join("\n")}` : "";
+}
+
+function classifyExecutionFailure(
+	error: unknown,
+	code?: string,
+): {
 	failureCode: string;
 	errorKind: AgentToolErrorKind;
 	message: string;
 } {
-	if (error instanceof CodeModeSyntaxError)
+	if (error instanceof CodeModeSyntaxError) {
+		const rawWarning =
+			code && (code.includes("String.raw`") || code.includes("${"))
+				? // biome-ignore lint/suspicious/noTemplateCurlyInString: user-facing warning quotes JS template syntax
+					" Note: JavaScript still evaluates ${...} and ends at unescaped backticks inside String.raw`...` (do NOT write \\${ inside String.raw)."
+				: "";
 		return {
 			failureCode: "codemode_syntax",
 			errorKind: "tool_failure",
-			message: `${error.message}. Submit JavaScript directly; use String.raw\`...\` only inside bash/regex arguments with backslashes (or write deeply nested scripts to a file), then fix the JavaScript before retrying.`,
+			message: `${error.message}. Submit JavaScript directly; use String.raw\`...\` only inside bash/regex arguments with backslashes (or write deeply nested scripts to a file), then fix the JavaScript before retrying.${rawWarning}`,
 		};
+	}
 	if (error instanceof CodeModeSecurityError)
 		return { failureCode: "codemode_security", errorKind: "tool_failure", message: error.message };
 	if (error instanceof CodeModeLimitError)
@@ -198,7 +275,7 @@ function classifyExecutionFailure(error: unknown): {
 		return { failureCode: `codemode_tool_${error.kind}`, errorKind: "operation_outcome", message: error.message };
 	if (error instanceof CodeModeRuntimeError)
 		return { failureCode: "codemode_runtime", errorKind: "operation_outcome", message: error.message };
-	const message =
+	const baseMessage =
 		error instanceof Error
 			? error.name && !error.message.startsWith(`${error.name}:`)
 				? error.message
@@ -206,7 +283,11 @@ function classifyExecutionFailure(error: unknown): {
 					: error.name
 				: error.message
 			: String(error);
-	return { failureCode: "codemode_error", errorKind: "tool_failure", message };
+	return {
+		failureCode: "codemode_error",
+		errorKind: "tool_failure",
+		message: `${baseMessage}${referenceErrorHints(baseMessage, code)}`,
+	};
 }
 
 const readOnlyEmptyReport = (): CodeModeReport => ({
@@ -221,13 +302,51 @@ const readOnlyEmptyReport = (): CodeModeReport => ({
 
 type RunInterruption = "cancelled" | "deadline";
 
-function toExecutionError(error: unknown, report: CodeModeReport | undefined, interruption?: RunInterruption): unknown {
+function toCodeModeErrorReceipt(report: CodeModeReport | undefined): AgentToolFailureReceipt | undefined {
+	const base = codeModeFailureReceipt(report);
+	if (!report || report.calls <= 0) return base;
+	const raw = base?.codeMode;
+	const baseCodeMode =
+		raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
+	const trace = report.trace
+		.filter((e) => e.command !== undefined)
+		.slice(-16)
+		.map((e) => ({
+			n: e.n,
+			tool: e.tool,
+			outcome: e.outcome,
+			command: e.command!.slice(0, 512),
+			...(e.pythonLang !== undefined ? { pythonLang: e.pythonLang } : {}),
+		}));
+	const codeMode = {
+		...baseCodeMode,
+		tools: Array.isArray(baseCodeMode?.tools) ? baseCodeMode.tools : report.tools.slice(0, 32),
+		calls: report.calls,
+		outcomes: { ...report.outcomes },
+		...(report.settledMutations !== undefined ? { settledMutations: report.settledMutations } : {}),
+		...(report.verifiedChecks !== undefined ? { verifiedChecks: report.verifiedChecks } : {}),
+		...(report.unsettledAfterAbort !== undefined ? { unsettledAfterAbort: report.unsettledAfterAbort } : {}),
+		...(report.readOnly !== undefined ? { readOnly: report.readOnly } : {}),
+	};
+	return (
+		(trace.length > 0 ? readAgentToolFailureReceipt({ ...base, codeMode: { ...codeMode, trace } }) : undefined) ??
+		readAgentToolFailureReceipt({ ...base, codeMode }) ??
+		base
+	);
+}
+
+function toExecutionError(
+	error: unknown,
+	report: CodeModeReport | undefined,
+	interruption?: RunInterruption,
+	code?: string,
+): unknown {
 	if (readAgentToolPolicyDeniedError(error) !== undefined) return error;
 	const siblingCancelNote =
 		report && report.outcomes.cancelled > 0 && !interruption
 			? "\nNote: An uncaught rejection aborted the script and cancelled in-flight sibling calls; use Promise.allSettled(...) for independent batches so one failure does not cancel siblings."
 			: "";
-	const receipt = codeModeFailureReceipt(report);
+	const receipt = toCodeModeErrorReceipt(report);
 	const errorDetails = report
 		? {
 				kind: "codemode_execute",
@@ -242,9 +361,8 @@ function toExecutionError(error: unknown, report: CodeModeReport | undefined, in
 			boundedMessage === existing.message &&
 			(existing.receipt !== undefined || receipt === undefined) &&
 			(existing.details !== undefined || errorDetails === undefined)
-		) {
+		)
 			return existing;
-		}
 		return new AgentToolExecutionError(
 			boundedMessage,
 			existing.failureCode,
@@ -254,9 +372,9 @@ function toExecutionError(error: unknown, report: CodeModeReport | undefined, in
 			existing.receipt ?? receipt,
 		);
 	}
-	const classified = classifyExecutionFailure(error);
+	const classified = classifyExecutionFailure(error, code);
 	const reportText = report && report.calls > 0 ? formatCodeModeReport(report) : undefined;
-	// Failure memory retains the diagnostic line but strips the trace. Count successes only after the abort drain.
+	// Failure memory retains the diagnostic line but strips the trace; count successes only after abort drain.
 	const deadlineNote =
 		interruption === "deadline" && report?.calls
 			? ` ${report.outcomes.ok}/${report.calls} calls succeeded. Other effects are unknown. Verify state before a bounded retry.`
@@ -314,9 +432,8 @@ export function createCodeModeSearchToolDefinition(
 			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 			const lines = text ? text.split("\n") : [];
 			const summary = lines[0] ?? "done";
-			if (!expanded || lines.length <= 1) {
+			if (!expanded || lines.length <= 1)
 				return renderTextComponent(context.lastComponent, theme.fg("success", summary));
-			}
 			const shown = lines.slice(1, MAX_EXPANDED_RESULT_LINES + 1);
 			let rendered = theme.fg("success", summary);
 			for (const line of shown) rendered += `\n${theme.fg("dim", line)}`;
@@ -506,7 +623,7 @@ export function createCodeModeExecuteToolDefinition(
 					}
 				}
 			} catch (error) {
-				throw toExecutionError(error, closedReport, interruption);
+				throw toExecutionError(error, closedReport, interruption, input.code);
 			} finally {
 				if (deadline !== undefined) clearTimeout(deadline);
 			}

@@ -637,3 +637,54 @@ it("prunes chrome, hidden injection traps, permalinks, data URIs, and formats co
 	expect(block).toMatchObject({ type: "text", text: expect.stringContaining("[1] Duplicate Shared Title") });
 	if (block?.type === "text") expect(block.text).not.toContain('{\n  "results":');
 });
+
+it("strips inline, ref-def, and HTML data: images from markdown while keeping fences and normal images", () => {
+	const md = [
+		"# Title",
+		"Inline ![icon](data:image/svg+xml;utf8,<svg>(x)</svg>) ok",
+		'Raw <img alt="dot" src="data:image/png;base64,AAAA" /> end',
+		"[logo]: data:image/svg+xml;base64,BBBB",
+		"Keep ![photo](https://public.example/a.png) and `![code](data:image/svg+xml;base64,CCCC)`",
+		"```md",
+		"![fence](data:image/svg+xml;base64,DDDD)",
+		"[fref]: data:image/png;base64,EEEE",
+		"```",
+	].join("\n");
+	for (const mime of ["text/markdown", "text/x-markdown"]) {
+		const { content } = convertWebContentDegrading(md, mime, "markdown", url);
+		expect(content).toContain("Inline  ok");
+		expect(content).toContain("Raw  end");
+		expect(content).not.toContain("[logo]:");
+		expect(content).not.toContain("AAAA");
+		expect(content).not.toContain("BBBB");
+		expect(content).toContain("![photo](https://public.example/a.png)");
+		expect(content).toContain("`![code](data:image/svg+xml;base64,CCCC)`");
+		expect(content).toContain("![fence](data:image/svg+xml;base64,DDDD)");
+		expect(content).toContain("[fref]: data:image/png;base64,EEEE");
+	}
+});
+
+it("deduplicates packed artifacts across paginated fetches of the same cached URL", async () => {
+	const bigBody = `# Big Doc\n${"Paragraph content for caching. ".repeat(1500)}`;
+	const store = createInMemoryArtifactStore();
+	const client = clientWith(async () => ({
+		response: new Response(bigBody, { headers: { "Content-Type": "text/markdown" } }),
+		close: async () => {},
+	}));
+	const tool = createWebFetchTool(".", { client, artifactStore: store });
+	const page1 = await tool.execute("fetch-1", { url });
+	const page2 = await tool.execute("fetch-2", { url, cursor: 16_000 });
+	const id1 = "artifactId" in page1.details ? page1.details.artifactId : undefined;
+	const id2 = "artifactId" in page2.details ? page2.details.artifactId : undefined;
+	expect(id1).toBeDefined();
+	expect(id2).toBe(id1);
+});
+
+it("handles adversarial backticks, parens, and img tags in linear time", () => {
+	const badTicks = `${Array.from({ length: 600 }, (_, i) => "`".repeat(i + 1)).join(" ")} data:`;
+	expect(convertWebContentDegrading(badTicks, "text/markdown", "markdown", url).content).toBe(badTicks);
+	const badParens = "![a](data:(".repeat(4_000);
+	expect(convertWebContentDegrading(badParens, "text/markdown", "markdown", url).content).toBe(badParens);
+	const badImgs = `${"<img ".repeat(4_000)}> data:`;
+	expect(convertWebContentDegrading(badImgs, "text/markdown", "markdown", url).content).toBe(badImgs);
+});

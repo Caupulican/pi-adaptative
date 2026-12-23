@@ -405,4 +405,29 @@ describe("SessionAccountingHistory", () => {
 			FileSnapshotChangedError,
 		);
 	});
+
+	it("flushes reconcileSessionAccounting on close when an existing projection is behind session file growth", async () => {
+		const fixture = await makeTempSession();
+		const { mkdir } = await import("node:fs/promises");
+		await mkdir(fixture.sessionDir, { recursive: true });
+		await writeFile(fixture.sessionFile, '{"type":"session"}\n', "utf8");
+		const projection = makeProjection(fixture.sessionId, fixture.sessionFile, ["r1"]);
+		accountingMocks.readProjection = async () => projection;
+		const reconcileSpy = vi.fn(async () => projection);
+		accountingMocks.reconcile = reconcileSpy;
+
+		const history = new SessionAccountingHistory({
+			getSession: () => fixture.session,
+			isDisposed: () => false,
+			onUpdated: vi.fn(),
+			onError: vi.fn(),
+		});
+		history.entries();
+		await flushMicrotasks();
+		expect(reconcileSpy).not.toHaveBeenCalled();
+
+		// Session file grew past projection.source.size (0) -> close() must refresh projection.
+		await history.close();
+		expect(reconcileSpy).toHaveBeenCalledTimes(1);
+	});
 });

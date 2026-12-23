@@ -24,6 +24,16 @@ export interface HarnessLogOptions {
 	readonly role?: string;
 }
 
+export interface HarnessLogContext {
+	readonly role?: string;
+	readonly agentId?: string;
+}
+
+interface HarnessLogContextStore {
+	getStore(): HarnessLogContext | undefined;
+	run<T>(store: HarnessLogContext, fn: () => T): T;
+}
+
 type Fields = Record<string, unknown>;
 type FieldsInput = Fields | (() => Fields);
 
@@ -54,6 +64,31 @@ class HarnessLog {
 	private exitHooked = false;
 	/** Set once the exit flush ran: later lines (other exit hooks) are written straight away, as no timer will fire. */
 	private exiting = false;
+	private contextStore: HarnessLogContextStore | undefined;
+
+	private getContextStore(): HarnessLogContextStore | undefined {
+		if (!hasNode) return undefined;
+		if (!this.contextStore) {
+			const asyncHooks = process.getBuiltinModule("node:async_hooks") as
+				| { AsyncLocalStorage?: new () => HarnessLogContextStore }
+				| undefined;
+			if (asyncHooks?.AsyncLocalStorage) this.contextStore = new asyncHooks.AsyncLocalStorage();
+		}
+		return this.contextStore;
+	}
+
+	/** Scope role/agentId attribution across synchronous and async calls without leaking across lanes. */
+	withContext<T>(context: HarnessLogContext, fn: () => T): T {
+		const store = this.getContextStore();
+		if (!store) return fn();
+		const parent = store.getStore();
+		const merged: HarnessLogContext = {
+			...parent,
+			...(context.role !== undefined ? { role: context.role } : {}),
+			...(context.agentId !== undefined ? { agentId: context.agentId } : {}),
+		};
+		return store.run(merged, fn);
+	}
 
 	/** Installs the host's sink. Environment filtering takes precedence over settings. */
 	configure(options: HarnessLogOptions): void {
@@ -103,12 +138,18 @@ class HarnessLog {
 		)
 			return;
 		try {
+			const scope = this.contextStore?.getStore();
+			const effectiveRole = scope?.role ?? this.role;
+			const agentId = scope?.agentId;
 			const entry = {
 				ts: new Date().toISOString(),
 				level,
 				cat: category.length <= MAX_FIELD_CHARS ? category : "oversized-category",
 				pid: process.pid,
-				role: this.role.length <= MAX_FIELD_CHARS ? this.role : "oversized-role",
+				role: effectiveRole.length <= MAX_FIELD_CHARS ? effectiveRole : "oversized-role",
+				...(agentId !== undefined
+					? { agentId: agentId.length <= MAX_FIELD_CHARS ? agentId : "oversized-agent-id" }
+					: {}),
 				msg: message.length <= MAX_FIELD_CHARS ? message : "Diagnostic message exceeded its size limit",
 			};
 			const data = typeof fields === "function" ? fields() : fields;

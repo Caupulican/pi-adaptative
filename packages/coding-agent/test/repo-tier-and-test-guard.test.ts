@@ -699,4 +699,72 @@ describe("repo-tier base-directory rules and owner grants", () => {
 		);
 		expect(result).toBeUndefined();
 	});
+
+	it("does not mint durable fast-pace rules without validation context or explicit fast-pace directive", () => {
+		expect(normalizeOwnerRule("We want to move fast on this prototype and build the UI.")).toBeUndefined();
+		expect(normalizeOwnerRule("Keep moving fast on the migration build.")).toBeUndefined();
+		expect(normalizeOwnerRule("fast paced only")?.forbid).toEqual(["full_suite_per_edit", "full_repo_gate_per_edit"]);
+		expect(normalizeOwnerRule("Move fast: run only targeted tsc checks instead of the full suite.")?.forbid).toEqual([
+			"full_suite_per_edit",
+			"full_repo_gate_per_edit",
+		]);
+		expect(normalizeOwnerRule("Moving fast, skip vitest per edit.")?.forbid).toEqual([
+			"full_suite_per_edit",
+			"full_repo_gate_per_edit",
+		]);
+	});
+
+	it("allows safe inline mktemp cleanup while blocking nested, dynamic, and non-temp deletions", () => {
+		const nonGitCwd = mkdtempSync(join(tmpdir(), "pi-mktemp-nongit-"));
+		const realNonGit = join(homedir(), "definitely-not-a-git-repo-tier1-test");
+		try {
+			for (const command of [
+				'f=$(mktemp); echo hi > "$f"; rm -f "$f"',
+				'd=$(mktemp -d); echo hi > "$d/a"; rm -rf "$d"',
+				// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+				'f=$(mktemp --tmpdir=${TMPDIR:-/tmp} probe.XXXXXX); rm -f "$f"',
+				'f=$(mktemp -p /tmp probe.XXXXXX); rm -f "$f"',
+			]) {
+				expect(
+					classifyTier1BoundaryOperations({
+						toolName: "bash",
+						args: { command },
+						cwd: nonGitCwd,
+						scopeCwd: nonGitCwd,
+						repoTier: "personal",
+					}),
+					command,
+				).toEqual([]);
+			}
+
+			for (const blockedCmd of [
+				'x=$(rm -rf /etc); echo "$x"',
+				'f=$(mktemp foo.XXXXXX); rm -f "$f"',
+				'f=$(mktemp --unknown); rm -f "$f"',
+				'f=$(mktemp -p /etc foo.XXXXXX); rm -f "$f"',
+				'f=$(mktemp); f=$(echo /etc/passwd); rm -f "$f"',
+				'f=$(mktemp); if true; then f=/etc/passwd; fi; rm -f "$f"',
+				'f=$(mktemp -p /tmp/a/../../etc foo.XXXXXX); rm -f "$f"',
+				'TMPDIR=/etc; f=$(mktemp); rm -f "$f"',
+				'TMPDIR=/etc f=$(mktemp); rm -f "$f"',
+				'f=$(mktemp); export f=/etc/hosts; rm -f "$f"',
+				'f=$(mktemp); declare f=/etc/hosts; rm -f "$f"',
+				'f=$(mktemp); printf -v f /etc/hosts; rm -f "$f"',
+				'f=$(mktemp); read f; rm -f "$f"',
+			]) {
+				expect(
+					classifyTier1BoundaryOperations({
+						toolName: "bash",
+						args: { command: blockedCmd },
+						cwd: realNonGit,
+						scopeCwd: realNonGit,
+						repoTier: "personal",
+					}).length,
+					blockedCmd,
+				).toBeGreaterThan(0);
+			}
+		} finally {
+			rmSync(nonGitCwd, { recursive: true, force: true });
+		}
+	});
 });

@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import type { GoalContinuationLoopResult } from "../src/core/agent-session-contracts.ts";
 import { GoalAutoContinueController } from "../src/core/goals/goal-auto-continue-controller.ts";
+import { classifyGoalAutoContinue } from "../src/core/goals/goal-auto-continue-state.ts";
 import type { GoalRuntimeSnapshot } from "../src/core/goals/goal-runtime-snapshot.ts";
 import { createGoalState } from "../src/core/goals/goal-state.ts";
 import type { AutonomySettings } from "../src/core/settings/settings-schema.ts";
@@ -205,4 +206,19 @@ it("replans an armed recovery wait when new evidence changes the decision", asyn
 	} finally {
 		vi.useRealTimers();
 	}
+});
+
+it("classifies stall_recovery_exhausted as owner_answer_needed", () => {
+	expect(
+		classifyGoalAutoContinue({
+			continuation: { reasonCode: "stall_recovery_exhausted" },
+			enabled: true,
+			toolsAvailable: true,
+			armed: false,
+			running: false,
+			waitingForTurn: false,
+			retrying: false,
+			interrupted: false,
+		}),
+	).toBe("owner_answer_needed");
 });

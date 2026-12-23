@@ -172,6 +172,7 @@ export class RepositoryMutationObserver {
 	private readonly hooks: FingerprintHooks | undefined;
 	private workEvidenceJournal?: RepositoryWorkEvidenceJournal;
 	private readonly volatileEvidence = new Map<string, Map<string, PendingObservationTerminal>>();
+	private readonly pendingBaselineFences = new Map<string, Promise<void>>();
 	private readonly typedObservationGroups = new Map<string, TypedObservationGroup>();
 	private readonly typedObservationGroupById = new Map<string, TypedObservationGroup>();
 
@@ -303,43 +304,57 @@ export class RepositoryMutationObserver {
 			throw new RepositoryWorkEvidenceUnavailableError("repository_work_baseline_unavailable");
 		token.workEvidenceStatus = baselineStatus;
 		if (baselineStatus === "unversioned") return;
-		if (!createdBaseline) return;
+		const fenceKey = `${token.objectiveId}\0${repositoryRoot}`;
+		if (!createdBaseline) {
+			const activeFence = this.pendingBaselineFences.get(fenceKey);
+			if (activeFence) {
+				await activeFence;
+				try {
+					const rechecked = await journal.ensureBaseline(token.objectiveId, token.cwd, options);
+					if (rechecked.baselineStatus === "unavailable")
+						throw new RepositoryWorkEvidenceUnavailableError("repository_work_baseline_unavailable");
+					token.repositoryRoot = rechecked.repositoryRoot;
+					token.branchAnchor = rechecked.branchAnchor;
+					token.workEvidenceStatus = rechecked.baselineStatus;
+				} catch (error) {
+					throw error instanceof RepositoryWorkEvidenceUnavailableError
+						? error
+						: new RepositoryWorkEvidenceUnavailableError("baseline_persistence_failed", error);
+				}
+			}
+			return;
+		}
 
-		if (!token.before?.ok) {
-			const reason = token.before?.reason ?? "baseline_fence_unavailable";
+		let releaseFence!: () => void;
+		const fence = new Promise<void>((resolve) => {
+			releaseFence = resolve;
+		});
+		this.pendingBaselineFences.set(fenceKey, fence);
+		const failBaseline = async (reason: string): Promise<never> => {
 			try {
 				await journal.recordBaselineDiagnostic(token.objectiveId, repositoryRoot, reason, token.branchAnchor);
 			} catch (error) {
 				throw new RepositoryWorkEvidenceUnavailableError("baseline_diagnostic_persistence_failed", error);
 			}
 			throw new RepositoryWorkEvidenceUnavailableError(reason);
-		}
-		let after: RepoDeliveryFingerprint;
+		};
 		try {
-			after = await captureRepoDeliveryFingerprint(token.cwd, this.hooks, options);
-		} catch {
-			after = { ok: false, reason: "repository_fingerprint_unavailable" };
-		}
-		if (!after.ok) {
+			if (!token.before?.ok) return await failBaseline(token.before?.reason ?? "baseline_fence_unavailable");
+			let after: RepoDeliveryFingerprint;
 			try {
-				await journal.recordBaselineDiagnostic(token.objectiveId, repositoryRoot, after.reason, token.branchAnchor);
-			} catch (error) {
-				throw new RepositoryWorkEvidenceUnavailableError("baseline_diagnostic_persistence_failed", error);
+				after = await captureRepoDeliveryFingerprint(token.cwd, this.hooks, options);
+			} catch {
+				after = { ok: false, reason: "repository_fingerprint_unavailable" };
 			}
-			throw new RepositoryWorkEvidenceUnavailableError(after.reason);
-		}
-		if (after.repositoryRoot !== token.before.repositoryRoot || after.digest !== token.before.digest) {
-			try {
-				await journal.recordBaselineDiagnostic(
-					token.objectiveId,
-					repositoryRoot,
-					"baseline_capture_unstable",
-					token.branchAnchor,
-				);
-			} catch (error) {
-				throw new RepositoryWorkEvidenceUnavailableError("baseline_diagnostic_persistence_failed", error);
+			if (!after.ok) return await failBaseline(after.reason);
+			if (after.repositoryRoot !== token.before.repositoryRoot || after.digest !== token.before.digest) {
+				return await failBaseline("baseline_capture_unstable");
 			}
-			throw new RepositoryWorkEvidenceUnavailableError("baseline_capture_unstable");
+		} finally {
+			if (this.pendingBaselineFences.get(fenceKey) === fence) {
+				this.pendingBaselineFences.delete(fenceKey);
+			}
+			releaseFence();
 		}
 	}
 
@@ -401,8 +416,7 @@ export class RepositoryMutationObserver {
 				return;
 			}
 			const rawChanged = changedPaths(token.before.entries, after.entries);
-			// Dirty entries cannot enumerate clean files introduced by a HEAD/index move.
-			// Such a delta must survive path-only concurrent writes and later path unions.
+			// HEAD/index moves can introduce clean files invisible to dirty entries, so keep repository scope.
 			const metadataChanged = after.head !== token.before.head || after.indexDigest !== token.before.indexDigest;
 			let changed = rawChanged;
 			if (rawChanged.length > 0 && token.concurrentTypedEntries) {

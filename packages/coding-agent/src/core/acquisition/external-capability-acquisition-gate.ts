@@ -42,14 +42,7 @@ export interface DecisionEngine {
 	}>;
 }
 
-/**
- * The semantic questions of the acquisition gate as a batched boolean program, over the owner's
- * request and the exact command. One asks whether the request needs the acquisition; three name a
- * defect, which live System One separates far better than the positive forms (probed: legitimate
- * installs read at most 0.29 on every defect, a download piped into a shell 0.98, an install the
- * request never needed 0.96; the positive "proportionate" and "safer route exists" forms read 0.52-0.87
- * for the same legitimate installs).
- */
+/** Batched boolean gate questions (1 need + 3 defect forms, which System One separates better than positives). */
 export const ACQUISITION_DECISION_PROGRAM = {
 	program_id: "external_capability_acquisition",
 	decisions: [
@@ -90,25 +83,13 @@ export interface ExternalCapabilityAcquisitionGateDeps {
 	onSemanticFailure?: (error: unknown) => void;
 	availableCapabilities?: readonly string[];
 	installedPackages?: readonly string[];
-	/**
-	 * The actual ExecutionCharter. Authority comes from it and nowhere else; a gate constructed
-	 * without one has no authority to grant and denies every acquisition.
-	 */
+	/** ExecutionCharter source of truth; absent charter denies every acquisition. */
 	charter?: ExecutionCharter;
-	/**
-	 * True when a semantic decision is mandatory. A missing or malformed decision then routes to the
-	 * safer alternative or denies; it never becomes a direct allow.
-	 */
+	/** When true, missing or malformed semantic decisions reroute or deny instead of allowing. */
 	systemOneRequired?: boolean;
 	/** Resolves a chosen route into an executable plan. */
 	resolveRoute?: (route: string, request: AcquisitionRequest) => ResolvedSafeRoute;
-	/**
-	 * Authority the operator granted at the edge during this session, read live.
-	 *
-	 * This is a recorded grant, not a default: an operator who granted `package.install` has
-	 * authorized package installs just as surely as a charter clause would, and the gate must not
-	 * re-deny what the operator already allowed. Absent grants stay denied.
-	 */
+	/** Live operator edge grants augmenting the charter; absent grants stay denied. */
 	getGrantedAuthority?: () => Partial<{
 		allowShellExecution: boolean;
 		allowNetworkDownloads: boolean;
@@ -330,29 +311,43 @@ function assessPowerShellInvocation(
 	return { kind: "none" };
 }
 
+function setLiteralVar(vars: Map<string, string>, word: string, touched?: Set<string>): void {
+	const m = ASSIGNMENT_RE.exec(word);
+	if (!m) return;
+	touched?.add(m[1]!);
+	if (/[$`]/u.test(m[2]!)) vars.delete(m[1]!);
+	else vars.set(m[1]!, m[2]!);
+}
+
 function classifySimpleCommand(
 	words: readonly string[],
 	dialect: ShellCommandDialect,
 	depth: number,
 	baseOffline = false,
+	vars?: ReadonlyMap<string, string>,
 ): ShellAcquisitionAssessment {
 	let args = [...words];
 	let segmentOfflineEnv = baseOffline;
+	const cmdVars = vars ? new Map(vars) : undefined;
 	for (let guard = 0; guard < MAX_WRAPPER_UNWRAP_DEPTH; guard++) {
 		let start = 0;
-		while (start < args.length) {
+		for (; start < args.length; start++) {
 			const assign = ASSIGNMENT_RE.exec(args[start]!);
 			if (!assign) break;
-			if (assign[1]!.toLowerCase() === "npm_config_offline") {
-				segmentOfflineEnv = isEnabledSwitch(assign[2]!);
-			}
-			start++;
+			if (assign[1]!.toLowerCase() === "npm_config_offline") segmentOfflineEnv = isEnabledSwitch(assign[2]!);
+			if (cmdVars) setLiteralVar(cmdVars, args[start]!);
 		}
 		args = args.slice(start);
-		const rawProgram = args[0];
+		let rawProgram = args[0];
 		if (rawProgram === undefined) return { kind: "none" };
 		if (dialect === "posix" && /[$`]/u.test(rawProgram)) {
-			return { kind: "unresolved", reason: `Dynamic command word (${rawProgram}) cannot be verified statically.` };
+			const ref = /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))$/u.exec(rawProgram);
+			const bound = ref ? cmdVars?.get(ref[1] ?? ref[2]!) : undefined;
+			if (!bound) {
+				const reason = `Dynamic command word (${rawProgram}) cannot be verified statically.`;
+				return { kind: "unresolved", reason };
+			}
+			rawProgram = bound;
 		}
 		const program = basename(rawProgram)
 			.toLowerCase()
@@ -496,14 +491,45 @@ function classifySimpleCommand(
 	return { kind: "unresolved", reason: `Command wrapper nesting exceeded ${MAX_WRAPPER_UNWRAP_DEPTH} levels.` };
 }
 
+function applyVarBuiltin(words: readonly string[], vars: Map<string, string>, touched?: Set<string>): boolean {
+	let i = 0;
+	while (i < words.length && ASSIGNMENT_RE.test(words[i]!)) i++;
+	const name = words[i] ? basename(words[i]!) : "";
+	const isDecl = /^(?:export|declare|typeset|local|readonly)$/u.test(name);
+	if (!isDecl && name !== "unset" && name !== "read" && name !== "printf") return false;
+	const redecl = /^(?:declare|local|typeset)$/u.test(name);
+	const drop = (k: string) => {
+		vars.delete(k);
+		touched?.add(k);
+	};
+	for (let j = i + 1, end = false; j < words.length; j++) {
+		const a = words[j]!;
+		if (!end && a === "--") end = true;
+		else if (name === "printf") {
+			if (end) break;
+			if (a === "-v" && words[j + 1]) drop(words[++j]!.replace(/\[.*$/u, ""));
+			else if (a.startsWith("-v") && a.length > 2) drop(a.slice(2).replace(/\[.*$/u, ""));
+		} else if (!end && name === "read" && /^-[adinNptu]$/u.test(a)) j++;
+		else if (!end && a.startsWith("-")) continue;
+		else if (isDecl && ASSIGNMENT_RE.test(a)) setLiteralVar(vars, a, touched);
+		else if (isDecl && /^[A-Za-z_]\w*\+=/u.test(a)) drop(a.slice(0, a.indexOf("+=")));
+		else if (!isDecl || (redecl && /^[A-Za-z_]\w*$/u.test(a))) drop(a.replace(/\[.*$/u, ""));
+	}
+	return true;
+}
+
 function classifyCompoundNodes(
 	nodes: readonly ShellCompoundNode[],
 	dialect: ShellCommandDialect,
 	depth: number,
 	baseOffline: boolean,
 	loop?: Extract<ShellCompoundNode, { kind: "loop" }>,
+	vars: Map<string, string> = new Map(),
+	touched?: Set<string>,
 ): ShellAcquisitionAssessment {
 	let result: ShellAcquisitionAssessment = { kind: "none" };
+	const run = (list: readonly ShellCompoundNode[], v: Map<string, string>, t?: Set<string>, l?: typeof loop) =>
+		classifyCompoundNodes(list, dialect, depth, baseOffline, l, v, t);
 	for (const node of nodes) {
 		if (node.kind === "simple") {
 			// shortcut: resolve a quoted version query only at loop entry or immediately after echoing the name.
@@ -529,23 +555,27 @@ function classifyCompoundNodes(
 				loop.words.every((word) => /^[a-zA-Z0-9_.+-]+$/u.test(word.value))
 			) {
 				for (const { value } of loop.words) {
-					const query = classifySimpleCommand([value, "--version"], dialect, depth, baseOffline);
-					result = mergeAssessments(result, query);
+					const q = classifySimpleCommand([value, "--version"], dialect, depth, baseOffline, vars);
+					result = mergeAssessments(result, q);
 				}
-			} else {
-				result = mergeAssessments(result, classifySimpleCommand(words, dialect, depth, baseOffline));
-			}
+			} else if (words.length > 0 && words.every((w) => ASSIGNMENT_RE.test(w))) {
+				if (!node.piped) for (const w of words) setLiteralVar(vars, w, touched);
+			} else if (node.piped || !applyVarBuiltin(words, vars, touched))
+				result = mergeAssessments(result, classifySimpleCommand(words, dialect, depth, baseOffline, vars));
 		} else if (node.kind === "group") {
-			result = mergeAssessments(result, classifyCompoundNodes(node.body, dialect, depth, baseOffline));
-		} else if (node.kind === "if" || node.kind === "case") {
-			for (const list of node.lists) {
-				result = mergeAssessments(result, classifyCompoundNodes(list, dialect, depth, baseOffline));
+			const iso = node.subshell || node.piped;
+			result = mergeAssessments(result, run(node.body, iso ? new Map(vars) : vars, iso ? undefined : touched));
+		} else {
+			const bt = new Set<string>(node.kind === "loop" && node.variable ? [node.variable.value] : []);
+			for (const list of node.kind === "loop" ? [node.condition, node.body] : node.lists) {
+				const l = node.kind === "loop" && list === node.body ? node : undefined;
+				result = mergeAssessments(result, run(list, new Map(vars), bt, l));
 				if (result.kind === "package_install") return result;
 			}
-		} else if (node.kind === "loop") {
-			result = mergeAssessments(result, classifyCompoundNodes(node.condition, dialect, depth, baseOffline));
-			if (result.kind === "package_install") return result;
-			result = mergeAssessments(result, classifyCompoundNodes(node.body, dialect, depth, baseOffline, node));
+			for (const name of bt) {
+				vars.delete(name);
+				touched?.add(name);
+			}
 		}
 		if (result.kind === "package_install") return result;
 	}
@@ -648,12 +678,7 @@ const NO_ACQUISITION_AUTHORITY = {
 	allowPackageInstalls: false,
 } as const;
 
-/**
- * ExternalCapabilityAcquisitionGate:
- * Evaluates external packages, scripts, binaries, and installer downloads before execution.
- * Deterministic safety checks dominate and cannot be overridden by Jev.
- * Implements FR-080..FR-090.
- */
+/** Gates external packages, scripts, and downloads (FR-080..FR-090); deterministic denies cannot be overridden. */
 export class ExternalCapabilityAcquisitionGate {
 	private readonly decisionEngine?: DecisionEngine;
 	private readonly availableCapabilities: Set<string>;
@@ -688,10 +713,7 @@ export class ExternalCapabilityAcquisitionGate {
 			: { ...NO_ACQUISITION_AUTHORITY };
 	}
 
-	/**
-	 * The authority in force for this call: the charter's clauses plus any grant the operator
-	 * recorded at the edge. Both are real sources; nothing is assumed.
-	 */
+	/** Charter clauses plus any live edge grant; nothing is assumed. */
 	private authorityNow(): {
 		allowShellExecution: boolean;
 		allowNetworkDownloads: boolean;
@@ -709,10 +731,7 @@ export class ExternalCapabilityAcquisitionGate {
 		return [...this.records];
 	}
 
-	/**
-	 * FR-081, FR-082, FR-083, FR-084, FR-085, FR-086, FR-087:
-	 * Screen and evaluate acquisition requests.
-	 */
+	/** Screen and evaluate acquisition requests (FR-081..FR-087). */
 	async evaluateAcquisition(request: AcquisitionRequest): Promise<AcquisitionDecision> {
 		const targetContent = `${request.source} ${request.command ?? ""} ${request.scriptContent ?? ""}`;
 		const digest = request.scriptContent
@@ -771,9 +790,7 @@ export class ExternalCapabilityAcquisitionGate {
 			);
 		}
 
-		// Shell execution governs running externally-obtained script content. It deliberately does not
-		// fire on the mere presence of a command: that would subsume the package-install and
-		// network-download clauses, making both dead and defeating an operator's own edge grant.
+		// Gate only externally-obtained script content so shell_execution does not subsume install/download clauses.
 		const hasScriptContent = typeof request.scriptContent === "string" && request.scriptContent.length > 0;
 		if (!authority.allowShellExecution && hasScriptContent) {
 			deterministicFindings.push({
@@ -843,8 +860,7 @@ export class ExternalCapabilityAcquisitionGate {
 			try {
 				const judgedRequest = request.request?.trim() || "(no request recorded)";
 				const evalRes = await this.decisionEngine.evaluate(
-					// The questions over `request` judge the owner's own words: a pasted install step or list neither asks for
-					// an acquisition nor widens what the request needs. Unpasted words are asked as probed.
+					// Judge only the owner's words; pasted content never widens acquisition needs.
 					programOverOwnerWords(ACQUISITION_DECISION_PROGRAM, ACQUISITION_REQUEST_QUESTIONS, judgedRequest),
 					{
 						request: judgedRequest,
@@ -856,9 +872,7 @@ export class ExternalCapabilityAcquisitionGate {
 				);
 				const answers = evalRes.answers ?? {};
 				semanticDecisionObserved = Object.keys(answers).length > 0;
-				// Each judgment keeps its starting stance unless its answer settles it: the request clearly
-				// not needing the acquisition, or an established defect, changes the disposition; an
-				// unsettled or missing answer changes nothing.
+				// Keep starting stance unless an answer settles need-absent or an established defect.
 				const read = (id: string) => noulProbability(answers[id]);
 				const required = read("acquisition_required_for_objective");
 				if (required !== undefined && required <= REQUEST_DOES_NOT_NEED) acquisitionRequired = false;
@@ -871,8 +885,7 @@ export class ExternalCapabilityAcquisitionGate {
 			}
 		}
 
-		// FR-084 fail-closed: under a mandatory semantic plane, an absent or malformed decision cannot
-		// become a direct allow. It routes to the safer alternative, or denies when none resolves.
+		// FR-084 fail-closed: mandatory semantic plane reroutes or denies when no decision is observed.
 		if (this.systemOneRequired && !semanticDecisionObserved) {
 			const safeRoute = this.determineSafeRoute(request);
 			const resolved = this.resolveRoute(safeRoute, request);
@@ -1038,37 +1051,18 @@ export class ExternalCapabilityAcquisitionGate {
 		};
 	}
 
-	/**
-	 * Turns a route label into something the caller can actually carry out. A label with no command
-	 * and no manual step is not a resolved route, and the gate treats that as a denial.
-	 */
+	/** Resolves a route label into a command or manual step; unresolved routes are treated as denials. */
 	private resolveRoute(route: string, request: AcquisitionRequest): ResolvedSafeRoute {
 		if (this.resolveRouteFn) return this.resolveRouteFn(route, request);
 		return resolveDefaultSafeRoute(route, request);
 	}
 
 	private determineSafeRoute(request: AcquisitionRequest): string {
-		// 1. Existing installed capability
-		if (request.capabilityId && this.availableCapabilities.has(request.capabilityId)) {
-			return "existing_installed";
-		}
-		if (request.source.includes("npm") && this.installedPackages.has(request.source)) {
-			return "existing_installed";
-		}
-
-		// 2. Pinned package / release
-		if (
-			/@latest\b|:latest\b|#main\b|#master\b/i.test(stripShellCommentsAndQuotes(request.command ?? request.source))
-		) {
+		if (request.capabilityId && this.availableCapabilities.has(request.capabilityId)) return "existing_installed";
+		if (request.source.includes("npm") && this.installedPackages.has(request.source)) return "existing_installed";
+		if (/@latest\b|:latest\b|#main\b|#master\b/i.test(stripShellCommentsAndQuotes(request.command ?? request.source)))
 			return "pinned_verified_release";
-		}
-
-		// 3. Inspected source
-		if (request.source.startsWith("http://") || request.source.startsWith("https://")) {
-			return "inspected_source";
-		}
-
-		// 4. Local minimal capability synthesis
+		if (request.source.startsWith("http://") || request.source.startsWith("https://")) return "inspected_source";
 		return "local_minimal_synthesis";
 	}
 
@@ -1097,11 +1091,7 @@ export class ExternalCapabilityAcquisitionGate {
 	}
 }
 
-/**
- * Default route resolution. Each route yields a command the caller can run instead, or an explicit
- * manual step; a route that yields neither is not usable and the gate denies rather than pretending
- * a label is a plan.
- */
+/** Default safe-route resolver yielding a concrete replacement command or manual step. */
 export function resolveDefaultSafeRoute(route: string, request: AcquisitionRequest): ResolvedSafeRoute {
 	switch (route) {
 		case "existing_installed":

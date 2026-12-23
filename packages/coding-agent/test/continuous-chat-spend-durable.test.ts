@@ -1,13 +1,16 @@
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ContinuousChatRuntime } from "../src/core/memory/continuous-chat-runtime.ts";
 import {
 	ContinuousChatAccountingBusy,
 	ContinuousChatAccountingClaimWriteError,
 	ContinuousChatAccountingUnresolved,
 	ContinuousChatSpendMeter,
 } from "../src/core/memory/continuous-chat-spend.ts";
+import { ContinuousChatStore } from "../src/core/memory/continuous-chat-store.ts";
+import { MAX_SUMMARY_REQUESTS_PER_WAVE } from "../src/core/memory/continuous-chat-summary-demand.ts";
 import type { OwnerStanding } from "../src/kernel/reliability/owner-identity.ts";
 import { type FaultableFs, nodeFs } from "../src/kernel/storage/faultable-fs.ts";
 import { MAX_DATE_EPOCH_MS } from "../src/kernel/utils/bounded-value.ts";
@@ -548,5 +551,82 @@ describe("durable continuous-chat accounting", () => {
 		expect(saved.circuits[unexpiredKey]).toBeDefined();
 		expect(saved.circuits[pendingKey]).toBeDefined();
 		expect(saved.circuits[liveKey]).toBeDefined();
+	});
+
+	it("prunes expired clean holds during reconcile/claim on the same UTC day", () => {
+		const h = setup();
+		const expiredKey = "a".repeat(64);
+		const unexpiredKey = "b".repeat(64);
+		const token = "11111111-1111-1111-1111-111111111111";
+		const expiredUntil = Date.UTC(2026, 0, 1, 23, 59, 0);
+		const unexpiredUntil = Date.UTC(2026, 0, 2, 0, 5, 0);
+		writeFileSync(
+			h.file,
+			JSON.stringify({
+				schemaVersion: 3,
+				day: "2026-01-02",
+				usd: 0,
+				archivedMeasuredUsd: 0,
+				circuits: {
+					[expiredKey]: { status: "held", token, until: expiredUntil },
+					[unexpiredKey]: { status: "held", token: "22222222-2222-2222-2222-222222222222", until: unexpiredUntil },
+				},
+			}),
+		);
+		h.advance(120_000); // 2026-01-02T00:01:00Z
+		h.meter().hold();
+		const saved = JSON.parse(readFileSync(h.file, "utf8")) as { circuits: Record<string, unknown> };
+		expect(saved.circuits[expiredKey]).toBeUndefined();
+		expect(saved.circuits[unexpiredKey]).toBeDefined();
+	});
+
+	it("exposes batchPending on snapshotTurn and admits bounded metered backlog catch-up", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-batch-pending-"));
+		directories.push(dir);
+		const store = new ContinuousChatStore({ agentDir: dir, projectKey: "0123456789abcdef" });
+		await store.acquireRuntimeLease({ label: "test-session", onLost: () => {} });
+		const makeBatch = (offset: number, count: number) =>
+			Array.from({ length: count }, (_, i) => ({
+				kind: "user" as const,
+				text: "x".repeat(700),
+				sourceKey: `hist-${offset + i}`,
+				date: "2026-12-22T00:00:00.000Z",
+			}));
+		try {
+			await store.appendMany(makeBatch(0, 4));
+			expect((await store.snapshotTurn()).batchPending).toBe(false);
+			// Cross CONTINUOUS_CHAT_CAUSAL_VIEW_HIGH_BYTES (32,000 bytes) with unsummarized pending leaf lines.
+			for (let offset = 4; offset < 1104; offset += 200) {
+				await store.appendMany(makeBatch(offset, 200));
+			}
+			expect((await store.snapshotTurn()).batchPending).toBe(true);
+		} finally {
+			await store.releaseRuntimeLease();
+		}
+
+		const started: number[] = [];
+		const events = vi.fn();
+		const runtime = await ContinuousChatRuntime.open({
+			store: new ContinuousChatStore({ agentDir: dir, projectKey: "0123456789abcdef" }),
+			prefixHead: () => ({ systemPrompt: "", tools: [] }),
+			warn: vi.fn(),
+			port: {
+				open: (_prefix, target) => ({
+					send: async () => {
+						started.push(target.ordinal);
+						return "summary";
+					},
+				}),
+			},
+		});
+		runtime.subscribe(events);
+		try {
+			(await runtime.reserveTurnBoundary()).release();
+			runtime.start();
+			await vi.waitFor(() => expect(events).toHaveBeenCalledWith({ type: "idle" }), { timeout: 10_000 });
+			expect(started.length).toBe(MAX_SUMMARY_REQUESTS_PER_WAVE);
+		} finally {
+			await runtime.stop();
+		}
 	});
 });

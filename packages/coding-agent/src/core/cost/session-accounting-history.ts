@@ -11,14 +11,13 @@ import { captureSessionBinding, isSessionBindingCurrent, type SessionBinding } f
 import { accountingProjectionPath } from "./accounting-evidence.ts";
 import { readAccountingProjection, reconcileSessionAccounting } from "./accounting-history.ts";
 import { type HistoricalAccountingProjection, projectHistoricalAccounting } from "./accounting-projection.ts";
-import { buildSessionUsageDeltas } from "./daily-usage.ts";
+import { buildSessionUsageDeltas, hasPendingUsageJournal } from "./daily-usage.ts";
 import { SEMANTIC_USAGE_CUSTOM_TYPE, SPAWNED_USAGE_CUSTOM_TYPE } from "./usage-records.ts";
 
 const LIVE_RECONCILE_DEBOUNCE_MS = 2_500;
 const INITIAL_RETRY_BACKOFF_MS = 2_000;
 const MAX_RETRY_BACKOFF_MS = 30_000;
 const EMPTY_IDS: ReadonlySet<string> = new Set();
-
 function isReconcilableEntry(entry: SessionEntry): boolean {
 	if (entry.type === "custom") {
 		if (entry.customType === SPAWNED_USAGE_CUSTOM_TYPE) return true;
@@ -38,6 +37,7 @@ interface HistoryState extends SessionBinding {
 	entries: readonly SessionEntry[];
 	count: number;
 	revision: number;
+	reconciledRevision: number;
 	backoffMs: number;
 	retryTimer?: ReturnType<typeof setTimeout>;
 	loading: boolean;
@@ -49,10 +49,8 @@ interface HistoryState extends SessionBinding {
 	unsubscribe?: () => void;
 }
 
-/** Durable append events own refresh admission; redraws only read the cached projection. */
 export class SessionAccountingHistory {
 	private state: HistoryState | undefined;
-	/** Background loads in flight, joined by `close`. */
 	private readonly loads = new Set<Promise<void>>();
 	private readonly deps: {
 		getSession(): SessionManager;
@@ -66,7 +64,6 @@ export class SessionAccountingHistory {
 	constructor(deps: SessionAccountingHistory["deps"]) {
 		this.deps = deps;
 	}
-
 	reset(): void {
 		if (this.state?.retryTimer) {
 			clearTimeout(this.state.retryTimer);
@@ -75,12 +72,6 @@ export class SessionAccountingHistory {
 		this.state?.unsubscribe?.();
 		this.state = undefined;
 	}
-
-	/**
-	 * The owner is closing: stop observing, resolve once every load in flight has finished, and flush one bounded
-	 * best-effort reconciliation if accounting was still behind or deferred. A load reads the session file through an
-	 * open handle, so a session that closed without joining it would still hold its own file open.
-	 */
 	async close(): Promise<void> {
 		const state = this.state;
 		const hadScheduled = Boolean(state?.scheduled);
@@ -91,8 +82,21 @@ export class SessionAccountingHistory {
 		if (!state) return;
 		const file = state.sessionFile;
 		if (!file || !state.session.hasDurableSessionFile()) return;
+		let fileGrew = false;
+		if (state.projection !== undefined) {
+			try {
+				fileGrew = statSync(file).size !== state.projection.source.size;
+			} catch {
+				fileGrew = false;
+			}
+		}
 		const behind = Boolean(
-			hadScheduled || hadTimer || wasUnloadedWithoutLoad || state.needsRefresh || state.deferred,
+			hadScheduled ||
+				hadTimer ||
+				wasUnloadedWithoutLoad ||
+				state.needsRefresh ||
+				state.deferred ||
+				(state.projection !== undefined && (fileGrew || state.revision > state.reconciledRevision)),
 		);
 		if (behind) {
 			try {
@@ -116,11 +120,9 @@ export class SessionAccountingHistory {
 	hasProjection(): boolean {
 		return Boolean(this.state?.projection?.groups.length);
 	}
-
 	projectionRevision(): number {
 		return this.state?.projectionRevision ?? 0;
 	}
-
 	hasPendingReports(): boolean {
 		return this.state?.hasPendingReports ?? false;
 	}
@@ -141,10 +143,7 @@ export class SessionAccountingHistory {
 		return false;
 	}
 
-	/**
-	 * Whether the entries read (`entries`) are the session's whole accounting: its history loaded and current, or a session
-	 * with no durable file, whose entries are all in memory. False before the first read.
-	 */
+	/** True when entries reflect the session's full accounting (loaded & settled, or in-memory only). False before first read. */
 	settled(): boolean {
 		const state = this.state;
 		if (!state) return false;
@@ -167,7 +166,6 @@ export class SessionAccountingHistory {
 				? "unavailable"
 				: undefined;
 	}
-
 	entries(): readonly SessionEntry[] {
 		const session = this.deps.getSession();
 		let state = this.state;
@@ -182,6 +180,7 @@ export class SessionAccountingHistory {
 				entries: session.getEntries(),
 				count: -1,
 				revision: 0,
+				reconciledRevision: 0,
 				backoffMs: INITIAL_RETRY_BACKOFF_MS,
 				loading: false,
 				loaded: false,
@@ -283,16 +282,13 @@ export class SessionAccountingHistory {
 	private getLedger(): SessionUsageLedger | undefined {
 		return this.deps.usageLedger ?? this.deps.getUsageLedger?.();
 	}
-
 	private recordUsageDeltas(state: HistoryState, entries: readonly SessionEntry[]): void {
 		const ledger = this.getLedger();
 		if (!ledger) return;
 		try {
 			const { deltas } = buildSessionUsageDeltas(state.sessionId, entries);
 			if (deltas.length > 0) ledger.appendDeltas(deltas);
-		} catch {
-			// Best-effort ledger write: JSONL scan remains the durable fallback.
-		}
+		} catch {}
 	}
 
 	private recordReconciledUsage(
@@ -306,12 +302,13 @@ export class SessionAccountingHistory {
 		try {
 			const { deltas, hasRanged } = buildSessionUsageDeltas(state.sessionId, entries);
 			const fileStat = statSync(file);
+			const hasUsagePending = hasPendingUsageJournal(file);
 			ledger.appendDeltas(deltas, {
 				sourceFile: resolve(file),
 				sessionId: state.sessionId,
 				sourceSize: fileStat.size,
 				sourceMtimeMs: fileStat.mtimeMs,
-				complete: !hasRanged && !hasPendingReports,
+				complete: !hasRanged && !hasPendingReports && !hasUsagePending,
 				hasFragment: false,
 				updatedAt: Date.now(),
 			});
@@ -323,7 +320,6 @@ export class SessionAccountingHistory {
 	private isCurrent(state: HistoryState): boolean {
 		return this.state === state && !this.deps.isDisposed() && isSessionBindingCurrent(this.deps.getSession(), state);
 	}
-
 	private schedule(state: HistoryState): void {
 		if (
 			!this.isCurrent(state) ||
@@ -365,6 +361,7 @@ export class SessionAccountingHistory {
 		let retryDelayMs: number | undefined;
 		let failure: { readonly error: unknown } | undefined;
 		const load = (async () => {
+			const reconcileRevision = state.revision;
 			const roots = state.session.getStorageRoots();
 			let projection: HistoricalAccountingProjection | undefined;
 			if (!state.loaded) {
@@ -375,6 +372,7 @@ export class SessionAccountingHistory {
 				if (!projection && !this.hasAnyEvidence(state, roots, file)) {
 					state.loaded = true;
 					state.deferred = false;
+					state.reconciledRevision = Math.max(state.reconciledRevision, reconcileRevision);
 					if (!this.isCurrent(state)) return;
 					state.failed = false;
 					state.backoffMs = INITIAL_RETRY_BACKOFF_MS;
@@ -388,6 +386,7 @@ export class SessionAccountingHistory {
 				throw new Error("Accounting projection session identity changed.");
 			state.loaded = true;
 			state.deferred = false;
+			state.reconciledRevision = Math.max(state.reconciledRevision, reconcileRevision);
 			if (!this.isCurrent(state)) return;
 			this.setProjection(state, projection);
 			state.entries = projectHistoricalAccounting(state.session.getEntries(), projection);

@@ -7,11 +7,17 @@ import {
 	renderPathAliasLegend,
 	renderPathAliasLegendFrame,
 } from "../../kernel/path-alias-legend.ts";
+import { GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE } from "../../kernel/session/parent-input-custom-types.ts";
 import {
 	TOOL_FAILURE_LEDGER_CLEARED_TEXT,
 	TOOL_FAILURE_LEDGER_TRANSIENT_KIND,
 } from "../../kernel/tool-failure-memory.ts";
-import { readTransientRecordPayload, TRANSIENT_RECORD_SUPERSEDING_NOTE } from "../../kernel/transient-records.ts";
+import {
+	isTransientPointerRecord,
+	isTransientRecordPacked,
+	readTransientRecordPayload,
+	TRANSIENT_RECORD_SUPERSEDING_NOTE,
+} from "../../kernel/transient-records.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import {
 	VERIFICATION_OBLIGATION_TRANSIENT_KIND,
@@ -21,20 +27,41 @@ import { PATH_ALIAS_LEGEND_CUSTOM_TYPE } from "../context/path-alias-table.ts";
 import { replayableSkillRecord } from "../util/skill-header-record.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 
-function isSettledControl(message: Extract<AgentMessage, { role: "custom" }>): boolean {
-	const cleared =
-		message.customType === TOOL_FAILURE_LEDGER_TRANSIENT_KIND
-			? TOOL_FAILURE_LEDGER_CLEARED_TEXT
-			: message.customType === VERIFICATION_OBLIGATION_TRANSIENT_KIND
-				? VERIFICATION_OBLIGATIONS_CLEARED_TEXT
-				: undefined;
-	return (
-		cleared !== undefined &&
-		isPlainRecord(message.details) &&
-		message.details.superseding === true &&
-		readTransientRecordPayload(message.details) === undefined &&
+export type ReplayableControlState = "active" | "cleared";
+
+const CONTROL_CLEARED_TEXTS = new Map<string, string>([
+	[TOOL_FAILURE_LEDGER_TRANSIENT_KIND, TOOL_FAILURE_LEDGER_CLEARED_TEXT],
+	[VERIFICATION_OBLIGATION_TRANSIENT_KIND, VERIFICATION_OBLIGATIONS_CLEARED_TEXT],
+]);
+
+export function classifyReplayableControl(
+	message: Extract<AgentMessage, { role: "custom" }>,
+): ReplayableControlState | undefined {
+	const cleared = CONTROL_CLEARED_TEXTS.get(message.customType);
+	if (cleared === undefined) return undefined;
+	const d = message.details;
+	if (
+		isPlainRecord(d) &&
+		(d.thirdParty === true || (isPlainRecord(d.originalDetails) && d.originalDetails.thirdParty === true))
+	)
+		return undefined;
+	if (isTransientRecordPacked(d)) return undefined;
+	if (
+		isPlainRecord(d) &&
+		d.superseding === true &&
+		readTransientRecordPayload(d) === undefined &&
 		message.content === cleared + TRANSIENT_RECORD_SUPERSEDING_NOTE
-	);
+	)
+		return "cleared";
+	if (
+		isPlainRecord(d) &&
+		d.superseding === true &&
+		typeof message.content === "string" &&
+		message.content.endsWith(TRANSIENT_RECORD_SUPERSEDING_NOTE)
+	)
+		return "active";
+	if (isTransientPointerRecord(message)) return "active";
+	return undefined;
 }
 
 export function replayableAliasLegend(
@@ -58,6 +85,7 @@ const RETAINED_HOST_CONTEXT_TYPES = new Set([
 	"self_compaction_guidance",
 	"context_visibility_projection",
 	"routine-completion",
+	GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE,
 ]);
 
 function isRetainedHostContext(message: Extract<AgentMessage, { role: "custom" }>): boolean {
@@ -79,7 +107,7 @@ export function replayableBodyAliases(
 	for (const message of messages) {
 		if (message.role === "custom") {
 			if (
-				isSettledControl(message) ||
+				classifyReplayableControl(message) !== undefined ||
 				replayableSkillRecord(message) !== undefined ||
 				isRetainedHostContext(message)
 			)

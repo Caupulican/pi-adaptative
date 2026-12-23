@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { constants, existsSync, rmSync } from "node:fs";
 import { access, copyFile, lstat, open, readFile, stat, unlink, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fsyncDirectory } from "../../kernel/storage/atomic-file.ts";
 import { sha256FileHandle } from "../../kernel/storage/bounded-file.ts";
 import { assertExecutionAbsolutePath, executionPathApi, type PathInputOptions } from "../../kernel/utils/paths.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
@@ -71,14 +72,7 @@ export function bindFileMutation(kind: FileMutationKind, cwd: string, options?: 
 	return { intentController, failureRecovery: fileMutationRecovery(kind, cwd, intentController, backend) };
 }
 
-/**
- * The file a `path`-shaped tool call will mutate, as the model spelled it.
- *
- * Declared by write and edit as their `mutationTarget` so the agent loop can keep emission order
- * inside a parallel batch: a later sibling whose arguments name this path runs in a later group.
- * It runs on RAW provider arguments, before schema validation, so it must be total: anything that
- * is not a non-empty `path` string declares no target.
- */
+/** Raw `path` target for parallel-batch emission ordering; total over unvalidated args. */
 export function resolveMutationPathTarget(args: unknown): string | undefined {
 	if (args === null || typeof args !== "object") return undefined;
 	const path: unknown = (args as { path?: unknown }).path;
@@ -188,11 +182,7 @@ export interface FileMutationIntentControllerOptions {
 	mutationPayloadByteLimit?: number;
 	mutationPayloadTtlMs?: number;
 	now?: () => number;
-	/**
-	 * Session identity for the shared group lock and the emission-order announcements
-	 * (see file-mutation-queue.ts). Omitted keeps every mutation in the process-wide default scope,
-	 * which is what a single-session host had all along.
-	 */
+	/** Session scope for the shared group lock and emission-order announcements; omitted uses process default. */
 	mutationScope?: string;
 	/** Session owner within a shared worktree scope; provider call ids are only unique for this owner. */
 	mutationAnnouncer?: string;
@@ -223,8 +213,7 @@ export function normalizeFilePathIdentity(value: {
 		size: String(value.size),
 		mtimeMs: String(value.mtimeMs),
 		ctimeMs: String(value.ctimeMs),
-		// stat({ bigint: true }) already reports these; without them a same-size in-place rewrite
-		// completing inside one millisecond is invisible to identitiesMatch.
+		// Include bigint nanosecond fields so sub-millisecond same-size rewrites still invalidate identitiesMatch.
 		...(value.mtimeNs === undefined ? {} : { mtimeNs: String(value.mtimeNs) }),
 		...(value.ctimeNs === undefined ? {} : { ctimeNs: String(value.ctimeNs) }),
 	};
@@ -274,9 +263,7 @@ async function hashLocalFile(path: string, signal?: AbortSignal): Promise<string
 }
 
 async function getLocalMutationPayloadDirectory(): Promise<string> {
-	// A long-lived session outlives anything that clears its scratch run (the work root was purged, a
-	// sweep ran): the memoized directory is then gone and every later mutation would fail on it, so a
-	// vanished directory is recreated, never reused.
+	// Recreate the scratch directory if a sweep removed it during a long-lived session.
 	if (localMutationPayloadDirectory && !existsSync(localMutationPayloadDirectory)) {
 		localMutationPayloadDirectoryPromise = undefined;
 		localMutationPayloadDirectory = undefined;
@@ -356,22 +343,29 @@ async function removeLocalMutationPayloadOrFile(path: string): Promise<void> {
 	await operation;
 }
 
+async function copyFileExclusiveDurable(sourcePath: string, targetPath: string): Promise<void> {
+	await copyFile(sourcePath, targetPath, constants.COPYFILE_EXCL);
+	const handle = await open(targetPath, "r+");
+	try {
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+	await fsyncDirectory(dirname(targetPath));
+}
+
 export const localFileMutationIntentOperations: FileMutationIntentOperations = {
 	mutationQueue: localFileMutationQueueBackend,
 	inspect: inspectLocalPath,
 	access,
-	copyFileExclusive: (sourcePath, targetPath) => copyFile(sourcePath, targetPath, constants.COPYFILE_EXCL),
+	copyFileExclusive: copyFileExclusiveDurable,
 	hashFile: hashLocalFile,
 	readPayload: (path) => readFile(path, "utf8"),
 	removeFile: removeLocalMutationPayloadOrFile,
 	stagePayload: stageLocalMutationPayload,
 };
 
-/**
- * Session-owned harness authority for file-mutation preflight, stale-target checks,
- * and bounded exact-content references. It retains only fixed-size metadata; file
- * bytes remain owned by the filesystem.
- */
+/** Session-owned preflight, stale-target, and bounded exact-content-reference authority. */
 export class FileMutationIntentController {
 	readonly pathOptions: Readonly<PathInputOptions>;
 	private readonly operations: FileMutationIntentOperations;
@@ -454,11 +448,7 @@ export class FileMutationIntentController {
 		);
 	}
 
-	/**
-	 * `options.callId` is the tool call id this mutation belongs to. It consumes the emission-order
-	 * announcement the host made when the call was reserved, so an exclusive run emitted after this
-	 * one stops waiting for it the moment it joins the reader side (see file-mutation-queue.ts).
-	 */
+	/** Serializes mutations for `absolutePath`, consuming the emission-order reservation for `options.callId`. */
 	withMutationQueue<T>(
 		absolutePath: string,
 		operation: () => Promise<T>,
@@ -542,10 +532,7 @@ export class FileMutationIntentController {
 		}
 	}
 
-	/**
-	 * Verify that a stable resource opened for this edit still names the exact preflight version.
-	 * Path and resource observations are both required: either one alone leaves a replacement gap.
-	 */
+	/** Verify both pathname and open-handle identity still match the preflight lease version. */
 	async assertOpenEditFileCurrent(
 		lease: FileMutationLease,
 		opened: OpenEditFileInspection,
@@ -560,11 +547,7 @@ export class FileMutationIntentController {
 		}
 	}
 
-	/**
-	 * After a resource-relative write, prove that the requested path still resolves to that resource.
-	 * A rename-over may make the edit outcome unreachable, but it can never redirect the write into
-	 * the foreign replacement because the write itself does not reopen the path.
-	 */
+	/** Confirm after writing that the pathname still resolves to the open handle that was written. */
 	async assertOpenEditFileStillTarget(
 		lease: FileMutationLease,
 		opened: OpenEditFileInspection,
@@ -581,14 +564,7 @@ export class FileMutationIntentController {
 		lease.identity = opened.identity;
 	}
 
-	/**
-	 * Re-anchor an edit lease to the file's current identity after an observed change.
-	 * The caller must then re-read and re-validate its content against that same version;
-	 * the next assertCurrent re-verifies that identity immediately before the caller writes.
-	 * The caller must also bind its read and write to one stable open resource and verify that
-	 * resource through assertOpenEditFileCurrent/assertOpenEditFileStillTarget. Refreshing the
-	 * pathname identity alone is not a mutation lease.
-	 */
+	/** Re-anchor an edit lease to current identity; caller must re-read and revalidate on one open handle. */
 	async refreshIdentity(lease: FileMutationLease, signal?: AbortSignal): Promise<void> {
 		assertMutationActive(signal);
 		if (lease.kind !== "edit") {
@@ -635,8 +611,7 @@ export class FileMutationIntentController {
 				await this.deleteMutationPayload(oldestPayloadRef, true);
 			}
 
-			// Keep insertion and expiry order identical, even if the wall clock moves backward. Expiry
-			// pruning can then stop at the first live record instead of rescanning every retained payload.
+			// Keep insertion and expiry order aligned even under backward clock jumps for O(1) prefix pruning.
 			const expiresAt = Math.max(this.lastMutationPayloadExpiresAt, this.now() + this.mutationPayloadTtlMs);
 			this.lastMutationPayloadExpiresAt = expiresAt;
 			let sourcePath: string;
@@ -702,8 +677,7 @@ export class FileMutationIntentController {
 
 	/** Close retention and release owned payloads; a failed cleanup remains retryable. */
 	async dispose(): Promise<void> {
-		// Late write/edit path errors must not create payloads after the cleanup sweep.
-		// Staging already in progress precedes this sweep on the same queue and is included in it.
+		// Stop new retains before sweeping; in-flight staging ahead on the same queue is included.
 		this.mutationPayloadRetentionClosed = true;
 		await this.runMutationPayloadOperation(async () => {
 			let failure: { error: unknown } | undefined;

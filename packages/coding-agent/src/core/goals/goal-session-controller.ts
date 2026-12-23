@@ -98,12 +98,7 @@ import { readGoalProofState, refreshGoalWorkerProof } from "./worker-requirement
 
 export interface GoalSessionControllerDeps {
 	getSessionManager(): SessionManager;
-	/**
-	 * The session's timer registry. The runtime snapshot reads two clocks from it: `goal-continuation`, whose reading is the
-	 * snapshot's `now` (a bound worker's never-hang deadline is decided on the clock the goal tool stamped it on, and the
-	 * wake is armed on that clock), and `orchestration`, which measures a plan wait (the plan stamps its movements on it).
-	 * This controller's own event stamps and the lease's wall-clock accounting stay on the system clock.
-	 */
+	/** Timer registry supplying `goal-continuation` (snapshot `now`) and `orchestration` (plan waits) clocks. */
 	timers: TimerSource;
 	getModel(): GoalStopModel | undefined;
 	/** The live facts the runtime snapshot reads beside the branch: lanes, task runtime, tool tasks and bound watches. */
@@ -176,10 +171,7 @@ interface QueuedOwnerChatGoal {
 /** What a bounded harness guard did to the active goal. */
 export type GoalGuardRecovery = "resumed" | "blocked" | "no_goal";
 
-/**
- * Owns durable goal state, exact continuation accounting, and the raw continuation loop. The
- * AgentSession facade supplies process collaborators but no longer implements goal lifecycle rules.
- */
+/** Owns durable goal state, exact continuation accounting, and the continuation loop. */
 export class GoalSessionController {
 	private readonly deps: GoalSessionControllerDeps;
 	private readonly loop: GoalLoopControllerPort;
@@ -329,17 +321,7 @@ export class GoalSessionController {
 		return readGoalProofState(this.deps);
 	}
 
-	/**
-	 * A bounded runaway/provider-turn guard stops one autonomous run, not the owner's durable intent.
-	 * Resume that narrow class immediately or during restoration while preserving deliberate blocks,
-	 * terminal tool failures, pauses, and quota/budget stops.
-	 *
-	 * `source: "system"` (automatic) honours the recovery allowance: a runaway signature resumes once
-	 * (the durable consumed-signature collection refuses a repeat and refuses everything once full)
-	 * and a transient provider failure resumes once per streak. `source: "owner"` is the owner's own
-	 * prompt: it always resumes a system block and the reducer restarts the allowance. Only the owner
-	 * prompt path may pass it; automatic callers never impersonate owner intent.
-	 */
+	/** Resume a system-blocked goal (`"system"` honors recovery allowance; `"owner"` restarts it). */
 	resumeSystemBlockedGoal(now = new Date().toISOString(), source: GoalResumeSource = "system"): string | undefined {
 		return this.resumeMatchingSystemBlockedGoal(now, source);
 	}
@@ -645,8 +627,7 @@ export class GoalSessionController {
 			return undefined;
 		const { goalId, route, decision } = lease.turnContext;
 		if (this.getOwnershipGoalId() !== goalId) return undefined;
-		// A tool can resolve the reason for waking within the turn. Retire that instruction permanently, even
-		// if a later assignment happens to reuse its IDs. An independent route retains its original scope.
+		// Admitted instructions retire once the waking condition resolves; independent routes keep scope.
 		if (
 			decision &&
 			decision.maxStallTurns !== undefined &&
@@ -663,18 +644,7 @@ export class GoalSessionController {
 		return lease.turnContext;
 	}
 
-	/**
-	 * Identity of the goal that OWNS work started right now, or undefined when no goal is executing.
-	 *
-	 * Distinct from {@link getExecutionGoalId}, which reports budget attribution and answers only
-	 * under an execution lease — held on continuation passes. Ownership is a property of the
-	 * session's goal, not of how the current turn was admitted, so work backgrounded during an
-	 * ordinary foreground turn belongs to the goal just the same. Tagging that work is what lets the
-	 * completion gate see it (`findBlockingToolTasks` matches on `goalId`) and stops its terminal
-	 * from waking a parent whose goal already finished (`resolveWake` treats a missing `goalId` as
-	 * goal-independent). A bound execution can retain a replaced goal; execution-owned background
-	 * tasks use {@link getBackgroundToolTaskGoalId} to preserve that attribution.
-	 */
+	/** Active goal id owning work started now (independent of execution lease); undefined if none. */
 	getOwnershipGoalId(): string | undefined {
 		const state = this.getState();
 		return state && isGoalExecutionActive(state.status) ? state.goalId : undefined;
@@ -757,10 +727,7 @@ export class GoalSessionController {
 		this.startAuthority = authority;
 	}
 
-	/**
-	 * What the current run grants a goal its model starts: the token budget the owner's typed words set (none drops the
-	 * model's own), and the owner source of the newest owner message the run read, which the goal records.
-	 */
+	/** Token budget (null drops the model's) and newest owner source granted to a model-started goal. */
 	authorizeStartFromTool(_input: { tokenBudget?: number }): GoalStartGrant {
 		const ownerSourceId = this.deps.getOwnerEvidence().currentTurnSources().at(-1);
 		return { tokenBudget: this.startAuthority?.tokenBudget ?? null, ...(ownerSourceId ? { ownerSourceId } : {}) };
@@ -811,9 +778,7 @@ export class GoalSessionController {
 		const tokensUsed = state?.tokensUsed ?? lease.pending.tokens;
 		const remaining = Math.max(0, tokenBudget - tokensUsed);
 		if (remaining < MIN_VIABLE_GOAL_TURN_OUTPUT_TOKENS) {
-			// Below the floor, remaining is too small to hand to the provider as an output cap without
-			// dooming the turn to a mid-generation truncation that still burns the full input cost.
-			// Stop cleanly now instead of sending a request that cannot possibly complete.
+			// Below the floor, stop cleanly instead of sending a request doomed to truncate mid-generation.
 			if (state) {
 				this.markBudgetLimited(
 					`token budget nearly exhausted (${tokensUsed}/${tokenBudget}, ${remaining} remaining is below the ` +
@@ -841,8 +806,7 @@ export class GoalSessionController {
 	private flushPendingExecutionUsage(lease: GoalExecutionLease, includeTime = false): void {
 		const hasPendingUsage =
 			lease.pending.tokens !== 0 || lease.pending.spendUsd !== 0 || lease.pending.wallClockMs !== 0;
-		// Admission may flush new usage once, but elapsed time alone cannot mutate the request
-		// snapshot on every retry. Time commits at response/end boundaries instead.
+		// Admission flushes new usage once; elapsed time commits at response/end boundaries.
 		if (
 			!hasPendingUsage &&
 			(!includeTime || lease.lastAccountedAtMs === undefined || Date.now() <= lease.lastAccountedAtMs)
@@ -850,8 +814,7 @@ export class GoalSessionController {
 			return;
 		const state = this.resolveExecutionState(lease);
 		if (!state) {
-			// Keep explicitly owned pre-goal usage across admission checks. If no goal is ever
-			// created, ending the lease discards that unattached buffer with the lease itself.
+			// Keep pre-goal usage across admission checks; dropped if no goal is ever created.
 			if (lease.goalId === undefined) return;
 			// Report lost usage against its original goal. A replacement must never inherit the failure.
 			if (hasPendingUsage) {
@@ -977,14 +940,14 @@ export class GoalSessionController {
 	}
 
 	private reopenUnsupportedCompletion(): boolean {
-		const state = this.getState();
-		if (!state) return false;
+		const current = this.getState();
+		if (!current) return false;
 		return reopenUnsupportedGoalCompletion(
-			state,
-			this.deps.runtimeFacts().taskRuntime?.objectives[goalObjectiveId(state.goalId)]?.objective.status,
+			current,
+			this.deps.runtimeFacts().taskRuntime?.objectives[goalObjectiveId(current.goalId)]?.objective.status,
 			{
 				saveGoalState: (next, expected) => this.saveState(next, expected),
-				emitWarning: (message) => this.deps.emitWarning(message),
+				emitWarning: (m) => this.deps.emitWarning(m),
 			},
 		);
 	}
@@ -996,10 +959,7 @@ export class GoalSessionController {
 		);
 	}
 
-	/**
-	 * As in primary mode, the pass that reopens ends there: the reopened goal's work runs from the next one. Shadow mode
-	 * still evaluates its route for the snapshot the pass reports, as every legacy pass does.
-	 */
+	/** Reopen an unsupported completion and return without running work this pass (evaluating shadow route). */
 	private async continueLegacyOnce(options: GoalContinuationOnceOptions): Promise<GoalContinuationOnceResult> {
 		if (!this.reopenUnsupportedCompletion()) return this.loop.continueGoalOnce(options);
 		const snapshot = this.getRuntimeSnapshot({ maxStallTurns: options.maxStallTurns });
@@ -1061,7 +1021,9 @@ export class GoalSessionController {
 			};
 		} catch (error) {
 			if (error instanceof ObjectiveExecutionInterruptedError) {
-				const reported = turn?.completedGoal && sameGoalExecution(turn.completedGoal, this.getState());
+				const reported =
+					(turn?.completedGoal && sameGoalExecution(turn.completedGoal, this.getState())) ||
+					turn?.result?.outcome === "completed";
 				return {
 					result: {
 						submitted,

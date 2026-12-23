@@ -16,14 +16,7 @@ import { reduceToolOutput } from "./output-reduction.ts";
 import { renderCollapsedTextResult, renderTextComponent, str, toolTextResult } from "./render-utils.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
-/**
- * Bounded read-only git for lanes that prefer a structured Git tool.
- *
- * This tool runs `git` directly with an argv allow-list:
- * no shell, only read subcommands, only options that shape output, pathspecs and object paths kept
- * inside the directory it runs in, external diff/textconv drivers and the fsmonitor hook disabled,
- * no pager, no prompts, no optional index locks. It needs `repo.read`, which survives `readOnly`.
- */
+/** Bounded read-only git tool running `git` directly via an argv allow-list (no shell, no pager/locks/external drivers). */
 export const REPO_READ_ACTIONS = ["status", "log", "diff", "show", "blame", "ls-files", "rev-parse"] as const;
 export type RepoReadAction = (typeof REPO_READ_ACTIONS)[number];
 
@@ -79,6 +72,61 @@ export const repoReadSchema = Type.Object({
 	),
 });
 
+const boundedCommonProps = (limitDescription: string) => ({
+	options: Type.Optional(
+		Type.Array(Type.String({ maxLength: MAX_TOKEN_CHARS }), {
+			maxItems: 8,
+			description: "Subset of read-only output flags allowed for this action.",
+		}),
+	),
+	path: Type.Optional(
+		Type.String({
+			maxLength: 4_096,
+			description: "Repository directory or subdirectory to run in (default: current directory).",
+		}),
+	),
+	limit: Type.Optional(Type.Number({ description: limitDescription })),
+});
+
+export const boundedRepoReadSchema = Type.Union([
+	Type.Object({
+		action: Type.Union([
+			Type.Literal("status"),
+			Type.Literal("diff"),
+			Type.Literal("show"),
+			Type.Literal("ls-files"),
+		]),
+		revisions: Type.Optional(
+			Type.Array(Type.String({ maxLength: MAX_TOKEN_CHARS }), {
+				maxItems: 2,
+				description: "HEAD, full commit hash, or refs/ name (used by diff/show; rejected by status/ls-files).",
+			}),
+		),
+		paths: Type.Array(Type.String({ maxLength: MAX_PATHSPEC_CHARS }), {
+			minItems: 1,
+			maxItems: 16,
+			description: "Required literal paths relative to `path` (do not pass `.`).",
+		}),
+		...boundedCommonProps("Maximum output lines (default 100, at most 400)."),
+	}),
+	Type.Object({
+		action: Type.Union([Type.Literal("log"), Type.Literal("rev-parse")]),
+		revisions: Type.Optional(
+			Type.Array(Type.String({ maxLength: MAX_TOKEN_CHARS }), {
+				maxItems: 1,
+				description: "Optional HEAD, full commit hash, or refs/ name.",
+			}),
+		),
+		paths: Type.Optional(
+			Type.Array(Type.String({ maxLength: MAX_PATHSPEC_CHARS }), {
+				maxItems: 16,
+				description: "Optional literal paths relative to `path` (do not pass `.`).",
+			}),
+		),
+		...boundedCommonProps("Maximum output lines (default 100, at most 400); for log, capped at 20 commits."),
+	}),
+]);
+
 export type RepoReadToolInput = Static<typeof repoReadSchema>;
 
 export interface RepoReadToolDetails {
@@ -111,12 +159,7 @@ interface OptionRule {
 const DIFF_ACTIONS: readonly RepoReadAction[] = ["log", "show", "diff"];
 const HISTORY_ACTIONS: readonly RepoReadAction[] = ["log", "show"];
 
-/**
- * Every accepted option shapes output or selects history. Not here, and therefore refused: anything
- * writing to disk (`--output`, `--output-indicator-*`), running programs (`--ext-diff`, `--textconv`,
- * `--show-signature`, `-c`, `--exec`), reading arbitrary files (`--no-index`, `-O`, `--ignore-revs-file`,
- * `--stdin`) and every global option (`-C`, `--git-dir`, `--work-tree` belong before the subcommand).
- */
+/** Output-shaping / history-selecting flags only; write, exec, file-read, and global flags are refused. */
 const OPTION_RULES: Readonly<Record<string, OptionRule>> = {
 	// Shape of a diff or a log entry.
 	"--oneline": { value: "none", actions: HISTORY_ACTIONS },
@@ -380,9 +423,7 @@ function resolvePathspec(runDir: string, spec: string, kind: string): string {
 
 function repoReadEnvironment(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = { ...withoutHarnessLaunchEnv(base) };
-	// GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE and friends re-point a read at another repository (a
-	// hook-inherited environment did exactly that once); external-diff and pager variables run
-	// programs. A read uses the repository under its directory and nothing else.
+	// Strip git re-targeting/pager env keys so reads target only runDir.
 	for (const key of Object.keys(env)) {
 		if (key.toUpperCase().startsWith("GIT_") && !KEPT_GIT_ENV_KEYS.has(key.toUpperCase())) delete env[key];
 	}
@@ -434,8 +475,7 @@ async function runGit(
 			if (room > 0) stdoutChunks.push(chunk.subarray(0, room));
 			stdoutBytes += room;
 			capped = true;
-			// The head is all the model will see. Terminate through the same bounded owner as
-			// timeout/user cancellation so descendants and physical settlement cannot diverge.
+			// Terminate through the same bounded owner as timeout/cancellation once stdout hits the cap.
 			requestCancellation("capped");
 			return;
 		}
@@ -499,16 +539,16 @@ function repoReadWarnings(details: RepoReadToolDetails | undefined): string[] {
 export function createRepoReadToolDefinition(
 	cwd: string,
 	options?: RepoReadToolOptions,
-): ToolDefinition<typeof repoReadSchema, RepoReadToolDetails | undefined> {
+): ToolDefinition<typeof repoReadSchema | typeof boundedRepoReadSchema, RepoReadToolDetails | undefined> {
 	return {
 		name: "repo_read",
 		label: "repo_read",
 		readOnly: true,
 		description: options?.readOperation
-			? "Bounded native Git read: status, log, diff, show, ls-files or rev-parse. Process count, output and deadline are limited; internal Git I/O is not metered. Use literal paths for status/diff/show/ls-files and HEAD, full commit hashes or refs/ names for revisions. Global configuration and automatic network access are disabled."
+			? "Bounded native Git read (status, log, diff, show, ls-files, rev-parse; blame is excluded). Process count, output and deadline are limited. status, diff, show and ls-files require explicit literal `paths` (minItems: 1; do NOT pass `.`). log and rev-parse allow optional `paths`. Use HEAD, full commit hashes or refs/ names for revisions. Global config and automatic network access are disabled."
 			: "Read-only git (status, log, diff, show, blame, ls-files, rev-parse) with a limited, output-shaping option set; other options are refused. Use bash for anything else.",
 		promptSnippet: "Read-only git inspection",
-		parameters: repoReadSchema,
+		parameters: options?.readOperation ? boundedRepoReadSchema : repoReadSchema,
 		async execute(_toolCallId, input: RepoReadToolInput, signal?: AbortSignal) {
 			if (options?.readOperation) {
 				if (options.spawn || options.environment)
@@ -532,8 +572,7 @@ export function createRepoReadToolDefinition(
 				action === "log" && optionArgv.length === 0 ? ["--oneline", `-n${limit}`] : optionArgv;
 			const revisions = validateRepoReadRevisions(input.revisions);
 			const paths = (input.paths ?? []).map((spec) => resolvePathspec(runDir, spec, "pathspec"));
-			// `rev:path` object paths are repository-root-relative unless they start with `./`;
-			// both forms must stay inside the run directory, which is what the scope granted.
+			// `rev:path` object paths are repo-root-relative unless prefixed `./` or `../`; keep inside runDir.
 			const objectPaths = revisions.map(repoReadObjectPath).filter((spec): spec is string => spec !== undefined);
 			if (objectPaths.length > 0) {
 				const top = await runGit([...GLOBAL_ARGV, "rev-parse", "--show-toplevel"], runDir, options, signal, 4_096);
@@ -568,8 +607,7 @@ export function createRepoReadToolDefinition(
 				const diagnostic =
 					[run.stdout.trim(), run.stderr.trim()].filter(Boolean).join("\n") ||
 					`git ${action} exited with ${run.code}`;
-				// Git ran and answered with its exit status (no repository here, an unknown revision): that is the
-				// observation, not a failed tool call, so it reaches the model verbatim and opens no recovery obligation.
+				// Non-zero exit is git's observation (operation_outcome), not a tool failure.
 				return {
 					content: [{ type: "text" as const, text: diagnostic.slice(0, 4_096) }],
 					details,
@@ -615,6 +653,9 @@ export function createRepoReadToolDefinition(
 	};
 }
 
-export function createRepoReadTool(cwd: string, options?: RepoReadToolOptions): AgentTool<typeof repoReadSchema> {
+export function createRepoReadTool(
+	cwd: string,
+	options?: RepoReadToolOptions,
+): AgentTool<typeof repoReadSchema | typeof boundedRepoReadSchema> {
 	return wrapToolDefinition(createRepoReadToolDefinition(cwd, options));
 }

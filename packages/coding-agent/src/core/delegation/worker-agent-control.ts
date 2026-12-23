@@ -87,6 +87,7 @@ import {
 } from "./worker-conversation-store.ts";
 import type { WorkerDispositionAdvice, WorkerHostVerdictView } from "./worker-disposition.ts";
 import type { FanoutGroupReport } from "./worker-fanout.ts";
+import type { WorkerLaneReleaseOutcome } from "./worker-lane-isolation.ts";
 import type {
 	WorkerAgentRetireOptions,
 	WorkerAgentRetireResult,
@@ -150,12 +151,7 @@ export interface WorkerAgentMessageEnvelope {
 	readonly k: WorkerAgentMessageKind;
 }
 
-/**
- * Correlation of a genuinely NEW task queued onto an existing specialist. Present means the caller
- * owns this turn's work correlation: whatever it omits is empty, never inherited from the task the
- * specialist happened to run before. Ids only -- the goal's own durable objective is admitted
- * before the message is enqueued, so recovery after a restart needs no copy of the goal state.
- */
+/** Correlation of a new task on an existing specialist (ids only; omitted fields are never inherited). */
 export interface WorkerAgentNewTaskCorrelation {
 	objectiveRouteOrigin?: ObjectiveRouteOrigin;
 	knowledgeReferences?: readonly KnowledgeGrantReference[];
@@ -177,10 +173,7 @@ export type WorkerAgentTaskMetadata =
 export interface WorkerAgentMessage extends ControlIntent {
 	/** Host-owned lineage captured at acceptance; excluded from replay intent and never recaptured. */
 	receiptOrigin?: WorkerReceiptOrigin;
-	/**
-	 * The third-party origin of the words the sender carried when it wrote this message, captured at acceptance like
-	 * `receiptOrigin` and excluded from replay intent. The attempt that admits the message carries it from then on.
-	 */
+	/** Third-party origin captured at acceptance (excluded from replay intent) and carried by the admitting attempt. */
 	turnOrigin?: TurnOriginRecord;
 	/** Canonical host provenance: direct owner chat with a bot or group. */
 	ownerDirect?: true;
@@ -319,11 +312,7 @@ export type WorkerAgentReplyResult =
 
 export interface WorkerAgentControlScope {
 	callerAgentId?: string;
-	/**
-	 * Set by the model-facing `delegate` tool, whose caller is the foreground turn itself: a wait on a worker held
-	 * for that turn can never finish inside it, so the wait returns at once instead. Other callers (goal loops,
-	 * hosts) wait through the hold: the turn that holds it ends on its own.
-	 */
+	/** Set by `delegate`: returns immediately on foreground-held waits (other callers wait for release). */
 	returnWhenForegroundHeld?: boolean;
 }
 
@@ -334,11 +323,7 @@ export interface WorkerAgentTaskStartOptions extends WorkerAgentControlScope {
 	idempotencyKey?: string;
 	/** Existing same-objective durable tasks that must complete before this turn may run. */
 	dependsOnTaskIds?: readonly string[];
-	/**
-	 * Declares this start as NEW work with its own correlation rather than a continuation of the
-	 * specialist's prior task. An empty object is still a declaration: work that belongs to no goal
-	 * is bound to session scope, never to the goal this specialist happened to run first.
-	 */
+	/** Declares new work with its own correlation (even `{}` binds to session scope, not the prior goal). */
 	newTask?: Omit<WorkerAgentNewTaskCorrelation, "goalId"> & { goal?: GoalState };
 }
 
@@ -368,10 +353,7 @@ export interface WorkerAgentWaitResult {
 	terminalLaneIds?: string[];
 	/** Exact terminal generations captured with this result; absent means no observation receipt. */
 	terminalAttemptIds?: string[];
-	/**
-	 * Targets admitted but held until the foreground turn ends (they share its local model). The wait
-	 * returned at once because nothing can satisfy it inside this turn; they start on the turn's release.
-	 */
+	/** Admitted targets held until the foreground turn ends (shared local model); wait returned immediately. */
 	foregroundHeldAgentIds?: string[];
 	/** Set when the owner's input ended the wait (the root caller only): how that input's admission settled. */
 	steered?: SteerDecision;
@@ -419,20 +401,13 @@ export interface WorkerAgentView {
 	modelRef?: string;
 	status: AgentBindingStatus;
 	activity: WorkerAgentActivity;
-	/**
-	 * Durable status of the latest attempt. `activity` stays coarse (`active` covers queued, leased,
-	 * and running) because control flow keys on it; this field says whether the worker has actually
-	 * been dispatched, so a never-started `queued` attempt is not mistaken for running work.
-	 */
+	/** Durable latest-attempt status (distinguishes queued from actually dispatched while `activity` stays coarse). */
 	dispatch?: AttemptStatus;
 	/** Why a `queued` attempt has not been dispatched by this controller generation. */
 	waitReason?: string;
 	/** How the latest finished task ended, so an idle worker is not mistaken for one that completed cleanly. */
 	lastResult?: { status: string; reasonCode: string };
-	/**
-	 * The latest report asked the parent to review it and no newer task has started: the worker is idle
-	 * because it is waiting on the parent, who answers with `follow_up` on the same agentId.
-	 */
+	/** Latest report awaits parent review via `follow_up` on the same agentId with no newer task started. */
 	awaitingParent?: true;
 	/** The host's judgment of the latest claim against its receipts; absent on a legacy claim or while a task runs. */
 	hostVerdict?: WorkerHostVerdictView;
@@ -460,10 +435,7 @@ export interface WorkerAgentControlPort extends Partial<HostEventControlPort>, P
 	reconcileHostEventDelivery?(delivery: HostEventDelivery): void;
 	/** Lifecycle and physical-release notifications; the subscriber owns detaching its listener. */
 	subscribeStateChanges(listener: () => void): () => void;
-	/**
-	 * Whether a message filed under this delegation objective still waits in some bot's mailbox. A delegation's work is
-	 * not done while one does; a message filed under any other objective is not counted.
-	 */
+	/** Whether a message filed under this delegation objective still waits in any bot mailbox. */
 	hasPendingDelegatedMessage(delegationObjectiveId: string): boolean;
 	/** Whether any message waits in this agent's mailbox (retiring the agent would discard it). */
 	hasOpenControlObligations(agentId: string): boolean;
@@ -516,10 +488,7 @@ export interface WorkerAgentControlPort extends Partial<HostEventControlPort>, P
 		message: string,
 		options?: WorkerAgentTaskStartOptions,
 	): { started: boolean; steering: false; messageId: string; record?: LaneRecord; skipReason?: string };
-	/**
-	 * Stop a running worker and make it report (a halt), or with `force` suspend it at once without a
-	 * report. A halt that reaches no request boundary before the deadline cancels the worker instead.
-	 */
+	/** Halt (stop and report, cancelling if no boundary is reached) or with `force` suspend immediately. */
 	interruptWorkerAgent(
 		agentId: string,
 		scope?: WorkerAgentControlScope,
@@ -531,18 +500,16 @@ export interface WorkerAgentControlPort extends Partial<HostEventControlPort>, P
 		scope?: WorkerAgentControlScope,
 	): { started: boolean; record?: LaneRecord; skipReason?: string; waitReason?: string };
 	cancelWorkerAgent(agentId: string, reasonCode?: string, scope?: WorkerAgentControlScope): LaneRecord | undefined;
-	/** Retire one idle leaf without deleting its durable binding, lineage, transcript, or attempt history. */
+	/** Retire one idle leaf without deleting its binding, lineage, transcript, or attempt history. */
 	retireWorkerAgent(
 		agentId: string,
 		scope?: WorkerAgentControlScope,
 		options?: WorkerAgentRetireOptions,
 	): WorkerAgentRetireResult;
+	awaitRetiredLaneRelease?(agentId: string): Promise<WorkerLaneReleaseOutcome | undefined>;
 	/** The lane of the agent's latest attempt, so a status question about an agent has one exact answer. */
 	resolveWorkerAgentLane?(agentId: string, scope?: WorkerAgentControlScope): WorkerAgentLaneResolution | undefined;
-	/**
-	 * The agent's last assistant text when `laneId` is still its latest task: what a worker had said
-	 * before a cancellation or failure that left no completion claim. Undefined when there is none.
-	 */
+	/** Last assistant text for `laneId` when still the agent's latest task (e.g. before cancel/failure). */
 	readWorkerAgentLastText?(agentId: string, laneId: string, scope?: WorkerAgentControlScope): string | undefined;
 	/** Root view of every fan-out group (partition coverage, race winner), read from the durable ledger. */
 	getWorkerFanoutGroups?(): readonly FanoutGroupReport[];
@@ -599,11 +566,7 @@ function replyIntentDigest(content: string): string {
 	return attachedReplyDigest(content) ?? domainSha256("pi-worker-reply-content-v1", content);
 }
 
-/**
- * Mark the receipts of messages that were just dead-lettered while undelivered, so the failure outlives
- * the message when delivered history is pruned. A message that was already delivered keeps its receipt:
- * its replay is an idempotent "already delivered", and only its awaited reply was abandoned.
- */
+/** Mark receipts of messages dead-lettered while undelivered; delivered messages keep their receipt. */
 function failUndeliveredControlReceipts(
 	receipts: readonly WorkerMailboxReplayReceipt[],
 	failedUndeliveredIds: ReadonlySet<string>,
@@ -1037,8 +1000,7 @@ function normalizeTaskMetadata(task: WorkerAgentTaskMetadata | undefined): Worke
 
 function normalizeControlIntent(input: ControlIntent): ControlIntent {
 	const task = normalizeTaskMetadata(input.task);
-	// A task-bearing message carries the worker's brief and is retained verbatim; ordinary peer
-	// coordination keeps its normalizing trim.
+	// Task-bearing briefs stay verbatim; ordinary peer coordination trims.
 	const content = task === undefined ? normalizeWorkerMessageContent(input.content) : input.content;
 	if (!content.trim()) throw new TypeError("A worker control message is required.");
 	const contentLimit = MAX_WORKER_MESSAGE_CHARS;
@@ -1216,13 +1178,7 @@ function ordinaryAdmissionEncodedBytes(state: WorkerAgentMailboxState): number {
 	);
 }
 
-/**
- * Bounded durable inbox for a single logical worker agent.
- *
- * A message is never considered delivered merely because a controller read it. Its caller must
- * acknowledge it only after the exact corresponding user message has been appended to the child
- * WorkerConversation. The in-process subscription is a notification edge, not a polling loop.
- */
+/** Bounded durable inbox for one worker agent; ack only after appending to child WorkerConversation. */
 export class WorkerAgentMailbox {
 	/** Where this mailbox's file and its project conversation live. */
 	private readonly roots: WorkerConversationRoots;
@@ -1284,10 +1240,7 @@ export class WorkerAgentMailbox {
 		return accepted.message;
 	}
 
-	/**
-	 * Return exact creation or replay evidence. The synchronous onAdmitted hook runs under the
-	 * mailbox lock, after deterministic admission checks and before the new message is written.
-	 */
+	/** Return creation/replay evidence; synchronous `onAdmitted` runs under lock before the write. */
 	enqueueWithReceipt(
 		input: ControlIntent & {
 			kind: WorkerAgentMessageKind;
@@ -1482,12 +1435,7 @@ export class WorkerAgentMailbox {
 		this.markTimestamp(messageId, "deliveredAt");
 	}
 
-	/**
-	 * Settle this exact transport copy in one mailbox -> transcript -> canonical scope. The caller's
-	 * transcript step consumes or proves absence in the original transcript; no other process can
-	 * consume, retire or rebind this copy before its physical settlement and canonical receipt land.
-	 * `pending` reports whether the locked physical copy is still open.
-	 */
+	/** Settle this transport copy under mailbox -> transcript -> canonical lock; `pending` reports open status. */
 	settleHostEvent(
 		binding: HostEventDeliveryBinding,
 		hostEvents: HostEventRuntime,
@@ -1722,12 +1670,7 @@ export class WorkerAgentMailbox {
 		return this.failPending(reason, controlMessageId(messageId), undefined, true).length > 0;
 	}
 
-	/**
-	 * Fail every undelivered control message (a forced retire). Delivered history and replies are untouched.
-	 * `recordBeforeSettling` runs inside the transaction, before the write, with bounded attributed
-	 * evidence of exactly what is about to be discarded; if it throws, nothing is settled. Failing is a
-	 * terminal transition, so it is never refused for the ordinary-admission byte reserve.
-	 */
+	/** Fail all undelivered messages (forced retire); `recordBeforeSettling` runs in-txn and bypasses byte reserve. */
 	deadLetterPending(
 		reason: string,
 		recordBeforeSettling?: (discarded: readonly ExpiredWorkerObligation[]) => void,
@@ -1800,10 +1743,7 @@ export class WorkerAgentMailbox {
 		return workerMailboxHasOpenObligation(next.state) ? "held" : "expires";
 	}
 
-	/**
-	 * Fail old undelivered messages and unanswered requests. Roll back uncommitted acknowledgements
-	 * first so nothing is claimed delivered or replied. A failed ledger write aborts the transaction.
-	 */
+	/** Fail expired undelivered messages/unanswered requests, rolling back uncommitted acks; ledger error aborts txn. */
 	expireOpenObligations(
 		cutoffMs: number,
 		reason: string,
@@ -1835,10 +1775,7 @@ export class WorkerAgentMailbox {
 		return this.finishReplyAcknowledgement(messageId, acknowledgementId, false);
 	}
 
-	/**
-	 * Fail a reserved reply that can never reach its requester. Record the evidence before committing.
-	 * If recording throws, leave the reservation and receipt intact. A failed reply never counts as an answer.
-	 */
+	/** Fail a reserved reply that cannot reach its requester; record evidence first or leave reservation intact. */
 	abandonReplyAcknowledgement(
 		messageId: string,
 		acknowledgementId: string,

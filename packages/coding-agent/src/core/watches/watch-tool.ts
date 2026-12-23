@@ -179,6 +179,15 @@ export function createWatchTool(getPort: () => SessionWatchPort | undefined): To
 					toolCallId,
 					signal,
 				);
+				if (input.forRequirement !== undefined && !watch.forRequirement) {
+					return result({
+						watch,
+						bindingRejected: true,
+						requestedRequirement: input.forRequirement.trim(),
+						warning:
+							"Watch was armed as an unbound observation and will NOT hold goal continuation for this requirement.",
+					});
+				}
 				return result({ watch });
 			} catch (error) {
 				const reason = operationFailureReason(error);

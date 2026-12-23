@@ -16,6 +16,17 @@ import {
 	proactiveAngleWakeEntryIds,
 } from "../kernel/session/parent-input-ledger.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
+import { attachProviderHistoryNoteEvidence } from "./memory/continuous-chat-provider-history.ts";
+
+function isThirdPartyNoteMessage(message: AgentMessage): boolean {
+	if (message.role !== "custom" || !message.details || typeof message.details !== "object") return false;
+	const details = message.details as Record<string, unknown>;
+	if (details.thirdParty === true) return true;
+	const original = details.originalDetails;
+	return Boolean(
+		original && typeof original === "object" && (original as Record<string, unknown>).thirdParty === true,
+	);
+}
 
 /** A note body appears once; hide its saved copy while held or projected beside this submission’s owner. */
 function savedInputId(message: AgentMessage): string | false {
@@ -246,6 +257,37 @@ export function projectParentInputs(
 		const tail = wake && projected.findLast((row) => row.role !== "bashExecution" || !row.excludeFromContext);
 		const resumeWake = wake && tail?.role === "assistant";
 		const batches = selection ? [...retained, selection] : retained;
+		const head = plan.nonCompactableHead ?? 0;
+		const tailNoteBatches =
+			batches.length > 0 &&
+			!wake &&
+			!windowNarrowsHistory &&
+			batches.every((batch) => {
+				const ownerIndex = projected.findIndex(
+					(message) => message.role === "user" && ownerOf(message) === batch.ownerInputId,
+				);
+				return ownerIndex >= head && batch.messages.every((message) => !isThirdPartyNoteMessage(message));
+			});
+		if (tailNoteBatches && history) {
+			const keys = batches.flatMap((batch) => batch.inputs.map((input) => `note:${input.deliveryId}`));
+			if (keys.length > 0) {
+				const isNoteCurrent = (): boolean => {
+					if (getSubmissionEpoch() === epoch) {
+						return notesCurrent() && (!selection || selection.isCurrent());
+					}
+					const currentPending = new Set(
+						manager.getPendingParentInputs().map((input) => input.metadata.deliveryId),
+					);
+					const currentSkipped = new Set(manager.getSkippedParentInputIds());
+					return batches.every((batch) =>
+						batch.inputs.every(
+							(input) => !currentPending.has(input.deliveryId) && !currentSkipped.has(input.deliveryId),
+						),
+					);
+				};
+				attachProviderHistoryNoteEvidence(history, [{ keys, isCurrent: isNoteCurrent }]);
+			}
+		}
 		let requestMessages = batches.length ? placeParentNotes(projected, batches, selection, ownerOf) : projected;
 		if (resumeWake && !selection) {
 			requestMessages = [
@@ -274,8 +316,9 @@ export function projectParentInputs(
 						},
 					}
 				: {}),
-			// A mid-history selection or a restricted window requires its own history. A tail wake can extend it.
-			...((batches.length || windowNarrowsHistory || (wake && !resumeWake && !tailWake)) && history
+			// A mid-history selection or a restricted window requires its own history. A tail wake or tail note batch can extend it.
+			...(((batches.length && !tailNoteBatches) || windowNarrowsHistory || (wake && !resumeWake && !tailWake)) &&
+			history
 				? {
 						providerHistory: {
 							...history,

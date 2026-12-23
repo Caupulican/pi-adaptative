@@ -74,8 +74,11 @@ const PYTHON_SUBPROCESS_CALL_PATTERN =
 	/\b(?:subprocess\.(?:run|call|check_call|check_output|Popen)|os\.(?:system|popen)|Popen)\b/;
 const PYTHON_HTTP_CLIENT_PATTERN =
 	/\b(?:urllib(?:\.request)?\.(?:urlopen|Request)|requests\.(?:get|post|request|Session)|httpx\.(?:get|stream|Client|AsyncClient)|aiohttp\.ClientSession)\b/;
-const PYTHON_DOWNLOAD_SINK_PATTERN =
-	/\b(?:write_bytes|write_text|copyfileobj|exec|eval|chmod)\b|open\([^)]*['"][wa]?b['"]|\.write\s*\(/;
+const PYTHON_BINARY_OR_EXEC_SINK_PATTERN = /\b(?:write_bytes|copyfileobj|exec|eval|chmod)\b|open\([^)]*['"][wa]?b['"]/i;
+const PYTHON_TEXT_DOWNLOAD_SINK_PATTERN = /\bwrite_text\b|\.write\s*\(/i;
+const PYTHON_CODE_FILE_EXT_PATTERN =
+	/\.(?:py|pyw|sh|bash|zsh|ps1|bat|cmd|js|mjs|cjs|ts|mts|cts|rb|pl|php|so|dll|dylib|exe|bin|elf|whl|jar|tar\.gz|tgz|zip|deb|rpm|msi|dmg|appimage)(?:['"`)\s,]|$)/i;
+const PYTHON_DATA_SERIALIZATION_PATTERN = /\b(?:json\.dumps?\s*\(|csv\.(?:writer|DictWriter)\s*\()/i;
 const REMOTE_HTTP_URL_PATTERN = /https?:\/\/(?!(?:localhost|127\.0\.0\.1|\[::1\])(?:[:/\s'"`]|$))[^\s'"`|<>;()]+/i;
 const CHECKSUM_VERIFIER_PATTERN =
 	/\b(?:openssl\s+dgst\s+-sha(?:256|512)|Get-FileHash|certutil\s+-hashfile|hashlib\.sha(?:256|512)|hmac\.compare_digest)\b/i;
@@ -121,7 +124,9 @@ function classifyPythonAcquisition(command: string): AcquisitionClassification |
 	const hasHttpClientDownload =
 		PYTHON_HTTP_CLIENT_PATTERN.test(command) &&
 		REMOTE_HTTP_URL_PATTERN.test(command) &&
-		PYTHON_DOWNLOAD_SINK_PATTERN.test(command);
+		(PYTHON_BINARY_OR_EXEC_SINK_PATTERN.test(command) ||
+			(PYTHON_TEXT_DOWNLOAD_SINK_PATTERN.test(command) &&
+				(PYTHON_CODE_FILE_EXT_PATTERN.test(command) || !PYTHON_DATA_SERIALIZATION_PATTERN.test(command))));
 
 	if (hasArtifactUrl || hasUrlRetrieve || hasSubprocessDownload || hasHttpClientDownload) {
 		reasons.push("network_fetch");

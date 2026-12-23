@@ -240,6 +240,25 @@ export class CompletionResponseUsage implements ProviderResponseObserver {
 					) {
 						return;
 					}
+					if (
+						summaryAccounting?.metered === false &&
+						message.stopReason === "aborted" &&
+						usage.totalTokens === 0 &&
+						usage.cost.total === 0
+					) {
+						try {
+							this.lease.cancelUndispatchedRequest(receiptId);
+						} catch (cancelError) {
+							failed(cancelError);
+							return;
+						}
+						try {
+							onSettlement?.({ undispatched: false });
+						} catch {
+							/* Accounting observation cannot interrupt settlement. */
+						}
+						return;
+					}
 					this.spending?.record(receiptId, usage.cost.total, usage.totalTokens);
 					if (usage.totalTokens === 0 && usage.cost.total === 0)
 						throw new Error("The provider ended without reporting measured usage.");

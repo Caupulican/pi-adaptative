@@ -23,13 +23,7 @@ export interface WebContentConversion {
 }
 
 const BLOCK = /^(h[1-6]|p|div|section|article|li|ul|ol|pre|blockquote|br|hr|tr)$/;
-// Budget for the recursive Markdown conversion only. Turndown recurses per element (a stack overflow
-// past ~128 levels) and folds each child's output into its parent's accumulated string, so its time is
-// dominated by sibling fan-out over the text beneath one parent: measured 1.7 s for 400 siblings over
-// 4 MB, 17 s for 4,000, 175 s for 40,000, while depth alone barely matters (64 levels over 512 KB:
-// 72 ms). Work = sum over parents of (children x characters in the subtree, with relative links counted
-// at their expanded length); ~1e9 is about one second. Real pages score 0.002-0.2e9 (GitHub repository
-// homepages with long READMEs, Wikipedia), so the budget refuses only pathological markup.
+// Work budget for recursive Turndown conversion (children * subtree chars); refuses pathological fan-out only.
 const MAX_HTML_DEPTH = 128;
 const MAX_MARKDOWN_NODES = 100_000;
 const MAX_MARKDOWN_OUTPUT_CHARS = 8 * 1024 * 1024;
@@ -39,6 +33,163 @@ const MAX_JSON_DEPTH = 64;
 
 function isJsonMime(mime: string): boolean {
 	return mime === "application/json" || mime.endsWith("+json");
+}
+
+function isMarkdownMime(mime: string): boolean {
+	return mime === "text/markdown" || mime === "text/x-markdown";
+}
+
+function isDataDest(lower: string, start: number): boolean {
+	while (start < lower.length && (lower[start] === " " || lower[start] === "\t")) start++;
+	return lower.startsWith("data:", lower[start] === "<" ? start + 1 : start);
+}
+
+function isDataRefDefinitionLine(line: string): boolean {
+	let i = 0;
+	while (i < line.length && i < 3 && line[i] === " ") i++;
+	if (line[i] !== "[") return false;
+	let close = i + 1;
+	while (close < line.length && line[close] !== "]") close += line[close] === "\\" ? 2 : 1;
+	return close > i + 1 && line[close] === "]" && line[close + 1] === ":" && isDataDest(line.toLowerCase(), close + 2);
+}
+
+function htmlTagHasDataSrc(attrs: string): boolean {
+	for (let i = 0; i < attrs.length; ) {
+		while (i < attrs.length && /\s/u.test(attrs[i]!)) i++;
+		const nameStart = i;
+		while (i < attrs.length && /[^\s=/>]/u.test(attrs[i]!)) i++;
+		const name = attrs.slice(nameStart, i).toLowerCase();
+		while (i < attrs.length && /\s/u.test(attrs[i]!)) i++;
+		if (attrs[i] !== "=") {
+			if (nameStart === i) i++;
+			continue;
+		}
+		i++;
+		while (i < attrs.length && /\s/u.test(attrs[i]!)) i++;
+		let valueStart = i;
+		if (attrs[i] === '"' || attrs[i] === "'") {
+			const quote = attrs[i++]!;
+			valueStart = i;
+			while (i < attrs.length && attrs[i] !== quote) i++;
+		} else {
+			while (i < attrs.length && /[^\s>]/u.test(attrs[i]!)) i++;
+		}
+		const value = attrs.slice(valueStart, i);
+		if (attrs[i] === '"' || attrs[i] === "'") i++;
+		if (name === "src" && value.trimStart().toLowerCase().startsWith("data:")) return true;
+	}
+	return false;
+}
+
+/** Find closing `>` starting at `lt`, respecting quoted attributes; -1 if unclosed. */
+function findHtmlTagEnd(line: string, lt: number): number {
+	let quote = "";
+	for (let i = lt + 1; i < line.length; i++) {
+		const ch = line[i]!;
+		if (quote) {
+			if (ch === quote) quote = "";
+		} else if (ch === '"' || ch === "'") quote = ch;
+		else if (ch === ">") return i;
+	}
+	return -1;
+}
+
+/** Single-pass O(N) ReDoS-safe stripper for inline `![alt](data:...)` and `<img src="data:...">` on one line. */
+function stripDataImagesFromLine(line: string): string {
+	const lower = line.toLowerCase();
+	if (!lower.includes("data:")) return line;
+	const out: string[] = [];
+	const imageAltStarts: number[] = [];
+	const tickRuns = new Map<number, { list: number[]; cur: number }>();
+	let ticksBuilt = false;
+	let parenEnds: Map<number, number> | undefined;
+	let unclosedTag = false;
+	const findTickEnd = (start: number, ticks: number): number => {
+		if (!ticksBuilt) {
+			ticksBuilt = true;
+			for (let p = line.indexOf("`"); p >= 0; p = line.indexOf("`", p)) {
+				let r = 0;
+				while (line[p + r] === "`") r++;
+				const entry = tickRuns.get(r);
+				if (entry) entry.list.push(p);
+				else tickRuns.set(r, { list: [p], cur: 0 });
+				p += r;
+			}
+		}
+		const e = tickRuns.get(ticks);
+		if (!e) return -1;
+		while (e.cur < e.list.length && e.list[e.cur]! < start + ticks) e.cur++;
+		return e.cur < e.list.length ? e.list[e.cur]! + ticks : -1;
+	};
+	const getParenEnd = (open: number): number => {
+		if (!parenEnds) {
+			parenEnds = new Map();
+			const stack: number[] = [];
+			for (let p = 0; p < line.length; p++) {
+				if (line[p] === "\\") p++;
+				else if (line[p] === "(") stack.push(p);
+				else if (line[p] === ")" && stack.length > 0) parenEnds.set(stack.pop()!, p + 1);
+			}
+		}
+		return parenEnds.get(open) ?? -1;
+	};
+	for (let i = 0; i < line.length; ) {
+		const ch = line[i]!;
+		if (ch === "\\") {
+			out.push(line.slice(i, i + 2));
+			i += 2;
+		} else if (ch === "`") {
+			let ticks = 0;
+			while (line[i + ticks] === "`") ticks++;
+			const end = findTickEnd(i, ticks);
+			const next = end > i ? end : i + ticks;
+			out.push(line.slice(i, next));
+			i = next;
+		} else if (ch === "!" && line[i + 1] === "[") {
+			imageAltStarts.push(out.length);
+			out.push("![");
+			i += 2;
+		} else if (ch === "[" && imageAltStarts.length > 0) {
+			imageAltStarts.push(-1);
+			out.push("[");
+			i++;
+		} else if (ch === "]" && imageAltStarts.length > 0) {
+			const marker = imageAltStarts.pop()!;
+			const closeEnd = marker >= 0 && line[i + 1] === "(" && isDataDest(lower, i + 2) ? getParenEnd(i + 1) : -1;
+			if (closeEnd > 0) {
+				out.length = marker;
+				i = closeEnd;
+			} else {
+				out.push("]");
+				i++;
+			}
+		} else if (!unclosedTag && ch === "<" && lower.startsWith("<img", i) && /[\s/>]/u.test(line[i + 4] ?? "")) {
+			const tagEnd = findHtmlTagEnd(line, i);
+			if (tagEnd < 0) {
+				unclosedTag = true;
+				out.push(ch);
+				i++;
+			} else {
+				if (!htmlTagHasDataSrc(line.slice(i + 4, tagEnd))) out.push(line.slice(i, tagEnd + 1));
+				i = tagEnd + 1;
+			}
+		} else {
+			out.push(ch);
+			i++;
+		}
+	}
+	return out.join("");
+}
+
+/** Strip inline `data:` images, `<img src="data:...">` tags, and `[ref]: data:...` lines outside code fences. */
+export function stripMarkdownDataImages(markdown: string): string {
+	if (!markdown.toLowerCase().includes("data:")) return markdown;
+	const lines: string[] = [];
+	eachMarkdownLine(markdown, (rawLine, _offset, inFence) => {
+		if (inFence) lines.push(rawLine);
+		else if (!isDataRefDefinitionLine(rawLine)) lines.push(stripDataImagesFromLine(rawLine));
+	});
+	return lines.join("\n");
 }
 
 function markdownLink(href: string | null | undefined, baseUrl: string): string | undefined {
@@ -52,12 +203,7 @@ function markdownLink(href: string | null | undefined, baseUrl: string): string 
 	}
 }
 
-/**
- * One streaming pass over the markup without executing scripts or loading resources. The pass is
- * linear in the input (already bounded by the client's response cap), so "text" mode has no budget:
- * it emits the visible text with block boundaries. "markdown-budget" mode emits nothing and only
- * meters the work Turndown would spend on the same input, throwing past the budget.
- */
+/** Streaming linear HTML pass: emits visible text in "text" mode or meters Turndown work in "markdown-budget" mode. */
 function scanHtml(content: string, url: string, mode: "text" | "markdown-budget"): string {
 	const fragments: string[] = [];
 	const hidden: boolean[] = [];
@@ -216,17 +362,14 @@ function markdownFromHtml(content: string, url: string): string {
 			return `\n\n${[header, `|${" --- |".repeat(width)}`, ...rows].join("\n")}\n\n`;
 		},
 	});
-	return normalizeMarkdownWhitespace(converter.turndown(content));
+	return normalizeMarkdownWhitespace(stripMarkdownDataImages(converter.turndown(content)));
 }
 
 function isHtml(mime: string): boolean {
 	return mime === "text/html" || mime === "application/xhtml+xml";
 }
 
-/**
- * Stream-format JSON linearly preserving exact numeric representations and key order within
- * strict nesting and emitted byte limits, falling back to raw text on error or bound overflow.
- */
+/** Stream-format JSON preserving exact numeric literals and key order within depth/byte bounds. */
 function formatJsonContent(content: string): string {
 	if (Buffer.byteLength(content) > MAX_JSON_FORMAT_BYTES) return content;
 	try {
@@ -248,31 +391,19 @@ function formatJsonContent(content: string): string {
 	for (let i = 0; i < content.length; i++) {
 		const code = content.charCodeAt(i);
 		let ch = content[i]!;
-		if (code >= 0xd800 && code <= 0xdbff && i + 1 < content.length) {
-			const low = content.charCodeAt(i + 1);
-			if (low >= 0xdc00 && low <= 0xdfff) {
-				ch += content[i + 1]!;
-				i++;
-			}
-		}
+		if (code >= 0xd800 && code <= 0xdbff && (content.charCodeAt(i + 1) & 0xfc00) === 0xdc00) ch += content[++i]!;
 		if (inString) {
 			if (!emit(ch)) return content;
-			if (escaped) {
-				escaped = false;
-			} else if (ch === "\\") {
-				escaped = true;
-			} else if (ch === '"') {
-				inString = false;
-			}
+			if (escaped) escaped = false;
+			else if (ch === "\\") escaped = true;
+			else if (ch === '"') inString = false;
 			continue;
 		}
 		if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") continue;
 		if (ch === '"') {
 			inString = true;
 			if (!emit(ch)) return content;
-			continue;
-		}
-		if (ch === "{" || ch === "[") {
+		} else if (ch === "{" || ch === "[") {
 			if (stack.length >= MAX_JSON_DEPTH) return content;
 			stack.push(ch);
 			let next = i + 1;
@@ -282,25 +413,13 @@ function formatJsonContent(content: string): string {
 				stack.pop();
 				i = next;
 				if (!emit(ch + closing)) return content;
-			} else if (!emit(`${ch}\n${"  ".repeat(stack.length)}`)) {
-				return content;
-			}
-			continue;
-		}
-		if (ch === "}" || ch === "]") {
+			} else if (!emit(`${ch}\n${"  ".repeat(stack.length)}`)) return content;
+		} else if (ch === "}" || ch === "]") {
 			stack.pop();
 			if (!emit(`\n${"  ".repeat(stack.length)}${ch}`)) return content;
-			continue;
-		}
-		if (ch === ",") {
+		} else if (ch === ",") {
 			if (!emit(`,\n${"  ".repeat(stack.length)}`)) return content;
-			continue;
-		}
-		if (ch === ":") {
-			if (!emit(": ")) return content;
-			continue;
-		}
-		if (!emit(ch)) return content;
+		} else if (!emit(ch === ":" ? ": " : ch)) return content;
 	}
 	return out.join("");
 }
@@ -314,17 +433,18 @@ export function convertWebContent(
 	options: { extractMain?: boolean } = {},
 ): string {
 	if (format === "html") return content;
-	if (!isHtml(mime)) return isJsonMime(mime) ? formatJsonContent(content) : content;
+	if (!isHtml(mime)) {
+		if (isJsonMime(mime)) return formatJsonContent(content);
+		if (isMarkdownMime(mime)) return stripMarkdownDataImages(content);
+		return content;
+	}
 	if (format === "text" && options.extractMain === false) return scanHtml(content, url, "text");
 	scanHtml(content, url, "markdown-budget");
 	const readable = options.extractMain === false ? pruneHiddenWebHtml(content) : readableWebHtml(content);
 	return format === "text" ? scanHtml(readable, url, "text") : markdownFromHtml(readable, url);
 }
 
-/**
- * The tool-facing conversion: a body that was already downloaded is never refused for its shape.
- * Markdown past its budget degrades to the linear text extract of the same body and says so.
- */
+/** Tool-facing conversion: degrades Markdown past its budget to the linear text extract instead of throwing. */
 export function convertWebContentDegrading(
 	content: string,
 	mime: string,

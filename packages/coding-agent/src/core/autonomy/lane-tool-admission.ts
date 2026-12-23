@@ -375,7 +375,7 @@ export class LaneToolAdmission {
 			return {
 				...(correction ? { correction } : {}),
 				block: true,
-				reason: `Lane tool blocked (${error.reasonCode}): ${error.message}${error.reasonCode === "scope_denied" ? ` ${WORKER_WRITE_SCOPE_GUIDANCE}` : ""}`,
+				reason: `Lane tool blocked (${error.reasonCode}): ${error.message}${error.reasonCode === "scope_denied" ? ` ${WORKER_WRITE_SCOPE_GUIDANCE} If this grant limit prevents completing the task, stop and call submit_report({ status: "blocked", blockerCode: "scope_denied", ... }).` : ""}`,
 			};
 		}
 		// The kernel projects thrown tool errors. Retain fatal and budget failures independently

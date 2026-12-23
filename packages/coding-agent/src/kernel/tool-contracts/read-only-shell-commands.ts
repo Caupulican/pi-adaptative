@@ -77,21 +77,20 @@ export function gitSubcommandViolation(subcommand: string, rest: readonly string
 		case "ls-remote": {
 			let endOfOptions = false;
 			for (const arg of rest) {
-				if (!endOfOptions && arg === "--") {
-					endOfOptions = true;
-					continue;
-				}
-				if (
+				if (!endOfOptions && arg === "--") endOfOptions = true;
+				else if (
 					!endOfOptions &&
 					/^--(?:u(?:p(?:l(?:o(?:a(?:d(?:-p(?:a(?:c(?:k)?)?)?)?)?)?)?)?)?|exe(?:c)?|receive-p(?:a(?:c(?:k)?)?)?)(?:=|$)/u.test(
 						arg,
 					)
-				) {
+				)
 					return `git ls-remote ${arg} runs another program`;
-				}
-				if ((endOfOptions || !arg.startsWith("-")) && /^[A-Za-z0-9._-]+::/u.test(arg) && !/^https?::/iu.test(arg)) {
+				else if (
+					(endOfOptions || !arg.startsWith("-")) &&
+					/^[A-Za-z0-9._-]+::/u.test(arg) &&
+					!/^https?::/iu.test(arg)
+				)
 					return "git ls-remote remote helper runs another program";
-				}
 			}
 			return undefined;
 		}
@@ -116,13 +115,11 @@ export function gitSubcommandViolation(subcommand: string, rest: readonly string
 		case "config": {
 			const write = rest.find((arg) => GIT_CONFIG_WRITE_OPTION_RE.test(arg));
 			if (write) return `git config ${write} changes configuration`;
-			if (
-				rest.some((arg) => GIT_CONFIG_READ_OPTIONS.has(arg.replace(/=.*$/su, ""))) ||
+			return rest.some((arg) => GIT_CONFIG_READ_OPTIONS.has(arg.replace(/=.*$/su, ""))) ||
 				action === "get" ||
 				action === "list"
-			)
-				return undefined;
-			return "git config without --get, --list or a get/list subcommand may change configuration";
+				? undefined
+				: "git config without --get, --list or a get/list subcommand may change configuration";
 		}
 		default:
 			return `git ${subcommand} is not a read-only git subcommand`;
@@ -320,17 +317,128 @@ export function isLocalBinCheck(program: string, tool?: "biome" | "tsc"): boolea
 	return match !== null && (tool === undefined || match[1]!.toLowerCase() === tool);
 }
 
+const GH_READ_ACTIONS: Readonly<Record<string, ReadonlySet<string>>> = {
+	run: new Set(["view", "list"]),
+	pr: new Set(["view", "list", "checks", "diff", "status"]),
+	issue: new Set(["view", "list", "status"]),
+	release: new Set(["view", "list"]),
+	workflow: new Set(["list", "view"]),
+	repo: new Set(["view", "list"]),
+};
+const GH_API_BOOL_LONG = new Set(["--include", "--silent", "--verbose", "--paginate", "--slurp"]);
+const GH_API_VALUE_LONG = new Set(["--method", "--header", "--jq", "--template", "--preview", "--cache"]);
+const GH_API_VALUE_SHORT = new Set(["X", "H", "q", "t", "p"]);
+const GH_JQ_UNSAFE_RE = /\b(?:import|include|env)\b|\$ENV\b/u;
+const GH_GRAPHQL_ENDPOINT_RE = /^\/?graphql(?:[/?#]|$)/iu;
+const GH_SCHEME_URL_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/u;
+
+/** Returns an error string if a `gh api` invocation is not a single GET/HEAD relative REST call. */
+function ghApiViolation(rest: readonly string[]): string | null {
+	let positionals = 0;
+	const checkEndpoint = (ep: string): string | null => {
+		if (positionals++ >= 1) return "gh api accepts exactly one REST endpoint";
+		if (!ep || ep.startsWith("//") || GH_SCHEME_URL_RE.test(ep)) return "gh api requires a relative REST endpoint";
+		const segs: string[] = [];
+		for (const s of ep.split(/[?#]/u, 1)[0]!.split("/")) {
+			if (s === "..") return "gh api endpoint must not traverse parent directories";
+			if (s && s !== ".") segs.push(s);
+		}
+		const norm = segs.join("/");
+		return !norm || GH_GRAPHQL_ENDPOINT_RE.test(norm) || GH_SCHEME_URL_RE.test(norm)
+			? "gh api only admits a single relative REST endpoint"
+			: null;
+	};
+	const checkVal = (flag: string, val: string | undefined): string | null =>
+		val === undefined
+			? `gh api ${flag} requires a value`
+			: (flag === "-X" || flag === "--method") && !/^(?:GET|HEAD)$/iu.test(val)
+				? "gh api only allows GET or HEAD methods"
+				: (flag === "-q" || flag === "--jq") && GH_JQ_UNSAFE_RE.test(val)
+					? "gh api --jq must not use import, include, env, or $ENV"
+					: null;
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (arg === "--") {
+			for (const tail of rest.slice(i + 1)) {
+				const err = checkEndpoint(tail);
+				if (err) return err;
+			}
+			break;
+		}
+		if (arg.startsWith("--")) {
+			const eq = arg.indexOf("=");
+			const flag = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (GH_API_BOOL_LONG.has(arg)) continue;
+			const err = !GH_API_VALUE_LONG.has(flag)
+				? `gh api ${arg} is not allowed`
+				: checkVal(flag, eq >= 0 ? arg.slice(eq + 1) : rest[++i]);
+			if (err) return err;
+		} else if (arg.startsWith("-")) {
+			if (arg.length === 1) return "gh api - is not allowed";
+			for (let k = 1; k < arg.length; k++) {
+				const ch = arg[k]!;
+				if (ch === "i") continue;
+				const err = !GH_API_VALUE_SHORT.has(ch)
+					? `gh api -${ch} is not allowed`
+					: checkVal(`-${ch}`, k + 1 < arg.length ? arg.slice(k + 1) : rest[++i]);
+				if (err) return err;
+				break;
+			}
+		} else {
+			const err = checkEndpoint(arg);
+			if (err) return err;
+		}
+	}
+	return positionals === 1 ? null : "gh api requires one relative REST endpoint";
+}
+
+function ghReadOnlyViolation(args: readonly string[]): string | null {
+	const rest = args.slice(1);
+	let i = 0;
+	while (i < rest.length && /^(?:-R|--repo(?:=.*)?)$/u.test(rest[i]!))
+		i += rest[i] === "-R" || rest[i] === "--repo" ? 2 : 1;
+	const head = rest[i];
+	if (!head) return "gh requires a read-only subcommand";
+	const tail = rest.slice(i + 1);
+	if (head === "api") return ghApiViolation(tail);
+	for (const arg of tail) {
+		if (arg === "--") break;
+		const bad = arg.startsWith("--")
+			? /^--(?:web|watch)(?:=|$)/u.test(arg) || (head === "auth" && /^--show-token(?:=|$)/u.test(arg))
+			: arg.startsWith("-") && [...arg.slice(1)].some((ch) => ch === "w" || (head === "auth" && ch === "t"));
+		if (bad) return `gh ${head} ${arg} is not allowed`;
+	}
+	if (head === "--version" || head === "-v") return tail.length === 0 ? null : `gh ${head} takes no extra arguments`;
+	if (head === "version" || head === "status") return null;
+	if (head === "auth") return tail[0] !== "status" ? "gh auth only allows status" : null;
+	const allowed = GH_READ_ACTIONS[head];
+	if (!allowed) return `gh ${head} is not a read-only subcommand`;
+	return tail[0] && allowed.has(tail[0])
+		? null
+		: `gh ${head} ${tail[0] ?? ""} is not a read-only subcommand`.trimEnd();
+}
+
 /** Undefined leaves the command to the general rules. Null admits this specialized command. */
 export function limitedShellCommand(
 	name: string,
 	args: readonly string[],
-	context: { dialect: ShellCommandDialect; admitVerificationChecks?: boolean; admitTestRuns: boolean },
+	context: {
+		dialect: ShellCommandDialect;
+		admitVerificationChecks?: boolean;
+		admitTestRuns: boolean;
+		lane?: { readonly confined: boolean };
+	},
 ): string | null | undefined {
 	if (name === "set")
 		return context.dialect === "posix" && args[0] === "set" && safeShellSet(args.slice(1))
 			? null
 			: "set may only enable errexit, nounset or pipefail";
 	if (name === "type" && context.dialect === "posix") return safePosixType(args.slice(1));
+	if (name === "gh") {
+		if (context.lane?.confined)
+			return "gh contacts the network or reads GitHub credentials, which a confined worker does not do";
+		return ghReadOnlyViolation(args);
+	}
 	if (context.admitVerificationChecks) {
 		const base = name.replace(/\.cmd$/u, "");
 		if (base === "tsc" && (args[0] === "tsc" || isLocalBinCheck(args[0] ?? "", "tsc")))

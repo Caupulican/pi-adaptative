@@ -257,11 +257,7 @@ export function cloneExecutionArgs(args: unknown): unknown {
 	return cloneToolEventArgs(args);
 }
 
-/**
- * Snapshot every tool call in a batch upfront so executing or mutating call #0 cannot alias
- * or alter call #1's arguments before call #1 starts, while mapping each execution copy back
- * to its original `finalMessage` call for transcript updates.
- */
+/** Snapshot batch tool calls upfront so mutations cannot alias sibling args; map copies back to originals. */
 export function snapshotBatchToolCalls(originalCalls: readonly AgentToolCall[]): {
 	executionCalls: AgentToolCall[];
 	batchOriginals: Map<AgentToolCall, AgentToolCall>;
@@ -367,8 +363,7 @@ export async function emitToolResultMessage(
 		details: finalized.result.details,
 		usage: finalized.result.usage,
 		isError: finalized.isError,
-		// Persisted so a reloaded transcript still separates a completed operation's own status from a
-		// tool that could not run at all.
+		// Preserved across reload to distinguish completed error results from tools that failed to start.
 		...(finalized.isError && finalized.result.errorKind ? { errorKind: finalized.result.errorKind } : {}),
 		timestamp: Date.now(),
 	};

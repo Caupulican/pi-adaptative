@@ -32,8 +32,9 @@ const RESERVED_TOOL_SURFACE_KEYS: ReadonlySet<string> = new Set([
 const JS_IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const NAMESPACE_SEPARATORS = ["__", ":", ".", "/"] as const;
 const MAX_SCHEMA_DEPTH = 3;
-const MAX_OBJECT_FIELDS = 20;
-const MAX_UNION_MEMBERS = 12;
+const MAX_OBJECT_FIELDS = 32;
+const MAX_UNION_MEMBERS = 24;
+const MAX_ACTION_UNION_MEMBERS = 64;
 const MAX_SUMMARY_CHARS = 140;
 const DEFAULT_SEARCH_LIMIT = 20;
 const MAX_SEARCH_LIMIT = 50;
@@ -204,24 +205,34 @@ function withRequiredProperties(schema: Record<string, unknown>, variant: unknow
 	return { ...variant, required, properties: { ...properties, ...Object.fromEntries(inherited) } };
 }
 
-/** Render a compact TypeScript type expression from a TypeBox/JSON schema up to depth 3. */
-export function renderTsType(schema: unknown, depth = 0): string {
+function isActionDiscriminatedVariants(variants: readonly unknown[]): boolean {
+	if (variants.length === 0) return false;
+	return variants.every((variant) => {
+		if (!isPlainRecord(variant) || !isPlainRecord(variant.properties)) return false;
+		const action = variant.properties.action;
+		if (!isPlainRecord(action)) return false;
+		return "const" in action || (Array.isArray(action.enum) && action.enum.length === 1);
+	});
+}
+
+function renderTsTypeNode(schema: unknown, depth: number, unionLimit: number): string {
 	if (!isPlainRecord(schema)) return "unknown";
 	if ("const" in schema) return JSON.stringify(schema.const) ?? "unknown";
 	if (Array.isArray(schema.enum) && schema.enum.length > 0) {
-		const parts = schema.enum.slice(0, MAX_UNION_MEMBERS).map((item) => JSON.stringify(item) ?? "unknown");
-		if (schema.enum.length > MAX_UNION_MEMBERS) parts.push("...");
+		const parts = schema.enum.slice(0, unionLimit).map((item) => JSON.stringify(item) ?? "unknown");
+		if (schema.enum.length > unionLimit) parts.push("...");
 		return parts.join(" | ");
 	}
 	const variants = Array.isArray(schema.anyOf) ? schema.anyOf : Array.isArray(schema.oneOf) ? schema.oneOf : undefined;
 	if (variants && variants.length > 0) {
 		if (depth >= MAX_SCHEMA_DEPTH) return "unknown";
+		const limit = depth === 0 && isActionDiscriminatedVariants(variants) ? MAX_ACTION_UNION_MEMBERS : unionLimit;
 		const rendered: string[] = [];
-		for (const variant of variants.slice(0, MAX_UNION_MEMBERS)) {
-			const typeStr = renderTsType(withRequiredProperties(schema, variant), depth + 1);
+		for (const variant of variants.slice(0, limit)) {
+			const typeStr = renderTsTypeNode(withRequiredProperties(schema, variant), depth + 1, MAX_UNION_MEMBERS);
 			if (!rendered.includes(typeStr)) rendered.push(typeStr);
 		}
-		if (variants.length > MAX_UNION_MEMBERS) rendered.push("...");
+		if (variants.length > limit) rendered.push("...");
 		return rendered.join(" | ");
 	}
 	if (schema.type === "object" || isPlainRecord(schema.properties)) {
@@ -229,7 +240,7 @@ export function renderTsType(schema: unknown, depth = 0): string {
 		const properties = isPlainRecord(schema.properties) ? schema.properties : undefined;
 		if (!properties) {
 			if (isPlainRecord(schema.additionalProperties)) {
-				return `Record<string, ${renderTsType(schema.additionalProperties, depth + 1)}>`;
+				return `Record<string, ${renderTsTypeNode(schema.additionalProperties, depth + 1, MAX_UNION_MEMBERS)}>`;
 			}
 			return "Record<string, unknown>";
 		}
@@ -240,14 +251,16 @@ export function renderTsType(schema: unknown, depth = 0): string {
 		if (keys.length === 0) return "{}";
 		const fields = keys.slice(0, MAX_OBJECT_FIELDS).map((key) => {
 			const optionalMark = required.has(key) ? "" : "?";
-			return `${formatPropertyKey(key)}${optionalMark}: ${renderTsType(properties[key], depth + 1)}`;
+			const fieldUnionLimit = depth === 0 && key === "action" ? MAX_ACTION_UNION_MEMBERS : MAX_UNION_MEMBERS;
+			return `${formatPropertyKey(key)}${optionalMark}: ${renderTsTypeNode(properties[key], depth + 1, fieldUnionLimit)}`;
 		});
 		if (keys.length > MAX_OBJECT_FIELDS) fields.push("...");
 		return `{ ${fields.join("; ")} }`;
 	}
 	if (schema.type === "array") {
 		if (depth >= MAX_SCHEMA_DEPTH) return "unknown[]";
-		const itemType = schema.items !== undefined ? renderTsType(schema.items, depth + 1) : "unknown";
+		const itemType =
+			schema.items !== undefined ? renderTsTypeNode(schema.items, depth + 1, MAX_UNION_MEMBERS) : "unknown";
 		return itemType.includes("|") || itemType.includes(" ") ? `Array<${itemType}>` : `${itemType}[]`;
 	}
 	if (Array.isArray(schema.type)) {
@@ -256,6 +269,11 @@ export function renderTsType(schema: unknown, depth = 0): string {
 	}
 	if (typeof schema.type === "string") return primitiveTsType(schema.type);
 	return "unknown";
+}
+
+/** Render a compact TypeScript type expression from a TypeBox/JSON schema up to depth 3. */
+export function renderTsType(schema: unknown, depth = 0): string {
+	return renderTsTypeNode(schema, depth, MAX_UNION_MEMBERS);
 }
 
 function isEmptyObjectParameters(schema: unknown): boolean {

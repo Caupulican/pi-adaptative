@@ -1282,4 +1282,24 @@ describe("goal journal publication and execution", () => {
 			expect(writer.warn).not.toHaveBeenCalled();
 		},
 	);
+
+	it("keeps the submitting foreground turn alive on self pause_goal and block_goal", () => {
+		const active = checkedGoal();
+		const custody = new GoalExecutionCustody();
+		const turn = custody.openForeground(active);
+		const paused = applyGoalEvent(active, { type: "pause_goal", now });
+		custody.requirementPublished(turn, active, paused);
+		custody.changed(paused);
+		expect(turn.signal.aborted).toBe(false);
+
+		const blocked = applyGoalEvent(active, { type: "block_goal", reason: "Owner needed", now });
+		const blockTurn = custody.openForeground(active);
+		custody.requirementPublished(blockTurn, active, blocked);
+		custody.changed(blocked);
+		expect(blockTurn.signal.aborted).toBe(false);
+
+		const resumed = applyGoalEvent(paused, { type: "resume_goal", source: "owner", now });
+		custody.changed(resumed);
+		expect(turn.signal.aborted).toBe(true);
+	});
 });

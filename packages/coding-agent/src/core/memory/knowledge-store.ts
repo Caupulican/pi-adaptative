@@ -36,13 +36,9 @@ import { KNOWLEDGE_WINDOW_SCHEMA } from "./knowledge-window-journal.ts";
 import { KNOWLEDGE_WORK_SCHEMA, KnowledgeWorkJournal } from "./knowledge-work-journal.ts";
 import { MemoryMutationAdmission } from "./memory-mutation-admission.ts";
 
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 8;
 const MAX_QUERY_TERMS = 8;
-/**
- * Forgotten identities keep only their digest: the plaintext subject/key is erased, so no later identity judgment can
- * send a forgotten name to a provider. The forget fence replaces name matching for alternate wording; legacy
- * forgotten rows seed it with their own barrier, the most conservative time they retain.
- */
+/** Forgotten identities erase plaintext subject/key and keep only their digest plus forget_fence barrier. */
 const SCHEMA_V5 = `ALTER TABLE meta ADD COLUMN forget_fence TEXT;
 UPDATE meta SET forget_fence=(SELECT max(evidence_after) FROM entries WHERE body IS NULL) WHERE id=1;
 UPDATE entries SET identity=NULL WHERE body IS NULL;`;
@@ -50,6 +46,13 @@ UPDATE entries SET identity=NULL WHERE body IS NULL;`;
 const SCHEMA_V6 = `ALTER TABLE collection_sources ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;`;
 /** Re-queue legacy ungrounded holds once for re-evaluation under the 0.70 proposal floor without discarding manifests. */
 const SCHEMA_V7 = `UPDATE collection_sources SET status='pending',hold_code=NULL,dependency=NULL,retry_at=NULL WHERE status='held' AND hold_code='evidence:ungrounded';
+PRAGMA user_version=7;`;
+/** Track `started_at`, retire unclaimed legacy started rows, and re-queue unresolved-work/identity holds once. */
+const SCHEMA_V8 = `UPDATE knowledge_work SET state='retired',result=NULL,result_digest=NULL,outcome=NULL
+WHERE state='started' AND started_at IS NULL
+AND NOT EXISTS (SELECT 1 FROM collection_sources cs WHERE cs.id=knowledge_work.owner AND cs.status='claimed');
+UPDATE collection_sources SET status='pending',hold_code=NULL,dependency=NULL,retry_at=NULL
+WHERE status='held' AND hold_code IN ('configuration:unresolved_work','context:identity_ambiguous');
 PRAGMA user_version=${SCHEMA_VERSION};`;
 
 function terms(text: string): string[] {
@@ -62,24 +65,16 @@ function terms(text: string): string[] {
 		),
 	];
 }
-
 function requireId(id: string): void {
 	if (!isSha256Hex(id)) throw new TypeError("Invalid knowledge identity");
 }
-
 function requireVersion(value: unknown): number {
-	if (!isNonNegativeSafeInteger(value)) {
-		throw new TypeError("Invalid knowledge revision");
-	}
+	if (!isNonNegativeSafeInteger(value)) throw new TypeError("Invalid knowledge revision");
 	return value;
 }
-
 const KNOWN_KINDS_SQL = KNOWLEDGE_KINDS.map((kind) => `'${kind}'`).join(",");
 
-/**
- * Refuses a row of a kind a newer version added, by name, so a direct read says why instead of reporting corruption.
- * Reads that page over many rows never reach it: they leave such rows out in the query.
- */
+/** Refuses rows of unknown kinds on direct read; paged lists exclude them in SQL. */
 function decode(row: Record<string, unknown>): KnowledgeRecord {
 	if (typeof row.body !== "string" || row.body.length > 64_000) throw new Error("Invalid knowledge row");
 	const body: unknown = JSON.parse(row.body);
@@ -109,12 +104,12 @@ export class KnowledgeStore implements KnowledgeStorePort {
 	) {
 		this.db = db;
 		this.collection = new KnowledgeCollectionJournal(db, collectionTime);
-		this.work = new KnowledgeWorkJournal(db, hasUsageReceipt);
+		this.work = new KnowledgeWorkJournal(db, hasUsageReceipt, collectionTime);
 		this.proposals = new KnowledgeProposalJournal(db);
 		this.originLooks = new KnowledgeOriginLookJournal(db);
 	}
 
-	/** `hasUsageReceipt` is the owning session's usage owner: it releases work a crashed process left measured. */
+	/** `hasUsageReceipt` releases work a crashed process left measured. */
 	static open(
 		agentDir: string,
 		collectionTime?: Pick<TimerPort, "now">,
@@ -175,8 +170,16 @@ export class KnowledgeStore implements KnowledgeStorePort {
 						if (lockedVersion < 4) db.exec(`${KNOWLEDGE_WORK_SCHEMA} ${KNOWLEDGE_WINDOW_SCHEMA}`);
 						if (lockedVersion < 5) db.exec(SCHEMA_V5);
 						if (lockedVersion < 6) db.exec(SCHEMA_V6);
-						db.exec(SCHEMA_V7);
+						if (lockedVersion < 7) db.exec(SCHEMA_V7);
+						if (lockedVersion < 8) {
+							const hasStartedAt = db
+								.prepare("SELECT 1 FROM pragma_table_info('knowledge_work') WHERE name='started_at'")
+								.get();
+							if (!hasStartedAt) db.exec("ALTER TABLE knowledge_work ADD COLUMN started_at INTEGER;");
+							db.exec(SCHEMA_V8);
+						}
 					});
+				store.work.reapStaleStarted();
 				if (migratedFrom !== undefined)
 					harnessLog.info("memory", "knowledge store schema migrated", { from: migratedFrom, to: SCHEMA_VERSION });
 				return store;
@@ -197,12 +200,10 @@ export class KnowledgeStore implements KnowledgeStorePort {
 	revision(): number {
 		return requireVersion(this.db.prepare("SELECT revision FROM meta WHERE id=1").get()?.revision);
 	}
-
 	version(id: string): number {
 		requireId(id);
 		return requireVersion(this.db.prepare("SELECT revision FROM entries WHERE id=?").get(id)?.revision ?? 0);
 	}
-
 	operationReceipt(operation: KnowledgeOperation): KnowledgeMutationReceipt | undefined {
 		requireId(operation.id);
 		requireId(operation.digest);
@@ -244,7 +245,6 @@ export class KnowledgeStore implements KnowledgeStorePort {
 		});
 	}
 
-	/** Revision and all category pages describe one database snapshot, including concurrent writers. */
 	snapshot(scope: KnowledgeScope, at: string): KnowledgeRecordSnapshot {
 		if (!isKnowledgeScope(scope) || !isKnowledgeTimestamp(at))
 			throw new TypeError("Invalid knowledge snapshot scope or time");
@@ -304,7 +304,6 @@ export class KnowledgeStore implements KnowledgeStorePort {
 		const row = this.db.prepare("SELECT id,revision,body FROM entries WHERE id=? AND body IS NOT NULL").get(id);
 		return row && decode(row);
 	}
-
 	slots(scope: KnowledgeScope, kind: KnowledgeKind, after?: string): KnowledgeSlot[] {
 		if (!isKnowledgeScope(scope) || !KNOWLEDGE_KINDS.includes(kind))
 			throw new TypeError("Invalid knowledge slot scope");
@@ -342,14 +341,12 @@ export class KnowledgeStore implements KnowledgeStorePort {
 			forgotten: row.forgotten === 1,
 		};
 	}
-
 	forgetFence(): string | undefined {
 		const value = this.db.prepare("SELECT forget_fence FROM meta WHERE id=1").get()?.forget_fence;
 		if (value === null || value === undefined) return undefined;
 		if (!isKnowledgeTimestamp(value)) throw new Error("Invalid knowledge forget fence");
 		return value;
 	}
-
 	list(scope: KnowledgeScope, options: KnowledgeListOptions = {}): KnowledgeRecord[] {
 		if (!isKnowledgeScope(scope)) throw new TypeError("Invalid knowledge scope");
 		const limit = options.limit ?? 20;
@@ -399,10 +396,7 @@ export class KnowledgeStore implements KnowledgeStorePort {
 		return records;
 	}
 
-	/**
-	 * Rows of kinds this version does not know are left out of lists and searches. The first list of an open store counts
-	 * them for the log; it is a diagnostic, so later lists do not pay for the count again.
-	 */
+	/** Logs once per store open if unknown-kind rows were skipped in lists/searches. */
 	private reportUnknownKinds(scope: KnowledgeScope): void {
 		if (this.unknownKindsChecked) return;
 		this.unknownKindsChecked = true;
@@ -414,12 +408,10 @@ export class KnowledgeStore implements KnowledgeStorePort {
 		harnessLog.warn("memory", "knowledge records of an unknown kind are skipped in lists and searches", { count });
 	}
 
-	/** Distinct original owner sources that support a live record across all its revisions. */
 	sourceCount(id: string): number {
 		requireId(id);
 		return requireVersion(this.db.prepare("SELECT count(*) AS n FROM sources WHERE id=?").get(id)?.n);
 	}
-
 	resolve(scope: KnowledgeScope, prefix: string): KnowledgeRecord[] {
 		if (!isKnowledgeScope(scope)) throw new TypeError("Invalid knowledge scope");
 		const end = knowledgePrefixEnd(prefix, "knowledge");
@@ -441,7 +433,6 @@ export class KnowledgeStore implements KnowledgeStorePort {
 			.all(id, beforeRevision, MAX_KNOWLEDGE_PAGE_SIZE)
 			.map(decode);
 	}
-
 	isSourceForgotten(id: string, sessionId: string, sourceId: string): boolean {
 		requireId(id);
 		return (

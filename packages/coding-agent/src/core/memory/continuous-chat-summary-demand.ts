@@ -7,7 +7,7 @@ import {
 } from "./continuous-chat-work-queue.ts";
 
 /** A spend limit per demand event, independent of how many workers the scheduler can run in parallel. */
-const MAX_SUMMARY_REQUESTS_PER_WAVE = 8;
+export const MAX_SUMMARY_REQUESTS_PER_WAVE = 8;
 
 export interface ContinuousChatSummaryAdmission {
 	available(): boolean;
@@ -17,8 +17,13 @@ export interface ContinuousChatSummaryAdmission {
 
 interface Wave {
 	remaining: number;
-	backlog: boolean;
+	backlogRemaining: number;
 	current?: ContinuousChatCurrentRange;
+}
+
+function normalizeBacklogBudget(budget: number): number {
+	if (!Number.isFinite(budget)) return 1;
+	return Math.max(1, Math.min(MAX_SUMMARY_REQUESTS_PER_WAVE, Math.floor(budget)));
 }
 
 export class ContinuousChatSummaryDemand {
@@ -27,9 +32,9 @@ export class ContinuousChatSummaryDemand {
 	private lastTurnStart?: number;
 
 	/** The first replay, import or projection repair activates recovery once. Chunks never replenish it. */
-	observe(fresh?: ContinuousChatCurrentRange): boolean {
+	observe(fresh?: ContinuousChatCurrentRange, backlogBudget = 1): boolean {
 		const opened = !this.wave;
-		const wave = this.wave ?? this.replace();
+		const wave = this.wave ?? this.replace(undefined, backlogBudget);
 		if (fresh) {
 			const prior = wave.current;
 			wave.current =
@@ -45,20 +50,20 @@ export class ContinuousChatSummaryDemand {
 	}
 
 	/** Reacquiring the same pinned prefix after a cancelled or duplicate startup buys no extra work. */
-	beginTurn(totalMessages: number): void {
+	beginTurn(totalMessages: number, backlogBudget = 1): void {
 		if (this.lastTurnStart === totalMessages) return;
 		this.lastTurnStart = totalMessages;
-		this.replace();
+		this.replace(undefined, backlogBudget);
 	}
 
-	retry(): void {
-		this.replace(this.wave?.current);
+	retry(backlogBudget = 1): void {
+		this.replace(this.wave?.current, backlogBudget);
 	}
 
-	private replace(current?: ContinuousChatCurrentRange): Wave {
+	private replace(current?: ContinuousChatCurrentRange, backlogBudget = 1): Wave {
 		this.wave = {
 			remaining: MAX_SUMMARY_REQUESTS_PER_WAVE,
-			backlog: true,
+			backlogRemaining: normalizeBacklogBudget(backlogBudget),
 			current,
 		};
 		return this.wave;
@@ -67,7 +72,7 @@ export class ContinuousChatSummaryDemand {
 	scope(): ContinuousChatClaimScope {
 		const wave = this.wave;
 		if (!wave?.remaining) return "local";
-		if (wave.backlog) return "all";
+		if (wave.backlogRemaining > 0) return "all";
 		return wave.current ?? "local";
 	}
 
@@ -81,20 +86,20 @@ export class ContinuousChatSummaryDemand {
 			wave === this.wave &&
 			projection === this.projection &&
 			wave.remaining > 0 &&
-			(!older || wave.backlog) &&
+			(!older || wave.backlogRemaining > 0) &&
 			!held();
 		return {
 			available,
 			reserve: () => {
 				if (!wave || !available()) return undefined;
 				wave.remaining--;
-				if (older) wave.backlog = false;
+				if (older) wave.backlogRemaining--;
 				let reserved = true;
 				return () => {
 					if (!reserved) return;
 					reserved = false;
 					wave.remaining++;
-					if (older) wave.backlog = true;
+					if (older) wave.backlogRemaining++;
 				};
 			},
 		};

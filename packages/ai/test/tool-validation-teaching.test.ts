@@ -76,3 +76,31 @@ it("consolidates scalar literal unions into a single error listing every allowed
 	expect(multiMessage).toContain('  - checks.0.result: must be one of "passed", "failed", "not_run"');
 	expect(multiMessage).toContain('  - checks.1.result: must be one of "passed", "failed", "not_run"');
 });
+
+it("includes truncated schema description Note on constraint failures but not type-level failures", () => {
+	const tool = {
+		name: "bash",
+		description: "Run bash",
+		parameters: Type.Object({
+			timeout: Type.Number({
+				maximum: 3600,
+				description: "Wall-clock timeout in seconds (not milliseconds), max 3600.",
+			}),
+		}),
+	};
+
+	const captureError = (args: Record<string, unknown>): string => {
+		try {
+			validateToolArguments(tool, { type: "toolCall", id: "c2", name: "bash", arguments: args });
+			throw new Error("Expected validation failure");
+		} catch (error) {
+			return (error as ToolArgumentValidationError).message;
+		}
+	};
+
+	const maxMsg = captureError({ timeout: 30_000 });
+	expect(maxMsg).toContain("; Note: Wall-clock timeout in seconds (not milliseconds), max 3600.; Expected schema:");
+
+	const typeMsg = captureError({ timeout: "30" });
+	expect(typeMsg).not.toContain("; Note:");
+});

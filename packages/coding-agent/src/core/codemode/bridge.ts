@@ -9,6 +9,7 @@ import type {
 	StartedNestedCall,
 } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import type { ToolOutputFidelity } from "../../kernel/tool-contracts/output-fidelity-contracts.ts";
+import { shellWord } from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { createAssignBatchBinder } from "../../kernel/tool-contracts/tool-helper-contracts.ts";
 import { formatSize, truncateHead } from "../../kernel/utils/truncate.ts";
 import { SELF_COMPACT_TOOL_NAME } from "../compaction/self-compaction.ts";
@@ -25,7 +26,7 @@ import {
 	searchCodeModeCatalog,
 } from "./catalog.ts";
 import { projectToolArgumentScalars } from "./clone-data.ts";
-import { CodeModeLedger } from "./ledger.ts";
+import { CodeModeLedger, type CodeModeTraceEvidence } from "./ledger.ts";
 import {
 	MAX_CODEMODE_TIMEOUT_SECONDS,
 	MAX_CODEMODE_TOOL_RESULT_BYTES,
@@ -92,6 +93,46 @@ function normalizeSearchOptions(raw: unknown): CodeModeSearchInput {
 		...(typeof raw.limit === "number" ? { limit: raw.limit } : {}),
 		...(raw.detail === "compact" || raw.detail === "full" ? { detail: raw.detail } : {}),
 	};
+}
+
+function traceEvidenceOf(
+	toolName: string,
+	args: Readonly<Record<string, unknown>> | undefined,
+	outcome: NestedCallOutcome | undefined,
+): CodeModeTraceEvidence | undefined {
+	if (toolName !== "bash" && toolName !== "python" && toolName !== "run_process") return undefined;
+	let command: string | undefined;
+	let pythonLang: "python" | "python-file" | undefined;
+	if (args) {
+		if (toolName === "bash" && typeof args.command === "string") {
+			command = args.command.slice(0, 1024);
+		} else if (toolName === "python") {
+			if (typeof args.code === "string") {
+				command = args.code.slice(0, 1024);
+				pythonLang = "python";
+			} else if (typeof args.scriptPath === "string") {
+				command = args.scriptPath.slice(0, 1024);
+				pythonLang = "python-file";
+			}
+		} else if (toolName === "run_process" && typeof args.executable === "string" && args.executable.length > 0) {
+			const rawArgs = args.args;
+			if (
+				rawArgs === undefined ||
+				(Array.isArray(rawArgs) && rawArgs.every((item): item is string => typeof item === "string"))
+			) {
+				command = [shellWord(args.executable), ...((rawArgs ?? []) as string[]).map(shellWord)]
+					.join(" ")
+					.slice(0, 1024);
+			}
+		}
+	}
+	const evidence: CodeModeTraceEvidence = {
+		...(command !== undefined && command.length > 0 ? { command } : {}),
+		...(pythonLang !== undefined ? { pythonLang } : {}),
+		...(outcome?.piVerification !== undefined ? { piVerification: outcome.piVerification } : {}),
+		...(outcome?.outputExcerpt !== undefined ? { outputExcerpt: outcome.outputExcerpt } : {}),
+	};
+	return Object.keys(evidence).length > 0 ? evidence : undefined;
 }
 
 function createToolsObject(
@@ -166,9 +207,10 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 		outcome: Exclude<CodeModeOutcome, "ok">,
 		startedCallMs: number,
 		message: string,
+		evidence?: CodeModeTraceEvidence,
 	): never => {
 		const bounded = boundResultText(message);
-		ledger.recordSettlement(n, toolName, outcome, startedCallMs, bounded);
+		ledger.recordSettlement(n, toolName, outcome, startedCallMs, bounded, undefined, evidence);
 		switch (outcome) {
 			case "refused":
 				throw new ToolRefusedError(toolName, bounded);
@@ -187,13 +229,15 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 		startedCallMs: number,
 		outcome: NestedCallOutcome,
 		callTimedOut: boolean,
+		args?: Readonly<Record<string, unknown>>,
 	): unknown => {
+		const evidence = traceEvidenceOf(toolName, args, outcome);
 		if (outcome.status === "ok") {
 			if (outcome.terminate === true && outcome.handoff === "resume_after_idle") {
 				resumeAfterIdleText = outcome.text;
 			}
 			ledger.retainImages(outcome.images);
-			ledger.recordSettlement(n, toolName, "ok", startedCallMs, undefined, outcome.producer);
+			ledger.recordSettlement(n, toolName, "ok", startedCallMs, undefined, outcome.producer, evidence);
 			return toolResultValue(boundResultText(outcome.text), outcome.data);
 		}
 		if (runSignal.aborted) {
@@ -203,15 +247,16 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 				"cancelled",
 				startedCallMs,
 				outcome.abortedReason ?? "the codemode run is ending",
+				evidence,
 			);
 		}
 		if (callTimedOut) {
-			return failWith(n, toolName, "limit", startedCallMs, "nested call timed out");
+			return failWith(n, toolName, "limit", startedCallMs, "nested call timed out", evidence);
 		}
 		if (outcome.abortedReason !== undefined) {
-			return failWith(n, toolName, "cancelled", startedCallMs, outcome.abortedReason);
+			return failWith(n, toolName, "cancelled", startedCallMs, outcome.abortedReason, evidence);
 		}
-		return failWith(n, toolName, outcome.status, startedCallMs, outcome.reason ?? outcome.text);
+		return failWith(n, toolName, outcome.status, startedCallMs, outcome.reason ?? outcome.text, evidence);
 	};
 
 	const invokeTool = (requested: string, rawArgs: unknown): Promise<unknown> => {
@@ -318,10 +363,18 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 							startedCallMs,
 							outcome as NestedCallOutcome,
 							callTimeout.signal.aborted,
+							started.args,
 						);
 					},
 					onImmediateSettled: (settled) =>
-						settleOutcome(n, toolName, startedCallMs, settled as NestedCallOutcome, callTimeout.signal.aborted),
+						settleOutcome(
+							n,
+							toolName,
+							startedCallMs,
+							settled as NestedCallOutcome,
+							callTimeout.signal.aborted,
+							rawRecord,
+						),
 				});
 			} catch (error) {
 				if (

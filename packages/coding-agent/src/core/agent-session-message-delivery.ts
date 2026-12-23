@@ -241,14 +241,30 @@ export class AgentSessionMessageDelivery {
 	}
 
 	/**
+	 * Post a displayed custom notice into this session's transcript without waking the model (`triggerTurn: false`).
+	 */
+	postSessionNotice(customType: string, text: string, parentWriteId?: string): Promise<boolean> {
+		return this.deliverSessionNotice(customType, text, { triggerTurn: false }, parentWriteId);
+	}
+
+	/**
 	 * Steer a displayed custom notice to this session's model (may trigger a turn); a delivery failure is a visible
 	 * warning. An imported notice carries its `parentWriteId` in `details`, its exactly-once marker.
 	 */
 	steerSessionNotice(customType: string, text: string, parentWriteId?: string): Promise<boolean> {
+		return this.deliverSessionNotice(customType, text, { triggerTurn: true, deliverAs: "steer" }, parentWriteId);
+	}
+
+	private deliverSessionNotice(
+		customType: string,
+		text: string,
+		options: { triggerTurn: boolean; deliverAs?: "steer" },
+		parentWriteId?: string,
+	): Promise<boolean> {
 		return this.ports
 			.sendCustomMessage(
 				{ customType, content: text, display: true, ...(parentWriteId ? { details: { parentWriteId } } : {}) },
-				{ triggerTurn: true, deliverAs: "steer" },
+				options,
 			)
 			.then(
 				() => true,

@@ -66,6 +66,7 @@ const DECIDED_BY_GOAL: Readonly<Record<GoalContinuationReasonCode, GoalAutoConti
 	acceptance_evidence_required: undefined,
 	blocked_requirements_present: undefined,
 	stall_limit_reached: undefined,
+	stall_recovery_exhausted: "owner_answer_needed",
 	worker_wait_timeout: undefined,
 	worker_recovery_backoff: "retrying",
 	lane_sync_conflict: undefined,

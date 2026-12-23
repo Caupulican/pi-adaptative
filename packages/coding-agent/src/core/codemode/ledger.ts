@@ -13,6 +13,15 @@ import {
 } from "./limits.ts";
 import type { CodeModeOutcome, CodeModeReport, CodeModeTraceEntry } from "./receipt.ts";
 
+const MAX_CODEMODE_TRACE_COMMAND_CHARS = 1024;
+const MAX_CODEMODE_TRACE_EXCERPT_CHARS = 512;
+const MAX_CODEMODE_TOTAL_EXCERPT_CHARS = 2048;
+
+export type CodeModeTraceEvidence = Pick<
+	CodeModeTraceEntry,
+	"command" | "pythonLang" | "piVerification" | "outputExcerpt"
+>;
+
 /**
  * Owns mutable CodeMode execution accounting and enforces report immutability once frozen.
  */
@@ -39,6 +48,7 @@ export class CodeModeLedger {
 	private passedChecks = 0;
 	private failedCheck = false;
 	private nonReadOnlyInvoked = false;
+	private totalExcerptChars = 0;
 	private readonly startedAt = Date.now();
 	private readonly onProgress?: (snapshot: () => CodeModeReport) => void;
 
@@ -98,10 +108,22 @@ export class CodeModeLedger {
 		startedCallMs: number,
 		reason?: string,
 		producer?: ToolOutputFidelity,
+		evidence?: CodeModeTraceEvidence,
 	): void {
 		if (this.reportFrozen) return;
 		this.outcomes[outcome]++;
 		if (this.trace.length < MAX_CODEMODE_TRACE_LINES) {
+			const command =
+				typeof evidence?.command === "string" && evidence.command.length > 0
+					? evidence.command.slice(0, MAX_CODEMODE_TRACE_COMMAND_CHARS)
+					: undefined;
+			const remainingExcerpt = Math.max(0, MAX_CODEMODE_TOTAL_EXCERPT_CHARS - this.totalExcerptChars);
+			const excerptLimit = Math.min(MAX_CODEMODE_TRACE_EXCERPT_CHARS, remainingExcerpt);
+			const outputExcerpt =
+				excerptLimit > 0 && typeof evidence?.outputExcerpt === "string" && evidence.outputExcerpt.length > 0
+					? evidence.outputExcerpt.slice(0, excerptLimit)
+					: undefined;
+			if (outputExcerpt !== undefined) this.totalExcerptChars += outputExcerpt.length;
 			this.trace.push({
 				n,
 				tool: toolName,
@@ -109,6 +131,12 @@ export class CodeModeLedger {
 				ms: Date.now() - startedCallMs,
 				...(reason ? { reason: singleLinePreview(reason, MAX_CODEMODE_TRACE_REASON_CHARS) } : {}),
 				...(producer?.artifactId ? { producer } : {}),
+				...(command !== undefined ? { command } : {}),
+				...(evidence?.pythonLang !== undefined ? { pythonLang: evidence.pythonLang } : {}),
+				...(evidence?.piVerification !== undefined
+					? { piVerification: structuredClone(evidence.piVerification) }
+					: {}),
+				...(outputExcerpt !== undefined ? { outputExcerpt } : {}),
 			});
 		}
 		this.onProgress?.(() => this.snapshot());
@@ -138,9 +166,11 @@ export class CodeModeLedger {
 			byTool: { ...this.byTool },
 			outcomes: { ...this.outcomes },
 			ms: Date.now() - this.startedAt,
-			trace: this.trace.map((entry) =>
-				entry.producer ? { ...entry, producer: structuredClone(entry.producer) } : entry,
-			),
+			trace: this.trace.map((entry) => ({
+				...entry,
+				...(entry.producer ? { producer: structuredClone(entry.producer) } : {}),
+				...(entry.piVerification ? { piVerification: structuredClone(entry.piVerification) } : {}),
+			})),
 			readOnly: !this.nonReadOnlyInvoked && this.settledMutations === 0,
 			...(this.failedCheck
 				? { verifiedChecks: false }

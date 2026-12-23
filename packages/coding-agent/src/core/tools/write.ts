@@ -1,6 +1,8 @@
 import { mkdir as fsMkdir, writeFile as fsWriteFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import { Container, Text } from "@caupulican/pi-tui";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { fsyncDirectory } from "../../kernel/storage/atomic-file.ts";
 import {
 	type WriteOperations,
 	type WriteToolDetails,
@@ -26,7 +28,10 @@ import { assertNoNulInWriteContent } from "./text-nul-guard.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
 const defaultWriteOperations: WriteOperations = {
-	createFile: (path, content) => fsWriteFile(path, content, { encoding: "utf-8", flag: "wx" }),
+	createFile: async (path, content) => {
+		await fsWriteFile(path, content, { encoding: "utf-8", flag: "wx", flush: true });
+		await fsyncDirectory(dirname(path));
+	},
 	mkdir: (dir) => fsMkdir(dir, { recursive: true }).then(() => {}),
 };
 

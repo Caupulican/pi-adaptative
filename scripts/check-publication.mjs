@@ -14,6 +14,10 @@ function check(text) {
 	if (hasCredentialLiteral(text)) throw new Error("credential");
 }
 
+function hasObject(sha) {
+	return git(["cat-file", "--batch-check=%(objectname)"], sha + "\n").trim() === sha;
+}
+
 function staged() {
 	const changes = git(["diff", "--cached", "--raw", "-z", "--no-abbrev", "--no-renames", "--diff-filter=ACMT"]);
 	check(changes);
@@ -32,19 +36,26 @@ function outgoing(destination) {
 	check(refs);
 	const revisions = [];
 	for (const line of refs.trim().split("\n").filter(Boolean)) {
-		const [, next, , prior] = line.split(" ");
+		const [, next, remoteRef, prior] = line.split(" ");
 		if (!oid.test(next) || !oid.test(prior)) throw new Error("invalid ref");
 		if (/^0+$/.test(next)) continue;
 		revisions.push(next);
-		if (!/^0+$/.test(prior)) revisions.push("^" + prior);
+		if (!/^0+$/.test(prior)) {
+			if (!hasObject(prior)) {
+				const error = new Error("unfetched_prior");
+				error.remoteRef = remoteRef;
+				error.prior = prior;
+				throw error;
+			}
+			revisions.push("^" + prior);
+		}
 	}
 	if (!revisions.length) return [];
 	// New branches have no prior tip. Only the destination can attest which history it already has.
 	if (!revisions.some(ref => ref.startsWith("^")) && destination) {
 		const head = git(["ls-remote", "--", destination, "HEAD"]).split("\t")[0];
 		// A shallow/narrow checkout can lack that advertised tip. Then scan its local ancestry instead.
-		if (oid.test(head) && git(["cat-file", "--batch-check=%(objectname)"], head + "\n").trim() === head)
-			revisions.push("^" + head);
+		if (oid.test(head) && hasObject(head)) revisions.push("^" + head);
 	}
 	return git(["rev-list", "--objects", "--no-object-names", "--stdin"], revisions.join("\n") + "\n")
 		.trim().split("\n").filter(Boolean);
@@ -75,6 +86,8 @@ try {
 } catch (error) {
 	console.error(error.message === "credential"
 		? "Blocked possible credential material. Keep credentials in a private store and remove them from every outgoing commit."
-		: "Publication check could not read all Git objects. Nothing was sent.");
+		: error.message === "unfetched_prior"
+			? `Publication check could not diff against ${error.remoteRef} (${error.prior.slice(0, 12)}) because that remote commit is not in your local repository. Run 'git fetch' and rebase/merge before pushing. Nothing was sent.`
+			: "Publication check could not read all Git objects. Nothing was sent.");
 	process.exitCode = 1;
 }

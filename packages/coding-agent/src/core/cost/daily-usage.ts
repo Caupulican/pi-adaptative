@@ -25,6 +25,7 @@ import { accountingProjectionPath } from "./accounting-evidence.ts";
 import { accountingFragmentPath, readAccountingFragment } from "./accounting-fragments.ts";
 import { readAccountedSession } from "./accounting-history.ts";
 import { type ChargedRange, sweepChargedRanges } from "./charged-ranges.ts";
+import { sessionJournalPaths } from "./semantic-usage-journal.ts";
 import { chargedRangeOf } from "./session-usage.ts";
 import { USAGE_RECEIPT_CUSTOM_TYPE, usageOfReceipt, usageReceiptOf } from "./usage-receipt.ts";
 import {
@@ -39,36 +40,34 @@ import {
 	spawnedReportModel,
 } from "./usage-records.ts";
 
+/** True when any pending usage-journal sidecar JSON exists beside `sessionFile` (fail-closed on unreadable directory). */
+export function hasPendingUsageJournal(sessionFile: string): boolean {
+	try {
+		return sessionJournalPaths(sessionFile).some((path) => path.endsWith(".json"));
+	} catch {
+		return true;
+	}
+}
+
 export type DailyUsageWindow = {
 	startMs: number;
 	endMs: number;
 };
-
 export type DailyUsageTotals = {
 	modelUnknownTokens?: number;
 	modelUnknownOperations?: number;
 	apiEquivalentPartial?: boolean;
-	/** Cross-session refresh is not settled; values are the last available projection. */
 	pending?: boolean;
 	costEstimate?: "base-rates";
 	ownCost: number;
-	/** Background spend: spawned workers plus the history summaries below. */
 	spawnedCost: number;
-	/** The ICM history-summary share of `spawnedCost`. */
 	historySummaryCost: number;
-	/** The proactive-review share of `ownCost`. */
 	proactivityCost: number;
-	/** `proactivityCost` by the model that spent it, for a bound that counts only part of it (metered spend). */
 	proactivitySpend: ProactivitySpend[];
-	/** Accepted proactive-note deliveries that start a parent turn without an owner message. */
 	proactiveTurnWakes: number;
-	/** Host events (CI results) delivered to the main session as a parent turn without an owner message. */
 	hostEventTurnWakes: number;
-	/** Routine results delivered to the parent as a turn without an owner message. */
 	routineResultTurnWakes: number;
-	/** Acting-ahead attempts started (admitted) over the window. */
 	actAheadAttempts: number;
-	/** Acting-ahead spend: each attempt's charge at admission, corrected to its settled spend. Bound accounting only. */
 	actAheadUsd: number;
 	totalCost: number;
 	reportedTotalCost?: number;
@@ -131,8 +130,6 @@ function createZeroTotals(): DailyUsageTotals {
 function isInsideWindow(timestamp: number, window: DailyUsageWindow): boolean {
 	return timestamp >= window.startMs && timestamp < window.endMs;
 }
-
-/** Price the effective share after range settlement, or the entire record for an ordinary receipt. */
 function priceDailyUsage(record: DailyUsageSpendRecord, usage: Usage) {
 	const cost = resolveEffectiveEntryCost(usage, record);
 	if (!cost) return undefined;
@@ -168,18 +165,13 @@ function addDailyPrice(totals: DailyUsageTotals, price: NonNullable<ReturnType<t
 	if (price.costEstimateBaseRates) totals.costEstimate = "base-rates";
 }
 
-/**
- * What counts once in one aggregation: spawned and semantic report ids, and the part of each spawned report that charges a
- * range that counts (`sweepChargedRanges`, once every source is read).
- */
+/** Dedup state for one aggregation: seen report ids and ranged spawned-report shares settled by `sweepChargedRanges`. */
 interface DailyUsageSeen {
 	readonly reportIds: Set<string>;
 	ranged: ReadonlyMap<DailyUsageRecord, Usage | undefined>;
 }
 
-/** What one session file (or the live session) counts as when any of its records counts. */
 type DailyUsageSourceKind = "session" | "fragment" | undefined;
-
 interface DailyUsageSource {
 	readonly records: readonly DailyUsageRecord[];
 	counts: DailyUsageSourceKind;
@@ -190,12 +182,7 @@ function countSource(totals: DailyUsageTotals, counts: DailyUsageSourceKind): vo
 	else if (counts === "session") totals.sessions++;
 }
 
-/**
- * One aggregation's count, source by source. A record counts as its source is read, each report once by id, but a spawned
- * report that charges a range: those are held, with their source, until every source is read, then counted as the union
- * of their ranges, each covered stretch on the earliest day a charge covering it was recorded, whichever file holds it.
- * Only the ranged records are held across sources.
- */
+/** Per-source aggregator; ranged spawned reports are deferred until all sources finish, then union-swept. */
 class DailyUsageCount {
 	private readonly totals: DailyUsageTotals;
 	private readonly window: DailyUsageWindow;
@@ -210,13 +197,10 @@ class DailyUsageCount {
 		this.seen = { reportIds: new Set(includedEventIds), ranged: new Map() };
 	}
 
-	/** Counts one record of the source being read; one that charges a range waits for `finish`. */
 	record(record: DailyUsageRecord): void {
 		if (record.kind === "spawned" && record.range) this.ranged.push(record);
 		else if (addDailyUsageRecord(this.totals, record, this.window, this.seen)) this.used = true;
 	}
-
-	/** The source being read ended: it counts as `counts` once any of its records counted, now or at `finish`. */
 	sourceEnded(counts: DailyUsageSourceKind): DailyUsageSource {
 		const source = { records: this.ranged, counts: this.used ? undefined : counts };
 		if (this.used) countSource(this.totals, counts);
@@ -225,8 +209,6 @@ class DailyUsageCount {
 		this.used = false;
 		return source;
 	}
-
-	/** Counts pending receipts, closes the last source, then settles held ranges. */
 	finish(pending: readonly SemanticUsageReport[], liveSource?: DailyUsageSource): DailyUsageTotals {
 		const now = new Date().toISOString();
 		for (const report of pending) this.record(semanticUsageRecord(report, now));
@@ -293,7 +275,6 @@ function finishTotals(totals: DailyUsageTotals): DailyUsageTotals {
 	totals.totalCost = totals.ownCost + totals.spawnedCost;
 	return totals;
 }
-
 export function aggregateDailyUsageFromEntries(
 	entries: readonly SessionEntry[],
 	window: DailyUsageWindow,
@@ -303,12 +284,10 @@ export function aggregateDailyUsageFromEntries(
 	for (const entry of entries) for (const record of usageRecords(entry)) count.record(record);
 	return count.finish(pending);
 }
-
 export interface LiveSessionDailyUsageSource {
 	filePath: string;
 	entries: readonly SessionEntry[];
 }
-
 interface DailyUsageSpendRecord {
 	priceKnown?: true;
 	receiptPriceKnown?: boolean;
@@ -320,30 +299,22 @@ interface DailyUsageSpendRecord {
 	provider?: string;
 	perResponse?: boolean;
 	reportId?: string;
-	/** The range a spawned report charges (`chargedRangeOf`): it counts as the union of the ranges, not by report id. */
 	range?: ChargedRange;
 	historySummary: boolean;
 	proactivity: boolean;
 }
-
-/** An accepted proactive note, host event or routine result that starts a parent turn, at its acceptance time. */
 interface ParentWakeRecord {
 	kind: "wake";
 	wake: "proactive_note" | "host_event" | "routine_result";
 	timestamp: string;
 }
-
-/** An acting-ahead admission (one attempt and its charge) or settlement (the charge corrected to the spend). */
 interface ActAheadAccountRecord {
 	kind: "act_ahead";
 	attempts: number;
 	usd: number;
 	timestamp: string;
 }
-
 type DailyUsageRecord = DailyUsageSpendRecord | ParentWakeRecord | ActAheadAccountRecord;
-
-/** The wake an accepted parent input of this type counts as, if its mode starts a turn or steers a running one. */
 const PARENT_WAKE_KINDS: ReadonlyMap<string, ParentWakeRecord["wake"]> = new Map([
 	[PROACTIVE_NOTE_CUSTOM_TYPE, "proactive_note"],
 	[HOST_EVENT_CUSTOM_TYPE, "host_event"],
@@ -366,7 +337,6 @@ function semanticUsageRecord(report: SemanticAccountingReport, timestamp: string
 	};
 }
 
-/** A one-shot watch's wake: its slots and end time bound it, so it counts toward no day's wake bound it is exempt from. */
 function isBoundExemptWake(entry: SessionEntry): boolean {
 	const details = parentInputOriginalDetails(entry);
 	return isPlainRecord(details) && details.oneShotWatch === true;
@@ -457,7 +427,6 @@ const fileUsageCache = new Map<
 >();
 let cachedUsageRecords = 0;
 let cachedUsageBytes = 0;
-
 async function retainUsageRecords(
 	path: string,
 	key: string,
@@ -521,7 +490,7 @@ function backfillLedgerSession(
 			sessionId,
 			sourceSize: candidate.revision.size,
 			sourceMtimeMs: candidate.revision.mtimeMs,
-			complete: !hasRanged && !pendingFile && !hasFragment,
+			complete: !hasRanged && !pendingFile && !hasFragment && !candidate.hasUsagePending,
 			hasFragment,
 			updatedAt: Math.max(Date.now(), candidate.projectionMtimeMs, candidate.fragmentMtimeMs),
 		});
@@ -529,17 +498,13 @@ function backfillLedgerSession(
 		// Best-effort backfill: JSONL scan remains the authoritative fallback.
 	}
 }
-
 function reportEventId(record: DailyUsageRecord): string | undefined {
 	return (record.kind === "spawned" || record.kind === "semantic") && record.reportId
 		? `${record.kind}:${record.reportId}`
 		: undefined;
 }
 
-/**
- * Converts session entries into append-only `session_usage_ledger` delta rows using the same
- * cost resolution and attribution rules as JSONL aggregation.
- */
+/** Converts session entries into append-only `session_usage_ledger` delta rows. */
 export function buildSessionUsageDeltas(
 	sessionId: string,
 	entries: readonly SessionEntry[],
@@ -548,7 +513,7 @@ export function buildSessionUsageDeltas(
 	const deltas: SessionUsageLedgerDeltaRow[] = [];
 	const sourceFragment = options?.sourceFragment === true;
 	let hasRanged = false;
-	const makeZeroDelta = (
+	const zero = (
 		eventId: string,
 		dayUtc: string,
 		occurredAt: number,
@@ -561,6 +526,7 @@ export function buildSessionUsageDeltas(
 		occurredAt,
 		modelKey: "",
 		kind,
+		sourceFragment,
 		ownCost: 0,
 		spawnedCost: 0,
 		historySummaryCost: 0,
@@ -581,53 +547,48 @@ export function buildSessionUsageDeltas(
 		routineResultTurnWakes: 0,
 		actAheadAttempts: 0,
 		actAheadUsd: 0,
-		sourceFragment,
 		...overrides,
 	});
 	for (const entry of entries) {
 		const records = usageRecords(entry);
-		for (let recordIndex = 0; recordIndex < records.length; recordIndex++) {
-			const record = records[recordIndex]!;
+		for (let i = 0; i < records.length; i++) {
+			const record = records[i]!;
 			const occurredAt = Date.parse(record.timestamp);
 			if (!Number.isFinite(occurredAt)) continue;
 			const dayUtc = formatUtcDay(occurredAt);
-			const eventId = reportEventId(record) ?? `${record.kind}:${sessionId}:${entry.id}:${recordIndex}`;
+			const eventId = reportEventId(record) ?? `${record.kind}:${sessionId}:${entry.id}:${i}`;
 			if (record.kind === "wake") {
 				deltas.push(
-					makeZeroDelta(eventId, dayUtc, occurredAt, "wake", {
+					zero(eventId, dayUtc, occurredAt, "wake", {
 						proactiveTurnWakes: record.wake === "proactive_note" ? 1 : 0,
 						hostEventTurnWakes: record.wake === "host_event" ? 1 : 0,
 						routineResultTurnWakes: record.wake === "routine_result" ? 1 : 0,
 					}),
 				);
-				continue;
-			}
-			if (record.kind === "act_ahead") {
+			} else if (record.kind === "act_ahead") {
 				deltas.push(
-					makeZeroDelta(eventId, dayUtc, occurredAt, "act_ahead", {
+					zero(eventId, dayUtc, occurredAt, "act_ahead", {
 						actAheadAttempts: record.attempts,
 						actAheadUsd: record.usd,
 					}),
 				);
-				continue;
-			}
-			if (record.kind === "spawned" && record.range) {
+			} else if (record.kind === "spawned" && record.range) {
 				hasRanged = true;
-				continue;
+			} else {
+				const price = priceDailyUsage(record, record.usage);
+				if (!price) continue;
+				deltas.push(
+					zero(eventId, dayUtc, occurredAt, record.kind, {
+						...price,
+						modelKey: formatLedgerModelKey(record.provider, record.model),
+						inputTokens: record.usage.input,
+						outputTokens: record.usage.output,
+						cacheReadTokens: record.usage.cacheRead,
+						cacheWriteTokens: record.usage.cacheWrite,
+						totalTokens: record.usage.totalTokens,
+					}),
+				);
 			}
-			const price = priceDailyUsage(record, record.usage);
-			if (!price) continue;
-			deltas.push(
-				makeZeroDelta(eventId, dayUtc, occurredAt, record.kind, {
-					...price,
-					modelKey: formatLedgerModelKey(record.provider, record.model),
-					inputTokens: record.usage.input,
-					outputTokens: record.usage.output,
-					cacheReadTokens: record.usage.cacheRead,
-					cacheWriteTokens: record.usage.cacheWrite,
-					totalTokens: record.usage.totalTokens,
-				}),
-			);
 		}
 	}
 	return { deltas, hasRanged };
@@ -661,6 +622,7 @@ interface CandidateUsageFile {
 	readonly revision: { readonly size: number; readonly mtimeMs: number };
 	readonly projectionMtimeMs: number;
 	readonly fragmentMtimeMs: number;
+	readonly hasUsagePending?: boolean;
 	needsBackfill?: boolean;
 }
 
@@ -691,7 +653,13 @@ function tryAggregateFromLedger(
 					source.sourceSize !== candidate.revision.size ||
 					source.sourceMtimeMs !== candidate.revision.mtimeMs ||
 					candidate.projectionMtimeMs > source.updatedAt;
-				if (candidate.needsBackfill || !source?.complete || source.hasFragment || candidate.fragmentMtimeMs)
+				if (
+					candidate.needsBackfill ||
+					!source?.complete ||
+					source.hasFragment ||
+					candidate.fragmentMtimeMs ||
+					candidate.hasUsagePending
+				)
 					continue;
 				coveredSessionIds.push(source.sessionId);
 			}
@@ -707,11 +675,7 @@ function tryAggregateFromLedger(
 	return count.finish(pending);
 }
 
-/**
- * Entire scan is asynchronous; retained cache entries contain usage only, never conversation payloads. The live session
- * counts even before its file is listed, and `pending` adds its held semantic receipts the ledger does not carry yet,
- * once by report id.
- */
+/** Async scan caching usage only (no payloads); counts the live session and dedupes `pending` semantic receipts by id. */
 export async function aggregateDailyUsageAsync(
 	scope: string,
 	root: boolean,
@@ -752,6 +716,7 @@ export async function aggregateDailyUsageAsync(
 				revision: { size: revision.size, mtimeMs: revision.mtimeMs },
 				projectionMtimeMs: projectionRevision?.mtimeMs ?? 0,
 				fragmentMtimeMs: fragmentRevision?.mtimeMs ?? 0,
+				hasUsagePending: hasPendingUsageJournal(filePath),
 				revisionFull: revision,
 				projectionRevision,
 				fragmentRevision,
@@ -790,12 +755,15 @@ export async function aggregateDailyUsageAsync(
 				let projected: readonly SessionEntry[] | undefined;
 				let pendingFile = false;
 				let backfillSessionId: string | undefined;
-				let backfillEntries: SessionEntry[] | undefined;
 				if (projectionRevision) {
 					const accounted = await readAccountedSession(filePath);
 					if (accounted) {
 						projected = accounted.entries;
-						if (ledger && !accounted.projection.groups.some((group) => Boolean(group.pendingReports?.length))) {
+						if (
+							ledger &&
+							!candidate.hasUsagePending &&
+							!accounted.projection.groups.some((group) => Boolean(group.pendingReports?.length))
+						) {
 							backfillSessionId = accounted.projection.sessionId;
 						}
 					} else {
@@ -807,34 +775,28 @@ export async function aggregateDailyUsageAsync(
 					projected = await readAccountingFragment(filePath);
 				}
 				if (projected) {
-					for (const entry of projected) {
-						records.push(...usageRecords(entry));
-					}
-					if (ledger && backfillSessionId) {
+					for (const entry of projected) records.push(...usageRecords(entry));
+					if (ledger && backfillSessionId)
 						backfillLedgerSession(ledger, candidate, backfillSessionId, projected, pendingFile, false);
-					}
 				} else {
-					const collectedEntries = ledger ? ([] as SessionEntry[]) : undefined;
+					const collected = ledger ? ([] as SessionEntry[]) : undefined;
 					const header = await visitSessionEntriesAsync(
 						filePath,
 						(line) => line.includes('"usage"') || LINES_WITHOUT_USAGE.some((type) => line.includes(type)),
 						(entry) => {
-							collectedEntries?.push(entry);
+							collected?.push(entry);
 							records.push(...usageRecords(entry));
 						},
 					);
-					backfillSessionId = header.id;
-					backfillEntries = collectedEntries;
-					if (ledger && backfillSessionId && backfillEntries) {
+					if (ledger && header.id && collected)
 						backfillLedgerSession(
 							ledger,
 							candidate,
-							backfillSessionId,
-							backfillEntries,
+							header.id,
+							collected,
 							pendingFile,
 							Boolean(fragmentRevision),
 						);
-					}
 				}
 				await retainUsageRecords(filePath, key, records, pendingFile);
 			}

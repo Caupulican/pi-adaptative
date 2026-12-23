@@ -68,7 +68,7 @@ export function wrapToolWithReadScope<T extends EnvelopeScopedTool>(tool: T, sco
 			throw new AgentToolPolicyDeniedError(
 				`Read scope: ${violation}. The tool was NOT run.`,
 				undefined,
-				"If the owner named a project-relative file, pass that relative path exactly as given. If you need to locate it, search within a granted directory. If the task requires this exact refused path, report the missing access.",
+				'If the owner named a project-relative file, pass that relative path exactly as given. If you need to locate it, search within a granted directory. If the task requires this exact refused path, stop and call submit_report({ status: "blocked", blockerCode: "scope_denied", ... }) (or report the missing access).',
 			);
 		};
 		return { ...executor, execute } as T;

@@ -145,19 +145,25 @@ export class GoalExecutionCustody {
 		pending.assertCurrent();
 	}
 
-	/** The goal tool may refine a requirement while the submitting foreground is working on it. */
+	/** The goal tool may refine a requirement or self-pause/block on the submitting foreground turn. */
 	requirementPublished(author: GoalForegroundTurn, previous: GoalState, next: GoalState): void {
 		const turn = this.foreground.get(author);
 		const event = next.events.at(-1)?.type;
-		if (
+		const sameRevisionStep =
 			turn &&
-			(event === "add_requirement" || event === "set_requirement_check") &&
 			sameGoalExecution(turn.goal, previous) &&
 			sameGoalInstance(previous, next) &&
-			next.status === previous.status &&
-			next.revision === (previous.revision ?? 0) + 1
-		)
-			turn.goal = next;
+			next.revision === (previous.revision ?? 0) + 1;
+		const refinesRequirement =
+			sameRevisionStep &&
+			(event === "add_requirement" || event === "set_requirement_check") &&
+			next.status === previous.status;
+		const selfStops =
+			sameRevisionStep &&
+			(event === "pause_goal" || event === "block_goal") &&
+			isGoalExecutionActive(previous.status) &&
+			(next.status === "paused" || next.status === "blocked");
+		if (refinesRequirement || selfStops) turn.goal = next;
 	}
 
 	/** Promote only the submitting turn after the exact completed journal entry has been read back. */

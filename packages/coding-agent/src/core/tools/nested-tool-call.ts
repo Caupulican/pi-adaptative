@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { ImageContent } from "@caupulican/pi-ai";
 import { validateToolArguments } from "@caupulican/pi-ai/validation";
 import {
@@ -29,11 +30,13 @@ export {
 import { prepareToolCallArguments, toolCallForm } from "../../kernel/tool-call-arguments.ts";
 import { type BoundToolInvocation, bindToolInvocation } from "../../kernel/tool-invocation-binding.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
+import { retainedVerificationDetails } from "../../kernel/verification-obligations.ts";
 import { isCodeModeMutationTool, isCodeModeParallelDispatch, isCodeModeReadOnlyTool } from "../codemode/receipt.ts";
 import { projectToolData } from "../codemode/tool-data.ts";
 import { PATH_ALIAS_EXPANDER_SYMBOL, type PathAliasExpandableTool } from "../context/path-alias-tool-wrap.ts";
 import { registerToolSurfaceAdapters } from "../execution/runtime-ports.ts";
 import { executedCheck } from "../models/initiative-proof.ts";
+import { redactKnownSecrets, redactTokenShapes } from "../security/secret-text.ts";
 import { isUnchangedToolText } from "../security/untrusted-boundary.ts";
 import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import {
@@ -181,6 +184,17 @@ function classifyNestedMutation(
 	return { isMutation: false, mutationTarget: undefined };
 }
 
+const MAX_NESTED_OUTPUT_EXCERPT_CHARS = 512;
+const COMMAND_EVIDENCE_TOOLS = new Set(["bash", "python", "run_process"]);
+
+function boundedNestedExcerpt(toolName: string, content: AgentToolResult<unknown>["content"]): string | undefined {
+	if (!COMMAND_EVIDENCE_TOOLS.has(toolName)) return undefined;
+	const raw = contentText(content);
+	if (!raw) return undefined;
+	const safe = redactTokenShapes(redactKnownSecrets(raw));
+	return safe.length > MAX_NESTED_OUTPUT_EXCERPT_CHARS ? safe.slice(0, MAX_NESTED_OUTPUT_EXCERPT_CHARS) : safe;
+}
+
 /** A sub-call is never handed off: it runs in its foreground form, the one a call that asked for a background task gets. */
 function validatedArguments(tool: AgentTool, id: string, args: Record<string, unknown>): Record<string, unknown> {
 	const toolCall = prepareToolCallArguments(tool, { type: "toolCall", id, name: tool.name, arguments: args });
@@ -309,6 +323,7 @@ export async function startNestedCall(
 				let content = result.content;
 				const bodySucceeded = thrown === undefined && result.isError !== true;
 				const check = executedCheck(toolName, result.details);
+				const preVerification = retainedVerificationDetails(result.details)?.piVerification;
 				let isError = !bodySucceeded;
 				let hookNote = "";
 				let hookAborted: string | undefined;
@@ -320,6 +335,11 @@ export async function startNestedCall(
 					evidence = finalizedEvidence(toolName, finished.details, content, originalBlocks, originalRangeFooter);
 					if (check !== undefined && check === executedCheck(toolName, finished.details))
 						evidence.verifiedCheck = check && bodySucceeded && !isError;
+					const postVerification = retainedVerificationDetails(finished.details)?.piVerification;
+					if (preVerification !== undefined && isDeepStrictEqual(preVerification, postVerification))
+						evidence.piVerification = structuredClone(preVerification);
+					const outputExcerpt = boundedNestedExcerpt(toolName, content);
+					if (outputExcerpt !== undefined) evidence.outputExcerpt = outputExcerpt;
 					finishedImages = content.filter((block): block is ImageContent => block.type === "image");
 				} catch (error) {
 					if (signal?.aborted) {

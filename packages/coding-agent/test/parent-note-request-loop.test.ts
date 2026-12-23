@@ -203,10 +203,18 @@ describe("next-owner-turn parent_note_request dedupe and toolUse consumption", (
 		const answer1Id = manager.appendMessage(assistantMsg("toolUse", 2));
 		manager.appendProviderRequestTerminal("req-p1", "completed", answer1Id);
 		expect(manager.getPendingParentInputs("next-owner-turn")).toHaveLength(1);
+		const toolResult1Id = manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "tc-2",
+			toolName: "self_compact",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 2.5,
+		});
 
 		const plan2 = await planFn({ messages: manager.buildSessionContext().messages, attempt: 0, sentPrefixCount: 0 });
 		expect(JSON.stringify(plan2.messages)).toContain("Actionable proactive reminder.");
-		appendSnapshot("req-p2", [ownerEntryId, answer1Id]);
+		appendSnapshot("req-p2", [ownerEntryId, answer1Id, toolResult1Id]);
 		expect(manager.recordParentNoteRequest("req-p2", plan2.messages, convertToLlm(plan2.messages))).toEqual([
 			"proactive-1",
 		]);
@@ -265,10 +273,11 @@ describe("next-owner-turn parent_note_request dedupe and toolUse consumption", (
 			isError: true,
 			timestamp: 3,
 		});
-		manager.appendForegroundToolTerminal("req-a1", answer1Id, "tc-2", "self_compact", "cancelled", {
+		manager.appendForegroundToolTerminal("req-a1", answer1Id, "tc-2", "self_compact", "error", {
 			resultMessageEntryId: toolResultId,
+			errorKind: "tool_failure",
 		});
-		const customTurnId = manager.appendCustomMessageEntry("internal-work", "Internal status update", true);
+		manager.appendCustomMessageEntry("internal-work", "Internal status update", true);
 
 		const planInternal = await projectParentInputs(
 			async (req) => ({ messages: req.messages }),
@@ -276,7 +285,7 @@ describe("next-owner-turn parent_note_request dedupe and toolUse consumption", (
 			() => 2,
 		)({ messages: manager.buildSessionContext().messages, attempt: 0, sentPrefixCount: 0 });
 		expect(JSON.stringify(planInternal.messages)).not.toContain("Survives aborted toolUse.");
-		appendSnapshot("req-internal", [ownerEntry1Id, answer1Id, toolResultId, customTurnId]);
+		appendSnapshot("req-internal", [ownerEntry1Id, answer1Id, toolResultId]);
 		expect(
 			manager.recordParentNoteRequest("req-internal", planInternal.messages, convertToLlm(planInternal.messages)),
 		).toEqual([]);
@@ -303,7 +312,7 @@ describe("next-owner-turn parent_note_request dedupe and toolUse consumption", (
 			() => 3,
 		)({ messages: manager.buildSessionContext().messages, attempt: 0, sentPrefixCount: 0 });
 		expect(JSON.stringify(plan2.messages)).toContain("Survives aborted toolUse.");
-		appendSnapshot("req-a2", [ownerEntry1Id, answer1Id, toolResultId, customTurnId, internalAnswerId, ownerEntry2Id]);
+		appendSnapshot("req-a2", [ownerEntry1Id, answer1Id, toolResultId, internalAnswerId, ownerEntry2Id]);
 		expect(manager.recordParentNoteRequest("req-a2", plan2.messages, convertToLlm(plan2.messages))).toEqual([
 			"proactive-abort-1",
 		]);
@@ -318,5 +327,43 @@ describe("next-owner-turn parent_note_request dedupe and toolUse consumption", (
 		await expect(
 			resolveParentInputConsumption(consumedEntries[0]!, manager.getParentInputConsumptionSource()),
 		).resolves.toHaveLength(1);
+	});
+
+	it("preserves providerHistory.offer for tail non-third-party note batches and disables it for third-party or head owners", async () => {
+		const { manager } = createFixture();
+		appendInput(manager, "tail-note-1", "next-owner-turn", "background-note", "Tail note.");
+		const ownerMsg = { role: "user" as const, content: "Owner prompt", timestamp: 1 };
+		const ownerInputId = "prompt:tail-note" as OwnerInputId;
+		stampOwnerInput(ownerMsg, ownerInputId);
+		manager.appendMessage(ownerMsg);
+		manager.authorizeParentNoteOwner(ownerInputId, 1);
+
+		const offered = { count: 0 };
+		const makePlan = (nonCompactableHead: number) =>
+			projectParentInputs(
+				async (req) => ({
+					messages: req.messages,
+					nonCompactableHead,
+					providerHistory: {
+						offer: () => {
+							offered.count++;
+							return undefined;
+						},
+						accept: () => {},
+						observeAssistant: () => {},
+					},
+				}),
+				manager,
+				() => 1,
+			);
+
+		const messages = manager.buildSessionContext().messages;
+		const tailPlan = await makePlan(0)({ messages, attempt: 0, sentPrefixCount: 0 });
+		tailPlan.providerHistory?.offer({} as never);
+		expect(offered.count).toBe(1);
+
+		const headPlan = await makePlan(messages.length)({ messages, attempt: 0, sentPrefixCount: 0 });
+		headPlan.providerHistory?.offer({} as never);
+		expect(offered.count).toBe(1);
 	});
 });

@@ -155,6 +155,7 @@ export interface ContinuousChatTurnSnapshot {
 	/** The same view collapsed to the causal view's budget: what a worker is born with, so a new worker does not pay for the root's whole view. */
 	birthView: string;
 	birthViewCache: ContinuousChatViewCache;
+	batchPending?: boolean;
 }
 
 /** The built part of the causal view: `<chat>` text covering messages [0, viewedMessages), collapsed past its high-water mark. */
@@ -697,10 +698,7 @@ export class ContinuousChatStore {
 		});
 	}
 
-	/**
-	 * An arrival that is not a permanent message: a user turn began, or the summary model recovered. Failed work
-	 * becomes retry-eligible in the background.
-	 */
+	/** An arrival that is not a permanent message (turn start or summary recovery); retries failed work in the background. */
 	async noteArrival(recoveryKey?: string, forceRecovery = false): Promise<void> {
 		await this.withWriterLock(async () => {
 			await this.reconcileLocked();
@@ -712,7 +710,7 @@ export class ContinuousChatStore {
 	async snapshotTurn(): Promise<ContinuousChatTurnSnapshot> {
 		return this.withWriterLock(async () => {
 			const state = await this.reconcileLocked();
-			const [turn] = state.views;
+			const [turn, causal] = state.views;
 			const { view, birthView } = await this.renderTurnLocked(state.root.revision, turn);
 			return {
 				queue: state.queue,
@@ -723,6 +721,7 @@ export class ContinuousChatStore {
 				viewCache: view.cache,
 				birthView: birthView.text,
 				birthViewCache: birthView.cache,
+				batchPending: turn.batchPending || causal.batchPending,
 			};
 		});
 	}

@@ -136,7 +136,6 @@ export function createWebFetchToolDefinition(
 									toolName: "webfetch",
 									path: result.url,
 									rawContent: converted.content,
-									sessionEntryId: toolCallId,
 									reproducible: false,
 									truncation: { maxBytes },
 								},

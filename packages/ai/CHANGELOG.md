@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- Tool-argument validation constraint errors now append the schema field's `description` as `; Note: ...` when present.
+
 ## [0.105.51] - 2026-12-22
 
 ## [0.105.50] - 2026-12-21

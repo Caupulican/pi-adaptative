@@ -38,26 +38,7 @@ import { isNonNullObject } from "../utils/value-guards.ts";
 import { type FaultableFs, nodeFs } from "./faultable-fs.ts";
 import { retryTransientWin32, retryTransientWin32Sync } from "./win32-transient-fs.ts";
 
-/**
- * Bounded rename retry budget for the win32-only transient-rename handling below (see
- * `isTransientWin32FsError` in `win32-transient-fs.ts`). Backoff doubles each attempt starting at
- * `WIN32_TRANSIENT_RETRY_MIN_MS` and capped at `WIN32_TRANSIENT_RETRY_MAX_MS`, mirroring
- * the doubling-backoff shape used for lock acquisition above. With `WIN32_TRANSIENT_RETRY_ATTEMPTS`
- * extra attempts (10, 20, 40, 80, ... capped at 200) the worst-case total wait is ~1.03s
- * (10+20+40+80+160+200+200+200+200 ~= 1110ms across 9 gaps), which comfortably covers the
- * millisecond-scale window Defender/the Windows Search indexer hold a freshly-written file open
- * without FILE_SHARE_DELETE before releasing it.
- */
-/**
- * On win32, antivirus (e.g. Windows Defender's real-time scanner) and the Windows Search indexer
- * routinely open a freshly-written file for a brief scan without `FILE_SHARE_DELETE`, which makes a
- * rename over/of that file fail transiently with EPERM/EACCES/EBUSY for a few milliseconds. This is
- * a well-documented platform semantic, not a bug in our write path — it's exactly why the
- * `graceful-fs` package ships its own win32 rename-retry wrapper. POSIX platforms never exhibit this
- * transient (a POSIX rename either succeeds or fails for a real, non-transient reason), so retry is
- * gated strictly to win32 to keep POSIX behavior byte-identical to a bare rename.
- */
-/** Sync counterpart of the rename-retry policy; see {@link isTransientWin32FsError}. */
+/** Sync win32 rename retry (handles transient AV/indexer locks without FILE_SHARE_DELETE); POSIX is a bare rename. */
 function renameSyncWithRetry(tmpPath: string, filePath: string, fs: FaultableFs, beforeCommit?: () => void): void {
 	retryTransientWin32Sync(() => {
 		fs.renameSync(tmpPath, filePath);
@@ -78,33 +59,9 @@ export interface AtomicFileLockOptions {
 	borrowedScope?: SynchronousFileLockScope;
 	/** False locks only in an existing parent; missing directories fail without recreating storage. */
 	createParentDirectories?: boolean;
-	/**
-	 * Bounded retry attempts while waiting for a lock already held elsewhere. Both variants use a
-	 * SHORT, capped backoff (see {@link RETRY_MIN_TIMEOUT_MS}/{@link RETRY_MAX_TIMEOUT_MS}) — these
-	 * stores' critical sections are sub-millisecond reads+writes of small JSON/text files, so
-	 * contention should clear in milliseconds, not the multi-second-to-31-second worst case
-	 * proper-lockfile's OWN default backoff produces for a bare numeric `retries` (its default
-	 * `minTimeout` is 1000ms with factor 2 — see node_modules/retry/lib/retry.js). Passing a bare
-	 * number straight through would turn brief contention into a multi-second stall on a hot path
-	 * (e.g. a per-token-stream perf sample), so both variants instead build an explicit short-backoff
-	 * `retry` options object.
-	 * - Async (`withFileLock`): forwarded as `{retries, minTimeout, maxTimeout}` to proper-lockfile.
-	 * - Sync (`withFileLockSync`): proper-lockfile's sync API REJECTS `retries > 0` outright (it
-	 *   requires the whole acquire flow to be synchronous — see proper-lockfile/lib/adapter.js
-	 *   `toSyncOptions`, which throws `ESYNC`). So the sync path implements its own bounded retry
-	 *   around single `lockfile.lockSync` attempts, blocking briefly between them (Atomics.wait) —
-	 *   callers are already fully synchronous fs code, so a short blocking wait on contention matches
-	 *   the existing execution model rather than introducing a new one.
-	 */
+	/** Bounded retries with short capped backoff (sync uses blocking wait since proper-lockfile forbids sync retries). */
 	retries?: number;
-	/**
-	 * The sync lock's wait between acquisition attempts (`withFileLockSync`/`acquireFileLockSync` only): called once per
-	 * gap with that gap's delay, and must return only when the gap is over. Defaults to {@link blockingSleepMs}, which
-	 * blocks the calling thread. Like that default, a replacement cannot take an abort (the caller is fully synchronous,
-	 * so nothing can run to deliver one); the wait is bounded by the gap schedule over the retry count instead, and the
-	 * total of the gaps it was asked for is reported on the final `ELOCKED`. A host that drives time itself passes one
-	 * that records the gaps instead of blocking.
-	 */
+	/** Sync wait between retries (defaults to {@link blockingSleepMs}); receives each gap in ms. */
 	sleepSync?: (delayMs: number) => void;
 	/** Initial delay between sync/async acquisition attempts; defaults to 25ms. */
 	minRetryDelayMs?: number;
@@ -118,16 +75,7 @@ export interface AtomicFileLockOptions {
 	stale?: number;
 	/** Explicit proper-lockfile directory path; defaults to `${filePath}.lock`. */
 	lockfilePath?: string;
-	/**
-	 * Opt-in operation deadline for the async lock (epoch ms, `Date.now()` clock). Absent, nothing changes. Present,
-	 * no new work starts after it: a caller already past it never joins this process's queue for the path; one still
-	 * queued when it passes leaves; one admitted after it does not start; every acquisition attempt (the first and
-	 * each one after a backoff) is preceded by the check; and a lock that is won after it is released again without
-	 * running the critical section. Each of these ends in {@link FileLockDeadlineError}. A critical section already
-	 * entered is never interrupted, and an acquisition attempt already submitted to the filesystem is not preemptible:
-	 * it can complete after the deadline, which is why a late lock is released rather than prevented. The lock is
-	 * always released by the operation that took it.
-	 */
+	/** Opt-in async deadline (epoch ms); rejects with {@link FileLockDeadlineError} and releases any late lock. */
 	deadlineAt?: number;
 	/** Cancel async queue and backoff waits. A dispatched OS attempt settles and releases any late lock first. */
 	signal?: AbortSignal;
@@ -168,29 +116,15 @@ export class FileLockDeadlineError extends Error {
 export interface AtomicFileWriteOptions {
 	/** POSIX permission bits applied to the temporary file and inherited by the renamed destination. */
 	mode?: number;
-	/**
-	 * Revalidate ownership immediately before every replacement attempt, including after
-	 * asynchronous staging or Windows retry waits. Throw to discard this invocation's
-	 * temporary file. This fences observed ownership loss; it cannot cancel a rename
-	 * already submitted to the operating system.
-	 */
+	/** Request an fsync on the staged file before rename when supported by the runtime. */
+	flush?: boolean;
+	/** Revalidate ownership before every rename attempt; throw to discard the temporary file. */
 	beforeCommit?: () => void;
-	/**
-	 * Injection seam for the mutating fs primitives this write issues (`mkdirSync`, `writeFileSync`,
-	 * `renameSync`). Defaults to real `node:fs` — omitting this option is a zero-behavior-change no-op.
-	 * Only the destructive-testing harness passes a fault-injecting implementation.
-	 */
+	/** Injection seam for mutating fs primitives (defaults to real `node:fs`); used by fault-injection tests. */
 	fs?: FaultableFs;
-	/**
-	 * The clock the async variant's win32 rename-retry backoff waits on (`writeFileAtomic` only; the sync variant blocks
-	 * the thread between attempts). Defaults to the system timer port; a host that drives time itself passes its own.
-	 */
+	/** Timer port for async win32 rename-retry backoff (`writeFileAtomic` only). */
 	timers?: TimerPort;
-	/**
-	 * Which rename failures the async variant retries (`writeFileAtomic` only). Defaults to the win32 share-mode
-	 * classifier (`isTransientWin32FsError`); a host that raises those codes itself on another platform passes
-	 * `isTransientFsShareError`.
-	 */
+	/** Rename-error retry classifier for `writeFileAtomic` (defaults to `isTransientWin32FsError`). */
 	isTransientError?: (err: unknown) => boolean;
 }
 
@@ -242,20 +176,11 @@ export function statIfPresentSync(path: string) {
 
 const DEFAULT_RETRIES = 10;
 const DEFAULT_REALPATH = false;
-/**
- * Capped doubling backoff shared by both variants — see {@link AtomicFileLockOptions.retries}.
- * With the current defaults (10 retries, 25ms floor, 500ms cap) the total worst-case contention
- * budget is ~3.3s (25+50+100+200+400+500+500+500+500+500), comfortably over the >= 2s floor this
- * needs to survive a loaded CI runner (e.g. the Windows CI mkdir/rmdir lock-directory churn under
- * two-real-OS-thread contention).
- */
+/** Capped doubling backoff (10 retries, 25ms..500ms -> ~3.3s worst case) shared by sync and async variants. */
 const RETRY_MIN_TIMEOUT_MS = 25;
 const RETRY_MAX_TIMEOUT_MS = 500;
 
-/**
- * Existing auth/settings/trust paths historically used 10 total attempts separated by 20ms. Keep
- * that low-latency user-facing policy explicit while routing the mechanism through this module.
- */
+/** Low-latency policy (10 attempts, 20ms fixed) for auth/settings/trust paths. */
 export const LOW_LATENCY_FILE_LOCK_OPTIONS: Readonly<AtomicFileLockOptions> = Object.freeze({
 	retries: 9,
 	minRetryDelayMs: 20,
@@ -285,13 +210,7 @@ export function isFileLockContentionError(error: unknown): boolean {
 function isLockedError(err: unknown): boolean {
 	if (!isNonNullObject(err)) return false;
 	const code = err.code;
-	// On win32, mkdir-ing the lock directory can transiently surface EPERM (rather than the
-	// expected EEXIST) when a previous incarnation of that directory is concurrently being
-	// rmdir'd by the racing releaser — the mkdir lands mid-teardown and the OS reports "operation
-	// not permitted" instead of "already exists". This is contention, not a real permissions
-	// failure, so treat it identically to ELOCKED: retry with the existing backoff rather than
-	// letting it escape as fatal. POSIX platforms don't exhibit this transient and keep surfacing
-	// real EPERM (e.g. an actually unwritable directory) as fatal.
+	// Win32 mkdir can transiently report EPERM while a racing releaser removes the lock directory; POSIX EPERM is real.
 	if (code !== "ELOCKED" && !(code === "EPERM" && process.platform === "win32")) return false;
 	fileLockContentions.add(err);
 	return true;
@@ -321,11 +240,7 @@ function pathOperationKey(filePath: string): string {
 	return process.platform === "win32" ? absolutePath.toLowerCase() : absolutePath;
 }
 
-/**
- * Queue only operations that target the same platform path. This prevents same-process callers
- * from entering synchronized OS retry storms without imposing a process-wide or cross-tenant
- * bottleneck. The tail always resolves and self-removes, including after a failed operation.
- */
+/** FIFO-serialize same-path async operations so callers never enter lockstep retry storms. */
 async function withSerializedPathOperation<T>(
 	tails: PendingPathOperations,
 	filePath: string,
@@ -348,8 +263,7 @@ async function withSerializedPathOperation<T>(
 		if (!(await settlesBy(preceding, deadlineAt, signal)))
 			throw new FileLockDeadlineError(filePath, "an earlier operation in this process still holds the path");
 	} catch (error) {
-		// Leaving at the deadline, this caller's tail still resolves only once its predecessor settles, so the
-		// operation queued after it never overtakes the one ahead of it.
+		// Keep the tail chained to `preceding` even after deadline exit so later callers never overtake it.
 		void preceding.then(() => {
 			releaseTail?.();
 			if (tails.get(key) === tail) tails.delete(key);
@@ -358,8 +272,7 @@ async function withSerializedPathOperation<T>(
 	}
 	try {
 		signal?.throwIfAborted();
-		// Admission is checked again here: an already settled predecessor can win the wait above at any time. The
-		// first thing `fn` does is the work being admitted (for a file lock, preparing its directory).
+		// Recheck admission after awaiting `preceding` (an already-settled predecessor can resolve at any time).
 		if (deadlineAt !== undefined) {
 			throwIfPastDeadline(filePath, deadlineAt, "the deadline passed before the operation was admitted");
 		}
@@ -370,24 +283,7 @@ async function withSerializedPathOperation<T>(
 	}
 }
 
-/**
- * Acquire a proper-lockfile sync lock with bounded retry on `ELOCKED` (proper-lockfile's sync API
- * itself forbids `retries > 0`; see {@link AtomicFileLockOptions.retries}).
- *
- * Backoff doubles each attempt (mirroring the `retry` module's own `factor: 2` default that the
- * async path gets for free from proper-lockfile), starting at {@link RETRY_MIN_TIMEOUT_MS} and
- * capped at {@link RETRY_MAX_TIMEOUT_MS}.
- *
- * This is budget PARITY between two implementations of the same lock-acquisition contract, not
- * flake-masking: `options.retries` (a count of RETRIES, i.e. attempts after the first) means the
- * same thing on both paths, so both must make `retries + 1` total acquisition attempts with the
- * same per-gap backoff schedule. The async path gets `retries + 1` attempts for free from the
- * `retry` module (it retries `options.retries` times after its initial attempt); the sync path
- * used to loop exactly `attempts` times total (one fewer gap, and one fewer attempt than the
- * async path for the same `retries` value), which under-budgeted it relative to its async sibling
- * and surfaced as spurious ELOCKED failures under real contention (e.g. two OS threads hammering
- * the same file, or mkdir/rmdir lock-directory churn on a loaded Windows CI runner).
- */
+/** Normalized retry count (`retries + 1` total attempts, matching async proper-lockfile budget). */
 function retryCount(options: AtomicFileLockOptions): number {
 	const configured = options.retries ?? DEFAULT_RETRIES;
 	return Number.isFinite(configured) ? Math.max(0, Math.floor(configured)) : DEFAULT_RETRIES;
@@ -403,19 +299,12 @@ function retryDelayMs(options: AtomicFileLockOptions, attempt: number): number {
 	return Math.min(minDelay * factor ** (attempt - 1), maxDelay);
 }
 
-/**
- * The default async lock's worst-case wait for a lock held elsewhere: the sum of its backoff gaps over the default
- * retry count, by the same capped doubling ({@link retryDelayMs}). Derived, so it follows the constants.
- */
+/** Derived worst-case wait window across the default retry count and capped doubling backoff. */
 export const DEFAULT_FILE_LOCK_RETRY_WINDOW_MS = Array.from({ length: DEFAULT_RETRIES }, (_, index) =>
 	retryDelayMs({}, index + 1),
 ).reduce((total, gap) => total + gap, 0);
 
-/**
- * Acquire a synchronous advisory file lock and return its release function. This is the shared
- * mechanism for coordinators that must hold several locks in a deterministic order before entering
- * one critical section; callers retain ownership of release ordering and release-error semantics.
- */
+/** Acquire a sync advisory file lock and return its release callback. */
 export function acquireFileLockSync(filePath: string, options: AtomicFileLockOptions = {}): () => void {
 	if (options.createParentDirectories !== false) ensureLockDirSync(filePath, options.lockfilePath);
 	const attempts = retryCount(options) + 1;
@@ -448,10 +337,7 @@ export function acquireFileLockSync(filePath: string, options: AtomicFileLockOpt
 	throw new Error(`Failed to acquire lock for ${filePath}`);
 }
 
-/**
- * Hold an exclusive advisory lock on `filePath` for the duration of `fn` (sync). Always releases,
- * including when `fn` throws.
- */
+/** Hold an exclusive sync advisory lock on `filePath` for `fn`; always releases on exit. */
 export function withFileLockSync<T>(filePath: string, fn: () => T, options?: AtomicFileLockOptions): T {
 	if (options?.borrowedScope) {
 		const lifetime = scopeLifetimes.get(options.borrowedScope);
@@ -473,12 +359,8 @@ export function withFileLockSync<T>(filePath: string, fn: () => T, options?: Ato
 			lifetime.active = false;
 			if (synchronousScopes.get(lifetime.key) === scope) synchronousScopes.delete(lifetime.key);
 		}
-		// A lock-cleanup failure must never mask fn()'s result (or replace fn()'s own thrown error) —
-		// by this point fn() has already durably committed or failed on its own terms.
+		// Cleanup must never mask `fn()`'s outcome; retry win32 unlock so the lock dir does not stay held.
 		try {
-			// A swallowed unlock leaves the lock directory open. On Windows that outlives the
-			// rename retry and the suite cannot remove the tree. Retry the unlock, then still
-			// do not mask fn()'s result.
 			retryTransientWin32Sync(() => release());
 		} catch {
 			// best-effort cleanup; a stale lock self-expires via proper-lockfile's `stale` window
@@ -529,8 +411,7 @@ export async function withFileLock<T>(
 			}
 			try {
 				options?.signal?.throwIfAborted();
-				// A lock won after the deadline (an attempt already submitted can complete late) is released by the
-				// cleanup below without running the critical section.
+				// Release any lock won after the deadline without entering the critical section.
 				if (deadlineAt !== undefined)
 					throwIfPastDeadline(filePath, deadlineAt, "the lock was taken after the deadline");
 				return await fn();
@@ -574,13 +455,7 @@ function throwIfPastDeadline(filePath: string, deadlineAt: number, waitingFor: s
 	if (Date.now() >= deadlineAt) throw new FileLockDeadlineError(filePath, waitingFor);
 }
 
-/**
- * Take a lock held elsewhere one attempt at a time (proper-lockfile `retries: 0`), backing off as configured. Every
- * attempt, the first and each one after a backoff, starts only while `deadlineAt` allows; past it,
- * {@link FileLockDeadlineError}. Any failure other than "held" (`ELOCKED`) propagates. Its waits stay on the system
- * clock, as {@link settlesBy} does: the lock is shared across processes, so its holder, its staleness and the caller's
- * `deadlineAt` are all real time, and a session timer port could not move them.
- */
+/** Single-attempt lock loop honoring `deadlineAt` and `signal` on the real-time clock. */
 async function lockWithinLifetime(
 	filePath: string,
 	lockOptions: { lockfilePath: string | undefined; realpath: boolean; stale: number | undefined },
@@ -608,24 +483,37 @@ async function lockWithinLifetime(
 	}
 }
 
-/**
- * Write `content` to `filePath` via write-tmp-then-rename (sync); the rename is atomic on the same
- * filesystem, so a concurrent reader never observes a partially-written file. Does NOT itself lock —
- * call from inside {@link withFileLockSync} when the write follows a read that must not race another
- * writer's read+write; call standalone for an unconditional overwrite with no read step.
- */
+/** Unique sibling temporary path for write-tmp-then-rename. */
 function temporaryPath(filePath: string): string {
 	return `${filePath}.${process.pid}.${randomUUID()}.tmp`;
 }
 
-const TEMPORARY_NAME_PATTERN = /^(.+)\.\d+\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
+const TEMPORARY_NAME_PATTERN = /^(.+)\.(\d+)\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
 
-/**
- * The name of the file a temporary of {@link writeFileAtomicSync} or {@link writeFileAtomic} was staged for, undefined for
- * any other name: a writer that crashed before its rename leaves the temporary behind, and the directory's owner removes it.
- */
+/** Target file name encoded in an atomic-write temporary file name, or undefined for other names. */
 export function atomicTemporaryTarget(name: string): string | undefined {
 	return TEMPORARY_NAME_PATTERN.exec(name)?.[1];
+}
+
+/** The PID encoded in a temporary file name from {@link writeFileAtomicSync} or {@link writeFileAtomic}, if any. */
+export function atomicTemporaryOwnerPid(name: string): number | undefined {
+	const raw = TEMPORARY_NAME_PATTERN.exec(name)?.[2];
+	if (raw === undefined) return undefined;
+	const pid = Number(raw);
+	return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+}
+
+/** Flush a directory entry update to storage (best-effort no-op on Windows where directory fsync is unsupported). */
+export async function fsyncDirectory(directory: string): Promise<void> {
+	let handle: fsPromises.FileHandle | undefined;
+	try {
+		handle = await fsPromises.open(directory, "r");
+		await handle.sync();
+	} catch (error) {
+		if (process.platform !== "win32") throw error;
+	} finally {
+		await handle?.close().catch(() => {});
+	}
 }
 
 export function unreadableFilePrefix(filePath: string): string {
@@ -640,11 +528,7 @@ export function setAsideUnreadableSync(filePath: string, now: number): string {
 	return aside;
 }
 
-/**
- * The paths of a file kept by atomic writes and every file it left beside it: the file, the copies set aside under its
- * name as unreadable (`<name>.unreadable-<suffix>`) and the temporaries of its crashed writes. Empty when its directory
- * is missing; throws when the directory cannot be listed.
- */
+/** `filePath` plus its unreadable backups and crashed-write temporaries; empty if the directory is missing. */
 export function atomicFileFamily(filePath: string): string[] {
 	const [directory, name] = [dirname(filePath), basename(filePath)];
 	return readDirectoryNamesIfPresentSync(directory)
@@ -655,17 +539,7 @@ export function atomicFileFamily(filePath: string): string[] {
 		.map((entry) => join(directory, entry));
 }
 
-/**
- * Async standalone overwrites can legitimately target the same file at once. Unique temporary
- * names prevent writers from corrupting each other's staging files, but Windows still serializes
- * replacement renames internally. Letting every writer retry in lockstep creates a thundering herd
- * that can exhaust the bounded Defender/indexer retry budget even though no external process owns
- * the destination. Keep one FIFO tail per destination inside this process so each destination has
- * one writer at a time; writes to different destinations remain fully parallel. The tail is always
- * resolved and removed, including after a failed write, so one failure cannot poison later writes
- * or retain tenant paths indefinitely. File-lock queues are separate from atomic-write queues so a
- * write inside a held advisory lock never waits on itself.
- */
+/** Serialize same-path async overwrites (separate queue from advisory locks) to avoid win32 rename storms. */
 async function withSerializedAtomicWrite<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
 	return withSerializedPathOperation(pendingAtomicWriteTails, filePath, fn);
 }
@@ -691,7 +565,6 @@ export function writeFileAtomicSync(
 	filePath: string,
 	content: string,
 	options?: AtomicFileWriteOptions & {
-		flush?: boolean;
 		/** Existing private child of the destination directory. Its temporary inherits that directory's ACL. */
 		stagingDirectory?: string;
 	},
@@ -732,7 +605,12 @@ export async function writeFileAtomic(
 		let renamed = false;
 		try {
 			// `wx` makes a nonce collision harmless: never truncate another writer's temporary file.
-			await fsPromises.writeFile(tmpPath, content, { encoding: "utf-8", flag: "wx", mode: options?.mode });
+			await fsPromises.writeFile(tmpPath, content, {
+				encoding: "utf-8",
+				flag: "wx",
+				mode: options?.mode,
+				flush: options?.flush,
+			});
 			await renameWithRetry(tmpPath, filePath, options);
 			renamed = true;
 		} finally {

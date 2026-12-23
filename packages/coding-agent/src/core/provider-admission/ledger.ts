@@ -10,21 +10,9 @@ import { isPlainRecord } from "../util/value-guards.ts";
 import { splitProviderAccountKey } from "./account-key.ts";
 import { retainDirectoryWatch } from "./admission-watch.ts";
 import type { ProviderRequestLane } from "./lane-context.ts";
-import { readProviderAdmissionRecord, safeSegment } from "./record-storage.ts";
+import { pruneOrphanedAtomicTempsSync, readProviderAdmissionRecord, safeSegment } from "./record-storage.ts";
 
-/**
- * Machine-wide record of the provider requests currently in flight from every pi process on this
- * agent directory: owner sessions, their delegated workers, background lanes. One JSON file per
- * request under `state/provider-admission/`, written when the request is admitted and removed when
- * its stream settles, so counting a provider's load is one directory read and nothing has to
- * coordinate through a long-lived daemon.
- *
- * Why a file per request rather than one counter file: every process owns exactly its own entries,
- * a crash leaves entries a later reader can prove dead (their pid is gone or their heartbeat is
- * stale) and prune, and there is no read-modify-write of shared state outside the short admission
- * lock. Measured 2026-09-11 on the owner's box: no process knew what the others were sending, so
- * eight requests to one account overlapped while the owner's own turn waited behind them.
- */
+/** Machine-wide per-request ledger of in-flight provider calls under `state/provider-admission/` (one JSON file per hold). */
 
 export interface ProviderAdmissionEntry {
 	id: string;
@@ -49,10 +37,7 @@ export interface ProviderInflightCount {
 }
 
 export interface ProviderAdmissionLedgerOptions {
-	/**
-	 * The `provider-admission` port: the clock entries are stamped and judged stale on, the hold heartbeat, and the
-	 * admission gate's pauses. Defaults to the system timers.
-	 */
+	/** Timers/clock port for stamping, staleness, heartbeat, and admission pauses (defaults to system timers). */
 	timers?: TimerPort;
 	isProcessAlive?: (pid: number) => boolean;
 	pid?: number;
@@ -112,6 +97,7 @@ export class ProviderAdmissionLedger {
 	private readonly staleMs: number;
 	private readonly holds = new Map<string, () => void>();
 	private sequence = 0;
+	private prunedOnce = false;
 
 	constructor(agentDir: string, options: ProviderAdmissionLedgerOptions = {}) {
 		this.dir = providerAdmissionDir(agentDir);
@@ -124,20 +110,24 @@ export class ProviderAdmissionLedger {
 		this.staleMs = options.staleMs ?? PROVIDER_ADMISSION_STALE_MS;
 	}
 
-	/**
-	 * Register one in-flight request unconditionally. `key` is a provider account key
-	 * (`<provider>` or `<provider>#<identity>`, see account-key.ts); counting is per key.
-	 */
+	/** Register one in-flight request unconditionally under provider account `key`. */
 	acquire(key: string, lane: ProviderRequestLane): ProviderAdmissionHold {
 		this.ensureDir();
-		return this.withLock(() => this.writeHold(key, lane));
+		return this.withLock(() => {
+			if (!this.prunedOnce) this.collectLocked();
+			return this.writeHold(key, lane);
+		});
 	}
 
-	/**
-	 * Admit one request only if fewer than `limit` requests to `provider` are in flight across the
-	 * machine, deciding and registering under the same lock so two processes cannot both see the
-	 * last free slot. Returns the observed count when the request has to wait.
-	 */
+	/** Best-effort startup reap of corrupt/stale holds and dead-PID temporary files. */
+	pruneStale(): void {
+		if (!existsSync(this.dir)) return;
+		this.withLock(() => {
+			this.collectLocked();
+		});
+	}
+
+	/** Admit and register under the lock only if fewer than `limit` requests to `key` are in flight. */
 	tryAcquire(
 		key: string,
 		lane: ProviderRequestLane,
@@ -238,7 +228,7 @@ export class ProviderAdmissionLedger {
 			startedAt,
 			heartbeatAt: startedAt,
 		};
-		writeFileAtomicSync(path, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+		writeFileAtomicSync(path, `${JSON.stringify(entry)}\n`, { mode: 0o600, flush: true });
 		let released = false;
 		const heartbeat = repeatEvery(this.timers, this.heartbeatMs, () => {
 			if (released) return;
@@ -246,7 +236,7 @@ export class ProviderAdmissionLedger {
 				writeFileAtomicSync(
 					path,
 					`${JSON.stringify({ ...entry, heartbeatAt: new Date(this.now()).toISOString() })}\n`,
-					{ mode: 0o600 },
+					{ mode: 0o600, flush: true },
 				);
 			} catch {
 				// A missed heartbeat only shortens how long a crashed owner's entry survives.
@@ -280,6 +270,8 @@ export class ProviderAdmissionLedger {
 	}
 
 	private collectLocked(): ProviderAdmissionEntry[] {
+		this.prunedOnce = true;
+		pruneOrphanedAtomicTempsSync(this.dir, this.isAlive, this.pid);
 		const live: ProviderAdmissionEntry[] = [];
 		let names: string[];
 		try {
@@ -295,7 +287,11 @@ export class ProviderAdmissionLedger {
 			const entry = readProviderAdmissionRecord(path);
 			if (entry === undefined) continue;
 			if (!isEntry(entry)) {
-				rmSync(path, { force: true });
+				try {
+					rmSync(path, { force: true });
+				} catch {
+					// Best-effort cleanup of an invalid entry.
+				}
 				continue;
 			}
 			const heartbeatMs = Date.parse(entry.heartbeatAt);
@@ -309,7 +305,11 @@ export class ProviderAdmissionLedger {
 					pid: entry.pid,
 					ageMs: Number.isFinite(heartbeatMs) ? nowMs - heartbeatMs : undefined,
 				}));
-				rmSync(path, { force: true });
+				try {
+					rmSync(path, { force: true });
+				} catch {
+					// Best-effort cleanup of an abandoned entry.
+				}
 				continue;
 			}
 			live.push(entry);

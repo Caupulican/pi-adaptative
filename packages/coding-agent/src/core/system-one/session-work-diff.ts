@@ -254,23 +254,23 @@ export function createSessionWorkEvidenceJournal(getManager: () => SessionManage
 				};
 				if (existing?.baseline && !existing.diagnostic)
 					return { repositoryRoot, created: false, baselineStatus: "captured", branchAnchor };
-				if (existing?.pendingObservationIds?.length)
-					throw new Error("Complete or recover pending repository observations before baseline capture");
 				if (existing?.baseline && existing.observedMutation && canRecoverSnapshotDiagnostic(existing.diagnostic)) {
 					const recovered = await readWorkDiff(repositoryRoot, existing.baseline, undefined, options);
+					assertCurrent(branchAnchor);
+					const latest = readScope(objectiveId, repositoryRoot);
+					if (
+						!latest?.baseline ||
+						latest.baseline.revision !== existing.baseline.revision ||
+						latest.baseline.tree !== existing.baseline.tree
+					)
+						throw new Error("Repository baseline changed during evidence recovery");
+					if (latest.diagnostic === undefined)
+						return { repositoryRoot, created: false, baselineStatus: "captured", branchAnchor: anchor() };
+					if (latest.diagnostic !== existing.diagnostic)
+						throw new Error("Repository evidence changed during recovery");
 					if (!recovered.diagnostic) {
 						// The failed observation did not establish a complete path set. Recover the whole
 						// outcome against the original baseline; delivery ownership remains a separate gate.
-						assertCurrent(branchAnchor);
-						const latest = readScope(objectiveId, repositoryRoot);
-						if (
-							!latest?.baseline ||
-							latest.baseline.revision !== existing.baseline.revision ||
-							latest.baseline.tree !== existing.baseline.tree
-						)
-							throw new Error("Repository baseline changed during evidence recovery");
-						if (latest.diagnostic !== existing.diagnostic)
-							throw new Error("Repository evidence changed during recovery");
 						const { diagnostic: _diagnostic, ...withoutDiagnostic } = latest;
 						save(objectiveId, {
 							...withoutDiagnostic,
@@ -279,7 +279,11 @@ export function createSessionWorkEvidenceJournal(getManager: () => SessionManage
 						});
 						return { repositoryRoot, created: false, baselineStatus: "captured", branchAnchor: anchor() };
 					}
+					if (existing.pendingObservationIds?.length || latest.pendingObservationIds?.length)
+						return { repositoryRoot, created: false, baselineStatus: "captured", branchAnchor };
 				}
+				if (existing?.pendingObservationIds?.length)
+					throw new Error("Complete or recover pending repository observations before baseline capture");
 				if (existing?.observedMutation)
 					throw new Error("Recover the original repository baseline before further mutation");
 				const saveDiagnostic = (diagnostic: string) => {
@@ -395,8 +399,13 @@ export function createSessionWorkEvidenceJournal(getManager: () => SessionManage
 				}
 			}
 			for (const scope of read(objectiveId)) {
-				const interrupted = scope.pendingObservationIds?.filter((id) => !active.has(id));
-				if (!interrupted?.length || !scope.baseline) continue;
+				const interrupted = scope.pendingObservationIds?.filter((id) => !active.has(id)) ?? [];
+				const recoverableDiagnostic =
+					!scope.pendingObservationIds?.length &&
+					scope.observedMutation === true &&
+					scope.diagnostic !== undefined &&
+					canRecoverSnapshotDiagnostic(scope.diagnostic);
+				if ((!interrupted.length && !recoverableDiagnostic) || !scope.baseline) continue;
 				const outcome = await readWorkDiff(scope.repositoryRoot, scope.baseline, undefined, options);
 				assertCurrent(branchAnchor);
 				if (outcome.diagnostic) continue;

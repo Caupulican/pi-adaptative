@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { asRecord } from "@caupulican/pi-ai/value-guards";
-import { CHOICE_ACT, choiceProbability } from "../kernel/decision/thresholds.ts";
+import { CHOICE_ACT, CHOICE_RUNNER_UP_MARGIN, choiceAct, choiceProbability } from "../kernel/decision/thresholds.ts";
 import type { AgentMessage, BeforeToolCallResult } from "../kernel/index.ts";
 import {
 	MAX_OPTIONAL_TOOL_INTENT_TOOLS,
@@ -159,7 +159,7 @@ export function readOptionalToolIntent(value: unknown): OptionalToolIntent | und
  * passes its configured value; this default is the same number, not a second owner of it.
  */
 export const DEFAULT_INTENT_CONFIDENCE_FLOOR = DEFAULT_SYSTEM_ONE_CONFIG.thresholds.choice.hard_gate_auto_confidence;
-const TASK_RELATION_FLOOR = CHOICE_ACT.route.minProbability;
+const TASK_RELATION_FLOOR = CHOICE_ACT.reversible.minProbability;
 const TASK_RELATIONS = ["continue", "replace", "end", "uncertain"];
 const TOOL_DECISIONS = ["request", "revoke", "unchanged", "uncertain"];
 
@@ -181,13 +181,20 @@ export function optionalToolRelationAsked(context: Pick<OptionalToolRequestConte
  * The floor is checked once at this intent owner, on P(the chosen option): a Choice's `confidence` is only a
  * transform of its top probability. Malformed choices are not semantic approval.
  */
-function intentChoice(answer: unknown, allowed: readonly string[], floor: number): string | undefined {
+function intentChoice(
+	answer: unknown,
+	allowed: readonly string[],
+	floor: number,
+	minMargin?: number,
+): string | undefined {
 	if (!isRecordObject(answer)) return undefined;
 	const choice = answer.choice;
+	if (typeof choice !== "string" || !allowed.includes(choice)) return undefined;
+	if (minMargin !== undefined) {
+		return choiceAct(answer, choice, "reversible", { minMargin }) === "act" ? choice : undefined;
+	}
 	const probability = choiceProbability(answer);
-	return typeof choice === "string" && allowed.includes(choice) && probability !== undefined && probability >= floor
-		? choice
-		: undefined;
+	return probability !== undefined && probability >= floor ? choice : undefined;
 }
 
 /** What the evaluator answered and whether the intent owner accepted it, one line per question. */
@@ -196,17 +203,21 @@ function describeJudgment(
 	answer: unknown,
 	allowed: readonly string[],
 	floor: number,
+	minMargin?: number,
 ): {
 	question: string;
 	uncertain: boolean;
 	text: string;
 } {
 	const value = asRecord(answer) ?? {};
-	const accepted = intentChoice(answer, allowed, floor);
+	const accepted = intentChoice(answer, allowed, floor, minMargin);
 	const probability = choiceProbability(answer);
 	const confidence = probability === undefined ? "missing" : probability.toFixed(3);
 	const choice = typeof value.choice === "string" ? value.choice : "missing";
-	const verdict = accepted === undefined ? `rejected (floor ${floor})` : "accepted";
+	const verdict =
+		accepted === undefined
+			? `rejected (floor ${floor}${minMargin !== undefined ? `, margin ${minMargin}` : ""})`
+			: "accepted";
 	return {
 		question,
 		uncertain: accepted === undefined || accepted === "uncertain",
@@ -222,7 +233,15 @@ export function traceOptionalToolJudgments(
 ): { question: string; uncertain: boolean; text: string }[] {
 	return [
 		...(optionalToolRelationAsked(context)
-			? [describeJudgment("optional_tool_task", answers.optional_tool_task, TASK_RELATIONS, TASK_RELATION_FLOOR)]
+			? [
+					describeJudgment(
+						"optional_tool_task",
+						answers.optional_tool_task,
+						TASK_RELATIONS,
+						TASK_RELATION_FLOOR,
+						CHOICE_RUNNER_UP_MARGIN,
+					),
+				]
 			: []),
 		...context.candidates.map((candidate, index) => {
 			const trace = describeJudgment(
@@ -243,7 +262,7 @@ export function optionalToolIntentFromAnswers(
 	floor: number = DEFAULT_INTENT_CONFIDENCE_FLOOR,
 ): OptionalToolIntent {
 	const relation = optionalToolRelationAsked(context)
-		? intentChoice(answers.optional_tool_task, TASK_RELATIONS, TASK_RELATION_FLOOR)
+		? intentChoice(answers.optional_tool_task, TASK_RELATIONS, TASK_RELATION_FLOOR, CHOICE_RUNNER_UP_MARGIN)
 		: "replace";
 	const unresolved: OptionalToolIntent = {
 		version: 1,

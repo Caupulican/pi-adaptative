@@ -84,10 +84,18 @@ const FORBIDDEN_DIRECTIVES: readonly DirectiveMatcher[] = [
 /** Pace directives: they add the preferred practices rather than forbidding a named one. */
 const FAST_PACE_PATTERNS: readonly RegExp[] = [
 	/\bfast[-\s]?pac(?:e|ed|ing)\b/i,
-	/\b(?:move|go|work|iterate|ship)\s+fast\b/i,
+	/\b(?:mov(?:e|ing)|go|work|iterate|ship)\s+fast\b/i,
 	/\bfast\s+iteration\b/i,
 	/\bquick(?:ly)?\s+(?:iterate|iteration|turnaround)\b/i,
 ];
+
+/** Explicit fast-pace workflow directives that stand on their own without another forbidden clause. */
+const EXPLICIT_FAST_PACE_RULE_RE =
+	/\bfast[-\s]?pac(?:e|ed)\s+(?:only|mode|workflow|dev(?:elopment)?|coding|iteration)\b/i;
+
+/** Validation/verification-cost context that grounds a pace phrase as a development-process rule (excludes bare `build`). */
+const VALIDATION_PACE_CONTEXT_RE =
+	/\b(?:tdd|tests?|suites?|vitest|jest|pytest|typecheck|tsc|lint|biome|compile|ci|repo(?:sitory)?\s+gates?|gates?|validation|verification|per[-\s]?edit|focused\s+checks?|targeted\s+checks?|full\s+check|npm\s+run\s+check)\b/i;
 
 /** Escalators: the owner saying this is not optional. */
 const MANDATORY_PATTERNS: readonly RegExp[] = [
@@ -125,7 +133,9 @@ export function normalizeOwnerRule(text: string, sourceMessageId?: string): Owne
 	for (const directive of FORBIDDEN_DIRECTIVES) {
 		if (directive.patterns.some((pattern) => pattern.test(original))) forbid.push(directive.practice);
 	}
-	const fastPaced = FAST_PACE_PATTERNS.some((pattern) => pattern.test(original));
+	const fastPaced =
+		FAST_PACE_PATTERNS.some((pattern) => pattern.test(original)) &&
+		(forbid.length > 0 || EXPLICIT_FAST_PACE_RULE_RE.test(original) || VALIDATION_PACE_CONTEXT_RE.test(original));
 	if (fastPaced) {
 		// A fast-pace directive is a statement about validation cost per edit; the practices it rules
 		// out are exactly the per-edit expensive gates.

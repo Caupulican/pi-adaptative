@@ -104,11 +104,7 @@ export function githubWatchSubject(source: GithubWatchSource): string {
 	return `release:${source.repo?.toLowerCase() ?? ""}:${source.tag}`;
 }
 
-/**
- * Why the first failed job of a failed attempt could not be read: no reader of GitHub is offered here (`no-reader`), the
- * session no longer holds the attempt's identity (`attempt-gone`), or GitHub's read of its jobs failed (`read-failed`).
- * A sentence words the reason in its own language; `detail`, the failed call's own error, is data as a job's name is.
- */
+/** Reason the first failed job of a failed attempt could not be read (`detail` carries the raw error). */
 export const GITHUB_JOB_UNREAD_REASONS = ["no-reader", "attempt-gone", "read-failed"] as const;
 export type GithubJobUnreadReason = (typeof GITHUB_JOB_UNREAD_REASONS)[number];
 
@@ -117,29 +113,21 @@ export interface GithubJobUnread {
 	readonly detail?: string;
 }
 
-/**
- * What a typed source was last seen as: `pending` while the run is queued or running or the release is not published,
- * `done` once it completed or was published. `status` and `conclusion` are GitHub's own words.
- */
+/** Last observed state of a typed GitHub source (`status`/`conclusion` are GitHub's own words). */
 export interface GithubWatchResult {
 	readonly state: "pending" | "done";
 	readonly status: string;
 	readonly conclusion?: string;
 	readonly failedJob?: string;
-	/** Why the first failed job of a failed attempt could not be read, when it could not: the result is told without it. */
+	/** Reason the first failed job could not be read, when unavailable. */
 	readonly failedJobUnread?: GithubJobUnread;
 	readonly url?: string;
-	/** The run (and its attempt) the result is of; a release has none. */
+	/** Run id and attempt number (absent for releases). */
 	readonly runId?: number;
 	readonly runAttempt?: number;
-	/** When it was read, on the session's routines clock (stamped by the service, never by the reader). */
+	/** Observation time on the session's routines clock (stamped by the service). */
 	readonly observedAt: number;
-	/**
-	 * When a done result came about, on the session's routines clock (the clock of its watch's `expiresAt`), when the
-	 * reading said: GitHub's own time of it (a completed run's `updated_at`, the run's last change, which its completion
-	 * is; a release's `published_at`) placed there by its age at the reading ({@link GithubWatchReading}), so no clock of
-	 * this machine is compared with GitHub's. A watch fires on a result done by its end time though read after it.
-	 */
+	/** Completion time on the routines clock, placed via GitHub age so local and remote clocks are never compared. */
 	readonly doneAt?: number;
 }
 
@@ -256,10 +244,7 @@ export const RELEASE_STATUS = {
 
 type GithubWatchWords = InterfaceText["chat"]["watch"]["github"];
 
-/**
- * What a typed source waits on, in `words`: the model's (`englishText()`) or the owner's (`interfaceText()`), one
- * sentence for both.
- */
+/** What a typed source waits on, formatted in `words` (model or owner language). */
 export function describeGithubWatchSource(source: GithubWatchSource, words: GithubWatchWords): string {
 	if (source.type === "github_run") return words.run(source.runId, source.repo);
 	if (source.type === "ci") return words.ci(source.sha.slice(0, SHORT_SHA_CHARS));
@@ -276,10 +261,7 @@ export function describeSessionWatchSource(
 		: describeWatchCondition(source, words);
 }
 
-/**
- * What a done result says, in `words`: the run's conclusion and first failed job (or why that job could not be read, its
- * reason in `words` and a failed call's error as data), or the published release.
- */
+/** Format a done result in `words`: run conclusion/failed job or published release. */
 export function describeGithubWatchResult(
 	source: GithubWatchSource,
 	result: GithubWatchResult,
@@ -297,10 +279,7 @@ export function describeGithubWatchResult(
 	);
 }
 
-/**
- * Whether the checkout's CI workflow runs for a pushed commit: `none` only when the workflow's triggers settle it,
- * `unknown` (with why) when they do not or could not be read.
- */
+/** Whether the checkout's CI workflow triggers on a pushed commit. */
 export type CiPushVerdict =
 	| { readonly verdict: "runs" }
 	| { readonly verdict: "none"; readonly why: string }
@@ -312,43 +291,39 @@ export interface CiPushTriggers {
 	runsOnPush(push: { readonly sha: string; readonly ref: string }, signal: AbortSignal): Promise<CiPushVerdict>;
 }
 
+/** Host-verified metadata about a GitHub Actions workflow run, bounded for System One judgments. */
+export interface GithubRunMetadata {
+	readonly name?: string;
+	readonly displayTitle?: string;
+	readonly headBranch?: string;
+	readonly headSha?: string;
+	readonly event?: string;
+	readonly workflowPath?: string;
+	readonly status?: string;
+}
+
 /** Read access to GitHub for the session's typed watches; the host supplies it (core never starts a process). */
 export interface GithubWatchReader {
-	/**
-	 * The runs and releases of one repository (`repo` absent: the checkout's) the session waits on, read together: one
-	 * reading per source, in order. A read that fails as a whole rejects.
-	 */
+	/** Optional host lookup of bounded run metadata for watch-binding admission; fail-soft undefined on error. */
+	inspectRun?(repo: string, runId: number, signal: AbortSignal): Promise<GithubRunMetadata | undefined>;
+	/** Batch-observe runs and releases for one repository (checkout when `repo` is omitted), in order. */
 	observe(
 		repo: string | undefined,
 		sources: readonly GithubPolledSource[],
 		signal: AbortSignal,
 	): Promise<readonly GithubWatchReading[]>;
-	/**
-	 * The CI of a commit read straight from GitHub: the newest run of the checkout's CI workflow on `sha` (pending while
-	 * none is listed). A `ci` watch is read so once its end time passed, since the CI source's stream says no time.
-	 * `carried`, the completed attempt the watch already carries, is read again with its time (`carried` of the
-	 * reading) when the newest run is another attempt, so the watch is judged on when it was done.
-	 */
+	/** Observe the newest CI workflow run for `sha` (plus `carried` attempt timing when another attempt is current). */
 	observeCi(sha: string, carried: GithubRunAttempt | undefined, signal: AbortSignal): Promise<GithubWatchReading>;
 	/** The first failed job of a failed CI attempt. */
 	failedCiJob(identity: CiAttemptIdentity, signal: AbortSignal): Promise<string | undefined>;
-	/**
-	 * The runs of one repository (`repo` absent: the checkout's) GitHub created since `since`, the newest first, at most one
-	 * listing's worth; `narrow` keeps one workflow's, one branch's or one event's. `since` is an instant on the process's
-	 * monotonic clock (`monotonicNow`); the reader places it on GitHub's own clock (GitHub's time read from its response,
-	 * less the monotonic time elapsed since), so no clock of this machine is compared with GitHub's creation times, and a
-	 * run created after `since` is never left out.
-	 */
+	/** Runs created since monotonic instant `since` (placed on GitHub's clock), newest first. */
 	runsCreatedSince(
 		repo: string | undefined,
 		since: number,
 		narrow: GithubRunNarrowing,
 		signal: AbortSignal,
 	): Promise<readonly GithubCreatedRun[]>;
-	/**
-	 * Whether GitHub created the release of `tag` before `since` (a monotonic instant, placed on GitHub's clock as
-	 * {@link runsCreatedSince} places it); false while there is none.
-	 */
+	/** True if the release of `tag` existed before monotonic instant `since` on GitHub's clock. */
 	releasedBefore(repo: string | undefined, tag: string, since: number, signal: AbortSignal): Promise<boolean>;
 }
 
@@ -366,17 +341,10 @@ export interface GithubCreatedRun {
 	readonly createdAt: number;
 }
 
-/**
- * What a reader saw of a source, without the times only the session's routines clock gives it: the service stamps when it
- * was seen (`observedAt`) and places when it was done (`doneAt`), so every result a watch compares is on one clock.
- */
+/** Reader observation without routines-clock timestamps (`observedAt`/`doneAt`). */
 export type GithubWatchSeen = Omit<GithubWatchResult, "observedAt" | "doneAt">;
 
-/**
- * One result a reading saw. `doneAgoMs` is how long before the reading was returned a done result came about, measured on
- * GitHub's clock (its response's `Date` less the result's own time, plus the monotonic time since that response); the
- * service places it on its routines clock as `GithubWatchResult.doneAt`.
- */
+/** Sighting paired with GitHub-clock age (`doneAgoMs`) so the service stamps `doneAt` on the routines clock. */
 export interface GithubWatchSighting {
 	readonly result: GithubWatchSeen;
 	readonly doneAgoMs?: number;
@@ -388,19 +356,12 @@ export interface GithubRunAttempt {
 	readonly runAttempt: number;
 }
 
-/**
- * One source's reading: what it was seen as, or why it could not be read. `carried` is the completed attempt the watch
- * already carried, read again with its time by a deadline read that found another attempt current
- * ({@link GithubWatchReader.observeCi}).
- */
+/** One source's reading (optionally carrying a re-timed completed attempt) or failure reason. */
 export type GithubWatchReading =
 	| (GithubWatchSighting & { readonly ok: true; readonly carried?: GithubWatchSighting })
 	| { readonly ok: false; readonly reason: string };
 
-/**
- * Whether a fired `ci` watch's failure still owes the read of its failed job: a reading that already carries the job,
- * or why it could not be read, owes none, so the job is read once.
- */
+/** True when a fired `ci` failure still owes a single failed-job lookup. */
 export function owesFailedJobRead(conditionType: string, result: GithubWatchResult): boolean {
 	return (
 		conditionType === "ci" &&
@@ -411,14 +372,7 @@ export function owesFailedJobRead(conditionType: string, result: GithubWatchResu
 	);
 }
 
-/**
- * What one reading makes of a typed watch ending at `expiresAt` that carries `held` (its last result), read at `nowMs`
- * on the routines clock: the result it fires on, the one it records, or none new (`unchanged`, the same result as
- * `held`). A done result fires when it was read before the end time or came about by it. A pending reading never
- * displaces a completed attempt the watch carries (a rerun that started after it, or a listing that does not show it
- * yet): the watch keeps it, and fires on it when the reading timed it by the end time (`carried`, the same attempt read
- * again), so a result done in time is never told as timed out.
- */
+/** Decide whether a reading fires, records, or leaves a typed watch unchanged on the routines clock. */
 export function githubReadingOutcome(
 	expiresAt: number,
 	held: GithubWatchResult | undefined,

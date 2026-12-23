@@ -9,6 +9,9 @@ import { CodeModeLimitError, CodeModeRuntimeError } from "./limits.ts";
 import { scriptString } from "./native-bounds.ts";
 
 const MAX_CODEC_BYTES = 8 * 1024;
+const MAX_BASE64_BYTES = 512 * 1024;
+const MAX_BASE64_ENCODED_CHARS = Math.ceil(MAX_BASE64_BYTES / 3) * 4;
+const BASE64_BODY_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 const DIFF_OPTIONS = { timeout: 50, maxEditLength: 512 };
 
 function codecText(value: unknown, budget: BuiltinsBudget, kind: "codec" | "digest" = "codec"): string {
@@ -80,5 +83,35 @@ export function installCodecBuiltins(
 	globals.shQuote = makeHostFn("shQuote", (_self, args) => {
 		const input = codecText(args[0], budget, "digest");
 		return budget.trackString(`'${input.replace(/'/g, "'\\''")}'`);
+	});
+	globals.btoa = makeHostFn("btoa", (_self, args) => {
+		const input = budget.trackString(scriptString(args[0], budget));
+		if (input.length > MAX_BASE64_BYTES) throw new CodeModeLimitError("btoa input exceeds 512 KiB");
+		budget.trackWork(input.length + 1);
+		for (let i = 0; i < input.length; i++) {
+			if (input.charCodeAt(i) > 0xff) {
+				throw new CodeModeRuntimeError(
+					"btoa accepts Latin-1 (byte) strings only; encode Unicode with encodeURIComponent first.",
+				);
+			}
+		}
+		return budget.trackString(Buffer.from(input, "latin1").toString("base64"));
+	});
+	globals.atob = makeHostFn("atob", (_self, args) => {
+		const raw = budget.trackString(scriptString(args[0], budget));
+		budget.trackWork(raw.length + 1);
+		const cleaned = raw.replace(/[\t\n\f\r ]+/g, "");
+		if (cleaned.length > MAX_BASE64_ENCODED_CHARS) throw new CodeModeLimitError("atob input exceeds 512 KiB");
+		if (
+			cleaned.length % 4 === 1 ||
+			!BASE64_BODY_RE.test(cleaned) ||
+			(cleaned.endsWith("=") && cleaned.length % 4 !== 0)
+		) {
+			throw new CodeModeRuntimeError("Invalid base64 string for atob");
+		}
+		const decoded = Buffer.from(cleaned, "base64");
+		if (decoded.length > MAX_BASE64_BYTES) throw new CodeModeLimitError("atob output exceeds 512 KiB");
+		budget.trackWork(decoded.length + 1);
+		return budget.trackString(decoded.toString("latin1"));
 	});
 }

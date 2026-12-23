@@ -25,19 +25,12 @@ import type { IcmTurnCoordinator, IcmTurnHandle } from "./continuous-chat-turn-c
 
 export const CONTINUOUS_CHAT_VIEW_CUSTOM_TYPE = "continuous_chat_view";
 export const CONTINUOUS_CHAT_STATE_CUSTOM_TYPE = "continuous_chat_state";
-
-/** Lines per view block. The cache boundary sits on the last whole block. */
 const VIEW_BLOCK_LINES = 4;
 const VIEW_CLOSING_TAG = "</chat>";
-
-/** The running turn, with the live state fixed for its whole duration. */
 export interface ContinuousChatProjectionSource extends Partial<ProviderHistoryRetentionSource> {
 	current(): { handle: IcmTurnHandle; stateText: string } | undefined;
-	/** A new turn rebuilt its frame, or the active turn reached a proven optional-history limit. */
 	onTurnFrameRebuilt?(reason: string, target?: CustodyTarget): void;
 }
-
-/** The turn's live state: its start instant in RFC 3339. Fixed per turn, so every plan of the turn stays current. */
 export function renderContinuousChatTurnState(handle: Pick<IcmTurnHandle, "startedAt">): string {
 	return `Current time: ${new Date(handle.startedAt).toISOString()}`;
 }
@@ -76,10 +69,7 @@ export function renderContinuousChatViewBlocks(view: string, cache: ContinuousCh
 	return blocks;
 }
 
-/** Which ICM projection owns the provider wire: the running chat, or the block installed while the chat is unavailable. Absent when no ICM projection is installed, so the session's own history rides the wire. */
 export type ContinuousChatWire = { kind: "chat" } | { kind: "blocked"; reason: string };
-
-/** Blocks every provider request while ICM is selected but its required chat is unavailable. */
 export function createBlockedContinuousChatPlanWrapper(
 	reason: string,
 ): (base: AgentContextPlanFn) => AgentContextPlanFn {
@@ -88,8 +78,6 @@ export function createBlockedContinuousChatPlanWrapper(
 		throw new Error(message);
 	};
 }
-
-/** The frame every request of a turn opens with: the turn view, then the turn's live state. Both carry the turn's start instant as their timestamp. */
 export function continuousChatFrameMessages(
 	handle: Pick<IcmTurnHandle, "boundary" | "startedAt">,
 	stateText: string,
@@ -116,13 +104,10 @@ function continuousChatViewFrameMessages(
 	];
 }
 
-/** The projection and turns a dashboard reads to measure what a request carries under ICM. */
 export interface ContinuousChatRequestSource {
 	wire: ContinuousChatWire | undefined;
 	host: { turns: Pick<IcmTurnCoordinator, "current" | "birthView"> } | undefined;
 }
-
-/** What a request carries under ICM, split for measurement: the frame (including an accepted retained prefix when present) and the running turn's own messages. Between turns no request is sent; the split then previews the next turn, which opens with the latest pinned view and no messages of its own. Absent when no chat projection owns the wire, so the session's own history is what a request carries. */
 export function splitContinuousChatRequest(
 	source: ContinuousChatRequestSource,
 	messages: readonly AgentMessage[],
@@ -151,7 +136,6 @@ export function splitContinuousChatRequest(
 	};
 }
 
-/** Messages used for rule-delivery deduplication. A retained frame can carry earlier tool results and their rule IDs. */
 export function continuousChatRequestHistory(
 	source: ContinuousChatRequestSource,
 	messages: readonly AgentMessage[],
@@ -159,8 +143,6 @@ export function continuousChatRequestHistory(
 	const split = splitContinuousChatRequest(source, messages);
 	return split ? [...split.frame, ...split.own] : messages;
 }
-
-/** Where the running turn's own messages begin in the planned history. Before any compaction that is the turn's start message. A continuation that resumed at a compaction summary did not apply it: that summary is pre-turn history the view already carries, so the turn's own messages begin right after it (an index past the end while the turn has none yet). After a host compaction scoped to this turn, the start may be summarized away, so the turn begins at that checkpoint's summary, or at the start entry the checkpoint kept directly before it. Throws rather than guess. */
 export function resolveContinuousChatTurnStart(
 	handle: IcmTurnHandle,
 	messages: readonly AgentMessage[],
@@ -192,14 +174,11 @@ export function resolveContinuousChatTurnStart(
 	};
 }
 
-/** The frame a turn's requests carry: the carried head and view the turn's first request noted, else the view and state alone (before that request). One source for the dashboard and the context audit, so both show what the wire carries. */
 function turnFrame(turn: IcmTurnHandle): AgentMessage[] {
 	return turn.frame === undefined
 		? continuousChatFrameMessages(turn, renderContinuousChatTurnState(turn))
 		: [...turn.frame];
 }
-
-/** The running turn as the context audit shows it: its frame, and the session entry its own messages begin at in `messages` (`getEntryId` reads a persisted message's entry), or why that entry is not known. */
 export function continuousChatTurnAudit(
 	turn: IcmTurnHandle,
 	messages: readonly AgentMessage[],
@@ -236,7 +215,6 @@ function turnStartIndex(handle: IcmTurnHandle, messages: readonly AgentMessage[]
 	return resolved.index;
 }
 
-/** A turn's carried head: the records its first request carried (what reconciliation holds) and their wire form. */
 interface CarriedTurnHead {
 	readonly handle: IcmTurnHandle;
 	readonly records: readonly AgentMessage[];
@@ -246,20 +224,14 @@ interface CarriedTurnHead {
 	readonly model: Parameters<AgentContextPlanFn>[0]["model"];
 	readonly account: string | undefined;
 }
-
-/** Whether a record is the path-alias legend, the record a carried head ends with when a frame legend exists. */
 function isFrameLegend(message: AgentMessage): boolean {
 	return message.role === "custom" && message.customType === PATH_ALIAS_LEGEND_CUSTOM_TYPE;
 }
-
-/** The frame legend's text as the blocks already sent. Text that extends them adds one block holding its new suffix; any other text starts over. The frame text is append-only, so a turn that grows the legend leaves every block sent before byte-identical. */
 function legendBatches(sent: readonly string[], text: string): string[] {
 	const joined = sent.join("");
 	if (text === joined) return [...sent];
 	return text.startsWith(joined) ? [...sent, text.slice(joined.length)] : [text];
 }
-
-/** The wire form of a carried head. Every record but the last is sent as reconciliation holds it. The last one carries the cache boundary on its last block: a frame legend is sent as `legendBlocks` (one text block per append batch, so a block sent before stays byte-identical as the legend grows, and the previous turn's breakpoint still prefix-matches), any other record as one block. */
 function carriedHeadWire(records: readonly AgentMessage[], legendBlocks: readonly string[]): AgentMessage[] {
 	const last = records.at(-1);
 	if (last === undefined) return [];
@@ -276,7 +248,7 @@ function carriedHeadWire(records: readonly AgentMessage[], legendBlocks: readonl
 export function createContinuousChatPlanWrapper(
 	source: ContinuousChatProjectionSource,
 ): (base: AgentContextPlanFn) => AgentContextPlanFn {
-	// One frame per turn and state: every tool-loop request of the turn carries the same messages, byte for byte.
+	// Reused frame per turn+state keeps every tool-loop request byte-identical.
 	let frame: { handle: IcmTurnHandle; stateText: string; messages: AgentMessage[] } | undefined;
 	const frameFor = (handle: IcmTurnHandle, stateText: string): AgentMessage[] => {
 		if (frame?.handle === handle && frame.stateText === stateText) return frame.messages;
@@ -286,9 +258,7 @@ export function createContinuousChatPlanWrapper(
 		frame = { handle, stateText, messages };
 		return frame.messages;
 	};
-	// The frame legend's text as the blocks sent so far, across turns (see `legendBatches`).
 	let legendSent: readonly string[] = [];
-	// The running turn's carried head, memoized on its first request.
 	let carried: CarriedTurnHead | undefined;
 	let lastCommittedTurnHandle: IcmTurnHandle | undefined;
 	const retention = source.proveContinuation
@@ -308,10 +278,7 @@ export function createContinuousChatPlanWrapper(
 		const { handle, stateText } = current;
 		const compaction = handle.latestCompaction;
 		const startIndex = turnStartIndex(handle, request.messages);
-		// The turn's messages, untransformed: the durable form transient records were committed in.
-		// Only the running turn is handed to the base planner so context GC, path aliasing, prompt
-		// enforcement, and transient-cleared checks never inspect or rewrite pre-turn durable history
-		// that `<chat>` already replaced.
+		// Only the running turn goes to the base planner so pre-turn history replaced by `<chat>` is untouched.
 		const turnMessages = request.messages.slice(startIndex);
 		// A summary is pre-turn history unless this turn applied it: only the turn's own checkpoints may ride the wire.
 		const foreignSummary = turnMessages.find(
@@ -325,9 +292,7 @@ export function createContinuousChatPlanWrapper(
 			);
 		}
 		const sentPrefixCount = Math.max(0, request.sentPrefixCount - startIndex);
-		// The frame leads the wire: the base plan reads it to learn what the model sees (the legend names every alias the
-		// turn view, state or carried head mentions), never to rewrite it. The same frame objects ride every request of the
-		// turn and state, so what a reader derives from them is computed once.
+		// Frame leads the wire read-only so legend covers view/state/head aliases; reused objects keep caches hot.
 		const frameMessages = frameFor(handle, stateText);
 		const priorHead = carried;
 		const memoized = priorHead?.handle === handle ? priorHead : undefined;
@@ -384,8 +349,7 @@ export function createContinuousChatPlanWrapper(
 			return now?.handle === handle && now.stateText === stateText && handle.latestCompaction === compaction;
 		};
 		const freshFrame = [...head.wire, ...frameMessages];
-		// These existing records are visible to cold requests and reconciliation. The history
-		// window drops identical replay rows when it can retain the already delivered prefix.
+		// Cold requests and reconciliation see replay rows; retention drops duplicates when keeping prefix.
 		const body =
 			head.skillReplay.length === 0
 				? plan.messages
@@ -517,7 +481,6 @@ export function createContinuousChatPlanWrapper(
 	};
 }
 
-/** Capture only the current projected messages and the durable objects they came from. */
 function captureTurnDependencies(
 	messages: readonly AgentMessage[],
 	source: ((message: AgentMessage) => AgentMessage) | undefined,
@@ -533,7 +496,6 @@ function captureTurnDependencies(
 	return dependencies;
 }
 
-/** The text a carried record holds: its string content (`transientRecordMessageOf` builds it so). */
 function carriedText(message: AgentMessage): string {
 	if (message.role !== "custom" || typeof message.content !== "string") {
 		throw new TypeError("A carried record holds its text as string content.");

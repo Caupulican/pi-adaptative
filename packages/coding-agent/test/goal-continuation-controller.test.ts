@@ -1,6 +1,8 @@
 import { expect, it } from "vitest";
 import { requirementKey } from "../src/core/goals/goal-acceptance.ts";
 import { evaluateGoalContinuation } from "../src/core/goals/goal-continuation-controller.ts";
+import { hardStallStopTurns } from "../src/core/goals/goal-continuation-defaults.ts";
+import { GoalOutsideWait } from "../src/core/goals/goal-outside-wait.ts";
 import { applyGoalEvent, createGoalState } from "../src/core/goals/goal-state.ts";
 import { applyGoalAction } from "../src/core/goals/goal-tool-core.ts";
 import { projectSessionWorkState } from "../src/core/orchestration/work-state-projection.ts";
@@ -190,4 +192,115 @@ it("keeps lifecycle, identity and lane sync decisions ahead of live waits", () =
 		reasonCode: "lane_sync_required",
 		syncRequirementIds: ["open"],
 	});
+});
+
+it("waits on a live unbound watch covering outside requirements and propagates dependencies", () => {
+	let state = createGoalState({ goalId: "goal", userGoal: "Ship release", now });
+	state = applyGoalEvent(state, { type: "add_requirement", id: "ci", text: "Wait for CI", now });
+	state = applyGoalEvent(state, {
+		type: "add_requirement",
+		id: "deploy",
+		text: "Deploy after CI",
+		dependencies: ["ci"],
+		now,
+	});
+	expect(
+		evaluateGoalContinuation({
+			state,
+			settings,
+			now,
+			sessionWatchLive: true,
+			sessionWatchRemainingMs: 2500,
+			outsideWaitRequirementIds: ["ci"],
+		}),
+	).toMatchObject({
+		action: "waiting",
+		reasonCode: "watch_in_flight",
+		resumeAt: "2026-01-01T00:00:02.500Z",
+	});
+	const withLocal = applyGoalEvent(state, { type: "add_requirement", id: "docs", text: "Update docs", now });
+	expect(
+		evaluateGoalContinuation({
+			state: withLocal,
+			settings,
+			now,
+			sessionWatchLive: true,
+			sessionWatchRemainingMs: 2500,
+			outsideWaitRequirementIds: ["ci"],
+		}),
+	).toMatchObject({
+		action: "continue",
+		reasonCode: "goal_active",
+	});
+});
+
+it("escalates to stall_recovery_exhausted after grace turns while live waits still win", () => {
+	expect(hardStallStopTurns(0)).toBe(0);
+	expect(hardStallStopTurns(3)).toBe(6);
+	expect(hardStallStopTurns(20)).toBe(23);
+	const base = createGoalState({ goalId: "goal", userGoal: "Finish", now });
+	const withReq = applyGoalEvent(base, { type: "add_requirement", id: "r1", text: "Work", now });
+	expect(evaluateGoalContinuation({ state: { ...withReq, stallTurns: 3 }, settings })).toMatchObject({
+		action: "continue",
+		reasonCode: "stall_limit_reached",
+	});
+	expect(evaluateGoalContinuation({ state: { ...withReq, stallTurns: 6 }, settings })).toMatchObject({
+		action: "ask-user",
+		reasonCode: "stall_recovery_exhausted",
+	});
+	expect(
+		evaluateGoalContinuation({
+			state: { ...withReq, stallTurns: 6 },
+			settings,
+			now,
+			boundWatches: [
+				{
+					requirementId: "r1",
+					definitionKey: requirementKey(withReq.requirements[0]!),
+					watchId: "w1",
+					status: "live",
+					remainingMs: 1000,
+				},
+			],
+		}),
+	).toMatchObject({
+		action: "waiting",
+		reasonCode: "watch_in_flight",
+	});
+});
+
+it("includes goal_objective in GoalOutsideWait.scheduleCheck when distinct from requirement text", async () => {
+	const state = applyGoalEvent(createGoalState({ goalId: "g", userGoal: "Release v2", now }), {
+		type: "add_requirement",
+		id: "r1",
+		text: "Wait for publish workflow",
+		now,
+	});
+	const captured: Array<Record<string, unknown>> = [];
+	const saved: unknown[] = [];
+	const waiter = new GoalOutsideWait({
+		engine: () =>
+			({
+				evaluate: async (_program: unknown, inputs: Record<string, unknown>) => {
+					captured.push(inputs);
+					return {
+						answers: {
+							waits_on_outside_state: { value: "yes", probabilities: { yes: 0.95, no: 0.05 } },
+							requirement_evidence_sufficient: { value: "yes", probabilities: { yes: 0.8, no: 0.2 } },
+						},
+					};
+				},
+			}) as never,
+		goal: () => state,
+		linked: () => new Set(),
+		saved: () => saved as never,
+		save: (j) => saved.push(j),
+		now: () => 1,
+		warn: () => {},
+		isDisposed: () => false,
+	});
+	waiter.scheduleCheck();
+	await waiter.stop();
+	expect(captured).toHaveLength(1);
+	expect(String(captured[0]?.goal_objective)).toContain("Release v2");
 });

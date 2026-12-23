@@ -89,20 +89,18 @@ export interface CiHostRuntimeOptions {
 	/** This session's GitHub listeners; collection serves the union of every consumer's recorded ones. */
 	readonly getGithubInterests?: () => readonly GithubThreadInterest[];
 	readonly subscribeGithubInterests?: (listener: () => void) => () => void;
-	/**
-	 * Offers this source's read-only failure evidence (failed jobs and steps, the redacted end of a failed job's log) to
-	 * the session while the source runs; the returned function withdraws it.
-	 */
+	/** Registers this source's read-only failure-evidence reader while active; returns withdraw callback. */
 	readonly provideFailureEvidence?: (reader: CiFailureEvidenceReader) => () => void;
 	/** Variables only the default provider's gh commands carry (the away host's gh tokens). */
 	readonly commandCredentials?: Readonly<Record<string, string>>;
-	/**
-	 * `away-host`: this source follows a closed session's events with that session's consumer. Its activation yields to
-	 * the session's claim, and it keeps the session's recorded GitHub listeners instead of recording its own.
-	 */
+	/** `away-host` yields to a session's claim and keeps the session's recorded GitHub listeners. */
 	readonly role?: CiConsumerRole;
 	/** Called once when an away activation finds the consumer held by a session: the source has stopped following. */
 	readonly onHeld?: () => void;
+	/** Connection-notice scope; defaults to `"ci"`. Multi-repo children isolate per repository. */
+	readonly connectionScope?: string;
+	/** Suppress owner-facing `waiting` notices when unreachable without active demand. */
+	readonly suppressPassiveNotices?: boolean;
 }
 
 interface CiLocalInputs {
@@ -177,18 +175,15 @@ function errorText(error: unknown): string {
 /** The repository could not be resolved upstream: the source waits for its connection. */
 class CiRepositoryUnavailableError extends Error {}
 
-/**
- * This resource's owner must stop it before disposing its session's durable event sink.
- *
- * A reconcile commits a new catch-up generation only when its scope changed, retained events are
- * pending, or the collected current observations differ from the last seal. A reconcile that
- * observes nothing new commits nothing and leaves the sealed source ready.
- */
+/** Stop before disposing the session sink; commits a new generation only on scope/backlog/observation change. */
 class CiHostEventSource implements HostEventSource, CiHostRuntime {
 	readonly source: HostEventSource = this;
 	private readonly paths: CiGitPaths;
 	private readonly role: CiConsumerRole | undefined;
 	private readonly onHeld: (() => void) | undefined;
+	private readonly connectionScope: string;
+	private readonly suppressPassiveNotices: boolean;
+	private hasDemand = false;
 	private readonly provider: CiProvider;
 	private readonly store: CiSourceStore;
 	private readonly diagnostic: (message: string) => void;
@@ -253,11 +248,15 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 			| "provideFailureEvidence"
 			| "role"
 			| "onHeld"
+			| "connectionScope"
+			| "suppressPassiveNotices"
 		> = {},
 	) {
 		this.provideFailureEvidence = options.provideFailureEvidence;
 		this.role = options.role;
 		this.onHeld = options.onHeld;
+		this.connectionScope = options.connectionScope ?? HOST_EVENT_KINDS["ci-attempt-terminal"].source;
+		this.suppressPassiveNotices = options.suppressPassiveNotices ?? false;
 		this.paths = paths;
 		this.provider = provider;
 		this.store = store;
@@ -355,7 +354,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 		this.sourceId = undefined;
 		this.activationId = undefined;
 		// After the join, so no report of this start reaches the sink once its connection is ended.
-		sink?.endConnection(HOST_EVENT_KINDS["ci-attempt-terminal"].source);
+		sink?.endConnection(this.connectionScope);
 		try {
 			if (sink && sourceId) await sink.deactivate(sourceId);
 		} catch (error) {
@@ -448,8 +447,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 	private relevant(directory: string, refDirectory: string, filename: string): boolean {
 		if (directory === this.paths.statusDir) return filename.endsWith(".json");
 		if (filename.includes(".lock") || filename.includes(".tmp")) return false;
-		// The allow-lists apply first: a detached HEAD or a packed-only branch names one of these
-		// directories as its reference directory, where index, logs and fetch heads are also written.
+		// Allow-lists apply first because detached HEAD or packed branches can point at commonDir.
 		if (directory === this.paths.commonDir) return ["HEAD", "packed-refs", "refs"].includes(filename);
 		// A linked worktree's own git directory: only its HEAD names the checked-out revision.
 		if (directory === this.paths.gitDir) return filename === "HEAD";
@@ -478,7 +476,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 			if (this.dormant) {
 				// A dormant source follows nothing until its next start, which reports its state from scratch.
 				this.connectionKey = undefined;
-				sink.endConnection(HOST_EVENT_KINDS["ci-attempt-terminal"].source);
+				sink.endConnection(this.connectionScope);
 				return;
 			}
 			if (this.dirty || this.forced) this.request(this.forced);
@@ -541,14 +539,17 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 						state: "waiting",
 						...wordedNotice("command-missing", (words) => words.notices.ciConnection.commandMissing),
 					});
-				else if (error instanceof CiRepositoryUnavailableError)
-					this.connect({
-						state: "waiting",
-						...wordedNotice("repository-unavailable", (words) =>
-							words.notices.ciConnection.repositoryUnavailable(errorText(error)),
-						),
-					});
-				else {
+				else if (error instanceof CiRepositoryUnavailableError) {
+					if (this.suppressPassiveNotices && !this.hasDemand)
+						this.report("repository", `CI repository unavailable: ${errorText(error)}`);
+					else
+						this.connect({
+							state: "waiting",
+							...wordedNotice("repository-unavailable", (words) =>
+								words.notices.ciConnection.repositoryUnavailable(errorText(error)),
+							),
+						});
+				} else {
 					this.report("reconcile", `CI events remain pending: ${errorText(error)}`);
 					if (++this.reconcileFailures >= CI_SUSPEND_AFTER_FAILURES)
 						this.connect({
@@ -573,7 +574,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 		} catch (error) {
 			this.report("connection", `CI connection state was not saved: ${errorText(error)}`);
 		}
-		this.sink?.reportConnection(HOST_EVENT_KINDS["ci-attempt-terminal"].source, connection);
+		this.sink?.reportConnection(this.connectionScope, connection);
 	}
 
 	private fingerprint(): string | undefined {
@@ -617,6 +618,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 
 	private async reconcile(sink: HostEventSink, signal: AbortSignal): Promise<void> {
 		const inputs = this.inputs();
+		this.hasDemand = inputs.subscribed.length > 0 || inputs.unsettled.length > 0 || inputs.interests.length > 0;
 		this.armWatchers(inputs.refDirectory);
 		const activationId = await this.activate(sink, signal);
 		let repository: CiRepository;
@@ -650,9 +652,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 		)
 			await this.open(sink, activationId, scope, roots, signal);
 
-		// Collection is isolated per subject: one failing revision cannot discard another's evidence.
-		// Only a revision a delivery can target (HEAD, subscribed, unaccepted events) blocks the seal;
-		// an unsettled watcher record that cannot be observed is reported and sealed without observation.
+		// Isolate collection per subject; only required revisions (HEAD, subscribed, backlog) block the seal.
 		const history = ciSourceRunHistory(snapshot, repository);
 		const observations: CiCurrentObservation[] = [];
 		const events = new Map<string, CiAttemptTerminalEvent>();
@@ -739,9 +739,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 			signal.throwIfAborted();
 		}
 		if (blocked >= 0) {
-			// The backlog continues past this scope window, or another writer retained a subject after the scope was
-			// read: the delivered prefix moved the acknowledgement, and the next round scopes from there. No seal claims
-			// the rest delivered.
+			// Backlog extends past this scope window; next round advances from the acknowledged prefix.
 			this.forced = true;
 			return;
 		}
@@ -749,8 +747,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 			this.forced = true;
 			return;
 		}
-		// A terminal observation names its occurrence's retained position, so a consumer that already
-		// pruned it recognises its own history. A run cursor another writer dropped meanwhile re-collects.
+		// Include retained sequence on terminal observations so pruned consumers recognize their own history.
 		const sealed: HostEventSealObservation[] = [];
 		for (const observation of observations) {
 			if (observation.status !== "completed") {
@@ -841,8 +838,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 				this.report(`status:${branch}`, `CI status record not updated: ${errorText(error)}`);
 			}
 		}
-		// The baseline is this reconcile's inputs plus its own record writes: those do not trigger another
-		// reconcile, while any other change made meanwhile (or a compare-and-set skip) does.
+		// Include our own writes in the baseline so they do not re-trigger another reconcile.
 		this.lastInputs = inputFingerprint(
 			inputs,
 			inputs.records.map((record) => (record.branch ? (written.get(record.branch) ?? record) : record)),
@@ -855,11 +851,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 			if (!key.startsWith("retention:") && !key.startsWith("subject:") && key !== "scope") this.reported.delete(key);
 	}
 
-	/**
-	 * GitHub thread occurrences of the repository for the union of every consumer's recorded interests, retained with
-	 * the moved cursor in one journal write. An endpoint no interest needs is not read and loses its cursor, so a later
-	 * interest starts at its own start. A failure is reported and moves nothing: CI collection and seals go on.
-	 */
+	/** Collect GitHub thread occurrences for the union of recorded interests; failures leave cursors unchanged. */
 	private async collectThreads(repository: CiRepository, signal: AbortSignal): Promise<void> {
 		if (!this.threads) return;
 		const key = `${repository.host}/${repository.repositoryId}`;
@@ -954,12 +946,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 		else this.reported.delete("threads-bound");
 	}
 
-	/**
-	 * HEAD, unacknowledged retained events, live subscriptions and unsettled watcher records.
-	 * Settled historical records are never re-collected. Retained events of more revisions than the subject bound
-	 * are delivered in windows: the scope pins the revisions of the oldest unacknowledged events in sequence order up
-	 * to the bound, so every window delivers at least the oldest event and the backlog drains in successive rounds.
-	 */
+	/** HEAD, unacknowledged backlog (windowed to bound), live subscriptions, and unsettled records. */
 	private scope(
 		repository: CiRepository,
 		inputs: CiLocalInputs,
@@ -1019,10 +1006,9 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 		this.opened = false;
 		this.sealed = undefined;
 		this.retiredSent = undefined;
-		// What the away host could not follow while the session was closed is told once with the session's next turn. It
-		// shares the scope and reason of this source's own state, so a state that still holds here is not told twice.
+		// Surface away-host connection state once on session resume using the shared scope/reason key.
 		if (awayConnection)
-			sink.reportConnection(HOST_EVENT_KINDS["ci-attempt-terminal"].source, {
+			sink.reportConnection(this.connectionScope, {
 				state: awayConnection.state,
 				...wordedNotice(awayConnection.reason, (words) =>
 					words.notices.ciConnection.whileClosed(
@@ -1041,8 +1027,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 	): CiSourceSnapshot["consumers"][number] | undefined {
 		const consumer = snapshot.consumers.find((entry) => entry.id === consumerId);
 		if (consumer?.activation?.id === activationId && snapshot.sourceId === this.sourceId) return consumer;
-		// A quarantined journal or an expired claim: activate again against the current source. An away activation reports
-		// nothing here: its next claim either continues or meets a session's hold, whose handback its owner reports.
+		// Replaced custody/journal: re-activate on the next round; away-host stays silent for its owner's handback.
 		if (this.role !== "away-host")
 			this.report("custody", "CI source custody was replaced; this session registers the current source.");
 		const previous = this.sourceId;
@@ -1050,8 +1035,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 		this.claimed = undefined;
 		this.sourceId = undefined;
 		this.forced = true;
-		// A new source id means the journal itself was replaced. Registering the successor ends it durably; until then
-		// it stops counting as ready here.
+		// Stop counting the replaced source as ready until its successor is registered.
 		if (previous && previous !== snapshot.sourceId)
 			void this.sink
 				?.deactivate(previous)
@@ -1068,8 +1052,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 	): Promise<void> {
 		for (let round = 0; ; round++) {
 			const start = this.store.begin(sink.consumerId, activationId, scope, roots);
-			// The journal's location names its store: a successor journal there (a quarantine or a new format) ends this
-			// source in every session ledger that registers the successor.
+			// Store location identifies successor journals across quarantines or format upgrades.
 			await sink.register(
 				{
 					...start.registration,
@@ -1105,10 +1088,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 	}
 }
 
-/**
- * Non-Git directories and repositories without the configured workflow remain ordinary sessions:
- * no source, no diagnostic. Repository resolution and network discovery happen in the reconcile.
- */
+/** Returns undefined for non-Git directories or repositories without the configured workflow. */
 export async function createCiHostRuntime(options: CiHostRuntimeOptions): Promise<CiHostRuntime | undefined> {
 	const signal = options.signal ?? new AbortController().signal;
 	const paths = options.paths ?? (await resolveCiGitPathsAsync(options.cwd, signal));

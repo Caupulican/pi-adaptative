@@ -80,7 +80,7 @@ export class GoalOutsideWait {
 		this.ports = ports;
 	}
 
-	noteWatchEnded(): void {
+	scheduleCheck(): void {
 		if (this.closing.signal.aborted || this.ports.isDisposed()) return;
 		if (this.pass) {
 			this.passAgain = true;
@@ -92,9 +92,13 @@ export class GoalOutsideWait {
 			if (this.pass === pass) this.pass = undefined;
 			if (this.passAgain) {
 				this.passAgain = false;
-				this.noteWatchEnded();
+				this.scheduleCheck();
 			}
 		});
+	}
+
+	noteWatchEnded(): void {
+		this.scheduleCheck();
 	}
 
 	waitsOutside(state: GoalState): string[] {
@@ -115,7 +119,9 @@ export class GoalOutsideWait {
 		while (this.pass) await this.pass;
 	}
 
-	private unasked(): { engine: OperationEffectEngine; goalId: string; requirements: Requirement[] } | undefined {
+	private unasked():
+		| { engine: OperationEffectEngine; goalId: string; userGoal: string; requirements: Requirement[] }
+		| undefined {
 		const goal = this.ports.goal();
 		const engine = this.ports.engine();
 		if (!goal || !engine || !isGoalExecutionActive(goal.status)) return undefined;
@@ -127,7 +133,9 @@ export class GoalOutsideWait {
 				!linked.has(requirement.id) &&
 				!answers.has(questionKey(goal.goalId, requirement)),
 		);
-		return requirements.length > 0 ? { engine, goalId: goal.goalId, requirements } : undefined;
+		return requirements.length > 0
+			? { engine, goalId: goal.goalId, userGoal: goal.userGoal, requirements }
+			: undefined;
 	}
 
 	private async judgeOpenRequirements(): Promise<void> {
@@ -135,7 +143,7 @@ export class GoalOutsideWait {
 		if (!asked) return;
 		for (const requirement of asked.requirements) {
 			if (this.closing.signal.aborted || this.ports.isDisposed()) return;
-			const exit = await this.judge(asked.engine, requirement);
+			const exit = await this.judge(asked.engine, requirement, asked.userGoal);
 			if (exit !== "unasked")
 				this.ports.save({
 					goalId: asked.goalId,
@@ -147,17 +155,30 @@ export class GoalOutsideWait {
 		}
 	}
 
-	private async judge(engine: OperationEffectEngine, requirement: Requirement): Promise<GoalOutsideWaitExit> {
+	private async judge(
+		engine: OperationEffectEngine,
+		requirement: Requirement,
+		goalUserGoal?: string,
+	): Promise<GoalOutsideWaitExit> {
 		const options: Parameters<typeof evaluateGoalJudgment>[3] & { readonly tier: "advisory" } = {
 			consequence: "low",
 			signal: this.closing.signal,
 			occupancy: "background",
 			tier: "advisory",
 		};
+		const trimmedObjective = typeof goalUserGoal === "string" ? goalUserGoal.trim() : "";
+		const includeObjective = trimmedObjective.length > 0 && trimmedObjective !== requirement.text.trim();
 		const evaluation: OperationEvaluation = await evaluateGoalJudgment(
 			engine,
 			GOAL_OUTSIDE_WAIT_PROGRAM,
 			{
+				...(includeObjective
+					? {
+							goal_objective: wrapUntrustedText(goalUserGoal!, "goal-objective", {
+								nonce: sha256Hex(goalUserGoal!).slice(0, 32),
+							}),
+						}
+					: {}),
 				requirement: wrapUntrustedText(requirement.text, "goal-requirement", {
 					nonce: sha256Hex(requirement.text).slice(0, 32),
 				}),

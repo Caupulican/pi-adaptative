@@ -25,6 +25,7 @@ import { checkSkillEvolutionEligibility } from "./context/session-skill-policy.t
 import type { Skill } from "./context/skills.ts";
 import { sessionSemanticUsageOf } from "./cost/semantic-usage-delivery.ts";
 import { DEFAULT_BOUNDED_SKILL_AUDIT_LIMITS, runSkillAuditViaPort } from "./execution/runtime-ports.ts";
+import { isolatedValidationHook, recordIsolatedToolExecutionFailure } from "./isolated-completion-telemetry.ts";
 import {
 	type AutoLearnSettingsSource,
 	isCurrentSessionReflectionEnabled,
@@ -98,6 +99,7 @@ import type { MemorySystem, ResolvedLearningPolicySettings } from "./settings/se
 import { classifyCustomEntryPersisted } from "./storage/session-entry-persistence.ts";
 import { persistedSessionFile } from "./storage/session-snapshot.ts";
 import type { ReportingRequirementClassifier } from "./system-one/reporting-requirement-admission.ts";
+import type { ToolRecoveryLogger } from "./tool-recovery-logger.ts";
 import { registerInFlightWork } from "./util/reload-blockers.ts";
 import { runtimeGenerationAdmission } from "./util/runtime-generation-admission.ts";
 import { isPlainRecord } from "./util/value-guards.ts";
@@ -164,6 +166,7 @@ export interface ReflectionControllerDeps {
 	getSkillsForAudit?(): readonly Skill[];
 	/** Bounded host warning sink for fail-safe state degradation. */
 	warn?(message: string): void;
+	getToolRecoveryLogger?(): ToolRecoveryLogger | undefined;
 }
 
 /** Per-write result of the shared gate-and-audit path (`action` mirrors the audit record's action). */
@@ -178,11 +181,9 @@ export interface GatedWriteOutcome {
 	detail?: string;
 }
 
-// reasonCode when an automatic skill promotion is blocked by an overlap with an existing skill
-// (skill_audit's similarity threshold) and routed to a consolidation proposal instead of a blind write.
+// reasonCode when overlap audit (skill_audit similarity threshold) routes promotion to a consolidation proposal.
 export const SKILL_OVERLAP_CONSOLIDATION_REASON_CODE = "skill_overlap_consolidation_proposed";
-// reasonCode when the overlap audit itself fails — the promotion is held (not written unaudited)
-// rather than silently skipping the check.
+// reasonCode when overlap audit itself fails; promotion is held instead of written unaudited.
 export const SKILL_AUDIT_UNAVAILABLE_REASON_CODE = "skill_audit_unavailable";
 
 export const CURRENT_TURN_REFLECTION_CUSTOM_TYPE = "reflection_cue";
@@ -202,16 +203,7 @@ export interface CurrentTurnReflectionCueState {
 	version: 1;
 	revision: number;
 	cueId: string;
-	/**
-	 * Delivery lifecycle of one logical cue.
-	 *
-	 * - `pending` — evidence is accumulating for work that is still in flight. NEVER previewed: a cue
-	 *   offered here would ride every provider request of the run that is still producing the very
-	 *   work it asks the model to reflect on.
-	 * - `due` — work has ended. A dedicated turn may now deliver the cue if its evidence qualifies.
-	 * - `consumed` — delivered on an accepted provider request; `activeRunToken` names that run.
-	 * - `dismissed` — reflection was disabled or the session disposed before delivery.
-	 */
+	/** Cue lifecycle: `pending` (in-flight, never previewed), `due` (ready), `consumed` (delivered), `dismissed`. */
 	status: "pending" | "due" | "consumed" | "dismissed";
 	triggers: CurrentTurnReflectionTrigger[];
 	createdAt: string;
@@ -678,9 +670,7 @@ export class ReflectionController {
 
 	/** Persist one logical ordinary cue without exposing claim metadata to callers. Called only from a COMPLETED-work boundary (`AgentSession`'s `agent_end` handling, with evidence projected by {@link analyzeCompletedTurn}), so the cue it attaches is immediately deliverable. */
 	queueCurrentTurnCue(trigger: CurrentTurnReflectionTrigger): boolean {
-		// The reflection turn's own completion is not evidence. Without this, a reflection turn that
-		// wrote to memory would analyze as `durable` and queue the cue that buys the NEXT reflection
-		// turn, and so on - one extra turn forever, which is exactly the cost this design bounds.
+		// Reflection turn completions are not evidence, preventing an infinite reflection loop.
 		if (this.reflectionTurnInFlight) return false;
 		const outcome = this.attachCurrentTurnCue(trigger, { readyForDelivery: true });
 		return outcome === "attached" || outcome === "replaced-stale";
@@ -720,21 +710,7 @@ export class ReflectionController {
 		const message: AgentMessage = {
 			role: "custom",
 			customType: CURRENT_TURN_REFLECTION_CUSTOM_TYPE,
-			// Array (block) content, not a bare string, and that difference is load-bearing.
-			// `adaptHostTransients` (packages/coding-agent/src/kernel/transient-records.ts, read-only reference from
-			// here) turns every host transient shaped as a `custom` message with STRING content into an
-			// append-on-change DURABLE record, and gives host-owned kinds no `clearedText`. That is right
-			// for reference material whose staleness is harmless — the path-alias legend is a lookup table
-			// that stays true — and wrong for this cue, which is a MUST-protocol directive true for exactly
-			// one request. Written durably, "a unit of your work has just ended, reflect now" would sit in
-			// history reading as current on every later request forever: the per-request reflection cost
-			// this whole delivery boundary exists to remove, plus a standing false claim that reflection is
-			// due when it is not, plus one more permanent copy every time the trigger list changes. Block
-			// content is the shape that module routes to `passThrough`: converted onto the wire for this
-			// request only (`convertToLlm` maps custom content through unchanged), never committed to
-			// durable history. `agent-session-prompt`/`agent-session-bash-persistence`/
-			// `proactive-reflection-integration` all pin the resulting invariant — no `reflection_cue`
-			// ever appears in session entries or `session.messages`.
+			// Must be block-array content (routed to `passThrough`, wire-only); string content persists durably in history.
 			content: [
 				{
 					type: "text",
@@ -749,12 +725,7 @@ export class ReflectionController {
 				cueId: current.cueId,
 				triggers: current.triggers,
 			},
-			// Derived from the cue state's own updatedAt, never a fresh Date.now() read: this message is
-			// rebuilt on every provider request (ProviderRequestContextController.plan), and its text only
-			// ever changes when the underlying cue state does (persistCurrentTurnCueState always bumps
-			// updatedAt alongside any real change). A wall-clock-at-build-time timestamp made an otherwise
-			// byte-identical message differ on every single request, defeating the provider's prefix cache
-			// for the whole conversation behind it.
+			// Use cue state's `updatedAt` (not `Date.now()`) so unchanged cues stay byte-identical for prefix caching.
 			timestamp: new Date(current.updatedAt).getTime(),
 		};
 		const isCurrent = (): boolean => {
@@ -877,8 +848,7 @@ export class ReflectionController {
 				"A learning decision observer failed. The audit retains the write outcome.",
 			);
 		}
-		// G8: a proposal that needs human sign-off is an approval REQUEST. Codes/layer only —
-		// never the proposal summary/memory text (those live only in the audit snapshot).
+		// G8: approval requests carry codes/layer only; proposal text stays in the audit snapshot.
 		if (decision.requiresApproval && !guard()) {
 			try {
 				this.deps.emitAutonomyTelemetry({
@@ -945,9 +915,7 @@ export class ReflectionController {
 		const store = ObservationStore.forAgentDir(this.deps.getAgentDir());
 		const existingMeta = request.existing?.metadata;
 		const id = existingMeta?.id ?? newUserPreferenceId(request.text || request.existing?.text || "", request.scope);
-		// The accepted line is the authority for the freshness fence: its `evidenceAt` was written by
-		// the storage owner on commit, so a correction whose commit failed leaves the fence where it
-		// was and the owner's still-valid correction can be retried.
+		// Freshness fence advances only from committed `evidenceAt` so failed corrections stay retryable.
 		const fenceAt = existingMeta?.evidenceAt;
 		const ledger = new Map(this.ownerEvidence.listOwnerEvidence().map((entry) => [entry.sourceId, entry]));
 		const counted: EvidenceReceipt[] = [];
@@ -998,8 +966,7 @@ export class ReflectionController {
 		const scopeKey = formatUserPreferenceScope(request.scope);
 		const valueText = request.text.toLowerCase().replace(/\s+/g, " ").trim();
 		const valueKey = observationKey("user-preference", `${scopeKey}\0${valueText}`);
-		// Receipts are kept the moment they are validated, before the value is eligible, so a later
-		// session's independent observation can complete what this one started.
+		// Persist validated receipts immediately so later sessions can complete corroboration.
 		let supporting: EvidenceReceipt[] = counted;
 		if (request.action !== "remove" && valueText.length > 0) {
 			try {
@@ -1007,8 +974,7 @@ export class ReflectionController {
 			} catch {
 				supporting = counted;
 			}
-			// Receipts for this value that predate the fact's current fence supported a value that was
-			// since corrected away: history, not support for coming back to it now.
+			// Receipts predating the current fence supported a superseded value and cannot corroborate rollback.
 			if (fenceAt !== undefined) supporting = supporting.filter((receipt) => receipt.at > fenceAt);
 		}
 		const sources = supporting.map((receipt) => receipt.source);
@@ -1062,8 +1028,7 @@ export class ReflectionController {
 			decision = { ...decision, requiresApproval: false };
 		}
 		const applied = decision.kind === "apply";
-		// The newest evidence supporting the admitted value. It travels in the metadata and becomes the
-		// fence only when the storage owner commits that line; until then nothing is consumed.
+		// Newest supporting evidence becomes the fence only once storage commits the line.
 		const evidenceAt = supporting
 			.map((receipt) => receipt.at)
 			.sort()
@@ -1150,8 +1115,7 @@ export class ReflectionController {
 				message: "The preference was not admitted because its audit obligation could not be retained.",
 			};
 
-		// Publication happens once, with the storage owner's actual result; nothing claims an apply
-		// (or a rollback-eligible change) before the bytes landed.
+		// Publish once from the actual storage result; never claim apply before bytes land.
 		const reference = { id: ticket.id, data: this.writes.reference(ticket) };
 		let frozenReport: UserPreferenceCommitReport | undefined;
 		let observed = false;
@@ -1213,13 +1177,10 @@ export class ReflectionController {
 		});
 		try {
 			runtimeLease.assertCurrent();
-			// Every provider request this call starts is attributed to its admission lane (worker lanes
-			// to `worker`, everything else to `background`) so the machine-wide admission gate can let
-			// the owner's foreground turn go first; see core/provider-admission/.
+			// Attribute requests to `worker` or `background` so admission prioritizes foreground turns (core/provider-admission/).
 			const scope = createProviderLaneScope(providerLaneForIsolatedLaneKind(opts.laneKind));
 			const result = await runInProviderLaneScope(scope, () => this.runIsolatedCompletionInLane(opts, ownerId));
-			// A completion loop reports a refused request as an error reply with only the message; the refusal the gate
-			// noted on the scope rides on the result so the caller can wait for its `retryAt`.
+			// Preserve gate refusal details on the result so callers can wait for `retryAt`.
 			return scope.refusal && result.stopReason === "error" ? { ...result, providerRefusal: scope.refusal } : result;
 		} finally {
 			runtimeLease.release();
@@ -1238,20 +1199,14 @@ export class ReflectionController {
 			throw new Error("runIsolatedCompletion: no model available");
 		}
 
-		// Registered for the full isolated-completion call (one-shot or child-loop) so the
-		// reload gate waits it out — this is the SINGLE choke point every isolated completion in the
-		// codebase runs through (reflection, research/worker/fitness lanes, context-pipeline curation,
-		// model-router judge calls). registerInFlightWork is a pure sync map op (cannot throw), so
-		// placing it as the last statement before `try` still guarantees the matching finally always
-		// runs, on every return path below and on any thrown error.
+		// Track the full isolated completion (single choke point) for reload-gate draining; map op cannot throw.
 		const deregisterInFlight = registerInFlightWork(
 			this.deps.getAgentDir(),
 			"isolated-completion",
 			opts.laneKind ?? DEFAULT_ISOLATED_LANE_KIND,
 		);
 		try {
-			// The child loop appends its own prompts and a wire request supplies its own context.
-			// Only a planned one-shot request needs a combined snapshot before callbacks run.
+			// Only planned one-shot requests need a combined snapshot before callbacks run.
 			const history = opts.history ?? [];
 			const context: AgentContext = {
 				systemPrompt: opts.systemPrompt,
@@ -1305,14 +1260,17 @@ export class ReflectionController {
 				transport: agent.transport,
 				thinkingBudgets: agent.thinkingBudgets,
 				maxRetryDelayMs: agent.maxRetryDelayMs,
-				// This remains independent from an owner-provided turn budget: it stops only repeated
-				// identical tool calls, so legitimate long-running work can continue until completion.
+				// Bound retained turns without dropping legitimate long-running work.
 				maxStallTurns: agent.maxStallTurns,
 				onRunawayStop: undefined,
 				toolExecution: opts.toolExecution ?? (opts.laneKind === "worker" ? "parallel" : "sequential"),
 				toolConcurrency: opts.laneKind === "worker" ? 8 : undefined,
 				toolArgumentTeachEnabled: agent.toolArgumentTeachEnabled,
-				onToolArgumentValidation: usesForegroundModel ? agent.onToolArgumentValidation : undefined,
+				onToolArgumentValidation: isolatedValidationHook(
+					usesForegroundModel,
+					agent,
+					this.deps.getToolRecoveryLogger?.(),
+				),
 				toolValidationEscalationThreshold: agent.toolValidationEscalationThreshold,
 				onToolValidationEscalation: usesForegroundModel ? agent.onToolValidationEscalation : undefined,
 				beforeToolCall: opts.beforeToolCall,
@@ -1335,9 +1293,7 @@ export class ReflectionController {
 					: agent.convertToLlm,
 			};
 
-			// An explicitly supplied surface owns a child tool loop even when it is empty: a model may
-			// hallucinate an unavailable tool and must receive the bounded unknown-tool result so it can
-			// repair. Only an omitted tools option selects the one-shot completion path.
+			// Explicit tools own a child tool loop even when empty so hallucinated calls return bounded errors.
 			if (opts.tools !== undefined) {
 				const continuationState = createAgentLoopContinuationState();
 				if (opts.prefixState) continuationState.providerRequestPrefixState = opts.prefixState;
@@ -1358,31 +1314,26 @@ export class ReflectionController {
 					context,
 					loopConfig,
 					async (event) => {
-						// The worker transcript sink and its exact returned suffix must share each typed
-						// host record, even though the public callback still declares only wire messages.
+						recordIsolatedToolExecutionFailure(event, model, this.deps.getToolRecoveryLogger?.());
 						if (event.type === "message_end") await opts.onMessage?.(event.message as Message, event.origin);
 					},
 					opts.signal,
 					agent.streamFn,
-					// The caller's conversation carries its sent-prefix marks across runs; the loop writes through them.
+					// Sent-prefix marks live on the caller's conversation and update in place.
 					continuationState,
 				);
 				const assistantMessages = messages.filter(
 					(message): message is AssistantMessage => message.role === "assistant",
 				);
 				let finalAssistant = assistantMessages.at(-1);
-				if (!finalAssistant) {
-					throw new Error("runIsolatedCompletion: child loop produced no assistant message");
-				}
-
+				if (!finalAssistant) throw new Error("runIsolatedCompletion: child loop produced no assistant message");
 				const hasFinalText = finalAssistant.content.some(
 					(content) =>
 						content.type === "text" && !isAssistantCommentary(content) && content.text.trim().length > 0,
 				);
 				const endedOnToolCall = finalAssistant.content.some((content) => content.type === "toolCall");
 				if (opts.finalTextPrompt && !hitTurnLimit && !hasFinalText && endedOnToolCall && !opts.signal?.aborted) {
-					// A hard turn bound may stop immediately after successful tool execution. Preserve that bound,
-					// then allow exactly one tool-free synthesis call so the gathered work is not thrown away.
+					// Preserve the turn bound while allowing one tool-free synthesis call.
 					const finalizationPrompt: Message = {
 						role: "user",
 						content: opts.finalTextPrompt,
@@ -1407,8 +1358,7 @@ export class ReflectionController {
 				}
 
 				const usage = combineUsage(...assistantMessages.map((message) => message.usage));
-				// A worker's result suffix may contain a kernel transient record. The worker transcript
-				// verifier accepts that wider runtime shape while the isolated API retains its Message type.
+				// Worker suffixes may hold kernel transient records while the isolated API stays typed as Message.
 				return {
 					text: assistantResultText(finalAssistant),
 					usage,
@@ -1421,9 +1371,7 @@ export class ReflectionController {
 			}
 
 			if (opts.requestContext) {
-				// Sent exactly as given: the lane's own budget preflight, then one request with the lane's
-				// affinity, retention and auth, never through request planning.
-				// Never through request planning, so the sealed directives are written here.
+				// Sent verbatim (bypassing request planning), so write sealed directives here.
 				const requestContext = {
 					...opts.requestContext,
 					systemPrompt: sealSystemPrompt(opts.requestContext.systemPrompt),
@@ -1518,8 +1466,7 @@ export class ReflectionController {
 					thinkingLevel: input.thinkingLevel ?? "low",
 					maxTokens: plan.tokenBudget,
 					signal,
-					// The reflection system prompt is static (#33) — let the provider cache the prefix so
-					// repeated passes only pay for the variable tail.
+					// Keep the static reflection system prompt (#33) prefix-cacheable.
 					cacheRetention: "short",
 					laneKind: "reflection",
 				});
@@ -1531,8 +1478,7 @@ export class ReflectionController {
 				complete,
 			});
 
-			// Bug #21: if the session was disposed while the completion was in flight, do NOT write memory
-			// or skills against the dead session.
+			// Bug #21: skip memory/skill writes if session disposed while completion was in flight.
 			if (this.deps.isDisposed()) return result;
 
 			await this._applyGatedWrites(result.writes, {
@@ -1542,8 +1488,7 @@ export class ReflectionController {
 				signal,
 			});
 
-			// Account the reflection's spend so it surfaces in the footer roll-up (net-token visibility).
-			// Idempotent on reportId so a retried/duplicated pass cannot double-count.
+			// Record reflection spend idempotently by reportId for footer roll-up.
 			if (result.usage.cost.total > 0 || result.usage.totalTokens > 0) {
 				this.deps.addSpawnedUsage(result.usage, { label: "reflection", reportId: input.reportId });
 			}
@@ -1564,12 +1509,7 @@ export class ReflectionController {
 			fromLearner?: boolean;
 		},
 	): Promise<GatedWriteOutcome[]> {
-		// Learning apply policy: every durable write is converted to a proposal, decided by the
-		// learning gate, and audited with a rollback plan. When the policy is explicitly disabled,
-		// legacy direct-apply behavior is preserved — but now leaves audit records with rollback info.
-		// G6 evidence strength: durable proposals accumulate observation counts across passes/sessions
-		// so the gate can distinguish a one-off cue from a repeatedly-confirmed lesson. Built once per
-		// pass; every increment is best-effort (store IO must never break reflection).
+		// Gate every durable write as a proposal with audit + rollback (legacy direct-apply still audited); track G6 counts best-effort.
 		const observationStore = ObservationStore.forAgentDir(this.deps.getAgentDir());
 		const outcomes: GatedWriteOutcome[] = [];
 		let writeIndex = 0;
@@ -1589,8 +1529,7 @@ export class ReflectionController {
 				});
 				continue;
 			}
-			// Every preceding write may yield. Policy and learner eligibility belong to this write,
-			// not to the batch's initial settings or its outer prefilter.
+			// Re-evaluate policy/eligibility per write because earlier writes may yield.
 			const settingsManager = this.deps.getSettingsManager();
 			const policy = settingsManager.getLearningPolicySettings();
 			let learnerBlock: string | undefined;
@@ -1611,17 +1550,14 @@ export class ReflectionController {
 				try {
 					observations = observationStore.increment(observationKey(proposal.layer, proposal.summary));
 				} catch {
-					// A store read/write failure falls back to a fresh count of 1, which keeps the gate
-					// proposal-first (never spuriously auto-applies) rather than crashing the pass.
+					// On store failure, fall back to count 1 (keeps gate proposal-first instead of crashing).
 					observations = 1;
 				}
 			}
 			const explicitUserMemoryWrite =
 				context.explicitUserMemoryInstruction &&
 				(write.kind === "memory_add" || write.kind === "memory_replace" || write.kind === "memory_remove");
-			// Additive skill promotion is the skill counterpart of a memory fact: a repeatable
-			// procedure should land as a loadable SKILL.md (overlap audit still holds the write).
-			// An owner who enabled auto-apply and omitted "skill" from the allow-list keeps that ceiling.
+			// Promote repeatable procedures as SKILL.md (overlap-audited) only when "skill" is allowed.
 			const ownerExcludedSkillLayer =
 				policy.enabled && policy.autoApplyEnabled && !policy.allowedAutoApplyLayers.includes("skill");
 			const additiveSkillPromotion = write.kind === "promote_skill" && !ownerExcludedSkillLayer;
@@ -1655,9 +1591,7 @@ export class ReflectionController {
 					proposal: { id: proposalId, ...proposal, rollbackPlan: plannedRollback?.instructions },
 					confidence: policy.reflectionSourceConfidence,
 					observations,
-					// A replace/remove supersedes an existing durable fact — the reflection engine's
-					// confront-before-write conflict signal — so it routes through approval instead of
-					// silently overwriting prior memory. Additive writes contradict nothing.
+					// Route replace/remove (conflicts with prior memory) through approval; additive writes skip it.
 					contradictions: contradictionsForReflectionWrite(write),
 					settings: policy,
 				});
@@ -1671,10 +1605,7 @@ export class ReflectionController {
 				};
 			}
 
-			// An automatic skill promotion the gate would otherwise apply must still clear the same
-			// skill_audit overlap check the model-invoked `skillify` tool enforces — otherwise reflection
-			// can silently write a near-duplicate SKILL.md. A non-overlapping skill is unaffected
-			// (skillPromotionBlock stays undefined) and promotes exactly as before.
+			// Auto-promoted skills must pass the same skill_audit overlap check as `skillify`.
 			let skillPromotionBlock =
 				write.kind === "promote_skill" && decision.kind === "apply"
 					? this._checkSkillPromotionOverlap(write)
@@ -1747,11 +1678,7 @@ export class ReflectionController {
 				continue;
 			}
 
-			// The gate's decision and the write's actual outcome are two different questions: the memory
-			// tool can refuse a write (budget exceeded, drift, threat) via details.success:false without
-			// throwing. Capture that outcome instead of assuming "decision.kind === apply" means it landed
-			// — otherwise a refused write leaves a phantom "apply" audit whose rollback later fails
-			// not-found (or, worse, misfires against whatever now occupies that text).
+			// Record actual write outcome (`details.success`), not gate decision, so refused writes don't get phantom apply audits.
 			const applyResult =
 				apply && prepared
 					? await this._applyReflectionWrite(
@@ -1778,8 +1705,7 @@ export class ReflectionController {
 						: {}),
 					action: storedAction,
 					reasonCode: storedReasonCode,
-					// A rollback needs a confirmed applied result. Failed multi-step writes can still
-					// require inspection; a refusal is not authority to invent a successful inverse.
+					// Only confirmed applies carry a rollback inverse; refusals do not.
 					rollback:
 						applyResult.applied && applyResult.rollback !== null
 							? applyResult.rollback === undefined
@@ -1957,11 +1883,7 @@ export class ReflectionController {
 			}
 		}
 
-		// replace / remove: honor an explicit section when present. Otherwise try MEMORY.md, then
-		// USER.md. The memory tool reports outcomes via `details.success` (it catches its own errors
-		// rather than throwing). Only a genuine "not found in the file" justifies trying the other
-		// file; a real failure for a file (budget exceeded / drift) must NOT fall through and mutate
-		// the wrong target.
+		// Honor explicit section, else try MEMORY.md then USER.md; only "not found" falls through (never budget/drift errors).
 		const basis: "explicit" | "inferred" = explicit ? "explicit" : "inferred";
 		const section =
 			write.kind === "memory_remove" || write.kind === "memory_replace"
@@ -2041,18 +1963,14 @@ export class ReflectionController {
 			const overlap = audit.nearDuplicates.find((d) => d.a === "[draft]" || d.b === "[draft]");
 			if (!overlap) return undefined;
 			const otherPath = overlap.a === "[draft]" ? overlap.b : overlap.a;
-			// Every skill file is named "SKILL.md" — unlike skillify's own display formatter (which takes
-			// the path's last segment and always shows that literal filename), look up the declared
-			// frontmatter name so the proposal actually names the skill it overlaps with.
+			// Read frontmatter name because every skill file is literally named "SKILL.md".
 			const otherName = audit.skills.find((s) => s.path === otherPath)?.name ?? otherPath;
 			return {
 				reasonCode: SKILL_OVERLAP_CONSOLIDATION_REASON_CODE,
 				note: `overlaps existing skill "${otherName}" (${(overlap.similarity * 100).toFixed(0)}% similar) — consolidation proposed instead of a duplicate write`,
 			};
 		} catch {
-			// Bounded, observable degradation via the promote path's existing error-reporting shape: an
-			// audit failure must never throw into the reflection pass, but it also must not silently
-			// fall through to an unaudited write — hold the promotion and record why.
+			// On audit failure, hold the promotion and record why rather than throwing or writing unaudited.
 			return {
 				reasonCode: SKILL_AUDIT_UNAVAILABLE_REASON_CODE,
 				note: "skill overlap audit failed; promotion held rather than written unaudited",

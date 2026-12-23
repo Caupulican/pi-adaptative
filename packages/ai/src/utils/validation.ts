@@ -26,12 +26,7 @@ export interface ToolArgumentFailureShapeEntry {
 	expectedType: string;
 	receivedType: string;
 	keyword?: string;
-	/**
-	 * For a constraint failure on a well-typed value (maxLength, minimum, pattern, maxItems, …): the
-	 * validator's own sentence plus the received measure, e.g. `must not have more than 3500
-	 * characters (received 3610 characters)`. Absent for type mismatches, where the expected and
-	 * received types already say everything.
-	 */
+	/** Validator constraint message plus received measure for well-typed values; absent for type mismatches. */
 	constraint?: string;
 }
 
@@ -46,11 +41,7 @@ const TYPE_LEVEL_KEYWORDS: ReadonlySet<string> = new Set([
 	"const",
 ]);
 
-/**
- * A value of the right type that still fails a constraint needs the constraint spelled out:
- * "expected string, received string" told a model nothing about a 3,610-character brief that hit a
- * 3,500-character cap. Pair the validator's sentence with the measure the model can act on.
- */
+/** Pairs a non-type constraint message with the received length/count/value so the model can act on it. */
 function constraintDescription(error: TLocalizedValidationError, value: unknown): string | undefined {
 	if (TYPE_LEVEL_KEYWORDS.has(error.keyword)) return undefined;
 	const received =
@@ -137,19 +128,12 @@ function uniqueFailureModes(modes: Iterable<ToolRepairModeName>): ToolRepairFail
 }
 
 function truncateText(text: string, maxLength: number): string {
-	if (text.length <= maxLength) {
-		return text;
-	}
-	return `${text.slice(0, maxLength)}...[truncated]`;
+	return text.length <= maxLength ? text : `${text.slice(0, maxLength)}...[truncated]`;
 }
 
 function formatCompactJson(value: unknown, maxLength: number): string {
-	if (value === MISSING_VALUE) {
-		return "<missing>";
-	}
-	if (value === undefined) {
-		return "undefined";
-	}
+	if (value === MISSING_VALUE) return "<missing>";
+	if (value === undefined) return "undefined";
 	return truncateText(JSON.stringify(value), maxLength);
 }
 
@@ -162,9 +146,7 @@ function schemaAtPath(schema: unknown, pathSegments: readonly string[]): unknown
 	let current: unknown = schema;
 	for (const segment of pathSegments) {
 		const record = asRecord(current);
-		if (!record) {
-			return current;
-		}
+		if (!record) return current;
 
 		const properties = asRecord(record.properties);
 		if (properties && segment in properties) {
@@ -177,8 +159,7 @@ function schemaAtPath(schema: unknown, pathSegments: readonly string[]): unknown
 			continue;
 		}
 
-		// A union of object schemas has no `properties` of its own: the path continues through
-		// every alternative that declares the segment, merged so literal aggregation sees them all.
+		// Merge matching property schemas across union alternatives so literal aggregation sees all options.
 		const alternatives = schemaAlternatives(record);
 		if (alternatives.length > 0) {
 			const resolved = dedupeSchemas(
@@ -203,8 +184,7 @@ function schemaAtPointer(schema: unknown, pointer: string): unknown {
 function schemaAtValidationError(schema: unknown, error: TLocalizedValidationError): unknown {
 	const pointer = error.schemaPath;
 	const target = pointer.startsWith("#/") ? schemaAtPointer(schema, pointer) : MISSING_VALUE;
-	// A pointer that resolves to the `anyOf` array itself (or any non-schema value) names no
-	// schema; the instance path walk does, including through union alternatives.
+	// Fall back to instance-path walk when the pointer resolves to a non-schema value (e.g. an `anyOf` array).
 	return asRecord(target) ?? schemaAtPath(schema, validationPathSegments(error));
 }
 
@@ -249,15 +229,7 @@ function expectedTypeFromSchema(schema: unknown): string {
 	return values?.length ? formatAllowedValuesTypeLabel(values) : expectedTypeOf(schema);
 }
 
-/**
- * The object/branch schema a `required` error was raised against, resolved by walking its
- * `schemaPath` JSON pointer only (never falling back to instance-path/property resolution like
- * `schemaAtValidationError` does). A `required` error's schemaPath always names the schema that
- * declares the `required` array - `#` for a single object schema, `#/anyOf/N` for one alternative
- * of a union - so this always lands on the object whose `properties` map holds the missing key,
- * regardless of whether the caller already narrowed to one branch (schemaPath "#") or is still
- * looking at the whole union (schemaPath "#/anyOf/N").
- */
+/** Resolves the object/branch schema named by a `required` error's `schemaPath` JSON pointer. */
 function requiredObjectSchema(schema: unknown, error: TLocalizedValidationError): Record<string, unknown> | undefined {
 	const pointer = error.schemaPath;
 	if (pointer === "#" || !pointer.startsWith("#/")) return asRecord(schema);
@@ -286,15 +258,7 @@ function dedupeSchemas(schemas: readonly unknown[]): unknown[] {
 	return result;
 }
 
-/**
- * Expands `required` validator errors into one entry per missing property, resolved against that
- * property's OWN schema (never the parent branch/object schema a bare `required` error points at -
- * that produced "expected object" guidance for a missing discriminator instead of the property's
- * real expected type). When several anyOf/oneOf branches are each missing the same property at the
- * same instance path (e.g. every branch of a discriminated union requires the discriminator), their
- * property schemas are combined into one synthetic `anyOf` so the existing literal/type aggregation
- * (`expectedTypeFromSchema`) reports the union of allowed values once, deduplicated.
- */
+/** Expands `required` errors to per-property entries, combining union-branch schemas for the same path. */
 function requiredFailureEntries(
 	errors: readonly TLocalizedValidationError[],
 	schema: unknown,
@@ -388,27 +352,17 @@ function errorKeywords(errors: readonly TLocalizedValidationError[]): string[] {
 }
 
 function literalValues(schema: unknown, depth = 0): unknown[] | undefined {
-	if (depth > 8) {
-		return undefined;
-	}
+	if (depth > 8) return undefined;
 	const record = asRecord(schema);
-	if (!record) {
-		return undefined;
-	}
-	if (Array.isArray(record.enum)) {
-		return record.enum;
-	}
-	if (record.const !== undefined) {
-		return [record.const];
-	}
+	if (!record) return undefined;
+	if (Array.isArray(record.enum)) return record.enum;
+	if (record.const !== undefined) return [record.const];
 	const alternatives = schemaAlternatives(record);
 	if (alternatives.length > 0) {
 		const values: unknown[] = [];
 		for (const option of alternatives) {
 			const branchValues = literalValues(option, depth + 1);
-			if (!branchValues || branchValues.length === 0) {
-				return undefined;
-			}
+			if (!branchValues || branchValues.length === 0) return undefined;
 			values.push(...branchValues);
 		}
 		return dedupeSchemas(values);
@@ -416,12 +370,7 @@ function literalValues(schema: unknown, depth = 0): unknown[] | undefined {
 	return undefined;
 }
 
-/**
- * The union alternative whose literal discriminator matches the supplied arguments, when every
- * alternative is an object schema declaring a literal for one shared property and exactly one of
- * them matches. Returns undefined for anything else, so non-discriminated unions keep the
- * whole-schema behaviour.
- */
+/** Returns the unique union branch matching a literal discriminator or unique argument key, if any. */
 export function selectUnionBranch(schema: unknown, args: unknown): Record<string, unknown> | undefined {
 	const root = asRecord(schema);
 	const record = asRecord(args);
@@ -474,10 +423,7 @@ interface UnionDiscriminator {
 	alternatives: Array<{ value: unknown; schema: Record<string, unknown> }>;
 }
 
-/**
- * The properties every alternative of an object union pins to a single literal - the keys a caller
- * chooses a branch with. Undefined unless the schema is a union of at least two object schemas.
- */
+/** Properties pinned to a single literal across every branch of an object union. */
 function unionDiscriminators(schema: Record<string, unknown>): UnionDiscriminator[] | undefined {
 	const alternatives = schemaAlternatives(schema);
 	if (alternatives.length < 2 || !alternatives.every(isRecord)) return undefined;
@@ -500,22 +446,7 @@ function unionDiscriminators(schema: Record<string, unknown>): UnionDiscriminato
 	}));
 }
 
-/**
- * Reports a failed union through the decision that failed instead of the sum of every branch's
- * complaints. TypeBox emits one error per alternative plus the union's own "must match a schema
- * in anyOf"; read literally that told a model calling `task_steps {}` that `steps` AND `id` were
- * required, that `action` had to equal each literal in turn, and that `{}` was "not an object".
- * For each union error whose branches also reported:
- * - a non-object value keeps only the union line (its expected type is the union's), dropping the
- *   per-branch "must be object" repeats;
- * - an object missing the discriminator keeps only that property's `required` error (narrowed to
- *   the discriminator, aggregated across branches into "required, one of …");
- * - an object whose discriminator matches no branch keeps one `enum` error at the discriminator
- *   listing every branch literal;
- * - a union without a discriminator keeps the branch errors and drops the union shell, which
- *   carried no information of its own.
- * Nested unions are handled the same way at their own instance path.
- */
+/** Rewrites union failures to report the failed decision (non-object, missing/bad discriminator) instead of per-branch noise. */
 function isSameOrNestedInstancePath(childPath: string, unionPath: string): boolean {
 	return unionPath === "" || childPath === unionPath || childPath.startsWith(`${unionPath}/`);
 }
@@ -600,9 +531,7 @@ function consolidateUnionErrors(
 
 function compactSchemaFragment(schema: unknown): Record<string, unknown> {
 	const record = asRecord(schema);
-	if (!record) {
-		return {};
-	}
+	if (!record) return {};
 
 	const fragment: Record<string, unknown> = {};
 	const values = literalValues(record);
@@ -612,43 +541,28 @@ function compactSchemaFragment(schema: unknown): Record<string, unknown> {
 	}
 	const alternatives = schemaAlternatives(record);
 	if (alternatives.length > 0) {
-		// A union's first branch is both deterministic and the branch used for our minimal valid
-		// example. Presenting it is more useful than an opaque anyOf/oneOf shell.
+		// Present the first branch deterministically, matching `minimalExample`.
 		return compactSchemaFragment(alternatives[0]);
 	}
 
 	for (const key of ["type", "required", "minimum", "maximum", "minLength", "maxLength", "format"] as const) {
-		if (record[key] !== undefined) {
-			fragment[key] = record[key];
-		}
+		if (record[key] !== undefined) fragment[key] = record[key];
 	}
 
 	const properties = asRecord(record.properties);
-	if (properties) {
-		fragment.properties = Object.keys(properties);
-	}
-	if (record.items !== undefined) {
-		fragment.items = compactSchemaFragment(record.items);
-	}
+	if (properties) fragment.properties = Object.keys(properties);
+	if (record.items !== undefined) fragment.items = compactSchemaFragment(record.items);
 	return fragment;
 }
 
 function minimalExample(schema: unknown): unknown {
 	const record = asRecord(schema);
-	if (!record) {
-		return undefined;
-	}
-	if (record.default !== undefined) {
-		return record.default;
-	}
+	if (!record) return undefined;
+	if (record.default !== undefined) return record.default;
 	const values = literalValues(record);
-	if (values?.length) {
-		return values[0];
-	}
+	if (values?.length) return values[0];
 	const alternatives = schemaAlternatives(record);
-	if (alternatives.length > 0) {
-		return minimalExample(alternatives[0]);
-	}
+	if (alternatives.length > 0) return minimalExample(alternatives[0]);
 
 	const type = Array.isArray(record.type) ? record.type[0] : record.type;
 	switch (type) {
@@ -723,13 +637,19 @@ function formatFailureLine(
 	guidance: string,
 	args: unknown,
 	expectedSchema: unknown,
+	includeDescriptionNote = false,
 ): string {
 	const expectedFragment = formatCompactJson(compactSchemaFragment(expectedSchema), EXPECTED_FRAGMENT_MAX_LENGTH);
 	const example = minimalExample(expectedSchema);
 	const received = formatCompactJson(getValueAtPath(args, pathSegments, MISSING_VALUE), RECEIVED_VALUE_MAX_LENGTH);
+	const desc = includeDescriptionNote ? asRecord(expectedSchema)?.description : undefined;
+	const noteText =
+		typeof desc === "string" && desc.trim().length > 0
+			? `; Note: ${truncateText(desc.replace(/\s+/g, " ").trim(), 160)}`
+			: "";
 	const exampleText =
 		example === undefined ? "" : `; Example: ${formatCompactJson(example, RECEIVED_VALUE_MAX_LENGTH)}`;
-	return `  - ${path}: ${guidance}; Expected schema: ${expectedFragment}${exampleText}; Received: ${received}`;
+	return `  - ${path}: ${guidance}${noteText}; Expected schema: ${expectedFragment}${exampleText}; Received: ${received}`;
 }
 
 function formatValidationErrors(errors: readonly TLocalizedValidationError[], args: unknown, schema: unknown): string {
@@ -743,7 +663,14 @@ function formatValidationErrors(errors: readonly TLocalizedValidationError[], ar
 		const pathSegments = validationPathSegments(error);
 		const expectedSchema = schemaAtValidationError(schema, error);
 		lines.push(
-			formatFailureLine(path, pathSegments, validationGuidance(error, expectedSchema), args, expectedSchema),
+			formatFailureLine(
+				path,
+				pathSegments,
+				validationGuidance(error, expectedSchema),
+				args,
+				expectedSchema,
+				!TYPE_LEVEL_KEYWORDS.has(error.keyword),
+			),
 		);
 	}
 	return lines.join("\n") || "Unknown validation error";
@@ -759,10 +686,7 @@ function validationFailureSignature(errors: readonly TLocalizedValidationError[]
 	);
 }
 
-/**
- * Authoritative, bounded schema guidance for a provider- or validator-rejected tool call.
- * Kept here so every recovery path teaches the same schema and validator-safe minimal example.
- */
+/** Bounded schema guidance and validator-checked minimal example for rejected tool calls. */
 export function formatToolValidationEnrichment(tool: Pick<Tool, "parameters">): string {
 	const schema = `Full tool schema:\n${formatCompactJson(tool.parameters, 4000)}`;
 	try {
@@ -776,13 +700,7 @@ export function formatToolValidationEnrichment(tool: Pick<Tool, "parameters">): 
 	return schema;
 }
 
-/**
- * Finds a tool by name and validates the tool call arguments against its TypeBox schema
- * @param tools Array of tool definitions
- * @param toolCall The tool call from the LLM
- * @returns The validated arguments
- * @throws Error if tool is not found or validation fails
- */
+/** Finds a tool by name and validates the tool call arguments against its TypeBox schema. */
 export function validateToolCall(
 	tools: Tool[],
 	toolCall: ToolCall,
@@ -795,18 +713,7 @@ export function validateToolCall(
 	return validateToolArguments(tool, toolCall, options);
 }
 
-/**
- * Validates tool call arguments against the tool's TypeBox schema.
- *
- * The hot path is validate-first and allocation-free: valid arguments return the exact
- * argument object emitted by the model. Only invalid calls enter the deterministic
- * repair layer, which applies named, guard-checked shape repairs on a clone.
- *
- * @param tool The tool definition with TypeBox schema
- * @param toolCall The tool call from the LLM
- * @returns The validated (and potentially repaired) arguments
- * @throws Error with formatted message if validation fails
- */
+/** Validate-first tool argument check; only invalid calls clone and run deterministic repairs. */
 export function validateToolArguments(
 	tool: Tool,
 	toolCall: ToolCall,
@@ -820,9 +727,7 @@ export function validateToolArguments(
 		return args;
 	}
 
-	// A union of action shapes is validated against the branch the supplied discriminator names,
-	// so the errors, the repairs and the repair text all speak about that branch (measured live:
-	// a `list` call was told to fix the `set` branch's fields and its "true" was never coerced).
+	// Validate discriminated unions against the selected branch so errors and repairs match it.
 	const branch = selectUnionBranch(parameters, args);
 	const schema = branch ?? parameters;
 	const { validationErrors, modes, repaired } = repairToolArguments(toolCall.name, schema, args, {
@@ -846,8 +751,7 @@ export function validateToolArguments(
 		return repaired.args;
 	}
 
-	// Repairs walk the raw validator errors (a branch's `type` error is what a repair keys on);
-	// everything the model or telemetry reads speaks about the union decision that failed.
+	// Repairs inspect raw branch errors; outward messages and telemetry report consolidated union errors.
 	const reportedErrors = consolidateUnionErrors(validationErrors, schema, toolCall.arguments);
 	emitToolArgumentValidationTelemetry(options, {
 		outcome: "bounced",

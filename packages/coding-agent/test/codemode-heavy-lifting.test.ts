@@ -194,3 +194,24 @@ it("retains web metadata under host-only fencing and drops it when a hook rewrit
 	expect(await run()).toMatchObject({ data: { url: "https://fixture.example/" } });
 	for (const rewrite of ["replace", "append"] as const) expect((await run(rewrite)).data).not.toHaveProperty("url");
 });
+
+it("supports pure bounded btoa/atob without exposing Buffer, Uint8Array, or host globalThis", async () => {
+	const run = await runConfinedScript(`
+		return [
+			btoa("hello world"),
+			atob("aGVsbG8gd29ybGQ="),
+			atob(" aGVs\\nbG8= "),
+			atob("YW"),
+			typeof Buffer,
+			typeof Uint8Array,
+			typeof globalThis,
+		];
+	`);
+	expect(run.value).toEqual(["aGVsbG8gd29ybGQ=", "hello world", "hello", "a", "undefined", "undefined", "undefined"]);
+	await expect(runConfinedScript('return btoa("€");')).rejects.toThrow(/Latin-1/i);
+	await expect(runConfinedScript('return atob("Y");')).rejects.toThrow(/Invalid base64/i);
+	await expect(runConfinedScript('return atob("YW=");')).rejects.toThrow(/Invalid base64/i);
+	await expect(runConfinedScript('return atob("ab$d");')).rejects.toThrow(/Invalid base64/i);
+	await expect(runConfinedScript('return btoa("x".repeat(512 * 1024 + 1));')).rejects.toThrow(/512 KiB/);
+	await expect(runConfinedScript('return atob("A".repeat(700000));')).rejects.toThrow(/512 KiB/);
+});

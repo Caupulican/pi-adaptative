@@ -16,6 +16,14 @@ import type { RepoTier, RepoTierOverride, RepoTierRule, RepoTiersManifest } from
 import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
 import { findRepositoryGitDirectory, readCommonGitDir } from "../../kernel/path-scope.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
+import {
+	extractNestedExpansionScripts,
+	parseShellCompound,
+	type ShellCompoundNode,
+	type ShellToken,
+	stripPosixHereDocumentBodies,
+	tokenizeShellCommand,
+} from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { normalizeSlashes, pathContains } from "../../kernel/utils/paths.ts";
 import type { OwnerRulePolicy } from "../project-rules/durable-owner-rules.ts";
 import { configFile, REPO_TIERS_FILE_NAME } from "../storage/agent-paths.ts";
@@ -61,7 +69,6 @@ function expandRepoPatternPath(pattern: string): string {
 
 function compilePatternRegex(pattern: string, isPath: boolean): RegExp {
 	let normalized = isPath ? expandRepoPatternPath(pattern) : pattern.trim();
-	// A trailing "/**" names the base directory and everything beneath it, so it covers the base itself.
 	const coversBase = normalized.endsWith("/**");
 	if (coversBase) normalized = normalized.slice(0, -3);
 	let regex = "^";
@@ -69,34 +76,17 @@ function compilePatternRegex(pattern: string, isPath: boolean): RegExp {
 		const ch = normalized[i]!;
 		if (ch === "*") {
 			if (normalized[i + 1] === "*") {
-				if (normalized[i + 2] === "/") {
-					regex += "(?:.*/)?";
-					i += 2;
-				} else {
-					regex += ".*";
-					i += 1;
-				}
-			} else {
-				regex += isPath ? "[^/]*" : ".*";
-			}
-			continue;
-		}
-		if (ch === "?") {
-			regex += isPath ? "[^/]" : ".";
-			continue;
-		}
-		if (ch === "[") {
+				regex += normalized[i + 2] === "/" ? "(?:.*/)?" : ".*";
+				i += normalized[i + 2] === "/" ? 2 : 1;
+			} else regex += isPath ? "[^/]*" : ".*";
+		} else if (ch === "?") regex += isPath ? "[^/]" : ".";
+		else if (ch === "[" && normalized.indexOf("]", i + 1) > i) {
 			const end = normalized.indexOf("]", i + 1);
-			if (end > i) {
-				regex += normalized.slice(i, end + 1);
-				i = end;
-				continue;
-			}
-		}
-		regex += ch.replace(/[.+^${}()|\\]/g, "\\$&");
+			regex += normalized.slice(i, end + 1);
+			i = end;
+		} else regex += ch.replace(/[.+^${}()|\\]/g, "\\$&");
 	}
-	regex += coversBase ? "(?:/.*)?$" : "$";
-	return new RegExp(regex, "i");
+	return new RegExp(`${regex}${coversBase ? "(?:/.*)?$" : "$"}`, "i");
 }
 
 function globMatches(pattern: string, candidate: string, isPath: boolean): boolean {
@@ -114,11 +104,8 @@ function pathPrefixMatches(basePath: string, candidatePath: string): boolean {
 
 function isValidManifest(raw: unknown): raw is RepoTiersManifest {
 	if (!raw || typeof raw !== "object") return false;
-	const candidate = raw as Record<string, unknown>;
-	if (candidate.schemaVersion !== 1) return false;
-	if (!isRepoTier(candidate.defaultTier)) return false;
-	if (!Array.isArray(candidate.rules) || !Array.isArray(candidate.overrides)) return false;
-	return true;
+	const c = raw as Record<string, unknown>;
+	return c.schemaVersion === 1 && isRepoTier(c.defaultTier) && Array.isArray(c.rules) && Array.isArray(c.overrides);
 }
 
 /** Load and stat-cache `<agentDir>/repo-tiers.json`; returns undefined when absent or malformed. */
@@ -341,15 +328,91 @@ const REBUILDABLE_CACHE_DIRS = new Set([
 	".nuxt",
 ]);
 const SHELL_VAR_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
-const SHELL_VAR_REF_RE = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g;
+const SHELL_VAR_REF_RE = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))/g;
+const MAX_SHELL_COMPOUND_DEPTH = 6;
 
-function expandShellVars(raw: string, vars: ReadonlyMap<string, string>): string {
-	return raw.replace(SHELL_VAR_REF_RE, (full, braced?: string, plain?: string) => {
+function expandShellVars(raw: string, vars: ReadonlyMap<string, string>, depth = 0): string {
+	if (depth > 4) return raw;
+	return raw.replace(SHELL_VAR_REF_RE, (full, braced?: string, fallback?: string, plain?: string) => {
 		const key = braced ?? plain ?? "";
-		return (
-			vars.get(key) ?? (key === "TMPDIR" || key === "TMP" || key === "TEMP" ? (process.env[key] ?? tmpdir()) : full)
-		);
+		const bound = vars.get(key);
+		if (bound !== undefined && (fallback === undefined || bound !== "")) return bound;
+		if (key === "TMPDIR" || key === "TMP" || key === "TEMP") {
+			const envVal = process.env[key];
+			if (envVal) return envVal;
+			if (fallback !== undefined) return expandShellVars(fallback, vars, depth + 1);
+			return tmpdir();
+		}
+		if (fallback !== undefined) return expandShellVars(fallback, vars, depth + 1);
+		return full;
 	});
+}
+
+function hasParentTraversal(value: string): boolean {
+	return /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(value);
+}
+
+/** Strictly resolve `$(mktemp ...)` under GNU semantics; fails closed on unknown flags, unresolved vars, or `..`. */
+function resolveMktempTarget(
+	rawValue: string,
+	cwd: string,
+	vars: ReadonlyMap<string, string>,
+	_scratchDirs: readonly string[],
+): string | undefined {
+	const trimmed = rawValue.trim();
+	const outer = tokenizeShellCommand(trimmed, "posix", { compound: true });
+	const exps = outer?.length === 1 && outer[0]?.kind === "arg" ? outer[0].expansions : undefined;
+	if (exps?.length !== 1 || exps[0]?.kind !== "command") return undefined;
+	const body = exps[0].body;
+	if (trimmed !== `$(${body})` && trimmed !== `\`${body}\``) return undefined;
+	const innerTokens = tokenizeShellCommand(body.trim(), "posix", { compound: true });
+	if (!innerTokens?.length) return undefined;
+	const argv: string[] = [];
+	for (const token of innerTokens) {
+		if (token.kind !== "arg") return undefined;
+		const nested = extractNestedExpansionScripts(token.expansions);
+		if (nested.scripts.length > 0 || nested.unresolved.length > 0) return undefined;
+		argv.push(token.value);
+	}
+	if (commandBasename(argv[0]!) !== "mktemp") return undefined;
+	let hasT = false;
+	let hasTmpdirFlag = false;
+	let baseDir: string | undefined;
+	let suffix: string | undefined;
+	const templates: string[] = [];
+	let endOfOpts = false;
+	for (let i = 1; i < argv.length; i++) {
+		const arg = argv[i]!;
+		if (endOfOpts || !arg.startsWith("-") || arg === "-") templates.push(arg);
+		else if (arg === "--") endOfOpts = true;
+		else if (/^(?:-[duqt]+|--(?:directory|dry-run|quiet))$/.test(arg))
+			hasT ||= arg.startsWith("-") && !arg.startsWith("--") && arg.includes("t");
+		else if (arg === "-p") {
+			baseDir = argv[++i];
+			if (!baseDir) return undefined;
+		} else if (arg.startsWith("-p")) baseDir = arg.slice(2);
+		else if (arg === "--tmpdir" || arg === "--tmpdir=") hasTmpdirFlag = true;
+		else if (arg.startsWith("--tmpdir=")) baseDir = arg.slice(9);
+		else if (arg === "--suffix") {
+			suffix = argv[++i];
+			if (suffix === undefined) return undefined;
+		} else if (arg.startsWith("--suffix=")) suffix = arg.slice(9);
+		else return undefined;
+	}
+	const bad = (s: string) => /[$`]/.test(s) || hasParentTraversal(s);
+	const hasSlash = (s: string) => s.includes("/") || s.includes("\\");
+	if (templates.length > 1 || (suffix !== undefined && (hasSlash(suffix) || bad(suffix)))) return undefined;
+	const expTpl = templates[0] !== undefined ? expandShellVars(templates[0], vars) : undefined;
+	const expBase = baseDir !== undefined ? expandShellVars(baseDir, vars) : undefined;
+	if ((expTpl !== undefined && bad(expTpl)) || (expBase !== undefined && bad(expBase))) return undefined;
+	const fileName = `${expTpl ?? "tmp.XXXXXX"}${suffix ?? ""}`;
+	if (expBase !== undefined || hasT || hasTmpdirFlag || expTpl === undefined) {
+		if (expTpl !== undefined && hasSlash(expTpl)) return undefined;
+		const envTmp = vars.has("TMPDIR") ? vars.get("TMPDIR") : (process.env.TMPDIR ?? tmpdir());
+		if (expBase === undefined && (!envTmp || bad(envTmp) || !nodePath.isAbsolute(envTmp))) return undefined;
+		return nodePath.resolve(expBase !== undefined ? nodePath.resolve(cwd, expandPath(expBase)) : envTmp!, fileName);
+	}
+	return nodePath.resolve(cwd, expandPath(fileName));
 }
 
 function isTempOrScratchPath(resolved: string, extraScratchDirs: readonly string[]): boolean {
@@ -382,51 +445,33 @@ function classifyShellArgv(
 	const joined = argv.join(" ");
 	const rest = argv.slice(1);
 	const ops: EdgeOperation[] = [];
+	const add = (cls: EdgeOperation["class"], reason: string) =>
+		ops.push({ class: cls, operation: joined, reason: `${reason} (Tier 1)` });
+	const pos = positionalArgs(rest);
 
-	if (tool === "sudo" || (tool === "chmod" && rest.some((t) => /[augo]*\+.*s/i.test(t)))) {
-		ops.push({ class: "settings.authority", operation: joined, reason: "elevates OS privileges (Tier 1)" });
-	}
-	const publishVerbs = PUBLISH_VERBS[tool];
-	if (publishVerbs && positionalArgs(rest).some((arg) => publishVerbs.has(arg.toLowerCase()))) {
-		ops.push({ class: "package.publish", operation: joined, reason: "publishes a public package or image (Tier 1)" });
-	}
-	const deployVerbs = DEPLOY_SUBCOMMANDS[tool];
-	if (deployVerbs && positionalArgs(rest).some((arg) => deployVerbs.has(arg.toLowerCase()))) {
-		ops.push({
-			class: "operation.irreversible",
-			operation: joined,
-			reason: "runs a production/infrastructure deploy (Tier 1)",
-		});
-	}
-	if ((tool === "vercel" || tool === "netlify") && rest.includes("--prod")) {
-		ops.push({ class: "operation.irreversible", operation: joined, reason: "deploys to production (Tier 1)" });
-	}
-	if (tool === "wrangler" && rest[0] === "pages" && rest[1] === "deploy") {
-		ops.push({ class: "operation.irreversible", operation: joined, reason: "deploys Cloudflare Pages (Tier 1)" });
-	}
+	if (tool === "sudo" || (tool === "chmod" && rest.some((t) => /[augo]*\+.*s/i.test(t))))
+		add("settings.authority", "elevates OS privileges");
+	if (PUBLISH_VERBS[tool] && pos.some((arg) => PUBLISH_VERBS[tool]!.has(arg.toLowerCase())))
+		add("package.publish", "publishes a public package or image");
+	if (DEPLOY_SUBCOMMANDS[tool] && pos.some((a) => DEPLOY_SUBCOMMANDS[tool]!.has(a.toLowerCase())))
+		add("operation.irreversible", "runs a production/infrastructure deploy");
+	if ((tool === "vercel" || tool === "netlify") && rest.includes("--prod"))
+		add("operation.irreversible", "deploys to production");
+	if (tool === "wrangler" && rest[0] === "pages" && rest[1] === "deploy")
+		add("operation.irreversible", "deploys Cloudflare Pages");
 
 	if (tool === "gh") {
-		const [topic = "", verb = ""] = positionalArgs(rest).map((t) => t.toLowerCase());
-		if (topic === "release" && ["create", "edit", "delete", "upload"].includes(verb)) {
-			ops.push({
-				class: "package.publish",
-				operation: joined,
-				reason: "publishes or alters a GitHub release (Tier 1)",
-			});
-		} else if (repoTier !== "personal") {
+		const [topic = "", verb = ""] = pos.map((t) => t.toLowerCase());
+		if (topic === "release" && ["create", "edit", "delete", "upload"].includes(verb))
+			add("package.publish", "publishes or alters a GitHub release");
+		else if (repoTier !== "personal") {
 			const readOnly = GH_READ_ONLY.get(topic);
 			const isRead =
 				readOnly === "every" ||
 				readOnly?.has(verb) ||
 				EXTRA_GH_READ_ONLY[topic]?.includes(verb) === true ||
 				(topic === "api" && !rest.some((t) => ["POST", "PUT", "PATCH", "DELETE"].includes(t.toUpperCase())));
-			if (!isRead) {
-				ops.push({
-					class: "forge.write",
-					operation: joined,
-					reason: `modifies forge state in a ${repoTier} repository (Tier 1)`,
-				});
-			}
+			if (!isRead) add("forge.write", `modifies forge state in a ${repoTier} repository`);
 		}
 	}
 
@@ -435,74 +480,240 @@ function classifyShellArgv(
 		if (parsed) {
 			const { subcommand, rest: gitRest } = parsed;
 			const opts = gitRest.filter((t) => t.startsWith("-")).map((t) => t.toLowerCase());
-			const pos = positionalArgs(gitRest);
-			if (subcommand === "filter-branch" || subcommand === "filter-repo") {
-				ops.push({ class: "git.publish", operation: joined, reason: "rewrites git history (Tier 1)" });
-			} else if (subcommand === "push") {
+			const gitPos = positionalArgs(gitRest);
+			if (subcommand === "filter-branch" || subcommand === "filter-repo") add("git.publish", "rewrites git history");
+			else if (subcommand === "push") {
 				const forceOrDelete =
-					opts.some(
-						(o) =>
-							o === "-f" ||
-							o === "--force" ||
-							o === "--force-with-lease" ||
-							o === "--force-if-includes" ||
-							o === "--mirror" ||
-							o === "--delete",
-					) || pos.some((arg) => arg.startsWith("+") || arg.startsWith(":"));
+					opts.some((o) =>
+						["-f", "--force", "--force-with-lease", "--force-if-includes", "--mirror", "--delete"].includes(o),
+					) || gitPos.some((arg) => arg.startsWith("+") || arg.startsWith(":"));
 				const pushesTags =
 					opts.includes("--tags") ||
 					opts.includes("--follow-tags") ||
-					pos.some((arg) => arg === "tag" || arg.includes("refs/tags/"));
-				if (forceOrDelete || pushesTags) {
-					ops.push({
-						class: "git.publish",
-						operation: joined,
-						reason: pushesTags ? "pushes git tags (Tier 1)" : "force-pushes or deletes remote refs (Tier 1)",
-					});
-				} else if (repoTier !== "personal") {
-					ops.push({
-						class: "git.publish",
-						operation: joined,
-						reason: `pushes to remote in a ${repoTier} repository (Tier 1)`,
-					});
-				}
+					gitPos.some((arg) => arg === "tag" || arg.includes("refs/tags/"));
+				if (forceOrDelete || pushesTags)
+					add("git.publish", pushesTags ? "pushes git tags" : "force-pushes or deletes remote refs");
+				else if (repoTier !== "personal") add("git.publish", `pushes to remote in a ${repoTier} repository`);
 			} else if (subcommand === "tag") {
 				const mutatesTag =
-					opts.some(
-						(o) => o === "-d" || o === "--delete" || o === "-a" || o === "-s" || o === "-f" || o === "--force",
-					) ||
-					(pos.length > 0 && !opts.some((o) => GIT_TAG_READ_ONLY_FLAGS.has(o)));
-				if (mutatesTag) {
-					ops.push({ class: "git.publish", operation: joined, reason: "creates or deletes a git tag (Tier 1)" });
-				}
-			} else if (repoTier !== "personal" && isGitWorktreeDiscard(subcommand, gitRest)) {
-				ops.push({
-					class: "destructive.fs",
-					operation: joined,
-					reason: `discards uncommitted changes in a ${repoTier} repository (Tier 1)`,
-				});
-			}
+					opts.some((o) => ["-d", "--delete", "-a", "-s", "-f", "--force"].includes(o)) ||
+					(gitPos.length > 0 && !opts.some((o) => GIT_TAG_READ_ONLY_FLAGS.has(o)));
+				if (mutatesTag) add("git.publish", "creates or deletes a git tag");
+			} else if (repoTier !== "personal" && isGitWorktreeDiscard(subcommand, gitRest))
+				add("destructive.fs", `discards uncommitted changes in a ${repoTier} repository`);
 		}
 	}
 
 	if (DELETE_TOOLS.has(tool) || (tool === "find" && rest.includes("-delete"))) {
-		for (const target of positionalArgs(rest)) {
-			const resolved = nodePath.resolve(cwd, expandPath(expandShellVars(target, shellVars)));
-			if (isTempOrScratchPath(resolved, scratchDirs)) continue;
+		for (const target of pos) {
+			const expanded = expandShellVars(target, shellVars);
+			const unresolvedRef = /[$`]/.test(expanded);
+			const resolved = nodePath.resolve(cwd, expandPath(expanded));
+			if (!unresolvedRef && isTempOrScratchPath(resolved, scratchDirs)) continue;
 			const base = nodePath.basename(resolved);
-			const inGitRepo = base !== ".git" && Boolean(findRepositoryGitDirectory(resolved, "readable"));
-			if (inGitRepo) continue;
+			if (!unresolvedRef && base !== ".git" && findRepositoryGitDirectory(resolved, "readable")) continue;
 			if (
+				!unresolvedRef &&
 				repoTier === "personal" &&
 				REBUILDABLE_CACHE_DIRS.has(base) &&
 				pathContains(nodePath.resolve(scopeCwd), resolved)
 			)
 				continue;
-			ops.push({ class: "destructive.fs", operation: joined, reason: `deletes non-git path ${target} (Tier 1)` });
+			add("destructive.fs", `deletes non-git path ${target}`);
 			break;
 		}
 	}
 	return ops;
+}
+
+interface ShellWalkState {
+	cwd: string;
+	readonly vars: Map<string, string>;
+}
+
+function applyShellAssignment(
+	name: string,
+	rawValue: string,
+	state: ShellWalkState,
+	scratchDirs: readonly string[],
+	touched?: Set<string>,
+): void {
+	touched?.add(name);
+	const clear = () => (name === "TMPDIR" ? state.vars.set(name, "") : state.vars.delete(name));
+	if (/\$\(|`/.test(rawValue)) {
+		const resolved = resolveMktempTarget(rawValue, state.cwd, state.vars, scratchDirs);
+		if (resolved) state.vars.set(name, resolved);
+		else clear();
+		return;
+	}
+	const expanded = expandShellVars(rawValue, state.vars);
+	if (/[$`]/.test(expanded)) clear();
+	else state.vars.set(name, expanded);
+}
+
+function classifyPosixCommand(
+	cmd: string,
+	state: ShellWalkState,
+	scopeCwd: string,
+	repoTier: RepoTier,
+	scratchDirs: readonly string[],
+	depth: number,
+): EdgeOperation[] | undefined {
+	if (depth > MAX_SHELL_COMPOUND_DEPTH) return undefined;
+	const stripped = stripPosixHereDocumentBodies(cmd);
+	const tokens = tokenizeShellCommand(stripped.text, "posix", { compound: true });
+	if (!tokens) return undefined;
+	const ops: EdgeOperation[] = [];
+	const inspectToken = (token: ShellToken | undefined, localState: ShellWalkState): void => {
+		if (!token?.expansions?.length) return;
+		const nested = extractNestedExpansionScripts(token.expansions);
+		for (const script of nested.scripts) {
+			const nestedState: ShellWalkState = { cwd: localState.cwd, vars: new Map(localState.vars) };
+			const nestedOps = classifyPosixCommand(script, nestedState, scopeCwd, repoTier, scratchDirs, depth + 1);
+			if (nestedOps) ops.push(...nestedOps);
+			else {
+				const lexed = lexShellCommand(script);
+				if (lexed.ok) {
+					for (const seg of lexed.segments) {
+						ops.push(
+							...classifyShellArgv(seg, nestedState.cwd, scopeCwd, repoTier, scratchDirs, nestedState.vars),
+						);
+					}
+				}
+			}
+		}
+	};
+
+	const splitPrefix = (words: readonly string[]) => {
+		const prefix: Array<[string, string]> = [];
+		let i = 0;
+		for (; i < words.length; i++) {
+			const assign = SHELL_VAR_ASSIGN_RE.exec(words[i]!);
+			if (!assign) break;
+			prefix.push([assign[1]!, assign[2]!]);
+		}
+		return { prefix, seg: words.slice(i) };
+	};
+	const handleSimple = (
+		words: readonly string[],
+		targetState: ShellWalkState,
+		touched: Set<string> | undefined,
+		allowUnset: boolean,
+	): void => {
+		const { prefix, seg } = splitPrefix(words);
+		if (seg.length === 0) {
+			for (const [k, v] of prefix) applyShellAssignment(k, v, targetState, scratchDirs, touched);
+			return;
+		}
+		const cmdVars = new Map(targetState.vars);
+		for (const [k, v] of prefix) applyShellAssignment(k, v, { cwd: targetState.cwd, vars: cmdVars }, scratchDirs);
+		const cmdName = commandBasename(seg[0]!);
+		const drop = (name: string) => {
+			if (name === "TMPDIR") targetState.vars.set(name, "");
+			else targetState.vars.delete(name);
+			touched?.add(name);
+		};
+		const isDecl = /^(?:export|declare|typeset|local|readonly)$/u.test(cmdName);
+		if (isDecl || cmdName === "unset" || cmdName === "read" || cmdName === "printf") {
+			const redecl = /^(?:declare|local|typeset)$/u.test(cmdName);
+			for (let j = 1, end = false; j < seg.length; j++) {
+				const a = seg[j]!;
+				if (!end && a === "--") end = true;
+				else if (cmdName === "printf") {
+					if (end) break;
+					if (a === "-v" && seg[j + 1]) drop(seg[++j]!.replace(/\[.*$/u, ""));
+					else if (a.startsWith("-v") && a.length > 2) drop(a.slice(2).replace(/\[.*$/u, ""));
+				} else if (!end && cmdName === "read" && /^-[adinNptu]$/u.test(a)) j++;
+				else if (!end && a.startsWith("-")) continue;
+				else if (isDecl) {
+					const m = SHELL_VAR_ASSIGN_RE.exec(a);
+					if (m && allowUnset) applyShellAssignment(m[1]!, m[2]!, targetState, scratchDirs, touched);
+					else if (m || /^[A-Za-z_]\w*\+=/u.test(a)) drop(a.replace(/\+?=.*/su, ""));
+					else if (redecl && /^[A-Za-z_]\w*$/u.test(a)) drop(a);
+				} else drop(a.replace(/\[.*$/u, ""));
+			}
+			return;
+		}
+		if ((cmdName === "cd" || cmdName === "pushd" || cmdName === "chdir") && seg[1] && !seg[1].startsWith("-")) {
+			const target = expandShellVars(seg[1], cmdVars);
+			targetState.cwd = /[$`]/.test(target) ? "/" : nodePath.resolve(targetState.cwd, expandPath(target));
+			return;
+		}
+		ops.push(...classifyShellArgv(seg, targetState.cwd, scopeCwd, repoTier, scratchDirs, cmdVars));
+	};
+
+	const parsed = parseShellCompound(tokens, { allowHereDocuments: true });
+	if (typeof parsed === "string") {
+		for (const token of tokens) inspectToken(token, state);
+		const lexed = lexShellCommand(cmd);
+		if (!lexed.ok) return ops.length > 0 ? ops : undefined;
+		const fallbackState: ShellWalkState = { cwd: state.cwd, vars: new Map(state.vars) };
+		for (const rawSeg of lexed.segments) handleSimple(rawSeg, fallbackState, undefined, false);
+		return ops;
+	}
+
+	const walkNodes = (nodes: readonly ShellCompoundNode[], cur: ShellWalkState, touched?: Set<string>): void => {
+		for (const node of nodes) {
+			for (const redir of node.redirections) inspectToken(redir.target, cur);
+			if (node.kind === "simple") {
+				const targetState: ShellWalkState = node.piped ? { cwd: cur.cwd, vars: new Map(cur.vars) } : cur;
+				for (const word of node.words) inspectToken(word, targetState);
+				handleSimple(
+					node.words.map((w) => w.value),
+					targetState,
+					node.piped ? undefined : touched,
+					true,
+				);
+			} else if (node.kind === "group") {
+				const isolated = node.subshell || node.piped;
+				walkNodes(
+					node.body,
+					isolated ? { cwd: cur.cwd, vars: new Map(cur.vars) } : cur,
+					isolated ? undefined : touched,
+				);
+			} else if (node.kind === "if" || node.kind === "case" || node.kind === "loop") {
+				const branchTouched = new Set<string>(node.kind === "loop" && node.variable ? [node.variable.value] : []);
+				const lists = node.kind === "loop" ? [node.condition, node.body] : node.lists;
+				for (const list of lists) walkNodes(list, { cwd: cur.cwd, vars: new Map(cur.vars) }, branchTouched);
+				for (const name of branchTouched) {
+					cur.vars.delete(name);
+					touched?.add(name);
+				}
+			}
+		}
+	};
+
+	walkNodes(parsed, state);
+	return ops;
+}
+
+function applySimpleLexedSegments(
+	segments: readonly (readonly string[])[],
+	startCwd: string,
+	scopeCwd: string,
+	repoTier: RepoTier,
+	scratchDirs: readonly string[],
+	ops: EdgeOperation[],
+): void {
+	let currentCwd = startCwd;
+	const vars = new Map<string, string>();
+	for (const rawSeg of segments) {
+		let i = 0;
+		while (i < rawSeg.length) {
+			const assign = SHELL_VAR_ASSIGN_RE.exec(rawSeg[i]!);
+			if (!assign) break;
+			vars.set(assign[1]!, expandShellVars(assign[2]!, vars));
+			i++;
+		}
+		const seg = rawSeg.slice(i);
+		if (seg.length === 0) continue;
+		const cmdName = commandBasename(seg[0]!);
+		if ((cmdName === "cd" || cmdName === "pushd" || cmdName === "chdir") && seg[1] && !seg[1].startsWith("-")) {
+			currentCwd = nodePath.resolve(currentCwd, expandPath(expandShellVars(seg[1], vars)));
+			continue;
+		}
+		ops.push(...classifyShellArgv(seg, currentCwd, scopeCwd, repoTier, scratchDirs, vars));
+	}
 }
 
 /** Classify Tier 1 operations for a tool call under `repoTier` (`[]` for personal Tier 2 work). */
@@ -518,56 +729,40 @@ export function classifyTier1BoundaryOperations(input: {
 	const name = input.toolName.toLowerCase();
 	const args = input.args && typeof input.args === "object" ? (input.args as Record<string, unknown>) : {};
 	const ops: EdgeOperation[] = [];
-
 	if (name === "write" || name === "edit" || name === "edit-diff") {
 		for (const pathArg of getL2bRuntimePort().collectMutatedPaths(name, args)) {
-			if (isSecretPath(pathArg)) {
+			const secret = isSecretPath(pathArg);
+			if (secret || isAuthorityPath(pathArg, input.protectedWrites))
 				ops.push({
 					class: "settings.authority",
 					operation: `${name} ${pathArg}`,
-					reason: `modifies credential/secret path ${pathArg} (Tier 1)`,
+					reason: `modifies ${secret ? "credential/secret path" : "settings/authority file"} ${pathArg} (Tier 1)`,
 				});
-			} else if (isAuthorityPath(pathArg, input.protectedWrites)) {
-				ops.push({
-					class: "settings.authority",
-					operation: `${name} ${pathArg}`,
-					reason: `modifies settings/authority file ${pathArg} (Tier 1)`,
-				});
-			}
 		}
 		return ops;
 	}
-
 	const scratchDirs = input.scratchDirs ?? [];
 	const cmd = typeof args.command === "string" ? args.command : undefined;
+	if ((name === "bash" || name === "shell") && cmd !== undefined) {
+		const compoundOps = classifyPosixCommand(
+			cmd,
+			{ cwd: input.cwd, vars: new Map() },
+			input.scopeCwd,
+			input.repoTier,
+			scratchDirs,
+			0,
+		);
+		if (compoundOps !== undefined) return compoundOps;
+	}
 	if ((name === "bash" || name === "shell" || name === "powershell") && cmd !== undefined) {
 		const lexed = lexShellCommand(cmd);
 		if (lexed.ok) {
-			let currentCwd = input.cwd;
-			const vars = new Map<string, string>();
-			for (const rawSeg of lexed.segments) {
-				let i = 0;
-				while (i < rawSeg.length) {
-					const assign = SHELL_VAR_ASSIGN_RE.exec(rawSeg[i]!);
-					if (!assign) break;
-					vars.set(assign[1]!, expandShellVars(assign[2]!, vars));
-					i++;
-				}
-				const seg = rawSeg.slice(i);
-				if (seg.length === 0) continue;
-				const cmdName = commandBasename(seg[0]!);
-				if ((cmdName === "cd" || cmdName === "pushd" || cmdName === "chdir") && seg[1] && !seg[1].startsWith("-")) {
-					currentCwd = nodePath.resolve(currentCwd, expandPath(expandShellVars(seg[1], vars)));
-					continue;
-				}
-				ops.push(...classifyShellArgv(seg, currentCwd, input.scopeCwd, input.repoTier, scratchDirs, vars));
-			}
+			applySimpleLexedSegments(lexed.segments, input.cwd, input.scopeCwd, input.repoTier, scratchDirs, ops);
 			return ops;
 		}
 	}
-	for (const argv of extractToolShellArgvs(name, args)) {
+	for (const argv of extractToolShellArgvs(name, args))
 		ops.push(...classifyShellArgv(argv, input.cwd, input.scopeCwd, input.repoTier, scratchDirs));
-	}
 	return ops;
 }
 

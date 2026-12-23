@@ -1,6 +1,20 @@
+import { randomUUID } from "node:crypto";
+import { basename, dirname, join } from "node:path";
 import { Box, Container, Spacer, Text } from "@caupulican/pi-tui";
-import { type FileHandle, open as fsOpen, readFile as fsReadFile, stat as fsStat } from "fs/promises";
+import {
+	type FileHandle,
+	chmod as fsChmod,
+	lstat as fsLstat,
+	open as fsOpen,
+	readFile as fsReadFile,
+	realpath as fsRealpath,
+	rename as fsRename,
+	stat as fsStat,
+	unlink as fsUnlink,
+} from "fs/promises";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { fsyncDirectory } from "../../kernel/storage/atomic-file.ts";
+import { retryTransientWin32 } from "../../kernel/storage/win32-transient-fs.ts";
 import type { AgentTool } from "../../kernel/types.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { renderDiff } from "../../presentation/diff.ts";
@@ -57,11 +71,7 @@ import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
 type EditPreview = EditDiffResult | EditDiffError;
 
-// An identity mismatch at execution is not failure by itself: the edit re-reads and
-// re-validates its anchors against the current content, once, plus at most once more
-// when the file changes again before the pre-write identity check passes. The budget
-// bounds retries against OBSERVED changes only — a write landing after the last check
-// passes is never observed, so it neither consumes the budget nor fails the edit.
+// Retry budget for observed identity changes before the pre-write check passes.
 const MAX_STALE_LEASE_REFRESHES = 2;
 
 type EditRenderState = {
@@ -81,15 +91,28 @@ async function readOpenFile(handle: FileHandle): Promise<Buffer> {
 	return offset === content.length ? content : content.subarray(0, offset);
 }
 
-async function writeOpenFile(handle: FileHandle, content: string | Buffer): Promise<void> {
-	const buffer = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
+const ATOMIC_STAGING_FALLBACK_CODES = new Set(["EACCES", "EPERM", "EROFS", "EXDEV"]);
+
+async function writeBufferToHandle(handle: FileHandle, buffer: Buffer): Promise<void> {
 	let offset = 0;
 	while (offset < buffer.length) {
 		const { bytesWritten } = await handle.write(buffer, offset, buffer.length - offset, offset);
 		if (bytesWritten === 0) throw new Error("Edit write made no progress.");
 		offset += bytesWritten;
 	}
+}
+
+async function writeOpenFile(handle: FileHandle, content: string | Buffer): Promise<void> {
+	const buffer = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
+	await writeBufferToHandle(handle, buffer);
 	await handle.truncate(buffer.length);
+	await handle.sync();
+}
+
+function errorCode(error: unknown): string | undefined {
+	return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+		? error.code
+		: undefined;
 }
 
 async function inspectOpenFile(handle: FileHandle): Promise<OpenEditFileInspection> {
@@ -103,10 +126,82 @@ async function inspectOpenFile(handle: FileHandle): Promise<OpenEditFileInspecti
 export const localEditOperations: EditOperations = {
 	readFile: (path) => fsReadFile(path),
 	openFile: async (path) => {
-		const handle = await fsOpen(path, "r+");
+		let handle = await fsOpen(path, "r+");
+		const writeAtomicallyOrInPlace = async (content: string | Buffer): Promise<void> => {
+			const buffer = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
+			const stats = await handle.stat({ bigint: true });
+			const isPosix = process.platform !== "win32";
+			if (stats.nlink !== 1n || (isPosix && process.geteuid?.() !== Number(stats.uid))) {
+				await writeOpenFile(handle, buffer);
+				return;
+			}
+			let targetPath: string;
+			try {
+				targetPath = await fsRealpath(path);
+				const resolvedStats = await fsStat(targetPath, { bigint: true });
+				if (resolvedStats.dev !== stats.dev || resolvedStats.ino !== stats.ino) {
+					await writeOpenFile(handle, buffer);
+					return;
+				}
+			} catch {
+				await writeOpenFile(handle, buffer);
+				return;
+			}
+			const dir = dirname(targetPath);
+			const mode = Number(stats.mode & 0o7777n);
+			const tmpPath = join(dir, `.${basename(targetPath)}.${process.pid}.${randomUUID()}.tmp`);
+			let tmpHandle: FileHandle;
+			try {
+				tmpHandle = await fsOpen(tmpPath, "wx+", mode);
+			} catch (error) {
+				const code = errorCode(error);
+				if (code && ATOMIC_STAGING_FALLBACK_CODES.has(code)) {
+					await writeOpenFile(handle, buffer);
+					return;
+				}
+				throw error;
+			}
+			let tmpClosed = false;
+			let renamed = false;
+			try {
+				await writeBufferToHandle(tmpHandle, buffer);
+				if (isPosix) {
+					if (typeof tmpHandle.chmod === "function") await tmpHandle.chmod(mode);
+					else await fsChmod(tmpPath, mode);
+				}
+				await tmpHandle.sync();
+				const preRename = await fsLstat(targetPath, { bigint: true }).catch(() => undefined);
+				if (!preRename?.isFile() || preRename.dev !== stats.dev || preRename.ino !== stats.ino) {
+					tmpClosed = true;
+					await tmpHandle.close().catch(() => {});
+					await fsUnlink(tmpPath).catch(() => {});
+					await writeOpenFile(handle, buffer);
+					return;
+				}
+				if (isPosix) {
+					await fsRename(tmpPath, targetPath);
+					renamed = true;
+					const previousHandle = handle;
+					handle = tmpHandle;
+					tmpClosed = true;
+					await previousHandle.close().catch(() => {});
+					await fsyncDirectory(dir);
+				} else {
+					tmpClosed = true;
+					await tmpHandle.close();
+					await handle.close();
+					await retryTransientWin32(() => fsRename(tmpPath, targetPath));
+					renamed = true;
+					handle = await fsOpen(targetPath, "r+");
+				}
+			} finally {
+				if (!tmpClosed) await tmpHandle.close().catch(() => {});
+				if (!renamed) await fsUnlink(tmpPath).catch(() => {});
+			}
+		};
 		return {
 			readFile: () => readOpenFile(handle),
-			writeFile: (content) => writeOpenFile(handle, content),
+			writeFile: writeAtomicallyOrInPlace,
 			inspect: () => inspectOpenFile(handle),
 			close: () => handle.close(),
 		};
@@ -150,8 +245,7 @@ function validateEdits(edits: unknown): Edit[] {
 			throw new Error("Edit tool input is invalid. Every edit requires string oldText and newText fields.");
 		}
 	}
-	// Validation phase: a replacement carrying U+0000 is refused here, before the mutation queue,
-	// before the file is read and before anything is written.
+	// Refuse replacements carrying U+0000 before entering the mutation queue or reading the file.
 	assertNoNulInEditReplacements(edits as Edit[]);
 	return edits as Edit[];
 }
@@ -197,45 +291,24 @@ function createEditCallRenderComponent(): EditCallRenderComponent {
 }
 
 function getEditCallRenderComponent(state: EditRenderState, lastComponent: unknown): EditCallRenderComponent {
-	if (lastComponent instanceof Box) {
-		const component = lastComponent as EditCallRenderComponent;
-		state.callComponent = component;
-		return component;
-	}
-	if (state.callComponent) {
-		return state.callComponent;
-	}
-	const component = createEditCallRenderComponent();
-	state.callComponent = component;
-	return component;
+	if (lastComponent instanceof Box) state.callComponent = lastComponent as EditCallRenderComponent;
+	else state.callComponent ??= createEditCallRenderComponent();
+	return state.callComponent;
 }
 
 function getRenderablePreviewInput(args: RenderableEditArgs | undefined): { path: string; edits: Edit[] } | null {
-	if (!args) {
-		return null;
-	}
-
+	if (!args) return null;
 	const path = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : null;
-	if (!path) {
-		return null;
-	}
-
+	if (!path) return null;
 	if (
 		Array.isArray(args.edits) &&
 		args.edits.length > 0 &&
 		args.edits.every((edit) => typeof edit?.oldText === "string" && typeof edit?.newText === "string")
-	) {
+	)
 		return { path, edits: args.edits };
-	}
-
-	if (isSingleEditInput(args.edits, isRecordObject)) {
-		return { path, edits: [args.edits] };
-	}
-
-	if (typeof args.oldText === "string" && typeof args.newText === "string") {
+	if (isSingleEditInput(args.edits, isRecordObject)) return { path, edits: [args.edits] };
+	if (typeof args.oldText === "string" && typeof args.newText === "string")
 		return { path, edits: [{ oldText: args.oldText, newText: args.newText }] };
-	}
-
 	return null;
 }
 
@@ -293,18 +366,13 @@ function formatEditResult(
 			.filter((c) => c.type === "text")
 			.map((c) => c.text || "")
 			.join("\n");
-		if (!errorText || errorText === previewError) {
-			return undefined;
-		}
-		return theme.fg("error", errorText);
+		return !errorText || errorText === previewError ? undefined : theme.fg("error", errorText);
 	}
 
 	const resultDiff = result.details?.diff;
-	if (resultDiff && resultDiff !== previewDiff) {
-		return renderDiff(resultDiff, { filePath: rawPath ?? undefined });
-	}
-
-	return undefined;
+	return resultDiff && resultDiff !== previewDiff
+		? renderDiff(resultDiff, { filePath: rawPath ?? undefined })
+		: undefined;
 }
 
 async function editPathFailureWithRetainedPayload(
@@ -342,16 +410,8 @@ function getEditHeaderBg(
 	settledError: boolean | undefined,
 	theme: Theme,
 ): (text: string) => string {
-	if (preview) {
-		if ("error" in preview) {
-			return (text: string) => theme.bg("toolErrorBg", text);
-		}
-		return (text: string) => theme.bg("toolSuccessBg", text);
-	}
-	if (settledError) {
-		return (text: string) => theme.bg("toolErrorBg", text);
-	}
-	return (text: string) => theme.bg("toolPendingBg", text);
+	if (preview) return (text: string) => theme.bg("error" in preview ? "toolErrorBg" : "toolSuccessBg", text);
+	return (text: string) => theme.bg(settledError ? "toolErrorBg" : "toolPendingBg", text);
 }
 
 const COLLAPSED_EDIT_SNIPPET_LINES = 2;
@@ -485,11 +545,7 @@ function buildEditToolDefinition(
 							throw new Error("Retarget cannot change the retained source encoding");
 						encoding ??= retainedEncoding;
 					}
-					// The single resolution point: the call's own argument, then the user's fileEncodings
-					// rules, then the project's .editorconfig. A file none of them names is resolved from
-					// its own bytes by the managed codec, so a legacy source is edited byte-safely instead
-					// of handing the model a charset question. A foreign backend's metadata does not live
-					// on this filesystem, so only local edits consult declarations or the detection cache.
+					// Encoding precedence: call argument -> fileEncodings -> .editorconfig -> detected cache (local only).
 					let encodingSource: string | undefined;
 					let sourceMtimeMs: number | undefined;
 					if (encoding === undefined && options?.operations === undefined) {
@@ -538,10 +594,7 @@ function buildEditToolDefinition(
 						}
 					};
 
-					// One round binds its read and write to one open resource. Path and resource identity
-					// must agree before the read, immediately before the write, and after the write. A
-					// concurrent rename-over can make our resource stale, but cannot redirect the write
-					// into the foreign resource now occupying the pathname.
+					// Bind read and write to one open handle; verify path and handle identity before read, before write, and after write.
 					const runEditRound = async (): Promise<
 						| {
 								baseContent: string;
@@ -612,8 +665,7 @@ function buildEditToolDefinition(
 								);
 							}
 							await intentController.assertOpenEditFileStillTarget(lease, await opened.inspect(), signal);
-							// The bytes just written are in the resolved encoding by construction, so the next
-							// read or edit of this file resolves it without detecting it a second time.
+							// Cache the detected encoding under the post-write mtime to avoid re-detecting on next access.
 							if (recovered?.detected && options?.operations === undefined) {
 								const written = await fsStat(absolutePath).then(
 									(stats) => stats.mtimeMs,
@@ -665,8 +717,7 @@ function buildEditToolDefinition(
 						content: [
 							{
 								type: "text",
-								// Name the codec in the answer: a byte-preserving edit through a resolved encoding
-								// is a different guarantee from a plain UTF-8 write, and the reader must see it.
+								// Name the codec when editing through a resolved non-UTF-8 encoding.
 								text: `Successfully replaced ${edits.length} block(s) in ${path}. The changed region now reads (new-file line numbers; no need to read it back):\n${boundedDiffForModel(diffResult.diff)}${editEndingNotice(baseContent, newContent)}\nTo copy these exact bytes to a different new path, call write once for that path with contentRef ${contentReference.contentRef}.${
 									completedRound.encodingRecovery
 										? `\n[edited through the python codec as ${completedRound.encodingRecovery.encoding} (${completedRound.encodingRecovery.source})]`

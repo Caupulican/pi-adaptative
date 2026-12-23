@@ -17,6 +17,7 @@ import {
 	type GithubCreatedRun,
 	type GithubPolledSource,
 	type GithubRunAttempt,
+	type GithubRunMetadata,
 	type GithubRunNarrowing,
 	type GithubWatchReader,
 	type GithubWatchReading,
@@ -235,6 +236,30 @@ export class GithubWatchHostReader implements GithubWatchReader {
 		const createdAt = Date.parse(String(release.created_at));
 		if (!Number.isFinite(createdAt)) throw new Error("Invalid GitHub release.");
 		return createdAt < githubSince;
+	}
+
+	async inspectRun(repo: string, runId: number, signal: AbortSignal): Promise<GithubRunMetadata | undefined> {
+		try {
+			const { host, name } = await this.repository(repo, signal);
+			const run = record(await readGithubJson(this.port, host, `repos/${name}/actions/runs/${runId}`, signal));
+			if (run.id !== undefined && run.id !== runId) return undefined;
+			const cut = (value: unknown, limit: number): string | undefined => {
+				const text = word(value);
+				return text === undefined ? undefined : text.length > limit ? text.slice(0, limit) : text;
+			};
+			const metadata: GithubRunMetadata = {
+				...(cut(run.name, 200) === undefined ? {} : { name: cut(run.name, 200) }),
+				...(cut(run.display_title, 200) === undefined ? {} : { displayTitle: cut(run.display_title, 200) }),
+				...(cut(run.head_branch, 200) === undefined ? {} : { headBranch: cut(run.head_branch, 200) }),
+				...(cut(run.head_sha, 64) === undefined ? {} : { headSha: cut(run.head_sha, 64) }),
+				...(cut(run.event, 64) === undefined ? {} : { event: cut(run.event, 64) }),
+				...(cut(run.path, 200) === undefined ? {} : { workflowPath: cut(run.path, 200) }),
+				...(cut(run.status, 64) === undefined ? {} : { status: cut(run.status, 64) }),
+			};
+			return Object.keys(metadata).length > 0 ? metadata : undefined;
+		} catch {
+			return undefined;
+		}
 	}
 
 	async observe(

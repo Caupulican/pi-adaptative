@@ -1,5 +1,7 @@
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect, it } from "vitest";
+import { workerExecutionEvidence } from "../src/core/delegation/worker-attempt-tools.ts";
+import { WorkerMutationEvidence } from "../src/core/delegation/worker-mutation-evidence.ts";
 import {
 	commandReceiptFor,
 	recordCommandReceipt,
@@ -96,4 +98,43 @@ it("keeps command evidence without advertising disabled report checks", () => {
 				: undefined,
 		);
 	}
+});
+
+it("bounds nested carrier command receipts to the last 12 citations without polluting successfulMutations", () => {
+	const commandReceipts: ReturnType<typeof commandReceiptFor>[] = [];
+	const successfulMutations = new Map();
+	const carrierReceipts = new Map<string, string>();
+	const mutations = new WorkerMutationEvidence({
+		attemptId: "carrier-receipts",
+		cwd: process.cwd(),
+		shellReadOnly: true,
+		store: {
+			getMutationProgress: () => ({ changedFiles: [], uncertain: false, matched: false }),
+			recordChangedFile: () => {},
+			recordNativeWriteProgress: () => {},
+			recordUncertainMutation: () => {},
+		},
+		onPersistenceFailure: () => {},
+	});
+	const observer = workerExecutionEvidence({
+		admittedCalls: new Set(["exec-1"]),
+		mutations,
+		successfulMutations,
+		carrierReceipts,
+		commandReceipts: commandReceipts as never,
+		reportHandshake: true,
+		reportCapture: {},
+		requestId: () => "req-1",
+	});
+	observer.start("exec-1", "execute", {});
+	for (let i = 0; i < 15; i++) {
+		observer.start(`cmd-${i}`, "bash", { command: `echo ${i}` }, "exec-1");
+		observer.end(`cmd-${i}`, { content: [], details: { exitCode: 0 } });
+	}
+	observer.end("exec-1", { content: [], details: {} });
+	expect(successfulMutations.size).toBe(0);
+	const note = carrierReceipts.get("exec-1")!;
+	expect(note).toContain("last 12");
+	expect(note).toContain("Earlier receipts omitted (3).");
+	expect((note.match(/receiptId/g) ?? []).length).toBe(12);
 });
