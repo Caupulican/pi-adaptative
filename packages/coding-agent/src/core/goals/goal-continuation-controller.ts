@@ -84,24 +84,6 @@ export function boundWatchesOf(
 	};
 }
 
-/** Wait decision for live bound watches; `resumeAt` recovers a lost wake. */
-function watchWait(
-	live: readonly GoalBoundWatch[],
-	baseDecision: GoalContinuationBaseDecision,
-	now: string | undefined,
-	message: string,
-): GoalContinuationDecision {
-	const remaining = live.flatMap((watch) => (watch.remainingMs === undefined ? [] : [watch.remainingMs]));
-	const timing = planWaitTiming(remaining.length > 0 ? Math.max(1, Math.min(...remaining)) : undefined, now);
-	return {
-		...baseDecision,
-		action: "waiting",
-		reasonCode: "watch_in_flight",
-		message,
-		...(timing.resumeAt ? { resumeAt: timing.resumeAt } : {}),
-	};
-}
-
 function namedWatches(watches: readonly GoalBoundWatch[]): string {
 	return watches.map((watch) => `${watch.watchId} (requirement ${watch.requirementId}, ${watch.status})`).join(", ");
 }
@@ -278,10 +260,8 @@ export function evaluateGoalContinuation(args: {
 	/** Latest watches bound to this goal's requirements (`GoalWatchFacts.boundTo`). */
 	boundWatches?: readonly GoalBoundWatch[];
 	isCovered?: (requirementId: string) => boolean;
-	/** Whether a watch the session armed for itself still waits. */
-	sessionWatchLive?: boolean;
-	/** Earliest remaining milliseconds across live own watches, when any exist. */
-	sessionWatchRemainingMs?: number;
+	/** Earliest remaining milliseconds of a session watch with no requirement binding. */
+	unboundWatchRemainingMs?: number;
 	/** Open requirements System One judged, at p >= 0.90, to wait on state outside the session (`goal-outside-wait.ts`). */
 	outsideWaitRequirementIds?: readonly string[];
 }): GoalContinuationDecision {
@@ -309,9 +289,26 @@ export function evaluateGoalContinuation(args: {
 
 	const admissionTime = args.now === undefined ? Date.now() : Date.parse(args.now);
 	const watched = boundWatchesOf(state, args.boundWatches, state.requirements);
+	const linked = new Set([...watched.live, ...watched.ended].map((watch) => watch.requirementId));
+	// A specific watch result must be acted on even if another watch is still running.
+	const outside = (args.outsideWaitRequirementIds ?? []).filter(
+		(id) => openRequirementIds.includes(id) && !linked.has(id),
+	);
+	const watchIds = new Set(watched.live.map((watch) => watch.requirementId));
+	const remaining = watched.live.flatMap((watch) => (watch.remainingMs === undefined ? [] : [watch.remainingMs]));
+	const { unboundWatchRemainingMs } = args;
+	const holdingOutside = unboundWatchRemainingMs !== undefined && outside.length > 0;
+	if (holdingOutside) {
+		for (const id of outside) watchIds.add(id);
+		remaining.push(unboundWatchRemainingMs);
+	}
+	const watchAt = planWaitTiming(
+		remaining.length ? Math.max(1, Math.min(...remaining)) : undefined,
+		args.now,
+	).resumeAt;
 	const { runnable, waitingOnWatch, waitingOnExecutor, refusalWaits } = projectRunnableRequirements(
 		state.requirements,
-		new Set(watched.live.map((item) => item.requirementId)),
+		watchIds,
 		args.isCovered ?? (() => false),
 		admissionTime,
 	);
@@ -361,11 +358,11 @@ export function evaluateGoalContinuation(args: {
 				`A system interruption occurred, but background tool_task(s) ${[...args.inFlightToolTaskIds].join(", ")} are still running; waiting before continuing.`,
 			);
 		if (watched.live.length > 0)
-			return watchWait(
-				watched.live,
-				baseDecision,
-				args.now,
+			return decide(
+				"waiting",
+				"watch_in_flight",
 				`A system interruption occurred, but watch(es) ${namedWatches(watched.live)} still wait on outside work for open requirements; waiting for their wake before stopping.`,
+				watchAt ? { resumeAt: watchAt } : undefined,
 			);
 		return decide("ask-user", "goal_blocked", blockedMsg);
 	}
@@ -387,52 +384,7 @@ export function evaluateGoalContinuation(args: {
 			"stall_recovery_exhausted",
 			`The goal remained unchanged for ${state.stallTurns} turns, exhausting its recovery grace after the ${args.settings.maxStallTurns}-turn threshold. Owner input or a changed plan is required before continuing. ${SHARED_PREMISE_CHECK}`,
 		);
-	const boundLiveIds = new Set(watched.live.map((item) => item.requirementId));
-	const outsideOpenIds = args.sessionWatchLive
-		? (args.outsideWaitRequirementIds ?? []).filter((id) => openRequirementIds.includes(id))
-		: [];
-	const hasUnboundOutsideWait = outsideOpenIds.some((id) => !boundLiveIds.has(id));
-	const unboundWatchCovered =
-		hasUnboundOutsideWait &&
-		openRequirementIds.length > 0 &&
-		openRequirementIds.every((id) =>
-			projectRunnableRequirements(
-				state.requirements,
-				new Set([...boundLiveIds, ...outsideOpenIds]),
-				args.isCovered ?? (() => false),
-				admissionTime,
-			).waitingOnWatch.has(id),
-		);
-	const allOpenWaitingOnBoundWatch =
-		waitingOnWatch.size > 0 && openRequirementIds.every((id) => waitingOnWatch.has(id));
-	const watchWaitDecision = (): GoalContinuationDecision | undefined => {
-		if (allOpenWaitingOnBoundWatch) {
-			return watchWait(
-				watched.live,
-				baseDecision,
-				args.now,
-				`Every open requirement waits on a live watch: ${namedWatches(watched.live)}. Each wakes you with its result, or with what it last saw when its deadline passes.`,
-			);
-		}
-		if (unboundWatchCovered) {
-			const remaining = [
-				...watched.live.flatMap((watch) => (watch.remainingMs === undefined ? [] : [watch.remainingMs])),
-				...(args.sessionWatchRemainingMs === undefined ? [] : [args.sessionWatchRemainingMs]),
-			];
-			const timing = planWaitTiming(
-				remaining.length > 0 ? Math.max(1, Math.min(...remaining)) : undefined,
-				args.now,
-			);
-			return {
-				...baseDecision,
-				action: "waiting",
-				reasonCode: "watch_in_flight",
-				message: `Every open requirement waits on live watch(es) covering outside work (${[...new Set([...boundLiveIds, ...outsideOpenIds])].join(", ")}). Each wakes you when it ends.`,
-				...(timing.resumeAt ? { resumeAt: timing.resumeAt } : {}),
-			};
-		}
-		return undefined;
-	};
+	const allOpenWaitingOnWatch = waitingOnWatch.size > 0 && openRequirementIds.every((id) => waitingOnWatch.has(id));
 
 	const objectiveRefusal = currentGoalExecutorRefusal(state, admissionTime);
 	if (objectiveRefusal)
@@ -461,7 +413,7 @@ export function evaluateGoalContinuation(args: {
 			state.stallTurns >= hardStop &&
 			!args.planStepsInFlight &&
 			!args.inFlightToolTaskIds?.size &&
-			!watchWaitDecision()
+			!allOpenWaitingOnWatch
 		)
 			return stallExhaustedDecision();
 		const syncRequirementIds = reqs.map((r) => r.id);
@@ -528,8 +480,15 @@ export function evaluateGoalContinuation(args: {
 			"tool_task_in_flight",
 			`Background tool_task(s) ${[...args.inFlightToolTaskIds].join(", ")} are still running; wait once via tool_task before continuing or completing.`,
 		);
-	const activeWatchWait = watchWaitDecision();
-	if (activeWatchWait) return activeWatchWait;
+	if (allOpenWaitingOnWatch)
+		return decide(
+			"waiting",
+			"watch_in_flight",
+			holdingOutside
+				? `Live watches cover the remaining outside work (${[...watchIds].join(", ")}). Each wakes you when it ends.`
+				: `Every open requirement waits on a live watch: ${namedWatches(watched.live)}. Each wakes you with its result, or with what it last saw when its deadline passes.`,
+			watchAt ? { resumeAt: watchAt } : undefined,
+		);
 	if (hardStop > 0 && state.stallTurns >= hardStop) return stallExhaustedDecision();
 	if (workerContinuation) return workerContinuation;
 	if (planWait) return planWait;
@@ -589,11 +548,12 @@ export function evaluateGoalContinuation(args: {
 		openRequirementIds.every((id) => heldIds.has(id)) &&
 		blockedRequirementIds.every((id) => heldIds.has(id))
 	) {
-		const retryAt = refusalWaits
+		const deadlines = refusalWaits
 			.filter((item) => !exhaustedIds.has(item.id))
-			.map((item) => item.executorRefusal!.retryAt)
-			.sort()[0];
-		if (!retryAt && watched.live.length === 0)
+			.map((item) => item.executorRefusal!.retryAt);
+		if (watchAt) deadlines.push(watchAt);
+		const retryAt = deadlines.sort((a, b) => Date.parse(a) - Date.parse(b))[0];
+		if (!retryAt && watchIds.size === 0)
 			return decide(
 				"ask-user",
 				"executor_admission_exhausted",
@@ -602,7 +562,7 @@ export function evaluateGoalContinuation(args: {
 		return decide(
 			"waiting",
 			"executor_admission_backoff",
-			"The remaining work waits on an eligible executor or a bound watch. Admission will be retried at its deadline.",
+			"The remaining work waits on an eligible executor or a live watch. Recheck at the earliest deadline.",
 			retryAt ? { resumeAt: retryAt } : undefined,
 		);
 	}
@@ -621,10 +581,7 @@ export function evaluateGoalContinuation(args: {
 			{ endedWatches: watched.ended },
 		);
 	// System One judged these requirements to wait on outside state, and nothing the session armed follows any of it.
-	const linked = new Set([...watched.live, ...watched.ended].map((watch) => watch.requirementId));
-	const unwatched = args.sessionWatchLive
-		? []
-		: (args.outsideWaitRequirementIds ?? []).filter((id) => openRequirementIds.includes(id) && !linked.has(id));
+	const unwatched = holdingOutside ? [] : outside;
 	if (unwatched.length > 0)
 		return decide(
 			"continue",

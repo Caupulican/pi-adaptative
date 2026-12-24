@@ -1,8 +1,20 @@
 import { rmSync } from "node:fs";
+import { getModel } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
+import { CacheLaneGuard } from "../src/core/context/cache-lane-guard.ts";
 import type { ParentExecutionContext } from "../src/core/delegation/parent-execution-context.ts";
 import { workerExecutionBoundary } from "../src/core/delegation/worker-execution-boundary.ts";
+import {
+	createWorkerRequestPlanner,
+	wrapPlanRequestWithEdgeScope,
+} from "../src/core/delegation/worker-request-planner.ts";
+import {
+	ownerEdgeGrants,
+	type SessionEdgeDeps,
+	visibleEdgeGrants,
+} from "../src/core/orchestration/agent-session-edge.ts";
 import type { TaskRuntimeProjection } from "../src/core/orchestration/task-runtime-state.ts";
+import type { TurnOriginRecord } from "../src/kernel/turn-origin-stamp.ts";
 import { lifecycleFor, now, ROOT_AGENT } from "./fixtures/worker-lifecycle.ts";
 
 it("rechecks the current conversation origin while preserving the dispatched owner lineage", () => {
@@ -57,6 +69,87 @@ it("rechecks the current conversation origin while preserving the dispatched own
 		snapshot = { ...snapshot, attempts: {} };
 		expect(inspect("bash", finalArgs, "/execution-checkout").refusal).toMatchObject({ block: true });
 		expect(check).not.toHaveBeenCalled();
+	} finally {
+		lifecycle.closeSession();
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+it("projects only the live worker's grants while a foreground run carries different authority", async () => {
+	const { lifecycle, directory, handle } = lifecycleFor(2);
+	try {
+		const initial = lifecycle.getTaskRuntimeSnapshot();
+		const attempt = initial.attempts[handle.attemptId]!;
+		const inbound = { v: 1, k: "inbound-channel", thirdParty: true } as const;
+		let foreground: TurnOriginRecord | undefined = inbound;
+		const edge: SessionEdgeDeps = {
+			getCwd: () => directory,
+			getRepoTier: () => "shared",
+			getBranch: () => [],
+			getEdgeRecords: () => [],
+			getSettingsAllow: () => ["package.publish", "git.publish", "agent.delegate"],
+			getOwnerSettingsAllow: () => ["git.publish", "agent.delegate"],
+			getRunOrigin: () => foreground,
+			appendCustomEntry: vi.fn(),
+			standing: { asksOwnerLive: false },
+		};
+		let snapshot = initial;
+		let at = Date.parse(now);
+		let projected: string[] = [];
+		const planner = createWorkerRequestPlanner({
+			guard: new CacheLaneGuard({
+				getCwd: () => directory,
+				getSessionId: () => "owner",
+				getDecisionLedger: () => undefined,
+			}),
+			clock: { now: () => at },
+			getTaskRuntimeSnapshot: () => snapshot,
+			getEdgeGrants: (origin) => ownerEdgeGrants(edge, origin),
+			getPipeline: () => ({
+				planWorkerRequest: async ({ messages }, read) => {
+					projected = read().map((grant) => grant.class);
+					return { messages };
+				},
+			}),
+		});
+		let agentId = ROOT_AGENT;
+		const plan = () =>
+			planner.planWorkerRequest({
+				agentId,
+				model: getModel("openai", "gpt-4o")!,
+				compactionTriggerTokens: undefined,
+				messages: [],
+				sentPrefixCount: 0,
+				toolNames: ["bash"],
+			});
+		const request = wrapPlanRequestWithEdgeScope({
+			durableHandle: handle,
+			executionPlan: { readOnly: false, shellReadOnly: false, writePaths: [] },
+			grant: { capabilities: ["process.exec"] },
+			reportCapabilities: { rootAnswer: false },
+			planRequest: plan,
+		})!;
+		expect(visibleEdgeGrants(edge, "run")).toEqual([]);
+		await request([], 0);
+		expect(projected).toEqual(["git.publish"]);
+		await plan();
+		expect(projected).toEqual([]);
+		agentId = "other-worker";
+		await request([], 0);
+		expect(projected).toEqual([]);
+		agentId = ROOT_AGENT;
+		foreground = undefined;
+		snapshot = {
+			...initial,
+			attempts: { ...initial.attempts, [handle.attemptId]: { ...attempt, admittedTurnOrigin: inbound } },
+		};
+		expect(visibleEdgeGrants(edge, "run")).toHaveLength(2);
+		await request([], 0);
+		expect(projected).toEqual([]);
+		snapshot = initial;
+		at = Date.parse(handle.expiresAt);
+		await request([], 0);
+		expect(projected).toEqual([]);
 	} finally {
 		lifecycle.closeSession();
 		rmSync(directory, { recursive: true, force: true });

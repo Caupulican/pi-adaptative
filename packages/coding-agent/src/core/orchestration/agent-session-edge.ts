@@ -257,6 +257,12 @@ export function ownerEdgeGrants(deps: SessionEdgeDeps, origin: TurnOriginRecord 
 	});
 }
 
+/** Show the grants the repository gate uses. The terminal keeps its own view during a run from another origin. */
+export function visibleEdgeGrants(deps: SessionEdgeDeps, view: "terminal" | "run"): EdgeGrantView[] {
+	if (deps.getRepoTier?.()) return ownerEdgeGrants(deps, view === "run" ? deps.getRunOrigin?.() : undefined);
+	return view === "run" ? effectiveEdgeGrants(deps) : sessionEdgeGrants(deps);
+}
+
 /** Where a run's words came from, in English for the model's lines (the notices catalogue's `heldActionOrigin`). */
 export function originLabel(origin: TurnOriginRecord): string {
 	return englishText().notices.heldActionOrigin(origin);
@@ -856,8 +862,10 @@ async function enforceRemoteOwnerEdge(
 /** Revoke a session or instruction grant; a settings grant is the machine's. Returns whether one was removed. */
 export function recordEdgeRevoke(deps: SessionEdgeDeps, edgeClass: EdgeClass, scopeKey?: string): boolean {
 	const validatedScope = requireValidEdgeScope(scopeKey, "revoke");
-	const current = sessionEdgeGrants(deps).filter((grant) => grant.class === edgeClass);
-	if (current.length === 0 || current.every((grant) => grant.source === "settings")) return false;
+	// A default or explicit settings grant can mask the branch record. Only the branch grant is revocable.
+	const current = collectEdgeGrants(deps.getEdgeRecords(), []);
+	if (!current.some((grant) => grant.class === edgeClass && (!validatedScope || grant.scopeKey === validatedScope)))
+		return false;
 	const record: EdgeRevokeRecord = {
 		version: 1,
 		class: edgeClass,

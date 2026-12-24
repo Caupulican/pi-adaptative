@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+### Changed
+
+- Pi recognizes the reviewed Claude Code 2.1.358 Linux x64 and Windows x64 builds. Command Code generation and account requests now use protocol version 1.100.3.
+- Refreshed the model catalogs and pricing. The catalogs now include Claude Sonnet 5.6 for Amazon Bedrock in India, Qwen4 35B-A3B, and the OpenRouter image models Nano Banana 3 (batch) and Riverflow V2.7 Pro.
+
 ## [0.105.52] - 2026-12-23
 
 ### Fixed

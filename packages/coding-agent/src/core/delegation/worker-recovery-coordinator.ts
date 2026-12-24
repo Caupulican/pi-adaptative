@@ -27,11 +27,11 @@ import type { WorkerExecutionPlan } from "./worker-execution-policy.ts";
 import type { PendingVerificationRecovery, WorkerLifecycle } from "./worker-lifecycle.ts";
 import { mayInvalidateWorkerReport } from "./worker-mutation-evidence.ts";
 import { clearWorkerTimer, warnWorker } from "./worker-notification-coordinator.ts";
-import { recordCommandReceipt } from "./worker-receipts.ts";
+import { commandReceiptFor } from "./worker-receipts.ts";
 import {
 	reportCapabilitiesOf,
 	SUBMIT_REPORT_TOOL_NAME,
-	type SubmittedWorkerReport,
+	type SubmitReportArguments,
 	submitReportParametersFor,
 	submittedReportFromArguments,
 } from "./worker-report.ts";
@@ -727,11 +727,10 @@ export class WorkerRecoveryCoordinator {
 					taskId: attempt.taskId,
 				})
 			: undefined;
-		const calls = new Map<string, { name: string; arguments: unknown; entryId: string }>();
-		const results = new Set<string>();
+		const calls = new Map<string, { name: string; arguments: unknown }>();
 		const blockers = new Set<string>();
-		const commandReceipts: WorkerCommandReceipt[] = [];
-		let submittedReport: SubmittedWorkerReport | undefined;
+		const replay = new Map<string, WorkerCommandReceipt>();
+		let reportArgs: SubmitReportArguments | undefined;
 		const profile = attempt.dispatch.executionContract?.worker.profile;
 		const shellReadOnly = profile?.readOnly === true || profile?.shellReadOnly === true;
 		// A request can cover only mutation results already present at its durable snapshot.
@@ -743,18 +742,17 @@ export class WorkerRecoveryCoordinator {
 					if (content.type !== "toolCall") continue;
 					const key = sessionLifecycleToolIdentityKey(undefined, entryId, content.id);
 					if (calls.has(key)) return undefined;
-					calls.set(key, { name: content.name, arguments: content.arguments, entryId });
+					calls.set(key, content);
 				}
 			} else if (message.role === "toolResult") {
 				const binding = transcript.toolResults.find((result) => result.resultMessageEntryId === entryId);
 				if (!binding?.assistantMessageEntryId) return undefined;
 				const key = sessionLifecycleToolIdentityKey(undefined, binding.assistantMessageEntryId, message.toolCallId);
 				const call = calls.get(key);
-				if (!call || results.has(key) || call.name !== message.toolName) return undefined;
+				if (!call || call.name !== message.toolName) return undefined;
 				const invocation = retainedToolInvocation(message.details);
 				if (
-					!binding?.requestId ||
-					binding.assistantMessageEntryId !== call.entryId ||
+					!binding.requestId ||
 					binding.callId !== message.toolCallId ||
 					binding.toolName !== call.name ||
 					!invocation ||
@@ -765,48 +763,50 @@ export class WorkerRecoveryCoordinator {
 					return undefined;
 				for (const failure of invocation.postprocessingFailures)
 					blockers.add(`recovered tool ${failure} failure for provider request ${invocation.requestId}`);
-				results.add(key);
+				calls.delete(key);
 				if (call.name === SUBMIT_REPORT_TOOL_NAME) {
-					if (invocation.operationStatus !== "success") return undefined;
-					if (!Value.Check(reportSchema, call.arguments)) return undefined;
-					try {
-						submittedReport = submittedReportFromArguments(call.arguments, reportCapabilities, commandReceipts);
-					} catch {
+					if (invocation.operationStatus !== "success" || !Value.Check(reportSchema, call.arguments))
 						return undefined;
-					}
+					reportArgs = call.arguments;
 					reportSnapshot = binding.requestPosition;
 				} else if (mayInvalidateWorkerReport(call.name, call.arguments, message.details, shellReadOnly)) {
 					lastMutation = binding.position;
 				}
-				recordCommandReceipt(
-					commandReceipts,
-					{
-						requestId: invocation.requestId,
-						toolCallId: message.toolCallId,
-						toolName: call.name,
-						args: call.arguments,
-						isError: invocation.operationStatus === "error",
-						result: message,
-					},
-					false,
-				);
+				const receipt = commandReceiptFor({
+					requestId: invocation.requestId,
+					toolCallId: message.toolCallId,
+					toolName: call.name,
+					args: call.arguments,
+					isError: invocation.operationStatus === "error",
+					result: message,
+				});
+				if (receipt) replay.set(entryId, receipt);
 			}
 		}
-		if ([...calls.keys()].some((id) => !results.has(id))) return undefined;
-		const reportPredatesMutation = submittedReport !== undefined && !(reportSnapshot > lastMutation);
+		if (calls.size) return undefined;
+		const reportPredatesMutation = reportArgs !== undefined && reportSnapshot <= lastMutation;
 		if (reportPredatesMutation)
 			blockers.add("A file operation may have invalidated the worker report. Submit an updated report.");
-		return {
-			attemptId,
-			messages: transcript.messages.map(({ message }) => message),
-			text: assistantResultText(last),
-			...(reportPredatesMutation ? { outdatedReport: true } : {}),
-			usage: last.usage,
-			stopReason: last.stopReason,
-			commandReceipts,
-			blockers: [...blockers],
-			...(submittedReport !== undefined && !reportPredatesMutation ? { submittedReport } : {}),
-		};
+		try {
+			const { read } = conversation.commandHistory(attemptId, replay);
+			const submittedReport =
+				!reportPredatesMutation && reportArgs
+					? submittedReportFromArguments(reportArgs, reportCapabilities, read)
+					: undefined;
+			return {
+				attemptId,
+				messages: transcript.messages.map(({ message }) => message),
+				text: assistantResultText(last),
+				...(reportPredatesMutation ? { outdatedReport: true } : {}),
+				usage: last.usage,
+				stopReason: last.stopReason,
+				commandReceipts: read(submittedReport?.report),
+				blockers: [...blockers],
+				...(submittedReport ? { submittedReport } : {}),
+			};
+		} catch {
+			return undefined;
+		}
 	}
 
 	/** Reconstruct legacy usage only before generation-attributed accounting becomes authoritative. */

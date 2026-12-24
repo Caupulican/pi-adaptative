@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -15,6 +17,7 @@ import {
 	prepareAdoptedChangelog,
 	stripEmptyUnreleasedSection,
 } from "./release-staging.mjs";
+import { evaluateRules, evaluateTagRules, releaseNotes } from "./release-steward-rules.mjs";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -227,4 +230,125 @@ test("prepareAdoptedChangelog folds next-cycle notes into the prepared version w
 			"",
 		].join("\n"),
 	);
+});
+
+
+test("release notes require a real entry in the target section across all packages", () => {
+	const changelog = (pkg, body) => ({
+		path: `packages/${pkg}/CHANGELOG.md`,
+		content: `## [Unreleased]\n\n## [1.2.3] - 2026-01-01\r\n${body}\r\n## [1.2.2]\n### Fixed\n- Old fix.\n`,
+	});
+	const empty = changelog("coding-agent", " \n");
+	for (const body of [
+		"", " ", "x", "### Fixed\n- x", "### Fixed", "### Added\n- ", "### Changed\n<!-- Placeholder -->",
+		"### Fixed\n- TBD.", "### Changed\nTODO", "### Added\n- Placeholder", "### Fixed\n- No changes yet.",
+	]) {
+		assert.throws(() => releaseNotes([empty, changelog("ai", body)], "1.2.3"), /No changelog entries/);
+	}
+	const ai = changelog("ai", "### Fixed\n- Provider fix.");
+	const tui = changelog("tui", "### Changed\n- Shorter prompts.");
+	assert.throws(() => releaseNotes([ai], "Unreleased"), /No changelog entries/);
+	assert.throws(() => releaseNotes([
+		{ ...ai, content: "## [Unreleased]\n### Fixed\n- Ready." },
+		{ ...tui, content: "## [1.2.3]" },
+	], "Unreleased"), /has no .*Unreleased/);
+	assert.equal(releaseNotes([ai, empty], "1.2.3"), "### Fixed\n- Provider fix.");
+	assert.equal(releaseNotes([ai, empty, tui], "1.2.3"),
+		"## ai\n\n### Fixed\n- Provider fix.\n\n## tui\n\n### Changed\n- Shorter prompts.");
+});
+
+test("preparation, promotion and publication validate the actual release notes before writing", () => {
+	const release = readFileSync(join(repoRoot, "scripts", "release.mjs"), "utf8");
+	const workflow = readFileSync(join(repoRoot, ".github", "workflows", "build-binaries.yml"), "utf8");
+	assert.match(release, /releaseNotesAt\(preflightSha, "Unreleased"\);[\s\S]+?bumpOrSetVersion\(RELEASE_TARGET\)/);
+	assert.match(release, /releaseNotesAt\(releaseSha, version\);[\s\S]+?requireGreenMainCi\(baseSha\);[\s\S]+?ensureTagPushed\(tag\);/);
+	assert.match(workflow, /node scripts\/release-readiness\.mjs "\$\{RELEASE_TAG\}"[\s\S]+?gh release create/);
+});
+
+test("release readiness rejects holds in the worktree, the tagged commit, or newer main", (t) => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-release-readiness-"));
+	t.after(() => rmSync(cwd, { recursive: true, force: true, maxRetries: 3 }));
+	// Isolate the fixture from any parent worktree, index, signing config or hooks.
+	const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+	env.GIT_CONFIG_NOSYSTEM = "1";
+	env.GIT_CONFIG_GLOBAL = join(cwd, "empty.gitconfig");
+	const options = { cwd, env, encoding: "utf8", stdio: "pipe" };
+	const git = (...args) => execFileSync("git", args, options);
+	const readiness = (tag) =>
+		spawnSync(process.execPath, [join(repoRoot, "scripts", "release-readiness.mjs"), tag], options);
+	const expectHeld = (tag, source) => {
+		const result = readiness(tag);
+		assert.equal(result.status, 1, source);
+		assert.match(result.stderr, /Release held by RELEASE_BLOCKERS\.md\./, source);
+		assert.equal(result.stdout, "", source);
+	};
+
+	git("init", "--quiet");
+	git("config", "user.name", "Release Fixture");
+	git("config", "user.email", "fixture@example.invalid");
+	mkdirSync(join(cwd, "packages", "ai"), { recursive: true });
+	writeFileSync(
+		join(cwd, "packages", "ai", "CHANGELOG.md"),
+		"## [1.2.4]\n### Fixed\n- Another fix.\n\n## [1.2.3]\n### Fixed\n- Provider fix.\n",
+	);
+	git("add", "packages");
+	git("commit", "-qm", "Clean release candidate");
+	git("tag", "v1.2.3");
+	git("update-ref", "refs/remotes/origin/main", "HEAD");
+	const open = readiness("v1.2.3");
+	assert.equal(open.status, 0, open.stderr);
+	assert.equal(open.stdout.trim(), "### Fixed\n- Provider fix.");
+
+	const hold = join(cwd, "RELEASE_BLOCKERS.md");
+	writeFileSync(hold, "Unresolved issue.\n");
+	expectHeld("v1.2.3", "worktree only");
+	// A local hold is decisive before any external commands. Keep gh and CI credentials out of this process.
+	const expectStewardHold = (tag, reason) => {
+		const result = spawnSync(process.execPath, [join(repoRoot, "scripts", "release-steward.mjs"), "tag", tag], {
+			cwd,
+			encoding: "utf8",
+			env: { PATH: cwd, SystemRoot: process.env.SystemRoot, GITHUB_REPOSITORY: "owner/fixture" },
+		});
+		assert.equal(result.status, 1, result.stderr);
+		assert.deepEqual(JSON.parse(result.stdout), { tag, valid: false, reasons: [reason] });
+		assert.match(result.stderr, /release_open \| fail/);
+		assert.doesNotMatch(result.stderr, /changelog_section/);
+	};
+	expectStewardHold("v1.2.3", "RELEASE_BLOCKERS.md lists unresolved items");
+
+	git("add", "RELEASE_BLOCKERS.md");
+	git("commit", "-qm", "Hold release");
+	git("tag", "v1.2.4");
+	rmSync(hold);
+	expectHeld("v1.2.4", "tagged hold deleted locally");
+	expectStewardHold("v9.9.9", "the release hold could not be checked");
+
+	git("update-ref", "refs/remotes/origin/main", "HEAD");
+	git("checkout", "-q", "--detach", "v1.2.3");
+	assert.equal(git("status", "--porcelain"), "");
+	expectHeld("v1.2.3", "newer origin/main only");
+});
+
+test("the steward keeps a release on hold even when its other checks are green", () => {
+	const facts = {
+		ref: "refs/heads/main", mainTip: "a", sha: "a", inputMode: "live", activeRuns: [],
+		tipCi: { status: "completed", conclusion: "success" }, entries: { total: 1 },
+		tipSubject: "Fix worker receipts", preparedUntagged: false,
+	};
+	assert.equal(evaluateRules({ ...facts, held: false }).release, true);
+	assert.equal(evaluateRules({ ...facts, held: true }).wouldRelease, false);
+	assert.equal(evaluateRules(facts).release, false);
+});
+
+test("tag validation distinguishes an unreadable hold from missing release notes", () => {
+	const facts = {
+		tag: "v1.2.3", packageVersion: "1.2.3", subjectMatches: true,
+		onMain: true, section: "### Fixed\n- Provider fix.", alreadyReleased: false,
+	};
+	assert.equal(evaluateTagRules({ ...facts, held: false }).valid, true);
+	assert.match(evaluateTagRules({ ...facts, tag: "invalid" }).reasons[0], /not a vX.Y.Z release tag/);
+	assert.deepEqual(evaluateTagRules(facts).reasons, ["the release hold could not be checked"]);
+	const missing = evaluateTagRules({ ...facts, held: false, section: undefined });
+	assert.equal(missing.valid, false);
+	assert.match(missing.reasons.join("\n"), /no readable notes/);
 });

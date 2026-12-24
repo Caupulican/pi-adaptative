@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { MIN_REPAIRED_RESOLUTION_CONFIDENCE, MIN_RESOLUTION_CONFIDENCE } from "../../kernel/decision/thresholds.ts";
 import { canonicalPathScopeIdentity } from "../../kernel/path-scope.ts";
+import { SessionMutationBusyError } from "../../kernel/session/session-append-order.ts";
 import { MAX_SESSION_HEADER_BYTES } from "../../kernel/session/session-manager.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { deepFreeze } from "../util/deep-freeze.ts";
@@ -86,6 +87,8 @@ export type SemanticVerificationReceipt = {
 	output: string;
 	truncated: boolean;
 	sequence: number;
+	/** Last finding visible at dispatch when a new finding opened before settlement. */
+	eligibleThrough?: number;
 	createdAt: string;
 };
 
@@ -127,6 +130,7 @@ export interface VerificationObligationsOptions {
 
 interface VerificationReceiptInput {
 	callId: string;
+	eligibleThrough?: number;
 	receiverId: string;
 	candidateBefore: string;
 	candidateAfter: string;
@@ -153,6 +157,18 @@ function validateOpenInput(input: OpenVerificationObligationInput): void {
 			"Semantic verification obligations require bounded source, reason, receiver, candidate and scope.",
 		);
 	}
+}
+
+/** Only resolved history may be displaced. Judged tokens always belong to active findings. */
+function appendObligations(snapshot: SemanticVerificationSnapshot, additions: SemanticVerificationObligation[]) {
+	const retained = [...snapshot.obligations];
+	while (retained.length + additions.length > MAX_OBLIGATIONS) {
+		const index = retained.findIndex((item) => item.status === "resolved");
+		if (index < 0)
+			throw new Error("Semantic verification obligation capacity reached; active obligations were retained.");
+		retained.splice(index, 1);
+	}
+	return [...retained, ...additions];
 }
 
 function matchesOpenInput(item: SemanticVerificationObligation, input: OpenVerificationObligationInput): boolean {
@@ -418,20 +434,8 @@ function readObligation(candidate: unknown): SemanticVerificationObligation | un
 
 function readReceipt(candidate: unknown): SemanticVerificationReceipt | undefined {
 	if (!isRecordObject(candidate)) return undefined;
-	const {
-		id,
-		callId,
-		receiverId,
-		candidateBefore,
-		candidateAfter,
-		succeeded,
-		tool,
-		args,
-		output,
-		truncated,
-		sequence,
-		createdAt,
-	} = candidate;
+	const { id, callId, receiverId, candidateBefore, candidateAfter, succeeded } = candidate;
+	const { tool, args, output, truncated, sequence, eligibleThrough, createdAt } = candidate;
 	if (
 		!isBoundedText(id, MAX_ID_LENGTH) ||
 		!isBoundedText(callId, MAX_ID_LENGTH) ||
@@ -444,6 +448,7 @@ function readReceipt(candidate: unknown): SemanticVerificationReceipt | undefine
 		!isBoundedText(output, MAX_RECEIPT_OUTPUT_LENGTH, true) ||
 		typeof truncated !== "boolean" ||
 		!isNonNegativeSafeInteger(sequence) ||
+		(eligibleThrough !== undefined && (!isNonNegativeSafeInteger(eligibleThrough) || eligibleThrough >= sequence)) ||
 		!isBoundedText(createdAt, 100)
 	) {
 		return undefined;
@@ -460,6 +465,7 @@ function readReceipt(candidate: unknown): SemanticVerificationReceipt | undefine
 		output,
 		truncated,
 		sequence,
+		...(eligibleThrough !== undefined ? { eligibleThrough } : {}),
 		createdAt,
 	};
 }
@@ -515,20 +521,19 @@ function resolutionProofFingerprint(
 		candidateId: input.candidateId,
 		disposition: input.disposition,
 		evidence: canonicalEvidenceSelections(input),
-		receipts: receipts.map(
-			({ id, sequence, role, candidateBefore, candidateAfter, succeeded, tool, args, output, truncated }) => ({
-				id,
-				sequence,
-				role,
-				candidateBefore,
-				candidateAfter,
-				succeeded,
-				tool,
-				args,
-				output,
-				truncated,
-			}),
-		),
+		receipts: receipts.map((receipt) => ({
+			id: receipt.id,
+			sequence: receipt.sequence,
+			eligibleThrough: receipt.eligibleThrough,
+			role: receipt.role,
+			candidateBefore: receipt.candidateBefore,
+			candidateAfter: receipt.candidateAfter,
+			succeeded: receipt.succeeded,
+			tool: receipt.tool,
+			args: receipt.args,
+			output: receipt.output,
+			truncated: receipt.truncated,
+		})),
 	});
 }
 
@@ -630,25 +635,23 @@ export class SemanticVerificationObligationTracker {
 			if (!isVerificationIdentity(receiverId)) {
 				throw new Error("Cannot rebind inherited verification obligations without a receiving session identity.");
 			}
-			const rebound = normalizeSnapshot(
-				{
-					...inherited,
-					branchKey,
-					sequence: inherited.sequence + 1,
-					evidenceRevision: inherited.evidenceRevision + 1,
-					obligations: inherited.obligations.map((item) =>
-						item.status === "active" ? { ...item, receiverId } : item,
-					),
-					receipts: [],
-					judgedTokens: [],
-					reportRegistrations: [],
-				},
+			const rebound = {
+				...inherited,
 				branchKey,
-			);
-			if (this.storage.getBranchKey() !== branchKey)
-				throw new Error("Verification obligation branch changed during fork rebind.");
-			this.storage.appendRecord(branchKey, rebound);
-			return { branchKey, snapshot: rebound };
+				obligations: inherited.obligations.map((item) =>
+					item.status === "active" ? { ...item, receiverId } : item,
+				),
+				receipts: [],
+				judgedTokens: [],
+				reportRegistrations: [],
+			};
+			try {
+				return { branchKey, snapshot: this.save(branchKey, rebound, true) };
+			} catch (error) {
+				// A busy read can still see the isolated child. Retry its checkpoint on the next admission.
+				if (!(error instanceof SessionMutationBusyError)) throw error;
+				return { branchKey, snapshot: normalizeSnapshot(rebound, branchKey) };
+			}
 		}
 		return { branchKey, snapshot: normalizeSnapshot(stored, branchKey) };
 	}
@@ -677,15 +680,6 @@ export class SemanticVerificationObligationTracker {
 		const { branchKey, snapshot } = this.load();
 		const duplicate = snapshot.obligations.find((item) => matchesOpenInput(item, input));
 		if (duplicate) return cloneObligation(duplicate);
-		if (snapshot.obligations.filter((item) => item.status === "active").length >= MAX_OBLIGATIONS)
-			throw new Error("Semantic verification obligation capacity reached; existing obligations remain active.");
-		const retainedObligations = [...snapshot.obligations];
-		while (retainedObligations.length >= MAX_OBLIGATIONS) {
-			const resolvedIndex = retainedObligations.findIndex((item) => item.status === "resolved");
-			if (resolvedIndex < 0)
-				throw new Error("Semantic verification obligation capacity reached; active obligations were retained.");
-			retainedObligations.splice(resolvedIndex, 1);
-		}
 		const obligation: SemanticVerificationObligation = {
 			id: this.createId(),
 			source: input.source,
@@ -698,16 +692,8 @@ export class SemanticVerificationObligationTracker {
 			status: "active",
 		};
 		if (!isBoundedText(obligation.id, MAX_ID_LENGTH)) throw new Error("Invalid verification obligation id.");
-		const retainedIds = new Set(retainedObligations.map((item) => item.id));
-		const next = this.save(
-			branchKey,
-			{
-				...snapshot,
-				obligations: [...retainedObligations, obligation],
-				judgedTokens: snapshot.judgedTokens.filter((item) => retainedIds.has(item.obligationId)),
-			},
-			true,
-		);
+		const obligations = appendObligations(snapshot, [obligation]);
+		const next = this.save(branchKey, { ...snapshot, obligations }, true);
 		return cloneObligation(next.obligations.find((item) => item.id === obligation.id)!);
 	}
 
@@ -754,22 +740,11 @@ export class SemanticVerificationObligationTracker {
 			ids.add(id);
 			additions.push({ ...input, reportId, id, sequence: snapshot.sequence + 1, status: "active" });
 		}
-		const retained = [...snapshot.obligations];
-		if (retained.filter((item) => item.status === "active").length + additions.length > MAX_OBLIGATIONS)
-			throw new Error("Semantic verification obligation capacity reached; report was not partially registered.");
-		while (retained.length + additions.length > MAX_OBLIGATIONS) {
-			const index = retained.findIndex((item) => item.status === "resolved");
-			if (index < 0)
-				throw new Error("Semantic verification obligation capacity reached; active obligations were retained.");
-			retained.splice(index, 1);
-		}
-		const retainedIds = new Set(retained.map((item) => item.id));
 		this.save(
 			branchKey,
 			{
 				...snapshot,
-				obligations: [...retained, ...additions],
-				judgedTokens: snapshot.judgedTokens.filter((item) => retainedIds.has(item.obligationId)),
+				obligations: appendObligations(snapshot, additions),
 				reportRegistrations: [...registrations, { id: reportId, receiverId, digest }],
 			},
 			additions.length > 0,
@@ -893,6 +868,7 @@ export class SemanticVerificationObligationTracker {
 			!isVerificationIdentity(input.receiverId) ||
 			!isBoundedText(input.candidateBefore, MAX_ID_LENGTH) ||
 			!isBoundedText(input.candidateAfter, MAX_ID_LENGTH) ||
+			(input.eligibleThrough !== undefined && !isNonNegativeSafeInteger(input.eligibleThrough)) ||
 			typeof input.succeeded !== "boolean" ||
 			!isBoundedText(input.tool, MAX_RECEIPT_TOOL_LENGTH)
 		) {
@@ -913,14 +889,19 @@ export class SemanticVerificationObligationTracker {
 				: text;
 		const storedArgs = preview(args.text);
 		const storedOutput = preview(output.text);
+		let maxActiveSequence = 0;
+		for (const item of snapshot.obligations) {
+			if (item.status === "active" && item.sequence > maxActiveSequence) maxActiveSequence = item.sequence;
+		}
+		const eligibleThrough =
+			input.eligibleThrough !== undefined && input.eligibleThrough < maxActiveSequence
+				? input.eligibleThrough
+				: undefined;
 		if (input.candidateBefore === input.candidateAfter) {
-			let maxActiveSequence = 0;
-			for (const item of snapshot.obligations) {
-				if (item.status === "active" && item.sequence > maxActiveSequence) maxActiveSequence = item.sequence;
-			}
 			const duplicate = snapshot.receipts.findLast(
 				(item) =>
 					item.sequence > maxActiveSequence &&
+					item.eligibleThrough === eligibleThrough &&
 					item.receiverId === input.receiverId &&
 					item.candidateBefore === input.candidateBefore &&
 					item.candidateAfter === input.candidateAfter &&
@@ -946,6 +927,7 @@ export class SemanticVerificationObligationTracker {
 			output: storedOutput,
 			truncated,
 			sequence: snapshot.sequence + 1,
+			eligibleThrough,
 			createdAt: this.now(),
 		};
 		if (!isBoundedText(receipt.id, MAX_ID_LENGTH) || !isBoundedText(receipt.createdAt, 100))
@@ -1039,7 +1021,7 @@ export class SemanticVerificationObligationTracker {
 		for (const { role, receiptId } of roles) {
 			const record = snapshot.receipts.find((item) => item.id === receiptId);
 			if (!record) return unresolved("evidence_receipt_missing", [{ receiptId, role }]);
-			if (record.sequence <= obligation.sequence)
+			if ((record.eligibleThrough ?? record.sequence - 1) < obligation.sequence)
 				return unresolved("evidence_predates_obligation", [{ receiptId, role }]);
 			if (record.receiverId !== obligation.receiverId)
 				return unresolved("evidence_receiving_lane_mismatch", [{ receiptId, role }]);

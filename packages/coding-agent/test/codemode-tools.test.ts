@@ -126,6 +126,85 @@ function surface(tools: AgentTool[], admit?: NestedCallHost["admit"]) {
 	};
 }
 
+function goalEvidenceSurface() {
+	const inspect = vi.fn(async () => ({ content: [{ type: "text" as const, text: "CI passed" }], details: {} }));
+	const record = vi.fn(async () => ({ content: [{ type: "text" as const, text: "recorded" }], details: {} }));
+	const { execute } = surface([
+		{
+			name: "bash",
+			label: "bash",
+			description: "Fixture command",
+			parameters: Type.Object({ command: Type.String() }),
+			execute: inspect,
+		},
+		{
+			name: "goal",
+			label: "goal",
+			description: "Fixture evidence",
+			parameters: Type.Object({
+				action: Type.String(),
+				kind: Type.String(),
+				uri: Type.String(),
+				summary: Type.String(),
+			}),
+			execute: record,
+		},
+	]);
+	return { execute, inspect, record };
+}
+
+it("keeps a same-script CI receipt for a later goal citation without recording older evidence or rerunning CI", async () => {
+	const { execute, inspect, record } = goalEvidenceSurface();
+	const producer = await execute.execute("run", {
+		code: `
+			await tools.bash({command:"gh run view 42"});
+			return await tools.goal({action:"add_evidence", kind:"tool", uri:"command: gh run  view 42;", summary:"CI passed"});
+		`,
+	});
+	expect(record).not.toHaveBeenCalled();
+	expect(producer.content[0]).toMatchObject({
+		type: "text",
+		text: expect.stringContaining("retry goal add_evidence with uri run#1"),
+	});
+	expect(producer.details).toMatchObject({
+		codeMode: {
+			trace: [
+				{ n: 1, tool: "bash", outcome: "ok", command: "gh run view 42", outputExcerpt: "CI passed" },
+				{ n: 2, tool: "goal", outcome: "refused" },
+			],
+		},
+	});
+	await execute.execute("cite", {
+		code: 'return await tools.goal({action:"add_evidence", kind:"tool", uri:"run#1", summary:"CI passed"})',
+	});
+	expect(record).toHaveBeenCalledOnce();
+	expect(inspect).toHaveBeenCalledOnce();
+});
+
+it.each([
+	["unawaited command", "tools.bash({command}); return await cite();", 1],
+	["concurrent command", "return await Promise.all([tools.bash({command}), cite()]);", 1],
+	["citation first in the same batch", "return await Promise.all([cite(), tools.bash({command})]);", 2],
+	["truncated command", 'command += "x".repeat(1200); await tools.bash({command}); return await cite();', 1],
+	[
+		"omitted command",
+		'for (let i = 0; i < 24; i++) await tools.bash({command:"echo filler"}); await tools.bash({command}); return await cite();',
+		25,
+	],
+] as const)("does not cite an older result for a same-execute %s", async (_label, body, n) => {
+	const { execute, record } = goalEvidenceSurface();
+	const result = await execute.execute("batch", {
+		code: `
+			let command = "gh run view 42";
+			const cite = () => tools.goal({action:"add_evidence", kind:"test", uri:command, summary:"passed"});
+			${body}
+		`,
+	});
+	expect(record).not.toHaveBeenCalled();
+	expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining(`uri batch#${n}`) });
+	expect(result.details).toMatchObject({ codeMode: { outcomes: { refused: 1 } } });
+});
+
 it("admits native execute recovery through leaf tools and keeps independent leaf refusals", async () => {
 	let stored: SemanticVerificationSnapshot | undefined;
 	const getCandidate = () => ({ id: "candidate", scope: "/work", kind: "repository" as const });

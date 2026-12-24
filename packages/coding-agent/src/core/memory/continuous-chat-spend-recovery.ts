@@ -59,6 +59,31 @@ export interface SpendState {
 	pendingCancels?: PendingCancel[];
 }
 
+/** Optional billing evidence lives beside the strict v3 file. Missing or invalid evidence never exempts a claim. */
+export function readSubscriptionAttempts(file: string): ReadonlyMap<string, string> | undefined {
+	try {
+		// Each compact entry contains a UUID and an identity digest. Allow room for the version and punctuation.
+		const text = readOptionalBoundedTextFileSync(file, MAX_CIRCUITS * 112 + 64, "Summary subscriptions");
+		if (!text) return undefined;
+		const value: unknown = JSON.parse(text);
+		if (
+			!isPlainRecord(value) ||
+			value.version !== 1 ||
+			!hasOnlyKeys(value, ["version", "attempts"]) ||
+			!isPlainRecord(value.attempts)
+		)
+			return undefined;
+		const attempts = new Map<string, string>();
+		for (const [token, digest] of Object.entries(value.attempts)) {
+			if (attempts.size >= MAX_CIRCUITS || !TOKEN_PATTERN.test(token) || !isSha256Hex(digest)) return undefined;
+			attempts.set(token, digest);
+		}
+		return attempts;
+	} catch {
+		return undefined;
+	}
+}
+
 export function isUtcDay(value: unknown): value is string {
 	if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
 	return isCanonicalIsoTimestamp(`${value}T00:00:00.000Z`);
@@ -212,6 +237,7 @@ export function readContinuousChatSpendState(file: string, getToday: () => strin
 			(item.pendingCancel !== undefined && !pendingCancel)
 		)
 			failState();
+		const claim = { token: item.token, ...(identity ? { identity } : {}) };
 		if (
 			item.status === "held" &&
 			hasOnlyKeys(item, ["status", "token", "until", "pendingAck", "pendingCancel"]) &&
@@ -235,14 +261,9 @@ export function readContinuousChatSpendState(file: string, getToday: () => strin
 			typeof item.owner.hostname === "string" &&
 			item.owner.hostname.length > 0
 		) {
-			circuits[key] = {
-				status: item.status,
-				token: item.token,
-				owner: item.owner,
-				...(identity ? { identity } : {}),
-			};
+			circuits[key] = { status: item.status, owner: item.owner, ...claim };
 		} else if (item.status === "unknown" && hasOnlyKeys(item, ["status", "token", "identity"])) {
-			circuits[key] = { status: item.status, token: item.token, ...(identity ? { identity } : {}) };
+			circuits[key] = { status: item.status, ...claim };
 		} else failState();
 	}
 	return {

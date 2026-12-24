@@ -118,8 +118,8 @@ export const AUTONOMY_COMMANDS = {
 		notGranted: (classes: string, single: boolean) =>
 			`Fronteira: ${classes} ${single ? "não foi concedida" : "não foram concedidas"} nesta sessão (uma concessão das configurações muda em edge.allow).`,
 		descriptions: {
-			"git.publish": "git push, tag e release rodam sem perguntar",
-			"package.publish": "publicar um pacote ou uma imagem roda sem perguntar",
+			"git.publish": "pushes e tags do Git e a verificação de releases no GitHub em execuções de terceiros",
+			"package.publish": "publicar pacotes ou imagens e criar ou alterar releases no GitHub no Tier 1",
 			"package.install": "instalar um pacote roda sem perguntar",
 			"destructive.fs":
 				"apagar o repositório, uma pasta que o contém, a pasta home, a raiz de um sistema de arquivos ou um disco, ou descartar um worktree compartilhado que guarda trabalho não commitado de outra sessão",

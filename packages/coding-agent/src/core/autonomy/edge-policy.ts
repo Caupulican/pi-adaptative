@@ -231,7 +231,7 @@ function classifyDeletion(
 }
 
 /** `git -C dir -c k=v <subcommand> …` → the subcommand and the arguments after it. */
-function gitInvocation(argv: readonly string[]): { subcommand: string; rest: string[] } | undefined {
+export function gitInvocation(argv: readonly string[]): { subcommand: string; rest: string[] } | undefined {
 	let index = 1;
 	while (index < argv.length) {
 		const token = argv[index] as string;
@@ -347,10 +347,15 @@ export type YoloBoundaryDecision = { kind: "block" | "confirm"; reason: string }
 // Outward actions of a run that carries a third party's words
 
 /** Publishers, the subcommands that publish, and their options that take a value (`npm --registry URL publish`). */
-const PACKAGE_PUBLISHERS: Readonly<Record<string, { verbs: ReadonlySet<string>; values: ReadonlySet<string> }>> = {
-	npm: {
-		verbs: new Set(["publish"]),
-		values: new Set([
+function publisher(verb: string, ...values: string[]) {
+	return { verb, values: new Set(values) };
+}
+const workspacePublisher = publisher("publish", "--cwd", "--registry", "--otp", "--tag", "--access");
+const PACKAGE_PUBLISHERS: ReadonlyMap<string, { verb: string; values: ReadonlySet<string> }> = new Map([
+	[
+		"npm",
+		publisher(
+			"publish",
 			"--registry",
 			"--otp",
 			"--tag",
@@ -360,17 +365,15 @@ const PACKAGE_PUBLISHERS: Readonly<Record<string, { verbs: ReadonlySet<string>; 
 			"--prefix",
 			"-C",
 			"--userconfig",
-		]),
-	},
-	pnpm: {
-		verbs: new Set(["publish"]),
-		values: new Set(["--filter", "-F", "-C", "--dir", "--registry", "--otp", "--tag", "--access"]),
-	},
-	yarn: { verbs: new Set(["publish"]), values: new Set(["--cwd", "--registry", "--otp", "--tag", "--access"]) },
-	bun: { verbs: new Set(["publish"]), values: new Set(["--cwd", "--registry", "--otp", "--tag", "--access"]) },
-	cargo: {
-		verbs: new Set(["publish"]),
-		values: new Set([
+		),
+	],
+	["pnpm", publisher("publish", "--filter", "-F", "-C", "--dir", "--registry", "--otp", "--tag", "--access")],
+	["yarn", workspacePublisher],
+	["bun", workspacePublisher],
+	[
+		"cargo",
+		publisher(
+			"publish",
 			"--manifest-path",
 			"-p",
 			"--package",
@@ -380,27 +383,16 @@ const PACKAGE_PUBLISHERS: Readonly<Record<string, { verbs: ReadonlySet<string>; 
 			"--registry",
 			"--token",
 			"--index",
-		]),
-	},
-	docker: {
-		verbs: new Set(["push"]),
-		values: new Set(["--context", "-c", "-H", "--host", "--config", "-l", "--log-level"]),
-	},
-	podman: {
-		verbs: new Set(["push"]),
-		values: new Set(["--connection", "-c", "--url", "--root", "--runroot", "--log-level"]),
-	},
-	gem: { verbs: new Set(["push"]), values: new Set(["--key", "--host", "--otp"]) },
-	twine: {
-		verbs: new Set(["upload"]),
-		values: new Set(["-r", "--repository", "--repository-url", "-u", "-p", "--config-file"]),
-	},
-	poetry: {
-		verbs: new Set(["publish"]),
-		values: new Set(["-C", "--directory", "-P", "--project", "-r", "--repository"]),
-	},
-	vsce: { verbs: new Set(["publish"]), values: new Set(["-p", "--pat", "-i", "--packagePath"]) },
-};
+		),
+	],
+	["docker", publisher("push", "--context", "-c", "-H", "--host", "--config", "-l", "--log-level")],
+	["podman", publisher("push", "--connection", "-c", "--url", "--root", "--runroot", "--log-level")],
+	["gem", publisher("push", "--key", "--host", "--otp")],
+	["twine", publisher("upload", "-r", "--repository", "--repository-url", "-u", "-p", "--config-file")],
+	["poetry", publisher("publish", "-C", "--directory", "-P", "--project", "-r", "--repository")],
+	["vsce", publisher("publish", "-p", "--pat", "-i", "--packagePath")],
+]);
+
 /** gh commands that only read; every other gh invocation acts on the forge (`forge.write`) or publishes a release. */
 export const GH_READ_ONLY: ReadonlyMap<string, ReadonlySet<string> | "every"> = new Map([
 	["alias", new Set(["list"])],
@@ -440,11 +432,15 @@ function operands(argv: readonly string[], values: ReadonlySet<string>): string[
 	return words.map(lower);
 }
 
+const GH_VALUES = new Set(["-R", "--repo", "-X", "--method", "-H", "--header", "-q", "--jq", "-t", "--template"]);
+
+/** A repository selector can precede the command or its verb. */
+export function githubOperands(argv: readonly string[]): string[] {
+	return operands(argv, GH_VALUES);
+}
+
 function classifyGhOutward(argv: readonly string[], joined: string): EdgeOperation | undefined {
-	const [group = "", verb = ""] = operands(
-		argv,
-		new Set(["-R", "--repo", "-X", "--method", "-H", "--header", "-q", "--jq", "-t", "--template"]),
-	);
+	const [group = "", verb = ""] = githubOperands(argv);
 	if (group === "api") {
 		const method = argv.find((_, index) => argv[index - 1] === "-X" || argv[index - 1] === "--method");
 		const writes =
@@ -462,6 +458,17 @@ function classifyGhOutward(argv: readonly string[], joined: string): EdgeOperati
 		: { class: "forge.write", operation: joined, reason: "acts on GitHub beyond reading" };
 }
 
+/** Tier rules inspect all positional arguments. Outward checks inspect the first three command operands. */
+export function isPackagePublication(tool: string, argv: readonly string[], tierOperands?: readonly string[]): boolean {
+	const publisher = PACKAGE_PUBLISHERS.get(tool);
+	if (!publisher) return false;
+	if ((tool === "docker" || tool === "podman") && argv.some((arg) => arg === "--push" || arg === "--push=true"))
+		return true;
+	if (tierOperands) return tierOperands.some((arg) => arg.toLowerCase() === publisher.verb);
+	// Includes `yarn workspace web publish` and `docker image push`.
+	return operands(argv, publisher.values).slice(0, 3).includes(publisher.verb);
+}
+
 function classifyOutwardArgv(argv: readonly string[]): EdgeOperation | undefined {
 	const joined = argv.join(" ");
 	const tool = commandTool(argv[0]);
@@ -472,14 +479,7 @@ function classifyOutwardArgv(argv: readonly string[]): EdgeOperation | undefined
 		return undefined;
 	}
 	if (tool === "gh") return classifyGhOutward(argv, joined);
-	const publisher = PACKAGE_PUBLISHERS[tool];
-	if (!publisher) return undefined;
-	// `yarn workspace web publish`, `yarn npm publish`, `docker image push`: the verb within the first operands.
-	const publishes =
-		operands(argv, publisher.values)
-			.slice(0, 3)
-			.some((word) => publisher.verbs.has(word)) ||
-		((tool === "docker" || tool === "podman") && argv.includes("--push"));
+	const publishes = isPackagePublication(tool, argv);
 	return publishes
 		? { class: "package.publish", operation: joined, reason: "publishes a package or image" }
 		: undefined;
@@ -639,12 +639,12 @@ export function ownerOnlyToolCallReason(toolName: string, args: unknown): string
 /**
  * The closed table of what only the owner's own terminal turn does, which a run opened from an owner channel (the
  * owner's listed identity on a chat platform) never does: each entry names whether an action of that tool is typed-only.
- * Standing grants, routines that would later run with the owner's authority, replies to third parties, secrets, the
+ * Edge grants, routines that would later run with the owner's authority, replies to third parties, secrets, the
  * harness itself, System One dispositions that unblock later autonomy, and the owner's proactivity settings.
  */
 type TypedOnlyRule = (action: string | undefined) => string | undefined;
 const REMOTE_OWNER_TYPED_ONLY: ReadonlyMap<string, TypedOnlyRule> = new Map<string, TypedOnlyRule>([
-	["goal", (action) => (action === "grant_edge" ? "goal grant_edge records a standing edge grant" : undefined)],
+	["goal", (action) => (action === "grant_edge" ? "goal grant_edge records a session edge grant" : undefined)],
 	[
 		"routine",
 		(action) =>
@@ -1184,7 +1184,12 @@ export function thirdPartyEdgeRefusal(operations: readonly EdgeOperation[]): { r
 	};
 }
 
+/** Keep the complete call in the retained head of middle-truncated diagnostics. */
+export function edgeGrantGuidance(edgeClass: EdgeClass): string {
+	return `If approved, use goal({ action: "grant_edge", edgeClass: "${edgeClass}", quote: "<complete owner message>" }). Otherwise ask the owner, who can type /edge allow ${edgeClass}.`;
+}
+
 /** The reason a blocked call carries: what stopped it and each way to grant it, pointers first. */
 export function edgeBlockReason(operation: EdgeOperation): string {
-	return `Edge [${EDGE_CONFIRMATION_REQUIRED}]: authorized in chat? Call goal grant_edge with edgeClass "${operation.class}" and the owner's complete message as quote. Otherwise the owner can type /edge allow ${operation.class}. Not run: ${operation.operation} — ${operation.class} (${operation.reason}) Continue with authorized work and report the blocked action. Do not retry unchanged.`;
+	return `${edgeGrantGuidance(operation.class)} Edge [${EDGE_CONFIRMATION_REQUIRED}]. Not run: ${operation.operation} — ${operation.class} (${operation.reason}) Continue with authorized work and report the blocked action. Do not retry unchanged.`;
 }

@@ -1,6 +1,5 @@
 /** Binds attempt-owned controls to the worker catalog and records physical calls within an admitted carrier. */
 
-import type { WorkerCommandReceipt } from "../../kernel/autonomy-contracts.ts";
 import type { BeforeToolCallResult } from "../../kernel/loop-config.ts";
 import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
 import { type AgentTool, AgentToolPolicyDeniedError } from "../../kernel/types.ts";
@@ -8,7 +7,7 @@ import { CODEMODE_EXECUTE_TOOL_NAME } from "../codemode/receipt.ts";
 import type { LaneToolExecutionObserver, LaneToolSurface } from "../execution/lane-tool-surface.ts";
 import { MAX_WORKER_REPORT_ENTRIES, MAX_WORKER_REPORT_TEXT_CHARS } from "./worker-claim.ts";
 import type { NativeWriteCompletion, WorkerMutationEvidence } from "./worker-mutation-evidence.ts";
-import { recordCommandReceipt } from "./worker-receipts.ts";
+import { recordCommandReceipt, type WorkerCommandHistory, type WorkerReceiptReader } from "./worker-receipts.ts";
 import {
 	createSubmitReportTool,
 	SUBMIT_REPORT_TOOL_NAME,
@@ -20,7 +19,7 @@ export function bindWorkerAttemptTools(
 	surface: LaneToolSurface,
 	hostTools: readonly AgentTool[],
 	report:
-		| { capture: WorkerReportCapture; capabilities: WorkerReportCapabilities; receipts: WorkerCommandReceipt[] }
+		| { capture: WorkerReportCapture; capabilities: WorkerReportCapabilities; receipts: WorkerReceiptReader }
 		| undefined,
 	assertOpen: () => void,
 ): AgentTool[] {
@@ -107,11 +106,12 @@ export function workerWriteCitation(evidence: WorkerWriteEvidence | undefined, i
 }
 
 export function workerExecutionEvidence(options: {
+	signal?: AbortSignal;
 	admittedCalls: ReadonlySet<string>;
 	mutations: WorkerMutationEvidence;
 	successfulMutations: Map<string, WorkerWriteEvidence>;
 	carrierReceipts?: Map<string, string>;
-	commandReceipts: WorkerCommandReceipt[];
+	commandReceipts: Pick<WorkerCommandHistory, "push">;
 	reportHandshake: boolean;
 	reportCapture: WorkerReportCapture;
 	requestId: () => string;
@@ -168,7 +168,8 @@ export function workerExecutionEvidence(options: {
 				return;
 			}
 			children.delete(id);
-			if (!result) return;
+			if (!result || options.signal?.aborted || !options.admittedCalls.has(child.parent)) return;
+			if (child.carrier && carriers.get(child.parent) !== child.carrier) return;
 			if (write?.recordedPath) child.carrier?.paths.add(write.recordedPath);
 			if (
 				child.toolName === SUBMIT_REPORT_TOOL_NAME &&

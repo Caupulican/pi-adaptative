@@ -219,7 +219,7 @@ export function normalizeFilePathIdentity(value: {
 	};
 }
 
-function identitiesMatch(left: FilePathIdentity | undefined, right: FilePathIdentity | undefined): boolean {
+export function identitiesMatch(left: FilePathIdentity | undefined, right: FilePathIdentity | undefined): boolean {
 	return (
 		left !== undefined &&
 		right !== undefined &&

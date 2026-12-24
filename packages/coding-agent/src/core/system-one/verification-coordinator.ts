@@ -20,6 +20,7 @@ import {
 	PEER_REVIEW_EVIDENCE_SOURCE,
 	peerReviewId,
 } from "../../kernel/peer-review-contracts.ts";
+import { awaitSessionMutation, type SessionMutationQueueTarget } from "../../kernel/session-mutation-queue.ts";
 import { GOAL_LIFECYCLE_TOOL_NAMES } from "../../kernel/tool-contracts/goal-tool-names.ts";
 import { isLocalBinCheck } from "../../kernel/tool-contracts/read-only-shell-commands.ts";
 import {
@@ -212,7 +213,7 @@ export type VerificationResolutionRequest = Parameters<SemanticVerificationOblig
 
 type VerificationCandidate = { id: string; scope: string; kind: "repository" | "outcome" };
 
-export interface VerificationHost {
+export interface VerificationHost extends SessionMutationQueueTarget {
 	readonly storage: StoragePort;
 	getReceiverId(): string;
 	/** Resolve the same checkout as captureCandidate, without hashing its contents. */
@@ -284,15 +285,7 @@ const toolAction = (args: unknown) => (args && typeof args === "object" && "acti
 function isVerificationRecoveryOperation(input: VerificationOperation, boundedRead: boolean): boolean {
 	if (NON_PROGRESSING_TOOLS.has(input.tool)) return true;
 	if (input.tool === "bash" || input.tool === "shell" || input.tool === "powershell") return boundedRead;
-	if ((GOAL_LIFECYCLE_TOOL_NAMES as readonly string[]).includes(input.tool)) {
-		return !(
-			input.tool === GOAL_LIFECYCLE_TOOL_NAMES[2] &&
-			input.args &&
-			typeof input.args === "object" &&
-			"status" in input.args &&
-			input.args.status === "complete"
-		);
-	}
+	if ((GOAL_LIFECYCLE_TOOL_NAMES as readonly string[]).includes(input.tool)) return !isCompletionReevaluation(input);
 	const action = toolAction(input.args);
 	if (input.tool === "peer") return PEER_RECOVERY_ACTIONS.has(String(action));
 	if (input.tool === "task_directory")
@@ -526,19 +519,15 @@ export class VerificationCoordinator {
 		this.pendingReceipts = 0;
 	}
 
+	private findingTarget(cwd?: string) {
+		const { id: candidateId, scope, kind: candidateKind } = this.host.getCandidate(cwd);
+		return { receiverId: this.host.getReceiverId(), candidateId, scope, candidateKind };
+	}
+
 	require(source: string, reasons: readonly string[]): void {
 		if (!reasons.length) return;
-		const candidate = this.host.getCandidate();
-		for (const reason of reasons) {
-			this.tracker.open({
-				source,
-				reason,
-				receiverId: this.host.getReceiverId(),
-				candidateId: candidate.id,
-				scope: candidate.scope,
-				candidateKind: candidate.kind,
-			});
-		}
+		const target = this.findingTarget();
+		for (const reason of reasons) this.tracker.open({ source, reason, ...target });
 	}
 
 	requireReport(
@@ -546,22 +535,11 @@ export class VerificationCoordinator {
 		groups: readonly { source: string; reasons: readonly string[] }[],
 		operationCwd?: string,
 	): void {
-		const candidate = this.host.getCandidate(operationCwd);
-		const receiverId = this.host.getReceiverId();
-		this.tracker.openReport(
-			reportId,
-			receiverId,
-			groups.flatMap(({ source, reasons }) =>
-				reasons.map((reason) => ({
-					source,
-					reason,
-					receiverId,
-					candidateId: candidate.id,
-					scope: candidate.scope,
-					candidateKind: candidate.kind,
-				})),
-			),
+		const target = this.findingTarget(operationCwd);
+		const findings = groups.flatMap(({ source, reasons }) =>
+			reasons.map((reason) => ({ source, reason, ...target })),
 		);
+		this.tracker.openReport(reportId, target.receiverId, findings);
 	}
 
 	/** Backfill `reportId` on historical peer obligations before acknowledgement or completion reconciliation. */
@@ -598,29 +576,33 @@ export class VerificationCoordinator {
 	 * Makes the open completion findings exactly `reasons`: findings no longer raised are closed as superseded by `reference`
 	 * (only when `closeStale`, which a caller sets only after every question was actually judged), and new ones are opened.
 	 */
-	syncCompletionFindings(reasons: readonly string[], reference: string, closeStale: boolean): void {
-		if (!closeStale && !reasons.length) return;
+	syncCompletionFindings(
+		reasons: readonly string[],
+		reference: string,
+		closeStale: boolean,
+		assertCurrent?: () => void,
+	): Promise<void> {
+		const { tracker, host } = this;
+		const fence = host.captureFence();
 		const wanted = new Set(reasons);
 		const stale = (item: SemanticVerificationObligationView) =>
 			item.source === COMPLETION_FINDING_SOURCE && !wanted.has(item.reason);
-		let { obligations } = this.status();
-		if (closeStale && obligations.some(stale)) {
-			this.tracker.close({
-				kind: "superseded",
-				candidateId: this.host.getCandidate().id,
-				reference,
-				select: stale,
-			});
-			if (!reasons.length) return;
-			obligations = this.status().obligations;
-		}
-		const open = new Set(
-			obligations.filter((item) => item.source === COMPLETION_FINDING_SOURCE).map((item) => item.reason),
-		);
-		this.require(
-			COMPLETION_FINDING_SOURCE,
-			reasons.filter((reason) => !open.has(reason)),
-		);
+		let candidate: string | undefined;
+		return awaitSessionMutation(host, () => {
+			assertCurrent?.();
+			if (tracker !== this.tracker || !fence()) throw new Error("Verification lane changed during completion.");
+			const { obligations } = tracker.status();
+			const close = closeStale && obligations.some(stale);
+			const source = COMPLETION_FINDING_SOURCE;
+			const open = new Set(obligations.filter((item) => item.source === source).map((item) => item.reason));
+			const additions = [...wanted].filter((reason) => !open.has(reason));
+			if (!close && !additions.length && candidate === undefined) return;
+			const target = this.findingTarget();
+			candidate ??= target.candidateId;
+			if (candidate !== target.candidateId) throw new Error("Verification candidate changed during completion.");
+			if (close) tracker.close({ kind: "superseded", candidateId: candidate, reference, select: stale });
+			for (const reason of additions) tracker.open({ source, reason, ...target });
+		});
 	}
 
 	/** The owner's decision to close findings (`ids`, or every active one) without proof. Reaches the model through no tool. */
@@ -768,24 +750,34 @@ export class VerificationCoordinator {
 						? scopes.findIndex((_, index) => isDeepStrictEqual(before[index], judgment?.candidate))
 						: -1;
 					const index = changed >= 0 ? changed : Math.max(0, preferred);
-					const receiptId = tracker.recordReceipt({
+					const receipt = {
 						callId: randomUUID(),
 						receiverId,
+						eligibleThrough: Math.max(...active.map((item) => item.sequence)),
 						tool: input.tool,
 						args: receiptArgs,
 						output:
 							"result" in outcome ? outcome.result : { error: safeErrorMessage(outcome.error, "Tool failed") },
-						succeeded: "result" in outcome && outcome.result.isError !== true && !signal?.aborted,
 						candidateBefore: before[index]!.id,
 						candidateAfter: after[index]!.id,
+					};
+					// Rebuild the delta from the latest journal after a busy fence. Only the receipt can be retried.
+					const receiptId = await awaitSessionMutation(host, () => {
+						if (!current()) return;
+						return tracker.recordReceipt({
+							...receipt,
+							succeeded: "result" in outcome && outcome.result.isError !== true && !signal?.aborted,
+						});
 					});
-					if (link && preferred === index && current()) link.port.attachReceipt(link.observationId, receiptId);
+					if (receiptId && link && preferred === index && current())
+						link.port.attachReceipt(link.observationId, receiptId);
 				}
 			} catch (error) {
-				harnessLog.warn("verification", "tool ran but verification receipt settlement failed", () => ({
-					tool: input.tool,
-					reason: safeErrorMessage(error),
-				}));
+				if (current())
+					harnessLog.warn("verification", "tool ran but verification receipt settlement failed", () => ({
+						tool: input.tool,
+						reason: safeErrorMessage(error),
+					}));
 			}
 			if ("error" in outcome) throw outcome.error;
 			return outcome.result;
@@ -832,8 +824,8 @@ export class VerificationCoordinator {
 		// These calls gather evidence or enter the canonical completion/obligation gate themselves.
 		const boundedRead = isBoundedLocalShellRecovery(input.tool, input.args);
 		if (!pushesGit && isVerificationRecoveryOperation(input, boundedRead)) return;
-		if (input.tool === SYSTEM_ONE_TOOL_NAME && input.args && typeof input.args === "object") {
-			const action = "action" in input.args ? input.args.action : undefined;
+		if (input.tool === SYSTEM_ONE_TOOL_NAME) {
+			const action = toolAction(input.args);
 			// Diagnostics and owner advisory dispositions cannot discharge mandatory findings.
 			if (
 				typeof action === "string" &&
@@ -841,23 +833,19 @@ export class VerificationCoordinator {
 			)
 				return;
 		}
-		const knownCandidateId = this.lastRefusalCandidate.get(targetScope);
-		if (knownCandidateId !== undefined && this.heldRefusals.size > 0) {
-			const memoized = this.heldRefusals.get(
-				this.refusalKey(relevantObligations, knownCandidateId, input.tool, input.args),
-			);
-			if (memoized) throw new AgentToolPolicyDeniedError(memoized.message, undefined, memoized.correction);
-		}
+		const checkRefusal = (id: string | undefined) => {
+			if (id === undefined || !this.heldRefusals.size) return;
+			const key = this.refusalKey(relevantObligations, id, input.tool, input.args);
+			const refusal = this.heldRefusals.get(key);
+			if (!refusal) return;
+			this.lastRefusalCandidate.set(targetScope, id);
+			throw new AgentToolPolicyDeniedError(refusal.message, undefined, refusal.correction);
+		};
+		checkRefusal(this.lastRefusalCandidate.get(targetScope));
 		signal?.throwIfAborted();
 		const candidate = await host.captureCandidate(targetScope);
 		assertCurrent();
-		const memoizedAfterCapture = this.heldRefusals.get(
-			this.refusalKey(relevantObligations, candidate.id, input.tool, input.args),
-		);
-		if (memoizedAfterCapture) {
-			this.lastRefusalCandidate.set(targetScope, candidate.id);
-			throw new AgentToolPolicyDeniedError(memoizedAfterCapture.message, undefined, memoizedAfterCapture.correction);
-		}
+		checkRefusal(candidate.id);
 		const finding = relevantObligations.find((item) => item.scope === candidate.scope) ?? relevantObligations[0];
 		if (pushesGit && finding) assertOperationResolved(finding);
 		const localScope =
@@ -943,9 +931,9 @@ export class VerificationCoordinator {
 		signal?: AbortSignal,
 	) {
 		const selection = structuredClone(request);
-		const host = this.host;
-		const fence = host.captureFence();
-		const run = () => this.resolveSerial(selection, () => host === this.host && fence(), receiverId, signal);
+		const tracker = this.tracker;
+		const fence = this.host.captureFence();
+		const run = () => this.resolveSerial(selection, () => tracker === this.tracker && fence(), receiverId, signal);
 		const next = this.resolveChain.then(run, run);
 		this.resolveChain = next.then(
 			() => undefined,
@@ -1030,18 +1018,24 @@ export class VerificationCoordinator {
 					)
 					.map(({ receiptId }) => receiptId),
 			);
-			const result = this.tracker.resolve({
-				...input,
-				judgment: {
-					id: verdict.id,
-					token: prepared.token,
-					accepted:
-						effectiveConfidence >= minConfidence && (gapCloses || !evidenceGap || missingProof.length === 0),
-					confidence: effectiveConfidence,
-				},
+			const judgment = {
+				id: verdict.id,
+				token: prepared.token,
+				accepted: effectiveConfidence >= minConfidence && (gapCloses || !evidenceGap || missingProof.length === 0),
+				confidence: effectiveConfidence,
+			};
+			// Only a busy retry needs another checkout read. resolve revalidates the exact proof at admission.
+			let deferred = false;
+			const result = await awaitSessionMutation(this.host, () => {
+				signal?.throwIfAborted();
+				if (!fence() || (deferred && this.host.getCandidate(targetScope).id !== candidate.id)) return;
+				deferred = true;
+				return this.tracker.resolve({ ...input, judgment });
 			});
+			if (!result) return stale;
+			const calibration = fence() ? this.calibrationPort : undefined;
 			if (result.resolved) {
-				this.calibrationPort?.groundReceipts(
+				calibration?.groundReceipts(
 					input.receiverId,
 					prepared.receipts.map(({ id }) => id).filter((id) => !inappropriateReceipts.has(id)),
 					true,
@@ -1051,7 +1045,7 @@ export class VerificationCoordinator {
 				result.reason === "judgment_did_not_accept_resolution"
 			) {
 				if (inappropriateReceipts.size)
-					this.calibrationPort?.groundReceipts(input.receiverId, [...inappropriateReceipts], false);
+					calibration?.groundReceipts(input.receiverId, [...inappropriateReceipts], false);
 				const repaired = input.disposition === "repaired";
 				const proofNeeded = evidenceGap
 					? "the missing source or check evidence, or a justified narrower claim retaining its limitation"
@@ -1099,6 +1093,7 @@ export class VerificationCoordinator {
 			return { status: result.resolved ? ("resolved" as const) : ("unresolved" as const), ...result };
 		} catch (error) {
 			signal?.throwIfAborted();
+			if (!fence()) return stale;
 			return { status: "unavailable" as const, reason: error instanceof Error ? error.message : String(error) };
 		}
 	}

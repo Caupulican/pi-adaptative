@@ -42,7 +42,6 @@ import {
 	type EdgeCall,
 	type EdgeGrantDetails,
 	edgeRecordsOnBranch,
-	effectiveEdgeGrants,
 	enforceSessionEdgeOperation,
 	keepOutwardDraft,
 	MAX_OUTWARD_DRAFTS,
@@ -55,6 +54,7 @@ import {
 	type SessionEdgeDeps,
 	sessionEdgeGrants,
 	standingEdgeGrants,
+	visibleEdgeGrants,
 } from "./orchestration/agent-session-edge.ts";
 import {
 	type OwnerRulePolicy,
@@ -389,10 +389,9 @@ export class SessionEdgeIntentController {
 		this.claimedApprovals.delete(draftId);
 	}
 
-	/** The grants the run in progress may use (`ownerEdgeGrants` when a repo tier gate is active, else `effectiveEdgeGrants`). */
-	getRunEdgeGrants(): EdgeGrantView[] {
-		const deps = this.edgeDeps();
-		return deps.getRepoTier?.() ? ownerEdgeGrants(deps, deps.getRunOrigin?.()) : effectiveEdgeGrants(deps);
+	/** The live run's grants by default, or the terminal's for the operator interface. */
+	getRunEdgeGrants(view: "run" | "terminal" = "run"): EdgeGrantView[] {
+		return visibleEdgeGrants(this.edgeDeps(), view);
 	}
 
 	/** Skip deferred System One owner-policy classification during `[proactive-angle]` wakes. */

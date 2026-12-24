@@ -65,7 +65,7 @@ import {
 	WorkerProviderTurnProtocol,
 	workerProviderBilling,
 } from "./worker-provider-turn-protocol.ts";
-import { appendCommandReceipt, recordCommandReceipt } from "./worker-receipts.ts";
+import { recordCommandReceipt } from "./worker-receipts.ts";
 import {
 	SUBMIT_REPORT_TOOL_NAME,
 	type SubmittedWorkerReport,
@@ -347,7 +347,8 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 	const attemptStartedAt = attemptTimers.now();
 	/** Where this attempt's messages begin, set when it runs: a reused specialist's earlier tasks are not its own. */
 	let transcriptStartEntry = 0;
-	const commandReceipts: WorkerCommandReceipt[] = [];
+	const commandReceipts = options.conversation.commandHistory(options.durableHandle.attemptId);
+	const replay = options.recoveredTerminal?.commandReceipts;
 	const edits = options.toolSurface.initiativeEdits;
 	const reportHandshake = options.reportHandshake !== false;
 	const reportCapture: WorkerReportCapture = {};
@@ -360,7 +361,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 		role: options.grant.role,
 		capabilities: options.reportCapabilities,
 		capture: reportCapture,
-		receipts: () => commandReceipts,
+		receipts: replay ? () => replay : commandReceipts.read,
 		changedFiles: () => [...changedFiles],
 		editAnchors: () => edits?.anchors ?? [],
 		initiative:
@@ -384,7 +385,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 		options.toolSurface,
 		hostTools.tools,
 		reportHandshake
-			? { capture: reportCapture, capabilities: options.reportCapabilities, receipts: commandReceipts }
+			? { capture: reportCapture, capabilities: options.reportCapabilities, receipts: commandReceipts.read }
 			: undefined,
 		() => {
 			options.toolSurface.assertHealthy();
@@ -480,7 +481,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 			...(done.errorMessage ? { errorMessage: done.errorMessage } : {}),
 			changedFiles: finalChangedFiles,
 			blockers: [...toolIssues, ...reportBlockers],
-			commandReceipts: [...commandReceipts],
+			commandReceipts: settledReport.commandReceipts,
 			...(settledReport.submittedReport ? { submittedReport: settledReport.submittedReport } : {}),
 			...(settledReport.hostVerdict ? { hostVerdict: settledReport.hostVerdict } : {}),
 			reportRequested: stale || settledReport.reportRequested,
@@ -779,8 +780,6 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 							throw new WorkerCompletionProtocolError("Recovered worker terminal belongs to another attempt.");
 						reportFollowUp.recover(options.recoveredTerminal.submittedReport);
 						for (const blocker of options.recoveredTerminal.blockers) toolIssues.add(blocker);
-						for (const receipt of options.recoveredTerminal.commandReceipts)
-							appendCommandReceipt(commandReceipts, { ...receipt });
 						checkpointUsage("Reused the persisted terminal worker assistant response after recovery.");
 						return projectCompletion(options.recoveredTerminal, currentUsage().costUsd);
 					}
@@ -944,6 +943,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 							});
 							stopExecution = options.toolSurface.onToolExecution(
 								workerExecutionEvidence({
+									signal,
 									admittedCalls,
 									mutations,
 									successfulMutations,
@@ -1167,8 +1167,6 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 													);
 												if (!request.persisted && request.assistant)
 													persistToolRequest(request.assistant, request.requestId);
-											}
-											if (message.role === "toolResult") {
 												// Validate before persistence and retain billed usage if append fails.
 												options.toolSurface.toolUsage.settle(message.toolCallId, message.usage);
 											}

@@ -114,8 +114,8 @@ export const AUTONOMY_COMMANDS = {
 		notGranted: (classes: string, single: boolean) =>
 			`Edge: ${classes} ${single ? "was" : "were"} not granted in this session (a settings grant is changed in edge.allow).`,
 		descriptions: {
-			"git.publish": "git push, tag, and release run without asking",
-			"package.publish": "publishing a package or image runs without asking",
+			"git.publish": "Git pushes and tags, plus the outward check for GitHub releases on third-party runs",
+			"package.publish": "publishing packages or images and creating or changing GitHub releases under Tier 1",
 			"package.install": "installing a package runs without asking",
 			"destructive.fs":
 				"deleting the repository, a directory that contains it, the home directory, a filesystem root, or a disk, or discarding a shared worktree that holds another session's uncommitted work",

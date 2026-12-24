@@ -47,6 +47,7 @@ import {
 import { delegationLimitsGrantChildren } from "./worker-nested-start.ts";
 import {
 	receiptAlias,
+	type WorkerReceiptReader,
 	workerCommandCheckCitation,
 	workerCommandEvidence,
 	workerCommandOutcome,
@@ -363,7 +364,7 @@ export function reasonCodesRefusal(reasonCodes: readonly string[] | undefined): 
 export function submittedReportFromArguments(
 	args: SubmitReportArguments,
 	capabilities: WorkerReportCapabilities,
-	receipts: readonly WorkerCommandReceipt[] = [],
+	receipts: WorkerReceiptReader = () => [],
 ): SubmittedWorkerReport {
 	// Single argument-to-report conversion: refuse `progress` here unless granted by the contract.
 	if (args.progress !== undefined && !capabilities.progress)
@@ -375,9 +376,6 @@ export function submittedReportFromArguments(
 	if (reasonCodeRefusal) throw new Error(reasonCodeRefusal);
 	if ((args.checks?.length ?? 0) > MAX_WORKER_REPORT_ENTRIES)
 		throw new Error(`submit_report.checks accepts at most ${MAX_WORKER_REPORT_ENTRIES} entries.`);
-	const indexedReceipts = args.checks?.some(({ receiptId }) => receiptId !== undefined)
-		? receiptIndex(receipts)
-		: undefined;
 	const text = (value: string | undefined): string | undefined => {
 		const trimmed = value?.trim();
 		return trimmed ? boundedText(trimmed, MAX_WORKER_REPORT_TEXT_CHARS) : undefined;
@@ -393,6 +391,37 @@ export function submittedReportFromArguments(
 	const refs = (values: readonly string[] | undefined) =>
 		clipped(values, MAX_WORKER_REPORT_REFS, MAX_WORKER_CLAIM_RECEIPT_FIELD_CHARS);
 	const progress = args.progress ? boundWorkerReportProgress(args.progress) : undefined;
+	const requirements = (args.requirements ?? []).slice(0, MAX_WORKER_REPORT_ENTRIES).flatMap((entry) => {
+		const id = entry.id.trim().slice(0, MAX_WORKER_CLAIM_RECEIPT_FIELD_CHARS);
+		if (!id) return [];
+		const note = text(entry.note);
+		return [
+			{
+				id,
+				status: entry.status as WorkerReportRequirementStatus,
+				evidence: refs(entry.evidence),
+				...(note ? { note } : {}),
+			},
+		];
+	});
+	const checks: WorkerReportCheck[] = (args.checks ?? []).map((check) => {
+		const receiptId = check.receiptId?.trim();
+		if (
+			(check.receiptId !== undefined && (!receiptId || receiptId.length > MAX_WORKER_CLAIM_RECEIPT_FIELD_CHARS)) ||
+			(!receiptId && !check.command?.trim())
+		)
+			throw new Error("Each submit_report check needs a host receiptId or exact command.");
+		const note = text(check.note);
+		return {
+			...(receiptId
+				? { receiptId, command: "Command unavailable for cited receipt" }
+				: workerCommandEvidence(check.command!)),
+			result: check.result,
+			...(note ? { note } : {}),
+		};
+	});
+	// Validate the combined citation budget while the worker can still correct its report.
+	const indexedReceipts = receiptIndex(receipts({ checks, requirements }));
 	return {
 		status: args.status,
 		summary: boundedText(args.summary.trim(), MAX_WORKER_REPORT_TEXT_CHARS * 4),
@@ -415,43 +444,16 @@ export function submittedReportFromArguments(
 		reasonCodes: clipped(args.reasonCodes, MAX_WORKER_CLAIM_REASON_CODES, MAX_WORKER_CLAIM_REASON_CODE_CHARS),
 		report: {
 			...(inconclusiveRequirements.length > 0 ? { inconclusiveRequirements } : {}),
-			requirements: (args.requirements ?? []).slice(0, MAX_WORKER_REPORT_ENTRIES).flatMap((entry) => {
-				const id = entry.id.trim().slice(0, MAX_WORKER_CLAIM_RECEIPT_FIELD_CHARS);
-				if (!id) return [];
-				const note = text(entry.note);
-				return [
-					{
-						id,
-						status: entry.status as WorkerReportRequirementStatus,
-						evidence: refs(entry.evidence),
-						...(note ? { note } : {}),
-					},
-				];
-			}),
-			checks: (args.checks ?? []).map((check) => {
-				const receiptId = check.receiptId?.trim();
-				if (
-					(check.receiptId !== undefined &&
-						(!receiptId || receiptId.length > MAX_WORKER_CLAIM_RECEIPT_FIELD_CHARS)) ||
-					(!receiptId && check.command !== undefined && !check.command.trim()) ||
-					(check.command === undefined && !receiptId)
-				)
-					throw new Error("Each submit_report check needs a host receiptId or exact command.");
-				const cited = receiptId ? indexedReceipts?.get(receiptId) : undefined;
-				// With an ID, only this attempt's recorded command may serve as proof.
-				const command = receiptId
+			requirements,
+			checks: checks.map((check) => {
+				const cited = check.receiptId && indexedReceipts.get(check.receiptId);
+				return cited
 					? {
-							command: cited?.command ?? "Command unavailable for cited receipt",
-							...(cited?.commandDigest ? { commandDigest: cited.commandDigest } : {}),
+							...check,
+							command: cited.command,
+							...(cited.commandDigest ? { commandDigest: cited.commandDigest } : {}),
 						}
-					: workerCommandEvidence(check.command!);
-				const note = text(check.note);
-				return {
-					...command,
-					...(receiptId ? { receiptId } : {}),
-					result: check.result,
-					...(note ? { note } : {}),
-				};
+					: check;
 			}),
 			changes: (args.changes ?? []).slice(0, MAX_WORKER_REPORT_ENTRIES).flatMap((change) => {
 				const file = boundedText(change.file.trim(), MAX_WORKER_CLAIM_CHANGED_FILE_CHARS, { path: true });
@@ -475,7 +477,7 @@ export function submittedReportFromArguments(
 export function createSubmitReportTool(
 	capture: WorkerReportCapture,
 	capabilities: WorkerReportCapabilities,
-	receipts: readonly WorkerCommandReceipt[],
+	receipts: WorkerReceiptReader,
 ): AgentTool<SubmitReportParameters> {
 	return {
 		name: SUBMIT_REPORT_TOOL_NAME,
@@ -605,6 +607,7 @@ export function buildReportRequest(input: {
 
 /** Reasons that name proof a worker can still supply or a claim it can still correct. */
 const ACTIONABLE_REASON_CODES: ReadonlySet<string> = new Set([
+	"command_receipts_unavailable",
 	"check_without_receipt",
 	"check_unknown_receipt",
 	"check_contradicted_by_receipt",
@@ -704,7 +707,7 @@ function verdict(
 export function judgeSubmittedReport(input: {
 	submitted: SubmittedWorkerReport;
 	context: WorkerReportContext;
-	receipts: readonly WorkerCommandReceipt[];
+	receipts: readonly WorkerCommandReceipt[] | undefined;
 	changedFiles: readonly string[];
 	/** The worker's working directory: a path is the same file whether it was spelled absolute or relative. */
 	cwd: string;
@@ -712,6 +715,10 @@ export function judgeSubmittedReport(input: {
 }): WorkerHostVerdict {
 	const now = input.now ?? (() => new Date().toISOString());
 	const { submitted, context } = input;
+	if (!input.receipts) {
+		const missing = ["The host could not verify all cited commands. Check the receipt IDs and reduce the citations."];
+		return verdict("needs_more", { reasonCodes: ["command_receipts_unavailable"], missing }, now);
+	}
 	if (submitted.status === "blocked" || submitted.blockers.length > 0) {
 		return verdict("blocked", { reasonCodes: ["worker_reported_blocker"] }, now);
 	}

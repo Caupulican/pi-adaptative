@@ -9,11 +9,13 @@ import {
 	ContinuousChatAccountingUnresolved,
 	ContinuousChatSpendMeter,
 } from "../src/core/memory/continuous-chat-spend.ts";
+import { MAX_CIRCUITS, MAX_STATE_BYTES } from "../src/core/memory/continuous-chat-spend-recovery.ts";
 import { ContinuousChatStore } from "../src/core/memory/continuous-chat-store.ts";
 import { MAX_SUMMARY_REQUESTS_PER_WAVE } from "../src/core/memory/continuous-chat-summary-demand.ts";
 import type { OwnerStanding } from "../src/kernel/reliability/owner-identity.ts";
 import { type FaultableFs, nodeFs } from "../src/kernel/storage/faultable-fs.ts";
 import { MAX_DATE_EPOCH_MS } from "../src/kernel/utils/bounded-value.ts";
+import { sha256Json } from "../src/kernel/utils/sha256.ts";
 
 const directories: string[] = [];
 afterEach(() => {
@@ -481,6 +483,90 @@ describe("durable continuous-chat accounting", () => {
 		},
 	);
 
+	it.each(["subscription", "flight"] as const)("restarts safely after a failed %s write", (stage) => {
+		const h = setup();
+		const sidecar = `${h.file}.subscriptions.json`;
+		let failing = false;
+		const fs: FaultableFs = {
+			...nodeFs,
+			renameSync: (from, to) => {
+				if (failing && to === (stage === "flight" ? h.file : sidecar)) throw new Error("write refused");
+				nodeFs.renameSync(from, to);
+			},
+		};
+		const meter = new ContinuousChatSpendMeter(h.file, () => 100, h.timers, h.owners, fs, h.journal);
+		const token = meter.claim(key, h.identity, false);
+		failing = true;
+		expect(() => meter.attempt(key, token, false)).toThrow("write refused");
+		expect(JSON.parse(readFileSync(h.file, "utf8")).circuits[key].status).toBe("reserved");
+		if (stage === "flight") expect(readFileSync(sidecar, "utf8")).toContain(token);
+		h.standing("dead");
+		const restarted = new ContinuousChatSpendMeter(h.file, () => 100, h.timers, h.owners, undefined, h.journal);
+		expect(restarted.accountingWait(key)).toBe(120_000);
+		h.standing("alive");
+		h.advance(120_000);
+		const next = restarted.claim(key, h.identity, false);
+		restarted.attempt(key, next, false);
+		expect(JSON.parse(readFileSync(sidecar, "utf8")).attempts).toEqual({ [next]: sha256Json(h.identity) });
+	});
+
+	it.each(["missing", "malformed", "mismatched"] as const)(
+		"keeps a v3 unknown inspectable and fenced with %s subscription evidence",
+		(problem) => {
+			const h = setup();
+			const meter = new ContinuousChatSpendMeter(h.file, () => 100, h.timers, h.owners, undefined, h.journal);
+			const token = meter.claim(key, h.identity, false);
+			meter.attempt(key, token, false);
+			meter.settle(key, token, false, undefined, undefined, true, false);
+			expect(meter.inspectUnresolved()).toMatchObject([{ token, ownerActionable: false }]);
+			const sidecar = `${h.file}.subscriptions.json`;
+			if (problem === "missing") rmSync(sidecar);
+			else if (problem === "malformed") writeFileSync(sidecar, "{");
+			else writeFileSync(sidecar, JSON.stringify({ version: 1, attempts: { [token]: "f".repeat(64) } }));
+			const restarted = h.meter();
+			expect(restarted.inspectUnresolved()).toMatchObject([{ token, ownerActionable: true }]);
+			expect(() => restarted.hold(false)).toThrow(ContinuousChatAccountingUnresolved);
+		},
+	);
+
+	it.each(["count", "bytes"] as const)("exposes one subscription hold only when %s capacity is exhausted", (limit) => {
+		const h = setup();
+		const meter = new ContinuousChatSpendMeter(h.file, () => 100, h.timers, h.owners, undefined, h.journal);
+		const identity =
+			limit === "bytes"
+				? { ...h.identity, sessionFile: join(h.identity.sessionFile, "a".repeat(3500)) }
+				: h.identity;
+		const circuits: Record<string, unknown> = {};
+		const attempts: Record<string, string> = {};
+		const save = () =>
+			JSON.stringify({ schemaVersion: 3, day: "2026-01-01", usd: 0, archivedMeasuredUsd: 0, circuits });
+		for (let index = 0; index < MAX_CIRCUITS; index++) {
+			const id = index.toString(16).padStart(64, "0");
+			const token = `11111111-1111-4111-8111-${index.toString(16).padStart(12, "0")}`;
+			circuits[id] = { status: "unknown", token, identity };
+			if (Buffer.byteLength(save()) > MAX_STATE_BYTES) {
+				delete circuits[id];
+				break;
+			}
+			attempts[token] = sha256Json(identity);
+		}
+		writeFileSync(h.file, save());
+		writeFileSync(`${h.file}.subscriptions.json`, JSON.stringify({ version: 1, attempts }));
+		const count = Object.keys(circuits).length;
+		if (limit === "bytes") {
+			expect(count).toBeLessThan(MAX_CIRCUITS);
+			expect(() => meter.claim(key, identity, false)).toThrow("full of active or held requests");
+		}
+		expect(() => meter.hold(false)).toThrow(ContinuousChatAccountingUnresolved);
+		const holds = meter.inspectUnresolved().filter((entry) => entry.ownerActionable);
+		expect(holds).toHaveLength(1);
+		expect(meter.acknowledgeUnresolved()).toEqual({ cleared: 1, remaining: 0, tokens: [holds[0]!.token] });
+		expect(meter.inspectUnresolved()).toHaveLength(count - 1);
+		expect(meter.acknowledgeUnresolved().cleared).toBe(0);
+		expect(meter.hold(false)).toBeUndefined();
+		if (limit === "count") expect(meter.claim(key, identity, false)).toBeTypeOf("string");
+	});
+
 	it("prunes only expired holds when circuit capacity is exhausted", () => {
 		const h = setup();
 		const until = Date.UTC(2026, 0, 2, 0, 1, 0);
@@ -580,6 +666,33 @@ describe("durable continuous-chat accounting", () => {
 		expect(saved.circuits[unexpiredKey]).toBeDefined();
 	});
 
+	it("bounds each local scan and preserves fresh and deferred claim order across batches", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-local-scan-"));
+		directories.push(dir);
+		const store = new ContinuousChatStore({ agentDir: dir, projectKey: "0123456789abcdef" });
+		await store.acquireRuntimeLease({ label: "scan", onLost: () => {} });
+		try {
+			await store.appendMany(
+				Array.from({ length: 20 }, (_, id) => ({
+					kind: "user" as const,
+					text: id === 19 ? "short" : "x".repeat(700),
+					sourceKey: `scan-${id}`,
+					date: "2026-12-22T00:00:00.000Z",
+				})),
+			);
+			const fresh = { firstMessage: 1, end: 2 };
+			expect(await store.claimWork(fresh)).toBe("advanced");
+			expect((await store.readQueue()).nextLeaf).toBe(1);
+			expect(await store.claimWork(fresh)).toMatchObject({ level: 0, ordinal: 1 });
+			expect(await store.claimWork("local")).toBe("advanced");
+			expect(await store.readQueue()).toMatchObject({ nextLeaf: 18, running: [{ ordinal: 1 }] });
+			expect(await store.claimWork("local")).toMatchObject({ level: 0, ordinal: 19 });
+			expect(await store.claimWork("all")).toMatchObject({ level: 0, ordinal: 0 });
+		} finally {
+			await store.releaseRuntimeLease();
+		}
+	});
+
 	it("exposes batchPending on snapshotTurn and admits bounded metered backlog catch-up", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "pi-batch-pending-"));
 		directories.push(dir);
@@ -624,7 +737,9 @@ describe("durable continuous-chat accounting", () => {
 			(await runtime.reserveTurnBoundary()).release();
 			runtime.start();
 			await vi.waitFor(() => expect(events).toHaveBeenCalledWith({ type: "idle" }), { timeout: 10_000 });
-			expect(started.length).toBe(MAX_SUMMARY_REQUESTS_PER_WAVE);
+			expect(events).not.toHaveBeenCalledWith(expect.objectContaining({ type: "failed" }));
+			expect(started).toHaveLength(MAX_SUMMARY_REQUESTS_PER_WAVE);
+			expect(new Set(started).size).toBe(MAX_SUMMARY_REQUESTS_PER_WAVE);
 		} finally {
 			await runtime.stop();
 		}

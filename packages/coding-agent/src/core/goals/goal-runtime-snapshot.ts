@@ -86,10 +86,8 @@ export interface GoalRuntimeSnapshot {
 export interface GoalWatchFacts {
 	/** The watches bound to `goalId`'s requirements, one per requirement. */
 	boundTo(goalId: string): readonly GoalBoundWatch[];
-	/** Whether a watch the session armed for itself (a worker's waits are its own) still waits. */
-	anyLive(): boolean;
-	/** Earliest remaining milliseconds across live own watches, when any exist. */
-	liveRemainingMs?(): number | undefined;
+	/** A live session watch without a requirement binding, if one exists. */
+	unboundRemainingMs(): number | undefined;
 	/** The open requirements of `state` System One judged to wait on state outside the session (`goal-outside-wait.ts`). */
 	waitsOutside(state: GoalState): readonly string[];
 }
@@ -301,8 +299,7 @@ export function buildGoalRuntimeSnapshot(
 		...(goalState && watches
 			? {
 					boundWatches: watches.boundTo(goalState.goalId),
-					sessionWatchLive: watches.anyLive(),
-					...(watches.liveRemainingMs ? { sessionWatchRemainingMs: watches.liveRemainingMs() } : {}),
+					unboundWatchRemainingMs: watches.unboundRemainingMs(),
 					outsideWaitRequirementIds: watches.waitsOutside(goalState),
 				}
 			: {}),

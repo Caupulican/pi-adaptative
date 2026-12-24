@@ -502,11 +502,11 @@ export class SessionWatchService implements WatchObservationStore {
 		return this.deps.ledger.list().some((record) => record.armedBy.kind !== "worker" && this.armed(record, nowMs));
 	}
 
-	/** Earliest remaining wait in milliseconds across live own watches, or undefined when none wait. */
-	ownLiveRemainingMs(nowMs = this.deps.timers.now()): number | undefined {
+	/** Only an unbound session watch can cover an otherwise unwatched outside requirement. */
+	unboundRemainingMs(nowMs = this.deps.timers.now()): number | undefined {
 		let earliest: number | undefined;
 		for (const record of this.deps.ledger.list()) {
-			if (record.armedBy.kind === "worker" || !this.armed(record, nowMs)) continue;
+			if (record.forRequirement || record.armedBy.kind === "worker" || !this.armed(record, nowMs)) continue;
 			const remaining =
 				nowMs < record.expiresAt
 					? record.expiresAt - nowMs

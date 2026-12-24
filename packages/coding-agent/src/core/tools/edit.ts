@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { BigIntStats } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { Box, Container, Spacer, Text } from "@caupulican/pi-tui";
 import {
@@ -14,6 +15,7 @@ import {
 } from "fs/promises";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { fsyncDirectory } from "../../kernel/storage/atomic-file.ts";
+import { readFileRangeInto, writeFileRangeFrom } from "../../kernel/storage/positioned-file.ts";
 import { retryTransientWin32 } from "../../kernel/storage/win32-transient-fs.ts";
 import type { AgentTool } from "../../kernel/types.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
@@ -29,6 +31,7 @@ import {
 	rememberDetectedFileEncoding,
 	resolveFileEncoding,
 } from "../util/file-encoding-metadata.ts";
+import { isMissingPathError, pathErrorCode } from "../util/filesystem-errors.ts";
 import { isNonNullObject, isRecordObject } from "../util/value-guards.ts";
 import { decodeEditDocument } from "./edit-byte-codec.ts";
 import {
@@ -53,8 +56,9 @@ import {
 	type FileMutationLease,
 	FileMutationPreflightError,
 	type FileMutationToolOptions,
+	type FilePathIdentity,
+	identitiesMatch,
 	normalizeFilePathIdentity,
-	type OpenEditFileInspection,
 	resolveMutationPathTarget,
 } from "./file-mutation-intent.ts";
 import { traceToolCalls } from "./read.ts";
@@ -78,75 +82,40 @@ type EditRenderState = {
 	callComponent?: EditCallRenderComponent;
 };
 
-async function readOpenFile(handle: FileHandle): Promise<Buffer> {
-	const { size } = await handle.stat({ bigint: true });
-	if (size > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("File is too large to edit safely.");
-	const content = Buffer.alloc(Number(size));
-	let offset = 0;
-	while (offset < content.length) {
-		const { bytesRead } = await handle.read(content, offset, content.length - offset, offset);
-		if (bytesRead === 0) break;
-		offset += bytesRead;
-	}
-	return offset === content.length ? content : content.subarray(0, offset);
-}
-
 const ATOMIC_STAGING_FALLBACK_CODES = new Set(["EACCES", "EPERM", "EROFS", "EXDEV"]);
-
-async function writeBufferToHandle(handle: FileHandle, buffer: Buffer): Promise<void> {
-	let offset = 0;
-	while (offset < buffer.length) {
-		const { bytesWritten } = await handle.write(buffer, offset, buffer.length - offset, offset);
-		if (bytesWritten === 0) throw new Error("Edit write made no progress.");
-		offset += bytesWritten;
-	}
-}
-
-async function writeOpenFile(handle: FileHandle, content: string | Buffer): Promise<void> {
-	const buffer = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
-	await writeBufferToHandle(handle, buffer);
-	await handle.truncate(buffer.length);
-	await handle.sync();
-}
-
-function errorCode(error: unknown): string | undefined {
-	return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
-		? error.code
-		: undefined;
-}
-
-async function inspectOpenFile(handle: FileHandle): Promise<OpenEditFileInspection> {
-	const stats = await handle.stat({ bigint: true });
-	return {
-		identity: normalizeFilePathIdentity(stats),
-		linkCount: String(stats.nlink),
-	};
-}
 
 export const localEditOperations: EditOperations = {
 	readFile: (path) => fsReadFile(path),
 	openFile: async (path) => {
+		const targetPath = await fsRealpath(path);
 		let handle = await fsOpen(path, "r+");
+		let readIdentity: FilePathIdentity | undefined;
 		const writeAtomicallyOrInPlace = async (content: string | Buffer): Promise<void> => {
 			const buffer = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
 			const stats = await handle.stat({ bigint: true });
+			const expected = readIdentity ?? normalizeFilePathIdentity(stats);
+			// A displaced handle may still name a live backup. Never write through a stale lease.
+			const assertTarget = async (): Promise<void> => {
+				const target = await fsLstat(targetPath, { bigint: true });
+				if (
+					(await fsRealpath(path)) !== targetPath ||
+					!target.isFile() ||
+					target.nlink !== stats.nlink ||
+					!identitiesMatch(expected, normalizeFilePathIdentity(target))
+				)
+					throw new FileMutationIdentityError(path);
+			};
+			// shortcut: sync in place when replacing the inode would break links, ownership or permissions.
+			// Interruptions before sync need filesystem transaction support to guarantee rollback.
+			const writeInPlace = async (): Promise<void> => {
+				await assertTarget();
+				await writeFileRangeFrom(handle, buffer, 0, "edit");
+				await handle.truncate(buffer.length);
+				await handle.sync();
+			};
 			const isPosix = process.platform !== "win32";
-			if (stats.nlink !== 1n || (isPosix && process.geteuid?.() !== Number(stats.uid))) {
-				await writeOpenFile(handle, buffer);
-				return;
-			}
-			let targetPath: string;
-			try {
-				targetPath = await fsRealpath(path);
-				const resolvedStats = await fsStat(targetPath, { bigint: true });
-				if (resolvedStats.dev !== stats.dev || resolvedStats.ino !== stats.ino) {
-					await writeOpenFile(handle, buffer);
-					return;
-				}
-			} catch {
-				await writeOpenFile(handle, buffer);
-				return;
-			}
+			if (stats.nlink !== 1n || (isPosix && process.geteuid?.() !== Number(stats.uid))) return writeInPlace();
+			await assertTarget();
 			const dir = dirname(targetPath);
 			const mode = Number(stats.mode & 0o7777n);
 			const tmpPath = join(dir, `.${basename(targetPath)}.${process.pid}.${randomUUID()}.tmp`);
@@ -154,55 +123,75 @@ export const localEditOperations: EditOperations = {
 			try {
 				tmpHandle = await fsOpen(tmpPath, "wx+", mode);
 			} catch (error) {
-				const code = errorCode(error);
-				if (code && ATOMIC_STAGING_FALLBACK_CODES.has(code)) {
-					await writeOpenFile(handle, buffer);
-					return;
-				}
+				if (ATOMIC_STAGING_FALLBACK_CODES.has(pathErrorCode(error) ?? "")) return writeInPlace();
 				throw error;
 			}
-			let tmpClosed = false;
-			let renamed = false;
+			let staged: BigIntStats | undefined;
+			const assertStaged = (current: BigIntStats) => {
+				if (!staged || current.dev !== staged.dev || current.ino !== staged.ino || !current.isFile())
+					throw new FileMutationIdentityError(path);
+			};
 			try {
-				await writeBufferToHandle(tmpHandle, buffer);
+				staged = await tmpHandle.stat({ bigint: true });
+				await writeFileRangeFrom(tmpHandle, buffer, 0, "staged edit");
 				if (isPosix) {
 					if (typeof tmpHandle.chmod === "function") await tmpHandle.chmod(mode);
 					else await fsChmod(tmpPath, mode);
 				}
 				await tmpHandle.sync();
-				const preRename = await fsLstat(targetPath, { bigint: true }).catch(() => undefined);
-				if (!preRename?.isFile() || preRename.dev !== stats.dev || preRename.ino !== stats.ino) {
-					tmpClosed = true;
-					await tmpHandle.close().catch(() => {});
-					await fsUnlink(tmpPath).catch(() => {});
-					await writeOpenFile(handle, buffer);
-					return;
-				}
-				if (isPosix) {
-					await fsRename(tmpPath, targetPath);
-					renamed = true;
-					const previousHandle = handle;
-					handle = tmpHandle;
-					tmpClosed = true;
-					await previousHandle.close().catch(() => {});
-					await fsyncDirectory(dir);
-				} else {
-					tmpClosed = true;
+				if (!isPosix) {
 					await tmpHandle.close();
 					await handle.close();
-					await retryTransientWin32(() => fsRename(tmpPath, targetPath));
-					renamed = true;
-					handle = await fsOpen(targetPath, "r+");
 				}
-			} finally {
-				if (!tmpClosed) await tmpHandle.close().catch(() => {});
-				if (!renamed) await fsUnlink(tmpPath).catch(() => {});
+				await retryTransientWin32(async () => {
+					await assertTarget();
+					assertStaged(await fsLstat(tmpPath, { bigint: true }));
+					await fsRename(tmpPath, targetPath);
+				});
+			} catch (error) {
+				await tmpHandle.close().catch(() => {});
+				await retryTransientWin32(async () => {
+					assertStaged(await fsLstat(tmpPath, { bigint: true }));
+					await fsUnlink(tmpPath);
+				}).catch((failure) => {
+					if (!isMissingPathError(failure))
+						harnessLog.warn("tools", "could not remove staged edit", { code: pathErrorCode(failure) });
+				});
+				throw error;
+			}
+			if (isPosix) {
+				const previousHandle = handle;
+				handle = tmpHandle;
+				await previousHandle.close().catch(() => {});
+				await fsyncDirectory(dir);
+			} else {
+				await retryTransientWin32(async () => {
+					handle = await fsOpen(targetPath, "r+");
+				});
+				assertStaged(await handle.stat({ bigint: true }));
 			}
 		};
 		return {
-			readFile: () => readOpenFile(handle),
-			writeFile: writeAtomicallyOrInPlace,
-			inspect: () => inspectOpenFile(handle),
+			async readFile() {
+				const stats = await handle.stat({ bigint: true });
+				if (stats.size > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("File is too large to edit safely.");
+				readIdentity = normalizeFilePathIdentity(stats);
+				const content = Buffer.alloc(Number(stats.size));
+				await readFileRangeInto(handle, content, 0, "edit");
+				return content;
+			},
+			async writeFile(content) {
+				await writeAtomicallyOrInPlace(content).catch((error: unknown) => {
+					if (isMissingPathError(error) || pathErrorCode(error) === "ELOOP")
+						throw new FileMutationIdentityError(path);
+					throw error;
+				});
+				readIdentity = undefined;
+			},
+			async inspect() {
+				const stats = await handle.stat({ bigint: true });
+				return { identity: normalizeFilePathIdentity(stats), linkCount: String(stats.nlink) };
+			},
 			close: () => handle.close(),
 		};
 	},
@@ -546,6 +535,7 @@ function buildEditToolDefinition(
 						encoding ??= retainedEncoding;
 					}
 					// Encoding precedence: call argument -> fileEncodings -> .editorconfig -> detected cache (local only).
+					const fileMtime = async () => (await fsStat(absolutePath).catch(() => undefined))?.mtimeMs;
 					let encodingSource: string | undefined;
 					let sourceMtimeMs: number | undefined;
 					if (encoding === undefined && options?.operations === undefined) {
@@ -557,10 +547,7 @@ function buildEditToolDefinition(
 						encoding = resolved?.encoding;
 						encodingSource = resolved ? describeFileEncodingSource(resolved, cwd) : undefined;
 						if (encoding === undefined) {
-							sourceMtimeMs = await fsStat(absolutePath).then(
-								(stats) => stats.mtimeMs,
-								() => undefined,
-							);
+							sourceMtimeMs = await fileMtime();
 							assertMutationActive(signal);
 							const cached =
 								sourceMtimeMs === undefined
@@ -667,10 +654,7 @@ function buildEditToolDefinition(
 							await intentController.assertOpenEditFileStillTarget(lease, await opened.inspect(), signal);
 							// Cache the detected encoding under the post-write mtime to avoid re-detecting on next access.
 							if (recovered?.detected && options?.operations === undefined) {
-								const written = await fsStat(absolutePath).then(
-									(stats) => stats.mtimeMs,
-									() => undefined,
-								);
+								const written = await fileMtime();
 								if (written !== undefined)
 									rememberDetectedFileEncoding(absolutePath, written, recovered.encoding);
 							}

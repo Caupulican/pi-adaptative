@@ -1,13 +1,15 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { createRepoGitDelivery } from "../src/core/objective-execution/delivery-proof.ts";
 import { repositoryEffectForCall } from "../src/core/objective-execution/repository-effect.ts";
 import {
 	createSessionWorkEvidenceJournal,
 	WORK_EVIDENCE_CUSTOM_TYPE,
 } from "../src/core/system-one/session-work-diff.ts";
+import { captureWorkBaseline, retainWorkBaseline } from "../src/core/system-one/work-diff.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 
@@ -37,6 +39,49 @@ it("exempts execute and search from top-level repository observation even when d
 	expect(repositoryEffectForCall({ toolName: "execute", args: {}, deliveryActive: true, hostEffect: "observe" })).toBe(
 		"observe",
 	);
+});
+
+it("flushes the real object store for scratch snapshots and retained refs without changing Git settings", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-durable-snapshot-"));
+	const repo = join(dir, "repo");
+	const trace = join(dir, "trace.jsonl");
+	try {
+		mkdirSync(repo);
+		initGitRepo(repo);
+		const delivery = createRepoGitDelivery(repo);
+		const config = join(repo, ".git", "config");
+		const before = readFileSync(config, "utf8");
+		vi.stubEnv("GIT_TRACE2_EVENT", trace.replaceAll("\\", "/"));
+		vi.stubEnv("GIT_TRACE2_CONFIG_PARAMS", "core.fsync,core.fsyncmethod");
+		writeFileSync(join(repo, "tracked.txt"), "after\n");
+		const captured = await captureWorkBaseline(repo);
+		await retainWorkBaseline(captured, "restart-recovery");
+		writeFileSync(join(repo, "tracked.txt"), "next\n");
+		const candidate = await delivery.certifyOwnedCandidate(["tracked.txt"]);
+		expect(candidate.tree).not.toBe(captured.tree);
+		expect(readFileSync(config, "utf8")).toBe(before);
+		expect(execFileSync("git", ["diff", "--cached", "--name-only"], { cwd: repo, encoding: "utf8" })).toBe("");
+
+		const events = readFileSync(trace, "utf8")
+			.trim()
+			.split(/\r?\n/)
+			.map((line) => JSON.parse(line));
+		const writes = events.filter(
+			({ event, name }) => event === "cmd_name" && ["hash-object", "write-tree", "add", "update-ref"].includes(name),
+		);
+		expect(writes.map(({ name }) => name)).toEqual(["hash-object", "write-tree", "update-ref", "add", "write-tree"]);
+		for (const { sid } of writes) {
+			const settings = Object.fromEntries(
+				events
+					.filter((item) => item.sid === sid && item.event === "def_param" && item.scope === "command")
+					.map((item) => [item.param.toLowerCase(), item.value]),
+			);
+			expect(settings).toMatchObject({ "core.fsync": "all", "core.fsyncmethod": "fsync" });
+		}
+	} finally {
+		vi.unstubAllEnvs();
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 it("avoids full-snapshot bloat on no-op observations while preserving crash recovery", async () => {

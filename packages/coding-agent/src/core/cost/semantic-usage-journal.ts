@@ -258,9 +258,16 @@ function shortToken(text: string): string {
 }
 
 /** The stem every sidecar of one session file shares: its base name, or a hash of it when the base name is long. */
-function journalStemOf(sessionFile: string): string {
+export function journalStemOf(sessionFile: string): string {
 	const base = basename(sessionFile);
 	return base.length <= MAX_STEM_CHARS ? base : `h-${shortToken(base)}`;
+}
+
+/** Both session names and identity tokens can contain the delimiter. Preserve every matching prefix. */
+export function pendingJournalStems(name: string): string[] {
+	return /\.json(?:\.corrupt\.\d+)?$/.test(name)
+		? Array.from(name.matchAll(/\.usage-pending\./g), ({ index }) => name.slice(0, index))
+		: [];
 }
 
 /** The sidecar name of one session identity: `<stem>.usage-pending.<token>.json`, with the id or its hash as the token. */

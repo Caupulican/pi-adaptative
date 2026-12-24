@@ -35,12 +35,17 @@ export function unrelatedOrdinaryStopDefaults(
 	)
 		return;
 	const state = request.state;
+	if (!state || typeof state !== "object") return;
+	const earlier = Reflect.get(state, "earlierAnswers");
 	if (
-		!state ||
-		typeof state !== "object" ||
-		Object.keys(state).sort().join() !== "answer,hasCompleteReceipt,hostFacts,receipts,request"
+		earlier !== undefined &&
+		(!Array.isArray(earlier) || !earlier.length || earlier.some((v) => typeof v !== "string"))
 	)
 		return;
+	const expectedFields = earlier
+		? "answer,earlierAnswers,hasCompleteReceipt,hostFacts,receipts,request"
+		: "answer,hasCompleteReceipt,hostFacts,receipts,request";
+	if (Object.keys(state).sort().join() !== expectedFields) return;
 	if (!["request", "answer", "receipts"].every((key) => typeof Reflect.get(state, key) === "string")) return;
 	if (typeof Reflect.get(state, "hasCompleteReceipt") !== "boolean") return;
 	const facts = Reflect.get(state, "hostFacts");

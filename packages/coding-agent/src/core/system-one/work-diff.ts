@@ -9,7 +9,7 @@ import { lstat, readlink, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { bindChildProcessAbort, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
-import { withoutInheritedGitLocation } from "../util/exec.ts";
+import { GIT_SNAPSHOT_OPTIONS, withoutInheritedGitLocation } from "../util/exec.ts";
 import { createProcessScratchDirectory } from "../util/process-scratch.ts";
 import { parseRepositoryHeadRecord } from "../util/repository-head-state.ts";
 import { patchPaths } from "./completion-account.ts";
@@ -134,7 +134,7 @@ async function git(
 	const timeoutMs = remainingTimeout(options);
 	let child: ReturnType<typeof spawn>;
 	try {
-		child = spawn("git", [...args], {
+		child = spawn("git", [...GIT_SNAPSHOT_OPTIONS, ...args], {
 			cwd,
 			env,
 			stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],

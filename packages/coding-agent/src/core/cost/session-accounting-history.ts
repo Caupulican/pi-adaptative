@@ -74,46 +74,32 @@ export class SessionAccountingHistory {
 	}
 	async close(): Promise<void> {
 		const state = this.state;
-		const hadScheduled = Boolean(state?.scheduled);
-		const hadTimer = Boolean(state?.retryTimer);
-		const wasUnloadedWithoutLoad = Boolean(state && !state.loaded && !state.loading);
+		// A load joined after reset cannot install its projection in this history.
+		const needsFlush = !this.settled();
 		this.reset();
 		await Promise.allSettled([...this.loads]);
 		if (!state) return;
 		const file = state.sessionFile;
-		if (!file || !state.session.hasDurableSessionFile()) return;
-		let fileGrew = false;
-		if (state.projection !== undefined) {
-			try {
-				fileGrew = statSync(file).size !== state.projection.source.size;
-			} catch {
-				fileGrew = false;
-			}
-		}
-		const behind = Boolean(
-			hadScheduled ||
-				hadTimer ||
-				wasUnloadedWithoutLoad ||
-				state.needsRefresh ||
-				state.deferred ||
-				(state.projection !== undefined && (fileGrew || state.revision > state.reconciledRevision)),
-		);
-		if (behind) {
-			try {
+		if (!file || !isSessionBindingCurrent(this.deps.getSession(), state) || !state.session.hasDurableSessionFile())
+			return;
+		try {
+			const refresh =
+				needsFlush ||
+				(state.projection &&
+					(state.revision > state.reconciledRevision || statSync(file).size !== state.projection.source.size));
+			if (refresh) {
 				const projection = await reconcileSessionAccounting(state.session.getStorageRoots(), file);
-				if (projection.sessionId === state.sessionId) {
-					this.recordReconciledUsage(
-						state,
-						file,
-						projectHistoricalAccounting(state.session.getEntries(), projection),
-						projection.groups.some((group) => Boolean(group.pendingReports?.length)),
-					);
-				}
-			} catch {
-				// Best-effort flush on close.
+				if (projection.sessionId !== state.sessionId || !isSessionBindingCurrent(this.deps.getSession(), state))
+					return;
+				this.setProjection(state, projection);
 			}
-		} else if (state.loaded) {
-			this.recordReconciledUsage(state, file, state.entries);
+			const entries =
+				refresh || !state.projection
+					? projectHistoricalAccounting(state.session.getEntries(), state.projection)
+					: state.entries;
+			this.recordReconciledUsage(state, file, entries);
+		} catch {
+			// Best-effort flush on close.
 		}
 	}
 
@@ -209,18 +195,13 @@ export class SessionAccountingHistory {
 					return reconcilable;
 				});
 				if (finalizedEntries.length > 0) this.recordUsageDeltas(observed, finalizedEntries);
-				if (!observed.loaded) {
-					if (accountingChanged || event.rewritten) observed.needsRefresh = true;
-					this.schedule(observed);
-					return;
-				}
-				if (accountingChanged || event.rewritten || observed.failed) {
+				const dirty = accountingChanged || event.rewritten || observed.failed;
+				if (dirty) {
 					observed.needsRefresh = true;
 					observed.backoffMs = INITIAL_RETRY_BACKOFF_MS;
-					this.scheduleDebounced(observed, LIVE_RECONCILE_DEBOUNCE_MS, true);
-				} else if (observed.deferred) {
-					this.scheduleDebounced(observed, LIVE_RECONCILE_DEBOUNCE_MS, true);
 				}
+				if (!observed.loaded) this.schedule(observed);
+				else if (dirty || observed.deferred) this.schedule(observed, LIVE_RECONCILE_DEBOUNCE_MS);
 			});
 		}
 		const count = session.getEntryCount();
@@ -291,24 +272,20 @@ export class SessionAccountingHistory {
 		} catch {}
 	}
 
-	private recordReconciledUsage(
-		state: HistoryState,
-		file: string,
-		entries: readonly SessionEntry[],
-		hasPendingReports = state.hasPendingReports,
-	): void {
+	private recordReconciledUsage(state: HistoryState, file: string, entries: readonly SessionEntry[]): void {
 		const ledger = this.getLedger();
 		if (!ledger) return;
 		try {
 			const { deltas, hasRanged } = buildSessionUsageDeltas(state.sessionId, entries);
 			const fileStat = statSync(file);
+			if (state.projection && fileStat.size !== state.projection.source.size) return;
 			const hasUsagePending = hasPendingUsageJournal(file);
 			ledger.appendDeltas(deltas, {
 				sourceFile: resolve(file),
 				sessionId: state.sessionId,
 				sourceSize: fileStat.size,
 				sourceMtimeMs: fileStat.mtimeMs,
-				complete: !hasRanged && !hasPendingReports && !hasUsagePending,
+				complete: !hasRanged && !state.hasPendingReports && !hasUsagePending,
 				hasFragment: false,
 				updatedAt: Date.now(),
 			});
@@ -317,39 +294,34 @@ export class SessionAccountingHistory {
 		}
 	}
 
+	// The host stops accepting work before its last writes drain. History owns those writes until close().
 	private isCurrent(state: HistoryState): boolean {
-		return this.state === state && !this.deps.isDisposed() && isSessionBindingCurrent(this.deps.getSession(), state);
+		return this.state === state && isSessionBindingCurrent(this.deps.getSession(), state);
 	}
-	private schedule(state: HistoryState): void {
+	private schedule(state: HistoryState, delayMs?: number): void {
 		if (
+			this.deps.isDisposed() ||
 			!this.isCurrent(state) ||
 			state.loading ||
 			state.scheduled ||
-			state.retryTimer ||
 			!state.sessionFile ||
 			!state.session.hasDurableSessionFile()
 		)
 			return;
-		state.scheduled = true;
-		queueMicrotask(() => {
+		const start = () => {
+			state.retryTimer = undefined;
 			state.scheduled = false;
-			if (this.isCurrent(state) && state.session.hasDurableSessionFile()) this.hydrate(state);
-		});
-	}
-
-	private scheduleDebounced(state: HistoryState, delayMs: number, reset: boolean): void {
-		if (!this.isCurrent(state) || state.loading || !state.sessionFile || !state.session.hasDurableSessionFile())
-			return;
-		if (state.retryTimer) {
-			if (!reset) return;
+			if (!this.deps.isDisposed() && this.isCurrent(state) && state.session.hasDurableSessionFile())
+				this.hydrate(state);
+		};
+		if (delayMs !== undefined) {
 			clearTimeout(state.retryTimer);
-			state.retryTimer = undefined;
+			state.retryTimer = setTimeout(start, delayMs);
+			state.retryTimer.unref?.();
+		} else if (!state.retryTimer) {
+			state.scheduled = true;
+			queueMicrotask(start);
 		}
-		state.retryTimer = setTimeout(() => {
-			state.retryTimer = undefined;
-			if (this.isCurrent(state) && state.session.hasDurableSessionFile()) this.hydrate(state);
-		}, delayMs);
-		state.retryTimer.unref?.();
 	}
 
 	private hydrate(state: HistoryState): void {
@@ -369,49 +341,36 @@ export class SessionAccountingHistory {
 					exactSource: true,
 					orchestrationHome: roots.orchestrationHome,
 				});
-				if (!projection && !this.hasAnyEvidence(state, roots, file)) {
-					state.loaded = true;
-					state.deferred = false;
-					state.reconciledRevision = Math.max(state.reconciledRevision, reconcileRevision);
-					if (!this.isCurrent(state)) return;
-					state.failed = false;
-					state.backoffMs = INITIAL_RETRY_BACKOFF_MS;
-					this.recordReconciledUsage(state, file, state.entries, false);
-					updated = true;
-					return;
-				}
+				if (!this.isCurrent(state)) return;
 			}
-			projection ??= await reconcileSessionAccounting(roots, file);
-			if (projection.sessionId !== state.sessionId)
+			if (!projection && (state.loaded || this.hasAnyEvidence(state, roots, file)))
+				projection = await reconcileSessionAccounting(roots, file);
+			if (!this.isCurrent(state)) return;
+			if (projection && projection.sessionId !== state.sessionId)
 				throw new Error("Accounting projection session identity changed.");
+			const entries = projectHistoricalAccounting(state.session.getEntries(), projection);
+			this.setProjection(state, projection);
+			state.entries = entries;
+			state.count = state.session.getEntryCount();
 			state.loaded = true;
 			state.deferred = false;
-			state.reconciledRevision = Math.max(state.reconciledRevision, reconcileRevision);
-			if (!this.isCurrent(state)) return;
-			this.setProjection(state, projection);
-			state.entries = projectHistoricalAccounting(state.session.getEntries(), projection);
-			state.count = state.session.getEntryCount();
+			state.reconciledRevision = reconcileRevision;
 			state.failed = false;
 			state.backoffMs = INITIAL_RETRY_BACKOFF_MS;
-			this.recordReconciledUsage(state, file, state.entries);
+			if (!state.needsRefresh) this.recordReconciledUsage(state, file, entries);
 			updated = true;
 		})()
 			.catch((error: unknown) => {
+				if (!this.isCurrent(state)) return;
+				state.loaded = true;
 				if (error instanceof FileSnapshotChangedError) {
-					if (!this.isCurrent(state)) {
-						state.deferred = true;
-						return;
-					}
 					const wasDeferred = state.deferred;
-					state.loaded = true;
 					state.deferred = true;
 					state.failed = false;
 					if (!wasDeferred) updated = true;
 					retryDelayMs = state.backoffMs;
 					state.backoffMs = Math.min(MAX_RETRY_BACKOFF_MS, state.backoffMs * 2);
 				} else {
-					if (!this.isCurrent(state)) return;
-					state.loaded = true;
 					state.deferred = false;
 					state.failed = true;
 					failure = { error };
@@ -420,12 +379,11 @@ export class SessionAccountingHistory {
 			.finally(() => {
 				// Told only once the load is over: a reader the failure wakes finds the history settled, not loading.
 				state.loading = false;
-				if (this.isCurrent(state)) {
-					if (retryDelayMs !== undefined) this.scheduleDebounced(state, retryDelayMs, true);
-					else if (state.needsRefresh) this.scheduleDebounced(state, LIVE_RECONCILE_DEBOUNCE_MS, true);
-				}
-				if (this.isCurrent(state) && updated) this.deps.onUpdated();
-				if (failure && this.isCurrent(state)) this.deps.onError(failure.error);
+				if (!this.isCurrent(state) || this.deps.isDisposed()) return;
+				if (retryDelayMs !== undefined || state.needsRefresh)
+					this.schedule(state, retryDelayMs ?? LIVE_RECONCILE_DEBOUNCE_MS);
+				if (updated) this.deps.onUpdated();
+				if (failure) this.deps.onError(failure.error);
 			});
 		this.loads.add(load);
 		void load.finally(() => this.loads.delete(load));

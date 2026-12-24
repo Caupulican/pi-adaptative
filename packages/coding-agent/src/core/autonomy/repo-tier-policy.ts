@@ -32,9 +32,13 @@ import {
 	commandBasename,
 	type EdgeGrantView,
 	type EdgeOperation,
+	edgeGrantGuidance,
 	extractToolShellArgvs,
 	GH_READ_ONLY,
+	githubOperands,
+	gitInvocation,
 	isEdgeOperationGranted,
+	isPackagePublication,
 	type ProtectedWritePaths,
 } from "./edge-policy.ts";
 import { thirdPartyProtectedWritePaths } from "./lane-private-paths.ts";
@@ -226,19 +230,6 @@ const DEPLOY_SUBCOMMANDS: Readonly<Record<string, ReadonlySet<string>>> = {
 	kubectl: new Set(["apply", "delete"]),
 	helm: new Set(["install", "upgrade", "uninstall"]),
 };
-const PUBLISH_VERBS: Readonly<Record<string, ReadonlySet<string>>> = {
-	npm: new Set(["publish"]),
-	pnpm: new Set(["publish"]),
-	yarn: new Set(["publish"]),
-	bun: new Set(["publish"]),
-	cargo: new Set(["publish"]),
-	poetry: new Set(["publish"]),
-	vsce: new Set(["publish"]),
-	docker: new Set(["push"]),
-	podman: new Set(["push"]),
-	gem: new Set(["push"]),
-	twine: new Set(["upload"]),
-};
 const EXTRA_GH_READ_ONLY: Readonly<Record<string, readonly string[]>> = {
 	extension: ["browse"],
 	"gpg-key": ["list"],
@@ -249,7 +240,6 @@ const EXTRA_GH_READ_ONLY: Readonly<Record<string, readonly string[]>> = {
 	secret: ["list"],
 	"ssh-key": ["list"],
 };
-const GIT_VALUE_OPTIONS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"]);
 const GIT_TAG_READ_ONLY_FLAGS = new Set([
 	"-l",
 	"--list",
@@ -283,17 +273,6 @@ function isAuthorityPath(candidate: string, protectedWrites?: ProtectedWritePath
 	if (AUTHORITY_FILENAMES.has(base)) return true;
 	if (protectedWrites?.harness.some((p) => normalizeSlashes(p) === normalized)) return true;
 	return false;
-}
-
-function parseGitSubcommand(argv: readonly string[]): { subcommand: string; rest: string[] } | undefined {
-	let index = 1;
-	while (index < argv.length) {
-		const token = argv[index]!;
-		if (!token.startsWith("-") || token === "-")
-			return { subcommand: token.toLowerCase(), rest: argv.slice(index + 1) };
-		index += GIT_VALUE_OPTIONS.has(token) ? 2 : 1;
-	}
-	return undefined;
 }
 
 function isGitWorktreeDiscard(subcommand: string, rest: readonly string[]): boolean {
@@ -451,8 +430,7 @@ function classifyShellArgv(
 
 	if (tool === "sudo" || (tool === "chmod" && rest.some((t) => /[augo]*\+.*s/i.test(t))))
 		add("settings.authority", "elevates OS privileges");
-	if (PUBLISH_VERBS[tool] && pos.some((arg) => PUBLISH_VERBS[tool]!.has(arg.toLowerCase())))
-		add("package.publish", "publishes a public package or image");
+	if (isPackagePublication(tool, argv, pos)) add("package.publish", "publishes a public package or image");
 	if (DEPLOY_SUBCOMMANDS[tool] && pos.some((a) => DEPLOY_SUBCOMMANDS[tool]!.has(a.toLowerCase())))
 		add("operation.irreversible", "runs a production/infrastructure deploy");
 	if ((tool === "vercel" || tool === "netlify") && rest.includes("--prod"))
@@ -461,7 +439,7 @@ function classifyShellArgv(
 		add("operation.irreversible", "deploys Cloudflare Pages");
 
 	if (tool === "gh") {
-		const [topic = "", verb = ""] = pos.map((t) => t.toLowerCase());
+		const [topic = "", verb = ""] = githubOperands(argv);
 		if (topic === "release" && ["create", "edit", "delete", "upload"].includes(verb))
 			add("package.publish", "publishes or alters a GitHub release");
 		else if (repoTier !== "personal") {
@@ -476,7 +454,7 @@ function classifyShellArgv(
 	}
 
 	if (tool === "git") {
-		const parsed = parseGitSubcommand(argv);
+		const parsed = gitInvocation(argv);
 		if (parsed) {
 			const { subcommand, rest: gitRest } = parsed;
 			const opts = gitRest.filter((t) => t.startsWith("-")).map((t) => t.toLowerCase());
@@ -800,7 +778,7 @@ export function enforceRepoTierBoundary(
 	return {
 		block: true,
 		failureCode: "owner_authorization_required",
-		reason: `Tier 1 gate (${repoTier} repo): authorized in chat? Call goal({ action: "grant_edge", edgeClass: "${ungranted.class}", quote: "<complete owner message>" }). Otherwise ask the owner, who can type /edge allow ${ungranted.class}. Not run: ${ungranted.operation} — ${ungranted.reason} [edgeClass: ${ungranted.class}].`,
+		reason: `${edgeGrantGuidance(ungranted.class)} Tier 1 gate (${repoTier} repo). Not run: ${ungranted.operation} — ${ungranted.reason} [edgeClass: ${ungranted.class}].`,
 	};
 }
 

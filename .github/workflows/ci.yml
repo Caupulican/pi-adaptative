@@ -107,7 +107,9 @@ jobs:
 
       # The release gate's run selection and staged-path rules. They need no build, and their paths differ by platform.
       - name: Release staging tests
-        run: node --test scripts/release-staging.test.mjs
+        run: >-
+          node --test scripts/release-staging.test.mjs scripts/release-recovery.test.mjs
+          scripts/release-adoption.test.mjs scripts/release-adoption-execution.test.mjs scripts/release-ci-proof.test.mjs
 
       # Deterministic CI: builds are hermetic by default (see
       # packages/ai/scripts/model-catalog-generation-policy.ts) and use the COMMITTED model

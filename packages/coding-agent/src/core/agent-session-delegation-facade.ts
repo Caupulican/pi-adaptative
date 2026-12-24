@@ -435,6 +435,9 @@ export abstract class AgentSessionDelegationFacade extends SessionLifecycleOps {
 	getEdgeGrants(): EdgeGrantView[] {
 		return this._edgeIntent.getEdgeGrants();
 	}
+	getTerminalEdgeGrants(): EdgeGrantView[] {
+		return this._edgeIntent.getRunEdgeGrants("terminal");
+	}
 	/** The open semantic verification findings, for the owner's `/verification` command. */
 	listVerificationFindings(): readonly SemanticVerificationObligationView[] {
 		return this._semanticPlane.listVerificationFindings();

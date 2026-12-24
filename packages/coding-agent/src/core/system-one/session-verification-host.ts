@@ -6,7 +6,6 @@ import { CODEMODE_EXECUTE_TOOL_NAME } from "../../kernel/l2b-tool-ports.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { wrapToolExecution } from "../../kernel/tool-contracts/tool-execution-wrapper.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
-import { isSessionAppendAnchorCurrent } from "../storage/session-snapshot.ts";
 import {
 	captureCandidateSnapshot,
 	captureCandidateSnapshotAsync,
@@ -31,6 +30,7 @@ export function createSessionVerificationHost(
 	};
 	return {
 		storage: createSessionVerificationStorage(getManager),
+		queueMutation: (commit) => getManager().queueMutation(commit),
 		getReceiverId,
 		getCandidateScope: (cwd) => locateCandidate(cwd).scope,
 		getCandidate: (operationCwd) => {
@@ -45,12 +45,14 @@ export function createSessionVerificationHost(
 		},
 		captureFence: () => {
 			const manager = getManager();
-			const session = manager.getSessionId();
-			const leaf = manager.getLeafId();
+			const assertCurrent = manager.captureBranchContext();
 			return () => {
-				return (
-					getManager() === manager && isSessionAppendAnchorCurrent(manager, { sessionId: session, leafId: leaf })
-				);
+				try {
+					assertCurrent();
+					return getManager() === manager;
+				} catch {
+					return false;
+				}
 			};
 		},
 	};

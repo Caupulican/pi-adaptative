@@ -346,6 +346,14 @@ function normalizeCommandReceipts(value: unknown): WorkerCommandReceipt[] {
 	});
 }
 
+export function readWorkerCommandReceipt(value: unknown, attemptId: string): WorkerCommandReceipt {
+	const entry = ownDataRecord(value, "worker command receipt");
+	if (entry.attemptId !== attemptId) invalidWorkerClaim("Worker command receipt belongs to another attempt.");
+	const receipt = normalizeCommandReceipts([entry.receipt])[0]!;
+	if (!receipt.command.trim()) invalidWorkerClaim("Worker command receipt has an empty command.");
+	return receipt;
+}
+
 function normalizeSubmittedReport(value: unknown): WorkerSubmittedReport {
 	const report = ownDataRecord(value, "claim.report");
 	const refs = (entry: unknown, label: string) =>

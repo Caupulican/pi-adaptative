@@ -178,7 +178,7 @@ export class SessionAnalytics {
 	private readonly accountingHistory: SessionAccountingHistory;
 	private usageLedgerHandle: SqliteStoreHandle | undefined;
 	private usageLedger: SessionUsageLedger | undefined;
-	private usageLedgerInitFailed = false;
+	private usageLedgerUnavailable = false;
 	/** The metered part of each background share `getSpawnedMeteredUsd` read, fixed at its first reading, per session. */
 	private _fixedBackgroundMetered: { readonly sessionId: string; readonly byShare: Map<string, number> } | undefined;
 
@@ -205,7 +205,7 @@ export class SessionAnalytics {
 
 	private ensureUsageLedger(): SessionUsageLedger | undefined {
 		if (this.usageLedger) return this.usageLedger;
-		if (this.usageLedgerInitFailed || this.deps.isDisposed?.()) return undefined;
+		if (this.usageLedgerUnavailable) return undefined;
 		try {
 			const agentDir = this.deps.getAgentDir();
 			if (!agentDir) return undefined;
@@ -218,7 +218,7 @@ export class SessionAnalytics {
 			return this.usageLedger;
 		} catch {
 			// Read-only or unavailable state directory: fall back to JSONL scans seamlessly.
-			this.usageLedgerInitFailed = true;
+			this.usageLedgerUnavailable = true;
 			return undefined;
 		}
 	}
@@ -231,6 +231,7 @@ export class SessionAnalytics {
 	/** Resolves once the accounting history's load in flight, if any, has finished and released the session file. */
 	dispose(): Promise<void> {
 		return this.accountingHistory.close().finally(() => {
+			this.usageLedgerUnavailable = true;
 			this.usageLedgerHandle?.close();
 			this.usageLedgerHandle = undefined;
 			this.usageLedger = undefined;

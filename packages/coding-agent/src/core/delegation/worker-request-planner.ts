@@ -6,26 +6,23 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { HarnessCapability } from "../../kernel/capability-contract.ts";
 import type { AgentContextPlan, AgentContextWire } from "../../kernel/index.ts";
+import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import type { EdgeClass, EdgeGrantView } from "../autonomy/edge-policy.ts";
 import type { CacheLaneGuard } from "../context/cache-lane-guard.ts";
 import type { ExecutionGrant } from "../orchestration/contracts.ts";
+import type { StartedDelegationAttempt } from "../orchestration/delegation-ledger.ts";
+import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import type { ParentExecutionPolicy } from "./parent-execution-context.ts";
+import { workerAttemptAuthority } from "./worker-execution-boundary.ts";
 import type { WorkerExecutionPlan } from "./worker-execution-policy.ts";
 import type { WorkerReportCapabilities } from "./worker-report.ts";
 
-export interface WorkerEdgeGrantScope {
-	readonly readOnly: boolean;
-	readonly writePaths: readonly string[];
-	readonly delegationLimits?: { readonly maxDepth: number };
-	readonly capabilities?: readonly HarnessCapability[];
-	readonly shellReadOnly?: boolean;
-	readonly allowedClasses?: ReadonlySet<EdgeClass>;
-}
-
-const workerGrantScope = new AsyncLocalStorage<WorkerEdgeGrantScope>();
+const workerGrantScope = new AsyncLocalStorage<{
+	handle: StartedDelegationAttempt;
+	allowed: ReadonlySet<EdgeClass>;
+}>();
 
 export function stripContinuousChatZoomDirectives(view: string): string {
 	return view
@@ -34,12 +31,9 @@ export function stripContinuousChatZoomDirectives(view: string): string {
 		.replaceAll(/:\s*zoom it\)/g, ")");
 }
 
-export function withWorkerEdgeGrantScope<T>(scope: WorkerEdgeGrantScope, fn: () => T): T {
-	return workerGrantScope.run(scope, fn);
-}
-
 export function wrapPlanRequestWithEdgeScope(
-	options: Parameters<typeof workerEdgeGrantScope>[0] & {
+	options: Parameters<typeof allowedWorkerEdgeClasses>[0] & {
+		durableHandle: StartedDelegationAttempt;
 		planRequest?: (
 			messages: AgentMessage[],
 			sentPrefixCount: number,
@@ -50,36 +44,28 @@ export function wrapPlanRequestWithEdgeScope(
 ): typeof options.planRequest {
 	const base = options.planRequest;
 	if (!base) return undefined;
-	const scope = workerEdgeGrantScope(options);
+	const scope = { handle: { ...options.durableHandle }, allowed: allowedWorkerEdgeClasses(options) };
 	return (messages, sentPrefixCount, signal, wire) =>
 		workerGrantScope.run(scope, () => base(messages, sentPrefixCount, signal, wire));
 }
 
-export function workerEdgeGrantScope(input: {
+function allowedWorkerEdgeClasses({
+	executionPlan,
+	grant,
+	reportCapabilities,
+}: {
 	executionPlan: Pick<WorkerExecutionPlan, "readOnly" | "writePaths" | "shellReadOnly">;
 	grant: Pick<ExecutionGrant, "capabilities">;
 	reportCapabilities: Pick<WorkerReportCapabilities, "rootAnswer">;
-}): WorkerEdgeGrantScope {
-	return {
-		readOnly: input.executionPlan.readOnly,
-		writePaths: input.executionPlan.writePaths,
-		delegationLimits: { maxDepth: input.reportCapabilities.rootAnswer ? 1 : 0 },
-		capabilities: input.grant.capabilities,
-		shellReadOnly: input.executionPlan.shellReadOnly,
-	};
-}
-
-export function allowedWorkerEdgeClasses(scope: WorkerEdgeGrantScope): ReadonlySet<EdgeClass> {
-	const caps = scope.capabilities;
-	const hasCap = (cap: HarnessCapability): boolean => caps === undefined || caps.includes(cap);
-	const canDelegate = (scope.delegationLimits?.maxDepth ?? 0) > 0 && hasCap("workflow.delegate");
+}): ReadonlySet<EdgeClass> {
+	const caps = grant.capabilities;
 	const allowed = new Set<EdgeClass>();
-	if (canDelegate) allowed.add("agent.delegate");
-	if (!scope.readOnly) {
-		const canProcess = !scope.shellReadOnly && hasCap("process.exec");
-		const hasWritePath = scope.writePaths.length > 0;
+	if (reportCapabilities.rootAnswer && caps.includes("workflow.delegate")) allowed.add("agent.delegate");
+	if (!executionPlan.readOnly) {
+		const canProcess = !executionPlan.shellReadOnly && caps.includes("process.exec");
+		const hasWritePath = executionPlan.writePaths.length > 0;
 		if (hasWritePath || canProcess) allowed.add("destructive.fs");
-		if ((hasWritePath && hasCap("settings.write")) || canProcess) allowed.add("settings.authority");
+		if ((hasWritePath && caps.includes("settings.write")) || canProcess) allowed.add("settings.authority");
 		if (canProcess) {
 			allowed.add("git.publish");
 			allowed.add("package.publish");
@@ -87,23 +73,9 @@ export function allowedWorkerEdgeClasses(scope: WorkerEdgeGrantScope): ReadonlyS
 			allowed.add("toolkit.script");
 			allowed.add("operation.irreversible");
 		}
-		if (canProcess || (hasWritePath && hasCap("skill.write"))) allowed.add("forge.write");
-	}
-	if (scope.allowedClasses) {
-		for (const edgeClass of allowed) {
-			if (!scope.allowedClasses.has(edgeClass)) allowed.delete(edgeClass);
-		}
+		if (canProcess || (hasWritePath && caps.includes("skill.write"))) allowed.add("forge.write");
 	}
 	return allowed;
-}
-
-export function filterWorkerEdgeGrants(
-	grants: readonly EdgeGrantView[],
-	scope: WorkerEdgeGrantScope | undefined,
-): readonly EdgeGrantView[] {
-	if (!scope || grants.length === 0) return grants;
-	const allowed = allowedWorkerEdgeClasses(scope);
-	return allowed.size === 0 ? [] : grants.filter((grant) => allowed.has(grant.class));
 }
 
 export interface WorkerRequestPlannerDeps {
@@ -115,7 +87,9 @@ export interface WorkerRequestPlannerDeps {
 		): Promise<AgentContextPlan>;
 	};
 	readonly guard: CacheLaneGuard;
-	getEdgeGrants(): readonly EdgeGrantView[];
+	getTaskRuntimeSnapshot(): TaskRuntimeProjection | undefined;
+	readonly clock: { now(): number };
+	getEdgeGrants(origin: TurnOriginRecord | undefined): readonly EdgeGrantView[];
 }
 
 export type WorkerRequestPlanner = Required<
@@ -134,7 +108,14 @@ export function createWorkerRequestPlanner(deps: WorkerRequestPlannerDeps): Work
 	return {
 		planWorkerRequest: (input) => {
 			const scope = workerGrantScope.getStore();
-			return deps.getPipeline().planWorkerRequest(input, () => filterWorkerEdgeGrants(deps.getEdgeGrants(), scope));
+			return deps.getPipeline().planWorkerRequest(input, () => {
+				if (!scope?.allowed.size) return [];
+				const snapshot = deps.getTaskRuntimeSnapshot();
+				if (!snapshot) return [];
+				const authority = workerAttemptAuthority(snapshot, scope.handle, deps.clock.now());
+				if (authority.refusal || authority.agentId !== input.agentId) return [];
+				return deps.getEdgeGrants(authority.origin).filter((grant) => scope.allowed.has(grant.class));
+			});
 		},
 		observeWorkerRequest: (agentId, snapshot, prefixTokens) =>
 			guard.observeWorkerRequest(agentId, snapshot, prefixTokens),

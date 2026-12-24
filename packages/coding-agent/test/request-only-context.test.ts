@@ -162,6 +162,7 @@ it.each(["full", "lean", "minimal", "chat"] as const)(
 			expect(prompt.split(rule)).toHaveLength(mode === "chat" ? 1 : 2);
 		}
 		expect(prompt.includes("You orchestrate; you do not execute")).toBe(mode === "full");
+		expect(prompt.includes("required fallback steps and their triggers")).toBe(mode === "full");
 	},
 );
 
@@ -182,6 +183,7 @@ it("keeps the worker's decision boundary when a custom assignment replaces the r
 	expect(prompt).toContain("Inspect this report.");
 	expect(prompt).not.toContain("Default task");
 	expect(prompt.split(WORKER_ESCALATION_RULE)).toHaveLength(2);
+	expect(prompt).toContain("Try the requested fallback within grants");
 	expect(prompt).not.toContain(TASK_OWNERSHIP_RULE);
 });
 

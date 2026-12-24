@@ -18,6 +18,7 @@ import { DEFAULT_RETRY_POLICY } from "../../kernel/reliability/retry.ts";
 import { readOptionalBoundedTextFileSync } from "../../kernel/storage/bounded-file.ts";
 import { type FaultableFs, nodeFs } from "../../kernel/storage/faultable-fs.ts";
 import { getUsageDeliveryRuntimePort } from "../../kernel/usage-delivery-contracts.ts";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { isMissingFileError, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { hasOnlyKeys, isEpochMillis, isNonNegativeFinite, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
@@ -31,6 +32,7 @@ import {
 	type PendingCancel,
 	parsePendingCancels,
 	readContinuousChatSpendState,
+	readSubscriptionAttempts,
 	recoveryIdentity,
 	type SpendState,
 } from "./continuous-chat-spend-recovery.ts";
@@ -101,7 +103,11 @@ export class ContinuousChatSpendMeter {
 	private readonly journal: ContinuousChatSpendJournalPort;
 	private readonly billing: SpendBilling | undefined;
 	private readonly futilePriorDayRecovery = new Map<string, string>();
+	/** Classification belongs to one locked snapshot. Never serialize it into the shared v3 records. */
+	private readonly subscriptions = new WeakSet<Circuit>();
+	private readonly subscriptionFile: string;
 	private recoveryPending = false;
+	private refusedState?: string;
 	constructor(
 		file: string,
 		maxUsdPerDay: () => number,
@@ -117,6 +123,7 @@ export class ContinuousChatSpendMeter {
 		billing?: SpendBilling,
 	) {
 		this.file = file;
+		this.subscriptionFile = `${file}.subscriptions.json`;
 		this.maxUsdPerDay = maxUsdPerDay;
 		this.timers = timers;
 		this.owners = owners;
@@ -128,7 +135,29 @@ export class ContinuousChatSpendMeter {
 		return new Date(this.timers.now()).toISOString().slice(0, 10);
 	}
 	private read(): SpendState {
-		return readContinuousChatSpendState(this.file, () => this.today());
+		const state = readContinuousChatSpendState(this.file, () => this.today());
+		const active = Object.values(state.circuits).filter((c) => c.status === "flight" || c.status === "unknown");
+		const attempts = active.length ? readSubscriptionAttempts(this.subscriptionFile) : undefined;
+		if (attempts) {
+			for (const circuit of active)
+				if (circuit.identity && attempts.get(circuit.token) === sha256Json(circuit.identity))
+					this.subscriptions.add(circuit);
+		}
+		return state;
+	}
+	/** Under the spend lock, publish billing before flight. A failed promotion leaves an inert reserved token. */
+	private recordSubscriptions(state: SpendState, incoming?: Circuit): void {
+		const attempts: Record<string, string> = {};
+		for (const circuit of Object.values(state.circuits)) {
+			if (circuit !== incoming && !this.subscriptions.has(circuit)) continue;
+			if (!("identity" in circuit) || !circuit.identity) throw new ContinuousChatAccountingUnresolved();
+			attempts[circuit.token] = sha256Json(circuit.identity);
+		}
+		writeFileAtomicSync(
+			this.subscriptionFile,
+			JSON.stringify({ version: 1, attempts }),
+			this.fs ? { fs: this.fs } : undefined,
+		);
 	}
 	private save(state: SpendState): void {
 		if (state.pendingCancels && state.pendingCancels.length === 0) delete state.pendingCancels;
@@ -373,7 +402,19 @@ export class ContinuousChatSpendMeter {
 				MAX_STATE_BYTES
 			);
 		};
-		this.reclaimRoom(state, key, exceedsCount, bytesOver);
+		try {
+			this.reclaimRoom(state, key, exceedsCount, bytesOver);
+		} catch (error) {
+			// Byte pressure depends on the incoming identity. Remember only an actual refusal after reclamation.
+			this.refusedState = sha256Json(this.read());
+			throw error;
+		}
+	}
+	private recoveryHold(state: SpendState): Circuit | undefined {
+		const circuits = Object.values(state.circuits);
+		const pending = (c: Circuit) => c.status === "unknown" && this.subscriptions.has(c);
+		if (circuits.length === MAX_CIRCUITS && circuits.every(pending)) return circuits[0];
+		if (this.refusedState && this.refusedState === sha256Json(state)) return circuits.find(pending);
 	}
 	private saveProtected(state: SpendState, protectedKey: string): void {
 		this.reclaimRoom(
@@ -565,28 +606,16 @@ export class ContinuousChatSpendMeter {
 		this.recoveryPending = false;
 		const includes = (key: string, circuit: Circuit): boolean =>
 			only === undefined || (key === only.key && circuit.token === only.token);
-		const { pendingCancels, abandoned } = this.locked((state) => {
+		const snapshot = this.locked((state) => {
 			if (this.pruneExpiredCleanHolds(state)) this.save(state);
-			return {
-				pendingCancels: {
-					legacy: (state.pendingCancels ?? []).flatMap((entry) =>
-						only === undefined || entry.token === only.token ? [structuredClone(entry)] : [],
-					),
-					held: Object.entries(state.circuits).flatMap(([key, circuit]) =>
-						includes(key, circuit) && circuit.status === "held" && circuit.pendingCancel !== undefined
-							? [{ key, token: circuit.token, identity: structuredClone(circuit.pendingCancel) }]
-							: [],
-					),
-				},
-				abandoned: Object.entries(state.circuits).flatMap(([key, circuit]) =>
-					includes(key, circuit) && circuit.status === "reserved" && this.owners.judge(circuit.owner) === "dead"
-						? [{ key, circuit: structuredClone(circuit) }]
-						: [],
-				),
-			};
+			return state;
 		});
-		for (const { token, identity } of pendingCancels.legacy) this.clearPendingCancel(token, identity);
-		for (const { key, token, identity } of pendingCancels.held) this.clearPendingCancel(token, identity, key);
+		const scoped = Object.entries(snapshot.circuits).filter(([key, circuit]) => includes(key, circuit));
+		for (const { token, identity } of snapshot.pendingCancels ?? [])
+			if (!only || token === only.token) this.clearPendingCancel(token, identity);
+		for (const [key, circuit] of scoped)
+			if (circuit.status === "held" && circuit.pendingCancel)
+				this.clearPendingCancel(circuit.token, circuit.pendingCancel, key);
 		for (const scopeKey of only ? [only.key] : this.listCancelScopeKeys()) {
 			let entries: PendingCancel[];
 			try {
@@ -609,21 +638,16 @@ export class ContinuousChatSpendMeter {
 			});
 			for (const { token, identity } of actionableEntries) this.clearPendingCancel(token, identity, scopeKey);
 		}
-		for (const { key, circuit } of abandoned)
-			if (circuit.identity) this.retireUnsettledCircuit(key, circuit.token, circuit.identity, true);
+		for (const [key, circuit] of scoped)
+			if (circuit.status === "reserved" && circuit.identity && this.owners.judge(circuit.owner) === "dead")
+				this.retireUnsettledCircuit(key, circuit.token, circuit.identity, true);
 		const unreadable = new Map<string, string>();
 		for (let pass = 0; pass < 2; pass++) {
 			const candidates = this.locked((state) =>
 				Object.entries(state.circuits).flatMap(([key, circuit]) => {
 					if (!includes(key, circuit)) return [];
-					if (
-						circuit.status === "unknown" ||
-						circuit.status === "flight" ||
-						circuit.status === "reserved" ||
-						((circuit.status === "held" || circuit.status === "settled") && circuit.pendingAck)
-					)
-						return [{ key, circuit: structuredClone(circuit) }];
-					return [];
+					if ((circuit.status === "held" || circuit.status === "settled") && !circuit.pendingAck) return [];
+					return [{ key, circuit }];
 				}),
 			);
 			for (const { key, circuit } of candidates) {
@@ -640,15 +664,13 @@ export class ContinuousChatSpendMeter {
 						continue;
 					}
 					if (receipt.kind !== "known" || !receipt.summarySpendPending) {
-						if (
-							receipt.kind === "unresolved" &&
-							(circuit.status === "unknown" || this.owners.judge(circuit.owner) !== "alive")
-						)
-							this.maybeRequestRecovery(
-								circuit.identity,
-								circuit.token,
-								circuit.status === "unknown" || this.owners.judge(circuit.owner) === "dead",
-							);
+						const standing = circuit.status === "unknown" ? "dead" : this.owners.judge(circuit.owner);
+						if (circuit.status === "flight" && this.subscriptions.has(circuit) && standing === "dead") {
+							this.settle(key, circuit.token, false, undefined, undefined, true, false);
+							continue;
+						}
+						if (receipt.kind === "unresolved" && standing !== "alive")
+							this.maybeRequestRecovery(circuit.identity, circuit.token, standing === "dead");
 						if (receipt.kind === "unknown" || receipt.kind === "known") unreadable.set(key, circuit.token);
 						continue;
 					}
@@ -667,7 +689,7 @@ export class ContinuousChatSpendMeter {
 							circuit.identity!,
 							receipt,
 							"held",
-							this.recoveredMetered(receipt),
+							!this.subscriptions.has(current) && this.recoveredMetered(receipt),
 						);
 						this.saveProtected(state, key);
 					});
@@ -718,19 +740,21 @@ export class ContinuousChatSpendMeter {
 				});
 			}
 		}
-		const unresolved = this.locked((state) =>
-			Object.entries(state.circuits).some(
+		const unresolved = this.locked((state) => {
+			if (!only && this.recoveryHold(state)) return true;
+			return Object.entries(state.circuits).some(
 				([key, circuit]) =>
 					includes(key, circuit) &&
 					(this.unresolvedReason(circuit) !== undefined ||
 						(circuit.status === "flight" && unreadable.get(key) === circuit.token)),
-			),
-		);
+			);
+		});
 		if (unresolved) throw new ContinuousChatAccountingUnresolved();
 	}
 
-	private unresolvedReason(circuit: Circuit): ContinuousChatUnresolvedReason | undefined {
-		if (circuit.status === "unknown") return "unknown_usage";
+	private unresolvedReason(circuit: Circuit, includePending = false): ContinuousChatUnresolvedReason | undefined {
+		if (circuit.status === "unknown")
+			return includePending || !this.subscriptions.has(circuit) ? "unknown_usage" : undefined;
 		if (circuit.status === "reserved" || circuit.status === "flight") {
 			return !circuit.identity || this.owners.judge(circuit.owner) !== "alive" ? "abandoned_claim" : undefined;
 		}
@@ -739,12 +763,20 @@ export class ContinuousChatSpendMeter {
 			: undefined;
 	}
 
-	/** Read-only diagnostic of unresolved circuits holding summary admission (never exposes raw session paths). */
+	private ownerActionable(circuit: Circuit, hold: Circuit | undefined): boolean {
+		if (circuit.status === "unknown") return !this.subscriptions.has(circuit) || circuit === hold;
+		return (
+			(circuit.status === "reserved" || circuit.status === "flight") &&
+			(!circuit.identity || this.owners.judge(circuit.owner) === "dead")
+		);
+	}
+	/** Include pending subscriptions for inspection. Only a real hold should trigger the owner's pause notice. */
 	inspectUnresolved(): ContinuousChatUnresolvedCircuit[] {
 		return this.locked((state) => {
 			const results: ContinuousChatUnresolvedCircuit[] = [];
+			const hold = this.recoveryHold(state);
 			for (const [key, circuit] of Object.entries(state.circuits)) {
-				const reason = this.unresolvedReason(circuit);
+				const reason = this.unresolvedReason(circuit, true);
 				if (reason === undefined) continue;
 				const identity =
 					circuit.status === "held" || circuit.status === "settled"
@@ -752,10 +784,6 @@ export class ContinuousChatSpendMeter {
 						: circuit.identity;
 				const dayCandidate = identity?.headerTimestamp.slice(0, 10);
 				const sessionDay = dayCandidate && isUtcDay(dayCandidate) ? dayCandidate : undefined;
-				const ownerActionable =
-					circuit.status === "unknown" ||
-					((circuit.status === "reserved" || circuit.status === "flight") &&
-						(!circuit.identity || this.owners.judge(circuit.owner) === "dead"));
 				results.push({
 					key,
 					status: circuit.status,
@@ -763,7 +791,7 @@ export class ContinuousChatSpendMeter {
 					...(identity ? { sessionId: identity.sessionId } : {}),
 					...(sessionDay ? { sessionDay } : {}),
 					reason,
-					ownerActionable,
+					ownerActionable: this.ownerActionable(circuit, hold),
 				});
 			}
 			return results;
@@ -777,25 +805,20 @@ export class ContinuousChatSpendMeter {
 			if (!(error instanceof ContinuousChatAccountingUnresolved)) throw error;
 		}
 		return this.locked((state) => {
-			let cleared = 0;
 			let remaining = 0;
 			const tokens: string[] = [];
+			const hold = this.recoveryHold(state);
 			for (const [key, circuit] of Object.entries(state.circuits)) {
-				const reason = this.unresolvedReason(circuit);
+				const reason = this.unresolvedReason(circuit, circuit === hold);
 				if (reason === undefined) continue;
-				const clearable =
-					circuit.status === "unknown" ||
-					((circuit.status === "reserved" || circuit.status === "flight") &&
-						(!circuit.identity || this.owners.judge(circuit.owner) === "dead")) ||
-					((circuit.status === "held" || circuit.status === "settled") && circuit.pendingAck !== undefined);
-				if (!clearable) {
+				if (reason !== "pending_ack" && !this.ownerActionable(circuit, hold)) {
 					remaining++;
 					continue;
 				}
 				state.circuits[key] = { status: "settled", token: circuit.token };
 				tokens.push(circuit.token);
-				cleared++;
 			}
+			const cleared = tokens.length;
 			if (cleared > 0) {
 				this.save(state);
 				harnessLog.warn("memory", "operator acknowledged unresolved summary accounting hold", {
@@ -872,6 +895,9 @@ export class ContinuousChatSpendMeter {
 			const circuit = state.circuits[key];
 			if (circuit?.status !== "reserved" || circuit.token !== token) throw new ContinuousChatAccountingUnresolved();
 			this.assertAccountAdmission(state, validatedDay, metered);
+			// A retry of a failed promotion can still have an earlier hint for this reservation.
+			if (!metered || readSubscriptionAttempts(this.subscriptionFile)?.has(token))
+				this.recordSubscriptions(state, metered ? undefined : circuit);
 			state.circuits[key] = { ...circuit, status: "flight" };
 			this.save(state);
 		});
@@ -919,14 +945,21 @@ export class ContinuousChatSpendMeter {
 					healthy ? "settled" : "held",
 					metered,
 				);
-			} else if (physicalAttempted && metered) {
+			} else if (physicalAttempted) {
+				// A subscription still owes a receipt. Keep it recoverable by token without occupying a dispatch slot.
+				if (this.subscriptions.has(circuit)) {
+					const recoveryKey = sha256Hex(token);
+					if (state.circuits[recoveryKey]) throw new ContinuousChatAccountingUnresolved();
+					delete state.circuits[key];
+					key = recoveryKey;
+				}
 				state.circuits[key] = {
 					status: "unknown",
 					token,
 					...(circuit.identity ? { identity: circuit.identity } : {}),
 				};
 			} else {
-				cancelIdentity = physicalAttempted ? undefined : circuit.identity;
+				cancelIdentity = circuit.identity;
 				state.circuits[key] = {
 					status: "held",
 					token,
@@ -944,7 +977,7 @@ export class ContinuousChatSpendMeter {
 			};
 		});
 		if (settlement.cancelIdentity) this.clearPendingCancel(token, settlement.cancelIdentity, key);
-		// Durable unknown usage is a completed local disposition and remains an account-wide admission fence.
+		// Durable unknown usage remains recoverable. Only unknown metered spend fences the account.
 		// Only this token's unfinished receipt/ACK belongs to the adapter's retained storage retry.
 		if (settlement.needsReceiptReconciliation) this.reconcile({ key, token });
 	}

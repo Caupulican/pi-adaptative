@@ -1,6 +1,6 @@
 /** Pure L0 structural contracts and runtime port registry replacing L2B -> L2A/L3/L4/L5 edges. */
 
-import type { Usage } from "@caupulican/pi-ai";
+import type { StopReason, Usage } from "@caupulican/pi-ai";
 import type { WorkerCommandReceipt, WorkerReportCheck, WorkerSubmittedReport } from "./autonomy-contracts.ts";
 import type { NoulReading } from "./decision/noul.ts";
 import type {
@@ -225,15 +225,19 @@ export interface OrdinaryWorkStopEvidenceRef {
 	readonly isCurrentOwnerQuote?: (quote: string) => boolean;
 	readonly request: string;
 	readonly answer: string;
+	/** Earlier replies after the last owner input, oldest first. Context only, never receipts or grants. */
+	readonly earlierAnswers?: readonly string[];
 	readonly receipts: string;
 	readonly hasCompleteReceipt: boolean;
 	readonly hostFacts: {
 		readonly interrupted: boolean;
-		readonly terminalStopReason: string;
+		readonly terminalStopReason: StopReason | "missing";
 		readonly finalAnswerPresent: boolean;
 		readonly foregroundCallsSettled: true;
 		readonly foregroundReceipts: { readonly recorded: number; readonly included: number };
 		readonly backgroundReports: { readonly recorded: number; readonly included: number };
+		/** workers_reported covers every worker this request launched. not_checked means no task runtime.
+		 * Detached tools are never inventoried here. */
 		readonly pendingBackgroundWork: "workers_reported" | "not_checked";
 	};
 	readonly receiptSources?: readonly {

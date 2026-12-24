@@ -240,28 +240,10 @@ export class CompletionResponseUsage implements ProviderResponseObserver {
 					) {
 						return;
 					}
-					if (
-						summaryAccounting?.metered === false &&
-						message.stopReason === "aborted" &&
-						usage.totalTokens === 0 &&
-						usage.cost.total === 0
-					) {
-						try {
-							this.lease.cancelUndispatchedRequest(receiptId);
-						} catch (cancelError) {
-							failed(cancelError);
-							return;
-						}
-						try {
-							onSettlement?.({ undispatched: false });
-						} catch {
-							/* Accounting observation cannot interrupt settlement. */
-						}
-						return;
-					}
-					this.spending?.record(receiptId, usage.cost.total, usage.totalTokens);
+					// An interrupted stream can still carry the provider's initial zero counters after dispatch.
 					if (usage.totalTokens === 0 && usage.cost.total === 0)
 						throw new Error("The provider ended without reporting measured usage.");
+					this.spending?.record(receiptId, usage.cost.total, usage.totalTokens);
 					measuredCostUsd = usage.cost.total;
 					const observedAtMs = summaryAccounting?.observedAtMs();
 					if (

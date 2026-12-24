@@ -5,6 +5,7 @@ import {
 	type SQLInputValue,
 	type SQLOutputValue,
 } from "node:sqlite";
+import { serialize } from "node:v8";
 
 /** Reused RAM backings still enforce constructor types; capture accessors once before native or generated SQL. */
 function readOpenOptions(value: unknown): DatabaseSyncOptions {
@@ -42,6 +43,8 @@ interface SqliteFiles {
 	statSync(path: string): { ino: number | bigint };
 	/** The file's identity without a ledger entry, fault or hold; `undefined` when it is absent. */
 	peekIdentity(path: string): number | bigint | undefined;
+	peekFile(path: string): string | undefined;
+	checkpointFile(path: string, identity: number | bigint, content: string): void;
 }
 
 interface Backing {
@@ -52,6 +55,7 @@ interface Backing {
 	readonly handles: Set<Handle>;
 	/** The journal mode a real file database would report; the RAM engine can only answer `memory`. */
 	journalMode: string;
+	checkpointOnClose?: boolean;
 	readonly connectionDefaults: ConnectionSettings;
 	activeHandle?: Handle;
 	/** Native authorizations witnessed while preparing or executing a PRAGMA with an argument. */
@@ -260,7 +264,9 @@ const JOURNAL_MODE_ASSIGNMENTS = /PRAGMA\s+journal_mode\s*=\s*([A-Za-z]+)/gi;
 /** A file database accepts any journal mode a pragma names; an unknown name leaves the mode unchanged, as SQLite does. */
 function applyJournalMode(backing: Backing, requested: string): void {
 	const mode = requested.toLowerCase();
-	if (JOURNAL_MODES.has(mode)) backing.journalMode = mode;
+	if (!JOURNAL_MODES.has(mode)) return;
+	backing.journalMode = mode;
+	backing.checkpointOnClose = mode === "delete";
 }
 
 /** Logical file identities persist in the virtual tree; their native SQL backing remains entirely in RAM. */
@@ -270,6 +276,8 @@ export class VirtualSqlite {
 	/** Called after a write statement leaves no transaction open: its rows are committed and a waiter may read them. */
 	private readonly committed: () => void;
 	private readonly backings = new Map<number | bigint, Backing>();
+	/** Only byte-exact copies of images issued by this world can supply schema SQL to a new inode. */
+	private readonly checkpoints = new Map<string, BackingImage>();
 	private readonly databases = new Set<DatabaseSync>();
 	private readonly handles = new Set<Handle>();
 	private readonly faults: SqliteFault[] = [];
@@ -391,7 +399,11 @@ export class VirtualSqlite {
 				}
 				return authorized.readOnly && WRITE_ACTIONS.has(action) ? constants.SQLITE_DENY : constants.SQLITE_OK;
 			});
-			if (identity !== undefined) this.backings.set(identity, backing);
+			if (identity !== undefined) {
+				const copied = this.checkpoints.get(this.files.peekFile(path) ?? "");
+				if (copied) restoreImage(database, copied);
+				this.backings.set(identity, backing);
+			}
 		}
 		this.handles.add(handle);
 		backing.handles.add(handle);
@@ -459,6 +471,7 @@ export class VirtualSqlite {
 		};
 		const close = (idempotent: boolean) => {
 			if (!this.active) return this.reject("sqlite.after_dispose");
+			if (idempotent && !handle.open) return;
 			if (!idempotent) check();
 			if (current.transactionOwner === handle && current.database.isTransaction) {
 				current.database.exec("ROLLBACK");
@@ -467,6 +480,15 @@ export class VirtualSqlite {
 			handle.open = false;
 			current.handles.delete(handle);
 			this.handles.delete(handle);
+			// Switching out of WAL produces a self-contained file. A byte copy must survive unlinking
+			// the original, and later writes to the two databases must be independent.
+			if (!memoryOnly && current.checkpointOnClose && current.handles.size === 0) {
+				const image = imageOf(current.database);
+				const content = serialize(image).toString("base64");
+				this.checkpoints.set(content, image);
+				this.files.checkpointFile(path, current.identity, content);
+				current.checkpointOnClose = false;
+			}
 		};
 		return new Proxy(current.database, {
 			get: (database, key) => {
@@ -643,6 +665,7 @@ export class VirtualSqlite {
 		}
 		this.databases.clear();
 		this.backings.clear();
+		this.checkpoints.clear();
 		if (failures.length) throw new AggregateError(failures, "RAM SQLite backing cleanup failed");
 	}
 }

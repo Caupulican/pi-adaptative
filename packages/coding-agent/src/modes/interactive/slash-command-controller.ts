@@ -117,7 +117,7 @@ export class SlashCommandController {
 
 	edgeHost() {
 		return {
-			getEdgeGrants: () => this.host.session.getEdgeGrants(),
+			getEdgeGrants: () => this.host.session.getTerminalEdgeGrants(),
 			grantEdge: async (edgeClass: EdgeClass, note?: string) => {
 				this.host.session.grantEdge(edgeClass, "operator", note ? { note } : {});
 				this.host.refreshActivityLane();

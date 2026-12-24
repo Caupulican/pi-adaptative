@@ -447,6 +447,8 @@ jobs:
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           ref: ${{ env.RELEASE_TAG }}
+          # The publisher checks both the exact tag and a later hold on main.
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Download verified release binaries
@@ -456,35 +458,9 @@ jobs:
 
       - name: Extract changelog for this version
         run: |
-          VERSION="${RELEASE_TAG#v}"
           WORK_DIR="${RUNNER_TEMP}/pi-adaptative/release"
-          NOTES_FILE="${WORK_DIR}/release-notes.md"
           mkdir -p "${WORK_DIR}"
-          # A release can change any package, so the notes combine its section from every package changelog.
-          PACKAGES=()
-          SECTIONS=()
-          for CHANGELOG in packages/*/CHANGELOG.md; do
-            PACKAGE="$(basename "$(dirname "${CHANGELOG}")")"
-            SECTION="$(awk -v version="${VERSION}" 'index($0, "## [" version "]") == 1 { flag = 1; next } /^## \[/ { flag = 0 } flag' "${CHANGELOG}")"
-            if grep -q '[^[:space:]]' <<< "${SECTION}"; then
-              PACKAGES+=("${PACKAGE}")
-              SECTIONS+=("${SECTION}")
-            fi
-          done
-          {
-            for INDEX in "${!PACKAGES[@]}"; do
-              # One contributing package keeps the notes unlabelled, as before; several are labelled by package.
-              if (( ${#PACKAGES[@]} > 1 )); then
-                printf '## %s\n' "${PACKAGES[INDEX]}"
-              fi
-              printf '%s\n\n' "${SECTIONS[INDEX]}"
-            done
-          } > "${NOTES_FILE}"
-          # An empty section yields only blank lines, so a size test alone lets an empty note through.
-          if ! grep -q '[^[:space:]]' "${NOTES_FILE}"; then
-            echo "::error::No changelog entry found for ${VERSION} in any packages/*/CHANGELOG.md; refusing to publish a release with placeholder notes." >&2
-            exit 1
-          fi
+          node scripts/release-readiness.mjs "${RELEASE_TAG}" > "${WORK_DIR}/release-notes.md"
 
       - name: Prepare standalone release installer and checksums
         run: |

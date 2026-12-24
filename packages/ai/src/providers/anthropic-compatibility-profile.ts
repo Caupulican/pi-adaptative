@@ -69,6 +69,15 @@ function reviewedInstallation(
 	return Object.freeze({ version, sha256, oauth, identity });
 }
 
+function reviewedExternalInstallation(version: string, sha256: string): ReviewedClaudeInstallation {
+	return reviewedInstallation(
+		version,
+		sha256,
+		ANTHROPIC_OAUTH_PROTOCOL,
+		createExternalAnthropicClientIdentity(version),
+	);
+}
+
 /** Match the exact image and use only the capabilities covered by its review. */
 export const REVIEWED_CLAUDE_INSTALLATIONS: readonly ReviewedClaudeInstallation[] = Object.freeze([
 	reviewedInstallation(
@@ -161,24 +170,11 @@ export const REVIEWED_CLAUDE_INSTALLATIONS: readonly ReviewedClaudeInstallation[
 		"a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026",
 		ANTHROPIC_OAUTH_PROTOCOL,
 	),
-	reviewedInstallation(
-		"2.1.334",
-		"38f89b5acce0c658cd0145adb53b27bcd26fa046f068d858f2df98c9f0467b05",
-		ANTHROPIC_OAUTH_PROTOCOL,
-		createExternalAnthropicClientIdentity("2.1.334"),
-	),
-	reviewedInstallation(
-		"2.1.353",
-		"6c8bbf41f69362e84ab62bfc261cd6d191de8c8c004fe4c4a93774e4c08df399",
-		ANTHROPIC_OAUTH_PROTOCOL,
-		createExternalAnthropicClientIdentity("2.1.353"),
-	),
-	reviewedInstallation(
-		"2.1.354",
-		"90de4f327e39b750d9592f5c5254b398f43b5dbc6faa91dc688b7006966ed7e5",
-		ANTHROPIC_OAUTH_PROTOCOL,
-		createExternalAnthropicClientIdentity("2.1.354"),
-	),
+	reviewedExternalInstallation("2.1.334", "38f89b5acce0c658cd0145adb53b27bcd26fa046f068d858f2df98c9f0467b05"),
+	reviewedExternalInstallation("2.1.353", "6c8bbf41f69362e84ab62bfc261cd6d191de8c8c004fe4c4a93774e4c08df399"),
+	reviewedExternalInstallation("2.1.354", "90de4f327e39b750d9592f5c5254b398f43b5dbc6faa91dc688b7006966ed7e5"),
+	reviewedExternalInstallation("2.1.358", "b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5"),
+	reviewedExternalInstallation("2.1.358", "3aa9da6362ba934b2fd096415918aab8281aa8c9d0fd03341477de9fbfaf5454"),
 ]);
 
 export const PACKAGED_ANTHROPIC_IDENTITY: AnthropicClientIdentity = Object.freeze({ ...ANTHROPIC_CLIENT_CONFIG });

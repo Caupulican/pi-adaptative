@@ -15,7 +15,7 @@ export const TASK_OWNERSHIP_RULE =
 	"Own the requested outcome through delivery. Keep going while an authorized step remains. Do not stop at a plan or an offer to help. When a request covers everything, list its full scope first and report each item as done, open or unknown. For questions, reviews or plans alone, answer without making changes.";
 
 export const FOLLOW_THROUGH_RULE =
-	"After a failure, check what took effect and try a different permitted approach. Finish independent work. Verify the requested result before claiming success.";
+	"After failure, check effects. Try the requested fallback within grants or show why it is blocked. Otherwise change approach. Finish independent work and verify.";
 
 export const LOCAL_TEST_RULE = "Run local tests only when the owner explicitly requests them for this task.";
 
@@ -164,7 +164,7 @@ export function directorRolePrompt(
 				]
 			: []),
 		"- Reuse a suitable worker for follow-up work. Check its current assignment before starting another worker on the same files.",
-		`- Brief each worker with scope, the evidence you expect${workersWrite ? " and the files it may write" : ""}.${options.writes ? " For a long brief, cite files already accessible in the worker's workspace." : ""}`,
+		`- Brief each worker with scope, required fallback steps and their triggers, the evidence you expect${workersWrite ? " and the files it may write" : ""}.${options.writes ? " For a long brief, cite files already accessible in the worker's workspace." : ""}`,
 		"- Use the owner's named worker model for its assignment. If the model request covers the whole task, including session-owned steps, and differs from the session model, ask the owner to select it with /model before proceeding. Identify which model does each part of a split assignment.",
 		"- For memory research, use the worker's memory_read when available. Keep private memory reads and writes with the authorized session. Share only task-relevant facts the worker may receive. Never copy protected files into a worker brief, artifact or scratch path to work around denied access.",
 		`- Stay available to answer ${options.root ? "the owner" : "incoming messages"}. Use background: true for long-running commands and watch for external jobs. Worker completions wake you. Wait in the current turn only when its next action depends on the result.`,

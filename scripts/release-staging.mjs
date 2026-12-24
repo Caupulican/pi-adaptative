@@ -37,6 +37,13 @@ function packageSubdirectories(repoRoot, parent) {
 		.map((entry) => posixJoin(parent, entry.name));
 }
 
+export function getChangelogs(repoRoot = ".") {
+	return packageSubdirectories(repoRoot, "packages")
+		.map((dir) => posixJoin(dir, "CHANGELOG.md"))
+		.filter((path) => existsSync(join(repoRoot, path)))
+		.sort();
+}
+
 function workspacePackageRelDirs(repoRoot) {
 	const rootPkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf-8"));
 	const dirs = [];
@@ -59,10 +66,7 @@ export function computeReleaseAllowlist(repoRoot = ".") {
 		if (existsSync(join(repoRoot, dir, "package-lock.json"))) allowlist.add(posixJoin(dir, "package-lock.json"));
 	}
 
-	for (const dir of packageSubdirectories(repoRoot, "packages")) {
-		const changelogRel = posixJoin(dir, "CHANGELOG.md");
-		if (existsSync(join(repoRoot, changelogRel))) allowlist.add(changelogRel);
-	}
+	for (const path of getChangelogs(repoRoot)) allowlist.add(path);
 
 	const aiSrcDir = join(repoRoot, "packages", "ai", "src");
 	if (existsSync(aiSrcDir)) {

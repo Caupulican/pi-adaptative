@@ -1391,11 +1391,30 @@ export class SystemOneController {
 			isBugFix,
 			thresholds: this.config.thresholds,
 		});
+		// Only a complete judgment supersedes stale findings. Account claims need evidence from the model,
+		// not a lane-wide hold. Strip the changing probability so a finding keeps its identity on replay.
+		const syncFindings = (verdict: FinalCompletionVerdict, reference: string, closesStale: boolean) => {
+			const reasons =
+				verdict.verdict === "verify_more"
+					? verdict.failed_gates
+							.filter(({ id }) => !id.startsWith("account_"))
+							.map((finding) =>
+								`${finding.id}: ${finding.reason.replace(/\s*\(System One: [^)]*\)/gu, "")} ${finding.required_next_proof}`.slice(
+									0,
+									3_900,
+								),
+							)
+					: [];
+			return this.verification.syncCompletionFindings(reasons, reference, closesStale, () => {
+				options?.signal?.throwIfAborted();
+				this.assertStageCurrent(scope);
+			});
+		};
 		// Every check above ran on current state; the judgment below reads nothing that changed since System One last
 		// refused, so its answer stands and is not bought again.
 		const replay = this.judgedRefusal?.digest === judgmentDigest ? this.judgedRefusal : undefined;
 		if (replay) {
-			this.syncJudgedCompletionFindings(replay.verdict, replay.evaluationId, true);
+			await syncFindings(replay.verdict, replay.evaluationId, true);
 			this.assertStageCurrent(scope);
 			this.settleCompletionPhase(replay.verdict);
 			return {
@@ -1499,7 +1518,7 @@ export class SystemOneController {
 		);
 		const judgedBoth = unavailable.length === 0 && stages.has("completion") && stages.has("completion_challenge");
 		const evaluationId = stages.get("completion")?.evaluationId ?? "completion-evaluation";
-		this.syncJudgedCompletionFindings(finalVerdict, evaluationId, judgedBoth);
+		await syncFindings(finalVerdict, evaluationId, judgedBoth);
 		this.assertStageCurrent(scope);
 		let interruption: SystemOneStageInterruptedError | undefined;
 		for (const stage of stages.values()) {
@@ -1609,33 +1628,6 @@ export class SystemOneController {
 		} else if (this.store.phase !== "complete") {
 			this.store.transitionPhase("verifying", true);
 		}
-	}
-
-	/**
-	 * The findings a judged verdict raised are the open completion findings. Stale ones are closed only when both
-	 * questions were judged: an unavailable evaluator says nothing about a finding it did not re-judge. A claim in the
-	 * model's own account is answered with better evidence, not with a verification obligation that holds every other
-	 * operation until it is resolved.
-	 */
-	private syncJudgedCompletionFindings(
-		verdict: FinalCompletionVerdict,
-		evaluationId: string,
-		closesStale: boolean,
-	): void {
-		const verifiable = verdict.failed_gates.filter((finding) => !finding.id.startsWith("account_"));
-		this.verification.syncCompletionFindings(
-			verdict.verdict === "verify_more"
-				? verifiable.map((finding) =>
-						// The probability changes between evaluations of the same finding; the finding does not.
-						`${finding.id}: ${finding.reason.replace(/\s*\(System One: [^)]*\)/gu, "")} ${finding.required_next_proof}`.slice(
-							0,
-							3_900,
-						),
-					)
-				: [],
-			evaluationId,
-			closesStale,
-		);
 	}
 }
 

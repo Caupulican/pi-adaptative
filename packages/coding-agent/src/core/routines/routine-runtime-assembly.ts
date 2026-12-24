@@ -846,8 +846,7 @@ export class RoutineRuntimeAssembly {
 		});
 		const goalWatches: GoalWatchFacts = {
 			boundTo: (goalId) => sessionWatches.boundTo(goalId),
-			anyLive: () => sessionWatches.ownLive(),
-			liveRemainingMs: () => sessionWatches.ownLiveRemainingMs(),
+			unboundRemainingMs: () => sessionWatches.unboundRemainingMs(),
 			waitsOutside: (state) => outsideWait.waitsOutside(state),
 		};
 		const githubWatchPoller = new GithubWatchPoller({

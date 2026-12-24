@@ -209,13 +209,13 @@ it("waits on a live unbound watch covering outside requirements and propagates d
 			state,
 			settings,
 			now,
-			sessionWatchLive: true,
-			sessionWatchRemainingMs: 2500,
+			unboundWatchRemainingMs: 2500,
 			outsideWaitRequirementIds: ["ci"],
 		}),
 	).toMatchObject({
 		action: "waiting",
 		reasonCode: "watch_in_flight",
+		runnableRequirementIds: [],
 		resumeAt: "2026-01-01T00:00:02.500Z",
 	});
 	const withLocal = applyGoalEvent(state, { type: "add_requirement", id: "docs", text: "Update docs", now });
@@ -224,14 +224,79 @@ it("waits on a live unbound watch covering outside requirements and propagates d
 			state: withLocal,
 			settings,
 			now,
-			sessionWatchLive: true,
-			sessionWatchRemainingMs: 2500,
+			unboundWatchRemainingMs: 2500,
 			outsideWaitRequirementIds: ["ci"],
 		}),
 	).toMatchObject({
 		action: "continue",
 		reasonCode: "goal_active",
+		runnableRequirementIds: ["docs"],
 	});
+});
+
+it("uses the first watch or executor deadline when another requirement awaits an executor", () => {
+	let state = createGoalState({ goalId: "goal", userGoal: "Ship release", now });
+	state = applyGoalEvent(state, { type: "add_requirement", id: "ci", text: "Wait for CI", now });
+	state = applyGoalEvent(state, { type: "add_requirement", id: "build", text: "Build", now });
+	state = applyGoalEvent(state, {
+		type: "add_requirement",
+		id: "ship",
+		text: "Deliver",
+		dependencies: ["build"],
+		now,
+	});
+	const refusal = {
+		type: "executor_refused" as const,
+		ids: ["build"],
+		definitions: [requirementKey(state.requirements[1]!)],
+		retryAt: "2026-01-01T00:00:05.000Z",
+		reason: "No executor",
+		now,
+	};
+	const wait = (unboundWatchRemainingMs: number) =>
+		evaluateGoalContinuation({
+			state,
+			settings,
+			now,
+			unboundWatchRemainingMs,
+			outsideWaitRequirementIds: ["ci"],
+		});
+	state = applyGoalEvent(state, refusal);
+	expect(wait(1000).resumeAt).toBe("2026-01-01T00:00:01.000Z");
+	expect(wait(9000).resumeAt).toBe(refusal.retryAt);
+	state = applyGoalEvent(applyGoalEvent(state, refusal), refusal);
+	expect(state.requirements[1]?.status).toBe("blocked");
+	expect(wait(9000)).toMatchObject({
+		action: "waiting",
+		reasonCode: "executor_admission_backoff",
+		runnableRequirementIds: [],
+		resumeAt: "2026-01-01T00:00:09.000Z",
+	});
+});
+
+it("keeps an ended CI watch actionable while a separate session watch is still live", () => {
+	const state = applyGoalEvent(createGoalState({ goalId: "goal", userGoal: "Ship release", now }), {
+		type: "add_requirement",
+		id: "ci",
+		text: "Wait for CI",
+		now,
+	});
+	const fired = {
+		requirementId: "ci",
+		definitionKey: requirementKey(state.requirements[0]!),
+		watchId: "ci-run",
+		status: "fired" as const,
+	};
+	expect(
+		evaluateGoalContinuation({
+			state,
+			settings,
+			now,
+			boundWatches: [fired],
+			unboundWatchRemainingMs: 2500,
+			outsideWaitRequirementIds: ["ci"],
+		}),
+	).toMatchObject({ action: "continue", endedWatches: [fired], runnableRequirementIds: ["ci"] });
 });
 
 it("escalates to stall_recovery_exhausted after grace turns while live waits still win", () => {
@@ -269,7 +334,7 @@ it("escalates to stall_recovery_exhausted after grace turns while live waits sti
 	});
 });
 
-it("includes goal_objective in GoalOutsideWait.scheduleCheck when distinct from requirement text", async () => {
+it("limits each outside-wait judgment to the goal objective it evaluated", async () => {
 	const state = applyGoalEvent(createGoalState({ goalId: "g", userGoal: "Release v2", now }), {
 		type: "add_requirement",
 		id: "r1",
@@ -278,6 +343,7 @@ it("includes goal_objective in GoalOutsideWait.scheduleCheck when distinct from 
 	});
 	const captured: Array<Record<string, unknown>> = [];
 	const saved: unknown[] = [];
+	const done = Promise.withResolvers<void>();
 	const waiter = new GoalOutsideWait({
 		engine: () =>
 			({
@@ -285,8 +351,8 @@ it("includes goal_objective in GoalOutsideWait.scheduleCheck when distinct from 
 					captured.push(inputs);
 					return {
 						answers: {
-							waits_on_outside_state: { value: "yes", probabilities: { yes: 0.95, no: 0.05 } },
-							requirement_evidence_sufficient: { value: "yes", probabilities: { yes: 0.8, no: 0.2 } },
+							waits_on_outside_state: { noul: 0.95 },
+							requirement_evidence_sufficient: { noul: 0.8 },
 						},
 					};
 				},
@@ -294,13 +360,22 @@ it("includes goal_objective in GoalOutsideWait.scheduleCheck when distinct from 
 		goal: () => state,
 		linked: () => new Set(),
 		saved: () => saved as never,
-		save: (j) => saved.push(j),
+		save: (j) => {
+			saved.push(j);
+			done.resolve();
+		},
 		now: () => 1,
-		warn: () => {},
+		warn: (message) => done.reject(new Error(message)),
 		isDisposed: () => false,
 	});
-	waiter.scheduleCheck();
-	await waiter.stop();
+	try {
+		waiter.scheduleCheck();
+		await done.promise;
+	} finally {
+		await waiter.stop();
+	}
 	expect(captured).toHaveLength(1);
 	expect(String(captured[0]?.goal_objective)).toContain("Release v2");
+	expect(waiter.waitsOutside(state)).toEqual(["r1"]);
+	expect(waiter.waitsOutside({ ...state, userGoal: "Review the release plan only" })).toEqual([]);
 });

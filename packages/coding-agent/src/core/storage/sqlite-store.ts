@@ -406,6 +406,15 @@ export class SessionUsageLedger {
 		};
 	}
 
+	/** A pending journal can appear without changing the transcript. Recheck the source when it clears. */
+	invalidateSessionSource(sourceFile: string): void {
+		this.database
+			.statement(
+				"UPDATE session_usage_ledger_sources_v2 SET complete = 0, updated_at = 0 WHERE source_file = ? AND (complete = 1 OR updated_at <> 0)",
+			)
+			.run(sourceFile);
+	}
+
 	private hasSessionRows(sessionId: string): boolean {
 		return (
 			this.database

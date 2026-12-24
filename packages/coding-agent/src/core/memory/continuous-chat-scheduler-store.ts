@@ -1,15 +1,17 @@
 import { constants, existsSync } from "node:fs";
-import { copyFile, open, readFile, rename, rm, stat } from "node:fs/promises";
+import { copyFile, open, rename, rm, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { sha256File } from "../../kernel/storage/bounded-file.ts";
-import { isMissingFileError } from "../util/atomic-file.ts";
+import { ignoreMissing, isMissingFileError } from "../util/atomic-file.ts";
 import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
 import { retryTransientWin32 } from "../util/win32-transient-fs.ts";
 import {
 	ContinuousChatCorruptError,
+	copyDurableAtomic,
 	ensureDurableDirectory,
 	fsyncDirectory,
+	readJsonFile,
 	writeDurableAtomic,
 } from "./continuous-chat-index.ts";
 import { importLegacyQueue, type LegacyQueueEntry } from "./continuous-chat-queue-import.ts";
@@ -26,24 +28,12 @@ const SQLITE_MARKER = `${JSON.stringify({ schemaVersion: 3, storage: "sqlite" })
 /** Queue marker is small. A large file can only be a legacy queue, and is parsed as a bounded stream. */
 async function authority(path: string, signal?: AbortSignal): Promise<"absent" | "legacy" | "sqlite"> {
 	signal?.throwIfAborted();
-	let size: number;
-	try {
-		size = (await stat(path)).size;
-	} catch (error) {
-		signal?.throwIfAborted();
-		if (isMissingFileError(error)) return "absent";
-		throw error;
-	}
+	const metadata = await stat(path).catch(ignoreMissing);
 	signal?.throwIfAborted();
-	if (size > 4096) return "legacy";
-	const raw = await readFile(path, { encoding: "utf8", signal });
-	signal?.throwIfAborted();
-	let value: unknown;
-	try {
-		value = JSON.parse(raw);
-	} catch {
-		throw new ContinuousChatCorruptError(path, "Invalid queue authority");
-	}
+	if (!metadata) return "absent";
+	if (metadata.size > 4096) return "legacy";
+	const value = await readJsonFile(path, "queue authority", { signal });
+	if (value === undefined) throw new ContinuousChatCorruptError(path, "Queue authority disappeared while reading");
 	if (isPlainRecord(value) && value.schemaVersion === 3) {
 		if (!hasOnlyKeys(value, ["schemaVersion", "storage"]) || value.storage !== "sqlite")
 			throw new ContinuousChatCorruptError(path, "Invalid queue authority marker");
@@ -61,6 +51,19 @@ function closePreservingError(store: ContinuousChatScheduler, error: unknown, la
 	throw error;
 }
 
+/** A published queue never needs its provisional copy. A Windows sharing lock may outlive this activation. */
+async function discardPublishedSource(provisional: string): Promise<void> {
+	if (process.platform !== "win32" || !existsSync(provisional)) return;
+	try {
+		await unlink(provisional);
+	} catch (error) {
+		if (!isMissingFileError(error))
+			harnessLog.warn("memory", "chat scheduler source cleanup deferred to next open", {
+				reason: error instanceof Error ? error.message : String(error),
+			});
+	}
+}
+
 /** Called only under the chat writer lease and lock. Provisional state is never a read fallback. */
 export async function openContinuousChatScheduler(
 	queuePath: string,
@@ -69,7 +72,8 @@ export async function openContinuousChatScheduler(
 	signal?: AbortSignal,
 ): Promise<ContinuousChatScheduler> {
 	const root = dirname(queuePath),
-		databasePath = join(root, "queue.sqlite");
+		databasePath = join(root, "queue.sqlite"),
+		provisional = join(root, "queue.migrating.sqlite");
 	const mode = await authority(queuePath, signal);
 	signal?.throwIfAborted();
 	if (mode === "sqlite" || existsSync(databasePath)) {
@@ -82,6 +86,7 @@ export async function openContinuousChatScheduler(
 				throw new ContinuousChatCorruptError(queuePath, "Legacy authority disagrees with migrated scheduler");
 			signal?.throwIfAborted();
 			if (mode !== "sqlite") await writeDurableAtomic(queuePath, SQLITE_MARKER);
+			await discardPublishedSource(provisional);
 			signal?.throwIfAborted();
 			return store;
 		} catch (error) {
@@ -90,7 +95,6 @@ export async function openContinuousChatScheduler(
 	}
 	await ensureDurableDirectory(root);
 	signal?.throwIfAborted();
-	const provisional = join(root, "queue.migrating.sqlite");
 	for (const suffix of ["", "-wal", "-shm"]) {
 		await retryTransientWin32(() => rm(`${provisional}${suffix}`, { force: true }), { signal });
 	}
@@ -180,13 +184,20 @@ export async function openContinuousChatScheduler(
 			}
 			store.enqueue(batch);
 		}
-		// Once rename succeeds, finish publishing the authority marker before observing cancellation.
 		signal?.throwIfAborted();
 		store.prepareMigrationMove();
 		store.close();
-		await retryTransientWin32(() => rename(provisional, databasePath), { signal });
-		await fsyncDirectory(root);
+		// Windows can keep refusing DELETE access to the SQLite file even after strict close.
+		// Only promote bytes from the checkpointed, closed database, through a file SQLite has never held.
+		if (process.platform === "win32") await copyDurableAtomic(provisional, databasePath, signal);
+		else {
+			signal?.throwIfAborted();
+			await rename(provisional, databasePath);
+			await fsyncDirectory(root);
+		}
+		// After publication, finish the authority marker before observing cancellation.
 		await writeDurableAtomic(queuePath, SQLITE_MARKER);
+		await discardPublishedSource(provisional);
 		signal?.throwIfAborted();
 		harnessLog.info("memory", "chat scheduler database published", { from: mode, messages: published });
 		return ContinuousChatScheduler.open(databasePath, false);

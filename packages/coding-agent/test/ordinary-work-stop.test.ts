@@ -13,6 +13,7 @@ import {
 import { DecisionLedgerStore } from "../src/core/operator-projection/decision-ledger-store.ts";
 import {
 	assertOrdinaryDispatch,
+	ORDINARY_WORK_EVIDENCE_CHARS,
 	ORDINARY_WORK_MAX_CONTINUATIONS,
 	type OrdinaryWorkJudgment,
 	type OrdinaryWorkStopEvidence,
@@ -23,6 +24,7 @@ import { OrdinaryWorkController } from "../src/core/ordinary-work-controller.ts"
 import { reviewOrdinaryWork } from "../src/core/ordinary-work-settlement.ts";
 import { PLAN_UPDATE_CUSTOM_TYPE } from "../src/core/proof/proof-sheet.ts";
 import { ProviderRequestRuntimeController } from "../src/core/provider-request-runtime-controller.ts";
+import { getQuestionPack, ORDINARY_FALLBACK_REVIEW } from "../src/core/system-one/catalog.ts";
 import type { SystemOneController } from "../src/core/system-one/controller.ts";
 import { projectReportingRequirements, reportingVerdict } from "../src/core/system-one/ordinary-reporting.ts";
 import {
@@ -86,9 +88,9 @@ const reportAnswers = {
 
 function stopJudge(reply?: string, judgment: OrdinaryWorkJudgment = "actionable", report = reportEvidence) {
 	const jev = {
-		evaluateOrdinaryWorkStop: async () => ({
+		evaluateOrdinaryWorkStop: async (input: OrdinaryWorkStopEvidence) => ({
 			judgment,
-			state: ordinaryStopState(requiresOrdinaryReportReview(judgment) ? report : evidence, (text) => text),
+			state: ordinaryStopState(requiresOrdinaryReportReview(judgment) ? report : input, (text) => text),
 		}),
 	};
 	const judges = new SettlementJudges({
@@ -106,6 +108,37 @@ function stopJudge(reply?: string, judgment: OrdinaryWorkJudgment = "actionable"
 }
 
 describe("ordinary work stop", () => {
+	it("redacts earlier replies inside the answer budget without treating them as command evidence", () => {
+		const prior = { ...evidence, earlierAnswers: ["Skipped the private mirror."] };
+		const state = ordinaryStopState(prior, (text) => text.replace("private", "[REDACTED]"));
+		expect(state).toMatchObject({
+			earlierAnswers: ["Skipped the [REDACTED] mirror."],
+			answer: evidence.answer,
+			receipts: "",
+			receiptCalls: [],
+			hasCompleteReceipt: false,
+		});
+		const full = { ...prior, answer: "x".repeat(ORDINARY_WORK_EVIDENCE_CHARS) };
+		expect(ordinaryStopState(full, (text) => text)).toBeUndefined();
+	});
+
+	it("drops only the oldest whole replies when redaction expands the review", () => {
+		const redact = (text: string) => text.replace("key", "[REDACTED]");
+		const kept = ["The [REDACTED] failed.", "The mirror is pending."];
+		const earlierAnswers = ["Old.", "The key failed.", kept[1]!];
+		const room = kept.reduce((size, text) => size + text.length + 1, 0);
+		const answer = "x".repeat(ORDINARY_WORK_EVIDENCE_CHARS - room);
+		expect(ordinaryStopState({ ...evidence, answer, earlierAnswers }, redact)).toMatchObject({
+			earlierAnswers: kept,
+			answer,
+		});
+		const full = "x".repeat(ORDINARY_WORK_EVIDENCE_CHARS - "[REDACTED]".length);
+		const state = ordinaryStopState({ ...evidence, answer: `${full}key`, earlierAnswers: ["old"] }, redact);
+		expect(state?.answer).toBe(`${full}[REDACTED]`);
+		expect(state).not.toHaveProperty("earlierAnswers");
+		expect(ordinaryStopState({ ...evidence, answer: `${full}key!` }, redact)).toBeUndefined();
+	});
+
 	it("can ground a requested error report in a fully recorded failed operation without authorizing a retry", () => {
 		const projected = toolResultEvidence([
 			{ role: "assistant", content: [{ type: "toolCall", id: "failed-read", arguments: { path: "private.txt" } }] },
@@ -571,6 +604,117 @@ describe("ordinary work stop", () => {
 });
 
 describe("ordinary stop canonical host evidence", () => {
+	const endings = ["cleanup", "aborted", "interrupted", "missing"] as const;
+	it.each(endings)("keeps a skipped fallback visible to both reviewers after %s", async (ending) => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-ordinary-fallback-"));
+		const ledger = new DecisionLedgerStore({ databasePath: join(dir, "decisions.sqlite") });
+		try {
+			const manager = SessionManager.create(dir, ownerSessionStorageRoots(dir));
+			const work = new OrdinaryWorkController({
+				getSessionManager: () => manager,
+				getStore: () => ledger.ordinaryWork,
+				isEnabled: () => true,
+			});
+			const ask = (content: string, id: OwnerInputId) => {
+				const message = { role: "user" as const, content, timestamp: Date.now() };
+				stampOwnerInput(message, id);
+				return work.noteOwnerInput({ id, message, entryId: manager.appendMessage(message) })!;
+			};
+			const reply = (text: string, stopReason: AssistantMessage["stopReason"] = "stop") =>
+				manager.appendMessage({
+					role: "assistant",
+					api: "openai-completions",
+					provider: "fixture",
+					model: "fixture",
+					content: [{ type: "text", text }],
+					stopReason,
+					usage: createEmptyUsage(),
+					timestamp: Date.now(),
+				});
+			ask("Read the sources.", "prompt:sources" as OwnerInputId);
+			reply("Unrelated earlier status.");
+			const fallback = "If a source is blocked, use its local mirror.";
+			const opening = ask(fallback, "followUp:mirror" as OwnerInputId);
+			const skipped = "One source was blocked. I did not try its mirror.";
+			reply(skipped);
+			if (ending !== "missing") {
+				const cleanup = { role: "user" as const, content: "Cleanup pending.", timestamp: Date.now() };
+				stampOwnerInput(cleanup, "host-followUp:cleanup" as OwnerInputId);
+				manager.appendMessage(cleanup);
+			}
+			if (ending === "cleanup") reply("Temporary files removed.");
+			if (ending === "aborted") reply("Partial draft.", "aborted");
+			const expected =
+				ending === "interrupted"
+					? work.checkpoint(opening, { status: "unverified", reason: "process_interrupted" })!
+					: opening;
+			const { judges, consult } = stopJudge(
+				'{"decision":"continue","missing":"Blocked source","next":"Check the local mirror."}',
+			);
+			const continuation = await reviewOrdinaryWork(work, judges, {
+				expected,
+				missingFinal: ending === "missing",
+				signal,
+				mayDispatch: () => true,
+				warn: () => {},
+			});
+			expect(getQuestionPack("ordinary_work_stop").disposition.instructions).toContain(ORDINARY_FALLBACK_REVIEW);
+			expect(consult).toHaveBeenCalledOnce();
+			const review = consult.mock.calls[0]![0];
+			expect(review.systemPrompt).toContain(ORDINARY_FALLBACK_REVIEW);
+			expect(JSON.parse(review.message)).toMatchObject({
+				request: `Read the sources.\n\n${fallback}`,
+				earlierAnswers: [skipped],
+				answer: ending === "cleanup" ? "Temporary files removed." : "",
+				hostFacts: {
+					finalAnswerPresent: ending === "cleanup",
+					interrupted: ending === "interrupted" || ending === "aborted",
+				},
+				receipts: "",
+			});
+			expect(continuation).toMatchObject({
+				role: "custom",
+				content: expect.stringContaining("Check the local mirror."),
+			});
+			if (continuation?.role !== "custom") throw new Error("Expected a reviewed continuation");
+			manager.appendCustomMessageEntry(continuation.customType, continuation.content, false, continuation.details);
+			manager.appendMessage({
+				role: "assistant",
+				api: "openai-completions",
+				provider: "fixture",
+				model: "fixture",
+				content: [{ type: "toolCall", id: "mirror", name: "read", arguments: { path: "mirror.txt" } }],
+				stopReason: "toolUse",
+				usage: createEmptyUsage(),
+				timestamp: Date.now(),
+			});
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId: "mirror",
+				toolName: "read",
+				content: [{ type: "text", text: "Recovered source" }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+			reply("The mirror contained 'Recovered source'.");
+			const done = stopJudge(undefined, "fulfilled");
+			await reviewOrdinaryWork(work, done.judges, {
+				expected: work.current()!,
+				signal,
+				mayDispatch: () => true,
+				warn: () => {},
+			});
+			expect(done.consult).not.toHaveBeenCalled();
+			expect(ledger.ordinaryWork.get(expected.sessionId, expected.openingEntryId)).toMatchObject({
+				status: "fulfilled",
+				continuationCount: 1,
+			});
+		} finally {
+			ledger.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it.each([
 		"resolved",
 		"still-open",

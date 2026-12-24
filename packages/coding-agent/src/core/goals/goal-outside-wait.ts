@@ -65,8 +65,8 @@ export interface GoalOutsideWaitPorts {
 	isDisposed(): boolean;
 }
 
-function questionKey(goalId: string, requirement: Requirement): string {
-	return sha256Json([goalId, requirementKey(requirement)]);
+function questionKey(goal: Pick<GoalState, "goalId" | "userGoal">, requirement: Requirement): string {
+	return sha256Json([goal.goalId, goal.userGoal, requirementKey(requirement)]);
 }
 
 export class GoalOutsideWait {
@@ -104,7 +104,7 @@ export class GoalOutsideWait {
 	waitsOutside(state: GoalState): string[] {
 		const answers = this.answers();
 		return currentGoalRequirements(state).flatMap((requirement) =>
-			requirement.status === "open" && answers.get(questionKey(state.goalId, requirement)) === "waits_outside"
+			requirement.status === "open" && answers.get(questionKey(state, requirement)) === "waits_outside"
 				? [requirement.id]
 				: [],
 		);
@@ -131,7 +131,7 @@ export class GoalOutsideWait {
 			(requirement) =>
 				requirement.status === "open" &&
 				!linked.has(requirement.id) &&
-				!answers.has(questionKey(goal.goalId, requirement)),
+				!answers.has(questionKey(goal, requirement)),
 		);
 		return requirements.length > 0
 			? { engine, goalId: goal.goalId, userGoal: goal.userGoal, requirements }
@@ -148,7 +148,7 @@ export class GoalOutsideWait {
 				this.ports.save({
 					goalId: asked.goalId,
 					requirementId: requirement.id,
-					question: questionKey(asked.goalId, requirement),
+					question: questionKey(asked, requirement),
 					answer: exit,
 					at: this.ports.now(),
 				});

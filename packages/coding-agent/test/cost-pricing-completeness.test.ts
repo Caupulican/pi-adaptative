@@ -1,7 +1,8 @@
-import { mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
+import { reconcileSessionAccounting } from "../src/core/cost/accounting-history.ts";
 import { projectHistoricalAccounting } from "../src/core/cost/accounting-projection.ts";
 import {
 	accumulateCurrentSessionCostsFromEntries,
@@ -14,7 +15,9 @@ import {
 	aggregateDailyUsageFromEntries,
 	buildSessionUsageDeltas,
 	formatDailyUsageBreakdown,
+	hasPendingUsageJournal,
 } from "../src/core/cost/daily-usage.ts";
+import { journalSlotOf } from "../src/core/cost/semantic-usage-journal.ts";
 import { aggregateCumulativeUsageFromSessionEntries } from "../src/core/cost/session-usage.ts";
 import { computeSessionTaskAndModelMetrics } from "../src/core/cost/task-cost-metrics.ts";
 import { USAGE_RECEIPT_CUSTOM_TYPE } from "../src/core/cost/usage-receipt.ts";
@@ -31,6 +34,7 @@ import {
 	SESSION_USAGE_LEDGER_SCHEMA_VERSION,
 	SessionUsageLedger,
 } from "../src/core/storage/index.ts";
+import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
 import { createEmptyUsage } from "../src/kernel/usage.ts";
 
@@ -108,14 +112,97 @@ it("counts a live pending receipt once before and after its file and canonical r
 	expect(await expectDailyParity([semantic("earlier", 3)], [start])).toMatchObject({ sessions: 1, ownCost: 5 });
 });
 
-async function writeUsageArchive(directory: string, entries: SessionEntry[]): Promise<string> {
-	const file = join(directory, "archived.jsonl");
-	const recorded = new Date(window.startMs);
-	const header = { type: "session", id: "archived", timestamp: recorded.toISOString(), cwd: directory };
+async function writeUsageArchive(
+	directory: string,
+	entries: SessionEntry[],
+	id = "archived",
+	recorded = new Date(window.startMs),
+): Promise<string> {
+	const file = join(directory, `${id}.jsonl`);
+	const header = { type: "session", id, timestamp: recorded.toISOString(), cwd: directory };
 	await writeFile(file, `${[header, ...entries].map((row) => JSON.stringify(row)).join("\n")}\n`);
 	await utimes(file, recorded, recorded);
 	return file;
 }
+
+it.each([false, true])(
+	"revokes a cached certification until the pending usage journal clears (projection %s)",
+	async (projected) => {
+		const directory = await mkdtemp(join(tmpdir(), "daily-usage-pending-"));
+		const store = openSqliteStore({ databasePath: ":memory:" });
+		try {
+			const ledger = new SessionUsageLedger(store.database);
+			const archived = await writeUsageArchive(directory, [semantic("recorded", 3)]);
+			if (projected) await reconcileSessionAccounting(ownerSessionStorageRoots(directory), archived);
+			const scan = () => aggregateDailyUsageAsync(directory, false, window, undefined, [], ledger);
+			const previous = await scan();
+			expect(previous.ownCost).toBe(3);
+			expect(ledger.getSessionSource(archived)?.complete).toBe(true);
+
+			const journal = `${archived}.usage-pending.archived.json`;
+			const payload = JSON.stringify({ unresolved: [{ requestId: "unknown" }] });
+			await writeFile(journal, payload);
+			expect(await scan()).toEqual({ ...previous, pending: true });
+			expect(ledger.getSessionSource(archived)).toMatchObject({ complete: false, updatedAt: 0 });
+			expect(await readFile(journal, "utf8")).toBe(payload);
+
+			await rm(journal);
+			expect(await scan()).toEqual(previous);
+			expect(ledger.getSessionSource(archived)?.complete).toBe(true);
+		} finally {
+			store.close();
+			await rm(directory, { recursive: true, force: true });
+		}
+	},
+);
+
+it.each([
+	{ suffix: "", sessionId: "archived" },
+	{ suffix: ".corrupt.1", sessionId: "archived" },
+	{ suffix: ".corrupt.4", sessionId: "a".repeat(98) },
+])("tracks a fresh journal $suffix over midnight while backfilling cached siblings", async ({ suffix, sessionId }) => {
+	const directory = await mkdtemp(join(tmpdir(), "daily-usage-midnight-"));
+	const store = openSqliteStore({ databasePath: ":memory:" });
+	try {
+		const ledger = new SessionUsageLedger(store.database);
+		const earlier = new Date(window.startMs - 60_000);
+		const prior = { ...semantic("prior", 7), timestamp: earlier.toISOString() };
+		const sessionFile = await writeUsageArchive(directory, [prior], sessionId, earlier);
+		const sibling = await writeUsageArchive(directory, [semantic("sibling", 3)], "sibling");
+		const scan = (startMs = window.startMs) =>
+			aggregateDailyUsageAsync(directory, false, { ...window, startMs }, undefined, [], ledger);
+		expect((await scan(earlier.getTime())).ownCost).toBe(10);
+		expect(ledger.getSessionSource(sessionFile)?.complete).toBe(true);
+		ledger.invalidateSessionSource(sibling);
+		const headerTimestamp = earlier.toISOString();
+		const slot = journalSlotOf({ sessionFile, persisted: true, sessionId, headerTimestamp })!;
+		const journal = slot.path + suffix;
+		await writeFile(journal, "unreadable evidence");
+		const midnight = new Date(window.startMs);
+		await utimes(journal, midnight, midnight);
+		expect(hasPendingUsageJournal(sessionFile)).toBe(true);
+		expect(await scan()).toMatchObject({ ownCost: 3, sessions: 1, pending: true });
+		expect(ledger.getSessionSource(sessionFile)).toMatchObject({ complete: false, updatedAt: 0 });
+		expect(ledger.getSessionSource(sibling)?.complete).toBe(true);
+		const live = { filePath: sessionFile, entries: [prior] };
+		expect(await aggregateDailyUsageAsync(directory, false, window, live, [], ledger)).toMatchObject({
+			ownCost: 3,
+			pending: true,
+		});
+		await utimes(journal, earlier, earlier);
+		expect((await scan()).pending).not.toBe(true);
+		expect((await scan(earlier.getTime())).pending).toBe(true);
+		await rm(journal);
+		await writeFile(`${slot.path}.retired.1`, "retired");
+		await writeFile(`${slot.path}.lock`, "lock");
+		expect(hasPendingUsageJournal(sessionFile)).toBe(false);
+		expect((await scan(earlier.getTime())).pending).not.toBe(true);
+		expect(ledger.getSessionSource(sessionFile)?.complete).toBe(true);
+	} finally {
+		store.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
 
 it("deduplicates live and pending receipts only against the indexed sessions and time window actually counted", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "daily-usage-ledger-"));

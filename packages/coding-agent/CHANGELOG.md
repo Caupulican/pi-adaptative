@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+### Fixed
+
+- Work snapshots and delivery checks now ask Git to flush loose objects before recording a tree or reference. These settings apply only to the snapshot commands.
+- Windows chat migration can publish a checkpointed queue while the original SQLite file is locked against renaming. File edits recheck the target before replacing it on retry.
+- Worker reports can cite older commands from the same attempt. Recovery preserves the order of direct and nested commands. Workers see grants for their own active attempt.
+- Verification waits for concurrent session writes without repeating a completed judgment. A nested command cannot accidentally cite an earlier run while its own result is pending.
+- Goals wait for live external watches and stop waiting when the watch ends. Worker handoffs stay focused on the task, and completion review retains earlier disclosures about skipped fallbacks.
+- Pending and quarantined usage journals invalidate cached daily totals. Shutdown reconciles the final transcript even when history is still loading.
+- Large chat histories now need fewer file locks to find work that can finish locally after the summary request budget runs out.
+- Interrupted subscription summaries retain missing usage for recovery without treating an empty counter as proof of zero usage. The spend file stays readable by 0.105.52. Older clients treat an unresolved subscription as a spending hold.
+- GitHub release edits now identify the required approval class, and owners can inspect and revoke their grants through `/edge`.
+- Release preparation and promotion require successful CI on the exact base commit and usable changelog entries across the packages. A failed or pending run blocks reuse of an older result.
+
 ## [0.105.52] - 2026-12-23
 
 ### Changed

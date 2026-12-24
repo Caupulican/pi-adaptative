@@ -19,6 +19,7 @@ import { type InitiativeDecision, type InitiativeOpportunity, initiativeBrief } 
 import { matchesIntroducedText } from "../models/initiative-proof.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { normalizeMutationPath } from "./worker-mutation-evidence.ts";
+import type { WorkerReceiptReader } from "./worker-receipts.ts";
 import {
 	buildNeedsMoreRequest,
 	buildReportRequest,
@@ -59,7 +60,7 @@ export interface WorkerReportFollowUpOptions {
 	readonly role?: string;
 	readonly capabilities: WorkerReportCapabilities;
 	readonly capture: WorkerReportCapture;
-	readonly receipts: () => readonly WorkerCommandReceipt[];
+	readonly receipts: WorkerReceiptReader;
 	readonly changedFiles: () => readonly string[];
 	/** Text introduced by earlier successful edits of this attempt; anchors an L3 edit. */
 	readonly editAnchors?: () => readonly string[];
@@ -72,6 +73,7 @@ export interface WorkerReportFollowUpOptions {
 }
 
 export interface WorkerReportSettlement {
+	readonly commandReceipts: readonly WorkerCommandReceipt[];
 	readonly submittedReport?: SubmittedWorkerReport;
 	readonly hostVerdict?: WorkerHostVerdict;
 	readonly reportRequested: boolean;
@@ -152,11 +154,18 @@ export function createWorkerReportFollowUp(options: WorkerReportFollowUpOptions)
 		staleCapture = capture.submitted;
 	};
 
-	const judgeReport = (submitted: SubmittedWorkerReport): WorkerHostVerdict =>
+	const read = (submitted?: SubmittedWorkerReport) => {
+		try {
+			return options.receipts(submitted?.report);
+		} catch {
+			return undefined;
+		}
+	};
+	const judgeReport = (submitted: SubmittedWorkerReport, receipts: ReturnType<typeof read>): WorkerHostVerdict =>
 		judgeSubmittedReport({
 			submitted,
 			context,
-			receipts: options.receipts(),
+			receipts,
 			changedFiles: options.changedFiles(),
 			cwd: options.cwd,
 		});
@@ -186,7 +195,8 @@ export function createWorkerReportFollowUp(options: WorkerReportFollowUpOptions)
 				capture.submitted = undefined;
 				if (staleReportReviews < MAX_STALE_REPORT_REVIEWS && budgetLeft) {
 					staleReportReviews++;
-					const hostVerdict = judgeReport(submitted);
+					const receipts = read();
+					const hostVerdict = judgeReport(submitted, receipts);
 					const staleVerdict: WorkerHostVerdict = {
 						...hostVerdict,
 						verdict: "needs_more",
@@ -201,13 +211,13 @@ export function createWorkerReportFollowUp(options: WorkerReportFollowUpOptions)
 						round: staleReportReviews,
 						reasonCodes: staleVerdict.reasonCodes,
 					});
-					return message(buildNeedsMoreRequest(staleVerdict, options.receipts(), options.changedFiles()));
+					return message(buildNeedsMoreRequest(staleVerdict, receipts ?? [], options.changedFiles()));
 				}
 				return [];
 			}
 			outdated = false;
 			lastSubmittedReport = submitted;
-			const hostVerdict = judgeReport(submitted);
+			const hostVerdict = judgeReport(submitted, read(submitted));
 			if (worthAFollowUpTurn(hostVerdict) && needsMoreRounds < MAX_NEEDS_MORE_ROUNDS && budgetLeft) {
 				needsMoreRounds++;
 				harnessLog.warn("workers", "a worker report was sent back for review", {
@@ -218,7 +228,7 @@ export function createWorkerReportFollowUp(options: WorkerReportFollowUpOptions)
 				});
 				capture.submitted = undefined;
 				// Missing proof in an optional resubmission cannot lift the original restriction or reset its budget.
-				return message(buildNeedsMoreRequest(hostVerdict, options.receipts(), options.changedFiles()));
+				return message(buildNeedsMoreRequest(hostVerdict, read() ?? [], options.changedFiles()));
 			}
 			if (
 				!initiativePassUsed &&
@@ -274,32 +284,19 @@ export function createWorkerReportFollowUp(options: WorkerReportFollowUpOptions)
 			emptyReplyRequests++;
 			return message(EMPTY_REPLY_REQUEST);
 		}
-		if (
-			reportRequests >= MAX_REPORT_REQUESTS ||
-			!budgetLeft ||
-			!reportWorthRequesting({
-				context,
-				receipts: options.receipts(),
-				changedFiles: options.changedFiles(),
-			})
-		)
-			return [];
+		if (reportRequests >= MAX_REPORT_REQUESTS || !budgetLeft) return [];
+		const evidence = { context, receipts: read() ?? [], changedFiles: options.changedFiles() };
+		if (!reportWorthRequesting(evidence)) return [];
 		reportRequests++;
-		return message(
-			buildReportRequest({
-				context,
-				receipts: options.receipts(),
-				changedFiles: options.changedFiles(),
-				repeat: reportRequests > 1,
-			}),
-		);
+		return message(buildReportRequest({ ...evidence, repeat: reportRequests > 1 }));
 	};
 
 	const settle = (): WorkerReportSettlement => {
 		if (dirtyRequest) markStale();
 		const submittedReport =
 			capture.submitted === staleCapture ? lastSubmittedReport : (capture.submitted ?? lastSubmittedReport);
-		const hostVerdict = submittedReport ? judgeReport(submittedReport) : undefined;
+		const commandReceipts = read(submittedReport);
+		const hostVerdict = submittedReport ? judgeReport(submittedReport, commandReceipts) : undefined;
 		if (hostVerdict) {
 			const accepted = hostVerdict.verdict === "accepted";
 			harnessLog.log(
@@ -314,9 +311,10 @@ export function createWorkerReportFollowUp(options: WorkerReportFollowUpOptions)
 			);
 		}
 		return {
+			commandReceipts: commandReceipts ?? [],
 			...(submittedReport ? { submittedReport } : {}),
 			...(hostVerdict ? { hostVerdict } : {}),
-			reportRequested: reportRequests > 0 || outdated,
+			reportRequested: !commandReceipts || reportRequests > 0 || outdated,
 			outdated: outdated && !submittedReport,
 		};
 	};

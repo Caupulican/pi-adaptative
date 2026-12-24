@@ -1,11 +1,21 @@
-import { createEmptyUsage } from "@caupulican/pi-ai";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type AssistantMessage, createEmptyUsage, getModel } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
 import { LaneToolUsage } from "../src/core/autonomy/lane-tool-usage.ts";
 import { workerExecutionEvidence } from "../src/core/delegation/worker-attempt-tools.ts";
+import { type WorkerConversation, WorkerConversationStore } from "../src/core/delegation/worker-conversation-store.ts";
 import { WorkerMutationEvidence } from "../src/core/delegation/worker-mutation-evidence.ts";
+import {
+	commandReceiptFor,
+	type WorkerReceiptReader,
+	workerReceiptReader,
+} from "../src/core/delegation/worker-receipts.ts";
 import { WorkerRecoveryCoordinator } from "../src/core/delegation/worker-recovery-coordinator.ts";
 import {
 	reportOffersInitiativePass,
+	resolvedCheckReceipt,
 	type SubmittedWorkerReport,
 	type WorkerReportCapture,
 } from "../src/core/delegation/worker-report.ts";
@@ -20,11 +30,12 @@ import {
 import { workerRecoveryToolResults } from "../src/core/delegation/worker-transcript-projection.ts";
 import type { InitiativeDecision, InitiativeOpportunity } from "../src/core/models/initiative.ts";
 import { editAnchors } from "../src/core/models/initiative-proof.ts";
-import type { WorkerHostVerdict } from "../src/kernel/autonomy-contracts.ts";
+import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
+import type { WorkerCommandReceipt, WorkerHostVerdict } from "../src/kernel/autonomy-contracts.ts";
 import { AgentToolPolicyDeniedError } from "../src/kernel/index.ts";
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
 import { stampToolInvocation } from "../src/kernel/tool-invocation-receipt.ts";
-import type { AgentMessage } from "../src/kernel/types.ts";
+import type { AgentMessage, AgentRequestId } from "../src/kernel/types.ts";
 import { stampWorkerControl } from "../src/kernel/worker-control-stamp.ts";
 
 const CWD = "/repo";
@@ -491,19 +502,23 @@ type RecoveryTool = {
 	details?: Record<string, unknown>;
 };
 
-function recoveryAssistant(entryId: string, tools: RecoveryTool[] = [], text?: string) {
+function recoveryAssistant(
+	entryId: string,
+	tools: RecoveryTool[] = [],
+	text?: string,
+): { entryId: string; message: AssistantMessage } {
 	return {
 		entryId,
 		message: {
 			role: "assistant",
 			content: [
 				...tools.map((tool) => ({
-					type: "toolCall",
+					type: "toolCall" as const,
 					id: tool.id,
 					name: tool.name,
 					arguments: tool.arguments,
 				})),
-				...(text !== undefined ? [{ type: "text", text }] : []),
+				...(text !== undefined ? [{ type: "text" as const, text }] : []),
 			],
 			api: "openai-completions",
 			provider: "fixture",
@@ -519,7 +534,7 @@ function recoveryTranscript(...rounds: RecoveryTool[][]) {
 	return recoverRounds(rounds);
 }
 
-function recoverRounds(rounds: RecoveryTool[][], overlap?: "snapshot" | "assistant") {
+function recoverRounds(rounds: RecoveryTool[][], overlap?: "snapshot" | "assistant", read?: WorkerReceiptReader) {
 	const attemptId = "attempt-recover";
 	const entries: { entryId: string; message: unknown }[] = [];
 	const branch: SessionEntry[] = [];
@@ -571,6 +586,16 @@ function recoverRounds(rounds: RecoveryTool[][], overlap?: "snapshot" | "assista
 		if (overlap === "assistant") [entries[1], entries[2]] = [entries[2]!, entries[1]!];
 	}
 	entries.push(recoveryAssistant("assistant-final", [], "Done."));
+	const conversation = {
+		getAttemptTranscript: () => ({ attemptId, messages: entries, toolResults: bindings }),
+		commandHistory: (_id: string, replay: ReadonlyMap<string, WorkerCommandReceipt>) => ({
+			read: read ?? workerReceiptReader((each) => replay.forEach(each)),
+		}),
+	};
+	return recoverAttempt(conversation as unknown as WorkerConversation, attemptId);
+}
+
+function recoverAttempt(conversation: WorkerConversation, attemptId: string) {
 	const attempt = { taskId: "task-1", dispatch: {} };
 	const coordinator = {
 		options: {
@@ -579,15 +604,114 @@ function recoverRounds(rounds: RecoveryTool[][], overlap?: "snapshot" | "assista
 			},
 		},
 	} as unknown as WorkerRecoveryCoordinator;
-	const conversation = {
-		getAttemptTranscript: () => ({ attemptId, messages: entries, toolResults: bindings }),
-	};
-	return WorkerRecoveryCoordinator.prototype.recoveredTerminalCompletion.call(
-		coordinator,
-		conversation as unknown as Parameters<WorkerRecoveryCoordinator["recoveredTerminalCompletion"]>[0],
-		attemptId,
-	);
+	return WorkerRecoveryCoordinator.prototype.recoveredTerminalCompletion.call(coordinator, conversation, attemptId);
 }
+
+it("replays interleaved direct results and host command receipts in durable order after a cold open", () => {
+	const agentDir = mkdtempSync(join(tmpdir(), "pi-worker-mixed-receipts-"));
+	try {
+		const options = {
+			agentDir,
+			orchestrationHome: ownerOrchestrationHome(agentDir),
+			parentSessionId: "owner-session",
+			logicalAgentId: "mixed-receipts",
+			cwd: agentDir,
+			resourceProfileNames: [],
+			contextPointers: [],
+		};
+		const conversation = new WorkerConversationStore().create(options);
+		const attemptId = "mixed";
+		conversation.beginAttemptUsage(attemptId);
+		const history = conversation.commandHistory(attemptId);
+		const snapshot = (id: string) =>
+			conversation.appendRequestSnapshot({
+				model: getModel("openai", "gpt-4o")!,
+				requestId: id as AgentRequestId,
+				attempt: 0,
+				reasoning: undefined,
+				sourceContext: { systemPrompt: "", messages: [], tools: [] },
+				context: { messages: [] },
+				nonCompactableContext: { messages: [] },
+			});
+		const observe = (id: string, command: string, exitCode: number) =>
+			history.push(
+				commandReceiptFor({
+					requestId: id,
+					toolCallId: id,
+					toolName: "bash",
+					args: { command },
+					isError: exitCode !== 0,
+					result: { details: { exitCode } },
+				})!,
+			);
+		const direct = (
+			id: string,
+			name: string,
+			args: Record<string, unknown>,
+			exitCode = 0,
+			beforeResult?: () => void,
+		) => {
+			snapshot(id);
+			conversation.appendMessage(recoveryAssistant(id, [{ id, name, arguments: args }]).message);
+			beforeResult?.();
+			conversation.appendMessage({
+				role: "toolResult",
+				toolCallId: id,
+				toolName: name,
+				content: [],
+				timestamp: 2,
+				isError: exitCode !== 0,
+				details: stampToolInvocation(
+					{ exitCode },
+					{
+						version: 1,
+						requestId: id,
+						execution: "completed",
+						operationStatus: exitCode === 0 ? "success" : "error",
+						postprocessingFailures: [],
+					},
+				),
+			});
+		};
+		direct("old", "bash", { command: "pwd" });
+		observe("later", "pwd", 1);
+		observe("early", "ls", 0);
+		for (let i = 0; i < 64; i++) observe(`nested-${i}`, `echo ${i}`, 0);
+		direct("new", "bash", { command: "ls" }, 1);
+		direct("both", "bash", { command: "whoami" }, 0, () => observe("both", "whoami", 0));
+		direct("recent", "bash", { command: "date" });
+		direct("report", "submit_report", {
+			...submitArgs,
+			checks: [
+				{ command: "pwd", result: "passed" },
+				{ command: "ls", result: "passed" },
+			],
+		});
+		snapshot("terminal");
+		conversation.appendMessage(recoveryAssistant("terminal", [], "Done.").message);
+		const reopened = new WorkerConversationStore().open({
+			...options,
+			resumeContext: conversation.getResumeContext(),
+			expectedLogicalAgentId: options.logicalAgentId,
+		});
+		const recovered = recoverAttempt(reopened, attemptId)!;
+		expect(recovered.commandReceipts).toHaveLength(64);
+		expect(recovered.commandReceipts[0]).toMatchObject({ command: "pwd", exitCode: 1 });
+		expect(recovered.commandReceipts.slice(-4).map(({ command, exitCode }) => [command, exitCode])).toEqual([
+			["echo 63", 0],
+			["ls", 1],
+			["whoami", 0],
+			["date", 0],
+		]);
+		expect(
+			recovered.submittedReport!.report.checks.map(
+				(check) => resolvedCheckReceipt(check, recovered.commandReceipts)?.outcome,
+			),
+		).toEqual(["failed", "failed"]);
+	} finally {
+		rmSync(agentDir, { recursive: true, force: true });
+	}
+});
 
 it("withholds a recovered terminal report that cannot cover a concurrent or later operation", () => {
 	const submit: RecoveryTool = { id: "call-submit", name: "submit_report", arguments: submitArgs };
@@ -614,6 +738,15 @@ it("withholds a recovered terminal report that cannot cover a concurrent or late
 	expect(stale).toBeDefined();
 	expect(stale?.submittedReport).toBeUndefined();
 	expect(stale?.blockers.join(" ")).toContain("invalidated the worker report");
+	const staleRead = vi.fn(() => []);
+	expect(recoverRounds([[submit, edit]], undefined, staleRead)?.outdatedReport).toBe(true);
+	expect(staleRead).toHaveBeenCalledTimes(1);
+	expect(staleRead).toHaveBeenCalledWith(undefined);
+	expect(
+		recoverRounds([[read]], undefined, () => {
+			throw new Error("corrupt receipt");
+		}),
+	).toBeUndefined();
 
 	const codeModeStale = recoveryTranscript([submit, executeEdit]);
 	expect(codeModeStale?.submittedReport).toBeUndefined();

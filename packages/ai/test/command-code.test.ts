@@ -11,6 +11,7 @@ import { streamCommandCode, streamSimpleCommandCode } from "../src/providers/com
 import { fetchCommandCodeAccountUsage } from "../src/providers/command-code-account.ts";
 import {
 	buildCommandCodeRequest,
+	COMMAND_CODE_CLIENT_VERSION,
 	type CommandCodeRequestBody,
 	commandCodeHeaders,
 } from "../src/providers/command-code-request.ts";
@@ -276,7 +277,7 @@ describe("Command Code provider regressions", () => {
 			expect(posts.map(({ body }) => body.threadId)).toEqual([a, a, b, a]);
 			for (const { headers, body, url } of posts) {
 				expect(url).toBe("https://api.commandcode.ai/v1/generate");
-				expect(headers.get("x-command-code-version")).toBe("1.99.1");
+				expect(headers.get("x-command-code-version")).toBe("1.100.3");
 				expect(headers.get("x-cli-surface")).toBe("cli");
 				expect(headers.get("traceparent")).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
 				expect(headers.get("x-session-id")).toBe(owner);
@@ -827,6 +828,9 @@ describe("Command Code provider regressions", () => {
 				"https://api.commandcode.ai/v1/billing/subscriptions?orgId=org_99",
 				"https://api.commandcode.ai/v1/usage/summary?orgId=org_99&since=2026-11-01T00%3A00%3A00.000Z",
 			]);
+			for (const [, init] of fetchMock.mock.calls) {
+				expect(new Headers(init?.headers).get("x-command-code-version")).toBe(COMMAND_CODE_CLIENT_VERSION);
+			}
 			expect(usage).toEqual({
 				whoami: {
 					user: { id: "usr_1", name: "Ada", email: "ada@example.com" },

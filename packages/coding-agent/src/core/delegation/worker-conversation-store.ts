@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { AssistantMessageDiagnostic, Message, Usage } from "@caupulican/pi-ai";
+import type { WorkerCommandReceipt } from "../../kernel/autonomy-contracts.ts";
 import {
 	type CompactionPreparation,
 	type CompactionResult,
@@ -102,9 +103,18 @@ import { currentSynchronousFileLockScope, withFileLockSync, writeFileAtomicSync 
 import { readBoundedTextFileSync } from "../util/bounded-file.ts";
 import { isPlainRecord, isRecordObject, SHA256_HEX } from "../util/value-guards.ts";
 import {
+	assertAttemptUsageId,
+	attemptUsageWindow,
+	previousAttemptParent,
+	visitWorkerSessionEntries,
+	WORKER_ATTEMPT_USAGE_BOUNDARY_CUSTOM_TYPE,
+	WORKER_COMMAND_RECEIPT_CUSTOM_TYPE,
+} from "./worker-attempt-window.ts";
+import {
 	collectBoundedWorkerClaimChangedFiles,
 	MAX_WORKER_CLAIM_CHANGED_FILES,
 	MAX_WORKER_CLAIM_TERMINAL_ATTEMPT_ID_CHARS,
+	readWorkerCommandReceipt,
 } from "./worker-claim.ts";
 import {
 	openWorkerBirthContext,
@@ -126,6 +136,7 @@ import {
 	type WorkerMailboxContextReference,
 	workerMailboxPath,
 } from "./worker-mailbox-record.ts";
+import { type WorkerCommandHistory, workerReceiptReader } from "./worker-receipts.ts";
 import { WorkerRequestPrefix } from "./worker-request-prefix.ts";
 import { equalWorkerTranscriptValues } from "./worker-transcript-equality.ts";
 import {
@@ -145,9 +156,9 @@ import {
 } from "./worker-transcript-projection.ts";
 import { type BoundedProviderContext, WorkerTranscriptProviderHistory } from "./worker-transcript-provider-history.ts";
 
+export { WORKER_ATTEMPT_USAGE_BOUNDARY_CUSTOM_TYPE };
 export const WORKER_CHANGED_FILE_CUSTOM_TYPE = "worker-changed-file";
 export const EXISTING_WORKER_FILE_LOCK_OPTIONS = Object.freeze({ createParentDirectories: false });
-export const WORKER_ATTEMPT_USAGE_BOUNDARY_CUSTOM_TYPE = "worker-attempt-usage-boundary";
 const MAX_PERSISTED_WORKER_DIAGNOSTICS = 8;
 const MAX_WORKER_CONTROL_ENTRY_PREFIX_BYTES = 16 * 1024;
 // Canonical JSON can escape each body code unit into six ASCII bytes; addresses, stamps and the entry frame are bounded.
@@ -321,18 +332,6 @@ export interface WorkerAttemptTranscriptSnapshot {
 
 function wireTranscriptMessage(entry: Readonly<WorkerSessionEntry>): Message | undefined {
 	return entry.type === "message" && isWireNativeAgentMessage(entry.message) ? entry.message : undefined;
-}
-
-function visitWorkerSessionEntries(
-	sessionManager: Pick<ReadonlySessionManager, "visitEntries">,
-	startIndex: number,
-	endIndex: number,
-	visitor: (entry: Readonly<WorkerSessionEntry>, index: number, persistedBytes?: number) => void,
-): void {
-	let cursor = startIndex;
-	while (cursor < endIndex) {
-		cursor = sessionManager.visitEntries(cursor, Math.min(MAX_SESSION_ENTRY_VISIT_COUNT, endIndex - cursor), visitor);
-	}
 }
 
 function assertWorkerSession(
@@ -736,73 +735,6 @@ function checkedMutationPath(path: string): string {
 	return values[0]!;
 }
 
-function assertAttemptUsageId(attemptId: string): string {
-	const normalized = attemptId.trim();
-	if (!normalized || normalized.length > MAX_WORKER_CLAIM_TERMINAL_ATTEMPT_ID_CHARS) {
-		throw new TypeError("Worker usage-boundary attempt id is invalid or exceeds its durable bound.");
-	}
-	return normalized;
-}
-
-interface AttemptUsageWindow {
-	first: number;
-	end: number;
-	repeated?: boolean;
-}
-
-interface AttemptUsageBoundaryIndex {
-	sessionId: string;
-	sessionFile?: string;
-	scannedEntryCount: number;
-	latest?: AttemptUsageWindow;
-	windows: Map<string, AttemptUsageWindow>;
-}
-
-const attemptUsageBoundaryIndices = new WeakMap<SessionManager, AttemptUsageBoundaryIndex>();
-
-function attemptUsageBoundaryId(entry: Readonly<WorkerSessionEntry>): string | undefined {
-	if (entry.type !== "custom" || entry.customType !== WORKER_ATTEMPT_USAGE_BOUNDARY_CUSTOM_TYPE) return undefined;
-	const data = entry.data;
-	if (!isRecordObject(data)) return undefined;
-	const descriptor = Object.getOwnPropertyDescriptor(data, "attemptId");
-	if (!descriptor || !("value" in descriptor) || typeof descriptor.value !== "string") return undefined;
-	return descriptor.value;
-}
-
-/** Every marker closes the previous attempt. Keep the first window for each id and flag repeats for strict recovery. */
-function attemptUsageWindow(sessionManager: SessionManager, attemptId?: string): AttemptUsageWindow | undefined {
-	const entryCount = sessionManager.getEntryCount();
-	let index = attemptUsageBoundaryIndices.get(sessionManager);
-	if (
-		!index ||
-		index.sessionId !== sessionManager.getSessionId() ||
-		index.sessionFile !== sessionManager.getSessionFile() ||
-		index.scannedEntryCount > entryCount
-	) {
-		index = {
-			sessionId: sessionManager.getSessionId(),
-			...(sessionManager.getSessionFile() ? { sessionFile: sessionManager.getSessionFile() } : {}),
-			scannedEntryCount: 0,
-			windows: new Map(),
-		};
-		attemptUsageBoundaryIndices.set(sessionManager, index);
-	}
-	if (index.scannedEntryCount < entryCount) {
-		visitWorkerSessionEntries(sessionManager, index.scannedEntryCount, entryCount, (entry, entryIndex) => {
-			const boundaryAttemptId = attemptUsageBoundaryId(entry);
-			if (!boundaryAttemptId) return;
-			if (index.latest) index.latest.end = entryIndex;
-			index.latest = { first: entryIndex + 1, end: entryCount };
-			const previous = index.windows.get(boundaryAttemptId);
-			if (previous) previous.repeated = true;
-			else index.windows.set(boundaryAttemptId, index.latest);
-		});
-		if (index.latest) index.latest.end = entryCount;
-		index.scannedEntryCount = entryCount;
-	}
-	return attemptId === undefined ? index.latest : index.windows.get(attemptId);
-}
-
 function scanWorkerControlTranscript(
 	sessionManager: SessionManager,
 	expectations: readonly WorkerControlTranscriptExpectation[],
@@ -1105,14 +1037,20 @@ export class WorkerConversation {
 			(sessionManager) => {
 				const window = attemptUsageWindow(sessionManager, normalizedAttemptId);
 				if (!window || window.repeated) return undefined;
-				if (window.end - window.first >= MAX_SESSION_ENTRY_VISIT_COUNT) return undefined;
+				if (window.end - window.first - (window.commandEntries?.length ?? 0) >= MAX_SESSION_ENTRY_VISIT_COUNT)
+					return undefined;
 				const entries: WorkerSessionEntry[] = [];
 				const messages: { entryId: string; message: Message }[] = [];
 				let bytes = 2;
 				let remainingBodyChars = MAX_WORKER_BRIEF_CHARS;
 				let omitted = false;
+				let previous: string | undefined;
 				visitWorkerSessionEntries(sessionManager, window.first, window.end, (entry, _index, persistedBytes) => {
+					// Verify the real ancestry before eliding receipt rows from the bounded lifecycle projection.
+					if (previous !== undefined && entry.parentId !== previous) omitted = true;
 					if (omitted) return;
+					previous = entry.id;
+					if (entry.type === "custom" && entry.customType === WORKER_COMMAND_RECEIPT_CUSTOM_TYPE) return;
 					const charge = workerRecoveryEntryCharge(
 						entry,
 						persistedBytes,
@@ -1125,7 +1063,7 @@ export class WorkerConversation {
 					}
 					bytes += charge.bytes + 1;
 					remainingBodyChars -= charge.bodyChars;
-					entries.push(entry);
+					entries.push({ ...entry, parentId: entries.at(-1)?.id ?? null });
 					const message = wireTranscriptMessage(entry);
 					if (!message) return;
 					if (messages.length >= MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES) {
@@ -1141,6 +1079,49 @@ export class WorkerConversation {
 			false,
 			"inspection",
 		);
+	}
+
+	/** Persist direct and nested observations before advertising their ids, including an interrupted carrier's tail. */
+	commandHistory(attemptId: string, replay?: ReadonlyMap<string, WorkerCommandReceipt>): WorkerCommandHistory {
+		const id = assertAttemptUsageId(attemptId);
+		return {
+			push: (value) => {
+				const receipt = readWorkerCommandReceipt({ attemptId: id, receipt: value }, id);
+				this.appendSessionEntry((session) => {
+					const window = attemptUsageWindow(session, id);
+					if (!window || window.repeated || window !== attemptUsageWindow(session))
+						throw new WorkerConversationOwnershipError("Worker command receipt attempt is no longer active.");
+					return session.appendCustomEntry(WORKER_COMMAND_RECEIPT_CUSTOM_TYPE, { attemptId: id, receipt });
+				});
+			},
+			read: workerReceiptReader((each, last) => {
+				const session = this.sessionManager;
+				const window = attemptUsageWindow(session, id);
+				if (!window) return;
+				if (window.repeated) throw new WorkerConversationOwnershipError("Ambiguous command receipt attempt.");
+				// Direct results from older hosts have no observation. Merge them at their actual transcript row.
+				if (replay) {
+					const pending = new Set(Array.from(replay.values(), (receipt) => receipt.id));
+					return visitWorkerSessionEntries(session, window.first, window.end, (entry) => {
+						if (entry.type === "custom" && entry.customType === WORKER_COMMAND_RECEIPT_CUSTOM_TYPE) {
+							const receipt = readWorkerCommandReceipt(entry.data, id);
+							pending.delete(receipt.id);
+							each(receipt);
+						} else {
+							const direct = replay.get(entry.id);
+							if (direct && pending.delete(direct.id)) each(direct);
+						}
+					});
+				}
+				const entries = window.commandEntries ?? [];
+				for (let i = last ? Math.max(0, entries.length - last) : 0; i < entries.length; i++) {
+					const entry = session.getEntry(entries[i]!);
+					if (entry?.type !== "custom" || entry.customType !== WORKER_COMMAND_RECEIPT_CUSTOM_TYPE)
+						throw new WorkerConversationOwnershipError("Invalid worker command receipt.");
+					each(readWorkerCommandReceipt(entry.data, id));
+				}
+			}),
+		};
 	}
 
 	/** Durable host-observed mutation progress. Custom entries never enter provider context. */
@@ -1251,14 +1232,7 @@ export class WorkerConversation {
 	 * recorded one: a reused specialist's previous task.
 	 */
 	previousAttemptParentSession(currentAttemptId: string): string | undefined {
-		let previous: string | undefined;
-		for (const entry of this.sessionManager.getEntries()) {
-			if (entry.type !== "custom" || entry.customType !== WORKER_ATTEMPT_USAGE_BOUNDARY_CUSTOM_TYPE) continue;
-			const data = entry.data as { attemptId?: unknown; parentSessionId?: unknown } | undefined;
-			if (data?.attemptId === currentAttemptId) continue;
-			if (typeof data?.parentSessionId === "string") previous = data.parentSessionId;
-		}
-		return previous;
+		return previousAttemptParent(this.sessionManager, currentAttemptId);
 	}
 
 	/** Reconcile the task inside its durable attempt boundary and report whether its context is on the row. */
@@ -1363,28 +1337,19 @@ export class WorkerConversation {
 	 * created before usage boundaries existed conservatively fall back to the complete transcript.
 	 */
 	getRawTranscriptUsage(attemptId?: string): AttemptUsageSnapshot {
-		const usage: AttemptUsageSnapshot = {
-			toolCalls: 0,
-			inputTokens: 0,
-			outputTokens: 0,
-			cacheReadTokens: 0,
-			cacheWriteTokens: 0,
-			totalTokens: 0,
-			costUsd: 0,
-			activeWallClockMs: 0,
-		};
+		let toolCalls = 0;
 		const window =
 			attemptId === undefined ? undefined : attemptUsageWindow(this.sessionManager, assertAttemptUsageId(attemptId));
 		const end = window?.end ?? this.sessionManager.getEntryCount();
 		const first = window?.first ?? (attemptId !== undefined && this.usesAttemptUsageBoundaries() ? end : 0);
 		const billed = createEmptyUsage();
 		visitWorkerSessionEntries(this.sessionManager, first, end, (entry) => {
-			if (entry.type === "message" && entry.message.role === "toolResult") usage.toolCalls += 1;
+			if (entry.type === "message" && entry.message.role === "toolResult") toolCalls++;
 			const reported = getSessionEntryUsage(entry);
 			if (reported) addUsage(billed, validateProviderUsage(reported, "worker transcript usage"));
 		});
 		return validateAttemptUsageSnapshot(
-			{ ...usage, ...usageDeltaFromProviderUsage(billed) },
+			{ toolCalls, activeWallClockMs: 0, ...usageDeltaFromProviderUsage(billed) },
 			"worker transcript usage",
 		);
 	}

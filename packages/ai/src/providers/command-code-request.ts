@@ -23,7 +23,7 @@ import { joinTextContent, transformMessages } from "./transform-messages.ts";
 export { COMMAND_CODE_BASE_URL };
 export const COMMAND_CODE_GENERATE_ROUTE = "/v1/generate";
 /** The Command Code client release whose wire protocol this adapter speaks. */
-export const COMMAND_CODE_CLIENT_VERSION = "1.99.1";
+export const COMMAND_CODE_CLIENT_VERSION = "1.100.3";
 
 type WireText = { type: "text"; text: string };
 type WireImage = { type: "image"; image: string; mimeType: string };

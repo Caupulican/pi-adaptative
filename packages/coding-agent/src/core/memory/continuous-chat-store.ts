@@ -131,6 +131,8 @@ const SEGMENT_SUFFIX = ".jsonl";
 const ROOT_FILE = "root.json";
 const QUEUE_FILE = "queue.json";
 const LOCK_FILE = "writer";
+const LOCAL_SCAN_LIMIT = 16;
+type WorkSelection = ContinuousChatClaim | "advanced" | undefined;
 const MESSAGE_INDEX_FILE = "messages.idx";
 const KEYS_INDEX_FILE = "keys.idx";
 const NODE_INDEX_DIR = "nodes";
@@ -543,18 +545,13 @@ export class ContinuousChatStore {
 		});
 	}
 
-	/**
-	 * Appends up to `CONTINUOUS_CHAT_MAX_BULK_INPUTS` messages, each split into units, in one locked publication: one
-	 * write per day touched, one index write, one root publication, one view and queue persist. Units already logged
-	 * under their sourceKey are returned rather than appended again, so a retry after a partial write completes it. A
-	 * occurrence date may be earlier; physical segments remain monotone. The runtime owns single-message appends.
-	 */
+	/** Publish a bounded batch under one lock. Retries reuse existing source keys and keep segments monotone. */
 	async appendMany(inputs: readonly ContinuousChatAppendInput[]): Promise<ContinuousChatAppendResult[]> {
 		if (inputs.length > CONTINUOUS_CHAT_MAX_BULK_INPUTS) {
 			throw new RangeError(`Continuous-chat bulk append takes at most ${CONTINUOUS_CHAT_MAX_BULK_INPUTS} inputs.`);
 		}
 		if (inputs.length === 0) return [];
-		const units = inputs.map((input) => normalizeContinuousChatAppend(input));
+		const units = inputs.map(normalizeContinuousChatAppend);
 		return this.withWriterLock(() => this.appendLocked(units));
 	}
 
@@ -578,8 +575,8 @@ export class ContinuousChatStore {
 		await this.viewFit;
 	}
 
-	/** Prefer eligible work, then advance at most one local candidate without claiming deferred model work. */
-	async claimWork(scope: ContinuousChatClaimScope): Promise<ContinuousChatClaim | "advanced" | undefined> {
+	/** Share a bounded local scan under the writer lease. Recheck fresh-range priority after each deferral. */
+	async claimWork(scope: ContinuousChatClaimScope): Promise<WorkSelection> {
 		return this.withWriterLock(async () => {
 			if (this.pendingAbandonments.size > 0) return undefined;
 			await this.reconcileLocked();
@@ -588,22 +585,24 @@ export class ContinuousChatStore {
 				if (claim || scope === "all") return claim;
 			}
 			const scheduler = this.requireScheduler();
-			const item = scheduler.peekLocal();
-			if (!item) return undefined;
-			const target = await readContinuousChatTarget(
-				item,
-				(key) => this.nodeAt(key),
-				(id) => this.recordAt(id),
-			);
-			if (continuousChatNoCallNode(target)) return this.claimWorkLocked("local");
-			scheduler.deferModelWork();
-			return "advanced";
+			return withContinuousChatBatchLookup(this.keysIndexFile, async ({ readRecord }) => {
+				const read = async (id: number) =>
+					this.projection!.project(await this.rawRecordAt(id, undefined, readRecord));
+				const { readNode } = this.viewPort();
+				const limit = scope === "local" ? LOCAL_SCAN_LIMIT : 1;
+				for (let i = 0; i < limit; i++) {
+					const item = scheduler.peekLocal();
+					if (!item) return undefined;
+					const target = await readContinuousChatTarget(item, readNode, read);
+					if (continuousChatNoCallNode(target)) return this.claimWorkLocked("local");
+					scheduler.deferModelWork();
+				}
+				return "advanced" as const;
+			});
 		});
 	}
 
-	private async claimWorkLocked(
-		scope: ContinuousChatClaimScope,
-	): Promise<ContinuousChatClaim | "advanced" | undefined> {
+	private async claimWorkLocked(scope: ContinuousChatClaimScope): Promise<WorkSelection> {
 		const scheduler = this.requireScheduler();
 		for (;;) {
 			const claim = scheduler.claim(scope);

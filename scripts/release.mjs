@@ -15,8 +15,8 @@
  *
  * PREPARE (major|minor|patch|x.y.z) - a pure function of the committed tree, no tag:
  * 1. Preflight: on main, clean tree, local main is behind-or-equal origin/main and fast-forwards to it,
- *    prospective tag unused, and the base commit's own ci.yml has not already concluded red.
- *    Nothing waits for a green ci.yml here: the tag's quality-gate is the single full CI of the release commit.
+ *    prospective tag unused, a successful ci.yml on the exact base and at least one changelog entry.
+ *    The tag's quality-gate still runs the full matrix on the release commit.
  * 2. Run local checks below; GitHub Actions on the exact tag is the platform/provider and
  *    artifact-acceptance authority.
  * 3. Bump version via npm run version:xxx or set an explicit version.
@@ -46,11 +46,11 @@
  */
 
 import { execSync } from "child_process";
-import { readFileSync, writeFileSync, readdirSync, existsSync } from "fs";
-import { join } from "path";
+import { readFileSync, writeFileSync } from "fs";
+import { assertReleaseOpen, releaseHeldAt, releaseNotesAt } from "./release-readiness.mjs";
 import { parseGithubOriginSlug } from "./github-origin.mjs";
 import { executeReleaseMutation, ReleaseRaceError } from "./release-recovery.mjs";
-import { releasePhase } from "./release-steward-rules.mjs";
+import { releaseNotes, releasePhase } from "./release-steward-rules.mjs";
 import {
 	releaseCandidateSubjects,
 	partitionReleaseChanges,
@@ -58,6 +58,7 @@ import {
 	prepareAdoptedChangelog,
 	validateAdoptionVersions,
 	collectChangedPaths,
+	getChangelogs,
 } from "./release-staging.mjs";
 
 const RELEASE_TARGET = process.argv[2];
@@ -184,14 +185,6 @@ function bumpOrSetVersion(target) {
 	return getVersion();
 }
 
-function getChangelogs() {
-	const packagesDir = "packages";
-	const packages = readdirSync(packagesDir);
-	return packages
-		.map((pkg) => join(packagesDir, pkg, "CHANGELOG.md"))
-		.filter((path) => existsSync(path));
-}
-
 function rewriteChangelogs(label, rewrite) {
 	for (const path of getChangelogs()) {
 		const content = readFileSync(path, "utf-8");
@@ -224,22 +217,16 @@ function addUnreleasedSection() {
  * the repaired candidate, so their notes ship with it; requiring empty markers would leave no repair path
  * while main keeps moving.
  */
-function foldUnreleasedIntoPreparedVersion(version) {
-	const updates = getChangelogs().map((changelog) => {
-		const content = readFileSync(changelog, "utf-8");
-		if (!content.includes(`## [${version}]`)) {
-			throw new Error(`${changelog} has no section for prepared version ${version}.`);
-		}
+function preparedChangelogs(version) {
+	const updates = getChangelogs().map((path) => {
 		try {
-			return { changelog, content: prepareAdoptedChangelog(content, version) };
+			return { path, content: prepareAdoptedChangelog(readFileSync(path, "utf8"), version) };
 		} catch (error) {
-			throw new Error(`${changelog} ${error instanceof Error ? error.message : String(error)}; refusing release repair.`);
+			throw new Error(`${path} ${error instanceof Error ? error.message : String(error)}`);
 		}
 	});
-	for (const update of updates) {
-		writeFileSync(update.changelog, update.content);
-		console.log(`  Folded [Unreleased] into [${version}] in ${update.changelog}`);
-	}
+	releaseNotes(updates, version);
+	return updates;
 }
 
 function computeProspectiveVersion() {
@@ -309,38 +296,34 @@ function preflight(prospectiveVersion, recoveredPaths = new Set()) {
 	assertTagIsFree(prospectiveVersion);
 
 	const source = getReleaseSource();
-	rejectRedMainCi(source.sha);
+	assertReleaseOpen(source.sha);
+	requireGreenMainCi(source.sha);
 	console.log(`  Preflight OK at ${source.sha} (prospective version ${prospectiveVersion})\n`);
 	return source.sha;
 }
 
-/**
- * Fail fast when the base commit's own ci.yml already concluded red: nothing a release adds can fix it.
- * A run still in progress or not yet registered does not block: the tag's quality-gate runs the full
- * ci.yml on the release commit itself, in parallel with the binary build, and that run decides.
- */
-function rejectRedMainCi(sha) {
+/** A missing or unfinished run provides no evidence that the release base passed its regression gates. */
+function requireGreenMainCi(sha) {
 	const listing = run(
-		`gh run list -R ${shellQuote(getRepoSlug())} --workflow=${MAIN_CI_WORKFLOW} --commit ${shellQuote(sha)} --json headSha,status,conclusion,url --limit 20`,
-		{ silent: true, ignoreError: true },
+		`gh run list -R ${shellQuote(getRepoSlug())} --workflow=${MAIN_CI_WORKFLOW} --branch main --commit ${shellQuote(sha)} --json headSha,status,conclusion,url,event --limit 20`,
+		{ silent: true },
 	);
-	const runs = listing ? JSON.parse(listing) : [];
+	const runs = JSON.parse(listing).filter((entry) => entry.event !== "pull_request");
 	const decision = mainCiGateDecision(runs, sha);
-	if (decision.verdict === "red") {
+	if (decision.verdict !== "green") {
+		const state = decision.verdict === "red" ? `concluded "${decision.conclusion}"` :
+			decision.verdict === "wait" ? `is ${decision.status}` : "has no run";
 		const urls = runs.filter((entry) => entry.headSha === sha).map((entry) => entry.url).join("\n  ");
-		console.error(
-			`${MAIN_CI_WORKFLOW} on ${sha} concluded "${decision.conclusion}"; main is not releasable.\n  ${urls}\n` +
-				"Fix the failures on main, then release again.",
-		);
-		process.exit(1);
+		throw new Error(`${MAIN_CI_WORKFLOW} on ${sha} ${state}; main is not releasable.\n  ${urls}`);
 	}
-	console.log(`  ${MAIN_CI_WORKFLOW} on ${sha}: ${decision.verdict === "green" ? "success" : decision.verdict === "wait" ? decision.status : "not registered yet"}`);
+	console.log(`  ${MAIN_CI_WORKFLOW} on ${sha}: success`);
 }
 
 function prepareRelease() {
 	console.log("\n=== Preparing release ===\n");
 	const prospectiveVersion = computeProspectiveVersion();
 	const preflightSha = preflight(prospectiveVersion);
+	releaseNotesAt(preflightSha, "Unreleased");
 
 	return executeReleaseMutation({ phase: "prepare", sha: preflightSha }, getReleaseSource, () => {
 		// 2. Local checks do not replace exact-tag platform/provider and artifact gates.
@@ -392,8 +375,7 @@ function adoptRelease() {
 	const preflightSha = preflight(version, recoveredPaths);
 	if (findReleaseCandidateSha(version)) throw new Error("A canonical candidate already exists; use release:repair or release:promote.");
 	validateAdoptionVersions(".", version);
-	const updates = getChangelogs().map((path) => ({ path, content: prepareAdoptedChangelog(readFileSync(path, "utf8"), version) }));
-	if (updates.length === 0) throw new Error("No changelogs found for release adoption.");
+	const updates = preparedChangelogs(version);
 	return executeReleaseMutation({ phase: "adopt", sha: preflightSha }, getReleaseSource, () => {
 		console.log(`Adopting prepared version ${version} without another version bump...`);
 		for (const update of updates) writeFileSync(update.path, update.content);
@@ -454,9 +436,10 @@ function prepareReleaseRepair() {
 		throw new Error(`Original release commit ${originalReleaseSha} is not an ancestor of HEAD; refusing release repair.`);
 	}
 
+	const updates = preparedChangelogs(version);
 	return executeReleaseMutation({ phase: "repair", sha: preflightSha }, getReleaseSource, () => {
 		console.log(`Repairing prepared version ${version} without another version bump...`);
-		foldUnreleasedIntoPreparedVersion(version);
+		for (const update of updates) writeFileSync(update.path, update.content);
 		console.log();
 
 		finishPreparedRelease(`Repair release v${version}`, preflightSha);
@@ -480,6 +463,7 @@ function promoteRelease(versionArg) {
 	const version = versionArg ?? getVersion();
 	const tag = `v${version}`;
 
+	assertReleaseOpen(run("git rev-parse origin/main", { silent: true }).trim());
 	const existingLocalTag = hasLocalTag(tag);
 
 	const releaseSha = findReleaseCandidateSha(version, true, { fetch: false });
@@ -490,6 +474,9 @@ function promoteRelease(versionArg) {
 		);
 	}
 	console.log(`  Release candidate: ${releaseSha}`);
+	releaseNotesAt(releaseSha, version);
+	const baseSha = run(`git rev-parse ${shellQuote(`${releaseSha}^`)}`, { silent: true }).trim();
+	requireGreenMainCi(baseSha);
 	if (existingLocalTag) {
 		const taggedSha = run(`git rev-parse ${shellQuote(`${tag}^{commit}`)}`, { silent: true }).trim();
 		if (taggedSha !== releaseSha) throw new Error(`Existing ${tag} does not name release candidate ${releaseSha}.`);
@@ -542,7 +529,7 @@ function printReleaseStatus() {
 		published: remoteTag === "" ? undefined : isReleasePublished(repo, tag),
 	});
 	console.log(`\nRelease phase: ${phase}\n${plain}\n`);
-	console.log(JSON.stringify({ version, repo, sha, phase, workingTree: run("git status --porcelain", { silent: true }).trim(), remoteTag }, null, 2));
+	console.log(JSON.stringify({ version, repo, sha, phase, held: releaseHeldAt(sha), workingTree: run("git status --porcelain", { silent: true }).trim(), remoteTag }, null, 2));
 }
 
 // Main flow

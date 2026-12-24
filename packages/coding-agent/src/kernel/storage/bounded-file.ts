@@ -131,7 +131,8 @@ function assertOpenedPathVersion(
 	}
 }
 
-function assertStableReadVersion(
+/** Require the original revision on both the open handle and its current directory entry. */
+export function assertStableReadVersion(
 	before: Stats | BigIntStats,
 	openedAfter: Stats | BigIntStats,
 	pathAfter: Stats | BigIntStats | undefined,

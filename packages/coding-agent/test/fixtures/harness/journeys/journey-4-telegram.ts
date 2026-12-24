@@ -894,8 +894,8 @@ export async function runJourney4TelegramOwnerPhase(world: HarnessWorld): Promis
 				check: (request) => {
 					const results = latestBatchResults(request);
 					const text = (toolName: string) => results.find((result) => result.toolName === toolName)?.text ?? "";
-					expect(text("goal"), "a standing grant is the terminal's").toContain(
-						`Refused: goal grant_edge records a standing edge grant, ${refusedTail}`,
+					expect(text("goal"), "a cited session grant is the terminal's").toContain(
+						`Refused: goal grant_edge records a session edge grant, ${refusedTail}`,
 					);
 					// The model's context may shorten the path to its `p/<name>` alias: the file name identifies it, the reason
 					// and the refusal are exact.

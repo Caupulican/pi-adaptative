@@ -88,12 +88,12 @@ test("a changed or missing CI revision, or branch switch, prevents every mutatio
 	}
 });
 
-test("prepare, repair and adoption all fence mutations on the preflight revision and reject red main CI", () => {
+test("prepare, repair and adoption all fence mutations on the preflight revision and require green main CI", () => {
 	const release = readFileSync(new URL("./release.mjs", import.meta.url), "utf8");
 	const recovery = readFileSync(new URL("./release-recovery.mjs", import.meta.url), "utf8");
 	assert.equal((release.match(/const preflightSha = preflight\(/g) ?? []).length, 3);
-	assert.match(release, /const source = getReleaseSource\(\);\s*rejectRedMainCi\(source\.sha\);\s*[\s\S]*?return source\.sha;/);
-	assert.match(release, /const decision = mainCiGateDecision\(runs, sha\);\s*if \(decision\.verdict === "red"\)/);
+	assert.match(release, /const source = getReleaseSource\(\);\s*assertReleaseOpen\(source\.sha\);\s*requireGreenMainCi\(source\.sha\);\s*[\s\S]*?return source\.sha;/);
+	assert.match(release, /const decision = mainCiGateDecision\(runs, sha\);\s*if \(decision\.verdict !== "green"\)/);
 	assert.match(recovery, /assertReleaseSourceIdentity\(checkpoint\.sha, readSource\(\)\);/);
 });
 

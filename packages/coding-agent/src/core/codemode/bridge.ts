@@ -3,17 +3,18 @@
  */
 
 import type { ImageContent } from "@caupulican/pi-ai";
+import { LEGACY_GOAL_TOOL_NAME } from "../../kernel/tool-contracts/goal-tool-names.ts";
 import type {
 	NestedCallOutcome as BaseNestedCallOutcome,
 	NestedCallHost,
 	StartedNestedCall,
 } from "../../kernel/tool-contracts/nested-tool-call-contracts.ts";
 import type { ToolOutputFidelity } from "../../kernel/tool-contracts/output-fidelity-contracts.ts";
-import { shellWord } from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { createAssignBatchBinder } from "../../kernel/tool-contracts/tool-helper-contracts.ts";
 import { formatSize, truncateHead } from "../../kernel/utils/truncate.ts";
 import { SELF_COMPACT_TOOL_NAME } from "../compaction/self-compaction.ts";
 import { startNestedCallViaPort } from "../execution/runtime-ports.ts";
+import { PendingGoalEvidence, producingCommand, pythonCallLanguage } from "../goals/command-evidence.ts";
 
 type NestedCallOutcome = BaseNestedCallOutcome<ToolOutputFidelity>;
 
@@ -95,46 +96,6 @@ function normalizeSearchOptions(raw: unknown): CodeModeSearchInput {
 	};
 }
 
-function traceEvidenceOf(
-	toolName: string,
-	args: Readonly<Record<string, unknown>> | undefined,
-	outcome: NestedCallOutcome | undefined,
-): CodeModeTraceEvidence | undefined {
-	if (toolName !== "bash" && toolName !== "python" && toolName !== "run_process") return undefined;
-	let command: string | undefined;
-	let pythonLang: "python" | "python-file" | undefined;
-	if (args) {
-		if (toolName === "bash" && typeof args.command === "string") {
-			command = args.command.slice(0, 1024);
-		} else if (toolName === "python") {
-			if (typeof args.code === "string") {
-				command = args.code.slice(0, 1024);
-				pythonLang = "python";
-			} else if (typeof args.scriptPath === "string") {
-				command = args.scriptPath.slice(0, 1024);
-				pythonLang = "python-file";
-			}
-		} else if (toolName === "run_process" && typeof args.executable === "string" && args.executable.length > 0) {
-			const rawArgs = args.args;
-			if (
-				rawArgs === undefined ||
-				(Array.isArray(rawArgs) && rawArgs.every((item): item is string => typeof item === "string"))
-			) {
-				command = [shellWord(args.executable), ...((rawArgs ?? []) as string[]).map(shellWord)]
-					.join(" ")
-					.slice(0, 1024);
-			}
-		}
-	}
-	const evidence: CodeModeTraceEvidence = {
-		...(command !== undefined && command.length > 0 ? { command } : {}),
-		...(pythonLang !== undefined ? { pythonLang } : {}),
-		...(outcome?.piVerification !== undefined ? { piVerification: outcome.piVerification } : {}),
-		...(outcome?.outputExcerpt !== undefined ? { outputExcerpt: outcome.outputExcerpt } : {}),
-	};
-	return Object.keys(evidence).length > 0 ? evidence : undefined;
-}
-
 function createToolsObject(
 	bindings: ReturnType<typeof resolveCodeModeToolBindings>,
 	grantedMap: ReadonlyMap<string, CodeModeSourceTool>,
@@ -195,6 +156,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 	const runAbort = new AbortController();
 	const runSignal = options.signal ? AbortSignal.any([options.signal, runAbort.signal]) : runAbort.signal;
 	const ledger = new CodeModeLedger(options.onProgress);
+	const pending = grantedMap.has(LEGACY_GOAL_TOOL_NAME) ? new PendingGoalEvidence() : undefined;
 	const scheduler = new CodeModeScheduler();
 	const bindAssignBatch = createAssignBatchBinder();
 	const inflight = new Set<Promise<void>>();
@@ -231,7 +193,17 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 		callTimedOut: boolean,
 		args?: Readonly<Record<string, unknown>>,
 	): unknown => {
-		const evidence = traceEvidenceOf(toolName, args, outcome);
+		const call = { name: toolName, arguments: args };
+		const command = pending ? pending.record(n, call) : producingCommand(call);
+		const evidence =
+			toolName === "bash" || toolName === "python" || toolName === "run_process"
+				? {
+						command,
+						pythonLang: command === undefined ? undefined : pythonCallLanguage(call),
+						piVerification: outcome.piVerification,
+						outputExcerpt: outcome.outputExcerpt,
+					}
+				: undefined;
 		if (outcome.status === "ok") {
 			if (outcome.terminate === true && outcome.handoff === "resume_after_idle") {
 				resumeAfterIdleText = outcome.text;
@@ -315,6 +287,24 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 					startedCallMs,
 					"self_compact with note_to_self inside execute must be the sole statement with a literal note_to_self and no sibling tool calls.",
 				);
+			}
+			pending?.record(n, { name: toolName, arguments: rawRecord });
+			if (
+				toolName === LEGACY_GOAL_TOOL_NAME &&
+				rawRecord.action === "add_evidence" &&
+				(rawRecord.kind === "tool" || rawRecord.kind === "test") &&
+				typeof rawRecord.uri === "string"
+			) {
+				// Register all synchronously launched siblings, including a later member of Promise.all.
+				await Promise.resolve();
+				const receipt = pending?.find(options.parentToolCallId, rawRecord.uri);
+				if (receipt) {
+					// A thrown script error strips verification details from the parent. Return the retry instruction
+					// and keep the producer's bounded receipt for the normal branch resolver.
+					const reason = `No evidence recorded. After execute returns, retry goal add_evidence with uri ${receipt} only if retained in its trace.`;
+					ledger.recordSettlement(n, toolName, "refused", startedCallMs, reason);
+					return reason;
+				}
 			}
 			const callTimeout = new AbortController();
 			const callTimer = setTimeout(() => {

@@ -39,19 +39,22 @@ export function sortReleaseTags(tags) {
  * top-level bullet with its continuation lines, or a bare paragraph under a heading.
  */
 export function parseUnreleased(text) {
-	const lines = text.split(/\r?\n/);
-	const start = lines.findIndex((line) => /^## \[Unreleased\]/i.test(line));
+	return parseChangelogSection(sectionBody(text, "Unreleased"));
+}
+
+function parseChangelogSection(body) {
 	const sections = Object.fromEntries(CHANGELOG_SECTIONS.map((name) => [name, []]));
-	if (start === -1) return { found: false, sections };
-	let end = lines.findIndex((line, index) => index > start && /^## \[/.test(line));
-	if (end === -1) end = lines.length;
 	let current;
 	let entry;
 	const flush = () => {
-		if (entry !== undefined && current !== undefined) sections[current].push(entry.join("\n").trim());
+		if (entry !== undefined && current !== undefined) {
+			const note = entry.join("\n").trim();
+			if (/[\p{L}\p{N}].*[\p{L}\p{N}]/su.test(note) && !/^(?:tbd|todo|placeholder|coming soon|no changes(?: yet)?)[.\s]*$/iu.test(note))
+				sections[current].push(note);
+		}
 		entry = undefined;
 	};
-	for (const line of lines.slice(start + 1, end)) {
+	for (const line of (body ?? "").replace(/<!--[\s\S]*?-->/g, "").split(/\r?\n/)) {
 		const heading = /^###\s+(.+?)\s*$/.exec(line);
 		if (heading) {
 			flush();
@@ -73,20 +76,39 @@ export function parseUnreleased(text) {
 		}
 	}
 	flush();
-	return { found: true, sections };
+	return { found: body !== undefined, sections };
 }
 
 /** Text of `## [version]` up to the next `## [` heading, or "" when the changelog has no such section. */
 export function extractVersionSection(text, version) {
+	return sectionBody(text, version) ?? "";
+}
+
+function sectionBody(text, version) {
 	const lines = text.split(/\r?\n/);
-	const start = lines.findIndex((line) => line.startsWith(`## [${version}]`));
-	if (start === -1) return "";
+	const heading = `## [${version}]`.toLowerCase();
+	const start = lines.findIndex((line) => line.slice(0, heading.length).toLowerCase() === heading);
+	if (start === -1) return undefined;
 	let end = lines.findIndex((line, index) => index > start && line.startsWith("## ["));
 	if (end === -1) end = lines.length;
 	return lines
 		.slice(start + 1, end)
 		.join("\n")
 		.trim();
+}
+
+/** A heading alone cannot supply release notes. Keep the package headings only when several contribute. */
+export function releaseNotes(changelogs, version) {
+	const sections = [];
+	for (const { path, content } of changelogs) {
+		if (version === "Unreleased" && !/^## \[Unreleased\][ \t]*\r?$/m.test(content))
+			throw new Error(`${path} has no "## [Unreleased]" section. Add one before releasing.`);
+		const body = extractVersionSection(content, version);
+		if (countEntries([parseChangelogSection(body)]).total)
+			sections.push({ name: path.split("/")[1], body });
+	}
+	if (!sections.length) throw new Error(`No changelog entries for [${version}] in any package. Release blocked.`);
+	return sections.map(({ name, body }) => sections.length > 1 ? `## ${name}\n\n${body}` : body).join("\n\n");
 }
 
 /** Entry counts over every package changelog: `{ total, breaking, perSection }`. */
@@ -104,15 +126,28 @@ export function isStewardOff(value) {
 	return (value ?? "").trim().toLowerCase() === "off";
 }
 
+function check(id, ok, passed, failed) {
+	return { id, ok, reason: ok ? passed : failed };
+}
+
+function releaseOpenCheck(held) {
+	return check(
+		"release_open",
+		held === false,
+		"no active release hold",
+		held ? "RELEASE_BLOCKERS.md lists unresolved items" : "the release hold could not be checked",
+	);
+}
+
 /**
  * The eligibility rules of a dispatch, in order. Every rule is evaluated so the summary shows the whole
  * picture; a rule whose fact could not be read fails closed. `release` needs all of them, `wouldRelease` all
  * but the mode (a dry run previews exactly the decision a live run would take).
  */
 export function evaluateRules(facts) {
-	const check = (id, ok, passed, failed) => ({ id, ok, reason: ok ? passed : failed });
 	const ci = facts.tipCi;
 	const checks = [
+		releaseOpenCheck(facts.held),
 		check(
 			"main_tip",
 			facts.ref === "refs/heads/main" && facts.mainTip !== undefined && facts.sha === facts.mainTip,
@@ -242,15 +277,19 @@ export function baseTarget(breakingEntries) {
 
 /** The tag path's rules: the owner pushed a tag; nothing here dispatches anything. */
 export function evaluateTagRules(facts) {
-	const check = (id, ok, passed, failed) => ({ id, ok, reason: ok ? passed : failed });
+	const format = check(
+		"tag_format",
+		parseTag(facts.tag) !== undefined,
+		`${facts.tag} is a vX.Y.Z tag`,
+		`${facts.tag} is not a vX.Y.Z release tag`,
+	);
+	const open = releaseOpenCheck(facts.held);
+	const blocked = !format.ok ? format : !open.ok ? open : undefined;
+	if (blocked) return { valid: false, checks: [blocked], reasons: [blocked.reason] };
 	const tagVersion = facts.tag.slice(1);
 	const checks = [
-		check(
-			"tag_format",
-			parseTag(facts.tag) !== undefined,
-			`${facts.tag} is a vX.Y.Z tag`,
-			`${facts.tag} is not a vX.Y.Z release tag`,
-		),
+		format,
+		open,
 		check(
 			"version_matches",
 			facts.packageVersion === tagVersion,
@@ -266,8 +305,8 @@ export function evaluateTagRules(facts) {
 		check(
 			"changelog_section",
 			typeof facts.section === "string" && facts.section.length > 0,
-			`the coding-agent changelog has a [${tagVersion}] section`,
-			`the coding-agent changelog has no [${tagVersion}] section at the tagged commit`,
+			`the package changelogs have notes for [${tagVersion}]`,
+			`the package changelogs have no readable notes for [${tagVersion}] at the tagged commit`,
 		),
 		check(
 			"not_already_released",

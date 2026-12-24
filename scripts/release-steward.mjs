@@ -19,7 +19,7 @@
  * RELEASE_STEWARD_MODEL_TOKEN; the workflow token is never sent to a model endpoint.
  */
 import { execFileSync } from "node:child_process";
-import { appendFileSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -27,7 +27,6 @@ import {
 	countEntries,
 	evaluateRules,
 	evaluateTagRules,
-	extractVersionSection,
 	isStewardOff,
 	NON_BREAKING_SECTIONS,
 	parseBreakingVerdict,
@@ -36,13 +35,13 @@ import {
 	validateNotes,
 	verifiedBreakingEvidence,
 } from "./release-steward-rules.mjs";
-import { decisiveRun, matchesReleaseCandidateSubject, releaseCandidateSubjects } from "./release-staging.mjs";
+import { ReleaseHoldError, releaseHeldAt, releaseNotesAt } from "./release-readiness.mjs";
+import { decisiveRun, getChangelogs, matchesReleaseCandidateSubject, releaseCandidateSubjects } from "./release-staging.mjs";
 
 const NOTES_MARKER = "<!-- release-steward:summary -->";
 const MODEL_TIMEOUT_MS = 60_000;
 const MAX_ENTRY_CHARS = 500;
 const MAX_MODEL_INPUT_CHARS = 20_000;
-const CHANGELOG_FILE = "packages/coding-agent/CHANGELOG.md";
 
 const summaryLines = [];
 const summary = (line = "") => summaryLines.push(line);
@@ -142,19 +141,6 @@ async function askModel(config, system, user, maxTokens) {
 	}
 }
 
-function readChangelogs() {
-	return readdirSync("packages", { withFileTypes: true })
-		.filter((entry) => entry.isDirectory())
-		.map((entry) => join("packages", entry.name, "CHANGELOG.md"))
-		.flatMap((path) => {
-			try {
-				return [{ path, parsed: parseUnreleased(readFileSync(path, "utf8")) }];
-			} catch {
-				return [];
-			}
-		});
-}
-
 /** J1 input: the entries of Added, Changed and Fixed, each cut to a bounded length, whole entries only. */
 function breakingQuestionInput(parsedChangelogs) {
 	const lines = [];
@@ -244,7 +230,7 @@ async function decide() {
 		),
 	);
 
-	const changelogs = readChangelogs();
+	const changelogs = getChangelogs().map((path) => ({ path, parsed: parseUnreleased(readFileSync(path, "utf8")) }));
 	const parsed = changelogs.map((entry) => entry.parsed);
 	for (const entry of changelogs) {
 		if (!entry.parsed.found)
@@ -277,6 +263,7 @@ async function decide() {
 		ref: process.env.GITHUB_REF,
 		sha,
 		mainTip,
+		held: safe("release hold", () => releaseHeldAt(sha)),
 		inputMode,
 		tipCi,
 		activeRuns,
@@ -359,9 +346,19 @@ function tagFacts(repo, tag) {
 		}
 	};
 	const version = tag.slice(1);
+	let section;
+	try {
+		section = releaseNotesAt(tag, version);
+	} catch (error) {
+		// A hold stops before inspecting the changelog or consulting GitHub.
+		if (error instanceof ReleaseHoldError) return { tag, held: error.held };
+		// Missing or unreadable notes fail the changelog rule below.
+	}
 	const commit = read(() => git("rev-parse", `${tag}^{commit}`).trim());
 	return {
 		tag,
+		held: false,
+		section,
 		packageVersion: read(() => JSON.parse(git("show", `${tag}:packages/ai/package.json`)).version),
 		subjectMatches: read(() => {
 			const subject = git("log", "-1", "--format=%s", commit).trim();
@@ -371,7 +368,6 @@ function tagFacts(repo, tag) {
 			git("merge-base", "--is-ancestor", commit, "origin/main");
 			return true;
 		}),
-		section: read(() => extractVersionSection(git("show", `${tag}:${CHANGELOG_FILE}`), version)),
 		alreadyReleased: releasePublished(repo, tag),
 	};
 }
@@ -437,12 +433,7 @@ async function writeNotes() {
 		flushSummary();
 		return 0;
 	}
-	const section = extractVersionSection(git("show", `${tag}:${CHANGELOG_FILE}`), version);
-	if (section.length === 0) {
-		summary(`The coding-agent changelog has no [${version}] section at ${tag}; the release body is unchanged.`);
-		flushSummary();
-		return 0;
-	}
+	const section = releaseNotesAt(tag, version);
 	const config = modelConfig();
 	if (config.reason !== undefined) {
 		summary(

@@ -61,8 +61,7 @@ export class SessionRoutines {
 		/** The session's watches as its goal's continuation reads them (`GoalWatchFacts`); none until the runtime is built. */
 		goals: {
 			boundTo: (goalId: string) => this.runtime?.goalWatches.boundTo(goalId) ?? [],
-			anyLive: () => this.runtime?.goalWatches.anyLive() ?? false,
-			liveRemainingMs: () => this.runtime?.goalWatches.liveRemainingMs?.(),
+			unboundRemainingMs: () => this.runtime?.goalWatches.unboundRemainingMs(),
 			waitsOutside: (state: GoalState) => this.runtime?.goalWatches.waitsOutside(state) ?? [],
 		} satisfies GoalWatchFacts,
 		subscribe: (listener: () => void): (() => void) => {

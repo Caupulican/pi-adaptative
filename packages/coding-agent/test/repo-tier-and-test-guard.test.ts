@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { collectEdgeGrants } from "../src/core/autonomy/edge-policy.ts";
+import { classifyOutwardEdgeOperations, collectEdgeGrants, EDGE_CLASSES } from "../src/core/autonomy/edge-policy.ts";
 import { LocalTestPermission, localTestInstruction } from "../src/core/autonomy/local-test-permission.ts";
 import {
 	classifyTier1BoundaryOperations,
@@ -12,15 +12,27 @@ import {
 } from "../src/core/autonomy/repo-tier-policy.ts";
 import { classifyTestExecutionCommand, enforceLocalTestOnDemand } from "../src/core/autonomy/test-execution-guard.ts";
 import { FooterDataProvider } from "../src/core/footer-data-provider.ts";
+import { resolveSessionUserEvidence } from "../src/core/goals/session-goal-evidence.ts";
+import {
+	edgeRecordsOnBranch,
+	enforceSessionEdge,
+	recordEdgeGrant,
+	recordEdgeRevoke,
+	type SessionEdgeDeps,
+	standingEdgeGrants,
+	visibleEdgeGrants,
+} from "../src/core/orchestration/agent-session-edge.ts";
 import { normalizeOwnerRule } from "../src/core/project-rules/durable-owner-rules.ts";
 import { ownerTypedText } from "../src/core/security/owner-paste-boundary.ts";
 import { resolveEdgeSettings } from "../src/core/settings/autonomy-edge-settings.ts";
 import { findDirectoryProfileRoot } from "../src/core/settings/settings-rules.ts";
+import { createGoalToolDefinition } from "../src/core/tools/goal.ts";
 import { OwnerInputLedger, stampOwnerInput } from "../src/kernel/owner-input-ledger.ts";
 import { findRepositoryGitPaths } from "../src/kernel/path-scope.ts";
 
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import { MAX_TOOL_FAILURE_DIAGNOSTIC_CHARS } from "../src/kernel/tool-failure-memory.ts";
 import type { TurnOriginRecord } from "../src/kernel/turn-origin-stamp.ts";
 
 describe("repo-tier two-tier approval policy", () => {
@@ -120,6 +132,32 @@ describe("repo-tier two-tier approval policy", () => {
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
+	});
+
+	it.each([
+		["git -C work -c a.b=c push --force origin main", "git.publish"],
+		["npm --registry example publish", "package.publish"],
+		["yarn workspace web publish", "package.publish"],
+		["cargo +stable publish", "package.publish"],
+		["docker --context local image push item", "package.publish"],
+		["docker buildx build --push -t example/item .", "package.publish"],
+		["docker buildx build --push=true .", "package.publish"],
+		["twine -r repo upload dist", "package.publish"],
+	])("identifies the approval class of %s at both boundaries", (command, expected) => {
+		const cwd = join(homedir(), "projects/demo");
+		const input = { toolName: "bash", args: { command }, cwd, scopeCwd: cwd };
+		for (const operations of [
+			classifyTier1BoundaryOperations({ ...input, repoTier: "personal" }),
+			classifyOutwardEdgeOperations(input),
+		])
+			expect(operations.map((operation) => operation.class)).toContain(expected);
+	});
+
+	it("allows a local build with image publication disabled", () => {
+		const cwd = join(homedir(), "projects/demo");
+		const input = { toolName: "bash", args: { command: "docker buildx build --push=false ." }, cwd, scopeCwd: cwd };
+		expect(classifyTier1BoundaryOperations({ ...input, repoTier: "personal" })).toEqual([]);
+		expect(classifyOutwardEdgeOperations(input)).toEqual([]);
 	});
 
 	it("keeps universal Tier 1 gated on personal repos while allowing ordinary Tier 2 work", () => {
@@ -698,6 +736,72 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			() => collectEdgeGrants([], ["git.publish"]),
 		);
 		expect(result).toBeUndefined();
+	});
+
+	it("records a release edit approval from chat after a denial and lets the owner revoke it", async () => {
+		const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()));
+		const deps: SessionEdgeDeps = {
+			getCwd: () => process.cwd(),
+			getRepoTier: () => "personal",
+			getBranch: () => manager.getBranch(),
+			getEdgeRecords: () => edgeRecordsOnBranch(manager),
+			getSettingsAllow: () => EDGE_CLASSES,
+			appendCustomEntry: (type, data) => manager.appendCustomEntry(type, data),
+			standing: { asksOwnerLive: false },
+		};
+		const edit = (gh = "gh") =>
+			enforceSessionEdge(
+				deps,
+				"bash",
+				{ command: `${gh} release edit v1.2.3 --notes-file notes.md` },
+				undefined,
+				undefined,
+			);
+		for (const gh of ["gh", "gh -R owner/project", "gh --repo owner/project"]) {
+			const blocked = await edit(gh);
+			expect(blocked?.failureCode).toBe("owner_authorization_required");
+			expect(blocked?.reason?.slice(0, MAX_TOOL_FAILURE_DIAGNOSTIC_CHARS / 2)).toContain(
+				'goal({ action: "grant_edge", edgeClass: "package.publish", quote: "<complete owner message>" })',
+			);
+		}
+		expect(visibleEdgeGrants(deps, "terminal")).toEqual([]);
+		const words = "Yes, update the release notes for v1.2.3.";
+		const messageEntryId = manager.appendMessage({ role: "user", content: words, timestamp: 1 });
+		const goal = createGoalToolDefinition({
+			getGoalState: () => undefined,
+			saveGoalState: () => {
+				throw new Error("An approval does not start a goal");
+			},
+			admitRequirementCheck: () => undefined,
+			resolveUserEvidence: (quote) => resolveSessionUserEvidence(manager, quote),
+			grantEdge: (grant) => recordEdgeGrant(deps, grant.class, "instructions", grant),
+		});
+		const approve = (quote: string) =>
+			goal.execute(
+				"approve",
+				{ action: "grant_edge", edgeClass: "package.publish", quote },
+				undefined,
+				undefined,
+				{} as Parameters<typeof goal.execute>[4],
+			);
+		expect((await approve("Yes")).isError).toBe(true);
+		expect((await edit())?.block).toBe(true);
+		expect((await approve(words)).details).toMatchObject({ applied: true, messageEntryId });
+		const inbound: SessionEdgeDeps = {
+			...deps,
+			getRunOrigin: () => ({ v: 1, k: "inbound-channel", thirdParty: true }),
+		};
+		expect(visibleEdgeGrants(inbound, "terminal")).toMatchObject([
+			{ class: "package.publish", source: "instructions" },
+		]);
+		expect(visibleEdgeGrants(inbound, "run")).toEqual([]);
+		expect(standingEdgeGrants(deps)).toEqual([]);
+		expect(await edit()).toBeUndefined();
+		expect(recordEdgeRevoke(deps, "package.publish", "other-scope")).toBe(false);
+		expect(recordEdgeRevoke(deps, "package.publish")).toBe(true);
+		expect(visibleEdgeGrants(deps, "terminal")).toEqual([]);
+		expect((await edit())?.block).toBe(true);
+		expect(recordEdgeRevoke(deps, "package.publish")).toBe(false);
 	});
 
 	it("does not mint durable fast-pace rules without validation context or explicit fast-pace directive", () => {

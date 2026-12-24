@@ -347,15 +347,36 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 		}
 		writer.exec("UPDATE observed SET value='after disposal'");
 		expect(observed()).toEqual([{ id: 1, value: "after disposal" }]);
+		reader.close();
+		reader = undefined;
+		writer.exec("PRAGMA journal_mode=WAL");
+		expect(writer.prepare("PRAGMA journal_mode=DELETE").get()).toEqual({ journal_mode: "delete" });
 		writer.exec("PRAGMA query_only=ON");
 	} finally {
 		reader?.close();
 		writer.close();
 	}
 	{
+		// Windows publishes a closed SQLite checkpoint by copying its bytes to an independent inode.
+		const checkpoint = world.io.peekFile(statePath);
+		if (!checkpoint) throw new Error("The closed SQLite checkpoint has no bytes.");
+		const copiedPath = projectPath("state-copy.db");
+		world.io.copyFileSync(statePath, copiedPath);
+		expect(world.io.peekIdentity(copiedPath)).not.toBe(world.io.peekIdentity(statePath));
 		using reopened = new sqlite.DatabaseSync(statePath);
 		expect(reopened.prepare("PRAGMA query_only").get(), "a reopened file starts writable").toEqual({ query_only: 0 });
 		reopened.exec("DELETE FROM observed");
+		using copied = new sqlite.DatabaseSync(copiedPath);
+		expect(copied.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+		expect(copied.prepare("SELECT * FROM observed").all()).toEqual([{ id: 1, value: "after disposal" }]);
+		copied.exec("INSERT INTO observed(id) VALUES(2)");
+		expect(reopened.prepare("SELECT * FROM observed").all(), "the copy owns its writes").toEqual([]);
+		const truncatedPath = projectPath("state-truncated.db");
+		world.io.writeFileSync(truncatedPath, checkpoint.slice(0, -1));
+		expect(() => {
+			using truncated = new sqlite.DatabaseSync(truncatedPath, { readOnly: true });
+			truncated.prepare("SELECT * FROM observed").all();
+		}, "a partial copy cannot recover the checkpoint").toThrow(/no such table|not a database/i);
 	}
 	let sessionManager: SessionManager | undefined;
 	const ownerSourceId = (): string => {

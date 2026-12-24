@@ -1,8 +1,10 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getModel } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
+import { readAccountingProjection } from "../src/core/cost/accounting-history.ts";
+import { SPAWNED_USAGE_CUSTOM_TYPE } from "../src/core/cost/usage-records.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionRuntimeAdmissionController } from "../src/core/session-runtime-admission-controller.ts";
@@ -15,15 +17,18 @@ import {
 	watchSessionActivation,
 } from "../src/core/session-shutdown.ts";
 import { SettingsManager } from "../src/core/settings/settings-manager.ts";
+import { stateFile } from "../src/core/storage/agent-paths.ts";
 import { AuthStorage } from "../src/core/storage/auth-storage.ts";
+import { openSqliteStore, SessionUsageLedger } from "../src/core/storage/sqlite-store.ts";
 import { RuntimeGenerationAdmission } from "../src/core/util/runtime-generation-admission.ts";
 import { orchestrationHomeHoldsSession } from "../src/kernel/session/session-bundle-lifecycle.ts";
-import { ownerOrchestrationHome } from "../src/kernel/session/session-bundle-paths.ts";
+import { ownerOrchestrationHome, ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
+import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import { createEmptyUsage } from "../src/kernel/usage.ts";
+import { sha256Hex } from "../src/kernel/utils/sha256.ts";
 import { SIGNAL_SHUTDOWN_DEADLINE_MS } from "../src/modes/interactive/signal-lifecycle.ts";
 
-it("still reports the worker settlement failure after the independent producer grace expires", async () => {
-	const cwd = mkdtempSync(join(tmpdir(), "pi-shutdown-fixture-"));
-	const agentDir = join(cwd, "agent");
+async function createShutdownSession(cwd: string, agentDir: string, sessionManager?: SessionManager) {
 	const settingsManager = SettingsManager.inMemory({
 		memorySystem: "okf",
 		systemOne: { enabled: false },
@@ -41,16 +46,77 @@ it("still reports the worker settlement failure after the independent producer g
 		noThemes: true,
 		noContextFiles: true,
 	});
+	await resourceLoader.reload();
+	return createAgentSession({
+		cwd,
+		agentDir,
+		sessionManager,
+		settingsManager,
+		resourceLoader,
+		model: getModel("openai", "gpt-4.1"),
+		authStorage: AuthStorage.inMemory({ openai: { type: "api_key", key: "synthetic-shutdown-fixture" } }),
+	});
+}
+
+it("reconciles a charge persisted by memory shutdown after the session stops accepting work", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-shutdown-usage-"));
+	const agentDir = join(cwd, "agent");
 	try {
-		await resourceLoader.reload();
-		const { session } = await createAgentSession({
-			cwd,
-			agentDir,
-			settingsManager,
-			resourceLoader,
-			model: getModel("openai", "gpt-4.1"),
-			authStorage: AuthStorage.inMemory({ openai: { type: "api_key", key: "synthetic-shutdown-fixture" } }),
-		});
+		const manager = SessionManager.create(cwd, ownerSessionStorageRoots(agentDir), join(cwd, "sessions"));
+		manager.appendMessage({ role: "user", content: "Shutdown fixture", timestamp: Date.now() });
+		manager.flushBufferedEntries();
+		const file = manager.getSessionFile()!;
+		const { session } = await createShutdownSession(cwd, agentDir, manager);
+		try {
+			session.getSessionStats();
+			await vi.waitFor(
+				() => {
+					expect(session.getDurableCumulativeUsage()).toMatchObject({ settled: true, usage: { totalTokens: 0 } });
+				},
+				{ timeout: 5_000 },
+			);
+			expect(await readAccountingProjection(file, { exactSource: true })).toBeUndefined();
+			const memory = session["_memory"];
+			const shutdown = memory.shutdown.bind(memory);
+			vi.spyOn(memory, "shutdown").mockImplementation(async () => {
+				await shutdown();
+				expect(session["_disposed"]).toBe(true);
+				const usage = createEmptyUsage();
+				usage.input = usage.totalTokens = 17;
+				usage.cost.input = usage.cost.total = 0.25;
+				manager.appendCustomEntry(SPAWNED_USAGE_CUSTOM_TYPE, { reportId: "shutdown-charge", usage });
+				manager.flushBufferedEntries();
+			});
+		} finally {
+			await session.disposeAndWait();
+		}
+		const bytes = readFileSync(file);
+		const projection = await readAccountingProjection(file, { exactSource: true });
+		expect(projection?.source).toEqual({ path: file, size: bytes.length, sha256: sha256Hex(bytes) });
+		const store = openSqliteStore({ databasePath: stateFile(agentDir, "session-usage-ledger.sqlite") });
+		try {
+			const ledger = new SessionUsageLedger(store.database);
+			expect(ledger.getSessionSource(file)).toMatchObject({
+				sessionId: manager.getSessionId(),
+				sourceSize: bytes.length,
+				complete: true,
+			});
+			expect(
+				store.database.prepare("SELECT event_id, total_tokens, spawned_cost FROM session_usage_ledger").all(),
+			).toEqual([{ event_id: "spawned:shutdown-charge", total_tokens: 17, spawned_cost: 0.25 }]);
+		} finally {
+			store.close();
+		}
+	} finally {
+		rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+	}
+});
+
+it("still reports the worker settlement failure after the independent producer grace expires", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-shutdown-fixture-"));
+	const agentDir = join(cwd, "agent");
+	try {
+		const { session } = await createShutdownSession(cwd, agentDir);
 		const workerSettlement = Promise.withResolvers<void>();
 		const ledger = session["_providerAdmissionLedger"];
 		const memory = session["_memory"];

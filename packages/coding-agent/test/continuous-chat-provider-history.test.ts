@@ -1428,7 +1428,7 @@ describe("B1–B5 regressions", () => {
 		expect(rebuilds2.at(-1)).toContain("history_token_limit=");
 	});
 
-	it("removes # Compactions from foreground system prompt and preserves compaction instructions", async () => {
+	it("separates foreground handoffs from standalone compaction tasks and preserves the shared view format", async () => {
 		const {
 			CONTINUOUS_CHAT_COMPACTION_INSTRUCTIONS,
 			CONTINUOUS_CHAT_COMPACTION_SYSTEM_PROMPT,
@@ -1436,7 +1436,12 @@ describe("B1–B5 regressions", () => {
 		} = await import("../src/core/memory/continuous-chat-prompt.ts");
 		expect(CONTINUOUS_CHAT_SYSTEM_PROMPT).not.toContain("\n# Compactions");
 		expect(CONTINUOUS_CHAT_SYSTEM_PROMPT).toContain("Unless a user message begins with '# Compactions'");
+		expect(CONTINUOUS_CHAT_SYSTEM_PROMPT).toContain("On a worker handoff, assess the result");
+		expect(CONTINUOUS_CHAT_SYSTEM_PROMPT).not.toContain("You write Pi's memory");
+		expect(CONTINUOUS_CHAT_COMPACTION_SYSTEM_PROMPT).toContain("# The view");
 		expect(CONTINUOUS_CHAT_COMPACTION_SYSTEM_PROMPT).toContain(CONTINUOUS_CHAT_COMPACTION_INSTRUCTIONS);
+		expect(CONTINUOUS_CHAT_COMPACTION_SYSTEM_PROMPT).not.toContain("never output a tree compaction line");
+		expect(CONTINUOUS_CHAT_COMPACTION_SYSTEM_PROMPT).not.toContain("# Turns");
 	});
 
 	it("keeps contiguous ranges live within a turn, resets across beginTurn, and supports bounded backlog catch-up", async () => {

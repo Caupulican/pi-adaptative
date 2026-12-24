@@ -22,7 +22,7 @@ import {
 	ordinaryWorkContinuationRef,
 } from "./orchestration/ordinary-work-policy.ts";
 import { ordinaryCompletionReports } from "./ordinary-work-completions.ts";
-import type { OrdinaryWorkController, OrdinaryWorkRecord } from "./ordinary-work-controller.ts";
+import type { OrdinaryWorkController, OrdinaryWorkEvidence, OrdinaryWorkRecord } from "./ordinary-work-controller.ts";
 import type { CompletionHold } from "./policy-engine/deterministic-gate.ts";
 
 export { findUnansweredOrdinaryContinuation };
@@ -51,6 +51,26 @@ interface ReviewOptions {
 
 function visibleAnswer(message: AssistantMessage | undefined): string {
 	return assistantAnswerTextParts(message).join("\n");
+}
+
+/** A post-handoff reply can otherwise hide work the preceding answer explicitly left open. */
+function earlierAnswersForReview({ entries, ownerInputs }: OrdinaryWorkEvidence, answer: string): string[] {
+	const answers: string[] = [];
+	let remaining = ORDINARY_WORK_EVIDENCE_CHARS - answer.length;
+	const owner = ownerInputs.at(-1)?.entryId;
+	const terminal = answer ? entries.findLastIndex((entry) => entry.type === "message") : entries.length;
+	for (let i = terminal - 1; i >= 0 && remaining > 0; i--) {
+		const entry = entries[i]!;
+		if (entry.id === owner) break;
+		if (entry.type !== "message" || entry.message.role !== "assistant" || entry.message.stopReason !== "stop")
+			continue;
+		const text = visibleAnswer(entry.message);
+		if (!text.trim()) continue;
+		remaining -= text.length + 1;
+		if (remaining < 0) break;
+		answers.push(text);
+	}
+	return answers.reverse();
 }
 
 function summarizeOmittedToolResults(
@@ -82,8 +102,7 @@ export async function reviewOrdinaryWork(
 	const { expected, signal, mayDispatch, warn } = options;
 	if (signal.aborted || !mayDispatch()) return;
 	const evidence = work.evidence(expected);
-	if (!evidence) return;
-	if (findUnansweredOrdinaryContinuation(evidence.entries, expected)) return undefined;
+	if (!evidence || findUnansweredOrdinaryContinuation(evidence.entries, expected)) return;
 	const awaiting = awaitsLaunchedWork(expected);
 	if (expected.status === "waiting" && !awaiting) return;
 	const { reports, fresh } = ordinaryCompletionReports(evidence);
@@ -92,8 +111,8 @@ export async function reviewOrdinaryWork(
 	if (!fresh && ((awaiting && !waitExpired) || options.requireFreshCompletion)) return;
 	const tail = evidence.messages.at(-1);
 	const terminal = tail?.role === "assistant" ? tail : undefined;
-	const answer = !options.missingFinal && terminal?.stopReason === "stop" ? terminal : undefined;
-	const text = visibleAnswer(answer);
+	const text = !options.missingFinal && terminal?.stopReason === "stop" ? visibleAnswer(terminal) : "";
+	const finalAnswerPresent = text.trim().length > 0;
 	if (
 		options.answer &&
 		(!terminal ||
@@ -244,15 +263,13 @@ export async function reviewOrdinaryWork(
 		receiptOffset += receipt.text.length + 1;
 	}
 	if (background.length) receiptParts.push(label, ...background.reverse());
-	const reporting = text.trim() ? work.reportingRequirements() : undefined;
-	if (
-		expected.reason === ORDINARY_REPORTING_RESERVATION &&
-		(!text.trim() || !reporting?.complete || !reporting.requirements.length)
-	) {
+	const reporting = finalAnswerPresent ? work.reportingRequirements() : undefined;
+	if (expected.reason === ORDINARY_REPORTING_RESERVATION && (!reporting?.complete || !reporting.requirements.length)) {
 		work.checkpoint(held, { status: "unverified", reason: "reporting_unverified" });
 		return;
 	}
 	const latestOwner = evidence.ownerInputs.at(-1);
+	const earlierAnswers = earlierAnswersForReview(evidence, text);
 	const projection: OrdinaryWorkStopEvidence = {
 		...(reporting && (!reporting.complete || reporting.requirements.length)
 			? {
@@ -266,12 +283,13 @@ export async function reviewOrdinaryWork(
 			: {}),
 		request: evidence.request,
 		answer: text,
+		...(earlierAnswers.length ? { earlierAnswers } : {}),
 		hasCompleteReceipt: complete.length > 0,
 		receiptSources,
 		hostFacts: {
 			interrupted: expected.reason === "process_interrupted" || terminal?.stopReason === "aborted",
 			terminalStopReason: terminal?.stopReason ?? "missing",
-			finalAnswerPresent: text.trim().length > 0,
+			finalAnswerPresent,
 			foregroundCallsSettled: true,
 			foregroundReceipts: { recorded: resultCount, included: complete.length },
 			backgroundReports: { recorded: reports.length, included: background.length },
@@ -280,9 +298,8 @@ export async function reviewOrdinaryWork(
 		receipts: receiptParts.join("\n"),
 	};
 	const count = options.atRoundCap ? ORDINARY_WORK_MAX_CONTINUATIONS : held.continuationCount;
-	const cleanStop = terminal?.stopReason === "stop" && text.trim().length > 0;
 	const isGreeting =
-		cleanStop &&
+		finalAnswerPresent &&
 		resultCount === 0 &&
 		reports.length === 0 &&
 		!expected.reason &&
@@ -314,14 +331,13 @@ export async function reviewOrdinaryWork(
 		return;
 	}
 	if (typeof judgment === "string") {
-		const reason = judgment === "unverified" && text.trim().length > 0 ? "answer_recorded_unverified" : judgment;
+		const reason = judgment === "unverified" && finalAnswerPresent ? "answer_recorded_unverified" : judgment;
 		const status =
 			reason === "fulfilled" || reason === "waiting" || reason === "owner_needed" ? reason : "unverified";
 		const optional =
 			status === "fulfilled" &&
 			options.answer &&
-			answer &&
-			text.trim().length > 0 &&
+			finalAnswerPresent &&
 			!options.atRoundCap &&
 			!expected.reason &&
 			!awaiting &&

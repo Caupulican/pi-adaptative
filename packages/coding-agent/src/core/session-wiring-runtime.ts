@@ -52,7 +52,7 @@ import { workerModelAllocator } from "./model-router/candidate-pool.ts";
 import { ModelRouterController } from "./model-router-controller.ts";
 import { CompactionSupport } from "./models/compaction-support.ts";
 import { formatModelRef } from "./models/model-identity.ts";
-import { enforceSessionEdgeOperation } from "./orchestration/agent-session-edge.ts";
+import { enforceSessionEdgeOperation, visibleEdgeGrants } from "./orchestration/agent-session-edge.ts";
 import { getResumableHumanInputSnapshot } from "./orchestration/human-input.ts";
 import { RuntimeUpdateController } from "./orchestration/runtime-update-controller.ts";
 import { createOwnerInputPublicationObserver } from "./owner-input-publication-observer.ts";
@@ -169,7 +169,10 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			...createWorkerRequestPlanner({
 				getPipeline: () => this._pipeline,
 				guard: this._cache.guard,
-				getEdgeGrants: () => this._edgeIntent.getEdgeGrants(),
+				getTaskRuntimeSnapshot: () => this._backgroundLanes.getTaskRuntimeSnapshot(),
+				clock: config.timers.port("orchestration"),
+				getEdgeGrants: (origin) =>
+					visibleEdgeGrants({ ...this._edgeIntent.edgeDeps(), getRunOrigin: () => origin }, "run"),
 			}),
 			getSharedLaneToolOptions: () => this._runtimeBuilder.getSharedLaneToolOptions(),
 			createWorkerToolSelection: (model, tools) =>

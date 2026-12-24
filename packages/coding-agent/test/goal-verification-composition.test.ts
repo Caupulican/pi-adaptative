@@ -48,7 +48,7 @@ it("rechecks late semantic findings and keeps identically named command failures
 		const decide = () => decideGoalCompletion(goal, sources, now);
 		expect(decide().ok).toBe(true);
 		// Completion's own findings are reconsidered by its transaction, outside deterministic admission.
-		verification.syncCompletionFindings(["Review final response"], "initial-review", true);
+		await verification.syncCompletionFindings(["Review final response"], "initial-review", true);
 		expect(verification.status().obligations).toHaveLength(1);
 		const prepared = prepareGoalCompletion(goalObjectiveId(goal.goalId), () => goal, sources);
 		if (!prepared) throw new Error("Missing goal admission");

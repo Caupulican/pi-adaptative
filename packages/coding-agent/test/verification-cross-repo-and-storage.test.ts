@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Api, createEmptyUsage, type Model } from "@caupulican/pi-ai";
 import { Type } from "typebox";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { PeerReviewController, type PeerReviewDependencies } from "../src/core/expert-routing/peer-review.ts";
 import {
 	capturePeerReviewContext,
@@ -29,6 +29,8 @@ import {
 } from "../src/core/system-one/verification-obligations.ts";
 import { createSessionVerificationStorage } from "../src/core/system-one/verification-session-storage.ts";
 import { createPeerReviewToolDefinition } from "../src/core/tools/peer-review.ts";
+import { harnessLog } from "../src/kernel/harness-log.ts";
+import { SessionMutationBusyError } from "../src/kernel/session/session-append-order.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 
@@ -57,9 +59,8 @@ const leadModel: Model<Api> = {
 };
 const peerModel = { ...leadModel, id: "reviewer", name: "Reviewer" };
 
-function operationFixture() {
+function operationFixture(manager = SessionManager.inMemory(ownerSessionStorageRoots(tmpdir()))) {
 	const scope = join(tmpdir(), "receipt-root");
-	const manager = SessionManager.inMemory(ownerSessionStorageRoots(tmpdir()));
 	const host = createSessionVerificationHost(
 		() => manager,
 		() => scope,
@@ -72,14 +73,25 @@ function operationFixture() {
 	const coordinator = new VerificationCoordinator(host, judge);
 	const operation = { tool: "edit", cwd: scope, args: { path: "input.ts" } };
 	const result = { content: [], details: {} };
-	return { scope, host, candidate, lookup, capture, judge, coordinator, operation, result };
+	return { manager, scope, host, candidate, lookup, capture, judge, coordinator, operation, result };
+}
+
+function deferVerificationWrite(host: ReturnType<typeof createSessionVerificationHost>, beforeCommit: () => void) {
+	vi.spyOn(host.storage, "appendRecord").mockImplementationOnce(() => {
+		throw new SessionMutationBusyError();
+	});
+	const admit = host.queueMutation!;
+	host.queueMutation = (commit) => {
+		beforeCommit();
+		return admit(commit);
+	};
 }
 
 describe("cross-repo peer verification scope, recovery, and storage compaction", () => {
 	it("resolves scope without a snapshot and captures evidence once on each side of the operation", async () => {
 		const { scope, host, candidate, lookup, capture, judge, coordinator, result } = operationFixture();
 		const other = join(tmpdir(), "receipt-other");
-		coordinator.syncCompletionFindings([], "empty", true);
+		await coordinator.syncCompletionFindings([], "empty", true);
 		expect(lookup).not.toHaveBeenCalled();
 		coordinator.requireReport("peer_review:receipt", [{ source: "peer_review", reasons: ["verify the result"] }]);
 		const read = vi.spyOn(host.storage, "readRecords");
@@ -209,6 +221,274 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			expect(coordinator.status()).toMatchObject({ receipts: [], obligations: [{ reason: "still open" }] });
 		},
 	);
+
+	it("settles a busy receipt against the latest sibling delta without rerunning either command", async () => {
+		const { manager, coordinator, host, scope, result } = operationFixture();
+		coordinator.require("review", ["check both"]);
+		const invoke = vi.fn(async () => result);
+		const read = (command: string) =>
+			coordinator.executeOperation({ tool: "bash", args: { command }, cwd: scope }, invoke);
+		const queued = vi.spyOn(manager, "queueMutation");
+		vi.spyOn(manager, "appendCustomEntry").mockImplementationOnce(() => {
+			throw new SessionMutationBusyError();
+		});
+		const admit = host.queueMutation!;
+		host.queueMutation = async (commit) => {
+			// A sibling's earlier write publishes before the waiting mutation is admitted.
+			await read("cat second.ts");
+			return admit(commit);
+		};
+		expect(await read("cat first.ts")).toBe(result);
+		expect(invoke).toHaveBeenCalledTimes(2);
+		expect(queued).toHaveBeenCalledTimes(1);
+		const replay = createSessionVerificationStorage(() => manager).readRecords(manager.getSessionId());
+		expect(replay?.receipts).toMatchObject([
+			{ sequence: 2, succeeded: true, args: JSON.stringify({ command: "cat second.ts" }) },
+			{ sequence: 3, succeeded: true, args: JSON.stringify({ command: "cat first.ts" }) },
+		]);
+	});
+
+	it("reports queued write rejection without replacing the tool's own error", async () => {
+		const { manager, coordinator, host, operation } = operationFixture();
+		coordinator.require("review", ["still open"]);
+		const log = vi.spyOn(harnessLog, "warn").mockImplementation(() => {});
+		onTestFinished(() => log.mockRestore());
+		vi.spyOn(host.storage, "appendRecord").mockImplementationOnce(() => {
+			throw new SessionMutationBusyError();
+		});
+		vi.spyOn(manager, "queueMutation").mockRejectedValueOnce(new Error("admission failed"));
+		const failure = new Error("command failed");
+		const invoke = vi.fn(async () => {
+			throw failure;
+		});
+		await expect(coordinator.executeOperation(operation, invoke)).rejects.toBe(failure);
+		expect(invoke).toHaveBeenCalledOnce();
+		expect(coordinator.status().receipts).toEqual([]);
+		expect(log).toHaveBeenCalledExactlyOnceWith(
+			"verification",
+			"tool ran but verification receipt settlement failed",
+			expect.any(Function),
+		);
+		const fields = log.mock.calls[0]![2];
+		expect(typeof fields === "function" && fields()).toMatchObject({ reason: "admission failed" });
+	});
+
+	it.each(["branch", "abort"] as const)(
+		"rechecks the %s when the receipt clears a busy write fence",
+		async (change) => {
+			const { manager, coordinator, host, operation, result } = operationFixture();
+			coordinator.require("review", ["original"]);
+			const queued = vi.spyOn(manager, "queueMutation");
+			const abort = new AbortController();
+			let current = true;
+			vi.spyOn(host, "captureFence").mockReturnValue(() => current);
+			deferVerificationWrite(host, () => {
+				if (change === "branch") current = false;
+				if (change === "abort") abort.abort();
+			});
+			const invoke = vi.fn(async () => result);
+			expect(await coordinator.executeOperation(operation, invoke, abort.signal)).toBe(result);
+			expect(invoke).toHaveBeenCalledOnce();
+			expect(queued).toHaveBeenCalledTimes(1);
+			expect(coordinator.status().receipts).toMatchObject(change === "abort" ? [{ succeeded: false }] : []);
+		},
+	);
+
+	it.skipIf(process.platform !== "linux")(
+		"quietly discards a stale receipt when queued navigation wins admission",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "pi-busy-verification-"));
+			onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+			const manager = SessionManager.create(dir, ownerSessionStorageRoots(dir));
+			const { coordinator, operation, result } = operationFixture(manager);
+			coordinator.require("review", ["original"]);
+			const original = manager.getLeafId();
+			manager.flushBufferedEntries();
+			manager.enableBackgroundAppends();
+			const log = vi.spyOn(harnessLog, "warn").mockImplementation(() => {});
+			onTestFinished(() => log.mockRestore());
+			const pending = manager.appendMessageBatchAwaitable(
+				[[{ kind: "message", message: { role: "user", content: "background", timestamp: 1 } }]],
+				(failure) => {
+					if (failure) throw failure.error;
+					return [];
+				},
+			);
+			const navigate = manager.queueMutation(() => manager.branch(original));
+			const queue = vi.spyOn(manager, "queueMutation");
+			const run = coordinator.executeOperation(operation, async () => result);
+			await Promise.all([pending, navigate, run]);
+			expect(await run).toBe(result);
+			expect(queue).toHaveBeenCalledOnce();
+			await expect(queue.mock.results[0]!.value).rejects.toThrow("Session branch changed");
+			expect(log).not.toHaveBeenCalled();
+			expect(coordinator.status().receipts).toEqual([]);
+		},
+	);
+
+	it("keeps a queued receipt for earlier findings only and allows a new identical check after replay", async () => {
+		const { manager, coordinator, host, operation, result, candidate } = operationFixture();
+		coordinator.require("review", ["original"]);
+		deferVerificationWrite(host, () => coordinator.require("review", ["new finding"]));
+		await coordinator.executeOperation(operation, async () => result);
+		const tracker = new SemanticVerificationObligationTracker(createSessionVerificationStorage(() => manager));
+		const { obligations, receipts } = tracker.status();
+		expect(receipts).toMatchObject([{ eligibleThrough: obligations[0]!.sequence, succeeded: true }]);
+		const select = (id: string, receiptId: string) =>
+			tracker.prepareResolution({
+				id,
+				candidateId: candidate.id,
+				receiverId: manager.getSessionId(),
+				disposition: "rejected",
+				evidence: [{ receiptId, role: "reproduction" }],
+			});
+		expect(select(obligations[0]!.id, receipts[0]!.id)).toMatchObject({ ready: true });
+		expect(select(obligations[1]!.id, receipts[0]!.id)).toMatchObject({
+			ready: false,
+			reason: "evidence_predates_obligation",
+		});
+		await coordinator.executeOperation(operation, async () => result);
+		const later = tracker.status().receipts;
+		expect(later).toHaveLength(2);
+		expect(select(obligations[1]!.id, later[1]!.id)).toMatchObject({ ready: true });
+	});
+
+	it("retains a repair chain when a sibling finding closes mid-edit", async () => {
+		const { coordinator, capture, candidate, manager, operation, result } = operationFixture();
+		coordinator.require("review", ["original", "sibling"]);
+		const [first, sibling] = coordinator.status().obligations;
+		await coordinator.executeOperation(operation, async () => result);
+		await coordinator.executeOperation(operation, async () => {
+			coordinator.waive([sibling!.id], "Reviewed separately");
+			capture.mockResolvedValue({ ...candidate, id: "repaired" });
+			return result;
+		});
+		await coordinator.executeOperation(operation, async () => result);
+		const tracker = new SemanticVerificationObligationTracker(createSessionVerificationStorage(() => manager));
+		const { receipts } = tracker.status();
+		expect(receipts).toHaveLength(3);
+		expect(
+			tracker.prepareResolution({
+				id: first!.id,
+				receiverId: manager.getSessionId(),
+				candidateId: "repaired",
+				disposition: "repaired",
+				evidence: [
+					{ receiptId: receipts[0]!.id, role: "reproduction" },
+					{ receiptId: receipts[1]!.id, role: "repair" },
+					{ receiptId: receipts[2]!.id, role: "recheck" },
+				],
+			}),
+		).toMatchObject({ ready: true });
+	});
+
+	it.each(["accept", "reject", "candidate", "token", "abort", "branch"] as const)(
+		"commits a busy judgment once and rechecks admission on %s",
+		async (change) => {
+			const { manager, coordinator, host, operation, result, judge, scope, lookup, candidate } = operationFixture();
+			coordinator.require("peer_review", ["original"]);
+			await coordinator.executeOperation(operation, async () => result);
+			const { obligations, receipts } = coordinator.status();
+			const request = {
+				id: obligations[0]!.id,
+				disposition: "rejected" as const,
+				evidence: [{ receiptId: receipts[0]!.id, role: "reproduction" as const }],
+			};
+			const abort = new AbortController();
+			judge.mockResolvedValue({
+				id: "judged",
+				answers: { verification_resolution_valid: { noul: change === "reject" ? 0.1 : 0.99 } },
+			});
+			const queued = vi.spyOn(manager, "queueMutation");
+			deferVerificationWrite(host, () => {
+				if (change === "candidate") lookup.mockReturnValue({ ...candidate, id: "changed" });
+				if (change === "abort") abort.abort(new Error("cancelled"));
+				if (change === "branch") manager.branch(manager.getLeafId());
+				if (change === "token")
+					coordinator.adoptLegacyPeerReportIds([
+						{
+							reportId: "peer_review:adopted",
+							operationCwd: scope,
+							entries: [{ source: "peer_review", reason: "original" }],
+						},
+					]);
+			});
+			const resolution = coordinator.resolve(request, undefined, abort.signal);
+			if (change === "abort") await expect(resolution).rejects.toThrow("cancelled");
+			else if (change === "reject") {
+				expect(await resolution).toMatchObject({
+					status: "unresolved",
+					reason: "judgment_confidence_below_threshold",
+				});
+				expect(await coordinator.resolve(request)).toMatchObject({ reason: "evidence_already_judged" });
+			} else if (change === "accept") expect(await resolution).toMatchObject({ status: "resolved" });
+			else
+				expect(await resolution).toMatchObject({
+					status: "unresolved",
+					reason:
+						change === "token"
+							? "prepared_resolution_stale"
+							: expect.stringContaining("Candidate or branch changed"),
+				});
+			expect(queued).toHaveBeenCalledOnce();
+			expect(judge).toHaveBeenCalledOnce();
+			const replay = createSessionVerificationStorage(() => manager).readRecords(manager.getSessionId());
+			expect(replay?.obligations[0]?.status).toBe(change === "accept" ? "resolved" : "active");
+			expect(replay?.judgedTokens).toHaveLength(change === "reject" ? 1 : 0);
+		},
+	);
+
+	it.each(["ready", "candidate", "stage"] as const)(
+		"retains completion judgments across a busy write when %s",
+		async (change) => {
+			const { coordinator, host, lookup, candidate } = operationFixture();
+			await coordinator.syncCompletionFindings(["before"], "first", true);
+			const stage = new AbortController();
+			deferVerificationWrite(host, () => {
+				if (change === "candidate") lookup.mockReturnValue({ ...candidate, id: "changed" });
+				if (change === "stage") stage.abort(new Error("goal changed"));
+			});
+			const pending = coordinator.syncCompletionFindings(["after"], "second", true, () =>
+				stage.signal.throwIfAborted(),
+			);
+			if (change === "ready") await pending;
+			else await expect(pending).rejects.toThrow(change === "candidate" ? "candidate changed" : "goal changed");
+			expect(coordinator.status().obligations).toMatchObject([{ reason: change === "ready" ? "after" : "before" }]);
+		},
+	);
+
+	it("isolates child evidence during a busy fork rebind and checkpoints it at the next admission", async () => {
+		const { manager, coordinator, operation, result, candidate } = operationFixture();
+		coordinator.require("review", ["original"]);
+		await coordinator.executeOperation(operation, async () => result);
+		const child = manager.createBranchedSessionManager(manager.getLeafId()!, manager.getStorageRoots());
+		const inherited = child.getLeafId();
+		vi.spyOn(child, "appendCustomEntry").mockImplementationOnce(() => {
+			throw new SessionMutationBusyError();
+		});
+		const tracker = new SemanticVerificationObligationTracker(createSessionVerificationStorage(() => child));
+		const receiverId = child.getSessionId();
+		expect(tracker.status()).toMatchObject({ obligations: [{ receiverId }], receipts: [] });
+		expect(child.getLeafId()).toBe(inherited);
+		expect(tracker.status()).toMatchObject({ obligations: [{ receiverId }], receipts: [] });
+		expect(child.getLeafId()).not.toBe(inherited);
+		tracker.recordReceipt({
+			callId: "child-call",
+			receiverId,
+			candidateBefore: candidate.id,
+			candidateAfter: candidate.id,
+			succeeded: true,
+			tool: operation.tool,
+			args: captureVerificationArguments(operation.args),
+			output: result,
+		});
+		expect(createSessionVerificationStorage(() => child).readRecords(receiverId)).toMatchObject({
+			branchKey: receiverId,
+			obligations: [{ receiverId }],
+			receipts: [{ callId: "child-call" }],
+		});
+		expect(coordinator.status().receipts).toMatchObject([{ receiverId: manager.getSessionId() }]);
+	});
 
 	it("keeps overlapping calls with the same provider ID separate even when the first fails last", async () => {
 		const { coordinator, scope, result } = operationFixture();

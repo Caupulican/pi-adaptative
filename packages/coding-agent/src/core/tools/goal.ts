@@ -134,7 +134,7 @@ const goalSchema = Type.Object(
 				EDGE_CLASSES.map((edgeClass) => Type.Literal(edgeClass)),
 				{
 					description:
-						"grant_edge: record an owner grant for a gated edgeClass (such as package.publish, git.publish, destructive.fs, or toolkit.script) using the complete message in which the owner authorized it. A granted class is not asked again.",
+						"grant_edge: use the edgeClass named by the gate (package.publish for a Tier 1 GitHub release edit). Quote the complete message authorizing it. The grant applies on this session branch.",
 				},
 			),
 		),
@@ -206,7 +206,7 @@ const goalSchema = Type.Object(
 		uri: Type.Optional(
 			Type.String({
 				description:
-					"Evidence locator: file path; tool/test toolCallId or exact command; background tool_task taskId (kind=tool; a failed or canceled task is terminal but never verified evidence); worker laneId; user message entry id (summary quotes its full text). Only host-verified evidence satisfies a requirement; finding never does.",
+					"Evidence locator: file path; tool/test toolCallId or exact command (for a nested call, wait until execute returns, then cite executeCallId#n); background tool_task taskId (kind=tool; a failed or canceled task is terminal but never verified evidence); worker laneId; user message entry id (summary quotes its full text). Only host-verified evidence satisfies a requirement; finding never does.",
 			}),
 		),
 		reason: Type.Optional(Type.String({ description: "Required for block_requirement and block_goal." })),
@@ -760,7 +760,7 @@ export function createGoalToolDefinition(deps: GoalToolDependencies): GoalToolDe
 		name: LEGACY_GOAL_TOOL_NAME,
 		label: "goal",
 		description:
-			"Durable goal record: requirements and their checks, evidence, worker dispatch, progress, completion, owner grants and amendments. If the active goal is unknown, call get_goal before updating it. Use create_goal if the owner wants a goal and none exists. For add_evidence send kind, summary and the matching uri where applicable. Record the delivery contract (work-lifecycle rule) as requirements. increment satisfies the current open requirement from unused evidence, or completes when none remain. block_requirement only at the bar update_goal sets for blocked; otherwise keep working.",
+			"Manage goal requirements, checks, evidence, worker dispatch, progress, completion and amendments. Use grant_edge with edgeClass and the owner's complete approval as quote, even without an active goal. If the active goal is unknown, call get_goal before updating it. Use create_goal if the owner wants a goal and none exists. For add_evidence send kind, summary and the matching uri where applicable. Record the delivery contract (work-lifecycle rule) as requirements. increment satisfies the current open requirement from unused evidence, or completes when none remain. block_requirement only at the bar update_goal sets for blocked; otherwise keep working.",
 		promptSnippet: "Manage the durable goal record",
 		neverDefer: true,
 		executionMode: (args) =>

@@ -46,6 +46,42 @@ test("proof binds successful runs to the requested SHA and examines the complete
 	}
 });
 
+test("an older full matrix cannot override a newer failure or pending retry", () => {
+	const sha = "e".repeat(40);
+	const old = { headSha: sha, databaseId: 1, status: "completed", conclusion: "success" };
+	for (const patch of [{ conclusion: "failure" }, { status: "in_progress", conclusion: null }]) {
+		const runs = [{ ...old, databaseId: 2, ...patch }, old];
+		const read = (_command, args) => JSON.stringify(args[1] === "list" ? runs : { headSha: sha, jobs: completeCiJobs() });
+		assert.throws(() => requireCiProof(sha, "owner/repo", read), /no current successful complete/);
+	}
+});
+
+test("an incomplete success cannot reach past a failed or pending run for matrix proof", () => {
+	const sha = "e".repeat(40);
+	const old = { headSha: sha, databaseId: 1, status: "completed", conclusion: "success", event: "push" };
+	const newest = { ...old, databaseId: 3 };
+	for (const [patch, blocks] of [
+		[{ conclusion: "failure" }, true],
+		[{ status: "in_progress", conclusion: null }, true],
+		[{ status: "queued", conclusion: null }, true],
+		[{ conclusion: "cancelled" }, false],
+		[{ conclusion: "failure", event: "pull_request" }, false],
+		[{ conclusion: "failure", headSha: "f".repeat(40) }, false],
+	]) {
+		const runs = [newest, { ...old, databaseId: 2, ...patch }, old];
+		const viewed = [];
+		const read = (_command, args) => {
+			if (args[1] === "list") return JSON.stringify(runs);
+			viewed.push(args[2]);
+			return JSON.stringify({ headSha: sha, jobs: args[2] === "3" ? completeCiJobs().slice(0, 1) : completeCiJobs() });
+		};
+		const prove = () => requireCiProof(sha, "owner/repo", read);
+		if (blocks) assert.throws(prove, /no current successful complete/);
+		else assert.equal(prove(), 1);
+		assert.deepEqual(viewed, blocks ? ["3"] : ["3", "1"], JSON.stringify(patch));
+	}
+});
+
 test("release proof accepts the tag workflow quality-gate jobs when ci.yml has no run", () => {
 	const sha = "c".repeat(40);
 	const jobs = completeCiJobs().map((job) => ({ ...job, name: `quality-gate / ${job.name}` }));

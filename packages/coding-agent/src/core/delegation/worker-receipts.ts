@@ -4,7 +4,7 @@
  * report says about a command against what the receipt holds (exit code, error state).
  */
 
-import type { WorkerCommandReceipt } from "../../kernel/autonomy-contracts.ts";
+import type { WorkerCommandReceipt, WorkerSubmittedReport } from "../../kernel/autonomy-contracts.ts";
 import { shellWord } from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { isCheckCommand, proofCommandEdge, pythonCodeFacts, scriptStakesFromDetail } from "../proof/proof-stakes.ts";
@@ -70,11 +70,8 @@ function exitCodeOf(result: {
 	content?: readonly { type: string; text?: string }[];
 	details?: unknown;
 }): number | undefined {
-	const details = result.details;
-	if (details && typeof details === "object") {
-		const exitCode = (details as { exitCode?: unknown }).exitCode;
-		if (typeof exitCode === "number" && Number.isInteger(exitCode)) return exitCode;
-	}
+	const exitCode = detailNumber(result.details, "exitCode");
+	if (exitCode !== undefined) return exitCode;
 	for (const block of result.content ?? []) {
 		if (block.type !== "text" || typeof block.text !== "string") continue;
 		const match = EXIT_STATUS_LINE.exec(block.text);
@@ -175,7 +172,7 @@ export function commandReceiptFor(input: {
 }): WorkerCommandReceipt | undefined {
 	if (!isReceiptTool(input.toolName)) return undefined;
 	const command = commandOf(input.toolName, input.args);
-	if (!command) return undefined;
+	if (!command?.trim()) return undefined;
 	const exitCode = exitCodeOf(input.result);
 	const durationMs = detailNumber(input.result.details, "durationMs");
 	return {
@@ -189,22 +186,72 @@ export function commandReceiptFor(input: {
 	};
 }
 
-/** Append a receipt, keeping the most recent within the claim's bound. */
-export function appendCommandReceipt(receipts: WorkerCommandReceipt[], receipt: WorkerCommandReceipt): void {
-	receipts.push(receipt);
-	if (receipts.length > MAX_WORKER_CLAIM_COMMAND_RECEIPTS)
-		receipts.splice(0, receipts.length - MAX_WORKER_CLAIM_COMMAND_RECEIPTS);
+export type WorkerReceiptReader = (
+	report?: Pick<WorkerSubmittedReport, "checks" | "requirements">,
+) => readonly WorkerCommandReceipt[];
+
+export interface WorkerCommandHistory {
+	push(receipt: WorkerCommandReceipt): void;
+	read: WorkerReceiptReader;
+}
+
+/** Project cited observations and the newest remaining commands into a bounded, chronological claim. */
+export function workerReceiptReader(
+	observations: (each: (receipt: WorkerCommandReceipt) => void, last?: number) => void,
+): WorkerReceiptReader {
+	return (report) => {
+		const limit = MAX_WORKER_CLAIM_COMMAND_RECEIPTS;
+		const refs = new Set(report?.requirements.flatMap((entry) => entry.evidence));
+		const digests = new Set<string>();
+		for (const check of report?.checks ?? []) {
+			if (check.result === "not_run") continue;
+			if (check.receiptId) refs.add(check.receiptId.trim());
+			else if (check.commandDigest) digests.add(check.commandDigest);
+		}
+		// A command-only check binds to its newest exact execution, even if an older run passed.
+		if (digests.size) {
+			const latest = new Map<string, WorkerCommandReceipt>();
+			observations((receipt) => {
+				if (receipt.commandDigest && digests.has(receipt.commandDigest)) latest.set(receipt.commandDigest, receipt);
+			});
+			for (const receipt of latest.values()) refs.add(receiptAlias(receipt));
+		}
+		const pinned = new Set<number>();
+		const selected = new Map<number, WorkerCommandReceipt>();
+		let ordinal = 0;
+		observations(
+			(receipt) => {
+				// Keep collisions as distinct observations so the judge still rejects ambiguous ids.
+				if (refs.size && (refs.has(receipt.id) || refs.has(receiptAlias(receipt)))) {
+					if (pinned.size === limit)
+						throw new Error(
+							`submit_report may cite at most ${limit} distinct command receipts across checks and requirements.`,
+						);
+					pinned.add(ordinal);
+				}
+				selected.set(ordinal, receipt);
+				if (!pinned.has(ordinal - limit)) selected.delete(ordinal - limit);
+				ordinal++;
+			},
+			refs.size ? undefined : limit,
+		);
+		for (const position of selected.keys()) {
+			if (selected.size <= limit) break;
+			if (!pinned.has(position)) selected.delete(position);
+		}
+		return [...selected.values()];
+	};
 }
 
 /** A command stays evidence even when this attempt cannot submit a report or is being replayed. */
 export function recordCommandReceipt(
-	receipts: WorkerCommandReceipt[],
+	receipts: Pick<WorkerCommandHistory, "push">,
 	input: Parameters<typeof commandReceiptFor>[0],
 	reportHandshake: boolean,
 ): string | undefined {
 	const receipt = commandReceiptFor(input);
 	if (!receipt) return;
-	appendCommandReceipt(receipts, receipt);
+	receipts.push(receipt);
 	const citation = reportHandshake && workerCommandCheckCitation(receipt);
 	return citation ? `Host command receipt. For submit_report.checks, use ${citation}` : undefined;
 }

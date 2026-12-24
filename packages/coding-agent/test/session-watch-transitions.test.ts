@@ -252,7 +252,7 @@ it("checks coverage against the ledger after synchronous commit listeners", () =
 	expect(service.claimCi(event)).toBe(false);
 });
 
-it("forwards watchMeta and computes ownLiveRemainingMs across live own watches", async () => {
+it("forwards watchMeta and limits outside waits to unbound session watches", async () => {
 	const now = () => 100;
 	const ledger = new SessionWatchLedger({ sessionId: "s", path: () => undefined, now, warn: vi.fn() });
 	const admitRequirementBinding = vi.fn(async () => undefined);
@@ -291,7 +291,24 @@ it("forwards watchMeta and computes ownLiveRemainingMs across live own watches",
 		undefined,
 		{ watchId: "ci-run", purpose: "Wait for release CI", onFire: "Verify run conclusion" },
 	);
-	expect(service.ownLiveRemainingMs(100)).toBe(500);
+	expect(service.unboundRemainingMs(100)).toBe(500);
+	const record = ledger.get("ci-run")!;
+	const bound = { ...record, forRequirement: { goalId: "g", requirementId: "r1" } };
+	ledger.commit([bound]);
+	expect(service.ownLive()).toBe(true);
+	expect(service.unboundRemainingMs()).toBeUndefined();
+	expect(service.boundTo("g")).toMatchObject([{ requirementId: "r1", remainingMs: 500 }]);
+	ledger.commit([
+		bound,
+		{
+			...record,
+			watchId: "other",
+			incarnationId: "other",
+			expiresAt: 950,
+			condition: { type: "github_run", repo: "org/repo", runId: 43 },
+		},
+	]);
+	expect(service.unboundRemainingMs()).toBe(850);
 });
 
 it("admits watch binding at advisory 0.70 with host metadata and reports bindingRejected from watch tool", async () => {

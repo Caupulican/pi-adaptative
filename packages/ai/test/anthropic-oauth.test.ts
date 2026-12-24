@@ -162,7 +162,7 @@ describe("Claude reviewed request identity", () => {
 	});
 
 	it("packages the reviewed external CLI identity for OAuth usage", () => {
-		expect(PACKAGED_ANTHROPIC_IDENTITY.usageUserAgent).toBe("claude-cli/2.1.354 (external, cli)");
+		expect(PACKAGED_ANTHROPIC_IDENTITY.usageUserAgent).toBe("claude-cli/2.1.358 (external, cli)");
 		expect(PACKAGED_ANTHROPIC_IDENTITY.usageUserAgent).toBe(PACKAGED_ANTHROPIC_IDENTITY.messagesUserAgent);
 	});
 
@@ -594,51 +594,28 @@ describe("Claude authorization", () => {
 		});
 	});
 
-	it("selects installed Claude 2.1.354 only for its reviewed digest", async () => {
+	it.each([
+		["2.1.353", "6c8bbf41f69362e84ab62bfc261cd6d191de8c8c004fe4c4a93774e4c08df399"],
+		["2.1.354", "90de4f327e39b750d9592f5c5254b398f43b5dbc6faa91dc688b7006966ed7e5"],
+		["2.1.358", "b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5"],
+		["2.1.358", "3aa9da6362ba934b2fd096415918aab8281aa8c9d0fd03341477de9fbfaf5454"],
+	])("selects Claude %s only for the reviewed digest %s", async (version, sha256) => {
 		const { AnthropicCompatibilityResolver } = await vi.importActual<
 			typeof import("../src/providers/anthropic-identity.ts")
 		>("../src/providers/anthropic-identity.ts");
-		const current = REVIEWED_CLAUDE_INSTALLATIONS.find((row) => row.version === "2.1.354")!;
-		expect(current.sha256).toBe("90de4f327e39b750d9592f5c5254b398f43b5dbc6faa91dc688b7006966ed7e5");
-		expect(current.oauth).toBe(ANTHROPIC_OAUTH_PROTOCOL);
-		const selected = await new AnthropicCompatibilityResolver({
-			inspect: async () => ({ status: "inspected", sha256: current.sha256 }),
-		}).resolve("reviewed-2.1.354");
-		expect(selected).toMatchObject({ inspection: "reviewed", source: "installed" });
+		const inspect = (digest: string) =>
+			new AnthropicCompatibilityResolver({
+				inspect: async () => ({ status: "inspected", sha256: digest }),
+			}).resolve(digest);
+		const selected = await inspect(sha256);
+		expect(selected).toMatchObject({ inspection: "reviewed", source: "installed", installedVersion: version });
+		expect(selected.oauth).toBe(ANTHROPIC_OAUTH_PROTOCOL);
 		expect(selected.identity).toEqual({
-			version: "2.1.354",
-			messagesUserAgent: "claude-cli/2.1.354 (external, cli)",
-			usageUserAgent: "claude-cli/2.1.354 (external, cli)",
+			version,
+			messagesUserAgent: `claude-cli/${version} (external, cli)`,
+			usageUserAgent: `claude-cli/${version} (external, cli)`,
 		});
-		const changed = `${current.sha256.slice(0, -1)}${current.sha256.endsWith("5") ? "4" : "5"}`;
-		const rejected = await new AnthropicCompatibilityResolver({
-			inspect: async () => ({ status: "inspected", sha256: changed }),
-		}).resolve("changed-2.1.354");
-		expect(rejected).toMatchObject({ inspection: "unreviewed", source: "packaged" });
-		expect(rejected.installedVersion).toBeUndefined();
-		expect(rejected.identity).toBe(PACKAGED_ANTHROPIC_IDENTITY);
-	});
-
-	it("selects installed Claude 2.1.353 only for its reviewed digest", async () => {
-		const { AnthropicCompatibilityResolver } = await vi.importActual<
-			typeof import("../src/providers/anthropic-identity.ts")
-		>("../src/providers/anthropic-identity.ts");
-		const current = REVIEWED_CLAUDE_INSTALLATIONS.find((row) => row.version === "2.1.353")!;
-		expect(current.sha256).toBe("6c8bbf41f69362e84ab62bfc261cd6d191de8c8c004fe4c4a93774e4c08df399");
-		expect(current.oauth).toBe(ANTHROPIC_OAUTH_PROTOCOL);
-		const selected = await new AnthropicCompatibilityResolver({
-			inspect: async () => ({ status: "inspected", sha256: current.sha256 }),
-		}).resolve("reviewed-2.1.353");
-		expect(selected).toMatchObject({ inspection: "reviewed", source: "installed" });
-		expect(selected.identity).toEqual({
-			version: "2.1.353",
-			messagesUserAgent: "claude-cli/2.1.353 (external, cli)",
-			usageUserAgent: "claude-cli/2.1.353 (external, cli)",
-		});
-		const changed = `${current.sha256.slice(0, -1)}${current.sha256.endsWith("9") ? "8" : "9"}`;
-		const rejected = await new AnthropicCompatibilityResolver({
-			inspect: async () => ({ status: "inspected", sha256: changed }),
-		}).resolve("changed-2.1.353");
+		const rejected = await inspect(sha256.slice(0, -1) + (sha256.endsWith("0") ? "1" : "0"));
 		expect(rejected).toMatchObject({ inspection: "unreviewed", source: "packaged" });
 		expect(rejected.installedVersion).toBeUndefined();
 		expect(rejected.identity).toBe(PACKAGED_ANTHROPIC_IDENTITY);

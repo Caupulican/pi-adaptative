@@ -38,23 +38,32 @@ it("uses the same owner history for goal context and pinned quotes across the fi
 	expect(resolveSessionUserEvidence(manager, "second", "user-message:unknown").verified).toBe(false);
 });
 
+function recordCommand(
+	manager: SessionManager,
+	id: string,
+	name: "bash" | "python",
+	operation: string,
+	isError = false,
+) {
+	manager.appendMessage({
+		role: "assistant",
+		api: "openai-completions",
+		provider: "fixture",
+		model: "fixture",
+		stopReason: "toolUse",
+		timestamp: 1,
+		usage: createEmptyUsage(),
+		content: [
+			{ type: "toolCall", id, name, arguments: name === "bash" ? { command: operation } : { code: operation } },
+		],
+	});
+	manager.appendMessage({ role: "toolResult", toolCallId: id, toolName: name, isError, timestamp: 2, content: [] });
+}
+
 it("selects the newest equivalent simple command and preserves quoted paths and Python indentation", () => {
 	const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
-	function record(id: string, name: "bash" | "python", operation: string, isError = false) {
-		manager.appendMessage({
-			role: "assistant",
-			api: "openai-completions",
-			provider: "fixture",
-			model: "fixture",
-			stopReason: "toolUse",
-			timestamp: 1,
-			usage: createEmptyUsage(),
-			content: [
-				{ type: "toolCall", id, name, arguments: name === "bash" ? { command: operation } : { code: operation } },
-			],
-		});
-		manager.appendMessage({ role: "toolResult", toolCallId: id, toolName: name, isError, timestamp: 2, content: [] });
-	}
+	const record = (id: string, name: "bash" | "python", command: string, error = false) =>
+		recordCommand(manager, id, name, command, error);
 	record("quoted", "bash", "cat 'a  b'");
 	record("other-file", "bash", "cat 'a b'");
 	record("python", "python", "if True:\n    pass");
@@ -67,8 +76,6 @@ it("selects the newest equivalent simple command and preserves quoted paths and 
 	expect(resolve("npm test")).toMatchObject({ verified: true, toolCallId: "retry", outcome: "failed" });
 	expect(
 		producingCommand({
-			type: "toolCall",
-			id: "malformed",
 			name: "run_process",
 			arguments: { executable: "echo", args: [1, "ok"] },
 		}),
@@ -150,10 +157,17 @@ it("resolves CodeMode execute inner-call evidence, parent test rollups, newest f
 		kind: "tool" | "test" = "test",
 		isBuiltin = (name: string) => name === "execute" || name === "bash",
 	) => resolveSessionToolEvidence(manager, [], uri, kind, isBuiltin, true);
+	// A newer command spelling the nested ID cannot shadow the producer.
+	recordCommand(manager, "lookalike", "bash", "exec-pass#1", true);
 	expect(resolve("exec-pass#1", "test")).toMatchObject({
 		verified: true,
 		toolCallId: "exec-pass#1",
 		outcome: "succeeded",
+	});
+	expect(resolve("command: npm  test;", "tool")).toMatchObject({
+		verified: true,
+		toolCallId: "exec-pass#1",
+		observation: expect.stringContaining("all pass"),
 	});
 	expect(resolve("exec-pass#1", "test", (n) => n === "execute").verified).toBe(false);
 	expect(resolve("exec-pass", "test")).toMatchObject({

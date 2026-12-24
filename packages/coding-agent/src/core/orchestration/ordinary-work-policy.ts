@@ -1,6 +1,10 @@
 /** Stop decisions for an ordinary owner request. Its original turn is free of the continuation budget. */
-import type { StopReason } from "@caupulican/pi-ai";
 import type { NoulReading } from "../../kernel/decision/noul.ts";
+import type {
+	OrdinaryWorkJudgmentRef as OrdinaryWorkJudgment,
+	OrdinaryWorkReviewGateRef as OrdinaryWorkReviewGate,
+	OrdinaryWorkStopEvidenceRef as OrdinaryWorkStopEvidence,
+} from "../../kernel/l2b-runtime-ports.ts";
 import {
 	ORDINARY_WORK_EVIDENCE_CHARS,
 	type OrdinaryReportingRequirements,
@@ -17,6 +21,9 @@ export {
 	type OrdinaryReportingRequirements,
 	type OrdinaryReportingVerdict,
 	type OrdinaryWorkCorrection,
+	type OrdinaryWorkJudgment,
+	type OrdinaryWorkReviewGate,
+	type OrdinaryWorkStopEvidence,
 };
 export const ORDINARY_WORK_MAX_CONTINUATIONS = 3;
 
@@ -26,49 +33,6 @@ export const ORDINARY_REPORTING_RESERVATION = "reporting_reply_reserved";
 export const ORDINARY_WORK_CONTINUATION_TYPE = "ordinary-work-continuation";
 
 type OrdinaryReportJudgment = "report_ready" | "report_review_needed";
-
-export type OrdinaryWorkJudgment =
-	| "fulfilled"
-	| "actionable"
-	| OrdinaryReportJudgment
-	| "waiting"
-	| "owner_needed"
-	| "unverified";
-export type OrdinaryWorkReviewGate =
-	| Exclude<OrdinaryWorkJudgment, "actionable" | OrdinaryReportJudgment>
-	| "review"
-	| "limited";
-
-export interface OrdinaryWorkStopHostFacts {
-	readonly interrupted: boolean;
-	readonly terminalStopReason: StopReason | "missing";
-	readonly finalAnswerPresent: boolean;
-	readonly foregroundCallsSettled: true;
-	readonly foregroundReceipts: { readonly recorded: number; readonly included: number };
-	readonly backgroundReports: { readonly recorded: number; readonly included: number };
-	/**
-	 * workers_reported: every worker attempt this request launched is terminal (a pending one keeps the request waiting
-	 * before any judgment). not_checked: no task runtime was loaded to count them. Detached tools are not inventoried.
-	 */
-	readonly pendingBackgroundWork: "workers_reported" | "not_checked";
-}
-
-export interface OrdinaryWorkStopEvidence {
-	readonly reporting?: OrdinaryReportingRequirements;
-	readonly latestOwnerRequest?: string;
-	readonly isCurrentOwnerQuote?: (quote: string) => boolean;
-	readonly request: string;
-	readonly answer: string;
-	readonly receipts: string;
-	readonly hasCompleteReceipt: boolean;
-	readonly hostFacts: OrdinaryWorkStopHostFacts;
-	readonly receiptSources?: readonly {
-		readonly callId: string;
-		readonly receiptStart: number;
-		readonly resultStart: number;
-		readonly resultEnd: number;
-	}[];
-}
 
 export function settleOrdinaryReporting(
 	substantive: OrdinaryWorkJudgment,

@@ -11,9 +11,9 @@ import { dirname } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import {
 	assertBoundedReadActive,
+	assertStableReadVersion,
 	type BoundedReadOptions,
 	readBoundedPublishedFile,
-	sameFileVersion,
 } from "../../kernel/storage/bounded-file.ts";
 import { readFileRangeInto, writeFileRangeFrom } from "../../kernel/storage/positioned-file.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
@@ -33,6 +33,7 @@ const KEYS_HEADER_BYTES = 12;
 const KEYS_SLOT_BYTES = 12;
 const KEYS_MIN_CAPACITY = 1024;
 const DIGEST_HEX_DIGITS = 12;
+const PRECISE_STAT = { bigint: true } as const;
 
 export class ContinuousChatCorruptError extends Error {
 	readonly filePath: string;
@@ -161,13 +162,7 @@ export async function ensureDurableDirectory(directory: string): Promise<void> {
 }
 
 async function missingFile(filePath: string): Promise<boolean> {
-	try {
-		await stat(filePath);
-		return false;
-	} catch (error) {
-		if (isMissingFileError(error)) return true;
-		throw error;
-	}
+	return (await stat(filePath).catch(ignoreMissing)) === undefined;
 }
 
 async function withDurableStagingFile(
@@ -218,6 +213,41 @@ export async function writeDurableAtomic(filePath: string, content: string | Buf
 	await withDurableStagingFile(filePath, (handle) =>
 		handle.writeFile(content, typeof content === "string" ? "utf8" : undefined),
 	);
+}
+
+/** Publish a closed database through a separate file, rechecking the source before every promotion attempt. */
+export async function copyDurableAtomic(sourcePath: string, filePath: string, signal?: AbortSignal): Promise<void> {
+	signal?.throwIfAborted();
+	const revision = await lstat(sourcePath, PRECISE_STAT);
+	const size = Number(revision.size);
+	if (!revision.isFile() || !Number.isSafeInteger(size) || size <= 0)
+		throw new ContinuousChatCorruptError(sourcePath, "Invalid staging source");
+	const source = await open(sourcePath, "r");
+	try {
+		const validateSource = async (): Promise<void> => {
+			assertStableReadVersion(
+				revision,
+				await source.stat(PRECISE_STAT),
+				await lstat(sourcePath, PRECISE_STAT).catch(ignoreMissing),
+				"Continuous-chat staging source",
+			);
+		};
+		await validateSource();
+		await withDurableStagingFile(
+			filePath,
+			async (target) => {
+				const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, size));
+				for (let offset = 0; offset < size; offset += buffer.length) {
+					const chunk = buffer.subarray(0, size - offset);
+					await readFileRangeInto(source, chunk, offset, sourcePath, signal);
+					await writeFileRangeFrom(target, chunk, offset, filePath);
+				}
+			},
+			{ signal, beforePublish: validateSource },
+		);
+	} finally {
+		await source.close();
+	}
 }
 
 const NODE_INDEX_CHUNK_ENTRIES = 4096;
@@ -313,7 +343,7 @@ export async function readRecordAt(
 	assertBoundedReadActive(options);
 	if (options !== undefined && (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > 1024 * 1024))
 		throw new Error("Continuous-chat bounded record exceeds its byte limit.");
-	const before = options === undefined ? undefined : await lstat(filePath).catch(ignoreMissing);
+	const before = options === undefined ? undefined : await lstat(filePath, PRECISE_STAT).catch(ignoreMissing);
 	assertBoundedReadActive(options);
 	if (options !== undefined && before === undefined) return undefined;
 	if (before !== undefined && !before.isFile()) throw new Error("Continuous-chat read source is not a regular file.");
@@ -324,7 +354,7 @@ export async function readRecordAt(
 	try {
 		assertBoundedReadActive(options);
 		if (before !== undefined) {
-			const opened = await handle.stat();
+			const opened = await handle.stat(PRECISE_STAT);
 			// Published records are immutable prefixes. A concurrent append can change size and
 			// timestamps without changing this record; only replacement changes its file identity.
 			if (!opened.isFile() || before.dev !== opened.dev || before.ino !== opened.ino)
@@ -332,7 +362,7 @@ export async function readRecordAt(
 		}
 		const record = await readOpenRecord(handle, filePath, position, bytes, options);
 		if (before !== undefined) {
-			const after = await lstat(filePath);
+			const after = await lstat(filePath, PRECISE_STAT);
 			if (after.dev !== before.dev || after.ino !== before.ino)
 				throw new Error("Continuous-chat source was replaced while reading.");
 		}
@@ -615,11 +645,9 @@ export async function rebuildKeysIndex(
 ): Promise<void> {
 	signal?.throwIfAborted();
 	const capacity = keysCapacityFor(count);
-	const expectedBytes = count * CONTINUOUS_CHAT_MESSAGE_INDEX_ENTRY_BYTES;
-	const revision = await lstat(messageIndexPath).catch((error: unknown) => {
-		if (count === 0 && isMissingFileError(error)) return undefined;
-		throw error;
-	});
+	const expectedBytes = BigInt(count * CONTINUOUS_CHAT_MESSAGE_INDEX_ENTRY_BYTES);
+	const pending = lstat(messageIndexPath, PRECISE_STAT);
+	const revision = count === 0 ? await pending.catch(ignoreMissing) : await pending;
 	if (revision !== undefined && (!revision.isFile() || revision.size !== expectedBytes)) {
 		throw new ContinuousChatCorruptError(messageIndexPath, "Message index does not match the key rebuild count");
 	}
@@ -627,20 +655,10 @@ export async function rebuildKeysIndex(
 	try {
 		const validateSource = async (): Promise<void> => {
 			signal?.throwIfAborted();
-			const current = await lstat(messageIndexPath).catch((error: unknown) => {
-				if (revision === undefined && isMissingFileError(error)) return undefined;
-				throw error;
-			});
-			if (revision === undefined) {
-				if (current !== undefined) throw new Error("Message index appeared during key rebuild.");
-			} else if (
-				source === undefined ||
-				current === undefined ||
-				!sameFileVersion(revision, current) ||
-				!sameFileVersion(revision, await source.stat())
-			) {
-				throw new Error("Message index changed during key rebuild.");
-			}
+			const current = await lstat(messageIndexPath, PRECISE_STAT).catch(ignoreMissing);
+			if (revision && source)
+				assertStableReadVersion(revision, await source.stat(PRECISE_STAT), current, "Message index");
+			else if (current) throw new Error("Message index appeared during key rebuild.");
 			signal?.throwIfAborted();
 		};
 		await validateSource();

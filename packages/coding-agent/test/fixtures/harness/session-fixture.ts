@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { hostname, tmpdir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { createEmptyUsage } from "@caupulican/pi-ai";
@@ -51,6 +51,7 @@ import {
 	createAgentSession,
 	openAgentSession,
 } from "../../../src/core/sdk.ts";
+import { getMachineCredentialBootstrapFiles } from "../../../src/core/secrets/credential-machine-session.ts";
 import { SettingsManager } from "../../../src/core/settings/settings-manager.ts";
 import { getDirectoryResourceProfileInfo } from "../../../src/core/settings/settings-rules.ts";
 import type { Settings } from "../../../src/core/settings/settings-schema.ts";
@@ -3724,7 +3725,13 @@ export class HarnessWorld {
 		try {
 			// Provisioning uses the process-wide guard and must unwind it if any seed fails.
 			this.windowsShell.provisionInstalledRuntime(HARNESS_PROJECT_CWD);
-			if (process.platform === "win32") this.io.seed(process.execPath, "virtual pi runtime\n");
+			if (process.platform === "win32") {
+				this.io.seed(process.execPath, "virtual pi runtime\n");
+				// The private-path guard resolves every denied file up to its volume, even on another drive.
+				// Model just those roots, never the host's credential files.
+				for (const path of getMachineCredentialBootstrapFiles(this.agentDir))
+					this.io.mkdirSync(parse(path).root, { recursive: true });
+			}
 			this.git.provisionInstalledExecutable();
 			// Process table of the fixture: an explicit empty /proc. Worker run environments list it to reap marked
 			// processes during disposal; the fixture starts no processes, so the listing is genuinely empty.

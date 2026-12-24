@@ -23,13 +23,25 @@ import {
 	reportingRequirementClassification,
 } from "./reporting-requirement-admission.ts";
 
+function answerSize(answer: string, earlier: readonly string[] = []): number {
+	return earlier.reduce((size, text) => size + text.length + 1, answer.length);
+}
+
 export function ordinaryStopState(evidence: OrdinaryWorkStopEvidence, redact: (text: string) => string) {
 	if (
 		evidence.request.length > OWNER_REQUEST_CHARACTERS ||
-		evidence.answer.length > ORDINARY_WORK_EVIDENCE_CHARS ||
+		answerSize(evidence.answer, evidence.earlierAnswers) > ORDINARY_WORK_EVIDENCE_CHARS ||
 		evidence.receipts.length > ORDINARY_WORK_EVIDENCE_CHARS
 	)
 		return undefined;
+	const answer = redact(evidence.answer);
+	const earlierAnswers = evidence.earlierAnswers?.map((text) => redact(text)) ?? [];
+	let size = answerSize(answer, earlierAnswers);
+	let first = 0;
+	while (size > ORDINARY_WORK_EVIDENCE_CHARS && first < earlierAnswers.length) {
+		size -= earlierAnswers[first]!.length + 1;
+		first++;
+	}
 	let receipts = "";
 	let cursor = 0;
 	const receiptCalls: NonNullable<OrdinaryWorkStopEvidence["receiptSources"]>[number][] = [];
@@ -76,13 +88,15 @@ export function ordinaryStopState(evidence: OrdinaryWorkStopEvidence, redact: (t
 		receiptCalls.length = 0;
 	}
 	if (
+		size > ORDINARY_WORK_EVIDENCE_CHARS ||
 		receipts.length > ORDINARY_WORK_EVIDENCE_CHARS ||
 		JSON.stringify(receiptCalls).length > ORDINARY_WORK_EVIDENCE_CHARS
 	)
 		return undefined;
 	return {
 		request: redact(evidence.request),
-		answer: redact(evidence.answer),
+		answer,
+		...(first < earlierAnswers.length ? { earlierAnswers: earlierAnswers.slice(first) } : {}),
 		receipts,
 		receiptCalls,
 		hasCompleteReceipt: evidence.hasCompleteReceipt,
@@ -211,17 +225,8 @@ export class OrdinaryWorkStopJudge {
 
 	async assess(evidence: OrdinaryWorkStopEvidence, signal?: AbortSignal) {
 		const state = ordinaryStopState(evidence, this.ports.redact);
-		if (!state) return { judgment: "unverified" as const, state };
-		if (!priorJudgesEnabled(this.options)) {
-			return {
-				judgment: "unverified" as const,
-				provisionalReportingReview: false,
-				reportingRequest: undefined,
-				presentationRestriction: undefined,
-				state,
-				reporting: undefined,
-			};
-		}
+		if (!state || !priorJudgesEnabled(this.options))
+			return { judgment: "unverified" as const, state, provisionalReportingReview: false };
 		const { receiptCalls: _receiptCalls, ...judgeState } = state;
 		const checkRestriction = Boolean(
 			evidence.reporting?.complete && evidence.reporting.requirements.length && evidence.answer.trim(),

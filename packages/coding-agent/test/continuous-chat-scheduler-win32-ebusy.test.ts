@@ -1,8 +1,13 @@
-import { mkdtemp, open, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { lstat, mkdtemp, open, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
+	CONTINUOUS_CHAT_MESSAGE_INDEX_ENTRY_BYTES,
+	copyDurableAtomic,
 	rebuildKeysIndex,
 	removeNodeIndexFile,
 	writeDurableAtomic,
@@ -17,6 +22,7 @@ vi.mock(import("node:fs/promises"), async (importOriginal) => {
 	const fs = await importOriginal();
 	return {
 		...fs,
+		lstat: vi.fn(fs.lstat) as typeof fs.lstat,
 		open: vi.fn(fs.open),
 		// The forwarding spy retains Node's encoding-dependent return type for callers.
 		readFile: vi.fn(fs.readFile) as typeof fs.readFile,
@@ -37,6 +43,7 @@ beforeEach(async () => {
 afterEach(async () => {
 	Object.defineProperty(process, "platform", platform);
 	vi.restoreAllMocks();
+	vi.mocked(lstat).mockReset();
 	vi.mocked(open).mockReset();
 	vi.mocked(readFile).mockReset();
 	vi.mocked(rm).mockReset();
@@ -98,13 +105,139 @@ it("retries stale database removal and database promotion during queue migration
 			expect(vi.mocked(rm).mock.calls.filter(([target]) => target === path)).toHaveLength(2);
 			expect(remaining).not.toContain(path);
 		}
-		const promotions = vi.mocked(rename).mock.calls.filter(([from, to]) => from === provisional && to === database);
+		const promotions = vi.mocked(rename).mock.calls.filter(([, to]) => to === database);
 		expect(promotions).toHaveLength(2);
+		expect(promotions[0]![0]).not.toBe(provisional);
+		expect(promotions[1]).toEqual(promotions[0]);
 		expect(JSON.parse(await readFile(queue, "utf8"))).toEqual({ schemaVersion: 3, storage: "sqlite" });
 		expect(scheduler.claim()).toMatchObject({ level: 0, ordinal: 0 });
 	} finally {
 		scheduler.close();
 	}
+});
+
+it("publishes without delete access to the SQLite source and discards it on the next open", async () => {
+	const queue = join(directory, "queue.json");
+	const provisional = join(directory, "queue.migrating.sqlite");
+	const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+	vi.mocked(rename).mockImplementation(async (source, destination) => {
+		if (source === provisional) throw busyError();
+		await fs.rename(source, destination);
+	});
+	vi.mocked(unlink).mockRejectedValueOnce(busyError());
+	const scheduler = await openContinuousChatScheduler(queue, 1024, async () => false);
+	try {
+		expect(unlink).toHaveBeenCalledWith(provisional);
+		expect((await fs.stat(provisional)).size).toBeGreaterThan(64 * 1024);
+		expect(JSON.parse(await readFile(queue, "utf8"))).toEqual({ schemaVersion: 3, storage: "sqlite" });
+		expect(scheduler.claim()).toMatchObject({ level: 0, ordinal: 0 });
+		scheduler.complete({ level: 0, ordinal: 0 });
+	} finally {
+		scheduler.close();
+	}
+	const reopened = await openContinuousChatScheduler(queue, 1024, async () => false);
+	try {
+		expect(await readdir(directory)).not.toContain("queue.migrating.sqlite");
+		expect(reopened.claim()).toMatchObject({ level: 0, ordinal: 1 });
+	} finally {
+		reopened.close();
+	}
+});
+
+it.runIf(process.platform === "win32")(
+	"publishes the queue under a native Windows delete-sharing lock",
+	async () => {
+		const queue = join(directory, "queue.json");
+		const provisional = join(directory, "queue.migrating.sqlite");
+		const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+		const close = vi.spyOn(ContinuousChatScheduler.prototype, "close");
+		let release: (() => Promise<void>) | undefined;
+		// Intercept the first read after SQLite closes. All file operations, including the failed rename, are native.
+		vi.mocked(open).mockImplementation(async (...args) => {
+			if (args[0] === provisional && !release) {
+				expect(close).toHaveReturnedTimes(1);
+				const script = `
+				$ErrorActionPreference = 'Stop'
+				$file = [IO.File]::Open($env:PI_TEST_QUEUE, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+				try { [Console]::WriteLine('locked'); [void][Console]::ReadLine() } finally { $file.Dispose() }
+			`;
+				const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+					env: { ...process.env, PI_TEST_QUEUE: provisional },
+					stdio: ["pipe", "pipe", "inherit"],
+					windowsHide: true,
+					timeout: 15_000,
+				});
+				const closed = once(child, "close");
+				release = async () => {
+					child.stdin.end();
+					expect(await closed).toEqual([0, null]);
+				};
+				const lines = createInterface({ input: child.stdout });
+				expect(await Promise.race([once(lines, "line"), closed])).toEqual(["locked"]);
+				await expect(fs.rename(provisional, `${provisional}.moved`)).rejects.toMatchObject({
+					code: expect.stringMatching(/^(EBUSY|EPERM|EACCES)$/),
+				});
+			}
+			return fs.open(...args);
+		});
+		try {
+			const scheduler = await openContinuousChatScheduler(queue, 2, async () => false);
+			try {
+				expect(release).toBeDefined();
+				expect(await readdir(directory)).toContain("queue.migrating.sqlite");
+				expect(JSON.parse(await readFile(queue, "utf8"))).toEqual({ schemaVersion: 3, storage: "sqlite" });
+				expect(scheduler.claim()).toMatchObject({ level: 0, ordinal: 0 });
+				scheduler.complete({ level: 0, ordinal: 0 });
+			} finally {
+				scheduler.close();
+			}
+		} finally {
+			await release?.();
+		}
+		const reopened = await openContinuousChatScheduler(queue, 2, async () => false);
+		try {
+			expect(await readdir(directory)).not.toContain("queue.migrating.sqlite");
+			expect(reopened.claim()).toMatchObject({ level: 0, ordinal: 1 });
+		} finally {
+			reopened.close();
+		}
+	},
+	30_000,
+);
+
+it("rejects a changed queue source before retrying publication and removes the staged copy", async () => {
+	const queue = join(directory, "queue.json");
+	vi.mocked(rename).mockImplementationOnce(async () => {
+		await writeFile(join(directory, "queue.migrating.sqlite"), "changed");
+		throw busyError();
+	});
+	await expect(openContinuousChatScheduler(queue, 1, async () => false)).rejects.toMatchObject({
+		name: "FileSnapshotChangedError",
+		message: "Continuous-chat staging source changed while it was being read.",
+	});
+	expect(rename).toHaveBeenCalledTimes(1);
+	expect(await readdir(directory)).toEqual(["queue.migrating.sqlite"]);
+});
+
+it.each(["database", "keys"])("rejects nanosecond-only source drift before retrying %s publication", async (mode) => {
+	const source = join(directory, "source");
+	const target = join(directory, "target");
+	await writeFile(source, Buffer.alloc(CONTINUOUS_CHAT_MESSAGE_INDEX_ENTRY_BYTES));
+	await writeFile(target, "published");
+	const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+	vi.mocked(rename).mockImplementationOnce(async () => {
+		vi.mocked(lstat).mockImplementationOnce(async (...args) => {
+			const snapshot = await fs.lstat(...args);
+			if ("mtimeNs" in snapshot) snapshot.mtimeNs += 1n;
+			return snapshot;
+		});
+		throw busyError();
+	});
+	const publish = mode === "database" ? copyDurableAtomic(source, target) : rebuildKeysIndex(target, source, 1);
+	await expect(publish).rejects.toMatchObject({ name: "FileSnapshotChangedError" });
+	expect(rename).toHaveBeenCalledTimes(1);
+	expect(await readFile(target, "utf8")).toBe("published");
+	expect((await readdir(directory)).sort()).toEqual(["source", "target"]);
 });
 
 it("cancels a pending backoff without firing its timer or starting another attempt", async () => {
@@ -153,7 +286,7 @@ it("cancels scheduler promotion during rename backoff before publishing the queu
 		name: "AbortError",
 	});
 	expect(rename).toHaveBeenCalledExactlyOnceWith(
-		join(directory, "queue.migrating.sqlite"),
+		expect.stringMatching(/queue\.sqlite\..+\.tmp$/),
 		join(directory, "queue.sqlite"),
 	);
 	expect(await readdir(directory)).toEqual(["queue.migrating.sqlite"]);

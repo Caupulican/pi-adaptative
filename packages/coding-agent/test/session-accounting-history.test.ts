@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -6,6 +6,8 @@ import { accountingProjectionPath } from "../src/core/cost/accounting-evidence.t
 import type { HistoricalAccountingProjection } from "../src/core/cost/accounting-projection.ts";
 import { SEMANTIC_USAGE_CUSTOM_TYPE, SPAWNED_USAGE_CUSTOM_TYPE } from "../src/core/cost/usage-records.ts";
 import { SessionAnalytics } from "../src/core/session-analytics.ts";
+import { stateFile } from "../src/core/storage/agent-paths.ts";
+import { openSqliteStore, SessionUsageLedger } from "../src/core/storage/sqlite-store.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
 import type { SessionManager } from "../src/kernel/session/session-manager.ts";
@@ -47,7 +49,7 @@ vi.mock("../src/core/cost/accounting-history.ts", async (importOriginal) => {
 	};
 });
 
-import { reconcileSessionAccounting } from "../src/core/cost/accounting-history.ts";
+import { readAccountingProjection, reconcileSessionAccounting } from "../src/core/cost/accounting-history.ts";
 import { SessionAccountingHistory } from "../src/core/cost/session-accounting-history.ts";
 
 const tempDirs: string[] = [];
@@ -90,7 +92,7 @@ async function makeTempSession() {
 		usesDefaultSessionDir: () => false,
 		hasDurableSessionFile: () => true,
 		getStorageRoots: () => roots,
-		getEntries: () => entries,
+		getEntries: () => entries.slice(),
 		getEntryCount: () => entries.length,
 		getEntriesSince: (startIndex: number) => entries.slice(startIndex),
 		getEntry: (id: string) => entries.find((entry) => entry.id === id),
@@ -101,6 +103,20 @@ async function makeTempSession() {
 	} as unknown as SessionManager;
 
 	return { dir, agentDir, sessionDir, sessionId, sessionFile, roots, entries, session, pushEntry, emit };
+}
+
+async function writeSessionHeader(fixture: Awaited<ReturnType<typeof makeTempSession>>): Promise<string> {
+	await mkdir(fixture.sessionDir, { recursive: true });
+	const header = {
+		type: "session",
+		version: 3,
+		id: fixture.sessionId,
+		timestamp: "2026-12-19T12:00:00.000Z",
+		cwd: fixture.dir,
+	};
+	const content = `${JSON.stringify(header)}\n`;
+	await writeFile(fixture.sessionFile, content);
+	return content;
 }
 
 function makeUsage(cost: number, tokens = 10) {
@@ -188,6 +204,24 @@ function makeProjection(
 
 async function flushMicrotasks(turns = 5): Promise<void> {
 	for (let i = 0; i < turns; i++) await Promise.resolve();
+}
+
+function makeAnalytics(fixture: Awaited<ReturnType<typeof makeTempSession>>, isDisposed = () => false) {
+	const onDailyUsageUpdated = vi.fn();
+	const analytics = new SessionAnalytics({
+		getState: () => ({ messages: [] }) as never,
+		getMessages: () => [],
+		getModel: () => undefined,
+		getSessionManager: () => fixture.session,
+		getPendingSemanticUsage: () => ({ reports: [], revision: 0, unresolved: 0 }),
+		getSettingsManager: () => ({ getTheme: () => undefined }),
+		getToolDefinition: () => undefined,
+		getToolArgumentValidationStats: () => ({}) as never,
+		getAgentDir: () => fixture.agentDir,
+		isDisposed,
+		onDailyUsageUpdated,
+	});
+	return { analytics, onDailyUsageUpdated };
 }
 
 describe("SessionAccountingHistory", () => {
@@ -345,17 +379,7 @@ describe("SessionAccountingHistory", () => {
 		accountingMocks.reconcile = async () => projection;
 
 		const getEntriesSinceSpy = vi.spyOn(fixture.session, "getEntriesSince");
-		const analytics = new SessionAnalytics({
-			getState: () => ({ messages: [] }) as never,
-			getMessages: () => [],
-			getModel: () => undefined,
-			getSessionManager: () => fixture.session,
-			getPendingSemanticUsage: () => ({ reports: [], revision: 0, unresolved: 0 }),
-			getSettingsManager: () => ({ getTheme: () => undefined }),
-			getToolDefinition: () => undefined,
-			getToolArgumentValidationStats: () => ({}) as never,
-			getAgentDir: () => fixture.agentDir,
-		});
+		const { analytics } = makeAnalytics(fixture);
 
 		expect(analytics.getSpawnedUsage().cost).toBeCloseTo(1.25, 8);
 		await flushMicrotasks();
@@ -368,19 +392,87 @@ describe("SessionAccountingHistory", () => {
 		await analytics.dispose();
 	});
 
+	it.each(["before hydration", "during shutdown"])(
+		"certifies only the projected receipt added %s when hydration finishes on shutdown",
+		async (timing) => {
+			const fixture = await makeTempSession();
+			const entry = makeSpawnedEntry("worker", "receipt");
+			const append = `${JSON.stringify(entry)}\n`;
+			const header = await writeSessionHeader(fixture);
+			const content = header + append;
+			const addReceipt = async () => {
+				await appendFile(fixture.sessionFile, append);
+				fixture.pushEntry(entry);
+			};
+			if (timing === "before hydration") await addReceipt();
+			const loading = Promise.withResolvers<HistoricalAccountingProjection>();
+			accountingMocks.readProjection = () => loading.promise;
+			let disposed = false;
+			const { analytics, onDailyUsageUpdated } = makeAnalytics(fixture, () => disposed);
+			analytics.getSpawnedUsage();
+			await flushMicrotasks();
+			disposed = true;
+			const projection = {
+				...makeProjection(fixture.sessionId, fixture.sessionFile),
+				source: { path: fixture.sessionFile, size: Buffer.byteLength(content), sha256: sha256Hex(content) },
+				groups: [
+					{
+						reportIds: ["receipt"],
+						evidence: [],
+						components: [{ sourceId: "reply", timestamp: entry.timestamp, usage: makeUsage(0.5) }],
+					},
+				],
+			};
+			const reconcile = vi.fn(async () => projection);
+			accountingMocks.reconcile = reconcile;
+			if (timing === "during shutdown") {
+				await addReceipt();
+				loading.resolve({
+					...makeProjection(fixture.sessionId, fixture.sessionFile),
+					source: { path: fixture.sessionFile, size: Buffer.byteLength(header), sha256: sha256Hex(header) },
+				});
+			} else loading.resolve(projection);
+			await flushMicrotasks();
+			await analytics.dispose();
+			expect(reconcile).toHaveBeenCalledTimes(timing === "during shutdown" ? 1 : 0);
+			expect(onDailyUsageUpdated).not.toHaveBeenCalled();
+			const store = openSqliteStore({ databasePath: stateFile(fixture.agentDir, "session-usage-ledger.sqlite") });
+			try {
+				const ledger = new SessionUsageLedger(store.database);
+				expect(ledger.getSessionSource(fixture.sessionFile)?.complete).toBe(true);
+				expect(store.database.prepare("SELECT event_id FROM session_usage_ledger").all()).toEqual([
+					{ event_id: "spawned:accounting:reply" },
+				]);
+			} finally {
+				store.close();
+			}
+		},
+	);
+
+	it("reconciles a final shutdown write after an initially empty history without waking the disposed host", async () => {
+		const fixture = await makeTempSession();
+		const content = await writeSessionHeader(fixture);
+		accountingMocks.readProjection = async () => undefined;
+		let disposed = false;
+		const { analytics, onDailyUsageUpdated } = makeAnalytics(fixture, () => disposed);
+		analytics.getSpawnedUsage();
+		await flushMicrotasks();
+		expect(onDailyUsageUpdated).toHaveBeenCalledOnce();
+		disposed = true;
+		const entry = makeSpawnedEntry("late", "late-receipt");
+		const append = `${JSON.stringify(entry)}\n`;
+		await appendFile(fixture.sessionFile, append);
+		fixture.pushEntry(entry);
+		await analytics.dispose();
+		accountingMocks.readProjection = undefined;
+		const refreshed = await readAccountingProjection(fixture.sessionFile, { exactSource: true });
+		expect(refreshed?.source.sha256).toBe(sha256Hex(content + append));
+		expect(onDailyUsageUpdated).toHaveBeenCalledOnce();
+	});
+
 	it("reconciles in a single pass against previous raw projection and rejects mismatched source", async () => {
 		const fixture = await makeTempSession();
-		const { mkdir } = await import("node:fs/promises");
-		await mkdir(fixture.sessionDir, { recursive: true });
-		const headerLine = JSON.stringify({
-			type: "session",
-			version: 3,
-			id: fixture.sessionId,
-			timestamp: "2026-12-19T12:00:00.000Z",
-			cwd: fixture.dir,
-		});
-		const content = `${headerLine}\n`;
-		await writeFile(fixture.sessionFile, content, "utf8");
+		const content = await writeSessionHeader(fixture);
 
 		const readProjectionSpy = vi.fn(async () => {
 			throw new Error("reconcileSessionAccounting must not call readAccountingProjection");
@@ -406,9 +498,37 @@ describe("SessionAccountingHistory", () => {
 		);
 	});
 
+	it("refreshes a projection when the transcript grows while close is joining its first load", async () => {
+		const fixture = await makeTempSession();
+		const content = await writeSessionHeader(fixture);
+		const original = await reconcileSessionAccounting(fixture.roots, fixture.sessionFile);
+		const loading = Promise.withResolvers<HistoricalAccountingProjection>();
+		const read = vi.fn(() => loading.promise);
+		accountingMocks.readProjection = read;
+		const history = new SessionAccountingHistory({
+			getSession: () => fixture.session,
+			isDisposed: () => false,
+			onUpdated: vi.fn(),
+			onError: vi.fn(),
+		});
+		history.entries();
+		await flushMicrotasks();
+		expect(read).toHaveBeenCalledOnce();
+
+		const entry = makeSemanticEntry("last", { route: "proactivity" });
+		const append = `${JSON.stringify(entry)}\n`;
+		await appendFile(fixture.sessionFile, append);
+		fixture.pushEntry(entry);
+		const closing = history.close();
+		loading.resolve(original);
+		await closing;
+		accountingMocks.readProjection = undefined;
+		const refreshed = await readAccountingProjection(fixture.sessionFile, { exactSource: true });
+		expect(refreshed?.source.sha256).toBe(sha256Hex(content + append));
+	});
+
 	it("flushes reconcileSessionAccounting on close when an existing projection is behind session file growth", async () => {
 		const fixture = await makeTempSession();
-		const { mkdir } = await import("node:fs/promises");
 		await mkdir(fixture.sessionDir, { recursive: true });
 		await writeFile(fixture.sessionFile, '{"type":"session"}\n', "utf8");
 		const projection = makeProjection(fixture.sessionId, fixture.sessionFile, ["r1"]);

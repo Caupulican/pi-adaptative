@@ -1,7 +1,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { withoutInheritedGitLocation } from "../util/exec.ts";
+import { GIT_SNAPSHOT_OPTIONS, withoutInheritedGitLocation } from "../util/exec.ts";
 import { createProcessScratchDirectory, removeProcessScratchDirectory } from "../util/process-scratch.ts";
 import type { CommitReceipt, PublishReceipt, PushReceipt, SideEffectReceipt } from "./delivery-bundle.ts";
 
@@ -299,10 +299,11 @@ async function treeForPaths(repoRoot: string, paths: readonly string[], signal?:
 	const directory = createProcessScratchDirectory("pi-delivery-index-");
 	const index = join(directory, "index");
 	try {
-		const env = { GIT_INDEX_FILE: index };
-		await gitText(repoRoot, ["read-tree", "HEAD"], { signal, env });
-		if (paths.length > 0) await gitText(repoRoot, ["add", "--", ...paths], { signal, env });
-		return await gitText(repoRoot, ["write-tree"], { signal, env });
+		const snapshot = (...args: string[]) =>
+			gitText(repoRoot, [...GIT_SNAPSHOT_OPTIONS, ...args], { signal, env: { GIT_INDEX_FILE: index } });
+		await snapshot("read-tree", "HEAD");
+		if (paths.length > 0) await snapshot("add", "--", ...paths);
+		return await snapshot("write-tree");
 	} finally {
 		removeProcessScratchDirectory(directory);
 	}

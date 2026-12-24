@@ -1,4 +1,5 @@
-import { stat } from "node:fs/promises";
+import type { Stats } from "node:fs";
+import { lstat, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import type { Usage } from "@caupulican/pi-ai";
@@ -25,7 +26,7 @@ import { accountingProjectionPath } from "./accounting-evidence.ts";
 import { accountingFragmentPath, readAccountingFragment } from "./accounting-fragments.ts";
 import { readAccountedSession } from "./accounting-history.ts";
 import { type ChargedRange, sweepChargedRanges } from "./charged-ranges.ts";
-import { sessionJournalPaths } from "./semantic-usage-journal.ts";
+import { journalStemOf, pendingJournalStems, sessionJournalPaths } from "./semantic-usage-journal.ts";
 import { chargedRangeOf } from "./session-usage.ts";
 import { USAGE_RECEIPT_CUSTOM_TYPE, usageOfReceipt, usageReceiptOf } from "./usage-receipt.ts";
 import {
@@ -40,10 +41,10 @@ import {
 	spawnedReportModel,
 } from "./usage-records.ts";
 
-/** True when any pending usage-journal sidecar JSON exists beside `sessionFile` (fail-closed on unreadable directory). */
+/** An unreadable directory or quarantined journal also prevents certification. */
 export function hasPendingUsageJournal(sessionFile: string): boolean {
 	try {
-		return sessionJournalPaths(sessionFile).some((path) => path.endsWith(".json"));
+		return sessionJournalPaths(sessionFile).some((path) => pendingJournalStems(path).length > 0);
 	} catch {
 		return true;
 	}
@@ -440,19 +441,13 @@ async function retainUsageRecords(
 		cachedUsageBytes -= cached.bytes;
 		fileUsageCache.delete(target);
 	};
-	if (records.length > MAX_CACHED_USAGE_RECORDS) {
-		remove(path);
-		return;
-	}
+	if (records.length > MAX_CACHED_USAGE_RECORDS) return remove(path);
 	let bytes = 0;
 	for (let index = 0; index < records.length; index++) {
 		if (index % 256 === 0) await yieldToEventLoop();
 		const record = records[index]!;
 		bytes += Buffer.byteLength(JSON.stringify(record));
-		if (bytes > MAX_CACHED_USAGE_BYTES) {
-			remove(path);
-			return;
-		}
+		if (bytes > MAX_CACHED_USAGE_BYTES) return remove(path);
 	}
 	// Cache replacement and counters form one synchronous transaction after all yielding work.
 	remove(path);
@@ -480,10 +475,10 @@ function backfillLedgerSession(
 	candidate: CandidateUsageFile,
 	sessionId: string,
 	entries: readonly SessionEntry[],
-	pendingFile: boolean,
-	hasFragment: boolean,
+	pendingFile = false,
 ): void {
 	try {
+		const hasFragment = Boolean(candidate.fragmentRevision);
 		const { deltas, hasRanged } = buildSessionUsageDeltas(sessionId, entries, { sourceFragment: hasFragment });
 		ledger.appendDeltas(deltas, {
 			sourceFile: resolve(candidate.filePath),
@@ -492,7 +487,7 @@ function backfillLedgerSession(
 			sourceMtimeMs: candidate.revision.mtimeMs,
 			complete: !hasRanged && !pendingFile && !hasFragment && !candidate.hasUsagePending,
 			hasFragment,
-			updatedAt: Math.max(Date.now(), candidate.projectionMtimeMs, candidate.fragmentMtimeMs),
+			updatedAt: Math.max(Date.now(), candidate.sidecarMtimeMs),
 		});
 	} catch {
 		// Best-effort backfill: JSONL scan remains the authoritative fallback.
@@ -619,11 +614,16 @@ function mergeLedgerTotals(totals: DailyUsageTotals, lt: SessionUsageLedgerTotal
 interface CandidateUsageFile {
 	readonly filePath: string;
 	readonly isLiveSource: boolean;
-	readonly revision: { readonly size: number; readonly mtimeMs: number };
-	readonly projectionMtimeMs: number;
-	readonly fragmentMtimeMs: number;
-	readonly hasUsagePending?: boolean;
+	readonly revision: Stats;
+	readonly projectionRevision: Stats | undefined;
+	readonly fragmentRevision: Stats | undefined;
+	readonly sidecarMtimeMs: number;
+	readonly hasUsagePending: boolean;
 	needsBackfill?: boolean;
+}
+
+function revisionKey(file: Stats | undefined): string {
+	return file ? `${file.dev}:${file.ino}:${file.size}:${file.mtimeMs}:${file.ctimeMs}` : "0";
 }
 
 function tryAggregateFromLedger(
@@ -636,8 +636,9 @@ function tryAggregateFromLedger(
 	const nonLive = candidates.filter((candidate) => !candidate.isLiveSource);
 	if (nonLive.length === 0) return undefined;
 	const dedupeIds: string[] = [];
+	let ranged = false;
 	for (const record of liveRecords) {
-		if (record.kind === "spawned" && record.range) return undefined;
+		if (record.kind === "spawned" && record.range) ranged = true;
 		const eventId = reportEventId(record);
 		if (eventId) dedupeIds.push(eventId);
 	}
@@ -647,23 +648,17 @@ function tryAggregateFromLedger(
 		(getSource) => {
 			const coveredSessionIds: string[] = [];
 			for (const candidate of nonLive) {
+				if (candidate.hasUsagePending || candidate.fragmentRevision) continue;
 				const source = getSource(resolve(candidate.filePath));
 				candidate.needsBackfill =
 					!source?.updatedAt ||
 					source.sourceSize !== candidate.revision.size ||
 					source.sourceMtimeMs !== candidate.revision.mtimeMs ||
-					candidate.projectionMtimeMs > source.updatedAt;
-				if (
-					candidate.needsBackfill ||
-					!source?.complete ||
-					source.hasFragment ||
-					candidate.fragmentMtimeMs ||
-					candidate.hasUsagePending
-				)
-					continue;
+					(candidate.projectionRevision?.mtimeMs ?? 0) > source.updatedAt;
+				if (candidate.needsBackfill || !source?.complete || source.hasFragment) continue;
 				coveredSessionIds.push(source.sessionId);
 			}
-			return coveredSessionIds.length === nonLive.length ? coveredSessionIds : undefined;
+			return !ranged && coveredSessionIds.length === nonLive.length ? coveredSessionIds : undefined;
 		},
 		dedupeIds,
 	);
@@ -692,32 +687,36 @@ export async function aggregateDailyUsageAsync(
 				.filter((entry) => entry.isDirectory())
 				.map((entry) => join(scope, entry.name))
 		: [scope];
-	const candidates: (CandidateUsageFile & {
-		readonly revisionFull: Awaited<ReturnType<typeof stat>>;
-		readonly projectionRevision: Awaited<ReturnType<typeof stat>> | undefined;
-		readonly fragmentRevision: Awaited<ReturnType<typeof stat>> | undefined;
-	})[] = [];
+	const candidates: CandidateUsageFile[] = [];
+	const pendingFiles: string[] = [];
 	const liveResolved = liveSession ? resolve(liveSession.filePath) : undefined;
 	for (const directory of directories) {
-		for (const { name } of await readDirectoryEntriesIfPresent(directory)) {
+		const files = await readDirectoryEntriesIfPresent(directory);
+		const journals = new Map<string, number>();
+		for (const { name } of files) {
+			for (const stem of pendingJournalStems(name)) {
+				const file = await lstat(join(directory, name)).catch(() => undefined);
+				const modified = file?.isFile() ? file.mtimeMs : Infinity;
+				journals.set(stem, Math.max(journals.get(stem) ?? 0, modified));
+			}
+		}
+		for (const { name } of files) {
 			if (!name.endsWith(".jsonl")) continue;
 			const filePath = join(directory, name);
 			const revision = await stat(filePath);
 			const projectionRevision = await stat(accountingProjectionPath(filePath)).catch(ignoreMissing);
 			const fragmentRevision = await stat(accountingFragmentPath(filePath)).catch(ignoreMissing);
-			if (
-				Math.max(revision.mtimeMs, projectionRevision?.mtimeMs ?? 0, fragmentRevision?.mtimeMs ?? 0) <
-				window.startMs
-			)
-				continue;
+			const journal = journals.get(journalStemOf(name));
+			if (journal !== undefined) pendingFiles.push(filePath);
+			const sidecarMtimeMs = Math.max(projectionRevision?.mtimeMs ?? 0, fragmentRevision?.mtimeMs ?? 0);
+			if (Math.max(revision.mtimeMs, sidecarMtimeMs, journal ?? 0) < window.startMs) continue;
+			if (journal !== undefined) totals.pending = true;
 			candidates.push({
 				filePath,
 				isLiveSource: liveResolved !== undefined && resolve(filePath) === liveResolved,
-				revision: { size: revision.size, mtimeMs: revision.mtimeMs },
-				projectionMtimeMs: projectionRevision?.mtimeMs ?? 0,
-				fragmentMtimeMs: fragmentRevision?.mtimeMs ?? 0,
-				hasUsagePending: hasPendingUsageJournal(filePath),
-				revisionFull: revision,
+				hasUsagePending: journal !== undefined,
+				sidecarMtimeMs,
+				revision,
 				projectionRevision,
 				fragmentRevision,
 			});
@@ -726,60 +725,41 @@ export async function aggregateDailyUsageAsync(
 	const liveRecords = liveSession ? await liveUsageRecords(liveSession) : [];
 	if (ledger) {
 		try {
+			// Revoke stale certifications even outside the window, but still check the other sources for backfill.
+			for (const file of pendingFiles) ledger.invalidateSessionSource(resolve(file));
 			const fastTotals = tryAggregateFromLedger(ledger, candidates, window, liveRecords, pending);
-			if (fastTotals) return fastTotals;
+			if (fastTotals) return totals.pending ? { ...fastTotals, pending: true } : fastTotals;
 		} catch {
 			// The authoritative file scan must not depend on a second query to an unavailable ledger.
 			ledger = undefined;
 		}
 	}
 	for (const candidate of candidates) {
-		const { filePath, isLiveSource, revisionFull: revision, projectionRevision, fragmentRevision } = candidate;
-		const projKey = projectionRevision
-			? `${projectionRevision.dev}:${projectionRevision.ino}:${projectionRevision.size}:${projectionRevision.mtimeMs}:${projectionRevision.ctimeMs}`
-			: "0";
-		const fragKey = fragmentRevision
-			? `${fragmentRevision.dev}:${fragmentRevision.ino}:${fragmentRevision.size}:${fragmentRevision.mtimeMs}:${fragmentRevision.ctimeMs}`
-			: "0";
-		const key = `${revision.dev}:${revision.ino}:${revision.size}:${revision.mtimeMs}:${revision.ctimeMs}:${projKey}:${fragKey}`;
+		const { filePath, isLiveSource, revision, projectionRevision, fragmentRevision } = candidate;
 		let records: DailyUsageRecord[];
 		if (isLiveSource && liveSession) {
 			records = liveRecords;
 		} else {
+			const key = [revision, projectionRevision, fragmentRevision].map(revisionKey).join(":");
 			const cached = fileUsageCache.get(filePath);
-			const needsLedgerBackfill = Boolean(ledger && candidate.needsBackfill && !fragmentRevision);
+			const needsLedgerBackfill = ledger && candidate.needsBackfill;
 			if (cached?.key === key && (!projectionRevision || !cached.pending) && !needsLedgerBackfill) {
 				records = cached.records;
 			} else {
 				records = [];
-				let projected: readonly SessionEntry[] | undefined;
-				let pendingFile = false;
-				let backfillSessionId: string | undefined;
-				if (projectionRevision) {
-					const accounted = await readAccountedSession(filePath);
-					if (accounted) {
-						projected = accounted.entries;
-						if (
-							ledger &&
-							!candidate.hasUsagePending &&
-							!accounted.projection.groups.some((group) => Boolean(group.pendingReports?.length))
-						) {
-							backfillSessionId = accounted.projection.sessionId;
-						}
-					} else {
-						pendingFile = true;
-						totals.pending = true;
-						if (fragmentRevision) projected = await readAccountingFragment(filePath);
-					}
-				} else if (fragmentRevision) {
-					projected = await readAccountingFragment(filePath);
-				}
+				const accounted = projectionRevision ? await readAccountedSession(filePath) : undefined;
+				const pendingFile = Boolean(projectionRevision && !accounted);
+				if (pendingFile) totals.pending = true;
+				const projected =
+					accounted?.entries ?? (fragmentRevision ? await readAccountingFragment(filePath) : undefined);
+				const backfill = candidate.hasUsagePending ? undefined : ledger;
 				if (projected) {
 					for (const entry of projected) records.push(...usageRecords(entry));
-					if (ledger && backfillSessionId)
-						backfillLedgerSession(ledger, candidate, backfillSessionId, projected, pendingFile, false);
+					const projection = accounted?.projection;
+					if (backfill && projection && !projection.groups.some((group) => group.pendingReports?.length))
+						backfillLedgerSession(backfill, candidate, projection.sessionId, projected);
 				} else {
-					const collected = ledger ? ([] as SessionEntry[]) : undefined;
+					const collected = backfill ? ([] as SessionEntry[]) : undefined;
 					const header = await visitSessionEntriesAsync(
 						filePath,
 						(line) => line.includes('"usage"') || LINES_WITHOUT_USAGE.some((type) => line.includes(type)),
@@ -788,15 +768,8 @@ export async function aggregateDailyUsageAsync(
 							records.push(...usageRecords(entry));
 						},
 					);
-					if (ledger && header.id && collected)
-						backfillLedgerSession(
-							ledger,
-							candidate,
-							header.id,
-							collected,
-							pendingFile,
-							Boolean(fragmentRevision),
-						);
+					if (backfill && header.id && collected)
+						backfillLedgerSession(backfill, candidate, header.id, collected, pendingFile);
 				}
 				await retainUsageRecords(filePath, key, records, pendingFile);
 			}

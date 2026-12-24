@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 
 const release = resolve(import.meta.dirname, "release.mjs");
-const redConclusions = new Set(["failure", "cancelled", "skipped"]);
+const blockedConclusions = new Set(["failure", "cancelled", "skipped", "pending", "missing"]);
 
 for (const scenario of [
 	"failure",
@@ -14,6 +14,7 @@ for (const scenario of [
 	"skipped",
 	"pending",
 	"missing",
+	"held",
 	"success",
 	"check-recovery",
 	"foreign-edit",
@@ -22,7 +23,7 @@ for (const scenario of [
 	"push-race",
 	"promote-local-tag",
 ]) {
-	const conclusion = ["failure", "cancelled", "skipped", "pending", "missing"].includes(scenario) ? scenario : "success";
+	const conclusion = blockedConclusions.has(scenario) ? scenario : "success";
 	test(`adoption execution: ${scenario}`, { skip: process.platform === "win32" }, (context) => {
 		const root = mkdtempSync(join(tmpdir(), "pi-release-adoption-"));
 		context.after(() => rmSync(root, { recursive: true, force: true }));
@@ -32,6 +33,7 @@ for (const scenario of [
 		const bin = join(root, "bin");
 		mkdirSync(join(work, "packages/ai"), { recursive: true });
 		mkdirSync(bin);
+		writeFileSync(join(bin, "package.json"), JSON.stringify({ type: "module" }));
 		const env = {
 			...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_"))),
 			GIT_AUTHOR_NAME: "fixture",
@@ -56,6 +58,10 @@ for (const scenario of [
 		git("init", "--initial-branch=main");
 		git("config", "core.autocrlf", "false");
 		git("add", "package.json", "package-lock.json", "packages/ai/package.json", "packages/ai/CHANGELOG.md");
+		if (scenario === "held") {
+			writeFileSync(join(work, "RELEASE_BLOCKERS.md"), "Unresolved regression");
+			git("add", "RELEASE_BLOCKERS.md");
+		}
 		git("commit", "-m", "Prepare local 1.0.1 release candidate");
 		git("remote", "add", "origin", origin);
 		git("push", "-u", "origin", "main");
@@ -100,14 +106,19 @@ for (const scenario of [
 			assert.equal(result.status, 1, result.stdout + result.stderr);
 			assert.equal(git("ls-remote", "--tags", "origin"), "");
 			if (scenario === "foreign-edit") assert.equal(readFileSync(join(work, "foreign.txt"), "utf8"), "another session's work");
-		} else if (redConclusions.has(scenario)) {
+		} else if (blockedConclusions.has(scenario) || scenario === "held") {
 			assert.equal(result.status, 1, result.stdout + result.stderr);
 			assert.equal(git("rev-parse", "HEAD"), source);
 			assert.equal(existsSync(join(work, "npm-calls.jsonl")), false);
 			assert.equal(readFileSync(join(work, "packages/ai/CHANGELOG.md"), "utf8"), notes);
 			assert.equal(git("tag", "-l"), "");
 			assert.equal(git("ls-remote", "--tags", "origin"), "");
-			assert.match(result.stderr, new RegExp(`ci\\.yml on ${source} concluded "${conclusion}"; main is not releasable\\.`));
+			if (scenario === "held") {
+				assert.match(result.stderr, /Release held by RELEASE_BLOCKERS\.md/);
+				return;
+			}
+			const reason = scenario === "pending" ? "is in_progress" : scenario === "missing" ? "has no run" : `concluded "${conclusion}"`;
+			assert.ok(result.stderr.includes(`ci.yml on ${source} ${reason}; main is not releasable.`), result.stderr);
 		} else if (scenario === "push-race") {
 			assert.equal(result.status, 75, result.stdout + result.stderr);
 			assert.equal(git("tag", "-l"), "");

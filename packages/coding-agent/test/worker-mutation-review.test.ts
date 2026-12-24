@@ -25,6 +25,7 @@ import {
 	workerToolCompletionNote,
 	workerWriteCitation,
 } from "../src/core/delegation/worker-attempt-tools.ts";
+import { normalizeWorkerClaimForHost } from "../src/core/delegation/worker-claim.ts";
 import {
 	WORKER_ATTEMPT_USAGE_BOUNDARY_CUSTOM_TYPE,
 	WorkerConversation,
@@ -34,15 +35,17 @@ import {
 	retainCancelledWorkerMutationClaim,
 	WorkerMutationEvidence,
 } from "../src/core/delegation/worker-mutation-evidence.ts";
-import { commandReceiptFor, workerCommandCheckCitation } from "../src/core/delegation/worker-receipts.ts";
+import { commandReceiptFor, receiptAlias, workerCommandCheckCitation } from "../src/core/delegation/worker-receipts.ts";
 import {
 	buildNeedsMoreRequest,
 	buildReportRequest,
 	createSubmitReportTool,
+	hostVerifiedChecks,
 	judgeSubmittedReport,
 	resolvedCheckReceipt,
 	type WorkerReportCapture,
 } from "../src/core/delegation/worker-report.ts";
+import { createWorkerReportFollowUp } from "../src/core/delegation/worker-report-follow-up.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { createWorkerResultContract } from "../src/core/orchestration/worker-result-adapter.ts";
 import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
@@ -53,7 +56,7 @@ import type { AgentContext } from "../src/kernel/loop-config.ts";
 import { advanceMessageContentRevision } from "../src/kernel/message-revision.ts";
 import { convertToLlm } from "../src/kernel/messages.ts";
 import { renderPathAliasLegend } from "../src/kernel/path-alias-legend.ts";
-import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import { MAX_SESSION_ENTRY_VISIT_COUNT, SessionManager } from "../src/kernel/session/session-manager.ts";
 import { reconcileTransientRecords, recordedTransientKinds } from "../src/kernel/transient-records.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";
 
@@ -520,7 +523,7 @@ describe("worker mutation review", () => {
 		const citation = JSON.parse(workerCommandCheckCitation(receipt)!);
 		const capture: WorkerReportCapture = {};
 		const receipts = [receipt];
-		const tool = createSubmitReportTool(capture, { rootAnswer: false, progress: false }, receipts);
+		const tool = createSubmitReportTool(capture, { rootAnswer: false, progress: false }, () => receipts);
 		const base = { status: "completed" as const, summary: "Checked the change." };
 		const judge = () =>
 			judgeSubmittedReport({
@@ -561,6 +564,130 @@ describe("worker mutation review", () => {
 		await expect(tool.execute("report", { ...base, checks: [{ result: "passed" }] })).rejects.toThrow(
 			"needs a host receiptId or exact command",
 		);
+	});
+
+	it("keeps early command citations through later work, claim review and attempt replay", async () => {
+		const session = sessionManager();
+		const conversation = workerConversation(session);
+		conversation.beginAttemptUsage("one", "first-owner");
+		const history = conversation.commandHistory("one");
+		const commands = Array.from(
+			{ length: 141 },
+			(_, i) =>
+				commandReceiptFor({
+					requestId: `request-${i}`,
+					toolCallId: "call",
+					toolName: "bash",
+					args: { command: `echo ${i}` },
+					isError: false,
+					result: { details: { exitCode: 0 } },
+				})!,
+		);
+		for (const receipt of commands.slice(0, 77)) history.push(receipt);
+		const capture: WorkerReportCapture = {};
+		const tool = createSubmitReportTool(capture, { rootAnswer: false, progress: false }, history.read);
+		const base = { status: "completed" as const, summary: "Checked." };
+		await tool.execute("report", {
+			...base,
+			checks: [
+				{ receiptId: receiptAlias(commands[0]!), result: "passed" },
+				{ receiptId: commands[1]!.id, result: "passed" },
+				{ command: "echo 2", result: "passed" },
+			],
+			requirements: [{ id: "r", status: "met", evidence: [receiptAlias(commands[3]!)] }],
+		});
+		const submitted = capture.submitted!;
+		const review = createWorkerReportFollowUp({
+			attemptId: "one",
+			cwd: process.cwd(),
+			requirementIds: ["r"],
+			writeEnabled: false,
+			verifier: false,
+			capabilities: { rootAnswer: false, progress: false },
+			capture,
+			receipts: history.read,
+			changedFiles: () => [],
+		});
+		expect(review.followUp({ providerTurns: 1, providerTurnLimit: 0, lastReplyEmpty: false })).toEqual([]);
+		for (const receipt of commands.slice(77)) history.push(receipt);
+		const { commandReceipts: receipts, hostVerdict } = review.settle();
+		expect(hostVerdict).toMatchObject({ verdict: "accepted", coveredRequirementIds: ["r"] });
+		expect(receipts).toHaveLength(64);
+		expect(receipts.slice(0, 4)).toEqual(commands.slice(0, 4));
+		expect(receipts.at(-1)).toEqual(commands.at(-1));
+		const claim = normalizeWorkerClaimForHost({
+			...base,
+			requestId: request.id,
+			changedFiles: [],
+			commandReceipts: receipts,
+			report: submitted.report,
+		});
+		expect(hostVerifiedChecks(claim)).toEqual(commands.slice(0, 3));
+		await expect(
+			tool.execute("too-many", {
+				...base,
+				checks: commands.slice(0, 64).map(({ id }) => ({ receiptId: id, result: "passed" as const })),
+				requirements: [{ id: "r", status: "met", evidence: [commands[64]!.id] }],
+			}),
+		).rejects.toThrow("at most 64 distinct command receipts");
+		expect(capture.submitted).toBe(submitted);
+		await tool.execute("full", {
+			...base,
+			checks: [
+				...commands.slice(0, 63).map(({ id }) => ({ receiptId: id, result: "passed" as const })),
+				{ command: "echo 63", result: "passed" },
+			],
+			requirements: [{ id: "r", status: "met", evidence: [commands[63]!.id] }],
+		});
+		expect(review.settle().hostVerdict?.verdict).toBe("accepted");
+		history.push(
+			commandReceiptFor({
+				requestId: "rerun",
+				toolCallId: "call",
+				toolName: "bash",
+				args: { command: "echo 63" },
+				isError: true,
+				result: { details: { exitCode: 1 } },
+			})!,
+		);
+		const correction = review.followUp({ providerTurns: 2, providerTurnLimit: 0, lastReplyEmpty: false });
+		expect(JSON.stringify(correction)).toContain("reduce the citations");
+		expect(review.settle()).toMatchObject({
+			commandReceipts: [],
+			hostVerdict: { verdict: "needs_more", reasonCodes: ["command_receipts_unavailable"] },
+		});
+		conversation.beginAttemptUsage("two", "next-owner");
+		const reopened = workerConversation(session);
+		expect(reopened.previousAttemptParentSession("two")).toBe("first-owner");
+		expect(reopened.commandHistory("two").read(submitted.report)).toEqual([]);
+		const replay = reopened.commandHistory("one", new Map()).read(submitted.report);
+		expect(replay.slice(0, 4)).toEqual(commands.slice(0, 4));
+		expect(hostVerifiedChecks({ report: submitted.report, commandReceipts: replay })).toEqual(commands.slice(0, 3));
+	});
+
+	it("keeps the bounded recovery window independent of host receipt rows", () => {
+		const conversation = workerConversation(sessionManager());
+		conversation.beginAttemptUsage("long");
+		conversation.appendMessage({ role: "user", content: "Inspect files.", timestamp: 1 });
+		const history = conversation.commandHistory("long");
+		for (let i = 0; i < MAX_SESSION_ENTRY_VISIT_COUNT; i++) {
+			history.push(
+				commandReceiptFor({
+					requestId: "long",
+					toolCallId: String(i),
+					toolName: "bash",
+					args: { command: `echo ${i}` },
+					isError: false,
+					result: { details: { exitCode: 0 } },
+				})!,
+			);
+		}
+		conversation.appendMessage({ role: "user", content: "Finish.", timestamp: 2 });
+		expect(conversation.getAttemptTranscript("long")?.messages.map(({ message }) => message.content)).toEqual([
+			"Inspect files.",
+			"Finish.",
+		]);
+		expect(history.read()).toHaveLength(64);
 	});
 
 	it.each(["cancelled", "failed", "completed"] as const)(
@@ -1007,7 +1134,7 @@ describe("worker mutation review", () => {
 		expect(carrierReceipts.has("exec-1")).toBe(false);
 
 		const capture: WorkerReportCapture = {};
-		const tool = createSubmitReportTool(capture, { rootAnswer: false, progress: false }, []);
+		const tool = createSubmitReportTool(capture, { rootAnswer: false, progress: false }, () => []);
 		expect(
 			Value.Check(tool.parameters, { status: "completed", summary: "ok", changes: [{ file: "a.ts", what: "" }] }),
 		).toBe(false);

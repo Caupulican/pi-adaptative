@@ -975,7 +975,7 @@ export class InteractiveMode {
 	private activityLaneSnapshot() {
 		const verification = this.session.getVerificationObligations();
 		const peerFindings = this.session.getSemanticVerificationObligations();
-		const edge = this.session.getEdgeGrants();
+		const edge = this.session.getTerminalEdgeGrants();
 		const ledger = this.session.backgroundLanes.getTaskRuntimeSnapshot();
 		const plans = namedPlanViews(ledger, this.runtimeHost.services.agentDir);
 		return {

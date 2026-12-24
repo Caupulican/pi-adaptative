@@ -1,7 +1,6 @@
 import type { ToolCall, ToolResultMessage } from "@caupulican/pi-ai";
 import type { SessionManager } from "../../kernel/node.ts";
 import { awaitPreflight } from "../../kernel/preflight.ts";
-import { shellWord } from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { ownerMessagesNewestFirst } from "../../kernel/turn-origin.ts";
 import { isPassingTestVerification, retainedVerificationDetails } from "../../kernel/verification-obligations.ts";
 import type { CodeModeTraceEntry } from "../codemode/receipt.ts";
@@ -16,11 +15,14 @@ import type {
 import { redactKnownSecrets, redactTokenShapes } from "../security/secret-text.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 
+import { commandWithoutLabel, matchesCommand, matchesTraceCommand, producingCommand } from "./command-evidence.ts";
 import { resolveNativeGoalFileEvidence } from "./file-evidence.ts";
 import { requirementKey } from "./goal-acceptance.ts";
 import type { GoalEvidenceKind, GoalEvidenceOutcome, GoalEvidenceRef, GoalState, Requirement } from "./goal-state.ts";
 import { isExplicitRequirementCheckContract } from "./requirement-checks.ts";
 import { resolvedGoalEvidenceObservation } from "./requirement-coverage.ts";
+
+export { producingCommand, pythonCallLanguage } from "./command-evidence.ts";
 
 type EvidenceTask = Pick<
 	BackgroundToolTaskRecord,
@@ -64,10 +66,14 @@ function boundedRedacted(text: string, limit: number): string {
 	return safe.length > limit ? `${safe.slice(0, limit)} [truncated]` : safe;
 }
 
-function toolObservation(call: ToolCall, output: string | undefined): string {
+function toolObservation(call: ToolCall, output: string | undefined, nested?: CodeModeTraceEntry): string {
+	const id = nested ? `${call.id}#${nested.n}` : call.id;
+	const operation = nested
+		? (nested.command ?? nested.tool)
+		: (producingCommand(call) ?? JSON.stringify(call.arguments ?? {}));
 	return [
-		`Tool ${call.name}, receipt ${call.id}, completed successfully.`,
-		`Operation: ${boundedRedacted(producingCommand(call) ?? JSON.stringify(call.arguments ?? {}), 1024)}`,
+		`Tool ${nested?.tool ?? call.name}, receipt ${id}, completed successfully.`,
+		`Operation: ${boundedRedacted(operation, 1024)}`,
 		`Observed output: ${output ? boundedRedacted(output, 4096) : "(no text retained)"}`,
 	].join("\n");
 }
@@ -87,56 +93,6 @@ export function resolveSessionUserEvidence(
 		if (textContentPrefix(turn.content).trim() === quote) return { verified: true, messageEntryId: turn.id };
 	}
 	return { verified: false, reason: "no user message on the active branch matches the complete quoted statement" };
-}
-
-/** The command a bash/python/run_process call actually ran, or undefined for any other call. */
-export function producingCommand(call: ToolCall): string | undefined {
-	if (call.name === "bash") {
-		const command = call.arguments?.command;
-		return typeof command === "string" ? command : undefined;
-	}
-	if (call.name === "run_process") {
-		// The tool runs its argv without a shell (`executable` and `args`): the same program written as one command line.
-		const executable = call.arguments?.executable;
-		if (typeof executable !== "string" || executable.length === 0) return undefined;
-		const args: unknown = call.arguments?.args;
-		if (args !== undefined && (!Array.isArray(args) || !args.every((arg): arg is string => typeof arg === "string")))
-			return undefined;
-		const words = (args ?? []) as string[];
-		return [shellWord(executable), ...words.map(shellWord)].join(" ");
-	}
-	if (call.name === "python") {
-		const code = call.arguments?.code ?? call.arguments?.scriptPath;
-		return typeof code === "string" ? code : undefined;
-	}
-	return undefined;
-}
-
-/** Language of a python call's recorded command (`python` for inline `code`, `python-file` for `scriptPath`). */
-export function pythonCallLanguage(call: ToolCall): "python" | "python-file" | undefined {
-	if (call.name !== "python") return undefined;
-	return typeof call.arguments?.code === "string" ? "python" : "python-file";
-}
-
-/** Only unquoted shell words have layout-insensitive separators; source and quoted bytes remain exact. */
-function simpleShellCommand(value: string): string | undefined {
-	const command = value
-		.replace(/^[ \t]+|[ \t]+$/g, "")
-		.replace(/;$/, "")
-		.replace(/[ \t]+$/g, "");
-	const words = command.split(/[ \t]+/);
-	return words.length > 0 && words.every((word) => word.length > 0 && shellWord(word) === word)
-		? words.join(" ")
-		: undefined;
-}
-
-function matchesProducingCommand(call: ToolCall, citation: string): boolean {
-	const produced = producingCommand(call);
-	if (produced === undefined) return false;
-	if (produced === citation) return true;
-	if (call.name === "python") return false;
-	const simple = simpleShellCommand(produced);
-	return simple !== undefined && simple === simpleShellCommand(citation);
 }
 
 const MAX_COMMAND_EXCERPT_CHARS = 60;
@@ -168,20 +124,16 @@ function codeModeTraceOf(
 	return codeMode.trace as readonly CodeModeTraceEntry[];
 }
 
-function matchesTraceCommand(entry: CodeModeTraceEntry, citation: string): boolean {
-	if (typeof entry.command !== "string") return false;
-	if (entry.command === citation) return true;
-	if (entry.tool === "python" || entry.pythonLang !== undefined) return false;
-	const simple = simpleShellCommand(entry.command);
-	return simple !== undefined && simple === simpleShellCommand(citation);
-}
-
-function nestedToolObservation(parentId: string, entry: CodeModeTraceEntry): string {
-	return [
-		`Tool ${entry.tool}, receipt ${parentId}#${entry.n}, completed successfully.`,
-		`Operation: ${boundedRedacted(entry.command ?? entry.tool, 1024)}`,
-		`Observed output: ${entry.outputExcerpt ? boundedRedacted(entry.outputExcerpt, 4096) : "(no text retained)"}`,
-	].join("\n");
+function* callsNewestFirst(branch: ReturnType<SessionManager["getBranch"]>) {
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const row = branch[index];
+		if (row.type !== "message" || row.message.role !== "assistant") continue;
+		const content = row.message.content;
+		for (let i = content.length - 1; i >= 0; i--) {
+			const call = content[i];
+			if (call?.type === "toolCall") yield { call, index };
+		}
+	}
 }
 
 const traceExcerpt = (command: string) =>
@@ -193,29 +145,19 @@ function unmatchedCommandReason(
 	isBuiltinTool: (toolName: string) => boolean,
 ): string {
 	const suggestions: string[] = [];
-	for (let index = branch.length - 1; index >= 0 && suggestions.length < MAX_SUGGESTED_CALLS; index--) {
-		const entry = branch[index];
-		if (entry?.type !== "message" || entry.message.role !== "assistant") continue;
-		const content = entry.message.content;
-		for (let part = content.length - 1; part >= 0 && suggestions.length < MAX_SUGGESTED_CALLS; part--) {
-			const call = content[part];
-			if (call?.type !== "toolCall") continue;
-			if (call.name === "execute") {
-				const trace = codeModeTraceOf(findTerminalToolResult(branch, index, call.id), isBuiltinTool);
-				if (trace) {
-					for (let t = trace.length - 1; t >= 0 && suggestions.length < MAX_SUGGESTED_CALLS; t--) {
-						const item = trace[t];
-						if (item && typeof item.command === "string") {
-							suggestions.push(`${call.id}#${item.n} (${traceExcerpt(item.command)})`);
-						}
-					}
-				}
-				continue;
+	for (const { call, index } of callsNewestFirst(branch)) {
+		if (call.name === "execute") {
+			const trace = codeModeTraceOf(findTerminalToolResult(branch, index, call.id), isBuiltinTool) ?? [];
+			for (let i = trace.length - 1; i >= 0 && suggestions.length < MAX_SUGGESTED_CALLS; i--) {
+				const item = trace[i];
+				if (typeof item?.command === "string")
+					suggestions.push(`${call.id}#${item.n} (${traceExcerpt(item.command)})`);
 			}
+		} else {
 			const command = producingCommand(call);
-			if (command === undefined) continue;
-			suggestions.push(`${call.id} (${traceExcerpt(command)})`);
+			if (command !== undefined) suggestions.push(`${call.id} (${traceExcerpt(command)})`);
 		}
+		if (suggestions.length === MAX_SUGGESTED_CALLS) break;
 	}
 	const base = "no producing call matches this id or exact command on the active branch";
 	return suggestions.length === 0
@@ -237,85 +179,56 @@ export function resolveSessionToolEvidence(
 	if (!locator) return fail("cite a producing toolCallId or its exact command");
 	const task = findBackgroundToolTask(backgroundTasks, locator);
 	const callId = task?.toolCallId ?? locator;
-	const labeledCommand = uri.replace(/^[ \t]*(?:command|cmd|run|shell|tool)[ \t]*[:=][ \t]*/i, "");
+	const labeledCommand = commandWithoutLabel(uri);
 	const branch = sessionManager.getBranch();
 	let call: ToolCall | undefined;
 	let callIndex = -1;
-	let matchedNested: { parentId: string; result: ToolResultMessage; entry: CodeModeTraceEntry } | undefined;
-	// Prefer an exact id over nested ids and command text, even if a later command happens to spell that id.
-	for (const selection of ["id", "nested-id", "command", "labeled-command"] as const) {
-		if (selection === "labeled-command" && labeledCommand === uri) continue;
-		const nestedMatch = selection === "nested-id" && !task ? NESTED_CALL_ID_RE.exec(callId) : null;
-		if (selection === "nested-id" && !nestedMatch) continue;
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const entry = branch[index];
-			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+	let nested: CodeModeTraceEntry | undefined;
+	// An exact call id takes precedence over a nested id, then the literal command and finally a labeled command.
+	const nestedId = NESTED_CALL_ID_RE.exec(callId);
+	search: for (const selection of ["id", "nested-id", "command", "labeled-command"] as const) {
+		if (task && selection !== "id") break;
+		if (selection === "nested-id" && !nestedId) continue;
+		const labeled = selection === "labeled-command";
+		if (labeled && labeledCommand === uri) continue;
+		const target = labeled ? labeledCommand : uri;
+		for (const { call: part, index } of callsNewestFirst(branch)) {
+			if (selection === "nested-id" && part.name !== "execute") continue;
 			if (selection === "id") {
-				call = entry.message.content.findLast(
-					(part): part is ToolCall => part.type === "toolCall" && part.id === callId,
-				);
-				if (call) {
-					callIndex = index;
-					break;
-				}
-				continue;
-			}
-			if (selection === "nested-id" && nestedMatch) {
-				const parentId = nestedMatch[1]!;
-				const nestedNumber = Number(nestedMatch[2]!);
-				const parent = entry.message.content.findLast(
-					(part): part is ToolCall => part.type === "toolCall" && part.id === parentId && part.name === "execute",
-				);
-				if (parent) {
-					const result = findTerminalToolResult(branch, index, parent.id);
-					if (!result) return fail("the producing execute call has no terminal result on the active branch");
-					if (result.toolName !== parent.name) return fail("the result does not match the called tool");
-					if (result.details && typeof result.details === "object" && "taskId" in result.details)
-						return fail("the background task's authoritative outcome is unavailable");
-					const traceEntry = codeModeTraceOf(result, isBuiltinTool)?.find((item) => item.n === nestedNumber);
-					if (!traceEntry) return fail(`no nested call #${nestedNumber} was recorded on ${parentId}`);
-					matchedNested = { parentId, result, entry: traceEntry };
-					break;
-				}
-				continue;
-			}
-			if (task) continue;
-			const target = selection === "labeled-command" ? labeledCommand : uri;
-			for (let partIndex = entry.message.content.length - 1; partIndex >= 0; partIndex--) {
-				const part = entry.message.content[partIndex];
-				if (part?.type !== "toolCall") continue;
-				if (part.name === "execute") {
-					const result = findTerminalToolResult(branch, index, part.id);
-					const trace = codeModeTraceOf(result, isBuiltinTool);
-					const traceEntry =
-						trace && result
-							? trace.findLast(
-									(item) =>
-										!(
-											selection === "labeled-command" &&
-											(item.tool === "python" || item.pythonLang !== undefined)
-										) && matchesTraceCommand(item, target),
-								)
-							: undefined;
-					if (traceEntry && result) {
-						matchedNested = { parentId: part.id, result, entry: traceEntry };
-						break;
-					}
+				if (part.id !== callId) continue;
+			} else if (part.name === "execute") {
+				const byId = selection === "nested-id" && nestedId;
+				if (byId && part.id !== byId[1]) continue;
+				const result = findTerminalToolResult(branch, index, part.id);
+				if (!result) {
+					if (byId) return fail("the producing execute call has no terminal result on the active branch");
 					continue;
 				}
-				if (selection === "labeled-command" && part.name === "python") continue;
-				if (matchesProducingCommand(part, target)) {
-					call = part;
-					callIndex = index;
-					break;
+				if (byId && result.toolName !== part.name) return fail("the result does not match the called tool");
+				const backgroundResult = result.details && typeof result.details === "object" && "taskId" in result.details;
+				const trace = codeModeTraceOf(result, isBuiltinTool);
+				nested = byId
+					? trace?.find((item) => item.n === Number(byId[2]))
+					: trace?.findLast((item) => matchesTraceCommand(item, target, labeled));
+				if (backgroundResult && (byId || nested))
+					return fail("the background task's authoritative outcome is unavailable");
+				if (!nested) {
+					if (byId) return fail(`no nested call #${byId[2]} was recorded on ${part.id}`);
+					continue;
 				}
-			}
-			if (call || matchedNested) break;
+			} else if (
+				(labeled && part.name === "python") ||
+				!matchesCommand(producingCommand(part), target, part.name === "python")
+			)
+				continue;
+			call = part;
+			callIndex = index;
+			break search;
 		}
-		if (call || matchedNested) break;
 	}
-	if (matchedNested) {
-		const { parentId, entry } = matchedNested;
+	if (!call) return fail(unmatchedCommandReason(branch, isBuiltinTool));
+	if (nested) {
+		const entry = nested;
 		const builtinEntry = isBuiltinTool(entry.tool);
 		if (
 			kind === "test" &&
@@ -327,14 +240,13 @@ export function resolveSessionToolEvidence(
 			return fail("the producing nested call has no trusted passing verification receipt");
 		return {
 			verified: true,
-			toolCallId: `${parentId}#${entry.n}`,
+			toolCallId: `${call.id}#${entry.n}`,
 			outcome: entry.outcome === "ok" ? "succeeded" : "failed",
 			...(observe && builtinEntry && entry.outcome === "ok"
-				? { observation: nestedToolObservation(parentId, entry) }
+				? { observation: toolObservation(call, entry.outputExcerpt, entry) }
 				: {}),
 		};
 	}
-	if (!call) return fail(unmatchedCommandReason(branch, isBuiltinTool));
 	// Only the host's builtin definition of the producing tool may prove a verification (see the function's note).
 	const builtinProducer = isBuiltinTool(call.name);
 	const background = task ?? findBackgroundToolTask(backgroundTasks, call.id);

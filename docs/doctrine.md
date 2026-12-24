@@ -141,6 +141,10 @@ stop review takes the newest contiguous set of complete call and result pairs th
 evidence budget. A long call may fit even when a short preview would truncate it. The first
 gap ends the evidence window so a newer contradiction cannot be skipped. Citations must
 match the result itself, and acknowledging a finding supplies no proof that it was fixed.
+An explicit fallback remains part of the request when its trigger occurs. Respect its
+original permissions. Review earlier answers from the same request even after an interrupted
+turn. Keep the newest whole replies that fit after redaction. A cleanup reply cannot hide a
+skipped fallback or erase a later recovery.
 Enforced by: packages/coding-agent/test/agent-loop-abort-listener.test.ts; packages/coding-agent/test/peer-review.test.ts; packages/coding-agent/test/peer-consultation.test.ts; packages/coding-agent/test/peer-session-store.test.ts; packages/coding-agent/test/ordinary-work-stop.test.ts; packages/coding-agent/test/unsettled-ladder-budget.test.ts
 
 **A chat import accounts for the sessions it actually handled.** Save the session IDs
@@ -148,6 +152,12 @@ before publishing the migration marker. After validation, persist the listing cu
 timestamp ties before writing a note. Recovery keeps later arrivals as messages across a restart.
 The legacy transcript summary hierarchy has been retired in favor of ICM continuous chat, so `packages/coding-agent/test/transcript-summary-backups.test.ts` is removed from `contracts.json`.
 Enforced by: packages/coding-agent/test/continuous-chat-handoff-authority.test.ts
+
+**Publish a complete snapshot before switching authority.** Windows migration checkpoints
+and closes the database, stages a durable copy, and rechecks the source before each rename.
+Publish the authority marker last. Edits must also recheck their original target on retry.
+A worker handoff opens a foreground turn. Only a compaction task requests a summary line.
+Enforced by: packages/coding-agent/test/continuous-chat-scheduler-win32-ebusy.test.ts; packages/coding-agent/test/crash-durability-and-ci-dedupe.test.ts; packages/coding-agent/test/continuous-chat-provider-history.test.ts
 
 **Continuous-chat extensions preserve delivered skill records and prior arrivals.** A discovered
 skill has a stable record identity and rides in the turn body. A fresh frame can replay the
@@ -199,7 +209,11 @@ Changed grants, peer messages and missing anchors require the original text. Tra
 and byte limits apply per page. Review must follow matching boundaries through all pages in
 order, with the earlier evidence fully reviewed.
 Successful native file operations can supply path receipts. Shell effects still require proof.
-Enforced by: packages/coding-agent/test/worker-mutation-review.test.ts; packages/coding-agent/test/worker-task-provider-projection.test.ts; packages/coding-agent/test/worker-transcript-projection.test.ts; packages/coding-agent/test/worker-terminal-handoff-guidance.test.ts; packages/coding-agent/test/foreground-history-work.test.ts
+A worker can cite an earlier command after its live receipt window rotates. Recover the
+citation from host records in the same attempt and reject missing or conflicting evidence.
+Merge direct results and saved observations in transcript order before selecting the latest
+outcome. A discarded report cannot reserve space in the recovered command history.
+Enforced by: packages/coding-agent/test/worker-command-claim-receipts.test.ts; packages/coding-agent/test/worker-mutation-review.test.ts; packages/coding-agent/test/worker-task-provider-projection.test.ts; packages/coding-agent/test/worker-transcript-projection.test.ts; packages/coding-agent/test/worker-terminal-handoff-guidance.test.ts; packages/coding-agent/test/foreground-history-work.test.ts
 
 **Cache reporting includes expected rebuilds.** Session reports count retained decisions for the
 session and its workers. These counts alone cannot establish a cache miss or a dollar amount.
@@ -244,8 +258,15 @@ Enforced by: packages/coding-agent/src/core/context/cache-custody.ts; packages/c
 select the reporting window and match live receipts within one database snapshot. A replacement
 projection can supersede a stored charge. Only the exact receipt set of a complete source earns a
 certification. An old certification or a new receipt requires reconciliation against session history.
+An abort before dispatch releases its reservation only after durable settlement. After
+dispatch, initial zero counters cannot establish usage. Keep the request recoverable until
+its receipt arrives. An unmeasured subscription request can free its dispatch slot while
+unknown metered spend continues to block further spending.
+A pending or quarantined journal invalidates even a cached certification. Check journal
+timestamps across day boundaries and keep backfilling unaffected sessions. Shutdown drains
+the final transcript revision before certifying the projection, even after disposal begins.
 An unavailable index leaves the file-based calculation usable.
-Enforced by: packages/coding-agent/test/cost-pricing-completeness.test.ts
+Enforced by: packages/coding-agent/test/continuous-chat-summary-abort.test.ts; packages/coding-agent/test/cost-pricing-completeness.test.ts; packages/coding-agent/test/session-accounting-history.test.ts; packages/coding-agent/test/session-shutdown.test.ts
 
 **A live knowledge replacement authorizes only its own proved wire interval.** The request planner
 marks the exact final provider-message range occupied by request-only projections. A replacement may
@@ -269,7 +290,9 @@ completed jobs and hold wakeups cannot refill it. Retries and corrections count 
 An undispatched reservation returns only to its original allowance. Tool-only subtrees can
 merge locally from typed evidence while zoom retains the original records. A completed import
 can leave a model summary deferred. Opening an empty session cannot fund that summary.
-Enforced by: packages/coding-agent/src/core/memory/continuous-chat-summary-demand.ts; packages/coding-agent/test/continuous-chat-accounting-circuit.test.ts; packages/coding-agent/test/continuous-chat-reduced-output.test.ts
+Local catch-up inspects at most 16 candidates per writer lock. When fresh work has
+priority, recheck that work after each deferral.
+Enforced by: packages/coding-agent/src/core/memory/continuous-chat-summary-demand.ts; packages/coding-agent/test/continuous-chat-accounting-circuit.test.ts; packages/coding-agent/test/continuous-chat-reduced-output.test.ts; packages/coding-agent/test/continuous-chat-spend-durable.test.ts
 
 **Summary accounting admission survives the process that dispatched it.** The shared spend owner
 records a fenced physical claim before transport, rechecks the daily limit under that same lock, and
@@ -277,14 +300,18 @@ atomically records available measured cost before releasing the claim. Each exac
 identity has one physical request at a time. A proven-dead reservation is cancelled as undispatched
 before cooldown. A live local reservation or request blocks competing summaries silently. Its
 completion wakes dispatch immediately, and a pending settlement or unrecovered receipt still
-requires a warning. An attempted request without recoverable usage remains globally held. Foreign or
-uncertain ownership also fences new spending. Known receipts across all keys replay before the
+requires a warning. An attempted request without recoverable usage remains globally held
+unless its physical admission proves subscription billing. Keep those pending receipts
+inspectable and pause at capacity. Preserve the v3 spend format. Under the same lock,
+record the subscription token and session identity digest before marking the request in
+flight. Missing or mismatched evidence grants no exemption. Foreign or uncertain ownership
+also fences new spending. Known receipts across all keys replay before the
 shared cap decision. Semantic receipt retention and the meter token remain pinned until canonical
 persistence and exact-token spend acknowledgement both succeed. Holds survive day rollover, and
 unreadable state refuses new paid work. Models require declared prices, including explicit zeros;
 recovery requires explicit price proof. Measured cost from an unhealthy or late response still
 counts once on its physical observation's UTC day; expired-day measured amounts remain archived.
-Enforced by: packages/coding-agent/src/core/memory/continuous-chat-spend.ts; packages/coding-agent/src/core/memory/continuous-chat-runtime.ts; packages/coding-agent/src/core/cost/semantic-usage-journal.ts; packages/coding-agent/test/continuous-chat-restart-cost-witness.test.ts; packages/coding-agent/test/semantic-summary-recovery-races.test.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-1-summary-accounting.ts
+Enforced by: packages/coding-agent/src/core/memory/continuous-chat-spend.ts; packages/coding-agent/src/core/memory/continuous-chat-runtime.ts; packages/coding-agent/src/core/cost/semantic-usage-journal.ts; packages/coding-agent/test/continuous-chat-restart-cost-witness.test.ts; packages/coding-agent/test/continuous-chat-spend-durable.test.ts; packages/coding-agent/test/semantic-summary-recovery-races.test.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-1-summary-accounting.ts
 
 **Summary retries count failed dispositions, not cancelled claims.** Claiming reserves one attempt;
 release or interrupted-claim recovery refunds that reservation exactly once under its claim fence.
@@ -719,14 +746,14 @@ Enforced by: packages/coding-agent/test/visualize.test.ts, packages/coding-agent
 
 ## Guards
 
-**The edge asks once; instructions, the session or the machine grant it, and nothing else in the
-tool layer ever asks.** Six class names remain for grants. Classification asks only for
-`destructive.fs` (deleting the repository, a directory that contains it, its `.git`, the home
-directory, a filesystem root, or a disk, including `gh repo delete`) and `toolkit.script`
-(executing a registered dangerous toolkit script). Git, including push, tag, reset, and commit,
-package publish and install, settings edits, and every other delete run without asking. Anything
-unknown is ordinary work and runs.
-Enforced by: packages/coding-agent/src/core/orchestration/agent-session-edge.ts (only: enforceSessionEdge asks or blocks); .github/workflows/ci.yml (Harness journeys step); packages/coding-agent/test/fixtures/harness/journeys/journey-1-owner-lifecycle.ts (asserts only: rm -rf .git asks, denial never runs)
+**The edge owns approval and revocation.** The ordinary guard covers destructive filesystem
+operations and registered dangerous toolkit scripts. The repository tier can additionally
+require approval for a protected operation, including editing a published GitHub release.
+A refusal identifies the required class. An owner grant must quote the exact owner message
+on the branch. The owner can inspect or revoke it through `/edge`. Third-party grants remain
+separate and cannot substitute for owner approval. A worker sees only grants applicable
+to its own live attempt and origin, using the same authority as execution.
+Enforced by: packages/coding-agent/test/repo-tier-and-test-guard.test.ts; packages/coding-agent/test/worker-execution-boundary.test.ts; packages/coding-agent/src/core/orchestration/agent-session-edge.ts (only: enforceSessionEdge asks or blocks); .github/workflows/ci.yml (Harness journeys step); packages/coding-agent/test/fixtures/harness/journeys/journey-1-owner-lifecycle.ts (asserts only: rm -rf .git asks, denial never runs)
 
 **System One judges every operation that can reach beyond the task; no pattern list decides it.**
 A shell command or a script says what it does in any language and any spelling, and a model blocked
@@ -806,7 +833,7 @@ execution boundaries (`session-role.ts`): no gate reads Python source or shell t
 none claims to contain arbitrary process code. The session proof of an ungranted class uses
 `npm publish` (`package.publish`). Root bash refuses a git invocation before the edge confirmer,
 so that proof is not a git command.
-Enforced by: packages/coding-agent/src/core/orchestration/agent-session-edge.ts (only: resolveEdgeConditions keeps a git discard when unowned changes may exist or status is unreadable); packages/coding-agent/src/core/autonomy/edge-policy.ts (only the toolkit scope key)
+Enforced by: packages/coding-agent/test/repo-tier-and-test-guard.test.ts; packages/coding-agent/test/worker-execution-boundary.test.ts; packages/coding-agent/src/core/orchestration/agent-session-edge.ts (only: resolveEdgeConditions keeps a git discard when unowned changes may exist or status is unreadable); packages/coding-agent/src/core/autonomy/edge-policy.ts (only the toolkit scope key)
 
 **A failed admission cannot erase already-executed work.** The scheduler drains dispatched siblings
 before terminating after reservation failure or cancellation. Completed tool results remain in
@@ -872,13 +899,22 @@ receiving branch and active findings after asynchronous work. A judged checkout 
 match the candidate used for admission. A prepared decision binds the current branch, finding,
 candidate and selected receipts. An unrelated read can finish during judgment without invalidating
 that proof. Losing proof after execution leaves the finding open and preserves the tool's actual result.
-Enforced by: packages/coding-agent/test/goal-verification-composition.test.ts; packages/coding-agent/test/verification-obligations.test.ts; packages/coding-agent/test/retained-verification-findings.test.ts; packages/coding-agent/test/verify-commands.test.ts; packages/coding-agent/test/verification-cross-repo-and-storage.test.ts; packages/coding-agent/test/verification-resolution-token.test.ts
+Queue receipts and completed judgments behind active session writes. Recheck the branch
+and proof before committing a judgment. A receipt remains usable for surviving findings
+that were open at dispatch. It cannot prove a finding opened during execution.
+A nested command can support a goal only after the host commits its parent result.
+Concurrent calls and shortened or omitted trace entries cannot redirect a premature citation
+to an older command. Only a retained receipt can be cited after execution.
+Enforced by: packages/coding-agent/test/session-goal-evidence.test.ts; packages/coding-agent/test/goal-verification-composition.test.ts; packages/coding-agent/test/verification-obligations.test.ts; packages/coding-agent/test/retained-verification-findings.test.ts; packages/coding-agent/test/verify-commands.test.ts; packages/coding-agent/test/verification-cross-repo-and-storage.test.ts; packages/coding-agent/test/verification-resolution-token.test.ts
 
 **Delivery uses the proven candidate.** Commit proof is local. A no-push binding covers branch and
 tag pushes. A dependent action waits for the preceding receipt, and the branch push names the
 reviewed revision or proven commit. A failed remote step preserves the local receipt and cannot
 trigger a retry of the entire sequence. These checks apply in YOLO.
-Enforced by: packages/coding-agent/src/core/objective-execution/delivery-proof.ts; packages/coding-agent/test/delivery-composition.test.ts
+An alternate index still writes to the real Git object store. Flush the snapshot's blobs and
+trees before retaining its reference or certifying a delivery candidate. Scope the durability
+settings to Pi's Git subprocesses.
+Enforced by: packages/coding-agent/test/session-work-diff.test.ts; packages/coding-agent/src/core/objective-execution/delivery-proof.ts; packages/coding-agent/test/delivery-composition.test.ts
 
 **Send Now restores undelivered input exactly once.** Ordinary and tool-driven turns use the same
 editor and clipboard queue. A known failure before dispatch returns the draft and its pasted ranges.
@@ -909,6 +945,10 @@ takes precedence over a stall. Recovery reconciles an expired assignment and che
 again at admission. An unchanged completed recovery gets one fixed recheck deadline. New evidence
 or a replacement assignment invalidates that delay. Ownership, verification and authority checks
 continue to govern each route. The goal tool, prompt and refusal share the threshold for a block.
+When all remaining work waits on outside state, a live watch holds continuation. Use only
+unbound watches for unrelated outside waits. Preserve the earliest deadline when an executor
+also has a backoff. An ended watch cannot keep a goal waiting. Pausing a goal from its own
+turn must leave that turn able to reply.
 Enforced by: packages/coding-agent/test/goal-continuation-controller.test.ts, packages/coding-agent/test/goal-plan-ownership.test.ts, packages/coding-agent/test/objective-worker-wait.test.ts, packages/coding-agent/test/objective-wait-recovery.test.ts, packages/coding-agent/test/goal-check-retention.test.ts, packages/coding-agent/test/goal-auto-continue-controller.test.ts, packages/coding-agent/test/goal-block-guidance.test.ts
 
 **Retry the failed delivery under its original identity.** A timer wakes reconciliation after
@@ -1985,7 +2025,9 @@ Enforced by: prose only
 **Maintenance commands use the same contracts as startup.** Moving a legacy transcript requires
 a complete UTF-8 header within the byte limit and a vacant destination. A short read can split a
 header and must not end it. A dry run leaves the filesystem unchanged.
-Provider setup commands must load before inspecting an installation. A catalog refresh keeps
+Provider setup commands must load before inspecting an installation. Each Claude Code
+executable needs a reviewed digest, even when builds share a version. Unrecognized builds
+use the packaged compatibility profile. A catalog refresh keeps
 provider order, tool support and pricing when several providers share the same feed. Both the full
 refresh and the Command Code sync stage public metadata without reading saved logins. They compare
 provider and model ID together before publishing. Catalogs must parse as TypeScript and each
@@ -2003,7 +2045,8 @@ the native generation request timer. The caller's abort signal stays connected t
 because a stalled body can leave the reader waiting indefinitely after the first event.
 Enforced by: packages/ai/test/command-code.test.ts
 
-**Command Code keeps conversation identity independent of cache retention.** Native generation
+**Command Code keeps conversation identity independent of cache retention.** Account and
+generation requests use the same reviewed protocol version. Native generation
 sends the owner in `x-session-id` and a UUID in `threadId`. Workers share their parent's transport
 owner and retain their own thread across retries, follow-ups and model changes. Each anonymous
 call owns one thread through all continuations. A session without an id starts with a UUIDv4, as the

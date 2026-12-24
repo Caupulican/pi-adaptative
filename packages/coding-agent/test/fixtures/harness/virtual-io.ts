@@ -723,6 +723,12 @@ export class VirtualFileSystem {
 		return node?.kind === "file" ? node.identity : undefined;
 	}
 
+	/** SQLite updates the open database inode internally, outside the application's fs calls. */
+	checkpointFile(path: string, identity: number | bigint, content: string): void {
+		const node = this.nodes.get(this.path(path));
+		if (node?.kind === "file" && node.identity === identity) this.replaceData(node, Buffer.from(content));
+	}
+
 	/** Every file and directory under `root` (inclusive), byte exact, without touching the ledger, faults or holds. */
 	captureTree(root: string): VirtualTreeCapture {
 		const base = this.path(root);

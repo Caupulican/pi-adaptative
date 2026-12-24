@@ -11,6 +11,9 @@ const DEFAULT_EXEC_MAX_BUFFER = 16 * 1024 * 1024;
 const DEFAULT_EXEC_TIMEOUT_MS = 10 * 60_000;
 const EXEC_KILL_GRACE_MS = 5_000;
 
+/** Scratch indexes still write loose objects to the real repository. Flush them before publishing a tree or ref. */
+export const GIT_SNAPSHOT_OPTIONS = ["-c", "core.fsync=all", "-c", "core.fsyncMethod=fsync"] as const;
+
 const INHERITED_GIT_LOCATION_KEYS = [
 	"GIT_DIR",
 	"GIT_WORK_TREE",
