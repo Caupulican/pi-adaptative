@@ -41,6 +41,7 @@ const MAX_LABEL_CHARS = 160;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:(?:[\\/]|$)/;
 const SHELL_PIPE_AFTER_RE = /\s*\|\s*(?:sh|bash|zsh|dash|pwsh|powershell)\b/iy;
 const OUTPUT_CMD_HEAD_RE = /\s*(?:echo|printf)\b/y;
+const CASE_KEYWORD_RE = /\bcase\b/;
 
 const SUSPICIOUS_SCRIPT_PATTERNS = [
 	{
@@ -482,19 +483,28 @@ function checkFileDependency(spec, cwdReal) {
 function findQuotedOutputSpans(command) {
 	const spans = [];
 	let quote = null;
-	let quoteStart = -1;
+	let quoteSubStart = -1;
+	let quoteSubSpans = [];
 	let quoteIsOutputArg = false;
-	let quoteSawExec = false;
+	let quoteComplexExec = false;
+	let execOpenIdx = -1;
 	let inBacktick = false;
 	let cmdSubstDepth = 0;
 	let segHeadStart = 0;
 	let segIsOutputCmd = null;
 
+	const pushSubSpan = (subEnd) => {
+		if (quoteIsOutputArg && subEnd > quoteSubStart + 1) {
+			quoteSubSpans.push([quoteSubStart, subEnd]);
+		}
+	};
+
 	const maybeRecordSpan = (quoteEnd) => {
-		if (!quoteIsOutputArg || quoteSawExec) return;
+		if (!quoteIsOutputArg || quoteComplexExec) return;
+		pushSubSpan(quoteEnd);
 		SHELL_PIPE_AFTER_RE.lastIndex = quoteEnd + 1;
 		if (!SHELL_PIPE_AFTER_RE.test(command)) {
-			spans.push([quoteStart, quoteEnd]);
+			spans.push(...quoteSubSpans);
 		}
 	};
 
@@ -504,6 +514,7 @@ function findQuotedOutputSpans(command) {
 			if (ch === "'") {
 				maybeRecordSpan(i);
 				quote = null;
+				quoteSubSpans = [];
 			}
 			continue;
 		}
@@ -512,19 +523,37 @@ function findQuotedOutputSpans(command) {
 			continue;
 		}
 		if (quote === '"') {
+			const wasInExec = inBacktick || cmdSubstDepth > 0;
+			const execStart = i;
 			if (ch === "`") {
+				if (cmdSubstDepth > 0) quoteComplexExec = true;
 				inBacktick = !inBacktick;
-				quoteSawExec = true;
 			} else if (ch === "$" && command[i + 1] === "(") {
+				if (inBacktick || cmdSubstDepth > 0) quoteComplexExec = true;
+				else execOpenIdx = i;
 				cmdSubstDepth++;
-				quoteSawExec = true;
 				i++;
 			} else if (ch === ")" && cmdSubstDepth > 0) {
+				if (cmdSubstDepth === 1 && execOpenIdx >= 0 && CASE_KEYWORD_RE.test(command.slice(execOpenIdx, i))) {
+					quoteComplexExec = true;
+				}
 				cmdSubstDepth--;
-			} else if (ch === '"' && !inBacktick && cmdSubstDepth === 0) {
+			} else if (ch === '"' && !wasInExec) {
 				maybeRecordSpan(i);
 				quote = null;
-				quoteSawExec = false;
+				quoteSubSpans = [];
+				quoteComplexExec = false;
+				execOpenIdx = -1;
+				continue;
+			} else if (cmdSubstDepth > 0 && (ch === "(" || ch === "'" || ch === '"')) {
+				quoteComplexExec = true;
+			}
+			const nowInExec = inBacktick || cmdSubstDepth > 0;
+			if (!wasInExec && nowInExec) {
+				pushSubSpan(execStart);
+			} else if (wasInExec && !nowInExec) {
+				quoteSubStart = i;
+				execOpenIdx = -1;
 			}
 			continue;
 		}
@@ -537,8 +566,10 @@ function findQuotedOutputSpans(command) {
 			cmdSubstDepth--;
 		} else if (ch === "'" || ch === '"') {
 			quote = ch;
-			quoteStart = i;
-			quoteSawExec = false;
+			quoteSubStart = i;
+			quoteSubSpans = [];
+			quoteComplexExec = false;
+			execOpenIdx = -1;
 			if (cmdSubstDepth > 0 || inBacktick) {
 				quoteIsOutputArg = false;
 			} else {
@@ -590,10 +621,15 @@ function auditPackageJson(cwdReal, coverage, findings) {
 					rule.pattern.source,
 					rule.pattern.flags.includes("g") ? rule.pattern.flags : `${rule.pattern.flags}g`,
 				);
+				let spanIdx = 0;
 				for (const match of command.matchAll(globalPattern)) {
-					const matchStart = match.index;
-					const matchEnd = matchStart + match[0].length;
-					const advisory = quotedSpans.some(([s, e]) => s < matchStart && matchEnd <= e);
+					const mStart = match.index;
+					const mEnd = mStart + match[0].length;
+					while (spanIdx < quotedSpans.length && quotedSpans[spanIdx][1] <= mStart) {
+						spanIdx++;
+					}
+					const advisory =
+						spanIdx < quotedSpans.length && quotedSpans[spanIdx][0] < mStart && mEnd <= quotedSpans[spanIdx][1];
 					if (!advisory) {
 						findings.push({
 							severity: "critical",

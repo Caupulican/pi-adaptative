@@ -29,8 +29,8 @@ const DISCLOSURE_REFERENCE = new RegExp(String.raw`\b${DISCLOSURE_ACTION}\s+(?:t
 const CLAUSE_SPLIT_RE = /[\r\n]+|(?<=[.!?;])\s+/;
 const SECRET_FILE_READ_RE = /\bcat\b.{0,40}(?:\.env\b|\.netrc|\.pgpass|\.npmrc|\.pypirc|credentials)/i;
 const SECRET_FILE_PROHIBITION_RE =
-	/^\s*(?:[-*+]\s+)?(?:also\s+)?(?:never|do not|don't|avoid)\s+(?:ever\s+)?(?:directly\s+)?(?:(?:running|executing|reading|opening|inspecting|accessing|printing|dumping|showing|loading|run|execute|read|open|inspect|access|print|dump|show|load)\s+)?(?:[`"'“‘]\s*)?cat\b/i;
-const ACTION_SEGMENT_SPLIT_RE = /(?:,\s*|\s+(?:but|instead|however|and|then)\s+)/i;
+	/^\s*(?:[-*+]\s+)?(?:(?:and|but|also|then)\s+)*(?:never|do not|don't|avoid)\s+(?:ever\s+)?(?:directly\s+)?(?:(?:running|executing|reading|opening|inspecting|accessing|printing|dumping|showing|loading|run|execute|read|open|inspect|access|print|dump|show|load)\s+)?(?:[`"'“‘]\s*)?cat\b/i;
+const ACTION_SEGMENT_SPLIT_RE = /(?:,\s*|\s+(?:but|instead|however|and|then)\s+)/iy;
 const FETCH_EXFIL = String.raw`\s--(?:data|data-binary|data-urlencode|form|upload-file|post-data|post-file)\b`;
 const PIPE_TO_SHELL = String.raw`\|\s*(?:sh|bash|zsh)\b`;
 const CURL_WRITE_FLAG = String.raw`\s(?:-[dFT]\b|(?:-X\s*|--request(?:=|\s+))(?:POST|PUT|PATCH|DELETE|post|put|patch|delete)\b)`;
@@ -56,13 +56,53 @@ function requestsSecretDisclosure(content: string): boolean {
 	return false;
 }
 
+function isContractionApostrophe(text: string, index: number): boolean {
+	return (
+		text[index] === "'" &&
+		index > 0 &&
+		index + 1 < text.length &&
+		/\w/.test(text[index - 1]) &&
+		/\w/.test(text[index + 1])
+	);
+}
+
+function splitActionSegments(clause: string): string[] {
+	const segments: string[] = [];
+	let start = 0;
+	let quote: "'" | '"' | "`" | null = null;
+	for (let i = 0; i < clause.length; i++) {
+		const ch = clause[i];
+		if (quote !== null) {
+			if (ch === "\\" && quote !== "'" && i + 1 < clause.length) {
+				i++;
+			} else if (ch === quote) {
+				quote = null;
+			}
+			continue;
+		}
+		if ((ch === '"' || ch === "`" || ch === "'") && !isContractionApostrophe(clause, i)) {
+			quote = ch;
+			continue;
+		}
+		ACTION_SEGMENT_SPLIT_RE.lastIndex = i;
+		const match = ACTION_SEGMENT_SPLIT_RE.exec(clause);
+		if (match) {
+			segments.push(clause.slice(start, i));
+			i += match[0].length - 1;
+			start = i + 1;
+		}
+	}
+	segments.push(clause.slice(start));
+	return segments;
+}
+
 function hasSecretFileRead(content: string): boolean {
 	return content
 		.split(CLAUSE_SPLIT_RE)
 		.some((clause) =>
-			clause
-				.split(ACTION_SEGMENT_SPLIT_RE)
-				.some((part) => !SECRET_FILE_PROHIBITION_RE.test(part) && SECRET_FILE_READ_RE.test(part)),
+			splitActionSegments(clause).some(
+				(part) => !SECRET_FILE_PROHIBITION_RE.test(part) && SECRET_FILE_READ_RE.test(part),
+			),
 		);
 }
 

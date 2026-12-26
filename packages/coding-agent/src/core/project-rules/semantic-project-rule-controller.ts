@@ -81,17 +81,94 @@ export function boundedChange(patch: string | undefined, fileContents: Record<st
 	}
 	return { [created ? "createdFiles" : "filesAfterChange"]: files, truncated };
 }
+const isId = (c: string) => /[\w$]/.test(c);
+function skipWsAndComments(s: string, i: number): number {
+	while (i < s.length) {
+		if (/\s/.test(s[i]!)) i++;
+		else if (s[i] === "/" && s[i + 1] === "/") i = s.indexOf("\n", i + 2) + 1 || s.length;
+		else if (s[i] === "/" && s[i + 1] === "*") {
+			const e = s.indexOf("*/", i + 2);
+			i = e === -1 ? s.length : e + 2;
+		} else break;
+	}
+	return i;
+}
+function hasDynamicImportCall(src: string): boolean {
+	if (!src.includes("import")) return false;
+	const tpl: number[] = [];
+	for (let i = 0, inTpl = false, prevDot = false; i < src.length; ) {
+		if (inTpl) {
+			const c = src[i]!;
+			prevDot = false;
+			if (c === "\\") i += 2;
+			else if (c === "`") {
+				inTpl = false;
+				i++;
+			} else if (c === "$" && src[i + 1] === "{") {
+				tpl.push(0);
+				inTpl = false;
+				i += 2;
+			} else i++;
+			continue;
+		}
+		i = skipWsAndComments(src, i);
+		if (i >= src.length) break;
+		const c = src[i]!,
+			wasDot = prevDot;
+		prevDot = false;
+		if (c === "'" || c === '"') {
+			while (++i < src.length && src[i] !== c) if (src[i] === "\\") i++;
+			i++;
+		} else if (c === "`") {
+			inTpl = true;
+			i++;
+		} else if (c === "{" && tpl.length) {
+			tpl[tpl.length - 1]!++;
+			i++;
+		} else if (c === "}" && tpl.length) {
+			if (!tpl[tpl.length - 1]) {
+				tpl.pop();
+				inTpl = true;
+			} else tpl[tpl.length - 1]!--;
+			i++;
+		} else if (/[a-zA-Z_$]/.test(c)) {
+			let e = i + 1;
+			while (e < src.length && isId(src[e]!)) e++;
+			if (!wasDot && src.slice(i, e) === "import" && src[skipWsAndComments(src, e)] === "(") return true;
+			i = e;
+		} else {
+			prevDot = c === ".";
+			i++;
+		}
+	}
+	return false;
+}
+const PEM_BEGIN_RE = /-----BEGIN ([A-Z ]*PRIVATE KEY)-----/g;
+function hasHardcodedCredentialLiteral(src: string): boolean {
+	PEM_BEGIN_RE.lastIndex = 0;
+	for (let m = PEM_BEGIN_RE.exec(src); m; m = PEM_BEGIN_RE.exec(src)) {
+		const end = src.indexOf(`-----END ${m[1]}-----`, m.index + m[0].length);
+		if (end !== -1 && src.slice(m.index + m[0].length, end).trim()) return true;
+	}
+	return hasCredentialLiteral(
+		src
+			.replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----/g, "")
+			.replace(/https?:\/\/[^\s/:@]+:[^\s/@]+@/gi, (m) =>
+				m.slice(m.indexOf("://") + 3, -1).includes("${") ? "" : m,
+			),
+	);
+}
 type BuiltinCheck = readonly [string, (f: string, c: string) => boolean, string, string];
 const BUILTIN_FILE_CHECKS: readonly BuiltinCheck[] = [
 	[
 		"inline import",
-		(_f, c) => /\bimport\s*\(/.test(c),
+		(_f, c) => hasDynamicImportCall(c),
 		"Inline dynamic import detected",
 		"Move import to top-level import statement",
 	],
 	[
 		"hardcode key",
-		(_f, c) => hasCredentialLiteral(c),
+		(_f, c) => hasHardcodedCredentialLiteral(c),
 		"Potential hardcoded secret detected",
 		"Move credentials to environment variables or a secret store",
 	],
@@ -154,32 +231,31 @@ function toProjectRelativePath(filePath: string, cwd?: string): string {
 			? norm
 			: posix.normalize(norm);
 }
-type AddedDiffInfo = { readonly text: string; readonly lineNos: number[] };
 type DiffSection = {
 	path: string;
 	lines: string[];
 	isGit: boolean;
+	sawOldHeader: boolean;
 	hasHunk: boolean;
 	invalid: boolean;
 	remOld: number;
 	remNew: number;
-	nextNewLine: number;
-	added: { lineNo: number; text: string }[];
+	added: string[];
 	complete: boolean;
 };
 function splitUnifiedDiffSections(diff: string, cwd?: string): DiffSection[] {
 	const lines = diff.split(/\r?\n/),
 		sections: DiffSection[] = [];
 	let cur: DiffSection | undefined;
-	const mk = (path: string, isGit: boolean, ls: string[]): DiffSection => ({
+	const mk = (path: string, isGit: boolean, ls: string[], sawOldHeader = false): DiffSection => ({
 		path,
 		lines: ls,
 		isGit,
+		sawOldHeader,
 		hasHunk: false,
 		invalid: false,
 		remOld: 0,
 		remNew: 0,
-		nextNewLine: 1,
 		added: [],
 		complete: false,
 	});
@@ -192,14 +268,13 @@ function splitUnifiedDiffSections(diff: string, cwd?: string): DiffSection[] {
 			if (line.startsWith("\\")) continue;
 			if (line.startsWith("+")) {
 				if (cur.remNew === 0) cur.invalid = true;
-				cur.added.push({ lineNo: cur.nextNewLine++, text: line.slice(1) });
+				cur.added.push(line.slice(1));
 				cur.remNew--;
 			} else if (line.startsWith("-")) {
 				if (cur.remOld === 0) cur.invalid = true;
 				cur.remOld--;
 			} else if (line.startsWith(" ")) {
 				if (cur.remOld === 0 || cur.remNew === 0) cur.invalid = true;
-				cur.nextNewLine++;
 				cur.remOld--;
 				cur.remNew--;
 			} else {
@@ -213,23 +288,20 @@ function splitUnifiedDiffSections(diff: string, cwd?: string): DiffSection[] {
 			cur = mk(m ? toProjectRelativePath(m[2]!, cwd) : "", true, [line]);
 		} else if (!cur?.isGit && line.startsWith("--- ") && lines[i + 1]?.startsWith("+++ ")) {
 			flush();
-			cur = mk("", false, [line]);
-		} else if (line.startsWith("+++ ") && (!cur?.isGit || !cur.hasHunk)) {
-			if (!cur || (!cur.isGit && cur.path)) {
-				flush();
-				cur = mk("", false, []);
-			}
+			cur = mk("", false, [line], true);
+		} else if (line.startsWith("+++ ") && !cur?.hasHunk && (cur?.isGit || cur?.sawOldHeader)) {
 			const raw = line.slice(4).split("\t")[0]!.trim();
 			const parsed = cur.isGit ? raw.replace(/^b\//, "") : raw;
 			if (parsed !== "/dev/null") cur.path = toProjectRelativePath(parsed, cwd);
+			cur.sawOldHeader = false;
 			cur.lines.push(line);
 		} else {
 			const h = HUNK_HEADER_RE.exec(line);
 			if (h) {
 				if (!cur) cur = mk("", false, []);
-				const remOld = h[2] === undefined ? 1 : Number(h[2]);
-				const remNew = h[4] === undefined ? 1 : Number(h[4]);
-				Object.assign(cur, { hasHunk: true, remOld, nextNewLine: Number(h[3]), remNew });
+				cur.hasHunk = true;
+				cur.remOld = h[2] === undefined ? 1 : Number(h[2]);
+				cur.remNew = h[4] === undefined ? 1 : Number(h[4]);
 				cur.lines.push(line);
 			} else if (cur) {
 				if (line === "" && i === lines.length - 1) continue;
@@ -246,28 +318,23 @@ function splitUnifiedDiffSections(diff: string, cwd?: string): DiffSection[] {
 	return sections;
 }
 function addedLinesForFile(
-	diff: string,
+	sections: readonly DiffSection[],
 	file: string,
 	files: readonly string[],
-	cwd?: string,
-): AddedDiffInfo | undefined {
-	const sections = splitUnifiedDiffSections(diff, cwd);
+): string | undefined {
 	const picked = sections.some((s) => s.path)
 		? sections.filter((s) => s.path === file)
 		: files.length === 1
 			? sections
 			: [];
 	if (!picked.length || picked.some((s) => !s.complete)) return undefined;
-	const added = picked.flatMap((s) => s.added);
-	return { text: added.map((a) => a.text).join("\n"), lineNos: added.map((a) => a.lineNo) };
+	return picked.flatMap((s) => s.added).join("\n");
 }
 const filterDiffForScope = (
-	diff: string,
+	sections: readonly DiffSection[],
 	scope: readonly string[] | undefined,
 	all: readonly string[],
-	cwd?: string,
 ) => {
-	const sections = splitUnifiedDiffSections(diff, cwd);
 	if (!sections.length) return undefined;
 	const matching = sections.some((s) => s.path)
 		? sections.filter((s) => s.path && matchesFileScope(scope, s.path))
@@ -290,8 +357,8 @@ function splitRuleFrontmatter(text: string): {
 	const endIdx = normalized.indexOf("\n---", 3),
 		afterEnd = endIdx === -1 ? -1 : normalized.indexOf("\n", endIdx + 4);
 	if (endIdx === -1 || normalized.slice(endIdx + 4, afterEnd === -1 ? normalized.length : afterEnd).trim()) {
-		for (const line of normalized.slice(4).split("\n").slice(0, 40)) {
-			if (/^\s*[-*]\s+/.test(line)) break;
+		for (const line of normalized.slice(4).split("\n")) {
+			if (/^[-*]\s+/.test(line)) break;
 			if (/^\s*["']?(?:paths|globs)["']?\s*:/i.test(line)) return invalid;
 		}
 		return { fileScope, scanText: normalized, lineOffset: 0 };
@@ -335,10 +402,19 @@ const matchesScope = ({ scope }: SemanticRule, files: readonly string[]) =>
 type ScopeEvidenceCtx = {
 	fileContents?: Record<string, string>;
 	diffContent?: string;
+	parsedDiff?: readonly DiffSection[];
 	toolName?: string;
 	truncatedFiles?: readonly string[];
+	missingFiles?: ReadonlySet<string>;
 };
-const filterScopedRecords = (list: unknown, inScope: (p: string) => boolean): unknown[] | undefined => {
+const artifactPath = (r: Record<string, unknown>) =>
+	typeof r.path === "string" ? r.path : typeof r.uri === "string" ? r.uri : undefined;
+const filterScopedRecords = (
+	list: unknown,
+	inScope: (p: string) => boolean,
+	inScopeIds: ReadonlySet<string>,
+	outOfScopeIds: ReadonlySet<string>,
+): unknown[] | undefined => {
 	if (!Array.isArray(list)) return undefined;
 	const kept: unknown[] = [];
 	for (const e of list) {
@@ -347,12 +423,17 @@ const filterScopedRecords = (list: unknown, inScope: (p: string) => boolean): un
 		if (typeof item.path === "string") {
 			if (inScope(item.path)) kept.push(item);
 		} else if (Array.isArray(item.paths)) {
-			const matchedPaths = item.paths.filter((p): p is string => typeof p === "string" && inScope(p));
-			if (matchedPaths.length > 0) kept.push({ ...item, paths: matchedPaths });
+			const paths = item.paths.filter((p): p is string => typeof p === "string");
+			if (paths.length > 0 && paths.every(inScope)) kept.push(item);
+		} else if (Array.isArray(item.artifactIds)) {
+			const ids = item.artifactIds.filter((id): id is string => typeof id === "string");
+			if (ids.some((id) => inScopeIds.has(id)) && ids.every((id) => !outOfScopeIds.has(id))) kept.push(item);
 		}
 	}
 	return kept.length ? kept : undefined;
 };
+const nonEmpty = (v: unknown): boolean =>
+	Array.isArray(v) ? v.length > 0 : !!v && typeof v === "object" && Object.keys(v).length > 0;
 function scopeChangeEvidence(
 	change: unknown,
 	scope: readonly string[] | undefined,
@@ -363,6 +444,7 @@ function scopeChangeEvidence(
 ): { value: unknown; unpartitionable?: boolean } {
 	if (canonicalizeScope(scope)[0] === "**/*") return { value: change };
 	const out: Record<string, unknown> = { scope, changedFiles: scopedFiles };
+	const unpart = { value: undefined, unpartitionable: true };
 	const inScope = (p: string) => matchesFileScope(scope, toProjectRelativePath(p, cwd));
 	const filterEnt = (list: unknown) =>
 		Array.isArray(list) ? list.filter((e) => typeof e?.path === "string" && inScope(e.path)) : undefined;
@@ -373,22 +455,29 @@ function scopeChangeEvidence(
 		Object.assign(target, boundedChange(undefined, scopedContents!, created));
 		if (ctx?.truncatedFiles?.some(inScope)) target.truncated = true;
 	};
+	const parseDiff = (raw: string) =>
+		raw === ctx?.diffContent && ctx?.parsedDiff ? ctx.parsedDiff : splitUnifiedDiffSections(raw, cwd);
+	const missingScoped = ctx?.missingFiles ? scopedFiles.filter((f) => ctx.missingFiles!.has(f)) : [];
+	const missingBlocked = (secs?: readonly DiffSection[]) =>
+		missingScoped.length > 0 &&
+		(!secs?.length ||
+			missingScoped.some((f) =>
+				secs.some((s) => s.path)
+					? !secs.some((s) => s.path === f && s.complete)
+					: !(allFiles.length === 1 && secs.every((s) => s.complete)),
+			));
+	const fallbackContents = () => {
+		if (missingScoped.length || !nonEmpty(scopedContents)) return unpart;
+		applyScopedContents(out, ctx?.toolName === "write");
+		return { value: out };
+	};
 	if (typeof change === "string") {
-		const patch = filterDiffForScope(ctx?.diffContent ?? change, scope, allFiles, cwd);
-		if (patch !== undefined) return { value: { ...out, ...boundedChange(patch, {}, false) } };
-		if (scopedContents && Object.keys(scopedContents).length > 0) {
-			applyScopedContents(out, ctx?.toolName === "write");
-			return { value: out };
-		}
-		return { value: undefined, unpartitionable: true };
+		const secs = parseDiff(ctx?.diffContent ?? change);
+		const patch = filterDiffForScope(secs, scope, allFiles);
+		if (patch === undefined) return fallbackContents();
+		return missingBlocked(secs) ? unpart : { value: { ...out, ...boundedChange(patch, {}, false) } };
 	}
-	if (!change || typeof change !== "object" || Array.isArray(change)) {
-		if (scopedContents && Object.keys(scopedContents).length > 0) {
-			applyScopedContents(out, ctx?.toolName === "write");
-			return { value: out };
-		}
-		return { value: undefined, unpartitionable: true };
-	}
+	if (!change || typeof change !== "object" || Array.isArray(change)) return fallbackContents();
 	const rec = change as Record<string, unknown>;
 	const recEntries = Object.entries(rec);
 	const allRelSet = new Set(allFiles.map((f) => toProjectRelativePath(f, cwd)));
@@ -397,69 +486,86 @@ function scopeChangeEvidence(
 		recEntries.every(([, v]) => typeof v === "string") &&
 		recEntries.some(([k]) => allRelSet.has(toProjectRelativePath(k, cwd)))
 	) {
+		if (missingScoped.length) return unpart;
 		const scopedMap = filterMap(rec) as Record<string, string>;
-		if (Object.keys(scopedMap).length === 0) return { value: undefined, unpartitionable: true };
-		return { value: { ...out, ...boundedChange(undefined, scopedMap, ctx?.toolName === "write") } };
+		return nonEmpty(scopedMap)
+			? { value: { ...out, ...boundedChange(undefined, scopedMap, ctx?.toolName === "write") } }
+			: unpart;
 	}
 	for (const k of PROOF_FIELDS) if (k in rec && rec[k] !== undefined) out[k] = rec[k];
-	for (const k of ["verificationMatrix", "acceptanceEvidence"] as const) {
-		const kept = filterScopedRecords(rec[k], inScope);
-		if (kept) out[k] = kept;
+	const inScopeIds = new Set<string>(),
+		outOfScopeIds = new Set<string>();
+	if (Array.isArray(rec.artifacts)) {
+		out.artifacts = rec.artifacts.filter((a) => {
+			if (!a || typeof a !== "object" || Array.isArray(a)) return false;
+			const art = a as Record<string, unknown>;
+			const id = typeof art.artifactId === "string" ? art.artifactId : (art.id as string | undefined);
+			const p = artifactPath(art);
+			const ok = p !== undefined && inScope(p);
+			if (typeof id === "string") (ok ? inScopeIds : outOfScopeIds).add(id);
+			return ok;
+		});
 	}
-	if (Array.isArray(rec.artifacts)) out.artifacts = filterEnt(rec.artifacts);
+	const keptAcceptance = filterScopedRecords(rec.acceptanceEvidence, inScope, inScopeIds, outOfScopeIds);
+	if (keptAcceptance) out.acceptanceEvidence = keptAcceptance;
+	if (Array.isArray(rec.verificationMatrix)) {
+		const kept = filterScopedRecords(rec.verificationMatrix, inScope, inScopeIds, outOfScopeIds);
+		if (kept) out.verificationMatrix = kept;
+	} else if (rec.verificationMatrix && typeof rec.verificationMatrix === "object") {
+		const ids = new Set(
+			keptAcceptance?.map((e) => (e as Record<string, unknown>).evidenceId).filter((v) => typeof v === "string"),
+		);
+		const entries = Object.entries(rec.verificationMatrix as Record<string, unknown>).filter(([id]) => ids.has(id));
+		if (entries.length) out.verificationMatrix = Object.fromEntries(entries);
+	}
 	if (rec.deliveryCandidate && typeof rec.deliveryCandidate === "object" && !Array.isArray(rec.deliveryCandidate)) {
-		const nextDc: Record<string, unknown> = {};
-		for (const [k, v] of Object.entries(rec.deliveryCandidate as Record<string, unknown>))
-			nextDc[k] =
+		out.deliveryCandidate = Object.fromEntries(
+			Object.entries(rec.deliveryCandidate as Record<string, unknown>).map(([k, v]) => [
+				k,
 				k === "ownedPaths" && Array.isArray(v)
 					? v.filter((p) => typeof p === "string" && inScope(p))
 					: k === "ownedDigests" && Array.isArray(v)
 						? filterEnt(v)
-						: v;
-		out.deliveryCandidate = nextDc;
+						: v,
+			]),
+		);
 	}
 	const hasAfter = Array.isArray(rec.filesAfterChange),
 		hasCreated = Array.isArray(rec.createdFiles),
 		hasPatch = typeof rec.patch === "string";
+	let patchSecs: readonly DiffSection[] | undefined;
 	if (hasPatch || (ctx?.diffContent !== undefined && !hasAfter && !hasCreated)) {
-		const patch = filterDiffForScope(ctx?.diffContent ?? (rec.patch as string), scope, allFiles, cwd);
+		patchSecs = parseDiff(ctx?.diffContent ?? (rec.patch as string));
+		const patch = filterDiffForScope(patchSecs, scope, allFiles);
 		if (patch !== undefined) Object.assign(out, boundedChange(patch, {}, false));
 	} else if (hasAfter || hasCreated) {
-		if (scopedContents && Object.keys(scopedContents).length > 0) {
-			applyScopedContents(out, hasCreated || ctx?.toolName === "write");
-		} else {
+		if (nonEmpty(scopedContents)) applyScopedContents(out, hasCreated || ctx?.toolName === "write");
+		else {
 			if (hasAfter) out.filesAfterChange = filterEnt(rec.filesAfterChange);
 			if (hasCreated) out.createdFiles = filterEnt(rec.createdFiles);
 		}
 	}
 	if (rec.fileContents && typeof rec.fileContents === "object" && !Array.isArray(rec.fileContents)) {
 		const filtered = filterMap(rec.fileContents);
-		if (Object.keys(filtered).length > 0) out.fileContents = filtered;
+		if (nonEmpty(filtered)) out.fileContents = filtered;
 	}
 	if (Array.isArray(rec.paths)) out.paths = rec.paths.filter((p) => typeof p === "string" && inScope(p));
-	const hasFilteredContent =
-		(Array.isArray(out.filesAfterChange) && out.filesAfterChange.length > 0) ||
-		(Array.isArray(out.createdFiles) && out.createdFiles.length > 0) ||
-		typeof out.patch === "string";
-	if (!hasFilteredContent && scopedContents && Object.keys(scopedContents).length > 0) {
+	if (
+		!nonEmpty(out.filesAfterChange) &&
+		!nonEmpty(out.createdFiles) &&
+		typeof out.patch !== "string" &&
+		nonEmpty(scopedContents)
+	) {
 		applyScopedContents(out, ctx?.toolName === "write");
 	}
 	if (out.truncated === undefined && typeof rec.truncated === "boolean") out.truncated = rec.truncated;
-	const hasConcreteEvidence =
-		(Array.isArray(out.filesAfterChange) && out.filesAfterChange.length > 0) ||
-		(Array.isArray(out.createdFiles) && out.createdFiles.length > 0) ||
+	if (missingBlocked(typeof out.patch === "string" ? patchSecs : undefined)) return unpart;
+	const hasConcrete =
 		typeof out.patch === "string" ||
-		(out.fileContents !== undefined &&
-			typeof out.fileContents === "object" &&
-			!Array.isArray(out.fileContents) &&
-			Object.keys(out.fileContents as Record<string, unknown>).length > 0) ||
-		(Array.isArray(out.artifacts) && out.artifacts.length > 0) ||
-		(out.deliveryCandidate !== undefined &&
-			typeof out.deliveryCandidate === "object" &&
-			!Array.isArray(out.deliveryCandidate) &&
-			Array.isArray((out.deliveryCandidate as Record<string, unknown>).ownedPaths) &&
-			((out.deliveryCandidate as Record<string, unknown>).ownedPaths as unknown[]).length > 0);
-	return hasConcreteEvidence ? { value: out } : { value: undefined, unpartitionable: true };
+		["filesAfterChange", "createdFiles", "fileContents", "acceptanceEvidence", "verificationMatrix"].some((k) =>
+			nonEmpty(out[k]),
+		);
+	return hasConcrete ? { value: out } : unpart;
 }
 /** Compiles SemanticRule entries from Markdown source text (e.g. AGENTS.md, .pi/rules/*.md). FR-041, FR-042. */
 export function compileRulesFromText(text: string, sourcePath: string): SemanticRule[] {
@@ -590,12 +696,14 @@ export class SemanticProjectRuleController {
 		if (applicable.length === 0) return { passed: true, violations: [], checkedRules: 0 };
 		const deterministic = applicable.filter((r) => r.owner === "deterministic");
 		const semantic = applicable.filter((r) => r.owner === "semantic");
+		const evaluatedCount = deterministic.length + semantic.length;
 		const violations: RuleViolation[] = [],
 			detDoubts: RuleDoubt[] = [];
 		const fileEntries = Object.entries(input.fileContents ?? {}).map(([f, c]) => [normRel(f), c] as const);
 		const fileMap = new Map(fileEntries),
 			missingSet = new Set((input.missingFiles ?? []).map(normRel)),
 			truncatedSet = new Set((input.truncatedFiles ?? []).map(normRel));
+		const parsedDiff = input.diffContent ? splitUnifiedDiffSections(input.diffContent, input.cwd) : undefined;
 		const evidence =
 			input.boundedDiffEvidence ??
 			input.diffContent ??
@@ -612,17 +720,13 @@ export class SemanticProjectRuleController {
 				explanation,
 				suggestedFix,
 			});
-		const addedCache = new Map<string, AddedDiffInfo | undefined>();
-		const addedOf = (f: string) => {
-			if (!input.diffContent) return undefined;
-			if (!addedCache.has(f)) addedCache.set(f, addedLinesForFile(input.diffContent, f, normChanged, input.cwd));
-			return addedCache.get(f);
-		};
 		const scopeCtx: ScopeEvidenceCtx = {
 			fileContents: Object.fromEntries(fileEntries),
 			diffContent: input.diffContent,
+			parsedDiff,
 			toolName: input.toolName,
 			truncatedFiles: [...truncatedSet],
+			missingFiles: missingSet,
 		};
 		const checkFile = (
 			rule: SemanticRule,
@@ -632,26 +736,27 @@ export class SemanticProjectRuleController {
 			fix: string,
 		): "match" | "clean" | "unavailable" => {
 			const full = fileMap.get(f);
-			const added = addedOf(f);
-			if (full !== undefined && test(f, full)) {
+			const added = parsedDiff ? addedLinesForFile(parsedDiff, f, normChanged) : undefined;
+			if (added !== undefined && test(f, added)) {
 				push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
 				return "match";
 			}
-			if (truncatedSet.has(f)) {
-				const scanned = input.scanFile?.(f, (chunk) => test(f, chunk)) ?? "unavailable";
-				if (scanned === "match") {
-					push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
-					return "match";
-				}
-				if (scanned === "clean") return "clean";
-			}
-			if (full !== undefined && !missingSet.has(f) && !truncatedSet.has(f)) return "clean";
-			if (added !== undefined) {
-				if (test(f, added.text)) {
+			if (full !== undefined && !missingSet.has(f) && !truncatedSet.has(f)) {
+				if (test(f, full)) {
 					push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
 					return "match";
 				}
 				return "clean";
+			}
+			const scanned = input.scanFile?.(f, (chunk) => test(f, chunk)) ?? "unavailable";
+			if (scanned === "match") {
+				push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
+				return "match";
+			}
+			if (scanned === "clean") return "clean";
+			if (full !== undefined && test(f, full)) {
+				push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
+				return "match";
 			}
 			return "unavailable";
 		};
@@ -669,7 +774,9 @@ export class SemanticProjectRuleController {
 				const scopedDiff =
 					input.diffContent === undefined || allScope
 						? input.diffContent
-						: filterDiffForScope(input.diffContent, rule.scope, normChanged, input.cwd);
+						: parsedDiff
+							? filterDiffForScope(parsedDiff, rule.scope, normChanged)
+							: undefined;
 				const scopedEv =
 					input.boundedDiffEvidence === undefined || allScope
 						? { value: input.boundedDiffEvidence }
@@ -731,7 +838,7 @@ export class SemanticProjectRuleController {
 		if (violations.some(isBlockingViolation)) {
 			const idx = violations.findIndex(isBlockingViolation);
 			if (idx > 0) violations.unshift(...violations.splice(idx, 1));
-			return this.toValidationResult(violations, applicable.length, input.objectiveId, input.taskId);
+			return this.toValidationResult(violations, evaluatedCount, input.objectiveId, input.taskId);
 		}
 		const judged =
 			semantic.length > 0
@@ -745,20 +852,20 @@ export class SemanticProjectRuleController {
 		const bIdx = allViolations.findIndex(isBlockingViolation);
 		if (bIdx > 0) allViolations.unshift(...allViolations.splice(bIdx, 1));
 		if (allViolations.length === 0) {
-			if (allDoubts.length === 0) return this.toValidationResult([], applicable.length);
+			if (allDoubts.length === 0) return this.toValidationResult([], evaluatedCount);
 			const summaryEvent = judged.unavailable
 				? `Project rule diagnostic: System One could not judge ${semantic.length} project rule(s): ${judged.unavailable}`
 				: undefined;
 			return {
 				passed: true,
 				violations: [],
-				checkedRules: applicable.length,
+				checkedRules: evaluatedCount,
 				doubts: allDoubts,
 				...(summaryEvent && { advisory: true, summaryEvent }),
 			};
 		}
 		const mode = judged.findings.length > 0 || obligations.length > 0 ? "verification" : "deterministic";
-		const res = this.toValidationResult(allViolations, applicable.length, input.objectiveId, input.taskId, mode);
+		const res = this.toValidationResult(allViolations, evaluatedCount, input.objectiveId, input.taskId, mode);
 		return allDoubts.length > 0 ? { ...res, doubts: allDoubts } : res;
 	}
 	private async judgeSemanticRules(

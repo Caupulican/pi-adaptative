@@ -637,14 +637,13 @@ it("uses observedMutationPaths for postflight and completion rule checks even wh
 				},
 			};
 			const ensureRepairTasks = vi.fn(async () => {});
+			const ruleText =
+				route === "retrieve"
+					? "## Postflight\n- Never use inline import"
+					: "## Completion\n- Never use inline import";
 			const rules = new SessionProjectRules({
 				cwd: dir,
-				getTrustedRuleSources: () => [
-					{
-						path: "AGENTS.md",
-						content: "## Postflight\n- Never use inline import\n## Completion\n- Never use inline import",
-					},
-				],
+				getTrustedRuleSources: () => [{ path: "AGENTS.md", content: ruleText }],
 				getOwnerRulePolicies: () => [],
 				isSystemOneConfigured: () => false,
 				getDecisionEngine: () => undefined,
@@ -907,4 +906,244 @@ it("invalidates excess hunk lines and malformed later headers and enforces stric
 	});
 	expect(evaluate).not.toHaveBeenCalled();
 	expect(metaOnly.doubts?.some((d) => d.cause === "unavailable")).toBe(true);
+});
+
+it("blocks symlinked parent escapes in readChangedFiles and scanRuleFile (H4)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r6b-h4-"));
+	const outside = mkdtempSync(join(tmpdir(), "pi-r6b-h4-out-"));
+	const secret = ["sk", "proj", "9876543210zyxwvutsrqponm"].join("-");
+	try {
+		mkdirSync(join(dir, "src"), { recursive: true });
+		writeFileSync(join(outside, "escape.ts"), `export const leaked = "${secret}";\n`, "utf-8");
+		let linked = false;
+		try {
+			symlinkSync(outside, join(dir, "src", "ext"));
+			linked = true;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code !== "EPERM" && code !== "EACCES") throw error;
+		}
+		if (!linked) return;
+		const evaluate = vi.fn(async () => ({ answers: {} }));
+		const rules = new SessionProjectRules({
+			cwd: dir,
+			getTrustedRuleSources: () => [
+				{
+					path: "AGENTS.md",
+					content: "- Never hardcode key material\n- Review content <!-- system-one: phase=mutation -->",
+				},
+			],
+			getOwnerRulePolicies: () => [],
+			isSystemOneConfigured: () => true,
+			getDecisionEngine: () => ({ evaluate }),
+			recordRepairWork: vi.fn(),
+		});
+		const res = await rules.validateMutation({ toolName: "write", changedFiles: ["src/ext/escape.ts"] });
+		expect(res.violations).toEqual([]);
+		expect(res.doubts?.some((d) => d.cause === "unavailable")).toBe(true);
+		const passedState = JSON.stringify(evaluate.mock.calls);
+		expect(passedState).not.toContain(secret);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(outside, { recursive: true, force: true });
+	}
+});
+
+it("unions repositoryObserver.getWorkEvidence paths into observedMutationPaths (H5)", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r6b-h5-"));
+	try {
+		const ledger = new ObjectiveMutationLedger();
+		ledger.recordOwnedWrite("o", dir, "src/typed.ts");
+		const deps: ObjectiveExecutionControllerDeps = { runtime: { reconcileObjective: async () => emptyProjection() } };
+		const objectiveController = new ObjectiveExecutionController(deps);
+		attachSessionAdaptiveRuntime(
+			{
+				cwd: dir,
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(dir)),
+				setObjectiveExecutionController: vi.fn(),
+				goals: { objectiveRootExecutor: vi.fn() },
+				getExecutionCharter: vi.fn(),
+				settingsManager: { getNpmCommand: vi.fn() },
+				getExecutionLoopMode: vi.fn(),
+				getSystemOneController: () => undefined,
+				objectiveMutationId: () => "o",
+				mutationLedger: ledger,
+				repositoryObserver: {
+					deliveryBlockReason: () => undefined,
+					waitForQuiescence: async () => {},
+					getWorkEvidence: () => [{ changedPaths: ["src/shell.ts", "src/typed.ts"] }],
+				},
+				runtimeBuilder: { withTaskDirectoryContext: async (run: () => unknown) => run() },
+			} as unknown as SessionAdaptiveRuntimeAttachDeps,
+			{ objectiveController },
+		);
+		expect(deps.observedMutationPaths?.()).toEqual(["src/typed.ts", "src/shell.ts"]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("scans <=1 MiB contiguously, rejects isolated-hunk negative credit, invalidates orphan +++ headers, isolates live EvidenceContract/verificationMatrix, and excludes guidance from checkedRules (H6, M1-M6, LOW)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r6b-misc-"));
+	try {
+		mkdirSync(join(dir, "src"), { recursive: true });
+		const pad = "export const ok = 1;\n".repeat(4000);
+		writeFileSync(join(dir, "src", "spaced-import.ts"), `${pad}import${" ".repeat(300)}("pkg");\n`, "utf-8");
+		const prefixEnd = `${"x".repeat(32 * 1024 - 3)}END\nexport const more = 1;\n`;
+		writeFileSync(join(dir, "src", "anchor.ts"), prefixEnd, "utf-8");
+		const rules = new SessionProjectRules({
+			cwd: dir,
+			getTrustedRuleSources: () => [{ path: "AGENTS.md", content: "- Never use inline import" }],
+			getOwnerRulePolicies: () => [],
+			isSystemOneConfigured: () => false,
+			getDecisionEngine: () => undefined,
+			recordRepairWork: vi.fn(),
+		});
+		const spacedRes = await rules.validateMutation({ toolName: "write", changedFiles: ["src/spaced-import.ts"] });
+		expect(spacedRes.passed).toBe(false);
+		expect(spacedRes.violations.some((v) => v.targetFile === "src/spaced-import.ts")).toBe(true);
+
+		const anchorDirect = new SemanticProjectRuleController(
+			[
+				{
+					schema_version: "1.0",
+					rule_id: "rule-end-anchor",
+					source: { path: "AGENTS.md", line: 1 },
+					text: "No trailing END",
+					phase: "mutation",
+					consequence: "high",
+					owner: "deterministic",
+					enabled: true,
+					deterministic_check: { pattern: "END$" },
+				},
+			],
+			{ getDecisionEngine: () => undefined, isSystemOneConfigured: () => false },
+		);
+		const anchorRes = await anchorDirect.validate("mutation", {
+			changedFiles: ["src/anchor.ts"],
+			truncatedFiles: ["src/anchor.ts"],
+			fileContents: { "src/anchor.ts": prefixEnd.slice(0, 32 * 1024) },
+			scanFile: (_f, test) => (test(prefixEnd) ? "match" : "clean"),
+		});
+		expect(anchorRes.passed).toBe(true);
+		expect(anchorRes.doubts ?? []).toEqual([]);
+
+		// M1: isolated clean added hunk must NOT suppress unavailable doubt when scan is unavailable.
+		const detCtrl = new SemanticProjectRuleController(
+			compileRulesFromText("- Never use inline import\n- Never hardcode key material", "AGENTS.md"),
+			{ getDecisionEngine: () => undefined, isSystemOneConfigured: () => false },
+		);
+		const cleanHunk = "--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,1 @@\n-const a = 1;\n+const a = 2;";
+		const m1 = await detCtrl.validate("mutation", {
+			changedFiles: ["src/a.ts"],
+			truncatedFiles: ["src/a.ts"],
+			fileContents: { "src/a.ts": "const ok = 1;" },
+			diffContent: cleanHunk,
+			scanFile: () => "unavailable",
+		});
+		expect(m1.doubts?.some((d) => d.cause === "unavailable")).toBe(true);
+
+		// M2: orphan `+++ counter;` after finished hunk invalidates the section.
+		const orphanDiff = `${cleanHunk}\n+++ counter;`;
+		const m2 = await detCtrl.validate("mutation", { changedFiles: ["src/a.ts"], diffContent: orphanDiff });
+		expect(m2.doubts?.some((d) => d.cause === "unavailable")).toBe(true);
+
+		// M3 & M4: live EvidenceContract artifactIds, verificationMatrix keyed by evidenceId, missing file guard.
+		const evaluate = vi.fn(async (_p: unknown, state: Record<string, unknown>) => ({
+			answers: Object.fromEntries(
+				(state.rules as { id: string }[]).map(({ id }) => [`violate::${id}`, { noul: 0 }]),
+			),
+		}));
+		const scopedSem = new SemanticProjectRuleController(
+			compileRulesFromText("- Check source <!-- system-one: scope=src/**/*.ts phase=completion -->", "s.md"),
+			{ getDecisionEngine: () => ({ evaluate }), isSystemOneConfigured: () => true },
+		);
+		await scopedSem.validate("completion", {
+			changedFiles: ["src/a.ts", "docs/b.md"],
+			boundedDiffEvidence: {
+				artifacts: [
+					{ artifactId: "a1", path: "src/a.ts", kind: "file" },
+					{ artifactId: "a2", path: "docs/b.md", kind: "file" },
+				],
+				acceptanceEvidence: [
+					{ evidenceId: "e1", artifactIds: ["a1"], kind: "test", summary: "src ok" },
+					{ evidenceId: "e2", artifactIds: ["a1", "a2"], kind: "test", summary: "mixed" },
+					{ evidenceId: "e3", artifactIds: ["a2"], kind: "review", summary: "doc ok" },
+				],
+				verificationMatrix: { e1: "src ok", e2: "mixed", e3: "doc ok" },
+			},
+		});
+		const m3Change = (evaluate.mock.calls[0]?.[1] as { change: Record<string, unknown> } | undefined)?.change;
+		expect(m3Change?.acceptanceEvidence).toEqual([
+			{ evidenceId: "e1", artifactIds: ["a1"], kind: "test", summary: "src ok" },
+		]);
+		expect(m3Change?.verificationMatrix).toEqual({ e1: "src ok" });
+
+		evaluate.mockClear();
+		const m4 = await scopedSem.validate("completion", {
+			changedFiles: ["src/missing.ts", "docs/b.md"],
+			missingFiles: ["src/missing.ts"],
+			boundedDiffEvidence: {
+				artifacts: [{ artifactId: "a1", path: "src/missing.ts", kind: "file" }],
+				deliveryCandidate: { ownedPaths: ["src/missing.ts"] },
+			},
+		});
+		expect(evaluate).not.toHaveBeenCalled();
+		expect(m4.doubts?.some((d) => d.cause === "unavailable")).toBe(true);
+
+		// M5: unterminated YAML frontmatter stops only at column-0 bullet.
+		expect(compileRulesFromText("---\ntags:\n  - backend\npaths: src/**\n- Rule\n", ".pi/rules/m5.md")).toEqual([]);
+
+		// M6: lexer ignores comments/strings/member calls and catches commented/template dynamic imports; strict credentials.
+		const pemBegin = ["-----BEGIN", "PRIVATE", "KEY-----"].join(" ");
+		const pemEnd = ["-----END", "PRIVATE", "KEY-----"].join(" ");
+		expect(
+			await detCtrl.validate("mutation", {
+				changedFiles: ["src/safe.ts"],
+				fileContents: {
+					"src/safe.ts": [
+						'// import("x")',
+						'/* import("x") */',
+						"const s = \"import('x')\";",
+						"obj.import('x');",
+						`const u = \`${["https:", "//"].join("")}${"$"}{user}:${"$"}{process.env.PASSWORD}@example.org/\`;`,
+						`const hdr = "${pemBegin}";`,
+					].join("\n"),
+				},
+			}),
+		).toMatchObject({ passed: true, violations: [] });
+		expect(
+			await detCtrl.validate("mutation", {
+				changedFiles: ["src/dyn1.ts"],
+				fileContents: { "src/dyn1.ts": 'const x = import /* lazy */ ("x");' },
+			}),
+		).toMatchObject({ passed: false });
+		expect(
+			await detCtrl.validate("mutation", {
+				changedFiles: ["src/dyn2.ts"],
+				fileContents: { "src/dyn2.ts": `const x = \`${"$"}{import("x")}\`;` },
+			}),
+		).toMatchObject({ passed: false });
+		const pem = [pemBegin, "MIIEbody", pemEnd].join("\n");
+		expect(
+			await detCtrl.validate("mutation", {
+				changedFiles: ["src/pem.ts"],
+				fileContents: { "src/pem.ts": `const k = \`${pem}\`;` },
+			}),
+		).toMatchObject({ passed: false });
+
+		// LOW: guidance-only rules report checkedRules: 0.
+		const guidanceCtrl = new SemanticProjectRuleController(
+			compileRulesFromText("- Keep naming clear and consistent", "AGENTS.md"),
+			{ getDecisionEngine: () => undefined, isSystemOneConfigured: () => false },
+		);
+		expect(
+			await guidanceCtrl.validate("mutation", {
+				changedFiles: ["src/a.ts"],
+				fileContents: { "src/a.ts": "export const a = 1;" },
+			}),
+		).toMatchObject({ passed: true, checkedRules: 0 });
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

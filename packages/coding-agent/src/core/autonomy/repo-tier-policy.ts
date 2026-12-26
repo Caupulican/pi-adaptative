@@ -13,7 +13,7 @@ import {
 	safeRealpathSync,
 } from "../../kernel/path-scope.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
-import { argvExecutions } from "../../kernel/tool-contracts/read-only-shell-policy.ts";
+import { argvExecutions, parseGitInlineAlias } from "../../kernel/tool-contracts/read-only-shell-policy.ts";
 import {
 	extractNestedExpansionScripts,
 	parseShellCompound,
@@ -451,6 +451,10 @@ function isTempOrScratchPath(resolved: string, extraScratchDirs: readonly string
 		return resolved !== abs && pathContains(abs, resolved);
 	});
 }
+const expandTildeRaw = (p: string): string => (p === "~" ? homedir() : /^~[\\/]/.test(p) ? homedir() + p.slice(1) : p);
+const isDriveRelativePath = (p: string): boolean => /^[a-zA-Z]:(?![\\/])/.test(p);
+const quotePosixArg = (arg: string): string => `'${arg.replace(/'/g, `'\\''`)}'`;
+const GIT_SHELL_POS_PARAM_RE = /\$(?:\d+|[@*#]|\{(?:\d+|[@*#]))/;
 function classifyShellArgv(
 	argv: readonly string[],
 	cwd: string,
@@ -519,13 +523,23 @@ function classifyShellArgv(
 				add("destructive.fs", `discards uncommitted changes in a ${repoTier} repository`);
 		}
 	}
-	if (DELETE_TOOLS.has(tool) || (tool === "find" && rest.includes("-delete"))) {
+	const isFindDelete = tool === "find" && rest.includes("-delete");
+	if (DELETE_TOOLS.has(tool) || isFindDelete) {
+		const findFollowsDesc = isFindDelete && rest.some((a) => a === "-L" || a === "-follow");
 		const realScope = tryRealpath(nodePath.resolve(scopeCwd));
-		const realScratchDirs = scratchDirs.map((d) => tryRealpath(nodePath.resolve(d)) ?? nodePath.resolve(d));
+		const realTmp = tryRealpath(tmpdir());
+		const realScratchDirs = [
+			...scratchDirs.map((d) => tryRealpath(nodePath.resolve(d)) ?? nodePath.resolve(d)),
+			...(realTmp ? [realTmp] : []),
+		];
 		for (const target of pos) {
 			const expanded = expandShellVars(target, shellVars);
 			if (!/[$`]/.test(expanded)) {
-				const rawExpanded = expandPath(expanded);
+				const rawExpanded = expandTildeRaw(expanded);
+				if (isDriveRelativePath(rawExpanded)) {
+					add("destructive.fs", `deletes non-git path ${target}`);
+					break;
+				}
 				const root = nodePath.parse(rawExpanded).root;
 				const expandedPath =
 					rawExpanded.length > root.length ? rawExpanded.replace(/[\\/]+$/, "") || root : rawExpanded;
@@ -534,7 +548,7 @@ function classifyShellArgv(
 					let affectedEntry: string;
 					let physParent: string;
 					let entryLeaf: string;
-					if (leaf === "." || leaf === ".." || expandedPath === root) {
+					if (isFindDelete || leaf === "." || leaf === ".." || expandedPath === root) {
 						affectedEntry = physicalPathSync(cwd, expandedPath);
 						physParent = nodePath.dirname(affectedEntry);
 						entryLeaf = nodePath.basename(affectedEntry);
@@ -544,14 +558,16 @@ function classifyShellArgv(
 						entryLeaf = leaf;
 					}
 					if (isTempOrScratchPath(affectedEntry, realScratchDirs)) continue;
-					if (entryLeaf !== ".git" && findRepositoryGitDirectory(physParent, "readable")) continue;
-					if (
-						realScope &&
-						repoTier === "personal" &&
-						REBUILDABLE_CACHE_RE.test(entryLeaf) &&
-						pathContains(realScope, affectedEntry)
-					)
-						continue;
+					if (!findFollowsDesc) {
+						if (entryLeaf !== ".git" && findRepositoryGitDirectory(physParent, "readable")) continue;
+						if (
+							realScope &&
+							repoTier === "personal" &&
+							REBUILDABLE_CACHE_RE.test(entryLeaf) &&
+							pathContains(realScope, affectedEntry)
+						)
+							continue;
+					}
 				} catch {
 					// Fail closed to destructive.fs on symlink cycles or unresolvable paths.
 				}
@@ -592,15 +608,25 @@ function splitShellPrefix(words: readonly string[]) {
 	}
 	return { prefix, seg: words.slice(i) };
 }
-function peelEnvPrefix(argv: readonly string[], baseVars: ReadonlyMap<string, string>, baseCwd: string) {
+type PeeledEnv =
+	| { argv: readonly string[]; vars: Map<string, string>; cwd: string }
+	| { splitCommand: string; tail: readonly string[]; vars: Map<string, string>; cwd: string }
+	| { unreadable: true };
+function peelEnvPrefix(
+	argv: readonly string[],
+	baseVars: ReadonlyMap<string, string>,
+	baseCwd: string,
+): PeeledEnv | undefined {
 	let cur = argv;
 	let vars: Map<string, string> | undefined;
 	let cwd = baseCwd;
 	const resolveDir = (curCwd: string, raw: string | undefined) => {
 		const exp = raw ? expandShellVars(raw, baseVars) : "";
 		if (!exp || /[$`]/.test(exp)) return "/";
+		const rawExp = expandTildeRaw(exp);
+		if (isDriveRelativePath(rawExp)) return "/";
 		try {
-			return physicalPathSync(curCwd, expandPath(exp));
+			return physicalPathSync(curCwd, rawExp);
 		} catch {
 			return "/";
 		}
@@ -637,7 +663,18 @@ function peelEnvPrefix(argv: readonly string[], baseVars: ReadonlyMap<string, st
 					next.delete(a.slice(8));
 					continue;
 				}
-				if (a.startsWith("-")) return undefined;
+				if (a === "-S" || a === "--split-string") {
+					return { splitCommand: cur[i + 1] ?? "", tail: cur.slice(i + 2), vars: next, cwd: nextCwd };
+				}
+				if (a.startsWith("-S") || a.startsWith("--split-string=")) {
+					return {
+						splitCommand: a.startsWith("-S") ? a.slice(2) : a.slice(15),
+						tail: cur.slice(i + 1),
+						vars: next,
+						cwd: nextCwd,
+					};
+				}
+				if (a.startsWith("-")) return { unreadable: true };
 			}
 			const m = SHELL_VAR_ASSIGN_RE.exec(a);
 			if (!m) break;
@@ -662,30 +699,8 @@ function posixShellInlineScript(argv: readonly string[]): string | undefined {
 }
 const SINGLE_CHILD_WRAPPER_RE =
 	/^(?:command|sudo|doas|nice|nohup|timeout|stdbuf|time|exec|ionice|chrt|taskset|setsid|strace|ltrace|xargs)$/;
-function unwrapGitInlineAlias(
-	argv: readonly string[],
-): { kind: "shell"; script: string } | { kind: "argv"; argv: string[] } | { kind: "error" } | undefined {
-	if (commandBasename(argv[0] ?? "") !== "git") return undefined;
-	const aliases = new Map<string, string>();
-	let i = 1;
-	for (; i < argv.length; i++) {
-		const arg = argv[i]!;
-		if (arg === "--") return undefined;
-		if (!arg.startsWith("-")) break;
-		let cfg: string | undefined;
-		if (arg === "-c") cfg = argv[++i];
-		else if (arg.startsWith("-c") && arg.length > 2) cfg = arg.slice(2);
-		else if (arg === "--config-env" || GIT_GLOBAL_SKIP_OPTS.has(arg)) i++;
-		const alias = cfg === undefined ? undefined : /^alias\.([^=]+)=(.*)$/isu.exec(cfg);
-		if (alias) aliases.set(alias[1]!.toLowerCase(), alias[2]!);
-	}
-	const value = i < argv.length ? aliases.get(argv[i]!.toLowerCase()) : undefined;
-	if (value === undefined) return undefined;
-	if (value.startsWith("!")) return { kind: "shell", script: value.slice(1) };
-	const words = tokenizeShellCommand(value, "posix")?.map((token) => token.value);
-	if (!words) return { kind: "error" };
-	return { kind: "argv", argv: ["git", ...words, ...argv.slice(i + 1)] };
-}
+const withQuotedTail = (body: string, tail: readonly string[]): string =>
+	tail.length > 0 ? `${body} ${tail.map(quotePosixArg).join(" ")}` : body;
 function classifyEffectiveCommand(
 	seg: readonly string[],
 	cwd: string,
@@ -735,6 +750,14 @@ function classifyEffectiveCommand(
 	let hop = 0;
 	for (; hop < 16 && cur.length > 0; hop++) {
 		const p = peelEnvPrefix(cur, curVars, curCwd);
+		if (p && "unreadable" in p) {
+			failUnclassified("unrecognized env option");
+			break;
+		}
+		if (p && "splitCommand" in p) {
+			ops.push(...evalInline(withQuotedTail(p.splitCommand, p.tail), p.cwd, p.vars));
+			break;
+		}
 		if (p) [cur, curVars, curCwd] = [p.argv, p.vars, p.cwd];
 		if (cur.length === 0) break;
 		const script = posixShellInlineScript(cur);
@@ -748,17 +771,19 @@ function classifyEffectiveCommand(
 		ops.push(...classifyShellArgv(cur, curCwd, scopeCwd, repoTier, scratchDirs, curVars));
 		const tool = commandBasename(cur[0]!);
 		if (tool === "git") {
-			const alias = unwrapGitInlineAlias(cur);
+			const alias = parseGitInlineAlias(cur);
 			if (alias?.kind === "shell") {
-				ops.push(...evalInline(alias.script));
+				if (alias.rest.length > 0 && GIT_SHELL_POS_PARAM_RE.test(alias.body))
+					failUnclassified("git shell alias with positional parameter expansion");
+				else ops.push(...evalInline(withQuotedTail(alias.body, alias.rest)));
 				break;
 			}
-			if (alias?.kind === "error") {
-				failUnclassified("unreadable git inline alias");
+			if (alias?.kind === "unreadable") {
+				failUnclassified(alias.reason);
 				break;
 			}
-			if (alias?.kind === "argv") {
-				cur = alias.argv;
+			if (alias?.kind === "git") {
+				cur = ["git", ...alias.words, ...alias.rest];
 				continue;
 			}
 			break;
@@ -784,6 +809,20 @@ function classifyEffectiveCommand(
 				continue;
 			}
 			const ep = peelEnvPrefix(inv, curVars, curCwd);
+			if (ep && "unreadable" in ep) {
+				skipChildren(argvExecutions(inv).invocations.slice(1));
+				ops.push({
+					class: "settings.authority",
+					operation: inv.join(" "),
+					reason: "unrecognized env option (Tier 1)",
+				});
+				continue;
+			}
+			if (ep && "splitCommand" in ep) {
+				skipChildren(argvExecutions(inv).invocations.slice(1));
+				ops.push(...evalInline(withQuotedTail(ep.splitCommand, ep.tail), ep.cwd, ep.vars));
+				continue;
+			}
 			const eff = ep?.argv ?? inv;
 			const effVars = ep?.vars ?? curVars;
 			const effCwd = ep?.cwd ?? curCwd;

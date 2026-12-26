@@ -104,7 +104,6 @@ import { registerInFlightWork } from "./util/reload-blockers.ts";
 import { runtimeGenerationAdmission } from "./util/runtime-generation-admission.ts";
 import { isPlainRecord } from "./util/value-guards.ts";
 
-/** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface ReflectionControllerSettingsSource extends AutoLearnSettingsSource {
 	getLearningPolicySettings(): ResolvedLearningPolicySettings;
 	getMemorySystem(): MemorySystem;
@@ -114,19 +113,12 @@ export interface ReflectionControllerDeps {
 	getEvolutionEngine?(): SemanticDecisionEngine | undefined;
 	getEvolutionUserKeys?(): Promise<readonly string[]> | readonly string[] | undefined;
 	changeLearningExtension?: LearningExtensionInverse;
-	/** Current session model (fallback for an isolated call that omits its own model). */
 	getModel(): Model<Api> | undefined;
-	/** The underlying agent — its `streamFn` runs the isolated completion. */
 	getAgent(): Agent;
-	/** True when the session's stream fn is the raw `streamSimple` provider (auth must be injected). */
 	isRawStreamSimple(): boolean;
-	/** Model registry for API-key/header resolution on the raw-provider path. */
 	getModelRegistry(): ModelRegistry;
-	/** Memory subsystem — the bundled `memory` tool applies durable writes; fresh block feeds reflection. */
 	getMemoryManager(): MemoryManager;
-	/** Settings — the learning-apply policy (gate thresholds, auto-apply layers) is read here. */
 	getSettingsManager(): ReflectionControllerSettingsSource;
-	/** Session log — audit snapshots and learning-audit reads go through this. */
 	getSessionManager(): SessionManager;
 	observeLearningReceipt?(receipt: LearningAuditRecord): void;
 	getReportingRequirementClassifier?(): ReportingRequirementClassifier | undefined;
@@ -135,39 +127,25 @@ export interface ReflectionControllerDeps {
 		| undefined;
 	/** Monotone branch generation fences forward writes and inverses across navigation away and back. */
 	getContextGeneration?(): number;
-	/** Agent dir — reflection-promoted skills are written under `<agentDir>/skills/`. */
 	getAgentDir(): string;
 	readonly standing: Pick<SessionCapabilities, "ownsLearning">;
-	/** Disposal short-circuits: no completion, no writes against a dead session. */
 	isDisposed(): boolean;
-	/** Session-lifetime abort signal — aborts an in-flight reflection completion on dispose. */
 	getReflectionSignal(): AbortSignal;
-	/** Archive a promoted skill (rollback of a `promote_skill` write). */
 	archivePromotedSkill(name: string, expectedDigest?: string): boolean;
-	/** Make a just-written or archived skill visible to this session's skill vault. */
 	refreshLiveSkills?(): void;
-	/** G3/G8 autonomy telemetry sink for learning-gate outcomes and approval requests. */
 	emitAutonomyTelemetry(event: AutonomyTelemetryEvent): void;
-	/** Account the reflection pass's token spend into the cost roll-up (idempotent on reportId). */
 	addSpawnedUsage(
 		usage: Usage,
 		opts?: { label?: string; sourceSessionId?: string; reportId?: string },
 	): string | undefined;
-	/** Persist a learning-gate decision snapshot to the session log. */
 	saveLearningDecisionSnapshot(decision: LearningDecision): string;
-	/** Resolve text-tool fallback for the selected isolated model, not the foreground model. */
 	resolveTextToolCallProtocol(model: Model<Api>): SimpleStreamOptions["textToolCallProtocol"];
-	/** Ensure a managed-local model is running/resident before any isolated lane calls it. */
 	ensureModelReady(model: Model<Api>): Promise<void>;
-	/** Session working directory — feeds the skill-overlap audit's project-local skill discovery, the same `cwd` the model-invoked `skillify`/`skill_audit` tools already receive (tools/index.ts). Optional so a host that has not wired it yet still resolves (falls back to `process.cwd()`, mirroring the existing profile-resolution fallback in settings-manager.ts). */
 	getCwd?(): string;
-	/** Already-loaded root skill universe; avoids a second unbounded filesystem discovery during reflection. */
 	getSkillsForAudit?(): readonly Skill[];
-	/** Bounded host warning sink for fail-safe state degradation. */
 	warn?(message: string): void;
 	getToolRecoveryLogger?(): ToolRecoveryLogger | undefined;
 }
-/** Per-write result of the shared gate-and-audit path (`action` mirrors the audit record's action). */
 export interface GatedWriteOutcome {
 	proposalId: string;
 	kind: ReflectionWrite["kind"];
@@ -178,13 +156,10 @@ export interface GatedWriteOutcome {
 	partial?: boolean;
 	detail?: string;
 }
-// reasonCode when overlap audit (skill_audit similarity threshold) routes promotion to a consolidation proposal.
 export const SKILL_OVERLAP_CONSOLIDATION_REASON_CODE = "skill_overlap_consolidation_proposed";
-// reasonCode when overlap audit itself fails; promotion is held instead of written unaudited.
 export const SKILL_AUDIT_UNAVAILABLE_REASON_CODE = "skill_audit_unavailable";
 export const CURRENT_TURN_REFLECTION_CUSTOM_TYPE = "reflection_cue";
 export const CURRENT_TURN_REFLECTION_STATE_CUSTOM_TYPE = "reflection_cue_state";
-/** `internalContextType` of the one dedicated end-of-work reflection turn. */
 export const REFLECTION_TURN_TRIGGER_CUSTOM_TYPE = "reflection_turn_trigger";
 export const KNOWLEDGE_COLLECTION_CUSTOM_TYPE = "knowledge_collection";
 const MAX_CUE_EVIDENCE_SOURCES = 3;
@@ -196,12 +171,10 @@ export interface CurrentTurnReflectionCueState {
 	version: 1;
 	revision: number;
 	cueId: string;
-	/** Cue lifecycle: `pending` (in-flight, never previewed), `due` (ready), `consumed` (delivered), `dismissed`. */
 	status: "pending" | "due" | "consumed" | "dismissed";
 	triggers: CurrentTurnReflectionTrigger[];
 	createdAt: string;
 	updatedAt: string;
-	/** Provider-hidden identity of the currently accepted cue-bearing request. */
 	activeRunToken?: string;
 }
 export interface CurrentTurnReflectionCuePlan {
@@ -218,9 +191,7 @@ const CURRENT_TURN_REFLECTION_CUE = [
 	"- Do not defer reflection, ask for a further turn, call an isolated completion, or launch a background learner or worker for it. This turn is the whole budget.",
 	"- When nothing durable is warranted, say so in one short line and stop. Do not resume, restate, or extend the previous work.",
 ].join("\n");
-/** The durable half of the reflection turn: the short line that becomes its prompt message. The ~250-token contract above rides the same request as a request-local transient instead of being this text, so it is never written to history. What stays in the transcript is this one line - enough for a later reader (or a rebuilt context) to see that a reflection checkpoint happened, without accumulating a copy of the contract per checkpoint. */
 const REFLECTION_TURN_PROMPT = "Reflection checkpoint: the unit of work above has ended.";
-/** Triggers that justify spending an extra provider turn (`root-turn` alone never buys a turn). */
 const REFLECTION_TURN_WORTHY_TRIGGERS = new Set<CurrentTurnReflectionTrigger>([
 	"complex",
 	"corrective",
@@ -286,11 +257,9 @@ export class ReflectionController {
 	private cueStateCacheInitialized = false;
 	private cueStateCache: CurrentTurnReflectionCueState | undefined;
 	private activeRunToken: string | undefined;
-	/** True when the memory system is ICM — gates legacy OKF/USER/MEMORY I/O and automatic reflection. */
 	private isIcmMode(): boolean {
 		return this.deps.getSettingsManager().getMemorySystem() === "icm";
 	}
-	/** True only while the one dedicated reflection turn is running; gates cue visibility entirely. */
 	private reflectionTurnInFlight = false;
 	readonly ownerEvidence: OwnerEvidenceLedger;
 	private readonly rollbacks: LearningRollbackController;
@@ -381,7 +350,6 @@ export class ReflectionController {
 			!this.deps.isDisposed()
 		);
 	}
-	/** Latest durable cue snapshot on the active session branch; custom state never enters model context. */
 	getCurrentTurnCueState(): CurrentTurnReflectionCueState | undefined {
 		if (this.cueStateCacheInitialized) return this.cueStateCache;
 		const sessionManager = this.deps.getSessionManager();
@@ -400,7 +368,6 @@ export class ReflectionController {
 		this.cueStateCacheInitialized = true;
 		return this.cueStateCache;
 	}
-	/** Cue still owns its durable claim: queued (`pending`/`due`), or `consumed` under this controller's run token. */
 	private ownsLiveClaim(current: CurrentTurnReflectionCueState | undefined): boolean {
 		if (!current) return false;
 		if (current.status === "pending" || current.status === "due") return true;
@@ -408,7 +375,6 @@ export class ReflectionController {
 			current.status === "consumed" && !!current.activeRunToken && current.activeRunToken === this.activeRunToken
 		);
 	}
-	/** Branch/session navigation invalidates the lazy latest-state index; ordinary appends do not. */
 	invalidateCurrentTurnCueStateCache(options: { releaseActiveClaim?: boolean } = {}): void {
 		if (options.releaseActiveClaim) this.activeRunToken = undefined;
 		this.cueStateCacheInitialized = false;
@@ -416,12 +382,10 @@ export class ReflectionController {
 		this.ownerEvidence.invalidate();
 		this.writes.recover();
 	}
-	/** One execution authority for the whole learner batch, including its later settings/skill edits. */
 	captureLearningContext(): LearningApplicationGuard {
 		this.writes.recover();
 		return this.writes.capture();
 	}
-	/** The original-input and isolated-completion adapter shared by each root ICM generation. */
 	createKnowledgeHost(runtime: KnowledgeCollectionRuntime): KnowledgeCollectionHost {
 		const judge = new SessionKnowledgeJudge({
 			model: () => {
@@ -564,9 +528,7 @@ export class ReflectionController {
 		this.emittedWarningCodes.add(code);
 		try {
 			this.deps.warn?.(message);
-		} catch {
-			/* Diagnostics cannot discard an admitted effect's result. */
-		}
+		} catch {}
 	}
 	private dismissCurrentTurnCue(): void {
 		const current = this.getCurrentTurnCueState();
@@ -580,7 +542,6 @@ export class ReflectionController {
 				updatedAt: new Date().toISOString(),
 			});
 		} catch {
-			// Best-effort dismissal; active run token is cleared in finally.
 		} finally {
 			this.activeRunToken = undefined;
 		}
@@ -590,7 +551,6 @@ export class ReflectionController {
 		this.dismissCurrentTurnCue();
 		return false;
 	}
-	/** Attach/coalesce into the single cue slot; `due` always wins merge so ended work stays deliverable. */
 	private attachCurrentTurnCue(
 		trigger: CurrentTurnReflectionTrigger,
 		options: { readyForDelivery: boolean },
@@ -631,13 +591,11 @@ export class ReflectionController {
 			return "failed";
 		}
 	}
-	/** Called only at a completed-work boundary (`agent_end`); attached cue is immediately deliverable. */
 	queueCurrentTurnCue(trigger: CurrentTurnReflectionTrigger): boolean {
 		if (this.reflectionTurnInFlight) return false;
 		const outcome = this.attachCurrentTurnCue(trigger, { readyForDelivery: true });
 		return outcome === "attached" || outcome === "replaced-stale";
 	}
-	/** Open the dedicated reflection turn when a `due` cue carries worthy evidence; pair with {@link endReflectionTurn}. */
 	beginDueReflectionTurn(): string | undefined {
 		if (this.reflectionTurnInFlight || !this.synchronizeCurrentTurnCueWithSettings()) return undefined;
 		const current = this.getCurrentTurnCueState();
@@ -646,16 +604,13 @@ export class ReflectionController {
 		this.reflectionTurnInFlight = true;
 		return REFLECTION_TURN_PROMPT;
 	}
-	/** Close the dedicated reflection turn. Infallible by contract; always call it in a `finally`. */
 	endReflectionTurn(): void {
 		this.reflectionTurnInFlight = false;
 	}
-	/** Start-of-root-turn entrypoint: attaches a `pending` cue promoted by `finishCurrentTurnCue` on turn end. */
 	queueExternalRootTurnCue(): ReflectionCueAttachOutcome {
 		if (!this.synchronizeCurrentTurnCueWithSettings()) return "disabled";
 		return this.attachCurrentTurnCue("root-turn", { readyForDelivery: false });
 	}
-	/** Preview one request-local provider-only cue, and ONLY inside the dedicated reflection turn ({@link beginDueReflectionTurn}) on a cue whose work has already ended (`due`). The reflection turn is the cue's ONLY delivery path — there is deliberately no piggyback onto an ordinary request. Every other state is invisible here, each for its own reason. A `pending` cue belongs to work still in flight; offering it would put a ~250-token MUST-protocol directive on every provider request of that run, N copies for one unit of work, asking the model to reflect on work it has not finished. A `consumed` cue was already carried by the accepted request that consumed it, so re-offering it on the reflection turn's own continuation requests would restore exactly that per-request cost. And a `due` cue outside a reflection turn is one whose work bought no extra turn (no evidence beyond `root-turn`, or the run was aborted); it waits for evidence rather than attaching itself to the next unrelated request. */
 	previewCurrentTurnCue(): CurrentTurnReflectionCuePlan | undefined {
 		const current = this.getCurrentTurnCueState();
 		if (!current || !this.isAutomaticReflectionEnabled() || current.status !== "due" || !this.reflectionTurnInFlight)
@@ -711,7 +666,6 @@ export class ReflectionController {
 			},
 		};
 	}
-	/** Authoritative end-of-work boundary (`agent_end`): promote pending cues, settle consumed claims, or requeue on retry. */
 	finishCurrentTurnCue(_messages: AgentMessage[], options: { willRetry: boolean }): void {
 		if (!options.willRetry) this.ownerEvidence.endOwnerTurn();
 		if (!this.synchronizeCurrentTurnCueWithSettings()) return;
@@ -769,7 +723,6 @@ export class ReflectionController {
 			);
 		}
 	}
-	/** Observers run only after settlement. Recheck the session between synchronous callbacks. */
 	private observeLearningDecision(
 		decision: LearningDecision,
 		layer: DurableChangeLayer,
@@ -812,14 +765,12 @@ export class ReflectionController {
 			}
 		}
 	}
-	/** Original owner text is retained before transforms and admitted only after message persistence. */
 	markOwnerInput(message: AgentMessage, originalText: string, pasted?: readonly OwnerTextRange[]): void {
 		this.ownerEvidence.markOwnerInput(message, originalText, pasted);
 	}
 	noteOwnerInputPersisted(message: AgentMessage, entryId: string | undefined): void {
 		this.ownerEvidence.noteOwnerInputPersisted(message, entryId);
 	}
-	/** The cue's bounded evidence list: the newest owner sources, by id, with a short excerpt. */
 	private describeOwnerEvidenceForCue(): string {
 		const recent = this.ownerEvidence.listOwnerEvidence().slice(-MAX_CUE_EVIDENCE_SOURCES);
 		if (recent.length === 0) return "";
@@ -833,7 +784,6 @@ export class ReflectionController {
 		});
 		return `\n- Owner evidence sources this session (cite by id; quote verbatim):\n${lines.join("\n")}`;
 	}
-	/** Admit cited, stated owner preferences through the existing learning gate and durable receipt owner. Current-value evidence timestamps fence superseded replays; inferred values cannot replace explicit/legacy ones. Only the successful storage receipt establishes an apply; failed commits preserve the previous evidence fence. */
 	async admitUserPreference(request: UserPreferenceAdmissionRequest): Promise<UserPreferenceAdmissionResult> {
 		const guard = this.applicationContext.getStore()?.guard ?? this.captureLearningContext();
 		const contextFailure = guard();
@@ -903,7 +853,6 @@ export class ReflectionController {
 		const scopeKey = formatUserPreferenceScope(request.scope);
 		const valueText = request.text.toLowerCase().replace(/\s+/g, " ").trim();
 		const valueKey = observationKey("user-preference", `${scopeKey}\0${valueText}`);
-		// Persist validated receipts immediately so later sessions can complete corroboration.
 		let supporting: EvidenceReceipt[] = counted;
 		if (request.action !== "remove" && valueText.length > 0) {
 			try {
@@ -960,7 +909,6 @@ export class ReflectionController {
 			decision = { ...decision, requiresApproval: false };
 		}
 		const applied = decision.kind === "apply";
-		// Newest supporting evidence becomes the fence only once storage commits the line.
 		const evidenceAt = supporting
 			.map((receipt) => receipt.at)
 			.sort()
@@ -1060,7 +1008,6 @@ export class ReflectionController {
 		};
 		return { outcome: "apply", metadata, reasonCode: decision.reasonCode, reference, commit };
 	}
-	/** The same deterministic receipt builder serves live completion and storage recovery. */
 	private settleUserPreference(reference: UserPreferenceCommitReference, report: UserPreferenceCommitReport): boolean {
 		if (
 			!reference.data ||
@@ -1093,7 +1040,6 @@ export class ReflectionController {
 			readAutoLearnPolicy(this.deps.getSettingsManager()).autoLearn.complexTaskToolCalls,
 		);
 	}
-	/** Run an explicit LLM completion fully ISOLATED from the main session for bounded host-owned consumers. Automatic reflection never reaches this primitive. Isolation invariants (audited by codex): builds fresh context (no main history), defaults to no tools, and sends only synthetic routing and thread identities (see {@link isolatedProviderSession}). A tool-enabled call receives only caller-owned tools and hooks, and applies a turn bound only when its owner explicitly supplies one. It cannot mutate `agent.state.messages`, append session entries, or touch the foreground tool registry. Mirrors `generateSummary()`'s one-shot mechanics otherwise. Returns the result even on an error/aborted stop reason; the explicit caller decides whether to act, and a model-level error is returned rather than thrown. */
 	async runIsolatedCompletion(opts: IsolatedCompletionOptions): Promise<IsolatedCompletionResult> {
 		const ownerId = this.deps.getSessionManager().getSessionId();
 		const runtimeLease = await runtimeGenerationAdmission(this.deps.getAgentDir()).admitWork({
@@ -1105,10 +1051,8 @@ export class ReflectionController {
 		});
 		try {
 			runtimeLease.assertCurrent();
-			// Attribute requests to `worker` or `background` so admission prioritizes foreground turns (core/provider-admission/).
 			const scope = createProviderLaneScope(providerLaneForIsolatedLaneKind(opts.laneKind));
 			const result = await runInProviderLaneScope(scope, () => this.runIsolatedCompletionInLane(opts, ownerId));
-			// Preserve gate refusal details on the result so callers can wait for `retryAt`.
 			return scope.refusal && result.stopReason === "error" ? { ...result, providerRefusal: scope.refusal } : result;
 		} finally {
 			runtimeLease.release();
@@ -1122,14 +1066,12 @@ export class ReflectionController {
 			throw new Error("runIsolatedCompletion: maxTurns must be a positive safe integer when provided");
 		const model = opts.model ?? this.deps.getModel();
 		if (!model) throw new Error("runIsolatedCompletion: no model available");
-		// Track the full isolated completion (single choke point) for reload-gate draining; map op cannot throw.
 		const deregisterInFlight = registerInFlightWork(
 			this.deps.getAgentDir(),
 			"isolated-completion",
 			opts.laneKind ?? DEFAULT_ISOLATED_LANE_KIND,
 		);
 		try {
-			// Only planned one-shot requests need a combined snapshot before callbacks run.
 			const history = opts.history ?? [];
 			const context: AgentContext = {
 				systemPrompt: opts.systemPrompt,
@@ -1181,7 +1123,6 @@ export class ReflectionController {
 				transport: agent.transport,
 				thinkingBudgets: agent.thinkingBudgets,
 				maxRetryDelayMs: agent.maxRetryDelayMs,
-				// Bound retained turns without dropping legitimate long-running work.
 				maxStallTurns: agent.maxStallTurns,
 				onRunawayStop: undefined,
 				toolExecution: opts.toolExecution ?? (opts.laneKind === "worker" ? "parallel" : "sequential"),
@@ -1253,7 +1194,6 @@ export class ReflectionController {
 				);
 				const endedOnToolCall = finalAssistant.content.some((content) => content.type === "toolCall");
 				if (opts.finalTextPrompt && !hitTurnLimit && !hasFinalText && endedOnToolCall && !opts.signal?.aborted) {
-					// Preserve the turn bound while allowing one tool-free synthesis call.
 					const finalizationPrompt: Message = {
 						role: "user",
 						content: opts.finalTextPrompt,
@@ -1336,20 +1276,16 @@ export class ReflectionController {
 			deregisterInFlight();
 		}
 	}
-	/** Include earlier writes even when the prompt prefix is frozen. */
 	private freshReflectionMemory(): string {
 		return this.deps.getMemoryManager().buildSystemPromptBlockFresh().trim();
 	}
-	/** Explicit compatibility/application seam for an owner-invoked structured reflection pass. This method can make an isolated provider request, so automatic current-turn reflection never calls it. Demand-gates (zero-I/O), applies resulting writes through the bundled `memory` tool, and accounts the explicitly requested pass through the spawned-usage surface. Returns `null` when the gate skips (or in a child session, which must not learn). The whole pass is best-effort: a model/parse error yields no writes, never throws into the caller. */
 	async runReflectionPass(input: {
 		signals: DemandSignals;
 		recentTurnText: string;
 		model?: Model<Api>;
 		thinkingLevel?: ThinkingLevel;
 		signal?: AbortSignal;
-		/** Stable id so a duplicate scheduling/retry of the same pass can't double-count its cost. */
 		reportId?: string;
-		/** True only when every turn in this pass explicitly asked Pi to remember durable information. */
 		explicitUserMemoryInstruction?: boolean;
 	}): Promise<ReflectionResult | null> {
 		if (!this.deps.standing.ownsLearning || this.deps.isDisposed()) return null;
@@ -1364,7 +1300,6 @@ export class ReflectionController {
 		});
 		try {
 			runtimeLease.assertCurrent();
-			// ICM mode: zero legacy MEMORY.md/USER.md/OKF reads/writes and no automatic reflection jobs.
 			if (this.isIcmMode()) return null;
 			if (!this.deps.standing.ownsLearning || this.deps.isDisposed()) return null;
 			const plan = decideDemand(input.signals);
@@ -1386,7 +1321,6 @@ export class ReflectionController {
 				plan,
 				complete,
 			});
-			// Bug #21: skip memory/skill writes if session disposed while completion was in flight.
 			if (this.deps.isDisposed()) return result;
 			await this._applyGatedWrites(result.writes, {
 				guard,
@@ -1401,7 +1335,6 @@ export class ReflectionController {
 			runtimeLease.release();
 		}
 	}
-	/** The single gate-and-audit path for every model-proposed durable write: reflection completions and a background learner's returned proposals both land here, so a write is decided by the learning gate, held by the skill-overlap audit when it duplicates, applied through the same owner paths, and audited with a rollback plan regardless of who proposed it. Returns one outcome per supplied write, in order. */
 	private async _applyGatedWrites(
 		writes: readonly ReflectionWrite[],
 		context: {
@@ -1412,7 +1345,6 @@ export class ReflectionController {
 			fromLearner?: boolean;
 		},
 	): Promise<GatedWriteOutcome[]> {
-		// Gate every durable write as a proposal with audit + rollback (legacy direct-apply still audited); track G6 counts best-effort.
 		const observationStore = ObservationStore.forAgentDir(this.deps.getAgentDir());
 		const outcomes: GatedWriteOutcome[] = [];
 		let writeIndex = 0;
@@ -1492,7 +1424,6 @@ export class ReflectionController {
 					proposal: { id: proposalId, ...proposal, rollbackPlan: plannedRollback?.instructions },
 					confidence: policy.reflectionSourceConfidence,
 					observations,
-					// Route replace/remove (conflicts with prior memory) through approval; additive writes skip it.
 					contradictions: contradictionsForReflectionWrite(write),
 					settings: policy,
 				});
@@ -1505,7 +1436,6 @@ export class ReflectionController {
 					requiresApproval: false,
 				};
 			}
-			// Auto-promoted skills must pass the same skill_audit overlap check as `skillify`.
 			let skillPromotionBlock =
 				write.kind === "promote_skill" && decision.kind === "apply"
 					? this._checkSkillPromotionOverlap(write)
@@ -1543,7 +1473,6 @@ export class ReflectionController {
 						note: "Skill authority changed during review.",
 					};
 			}
-			// Finalize authorization once. A held promotion is a proposal for every observer.
 			if (skillPromotionBlock) {
 				decision = learningDecision({
 					...decision,
@@ -1577,7 +1506,6 @@ export class ReflectionController {
 				});
 				continue;
 			}
-			// Record actual write outcome (`details.success`), not gate decision, so refused writes don't get phantom apply audits.
 			const applyResult =
 				apply && prepared
 					? await this._applyReflectionWrite(
@@ -1604,7 +1532,6 @@ export class ReflectionController {
 						: {}),
 					action: storedAction,
 					reasonCode: storedReasonCode,
-					// Only confirmed applies carry a rollback inverse; refusals do not.
 					rollback:
 						applyResult.applied && applyResult.rollback !== null
 							? applyResult.rollback === undefined
@@ -1628,7 +1555,6 @@ export class ReflectionController {
 		}
 		return outcomes;
 	}
-	/** Apply a background learner's returned durable-write proposals. The learner process is a read-only worker; its output is untrusted, so each entry is re-validated by the same bounded parser reflection uses, then decided and audited by the same gate under `auto-learn-<runId>` attribution. An entry without an `outcome` was refused by the validator and is reported, never silently dropped. */
 	async applyLearnerWrites(
 		rawWrites: readonly unknown[],
 		options: { runId: string; guard?: LearningApplicationGuard },
@@ -1672,11 +1598,9 @@ export class ReflectionController {
 		this.writes.recover();
 		return getLearningAuditSnapshots(this.deps.getSessionManager().getEntries());
 	}
-	/** Roll back one applied durable learning change by executing the inverse operation recorded in its audit record (memory ops run through the same bundled memory-tool path as the original apply; promoted skills are archived). Appends a linked "rollback" audit record on success so the change history stays complete. Concurrent requests share the inverse operation; a stored rollback receipt prevents later replay. An inverse whose receipt failed remains uncertain. */
 	rollbackLearningWrite(auditId: string): Promise<{ ok: boolean; reason: string }> {
 		return this.rollbacks.rollback(auditId);
 	}
-	/** Apply one reflection write through the bundled `memory` tool. `memory_replace`/`memory_remove` don't carry a target file, so we try MEMORY.md first and fall back to USER.md when the substring isn't found there. Never throws (reflection must never break a turn); returns whether the write actually applied so callers that MUST know — rollback's once-only accounting — can react instead of recording a success that never happened. */
 	private _applyReflectionWrite(
 		write: PreparedWrite,
 		signal?: AbortSignal,
@@ -1695,7 +1619,6 @@ export class ReflectionController {
 	): Promise<ReflectionApplyResult> {
 		if (this.deps.isDisposed() || !this.deps.standing.ownsLearning || signal?.aborted || guard?.())
 			return { applied: false };
-		// ICM excludes legacy memory and OKF. Promotions use the exact bytes reviewed and journalled.
 		if (write.kind !== "promote_skill" && this.isIcmMode()) return { applied: false };
 		if (write.kind === "promote_skill") {
 			const promoted = write.promote(this.deps.getAgentDir());
@@ -1810,8 +1733,6 @@ export class ReflectionController {
 		}
 		return { applied: false };
 	}
-
-	/** Run skill_audit before automatic promotion to block draft security issues, overlaps, or audit failures. */
 	private _checkSkillPromotionOverlap(write: {
 		name: string;
 		description: string;

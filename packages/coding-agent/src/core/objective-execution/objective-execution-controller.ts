@@ -122,7 +122,6 @@ import {
 	type StallEvaluation,
 } from "./objective-stall-fingerprint.ts";
 import { judgeTransition, type TransitionJudgment } from "./transition-judgment.ts";
-
 export type ExecutionLoopMode = "legacy_goal" | "objective_shadow" | "objective_primary" | "start_only" | "interactive";
 export interface DisagreementTelemetryEvent {
 	cycleId: string;
@@ -154,7 +153,6 @@ type ObjectiveWorkerDispatch = (
 	binding?: ExpertBinding,
 	onStarted?: () => void,
 ) => Promise<WorkerRouteAdmission>;
-
 export interface ObjectiveExecutionControllerDeps {
 	executionSignal?(objectiveId: string, activeOnly?: boolean): AbortSignal | undefined;
 	reviewCorrectedOutcome?(objectiveId: string, signal?: AbortSignal): Promise<void>;
@@ -224,7 +222,6 @@ export interface ObjectiveExecutionControllerDeps {
 		evaluate(objectiveId: string, evidenceMarker?: number): Promise<StallEvaluation>;
 	};
 	retrieval?: {
-		/** Resolves with who gathered (the root or workers), recorded as the route's executor. */
 		reportsAdmission?: boolean;
 		execute(
 			route: ObjectiveRoute,
@@ -247,25 +244,16 @@ export interface ObjectiveExecutionControllerDeps {
 	};
 	expertSelector?: ExpertSelectionService;
 	outcomeRecorder?: ExpertOutcomeRecorder;
-	/**
-	 * The root model as an executor: one foreground turn carrying the route's brief. Used for the
-	 * routes System One does not hand to an independent worker (implement, investigate, replan,
-	 * retrieval and non-independent verification); review and escalations stay with workers.
-	 */
+	/** Root foreground executor for non-independent routes (implement, investigate, replan, retrieval, verification). */
 	rootExecutor?: ObjectiveRouteExecutor;
-	/**
-	 * Who executes a route the root may take: the root (the talker, on its warm cache) or a worker given
-	 * the route's brief, by what each costs (`priceExecutor`). Absent, the root takes it.
-	 */
+	/** Selects root or worker execution by cost (`priceExecutor`); defaults to root. */
 	chooseExecutor?(route: ObjectiveRoute, candidate?: { provider: string; modelId: string } | "any"): "root" | "worker";
 	getGoalProgress?(): ObjectiveEvidenceProgress | undefined;
 	runnableRequirements?(objectiveId: string): readonly string[] | undefined;
 	/** The owner's authority is what the objective waits on right now: an open question or an operator blocker. */
 	ownerRequired?(objectiveId: string): boolean;
-	/** Unconsumed specialist/capability/verifier requests from live worker supervision. */
 	pendingSupervisionRequests?(): readonly {
 		readonly signal_id: string;
-		/** The objective of the worker that raised the request; only that objective's route adopts it. */
 		readonly objective_id: string;
 		readonly action: string;
 		readonly reason_codes?: readonly string[];
@@ -284,12 +272,8 @@ export interface ObjectiveExecutionControllerDeps {
 	observedMutationPaths?(): readonly string[];
 	/** Precise reason the owned-path set is empty: shell mutation or digest drift. */
 	deliveryBlockReason?(): string | undefined;
-	/** Resolves when no mutation-capable call for this objective is still running. */
 	waitForRepositoryQuiescence?(objectiveId: string, signal?: AbortSignal): Promise<void>;
-	/**
-	 * Rerun the goal's requirement checks and record their results (goals/prove-requirement-checks.ts),
-	 * the same proof the goal tool's completion takes. Undefined when there is no goal.
-	 */
+	/** Reruns and records goal requirement checks; undefined when there is no goal. */
 	proveRequirementChecks?(
 		signal: AbortSignal | undefined,
 		objectiveId: string,
@@ -307,10 +291,7 @@ export interface ObjectiveExecutionControllerDeps {
 	/** Told what the owner has to resolve when a human-edge request blocks the objective, and `undefined` when it clears. */
 	onOwnerBlocker?(blocker: string | undefined): void;
 	getRouteProposedAction?(route: ObjectiveRoute): ProposedAction;
-	/**
-	 * Root semantic project rules. A blocking violation queues durable RepairWork and stops the
-	 * transition it was found at: postflight does not advance, completion does not finalize.
-	 */
+	/** Semantic project rules; blocking violations queue RepairWork and stop the transition. */
 	projectRules?: {
 		validateTaskPostflight(
 			input: TaskPostflightRuleInput,
@@ -319,10 +300,7 @@ export interface ObjectiveExecutionControllerDeps {
 		validateCompletion(input: CompletionRuleInput, options?: { record?: boolean }): Promise<RuleTransitionResult>;
 	};
 }
-
-/** Reason code of a completion route held back because running work exists anywhere in the runtime. */
 export const COMPLETION_FENCED_REASON_CODE = "completion_fenced_by_running_work";
-
 export class ObjectiveExecutionController {
 	private readonly deps: ObjectiveExecutionControllerDeps;
 	private readonly localRoutes = new LocalRouteHistory();
@@ -335,7 +313,6 @@ export class ObjectiveExecutionController {
 	private readonly workerWait = new ObjectiveWorkerWait();
 	private readonly alternativesTried = new Set<string>();
 	private readonly routeAcknowledgments = new WeakMap<ObjectiveRoute, RouteAcknowledgment>();
-	/** The running attempts a decided `wait_for_worker` route waits on. */
 	private readonly routeWaitAttempts = new WeakMap<ObjectiveRoute, readonly AttemptRuntimeState[]>();
 	private readonly completedVerificationRecoveries = new Map<string, string>();
 	private cycleCounter = 0;
@@ -375,7 +352,6 @@ export class ObjectiveExecutionController {
 		this.routeAcknowledgments.delete(route);
 	}
 	private ownerBlockerSink?: (blocker: string | undefined) => void;
-	/** The route the last run cycle evaluated; the session's loop reads it to name a wait or a stop. */
 	getLastRoute(): ObjectiveRoute | undefined {
 		return this._lastRoute;
 	}
@@ -396,10 +372,7 @@ export class ObjectiveExecutionController {
 			findings: [...(this.deps.systemOne?.peekControlDirective?.()?.reasonCodes ?? [])].sort(),
 		});
 	}
-	/**
-	 * Late-bound executors owned by the live session (the root turn, worker waits, System One's
-	 * completion transaction, the completion profile): the stack is built before the session exists.
-	 */
+	/** Late-bound live-session executors attached after stack construction. */
 	bindSessionExecutors(
 		executors: Partial<
 			Pick<
@@ -443,11 +416,9 @@ export class ObjectiveExecutionController {
 			Object.defineProperty(this.deps, key, { ...property, enumerable: true, configurable: true });
 		}
 	}
-	/** Late-bound: the session that owns the operator projection binds it after the stack is built. */
 	setOwnerBlockerSink(sink: ((blocker: string | undefined) => void) | undefined): void {
 		this.ownerBlockerSink = sink;
 	}
-
 	constructor(deps: ObjectiveExecutionControllerDeps) {
 		this.deps = deps;
 		this.ownerBlockerSink = deps.onOwnerBlocker;
@@ -531,7 +502,6 @@ export class ObjectiveExecutionController {
 		this.assertExecutionCurrent(objectiveId, signal);
 		const cycleId = this.nextCycleId();
 		const runtime = await this.deps.runtime.reconcileObjective(objectiveId);
-		// Reconcile evidence
 		await this.deps.evidence?.reconcile?.(objectiveId);
 		const history = await this.recentRouteHistory(objectiveId);
 		const markerOf = (snapshot: TaskRuntimeProjection) =>
@@ -543,7 +513,6 @@ export class ObjectiveExecutionController {
 		const rawStall =
 			(await this.deps.stalls?.evaluate(objectiveId, judgedMarker)) ?? evaluateRouteHistory(history, judgedMarker);
 		const stall = this.progressMarkers.apply(objectiveId, judgedMarker, rawStall);
-		// Evaluate semantic route via SteeringPlane JEV-004 (PH-113: JEV-004 route owner)
 		let semantic: SemanticRouteJudgments = {};
 		let routeCertificateId: string | undefined;
 		const correction = runtime.objectives[objectiveId]?.goalSource?.lastCorrection;
@@ -614,10 +583,7 @@ export class ObjectiveExecutionController {
 				});
 				routeCertificateId = cert.certificate_id;
 				const spAns = cert.answers.semantic_progress as { level?: number; score?: number } | undefined;
-				// Certificate answers carry the band; an ambiguous one settles nothing and reads as undefined.
-				// The work class acts only at its probability floor. The route program asks neither whether
-				// the current worker can continue nor whether an external blocker is present, so neither is
-				// read here: external blockers and worker waits come from deterministic facts.
+				// Ambiguous answers settle to undefined; external blockers and worker waits come from deterministic facts.
 				semantic = {
 					workRemaining: settledAnswer(cert.answers.work_remaining),
 					missingWorkClass: readObjectiveWorkClass(cert.answers, cert.unsure_semantic_predicates),
@@ -628,8 +594,7 @@ export class ObjectiveExecutionController {
 					strategyRepetition: settledAnswer(cert.answers.strategy_repetition),
 				};
 			} catch (err) {
-				// Routing is reversible work. An unsettled route judgment gathers evidence; an outage routes
-				// on deterministic facts alone. Anything else keeps its required-mode failure.
+				// Unsettled route judgment gathers evidence; outages fall back to deterministic facts.
 				if (err instanceof SteeringSemanticFailedError && err.outcome === "gather_more") {
 					semantic = { missingWorkClass: "insufficient_evidence" };
 				} else if (!isReversibleDoubtOrOutage(err)) this.throwIfRequiredSemantic(err);
@@ -669,9 +634,7 @@ export class ObjectiveExecutionController {
 			repeatedSameLaneVerification,
 			semantic: currentEvidenceMarker === semanticMarker ? semantic : { ...semantic, strategyRepetition: undefined },
 		});
-		// Completion is fenced by running work anywhere in the runtime, not only this objective's:
-		// repository quiescence and delivery ownership are objective-scoped, so unrelated running work
-		// must never let completion start earlier than it could before that work was scoped out.
+		// Fence completion on any running attempt runtime-wide, not just this objective's.
 		const completionFence =
 			composed.route === "completion_candidate"
 				? Object.values(current.attempts).filter((attempt) => attempt.status === "running")
@@ -687,7 +650,6 @@ export class ObjectiveExecutionController {
 		if (route.route === "wait_for_worker") {
 			this.routeWaitAttempts.set(route, completionFence.length > 0 ? completionFence : activeAttempts);
 		}
-		// The route checkpoint's trace ends at the route the policy composed from its judgments and the facts.
 		if (routeCertificateId !== undefined)
 			this.deps.steeringPlane?.noteDecision(
 				routeCertificateId,
@@ -801,7 +763,6 @@ export class ObjectiveExecutionController {
 			deliveryBundle: await this.buildBundle(objectiveId, "incomplete", runtime, { reasonCodes }),
 		};
 	}
-	/** A transition System One could not settle: the objective is not closed, and says why. */
 	private async heldCompletion(
 		goalCompletionKey: string | undefined,
 		objectiveId: string,
@@ -818,17 +779,12 @@ export class ObjectiveExecutionController {
 			}),
 		};
 	}
-
 	async run(objectiveId: string, signal?: AbortSignal): Promise<ObjectiveTerminalResult> {
 		const terminal = await this.runLoop(objectiveId, signal);
 		if (!terminal) throw new Error("Objective run loop ended without a terminal result.");
 		return terminal;
 	}
-	/**
-	 * At most `maxCycles` route cycles; `undefined` when the budget ran out before a terminal. The
-	 * session's continuation loop drives the objective one cycle at a time so its own turn, wall
-	 * clock and stall limits keep applying between cycles.
-	 */
+	/** Runs up to `maxCycles` route cycles; returns undefined if the cycle budget expires. */
 	async runCycles(
 		objectiveId: string,
 		maxCycles: number,
@@ -837,7 +793,6 @@ export class ObjectiveExecutionController {
 	): Promise<ObjectiveTerminalResult | undefined> {
 		return this.runLoop(objectiveId, signal, maxCycles, recovery);
 	}
-
 	private async runLoop(
 		objectiveId: string,
 		signal?: AbortSignal,
@@ -851,7 +806,6 @@ export class ObjectiveExecutionController {
 			signal?.throwIfAborted();
 			const runtime = await this.deps.runtime.reconcileObjective(objectiveId);
 			this.assertExecutionCurrent(objectiveId, signal);
-			// 1. Check deterministic terminals
 			if (this.isCancelled(objectiveId, runtime)) {
 				const bundle = await this.buildBundle(objectiveId, "cancelled", runtime);
 				return {
@@ -870,7 +824,6 @@ export class ObjectiveExecutionController {
 					deliveryBundle: bundle,
 				};
 			}
-			// PH-110..PH-112: Objective admission certificates
 			const lifetime = this.deps.executionSignal?.(objectiveId, true);
 			if (
 				this.deps.steeringPlane &&
@@ -882,8 +835,7 @@ export class ObjectiveExecutionController {
 			}
 			this.assertExecutionCurrent(objectiveId, signal);
 			if (recovery && !recovery.isCurrent()) return undefined;
-			// 2. Join this objective's in-flight workers and any running work that may mutate its repository.
-			// The join is a decided route: composed, checkpointed and current before the loop waits on it.
+			// 2. Join in-flight workers via a composed, checkpointed wait route.
 			const activeAttempts = objectiveJoinAttempts(runtime, objectiveId, this.deps.repoRoot);
 			if (activeAttempts.length > 0 && this.deps.waiter) {
 				const waitRoute = composeObjectiveRoute({
@@ -910,7 +862,6 @@ export class ObjectiveExecutionController {
 				await this.deps.reviewCorrectedOutcome?.(objectiveId, signal);
 				this.assertExecutionCurrent(objectiveId, signal);
 			}
-			// 3. Evaluate route
 			const route = await this.evaluateRouteOnce(objectiveId, { signal, recovery });
 			this.assertExecutionCurrent(objectiveId, signal);
 			if (recovery && !recovery.isCurrent()) return undefined;
@@ -920,7 +871,6 @@ export class ObjectiveExecutionController {
 				? this.verificationRecoveryFingerprint(objectiveId, await this.deps.runtime.reconcileObjective(objectiveId))
 				: undefined;
 			if (recoveryFingerprint && this.completedVerificationRecoveries.get(objectiveId) === recoveryFingerprint) {
-				// The owner can inspect the unresolved finding; a route cannot settle it.
 				const reasonCodes = [
 					"same_lane_verification_recovery_exhausted",
 					"owner_exit:/verification",
@@ -933,7 +883,6 @@ export class ObjectiveExecutionController {
 					deliveryBundle: await this.buildBundle(objectiveId, "incomplete", runtime, { reasonCodes }),
 				};
 			}
-			// 4. Authority Envelope / Execution Charter gate (FIN-070..FIN-074, ZH-001..ZH-012)
 			const proposedAction = this.deps.getRouteProposedAction
 				? this.deps.getRouteProposedAction(route)
 				: { kind: route.route };
@@ -951,7 +900,6 @@ export class ObjectiveExecutionController {
 						missingAuthority: charterDecision.missingAuthority,
 						alternativesAttempted: ["evaluate_in_scope_alternative", "replan"],
 					});
-					// PH-105: Steering evaluates in-scope alternative before terminal block
 					let alternativeFound = false;
 					if (this.deps.steeringPlane) {
 						try {
@@ -970,9 +918,7 @@ export class ObjectiveExecutionController {
 							if (altCert.directive === "proceed" || altCert.certificate_id) {
 								alternativeFound = true;
 							}
-						} catch {
-							// No alternative available
-						}
+						} catch {}
 					}
 					const altKey = `${objectiveId}:${proposedAction.kind}`;
 					if (alternativeFound && !this.alternativesTried.has(altKey)) {
@@ -1001,7 +947,6 @@ export class ObjectiveExecutionController {
 					if (this.deps.onHumanEdgeRequest) {
 						const approved = await this.deps.onHumanEdgeRequest(edge);
 						if (!approved) {
-							// FIN-071: Record denial
 							this.humanEdgeLedger.recordDecision({
 								id: `dec-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
 								request_id: edge.id,
@@ -1021,7 +966,6 @@ export class ObjectiveExecutionController {
 								deliveryBundle: bundle,
 							};
 						}
-						// FIN-071: Record grant
 						this.humanEdgeLedger.recordDecision({
 							id: `dec-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
 							request_id: edge.id,
@@ -1044,7 +988,6 @@ export class ObjectiveExecutionController {
 					}
 				}
 			}
-			// 5. Dispatch based on route (FIN-051, FIN-052: Explicit failure if executor is missing)
 			this.assertExecutionCurrent(objectiveId, signal);
 			if (recovery && route.route !== "wait_for_worker" && route.route !== "wait_for_tool") {
 				const fresh = await this.deps.runtime.reconcileObjective(objectiveId);
@@ -1186,8 +1129,7 @@ export class ObjectiveExecutionController {
 				case "completion_candidate": {
 					await this.deps.waitForRepositoryQuiescence?.(objectiveId, signal);
 					this.assertExecutionCurrent(objectiveId, signal);
-					// A checked requirement is proven by rerunning its check, before any judgment. A failed
-					// check is repair work for the loop, never a terminal state.
+					// Rerun checked requirements before judgment; failures queue repair work.
 					const checkProof = await this.deps.proveRequirementChecks?.(signal, objectiveId);
 					this.assertExecutionCurrent(objectiveId, signal);
 					const checkRefusal = checkProof ? describeRequirementCheckRefusal(checkProof) : undefined;
@@ -1226,7 +1168,6 @@ export class ObjectiveExecutionController {
 					const holdOnUnsettled = profile === "system_one_required";
 					const steeringCertRefs: string[] = [];
 					const completionAdvice: string[] = [];
-					// FC-070, FC-071, FC-072: Canonical proof state on real projection without asserted verificationPassed:true
 					const objRecord = runtime.objectives[objectiveId];
 					if (objRecord?.objective.objectiveId !== objectiveId) {
 						return this.rejectedCompletion(signal, objectiveId, runtime, ["objective_missing"]);
@@ -1328,7 +1269,6 @@ export class ObjectiveExecutionController {
 							...(cert.failed_semantic_predicates ?? []),
 						]);
 					};
-					// 1. PH-150, FC-062: JEV-024 completion plausibility on canonical proof state BEFORE finalization gates
 					if (this.deps.steeringPlane) {
 						const j24 = await judgeTransition(
 							this.deps.steeringPlane,
@@ -1339,7 +1279,6 @@ export class ObjectiveExecutionController {
 						const stop = settleTransition(j24, "completion_not_plausible", "completion_candidate");
 						if (stop) return stop;
 					}
-					// RCG-043: completion project rules block finalization and queue repair on violation.
 					const ruleAuthority = this.deps.ruleAuthority?.() ?? "unset";
 					if (this.deps.projectRules && ruleAuthority !== "user") {
 						const completionRules = await this.deps.projectRules.validateCompletion(
@@ -1366,7 +1305,6 @@ export class ObjectiveExecutionController {
 							break;
 						}
 					}
-					// 2. PH-151: CompletionCoordinator mechanical/common gates
 					let completionFinding: FinalCompletionVerdict | undefined;
 					const evaluator = this.deps.systemOne;
 					const completionContext: CompletionEvaluationContext = {
@@ -1435,17 +1373,13 @@ export class ObjectiveExecutionController {
 						);
 					}
 					if (evalResult.verdict === "complete") {
-						// A completion transaction that returned a verdict already asked the completion and challenge
-						// packs on the completion view, and evalResult carries it. JEV-025/JEV-026 ask those packs only
-						// when no transaction verdict exists: a mechanical or reviewer profile, an evaluator exception
-						// the coordinator fell back from, or a steering plane without a completion transaction.
+						// Run JEV-025/JEV-026 only when no completion transaction verdict already ran them.
 						const completion =
 							completionFinding === undefined ? await this.deps.systemOne?.completionView?.(signal) : undefined;
 						const completionEvidence = completion
 							? { ...completion.view, repository_outcome: completion.repositoryOutcome }
 							: {};
 						if (completionFinding === undefined && this.deps.steeringPlane) {
-							// 3. PH-152, FC-063: JEV-025 primary semantic completion (proof-bearing)
 							const j25 = await judgeTransition(
 								this.deps.steeringPlane,
 								"JEV-025",
@@ -1460,7 +1394,6 @@ export class ObjectiveExecutionController {
 							);
 							const primaryStop = settleTransition(j25, "primary_completion_failed");
 							if (primaryStop) return primaryStop;
-							// 4. PH-153, FC-064, FC-073: JEV-026 cold adversarial challenge (cold proof-bearing)
 							const coldProofState = {
 								...correctionScope,
 								objectiveId,
@@ -1475,7 +1408,6 @@ export class ObjectiveExecutionController {
 							const challengeStop = settleTransition(j26, "adversarial_completion_failed");
 							if (challengeStop) return challengeStop;
 						}
-						// 5. PH-154, FC-042: jscpd + JEV-044 final semantic-dedup sweep
 						if (this.deps.responsibilityController) {
 							try {
 								await this.deps.responsibilityController.completionSweep({ objectiveId, signal });
@@ -1624,7 +1556,6 @@ export class ObjectiveExecutionController {
 					}
 					if (evalResult.verdict === "semantic_gate_unavailable")
 						return this.heldCompletion(admission?.key, objectiveId, runtime, evalResult.failedGates);
-					// Not complete: schedule repair tasks if runtime supports it
 					if (evalResult.failedGates.length > 0 && this.deps.runtime.ensureRepairTasks) {
 						const repairs = completionFailuresToRepairWork(
 							evalResult.failedGates.map((gateId) => ({ gate_id: gateId })),
@@ -1673,13 +1604,11 @@ export class ObjectiveExecutionController {
 			this.assertExecutionCurrent(objectiveId, signal);
 			this.acknowledgeRouteRequests(route);
 			if (!this.executors.has(route)) await this._noteExecutor(route, runtime, route.route);
-			// 6. Ingest evidence & validate postflight
 			await this.deps.evidence?.ingestLatest?.(objectiveId);
 			this.assertExecutionCurrent(objectiveId, signal);
 			await this.deps.systemOne?.validateObjectivePostflight?.(objectiveId, route);
 			// A returned root recovery spends this evidence's allowance until evidence changes.
 			if (recoveryFingerprint) this.completedVerificationRecoveries.set(objectiveId, recoveryFingerprint);
-			// RCG-042: task postflight project rules queue repair work on blocking violations.
 			const ruleAuthority = this.deps.ruleAuthority?.() ?? "unset";
 			if (this.deps.projectRules && ruleAuthority !== "user") {
 				const postflightState = await this._resolveCanonicalEvidenceState(
@@ -1810,7 +1739,6 @@ export class ObjectiveExecutionController {
 		}
 		return { evidenceRevision, artifacts, verificationMatrix };
 	}
-
 	async runToDelivery(objectiveId: string, signal?: AbortSignal): Promise<DeliveryBundle> {
 		const result = await this.run(objectiveId, signal);
 		if (result.deliveryBundle) {

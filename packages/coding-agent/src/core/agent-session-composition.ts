@@ -397,7 +397,9 @@ export interface SessionAdaptiveRuntimeAttachDeps {
 		"getPendingRootRequests" | "consumePendingRootRequest"
 	>;
 	objectiveMutationId(): string;
-	readonly repositoryObserver: Pick<RepositoryMutationObserver, "deliveryBlockReason" | "waitForQuiescence">;
+	readonly repositoryObserver: Pick<RepositoryMutationObserver, "deliveryBlockReason" | "waitForQuiescence"> & {
+		getWorkEvidence?(objectiveId: string): readonly { readonly changedPaths: readonly string[] }[];
+	};
 	readonly runtimeBuilder: Pick<
 		RuntimeBuilderPort,
 		| "observeGoalEvidence"
@@ -562,7 +564,16 @@ export function attachSessionAdaptiveRuntime(
 				deps.mutationLedger.reconcile(objectiveId, deps.cwd);
 				return deps.mutationLedger.provenOwnedPaths(objectiveId);
 			},
-			observedMutationPaths: () => deps.mutationLedger.writtenPaths(deps.objectiveMutationId()),
+			observedMutationPaths: () => {
+				const objectiveId = deps.objectiveMutationId();
+				const observed = deps.repositoryObserver.getWorkEvidence?.(objectiveId) ?? [];
+				return [
+					...new Set([
+						...deps.mutationLedger.writtenPaths(objectiveId),
+						...observed.flatMap((scope) => scope.changedPaths),
+					]),
+				];
+			},
 			deliveryBlockReason: () => {
 				const objectiveId = deps.objectiveMutationId();
 				deps.mutationLedger.reconcile(objectiveId, deps.cwd);

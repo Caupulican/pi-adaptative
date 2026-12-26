@@ -1,12 +1,11 @@
 /** Root semantic project-rule wiring for a live session (GOVERNANCE_LIVE_PATHS.md, RCG-041..043, RCG-046). */
-import { lstatSync, readdirSync, readSync, realpathSync } from "node:fs";
+import { lstatSync, readdirSync, readSync, realpathSync, type Stats } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { RULE_CONFLICT_NOTE } from "../../kernel/goal-policy-contracts.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import {
 	FileSnapshotChangedError,
 	readFileDescriptorBoundedSync,
-	readFilePrefixSync,
 	withStableFileDescriptorSync,
 } from "../../kernel/storage/bounded-file.ts";
 import { normalizeSlashes, pathContains } from "../../kernel/utils/paths.ts";
@@ -51,45 +50,62 @@ export interface SessionProjectRulesDeps extends ProjectRuleEngine {
 const MAX_SCOPED_RULE_SCAN = 256;
 const MAX_SCOPED_RULE_FILES = 32;
 const MAX_RULE_FILE_EVIDENCE_BYTES = 32 * 1024;
-const MAX_RULE_STREAM_SCAN_BYTES = 16 * 1024 * 1024;
-const RULE_STREAM_CHUNK_BYTES = 64 * 1024;
-const RULE_STREAM_OVERLAP_BYTES = 256;
+const MAX_RULE_FULL_SCAN_BYTES = 1024 * 1024;
 export const PROJECT_RULE_REPAIR_CUSTOM_TYPE = "project-rule-repair-work";
 const isEnoent = (err: unknown): boolean =>
 	typeof err === "object" && err !== null && "code" in err && (err as { code?: unknown }).code === "ENOENT";
+function safeRealpathSync(path: string): string | undefined {
+	try {
+		return realpathSync(path);
+	} catch {
+		return undefined;
+	}
+}
+function openContainedFileSync<T>(
+	rootReal: string,
+	filePath: string,
+	label: string,
+	read: (fd: number, opened: Stats) => T,
+): T | undefined {
+	const stat = lstatSync(filePath);
+	if (stat.isSymbolicLink() || !stat.isFile() || !pathContains(rootReal, realpathSync(filePath))) return undefined;
+	return withStableFileDescriptorSync(filePath, label, (fd, openedBefore) => {
+		const curReal = realpathSync(filePath);
+		const curStat = lstatSync(curReal);
+		if (
+			openedBefore.dev !== stat.dev ||
+			openedBefore.ino !== stat.ino ||
+			!pathContains(rootReal, curReal) ||
+			curStat.isSymbolicLink() ||
+			!curStat.isFile() ||
+			curStat.dev !== openedBefore.dev ||
+			curStat.ino !== openedBefore.ino
+		) {
+			throw new FileSnapshotChangedError(`${label} changed while it was being opened.`);
+		}
+		return read(fd, openedBefore);
+	});
+}
 function evidenceKey(file: string, absCwd: string): string {
 	const absolute = resolve(absCwd, file);
 	return normalizeSlashes(pathContains(absCwd, absolute) ? relative(absCwd, absolute) || file : absolute);
 }
 function scanRuleFile(filePath: string, absCwd: string, test: (chunk: string) => boolean): RuleFileScanResult {
-	const absolute = resolve(absCwd, filePath);
+	const rootReal = safeRealpathSync(absCwd);
+	if (!rootReal) return "unavailable";
 	try {
-		return withStableFileDescriptorSync(absolute, "Project rule scan", (fd, before) => {
-			if (!Number.isSafeInteger(before.size) || before.size < 0 || before.size > MAX_RULE_STREAM_SCAN_BYTES) {
-				return "unavailable";
-			}
-			const chunk = Buffer.allocUnsafe(RULE_STREAM_CHUNK_BYTES);
-			let tail: Buffer = Buffer.alloc(0);
-			let offset = 0;
-			while (true) {
-				const bytesRead = readSync(fd, chunk, 0, chunk.length, offset);
-				if (bytesRead === 0) break;
-				offset += bytesRead;
-				if (offset > MAX_RULE_STREAM_SCAN_BYTES) return "unavailable";
-				const slice = chunk.subarray(0, bytesRead);
-				const windowBuf = tail.length > 0 ? Buffer.concat([tail, slice]) : slice;
-				if (test(windowBuf.toString("utf-8"))) return "match";
-				tail =
-					windowBuf.length > RULE_STREAM_OVERLAP_BYTES
-						? Buffer.from(windowBuf.subarray(windowBuf.length - RULE_STREAM_OVERLAP_BYTES))
-						: Buffer.from(windowBuf);
-			}
-			if (offset !== before.size) throw new FileSnapshotChangedError("Project rule scan changed while reading.");
-			return "clean";
-		});
+		return (
+			openContainedFileSync(rootReal, resolve(absCwd, filePath), "Project rule scan", (fd, before) => {
+				if (!Number.isSafeInteger(before.size) || before.size < 0 || before.size > MAX_RULE_FULL_SCAN_BYTES) {
+					return "unavailable";
+				}
+				const buf = readFileDescriptorBoundedSync(fd, MAX_RULE_FULL_SCAN_BYTES);
+				return !buf ? "unavailable" : test(buf.toString("utf-8")) ? "match" : "clean";
+			}) ?? "unavailable"
+		);
 	} catch (error) {
 		if (!isEnoent(error))
-			harnessLog.debug("project-rules", "project rule stream scan unavailable", () => ({
+			harnessLog.debug("project-rules", "project rule full scan unavailable", () => ({
 				file: evidenceKey(filePath, absCwd),
 				error: error instanceof Error ? error.message : String(error),
 			}));
@@ -119,23 +135,7 @@ function loadScopedProjectRuleSources(cwd: string, admission: ProjectRuleAdmissi
 			const filePath = join(rulesDir, name);
 			if (admission.isPathAllowed?.(filePath) === false) continue;
 			try {
-				const stat = lstatSync(filePath);
-				if (stat.isSymbolicLink() || !stat.isFile() || !pathContains(realRulesDir, realpathSync(filePath)))
-					continue;
-				const raw = withStableFileDescriptorSync(filePath, "Scoped project rule", (fd, openedBefore) => {
-					const realFile = realpathSync(filePath);
-					const realStat = lstatSync(realFile);
-					if (
-						openedBefore.dev !== stat.dev ||
-						openedBefore.ino !== stat.ino ||
-						!pathContains(realRulesDir, realFile) ||
-						realStat.isSymbolicLink() ||
-						!realStat.isFile() ||
-						realStat.dev !== openedBefore.dev ||
-						realStat.ino !== openedBefore.ino
-					) {
-						throw new FileSnapshotChangedError("Scoped project rule changed while it was being opened.");
-					}
+				const raw = openContainedFileSync(realRulesDir, filePath, "Scoped project rule", (fd) => {
 					const buf = readFileDescriptorBoundedSync(fd, MAX_RULE_FILE_EVIDENCE_BYTES);
 					if (!buf) {
 						harnessLog.debug("project-rules", "skipped oversized scoped project rule", () => ({ filePath }));
@@ -298,12 +298,38 @@ export class SessionProjectRules {
 		const missingFiles: string[] = [];
 		const truncatedFiles: string[] = [];
 		const absCwd = resolve(effectiveCwd);
+		const rootReal = safeRealpathSync(absCwd);
 		for (const file of changedFiles) {
-			const absolute = resolve(absCwd, file);
 			const key = evidenceKey(file, absCwd);
+			if (!rootReal) {
+				missingFiles.push(key);
+				continue;
+			}
 			try {
-				const slice = readFilePrefixSync(absolute, MAX_RULE_FILE_EVIDENCE_BYTES, "Project rule evidence");
-				contents[key] = slice.content.toString("utf-8");
+				const slice = openContainedFileSync(
+					rootReal,
+					resolve(absCwd, file),
+					"Project rule evidence",
+					(fd, before) => {
+						if (!Number.isSafeInteger(before.size) || before.size < 0) return undefined;
+						const expected = Math.min(before.size, MAX_RULE_FILE_EVIDENCE_BYTES);
+						const buf = Buffer.allocUnsafe(expected);
+						let total = 0;
+						while (total < expected) {
+							const n = readSync(fd, buf, total, expected - total, total);
+							if (n === 0) break;
+							total += n;
+						}
+						if (total !== expected)
+							throw new FileSnapshotChangedError("Project rule evidence changed while reading.");
+						return { content: buf.toString("utf-8"), truncated: before.size > MAX_RULE_FILE_EVIDENCE_BYTES };
+					},
+				);
+				if (!slice) {
+					missingFiles.push(key);
+					continue;
+				}
+				contents[key] = slice.content;
 				if (slice.truncated) truncatedFiles.push(key);
 			} catch (error) {
 				missingFiles.push(key);

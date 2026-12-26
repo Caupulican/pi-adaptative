@@ -3112,31 +3112,30 @@ function wrappedInvocation(args: readonly string[], depth: number, out: ShellExe
 	return undefined;
 }
 
-/**
- * `git -c alias.NAME=VALUE ... NAME ...` runs VALUE: a shell command when it starts with `!`, otherwise git with those
- * words. An alias from a git config file is not read.
- */
-function gitAliasInvocation(args: readonly string[], depth: number, out: ShellExecutions): string[] | undefined {
+/** Parse `git -c alias.NAME=VALUE ... NAME [args]`; file-configured aliases are not read. */
+export function parseGitInlineAlias(args: readonly string[]) {
+	if (executableName(args[0] ?? "") !== "git") return undefined;
 	const aliases = new Map<string, string>();
-	let index = 1;
-	while (index < args.length) {
-		const arg = args[index]!;
-		if (!arg.startsWith("-")) break;
-		const config = arg === "-c" ? args[++index] : arg.startsWith("-c") ? arg.slice(2) : undefined;
-		const alias = config === undefined ? undefined : /^alias\.([^=]+)=(.*)$/isu.exec(config);
-		if (alias) aliases.set(alias[1]!.toLowerCase(), alias[2]!);
-		index += GIT_GLOBAL_VALUE_OPTIONS.has(arg) && arg !== "-c" ? 2 : 1;
+	let i = 1;
+	for (; i < args.length && args[i]!.startsWith("-"); i += GIT_GLOBAL_VALUE_OPTIONS.has(args[i]!) ? 2 : 1) {
+		const a = args[i]!;
+		if (a === "--") return undefined;
+		const cfg = a === "-c" ? args[i + 1] : a.startsWith("-c") ? a.slice(2) : undefined;
+		const m = cfg === undefined ? undefined : /^alias\.([^=]+)=(.*)$/isu.exec(cfg);
+		if (m) aliases.set(m[1]!.toLowerCase(), m[2]!);
 	}
-	const value = aliases.get((args[index] ?? "").toLowerCase());
+	const value = aliases.get((args[i] ?? "").toLowerCase());
 	if (value === undefined) return undefined;
-	if (value.startsWith("!")) {
-		collectLine(value.slice(1), "posix", depth + 1, out);
-		return undefined;
-	}
-	const words = tokenizeShellCommand(value, "posix")?.map((token) => token.value);
-	if (!words) {
-		out.unjudged.push(`git alias ${args[index]} cannot be read`);
-		return undefined;
-	}
-	return ["git", ...words, ...args.slice(index + 1)];
+	const rest = args.slice(i + 1);
+	if (value.startsWith("!")) return { kind: "shell" as const, body: value.slice(1), rest };
+	const words = tokenizeShellCommand(value, "posix")?.map((t) => t.value);
+	if (!words) return { kind: "unreadable" as const, reason: `git alias ${args[i]} cannot be read` };
+	return { kind: "git" as const, words, rest };
+}
+function gitAliasInvocation(args: readonly string[], depth: number, out: ShellExecutions): string[] | undefined {
+	const alias = parseGitInlineAlias(args);
+	if (alias?.kind === "shell") collectLine(alias.body, "posix", depth + 1, out);
+	else if (alias?.kind === "unreadable") out.unjudged.push(alias.reason);
+	else if (alias?.kind === "git") return ["git", ...alias.words, ...alias.rest];
+	return undefined;
 }

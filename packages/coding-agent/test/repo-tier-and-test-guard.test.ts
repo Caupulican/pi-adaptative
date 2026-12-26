@@ -931,6 +931,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			`GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'" git commit -m "x"`,
 			'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m "x"',
 			"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0= git commit -m x",
+			`git -c 'alias.p=!git commit "$@"' p -n`,
 		]) {
 			expect(
 				classify(command).map((op) => op.class),
@@ -943,6 +944,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			`env --chdir=${outside} rm foo`,
 			`env --chdir ${outside} rm foo`,
 			`env -C ${outside} sh -c "rm foo"`,
+			`env -C ${outside} -S "rm foo"`,
 			`command env -C ${outside} nice rm foo`,
 		]) {
 			expect(
@@ -954,6 +956,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"sudo git commit --no-verify -m x",
 			"env -- LANG=C git commit -n -m x",
 			"git -c 'alias.sneak=!git status && git commit -n -m x' sneak",
+			"git -c 'alias.c=!git commit' c -n -m x",
 		]) {
 			expect(
 				classify(command).some(
@@ -988,6 +991,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 				for (const linkCmd of [
 					`rm ${repoLink.replace(/\\/g, "/")}/foo`,
 					`rm ${repoLink.replace(/\\/g, "/")}/../bar`,
+					`find -L ${repoLink.replace(/\\/g, "/")} -delete`,
 				]) {
 					expect(
 						classify(linkCmd, repoCwd).map((op) => op.class),
@@ -1035,6 +1039,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			`GIT_CONFIG_PARAMETERS="'foo.bar=see core.hooksPath=here'" git commit -m x`,
 			`GIT_CONFIG_PARAMETERS="'foo.bar=a'\\'' core.hooksPath=b'" git commit -m x`,
 			`GIT_CONFIG_PARAMETERS="'core.hooksPath=/tmp/x'" env -i git commit -m x`,
+			`GIT_CONFIG_PARAMETERS="'core.hooksPath=/tmp/x'" env -i -S "git status"`,
 			`GIT_CONFIG_PARAMETERS="'core.hooksPath=/tmp/x'" command env -i sh -c 'git status'`,
 			`GIT_CONFIG_PARAMETERS="'core.hooksPath=/tmp/x'" xargs env -i sh -c 'git status'`,
 			`sh -c "GIT_CONFIG_PARAMETERS=\\"'core.hooksPath=/dev/null'\\" env -i git commit -m x"`,
