@@ -14,7 +14,9 @@ For each new handoff, record a failure sequence and its control in the
 Local tests and model exploration require an explicit request. For static feedback during
 editing, use individual source checks and `npm run check:types`, which runs the project-wide
 no-emit compiler. The aggregate `check:static` command also includes bounded model exploration
-and model-derived chart generation. The type check does not satisfy the full gate.
+and model-derived chart generation. The type check does not satisfy the full gate. `check:static`
+runs the checks listed in `scripts/run-static-checks.mjs` side by side, at most four at a time;
+each must stay read-only and independent of the others.
 
 In GitHub Actions, successful harness journeys append workspace wall time and the five slowest
 files to the run summary, separating tests and hooks from collection. File times can overlap.

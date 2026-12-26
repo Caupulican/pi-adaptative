@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { STATIC_CHECKS } from "./run-static-checks.mjs";
 
 const rootPackage = JSON.parse(readFileSync("package.json", "utf8"));
 
@@ -51,7 +52,8 @@ test("type-only feedback runs the full static gate's project compiler without li
 	assert.equal(scripts["check:types"], "node scripts/run-tsc.mjs --noEmit");
 	assert.equal(scripts["precheck:types"], undefined);
 	assert.equal(scripts["postcheck:types"], undefined);
-	assert.ok(scripts["check:static"].split(" && ").includes("node --run check:types"));
+	assert.equal(scripts["check:static"], "node scripts/run-static-checks.mjs");
+	assert.ok(STATIC_CHECKS.includes("node --run check:types"));
 });
 
 test("root typechecking resolves kernel compaction subpaths to workspace source", () => {

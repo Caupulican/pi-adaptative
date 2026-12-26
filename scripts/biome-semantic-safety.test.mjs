@@ -21,6 +21,8 @@ import { dirname, join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { STATIC_CHECKS } from "./run-static-checks.mjs";
+
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const biomeBin = join(repoRoot, "node_modules/@biomejs/biome/bin/biome");
 const packageJson = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
@@ -79,20 +81,15 @@ test("npm run format is formatter-only", () => {
 		"biome format --write .",
 		"`format` must invoke the formatter, never `biome check --write`, which applies lint fixes",
 	);
-	const checkScript = packageJson.scripts.check;
-	const resolvedCheck =
-		checkScript === "npm run check:static" ? packageJson.scripts["check:static"] : checkScript;
-	assert.equal(typeof resolvedCheck, "string", "`check` must resolve to a static validation command");
-	assert.match(
-		resolvedCheck,
-		/(?:^|&&\s*)biome check --error-on-warnings \.(?:\s*&&|$)/,
+	assert.equal(packageJson.scripts.check, "npm run check:static");
+	assert.equal(packageJson.scripts["check:static"], "node scripts/run-static-checks.mjs");
+	assert.ok(
+		STATIC_CHECKS.includes("biome check --error-on-warnings ."),
 		"lint validation stays a separate, non-writing gate",
 	);
-	assert.doesNotMatch(
-		resolvedCheck,
-		/biome (?:check|format|lint)\b[^&]*--write\b/,
-		"`check` must never write or autofix files",
-	);
+	for (const command of STATIC_CHECKS) {
+		assert.doesNotMatch(command, /--write\b/, "`check` must never write or autofix files");
+	}
 });
 
 test("the repository configuration disables the noExtraBooleanCast autofix", () => {

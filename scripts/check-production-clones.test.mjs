@@ -18,6 +18,7 @@ import {
 	validateCoverageSummary,
 } from "./production-clone-gate.mjs";
 import { JSCPD_REPORT_MAX_AGE_MS, pruneTemporaryJscpdReports } from "./jscpd-report-retention.mjs";
+import { STATIC_CHECKS } from "./run-static-checks.mjs";
 
 const repositoryRoot = resolve(import.meta.dirname, "..");
 const productionCandidates = discoverCloneCandidates(repositoryRoot);
@@ -243,11 +244,9 @@ test("jscpd configuration and root check keep the zero-clone gate enforceable", 
 	assert.deepEqual(packageLock.packages["node_modules/jscpd-windows-x64-msvc"].os, ["win32"]);
 	assert.deepEqual(packageLock.packages["node_modules/jscpd-windows-x64-msvc"].cpu, ["x64"]);
 	assert.equal(packageJson.scripts.check, "npm run check:static");
-	assert.match(
-		packageJson.scripts["check:static"],
-		/(?:^|&&\s*)node scripts\/check-production-clones\.mjs(?:\s*&&|$)/,
-	);
-	assert.doesNotMatch(packageJson.scripts["check:static"], /\b(?:node\b[^&]*--test|vitest)\b/);
+	assert.equal(packageJson.scripts["check:static"], "node scripts/run-static-checks.mjs");
+	assert.ok(STATIC_CHECKS.includes("node scripts/check-production-clones.mjs"));
+	for (const command of STATIC_CHECKS) assert.doesNotMatch(command, /\b(?:node\b.*--test|vitest)\b/);
 });
 
 test("temporary jscpd evidence retention removes stale and excess reports without touching active or explicit paths", (context) => {
