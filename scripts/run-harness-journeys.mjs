@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempDisposableSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { VitestVerificationParser } from "../packages/coding-agent/src/core/util/vitest-verification-parser.ts";
 import { checkWorkers } from "./lib/check-workers.mjs";
@@ -33,11 +33,19 @@ using cache = process.platform === "linux" && !process.env.NODE_V8_COVERAGE
 	? mkdtempDisposableSync(join(tmpdir(), "pi-journeys-"))
 	: null;
 const env = cache ? { ...process.env, NODE_COMPILE_CACHE: cache.path } : process.env;
+// CLI reporters replace Vitest's defaults. Keep its console evidence and GitHub annotations.
+const timings = env.GITHUB_ACTIONS === "true" && isAbsolute(env.GITHUB_STEP_SUMMARY ?? "");
+const reporters = timings
+	? [...(await import("vitest/config")).configDefaults.reporters, "../../scripts/lib/journey-timings.mjs"]
+		.map((name) => "--reporter=" + name)
+	: [];
 for (const [pkg, files] of groups) {
 	const workers = Math.min(files.length, maxWorkers);
 	console.log("check:harness-journeys: " + pkg + ", " + files.length + " files, " + workers + " workers");
-	const child = spawn(process.execPath, [vitest, "run", "--pool=forks", "--maxWorkers=" + workers, ...files], {
-		cwd: join(root, "packages", pkg), stdio: ["inherit", "pipe", "pipe"], env,
+	const child = spawn(process.execPath, [vitest, "run", "--pool=forks", "--maxWorkers=" + workers, ...reporters, ...files], {
+		cwd: join(root, "packages", pkg),
+		stdio: ["inherit", "pipe", "pipe"],
+		env: timings ? { ...env, PI_JOURNEY_FILE_COUNT: String(files.length) } : env,
 	});
 	const evidence = new VitestVerificationParser();
 	for (const [input, output] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {

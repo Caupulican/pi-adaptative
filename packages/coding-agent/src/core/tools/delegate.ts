@@ -1690,7 +1690,7 @@ function workerWaitTimeoutProjection(statuses: readonly WorkerAgentActivity[]) {
 	}
 	return boundedWaitTimeoutProjection(
 		"worker_activity",
-		"Review the returned worker statuses; active, suspended, or unknown work remains nonterminal. Never interrupt solely because this bounded wait timed out; continue independent work or issue another event-driven dependency wait.",
+		"Review the returned worker statuses. Active, suspended, or unknown work remains nonterminal. Never interrupt solely because this bounded wait timed out. Continue independent work or end the turn so the terminal handoff wakes you. Wait again only when a specific worker result blocks the next action in this turn.",
 	);
 }
 

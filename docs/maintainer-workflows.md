@@ -11,9 +11,14 @@ contract registrations or their tests travel with a [doctrine](doctrine.md) upda
 For each new handoff, record a failure sequence and its control in the
 [interaction register](SYSTEM_INTERACTIONS.md).
 
-Local execution requires an explicit request. The aggregate `check:static` command includes
-bounded model exploration and model-derived chart generation. Use individual source checks
-and the no-emit compiler for a static-only review.
+Local tests and model exploration require an explicit request. For static feedback during
+editing, use individual source checks and `npm run check:types`, which runs the project-wide
+no-emit compiler. The aggregate `check:static` command also includes bounded model exploration
+and model-derived chart generation. The type check does not satisfy the full gate.
+
+In GitHub Actions, successful harness journeys append workspace wall time and the five slowest
+files to the run summary, separating tests and hooks from collection. File times can overlap.
+Use those timings to identify slow suites before changing CI scheduling or verification gates.
 
 ## Issues and PRs
 
@@ -136,7 +141,7 @@ can defer to an older complete success only if no failed or pending run interven
 
 3. **Standalone release verification**: the separately authorized tag workflow builds the Linux, Windows, and retained macOS archives, executes both repository installers against the just-built archives, and uploads `install.sh`, `install.ps1`, and `SHA256SUMS` to the GitHub release. Installer and binary regression procedures run within an owner-authorized release; they are not part of the ordinary static check. Do not substitute npm package or local registry smoke tests.
 
-4. **Release on GitHub, not locally** (owner preference): dispatch the Release workflow (`.github/workflows/release.yml`) from `main` with `gh workflow run release.yml --ref main -f target=patch` (or `minor`, `major`, `promote`, `repair`) and follow it with `gh run watch`. The exact base commit on main must have green CI. Missing, pending, failed or unreadable results block preparation. The tag workflow still verifies the release commit independently. It runs `scripts/release.mjs` on a runner with the workflow token, dispatches `build-binaries.yml` on the new tag (a tag pushed with the workflow token does not start that workflow by itself) and stays alive until that run finishes, so a green Release run means the assets are published and a red one means they are not. Do not run `npm run release:*` from a local checkout. The owner can also have the release steward do this dispatch (owner-authorized as of 2026-11-08); manual release commands remain unauthorized without the owner. Everything below describes what the script does and how to resume it; resume with the `promote` or `repair` target of the same workflow.
+4. **Release on GitHub, not locally** (owner preference): dispatch the Release workflow (`.github/workflows/release.yml`) from `main` with `gh workflow run release.yml --ref main -f target=patch` (or `minor`, `major`, `promote`, `repair`). In Pi, read the host's watch note and rely on its completion notification when the run is already watched. If needed, arm a `github_run` watch for the repository and run ID. When completion watches are unavailable, follow the run with `gh run watch <run-id>`. The exact base commit on main must have green CI. Missing, pending, failed or unreadable results block preparation. The tag workflow still verifies the release commit independently. It runs `scripts/release.mjs` on a runner with the workflow token, dispatches `build-binaries.yml` on the new tag (a tag pushed with the workflow token does not start that workflow by itself) and stays alive until that run finishes, so a green Release run means the assets are published and a red one means they are not. Do not run `npm run release:*` from a local checkout. The owner can also have the release steward do this dispatch (owner-authorized as of 2026-11-08); manual release commands remain unauthorized without the owner. Everything below describes what the script does and how to resume it; resume with the `promote` or `repair` target of the same workflow.
 
    The script checks for at least one substantive changelog entry across the packages before a bump. Adoption and repair validate the combined candidate notes. Promotion rechecks CI on the candidate's exact parent and reads the versioned notes from the candidate itself. The publisher extracts those same notes from the tag.
    ```bash

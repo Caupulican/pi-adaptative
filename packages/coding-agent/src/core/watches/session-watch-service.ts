@@ -628,6 +628,7 @@ export class SessionWatchService implements WatchObservationStore {
 		watchId: string,
 		incarnationId: string,
 		reading: GithubWatchSighting & { readonly carried?: GithubWatchSighting },
+		observedAt?: number,
 	): "stale" | "unchanged" | "recorded" | "fired" {
 		const nowMs = this.deps.timers.now();
 		const record = this.deps.ledger.get(watchId);
@@ -638,7 +639,8 @@ export class SessionWatchService implements WatchObservationStore {
 			!this.armed(record, nowMs)
 		)
 			return "stale";
-		const { outcome, result } = githubReadingOutcome(record.expiresAt, record.result, reading, nowMs);
+		// The age belongs to the batch's receipt time. Check liveness and record the wake at delivery time.
+		const { outcome, result } = githubReadingOutcome(record.expiresAt, record.result, reading, observedAt ?? nowMs);
 		if (outcome === "unchanged") return outcome;
 		if (outcome === "recorded") {
 			this.replace({ ...record, result });

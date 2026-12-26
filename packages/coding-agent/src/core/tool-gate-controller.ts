@@ -47,7 +47,7 @@ import type {
 import { ROUTINE_TOOL_NAME, TASK_WATCH_TOOL_NAME, WATCH_TOOL_NAME } from "./routines/routine-tool-names.ts";
 import { detailsWithRuleIds, type RuleHookDelivery } from "./rule-hooks/rule-hook-delivery.ts";
 import { fenceToolOutput } from "./security/untrusted-boundary.ts";
-import { serialCallHint } from "./serial-call-hint.ts";
+import { SerialCallHints } from "./serial-call-hint.ts";
 import type { SoulController } from "./soul/soul-controller.ts";
 import type { SystemOneController } from "./system-one/index.ts";
 import type { ToolCallFacts } from "./tool-capability-policy.ts";
@@ -295,6 +295,7 @@ function nestedCallScope(parent: NestedParentContext, child: NestedCall) {
 
 export class ToolGateController {
 	private readonly deps: ToolGateControllerDeps;
+	private readonly serialHints = new SerialCallHints();
 	// Agent core retains this exact call object from admission through detached finalization.
 	// Provider IDs can repeat on later requests while an earlier background call remains live.
 	private readonly admittedInvocations = new WeakMap<AgentToolCall, AdmittedToolInvocation>();
@@ -885,7 +886,7 @@ export class ToolGateController {
 	private async finishToolCall(
 		{ toolCall, args, result, isError, executionContext, assistantMessage, context }: Parameters<AfterToolCall>[0],
 		_signal: Parameters<AfterToolCall>[1],
-		options?: { readonly skipUntrustedFence?: boolean },
+		nested?: { readonly skipUntrustedFence: boolean },
 	): ReturnType<AfterToolCall> {
 		// Retire reservation announcement first so a later bash in the same batch cannot hang if a hook throws.
 		retireToolCall(toolCall, this.deps.getMutationScope?.(), this.deps.getMutationAnnouncer?.());
@@ -927,7 +928,7 @@ export class ToolGateController {
 
 			// Fence output from untrusted sources; first-party tools pass through unchanged.
 			const fencedContent = fenceToolOutput(toolCall.name, content);
-			if (!options?.skipUntrustedFence) content = fencedContent;
+			if (!nested?.skipUntrustedFence) content = fencedContent;
 
 			if (invocation) selection?.complete(invocation.id, !resolvedIsError, fencedContent);
 
@@ -1022,9 +1023,11 @@ export class ToolGateController {
 			}
 			// A reverted soul.md change is told to the model in the result of the call that made it.
 			if (soulNotice) content = [...content, { type: "text", text: soulNotice }];
-			const serialNote = resolvedIsError
-				? undefined
-				: serialCallHint(context.messages, assistantMessage, context.tools);
+			// A nested result belongs to the enclosing script or lookup, not to a new model round.
+			const serialNote =
+				resolvedIsError || nested
+					? undefined
+					: this.serialHints.afterSuccess(context.messages, assistantMessage, context.tools, result);
 			if (serialNote) content = [...content, { type: "text", text: serialNote }];
 			finishSucceeded = !resolvedIsError;
 

@@ -1,3 +1,4 @@
+/** Batches reads and searches through each tool's own admission, with one ordered section per outcome. */
 import { singleLinePreview } from "@caupulican/pi-ai";
 import { type Static, Type } from "typebox";
 import { harnessLog } from "../../kernel/harness-log.ts";
@@ -7,7 +8,7 @@ import {
 	type LookupSubToolName,
 	MAX_LOOKUP_REQUESTS,
 } from "../../kernel/tool-contracts/lookup-tool-name.ts";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "../../kernel/utils/truncate.ts";
+import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "../../kernel/utils/truncate.ts";
 import type { Theme } from "../../presentation/theme-model.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import {
@@ -21,19 +22,7 @@ import { repoReadSchema } from "./repo-read.ts";
 import { grepSchema } from "./schemas/grep.ts";
 import { readSchema } from "./schemas/read.ts";
 
-/**
- * Several independent lookups in one tool round: reads, directory listings, bounded git reads and content
- * searches. The tool owns no authority of its own. Each request is admitted exactly like a standalone call of the
- * equivalent tool (`read`, `read` on a directory, `repo_read`, `grep`): the session's own registered executor with
- * its own invocation binding, validated against that tool's schema, passed through the surface's admission
- * (see nested-tool-call.ts) and executed by that tool's own `execute`. A request the surface refuses is that
- * request's section; it is never skipped and never run unadmitted.
- */
-
 export { MAX_LOOKUP_REQUESTS } from "../../kernel/tool-contracts/lookup-tool-name.ts";
-
-/** The least a section is given, however many requests share the result. */
-const MIN_SECTION_BYTES = 1024;
 
 const lookupReadSchema = Type.Pick(readSchema, ["path", "offset", "limit", "tail", "mode"]);
 const lookupSearchSchema = Type.Pick(grepSchema, ["pattern", "path", "glob", "limit"]);
@@ -52,15 +41,17 @@ const lookupFields = {
 	),
 } as const;
 
-const lookupTools = { read: "read", list: "read", repo: "repo_read", search: "grep" } as const satisfies Record<
-	keyof typeof lookupFields,
-	LookupSubToolName
->;
+const lookupTools: Record<LookupKind, LookupSubToolName> = {
+	read: "read",
+	list: "read",
+	repo: "repo_read",
+	search: "grep",
+};
 
-export type LookupToolInput = { requests: Static<(typeof lookupFields)[keyof typeof lookupFields]>[] };
+export type LookupToolInput = { requests: Static<(typeof lookupFields)[LookupKind]>[] };
 
 function lookupSurface(available?: readonly string[]) {
-	const kinds = (Object.keys(lookupFields) as (keyof typeof lookupFields)[]).filter(
+	const kinds = (Object.keys(lookupFields) as LookupKind[]).filter(
 		(kind) => !available || available.includes(lookupTools[kind]),
 	);
 	const variants = kinds.map((kind) => lookupFields[kind]);
@@ -80,7 +71,7 @@ function lookupSurface(available?: readonly string[]) {
 }
 
 type LookupRequest = LookupToolInput["requests"][number];
-export type LookupKind = "read" | "list" | "repo" | "search";
+export type LookupKind = keyof typeof lookupFields;
 
 export type LookupSectionStatus = NestedCallStatus;
 
@@ -161,19 +152,27 @@ function planRequest(request: LookupRequest): PlannedCall {
 	};
 }
 
+/** Short and line-limited results give their unused share to the remaining sections. Keep request order. */
+function sectionCuts(outcomes: readonly NestedCallOutcome[]): TruncationResult[] {
+	const texts = outcomes.map(({ text, status, completeReadRangeFooter: footer }) =>
+		status === "ok" && footer ? text.slice(0, footer.start) + text.slice(footer.end) : text,
+	);
+	const cuts = texts.map((text) => truncateHead(text));
+	const order = texts.map((_, i) => i).sort((a, b) => cuts[a]!.outputBytes - cuts[b]!.outputBytes);
+	let remaining = DEFAULT_MAX_BYTES;
+	for (const [position, index] of order.entries()) {
+		const maxBytes = Math.floor(remaining / (order.length - position));
+		if (cuts[index]!.outputBytes > maxBytes) cuts[index] = truncateHead(texts[index]!, { maxBytes });
+		remaining -= cuts[index]!.outputBytes;
+	}
+	return cuts;
+}
+
 function boundSection(
 	call: PlannedCall,
 	outcome: NestedCallOutcome,
-	capBytes: number,
+	cut: TruncationResult,
 ): { text: string; continuation?: string } {
-	// The requested range is complete. A standalone read advertises the rest of the file,
-	// but repeating that footer for every range in a batch wastes space and can suggest it was clipped.
-	const footer = outcome.completeReadRangeFooter;
-	const text =
-		outcome.status === "ok" && footer
-			? outcome.text.slice(0, footer.start) + outcome.text.slice(footer.end)
-			: outcome.text;
-	const cut = truncateHead(text, { maxBytes: capBytes, maxLines: DEFAULT_MAX_LINES });
 	if (!cut.truncated) return { text: cut.content };
 	const continuation = call.continuation(cut.outputLines, outcome);
 	const notice = `[cut: ${cut.outputLines} of ${cut.totalLines} lines shown (${formatSize(cut.outputBytes)} of ${formatSize(cut.totalBytes)}); ${continuation}]`;
@@ -216,14 +215,13 @@ export function createLookupToolDefinition(
 		name: LOOKUP_TOOL_NAME,
 		label: "lookup",
 		readOnly: true,
-		description: `Batch up to ${MAX_LOOKUP_REQUESTS} independent requests. Available operations: ${kinds}. Each uses its dedicated tool's admission and returns its own result in order.`,
-		promptSnippet: `Batch independent requests (${kinds})`,
+		description: `Batch up to ${MAX_LOOKUP_REQUESTS} independent requests (${kinds}) for known paths, ranges or queries. Each is admitted separately. Results stay in order.`,
+		promptSnippet: `Batch independent ranges and queries (${kinds})`,
 		neverDefer: true,
 		parameters,
 		async execute(toolCallId, input: LookupToolInput, signal?: AbortSignal) {
 			const startedAt = Date.now();
 			const planned = input.requests.map(planRequest);
-			const capBytes = Math.max(MIN_SECTION_BYTES, Math.floor(DEFAULT_MAX_BYTES / planned.length));
 			const running: Promise<NestedCallOutcome>[] = [];
 			for (const [index, call] of planned.entries()) {
 				signal?.throwIfAborted();
@@ -241,10 +239,11 @@ export function createLookupToolDefinition(
 			}
 			const outcomes = await Promise.all(running);
 			signal?.throwIfAborted();
+			const cuts = sectionCuts(outcomes);
 			const details: LookupToolDetails = { requests: planned.length, sections: [] };
 			const sections = planned.map((call, index) => {
 				const outcome = outcomes[index]!;
-				const bounded = boundSection(call, outcome, capBytes);
+				const bounded = boundSection(call, outcome, cuts[index]!);
 				const producer = outcome.producer;
 				const continuation =
 					bounded.continuation ??

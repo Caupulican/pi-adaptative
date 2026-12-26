@@ -55,7 +55,9 @@ Before submitting a PR:
 npm run check
 ```
 
-It must pass. The test suite was removed on 2026-10-04 and is rebuilt by area, so there are no tests to run yet.
+It must pass. During editing, `npm run check:types` checks project-wide TypeScript types without
+running tests or model exploration. It is a focused feedback command and does not satisfy the
+full check. Run local tests and model exploration only when explicitly requested.
 
 Do not edit `CHANGELOG.md`. Changelog entries are added by maintainers.
 

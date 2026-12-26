@@ -2962,6 +2962,10 @@ async function steeredDelegateWait(world: HarnessWorld, session: AgentSession): 
 	expect(armedBeforeAdvance, "the control wait's bound is the only worker-wait alarm").toEqual([R46_WAIT_MS]);
 	expect(boundFired, "advancing the bound fires exactly that bound").toBe(1);
 	expect(seen.timedOutText, "the unsteered wait reports its elapsed bound").toContain("bounded_wait_elapsed");
+	expect(seen.timedOutText, "the worker can wake the parent after the turn").toContain("terminal handoff wakes you");
+	expect(seen.timedOutText, "only a blocking dependency warrants another wait").toContain(
+		"Wait again only when a specific worker result blocks",
+	);
 	expect(seen.timedOutText, "an elapsed bound never reads as a steer").not.toContain("Wait steered");
 	expect(
 		{

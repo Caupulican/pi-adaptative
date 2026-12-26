@@ -558,18 +558,13 @@ export function createCodeModeExecuteToolDefinition(
 					};
 					closedReport = finalReport;
 
-					const bodyParts: string[] = [];
-					if (runResult.logs.length > 0) {
-						const logBlock = runResult.logs.join("\n");
-						bodyParts.push(runResult.logsTruncated ? `${logBlock}\n[logs truncated]` : logBlock);
-					}
 					const serialized = serializeValue(runResult.value);
-					if (serialized !== undefined && serialized.length > 0) {
-						bodyParts.push(serialized);
-					}
-
-					const summaryLine = formatCodeModeReport(finalReport);
-					const text = formatBoundedCodeModeOutput(bodyParts.join("\n\n"), summaryLine);
+					const log = runResult.logs.join("\n");
+					const logs = runResult.logsTruncated ? `${log}\n[logs truncated]` : log;
+					// Keep both receipts in details, but render a single log echoed as the return value only once.
+					const echo = !runResult.logsTruncated && runResult.logs.length === 1 && serialized === log;
+					const body = echo ? log : [logs, serialized].filter(Boolean).join("\n\n");
+					const text = formatBoundedCodeModeOutput(body, formatCodeModeReport(finalReport, true));
 					const images = bridge.getImages();
 					const valuePreview =
 						serialized !== undefined && serialized.length > 0

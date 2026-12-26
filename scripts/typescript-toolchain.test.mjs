@@ -46,6 +46,14 @@ test("resolves host-matched tsrs first and falls back to pinned typescript with 
 	assert.throws(() => readFileSync(join("scripts", "tsgo-or-tsc.mjs"), "utf8"), { code: "ENOENT" });
 });
 
+test("type-only feedback runs the full static gate's project compiler without lifecycle hooks", () => {
+	const { scripts } = rootPackage;
+	assert.equal(scripts["check:types"], "node scripts/run-tsc.mjs --noEmit");
+	assert.equal(scripts["precheck:types"], undefined);
+	assert.equal(scripts["postcheck:types"], undefined);
+	assert.ok(scripts["check:static"].split(" && ").includes("node --run check:types"));
+});
+
 test("root typechecking resolves kernel compaction subpaths to workspace source", () => {
 	const rootTsconfig = JSON.parse(readFileSync("tsconfig.json", "utf8"));
 	assert.deepEqual(rootTsconfig.compilerOptions.paths["@caupulican/pi-agent-core/compaction/*"], [

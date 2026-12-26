@@ -42,7 +42,7 @@ export const COMMS_STATE_GLOSSARY = {
 	QUEUED: ["pending", "dependencies, capacity or reservations not clear yet"],
 	HELD: ["pending", "starts after this turn"],
 	SUSPENDED: ["pending", "the host resumes a transient retry"],
-	WAIT_ELAPSED: ["pending", "deadline passed (idle: read the report, else continue or wait again)"],
+	WAIT_ELAPSED: ["pending", "deadline passed. Read idle reports. Wait again only if blocked"],
 	IDLE: ["settled", "ended, worker reusable"],
 	DELIVERED: ["settled", "the handoff proves persisted state"],
 	ACCEPTED: ["settled", "in the mailbox, completion comes via wait, wait_many or the handoff"],

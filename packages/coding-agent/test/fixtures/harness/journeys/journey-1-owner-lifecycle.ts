@@ -3177,38 +3177,42 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 			bashDefinition.backgroundArguments?.(
 				(background === undefined ? { command } : { command, background }) as never,
 			);
-		expect(
-			[
-				forms("gh run watch 4242 --exit-status"),
-				forms("cd ci && gh run watch 4242 | tail -5"),
-				forms("gh run watch 4242 && npm run migrate"),
-				forms("gh run watch 4242", false),
-				forms('echo "gh run watch 4242"'),
-				forms("sleep 5"),
-				forms("npm run release:status"),
-				forms("for i in 1 2 3; do curl -s localhost; sleep 1; done"),
-				forms("while read line; do echo line; sleep 1; done"),
-			],
-			"a CI watch that is the line's last work is moved; a line with work after the wait, an explicit foreground call, the words as an argument, a bare sleep, a quick release read, a bounded for loop and a while-read loop are not",
-		).toEqual([
-			{
-				background: { command: "gh run watch 4242 --exit-status", background: true },
-				foreground: { command: "gh run watch 4242 --exit-status" },
+		for (const command of [
+			"gh run watch 4242",
+			"gh run watch 4242 --exit-status",
+			"cd ci && gh run watch 4242 | tail -5",
+			"herdr agent wait worker --until idle --timeout 45000",
+			'herdr pane wait-output "$PANE" --match ready --timeout 30000 | tail -5',
+			"bash -c 'herdr agent wait worker --until idle'",
+			"gh -R owner/repo run watch 4242 --exit-status",
+			"gh --repo owner/repo pr checks 20 --watch",
+		]) {
+			expect(forms(command), command).toEqual({
+				background: { command, background: true },
+				foreground: { command },
 				reason: "it waits on outside state",
-			},
-			{
-				background: { command: "cd ci && gh run watch 4242 | tail -5", background: true },
-				foreground: { command: "cd ci && gh run watch 4242 | tail -5" },
-				reason: "it waits on outside state",
-			},
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-		]);
+			});
+			expect(forms(command, false), command).toBeUndefined();
+		}
+		for (const command of [
+			"herdr agent wait worker && echo done",
+			"herdr agent wait --help",
+			"herdr pane wait-output -h",
+			"herdr agent prompt worker 'herdr agent wait'",
+			"echo 'herdr pane wait-output pane --match ready'",
+			"gh run watch 4242 && npm run migrate",
+			"gh run watch 4242 --help",
+			"gh pr checks --watch --version",
+			'echo "gh run watch 4242"',
+			"gh -R owner/repo pr checks 20",
+			"gh pr checks -- --watch",
+			"sleep 5",
+			"npm run release:status",
+			"for i in 1 2 3; do curl -s localhost; sleep 1; done",
+			"while read line; do echo line; sleep 1; done",
+		]) {
+			expect(forms(command), command).toBeUndefined();
+		}
 		// A wait and an explicit background request carry both forms; where no task can start (a worker, a lane) or the
 		// handoff is refused, the loop starts the body in the foreground form, never the background form in the foreground.
 		const bashTool = wrapToolDefinition(bashDefinition);

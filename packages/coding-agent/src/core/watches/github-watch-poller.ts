@@ -1,28 +1,20 @@
 /**
- * Reads a session's watches on typed GitHub sources (`github-watch-source.ts`) and records each reading in the session's
- * watch ledger through its service: a `ci` watch from the CI results the session's CI source already collects (its
- * commit is one of that source's subjects, `host/ci/ci-session-resource.ts`), a run or a release by one batched read per
- * repository every {@link GITHUB_WATCH_POLL_MS}, through the reader the host offers ({@link GithubWatchLink}). Core starts
- * no process: without a reader, or without the CI source for a `ci` watch, a read cannot be made, and that counts
- * toward the watch's failing streak as any failed read does; the armer hears a streak once, after
- * {@link GITHUB_WATCH_FAILING_AFTER} reads in a row failed.
- *
- * A watch past its end time is read once more before it ends (its deadline read, `SessionWatchService`): a run or a
- * release as above, a `ci` watch's commit straight from GitHub (`GithubWatchReader.observeCi`), since the CI source's
- * stream tells no time a result came about at. The read settles it whether it succeeded or failed. Without the host's
- * reader, which a reopening session offers only once its CI resource started, it waits up to one read interval for it,
- * then fails, so a watch nothing can read still ends.
+ * Reads CI watches from accepted host events and batches run and release observations by repository.
+ * Each watch keeps its own failure streak and deadline. At the deadline even CI watches need a direct read
+ * to establish completion time. A reopening session allows one poll interval for its reader to attach.
  */
 import nodePath from "node:path";
+import { pathContains } from "../../kernel/utils/paths.ts";
 import type { CiAttemptIdentity, CiAttemptTerminalEvent } from "../events/host-event-contract.ts";
 import type { RoutineHostEventFeed } from "../routines/routine-contract.ts";
 import type { TimerPort } from "../util/timer-port.ts";
-import type {
-	CiPushTriggers,
-	GithubJobUnread,
-	GithubPolledSource,
-	GithubWatchReader,
-	GithubWatchSource,
+import {
+	type CiPushTriggers,
+	type GithubPolledSource,
+	type GithubWatchReader,
+	type GithubWatchReading,
+	type GithubWatchSource,
+	githubWatchSubject,
 } from "./github-watch-source.ts";
 import type { SessionWatchService } from "./session-watch-service.ts";
 
@@ -31,11 +23,7 @@ export const GITHUB_WATCH_POLL_MS = 60_000;
 /** Reads in a row that failed before the armer is told the watch is failing, as a condition watch's checks. */
 export const GITHUB_WATCH_FAILING_AFTER = 5;
 
-/**
- * The host's side of a session's typed watches: the reader of GitHub it offers while its CI resource runs, whether the
- * checkout's CI source runs (a `ci` watch is read from it) with the reading of its workflow's triggers, and the commits
- * the session's `ci` watches wait on, which that source collects. Listeners hear every change of any of them.
- */
+/** A checkout's CI source and the push triggers it follows. */
 interface CiFollower {
 	readonly triggers: CiPushTriggers;
 	readonly root?: string;
@@ -103,11 +91,8 @@ export class GithubWatchLink {
 			const resolved = nodePath.resolve(dir);
 			let best: CiFollower | undefined;
 			for (const follower of this.ciFollowers) {
-				if (!follower.root) continue;
-				const rel = nodePath.relative(follower.root, resolved);
-				if (rel !== ".." && !rel.startsWith(`..${nodePath.sep}`) && !nodePath.isAbsolute(rel)) {
-					if (!best?.root || follower.root.length > best.root.length) best = follower;
-				}
+				if (!follower.root || !pathContains(follower.root, resolved)) continue;
+				if (!best?.root || follower.root.length > best.root.length) best = follower;
 			}
 			if (best) return best.triggers;
 		}
@@ -165,6 +150,11 @@ export interface GithubWatchPollerDeps {
 type LiveGithubWatch = ReturnType<SessionWatchService["githubWatches"]>[number];
 type PolledWatch = LiveGithubWatch & { readonly source: GithubPolledSource };
 
+/** The fields retained by the watch ledger. Two host identities can share this key. */
+function watchedAttempt(sha: string, runId?: number, runAttempt?: number): string {
+	return `${sha}:${runId}:${runAttempt}`;
+}
+
 /** Why a read could not be made, in the words the armer is told. */
 export const NO_READER =
 	"GitHub cannot be read from this session (no GitHub checkout was found here, or the gh command is unavailable)";
@@ -195,11 +185,8 @@ export class GithubWatchPoller {
 		const request = () => this.request();
 		this.unsubscribers.push(
 			this.deps.link.watchCommits(() => this.ciShas()),
-			this.deps.watches.subscribe(() => {
-				// The CI source re-reads the commits it collects for the session's `ci` watches.
-				this.deps.link.changed();
-				request();
-			}),
+			// Notify both the CI source and our own link listener once per change.
+			this.deps.watches.subscribe(() => this.deps.link.changed()),
 			this.deps.link.subscribe(request),
 			this.deps.hostEvents.subscribe(request),
 		);
@@ -219,14 +206,12 @@ export class GithubWatchPoller {
 		return this.started && !this.stopped && !this.deps.isDisposed();
 	}
 
-	private ciShas(): readonly string[] {
-		return (
-			this.deps.watches
-				.githubWatches(this.deps.timers.now())
-				.flatMap(({ source }) => (source.type === "ci" ? [source.sha] : []))
-				// The session's and a worker's watch may wait on one commit: the source collects it once.
-				.filter((sha, index, shas) => shas.indexOf(sha) === index)
-		);
+	private current(reader: GithubWatchReader | undefined): boolean {
+		return this.active && reader === this.deps.link.current;
+	}
+
+	private ciShas(watches = this.deps.watches.githubWatches(this.deps.timers.now())): readonly string[] {
+		return [...new Set(watches.flatMap(({ source }) => (source.type === "ci" ? [source.sha] : [])))];
 	}
 
 	/** One pass at a time; a request during a pass runs exactly one more. */
@@ -236,7 +221,9 @@ export class GithubWatchPoller {
 			this.again = true;
 			return;
 		}
-		this.pass = this.run()
+		// claimCi can synchronously notify us through the ledger. Reserve the pass before it can re-enter.
+		this.pass = Promise.resolve()
+			.then(() => (this.active ? this.run() : undefined))
 			.catch((error: unknown) => {
 				if (this.active)
 					this.deps.warn(`GitHub watch read failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -249,11 +236,7 @@ export class GithubWatchPoller {
 			});
 	}
 
-	/**
-	 * One pass over the watches. The next read is armed however the pass ends: a pass that throws (a ledger write that
-	 * failed) is warned where every failed pass is (`request`) and runs again one read interval later, the watches it was
-	 * to read now being due then too, so no failure stops the reads and none spins.
-	 */
+	/** Even a failed ledger write schedules the next pass one interval later. */
 	private async run(): Promise<void> {
 		const nowMs = this.deps.timers.now();
 		const watches = this.deps.watches.githubWatches(nowMs);
@@ -263,8 +246,7 @@ export class GithubWatchPoller {
 		const atDeadline = watches.filter((watch) => watch.deadlineReadSince !== undefined);
 		const live = watches.filter((watch) => watch.deadlineReadSince === undefined);
 		const followed = this.deps.link.followsCi;
-		const fromCi = live.filter((watch) => watch.source.type === "ci" && followed);
-		const clocked = live.filter((watch) => !fromCi.includes(watch));
+		const clocked = followed ? live.filter((watch) => watch.source.type !== "ci") : live;
 		// Marked before any read: what this pass is to read now is next read an interval on, whether or not the pass ends.
 		const due = clocked.filter((watch) => (this.nextRead.get(watch.incarnationId) ?? 0) <= nowMs);
 		for (const watch of due) this.nextRead.set(watch.incarnationId, nowMs + GITHUB_WATCH_POLL_MS);
@@ -272,8 +254,7 @@ export class GithubWatchPoller {
 		let passed = false;
 		try {
 			// A result the CI source collected reaches a watch past its end time too, which carries it to its deadline read.
-			const ciCollected = watches.filter((watch) => watch.source.type === "ci" && followed);
-			if (ciCollected.length > 0) this.readCi(ciCollected);
+			if (followed) this.readCi(this.ciShas(watches));
 			await this.readFailedJobs();
 			const waitingReader = await this.readAtDeadline(atDeadline, nowMs);
 			waits = waitingReader.map((watch) => (watch.deadlineReadSince ?? nowMs) + GITHUB_WATCH_POLL_MS);
@@ -303,38 +284,42 @@ export class GithubWatchPoller {
 			(watch) => reader !== undefined || nowMs >= (watch.deadlineReadSince ?? nowMs) + GITHUB_WATCH_POLL_MS,
 		);
 		await this.readPolled(ready.filter(isPolled));
-		for (const watch of ready) {
-			if (!this.active) return [];
-			if (watch.source.type === "ci") await this.readCiAtDeadline(watch, watch.source.sha);
+		// A carried attempt also needs its own completion time. Only identical observations can be shared.
+		const commits = ready.flatMap((watch) => (watch.source.type === "ci" ? [{ watch, sha: watch.source.sha }] : []));
+		const byAttempt = Map.groupBy(commits, ({ sha, watch: { carried } }) =>
+			watchedAttempt(sha, carried?.runId, carried?.runAttempt),
+		);
+		for (const group of byAttempt.values()) {
+			if (!this.current(reader)) return [...watches];
+			const { sha, watch } = group[0]!;
+			const reading = reader
+				? await reader.observeCi(sha, watch.carried, this.abort.signal)
+				: ({ ok: false, reason: NO_READER } as const);
+			const observedAt = this.deps.timers.now();
+			for (const recipient of group) {
+				if (!this.current(reader)) return [...watches];
+				this.deliver(recipient.watch, reading, observedAt);
+			}
 		}
-		if (!this.active) return [];
-		for (const watch of ready) this.deps.watches.settleDeadlineRead(watch.watchId, watch.incarnationId);
+		for (const watch of ready) {
+			if (!this.current(reader)) return [...watches];
+			this.deps.watches.settleDeadlineRead(watch.watchId, watch.incarnationId);
+		}
 		return watches.filter((watch) => !ready.includes(watch));
 	}
 
-	/** A `ci` watch's commit read straight from GitHub, as its deadline read, the completed attempt it carries timed again. */
-	private async readCiAtDeadline(watch: LiveGithubWatch, sha: string): Promise<void> {
-		const reader = this.deps.link.current;
-		const reading = reader
-			? await reader.observeCi(sha, watch.carried, this.abort.signal)
-			: ({ ok: false, reason: NO_READER } as const);
-		if (!this.active) return;
-		if (!reading.ok) this.failed(watch, reading.reason);
-		else this.deps.watches.observeGithub(watch.watchId, watch.incarnationId, reading);
-	}
-
-	/**
-	 * The newest current CI result of each watched commit, from the session's accepted host events: the watches on that
-	 * commit fire on it in one write (`SessionWatchService.claimCi`), as they do when the root delivery of the same result
-	 * is decided first.
-	 */
-	private readCi(watches: readonly LiveGithubWatch[]): void {
-		const results = this.ciResults();
-		for (const sha of new Set(watches.flatMap(({ source }) => (source.type === "ci" ? [source.sha] : [])))) {
-			const latest = results
-				.filter(({ event, current }) => current && event.headSha === sha)
-				.sort((a, b) => b.ordinal - a.ordinal)[0];
-			if (latest) this.deps.watches.claimCi(latest.event);
+	/** Claim all watches on each commit together using its newest current result. */
+	private readCi(shas: readonly string[]): void {
+		if (!shas.length) return;
+		const latest = new Map<string, { ordinal: number; event: CiAttemptTerminalEvent }>();
+		for (const result of this.ciResults()) {
+			const sha = result.event.headSha;
+			const prior = latest.get(sha);
+			if (result.current && (!prior || result.ordinal > prior.ordinal)) latest.set(sha, result);
+		}
+		for (const sha of shas) {
+			const result = latest.get(sha);
+			if (result && this.active) this.deps.watches.claimCi(result.event);
 		}
 	}
 
@@ -356,28 +341,33 @@ export class GithubWatchPoller {
 		const awaited = this.deps.watches.ciJobsAwaited();
 		if (awaited.length === 0) return;
 		const reader = this.deps.link.current;
-		const results = this.ciResults();
+		const results = new Map<string, CiAttemptTerminalEvent | null>();
+		for (const { event } of this.ciResults()) {
+			const id = watchedAttempt(event.headSha, event.identity.runId, event.identity.runAttempt);
+			const prior = results.get(id);
+			// Replayed watches have no repository field. A conflict must remain ambiguous for this pass.
+			results.set(id, prior === undefined || prior?.eventId === event.eventId ? event : null);
+		}
+		// The session and its workers can all fire on one attempt. Share its result only within this pass.
+		const reads = new Map<string, Parameters<SessionWatchService["settleFailedJob"]>[2]>();
 		for (const watch of awaited) {
-			if (!this.active) return;
-			const attempt = results.find(
-				({ event }) =>
-					event.headSha === watch.sha &&
-					event.identity.runId === watch.runId &&
-					event.identity.runAttempt === watch.runAttempt,
-			)?.event;
-			let read: { job?: string } | { unread: GithubJobUnread };
+			if (!this.current(reader)) return;
+			const attempt = results.get(watchedAttempt(watch.sha, watch.runId, watch.runAttempt));
+			let read = attempt ? reads.get(attempt.eventId) : undefined;
 			if (!reader) read = { unread: { reason: "no-reader" } };
 			else if (!attempt) read = { unread: { reason: "attempt-gone" } };
-			else
+			else if (!read) {
 				try {
 					const job = await reader.failedCiJob(attempt.identity, this.abort.signal);
 					read = job === undefined ? {} : { job };
 				} catch (error) {
-					if (!this.active) return;
 					read = {
 						unread: { reason: "read-failed", detail: error instanceof Error ? error.message : String(error) },
 					};
 				}
+				if (!this.current(reader)) return;
+				reads.set(attempt.eventId, read);
+			}
 			this.deps.watches.settleFailedJob(watch.watchId, watch.incarnationId, read);
 		}
 	}
@@ -387,43 +377,45 @@ export class GithubWatchPoller {
 		if (watches.length === 0) return;
 		const reader = this.deps.link.current;
 		if (!reader) {
-			for (const watch of watches) this.failed(watch, NO_READER);
+			for (const watch of watches) if (this.current(reader)) this.failed(watch, NO_READER);
 			return;
 		}
-		const byRepo = new Map<string, PolledWatch[]>();
-		for (const watch of watches) {
-			const key = watch.source.repo ?? "";
-			byRepo.set(key, [...(byRepo.get(key) ?? []), watch]);
-		}
-		for (const [repo, group] of byRepo) {
-			if (!this.active) return;
+		const byRepo = Map.groupBy(watches, ({ source }) => source.repo?.toLowerCase());
+		for (const group of byRepo.values()) {
+			if (!this.current(reader)) return;
+			const sources: GithubPolledSource[] = [];
+			const slots = new Map<string, number>();
+			for (const { source } of group) {
+				const subject = githubWatchSubject(source);
+				if (slots.has(subject)) continue;
+				slots.set(subject, sources.length);
+				sources.push(source);
+			}
 			// Only GitHub's read counts toward a watch's failing streak: a ledger write that fails below throws to the
 			// pass's warning (`request`), and the pass reads again one interval on.
-			let readings: Awaited<ReturnType<typeof reader.observe>>;
+			let readings: readonly GithubWatchReading[];
 			try {
-				readings = await reader.observe(
-					repo === "" ? undefined : repo,
-					group.map((watch) => watch.source),
-					this.abort.signal,
-				);
-				if (readings.length !== group.length) throw new Error("GitHub returned a different number of readings.");
+				readings = await reader.observe(group[0]!.source.repo, sources, this.abort.signal);
+				if (readings.length !== sources.length) throw new Error("GitHub returned a different number of readings.");
 			} catch (error) {
-				if (!this.active) return;
 				const reason = error instanceof Error ? error.message : String(error);
-				for (const watch of group) this.failed(watch, reason);
-				continue;
+				readings = sources.map(() => ({ ok: false, reason }));
 			}
-			if (!this.active) return;
-			group.forEach((watch, index) => {
-				const reading = readings[index];
-				if (!reading?.ok) {
-					this.failed(watch, reading?.reason ?? "no reading");
-					return;
-				}
-				this.streaks.delete(watch.incarnationId);
-				this.deps.watches.observeGithub(watch.watchId, watch.incarnationId, reading);
-			});
+			const observedAt = this.deps.timers.now();
+			for (const watch of group) {
+				if (!this.current(reader)) return;
+				this.deliver(watch, readings[slots.get(githubWatchSubject(watch.source))!], observedAt);
+			}
 		}
+	}
+
+	private deliver(watch: LiveGithubWatch, reading: GithubWatchReading | undefined, observedAt: number): void {
+		if (!reading?.ok) {
+			this.failed(watch, reading?.reason ?? "no reading");
+			return;
+		}
+		this.streaks.delete(watch.incarnationId);
+		this.deps.watches.observeGithub(watch.watchId, watch.incarnationId, reading, observedAt);
 	}
 
 	/** One more failed read of a watch; the armer hears the streak once it reaches {@link GITHUB_WATCH_FAILING_AFTER}. */

@@ -367,7 +367,11 @@ const PACKAGE_SCRIPT_RUNNERS = new Set(["npm", "pnpm", "yarn", "bun"]);
 /** A package script that makes or publishes a release, which waits on builds, pushes and the tag's workflow: `release`, or `release` and a separator before one of the verbs that cut, repair, adopt, promote or publish one (`release:patch`, `release-promote`). A script that reads (`release:status`) or writes notes (`release:notes`) is quick, so not a wait. */
 const RELEASE_SCRIPT_RE = /^release(?:[:._-](?:patch|minor|major|repair|adopt|promote|publish))?$/u;
 
-/** A command whose run ends in a wait on state outside the session, which the bash tool runs as a background task so the wait never holds the turn: `gh run watch`, `gh pr checks --watch`, a release script (`npm`, `pnpm`, `yarn` or `bun` `run release`, `run release:patch` and the like), or a `while` or `until` loop whose body runs `sleep` (a polling loop, `until test -f done; do sleep 5; done`). It is read from the command's parsed structure and counts only as the line's last work: the last pipeline (`cd x && gh run watch 12 | tail -5`), and inside it the last work of a group, a branch of an `if` or `case`, a loop's body or `bash -c '…'`. A line that runs more after the wait (`gh run watch 12 && npm run migrate`) is not one, nor is the same words as an argument (`echo "gh run watch"`, a commit message, `grep "npm run release"`). A bare `sleep N`, a loop that never sleeps, a `for` loop (a bounded list), a `while read` loop (it paces its own input, not a check), and a line the structure reader cannot read (a here-document, a function definition, an unterminated quote) are not waits. */
+/**
+ * Only the final pipeline or final work inside a shell group can hand off a wait. Recognize explicit GitHub
+ * and Herdr waits, release scripts and sleeping polling loops. Quoted examples, bare sleeps, parse failures
+ * and commands with dependent work after a wait stay in the foreground.
+ */
 export function isExternalWaitCommand(command: string): boolean {
 	return isExternalWaitAtDepth(command, 0);
 }
@@ -448,12 +452,28 @@ function invocationWaits(words: string[], depth: number): boolean {
 		const script = depth < MAX_WRAPPER_DEPTH ? unwrapShellWrapper(tool, argv) : undefined;
 		return script !== undefined && isExternalWaitAtDepth(script, depth + 1);
 	}
-	const operands = argv.slice(1).filter((arg) => !arg.startsWith("-"));
-	if (tool === "gh")
+	if (
+		(tool === "gh" || tool === "herdr") &&
+		argv.some((arg) => arg === "--help" || arg === "-h" || arg === "--version")
+	)
+		return false;
+	if (tool === "herdr")
+		return (argv[1] === "agent" && argv[2] === "wait") || (argv[1] === "pane" && argv[2] === "wait-output");
+	if (tool === "gh") {
+		const operands: string[] = [];
+		let watch = false;
+		for (let index = 1; index < argv.length; index++) {
+			const arg = argv[index];
+			if (arg === "--") break;
+			if (arg === "-R" || arg === "--repo") index++;
+			else if (arg === "--watch") watch = true;
+			else if (!arg.startsWith("-")) operands.push(arg);
+		}
 		return (
 			(operands[0] === "run" && operands[1] === "watch") ||
-			(operands[0] === "pr" && operands[1] === "checks" && argv.includes("--watch"))
+			(operands[0] === "pr" && operands[1] === "checks" && watch)
 		);
+	}
 	if (!PACKAGE_SCRIPT_RUNNERS.has(tool) || (argv[1] !== "run" && argv[1] !== "run-script")) return false;
 	const script = argv.slice(2).find((arg) => !arg.startsWith("-"));
 	return script !== undefined && RELEASE_SCRIPT_RE.test(script);

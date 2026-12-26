@@ -2,16 +2,7 @@
  * Execution reports, mutation-path receipts, and failure-evidence formatting for confined CodeMode tool calls.
  */
 
-import {
-	CODEMODE_EXECUTE_TOOL_NAME,
-	CODEMODE_MUTATION_TOOL_NAMES,
-	CODEMODE_PROMPT_TOOL_NAMES,
-	CODEMODE_SEARCH_TOOL_NAME,
-	codeModeMayHaveChanged,
-	hasSuccessfulCodeModeChildren,
-	isCodeModeMutationTool,
-	isCodeModeTool,
-} from "../../kernel/codemode-contracts.ts";
+import { isCodeModeMutationTool } from "../../kernel/codemode-contracts.ts";
 import type { ToolOutputFidelity } from "../../kernel/tool-contracts/output-fidelity-contracts.ts";
 import { type AgentToolFailureReceipt, readAgentToolFailureReceipt } from "../../kernel/tool-failure-receipt.ts";
 import type { VerificationRecord } from "../../kernel/verification-obligations.ts";
@@ -27,7 +18,7 @@ export {
 	hasSuccessfulCodeModeChildren,
 	isCodeModeMutationTool,
 	isCodeModeTool,
-};
+} from "../../kernel/codemode-contracts.ts";
 
 export const FOREGROUND_FILE_AND_REPO_TOOL_NAMES = [
 	"read",
@@ -292,13 +283,8 @@ function renderCountList(counts: Readonly<Record<string, number>>): string {
 
 /** One-line summary suitable for TUI status rows: `12 tool calls, 1 refused`. */
 export function summarizeCodeModeReport(report: CodeModeReport): string {
-	const failures: Record<string, number> = {
-		refused: report.outcomes.refused,
-		error: report.outcomes.error,
-		limit: report.outcomes.limit,
-		cancelled: report.outcomes.cancelled,
-	};
-	const failedSummary = renderCountList(failures);
+	const { refused, error, limit, cancelled } = report.outcomes;
+	const failedSummary = renderCountList({ refused, error, limit, cancelled });
 	const noun = report.calls === 1 ? "tool call" : "tool calls";
 	const unsettledPart =
 		report.unsettledAfterAbort && report.unsettledAfterAbort > 0 ? `, ${report.unsettledAfterAbort} unsettled` : "";
@@ -313,7 +299,7 @@ function formatTraceEntry(entry: CodeModeTraceEntry): string {
 }
 
 /** Bounded multi-line trace of the nested tool calls made during an `execute` run. */
-export function formatCodeModeReport(report: CodeModeReport): string {
+export function formatCodeModeReport(report: CodeModeReport, compactReads = false): string {
 	const stepsPart = report.steps !== undefined ? `, ${report.steps} steps` : "";
 	const unsettledPart =
 		report.unsettledAfterAbort && report.unsettledAfterAbort > 0
@@ -325,8 +311,21 @@ export function formatCodeModeReport(report: CodeModeReport): string {
 	const rows = [
 		`[execute: ${report.calls} call${report.calls === 1 ? "" : "s"} (${renderCountList(report.byTool)}): ${renderCountList(report.outcomes)}; ${report.ms} ms${stepsPart}${unsettledPart}]`,
 	];
-	for (const entry of report.trace) {
-		rows.push(formatTraceEntry(entry));
+	// Call numbers preserve completion order even when a parallel batch finishes out of order.
+	if (
+		compactReads &&
+		report.readOnly &&
+		report.calls > 1 &&
+		report.tools.length === 1 &&
+		report.outcomes.ok === report.calls &&
+		!report.unsettledAfterAbort &&
+		report.trace.every(
+			({ tool, outcome, reason, producer }) => tool === report.tools[0] && outcome === "ok" && !reason && !producer,
+		)
+	) {
+		rows.push(`Call times (ms) ${report.trace.map(({ n, ms }) => `#${n}=${ms}`).join(" ")}`);
+	} else {
+		rows.push(...report.trace.map(formatTraceEntry));
 	}
 	const omitted = report.calls - report.trace.length;
 	if (omitted > 0) {
