@@ -1,7 +1,4 @@
-/**
- * Skill curator (Hermes-parity #32): tracks promoted (`promoted: true`) skill usage/outcomes and proposes
- * non-destructive archival or consolidation. Hand-authored user skills are never touched.
- */
+/** Skill curator (Hermes-parity #32): tracks promoted (`promoted: true`) skill usage/outcomes and archives/restores non-destructively. */
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
@@ -83,7 +80,7 @@ export function computeSkillHealth(
 		if (runs30d === 0) return { name, status: "unmeasured", runs7d: 0, runs30d: 0, rate7d: null, rate30d: null };
 		const rate30d = ok30d / runs30d;
 		const rate7d = runs7d > 0 ? ok7d / runs7d : null;
-		const degrading = runs7d >= 2 && runs30d >= 3 && rate7d !== null && rate30d - rate7d >= warnDropThreshold;
+		const degrading = runs7d >= 2 && runs30d >= 3 && rate7d !== null && rate30d - rate7d + 1e-9 >= warnDropThreshold;
 		return { name, status: degrading ? "degrading" : "healthy", runs7d, runs30d, rate7d, rate30d };
 	});
 }
@@ -129,11 +126,9 @@ interface UsageRecord {
 }
 type UsageMap = Record<string, UsageRecord>;
 
-/** Cap on how much of a skill body feeds keyword extraction (keeps overlap detection cheap). */
 const KEYWORD_SOURCE_CAP = 4000;
 const DEFINITION_ARCHIVE_MARKER = ".pi-definition-archive.json";
 const MAX_SKILL_FILE_BYTES = MAX_ACTIVE_SKILL_BODY_BYTES + MAX_SKILL_FRONTMATTER_BYTES;
-
 function definitionArchiveDigest(directory: string, name: string): string | undefined {
 	const marker = join(directory, DEFINITION_ARCHIVE_MARKER);
 	if (!existsSync(marker)) return undefined;
@@ -143,7 +138,6 @@ function definitionArchiveDigest(directory: string, name: string): string | unde
 	}
 	return value.digest;
 }
-
 export interface CurationDecisionRecord {
 	date: string;
 	name: string;
@@ -151,56 +145,40 @@ export interface CurationDecisionRecord {
 	decision: "applied" | "rejected" | "deferred";
 	reason?: string;
 }
-
-/**
- * Filesystem layer over {@link computeCurationProposals}: reads promoted SKILL.md files + the usage
- * sidecar, and archives/restores skills non-destructively. The current time is injected so callers (and
- * tests) control "now".
- */
+/** Filesystem layer over {@link computeCurationProposals}; callers inject "now". */
 export class SkillCurator {
 	private readonly skillsDir: string;
 	private readonly archiveDir: string;
 	private readonly usageFile: string;
 	private readonly decisionsFile: string;
-
 	constructor(skillsDir: string) {
 		this.skillsDir = skillsDir;
 		this.archiveDir = join(skillsDir, ".archive");
 		this.usageFile = join(skillsDir, ".usage.json");
 		this.decisionsFile = join(skillsDir, ".decisions.jsonl");
 	}
-
 	recordUse(name: string, now: number): void {
-		try {
-			withFileLockSync(this.usageFile, () => {
-				const usage = this.loadUsage();
-				const prev = usage[name] ?? { lastUsedMs: 0, useCount: 0 };
-				usage[name] = { ...prev, lastUsedMs: now, useCount: prev.useCount + 1 };
-				writeFileAtomicSync(this.usageFile, JSON.stringify(usage, null, 2));
-			});
-		} catch (error) {
-			logFailure("recordUse", error);
-		}
+		this.updateUsage("recordUse", name, (prev) => ({ ...prev, lastUsedMs: now, useCount: prev.useCount + 1 }));
 	}
 	recordOutcome(name: string, ok: boolean, now: number): void {
+		this.updateUsage("recordOutcome", name, (prev) => ({
+			...prev,
+			outcomes: [...(prev.outcomes ?? []), { at: now, ok }].slice(-MAX_OUTCOMES_PER_SKILL),
+		}));
+	}
+	private updateUsage(op: string, name: string, mutate: (prev: UsageRecord) => UsageRecord): void {
 		try {
 			withFileLockSync(this.usageFile, () => {
-				const usage = this.loadUsage();
-				const prev = usage[name] ?? { lastUsedMs: 0, useCount: 0 };
-				const outcomes = [...(prev.outcomes ?? []), { at: now, ok }].slice(-MAX_OUTCOMES_PER_SKILL);
-				usage[name] = { ...prev, outcomes };
-				writeFileAtomicSync(this.usageFile, JSON.stringify(usage, null, 2));
+				const loaded = this.loadUsageStrict();
+				if (!loaded.ok) return;
+				loaded.usage[name] = mutate(loaded.usage[name] ?? { lastUsedMs: 0, useCount: 0 });
+				writeFileAtomicSync(this.usageFile, JSON.stringify(loaded.usage, null, 2));
 			});
 		} catch (error) {
-			logFailure("recordOutcome", error);
+			logFailure(op, error);
 		}
 	}
-	recordDecision(decision: {
-		name: string;
-		action: "archive" | "consolidate";
-		decision: "applied" | "rejected" | "deferred";
-		reason?: string;
-	}): void {
+	recordDecision(decision: Omit<CurationDecisionRecord, "date">): void {
 		try {
 			withFileLockSync(this.decisionsFile, () => {
 				const line: CurationDecisionRecord = { date: new Date().toISOString().slice(0, 10), ...decision };
@@ -208,7 +186,10 @@ export class SkillCurator {
 				try {
 					existing = readFileSync(this.decisionsFile, "utf-8");
 				} catch (error) {
-					if (!isEnoent(error)) logFailure("read decisions", error);
+					if (!isEnoent(error)) {
+						logFailure("read decisions", error);
+						return;
+					}
 				}
 				const content = existing ? `${existing.trimEnd()}\n${JSON.stringify(line)}\n` : `${JSON.stringify(line)}\n`;
 				writeFileAtomicSync(this.decisionsFile, content);
@@ -232,11 +213,12 @@ export class SkillCurator {
 		return rejections;
 	}
 	proposeCuration(now: number, options: Partial<Omit<CuratorOptions, "now">> = {}): CurationProposals {
-		return computeCurationProposals(this.loadPromotedSkills(), {
+		const loaded = this.loadUsageStrict();
+		return computeCurationProposals(this.loadPromotedSkills(loaded.ok ? loaded.usage : {}), {
 			now,
 			staleDays: options.staleDays ?? DEFAULT_CURATOR_OPTIONS.staleDays,
 			overlapThreshold: options.overlapThreshold ?? DEFAULT_CURATOR_OPTIONS.overlapThreshold,
-			disuseGuard: options.disuseGuard,
+			disuseGuard: loaded.ok ? options.disuseGuard : { ...options.disuseGuard, sufficient: false },
 			rejectedSkills: options.rejectedSkills ?? this.loadRejections(),
 		});
 	}
@@ -269,7 +251,6 @@ export class SkillCurator {
 			return false;
 		}
 	}
-
 	private archiveSkillLocked(name: string, expectedDigest?: string): boolean {
 		try {
 			const from = join(this.skillsDir, name);
@@ -317,7 +298,6 @@ export class SkillCurator {
 			return false;
 		}
 	}
-
 	private restoreSkillLocked(name: string): boolean {
 		try {
 			const from = join(this.archiveDir, name);
@@ -360,7 +340,7 @@ export class SkillCurator {
 			return false;
 		}
 	}
-	loadPromotedSkills(): PromotedSkillInfo[] {
+	loadPromotedSkills(usage: UsageMap = this.loadUsage()): PromotedSkillInfo[] {
 		const out: PromotedSkillInfo[] = [];
 		let entries: string[];
 		try {
@@ -369,7 +349,6 @@ export class SkillCurator {
 			if (!isEnoent(error)) logFailure("loadPromotedSkills", error);
 			return out;
 		}
-		const usage = this.loadUsage();
 		for (const name of entries) {
 			if (name.startsWith(".")) continue;
 			const file = join(this.skillsDir, name, "SKILL.md");
@@ -394,19 +373,25 @@ export class SkillCurator {
 		}
 		return out;
 	}
-	private loadUsage(): UsageMap {
+	private loadUsageStrict(): { ok: true; usage: UsageMap } | { ok: false } {
 		try {
-			return JSON.parse(readFileSync(this.usageFile, "utf-8")) as UsageMap;
+			const parsed: unknown = JSON.parse(readFileSync(this.usageFile, "utf-8"));
+			if (isPlainRecord(parsed)) return { ok: true, usage: parsed as UsageMap };
+			logFailure("loadUsage", "invalid usage map");
+			return { ok: false };
 		} catch (error) {
-			if (!isEnoent(error)) logFailure("loadUsage", error);
-			return {};
+			if (isEnoent(error)) return { ok: true, usage: {} };
+			logFailure("loadUsage", error);
+			return { ok: false };
 		}
 	}
+	private loadUsage(): UsageMap {
+		const loaded = this.loadUsageStrict();
+		return loaded.ok ? loaded.usage : {};
+	}
 }
-
 /** True if a SKILL.md's YAML frontmatter declares `promoted: true` (reflection-generated). */
 export function isPromotedFrontmatter(content: string): boolean {
 	const fm = content.match(/^---\n([\s\S]*?)\n---/);
-	if (!fm) return false;
-	return /^\s*promoted\s*:\s*true\s*$/im.test(fm[1]);
+	return !!fm && /^\s*promoted\s*:\s*true\s*$/im.test(fm[1]);
 }

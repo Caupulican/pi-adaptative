@@ -305,7 +305,7 @@ export function createSupervision(deps: SupervisionWiringDeps): WorkerSupervisio
 
 export interface SessionProjectRulesWiringDeps {
 	readonly cwd: string;
-	readonly resourceLoader: Pick<ResourceLoader, "getAgentsFiles"> & {
+	readonly resourceLoader: Pick<ResourceLoader, "getAgentsFiles" | "getProjectRuleAdmission"> & {
 		getAdmittedAgentsRuleSources?(): readonly TrustedRuleSource[] | undefined;
 	};
 	readonly ownerRules: Pick<DurableOwnerRuleStore, "list">;
@@ -329,6 +329,7 @@ export function createSessionProjectRules(deps: SessionProjectRulesWiringDeps): 
 				.getAgentsFiles()
 				.agentsFiles.flatMap((file) => (file.content ? [{ path: file.path, content: file.content }] : []));
 		},
+		getProjectRuleAdmission: () => deps.resourceLoader.getProjectRuleAdmission?.(),
 		getOwnerRulePolicies: () => deps.ownerRules.list(),
 		getDecisionEngine: () => deps.systemOne.semanticDecisionEngine(),
 		isSystemOneConfigured: () => deps.systemOne.configured,

@@ -11,7 +11,7 @@ import type { ToolDefinition } from "../extensions/types.ts";
 import { MAX_ACTIVE_SKILL_BODY_BYTES } from "../skill-vault.ts";
 import { resourceDir } from "../storage/agent-paths.ts";
 import { getAgentDir } from "../storage/runtime-config.ts";
-import { runSkillAudit, type SkillAuditReport } from "./skill-audit.ts";
+import { draftSecurityWarnings, runSkillAudit, type SkillAuditReport, safeAuditLabel } from "./skill-audit.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
 const skillifySchema = Type.Object({
@@ -93,6 +93,11 @@ export function createSkillifyToolDefinition(
 					? runSkillAudit(cwd, undefined, admittedSkills)
 					: runSkillAudit(cwd, { name, description, body }, admittedSkills);
 
+			const draftWarnings = draftSecurityWarnings(audit);
+			for (const warning of draftWarnings) {
+				errors.push(`security check failed: ${warning.reason}`);
+			}
+
 			const valid = errors.length === 0;
 			const proposedPath = join(resourceDir("skills", options?.agentDir ?? getAgentDir()), name, "SKILL.md");
 
@@ -123,7 +128,7 @@ export function createSkillifyToolDefinition(
 				lines.push("\nTop overlaps with existing skills:");
 				for (const item of audit.nearDuplicates.slice(0, 5)) {
 					const otherPath = item.a === "[draft]" ? item.b : item.a;
-					const otherName = otherPath.split("/").pop() || otherPath;
+					const otherName = safeAuditLabel(otherPath.split("/").pop() || otherPath);
 					lines.push(`- ${(item.similarity * 100).toFixed(1)}%: ${otherName} — ${item.reason}`);
 				}
 			}
@@ -131,7 +136,14 @@ export function createSkillifyToolDefinition(
 			if (audit.nameCollisions.length > 0) {
 				lines.push("\nName collisions:");
 				for (const item of audit.nameCollisions) {
-					lines.push(`- ${item.name}: ${item.paths.length} existing path(s)`);
+					lines.push(`- ${safeAuditLabel(item.name)}: ${item.paths.length} existing path(s)`);
+				}
+			}
+
+			if (draftWarnings.length > 0) {
+				lines.push("\nSecurity warnings:");
+				for (const warning of draftWarnings) {
+					lines.push(`- ${warning.reason}`);
 				}
 			}
 
@@ -142,7 +154,12 @@ export function createSkillifyToolDefinition(
 				}
 			}
 
-			if (valid && audit.nearDuplicates.length === 0 && audit.nameCollisions.length === 0) {
+			if (
+				valid &&
+				draftWarnings.length === 0 &&
+				audit.nearDuplicates.length === 0 &&
+				audit.nameCollisions.length === 0
+			) {
 				lines.push("\n✓ Skill appears ready for creation.");
 			}
 

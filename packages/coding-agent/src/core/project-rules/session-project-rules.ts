@@ -1,8 +1,10 @@
 /** Root semantic project-rule wiring for a live session (GOVERNANCE_LIVE_PATHS.md, RCG-041..043, RCG-046). */
-import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { lstatSync, readdirSync, realpathSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
 import { RULE_CONFLICT_NOTE } from "../../kernel/goal-policy-contracts.ts";
-import { pathContains } from "../../kernel/utils/paths.ts";
+import { harnessLog } from "../../kernel/harness-log.ts";
+import { readBoundedTextFileSync, readFilePrefixSync } from "../../kernel/storage/bounded-file.ts";
+import { normalizeSlashes, pathContains } from "../../kernel/utils/paths.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { scanContextFileThreats, stripInvisibleUnicode } from "../security/context-threat-scanner.ts";
 import type { OwnerRulePolicy } from "./durable-owner-rules.ts";
@@ -28,57 +30,76 @@ export interface TrustedRuleSource {
 	readonly content: string;
 }
 
+export interface ProjectRuleAdmission {
+	readonly projectContextEnabled: boolean;
+	readonly projectTrusted: boolean;
+	readonly isPathAllowed?: (filePath: string) => boolean;
+}
+
 export interface SessionProjectRulesDeps extends ProjectRuleEngine {
 	readonly cwd: string;
 	getTrustedRuleSources(): readonly TrustedRuleSource[];
+	getProjectRuleAdmission?(): ProjectRuleAdmission | undefined;
 	getOwnerRulePolicies(): readonly OwnerRulePolicy[];
 	recordRepairWork(repair: RuleRepairWork): void;
 	emitViolation?(result: RuleValidationResult): void;
 }
 
+const MAX_SCOPED_RULE_SCAN = 256;
 const MAX_SCOPED_RULE_FILES = 32;
 const MAX_RULE_FILE_EVIDENCE_BYTES = 32 * 1024;
 const MAX_RULE_CHANGE_CHARS = 24 * 1024;
 
 export const PROJECT_RULE_REPAIR_CUSTOM_TYPE = "project-rule-repair-work";
 
-function tryRealpath(target: string, fallback: string): string {
-	try {
-		return realpathSync(target);
-	} catch {
-		return fallback;
-	}
-}
+const isEnoent = (err: unknown): boolean =>
+	typeof err === "object" && err !== null && "code" in err && (err as { code?: unknown }).code === "ENOENT";
 
-function loadScopedProjectRuleSources(cwd: string, trustedSources: readonly TrustedRuleSource[]): TrustedRuleSource[] {
-	const resolvedCwd = tryRealpath(cwd, resolve(cwd));
-	const trusted = trustedSources.some((s) => {
-		const candidate = resolve(cwd, s.path);
-		return pathContains(resolvedCwd, tryRealpath(candidate, candidate));
-	});
-	if (!trusted) return [];
+function loadScopedProjectRuleSources(cwd: string, admission: ProjectRuleAdmission | undefined): TrustedRuleSource[] {
+	if (admission?.projectContextEnabled !== true || admission.projectTrusted !== true) return [];
 	const out: TrustedRuleSource[] = [];
 	const rulesDir = join(cwd, ".pi", "rules");
 	try {
+		const realCwd = realpathSync(cwd);
 		const dirStat = lstatSync(rulesDir);
-		const realRulesDir = !dirStat.isSymbolicLink() && dirStat.isDirectory() ? realpathSync(rulesDir) : "";
-		if (!realRulesDir || !pathContains(resolvedCwd, realRulesDir)) return [];
-		const entries = readdirSync(rulesDir)
+		if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return [];
+		const realRulesDir = realpathSync(rulesDir);
+		if (!pathContains(realCwd, realRulesDir)) return [];
+		const allMd = readdirSync(rulesDir)
 			.filter((n) => n.endsWith(".md"))
-			.sort()
-			.slice(0, MAX_SCOPED_RULE_FILES);
-		for (const name of entries) {
+			.sort();
+		if (allMd.length > MAX_SCOPED_RULE_SCAN)
+			harnessLog.debug("project-rules", "scoped rule scan capped", () => ({ dir: rulesDir, total: allMd.length }));
+		for (const name of allMd.slice(0, MAX_SCOPED_RULE_SCAN)) {
+			if (out.length >= MAX_SCOPED_RULE_FILES) {
+				harnessLog.debug("project-rules", "scoped rule limit reached", () => ({ dir: rulesDir }));
+				break;
+			}
 			const filePath = join(rulesDir, name);
+			if (admission.isPathAllowed?.(filePath) === false) continue;
 			try {
 				const stat = lstatSync(filePath);
-				if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_RULE_FILE_EVIDENCE_BYTES) continue;
-				const realFile = realpathSync(filePath);
-				if (!pathContains(realRulesDir, realFile)) continue;
-				const { cleaned } = stripInvisibleUnicode(readFileSync(realFile, "utf-8"));
+				if (stat.isSymbolicLink() || !stat.isFile() || !pathContains(realRulesDir, realpathSync(filePath)))
+					continue;
+				const { cleaned } = stripInvisibleUnicode(
+					readBoundedTextFileSync(filePath, MAX_RULE_FILE_EVIDENCE_BYTES, "Scoped project rule"),
+				);
 				if (scanContextFileThreats(cleaned, "strict").length === 0) out.push({ path: filePath, content: cleaned });
-			} catch {}
+			} catch (error) {
+				if (!isEnoent(error))
+					harnessLog.debug("project-rules", "skipped scoped project rule", () => ({
+						filePath,
+						error: error instanceof Error ? error.message : String(error),
+					}));
+			}
 		}
-	} catch {}
+	} catch (error) {
+		if (!isEnoent(error))
+			harnessLog.debug("project-rules", "failed to read scoped rule dir", () => ({
+				dir: rulesDir,
+				error: error instanceof Error ? error.message : String(error),
+			}));
+	}
 	return out;
 }
 
@@ -103,7 +124,10 @@ export class SessionProjectRules {
 
 	private getController(): SemanticProjectRuleController {
 		const sources = this.deps.getTrustedRuleSources();
-		const allSources = [...sources, ...loadScopedProjectRuleSources(this.deps.cwd, sources)];
+		const allSources = [
+			...sources,
+			...loadScopedProjectRuleSources(this.deps.cwd, this.deps.getProjectRuleAdmission?.()),
+		];
 		const policies = this.deps.getOwnerRulePolicies();
 		const signature = sha256Json({
 			sources: allSources.map((source) => [source.path, source.content]),
@@ -140,7 +164,7 @@ export class SessionProjectRules {
 
 	/** Tool-gate verdict on a mutation under the owner's rule authority. Unsettled semantic rules never block. */
 	async acceptMutation(
-		input: { toolName: string; changedFiles: readonly string[]; patch?: string },
+		input: { toolName: string; changedFiles: readonly string[]; patch?: string; cwd?: string },
 		authority: "unset" | "ask" | "user" | "written",
 	): Promise<{ blocked: boolean; explanation?: string; repairId?: string; note?: string }> {
 		if (authority === "user") return { blocked: false };
@@ -159,17 +183,28 @@ export class SessionProjectRules {
 
 	/** RCG-041: mutation acceptance. */
 	async validateMutation(
-		input: Omit<MutationRuleInput, "fileContents" | "boundedDiffEvidence"> & { toolName?: string; patch?: string },
+		input: Omit<MutationRuleInput, "fileContents" | "boundedDiffEvidence" | "missingFiles" | "truncatedFiles"> & {
+			patch?: string;
+		},
 		options?: { record?: boolean },
 	): Promise<RuleValidationResult> {
-		const { toolName, patch, ...ruleInput } = input;
-		const fileContents = this.readChangedFiles(input.changedFiles);
+		const { patch, ...ruleInput } = input;
+		const effectiveCwd = ruleInput.cwd ?? this.deps.cwd;
+		const { contents, missingFiles, truncatedFiles } = this.readChangedFiles(ruleInput.changedFiles, effectiveCwd);
 		return this.evaluate(
 			"mutation",
 			{
 				...ruleInput,
-				fileContents,
-				boundedDiffEvidence: boundedChange(patch ?? input.diffContent, fileContents, toolName === "write"),
+				cwd: effectiveCwd,
+				diffContent: ruleInput.diffContent ?? patch,
+				fileContents: contents,
+				missingFiles,
+				truncatedFiles,
+				boundedDiffEvidence: boundedChange(
+					patch ?? ruleInput.diffContent,
+					contents,
+					ruleInput.toolName === "write",
+				),
 			},
 			options?.record,
 		);
@@ -183,18 +218,31 @@ export class SessionProjectRules {
 		return this.evaluate("completion", input, options?.record);
 	}
 
-	private readChangedFiles(changedFiles: readonly string[]): Record<string, string> {
+	private readChangedFiles(
+		changedFiles: readonly string[],
+		effectiveCwd: string,
+	): { contents: Record<string, string>; missingFiles: string[]; truncatedFiles: string[] } {
 		const contents: Record<string, string> = {};
+		const missingFiles: string[] = [];
+		const truncatedFiles: string[] = [];
+		const absCwd = resolve(effectiveCwd);
 		for (const file of changedFiles) {
-			const absolute = isAbsolute(file) ? file : join(this.deps.cwd, file);
+			const absolute = resolve(absCwd, file);
+			const key = normalizeSlashes(pathContains(absCwd, absolute) ? relative(absCwd, absolute) || file : absolute);
 			try {
-				const text = readFileSync(absolute, "utf-8");
-				contents[relative(this.deps.cwd, absolute) || file] = text.slice(0, MAX_RULE_FILE_EVIDENCE_BYTES);
-			} catch {
-				// Absent from deterministic pass when unreadable; semantic pass still sees its path.
+				const slice = readFilePrefixSync(absolute, MAX_RULE_FILE_EVIDENCE_BYTES, "Project rule evidence");
+				contents[key] = slice.content.toString("utf-8");
+				if (slice.truncated) truncatedFiles.push(key);
+			} catch (error) {
+				missingFiles.push(key);
+				if (!isEnoent(error))
+					harnessLog.debug("project-rules", "project rule evidence unreadable", () => ({
+						file: key,
+						error: error instanceof Error ? error.message : String(error),
+					}));
 			}
 		}
-		return contents;
+		return { contents, missingFiles, truncatedFiles };
 	}
 }
 

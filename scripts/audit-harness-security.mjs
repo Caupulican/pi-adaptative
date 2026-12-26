@@ -7,22 +7,36 @@
  * secret-like text, symlink root escapes, authority-escalation keys, suspicious shell scripts, and
  * external file: dependencies. Never writes files or echoes matched secret/script values.
  */
-import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve, win32 as win32Path } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { getAgentDir } from "../packages/coding-agent/src/config.ts";
 import {
 	hasInvisibleUnicode,
 	scanContextFileThreats,
 	stripInvisibleUnicode,
 } from "../packages/coding-agent/src/core/security/context-threat-scanner.ts";
-import { hasSecretLikeText } from "../packages/coding-agent/src/core/security/secret-text.ts";
+import {
+	hasCredentialLiteral,
+	hasSecretLikeText,
+	redactTokenShapes,
+} from "../packages/coding-agent/src/core/security/secret-text.ts";
+import { BoundedReadError, readBoundedTextFileSync } from "../packages/coding-agent/src/kernel/storage/bounded-file.ts";
+import { pathContains } from "../packages/coding-agent/src/kernel/utils/paths.ts";
 
 const CONTEXT_FILES = ["AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD", "GEMINI.md", "GEMINI.MD"];
 const RESOURCE_DIRS = ["skills", "prompts", "rules"];
+const DEPENDENCY_SECTIONS = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
 const MAX_FILES_PER_ROOT = 200;
 const MAX_FILE_BYTES = 256 * 1024;
+const MAX_LABEL_CHARS = 160;
+const WINDOWS_DRIVE_RE = /^[A-Za-z]:(?:[\\/]|$)/;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: strip ANSI escape sequences and C0/DEL control bytes from untrusted labels.
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: strip C0/DEL control characters from untrusted labels.
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/g;
 
 const SUSPICIOUS_SCRIPT_PATTERNS = [
 	{
@@ -43,17 +57,20 @@ function isPlainObject(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function isWithinRoot(candidatePath, rootRealPath) {
-	const rel = relative(rootRealPath, candidatePath);
-	return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+function sanitizeLabel(value) {
+	const cleaned = String(value).replace(ANSI_ESCAPE_RE, "").replace(CONTROL_CHARS_RE, "");
+	return redactTokenShapes(cleaned).slice(0, MAX_LABEL_CHARS);
 }
 
 function displayPath(targetPath, cwdReal) {
-	if (isWithinRoot(targetPath, cwdReal)) {
-		const rel = relative(cwdReal, targetPath);
-		return rel ? rel.replaceAll("\\", "/") : ".";
-	}
-	return targetPath;
+	const raw = pathContains(cwdReal, targetPath)
+		? relative(cwdReal, targetPath).replaceAll("\\", "/") || "."
+		: targetPath;
+	return sanitizeLabel(raw);
+}
+
+function fileIdentityKey(stat, realPath) {
+	return stat.dev > 0 ? `${stat.dev}:${stat.ino}` : process.platform === "win32" ? realPath.toLowerCase() : realPath;
 }
 
 function safeLstat(targetPath) {
@@ -70,7 +87,7 @@ function isAbsentError(error) {
 
 /**
  * Verify a candidate path does not escape its owning root via symlink.
- * Returns `{ targetPath }` when safe to inspect, or `{ absent: true }` / `{ escaped: true }` / `{ error }`.
+ * Returns `{ stat, realPath }` when safe to inspect, or `{ absent: true }` / `{ escaped: true }` / `{ brokenSymlink: true, error }` / `{ error }`.
  */
 function resolveWithinRoot(candidatePath, rootRealPath, findings, cwdReal) {
 	const { stat, error } = safeLstat(candidatePath);
@@ -87,7 +104,7 @@ function resolveWithinRoot(candidatePath, rootRealPath, findings, cwdReal) {
 	} catch (resolveError) {
 		return { brokenSymlink: true, error: resolveError };
 	}
-	if (!isWithinRoot(realPath, rootRealPath)) {
+	if (!pathContains(rootRealPath, realPath)) {
 		findings.push({
 			severity: "critical",
 			category: "symlink-escape",
@@ -103,36 +120,54 @@ function resolveWithinRoot(candidatePath, rootRealPath, findings, cwdReal) {
 	return { stat: target.stat, realPath };
 }
 
-function scanMarkdownFile({ candidatePath, rootRealPath, cwdReal, coverage, findings, seenRealPaths }) {
-	const resolved = resolveWithinRoot(candidatePath, rootRealPath, findings, cwdReal);
-	if (resolved.absent || resolved.escaped) return;
+/**
+ * Consume non-target outcomes from `resolveWithinRoot` and update coverage counters.
+ * Returns `true` when the caller should skip further inspection of this path.
+ */
+function handleUnresolved(resolved, coverage) {
+	if (resolved.absent || resolved.escaped) return true;
 	if (resolved.brokenSymlink) {
 		if (isAbsentError(resolved.error)) coverage.skipped++;
 		else coverage.unreadable++;
-		return;
+		return true;
 	}
 	if (resolved.error) {
 		coverage.unreadable++;
-		return;
+		return true;
 	}
+	return false;
+}
+
+function readBoundedTextOrRecord(filePath, label, coverage) {
+	try {
+		return readBoundedTextFileSync(filePath, MAX_FILE_BYTES, label);
+	} catch (error) {
+		if (error instanceof BoundedReadError && error.reason === "limit") coverage.skipped++;
+		else {
+			// FileSnapshotChangedError and all other read errors count as unreadable.
+			coverage.unreadable++;
+		}
+		return null;
+	}
+}
+
+function scanMarkdownFile({ candidatePath, rootRealPath, cwdReal, coverage, findings, seenFileKeys }) {
+	const resolved = resolveWithinRoot(candidatePath, rootRealPath, findings, cwdReal);
+	if (handleUnresolved(resolved, coverage)) return;
 	const { stat, realPath } = resolved;
-	if (!stat.isFile() || stat.size > MAX_FILE_BYTES) {
+	if (!stat.isFile()) {
 		coverage.skipped++;
 		return;
 	}
-	if (seenRealPaths.has(realPath)) return;
-	seenRealPaths.add(realPath);
-
-	let content;
-	try {
-		content = readFileSync(realPath, "utf8");
-	} catch {
-		coverage.unreadable++;
-		return;
-	}
-	coverage.scanned++;
+	const idKey = fileIdentityKey(stat, realPath);
+	if (seenFileKeys.has(idKey)) return;
+	seenFileKeys.add(idKey);
 
 	const reportedPath = displayPath(candidatePath, cwdReal);
+	const content = readBoundedTextOrRecord(realPath, reportedPath, coverage);
+	if (content === null) return;
+	coverage.scanned++;
+
 	if (hasInvisibleUnicode(content)) {
 		findings.push({
 			severity: "warning",
@@ -163,25 +198,29 @@ function scanMarkdownFile({ candidatePath, rootRealPath, cwdReal, coverage, find
 	}
 }
 
-function scanResourceTree({ dirPath, rootRealPath, cwdReal, coverage, findings, seenRealPaths }) {
+function scanContextFiles({ rootRealPath, cwdReal, coverage, findings, seenFileKeys }) {
+	for (const name of CONTEXT_FILES) {
+		scanMarkdownFile({
+			candidatePath: join(rootRealPath, name),
+			rootRealPath,
+			cwdReal,
+			coverage,
+			findings,
+			seenFileKeys,
+		});
+	}
+}
+
+function scanResourceTree({ dirPath, rootRealPath, cwdReal, coverage, findings, seenFileKeys }) {
 	const rootResolved = resolveWithinRoot(dirPath, rootRealPath, findings, cwdReal);
-	if (rootResolved.absent || rootResolved.escaped) return;
-	if (rootResolved.brokenSymlink) {
-		if (isAbsentError(rootResolved.error)) coverage.skipped++;
-		else coverage.unreadable++;
-		return;
-	}
-	if (rootResolved.error) {
-		coverage.unreadable++;
-		return;
-	}
+	if (handleUnresolved(rootResolved, coverage)) return;
 	if (!rootResolved.stat.isDirectory()) {
 		coverage.skipped++;
 		return;
 	}
 
 	let filesInRoot = 0;
-	const visitedDirs = new Set([rootResolved.realPath]);
+	const visitedDirs = new Set([fileIdentityKey(rootResolved.stat, rootResolved.realPath)]);
 	const stack = [rootResolved.realPath];
 
 	while (stack.length > 0) {
@@ -195,27 +234,22 @@ function scanResourceTree({ dirPath, rootRealPath, cwdReal, coverage, findings, 
 		}
 		for (const entry of entries) {
 			const entryPath = join(currentDir, entry.name);
+			let entryStat = null;
 			let isDir = entry.isDirectory();
-			let dirPath = entryPath;
+			let nextDirPath = entryPath;
 			if (entry.isSymbolicLink()) {
 				const resolved = resolveWithinRoot(entryPath, rootRealPath, findings, cwdReal);
-				if (resolved.absent || resolved.escaped) continue;
-				if (resolved.brokenSymlink) {
-					if (isAbsentError(resolved.error)) coverage.skipped++;
-					else coverage.unreadable++;
-					continue;
-				}
-				if (resolved.error) {
-					coverage.unreadable++;
-					continue;
-				}
-				isDir = resolved.stat.isDirectory();
-				dirPath = resolved.realPath;
+				if (handleUnresolved(resolved, coverage)) continue;
+				entryStat = resolved.stat;
+				isDir = entryStat.isDirectory();
+				nextDirPath = resolved.realPath;
 			}
 			if (isDir) {
-				if (!visitedDirs.has(dirPath)) {
-					visitedDirs.add(dirPath);
-					stack.push(dirPath);
+				if (!entryStat) entryStat = safeLstat(nextDirPath).stat;
+				const dirKey = entryStat ? fileIdentityKey(entryStat, nextDirPath) : nextDirPath;
+				if (!visitedDirs.has(dirKey)) {
+					visitedDirs.add(dirKey);
+					stack.push(nextDirPath);
 				}
 				continue;
 			}
@@ -231,35 +265,41 @@ function scanResourceTree({ dirPath, rootRealPath, cwdReal, coverage, findings, 
 				cwdReal,
 				coverage,
 				findings,
-				seenRealPaths,
+				seenFileKeys,
 			});
 		}
 	}
 }
 
-function readJsonObject({ candidatePath, rootRealPath, cwdReal, coverage, findings, unparsedCategory, label }) {
+function readJsonObject({
+	candidatePath,
+	rootRealPath,
+	cwdReal,
+	coverage,
+	findings,
+	unparsedCategory,
+	label,
+	checkCredentials = false,
+}) {
 	const resolved = resolveWithinRoot(candidatePath, rootRealPath, findings, cwdReal);
-	if (resolved.absent || resolved.escaped) return null;
-	if (resolved.brokenSymlink) {
-		if (isAbsentError(resolved.error)) coverage.skipped++;
-		else coverage.unreadable++;
-		return null;
-	}
-	if (resolved.error) {
-		coverage.unreadable++;
-		return null;
-	}
-	if (!resolved.stat.isFile() || resolved.stat.size > MAX_FILE_BYTES) {
+	if (handleUnresolved(resolved, coverage)) return null;
+	if (!resolved.stat.isFile()) {
 		coverage.skipped++;
 		return null;
 	}
-	let raw;
-	try {
-		raw = readFileSync(resolved.realPath, "utf8");
-	} catch {
-		coverage.unreadable++;
-		return null;
+	const reportedPath = displayPath(candidatePath, cwdReal);
+	const raw = readBoundedTextOrRecord(resolved.realPath, label, coverage);
+	if (raw === null) return null;
+
+	if (checkCredentials && hasCredentialLiteral(raw)) {
+		findings.push({
+			severity: "warning",
+			category: "secret-like-text",
+			path: reportedPath,
+			detail: "Contains secret-like credential text (content omitted).",
+		});
 	}
+
 	let parsed;
 	try {
 		parsed = JSON.parse(raw);
@@ -268,7 +308,7 @@ function readJsonObject({ candidatePath, rootRealPath, cwdReal, coverage, findin
 		findings.push({
 			severity: "warning",
 			category: unparsedCategory,
-			path: displayPath(candidatePath, cwdReal),
+			path: reportedPath,
 			detail: `Could not parse ${label} as valid JSON.`,
 		});
 		return null;
@@ -278,7 +318,7 @@ function readJsonObject({ candidatePath, rootRealPath, cwdReal, coverage, findin
 		findings.push({
 			severity: "warning",
 			category: unparsedCategory,
-			path: displayPath(candidatePath, cwdReal),
+			path: reportedPath,
 			detail: `Expected ${label} to contain a JSON object.`,
 		});
 		return null;
@@ -290,16 +330,7 @@ function readJsonObject({ candidatePath, rootRealPath, cwdReal, coverage, findin
 function auditRepoSettings(cwdReal, coverage, findings) {
 	const piDir = join(cwdReal, ".pi");
 	const piResolved = resolveWithinRoot(piDir, cwdReal, findings, cwdReal);
-	if (piResolved.absent || piResolved.escaped) return { piDirAccessible: false };
-	if (piResolved.brokenSymlink) {
-		if (isAbsentError(piResolved.error)) coverage.skipped++;
-		else coverage.unreadable++;
-		return { piDirAccessible: false };
-	}
-	if (piResolved.error) {
-		coverage.unreadable++;
-		return { piDirAccessible: false };
-	}
+	if (handleUnresolved(piResolved, coverage)) return { piDirAccessible: false };
 	if (!piResolved.stat.isDirectory()) {
 		coverage.skipped++;
 		return { piDirAccessible: false };
@@ -314,25 +345,20 @@ function auditRepoSettings(cwdReal, coverage, findings) {
 		findings,
 		unparsedCategory: "unparsed-settings",
 		label: ".pi/settings.json",
+		checkCredentials: true,
 	});
 	if (settings) {
 		const reportedPath = displayPath(settingsPath, cwdReal);
 		if (isPlainObject(settings.edge)) {
-			if (Object.hasOwn(settings.edge, "repoTier")) {
-				findings.push({
-					severity: "critical",
-					category: "authority-escalation",
-					path: reportedPath,
-					detail: "Repo-local settings must not declare edge.repoTier.",
-				});
-			}
-			if (Object.hasOwn(settings.edge, "thirdPartyAllow")) {
-				findings.push({
-					severity: "critical",
-					category: "authority-escalation",
-					path: reportedPath,
-					detail: "Repo-local settings must not declare edge.thirdPartyAllow.",
-				});
+			for (const forbiddenKey of ["repoTier", "thirdPartyAllow"]) {
+				if (Object.hasOwn(settings.edge, forbiddenKey)) {
+					findings.push({
+						severity: "critical",
+						category: "authority-escalation",
+						path: reportedPath,
+						detail: `Repo-local settings must not declare edge.${forbiddenKey}.`,
+					});
+				}
 			}
 		}
 		if (Array.isArray(settings.extensions) && settings.extensions.length > 0) {
@@ -345,6 +371,64 @@ function auditRepoSettings(cwdReal, coverage, findings) {
 		}
 	}
 	return { piDirAccessible: true, piRealPath: piResolved.realPath };
+}
+
+function resolveNearestRealPath(targetPath) {
+	let current = targetPath;
+	const suffixes = [];
+	while (true) {
+		try {
+			const real = realpathSync(current);
+			return { resolved: suffixes.length ? join(real, ...suffixes.reverse()) : real, indeterminate: false };
+		} catch (error) {
+			if (!isAbsentError(error)) return { resolved: null, indeterminate: true };
+			const parent = dirname(current);
+			if (parent === current) return { resolved: null, indeterminate: true };
+			suffixes.push(basename(current));
+			current = parent;
+		}
+	}
+}
+
+function checkFileDependency(spec, cwdReal) {
+	let decoded;
+	if (spec.startsWith("file://")) {
+		try {
+			decoded = fileURLToPath(spec);
+		} catch {
+			return { flagged: true, reason: "uses a malformed file: URL that could not be resolved" };
+		}
+	} else {
+		try {
+			decoded = decodeURIComponent(spec.slice("file:".length));
+		} catch {
+			return { flagged: true, reason: "uses a malformed percent-encoded file: dependency" };
+		}
+	}
+	if (decoded === "~") decoded = homedir();
+	else if (decoded.startsWith("~/") || decoded.startsWith("~\\")) decoded = join(homedir(), decoded.slice(2));
+
+	if (WINDOWS_DRIVE_RE.test(decoded)) {
+		if (process.platform !== "win32") {
+			return { flagged: true, reason: "uses a Windows-drive file: dependency resolving outside the repository root" };
+		}
+		const target = win32Path.resolve(cwdReal, decoded);
+		return pathContains(cwdReal, target, win32Path)
+			? { flagged: false }
+			: { flagged: true, reason: "uses a file: dependency resolving outside the repository root" };
+	}
+
+	const lexicalTarget = resolve(cwdReal, decoded);
+	if (!pathContains(cwdReal, lexicalTarget)) {
+		return { flagged: true, reason: "uses a file: dependency resolving outside the repository root" };
+	}
+	const physical = resolveNearestRealPath(lexicalTarget);
+	if (physical.indeterminate) {
+		return { flagged: true, reason: "uses a file: dependency whose resolution could not be verified" };
+	}
+	return pathContains(cwdReal, physical.resolved)
+		? { flagged: false }
+		: { flagged: true, reason: "uses a file: dependency resolving outside the repository root" };
 }
 
 function auditPackageJson(cwdReal, coverage, findings) {
@@ -370,7 +454,7 @@ function auditPackageJson(cwdReal, coverage, findings) {
 						severity: "critical",
 						category: "suspicious-script",
 						path: reportedPath,
-						detail: `Script "${name}" matched suspicious ${rule.label} pattern (command omitted).`,
+						detail: `Script "${sanitizeLabel(name)}" matched suspicious ${rule.label} pattern (command omitted).`,
 					});
 					break;
 				}
@@ -378,27 +462,18 @@ function auditPackageJson(cwdReal, coverage, findings) {
 		}
 	}
 
-	for (const section of ["dependencies", "devDependencies", "optionalDependencies"]) {
+	for (const section of DEPENDENCY_SECTIONS) {
 		const deps = pkg[section];
 		if (!isPlainObject(deps)) continue;
 		for (const [depName, spec] of Object.entries(deps)) {
 			if (typeof spec !== "string" || !spec.startsWith("file:")) continue;
-			const rawTarget = spec.slice("file:".length);
-			const resolvedTarget = resolve(cwdReal, rawTarget);
-			let targetEscapes = !isWithinRoot(resolvedTarget, cwdReal);
-			if (!targetEscapes) {
-				try {
-					targetEscapes = !isWithinRoot(realpathSync(resolvedTarget), cwdReal);
-				} catch {
-					// Keep lexical check result when the target does not exist on disk.
-				}
-			}
-			if (targetEscapes) {
+			const verdict = checkFileDependency(spec, cwdReal);
+			if (verdict.flagged) {
 				findings.push({
 					severity: "warning",
 					category: "external-file-dependency",
 					path: reportedPath,
-					detail: `${section}."${depName}" uses a file: dependency resolving outside the repository root.`,
+					detail: `${section}."${sanitizeLabel(depName)}" ${verdict.reason}.`,
 				});
 			}
 		}
@@ -406,35 +481,37 @@ function auditPackageJson(cwdReal, coverage, findings) {
 }
 
 export function auditHarnessSecurity(options = {}) {
-	const {
-		cwd = process.cwd(),
-		includeHome = false,
-		agentDir = join(homedir(), ".pi", "agent"),
-		strict = false,
-	} = options;
+	const { cwd = process.cwd(), includeHome = false, agentDir = getAgentDir(), strict = false } = options;
 	const resolvedCwdInput = resolve(cwd);
 	const coverage = { scanned: 0, skipped: 0, unreadable: 0, unparsed: 0 };
 	const findings = [];
-	const seenRealPaths = new Set();
+	const seenFileKeys = new Set();
 
 	let cwdReal;
 	try {
-		cwdReal = realpathSync(resolvedCwdInput);
+		const rootStat = statSync(resolvedCwdInput);
+		if (!rootStat.isDirectory()) cwdReal = null;
+		else cwdReal = realpathSync(resolvedCwdInput);
 	} catch {
-		coverage.unreadable++;
-		return { cwd: resolvedCwdInput, coverage, findings, exitCode: 0 };
+		cwdReal = null;
+	}
+	if (!cwdReal) {
+		return {
+			cwd: resolvedCwdInput,
+			coverage: { scanned: 0, skipped: 0, unreadable: 1, unparsed: 0 },
+			findings: [
+				{
+					severity: "critical",
+					category: "invalid-root",
+					path: sanitizeLabel(resolvedCwdInput),
+					detail: "Requested root directory does not exist, is unreadable, or is not a directory.",
+				},
+			],
+			exitCode: 2,
+		};
 	}
 
-	for (const name of CONTEXT_FILES) {
-		scanMarkdownFile({
-			candidatePath: join(cwdReal, name),
-			rootRealPath: cwdReal,
-			cwdReal,
-			coverage,
-			findings,
-			seenRealPaths,
-		});
-	}
+	scanContextFiles({ rootRealPath: cwdReal, cwdReal, coverage, findings, seenFileKeys });
 
 	const { piDirAccessible, piRealPath } = auditRepoSettings(cwdReal, coverage, findings);
 	if (piDirAccessible) {
@@ -445,7 +522,7 @@ export function auditHarnessSecurity(options = {}) {
 				cwdReal,
 				coverage,
 				findings,
-				seenRealPaths,
+				seenFileKeys,
 			});
 		}
 	}
@@ -462,6 +539,7 @@ export function auditHarnessSecurity(options = {}) {
 			agentReal = null;
 		}
 		if (agentReal) {
+			scanContextFiles({ rootRealPath: agentReal, cwdReal, coverage, findings, seenFileKeys });
 			for (const subdir of RESOURCE_DIRS) {
 				scanResourceTree({
 					dirPath: join(agentReal, subdir),
@@ -469,14 +547,15 @@ export function auditHarnessSecurity(options = {}) {
 					cwdReal,
 					coverage,
 					findings,
-					seenRealPaths,
+					seenFileKeys,
 				});
 			}
 		}
 	}
 
 	const hasCritical = findings.some((finding) => finding.severity === "critical");
-	const exitCode = hasCritical || (strict && findings.length > 0) ? 2 : 0;
+	const incomplete = coverage.unreadable > 0 || coverage.unparsed > 0 || coverage.skipped > 0;
+	const exitCode = hasCritical || (strict && (findings.length > 0 || incomplete)) ? 2 : 0;
 	return { cwd: cwdReal, coverage, findings, exitCode };
 }
 
@@ -485,7 +564,7 @@ function formatHumanReport(report) {
 	const criticalCount = findings.filter((f) => f.severity === "critical").length;
 	const warningCount = findings.filter((f) => f.severity === "warning").length;
 	const lines = [
-		`harness security audit: ${cwd}`,
+		`harness security audit: ${sanitizeLabel(cwd)}`,
 		`coverage: scanned=${coverage.scanned} skipped=${coverage.skipped} unreadable=${coverage.unreadable} unparsed=${coverage.unparsed}`,
 		`findings: critical=${criticalCount} warning=${warningCount} exitCode=${exitCode}`,
 	];

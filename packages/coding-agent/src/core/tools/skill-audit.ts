@@ -8,6 +8,7 @@ import {
 	jaccard,
 	tokenize,
 } from "../../kernel/tool-contracts/tool-helper-contracts.ts";
+import { stripAnsi } from "../../utils/ansi.ts";
 import { loadSkills, type Skill } from "../context/skills.ts";
 import {
 	registerToolSurfaceAdapters,
@@ -18,6 +19,7 @@ import {
 } from "../execution/runtime-ports.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { scanContextFileThreats, stripInvisibleUnicode } from "../security/context-threat-scanner.ts";
+import { redactTokenShapes } from "../security/secret-text.ts";
 import { getAgentDir } from "../storage/runtime-config.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
@@ -35,6 +37,20 @@ export {
 	type SkillSummary,
 	tokenize,
 };
+
+export function safeAuditLabel(raw: string): string {
+	const cleaned = stripAnsi(raw)
+		.replace(/[\t\n\v\f\r]/g, " ")
+		.replace(/[\u0000-\u001f\u007f]/g, "");
+	const redacted = redactTokenShapes(cleaned).trim();
+	return redacted.length > 120 ? `${redacted.slice(0, 119)}…` : redacted;
+}
+
+export function draftSecurityWarnings(
+	report: Pick<SkillAuditReport, "compartmentWarnings">,
+): SkillAuditReport["compartmentWarnings"] {
+	return report.compartmentWarnings.filter((w) => w.path === "[draft]");
+}
 
 function throwIfAborted(signal: AbortSignal | undefined): void {
 	if (signal?.aborted) throw new Error("Operation aborted");
@@ -215,20 +231,20 @@ export function createSkillAuditToolDefinition(
 			if (report.nearDuplicates.length > 0) {
 				lines.push("\nTop overlap warnings:");
 				for (const item of report.nearDuplicates.slice(0, 8)) {
-					const aName = item.a.split("/").pop() || item.a;
-					const bName = item.b.split("/").pop() || item.b;
+					const aName = safeAuditLabel(item.a.split("/").pop() || item.a);
+					const bName = safeAuditLabel(item.b.split("/").pop() || item.b);
 					lines.push(`- ${(item.similarity * 100).toFixed(1)}%: ${aName} ↔ ${bName} — ${item.reason}`);
 				}
 			}
 			if (report.nameCollisions.length > 0) {
 				lines.push("\nName collisions:");
 				for (const item of report.nameCollisions.slice(0, 8))
-					lines.push(`- ${item.name}: ${item.paths.length} paths`);
+					lines.push(`- ${safeAuditLabel(item.name)}: ${item.paths.length} paths`);
 			}
 			if (report.compartmentWarnings.length > 0) {
 				lines.push("\nSecurity / compartment warnings:");
 				for (const item of report.compartmentWarnings.slice(0, 8))
-					lines.push(`- ${item.skill} (${item.path}): ${item.reason}`);
+					lines.push(`- ${safeAuditLabel(item.skill)} (${safeAuditLabel(item.path)}): ${item.reason}`);
 			}
 			if (report.recommendations && report.recommendations.length > 0) {
 				lines.push("\nRecommendations:");

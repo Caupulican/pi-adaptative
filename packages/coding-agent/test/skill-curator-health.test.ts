@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -73,6 +73,19 @@ describe("computeSkillHealth", () => {
 		expect(health?.rate7d).toBe(0.5);
 		expect(health?.rate30d).toBe(0.8);
 	});
+
+	it("flags degrading at exact 0.1 boundary despite floating-point subtraction (6/10 - 1/2)", () => {
+		const outcomes = [
+			...Array.from({ length: 5 }, (_, i) => ({ at: NOW - (20 - i) * DAY_MS, ok: true })),
+			...Array.from({ length: 3 }, (_, i) => ({ at: NOW - (14 - i) * DAY_MS, ok: false })),
+			{ at: NOW - 2 * DAY_MS, ok: true },
+			{ at: NOW - 1 * DAY_MS, ok: false },
+		];
+		const [health] = computeSkillHealth([{ name: "borderline", useCount: 10 }], { borderline: { outcomes } }, NOW);
+		expect(health?.status).toBe("degrading");
+		expect(health?.rate30d).toBe(0.6);
+		expect(health?.rate7d).toBe(0.5);
+	});
 });
 
 describe("SkillCurator.recordOutcome", () => {
@@ -93,6 +106,32 @@ describe("SkillCurator.recordOutcome", () => {
 			expect(usage["my-skill"]?.outcomes).toHaveLength(64);
 			expect(usage["my-skill"]?.outcomes?.[0]?.at).toBe(NOW - 64 * 1000);
 			expect(usage["my-skill"]?.outcomes?.[63]?.at).toBe(NOW - 1000);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("preserves corrupt .usage.json on mutations and defers archive proposals", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-skill-curator-corrupt-"));
+		try {
+			const skillDir = join(dir, "stale-skill");
+			mkdirSync(skillDir, { recursive: true });
+			writeFileSync(join(skillDir, "SKILL.md"), "---\nname: stale-skill\npromoted: true\n---\nStale skill.\n");
+			const usageFile = join(dir, ".usage.json");
+			for (const bad of ["{corrupt", "[]"]) {
+				writeFileSync(usageFile, bad);
+				const curator = new SkillCurator(dir);
+				curator.recordUse("stale-skill", NOW);
+				curator.recordOutcome("stale-skill", true, NOW);
+				expect(readFileSync(usageFile, "utf-8")).toBe(bad);
+				expect(
+					curator.proposeCuration(NOW + 365 * DAY_MS, { staleDays: 30, disuseGuard: { sufficient: true } })
+						.archive,
+				).toEqual([]);
+				expect(
+					await curator.autoArchiveStale(NOW + 365 * DAY_MS, { staleDays: 30, disuseGuard: { sufficient: true } }),
+				).toEqual([]);
+			}
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

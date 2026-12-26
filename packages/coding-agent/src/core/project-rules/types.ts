@@ -96,7 +96,11 @@ export function blocksRuleTransition(result: RuleTransitionResult): boolean {
 export interface MutationRuleInput {
 	readonly objectiveId?: string;
 	readonly taskId?: string;
+	readonly cwd?: string;
+	readonly toolName?: string;
 	readonly changedFiles: readonly string[];
+	readonly missingFiles?: readonly string[];
+	readonly truncatedFiles?: readonly string[];
 	readonly diffContent?: string;
 	readonly boundedDiffEvidence?: string | Record<string, unknown>;
 	readonly fileContents?: Record<string, string>;
@@ -106,6 +110,7 @@ export interface MutationRuleInput {
 export interface TaskPostflightRuleInput {
 	readonly objectiveId: string;
 	readonly taskId: string;
+	readonly cwd?: string;
 	readonly changedFiles: readonly string[];
 	readonly artifacts?: readonly unknown[];
 	readonly boundedDiffEvidence?: string | Record<string, unknown>;
@@ -114,6 +119,7 @@ export interface TaskPostflightRuleInput {
 
 export interface CompletionRuleInput {
 	readonly objectiveId: string;
+	readonly cwd?: string;
 	readonly changedFiles: readonly string[];
 	readonly evidence?: readonly unknown[];
 	readonly boundedDiffEvidence?: string | Record<string, unknown>;

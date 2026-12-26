@@ -160,8 +160,11 @@ test("route accounting matches direct baselines, counts failed attempts and pres
 	}));
 	const partial = summarize(plan, rows.slice(0, 3));
 	assert.equal(partial.routingCohorts.withWorkers.auto.costUsdPerAccepted, null);
+	assert.equal(partial.routingCohorts.withWorkers.auto.passAtK, null);
+	assert.equal(partial.routingCohorts.withWorkers.auto.passAllK, null);
 	assert.equal(partial.routingCohorts.withoutWorkers.direct.pending, 1);
 	assert.equal(partial.routingCohorts.unknown.auto.planned, 0);
+	assert.deepEqual(partial.pairedSummary.arms, { baseline: "direct", candidate: "auto" });
 	const { pairs, routingCohorts: groups } = summarize(plan, rows);
 	assert.deepEqual(pairs.map((p) => p.autoRoute), ["withWorkers", "withoutWorkers", "withWorkers", "unknown"]);
 	assert.equal(groups.withWorkers.direct.costUsdPerAccepted, 2);
@@ -487,6 +490,7 @@ test("summarize reports pass@k, pass^k, incomplete-case passAllK null, and paire
 	assert.equal(summary.arms.candidate.caseReliability.byCase[caseC].passAllK, null);
 
 	assert.deepEqual(summary.pairedSummary, {
+		arms: { baseline: "baseline", candidate: "candidate" },
 		compared: 5,
 		candidateWins: 1,
 		baselineWins: 2,
@@ -494,4 +498,24 @@ test("summarize reports pass@k, pass^k, incomplete-case passAllK null, and paire
 		winRate: 1 / 5,
 		regressions: 2,
 	});
+
+	// Incomplete case with 1 rejection already settles passAllK=false while passAtK stays null.
+	const oneFailPlan = planTrials(cases.slice(0, 1), 2, ["baseline", "candidate"]);
+	const [singleId] = cases.slice(0, 1).map((c) => c.id);
+	const oneFailRows = oneFailPlan
+		.filter((trial) => trial.repetition === 1)
+		.map((trial) => ({
+			...trial,
+			status: "rejected",
+			costUsd: 0.01,
+			elapsedMs: 100,
+			corrections: 0,
+			attempts: [],
+		}));
+	const oneFailSummary = summarize(oneFailPlan, oneFailRows);
+	assert.equal(oneFailSummary.arms.baseline.caseReliability.byCase[singleId].passAtK, null);
+	assert.equal(oneFailSummary.arms.baseline.caseReliability.byCase[singleId].passAllK, false);
+	assert.equal(oneFailSummary.arms.candidate.caseReliability.byCase[singleId].passAtK, null);
+	assert.equal(oneFailSummary.arms.candidate.caseReliability.byCase[singleId].passAllK, false);
+	assert.deepEqual(oneFailSummary.pairedSummary.arms, { baseline: "baseline", candidate: "candidate" });
 });

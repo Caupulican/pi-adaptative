@@ -21,6 +21,7 @@ import { getBundledPromptsDir, getBundledSkillsDir } from "../src/config.ts";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import { loadSkills } from "../src/core/context/skills.ts";
 import { expandPromptTemplate, loadPromptTemplates } from "../src/core/prompt-templates.ts";
+import { SkillVaultController } from "../src/core/skill-vault.ts";
 import { runPrintMode } from "../src/modes/print-mode.ts";
 
 const BUNDLED_SKILLS_DIR = getBundledSkillsDir();
@@ -214,6 +215,14 @@ describe("bundled skills & scripts adversarial verification", () => {
 		expect(skillNames.has("silent-failure-audit")).toBe(true);
 		expect(skillNames.has("code-security-review")).toBe(true);
 		expect(loaded.skills.every((skill) => Array.isArray(skill.triggers))).toBe(true);
+		const vault = new SkillVaultController({ getSkills: () => loaded.skills });
+		for (const name of ["silent-failure-audit", "code-security-review"] as const) {
+			const skill = loaded.skills.find((item) => item.name === name);
+			expect(skill, `Expected bundled skill ${name}`).toBeDefined();
+			expect(skill?.triggers?.length ?? 0, `Expected non-empty triggers for ${name}`).toBeGreaterThan(0);
+			const admitted = vault.load(name, "model");
+			expect(admitted.ok, `Expected vault.load(${name}) to succeed: ${JSON.stringify(admitted)}`).toBe(true);
+		}
 		for (const retired of [
 			"polish-loop",
 			"critical-thinking-with-agents",

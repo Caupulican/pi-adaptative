@@ -53,13 +53,11 @@ export const DEFAULT_SKILL_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 export const MIN_ACTIVE_SKILL_BODY_BYTES = 4 * 1024;
 export const MAX_LOADED_SKILLS = 3;
 export const MAX_PINNED_SKILLS = 2;
-/** Recent working-tree files the vault remembers for path-scoped skill ranking (most recent kept). */
 export const MAX_SKILL_WORK_PATHS = 64;
-
 type SkillVaultRequester = "model" | "user";
 type SkillVaultUnloadReason = "explicit" | "idle_expired" | "resource_unavailable" | "budget_exceeded";
 type SkillBodyReadMode = "read" | "load";
-
+const fail = <R extends string>(reason: R, message: string) => ({ ok: false as const, reason, message });
 interface LoadedSkill {
 	skill: Skill;
 	bodyBytes: number;
@@ -69,11 +67,9 @@ interface LoadedSkill {
 	loadedAtMs: number;
 	file: Stats;
 }
-
 type SkillSlotState =
 	| ({ state: "loaded_pending" } & LoadedSkill)
 	| ({ state: "active"; lastUsedAtMs: number; useCount: number } & LoadedSkill);
-
 export interface SkillSlotStatus {
 	state: SkillSlotState["state"];
 	name: string;
@@ -84,14 +80,12 @@ export interface SkillSlotStatus {
 	expiresInMs?: number;
 	useCount?: number;
 }
-
 export interface SkillVaultStatus {
 	idleTimeoutMs: number;
 	slots: SkillSlotStatus[];
 	reason?: SkillVaultUnloadReason;
 	exclusions?: Array<{ name: string; reason: string }>;
 }
-
 export type SkillLoadResult =
 	| {
 			ok: true;
@@ -106,17 +100,13 @@ export type SkillLoadResult =
 			deferred?: true;
 	  }
 	| { ok: false; reason: SkillReadFailure["reason"] | "capacity"; message: string };
-
 export type SkillLoadFailure = Exclude<SkillLoadResult, { ok: true }> & { suggestions?: string[] };
-
 export interface SkillBatchFailure extends SkillLoadFailure {
 	name: string;
 }
-
 export type SkillBatchLoadResult =
 	| { ok: true; results: Array<Extract<SkillLoadResult, { ok: true }>>; failed?: SkillBatchFailure[] }
 	| (SkillLoadFailure & { failed?: SkillBatchFailure[] });
-
 export type SkillReadResult =
 	| { ok: true; name: string; description: string; body: string }
 	| {
@@ -124,30 +114,22 @@ export type SkillReadResult =
 			reason: "not_found" | "body_too_large" | "invalid_body" | "read_failed" | "excluded" | "project_context_off";
 			message: string;
 	  };
-
 export type SkillExcludeResult =
 	| { ok: true; name: string; reason: string; alreadyExcluded?: boolean }
 	| { ok: false; reason: "invalid_name" | "invalid_reason" | "persistence_failed"; message: string };
-
 type SkillReadFailure = Exclude<SkillReadResult, { ok: true }>;
 type SkillBodyReadResult = { ok: true; body: string; bodyBytes: number; file: Stats } | SkillReadFailure;
-
 export interface SkillRequestContext {
 	readonly revision: number;
 	readonly sections: readonly SkillPromptSection[];
 	readonly headers: readonly SkillPromptSection[];
 	readonly exclusionReminder: string | undefined;
 }
-
 export interface SkillVaultControllerOptions {
 	getSkills(): readonly Skill[];
-	/** Full skill inventory, ignoring profile or model eligibility filters, for repairs and audits. */
+	/** Full skill inventory, ignoring profile or model eligibility filters. */
 	getFullSkills?: () => readonly Skill[];
-	/**
-	 * Re-scan the skill roots. Called once on a lookup miss before refusing: a skill written during
-	 * the session (by `skillify`, a write, or the owner) must be loadable in that session (measured
-	 * live: two refusals 45 minutes apart for a skill that existed on disk the whole time).
-	 */
+	/** Re-scan skill roots once on a lookup miss so newly written skills load in-session. */
 	refreshSkills?: (onBlocked?: ReportBlockedSkillAlias) => void;
 	requestLiveRefresh?: (apply: () => void) => boolean;
 	getSemanticEngine?(): SemanticDecisionEngine | undefined;
@@ -157,46 +139,37 @@ export interface SkillVaultControllerOptions {
 	idleTimeoutMs?: number;
 	getMaxBodyBytes?: () => number;
 	onSkillUsed?: (skill: Skill, usedAtMs: number) => void;
-	/** The session whose skill-policy entries the vault replays: its exclusions hold for every read. */
+	/** Session whose skill-policy entries the vault replays for exclusions. */
 	getSessionManager?: () => SessionSkillPolicyReader | undefined;
-	/**
-	 * Records an exclusion on that session. Absent, the vault serves reads only (a worker's skill access over a parent
-	 * opened read-only) and refuses an exclusion rather than keeping one the session never records.
-	 */
+	/** Records an exclusion; if absent, vault is read-only and refuses exclusions. */
 	appendPolicyEntry?: SessionSkillPolicyPort["appendCustomEntry"];
 	/** Active skill replacements wait until the warm turn ends. */
 	isWarmTurn?: () => boolean;
 }
-
 function skillContent(skill: Skill, { body, bodyBytes, file }: Extract<SkillBodyReadResult, { ok: true }>) {
 	const section = [
 		`ACTIVE SKILL ${skill.name}`,
 		`BASE ${skill.baseDir}`,
-		// One short precedence line per loaded body; the full conflict rule lives once in the skill
-		// tool description (tools/skill.ts).
+		// Short precedence line per loaded body; full conflict rule lives in tools/skill.ts.
 		`${OWNER_PRECEDENCE_POLICY} Apply only to the current task. Unload stale guidance. Exclude persistent conflicts.`,
 		body,
 	].join("\n");
 	return { skill, bodyBytes, file, promptSection: Object.freeze({ name: skill.name, section }) };
 }
-
 function slotLastUsedAtMs(slot: SkillSlotState): number {
 	return slot.state === "loaded_pending" ? slot.loadedAtMs : slot.lastUsedAtMs;
 }
-
 function aggregateBodyBytes(slots: ReadonlyMap<string, SkillSlotState>): number {
 	let total = 0;
 	for (const slot of slots.values()) total += slot.bodyBytes;
 	return total;
 }
-
 function skillNameTokens(name: string): string[] {
 	return name
 		.toLowerCase()
 		.split(/[^a-z0-9]+/)
 		.filter(Boolean);
 }
-
 function closeSkillNameSuggestions(queryName: string, eligibleNames: readonly string[]): string[] {
 	const queryLower = queryName.trim().toLowerCase();
 	if (!queryLower) return [];
@@ -225,7 +198,6 @@ function closeSkillNameSuggestions(queryName: string, eligibleNames: readonly st
 	);
 	return scored.slice(0, 3).map((item) => item.name);
 }
-
 /** Prefer unpinned model selections, then unpinned owner selections, before pinned slots. */
 function evictionVictimName(
 	slots: ReadonlyMap<string, SkillSlotState>,
@@ -245,15 +217,12 @@ function evictionVictimName(
 	}
 	return victim?.name;
 }
-
 /** Reserve at most roughly one context token's worth of bytes per advertised context token. */
 export function resolveActiveSkillBodyByteLimit(contextWindow: number | undefined): number {
-	if (contextWindow === undefined || !Number.isFinite(contextWindow) || contextWindow <= 0) {
+	if (contextWindow === undefined || !Number.isFinite(contextWindow) || contextWindow <= 0)
 		return MAX_ACTIVE_SKILL_BODY_BYTES;
-	}
 	return Math.min(MAX_ACTIVE_SKILL_BODY_BYTES, Math.max(MIN_ACTIVE_SKILL_BODY_BYTES, Math.floor(contextWindow)));
 }
-
 /** One host-owned, event-driven lifecycle for lazy skill discovery and transient context projection. */
 export class SkillVaultController {
 	private readonly getSkills: () => readonly Skill[];
@@ -277,18 +246,14 @@ export class SkillVaultController {
 	private lastReplayedIndex = 0;
 	private exclusions = new Map<string, SkillExclusionRecord>();
 	private slots = new Map<string, SkillSlotState>();
-	/**
-	 * Names of the skills this session loaded (a load, never a read). Unload and idle expiry do not forget a name: this
-	 * is the session's history of loads, and it is cleared only when the session changes.
-	 */
+	/** Names of skills loaded this session (never reads); cleared only when session changes. */
 	private loadedSkillNames = new Set<string>();
-	/** Recent working-tree file paths (cwd-relative, `/` separators), oldest first; ranks path-scoped skills. */
+	/** Recent working-tree paths (cwd-relative, `/` separators), oldest first. */
 	private workPaths = new Set<string>();
 	private pathsRevision = 0;
 	private unloadReason: SkillVaultUnloadReason | undefined;
 	private contextRevision = 0;
 	private requestContext?: SkillRequestContext;
-
 	constructor(options: SkillVaultControllerOptions) {
 		if (!Number.isFinite(options.idleTimeoutMs ?? DEFAULT_SKILL_IDLE_TIMEOUT_MS)) {
 			throw new TypeError("Skill idle timeout must be finite.");
@@ -309,7 +274,6 @@ export class SkillVaultController {
 		this.isWarmTurn = options.isWarmTurn;
 		this.discovery = this.createDiscovery(false);
 	}
-
 	private syncExclusions(): void {
 		const sm = this.getSessionManager?.();
 		if (!sm) return;
@@ -327,9 +291,7 @@ export class SkillVaultController {
 			this.loadedSkillNames.clear();
 			this.cachedSessionId = currentSessionId;
 			this.lastReplayedIndex = 0;
-			if (!isInitialBind || hadPriorState) {
-				this.invalidateRequestContext();
-			}
+			if (!isInitialBind || hadPriorState) this.invalidateRequestContext();
 		}
 		const currentCount = sm.getEntryCount();
 		if (currentCount < this.lastReplayedIndex) {
@@ -343,32 +305,21 @@ export class SkillVaultController {
 			this.lastReplayedIndex = currentCount;
 			let updated = false;
 			for (const entry of newEntries) {
-				if (entry.type === "custom" && entry.customType === SESSION_SKILL_POLICY_CUSTOM_TYPE) {
-					const payload = decodeSessionSkillPolicyPayload(entry.data, currentSessionId);
-					if (payload && payload.sessionId === currentSessionId) {
-						this.exclusions.clear();
-						for (const record of payload.exclusions) {
-							if (record.sessionId === currentSessionId) {
-								this.exclusions.set(record.name, record);
-								if (this.slots.has(record.name)) {
-									this.slots.delete(record.name);
-								}
-							}
-						}
-						updated = true;
-					}
+				if (entry.type !== "custom" || entry.customType !== SESSION_SKILL_POLICY_CUSTOM_TYPE) continue;
+				const payload = decodeSessionSkillPolicyPayload(entry.data, currentSessionId);
+				if (!payload || payload.sessionId !== currentSessionId) continue;
+				this.exclusions.clear();
+				for (const record of payload.exclusions) {
+					if (record.sessionId !== currentSessionId) continue;
+					this.exclusions.set(record.name, record);
+					this.slots.delete(record.name);
 				}
+				updated = true;
 			}
-			if (updated) {
-				this.invalidateRequestContext();
-			}
+			if (updated) this.invalidateRequestContext();
 		}
 	}
-
-	/**
-	 * Record working-tree files the session just touched (cwd-relative, `/` separators). Host-observed from
-	 * tool calls, so it needs no model cooperation; only the most recent {@link MAX_SKILL_WORK_PATHS} are kept.
-	 */
+	/** Record host-observed working-tree files (cwd-relative, `/` separators); keeps most recent MAX_SKILL_WORK_PATHS. */
 	noteWorkPaths(paths: readonly string[]): void {
 		this.syncExclusions();
 		for (const path of paths) {
@@ -382,100 +333,70 @@ export class SkillVaultController {
 			this.workPaths.delete(oldest);
 		}
 	}
-
 	private matchesWorkPaths(skill: Skill): boolean {
-		if (!skill.paths || skill.paths.length === 0 || this.workPaths.size === 0) return false;
+		if (!skill.paths?.length || this.workPaths.size === 0) return false;
 		const recent = [...this.workPaths];
 		// matchBase makes a slash-free pattern (`*.rs`) match in any directory, like a gitignore line.
-		return skill.paths.some((pattern) =>
-			recent.some((path) => minimatch(path, pattern, { dot: true, matchBase: true })),
-		);
+		return skill.paths.some((p) => recent.some((path) => minimatch(path, p, { dot: true, matchBase: true })));
 	}
-
 	isExcluded(name: string): boolean {
 		this.syncExclusions();
 		return this.exclusions.has(name.trim());
 	}
-
 	getExclusions(): readonly SkillExclusionRecord[] {
 		this.syncExclusions();
 		return [...this.exclusions.values()];
 	}
-
 	/** Names of the skills this session has loaded, in first-load order. A read does not count as a load. */
 	getLoadedSkillNames(): readonly string[] {
 		this.syncExclusions();
 		return [...this.loadedSkillNames];
 	}
-
 	previewExclusionReminder(): string | undefined {
 		this.syncExclusions();
 		return this.renderExclusionReminder();
 	}
-
 	private renderExclusionReminder(): string | undefined {
 		if (this.exclusions.size === 0) return undefined;
-		const exclusions = [...this.exclusions.values()];
-		const lines = exclusions.map((e) => `- ${e.name}: ${e.reason}`);
+		const lines = [...this.exclusions.values()].map((e) => `- ${e.name}: ${e.reason}`);
 		return `EXCLUDED SKILLS (session-wide; conflict with owner instructions; superseded and inactive):\n${lines.join("\n")}`;
 	}
-
 	exclude(rawName: string, rawReason: string): SkillExcludeResult {
 		const name = rawName.trim();
-		if (!isValidSkillName(name)) {
-			return {
-				ok: false,
-				reason: "invalid_name",
-				message: "Skill exclude requires an exact valid name without control characters.",
-			};
-		}
+		if (!isValidSkillName(name))
+			return fail("invalid_name", "Skill exclude requires an exact valid name without control characters.");
 		const boundedReason = boundReasonInBytes(rawReason);
-		if (!boundedReason) {
-			return {
-				ok: false,
-				reason: "invalid_reason",
-				message: "Skill exclude requires a reason explaining conflict with owner instructions.",
-			};
-		}
+		if (!boundedReason)
+			return fail("invalid_reason", "Skill exclude requires a reason explaining conflict with owner instructions.");
 		this.syncExclusions();
-		const existing = this.exclusions.get(name);
-		if (existing && existing.reason === boundedReason)
+		if (this.exclusions.get(name)?.reason === boundedReason)
 			return { ok: true, name, reason: boundedReason, alreadyExcluded: true };
 		const sm = this.getSessionManager?.();
 		let record: SkillExclusionRecord;
 		if (sm) {
 			const append = this.appendPolicyEntry;
-			if (!append) {
-				return {
-					ok: false,
-					reason: "persistence_failed",
-					message: "This skill vault only reads its session; an exclusion cannot be recorded here.",
-				};
-			}
+			if (!append)
+				return fail(
+					"persistence_failed",
+					"This skill vault only reads its session; an exclusion cannot be recorded here.",
+				);
 			try {
-				const existingRecords = [...this.exclusions.values()];
 				const appended = appendSessionSkillExclusion(
 					{ getSessionId: () => sm.getSessionId(), appendCustomEntry: append },
-					existingRecords,
+					[...this.exclusions.values()],
 					{ name, reason: boundedReason },
 				);
 				record = appended.record;
 				this.lastReplayedIndex = sm.getEntryCount();
 			} catch (error) {
-				return {
-					ok: false,
-					reason: "persistence_failed",
-					message: error instanceof Error ? error.message : String(error),
-				};
+				return fail("persistence_failed", error instanceof Error ? error.message : String(error));
 			}
 		} else {
-			if (this.exclusions.size >= MAX_SESSION_SKILL_EXCLUSIONS && !this.exclusions.has(name)) {
-				return {
-					ok: false,
-					reason: "persistence_failed",
-					message: `Maximum session skill exclusions (${MAX_SESSION_SKILL_EXCLUSIONS}) reached`,
-				};
-			}
+			if (this.exclusions.size >= MAX_SESSION_SKILL_EXCLUSIONS && !this.exclusions.has(name))
+				return fail(
+					"persistence_failed",
+					`Maximum session skill exclusions (${MAX_SESSION_SKILL_EXCLUSIONS}) reached`,
+				);
 			record = {
 				name,
 				reason: boundedReason,
@@ -488,46 +409,36 @@ export class SkillVaultController {
 			const next = new Map(this.slots);
 			next.delete(name);
 			this.replaceState(next, "explicit");
-		} else {
-			this.invalidateRequestContext();
-		}
+		} else this.invalidateRequestContext();
 		return { ok: true, name, reason: boundedReason };
 	}
-
 	private sourceSkill(name: string): Skill | undefined {
 		return this.getFullSkills().find((skill) => skill.name === name);
 	}
-
 	inspect(name: string): SkillInspectResult {
 		this.syncExclusions();
 		const skill = this.sourceSkill(name.trim());
-		if (!skill) return this.notFound(name, "user", false);
-		return inspectSkillFile(skill.filePath, skill.name);
+		return skill ? inspectSkillFile(skill.filePath, skill.name) : this.notFound(name, "user", false);
 	}
-
 	private readonly refreshAndReconcile = (): readonly Skill[] | undefined => {
 		this.refreshSkills?.();
 		return this.reconcile(this.now(), true, true);
 	};
-
 	repairSkill(input: SkillRepairInput): SkillRepairResult {
 		let skill = this.sourceSkill(input.name);
 		if (!skill && this.refreshSkills) {
 			this.refreshSkills();
 			skill = this.sourceSkill(input.name);
 		}
-		if (!skill)
-			return { ok: false, reason: "not_found", message: `Skill ${JSON.stringify(input.name)} not found on disk.` };
+		if (!skill) return fail("not_found", `Skill ${JSON.stringify(input.name)} not found on disk.`);
 		const result = repairSkillFile(skill.filePath, input, skill.description);
 		if (result.ok && !this.requestLiveRefresh?.(this.refreshAndReconcile)) this.refreshAndReconcile();
 		return result;
 	}
-
 	search(rawQuery: string, options?: SkillDiscoveryOptions): Promise<SkillSearchResult> {
 		this.syncExclusions();
 		return this.discovery.search(rawQuery, options);
 	}
-
 	/** Automatically discovers up to top-K skill headers for a new user turn and reports whether headers changed. */
 	async discoverForTurnPrompt(
 		rawQuery: string,
@@ -540,22 +451,18 @@ export class SkillVaultController {
 		const after = this.captureRequestContext(false).headers;
 		return { changed: after !== before, headers: after };
 	}
-
 	previewSkillHeaders(): readonly SkillPromptSection[] {
 		return this.discovery.previewSkillHeaders();
 	}
-
 	/** Restores previously discovered skill headers from transcript history so resumed turns keep order and identity. */
 	restoreSkillHeaders(readRecord: Parameters<SkillDiscovery["restoreSkillHeaders"]>[0]): void {
 		this.syncExclusions();
 		this.discovery.restoreSkillHeaders(readRecord);
 	}
-
 	createWorkerDiscovery(): SkillDiscovery {
 		this.syncExclusions();
 		return this.createDiscovery(true);
 	}
-
 	private createDiscovery(worker: boolean): SkillDiscovery {
 		const sessionId = this.cachedSessionId;
 		return new SkillDiscovery({
@@ -573,13 +480,9 @@ export class SkillVaultController {
 			getOrigin: this.getSearchOrigin,
 		});
 	}
-
 	private eligibleSkills(requester: SkillVaultRequester, worker: boolean): readonly Skill[] {
-		return this.getSkills().filter(
-			(skill) => this.isEligible(skill, requester, worker) && isValidSkillName(skill.name),
-		);
+		return this.getSkills().filter((s) => this.isEligible(s, requester, worker) && isValidSkillName(s.name));
 	}
-
 	/** The named eligible skill, after one re-scan of the roots when the first lookup misses. */
 	private findEligible(
 		name: string,
@@ -600,21 +503,17 @@ export class SkillVaultController {
 				scan.blocked = blocked;
 			}
 			this.syncExclusions();
-			if (sessionId !== this.cachedSessionId)
-				return { ok: false, reason: "read_failed", message: "Session changed during skill lookup." };
+			if (sessionId !== this.cachedSessionId) return fail("read_failed", "Session changed during skill lookup.");
 			if (this.exclusions.has(name.trim())) return this.exclusionError(name);
 			found = this.getSkills().find(eligible);
-			if (!found && !worker && scan.blocked.has(name)) {
-				return {
-					ok: false,
-					reason: "project_context_off",
-					message: `The user skill link ${JSON.stringify(name)} resolves inside the project. Project instructions are disabled. Repeating discovery cannot enable it.`,
-				};
-			}
+			if (!found && !worker && scan.blocked.has(name))
+				return fail(
+					"project_context_off",
+					`The user skill link ${JSON.stringify(name)} resolves inside the project. Project instructions are disabled. Repeating discovery cannot enable it.`,
+				);
 		}
 		return found ?? this.notFound(name, requester, worker);
 	}
-
 	private notFound(
 		name: string,
 		requester: SkillVaultRequester = "model",
@@ -625,22 +524,20 @@ export class SkillVaultController {
 		const suggestions = closeSkillNameSuggestions(name, eligibleNames);
 		const didYouMean = suggestions.length > 0 ? ` Did you mean: ${suggestions.join(", ")}?` : "";
 		return {
-			ok: false,
-			reason: "not_found",
-			message: `No eligible skill named ${JSON.stringify(name)}${rescanned}.${didYouMean} Use \`skill\` with \`action: "search"\` to discover available skills.`,
+			...fail(
+				"not_found",
+				`No eligible skill named ${JSON.stringify(name)}${rescanned}.${didYouMean} Use \`skill\` with \`action: "search"\` to discover available skills.`,
+			),
 			...(suggestions.length > 0 ? { suggestions } : {}),
 		};
 	}
-
 	private exclusionError(name: string): { ok: false; reason: "excluded"; message: string } {
 		const exclusion = this.exclusions.get(name);
-		return {
-			ok: false,
-			reason: "excluded",
-			message: `Skill ${JSON.stringify(name)} is excluded in this session${exclusion ? `: ${exclusion.reason}` : "."}`,
-		};
+		return fail(
+			"excluded",
+			`Skill ${JSON.stringify(name)} is excluded in this session${exclusion ? `: ${exclusion.reason}` : "."}`,
+		);
 	}
-
 	private isEligible(skill: Skill, requester: SkillVaultRequester, worker: boolean): boolean {
 		return (
 			!this.exclusions.has(skill.name) &&
@@ -648,7 +545,6 @@ export class SkillVaultController {
 			(!worker || isWorkerEligibleSkill(skill))
 		);
 	}
-
 	/** Read one eligible skill body without loading, evicting, or otherwise mutating the vault. */
 	read(name: string, requester: SkillVaultRequester = "model", worker = false): SkillReadResult {
 		const skill = this.findEligible(name, requester, worker);
@@ -657,7 +553,6 @@ export class SkillVaultController {
 		if (!bodyResult.ok) return bodyResult;
 		return { ok: true, name: skill.name, description: skill.description, body: bodyResult.body };
 	}
-
 	/** Host-only metadata snapshot for read-only audit brokers; paths never cross the tool boundary. */
 	getSkillsSnapshot(): readonly Skill[] {
 		this.syncExclusions();
@@ -665,29 +560,22 @@ export class SkillVaultController {
 			.filter((skill) => !this.isExcluded(skill.name))
 			.map((skill) => ({ ...skill, sourceInfo: { ...skill.sourceInfo } }));
 	}
-
 	load(name: string, requester: SkillVaultRequester, pin = false): SkillLoadResult {
 		const result = this.loadMany([name], requester, pin);
-		if (result.ok) return result.results[0]!;
-		return { ok: false, reason: result.reason, message: result.message };
+		return result.ok ? result.results[0]! : fail(result.reason, result.message);
 	}
-
-	/** Admit the admissible requested subset atomically before replacing any live slot. Single loads use this path too. */
+	/** Admit the admissible requested subset atomically before replacing any live slot. */
 	loadMany(rawNames: readonly string[], requester: SkillVaultRequester, pin = false): SkillBatchLoadResult {
 		const now = this.now();
 		this.syncExclusions();
 		const sessionId = this.cachedSessionId;
 		this.reconcile(now);
-		// An explicit owner choice applies to the visible skills and supersedes queued model changes.
+		// An explicit owner choice applies to visible skills and supersedes queued model changes.
 		const selected = requester === "user" ? this.slots : this.selectionForUpdate(now);
 		const names = new Set(rawNames.map((name) => name.trim()).filter(Boolean));
-		if (names.size === 0) return { ok: false, reason: "not_found", message: "skill load requires an exact name" };
+		if (names.size === 0) return fail("not_found", "skill load requires an exact name");
 		if (names.size > MAX_LOADED_SKILLS)
-			return {
-				ok: false,
-				reason: "capacity",
-				message: `At most ${MAX_LOADED_SKILLS} skills can be loaded together; choose a smaller set.`,
-			};
+			return fail("capacity", `At most ${MAX_LOADED_SKILLS} skills can be loaded together; choose a smaller set.`);
 		const maxBodyBytes = this.resolveMaxBodyBytes();
 		const prepared = new Map<string, SkillSlotState>();
 		const failed: SkillBatchFailure[] = [];
@@ -718,13 +606,8 @@ export class SkillVaultController {
 		}
 		if (prepared.size === 0) {
 			const first = failed[0]!;
-			return {
-				ok: false,
-				reason: first.reason,
-				message:
-					failed.length === 1 ? first.message : failed.map((item) => `${item.name}: ${item.message}`).join(" "),
-				...(failed.length > 0 ? { failed } : {}),
-			};
+			const message = failed.length === 1 ? first.message : failed.map((i) => `${i.name}: ${i.message}`).join(" ");
+			return { ...fail(first.reason, message), ...(failed.length > 0 ? { failed } : {}) };
 		}
 		const admissionLimit = Math.min(maxBodyBytes, this.resolveMaxBodyBytes());
 		const failure = this.validateSelection(prepared, admissionLimit, now, sessionId);
@@ -789,7 +672,6 @@ export class SkillVaultController {
 			...(failed.length > 0 ? { failed } : {}),
 		};
 	}
-
 	unload(name?: string): { ok: true; unloaded: string[]; deferred?: true } {
 		const now = this.now();
 		this.reconcile(now);
@@ -803,13 +685,11 @@ export class SkillVaultController {
 		}
 		return { ok: true, unloaded };
 	}
-
 	/** Pending loads and unloads publish together as a single replacement. */
 	pendingDeferredCount(): number {
 		this.syncExclusions();
 		return this.deferredSlots ? 1 : 0;
 	}
-
 	drainDeferredAtColdMoment(_reason?: string): readonly string[] {
 		if (!this.deferredSlots) return [];
 		const now = this.now();
@@ -819,7 +699,6 @@ export class SkillVaultController {
 		this.select(next, false);
 		return ["cold_skill_swap"];
 	}
-
 	/** A later catalog refresh or a waiting turn can revoke a member before publication. */
 	private validateSelection(
 		slots: ReadonlyMap<string, SkillSlotState>,
@@ -828,41 +707,29 @@ export class SkillVaultController {
 		sessionId: string | undefined,
 	): SkillLoadFailure | undefined {
 		if (aggregateBodyBytes(slots) > limit)
-			return {
-				ok: false,
-				reason: "capacity",
-				message: `Requested skill bodies exceed the shared ${limit}-byte budget; choose a smaller set.`,
-			};
+			return fail(
+				"capacity",
+				`Requested skill bodies exceed the shared ${limit}-byte budget; choose a smaller set.`,
+			);
 		const skills = this.getSkills();
 		this.syncExclusions();
 		if (this.cachedSessionId !== sessionId)
-			return {
-				ok: false,
-				reason: "read_failed",
-				message: "Session changed during skill admission; retry the load.",
-			};
+			return fail("read_failed", "Session changed during skill admission; retry the load.");
 		for (const slot of slots.values()) {
 			if (this.exclusions.has(slot.skill.name)) return this.exclusionError(slot.skill.name);
-			if (typeof this.reconcileSlot(slot, skills, limit, now) === "string" || !this.isCurrentSkillFile(slot)) {
-				return {
-					ok: false,
-					reason: "read_failed",
-					message: "Skill resources changed during batch admission; retry the complete set.",
-				};
-			}
+			if (typeof this.reconcileSlot(slot, skills, limit, now) === "string" || !this.isCurrentSkillFile(slot))
+				return fail("read_failed", "Skill resources changed during batch admission; retry the complete set.");
 		}
 		return undefined;
 	}
-
 	private selectionForUpdate(now: number): Map<string, SkillSlotState> {
 		const next = this.deferredSlots;
 		if (!next) return this.slots;
 		// Keep usage recorded since staging, including pending slots that became active.
 		for (const [name, slot] of next) {
 			const live = this.slots.get(name);
-			if (live?.promptSection === slot.promptSection) {
+			if (live?.promptSection === slot.promptSection)
 				next.set(name, { ...live, pinned: slot.pinned, requester: slot.requester });
-			}
 		}
 		if (this.validateSelection(next, this.resolveMaxBodyBytes(), now, this.cachedSessionId)) {
 			this.deferredSlots = undefined;
@@ -870,7 +737,6 @@ export class SkillVaultController {
 		}
 		return next;
 	}
-
 	private select(next: Map<string, SkillSlotState>, allowDeferral: boolean): boolean {
 		if (allowDeferral) {
 			for (const [name, slot] of this.slots) {
@@ -891,7 +757,6 @@ export class SkillVaultController {
 		else this.replaceState(next, next.size === 0 ? "explicit" : undefined);
 		return false;
 	}
-
 	status(): SkillVaultStatus {
 		const now = this.now();
 		this.reconcile(now);
@@ -904,24 +769,17 @@ export class SkillVaultController {
 			...(exclusions.length > 0 ? { exclusions } : {}),
 		};
 	}
-
-	/**
-	 * Marks the active skills used by an accepted request and returns their sections in load order: one provider record per
-	 * skill, so a request re-sends only the skills whose section changed.
-	 */
+	/** Marks active skills used by an accepted request and returns their sections in load order. */
 	commitSkillSections(): readonly SkillPromptSection[] {
 		const projection = this.captureRequestContext();
 		this.noteRequestAccepted();
 		return projection.sections;
 	}
-
 	acceptRequestContext(expected: SkillRequestContext): void {
-		if (this.captureRequestContext() !== expected) {
+		if (this.captureRequestContext() !== expected)
 			throw new Error("Committed skill context diverged from its accepted plan");
-		}
 		this.noteRequestAccepted();
 	}
-
 	private noteRequestAccepted(): void {
 		const now = this.now();
 		for (const [name, slot] of this.slots) {
@@ -937,14 +795,11 @@ export class SkillVaultController {
 			}
 		}
 	}
-
 	/** A shared projection whose identity changes only when its provider-visible inputs change. */
 	captureRequestContext(checkFiles = true): SkillRequestContext {
 		const skills = this.reconcile(this.now(), checkFiles);
 		const headers = this.discovery.hasSelectedHeaders()
-			? this.discovery.previewSkillHeaders(skills ?? this.getSkills(), (skill) =>
-					this.isEligible(skill, "model", false),
-				)
+			? this.discovery.previewSkillHeaders(skills ?? this.getSkills(), (s) => this.isEligible(s, "model", false))
 			: EMPTY_SKILL_PROMPT_SECTIONS;
 		const previous = this.requestContext;
 		if (previous?.revision === this.contextRevision && previous.headers === headers) return previous;
@@ -959,40 +814,27 @@ export class SkillVaultController {
 		});
 		return this.requestContext;
 	}
-
 	/** The sections a request would carry, in load order, without treating a diagnostic read as use. */
 	previewSkillSections(): readonly SkillPromptSection[] {
 		return this.captureRequestContext().sections;
 	}
-
-	/**
-	 * The exact provider system prompt for read-only diagnostics. Active skills no longer ride it:
-	 * they are one host record per skill in the message stream (see `ACTIVE_SKILL_RECORD_KIND_PREFIX`
-	 * in provider-request-context-controller.ts), so the system prompt is the base prompt alone.
-	 */
+	/** Provider system prompt for diagnostics; active skills ride per-skill records in the message stream. */
 	previewRequestSystemPrompt(base: string | undefined): string | undefined {
 		return sealSystemPrompt(composeRequestSystemPrompt(base, undefined));
 	}
-
 	/** Monotonic identity for provider-visible skill projection changes. */
 	getContextRevision(): number {
 		return this.captureRequestContext().revision;
 	}
-
 	/** Record host-observed work derived from an active skill, independent of agent cooperation. */
 	noteActivity(): void {
 		const now = this.now();
-		for (const [name, slot] of this.slots) {
-			if (slot.state === "active") {
-				this.slots.set(name, { ...slot, lastUsedAtMs: now });
-			}
-		}
+		for (const [name, slot] of this.slots)
+			if (slot.state === "active") this.slots.set(name, { ...slot, lastUsedAtMs: now });
 	}
-
 	private slotStatus(slot: SkillSlotState, now: number): SkillSlotStatus {
-		if (slot.state === "loaded_pending") {
+		if (slot.state === "loaded_pending")
 			return { state: "loaded_pending", name: slot.skill.name, pinned: slot.pinned, loadedAtMs: slot.loadedAtMs };
-		}
 		const idleForMs = Math.max(0, now - slot.lastUsedAtMs);
 		return {
 			state: "active",
@@ -1005,13 +847,8 @@ export class SkillVaultController {
 			useCount: slot.useCount,
 		};
 	}
-
 	private readSkillBody(skill: Skill, maxBodyBytes: number, mode: SkillBodyReadMode): SkillBodyReadResult {
-		const tooLarge = (): SkillReadFailure => ({
-			ok: false,
-			reason: "body_too_large",
-			message: `Skill body exceeds ${maxBodyBytes} bytes; not truncated.`,
-		});
+		const tooLarge = () => fail("body_too_large", `Skill body exceeds ${maxBodyBytes} bytes; not truncated.`);
 		try {
 			const before = lstatSync(skill.filePath);
 			const raw = readBoundedTextFileSync(
@@ -1020,44 +857,32 @@ export class SkillVaultController {
 				`Skill ${JSON.stringify(skill.name)}`,
 			);
 			const parsed = parseFrontmatter<SkillFrontmatter>(raw);
-			const rawBody = stripResourceProfileBlocks(parsed.body).trim();
-			const { cleaned } = stripInvisibleUnicode(rawBody);
-			const body = cleaned.trim();
-			if (!skillFrontmatterMatches(skill, parsed.frontmatter) || !body) {
-				return { ok: false, reason: "invalid_body", message: "Skill metadata changed or its body is empty." };
-			}
+			const body = stripInvisibleUnicode(stripResourceProfileBlocks(parsed.body).trim()).cleaned.trim();
+			if (!skillFrontmatterMatches(skill, parsed.frontmatter) || !body)
+				return fail("invalid_body", "Skill metadata changed or its body is empty.");
 			const threats = scanContextFileThreats(body, "strict");
-			if (threats.length > 0) {
-				return {
-					ok: false,
-					reason: "invalid_body",
-					message: `Skill ${JSON.stringify(skill.name)} blocked due to security threat(s): ${threats.join(", ")}.`,
-				};
-			}
+			if (threats.length > 0)
+				return fail(
+					"invalid_body",
+					`Skill ${JSON.stringify(skill.name)} blocked due to security threat(s): ${threats.join(", ")}.`,
+				);
 			const bodyBytes = Buffer.byteLength(body, "utf8");
 			if (bodyBytes > maxBodyBytes) return tooLarge();
 			const file = lstatSync(skill.filePath);
 			if (!sameFileVersion(before, file))
-				return {
-					ok: false,
-					reason: "read_failed",
-					message:
-						mode === "read"
-							? "Skill changed while it was being read."
-							: "Skill changed while it was being loaded.",
-				};
+				return fail(
+					"read_failed",
+					mode === "read" ? "Skill changed while it was being read." : "Skill changed while it was being loaded.",
+				);
 			return { ok: true, body, bodyBytes, file };
 		} catch (error) {
 			if (error instanceof BoundedReadError && error.reason === "limit") return tooLarge();
-			return {
-				ok: false,
-				reason: "read_failed",
-				message:
-					mode === "read" ? "Skill could not be read." : error instanceof Error ? error.message : String(error),
-			};
+			return fail(
+				"read_failed",
+				mode === "read" ? "Skill could not be read." : error instanceof Error ? error.message : String(error),
+			);
 		}
 	}
-
 	private reconcile(now: number, checkFiles = true, refreshed = false): readonly Skill[] | undefined {
 		this.syncExclusions();
 		if (this.slots.size === 0) return undefined;
@@ -1101,7 +926,6 @@ export class SkillVaultController {
 		if (next) this.replaceState(next, reason);
 		return inventory;
 	}
-
 	private reconcileSlot(
 		slot: SkillSlotState,
 		skills: readonly Skill[],
@@ -1120,7 +944,6 @@ export class SkillVaultController {
 		if (now - slotLastUsedAtMs(slot) >= this.idleTimeoutMs) return "idle_expired";
 		return current;
 	}
-
 	private isCurrentSkillFile(slot: SkillSlotState): boolean {
 		try {
 			return sameFileVersion(slot.file, lstatSync(slot.skill.filePath));
@@ -1128,25 +951,21 @@ export class SkillVaultController {
 			return false;
 		}
 	}
-
 	private replaceState(slots: Map<string, SkillSlotState>, unloadReason?: SkillVaultUnloadReason): void {
 		this.slots = slots;
 		if (unloadReason !== undefined) this.unloadReason = unloadReason;
 		this.invalidateRequestContext();
 	}
-
 	private invalidateRequestContext(): void {
 		this.contextRevision++;
 		this.requestContext = undefined;
 	}
-
 	private resolveMaxBodyBytes(): number {
 		const configured = this.getMaxBodyBytes();
 		if (!Number.isFinite(configured)) return 1;
 		return Math.min(MAX_ACTIVE_SKILL_BODY_BYTES, Math.max(1, Math.floor(configured)));
 	}
 }
-
 export type {
 	SkillInspectResult,
 	SkillInspectSuccess,

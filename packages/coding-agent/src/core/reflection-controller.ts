@@ -110,7 +110,6 @@ export interface ReflectionControllerSettingsSource extends AutoLearnSettingsSou
 	getMemorySystem(): MemorySystem;
 	subscribeChanges(listener: () => void): () => void;
 }
-
 export interface ReflectionControllerDeps {
 	getEvolutionEngine?(): SemanticDecisionEngine | undefined;
 	getEvolutionUserKeys?(): Promise<readonly string[]> | readonly string[] | undefined;
@@ -168,7 +167,6 @@ export interface ReflectionControllerDeps {
 	warn?(message: string): void;
 	getToolRecoveryLogger?(): ToolRecoveryLogger | undefined;
 }
-
 /** Per-write result of the shared gate-and-audit path (`action` mirrors the audit record's action). */
 export interface GatedWriteOutcome {
 	proposalId: string;
@@ -180,25 +178,20 @@ export interface GatedWriteOutcome {
 	partial?: boolean;
 	detail?: string;
 }
-
 // reasonCode when overlap audit (skill_audit similarity threshold) routes promotion to a consolidation proposal.
 export const SKILL_OVERLAP_CONSOLIDATION_REASON_CODE = "skill_overlap_consolidation_proposed";
 // reasonCode when overlap audit itself fails; promotion is held instead of written unaudited.
 export const SKILL_AUDIT_UNAVAILABLE_REASON_CODE = "skill_audit_unavailable";
-
 export const CURRENT_TURN_REFLECTION_CUSTOM_TYPE = "reflection_cue";
 export const CURRENT_TURN_REFLECTION_STATE_CUSTOM_TYPE = "reflection_cue_state";
 /** `internalContextType` of the one dedicated end-of-work reflection turn. */
 export const REFLECTION_TURN_TRIGGER_CUSTOM_TYPE = "reflection_turn_trigger";
 export const KNOWLEDGE_COLLECTION_CUSTOM_TYPE = "knowledge_collection";
-
 const MAX_CUE_EVIDENCE_SOURCES = 3;
 const MAX_CUE_EVIDENCE_EXCERPT_CHARS = 100;
 const MAX_CITATIONS_PER_WRITE = 16;
-
 export type CurrentTurnReflectionTrigger = "root-turn" | Exclude<DemandSignals["trigger"], "none">;
 export type ReflectionCueAttachOutcome = "attached" | "coalesced" | "replaced-stale" | "disabled" | "failed";
-
 export interface CurrentTurnReflectionCueState {
 	version: 1;
 	revision: number;
@@ -211,13 +204,11 @@ export interface CurrentTurnReflectionCueState {
 	/** Provider-hidden identity of the currently accepted cue-bearing request. */
 	activeRunToken?: string;
 }
-
 export interface CurrentTurnReflectionCuePlan {
 	message: AgentMessage;
 	isCurrent(): boolean;
 	commit(): void;
 }
-
 const CURRENT_TURN_REFLECTION_CUE = [
 	"Root reflection contract — this turn exists only to reflect on the work that just ended:",
 	"- Decide now, in this turn, whether that completed work warrants durable learning.",
@@ -227,18 +218,15 @@ const CURRENT_TURN_REFLECTION_CUE = [
 	"- Do not defer reflection, ask for a further turn, call an isolated completion, or launch a background learner or worker for it. This turn is the whole budget.",
 	"- When nothing durable is warranted, say so in one short line and stop. Do not resume, restate, or extend the previous work.",
 ].join("\n");
-
 /** The durable half of the reflection turn: the short line that becomes its prompt message. The ~250-token contract above rides the same request as a request-local transient instead of being this text, so it is never written to history. What stays in the transcript is this one line - enough for a later reader (or a rebuilt context) to see that a reflection checkpoint happened, without accumulating a copy of the contract per checkpoint. */
 const REFLECTION_TURN_PROMPT = "Reflection checkpoint: the unit of work above has ended.";
-
-/** Triggers that justify spending an extra provider turn — the demand signals `analyzeCompletedTurn` raises from what actually happened in a completed turn. `root-turn` is deliberately absent: buying a reflection turn on that would make every single turn cost two. */
+/** Triggers that justify spending an extra provider turn (`root-turn` alone never buys a turn). */
 const REFLECTION_TURN_WORTHY_TRIGGERS = new Set<CurrentTurnReflectionTrigger>([
 	"complex",
 	"corrective",
 	"durable",
 	"session-end",
 ]);
-
 const CURRENT_TURN_REFLECTION_TRIGGERS = new Set<CurrentTurnReflectionTrigger>([
 	"root-turn",
 	"complex",
@@ -246,7 +234,6 @@ const CURRENT_TURN_REFLECTION_TRIGGERS = new Set<CurrentTurnReflectionTrigger>([
 	"durable",
 	"session-end",
 ]);
-
 function parseCurrentTurnReflectionCueState(value: unknown): CurrentTurnReflectionCueState | undefined {
 	if (!value || typeof value !== "object") return undefined;
 	const candidate = value as Partial<CurrentTurnReflectionCueState>;
@@ -266,9 +253,8 @@ function parseCurrentTurnReflectionCueState(value: unknown): CurrentTurnReflecti
 		typeof candidate.createdAt !== "string" ||
 		typeof candidate.updatedAt !== "string" ||
 		(candidate.activeRunToken !== undefined && typeof candidate.activeRunToken !== "string")
-	) {
+	)
 		return undefined;
-	}
 	return {
 		version: 1,
 		revision: candidate.revision,
@@ -280,11 +266,9 @@ function parseCurrentTurnReflectionCueState(value: unknown): CurrentTurnReflecti
 		...(candidate.activeRunToken ? { activeRunToken: candidate.activeRunToken } : {}),
 	};
 }
-
 type PreparedWrite =
 	| Exclude<ReflectionWrite, { kind: "promote_skill" }>
 	| NonNullable<ReturnType<typeof prepareSkillPromotion>>;
-
 interface ReflectionApplyResult {
 	applied: boolean;
 	/** Null explicitly prohibits the generic rollback fallback for incomplete effects. */
@@ -306,7 +290,6 @@ export class ReflectionController {
 	private isIcmMode(): boolean {
 		return this.deps.getSettingsManager().getMemorySystem() === "icm";
 	}
-
 	/** True only while the one dedicated reflection turn is running; gates cue visibility entirely. */
 	private reflectionTurnInFlight = false;
 	readonly ownerEvidence: OwnerEvidenceLedger;
@@ -347,7 +330,6 @@ export class ReflectionController {
 		guard?: LearningApplicationGuard;
 		explicit: boolean;
 	}>();
-
 	constructor(deps: ReflectionControllerDeps) {
 		this.deps = deps;
 		this.ownerEvidence = new OwnerEvidenceLedger({
@@ -387,14 +369,11 @@ export class ReflectionController {
 		});
 		this.synchronizeCurrentTurnCueWithSettings();
 	}
-
 	dispose(): void {
 		this.invalidateCurrentTurnCueStateCache({ releaseActiveClaim: true });
 		this.unsubscribeSettingsChanges();
 	}
-
 	isAutomaticReflectionEnabled(): boolean {
-		// ICM mode disables all legacy automatic reflection jobs and OKF/legacy memory I/O.
 		if (this.isIcmMode()) return false;
 		return (
 			isCurrentSessionReflectionEnabled(readAutoLearnPolicy(this.deps.getSettingsManager()).autoLearn) &&
@@ -402,7 +381,6 @@ export class ReflectionController {
 			!this.deps.isDisposed()
 		);
 	}
-
 	/** Latest durable cue snapshot on the active session branch; custom state never enters model context. */
 	getCurrentTurnCueState(): CurrentTurnReflectionCueState | undefined {
 		if (this.cueStateCacheInitialized) return this.cueStateCache;
@@ -422,8 +400,7 @@ export class ReflectionController {
 		this.cueStateCacheInitialized = true;
 		return this.cueStateCache;
 	}
-
-	/** A cue that still owns its durable claim: queued but undelivered (`pending`/`due`), or delivered on a run this controller is still settling (`consumed` under our own run token). */
+	/** Cue still owns its durable claim: queued (`pending`/`due`), or `consumed` under this controller's run token. */
 	private ownsLiveClaim(current: CurrentTurnReflectionCueState | undefined): boolean {
 		if (!current) return false;
 		if (current.status === "pending" || current.status === "due") return true;
@@ -431,24 +408,19 @@ export class ReflectionController {
 			current.status === "consumed" && !!current.activeRunToken && current.activeRunToken === this.activeRunToken
 		);
 	}
-
 	/** Branch/session navigation invalidates the lazy latest-state index; ordinary appends do not. */
 	invalidateCurrentTurnCueStateCache(options: { releaseActiveClaim?: boolean } = {}): void {
-		if (options.releaseActiveClaim) {
-			this.activeRunToken = undefined;
-		}
+		if (options.releaseActiveClaim) this.activeRunToken = undefined;
 		this.cueStateCacheInitialized = false;
 		this.cueStateCache = undefined;
 		this.ownerEvidence.invalidate();
 		this.writes.recover();
 	}
-
 	/** One execution authority for the whole learner batch, including its later settings/skill edits. */
 	captureLearningContext(): LearningApplicationGuard {
 		this.writes.recover();
 		return this.writes.capture();
 	}
-
 	/** The original-input and isolated-completion adapter shared by each root ICM generation. */
 	createKnowledgeHost(runtime: KnowledgeCollectionRuntime): KnowledgeCollectionHost {
 		const judge = new SessionKnowledgeJudge({
@@ -549,8 +521,8 @@ export class ReflectionController {
 							if (previous?.type !== "custom" || !isDeepStrictEqual(previous.data, data))
 								throw new Error("Knowledge collection terminal does not match its retained entry.");
 							if (
-								classifyCustomEntryPersisted(manager, id, KNOWLEDGE_COLLECTION_CUSTOM_TYPE, (value) =>
-									isDeepStrictEqual(value, data),
+								classifyCustomEntryPersisted(manager, id, KNOWLEDGE_COLLECTION_CUSTOM_TYPE, (v) =>
+									isDeepStrictEqual(v, data),
 								) !== "persisted"
 							)
 								throw new Error("Knowledge collection terminal is not yet physically retained.");
@@ -582,13 +554,11 @@ export class ReflectionController {
 			},
 		};
 	}
-
 	private persistCurrentTurnCueState(state: CurrentTurnReflectionCueState): void {
 		this.deps.getSessionManager().appendCustomEntry(CURRENT_TURN_REFLECTION_STATE_CUSTOM_TYPE, state);
 		this.cueStateCache = state;
 		this.cueStateCacheInitialized = true;
 	}
-
 	private warnOnce(code: string, message: string): void {
 		if (this.emittedWarningCodes.has(code)) return;
 		this.emittedWarningCodes.add(code);
@@ -598,7 +568,6 @@ export class ReflectionController {
 			/* Diagnostics cannot discard an admitted effect's result. */
 		}
 	}
-
 	private dismissCurrentTurnCue(): void {
 		const current = this.getCurrentTurnCueState();
 		if (!current || !this.ownsLiveClaim(current)) return;
@@ -616,29 +585,24 @@ export class ReflectionController {
 			this.activeRunToken = undefined;
 		}
 	}
-
 	private synchronizeCurrentTurnCueWithSettings(): boolean {
 		if (this.isAutomaticReflectionEnabled()) return true;
 		this.dismissCurrentTurnCue();
 		return false;
 	}
-
-	/** Attach or coalesce evidence into the single logical cue slot. `readyForDelivery` records WHERE the caller sits relative to the work the evidence describes, and is the only thing that decides when the cue may reach the provider. A caller at a completed-work boundary (`queueCurrentTurnCue`, fed by `analyzeCompletedTurn` at `agent_end`) attaches a `due` cue; a caller at the START of a root turn (`queueExternalRootTurnCue`) attaches a `pending` one, which `finishCurrentTurnCue` promotes when that turn's own work ends. `due` always wins a merge: once a unit of work has ended, later accumulation into the same slot cannot un-end it and must not push delivery out to the following turn. */
+	/** Attach/coalesce into the single cue slot; `due` always wins merge so ended work stays deliverable. */
 	private attachCurrentTurnCue(
 		trigger: CurrentTurnReflectionTrigger,
 		options: { readyForDelivery: boolean },
 	): ReflectionCueAttachOutcome {
-		const { readyForDelivery } = options;
 		if (!this.synchronizeCurrentTurnCueWithSettings()) return "disabled";
 		try {
 			const current = this.getCurrentTurnCueState();
 			const updatedAt = new Date().toISOString();
 			if (current?.status === "pending" || current?.status === "due") {
-				const status = current.status === "due" || readyForDelivery ? "due" : "pending";
+				const status = current.status === "due" || options.readyForDelivery ? "due" : "pending";
 				const alreadyHasTrigger = current.triggers.includes(trigger);
-				if (alreadyHasTrigger && status === current.status) {
-					return "coalesced";
-				}
+				if (alreadyHasTrigger && status === current.status) return "coalesced";
 				const triggers = alreadyHasTrigger ? current.triggers : [...current.triggers, trigger];
 				this.persistCurrentTurnCueState({
 					...current,
@@ -653,7 +617,7 @@ export class ReflectionController {
 				version: 1,
 				revision: 1,
 				cueId: randomUUID(),
-				status: readyForDelivery ? "due" : "pending",
+				status: options.readyForDelivery ? "due" : "pending",
 				triggers: [trigger],
 				createdAt: updatedAt,
 				updatedAt,
@@ -667,46 +631,36 @@ export class ReflectionController {
 			return "failed";
 		}
 	}
-
-	/** Persist one logical ordinary cue without exposing claim metadata to callers. Called only from a COMPLETED-work boundary (`AgentSession`'s `agent_end` handling, with evidence projected by {@link analyzeCompletedTurn}), so the cue it attaches is immediately deliverable. */
+	/** Called only at a completed-work boundary (`agent_end`); attached cue is immediately deliverable. */
 	queueCurrentTurnCue(trigger: CurrentTurnReflectionTrigger): boolean {
-		// Reflection turn completions are not evidence, preventing an infinite reflection loop.
 		if (this.reflectionTurnInFlight) return false;
 		const outcome = this.attachCurrentTurnCue(trigger, { readyForDelivery: true });
 		return outcome === "attached" || outcome === "replaced-stale";
 	}
-
-	/** Open the ONE extra provider turn a completed unit of work may buy, returning its prompt text, or `undefined` when the work bought none. A turn is bought only by a `due` cue carrying real evidence ({@link REFLECTION_TURN_WORTHY_TRIGGERS}). A cue holding nothing but `root-turn` sits and waits: it costs nothing, and it merges with whatever evidence a later turn produces. Callers MUST pair this with {@link endReflectionTurn}. */
+	/** Open the dedicated reflection turn when a `due` cue carries worthy evidence; pair with {@link endReflectionTurn}. */
 	beginDueReflectionTurn(): string | undefined {
-		if (this.reflectionTurnInFlight) return undefined;
-		if (!this.synchronizeCurrentTurnCueWithSettings()) return undefined;
+		if (this.reflectionTurnInFlight || !this.synchronizeCurrentTurnCueWithSettings()) return undefined;
 		const current = this.getCurrentTurnCueState();
 		if (current?.status !== "due") return undefined;
 		if (!current.triggers.some((trigger) => REFLECTION_TURN_WORTHY_TRIGGERS.has(trigger))) return undefined;
 		this.reflectionTurnInFlight = true;
 		return REFLECTION_TURN_PROMPT;
 	}
-
 	/** Close the dedicated reflection turn. Infallible by contract; always call it in a `finally`. */
 	endReflectionTurn(): void {
 		this.reflectionTurnInFlight = false;
 	}
-
-	/** Root-turn entrypoint: reconcile installed runtime/policy state and atomically attach any exact version claim to the same provider cue. Fail-safe state faults degrade to an ordinary root cue. Called at the START of an external root turn, so what it attaches is `pending`, not deliverable: the work this cue will ask the model to reflect on has not happened yet. `finishCurrentTurnCue` promotes it the moment that work ends. */
+	/** Start-of-root-turn entrypoint: attaches a `pending` cue promoted by `finishCurrentTurnCue` on turn end. */
 	queueExternalRootTurnCue(): ReflectionCueAttachOutcome {
 		if (!this.synchronizeCurrentTurnCueWithSettings()) return "disabled";
 		return this.attachCurrentTurnCue("root-turn", { readyForDelivery: false });
 	}
-
 	/** Preview one request-local provider-only cue, and ONLY inside the dedicated reflection turn ({@link beginDueReflectionTurn}) on a cue whose work has already ended (`due`). The reflection turn is the cue's ONLY delivery path — there is deliberately no piggyback onto an ordinary request. Every other state is invisible here, each for its own reason. A `pending` cue belongs to work still in flight; offering it would put a ~250-token MUST-protocol directive on every provider request of that run, N copies for one unit of work, asking the model to reflect on work it has not finished. A `consumed` cue was already carried by the accepted request that consumed it, so re-offering it on the reflection turn's own continuation requests would restore exactly that per-request cost. And a `due` cue outside a reflection turn is one whose work bought no extra turn (no evidence beyond `root-turn`, or the run was aborted); it waits for evidence rather than attaching itself to the next unrelated request. */
 	previewCurrentTurnCue(): CurrentTurnReflectionCuePlan | undefined {
 		const current = this.getCurrentTurnCueState();
-		if (!current || !this.isAutomaticReflectionEnabled()) return undefined;
-		if (current.status !== "due" || !this.reflectionTurnInFlight) return undefined;
-		const cueId = current.cueId;
-		const revision = current.revision;
-		const expectedStatus = current.status;
-		const expectedRunToken = current.activeRunToken;
+		if (!current || !this.isAutomaticReflectionEnabled() || current.status !== "due" || !this.reflectionTurnInFlight)
+			return undefined;
+		const { cueId, revision, status: expectedStatus, activeRunToken: expectedRunToken } = current;
 		const message: AgentMessage = {
 			role: "custom",
 			customType: CURRENT_TURN_REFLECTION_CUSTOM_TYPE,
@@ -722,7 +676,7 @@ export class ReflectionController {
 				version: 1,
 				scope: "root-completed-work",
 				automaticProviderRequests: 0,
-				cueId: current.cueId,
+				cueId,
 				triggers: current.triggers,
 			},
 			// Use cue state's `updatedAt` (not `Date.now()`) so unchanged cues stay byte-identical for prefix caching.
@@ -757,10 +711,8 @@ export class ReflectionController {
 			},
 		};
 	}
-
-	/** The authoritative end-of-work boundary, called by AgentSession at every `agent_end`. Settle an accepted claim and promote pending work to due after the terminal attempt. A retry keeps pending evidence in place and releases a consumed claim for redelivery. */
+	/** Authoritative end-of-work boundary (`agent_end`): promote pending cues, settle consumed claims, or requeue on retry. */
 	finishCurrentTurnCue(_messages: AgentMessage[], options: { willRetry: boolean }): void {
-		// The run answered its owner turn; a later run cannot treat these statements as its own request.
 		if (!options.willRetry) this.ownerEvidence.endOwnerTurn();
 		if (!this.synchronizeCurrentTurnCueWithSettings()) return;
 		const current = this.getCurrentTurnCueState();
@@ -781,9 +733,8 @@ export class ReflectionController {
 			}
 			return;
 		}
-		if (current?.status !== "consumed" || !current.activeRunToken || current.activeRunToken !== this.activeRunToken) {
+		if (current?.status !== "consumed" || !current.activeRunToken || current.activeRunToken !== this.activeRunToken)
 			return;
-		}
 		if (options.willRetry) {
 			try {
 				this.persistCurrentTurnCueState({
@@ -803,7 +754,6 @@ export class ReflectionController {
 			}
 			return;
 		}
-
 		try {
 			this.persistCurrentTurnCueState({
 				...current,
@@ -817,10 +767,8 @@ export class ReflectionController {
 				"cue-finish-failed",
 				"Automatic reflection cue completion persistence failed; any durable claim will expire safely.",
 			);
-			return;
 		}
 	}
-
 	/** Observers run only after settlement. Recheck the session between synchronous callbacks. */
 	private observeLearningDecision(
 		decision: LearningDecision,
@@ -854,11 +802,7 @@ export class ReflectionController {
 				this.deps.emitAutonomyTelemetry({
 					type: AUTONOMY_TELEMETRY_EVENT_TYPES.approvalRequest,
 					timestamp: new Date().toISOString(),
-					payload: {
-						kind: decision.kind,
-						reasonCode: decision.reasonCode,
-						layer,
-					},
+					payload: { kind: decision.kind, reasonCode: decision.reasonCode, layer },
 				});
 			} catch {
 				this.warnOnce(
@@ -868,16 +812,13 @@ export class ReflectionController {
 			}
 		}
 	}
-
 	/** Original owner text is retained before transforms and admitted only after message persistence. */
 	markOwnerInput(message: AgentMessage, originalText: string, pasted?: readonly OwnerTextRange[]): void {
 		this.ownerEvidence.markOwnerInput(message, originalText, pasted);
 	}
-
 	noteOwnerInputPersisted(message: AgentMessage, entryId: string | undefined): void {
 		this.ownerEvidence.noteOwnerInputPersisted(message, entryId);
 	}
-
 	/** The cue's bounded evidence list: the newest owner sources, by id, with a short excerpt. */
 	private describeOwnerEvidenceForCue(): string {
 		const recent = this.ownerEvidence.listOwnerEvidence().slice(-MAX_CUE_EVIDENCE_SOURCES);
@@ -892,7 +833,6 @@ export class ReflectionController {
 		});
 		return `\n- Owner evidence sources this session (cite by id; quote verbatim):\n${lines.join("\n")}`;
 	}
-
 	/** Admit cited, stated owner preferences through the existing learning gate and durable receipt owner. Current-value evidence timestamps fence superseded replays; inferred values cannot replace explicit/legacy ones. Only the successful storage receipt establishes an apply; failed commits preserve the previous evidence fence. */
 	async admitUserPreference(request: UserPreferenceAdmissionRequest): Promise<UserPreferenceAdmissionResult> {
 		const guard = this.applicationContext.getStore()?.guard ?? this.captureLearningContext();
@@ -944,22 +884,19 @@ export class ReflectionController {
 				notes.push(`${citation.source}: predates the evidence that set the current preference (replay)`);
 				continue;
 			}
-			if (!counted.some((receipt) => receipt.source === citation.source)) {
+			if (!counted.some((receipt) => receipt.source === citation.source))
 				counted.push({ source: citation.source, at: entry.createdAt });
-			}
 			if (
 				EXPLICIT_DURABLE_SIGNAL.test(location.sentence) ||
 				CORRECTION_SIGNAL.test(location.sentence) ||
 				EXPLICIT_DURABLE_SIGNAL.test(location.stated) ||
 				CORRECTION_SIGNAL.test(location.stated)
-			) {
+			)
 				explicitVerified = true;
-			} else
+			else
 				notes.push(`${citation.source}: the owner's sentence carries no explicit preference or correction wording`);
 		}
-		if (request.basis === "explicit" && this.applicationContext.getStore()?.explicit) {
-			explicitVerified = true;
-		}
+		if (request.basis === "explicit" && this.applicationContext.getStore()?.explicit) explicitVerified = true;
 		const basis: "explicit" | "inferred" = request.basis === "explicit" && explicitVerified ? "explicit" : "inferred";
 		if (request.basis === "explicit" && !explicitVerified)
 			notes.push("explicit basis unverified; treated as inferred");
@@ -980,8 +917,7 @@ export class ReflectionController {
 		const sources = supporting.map((receipt) => receipt.source);
 		const observations = sources.length;
 		const revision = (existingMeta?.revision ?? 0) + 1;
-		const subject = request.text || request.existing?.text || "";
-		const summary = `${request.action} USER preference: ${subject}`;
+		const summary = `${request.action} USER preference: ${request.text || request.existing?.text || ""}`;
 		const proposalId = `user-pref-${id}-r${revision}`;
 		const protectedExisting =
 			request.existing !== undefined && (existingMeta === undefined || existingMeta.basis === "explicit");
@@ -1017,12 +953,8 @@ export class ReflectionController {
 				confidence: policy.reflectionSourceConfidence,
 				observations,
 				contradictions: request.existing ? 1 : 0,
-				settings: {
-					...policy,
-					// An inferred pattern needs two independent owner observations, whatever the generic floor.
-					minObservations: Math.max(2, policy.minObservations),
-					requireEvidence: true,
-				},
+				// An inferred pattern needs two independent owner observations, whatever the generic floor.
+				settings: { ...policy, minObservations: Math.max(2, policy.minObservations), requireEvidence: true },
 			});
 			// The generic gate asks the operator; here an ineligible inferred write stays a durable candidate.
 			decision = { ...decision, requiresApproval: false };
@@ -1054,9 +986,11 @@ export class ReflectionController {
 		const changed = guard();
 		if (changed)
 			return { outcome: "candidate", reasonCode: changed, message: "The originating learning context changed." };
-		const auditSummary = `${summary} [${basis}; ${observations} source${observations === 1 ? "" : "s"}${
-			notes.length > 0 ? `; ${notes.join("; ")}` : ""
-		}`.slice(0, 600);
+		const auditSummary =
+			`${summary} [${basis}; ${observations} source${observations === 1 ? "" : "s"}${notes.length > 0 ? `; ${notes.join("; ")}` : ""}`.slice(
+				0,
+				600,
+			);
 		const auditId = createLearningAuditId();
 		const audit = (
 			action: "apply" | "apply_failed" | "propose",
@@ -1102,9 +1036,7 @@ export class ReflectionController {
 			return {
 				outcome: "candidate",
 				reasonCode: decision.reasonCode,
-				message: `${basis} basis, ${observations} independent owner source${observations === 1 ? "" : "s"}${
-					notes.length > 0 ? `; ${notes.join("; ")}` : ""
-				}.`,
+				message: `${basis} basis, ${observations} independent owner source${observations === 1 ? "" : "s"}${notes.length > 0 ? `; ${notes.join("; ")}` : ""}.`,
 			};
 		}
 		const ticket = this.writes.begin(guard, audit("apply", decision.reasonCode, true));
@@ -1114,7 +1046,6 @@ export class ReflectionController {
 				reasonCode: guard() ?? "learning_journal_unavailable",
 				message: "The preference was not admitted because its audit obligation could not be retained.",
 			};
-
 		// Publish once from the actual storage result; never claim apply before bytes land.
 		const reference = { id: ticket.id, data: this.writes.reference(ticket) };
 		let frozenReport: UserPreferenceCommitReport | undefined;
@@ -1129,7 +1060,6 @@ export class ReflectionController {
 		};
 		return { outcome: "apply", metadata, reasonCode: decision.reasonCode, reference, commit };
 	}
-
 	/** The same deterministic receipt builder serves live completion and storage recovery. */
 	private settleUserPreference(reference: UserPreferenceCommitReference, report: UserPreferenceCommitReport): boolean {
 		if (
@@ -1157,14 +1087,12 @@ export class ReflectionController {
 			createdAt: report.settledAt ?? planned.createdAt,
 		}));
 	}
-
 	analyzeCompletedTurn(messages: AgentMessage[]): ReflectionTurnAnalysis {
 		return analyzeReflectionTurn(
 			messages,
 			readAutoLearnPolicy(this.deps.getSettingsManager()).autoLearn.complexTaskToolCalls,
 		);
 	}
-
 	/** Run an explicit LLM completion fully ISOLATED from the main session for bounded host-owned consumers. Automatic reflection never reaches this primitive. Isolation invariants (audited by codex): builds fresh context (no main history), defaults to no tools, and sends only synthetic routing and thread identities (see {@link isolatedProviderSession}). A tool-enabled call receives only caller-owned tools and hooks, and applies a turn bound only when its owner explicitly supplies one. It cannot mutate `agent.state.messages`, append session entries, or touch the foreground tool registry. Mirrors `generateSummary()`'s one-shot mechanics otherwise. Returns the result even on an error/aborted stop reason; the explicit caller decides whether to act, and a model-level error is returned rather than thrown. */
 	async runIsolatedCompletion(opts: IsolatedCompletionOptions): Promise<IsolatedCompletionResult> {
 		const ownerId = this.deps.getSessionManager().getSessionId();
@@ -1186,19 +1114,14 @@ export class ReflectionController {
 			runtimeLease.release();
 		}
 	}
-
 	private async runIsolatedCompletionInLane(
 		opts: IsolatedCompletionOptions,
 		ownerId: string,
 	): Promise<IsolatedCompletionResult> {
-		if (opts.maxTurns !== undefined && (!Number.isSafeInteger(opts.maxTurns) || opts.maxTurns <= 0)) {
+		if (opts.maxTurns !== undefined && (!Number.isSafeInteger(opts.maxTurns) || opts.maxTurns <= 0))
 			throw new Error("runIsolatedCompletion: maxTurns must be a positive safe integer when provided");
-		}
 		const model = opts.model ?? this.deps.getModel();
-		if (!model) {
-			throw new Error("runIsolatedCompletion: no model available");
-		}
-
+		if (!model) throw new Error("runIsolatedCompletion: no model available");
 		// Track the full isolated completion (single choke point) for reload-gate draining; map op cannot throw.
 		const deregisterInFlight = registerInFlightWork(
 			this.deps.getAgentDir(),
@@ -1213,7 +1136,6 @@ export class ReflectionController {
 				messages: opts.tools !== undefined || opts.requestContext ? history : [...history, ...opts.messages],
 				tools: opts.tools ?? [],
 			};
-
 			const conversation = isolatedProviderSession(model, ownerId, opts);
 			const options: AgentStreamOptions = {
 				maxTokens: opts.maxTokens,
@@ -1225,7 +1147,6 @@ export class ReflectionController {
 				providerResponseObserver: opts.providerResponseObserver,
 				maxRetries: opts.maxRetries,
 			};
-
 			const agent = this.deps.getAgent();
 			const foregroundModel = agent.state.model;
 			const usesForegroundModel = foregroundModel?.provider === model.provider && foregroundModel.id === model.id;
@@ -1292,7 +1213,6 @@ export class ReflectionController {
 					? async (rows) => opts.mapProviderMessages!(await agent.convertToLlm(rows))
 					: agent.convertToLlm,
 			};
-
 			// Explicit tools own a child tool loop even when empty so hallucinated calls return bounded errors.
 			if (opts.tools !== undefined) {
 				const continuationState = createAgentLoopContinuationState();
@@ -1345,18 +1265,13 @@ export class ReflectionController {
 						messages: [...history, ...messages, finalizationPrompt],
 						tools: [],
 					};
-					const finalizationStream = await startAgentProviderRequest(
-						finalizationContext,
-						loopConfig,
-						opts.signal,
-						agent.streamFn,
-					);
-					finalAssistant = await finalizationStream.result();
+					finalAssistant = await (
+						await startAgentProviderRequest(finalizationContext, loopConfig, opts.signal, agent.streamFn)
+					).result();
 					await opts.onMessage?.(finalAssistant);
 					assistantMessages.push(finalAssistant);
 					messages.push(finalizationPrompt, finalAssistant);
 				}
-
 				const usage = combineUsage(...assistantMessages.map((message) => message.usage));
 				// Worker suffixes may hold kernel transient records while the isolated API stays typed as Message.
 				return {
@@ -1369,7 +1284,6 @@ export class ReflectionController {
 						: { messages: [...convertToLlm(history), ...(messages as Message[])] }),
 				};
 			}
-
 			if (opts.requestContext) {
 				// Sent verbatim (bypassing request planning), so write sealed directives here.
 				const requestContext = {
@@ -1386,9 +1300,8 @@ export class ReflectionController {
 					signal: opts.signal,
 				});
 				requestAuth.requestGuard?.(requestAuth.model, opts.signal);
-				const streamFunction = agent.streamFn ?? streamSimple;
 				const responseAccountScope = new ProviderResponseAccountScope();
-				const rawStream = await streamFunction(
+				const rawStream = await (agent.streamFn ?? streamSimple)(
 					requestAuth.model,
 					requestContext,
 					responseAccountScope.bind({
@@ -1408,8 +1321,9 @@ export class ReflectionController {
 				};
 			}
 			for (const message of opts.messages) await opts.onMessage?.(message);
-			const stream = await startAgentProviderRequest(context, loopConfig, opts.signal, agent.streamFn);
-			const result = await stream.result();
+			const result = await (
+				await startAgentProviderRequest(context, loopConfig, opts.signal, agent.streamFn)
+			).result();
 			await opts.onMessage?.(result);
 			return {
 				text: assistantResultText(result),
@@ -1422,12 +1336,10 @@ export class ReflectionController {
 			deregisterInFlight();
 		}
 	}
-
 	/** Include earlier writes even when the prompt prefix is frozen. */
 	private freshReflectionMemory(): string {
 		return this.deps.getMemoryManager().buildSystemPromptBlockFresh().trim();
 	}
-
 	/** Explicit compatibility/application seam for an owner-invoked structured reflection pass. This method can make an isolated provider request, so automatic current-turn reflection never calls it. Demand-gates (zero-I/O), applies resulting writes through the bundled `memory` tool, and accounts the explicitly requested pass through the spawned-usage surface. Returns `null` when the gate skips (or in a child session, which must not learn). The whole pass is best-effort: a model/parse error yields no writes, never throws into the caller. */
 	async runReflectionPass(input: {
 		signals: DemandSignals;
@@ -1457,7 +1369,6 @@ export class ReflectionController {
 			if (!this.deps.standing.ownsLearning || this.deps.isDisposed()) return null;
 			const plan = decideDemand(input.signals);
 			if (plan.act === "skip") return null;
-
 			const complete = (systemPrompt: string, userPrompt: string) =>
 				this.runIsolatedCompletion({
 					systemPrompt,
@@ -1466,38 +1377,30 @@ export class ReflectionController {
 					thinkingLevel: input.thinkingLevel ?? "low",
 					maxTokens: plan.tokenBudget,
 					signal,
-					// Keep the static reflection system prompt (#33) prefix-cacheable.
 					cacheRetention: "short",
 					laneKind: "reflection",
 				});
-
 			const result = await new ReflectionEngine().reflect({
 				recentTurnText: input.recentTurnText,
 				existingMemory: this.freshReflectionMemory(),
 				plan,
 				complete,
 			});
-
 			// Bug #21: skip memory/skill writes if session disposed while completion was in flight.
 			if (this.deps.isDisposed()) return result;
-
 			await this._applyGatedWrites(result.writes, {
 				guard,
 				reportId: input.reportId,
 				explicitUserMemoryInstruction: input.explicitUserMemoryInstruction === true,
 				signal,
 			});
-
-			// Record reflection spend idempotently by reportId for footer roll-up.
-			if (result.usage.cost.total > 0 || result.usage.totalTokens > 0) {
+			if (result.usage.cost.total > 0 || result.usage.totalTokens > 0)
 				this.deps.addSpawnedUsage(result.usage, { label: "reflection", reportId: input.reportId });
-			}
 			return result;
 		} finally {
 			runtimeLease.release();
 		}
 	}
-
 	/** The single gate-and-audit path for every model-proposed durable write: reflection completions and a background learner's returned proposals both land here, so a write is decided by the learning gate, held by the skill-overlap audit when it duplicates, applied through the same owner paths, and audited with a rollback plan regardless of who proposed it. Returns one outcome per supplied write, in order. */
 	private async _applyGatedWrites(
 		writes: readonly ReflectionWrite[],
@@ -1550,14 +1453,12 @@ export class ReflectionController {
 				try {
 					observations = observationStore.increment(observationKey(proposal.layer, proposal.summary));
 				} catch {
-					// On store failure, fall back to count 1 (keeps gate proposal-first instead of crashing).
 					observations = 1;
 				}
 			}
 			const explicitUserMemoryWrite =
 				context.explicitUserMemoryInstruction &&
 				(write.kind === "memory_add" || write.kind === "memory_replace" || write.kind === "memory_remove");
-			// Promote repeatable procedures as SKILL.md (overlap-audited) only when "skill" is allowed.
 			const ownerExcludedSkillLayer =
 				policy.enabled && policy.autoApplyEnabled && !policy.allowedAutoApplyLayers.includes("skill");
 			const additiveSkillPromotion = write.kind === "promote_skill" && !ownerExcludedSkillLayer;
@@ -1604,7 +1505,6 @@ export class ReflectionController {
 					requiresApproval: false,
 				};
 			}
-
 			// Auto-promoted skills must pass the same skill_audit overlap check as `skillify`.
 			let skillPromotionBlock =
 				write.kind === "promote_skill" && decision.kind === "apply"
@@ -1677,7 +1577,6 @@ export class ReflectionController {
 				});
 				continue;
 			}
-
 			// Record actual write outcome (`details.success`), not gate decision, so refused writes don't get phantom apply audits.
 			const applyResult =
 				apply && prepared
@@ -1729,7 +1628,6 @@ export class ReflectionController {
 		}
 		return outcomes;
 	}
-
 	/** Apply a background learner's returned durable-write proposals. The learner process is a read-only worker; its output is untrusted, so each entry is re-validated by the same bounded parser reflection uses, then decided and audited by the same gate under `auto-learn-<runId>` attribution. An entry without an `outcome` was refused by the validator and is reported, never silently dropped. */
 	async applyLearnerWrites(
 		rawWrites: readonly unknown[],
@@ -1761,13 +1659,11 @@ export class ReflectionController {
 				fromLearner: true,
 			},
 		);
-		for (const [position, entry] of accepted.entries()) {
+		for (const [position, entry] of accepted.entries())
 			entries.push({ index: entry.index, outcome: outcomes[position] });
-		}
 		entries.sort((a, b) => a.index - b.index);
 		return { applied: true, entries };
 	}
-
 	readonly migrateOwnerPreferenceProofs = createOwnerPreferenceProofMigration({
 		audits: () => getLearningAuditSnapshots(this.deps.getSessionManager().getBranch()),
 		originals: () => this.ownerEvidence.listOwnerEvidence(),
@@ -1776,12 +1672,10 @@ export class ReflectionController {
 		this.writes.recover();
 		return getLearningAuditSnapshots(this.deps.getSessionManager().getEntries());
 	}
-
 	/** Roll back one applied durable learning change by executing the inverse operation recorded in its audit record (memory ops run through the same bundled memory-tool path as the original apply; promoted skills are archived). Appends a linked "rollback" audit record on success so the change history stays complete. Concurrent requests share the inverse operation; a stored rollback receipt prevents later replay. An inverse whose receipt failed remains uncertain. */
 	rollbackLearningWrite(auditId: string): Promise<{ ok: boolean; reason: string }> {
 		return this.rollbacks.rollback(auditId);
 	}
-
 	/** Apply one reflection write through the bundled `memory` tool. `memory_replace`/`memory_remove` don't carry a target file, so we try MEMORY.md first and fall back to USER.md when the substring isn't found there. Never throws (reflection must never break a turn); returns whether the write actually applied so callers that MUST know — rollback's once-only accounting — can react instead of recording a success that never happened. */
 	private _applyReflectionWrite(
 		write: PreparedWrite,
@@ -1793,7 +1687,6 @@ export class ReflectionController {
 			this._executeReflectionWrite(write, signal, explicit, guard),
 		);
 	}
-
 	private async _executeReflectionWrite(
 		write: PreparedWrite,
 		signal?: AbortSignal,
@@ -1818,7 +1711,6 @@ export class ReflectionController {
 			}
 			return promoted;
 		}
-
 		type MemResult = {
 			details?: { success?: boolean; error?: string; warning?: string; partial?: boolean; outcomeUnknown?: boolean };
 		};
@@ -1859,7 +1751,6 @@ export class ReflectionController {
 			.find((t) => t.name === "memory");
 		const exec = memTool?.execute as unknown as MemExec | undefined;
 		if (!exec) return { applied: false };
-
 		const run = async (params: Parameters<MemExec>[1]): Promise<MemResult> => {
 			if (guard?.() || signal?.aborted)
 				return { details: { success: false, error: "Learning context changed or interrupted" } };
@@ -1867,14 +1758,14 @@ export class ReflectionController {
 			if (result.details?.warning) this.warnOnce("reflection-memory-write-warning", result.details.warning);
 			return result;
 		};
-
+		const basis: "explicit" | "inferred" = explicit ? "explicit" : "inferred";
 		if (write.kind === "memory_add") {
 			try {
 				const res = await run({
 					action: "add",
 					target: write.section === "USER" ? "user" : "memory",
 					content: write.text,
-					basis: explicit ? "explicit" : "inferred",
+					basis,
 				});
 				if (res.details?.partial || res.details?.outcomeUnknown) return incomplete(res.details);
 				return { applied: res?.details?.success === true };
@@ -1882,34 +1773,16 @@ export class ReflectionController {
 				return incompleteError(error);
 			}
 		}
-
 		// Honor explicit section, else try MEMORY.md then USER.md; only "not found" falls through (never budget/drift errors).
-		const basis: "explicit" | "inferred" = explicit ? "explicit" : "inferred";
-		const section =
-			write.kind === "memory_remove" || write.kind === "memory_replace"
-				? "section" in write
-					? write.section
-					: undefined
-				: undefined;
+		const section = "section" in write ? write.section : undefined;
 		const targets: ReadonlyArray<"project" | "memory" | "user"> =
 			section === "USER" ? ["user"] : section === "MEMORY" ? ["memory"] : ["memory", "user"];
 		for (const target of targets) {
 			try {
 				const params =
 					write.kind === "memory_replace"
-						? {
-								action: "replace",
-								target,
-								oldContent: write.target,
-								content: write.text,
-								basis,
-							}
-						: {
-								action: "remove",
-								target,
-								oldContent: write.target,
-								basis,
-							};
+						? { action: "replace", target, oldContent: write.target, content: write.text, basis }
+						: { action: "remove", target, oldContent: write.target, basis };
 				const res = await run(params);
 				if (res.details?.partial || res.details?.outcomeUnknown) return incomplete(res.details);
 				if (res?.details?.success === true) {
@@ -1930,7 +1803,6 @@ export class ReflectionController {
 					};
 				}
 				if (!/not found/i.test(String(res?.details?.error ?? ""))) return { applied: false }; // real failure
-				// substring simply absent from this file — try the next target
 			} catch (error) {
 				// An exception is not proof of absence; never mutate a second target after it.
 				return incompleteError(error);
@@ -1939,42 +1811,37 @@ export class ReflectionController {
 		return { applied: false };
 	}
 
-	/** The same skill_audit overlap check the model-invoked `skillify` tool enforces (tools/skillify.ts → tools/skill-audit.ts's `runSkillAudit`), run before an AUTOMATIC promotion so the reflection engine can never silently write a near-duplicate SKILL.md. Reuses the audit seam unchanged (never duplicated) against the same already-loaded skills universe skillify compares a draft against. Returns a block reason when the draft overlaps an existing skill above the audit's own similarity threshold, or when the audit itself fails (the promotion is held, not written unaudited); undefined when clear to promote. Never throws — mirrors every other best-effort check in this file. */
+	/** Run skill_audit before automatic promotion to block draft security issues, overlaps, or audit failures. */
 	private _checkSkillPromotionOverlap(write: {
 		name: string;
 		description: string;
 		body: string;
 	}): { reasonCode: string; note: string } | undefined {
+		const hold = (note: string) => ({ reasonCode: SKILL_AUDIT_UNAVAILABLE_REASON_CODE, note });
 		try {
-			const cwd = this.deps.getCwd?.() ?? process.cwd();
 			const audit = runSkillAuditViaPort(
-				cwd,
+				this.deps.getCwd?.() ?? process.cwd(),
 				write,
 				this.deps.getSkillsForAudit?.(),
 				undefined,
 				DEFAULT_BOUNDED_SKILL_AUDIT_LIMITS,
 			);
-			if (audit.truncated) {
-				return {
-					reasonCode: SKILL_AUDIT_UNAVAILABLE_REASON_CODE,
-					note: "skill overlap audit exceeded its bounded universe; promotion held rather than written unaudited",
-				};
-			}
+			if (audit.truncated)
+				return hold(
+					"skill overlap audit exceeded its bounded universe; promotion held rather than written unaudited",
+				);
+			const draftWarn = audit.compartmentWarnings.find((w) => w.path === "[draft]");
+			if (draftWarn) return hold(`draft skill failed security check: ${draftWarn.reason}`);
 			const overlap = audit.nearDuplicates.find((d) => d.a === "[draft]" || d.b === "[draft]");
 			if (!overlap) return undefined;
 			const otherPath = overlap.a === "[draft]" ? overlap.b : overlap.a;
-			// Read frontmatter name because every skill file is literally named "SKILL.md".
 			const otherName = audit.skills.find((s) => s.path === otherPath)?.name ?? otherPath;
 			return {
 				reasonCode: SKILL_OVERLAP_CONSOLIDATION_REASON_CODE,
 				note: `overlaps existing skill "${otherName}" (${(overlap.similarity * 100).toFixed(0)}% similar) — consolidation proposed instead of a duplicate write`,
 			};
 		} catch {
-			// On audit failure, hold the promotion and record why rather than throwing or writing unaudited.
-			return {
-				reasonCode: SKILL_AUDIT_UNAVAILABLE_REASON_CODE,
-				note: "skill overlap audit failed; promotion held rather than written unaudited",
-			};
+			return hold("skill overlap audit failed; promotion held rather than written unaudited");
 		}
 	}
 }

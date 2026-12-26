@@ -26,7 +26,7 @@ export async function runGradedTask({ task, turn, assess, maxCorrections, observ
 	}
 }
 
-export function summarizeCaseReliability(planned, byId) {
+export function summarizeCaseReliability(planned, byId, complete = true) {
 	const grouped = new Map();
 	for (const trial of planned) {
 		let bucket = grouped.get(trial.caseId);
@@ -39,15 +39,17 @@ export function summarizeCaseReliability(planned, byId) {
 	const byCase = {};
 	let caseCount = 0;
 	let completeCaseCount = 0;
+	let settledPassAtK = 0;
 	let casesWithAnyAccepted = 0;
+	let settledPassAllK = 0;
 	let casesWithAllAccepted = 0;
 	for (const [caseId, trials] of grouped) {
 		const finishedRows = trials.map((p) => byId.get(p.id)).filter(Boolean);
 		const plannedCount = trials.length;
 		const finishedCount = finishedRows.length;
 		const acceptedCount = finishedRows.filter((r) => r.status === "accepted").length;
-		const passAtK = finishedCount > 0 ? acceptedCount > 0 : null;
-		const passAllK = finishedCount === plannedCount && plannedCount > 0 ? acceptedCount === plannedCount : null;
+		const passAtK = acceptedCount > 0 ? true : finishedCount === plannedCount && plannedCount > 0 ? false : null;
+		const passAllK = finishedCount > acceptedCount ? false : finishedCount === plannedCount && plannedCount > 0 ? true : null;
 		byCase[caseId] = {
 			planned: plannedCount,
 			finished: finishedCount,
@@ -55,25 +57,27 @@ export function summarizeCaseReliability(planned, byId) {
 			passAtK,
 			passAllK,
 		};
-		if (finishedCount >= 1) {
-			caseCount++;
+		if (finishedCount >= 1) caseCount++;
+		if (finishedCount === plannedCount && plannedCount > 0) completeCaseCount++;
+		if (passAtK !== null) {
+			settledPassAtK++;
 			if (passAtK) casesWithAnyAccepted++;
 		}
-		if (finishedCount === plannedCount && plannedCount > 0) {
-			completeCaseCount++;
+		if (passAllK !== null) {
+			settledPassAllK++;
 			if (passAllK) casesWithAllAccepted++;
 		}
 	}
 	return {
 		caseCount,
 		completeCaseCount,
-		passAtK: caseCount > 0 ? casesWithAnyAccepted / caseCount : null,
-		passAllK: completeCaseCount > 0 ? casesWithAllAccepted / completeCaseCount : null,
+		passAtK: complete && settledPassAtK > 0 ? casesWithAnyAccepted / settledPassAtK : null,
+		passAllK: complete && settledPassAllK > 0 ? casesWithAllAccepted / settledPassAllK : null,
 		byCase,
 	};
 }
 
-function summarizePairedOutcomes(pairs) {
+function summarizePairedOutcomes(pairs, names) {
 	let candidateWins = 0;
 	let baselineWins = 0;
 	let ties = 0;
@@ -87,6 +91,7 @@ function summarizePairedOutcomes(pairs) {
 		} else ties++;
 	}
 	return {
+		arms: { baseline: names[0], candidate: names[1] },
 		compared: pairs.length,
 		candidateWins,
 		baselineWins,
@@ -103,7 +108,7 @@ function summarizeArm(planned, byId, studyComplete = true) {
 	const knownCostUsd = measured.reduce((sum, r) => sum + r.costUsd, 0);
 	const durationMs = finished.reduce((sum, r) => sum + r.elapsedMs, 0);
 	const complete = studyComplete && finished.length === planned.length;
-	const caseReliability = summarizeCaseReliability(planned, byId);
+	const caseReliability = summarizeCaseReliability(planned, byId, studyComplete);
 	return {
 		planned: planned.length,
 		finished: finished.length,
@@ -181,7 +186,7 @@ export function summarize(plan, rows) {
 		});
 	}
 	const complete = plan.every((p) => byId.has(p.id));
-	const pairedSummary = summarizePairedOutcomes(pairs);
+	const pairedSummary = summarizePairedOutcomes(pairs, names);
 	if (names[0] === "baseline") return { complete, arms, pairs, pairedSummary, trials: rows };
 	// Routes are selected after assignment. Cohorts describe observed routing, not its causal benefit.
 	// Until the study finishes, pending automatic arms could change any cohort's membership.

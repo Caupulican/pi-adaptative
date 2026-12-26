@@ -936,7 +936,7 @@ it("skips automatic ranking on bare chat, throttles actionable refreshes, and ar
 		expect(refreshSkills).not.toHaveBeenCalled();
 		expect(discovery.previewSkillHeaders()).toEqual([]);
 
-		await discovery.discoverTopK("assess the cluster rollout");
+		await discovery.discoverTopK("inspect the cluster topology");
 		expect(evaluate).toHaveBeenCalledTimes(1);
 		expect(refreshSkills).toHaveBeenCalledTimes(1);
 		nowMs += 1_000;
@@ -961,23 +961,28 @@ it("ranks skills with BM25F, camelCase/snake_case splitting, safe morphology, an
 		writeSkill(root, "webhook-logs", "Webhook delivery logs and audit helper.");
 		writeSkill(root, "debug-traces", "Inspect runtime debug traces and stack frames.");
 		writeSkill(root, "release-cutover", "Coordinate production release cutover windows.");
+		writeSkill(root, "cluster-rollouts", "Manage cluster rollouts safely.");
+		writeSkill(root, "policy-guard", "Enforce security policy compliance rules.");
 		writeSkill(root, "cache-workflow", "Cache deployment helper.", 'triggers: ["deploy cache"]\n');
 		const { skills } = loadSkillsFromDir({ dir: root, source: "user" });
 		const vault = new SkillVaultController({ getSkills: () => skills });
 
-		// camelCase and snake_case splitting
+		// camelCase and snake_case splitting, without cache collision against lowercase unsplit form
 		expect((await vault.search("paymentWebhook")).candidates[0]?.name).toBe("payment-webhooks");
+		expect((await vault.search("paymentwebhook")).candidates).toEqual([]);
 		expect((await vault.search("payment_webhooks")).candidates[0]?.name).toBe("payment-webhooks");
 
 		// IDF ranks rare domain term ("stripe") above common term ("webhook")
 		expect((await vault.search("webhook stripe")).candidates[0]?.name).toBe("payment-webhooks");
 
-		// Safe morphological prefix fallback (>= 5 chars, length diff <= 4)
+		// Safe morphological stem fallback (no cross-stem false match like "police" -> "policy")
 		expect((await vault.search("debugging")).candidates[0]?.name).toBe("debug-traces");
 		expect((await vault.search("releases")).candidates[0]?.name).toBe("release-cutover");
+		expect((await vault.search("rollout")).candidates[0]?.name).toBe("cluster-rollouts");
+		expect((await vault.search("police")).candidates).toEqual([]);
 		expect((await vault.search("art")).candidates).toEqual([]);
 
-		// Example mentions suppress opt-in triggers
+		// Example mentions (including quoted/backticked) suppress opt-in triggers
 		const makeDiscovery = () =>
 			new SkillDiscovery({
 				getEligibleSkills: () => skills,
@@ -985,10 +990,21 @@ it("ranks skills with BM25F, camelCase/snake_case splitting, safe morphology, an
 				workPathsRevision: () => 0,
 				now: Date.now,
 			});
-		for (const prompt of ["e.g. deploy cache", "for example, deploy cache", "por exemplo, deploy cache"]) {
+		for (const prompt of [
+			"e.g. deploy cache",
+			"e.g. `deploy cache`",
+			"for example, deploy cache",
+			"for example, 'deploy cache'",
+			"por exemplo, deploy cache",
+		]) {
 			const headers = await makeDiscovery().discoverTopK(prompt);
 			expect(headers.some((h) => h.name === "cache-workflow")).toBe(false);
 		}
+		expect(
+			(await makeDiscovery().discoverTopK("e.g. `foo`; please deploy cache")).some(
+				(h) => h.name === "cache-workflow",
+			),
+		).toBe(true);
 		expect((await makeDiscovery().discoverTopK("please deploy cache")).some((h) => h.name === "cache-workflow")).toBe(
 			true,
 		);

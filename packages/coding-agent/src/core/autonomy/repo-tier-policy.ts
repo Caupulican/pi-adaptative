@@ -1,11 +1,4 @@
-/**
- * Repo-aware Tier 1 / Tier 2 approval policy loaded from `<agentDir>/repo-tiers.json`
- * (or explicit `edge.repoTier` settings) and enforced deterministically at the tool boundary.
- *
- * Tier 1 operations remain hard-gated even when `edge.mode === "yolo"`; Tier 2 (`personal`)
- * allows reversible ordinary work (edits, builds, commits, non-force pushes) to proceed without
- * confirmation prompts.
- */
+/** Repo-aware Tier 1 / Tier 2 approval policy from `<agentDir>/repo-tiers.json` or explicit `edge.repoTier`. */
 
 import { readFileSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -16,6 +9,7 @@ import type { RepoTier, RepoTierOverride, RepoTierRule, RepoTiersManifest } from
 import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
 import { findRepositoryGitDirectory, readCommonGitDir } from "../../kernel/path-scope.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
+import { argvExecutions } from "../../kernel/tool-contracts/read-only-shell-policy.ts";
 import {
 	extractNestedExpansionScripts,
 	parseShellCompound,
@@ -48,26 +42,17 @@ import { createLocalTestExecutionChecker } from "./test-execution-guard.ts";
 export type { RepoTier, RepoTierOverride, RepoTierRule, RepoTiersManifest };
 
 const REPO_TIERS = new Set<RepoTier>(["personal", "shared", "client"]);
-
 export function isRepoTier(value: unknown): value is RepoTier {
 	return typeof value === "string" && REPO_TIERS.has(value as RepoTier);
 }
-
-interface CachedManifest {
-	readonly path: string;
-	readonly mtimeMs: number;
-	readonly size: number;
-	readonly manifest: RepoTiersManifest | undefined;
-}
-
-let cachedManifest: CachedManifest | undefined;
-
+let cachedManifest:
+	| { path: string; mtimeMs: number; size: number; manifest: RepoTiersManifest | undefined }
+	| undefined;
 function expandRepoPatternPath(pattern: string): string {
 	const t = pattern.trim();
 	if (t === "~") return normalizeSlashes(homedir());
 	return normalizeSlashes(t.startsWith("~/") || t.startsWith("~\\") ? nodePath.join(homedir(), t.slice(2)) : t);
 }
-
 function compilePatternRegex(pattern: string, isPath: boolean): RegExp {
 	let normalized = isPath ? expandRepoPatternPath(pattern) : pattern.trim();
 	const coversBase = normalized.endsWith("/**");
@@ -89,23 +74,19 @@ function compilePatternRegex(pattern: string, isPath: boolean): RegExp {
 	}
 	return new RegExp(`${regex}${coversBase ? "(?:/.*)?$" : "$"}`, "i");
 }
-
 function globMatches(pattern: string, candidate: string, isPath: boolean): boolean {
 	return compilePatternRegex(pattern, isPath).test(isPath ? normalizeSlashes(candidate) : candidate);
 }
-
 function pathPrefixMatches(basePath: string, candidatePath: string): boolean {
 	const exp = expandRepoPatternPath(basePath).replace(/\/+$/, "").toLowerCase();
 	const norm = normalizeSlashes(candidatePath).replace(/\/+$/, "").toLowerCase();
 	return norm === exp || norm.startsWith(`${exp}/`);
 }
-
 function isValidManifest(raw: unknown): raw is RepoTiersManifest {
 	if (!raw || typeof raw !== "object") return false;
 	const c = raw as Record<string, unknown>;
 	return c.schemaVersion === 1 && isRepoTier(c.defaultTier) && Array.isArray(c.rules) && Array.isArray(c.overrides);
 }
-
 /** Load and stat-cache `<agentDir>/repo-tiers.json`; returns undefined when absent or malformed. */
 export function loadRepoTiersManifest(agentDir: string): RepoTiersManifest | undefined {
 	const filePath = configFile(agentDir, REPO_TIERS_FILE_NAME);
@@ -121,7 +102,6 @@ export function loadRepoTiersManifest(agentDir: string): RepoTiersManifest | und
 		return undefined;
 	}
 }
-
 function parseRemoteUrlsFromGitConfig(configText: string): string[] {
 	const urls: string[] = [];
 	let inRemote = false;
@@ -138,7 +118,6 @@ function parseRemoteUrlsFromGitConfig(configText: string): string[] {
 	}
 	return urls;
 }
-
 /** Read git remote URLs via pure filesystem walk (supports standard repos and git worktrees). */
 export function readGitRemoteUrls(cwd: string): string[] {
 	const gitDir = findRepositoryGitDirectory(cwd, "readable")?.gitDir;
@@ -148,26 +127,25 @@ export function readGitRemoteUrls(cwd: string): string[] {
 		const common = readCommonGitDir(gitDir);
 		if (common && common !== gitDir) candidates.push(common);
 	} catch {
-		// The worktree's own config remains readable independently.
+		// Worktree config remains readable independently.
 	}
 	const urls = new Set<string>();
 	for (const dir of candidates) {
 		try {
-			for (const url of parseRemoteUrlsFromGitConfig(readFileSync(nodePath.join(dir, "config"), "utf8"))) {
+			for (const url of parseRemoteUrlsFromGitConfig(readFileSync(nodePath.join(dir, "config"), "utf8")))
 				urls.add(url);
-			}
 		} catch {
 			// Missing or unreadable config.
 		}
 	}
 	return [...urls];
 }
-
 function ruleMatches(rule: RepoTierRule, cwd: string, remotes: readonly string[]): boolean {
-	const byPath = rule.matchPaths?.some((p) => globMatches(p, cwd, true)) === true;
-	return byPath || rule.matchRemotes?.some((p) => remotes.some((r) => globMatches(p, r, false))) === true;
+	return (
+		rule.matchPaths?.some((p) => globMatches(p, cwd, true)) === true ||
+		rule.matchRemotes?.some((p) => remotes.some((r) => globMatches(p, r, false))) === true
+	);
 }
-
 /** Resolve effective repo trust tier for `cwd`, or `undefined` when unconfigured. */
 export function resolveRepoTier(input: {
 	cwd: string;
@@ -184,7 +162,6 @@ export function resolveRepoTier(input: {
 		manifest.precedence.length > 0
 			? manifest.precedence
 			: ["overrides", "client", "shared", "personal", "defaultTier"];
-
 	for (const slot of order) {
 		if (slot === "overrides") {
 			let bestMatch: { tier: RepoTier; length: number } | undefined;
@@ -203,10 +180,7 @@ export function resolveRepoTier(input: {
 	}
 	return manifest.defaultTier;
 }
-
-// ---------------------------------------------------------------------------------------------
 // Deterministic Tier 1 classification
-
 const SECRET_FILE_BASENAMES = new Set([".npmrc", ".pypirc", "auth.json", "id_rsa", "id_ed25519", "id_ecdsa"]);
 const AUTHORITY_FILENAMES = new Set(["settings.json", REPO_TIERS_FILE_NAME, "auth.json"]);
 const DEPLOY_SUBCOMMANDS_RE =
@@ -214,12 +188,24 @@ const DEPLOY_SUBCOMMANDS_RE =
 const EXTRA_GH_RO_RE =
 	/^(?:extension:browse|(?:gpg-key|org|secret|ssh-key):list|project:(?:field-list|item-list|list|view)|release:verify(?:-asset)?|ruleset:(?:check|list|view))$/;
 const GIT_TAG_READ_ONLY_RE = /^-(?:l|v|-(?:list|verify|(?:no-)?(?:contains|merged)|points-at))$/;
-const GIT_VERIFY_SUBCOMMANDS = new Set(["commit", "push", "merge", "am", "rebase", "cherry-pick"]);
 const GIT_NO_VERIFY_LONG_RE = /^--no-v(?:e(?:r(?:i(?:f(?:y)?)?)?)?)?$/i;
 const GIT_HOOKS_PATH_CFG_RE = /^core\.hookspath\s*(?:=|$)/i;
+const GIT_CONFIG_PARAMS_HOOKS_RE = /(?:^|[\s'"])core\.hookspath\s*=/i;
+const GIT_CONFIG_KEY_INDEX_RE = /^GIT_CONFIG_KEY_(0|[1-9]\d*)$/;
 const GIT_GLOBAL_SKIP_OPTS = new Set(["-C", "--git-dir", "--work-tree", "--namespace", "--exec-path"]);
-const GIT_COMMIT_LONG_VALUE_RE =
-	/^--(?:message|file|re(?:use|edit)-message|template|untracked-files|gpg-sign|author|date|fixup|squash|cleanup|trailer|pathspec-from-file)$/;
+const GIT_HOOK_SPECS: Record<string, readonly [boolean, string, string, string]> = {
+	commit: [
+		true,
+		"mFCct",
+		"Su",
+		"message file reuse-message reedit-message template author date fixup squash trailer pathspec-from-file cleanup",
+	],
+	am: [true, "pC", "S", "directory exclude include whitespace patch-format quoted-cr empty"],
+	merge: [false, "mFsX", "S", "message file strategy strategy-option into-name cleanup"],
+	push: [false, "o", "", "repo receive-pack exec push-option"],
+	rebase: [false, "sXCx", "S", "onto strategy strategy-option exec empty"],
+	"cherry-pick": [false, "msX", "S", "mainline strategy strategy-option cleanup"],
+};
 const DELETE_TOOLS = new Set(["rm", "unlink", "shred", "remove-item", "ri", "del", "erase", "rd", "rmdir"]);
 
 function detectGitHookBypass(
@@ -237,29 +223,37 @@ function detectGitHookBypass(
 		else if (GIT_GLOBAL_SKIP_OPTS.has(arg)) i++;
 		if (cfg && GIT_HOOKS_PATH_CFG_RE.test(cfg.trim())) return "overrides core.hooksPath via git config flag";
 	}
-	if (/core\.hookspath/i.test(shellVars.get("GIT_CONFIG_PARAMETERS") ?? ""))
+	if (GIT_CONFIG_PARAMS_HOOKS_RE.test(shellVars.get("GIT_CONFIG_PARAMETERS") ?? ""))
 		return "overrides core.hooksPath via GIT_CONFIG_PARAMETERS";
-	for (const [k, v] of shellVars)
-		if (k.startsWith("GIT_CONFIG_KEY_") && /^core\.hookspath$/i.test(v)) return `overrides core.hooksPath via ${k}`;
-	const { subcommand, rest } = parsed;
-	if (!GIT_VERIFY_SUBCOMMANDS.has(subcommand)) return undefined;
+	const cfgCountRaw = shellVars.get("GIT_CONFIG_COUNT");
+	if (cfgCountRaw && /^\d+$/.test(cfgCountRaw)) {
+		const count = Number(cfgCountRaw);
+		for (const [k, v] of shellVars) {
+			const m = GIT_CONFIG_KEY_INDEX_RE.exec(k);
+			if (m && Number(m[1]) < count && /^core\.hookspath$/i.test(v)) return `overrides core.hooksPath via ${k}`;
+		}
+	}
+	const spec = Object.hasOwn(GIT_HOOK_SPECS, parsed.subcommand) ? GIT_HOOK_SPECS[parsed.subcommand] : undefined;
+	if (!spec) return undefined;
+	const [shortN, shortReq, shortOpt, longList] = spec;
+	const { rest } = parsed;
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i]!;
 		if (arg === "--") break;
 		if (GIT_NO_VERIFY_LONG_RE.test(arg)) return `bypasses git hooks via ${arg}`;
-		if (subcommand !== "commit") continue;
-		if (GIT_COMMIT_LONG_VALUE_RE.test(arg)) {
-			i++;
+		if (arg.startsWith("--")) {
+			if (` ${longList} `.includes(` ${arg.slice(2)} `)) i++;
 			continue;
 		}
-		if (!arg.startsWith("-") || arg.length < 2 || arg.startsWith("--")) continue;
+		if (!arg.startsWith("-") || arg.length < 2) continue;
 		for (let j = 1; j < arg.length; j++) {
 			const ch = arg[j]!;
-			if (ch === "n") return "bypasses git hooks via -n";
-			if ("mFCctuSo".includes(ch)) {
+			if (shortN && ch === "n") return "bypasses git hooks via -n";
+			if (shortReq.includes(ch)) {
 				if (j === arg.length - 1) i++;
 				break;
 			}
+			if (shortOpt.includes(ch)) break;
 		}
 	}
 	return undefined;
@@ -268,21 +262,24 @@ function detectGitHookBypass(
 function positionalArgs(argv: readonly string[]): string[] {
 	return argv.filter((token) => !token.startsWith("-"));
 }
-
 function isSecretPath(candidate: string): boolean {
 	const norm = normalizeSlashes(expandPath(candidate)).toLowerCase();
 	const base = nodePath.posix.basename(norm);
-	if (base === ".env" || base.startsWith(".env.") || SECRET_FILE_BASENAMES.has(base)) return true;
-	if (/\.(?:pem|key)$|credentials|secrets/.test(base)) return true;
-	return /\/\.(?:ssh|aws|gnupg)\//.test(norm);
+	return (
+		base === ".env" ||
+		base.startsWith(".env.") ||
+		SECRET_FILE_BASENAMES.has(base) ||
+		/\.(?:pem|key)$|credentials|secrets/.test(base) ||
+		/\/\.(?:ssh|aws|gnupg)\//.test(norm)
+	);
 }
-
 function isAuthorityPath(candidate: string, protectedWrites?: ProtectedWritePaths): boolean {
 	const norm = normalizeSlashes(expandPath(candidate));
-	if (AUTHORITY_FILENAMES.has(nodePath.posix.basename(norm).toLowerCase())) return true;
-	return protectedWrites?.harness.some((p) => normalizeSlashes(p) === norm) === true;
+	return (
+		AUTHORITY_FILENAMES.has(nodePath.posix.basename(norm).toLowerCase()) ||
+		protectedWrites?.harness.some((p) => normalizeSlashes(p) === norm) === true
+	);
 }
-
 function isGitWorktreeDiscard(subcommand: string, rest: readonly string[]): boolean {
 	const options = rest.filter((token) => token.startsWith("-")).map((token) => token.toLowerCase());
 	const args = positionalArgs(rest);
@@ -295,20 +292,16 @@ function isGitWorktreeDiscard(subcommand: string, rest: readonly string[]): bool
 			return rest.includes("--") || (args.length > 0 && args.every((t) => t === "."));
 		case "restore":
 			return args.length > 0 && !options.some((opt) => opt === "--staged" || opt === "-s");
-		case "stash": {
-			const verb = args[0]?.toLowerCase() ?? "push";
-			return verb === "push" || verb === "save" || verb === "drop" || verb === "clear";
-		}
+		case "stash":
+			return ["push", "save", "drop", "clear"].includes(args[0]?.toLowerCase() ?? "push");
 		default:
 			return false;
 	}
 }
-
 const REBUILDABLE_CACHE_RE = /^(?:__pycache__|\.(?:pytest_cache|mypy_cache|ruff_cache|vitest|turbo|next|nuxt))$/;
 const SHELL_VAR_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
 const SHELL_VAR_REF_RE = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))/g;
 const MAX_SHELL_COMPOUND_DEPTH = 6;
-
 function expandShellVars(raw: string, vars: ReadonlyMap<string, string>, depth = 0): string {
 	if (depth > 4) return raw;
 	return raw.replace(SHELL_VAR_REF_RE, (full, braced?: string, fallback?: string, plain?: string) => {
@@ -318,14 +311,11 @@ function expandShellVars(raw: string, vars: ReadonlyMap<string, string>, depth =
 		if (key === "TMPDIR" || key === "TMP" || key === "TEMP") {
 			const envVal = process.env[key];
 			if (envVal) return envVal;
-			if (fallback !== undefined) return expandShellVars(fallback, vars, depth + 1);
-			return tmpdir();
+			return fallback !== undefined ? expandShellVars(fallback, vars, depth + 1) : tmpdir();
 		}
-		if (fallback !== undefined) return expandShellVars(fallback, vars, depth + 1);
-		return full;
+		return fallback !== undefined ? expandShellVars(fallback, vars, depth + 1) : full;
 	});
 }
-
 function hasParentTraversal(value: string): boolean {
 	return /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(value);
 }
@@ -495,11 +485,7 @@ function classifyShellArgv(
 	return ops;
 }
 
-interface ShellWalkState {
-	cwd: string;
-	readonly vars: Map<string, string>;
-}
-
+type ShellWalkState = { cwd: string; readonly vars: Map<string, string> };
 function applyShellAssignment(
 	name: string,
 	rawValue: string,
@@ -519,6 +505,72 @@ function applyShellAssignment(
 	if (/[$`]/.test(expanded)) clear();
 	else state.vars.set(name, expanded);
 }
+function splitShellPrefix(words: readonly string[]) {
+	const prefix: Array<[string, string]> = [];
+	let i = 0;
+	for (; i < words.length; i++) {
+		const assign = SHELL_VAR_ASSIGN_RE.exec(words[i]!);
+		if (!assign) break;
+		prefix.push([assign[1]!, assign[2]!]);
+	}
+	return { prefix, seg: words.slice(i) };
+}
+function peelEnvPrefix(argv: readonly string[], baseVars: ReadonlyMap<string, string>) {
+	let cur = argv;
+	let vars: Map<string, string> | undefined;
+	while (cur.length > 0 && commandBasename(cur[0]!) === "env") {
+		const next = new Map(vars ?? baseVars);
+		let i = 1;
+		for (; i < cur.length; i++) {
+			const a = cur[i]!;
+			if (a === "--") {
+				i++;
+				break;
+			}
+			if (a === "-" || a === "-i" || a === "--ignore-environment") next.clear();
+			else if (a === "-C" || a === "--chdir") i++;
+			else if (a.startsWith("--chdir=")) continue;
+			else if (a === "-u" || a === "--unset") next.delete(cur[++i] ?? "");
+			else if (a.startsWith("--unset=")) next.delete(a.slice(8));
+			else if (a.startsWith("-")) return undefined;
+			else {
+				const m = SHELL_VAR_ASSIGN_RE.exec(a);
+				if (!m) break;
+				next.set(m[1]!, m[2]!);
+			}
+		}
+		if (i >= cur.length) return undefined;
+		cur = cur.slice(i);
+		vars = next;
+	}
+	return vars ? { argv: cur, vars } : undefined;
+}
+function classifyEffectiveCommand(
+	seg: readonly string[],
+	cwd: string,
+	scopeCwd: string,
+	repoTier: RepoTier,
+	scratchDirs: readonly string[],
+	baseVars: ReadonlyMap<string, string>,
+): EdgeOperation[] {
+	const ops: EdgeOperation[] = [];
+	const seen = new Set<string>();
+	const run = (argv: readonly string[], vars: ReadonlyMap<string, string>, force = false) => {
+		const key = argv.join("\0");
+		if (argv.length === 0 || (!force && seen.has(key))) return;
+		seen.add(key);
+		ops.push(...classifyShellArgv(argv, cwd, scopeCwd, repoTier, scratchDirs, vars));
+	};
+	const top = peelEnvPrefix(seg, baseVars);
+	const root = top?.argv ?? seg;
+	const vars = top?.vars ?? baseVars;
+	for (const inv of argvExecutions(root).invocations) {
+		const p = peelEnvPrefix(inv, vars);
+		run(p?.argv ?? inv, p?.vars ?? vars, Boolean(p));
+	}
+	run(root, vars);
+	return ops;
+}
 
 function classifyPosixCommand(
 	cmd: string,
@@ -535,39 +587,26 @@ function classifyPosixCommand(
 	const ops: EdgeOperation[] = [];
 	const inspectToken = (token: ShellToken | undefined, localState: ShellWalkState): void => {
 		if (!token?.expansions?.length) return;
-		const nested = extractNestedExpansionScripts(token.expansions);
-		for (const script of nested.scripts) {
-			const nestedState: ShellWalkState = { cwd: localState.cwd, vars: new Map(localState.vars) };
-			const nestedOps = classifyPosixCommand(script, nestedState, scopeCwd, repoTier, scratchDirs, depth + 1);
+		for (const script of extractNestedExpansionScripts(token.expansions).scripts) {
+			const ns: ShellWalkState = { cwd: localState.cwd, vars: new Map(localState.vars) };
+			const nestedOps = classifyPosixCommand(script, ns, scopeCwd, repoTier, scratchDirs, depth + 1);
 			if (nestedOps) ops.push(...nestedOps);
 			else {
 				const lexed = lexShellCommand(script);
 				if (lexed.ok)
-					for (const seg of lexed.segments)
-						ops.push(
-							...classifyShellArgv(seg, nestedState.cwd, scopeCwd, repoTier, scratchDirs, nestedState.vars),
-						);
+					for (const s of lexed.segments)
+						ops.push(...classifyEffectiveCommand(s, ns.cwd, scopeCwd, repoTier, scratchDirs, ns.vars));
 			}
 		}
 	};
 
-	const splitPrefix = (words: readonly string[]) => {
-		const prefix: Array<[string, string]> = [];
-		let i = 0;
-		for (; i < words.length; i++) {
-			const assign = SHELL_VAR_ASSIGN_RE.exec(words[i]!);
-			if (!assign) break;
-			prefix.push([assign[1]!, assign[2]!]);
-		}
-		return { prefix, seg: words.slice(i) };
-	};
 	const handleSimple = (
 		words: readonly string[],
 		targetState: ShellWalkState,
 		touched: Set<string> | undefined,
 		allowUnset: boolean,
 	): void => {
-		const { prefix, seg } = splitPrefix(words);
+		const { prefix, seg } = splitShellPrefix(words);
 		if (seg.length === 0) {
 			for (const [k, v] of prefix) applyShellAssignment(k, v, targetState, scratchDirs, touched);
 			return;
@@ -606,7 +645,7 @@ function classifyPosixCommand(
 			targetState.cwd = /[$`]/.test(target) ? "/" : nodePath.resolve(targetState.cwd, expandPath(target));
 			return;
 		}
-		ops.push(...classifyShellArgv(seg, targetState.cwd, scopeCwd, repoTier, scratchDirs, cmdVars));
+		ops.push(...classifyEffectiveCommand(seg, targetState.cwd, scopeCwd, repoTier, scratchDirs, cmdVars));
 	};
 
 	const parsed = parseShellCompound(tokens, { allowHereDocuments: true });
@@ -653,7 +692,6 @@ function classifyPosixCommand(
 	walkNodes(parsed, state);
 	return ops;
 }
-
 function applySimpleLexedSegments(
 	segments: readonly (readonly string[])[],
 	startCwd: string,
@@ -665,24 +703,21 @@ function applySimpleLexedSegments(
 	let currentCwd = startCwd;
 	const vars = new Map<string, string>();
 	for (const rawSeg of segments) {
-		let i = 0;
-		while (i < rawSeg.length) {
-			const assign = SHELL_VAR_ASSIGN_RE.exec(rawSeg[i]!);
-			if (!assign) break;
-			vars.set(assign[1]!, expandShellVars(assign[2]!, vars));
-			i++;
-		}
-		const seg = rawSeg.slice(i);
-		if (seg.length === 0) continue;
-		const cmdName = commandBasename(seg[0]!);
-		if ((cmdName === "cd" || cmdName === "pushd" || cmdName === "chdir") && seg[1] && !seg[1].startsWith("-")) {
-			currentCwd = nodePath.resolve(currentCwd, expandPath(expandShellVars(seg[1], vars)));
+		const { prefix, seg } = splitShellPrefix(rawSeg);
+		if (seg.length === 0) {
+			for (const [k, v] of prefix) vars.set(k, expandShellVars(v, vars));
 			continue;
 		}
-		ops.push(...classifyShellArgv(seg, currentCwd, scopeCwd, repoTier, scratchDirs, vars));
+		const cmdVars = new Map(vars);
+		for (const [k, v] of prefix) cmdVars.set(k, expandShellVars(v, cmdVars));
+		const cmdName = commandBasename(seg[0]!);
+		if ((cmdName === "cd" || cmdName === "pushd" || cmdName === "chdir") && seg[1] && !seg[1].startsWith("-")) {
+			currentCwd = nodePath.resolve(currentCwd, expandPath(expandShellVars(seg[1], cmdVars)));
+			continue;
+		}
+		ops.push(...classifyEffectiveCommand(seg, currentCwd, scopeCwd, repoTier, scratchDirs, cmdVars));
 	}
 }
-
 /** Classify Tier 1 operations for a tool call under `repoTier` (`[]` for personal Tier 2 work). */
 export function classifyTier1BoundaryOperations(input: {
 	toolName: string;
@@ -729,17 +764,15 @@ export function classifyTier1BoundaryOperations(input: {
 		}
 	}
 	for (const argv of extractToolShellArgvs(name, args))
-		ops.push(...classifyShellArgv(argv, input.cwd, input.scopeCwd, input.repoTier, scratchDirs));
+		ops.push(...classifyEffectiveCommand(argv, input.cwd, input.scopeCwd, input.repoTier, scratchDirs, new Map()));
 	return ops;
 }
-
 export interface RepoTierBoundaryDeps {
 	getRepoTier?(): RepoTier | undefined;
 	getCwd(): string;
 	getAgentDir?(): string;
 	getProtectedWritePaths?(): ProtectedWritePaths;
 }
-
 export function enforceRepoTierBoundary(
 	deps: RepoTierBoundaryDeps,
 	toolName: string,
@@ -760,9 +793,7 @@ export function enforceRepoTierBoundary(
 		protectedWrites: deps.getProtectedWritePaths?.(),
 		scratchDirs: agentDir ? [nodePath.join(agentDir, "work", "scratch")] : [],
 	});
-	if (ops.length === 0) return undefined;
-	const grants = getGrants();
-	const ungranted = ops.find((op) => !isEdgeOperationGranted(op, grants));
+	const ungranted = ops.find((op) => !isEdgeOperationGranted(op, getGrants()));
 	if (!ungranted) return undefined;
 	return {
 		block: true,
@@ -770,7 +801,6 @@ export function enforceRepoTierBoundary(
 		reason: `${edgeGrantGuidance(ungranted.class)} Tier 1 gate (${repoTier} repo). Not run: ${ungranted.operation} — ${ungranted.reason} [edgeClass: ${ungranted.class}].`,
 	};
 }
-
 /** Build root + worker repo-tier and local-test-on-demand boundary gates for `SessionEdgeIntentController`. */
 export function createSessionBoundaryGates(
 	deps: {
@@ -781,46 +811,16 @@ export function createSessionBoundaryGates(
 		getSessionManager: () => SessionManager;
 	},
 	localTests: LocalTestPermission,
-): {
-	readonly edgeDeps: {
-		getRepoTier: () => RepoTier | undefined;
-		getAgentDir: () => string;
-		getProtectedWritePaths: () => ProtectedWritePaths;
-	};
-	checkLocalTestExecution: (
-		toolName: string,
-		args: unknown,
-		executionCwd?: string,
-	) => BeforeToolCallResult | undefined;
-	checkWorkerBoundary: (
-		toolName: string,
-		args: unknown,
-		executionCwd: string,
-		getGrants: () => readonly EdgeGrantView[],
-		worker: WorkerTestCaller,
-	) => BeforeToolCallResult | undefined;
-} {
-	const resolveRepoTierForCwd = (cwd = deps.getCwd()): RepoTier | undefined => {
-		const explicitTier = deps.getSettingsManager().getEdgeSettings().repoTier;
-		return resolveRepoTier({ cwd, agentDir: deps.getAgentDir(), explicitTier });
-	};
+) {
+	const resolveRepoTierForCwd = (cwd = deps.getCwd()): RepoTier | undefined =>
+		resolveRepoTier({
+			cwd,
+			agentDir: deps.getAgentDir(),
+			explicitTier: deps.getSettingsManager().getEdgeSettings().repoTier,
+		});
 	const getProtectedWritePaths = (cwd = deps.getCwd()): ProtectedWritePaths =>
 		thirdPartyProtectedWritePaths(cwd, deps.getAgentDir(), deps.getSessionManager());
 	const checkLocalTestExecution = createLocalTestExecutionChecker(deps, localTests);
-	const checkRepoBoundary = (
-		toolName: string,
-		args: unknown,
-		executionCwd: string,
-		getGrants: () => readonly EdgeGrantView[],
-	): BeforeToolCallResult | undefined => {
-		const bDeps: RepoTierBoundaryDeps = {
-			getRepoTier: () => resolveRepoTierForCwd(executionCwd),
-			getCwd: () => executionCwd,
-			getAgentDir: deps.getAgentDir,
-			getProtectedWritePaths: () => getProtectedWritePaths(executionCwd),
-		};
-		return enforceRepoTierBoundary(bDeps, toolName, args, executionCwd, getGrants);
-	};
 	return {
 		edgeDeps: {
 			getRepoTier: () => resolveRepoTierForCwd(),
@@ -828,8 +828,25 @@ export function createSessionBoundaryGates(
 			getProtectedWritePaths: () => getProtectedWritePaths(),
 		},
 		checkLocalTestExecution,
-		checkWorkerBoundary: (toolName, args, executionCwd, getGrants, worker) =>
+		checkWorkerBoundary: (
+			toolName: string,
+			args: unknown,
+			executionCwd: string,
+			getGrants: () => readonly EdgeGrantView[],
+			worker: WorkerTestCaller,
+		): BeforeToolCallResult | undefined =>
 			checkLocalTestExecution(toolName, args, executionCwd, worker) ??
-			checkRepoBoundary(toolName, args, executionCwd, getGrants),
+			enforceRepoTierBoundary(
+				{
+					getRepoTier: () => resolveRepoTierForCwd(executionCwd),
+					getCwd: () => executionCwd,
+					getAgentDir: deps.getAgentDir,
+					getProtectedWritePaths: () => getProtectedWritePaths(executionCwd),
+				},
+				toolName,
+				args,
+				executionCwd,
+				getGrants,
+			),
 	};
 }

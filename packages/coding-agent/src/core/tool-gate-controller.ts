@@ -231,6 +231,7 @@ export interface ToolGateControllerDeps {
 	validateMutationAcceptance?(input: {
 		toolName: string;
 		changedFiles: readonly string[];
+		cwd?: string;
 		/** The edit's own unified patch, when the tool produced one. */
 		patch?: string;
 	}): Promise<{ blocked: boolean; explanation?: string; repairId?: string; note?: string } | undefined>;
@@ -962,11 +963,13 @@ export class ToolGateController {
 			// Evaluate project mutation-acceptance rules before accepting changed files into history.
 			if (!resolvedIsError) {
 				const changedFiles = collectMutatedPaths(toolCall.name, args);
+				const executionCwd = executionContext?.cwd ?? this.deps.getCwd();
 				if (changedFiles.length > 0 && this.deps.validateMutationAcceptance) {
 					const patch = (details as { patch?: unknown } | undefined)?.patch;
 					const verdict = await this.deps.validateMutationAcceptance({
 						toolName: toolCall.name,
 						changedFiles,
+						cwd: executionCwd,
 						...(typeof patch === "string" ? { patch } : {}),
 					});
 					if (verdict?.blocked) {
@@ -993,11 +996,11 @@ export class ToolGateController {
 				const planSteer = await this.deps.reviewPlan?.({ toolName: toolCall.name, args });
 				if (planSteer) content = [...content, { type: "text", text: planSteer }];
 				if (changedFiles.length > 0) {
-					this.deps.noteOwnedWrites?.(changedFiles, executionContext?.cwd ?? this.deps.getCwd());
+					this.deps.noteOwnedWrites?.(changedFiles, executionCwd);
 					const duplicateNote = await this.deps.reviewNewCode?.({
 						toolName: toolCall.name,
 						args,
-						cwd: executionContext?.cwd ?? this.deps.getCwd(),
+						cwd: executionCwd,
 						signal: _signal,
 					});
 					if (duplicateNote) content = [...content, { type: "text", text: duplicateNote }];
