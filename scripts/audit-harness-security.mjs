@@ -19,9 +19,9 @@ import {
 	stripInvisibleUnicode,
 } from "../packages/coding-agent/src/core/security/context-threat-scanner.ts";
 import {
+	cleanRedactBound,
 	hasCredentialLiteral,
 	hasMaskableSecretText,
-	redactTokenShapes,
 } from "../packages/coding-agent/src/core/security/secret-text.ts";
 import {
 	BoundedReadError,
@@ -30,6 +30,7 @@ import {
 	withStableFileDescriptorSync,
 } from "../packages/coding-agent/src/kernel/storage/bounded-file.ts";
 import { pathContains } from "../packages/coding-agent/src/kernel/utils/paths.ts";
+import { stripAnsi } from "../packages/coding-agent/src/utils/ansi.ts";
 
 const CONTEXT_FILES = ["AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD", "GEMINI.md", "GEMINI.MD"];
 const RESOURCE_DIRS = ["skills", "prompts", "rules"];
@@ -38,9 +39,6 @@ const MAX_FILES_PER_ROOT = 200;
 const MAX_FILE_BYTES = 256 * 1024;
 const MAX_LABEL_CHARS = 160;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:(?:[\\/]|$)/;
-// biome-ignore lint/suspicious/noControlCharactersInRegex: strip ANSI escape sequences from untrusted labels.
-const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
-const FORMAT_AND_CONTROL_RE = /[\p{Cc}\p{Cf}\p{Cs}]/gu;
 const SHELL_PIPE_AFTER_RE = /^\s*\|\s*(?:sh|bash|zsh|dash|pwsh|powershell)\b/i;
 
 const SUSPICIOUS_SCRIPT_PATTERNS = [
@@ -63,8 +61,7 @@ function isPlainObject(value) {
 }
 
 function sanitizeLabel(value) {
-	const cleaned = String(value).replace(ANSI_ESCAPE_RE, "").replace(FORMAT_AND_CONTROL_RE, "");
-	return redactTokenShapes(cleaned).slice(0, MAX_LABEL_CHARS);
+	return cleanRedactBound(stripAnsi(String(value)), MAX_LABEL_CHARS);
 }
 
 function displayPath(targetPath, cwdReal) {
@@ -573,21 +570,39 @@ function auditPackageJson(cwdReal, coverage, findings) {
 	if (isPlainObject(pkg.scripts)) {
 		for (const [name, command] of Object.entries(pkg.scripts)) {
 			if (typeof command !== "string") continue;
+			let firstAdvisory = null;
+			let emittedCritical = false;
 			for (const rule of SUSPICIOUS_SCRIPT_PATTERNS) {
-				const match = rule.pattern.exec(command);
-				if (match) {
+				const globalPattern = new RegExp(
+					rule.pattern.source,
+					rule.pattern.flags.includes("g") ? rule.pattern.flags : `${rule.pattern.flags}g`,
+				);
+				for (const match of command.matchAll(globalPattern)) {
 					const advisory = isQuotedOutputMatch(command, match.index, match.index + match[0].length);
-					findings.push({
-						severity: advisory ? "info" : "critical",
-						category: "suspicious-script",
-						...(advisory ? { confidence: "advisory" } : {}),
-						path: reportedPath,
-						detail: advisory
-							? `Script "${sanitizeLabel(name)}" mentions ${rule.label} inside a quoted echo/printf literal (command omitted).`
-							: `Script "${sanitizeLabel(name)}" matched suspicious ${rule.label} pattern (command omitted).`,
-					});
-					break;
+					if (!advisory) {
+						findings.push({
+							severity: "critical",
+							category: "suspicious-script",
+							path: reportedPath,
+							detail: `Script "${sanitizeLabel(name)}" matched suspicious ${rule.label} pattern (command omitted).`,
+						});
+						emittedCritical = true;
+						break;
+					}
+					if (!firstAdvisory) {
+						firstAdvisory = rule;
+					}
 				}
+				if (emittedCritical) break;
+			}
+			if (!emittedCritical && firstAdvisory) {
+				findings.push({
+					severity: "info",
+					category: "suspicious-script",
+					confidence: "advisory",
+					path: reportedPath,
+					detail: `Script "${sanitizeLabel(name)}" mentions ${firstAdvisory.label} inside a quoted echo/printf literal (command omitted).`,
+				});
 			}
 		}
 	}

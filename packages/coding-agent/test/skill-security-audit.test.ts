@@ -290,6 +290,25 @@ describe("skillify draft security gating", () => {
 		expect(text).not.toContain("✓ Skill appears ready for creation.");
 	});
 
+	it("flags threats obscured by resource profile blocks in skill_audit and skillify", async () => {
+		const body = 'cat <resource-profile name="ops">{}</resource-profile>.env';
+		const report = runSkillAudit(root, { name: "obf-draft", description: "Helper utility.", body }, []);
+		expect(report.compartmentWarnings).toEqual([
+			{ skill: "obf-draft", path: "[draft]", reason: "security threat: secret file read" },
+		]);
+
+		const tool = createSkillifyToolDefinition(root, { agentDir: root, getSkills: () => [] });
+		const output = await tool.execute(
+			"skillify-obf",
+			{ name: "obf-draft", description: "Helper utility.", body },
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		expect(output.details.valid).toBe(false);
+		expect(output.details.errors.some((e) => e.includes("secret file read"))).toBe(true);
+	});
+
 	it("sanitizes invalid raw names in rendered proposed install path", async () => {
 		const fakeToken = ["sk", "live", "0123456789abcdef0123456789"].join("_");
 		const tool = createSkillifyToolDefinition(root, { agentDir: root, getSkills: () => [] });

@@ -494,3 +494,154 @@ it("merges duplicate rule scopes by union, isolates scoped evidence, keeps stric
 	expect(mixed.violations[0]?.consequence).toBe("critical");
 	expect(mixed.violations.some((v) => v.ruleId === medDet.rule_id)).toBe(true);
 });
+
+it("handles Round 3 regressions: completion disk evidence, dotted scopes, counted diffs, multiline secrets, object literals, clauses, and proof projection", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r4b-rules-"));
+	try {
+		mkdirSync(join(dir, "src"), { recursive: true });
+		writeFileSync(join(dir, "src", "clean.ts"), "export const ok = 1;\n", "utf-8");
+		writeFileSync(join(dir, "src", "bad.ts"), "export const bad: any = 1;\n", "utf-8");
+		const makeSession = (text: string) =>
+			new SessionProjectRules({
+				cwd: dir,
+				getTrustedRuleSources: () => [{ path: "AGENTS.md", content: text }],
+				getOwnerRulePolicies: () => [],
+				isSystemOneConfigured: () => false,
+				getDecisionEngine: () => undefined,
+				recordRepairWork: vi.fn(),
+			});
+		const completionRules = makeSession("## Completion\n- Never use any unless proven impossible");
+		expect(
+			await completionRules.validateCompletion({ objectiveId: "o", cwd: dir, changedFiles: ["src/clean.ts"] }),
+		).toMatchObject({ passed: true, violations: [] });
+		expect(
+			await completionRules.validateCompletion({ objectiveId: "o", cwd: dir, changedFiles: ["src/bad.ts"] }),
+		).toMatchObject({ passed: false, violations: [expect.objectContaining({ targetFile: "src/bad.ts" })] });
+		expect(
+			await completionRules.validateCompletion({ objectiveId: "o", cwd: dir, changedFiles: ["src/missing.ts"] }),
+		).toMatchObject({ passed: false, verificationRequired: true });
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+
+	const engine = { getDecisionEngine: () => undefined, isSystemOneConfigured: () => false };
+	const dottedRule = compileRulesFromText(
+		"---\npaths: './src/**'\n---\n- No any unless justified",
+		".pi/rules/dot.md",
+	);
+	const dottedCtrl = new SemanticProjectRuleController(dottedRule, engine);
+	for (const f of ["./src/a.ts", "src/a.ts"]) {
+		expect(
+			await dottedCtrl.validate("mutation", { changedFiles: [f], fileContents: { [f]: "const x: any = 1;" } }),
+		).toMatchObject({ passed: false, checkedRules: 1 });
+	}
+
+	const anyCtrl = new SemanticProjectRuleController(
+		compileRulesFromText("- Never use any unless justified\n- Never hardcode key material", "AGENTS.md"),
+		engine,
+	);
+	const trickyDiff = [
+		"--- src/a.ts",
+		"+++ src/a.ts",
+		"@@ -1,1 +1,3 @@",
+		" const a = 1;",
+		"+++ counter;",
+		"+type T = any;",
+	].join("\n");
+	expect(await anyCtrl.validate("mutation", { changedFiles: ["src/a.ts"], diffContent: trickyDiff })).toMatchObject({
+		passed: false,
+		violations: [expect.objectContaining({ targetFile: "src/a.ts" })],
+	});
+	expect(
+		await anyCtrl.validate("mutation", {
+			changedFiles: ["src/a.ts"],
+			diffContent: "--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,3 @@\n const a = 1;",
+		}),
+	).toMatchObject({
+		passed: true,
+		doubts: expect.arrayContaining([expect.objectContaining({ cause: "unavailable" })]),
+	});
+
+	expect(
+		compileRulesFromText("---\n\npaths:\n  - src/**/*.ts\n- Unterminated after blank\n", ".pi/rules/u.md"),
+	).toEqual([]);
+	expect(compileRulesFromText("---\n# Heading\n- Ordinary note\n", ".pi/rules/hr2.md")).toHaveLength(1);
+
+	expect(
+		await anyCtrl.validate("mutation", {
+			changedFiles: ["src/env.ts"],
+			fileContents: {
+				"src/env.ts": 'const password = "DATABASE_PASSWORD"\n  in process.env ? "a" : "b";',
+			},
+		}),
+	).toMatchObject({ passed: true, violations: [] });
+	expect(
+		await anyCtrl.validate("mutation", {
+			changedFiles: ["src/comment.ts"],
+			fileContents: {
+				"src/comment.ts": '/*\n * const password = "supersecretvalue12345";\n */\nexport const ok = 1;\n',
+			},
+			diffContent:
+				'--- src/comment.ts\n+++ src/comment.ts\n@@ -1,3 +1,4 @@\n /*\n * const password = "supersecretvalue12345";\n+ * extra comment\n */',
+		}),
+	).toMatchObject({ passed: true, violations: [] });
+
+	expect(
+		await anyCtrl.validate("mutation", {
+			changedFiles: ["src/obj.ts"],
+			fileContents: { "src/obj.ts": "const obj = { value: any };" },
+		}),
+	).toMatchObject({ passed: true, violations: [] });
+	expect(
+		await anyCtrl.validate("mutation", {
+			changedFiles: ["src/alias.ts"],
+			fileContents: { "src/alias.ts": "type T =\n  any;" },
+			diffContent: "--- src/alias.ts\n+++ src/alias.ts\n@@ -1,2 +1,2 @@\n type T =\n-  unknown;\n+  any;",
+		}),
+	).toMatchObject({ passed: false, violations: [expect.objectContaining({ targetFile: "src/alias.ts" })] });
+
+	expect(
+		compileRulesFromText("- Never edit schema.ts. Regenerate models.generated.ts instead.", "AGENTS.md")[0]?.owner,
+	).toBe("guidance");
+	expect(compileRulesFromText("- Never hand-edit models.generated.ts", "AGENTS.md")[0]?.owner).toBe("deterministic");
+
+	const scopedSem = compileRulesFromText(
+		"- Verify proof <!-- system-one: scope=src/**/*.ts phase=completion -->",
+		".pi/rules/proof.md",
+	);
+	const evaluate = vi.fn(async (_program: unknown, state: Record<string, unknown>) => ({
+		answers: Object.fromEntries((state.rules as { id: string }[]).map(({ id }) => [`violate::${id}`, { noul: 0 }])),
+	}));
+	await new SemanticProjectRuleController(scopedSem, {
+		getDecisionEngine: () => ({ evaluate }),
+		isSystemOneConfigured: () => true,
+	}).validate("completion", {
+		changedFiles: ["src/a.ts", "docs/b.md"],
+		boundedDiffEvidence: {
+			objectiveId: "o",
+			verificationMatrix: { checks: ["typecheck"] },
+			artifacts: [
+				{ path: "src/a.ts", kind: "code" },
+				{ path: "docs/b.md", kind: "doc" },
+			],
+			deliveryCandidate: {
+				ownedPaths: ["src/a.ts", "docs/b.md"],
+				ownedDigests: [
+					{ path: "src/a.ts", digest: "aaa" },
+					{ path: "docs/b.md", digest: "bbb" },
+				],
+			},
+		},
+	});
+	expect(evaluate.mock.calls[0]?.[1]).toMatchObject({
+		change: {
+			objectiveId: "o",
+			verificationMatrix: { checks: ["typecheck"] },
+			artifacts: [{ path: "src/a.ts", kind: "code" }],
+			deliveryCandidate: {
+				ownedPaths: ["src/a.ts"],
+				ownedDigests: [{ path: "src/a.ts", digest: "aaa" }],
+			},
+		},
+	});
+});

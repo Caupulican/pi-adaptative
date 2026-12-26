@@ -85,7 +85,6 @@ export interface ResourceLoaderSettingsSource {
 	setPackages(packages: PackageSource[]): void;
 	setProjectPackages(packages: PackageSource[]): void;
 }
-
 export {
 	hasInvisibleUnicode,
 	scanContextFileThreats,
@@ -98,7 +97,6 @@ export interface ResourceExtensionPaths {
 	promptPaths?: Array<{ path: string; metadata: PathMetadata }>;
 	themePaths?: Array<{ path: string; metadata: PathMetadata }>;
 }
-
 export interface ResourceReloadOptions {
 	/** Throw instead of accepting a hot reload with extension load/conflict errors. */
 	failOnExtensionErrors?: boolean;
@@ -176,7 +174,6 @@ interface ResourceLoaderSnapshot {
 
 const WORKER_EXTENSION_CEILING_MESSAGE =
 	"Worker sessions load only passive bundled extensions and extensions their launch profile granted a tool from; this extension was not loaded.";
-
 const PROJECT_CONTEXT_FILENAMES = new Set(["agents.md", "claude.md", "gemini.md"]);
 const PROJECT_ROOT_MARKERS = [
 	".git",
@@ -188,7 +185,6 @@ const PROJECT_ROOT_MARKERS = [
 	"go.mod",
 	join(CONFIG_DIR_NAME, "settings.json"),
 ] as const;
-
 interface ResolvedPromptInput {
 	content: string | undefined;
 	blockedProjectPath: boolean;
@@ -197,7 +193,6 @@ interface ResolvedPromptInput {
 function isPathWithin(candidatePath: string, rootPath: string): boolean {
 	return getCwdRelativePath(candidatePath, rootPath) !== undefined;
 }
-
 function collectProjectInstructionRoots(cwd: string): string[] {
 	const roots = new Set<string>();
 	for (const start of [cwd, canonicalizePath(cwd)]) {
@@ -213,11 +208,9 @@ function collectProjectInstructionRoots(cwd: string): string[] {
 	}
 	return [...roots];
 }
-
 function refusedProjectInstructionMessage(path: string): string {
 	return `Project context files are disabled; refused project instruction path: ${path}`;
 }
-
 function isProjectInstructionLocation(
 	candidatePath: string,
 	cwd: string,
@@ -233,7 +226,6 @@ function isProjectInstructionLocation(
 	}
 	return false;
 }
-
 function resolvePromptInput(
 	input: string | undefined,
 	description: string,
@@ -262,7 +254,6 @@ function sanitizeContextFileContent(filePath: string, content: string): string {
 	console.error(chalk.yellow(`Warning: Blocked context file ${filePath}: ${findings.join(", ")}`));
 	return `[BLOCKED: ${filePath} contained potential prompt injection (${findings.join(", ")}). Content not loaded.]`;
 }
-
 /** Returns whether `filePath` resides directly inside `agentDir`. */
 export function isGlobalAgentsFile(
 	filePath: string,
@@ -275,7 +266,6 @@ export function isGlobalAgentsFile(
 		? fileDir.toLowerCase() === resolvedAgentDir.toLowerCase()
 		: fileDir === resolvedAgentDir;
 }
-
 function loadRawContextFilesFromDir(dir: string): Array<{ path: string; rawContent: string }> {
 	const candidates = ["AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD", "GEMINI.md", "GEMINI.MD"];
 	const files: Array<{ path: string; rawContent: string }> = [];
@@ -291,7 +281,6 @@ function loadRawContextFilesFromDir(dir: string): Array<{ path: string; rawConte
 	}
 	return files;
 }
-
 /** Discover project/agent context files with raw content (profile blocks intact, unsanitized). */
 export function loadRawProjectContextFiles(options: {
 	cwd: string;
@@ -314,7 +303,6 @@ export function loadRawProjectContextFiles(options: {
 			seen.add(key);
 			return true;
 		});
-
 	const contextFiles = readNew(resolvedAgentDir);
 	if (options.includeProject === true && options.projectTrusted !== false) {
 		const ancestorContextFiles: Array<{ path: string; rawContent: string }> = [];
@@ -331,7 +319,6 @@ export function loadRawProjectContextFiles(options: {
 	}
 	return contextFiles;
 }
-
 /** Discover project/agent context files with sanitized content (profile blocks stripped, threat-scanned). */
 export function loadProjectContextFiles(options: {
 	cwd: string;
@@ -481,20 +468,16 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.systemPromptOverride = options.systemPromptOverride;
 		this.appendSystemPromptOverride = options.appendSystemPromptOverride;
 	}
-
 	getExtensions(): LoadExtensionsResult {
 		return this.extensionsResult;
 	}
-
 	getSkills(): LoadSkillsResult {
 		return { skills: this.skills, diagnostics: this.skillDiagnostics };
 	}
-
 	/** Live profile-filtered skills; `getSkills()` returns the full set for editor/listings. */
 	getActiveSkills(): Skill[] {
 		return this.filterByProfile(this.skills, "skills", (s) => s.filePath);
 	}
-
 	/** Re-scan bundled and user skills without a full extension reload. */
 	refreshSkills(onBlocked?: ReportBlockedSkillAlias): void {
 		if (this.noSkills) return;
@@ -512,29 +495,23 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.lastSkillPaths = nextPaths;
 		this.updateSkillsFromPaths(nextPaths, undefined, onBlocked);
 	}
-
 	getPrompts(): { prompts: PromptTemplate[]; diagnostics: ResourceDiagnostic[] } {
 		return { prompts: this.prompts, diagnostics: this.promptDiagnostics };
 	}
-
 	/** Prompt templates permitted by the currently active resource profile. */
 	getActivePrompts(): PromptTemplate[] {
 		return this.filterByProfile(this.prompts, "prompts", (p) => p.filePath);
 	}
-
 	getThemes(): { themes: Theme[]; diagnostics: ResourceDiagnostic[] } {
 		return { themes: this.themes, diagnostics: this.themeDiagnostics };
 	}
-
 	/** Themes permitted by the CURRENTLY active resource profile. */
 	getActiveThemes(): Theme[] {
 		return this.filterByProfile(this.themes, "themes", (t) => t.sourcePath || undefined);
 	}
-
 	getAgentsFiles(): { agentsFiles: Array<{ path: string; content?: string }> } {
 		return { agentsFiles: this.agentsFiles };
 	}
-
 	/** Rule text from already-admitted instruction files (`agentsFiles`); does not discover new paths. */
 	getAdmittedAgentsRuleSources(): Array<{ path: string; content: string }> {
 		const sources: Array<{ path: string; content: string }> = [];
@@ -545,7 +522,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}
 		return sources;
 	}
-
 	getProjectRuleAdmission() {
 		return {
 			projectContextEnabled: !this.noContextFiles && this.settingsManager.getProjectContextFiles() === "on-demand",
@@ -553,7 +529,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 			isPathAllowed: (path: string) => this.settingsManager.isResourceAllowedByProfile("agents", path, this.cwd),
 		};
 	}
-
 	private readAdmittedAgentsContent(filePath: string): string | undefined {
 		try {
 			return sanitizeContextFileContent(filePath, readFileSync(filePath, "utf-8"));
@@ -561,33 +536,26 @@ export class DefaultResourceLoader implements ResourceLoader {
 			return undefined;
 		}
 	}
-
 	/** Warnings about context files withheld by the active profile (empty when none). */
 	getAgentsDiagnostics(): ResourceDiagnostic[] {
 		return this.agentsDiagnostics;
 	}
-
 	/** Profile-independent pre-filter path sets for the profile editor (metadata only). */
 	getDiscoverableSkillPaths(): string[] {
 		return [...this.discoverableSkillPaths];
 	}
-
 	getDiscoverablePromptPaths(): string[] {
 		return [...this.discoverablePromptPaths];
 	}
-
 	getDiscoverableAgentsFilePaths(): string[] {
 		return [...this.lastAgentsFilePaths];
 	}
-
 	getSystemPrompt(): string | undefined {
 		return this.systemPrompt;
 	}
-
 	getAppendSystemPrompt(): string[] {
 		return this.appendSystemPrompt;
 	}
-
 	/** Per-reload realpath memo to avoid redundant native calls during instruction admission (~1.8s on Windows). */
 	private canonicalInstructionPath(path: string): string {
 		const memo = this.reloadCanonicalPaths;
@@ -599,7 +567,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}
 		return canonical;
 	}
-
 	private isAlwaysTrustedInstructionLocation(candidatePath: string): boolean {
 		const canonicalCandidate = this.canonicalInstructionPath(candidatePath);
 		return this.alwaysTrustedInstructionRoots.some((root) => {
@@ -610,7 +577,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 			);
 		});
 	}
-
 	private isProjectInstructionPath(resourcePath: string): boolean {
 		if (!isLocalPath(resourcePath)) return false;
 		const resolvedCwd = resolvePath(this.cwd);
@@ -630,29 +596,23 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}
 		return false;
 	}
-
 	private isInstructionPathAdmitted(resourcePath: string, scope?: PathMetadata["scope"]): boolean {
 		if (this.settingsManager.areProjectInstructionsEnabled()) return true;
 		return scope !== "project" && !this.isProjectInstructionPath(resourcePath);
 	}
-
 	private filterInstructionPaths(paths: string[], metadataByPath?: Map<string, PathMetadata>): string[] {
 		return paths.filter((path) => this.isInstructionPathAdmitted(path, metadataByPath?.get(path)?.scope));
 	}
-
 	private blockedExtensionLoadResult(extensionPath: string): { extension: Extension | null; error: string | null } {
 		return { extension: null, error: refusedProjectInstructionMessage(extensionPath) };
 	}
-
 	private workerCeilingLoadResult(): { extension: Extension | null; error: string | null } {
 		return { extension: null, error: WORKER_EXTENSION_CEILING_MESSAGE };
 	}
-
 	/** Extension files this worker process's launch profile explicitly granted a tool from (none outside a worker). */
 	private workerGrantedExtensionPaths(): string[] {
 		return isWorkerSession() ? readWorkerExtensionToolGrants().map((grant) => grant.extensionPath) : [];
 	}
-
 	/** Tool names a worker may take from this file, or undefined to load whole; [] denies a non-granted file. */
 	private workerToolOnlyGrant(extensionPath: string): readonly string[] | undefined {
 		if (!isWorkerSession() || isWorkerSafeExtensionPath(extensionPath)) return undefined;
@@ -661,14 +621,12 @@ export class DefaultResourceLoader implements ResourceLoader {
 			.filter((grant) => canonicalizePath(grant.extensionPath) === canonical)
 			.map((grant) => grant.tool);
 	}
-
 	/** Explicitly supplied paths the project-instruction boundary refuses, so each refusal is reported, never silent. */
 	private refusedInstructionPaths(paths: string[]): string[] {
 		return paths
 			.filter((path) => !this.isInstructionPathAdmitted(path))
 			.map((path) => this.resolveResourcePath(path));
 	}
-
 	/** The configured packages' resources; a loader that installs nothing skips each package that is not installed. */
 	private async resolveConfiguredPackages(skipSettingsReload = false) {
 		if (!skipSettingsReload) await this.settingsManager.reload();
@@ -681,7 +639,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 		});
 		return { resolvedPaths, additionalExtensionPaths, cliExtensionPaths };
 	}
-
 	/** The profile editor also needs paths disabled in the active profile. */
 	async getDiscoverableExtensionPaths(): Promise<string[]> {
 		const { resolvedPaths, cliExtensionPaths } = await this.resolveConfiguredPackages();
@@ -697,18 +654,15 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}
 		return Array.from(allPaths);
 	}
-
 	/** Discover `<root>/extensions/<name>` directories across external roots (shared with profile editor). */
 	private discoverExternalExtensionPaths(): string[] {
 		return this.settingsManager
 			.getEffectiveExternalResourceRoots()
 			.flatMap((root) => this.discoverExtensionPathsInDirectory(join(root, "extensions")));
 	}
-
 	private discoverBundledExtensionPaths(): string[] {
 		return this.discoverExtensionPathsInDirectory(getBundledExtensionsDir());
 	}
-
 	private discoverExtensionPathsInDirectory(extensionsDir: string): string[] {
 		return readResourceDirectory(extensionsDir, { followSymbolicLinks: true })
 			.filter((entry) => entry.isDirectory)
@@ -720,22 +674,18 @@ export class DefaultResourceLoader implements ResourceLoader {
 					existsSync(join(entryPath, "package.json")),
 			);
 	}
-
 	private loadedExtensionIndex(extensionPath: string): number {
 		return this.extensionsResult.extensions.findIndex(
 			(ext) => ext.path === extensionPath || ext.resolvedPath === extensionPath,
 		);
 	}
-
 	getLoadedExtension(extensionPath: string): Extension | undefined {
 		return this.extensionsResult.extensions[this.loadedExtensionIndex(extensionPath)];
 	}
-
 	removeLoadedExtension(extensionPath: string): Extension | undefined {
 		const index = this.loadedExtensionIndex(extensionPath);
 		return index < 0 ? undefined : this.extensionsResult.extensions.splice(index, 1)[0];
 	}
-
 	/** Load one extension with a fresh import on the shared runtime; returns null plus error on failure. */
 	async loadSingleExtension(extensionPath: string): Promise<{ extension: Extension | null; error: string | null }> {
 		const result = await this.loadAdmittedExtension(
@@ -754,14 +704,12 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}
 		return result;
 	}
-
 	async loadIsolatedExtension(
 		extensionPath: string,
 		cwd: string,
 	): Promise<{ extension: Extension | null; error: string | null }> {
 		return this.loadAdmittedExtension(extensionPath, cwd, createEventBus(), createExtensionRuntime());
 	}
-
 	/** One fresh load behind the project-instruction boundary and the worker ceiling (a granted file loads tool-only). */
 	private async loadAdmittedExtension(
 		extensionPath: string,
@@ -779,7 +727,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 			...(toolOnly ? { toolOnly } : {}),
 		});
 	}
-
 	/** Read the live filter once per list. Built-in themes have no path and always remain available. */
 	private filterByProfile<T>(resources: T[], kind: ResourceProfileKind, pathOf: (item: T) => string | undefined): T[] {
 		const filter = this.settingsManager.getResourceProfileFilter(kind);
@@ -789,7 +736,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 			return path === undefined ? kind === "themes" : resourceProfileAllowsPath(filter, path, this.cwd);
 		});
 	}
-
 	extendResources(paths: ResourceExtensionPaths): void {
 		// Extension resources remain subject to the active profile and instruction boundary.
 		const allowPath = (entry: { path: string; metadata: PathMetadata }, kind: ResourceProfileKind): boolean =>
@@ -800,7 +746,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 			: this.normalizeExtensionPaths(paths.skillPaths ?? []).filter((e) => allowPath(e, "skills"));
 		const promptPaths = this.normalizeExtensionPaths(paths.promptPaths ?? []).filter((e) => allowPath(e, "prompts"));
 		const themePaths = this.normalizeExtensionPaths(paths.themePaths ?? []).filter((e) => allowPath(e, "themes"));
-
 		for (const entry of skillPaths)
 			this.extensionSkillSourceInfos.set(entry.path, createSyntheticSourceInfo(entry.path, entry.metadata));
 		for (const entry of promptPaths)
@@ -829,7 +774,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 			this.updateThemesFromPaths(this.lastThemePaths);
 		}
 	}
-
 	private createSnapshot(): ResourceLoaderSnapshot {
 		return {
 			extensionsResult: this.extensionsResult,
@@ -854,24 +798,20 @@ export class DefaultResourceLoader implements ResourceLoader {
 			lastThemePaths: this.lastThemePaths,
 		};
 	}
-
 	private restoreSnapshot(snapshot: ResourceLoaderSnapshot): void {
 		Object.assign(this, snapshot);
 	}
-
 	async commitReload(): Promise<void> {
 		if (!this.pendingReloadSnapshot) return;
 		await disposeExtensionEventSubscriptions(this.pendingReloadSnapshot.extensionsResult.extensions);
 		this.pendingReloadSnapshot = undefined;
 	}
-
 	async rollbackReload(): Promise<void> {
 		if (!this.pendingReloadSnapshot) return;
 		await disposeExtensionEventSubscriptions(this.extensionsResult.extensions);
 		this.restoreSnapshot(this.pendingReloadSnapshot);
 		this.pendingReloadSnapshot = undefined;
 	}
-
 	async dispose(): Promise<void> {
 		if (this.pendingReloadSnapshot) {
 			await disposeExtensionEventSubscriptions(this.pendingReloadSnapshot.extensionsResult.extensions);
@@ -880,7 +820,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 		await disposeExtensionEventSubscriptions(this.extensionsResult.extensions);
 		this.extensionsResult = { extensions: [], errors: [], runtime: createExtensionRuntime() };
 	}
-
 	async reload(options: ResourceReloadOptions = {}): Promise<void> {
 		const snapshot = this.createSnapshot();
 		this.pendingReloadSnapshot = undefined;
@@ -972,7 +911,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 				if (!metadataByPath.has(grantedPath))
 					metadataByPath.set(grantedPath, { source: "cli", scope: "temporary", origin: "top-level" });
 			const profileFilteredGrantedExtensions = workerGrantedExtensionPaths.filter(allowExtension);
-
 			const extensionPaths = this.filterInstructionPaths(
 				this.noExtensions
 					? this.mergePaths(profileFilteredCliExtensions, profileFilteredGrantedExtensions)
@@ -985,7 +923,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 						]),
 				metadataByPath,
 			);
-
 			// Workers load only passive bundled extensions (whole) and launch-granted files (tool-only); report refusals.
 			const workerCeiling = isWorkerSession();
 			const admittedExtensionPaths = workerCeiling
@@ -1023,7 +960,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 			const inlineExtensions = await this.loadExtensionFactories(extensionsResult.runtime);
 			extensionsResult.extensions.push(...inlineExtensions.extensions);
 			extensionsResult.errors.push(...inlineExtensions.errors);
-
 			this.reportExtensionConflicts(extensionsResult);
 			this.reportAdditionalPaths(
 				"Extension",
@@ -1036,7 +972,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 			if (options.failOnExtensionErrors) assertNoExtensionReloadErrors(candidate.errors, "preflight");
 			this.extensionsResult = candidate;
 			this.applyExtensionSourceInfo(this.extensionsResult.extensions, metadataByPath);
-
 			const additionalSkillPaths = this.filterInstructionPaths(this.additionalSkillPaths);
 			const collectSkills = (primary: string[]) =>
 				this.filterInstructionPaths(this.mergePaths(primary, additionalSkillPaths), metadataByPath);
@@ -1055,7 +990,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 						metadataByPath.set(targetPath, { source: "external", scope: "user", origin: "top-level" });
 					}
 				}
-
 				// Profiles can expose withheld paths to their editor. The session-wide switch above takes precedence.
 				const enabled = new Map(enabledSkillResources.map((resource) => [resource, mapSkillPath(resource)]));
 				const configured = resolvedPaths.skills
@@ -1068,7 +1002,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 			}
 			this.updateSkillsFromPaths(this.lastSkillPaths, metadataByPath);
 			this.reportAdditionalPaths("Skill", this.skillDiagnostics, additionalSkillPaths, this.additionalSkillPaths);
-
 			const collectFiles = (dir: string, suffix: string) =>
 				collectResourceFilesRecursively(dir, (entry) => entry.name.endsWith(suffix), {
 					followSymbolicLinks: true,
@@ -1097,7 +1030,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 						),
 				metadataByPath,
 			);
-
 			this.lastPromptPaths = promptPaths;
 			const discoverableResolvedPromptPaths = resolvedPaths.prompts
 				.filter((resource) => this.isInstructionPathAdmitted(resource.path, resource.metadata.scope))
@@ -1122,16 +1054,13 @@ export class DefaultResourceLoader implements ResourceLoader {
 				additionalPromptTemplatePaths,
 				this.additionalPromptTemplatePaths,
 			);
-
 			const externalThemes = externalFiles("themes");
 			const themePaths = this.noThemes
 				? this.mergePaths(cliEnabledThemes, this.additionalThemePaths)
 				: this.mergePaths([...cliEnabledThemes, ...enabledThemes, ...externalThemes], this.additionalThemePaths);
-
 			this.lastThemePaths = themePaths;
 			this.updateThemesFromPaths(themePaths, metadataByPath);
 			this.reportAdditionalPaths("Theme", this.themeDiagnostics, this.additionalThemePaths);
-
 			// Global files always load; project/ancestor files require `projectContextFiles: "on-demand"` and no `-nc`.
 			const rawAgentsFiles = loadRawProjectContextFiles({
 				cwd: this.cwd,
@@ -1173,13 +1102,11 @@ export class DefaultResourceLoader implements ResourceLoader {
 			this.agentsFiles = resolvedAgentsFiles.agentsFiles.filter(
 				(file) => file.content !== undefined || this.isInstructionPathAdmitted(file.path),
 			);
-
 			const [baseSystemPrompt] = this.resolvePromptSources(
 				"SYSTEM.md",
 				this.systemPromptSource === undefined ? undefined : [this.systemPromptSource],
 			);
 			this.systemPrompt = this.systemPromptOverride ? this.systemPromptOverride(baseSystemPrompt) : baseSystemPrompt;
-
 			const baseAppend = this.resolvePromptSources("APPEND_SYSTEM.md", this.appendSystemPromptSource);
 			this.appendSystemPrompt = this.appendSystemPromptOverride
 				? this.appendSystemPromptOverride(baseAppend)
@@ -1199,7 +1126,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 			if (this.reloadCanonicalPaths === reloadCanonicalPaths) this.reloadCanonicalPaths = undefined;
 		}
 	}
-
 	private normalizeExtensionPaths(
 		entries: Array<{ path: string; metadata: PathMetadata }>,
 	): Array<{ path: string; metadata: PathMetadata }> {
@@ -1213,7 +1139,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 			};
 		});
 	}
-
 	private updateSkillsFromPaths(
 		skillPaths: string[],
 		metadataByPath?: Map<string, PathMetadata>,
@@ -1247,7 +1172,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 			}));
 		this.skillDiagnostics = resolvedSkills.diagnostics;
 	}
-
 	private updatePromptsFromPaths(promptPaths: string[], metadataByPath?: Map<string, PathMetadata>): void {
 		const admittedPromptPaths = promptPaths.filter((path) =>
 			this.isInstructionPathAdmitted(path, metadataByPath?.get(path)?.scope),
@@ -1279,7 +1203,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}));
 		this.promptDiagnostics = resolvedPrompts.diagnostics;
 	}
-
 	private updateThemesFromPaths(themePaths: string[], metadataByPath?: Map<string, PathMetadata>): void {
 		const themesResult = this.loadThemes(themePaths);
 		const resolvedThemes = this.themesOverride ? this.themesOverride(themesResult) : themesResult;
@@ -1294,7 +1217,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 		});
 		this.themeDiagnostics = resolvedThemes.diagnostics;
 	}
-
 	private applyExtensionSourceInfo(extensions: Extension[], metadataByPath: Map<string, PathMetadata>): void {
 		for (const extension of extensions) {
 			extension.sourceInfo =
@@ -1304,7 +1226,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 			for (const tool of extension.tools.values()) tool.sourceInfo = extension.sourceInfo;
 		}
 	}
-
 	private findSourceInfoForPath(
 		resourcePath: string,
 		extraSourceInfos?: Map<string, SourceInfo>,
@@ -1326,11 +1247,9 @@ export class DefaultResourceLoader implements ResourceLoader {
 			metadataByPath?.get(normalizedResourcePath) ?? metadataByPath?.get(resourcePath) ?? enclosing(metadataByPath);
 		return metadata && createSyntheticSourceInfo(resourcePath, metadata);
 	}
-
 	private getDefaultSourceInfoForPath(filePath: string): SourceInfo {
 		const source = syntheticSourceName(filePath);
 		if (source) return { path: filePath, source, scope: "temporary", origin: "top-level" };
-
 		const normalizedPath = resolve(filePath);
 		for (const scope of ["user", "project"] as const) {
 			for (const kind of ["skills", "prompts", "themes", "extensions"] as const) {
@@ -1339,7 +1258,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 					return { path: filePath, source: "local", scope, origin: "top-level", baseDir };
 			}
 		}
-
 		return {
 			path: filePath,
 			source: "local",
@@ -1348,7 +1266,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 			baseDir: statSync(normalizedPath).isDirectory() ? normalizedPath : resolve(normalizedPath, ".."),
 		};
 	}
-
 	private mergePaths(primary: string[], additional: string[]): string[] {
 		const merged: string[] = [];
 		const seen = new Set<string>();
@@ -1361,11 +1278,9 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}
 		return merged;
 	}
-
 	private resolveResourcePath(p: string): string {
 		return resolvePath(p, this.cwd, { trim: true });
 	}
-
 	private loadThemes(paths: string[]): { themes: Theme[]; diagnostics: ResourceDiagnostic[] } {
 		const themes: Theme[] = [];
 		const diagnostics: ResourceDiagnostic[] = [];
@@ -1390,7 +1305,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 		for (const theme of themes) admitNamedResource("theme", winners, theme, diagnostics);
 		return { themes: [...winners.values()], diagnostics };
 	}
-
 	private loadThemesFromDir(dir: string, themes: Theme[], diagnostics: ResourceDiagnostic[]): void {
 		const entries = readResourceDirectory(dir, {
 			followSymbolicLinks: true,
@@ -1402,7 +1316,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 		for (const entry of entries)
 			if (entry.isFile && entry.name.endsWith(".json")) this.loadThemeFromFile(entry.path, themes, diagnostics);
 	}
-
 	private loadThemeFromFile(filePath: string, themes: Theme[], diagnostics: ResourceDiagnostic[]): void {
 		try {
 			themes.push(loadThemeFromPath(filePath));
@@ -1411,7 +1324,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 			diagnostics.push({ type: "warning", message, path: filePath });
 		}
 	}
-
 	private async loadExtensionFactories(runtime: ExtensionRuntime): Promise<{
 		extensions: Extension[];
 		errors: Array<{ path: string; error: string }>;
@@ -1435,7 +1347,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}
 		return { extensions, errors };
 	}
-
 	private resolvePromptSources(file: "SYSTEM.md" | "APPEND_SYSTEM.md", sources: string[] | undefined): string[] {
 		const append = file === "APPEND_SYSTEM.md";
 		const resolve = (input: string) =>
@@ -1459,7 +1370,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const { content } = resolve(path);
 		return content === undefined || (append && !content) ? [] : [content];
 	}
-
 	private reportAdditionalPaths(
 		label: string,
 		target: ResourceDiagnostic[] | LoadExtensionsResult,
@@ -1484,7 +1394,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 			if (!existsSync(path)) report(path);
 		}
 	}
-
 	private reportExtensionConflicts({ extensions, errors }: LoadExtensionsResult): void {
 		const owners = new Map<string, string>();
 		for (const ext of extensions) {

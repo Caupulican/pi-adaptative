@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -913,6 +913,8 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"command git commit --no-verify -m x",
 			"command -p git commit -v -n -m x",
 			'sudo git commit --no-verify -m "x"',
+			`command env -C ${outside} nice git commit -n -m x`,
+			'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0="$HOME/hooks" git commit -m x',
 			'env git commit -n -m "x"',
 			`env GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'" git commit -m "x"`,
 			`env GIT_CONFIG_PARAMETERS="'core.hooksPath'='hooks-dir'" git commit -m "x"`,
@@ -941,11 +943,39 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			`env --chdir=${outside} rm foo`,
 			`env --chdir ${outside} rm foo`,
 			`env -C ${outside} sh -c "rm foo"`,
+			`command env -C ${outside} nice rm foo`,
 		]) {
 			expect(
 				classify(command, repoCwd).map((op) => op.class),
 				command,
 			).toContain("destructive.fs");
+		}
+		expect(
+			classify("sudo git commit --no-verify -m x").some(
+				(op) => op.class === "settings.authority" && /git hooks|--no-verify/.test(op.reason),
+			),
+		).toBe(true);
+		const linkHost = mkdtempSync(join(repoCwd, ".pi-tier1-link-"));
+		const linkPath = join(linkHost, "ext");
+		try {
+			let linked = false;
+			try {
+				symlinkSync(outside, linkPath, "dir");
+				linked = true;
+			} catch (err) {
+				const code = (err as NodeJS.ErrnoException).code;
+				if (code !== "EPERM" && code !== "EACCES") throw err;
+				console.warn(`Skipping symlink test (${code})`);
+			}
+			if (linked) {
+				const linkCmd = `rm ${linkPath.replace(/\\/g, "/")}/foo`;
+				expect(
+					classify(linkCmd, repoCwd).map((op) => op.class),
+					linkCmd,
+				).toContain("destructive.fs");
+			}
+		} finally {
+			rmSync(linkHost, { recursive: true, force: true });
 		}
 
 		for (const command of [
@@ -968,6 +998,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			`GIT_CONFIG_PARAMETERS="'foo.bar=see core.hooksPath=here'" git commit -m x`,
 			`GIT_CONFIG_PARAMETERS="'foo.bar=a'\\'' core.hooksPath=b'" git commit -m x`,
 			`GIT_CONFIG_PARAMETERS="'core.hooksPath=/tmp/x'" env -i git commit -m x`,
+			`GIT_CONFIG_PARAMETERS="'core.hooksPath=/tmp/x'" command env -i sh -c 'git status'`,
 			`sh -c "GIT_CONFIG_PARAMETERS=\\"'core.hooksPath=/dev/null'\\" env -i git commit -m x"`,
 			"git commit -- -n",
 		]) {

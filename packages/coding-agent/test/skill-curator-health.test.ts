@@ -137,23 +137,35 @@ describe("SkillCurator.recordOutcome", () => {
 		}
 	});
 
-	it("defers auto-archive when .decisions.jsonl contains a malformed line", async () => {
+	it("defers auto-archive when .decisions.jsonl contains a malformed or invalid line", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "pi-skill-curator-decisions-"));
 		try {
 			const skillDir = join(dir, "stale-skill");
 			mkdirSync(skillDir, { recursive: true });
 			writeFileSync(join(skillDir, "SKILL.md"), "---\nname: stale-skill\npromoted: true\n---\nStale skill.\n");
-			writeFileSync(
-				join(dir, ".decisions.jsonl"),
-				`${JSON.stringify({ date: "2026-12-01", name: "other-skill", action: "archive", decision: "rejected" })}\n{malformed\n`,
-			);
+			const validLine = JSON.stringify({
+				date: "2026-12-01",
+				name: "other-skill",
+				action: "archive",
+				decision: "rejected",
+			});
+			const invalidLine = JSON.stringify({
+				date: "2026-12-02",
+				name: "stale-skill",
+				action: "archive",
+				decision: null,
+			});
 			const curator = new SkillCurator(dir);
-			expect(
-				curator.proposeCuration(NOW + 365 * DAY_MS, { staleDays: 30, disuseGuard: { sufficient: true } }).archive,
-			).toEqual([]);
-			expect(
-				await curator.autoArchiveStale(NOW + 365 * DAY_MS, { staleDays: 30, disuseGuard: { sufficient: true } }),
-			).toEqual([]);
+			for (const badLine of ["{malformed", invalidLine]) {
+				writeFileSync(join(dir, ".decisions.jsonl"), `${validLine}\n${badLine}\n`);
+				expect(
+					curator.proposeCuration(NOW + 365 * DAY_MS, { staleDays: 30, disuseGuard: { sufficient: true } })
+						.archive,
+				).toEqual([]);
+				expect(
+					await curator.autoArchiveStale(NOW + 365 * DAY_MS, { staleDays: 30, disuseGuard: { sufficient: true } }),
+				).toEqual([]);
+			}
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

@@ -112,6 +112,9 @@ export interface TaskPostflightRuleInput {
 	readonly taskId: string;
 	readonly cwd?: string;
 	readonly changedFiles: readonly string[];
+	readonly fileContents?: Record<string, string>;
+	readonly missingFiles?: readonly string[];
+	readonly truncatedFiles?: readonly string[];
 	readonly artifacts?: readonly unknown[];
 	readonly boundedDiffEvidence?: string | Record<string, unknown>;
 	readonly signal?: AbortSignal;
@@ -121,6 +124,9 @@ export interface CompletionRuleInput {
 	readonly objectiveId: string;
 	readonly cwd?: string;
 	readonly changedFiles: readonly string[];
+	readonly fileContents?: Record<string, string>;
+	readonly missingFiles?: readonly string[];
+	readonly truncatedFiles?: readonly string[];
 	readonly evidence?: readonly unknown[];
 	readonly boundedDiffEvidence?: string | Record<string, unknown>;
 	readonly signal?: AbortSignal;

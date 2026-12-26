@@ -3,13 +3,19 @@ import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { RULE_CONFLICT_NOTE } from "../../kernel/goal-policy-contracts.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { readBoundedTextFileSync, readFilePrefixSync } from "../../kernel/storage/bounded-file.ts";
+import {
+	FileSnapshotChangedError,
+	readFileDescriptorBoundedSync,
+	readFilePrefixSync,
+	withStableFileDescriptorSync,
+} from "../../kernel/storage/bounded-file.ts";
 import { normalizeSlashes, pathContains } from "../../kernel/utils/paths.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { scanContextFileThreats, stripInvisibleUnicode } from "../security/context-threat-scanner.ts";
 import type { OwnerRulePolicy } from "./durable-owner-rules.ts";
 import { OWNER_RULE_JUDGED_PHASES, ownerRuleToSemanticRule } from "./durable-owner-rules.ts";
 import {
+	boundedChange,
 	compileRulesFromText,
 	type ProjectRuleEngine,
 	SemanticProjectRuleController,
@@ -48,12 +54,16 @@ export interface SessionProjectRulesDeps extends ProjectRuleEngine {
 const MAX_SCOPED_RULE_SCAN = 256;
 const MAX_SCOPED_RULE_FILES = 32;
 const MAX_RULE_FILE_EVIDENCE_BYTES = 32 * 1024;
-const MAX_RULE_CHANGE_CHARS = 24 * 1024;
 
 export const PROJECT_RULE_REPAIR_CUSTOM_TYPE = "project-rule-repair-work";
 
 const isEnoent = (err: unknown): boolean =>
 	typeof err === "object" && err !== null && "code" in err && (err as { code?: unknown }).code === "ENOENT";
+
+function evidenceKey(file: string, absCwd: string): string {
+	const absolute = resolve(absCwd, file);
+	return normalizeSlashes(pathContains(absCwd, absolute) ? relative(absCwd, absolute) || file : absolute);
+}
 
 function loadScopedProjectRuleSources(cwd: string, admission: ProjectRuleAdmission | undefined): TrustedRuleSource[] {
 	if (admission?.projectContextEnabled !== true || admission.projectTrusted !== true) return [];
@@ -81,20 +91,28 @@ function loadScopedProjectRuleSources(cwd: string, admission: ProjectRuleAdmissi
 				const stat = lstatSync(filePath);
 				if (stat.isSymbolicLink() || !stat.isFile() || !pathContains(realRulesDir, realpathSync(filePath)))
 					continue;
-				const raw = readBoundedTextFileSync(filePath, MAX_RULE_FILE_EVIDENCE_BYTES, "Scoped project rule");
-				const after = lstatSync(filePath);
-				if (
-					after.isSymbolicLink() ||
-					!after.isFile() ||
-					stat.dev !== after.dev ||
-					stat.ino !== after.ino ||
-					!pathContains(realRulesDir, realpathSync(filePath))
-				) {
-					harnessLog.debug("project-rules", "skipped scoped project rule changed during read", () => ({
-						filePath,
-					}));
-					continue;
-				}
+				const raw = withStableFileDescriptorSync(filePath, "Scoped project rule", (fd, openedBefore) => {
+					const realFile = realpathSync(filePath);
+					const realStat = lstatSync(realFile);
+					if (
+						openedBefore.dev !== stat.dev ||
+						openedBefore.ino !== stat.ino ||
+						!pathContains(realRulesDir, realFile) ||
+						realStat.isSymbolicLink() ||
+						!realStat.isFile() ||
+						realStat.dev !== openedBefore.dev ||
+						realStat.ino !== openedBefore.ino
+					) {
+						throw new FileSnapshotChangedError("Scoped project rule changed while it was being opened.");
+					}
+					const buf = readFileDescriptorBoundedSync(fd, MAX_RULE_FILE_EVIDENCE_BYTES);
+					if (!buf) {
+						harnessLog.debug("project-rules", "skipped oversized scoped project rule", () => ({ filePath }));
+						return undefined;
+					}
+					return buf.toString("utf-8");
+				});
+				if (raw === undefined) continue;
 				const { cleaned } = stripInvisibleUnicode(raw);
 				if (scanContextFileThreats(cleaned, "strict").length === 0) out.push({ path: filePath, content: cleaned });
 			} catch (error) {
@@ -223,11 +241,29 @@ export class SessionProjectRules {
 	}
 
 	validateTaskPostflight(input: TaskPostflightRuleInput): Promise<RuleValidationResult> {
-		return this.evaluate("task_postflight", input);
+		return this.evaluate("task_postflight", this.withFileEvidence(input));
 	}
 
 	validateCompletion(input: CompletionRuleInput, options?: { record?: boolean }): Promise<RuleValidationResult> {
-		return this.evaluate("completion", input, options?.record);
+		return this.evaluate("completion", this.withFileEvidence(input), options?.record);
+	}
+
+	private withFileEvidence<T extends TaskPostflightRuleInput | CompletionRuleInput>(input: T): T {
+		const effectiveCwd = input.cwd ?? this.deps.cwd;
+		const absCwd = resolve(effectiveCwd);
+		const callerContents = input.fileContents ?? {};
+		const callerKeys = new Set(Object.keys(callerContents).map((f) => evidenceKey(f, absCwd)));
+		const read = this.readChangedFiles(
+			input.changedFiles.filter((f) => !callerKeys.has(evidenceKey(f, absCwd))),
+			effectiveCwd,
+		);
+		return {
+			...input,
+			cwd: effectiveCwd,
+			fileContents: { ...read.contents, ...callerContents },
+			missingFiles: [...new Set([...read.missingFiles, ...(input.missingFiles ?? [])])],
+			truncatedFiles: [...new Set([...read.truncatedFiles, ...(input.truncatedFiles ?? [])])],
+		};
 	}
 
 	private readChangedFiles(
@@ -240,7 +276,7 @@ export class SessionProjectRules {
 		const absCwd = resolve(effectiveCwd);
 		for (const file of changedFiles) {
 			const absolute = resolve(absCwd, file);
-			const key = normalizeSlashes(pathContains(absCwd, absolute) ? relative(absCwd, absolute) || file : absolute);
+			const key = evidenceKey(file, absCwd);
 			try {
 				const slice = readFilePrefixSync(absolute, MAX_RULE_FILE_EVIDENCE_BYTES, "Project rule evidence");
 				contents[key] = slice.content.toString("utf-8");
@@ -256,26 +292,4 @@ export class SessionProjectRules {
 		}
 		return { contents, missingFiles, truncatedFiles };
 	}
-}
-
-function boundedChange(
-	patch: string | undefined,
-	fileContents: Record<string, string>,
-	created: boolean,
-): Record<string, unknown> {
-	if (patch !== undefined) {
-		return { patch: patch.slice(0, MAX_RULE_CHANGE_CHARS), truncated: patch.length > MAX_RULE_CHANGE_CHARS };
-	}
-	const entries = Object.entries(fileContents);
-	let remaining = MAX_RULE_CHANGE_CHARS;
-	let truncated = false;
-	const files: { path: string; content: string }[] = [];
-	for (let i = 0; i < entries.length; i++) {
-		const [path, content] = entries[i]!;
-		const kept = content.slice(0, Math.floor(remaining / (entries.length - i)));
-		if (kept.length < content.length) truncated = true;
-		remaining -= kept.length;
-		files.push({ path, content: kept });
-	}
-	return { [created ? "createdFiles" : "filesAfterChange"]: files, truncated };
 }

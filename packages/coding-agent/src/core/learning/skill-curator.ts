@@ -222,7 +222,15 @@ export class SkillCurator {
 				const trimmed = line.trim();
 				if (!trimmed) continue;
 				const entry: unknown = JSON.parse(trimmed);
-				if (!isPlainRecord(entry) || typeof entry.name !== "string") throw new Error("invalid decision entry");
+				if (
+					!isPlainRecord(entry) ||
+					typeof entry.name !== "string" ||
+					entry.name.length === 0 ||
+					typeof entry.date !== "string" ||
+					(entry.action !== "archive" && entry.action !== "consolidate") ||
+					(entry.decision !== "applied" && entry.decision !== "rejected" && entry.decision !== "deferred")
+				)
+					throw new Error("invalid decision entry");
 				if (entry.action === "archive" && entry.decision === "rejected") rejections.add(entry.name);
 			}
 			return { ok: true, rejections };

@@ -20,6 +20,7 @@ import {
 import type { ToolDefinition } from "../extensions/types.ts";
 import { scanContextFileThreats, stripInvisibleUnicode } from "../security/context-threat-scanner.ts";
 import { cleanRedactBound } from "../security/secret-text.ts";
+import { stripResourceProfileBlocks } from "../settings/resource-profile-blocks.ts";
 import { getAgentDir } from "../storage/runtime-config.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
@@ -82,12 +83,12 @@ export function runSkillAudit(
 			: skillsResult.skills.slice(0, Math.max(0, maxSkills - (draftSkill ? 1 : 0)));
 	let truncated = sourceSkills.length < skillsResult.skills.length;
 	const compartmentWarnings: SkillAuditReport["compartmentWarnings"] = [];
-	const scanText = (skill: string, path: string, text: string): void => {
+	const scanText = (skill: string, path: string, text: string, normalizedBody?: string): void => {
 		const { cleaned, removed } = stripInvisibleUnicode(text);
 		if (removed > 0) compartmentWarnings.push({ skill, path, reason: "contains invisible/bidi Unicode characters" });
-		for (const threat of scanContextFileThreats(cleaned, "strict")) {
-			compartmentWarnings.push({ skill, path, reason: `security threat: ${threat}` });
-		}
+		const threats = new Set(scanContextFileThreats(cleaned, "strict"));
+		if (normalizedBody) for (const threat of scanContextFileThreats(normalizedBody, "strict")) threats.add(threat);
+		for (const threat of threats) compartmentWarnings.push({ skill, path, reason: `security threat: ${threat}` });
 	};
 	const skills: SkillSummary[] = sourceSkills.map((skill: Skill) => {
 		const path = redactPath?.(skill.filePath) ?? skill.filePath;
@@ -105,7 +106,8 @@ export function runSkillAudit(
 		const draftName = draftSkill.name || "draft-skill";
 		const draftDesc = draftSkill.description || "";
 		const draftBody = draftSkill.body || "";
-		scanText(draftName, "[draft]", `${draftName}\n${draftDesc}\n${draftBody}`);
+		const normalizedBody = stripInvisibleUnicode(stripResourceProfileBlocks(draftBody)).cleaned;
+		scanText(draftName, "[draft]", `${draftName}\n${draftDesc}\n${draftBody}`, normalizedBody);
 		skills.push({
 			name: draftName,
 			description: draftDesc,

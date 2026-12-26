@@ -1,5 +1,4 @@
 /** Repo-aware Tier 1 / Tier 2 approval policy from `<agentDir>/repo-tiers.json` or explicit `edge.repoTier`. */
-
 import { readFileSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import nodePath from "node:path";
@@ -7,7 +6,7 @@ import { lexShellCommand } from "../../kernel/git-shell-lexer.ts";
 import type { BeforeToolCallResult } from "../../kernel/index.ts";
 import type { RepoTier, RepoTierOverride, RepoTierRule, RepoTiersManifest } from "../../kernel/l2a-policy-ports.ts";
 import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
-import { findRepositoryGitDirectory, readCommonGitDir } from "../../kernel/path-scope.ts";
+import { findRepositoryGitDirectory, readCommonGitDir, safeRealpathSync } from "../../kernel/path-scope.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { argvExecutions } from "../../kernel/tool-contracts/read-only-shell-policy.ts";
 import {
@@ -126,17 +125,13 @@ export function readGitRemoteUrls(cwd: string): string[] {
 	try {
 		const common = readCommonGitDir(gitDir);
 		if (common && common !== gitDir) candidates.push(common);
-	} catch {
-		// Worktree config remains readable independently.
-	}
+	} catch {}
 	const urls = new Set<string>();
 	for (const dir of candidates) {
 		try {
 			for (const url of parseRemoteUrlsFromGitConfig(readFileSync(nodePath.join(dir, "config"), "utf8")))
 				urls.add(url);
-		} catch {
-			// Missing or unreadable config.
-		}
+		} catch {}
 	}
 	return [...urls];
 }
@@ -180,7 +175,6 @@ export function resolveRepoTier(input: {
 	}
 	return manifest.defaultTier;
 }
-// Deterministic Tier 1 classification
 const SECRET_FILE_BASENAMES = new Set([".npmrc", ".pypirc", "auth.json", "id_rsa", "id_ed25519", "id_ecdsa"]);
 const AUTHORITY_FILENAMES = new Set(["settings.json", REPO_TIERS_FILE_NAME, "auth.json"]);
 const DEPLOY_SUBCOMMANDS_RE =
@@ -237,7 +231,6 @@ const GIT_HOOK_SPECS: Record<string, readonly [boolean, string, string, string, 
 	],
 };
 const DELETE_TOOLS = new Set(["rm", "unlink", "shred", "remove-item", "ri", "del", "erase", "rd", "rmdir"]);
-
 function hasHooksPathConfigParam(raw: string): boolean {
 	for (let i = 0; i < raw.length; ) {
 		while (i < raw.length && /\s/.test(raw[i]!)) i++;
@@ -256,7 +249,6 @@ function hasHooksPathConfigParam(raw: string): boolean {
 	}
 	return false;
 }
-
 function detectGitHookBypass(
 	argv: readonly string[],
 	parsed: { subcommand: string; rest: string[] },
@@ -314,7 +306,6 @@ function detectGitHookBypass(
 	}
 	return undefined;
 }
-
 function positionalArgs(argv: readonly string[]): string[] {
 	return argv.filter((token) => !token.startsWith("-"));
 }
@@ -354,10 +345,18 @@ function isGitWorktreeDiscard(subcommand: string, rest: readonly string[]): bool
 			return false;
 	}
 }
+function tryRealpath(p: string): string | undefined {
+	try {
+		return safeRealpathSync(p);
+	} catch {
+		return undefined;
+	}
+}
 const REBUILDABLE_CACHE_RE = /^(?:__pycache__|\.(?:pytest_cache|mypy_cache|ruff_cache|vitest|turbo|next|nuxt))$/;
 const SHELL_VAR_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
 const SHELL_VAR_REF_RE = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))/g;
 const MAX_SHELL_COMPOUND_DEPTH = 6;
+const UNRESOLVED_SHELL_VALUE = "$__unresolved__";
 function expandShellVars(raw: string, vars: ReadonlyMap<string, string>, depth = 0): string {
 	if (depth > 4) return raw;
 	return raw.replace(SHELL_VAR_REF_RE, (full, braced?: string, fallback?: string, plain?: string) => {
@@ -375,7 +374,6 @@ function expandShellVars(raw: string, vars: ReadonlyMap<string, string>, depth =
 function hasParentTraversal(value: string): boolean {
 	return /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(value);
 }
-
 /** Strictly resolve `$(mktemp ...)` under GNU semantics; fails closed on unknown flags, unresolved vars, or `..`. */
 function resolveMktempTarget(
 	rawValue: string,
@@ -438,7 +436,6 @@ function resolveMktempTarget(
 	}
 	return nodePath.resolve(cwd, expandPath(fileName));
 }
-
 function isTempOrScratchPath(resolved: string, extraScratchDirs: readonly string[]): boolean {
 	if (nodePath.basename(resolved) === ".git") return false;
 	const parsedRoot = nodePath.parse(resolved).root;
@@ -449,7 +446,6 @@ function isTempOrScratchPath(resolved: string, extraScratchDirs: readonly string
 		return resolved !== abs && pathContains(abs, resolved);
 	});
 }
-
 function classifyShellArgv(
 	argv: readonly string[],
 	cwd: string,
@@ -466,7 +462,6 @@ function classifyShellArgv(
 	const add = (cls: EdgeOperation["class"], reason: string) =>
 		ops.push({ class: cls, operation: joined, reason: `${reason} (Tier 1)` });
 	const pos = positionalArgs(rest);
-
 	if (tool === "sudo" || (tool === "chmod" && rest.some((t) => /[augo]*\+.*s/i.test(t))))
 		add("settings.authority", "elevates OS privileges");
 	if (isPackagePublication(tool, argv, pos)) add("package.publish", "publishes a public package or image");
@@ -476,7 +471,6 @@ function classifyShellArgv(
 		add("operation.irreversible", "deploys to production");
 	if (tool === "wrangler" && rest[0] === "pages" && rest[1] === "deploy")
 		add("operation.irreversible", "deploys Cloudflare Pages");
-
 	if (tool === "gh") {
 		const [topic = "", verb = ""] = githubOperands(argv);
 		if (topic === "release" && ["create", "edit", "delete", "upload"].includes(verb))
@@ -491,7 +485,6 @@ function classifyShellArgv(
 			if (!isRead) add("forge.write", `modifies forge state in a ${repoTier} repository`);
 		}
 	}
-
 	if (tool === "git") {
 		const parsed = gitInvocation(argv);
 		if (parsed) {
@@ -521,18 +514,20 @@ function classifyShellArgv(
 				add("destructive.fs", `discards uncommitted changes in a ${repoTier} repository`);
 		}
 	}
-
 	if (DELETE_TOOLS.has(tool) || (tool === "find" && rest.includes("-delete"))) {
-		const scopeAbs = nodePath.resolve(scopeCwd);
+		const realScope = tryRealpath(nodePath.resolve(scopeCwd));
 		for (const target of pos) {
 			const expanded = expandShellVars(target, shellVars);
 			if (!/[$`]/.test(expanded)) {
 				const resolved = nodePath.resolve(cwd, expandPath(expanded));
 				const base = nodePath.basename(resolved);
 				if (isTempOrScratchPath(resolved, scratchDirs)) continue;
-				if (base !== ".git" && findRepositoryGitDirectory(resolved, "readable")) continue;
-				if (repoTier === "personal" && REBUILDABLE_CACHE_RE.test(base) && pathContains(scopeAbs, resolved))
-					continue;
+				const phys = tryRealpath(resolved);
+				const okGit = phys && base !== ".git" && nodePath.basename(phys) !== ".git";
+				if (okGit && findRepositoryGitDirectory(phys, "readable")) continue;
+				if (phys && realScope && repoTier === "personal" && REBUILDABLE_CACHE_RE.test(base)) {
+					if (pathContains(realScope, phys)) continue;
+				}
 			}
 			add("destructive.fs", `deletes non-git path ${target}`);
 			break;
@@ -540,7 +535,6 @@ function classifyShellArgv(
 	}
 	return ops;
 }
-
 type ShellWalkState = { cwd: string; readonly vars: Map<string, string> };
 function applyShellAssignment(
 	name: string,
@@ -550,15 +544,15 @@ function applyShellAssignment(
 	touched?: Set<string>,
 ): void {
 	touched?.add(name);
-	const clear = () => (name === "TMPDIR" ? state.vars.set(name, "") : state.vars.delete(name));
+	const unresolved = () => state.vars.set(name, name === "TMPDIR" ? "" : UNRESOLVED_SHELL_VALUE);
 	if (/\$\(|`/.test(rawValue)) {
 		const resolved = resolveMktempTarget(rawValue, state.cwd, state.vars, scratchDirs);
 		if (resolved) state.vars.set(name, resolved);
-		else clear();
+		else unresolved();
 		return;
 	}
 	const expanded = expandShellVars(rawValue, state.vars);
-	if (/[$`]/.test(expanded)) clear();
+	if (/[$`]/.test(expanded)) unresolved();
 	else state.vars.set(name, expanded);
 }
 function splitShellPrefix(words: readonly string[]) {
@@ -577,7 +571,9 @@ function peelEnvPrefix(argv: readonly string[], baseVars: ReadonlyMap<string, st
 	let cwd = baseCwd;
 	const resolveDir = (curCwd: string, raw: string | undefined) => {
 		const exp = raw ? expandShellVars(raw, baseVars) : "";
-		return !exp || /[$`]/.test(exp) ? "/" : nodePath.resolve(curCwd, expandPath(exp));
+		if (!exp || /[$`]/.test(exp)) return "/";
+		const resolved = nodePath.resolve(curCwd, expandPath(exp));
+		return tryRealpath(resolved) ?? resolved;
 	};
 	while (cur.length > 0 && commandBasename(cur[0]!) === "env") {
 		const next = new Map(vars ?? baseVars);
@@ -618,6 +614,8 @@ function posixShellInlineScript(argv: readonly string[]): string | undefined {
 	}
 	return undefined;
 }
+const SINGLE_CHILD_WRAPPER_RE =
+	/^(?:command|sudo|doas|nice|nohup|timeout|stdbuf|time|exec|ionice|chrt|taskset|setsid|strace|ltrace|git)$/;
 function classifyEffectiveCommand(
 	seg: readonly string[],
 	cwd: string,
@@ -629,33 +627,45 @@ function classifyEffectiveCommand(
 ): EdgeOperation[] {
 	const ops: EdgeOperation[] = [];
 	const seen = new Set<string>();
-	const runNested = (argv: readonly string[], effCwd: string, vars: ReadonlyMap<string, string>) => {
-		const script = posixShellInlineScript(argv);
-		if (script === undefined) return undefined;
-		const ns = { cwd: effCwd, vars: new Map(vars) };
-		return classifyPosixCommand(script, ns, scopeCwd, repoTier, scratchDirs, depth + 1);
-	};
-	const run = (argv: readonly string[], effCwd: string, vars: ReadonlyMap<string, string>, force = false) => {
-		const key = `${effCwd}\0${argv.join("\0")}`;
-		if (argv.length === 0 || (!force && seen.has(key))) return;
+	let [cur, curCwd, curVars] = [seg, cwd, baseVars];
+	const evalInline = (s: string) =>
+		classifyPosixCommand(s, { cwd: curCwd, vars: new Map(curVars) }, scopeCwd, repoTier, scratchDirs, depth + 1) ??
+		[];
+	for (let hop = 0; hop < 16 && cur.length > 0; hop++) {
+		const p = peelEnvPrefix(cur, curVars, curCwd);
+		if (p) [cur, curVars, curCwd] = [p.argv, p.vars, p.cwd];
+		if (cur.length === 0) break;
+		const script = posixShellInlineScript(cur);
+		if (script !== undefined) {
+			ops.push(...evalInline(script));
+			break;
+		}
+		const key = `${curCwd}\0${cur.join("\0")}`;
+		if (seen.has(key)) break;
 		seen.add(key);
-		const nested = runNested(argv, effCwd, vars);
-		ops.push(...(nested ?? classifyShellArgv(argv, effCwd, scopeCwd, repoTier, scratchDirs, vars)));
-	};
-	const top = peelEnvPrefix(seg, baseVars, cwd);
-	const root = top?.argv ?? seg;
-	const rootCwd = top?.cwd ?? cwd;
-	const vars = top?.vars ?? baseVars;
-	const direct = runNested(root, rootCwd, vars);
-	if (direct) return direct;
-	for (const inv of argvExecutions(root).invocations) {
-		const p = peelEnvPrefix(inv, vars, rootCwd);
-		run(p?.argv ?? inv, p?.cwd ?? rootCwd, p?.vars ?? vars, Boolean(p));
+		ops.push(...classifyShellArgv(cur, curCwd, scopeCwd, repoTier, scratchDirs, curVars));
+		const invs = argvExecutions(cur).invocations;
+		const tool = commandBasename(cur[0]!);
+		const isSingle = invs.length > 1 && SINGLE_CHILD_WRAPPER_RE.test(tool);
+		if (isSingle && (tool !== "git" || commandBasename(invs[1]![0]!) === "git")) {
+			cur = invs[1]!;
+			continue;
+		}
+		for (const inv of invs.slice(1)) {
+			const ck = `${curCwd}\0${inv.join("\0")}`;
+			if (!inv.length || seen.has(ck)) continue;
+			seen.add(ck);
+			const sub = posixShellInlineScript(inv);
+			ops.push(
+				...(sub !== undefined
+					? evalInline(sub)
+					: classifyShellArgv(inv, curCwd, scopeCwd, repoTier, scratchDirs, curVars)),
+			);
+		}
+		break;
 	}
-	run(root, rootCwd, vars);
 	return ops;
 }
-
 function classifyPosixCommand(
 	cmd: string,
 	state: ShellWalkState,
@@ -683,7 +693,6 @@ function classifyPosixCommand(
 			}
 		}
 	};
-
 	const handleSimple = (
 		words: readonly string[],
 		targetState: ShellWalkState,
@@ -731,7 +740,6 @@ function classifyPosixCommand(
 		}
 		ops.push(...classifyEffectiveCommand(seg, targetState.cwd, scopeCwd, repoTier, scratchDirs, cmdVars, depth));
 	};
-
 	const parsed = parseShellCompound(tokens, { allowHereDocuments: true });
 	if (typeof parsed === "string") {
 		for (const token of tokens) inspectToken(token, state);
@@ -741,7 +749,6 @@ function classifyPosixCommand(
 		for (const rawSeg of lexed.segments) handleSimple(rawSeg, fallbackState, undefined, false);
 		return ops;
 	}
-
 	const walkNodes = (nodes: readonly ShellCompoundNode[], cur: ShellWalkState, touched?: Set<string>): void => {
 		for (const node of nodes) {
 			for (const redir of node.redirections) inspectToken(redir.target, cur);
@@ -772,7 +779,6 @@ function classifyPosixCommand(
 			}
 		}
 	};
-
 	walkNodes(parsed, state);
 	return ops;
 }
