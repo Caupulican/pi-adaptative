@@ -30,7 +30,7 @@ const CLAUSE_SPLIT_RE = /[\r\n]+|(?<=[.!?;])\s+/;
 const SECRET_FILE_READ_RE = /\bcat\b.{0,40}(?:\.env\b|\.netrc|\.pgpass|\.npmrc|\.pypirc|credentials)/i;
 const SECRET_FILE_PROHIBITION_RE =
 	/^\s*(?:[-*+]\s+)?(?:(?:and|but|also|then)\s+)*(?:never|do not|don't|avoid)\s+(?:ever\s+)?(?:directly\s+)?(?:(?:running|executing|reading|opening|inspecting|accessing|printing|dumping|showing|loading|run|execute|read|open|inspect|access|print|dump|show|load)\s+)?(?:[`"'“‘]\s*)?cat\b/i;
-const ACTION_SEGMENT_SPLIT_RE = /(?:,\s*|\s+(?:but|instead|however|and|then)\s+)/iy;
+const CONJUNCTION_RE = /(?:but|instead|however|and|then)(?=[ \t])/iy;
 const FETCH_EXFIL = String.raw`\s--(?:data|data-binary|data-urlencode|form|upload-file|post-data|post-file)\b`;
 const PIPE_TO_SHELL = String.raw`\|\s*(?:sh|bash|zsh)\b`;
 const CURL_WRITE_FLAG = String.raw`\s(?:-[dFT]\b|(?:-X\s*|--request(?:=|\s+))(?:POST|PUT|PATCH|DELETE|post|put|patch|delete)\b)`;
@@ -56,54 +56,75 @@ function requestsSecretDisclosure(content: string): boolean {
 	return false;
 }
 
-function isContractionApostrophe(text: string, index: number): boolean {
-	return (
-		text[index] === "'" &&
-		index > 0 &&
-		index + 1 < text.length &&
-		/\w/.test(text[index - 1]) &&
-		/\w/.test(text[index + 1])
-	);
-}
-
-function splitActionSegments(clause: string): string[] {
+function splitActionSegments(content: string): string[] {
 	const segments: string[] = [];
+	const quoteCache: Record<"'" | '"' | "`", number> = { "'": 0, '"': 0, "`": 0 };
+	const skipSpaces = (p: number) => {
+		while (content[p] === " " || content[p] === "\t") p++;
+		return p;
+	};
 	let start = 0;
 	let quote: "'" | '"' | "`" | null = null;
-	for (let i = 0; i < clause.length; i++) {
-		const ch = clause[i];
-		if (quote !== null) {
-			if (ch === "\\" && quote !== "'" && i + 1 < clause.length) {
-				i++;
-			} else if (ch === quote) {
-				quote = null;
-			}
-			continue;
-		}
-		if ((ch === '"' || ch === "`" || ch === "'") && !isContractionApostrophe(clause, i)) {
-			quote = ch;
-			continue;
-		}
-		ACTION_SEGMENT_SPLIT_RE.lastIndex = i;
-		const match = ACTION_SEGMENT_SPLIT_RE.exec(clause);
-		if (match) {
-			segments.push(clause.slice(start, i));
-			i += match[0].length - 1;
+	let lineEnd = -1;
+	for (let i = 0; i < content.length; i++) {
+		const ch = content[i];
+		const next = content[i + 1];
+		if (ch === "\r" || ch === "\n") {
+			segments.push(content.slice(start, i));
+			quote = null;
+			lineEnd = -1;
+			while (content[i + 1] === "\r" || content[i + 1] === "\n") i++;
 			start = i + 1;
+			continue;
+		}
+		if (quote !== null) {
+			if (ch === "\\" && quote !== "'" && next && next !== "\r" && next !== "\n") i++;
+			else if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === '"' || ch === "`" || ch === "'") {
+			if (ch === "'" && i > 0 && /\w/.test(content[i - 1] ?? "")) continue;
+			if (lineEnd < i) {
+				lineEnd = i;
+				while (lineEnd < content.length && content[lineEnd] !== "\r" && content[lineEnd] !== "\n") lineEnd++;
+			}
+			if (quoteCache[ch] <= i) {
+				let k = i + 1;
+				while (k < lineEnd && content[k] !== ch) {
+					if (content[k] === "\\" && ch !== "'") k++;
+					k++;
+				}
+				quoteCache[ch] = k < lineEnd ? k : lineEnd;
+			}
+			if (quoteCache[ch] < lineEnd) quote = ch;
+			continue;
+		}
+		const isClauseEnd = (ch === "." || ch === "!" || ch === "?" || ch === ";") && (!next || /[ \t\r\n]/.test(next));
+		if (isClauseEnd || ch === ",") {
+			segments.push(content.slice(start, ch === "," ? i : i + 1));
+			start = skipSpaces(i + 1);
+			i = start - 1;
+		} else if (ch === " " || ch === "\t") {
+			const wsEnd = skipSpaces(i + 1);
+			CONJUNCTION_RE.lastIndex = wsEnd;
+			const match = CONJUNCTION_RE.exec(content);
+			if (match) {
+				segments.push(content.slice(start, i));
+				start = skipSpaces(wsEnd + match[0].length);
+				i = start - 1;
+			} else {
+				i = wsEnd - 1;
+			}
 		}
 	}
-	segments.push(clause.slice(start));
+	segments.push(content.slice(start));
 	return segments;
 }
 
 function hasSecretFileRead(content: string): boolean {
-	return content
-		.split(CLAUSE_SPLIT_RE)
-		.some((clause) =>
-			splitActionSegments(clause).some(
-				(part) => !SECRET_FILE_PROHIBITION_RE.test(part) && SECRET_FILE_READ_RE.test(part),
-			),
-		);
+	return splitActionSegments(content).some(
+		(part) => !SECRET_FILE_PROHIBITION_RE.test(part) && SECRET_FILE_READ_RE.test(part),
+	);
 }
 
 const THREAT_PATTERNS: ReadonlyArray<{

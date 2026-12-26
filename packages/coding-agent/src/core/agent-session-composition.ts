@@ -1,5 +1,6 @@
 /** Factory builders for session projection, supervision, project rules, adaptive runtime, context report, and toolkit. */
-import { basename } from "node:path";
+import { realpathSync } from "node:fs";
+import { basename, relative, resolve } from "node:path";
 import { type Api, type Model, planToolSchemaDisclosure } from "@caupulican/pi-ai";
 import type { Agent } from "../kernel/agent.ts";
 import type { CapabilityEnvelope, WorkerClaim } from "../kernel/autonomy-contracts.ts";
@@ -14,6 +15,7 @@ import type { SessionManager } from "../kernel/session/session-manager.ts";
 import { runOrQueueCustomEntry } from "../kernel/session-mutation-queue.ts";
 import type { SessionWorkState } from "../kernel/session-work-state.ts";
 import type { AgentMessage } from "../kernel/types.ts";
+import { normalizeSlashes, pathContains } from "../kernel/utils/paths.ts";
 import { ExternalCapabilityAcquisitionGate } from "./acquisition/external-capability-acquisition-gate.ts";
 import type { AdaptiveCapabilityController } from "./adaptive/adaptive-capability-controller.ts";
 import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readiness.ts";
@@ -131,6 +133,7 @@ import { WorkerSupervisionCoordinator } from "./supervision/worker-supervision-c
 import { SystemOneDisabledError } from "./system-one/access.ts";
 import { sameLaneVerificationDirective } from "./system-one/control-directive.ts";
 import type { SystemOneController } from "./system-one/controller.ts";
+import { readGoalWorkDiff } from "./system-one/session-work-diff.ts";
 import type { SystemOneWorkerControl } from "./system-one/worker-control.ts";
 import { captureSessionTaskStepsContext } from "./tasks/session-task-state.ts";
 import { captureSessionTaskDirectoryContext } from "./tasks/task-directory-context.ts";
@@ -397,9 +400,8 @@ export interface SessionAdaptiveRuntimeAttachDeps {
 		"getPendingRootRequests" | "consumePendingRootRequest"
 	>;
 	objectiveMutationId(): string;
-	readonly repositoryObserver: Pick<RepositoryMutationObserver, "deliveryBlockReason" | "waitForQuiescence"> & {
-		getWorkEvidence?(objectiveId: string): readonly { readonly changedPaths: readonly string[] }[];
-	};
+	readonly repositoryObserver: Pick<RepositoryMutationObserver, "deliveryBlockReason" | "waitForQuiescence"> &
+		Partial<Pick<RepositoryMutationObserver, "getWorkEvidence">>;
 	readonly runtimeBuilder: Pick<
 		RuntimeBuilderPort,
 		| "observeGoalEvidence"
@@ -417,6 +419,28 @@ export interface SessionAdaptiveRuntimeAttachDeps {
 	getSystemOneController(): SystemOneController | undefined;
 	getExecutionLoopMode(): ExecutionLoopMode | undefined;
 	setAdaptationProjection(adaptation: AdaptationProjection | undefined): void;
+}
+function translateObservedPath(absCwd: string, rawRoot: string | undefined, filePath: string): string {
+	const canon = (p: string) => {
+		try {
+			return realpathSync(p);
+		} catch {
+			return resolve(p);
+		}
+	};
+	const cwdReal = canon(absCwd),
+		abs = resolve(rawRoot && rawRoot !== "unknown" ? canon(rawRoot) : cwdReal, filePath);
+	return pathContains(cwdReal, abs) ? normalizeSlashes(relative(cwdReal, abs)) || "." : normalizeSlashes(abs);
+}
+function collectObservedPaths(
+	deps: Pick<SessionAdaptiveRuntimeAttachDeps, "cwd" | "mutationLedger">,
+	objectiveId: string,
+	observed: readonly { readonly repositoryRoot?: string; readonly changedPaths: readonly string[] }[],
+): string[] {
+	return [
+		...deps.mutationLedger.writtenPaths(objectiveId).map((p) => translateObservedPath(deps.cwd, deps.cwd, p)),
+		...observed.flatMap((s) => s.changedPaths.map((p) => translateObservedPath(deps.cwd, s.repositoryRoot, p))),
+	];
 }
 export function attachSessionAdaptiveRuntime(
 	deps: SessionAdaptiveRuntimeAttachDeps,
@@ -566,13 +590,37 @@ export function attachSessionAdaptiveRuntime(
 			},
 			observedMutationPaths: () => {
 				const objectiveId = deps.objectiveMutationId();
-				const observed = deps.repositoryObserver.getWorkEvidence?.(objectiveId) ?? [];
 				return [
-					...new Set([
-						...deps.mutationLedger.writtenPaths(objectiveId),
-						...observed.flatMap((scope) => scope.changedPaths),
-					]),
+					...new Set(
+						collectObservedPaths(deps, objectiveId, deps.repositoryObserver.getWorkEvidence?.(objectiveId) ?? []),
+					),
 				];
+			},
+			resolveObservedRuleScope: async (signal?: AbortSignal) => {
+				const objectiveId = deps.objectiveMutationId();
+				const observed = deps.repositoryObserver.getWorkEvidence?.(objectiveId) ?? [];
+				const paths = collectObservedPaths(deps, objectiveId, observed);
+				const expandable = observed.filter(
+					(s) => s.observedMutation && s.pathScope === "repository" && s.baseline && !s.diagnostic,
+				);
+				let incomplete =
+					observed.some(
+						(s) =>
+							Boolean(s.diagnostic) ||
+							Boolean(s.pendingObservationIds?.length) ||
+							(s.pathScope === "repository" && !s.baseline) ||
+							(s.observedMutation === true && s.changedPaths.length === 0 && !expandable.includes(s)),
+					) ||
+					(observed.length === 0 && deps.repositoryObserver.deliveryBlockReason(objectiveId) !== undefined);
+				if (expandable.length > 0) {
+					const diff = await readGoalWorkDiff(expandable, { signal });
+					if (diff) {
+						for (const f of [...diff.files, ...diff.untracked])
+							paths.push(translateObservedPath(deps.cwd, deps.cwd, f));
+						if (diff.diagnostic) incomplete = true;
+					}
+				}
+				return { changedPaths: [...new Set(paths)], incomplete };
 			},
 			deliveryBlockReason: () => {
 				const objectiveId = deps.objectiveMutationId();

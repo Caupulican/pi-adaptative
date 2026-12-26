@@ -1,12 +1,12 @@
 /** Root semantic project-rule wiring for a live session (GOVERNANCE_LIVE_PATHS.md, RCG-041..043, RCG-046). */
-import { lstatSync, readdirSync, readSync, realpathSync, type Stats } from "node:fs";
+import { lstatSync, readdirSync, readSync, realpathSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { RULE_CONFLICT_NOTE } from "../../kernel/goal-policy-contracts.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import {
 	FileSnapshotChangedError,
+	openContainedFileSync,
 	readFileDescriptorBoundedSync,
-	withStableFileDescriptorSync,
 } from "../../kernel/storage/bounded-file.ts";
 import { normalizeSlashes, pathContains } from "../../kernel/utils/paths.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
@@ -60,31 +60,6 @@ function safeRealpathSync(path: string): string | undefined {
 	} catch {
 		return undefined;
 	}
-}
-function openContainedFileSync<T>(
-	rootReal: string,
-	filePath: string,
-	label: string,
-	read: (fd: number, opened: Stats) => T,
-): T | undefined {
-	const stat = lstatSync(filePath);
-	if (stat.isSymbolicLink() || !stat.isFile() || !pathContains(rootReal, realpathSync(filePath))) return undefined;
-	return withStableFileDescriptorSync(filePath, label, (fd, openedBefore) => {
-		const curReal = realpathSync(filePath);
-		const curStat = lstatSync(curReal);
-		if (
-			openedBefore.dev !== stat.dev ||
-			openedBefore.ino !== stat.ino ||
-			!pathContains(rootReal, curReal) ||
-			curStat.isSymbolicLink() ||
-			!curStat.isFile() ||
-			curStat.dev !== openedBefore.dev ||
-			curStat.ino !== openedBefore.ino
-		) {
-			throw new FileSnapshotChangedError(`${label} changed while it was being opened.`);
-		}
-		return read(fd, openedBefore);
-	});
 }
 function evidenceKey(file: string, absCwd: string): string {
 	const absolute = resolve(absCwd, file);

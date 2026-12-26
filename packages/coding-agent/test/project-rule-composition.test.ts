@@ -13,6 +13,7 @@ import {
 	type ObjectiveExecutionControllerDeps,
 } from "../src/core/objective-execution/objective-execution-controller.ts";
 import { ObjectiveMutationLedger } from "../src/core/objective-execution/objective-mutation-ledger.ts";
+import { SessionObjectiveRuntime } from "../src/core/objective-execution/session-objective-runtime.ts";
 import { emptyProjection } from "../src/core/orchestration/task-runtime-projection.ts";
 import {
 	compileRulesFromText,
@@ -331,8 +332,17 @@ it("enforces simplified built-in deterministic rules for inline imports, secrets
 			changedFiles: ["src/run.ts"],
 			truncatedFiles: ["src/run.ts"],
 			fileContents: { "src/run.ts": "eval('1+1')" },
+			scanFile: (_f, test) => (test("eval('1+1')") ? "match" : "clean"),
 		}),
 	).toMatchObject({ passed: false, violations: [expect.objectContaining({ targetFile: "src/run.ts" })] });
+	expect(
+		await patternCtrl.validate("mutation", {
+			changedFiles: ["src/run.ts"],
+			truncatedFiles: ["src/run.ts"],
+			fileContents: { "src/run.ts": "eval('1+1')" },
+			scanFile: () => "unavailable",
+		}),
+	).toMatchObject({ passed: true, doubts: [expect.objectContaining({ cause: "unavailable" })] });
 });
 
 it("loads safe .pi/rules/*.md only for explicitly admitted trusted projects and rejects symlinks and threat files", () => {
@@ -952,8 +962,11 @@ it("blocks symlinked parent escapes in readChangedFiles and scanRuleFile (H4)", 
 it("unions repositoryObserver.getWorkEvidence paths into observedMutationPaths (H5)", () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-r6b-h5-"));
 	try {
+		mkdirSync(join(dir, "src"), { recursive: true });
+		writeFileSync(join(dir, "src", "typed.ts"), "export const t = 1;\n", "utf-8");
 		const ledger = new ObjectiveMutationLedger();
 		ledger.recordOwnedWrite("o", dir, "src/typed.ts");
+		expect(ledger.writtenPaths("o")).toEqual(["src/typed.ts"]);
 		const deps: ObjectiveExecutionControllerDeps = { runtime: { reconcileObjective: async () => emptyProjection() } };
 		const objectiveController = new ObjectiveExecutionController(deps);
 		attachSessionAdaptiveRuntime(
@@ -971,13 +984,55 @@ it("unions repositoryObserver.getWorkEvidence paths into observedMutationPaths (
 				repositoryObserver: {
 					deliveryBlockReason: () => undefined,
 					waitForQuiescence: async () => {},
-					getWorkEvidence: () => [{ changedPaths: ["src/shell.ts", "src/typed.ts"] }],
+					getWorkEvidence: () => [{ repositoryRoot: dir, changedPaths: ["src/shell.ts", "src/typed.ts"] }],
 				},
 				runtimeBuilder: { withTaskDirectoryContext: async (run: () => unknown) => run() },
 			} as unknown as SessionAdaptiveRuntimeAttachDeps,
 			{ objectiveController },
 		);
 		expect(deps.observedMutationPaths?.()).toEqual(["src/typed.ts", "src/shell.ts"]);
+
+		const pkgDir = join(dir, "pkg");
+		const sibling = mkdtempSync(join(tmpdir(), "pi-r6b-h5-sib-"));
+		try {
+			mkdirSync(join(pkgDir, "src"), { recursive: true });
+			writeFileSync(join(pkgDir, "src", "a.ts"), "export const a = 1;\n", "utf-8");
+			const subLedger = new ObjectiveMutationLedger();
+			subLedger.recordOwnedWrite("o2", pkgDir, "src/a.ts");
+			const subDeps: ObjectiveExecutionControllerDeps = {
+				runtime: { reconcileObjective: async () => emptyProjection() },
+			};
+			attachSessionAdaptiveRuntime(
+				{
+					cwd: pkgDir,
+					sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(pkgDir)),
+					setObjectiveExecutionController: vi.fn(),
+					goals: { objectiveRootExecutor: vi.fn() },
+					getExecutionCharter: vi.fn(),
+					settingsManager: { getNpmCommand: vi.fn() },
+					getExecutionLoopMode: vi.fn(),
+					getSystemOneController: () => undefined,
+					objectiveMutationId: () => "o2",
+					mutationLedger: subLedger,
+					repositoryObserver: {
+						deliveryBlockReason: () => undefined,
+						waitForQuiescence: async () => {},
+						getWorkEvidence: () => [
+							{ repositoryRoot: dir, changedPaths: ["pkg/src/a.ts", "shared.ts"] },
+							{ repositoryRoot: sibling, changedPaths: ["lib.ts"] },
+						],
+					},
+					runtimeBuilder: { withTaskDirectoryContext: async (run: () => unknown) => run() },
+				} as unknown as SessionAdaptiveRuntimeAttachDeps,
+				{ objectiveController: new ObjectiveExecutionController(subDeps) },
+			);
+			const subPaths = subDeps.observedMutationPaths?.() ?? [];
+			expect(subPaths.filter((p) => p === "src/a.ts")).toHaveLength(1);
+			expect(subPaths).toContain("../shared.ts");
+			expect(subPaths.some((p) => p.endsWith("/lib.ts"))).toBe(true);
+		} finally {
+			rmSync(sibling, { recursive: true, force: true });
+		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -987,8 +1042,11 @@ it("scans <=1 MiB contiguously, rejects isolated-hunk negative credit, invalidat
 	const dir = mkdtempSync(join(tmpdir(), "pi-r6b-misc-"));
 	try {
 		mkdirSync(join(dir, "src"), { recursive: true });
-		const pad = "export const ok = 1;\n".repeat(4000);
-		writeFileSync(join(dir, "src", "spaced-import.ts"), `${pad}import${" ".repeat(300)}("pkg");\n`, "utf-8");
+		const prefix = "export const ok = 1;\n";
+		const pad = `${prefix}${" ".repeat(65536 - prefix.length - 6 - 300)}`;
+		const spacedSrc = `${pad}import${" ".repeat(300)}("pkg");\n`;
+		expect(Buffer.byteLength(`${pad}import${" ".repeat(300)}`)).toBe(65536);
+		writeFileSync(join(dir, "src", "spaced-import.ts"), spacedSrc, "utf-8");
 		const prefixEnd = `${"x".repeat(32 * 1024 - 3)}END\nexport const more = 1;\n`;
 		writeFileSync(join(dir, "src", "anchor.ts"), prefixEnd, "utf-8");
 		const rules = new SessionProjectRules({
@@ -1145,5 +1203,338 @@ it("scans <=1 MiB contiguously, rejects isolated-hunk negative credit, invalidat
 		).toMatchObject({ passed: true, checkedRules: 0 });
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("closes R7-B contracts: incomplete coverage, URL/PEM creds, M2-M7, M10 symlink drift, and checkedRules (H6, H7, M2-M7, M10, LOW #1)", async () => {
+	// H6: incomplete observer coverage forces verificationRequired at postflight & completion.
+	const dir = mkdtempSync(join(tmpdir(), "pi-r7b-"));
+	const outside = mkdtempSync(join(tmpdir(), "pi-r7b-out-"));
+	try {
+		const detRule = compileRulesFromText(
+			"## Postflight\n- Never use inline import\n- Review code <!-- system-one: phase=task_postflight -->",
+			"AGENTS.md",
+		);
+		const evalSpy = vi.fn(async () => ({ answers: {} }));
+		const h6Ctrl = new SemanticProjectRuleController(detRule, {
+			getDecisionEngine: () => ({ evaluate: evalSpy }),
+			isSystemOneConfigured: () => true,
+		});
+		const h6Res = await h6Ctrl.validate("task_postflight", {
+			changedFiles: [],
+			coverageIncomplete: true,
+		});
+		expect(h6Res).toMatchObject({ passed: false, verificationRequired: true });
+		expect(evalSpy).not.toHaveBeenCalled();
+
+		const makeH6Attach = (observer: Partial<SessionAdaptiveRuntimeAttachDeps["repositoryObserver"]>) => {
+			const deps: ObjectiveExecutionControllerDeps = {
+				runtime: { reconcileObjective: async () => emptyProjection() },
+			};
+			attachSessionAdaptiveRuntime(
+				{
+					cwd: dir,
+					sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(dir)),
+					setObjectiveExecutionController: vi.fn(),
+					goals: { objectiveRootExecutor: vi.fn() },
+					getExecutionCharter: vi.fn(),
+					settingsManager: { getNpmCommand: vi.fn() },
+					getExecutionLoopMode: vi.fn(),
+					getSystemOneController: () => undefined,
+					objectiveMutationId: () => "o",
+					mutationLedger: new ObjectiveMutationLedger(),
+					repositoryObserver: {
+						deliveryBlockReason: () => undefined,
+						waitForQuiescence: async () => {},
+						...observer,
+					},
+					runtimeBuilder: { withTaskDirectoryContext: async (run: () => unknown) => run() },
+				} as unknown as SessionAdaptiveRuntimeAttachDeps,
+				{ objectiveController: new ObjectiveExecutionController(deps) },
+			);
+			return deps.resolveObservedRuleScope!();
+		};
+		expect(
+			(await makeH6Attach({ getWorkEvidence: () => [{ repositoryRoot: dir, changedPaths: [], diagnostic: "err" }] }))
+				.incomplete,
+		).toBe(true);
+		expect(
+			(
+				await makeH6Attach({
+					getWorkEvidence: () => [{ repositoryRoot: dir, pathScope: "repository", changedPaths: [] }],
+				})
+			).incomplete,
+		).toBe(true);
+		expect(
+			(await makeH6Attach({ deliveryBlockReason: () => "shell_mutation_unattributed", getWorkEvidence: () => [] }))
+				.incomplete,
+		).toBe(true);
+
+		// H7: URL authority credentials.
+		const credCtrl = new SemanticProjectRuleController(
+			compileRulesFromText("- Never hardcode key material", "AGENTS.md"),
+			{ getDecisionEngine: () => undefined, isSystemOneConfigured: () => false },
+		);
+		const proto = ["https:", "//"].join("");
+		const skLive = ["sk", "live", "0123456789abcdef"].join("_");
+		expect(
+			(
+				await credCtrl.validate("mutation", {
+					changedFiles: ["a.ts"],
+					fileContents: { "a.ts": `\`${proto}${"$"}{user}:literal-password@example.org/\`` },
+				})
+			).passed,
+		).toBe(false);
+		expect(
+			(
+				await credCtrl.validate("mutation", {
+					changedFiles: ["a.ts"],
+					fileContents: { "a.ts": `\`${proto}${skLive}:${"$"}{env.PASS}@example.org/\`` },
+				})
+			).passed,
+		).toBe(false);
+		expect(
+			(
+				await credCtrl.validate("mutation", {
+					changedFiles: ["a.ts"],
+					fileContents: { "a.ts": `\`${proto}admin:${"$"}{env.PASS}@example.org/\`` },
+				})
+			).passed,
+		).toBe(true);
+		expect(
+			(
+				await credCtrl.validate("mutation", {
+					changedFiles: ["a.ts"],
+					fileContents: { "a.ts": `\`${proto}${"$"}{user}:${"$"}{env.PASS}@example.org/\`` },
+				})
+			).passed,
+		).toBe(true);
+
+		// M2: block-comment import with full file is clean; END$ on truncated >1 MiB with unavailable scan -> doubt.
+		const importCtrl = new SemanticProjectRuleController(
+			compileRulesFromText("- Never use inline import", "AGENTS.md"),
+			{ getDecisionEngine: () => undefined, isSystemOneConfigured: () => false },
+		);
+		const commentDiff = '--- src/c.ts\n+++ src/c.ts\n@@ -1,1 +1,1 @@\n- * old\n+ * import("pkg")';
+		expect(
+			await importCtrl.validate("mutation", {
+				changedFiles: ["src/c.ts"],
+				diffContent: commentDiff,
+				fileContents: { "src/c.ts": '/*\n * import("pkg")\n */\nexport const ok = 1;' },
+			}),
+		).toMatchObject({ passed: true, violations: [] });
+		const endCtrl = new SemanticProjectRuleController(
+			[
+				{
+					schema_version: "1.0",
+					rule_id: "rule-end",
+					source: { path: "A.md", line: 1 },
+					text: "No END",
+					phase: "mutation",
+					consequence: "high",
+					owner: "deterministic",
+					enabled: true,
+					deterministic_check: { pattern: "END$" },
+				},
+			],
+			{ getDecisionEngine: () => undefined, isSystemOneConfigured: () => false },
+		);
+		expect(
+			await endCtrl.validate("mutation", {
+				changedFiles: ["src/huge.ts"],
+				truncatedFiles: ["src/huge.ts"],
+				fileContents: { "src/huge.ts": "x".repeat(32 * 1024 - 3) + "END" },
+				scanFile: () => "unavailable",
+			}),
+		).toMatchObject({ passed: true, violations: [], doubts: [expect.objectContaining({ cause: "unavailable" })] });
+
+		// M3: valid patch calls scoped semantic evaluate; leading/trailing orphan +++ does not.
+		const m3Rule = compileRulesFromText(
+			"- Check source <!-- system-one: scope=src/**/*.ts phase=completion -->",
+			"r.md",
+		);
+		const m3Eval = vi.fn(async (_p: unknown, state: Record<string, unknown>) => ({
+			answers: Object.fromEntries(
+				(state.rules as { id: string }[]).map(({ id }) => [`violate::${id}`, { noul: 0 }]),
+			),
+		}));
+		const m3Ctrl = new SemanticProjectRuleController(m3Rule, {
+			getDecisionEngine: () => ({ evaluate: m3Eval }),
+			isSystemOneConfigured: () => true,
+		});
+		const validPatch = "--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,1 @@\n-const a = 1;\n+const a = 2;";
+		await m3Ctrl.validate("completion", {
+			changedFiles: ["src/a.ts"],
+			diffContent: validPatch,
+			boundedDiffEvidence: validPatch,
+		});
+		expect(m3Eval).toHaveBeenCalledTimes(1);
+		expect(m3Eval.mock.calls[0]?.[1]).toMatchObject({ change: { patch: validPatch } });
+		for (const bad of [`+++ docs/b.md\n${validPatch}`, `${validPatch}\n+++ counter;`]) {
+			m3Eval.mockClear();
+			const res = await m3Ctrl.validate("completion", {
+				changedFiles: ["src/a.ts"],
+				diffContent: bad,
+				boundedDiffEvidence: bad,
+			});
+			expect(m3Eval).not.toHaveBeenCalled();
+			expect(res.doubts?.some((d) => d.cause === "unavailable")).toBe(true);
+		}
+
+		// M4: SessionObjectiveRuntime.getArtifacts preserves artifactId; mixed known + unknown artifactIds rejected.
+		const rt = new SessionObjectiveRuntime({
+			cwd: dir,
+			runtime: {
+				getSnapshot: () => ({
+					...emptyProjection(),
+					objectives: {
+						o: {
+							objective: {
+								schemaVersion: 1,
+								objectiveId: "o",
+								title: "t",
+								description: "d",
+								status: "active",
+								constraints: [],
+								acceptanceCriteria: [],
+								riskBudget: {},
+								createdAt: "",
+								updatedAt: "",
+							},
+							taskIds: [],
+							evidence: [{ evidenceId: "e1", artifactIds: ["a1"], kind: "file", summary: "ok", trusted: true }],
+						},
+					},
+				}),
+			} as unknown as ConstructorParameters<typeof SessionObjectiveRuntime>[0]["runtime"],
+			getGoalState: () => undefined,
+			synchronizeGoalState: () => {},
+			saveGoalState: () => {},
+			emitWarning: () => {},
+			getArtifactStore: () =>
+				({ readRef: (id: string) => (id === "a1" ? { path: "src/a.ts", kind: "file" } : undefined) }) as ReturnType<
+					NonNullable<ConstructorParameters<typeof SessionObjectiveRuntime>[0]["getArtifactStore"]>
+				>,
+		});
+		expect(rt.getArtifacts("o")).toEqual([{ artifactId: "a1", path: "src/a.ts", kind: "file" }]);
+		m3Eval.mockClear();
+		await m3Ctrl.validate("completion", {
+			changedFiles: ["src/a.ts"],
+			boundedDiffEvidence: {
+				artifacts: [{ artifactId: "a1", path: "src/a.ts", kind: "file" }],
+				acceptanceEvidence: [
+					{ evidenceId: "e1", artifactIds: ["a1", "unknown-id"], kind: "test", summary: "mixed" },
+				],
+			},
+		});
+		expect(m3Eval).not.toHaveBeenCalled();
+
+		// M5: missing content in filesAfterChange rejected; partial map rejected; plain map preserves truncated.
+		m3Eval.mockClear();
+		expect(
+			(
+				await m3Ctrl.validate("completion", {
+					changedFiles: ["src/a.ts"],
+					boundedDiffEvidence: { filesAfterChange: [{ path: "src/a.ts" }] },
+				})
+			).doubts?.some((d) => d.cause === "unavailable"),
+		).toBe(true);
+		expect(
+			(
+				await m3Ctrl.validate("completion", {
+					changedFiles: ["src/a.ts", "src/b.ts"],
+					boundedDiffEvidence: { "src/a.ts": "export const a = 1;" },
+				})
+			).doubts?.some((d) => d.cause === "unavailable"),
+		).toBe(true);
+		m3Eval.mockClear();
+		await m3Ctrl.validate("completion", {
+			changedFiles: ["src/a.ts"],
+			truncatedFiles: ["src/a.ts"],
+			boundedDiffEvidence: { "src/a.ts": "export const a = 1;" },
+		});
+		expect(m3Eval).toHaveBeenCalledTimes(1);
+		expect(m3Eval.mock.calls[0]?.[1]).toMatchObject({ change: { truncated: true } });
+
+		// M6: unterminated frontmatter with sequence item before paths returns [].
+		expect(
+			compileRulesFromText(
+				"---\ntags:\n- backend\npaths: src/**\n- Never hardcode key material\n",
+				".pi/rules/m6b.md",
+			),
+		).toEqual([]);
+
+		// M7: regex literal and method/signature declarations in hasDynamicImportCall.
+		expect(
+			(
+				await importCtrl.validate("mutation", {
+					changedFiles: ["a.ts"],
+					fileContents: { "a.ts": `const q = /'/; const m = import("pkg");` },
+				})
+			).passed,
+		).toBe(false);
+		expect(
+			(
+				await importCtrl.validate("mutation", {
+					changedFiles: ["a.ts"],
+					fileContents: { "a.ts": "const re = /import(foo)/;" },
+				})
+			).passed,
+		).toBe(true);
+		expect(
+			(
+				await importCtrl.validate("mutation", {
+					changedFiles: ["a.ts"],
+					fileContents: { "a.ts": "const o = { import() {} }; class C { async import(x: string): void {} }" },
+				})
+			).passed,
+		).toBe(true);
+		expect(
+			(
+				await importCtrl.validate("mutation", {
+					changedFiles: ["a.ts"],
+					fileContents: { "a.ts": 'const o = { import() { return import("pkg"); } };' },
+				})
+			).passed,
+		).toBe(false);
+
+		// M10: ObjectiveMutationLedger.reconcile marks drift when parent dir is replaced by symlink escaping repoRoot.
+		mkdirSync(join(dir, "sub"), { recursive: true });
+		writeFileSync(join(dir, "sub", "f.ts"), "export const x = 1;\n", "utf-8");
+		writeFileSync(join(outside, "f.ts"), "export const x = 1;\n", "utf-8");
+		const ledger = new ObjectiveMutationLedger();
+		ledger.recordOwnedWrite("o", dir, "sub/f.ts");
+		rmSync(join(dir, "sub"), { recursive: true, force: true });
+		let linked = false;
+		try {
+			symlinkSync(outside, join(dir, "sub"));
+			linked = true;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code !== "EPERM" && code !== "EACCES") throw error;
+		}
+		if (linked) {
+			ledger.reconcile("o", dir);
+			expect(ledger.deliveryBlockReason("o")).toBe("ownership_drift");
+		}
+
+		// LOW #1: 1 blocking deterministic rule + 1 semantic rule reports checkedRules: 1.
+		const lowEval = vi.fn(async () => ({ answers: {} }));
+		const lowCtrl = new SemanticProjectRuleController(
+			compileRulesFromText(
+				"- Never use inline import\n- Check code <!-- system-one: phase=mutation -->",
+				"AGENTS.md",
+			),
+			{ getDecisionEngine: () => ({ evaluate: lowEval }), isSystemOneConfigured: () => true },
+		);
+		const lowRes = await lowCtrl.validate("mutation", {
+			changedFiles: ["a.ts"],
+			fileContents: { "a.ts": 'import("pkg");' },
+		});
+		expect(lowRes).toMatchObject({ passed: false, checkedRules: 1 });
+		expect(lowEval).not.toHaveBeenCalled();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(outside, { recursive: true, force: true });
 	}
 });

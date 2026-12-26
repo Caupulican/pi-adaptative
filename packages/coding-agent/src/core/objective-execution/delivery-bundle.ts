@@ -10,7 +10,9 @@ export type DeliveryTerminalStatus =
 	| "semantic_gate_unavailable";
 
 export interface DeliveryArtifact {
+	readonly artifactId?: string;
 	readonly path: string;
+	readonly kind?: string;
 	readonly description?: string;
 	readonly hash?: string;
 	readonly sizeBytes?: number;

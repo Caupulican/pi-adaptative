@@ -932,6 +932,10 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m "x"',
 			"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0= git commit -m x",
 			`git -c 'alias.p=!git commit "$@"' p -n`,
+			"git --config-env=alias.c=EV c -n",
+			"caffeinate git --config-env=alias.c=EV c -n",
+			'env -S "--unknown-flag git status"',
+			'env -S "rm \\c foo"',
 		]) {
 			expect(
 				classify(command).map((op) => op.class),
@@ -945,6 +949,9 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			`env --chdir ${outside} rm foo`,
 			`env -C ${outside} sh -c "rm foo"`,
 			`env -C ${outside} -S "rm foo"`,
+			`env -S "-C ${outside.replace(/\\/g, "/")} rm foo"`,
+			'env -C "$UNKNOWN_DIR" rm tmp/item',
+			'cd "$UNKNOWN_DIR" && rm tmp/item',
 			`command env -C ${outside} nice rm foo`,
 		]) {
 			expect(
@@ -952,11 +959,29 @@ describe("repo-tier base-directory rules and owner grants", () => {
 				command,
 			).toContain("destructive.fs");
 		}
+		expect(
+			classify("find -delete", outside).map((op) => op.class),
+			"find -delete (outside)",
+		).toContain("destructive.fs");
+		const tmpRepo = mkdtempSync(join(homedir(), ".pi-tier1-git-root-"));
+		try {
+			mkdirSync(join(tmpRepo, ".git"));
+			mkdirSync(join(tmpRepo, "packages"));
+			expect(
+				classify("find -delete", tmpRepo).map((op) => op.class),
+				"find -delete (repo root)",
+			).toContain("destructive.fs");
+			expect(classify("find -delete", join(tmpRepo, "packages")), "find -delete (repo subdir)").toEqual([]);
+		} finally {
+			rmSync(tmpRepo, { recursive: true, force: true });
+		}
 		for (const command of [
 			"sudo git commit --no-verify -m x",
 			"env -- LANG=C git commit -n -m x",
 			"git -c 'alias.sneak=!git status && git commit -n -m x' sneak",
 			"git -c 'alias.c=!git commit' c -n -m x",
+			"caffeinate git -c 'alias.c=!git commit' c -n -m x",
+			'env -S "-i git commit -n -m x"',
 		]) {
 			expect(
 				classify(command).some(
@@ -987,6 +1012,11 @@ describe("repo-tier base-directory rules and owner grants", () => {
 		try {
 			mkdirSync(extSub, { recursive: true });
 			writeFileSync(repoFile, "ok\n");
+			const tmpFindCmd = `find -L ${tmpHost.replace(/\\/g, "/")} -delete`;
+			expect(
+				classify(tmpFindCmd, repoCwd).map((op) => op.class),
+				tmpFindCmd,
+			).toContain("destructive.fs");
 			if (trySymlink(extSub, repoLink, "dir")) {
 				for (const linkCmd of [
 					`rm ${repoLink.replace(/\\/g, "/")}/foo`,
@@ -1000,11 +1030,16 @@ describe("repo-tier base-directory rules and owner grants", () => {
 				}
 			}
 			if (trySymlink(repoFile, extLink, "file")) {
-				const extLinkCmd = `rm ${extLink.replace(/\\/g, "/")}`;
-				expect(
-					classify(extLinkCmd, repoCwd).map((op) => op.class),
-					extLinkCmd,
-				).toContain("destructive.fs");
+				for (const extLinkCmd of [
+					`rm ${extLink.replace(/\\/g, "/")}`,
+					`find ${extLink.replace(/\\/g, "/")} -delete`,
+					`find -H ${extLink.replace(/\\/g, "/")} -delete`,
+				]) {
+					expect(
+						classify(extLinkCmd, repoCwd).map((op) => op.class),
+						extLinkCmd,
+					).toContain("destructive.fs");
+				}
 			}
 			if (trySymlink(extSub, tmpLink, "dir")) {
 				const tmpLinkCmd = `rm ${tmpLink.replace(/\\/g, "/")}/foo`;
@@ -1044,6 +1079,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			`GIT_CONFIG_PARAMETERS="'core.hooksPath=/tmp/x'" xargs env -i sh -c 'git status'`,
 			`sh -c "GIT_CONFIG_PARAMETERS=\\"'core.hooksPath=/dev/null'\\" env -i git commit -m x"`,
 			"git commit -- -n",
+			"git --config-env=alias.c=EV status",
 		]) {
 			expect(classify(command), command).toEqual([]);
 		}

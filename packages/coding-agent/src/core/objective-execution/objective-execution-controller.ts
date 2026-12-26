@@ -270,6 +270,10 @@ export interface ObjectiveExecutionControllerDeps {
 	attributedMutationPaths?(): readonly string[];
 	/** Raw typed edits/writes recorded for this objective, unaffected by delivery ownership blocks. */
 	observedMutationPaths?(): readonly string[];
+	/** Async rule scope combining ledger, observer diffs, and completeness status. */
+	resolveObservedRuleScope?(
+		signal?: AbortSignal,
+	): Promise<{ readonly changedPaths: readonly string[]; readonly incomplete: boolean }>;
 	/** Precise reason the owned-path set is empty: shell mutation or digest drift. */
 	deliveryBlockReason?(): string | undefined;
 	waitForRepositoryQuiescence?(objectiveId: string, signal?: AbortSignal): Promise<void>;
@@ -400,6 +404,7 @@ export class ObjectiveExecutionController {
 				| "releaseExecutor"
 				| "attributedMutationPaths"
 				| "observedMutationPaths"
+				| "resolveObservedRuleScope"
 				| "deliveryBlockReason"
 				| "waitForRepositoryQuiescence"
 				| "proveRequirementChecks"
@@ -730,9 +735,17 @@ export class ObjectiveExecutionController {
 		});
 		return { status: "unrecoverable", reasonCodes, cycleCount: this.cycleCounter, deliveryBundle };
 	}
-	private observedRuleChangedFiles(artifacts: readonly { path: string }[]): string[] {
-		const observed = this.deps.observedMutationPaths?.() ?? this.deps.attributedMutationPaths?.() ?? [];
-		return [...new Set([...observed, ...artifacts.map((a) => a.path)])];
+	private async observedRuleInput(
+		artifacts: readonly { path: string }[],
+		signal?: AbortSignal,
+	): Promise<{ changedFiles: string[]; coverageIncomplete: boolean }> {
+		const resolved = await this.deps.resolveObservedRuleScope?.(signal);
+		const observed =
+			resolved?.changedPaths ?? this.deps.observedMutationPaths?.() ?? this.deps.attributedMutationPaths?.() ?? [];
+		return {
+			changedFiles: [...new Set([...observed, ...artifacts.map((a) => a.path)])],
+			coverageIncomplete: resolved?.incomplete === true,
+		};
 	}
 	private async ensureRuleRepairs(objectiveId: string, result: RuleTransitionResult): Promise<void> {
 		await this.deps.runtime.ensureRepairTasks?.(
@@ -1281,11 +1294,12 @@ export class ObjectiveExecutionController {
 					}
 					const ruleAuthority = this.deps.ruleAuthority?.() ?? "unset";
 					if (this.deps.projectRules && ruleAuthority !== "user") {
+						const ruleInput = await this.observedRuleInput(artifacts, signal);
 						const completionRules = await this.deps.projectRules.validateCompletion(
 							{
 								objectiveId,
 								cwd: this.deps.repoRoot,
-								changedFiles: this.observedRuleChangedFiles(artifacts),
+								...ruleInput,
 								boundedDiffEvidence: canonicalProofState,
 								signal,
 							},
@@ -1615,12 +1629,13 @@ export class ObjectiveExecutionController {
 					objectiveId,
 					await this.deps.runtime.reconcileObjective(objectiveId),
 				);
+				const ruleInput = await this.observedRuleInput(postflightState.artifacts, signal);
 				const postflight = await this.deps.projectRules.validateTaskPostflight(
 					{
 						objectiveId,
 						taskId: route.task_id ?? objectiveId,
 						cwd: this.deps.repoRoot,
-						changedFiles: this.observedRuleChangedFiles(postflightState.artifacts),
+						...ruleInput,
 						boundedDiffEvidence: postflightState,
 						signal,
 					},
@@ -1726,6 +1741,7 @@ export class ObjectiveExecutionController {
 		evidenceRevision: number;
 		artifacts: readonly { path: string; kind?: string }[];
 		verificationMatrix: Record<string, unknown>;
+		acceptanceEvidence: readonly unknown[];
 	}> {
 		const objRecord = runtime.objectives[objectiveId];
 		const evidenceRevision =
@@ -1733,11 +1749,12 @@ export class ObjectiveExecutionController {
 			(await this.deps.runtime.getEvidenceRevision?.(objectiveId)) ??
 			evidenceMarkerOf(runtime, objectiveId, this.deps.getGoalProgress?.());
 		const artifacts = (await this.deps.runtime.getArtifacts?.(objectiveId)) ?? [];
+		const acceptanceEvidence = objRecord?.evidence ?? [];
 		const verificationMatrix: Record<string, unknown> = {};
-		for (const e of objRecord?.evidence ?? []) {
+		for (const e of acceptanceEvidence) {
 			if (e.kind === "test" || e.kind === "review") verificationMatrix[e.evidenceId] = e.summary;
 		}
-		return { evidenceRevision, artifacts, verificationMatrix };
+		return { evidenceRevision, artifacts, verificationMatrix, acceptanceEvidence };
 	}
 	async runToDelivery(objectiveId: string, signal?: AbortSignal): Promise<DeliveryBundle> {
 		const result = await this.run(objectiveId, signal);

@@ -545,7 +545,10 @@ function findQuotedOutputSpans(command) {
 				quoteComplexExec = false;
 				execOpenIdx = -1;
 				continue;
-			} else if (cmdSubstDepth > 0 && (ch === "(" || ch === "'" || ch === '"')) {
+			} else if (
+				(cmdSubstDepth > 0 && (ch === "(" || ch === "'" || ch === '"')) ||
+				((cmdSubstDepth > 0 || inBacktick) && (ch === "#" || ch === "\n" || ch === "\r"))
+			) {
 				quoteComplexExec = true;
 			}
 			const nowInExec = inBacktick || cmdSubstDepth > 0;
@@ -555,6 +558,11 @@ function findQuotedOutputSpans(command) {
 				quoteSubStart = i;
 				execOpenIdx = -1;
 			}
+			continue;
+		}
+		if (ch === "#" && (i === 0 || /[\s;&|()]/.test(command[i - 1]))) {
+			const nl = command.indexOf("\n", i + 1);
+			i = nl === -1 ? command.length : nl - 1;
 			continue;
 		}
 		if (ch === "`") {

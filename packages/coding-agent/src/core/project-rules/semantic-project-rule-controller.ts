@@ -93,9 +93,54 @@ function skipWsAndComments(s: string, i: number): number {
 	}
 	return i;
 }
+const COND_WORDS = new Set(["if", "while", "for", "with"]);
+const REGEX_PREFIX_WORDS = new Set(
+	"return throw case typeof void in of instanceof new delete await yield else do".split(" "),
+);
+const METHOD_MODIFIER_WORDS = new Set(
+	"static get set public private protected abstract override declare async function".split(" "),
+);
+function skipQuoted(s: string, i: number, q: string): number {
+	while (++i < s.length && s[i] !== q) if (s[i] === "\\") i++;
+	return i + 1;
+}
+function skipRegexLiteral(s: string, i: number): number {
+	for (let inClass = false; ++i < s.length; ) {
+		const rc = s[i]!;
+		if (rc === "\\") i++;
+		else if (rc === "\n" || rc === "\r") return i;
+		else if (rc === "[") inClass = true;
+		else if (rc === "]") inClass = false;
+		else if (rc === "/" && !inClass) {
+			while (++i < s.length && /[a-z]/i.test(s[i]!)) {}
+			return i;
+		}
+	}
+	return i;
+}
+function skipBalancedParens(s: string, open: number): number {
+	for (let i = open + 1, depth = 1; i < s.length; ) {
+		i = skipWsAndComments(s, i);
+		if (i >= s.length) break;
+		const c = s[i]!;
+		if (c === "'" || c === '"' || c === "`") i = skipQuoted(s, i, c);
+		else if (c === "(") {
+			depth++;
+			i++;
+		} else if (c === ")") {
+			if (--depth === 0) return i;
+			i++;
+		} else i++;
+	}
+	return -1;
+}
 function hasDynamicImportCall(src: string): boolean {
 	if (!src.includes("import")) return false;
-	const tpl: number[] = [];
+	const tpl: number[] = [],
+		condParens: boolean[] = [];
+	let regexAllowed = true,
+		prevWord = "",
+		prevPunct = "";
 	for (let i = 0, inTpl = false, prevDot = false; i < src.length; ) {
 		if (inTpl) {
 			const c = src[i]!;
@@ -103,10 +148,15 @@ function hasDynamicImportCall(src: string): boolean {
 			if (c === "\\") i += 2;
 			else if (c === "`") {
 				inTpl = false;
+				regexAllowed = false;
+				prevWord = "";
 				i++;
 			} else if (c === "$" && src[i + 1] === "{") {
 				tpl.push(0);
 				inTpl = false;
+				regexAllowed = true;
+				prevWord = "";
+				prevPunct = "{";
 				i += 2;
 			} else i++;
 			continue;
@@ -117,27 +167,68 @@ function hasDynamicImportCall(src: string): boolean {
 			wasDot = prevDot;
 		prevDot = false;
 		if (c === "'" || c === '"') {
-			while (++i < src.length && src[i] !== c) if (src[i] === "\\") i++;
-			i++;
+			i = skipQuoted(src, i, c);
+			regexAllowed = false;
+			prevWord = "";
 		} else if (c === "`") {
 			inTpl = true;
 			i++;
+		} else if (c === "/" && regexAllowed) {
+			i = skipRegexLiteral(src, i);
+			regexAllowed = false;
+			prevWord = "";
+			prevPunct = "/";
 		} else if (c === "{" && tpl.length) {
 			tpl[tpl.length - 1]!++;
+			regexAllowed = true;
+			prevWord = "";
+			prevPunct = "{";
 			i++;
 		} else if (c === "}" && tpl.length) {
 			if (!tpl[tpl.length - 1]) {
 				tpl.pop();
 				inTpl = true;
-			} else tpl[tpl.length - 1]!--;
+			} else {
+				tpl[tpl.length - 1]!--;
+				regexAllowed = true;
+				prevPunct = "}";
+			}
+			prevWord = "";
+			i++;
+		} else if (c === "(") {
+			condParens.push(COND_WORDS.has(prevWord));
+			regexAllowed = true;
+			prevWord = "";
+			prevPunct = "(";
+			i++;
+		} else if (c === ")") {
+			regexAllowed = condParens.pop() ?? false;
+			prevWord = "";
+			prevPunct = ")";
 			i++;
 		} else if (/[a-zA-Z_$]/.test(c)) {
 			let e = i + 1;
 			while (e < src.length && isId(src[e]!)) e++;
-			if (!wasDot && src.slice(i, e) === "import" && src[skipWsAndComments(src, e)] === "(") return true;
+			const word = src.slice(i, e);
+			if (
+				!wasDot &&
+				word === "import" &&
+				src[skipWsAndComments(src, e)] === "(" &&
+				!METHOD_MODIFIER_WORDS.has(prevWord)
+			) {
+				const closeIdx = skipBalancedParens(src, skipWsAndComments(src, e));
+				const after = closeIdx !== -1 ? src[skipWsAndComments(src, closeIdx + 1)] : undefined;
+				if (after !== "{" && !(after === ":" && "{,;".includes(prevPunct))) return true;
+			}
+			prevWord = word;
+			regexAllowed = REGEX_PREFIX_WORDS.has(word);
 			i = e;
 		} else {
 			prevDot = c === ".";
+			if ("=,;:!&|?{}~+-*%^".includes(c)) regexAllowed = true;
+			else if (/\d/.test(c)) regexAllowed = false;
+			prevWord = "";
+			prevPunct = c;
 			i++;
 		}
 	}
@@ -146,15 +237,23 @@ function hasDynamicImportCall(src: string): boolean {
 const PEM_BEGIN_RE = /-----BEGIN ([A-Z ]*PRIVATE KEY)-----/g;
 function hasHardcodedCredentialLiteral(src: string): boolean {
 	PEM_BEGIN_RE.lastIndex = 0;
+	const pemNextEnd = new Map<string, number>();
 	for (let m = PEM_BEGIN_RE.exec(src); m; m = PEM_BEGIN_RE.exec(src)) {
-		const end = src.indexOf(`-----END ${m[1]}-----`, m.index + m[0].length);
-		if (end !== -1 && src.slice(m.index + m[0].length, end).trim()) return true;
+		const tag = m[1]!;
+		const start = Math.max(m.index + m[0].length, pemNextEnd.get(tag) ?? 0);
+		const end = src.indexOf(`-----END ${tag}-----`, start);
+		if (end === -1) {
+			pemNextEnd.set(tag, src.length);
+			continue;
+		}
+		pemNextEnd.set(tag, end + 1);
+		if (src.slice(m.index + m[0].length, end).trim()) return true;
 	}
 	return hasCredentialLiteral(
 		src
 			.replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----/g, "")
-			.replace(/https?:\/\/[^\s/:@]+:[^\s/@]+@/gi, (m) =>
-				m.slice(m.indexOf("://") + 3, -1).includes("${") ? "" : m,
+			.replace(/https?:\/\/([^\s/:@]+):([^\s/@]+)@/gi, (m, user: string, pass: string) =>
+				pass.includes("${") ? `${user} ${pass}` : m,
 			),
 	);
 }
@@ -236,6 +335,7 @@ type DiffSection = {
 	lines: string[];
 	isGit: boolean;
 	sawOldHeader: boolean;
+	sawNewHeader: boolean;
 	hasHunk: boolean;
 	invalid: boolean;
 	remOld: number;
@@ -252,6 +352,7 @@ function splitUnifiedDiffSections(diff: string, cwd?: string): DiffSection[] {
 		lines: ls,
 		isGit,
 		sawOldHeader,
+		sawNewHeader: false,
 		hasHunk: false,
 		invalid: false,
 		remOld: 0,
@@ -289,11 +390,12 @@ function splitUnifiedDiffSections(diff: string, cwd?: string): DiffSection[] {
 		} else if (!cur?.isGit && line.startsWith("--- ") && lines[i + 1]?.startsWith("+++ ")) {
 			flush();
 			cur = mk("", false, [line], true);
-		} else if (line.startsWith("+++ ") && !cur?.hasHunk && (cur?.isGit || cur?.sawOldHeader)) {
+		} else if (line.startsWith("+++ ") && !cur?.hasHunk && !cur?.sawNewHeader && (cur?.isGit || cur?.sawOldHeader)) {
 			const raw = line.slice(4).split("\t")[0]!.trim();
 			const parsed = cur.isGit ? raw.replace(/^b\//, "") : raw;
 			if (parsed !== "/dev/null") cur.path = toProjectRelativePath(parsed, cwd);
 			cur.sawOldHeader = false;
+			cur.sawNewHeader = true;
 			cur.lines.push(line);
 		} else {
 			const h = HUNK_HEADER_RE.exec(line);
@@ -307,8 +409,13 @@ function splitUnifiedDiffSections(diff: string, cwd?: string): DiffSection[] {
 				if (line === "" && i === lines.length - 1) continue;
 				cur.lines.push(line);
 				if (cur.hasHunk && line.startsWith("\\")) continue;
-				if (line.startsWith("@@ ") || cur.hasHunk) cur.invalid = true;
-			} else if (line.startsWith("@@ ")) {
+				if (cur.isGit && !cur.hasHunk && !cur.sawOldHeader && !cur.sawNewHeader && line.startsWith("--- ")) {
+					cur.sawOldHeader = true;
+					continue;
+				}
+				if (line.startsWith("@@ ") || line.startsWith("+++ ") || line.startsWith("--- ") || cur.hasHunk)
+					cur.invalid = true;
+			} else if (line.startsWith("@@ ") || line.startsWith("+++ ") || line.startsWith("--- ")) {
 				cur = mk("", false, [line]);
 				cur.invalid = true;
 			}
@@ -322,6 +429,7 @@ function addedLinesForFile(
 	file: string,
 	files: readonly string[],
 ): string | undefined {
+	if (sections.some((s) => s.invalid)) return undefined;
 	const picked = sections.some((s) => s.path)
 		? sections.filter((s) => s.path === file)
 		: files.length === 1
@@ -335,7 +443,7 @@ const filterDiffForScope = (
 	scope: readonly string[] | undefined,
 	all: readonly string[],
 ) => {
-	if (!sections.length) return undefined;
+	if (!sections.length || sections.some((s) => s.invalid)) return undefined;
 	const matching = sections.some((s) => s.path)
 		? sections.filter((s) => s.path && matchesFileScope(scope, s.path))
 		: all.length === 1 && matchesFileScope(scope, all[0]!)
@@ -357,9 +465,20 @@ function splitRuleFrontmatter(text: string): {
 	const endIdx = normalized.indexOf("\n---", 3),
 		afterEnd = endIdx === -1 ? -1 : normalized.indexOf("\n", endIdx + 4);
 	if (endIdx === -1 || normalized.slice(endIdx + 4, afterEnd === -1 ? normalized.length : afterEnd).trim()) {
+		let expectSeq = false;
 		for (const line of normalized.slice(4).split("\n")) {
-			if (/^[-*]\s+/.test(line)) break;
 			if (/^\s*["']?(?:paths|globs)["']?\s*:/i.test(line)) return invalid;
+			if (!line.trim() || /^\s*#/.test(line) || /^\s+/.test(line)) continue;
+			if (/^-\s+/.test(line)) {
+				if (expectSeq) continue;
+				break;
+			}
+			if (/^\*\s+/.test(line)) break;
+			if (/^[A-Za-z0-9_"'./-]+\s*:/.test(line)) {
+				expectSeq = /:\s*(?:#.*)?$/.test(line);
+				continue;
+			}
+			break;
 		}
 		return { fileScope, scanText: normalized, lineOffset: 0 };
 	}
@@ -413,7 +532,6 @@ const filterScopedRecords = (
 	list: unknown,
 	inScope: (p: string) => boolean,
 	inScopeIds: ReadonlySet<string>,
-	outOfScopeIds: ReadonlySet<string>,
 ): unknown[] | undefined => {
 	if (!Array.isArray(list)) return undefined;
 	const kept: unknown[] = [];
@@ -424,10 +542,11 @@ const filterScopedRecords = (
 			if (inScope(item.path)) kept.push(item);
 		} else if (Array.isArray(item.paths)) {
 			const paths = item.paths.filter((p): p is string => typeof p === "string");
-			if (paths.length > 0 && paths.every(inScope)) kept.push(item);
+			if (paths.length > 0 && paths.length === item.paths.length && paths.every(inScope)) kept.push(item);
 		} else if (Array.isArray(item.artifactIds)) {
 			const ids = item.artifactIds.filter((id): id is string => typeof id === "string");
-			if (ids.some((id) => inScopeIds.has(id)) && ids.every((id) => !outOfScopeIds.has(id))) kept.push(item);
+			if (ids.length > 0 && ids.length === item.artifactIds.length && ids.every((id) => inScopeIds.has(id)))
+				kept.push(item);
 		}
 	}
 	return kept.length ? kept : undefined;
@@ -445,12 +564,22 @@ function scopeChangeEvidence(
 	if (canonicalizeScope(scope)[0] === "**/*") return { value: change };
 	const out: Record<string, unknown> = { scope, changedFiles: scopedFiles };
 	const unpart = { value: undefined, unpartitionable: true };
-	const inScope = (p: string) => matchesFileScope(scope, toProjectRelativePath(p, cwd));
+	const rel = (p: string) => toProjectRelativePath(p, cwd);
+	const inScope = (p: string) => matchesFileScope(scope, rel(p));
+	const hasAllScoped = (covered: ReadonlySet<string>) => scopedFiles.every((f) => covered.has(f));
 	const filterEnt = (list: unknown) =>
 		Array.isArray(list) ? list.filter((e) => typeof e?.path === "string" && inScope(e.path)) : undefined;
-	const filterMap = (obj: unknown) =>
-		Object.fromEntries(Object.entries(obj as Record<string, unknown>).filter(([k]) => inScope(k)));
-	const scopedContents = ctx?.fileContents ? (filterMap(ctx.fileContents) as Record<string, string>) : undefined;
+	const filterContentEntries = (list: unknown) =>
+		Array.isArray(list)
+			? list.filter((e) => typeof e?.path === "string" && typeof e?.content === "string" && inScope(e.path))
+			: undefined;
+	const filterMap = (obj: unknown, requireString = false) =>
+		Object.fromEntries(
+			Object.entries(obj as Record<string, unknown>).filter(
+				([k, v]) => inScope(k) && (!requireString || typeof v === "string"),
+			),
+		);
+	const scopedContents = ctx?.fileContents ? (filterMap(ctx.fileContents, true) as Record<string, string>) : undefined;
 	const applyScopedContents = (target: Record<string, unknown>, created: boolean) => {
 		Object.assign(target, boundedChange(undefined, scopedContents!, created));
 		if (ctx?.truncatedFiles?.some(inScope)) target.truncated = true;
@@ -458,9 +587,18 @@ function scopeChangeEvidence(
 	const parseDiff = (raw: string) =>
 		raw === ctx?.diffContent && ctx?.parsedDiff ? ctx.parsedDiff : splitUnifiedDiffSections(raw, cwd);
 	const missingScoped = ctx?.missingFiles ? scopedFiles.filter((f) => ctx.missingFiles!.has(f)) : [];
+	const coverDiff = (covered: Set<string>, secs?: readonly DiffSection[]) => {
+		if (!secs?.length || secs.some((s) => s.invalid)) return;
+		if (secs.some((s) => s.path)) {
+			for (const s of secs) if (s.path && s.complete) covered.add(s.path);
+		} else if (allFiles.length === 1 && secs.every((s) => s.complete)) {
+			covered.add(allFiles[0]!);
+		}
+	};
 	const missingBlocked = (secs?: readonly DiffSection[]) =>
 		missingScoped.length > 0 &&
 		(!secs?.length ||
+			secs.some((s) => s.invalid) ||
 			missingScoped.some((f) =>
 				secs.some((s) => s.path)
 					? !secs.some((s) => s.path === f && s.complete)
@@ -468,6 +606,8 @@ function scopeChangeEvidence(
 			));
 	const fallbackContents = () => {
 		if (missingScoped.length || !nonEmpty(scopedContents)) return unpart;
+		const covered = new Set(Object.keys(scopedContents!).map(rel));
+		if (!hasAllScoped(covered)) return unpart;
 		applyScopedContents(out, ctx?.toolName === "write");
 		return { value: out };
 	};
@@ -475,26 +615,31 @@ function scopeChangeEvidence(
 		const secs = parseDiff(ctx?.diffContent ?? change);
 		const patch = filterDiffForScope(secs, scope, allFiles);
 		if (patch === undefined) return fallbackContents();
-		return missingBlocked(secs) ? unpart : { value: { ...out, ...boundedChange(patch, {}, false) } };
+		const covered = new Set<string>();
+		coverDiff(covered, secs);
+		return missingBlocked(secs) || !hasAllScoped(covered)
+			? unpart
+			: { value: { ...out, ...boundedChange(patch, {}, false) } };
 	}
 	if (!change || typeof change !== "object" || Array.isArray(change)) return fallbackContents();
 	const rec = change as Record<string, unknown>;
 	const recEntries = Object.entries(rec);
-	const allRelSet = new Set(allFiles.map((f) => toProjectRelativePath(f, cwd)));
+	const allRelSet = new Set(allFiles.map(rel));
 	if (
 		recEntries.length > 0 &&
 		recEntries.every(([, v]) => typeof v === "string") &&
-		recEntries.some(([k]) => allRelSet.has(toProjectRelativePath(k, cwd)))
+		recEntries.some(([k]) => allRelSet.has(rel(k)))
 	) {
 		if (missingScoped.length) return unpart;
-		const scopedMap = filterMap(rec) as Record<string, string>;
-		return nonEmpty(scopedMap)
-			? { value: { ...out, ...boundedChange(undefined, scopedMap, ctx?.toolName === "write") } }
-			: unpart;
+		const scopedMap = filterMap(rec, true) as Record<string, string>;
+		if (!nonEmpty(scopedMap) || !hasAllScoped(new Set(Object.keys(scopedMap).map(rel)))) return unpart;
+		Object.assign(out, boundedChange(undefined, scopedMap, ctx?.toolName === "write"));
+		if (ctx?.truncatedFiles?.some(inScope)) out.truncated = true;
+		return { value: out };
 	}
 	for (const k of PROOF_FIELDS) if (k in rec && rec[k] !== undefined) out[k] = rec[k];
 	const inScopeIds = new Set<string>(),
-		outOfScopeIds = new Set<string>();
+		inScopeIdPaths = new Map<string, string>();
 	if (Array.isArray(rec.artifacts)) {
 		out.artifacts = rec.artifacts.filter((a) => {
 			if (!a || typeof a !== "object" || Array.isArray(a)) return false;
@@ -502,14 +647,17 @@ function scopeChangeEvidence(
 			const id = typeof art.artifactId === "string" ? art.artifactId : (art.id as string | undefined);
 			const p = artifactPath(art);
 			const ok = p !== undefined && inScope(p);
-			if (typeof id === "string") (ok ? inScopeIds : outOfScopeIds).add(id);
+			if (ok && typeof id === "string") {
+				inScopeIds.add(id);
+				inScopeIdPaths.set(id, rel(p));
+			}
 			return ok;
 		});
 	}
-	const keptAcceptance = filterScopedRecords(rec.acceptanceEvidence, inScope, inScopeIds, outOfScopeIds);
+	const keptAcceptance = filterScopedRecords(rec.acceptanceEvidence, inScope, inScopeIds);
 	if (keptAcceptance) out.acceptanceEvidence = keptAcceptance;
 	if (Array.isArray(rec.verificationMatrix)) {
-		const kept = filterScopedRecords(rec.verificationMatrix, inScope, inScopeIds, outOfScopeIds);
+		const kept = filterScopedRecords(rec.verificationMatrix, inScope, inScopeIds);
 		if (kept) out.verificationMatrix = kept;
 	} else if (rec.verificationMatrix && typeof rec.verificationMatrix === "object") {
 		const ids = new Set(
@@ -541,12 +689,12 @@ function scopeChangeEvidence(
 	} else if (hasAfter || hasCreated) {
 		if (nonEmpty(scopedContents)) applyScopedContents(out, hasCreated || ctx?.toolName === "write");
 		else {
-			if (hasAfter) out.filesAfterChange = filterEnt(rec.filesAfterChange);
-			if (hasCreated) out.createdFiles = filterEnt(rec.createdFiles);
+			if (hasAfter) out.filesAfterChange = filterContentEntries(rec.filesAfterChange);
+			if (hasCreated) out.createdFiles = filterContentEntries(rec.createdFiles);
 		}
 	}
 	if (rec.fileContents && typeof rec.fileContents === "object" && !Array.isArray(rec.fileContents)) {
-		const filtered = filterMap(rec.fileContents);
+		const filtered = filterMap(rec.fileContents, true);
 		if (nonEmpty(filtered)) out.fileContents = filtered;
 	}
 	if (Array.isArray(rec.paths)) out.paths = rec.paths.filter((p) => typeof p === "string" && inScope(p));
@@ -558,14 +706,40 @@ function scopeChangeEvidence(
 	) {
 		applyScopedContents(out, ctx?.toolName === "write");
 	}
+	const hasFileContent = nonEmpty(out.filesAfterChange) || nonEmpty(out.createdFiles) || nonEmpty(out.fileContents);
+	if (hasFileContent && ctx?.truncatedFiles?.some(inScope)) out.truncated = true;
 	if (out.truncated === undefined && typeof rec.truncated === "boolean") out.truncated = rec.truncated;
 	if (missingBlocked(typeof out.patch === "string" ? patchSecs : undefined)) return unpart;
+	const markCovered = (list: unknown, covered: Set<string>) => {
+		if (!Array.isArray(list)) return;
+		for (const e of list) {
+			if (!e || typeof e !== "object") continue;
+			const item = e as Record<string, unknown>;
+			if (typeof item.path === "string") covered.add(rel(item.path));
+			else if (Array.isArray(item.paths))
+				for (const p of item.paths)
+					if (typeof p === "string") covered.add(rel(p));
+					else if (Array.isArray(item.artifactIds))
+						for (const id of item.artifactIds) {
+							const ap = typeof id === "string" ? inScopeIdPaths.get(id) : undefined;
+							if (ap) covered.add(ap);
+						}
+		}
+	};
+	const covered = new Set<string>();
+	markCovered(out.filesAfterChange, covered);
+	markCovered(out.createdFiles, covered);
+	if (out.fileContents && typeof out.fileContents === "object")
+		for (const k of Object.keys(out.fileContents as Record<string, unknown>)) covered.add(rel(k));
+	if (typeof out.patch === "string") coverDiff(covered, patchSecs);
+	markCovered(out.acceptanceEvidence, covered);
+	if (Array.isArray(out.verificationMatrix)) markCovered(out.verificationMatrix, covered);
 	const hasConcrete =
 		typeof out.patch === "string" ||
 		["filesAfterChange", "createdFiles", "fileContents", "acceptanceEvidence", "verificationMatrix"].some((k) =>
 			nonEmpty(out[k]),
 		);
-	return hasConcrete ? { value: out } : unpart;
+	return hasConcrete && hasAllScoped(covered) ? { value: out } : unpart;
 }
 /** Compiles SemanticRule entries from Markdown source text (e.g. AGENTS.md, .pi/rules/*.md). FR-041, FR-042. */
 export function compileRulesFromText(text: string, sourcePath: string): SemanticRule[] {
@@ -687,12 +861,17 @@ export class SemanticProjectRuleController {
 
 	async validate(
 		phase: RulePhase,
-		input: MutationRuleInput & Pick<TaskPostflightRuleInput, "artifacts"> & Pick<CompletionRuleInput, "evidence">,
+		input: MutationRuleInput &
+			Pick<TaskPostflightRuleInput, "artifacts"> &
+			Pick<CompletionRuleInput, "evidence" | "coverageIncomplete">,
 	): Promise<RuleValidationResult> {
 		input.signal?.throwIfAborted();
 		const normRel = (f: string) => toProjectRelativePath(f, input.cwd);
 		const normChanged = input.changedFiles.map(normRel);
-		const applicable = this.rules.filter((r) => r.enabled && r.phase === phase && matchesScope(r, normChanged));
+		const coverageIncomplete = input.coverageIncomplete === true;
+		const applicable = this.rules.filter(
+			(r) => r.enabled && r.phase === phase && (coverageIncomplete || matchesScope(r, normChanged)),
+		);
 		if (applicable.length === 0) return { passed: true, violations: [], checkedRules: 0 };
 		const deterministic = applicable.filter((r) => r.owner === "deterministic");
 		const semantic = applicable.filter((r) => r.owner === "semantic");
@@ -734,13 +913,9 @@ export class SemanticProjectRuleController {
 			test: (file: string, content: string) => boolean,
 			label: string,
 			fix: string,
+			contextFree = false,
 		): "match" | "clean" | "unavailable" => {
 			const full = fileMap.get(f);
-			const added = parsedDiff ? addedLinesForFile(parsedDiff, f, normChanged) : undefined;
-			if (added !== undefined && test(f, added)) {
-				push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
-				return "match";
-			}
 			if (full !== undefined && !missingSet.has(f) && !truncatedSet.has(f)) {
 				if (test(f, full)) {
 					push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
@@ -754,9 +929,16 @@ export class SemanticProjectRuleController {
 				return "match";
 			}
 			if (scanned === "clean") return "clean";
-			if (full !== undefined && test(f, full)) {
-				push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
-				return "match";
+			if (contextFree) {
+				const added = parsedDiff ? addedLinesForFile(parsedDiff, f, normChanged) : undefined;
+				if (added !== undefined && test(f, added)) {
+					push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
+					return "match";
+				}
+				if (full !== undefined && test(f, full)) {
+					push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
+					return "match";
+				}
 			}
 			return "unavailable";
 		};
@@ -823,26 +1005,43 @@ export class SemanticProjectRuleController {
 			} else {
 				const textLower = rule.text.toLowerCase();
 				const matched = BUILTIN_FILE_CHECKS.filter(([kw]) => textLower.includes(kw));
-				for (const [, test, label, fix] of matched) {
+				for (const [kw, test, label, fix] of matched) {
 					for (const f of evalFiles) {
-						if (checkFile(rule, f, test, label, fix) === "unavailable" && ruleChangedSet.has(f)) {
+						if (
+							checkFile(rule, f, test, label, fix, kw === "hardcode key") === "unavailable" &&
+							ruleChangedSet.has(f)
+						) {
 							sawUnavailable = true;
 						}
 					}
 				}
 			}
-			if (sawUnavailable && violations.length === before) {
+			if ((sawUnavailable || coverageIncomplete) && violations.length === before) {
 				detDoubts.push({ ruleId: rule.rule_id, text: rule.text, cause: "unavailable" });
 			}
 		}
 		if (violations.some(isBlockingViolation)) {
 			const idx = violations.findIndex(isBlockingViolation);
 			if (idx > 0) violations.unshift(...violations.splice(idx, 1));
-			return this.toValidationResult(violations, evaluatedCount, input.objectiveId, input.taskId);
+			return this.toValidationResult(violations, deterministic.length, input.objectiveId, input.taskId);
 		}
 		const judged =
 			semantic.length > 0
-				? await this.judgeSemanticRules(semantic, phase, normChanged, evidence, input.signal, input.cwd, scopeCtx)
+				? coverageIncomplete
+					? {
+							findings: [] as RuleViolation[],
+							doubts: semantic.map((r) => ({ ruleId: r.rule_id, text: r.text, cause: "unavailable" as const })),
+							unavailable: "observed mutation coverage is incomplete",
+						}
+					: await this.judgeSemanticRules(
+							semantic,
+							phase,
+							normChanged,
+							evidence,
+							input.signal,
+							input.cwd,
+							scopeCtx,
+						)
 				: { findings: [], doubts: [] as RuleDoubt[], unavailable: undefined };
 		const cOf = new Map(applicable.map((r) => [r.rule_id, r.consequence]));
 		const allDoubts = [...detDoubts, ...judged.doubts];

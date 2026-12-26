@@ -216,23 +216,19 @@ import { type ResolvedWorkerOutcomeSettings, resolveWorkerOutcomeSettings } from
 
 /** The retired worker concurrency keys are reported once per process, however many settings layers or reloads carry them. */
 let retiredWorkerDelegationKeysReported = false;
-
 /** The top-level settings whose value is a string, a number or a boolean. These need no rule of their own, so they are read and written through the generic pair below instead of one hand-written getter and setter each. A setting whose value is an object or an array is not in this set and can never be reached through the pair. */
 export type PlainSettingKey = {
 	[K in keyof Settings]-?: NonNullable<Settings[K]> extends string | number | boolean ? K : never;
 }[keyof Settings];
-
 export interface SettingsManagerCreateOptions {
 	projectTrusted?: boolean;
 }
-
 export {
 	FileSettingsStorage,
 	InMemorySettingsStorage,
 	type SettingsSnapshot,
 	type SettingsStorage,
 } from "./settings-storage.ts";
-
 export class SettingsManager {
 	private storage: SettingsStorage;
 	private globalSettings: Settings;
@@ -259,7 +255,6 @@ export class SettingsManager {
 	private writeQueue: Promise<void> = Promise.resolve();
 	private errors: SettingsError[];
 	private readonly changeListeners = new IndependentObserverSet<() => void>();
-
 	private constructor(
 		storage: SettingsStorage,
 		initialGlobal: Settings,
@@ -292,7 +287,6 @@ export class SettingsManager {
 		this.reportLegacyStreamStallScopeDiagnostic();
 		this.refreshProfileRegistry();
 	}
-
 	private profileDiagnosticKeys = new Set<string>();
 	private reportProfileDiagnostic(scope: SettingsErrorScope, message: string): void {
 		const key = `${scope}:${message}`;
@@ -300,7 +294,6 @@ export class SettingsManager {
 		this.profileDiagnosticKeys.add(key);
 		this.errors.push({ scope, error: new Error(message) });
 	}
-
 	private reportWorkerDelegationDiagnostics(scope: SettingsErrorScope, settings: Settings): void {
 		const retired = RETIRED_WORKER_DELEGATION_KEYS.filter(
 			(key) => settings.workerDelegation !== undefined && Object.hasOwn(settings.workerDelegation, key),
@@ -320,9 +313,7 @@ export class SettingsManager {
 			this.recordError(scope, new Error(`Worker delegation settings: ${diagnostics.join("; ")}`));
 		}
 	}
-
 	private legacyStreamStallScopeReported = false;
-
 	/** `retry.stall.{connectMs,activeIdleMs,quietIdleMs}` used to govern every provider. They now govern local and pi-managed models only, so a file raised for a CPU-served model no longer silently leaves a dead cloud stream running for its quiet bound. Reported once, through the same channel the other settings diagnostics use, and only while no cloud budget is set (once the user writes one, the split is deliberate and there is nothing to warn about). */
 	private reportLegacyStreamStallScopeDiagnostic(): void {
 		if (this.legacyStreamStallScopeReported) return;
@@ -343,12 +334,10 @@ export class SettingsManager {
 			),
 		);
 	}
-
 	private profileSelection(configured: string[] | undefined) {
 		const external = readExternalProfiles(this.getEffectiveExternalResourceRoots());
 		return { external, names: configured ?? external.names };
 	}
-
 	private refreshProfileRegistry(
 		{ external, names } = this.profileSelection(this.configuredProfileNames()),
 		cwd = this.storage.getProfileResolutionBaseDir?.() ?? process.cwd(),
@@ -374,7 +363,6 @@ export class SettingsManager {
 		}
 		return registry;
 	}
-
 	resolveActiveResourceProfiles(cwd?: string) {
 		const names = this.configuredProfileNames();
 		if (names?.length === 0) return [];
@@ -383,11 +371,9 @@ export class SettingsManager {
 			? this.refreshProfileRegistry(selection, cwd).active.map((entry) => entry.profile)
 			: [];
 	}
-
 	resolveProfileRef(profileRef: string, registry = this.getProfileRegistry()) {
 		return registry.resolveProfileRef(profileRef, this.storage.getProfileResolutionBaseDir?.() ?? process.cwd());
 	}
-
 	private mergeEffectiveSettings(globalSettings: Settings = this.globalSettings): Settings {
 		return mergeSettingsLayers(
 			globalSettings,
@@ -396,30 +382,25 @@ export class SettingsManager {
 			this.runtimeResourceProfiles,
 		);
 	}
-
 	private recomputeSettings(): void {
 		this.settings = this.mergeEffectiveSettings();
 		this.refreshProfileRegistry();
 		this.notifyChanges();
 	}
-
 	/** Subscribe to effective-settings transitions. Listeners start synchronously; returned promises are not awaited. */
 	subscribeChanges(listener: () => void): () => void {
 		return this.changeListeners.subscribe(listener);
 	}
-
 	/** The effective value of a plain setting: what the merged settings layers resolve to. */
 	getPlain<K extends PlainSettingKey>(key: K): Settings[K] {
 		return this.settings[key];
 	}
-
 	/** Write a plain setting to the owner's own settings, mark it modified and save. */
 	setPlain<K extends PlainSettingKey>(key: K, value: Settings[K]): void {
 		this.globalSettings[key] = value;
 		this.markModified(key);
 		this.save();
 	}
-
 	private notifyChanges(): void {
 		const advisor = this.advisorRevisionKey();
 		if (advisor !== this.observedAdvisorSettings) {
@@ -428,7 +409,6 @@ export class SettingsManager {
 		}
 		this.changeListeners.notifyDetached((listener) => listener());
 	}
-
 	/** Create a SettingsManager that loads from files */
 	static create(
 		cwd: string,
@@ -437,12 +417,10 @@ export class SettingsManager {
 	): SettingsManager {
 		return SettingsManager.fromStorage(new FileSettingsStorage(cwd, agentDir), options);
 	}
-
 	/** Another session's own manager over this storage (a bot's session): the same settings, its own runtime state. */
 	sibling(): SettingsManager {
 		return SettingsManager.fromStorage(this.storage, { projectTrusted: this.projectTrusted });
 	}
-
 	/** Create a SettingsManager from an arbitrary storage backend */
 	static fromStorage(storage: SettingsStorage, options: SettingsManagerCreateOptions = {}): SettingsManager {
 		const projectTrusted = options.projectTrusted ?? true;
@@ -469,7 +447,6 @@ export class SettingsManager {
 			directoryProfileLoad.error,
 		);
 	}
-
 	/** Create an in-memory SettingsManager (no file I/O) */
 	static inMemory(settings: Partial<Settings> = {}): SettingsManager {
 		const storage = new InMemorySettingsStorage();
@@ -477,7 +454,6 @@ export class SettingsManager {
 		storage.withLock("global", () => JSON.stringify(initialSettings, null, 2));
 		return SettingsManager.fromStorage(storage);
 	}
-
 	private static tryLoadFromStorage(
 		storage: SettingsStorage,
 		scope: SettingsScope,
@@ -492,45 +468,36 @@ export class SettingsManager {
 			return { settings: {}, error: error as Error, info };
 		}
 	}
-
 	getGlobalSettings(): Settings {
 		return structuredClone(this.globalSettings);
 	}
-
 	getProjectSettings(): Settings {
 		return structuredClone(this.projectSettings);
 	}
-
 	getDirectoryResourceProfileSettings(): Settings {
 		return structuredClone(this.directoryProfileSettings);
 	}
-
 	getDirectoryResourceProfileInfo(): DirectoryResourceProfileInfo | null {
 		return this.directoryProfileInfo ? { ...this.directoryProfileInfo } : null;
 	}
-
 	getProfileRegistry(): ProfileRegistry {
 		return this.refreshProfileRegistry();
 	}
-
 	getActiveResourceProfileNames(): string[] {
 		return this.configuredProfileNames() ?? readExternalProfiles(this.getEffectiveExternalResourceRoots()).names;
 	}
-
 	private configuredProfileNames(): string[] | undefined {
 		if (this.runtimeResourceProfiles !== undefined) return [...this.runtimeResourceProfiles];
 		if (hasExplicitEmptyActiveResourceProfileSelection(this.globalSettings)) return [];
 		const names = normalizeActiveResourceProfiles(this.settings);
 		return names.length > 0 || hasExplicitActiveResourceProfileSelection(this.settings) ? names : undefined;
 	}
-
 	hasExplicitActiveResourceProfileSelection(): boolean {
 		// An explicit empty runtime/settings selection means "no profile", not an invalid profile
 		// whose authority should collapse to deny-all. Non-empty unresolved refs remain explicit and
 		// are diagnosed/strictly denied through the normal active-profile path.
 		return this.getActiveResourceProfileNames().length > 0;
 	}
-
 	/** Aggregate ONLY the active profiles' contribution to a resource kind's filter — the user's own legacy `disabledResources` list is not merged in. Includes the strict-UAC deny-all (an authority-bearing kind no active profile mentions is denied outright); that denial is profile-driven too. Shared by `getResourceProfileFilter` (which merges the legacy disable list on top) and `isResourceDeniedByActiveProfile` (which must attribute a denial to the profile ALONE — a user-only disable must never be reported as "withheld by the active resource profile"). */
 	private computeProfileOnlyResourceFilter(kind: ResourceProfileKind): Required<ResourceProfileFilterSettings> {
 		const profiles = this.resolveActiveResourceProfiles();
@@ -542,10 +509,8 @@ export class SettingsManager {
 		if (profiles.length > 0 && kind !== "themes" && !filter.allow.length && !filter.block.length) {
 			return { allow: [], block: ["*"] };
 		}
-
 		return filter;
 	}
-
 	private legacyResourceFilter(kind: ResourceProfileKind): ResourceProfileFilterSettings {
 		return mergeResourceProfileFilters([
 			collectLegacyDisabledFilterFromSettings(this.globalSettings, kind),
@@ -553,27 +518,23 @@ export class SettingsManager {
 			collectLegacyDisabledFilterFromSettings(this.directoryProfileSettings, kind),
 		]);
 	}
-
 	getResourceProfileFilter(kind: ResourceProfileKind): Required<ResourceProfileFilterSettings> {
 		return mergeResourceProfileFilters([
 			this.legacyResourceFilter(kind),
 			this.computeProfileOnlyResourceFilter(kind),
 		]);
 	}
-
 	/** Explicit off-switch for passive default-on resources. Unlike the strict profile grant, an omitted allow entry is not a disable: only disabledResources, the resource selector's negative filters, or an authored profile block wins. This keeps default-on cosmetic resources available without weakening the import boundary for ordinary authority-bearing extensions. */
 	isResourceExplicitlyDisabled(kind: ResourceProfileKind, resourcePath: string, baseDir = ""): boolean {
 		const userDisabled = this.legacyResourceFilter(kind).block;
 		if (matchesResourceProfilePattern(resourcePath, userDisabled ?? [], baseDir)) return true;
 		if (isResourceDisabledByTopLevelOverrides(this.settings, kind, resourcePath, baseDir)) return true;
-
 		for (const profile of this.resolveActiveResourceProfiles()) {
 			const explicitBlocks = profile?.resources[kind]?.block ?? [];
 			if (matchesResourceProfilePattern(resourcePath, explicitBlocks, baseDir)) return true;
 		}
 		return false;
 	}
-
 	/** Profile grants the user's own disable list overrides. RATIFIED precedence: a user disable (`disabledResources` / `!` overrides) is a hard off-switch that always WINS over a profile allow (the legacy disabled filter merges into every profile filter as a block, and blocks beat allows). This helper only SURFACES the conflict so a granted-but-disabled resource doesn't look like a broken grant. */
 	getProfileGrantsOverriddenByUserDisable(kind: ResourceProfileKind): string[] {
 		const disabled = this.settings.disabledResources?.[kind] ?? [];
@@ -590,16 +551,13 @@ export class SettingsManager {
 		}
 		return [...conflicts];
 	}
-
 	isResourceAllowedByProfile(kind: ResourceProfileKind, resourcePath: string, baseDir = ""): boolean {
 		return resourceProfileAllowsPath(this.getResourceProfileFilter(kind), resourcePath, baseDir);
 	}
-
 	/** Whether the ACTIVE PROFILE alone denies this resource — the user's own legacy `disabledResources` list is ignored. A "withheld by the active resource profile" report must use this, not `isResourceAllowedByProfile`: that check merges the user's own disables in, so a plain user-disabled resource (no profile even mentioning it) would otherwise be misattributed to the profile. */
 	isResourceDeniedByActiveProfile(kind: ResourceProfileKind, resourcePath: string, baseDir = ""): boolean {
 		return !resourceProfileAllowsPath(this.computeProfileOnlyResourceFilter(kind), resourcePath, baseDir);
 	}
-
 	/** Situational soul(s) of the currently active profile(s): a system-prompt identity prefix injected while the profile is active. Multiple active profiles' souls are concatenated. */
 	getActiveProfileSoul(): string | undefined {
 		// First-wins precedence (like profile model/thinking): the most-specific active profile's soul
@@ -610,24 +568,19 @@ export class SettingsManager {
 		}
 		return undefined;
 	}
-
 	isProjectTrusted(): boolean {
 		return this.projectTrusted;
 	}
-
 	setProjectTrusted(trusted: boolean): void {
 		if (this.projectTrusted === trusted) return;
-
 		this.projectTrusted = trusted;
 		this.modifiedProjectFields.clear();
-
 		if (!trusted) {
 			this.projectSettings = {};
 			this.projectSettingsLoadError = null;
 			this.recomputeSettings();
 			return;
 		}
-
 		const projectLoad = SettingsManager.tryLoadFromStorage(this.storage, "project", trusted);
 		this.projectSettings = projectLoad.settings;
 		this.projectSettingsLoadError = projectLoad.error;
@@ -638,7 +591,6 @@ export class SettingsManager {
 		}
 		this.recomputeSettings();
 	}
-
 	async reload(): Promise<void> {
 		await this.writeQueue;
 		const globalLoad = SettingsManager.tryLoadFromStorage(this.storage, "global");
@@ -650,11 +602,9 @@ export class SettingsManager {
 			this.globalSettingsLoadError = globalLoad.error;
 			this.recordError("global", globalLoad.error);
 		}
-
 		this.modifiedFields.clear();
 		this.modifiedNestedFields.clear();
 		this.modifiedProjectFields.clear();
-
 		const projectLoad = SettingsManager.tryLoadFromStorage(this.storage, "project", this.projectTrusted);
 		if (!projectLoad.error) {
 			this.projectSettings = projectLoad.settings;
@@ -664,7 +614,6 @@ export class SettingsManager {
 			this.projectSettingsLoadError = projectLoad.error;
 			this.recordError("project", projectLoad.error);
 		}
-
 		const directoryProfileLoad = SettingsManager.tryLoadFromStorage(this.storage, "directoryProfile");
 		this.directoryProfileInfo = directoryProfileLoad.info;
 		this.directoryProfileSettingsLoadError = directoryProfileLoad.error;
@@ -674,11 +623,9 @@ export class SettingsManager {
 		} else {
 			this.recordError("directoryProfile", directoryProfileLoad.error);
 		}
-
 		this.orchestratorSelection = undefined;
 		this.recomputeSettings();
 	}
-
 	/** Capture the complete in-memory settings generation before runtime reload mutates it. */
 	createReloadSnapshot(): SettingsReloadSnapshot {
 		return {
@@ -702,7 +649,6 @@ export class SettingsManager {
 			errors: [...this.errors],
 		};
 	}
-
 	/** Restore a failed runtime reload without changing the on-disk settings generation. */
 	restoreReloadSnapshot(snapshot: SettingsReloadSnapshot): void {
 		this.globalSettings = structuredClone(snapshot.globalSettings);
@@ -726,7 +672,6 @@ export class SettingsManager {
 		this.refreshProfileRegistry();
 		this.notifyChanges();
 	}
-
 	/** Apply additional overrides on top of current settings */
 	applyOverrides(overrides: Partial<Settings>): void {
 		const normalizedOverrides = { ...overrides };
@@ -738,13 +683,11 @@ export class SettingsManager {
 		this.settings = deepMergeSettings(this.settings, normalizedOverrides);
 		this.notifyChanges();
 	}
-
 	/** Select runtime-only resource profiles, e.g. from CLI/subagent launch options. */
 	setRuntimeResourceProfiles(profileNames: string[]): void {
 		this.runtimeResourceProfiles = normalizeResourceProfileNames(profileNames);
 		this.recomputeSettings();
 	}
-
 	/** Add one-shot profile definitions from CLI/SDK/ephemeral agent launch input. Never writes to disk. */
 	addInlineResourceProfileDefinitions(
 		profiles: Record<string, ResourceProfileSettings | ProfileDefinitionInput>,
@@ -761,13 +704,11 @@ export class SettingsManager {
 		this.inlineResourceProfileDefinitions = next;
 		this.refreshProfileRegistry();
 	}
-
 	/** Replace profile definitions discovered inside loaded resource files. Never writes to disk. */
 	replaceDiscoveredResourceProfileDefinitions(profiles: Record<string, ResourceProfileSettings>): void {
 		this.discoveredResourceProfileDefinitions = { ...profiles };
 		this.refreshProfileRegistry();
 	}
-
 	/** Add profile definitions discovered after resource resolution, e.g. context agent files. Never writes to disk. */
 	addDiscoveredResourceProfileDefinitions(profiles: Record<string, ResourceProfileSettings>): void {
 		this.discoveredResourceProfileDefinitions = mergeResourceProfileMap(
@@ -776,7 +717,6 @@ export class SettingsManager {
 		);
 		this.refreshProfileRegistry();
 	}
-
 	private rewriteProfileSelections(scope: "session" | "reusable-file", oldName: string, newName?: string): void {
 		if (this.runtimeResourceProfiles?.includes(oldName)) {
 			this.runtimeResourceProfiles = rewriteProfileNames(this.runtimeResourceProfiles, oldName, newName);
@@ -791,31 +731,26 @@ export class SettingsManager {
 			this.markModified("activeResourceProfiles");
 			this.save();
 		}
-
 		const projectSettings = structuredClone(this.projectSettings);
 		if (rewriteActiveProfileReference(projectSettings, oldName, newName)) {
 			this.modifiedProjectFields.add("activeResourceProfile");
 			this.modifiedProjectFields.add("activeResourceProfiles");
 			this.save(projectSettings);
 		}
-
 		if (rewriteActiveProfileReference(this.directoryProfileSettings, oldName, newName)) {
 			this.updateScopedSection("directoryProfile", "activeResourceProfile", () => {});
 		}
 		this.recomputeSettings();
 	}
-
 	getProfileFilePath(profileName: string): string {
 		const normalized = normalizeProfileName(profileName);
 		const profilesDir = this.storage.getProfilesDir?.();
 		if (!profilesDir) throw new Error("Profiles directory is not configured");
 		return join(resolve(profilesDir), `${normalized}.json`);
 	}
-
 	setProfileDefinition(profileName: string, definition: ProfileDefinitionInput, scope: ProfilePersistenceScope): void {
 		const name = normalizeProfileName(profileName);
 		const resources = sanitizeProfileResources(definition.resources);
-
 		if (scope === "session") {
 			const next = { ...this.inlineResourceProfileDefinitions };
 			const payload = mergeProfileDefinition(name, definition, resources, next[name]);
@@ -828,14 +763,12 @@ export class SettingsManager {
 			this.refreshProfileRegistry();
 			return;
 		}
-
 		if (scope !== "reusable-file") {
 			this.updateScopedSection(scope, "resourceProfiles", (settings) =>
 				updateStoredProfileDefinition(settings, name, definition, resources),
 			);
 			return;
 		}
-
 		const path = this.getProfileFilePath(name);
 		const existing = existsSync(path)
 			? parseProfileFileDefinition(readFileSync(path, "utf-8"), name)
@@ -846,11 +779,9 @@ export class SettingsManager {
 			writeFileSync(path, JSON.stringify(payload, null, 2), "utf-8");
 		});
 	}
-
 	/** Delete a profile from the selected scope. */
 	deleteProfile(profileName: string, scope: ProfilePersistenceScope): void {
 		const name = normalizeProfileName(profileName);
-
 		if (scope === "session") {
 			const next = { ...this.inlineResourceProfileDefinitions };
 			delete next[name];
@@ -858,25 +789,21 @@ export class SettingsManager {
 			this.rewriteProfileSelections(scope, name);
 			return;
 		}
-
 		if (scope !== "reusable-file") {
 			this.updateScopedSection(scope, "resourceProfiles", (settings) =>
 				deleteStoredProfileDefinition(settings, name),
 			);
 			return;
 		}
-
 		const profilePath = this.getProfileFilePath(name);
 		if (!existsSync(profilePath)) throw new Error(`Profile not found: ${name}`);
 		this.mutateProfileFiles(() => rmSync(profilePath, { force: true }));
 		this.rewriteProfileSelections(scope, name);
 	}
-
 	renameProfile(profileName: string, newProfileName: string, scope: ProfilePersistenceScope): void {
 		const oldName = normalizeProfileName(profileName);
 		const newName = normalizeProfileName(newProfileName);
 		if (oldName === newName) return;
-
 		if (scope === "session") {
 			const profile = this.inlineResourceProfileDefinitions[oldName];
 			if (!profile) throw new Error(`Profile not found: ${oldName}`);
@@ -885,14 +812,12 @@ export class SettingsManager {
 			this.rewriteProfileSelections(scope, oldName, newName);
 			return;
 		}
-
 		if (scope !== "reusable-file") {
 			this.updateScopedSection(scope, "resourceProfiles", (settings) =>
 				renameStoredProfileDefinition(settings, oldName, newName),
 			);
 			return;
 		}
-
 		const oldPath = this.getProfileFilePath(oldName);
 		const newPath = this.getProfileFilePath(newName);
 		if (!existsSync(oldPath)) throw new Error(`Profile not found: ${oldName}`);
@@ -905,7 +830,6 @@ export class SettingsManager {
 		});
 		this.rewriteProfileSelections(scope, oldName, newName);
 	}
-
 	/** Set active profile selection in the selected scope. */
 	setActiveProfile(profileName: string | undefined, scope: Exclude<ProfilePersistenceScope, "reusable-file">): void {
 		const name = profileName ? normalizeProfileSelection(profileName) : undefined;
@@ -917,7 +841,6 @@ export class SettingsManager {
 			setActiveProfileInSettings(settings, name),
 		);
 	}
-
 	/** Atomically replace the global profile/authority fields used by config restore and rollback. */
 	replaceGlobalResourceProfileConfiguration(configuration: GlobalResourceProfileConfiguration): void {
 		const next = structuredClone(this.globalSettings);
@@ -938,7 +861,6 @@ export class SettingsManager {
 		this.globalSettings = next;
 		this.save();
 	}
-
 	/** Restore one profile definition's persistent owner after a post-doctor commit failure. */
 	restoreProfileDefinitionFromReloadSnapshot(
 		profileName: string,
@@ -953,7 +875,6 @@ export class SettingsManager {
 			this.refreshProfileRegistry();
 			return;
 		}
-
 		const restoreDefinition = (settings: Settings, previous: Settings): void => {
 			const definitions = structuredClone(settings.resourceProfiles ?? {});
 			const oldDefinition = previous.resourceProfiles?.[name];
@@ -962,7 +883,6 @@ export class SettingsManager {
 			if (Object.keys(definitions).length > 0) settings.resourceProfiles = definitions;
 			else delete settings.resourceProfiles;
 		};
-
 		const previous =
 			scope === "global"
 				? snapshot.globalSettings
@@ -971,7 +891,6 @@ export class SettingsManager {
 					: snapshot.directoryProfileSettings;
 		this.updateScopedSection(scope, "resourceProfiles", (settings) => restoreDefinition(settings, previous));
 	}
-
 	/** Mark a global field as modified during this session */
 	private markModified(field: keyof Settings, nestedKey?: string): void {
 		this.modifiedFields.add(field);
@@ -980,32 +899,26 @@ export class SettingsManager {
 			this.modifiedNestedFields.get(field)!.add(nestedKey);
 		}
 	}
-
 	private assertProjectTrustedForWrite(): void {
 		if (!this.projectTrusted) throw new Error("Project is not trusted; refusing to write project settings");
 	}
-
 	private recordError(scope: SettingsErrorScope, error: unknown): void {
 		const normalizedError = error instanceof Error ? error : new Error(String(error));
 		this.errors.push({ scope, error: normalizedError });
 	}
-
 	private clearModifiedScope(scope: SettingsScope): void {
 		if (scope === "global") {
 			this.modifiedFields.clear();
 			this.modifiedNestedFields.clear();
 			return;
 		}
-
 		if (scope === "project") this.modifiedProjectFields.clear();
 	}
-
 	/** Reusable profile files (`profiles/<name>.json`) are the one settings artifact written outside the queued scopes: callers read them straight back, so the write stays synchronous and touches no scope's pending-field bookkeeping. They get the same worker suppression as `enqueueWrite`. */
 	private mutateProfileFiles(task: () => void): void {
 		if (isWorkerSession()) return;
 		task();
 	}
-
 	private enqueueWrite(scope: SettingsScope, task: () => void): void {
 		// Zero-footprint (worker session): this is the universal disk-write choke for every settings
 		// scope, including separately queued directory profile writes.
@@ -1022,7 +935,6 @@ export class SettingsManager {
 				this.recordError(scope, error);
 			});
 	}
-
 	private persistScopedSettings(
 		scope: SettingsScope,
 		snapshotSettings: Settings,
@@ -1049,11 +961,9 @@ export class SettingsManager {
 					(mergedSettings as Record<string, unknown>)[field] = value;
 				}
 			}
-
 			return JSON.stringify(mergedSettings, null, 2);
 		});
 	}
-
 	private save(project?: Settings): void {
 		if (project) {
 			this.assertProjectTrustedForWrite();
@@ -1067,7 +977,6 @@ export class SettingsManager {
 		const nested = project ? undefined : structuredClone(this.modifiedNestedFields);
 		this.enqueueWrite(scope, () => this.persistScopedSettings(scope, snapshot, fields, nested));
 	}
-
 	/** Validate and publish against the locked, current settings generation. */
 	async activateLocalModelPool(
 		refs: readonly string[],
@@ -1113,7 +1022,6 @@ export class SettingsManager {
 		this.directoryProfileSettings = validated.directoryProfileSettings;
 		this.recomputeSettings();
 	}
-
 	private prepareLocalModelPool(refs: readonly string[], signal?: AbortSignal): Settings {
 		if (refs.length === 0 || refs.some((ref) => !ref.startsWith("ollama/") || ref.length <= "ollama/".length)) {
 			throw new Error("A nonempty Ollama model pool is required");
@@ -1166,42 +1074,33 @@ export class SettingsManager {
 	async flush(): Promise<void> {
 		await this.writeQueue;
 	}
-
 	drainErrors(): SettingsError[] {
 		const drained = [...this.errors];
 		this.errors = [];
 		return drained;
 	}
-
 	getLastChangelogVersion(): string | undefined {
 		return this.settings.lastChangelogVersion;
 	}
-
 	setLastChangelogVersion(version: string): void {
 		this.setPlain("lastChangelogVersion", version);
 	}
-
 	getSessionDir(): string | undefined {
 		const sessionDir = this.settings.sessionDir;
 		return sessionDir ? normalizePath(sessionDir) : sessionDir;
 	}
-
 	getDefaultProvider(): string | undefined {
 		return this.settings.defaultProvider;
 	}
-
 	getDefaultModel(): string | undefined {
 		return this.settings.defaultModel;
 	}
-
 	setDefaultProvider(provider: string): void {
 		this.setPlain("defaultProvider", provider);
 	}
-
 	setDefaultModel(modelId: string): void {
 		this.setPlain("defaultModel", modelId);
 	}
-
 	setDefaultModelAndProvider(provider: string, modelId: string): void {
 		this.globalSettings.defaultProvider = provider;
 		this.globalSettings.defaultModel = modelId;
@@ -1209,38 +1108,30 @@ export class SettingsManager {
 		this.markModified("defaultModel");
 		this.save();
 	}
-
 	getSteeringMode(): "all" | "one-at-a-time" {
 		// Every queued steering message reaches the next model turn together; the census saw the
 		// second of two steers wait a whole turn with nothing on screen saying so.
 		return this.settings.steeringMode || "all";
 	}
-
 	setSteeringMode(mode: "all" | "one-at-a-time"): void {
 		this.setPlain("steeringMode", mode);
 	}
-
 	getFollowUpMode(): "all" | "one-at-a-time" {
 		return this.settings.followUpMode || "one-at-a-time";
 	}
-
 	setFollowUpMode(mode: "all" | "one-at-a-time"): void {
 		this.setPlain("followUpMode", mode);
 	}
-
 	getTheme(): string | undefined {
 		return this.settings.theme;
 	}
-
 	setTheme(theme: string): void {
 		this.setPlain("theme", theme);
 	}
-
 	/** The configured resource catalog directory, if any (round resource management). */
 	getCatalogDir(): string | undefined {
 		return this.settings.catalogDir;
 	}
-
 	setCatalogDir(dir: string | undefined): void {
 		if (dir) {
 			this.globalSettings.catalogDir = dir;
@@ -1250,20 +1141,16 @@ export class SettingsManager {
 		this.markModified("catalogDir");
 		this.save();
 	}
-
 	getDefaultThinkingLevel(): ThinkingLevel | undefined {
 		return this.settings.defaultThinkingLevel;
 	}
-
 	setDefaultThinkingLevel(level: ThinkingLevel): void {
 		this.setPlain("defaultThinkingLevel", level);
 	}
-
 	getFastModePreference(provider: string): FastModePreference | undefined {
 		const preference = this.settings.fastMode?.[provider];
 		return typeof preference === "boolean" || preference === "ultrafast" ? preference : undefined;
 	}
-
 	setFastModePreference(provider: string, preference: FastModePreference): void {
 		if (!provider || provider === "__proto__" || provider === "constructor" || provider === "prototype") {
 			throw new TypeError(`Invalid fast-mode provider '${provider}'.`);
@@ -1275,69 +1162,54 @@ export class SettingsManager {
 		this.markModified("fastMode", provider);
 		this.save();
 	}
-
 	getFastModeEnabled(provider: string): boolean | undefined {
 		const preference = this.getFastModePreference(provider);
 		return preference === "ultrafast" ? true : preference;
 	}
-
 	setFastModeEnabled(provider: string, enabled: boolean): void {
 		this.setFastModePreference(provider, enabled);
 	}
-
 	getTransport(): TransportSetting {
 		return this.settings.transport ?? "auto";
 	}
-
 	setTransport(transport: TransportSetting): void {
 		this.setPlain("transport", transport);
 	}
-
 	getCompactionEnabled(): boolean {
 		return this.settings.compaction?.enabled ?? DEFAULT_COMPACTION_SETTINGS.enabled;
 	}
-
 	setCompactionEnabled(enabled: boolean): void {
 		this.globalSettings.compaction ??= {};
 		this.globalSettings.compaction.enabled = enabled;
 		this.markModified("compaction", "enabled");
 		this.save();
 	}
-
 	getCompactionReserveTokens(): number {
 		return this.settings.compaction?.reserveTokens ?? DEFAULT_COMPACTION_SETTINGS.reserveTokens;
 	}
-
 	getCompactionKeepRecentTokens(): number {
 		return this.settings.compaction?.keepRecentTokens ?? DEFAULT_COMPACTION_SETTINGS.keepRecentTokens;
 	}
-
 	getCompactionTriggerPercent(): number {
 		const triggerPercent = this.settings.compaction?.triggerPercent ?? DEFAULT_COMPACTION_SETTINGS.triggerPercent;
 		if (triggerPercent === undefined) throw new Error("default compaction triggerPercent is not configured");
 		return triggerPercent;
 	}
-
 	hasExplicitCompactionTriggerPercent(): boolean {
 		return this.settings.compaction?.triggerPercent !== undefined;
 	}
-
 	/** Skill curator (#32). Auto-archive of stale reflection-promoted skills is ON by default (restorable, announced, promoted-only). Set `autoArchive: false` to make it propose-only (`/curate`). */
 	getCuratorSettings(): { autoArchive: boolean; staleDays: number } {
 		return resolveCuratorSettings(this.settings);
 	}
-
 	/** Optional per-turn cost guard (#34). Explicit `enabled: true` is mandatory; this keeps positive thresholds written by older releases dormant instead of silently restoring a spend guard. */
 	getCostGuardSettings(): CostGuardSettings {
 		return normalizeCostGuardSettings(this.settings.costGuard ?? {});
 	}
-
 	setCostGuardSettings(settings: CostGuardSettings, scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "costGuard", () => normalizeCostGuardSettings(settings));
 	}
-
 	private readonly reasoningLevelRejected = new Map<string, unknown>();
-
 	/** One request-local reasoning setting (see {@link ReasoningSettings}). An unrecognized value is reported once by name through the settings diagnostics and then reads as unset, so a typo neither reaches the provider nor passes silently. */
 	private readReasoningLevelSetting(
 		key: "hostTurnThinking" | "bookkeepingThinking",
@@ -1357,17 +1229,14 @@ export class SettingsManager {
 		}
 		return undefined;
 	}
-
 	/** Host-turn reasoning policy (see {@link ReasoningSettings.hostTurnThinking}). */
 	getHostTurnThinkingLevel(): ThinkingLevel | "inherit" | undefined {
 		return this.readReasoningLevelSetting("hostTurnThinking", "one level below the session level");
 	}
-
 	/** Bookkeeping-continuation reasoning policy (see {@link ReasoningSettings.bookkeepingThinking}). */
 	getBookkeepingThinkingLevel(): ThinkingLevel | "inherit" | undefined {
 		return this.readReasoningLevelSetting("bookkeepingThinking", "low, clamped to the session level");
 	}
-
 	/** Both request-local reasoning policies, read live for the next request. */
 	getCheapTurnSettings(): {
 		hostTurn: ThinkingLevel | "inherit" | undefined;
@@ -1375,11 +1244,9 @@ export class SettingsManager {
 	} {
 		return { hostTurn: this.getHostTurnThinkingLevel(), bookkeeping: this.getBookkeepingThinkingLevel() };
 	}
-
 	getFailoverSettings(): Required<FailoverSettings> {
 		return { subscriptionHop: this.settings.failover?.subscriptionHop ?? true };
 	}
-
 	private effectiveModelRouter(settings: Settings) {
 		const merged: ModelRouterSettings = {};
 		for (const profile of this.resolveActiveResourceProfiles().reverse()) {
@@ -1392,27 +1259,22 @@ export class SettingsManager {
 			this.getCompiledOrchestratorProfile()?.modelRouterOverlay,
 		);
 	}
-
 	/** What an unset `modelRouter.enabled` means for this session: routing is on when the session has System One to judge it, off otherwise. The session sets it once it knows; an explicit setting wins. */
 	setModelRouterDefaultEnabled(enabled: boolean): void {
 		this.modelRouterDefaultEnabled = enabled;
 	}
-
 	getModelRouterSettings(scope?: SettingsScope) {
 		return scope
 			? resolveModelRouterSettings(this.scopeRecord(scope).modelRouter, this.modelRouterDefaultEnabled)
 			: this.effectiveModelRouter(this.settings);
 	}
-
 	setModelRouterSettings(settings: ModelRouterSettings, scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "modelRouter", () => resolveModelRouterSettings(settings, false));
 	}
-
 	isLocalRuntimeEnabled(runtime: "ollama" | "llamacpp" | "transformers"): boolean {
 		const cfg = this.settings.localRuntimes?.[runtime];
 		return cfg?.enabled ?? true;
 	}
-
 	setLocalRuntimeEnabled(
 		runtime: "ollama" | "llamacpp" | "transformers",
 		enabled: boolean,
@@ -1425,12 +1287,10 @@ export class SettingsManager {
 		};
 		this.updateGlobalOrProjectSection(scope, "localRuntimes", () => updated);
 	}
-
 	/** Configured auxiliary summarizer model id, or "auto" (default) to pick the cheapest authed model. */
 	getCompactionModel(): string {
 		return this.settings.compaction?.model ?? "auto";
 	}
-
 	getSelfCompactionSettings(): SelfCompactionSettings {
 		const raw = this.settings.compaction?.selfMonitor ?? {};
 		const key = JSON.stringify(raw);
@@ -1439,7 +1299,6 @@ export class SettingsManager {
 		}
 		return this.resolvedSelfCompaction.value;
 	}
-
 	getCompactionSettings(): ResolvedCompactionSettings {
 		return {
 			enabled: this.getCompactionEnabled(),
@@ -1448,46 +1307,37 @@ export class SettingsManager {
 			triggerPercent: this.getCompactionTriggerPercent(),
 		};
 	}
-
 	getLoggingSettings(): { level?: LogLevel; categories?: string[]; maxFileMb?: number; retainDays?: number } {
 		return resolveLoggingSettings(this.settings);
 	}
-
 	getOrchestratorSettings(): { delegationGate: boolean } {
 		return { delegationGate: this.settings.orchestrator?.delegationGate ?? false };
 	}
-
 	getScoutSettings(): { enabled: boolean; model: string } {
 		return {
 			enabled: this.settings.scout?.enabled ?? false,
 			model: this.settings.scout?.model ?? "auto",
 		};
 	}
-
 	setScoutSettings(settings: ScoutSettings, scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "scout", () => ({ ...settings }));
 	}
-
 	getSystemOneSettings(): ResolvedSystemOneSettings {
 		return resolveSystemOneSettings(this.settings);
 	}
-
 	/** Switches System One's provider; every evaluation resolves it anew, so the next one uses it. */
 	setSystemOneProvider(provider: SystemOneProviderChoice): void {
 		this.globalSettings.systemOne = { ...this.globalSettings.systemOne, provider };
 		this.markModified("systemOne");
 		this.save();
 	}
-
 	setSystemOneSettings(settings: SystemOneSettings, scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "systemOne", () => ({ ...settings }));
 	}
-
 	getOrchestratorProfile(): string | undefined {
 		const id = this.settings.orchestratorProfile;
 		return typeof id === "string" ? id.trim() || undefined : undefined;
 	}
-
 	getOrchestratorProfiles() {
 		const profiles = this.storage.getProfilesDir?.();
 		return loadOrchestratorProfiles({
@@ -1496,7 +1346,6 @@ export class SettingsManager {
 			projectTrusted: this.projectTrusted,
 		});
 	}
-
 	getCompiledOrchestratorProfile() {
 		this.orchestratorSelection = resolveOrchestratorSelection(
 			this.getOrchestratorProfile(),
@@ -1506,42 +1355,33 @@ export class SettingsManager {
 		);
 		return this.orchestratorSelection?.compiled;
 	}
-
 	setOrchestratorProfile(profileId: string | undefined, scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "orchestratorProfile", () => {
 			this.orchestratorSelection = undefined;
 			return profileId;
 		});
 	}
-
 	getCoworkSettings(): CoworkSettings | undefined {
 		return this.settings.cowork;
 	}
-
 	setCoworkSettings(settings: CoworkSettings, scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "cowork", () => ({ ...settings }));
 	}
-
 	getSystemOneFlags(): { enableRetentionEvalV2?: boolean; enablePriorJudges?: boolean } | undefined {
 		return this.settings.systemOneFlags;
 	}
-
 	getContextGcSettings() {
 		return getContextGcSettings(this.settings.contextGc);
 	}
-
 	getContextPromptEnforcementSettings() {
 		return resolveContextPromptEnforcementSettings(this.settings, this.getContextGcSettings());
 	}
-
 	getContextCurationSettings() {
 		return resolveContextCurationSettings(this.settings);
 	}
-
 	setContextCurationSettings(settings: ContextCurationSettings, scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "contextPolicy", (policy) => ({ ...policy, curation: { ...settings } }));
 	}
-
 	setContextPromptEnforcementSettings(
 		settings: ContextPromptEnforcementSettings,
 		scope: SettingsScope = "global",
@@ -1551,51 +1391,42 @@ export class SettingsManager {
 			enforcement: { ...settings },
 		}));
 	}
-
 	getMemoryRetrievalSettings() {
 		return resolveMemoryRetrievalSettings(this.settings);
 	}
-
 	setMemoryRetrievalSettings(settings: MemoryRetrievalSettings, scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "contextPolicy", (policy) => ({
 			...policy,
 			memory: { ...normalizeMemoryRetrievalSettings(settings), history: policy?.memory?.history },
 		}));
 	}
-
 	getMemoryHistorySettings() {
 		return resolveMemoryHistorySettings(this.settings);
 	}
-
 	setMemoryHistorySettings(settings: MemoryHistorySettings, scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "contextPolicy", (policy) => ({
 			...policy,
 			memory: { ...policy?.memory, history: normalizeMemoryHistorySettings(settings) },
 		}));
 	}
-
 	getBranchSummarySettings(): { reserveTokens: number; skipPrompt: boolean } {
 		return {
 			reserveTokens: this.settings.branchSummary?.reserveTokens ?? 16384,
 			skipPrompt: this.settings.branchSummary?.skipPrompt ?? false,
 		};
 	}
-
 	getBranchSummarySkipPrompt(): boolean {
 		return this.settings.branchSummary?.skipPrompt ?? false;
 	}
-
 	getRetryEnabled(): boolean {
 		return this.settings.retry?.enabled ?? true;
 	}
-
 	setRetryEnabled(enabled: boolean): void {
 		this.globalSettings.retry ??= {};
 		this.globalSettings.retry.enabled = enabled;
 		this.markModified("retry", "enabled");
 		this.save();
 	}
-
 	getRetrySettings(): { enabled: boolean; maxRetries: number; baseDelayMs: number } {
 		return {
 			enabled: this.getRetryEnabled(),
@@ -1603,75 +1434,59 @@ export class SettingsManager {
 			baseDelayMs: this.settings.retry?.baseDelayMs ?? 2000,
 		};
 	}
-
 	/** Stream-stall watchdog bounds (pi-agent-core reliability/watchdogs.ts) for one model class. Returns only the fields the user set, validated; unset fields fall back to that class's defaults at the wiring site (agent-session's stall resolver), which are DEFAULT_STREAM_IDLE for `local` and DEFAULT_CLOUD_STREAM_IDLE for `cloud`. Resolved per request, so edits apply live. The legacy top-level bounds are the `local` budget; a `local` entry overrides them field by field. See {@link StreamStallBudgetSettings}. */
 	getStreamStallSettings(modelClass: StreamStallModelClass): StreamStallSettings {
 		this.reportLegacyStreamStallScopeDiagnostic();
 		return resolveStreamStallSettings(this.settings, modelClass);
 	}
-
 	getHttpIdleTimeoutMs(): number {
 		return parseTimeoutSetting(this.settings.httpIdleTimeoutMs, "httpIdleTimeoutMs") ?? DEFAULT_HTTP_IDLE_TIMEOUT_MS;
 	}
-
 	setHttpIdleTimeoutMs(timeoutMs: number): void {
 		if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
 			throw new Error(`Invalid httpIdleTimeoutMs setting: ${String(timeoutMs)}`);
 		}
 		this.setPlain("httpIdleTimeoutMs", Math.floor(timeoutMs));
 	}
-
 	getProviderRetrySettings(): { timeoutMs?: number; maxRetries?: number; maxRetryDelayMs: number } {
 		return resolveProviderRetrySettings(this.settings);
 	}
-
 	/** Per-response output cap, in tokens. A model's registry limit is a theoretical maximum (grok-4.6 advertises 500,000), and a request that carries no cap lets a degenerate generation run to it: measured live, one continuation turn streamed for over twenty minutes at the model's output price with nothing persisted. Real responses, a long file write included, stay far below this default; a goal's remaining budget still narrows it further, and a model with a smaller limit keeps that limit. */
 	getMaxOutputTokens(): number {
 		return sanitizeIntegerSetting(this.settings.maxOutputTokens, DEFAULT_MAX_OUTPUT_TOKENS, 1, 2_000_000);
 	}
-
 	getWebSocketConnectTimeoutMs(): number | undefined {
 		return parseTimeoutSetting(this.settings.websocketConnectTimeoutMs, "websocketConnectTimeoutMs");
 	}
-
 	getHideThinkingBlock(): boolean {
 		return this.settings.hideThinkingBlock ?? true;
 	}
-
 	setHideThinkingBlock(hide: boolean): void {
 		this.setPlain("hideThinkingBlock", hide);
 	}
-
 	getShellPath(): string | undefined {
 		return this.settings.shellPath;
 	}
-
 	setShellPath(path: string | undefined): void {
 		this.setPlain("shellPath", path);
 	}
-
 	getExposeSessionEnvironment(): boolean {
 		return this.settings.exposeSessionEnvironment ?? true;
 	}
-
 	setExposeSessionEnvironment(enabled: boolean | undefined): void {
 		this.setPlain("exposeSessionEnvironment", enabled);
 	}
-
 	getQuietStartup(): boolean {
 		return this.settings.quietStartup ?? true;
 	}
-
 	/** Repository instruction resources are off unless a settings layer opts in. Global resources always load. */
 	getProjectContextFiles(): "on-demand" | "off" {
 		return this.settings.projectContextFiles === "on-demand" ? "on-demand" : "off";
 	}
-
 	/** One authoritative admission decision for project AGENTS-family context and instruction-bearing resources. */
 	areProjectInstructionsEnabled(): boolean {
 		return this.getProjectContextFiles() === "on-demand";
 	}
-
 	/** Which settings layer last set `projectContextFiles`, if any. */
 	getProjectContextFilesScope(): SettingsScope | undefined {
 		if (this.directoryProfileSettings.projectContextFiles !== undefined) return "directoryProfile";
@@ -1679,135 +1494,108 @@ export class SettingsManager {
 		if (this.globalSettings.projectContextFiles !== undefined) return "global";
 		return undefined;
 	}
-
 	setProjectContextFiles(mode: "on-demand" | "off", scope: SettingsScope = "directoryProfile"): void {
 		this.updateScopedSection(scope, "projectContextFiles", (settings) => {
 			settings.projectContextFiles = mode;
 		});
 	}
-
 	setQuietStartup(quiet: boolean): void {
 		this.setPlain("quietStartup", quiet);
 	}
-
 	getShellCommandPrefix(): string | undefined {
 		return this.settings.shellCommandPrefix;
 	}
-
 	setShellCommandPrefix(prefix: string | undefined): void {
 		this.setPlain("shellCommandPrefix", prefix);
 	}
-
 	getNpmCommand(): string[] | undefined {
 		return this.settings.npmCommand ? [...this.settings.npmCommand] : undefined;
 	}
-
 	setNpmCommand(command: string[] | undefined): void {
 		this.globalSettings.npmCommand = command ? [...command] : undefined;
 		this.markModified("npmCommand");
 		this.save();
 	}
-
 	getCollapseChangelog(): boolean {
 		return this.settings.collapseChangelog ?? false;
 	}
-
 	setCollapseChangelog(collapse: boolean): void {
 		this.setPlain("collapseChangelog", collapse);
 	}
-
 	getPackages(): PackageSource[] {
 		return [...(this.settings.packages ?? [])];
 	}
-
 	setPackages(packages: PackageSource[]): void {
 		this.globalSettings.packages = packages;
 		this.markModified("packages");
 		this.save();
 	}
-
 	setProjectPackages(packages: PackageSource[]): void {
 		this.updateScopedSection("project", "packages", (settings) => {
 			settings.packages = packages;
 		});
 	}
-
 	getExtensionPaths(): string[] {
 		return [...(this.settings.extensions ?? [])];
 	}
-
 	setExtensionPaths(paths: string[]): void {
 		this.globalSettings.extensions = paths;
 		this.markModified("extensions");
 		this.save();
 	}
-
 	setProjectExtensionPaths(paths: string[]): void {
 		this.updateScopedSection("project", "extensions", (settings) => {
 			settings.extensions = paths;
 		});
 	}
-
 	getSkillPaths(): string[] {
 		return [...(this.settings.skills ?? [])];
 	}
-
 	setSkillPaths(paths: string[]): void {
 		this.globalSettings.skills = paths;
 		this.markModified("skills");
 		this.save();
 	}
-
 	setProjectSkillPaths(paths: string[]): void {
 		this.updateScopedSection("project", "skills", (settings) => {
 			settings.skills = paths;
 		});
 	}
-
 	getPromptTemplatePaths(): string[] {
 		return [...(this.settings.prompts ?? [])];
 	}
-
 	setPromptTemplatePaths(paths: string[]): void {
 		this.globalSettings.prompts = paths;
 		this.markModified("prompts");
 		this.save();
 	}
-
 	setProjectPromptTemplatePaths(paths: string[]): void {
 		this.updateScopedSection("project", "prompts", (settings) => {
 			settings.prompts = paths;
 		});
 	}
-
 	getThemePaths(): string[] {
 		return [...(this.settings.themes ?? [])];
 	}
-
 	setThemePaths(paths: string[]): void {
 		this.globalSettings.themes = paths;
 		this.markModified("themes");
 		this.save();
 	}
-
 	setProjectThemePaths(paths: string[]): void {
 		this.updateScopedSection("project", "themes", (settings) => {
 			settings.themes = paths;
 		});
 	}
-
 	getEnableSkillCommands(): boolean {
 		return this.settings.enableSkillCommands ?? true;
 	}
-
 	setEnableSkillCommands(enabled: boolean): void {
 		this.setPlain("enableSkillCommands", enabled);
 	}
-
 	getMemorySystem(): MemorySystem {
 		return resolveMemorySystem(this.settings.memorySystem);
 	}
-
 	setMemorySystem(system: MemorySystem, scope: SettingsScope = "global"): void {
 		if (!isValidMemorySystem(system)) {
 			throw new Error(`Invalid memory system '${system}'. Must be 'okf' or 'icm'.`);
@@ -1816,46 +1604,37 @@ export class SettingsManager {
 			settings.memorySystem = system;
 		});
 	}
-
 	getSteStrictness(): number {
 		return normalizeSteStrictness(this.settings.steStrictness);
 	}
-
 	setSteStrictness(strictness: number): void {
 		if (!Number.isInteger(strictness) || strictness < 0 || strictness > 10) {
 			throw new Error(`Invalid steStrictness '${strictness}'. Must be an integer from 0 (off) to 10.`);
 		}
 		this.setPlain("steStrictness", strictness);
 	}
-
 	getThinkingBudgets(): ThinkingBudgetsSettings | undefined {
 		return this.settings.thinkingBudgets;
 	}
-
 	private setTerminal<K extends keyof TerminalSettings>(key: K, value: TerminalSettings[K]): void {
 		this.globalSettings.terminal ??= {};
 		this.globalSettings.terminal[key] = value;
 		this.markModified("terminal", key);
 		this.save();
 	}
-
 	getShowImages(): boolean {
 		return this.settings.terminal?.showImages ?? true;
 	}
-
 	setShowImages(show: boolean): void {
 		this.setTerminal("showImages", show);
 	}
-
 	getImageWidthCells(): number {
 		const width = finiteNumberOrUndefined(this.settings.terminal?.imageWidthCells);
 		return width === undefined ? DEFAULT_IMAGE_WIDTH_CELLS : clampImageWidthCells(width);
 	}
-
 	setImageWidthCells(width: number): void {
 		this.setTerminal("imageWidthCells", clampImageWidthCells(width));
 	}
-
 	getClearOnShrink(): boolean {
 		// Settings takes precedence, then env var, then default false
 		if (this.settings.terminal?.clearOnShrink !== undefined) {
@@ -1863,87 +1642,68 @@ export class SettingsManager {
 		}
 		return process.env.PI_CLEAR_ON_SHRINK === "1";
 	}
-
 	setClearOnShrink(enabled: boolean): void {
 		this.setTerminal("clearOnShrink", enabled);
 	}
-
 	getShowTerminalProgress(): boolean {
 		return this.settings.terminal?.showTerminalProgress ?? false;
 	}
-
 	setShowTerminalProgress(enabled: boolean): void {
 		this.setTerminal("showTerminalProgress", enabled);
 	}
-
 	getTerminalHyperlinks(): boolean | undefined {
 		return this.settings.terminal?.hyperlinks;
 	}
-
 	setTerminalHyperlinks(enabled: boolean | undefined): void {
 		this.setTerminal("hyperlinks", enabled);
 	}
-
 	getTerminalImages(): "kitty" | "iterm2" | "none" | null | undefined {
 		return this.settings.terminal?.images;
 	}
-
 	setTerminalImages(protocol: "kitty" | "iterm2" | "none" | null | undefined): void {
 		this.setTerminal("images", protocol);
 	}
-
 	getTerminalTrueColor(): boolean | undefined {
 		return this.settings.terminal?.trueColor;
 	}
-
 	setTerminalTrueColor(enabled: boolean | undefined): void {
 		this.setTerminal("trueColor", enabled);
 	}
-
 	getShowCacheMissNotices(): boolean {
 		return this.settings.showCacheMissNotices ?? false;
 	}
-
 	setShowCacheMissNotices(enabled: boolean): void {
 		this.setPlain("showCacheMissNotices", enabled);
 	}
-
 	getDefaultTools(): string[] | undefined {
 		return this.globalSettings.defaultTools ? [...this.globalSettings.defaultTools] : undefined;
 	}
-
 	setDefaultTools(tools: string[] | undefined): void {
 		this.globalSettings.defaultTools = tools ? [...tools] : undefined;
 		this.markModified("defaultTools");
 		this.save();
 	}
-
 	getImageAutoResize(): boolean {
 		return this.settings.images?.autoResize ?? true;
 	}
-
 	setImageAutoResize(enabled: boolean): void {
 		this.globalSettings.images ??= {};
 		this.globalSettings.images.autoResize = enabled;
 		this.markModified("images", "autoResize");
 		this.save();
 	}
-
 	getBlockImages(): boolean {
 		return this.settings.images?.blockImages ?? false;
 	}
-
 	setBlockImages(blocked: boolean): void {
 		this.globalSettings.images ??= {};
 		this.globalSettings.images.blockImages = blocked;
 		this.markModified("images", "blockImages");
 		this.save();
 	}
-
 	getClipboardImageDirectory(): string | undefined {
 		return this.settings.images?.clipboardDirectory?.trim() || undefined;
 	}
-
 	setClipboardImageDirectory(directory: string | undefined): void {
 		this.globalSettings.images ??= {};
 		if (directory?.trim()) {
@@ -1954,28 +1714,23 @@ export class SettingsManager {
 		this.markModified("images", "clipboardDirectory");
 		this.save();
 	}
-
 	getEnabledModels(): string[] | undefined {
 		return this.settings.enabledModels;
 	}
-
 	setEnabledModels(patterns: string[] | undefined): void {
 		this.globalSettings.enabledModels = patterns;
 		this.markModified("enabledModels");
 		this.save();
 	}
-
 	/** Merge any supplied references into the canonical favorites without persisting them. */
 	getModelFavorites(refs?: readonly string[]): ModelFavorite[] {
 		return resolveModelFavorites(this.settings, refs);
 	}
-
 	isModelFavorite(provider: string, modelId: string): boolean {
 		return this.getModelFavorites().some(
 			(favorite) => favorite.provider === provider && favorite.modelId === modelId,
 		);
 	}
-
 	toggleModelFavorite(provider: string, modelId: string): void {
 		const favorites = this.getModelFavorites();
 		const index = favorites.findIndex((favorite) => favorite.provider === provider && favorite.modelId === modelId);
@@ -1985,15 +1740,12 @@ export class SettingsManager {
 		this.markModified("modelFavorites");
 		this.save();
 	}
-
 	getWorkbenchSettings(): Required<WorkbenchSettings> {
 		return resolveWorkbenchSettings(this.settings);
 	}
-
 	setWorkbenchSetting<K extends keyof WorkbenchSettings>(key: K, value: Required<WorkbenchSettings>[K]): void {
 		this.setWorkbenchSettings({ [key]: value });
 	}
-
 	/** One write for a geometry change that touches several keys. */
 	setWorkbenchSettings(values: Partial<Required<WorkbenchSettings>>): void {
 		this.globalSettings.workbench ??= {};
@@ -2003,71 +1755,55 @@ export class SettingsManager {
 		}
 		this.save();
 	}
-
 	/** What a project with no saved trust decision gets. Global only: a project cannot decide its own trust. */
 	getProjectTrustDefault(): "trusted" | "untrusted" {
 		return this.globalSettings.projectTrust === "untrusted" ? "untrusted" : "trusted";
 	}
-
 	getDoubleEscapeAction(): "fork" | "tree" | "none" {
 		return this.settings.doubleEscapeAction ?? "tree";
 	}
-
 	setDoubleEscapeAction(action: "fork" | "tree" | "none"): void {
 		this.setPlain("doubleEscapeAction", action);
 	}
-
 	getTreeFilterMode(): TreeFilterMode {
 		const mode = this.settings.treeFilterMode;
 		return mode && TREE_FILTER_MODES.includes(mode) ? mode : "default";
 	}
-
 	setTreeFilterMode(mode: TreeFilterMode): void {
 		this.setPlain("treeFilterMode", mode);
 	}
-
 	getShowHardwareCursor(): boolean {
 		return this.settings.showHardwareCursor ?? process.env.PI_HARDWARE_CURSOR === "1";
 	}
-
 	setShowHardwareCursor(enabled: boolean): void {
 		this.setPlain("showHardwareCursor", enabled);
 	}
-
 	getEditorPaddingX(): number {
 		return this.settings.editorPaddingX ?? 0;
 	}
-
 	setEditorPaddingX(padding: number): void {
 		this.setPlain("editorPaddingX", Math.max(0, Math.min(3, Math.floor(padding))));
 	}
-
 	getAutocompleteMaxVisible(): number {
 		return this.settings.autocompleteMaxVisible ?? 5;
 	}
-
 	setAutocompleteMaxVisible(maxVisible: number): void {
 		this.setPlain("autocompleteMaxVisible", Math.max(3, Math.min(20, Math.floor(maxVisible))));
 	}
-
 	getCodeBlockIndent(): string {
 		return this.settings.markdown?.codeBlockIndent ?? "  ";
 	}
-
 	getWarnings(): WarningSettings {
 		return { ...(this.settings.warnings ?? {}) };
 	}
-
 	setWarnings(warnings: WarningSettings): void {
 		this.globalSettings.warnings = { ...warnings };
 		this.markModified("warnings");
 		this.save();
 	}
-
 	getSelfModificationSettings(): { enabled: boolean; sourcePath?: string; sourcePaths?: string[] } {
 		return resolveSelfModificationSettings(this.settings);
 	}
-
 	setSelfModificationSettings(settings: SelfModificationSettings, scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "selfModification", (existing) => ({
 			...existing,
@@ -2075,15 +1811,12 @@ export class SettingsManager {
 			sourcePaths: settings.sourcePaths ?? existing?.sourcePaths,
 		}));
 	}
-
 	getAutonomySettings(): Required<AutonomySettings> {
 		return resolveAutonomySettings(this.settings);
 	}
-
 	setAutonomySettings(settings: AutonomySettings, scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "autonomy", () => ({ ...settings }));
 	}
-
 	/** Results waiting for the owner's review at which the one review-backlog notice is raised; 0 means never. */
 	getReviewWaitingNoticeAt(): number {
 		return sanitizeIntegerSetting(
@@ -2093,11 +1826,9 @@ export class SettingsManager {
 			MAX_REVIEW_WAITING_NOTICE_AT,
 		);
 	}
-
 	getProactivitySettings(scope?: "global"): ResolvedProactivitySettings {
 		return resolveProactivitySettings(scope === "global" ? this.globalSettings : this.settings);
 	}
-
 	/** Acting-ahead bounds, read like standing grants: only from the layers the owner writes under the agent directory (directory profile first, then global), never the project's own settings. Any settings load error turns it off. */
 	getActAheadSettings(): ResolvedActAheadSettings {
 		const resolved = resolveActAheadSettings([
@@ -2108,7 +1839,6 @@ export class SettingsManager {
 			this.globalSettingsLoadError ?? this.projectSettingsLoadError ?? this.directoryProfileSettingsLoadError;
 		return loadError ? { ...resolved, enabled: false } : resolved;
 	}
-
 	/** What delivered notes teach the review, read like acting ahead: only from the layers the owner writes under the agent directory (directory profile first, then global), never the project's own settings. */
 	getProactivityFeedbackSettings(): ResolvedProactivityFeedbackSettings {
 		return resolveProactivityFeedbackSettings([
@@ -2116,7 +1846,6 @@ export class SettingsManager {
 			this.globalSettings.proactivity?.feedback,
 		]);
 	}
-
 	/** Replaces the layer's proactivity settings; the layer's `actAhead` and `feedback` stay unless `settings` sets them. */
 	setProactivitySettings(settings: ProactivitySettings, scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "proactivity", (layer) => {
@@ -2125,26 +1854,21 @@ export class SettingsManager {
 			return { ...settings, ...(actAhead ? { actAhead } : {}), ...(feedback ? { feedback } : {}) };
 		});
 	}
-
 	/** Leaders as sub-orchestrators: the nesting depth, the default when unset or out of range. */
 	getLeaderSettings(): Required<LeaderSettings> {
 		return resolveLeaderSettings(this.settings.leaders);
 	}
-
 	/** Retention of closed orchestration work: the days a closed unit stays before idle release (0 keeps it). */
 	getOrchestrationRetentionSettings(): { closedObjectiveDays: number } {
 		return resolveOrchestrationRetention(this.settings.orchestration);
 	}
-
 	getRoutinesSettings(): Required<Pick<RoutinesSettings, "automaticIntake" | "maxResultWakesPerDay">> {
 		return resolveRoutinesSettings(this.settings);
 	}
-
 	/** Bounds of routines run away; the daemon reads them for the whole agent dir. */
 	getRoutineAwaySettings(scope?: "global"): ResolvedRoutineAwaySettings {
 		return resolveRoutineAwaySettings(scope === "global" ? this.globalSettings : this.settings);
 	}
-
 	/** Whether the daemon starts with the owner's login (see `away-service.ts`). It installs a service on this machine, so it is read like a standing grant: only from the layers the owner writes under the agent directory (directory profile first, then global), never the project's own settings. Any settings load error reads as `notify`, which installs nothing. */
 	getRoutineAwayAutostart(): RoutineAwayAutostart {
 		if (this.globalSettingsLoadError ?? this.projectSettingsLoadError ?? this.directoryProfileSettingsLoadError)
@@ -2154,58 +1878,45 @@ export class SettingsManager {
 			.find((value) => value !== undefined);
 		return written === "off" || written === "on" ? written : "notify";
 	}
-
 	getResearchLaneSettings(): ResolvedResearchLaneSettings {
 		return resolveResearchLaneSettings(this.settings);
 	}
-
 	setResearchLaneSettings(settings: ResearchLaneSettings, scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "researchLane", () => ({ ...settings }));
 	}
-
 	getToolOutputSettings(): ResolvedToolOutputSettings {
 		return resolveToolOutputSettings(this.settings);
 	}
-
 	getFleetSettings(): ResolvedFleetSettings {
 		return resolveFleetSettings(this.settings);
 	}
-
 	setFleetSettings(settings: FleetSettings): void {
 		this.globalSettings.fleet = structuredClone(settings);
 		this.markModified("fleet");
 		this.save();
 	}
-
 	getWorktreeSyncSettings(): ResolvedWorktreeSyncSettings {
 		return resolveWorktreeSyncSettings(this.settings);
 	}
-
 	getProcessMatrixSettings(): ResolvedProcessMatrixSettings {
 		return resolveProcessMatrixSettings(this.settings);
 	}
-
 	getWindowsShellSettings(): ResolvedWindowsShellSettings {
 		return resolveWindowsShellSettings(this.settings);
 	}
-
 	getProviderAdmissionSettings(): ResolvedProviderAdmissionSettings {
 		return resolveProviderAdmissionSettings(this.settings);
 	}
-
 	getToolExecutionSettings(): ResolvedToolExecutionSettings {
 		return resolveToolExecutionSettings(this.settings);
 	}
-
 	/** The `fileEncodings` rules in the order they are consulted: this project's first, then the global ones it does not already cover. The effective-settings merge cannot express that on its own — merging two maps keeps the global declaration order — so the layers are read directly. */
 	getFileEncodings(): FileEncodingRule[] {
 		return resolveFileEncodingRules([this.directoryProfileSettings, this.projectSettings, this.globalSettings]);
 	}
-
 	getBackgroundToolSettings(): ResolvedBackgroundToolSettings {
 		return resolveBackgroundToolSettings(this.settings);
 	}
-
 	getEdgeSettings(): ResolvedEdgeSettings {
 		const loadError =
 			this.globalSettingsLoadError ?? this.projectSettingsLoadError ?? this.directoryProfileSettingsLoadError;
@@ -2214,39 +1925,32 @@ export class SettingsManager {
 			this.globalSettings.edge,
 		]);
 	}
-
 	/** Channel admission policies, read like standing grants: only from the layers the owner writes under the agent directory (directory profile first, then global), never the project's own settings. Any settings load error withholds every policy, so no channel starts. */
 	getChannelPolicies(): ReadonlyMap<string, ChannelPolicyResolution> {
 		if (this.globalSettingsLoadError ?? this.projectSettingsLoadError ?? this.directoryProfileSettingsLoadError)
 			return new Map();
 		return resolveChannelPolicies([this.directoryProfileSettings.channels, this.globalSettings.channels]);
 	}
-
 	/** The policies the daemon serves channels under while no session is open: the global layer alone (the daemon has no directory), so only `channels.<name>.awayCwd` written there names where. A global load error withholds them all. */
 	getAwayChannelPolicies(): ReadonlyMap<string, ChannelPolicyResolution> {
 		if (this.globalSettingsLoadError) return new Map();
 		return resolveChannelPolicies([this.globalSettings.channels]);
 	}
-
 	getWorkerDelegationSettings(): ResolvedWorkerDelegationSettings {
 		return resolveWorkerDelegationSettings(this.settings);
 	}
-
 	/** The escalation ladder and outcome ledger settings: hands-off defaults with the owner's overrides on top. */
 	getWorkerOutcomeSettings(): ResolvedWorkerOutcomeSettings {
 		return resolveWorkerOutcomeSettings(normalizeWorkerDelegationLayer(this.settings.workerDelegation)?.outcomes);
 	}
-
 	/** Worker thinking relative to the foreground when neither authority nor profile pins it. */
 	getWorkerThinkingPolicy(): WorkerThinkingPolicy {
 		return resolveWorkerThinkingPolicy(this.settings);
 	}
-
 	/** Which account fresh workers run on and the ordered routing candidates. */
 	getWorkerAccountRouting(): WorkerAccountRouting {
 		return resolveWorkerAccountRouting(this.settings);
 	}
-
 	getWorkerModelPinPolicy(): WorkerModelPinPolicy {
 		return compileWorkerModelPinPolicy({
 			global: this.globalSettings.workerDelegation?.modelPins,
@@ -2254,52 +1958,41 @@ export class SettingsManager {
 			directoryProfile: this.directoryProfileSettings.workerDelegation?.modelPins,
 		});
 	}
-
 	getActiveOrchestrationProfile(): string | undefined {
 		const profileId = this.settings.activeOrchestrationProfile;
 		return typeof profileId === "string" && profileId.trim().length > 0 ? profileId.trim() : undefined;
 	}
-
 	patchWorkerDelegationSettings(patch: WorkerDelegationSettingsPatch, scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "workerDelegation", (layer) =>
 			applyWorkerDelegationPatch(layer, patch, scope),
 		);
 	}
-
 	setWorkerDelegationSettings(settings: WorkerDelegationSettings, scope: SettingsScope = "global"): void {
 		this.patchWorkerDelegationSettings(settings, scope);
 	}
-
 	getLearningPolicySettings(): ResolvedLearningPolicySettings {
 		return resolveLearningPolicySettings(this.settings);
 	}
-
 	getToolkitScripts(): ToolkitScript[] {
 		return resolveToolkitScripts(this.settings);
 	}
-
 	setToolkitSettings(settings: ToolkitSettings, scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "toolkit", () => ({ ...settings }));
 	}
-
 	getAdvisorSettings(): AdvisorSettings & { enabled: boolean; error?: string } {
 		return resolveAdvisorSettings(this.settings, this.getCompiledOrchestratorProfile()?.advisorOverlay);
 	}
-
 	private advisorRevisionKey(): string {
 		return JSON.stringify([this.getAdvisorSettingsScope(), this.getAdvisorSettings()]);
 	}
-
 	getAdvisorSettingsScope(): SettingsScope | undefined {
 		if (Object.hasOwn(this.directoryProfileSettings, "advisor")) return "directoryProfile";
 		if (Object.hasOwn(this.projectSettings, "advisor")) return "project";
 		return Object.hasOwn(this.globalSettings, "advisor") ? "global" : undefined;
 	}
-
 	getAdvisorSettingsRevision(): number {
 		return this.advisorSettingsRevision;
 	}
-
 	private scopeRecord(scope: SettingsScope): Settings {
 		switch (scope) {
 			case "global":
@@ -2312,7 +2005,6 @@ export class SettingsManager {
 				throw new Error("Unknown settings scope.");
 		}
 	}
-
 	/** These settings have two writable layers. A directory-profile selection retains the global destination. */
 	private updateGlobalOrProjectSection<K extends keyof Settings>(
 		scope: SettingsScope,
@@ -2325,7 +2017,6 @@ export class SettingsManager {
 			else record[key] = next;
 		});
 	}
-
 	/** Commit a section and any changed profile selection aliases together, preserving unrelated on-disk edits. */
 	private updateScopedSection(
 		scope: SettingsScope | "directory",
@@ -2355,11 +2046,9 @@ export class SettingsManager {
 			this.save();
 		}
 	}
-
 	getAdvisorSettingsForScope(scope: SettingsScope): AdvisorSettings {
 		return { ...this.scopeRecord(scope).advisor };
 	}
-
 	clearAdvisorSettings(scope: SettingsScope = this.getAdvisorSettingsScope() ?? "global"): void {
 		if (Object.hasOwn(this.scopeRecord(scope), "advisor")) {
 			this.updateScopedSection(scope, "advisor", (record) => {
@@ -2368,36 +2057,29 @@ export class SettingsManager {
 			});
 		}
 	}
-
 	setAdvisorSettings(settings: AdvisorSettings, scope: SettingsScope = "global"): void {
 		this.updateScopedSection(scope, "advisor", (current) => {
 			const inherited = scope === "directoryProfile" ? this.projectSettings.advisor : undefined;
 			current.advisor = { ...(current.advisor ?? inherited ?? this.globalSettings.advisor), ...settings };
 		});
 	}
-
 	getCodeModeSettings(): Required<CodeModeSettings> {
 		return resolveCodeModeSettings(this.settings);
 	}
-
 	setCodeModeSettings(settings: CodeModeSettings, scope: SettingsScope = "global"): void {
 		this.updateScopedSection(scope, "codeMode", (record) => {
 			record.codeMode = { ...record.codeMode, ...settings };
 		});
 	}
-
 	getModelCapabilitySettings(): Required<ModelCapabilitySettings> {
 		return resolveModelCapabilitySettings(this.settings);
 	}
-
 	setModelCapabilitySettings(settings: ModelCapabilitySettings, scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "modelCapability", () => ({ ...settings }));
 	}
-
 	getBedrockScopeSettings(): BedrockScopeSettings | undefined {
 		return resolveBedrockScopeSettings(this.globalSettings.bedrock);
 	}
-
 	setBedrockScopeSettings(scope: BedrockScopeSettings): void {
 		const normalized = normalizeBedrockScopeSettings(scope);
 		if (!normalized) throw new Error("Cannot persist an invalid or empty Bedrock verification scope.");
@@ -2405,17 +2087,14 @@ export class SettingsManager {
 		this.markModified("bedrock");
 		this.save();
 	}
-
 	clearBedrockScopeSettings(): void {
 		delete this.globalSettings.bedrock;
 		this.markModified("bedrock");
 		this.save();
 	}
-
 	setLearningPolicySettings(settings: LearningPolicySettings, scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "learningPolicy", () => ({ ...settings }));
 	}
-
 	getAutoLearnSettings(): AutoLearnSettings {
 		const settings = this.settings.autoLearn ?? {};
 		return {
@@ -2425,37 +2104,29 @@ export class SettingsManager {
 			complexTaskToolCalls: settings.complexTaskToolCalls ?? DEFAULT_AUTO_LEARN_SETTINGS.complexTaskToolCalls,
 		};
 	}
-
 	setAutoLearnSettings(settings: AutoLearnSettings, scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "autoLearn", () => ({ ...settings }));
 	}
-
 	getExternalResourceRoots(): string[] {
 		return this.settings.externalResourceRoots ?? [];
 	}
-
 	setExternalResourceRoots(roots: string[], scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "externalResourceRoots", () => [...roots]);
 	}
-
 	getTrustedResourceRoots(): string[] {
 		return this.settings.trustedResourceRoots ?? [];
 	}
-
 	setTrustedResourceRoots(roots: string[], scope: SettingsScope = "global"): void {
 		this.updateGlobalOrProjectSection(scope, "trustedResourceRoots", () => [...roots]);
 	}
-
 	addTrustedResourceRoot(path: string, scope: SettingsScope = "global"): void {
 		const canonicalPath = this.canonicalizePath(path);
 		if (!canonicalPath) return;
-
 		const current = this.getTrustedResourceRoots();
 		if (!current.includes(canonicalPath)) {
 			this.setTrustedResourceRoots([...current, canonicalPath], scope);
 		}
 	}
-
 	canonicalizePath(p: string): string | null {
 		try {
 			const resolved = resolve(p.replace(/^~/, homedir()));
@@ -2467,15 +2138,12 @@ export class SettingsManager {
 			return null;
 		}
 	}
-
 	getEffectiveExternalResourceRoots(): string[] {
 		const roots = this.getExternalResourceRoots();
 		const trusted = this.getTrustedResourceRoots();
-
 		const canonicalTrusted = new Set(
 			trusted.map((t) => this.canonicalizePath(t)).filter((t): t is string => t !== null),
 		);
-
 		const effective: string[] = [];
 		for (const r of roots) {
 			const canonicalR = this.canonicalizePath(r);

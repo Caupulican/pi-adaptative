@@ -3111,26 +3111,26 @@ function wrappedInvocation(args: readonly string[], depth: number, out: ShellExe
 	}
 	return undefined;
 }
-
-/** Parse `git -c alias.NAME=VALUE ... NAME [args]`; file-configured aliases are not read. */
+/** Parse `git -c alias.NAME=VALUE ... NAME [args]`; `--config-env` aliases are unreadable. */
 export function parseGitInlineAlias(args: readonly string[]) {
 	if (executableName(args[0] ?? "") !== "git") return undefined;
-	const aliases = new Map<string, string>();
+	const aliases = new Map<string, string | null>();
 	let i = 1;
 	for (; i < args.length && args[i]!.startsWith("-"); i += GIT_GLOBAL_VALUE_OPTIONS.has(args[i]!) ? 2 : 1) {
 		const a = args[i]!;
 		if (a === "--") return undefined;
-		const cfg = a === "-c" ? args[i + 1] : a.startsWith("-c") ? a.slice(2) : undefined;
-		const m = cfg === undefined ? undefined : /^alias\.([^=]+)=(.*)$/isu.exec(cfg);
-		if (m) aliases.set(m[1]!.toLowerCase(), m[2]!);
+		const env = a === "--config-env" || a.startsWith("--config-env=");
+		const cfg = a === "-c" || a === "--config-env" ? args[i + 1] : a.slice(env ? 13 : 2);
+		const m = env || a.startsWith("-c") ? /^alias\.([^=]+)=(.*)$/isu.exec(cfg ?? "") : null;
+		if (m) aliases.set(m[1]!.toLowerCase(), env ? null : m[2]!);
 	}
 	const value = aliases.get((args[i] ?? "").toLowerCase());
 	if (value === undefined) return undefined;
 	const rest = args.slice(i + 1);
+	if (value === null) return { kind: "unreadable" as const, reason: `git alias ${args[i]} comes from --config-env` };
 	if (value.startsWith("!")) return { kind: "shell" as const, body: value.slice(1), rest };
 	const words = tokenizeShellCommand(value, "posix")?.map((t) => t.value);
-	if (!words) return { kind: "unreadable" as const, reason: `git alias ${args[i]} cannot be read` };
-	return { kind: "git" as const, words, rest };
+	return words ? { kind: "git" as const, words, rest } : { kind: "unreadable" as const, reason: `alias ${args[i]}` };
 }
 function gitAliasInvocation(args: readonly string[], depth: number, out: ShellExecutions): string[] | undefined {
 	const alias = parseGitInlineAlias(args);

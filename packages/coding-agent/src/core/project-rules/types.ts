@@ -121,6 +121,7 @@ export interface TaskPostflightRuleInput {
 	readonly truncatedFiles?: readonly string[];
 	readonly artifacts?: readonly unknown[];
 	readonly boundedDiffEvidence?: string | Record<string, unknown>;
+	readonly coverageIncomplete?: boolean;
 	readonly scanFile?: RuleFileScanFn;
 	readonly signal?: AbortSignal;
 }
@@ -134,6 +135,7 @@ export interface CompletionRuleInput {
 	readonly truncatedFiles?: readonly string[];
 	readonly evidence?: readonly unknown[];
 	readonly boundedDiffEvidence?: string | Record<string, unknown>;
+	readonly coverageIncomplete?: boolean;
 	readonly scanFile?: RuleFileScanFn;
 	readonly signal?: AbortSignal;
 }

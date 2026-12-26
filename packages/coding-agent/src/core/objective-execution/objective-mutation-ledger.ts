@@ -6,8 +6,9 @@
  * This ledger does not infer that mode: shell mutation stays unattributed.
  */
 
-import { readFileSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
+import { openContainedFileSync, readFileDescriptorBoundedSync } from "../../kernel/storage/bounded-file.ts";
 import { relativePathInside } from "../../kernel/utils/paths.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 
@@ -23,9 +24,13 @@ export function normalizeRepoRelativePath(repoRoot: string, filePath: string): s
 	return relativePathInside(repoRoot, absolute) || undefined;
 }
 
-export function hashFileContents(absolutePath: string): string | undefined {
+export function hashFileContents(absolutePath: string, repoRoot?: string): string | undefined {
 	try {
-		return sha256Hex(readFileSync(absolutePath));
+		const rootReal = repoRoot ? realpathSync(repoRoot) : undefined;
+		return openContainedFileSync(rootReal, absolutePath, "Mutation ledger digest", (fd) => {
+			const buf = readFileDescriptorBoundedSync(fd, 16 * 1024 * 1024);
+			return buf ? sha256Hex(buf) : undefined;
+		});
 	} catch {
 		return undefined;
 	}
@@ -60,7 +65,7 @@ export class ObjectiveMutationLedger {
 	recordOwnedWrite(objectiveId: string, repoRoot: string, filePath: string): void {
 		const repoRelative = normalizeRepoRelativePath(repoRoot, filePath);
 		if (!repoRelative) return;
-		const digest = hashFileContents(resolve(repoRoot, repoRelative));
+		const digest = hashFileContents(resolve(repoRoot, repoRelative), repoRoot);
 		if (!digest) {
 			this.drifted.add(objectiveId);
 			return;
@@ -79,7 +84,7 @@ export class ObjectiveMutationLedger {
 		const paths = this.owned.get(objectiveId);
 		if (!paths) return;
 		for (const [repoRelative, digest] of paths) {
-			if (hashFileContents(resolve(repoRoot, repoRelative)) !== digest) this.drifted.add(objectiveId);
+			if (hashFileContents(resolve(repoRoot, repoRelative), repoRoot) !== digest) this.drifted.add(objectiveId);
 		}
 	}
 

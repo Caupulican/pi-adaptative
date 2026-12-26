@@ -9,9 +9,11 @@ import {
 	opendirSync,
 	openSync,
 	readSync,
+	realpathSync,
 	type Stats,
 } from "node:fs";
 import { type FileHandle, lstat as lstatAsync, open as openAsync } from "node:fs/promises";
+import { pathContains } from "../utils/paths.ts";
 import { ignoreMissing } from "./atomic-file.ts";
 
 const READ_CHUNK_BYTES = 64 * 1024;
@@ -209,6 +211,38 @@ export function withStableFileDescriptorSync<T>(
 		},
 		options,
 	);
+}
+
+/** Open a regular non-symlink file stably, optionally requiring pre- and post-open realpaths inside `rootReal`. */
+export function openContainedFileSync<T>(
+	rootReal: string | undefined,
+	filePath: string,
+	label: string,
+	read: (fd: number, opened: Stats) => T,
+): T | undefined {
+	const stat = lstatSync(filePath);
+	if (
+		stat.isSymbolicLink() ||
+		!stat.isFile() ||
+		(rootReal !== undefined && !pathContains(rootReal, realpathSync(filePath)))
+	)
+		return undefined;
+	return withStableFileDescriptorSync(filePath, label, (fd, openedBefore) => {
+		const curReal = realpathSync(filePath);
+		const curStat = lstatSync(curReal);
+		if (
+			openedBefore.dev !== stat.dev ||
+			openedBefore.ino !== stat.ino ||
+			(rootReal !== undefined && !pathContains(rootReal, curReal)) ||
+			curStat.isSymbolicLink() ||
+			!curStat.isFile() ||
+			curStat.dev !== openedBefore.dev ||
+			curStat.ino !== openedBefore.ino
+		) {
+			throw new FileSnapshotChangedError(`${label} changed while it was being opened.`);
+		}
+		return read(fd, openedBefore);
+	});
 }
 
 /** One byte-bound/overflow policy for both synchronous and asynchronous descriptor adapters. */
