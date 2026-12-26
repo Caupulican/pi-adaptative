@@ -606,13 +606,14 @@ export class SessionEdgeIntentController {
 
 	writtenRuleText(): string {
 		const lines = new Set<string>();
-		for (const rule of this.deps.getProjectRules().getRules()) {
-			const source = rule.source.path.includes("AGENTS.md")
-				? "AGENTS.md"
-				: rule.source.path.startsWith("owner:")
-					? "user rule"
-					: rule.source.path;
-			lines.add(`${source}: ${rule.text.replace(/\s+/g, " ").trim()}`);
+		for (const {
+			source: { path },
+			scope,
+			text,
+		} of this.deps.getProjectRules().getRules()) {
+			const src = path.includes("AGENTS.md") ? "AGENTS.md" : path.startsWith("owner:") ? "user rule" : path;
+			const tag = scope?.length && !scope.every((g) => g === "**/*" || g === "*") ? ` [${scope.join(", ")}]` : "";
+			lines.add(`${src}${tag}: ${text.replace(/\s+/g, " ").trim()}`);
 		}
 		return shareTextBudget([...lines], USER_REQUEST_RULE_BUDGET).join("\n");
 	}

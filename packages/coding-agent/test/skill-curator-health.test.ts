@@ -118,7 +118,7 @@ describe("SkillCurator.recordOutcome", () => {
 			mkdirSync(skillDir, { recursive: true });
 			writeFileSync(join(skillDir, "SKILL.md"), "---\nname: stale-skill\npromoted: true\n---\nStale skill.\n");
 			const usageFile = join(dir, ".usage.json");
-			for (const bad of ["{corrupt", "[]"]) {
+			for (const bad of ["{corrupt", "[]", '{"stale-skill": null}']) {
 				writeFileSync(usageFile, bad);
 				const curator = new SkillCurator(dir);
 				curator.recordUse("stale-skill", NOW);
@@ -132,6 +132,46 @@ describe("SkillCurator.recordOutcome", () => {
 					await curator.autoArchiveStale(NOW + 365 * DAY_MS, { staleDays: 30, disuseGuard: { sufficient: true } }),
 				).toEqual([]);
 			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("defers auto-archive when .decisions.jsonl contains a malformed line", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-skill-curator-decisions-"));
+		try {
+			const skillDir = join(dir, "stale-skill");
+			mkdirSync(skillDir, { recursive: true });
+			writeFileSync(join(skillDir, "SKILL.md"), "---\nname: stale-skill\npromoted: true\n---\nStale skill.\n");
+			writeFileSync(
+				join(dir, ".decisions.jsonl"),
+				`${JSON.stringify({ date: "2026-12-01", name: "other-skill", action: "archive", decision: "rejected" })}\n{malformed\n`,
+			);
+			const curator = new SkillCurator(dir);
+			expect(
+				curator.proposeCuration(NOW + 365 * DAY_MS, { staleDays: 30, disuseGuard: { sufficient: true } }).archive,
+			).toEqual([]);
+			expect(
+				await curator.autoArchiveStale(NOW + 365 * DAY_MS, { staleDays: 30, disuseGuard: { sufficient: true } }),
+			).toEqual([]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("handles a skill named constructor without prototype collision or NaN", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-skill-curator-proto-"));
+		try {
+			const curator = new SkillCurator(dir);
+			curator.recordUse("constructor", NOW);
+			const usage = JSON.parse(readFileSync(join(dir, ".usage.json"), "utf-8")) as Record<
+				string,
+				{ lastUsedMs: number; useCount: number }
+			>;
+			expect(Object.hasOwn(usage, "constructor")).toBe(true);
+			expect(usage.constructor).toEqual({ lastUsedMs: NOW, useCount: 1 });
+			const [health] = computeSkillHealth([{ name: "constructor", useCount: 1 }], {}, NOW);
+			expect(health?.status).toBe("unmeasured");
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

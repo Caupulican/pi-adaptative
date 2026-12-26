@@ -8,7 +8,7 @@ import { MAX_ACTIVE_SKILL_BODY_BYTES, MAX_SKILL_FRONTMATTER_BYTES } from "../con
 import { withFileLock, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedTextFileSync } from "../util/bounded-file.ts";
 import { withSkillDefinitionLock } from "../util/skill-mutation.ts";
-import { isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
+import { isNonNegativeFinite, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 
 export interface PromotedSkillInfo {
 	name: string;
@@ -55,6 +55,7 @@ function logFailure(action: string, error: unknown): void {
 function isEnoent(error: unknown): boolean {
 	return (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
 }
+/** Computes 7d/30d success rates over the retained sample of up to `MAX_OUTCOMES_PER_SKILL` (64) outcomes per skill. */
 export function computeSkillHealth(
 	skills: readonly Pick<PromotedSkillInfo, "name" | "useCount">[],
 	usage: Record<string, { outcomes?: ReadonlyArray<{ at: number; ok: boolean }> }>,
@@ -68,7 +69,7 @@ export function computeSkillHealth(
 		let ok7d = 0;
 		let runs30d = 0;
 		let ok30d = 0;
-		for (const o of usage[name]?.outcomes ?? []) {
+		for (const o of (Object.hasOwn(usage, name) ? usage[name]?.outcomes : undefined) ?? []) {
 			if (o.at < cutoff30d || o.at > now) continue;
 			runs30d++;
 			if (o.ok) ok30d++;
@@ -125,6 +126,16 @@ interface UsageRecord {
 	outcomes?: Array<{ at: number; ok: boolean }>;
 }
 type UsageMap = Record<string, UsageRecord>;
+function isUsageRecord(value: unknown): value is UsageRecord {
+	return (
+		isPlainRecord(value) &&
+		isNonNegativeFinite(value.lastUsedMs) &&
+		isNonNegativeFinite(value.useCount) &&
+		(value.outcomes === undefined ||
+			(Array.isArray(value.outcomes) &&
+				value.outcomes.every((o) => isPlainRecord(o) && Number.isFinite(o.at) && typeof o.ok === "boolean")))
+	);
+}
 
 const KEYWORD_SOURCE_CAP = 4000;
 const DEFINITION_ARCHIVE_MARKER = ".pi-definition-archive.json";
@@ -171,7 +182,9 @@ export class SkillCurator {
 			withFileLockSync(this.usageFile, () => {
 				const loaded = this.loadUsageStrict();
 				if (!loaded.ok) return;
-				loaded.usage[name] = mutate(loaded.usage[name] ?? { lastUsedMs: 0, useCount: 0 });
+				loaded.usage[name] = mutate(
+					Object.hasOwn(loaded.usage, name) ? loaded.usage[name] : { lastUsedMs: 0, useCount: 0 },
+				);
 				writeFileAtomicSync(this.usageFile, JSON.stringify(loaded.usage, null, 2));
 			});
 		} catch (error) {
@@ -199,27 +212,38 @@ export class SkillCurator {
 		}
 	}
 	loadRejections(): Set<string> {
+		const loaded = this.loadRejectionsStrict();
+		return loaded.ok ? loaded.rejections : new Set();
+	}
+	private loadRejectionsStrict(): { ok: true; rejections: Set<string> } | { ok: false } {
 		const rejections = new Set<string>();
 		try {
 			for (const line of readFileSync(this.decisionsFile, "utf-8").split("\n")) {
 				const trimmed = line.trim();
 				if (!trimmed) continue;
-				const entry = JSON.parse(trimmed) as CurationDecisionRecord;
+				const entry: unknown = JSON.parse(trimmed);
+				if (!isPlainRecord(entry) || typeof entry.name !== "string") throw new Error("invalid decision entry");
 				if (entry.action === "archive" && entry.decision === "rejected") rejections.add(entry.name);
 			}
+			return { ok: true, rejections };
 		} catch (error) {
-			if (!isEnoent(error)) logFailure("loadRejections", error);
+			if (isEnoent(error)) return { ok: true, rejections };
+			logFailure("loadRejections", error);
+			return { ok: false };
 		}
-		return rejections;
 	}
 	proposeCuration(now: number, options: Partial<Omit<CuratorOptions, "now">> = {}): CurationProposals {
 		const loaded = this.loadUsageStrict();
-		return computeCurationProposals(this.loadPromotedSkills(loaded.ok ? loaded.usage : {}), {
+		const rejected = options.rejectedSkills
+			? { ok: true as const, rejections: options.rejectedSkills }
+			: this.loadRejectionsStrict();
+		const sufficient = loaded.ok && rejected.ok;
+		return computeCurationProposals(this.loadPromotedSkills(loaded.ok ? loaded.usage : Object.create(null)), {
 			now,
 			staleDays: options.staleDays ?? DEFAULT_CURATOR_OPTIONS.staleDays,
 			overlapThreshold: options.overlapThreshold ?? DEFAULT_CURATOR_OPTIONS.overlapThreshold,
-			disuseGuard: loaded.ok ? options.disuseGuard : { ...options.disuseGuard, sufficient: false },
-			rejectedSkills: options.rejectedSkills ?? this.loadRejections(),
+			disuseGuard: sufficient ? options.disuseGuard : { ...options.disuseGuard, sufficient: false },
+			rejectedSkills: rejected.ok ? rejected.rejections : undefined,
 		});
 	}
 	async autoArchiveStale(now: number, options: Partial<Omit<CuratorOptions, "now">> = {}): Promise<string[]> {
@@ -362,7 +386,7 @@ export class SkillCurator {
 				continue;
 			}
 			if (!isPromotedFrontmatter(raw)) continue;
-			const u = usage[name] ?? { lastUsedMs: 0, useCount: 0 };
+			const u = Object.hasOwn(usage, name) ? usage[name] : { lastUsedMs: 0, useCount: 0 };
 			out.push({
 				name,
 				createdMs,
@@ -376,18 +400,22 @@ export class SkillCurator {
 	private loadUsageStrict(): { ok: true; usage: UsageMap } | { ok: false } {
 		try {
 			const parsed: unknown = JSON.parse(readFileSync(this.usageFile, "utf-8"));
-			if (isPlainRecord(parsed)) return { ok: true, usage: parsed as UsageMap };
-			logFailure("loadUsage", "invalid usage map");
-			return { ok: false };
+			if (!isPlainRecord(parsed)) throw new Error("invalid usage map");
+			const usage: UsageMap = Object.create(null);
+			for (const [key, value] of Object.entries(parsed)) {
+				if (!isUsageRecord(value)) throw new Error(`invalid usage entry: ${key}`);
+				usage[key] = value;
+			}
+			return { ok: true, usage };
 		} catch (error) {
-			if (isEnoent(error)) return { ok: true, usage: {} };
+			if (isEnoent(error)) return { ok: true, usage: Object.create(null) };
 			logFailure("loadUsage", error);
 			return { ok: false };
 		}
 	}
 	private loadUsage(): UsageMap {
 		const loaded = this.loadUsageStrict();
-		return loaded.ok ? loaded.usage : {};
+		return loaded.ok ? loaded.usage : Object.create(null);
 	}
 }
 /** True if a SKILL.md's YAML frontmatter declares `promoted: true` (reflection-generated). */

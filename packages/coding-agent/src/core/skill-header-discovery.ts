@@ -315,7 +315,7 @@ function negatedPrefix(query: string, index: number): boolean {
 	const words = clause.replace(/[^\p{L}\p{N}'’]+/gu, " ");
 	return (
 		/(?:\b(?:no|not|never|without|dont|não|nao|sem)\b|\bdon['’]t\b)(?:\s+\S+){0,5}\s*$/iu.test(words) ||
-		/\b(?:e\.g\.|for\s+example|por\s+exemplo)\s*(?:[:,]\s*)?(?:["'`“‘]\s*)?(?:[\p{L}\p{N}'’]+\s+){0,2}$/iu.test(
+		/\b(?:e\.g\.|for\s+example|por\s+exemplo)\s*(?:[:,]\s*)?(?:(?:try|run|use|say|like|tente|rode)\s+)?(?:["'`“‘]\s*)?(?:[\p{L}\p{N}'’]+\s+){0,2}$/iu.test(
 			clause,
 		)
 	);

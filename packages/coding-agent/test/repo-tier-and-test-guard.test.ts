@@ -874,12 +874,14 @@ describe("repo-tier base-directory rules and owner grants", () => {
 
 	it("flags git --no-verify, commit -n, and core.hooksPath bypasses as settings.authority on personal repos", () => {
 		const cwd = join(homedir(), "projects/demo");
-		const classify = (command: string) =>
+		const repoCwd = process.cwd();
+		const outside = join(homedir(), "definitely-not-a-git-repo-tier1-test");
+		const classify = (command: string, effectiveCwd = cwd) =>
 			classifyTier1BoundaryOperations({
 				toolName: "bash",
 				args: { command },
-				cwd,
-				scopeCwd: cwd,
+				cwd: effectiveCwd,
+				scopeCwd: effectiveCwd,
 				repoTier: "personal",
 			});
 
@@ -894,23 +896,39 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			'git commit -on -m "x"',
 			'git commit --gpg-sign -n -m "x"',
 			'git commit --untracked-files -n -m "x"',
+			"git commit --mess -- -n",
+			"git commit --fix -- -n",
+			"git merge --mess -- --no-verify",
 			"git am -n patch.mbox",
 			"git am --no-verify patch.mbox",
 			"git push --no-verify origin main",
+			"git rebase --no-verify main",
+			"git cherry-pick --no-verify HEAD",
+			"git commit --a -n",
+			"git commit --s -n",
+			"git commit --p -n",
 			"git --config-env foo=bar push --no-verify origin main",
 			"git merge --no-verify branch",
+			"command git commit -v -n -m x",
+			"command git commit --no-verify -m x",
+			"command -p git commit -v -n -m x",
 			'sudo git commit --no-verify -m "x"',
 			'env git commit -n -m "x"',
 			`env GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'" git commit -m "x"`,
+			`env GIT_CONFIG_PARAMETERS="'core.hooksPath'='hooks-dir'" git commit -m "x"`,
+			`env GIT_CONFIG_PARAMETERS="'core.hooksPath'='hooks dir'" git commit -m "x"`,
 			`env -i GIT_CONFIG_PARAMETERS="'core.hooksPath=/tmp/x'" git commit -m x`,
 			`env -C /tmp GIT_CONFIG_PARAMETERS="'core.hooksPath=/tmp/x'" git commit -m x`,
 			`env --chdir=/tmp GIT_CONFIG_PARAMETERS="'core.hooksPath=/tmp/x'" git commit -m x`,
+			`sh -c "GIT_CONFIG_PARAMETERS=\\"'core.hooksPath=/dev/null'\\" git commit -m x"`,
+			`sh -c "GIT_CONFIG_PARAMETERS=\\"'core.hooksPath'='hooks-dir'\\" git commit -m x"`,
 			'git -c core.hooksPath=/dev/null commit -m "x"',
 			'git -ccore.hooksPath=/dev/null commit -m "x"',
 			'git --config-env=core.hooksPath=EV commit -m "x"',
 			'git --config-env core.hooksPath=EV commit -m "x"',
 			`GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'" git commit -m "x"`,
 			'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m "x"',
+			"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0= git commit -m x",
 		]) {
 			expect(
 				classify(command).map((op) => op.class),
@@ -919,21 +937,55 @@ describe("repo-tier base-directory rules and owner grants", () => {
 		}
 
 		for (const command of [
+			`env -C ${outside} rm foo`,
+			`env --chdir=${outside} rm foo`,
+			`env --chdir ${outside} rm foo`,
+			`env -C ${outside} sh -c "rm foo"`,
+		]) {
+			expect(
+				classify(command, repoCwd).map((op) => op.class),
+				command,
+			).toContain("destructive.fs");
+		}
+
+		for (const command of [
 			'git commit -m "--no-verify"',
 			'git commit -m "-n"',
 			'git commit --message "--no-verify"',
 			'git commit --message "-n"',
+			"git commit --mess -n",
+			"git merge --mess --no-verify",
 			"git commit -mn",
 			'git commit -Sn -m "x"',
 			'git commit -uno -m "x"',
 			"git merge -n branch",
 			'git merge -m "--no-verify" branch',
+			"command -v git",
+			"command -V git",
 			"GIT_CONFIG_COUNT=0 GIT_CONFIG_KEY_0=core.hooksPath git status",
+			"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath git commit -m x",
 			`GIT_CONFIG_PARAMETERS="'foo.bar=core.hooksPath'" git status`,
+			`GIT_CONFIG_PARAMETERS="'foo.bar=see core.hooksPath=here'" git commit -m x`,
+			`GIT_CONFIG_PARAMETERS="'foo.bar=a'\\'' core.hooksPath=b'" git commit -m x`,
 			`GIT_CONFIG_PARAMETERS="'core.hooksPath=/tmp/x'" env -i git commit -m x`,
+			`sh -c "GIT_CONFIG_PARAMETERS=\\"'core.hooksPath=/dev/null'\\" env -i git commit -m x"`,
 			"git commit -- -n",
 		]) {
 			expect(classify(command), command).toEqual([]);
 		}
+
+		let grantCalls = 0;
+		const cleared = enforceRepoTierBoundary(
+			{ getRepoTier: () => "personal", getCwd: () => cwd },
+			"bash",
+			{ command: "git tag v1.0.0 && npm publish" },
+			cwd,
+			() => {
+				grantCalls++;
+				return collectEdgeGrants([], ["git.publish", "package.publish"]);
+			},
+		);
+		expect(cleared).toBeUndefined();
+		expect(grantCalls).toBe(1);
 	});
 });

@@ -81,9 +81,21 @@ function loadScopedProjectRuleSources(cwd: string, admission: ProjectRuleAdmissi
 				const stat = lstatSync(filePath);
 				if (stat.isSymbolicLink() || !stat.isFile() || !pathContains(realRulesDir, realpathSync(filePath)))
 					continue;
-				const { cleaned } = stripInvisibleUnicode(
-					readBoundedTextFileSync(filePath, MAX_RULE_FILE_EVIDENCE_BYTES, "Scoped project rule"),
-				);
+				const raw = readBoundedTextFileSync(filePath, MAX_RULE_FILE_EVIDENCE_BYTES, "Scoped project rule");
+				const after = lstatSync(filePath);
+				if (
+					after.isSymbolicLink() ||
+					!after.isFile() ||
+					stat.dev !== after.dev ||
+					stat.ino !== after.ino ||
+					!pathContains(realRulesDir, realpathSync(filePath))
+				) {
+					harnessLog.debug("project-rules", "skipped scoped project rule changed during read", () => ({
+						filePath,
+					}));
+					continue;
+				}
+				const { cleaned } = stripInvisibleUnicode(raw);
 				if (scanContextFileThreats(cleaned, "strict").length === 0) out.push({ path: filePath, content: cleaned });
 			} catch (error) {
 				if (!isEnoent(error))
@@ -254,11 +266,13 @@ function boundedChange(
 	if (patch !== undefined) {
 		return { patch: patch.slice(0, MAX_RULE_CHANGE_CHARS), truncated: patch.length > MAX_RULE_CHANGE_CHARS };
 	}
+	const entries = Object.entries(fileContents);
 	let remaining = MAX_RULE_CHANGE_CHARS;
 	let truncated = false;
 	const files: { path: string; content: string }[] = [];
-	for (const [path, content] of Object.entries(fileContents)) {
-		const kept = content.slice(0, Math.max(0, remaining));
+	for (let i = 0; i < entries.length; i++) {
+		const [path, content] = entries[i]!;
+		const kept = content.slice(0, Math.floor(remaining / (entries.length - i)));
 		if (kept.length < content.length) truncated = true;
 		remaining -= kept.length;
 		files.push({ path, content: kept });

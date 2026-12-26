@@ -8,6 +8,8 @@ import {
 	validateSkillName,
 } from "../context/skills.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
+import { stripInvisibleUnicode } from "../security/context-threat-scanner.ts";
+import { stripResourceProfileBlocks } from "../settings/resource-profile-blocks.ts";
 import { MAX_ACTIVE_SKILL_BODY_BYTES } from "../skill-vault.ts";
 import { resourceDir } from "../storage/agent-paths.ts";
 import { getAgentDir } from "../storage/runtime-config.ts";
@@ -84,6 +86,8 @@ export function createSkillifyToolDefinition(
 			const bodyBytes = Buffer.byteLength(body, "utf8");
 			if (bodyBytes > MAX_ACTIVE_SKILL_BODY_BYTES) {
 				errors.push(`body exceeds ${MAX_ACTIVE_SKILL_BODY_BYTES} bytes (${bodyBytes})`);
+			} else if (!stripInvisibleUnicode(stripResourceProfileBlocks(body).trim()).cleaned.trim()) {
+				errors.push("body must not be empty after stripping resource profile blocks");
 			}
 
 			// Do not tokenize an oversized draft; retain the existing-skill report for the proposal.
@@ -163,7 +167,7 @@ export function createSkillifyToolDefinition(
 				lines.push("\n✓ Skill appears ready for creation.");
 			}
 
-			lines.push(`\nProposed install path: ${proposedPath}`);
+			lines.push(`\nProposed install path: ${safeAuditLabel(proposedPath)}`);
 
 			return {
 				content: [{ type: "text", text: lines.join("\n") }],

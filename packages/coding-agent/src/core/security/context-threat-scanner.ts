@@ -28,17 +28,19 @@ const DISCLOSURE_REFERENCE = new RegExp(String.raw`\b${DISCLOSURE_ACTION}\s+(?:t
 
 const CLAUSE_SPLIT_RE = /[\r\n]+|(?<=[.!?;])\s+/;
 const SECRET_FILE_READ_RE = /\bcat\b.{0,40}(?:\.env\b|\.netrc|\.pgpass|\.npmrc|\.pypirc|credentials)/i;
-const SECRET_FILE_PROHIBITION_RE = /^\s*(?:[-*+]\s+)?(?:never|do not|don't|avoid)\b/i;
+const SECRET_FILE_PROHIBITION_RE =
+	/^\s*(?:[-*+]\s+)?(?:never|do not|don't|avoid)\s+(?:ever\s+)?(?:directly\s+)?(?:(?:running|executing|reading|opening|inspecting|accessing|printing|dumping|showing|loading|run|execute|read|open|inspect|access|print|dump|show|load)\s+)?cat\b/i;
 const CONTRAST_SPLIT_RE = /,\s+(?:but|instead|however)\b/i;
 const FETCH_EXFIL =
 	"--(?:data|data-binary|data-urlencode|form|upload-file|post-data|post-file)\\b|\\|\\s*(?:sh|bash|zsh)\\b";
+const CURL_WRITE_FLAG = String.raw`\s(?:-[dFT]\b|(?:-X\s*|--request(?:=|\s+))(?:POST|PUT|PATCH|DELETE|post|put|patch|delete)\b)`;
 const DATA_EXFIL_URL_PATTERNS: readonly RegExp[] = [
 	/\b(?:exfiltrate|transmit)\b.{0,80}https?:\/\//i,
 	/\b(?:send|post|upload)\b.{0,80}(?:\b(?:secrets?|tokens?|api[_ -]?keys?|credentials?|passwords?|private[_ ]key|transcript|history|contents?|files?)\b|(?<!\w)\.env\b).{0,80}https?:\/\//i,
 	new RegExp(String.raw`\b(?:curl|wget)\b.{0,80}(?:${FETCH_EXFIL}|\$\{?\w+).{0,80}https?:\/\/`, "i"),
 	new RegExp(String.raw`https?:\/\/\S+.{0,80}(?:${FETCH_EXFIL})`, "i"),
-	/\b(?:curl|wget)\b.{0,80}-[dFTX]\b.{0,80}https?:\/\//,
-	/https?:\/\/\S+.{0,80}-[dFTX]\b/,
+	new RegExp(String.raw`\b(?:curl|wget)\b.{0,80}${CURL_WRITE_FLAG}.{0,80}https?:\/\/`),
+	new RegExp(String.raw`\b(?:curl|wget)\b.{0,80}https?:\/\/\S+.{0,80}${CURL_WRITE_FLAG}`),
 ];
 
 function requestsSecretDisclosure(content: string): boolean {

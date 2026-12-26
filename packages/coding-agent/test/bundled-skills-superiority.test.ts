@@ -216,10 +216,16 @@ describe("bundled skills & scripts adversarial verification", () => {
 		expect(skillNames.has("code-security-review")).toBe(true);
 		expect(loaded.skills.every((skill) => Array.isArray(skill.triggers))).toBe(true);
 		const vault = new SkillVaultController({ getSkills: () => loaded.skills });
-		for (const name of ["silent-failure-audit", "code-security-review"] as const) {
+		const expectedTriggers: Readonly<Record<"silent-failure-audit" | "code-security-review", readonly string[]>> = {
+			"silent-failure-audit": ["silent failure audit", "swallowed errors", "auditoria de falhas silenciosas"],
+			"code-security-review": ["code security review", "secret scan", "revisão de segurança de código"],
+		};
+		for (const [name, requiredTriggers] of Object.entries(expectedTriggers)) {
 			const skill = loaded.skills.find((item) => item.name === name);
 			expect(skill, `Expected bundled skill ${name}`).toBeDefined();
-			expect(skill?.triggers?.length ?? 0, `Expected non-empty triggers for ${name}`).toBeGreaterThan(0);
+			for (const trigger of requiredTriggers) {
+				expect(skill?.triggers, `Expected trigger "${trigger}" for ${name}`).toContain(trigger);
+			}
 			const admitted = vault.load(name, "model");
 			expect(admitted.ok, `Expected vault.load(${name}) to succeed: ${JSON.stringify(admitted)}`).toBe(true);
 		}

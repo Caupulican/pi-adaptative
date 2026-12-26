@@ -19,7 +19,7 @@ import {
 } from "../execution/runtime-ports.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { scanContextFileThreats, stripInvisibleUnicode } from "../security/context-threat-scanner.ts";
-import { redactTokenShapes } from "../security/secret-text.ts";
+import { cleanRedactBound } from "../security/secret-text.ts";
 import { getAgentDir } from "../storage/runtime-config.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
@@ -39,11 +39,7 @@ export {
 };
 
 export function safeAuditLabel(raw: string): string {
-	const cleaned = stripAnsi(raw)
-		.replace(/[\t\n\v\f\r]/g, " ")
-		.replace(/[\u0000-\u001f\u007f]/g, "");
-	const redacted = redactTokenShapes(cleaned).trim();
-	return redacted.length > 120 ? `${redacted.slice(0, 119)}…` : redacted;
+	return cleanRedactBound(stripAnsi(raw), 120);
 }
 
 export function draftSecurityWarnings(

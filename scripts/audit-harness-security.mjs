@@ -20,10 +20,15 @@ import {
 } from "../packages/coding-agent/src/core/security/context-threat-scanner.ts";
 import {
 	hasCredentialLiteral,
-	hasSecretLikeText,
+	hasMaskableSecretText,
 	redactTokenShapes,
 } from "../packages/coding-agent/src/core/security/secret-text.ts";
-import { BoundedReadError, readBoundedTextFileSync } from "../packages/coding-agent/src/kernel/storage/bounded-file.ts";
+import {
+	BoundedReadError,
+	FileSnapshotChangedError,
+	readFileDescriptorBoundedSync,
+	withStableFileDescriptorSync,
+} from "../packages/coding-agent/src/kernel/storage/bounded-file.ts";
 import { pathContains } from "../packages/coding-agent/src/kernel/utils/paths.ts";
 
 const CONTEXT_FILES = ["AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD", "GEMINI.md", "GEMINI.MD"];
@@ -33,10 +38,10 @@ const MAX_FILES_PER_ROOT = 200;
 const MAX_FILE_BYTES = 256 * 1024;
 const MAX_LABEL_CHARS = 160;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:(?:[\\/]|$)/;
-// biome-ignore lint/suspicious/noControlCharactersInRegex: strip ANSI escape sequences and C0/DEL control bytes from untrusted labels.
+// biome-ignore lint/suspicious/noControlCharactersInRegex: strip ANSI escape sequences from untrusted labels.
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
-// biome-ignore lint/suspicious/noControlCharactersInRegex: strip C0/DEL control characters from untrusted labels.
-const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/g;
+const FORMAT_AND_CONTROL_RE = /[\p{Cc}\p{Cf}\p{Cs}]/gu;
+const SHELL_PIPE_AFTER_RE = /^\s*\|\s*(?:sh|bash|zsh|dash|pwsh|powershell)\b/i;
 
 const SUSPICIOUS_SCRIPT_PATTERNS = [
 	{
@@ -58,7 +63,7 @@ function isPlainObject(value) {
 }
 
 function sanitizeLabel(value) {
-	const cleaned = String(value).replace(ANSI_ESCAPE_RE, "").replace(CONTROL_CHARS_RE, "");
+	const cleaned = String(value).replace(ANSI_ESCAPE_RE, "").replace(FORMAT_AND_CONTROL_RE, "");
 	return redactTokenShapes(cleaned).slice(0, MAX_LABEL_CHARS);
 }
 
@@ -138,9 +143,34 @@ function handleUnresolved(resolved, coverage) {
 	return false;
 }
 
-function readBoundedTextOrRecord(filePath, label, coverage) {
+function sameInodeIdentity(left, right) {
+	return left.dev === right.dev && left.ino === right.ino;
+}
+
+function readBoundedTextOrRecord(filePath, label, coverage, expectedStat, allowedRoot) {
 	try {
-		return readBoundedTextFileSync(filePath, MAX_FILE_BYTES, label);
+		return withStableFileDescriptorSync(filePath, label, (fd, openedBefore) => {
+			if (expectedStat && !sameInodeIdentity(expectedStat, openedBefore)) {
+				throw new FileSnapshotChangedError(`${label} identity changed before opening.`);
+			}
+			if (allowedRoot) {
+				const currentReal = realpathSync(filePath);
+				if (!pathContains(allowedRoot, currentReal)) {
+					throw new FileSnapshotChangedError(`${label} resolved outside its allowed root.`);
+				}
+				if (!sameInodeIdentity(openedBefore, lstatSync(currentReal))) {
+					throw new FileSnapshotChangedError(`${label} path swapped away from the opened descriptor.`);
+				}
+			}
+			if (openedBefore.size > MAX_FILE_BYTES) {
+				throw new BoundedReadError(`${label} exceeds its byte limit.`, "limit");
+			}
+			const content = readFileDescriptorBoundedSync(fd, openedBefore.size);
+			if (!content || content.byteLength !== openedBefore.size) {
+				throw new FileSnapshotChangedError(`${label} changed while it was being read.`);
+			}
+			return content.toString("utf-8");
+		});
 	} catch (error) {
 		if (error instanceof BoundedReadError && error.reason === "limit") coverage.skipped++;
 		else {
@@ -164,7 +194,7 @@ function scanMarkdownFile({ candidatePath, rootRealPath, cwdReal, coverage, find
 	seenFileKeys.add(idKey);
 
 	const reportedPath = displayPath(candidatePath, cwdReal);
-	const content = readBoundedTextOrRecord(realPath, reportedPath, coverage);
+	const content = readBoundedTextOrRecord(realPath, reportedPath, coverage, stat, rootRealPath);
 	if (content === null) return;
 	coverage.scanned++;
 
@@ -188,7 +218,7 @@ function scanMarkdownFile({ candidatePath, rootRealPath, cwdReal, coverage, find
 		});
 	}
 
-	if (hasSecretLikeText(content) || hasSecretLikeText(cleaned)) {
+	if (hasMaskableSecretText(content) || hasMaskableSecretText(cleaned)) {
 		findings.push({
 			severity: "warning",
 			category: "secret-like-text",
@@ -245,8 +275,17 @@ function scanResourceTree({ dirPath, rootRealPath, cwdReal, coverage, findings, 
 				nextDirPath = resolved.realPath;
 			}
 			if (isDir) {
-				if (!entryStat) entryStat = safeLstat(nextDirPath).stat;
-				const dirKey = entryStat ? fileIdentityKey(entryStat, nextDirPath) : nextDirPath;
+				if (!entryStat) {
+					const checked = resolveWithinRoot(entryPath, rootRealPath, findings, cwdReal);
+					if (handleUnresolved(checked, coverage)) continue;
+					if (!checked.stat.isDirectory()) {
+						coverage.skipped++;
+						continue;
+					}
+					entryStat = checked.stat;
+					nextDirPath = checked.realPath;
+				}
+				const dirKey = fileIdentityKey(entryStat, nextDirPath);
 				if (!visitedDirs.has(dirKey)) {
 					visitedDirs.add(dirKey);
 					stack.push(nextDirPath);
@@ -288,7 +327,7 @@ function readJsonObject({
 		return null;
 	}
 	const reportedPath = displayPath(candidatePath, cwdReal);
-	const raw = readBoundedTextOrRecord(resolved.realPath, label, coverage);
+	const raw = readBoundedTextOrRecord(resolved.realPath, label, coverage, resolved.stat, rootRealPath);
 	if (raw === null) return null;
 
 	if (checkCredentials && hasCredentialLiteral(raw)) {
@@ -382,6 +421,17 @@ function resolveNearestRealPath(targetPath) {
 			return { resolved: suffixes.length ? join(real, ...suffixes.reverse()) : real, indeterminate: false };
 		} catch (error) {
 			if (!isAbsentError(error)) return { resolved: null, indeterminate: true };
+			const entry = safeLstat(current);
+			if (entry.stat?.isSymbolicLink()) {
+				return {
+					resolved: null,
+					indeterminate: true,
+					reason: "uses a file: dependency traversing a dangling symlink whose target could not be verified",
+				};
+			}
+			if (entry.error && !isAbsentError(entry.error)) {
+				return { resolved: null, indeterminate: true };
+			}
 			const parent = dirname(current);
 			if (parent === current) return { resolved: null, indeterminate: true };
 			suffixes.push(basename(current));
@@ -408,27 +458,102 @@ function checkFileDependency(spec, cwdReal) {
 	if (decoded === "~") decoded = homedir();
 	else if (decoded.startsWith("~/") || decoded.startsWith("~\\")) decoded = join(homedir(), decoded.slice(2));
 
-	if (WINDOWS_DRIVE_RE.test(decoded)) {
-		if (process.platform !== "win32") {
-			return { flagged: true, reason: "uses a Windows-drive file: dependency resolving outside the repository root" };
-		}
-		const target = win32Path.resolve(cwdReal, decoded);
-		return pathContains(cwdReal, target, win32Path)
-			? { flagged: false }
-			: { flagged: true, reason: "uses a file: dependency resolving outside the repository root" };
+	if (WINDOWS_DRIVE_RE.test(decoded) && process.platform !== "win32") {
+		return { flagged: true, reason: "uses a Windows-drive file: dependency resolving outside the repository root" };
 	}
 
-	const lexicalTarget = resolve(cwdReal, decoded);
-	if (!pathContains(cwdReal, lexicalTarget)) {
+	const pathOps = process.platform === "win32" ? win32Path : undefined;
+	const lexicalTarget = WINDOWS_DRIVE_RE.test(decoded)
+		? win32Path.resolve(cwdReal, decoded)
+		: resolve(cwdReal, decoded);
+	if (!pathContains(cwdReal, lexicalTarget, pathOps)) {
 		return { flagged: true, reason: "uses a file: dependency resolving outside the repository root" };
 	}
 	const physical = resolveNearestRealPath(lexicalTarget);
 	if (physical.indeterminate) {
-		return { flagged: true, reason: "uses a file: dependency whose resolution could not be verified" };
+		return {
+			flagged: true,
+			reason: physical.reason ?? "uses a file: dependency whose resolution could not be verified",
+		};
 	}
-	return pathContains(cwdReal, physical.resolved)
+	return pathContains(cwdReal, physical.resolved, pathOps)
 		? { flagged: false }
 		: { flagged: true, reason: "uses a file: dependency resolving outside the repository root" };
+}
+
+function isQuotedOutputMatch(command, matchIndex, matchEnd) {
+	let quote = null;
+	let quoteStart = -1;
+	let quoteIsOutputArg = false;
+	let inBacktick = false;
+	let cmdSubstDepth = 0;
+	let matchSawExec = false;
+
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+		if (quote === "'") {
+			if (ch === "'") {
+				if (quoteIsOutputArg && quoteStart < matchIndex && matchEnd <= i) {
+					return !SHELL_PIPE_AFTER_RE.test(command.slice(i + 1));
+				}
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === "\\" && i + 1 < command.length) {
+			i++;
+			continue;
+		}
+		if (quote === '"') {
+			if (ch === "`") {
+				inBacktick = !inBacktick;
+				if (i >= matchIndex && i < matchEnd) matchSawExec = true;
+			} else if (ch === "$" && command[i + 1] === "(") {
+				cmdSubstDepth++;
+				if (i >= matchIndex && i < matchEnd) matchSawExec = true;
+				i++;
+			} else if (ch === ")" && cmdSubstDepth > 0) {
+				cmdSubstDepth--;
+			} else if (ch === '"' && !inBacktick && cmdSubstDepth === 0) {
+				if (quoteIsOutputArg && !matchSawExec && quoteStart < matchIndex && matchEnd <= i) {
+					return !SHELL_PIPE_AFTER_RE.test(command.slice(i + 1));
+				}
+				quote = null;
+				matchSawExec = false;
+			}
+			if (i >= matchIndex && i < matchEnd && (inBacktick || cmdSubstDepth > 0)) matchSawExec = true;
+			continue;
+		}
+		if (ch === "`") {
+			inBacktick = !inBacktick;
+		} else if (ch === "$" && command[i + 1] === "(") {
+			cmdSubstDepth++;
+			i++;
+		} else if (ch === ")" && cmdSubstDepth > 0) {
+			cmdSubstDepth--;
+		} else if (ch === "'" || ch === '"') {
+			quote = ch;
+			quoteStart = i;
+			matchSawExec = false;
+			if (cmdSubstDepth > 0 || inBacktick) {
+				quoteIsOutputArg = false;
+			} else {
+				const before = command.slice(0, i);
+				const segStart = Math.max(
+					before.lastIndexOf(";"),
+					before.lastIndexOf("&&"),
+					before.lastIndexOf("||"),
+					before.lastIndexOf("|"),
+					before.lastIndexOf("\n"),
+				);
+				const cmdHead = (
+					segStart >= 0 ? before.slice(segStart).replace(/^(?:&&|\|\||[;|\n])/, "") : before
+				).trimStart();
+				quoteIsOutputArg = /^(?:echo|printf)\b/.test(cmdHead);
+			}
+		}
+	}
+	return false;
 }
 
 function auditPackageJson(cwdReal, coverage, findings) {
@@ -449,12 +574,17 @@ function auditPackageJson(cwdReal, coverage, findings) {
 		for (const [name, command] of Object.entries(pkg.scripts)) {
 			if (typeof command !== "string") continue;
 			for (const rule of SUSPICIOUS_SCRIPT_PATTERNS) {
-				if (rule.pattern.test(command)) {
+				const match = rule.pattern.exec(command);
+				if (match) {
+					const advisory = isQuotedOutputMatch(command, match.index, match.index + match[0].length);
 					findings.push({
-						severity: "critical",
+						severity: advisory ? "info" : "critical",
 						category: "suspicious-script",
+						...(advisory ? { confidence: "advisory" } : {}),
 						path: reportedPath,
-						detail: `Script "${sanitizeLabel(name)}" matched suspicious ${rule.label} pattern (command omitted).`,
+						detail: advisory
+							? `Script "${sanitizeLabel(name)}" mentions ${rule.label} inside a quoted echo/printf literal (command omitted).`
+							: `Script "${sanitizeLabel(name)}" matched suspicious ${rule.label} pattern (command omitted).`,
 					});
 					break;
 				}
@@ -497,7 +627,7 @@ export function auditHarnessSecurity(options = {}) {
 	}
 	if (!cwdReal) {
 		return {
-			cwd: resolvedCwdInput,
+			cwd: sanitizeLabel(resolvedCwdInput),
 			coverage: { scanned: 0, skipped: 0, unreadable: 1, unparsed: 0 },
 			findings: [
 				{
@@ -531,14 +661,29 @@ export function auditHarnessSecurity(options = {}) {
 
 	if (includeHome) {
 		const agentDirResolved = resolve(agentDir);
-		let agentReal;
+		let agentReal = null;
+		let agentError = null;
 		try {
-			agentReal = realpathSync(agentDirResolved);
+			const agentStat = statSync(agentDirResolved);
+			if (!agentStat.isDirectory()) {
+				agentError = "Configured home agentDir exists but is not a directory.";
+			} else {
+				agentReal = realpathSync(agentDirResolved);
+			}
 		} catch (error) {
-			if (!isAbsentError(error)) coverage.unreadable++;
-			agentReal = null;
+			if (error?.code !== "ENOENT" || safeLstat(agentDirResolved).stat?.isSymbolicLink()) {
+				agentError = "Configured home agentDir could not be read or resolved.";
+			}
 		}
-		if (agentReal) {
+		if (agentError) {
+			coverage.unreadable++;
+			findings.push({
+				severity: "critical",
+				category: "invalid-root",
+				path: sanitizeLabel(agentDirResolved),
+				detail: agentError,
+			});
+		} else if (agentReal) {
 			scanContextFiles({ rootRealPath: agentReal, cwdReal, coverage, findings, seenFileKeys });
 			for (const subdir of RESOURCE_DIRS) {
 				scanResourceTree({
@@ -556,17 +701,20 @@ export function auditHarnessSecurity(options = {}) {
 	const hasCritical = findings.some((finding) => finding.severity === "critical");
 	const incomplete = coverage.unreadable > 0 || coverage.unparsed > 0 || coverage.skipped > 0;
 	const exitCode = hasCritical || (strict && (findings.length > 0 || incomplete)) ? 2 : 0;
-	return { cwd: cwdReal, coverage, findings, exitCode };
+	return { cwd: sanitizeLabel(cwdReal), coverage, findings, exitCode };
 }
 
 function formatHumanReport(report) {
 	const { cwd, coverage, findings, exitCode } = report;
 	const criticalCount = findings.filter((f) => f.severity === "critical").length;
 	const warningCount = findings.filter((f) => f.severity === "warning").length;
+	const infoCount = findings.filter((f) => f.severity === "info").length;
 	const lines = [
 		`harness security audit: ${sanitizeLabel(cwd)}`,
 		`coverage: scanned=${coverage.scanned} skipped=${coverage.skipped} unreadable=${coverage.unreadable} unparsed=${coverage.unparsed}`,
-		`findings: critical=${criticalCount} warning=${warningCount} exitCode=${exitCode}`,
+		infoCount > 0
+			? `findings: critical=${criticalCount} warning=${warningCount} info=${infoCount} exitCode=${exitCode}`
+			: `findings: critical=${criticalCount} warning=${warningCount} exitCode=${exitCode}`,
 	];
 	for (const finding of findings) {
 		lines.push(`  [${finding.severity}] ${finding.category} ${finding.path}: ${finding.detail}`);

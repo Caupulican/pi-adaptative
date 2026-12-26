@@ -26,7 +26,7 @@ export async function runGradedTask({ task, turn, assess, maxCorrections, observ
 	}
 }
 
-export function summarizeCaseReliability(planned, byId, complete = true) {
+export function summarizeCaseReliability(planned, byId, armComplete = true, membershipComplete = armComplete) {
 	const grouped = new Map();
 	for (const trial of planned) {
 		let bucket = grouped.get(trial.caseId);
@@ -39,17 +39,27 @@ export function summarizeCaseReliability(planned, byId, complete = true) {
 	const byCase = {};
 	let caseCount = 0;
 	let completeCaseCount = 0;
-	let settledPassAtK = 0;
+	let settledAtK = 0;
 	let casesWithAnyAccepted = 0;
-	let settledPassAllK = 0;
+	let settledAllK = 0;
 	let casesWithAllAccepted = 0;
 	for (const [caseId, trials] of grouped) {
 		const finishedRows = trials.map((p) => byId.get(p.id)).filter(Boolean);
 		const plannedCount = trials.length;
 		const finishedCount = finishedRows.length;
 		const acceptedCount = finishedRows.filter((r) => r.status === "accepted").length;
-		const passAtK = acceptedCount > 0 ? true : finishedCount === plannedCount && plannedCount > 0 ? false : null;
-		const passAllK = finishedCount > acceptedCount ? false : finishedCount === plannedCount && plannedCount > 0 ? true : null;
+		const passAtK =
+			acceptedCount > 0
+				? true
+				: membershipComplete && finishedCount === plannedCount && plannedCount > 0
+					? false
+					: null;
+		const passAllK =
+			finishedCount > acceptedCount
+				? false
+				: membershipComplete && finishedCount === plannedCount && plannedCount > 0
+					? true
+					: null;
 		byCase[caseId] = {
 			planned: plannedCount,
 			finished: finishedCount,
@@ -58,21 +68,24 @@ export function summarizeCaseReliability(planned, byId, complete = true) {
 			passAllK,
 		};
 		if (finishedCount >= 1) caseCount++;
-		if (finishedCount === plannedCount && plannedCount > 0) completeCaseCount++;
+		if (membershipComplete && finishedCount === plannedCount && plannedCount > 0) completeCaseCount++;
 		if (passAtK !== null) {
-			settledPassAtK++;
+			settledAtK++;
 			if (passAtK) casesWithAnyAccepted++;
 		}
 		if (passAllK !== null) {
-			settledPassAllK++;
+			settledAllK++;
 			if (passAllK) casesWithAllAccepted++;
 		}
 	}
 	return {
+		plannedCases: grouped.size,
 		caseCount,
 		completeCaseCount,
-		passAtK: complete && settledPassAtK > 0 ? casesWithAnyAccepted / settledPassAtK : null,
-		passAllK: complete && settledPassAllK > 0 ? casesWithAllAccepted / settledPassAllK : null,
+		settledAtK,
+		settledAllK,
+		passAtK: armComplete && settledAtK > 0 ? casesWithAnyAccepted / settledAtK : null,
+		passAllK: armComplete && settledAllK > 0 ? casesWithAllAccepted / settledAllK : null,
 		byCase,
 	};
 }
@@ -108,7 +121,7 @@ function summarizeArm(planned, byId, studyComplete = true) {
 	const knownCostUsd = measured.reduce((sum, r) => sum + r.costUsd, 0);
 	const durationMs = finished.reduce((sum, r) => sum + r.elapsedMs, 0);
 	const complete = studyComplete && finished.length === planned.length;
-	const caseReliability = summarizeCaseReliability(planned, byId, studyComplete);
+	const caseReliability = summarizeCaseReliability(planned, byId, complete, studyComplete);
 	return {
 		planned: planned.length,
 		finished: finished.length,

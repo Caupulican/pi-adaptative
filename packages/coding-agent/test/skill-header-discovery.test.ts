@@ -952,7 +952,7 @@ it("skips automatic ranking on bare chat, throttles actionable refreshes, and ar
 	}
 });
 
-it("ranks skills with BM25F, camelCase/snake_case splitting, safe morphology, and example suppression", async () => {
+it("ranks skills with weighted BM25-style IDF, camelCase/snake_case splitting, safe morphology, and example suppression", async () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-skill-bm25f-"));
 	try {
 		writeSkill(root, "article-writing", "Guidance for drafting long-form stories.");
@@ -995,6 +995,7 @@ it("ranks skills with BM25F, camelCase/snake_case splitting, safe morphology, an
 			"e.g. `deploy cache`",
 			"for example, deploy cache",
 			"for example, 'deploy cache'",
+			"for example, try 'deploy cache'",
 			"por exemplo, deploy cache",
 		]) {
 			const headers = await makeDiscovery().discoverTopK(prompt);

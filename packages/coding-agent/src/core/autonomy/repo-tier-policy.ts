@@ -190,23 +190,72 @@ const EXTRA_GH_RO_RE =
 const GIT_TAG_READ_ONLY_RE = /^-(?:l|v|-(?:list|verify|(?:no-)?(?:contains|merged)|points-at))$/;
 const GIT_NO_VERIFY_LONG_RE = /^--no-v(?:e(?:r(?:i(?:f(?:y)?)?)?)?)?$/i;
 const GIT_HOOKS_PATH_CFG_RE = /^core\.hookspath\s*(?:=|$)/i;
-const GIT_CONFIG_PARAMS_HOOKS_RE = /(?:^|[\s'"])core\.hookspath\s*=/i;
 const GIT_CONFIG_KEY_INDEX_RE = /^GIT_CONFIG_KEY_(0|[1-9]\d*)$/;
 const GIT_GLOBAL_SKIP_OPTS = new Set(["-C", "--git-dir", "--work-tree", "--namespace", "--exec-path"]);
-const GIT_HOOK_SPECS: Record<string, readonly [boolean, string, string, string]> = {
+const GIT_HOOK_SPECS: Record<string, readonly [boolean, string, string, string, string]> = {
 	commit: [
 		true,
 		"mFCct",
 		"Su",
 		"message file reuse-message reedit-message template author date fixup squash trailer pathspec-from-file cleanup",
+		"all amend allow-empty allow-empty-message branch dry-run edit gpg-sign include interactive long no-edit no-gpg-sign no-post-rewrite no-status no-verify null only patch porcelain quiet reedit reset-author short signoff staged status untracked-files verbose verify",
 	],
-	am: [true, "pC", "S", "directory exclude include whitespace patch-format quoted-cr empty"],
-	merge: [false, "mFsX", "S", "message file strategy strategy-option into-name cleanup"],
-	push: [false, "o", "", "repo receive-pack exec push-option"],
-	rebase: [false, "sXCx", "S", "onto strategy strategy-option exec empty"],
-	"cherry-pick": [false, "msX", "S", "mainline strategy strategy-option cleanup"],
+	am: [
+		true,
+		"pC",
+		"S",
+		"directory exclude include whitespace patch-format quoted-cr empty",
+		"3way abort allow-empty committer-date-is-author-date continue gpg-sign ignore-date ignore-space-change interactive keep keep-cr keep-non-patch message-id no-gpg-sign no-scissors no-verify quiet reject resolved scissors show-current-patch signoff skip utf8",
+	],
+	merge: [
+		false,
+		"mFsX",
+		"S",
+		"message file strategy strategy-option into-name cleanup",
+		"abort allow-unrelated-histories autocommit commit continue edit ff ff-only gpg-sign log no-commit no-edit no-ff no-gpg-sign no-log no-overwrite-ignore no-progress no-rerere-autoupdate no-squash no-stat no-summary no-verify overwrite-ignore progress quiet quit rerere-autoupdate signoff squash stat summary verbose verify verify-signatures",
+	],
+	push: [
+		false,
+		"o",
+		"",
+		"repo receive-pack exec push-option",
+		"all atomic delete dry-run follow-tags force force-if-includes force-with-lease ipv4 ipv6 mirror no-atomic no-force-if-includes no-force-with-lease no-recurse-submodules no-signed no-thin no-verify porcelain progress prune quiet set-upstream signed tags thin verbose verify",
+	],
+	rebase: [
+		false,
+		"sXCx",
+		"S",
+		"onto strategy strategy-option exec empty",
+		"abort apply autostash committer-date-is-author-date continue edit-todo force-rebase fork-point gpg-sign ignore-date ignore-whitespace interactive keep-base keep-empty merge no-autostash no-ff no-fork-point no-gpg-sign no-keep-empty no-reapply-cherry-picks no-rerere-autoupdate no-stat no-verify quiet quit reapply-cherry-picks rebase-merges rerere-autoupdate reset-author-date root show-current-patch signoff skip stat update-refs verbose verify",
+	],
+	"cherry-pick": [
+		false,
+		"msX",
+		"S",
+		"mainline strategy strategy-option cleanup",
+		"abort allow-empty allow-empty-message continue edit ff gpg-sign keep-redundant-commits no-commit no-gpg-sign no-rerere-autoupdate no-verify quit rerere-autoupdate signoff skip",
+	],
 };
 const DELETE_TOOLS = new Set(["rm", "unlink", "shred", "remove-item", "ri", "del", "erase", "rd", "rmdir"]);
+
+function hasHooksPathConfigParam(raw: string): boolean {
+	for (let i = 0; i < raw.length; ) {
+		while (i < raw.length && /\s/.test(raw[i]!)) i++;
+		let entry = "";
+		while (i < raw.length && !/\s/.test(raw[i]!)) {
+			if (raw[i] === "'") {
+				const end = raw.indexOf("'", i + 1);
+				entry += raw.slice(i + 1, end === -1 ? raw.length : end);
+				i = end === -1 ? raw.length : end + 1;
+			} else if (raw[i] === "\\" && i + 1 < raw.length) {
+				entry += raw[i + 1]!;
+				i += 2;
+			} else entry += raw[i++]!;
+		}
+		if (entry.split("=", 1)[0]!.trim().toLowerCase() === "core.hookspath") return true;
+	}
+	return false;
+}
 
 function detectGitHookBypass(
 	argv: readonly string[],
@@ -223,26 +272,33 @@ function detectGitHookBypass(
 		else if (GIT_GLOBAL_SKIP_OPTS.has(arg)) i++;
 		if (cfg && GIT_HOOKS_PATH_CFG_RE.test(cfg.trim())) return "overrides core.hooksPath via git config flag";
 	}
-	if (GIT_CONFIG_PARAMS_HOOKS_RE.test(shellVars.get("GIT_CONFIG_PARAMETERS") ?? ""))
+	if (hasHooksPathConfigParam(shellVars.get("GIT_CONFIG_PARAMETERS") ?? ""))
 		return "overrides core.hooksPath via GIT_CONFIG_PARAMETERS";
 	const cfgCountRaw = shellVars.get("GIT_CONFIG_COUNT");
 	if (cfgCountRaw && /^\d+$/.test(cfgCountRaw)) {
 		const count = Number(cfgCountRaw);
 		for (const [k, v] of shellVars) {
 			const m = GIT_CONFIG_KEY_INDEX_RE.exec(k);
-			if (m && Number(m[1]) < count && /^core\.hookspath$/i.test(v)) return `overrides core.hooksPath via ${k}`;
+			if (m && Number(m[1]) < count && shellVars.has(`GIT_CONFIG_VALUE_${m[1]}`) && /^core\.hookspath$/i.test(v))
+				return `overrides core.hooksPath via ${k}`;
 		}
 	}
 	const spec = Object.hasOwn(GIT_HOOK_SPECS, parsed.subcommand) ? GIT_HOOK_SPECS[parsed.subcommand] : undefined;
 	if (!spec) return undefined;
-	const [shortN, shortReq, shortOpt, longList] = spec;
+	const [shortN, shortReq, shortOpt, longList, boolLongList] = spec;
 	const { rest } = parsed;
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i]!;
 		if (arg === "--") break;
 		if (GIT_NO_VERIFY_LONG_RE.test(arg)) return `bypasses git hooks via ${arg}`;
 		if (arg.startsWith("--")) {
-			if (` ${longList} `.includes(` ${arg.slice(2)} `)) i++;
+			const name = arg.slice(2);
+			if (name && !name.includes("=")) {
+				const valueLongs = longList.split(" ");
+				const allLongs = [...valueLongs, ...boolLongList.split(" ")];
+				const matches = allLongs.filter((o) => o.startsWith(name));
+				if (valueLongs.includes(name) || (matches.length === 1 && valueLongs.includes(matches[0]!))) i++;
+			}
 			continue;
 		}
 		if (!arg.startsWith("-") || arg.length < 2) continue;
@@ -515,11 +571,17 @@ function splitShellPrefix(words: readonly string[]) {
 	}
 	return { prefix, seg: words.slice(i) };
 }
-function peelEnvPrefix(argv: readonly string[], baseVars: ReadonlyMap<string, string>) {
+function peelEnvPrefix(argv: readonly string[], baseVars: ReadonlyMap<string, string>, baseCwd: string) {
 	let cur = argv;
 	let vars: Map<string, string> | undefined;
+	let cwd = baseCwd;
+	const resolveDir = (curCwd: string, raw: string | undefined) => {
+		const exp = raw ? expandShellVars(raw, baseVars) : "";
+		return !exp || /[$`]/.test(exp) ? "/" : nodePath.resolve(curCwd, expandPath(exp));
+	};
 	while (cur.length > 0 && commandBasename(cur[0]!) === "env") {
 		const next = new Map(vars ?? baseVars);
+		let nextCwd = cwd;
 		let i = 1;
 		for (; i < cur.length; i++) {
 			const a = cur[i]!;
@@ -528,8 +590,8 @@ function peelEnvPrefix(argv: readonly string[], baseVars: ReadonlyMap<string, st
 				break;
 			}
 			if (a === "-" || a === "-i" || a === "--ignore-environment") next.clear();
-			else if (a === "-C" || a === "--chdir") i++;
-			else if (a.startsWith("--chdir=")) continue;
+			else if (a === "-C" || a === "--chdir") nextCwd = resolveDir(nextCwd, cur[++i]);
+			else if (a.startsWith("--chdir=")) nextCwd = resolveDir(nextCwd, a.slice(8));
 			else if (a === "-u" || a === "--unset") next.delete(cur[++i] ?? "");
 			else if (a.startsWith("--unset=")) next.delete(a.slice(8));
 			else if (a.startsWith("-")) return undefined;
@@ -542,8 +604,19 @@ function peelEnvPrefix(argv: readonly string[], baseVars: ReadonlyMap<string, st
 		if (i >= cur.length) return undefined;
 		cur = cur.slice(i);
 		vars = next;
+		cwd = nextCwd;
 	}
-	return vars ? { argv: cur, vars } : undefined;
+	return vars ? { argv: cur, vars, cwd } : undefined;
+}
+function posixShellInlineScript(argv: readonly string[]): string | undefined {
+	if (!/^(?:sh|bash|dash|ash|zsh|ksh|mksh)$/.test(commandBasename(argv[0] ?? ""))) return undefined;
+	for (let i = 1; i < argv.length; i++) {
+		const a = argv[i]!;
+		if (a === "-o" || a === "+o") i++;
+		else if (/^-[a-z]*c[a-z]*$/i.test(a)) return argv[i + 1] ?? "";
+		else if (a === "-s" || a === "--" || (!a.startsWith("-") && !a.startsWith("+"))) return undefined;
+	}
+	return undefined;
 }
 function classifyEffectiveCommand(
 	seg: readonly string[],
@@ -552,23 +625,34 @@ function classifyEffectiveCommand(
 	repoTier: RepoTier,
 	scratchDirs: readonly string[],
 	baseVars: ReadonlyMap<string, string>,
+	depth = 0,
 ): EdgeOperation[] {
 	const ops: EdgeOperation[] = [];
 	const seen = new Set<string>();
-	const run = (argv: readonly string[], vars: ReadonlyMap<string, string>, force = false) => {
-		const key = argv.join("\0");
+	const runNested = (argv: readonly string[], effCwd: string, vars: ReadonlyMap<string, string>) => {
+		const script = posixShellInlineScript(argv);
+		if (script === undefined) return undefined;
+		const ns = { cwd: effCwd, vars: new Map(vars) };
+		return classifyPosixCommand(script, ns, scopeCwd, repoTier, scratchDirs, depth + 1);
+	};
+	const run = (argv: readonly string[], effCwd: string, vars: ReadonlyMap<string, string>, force = false) => {
+		const key = `${effCwd}\0${argv.join("\0")}`;
 		if (argv.length === 0 || (!force && seen.has(key))) return;
 		seen.add(key);
-		ops.push(...classifyShellArgv(argv, cwd, scopeCwd, repoTier, scratchDirs, vars));
+		const nested = runNested(argv, effCwd, vars);
+		ops.push(...(nested ?? classifyShellArgv(argv, effCwd, scopeCwd, repoTier, scratchDirs, vars)));
 	};
-	const top = peelEnvPrefix(seg, baseVars);
+	const top = peelEnvPrefix(seg, baseVars, cwd);
 	const root = top?.argv ?? seg;
+	const rootCwd = top?.cwd ?? cwd;
 	const vars = top?.vars ?? baseVars;
+	const direct = runNested(root, rootCwd, vars);
+	if (direct) return direct;
 	for (const inv of argvExecutions(root).invocations) {
-		const p = peelEnvPrefix(inv, vars);
-		run(p?.argv ?? inv, p?.vars ?? vars, Boolean(p));
+		const p = peelEnvPrefix(inv, vars, rootCwd);
+		run(p?.argv ?? inv, p?.cwd ?? rootCwd, p?.vars ?? vars, Boolean(p));
 	}
-	run(root, vars);
+	run(root, rootCwd, vars);
 	return ops;
 }
 
@@ -595,7 +679,7 @@ function classifyPosixCommand(
 				const lexed = lexShellCommand(script);
 				if (lexed.ok)
 					for (const s of lexed.segments)
-						ops.push(...classifyEffectiveCommand(s, ns.cwd, scopeCwd, repoTier, scratchDirs, ns.vars));
+						ops.push(...classifyEffectiveCommand(s, ns.cwd, scopeCwd, repoTier, scratchDirs, ns.vars, depth + 1));
 			}
 		}
 	};
@@ -645,7 +729,7 @@ function classifyPosixCommand(
 			targetState.cwd = /[$`]/.test(target) ? "/" : nodePath.resolve(targetState.cwd, expandPath(target));
 			return;
 		}
-		ops.push(...classifyEffectiveCommand(seg, targetState.cwd, scopeCwd, repoTier, scratchDirs, cmdVars));
+		ops.push(...classifyEffectiveCommand(seg, targetState.cwd, scopeCwd, repoTier, scratchDirs, cmdVars, depth));
 	};
 
 	const parsed = parseShellCompound(tokens, { allowHereDocuments: true });
@@ -793,7 +877,9 @@ export function enforceRepoTierBoundary(
 		protectedWrites: deps.getProtectedWritePaths?.(),
 		scratchDirs: agentDir ? [nodePath.join(agentDir, "work", "scratch")] : [],
 	});
-	const ungranted = ops.find((op) => !isEdgeOperationGranted(op, getGrants()));
+	if (ops.length === 0) return undefined;
+	const grants = getGrants();
+	const ungranted = ops.find((op) => !isEdgeOperationGranted(op, grants));
 	if (!ungranted) return undefined;
 	return {
 		block: true,

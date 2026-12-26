@@ -3023,8 +3023,8 @@ function wrappedInvocation(args: readonly string[], depth: number, out: ShellExe
 	const name = executableName(args[0]!);
 	const runningValues = RUNNING_WRAPPER_VALUE_OPTIONS.get(name);
 	if (runningValues) {
-		if (name === "command" && (args.includes("-v") || args.includes("-V"))) return undefined;
 		let start = afterOptions(args, name === "nice" && /^-\d+$/u.test(args[1] ?? "") ? 2 : 1, runningValues);
+		if (name === "command" && args.slice(1, start).some((a) => /^-[pVv]*[vV][pVv]*$/u.test(a))) return undefined;
 		if (WRAPPERS_WITH_SETTING_OPERAND.has(name)) start++;
 		return start < args.length ? args.slice(start) : undefined;
 	}

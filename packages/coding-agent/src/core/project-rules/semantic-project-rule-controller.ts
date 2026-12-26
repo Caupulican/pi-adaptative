@@ -1,4 +1,4 @@
-import { isAbsolute, relative, resolve } from "node:path";
+import { isAbsolute, posix, relative, resolve } from "node:path";
 import { minimatch } from "minimatch";
 import { readNoul } from "../../kernel/decision/noul.ts";
 import { normalizeSlashes, pathContains } from "../../kernel/utils/paths.ts";
@@ -50,25 +50,27 @@ export interface DecisionEngine {
 export const PROJECT_RULE_PROGRAM_ID = "rule_program_v2";
 // Marker enabling System One judgment: `<!-- system-one: phase=mutation consequence=high scope=src/**/*.ts -->`.
 const SEMANTIC_RULE_MARKER = /<!--\s*system-one:?([^>]*?)-->/i;
-const INLINE_SCOPE_RE = /\bscope\s*=\s*([^\s>]+)/i;
+const INLINE_SCOPE_RE = /\bscope\s*=\s*([^\s>]*)/i;
 const GLOB_CHAR_RE = /[*?[{]/;
 const TS_FILE_RE = /\.(?:ts|tsx|mts|cts)$/i;
-const EXPLICIT_ANY_RE = /(?::\s*any\b|\bas\s+any\b|=\s*any\b|<\s*any\b|,\s*any\b)/;
-const TS_NON_CODE_RE = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g;
+const EXPLICIT_ANY_RE = /(?:[:=,<]\s*any\b|(?<!\|)\|\s*any\b|(?<!&)&\s*any\b|\bas\s+any\b)/;
+const TS_LEX_RE = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|(\/\/[^\n]*|\/\*[\s\S]*?\*\/)/g;
 const HARDCODED_ASSIGNMENT_RE =
-	/(?:api[_-]?key|client[_-]?secret|private[_-]?key|access[_-]?token|secret|password)\s*[:=]\s*["']([A-Za-z0-9_/+=-]{16,})["']/gi;
+	/\b(?:api[_-]?key|client[_-]?secret|private[_-]?key|access[_-]?token|secret|password)\s*[:=]\s*["']([A-Za-z0-9_/+=-]{16,})["'](?=\s*(?:$|[;,})]))/gim;
 const PLACEHOLDER_SECRET_RE = /example|dummy|placeholder|changeme|your_|xxxx|test/i;
-const GENERATED_PROHIBITION_RE = /\b(?:never|do not|don't|forbid|no manual|no direct)\b/i;
+const GENERATED_PROHIBITION_RE =
+	/\b(?:(?:never|do not|don't|forbid|avoid)\s+(?:manually\s+|directly\s+)?(?:edit|modify|touch|write|change)|no\s+(?:manual|direct)\s+(?:edit|change|modif))\w*\b/i;
 const DIRECT_EDIT_TOOLS = new Set(["write", "edit", "edit-diff"]);
 const RULE_PHASES: readonly RulePhase[] = ["mutation", "task_postflight", "completion"];
 const RULE_CONSEQUENCES: readonly RuleConsequence[] = ["low", "medium", "high", "critical"];
 const DETERMINISTIC_KEYWORDS = ["inline import", "any unless", "commit unless", "hardcode key", "models.generated.ts"];
-function stripTsCommentsAndStrings(src: string): string {
-	return src.replace(TS_NON_CODE_RE, (m) => m.replace(/[^\n]/g, " "));
+function stripTsSyntax(src: string, keepStrings = false): string {
+	return src.replace(TS_LEX_RE, (m, comment) => (keepStrings && !comment ? m : m.replace(/[^\n]/g, " ")));
 }
 function hasHardcodedKeyLiteral(content: string): boolean {
-	if (hasCredentialLiteral(content)) return true;
-	for (const m of content.matchAll(HARDCODED_ASSIGNMENT_RE)) if (!PLACEHOLDER_SECRET_RE.test(m[1] ?? "")) return true;
+	const code = stripTsSyntax(content, true);
+	if (hasCredentialLiteral(code)) return true;
+	for (const m of code.matchAll(HARDCODED_ASSIGNMENT_RE)) if (!PLACEHOLDER_SECRET_RE.test(m[1] ?? "")) return true;
 	return false;
 }
 type BuiltinCheck = readonly [string, (f: string, c: string) => boolean, string, string];
@@ -81,7 +83,7 @@ const BUILTIN_FILE_CHECKS: readonly BuiltinCheck[] = [
 	],
 	[
 		"any unless",
-		(f, c) => TS_FILE_RE.test(f) && EXPLICIT_ANY_RE.test(stripTsCommentsAndStrings(c)),
+		(f, c) => TS_FILE_RE.test(f) && EXPLICIT_ANY_RE.test(stripTsSyntax(c)),
 		"Explicit 'any' type detected",
 		"Replace 'any' with a concrete type or 'unknown'",
 	],
@@ -138,34 +140,74 @@ function mergeScopes(a: readonly string[] | undefined, b: readonly string[] | un
 }
 function toProjectRelativePath(filePath: string, cwd?: string): string {
 	const norm = normalizeSlashes(filePath);
-	if (!cwd || !isAbsolute(norm)) return norm;
+	if (!cwd) return isAbsolute(norm) ? norm : posix.normalize(norm);
 	const absCwd = resolve(cwd),
-		absFile = resolve(norm);
-	return pathContains(absCwd, absFile) ? normalizeSlashes(relative(absCwd, absFile)) : norm;
+		absFile = resolve(absCwd, filePath);
+	return pathContains(absCwd, absFile)
+		? normalizeSlashes(relative(absCwd, absFile)) || "."
+		: isAbsolute(norm)
+			? norm
+			: posix.normalize(norm);
 }
-function addedLinesForFile(diff: string, normFile: string, changedFiles: readonly string[]): string | undefined {
-	if (/^\+\+\+ /m.test(diff)) {
-		const target = normFile.replace(/^\.\//, "");
-		let active = false,
-			found = false;
-		const added: string[] = [];
-		for (const line of diff.split(/\r?\n/)) {
-			if (line.startsWith("+++ ")) {
-				const header = normalizeSlashes(line.slice(4).split("\t")[0]!.trim().replace(/^b\//, ""));
-				active = header === normFile || header === target;
-				if (active) found = true;
-			} else if (active && line.startsWith("+")) added.push(line.slice(1));
-		}
-		return found ? added.join("\n") : undefined;
+function splitUnifiedDiffSections(diff: string, cwd?: string): { path: string; text: string }[] | undefined {
+	if (!/^\+\+\+ /m.test(diff) && !/^diff --git /m.test(diff)) return undefined;
+	const lines = diff.split(/\r?\n/),
+		sections: { path: string; text: string }[] = [];
+	let cur: { path: string; lines: string[]; isGit: boolean } | undefined;
+	const flush = () => cur?.path && sections.push({ path: cur.path, text: cur.lines.join("\n") });
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i]!;
+		if (line.startsWith("diff --git ")) {
+			flush();
+			const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+			cur = { path: match ? toProjectRelativePath(match[2]!, cwd) : "", lines: [line], isGit: true };
+		} else if (!cur?.isGit && line.startsWith("--- ") && lines[i + 1]?.startsWith("+++ ")) {
+			flush();
+			cur = { path: "", lines: [line], isGit: false };
+		} else if (line.startsWith("+++ ") && (!cur?.isGit || !cur.lines.some((l) => l.startsWith("@@ ")))) {
+			if (!cur || (!cur.isGit && cur.path)) {
+				flush();
+				cur = { path: "", lines: [], isGit: false };
+			}
+			const raw = line.slice(4).split("\t")[0]!.trim();
+			const parsed = cur.isGit ? raw.replace(/^b\//, "") : raw;
+			if (parsed !== "/dev/null") cur.path = toProjectRelativePath(parsed, cwd);
+			cur.lines.push(line);
+		} else if (cur) cur.lines.push(line);
 	}
-	if (changedFiles.length === 1 && /^@@ /m.test(diff))
-		return diff
-			.split(/\r?\n/)
-			.filter((l) => l.startsWith("+") && !l.startsWith("+++"))
-			.map((l) => l.slice(1))
-			.join("\n");
-	return undefined;
+	flush();
+	return sections;
 }
+const extractAddedLines = (text: string): string => {
+	const lines = text.split(/\r?\n/);
+	const start = lines.findIndex((l) => l.startsWith("@@ "));
+	return start === -1
+		? ""
+		: lines
+				.slice(start + 1)
+				.filter((l) => l.startsWith("+"))
+				.map((l) => l.slice(1))
+				.join("\n");
+};
+const addedLinesForFile = (diff: string, normFile: string, changedFiles: readonly string[], cwd?: string) => {
+	const sections = splitUnifiedDiffSections(diff, cwd);
+	if (sections) {
+		const m = sections.filter((s) => s.path === normFile);
+		return m.length ? m.map((s) => extractAddedLines(s.text)).join("\n") : undefined;
+	}
+	return changedFiles.length === 1 && /^@@ /m.test(diff) ? extractAddedLines(diff) : undefined;
+};
+const filterDiffForScope = (
+	diff: string,
+	scope: readonly string[] | undefined,
+	allFiles: readonly string[],
+	cwd?: string,
+) => {
+	const sections = splitUnifiedDiffSections(diff, cwd);
+	if (!sections) return allFiles.length === 1 && matchesFileScope(scope, allFiles[0]!) ? diff : undefined;
+	const kept = sections.filter((s) => matchesFileScope(scope, s.path)).map((s) => s.text);
+	return kept.length ? kept.join("\n") : undefined;
+};
 function splitRuleFrontmatter(text: string): {
 	fileScope: string[];
 	scanText: string;
@@ -175,11 +217,13 @@ function splitRuleFrontmatter(text: string): {
 	const normalized = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
 	let fileScope: string[] = ["**/*"];
 	if (!normalized.startsWith("---\n")) return { fileScope, scanText: normalized, lineOffset: 0 };
+	const invalid = { invalidScope: true, fileScope: [], scanText: "", lineOffset: 0 };
 	const endIdx = normalized.indexOf("\n---", 3);
 	const afterEnd = endIdx === -1 ? -1 : normalized.indexOf("\n", endIdx + 4);
-	if (endIdx === -1 || normalized.slice(endIdx + 4, afterEnd === -1 ? normalized.length : afterEnd).trim())
+	if (endIdx === -1 || normalized.slice(endIdx + 4, afterEnd === -1 ? normalized.length : afterEnd).trim()) {
+		if (/^(?:paths|globs)\s*:/im.test(normalized.slice(4).split(/\n\s*\n/, 1)[0] ?? "")) return invalid;
 		return { fileScope, scanText: normalized, lineOffset: 0 };
-	const invalid = { invalidScope: true, fileScope: [], scanText: "", lineOffset: 0 };
+	}
 	try {
 		const { frontmatter } = parseFrontmatter(normalized);
 		if (frontmatter && typeof frontmatter === "object" && !Array.isArray(frontmatter)) {
@@ -206,7 +250,7 @@ function matchesFileScope(scope: readonly string[] | undefined, normFile: string
 		const pattern = normalizeSlashes(raw).replace(/\/+$/, "");
 		if (pattern.endsWith("/**")) {
 			const base = pattern.slice(0, -3);
-			return normFile === base || normFile.startsWith(`${base}/`);
+			if (!GLOB_CHAR_RE.test(base)) return normFile === base || normFile.startsWith(`${base}/`);
 		}
 		return !GLOB_CHAR_RE.test(pattern)
 			? normFile === pattern || normFile.startsWith(`${pattern}/`)
@@ -219,25 +263,37 @@ function matchesScope({ scope }: SemanticRule, normFiles: readonly string[]): bo
 function scopeChangeEvidence(
 	change: unknown,
 	scope: readonly string[] | undefined,
-	changedFiles: readonly string[],
+	scopedFiles: readonly string[],
+	allChangedFiles: readonly string[],
 	cwd?: string,
 ): unknown {
 	if (canonicalizeScope(scope)[0] === "**/*") return change;
+	const out: Record<string, unknown> = { scope, changedFiles: scopedFiles };
+	if (typeof change === "string") {
+		const patch = filterDiffForScope(change, scope, allChangedFiles, cwd);
+		return patch !== undefined ? { ...out, patch } : out;
+	}
 	if (change && typeof change === "object" && !Array.isArray(change)) {
 		const rec = change as Record<string, unknown>;
-		const filter = (list: unknown) =>
-			Array.isArray(list)
-				? list.filter(
-						(e) => typeof e?.path === "string" && matchesFileScope(scope, toProjectRelativePath(e.path, cwd)),
-					)
-				: undefined;
-		const after = filter(rec.filesAfterChange),
-			created = filter(rec.createdFiles);
-		if (after !== undefined || created !== undefined)
-			return { ...rec, ...(after && { filesAfterChange: after }), ...(created && { createdFiles: created }) };
-		return { ...rec, scope, changedFiles };
+		const inScope = (p: string) => matchesFileScope(scope, toProjectRelativePath(p, cwd));
+		const filterEntries = (list: unknown) =>
+			Array.isArray(list) ? list.filter((e) => typeof e?.path === "string" && inScope(e.path)) : undefined;
+		const after = filterEntries(rec.filesAfterChange),
+			created = filterEntries(rec.createdFiles);
+		if (after !== undefined) out.filesAfterChange = after;
+		if (created !== undefined) out.createdFiles = created;
+		if (typeof rec.patch === "string") {
+			const patch = filterDiffForScope(rec.patch, scope, allChangedFiles, cwd);
+			if (patch !== undefined) out.patch = patch;
+		}
+		if (rec.fileContents && typeof rec.fileContents === "object" && !Array.isArray(rec.fileContents))
+			out.fileContents = Object.fromEntries(
+				Object.entries(rec.fileContents as Record<string, unknown>).filter(([k]) => inScope(k)),
+			);
+		if (Array.isArray(rec.paths)) out.paths = rec.paths.filter((p) => typeof p === "string" && inScope(p));
+		if (typeof rec.truncated === "boolean") out.truncated = rec.truncated;
 	}
-	return typeof change === "string" || Array.isArray(change) ? { scope, changedFiles, change } : change;
+	return out;
 }
 /** Compiles SemanticRule entries from Markdown source text (e.g. AGENTS.md, .pi/rules/*.md). FR-041, FR-042. */
 export function compileRulesFromText(text: string, sourcePath: string): SemanticRule[] {
@@ -357,7 +413,11 @@ export class SemanticProjectRuleController {
 			const id = differs ? `${rule.rule_id}:${sha256Json(key).slice(0, 16)}` : rule.rule_id;
 			const existing = unique.get(id);
 			const scope = existing ? mergeScopes(existing.scope, rule.scope) : canonicalizeScope(rule.scope);
-			unique.set(id, { ...(existing ?? rule), rule_id: id, scope });
+			const base =
+				existing && canonicalizeScope(existing.scope)[0] !== "**/*" && canonicalizeScope(rule.scope)[0] === "**/*"
+					? rule
+					: (existing ?? rule);
+			unique.set(id, { ...base, rule_id: id, scope });
 		}
 		this.rules = Object.freeze([...unique.values()]);
 	}
@@ -395,17 +455,49 @@ export class SemanticProjectRuleController {
 				explanation,
 				suggestedFix,
 			});
+		const addedCache = new Map<string, string | undefined>();
+		const addedOf = (f: string) => {
+			if (!input.diffContent) return undefined;
+			if (!addedCache.has(f)) addedCache.set(f, addedLinesForFile(input.diffContent, f, normChanged, input.cwd));
+			return addedCache.get(f);
+		};
 		for (const rule of deterministic) {
+			const allScope = canonicalizeScope(rule.scope)[0] === "**/*";
 			const ruleChanged = normChanged.filter((f) => matchesFileScope(rule.scope, f));
 			const ruleFiles = fileEntries.filter(([f]) => matchesFileScope(rule.scope, f));
 			const before = violations.length;
 			let checks = false,
 				anyOnly = false;
 			if (rule.check) {
+				const scopedList = (list?: readonly string[]) =>
+					allScope ? list : list?.filter((f) => matchesFileScope(rule.scope, normRel(f)));
+				const scopedDiff =
+					input.diffContent === undefined || allScope
+						? input.diffContent
+						: filterDiffForScope(input.diffContent, rule.scope, normChanged, input.cwd);
+				const scopedEvidence =
+					input.boundedDiffEvidence === undefined || allScope
+						? input.boundedDiffEvidence
+						: (scopeChangeEvidence(
+								input.boundedDiffEvidence,
+								rule.scope,
+								ruleChanged,
+								normChanged,
+								input.cwd,
+							) as MutationRuleInput["boundedDiffEvidence"]);
+				const { objectiveId, taskId, cwd, toolName, signal } = input;
 				const res = await rule.check({
-					...input,
+					objectiveId,
+					taskId,
+					cwd,
+					toolName,
+					signal,
+					missingFiles: scopedList(input.missingFiles),
+					truncatedFiles: scopedList(input.truncatedFiles),
 					changedFiles: ruleChanged,
 					fileContents: Object.fromEntries(ruleFiles),
+					diffContent: scopedDiff,
+					boundedDiffEvidence: scopedEvidence,
 				});
 				input.signal?.throwIfAborted();
 				if (res) violations.push(res);
@@ -414,13 +506,11 @@ export class SemanticProjectRuleController {
 				const { pattern } = rule.deterministic_check,
 					regex = new RegExp(pattern),
 					fix = "Remove or replace forbidden pattern";
-				const allScope = canonicalizeScope(rule.scope)[0] === "**/*";
 				if (input.diffContent && (allScope || ruleChanged.length > 0)) {
-					const diff = input.diffContent;
 					const diffText = allScope
-						? diff
+						? input.diffContent
 						: ruleChanged
-								.map((f) => addedLinesForFile(diff, f, normChanged))
+								.map(addedOf)
 								.filter((v): v is string => v !== undefined)
 								.join("\n");
 					if (diffText && regex.test(diffText))
@@ -439,18 +529,22 @@ export class SemanticProjectRuleController {
 				const matched = BUILTIN_FILE_CHECKS.filter(([kw]) => textLower.includes(kw));
 				checks = matched.length > 0;
 				anyOnly = matched.length === 1 && matched[0]![0] === "any unless";
+				const evalFiles = new Set([...ruleChanged, ...ruleFiles.map(([f]) => f)]);
 				for (const [kw, test, label, fix] of matched)
-					for (const [f, c] of ruleFiles) {
-						const src =
-							kw === "any unless" && input.diffContent
-								? (addedLinesForFile(input.diffContent, f, normChanged) ?? c)
-								: c;
-						if (test(f, src)) push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
+					for (const f of evalFiles) {
+						const full = fileMap.get(f),
+							added = addedOf(f);
+						const hit =
+							kw === "any unless" && added !== undefined
+								? test(f, added)
+								: (full !== undefined && test(f, full)) ||
+									(kw !== "any unless" && added !== undefined && test(f, added));
+						if (hit) push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
 					}
-				if (textLower.includes("models.generated.ts")) {
+				if (textLower.includes("models.generated.ts") && GENERATED_PROHIBITION_RE.test(textLower)) {
 					const gen = ruleChanged.filter((n) => n === "models.generated.ts" || n.endsWith("/models.generated.ts"));
 					if (gen.length > 0) {
-						if (phase === "mutation" && (!input.toolName || DIRECT_EDIT_TOOLS.has(input.toolName)))
+						if (phase === "mutation" && input.toolName !== undefined && DIRECT_EDIT_TOOLS.has(input.toolName))
 							for (const f of gen)
 								push(
 									rule,
@@ -464,12 +558,10 @@ export class SemanticProjectRuleController {
 			}
 			if (checks && violations.length === before) {
 				const needed = anyOnly ? ruleChanged.filter((f) => TS_FILE_RE.test(f)) : ruleChanged;
-				const missing = (f: string) =>
-					missingSet.has(f) ||
-					truncatedSet.has(f) ||
-					(!fileMap.has(f) &&
-						!(input.diffContent && addedLinesForFile(input.diffContent, f, normChanged) !== undefined));
-				if (needed.some(missing)) detDoubts.push({ ruleId: rule.rule_id, text: rule.text, cause: "unavailable" });
+				const covered = (f: string) =>
+					(fileMap.has(f) && !missingSet.has(f) && !truncatedSet.has(f)) || addedOf(f) !== undefined;
+				if (needed.some((f) => !covered(f)))
+					detDoubts.push({ ruleId: rule.rule_id, text: rule.text, cause: "unavailable" });
 			}
 		}
 		if (violations.some(isBlockingViolation)) {
@@ -481,10 +573,10 @@ export class SemanticProjectRuleController {
 			semantic.length > 0
 				? await this.judgeSemanticRules(semantic, phase, normChanged, evidence, input.signal, input.cwd)
 				: { findings: [], doubts: [] as RuleDoubt[], unavailable: undefined };
-		const cOf = new Map(semantic.map((r) => [r.rule_id, r.consequence]));
-		const obligations =
-			phase === "mutation" ? [] : judged.doubts.map((d) => doubtObligation(d, phase, cOf.get(d.ruleId) ?? "medium"));
+		const cOf = new Map(applicable.map((r) => [r.rule_id, r.consequence]));
 		const allDoubts = [...detDoubts, ...judged.doubts];
+		const obligations =
+			phase === "mutation" ? [] : allDoubts.map((d) => doubtObligation(d, phase, cOf.get(d.ruleId) ?? "medium"));
 		const allViolations = [...violations, ...judged.findings, ...obligations];
 		const bIdx = allViolations.findIndex(isBlockingViolation);
 		if (bIdx > 0) allViolations.unshift(...allViolations.splice(bIdx, 1));
@@ -541,7 +633,7 @@ export class SemanticProjectRuleController {
 				phase,
 				rules: group.map((r) => ({ id: r.rule_id, text: r.text })),
 				changedFiles: scopedFiles,
-				change: scopeChangeEvidence(change, scope, scopedFiles, cwd),
+				change: scopeChangeEvidence(change, scope, scopedFiles, changedFiles, cwd),
 			};
 			let ev: Awaited<ReturnType<DecisionEngine["evaluate"]>>;
 			try {

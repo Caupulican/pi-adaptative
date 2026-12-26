@@ -162,6 +162,14 @@ test("route accounting matches direct baselines, counts failed attempts and pres
 	assert.equal(partial.routingCohorts.withWorkers.auto.costUsdPerAccepted, null);
 	assert.equal(partial.routingCohorts.withWorkers.auto.passAtK, null);
 	assert.equal(partial.routingCohorts.withWorkers.auto.passAllK, null);
+	assert.equal(partial.routingCohorts.withWorkers.auto.caseReliability.byCase[cases[0].id].passAtK, true);
+	assert.equal(partial.routingCohorts.withWorkers.auto.caseReliability.byCase[cases[0].id].passAllK, null);
+	assert.equal(partial.routingCohorts.withWorkers.direct.caseReliability.byCase[cases[0].id].passAllK, null);
+	const provisionalWithTimeout = summarize(plan, rows.slice(0, 7));
+	assert.equal(provisionalWithTimeout.complete, false);
+	assert.equal(provisionalWithTimeout.routingCohorts.withWorkers.auto.caseReliability.byCase[cases[0].id].passAllK, false);
+	assert.equal(provisionalWithTimeout.routingCohorts.withoutWorkers.auto.caseReliability.byCase[cases[0].id].passAtK, true);
+	assert.equal(provisionalWithTimeout.routingCohorts.withoutWorkers.auto.caseReliability.byCase[cases[0].id].passAllK, null);
 	assert.equal(partial.routingCohorts.withoutWorkers.direct.pending, 1);
 	assert.equal(partial.routingCohorts.unknown.auto.planned, 0);
 	assert.deepEqual(partial.pairedSummary.arms, { baseline: "direct", candidate: "auto" });
@@ -476,17 +484,26 @@ test("summarize reports pass@k, pass^k, incomplete-case passAllK null, and paire
 
 	const summary = summarize(plan, rows);
 	assert.equal(summary.complete, false);
-	assert.equal(summary.arms.baseline.passAtK, 2 / 3);
-	assert.equal(summary.arms.baseline.passAllK, 1 / 2);
+	assert.equal(summary.arms.baseline.passAtK, null);
+	assert.equal(summary.arms.baseline.passAllK, null);
+	assert.equal(summary.arms.baseline.caseReliability.plannedCases, 3);
 	assert.equal(summary.arms.baseline.caseReliability.caseCount, 3);
 	assert.equal(summary.arms.baseline.caseReliability.completeCaseCount, 2);
+	assert.equal(summary.arms.baseline.caseReliability.settledAtK, 3);
+	assert.equal(summary.arms.baseline.caseReliability.settledAllK, 2);
+	assert.equal(summary.arms.baseline.caseReliability.byCase[caseA].passAllK, true);
+	assert.equal(summary.arms.baseline.caseReliability.byCase[caseB].passAtK, false);
 	assert.equal(summary.arms.baseline.caseReliability.byCase[caseC].passAtK, true);
 	assert.equal(summary.arms.baseline.caseReliability.byCase[caseC].passAllK, null);
 
-	assert.equal(summary.arms.candidate.passAtK, 2 / 3);
-	assert.equal(summary.arms.candidate.passAllK, 0);
+	assert.equal(summary.arms.candidate.passAtK, null);
+	assert.equal(summary.arms.candidate.passAllK, null);
+	assert.equal(summary.arms.candidate.caseReliability.plannedCases, 3);
+	assert.equal(summary.arms.candidate.caseReliability.settledAtK, 3);
+	assert.equal(summary.arms.candidate.caseReliability.settledAllK, 2);
 	assert.equal(summary.arms.candidate.caseReliability.byCase[caseB].passAtK, true);
 	assert.equal(summary.arms.candidate.caseReliability.byCase[caseB].passAllK, false);
+	assert.equal(summary.arms.candidate.caseReliability.byCase[caseC].passAtK, true);
 	assert.equal(summary.arms.candidate.caseReliability.byCase[caseC].passAllK, null);
 
 	assert.deepEqual(summary.pairedSummary, {
