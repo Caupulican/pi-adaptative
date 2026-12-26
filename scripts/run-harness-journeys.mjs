@@ -13,10 +13,16 @@ if (process.argv.length > 2) throw new Error("check:harness-journeys takes no ar
 const vitest = join(root, "node_modules", "vitest", "vitest.mjs");
 const { composition } = JSON.parse(readFileSync(join(root, "contracts.json"), "utf8"));
 if (!Array.isArray(composition) || !composition.length) throw new Error("Missing composition contracts");
+// CI runs one numbered part per job. Consecutive files go to different parts, which separates the
+// long harness-interactions suites. Every path is validated in every part.
+const shard = process.env.PI_JOURNEY_SHARD;
+const [part, parts] = shard === undefined ? [1, 1] : (/^([1-9]\d*)\/([1-9]\d*)$/.exec(shard)?.slice(1).map(Number) ?? []);
+if (!(part <= parts && parts <= composition.length)) throw new Error("PI_JOURNEY_SHARD must be <part>/<parts>, such as 1/4");
 const groups = new Map();
-for (const file of composition) {
+for (const [index, file] of composition.entries()) {
 	const match = /^packages\/(coding-agent|ai|tui)\/(test\/[a-z0-9-]+\.test\.ts)$/.exec(file);
 	if (!match || !statSync(join(root, file), { throwIfNoEntry: false })?.isFile()) throw new Error("Invalid composition contract: " + file);
+	if (index % parts !== part - 1) continue;
 	const [, pkg, test] = match;
 	if (!groups.has(pkg)) groups.set(pkg, []);
 	groups.get(pkg).push(test);

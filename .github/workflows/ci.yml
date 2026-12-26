@@ -39,16 +39,29 @@ jobs:
     # `label` is the stable job name scripts/release-ci-proof.mjs requires; `os` is the runner image. The Linux image
     # is pinned: the standalone Linux binaries are built here, and a moving `ubuntu-latest` raises their glibc floor
     # when GitHub migrates the label.
-    name: Build, check (${{ matrix.label }})
+    # Each suite is a separate job, so a run lasts as long as its slowest suite instead of the sum of all of them.
+    # scripts/release-ci-proof.mjs requires every one of these jobs: change the suites or the shard count in both.
+    name: ${{ matrix.suite.name }} (${{ matrix.platform.label }})
     strategy:
       fail-fast: false
       matrix:
-        include:
+        platform:
           - os: ubuntu-24.04
             label: ubuntu-latest
           - os: windows-latest
             label: windows-latest
-    runs-on: ${{ matrix.os }}
+        suite:
+          - name: Build, check
+          - name: Provider regressions
+          - name: Harness journeys 1/4
+            shard: 1/4
+          - name: Harness journeys 2/4
+            shard: 2/4
+          - name: Harness journeys 3/4
+            shard: 3/4
+          - name: Harness journeys 4/4
+            shard: 4/4
+    runs-on: ${{ matrix.platform.os }}
     permissions:
       contents: read
     timeout-minutes: 25
@@ -101,12 +114,13 @@ jobs:
       # --conditions=pi-source). They run before the build so that a check that needs one fails here: the daily
       # model catalog refresh runs the same static check on a tree that is never built.
       - name: Check
-        if: runner.os == 'Linux'
+        if: matrix.suite.name == 'Build, check' && runner.os == 'Linux'
         # Run the same bounded search and full chart checks, sharing the latter with the exhaustive search.
         run: npm run check:static -- --explore
 
       # The release gate's run selection and staged-path rules. They need no build, and their paths differ by platform.
       - name: Release staging tests
+        if: matrix.suite.name == 'Build, check'
         run: >-
           node --test scripts/release-staging.test.mjs scripts/release-recovery.test.mjs
           scripts/release-adoption.test.mjs scripts/release-adoption-execution.test.mjs scripts/release-ci-proof.test.mjs
@@ -132,27 +146,31 @@ jobs:
           cmp "$source_assets/extensions/pi-chat/index.ts" "$assets/extensions/pi-chat/index.ts"
 
       - name: Provider regressions
+        if: matrix.suite.name == 'Provider regressions'
         run: npm run check:provider-regressions
 
       - name: Performance regressions
-        if: inputs.release_verification == true
+        if: matrix.suite.name == 'Build, check' && inputs.release_verification == true
         run: npm run check:performance-regressions
 
       - name: Dependency hardening
-        if: inputs.release_verification == true && runner.os == 'Windows'
+        if: matrix.suite.name == 'Build, check' && inputs.release_verification == true && runner.os == 'Windows'
         run: npm run check:dependency-forks
 
       - name: Dependency fork installation
-        if: inputs.release_verification == true
+        if: matrix.suite.name == 'Build, check' && inputs.release_verification == true
         run: npm run check:sandbox-fork-install
 
       - name: Harness journeys
+        if: matrix.suite.shard
+        env:
+          PI_JOURNEY_SHARD: ${{ matrix.suite.shard }}
         run: npm run check:harness-journeys
 
       # A contract test may change only alongside docs/doctrine.md (see contracts.json). The
       # pre-commit chain checks the staged tree; a push is checked over its commit range.
       - name: Contract-doctrine gate
-        if: runner.os == 'Linux'
+        if: matrix.suite.name == 'Build, check' && runner.os == 'Linux'
         shell: bash
         env:
           CI_BEFORE: ${{ github.event.before }}
