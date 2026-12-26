@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### Added
+
+- Skill loading now strips hidden bidirectional and zero-width characters and refuses skill bodies that match strict prompt-injection or credential-exfiltration checks. `skill_audit` now reports those security warnings for installed skill descriptions and draft skills.
+- Repository tier enforcement now blocks Git hook bypasses including `--no-verify`, `git commit -n` (and clustered short flags), and `core.hooksPath` overrides via `-c`, `--config-env`, or `GIT_CONFIG_*` environment variables, while leaving commit message values and `git merge -n` allowed.
+- Trusted projects now load path-scoped Markdown rules from `.pi/rules/` (honoring `paths:`/`globs:` frontmatter and inline `scope=` markers) while rejecting symlinks, escaping paths, and unsafe instructions. Built-in project rule checks now cover `any`, hardcoded credentials (without echoing values), and generated `models.generated.ts` edits.
+- Added the read-only `npm run audit:security` harness security check with explicit coverage counts (`scanned`, `skipped`, `unreadable`, `unparsed`) covering context files, `.pi/` resources, repo-local settings authority escalations, and suspicious `package.json` scripts or external `file:` dependencies.
+- Added `pass@k`, `pass^k`, and paired win/regression summaries to `coding-eval`.
+- Added the bundled `silent-failure-audit` and `code-security-review` skills.
+
+### Changed
+
+- Skill discovery now ranks skills with BM25F weighting, splits `camelCase` and `snake_case` queries, matches safe longer word stems, and ignores triggers mentioned only as examples (`e.g.`, `for example`, `por exemplo`).
+- Promoted-skill health tracking now records bounded outcomes, separates `unmeasured` skills from `healthy` or `degrading` ones, and logs storage errors at debug level instead of discarding them silently.
+
 ## [0.105.54] - 2026-12-26
 
 ### Changed

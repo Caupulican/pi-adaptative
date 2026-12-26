@@ -26,6 +26,76 @@ export async function runGradedTask({ task, turn, assess, maxCorrections, observ
 	}
 }
 
+export function summarizeCaseReliability(planned, byId) {
+	const grouped = new Map();
+	for (const trial of planned) {
+		let bucket = grouped.get(trial.caseId);
+		if (!bucket) {
+			bucket = [];
+			grouped.set(trial.caseId, bucket);
+		}
+		bucket.push(trial);
+	}
+	const byCase = {};
+	let caseCount = 0;
+	let completeCaseCount = 0;
+	let casesWithAnyAccepted = 0;
+	let casesWithAllAccepted = 0;
+	for (const [caseId, trials] of grouped) {
+		const finishedRows = trials.map((p) => byId.get(p.id)).filter(Boolean);
+		const plannedCount = trials.length;
+		const finishedCount = finishedRows.length;
+		const acceptedCount = finishedRows.filter((r) => r.status === "accepted").length;
+		const passAtK = finishedCount > 0 ? acceptedCount > 0 : null;
+		const passAllK = finishedCount === plannedCount && plannedCount > 0 ? acceptedCount === plannedCount : null;
+		byCase[caseId] = {
+			planned: plannedCount,
+			finished: finishedCount,
+			accepted: acceptedCount,
+			passAtK,
+			passAllK,
+		};
+		if (finishedCount >= 1) {
+			caseCount++;
+			if (passAtK) casesWithAnyAccepted++;
+		}
+		if (finishedCount === plannedCount && plannedCount > 0) {
+			completeCaseCount++;
+			if (passAllK) casesWithAllAccepted++;
+		}
+	}
+	return {
+		caseCount,
+		completeCaseCount,
+		passAtK: caseCount > 0 ? casesWithAnyAccepted / caseCount : null,
+		passAllK: completeCaseCount > 0 ? casesWithAllAccepted / completeCaseCount : null,
+		byCase,
+	};
+}
+
+function summarizePairedOutcomes(pairs) {
+	let candidateWins = 0;
+	let baselineWins = 0;
+	let ties = 0;
+	let regressions = 0;
+	for (const pair of pairs) {
+		const delta = pair.acceptedDelta;
+		if (delta > 0) candidateWins++;
+		else if (delta < 0) {
+			baselineWins++;
+			regressions++;
+		} else ties++;
+	}
+	return {
+		compared: pairs.length,
+		candidateWins,
+		baselineWins,
+		ties,
+		winRate: pairs.length ? candidateWins / pairs.length : null,
+		regressions,
+	};
+}
+
 function summarizeArm(planned, byId, studyComplete = true) {
 	const finished = planned.map((p) => byId.get(p.id)).filter(Boolean);
 	const accepted = finished.filter((r) => r.status === "accepted");
@@ -33,6 +103,7 @@ function summarizeArm(planned, byId, studyComplete = true) {
 	const knownCostUsd = measured.reduce((sum, r) => sum + r.costUsd, 0);
 	const durationMs = finished.reduce((sum, r) => sum + r.elapsedMs, 0);
 	const complete = studyComplete && finished.length === planned.length;
+	const caseReliability = summarizeCaseReliability(planned, byId);
 	return {
 		planned: planned.length,
 		finished: finished.length,
@@ -43,6 +114,9 @@ function summarizeArm(planned, byId, studyComplete = true) {
 			[...new Set(finished.map((r) => r.status))].map((s) => [s, finished.filter((r) => r.status === s).length]),
 		),
 		acceptanceRate: finished.length ? accepted.length / finished.length : null,
+		passAtK: caseReliability.passAtK,
+		passAllK: caseReliability.passAllK,
+		caseReliability,
 		corrections: finished.reduce((sum, r) => sum + r.corrections, 0),
 		delegated: finished.filter((r) => r.attempts?.length).length,
 		elapsedMs: durationMs,
@@ -107,7 +181,8 @@ export function summarize(plan, rows) {
 		});
 	}
 	const complete = plan.every((p) => byId.has(p.id));
-	if (names[0] === "baseline") return { complete, arms, pairs, trials: rows };
+	const pairedSummary = summarizePairedOutcomes(pairs);
+	if (names[0] === "baseline") return { complete, arms, pairs, pairedSummary, trials: rows };
 	// Routes are selected after assignment. Cohorts describe observed routing, not its causal benefit.
 	// Until the study finishes, pending automatic arms could change any cohort's membership.
 	const cohorts = Object.fromEntries(
@@ -137,5 +212,5 @@ export function summarize(plan, rows) {
 			];
 		}),
 	);
-	return { complete, arms, pairs, routingCohorts, trials: rows };
+	return { complete, arms, pairs, pairedSummary, routingCohorts, trials: rows };
 }

@@ -17,6 +17,7 @@ import {
 	type SkillSummary,
 } from "../execution/runtime-ports.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
+import { scanContextFileThreats, stripInvisibleUnicode } from "../security/context-threat-scanner.ts";
 import { getAgentDir } from "../storage/runtime-config.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
@@ -39,9 +40,7 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
 	if (signal?.aborted) throw new Error("Operation aborted");
 }
 
-/**
- * Audit existing skills for overlap and compare against a draft skill.
- */
+/** Audit existing skills for overlap and compare against a draft skill. */
 export function runSkillAudit(
 	cwd: string,
 	draftSkill?: { name?: string; description?: string; body?: string },
@@ -57,12 +56,10 @@ export function runSkillAudit(
 			["draftDescription", draftSkill.description],
 			["draftBody", draftSkill.body],
 		] as const) {
-			if (value !== undefined && value.length > maxDraftFieldChars) {
+			if (value !== undefined && value.length > maxDraftFieldChars)
 				throw new Error(`skill_audit_draft_too_large:${field}`);
-			}
 		}
 	}
-	// Load existing skills
 	const skillsResult = providedSkills
 		? { skills: providedSkills }
 		: loadSkills({ cwd, agentDir: getAgentDir(), skillPaths: [], includeDefaults: true });
@@ -72,30 +69,39 @@ export function runSkillAudit(
 			? skillsResult.skills
 			: skillsResult.skills.slice(0, Math.max(0, maxSkills - (draftSkill ? 1 : 0)));
 	let truncated = sourceSkills.length < skillsResult.skills.length;
-
-	const skills: SkillSummary[] = sourceSkills.map((skill: Skill) => ({
-		name: skill.name,
-		description: skill.description,
-		path: redactPath?.(skill.filePath) ?? skill.filePath,
-		scope: skill.sourceInfo.scope ?? "unknown",
-		keywords: tokenize(`${skill.name} ${skill.description}`),
-	}));
-
-	// If a draft skill is provided, add it to the set for comparison
+	const compartmentWarnings: SkillAuditReport["compartmentWarnings"] = [];
+	const scanText = (skill: string, path: string, text: string): void => {
+		const { cleaned, removed } = stripInvisibleUnicode(text);
+		if (removed > 0) compartmentWarnings.push({ skill, path, reason: "contains invisible/bidi Unicode characters" });
+		for (const threat of scanContextFileThreats(cleaned, "strict")) {
+			compartmentWarnings.push({ skill, path, reason: `security threat: ${threat}` });
+		}
+	};
+	const skills: SkillSummary[] = sourceSkills.map((skill: Skill) => {
+		const path = redactPath?.(skill.filePath) ?? skill.filePath;
+		scanText(skill.name, path, `${skill.name}\n${skill.description}`);
+		return {
+			name: skill.name,
+			description: skill.description,
+			path,
+			scope: skill.sourceInfo.scope ?? "unknown",
+			keywords: tokenize(`${skill.name} ${skill.description}`),
+		};
+	});
 	if (draftSkill) {
 		throwIfAborted(runOptions?.signal);
 		const draftName = draftSkill.name || "draft-skill";
 		const draftDesc = draftSkill.description || "";
+		const draftBody = draftSkill.body || "";
+		scanText(draftName, "[draft]", `${draftName}\n${draftDesc}\n${draftBody}`);
 		skills.push({
 			name: draftName,
 			description: draftDesc,
 			path: "[draft]",
 			scope: "draft",
-			keywords: tokenize(`${draftName} ${draftDesc} ${draftSkill.body || ""}`),
+			keywords: tokenize(`${draftName} ${draftDesc} ${draftBody}`),
 		});
 	}
-
-	// Find near-duplicates based on Jaccard similarity
 	const nearDuplicates: SkillAuditReport["nearDuplicates"] = [];
 	let comparisonPairs = 0;
 	comparisonLoop: for (let i = 0; i < skills.length; i++) {
@@ -126,38 +132,32 @@ export function runSkillAudit(
 		}
 	}
 	nearDuplicates.sort((a, b) => b.similarity - a.similarity);
-
-	// Check for name collisions
 	const byName = new Map<string, string[]>();
-	for (const skill of skills) {
-		const existing = byName.get(skill.name) ?? [];
-		byName.set(skill.name, [...existing, skill.path]);
-	}
+	for (const skill of skills) byName.set(skill.name, [...(byName.get(skill.name) ?? []), skill.path]);
 	const nameCollisions = [...byName.entries()]
 		.filter(([, paths]) => paths.length > 1)
 		.map(([name, paths]) => ({ name, paths }));
-
-	// Build recommendations
 	const recommendations: string[] = [];
 	if (draftSkill && nearDuplicates.length > 0) {
 		const draftNearDupes = nearDuplicates.filter((d) => d.a === "[draft]" || d.b === "[draft]");
-		if (draftNearDupes.length > 0) {
+		if (draftNearDupes.length > 0)
 			recommendations.push(
 				`Draft skill has ${draftNearDupes.length} similar existing skill(s). Consider merging or refining the trigger/scope.`,
 			);
-		}
 	}
-	if (nameCollisions.length > 0) {
+	if (nameCollisions.length > 0)
 		recommendations.push(
 			`Found ${nameCollisions.length} skill name collision(s). Resolve naming conflicts before deployment.`,
 		);
-	}
-
+	if (compartmentWarnings.length > 0)
+		recommendations.push(
+			`Found ${compartmentWarnings.length} security/compartment warning(s). Review flagged skills before loading.`,
+		);
 	return {
 		generatedAt: new Date().toISOString(),
-		skills: skills.filter((s) => s.path !== "[draft]"), // Don't include draft in final skill list
+		skills: skills.filter((s) => s.path !== "[draft]"),
 		nearDuplicates,
-		compartmentWarnings: [],
+		compartmentWarnings,
 		nameCollisions,
 		...(truncated ? { truncated: true } : {}),
 		recommendations,
@@ -201,26 +201,17 @@ export function createSkillAuditToolDefinition(
 		}> {
 			const draftSkill =
 				draftName || draftDescription
-					? {
-							name: draftName,
-							description: draftDescription,
-							body: draftBody,
-						}
+					? { name: draftName, description: draftDescription, body: draftBody }
 					: undefined;
-
 			const report = runSkillAudit(cwd, draftSkill, options?.getSkills?.(), options?.redactPath, {
 				signal,
 				maxSkills: options?.maxSkills,
 				maxComparisonPairs: options?.maxComparisonPairs,
 				maxDraftFieldChars: options?.maxDraftFieldChars,
 			});
-
-			// Format the report as readable text
-			const lines: string[] = [];
-			lines.push(
+			const lines: string[] = [
 				`Skill audit: ${report.skills.length} skill(s), ${report.nearDuplicates.length} overlap warning(s).`,
-			);
-
+			];
 			if (report.nearDuplicates.length > 0) {
 				lines.push("\nTop overlap warnings:");
 				for (const item of report.nearDuplicates.slice(0, 8)) {
@@ -229,29 +220,27 @@ export function createSkillAuditToolDefinition(
 					lines.push(`- ${(item.similarity * 100).toFixed(1)}%: ${aName} ↔ ${bName} — ${item.reason}`);
 				}
 			}
-
 			if (report.nameCollisions.length > 0) {
 				lines.push("\nName collisions:");
-				for (const item of report.nameCollisions.slice(0, 8)) {
+				for (const item of report.nameCollisions.slice(0, 8))
 					lines.push(`- ${item.name}: ${item.paths.length} paths`);
-				}
 			}
-
+			if (report.compartmentWarnings.length > 0) {
+				lines.push("\nSecurity / compartment warnings:");
+				for (const item of report.compartmentWarnings.slice(0, 8))
+					lines.push(`- ${item.skill} (${item.path}): ${item.reason}`);
+			}
 			if (report.recommendations && report.recommendations.length > 0) {
 				lines.push("\nRecommendations:");
-				for (const rec of report.recommendations) {
-					lines.push(`- ${rec}`);
-				}
+				for (const rec of report.recommendations) lines.push(`- ${rec}`);
 			}
-
-			if (report.nearDuplicates.length === 0 && report.nameCollisions.length === 0) {
+			if (
+				report.nearDuplicates.length === 0 &&
+				report.nameCollisions.length === 0 &&
+				report.compartmentWarnings.length === 0
+			)
 				lines.push("\nNo overlaps detected. This skill appears to be unique.");
-			}
-
-			return {
-				content: [{ type: "text", text: lines.join("\n") }],
-				details: report,
-			};
+			return { content: [{ type: "text", text: lines.join("\n") }], details: report };
 		},
 	};
 }

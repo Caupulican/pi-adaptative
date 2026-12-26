@@ -1,25 +1,29 @@
+import { minimatch } from "minimatch";
 import { readNoul } from "../../kernel/decision/noul.ts";
+import { normalizeSlashes } from "../../kernel/utils/paths.ts";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
+import { parseFrontmatter } from "../../utils/frontmatter.ts";
+import { hasSecretLikeText } from "../security/secret-text.ts";
 import {
 	noteDecisionTrace,
 	type SemanticDecisionTrace,
 	type SemanticTraceJudgment,
 } from "../system-one/semantic-evaluation-ledger.ts";
 import { SYSTEM_ONE_NO_ENGINE_CAUSE } from "../system-one/semantic-plane-health.ts";
-import type {
-	CompletionRuleInput,
-	MutationRuleInput,
-	RuleConsequence,
-	RuleDoubt,
-	RuleOwner,
-	RulePhase,
-	RuleRepairWork,
-	RuleValidationResult,
-	RuleViolation,
-	SemanticRule,
-	TaskPostflightRuleInput,
+import {
+	type CompletionRuleInput,
+	isBlockingViolation,
+	type MutationRuleInput,
+	type RuleConsequence,
+	type RuleDoubt,
+	type RuleOwner,
+	type RulePhase,
+	type RuleRepairWork,
+	type RuleValidationResult,
+	type RuleViolation,
+	type SemanticRule,
+	type TaskPostflightRuleInput,
 } from "./types.ts";
-import { isBlockingViolation } from "./types.ts";
 
 export interface ProjectRuleEngine {
 	getDecisionEngine(): DecisionEngine | undefined;
@@ -43,119 +47,145 @@ export interface DecisionEngine {
 		evaluationId?: string;
 		judgments?: readonly SemanticTraceJudgment[];
 	}>;
-	/** Attaches the rule decision to the evaluation's ledger row; absent when nothing records traces. */
 	noteTrace?(evaluationId: string, trace: SemanticDecisionTrace): void;
 }
 
-/** The semantic rule program: one question per rule, each pointing at its named rule and the named change. */
 export const PROJECT_RULE_PROGRAM_ID = "rule_program_v2";
 
-/**
- * The source marker that makes an instruction bullet a rule System One judges, with the transition it is judged at and
- * what a violation costs: `<!-- system-one: phase=mutation consequence=high -->` (both fields optional).
- */
+// Marker enabling System One judgment: `<!-- system-one: phase=mutation consequence=high scope=src/**/*.ts -->`.
 const SEMANTIC_RULE_MARKER = /<!--\s*system-one:?([^>]*?)-->/i;
+const INLINE_SCOPE_RE = /\bscope\s*=\s*([a-zA-Z0-9_./*,-]+)/i;
+const GLOB_CHAR_RE = /[*?[{]/;
+const TS_FILE_RE = /\.(?:ts|tsx|mts|cts)$/i;
+const EXPLICIT_ANY_RE = /(?::\s*any\b|\bas\s+any\b)/;
 const RULE_PHASES: readonly RulePhase[] = ["mutation", "task_postflight", "completion"];
 const RULE_CONSEQUENCES: readonly RuleConsequence[] = ["low", "medium", "high", "critical"];
+const DETERMINISTIC_KEYWORDS = ["inline import", "any unless", "commit unless", "hardcode key", "models.generated.ts"];
+const BUILTIN_FILE_CHECKS: readonly (readonly [string, (file: string, content: string) => boolean, string, string])[] =
+	[
+		[
+			"inline import",
+			(_f, c) => /\bimport\s*\(/.test(c),
+			"Inline dynamic import detected",
+			"Move import to top-level import statement",
+		],
+		[
+			"any unless",
+			(f, c) => TS_FILE_RE.test(f) && EXPLICIT_ANY_RE.test(c),
+			"Explicit 'any' type detected",
+			"Replace 'any' with a concrete type or 'unknown'",
+		],
+		[
+			"hardcode key",
+			(_f, c) => hasSecretLikeText(c),
+			"Potential hardcoded secret detected",
+			"Move credentials to environment variables or a secret store",
+		],
+	];
 
 function markerField<T extends string>(fields: string, name: string, allowed: readonly T[]): T | undefined {
 	const value = new RegExp(`\\b${name}\\s*=\\s*([a-z_]+)`, "i").exec(fields)?.[1]?.toLowerCase();
 	return allowed.find((candidate) => candidate === value);
 }
 
+function parseScopeList(raw: unknown): string[] {
+	const items = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(",") : [];
+	return items.flatMap((v) => (typeof v === "string" && v.trim() ? [normalizeSlashes(v.trim())] : []));
+}
+
+function splitRuleFrontmatter(text: string): { fileScope: string[]; scanText: string; lineOffset: number } {
+	const normalized = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+	let fileScope: string[] = ["**/*"];
+	if (!normalized.startsWith("---\n")) return { fileScope, scanText: normalized, lineOffset: 0 };
+	const endIdx = normalized.indexOf("\n---", 3);
+	const afterEnd = endIdx === -1 ? -1 : normalized.indexOf("\n", endIdx + 4);
+	if (endIdx === -1 || normalized.slice(endIdx + 4, afterEnd === -1 ? normalized.length : afterEnd).trim())
+		return { fileScope, scanText: normalized, lineOffset: 0 };
+	try {
+		const { frontmatter } = parseFrontmatter(normalized);
+		if (frontmatter && typeof frontmatter === "object" && !Array.isArray(frontmatter)) {
+			const paths = parseScopeList(frontmatter.paths);
+			const fmScope = paths.length ? paths : parseScopeList(frontmatter.globs);
+			if (fmScope.length) fileScope = fmScope;
+		}
+	} catch {}
+	if (afterEnd === -1) return { fileScope, scanText: "", lineOffset: 0 };
+	return {
+		fileScope,
+		scanText: normalized.slice(afterEnd + 1),
+		lineOffset: normalized.slice(0, afterEnd + 1).split("\n").length - 1,
+	};
+}
+
 function matchesScope({ scope }: SemanticRule, changedFiles: readonly string[]): boolean {
 	if (!scope?.length || scope.includes("*") || scope.includes("**/*")) return true;
-	return scope.some((pattern) => {
-		if (pattern.endsWith("/**")) return changedFiles.some((file) => file.startsWith(pattern.slice(0, -3)));
-		if (!pattern.includes("*")) return changedFiles.some((file) => file.includes(pattern));
-		const regex = new RegExp(`^${pattern.replace(/\./g, "\\.").replace(/\*/g, ".*")}$`);
-		return changedFiles.some((file) => regex.test(file));
+	if (changedFiles.length === 0) return false;
+	const normFiles = changedFiles.map(normalizeSlashes);
+	return scope.some((raw) => {
+		const pattern = normalizeSlashes(raw);
+		const isDirGlob = pattern.endsWith("/**");
+		const hasGlob = GLOB_CHAR_RE.test(pattern);
+		return normFiles.some(
+			(file) =>
+				minimatch(file, pattern, { dot: true }) ||
+				(isDirGlob && (file.startsWith(pattern.slice(0, -2)) || file === pattern.slice(0, -3))) ||
+				(!hasGlob && file.includes(pattern)),
+		);
 	});
 }
 
-/**
- * Compiles SemanticRule entries from Markdown source text (e.g. AGENTS.md). Every bullet is a rule. A bullet carrying
- * the `system-one` marker is judged by System One at the phase and consequence the marker names; a bullet naming one of
- * the mechanical checks below is checked by code; every other bullet is standing guidance that no transition judges
- * (style, process and conversation rules cannot be settled from a change). FR-041, FR-042.
- */
+/** Compiles SemanticRule entries from Markdown source text (e.g. AGENTS.md, .pi/rules/*.md). FR-041, FR-042. */
 export function compileRulesFromText(text: string, sourcePath: string): SemanticRule[] {
 	const digest = sha256Hex(text);
-	const lines = text.split(/\r?\n/);
+	const { fileScope, scanText, lineOffset } = splitRuleFrontmatter(text);
+	const lines = scanText.split("\n");
 	const rules: SemanticRule[] = [];
-
 	let currentPhase: RulePhase = "mutation";
 
 	for (let i = 0; i < lines.length; i++) {
 		const marker = SEMANTIC_RULE_MARKER.exec(lines[i]!);
-		// The marker's own words (`phase=completion`) never move the section heuristic below.
+		// Strip marker first so marker fields (e.g. `phase=completion`) never move the section heuristic.
 		const line = lines[i]!.replace(SEMANTIC_RULE_MARKER, "").trim();
 		if (!line) continue;
+		const lineLower = line.toLowerCase();
+		if (lineLower.includes("postflight")) currentPhase = "task_postflight";
+		else if (lineLower.includes("completion") || lineLower.includes("release")) currentPhase = "completion";
+		else if (lineLower.includes("mutation") || lineLower.includes("code quality")) currentPhase = "mutation";
 
-		if (line.toLowerCase().includes("postflight")) {
-			currentPhase = "task_postflight";
-		} else if (line.toLowerCase().includes("completion") || line.toLowerCase().includes("release")) {
-			currentPhase = "completion";
-		} else if (line.toLowerCase().includes("mutation") || line.toLowerCase().includes("code quality")) {
-			currentPhase = "mutation";
-		}
-
-		// Detect rule lines (e.g. "- No inline imports", "- Never commit unless", "- No any")
 		const ruleMatch = line.match(/^[-*]\s+(.+)$/);
-		if (ruleMatch) {
-			const ruleText = ruleMatch[1]!.trim();
-			const ruleSlug = ruleText
-				.toLowerCase()
-				.replace(/[^a-z0-9]+/g, "-")
-				.slice(0, 40)
-				.replace(/^-|-$/g, "");
-			const ruleId = `rule-${ruleSlug || sha256Hex(ruleText).slice(0, 16)}`;
-
-			const isDeterministic =
-				ruleText.includes("inline import") ||
-				ruleText.includes("any unless") ||
-				ruleText.includes("commit unless") ||
-				ruleText.includes("hardcode key") ||
-				ruleText.includes("models.generated.ts");
-
-			const consequence =
-				ruleText.toLowerCase().includes("never") || ruleText.toLowerCase().includes("mandatory")
-					? "critical"
-					: "medium";
-			const owner: RuleOwner = marker ? "semantic" : isDeterministic ? "deterministic" : "guidance";
-
-			rules.push({
-				schema_version: "1.0",
-				rule_id: ruleId,
-				source: {
-					path: sourcePath,
-					line: i + 1,
-					digest,
-				},
-				text: ruleText,
-				scope: ["**/*"],
-				// A judged rule takes its phase and consequence from its own marker, never from nearby words.
-				phase: marker ? (markerField(marker[1] ?? "", "phase", RULE_PHASES) ?? "mutation") : currentPhase,
-				consequence: marker
-					? (markerField(marker[1] ?? "", "consequence", RULE_CONSEQUENCES) ?? "medium")
-					: consequence,
-				owner,
-				enabled: true,
-			});
-		}
+		if (!ruleMatch) continue;
+		const ruleText = ruleMatch[1]!.trim();
+		const lower = ruleText.toLowerCase();
+		const ruleSlug = lower
+			.replace(/[^a-z0-9]+/g, "-")
+			.slice(0, 40)
+			.replace(/^-|-$/g, "");
+		const ruleId = `rule-${ruleSlug || sha256Hex(ruleText).slice(0, 16)}`;
+		const isDeterministic = DETERMINISTIC_KEYWORDS.some((kw) => lower.includes(kw));
+		const consequence = lower.includes("never") || lower.includes("mandatory") ? "critical" : "medium";
+		const owner: RuleOwner = marker ? "semantic" : isDeterministic ? "deterministic" : "guidance";
+		const inlineScope = marker ? parseScopeList(INLINE_SCOPE_RE.exec(marker[1] ?? "")?.[1]) : [];
+		rules.push({
+			schema_version: "1.0",
+			rule_id: ruleId,
+			source: { path: sourcePath, line: lineOffset + i + 1, digest },
+			text: ruleText,
+			scope: inlineScope.length ? inlineScope : fileScope,
+			phase: marker ? (markerField(marker[1] ?? "", "phase", RULE_PHASES) ?? "mutation") : currentPhase,
+			consequence: marker
+				? (markerField(marker[1] ?? "", "consequence", RULE_CONSEQUENCES) ?? "medium")
+				: consequence,
+			owner,
+			enabled: true,
+		});
 	}
-
 	return rules;
 }
 
 function maxConsequence(rules: readonly SemanticRule[]): RuleConsequence {
-	if (rules.some((r) => r.consequence === "critical")) return "critical";
-	if (rules.some((r) => r.consequence === "high")) return "high";
-	if (rules.some((r) => r.consequence === "medium")) return "medium";
-	return "low";
+	return (["critical", "high", "medium"] as const).find((c) => rules.some((r) => r.consequence === c)) ?? "low";
 }
 
-/** One judged rule per question, the rule and the change named in state instead of spliced into the question. */
 function semanticRuleProgram(rules: readonly SemanticRule[], phase: RulePhase): DecisionEngineProgram {
 	return {
 		schema_version: "2.0",
@@ -174,10 +204,6 @@ function semanticRuleProgram(rules: readonly SemanticRule[], phase: RulePhase): 
 	};
 }
 
-/**
- * A settled "violates" is a finding the receiving agent verifies; a settled "does not" passes; anything else (an
- * undecided band or no answer) is a doubt, the same outcome an evaluator outage has.
- */
 function readSemanticRules(
 	rules: readonly SemanticRule[],
 	phase: RulePhase,
@@ -186,7 +212,6 @@ function readSemanticRules(
 	const findings: RuleViolation[] = [];
 	const doubts: RuleDoubt[] = [];
 	for (const rule of rules) {
-		// A finding stops affected work for verification, so it is read on the gating family.
 		const reading = readNoul(answers?.[`violate::${rule.rule_id}`], "required_false", "gating");
 		if (reading === "hard_pass" || reading === "soft_pass") continue;
 		if (reading === "ambiguous" || reading === "unasked") {
@@ -204,7 +229,6 @@ function readSemanticRules(
 	return { findings, doubts };
 }
 
-/** A doubt at a postflight or completion is a verification obligation, worded as one. */
 function doubtObligation(doubt: RuleDoubt, phase: RulePhase, consequence: RuleConsequence): RuleViolation {
 	return {
 		ruleId: doubt.ruleId,
@@ -215,16 +239,9 @@ function doubtObligation(doubt: RuleDoubt, phase: RulePhase, consequence: RuleCo
 	};
 }
 
-/**
- * SemanticProjectRuleController:
- * Evaluates repository-specific semantic rules across mutation, task_postflight, and completion phases.
- * Enforces the deterministic / semantic / guidance ownership split, prevents authority expansion,
- * emits RepairWork for deterministic violations, and asks the receiving agent to verify semantic candidates.
- * Implements FR-040..FR-050.
- */
+/** Evaluates repository rules across mutation, task_postflight, and completion phases (FR-040..FR-050). */
 export class SemanticProjectRuleController {
 	readonly rules: readonly SemanticRule[];
-
 	private readonly engine: ProjectRuleEngine;
 
 	constructor(rules: readonly SemanticRule[], engine: ProjectRuleEngine) {
@@ -233,16 +250,12 @@ export class SemanticProjectRuleController {
 		const unique = new Map<string, SemanticRule>();
 		for (const rule of rules) {
 			const prior = unique.get(rule.rule_id);
-			if (
+			const key = [rule.text, rule.phase, rule.owner, rule.consequence] as const;
+			const differs =
 				prior &&
-				(prior.text !== rule.text ||
-					prior.phase !== rule.phase ||
-					prior.owner !== rule.owner ||
-					prior.consequence !== rule.consequence)
-			) {
-				const id = `${rule.rule_id}:${sha256Json([rule.text, rule.phase, rule.owner, rule.consequence]).slice(0, 16)}`;
-				unique.set(id, { ...rule, rule_id: id });
-			} else unique.set(rule.rule_id, rule);
+				(prior.text !== key[0] || prior.phase !== key[1] || prior.owner !== key[2] || prior.consequence !== key[3]);
+			const id = differs ? `${rule.rule_id}:${sha256Json(key).slice(0, 16)}` : rule.rule_id;
+			unique.set(id, differs ? { ...rule, rule_id: id } : rule);
 		}
 		this.rules = Object.freeze([...unique.values()]);
 	}
@@ -255,13 +268,12 @@ export class SemanticProjectRuleController {
 		const applicable = this.rules.filter(
 			(rule) => rule.enabled && rule.phase === phase && matchesScope(rule, input.changedFiles),
 		);
-		if (applicable.length === 0) {
-			return { passed: true, violations: [], checkedRules: 0 };
-		}
+		if (applicable.length === 0) return { passed: true, violations: [], checkedRules: 0 };
 
 		const deterministic = applicable.filter((r) => r.owner === "deterministic");
 		const semantic = applicable.filter((r) => r.owner === "semantic");
 		const violations: RuleViolation[] = [];
+		const fileEntries = Object.entries(input.fileContents ?? {});
 		const evidence =
 			input.boundedDiffEvidence ??
 			input.diffContent ??
@@ -269,71 +281,71 @@ export class SemanticProjectRuleController {
 			input.artifacts ??
 			input.fileContents ??
 			null;
+		const pushViolation = (rule: SemanticRule, targetFile: string, explanation: string, suggestedFix: string) =>
+			violations.push({
+				ruleId: rule.rule_id,
+				phase,
+				consequence: rule.consequence,
+				targetFile,
+				explanation,
+				suggestedFix,
+			});
 
-		// 1. Deterministic Mechanical Evaluation
 		for (const rule of deterministic) {
 			if (rule.check) {
 				const checkResult = await rule.check(input);
 				input.signal?.throwIfAborted();
-				if (checkResult) {
-					violations.push(checkResult);
-				}
+				if (checkResult) violations.push(checkResult);
 			} else if (rule.deterministic_check?.pattern) {
-				const regex = new RegExp(rule.deterministic_check.pattern);
-				if (input.diffContent && regex.test(input.diffContent)) {
-					violations.push({
-						ruleId: rule.rule_id,
-						phase,
-						consequence: rule.consequence,
-						targetFile: input.changedFiles[0] ?? "unknown",
-						explanation: `Forbidden pattern '${rule.deterministic_check.pattern}' matched, violating rule: ${rule.text}`,
-						suggestedFix: "Remove or replace forbidden pattern",
-					});
-				}
-				for (const [filePath, content] of Object.entries(input.fileContents ?? {})) {
-					if (regex.test(content)) {
-						violations.push({
-							ruleId: rule.rule_id,
-							phase,
-							consequence: rule.consequence,
-							targetFile: filePath,
-							explanation: `Forbidden pattern '${rule.deterministic_check.pattern}' matched in ${filePath}, violating rule: ${rule.text}`,
-							suggestedFix: "Remove or replace forbidden pattern",
-						});
-					}
-				}
+				const pattern = rule.deterministic_check.pattern;
+				const regex = new RegExp(pattern);
+				const fix = "Remove or replace forbidden pattern";
+				if (input.diffContent && regex.test(input.diffContent))
+					pushViolation(
+						rule,
+						input.changedFiles[0] ?? "unknown",
+						`Forbidden pattern '${pattern}' matched, violating rule: ${rule.text}`,
+						fix,
+					);
+				for (const [filePath, content] of fileEntries)
+					if (regex.test(content))
+						pushViolation(
+							rule,
+							filePath,
+							`Forbidden pattern '${pattern}' matched in ${filePath}, violating rule: ${rule.text}`,
+							fix,
+						);
 			} else {
-				// Default mechanical heuristics for standard rules
 				const textLower = rule.text.toLowerCase();
-				if (textLower.includes("inline import")) {
-					// Check for inline await import() or import("...")
-					for (const [filePath, content] of Object.entries(input.fileContents ?? {})) {
-						if (/\bimport\s*\(/.test(content)) {
-							violations.push({
-								ruleId: rule.rule_id,
-								phase,
-								consequence: rule.consequence,
-								targetFile: filePath,
-								explanation: `Inline dynamic import detected in ${filePath}, violating rule: ${rule.text}`,
-								suggestedFix: "Move import to top-level import statement",
-							});
-						}
+				for (const [kw, test, label, fix] of BUILTIN_FILE_CHECKS) {
+					if (!textLower.includes(kw)) continue;
+					for (const [filePath, content] of fileEntries)
+						if (test(filePath, content))
+							pushViolation(rule, filePath, `${label} in ${filePath}, violating rule: ${rule.text}`, fix);
+				}
+				if (textLower.includes("models.generated.ts")) {
+					for (const filePath of input.changedFiles) {
+						const norm = normalizeSlashes(filePath);
+						if (norm === "models.generated.ts" || norm.endsWith("/models.generated.ts"))
+							pushViolation(
+								rule,
+								filePath,
+								`Direct change to generated file ${filePath} violates rule: ${rule.text}`,
+								"Regenerate models.generated.ts via its generator instead of editing directly",
+							);
 					}
 				}
 			}
 		}
 
-		// If deterministic checks failed, return immediately
 		if (violations.length > 0) {
-			// The repair, operator projection and blocked tool result all name the same violation.
 			const blocking = violations.findIndex(isBlockingViolation);
 			if (blocking > 0) violations.unshift(...violations.splice(blocking, 1));
 			return this.toValidationResult(violations, applicable.length, input.objectiveId, input.taskId);
 		}
-
 		if (semantic.length === 0) return this.toValidationResult([], applicable.length);
 
-		// 2. System One judgment of the rules their source marked as checkable.
+		// 2. System One judgment of rules marked checkable by their source.
 		const judged = await this.judgeSemanticRules(semantic, phase, input.changedFiles, evidence, input.signal);
 		const consequenceOf = new Map(semantic.map((rule) => [rule.rule_id, rule.consequence]));
 		const obligations = judged.doubts.map((doubt) =>
@@ -342,8 +354,6 @@ export class SemanticProjectRuleController {
 		const unavailable = judged.unavailable
 			? `Project rule diagnostic: System One could not judge ${semantic.length} project rule(s): ${judged.unavailable}`
 			: undefined;
-		// A mutation is kept on a doubt: its tool result names the rules to check. A postflight or a completion turns
-		// the doubt into the same verification obligation a settled finding opens.
 		if (phase === "mutation" && judged.findings.length === 0 && judged.doubts.length > 0) {
 			return {
 				passed: true,
@@ -363,7 +373,6 @@ export class SemanticProjectRuleController {
 		return judged.doubts.length > 0 ? { ...result, doubts: judged.doubts } : result;
 	}
 
-	/** One request per phase, the engine resolved now; an evaluation that does not answer leaves every rule in doubt. */
 	private async judgeSemanticRules(
 		rules: readonly SemanticRule[],
 		phase: RulePhase,
@@ -377,12 +386,13 @@ export class SemanticProjectRuleController {
 			unavailable: reason.slice(0, 500),
 		});
 		const engine = this.engine.getDecisionEngine();
-		if (!engine)
+		if (!engine) {
 			return unjudged(
 				this.engine.isSystemOneConfigured()
 					? SYSTEM_ONE_NO_ENGINE_CAUSE
 					: "no System One engine is configured for this session",
 			);
+		}
 		let evaluation: Awaited<ReturnType<DecisionEngine["evaluate"]>>;
 		try {
 			evaluation = await engine.evaluate(
@@ -410,14 +420,7 @@ export class SemanticProjectRuleController {
 		taskId?: string,
 		mode: "deterministic" | "verification" = "deterministic",
 	): RuleValidationResult {
-		if (violations.length === 0) {
-			// FR-049: pass is silent in operator UI
-			return {
-				passed: true,
-				violations: [],
-				checkedRules,
-			};
-		}
+		if (violations.length === 0) return { passed: true, violations: [], checkedRules };
 		if (mode === "verification") {
 			return {
 				passed: false,
@@ -425,22 +428,19 @@ export class SemanticProjectRuleController {
 				violations,
 				checkedRules,
 				summaryEvent: `Verify project rule findings in this lane before continuing: ${violations
-					.map((violation) => violation.explanation)
+					.map((v) => v.explanation)
 					.join("; ")
 					.slice(0, 2000)}`,
 			};
 		}
-
-		// FR-047: violation => RepairWork
 		const first = violations[0]!;
 		const effObjectiveId = objectiveId ?? "unknown";
-		const effTaskId = taskId ?? `${effObjectiveId}-rule-repair`;
 		const repairWork: RuleRepairWork = {
 			schema_version: "1.0",
 			repair_id: `repair-${first.ruleId}-${Date.now()}`,
 			objective_id: effObjectiveId,
 			target_objective_id: effObjectiveId,
-			target_task_id: effTaskId,
+			target_task_id: taskId ?? `${effObjectiveId}-rule-repair`,
 			failed_gate_id: `rule_violation_${first.ruleId}`,
 			reason: `Project rule violation: ${first.explanation}`,
 			required_next_proof: "Pass rule evaluation without violations",
@@ -448,21 +448,15 @@ export class SemanticProjectRuleController {
 			kind: "remediate_rule_violation",
 			instructions: first.suggestedFix ?? `Fix violation of rule '${first.ruleId}': ${first.explanation}`,
 			required_verifications: ["project_rule_recheck"],
-			suggested_expert: {
-				role: "implementer",
-				routing_band: "fast_code",
-			},
+			suggested_expert: { role: "implementer", routing_band: "fast_code" },
 			blocking: isBlockingViolation(first),
 		};
-
-		// FR-050: repair event visible
-		const summaryEvent = `Rule violation detected · ${first.ruleId} · RepairWork queued`;
 		return {
 			passed: false,
 			violations,
 			checkedRules,
 			repairWork,
-			summaryEvent,
+			summaryEvent: `Rule violation detected · ${first.ruleId} · RepairWork queued`,
 		};
 	}
 }

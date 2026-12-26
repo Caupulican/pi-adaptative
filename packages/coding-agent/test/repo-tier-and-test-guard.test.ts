@@ -871,4 +871,47 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			rmSync(nonGitCwd, { recursive: true, force: true });
 		}
 	});
+
+	it("flags git --no-verify, commit -n, and core.hooksPath bypasses as settings.authority on personal repos", () => {
+		const cwd = join(homedir(), "projects/demo");
+		const classify = (command: string) =>
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command },
+				cwd,
+				scopeCwd: cwd,
+				repoTier: "personal",
+			});
+
+		for (const command of [
+			'git commit --no-verify -m "x"',
+			'git commit --no-ver -m "x"',
+			'git commit -n -m "x"',
+			'git commit -anm "msg"',
+			"git push --no-verify origin main",
+			"git merge --no-verify branch",
+			'git -c core.hooksPath=/dev/null commit -m "x"',
+			'git -ccore.hooksPath=/dev/null commit -m "x"',
+			'git --config-env=core.hooksPath=EV commit -m "x"',
+			'git --config-env core.hooksPath=EV commit -m "x"',
+			`GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'" git commit -m "x"`,
+			'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m "x"',
+		]) {
+			expect(
+				classify(command).map((op) => op.class),
+				command,
+			).toContain("settings.authority");
+		}
+
+		for (const command of [
+			'git commit -m "--no-verify"',
+			'git commit -m "-n"',
+			'git commit --message "--no-verify"',
+			'git commit --message "-n"',
+			"git commit -mn",
+			"git merge -n branch",
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+	});
 });

@@ -63,12 +63,9 @@ interface CachedManifest {
 let cachedManifest: CachedManifest | undefined;
 
 function expandRepoPatternPath(pattern: string): string {
-	const trimmed = pattern.trim();
-	if (trimmed === "~") return normalizeSlashes(homedir());
-	if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
-		return normalizeSlashes(nodePath.join(homedir(), trimmed.slice(2)));
-	}
-	return normalizeSlashes(trimmed);
+	const t = pattern.trim();
+	if (t === "~") return normalizeSlashes(homedir());
+	return normalizeSlashes(t.startsWith("~/") || t.startsWith("~\\") ? nodePath.join(homedir(), t.slice(2)) : t);
 }
 
 function compilePatternRegex(pattern: string, isPath: boolean): RegExp {
@@ -98,12 +95,9 @@ function globMatches(pattern: string, candidate: string, isPath: boolean): boole
 }
 
 function pathPrefixMatches(basePath: string, candidatePath: string): boolean {
-	const expanded = expandRepoPatternPath(basePath).replace(/\/+$/, "");
-	const normalized = normalizeSlashes(candidatePath).replace(/\/+$/, "");
-	return (
-		normalized.toLowerCase() === expanded.toLowerCase() ||
-		normalized.toLowerCase().startsWith(`${expanded.toLowerCase()}/`)
-	);
+	const exp = expandRepoPatternPath(basePath).replace(/\/+$/, "").toLowerCase();
+	const norm = normalizeSlashes(candidatePath).replace(/\/+$/, "").toLowerCase();
+	return norm === exp || norm.startsWith(`${exp}/`);
 }
 
 function isValidManifest(raw: unknown): raw is RepoTiersManifest {
@@ -117,14 +111,8 @@ export function loadRepoTiersManifest(agentDir: string): RepoTiersManifest | und
 	const filePath = configFile(agentDir, REPO_TIERS_FILE_NAME);
 	try {
 		const stat = statSync(filePath);
-		if (
-			cachedManifest &&
-			cachedManifest.path === filePath &&
-			cachedManifest.mtimeMs === stat.mtimeMs &&
-			cachedManifest.size === stat.size
-		) {
-			return cachedManifest.manifest;
-		}
+		const c = cachedManifest;
+		if (c && c.path === filePath && c.mtimeMs === stat.mtimeMs && c.size === stat.size) return c.manifest;
 		const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
 		const manifest = isValidManifest(parsed) ? parsed : undefined;
 		cachedManifest = { path: filePath, mtimeMs: stat.mtimeMs, size: stat.size, manifest };
@@ -176,9 +164,8 @@ export function readGitRemoteUrls(cwd: string): string[] {
 }
 
 function ruleMatches(rule: RepoTierRule, cwd: string, remotes: readonly string[]): boolean {
-	if (rule.matchPaths?.some((pattern) => globMatches(pattern, cwd, true))) return true;
-	if (rule.matchRemotes?.some((pattern) => remotes.some((remote) => globMatches(pattern, remote, false)))) return true;
-	return false;
+	const byPath = rule.matchPaths?.some((p) => globMatches(p, cwd, true)) === true;
+	return byPath || rule.matchRemotes?.some((p) => remotes.some((r) => globMatches(p, r, false))) === true;
 }
 
 /** Resolve effective repo trust tier for `cwd`, or `undefined` when unconfigured. */
@@ -222,57 +209,78 @@ export function resolveRepoTier(input: {
 
 const SECRET_FILE_BASENAMES = new Set([".npmrc", ".pypirc", "auth.json", "id_rsa", "id_ed25519", "id_ecdsa"]);
 const AUTHORITY_FILENAMES = new Set(["settings.json", REPO_TIERS_FILE_NAME, "auth.json"]);
-const DEPLOY_SUBCOMMANDS: Readonly<Record<string, ReadonlySet<string>>> = {
-	wrangler: new Set(["deploy", "publish"]),
-	fly: new Set(["deploy"]),
-	flyctl: new Set(["deploy"]),
-	terraform: new Set(["apply", "destroy"]),
-	kubectl: new Set(["apply", "delete"]),
-	helm: new Set(["install", "upgrade", "uninstall"]),
-};
-const EXTRA_GH_READ_ONLY: Readonly<Record<string, readonly string[]>> = {
-	extension: ["browse"],
-	"gpg-key": ["list"],
-	org: ["list"],
-	project: ["field-list", "item-list", "list", "view"],
-	release: ["verify", "verify-asset"],
-	ruleset: ["check", "list", "view"],
-	secret: ["list"],
-	"ssh-key": ["list"],
-};
-const GIT_TAG_READ_ONLY_FLAGS = new Set([
-	"-l",
-	"--list",
-	"-v",
-	"--verify",
-	"--contains",
-	"--no-contains",
-	"--merged",
-	"--no-merged",
-	"--points-at",
-]);
+const DEPLOY_SUBCOMMANDS_RE =
+	/^(?:wrangler:(?:deploy|publish)|fly(?:ctl)?:deploy|terraform:(?:apply|destroy)|kubectl:(?:apply|delete)|helm:(?:install|upgrade|uninstall))$/;
+const EXTRA_GH_RO_RE =
+	/^(?:extension:browse|(?:gpg-key|org|secret|ssh-key):list|project:(?:field-list|item-list|list|view)|release:verify(?:-asset)?|ruleset:(?:check|list|view))$/;
+const GIT_TAG_READ_ONLY_RE = /^-(?:l|v|-(?:list|verify|(?:no-)?(?:contains|merged)|points-at))$/;
+const GIT_VERIFY_SUBCOMMANDS = new Set(["commit", "push", "merge", "am", "rebase", "cherry-pick"]);
+const GIT_NO_VERIFY_LONG_RE = /^--no-v(?:e(?:r(?:i(?:f(?:y)?)?)?)?)?$/i;
+const GIT_HOOKS_PATH_CFG_RE = /^core\.hookspath\s*(?:=|$)/i;
+const GIT_GLOBAL_SKIP_OPTS = new Set(["-C", "--git-dir", "--work-tree", "--namespace", "--exec-path"]);
+const GIT_COMMIT_LONG_VALUE_RE =
+	/^--(?:message|file|re(?:use|edit)-message|template|untracked-files|gpg-sign|author|date|fixup|squash|cleanup|trailer|pathspec-from-file)$/;
 const DELETE_TOOLS = new Set(["rm", "unlink", "shred", "remove-item", "ri", "del", "erase", "rd", "rmdir"]);
+
+function detectGitHookBypass(
+	argv: readonly string[],
+	parsed: { subcommand: string; rest: string[] },
+	shellVars: ReadonlyMap<string, string>,
+): string | undefined {
+	const subIdx = argv.length - 1 - parsed.rest.length;
+	for (let i = 1; i < subIdx; i++) {
+		const arg = argv[i]!;
+		let cfg: string | undefined;
+		if (arg === "-c" || arg === "--config-env") cfg = argv[++i];
+		else if (arg.startsWith("-c") && arg.length > 2) cfg = arg.slice(2);
+		else if (arg.startsWith("--config-env=")) cfg = arg.slice(13);
+		else if (GIT_GLOBAL_SKIP_OPTS.has(arg)) i++;
+		if (cfg && GIT_HOOKS_PATH_CFG_RE.test(cfg.trim())) return "overrides core.hooksPath via git config flag";
+	}
+	if (/core\.hookspath/i.test(shellVars.get("GIT_CONFIG_PARAMETERS") ?? ""))
+		return "overrides core.hooksPath via GIT_CONFIG_PARAMETERS";
+	for (const [k, v] of shellVars)
+		if (k.startsWith("GIT_CONFIG_KEY_") && /^core\.hookspath$/i.test(v)) return `overrides core.hooksPath via ${k}`;
+	const { subcommand, rest } = parsed;
+	if (!GIT_VERIFY_SUBCOMMANDS.has(subcommand)) return undefined;
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (arg === "--") break;
+		if (GIT_NO_VERIFY_LONG_RE.test(arg)) return `bypasses git hooks via ${arg}`;
+		if (subcommand !== "commit") continue;
+		if (GIT_COMMIT_LONG_VALUE_RE.test(arg)) {
+			i++;
+			continue;
+		}
+		if (!arg.startsWith("-") || arg.length < 2 || arg.startsWith("--")) continue;
+		for (let j = 1; j < arg.length; j++) {
+			const ch = arg[j]!;
+			if (ch === "n") return "bypasses git hooks via -n";
+			if ("mFCctuSo".includes(ch)) {
+				if (j === arg.length - 1) i++;
+				break;
+			}
+		}
+	}
+	return undefined;
+}
 
 function positionalArgs(argv: readonly string[]): string[] {
 	return argv.filter((token) => !token.startsWith("-"));
 }
 
 function isSecretPath(candidate: string): boolean {
-	const normalized = normalizeSlashes(expandPath(candidate)).toLowerCase();
-	const base = nodePath.posix.basename(normalized);
+	const norm = normalizeSlashes(expandPath(candidate)).toLowerCase();
+	const base = nodePath.posix.basename(norm);
 	if (base === ".env" || base.startsWith(".env.") || SECRET_FILE_BASENAMES.has(base)) return true;
-	if (base.endsWith(".pem") || base.endsWith(".key") || base.includes("credentials") || base.includes("secrets")) {
-		return true;
-	}
-	return normalized.includes("/.ssh/") || normalized.includes("/.aws/") || normalized.includes("/.gnupg/");
+	if (/\.(?:pem|key)$|credentials|secrets/.test(base)) return true;
+	return /\/\.(?:ssh|aws|gnupg)\//.test(norm);
 }
 
 function isAuthorityPath(candidate: string, protectedWrites?: ProtectedWritePaths): boolean {
-	const normalized = normalizeSlashes(expandPath(candidate));
-	const base = nodePath.posix.basename(normalized).toLowerCase();
-	if (AUTHORITY_FILENAMES.has(base)) return true;
-	if (protectedWrites?.harness.some((p) => normalizeSlashes(p) === normalized)) return true;
-	return false;
+	const norm = normalizeSlashes(expandPath(candidate));
+	if (AUTHORITY_FILENAMES.has(nodePath.posix.basename(norm).toLowerCase())) return true;
+	return protectedWrites?.harness.some((p) => normalizeSlashes(p) === norm) === true;
 }
 
 function isGitWorktreeDiscard(subcommand: string, rest: readonly string[]): boolean {
@@ -296,16 +304,7 @@ function isGitWorktreeDiscard(subcommand: string, rest: readonly string[]): bool
 	}
 }
 
-const REBUILDABLE_CACHE_DIRS = new Set([
-	"__pycache__",
-	".pytest_cache",
-	".mypy_cache",
-	".ruff_cache",
-	".vitest",
-	".turbo",
-	".next",
-	".nuxt",
-]);
+const REBUILDABLE_CACHE_RE = /^(?:__pycache__|\.(?:pytest_cache|mypy_cache|ruff_cache|vitest|turbo|next|nuxt))$/;
 const SHELL_VAR_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
 const SHELL_VAR_REF_RE = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))/g;
 const MAX_SHELL_COMPOUND_DEPTH = 6;
@@ -397,14 +396,8 @@ function resolveMktempTarget(
 function isTempOrScratchPath(resolved: string, extraScratchDirs: readonly string[]): boolean {
 	if (nodePath.basename(resolved) === ".git") return false;
 	const parsedRoot = nodePath.parse(resolved).root;
-	const tmpOnDrive = parsedRoot ? nodePath.join(parsedRoot, "tmp") : "/tmp";
-	const roots = [
-		"/tmp",
-		tmpOnDrive,
-		tmpdir(),
-		...(process.env.TMPDIR ? [process.env.TMPDIR] : []),
-		...extraScratchDirs,
-	];
+	const roots = ["/tmp", parsedRoot ? nodePath.join(parsedRoot, "tmp") : "/tmp", tmpdir(), ...extraScratchDirs];
+	if (process.env.TMPDIR) roots.push(process.env.TMPDIR);
 	return roots.some((root) => {
 		const abs = nodePath.resolve(root);
 		return resolved !== abs && pathContains(abs, resolved);
@@ -431,7 +424,7 @@ function classifyShellArgv(
 	if (tool === "sudo" || (tool === "chmod" && rest.some((t) => /[augo]*\+.*s/i.test(t))))
 		add("settings.authority", "elevates OS privileges");
 	if (isPackagePublication(tool, argv, pos)) add("package.publish", "publishes a public package or image");
-	if (DEPLOY_SUBCOMMANDS[tool] && pos.some((a) => DEPLOY_SUBCOMMANDS[tool]!.has(a.toLowerCase())))
+	if (pos.some((a) => DEPLOY_SUBCOMMANDS_RE.test(`${tool}:${a.toLowerCase()}`)))
 		add("operation.irreversible", "runs a production/infrastructure deploy");
 	if ((tool === "vercel" || tool === "netlify") && rest.includes("--prod"))
 		add("operation.irreversible", "deploys to production");
@@ -447,7 +440,7 @@ function classifyShellArgv(
 			const isRead =
 				readOnly === "every" ||
 				readOnly?.has(verb) ||
-				EXTRA_GH_READ_ONLY[topic]?.includes(verb) === true ||
+				EXTRA_GH_RO_RE.test(`${topic}:${verb}`) ||
 				(topic === "api" && !rest.some((t) => ["POST", "PUT", "PATCH", "DELETE"].includes(t.toUpperCase())));
 			if (!isRead) add("forge.write", `modifies forge state in a ${repoTier} repository`);
 		}
@@ -456,26 +449,27 @@ function classifyShellArgv(
 	if (tool === "git") {
 		const parsed = gitInvocation(argv);
 		if (parsed) {
+			const hookBypass = detectGitHookBypass(argv, parsed, shellVars);
+			if (hookBypass) add("settings.authority", hookBypass);
 			const { subcommand, rest: gitRest } = parsed;
 			const opts = gitRest.filter((t) => t.startsWith("-")).map((t) => t.toLowerCase());
 			const gitPos = positionalArgs(gitRest);
 			if (subcommand === "filter-branch" || subcommand === "filter-repo") add("git.publish", "rewrites git history");
 			else if (subcommand === "push") {
+				const forceOpts = ["-f", "--force", "--force-with-lease", "--force-if-includes", "--mirror", "--delete"];
 				const forceOrDelete =
-					opts.some((o) =>
-						["-f", "--force", "--force-with-lease", "--force-if-includes", "--mirror", "--delete"].includes(o),
-					) || gitPos.some((arg) => arg.startsWith("+") || arg.startsWith(":"));
+					opts.some((o) => forceOpts.includes(o)) || gitPos.some((a) => a.startsWith("+") || a.startsWith(":"));
 				const pushesTags =
 					opts.includes("--tags") ||
 					opts.includes("--follow-tags") ||
-					gitPos.some((arg) => arg === "tag" || arg.includes("refs/tags/"));
+					gitPos.some((a) => a === "tag" || a.includes("refs/tags/"));
 				if (forceOrDelete || pushesTags)
 					add("git.publish", pushesTags ? "pushes git tags" : "force-pushes or deletes remote refs");
 				else if (repoTier !== "personal") add("git.publish", `pushes to remote in a ${repoTier} repository`);
 			} else if (subcommand === "tag") {
 				const mutatesTag =
 					opts.some((o) => ["-d", "--delete", "-a", "-s", "-f", "--force"].includes(o)) ||
-					(gitPos.length > 0 && !opts.some((o) => GIT_TAG_READ_ONLY_FLAGS.has(o)));
+					(gitPos.length > 0 && !opts.some((o) => GIT_TAG_READ_ONLY_RE.test(o)));
 				if (mutatesTag) add("git.publish", "creates or deletes a git tag");
 			} else if (repoTier !== "personal" && isGitWorktreeDiscard(subcommand, gitRest))
 				add("destructive.fs", `discards uncommitted changes in a ${repoTier} repository`);
@@ -483,20 +477,17 @@ function classifyShellArgv(
 	}
 
 	if (DELETE_TOOLS.has(tool) || (tool === "find" && rest.includes("-delete"))) {
+		const scopeAbs = nodePath.resolve(scopeCwd);
 		for (const target of pos) {
 			const expanded = expandShellVars(target, shellVars);
-			const unresolvedRef = /[$`]/.test(expanded);
-			const resolved = nodePath.resolve(cwd, expandPath(expanded));
-			if (!unresolvedRef && isTempOrScratchPath(resolved, scratchDirs)) continue;
-			const base = nodePath.basename(resolved);
-			if (!unresolvedRef && base !== ".git" && findRepositoryGitDirectory(resolved, "readable")) continue;
-			if (
-				!unresolvedRef &&
-				repoTier === "personal" &&
-				REBUILDABLE_CACHE_DIRS.has(base) &&
-				pathContains(nodePath.resolve(scopeCwd), resolved)
-			)
-				continue;
+			if (!/[$`]/.test(expanded)) {
+				const resolved = nodePath.resolve(cwd, expandPath(expanded));
+				const base = nodePath.basename(resolved);
+				if (isTempOrScratchPath(resolved, scratchDirs)) continue;
+				if (base !== ".git" && findRepositoryGitDirectory(resolved, "readable")) continue;
+				if (repoTier === "personal" && REBUILDABLE_CACHE_RE.test(base) && pathContains(scopeAbs, resolved))
+					continue;
+			}
 			add("destructive.fs", `deletes non-git path ${target}`);
 			break;
 		}
@@ -551,13 +542,11 @@ function classifyPosixCommand(
 			if (nestedOps) ops.push(...nestedOps);
 			else {
 				const lexed = lexShellCommand(script);
-				if (lexed.ok) {
-					for (const seg of lexed.segments) {
+				if (lexed.ok)
+					for (const seg of lexed.segments)
 						ops.push(
 							...classifyShellArgv(seg, nestedState.cwd, scopeCwd, repoTier, scratchDirs, nestedState.vars),
 						);
-					}
-				}
 			}
 		}
 	};
@@ -811,12 +800,10 @@ export function createSessionBoundaryGates(
 		worker: WorkerTestCaller,
 	) => BeforeToolCallResult | undefined;
 } {
-	const resolveRepoTierForCwd = (cwd = deps.getCwd()): RepoTier | undefined =>
-		resolveRepoTier({
-			cwd,
-			agentDir: deps.getAgentDir(),
-			explicitTier: deps.getSettingsManager().getEdgeSettings().repoTier,
-		});
+	const resolveRepoTierForCwd = (cwd = deps.getCwd()): RepoTier | undefined => {
+		const explicitTier = deps.getSettingsManager().getEdgeSettings().repoTier;
+		return resolveRepoTier({ cwd, agentDir: deps.getAgentDir(), explicitTier });
+	};
 	const getProtectedWritePaths = (cwd = deps.getCwd()): ProtectedWritePaths =>
 		thirdPartyProtectedWritePaths(cwd, deps.getAgentDir(), deps.getSessionManager());
 	const checkLocalTestExecution = createLocalTestExecutionChecker(deps, localTests);
@@ -825,19 +812,15 @@ export function createSessionBoundaryGates(
 		args: unknown,
 		executionCwd: string,
 		getGrants: () => readonly EdgeGrantView[],
-	): BeforeToolCallResult | undefined =>
-		enforceRepoTierBoundary(
-			{
-				getRepoTier: () => resolveRepoTierForCwd(executionCwd),
-				getCwd: () => executionCwd,
-				getAgentDir: deps.getAgentDir,
-				getProtectedWritePaths: () => getProtectedWritePaths(executionCwd),
-			},
-			toolName,
-			args,
-			executionCwd,
-			getGrants,
-		);
+	): BeforeToolCallResult | undefined => {
+		const bDeps: RepoTierBoundaryDeps = {
+			getRepoTier: () => resolveRepoTierForCwd(executionCwd),
+			getCwd: () => executionCwd,
+			getAgentDir: deps.getAgentDir,
+			getProtectedWritePaths: () => getProtectedWritePaths(executionCwd),
+		};
+		return enforceRepoTierBoundary(bDeps, toolName, args, executionCwd, getGrants);
+	};
 	return {
 		edgeDeps: {
 			getRepoTier: () => resolveRepoTierForCwd(),

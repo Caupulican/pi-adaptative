@@ -34,6 +34,7 @@ import {
 	skillFrontmatterMatches,
 } from "./context/skills.ts";
 import type { AccountingOrigin } from "./cost/accounting-evidence.ts";
+import { scanContextFileThreats, stripInvisibleUnicode } from "./security/context-threat-scanner.ts";
 import { stripResourceProfileBlocks } from "./settings/resource-profile-blocks.ts";
 import {
 	DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS,
@@ -104,26 +105,16 @@ export type SkillLoadResult =
 			/** The selection is queued until the current turn ends. */
 			deferred?: true;
 	  }
-	| {
-			ok: false;
-			reason: SkillReadFailure["reason"] | "capacity";
-			message: string;
-	  };
+	| { ok: false; reason: SkillReadFailure["reason"] | "capacity"; message: string };
 
-export type SkillLoadFailure = Exclude<SkillLoadResult, { ok: true }> & {
-	suggestions?: string[];
-};
+export type SkillLoadFailure = Exclude<SkillLoadResult, { ok: true }> & { suggestions?: string[] };
 
 export interface SkillBatchFailure extends SkillLoadFailure {
 	name: string;
 }
 
 export type SkillBatchLoadResult =
-	| {
-			ok: true;
-			results: Array<Extract<SkillLoadResult, { ok: true }>>;
-			failed?: SkillBatchFailure[];
-	  }
+	| { ok: true; results: Array<Extract<SkillLoadResult, { ok: true }>>; failed?: SkillBatchFailure[] }
 	| (SkillLoadFailure & { failed?: SkillBatchFailure[] });
 
 export type SkillReadResult =
@@ -448,14 +439,8 @@ export class SkillVaultController {
 		}
 		this.syncExclusions();
 		const existing = this.exclusions.get(name);
-		if (existing && existing.reason === boundedReason) {
-			return {
-				ok: true,
-				name,
-				reason: boundedReason,
-				alreadyExcluded: true,
-			};
-		}
+		if (existing && existing.reason === boundedReason)
+			return { ok: true, name, reason: boundedReason, alreadyExcluded: true };
 		const sm = this.getSessionManager?.();
 		let record: SkillExclusionRecord;
 		if (sm) {
@@ -531,9 +516,8 @@ export class SkillVaultController {
 			this.refreshSkills();
 			skill = this.sourceSkill(input.name);
 		}
-		if (!skill) {
+		if (!skill)
 			return { ok: false, reason: "not_found", message: `Skill ${JSON.stringify(input.name)} not found on disk.` };
-		}
 		const result = repairSkillFile(skill.filePath, input, skill.description);
 		if (result.ok && !this.requestLiveRefresh?.(this.refreshAndReconcile)) this.refreshAndReconcile();
 		return result;
@@ -698,13 +682,12 @@ export class SkillVaultController {
 		const selected = requester === "user" ? this.slots : this.selectionForUpdate(now);
 		const names = new Set(rawNames.map((name) => name.trim()).filter(Boolean));
 		if (names.size === 0) return { ok: false, reason: "not_found", message: "skill load requires an exact name" };
-		if (names.size > MAX_LOADED_SKILLS) {
+		if (names.size > MAX_LOADED_SKILLS)
 			return {
 				ok: false,
 				reason: "capacity",
 				message: `At most ${MAX_LOADED_SKILLS} skills can be loaded together; choose a smaller set.`,
 			};
-		}
 		const maxBodyBytes = this.resolveMaxBodyBytes();
 		const prepared = new Map<string, SkillSlotState>();
 		const failed: SkillBatchFailure[] = [];
@@ -844,22 +827,20 @@ export class SkillVaultController {
 		now: number,
 		sessionId: string | undefined,
 	): SkillLoadFailure | undefined {
-		if (aggregateBodyBytes(slots) > limit) {
+		if (aggregateBodyBytes(slots) > limit)
 			return {
 				ok: false,
 				reason: "capacity",
 				message: `Requested skill bodies exceed the shared ${limit}-byte budget; choose a smaller set.`,
 			};
-		}
 		const skills = this.getSkills();
 		this.syncExclusions();
-		if (this.cachedSessionId !== sessionId) {
+		if (this.cachedSessionId !== sessionId)
 			return {
 				ok: false,
 				reason: "read_failed",
 				message: "Session changed during skill admission; retry the load.",
 			};
-		}
 		for (const slot of slots.values()) {
 			if (this.exclusions.has(slot.skill.name)) return this.exclusionError(slot.skill.name);
 			if (typeof this.reconcileSlot(slot, skills, limit, now) === "string" || !this.isCurrentSkillFile(slot)) {
@@ -1039,14 +1020,24 @@ export class SkillVaultController {
 				`Skill ${JSON.stringify(skill.name)}`,
 			);
 			const parsed = parseFrontmatter<SkillFrontmatter>(raw);
-			const body = stripResourceProfileBlocks(parsed.body).trim();
+			const rawBody = stripResourceProfileBlocks(parsed.body).trim();
+			const { cleaned } = stripInvisibleUnicode(rawBody);
+			const body = cleaned.trim();
 			if (!skillFrontmatterMatches(skill, parsed.frontmatter) || !body) {
 				return { ok: false, reason: "invalid_body", message: "Skill metadata changed or its body is empty." };
+			}
+			const threats = scanContextFileThreats(body, "strict");
+			if (threats.length > 0) {
+				return {
+					ok: false,
+					reason: "invalid_body",
+					message: `Skill ${JSON.stringify(skill.name)} blocked due to security threat(s): ${threats.join(", ")}.`,
+				};
 			}
 			const bodyBytes = Buffer.byteLength(body, "utf8");
 			if (bodyBytes > maxBodyBytes) return tooLarge();
 			const file = lstatSync(skill.filePath);
-			if (!sameFileVersion(before, file)) {
+			if (!sameFileVersion(before, file))
 				return {
 					ok: false,
 					reason: "read_failed",
@@ -1055,7 +1046,6 @@ export class SkillVaultController {
 							? "Skill changed while it was being read."
 							: "Skill changed while it was being loaded.",
 				};
-			}
 			return { ok: true, body, bodyBytes, file };
 		} catch (error) {
 			if (error instanceof BoundedReadError && error.reason === "limit") return tooLarge();

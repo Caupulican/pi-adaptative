@@ -188,7 +188,7 @@ describe("bundled skills & scripts adversarial verification", () => {
 		}
 	});
 
-	it("discovers all 28 bundled skills and /ambition prompt on a blank profile and validates each skill", () => {
+	it("discovers all 30 bundled skills and /ambition prompt on a blank profile and validates each skill", () => {
 		const blankRoot = makeTempDir("pi-blank-profile-");
 		const blankCwd = join(blankRoot, "cwd");
 		const blankAgent = join(blankRoot, "agent");
@@ -205,12 +205,14 @@ describe("bundled skills & scripts adversarial verification", () => {
 
 		const skillNames = new Set(loaded.skills.map((skill) => skill.name));
 		expect(loaded.diagnostics).toEqual([]);
-		expect(loaded.skills.length).toBe(28);
+		expect(loaded.skills.length).toBe(30);
 		expect(skillNames.has("design-bot-team")).toBe(true);
 		expect(skillNames.has("ambition")).toBe(true);
 		expect(skillNames.has("skill-eval")).toBe(true);
 		expect(skillNames.has("frontend-craft")).toBe(true);
 		expect(skillNames.has("long-run-discipline")).toBe(true);
+		expect(skillNames.has("silent-failure-audit")).toBe(true);
+		expect(skillNames.has("code-security-review")).toBe(true);
 		expect(loaded.skills.every((skill) => Array.isArray(skill.triggers))).toBe(true);
 		for (const retired of [
 			"polish-loop",
@@ -237,7 +239,7 @@ describe("bundled skills & scripts adversarial verification", () => {
 		const skillDirs = readdirSync(BUNDLED_SKILLS_DIR, { withFileTypes: true })
 			.filter((entry) => entry.isDirectory() && existsSync(join(BUNDLED_SKILLS_DIR, entry.name, "SKILL.md")))
 			.map((entry) => join(BUNDLED_SKILLS_DIR, entry.name));
-		expect(skillDirs.length).toBe(28);
+		expect(skillDirs.length).toBe(30);
 
 		for (const dir of skillDirs) {
 			const res = runNodeScript(VALIDATE_SKILL_SCRIPT, [dir]);

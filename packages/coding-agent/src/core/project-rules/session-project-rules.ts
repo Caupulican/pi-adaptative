@@ -1,17 +1,10 @@
-/**
- * Root semantic project-rule wiring for a live session.
- *
- * One controller per session owns the rules compiled from the trusted instruction files the
- * resource loader admitted, plus the durable owner policies. It is consulted at the three real
- * transitions — mutation acceptance, task postflight, and completion. Deterministic violations
- * queue durable RepairWork; semantic findings require verification in the receiving lane.
- * Conforms to GOVERNANCE_LIVE_PATHS.md and RCG-041..RCG-043, RCG-046.
- */
-
-import { readFileSync } from "node:fs";
-import { isAbsolute, join, relative } from "node:path";
+/** Root semantic project-rule wiring for a live session (GOVERNANCE_LIVE_PATHS.md, RCG-041..043, RCG-046). */
+import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { RULE_CONFLICT_NOTE } from "../../kernel/goal-policy-contracts.ts";
+import { pathContains } from "../../kernel/utils/paths.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
+import { scanContextFileThreats, stripInvisibleUnicode } from "../security/context-threat-scanner.ts";
 import type { OwnerRulePolicy } from "./durable-owner-rules.ts";
 import { OWNER_RULE_JUDGED_PHASES, ownerRuleToSemanticRule } from "./durable-owner-rules.ts";
 import {
@@ -19,18 +12,17 @@ import {
 	type ProjectRuleEngine,
 	SemanticProjectRuleController,
 } from "./semantic-project-rule-controller.ts";
-import type {
-	CompletionRuleInput,
-	MutationRuleInput,
-	RulePhase,
-	RuleRepairWork,
-	RuleValidationResult,
-	SemanticRule,
-	TaskPostflightRuleInput,
+import {
+	blocksRuleTransition,
+	type CompletionRuleInput,
+	type MutationRuleInput,
+	type RulePhase,
+	type RuleRepairWork,
+	type RuleValidationResult,
+	type SemanticRule,
+	type TaskPostflightRuleInput,
 } from "./types.ts";
-import { blocksRuleTransition } from "./types.ts";
 
-/** A rule source the host trusts: an instruction file the resource loader already admitted. */
 export interface TrustedRuleSource {
 	readonly path: string;
 	readonly content: string;
@@ -38,29 +30,59 @@ export interface TrustedRuleSource {
 
 export interface SessionProjectRulesDeps extends ProjectRuleEngine {
 	readonly cwd: string;
-	/** Instruction files the active profile admitted. Untrusted repository text is never a source. */
 	getTrustedRuleSources(): readonly TrustedRuleSource[];
-	/** Durable owner policies: process rules, judged at task postflight and completion (no single edit shows them). */
 	getOwnerRulePolicies(): readonly OwnerRulePolicy[];
-	/** Durable sink for queued RepairWork. */
 	recordRepairWork(repair: RuleRepairWork): void;
-	/** Bounded operator-visible notice for a violation or semantic advice. */
 	emitViolation?(result: RuleValidationResult): void;
 }
 
+const MAX_SCOPED_RULE_FILES = 32;
 const MAX_RULE_FILE_EVIDENCE_BYTES = 32 * 1024;
-/** Shared bound on the change a mutation's judged rules see. */
 const MAX_RULE_CHANGE_CHARS = 24 * 1024;
 
-/** Session custom-entry type carrying durable RepairWork queued by a rule violation. */
 export const PROJECT_RULE_REPAIR_CUSTOM_TYPE = "project-rule-repair-work";
 
-/**
- * Owns the live rule controller and the three transition hooks.
- *
- * Rules are recompiled lazily whenever the trusted sources or owner policies change, so an edit to
- * AGENTS.md during a session takes effect without a restart.
- */
+function tryRealpath(target: string, fallback: string): string {
+	try {
+		return realpathSync(target);
+	} catch {
+		return fallback;
+	}
+}
+
+function loadScopedProjectRuleSources(cwd: string, trustedSources: readonly TrustedRuleSource[]): TrustedRuleSource[] {
+	const resolvedCwd = tryRealpath(cwd, resolve(cwd));
+	const trusted = trustedSources.some((s) => {
+		const candidate = resolve(cwd, s.path);
+		return pathContains(resolvedCwd, tryRealpath(candidate, candidate));
+	});
+	if (!trusted) return [];
+	const out: TrustedRuleSource[] = [];
+	const rulesDir = join(cwd, ".pi", "rules");
+	try {
+		const dirStat = lstatSync(rulesDir);
+		const realRulesDir = !dirStat.isSymbolicLink() && dirStat.isDirectory() ? realpathSync(rulesDir) : "";
+		if (!realRulesDir || !pathContains(resolvedCwd, realRulesDir)) return [];
+		const entries = readdirSync(rulesDir)
+			.filter((n) => n.endsWith(".md"))
+			.sort()
+			.slice(0, MAX_SCOPED_RULE_FILES);
+		for (const name of entries) {
+			const filePath = join(rulesDir, name);
+			try {
+				const stat = lstatSync(filePath);
+				if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_RULE_FILE_EVIDENCE_BYTES) continue;
+				const realFile = realpathSync(filePath);
+				if (!pathContains(realRulesDir, realFile)) continue;
+				const { cleaned } = stripInvisibleUnicode(readFileSync(realFile, "utf-8"));
+				if (scanContextFileThreats(cleaned, "strict").length === 0) out.push({ path: filePath, content: cleaned });
+			} catch {}
+		}
+	} catch {}
+	return out;
+}
+
+/** Owns the live rule controller and transition hooks, recompiling lazily on source/policy changes. */
 export class SessionProjectRules {
 	private readonly deps: SessionProjectRulesDeps;
 	private controller?: SemanticProjectRuleController;
@@ -71,7 +93,6 @@ export class SessionProjectRules {
 		this.deps = deps;
 	}
 
-	/** Every rule currently in force, compiled from trusted sources and owner policies. */
 	getRules(): readonly SemanticRule[] {
 		return this.getController().rules;
 	}
@@ -82,23 +103,20 @@ export class SessionProjectRules {
 
 	private getController(): SemanticProjectRuleController {
 		const sources = this.deps.getTrustedRuleSources();
+		const allSources = [...sources, ...loadScopedProjectRuleSources(this.deps.cwd, sources)];
 		const policies = this.deps.getOwnerRulePolicies();
 		const signature = sha256Json({
-			sources: sources.map((source) => [source.path, source.content]),
+			sources: allSources.map((source) => [source.path, source.content]),
 			policies: policies.map((policy) => [policy.id, policy.revision]),
 		});
 		if (this.controller && this.compiledSignature === signature) return this.controller;
 
-		const rules: SemanticRule[] = [];
-		for (const source of sources) {
-			rules.push(...compileRulesFromText(source.content, source.path));
-		}
-		for (const policy of policies) {
-			for (const phase of OWNER_RULE_JUDGED_PHASES) {
-				rules.push(ownerRuleToSemanticRule(policy, phase));
-			}
-		}
-
+		const rules = [
+			...allSources.flatMap((source) => compileRulesFromText(source.content, source.path)),
+			...policies.flatMap((policy) =>
+				OWNER_RULE_JUDGED_PHASES.map((phase) => ownerRuleToSemanticRule(policy, phase)),
+			),
+		];
 		this.controller = new SemanticProjectRuleController(rules, this.deps);
 		this.compiledSignature = signature;
 		return this.controller;
@@ -111,9 +129,7 @@ export class SessionProjectRules {
 	): Promise<RuleValidationResult> {
 		const result = await this.getController().validate(phase, input);
 		input.signal?.throwIfAborted();
-		if (!record) return result;
-		// A kept mutation still reports an evaluator outage as an operator diagnostic.
-		if (result.passed && !result.advisory) return result;
+		if (!record || (result.passed && !result.advisory)) return result;
 		if (result.repairWork) {
 			this.queuedRepairs.push(result.repairWork);
 			this.deps.recordRepairWork(result.repairWork);
@@ -122,11 +138,7 @@ export class SessionProjectRules {
 		return result;
 	}
 
-	/**
-	 * The tool gate's verdict on a mutation under the owner's rule authority: `user` accepts without checking, `ask`
-	 * blocks a violation with the conflict note and records nothing, any other authority blocks it with the violation and
-	 * the RepairWork it queued. A rule System One left unsettled never blocks: the kept result names it to check.
-	 */
+	/** Tool-gate verdict on a mutation under the owner's rule authority. Unsettled semantic rules never block. */
 	async acceptMutation(
 		input: { toolName: string; changedFiles: readonly string[]; patch?: string },
 		authority: "unset" | "ask" | "user" | "written",
@@ -138,23 +150,14 @@ export class SessionProjectRules {
 			if (doubts.length === 0) return { blocked: false };
 			return {
 				blocked: false,
-				note: `[project rules] System One did not settle whether this change follows ${doubts.length === 1 ? "this rule" : "these rules"}; check the change against ${doubts.length === 1 ? "it" : "them"} before relying on it:\n${doubts
-					.map((doubt) => `- ${doubt.text}`)
-					.join("\n")}`,
+				note: `[project rules] System One did not settle whether this change follows ${doubts.length === 1 ? "this rule" : "these rules"}; check the change against ${doubts.length === 1 ? "it" : "them"} before relying on it:\n${doubts.map((doubt) => `- ${doubt.text}`).join("\n")}`,
 			};
 		}
 		if (authority === "ask") return { blocked: true, explanation: RULE_CONFLICT_NOTE };
-		return {
-			blocked: true,
-			explanation: result.violations[0]?.explanation,
-			repairId: result.repairWork?.repair_id,
-		};
+		return { blocked: true, explanation: result.violations[0]?.explanation, repairId: result.repairWork?.repair_id };
 	}
 
-	/**
-	 * RCG-041: mutation acceptance. The judged change is the edit's own patch, the whole content of a file the write
-	 * tool created (it only creates), or else each changed file as it now stands; bounded, with truncation flagged.
-	 */
+	/** RCG-041: mutation acceptance. */
 	async validateMutation(
 		input: Omit<MutationRuleInput, "fileContents" | "boundedDiffEvidence"> & { toolName?: string; patch?: string },
 		options?: { record?: boolean },
@@ -172,17 +175,14 @@ export class SessionProjectRules {
 		);
 	}
 
-	/** RCG-042: task postflight. */
 	validateTaskPostflight(input: TaskPostflightRuleInput): Promise<RuleValidationResult> {
 		return this.evaluate("task_postflight", input);
 	}
 
-	/** RCG-043: completion. */
 	validateCompletion(input: CompletionRuleInput, options?: { record?: boolean }): Promise<RuleValidationResult> {
 		return this.evaluate("completion", input, options?.record);
 	}
 
-	/** Bounded contents of the changed files, for deterministic pattern rules. */
 	private readChangedFiles(changedFiles: readonly string[]): Record<string, string> {
 		const contents: Record<string, string> = {};
 		for (const file of changedFiles) {
@@ -191,15 +191,13 @@ export class SessionProjectRules {
 				const text = readFileSync(absolute, "utf-8");
 				contents[relative(this.deps.cwd, absolute) || file] = text.slice(0, MAX_RULE_FILE_EVIDENCE_BYTES);
 			} catch {
-				// A file that cannot be read is not evidence of compliance; it is simply absent from the
-				// deterministic pass, and the semantic pass still sees its path.
+				// Absent from deterministic pass when unreadable; semantic pass still sees its path.
 			}
 		}
 		return contents;
 	}
 }
 
-/** The change a mutation rule is judged against, within one shared bound. */
 function boundedChange(
 	patch: string | undefined,
 	fileContents: Record<string, string>,

@@ -447,3 +447,51 @@ test("edit receipts expose a changed blank ending while preserving literal sourc
 	assert.equal(editEndingNotice("before\n", "after\n"), "");
 	assert.equal(editEndingNotice("before\n\n", "after\n\n"), "");
 });
+
+test("summarize reports pass@k, pass^k, incomplete-case passAllK null, and pairedSummary", () => {
+	const plan = planTrials(cases.slice(0, 3), 2, ["baseline", "candidate"]);
+	const [caseA, caseB, caseC] = cases.slice(0, 3).map((c) => c.id);
+	const rows = [];
+	for (const trial of plan) {
+		// Case A: baseline accepts 2/2, candidate rejects 2/2 (regression x2).
+		// Case B: baseline rejects 2/2, candidate accepts 1/2 (pass@k=true, passAllK=false, win x1, tie x1).
+		// Case C: only rep 1 finished for both arms (incomplete => passAllK=null); both accepted (tie x1).
+		if (trial.caseId === caseC && trial.repetition === 2) continue;
+		let status = "rejected";
+		if (trial.caseId === caseA && trial.arm === "baseline") status = "accepted";
+		if (trial.caseId === caseB && trial.arm === "candidate" && trial.repetition === 1) status = "accepted";
+		if (trial.caseId === caseC) status = "accepted";
+		rows.push({
+			...trial,
+			status,
+			costUsd: 0.01,
+			elapsedMs: 100,
+			corrections: 0,
+			attempts: [],
+		});
+	}
+
+	const summary = summarize(plan, rows);
+	assert.equal(summary.complete, false);
+	assert.equal(summary.arms.baseline.passAtK, 2 / 3);
+	assert.equal(summary.arms.baseline.passAllK, 1 / 2);
+	assert.equal(summary.arms.baseline.caseReliability.caseCount, 3);
+	assert.equal(summary.arms.baseline.caseReliability.completeCaseCount, 2);
+	assert.equal(summary.arms.baseline.caseReliability.byCase[caseC].passAtK, true);
+	assert.equal(summary.arms.baseline.caseReliability.byCase[caseC].passAllK, null);
+
+	assert.equal(summary.arms.candidate.passAtK, 2 / 3);
+	assert.equal(summary.arms.candidate.passAllK, 0);
+	assert.equal(summary.arms.candidate.caseReliability.byCase[caseB].passAtK, true);
+	assert.equal(summary.arms.candidate.caseReliability.byCase[caseB].passAllK, false);
+	assert.equal(summary.arms.candidate.caseReliability.byCase[caseC].passAllK, null);
+
+	assert.deepEqual(summary.pairedSummary, {
+		compared: 5,
+		candidateWins: 1,
+		baselineWins: 2,
+		ties: 2,
+		winRate: 1 / 5,
+		regressions: 2,
+	});
+});

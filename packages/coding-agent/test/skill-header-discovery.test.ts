@@ -951,3 +951,48 @@ it("skips automatic ranking on bare chat, throttles actionable refreshes, and ar
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+it("ranks skills with BM25F, camelCase/snake_case splitting, safe morphology, and example suppression", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-skill-bm25f-"));
+	try {
+		writeSkill(root, "article-writing", "Guidance for drafting long-form stories.");
+		writeSkill(root, "payment-webhooks", "Handle Stripe payment webhook retries and signature validation.");
+		writeSkill(root, "webhook-core", "Generic webhook dispatch helper.");
+		writeSkill(root, "webhook-logs", "Webhook delivery logs and audit helper.");
+		writeSkill(root, "debug-traces", "Inspect runtime debug traces and stack frames.");
+		writeSkill(root, "release-cutover", "Coordinate production release cutover windows.");
+		writeSkill(root, "cache-workflow", "Cache deployment helper.", 'triggers: ["deploy cache"]\n');
+		const { skills } = loadSkillsFromDir({ dir: root, source: "user" });
+		const vault = new SkillVaultController({ getSkills: () => skills });
+
+		// camelCase and snake_case splitting
+		expect((await vault.search("paymentWebhook")).candidates[0]?.name).toBe("payment-webhooks");
+		expect((await vault.search("payment_webhooks")).candidates[0]?.name).toBe("payment-webhooks");
+
+		// IDF ranks rare domain term ("stripe") above common term ("webhook")
+		expect((await vault.search("webhook stripe")).candidates[0]?.name).toBe("payment-webhooks");
+
+		// Safe morphological prefix fallback (>= 5 chars, length diff <= 4)
+		expect((await vault.search("debugging")).candidates[0]?.name).toBe("debug-traces");
+		expect((await vault.search("releases")).candidates[0]?.name).toBe("release-cutover");
+		expect((await vault.search("art")).candidates).toEqual([]);
+
+		// Example mentions suppress opt-in triggers
+		const makeDiscovery = () =>
+			new SkillDiscovery({
+				getEligibleSkills: () => skills,
+				matchesWorkPaths: () => false,
+				workPathsRevision: () => 0,
+				now: Date.now,
+			});
+		for (const prompt of ["e.g. deploy cache", "for example, deploy cache", "por exemplo, deploy cache"]) {
+			const headers = await makeDiscovery().discoverTopK(prompt);
+			expect(headers.some((h) => h.name === "cache-workflow")).toBe(false);
+		}
+		expect((await makeDiscovery().discoverTopK("please deploy cache")).some((h) => h.name === "cache-workflow")).toBe(
+			true,
+		);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
