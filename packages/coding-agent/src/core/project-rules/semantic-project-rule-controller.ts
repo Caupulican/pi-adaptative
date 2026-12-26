@@ -53,63 +53,18 @@ const MAX_RULE_CHANGE_CHARS = 24 * 1024;
 const SEMANTIC_RULE_MARKER = /<!--\s*system-one:?([^>]*?)-->/i;
 const INLINE_SCOPE_RE = /\bscope\s*=\s*([^\s>]*)/i;
 const GLOB_CHAR_RE = /[*?[{]/;
-const TS_FILE_RE = /\.(?:ts|tsx|mts|cts)$/i;
-const EXPLICIT_ANY_RE = /(?:[:=,<]\s*any\b|(?<!\|)\|\s*any\b|(?<!&)&\s*any\b|\bas\s+any\b)/;
-const EXPLICIT_ANY_GLOBAL_RE = new RegExp(EXPLICIT_ANY_RE.source, "g");
-const TS_LEX_RE = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|(\/\/[^\n]*|\/\*[\s\S]*?\*\/)/g;
 const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
-const HARDCODED_ASSIGNMENT_RE =
-	/\b(?:api[_-]?key|client[_-]?secret|private[_-]?key|access[_-]?token|secret|password)\s*[:=]\s*["']([A-Za-z0-9_/+=-]{16,})["'](?=[ \t]*(?:[;,})]|$|\r?\n(?![ \t]*(?:in\b|[?+&|]))))/gi;
-const PLACEHOLDER_SECRET_RE = /example|dummy|placeholder|changeme|your_|xxxx|test/i;
-const GENERATED_PROHIBITION_RE =
-	/\b(?:(?:never|do not|don't|forbid|avoid)\s+(?:manually\s+|directly\s+)?(?:hand-?edit|edit|modify|touch|write|change)|no\s+(?:manual|direct)\s+(?:edit|change|modif))\w*\b/i;
-const DIRECT_EDIT_TOOLS = new Set(["write", "edit", "edit-diff"]);
 const RULE_PHASES: readonly RulePhase[] = ["mutation", "task_postflight", "completion"];
 const RULE_CONSEQUENCES: readonly RuleConsequence[] = ["low", "medium", "high", "critical"];
-const DETERMINISTIC_KEYWORDS = ["inline import", "any unless", "commit unless", "hardcode key", "models.generated.ts"];
+const DETERMINISTIC_KEYWORDS = ["inline import", "hardcode key"];
 const PROOF_FIELDS = [
 	"objectiveId",
 	"evidenceRevision",
 	"sourceRevision",
-	"verificationMatrix",
 	"acceptanceCriteria",
-	"acceptanceEvidence",
 	"limitations",
 	"ownerCorrection",
 ] as const;
-const hasGeneratedEditProhibition = (lower: string): boolean =>
-	lower
-		.split(/(?:[.!?](?=\s|$)|;)+/)
-		.some((c) => c.includes("models.generated.ts") && GENERATED_PROHIBITION_RE.test(c));
-const stripTsSyntax = (src: string, keepStrings = false): string =>
-	src.replace(TS_LEX_RE, (m, comment) => (keepStrings && !comment ? m : m.replace(/[^\n]/g, " ")));
-const stripValueObjAny = (code: string): string =>
-	code.replace(/([^=;{}]*?)=\s*(\{[^{};]*\})/g, (full, lhs: string, brace: string) =>
-		/\btype\s+[A-Za-z_$][\w$]*(?:\s*<[^>]*>)?\s*$/.test(lhs)
-			? full
-			: `${lhs}= ${brace.replace(/([{,]\s*[A-Za-z_$][\w$]*\s*:\s*)any\b/g, "$1___")}`,
-	);
-function hasExplicitAny(code: string, lineNos?: readonly number[]): boolean {
-	const cleaned = stripValueObjAny(stripTsSyntax(code));
-	if (!lineNos) return EXPLICIT_ANY_RE.test(cleaned);
-	const lines = cleaned.split(/\r?\n/);
-	return lineNos.some((lineNo) => {
-		const idx = lineNo - 1;
-		if (idx < 0 || idx >= lines.length) return false;
-		let prev = idx - 1;
-		while (prev >= 0 && !lines[prev]!.trim()) prev--;
-		const prevLen = prev >= 0 ? lines[prev]!.length + 1 : 0;
-		const snippet = prev >= 0 ? `${lines[prev]}\n${lines[idx]}` : lines[idx]!;
-		for (const m of snippet.matchAll(EXPLICIT_ANY_GLOBAL_RE)) if (m.index! + m[0].length > prevLen) return true;
-		return false;
-	});
-}
-function hasHardcodedKeyLiteral(content: string): boolean {
-	const code = stripTsSyntax(content, true);
-	if (hasCredentialLiteral(code)) return true;
-	for (const m of code.matchAll(HARDCODED_ASSIGNMENT_RE)) if (!PLACEHOLDER_SECRET_RE.test(m[1] ?? "")) return true;
-	return false;
-}
 export function boundedChange(patch: string | undefined, fileContents: Record<string, string>, created: boolean) {
 	if (patch !== undefined)
 		return { patch: patch.slice(0, MAX_RULE_CHANGE_CHARS), truncated: patch.length > MAX_RULE_CHANGE_CHARS };
@@ -126,23 +81,17 @@ export function boundedChange(patch: string | undefined, fileContents: Record<st
 	}
 	return { [created ? "createdFiles" : "filesAfterChange"]: files, truncated };
 }
-type BuiltinCheck = readonly [string, (f: string, c: string, lineNos?: readonly number[]) => boolean, string, string];
+type BuiltinCheck = readonly [string, (f: string, c: string) => boolean, string, string];
 const BUILTIN_FILE_CHECKS: readonly BuiltinCheck[] = [
 	[
 		"inline import",
-		(_f, c) => /\bimport\s*\(/.test(stripTsSyntax(c)),
+		(_f, c) => /\bimport\s*\(/.test(c),
 		"Inline dynamic import detected",
 		"Move import to top-level import statement",
 	],
 	[
-		"any unless",
-		(f, c, lineNos) => TS_FILE_RE.test(f) && hasExplicitAny(c, lineNos),
-		"Explicit 'any' type detected",
-		"Replace 'any' with a concrete type or 'unknown'",
-	],
-	[
 		"hardcode key",
-		(_f, c) => hasHardcodedKeyLiteral(c),
+		(_f, c) => hasCredentialLiteral(c),
 		"Potential hardcoded secret detected",
 		"Move credentials to environment variables or a secret store",
 	],
@@ -211,6 +160,7 @@ type DiffSection = {
 	lines: string[];
 	isGit: boolean;
 	hasHunk: boolean;
+	invalid: boolean;
 	remOld: number;
 	remNew: number;
 	nextNewLine: number;
@@ -226,26 +176,34 @@ function splitUnifiedDiffSections(diff: string, cwd?: string): DiffSection[] {
 		lines: ls,
 		isGit,
 		hasHunk: false,
+		invalid: false,
 		remOld: 0,
 		remNew: 0,
 		nextNewLine: 1,
 		added: [],
 		complete: false,
 	});
-	const flush = () => cur && sections.push({ ...cur, complete: cur.hasHunk && cur.remOld === 0 && cur.remNew === 0 });
+	const flush = () =>
+		cur && sections.push({ ...cur, complete: !cur.invalid && cur.hasHunk && cur.remOld === 0 && cur.remNew === 0 });
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i]!;
 		if (cur && (cur.remOld > 0 || cur.remNew > 0)) {
 			cur.lines.push(line);
 			if (line.startsWith("\\")) continue;
 			if (line.startsWith("+")) {
+				if (cur.remNew === 0) cur.invalid = true;
 				cur.added.push({ lineNo: cur.nextNewLine++, text: line.slice(1) });
 				cur.remNew--;
-			} else if (line.startsWith("-")) cur.remOld--;
-			else if (line.startsWith(" ")) {
+			} else if (line.startsWith("-")) {
+				if (cur.remOld === 0) cur.invalid = true;
+				cur.remOld--;
+			} else if (line.startsWith(" ")) {
+				if (cur.remOld === 0 || cur.remNew === 0) cur.invalid = true;
 				cur.nextNewLine++;
 				cur.remOld--;
 				cur.remNew--;
+			} else {
+				cur.invalid = true;
 			}
 			continue;
 		}
@@ -273,7 +231,15 @@ function splitUnifiedDiffSections(diff: string, cwd?: string): DiffSection[] {
 				const remNew = h[4] === undefined ? 1 : Number(h[4]);
 				Object.assign(cur, { hasHunk: true, remOld, nextNewLine: Number(h[3]), remNew });
 				cur.lines.push(line);
-			} else if (cur) cur.lines.push(line);
+			} else if (cur) {
+				if (line === "" && i === lines.length - 1) continue;
+				cur.lines.push(line);
+				if (cur.hasHunk && line.startsWith("\\")) continue;
+				if (line.startsWith("@@ ") || cur.hasHunk) cur.invalid = true;
+			} else if (line.startsWith("@@ ")) {
+				cur = mk("", false, [line]);
+				cur.invalid = true;
+			}
 		}
 	}
 	flush();
@@ -302,10 +268,14 @@ const filterDiffForScope = (
 	cwd?: string,
 ) => {
 	const sections = splitUnifiedDiffSections(diff, cwd);
-	if (!sections.some((s) => s.path))
-		return sections.length && all.length === 1 && matchesFileScope(scope, all[0]!) ? diff : undefined;
-	const kept = sections.filter((s) => s.path && matchesFileScope(scope, s.path)).map((s) => s.lines.join("\n"));
-	return kept.length ? kept.join("\n") : undefined;
+	if (!sections.length) return undefined;
+	const matching = sections.some((s) => s.path)
+		? sections.filter((s) => s.path && matchesFileScope(scope, s.path))
+		: all.length === 1 && matchesFileScope(scope, all[0]!)
+			? sections
+			: [];
+	if (!matching.length || matching.some((s) => !s.complete)) return undefined;
+	return matching.map((s) => s.lines.join("\n")).join("\n");
 };
 function splitRuleFrontmatter(text: string): {
 	fileScope: string[];
@@ -320,8 +290,8 @@ function splitRuleFrontmatter(text: string): {
 	const endIdx = normalized.indexOf("\n---", 3),
 		afterEnd = endIdx === -1 ? -1 : normalized.indexOf("\n", endIdx + 4);
 	if (endIdx === -1 || normalized.slice(endIdx + 4, afterEnd === -1 ? normalized.length : afterEnd).trim()) {
-		for (const line of normalized.slice(4).split("\n")) {
-			if (/^(?:#{1,6}\s|[-*+]\s)/.test(line)) break;
+		for (const line of normalized.slice(4).split("\n").slice(0, 40)) {
+			if (/^\s*[-*]\s+/.test(line)) break;
 			if (/^\s*["']?(?:paths|globs)["']?\s*:/i.test(line)) return invalid;
 		}
 		return { fileScope, scanText: normalized, lineOffset: 0 };
@@ -368,6 +338,21 @@ type ScopeEvidenceCtx = {
 	toolName?: string;
 	truncatedFiles?: readonly string[];
 };
+const filterScopedRecords = (list: unknown, inScope: (p: string) => boolean): unknown[] | undefined => {
+	if (!Array.isArray(list)) return undefined;
+	const kept: unknown[] = [];
+	for (const e of list) {
+		if (!e || typeof e !== "object" || Array.isArray(e)) continue;
+		const item = e as Record<string, unknown>;
+		if (typeof item.path === "string") {
+			if (inScope(item.path)) kept.push(item);
+		} else if (Array.isArray(item.paths)) {
+			const matchedPaths = item.paths.filter((p): p is string => typeof p === "string" && inScope(p));
+			if (matchedPaths.length > 0) kept.push({ ...item, paths: matchedPaths });
+		}
+	}
+	return kept.length ? kept : undefined;
+};
 function scopeChangeEvidence(
 	change: unknown,
 	scope: readonly string[] | undefined,
@@ -378,24 +363,50 @@ function scopeChangeEvidence(
 ): { value: unknown; unpartitionable?: boolean } {
 	if (canonicalizeScope(scope)[0] === "**/*") return { value: change };
 	const out: Record<string, unknown> = { scope, changedFiles: scopedFiles };
-	if (typeof change === "string") {
-		const patch = filterDiffForScope(ctx?.diffContent ?? change, scope, allFiles, cwd);
-		return { value: patch !== undefined ? { ...out, ...boundedChange(patch, {}, false) } : out };
-	}
-	if (!change || typeof change !== "object" || Array.isArray(change)) return { value: out };
-	const rec = change as Record<string, unknown>;
 	const inScope = (p: string) => matchesFileScope(scope, toProjectRelativePath(p, cwd));
 	const filterEnt = (list: unknown) =>
 		Array.isArray(list) ? list.filter((e) => typeof e?.path === "string" && inScope(e.path)) : undefined;
 	const filterMap = (obj: unknown) =>
 		Object.fromEntries(Object.entries(obj as Record<string, unknown>).filter(([k]) => inScope(k)));
-	let ok = false;
-	const put = (k: string, v: unknown) => {
-		out[k] = v;
-		ok = true;
+	const scopedContents = ctx?.fileContents ? (filterMap(ctx.fileContents) as Record<string, string>) : undefined;
+	const applyScopedContents = (target: Record<string, unknown>, created: boolean) => {
+		Object.assign(target, boundedChange(undefined, scopedContents!, created));
+		if (ctx?.truncatedFiles?.some(inScope)) target.truncated = true;
 	};
-	for (const k of PROOF_FIELDS) if (k in rec && rec[k] !== undefined) put(k, rec[k]);
-	if (Array.isArray(rec.artifacts)) put("artifacts", filterEnt(rec.artifacts));
+	if (typeof change === "string") {
+		const patch = filterDiffForScope(ctx?.diffContent ?? change, scope, allFiles, cwd);
+		if (patch !== undefined) return { value: { ...out, ...boundedChange(patch, {}, false) } };
+		if (scopedContents && Object.keys(scopedContents).length > 0) {
+			applyScopedContents(out, ctx?.toolName === "write");
+			return { value: out };
+		}
+		return { value: undefined, unpartitionable: true };
+	}
+	if (!change || typeof change !== "object" || Array.isArray(change)) {
+		if (scopedContents && Object.keys(scopedContents).length > 0) {
+			applyScopedContents(out, ctx?.toolName === "write");
+			return { value: out };
+		}
+		return { value: undefined, unpartitionable: true };
+	}
+	const rec = change as Record<string, unknown>;
+	const recEntries = Object.entries(rec);
+	const allRelSet = new Set(allFiles.map((f) => toProjectRelativePath(f, cwd)));
+	if (
+		recEntries.length > 0 &&
+		recEntries.every(([, v]) => typeof v === "string") &&
+		recEntries.some(([k]) => allRelSet.has(toProjectRelativePath(k, cwd)))
+	) {
+		const scopedMap = filterMap(rec) as Record<string, string>;
+		if (Object.keys(scopedMap).length === 0) return { value: undefined, unpartitionable: true };
+		return { value: { ...out, ...boundedChange(undefined, scopedMap, ctx?.toolName === "write") } };
+	}
+	for (const k of PROOF_FIELDS) if (k in rec && rec[k] !== undefined) out[k] = rec[k];
+	for (const k of ["verificationMatrix", "acceptanceEvidence"] as const) {
+		const kept = filterScopedRecords(rec[k], inScope);
+		if (kept) out[k] = kept;
+	}
+	if (Array.isArray(rec.artifacts)) out.artifacts = filterEnt(rec.artifacts);
 	if (rec.deliveryCandidate && typeof rec.deliveryCandidate === "object" && !Array.isArray(rec.deliveryCandidate)) {
 		const nextDc: Record<string, unknown> = {};
 		for (const [k, v] of Object.entries(rec.deliveryCandidate as Record<string, unknown>))
@@ -405,35 +416,50 @@ function scopeChangeEvidence(
 					: k === "ownedDigests" && Array.isArray(v)
 						? filterEnt(v)
 						: v;
-		put("deliveryCandidate", nextDc);
+		out.deliveryCandidate = nextDc;
 	}
 	const hasAfter = Array.isArray(rec.filesAfterChange),
 		hasCreated = Array.isArray(rec.createdFiles),
 		hasPatch = typeof rec.patch === "string";
-	const scopedContents = ctx?.fileContents ? (filterMap(ctx.fileContents) as Record<string, string>) : undefined;
 	if (hasPatch || (ctx?.diffContent !== undefined && !hasAfter && !hasCreated)) {
 		const patch = filterDiffForScope(ctx?.diffContent ?? (rec.patch as string), scope, allFiles, cwd);
 		if (patch !== undefined) Object.assign(out, boundedChange(patch, {}, false));
-		ok = true;
 	} else if (hasAfter || hasCreated) {
 		if (scopedContents && Object.keys(scopedContents).length > 0) {
-			Object.assign(out, boundedChange(undefined, scopedContents, hasCreated || ctx?.toolName === "write"));
-			if (ctx?.truncatedFiles?.some(inScope)) out.truncated = true;
+			applyScopedContents(out, hasCreated || ctx?.toolName === "write");
 		} else {
 			if (hasAfter) out.filesAfterChange = filterEnt(rec.filesAfterChange);
 			if (hasCreated) out.createdFiles = filterEnt(rec.createdFiles);
 		}
-		ok = true;
 	}
-	if (rec.fileContents && typeof rec.fileContents === "object" && !Array.isArray(rec.fileContents))
-		put("fileContents", filterMap(rec.fileContents));
-	if (Array.isArray(rec.paths))
-		put(
-			"paths",
-			rec.paths.filter((p) => typeof p === "string" && inScope(p)),
-		);
+	if (rec.fileContents && typeof rec.fileContents === "object" && !Array.isArray(rec.fileContents)) {
+		const filtered = filterMap(rec.fileContents);
+		if (Object.keys(filtered).length > 0) out.fileContents = filtered;
+	}
+	if (Array.isArray(rec.paths)) out.paths = rec.paths.filter((p) => typeof p === "string" && inScope(p));
+	const hasFilteredContent =
+		(Array.isArray(out.filesAfterChange) && out.filesAfterChange.length > 0) ||
+		(Array.isArray(out.createdFiles) && out.createdFiles.length > 0) ||
+		typeof out.patch === "string";
+	if (!hasFilteredContent && scopedContents && Object.keys(scopedContents).length > 0) {
+		applyScopedContents(out, ctx?.toolName === "write");
+	}
 	if (out.truncated === undefined && typeof rec.truncated === "boolean") out.truncated = rec.truncated;
-	return ok ? { value: out } : { value: undefined, unpartitionable: true };
+	const hasConcreteEvidence =
+		(Array.isArray(out.filesAfterChange) && out.filesAfterChange.length > 0) ||
+		(Array.isArray(out.createdFiles) && out.createdFiles.length > 0) ||
+		typeof out.patch === "string" ||
+		(out.fileContents !== undefined &&
+			typeof out.fileContents === "object" &&
+			!Array.isArray(out.fileContents) &&
+			Object.keys(out.fileContents as Record<string, unknown>).length > 0) ||
+		(Array.isArray(out.artifacts) && out.artifacts.length > 0) ||
+		(out.deliveryCandidate !== undefined &&
+			typeof out.deliveryCandidate === "object" &&
+			!Array.isArray(out.deliveryCandidate) &&
+			Array.isArray((out.deliveryCandidate as Record<string, unknown>).ownedPaths) &&
+			((out.deliveryCandidate as Record<string, unknown>).ownedPaths as unknown[]).length > 0);
+	return hasConcreteEvidence ? { value: out } : { value: undefined, unpartitionable: true };
 }
 /** Compiles SemanticRule entries from Markdown source text (e.g. AGENTS.md, .pi/rules/*.md). FR-041, FR-042. */
 export function compileRulesFromText(text: string, sourcePath: string): SemanticRule[] {
@@ -459,9 +485,7 @@ export function compileRulesFromText(text: string, sourcePath: string): Semantic
 			.replace(/[^a-z0-9]+/g, "-")
 			.slice(0, 40)
 			.replace(/^-|-$/g, "");
-		const isDet = DETERMINISTIC_KEYWORDS.some((kw) =>
-			kw === "models.generated.ts" ? hasGeneratedEditProhibition(lower) : lower.includes(kw),
-		);
+		const isDet = DETERMINISTIC_KEYWORDS.some((kw) => lower.includes(kw));
 		const rawInlineScope = marker ? INLINE_SCOPE_RE.exec(marker[1] ?? "")?.[1] : undefined;
 		const inlineScope = rawInlineScope === undefined ? [] : splitScopeGlobs(rawInlineScope);
 		if (inlineScope === undefined) continue;
@@ -600,13 +624,45 @@ export class SemanticProjectRuleController {
 			toolName: input.toolName,
 			truncatedFiles: [...truncatedSet],
 		};
+		const checkFile = (
+			rule: SemanticRule,
+			f: string,
+			test: (file: string, content: string) => boolean,
+			label: string,
+			fix: string,
+		): "match" | "clean" | "unavailable" => {
+			const full = fileMap.get(f);
+			const added = addedOf(f);
+			if (full !== undefined && test(f, full)) {
+				push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
+				return "match";
+			}
+			if (truncatedSet.has(f)) {
+				const scanned = input.scanFile?.(f, (chunk) => test(f, chunk)) ?? "unavailable";
+				if (scanned === "match") {
+					push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
+					return "match";
+				}
+				if (scanned === "clean") return "clean";
+			}
+			if (full !== undefined && !missingSet.has(f) && !truncatedSet.has(f)) return "clean";
+			if (added !== undefined) {
+				if (test(f, added.text)) {
+					push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
+					return "match";
+				}
+				return "clean";
+			}
+			return "unavailable";
+		};
 		for (const rule of deterministic) {
 			const allScope = canonicalizeScope(rule.scope)[0] === "**/*";
 			const ruleChanged = normChanged.filter((f) => matchesFileScope(rule.scope, f));
+			const ruleChangedSet = new Set(ruleChanged);
 			const ruleFiles = fileEntries.filter(([f]) => matchesFileScope(rule.scope, f));
+			const evalFiles = new Set([...ruleChanged, ...ruleFiles.map(([f]) => f)]);
 			const before = violations.length;
-			let checks = false,
-				anyOnly = false;
+			let sawUnavailable = false;
 			if (rule.check) {
 				const scopedList = (list?: readonly string[]) =>
 					allScope ? list : list?.filter((f) => matchesFileScope(rule.scope, normRel(f)));
@@ -644,72 +700,32 @@ export class SemanticProjectRuleController {
 				input.signal?.throwIfAborted();
 				if (res) violations.push(res);
 			} else if (rule.deterministic_check?.pattern) {
-				checks = true;
 				const { pattern } = rule.deterministic_check,
 					regex = new RegExp(pattern),
+					test = (_f: string, c: string) => regex.test(c),
+					label = `Forbidden pattern '${pattern}' matched`,
 					fix = "Remove or replace forbidden pattern";
-				if (input.diffContent && (allScope || ruleChanged.length > 0)) {
-					const diffText = allScope
-						? input.diffContent
-						: ruleChanged
-								.map((f) => addedOf(f)?.text)
-								.filter((v): v is string => v !== undefined)
-								.join("\n");
-					if (diffText && regex.test(diffText))
-						push(
-							rule,
-							ruleChanged[0] ?? "unknown",
-							`Forbidden pattern '${pattern}' matched, violating rule: ${rule.text}`,
-							fix,
-						);
+				if (allScope && ruleChanged.length === 0 && input.diffContent && regex.test(input.diffContent)) {
+					push(rule, "unknown", `${label}, violating rule: ${rule.text}`, fix);
 				}
-				for (const [f, c] of ruleFiles)
-					if (regex.test(c))
-						push(rule, f, `Forbidden pattern '${pattern}' matched in ${f}, violating rule: ${rule.text}`, fix);
+				for (const f of evalFiles) {
+					if (checkFile(rule, f, test, label, fix) === "unavailable" && ruleChangedSet.has(f)) {
+						sawUnavailable = true;
+					}
+				}
 			} else {
 				const textLower = rule.text.toLowerCase();
 				const matched = BUILTIN_FILE_CHECKS.filter(([kw]) => textLower.includes(kw));
-				checks = matched.length > 0;
-				anyOnly = matched.length === 1 && matched[0]![0] === "any unless";
-				const evalFiles = new Set([...ruleChanged, ...ruleFiles.map(([f]) => f)]);
-				for (const [kw, test, label, fix] of matched)
+				for (const [, test, label, fix] of matched) {
 					for (const f of evalFiles) {
-						const full = fileMap.get(f),
-							hasFull = full !== undefined && !truncatedSet.has(f),
-							added = addedOf(f);
-						const hit =
-							kw === "any unless"
-								? hasFull && added !== undefined
-									? test(f, full, added.lineNos)
-									: added !== undefined
-										? test(f, added.text)
-										: full !== undefined && test(f, full)
-								: hasFull
-									? test(f, full)
-									: added !== undefined && test(f, added.text);
-						if (hit) push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
-					}
-				if (hasGeneratedEditProhibition(textLower)) {
-					const gen = ruleChanged.filter((n) => n === "models.generated.ts" || n.endsWith("/models.generated.ts"));
-					if (gen.length > 0) {
-						if (phase === "mutation" && input.toolName !== undefined && DIRECT_EDIT_TOOLS.has(input.toolName))
-							for (const f of gen)
-								push(
-									rule,
-									f,
-									`Direct change to generated file ${f} violates rule: ${rule.text}`,
-									"Regenerate models.generated.ts via its generator instead of editing directly",
-								);
-						else detDoubts.push({ ruleId: rule.rule_id, text: rule.text, cause: "undecided" });
+						if (checkFile(rule, f, test, label, fix) === "unavailable" && ruleChangedSet.has(f)) {
+							sawUnavailable = true;
+						}
 					}
 				}
 			}
-			if (checks && violations.length === before) {
-				const needed = anyOnly ? ruleChanged.filter((f) => TS_FILE_RE.test(f)) : ruleChanged;
-				const covered = (f: string) =>
-					(fileMap.has(f) && !missingSet.has(f) && !truncatedSet.has(f)) || addedOf(f) !== undefined;
-				if (needed.some((f) => !covered(f)))
-					detDoubts.push({ ruleId: rule.rule_id, text: rule.text, cause: "unavailable" });
+			if (sawUnavailable && violations.length === before) {
+				detDoubts.push({ ruleId: rule.rule_id, text: rule.text, cause: "unavailable" });
 			}
 		}
 		if (violations.some(isBlockingViolation)) {

@@ -93,6 +93,9 @@ export function blocksRuleTransition(result: RuleTransitionResult): boolean {
 	);
 }
 
+export type RuleFileScanResult = "match" | "clean" | "unavailable";
+export type RuleFileScanFn = (filePath: string, test: (chunk: string) => boolean) => RuleFileScanResult;
+
 export interface MutationRuleInput {
 	readonly objectiveId?: string;
 	readonly taskId?: string;
@@ -104,6 +107,7 @@ export interface MutationRuleInput {
 	readonly diffContent?: string;
 	readonly boundedDiffEvidence?: string | Record<string, unknown>;
 	readonly fileContents?: Record<string, string>;
+	readonly scanFile?: RuleFileScanFn;
 	readonly signal?: AbortSignal;
 }
 
@@ -117,6 +121,7 @@ export interface TaskPostflightRuleInput {
 	readonly truncatedFiles?: readonly string[];
 	readonly artifacts?: readonly unknown[];
 	readonly boundedDiffEvidence?: string | Record<string, unknown>;
+	readonly scanFile?: RuleFileScanFn;
 	readonly signal?: AbortSignal;
 }
 
@@ -129,5 +134,6 @@ export interface CompletionRuleInput {
 	readonly truncatedFiles?: readonly string[];
 	readonly evidence?: readonly unknown[];
 	readonly boundedDiffEvidence?: string | Record<string, unknown>;
+	readonly scanFile?: RuleFileScanFn;
 	readonly signal?: AbortSignal;
 }

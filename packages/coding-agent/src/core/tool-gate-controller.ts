@@ -1,14 +1,4 @@
-/**
- * Agent tool-call gate: model-router escalation, autonomy gating, extension tool hooks, and the
- * untrusted-content output boundary.
- *
- * Extracted verbatim from agent-session.ts (god-file decomposition). Provides the two agent-core
- * hooks (`beforeToolCall`/`afterToolCall`) as bound arrow-field members the session installs onto its
- * agent. `beforeToolCall` runs the router escalation, then the autonomy tool gate (recording the
- * outcome when a capability envelope is active), then extension `tool_call` handlers. `afterToolCall`
- * runs extension `tool_result` handlers and structurally fences output from untrusted-content sources.
- */
-
+/** Agent tool-call gate: router escalation, autonomy/edge/System One gates, extension hooks, and untrusted output fencing (`beforeToolCall`/`afterToolCall`). */
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -63,7 +53,6 @@ import {
 	snapshotPlainData,
 } from "./util/plain-data-snapshot.ts";
 import { isPlainRecord } from "./util/value-guards.ts";
-
 export const CONTROL_PLANE_TOOL_NAMES: ReadonlySet<string> = new Set([
 	"task_steps",
 	"goal",
@@ -77,7 +66,6 @@ export const CONTROL_PLANE_TOOL_NAMES: ReadonlySet<string> = new Set([
 	"tool_task",
 	"ask_question",
 ]);
-
 /** Tools that run sub-calls under the admitted parent call's context. */
 const NESTED_ADMISSION_TOOL_NAMES: ReadonlySet<string> = new Set([LOOKUP_TOOL_NAME, CODEMODE_EXECUTE_TOOL_NAME]);
 /** Carrying tools plus routine/watch armings admitted via `watch-check-admission.ts`. */
@@ -87,7 +75,6 @@ const NESTED_PARENT_TOOL_NAMES: ReadonlySet<string> = new Set([
 	WATCH_TOOL_NAME,
 	TASK_WATCH_TOOL_NAME,
 ]);
-
 /** What an admitted parent call's sub-calls are admitted under: the real context of that parent. */
 interface NestedParentContext {
 	readonly toolName: string;
@@ -97,10 +84,8 @@ interface NestedParentContext {
 	readonly allowNestedSelfCompactionHandoff: boolean;
 	nestedCallCount: number;
 }
-
 type BeforeToolCall = NonNullable<Agent["beforeToolCall"]>;
 type AfterToolCall = NonNullable<Agent["afterToolCall"]>;
-
 /** Logs a call that a named gate refused, then passes the refusal on unchanged. */
 function blockedCall(
 	toolName: string,
@@ -115,7 +100,6 @@ function blockedCall(
 	}));
 	return result;
 }
-
 function existingObservationCwd(targetDirectory: string): string {
 	let candidate = safeRealpathSync(targetDirectory);
 	while (true) {
@@ -129,7 +113,6 @@ function existingObservationCwd(targetDirectory: string): string {
 		candidate = parent;
 	}
 }
-
 export interface ToolGateControllerDeps {
 	/** Whether the current owner input requests any task work. */
 	currentRequestWorkRefusal?(): string | undefined;
@@ -251,8 +234,6 @@ export interface ToolGateControllerDeps {
 	onNestedToolStart?(toolCallId: string, toolName: string, args: unknown): void;
 	onNestedToolEnd?(toolCallId: string, result: unknown): void;
 }
-
-/** File paths a mutation tool call names in its own arguments. */
 export function collectMutatedPaths(toolName: string, args: unknown): string[] {
 	if (!toolName.includes("edit") && !toolName.includes("write")) return [];
 	const record = args as Record<string, unknown> | undefined;
@@ -270,20 +251,16 @@ export function collectMutatedPaths(toolName: string, args: unknown): string[] {
 	}
 	return [...new Set(paths)];
 }
-
 interface AdmittedRepositoryObservation {
 	readonly tokens: readonly RepositoryObservationToken[];
 	readonly declaredOwnedPaths: readonly string[];
 }
-
 interface AdmittedToolInvocation {
 	readonly id: string;
 	readonly systemOne?: SystemOneController;
 	selection?: ToolSelectionController;
 	repositoryObservation?: AdmittedRepositoryObservation;
 }
-
-/** What a nested sub-call shares with the call that carries it: its own arguments, and that call's message, request and context. */
 function nestedCallScope(parent: NestedParentContext, child: NestedCall) {
 	return {
 		args: child.args,
@@ -293,22 +270,17 @@ function nestedCallScope(parent: NestedParentContext, child: NestedCall) {
 		...(child.executionContext ? { executionContext: child.executionContext } : {}),
 	};
 }
-
 export class ToolGateController {
 	private readonly deps: ToolGateControllerDeps;
 	private readonly serialHints = new SerialCallHints();
-	// Agent core retains this exact call object from admission through detached finalization.
-	// Provider IDs can repeat on later requests while an earlier background call remains live.
+	// Key by call object: provider IDs can repeat while an earlier background call stays live.
 	private readonly admittedInvocations = new WeakMap<AgentToolCall, AdmittedToolInvocation>();
 	/** Admitted parent calls that run sub-calls, by call id, until the parent call is finalized or dropped. */
 	private readonly nestedParents = new Map<string, NestedParentContext>();
-	/** What each admitted sub-call is made for, by its call object, while the gate holds it. */
 	private readonly nestedPurposes = new WeakMap<AgentToolCall, NestedCallPurpose>();
-
 	constructor(deps: ToolGateControllerDeps) {
 		this.deps = deps;
 	}
-
 	private async beginObservation(
 		toolCallId: string,
 		toolName: string,
@@ -361,7 +333,6 @@ export class ToolGateController {
 			throw error;
 		}
 	}
-
 	private async finishObservation(
 		observation: AdmittedRepositoryObservation | undefined,
 		operationSucceeded: boolean,
@@ -381,7 +352,6 @@ export class ToolGateController {
 		if (failures.length > 1)
 			throw new AggregateError(failures, "Repository observation finalization failed", { cause: failures[0] });
 	}
-
 	readonly beforeToolCall: BeforeToolCall = async (
 		{
 			toolCall,
@@ -474,7 +444,6 @@ export class ToolGateController {
 		});
 		// Session model selection may change during a provider response or any awaited hook.
 		const modelRef = `${assistantMessage.provider}/${assistantMessage.model}`;
-
 		// Evaluate envelope before hooks (and re-run on post-hook mutations); publish once in `finally`.
 		const envelope = yolo ? undefined : structuredClone(this.deps.getCapabilityEnvelope());
 		const evaluateEnvelope = async (currentArgs: unknown): Promise<GateOutcome> => {
@@ -503,8 +472,6 @@ export class ToolGateController {
 						gateResult.reasonCode,
 					)
 				: undefined;
-
-		// 1. Pre-hook capability envelope & path bounds check on detached pre-hook args
 		let terminalOutcome = await evaluateEnvelope(checkedPreHookArgs);
 		let observation: AdmittedRepositoryObservation | undefined;
 		let observationHandedOff = false;
@@ -513,12 +480,9 @@ export class ToolGateController {
 		try {
 			const denied = blockedBy(terminalOutcome);
 			if (denied) return denied;
-
 			// Screen external acquisition before extension hooks can rewrite the command.
 			const acquisitionBlock = await checkAcquisitionPolicy(checkedPreHookArgs);
 			if (acquisitionBlock) return acquisitionBlock;
-
-			// 2. Extension tool_call hooks
 			let extensionResult: BeforeToolCallResult | undefined;
 			if (hasToolCallHooks && preHookArgs) {
 				const hookInput = materializePlainData(preHookArgs) as Record<string, unknown>;
@@ -539,7 +503,6 @@ export class ToolGateController {
 					throw new Error(`Extension failed, blocking execution: ${String(err)}`);
 				}
 				if (!yolo && extensionResult?.block) return blockedCall(toolCall.name, "extension", extensionResult);
-
 				// 3. Post-hook arguments: snapshot, expand aliases (except execute), re-run gates if mutated.
 				const postHookArgs = snapshotPlainData(hookInput);
 				if (postHookArgs === NON_PLAIN || !isPlainContainer(postHookArgs) || postHookArgs.kind !== "object") {
@@ -578,8 +541,6 @@ export class ToolGateController {
 					}
 				}
 			}
-
-			// 4. Single edge authorization on the actual final operation
 			const purpose = this.nestedPurposes.get(toolCall);
 			const edge = await this.deps.checkEdge?.(
 				toolCall.name,
@@ -592,8 +553,7 @@ export class ToolGateController {
 			if (edge) return blockedCall(toolCall.name, "edge", edge);
 			const delegation = await this.deps.checkDelegation?.(toolCall.name, args, executionContext?.cwd, signal);
 			if (delegation) return blockedCall(toolCall.name, "delegation", delegation);
-			// YOLO skips the operation gate on the owner's own terminal runs only: it is not a grant to a third party's words,
-			// and it stands for the owner at the terminal, not on a phone.
+			// YOLO skips the operation gate only on owner terminal runs (never third-party or remote-owner runs).
 			const operation =
 				yolo && !this.deps.runsOutsideOwnerTerminal?.()
 					? undefined
@@ -601,8 +561,6 @@ export class ToolGateController {
 			if (operation) return blockedCall(toolCall.name, "operation", operation);
 			const soulWrite = await this.deps.soulGate?.checkWrite(toolCall, args, effectiveCwd, signal, registerCleanup);
 			if (soulWrite) return blockedCall(toolCall.name, "soul", soulWrite);
-
-			// 5. System One semantic tool gate
 			const isControlPlaneTool = CONTROL_PLANE_TOOL_NAMES.has(toolCall.name);
 			const edgeOperations = classifyAllEdgeOperations({
 				toolName: toolCall.name,
@@ -616,9 +574,7 @@ export class ToolGateController {
 				edgeOperations.map((operation) => operation.class),
 			);
 			if (endEdgeNote) registerCleanup?.(endEdgeNote);
-
-			// Operator edge authorization outranks advisory semantic tool gates;
-			// control-plane tools are internal harness operations, not untrusted repo inputs.
+			// Operator edge auth outranks advisory System One gates; control-plane tools are internal.
 			const systemOne = this.deps.getSystemOneController?.();
 			const impact =
 				toolCall.name === "bash"
@@ -686,23 +642,20 @@ export class ToolGateController {
 				this.admittedInvocations.delete(toolCall);
 				invocation.selection?.discard(invocation.id);
 				invocation.systemOne?.store.recordToolTerminal({ call_id: invocation.id, succeeded: false, aborted: true });
-				// Cancellation after awaited admission has no execution terminal hook. The observer
-				// retains activity until its async journal close ends; no child has run at this point.
+				// Post-admission cancel has no terminal hook; abort observer so journal closes.
 				void Promise.allSettled(
 					(invocation.repositoryObservation?.tokens ?? []).map((token) =>
 						this.deps.repositoryObserver?.abort(token),
 					),
 				);
 			});
-			// Recorded, not judged: the call's relevance and scope are judged once per step in postflight,
-			// where the step and its evidence are known. Edge operations are recorded too.
+			// Record now; relevance/scope are judged once per step in postflight (edge ops included).
 			if (systemOne && !isControlPlaneTool) {
 				systemOne.store.recordToolCall({ tool: toolCall.name, args, impact, call_id: invocation.id });
 			}
 			// Admitted: a call that may change the world opens the work boundary when no work is declared.
 			if (!isControlPlaneTool && isMutatingToolCall(toolCall.name, args, this.deps.isToolReadOnly?.(toolCall.name)))
 				this.deps.noteMutatingCall?.(toolCall.name, assistantMessage);
-
 			try {
 				const selection = this.deps.getToolSelectionController?.();
 				if (selection) {
@@ -722,8 +675,7 @@ export class ToolGateController {
 				edge: edgeOperations.map((operation) => operation.class),
 				yolo,
 			}));
-			// A parent that runs sub-calls keeps the context it was admitted under until it is finalized or dropped;
-			// without a cleanup owner nothing would release it, so it keeps none and its sub-calls are refused.
+			// Retain parent context for sub-calls only when registerCleanup can release it.
 			if (NESTED_PARENT_TOOL_NAMES.has(toolCall.name) && registerCleanup) {
 				const parent: NestedParentContext = {
 					toolName: toolCall.name,
@@ -754,12 +706,10 @@ export class ToolGateController {
 						await this.deps.repositoryObserver?.finish({ token, operationSucceeded: false });
 					}
 				}
-				// Record pre-hook envelope decision even if aborted later.
 				if (envelope) this.deps.recordGateOutcome(terminalOutcome);
 			}
 		}
 	};
-
 	/** Admits a parent tool's sub-call through the full gate stack under the parent's request context. */
 	readonly admitNested: NestedCallAdmitter = async (parentToolCallId, child, signal) => {
 		const parent = this.nestedParents.get(parentToolCallId);
@@ -823,9 +773,7 @@ export class ToolGateController {
 		} catch (error) {
 			try {
 				release();
-			} catch {
-				// The refusal or abort that stopped admission is the reported cause.
-			}
+			} catch {}
 			throw error;
 		}
 		if (decision?.block) {
@@ -858,8 +806,7 @@ export class ToolGateController {
 							...nestedCallScope(parent, child),
 						},
 						finishSignal,
-						// Code Mode scripts parse nested tool strings in-VM; the outer `execute` boundary fences the
-						// combined return value once so inner outputs are neither broken nor double-escaped.
+						// Skip inner fence for Code Mode: outer execute fences the combined output once.
 						{ skipUntrustedFence: parent.toolName === CODEMODE_EXECUTE_TOOL_NAME },
 					);
 					return {
@@ -881,9 +828,7 @@ export class ToolGateController {
 			},
 		};
 	};
-
 	readonly afterToolCall: AfterToolCall = (input, signal) => this.finishToolCall(input, signal);
-
 	private async finishToolCall(
 		{ toolCall, args, result, isError, executionContext, assistantMessage, context }: Parameters<AfterToolCall>[0],
 		_signal: Parameters<AfterToolCall>[1],
@@ -903,7 +848,6 @@ export class ToolGateController {
 			let usage = result.usage;
 			let terminate = result.terminate;
 			let resolvedIsError = isError;
-
 			if (runner.hasHandlers("tool_result")) {
 				const hookResult = await runner.emitToolResult(
 					{
@@ -926,13 +870,10 @@ export class ToolGateController {
 					if (hookResult.terminate !== undefined) terminate = hookResult.terminate;
 				}
 			}
-
 			// Fence output from untrusted sources; first-party tools pass through unchanged.
 			const fencedContent = fenceToolOutput(toolCall.name, content);
 			if (!nested?.skipUntrustedFence) content = fencedContent;
-
 			if (invocation) selection?.complete(invocation.id, !resolvedIsError, fencedContent);
-
 			const systemOne = this.deps.getSystemOneController?.();
 			invocation?.systemOne?.store.recordToolTerminal({
 				call_id: invocation.id,
@@ -1005,8 +946,7 @@ export class ToolGateController {
 					});
 					if (duplicateNote) content = [...content, { type: "text", text: duplicateNote }];
 				}
-				// Last, after every step that can still turn the result into an error: only a result that
-				// stands carries a rule, and a rule is never fenced as untrusted output.
+				// Last, after steps that can error: only standing results carry unfenced rule hooks.
 				const ruleBlocks =
 					this.deps.ruleHooks?.collect({
 						toolName: toolCall.name,
@@ -1024,16 +964,13 @@ export class ToolGateController {
 					);
 				}
 			}
-			// A reverted soul.md change is told to the model in the result of the call that made it.
 			if (soulNotice) content = [...content, { type: "text", text: soulNotice }];
-			// A nested result belongs to the enclosing script or lookup, not to a new model round.
 			const serialNote =
 				resolvedIsError || nested
 					? undefined
 					: this.serialHints.afterSuccess(context.messages, assistantMessage, context.tools, result);
 			if (serialNote) content = [...content, { type: "text", text: serialNote }];
 			finishSucceeded = !resolvedIsError;
-
 			if (
 				content === result.content &&
 				details === result.details &&
@@ -1045,8 +982,7 @@ export class ToolGateController {
 			}
 			return { content, details, isError: resolvedIsError, usage, terminate };
 		} finally {
-			// Result hooks can fail before complete(). A terminal call must retain no pending
-			// observation; a projection failure is not evidence that the tool itself failed.
+			// Always release selection/observation even if result hooks throw before complete().
 			if (invocation) selection?.discard(invocation.id);
 			await this.finishObservation(invocation?.repositoryObservation, finishSucceeded);
 		}

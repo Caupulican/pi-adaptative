@@ -280,6 +280,8 @@ export interface ObjectiveExecutionControllerDeps {
 	authorityBlockLedger?: DurableAuthorityBlockLedger;
 	/** Paths the objective itself wrote. Unlisted worktree changes block automatic git delivery. */
 	attributedMutationPaths?(): readonly string[];
+	/** Raw typed edits/writes recorded for this objective, unaffected by delivery ownership blocks. */
+	observedMutationPaths?(): readonly string[];
 	/** Precise reason the owned-path set is empty: shell mutation or digest drift. */
 	deliveryBlockReason?(): string | undefined;
 	/** Resolves when no mutation-capable call for this objective is still running. */
@@ -310,7 +312,10 @@ export interface ObjectiveExecutionControllerDeps {
 	 * transition it was found at: postflight does not advance, completion does not finalize.
 	 */
 	projectRules?: {
-		validateTaskPostflight(input: TaskPostflightRuleInput): Promise<RuleTransitionResult>;
+		validateTaskPostflight(
+			input: TaskPostflightRuleInput,
+			options?: { record?: boolean },
+		): Promise<RuleTransitionResult>;
 		validateCompletion(input: CompletionRuleInput, options?: { record?: boolean }): Promise<RuleTransitionResult>;
 	};
 }
@@ -421,6 +426,7 @@ export class ObjectiveExecutionController {
 				| "gitExecutor"
 				| "releaseExecutor"
 				| "attributedMutationPaths"
+				| "observedMutationPaths"
 				| "deliveryBlockReason"
 				| "waitForRepositoryQuiescence"
 				| "proveRequirementChecks"
@@ -761,6 +767,10 @@ export class ObjectiveExecutionController {
 			sideEffects: effect === "publish" ? { publish: failed } : { commit: failed },
 		});
 		return { status: "unrecoverable", reasonCodes, cycleCount: this.cycleCounter, deliveryBundle };
+	}
+	private observedRuleChangedFiles(artifacts: readonly { path: string }[]): string[] {
+		const observed = this.deps.observedMutationPaths?.() ?? this.deps.attributedMutationPaths?.() ?? [];
+		return [...new Set([...observed, ...artifacts.map((a) => a.path)])];
 	}
 	private async ensureRuleRepairs(objectiveId: string, result: RuleTransitionResult): Promise<void> {
 		await this.deps.runtime.ensureRepairTasks?.(
@@ -1336,7 +1346,7 @@ export class ObjectiveExecutionController {
 							{
 								objectiveId,
 								cwd: this.deps.repoRoot,
-								changedFiles: [...new Set([...frozenPaths, ...artifacts.map((a) => a.path)])],
+								changedFiles: this.observedRuleChangedFiles(artifacts),
 								boundedDiffEvidence: canonicalProofState,
 								signal,
 							},
@@ -1670,24 +1680,26 @@ export class ObjectiveExecutionController {
 			// A returned root recovery spends this evidence's allowance until evidence changes.
 			if (recoveryFingerprint) this.completedVerificationRecoveries.set(objectiveId, recoveryFingerprint);
 			// RCG-042: task postflight project rules queue repair work on blocking violations.
-			if (this.deps.projectRules) {
+			const ruleAuthority = this.deps.ruleAuthority?.() ?? "unset";
+			if (this.deps.projectRules && ruleAuthority !== "user") {
 				const postflightState = await this._resolveCanonicalEvidenceState(
 					objectiveId,
 					await this.deps.runtime.reconcileObjective(objectiveId),
 				);
-				const attributed = this.deps.attributedMutationPaths?.() ?? [];
-				const postflightPaths = [...new Set([...attributed, ...postflightState.artifacts.map((a) => a.path)])];
-				const postflight = await this.deps.projectRules.validateTaskPostflight({
-					objectiveId,
-					taskId: route.task_id ?? objectiveId,
-					cwd: this.deps.repoRoot,
-					changedFiles: postflightPaths,
-					boundedDiffEvidence: postflightState,
-					signal,
-				});
+				const postflight = await this.deps.projectRules.validateTaskPostflight(
+					{
+						objectiveId,
+						taskId: route.task_id ?? objectiveId,
+						cwd: this.deps.repoRoot,
+						changedFiles: this.observedRuleChangedFiles(postflightState.artifacts),
+						boundedDiffEvidence: postflightState,
+						signal,
+					},
+					{ record: ruleAuthority !== "ask" },
+				);
 				this.assertExecutionCurrent(objectiveId, signal);
 				if (blocksRuleTransition(postflight)) {
-					if (postflight.verificationRequired) {
+					if (postflight.verificationRequired || ruleAuthority === "ask") {
 						this.deps.systemOne?.noteControlDirective?.(
 							sameLaneVerificationDirective(postflight.violations.map((finding) => finding.explanation)),
 						);

@@ -1,8 +1,4 @@
-/**
- * Factory builders for the session coordinator's operator projection, worker supervision, project
- * rules, adaptive-runtime attachment, context-composition dashboard report, and toolkit execution.
- */
-
+/** Factory builders for session projection, supervision, project rules, adaptive runtime, context report, and toolkit. */
 import { basename } from "node:path";
 import { type Api, type Model, planToolSchemaDisclosure } from "@caupulican/pi-ai";
 import type { Agent } from "../kernel/agent.ts";
@@ -139,7 +135,6 @@ import type { SystemOneWorkerControl } from "./system-one/worker-control.ts";
 import { captureSessionTaskStepsContext } from "./tasks/session-task-state.ts";
 import { captureSessionTaskDirectoryContext } from "./tasks/task-directory-context.ts";
 import type { TimerPort } from "./util/timer-port.ts";
-
 export interface SessionOperatorProjectionWiringDeps {
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
@@ -158,7 +153,6 @@ export interface SessionOperatorProjectionWiringDeps {
 	getSessionWorkState(): SessionWorkState;
 	getStageSink(): { readonly key: string; readonly sink: DecisionStageSink } | undefined;
 }
-
 export function createSessionOperatorProjection(deps: SessionOperatorProjectionWiringDeps): SessionOperatorProjection {
 	return new SessionOperatorProjection({
 		getObjectiveId: () => deps.getGoalStateSnapshot()?.goalId ?? deps.sessionManager.getSessionId(),
@@ -171,8 +165,7 @@ export function createSessionOperatorProjection(deps: SessionOperatorProjectionW
 		getContext: () => {
 			const usage = deps.getContextUsage();
 			if (!usage) return undefined;
-			// `tokens: null` is the post-compaction state: the window is unknown until the next
-			// provider response, which is exactly what the operator should see.
+			// `tokens: null` means post-compaction: window is unknown until the next provider response.
 			return {
 				...(usage.percent !== null ? { percent: usage.percent } : {}),
 				compacted: usage.tokens === null,
@@ -184,8 +177,7 @@ export function createSessionOperatorProjection(deps: SessionOperatorProjectionW
 				.list()
 				.some((policy) => policy.forbid.includes("full_suite_per_edit") || policy.forbid.includes("tdd_workflow")),
 		getBlocker: () => deps.getOperatorBlocker(),
-		// The live continuation verdict is the field loop's own decision record; control is derived
-		// from it, never from a second copy of the goal's state.
+		// Control derives from the field loop's continuation verdict, never a second copy of goal state.
 		getContinuation: () =>
 			deps.getGoalRuntimeSnapshot({
 				maxStallTurns: deps.settingsManager.getAutonomySettings().maxStallTurns,
@@ -211,22 +203,17 @@ export function createSessionOperatorProjection(deps: SessionOperatorProjectionW
 			};
 		},
 		isForegroundBusy: () => deps.getSessionWorkState().foregroundBusy,
-		// The invalidation signal for both branch-walking reads above: every input they derive
-		// from is a persisted session entry.
+		// Invalidation signal for branch-walking reads above (all inputs are persisted session entries).
 		getSessionEntryCount: () => deps.sessionManager.getEntryCount(),
-		// Durable, never erased: the decision ledger keyed by session id, so timers survive a
-		// restart and sessions opened in the same cwd never share rows.
+		// Durable decision ledger keyed by session id so timers survive restarts and cwds never share rows.
 		getStageSink: () => deps.getStageSink(),
 	});
 }
-
 export type { SupervisionWiringDeps };
-
 export interface SessionWorkerSupervisionWiringDeps extends Omit<SupervisionWiringDeps, "control" | "isAttemptLive"> {
 	readonly systemOneWorkerControl: Pick<SystemOneWorkerControl, "steerWorker" | "cancelWorker">;
 	getTaskRuntimeSnapshot(): TaskRuntimeProjection | undefined;
 }
-
 /** The session's supervision of its own workers, through System One's worker levers. */
 export function createSessionWorkerSupervision(deps: SessionWorkerSupervisionWiringDeps): WorkerSupervisionCoordinator {
 	return createSupervision({
@@ -244,7 +231,6 @@ export function createSessionWorkerSupervision(deps: SessionWorkerSupervisionWir
 		},
 	});
 }
-
 /** Live supervision of one kind of observed loop: the same supervisor and coordinator, over the levers `deps` gives. */
 export function createSupervision(deps: SupervisionWiringDeps): WorkerSupervisionCoordinator {
 	return new WorkerSupervisionCoordinator({
@@ -272,8 +258,7 @@ export function createSupervision(deps: SupervisionWiringDeps): WorkerSupervisio
 		isSemanticEnabled: () => deps.systemOne.enabled,
 		onIntervention: (signal) => {
 			if (!signal.summaryEvent) return;
-			// A request to the root (verifier, specialist, capability, external block) is work flowing, not a
-			// problem with the worker; only steering and stopping are warnings.
+			// Root requests (verifier/specialist/capability/block) are info; only steering and stopping warn.
 			const requestsRoot =
 				signal.action === "request_verifier" ||
 				signal.action === "request_specialist" ||
@@ -302,7 +287,6 @@ export function createSupervision(deps: SupervisionWiringDeps): WorkerSupervisio
 		isAttemptLive: (attemptId) => deps.isAttemptLive(attemptId),
 	});
 }
-
 export interface SessionProjectRulesWiringDeps {
 	readonly cwd: string;
 	readonly resourceLoader: Pick<ResourceLoader, "getAgentsFiles" | "getProjectRuleAdmission"> & {
@@ -316,12 +300,10 @@ export interface SessionProjectRulesWiringDeps {
 	getSystemOneController(): Pick<SystemOneController, "noteControlDirective"> | undefined;
 	getOperatorProjection(): Pick<SessionOperatorProjection, "eventBridge">;
 }
-
 export function createSessionProjectRules(deps: SessionProjectRulesWiringDeps): SessionProjectRules {
 	return new SessionProjectRules({
 		cwd: deps.cwd,
-		// Only instruction files the active profile already admitted are rule sources; arbitrary
-		// repository text never gets to author a rule that blocks a transition.
+		// Only instruction files admitted by the active profile can author blocking rules.
 		getTrustedRuleSources: () => {
 			const admitted = deps.resourceLoader.getAdmittedAgentsRuleSources?.();
 			if (admitted !== undefined) return admitted;
@@ -361,7 +343,6 @@ export function createSessionProjectRules(deps: SessionProjectRulesWiringDeps): 
 		},
 	});
 }
-
 export interface SessionAdaptiveRuntimeStack {
 	readiness?: AdaptiveRuntimeReadiness;
 	steeringPlane?: SystemOneSteeringPlane;
@@ -370,7 +351,6 @@ export interface SessionAdaptiveRuntimeStack {
 	charter?: ExecutionCharter;
 	expertService?: ExpertSelectionService;
 }
-
 export interface SessionAdaptiveRuntimeAttachDeps {
 	readonly cwd: string;
 	readonly sessionManager: SessionManager;
@@ -385,6 +365,7 @@ export interface SessionAdaptiveRuntimeAttachDeps {
 		bindObjective(objectiveId: string): void;
 		reconcile(objectiveId: string, repoRoot: string): void;
 		provenOwnedPaths(objectiveId: string): readonly string[];
+		writtenPaths(objectiveId: string): readonly string[];
 		ownedDigests(objectiveId: string): readonly { readonly path: string; readonly digest: string }[];
 	};
 	getSemanticDecisionEngine(): ReturnType<typeof createRetentionDecisionEngine> | undefined;
@@ -435,33 +416,28 @@ export interface SessionAdaptiveRuntimeAttachDeps {
 	getExecutionLoopMode(): ExecutionLoopMode | undefined;
 	setAdaptationProjection(adaptation: AdaptationProjection | undefined): void;
 }
-
 export function attachSessionAdaptiveRuntime(
 	deps: SessionAdaptiveRuntimeAttachDeps,
 	stack: SessionAdaptiveRuntimeStack,
 ): void {
 	if (stack.expertService) {
-		// The foreground router's AUTO tiers refine through the same H-MoE plane the objective
-		// controller uses, bounded to the operator's candidate pool.
+		// Foreground AUTO tiers refine through the same H-MoE plane bounded to the operator pool.
 		deps.modelRouter.setExpertSelector(stack.expertService);
 	}
 	if (stack.steeringPlane) {
-		// Bound before the gate below so the gate, like every other consumer, reaches the plane's
-		// engine through the one recording accessor.
+		// Bind before constructing the gate so all consumers share the recording plane accessor.
 		deps.setSteeringPlane(stack.steeringPlane);
 		deps.bindSemanticObserver(stack.steeringPlane);
 	}
 	if (stack.charter) {
-		// Authority for external acquisition comes from this charter and nowhere else; the gate is
-		// only constructed once a real charter exists.
+		// Acquisition authority comes only from this charter; construct the gate once it exists.
 		deps.setExecutionCharter(stack.charter);
 		deps.mutationLedger.bindObjective(stack.charter.objective_id);
 		const decisionEngine = deps.getSemanticDecisionEngine();
 		deps.setAcquisitionGate(
 			new ExternalCapabilityAcquisitionGate({
 				charter: stack.charter,
-				// An operator grant recorded at the edge is authority the session really has; reading it
-				// here keeps the gate from re-denying what the operator already allowed.
+				// Operator edge grants keep the gate from re-denying already allowed authority.
 				getGrantedAuthority: () => {
 					const classes = new Set(deps.getEdgeGrants().map((grant) => grant.class));
 					return {
@@ -485,8 +461,7 @@ export function attachSessionAdaptiveRuntime(
 	if (stack.objectiveController) {
 		deps.setObjectiveExecutionController(stack.objectiveController);
 		stack.objectiveController.setOwnerBlockerSink((blocker) => deps.setOperatorBlocker(blocker));
-		// The executors System One routes to live on this session: the root turn, the worker wait
-		// and System One's own completion transaction.
+		// Session executors System One routes to: root turn, worker wait, and completion transaction.
 		const ledgerRoutes = new LedgerRouteCheckpoints({
 			getLedger: () => deps.getDecisionLedger(),
 			sessionId: deps.sessionManager.getSessionId(),
@@ -587,6 +562,7 @@ export function attachSessionAdaptiveRuntime(
 				deps.mutationLedger.reconcile(objectiveId, deps.cwd);
 				return deps.mutationLedger.provenOwnedPaths(objectiveId);
 			},
+			observedMutationPaths: () => deps.mutationLedger.writtenPaths(deps.objectiveMutationId()),
 			deliveryBlockReason: () => {
 				const objectiveId = deps.objectiveMutationId();
 				deps.mutationLedger.reconcile(objectiveId, deps.cwd);
@@ -634,7 +610,6 @@ export function attachSessionAdaptiveRuntime(
 		stack.adaptiveCapabilities.setAdaptationSink((adaptation) => deps.setAdaptationProjection(adaptation));
 	}
 }
-
 export interface SessionContextCompositionDeps {
 	readonly agent: Agent;
 	readonly model?: Model<Api>;
@@ -670,13 +645,9 @@ export interface SessionContextCompositionDeps {
 	getCurrentForegroundEnvelope(): CapabilityEnvelope | undefined;
 	buildForegroundEnvelopeFromState(): CapabilityEnvelope;
 }
-
 export function buildSessionContextCompositionReport(deps: SessionContextCompositionDeps): ContextCompositionReport {
 	const rawMessages = deps.agent.state.messages.slice();
-	// Dashboard/diagnostic view, not a live provider request: the send-time `sentPrefixCount`
-	// mark lives inside the agent-core loop for the duration of one active plan() call and is
-	// not readable from here, so this shows full packing potential (0 = no freeze) rather than a
-	// stale or guessed mark.
+	// Diagnostic view (not live send): sentPrefixCount lives inside plan(), so 0 shows full packing potential.
 	// Under ICM a request carries the chat frame and the running turn's own messages, never durable history.
 	const chatRequest = splitContinuousChatRequest(deps.continuousChat(), rawMessages);
 	const gcResult = deps.applyContextGc(chatRequest ? chatRequest.own : rawMessages, false, 0);
@@ -691,8 +662,7 @@ export function buildSessionContextCompositionReport(deps: SessionContextComposi
 	const promptInclusion = deps.getMemoryPromptInclusionReport();
 	const memoryEvidenceTokens =
 		promptInclusion.status === "included" ? estimateTokensFromChars(promptInclusion.blockChars) : 0;
-	// Query projections are applied at send time. In-place short/hidden views save against the
-	// raw message shown here; tail overlays restore evidence after GC and therefore add tokens.
+	// In-place short/hidden projections save vs raw messages; tail overlays add tokens after GC.
 	const projectionTokens = (item: (typeof enforcementItems)[number], visibility = item.deliveredVisibility) => {
 		const originalChars = item.originalChars ?? 0;
 		if (visibility === "hidden") return 50;
@@ -762,8 +732,7 @@ export function buildSessionContextCompositionReport(deps: SessionContextComposi
 			...deps.profileFilter.profileDeniedResourceObservations(),
 			...deps.profileFilter.getInertExtensionWarnings(),
 			...deps.unboundToolGrantWarnings,
-			// Auto-built per-turn foreground envelope (observe-only; not enforced). Falls back to a
-			// live preview when no turn has run yet so /context always shows the current scope.
+			// Auto-built foreground envelope (observe-only); falls back to live preview before first turn.
 			formatForegroundEnvelopeObservation(
 				deps.getCurrentForegroundEnvelope() ?? deps.buildForegroundEnvelopeFromState(),
 			),
@@ -779,7 +748,6 @@ export function buildSessionContextCompositionReport(deps: SessionContextComposi
 		],
 	});
 }
-
 /** Wrap a zero-arg notification callback so repeated invocation across dual commit/dispatch paths fires once. */
 function onceCallback(callback: (() => void) | undefined): (() => void) | undefined {
 	if (!callback) return undefined;
@@ -790,7 +758,6 @@ function onceCallback(callback: (() => void) | undefined): (() => void) | undefi
 		callback();
 	};
 }
-
 /** Register single-shot dispatch/delivery and channel callbacks on an accepted owner input. */
 export function bindSubmissionInputOptions<TEnded>(
 	options: PromptOptions | undefined,
@@ -811,12 +778,7 @@ export function bindSubmissionInputOptions<TEnded>(
 	if (options?.onEnded) ownerInputs.whenUndelivered(inputId, options.onEnded as (ended: TEnded) => void);
 	return onDispatched;
 }
-
-/**
- * The owners the request context is planned from. A member the session assigns after it builds the controller (the
- * model router, the reflection controller, the runtime builder, the extension runner) is passed as a getter, so the
- * closures read the member as it stands when a request is planned.
- */
+/** Owners for request context planning; late-assigned members are passed as getters. */
 export interface SessionProviderRequestContextOwners {
 	readonly sessionManager: SessionManager;
 	readonly memory: MemoryController;
@@ -839,17 +801,12 @@ export interface SessionProviderRequestContextOwners {
 	readonly onSkillHeadersUpdated?: (reason: string, modelScope?: string) => void;
 	readonly warn: (message: string) => void;
 }
-
 export interface SessionProviderRequestContext {
 	readonly controller: ProviderRequestContextController;
 	/** The owner's return brief: built and carried by the controller, merged into the `/status` view. */
 	readonly returnBrief: ReturnBriefController;
 }
-
-/**
- * Builds the provider request context controller for a session and the return brief controller it carries. Each step of
- * the request plan is the pipeline's own call, in the order the plan runs them.
- */
+/** Builds the provider request context controller and its return brief controller in plan order. */
 export function createSessionProviderRequestContext(
 	owners: SessionProviderRequestContextOwners,
 ): SessionProviderRequestContext {
@@ -903,18 +860,12 @@ export function createSessionProviderRequestContext(
 	});
 	return { controller, returnBrief };
 }
-
 /** The observation count a lesson carries. Skill updates are never observation-counted, so they count 0. */
 function observedCountOf(agentDir: string, lesson: LessonCandidate): number {
 	if (lesson.layer === "skill") return 0;
 	return ObservationStore.forAgentDir(agentDir, { readOnly: true }).get(observationKey(lesson.layer, lesson.summary));
 }
-
-/**
- * The lesson router of one apply batch (`applyAutoLearnProposals`). Each lesson is routed by System One's atomic judgments,
- * one boolean question per call, and a judgment System One cannot answer is `open`. Undefined where no System One engine is
- * bound, and then nothing is routed.
- */
+/** Routes one batch's lessons via System One boolean judgments; undefined when no engine is bound. */
 function createLessonRoutePort(owners: {
 	readonly agentDir: () => string;
 	readonly engine: () => SemanticDecisionEngine | undefined;
@@ -957,7 +908,6 @@ function createLessonRoutePort(owners: {
 		});
 	};
 }
-
 /** Bind learner writes to this session, reading the active model and effort again at the write boundary. */
 export function createSessionAutoLearnPorts(
 	session: Pick<AgentSession, "model" | "thinkingLevel" | "skillVault">,
@@ -992,13 +942,7 @@ export function createSessionAutoLearnPorts(
 		},
 	};
 }
-
-/**
- * The writes a session makes into its goal state from its workers' proof: the evidence an accepted claim gives, and the
- * host's own requirement checks, run as the session's own commands are, with the proof a passing one records. A write that
- * fails is reported as a warning, so a saved claim never reports itself unsaved and a passing check never fails the attempt
- * that ran it.
- */
+/** Goal state writes from worker proof and host checks; failures warn without failing saved claims or attempts. */
 export function createGoalProofWrites(deps: {
 	/** The session the checks run for: its confinement and credential boundary admit them, its commands' environment runs them. */
 	requirementCheckSession(): RequirementCheckSession;
@@ -1051,12 +995,7 @@ export function createGoalProofWrites(deps: {
 		},
 	};
 }
-
-/**
- * What the lane controller takes of the session's host from its config: the bot whose own session this is (undefined for
- * any other), its workers' run bound, the models their runs are held off and the environment its watched commands start
- * from.
- */
+/** Host-config subset passed to the lane controller (bot id, run bounds, model holds, watch env). */
 export function sessionHostLaneDeps(
 	config: AgentSessionConfig,
 ): Pick<
@@ -1071,7 +1010,6 @@ export function sessionHostLaneDeps(
 		watchCommandBase: config.watchCommandBase,
 	};
 }
-
 /** Builds the ICM summary compaction adapter with shared spend tracking, self-monitoring notices, and failure feedback. */
 export function createSessionContinuousChatCompactionAdapter(deps: {
 	readonly agentDir: string;

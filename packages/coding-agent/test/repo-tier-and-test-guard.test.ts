@@ -950,32 +950,69 @@ describe("repo-tier base-directory rules and owner grants", () => {
 				command,
 			).toContain("destructive.fs");
 		}
-		expect(
-			classify("sudo git commit --no-verify -m x").some(
-				(op) => op.class === "settings.authority" && /git hooks|--no-verify/.test(op.reason),
-			),
-		).toBe(true);
+		for (const command of [
+			"sudo git commit --no-verify -m x",
+			"env -- LANG=C git commit -n -m x",
+			"git -c 'alias.sneak=!git status && git commit -n -m x' sneak",
+		]) {
+			expect(
+				classify(command).some(
+					(op) => op.class === "settings.authority" && /git hooks|-n|--no-verify/.test(op.reason),
+				),
+				command,
+			).toBe(true);
+		}
 		const linkHost = mkdtempSync(join(repoCwd, ".pi-tier1-link-"));
-		const linkPath = join(linkHost, "ext");
-		try {
-			let linked = false;
+		const extHost = mkdtempSync(join(homedir(), ".pi-tier1-ext-"));
+		const tmpHost = mkdtempSync(join(tmpdir(), "pi-tier1-tmp-link-"));
+		const extSub = join(extHost, "sub");
+		const repoFile = join(linkHost, "real.txt");
+		const repoLink = join(linkHost, "ext");
+		const extLink = join(extHost, "to-repo-file");
+		const tmpLink = join(tmpHost, "ext");
+		const trySymlink = (target: string, path: string, type: "dir" | "file") => {
 			try {
-				symlinkSync(outside, linkPath, "dir");
-				linked = true;
+				symlinkSync(target, path, type);
+				return true;
 			} catch (err) {
 				const code = (err as NodeJS.ErrnoException).code;
 				if (code !== "EPERM" && code !== "EACCES") throw err;
 				console.warn(`Skipping symlink test (${code})`);
+				return false;
 			}
-			if (linked) {
-				const linkCmd = `rm ${linkPath.replace(/\\/g, "/")}/foo`;
+		};
+		try {
+			mkdirSync(extSub, { recursive: true });
+			writeFileSync(repoFile, "ok\n");
+			if (trySymlink(extSub, repoLink, "dir")) {
+				for (const linkCmd of [
+					`rm ${repoLink.replace(/\\/g, "/")}/foo`,
+					`rm ${repoLink.replace(/\\/g, "/")}/../bar`,
+				]) {
+					expect(
+						classify(linkCmd, repoCwd).map((op) => op.class),
+						linkCmd,
+					).toContain("destructive.fs");
+				}
+			}
+			if (trySymlink(repoFile, extLink, "file")) {
+				const extLinkCmd = `rm ${extLink.replace(/\\/g, "/")}`;
 				expect(
-					classify(linkCmd, repoCwd).map((op) => op.class),
-					linkCmd,
+					classify(extLinkCmd, repoCwd).map((op) => op.class),
+					extLinkCmd,
+				).toContain("destructive.fs");
+			}
+			if (trySymlink(extSub, tmpLink, "dir")) {
+				const tmpLinkCmd = `rm ${tmpLink.replace(/\\/g, "/")}/foo`;
+				expect(
+					classify(tmpLinkCmd, repoCwd).map((op) => op.class),
+					tmpLinkCmd,
 				).toContain("destructive.fs");
 			}
 		} finally {
 			rmSync(linkHost, { recursive: true, force: true });
+			rmSync(extHost, { recursive: true, force: true });
+			rmSync(tmpHost, { recursive: true, force: true });
 		}
 
 		for (const command of [
@@ -999,6 +1036,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			`GIT_CONFIG_PARAMETERS="'foo.bar=a'\\'' core.hooksPath=b'" git commit -m x`,
 			`GIT_CONFIG_PARAMETERS="'core.hooksPath=/tmp/x'" env -i git commit -m x`,
 			`GIT_CONFIG_PARAMETERS="'core.hooksPath=/tmp/x'" command env -i sh -c 'git status'`,
+			`GIT_CONFIG_PARAMETERS="'core.hooksPath=/tmp/x'" xargs env -i sh -c 'git status'`,
 			`sh -c "GIT_CONFIG_PARAMETERS=\\"'core.hooksPath=/dev/null'\\" env -i git commit -m x"`,
 			"git commit -- -n",
 		]) {

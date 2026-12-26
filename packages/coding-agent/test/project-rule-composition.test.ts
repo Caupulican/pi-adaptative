@@ -12,6 +12,7 @@ import {
 	ObjectiveExecutionController,
 	type ObjectiveExecutionControllerDeps,
 } from "../src/core/objective-execution/objective-execution-controller.ts";
+import { ObjectiveMutationLedger } from "../src/core/objective-execution/objective-mutation-ledger.ts";
 import { emptyProjection } from "../src/core/orchestration/task-runtime-projection.ts";
 import {
 	compileRulesFromText,
@@ -214,7 +215,7 @@ it("scopes rules by YAML frontmatter paths and inline scope while keeping line n
 		"  - src/**/*.ts",
 		"---",
 		"",
-		"- No any unless justified",
+		"- No inline imports",
 		"- Keep release notes factual <!-- system-one: scope=docs/**/*.md phase=completion -->",
 	].join("\n");
 	const rules = compileRulesFromText(text, ".pi/rules/ts.md");
@@ -233,40 +234,42 @@ it("scopes rules by YAML frontmatter paths and inline scope while keeping line n
 		isSystemOneConfigured: () => false,
 	});
 	expect(
-		await controller.validate("mutation", { changedFiles: [], fileContents: { "src/a.ts": "const x: any = 1;" } }),
+		await controller.validate("mutation", {
+			changedFiles: [],
+			fileContents: { "src/a.ts": 'const x = import("mod");' },
+		}),
 	).toMatchObject({ passed: true, checkedRules: 0 });
 	expect(
 		await controller.validate("mutation", {
 			changedFiles: ["docs/readme.md"],
-			fileContents: { "docs/readme.md": "const x: any = 1;" },
+			fileContents: { "docs/readme.md": 'const x = import("mod");' },
 		}),
 	).toMatchObject({ passed: true, checkedRules: 0 });
 	expect(
 		await controller.validate("mutation", {
 			changedFiles: ["src\\a.ts"],
-			fileContents: { "src\\a.ts": "const x: any = 1;" },
+			fileContents: { "src\\a.ts": 'const x = import("mod");' },
 		}),
 	).toMatchObject({ passed: false, checkedRules: 1 });
 });
 
-it("enforces built-in deterministic rules for any, secrets without echoing, and models.generated.ts", async () => {
+it("enforces simplified built-in deterministic rules for inline imports, secrets without echoing, and pattern checks", async () => {
 	const secret = ["sk", "proj", "1234567890abcdefghijklmnop"].join("-");
-	const text = [
-		"- Never use any unless proven impossible",
-		"- Never hardcode key material in source",
-		"- Never edit models.generated.ts directly",
-	].join("\n");
+	const text = ["- Never use inline import in source", "- Never hardcode key material in source"].join("\n");
 	const controller = new SemanticProjectRuleController(compileRulesFromText(text, "AGENTS.md"), {
 		getDecisionEngine: () => undefined,
 		isSystemOneConfigured: () => false,
 	});
 
-	const anyResult = await controller.validate("mutation", {
+	const importResult = await controller.validate("mutation", {
 		changedFiles: ["src/a.ts", "docs/notes.md"],
-		fileContents: { "src/a.ts": "export const v = x as any;", "docs/notes.md": "param: any" },
+		fileContents: {
+			"src/a.ts": "export const v = `" + "$" + "{import('pkg')}`;",
+			"docs/notes.md": "clean note",
+		},
 	});
-	expect(anyResult.passed).toBe(false);
-	expect(anyResult.violations.map((v) => v.targetFile)).toEqual(["src/a.ts"]);
+	expect(importResult.passed).toBe(false);
+	expect(importResult.violations.map((v) => v.targetFile)).toEqual(["src/a.ts"]);
 
 	const secretResult = await controller.validate("mutation", {
 		changedFiles: ["src/config.ts"],
@@ -278,49 +281,16 @@ it("enforces built-in deterministic rules for any, secrets without echoing, and 
 		expect(violation.explanation).not.toContain(secret);
 	}
 
-	const genResult = await controller.validate("mutation", {
-		toolName: "edit",
-		changedFiles: ["packages/ai/src/models.generated.ts"],
-	});
-	expect(genResult.passed).toBe(false);
-	expect(genResult.violations.some((v) => v.targetFile === "packages/ai/src/models.generated.ts")).toBe(true);
-	expect(
-		await controller.validate("mutation", { changedFiles: ["packages/ai/src/models.generated.ts"] }),
-	).toMatchObject({
-		passed: true,
-		violations: [],
-		doubts: expect.arrayContaining([expect.objectContaining({ cause: "undecided" })]),
-	});
-	expect(
-		await controller.validate("mutation", {
-			toolName: "edit",
-			changedFiles: ["packages/ai/src/not-models.generated.ts"],
-		}),
-	).toMatchObject({ passed: true });
 	expect(
 		await controller.validate("mutation", {
 			changedFiles: ["src/env.ts"],
 			fileContents: {
 				"src/env.ts":
-					'const p = process.env.PASSWORD;\ntype C = { password: string };\nconst password = "DATABASE_PASSWORD" in process.env ? "a" : "b";\n// password = "supersecretvalue12345";',
+					'const p = process.env.PASSWORD;\ntype C = { password: string };\nconst short = "sk-test-short";\nconst ok = "DATABASE_PASSWORD" in process.env;',
 			},
 		}),
 	).toMatchObject({ passed: true });
-	expect(
-		await controller.validate("mutation", {
-			changedFiles: ["src/types.ts"],
-			fileContents: { "src/types.ts": '// x: any\nconst s = "as any";\n/* type T = any */' },
-		}),
-	).toMatchObject({ passed: true });
-	const anyPos = await controller.validate("mutation", {
-		changedFiles: ["src/a.ts", "src/b.ts", "src/c.ts"],
-		fileContents: {
-			"src/a.ts": "export type T = any;",
-			"src/b.ts": "export type U = Array<any>;",
-			"src/c.ts": "export type V = string | any;",
-		},
-	});
-	expect(anyPos.violations.map((v) => v.targetFile)).toEqual(["src/a.ts", "src/b.ts", "src/c.ts"]);
+
 	const missingDoubt = await controller.validate("mutation", {
 		changedFiles: ["src/missing.ts"],
 		missingFiles: ["src/missing.ts"],
@@ -333,17 +303,36 @@ it("enforces built-in deterministic rules for any, secrets without echoing, and 
 		fileContents: { "src/big.ts": "export const ok = 1;" },
 	});
 	expect(truncDoubt.doubts?.some((d) => d.cause === "unavailable")).toBe(true);
-	const regenRules = compileRulesFromText("- Regenerate models.generated.ts after schema changes", "AGENTS.md");
-	expect(regenRules[0]?.owner).toBe("guidance");
-	expect(compileRulesFromText("- Never forget to regenerate models.generated.ts", "AGENTS.md")[0]?.owner).toBe(
-		"guidance",
+
+	const patternCtrl = new SemanticProjectRuleController(
+		[
+			{
+				schema_version: "1.0",
+				rule_id: "rule-no-eval",
+				source: { path: "AGENTS.md", line: 1 },
+				text: "Never call eval",
+				phase: "mutation",
+				consequence: "high",
+				owner: "deterministic",
+				enabled: true,
+				deterministic_check: { pattern: "\\beval\\s*\\(" },
+			},
+		],
+		{ getDecisionEngine: () => undefined, isSystemOneConfigured: () => false },
 	);
 	expect(
-		await new SemanticProjectRuleController(regenRules, {
-			getDecisionEngine: () => undefined,
-			isSystemOneConfigured: () => false,
-		}).validate("mutation", { toolName: "edit", changedFiles: ["packages/ai/src/models.generated.ts"] }),
-	).toMatchObject({ passed: true, violations: [] });
+		await patternCtrl.validate("mutation", {
+			changedFiles: ["src/run.ts"],
+			fileContents: { "src/run.ts": "eval('1+1')" },
+		}),
+	).toMatchObject({ passed: false, violations: [expect.objectContaining({ targetFile: "src/run.ts" })] });
+	expect(
+		await patternCtrl.validate("mutation", {
+			changedFiles: ["src/run.ts"],
+			truncatedFiles: ["src/run.ts"],
+			fileContents: { "src/run.ts": "eval('1+1')" },
+		}),
+	).toMatchObject({ passed: false, violations: [expect.objectContaining({ targetFile: "src/run.ts" })] });
 });
 
 it("loads safe .pi/rules/*.md only for explicitly admitted trusted projects and rejects symlinks and threat files", () => {
@@ -356,7 +345,7 @@ it("loads safe .pi/rules/*.md only for explicitly admitted trusted projects and 
 		writeFileSync(agentsPath, "- Standing note\n", "utf-8");
 		writeFileSync(join(rulesDir, "01-valid.md"), "---\npaths:\n  - src/**/*.ts\n---\n- No inline imports\n", "utf-8");
 		const outsideRule = join(outside, "escaped.md");
-		writeFileSync(outsideRule, "- Never edit models.generated.ts\n", "utf-8");
+		writeFileSync(outsideRule, "- Never hardcode key material\n", "utf-8");
 		let symlinkCreated = false;
 		try {
 			symlinkSync(outsideRule, join(rulesDir, "02-link.md"));
@@ -389,7 +378,7 @@ it("loads safe .pi/rules/*.md only for explicitly admitted trusted projects and 
 		}).getRules();
 		expect(trusted.map((r) => r.text)).toEqual(["Standing note", "No inline imports"]);
 		expect(trusted[1]?.scope).toEqual(["src/**/*.ts"]);
-		if (symlinkCreated) expect(trusted.some((r) => r.text.includes("models.generated.ts"))).toBe(false);
+		if (symlinkCreated) expect(trusted.some((r) => r.text.includes("hardcode key"))).toBe(false);
 
 		const rulesOnly = makeRules([], { projectContextEnabled: true, projectTrusted: true }).getRules();
 		expect(rulesOnly.map((r) => r.text)).toEqual(["No inline imports"]);
@@ -432,19 +421,19 @@ it("merges duplicate rule scopes by union, isolates scoped evidence, keeps stric
 	);
 	expect(braceRule[0]?.scope).toEqual(["src/{a,b}/*.ts"]);
 	const compoundRule = compileRulesFromText(
-		"---\npaths:\n  - packages/*/src/**\n---\n- No any unless justified",
+		"---\npaths:\n  - packages/*/src/**\n---\n- No inline imports",
 		"compound.md",
 	);
 	expect(
 		await new SemanticProjectRuleController(compoundRule, engine).validate("mutation", {
 			changedFiles: ["packages/a/b/src/x.ts"],
-			fileContents: { "packages/a/b/src/x.ts": "const x: any = 1;" },
+			fileContents: { "packages/a/b/src/x.ts": 'const x = import("m");' },
 		}),
 	).toMatchObject({ passed: true, checkedRules: 0 });
 	expect(
 		await new SemanticProjectRuleController(compoundRule, engine).validate("mutation", {
 			changedFiles: ["./packages/a/src/x.ts"],
-			fileContents: { "./packages/a/src/x.ts": "const x: any = 1;" },
+			fileContents: { "./packages/a/src/x.ts": 'const x = import("m");' },
 		}),
 	).toMatchObject({ passed: false, checkedRules: 1 });
 	const postflightDet = compileRulesFromText("## Postflight\n- Never hardcode key material", "AGENTS.md");
@@ -456,15 +445,15 @@ it("merges duplicate rule scopes by union, isolates scoped evidence, keeps stric
 		}),
 	).toMatchObject({ passed: false, verificationRequired: true });
 
-	const exactFileRule = compileRulesFromText("---\npaths:\n  - src/foo.ts\n---\n- No any unless justified", "r.md");
+	const exactFileRule = compileRulesFromText("---\npaths:\n  - src/foo.ts\n---\n- No inline imports", "r.md");
 	expect(
 		await new SemanticProjectRuleController(exactFileRule, engine).validate("mutation", {
 			changedFiles: ["src/foo.ts.bak"],
-			fileContents: { "src/foo.ts.bak": "const x: any = 1;" },
+			fileContents: { "src/foo.ts.bak": 'const x = import("m");' },
 		}),
 	).toMatchObject({ passed: true, checkedRules: 0 });
 
-	const medDet = compileRulesFromText("---\npaths:\n  - src/**/*.ts\n---\n- Avoid any unless needed", "det.md")[0]!;
+	const medDet = compileRulesFromText("---\npaths:\n  - src/**/*.ts\n---\n- Avoid inline import", "det.md")[0]!;
 	const critSem = compileRulesFromText(
 		"- Keep docs safe <!-- system-one: scope=docs/**/*.md phase=mutation consequence=critical -->",
 		"sem.md",
@@ -477,10 +466,10 @@ it("merges duplicate rule scopes by union, isolates scoped evidence, keeps stric
 		isSystemOneConfigured: () => true,
 	}).validate("mutation", {
 		changedFiles: ["src/a.ts", "docs/guide.md"],
-		fileContents: { "src/a.ts": "const x: any = 1;", "docs/guide.md": "guide" },
+		fileContents: { "src/a.ts": 'const x = import("m");', "docs/guide.md": "guide" },
 		boundedDiffEvidence: {
 			filesAfterChange: [
-				{ path: "src/a.ts", content: "const x: any = 1;" },
+				{ path: "src/a.ts", content: 'const x = import("m");' },
 				{ path: "docs/guide.md", content: "guide" },
 			],
 		},
@@ -495,12 +484,12 @@ it("merges duplicate rule scopes by union, isolates scoped evidence, keeps stric
 	expect(mixed.violations.some((v) => v.ruleId === medDet.rule_id)).toBe(true);
 });
 
-it("handles Round 3 regressions: completion disk evidence, dotted scopes, counted diffs, multiline secrets, object literals, clauses, and proof projection", async () => {
+it("handles Round 3 regressions: completion disk evidence, dotted scopes, counted diffs, and proof projection", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-r4b-rules-"));
 	try {
 		mkdirSync(join(dir, "src"), { recursive: true });
 		writeFileSync(join(dir, "src", "clean.ts"), "export const ok = 1;\n", "utf-8");
-		writeFileSync(join(dir, "src", "bad.ts"), "export const bad: any = 1;\n", "utf-8");
+		writeFileSync(join(dir, "src", "bad.ts"), 'export const bad = import("m");\n', "utf-8");
 		const makeSession = (text: string) =>
 			new SessionProjectRules({
 				cwd: dir,
@@ -510,7 +499,7 @@ it("handles Round 3 regressions: completion disk evidence, dotted scopes, counte
 				getDecisionEngine: () => undefined,
 				recordRepairWork: vi.fn(),
 			});
-		const completionRules = makeSession("## Completion\n- Never use any unless proven impossible");
+		const completionRules = makeSession("## Completion\n- Never use inline import");
 		expect(
 			await completionRules.validateCompletion({ objectiveId: "o", cwd: dir, changedFiles: ["src/clean.ts"] }),
 		).toMatchObject({ passed: true, violations: [] });
@@ -525,19 +514,19 @@ it("handles Round 3 regressions: completion disk evidence, dotted scopes, counte
 	}
 
 	const engine = { getDecisionEngine: () => undefined, isSystemOneConfigured: () => false };
-	const dottedRule = compileRulesFromText(
-		"---\npaths: './src/**'\n---\n- No any unless justified",
-		".pi/rules/dot.md",
-	);
+	const dottedRule = compileRulesFromText("---\npaths: './src/**'\n---\n- No inline import", ".pi/rules/dot.md");
 	const dottedCtrl = new SemanticProjectRuleController(dottedRule, engine);
 	for (const f of ["./src/a.ts", "src/a.ts"]) {
 		expect(
-			await dottedCtrl.validate("mutation", { changedFiles: [f], fileContents: { [f]: "const x: any = 1;" } }),
+			await dottedCtrl.validate("mutation", {
+				changedFiles: [f],
+				fileContents: { [f]: 'const x = import("m");' },
+			}),
 		).toMatchObject({ passed: false, checkedRules: 1 });
 	}
 
-	const anyCtrl = new SemanticProjectRuleController(
-		compileRulesFromText("- Never use any unless justified\n- Never hardcode key material", "AGENTS.md"),
+	const detCtrl = new SemanticProjectRuleController(
+		compileRulesFromText("- Never use inline import\n- Never hardcode key material", "AGENTS.md"),
 		engine,
 	);
 	const trickyDiff = [
@@ -546,14 +535,14 @@ it("handles Round 3 regressions: completion disk evidence, dotted scopes, counte
 		"@@ -1,1 +1,3 @@",
 		" const a = 1;",
 		"+++ counter;",
-		"+type T = any;",
+		'+const m = import("m");',
 	].join("\n");
-	expect(await anyCtrl.validate("mutation", { changedFiles: ["src/a.ts"], diffContent: trickyDiff })).toMatchObject({
+	expect(await detCtrl.validate("mutation", { changedFiles: ["src/a.ts"], diffContent: trickyDiff })).toMatchObject({
 		passed: false,
 		violations: [expect.objectContaining({ targetFile: "src/a.ts" })],
 	});
 	expect(
-		await anyCtrl.validate("mutation", {
+		await detCtrl.validate("mutation", {
 			changedFiles: ["src/a.ts"],
 			diffContent: "--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,3 @@\n const a = 1;",
 		}),
@@ -565,45 +554,10 @@ it("handles Round 3 regressions: completion disk evidence, dotted scopes, counte
 	expect(
 		compileRulesFromText("---\n\npaths:\n  - src/**/*.ts\n- Unterminated after blank\n", ".pi/rules/u.md"),
 	).toEqual([]);
-	expect(compileRulesFromText("---\n# Heading\n- Ordinary note\n", ".pi/rules/hr2.md")).toHaveLength(1);
-
 	expect(
-		await anyCtrl.validate("mutation", {
-			changedFiles: ["src/env.ts"],
-			fileContents: {
-				"src/env.ts": 'const password = "DATABASE_PASSWORD"\n  in process.env ? "a" : "b";',
-			},
-		}),
-	).toMatchObject({ passed: true, violations: [] });
-	expect(
-		await anyCtrl.validate("mutation", {
-			changedFiles: ["src/comment.ts"],
-			fileContents: {
-				"src/comment.ts": '/*\n * const password = "supersecretvalue12345";\n */\nexport const ok = 1;\n',
-			},
-			diffContent:
-				'--- src/comment.ts\n+++ src/comment.ts\n@@ -1,3 +1,4 @@\n /*\n * const password = "supersecretvalue12345";\n+ * extra comment\n */',
-		}),
-	).toMatchObject({ passed: true, violations: [] });
-
-	expect(
-		await anyCtrl.validate("mutation", {
-			changedFiles: ["src/obj.ts"],
-			fileContents: { "src/obj.ts": "const obj = { value: any };" },
-		}),
-	).toMatchObject({ passed: true, violations: [] });
-	expect(
-		await anyCtrl.validate("mutation", {
-			changedFiles: ["src/alias.ts"],
-			fileContents: { "src/alias.ts": "type T =\n  any;" },
-			diffContent: "--- src/alias.ts\n+++ src/alias.ts\n@@ -1,2 +1,2 @@\n type T =\n-  unknown;\n+  any;",
-		}),
-	).toMatchObject({ passed: false, violations: [expect.objectContaining({ targetFile: "src/alias.ts" })] });
-
-	expect(
-		compileRulesFromText("- Never edit schema.ts. Regenerate models.generated.ts instead.", "AGENTS.md")[0]?.owner,
-	).toBe("guidance");
-	expect(compileRulesFromText("- Never hand-edit models.generated.ts", "AGENTS.md")[0]?.owner).toBe("deterministic");
+		compileRulesFromText("---\n# Source rules\npaths: src/**\n- Never hardcode key material", ".pi/rules/m6.md"),
+	).toEqual([]);
+	expect(compileRulesFromText("---\n# Heading\n- Never hardcode key material\n", ".pi/rules/hr2.md")).toHaveLength(1);
 
 	const scopedSem = compileRulesFromText(
 		"- Verify proof <!-- system-one: scope=src/**/*.ts phase=completion -->",
@@ -620,6 +574,10 @@ it("handles Round 3 regressions: completion disk evidence, dotted scopes, counte
 		boundedDiffEvidence: {
 			objectiveId: "o",
 			verificationMatrix: { checks: ["typecheck"] },
+			acceptanceEvidence: [
+				{ path: "src/a.ts", summary: "src ok" },
+				{ path: "docs/b.md", summary: "doc ok" },
+			],
 			artifacts: [
 				{ path: "src/a.ts", kind: "code" },
 				{ path: "docs/b.md", kind: "doc" },
@@ -633,15 +591,320 @@ it("handles Round 3 regressions: completion disk evidence, dotted scopes, counte
 			},
 		},
 	});
-	expect(evaluate.mock.calls[0]?.[1]).toMatchObject({
-		change: {
-			objectiveId: "o",
-			verificationMatrix: { checks: ["typecheck"] },
-			artifacts: [{ path: "src/a.ts", kind: "code" }],
-			deliveryCandidate: {
-				ownedPaths: ["src/a.ts"],
-				ownedDigests: [{ path: "src/a.ts", digest: "aaa" }],
-			},
+	const judgedState = evaluate.mock.calls[0]?.[1] as { change: Record<string, unknown> };
+	expect(judgedState.change).not.toHaveProperty("verificationMatrix");
+	expect(judgedState.change).toMatchObject({
+		objectiveId: "o",
+		acceptanceEvidence: [{ path: "src/a.ts", summary: "src ok" }],
+		artifacts: [{ path: "src/a.ts", kind: "code" }],
+		deliveryCandidate: {
+			ownedPaths: ["src/a.ts"],
+			ownedDigests: [{ path: "src/a.ts", digest: "aaa" }],
 		},
 	});
+});
+
+it("uses observedMutationPaths for postflight and completion rule checks even when ownership is blocked (H3)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r5b-h3-"));
+	try {
+		mkdirSync(join(dir, "src"), { recursive: true });
+		writeFileSync(join(dir, "src", "bad.ts"), 'export const x = import("mod");\n', "utf-8");
+		const ledger = new ObjectiveMutationLedger();
+		ledger.recordOwnedWrite("o", dir, "src/bad.ts");
+		ledger.markShellUnsafe("o");
+		expect(ledger.provenOwnedPaths("o")).toEqual([]);
+		expect(ledger.writtenPaths("o")).toEqual(["src/bad.ts"]);
+
+		const makeController = (route: "retrieve" | "completion_candidate") => {
+			const runtime = emptyProjection();
+			const now = "2026-11-26T12:00:00.000Z";
+			runtime.objectives = {
+				o: {
+					objective: {
+						schemaVersion: 1,
+						objectiveId: "o",
+						title: "H3",
+						description: "H3",
+						status: "active",
+						constraints: [],
+						acceptanceCriteria: [],
+						riskBudget: {},
+						createdAt: now,
+						updatedAt: now,
+					},
+					taskIds: [],
+					evidence: [],
+				},
+			};
+			const ensureRepairTasks = vi.fn(async () => {});
+			const rules = new SessionProjectRules({
+				cwd: dir,
+				getTrustedRuleSources: () => [
+					{
+						path: "AGENTS.md",
+						content: "## Postflight\n- Never use inline import\n## Completion\n- Never use inline import",
+					},
+				],
+				getOwnerRulePolicies: () => [],
+				isSystemOneConfigured: () => false,
+				getDecisionEngine: () => undefined,
+				recordRepairWork: vi.fn(),
+			});
+			const controller = new ObjectiveExecutionController({
+				repoRoot: dir,
+				runtime: { reconcileObjective: async () => runtime, ensureRepairTasks, getArtifacts: () => [] },
+				rootExecutor: { execute: async () => {} },
+				attributedMutationPaths: () => ledger.provenOwnedPaths("o"),
+				observedMutationPaths: () => ledger.writtenPaths("o"),
+				projectRules: rules,
+			});
+			vi.spyOn(controller, "evaluateRouteOnce").mockResolvedValue({
+				schema_version: "1.0",
+				cycle_id: "c",
+				objective_id: "o",
+				route,
+				reason_codes: [],
+			});
+			return { controller, ensureRepairTasks };
+		};
+
+		const postflightRun = makeController("retrieve");
+		await postflightRun.controller.runCycles("o", 1);
+		expect(postflightRun.ensureRepairTasks).toHaveBeenCalledTimes(1);
+
+		const completionRun = makeController("completion_candidate");
+		await completionRun.controller.runCycles("o", 1);
+		expect(completionRun.ensureRepairTasks).toHaveBeenCalledTimes(1);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("enforces ruleAuthority across all four states during task postflight (H4)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r5b-h4-"));
+	try {
+		mkdirSync(join(dir, "src"), { recursive: true });
+		writeFileSync(join(dir, "src", "bad.ts"), 'export const x = import("mod");\n', "utf-8");
+
+		for (const authority of ["user", "ask", "written", "unset"] as const) {
+			const runtime = emptyProjection();
+			const now = "2026-11-26T12:00:00.000Z";
+			runtime.objectives = {
+				o: {
+					objective: {
+						schemaVersion: 1,
+						objectiveId: "o",
+						title: "H4",
+						description: "H4",
+						status: "active",
+						constraints: [],
+						acceptanceCriteria: [],
+						riskBudget: {},
+						createdAt: now,
+						updatedAt: now,
+					},
+					taskIds: [],
+					evidence: [],
+				},
+			};
+			const noteControlDirective = vi.fn();
+			const ensureRepairTasks = vi.fn(async () => {});
+			const rules = new SessionProjectRules({
+				cwd: dir,
+				getTrustedRuleSources: () => [{ path: "AGENTS.md", content: "## Postflight\n- Never use inline import" }],
+				getOwnerRulePolicies: () => [],
+				isSystemOneConfigured: () => false,
+				getDecisionEngine: () => undefined,
+				recordRepairWork: vi.fn(),
+			});
+			const validateSpy = vi.spyOn(rules, "validateTaskPostflight");
+			const controller = new ObjectiveExecutionController({
+				repoRoot: dir,
+				runtime: { reconcileObjective: async () => runtime, ensureRepairTasks, getArtifacts: () => [] },
+				rootExecutor: { execute: async () => {} },
+				systemOne: { noteControlDirective },
+				observedMutationPaths: () => ["src/bad.ts"],
+				ruleAuthority: () => authority,
+				projectRules: rules,
+			});
+			vi.spyOn(controller, "evaluateRouteOnce").mockResolvedValue({
+				schema_version: "1.0",
+				cycle_id: "c",
+				objective_id: "o",
+				route: "retrieve",
+				reason_codes: [],
+			});
+			await controller.runCycles("o", 1);
+
+			if (authority === "user") {
+				expect(validateSpy).not.toHaveBeenCalled();
+				expect(noteControlDirective).not.toHaveBeenCalled();
+				expect(ensureRepairTasks).not.toHaveBeenCalled();
+			} else if (authority === "ask") {
+				expect(validateSpy).toHaveBeenCalledWith(expect.anything(), { record: false });
+				expect(noteControlDirective).toHaveBeenCalledTimes(1);
+				expect(ensureRepairTasks).not.toHaveBeenCalled();
+				expect(rules.getQueuedRepairWork()).toEqual([]);
+			} else {
+				expect(validateSpy).toHaveBeenCalledWith(expect.anything(), { record: true });
+				expect(noteControlDirective).not.toHaveBeenCalled();
+				expect(ensureRepairTasks).toHaveBeenCalledTimes(1);
+				expect(rules.getQueuedRepairWork()).toHaveLength(1);
+			}
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("checks retained prefixes and streams >32 KiB files for deterministic rules (H5, M2)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r5b-stream-"));
+	const secret = ["sk", "proj", "1234567890abcdefghijklmnop"].join("-");
+	try {
+		mkdirSync(join(dir, "src"), { recursive: true });
+		const pad = "export const line = 'safe';\n".repeat(1600);
+		writeFileSync(join(dir, "src", "head-secret.ts"), `export const k = "${secret}";\n${pad}`, "utf-8");
+		writeFileSync(join(dir, "src", "clean-big.ts"), pad, "utf-8");
+		writeFileSync(join(dir, "src", "tail-secret.ts"), `${pad}export const k = "${secret}";\n`, "utf-8");
+		const boundaryPad = " ".repeat(65536 - 4);
+		writeFileSync(join(dir, "src", "boundary-import.ts"), `${boundaryPad}import("pkg");\n`, "utf-8");
+
+		const rules = new SessionProjectRules({
+			cwd: dir,
+			getTrustedRuleSources: () => [
+				{
+					path: "AGENTS.md",
+					content:
+						"## Mutation\n- Never hardcode key material\n- Never use inline import\n## Completion\n- Never hardcode key material\n- Never use inline import",
+				},
+			],
+			getOwnerRulePolicies: () => [],
+			isSystemOneConfigured: () => false,
+			getDecisionEngine: () => undefined,
+			recordRepairWork: vi.fn(),
+		});
+
+		const headRes = await rules.validateMutation({ toolName: "write", changedFiles: ["src/head-secret.ts"] });
+		expect(headRes.passed).toBe(false);
+		expect(headRes.violations[0]?.explanation).not.toContain(secret);
+
+		const cleanRes = await rules.validateCompletion({
+			objectiveId: "o",
+			cwd: dir,
+			changedFiles: ["src/clean-big.ts"],
+		});
+		expect(cleanRes).toMatchObject({ passed: true, violations: [] });
+		expect(cleanRes.doubts ?? []).toEqual([]);
+
+		const tailRes = await rules.validateCompletion({
+			objectiveId: "o",
+			cwd: dir,
+			changedFiles: ["src/tail-secret.ts"],
+		});
+		expect(tailRes.passed).toBe(false);
+		expect(tailRes.violations[0]?.explanation).not.toContain(secret);
+
+		const boundaryRes = await rules.validateCompletion({
+			objectiveId: "o",
+			cwd: dir,
+			changedFiles: ["src/boundary-import.ts"],
+		});
+		expect(boundaryRes.passed).toBe(false);
+		expect(boundaryRes.violations.some((v) => v.targetFile === "src/boundary-import.ts")).toBe(true);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("invalidates excess hunk lines and malformed later headers and enforces strict scoped evidence isolation (M3, M4, M5)", async () => {
+	const detCtrl = new SemanticProjectRuleController(compileRulesFromText("- Never use inline import", "AGENTS.md"), {
+		getDecisionEngine: () => undefined,
+		isSystemOneConfigured: () => false,
+	});
+	const excessHunkDiff = [
+		"--- src/a.ts",
+		"+++ src/a.ts",
+		"@@ -1,1 +1,1 @@",
+		"-const a = 1;",
+		"+const a = 2;",
+		"+const extra = 3;",
+	].join("\n");
+	expect(
+		await detCtrl.validate("mutation", { changedFiles: ["src/a.ts"], diffContent: excessHunkDiff }),
+	).toMatchObject({
+		passed: true,
+		doubts: expect.arrayContaining([expect.objectContaining({ cause: "unavailable" })]),
+	});
+
+	const malformedHeaderDiff = [
+		"--- src/a.ts",
+		"+++ src/a.ts",
+		"@@ -1,1 +1,1 @@",
+		"-const a = 1;",
+		"+const a = 2;",
+		"@@ -2",
+	].join("\n");
+	expect(
+		await detCtrl.validate("mutation", { changedFiles: ["src/a.ts"], diffContent: malformedHeaderDiff }),
+	).toMatchObject({
+		passed: true,
+		doubts: expect.arrayContaining([expect.objectContaining({ cause: "unavailable" })]),
+	});
+
+	const scopedRule = compileRulesFromText(
+		"- Keep source clean <!-- system-one: scope=src/**/*.ts phase=completion -->",
+		".pi/rules/src.md",
+	);
+	const evaluate = vi.fn(async (_program: unknown, state: Record<string, unknown>) => ({
+		answers: Object.fromEntries((state.rules as { id: string }[]).map(({ id }) => [`violate::${id}`, { noul: 0 }])),
+	}));
+	const semCtrl = new SemanticProjectRuleController(scopedRule, {
+		getDecisionEngine: () => ({ evaluate }),
+		isSystemOneConfigured: () => true,
+	});
+
+	const invalidDiffSem = await semCtrl.validate("completion", {
+		changedFiles: ["src/a.ts"],
+		diffContent: malformedHeaderDiff,
+		boundedDiffEvidence: malformedHeaderDiff,
+	});
+	expect(evaluate).not.toHaveBeenCalled();
+	expect(invalidDiffSem.doubts?.some((d) => d.cause === "unavailable")).toBe(true);
+
+	const mapRes = await semCtrl.validate("completion", {
+		changedFiles: ["src/a.ts", "docs/b.md"],
+		boundedDiffEvidence: { "src/a.ts": "export const a = 1;", "docs/b.md": "# doc" },
+	});
+	expect(mapRes.passed).toBe(true);
+	expect(evaluate).toHaveBeenCalledTimes(1);
+	expect(evaluate.mock.calls[0]?.[1]).toMatchObject({
+		change: { filesAfterChange: [{ path: "src/a.ts", content: "export const a = 1;" }] },
+	});
+
+	evaluate.mockClear();
+	await semCtrl.validate("completion", {
+		changedFiles: ["src/a.ts", "docs/b.md"],
+		fileContents: { "src/a.ts": "export const snapshot = true;" },
+		boundedDiffEvidence: {
+			objectiveId: "o",
+			verificationMatrix: [{ paths: ["docs/b.md"], summary: "doc only" }],
+			acceptanceEvidence: [{ path: "docs/b.md", summary: "doc review" }],
+		},
+	});
+	expect(evaluate).toHaveBeenCalledTimes(1);
+	const fallbackChange = (evaluate.mock.calls[0]?.[1] as { change: Record<string, unknown> } | undefined)?.change;
+	expect(fallbackChange).toBeDefined();
+	expect(fallbackChange).not.toHaveProperty("verificationMatrix");
+	expect(fallbackChange).not.toHaveProperty("acceptanceEvidence");
+	expect(fallbackChange).toMatchObject({
+		filesAfterChange: [{ path: "src/a.ts", content: "export const snapshot = true;" }],
+	});
+
+	evaluate.mockClear();
+	const metaOnly = await semCtrl.validate("completion", {
+		changedFiles: ["src/a.ts"],
+		boundedDiffEvidence: { objectiveId: "o", evidenceRevision: 2, limitations: [] },
+	});
+	expect(evaluate).not.toHaveBeenCalled();
+	expect(metaOnly.doubts?.some((d) => d.cause === "unavailable")).toBe(true);
 });

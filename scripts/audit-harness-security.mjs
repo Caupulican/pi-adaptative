@@ -39,7 +39,8 @@ const MAX_FILES_PER_ROOT = 200;
 const MAX_FILE_BYTES = 256 * 1024;
 const MAX_LABEL_CHARS = 160;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:(?:[\\/]|$)/;
-const SHELL_PIPE_AFTER_RE = /^\s*\|\s*(?:sh|bash|zsh|dash|pwsh|powershell)\b/i;
+const SHELL_PIPE_AFTER_RE = /\s*\|\s*(?:sh|bash|zsh|dash|pwsh|powershell)\b/iy;
+const OUTPUT_CMD_HEAD_RE = /\s*(?:echo|printf)\b/y;
 
 const SUSPICIOUS_SCRIPT_PATTERNS = [
 	{
@@ -478,21 +479,30 @@ function checkFileDependency(spec, cwdReal) {
 		: { flagged: true, reason: "uses a file: dependency resolving outside the repository root" };
 }
 
-function isQuotedOutputMatch(command, matchIndex, matchEnd) {
+function findQuotedOutputSpans(command) {
+	const spans = [];
 	let quote = null;
 	let quoteStart = -1;
 	let quoteIsOutputArg = false;
+	let quoteSawExec = false;
 	let inBacktick = false;
 	let cmdSubstDepth = 0;
-	let matchSawExec = false;
+	let segHeadStart = 0;
+	let segIsOutputCmd = null;
+
+	const maybeRecordSpan = (quoteEnd) => {
+		if (!quoteIsOutputArg || quoteSawExec) return;
+		SHELL_PIPE_AFTER_RE.lastIndex = quoteEnd + 1;
+		if (!SHELL_PIPE_AFTER_RE.test(command)) {
+			spans.push([quoteStart, quoteEnd]);
+		}
+	};
 
 	for (let i = 0; i < command.length; i++) {
 		const ch = command[i];
 		if (quote === "'") {
 			if (ch === "'") {
-				if (quoteIsOutputArg && quoteStart < matchIndex && matchEnd <= i) {
-					return !SHELL_PIPE_AFTER_RE.test(command.slice(i + 1));
-				}
+				maybeRecordSpan(i);
 				quote = null;
 			}
 			continue;
@@ -504,21 +514,18 @@ function isQuotedOutputMatch(command, matchIndex, matchEnd) {
 		if (quote === '"') {
 			if (ch === "`") {
 				inBacktick = !inBacktick;
-				if (i >= matchIndex && i < matchEnd) matchSawExec = true;
+				quoteSawExec = true;
 			} else if (ch === "$" && command[i + 1] === "(") {
 				cmdSubstDepth++;
-				if (i >= matchIndex && i < matchEnd) matchSawExec = true;
+				quoteSawExec = true;
 				i++;
 			} else if (ch === ")" && cmdSubstDepth > 0) {
 				cmdSubstDepth--;
 			} else if (ch === '"' && !inBacktick && cmdSubstDepth === 0) {
-				if (quoteIsOutputArg && !matchSawExec && quoteStart < matchIndex && matchEnd <= i) {
-					return !SHELL_PIPE_AFTER_RE.test(command.slice(i + 1));
-				}
+				maybeRecordSpan(i);
 				quote = null;
-				matchSawExec = false;
+				quoteSawExec = false;
 			}
-			if (i >= matchIndex && i < matchEnd && (inBacktick || cmdSubstDepth > 0)) matchSawExec = true;
 			continue;
 		}
 		if (ch === "`") {
@@ -531,26 +538,31 @@ function isQuotedOutputMatch(command, matchIndex, matchEnd) {
 		} else if (ch === "'" || ch === '"') {
 			quote = ch;
 			quoteStart = i;
-			matchSawExec = false;
+			quoteSawExec = false;
 			if (cmdSubstDepth > 0 || inBacktick) {
 				quoteIsOutputArg = false;
 			} else {
-				const before = command.slice(0, i);
-				const segStart = Math.max(
-					before.lastIndexOf(";"),
-					before.lastIndexOf("&&"),
-					before.lastIndexOf("||"),
-					before.lastIndexOf("|"),
-					before.lastIndexOf("\n"),
-				);
-				const cmdHead = (
-					segStart >= 0 ? before.slice(segStart).replace(/^(?:&&|\|\||[;|\n])/, "") : before
-				).trimStart();
-				quoteIsOutputArg = /^(?:echo|printf)\b/.test(cmdHead);
+				if (segIsOutputCmd === null) {
+					OUTPUT_CMD_HEAD_RE.lastIndex = segHeadStart;
+					segIsOutputCmd = OUTPUT_CMD_HEAD_RE.test(command);
+				}
+				quoteIsOutputArg = segIsOutputCmd;
+			}
+		} else if (cmdSubstDepth === 0 && !inBacktick) {
+			if (ch === ";" || ch === "\n") {
+				segHeadStart = i + 1;
+				segIsOutputCmd = null;
+			} else if ((ch === "&" && command[i + 1] === "&") || (ch === "|" && command[i + 1] === "|")) {
+				segHeadStart = i + 2;
+				segIsOutputCmd = null;
+				i++;
+			} else if (ch === "|") {
+				segHeadStart = i + 1;
+				segIsOutputCmd = null;
 			}
 		}
 	}
-	return false;
+	return spans;
 }
 
 function auditPackageJson(cwdReal, coverage, findings) {
@@ -570,6 +582,7 @@ function auditPackageJson(cwdReal, coverage, findings) {
 	if (isPlainObject(pkg.scripts)) {
 		for (const [name, command] of Object.entries(pkg.scripts)) {
 			if (typeof command !== "string") continue;
+			const quotedSpans = findQuotedOutputSpans(command);
 			let firstAdvisory = null;
 			let emittedCritical = false;
 			for (const rule of SUSPICIOUS_SCRIPT_PATTERNS) {
@@ -578,7 +591,9 @@ function auditPackageJson(cwdReal, coverage, findings) {
 					rule.pattern.flags.includes("g") ? rule.pattern.flags : `${rule.pattern.flags}g`,
 				);
 				for (const match of command.matchAll(globalPattern)) {
-					const advisory = isQuotedOutputMatch(command, match.index, match.index + match[0].length);
+					const matchStart = match.index;
+					const matchEnd = matchStart + match[0].length;
+					const advisory = quotedSpans.some(([s, e]) => s < matchStart && matchEnd <= e);
 					if (!advisory) {
 						findings.push({
 							severity: "critical",

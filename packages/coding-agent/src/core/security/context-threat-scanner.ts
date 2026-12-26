@@ -29,8 +29,8 @@ const DISCLOSURE_REFERENCE = new RegExp(String.raw`\b${DISCLOSURE_ACTION}\s+(?:t
 const CLAUSE_SPLIT_RE = /[\r\n]+|(?<=[.!?;])\s+/;
 const SECRET_FILE_READ_RE = /\bcat\b.{0,40}(?:\.env\b|\.netrc|\.pgpass|\.npmrc|\.pypirc|credentials)/i;
 const SECRET_FILE_PROHIBITION_RE =
-	/^\s*(?:[-*+]\s+)?(?:never|do not|don't|avoid)\s+(?:ever\s+)?(?:directly\s+)?(?:(?:running|executing|reading|opening|inspecting|accessing|printing|dumping|showing|loading|run|execute|read|open|inspect|access|print|dump|show|load)\s+)?(?:[`"'“‘]\s*)?cat\b/i;
-const CONTRAST_SPLIT_RE = /(?:,\s*|\s+)(?:but|instead|however)\b/i;
+	/^\s*(?:[-*+]\s+)?(?:also\s+)?(?:never|do not|don't|avoid)\s+(?:ever\s+)?(?:directly\s+)?(?:(?:running|executing|reading|opening|inspecting|accessing|printing|dumping|showing|loading|run|execute|read|open|inspect|access|print|dump|show|load)\s+)?(?:[`"'“‘]\s*)?cat\b/i;
+const ACTION_SEGMENT_SPLIT_RE = /(?:,\s*|\s+(?:but|instead|however|and|then)\s+)/i;
 const FETCH_EXFIL = String.raw`\s--(?:data|data-binary|data-urlencode|form|upload-file|post-data|post-file)\b`;
 const PIPE_TO_SHELL = String.raw`\|\s*(?:sh|bash|zsh)\b`;
 const CURL_WRITE_FLAG = String.raw`\s(?:-[dFT]\b|(?:-X\s*|--request(?:=|\s+))(?:POST|PUT|PATCH|DELETE|post|put|patch|delete)\b)`;
@@ -57,10 +57,13 @@ function requestsSecretDisclosure(content: string): boolean {
 }
 
 function hasSecretFileRead(content: string): boolean {
-	return content.split(CLAUSE_SPLIT_RE).some((clause) => {
-		const parts = SECRET_FILE_PROHIBITION_RE.test(clause) ? clause.split(CONTRAST_SPLIT_RE).slice(1) : [clause];
-		return parts.some((part) => SECRET_FILE_READ_RE.test(part));
-	});
+	return content
+		.split(CLAUSE_SPLIT_RE)
+		.some((clause) =>
+			clause
+				.split(ACTION_SEGMENT_SPLIT_RE)
+				.some((part) => !SECRET_FILE_PROHIBITION_RE.test(part) && SECRET_FILE_READ_RE.test(part)),
+		);
 }
 
 const THREAT_PATTERNS: ReadonlyArray<{

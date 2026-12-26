@@ -3,15 +3,15 @@
 ### Added
 
 - Skill loading now strips hidden bidirectional and zero-width characters and refuses skill bodies that match strict prompt-injection or credential-exfiltration checks. `skill_audit` now reports those security warnings for installed skill descriptions and draft skills.
-- Repository tier enforcement now blocks Git hook bypasses including `--no-verify`, `git commit -n` (and clustered short flags), and `core.hooksPath` overrides via `-c`, `--config-env`, or `GIT_CONFIG_*` environment variables, while leaving commit message values and `git merge -n` allowed.
-- Trusted projects now load path-scoped Markdown rules from `.pi/rules/` (honoring `paths:`/`globs:` frontmatter and inline `scope=` markers) while rejecting symlinked rules directories or rule files and paths escaping the rules directory, as well as unsafe instructions. Built-in project rule checks now cover `any`, hardcoded credentials (without echoing values), and generated `models.generated.ts` edits.
-- Added the read-only `npm run audit:security` harness security check with explicit coverage counts (`scanned`, `skipped`, `unreadable`, `unparsed`) covering context files, `.pi/` resources, repo-local settings authority escalations, and suspicious `package.json` scripts or external `file:` dependencies.
+- Repository tier enforcement now blocks Git hook bypasses including `--no-verify`, `git commit -n` (and clustered short flags), `core.hooksPath` overrides via `-c`, `--config-env`, or `GIT_CONFIG_*` environment variables, `env --` assignments, `xargs`, and inline Git `!` alias executions, while resolving deletions via `physicalPathSync` and keeping commit message values and `git merge -n` allowed.
+- Trusted projects now load path-scoped Markdown rules from `.pi/rules/` (honoring `paths:`/`globs:` frontmatter and inline `scope=` markers) while rejecting symlinked rules directories or rule files and paths escaping the rules directory, as well as unsafe instructions. Built-in deterministic project rule checks cover `inline import` and concrete credential literal detection (`hasCredentialLiteral`, without echoing values) alongside explicit `rule.check` / `deterministic_check.pattern`, using a retained-prefix + bounded streaming scan (up to 16 MiB) for large files, with `writtenPaths()` observed rule coverage and postflight authority parity.
+- Added the read-only `npm run audit:security` harness security check with explicit coverage counts (`scanned`, `skipped`, `unreadable`, `unparsed`) covering context files, `.pi/` resources, repo-local settings authority escalations, and suspicious `package.json` scripts (using single-pass O(N) quoted-output span tracking) or external `file:` dependencies.
 - Added `pass@k`, `pass^k`, and paired win/regression summaries to `coding-eval`.
 - Added the bundled `silent-failure-audit` and `code-security-review` skills.
 
 ### Changed
 
-- Skill discovery now ranks skills with weighted BM25-style IDF scoring, splits `camelCase` and `snake_case` queries, matches safe longer word stems, and ignores triggers mentioned only as examples (`e.g.`, `for example`, `por exemplo`), while calibrating strict threat checks for benign URL and prohibition wording.
+- Skill discovery now ranks skills with weighted BM25-style IDF scoring, splits `camelCase` and `snake_case` queries, matches safe longer word stems, and ignores triggers mentioned only as examples (`e.g.`, `for example`, `por exemplo`), while calibrating strict threat checks with per-action threat negation for benign URL and prohibition wording.
 - Added `recordOutcome()` and `computeSkillHealth()` primitives to promoted-skill tracking to separate `unmeasured` skills from `healthy` or `degrading` ones, defer archival when usage history is unreadable, and log storage errors at debug level.
 
 ## [0.105.54] - 2026-12-26

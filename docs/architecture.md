@@ -316,7 +316,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 |---|---|---|
 | `agent-session-agent-hooks.ts` | no | Hooks the session installs on its agent once, at construction: the provider request options (the text tool-call protocol and its temperature), the request reasoning resolver (lane custody, host turn reasoning and the cost ceiling), and the tool-argument validation observer. |
 | `agent-session-background-tasks.ts` | no | Construction of the session's background tool-task controller, extracted from the session coordinator (decomposition ratchet: the coordinator only wires, its line ceiling only moves down). |
-| `agent-session-composition.ts` | no | Factory builders for the session coordinator's operator projection, worker supervision, project rules, adaptive-runtime attachment, context-composition dashboard report, and toolkit execution. |
+| `agent-session-composition.ts` | no | Factory builders for session projection, supervision, project rules, adaptive runtime, context report, and toolkit. |
 | `agent-session-contracts.ts` | no | (no header comment) |
 | `agent-session-delegation-facade.ts` | no | Thin query, snapshot, and delegation facade base class for {@link AgentSession}. |
 | `agent-session-events.ts` | no | Agent-event routing for the session coordinator: the handler every agent event reaches (extension delivery, persistence, the routed-turn flush, reflection and goal hooks, and the end-of-run cleanups), the bridge that fires each event into the extension runner, and the warning emitter the coordinator's observers share. |
@@ -358,7 +358,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `session-runtime-admission-controller.ts` | no | Adapts session lifetime and resource mutation to the shared runtime generation admission owner. |
 | `session-system-prompt-controller.ts` | no | (no header comment) |
 | `session-unsettled-ladder-controller.ts` | no | Post-turn answer claim verification, owner and worker unsettled-item queues, owner follow-up recording, and goal-completion owner decisions. |
-| `tool-gate-controller.ts` | no | Agent tool-call gate: model-router escalation, autonomy gating, extension tool hooks, and the untrusted-content output boundary. |
+| `tool-gate-controller.ts` | no | Agent tool-call gate: router escalation, autonomy/edge/System One gates, extension hooks, and untrusted output fencing (`beforeToolCall`/`afterToolCall`). |
 | `tool-protocol-controller.ts` | no | (no header comment) |
 
 46 modules, 2 with a test file of the same name.

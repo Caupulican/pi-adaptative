@@ -1,5 +1,5 @@
 /** Root semantic project-rule wiring for a live session (GOVERNANCE_LIVE_PATHS.md, RCG-041..043, RCG-046). */
-import { lstatSync, readdirSync, realpathSync } from "node:fs";
+import { lstatSync, readdirSync, readSync, realpathSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { RULE_CONFLICT_NOTE } from "../../kernel/goal-policy-contracts.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
@@ -24,24 +24,22 @@ import {
 	blocksRuleTransition,
 	type CompletionRuleInput,
 	type MutationRuleInput,
+	type RuleFileScanResult,
 	type RulePhase,
 	type RuleRepairWork,
 	type RuleValidationResult,
 	type SemanticRule,
 	type TaskPostflightRuleInput,
 } from "./types.ts";
-
 export interface TrustedRuleSource {
 	readonly path: string;
 	readonly content: string;
 }
-
 export interface ProjectRuleAdmission {
 	readonly projectContextEnabled: boolean;
 	readonly projectTrusted: boolean;
 	readonly isPathAllowed?: (filePath: string) => boolean;
 }
-
 export interface SessionProjectRulesDeps extends ProjectRuleEngine {
 	readonly cwd: string;
 	getTrustedRuleSources(): readonly TrustedRuleSource[];
@@ -50,21 +48,54 @@ export interface SessionProjectRulesDeps extends ProjectRuleEngine {
 	recordRepairWork(repair: RuleRepairWork): void;
 	emitViolation?(result: RuleValidationResult): void;
 }
-
 const MAX_SCOPED_RULE_SCAN = 256;
 const MAX_SCOPED_RULE_FILES = 32;
 const MAX_RULE_FILE_EVIDENCE_BYTES = 32 * 1024;
-
+const MAX_RULE_STREAM_SCAN_BYTES = 16 * 1024 * 1024;
+const RULE_STREAM_CHUNK_BYTES = 64 * 1024;
+const RULE_STREAM_OVERLAP_BYTES = 256;
 export const PROJECT_RULE_REPAIR_CUSTOM_TYPE = "project-rule-repair-work";
-
 const isEnoent = (err: unknown): boolean =>
 	typeof err === "object" && err !== null && "code" in err && (err as { code?: unknown }).code === "ENOENT";
-
 function evidenceKey(file: string, absCwd: string): string {
 	const absolute = resolve(absCwd, file);
 	return normalizeSlashes(pathContains(absCwd, absolute) ? relative(absCwd, absolute) || file : absolute);
 }
-
+function scanRuleFile(filePath: string, absCwd: string, test: (chunk: string) => boolean): RuleFileScanResult {
+	const absolute = resolve(absCwd, filePath);
+	try {
+		return withStableFileDescriptorSync(absolute, "Project rule scan", (fd, before) => {
+			if (!Number.isSafeInteger(before.size) || before.size < 0 || before.size > MAX_RULE_STREAM_SCAN_BYTES) {
+				return "unavailable";
+			}
+			const chunk = Buffer.allocUnsafe(RULE_STREAM_CHUNK_BYTES);
+			let tail: Buffer = Buffer.alloc(0);
+			let offset = 0;
+			while (true) {
+				const bytesRead = readSync(fd, chunk, 0, chunk.length, offset);
+				if (bytesRead === 0) break;
+				offset += bytesRead;
+				if (offset > MAX_RULE_STREAM_SCAN_BYTES) return "unavailable";
+				const slice = chunk.subarray(0, bytesRead);
+				const windowBuf = tail.length > 0 ? Buffer.concat([tail, slice]) : slice;
+				if (test(windowBuf.toString("utf-8"))) return "match";
+				tail =
+					windowBuf.length > RULE_STREAM_OVERLAP_BYTES
+						? Buffer.from(windowBuf.subarray(windowBuf.length - RULE_STREAM_OVERLAP_BYTES))
+						: Buffer.from(windowBuf);
+			}
+			if (offset !== before.size) throw new FileSnapshotChangedError("Project rule scan changed while reading.");
+			return "clean";
+		});
+	} catch (error) {
+		if (!isEnoent(error))
+			harnessLog.debug("project-rules", "project rule stream scan unavailable", () => ({
+				file: evidenceKey(filePath, absCwd),
+				error: error instanceof Error ? error.message : String(error),
+			}));
+		return "unavailable";
+	}
+}
 function loadScopedProjectRuleSources(cwd: string, admission: ProjectRuleAdmission | undefined): TrustedRuleSource[] {
 	if (admission?.projectContextEnabled !== true || admission.projectTrusted !== true) return [];
 	const out: TrustedRuleSource[] = [];
@@ -132,26 +163,21 @@ function loadScopedProjectRuleSources(cwd: string, admission: ProjectRuleAdmissi
 	}
 	return out;
 }
-
 /** Owns the live rule controller and transition hooks, recompiling lazily on source/policy changes. */
 export class SessionProjectRules {
 	private readonly deps: SessionProjectRulesDeps;
 	private controller?: SemanticProjectRuleController;
 	private compiledSignature?: string;
 	private readonly queuedRepairs: RuleRepairWork[] = [];
-
 	constructor(deps: SessionProjectRulesDeps) {
 		this.deps = deps;
 	}
-
 	getRules(): readonly SemanticRule[] {
 		return this.getController().rules;
 	}
-
 	getQueuedRepairWork(): readonly RuleRepairWork[] {
 		return [...this.queuedRepairs];
 	}
-
 	private getController(): SemanticProjectRuleController {
 		const sources = this.deps.getTrustedRuleSources();
 		const allSources = [
@@ -164,7 +190,6 @@ export class SessionProjectRules {
 			policies: policies.map((policy) => [policy.id, policy.revision]),
 		});
 		if (this.controller && this.compiledSignature === signature) return this.controller;
-
 		const rules = [
 			...allSources.flatMap((source) => compileRulesFromText(source.content, source.path)),
 			...policies.flatMap((policy) =>
@@ -175,7 +200,6 @@ export class SessionProjectRules {
 		this.compiledSignature = signature;
 		return this.controller;
 	}
-
 	private async evaluate(
 		phase: RulePhase,
 		input: MutationRuleInput | TaskPostflightRuleInput | CompletionRuleInput,
@@ -191,7 +215,6 @@ export class SessionProjectRules {
 		if (result.advisory || blocksRuleTransition(result)) this.deps.emitViolation?.(result);
 		return result;
 	}
-
 	/** Tool-gate verdict on a mutation under the owner's rule authority. Unsettled semantic rules never block. */
 	async acceptMutation(
 		input: { toolName: string; changedFiles: readonly string[]; patch?: string; cwd?: string },
@@ -210,7 +233,6 @@ export class SessionProjectRules {
 		if (authority === "ask") return { blocked: true, explanation: RULE_CONFLICT_NOTE };
 		return { blocked: true, explanation: result.violations[0]?.explanation, repairId: result.repairWork?.repair_id };
 	}
-
 	/** RCG-041: mutation acceptance. */
 	async validateMutation(
 		input: Omit<MutationRuleInput, "fileContents" | "boundedDiffEvidence" | "missingFiles" | "truncatedFiles"> & {
@@ -220,6 +242,7 @@ export class SessionProjectRules {
 	): Promise<RuleValidationResult> {
 		const { patch, ...ruleInput } = input;
 		const effectiveCwd = ruleInput.cwd ?? this.deps.cwd;
+		const absCwd = resolve(effectiveCwd);
 		const { contents, missingFiles, truncatedFiles } = this.readChangedFiles(ruleInput.changedFiles, effectiveCwd);
 		return this.evaluate(
 			"mutation",
@@ -230,6 +253,7 @@ export class SessionProjectRules {
 				fileContents: contents,
 				missingFiles,
 				truncatedFiles,
+				scanFile: (filePath, test) => scanRuleFile(filePath, absCwd, test),
 				boundedDiffEvidence: boundedChange(
 					patch ?? ruleInput.diffContent,
 					contents,
@@ -239,15 +263,15 @@ export class SessionProjectRules {
 			options?.record,
 		);
 	}
-
-	validateTaskPostflight(input: TaskPostflightRuleInput): Promise<RuleValidationResult> {
-		return this.evaluate("task_postflight", this.withFileEvidence(input));
+	validateTaskPostflight(
+		input: TaskPostflightRuleInput,
+		options?: { record?: boolean },
+	): Promise<RuleValidationResult> {
+		return this.evaluate("task_postflight", this.withFileEvidence(input), options?.record);
 	}
-
 	validateCompletion(input: CompletionRuleInput, options?: { record?: boolean }): Promise<RuleValidationResult> {
 		return this.evaluate("completion", this.withFileEvidence(input), options?.record);
 	}
-
 	private withFileEvidence<T extends TaskPostflightRuleInput | CompletionRuleInput>(input: T): T {
 		const effectiveCwd = input.cwd ?? this.deps.cwd;
 		const absCwd = resolve(effectiveCwd);
@@ -263,9 +287,9 @@ export class SessionProjectRules {
 			fileContents: { ...read.contents, ...callerContents },
 			missingFiles: [...new Set([...read.missingFiles, ...(input.missingFiles ?? [])])],
 			truncatedFiles: [...new Set([...read.truncatedFiles, ...(input.truncatedFiles ?? [])])],
+			scanFile: input.scanFile ?? ((filePath, test) => scanRuleFile(filePath, absCwd, test)),
 		};
 	}
-
 	private readChangedFiles(
 		changedFiles: readonly string[],
 		effectiveCwd: string,

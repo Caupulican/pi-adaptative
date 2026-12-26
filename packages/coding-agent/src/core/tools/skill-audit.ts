@@ -38,21 +38,17 @@ export {
 	type SkillSummary,
 	tokenize,
 };
-
 export function safeAuditLabel(raw: string): string {
 	return cleanRedactBound(stripAnsi(raw), 120);
 }
-
 export function draftSecurityWarnings(
 	report: Pick<SkillAuditReport, "compartmentWarnings">,
 ): SkillAuditReport["compartmentWarnings"] {
 	return report.compartmentWarnings.filter((w) => w.path === "[draft]");
 }
-
 function throwIfAborted(signal: AbortSignal | undefined): void {
 	if (signal?.aborted) throw new Error("Operation aborted");
 }
-
 /** Audit existing skills for overlap and compare against a draft skill. */
 export function runSkillAudit(
 	cwd: string,
@@ -177,19 +173,15 @@ export function runSkillAudit(
 		recommendations,
 	};
 }
-
 const skillAuditSchema = Type.Object({
 	draftName: Type.Optional(Type.String()),
 	draftDescription: Type.Optional(Type.String()),
 	draftBody: Type.Optional(Type.String({ description: "compared only together with draftName or draftDescription" })),
 });
-
 export type SkillAuditInput = Static<typeof skillAuditSchema>;
-
 export interface SkillAuditToolDetails {
 	reportPath?: string;
 }
-
 export function createSkillAuditToolDefinition(
 	cwd: string,
 	_options?: SkillAuditToolOptions,
@@ -258,9 +250,7 @@ export function createSkillAuditToolDefinition(
 		},
 	};
 }
-
 export function createSkillAuditTool(cwd: string, options?: SkillAuditToolOptions): AgentTool<typeof skillAuditSchema> {
 	return wrapToolDefinition(createSkillAuditToolDefinition(cwd, options));
 }
-
 registerToolSurfaceAdapters({ runSkillAudit });
