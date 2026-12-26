@@ -6,7 +6,7 @@
 
 import { execFileSync, spawn } from "node:child_process";
 import { lstat, readlink, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { bindChildProcessAbort, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
 import { GIT_SNAPSHOT_OPTIONS, withoutInheritedGitLocation } from "../util/exec.ts";
@@ -33,6 +33,10 @@ export interface WorkDiff {
 	readonly omittedChars: number;
 	/** Added paths that remain untracked in the checkout; these also appear in `files`. */
 	readonly untracked: readonly string[];
+	/** Every path reported by `git diff --name-status -z`, including rename sources and deletions. */
+	readonly statusFiles?: readonly string[];
+	/** Paths deleted or moved away from by a rename in `git diff --name-status -z`. */
+	readonly deletedFiles?: readonly string[];
 	/**
 	 * Lint and type-check suppressions the work adds, scanned over the whole diff: the content of new files and
 	 * every change, independently of the bounded display preview.
@@ -517,15 +521,14 @@ export async function readWorkDiff(
 			undefined,
 			options,
 		);
-		const additions = await git(
+		const statusOut = await git(
 			"added_paths",
 			current.root,
 			[
 				"diff",
 				"--no-ext-diff",
 				"--no-textconv",
-				"--name-only",
-				"--diff-filter=A",
+				"--name-status",
 				"-z",
 				baseline.tree,
 				current.tree,
@@ -536,7 +539,32 @@ export async function readWorkDiff(
 			undefined,
 			options,
 		);
-		const added = new Set(additions.split("\0").filter(Boolean));
+		const parts = statusOut.split("\0");
+		const added = new Set<string>();
+		const statusFiles: string[] = [];
+		const deletedFiles: string[] = [];
+		const qualifyNative = (p: string) =>
+			options.qualifyRepositoryPaths
+				? process.platform === "win32"
+					? `${repositoryPrefix}${p}`
+					: resolve(current.root, p)
+				: p;
+		for (let i = 0; i < parts.length; ) {
+			const status = parts[i++];
+			if (!status) break;
+			const code = status[0];
+			const first = parts[i++];
+			if (!first) break;
+			if (code === "A") added.add(first);
+			if (code === "D") deletedFiles.push(qualifyNative(first));
+			statusFiles.push(qualifyNative(first));
+			if (code === "R" || code === "C") {
+				const second = parts[i++];
+				if (!second) break;
+				if (code === "R") deletedFiles.push(qualifyNative(first));
+				statusFiles.push(qualifyNative(second));
+			}
+		}
 		const untracked = (
 			await git(
 				"untracked_diff_paths",
@@ -579,6 +607,8 @@ export async function readWorkDiff(
 			files,
 			omittedChars: 0,
 			untracked,
+			statusFiles: [...new Set(statusFiles)],
+			deletedFiles: [...new Set(deletedFiles)],
 			// The whole diff, not the bounded patch: a new file's content is in it, and so is everything the
 			// patch bound cuts off. Prose files are skipped by the scan itself.
 			suppressions,

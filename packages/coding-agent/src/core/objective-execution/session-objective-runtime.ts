@@ -183,14 +183,20 @@ export class SessionObjectiveRuntime {
 	}
 
 	/** Artifacts the objective's evidence points at, resolved through the artifact store when one exists. */
-	getArtifacts(objectiveId: string): readonly { artifactId: string; path: string; kind?: string }[] {
+	getArtifacts(
+		objectiveId: string,
+	): readonly { artifactId: string; path: string; kind?: string; unresolved?: true }[] {
 		const store = this.deps.getArtifactStore?.();
 		const evidence = this.deps.runtime.getSnapshot().objectives[objectiveId]?.evidence ?? [];
-		const out: { artifactId: string; path: string; kind?: string }[] = [];
+		const out: { artifactId: string; path: string; kind?: string; unresolved?: true }[] = [];
 		for (const item of evidence) {
 			for (const artifactId of item.artifactIds) {
 				const ref = store?.readRef(artifactId);
-				out.push({ artifactId, path: ref?.path ?? artifactId, kind: ref?.kind ?? item.kind });
+				if (ref?.path) {
+					out.push({ artifactId, path: ref.path, kind: ref.kind ?? item.kind });
+				} else {
+					out.push({ artifactId, path: artifactId, unresolved: true, kind: item.kind });
+				}
 			}
 		}
 		return out;

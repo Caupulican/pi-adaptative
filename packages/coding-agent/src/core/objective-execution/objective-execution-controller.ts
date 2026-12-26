@@ -271,9 +271,11 @@ export interface ObjectiveExecutionControllerDeps {
 	/** Raw typed edits/writes recorded for this objective, unaffected by delivery ownership blocks. */
 	observedMutationPaths?(): readonly string[];
 	/** Async rule scope combining ledger, observer diffs, and completeness status. */
-	resolveObservedRuleScope?(
-		signal?: AbortSignal,
-	): Promise<{ readonly changedPaths: readonly string[]; readonly incomplete: boolean }>;
+	resolveObservedRuleScope?(signal?: AbortSignal): Promise<{
+		readonly changedPaths: readonly string[];
+		readonly incomplete: boolean;
+		readonly deletedPaths?: readonly string[];
+	}>;
 	/** Precise reason the owned-path set is empty: shell mutation or digest drift. */
 	deliveryBlockReason?(): string | undefined;
 	waitForRepositoryQuiescence?(objectiveId: string, signal?: AbortSignal): Promise<void>;
@@ -736,15 +738,18 @@ export class ObjectiveExecutionController {
 		return { status: "unrecoverable", reasonCodes, cycleCount: this.cycleCounter, deliveryBundle };
 	}
 	private async observedRuleInput(
-		artifacts: readonly { path: string }[],
+		artifacts: readonly { path: string; unresolved?: true }[],
 		signal?: AbortSignal,
-	): Promise<{ changedFiles: string[]; coverageIncomplete: boolean }> {
+	): Promise<{ changedFiles: string[]; coverageIncomplete: boolean; deletedFiles: readonly string[] }> {
 		const resolved = await this.deps.resolveObservedRuleScope?.(signal);
 		const observed =
 			resolved?.changedPaths ?? this.deps.observedMutationPaths?.() ?? this.deps.attributedMutationPaths?.() ?? [];
 		return {
-			changedFiles: [...new Set([...observed, ...artifacts.map((a) => a.path)])],
+			changedFiles: [
+				...new Set([...observed, ...artifacts.filter((a) => a.unresolved !== true).map((a) => a.path)]),
+			],
 			coverageIncomplete: resolved?.incomplete === true,
+			deletedFiles: resolved?.deletedPaths ?? [],
 		};
 	}
 	private async ensureRuleRepairs(objectiveId: string, result: RuleTransitionResult): Promise<void> {
@@ -1294,12 +1299,13 @@ export class ObjectiveExecutionController {
 					}
 					const ruleAuthority = this.deps.ruleAuthority?.() ?? "unset";
 					if (this.deps.projectRules && ruleAuthority !== "user") {
-						const ruleInput = await this.observedRuleInput(artifacts, signal);
+						const { deletedFiles, ...ruleInput } = await this.observedRuleInput(artifacts, signal);
 						const completionRules = await this.deps.projectRules.validateCompletion(
 							{
 								objectiveId,
 								cwd: this.deps.repoRoot,
 								...ruleInput,
+								...(deletedFiles.length ? { deletedFiles } : {}),
 								boundedDiffEvidence: canonicalProofState,
 								signal,
 							},
@@ -1629,13 +1635,14 @@ export class ObjectiveExecutionController {
 					objectiveId,
 					await this.deps.runtime.reconcileObjective(objectiveId),
 				);
-				const ruleInput = await this.observedRuleInput(postflightState.artifacts, signal);
+				const { deletedFiles, ...ruleInput } = await this.observedRuleInput(postflightState.artifacts, signal);
 				const postflight = await this.deps.projectRules.validateTaskPostflight(
 					{
 						objectiveId,
 						taskId: route.task_id ?? objectiveId,
 						cwd: this.deps.repoRoot,
 						...ruleInput,
+						...(deletedFiles.length ? { deletedFiles } : {}),
 						boundedDiffEvidence: postflightState,
 						signal,
 					},

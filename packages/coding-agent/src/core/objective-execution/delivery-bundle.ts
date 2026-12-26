@@ -16,6 +16,7 @@ export interface DeliveryArtifact {
 	readonly description?: string;
 	readonly hash?: string;
 	readonly sizeBytes?: number;
+	readonly unresolved?: true;
 }
 
 export interface DeliveryVerificationRecord {

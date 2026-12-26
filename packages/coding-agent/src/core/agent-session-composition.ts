@@ -367,9 +367,12 @@ export interface SessionAdaptiveRuntimeAttachDeps {
 	readonly mutationLedger: {
 		bindObjective(objectiveId: string): void;
 		reconcile(objectiveId: string, repoRoot: string): void;
-		provenOwnedPaths(objectiveId: string): readonly string[];
-		writtenPaths(objectiveId: string): readonly string[];
-		ownedDigests(objectiveId: string): readonly { readonly path: string; readonly digest: string }[];
+		provenOwnedPaths(objectiveId: string, targetRoot?: string): readonly string[];
+		writtenPaths(objectiveId: string, targetRoot?: string): readonly string[];
+		ownedDigests(
+			objectiveId: string,
+			targetRoot?: string,
+		): readonly { readonly path: string; readonly digest: string }[];
 	};
 	getSemanticDecisionEngine(): ReturnType<typeof createRetentionDecisionEngine> | undefined;
 	getEdgeGrants(): readonly EdgeGrantView[];
@@ -428,9 +431,10 @@ function translateObservedPath(absCwd: string, rawRoot: string | undefined, file
 			return resolve(p);
 		}
 	};
+	const fmt = (p: string) => (process.platform === "win32" ? normalizeSlashes(p) : p);
 	const cwdReal = canon(absCwd),
 		abs = resolve(rawRoot && rawRoot !== "unknown" ? canon(rawRoot) : cwdReal, filePath);
-	return pathContains(cwdReal, abs) ? normalizeSlashes(relative(cwdReal, abs)) || "." : normalizeSlashes(abs);
+	return pathContains(cwdReal, abs) ? fmt(relative(cwdReal, abs)) || "." : fmt(abs);
 }
 function collectObservedPaths(
 	deps: Pick<SessionAdaptiveRuntimeAttachDeps, "cwd" | "mutationLedger">,
@@ -438,7 +442,7 @@ function collectObservedPaths(
 	observed: readonly { readonly repositoryRoot?: string; readonly changedPaths: readonly string[] }[],
 ): string[] {
 	return [
-		...deps.mutationLedger.writtenPaths(objectiveId).map((p) => translateObservedPath(deps.cwd, deps.cwd, p)),
+		...deps.mutationLedger.writtenPaths(objectiveId, deps.cwd),
 		...observed.flatMap((s) => s.changedPaths.map((p) => translateObservedPath(deps.cwd, s.repositoryRoot, p))),
 	];
 }
@@ -600,9 +604,14 @@ export function attachSessionAdaptiveRuntime(
 				const objectiveId = deps.objectiveMutationId();
 				const observed = deps.repositoryObserver.getWorkEvidence?.(objectiveId) ?? [];
 				const paths = collectObservedPaths(deps, objectiveId, observed);
+				const deletedPaths: string[] = [];
 				const expandable = observed.filter(
 					(s) => s.observedMutation && s.pathScope === "repository" && s.baseline && !s.diagnostic,
 				);
+				const blockReason = deps.repositoryObserver.deliveryBlockReason(objectiveId);
+				const hasKnownObservedPaths = observed.some((s) => s.observedMutation && s.changedPaths.length > 0);
+				const blockImpliesIncomplete =
+					blockReason !== undefined && (blockReason !== "shell_mutation_unattributed" || !hasKnownObservedPaths);
 				let incomplete =
 					observed.some(
 						(s) =>
@@ -610,17 +619,22 @@ export function attachSessionAdaptiveRuntime(
 							Boolean(s.pendingObservationIds?.length) ||
 							(s.pathScope === "repository" && !s.baseline) ||
 							(s.observedMutation === true && s.changedPaths.length === 0 && !expandable.includes(s)),
-					) ||
-					(observed.length === 0 && deps.repositoryObserver.deliveryBlockReason(objectiveId) !== undefined);
+					) || blockImpliesIncomplete;
 				if (expandable.length > 0) {
 					const diff = await readGoalWorkDiff(expandable, { signal });
 					if (diff) {
-						for (const f of [...diff.files, ...diff.untracked])
+						for (const f of [...(diff.statusFiles ?? diff.files), ...diff.untracked])
 							paths.push(translateObservedPath(deps.cwd, deps.cwd, f));
+						for (const f of diff.deletedFiles ?? [])
+							deletedPaths.push(translateObservedPath(deps.cwd, deps.cwd, f));
 						if (diff.diagnostic) incomplete = true;
 					}
 				}
-				return { changedPaths: [...new Set(paths)], incomplete };
+				return {
+					changedPaths: [...new Set(paths)],
+					incomplete,
+					...(deletedPaths.length ? { deletedPaths: [...new Set(deletedPaths)] } : {}),
+				};
 			},
 			deliveryBlockReason: () => {
 				const objectiveId = deps.objectiveMutationId();

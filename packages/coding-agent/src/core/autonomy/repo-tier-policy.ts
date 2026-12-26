@@ -458,12 +458,14 @@ const expandTildeRaw = (p: string): string => (p === "~" ? homedir() : /^~[\\/]/
 const isDriveRelativePath = (p: string): boolean => /^[a-zA-Z]:(?![\\/])/.test(p);
 const quotePosixArg = (arg: string): string => `'${arg.replace(/'/g, `'\\''`)}'`;
 const GIT_SHELL_POS_PARAM_RE = /\$(?:\d+|[@*#]|\{(?:\d+|[@*#]))/;
-function findDeleteRoots(rest: readonly string[]): string[] {
+function findDeleteRoots(rest: readonly string[]): string[] | undefined {
+	if (rest.some((a) => /^-files0-from(?:=|$)/.test(a))) return undefined;
 	const roots: string[] = [];
 	let i = 0;
 	for (; i < rest.length; i++) {
 		const a = rest[i]!;
 		if (a === "-f" && i + 1 < rest.length) roots.push(rest[++i]!);
+		else if (a === "-f") return undefined;
 		else if (a === "-D") i++;
 		else if (!/^(?:-[HLPEdsxX]|-O\d?)$/.test(a)) break;
 	}
@@ -557,38 +559,39 @@ function classifyShellArgv(
 					repoTier === "personal" &&
 					REBUILDABLE_CACHE_RE.test(leaf) &&
 					pathContains(realScope!, entry));
-			for (const target of isFindDelete ? findDeleteRoots(rest) : pos) {
-				const expanded = expandShellVars(target, shellVars);
-				if (!/[$`]/.test(expanded)) {
-					const rawExpanded = expandTildeRaw(expanded);
-					if (isDriveRelativePath(rawExpanded) || (cwd === UNKNOWN_CWD && !isFullyAbsolutePath(rawExpanded))) {
-						add("destructive.fs", `deletes non-git path ${target}`);
-						break;
-					}
-					const root = nodePath.parse(rawExpanded).root;
-					const expandedPath =
-						rawExpanded.length > root.length ? rawExpanded.replace(/[\\/]+$/, "") || root : rawExpanded;
-					const leaf = nodePath.basename(expandedPath);
-					const baseCwd = cwd === UNKNOWN_CWD ? "/" : cwd;
-					try {
-						const whole = leaf === "." || leaf === ".." || expandedPath === root;
-						const affectedEntry = whole
-							? physicalPathSync(baseCwd, expandedPath)
-							: nodePath.join(physicalPathSync(baseCwd, nodePath.dirname(expandedPath)), leaf);
-						const physParent = nodePath.dirname(affectedEntry);
-						const entryLeaf = nodePath.basename(affectedEntry);
-						if (isExempt(affectedEntry, physParent, entryLeaf)) {
-							if (!findFollowsCli) continue;
-							const res = physicalPathSync(baseCwd, expandedPath);
-							if (isExempt(res, nodePath.dirname(res), nodePath.basename(res))) continue;
+			const targets = isFindDelete ? findDeleteRoots(rest) : pos;
+			if (!targets) add("destructive.fs", "deletes via indirect find root list");
+			else
+				for (const target of targets) {
+					const expanded = expandShellVars(target, shellVars);
+					if (!/[$`]/.test(expanded)) {
+						const rawExpanded = expandTildeRaw(expanded);
+						if (isDriveRelativePath(rawExpanded) || (cwd === UNKNOWN_CWD && !isFullyAbsolutePath(rawExpanded))) {
+							add("destructive.fs", `deletes non-git path ${target}`);
+							break;
 						}
-					} catch {
-						// Fail closed to destructive.fs on symlink cycles or unresolvable paths.
+						const root = nodePath.parse(rawExpanded).root;
+						const hasTrailingSep = rawExpanded.length > root.length && /[\\/]+$/.test(rawExpanded);
+						const expandedPath = hasTrailingSep ? rawExpanded.replace(/[\\/]+$/, "") || root : rawExpanded;
+						const leaf = nodePath.basename(expandedPath);
+						const baseCwd = cwd === UNKNOWN_CWD ? "/" : cwd;
+						try {
+							const whole = leaf === "." || leaf === ".." || expandedPath === root;
+							const affected = whole
+								? physicalPathSync(baseCwd, expandedPath)
+								: nodePath.join(physicalPathSync(baseCwd, nodePath.dirname(expandedPath)), leaf);
+							if (isExempt(affected, nodePath.dirname(affected), nodePath.basename(affected))) {
+								if (!findFollowsCli && !hasTrailingSep) continue;
+								const res = physicalPathSync(baseCwd, expandedPath);
+								if (isExempt(res, nodePath.dirname(res), nodePath.basename(res))) continue;
+							}
+						} catch {
+							// Fail closed to destructive.fs on symlink cycles or unresolvable paths.
+						}
 					}
+					add("destructive.fs", `deletes non-git path ${target}`);
+					break;
 				}
-				add("destructive.fs", `deletes non-git path ${target}`);
-				break;
-			}
 		}
 	}
 	return ops;
@@ -636,8 +639,9 @@ function splitEnvSplitString(raw: string): string[] | undefined {
 			else if (ch === "$") return undefined;
 			else if (ch === "\\") {
 				const n = raw[++i];
-				if (n !== '"' && n !== "\\" && n !== "#" && n !== " ") return undefined;
-				word += n;
+				if (n === "_") word += " ";
+				else if (n === '"' || n === "\\" || n === "#" || n === " ") word += n;
+				else return undefined;
 			} else word += ch;
 		} else if (/\s/.test(ch)) {
 			if (hasWord) words.push(word);
@@ -646,10 +650,11 @@ function splitEnvSplitString(raw: string): string[] | undefined {
 		else if (ch === "$" || ch === "#") return undefined;
 		else if (ch === "\\") {
 			const n = raw[++i];
-			if (n === "_") word += " ";
-			else if (n === "'" || n === '"' || n === "\\" || n === "#" || n === " ") word += n;
+			if (n === "_") {
+				if (hasWord) words.push(word);
+				[word, hasWord] = ["", false];
+			} else if (n === "'" || n === '"' || n === "\\" || n === "#" || n === " ") [word, hasWord] = [word + n, true];
 			else return undefined;
-			hasWord = true;
 		} else [word, hasWord] = [word + ch, true];
 	}
 	return quote ? undefined : hasWord ? [...words, word] : words;
@@ -662,6 +667,52 @@ function resolveCdTarget(curCwd: string, raw: string, vars: ReadonlyMap<string, 
 		? UNKNOWN_CWD
 		: nodePath.resolve(curCwd === UNKNOWN_CWD ? "/" : curCwd, rawTarget);
 }
+function applyDirectoryChange(seg: readonly string[], curCwd: string, vars: ReadonlyMap<string, string>) {
+	const cmd = commandBasename(seg[0]!);
+	if (cmd === "popd") return UNKNOWN_CWD;
+	if (cmd !== "cd" && cmd !== "pushd" && cmd !== "chdir") return undefined;
+	let j = 1;
+	for (; j < seg.length; j++) {
+		const a = seg[j]!;
+		if (a === "--") {
+			j++;
+			break;
+		}
+		if (cmd === "pushd" ? /^[+-]/.test(a) : a.startsWith("-") && a !== "-" && !/^-[LPpe@]+$/.test(a))
+			return UNKNOWN_CWD;
+		if (cmd === "pushd" || !/^-[LPpe@]+$/.test(a)) break;
+	}
+	if (j === seg.length)
+		return cmd === "pushd"
+			? UNKNOWN_CWD
+			: vars.has("HOME")
+				? resolveCdTarget(curCwd, vars.get("HOME") || "$UNSET_HOME", vars)
+				: homedir();
+	return seg.length - j > 1 || seg[j] === "-" ? UNKNOWN_CWD : resolveCdTarget(curCwd, seg[j]!, vars);
+}
+function resolveEnvDir(curCwd: string, raw: string | undefined, vars: ReadonlyMap<string, string>): string {
+	const exp = raw ? expandShellVars(raw, vars) : "";
+	if (!exp || /[$`]/.test(exp)) return UNKNOWN_CWD;
+	const rawExp = expandTildeRaw(exp);
+	if (isDriveRelativePath(rawExp) || (curCwd === UNKNOWN_CWD && !isFullyAbsolutePath(rawExp))) return UNKNOWN_CWD;
+	try {
+		return physicalPathSync(curCwd === UNKNOWN_CWD ? "/" : curCwd, rawExp);
+	} catch {
+		return UNKNOWN_CWD;
+	}
+}
+function resolveGitShellAliasCwd(argv: readonly string[], curCwd: string, vars: ReadonlyMap<string, string>): string {
+	if (vars.has("GIT_DIR") || vars.has("GIT_WORK_TREE")) return UNKNOWN_CWD;
+	let effDir = curCwd;
+	for (let i = 1; i < argv.length && argv[i]!.startsWith("-") && argv[i] !== "--"; i++) {
+		const a = argv[i]!;
+		if (a === "-C") effDir = resolveEnvDir(effDir, argv[++i], vars);
+		else if (a.startsWith("-C") && a.length > 2) effDir = resolveEnvDir(effDir, a.slice(2), vars);
+		else if (/^--(?:git-dir|work-tree)(?:=|$)/.test(a)) return UNKNOWN_CWD;
+		else if (a === "-c" || a === "--config-env" || a === "--namespace") i++;
+	}
+	return effDir === UNKNOWN_CWD ? UNKNOWN_CWD : (findRepositoryGitDirectory(effDir, "readable")?.root ?? effDir);
+}
 type PeeledEnv = { argv: readonly string[]; vars: Map<string, string>; cwd: string } | { unreadable: true };
 function peelEnvPrefix(
 	argv: readonly string[],
@@ -672,17 +723,6 @@ function peelEnvPrefix(
 	let vars: Map<string, string> | undefined;
 	let cwd = baseCwd;
 	let splitCount = 0;
-	const resolveDir = (curCwd: string, raw: string | undefined) => {
-		const exp = raw ? expandShellVars(raw, baseVars) : "";
-		if (!exp || /[$`]/.test(exp)) return UNKNOWN_CWD;
-		const rawExp = expandTildeRaw(exp);
-		if (isDriveRelativePath(rawExp) || (curCwd === UNKNOWN_CWD && !isFullyAbsolutePath(rawExp))) return UNKNOWN_CWD;
-		try {
-			return physicalPathSync(curCwd === UNKNOWN_CWD ? "/" : curCwd, rawExp);
-		} catch {
-			return UNKNOWN_CWD;
-		}
-	};
 	while (cur.length > 0 && commandBasename(cur[0]!) === "env") {
 		const next = new Map(vars ?? baseVars);
 		let nextCwd = cwd;
@@ -690,43 +730,24 @@ function peelEnvPrefix(
 		let optsDone = false;
 		for (; i < cur.length; i++) {
 			const a = cur[i]!;
-			if (!optsDone && a === "--") {
-				optsDone = true;
-				continue;
-			}
 			if (!optsDone) {
-				if (a === "-" || a === "-i" || a === "--ignore-environment") {
-					next.clear();
-					continue;
-				}
-				if (a === "-C" || a === "--chdir") {
-					nextCwd = resolveDir(nextCwd, cur[++i]);
-					continue;
-				}
-				if (a.startsWith("--chdir=")) {
-					nextCwd = resolveDir(nextCwd, a.slice(8));
-					continue;
-				}
-				if (a === "-u" || a === "--unset") {
-					next.delete(cur[++i] ?? "");
-					continue;
-				}
-				if (a.startsWith("--unset=")) {
-					next.delete(a.slice(8));
-					continue;
-				}
-				if (a === "-S" || a === "--split-string" || a.startsWith("-S") || a.startsWith("--split-string=")) {
+				if (a === "--") optsDone = true;
+				else if (a === "-" || a === "-i" || a === "--ignore-environment") next.clear();
+				else if (a === "-C" || a === "--chdir" || a.startsWith("--chdir="))
+					nextCwd = resolveEnvDir(nextCwd, a.startsWith("--chdir=") ? a.slice(8) : cur[++i], baseVars);
+				else if (a === "-u" || a === "--unset" || a.startsWith("--unset="))
+					next.delete((a.startsWith("--unset=") ? a.slice(8) : cur[++i]) ?? "");
+				else if (a === "-S" || a === "--split-string" || a.startsWith("-S") || a.startsWith("--split-string=")) {
 					if (++splitCount > 4) return { unreadable: true };
 					const separate = a === "-S" || a === "--split-string";
 					const rawSplit = separate ? cur[i + 1] : a.startsWith("-S") ? a.slice(2) : a.slice(15);
-					if (rawSplit === undefined) return { unreadable: true };
-					const splitWords = splitEnvSplitString(rawSplit);
+					const splitWords = rawSplit === undefined ? undefined : splitEnvSplitString(rawSplit);
 					if (!splitWords) return { unreadable: true };
 					cur = [...cur.slice(0, i), ...splitWords, ...cur.slice(i + (separate ? 2 : 1))];
 					i--;
-					continue;
-				}
-				if (a.startsWith("-")) return { unreadable: true };
+				} else if (a.startsWith("-")) return { unreadable: true };
+				else optsDone = true;
+				if (!optsDone || a === "--") continue;
 			}
 			const m = SHELL_VAR_ASSIGN_RE.exec(a);
 			if (!m) break;
@@ -825,7 +846,10 @@ function classifyEffectiveCommand(
 			if (alias?.kind === "shell") {
 				if (alias.rest.length > 0 && GIT_SHELL_POS_PARAM_RE.test(alias.body))
 					failUnclassified("git shell alias with positional parameter expansion");
-				else ops.push(...evalInline(withQuotedTail(alias.body, alias.rest)));
+				else
+					ops.push(
+						...evalInline(withQuotedTail(alias.body, alias.rest), resolveGitShellAliasCwd(cur, curCwd, curVars)),
+					);
 				break;
 			}
 			if (alias?.kind === "unreadable") {
@@ -959,8 +983,9 @@ function classifyPosixCommand(
 			}
 			return;
 		}
-		if ((cmdName === "cd" || cmdName === "pushd" || cmdName === "chdir") && seg[1] && !seg[1].startsWith("-")) {
-			targetState.cwd = resolveCdTarget(targetState.cwd, seg[1], cmdVars);
+		const nextDir = applyDirectoryChange(seg, targetState.cwd, cmdVars);
+		if (nextDir !== undefined) {
+			targetState.cwd = nextDir;
 			return;
 		}
 		ops.push(...classifyEffectiveCommand(seg, targetState.cwd, scopeCwd, repoTier, scratchDirs, cmdVars, depth));
@@ -1027,9 +1052,9 @@ function applySimpleLexedSegments(
 		}
 		const cmdVars = new Map(vars);
 		for (const [k, v] of prefix) cmdVars.set(k, expandShellVars(v, cmdVars));
-		const cmdName = commandBasename(seg[0]!);
-		if ((cmdName === "cd" || cmdName === "pushd" || cmdName === "chdir") && seg[1] && !seg[1].startsWith("-")) {
-			currentCwd = resolveCdTarget(currentCwd, seg[1], cmdVars);
+		const nextDir = applyDirectoryChange(seg, currentCwd, cmdVars);
+		if (nextDir !== undefined) {
+			currentCwd = nextDir;
 			continue;
 		}
 		ops.push(...classifyEffectiveCommand(seg, currentCwd, scopeCwd, repoTier, scratchDirs, cmdVars, depth));

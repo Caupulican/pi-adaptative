@@ -875,6 +875,7 @@ export async function openAgentSession(
 					synchronizeGoalState: (goal) => session.backgroundLanes.synchronizeGoalState(goal),
 					saveGoalState: (state, expected) => session.saveGoalStateSnapshot(state, expected),
 					emitWarning: (message) => session.emitHostWarning(message),
+					getArtifactStore: () => session.getToolArtifactStore(),
 					getVerificationObligations: () => session.getVerificationObligations(),
 					noteDecision: (kind, detail) =>
 						session.operatorProjection.eventBridge.recordPlanMilestone(

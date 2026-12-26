@@ -7,9 +7,9 @@
  */
 
 import { realpathSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import { openContainedFileSync, readFileDescriptorBoundedSync } from "../../kernel/storage/bounded-file.ts";
-import { relativePathInside } from "../../kernel/utils/paths.ts";
+import { normalizeSlashes, pathContains, relativePathInside } from "../../kernel/utils/paths.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 
 export interface OwnedPathDigest {
@@ -36,9 +36,36 @@ export function hashFileContents(absolutePath: string, repoRoot?: string): strin
 	}
 }
 
+interface OwnedEntry {
+	readonly root: string;
+	readonly relative: string;
+	readonly absolute: string;
+	readonly digest: string | undefined;
+}
+
+function canonicalizeDir(p: string): string {
+	try {
+		return realpathSync(p);
+	} catch {
+		return resolve(p);
+	}
+}
+
+function formatNativeOrWin(p: string): string {
+	return process.platform === "win32" ? normalizeSlashes(p) : p;
+}
+
+function projectPath(entry: OwnedEntry, targetRoot?: string): string {
+	if (!targetRoot) return entry.relative;
+	const target = canonicalizeDir(targetRoot);
+	return pathContains(target, entry.absolute)
+		? formatNativeOrWin(relative(target, entry.absolute)) || "."
+		: formatNativeOrWin(entry.absolute);
+}
+
 export class ObjectiveMutationLedger {
 	private boundId = "";
-	private readonly owned = new Map<string, Map<string, string>>();
+	private readonly owned = new Map<string, Map<string, OwnedEntry>>();
 	private readonly shellUnsafe = new Set<string>();
 	private readonly drifted = new Set<string>();
 
@@ -53,8 +80,8 @@ export class ObjectiveMutationLedger {
 		if (!previous) return;
 		const prior = this.owned.get(previous);
 		if (prior) {
-			const next = this.owned.get(objectiveId) ?? new Map<string, string>();
-			for (const [path, digest] of prior) next.set(path, digest);
+			const next = this.owned.get(objectiveId) ?? new Map<string, OwnedEntry>();
+			for (const [absPath, entry] of prior) next.set(absPath, entry);
 			this.owned.set(objectiveId, next);
 			this.owned.delete(previous);
 		}
@@ -63,16 +90,23 @@ export class ObjectiveMutationLedger {
 	}
 
 	recordOwnedWrite(objectiveId: string, repoRoot: string, filePath: string): void {
-		const repoRelative = normalizeRepoRelativePath(repoRoot, filePath);
-		if (!repoRelative) return;
-		const digest = hashFileContents(resolve(repoRoot, repoRelative), repoRoot);
-		if (!digest) {
-			this.drifted.add(objectiveId);
-			return;
-		}
-		const paths = this.owned.get(objectiveId) ?? new Map<string, string>();
-		paths.set(repoRelative, digest);
+		const resolvedRoot = resolve(repoRoot);
+		const canonRoot = canonicalizeDir(resolvedRoot);
+		const lexicalAbs = isAbsolute(filePath) ? resolve(filePath) : undefined;
+		const abs =
+			lexicalAbs === undefined
+				? resolve(canonRoot, filePath)
+				: pathContains(resolvedRoot, lexicalAbs)
+					? resolve(canonRoot, relative(resolvedRoot, lexicalAbs))
+					: lexicalAbs;
+		if (!pathContains(canonRoot, abs)) return;
+		const rel = formatNativeOrWin(relative(canonRoot, abs));
+		if (!rel || rel === ".") return;
+		const digest = hashFileContents(abs, canonRoot);
+		const paths = this.owned.get(objectiveId) ?? new Map<string, OwnedEntry>();
+		paths.set(abs, { root: canonRoot, relative: rel, absolute: abs, digest });
 		this.owned.set(objectiveId, paths);
+		if (!digest) this.drifted.add(objectiveId);
 	}
 
 	markShellUnsafe(objectiveId: string): void {
@@ -80,11 +114,13 @@ export class ObjectiveMutationLedger {
 	}
 
 	/** An owned path whose bytes changed without a new owned write is drift. */
-	reconcile(objectiveId: string, repoRoot: string): void {
+	reconcile(objectiveId: string, _repoRoot: string): void {
 		const paths = this.owned.get(objectiveId);
 		if (!paths) return;
-		for (const [repoRelative, digest] of paths) {
-			if (hashFileContents(resolve(repoRoot, repoRelative), repoRoot) !== digest) this.drifted.add(objectiveId);
+		for (const entry of paths.values()) {
+			if (entry.digest === undefined || hashFileContents(entry.absolute, entry.root) !== entry.digest) {
+				this.drifted.add(objectiveId);
+			}
 		}
 	}
 
@@ -94,9 +130,9 @@ export class ObjectiveMutationLedger {
 		return undefined;
 	}
 
-	provenOwnedPaths(objectiveId: string): readonly string[] {
+	provenOwnedPaths(objectiveId: string, targetRoot?: string): readonly string[] {
 		if (this.deliveryBlockReason(objectiveId)) return [];
-		return [...(this.owned.get(objectiveId)?.keys() ?? [])];
+		return [...new Set([...(this.owned.get(objectiveId)?.values() ?? [])].map((e) => projectPath(e, targetRoot)))];
 	}
 
 	/**
@@ -107,12 +143,14 @@ export class ObjectiveMutationLedger {
 	 * record: for that question an empty set means "this session wrote nothing", and answering it
 	 * with the delivery gate's empty set would claim the session authored none of its own work.
 	 */
-	writtenPaths(objectiveId: string): readonly string[] {
-		return [...(this.owned.get(objectiveId)?.keys() ?? [])];
+	writtenPaths(objectiveId: string, targetRoot?: string): readonly string[] {
+		return [...new Set([...(this.owned.get(objectiveId)?.values() ?? [])].map((e) => projectPath(e, targetRoot)))];
 	}
 
-	ownedDigests(objectiveId: string): readonly OwnedPathDigest[] {
+	ownedDigests(objectiveId: string, targetRoot?: string): readonly OwnedPathDigest[] {
 		if (this.deliveryBlockReason(objectiveId)) return [];
-		return [...(this.owned.get(objectiveId)?.entries() ?? [])].map(([path, digest]) => ({ path, digest }));
+		return [...(this.owned.get(objectiveId)?.values() ?? [])]
+			.filter((e): e is OwnedEntry & { readonly digest: string } => e.digest !== undefined)
+			.map((e) => ({ path: projectPath(e, targetRoot), digest: e.digest }));
 	}
 }

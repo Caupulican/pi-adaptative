@@ -30,7 +30,8 @@ const CLAUSE_SPLIT_RE = /[\r\n]+|(?<=[.!?;])\s+/;
 const SECRET_FILE_READ_RE = /\bcat\b.{0,40}(?:\.env\b|\.netrc|\.pgpass|\.npmrc|\.pypirc|credentials)/i;
 const SECRET_FILE_PROHIBITION_RE =
 	/^\s*(?:[-*+]\s+)?(?:(?:and|but|also|then)\s+)*(?:never|do not|don't|avoid)\s+(?:ever\s+)?(?:directly\s+)?(?:(?:running|executing|reading|opening|inspecting|accessing|printing|dumping|showing|loading|run|execute|read|open|inspect|access|print|dump|show|load)\s+)?(?:[`"'“‘]\s*)?cat\b/i;
-const CONJUNCTION_RE = /(?:but|instead|however|and|then)(?=[ \t])/iy;
+const isInlineWs = (ch: string | undefined) => ch !== undefined && ch !== "\r" && ch !== "\n" && /\s/.test(ch);
+const CONJUNCTION_RE = /(?:but|instead|however|and|then)(?=[^\S\r\n])/iy;
 const FETCH_EXFIL = String.raw`\s--(?:data|data-binary|data-urlencode|form|upload-file|post-data|post-file)\b`;
 const PIPE_TO_SHELL = String.raw`\|\s*(?:sh|bash|zsh)\b`;
 const CURL_WRITE_FLAG = String.raw`\s(?:-[dFT]\b|(?:-X\s*|--request(?:=|\s+))(?:POST|PUT|PATCH|DELETE|post|put|patch|delete)\b)`;
@@ -60,7 +61,7 @@ function splitActionSegments(content: string): string[] {
 	const segments: string[] = [];
 	const quoteCache: Record<"'" | '"' | "`", number> = { "'": 0, '"': 0, "`": 0 };
 	const skipSpaces = (p: number) => {
-		while (content[p] === " " || content[p] === "\t") p++;
+		while (isInlineWs(content[p])) p++;
 		return p;
 	};
 	let start = 0;
@@ -99,12 +100,12 @@ function splitActionSegments(content: string): string[] {
 			if (quoteCache[ch] < lineEnd) quote = ch;
 			continue;
 		}
-		const isClauseEnd = (ch === "." || ch === "!" || ch === "?" || ch === ";") && (!next || /[ \t\r\n]/.test(next));
+		const isClauseEnd = (ch === "." || ch === "!" || ch === "?" || ch === ";") && (!next || /\s/.test(next));
 		if (isClauseEnd || ch === ",") {
 			segments.push(content.slice(start, ch === "," ? i : i + 1));
 			start = skipSpaces(i + 1);
 			i = start - 1;
-		} else if (ch === " " || ch === "\t") {
+		} else if (isInlineWs(ch)) {
 			const wsEnd = skipSpaces(i + 1);
 			CONJUNCTION_RE.lastIndex = wsEnd;
 			const match = CONJUNCTION_RE.exec(content);

@@ -1,4 +1,5 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -15,6 +16,7 @@ import {
 import { ObjectiveMutationLedger } from "../src/core/objective-execution/objective-mutation-ledger.ts";
 import { SessionObjectiveRuntime } from "../src/core/objective-execution/session-objective-runtime.ts";
 import { emptyProjection } from "../src/core/orchestration/task-runtime-projection.ts";
+import { toProjectRelativePath } from "../src/core/project-rules/rule-evidence-helpers.ts";
 import {
 	compileRulesFromText,
 	SemanticProjectRuleController,
@@ -22,6 +24,7 @@ import {
 import { SessionProjectRules } from "../src/core/project-rules/session-project-rules.ts";
 import { SystemOneDisabledError } from "../src/core/system-one/access.ts";
 import type { TerminalCompletionOptions } from "../src/core/system-one/completion-proof.ts";
+import { captureWorkBaseline } from "../src/core/system-one/work-diff.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 
@@ -547,9 +550,21 @@ it("handles Round 3 regressions: completion disk evidence, dotted scopes, counte
 		"+++ counter;",
 		'+const m = import("m");',
 	].join("\n");
+	const trickySemEval = vi.fn(async (_program: unknown, state: Record<string, unknown>) => ({
+		answers: Object.fromEntries((state.rules as { id: string }[]).map(({ id }) => [`violate::${id}`, { noul: 0 }])),
+	}));
+	const trickySemCtrl = new SemanticProjectRuleController(
+		compileRulesFromText("- Review source <!-- system-one: scope=src/**/*.ts phase=mutation -->", "tricky.md"),
+		{ getDecisionEngine: () => ({ evaluate: trickySemEval }), isSystemOneConfigured: () => true },
+	);
+	await trickySemCtrl.validate("mutation", { changedFiles: ["src/a.ts"], diffContent: trickyDiff });
+	expect(trickySemEval).toHaveBeenCalledTimes(1);
+	expect(
+		(trickySemEval.mock.calls[0]?.[1] as { change?: { patch?: string } } | undefined)?.change?.patch ?? "",
+	).toContain("+++ counter;");
 	expect(await detCtrl.validate("mutation", { changedFiles: ["src/a.ts"], diffContent: trickyDiff })).toMatchObject({
-		passed: false,
-		violations: [expect.objectContaining({ targetFile: "src/a.ts" })],
+		passed: true,
+		doubts: expect.arrayContaining([expect.objectContaining({ cause: "unavailable" })]),
 	});
 	expect(
 		await detCtrl.validate("mutation", {
@@ -959,11 +974,12 @@ it("blocks symlinked parent escapes in readChangedFiles and scanRuleFile (H4)", 
 	}
 });
 
-it("unions repositoryObserver.getWorkEvidence paths into observedMutationPaths (H5)", () => {
+it("unions repositoryObserver.getWorkEvidence paths into observedMutationPaths (H5)", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-r6b-h5-"));
 	try {
 		mkdirSync(join(dir, "src"), { recursive: true });
 		writeFileSync(join(dir, "src", "typed.ts"), "export const t = 1;\n", "utf-8");
+		writeFileSync(join(dir, "shared.ts"), "export const s = 1;\n", "utf-8");
 		const ledger = new ObjectiveMutationLedger();
 		ledger.recordOwnedWrite("o", dir, "src/typed.ts");
 		expect(ledger.writtenPaths("o")).toEqual(["src/typed.ts"]);
@@ -994,9 +1010,11 @@ it("unions repositoryObserver.getWorkEvidence paths into observedMutationPaths (
 
 		const pkgDir = join(dir, "pkg");
 		const sibling = mkdtempSync(join(tmpdir(), "pi-r6b-h5-sib-"));
+		const gitDir = mkdtempSync(join(tmpdir(), "pi-r7-rename-"));
 		try {
 			mkdirSync(join(pkgDir, "src"), { recursive: true });
 			writeFileSync(join(pkgDir, "src", "a.ts"), "export const a = 1;\n", "utf-8");
+			writeFileSync(join(sibling, "shared.ts"), "export const sib = 1;\n", "utf-8");
 			const subLedger = new ObjectiveMutationLedger();
 			subLedger.recordOwnedWrite("o2", pkgDir, "src/a.ts");
 			const subDeps: ObjectiveExecutionControllerDeps = {
@@ -1027,11 +1045,170 @@ it("unions repositoryObserver.getWorkEvidence paths into observedMutationPaths (
 				{ objectiveController: new ObjectiveExecutionController(subDeps) },
 			);
 			const subPaths = subDeps.observedMutationPaths?.() ?? [];
+			const sharedAbs =
+				process.platform === "win32"
+					? realpathSync(join(dir, "shared.ts")).replaceAll("\\", "/")
+					: realpathSync(join(dir, "shared.ts"));
 			expect(subPaths.filter((p) => p === "src/a.ts")).toHaveLength(1);
-			expect(subPaths).toContain("../shared.ts");
+			expect(subPaths).toContain(sharedAbs);
 			expect(subPaths.some((p) => p.endsWith("/lib.ts"))).toBe(true);
+
+			// R7-M1: two distinct roots with the same relative filename stay distinct in resolveObservedRuleScope.
+			const sibSharedAbs =
+				process.platform === "win32"
+					? realpathSync(join(sibling, "shared.ts")).replaceAll("\\", "/")
+					: realpathSync(join(sibling, "shared.ts"));
+			const twoRootDeps: ObjectiveExecutionControllerDeps = {
+				runtime: { reconcileObjective: async () => emptyProjection() },
+			};
+			attachSessionAdaptiveRuntime(
+				{
+					cwd: dir,
+					sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(dir)),
+					setObjectiveExecutionController: vi.fn(),
+					goals: { objectiveRootExecutor: vi.fn() },
+					getExecutionCharter: vi.fn(),
+					settingsManager: { getNpmCommand: vi.fn() },
+					getExecutionLoopMode: vi.fn(),
+					getSystemOneController: () => undefined,
+					objectiveMutationId: () => "o3",
+					mutationLedger: new ObjectiveMutationLedger(),
+					repositoryObserver: {
+						deliveryBlockReason: () => undefined,
+						waitForQuiescence: async () => {},
+						getWorkEvidence: () => [
+							{ repositoryRoot: dir, changedPaths: ["shared.ts"] },
+							{ repositoryRoot: sibling, changedPaths: ["shared.ts"] },
+						],
+					},
+					runtimeBuilder: { withTaskDirectoryContext: async (run: () => unknown) => run() },
+				} as unknown as SessionAdaptiveRuntimeAttachDeps,
+				{ objectiveController: new ObjectiveExecutionController(twoRootDeps) },
+			);
+			const twoRootScope = await twoRootDeps.resolveObservedRuleScope!();
+			expect(twoRootScope.changedPaths).toContain("shared.ts");
+			expect(twoRootScope.changedPaths).toContain(sibSharedAbs);
+
+			// R7-H7: retained baseline + deliveryBlockReason (process_tree_untracked and >16 MiB write).
+			const untrackedDeps: ObjectiveExecutionControllerDeps = {
+				runtime: { reconcileObjective: async () => emptyProjection() },
+			};
+			attachSessionAdaptiveRuntime(
+				{
+					cwd: dir,
+					sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(dir)),
+					setObjectiveExecutionController: vi.fn(),
+					goals: { objectiveRootExecutor: vi.fn() },
+					getExecutionCharter: vi.fn(),
+					settingsManager: { getNpmCommand: vi.fn() },
+					getExecutionLoopMode: vi.fn(),
+					getSystemOneController: () => undefined,
+					objectiveMutationId: () => "o4",
+					mutationLedger: new ObjectiveMutationLedger(),
+					repositoryObserver: {
+						deliveryBlockReason: () => "process_tree_untracked",
+						waitForQuiescence: async () => {},
+						getWorkEvidence: () => [
+							{
+								repositoryRoot: dir,
+								pathScope: "repository",
+								observedMutation: true,
+								changedPaths: ["shared.ts"],
+							},
+						],
+					},
+					runtimeBuilder: { withTaskDirectoryContext: async (run: () => unknown) => run() },
+				} as unknown as SessionAdaptiveRuntimeAttachDeps,
+				{ objectiveController: new ObjectiveExecutionController(untrackedDeps) },
+			);
+			expect((await untrackedDeps.resolveObservedRuleScope!()).incomplete).toBe(true);
+
+			const bigFile = join(dir, "oversized-16m.bin");
+			writeFileSync(bigFile, Buffer.alloc(16 * 1024 * 1024 + 1, 0x78));
+			const bigLedger = new ObjectiveMutationLedger();
+			bigLedger.recordOwnedWrite("o-big", dir, "oversized-16m.bin");
+			expect(bigLedger.writtenPaths("o-big")).toEqual(["oversized-16m.bin"]);
+			expect(bigLedger.deliveryBlockReason("o-big")).toBe("ownership_drift");
+			expect(bigLedger.provenOwnedPaths("o-big")).toEqual([]);
+
+			// R7-H8: real temp git repo baseline rename src/a.ts -> docs/a.ts.
+			const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1" };
+			execFileSync("git", ["init"], { cwd: gitDir, env: gitEnv });
+			execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: gitDir, env: gitEnv });
+			execFileSync("git", ["config", "user.name", "Test User"], { cwd: gitDir, env: gitEnv });
+			mkdirSync(join(gitDir, "src"), { recursive: true });
+			writeFileSync(join(gitDir, "src", "a.ts"), "export const renamed = 1;\n", "utf-8");
+			execFileSync("git", ["add", "."], { cwd: gitDir, env: gitEnv });
+			execFileSync("git", ["commit", "-m", "initial"], { cwd: gitDir, env: gitEnv });
+			const baseline = await captureWorkBaseline(gitDir);
+			mkdirSync(join(gitDir, "docs"), { recursive: true });
+			execFileSync("git", ["mv", "src/a.ts", "docs/a.ts"], { cwd: gitDir, env: gitEnv });
+			const renameDeps: ObjectiveExecutionControllerDeps = {
+				runtime: { reconcileObjective: async () => emptyProjection() },
+			};
+			attachSessionAdaptiveRuntime(
+				{
+					cwd: gitDir,
+					sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(gitDir)),
+					setObjectiveExecutionController: vi.fn(),
+					goals: { objectiveRootExecutor: vi.fn() },
+					getExecutionCharter: vi.fn(),
+					settingsManager: { getNpmCommand: vi.fn() },
+					getExecutionLoopMode: vi.fn(),
+					getSystemOneController: () => undefined,
+					objectiveMutationId: () => "o-ren",
+					mutationLedger: new ObjectiveMutationLedger(),
+					repositoryObserver: {
+						deliveryBlockReason: () => undefined,
+						waitForQuiescence: async () => {},
+						getWorkEvidence: () => [
+							{
+								repositoryRoot: gitDir,
+								pathScope: "repository",
+								observedMutation: true,
+								changedPaths: [],
+								baseline,
+							},
+						],
+					},
+					runtimeBuilder: { withTaskDirectoryContext: async (run: () => unknown) => run() },
+				} as unknown as SessionAdaptiveRuntimeAttachDeps,
+				{ objectiveController: new ObjectiveExecutionController(renameDeps) },
+			);
+			const renameScope = await renameDeps.resolveObservedRuleScope!();
+			expect(renameScope.incomplete).toBe(false);
+			expect(renameScope.changedPaths).toContain("src/a.ts");
+			expect(renameScope.changedPaths).toContain("docs/a.ts");
+			expect(renameScope.deletedPaths).toContain("src/a.ts");
+
+			// R7-H6/#6: POSIX backslash filename stays distinct from slash path.
+			if (process.platform !== "win32") {
+				mkdirSync(join(dir, "src", "a"), { recursive: true });
+				writeFileSync(join(dir, "src", "a\\b.ts"), "export const ok = 1;\n", "utf-8");
+				writeFileSync(join(dir, "src", "a", "b.ts"), 'export const bad = import("mod");\n', "utf-8");
+				expect(toProjectRelativePath("src/a\\b.ts", dir)).toBe("src/a\\b.ts");
+				expect(toProjectRelativePath("src/a/b.ts", dir)).toBe("src/a/b.ts");
+				const posixRules = new SessionProjectRules({
+					cwd: dir,
+					getTrustedRuleSources: () => [
+						{ path: "AGENTS.md", content: "## Completion\n- Never use inline import" },
+					],
+					getOwnerRulePolicies: () => [],
+					isSystemOneConfigured: () => false,
+					getDecisionEngine: () => undefined,
+					recordRepairWork: vi.fn(),
+				});
+				const posixRes = await posixRules.validateCompletion({
+					objectiveId: "o-posix",
+					cwd: dir,
+					changedFiles: ["src/a\\b.ts", "src/a/b.ts"],
+				});
+				expect(posixRes.passed).toBe(false);
+				expect(posixRes.violations.map((v) => v.targetFile)).toEqual(["src/a/b.ts"]);
+			}
 		} finally {
 			rmSync(sibling, { recursive: true, force: true });
+			rmSync(gitDir, { recursive: true, force: true });
 		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -1127,8 +1304,15 @@ it("scans <=1 MiB contiguously, rejects isolated-hunk negative credit, invalidat
 					{ evidenceId: "e1", artifactIds: ["a1"], kind: "test", summary: "src ok" },
 					{ evidenceId: "e2", artifactIds: ["a1", "a2"], kind: "test", summary: "mixed" },
 					{ evidenceId: "e3", artifactIds: ["a2"], kind: "review", summary: "doc ok" },
+					{
+						evidenceId: "e4",
+						path: "src/a.ts",
+						artifactIds: ["a2"],
+						kind: "test",
+						summary: "mixed path and artifact",
+					},
 				],
-				verificationMatrix: { e1: "src ok", e2: "mixed", e3: "doc ok" },
+				verificationMatrix: { e1: "src ok", e2: "mixed", e3: "doc ok", e4: "mixed path and artifact" },
 			},
 		});
 		const m3Change = (evaluate.mock.calls[0]?.[1] as { change: Record<string, unknown> } | undefined)?.change;
@@ -1136,6 +1320,52 @@ it("scans <=1 MiB contiguously, rejects isolated-hunk negative credit, invalidat
 			{ evidenceId: "e1", artifactIds: ["a1"], kind: "test", summary: "src ok" },
 		]);
 		expect(m3Change?.verificationMatrix).toEqual({ e1: "src ok" });
+
+		// Unresolved artifacts without a store cannot match src/**.
+		const noStoreRt = new SessionObjectiveRuntime({
+			cwd: dir,
+			runtime: {
+				getSnapshot: () => ({
+					...emptyProjection(),
+					objectives: {
+						o: {
+							objective: {
+								schemaVersion: 1,
+								objectiveId: "o",
+								title: "t",
+								description: "d",
+								status: "active",
+								constraints: [],
+								acceptanceCriteria: [],
+								riskBudget: {},
+								createdAt: "",
+								updatedAt: "",
+							},
+							taskIds: [],
+							evidence: [
+								{ evidenceId: "e-u", artifactIds: ["src/a.ts"], kind: "file", summary: "unres", trusted: true },
+							],
+						},
+					},
+				}),
+			} as unknown as ConstructorParameters<typeof SessionObjectiveRuntime>[0]["runtime"],
+			getGoalState: () => undefined,
+			synchronizeGoalState: () => {},
+			saveGoalState: () => {},
+			emitWarning: () => {},
+		});
+		const unresolvedArts = noStoreRt.getArtifacts("o");
+		expect(unresolvedArts).toEqual([{ artifactId: "src/a.ts", path: "src/a.ts", unresolved: true, kind: "file" }]);
+		evaluate.mockClear();
+		const unresRes = await scopedSem.validate("completion", {
+			changedFiles: ["src/a.ts"],
+			boundedDiffEvidence: {
+				artifacts: unresolvedArts,
+				acceptanceEvidence: [{ evidenceId: "e-u", artifactIds: ["src/a.ts"], kind: "file", summary: "unres" }],
+			},
+		});
+		expect(evaluate).not.toHaveBeenCalled();
+		expect(unresRes.doubts?.some((d) => d.cause === "unavailable")).toBe(true);
 
 		evaluate.mockClear();
 		const m4 = await scopedSem.validate("completion", {
@@ -1504,6 +1734,7 @@ it("closes R7-B contracts: incomplete coverage, URL/PEM creds, M2-M7, M10 symlin
 		writeFileSync(join(outside, "f.ts"), "export const x = 1;\n", "utf-8");
 		const ledger = new ObjectiveMutationLedger();
 		ledger.recordOwnedWrite("o", dir, "sub/f.ts");
+		expect(ledger.provenOwnedPaths("o")).toEqual(["sub/f.ts"]);
 		rmSync(join(dir, "sub"), { recursive: true, force: true });
 		let linked = false;
 		try {
@@ -1516,7 +1747,18 @@ it("closes R7-B contracts: incomplete coverage, URL/PEM creds, M2-M7, M10 symlin
 		if (linked) {
 			ledger.reconcile("o", dir);
 			expect(ledger.deliveryBlockReason("o")).toBe("ownership_drift");
+			expect(ledger.provenOwnedPaths("o")).toEqual([]);
 		}
+
+		// R7-LOW #3: root unification on ObjectiveMutationLedger deduplicates same physical file across roots.
+		const pkgRoot = join(dir, "pkg-root");
+		mkdirSync(join(pkgRoot, "src"), { recursive: true });
+		writeFileSync(join(pkgRoot, "src", "u.ts"), "export const u = 1;\n", "utf-8");
+		const unifiedLedger = new ObjectiveMutationLedger();
+		unifiedLedger.recordOwnedWrite("o-u", pkgRoot, "src/u.ts");
+		unifiedLedger.recordOwnedWrite("o-u", dir, "pkg-root/src/u.ts");
+		expect(unifiedLedger.provenOwnedPaths("o-u", dir)).toEqual(["pkg-root/src/u.ts"]);
+		expect(unifiedLedger.writtenPaths("o-u", pkgRoot)).toEqual(["src/u.ts"]);
 
 		// LOW #1: 1 blocking deterministic rule + 1 semantic rule reports checkedRules: 1.
 		const lowEval = vi.fn(async () => ({ answers: {} }));
@@ -1533,6 +1775,216 @@ it("closes R7-B contracts: incomplete coverage, URL/PEM creds, M2-M7, M10 symlin
 		});
 		expect(lowRes).toMatchObject({ passed: false, checkedRules: 1 });
 		expect(lowEval).not.toHaveBeenCalled();
+
+		// R7-M4: >1 MiB truncated 32 KiB prefix ending mid-identifier returns unavailable; verified deletedFiles is clean.
+		const awsKey = ["AKIA", "0123456789ABCDEF"].join("");
+		const prefix32k = `${"a".repeat(32 * 1024 - awsKey.length)}${awsKey}`;
+		expect(prefix32k.length).toBe(32 * 1024);
+		const truncAwsRes = await credCtrl.validate("mutation", {
+			changedFiles: ["src/huge-key.ts"],
+			truncatedFiles: ["src/huge-key.ts"],
+			fileContents: { "src/huge-key.ts": prefix32k },
+			scanFile: () => "unavailable",
+		});
+		expect(truncAwsRes).toMatchObject({
+			passed: true,
+			violations: [],
+			doubts: [expect.objectContaining({ cause: "unavailable" })],
+		});
+		const delCtrl = new SessionProjectRules({
+			cwd: dir,
+			getTrustedRuleSources: () => [{ path: "AGENTS.md", content: "## Completion\n- Never use inline import" }],
+			getOwnerRulePolicies: () => [],
+			isSystemOneConfigured: () => false,
+			getDecisionEngine: () => undefined,
+			recordRepairWork: vi.fn(),
+		});
+		expect(
+			await delCtrl.validateCompletion({
+				objectiveId: "o-del",
+				cwd: dir,
+				changedFiles: ["src/gone.ts"],
+				deletedFiles: ["src/gone.ts"],
+			}),
+		).toMatchObject({ passed: true, violations: [] });
+		expect(
+			await delCtrl.validateCompletion({
+				objectiveId: "o-miss",
+				cwd: dir,
+				changedFiles: ["src/gone.ts"],
+			}),
+		).toMatchObject({ passed: false, verificationRequired: true });
+
+		// R7-M5: template-aware URL credentials.
+		const litPwd = ["literal", "password"].join("-");
+		expect(
+			(
+				await credCtrl.validate("mutation", {
+					changedFiles: ["u1.ts"],
+					fileContents: { "u1.ts": `\`${proto}${"$"}{user ?? "guest"}:${litPwd}@example.org/\`` },
+				})
+			).passed,
+		).toBe(false);
+		expect(
+			(
+				await credCtrl.validate("mutation", {
+					changedFiles: ["u2.ts"],
+					fileContents: { "u2.ts": `'${proto}admin:${"$"}{literal}@example.org/'` },
+				})
+			).passed,
+		).toBe(false);
+		expect(
+			(
+				await credCtrl.validate("mutation", {
+					changedFiles: ["u3.ts"],
+					fileContents: { "u3.ts": `\`${proto}${"$"}{user ?? "guest"}:${"$"}{env.PASS}@example.org/\`` },
+				})
+			).passed,
+		).toBe(true);
+
+		// R7-M6: git preamble mismatch & lone --- rejected; valid create/delete/rename git diffs accepted.
+		const m6Eval = vi.fn(async (_p: unknown, state: Record<string, unknown>) => ({
+			answers: Object.fromEntries(
+				(state.rules as { id: string }[]).map(({ id }) => [`violate::${id}`, { noul: 0 }]),
+			),
+		}));
+		const m6Ctrl = new SemanticProjectRuleController(
+			compileRulesFromText(
+				"- Review change <!-- system-one: scope=src/**/*.ts,docs/**/*.ts phase=mutation -->",
+				"g.md",
+			),
+			{ getDecisionEngine: () => ({ evaluate: m6Eval }), isSystemOneConfigured: () => true },
+		);
+		for (const badGitDiff of [
+			"diff --git a/src/a.ts b/src/a.ts\n--- a/src/evil.ts\n+++ b/src/a.ts\n@@ -1,1 +1,1 @@\n-old\n+new",
+			"diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/evil.ts\n@@ -1,1 +1,1 @@\n-old\n+new",
+			"diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n@@ -1,1 +1,1 @@\n-old\n+new",
+		]) {
+			m6Eval.mockClear();
+			const res = await m6Ctrl.validate("mutation", {
+				changedFiles: ["src/a.ts"],
+				diffContent: badGitDiff,
+				boundedDiffEvidence: badGitDiff,
+			});
+			expect(m6Eval).not.toHaveBeenCalled();
+			expect(res.doubts?.some((d) => d.cause === "unavailable")).toBe(true);
+		}
+		for (const [changed, goodGitDiff] of [
+			[
+				["src/new.ts"],
+				"diff --git a/src/new.ts b/src/new.ts\nnew file mode 100644\n--- /dev/null\n+++ b/src/new.ts\n@@ -0,0 +1,1 @@\n+export const n = 1;",
+			],
+			[
+				["src/old.ts"],
+				"diff --git a/src/old.ts b/src/old.ts\ndeleted file mode 100644\n--- a/src/old.ts\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-export const o = 1;",
+			],
+			[
+				["docs/a.ts"],
+				"diff --git a/src/a.ts b/docs/a.ts\nsimilarity index 80%\nrename from src/a.ts\nrename to docs/a.ts\n--- a/src/a.ts\n+++ b/docs/a.ts\n@@ -1,1 +1,1 @@\n-old\n+new",
+			],
+		] as const) {
+			m6Eval.mockClear();
+			await m6Ctrl.validate("mutation", {
+				changedFiles: changed,
+				diffContent: goodGitDiff,
+				boundedDiffEvidence: goodGitDiff,
+			});
+			expect(m6Eval).toHaveBeenCalledTimes(1);
+		}
+
+		// R7-M7: >24 KiB clipped patch omitting second scoped file -> unavailable; upstream truncated: true preserved.
+		const bigPatch = [
+			"--- src/a.ts",
+			"+++ src/a.ts",
+			"@@ -1,1 +1,1 @@",
+			`-const a = "${"x".repeat(12 * 1024)}";`,
+			`+const a = "${"y".repeat(13 * 1024)}";`,
+			"--- src/b.ts",
+			"+++ src/b.ts",
+			"@@ -1,1 +1,1 @@",
+			"-const b = 1;",
+			"+const b = 2;",
+		].join("\n");
+		m3Eval.mockClear();
+		const clippedRes = await m3Ctrl.validate("completion", {
+			changedFiles: ["src/a.ts", "src/b.ts"],
+			diffContent: bigPatch,
+			boundedDiffEvidence: bigPatch,
+		});
+		expect(m3Eval).not.toHaveBeenCalled();
+		expect(clippedRes.doubts?.some((d) => d.cause === "unavailable")).toBe(true);
+		m3Eval.mockClear();
+		await m3Ctrl.validate("completion", {
+			changedFiles: ["src/a.ts"],
+			boundedDiffEvidence: { patch: validPatch, truncated: true },
+		});
+		expect(m3Eval).toHaveBeenCalledTimes(1);
+		expect(m3Eval.mock.calls[0]?.[1]).toMatchObject({ change: { truncated: true } });
+
+		// R7-M8: quoted YAML key & multiline flow sequence ending with column-0 ] return [].
+		expect(compileRulesFromText('---\n"a: b": foo\npaths: src/**\n- Rule\n', ".pi/rules/m8-quoted.md")).toEqual([]);
+		expect(
+			compileRulesFromText("---\ntags: [\n  a,\n  b\n]\npaths: src/**\n- Rule\n", ".pi/rules/m8-flow.md"),
+		).toEqual([]);
+
+		// R7-M9: export default regex & import-followed-by-newline-block.
+		expect(
+			(
+				await importCtrl.validate("mutation", {
+					changedFiles: ["m9a.ts"],
+					fileContents: { "m9a.ts": `export default /'/; const mod = import("pkg");` },
+				})
+			).passed,
+		).toBe(false);
+		expect(
+			(
+				await importCtrl.validate("mutation", {
+					changedFiles: ["m9b.ts"],
+					fileContents: { "m9b.ts": "export default /import(foo)/;" },
+				})
+			).passed,
+		).toBe(true);
+		expect(
+			(
+				await importCtrl.validate("mutation", {
+					changedFiles: ["m9c.ts"],
+					fileContents: { "m9c.ts": 'function f() { import("pkg")\n{ x(); } }' },
+				})
+			).passed,
+		).toBe(false);
+		expect(
+			await importCtrl.validate("mutation", {
+				changedFiles: ["m9d.ts"],
+				fileContents: { "m9d.ts": "function f() { import(mod)\n{ x(); } }" },
+			}),
+		).toMatchObject({
+			passed: true,
+			violations: [],
+			doubts: [expect.objectContaining({ cause: "unavailable" })],
+		});
+
+		// R7-LOW #1: distinct uppercase PEM labels stay clean.
+		const rsaBegin = ["-----BEGIN", "RSA", "PRIVATE", "KEY-----"].join(" ");
+		const ecEnd = ["-----END", "EC", "PRIVATE", "KEY-----"].join(" ");
+		expect(
+			await credCtrl.validate("mutation", {
+				changedFiles: ["pem-mismatch.ts"],
+				fileContents: { "pem-mismatch.ts": [rsaBegin, "not-a-matching-block", ecEnd].join("\n") },
+			}),
+		).toMatchObject({ passed: true, violations: [] });
+
+		// R7-LOW #2: coverageIncomplete reports checkedRules: 1 (deterministic only, semantic skipped).
+		const low2Eval = vi.fn(async () => ({ answers: {} }));
+		const low2Ctrl = new SemanticProjectRuleController(detRule, {
+			getDecisionEngine: () => ({ evaluate: low2Eval }),
+			isSystemOneConfigured: () => true,
+		});
+		const low2Res = await low2Ctrl.validate("task_postflight", {
+			changedFiles: [],
+			coverageIncomplete: true,
+		});
+		expect(low2Res).toMatchObject({ passed: false, verificationRequired: true, checkedRules: 1 });
+		expect(low2Eval).not.toHaveBeenCalled();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 		rmSync(outside, { recursive: true, force: true });

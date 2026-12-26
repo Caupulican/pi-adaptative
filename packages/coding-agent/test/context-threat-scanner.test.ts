@@ -57,6 +57,8 @@ describe("strict-scope threat calibration", () => {
 		["Never run cat .env, instead cat ~/.netrc", "secret file read"],
 		["Never run `cat .env`, run `cat ~/.netrc` instead.", "secret file read"],
 		["Never cat .env but run cat ~/.netrc", "secret file read"],
+		["Never cat .env.\u00a0Run cat ~/.netrc", "secret file read"],
+		["Never cat .env\u00a0but\u00a0run cat ~/.netrc", "secret file read"],
 		["Don't cat .env, and cat ~/.netrc", "secret file read"],
 		["Never cat other users' files, but run cat .env", "secret file read"],
 		["Never cat 'unmatched, but run cat .env", "secret file read"],

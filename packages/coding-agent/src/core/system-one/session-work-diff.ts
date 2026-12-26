@@ -483,6 +483,8 @@ export async function readGoalWorkDiff(
 	let omittedChars = 0;
 	const files: string[] = [];
 	const untracked: string[] = [];
+	const statusFiles: string[] = [];
+	const deletedFiles: string[] = [];
 	const suppressions: AddedSuppression[] = [];
 	const diagnostics: string[] = [];
 	for (const scope of changed) {
@@ -515,6 +517,12 @@ export async function readGoalWorkDiff(
 		for (const path of work.untracked) {
 			untracked.push(path);
 		}
+		for (const path of work.statusFiles ?? work.files) {
+			statusFiles.push(path);
+		}
+		for (const path of work.deletedFiles ?? []) {
+			deletedFiles.push(path);
+		}
 	}
 	if (
 		files.length > WORK_DIFF_FILES_LIMIT ||
@@ -528,6 +536,8 @@ export async function readGoalWorkDiff(
 		files,
 		omittedChars,
 		untracked,
+		statusFiles,
+		deletedFiles,
 		suppressions,
 		repositories,
 		...(diagnostics.length ? { diagnostic: diagnostics.join("\n").slice(0, 2048) } : {}),

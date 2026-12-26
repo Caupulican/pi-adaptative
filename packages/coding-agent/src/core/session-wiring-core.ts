@@ -18,6 +18,7 @@ import type { Agent } from "../kernel/index.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../kernel/isolated-completion.ts";
 import type { CustomMessage } from "../kernel/messages.ts";
 import { OwnerInputLedger } from "../kernel/owner-input-ledger.ts";
+import { findRepositoryGitDirectory } from "../kernel/path-scope.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import { runOrQueueCustomEntry } from "../kernel/session-mutation-queue.ts";
 import { writeTerminalWarnings } from "../kernel/terminal-warnings.ts";
@@ -524,7 +525,10 @@ export abstract class SessionWiringCore {
 			getLastUserRequest: () => this._promptSubmission?.lastUserRequest ?? "",
 			getOwnerRulePolicies: () => this._ownerRules.list(),
 			getProjectRules: () => this._projectRules,
-			getWrittenMutationPaths: () => this._mutationLedger.writtenPaths(this.objectiveMutationId()),
+			getWrittenMutationPaths: () => {
+				const gitRoot = findRepositoryGitDirectory(this._cwd, "readable")?.root ?? this._cwd;
+				return this._mutationLedger.writtenPaths(this.objectiveMutationId(), gitRoot);
+			},
 			getAllTools: () => this._runtimeBuilder.getAllTools(),
 			getToolSourceInfo: (name) => this._runtimeBuilder.getToolSourceInfo(name),
 			getRouterCandidatePool: () => this._getRouterCandidatePool(),
@@ -986,6 +990,9 @@ export abstract class SessionWiringCore {
 	}
 	protected _verificationTracker(): VerificationObligationTracker {
 		return new VerificationObligationTracker(this.agent.state.messages);
+	}
+	getToolArtifactStore(): ArtifactStore {
+		return this._getToolArtifactStore();
 	}
 	protected _getToolArtifactStore(): ArtifactStore {
 		return this._pipeline.getToolArtifactStore();

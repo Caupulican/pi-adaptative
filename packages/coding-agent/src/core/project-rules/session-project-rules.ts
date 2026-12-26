@@ -61,11 +61,16 @@ function safeRealpathSync(path: string): string | undefined {
 		return undefined;
 	}
 }
+const fmtPath = (p: string) => (process.platform === "win32" ? normalizeSlashes(p) : p);
 function evidenceKey(file: string, absCwd: string): string {
 	const absolute = resolve(absCwd, file);
-	return normalizeSlashes(pathContains(absCwd, absolute) ? relative(absCwd, absolute) || file : absolute);
+	return fmtPath(pathContains(absCwd, absolute) ? relative(absCwd, absolute) || file : absolute);
 }
-function scanRuleFile(filePath: string, absCwd: string, test: (chunk: string) => boolean): RuleFileScanResult {
+function scanRuleFile(
+	filePath: string,
+	absCwd: string,
+	test: (chunk: string) => boolean | RuleFileScanResult,
+): RuleFileScanResult {
 	const rootReal = safeRealpathSync(absCwd);
 	if (!rootReal) return "unavailable";
 	try {
@@ -75,7 +80,9 @@ function scanRuleFile(filePath: string, absCwd: string, test: (chunk: string) =>
 					return "unavailable";
 				}
 				const buf = readFileDescriptorBoundedSync(fd, MAX_RULE_FULL_SCAN_BYTES);
-				return !buf ? "unavailable" : test(buf.toString("utf-8")) ? "match" : "clean";
+				if (!buf) return "unavailable";
+				const r = test(buf.toString("utf-8"));
+				return r === true ? "match" : r === false ? "clean" : r;
 			}) ?? "unavailable"
 		);
 	} catch (error) {
@@ -252,9 +259,11 @@ export class SessionProjectRules {
 		const absCwd = resolve(effectiveCwd);
 		const callerContents = input.fileContents ?? {};
 		const callerKeys = new Set(Object.keys(callerContents).map((f) => evidenceKey(f, absCwd)));
+		const deletedSet = new Set((input.deletedFiles ?? []).map((f) => evidenceKey(f, absCwd)));
 		const read = this.readChangedFiles(
 			input.changedFiles.filter((f) => !callerKeys.has(evidenceKey(f, absCwd))),
 			effectiveCwd,
+			deletedSet,
 		);
 		return {
 			...input,
@@ -268,6 +277,7 @@ export class SessionProjectRules {
 	private readChangedFiles(
 		changedFiles: readonly string[],
 		effectiveCwd: string,
+		deletedSet?: ReadonlySet<string>,
 	): { contents: Record<string, string>; missingFiles: string[]; truncatedFiles: string[] } {
 		const contents: Record<string, string> = {};
 		const missingFiles: string[] = [];
@@ -301,13 +311,13 @@ export class SessionProjectRules {
 					},
 				);
 				if (!slice) {
-					missingFiles.push(key);
+					if (!deletedSet?.has(key)) missingFiles.push(key);
 					continue;
 				}
 				contents[key] = slice.content;
 				if (slice.truncated) truncatedFiles.push(key);
 			} catch (error) {
-				missingFiles.push(key);
+				if (!isEnoent(error) || !deletedSet?.has(key)) missingFiles.push(key);
 				if (!isEnoent(error))
 					harnessLog.debug("project-rules", "project rule evidence unreadable", () => ({
 						file: key,

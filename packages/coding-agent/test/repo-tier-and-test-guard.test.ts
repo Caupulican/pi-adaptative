@@ -936,6 +936,8 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"caffeinate git --config-env=alias.c=EV c -n",
 			'env -S "--unknown-flag git status"',
 			'env -S "rm \\c foo"',
+			"env -S 'git\\_commit\\_-n'",
+			"env -S 'git -c \"alias.c=!git\\_commit\" c -n'",
 		]) {
 			expect(
 				classify(command).map((op) => op.class),
@@ -964,14 +966,33 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"find -delete (outside)",
 		).toContain("destructive.fs");
 		const tmpRepo = mkdtempSync(join(homedir(), ".pi-tier1-git-root-"));
+		const tmpPkg = join(tmpRepo, "packages");
 		try {
 			mkdirSync(join(tmpRepo, ".git"));
-			mkdirSync(join(tmpRepo, "packages"));
+			mkdirSync(tmpPkg);
 			expect(
 				classify("find -delete", tmpRepo).map((op) => op.class),
 				"find -delete (repo root)",
 			).toContain("destructive.fs");
-			expect(classify("find -delete", join(tmpRepo, "packages")), "find -delete (repo subdir)").toEqual([]);
+			expect(classify("find -delete", tmpPkg), "find -delete (repo subdir)").toEqual([]);
+			for (const cmd of [
+				"git -c 'alias.d=!rm ../item' d",
+				`git --work-tree=${outside.replace(/\\/g, "/")} -c 'alias.d=!rm item' d`,
+				"find -files0-from=- -delete",
+				"cd && rm foo",
+				"cd - && rm foo",
+				`cd -- ${outside.replace(/\\/g, "/")} && rm foo`,
+				`cd -P ${outside.replace(/\\/g, "/")} && rm foo`,
+				"popd && rm foo",
+			]) {
+				expect(
+					classify(cmd, tmpPkg).map((op) => op.class),
+					cmd,
+				).toContain("destructive.fs");
+			}
+			for (const cmd of ["git -c 'alias.d=!rm packages/item' d", "cd -P . && rm foo"]) {
+				expect(classify(cmd, tmpPkg), cmd).toEqual([]);
+			}
 		} finally {
 			rmSync(tmpRepo, { recursive: true, force: true });
 		}
@@ -1022,6 +1043,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 					`rm ${repoLink.replace(/\\/g, "/")}/foo`,
 					`rm ${repoLink.replace(/\\/g, "/")}/../bar`,
 					`find -L ${repoLink.replace(/\\/g, "/")} -delete`,
+					`find ${repoLink.replace(/\\/g, "/")}/ -delete`,
 				]) {
 					expect(
 						classify(linkCmd, repoCwd).map((op) => op.class),
@@ -1080,6 +1102,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			`sh -c "GIT_CONFIG_PARAMETERS=\\"'core.hooksPath=/dev/null'\\" env -i git commit -m x"`,
 			"git commit -- -n",
 			"git --config-env=alias.c=EV status",
+			"env -S 'git commit -m \"hello\\_world\"'",
 		]) {
 			expect(classify(command), command).toEqual([]);
 		}

@@ -598,6 +598,9 @@ function findQuotedOutputSpans(command) {
 			} else if (ch === "|") {
 				segHeadStart = i + 1;
 				segIsOutputCmd = null;
+			} else if (ch === "&" && command[i - 1] !== ">" && command[i - 1] !== "<" && command[i + 1] !== ">") {
+				segHeadStart = i + 1;
+				segIsOutputCmd = null;
 			}
 		}
 	}
