@@ -9,6 +9,7 @@
  * the objective System One routes.
  */
 
+import { fileURLToPath } from "node:url";
 import type { VerificationObligationView } from "../../kernel/verification-obligations.ts";
 import type { ArtifactStore } from "../context/context-artifacts.ts";
 import { executorAdmissionExhausted, goalExecutorScopeKey } from "../goals/goal-executor-refusal.ts";
@@ -19,18 +20,34 @@ import {
 } from "../goals/goal-lifecycle.ts";
 import { applyGoalEvent, type GoalState } from "../goals/goal-state.ts";
 import { currentGoalRequirements, requirementKey } from "../goals/requirement-proof.ts";
+import type { EvidenceContract } from "../orchestration/contracts.ts";
 import type { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import { goalObjectiveId } from "../orchestration/work-state-projection.ts";
 import { readGitHead } from "../system-one/candidate-snapshot.ts";
 import { assertCurrentGoalObjective } from "./current-objective-execution.ts";
+import type { DeliveryArtifact } from "./delivery-bundle.ts";
 import type { RepairWork } from "./objective-repair-work.ts";
 import type { ObjectiveRoute, ObjectiveTerminalResult } from "./objective-route.ts";
 import type { StallEvaluation } from "./objective-stall-fingerprint.ts";
 
+function artifactUriToPath(uri: string): string | undefined {
+	if (!uri) return undefined;
+	if (uri.startsWith("file:")) {
+		try {
+			return fileURLToPath(uri);
+		} catch {
+			return undefined;
+		}
+	}
+	if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(uri) && !/^[a-zA-Z]:[\\/]/.test(uri)) return undefined;
+	return uri;
+}
+
 export interface SessionObjectiveRuntimeDeps {
 	readonly runtime: DurableTaskRuntime;
 	readonly cwd: string;
+	getCwd?(): string;
 	getGoalState(): GoalState | undefined;
 	assertGoalIdentity?(goal: GoalState): void;
 	/** Projects the goal into its durable objective (requirements, evidence, status). */
@@ -179,17 +196,91 @@ export class SessionObjectiveRuntime {
 	}
 
 	getSourceRevision(): string {
-		return readGitHead(this.deps.cwd) ?? "unversioned";
+		return readGitHead(this.deps.getCwd?.() ?? this.deps.cwd) ?? "unversioned";
 	}
 
-	/** Artifacts the objective's evidence points at, resolved through the artifact store when one exists. */
-	getArtifacts(
-		objectiveId: string,
-	): readonly { artifactId: string; path: string; kind?: string; unresolved?: true }[] {
+	/**
+	 * Resolve trusted attempt evidence (`ev.trusted === true`) and artifacts local to the producing
+	 * attempt, namespaced `${attemptId}:${id}` so equal IDs across attempts never collide.
+	 */
+	resolveAttemptEvidence(objectiveId: string): {
+		readonly artifacts: readonly DeliveryArtifact[];
+		readonly evidence: readonly EvidenceContract[];
+	} {
+		const snapshot = this.deps.runtime.getSnapshot();
+		const objective = snapshot.objectives[objectiveId];
+		if (!objective) return { artifacts: [], evidence: [] };
+		const artifacts: DeliveryArtifact[] = [];
+		const evidence: EvidenceContract[] = [];
+		const seenArtifactKeys = new Set<string>();
+		for (const taskId of objective.taskIds ?? []) {
+			const task = snapshot.tasks?.[taskId];
+			if (!task) continue;
+			for (const attemptId of task.attemptIds ?? []) {
+				const result = snapshot.attempts?.[attemptId]?.result;
+				if (!result || result.objectiveId !== objectiveId) continue;
+				const localArtifacts = new Map(result.artifacts.map((artifact) => [artifact.artifactId, artifact]));
+				for (const item of result.evidence) {
+					if (item.trusted !== true) continue;
+					const namespacedIds: string[] = [];
+					for (const rawId of item.artifactIds) {
+						const namespacedId = `${attemptId}:${rawId}`;
+						namespacedIds.push(namespacedId);
+						if (seenArtifactKeys.has(namespacedId)) continue;
+						seenArtifactKeys.add(namespacedId);
+						const local = localArtifacts.get(rawId);
+						if (!local) {
+							artifacts.push({
+								artifactId: namespacedId,
+								path: namespacedId,
+								unresolved: true,
+								kind: item.kind,
+							});
+							continue;
+						}
+						const resolvedPath = artifactUriToPath(local.uri);
+						artifacts.push(
+							resolvedPath
+								? {
+										artifactId: namespacedId,
+										path: resolvedPath,
+										kind: local.kind,
+										...(local.digest ? { hash: local.digest } : {}),
+										...(local.sizeBytes !== undefined ? { sizeBytes: local.sizeBytes } : {}),
+									}
+								: {
+										artifactId: namespacedId,
+										path: local.uri || namespacedId,
+										kind: local.kind,
+										unresolved: true,
+									},
+						);
+					}
+					evidence.push({
+						...item,
+						evidenceId: `${attemptId}:${item.evidenceId}`,
+						artifactIds: namespacedIds,
+					});
+				}
+			}
+		}
+		return { artifacts, evidence };
+	}
+
+	/** Trusted objective-level and attempt-level acceptance evidence with namespaced attempt IDs. */
+	getAcceptanceEvidence(objectiveId: string): readonly EvidenceContract[] {
+		const objectiveEvidence = this.deps.runtime.getSnapshot().objectives[objectiveId]?.evidence ?? [];
+		return [...objectiveEvidence, ...this.resolveAttemptEvidence(objectiveId).evidence];
+	}
+
+	/** Artifacts the objective's trusted evidence points at, via the artifact store or producing attempts. */
+	getArtifacts(objectiveId: string): readonly DeliveryArtifact[] {
 		const store = this.deps.getArtifactStore?.();
 		const evidence = this.deps.runtime.getSnapshot().objectives[objectiveId]?.evidence ?? [];
-		const out: { artifactId: string; path: string; kind?: string; unresolved?: true }[] = [];
+		const out: DeliveryArtifact[] = [];
+		const seen = new Set<string>();
 		for (const item of evidence) {
+			if (item.trusted !== true) continue;
 			for (const artifactId of item.artifactIds) {
 				const ref = store?.readRef(artifactId);
 				if (ref?.path) {
@@ -197,7 +288,12 @@ export class SessionObjectiveRuntime {
 				} else {
 					out.push({ artifactId, path: artifactId, unresolved: true, kind: item.kind });
 				}
+				seen.add(artifactId);
 			}
+		}
+		for (const artifact of this.resolveAttemptEvidence(objectiveId).artifacts) {
+			if (artifact.artifactId && seen.has(artifact.artifactId)) continue;
+			out.push(artifact);
 		}
 		return out;
 	}

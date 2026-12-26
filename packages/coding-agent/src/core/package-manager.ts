@@ -70,7 +70,6 @@ export interface PackageManagerSettingsSource {
 	setPackages(packages: PackageSource[]): void;
 	setProjectPackages(packages: PackageSource[]): void;
 }
-
 const NETWORK_TIMEOUT_MS = 10000;
 const PACKAGE_CAPTURE_TIMEOUT_MS = 30_000;
 const PACKAGE_OPERATION_TIMEOUT_MS = 10 * 60_000;
@@ -78,45 +77,37 @@ const PACKAGE_COMMAND_KILL_GRACE_MS = 2_000;
 const UPDATE_CHECK_CONCURRENCY = 4;
 const GIT_UPDATE_CONCURRENCY = 4;
 const MAX_RESOURCE_PROFILE_SCAN_BYTES = 2 * 1024 * 1024;
-
 export interface ResolvedResource {
 	path: string;
 	enabled: boolean;
 	metadata: PathMetadata;
 }
-
 export interface ResolvedPaths {
 	extensions: ResolvedResource[];
 	skills: ResolvedResource[];
 	prompts: ResolvedResource[];
 	themes: ResolvedResource[];
 }
-
 export type MissingSourceAction = "install" | "skip" | "error";
-
 export interface ProgressEvent {
 	type: "start" | "progress" | "complete" | "error";
 	action: "install" | "remove" | "update" | "clone" | "pull";
 	source: string;
 	message?: string;
 }
-
 export type ProgressCallback = (event: ProgressEvent) => void;
-
 export interface PackageUpdate {
 	source: string;
 	displayName: string;
 	type: "npm" | "git";
 	scope: Exclude<SourceScope, "temporary">;
 }
-
 export interface ConfiguredPackage {
 	source: string;
 	scope: "user" | "project";
 	filtered: boolean;
 	installedPath?: string;
 }
-
 export interface PackageManager {
 	resolve(onMissing?: (source: string) => Promise<MissingSourceAction>): Promise<ResolvedPaths>;
 	install(source: string, options?: { local?: boolean }): Promise<void>;
@@ -134,39 +125,29 @@ export interface PackageManager {
 	setProgressCallback(callback: ProgressCallback | undefined): void;
 	getInstalledPath(source: string, scope: "user" | "project"): string | undefined;
 }
-
 interface PackageManagerOptions {
 	cwd: string;
 	agentDir: string;
 	settingsManager: PackageManagerSettingsSource;
 }
-
 type SourceScope = "user" | "project" | "temporary";
-
 type NpmSource = {
 	type: "npm";
 	spec: string;
 	name: string;
 	pinned: boolean;
 };
-
 type LocalSource = {
 	type: "local";
 	path: string;
 };
-
 type ParsedSource = NpmSource | GitSource | LocalSource;
-
 type InstalledSourceScope = Exclude<SourceScope, "temporary">;
-
 type UpdateTarget<T extends NpmSource | GitSource> = { source: string; scope: InstalledSourceScope; parsed: T };
-
 type PiManifest = Partial<Record<ResourceType, string[]>>;
 type ConfiguredSource = { pkg: PackageSource; scope: InstalledSourceScope };
 type SelectedSource = ConfiguredSource & { parsed: ParsedSource };
-
 type ResourceAccumulator = Record<ResourceType, Map<string, { metadata: PathMetadata; enabled: boolean }>>;
-
 /**
  * Compute a numeric precedence rank for a resource based on its metadata.
  * Lower rank = higher precedence. Used to sort resolved resources so that
@@ -184,34 +165,27 @@ function resourcePrecedenceRank(m: PathMetadata): number {
 	const scopeBase = m.scope === "project" ? 0 : 2;
 	return scopeBase + (m.source === "local" ? 0 : 1);
 }
-
 type ResourceType = "extensions" | "skills" | "prompts" | "themes";
-
 const RESOURCE_TYPES: ResourceType[] = ["extensions", "skills", "prompts", "themes"];
 const PROJECT_INSTRUCTION_RESOURCE_TYPES: ResourceType[] = ["extensions", "skills", "prompts"];
 const NON_PROJECT_INSTRUCTION_RESOURCE_TYPES: ResourceType[] = ["themes"];
-
 const FILE_PATTERNS: Record<ResourceType, RegExp> = {
 	extensions: /\.(ts|js)$/,
 	skills: /\.md$/,
 	prompts: /\.md$/,
 	themes: /\.json$/,
 };
-
 function getHomeDir(): string {
 	return process.env.HOME || homedir();
 }
-
 export function getExtensionTempFolder(agentDir: string): string {
 	const tempFolder = getProcessWorkRun(agentDir, "extensions", "packages").path;
 	chmodSync(tempFolder, 0o700);
 	return tempFolder;
 }
-
 function hasGlobPattern(s: string): boolean {
 	return s.includes("*") || s.includes("?");
 }
-
 function splitPatterns(entries: string[]): { plain: string[]; patterns: string[] } {
 	const plain: string[] = [];
 	const patterns: string[] = [];
@@ -224,7 +198,6 @@ function splitPatterns(entries: string[]): { plain: string[]; patterns: string[]
 	}
 	return { plain, patterns };
 }
-
 function collectFiles(dir: string, filePattern: RegExp, skipNodeModules = true): string[] {
 	return collectResourceFilesRecursively(dir, (entry) => filePattern.test(entry.name), {
 		followSymbolicLinks: true,
@@ -234,7 +207,6 @@ function collectFiles(dir: string, filePattern: RegExp, skipNodeModules = true):
 		skipNodeModules,
 	});
 }
-
 function collectAncestorAgentsSkillDirs(startDir: string): string[] {
 	const skillDirs: string[] = [];
 	let dir = resolve(startDir);
@@ -249,10 +221,8 @@ function collectAncestorAgentsSkillDirs(startDir: string): string[] {
 		}
 		dir = parent;
 	}
-
 	return skillDirs;
 }
-
 function collectAutoFileEntries(dir: string, extension: ".md" | ".json"): string[] {
 	return readResourceDirectory(dir, {
 		followSymbolicLinks: true,
@@ -264,7 +234,6 @@ function collectAutoFileEntries(dir: string, extension: ".md" | ".json"): string
 		.filter((entry) => entry.isFile && entry.name.endsWith(extension))
 		.map((entry) => entry.path);
 }
-
 function readPiManifest(packageRoot: string): PiManifest | null {
 	const packageJsonPath = join(packageRoot, "package.json");
 	if (!existsSync(packageJsonPath)) return null;
@@ -276,7 +245,6 @@ function readPiManifest(packageRoot: string): PiManifest | null {
 		return null;
 	}
 }
-
 function resolveExtensionEntries(dir: string): string[] | null {
 	const manifest = readPiManifest(dir);
 	if (manifest?.extensions?.length) {
@@ -291,20 +259,16 @@ function resolveExtensionEntries(dir: string): string[] | null {
 			return entries;
 		}
 	}
-
 	const index = resolveExtensionIndexEntry(dir);
 	return index ? [index] : null;
 }
-
 function collectAutoExtensionEntries(dir: string): string[] {
 	const entries: string[] = [];
-
 	// First check if this directory itself has explicit extension entries (package.json or index)
 	const rootEntries = resolveExtensionEntries(dir);
 	if (rootEntries) {
 		return rootEntries;
 	}
-
 	// Otherwise, discover extensions from directory contents
 	for (const entry of readResourceDirectory(dir, {
 		followSymbolicLinks: true,
@@ -320,10 +284,8 @@ function collectAutoExtensionEntries(dir: string): string[] {
 			if (resolvedEntries) entries.push(...resolvedEntries);
 		}
 	}
-
 	return entries;
 }
-
 /**
  * Collect resource files from a directory based on resource type.
  * Extensions use smart discovery (index.ts in subdirs), others use recursive collection.
@@ -337,7 +299,6 @@ function collectResourceFiles(dir: string, resourceType: ResourceType): string[]
 	}
 	return collectFiles(dir, FILE_PATTERNS[resourceType]);
 }
-
 function toDisabledOverride(pattern: string): string | null {
 	const trimmed = pattern.trim();
 	if (!trimmed) return null;
@@ -345,7 +306,6 @@ function toDisabledOverride(pattern: string): string | null {
 	if (trimmed.startsWith("+")) return `-${trimmed.slice(1)}`;
 	return `!${trimmed}`;
 }
-
 function mergeResourceOverrides(settings: Settings, resourceType: ResourceType): string[] {
 	const base = Array.isArray(settings[resourceType]) ? (settings[resourceType] as string[]) : [];
 	const disabledResources = settings.disabledResources;
@@ -354,7 +314,6 @@ function mergeResourceOverrides(settings: Settings, resourceType: ResourceType):
 		: [];
 	return [...base, ...disabled];
 }
-
 export class DefaultPackageManager implements PackageManager {
 	private cwd: string;
 	private agentDir: string;
@@ -362,17 +321,14 @@ export class DefaultPackageManager implements PackageManager {
 	private globalNpmRoot: string | undefined;
 	private globalNpmRootCommandKey: string | undefined;
 	private progressCallback: ProgressCallback | undefined;
-
 	constructor(options: PackageManagerOptions) {
 		this.cwd = resolvePath(options.cwd);
 		this.agentDir = resolvePath(options.agentDir);
 		this.settingsManager = options.settingsManager;
 	}
-
 	setProgressCallback(callback: ProgressCallback | undefined): void {
 		this.progressCallback = callback;
 	}
-
 	private getConfiguredPackages(options?: { local?: boolean }): {
 		scope: InstalledSourceScope;
 		packages: PackageSource[];
@@ -382,7 +338,6 @@ export class DefaultPackageManager implements PackageManager {
 			scope === "project" ? this.settingsManager.getProjectSettings() : this.settingsManager.getGlobalSettings();
 		return { scope, packages: settings.packages ?? [] };
 	}
-
 	addSourceToSettings(source: string, options?: { local?: boolean }): boolean {
 		const { scope, packages: currentPackages } = this.getConfiguredPackages(options);
 		const parsed = this.parseSource(source);
@@ -403,7 +358,6 @@ export class DefaultPackageManager implements PackageManager {
 		this.setConfiguredPackages(scope, nextPackages);
 		return true;
 	}
-
 	removeSourceFromSettings(source: string, options?: { local?: boolean }): boolean {
 		const { scope, packages: currentPackages } = this.getConfiguredPackages(options);
 		if (!currentPackages.length) return false;
@@ -415,17 +369,14 @@ export class DefaultPackageManager implements PackageManager {
 		this.setConfiguredPackages(scope, nextPackages);
 		return true;
 	}
-
 	private setConfiguredPackages(scope: InstalledSourceScope, packages: PackageSource[]): void {
 		if (scope === "project") this.settingsManager.setProjectPackages(packages);
 		else this.settingsManager.setPackages(packages);
 	}
-
 	getInstalledPath(source: string, scope: InstalledSourceScope): string | undefined {
 		const { path, installed } = this.locatePackage(this.parseSource(source), scope);
 		return installed ? path : undefined;
 	}
-
 	private locatePackage(parsed: ParsedSource, scope: SourceScope) {
 		const path =
 			parsed.type === "local"
@@ -435,15 +386,12 @@ export class DefaultPackageManager implements PackageManager {
 					: this.getGitInstallPath(parsed, scope);
 		return { path, installed: existsSync(path) };
 	}
-
 	private localPackagePath(parsed: LocalSource, scope?: SourceScope): string {
 		return this.resolvePathFromBase(parsed.path, scope ? this.getBaseDirForScope(scope) : this.cwd);
 	}
-
 	private emitProgress(event: ProgressEvent): void {
 		this.progressCallback?.(event);
 	}
-
 	private async withProgress(
 		action: ProgressEvent["action"],
 		source: string,
@@ -460,13 +408,11 @@ export class DefaultPackageManager implements PackageManager {
 			throw error;
 		}
 	}
-
 	async resolve(onMissing?: (source: string) => Promise<MissingSourceAction>): Promise<ResolvedPaths> {
 		const accumulator = this.createAccumulator();
 		const globalSettings = this.settingsManager.getGlobalSettings();
 		const projectSettings = this.settingsManager.getProjectSettings();
 		const projectInstructionsEnabled = this.settingsManager.areProjectInstructionsEnabled();
-
 		const { selected, shadowed } = this.selectPackages(globalSettings, projectSettings);
 		await this.resolvePackageSources(selected, accumulator, onMissing, {
 			includeProjectInstructionResources: projectInstructionsEnabled,
@@ -477,10 +423,8 @@ export class DefaultPackageManager implements PackageManager {
 				resourceTypes: PROJECT_INSTRUCTION_RESOURCE_TYPES,
 			});
 		}
-
 		const globalBaseDir = this.agentDir;
 		const projectBaseDir = join(this.cwd, CONFIG_DIR_NAME);
-
 		for (const resourceType of RESOURCE_TYPES) {
 			const target = accumulator[resourceType];
 			const globalEntries = (globalSettings[resourceType] ?? []) as string[];
@@ -511,14 +455,11 @@ export class DefaultPackageManager implements PackageManager {
 				globalBaseDir,
 			);
 		}
-
 		this.addAutoDiscoveredResources(accumulator, globalSettings, projectSettings, globalBaseDir, projectBaseDir);
 		this.collectEmbeddedResourceProfiles(accumulator);
 		this.applyResourceProfileFilters(accumulator);
-
 		return this.toResolvedPaths(accumulator);
 	}
-
 	async resolveExtensionSources(
 		sources: string[],
 		options?: { local?: boolean; temporary?: boolean },
@@ -529,7 +470,6 @@ export class DefaultPackageManager implements PackageManager {
 		await this.resolvePackageSources(packageSources, accumulator);
 		return this.toResolvedPaths(accumulator);
 	}
-
 	private configuredSources(
 		first: InstalledSourceScope,
 		globalSettings = this.settingsManager.getGlobalSettings(),
@@ -539,7 +479,6 @@ export class DefaultPackageManager implements PackageManager {
 		const user = (globalSettings.packages ?? []).map((pkg) => ({ pkg, scope: "user" as const }));
 		return first === "project" ? [...project, ...user] : [...user, ...project];
 	}
-
 	listConfiguredPackages(): ConfiguredPackage[] {
 		return this.configuredSources("user").map(({ pkg, scope }) => {
 			const source = this.getPackageSourceString(pkg);
@@ -551,20 +490,16 @@ export class DefaultPackageManager implements PackageManager {
 			};
 		});
 	}
-
 	install(source: string, options?: { local?: boolean }): Promise<void> {
 		return this.changePackage("install", source, options);
 	}
-
 	async installAndPersist(source: string, options?: { local?: boolean }): Promise<void> {
 		await this.install(source, options);
 		this.addSourceToSettings(source, options);
 	}
-
 	remove(source: string, options?: { local?: boolean }): Promise<void> {
 		return this.changePackage("remove", source, options);
 	}
-
 	private async changePackage(
 		action: "install" | "remove",
 		source: string,
@@ -585,12 +520,10 @@ export class DefaultPackageManager implements PackageManager {
 			if (!existsSync(resolved)) throw new Error(`Path does not exist: ${resolved}`);
 		});
 	}
-
 	async removeAndPersist(source: string, options?: { local?: boolean }): Promise<boolean> {
 		await this.remove(source, options);
 		return this.removeSourceFromSettings(source, options);
 	}
-
 	async update(source?: string): Promise<void> {
 		const configured = this.configuredSources("user");
 		const identity = source ? this.getPackageIdentity(this.parseSource(source)) : undefined;
@@ -616,7 +549,6 @@ export class DefaultPackageManager implements PackageManager {
 				),
 			);
 		if (offline || (!npmCandidates.length && !gitCandidates.length)) return;
-
 		const npmCheckTasks = npmCandidates.map((entry) => async () => ({
 			entry,
 			shouldUpdate: await this.shouldUpdateNpmSource(entry.parsed, entry.scope),
@@ -634,7 +566,6 @@ export class DefaultPackageManager implements PackageManager {
 				projectNpmUpdates.push(result.entry);
 			}
 		}
-
 		const tasks: Array<() => Promise<void>> = [];
 		if (userNpmUpdates.length > 0) {
 			tasks.push(() => this.updateNpmBatch(userNpmUpdates, "user"));
@@ -651,17 +582,14 @@ export class DefaultPackageManager implements PackageManager {
 			);
 			tasks.push(() => this.runWithConcurrency(gitTasks, GIT_UPDATE_CONCURRENCY).then(() => {}));
 		}
-
 		await settleIndependentLifecycle(tasks, "Package updates failed");
 	}
-
 	private async shouldUpdateNpmSource(source: NpmSource, scope: InstalledSourceScope): Promise<boolean> {
 		const installedPath = this.getManagedNpmInstallPath(source, scope);
 		const installedVersion = existsSync(installedPath) ? this.getInstalledNpmVersion(installedPath) : undefined;
 		if (!installedVersion) {
 			return true;
 		}
-
 		try {
 			const latestVersion = await this.getLatestNpmVersion(source.name);
 			return latestVersion !== installedVersion;
@@ -670,20 +598,16 @@ export class DefaultPackageManager implements PackageManager {
 			return true;
 		}
 	}
-
 	private async updateNpmBatch(sources: UpdateTarget<NpmSource>[], scope: InstalledSourceScope): Promise<void> {
 		const sourceLabel = sources.length === 1 ? sources[0].source : `${scope} npm packages`;
 		const message = `Updating ${sourceLabel}...`;
 		const specs = sources.map((entry) => `${entry.parsed.name}@latest`);
-
 		await this.withProgress("update", sourceLabel, message, () => this.installNpm(specs, scope));
 	}
-
 	async checkForAvailableUpdates(): Promise<PackageUpdate[]> {
 		if (isOfflineModeEnabled()) {
 			return [];
 		}
-
 		const { selected } = this.selectPackages();
 		const checks = selected.map(({ pkg, scope, parsed }) => async (): Promise<PackageUpdate | undefined> => {
 			const source = this.getPackageSourceString(pkg);
@@ -702,11 +626,9 @@ export class DefaultPackageManager implements PackageManager {
 				scope,
 			};
 		});
-
 		const results = await this.runWithConcurrency(checks, UPDATE_CHECK_CONCURRENCY);
 		return results.filter((result): result is PackageUpdate => result !== undefined);
 	}
-
 	private async resolvePackageSources(
 		sources: Array<{ pkg: PackageSource; scope: SourceScope; parsed?: ParsedSource }>,
 		accumulator: ResourceAccumulator,
@@ -727,7 +649,6 @@ export class DefaultPackageManager implements PackageManager {
 				this.resolveLocalExtensionSource(path, accumulator, filter, metadata, resourceTypes);
 				continue;
 			}
-
 			const { path, installed } = this.locatePackage(parsed, scope);
 			let installedPath = path;
 			if (
@@ -747,7 +668,6 @@ export class DefaultPackageManager implements PackageManager {
 			this.collectPackageResources(installedPath, accumulator, filter, metadata, resourceTypes);
 		}
 	}
-
 	private resolveLocalExtensionSource(
 		resolved: string,
 		accumulator: ResourceAccumulator,
@@ -756,7 +676,6 @@ export class DefaultPackageManager implements PackageManager {
 		resourceTypes: readonly ResourceType[],
 	): void {
 		const extensionsAllowed = resourceTypes.includes("extensions");
-
 		try {
 			const stats = statSync(resolved, { throwIfNoEntry: false });
 			if (!stats) return;
@@ -777,15 +696,12 @@ export class DefaultPackageManager implements PackageManager {
 			return;
 		}
 	}
-
 	private installParsedSource(parsed: NpmSource | GitSource, scope: SourceScope): Promise<void> {
 		return parsed.type === "npm" ? this.installNpm([parsed.spec], scope) : this.installGit(parsed, scope);
 	}
-
 	private getPackageSourceString(pkg: PackageSource): string {
 		return typeof pkg === "string" ? pkg : pkg.source;
 	}
-
 	private buildNoMatchingPackageMessage(source: string, configuredPackages: PackageSource[]): string {
 		const suggestion = this.findSuggestedConfiguredSource(source, configuredPackages);
 		if (!suggestion) {
@@ -793,11 +709,9 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		return `No matching package found for ${source}. Did you mean ${suggestion}?`;
 	}
-
 	private findSuggestedConfiguredSource(source: string, configuredPackages: PackageSource[]): string | undefined {
 		const trimmedSource = source.trim();
 		const suggestions = new Set<string>();
-
 		for (const pkg of configuredPackages) {
 			const sourceStr = this.getPackageSourceString(pkg);
 			const parsed = this.parseSource(sourceStr);
@@ -815,10 +729,8 @@ export class DefaultPackageManager implements PackageManager {
 				}
 			}
 		}
-
 		return suggestions.values().next().value;
 	}
-
 	private parseSource(pkg: PackageSource): ParsedSource {
 		const source = this.getPackageSourceString(pkg);
 		if (source.startsWith("npm:")) {
@@ -831,44 +743,35 @@ export class DefaultPackageManager implements PackageManager {
 				pinned: Boolean(version),
 			};
 		}
-
 		if (isLocalPath(source)) {
 			return { type: "local", path: source };
 		}
-
 		// Try parsing as git URL
 		const gitParsed = parseGitUrl(source);
 		if (gitParsed) {
 			return gitParsed;
 		}
-
 		return { type: "local", path: source };
 	}
-
 	private async installedNpmMatchesPinnedVersion(source: NpmSource, installedPath: string): Promise<boolean> {
 		const installedVersion = this.getInstalledNpmVersion(installedPath);
 		if (!installedVersion) {
 			return false;
 		}
-
 		const { version: pinnedVersion } = this.parseNpmSpec(source.spec);
 		if (!pinnedVersion) {
 			return true;
 		}
-
 		return installedVersion === pinnedVersion;
 	}
-
 	private async npmHasAvailableUpdate(source: NpmSource, installedPath: string): Promise<boolean> {
 		if (isOfflineModeEnabled()) {
 			return false;
 		}
-
 		const installedVersion = this.getInstalledNpmVersion(installedPath);
 		if (!installedVersion) {
 			return false;
 		}
-
 		try {
 			const latestVersion = await this.getLatestNpmVersion(source.name);
 			return latestVersion !== installedVersion;
@@ -876,7 +779,6 @@ export class DefaultPackageManager implements PackageManager {
 			return false;
 		}
 	}
-
 	private getInstalledNpmVersion(installedPath: string): string | undefined {
 		const packageJsonPath = join(installedPath, "package.json");
 		if (!existsSync(packageJsonPath)) return undefined;
@@ -888,7 +790,6 @@ export class DefaultPackageManager implements PackageManager {
 			return undefined;
 		}
 	}
-
 	private async getLatestNpmVersion(packageName: string): Promise<string> {
 		const npmCommand = this.getNpmCommand();
 		const stdout = await this.runCommandCapture(
@@ -900,12 +801,10 @@ export class DefaultPackageManager implements PackageManager {
 		if (!raw) throw new Error("Empty response from npm view");
 		return JSON.parse(raw);
 	}
-
 	private async gitHasAvailableUpdate(installedPath: string): Promise<boolean> {
 		if (isOfflineModeEnabled()) {
 			return false;
 		}
-
 		try {
 			const localHead = await this.runCommandCapture("git", ["rev-parse", "HEAD"], {
 				cwd: installedPath,
@@ -917,7 +816,6 @@ export class DefaultPackageManager implements PackageManager {
 			return false;
 		}
 	}
-
 	private async getRemoteGitHead(installedPath: string): Promise<string> {
 		const upstreamRef = await this.getGitUpstreamRef(installedPath);
 		if (upstreamRef) {
@@ -927,7 +825,6 @@ export class DefaultPackageManager implements PackageManager {
 				return match[1];
 			}
 		}
-
 		const remoteHead = await this.runGitRemoteCommand(installedPath, ["ls-remote", "origin", "HEAD"]);
 		const match = remoteHead.match(/^([0-9a-f]{40})\s+HEAD$/m);
 		if (!match?.[1]) {
@@ -935,7 +832,6 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		return match[1];
 	}
-
 	private async getLocalGitUpdateTarget(
 		installedPath: string,
 	): Promise<{ ref: string; head: string; fetchArgs: string[] }> {
@@ -998,7 +894,6 @@ export class DefaultPackageManager implements PackageManager {
 			};
 		}
 	}
-
 	private async getGitUpstreamRef(installedPath: string): Promise<string | undefined> {
 		try {
 			const upstream = await this.runCommandCapture("git", ["rev-parse", "--abbrev-ref", "@{upstream}"], {
@@ -1015,7 +910,6 @@ export class DefaultPackageManager implements PackageManager {
 			return undefined;
 		}
 	}
-
 	private runGitRemoteCommand(installedPath: string, args: string[]): Promise<string> {
 		return this.runCommandCapture("git", args, {
 			cwd: installedPath,
@@ -1025,16 +919,13 @@ export class DefaultPackageManager implements PackageManager {
 			},
 		});
 	}
-
 	private async runWithConcurrency<T>(tasks: Array<() => Promise<T>>, limit: number): Promise<T[]> {
 		if (tasks.length === 0) {
 			return [];
 		}
-
 		const results: T[] = new Array(tasks.length);
 		let nextIndex = 0;
 		const workerCount = Math.max(1, Math.min(limit, tasks.length));
-
 		const worker = async () => {
 			while (true) {
 				const index = nextIndex;
@@ -1045,14 +936,12 @@ export class DefaultPackageManager implements PackageManager {
 				results[index] = await tasks[index]();
 			}
 		};
-
 		await settleIndependentLifecycle(
 			Array.from({ length: workerCount }, () => worker),
 			"Concurrent package operations failed",
 		);
 		return results;
 	}
-
 	/**
 	 * Get a unique identity for a package, ignoring version/ref.
 	 * Used to detect when the same package is in both global and project settings.
@@ -1065,7 +954,6 @@ export class DefaultPackageManager implements PackageManager {
 		// An absolute path cannot collide with either prefix and doubles as the settings-relative target.
 		return this.localPackagePath(parsed, scope);
 	}
-
 	/** First entry per scope wins. Save overridden global entries for instruction-only resolution. */
 	private selectPackages(globalSettings?: Settings, projectSettings?: Settings) {
 		const selected: SelectedSource[] = [];
@@ -1081,7 +969,6 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		return { selected, shadowed };
 	}
-
 	private parseNpmSpec(spec: string): { name: string; version?: string } {
 		const match = spec.match(/^(@?[^@]+(?:\/[^@]+)?)(?:@(.+))?$/);
 		if (!match) {
@@ -1091,7 +978,6 @@ export class DefaultPackageManager implements PackageManager {
 		const version = match[2];
 		return { name, version };
 	}
-
 	private getNpmCommand(): { command: string; args: string[] } {
 		const configuredCommand = this.settingsManager.getNpmCommand();
 		if (!configuredCommand || configuredCommand.length === 0) {
@@ -1103,13 +989,11 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		return { command, args };
 	}
-
 	private assertProjectTrustedForScope(scope: SourceScope): void {
 		if (scope === "project" && !this.settingsManager.isProjectTrusted()) {
 			throw new Error("Project is not trusted; refusing to access project package storage");
 		}
 	}
-
 	private getPackageManagerName(): string {
 		const npmCommand = this.getNpmCommand();
 		const commandParts = [npmCommand.command, ...npmCommand.args];
@@ -1117,23 +1001,19 @@ export class DefaultPackageManager implements PackageManager {
 		const packageManagerCommand = separatorIndex >= 0 ? commandParts[separatorIndex + 1] : npmCommand.command;
 		return packageManagerCommand ? basename(packageManagerCommand).replace(/\.(cmd|exe)$/i, "") : "";
 	}
-
 	private async runNpmCommand(args: string[], options?: { cwd?: string }): Promise<void> {
 		const npmCommand = this.getNpmCommand();
 		await this.runCommand(npmCommand.command, [...npmCommand.args, ...args], options);
 	}
-
 	private async installGitDependencies(targetDir: string): Promise<void> {
 		if (!existsSync(join(targetDir, "package.json"))) return;
 		const args = this.settingsManager.getNpmCommand()?.length ? ["install"] : ["install", "--omit=dev"];
 		await this.runNpmCommand(args, { cwd: targetDir });
 	}
-
 	private runNpmCommandSync(args: string[]): string {
 		const npmCommand = this.getNpmCommand();
 		return this.runCommandSync(npmCommand.command, [...npmCommand.args, ...args]);
 	}
-
 	private getNpmInstallArgs(specs: string[], installRoot: string): string[] {
 		const packageManagerName = this.getPackageManagerName();
 		// Extension packages run inside pi and resolve pi APIs through loader aliases/virtual modules.
@@ -1156,13 +1036,11 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		return ["install", ...specs, "--prefix", installRoot, "--legacy-peer-deps"];
 	}
-
 	private async installNpm(specs: string[], scope: SourceScope): Promise<void> {
 		const installRoot = this.getNpmInstallRoot(scope);
 		this.ensureNpmProject(installRoot);
 		await this.runNpmCommand(this.getNpmInstallArgs(specs, installRoot));
 	}
-
 	private async uninstallNpm(source: NpmSource, scope: SourceScope): Promise<void> {
 		const installRoot = this.getNpmInstallRoot(scope);
 		if (!existsSync(installRoot)) {
@@ -1179,7 +1057,6 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		await this.runNpmCommand(args);
 	}
-
 	private async installGit(source: GitSource, scope: SourceScope): Promise<void> {
 		const targetDir = this.getGitInstallPath(source, scope);
 		if (existsSync(targetDir)) {
@@ -1191,14 +1068,12 @@ export class DefaultPackageManager implements PackageManager {
 			this.ensureGitIgnore(gitRoot);
 		}
 		mkdirSync(dirname(targetDir), { recursive: true });
-
 		await this.runCommand("git", ["clone", source.repo, targetDir]);
 		if (source.ref) {
 			await this.runCommand("git", ["checkout", source.ref], { cwd: targetDir });
 		}
 		await this.installGitDependencies(targetDir);
 	}
-
 	private async updateGit(source: GitSource, scope: SourceScope): Promise<void> {
 		const targetDir = this.getGitInstallPath(source, scope);
 		if (!existsSync(targetDir)) {
@@ -1207,21 +1082,17 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		await this.updateInstalledGitSource(source, targetDir);
 	}
-
 	private async updateInstalledGitSource(source: GitSource, targetDir: string): Promise<void> {
 		if (source.ref) {
 			await this.ensureGitRef(targetDir, ["fetch", "origin", source.ref], "FETCH_HEAD");
 			return;
 		}
-
 		const target = await this.getLocalGitUpdateTarget(targetDir);
 		await this.ensureGitRef(targetDir, target.fetchArgs, target.ref);
 	}
-
 	private async ensureGitRef(targetDir: string, fetchArgs: string[], ref: string): Promise<void> {
 		// Fetch only the ref we will reset to, avoiding unrelated branch/tag noise.
 		await this.runCommand("git", fetchArgs, { cwd: targetDir });
-
 		const localHead = await this.runCommandCapture("git", ["rev-parse", "HEAD"], {
 			cwd: targetDir,
 			timeoutMs: NETWORK_TIMEOUT_MS,
@@ -1234,15 +1105,11 @@ export class DefaultPackageManager implements PackageManager {
 		if (localHead.trim() === targetHead.trim()) {
 			return;
 		}
-
 		await this.runCommand("git", ["reset", "--hard", commitRef], { cwd: targetDir });
-
 		// Clean untracked files (extensions should be pristine)
 		await this.runCommand("git", ["clean", "-fdx"], { cwd: targetDir });
-
 		await this.installGitDependencies(targetDir);
 	}
-
 	private async refreshTemporaryGitSource(source: GitSource, sourceStr: string): Promise<void> {
 		if (isOfflineModeEnabled()) {
 			return;
@@ -1255,14 +1122,12 @@ export class DefaultPackageManager implements PackageManager {
 			// Keep cached temporary checkout if refresh fails.
 		}
 	}
-
 	private async removeGit(source: GitSource, scope: SourceScope): Promise<void> {
 		const targetDir = this.getGitInstallPath(source, scope);
 		if (!existsSync(targetDir)) return;
 		rmSync(targetDir, { recursive: true, force: true });
 		this.pruneEmptyGitParents(targetDir, this.getGitInstallRoot(scope));
 	}
-
 	private pruneEmptyGitParents(targetDir: string, installRoot: string | undefined): void {
 		if (!installRoot) return;
 		const resolvedRoot = resolve(installRoot);
@@ -1284,7 +1149,6 @@ export class DefaultPackageManager implements PackageManager {
 			current = dirname(current);
 		}
 	}
-
 	private ensureNpmProject(installRoot: string): void {
 		if (!existsSync(installRoot)) {
 			mkdirSync(installRoot, { recursive: true });
@@ -1297,7 +1161,6 @@ export class DefaultPackageManager implements PackageManager {
 			writeFileSync(packageJsonPath, JSON.stringify(pkgJson, null, 2), "utf-8");
 		}
 	}
-
 	private ensureGitIgnore(dir: string): void {
 		if (!existsSync(dir)) {
 			mkdirSync(dir, { recursive: true });
@@ -1307,7 +1170,6 @@ export class DefaultPackageManager implements PackageManager {
 			writeFileSync(ignorePath, "*\n!.gitignore\n", "utf-8");
 		}
 	}
-
 	private getNpmInstallRoot(scope: SourceScope): string {
 		if (scope === "temporary") {
 			return this.getTemporaryDir("npm");
@@ -1318,7 +1180,6 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		return npmDir(this.agentDir);
 	}
-
 	private getGlobalNpmRoot(): string {
 		const npmCommand = this.getNpmCommand();
 		const commandKey = [npmCommand.command, ...npmCommand.args].join("\0");
@@ -1334,12 +1195,10 @@ export class DefaultPackageManager implements PackageManager {
 		this.globalNpmRootCommandKey = commandKey;
 		return this.globalNpmRoot;
 	}
-
 	private getPnpmGlobalPackagePath(packageName: string): string | undefined {
 		if (this.getPackageManagerName() !== "pnpm") {
 			return undefined;
 		}
-
 		const output = this.runNpmCommandSync(["list", "-g", "--depth", "0", "--json"]);
 		const entries = JSON.parse(output) as Array<{ dependencies?: Record<string, { path?: string }> }>;
 		for (const entry of entries) {
@@ -1348,11 +1207,9 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		return undefined;
 	}
-
 	private getManagedNpmInstallPath(source: NpmSource, scope: SourceScope): string {
 		return join(this.getNpmInstallRoot(scope), "node_modules", source.name);
 	}
-
 	private getLegacyGlobalNpmInstallPath(source: NpmSource): string | undefined {
 		try {
 			return this.getPnpmGlobalPackagePath(source.name) ?? join(this.getGlobalNpmRoot(), source.name);
@@ -1360,7 +1217,6 @@ export class DefaultPackageManager implements PackageManager {
 			return undefined;
 		}
 	}
-
 	private getNpmInstallPath(source: NpmSource, scope: SourceScope): string {
 		const managedPath = this.getManagedNpmInstallPath(source, scope);
 		if (scope !== "user" || existsSync(managedPath)) {
@@ -1369,7 +1225,6 @@ export class DefaultPackageManager implements PackageManager {
 		const legacyPath = this.getLegacyGlobalNpmInstallPath(source);
 		return legacyPath && existsSync(legacyPath) ? legacyPath : managedPath;
 	}
-
 	private getGitInstallPath(source: GitSource, scope: SourceScope): string {
 		if (scope === "temporary") {
 			return this.getTemporaryDir(`git-${source.host}`, source.path);
@@ -1380,7 +1235,6 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		return this.resolveManagedPath(installRoot, source.host, source.path);
 	}
-
 	private getGitInstallRoot(scope: SourceScope): string | undefined {
 		if (scope === "temporary") {
 			return undefined;
@@ -1391,13 +1245,11 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		return gitDir(this.agentDir);
 	}
-
 	private getTemporaryDir(prefix: string, suffix?: string): string {
 		const root = this.resolveManagedPath(getExtensionTempFolder(this.agentDir), prefix);
 		const hash = sha256Hex(`${prefix}-${suffix ?? ""}`).slice(0, 8);
 		return this.resolveManagedPath(root, hash, suffix ?? "");
 	}
-
 	private resolveManagedPath(root: string, ...parts: string[]): string {
 		const resolvedRoot = resolve(root);
 		const resolvedPath = resolve(resolvedRoot, ...parts);
@@ -1406,7 +1258,6 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		return resolvedPath;
 	}
-
 	private getBaseDirForScope(scope: SourceScope): string {
 		if (scope === "project") {
 			this.assertProjectTrustedForScope(scope);
@@ -1417,11 +1268,9 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		return this.cwd;
 	}
-
 	private resolvePathFromBase(input: string, baseDir: string): string {
 		return resolvePath(input, baseDir, { homeDir: getHomeDir(), trim: true });
 	}
-
 	private collectPackageResources(
 		packageRoot: string,
 		accumulator: ResourceAccumulator,
@@ -1459,14 +1308,12 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		return hasResources;
 	}
-
 	private collectFilesFromManifestEntries(entries: string[], root: string, resourceType: ResourceType): string[] {
 		const sourceEntries = entries.filter((entry) => !isResourceOverridePattern(entry));
 		const resolved = sourceEntries.flatMap((entry) => {
 			if (!hasGlobPattern(entry)) {
 				return [resolve(root, entry)];
 			}
-
 			return globSync(entry, {
 				cwd: root,
 				absolute: true,
@@ -1476,7 +1323,6 @@ export class DefaultPackageManager implements PackageManager {
 		});
 		return this.collectFilesFromPaths(resolved, resourceType);
 	}
-
 	private resolveLocalEntries(
 		entries: string[],
 		resourceType: ResourceType,
@@ -1485,21 +1331,17 @@ export class DefaultPackageManager implements PackageManager {
 		baseDir: string,
 	): void {
 		if (entries.length === 0) return;
-
 		// Collect all files from plain entries (non-pattern entries)
 		const { plain, patterns } = splitPatterns(entries);
 		const resolvedPlain = plain.map((p) => this.resolvePathFromBase(p, baseDir));
 		const allFiles = this.collectFilesFromPaths(resolvedPlain, resourceType);
-
 		// Determine which files are enabled based on patterns
 		const enabledPaths = selectResourcePaths(allFiles, patterns, resolve(baseDir));
-
 		// Add all files with their enabled state
 		for (const f of allFiles) {
 			this.addResource(target, f, metadata, enabledPaths.has(f));
 		}
 	}
-
 	private addAutoDiscoveredResources(
 		accumulator: ResourceAccumulator,
 		globalSettings: ReturnType<PackageManagerSettingsSource["getGlobalSettings"]>,
@@ -1514,7 +1356,6 @@ export class DefaultPackageManager implements PackageManager {
 			projectTrusted && projectInstructionsEnabled
 				? collectAncestorAgentsSkillDirs(this.cwd).filter((dir) => resolve(dir) !== resolve(userAgentsSkillsDir))
 				: [];
-
 		// Project entries precede user entries. In each scope, .agents skills follow the native skills.
 		for (const scope of ["project", "user"] as const) {
 			const project = scope === "project";
@@ -1544,7 +1385,6 @@ export class DefaultPackageManager implements PackageManager {
 			}
 		}
 	}
-
 	private collectFilesFromPaths(paths: string[], resourceType: ResourceType): string[] {
 		const files: string[] = [];
 		for (const p of paths) {
@@ -1562,7 +1402,6 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		return files;
 	}
-
 	private addResource(
 		map: Map<string, { metadata: PathMetadata; enabled: boolean }>,
 		path: string,
@@ -1574,7 +1413,6 @@ export class DefaultPackageManager implements PackageManager {
 			map.set(path, { metadata, enabled });
 		}
 	}
-
 	private createAccumulator(): ResourceAccumulator {
 		return {
 			extensions: new Map(),
@@ -1583,7 +1421,6 @@ export class DefaultPackageManager implements PackageManager {
 			themes: new Map(),
 		};
 	}
-
 	private getResourceProfileScanPath(resourceType: ResourceType, path: string): string | undefined {
 		try {
 			const stats = statSync(path);
@@ -1595,7 +1432,6 @@ export class DefaultPackageManager implements PackageManager {
 		} catch {}
 		return undefined;
 	}
-
 	private collectEmbeddedResourceProfiles(accumulator: ResourceAccumulator): void {
 		const activeProfileNames = this.settingsManager.getActiveResourceProfileNames();
 		const discoveredProfiles: Record<string, ResourceProfileSettings> = {};
@@ -1628,7 +1464,6 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		this.settingsManager.replaceDiscoveredResourceProfileDefinitions(discoveredProfiles);
 	}
-
 	private applyResourceProfileFilters(accumulator: ResourceAccumulator): void {
 		for (const resourceType of RESOURCE_TYPES) {
 			const filter = this.settingsManager.getResourceProfileFilter(resourceType);
@@ -1642,7 +1477,6 @@ export class DefaultPackageManager implements PackageManager {
 			}
 		}
 	}
-
 	private toResolvedPaths(accumulator: ResourceAccumulator): ResolvedPaths {
 		const mapToResolved = (
 			entries: Map<string, { metadata: PathMetadata; enabled: boolean }>,
@@ -1653,7 +1487,6 @@ export class DefaultPackageManager implements PackageManager {
 				metadata,
 			}));
 			resolved.sort((a, b) => resourcePrecedenceRank(a.metadata) - resourcePrecedenceRank(b.metadata));
-
 			const seen = new Set<string>();
 			return resolved.filter((entry) => {
 				const canonicalPath = canonicalizePath(entry.path);
@@ -1662,7 +1495,6 @@ export class DefaultPackageManager implements PackageManager {
 				return true;
 			});
 		};
-
 		return {
 			extensions: mapToResolved(accumulator.extensions),
 			skills: mapToResolved(accumulator.skills),
@@ -1670,7 +1502,6 @@ export class DefaultPackageManager implements PackageManager {
 			themes: mapToResolved(accumulator.themes),
 		};
 	}
-
 	private spawnCommand(command: string, args: string[], options?: { cwd?: string }): ChildProcess {
 		const env = getEnv();
 		return spawnProcess(command, args, {
@@ -1680,7 +1511,6 @@ export class DefaultPackageManager implements PackageManager {
 			env,
 		});
 	}
-
 	private spawnCaptureCommand(
 		command: string,
 		args: string[],
@@ -1695,7 +1525,6 @@ export class DefaultPackageManager implements PackageManager {
 			env,
 		});
 	}
-
 	private async runCommandCapture(
 		command: string,
 		args: string[],
@@ -1726,7 +1555,6 @@ export class DefaultPackageManager implements PackageManager {
 		const exitStatus = terminal.code === null ? `signal ${child.signalCode ?? "unknown"}` : `code ${terminal.code}`;
 		throw new Error(`${command} ${args.join(" ")} failed with ${exitStatus}: ${stderr.text() || stdout.text()}`);
 	}
-
 	private async runCommand(command: string, args: string[], options?: { cwd?: string }): Promise<void> {
 		const child = this.spawnCommand(command, args, options);
 		const terminal = await waitForChildProcessWithTermination(child, {
@@ -1740,7 +1568,6 @@ export class DefaultPackageManager implements PackageManager {
 			throw new Error(`${command} ${args.join(" ")} failed with code ${terminal.code}`);
 		}
 	}
-
 	private runCommandSync(command: string, args: string[]): string {
 		const env = getEnv();
 		const result = spawnProcessSync(command, args, {

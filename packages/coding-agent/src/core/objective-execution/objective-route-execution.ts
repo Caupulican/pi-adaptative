@@ -343,8 +343,8 @@ export async function dispatchObjectiveRoute(
 	// FC-041: Post-mutation responsibility guard before task acceptance
 	if (route.route === "implement" && ports.deps.responsibilityController && responsibilityStatement) {
 		const artifacts = (await ports.deps.runtime.getArtifacts?.(objectiveId)) ?? [];
-		const changedFiles =
-			artifacts.length > 0 ? artifacts.map((a) => a.path) : [responsibilityStatement.targetLocation];
+		const resolved = artifacts.filter((a) => !a.unresolved).map((a) => a.path);
+		const changedFiles = resolved.length > 0 ? resolved : [responsibilityStatement.targetLocation];
 		for (const mutatedFile of changedFiles) {
 			const postVerdict = await ports.deps.responsibilityController.postMutation({
 				objectiveId,

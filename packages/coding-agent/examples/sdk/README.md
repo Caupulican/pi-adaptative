@@ -15,7 +15,7 @@ The runtime example shows how to build a recreate function that closes over proc
 | `05-tools.ts` | Built-in tool allowlists |
 | `06-extensions.ts` | Logging, blocking, result modification |
 | `07-context-files.ts` | AGENTS.md context files |
-| `08-slash-commands.ts` | File-based slash commands |
+| `08-prompt-templates.ts` | File-based slash commands |
 | `09-api-keys-and-oauth.ts` | API key resolution, OAuth config |
 | `10-settings.ts` | Override compaction, retry, terminal settings |
 | `11-sessions.ts` | In-memory, persistent, continue, list sessions |
@@ -56,11 +56,24 @@ const model = getModel("anthropic", "claude-opus-4-5");
 const { session } = await createAgentSession({ model, thinkingLevel: "high", authStorage, modelRegistry });
 
 // Modify prompt
+const cwd = process.cwd();
+const agentDir = getAgentDir();
+const settingsManager = SettingsManager.create(cwd, agentDir);
 const loader = new DefaultResourceLoader({
+  cwd,
+  agentDir,
+  settingsManager,
   systemPromptOverride: (base) => `${base}\n\nBe concise.`,
 });
 await loader.reload();
-const { session } = await createAgentSession({ resourceLoader: loader, authStorage, modelRegistry });
+const { session } = await createAgentSession({
+  cwd,
+  agentDir,
+  settingsManager,
+  resourceLoader: loader,
+  authStorage,
+  modelRegistry,
+});
 
 // Read-only
 const { session } = await createAgentSession({ tools: ["read", "grep", "find", "ls"], authStorage, modelRegistry });
@@ -77,7 +90,11 @@ const customAuth = AuthStorage.create("/my/app/auth.json");
 customAuth.setRuntimeApiKey("anthropic", process.env.MY_KEY!);
 const customRegistry = ModelRegistry.create(customAuth);
 
+const inMemorySettings = SettingsManager.inMemory();
 const resourceLoader = new DefaultResourceLoader({
+  cwd,
+  agentDir,
+  settingsManager: inMemorySettings,
   systemPromptOverride: () => "You are helpful.",
   extensionFactories: [myExtension],
   skillsOverride: () => ({ skills: [], diagnostics: [] }),
@@ -87,14 +104,16 @@ const resourceLoader = new DefaultResourceLoader({
 await resourceLoader.reload();
 
 const { session } = await createAgentSession({
+  cwd,
+  agentDir,
   model,
   authStorage: customAuth,
   modelRegistry: customRegistry,
   resourceLoader,
   tools: ["read", "bash", "my_tool"],
   customTools: [myTool],
-  sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(getAgentDir())),
-  settingsManager: SettingsManager.inMemory(),
+  sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir)),
+  settingsManager: inMemorySettings,
 });
 
 // Run prompts

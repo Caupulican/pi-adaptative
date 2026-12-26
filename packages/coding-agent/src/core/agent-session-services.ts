@@ -16,9 +16,11 @@ import type { CreateAgentSessionResultPort as CreateAgentSessionResult } from ".
 import type { ResourceProfileOptions } from "./settings/resource-profile-blocks.ts";
 import { SettingsManager } from "./settings/settings-manager.ts";
 import type { ResourceProfileFilterSettings } from "./settings/settings-schema.ts";
+import { readGlobalProjectTrustDefault } from "./settings/settings-storage.ts";
 import { configFile } from "./storage/agent-paths.ts";
 import { AuthStorage } from "./storage/auth-storage.ts";
 import { getAgentDir } from "./storage/runtime-config.ts";
+import { ProjectTrustStore, resolveProjectTrust } from "./trust-manager.ts";
 
 interface ServiceActivationOptions extends ResourceProfileOptions {
 	activationSignal?: AbortSignal;
@@ -72,6 +74,8 @@ export interface CreateAgentSessionServicesOptions {
 	agentDir?: string;
 	authStorage?: AuthStorage;
 	settingsManager?: SettingsManager;
+	/** Whether project-local settings, instructions and extensions are trusted when settingsManager is omitted. */
+	projectTrusted?: boolean;
 	modelRegistry?: ModelRegistry;
 	extensionFlagValues?: Map<string, boolean | string>;
 	resourceLoaderOptions?: Omit<DefaultResourceLoaderOptions, "cwd" | "agentDir" | "settingsManager">;
@@ -174,13 +178,26 @@ function applyExtensionFlagValues(
  *
  * Returns services plus diagnostics. It does not create an AgentSession.
  */
+export function createTrustedSettingsManager(cwd: string, agentDir: string, projectTrusted?: boolean): SettingsManager {
+	return SettingsManager.create(cwd, agentDir, {
+		projectTrusted:
+			projectTrusted ??
+			resolveProjectTrust(
+				cwd,
+				new ProjectTrustStore(agentDir, { readOnly: true }),
+				readGlobalProjectTrustDefault(agentDir),
+			),
+	});
+}
+
 export async function createAgentSessionServices(
 	options: CreateAgentSessionServicesOptions,
 ): Promise<AgentSessionServices> {
 	const cwd = resolvePath(options.cwd);
 	const agentDir = options.agentDir ? resolvePath(options.agentDir) : getAgentDir();
 	const authStorage = options.authStorage ?? AuthStorage.create(configFile(agentDir, "auth.json"));
-	const settingsManager = options.settingsManager ?? SettingsManager.create(cwd, agentDir);
+	const settingsManager =
+		options.settingsManager ?? createTrustedSettingsManager(cwd, agentDir, options.projectTrusted);
 	const modelRegistry =
 		options.modelRegistry ?? ModelRegistry.create(authStorage, configFile(agentDir, "models.json"));
 	bindSavedBedrockScope(settingsManager, modelRegistry);

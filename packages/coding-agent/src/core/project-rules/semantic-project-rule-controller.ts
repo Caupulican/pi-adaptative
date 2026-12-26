@@ -11,6 +11,7 @@ import {
 	BUILTIN_FILE_CHECKS,
 	canonicalizeScope,
 	filterDiffForScope,
+	hasSyntaxIndependentCredential,
 	matchesFileScope,
 	matchesScope,
 	mergeScopes,
@@ -214,7 +215,9 @@ export class SemanticProjectRuleController {
 		const fileMap = new Map(fileEntries),
 			missingSet = new Set((input.missingFiles ?? []).map(normRel)),
 			truncatedSet = new Set((input.truncatedFiles ?? []).map(normRel)),
-			deletedSet = new Set((input.deletedFiles ?? []).map(normRel));
+			deletedSet = new Set(
+				(input.deletedFiles ?? []).map(normRel).filter((f) => !missingSet.has(f) && !fileMap.has(f)),
+			);
 		const parsedDiff = input.diffContent ? splitUnifiedDiffSections(input.diffContent, input.cwd) : undefined;
 		const evidence =
 			input.boundedDiffEvidence ??
@@ -239,6 +242,7 @@ export class SemanticProjectRuleController {
 			toolName: input.toolName,
 			truncatedFiles: [...truncatedSet],
 			missingFiles: missingSet,
+			deletedFiles: deletedSet,
 		};
 		const checkFile = (
 			rule: SemanticRule,
@@ -267,25 +271,15 @@ export class SemanticProjectRuleController {
 			if (scanned === "clean") return "clean";
 			if (contextFree) {
 				const added = parsedDiff ? addedLinesForFile(parsedDiff, f, normChanged) : undefined;
-				if (added !== undefined) {
-					const r = test(f, added);
-					if (r === true || r === "match") {
-						push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
-						return "match";
-					}
+				if (added !== undefined && hasSyntaxIndependentCredential(added)) {
+					push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
+					return "match";
 				}
 				if (full !== undefined) {
-					let safeFull = full;
-					if (truncatedSet.has(f)) {
-						const nl = full.lastIndexOf("\n");
-						safeFull = nl > 0 ? full.slice(0, nl) : "";
-					}
-					if (safeFull) {
-						const r = test(f, safeFull);
-						if (r === true || r === "match") {
-							push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
-							return "match";
-						}
+					const safeFull = truncatedSet.has(f) ? full.replace(/[\w$:+/@.-]+$/, "") : full;
+					if (safeFull && hasSyntaxIndependentCredential(safeFull)) {
+						push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
+						return "match";
 					}
 				}
 			}

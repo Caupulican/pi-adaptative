@@ -130,9 +130,27 @@ export class ObjectiveMutationLedger {
 		return undefined;
 	}
 
+	hasIncompleteDigest(objectiveId: string): boolean {
+		for (const entry of this.owned.get(objectiveId)?.values() ?? []) {
+			if (entry.digest === undefined) return true;
+		}
+		return false;
+	}
+
+	private deliveryEntriesForRoot(objectiveId: string, targetRoot?: string): readonly OwnedEntry[] {
+		const entries = [...(this.owned.get(objectiveId)?.values() ?? [])];
+		if (entries.length === 0) return [];
+		if (targetRoot !== undefined) {
+			const target = canonicalizeDir(targetRoot);
+			if (entries.some((e) => !pathContains(target, e.absolute))) return [];
+			return entries;
+		}
+		return new Set(entries.map((e) => e.root)).size > 1 ? [] : entries;
+	}
+
 	provenOwnedPaths(objectiveId: string, targetRoot?: string): readonly string[] {
 		if (this.deliveryBlockReason(objectiveId)) return [];
-		return [...new Set([...(this.owned.get(objectiveId)?.values() ?? [])].map((e) => projectPath(e, targetRoot)))];
+		return [...new Set(this.deliveryEntriesForRoot(objectiveId, targetRoot).map((e) => projectPath(e, targetRoot)))];
 	}
 
 	/**
@@ -149,7 +167,7 @@ export class ObjectiveMutationLedger {
 
 	ownedDigests(objectiveId: string, targetRoot?: string): readonly OwnedPathDigest[] {
 		if (this.deliveryBlockReason(objectiveId)) return [];
-		return [...(this.owned.get(objectiveId)?.values() ?? [])]
+		return this.deliveryEntriesForRoot(objectiveId, targetRoot)
 			.filter((e): e is OwnedEntry & { readonly digest: string } => e.digest !== undefined)
 			.map((e) => ({ path: projectPath(e, targetRoot), digest: e.digest }));
 	}

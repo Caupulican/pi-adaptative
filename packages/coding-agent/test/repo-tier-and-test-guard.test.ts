@@ -932,10 +932,17 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m "x"',
 			"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0= git commit -m x",
 			`git -c 'alias.p=!git commit "$@"' p -n`,
+			"git -c alias.a=b -c 'alias.b=!git commit' a -n",
+			"git -c alias.a=b --config-env=alias.b=EV a -n",
+			"git -c alias.a=b -c alias.b=a a",
 			"git --config-env=alias.c=EV c -n",
 			"caffeinate git --config-env=alias.c=EV c -n",
 			'env -S "--unknown-flag git status"',
 			'env -S "rm \\c foo"',
+			"env -S \"git status 'a\\\\nb'\"",
+			'env -S "git status \'a\\\\"',
+			`env -S 'git status '\\''a\\nb'\\'''`,
+			"env -S \"env 'A=x\\\\'' git commit -n\"",
 			"env -S 'git\\_commit\\_-n'",
 			"env -S 'git -c \"alias.c=!git\\_commit\" c -n'",
 		]) {
@@ -977,8 +984,10 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			expect(classify("find -delete", tmpPkg), "find -delete (repo subdir)").toEqual([]);
 			for (const cmd of [
 				"git -c 'alias.d=!rm ../item' d",
+				`git -C ${outside.replace(/\\/g, "/")} -c alias.a=b -c 'alias.b=!rm item' a`,
 				`git --work-tree=${outside.replace(/\\/g, "/")} -c 'alias.d=!rm item' d`,
 				"find -files0-from=- -delete",
+				"find -files0-from - -delete",
 				"cd && rm foo",
 				"cd - && rm foo",
 				`cd -- ${outside.replace(/\\/g, "/")} && rm foo`,
@@ -1001,8 +1010,11 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"env -- LANG=C git commit -n -m x",
 			"git -c 'alias.sneak=!git status && git commit -n -m x' sneak",
 			"git -c 'alias.c=!git commit' c -n -m x",
+			"git -c alias.a=b -c 'alias.b=!git commit' a -n",
+			`git -C ${outside.replace(/\\/g, "/")} -c alias.a=b -c 'alias.b=!git commit' a -n`,
 			"caffeinate git -c 'alias.c=!git commit' c -n -m x",
 			'env -S "-i git commit -n -m x"',
+			"env -S \"env 'A=x\\\\'' git commit -n\"",
 		]) {
 			expect(
 				classify(command).some(
@@ -1042,6 +1054,9 @@ describe("repo-tier base-directory rules and owner grants", () => {
 				for (const linkCmd of [
 					`rm ${repoLink.replace(/\\/g, "/")}/foo`,
 					`rm ${repoLink.replace(/\\/g, "/")}/../bar`,
+					`cd -P ${repoLink.replace(/\\/g, "/")}/.. && rm foo`,
+					`cd -P ${repoLink.replace(/\\/g, "/")} && cd -P .. && rm foo`,
+					`cd -L -P ${repoLink.replace(/\\/g, "/")}/.. && rm foo`,
 					`find -L ${repoLink.replace(/\\/g, "/")} -delete`,
 					`find ${repoLink.replace(/\\/g, "/")}/ -delete`,
 				]) {
@@ -1050,6 +1065,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 						linkCmd,
 					).toContain("destructive.fs");
 				}
+				expect(classify(`cd -P -L ${repoLink.replace(/\\/g, "/")}/.. && rm foo`, repoCwd)).toEqual([]);
 			}
 			if (trySymlink(repoFile, extLink, "file")) {
 				for (const extLinkCmd of [
@@ -1103,6 +1119,9 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"git commit -- -n",
 			"git --config-env=alias.c=EV status",
 			"env -S 'git commit -m \"hello\\_world\"'",
+			"env -S \"git status -s 'a\\\\\\\\b'\"",
+			`env -S 'git status '\\''a\\\\b'\\'''`,
+			"env -S \"echo 'x\\\\' ; git commit -n'\"",
 		]) {
 			expect(classify(command), command).toEqual([]);
 		}

@@ -191,7 +191,8 @@
 			"types": "./dist/bedrock-provider.d.ts",
 			"pi-source": "./src/bedrock-provider.ts",
 			"import": "./dist/bedrock-provider.js"
-		}
+		},
+		"./package.json": "./package.json"
 	},
 	"bin": {
 		"pi-ai": "dist/cli.js"

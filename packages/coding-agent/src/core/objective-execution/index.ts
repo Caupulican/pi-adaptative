@@ -21,6 +21,10 @@ export {
 	sideEffectSucceeded,
 } from "./delivery-bundle.ts";
 export {
+	createRepoGitDelivery,
+	type DeliveryGitExecutor,
+} from "./delivery-proof.ts";
+export {
 	GoalCompatibilityAdapter,
 	type GoalCompatibilityAdapterDeps,
 	type LegacyEvidence,
@@ -42,6 +46,13 @@ export {
 	ObjectiveExecutionController,
 	type ObjectiveExecutionControllerDeps,
 } from "./objective-execution-controller.ts";
+export {
+	type DeliveryOwnershipBlock,
+	hashFileContents,
+	normalizeRepoRelativePath,
+	ObjectiveMutationLedger,
+	type OwnedPathDigest,
+} from "./objective-mutation-ledger.ts";
 export {
 	completionFailuresToRepairWork,
 	REPAIR_WORK_SCHEMA_VERSION,
@@ -76,3 +87,13 @@ export {
 	type StallEvaluation,
 	type StallTrackerState,
 } from "./objective-stall-fingerprint.ts";
+export {
+	RepositoryMutationObserver,
+	type RepositoryWorkEvidenceJournal,
+	type RepositoryWorkEvidenceScope,
+} from "./repository-mutation-observer.ts";
+export {
+	repairTaskId,
+	SessionObjectiveRuntime,
+	type SessionObjectiveRuntimeDeps,
+} from "./session-objective-runtime.ts";

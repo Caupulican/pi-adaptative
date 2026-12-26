@@ -167,6 +167,7 @@ function observationOptions(signal?: AbortSignal): WorkEvidenceOperationOptions 
 export class RepositoryMutationObserver {
 	private readonly inflight = new Map<string, RepositoryObservationToken>();
 	private readonly reasons = new Map<string, string>();
+	private readonly coverageGaps = new Map<string, Set<string>>();
 	private readonly waiters = new Set<Waiter>();
 	private readonly ledger: ObjectiveMutationLedger;
 	private readonly hooks: FingerprintHooks | undefined;
@@ -851,6 +852,13 @@ export class RepositoryMutationObserver {
 		});
 	}
 
+	hasCoverageGap(objectiveId: string): boolean {
+		if (this.hasInFlight(objectiveId)) return true;
+		this.discardStaleVolatileEvidence(objectiveId);
+		if (this.volatileEvidence.has(objectiveId)) return true;
+		return (this.coverageGaps.get(objectiveId)?.size ?? 0) > 0;
+	}
+
 	deliveryBlockReason(objectiveId: string): string | undefined {
 		if (this.hasInFlight(objectiveId)) return "repository_mutation_in_flight";
 		this.discardStaleVolatileEvidence(objectiveId);
@@ -860,6 +868,11 @@ export class RepositoryMutationObserver {
 
 	private mark(objectiveId: string, reason: string): void {
 		if (!this.reasons.has(objectiveId)) this.reasons.set(objectiveId, reason);
+		if (reason !== "shell_mutation_unattributed") {
+			const gaps = this.coverageGaps.get(objectiveId) ?? new Set<string>();
+			gaps.add(reason);
+			this.coverageGaps.set(objectiveId, gaps);
+		}
 		this.ledger.markShellUnsafe(objectiveId);
 	}
 

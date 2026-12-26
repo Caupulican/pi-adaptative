@@ -492,6 +492,7 @@ function findQuotedOutputSpans(command) {
 	let cmdSubstDepth = 0;
 	let segHeadStart = 0;
 	let segIsOutputCmd = null;
+	let segSpans = [];
 
 	const pushSubSpan = (subEnd) => {
 		if (quoteIsOutputArg && subEnd > quoteSubStart + 1) {
@@ -499,13 +500,17 @@ function findQuotedOutputSpans(command) {
 		}
 	};
 
+	const flushSeg = (pipedToShell) => {
+		if (!pipedToShell) {
+			for (const span of segSpans) spans.push(span);
+		}
+		segSpans = [];
+	};
+
 	const maybeRecordSpan = (quoteEnd) => {
 		if (!quoteIsOutputArg || quoteComplexExec) return;
 		pushSubSpan(quoteEnd);
-		SHELL_PIPE_AFTER_RE.lastIndex = quoteEnd + 1;
-		if (!SHELL_PIPE_AFTER_RE.test(command)) {
-			spans.push(...quoteSubSpans);
-		}
+		for (const span of quoteSubSpans) segSpans.push(span);
 	};
 
 	for (let i = 0; i < command.length; i++) {
@@ -589,21 +594,27 @@ function findQuotedOutputSpans(command) {
 			}
 		} else if (cmdSubstDepth === 0 && !inBacktick) {
 			if (ch === ";" || ch === "\n") {
+				flushSeg(false);
 				segHeadStart = i + 1;
 				segIsOutputCmd = null;
 			} else if ((ch === "&" && command[i + 1] === "&") || (ch === "|" && command[i + 1] === "|")) {
+				flushSeg(false);
 				segHeadStart = i + 2;
 				segIsOutputCmd = null;
 				i++;
 			} else if (ch === "|") {
+				SHELL_PIPE_AFTER_RE.lastIndex = i;
+				flushSeg(SHELL_PIPE_AFTER_RE.test(command));
 				segHeadStart = i + 1;
 				segIsOutputCmd = null;
 			} else if (ch === "&" && command[i - 1] !== ">" && command[i - 1] !== "<" && command[i + 1] !== ">") {
+				flushSeg(false);
 				segHeadStart = i + 1;
 				segIsOutputCmd = null;
 			}
 		}
 	}
+	flushSeg(false);
 	return spans;
 }
 

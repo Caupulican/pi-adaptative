@@ -1,5 +1,6 @@
 import { execFile, execFileSync } from "node:child_process";
 import { join } from "node:path";
+import { findRepositoryGitDirectory } from "../../kernel/path-scope.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { GIT_SNAPSHOT_OPTIONS, withoutInheritedGitLocation } from "../util/exec.ts";
 import { createProcessScratchDirectory, removeProcessScratchDirectory } from "../util/process-scratch.ts";
@@ -373,13 +374,14 @@ export interface DeliveryGitExecutor {
 
 /** Only the adapter reaches Git. A local receipt never needs a configured remote. */
 export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExecutor> {
-	const baseline = captureBaseline(repoRoot);
+	const deliveryRoot = findRepositoryGitDirectory(repoRoot, "readable")?.root ?? repoRoot;
+	const baseline = captureBaseline(deliveryRoot);
 	const baselinePaths = new Set(baseline.paths);
 
 	async function requireCleanHead(expectedSha: string, signal?: AbortSignal): Promise<void> {
-		if ((await porcelainPaths(repoRoot, signal)).length)
+		if ((await porcelainPaths(deliveryRoot, signal)).length)
 			throw new CandidateChangedBeforeDispatch("commit_required_for_dirty_candidate");
-		const head = await gitText(repoRoot, ["rev-parse", "HEAD"], { signal });
+		const head = await gitText(deliveryRoot, ["rev-parse", "HEAD"], { signal });
 		if (head !== expectedSha) throw new CandidateChangedBeforeDispatch("stale_candidate");
 	}
 
@@ -388,7 +390,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		signal?: AbortSignal,
 	): Promise<ApprovedCandidateTree> {
 		if (paths.length === 0 || !baseline.readable) throw new Error("delivery_unsafe_unowned_changes");
-		const current = await porcelainPaths(repoRoot, signal);
+		const current = await porcelainPaths(deliveryRoot, signal);
 		const owned = new Set(paths);
 		// The property is per path, not per tree: nothing this objective did not produce may enter the
 		// commit. A path that was already dirty when delivery opened was produced by someone else --
@@ -402,12 +404,12 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		for (const path of paths) {
 			if (baselinePaths.has(path) || !current.includes(path)) throw new Error("delivery_unsafe_unowned_changes");
 		}
-		const parent = await gitText(repoRoot, ["rev-parse", "HEAD"], { signal });
+		const parent = await gitText(deliveryRoot, ["rev-parse", "HEAD"], { signal });
 		if (parent !== baseline.head && baseline.head) {
 			// The approved parent is the admission HEAD. A moved HEAD is not this objective's commit.
 			throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
 		}
-		const tree = await treeForPaths(repoRoot, paths, signal);
+		const tree = await treeForPaths(deliveryRoot, paths, signal);
 		return { parent, tree, digest: candidateTreeDigest(tree) };
 	}
 
@@ -423,17 +425,17 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 				throw new CandidateChangedBeforeDispatch("candidate_tree_mismatch");
 			const message = request.message?.trim() || "Complete objective";
 			request.beforeWrite?.();
-			await gitText(repoRoot, ["commit", "-m", message, "--", ...request.paths], { signal });
-			const sha = await gitText(repoRoot, ["rev-parse", "HEAD"], { signal });
+			await gitText(deliveryRoot, ["commit", "-m", message, "--", ...request.paths], { signal });
+			const sha = await gitText(deliveryRoot, ["rev-parse", "HEAD"], { signal });
 			return { sha };
 		},
 		async push(target, signal, beforeWrite) {
 			if (!target?.remote || !target.ref?.startsWith("refs/")) throw new Error("push_upstream_unavailable");
-			const live = await trackedUpstream(repoRoot, signal);
+			const live = await trackedUpstream(deliveryRoot, signal);
 			if (live.remote !== target.remote || live.ref !== target.ref) throw new Error("push_upstream_drift");
 			await requireCleanHead(target.expectedSha, signal);
 			beforeWrite?.();
-			await gitText(repoRoot, ["push", target.remote, `${target.expectedSha}:${target.ref}`], {
+			await gitText(deliveryRoot, ["push", target.remote, `${target.expectedSha}:${target.ref}`], {
 				signal,
 				network: true,
 			});
@@ -443,8 +445,8 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			if (!name?.trim()) throw new Error("tag_name_required");
 			await requireCleanHead(targetSha, signal);
 			beforeWrite?.();
-			await gitText(repoRoot, ["tag", "-m", name, name, targetSha], { signal });
-			const commitSha = await gitText(repoRoot, ["rev-parse", `${name}^{}`], { signal });
+			await gitText(deliveryRoot, ["tag", "-m", name, name, targetSha], { signal });
+			const commitSha = await gitText(deliveryRoot, ["rev-parse", `${name}^{}`], { signal });
 			if (commitSha !== targetSha) throw new Error("tag_commit_mismatch");
 			return { tag: name, targetSha: commitSha };
 		},
@@ -453,12 +455,12 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			if (!name) throw new Error("tag_name_required");
 			if (!request.remote) throw new Error("tag_push_upstream_unavailable");
 			const ref = `refs/tags/${name}`;
-			const object = await gitText(repoRoot, ["rev-parse", ref], { signal });
-			const commit = await gitText(repoRoot, ["rev-parse", `${object}^{}`], { signal });
+			const object = await gitText(deliveryRoot, ["rev-parse", ref], { signal });
+			const commit = await gitText(deliveryRoot, ["rev-parse", `${object}^{}`], { signal });
 			if (commit !== request.expectedSha) throw new Error("tag_commit_mismatch");
 			beforeWrite?.();
-			await gitText(repoRoot, ["push", request.remote, `${object}:${ref}`], { signal, network: true });
-			const listed = await gitText(repoRoot, ["ls-remote", request.remote, ref, `${ref}^{}`], {
+			await gitText(deliveryRoot, ["push", request.remote, `${object}:${ref}`], { signal, network: true });
+			const listed = await gitText(deliveryRoot, ["ls-remote", request.remote, ref, `${ref}^{}`], {
 				signal,
 				network: true,
 			});
@@ -467,18 +469,18 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			return { remote: request.remote, tag: name, observedSha };
 		},
 		async proveDelivery(query, signal) {
-			const head = await gitText(repoRoot, ["rev-parse", "HEAD"], { signal });
-			const tree = await gitText(repoRoot, ["rev-parse", `${head}^{tree}`], { signal });
+			const head = await gitText(deliveryRoot, ["rev-parse", "HEAD"], { signal });
+			const tree = await gitText(deliveryRoot, ["rev-parse", `${head}^{tree}`], { signal });
 			let parent = "";
 			try {
-				parent = await gitText(repoRoot, ["rev-parse", `${head}^`], { signal });
+				parent = await gitText(deliveryRoot, ["rev-parse", `${head}^`], { signal });
 			} catch {
 				parent = "";
 			}
 			let push: PushReceipt | undefined;
 			if (query.push) {
 				const { remote, ref } = query.push;
-				const listed = await gitText(repoRoot, ["ls-remote", remote, ref], { signal, network: true });
+				const listed = await gitText(deliveryRoot, ["ls-remote", remote, ref], { signal, network: true });
 				const observedSha = listed
 					.split(/\r?\n/u)
 					.find((line) => line.endsWith(`\t${ref}`))
@@ -486,7 +488,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 				if (!observedSha) throw new Error(`Remote ${remote} has no observed SHA for ${ref}`);
 				push = { remote, ref, observedSha };
 			}
-			const porcelain = await gitOutput(repoRoot, ["status", "--porcelain"], { signal });
+			const porcelain = await gitOutput(deliveryRoot, ["status", "--porcelain"], { signal });
 			return {
 				head,
 				parent,
@@ -496,7 +498,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			};
 		},
 		async proveTag(tag, signal) {
-			return { tag, commitSha: await gitText(repoRoot, ["rev-parse", `${tag}^{}`], { signal }) };
+			return { tag, commitSha: await gitText(deliveryRoot, ["rev-parse", `${tag}^{}`], { signal }) };
 		},
 	};
 }

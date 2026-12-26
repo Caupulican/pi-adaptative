@@ -292,7 +292,7 @@ await session.prompt("What files are here?");
 
 // With images
 await session.prompt("What's in this image?", {
-  images: [{ type: "image", source: { type: "base64", mediaType: "image/png", data: "..." } }]
+  images: [{ type: "image", data: "...", mimeType: "image/png" }]
 });
 
 // During streaming: must specify how to queue the message
@@ -321,7 +321,7 @@ Both `steer()` and `followUp()` expand file-based prompt templates but error on 
 
 ### Agent and AgentState
 
-The `Agent` class (from `@caupulican/pi-agent-core`) handles the core LLM interaction. Access it via `session.agent`.
+The `Agent` class (defined in `src/kernel/agent.ts` within `@caupulican/pi-adaptative`; `AgentState`, `AgentMessage`, `AgentTool`, and `ThinkingLevel` are defined in `src/kernel/types.ts`) handles the core LLM interaction. Access it via `session.agent`.
 
 ```typescript
 // Access current state
@@ -531,17 +531,34 @@ const simpleRegistry = ModelRegistry.inMemory(authStorage);
 
 ### System Prompt
 
-Use a `ResourceLoader` to override the system prompt. `DefaultResourceLoader` always takes `cwd`, `agentDir` and the session's `settingsManager`; the snippets in this guide show only the option they explain.
+Use a `ResourceLoader` to override the system prompt. `DefaultResourceLoader` requires `cwd`, `agentDir`, and the session's `settingsManager`.
 
 ```typescript
-import { createAgentSession, DefaultResourceLoader } from "@caupulican/pi-adaptative";
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+  getAgentDir,
+  SettingsManager,
+} from "@caupulican/pi-adaptative";
+
+const cwd = process.cwd();
+const agentDir = getAgentDir();
+const settingsManager = SettingsManager.create(cwd, agentDir);
 
 const loader = new DefaultResourceLoader({
+  cwd,
+  agentDir,
+  settingsManager,
   systemPromptOverride: () => "You are a helpful assistant.",
 });
 await loader.reload();
 
-const { session } = await createAgentSession({ resourceLoader: loader });
+const { session } = await createAgentSession({
+  cwd,
+  agentDir,
+  settingsManager,
+  resourceLoader: loader,
+});
 ```
 
 > See [examples/sdk/03-custom-prompt.ts](../examples/sdk/03-custom-prompt.ts)
@@ -641,9 +658,21 @@ If you pass `tools`, include each custom or extension tool name you want enabled
 Extensions are loaded by the `ResourceLoader`. `DefaultResourceLoader` discovers extensions from `~/.pi/agent/extensions/`, `.pi/extensions/`, and settings.json extension sources.
 
 ```typescript
-import { createAgentSession, DefaultResourceLoader } from "@caupulican/pi-adaptative";
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+  getAgentDir,
+  SettingsManager,
+} from "@caupulican/pi-adaptative";
+
+const cwd = process.cwd();
+const agentDir = getAgentDir();
+const settingsManager = SettingsManager.create(cwd, agentDir);
 
 const loader = new DefaultResourceLoader({
+  cwd,
+  agentDir,
+  settingsManager,
   additionalExtensionPaths: ["/path/to/my-extension.ts"],
   extensionFactories: [
     (pi) => {
@@ -655,7 +684,12 @@ const loader = new DefaultResourceLoader({
 });
 await loader.reload();
 
-const { session } = await createAgentSession({ resourceLoader: loader });
+const { session } = await createAgentSession({
+  cwd,
+  agentDir,
+  settingsManager,
+  resourceLoader: loader,
+});
 ```
 
 Extensions can register tools, subscribe to events, add commands, and more. See [extensions.md](extensions.md) for the full API.
@@ -663,10 +697,21 @@ Extensions can register tools, subscribe to events, add commands, and more. See 
 **Event Bus:** Extensions can communicate via `pi.events`. Pass a shared `eventBus` to `DefaultResourceLoader` if you need to emit or listen from outside:
 
 ```typescript
-import { createEventBus, DefaultResourceLoader } from "@caupulican/pi-adaptative";
+import {
+  createEventBus,
+  DefaultResourceLoader,
+  getAgentDir,
+  SettingsManager,
+} from "@caupulican/pi-adaptative";
 
+const cwd = process.cwd();
+const agentDir = getAgentDir();
+const settingsManager = SettingsManager.create(cwd, agentDir);
 const eventBus = createEventBus();
 const loader = new DefaultResourceLoader({
+  cwd,
+  agentDir,
+  settingsManager,
   eventBus,
 });
 await loader.reload();
@@ -682,8 +727,14 @@ eventBus.on("my-extension:status", (data) => console.log(data));
 import {
   createAgentSession,
   DefaultResourceLoader,
+  getAgentDir,
+  SettingsManager,
   type Skill,
 } from "@caupulican/pi-adaptative";
+
+const cwd = process.cwd();
+const agentDir = getAgentDir();
+const settingsManager = SettingsManager.create(cwd, agentDir);
 
 const customSkill: Skill = {
   name: "my-skill",
@@ -694,6 +745,9 @@ const customSkill: Skill = {
 };
 
 const loader = new DefaultResourceLoader({
+  cwd,
+  agentDir,
+  settingsManager,
   skillsOverride: (current) => ({
     skills: [...current.skills, customSkill],
     diagnostics: current.diagnostics,
@@ -701,7 +755,12 @@ const loader = new DefaultResourceLoader({
 });
 await loader.reload();
 
-const { session } = await createAgentSession({ resourceLoader: loader });
+const { session } = await createAgentSession({
+  cwd,
+  agentDir,
+  settingsManager,
+  resourceLoader: loader,
+});
 ```
 
 > See [examples/sdk/04-skills.ts](../examples/sdk/04-skills.ts)
@@ -717,9 +776,21 @@ Path classification checks both the supplied path and its canonical target. A pr
 Already-materialized caller data remains distinct: literal `systemPrompt`/`appendSystemPrompt` content, content-bearing context entries, `PromptTemplate.content`, and inline extension factories require no project-file read and remain available. A path-only context entry or `Skill.filePath` is deferred file input and is filtered. The low-level `loadProjectContextFiles({ includeProject: true })` option is itself the policy choice equivalent to enabling on-demand mode; derive it from your application policy. A fully custom `ResourceLoader` owns its own file-admission behavior. See [Project Instructions](settings.md#project-instructions) for the canonical boundary.
 
 ```typescript
-import { createAgentSession, DefaultResourceLoader } from "@caupulican/pi-adaptative";
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+  getAgentDir,
+  SettingsManager,
+} from "@caupulican/pi-adaptative";
+
+const cwd = process.cwd();
+const agentDir = getAgentDir();
+const settingsManager = SettingsManager.create(cwd, agentDir);
 
 const loader = new DefaultResourceLoader({
+  cwd,
+  agentDir,
+  settingsManager,
   agentsFilesOverride: (current) => ({
     agentsFiles: [
       ...current.agentsFiles,
@@ -729,7 +800,12 @@ const loader = new DefaultResourceLoader({
 });
 await loader.reload();
 
-const { session } = await createAgentSession({ resourceLoader: loader });
+const { session } = await createAgentSession({
+  cwd,
+  agentDir,
+  settingsManager,
+  resourceLoader: loader,
+});
 ```
 
 > See [examples/sdk/07-context-files.ts](../examples/sdk/07-context-files.ts)
@@ -740,8 +816,14 @@ const { session } = await createAgentSession({ resourceLoader: loader });
 import {
   createAgentSession,
   DefaultResourceLoader,
+  getAgentDir,
   type PromptTemplate,
+  SettingsManager,
 } from "@caupulican/pi-adaptative";
+
+const cwd = process.cwd();
+const agentDir = getAgentDir();
+const settingsManager = SettingsManager.create(cwd, agentDir);
 
 const customCommand: PromptTemplate = {
   name: "deploy",
@@ -751,6 +833,9 @@ const customCommand: PromptTemplate = {
 };
 
 const loader = new DefaultResourceLoader({
+  cwd,
+  agentDir,
+  settingsManager,
   promptsOverride: (current) => ({
     prompts: [...current.prompts, customCommand],
     diagnostics: current.diagnostics,
@@ -758,7 +843,12 @@ const loader = new DefaultResourceLoader({
 });
 await loader.reload();
 
-const { session } = await createAgentSession({ resourceLoader: loader });
+const { session } = await createAgentSession({
+  cwd,
+  agentDir,
+  settingsManager,
+  resourceLoader: loader,
+});
 ```
 
 > See [examples/sdk/08-prompt-templates.ts](../examples/sdk/08-prompt-templates.ts)
@@ -783,7 +873,7 @@ await createAgentSession({ standing: { kind: "vehicle" } });
 
 By default, `createAgentSession` starts background inputs after registering tools. A host that needs to attach spend or turn observers first can pass `backgroundInputStartup: "host"` and call `session.startBackgroundInputs()` once those observers are ready. Callers that construct `AgentSession` directly use the same method to start worker recovery after initialization.
 
-Without `standing`, the deprecated `isChildSession: true` makes a worker. When neither is given, the environment variable `PI_CHILD_SESSION=1` makes a worker: a marker for a launcher that starts Pi as a child of its own (an SDK host, or the CLI, which builds its session the same way). Pi never sets it, and an explicit `standing` or `isChildSession` wins over it. In a worker process a root becomes a worker and a vehicle keeps its standing; a bot, whose standing directs workers, is refused there (`resolveSessionStanding` throws), since a worker process's tool ceiling would leave it no tool to direct them with. A worker standing outside a worker process (an SDK child, or `PI_CHILD_SESSION=1`) answers every capability as a worker, including the skill tool without `repair` (it holds no `zoom`/`date`, as the ICM provider offers them only where the session owns the history); the worker process ceilings (its tool surface, its zero-footprint stores) and the usage-reset wait, which a worker process's attempt ladder owns, still follow the process, not the standing. `holdsOwnWatches` is removed: pass `standing: { kind: "bot", agentId }`.
+Pass `standing: { kind: "worker" }` instead of the deprecated `isChildSession: true`, and pass `standing: { kind: "bot", agentId }` instead of the removed `holdsOwnWatches`. Without `standing`, the deprecated `isChildSession: true` makes a worker. When neither is given, the environment variable `PI_CHILD_SESSION=1` makes a worker: a marker for a launcher that starts Pi as a child of its own (an SDK host, or the CLI, which builds its session the same way). Pi never sets it, and an explicit `standing` or `isChildSession` wins over it. In a worker process a root becomes a worker and a vehicle keeps its standing; a bot, whose standing directs workers, is refused there (`resolveSessionStanding` throws), since a worker process's tool ceiling would leave it no tool to direct them with. A worker standing outside a worker process (an SDK child, or `PI_CHILD_SESSION=1`) answers every capability as a worker, including the skill tool without `repair` (it holds no `zoom`/`date`, as the ICM provider offers them only where the session owns the history); the worker process ceilings (its tool surface, its zero-footprint stores) and the usage-reset wait, which a worker process's attempt ladder owns, still follow the process, not the standing.
 
 `sessionCapabilities(standing)` returns the table's row for a standing (`SessionCapabilities`). `directsWorkers` holds for the root and a bot: a bot's session directs workers with the tools it holds (`delegate`, `assign`, `plan`), under the director role in a bot's words, and holds its workers to its own reach (`lendsOwnerReach` is the root's alone). A caller that builds `AgentSession` directly passes the standing itself as `AgentSessionConfig.standing`: the session reads its capabilities from it, and a bot's names the home its own agent definitions and instruction files live in.
 
@@ -958,6 +1048,11 @@ Project overrides global. Nested objects merge keys. Setters modify global setti
 
 > See [examples/sdk/10-settings.ts](../examples/sdk/10-settings.ts)
 
+### Project Trust and Adaptive Runtime Overrides
+
+- **`projectTrusted`:** Both `CreateAgentSessionOptions` and `CreateAgentSessionServicesOptions` accept `projectTrusted?: boolean` to control whether project-local settings, instructions, and extensions are trusted when `settingsManager` is omitted. When unset, it resolves via `resolveProjectTrust(cwd, new ProjectTrustStore(agentDir, { readOnly: true }), readGlobalProjectTrustDefault(agentDir))`.
+- **`runtimeUpdateController` and Phase B override preservation:** When `steeringPlane` or `systemOneController` is active, Phase B late binding runs using `options.runtimeUpdateController ?? session.runtimeUpdates` and preserves caller-supplied `options.adaptiveReadiness` and `options.objectiveExecutionController` overrides when calling `session.attachAdaptiveRuntime(...)`.
+
 ## ResourceLoader
 
 Use `DefaultResourceLoader` to discover extensions, skills, prompts, themes, and context files.
@@ -1003,6 +1098,9 @@ interface CreateAgentSessionResult {
   
   // Warning if session model couldn't be restored
   modelFallbackMessage?: string;
+
+  // Non-fatal startup diagnostics (for example pending extension provider registration errors)
+  diagnostics?: readonly AgentSessionRuntimeDiagnostic[];
 }
 
 interface LoadExtensionsResult {
@@ -1283,6 +1381,7 @@ ModelRegistry
 
 // Resource loading
 DefaultResourceLoader
+loadProjectContextFiles
 type ResourceLoader
 createEventBus
 
@@ -1296,6 +1395,87 @@ SettingsManager
 // Session standing
 sessionCapabilities
 
+// Kernel primitives
+Agent
+type AgentMessage
+type AgentState
+type AgentTool
+type ThinkingLevel
+type Tool
+
+// Context threat scanner
+scanContextFileThreats
+hasInvisibleUnicode
+stripInvisibleUnicode
+type ThreatScope
+
+// Project rules
+SessionProjectRules
+SemanticProjectRuleController
+DurableOwnerRuleStore
+compileRulesFromText
+BUILTIN_FILE_CHECKS
+detectDynamicImportCall
+hasCompletePemBlock
+hasSyntaxIndependentCredential
+scanTemplateCredentials
+scopeChangeEvidence
+boundedChange
+isBlockingViolation
+blocksRuleTransition
+
+// Repo-tier and edge policy
+resolveRepoTier
+classifyTier1BoundaryOperations
+enforceRepoTierBoundary
+createSessionBoundaryGates
+classifyOutwardEdgeOperations
+classifyYoloBoundary
+collectEdgeGrants
+resolveProjectTrust
+readGlobalProjectTrustDefault
+
+// Skills and audit
+loadSkills
+loadSkillsFromDir
+SkillVaultController
+SkillCurator
+SkillDiscovery
+computeSkillHealth
+computeCurationProposals
+runSkillAudit
+createSkillAuditToolDefinition
+createSkillAuditTool
+createSkillifyToolDefinition
+createSkillifyTool
+jaccard
+tokenize
+type SkillSearchResult
+type SkillDiscoverySearchResult
+type SkillAuditReport
+type SkillSummary
+
+// Objective execution, mutation tracking, and work diff
+ObjectiveExecutionController
+ObjectiveStallDetector
+GoalCompatibilityAdapter
+SessionObjectiveRuntime
+ObjectiveMutationLedger
+RepositoryMutationObserver
+createRepoGitDelivery
+buildDeliveryBundle
+composeObjectiveRoute
+migrateGoalState
+readWorkDiff
+readGoalWorkDiff
+createSessionWorkEvidenceJournal
+WORK_EVIDENCE_CUSTOM_TYPE
+type DeliveryArtifact
+type DeliveryBundle
+type ExecutionLoopMode
+type ObjectiveRoute
+type RepairWork
+
 // Tool factories
 createCodingTools
 createReadOnlyTools
@@ -1303,18 +1483,27 @@ createReadTool, createBashTool, createEditTool, createWriteTool
 createGrepTool, createFindTool, createLsTool
 
 // Types
+type AgentSessionRuntimeDiagnostic
 type CreateAgentSessionOptions
 type CreateAgentSessionResult
+type CreateAgentSessionServicesOptions
+type DefaultResourceLoaderOptions
+type SessionHostOptions
+type ResourceProfileOptions
+type InitialRouterPool
 type SessionStanding
 type SessionCapabilities
 type CreateAgentSessionRuntimeFactory
 type PreparedAgentSessionRuntime
+type SystemOneController
+type AdaptiveRuntimeReadiness
+type RuntimeUpdateController
+type OwnerTextRange
 type ExtensionFactory
 type ExtensionAPI
 type ToolDefinition
 type Skill
 type PromptTemplate
-type Tool
 ```
 
 For extension types, see [extensions.md](extensions.md) for the full API.

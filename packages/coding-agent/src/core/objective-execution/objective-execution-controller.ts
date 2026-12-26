@@ -28,7 +28,7 @@ import type { SemanticResponsibilityController } from "../dedup/index.ts";
 import type { ExpertBinding, ExpertOutcomeRecorder, ExpertSelectionService } from "../expert-routing/index.ts";
 import { buildWorkerCapabilityRequest } from "../expert-routing/index.ts";
 import { describeRequirementCheckRefusal, type RequirementCheckProof } from "../goals/prove-requirement-checks.ts";
-import type { WorkerResultContract } from "../orchestration/contracts.ts";
+import type { EvidenceContract, WorkerResultContract } from "../orchestration/contracts.ts";
 import { objectiveNeedsCorrectedOutcome } from "../orchestration/objective-criteria.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import {
@@ -173,6 +173,7 @@ export interface ObjectiveExecutionControllerDeps {
 		isCancelled?(objectiveId: string): boolean;
 		getSourceRevision?(objectiveId: string): Promise<string> | string;
 		getArtifacts?(objectiveId: string): Promise<readonly DeliveryArtifact[]> | readonly DeliveryArtifact[];
+		getAcceptanceEvidence?(objectiveId: string): Promise<readonly EvidenceContract[]> | readonly EvidenceContract[];
 		getLimitations?(objectiveId: string): Promise<readonly string[]> | readonly string[];
 	};
 	systemOne?: {
@@ -1191,12 +1192,9 @@ export class ObjectiveExecutionController {
 						return this.rejectedCompletion(signal, objectiveId, runtime, ["objective_missing"]);
 					}
 					const bugFix = requestsBugFix(objectiveId, objRecord.objective.description);
-					const { evidenceRevision, artifacts, verificationMatrix } = await this._resolveCanonicalEvidenceState(
-						objectiveId,
-						runtime,
-					);
+					const { evidenceRevision, artifacts, verificationMatrix, acceptanceEvidence } =
+						await this._resolveCanonicalEvidenceState(objectiveId, runtime);
 					const limitations = (await this.deps.runtime.getLimitations?.(objectiveId)) ?? [];
-					const acceptanceEvidence = objRecord.evidence;
 					const readCandidate = async () => {
 						const candidateSnapshot = await captureOptionalSnapshot(this.deps.repoRoot);
 						const sourceRevision =
@@ -1746,9 +1744,9 @@ export class ObjectiveExecutionController {
 		runtime: TaskRuntimeProjection,
 	): Promise<{
 		evidenceRevision: number;
-		artifacts: readonly { path: string; kind?: string }[];
+		artifacts: readonly { path: string; kind?: string; unresolved?: true }[];
 		verificationMatrix: Record<string, unknown>;
-		acceptanceEvidence: readonly unknown[];
+		acceptanceEvidence: readonly EvidenceContract[];
 	}> {
 		const objRecord = runtime.objectives[objectiveId];
 		const evidenceRevision =
@@ -1756,7 +1754,8 @@ export class ObjectiveExecutionController {
 			(await this.deps.runtime.getEvidenceRevision?.(objectiveId)) ??
 			evidenceMarkerOf(runtime, objectiveId, this.deps.getGoalProgress?.());
 		const artifacts = (await this.deps.runtime.getArtifacts?.(objectiveId)) ?? [];
-		const acceptanceEvidence = objRecord?.evidence ?? [];
+		const acceptanceEvidence =
+			(await this.deps.runtime.getAcceptanceEvidence?.(objectiveId)) ?? objRecord?.evidence ?? [];
 		const verificationMatrix: Record<string, unknown> = {};
 		for (const e of acceptanceEvidence) {
 			if (e.kind === "test" || e.kind === "review") verificationMatrix[e.evidenceId] = e.summary;

@@ -271,6 +271,7 @@ export class SessionProjectRules {
 			fileContents: { ...read.contents, ...callerContents },
 			missingFiles: [...new Set([...read.missingFiles, ...(input.missingFiles ?? [])])],
 			truncatedFiles: [...new Set([...read.truncatedFiles, ...(input.truncatedFiles ?? [])])],
+			deletedFiles: read.deletedFiles,
 			scanFile: input.scanFile ?? ((filePath, test) => scanRuleFile(filePath, absCwd, test)),
 		};
 	}
@@ -278,10 +279,11 @@ export class SessionProjectRules {
 		changedFiles: readonly string[],
 		effectiveCwd: string,
 		deletedSet?: ReadonlySet<string>,
-	): { contents: Record<string, string>; missingFiles: string[]; truncatedFiles: string[] } {
+	): { contents: Record<string, string>; missingFiles: string[]; truncatedFiles: string[]; deletedFiles: string[] } {
 		const contents: Record<string, string> = {};
 		const missingFiles: string[] = [];
 		const truncatedFiles: string[] = [];
+		const deletedFiles: string[] = [];
 		const absCwd = resolve(effectiveCwd);
 		const rootReal = safeRealpathSync(absCwd);
 		for (const file of changedFiles) {
@@ -311,13 +313,17 @@ export class SessionProjectRules {
 					},
 				);
 				if (!slice) {
-					if (!deletedSet?.has(key)) missingFiles.push(key);
+					missingFiles.push(key);
 					continue;
 				}
 				contents[key] = slice.content;
 				if (slice.truncated) truncatedFiles.push(key);
 			} catch (error) {
-				if (!isEnoent(error) || !deletedSet?.has(key)) missingFiles.push(key);
+				if (isEnoent(error) && deletedSet?.has(key)) {
+					deletedFiles.push(key);
+				} else {
+					missingFiles.push(key);
+				}
 				if (!isEnoent(error))
 					harnessLog.debug("project-rules", "project rule evidence unreadable", () => ({
 						file: key,
@@ -325,6 +331,6 @@ export class SessionProjectRules {
 					}));
 			}
 		}
-		return { contents, missingFiles, truncatedFiles };
+		return { contents, missingFiles, truncatedFiles, deletedFiles };
 	}
 }

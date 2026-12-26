@@ -26,7 +26,8 @@
 			"types": "./dist/core/hooks/index.d.ts",
 			"pi-source": "./src/core/hooks/index.ts",
 			"import": "./dist/core/hooks/index.js"
-		}
+		},
+		"./package.json": "./package.json"
 	},
 	"files": [
 		"dist",

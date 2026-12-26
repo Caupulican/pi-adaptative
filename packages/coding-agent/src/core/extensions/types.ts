@@ -81,9 +81,7 @@ import type { ManagedLaneEvent } from "./managed-lane-records.ts";
 export type { ExecOptions, ExecResult } from "../util/exec.ts";
 export type { AppKeybinding, KeybindingsManager } from "../util/keybindings.ts";
 export type { AgentToolResult, AgentToolUpdateCallback, ToolExecutionMode };
-
 // UI Context
-
 /** Options for extension UI dialogs. */
 export interface ExtensionUIDialogOptions {
 	/** AbortSignal to programmatically dismiss the dialog. */
@@ -93,19 +91,15 @@ export interface ExtensionUIDialogOptions {
 	/** Mask input and keep it out of UI editing history. Supported only by the interactive TUI host. */
 	sensitive?: boolean;
 }
-
 /** Placement for extension widgets. */
 export type WidgetPlacement = "aboveEditor" | "belowEditor";
-
 /** Options for extension widgets. */
 export interface ExtensionWidgetOptions {
 	/** Where the widget is rendered. Defaults to "aboveEditor". */
 	placement?: WidgetPlacement;
 }
-
 /** Raw terminal input listener for extensions. */
 export type TerminalInputHandler = (data: string) => { consume?: boolean; data?: string } | undefined;
-
 /** Working indicator configuration for the interactive streaming loader. */
 export interface WorkingIndicatorOptions {
 	/** Animation frames. Use an empty array to hide the indicator entirely. Custom frames are rendered verbatim. */
@@ -113,11 +107,9 @@ export interface WorkingIndicatorOptions {
 	/** Frame interval in milliseconds for animated indicators. */
 	intervalMs?: number;
 }
-
 /** Wrap the current autocomplete provider with additional behavior. */
 export type AutocompleteProviderFactory = (current: AutocompleteProvider) => AutocompleteProvider;
 export type EditorFactory = (tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) => EditorComponent;
-
 /** UI context for extensions (interactive, RPC, print). */
 export interface ExtensionUIContext {
 	/** Present a transport-neutral, typed owner-input request. */
@@ -125,31 +117,22 @@ export interface ExtensionUIContext {
 		request: HumanInputPresentationRequest,
 		opts?: Pick<ExtensionUIDialogOptions, "signal">,
 	): Promise<HumanInputPresentationResult>;
-
 	/** Show a selector and return the user's choice. */
 	select(title: string, options: string[], opts?: ExtensionUIDialogOptions): Promise<string | undefined>;
-
 	/** Show a confirmation dialog. */
 	confirm(title: string, message: string, opts?: ExtensionUIDialogOptions): Promise<boolean>;
-
 	/** Show a text input dialog. */
 	input(title: string, placeholder?: string, opts?: ExtensionUIDialogOptions): Promise<string | undefined>;
-
 	/** Show a notification to the user. */
 	notify(message: string, type?: "info" | "warning" | "error"): void;
-
 	/** Listen to raw terminal input (interactive mode only). Returns an unsubscribe function. */
 	onTerminalInput(handler: TerminalInputHandler): () => void;
-
 	/** Set status text in the footer/status bar. Pass undefined to clear. */
 	setStatus(key: string, text: string | undefined): void;
-
 	/** Set the working/loading message shown during streaming. Call with no argument to restore default. */
 	setWorkingMessage(message?: string): void;
-
 	/** Show or hide the built-in interactive working loader row during streaming. */
 	setWorkingVisible(visible: boolean): void;
-
 	/**
 	 * Configure the interactive working indicator shown during streaming.
 	 *
@@ -159,10 +142,8 @@ export interface ExtensionUIContext {
 	 * - Custom frames are rendered as provided, so extensions must add their own colors.
 	 */
 	setWorkingIndicator(options?: WorkingIndicatorOptions): void;
-
 	/** Set the label shown for hidden thinking blocks. Call with no argument to restore default. */
 	setHiddenThinkingLabel(label?: string): void;
-
 	/** Set a widget to display above or below the editor. Accepts string array or component factory. */
 	setWidget(key: string, content: string[] | undefined, options?: ExtensionWidgetOptions): void;
 	setWidget(
@@ -170,7 +151,6 @@ export interface ExtensionUIContext {
 		content: ((tui: TUI, theme: Theme) => Component & { dispose?(): void }) | undefined,
 		options?: ExtensionWidgetOptions,
 	): void;
-
 	/** Set a custom footer component, or undefined to restore the built-in footer.
 	 *
 	 * The factory receives a FooterDataProvider for data not otherwise accessible:
@@ -182,13 +162,10 @@ export interface ExtensionUIContext {
 			| ((tui: TUI, theme: Theme, footerData: ReadonlyFooterDataProvider) => Component & { dispose?(): void })
 			| undefined,
 	): void;
-
 	/** Set a custom header component (shown at startup, above chat), or undefined to restore the built-in header. */
 	setHeader(factory: ((tui: TUI, theme: Theme) => Component & { dispose?(): void }) | undefined): void;
-
 	/** Set the terminal window/tab title. */
 	setTitle(title: string): void;
-
 	/** Show a custom component with keyboard focus. */
 	custom<T>(
 		factory: (
@@ -205,22 +182,16 @@ export interface ExtensionUIContext {
 			onHandle?: (handle: OverlayHandle) => void;
 		},
 	): Promise<T>;
-
 	/** Paste text into the editor, triggering paste handling (collapse for large content). */
 	pasteToEditor(text: string): void;
-
 	/** Set the text in the core input editor. */
 	setEditorText(text: string): void;
-
 	/** Get the current text from the core input editor. */
 	getEditorText(): string;
-
 	/** Show a multi-line editor for text editing. */
 	editor(title: string, prefill?: string): Promise<string | undefined>;
-
 	/** Stack additional autocomplete behavior on top of the built-in provider. */
 	addAutocompleteProvider(factory: AutocompleteProviderFactory): void;
-
 	/**
 	 * Set a custom editor component via factory function.
 	 * Pass undefined to restore the default editor.
@@ -255,39 +226,28 @@ export interface ExtensionUIContext {
 	 * ```
 	 */
 	setEditorComponent(factory: EditorFactory | undefined): void;
-
 	/** Get the currently configured custom editor factory, or undefined when using the default editor. */
 	getEditorComponent(): EditorFactory | undefined;
-
 	/** Get the current theme for styling. */
 	readonly theme: Theme;
-
 	/** Get all available themes with their names and file paths. */
 	getAllThemes(): { name: string; path: string | undefined }[];
-
 	/** Load a theme by name without switching to it. Returns undefined if not found. */
 	getTheme(name: string): Theme | undefined;
-
 	/** Set the current theme by name or Theme object. */
 	setTheme(theme: string | Theme): { success: boolean; error?: string };
-
 	/** Get current tool output expansion state. */
 	getToolsExpanded(): boolean;
-
 	/** Set tool output expansion state. */
 	setToolsExpanded(expanded: boolean): void;
 }
-
 // Extension Context
-
 export type { ContextUsage };
-
 export interface CompactOptions {
 	customInstructions?: string;
 	onComplete?: (result: CompactionResult) => void;
 	onError?: (error: Error) => void;
 }
-
 /** Context passed to extension event handlers. */
 export interface ExtensionContext {
 	/** UI methods for user interaction */
@@ -325,50 +285,41 @@ export interface ExtensionContext {
 	/** Get the current effective system prompt. */
 	getSystemPrompt(): string;
 }
-
 /** Extended context for command handlers. Includes session control methods only safe in user-initiated commands. */
 export interface ExtensionCommandContext extends ExtensionContext {
 	/** Wait for the agent to finish streaming */
 	waitForIdle(): Promise<void>;
-
 	/** Start a new session, optionally with initialization. */
 	newSession(options?: {
 		parentSession?: string;
 		setup?: (sessionManager: SessionManager) => Promise<void>;
 		withSession?: (ctx: ReplacedSessionContext) => Promise<void>;
 	}): Promise<{ cancelled: boolean }>;
-
 	/** Fork from a specific entry, creating a new session file. */
 	fork(
 		entryId: string,
 		options?: { position?: "before" | "at"; withSession?: (ctx: ReplacedSessionContext) => Promise<void> },
 	): Promise<{ cancelled: boolean }>;
-
 	/** Navigate to a different point in the session tree. */
 	navigateTree(
 		targetId: string,
 		options?: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string },
 	): Promise<{ cancelled: boolean }>;
-
 	/** Switch to a different session file. */
 	switchSession(
 		sessionPath: string,
 		options?: { withSession?: (ctx: ReplacedSessionContext) => Promise<void> },
 	): Promise<{ cancelled: boolean }>;
 }
-
 /** Fresh command-capable context bound to the replacement session after a session switch. This is passed to `withSession()` callbacks on `newSession()`, `fork()`, and `switchSession()`. */
 export interface ReplacedSessionContext extends ExtensionCommandContext {
 	sendMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): Promise<void>;
-
 	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): Promise<void>;
 }
-
 // Tool Types
-
 /** Rendering options for tool results */
 export interface ToolRenderResultOptions {
 	/** Whether the result view is expanded */
@@ -376,7 +327,6 @@ export interface ToolRenderResultOptions {
 	/** Whether this is a partial/streaming result */
 	isPartial: boolean;
 }
-
 /** Context passed to tool renderers. */
 export interface ToolRenderContext<TState = any, TArgs = any> {
 	/** Current tool call arguments. Shared across call/result renders for the same tool call. */
@@ -406,7 +356,6 @@ export interface ToolRenderContext<TState = any, TArgs = any> {
 	/** Repair metadata when the harness validated and changed tool arguments before execution. */
 	repair?: ToolCallRepairInfo;
 }
-
 /** Tool definition for registerTool(). */
 export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = unknown, TState = any> {
 	/** Tool name (used in LLM tool calls) */
@@ -423,7 +372,6 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 	parameters: TParams;
 	/** Controls whether ToolExecutionComponent renders the standard colored shell or the tool renders its own framing. */
 	renderShell?: "default" | "self";
-
 	/** Optional compatibility shim to prepare raw tool call arguments before schema validation. Must return an object conforming to TParams. */
 	prepareArguments?: (args: unknown) => Static<TParams>;
 	/** Names of this tool's string parameters that carry a session identity, such as a `boardId` that one call resolves and later calls reuse. After a successful call the harness retains, for the registering extension, the value the call passed or the one its result reports (`details.<name>`, or `details.<base>.id` for a name ending in `Id`). A later call from the same extension that leaves the parameter empty is filled with it before validation, after `prepareArguments`, and that call's result says so (`[harness] The omitted boardId="..." was filled from this session...`, or in the failure record's correction when the call failed), because the persisted assistant message keeps the arguments as the model wrote them. A result with `error`, `ok: false`, or a `status` other than `resolved`, `ok` or `success` retains nothing. Nothing is inferred from parameter names: an undeclared parameter is never filled, so an omitted optional selector keeps its meaning ("none", "start new"). Every name must be a property of `parameters`; registration throws otherwise. */
@@ -436,7 +384,6 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 		params: Static<TParams>,
 		signal?: AbortSignal,
 	): Promise<AgentToolInvocation<TParams, TDetails>>;
-
 	/**
 	 * Per-tool execution mode override.
 	 * - "sequential": this tool must execute one at a time with other tool calls.
@@ -449,19 +396,14 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 	/** Keep this tool's schema resident when schemas are deferred behind `tool_search`: declare it when the harness expects the tool on a first call (its prompt or an injected context names it), so a discovery round would be wasted. Undeclared tools stay resident only while the resident schema budget has room. */
 	neverDefer?: boolean;
 	executionMode?: AgentTool["executionMode"];
-
 	/** True when this call blocks by the caller's own request (a wait on a worker, a task, a reply). Such a call is never handed off to a background task when it crosses the foreground latency budget: the caller chose to block, and the call's own timeout bounds it. Handing it off turned one explicit wait into a poll loop (measured live: a 300s wait_many became a 15s handoff, a 30s task wait, then status calls every turn until the workers finished). */
 	foregroundWait?(args: Static<TParams>): boolean;
-
 	/** Where a call can run as a background session task, its two forms (`ToolCallBackgroundForms`): the loop starts it in the background form where the session can hand calls off, and runs it in the foreground form everywhere else. */
 	backgroundArguments?(args: Static<TParams>): ToolCallBackgroundForms<Static<TParams>> | undefined;
-
 	/** Host-owned repository effect. Absent means the capability catalogue decides, and an unknown tool is observed while automatic delivery is active. Model arguments cannot set this. */
 	repositoryEffect?: "none" | "observe" | "typed_paths";
-
 	/** The file this call will mutate, as the model spelled it, or undefined when it mutates nothing. Declaring it lets the agent loop keep emission order inside one assistant message: a later sibling naming this path runs in a later group, and the host announces the call as a pending mutation so a sibling exclusive run (bash, python) waits for it instead of racing it. Called on RAW provider arguments before schema validation, so it must be total and never throw. */
 	mutationTarget?(args: Static<TParams>): string | undefined;
-
 	/** Execute the tool. */
 	execute(
 		toolCallId: string,
@@ -470,10 +412,8 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 		onUpdate: AgentToolUpdateCallback<TDetails> | undefined,
 		ctx: ExtensionContext,
 	): Promise<AgentToolResult<TDetails>>;
-
 	/** Custom rendering for tool call display */
 	renderCall?: (args: Static<TParams>, theme: Theme, context: ToolRenderContext<TState, Static<TParams>>) => Component;
-
 	/** Custom rendering for tool result display */
 	renderResult?: (
 		result: AgentToolResult<TDetails>,
@@ -482,34 +422,27 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 		context: ToolRenderContext<TState, Static<TParams>>,
 	) => Component;
 }
-
 type AnyToolDefinition = ToolDefinition<any, any, any>;
-
 /** Preserve parameter inference for standalone tool definitions. Use this when assigning a tool to a variable or passing it through arrays such as `customTools`, where contextual typing would otherwise widen params to `unknown`. */
 export function defineTool<TParams extends TSchema, TDetails = unknown, TState = any>(
 	tool: ToolDefinition<TParams, TDetails, TState>,
 ): ToolDefinition<TParams, TDetails, TState> & AnyToolDefinition {
 	return tool as ToolDefinition<TParams, TDetails, TState> & AnyToolDefinition;
 }
-
 // Resource Events
-
 /** Fired after session_start to allow extensions to provide additional resource paths. */
 export interface ResourcesDiscoverEvent {
 	type: "resources_discover";
 	cwd: string;
 	reason: "startup" | "reload";
 }
-
 /** Result from resources_discover event handler */
 export interface ResourcesDiscoverResult {
 	skillPaths?: string[];
 	promptPaths?: string[];
 	themePaths?: string[];
 }
-
 // Session Events
-
 /** Fired when a session is started, loaded, or reloaded */
 export interface SessionStartEvent {
 	type: "session_start";
@@ -518,21 +451,18 @@ export interface SessionStartEvent {
 	/** Previously active session file. Present for "new", "resume", and "fork". */
 	previousSessionFile?: string;
 }
-
 /** Fired before switching to another session (can be cancelled) */
 export interface SessionBeforeSwitchEvent {
 	type: "session_before_switch";
 	reason: "new" | "resume";
 	targetSessionFile?: string;
 }
-
 /** Fired before forking a session (can be cancelled) */
 export interface SessionBeforeForkEvent {
 	type: "session_before_fork";
 	entryId: string;
 	position: "before" | "at";
 }
-
 /** Fired before context compaction (can be cancelled or customized) */
 export interface SessionBeforeCompactEvent {
 	type: "session_before_compact";
@@ -541,14 +471,12 @@ export interface SessionBeforeCompactEvent {
 	customInstructions?: string;
 	signal: AbortSignal;
 }
-
 /** Fired after context compaction */
 export interface SessionCompactEvent {
 	type: "session_compact";
 	compactionEntry: CompactionEntry;
 	fromExtension: boolean;
 }
-
 /** Fired before an extension runtime is torn down due to quit, reload, or session replacement. */
 export interface SessionShutdownEvent {
 	type: "session_shutdown";
@@ -556,7 +484,6 @@ export interface SessionShutdownEvent {
 	/** Destination session file when shutting down due to session replacement. */
 	targetSessionFile?: string;
 }
-
 /** Preparation data for tree navigation */
 export interface TreePreparation {
 	targetId: string;
@@ -571,14 +498,12 @@ export interface TreePreparation {
 	/** Label to attach to the branch summary entry */
 	label?: string;
 }
-
 /** Fired before navigating in the session tree (can be cancelled) */
 export interface SessionBeforeTreeEvent {
 	type: "session_before_tree";
 	preparation: TreePreparation;
 	signal: AbortSignal;
 }
-
 /** Fired after navigating in the session tree */
 export interface SessionTreeEvent {
 	type: "session_tree";
@@ -587,7 +512,6 @@ export interface SessionTreeEvent {
 	summaryEntry?: BranchSummaryEntry;
 	fromExtension?: boolean;
 }
-
 export type SessionEvent =
 	| SessionStartEvent
 	| SessionBeforeSwitchEvent
@@ -597,28 +521,23 @@ export type SessionEvent =
 	| SessionShutdownEvent
 	| SessionBeforeTreeEvent
 	| SessionTreeEvent;
-
 // Agent Events
-
 /** Fired while planning each provider request. Handlers must be replay-safe: compaction or stale state may invoke them again before one request is committed. `messages` is compactable history; provider-only additions belong in `ContextEventResult.transientMessages`. */
 export interface ContextEvent {
 	type: "context";
 	messages: AgentMessage[];
 }
-
 /** Fired before a provider request is sent. Can replace the payload. */
 export interface BeforeProviderRequestEvent {
 	type: "before_provider_request";
 	payload: unknown;
 }
-
 /** Fired after a provider response is received and before the response stream is consumed. */
 export interface AfterProviderResponseEvent {
 	type: "after_provider_response";
 	status: number;
 	headers: Record<string, string>;
 }
-
 /** Fired after user submits prompt but before agent loop. */
 export interface BeforeAgentStartEvent {
 	type: "before_agent_start";
@@ -631,12 +550,10 @@ export interface BeforeAgentStartEvent {
 	/** Structured options used to build the system prompt. Extensions can inspect this to understand what Pi loaded without re-discovering resources. */
 	systemPromptOptions: BuildSystemPromptOptions;
 }
-
 /** Fired when an agent loop starts */
 export interface AgentStartEvent {
 	type: "agent_start";
 }
-
 /** Fired when an agent loop ends */
 export interface AgentEndEvent {
 	type: "agent_end";
@@ -644,14 +561,12 @@ export interface AgentEndEvent {
 	/** True when local recovery (retry/failover/compaction) will immediately schedule another run. */
 	willRetry: boolean;
 }
-
 /** Fired at the start of each turn */
 export interface TurnStartEvent {
 	type: "turn_start";
 	turnIndex: number;
 	timestamp: number;
 }
-
 /** Fired at the end of each turn */
 export interface TurnEndEvent {
 	type: "turn_end";
@@ -659,26 +574,22 @@ export interface TurnEndEvent {
 	message: AgentMessage;
 	toolResults: ToolResultMessage[];
 }
-
 /** Fired when a message starts (user, assistant, or toolResult) */
 export interface MessageStartEvent {
 	type: "message_start";
 	message: AgentMessage;
 }
-
 /** Fired during assistant message streaming with token-by-token updates */
 export interface MessageUpdateEvent {
 	type: "message_update";
 	message: AgentMessage;
 	assistantMessageEvent: AssistantMessageEvent;
 }
-
 /** Fired when a message ends */
 export interface MessageEndEvent {
 	type: "message_end";
 	message: AgentMessage;
 }
-
 /** Fired when a tool starts executing */
 export interface ToolExecutionStartEvent {
 	type: "tool_execution_start";
@@ -686,7 +597,6 @@ export interface ToolExecutionStartEvent {
 	toolName: string;
 	args: any;
 }
-
 /** Fired during tool execution with partial/streaming output */
 export interface ToolExecutionUpdateEvent {
 	type: "tool_execution_update";
@@ -695,7 +605,6 @@ export interface ToolExecutionUpdateEvent {
 	args: any;
 	partialResult: any;
 }
-
 /** Fired when a tool finishes executing */
 export interface ToolExecutionEndEvent {
 	type: "tool_execution_end";
@@ -704,11 +613,8 @@ export interface ToolExecutionEndEvent {
 	result: any;
 	isError: boolean;
 }
-
 // Model Events
-
 export type ModelSelectSource = "set" | "cycle" | "restore";
-
 /** Fired before the interactive model selector opens. Extensions can register or refresh providers/models. */
 export interface ModelSelectorOpenEvent {
 	type: "model_selector_open";
@@ -716,7 +622,6 @@ export interface ModelSelectorOpenEvent {
 	scopedModels: ReadonlyArray<{ model: Model<any>; thinkingLevel?: string }>;
 	initialSearchInput?: string;
 }
-
 /** Fired when a new model is selected */
 export interface ModelSelectEvent {
 	type: "model_select";
@@ -724,16 +629,13 @@ export interface ModelSelectEvent {
 	previousModel: Model<any> | undefined;
 	source: ModelSelectSource;
 }
-
 /** Fired when a new thinking level is selected */
 export interface ThinkingLevelSelectEvent {
 	type: "thinking_level_select";
 	level: ThinkingLevel;
 	previousLevel: ThinkingLevel;
 }
-
 // User Bash Events
-
 /** Fired when user executes a bash command via ! or !! prefix */
 export interface UserBashEvent {
 	type: "user_bash";
@@ -744,12 +646,9 @@ export interface UserBashEvent {
 	/** Current working directory */
 	cwd: string;
 }
-
 // Input Events
-
 /** Source of user input */
 export type InputSource = "interactive" | "rpc" | "extension";
-
 /** Fired when user input is received, before agent processing */
 export interface InputEvent {
 	type: "input";
@@ -762,65 +661,52 @@ export interface InputEvent {
 	/** How the input will be delivered during streaming, or undefined when idle */
 	streamingBehavior?: "steer" | "followUp";
 }
-
 /** Result from input event handler */
 export type InputEventResult =
 	| { action: "continue" }
 	| { action: "transform"; text: string; images?: ImageContent[] }
 	| { action: "handled" };
-
 // Tool Events
-
 interface ToolCallEventBase {
 	type: "tool_call";
 	toolCallId: string;
 }
-
 export interface BashToolCallEvent extends ToolCallEventBase {
 	toolName: "bash";
 	input: BashToolInput;
 }
-
 export interface PythonToolCallEvent extends ToolCallEventBase {
 	toolName: "python";
 	input: ToolSchemas.PythonToolInput;
 }
-
 export interface ReadToolCallEvent extends ToolCallEventBase {
 	toolName: "read";
 	input: ToolSchemas.ReadToolInput;
 }
-
 export interface EditToolCallEvent extends ToolCallEventBase {
 	toolName: "edit";
 	input: ToolSchemas.EditToolInput;
 }
-
 export interface WriteToolCallEvent extends ToolCallEventBase {
 	toolName: "write";
 	input: WriteToolInput;
 }
-
 export interface GrepToolCallEvent extends ToolCallEventBase {
 	toolName: "grep";
 	input: ToolSchemas.GrepToolInput;
 }
-
 export interface FindToolCallEvent extends ToolCallEventBase {
 	toolName: "find";
 	input: ToolSchemas.FindToolInput;
 }
-
 export interface LsToolCallEvent extends ToolCallEventBase {
 	toolName: "ls";
 	input: LsToolInput;
 }
-
 export interface CustomToolCallEvent extends ToolCallEventBase {
 	toolName: string;
 	input: Record<string, unknown>;
 }
-
 /** Fired before a tool executes. Can block. `event.input` is mutable. Mutate it in place to patch tool arguments before execution. Later `tool_call` handlers see earlier mutations. No re-validation is performed after mutation. */
 export type ToolCallEvent =
 	| BashToolCallEvent
@@ -832,7 +718,6 @@ export type ToolCallEvent =
 	| FindToolCallEvent
 	| LsToolCallEvent
 	| CustomToolCallEvent;
-
 interface ToolResultEventBase {
 	type: "tool_result";
 	toolCallId: string;
@@ -842,52 +727,42 @@ interface ToolResultEventBase {
 	/** Usage billed by the tool execution itself, when the tool is model-backed. */
 	usage?: Usage;
 }
-
 export interface BashToolResultEvent extends ToolResultEventBase {
 	toolName: "bash";
 	details: BashToolDetails | undefined;
 }
-
 export interface PythonToolResultEvent extends ToolResultEventBase {
 	toolName: "python";
 	details: ToolSchemas.PythonToolDetails | undefined;
 }
-
 export interface ReadToolResultEvent extends ToolResultEventBase {
 	toolName: "read";
 	details: ToolSchemas.ReadToolDetails | undefined;
 }
-
 export interface EditToolResultEvent extends ToolResultEventBase {
 	toolName: "edit";
 	details: ToolSchemas.EditToolDetails | undefined;
 }
-
 export interface WriteToolResultEvent extends ToolResultEventBase {
 	toolName: "write";
 	details: undefined;
 }
-
 export interface GrepToolResultEvent extends ToolResultEventBase {
 	toolName: "grep";
 	details: ToolSchemas.GrepToolDetails | undefined;
 }
-
 export interface FindToolResultEvent extends ToolResultEventBase {
 	toolName: "find";
 	details: ToolSchemas.FindToolDetails | undefined;
 }
-
 export interface LsToolResultEvent extends ToolResultEventBase {
 	toolName: "ls";
 	details: LsToolDetails | undefined;
 }
-
 export interface CustomToolResultEvent extends ToolResultEventBase {
 	toolName: string;
 	details: unknown;
 }
-
 /** Fired after a tool executes. Can modify result. */
 export type ToolResultEvent =
 	| BashToolResultEvent
@@ -899,7 +774,6 @@ export type ToolResultEvent =
 	| FindToolResultEvent
 	| LsToolResultEvent
 	| CustomToolResultEvent;
-
 // Type guards for ToolResultEvent
 export function isBashToolResult(e: ToolResultEvent): e is BashToolResultEvent {
 	return e.toolName === "bash";
@@ -922,7 +796,6 @@ export function isFindToolResult(e: ToolResultEvent): e is FindToolResultEvent {
 export function isLsToolResult(e: ToolResultEvent): e is LsToolResultEvent {
 	return e.toolName === "ls";
 }
-
 /**
  * Type guard for narrowing ToolCallEvent by tool name.
  *
@@ -958,7 +831,6 @@ export function isToolCallEventType<TName extends string, TInput extends Record<
 export function isToolCallEventType(toolName: string, event: ToolCallEvent): boolean {
 	return event.toolName === toolName;
 }
-
 /** Union of all event types */
 export type ExtensionEvent =
 	| ResourcesDiscoverEvent
@@ -988,21 +860,17 @@ export type ExtensionEvent =
 	| AgentSettledEvent
 	| UiPromptStartEvent
 	| UiPromptEndEvent;
-
 export interface BeforeProviderHeadersEvent {
 	type: "before_provider_headers";
 	provider: string;
 	model: string;
 	headers: Record<string, string>;
 }
-
 export interface AgentSettledEvent {
 	type: "agent_settled";
 }
-
 /** Kind of ctx.ui.* prompt this span brackets (P1f). */
 export type UiPromptKind = "select" | "confirm" | "input" | "editor" | "custom";
-
 /** Emitted around a ctx.ui.* prompt call in the runner (P1f). Nested prompts (a prompt whose own handling triggers another prompt) coalesce into a single start/end span at the outermost call. */
 export interface UiPromptStartEvent {
 	type: "ui_prompt_start";
@@ -1010,25 +878,20 @@ export interface UiPromptStartEvent {
 	kind: UiPromptKind;
 	title?: string;
 }
-
 export interface UiPromptEndEvent {
 	type: "ui_prompt_end";
 	reason: "ui_prompt";
 	kind: UiPromptKind;
 	title?: string;
 }
-
 // Event Results
-
 export interface ContextEventResult {
 	/** Replacement projection of compactable durable history. */
 	messages?: AgentMessage[];
 	/** Provider-only context, retained across compaction and never written into session history. */
 	transientMessages?: AgentMessage[];
 }
-
 export type BeforeProviderRequestEventResult = unknown;
-
 export interface ToolCallEventResult {
 	/** Block tool execution. To modify arguments, mutate `event.input` in place instead. */
 	block?: boolean;
@@ -1036,7 +899,6 @@ export interface ToolCallEventResult {
 	/** Abort the turn gracefully after this tool call completes or blocks. */
 	terminate?: boolean;
 }
-
 /** Result from user_bash event handler */
 export interface UserBashEventResult {
 	/** Custom operations to use for execution */
@@ -1044,7 +906,6 @@ export interface UserBashEventResult {
 	/** Full replacement: extension handled execution, use this result */
 	result?: BashResult;
 }
-
 export interface ToolResultEventResult {
 	content?: (TextContent | ImageContent)[];
 	details?: unknown;
@@ -1054,12 +915,10 @@ export interface ToolResultEventResult {
 	/** Abort the turn gracefully after this tool result is processed. */
 	terminate?: boolean;
 }
-
 export interface MessageEndEventResult {
 	/** Replace the finalized message. The replacement must keep the original message role. */
 	message?: AgentMessage;
 }
-
 export interface BeforeAgentStartEventResult {
 	message?: Pick<CustomMessage, "customType" | "content" | "display" | "details">;
 	/** Replace the system prompt. If multiple extensions return this, they are chained. The system prompt is the start of every cached request, so a change waits for a cold moment (the lane's cache is gone, or a compaction rewrote the history) unless `systemPromptUrgency` is `"now"`. Per-turn content belongs in `message`, which appends instead. */
@@ -1067,21 +926,17 @@ export interface BeforeAgentStartEventResult {
 	/** `"now"` applies a `systemPrompt` change at once, paying the cache write; the default is `"deferred"`. */
 	systemPromptUrgency?: "deferred" | "now";
 }
-
 export interface SessionBeforeSwitchResult {
 	cancel?: boolean;
 }
-
 export interface SessionBeforeForkResult {
 	cancel?: boolean;
 	skipConversationRestore?: boolean;
 }
-
 export interface SessionBeforeCompactResult {
 	cancel?: boolean;
 	compaction?: CompactionResult;
 }
-
 export interface SessionBeforeTreeResult {
 	cancel?: boolean;
 	summary?: {
@@ -1097,28 +952,22 @@ export interface SessionBeforeTreeResult {
 	/** Override label to attach to the branch summary entry */
 	label?: string;
 }
-
 // Message Rendering
-
 export interface MessageRenderOptions {
 	expanded: boolean;
 	outputPad?: number;
 }
-
 export type MessageRenderer<T = unknown> = (
 	message: CustomMessage<T>,
 	options: MessageRenderOptions,
 	theme: Theme,
 ) => Component | undefined;
-
 export interface MarkdownTransformerContext {
 	messageType: "user" | "assistant" | "assistant-thinking";
 	isStreaming: boolean;
 	availableWidth: number;
 }
-
 export type MarkdownTransformer = (markdown: string, context: MarkdownTransformerContext) => string;
-
 // Command Registration
 export interface RegisteredCommand {
 	name: string;
@@ -1128,23 +977,18 @@ export interface RegisteredCommand {
 	getArgumentCompletions?: (argumentPrefix: string) => AutocompleteItem[] | null | Promise<AutocompleteItem[] | null>;
 	handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 }
-
 export interface ResolvedCommand extends RegisteredCommand {
 	invocationName: string;
 }
-
 // Extension API
-
 /** Handler function type for events */
 // biome-ignore lint/suspicious/noConfusingVoidType: void allows bare return statements
 export type ExtensionHandler<E, R = undefined> = (event: E, ctx: ExtensionContext) => Promise<R | void> | R | void;
-
 /** Options for one transient extension work run. */
 export interface ExtensionWorkRunOptions {
 	runId?: string;
 	retention?: Omit<WorkRetentionOptions, "now">;
 }
-
 /** Namespaced extension-owned storage. Paths are pure and do not create directories. Transient work must be acquired through a lease, which the host releases automatically on unload or failed load. */
 export interface ExtensionStorage {
 	readonly namespace: string;
@@ -1152,14 +996,11 @@ export interface ExtensionStorage {
 	readonly cacheDir: string;
 	acquireWorkRun(options?: ExtensionWorkRunOptions): WorkRunLease;
 }
-
 /** ExtensionAPI passed to extension factory functions. */
 export interface ExtensionAPI {
 	/** Bind this extension generation to one portable storage namespace. Repeated calls with the same namespace return the same view; selecting a second namespace is rejected to prevent sprawl. */
 	getStorage(namespace: string): ExtensionStorage;
-
 	// Event Subscription
-
 	on(event: "resources_discover", handler: ExtensionHandler<ResourcesDiscoverEvent, ResourcesDiscoverResult>): void;
 	on(event: "session_start", handler: ExtensionHandler<SessionStartEvent>): void;
 	on(
@@ -1203,19 +1044,14 @@ export interface ExtensionAPI {
 	on(event: "agent_settled", handler: ExtensionHandler<AgentSettledEvent>): void;
 	on(event: "ui_prompt_start", handler: ExtensionHandler<UiPromptStartEvent>): void;
 	on(event: "ui_prompt_end", handler: ExtensionHandler<UiPromptEndEvent>): void;
-
 	// Tool Registration
-
 	/** Register a tool that the LLM can call. */
 	registerTool<TParams extends TSchema = TSchema, TDetails = unknown, TState = any>(
 		tool: ToolDefinition<TParams, TDetails, TState>,
 	): void;
-
 	// Command, Shortcut, Flag Registration
-
 	/** Register a custom command. */
 	registerCommand(name: string, options: Omit<RegisteredCommand, "name" | "sourceInfo">): void;
-
 	/** Register a keyboard shortcut. */
 	registerShortcut(
 		shortcut: KeyId,
@@ -1224,7 +1060,6 @@ export interface ExtensionAPI {
 			handler: (ctx: ExtensionContext) => Promise<void> | void;
 		},
 	): void;
-
 	/** Register a CLI flag. */
 	registerFlag(
 		name: string,
@@ -1234,102 +1069,71 @@ export interface ExtensionAPI {
 			default?: boolean | string;
 		},
 	): void;
-
 	/** Get the value of a registered CLI flag. */
 	getFlag(name: string): boolean | string | undefined;
-
 	// Message Rendering
-
 	/** Register a custom renderer for CustomMessageEntry. */
 	registerMessageRenderer<T = unknown>(customType: string, renderer: MessageRenderer<T>): void;
-
 	/** Register a synchronous markdown transformer for UI display. Transformers chain in load order and must be synchronous and cheap. Display-only: session history and model context retain the original text. */
 	registerMarkdownTransformer(transformer: MarkdownTransformer): void;
-
 	// Actions
-
 	/** Send a custom message to the session. */
 	sendMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): void;
-
 	/** Send a user message to the agent. Always triggers a turn. When the agent is streaming, use deliverAs to specify how to queue the message. */
 	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): void;
-
 	/** Append a custom entry to the session for state persistence (not sent to LLM). */
 	appendEntry<T = unknown>(customType: string, data?: T): void;
 	appendEntryAsync<T = unknown>(customType: string, data?: T): Promise<void>;
-
 	// Session Metadata
-
 	/** Set the session display name (shown in session selector). */
 	setSessionName(name: string): void;
 	setSessionNameAsync(name: string): Promise<void>;
-
 	/** Get the current session name, if set. */
 	getSessionName(): string | undefined;
-
 	/** Set or clear a label on an entry. Labels are user-defined markers for bookmarking/navigation. */
 	setLabel(entryId: string, label: string | undefined): void;
 	setLabelAsync(entryId: string, label: string | undefined): Promise<void>;
-
 	/** Execute a shell command. */
 	exec(command: string, args: string[], options?: ExecOptions): Promise<ExecResult>;
-
 	/** Get the list of currently active tool names. */
 	getActiveTools(): string[];
-
 	/** Get all configured tools with parameter schema, prompt guidelines, and source metadata. */
 	getAllTools(): ToolInfo[];
-
 	/** Set the active tools by name. */
 	setActiveTools(toolNames: string[]): void;
-
 	/** Get available slash commands in the current session. */
 	getCommands(): SlashCommandInfo[];
-
 	/** Get the canonicalized paths of effective trusted external resource roots configured in settings. */
 	getExternalResourceRoots(): string[];
-
 	/** Snapshot the parent session's effective extension/skill/prompt/theme/agent/tool filters. */
 	getEffectiveResourceProfile(): ResourceProfileSettings;
-
 	/** Register a memory provider with the session's MemoryManager (applied on next memory (re)init). */
 	registerMemoryProvider(provider: MemoryProvider): void;
-
 	/** Register a retrieval-style context memory provider for budgeted memory prompts. */
 	registerContextMemoryProvider(provider: ContextMemoryProvider): void;
-
 	/** Report usage spent by a session this extension spawned (subagent or `pi` subprocess) so the parent footer can roll it into the displayed cost (Cost Aggregation). Single-hop: `usage` MUST already include the spawned session's own usage AND any sub-usage it rolled up — report only to the direct parent. Pass a stable `reportId` to make re-reports (retries, duplicate completion events) idempotent. Each must be a string; any other field, the label `bot-session` or an id starting `bot-session:` throws. */
 	reportSpawnedUsage(usage: Usage, opts?: { label?: string; sourceSessionId?: string; reportId?: string }): void;
-
 	/** Report an out-of-process managed lane's dispatch or terminal outcome (e.g. a herdr worker) so the host's LaneTracker treats it as a first-class lane — visible in `/autonomy` + `delegate status`, holding a reload-quiesce unit while dispatched, and leaving a bounded claim snapshot on terminal. HONEST TRUST BOUNDARY: this is a report, not a grant of in-process sandboxing — the host is the lane-tracking SSOT and only ever records what the extension claims. Call once with `phase: "dispatch"` when the out-of-process work starts, and exactly once more with `phase: "terminal"` using the SAME `laneId` when it ends. Persistent agents also supply the exact dispatchSequence. Failed validation or persistence throws: retain the terminal report and retry it instead of acknowledging delivery. A normal return means accepted or already terminal. */
 	reportManagedLane(event: ManagedLaneEvent): void;
-
 	/** Bounded owner working preferences applicable to a handoff the extension is about to start (behavioral guidance headed by the persona projection rule; never a grant, never raw memory), or undefined when memory is off, the session is a child, or nothing applies. */
 	getHandoffPersonaGuidance(): string | undefined;
-
 	/** The exact owner-knowledge versions the parent granted to a handoff whose only channel is its task text, rendered once as a bounded, source-labeled, untrusted block of at most `maxBytes` UTF-8 bytes. References that are no longer current are named and never projected; `isCurrent()` turns false when a delivered version changes, is forgotten or memory policy stops admitting it. Never a permission and never raw memory. */
 	projectKnowledgeForHandoff(
 		references: readonly KnowledgeGrantReference[],
 		maxBytes: number,
 	): KnowledgeHandoffProjection;
-
 	// Model and Thinking Level
-
 	/** Set the current model. Returns false if no API key available. */
 	setModel(model: Model<any>): Promise<boolean>;
-
 	/** Get current thinking level. */
 	getThinkingLevel(): ThinkingLevel;
-
 	/** Set thinking level (clamped to model capabilities). */
 	setThinkingLevel(level: ThinkingLevel): void;
 	setThinkingLevelAsync(level: ThinkingLevel): Promise<void>;
-
 	// Provider Registration
-
 	/**
 	 * Register or override a model provider.
 	 *
@@ -1383,7 +1187,6 @@ export interface ExtensionAPI {
 	 * });
 	 */
 	registerProvider(name: string, config: ProviderConfig): void;
-
 	/**
 	 * Unregister a previously registered provider.
 	 *
@@ -1398,16 +1201,12 @@ export interface ExtensionAPI {
 	 * pi.unregisterProvider("my-proxy");
 	 */
 	unregisterProvider(name: string): void;
-
 	/** Register a cleanup callback run when this extension is unloaded/reloaded. Useful for disposing timers, event listeners, or other resources. Multiple callbacks can be registered; they run in registration order. Exceptions in one callback do not prevent others from running. */
 	onDispose(fn: () => void | Promise<void>): void;
-
 	/** Shared event bus for extension communication. */
 	events: EventBus;
 }
-
 // Provider Registration Types
-
 /** Configuration for registering a provider via pi.registerProvider(). */
 export interface ProviderConfig {
 	/** Display name for the provider in UI. */
@@ -1429,7 +1228,6 @@ export interface ProviderConfig {
 	/** OAuth provider for /login support. The `id` is set automatically from the provider name. */
 	oauth?: Omit<OAuthProviderInterface, "id">;
 }
-
 /** Configuration for a model within a provider. */
 export interface ProviderModelConfig {
 	/** Model ID (e.g., "claude-sonnet-4-20250514"). */
@@ -1459,17 +1257,13 @@ export interface ProviderModelConfig {
 	/** OpenAI compatibility settings. */
 	compat?: Model<Api>["compat"];
 }
-
 /** Extension factory function type. Supports both sync and async initialization. */
 export type ExtensionFactory = (pi: ExtensionAPI) => void | Promise<void>;
-
 // Loaded Extension Types
-
 export interface RegisteredTool {
 	definition: ToolDefinition;
 	sourceInfo: SourceInfo;
 }
-
 export interface ExtensionFlag {
 	name: string;
 	description?: string;
@@ -1477,21 +1271,17 @@ export interface ExtensionFlag {
 	default?: boolean | string;
 	extensionPath: string;
 }
-
 export interface ExtensionShortcut {
 	shortcut: KeyId;
 	description?: string;
 	handler: (ctx: ExtensionContext) => Promise<void> | void;
 	extensionPath: string;
 }
-
 export type HandlerFn = (...args: unknown[]) => Promise<unknown>;
-
 export type SendMessageHandler = <T = unknown>(
 	message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 ) => void;
-
 /** What the owner sees for a message an extension sends on behalf of a third party (a peer message), when the delivered text is a prompt the extension framed around it. The agent still receives the framed text; the queue, the durable record and the editor hold this owner-visible form instead of the frame. */
 export interface SendUserMessageOrigin {
 	/** The extension's own channel name, such as `pi-chat`. */
@@ -1505,7 +1295,6 @@ export interface SendUserMessageOrigin {
 	/** The extension's own id for this delivery, at most 128 characters. It is recorded on the turn's origin, so the extension finds the turn that carried it whatever an `input` handler made of the text. */
 	ref?: string;
 }
-
 /** How an extension sends a user message, and how it learns the message was accepted. */
 export interface SendUserMessageOptions {
 	deliverAs?: "steer" | "followUp";
@@ -1515,41 +1304,26 @@ export interface SendUserMessageOptions {
 	/** Called exactly once. `true` when the message is held by the session (queued behind the running turn, or its own turn is starting); `false` when it was refused, cancelled or taken back before that. An extension that acknowledges a sender acknowledges from here, never before. */
 	onAccepted?: (accepted: boolean) => void;
 }
-
 export type SendUserMessageHandler = (
 	content: string | (TextContent | ImageContent)[],
 	options?: SendUserMessageOptions,
 ) => void;
-
 export type AppendEntryHandler = <T = unknown>(customType: string, data?: T) => void;
-
 export type SetSessionNameHandler = (name: string) => void;
-
 export type GetSessionNameHandler = () => string | undefined;
-
 export type GetActiveToolsHandler = () => string[];
-
 /** Tool info with name, description, parameter schema, prompt guidelines, and source metadata. */
 export type ToolInfo = Pick<ToolDefinition, "name" | "description" | "parameters" | "promptGuidelines"> & {
 	sourceInfo: SourceInfo;
 };
-
 export type GetAllToolsHandler = () => ToolInfo[];
-
 export type GetCommandsHandler = () => SlashCommandInfo[];
-
 export type SetActiveToolsHandler = (toolNames: string[]) => void;
-
 export type RefreshToolsHandler = () => void;
-
 export type SetModelHandler = (model: Model<any>) => Promise<boolean>;
-
 export type GetThinkingLevelHandler = () => ThinkingLevel;
-
 export type SetThinkingLevelHandler = (level: ThinkingLevel) => void;
-
 export type SetLabelHandler = (entryId: string, label: string | undefined) => void;
-
 /** Shared state created by loader, used during registration and runtime. Contains flag values (defaults set during registration, CLI values set after). */
 export interface ExtensionRuntimeState {
 	flagValues: Map<string, boolean | string>;
@@ -1572,7 +1346,6 @@ export interface ExtensionRuntimeState {
 	/** Active namespace owner, preventing unrelated extensions from silently sharing storage. */
 	extensionStorageOwners: Map<string, Extension>;
 }
-
 /** Action implementations for pi.* API methods. Provided to runner.initialize(), copied into the shared runtime. */
 export interface ExtensionActions {
 	queueSessionMutation(commit: () => void): Promise<void>;
@@ -1602,7 +1375,6 @@ export interface ExtensionActions {
 		maxBytes: number,
 	) => KnowledgeHandoffProjection;
 }
-
 /** Actions for ExtensionContext (ctx.* in event handlers). Required by all modes. */
 export interface ExtensionContextActions {
 	getModel: () => Model<any> | undefined;
@@ -1616,16 +1388,13 @@ export interface ExtensionContextActions {
 	reload: () => Promise<void>;
 	getSystemPrompt: () => string;
 }
-
 /** Actions for ExtensionCommandContext (ctx.* in command handlers). Only needed for interactive mode where extension commands are invokable. */
 export type ExtensionCommandContextActions = Pick<
 	ExtensionCommandContext,
 	"waitForIdle" | "newSession" | "fork" | "navigateTree" | "switchSession" | "reload"
 >;
-
 /** Full runtime = state + actions. Created by loader with throwing action stubs, completed by runner.initialize(). */
 export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionActions {}
-
 export interface BuildSystemPromptOptions {
 	/** Stable Code Mode index and advisor guidance for this logical tool surface. */
 	nativeToolGuidance?: string;
@@ -1666,7 +1435,6 @@ export interface BuildSystemPromptOptions {
 	/** The agent's soul text (soul.md body, screened and bounded); the full prompt states it under its first line. */
 	soul?: string;
 }
-
 export interface MemoryProvider {
 	readonly name: string;
 	readonly egress?: MemoryProviderEgress;
@@ -1687,7 +1455,6 @@ export interface MemoryProvider {
 	/** Called each time the memory manager freezes the static system-prompt block for installation into the system prompt, with the block text as installed (after budget fitting). Lets a provider remember what the frozen prefix actually renders so later mutations can be delivered as records instead of prefix churn. Cached reads and fresh composes never call it. */
 	onSystemPromptBlockFrozen?(renderedBlock: string): void;
 }
-
 /** Loaded extension with all registered items. */
 export interface Extension {
 	path: string;
@@ -1715,7 +1482,6 @@ export interface Extension {
 	/** Cleanup callbacks registered via onDispose, run when extension is unloaded/reloaded. */
 	disposers: Array<() => void | Promise<void>>;
 }
-
 /** What a tool-only extension view admitted and what it ignored (distinct labels with counts, bounded). */
 export interface ExtensionToolOnlyView {
 	/** The extension file the grant loaded; every ignored label is attributed to it. */
@@ -1725,7 +1491,6 @@ export interface ExtensionToolOnlyView {
 	/** Distinct ignored labels dropped once the bound was reached. */
 	omitted: number;
 }
-
 /** Result of loading extensions. */
 export interface LoadExtensionsResult {
 	extensions: Extension[];
@@ -1733,9 +1498,7 @@ export interface LoadExtensionsResult {
 	/** Shared runtime - actions are throwing stubs until runner.initialize() */
 	runtime: ExtensionRuntime;
 }
-
 // Extension Error
-
 export interface ExtensionError {
 	extensionPath: string;
 	event: string;

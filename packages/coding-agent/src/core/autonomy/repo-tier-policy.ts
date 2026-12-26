@@ -633,6 +633,8 @@ function splitEnvSplitString(raw: string): string[] | undefined {
 		const ch = raw[i]!;
 		if (quote === "'") {
 			if (ch === "'") quote = "";
+			else if (ch === "\\" && (raw[i + 1] === "'" || raw[i + 1] === "\\")) word += raw[++i]!;
+			else if (ch === "\\") return undefined;
 			else word += ch;
 		} else if (quote === '"') {
 			if (ch === '"') quote = "";
@@ -659,7 +661,8 @@ function splitEnvSplitString(raw: string): string[] | undefined {
 	}
 	return quote ? undefined : hasWord ? [...words, word] : words;
 }
-function resolveCdTarget(curCwd: string, raw: string, vars: ReadonlyMap<string, string>): string {
+function resolveCdTarget(curCwd: string, raw: string, vars: ReadonlyMap<string, string>, physical = false): string {
+	if (physical) return resolveEnvDir(curCwd, raw, vars);
 	const target = expandShellVars(raw, vars);
 	const rawTarget = expandTildeRaw(target);
 	const bad = /[$`]/.test(target) || isDriveRelativePath(rawTarget);
@@ -671,7 +674,7 @@ function applyDirectoryChange(seg: readonly string[], curCwd: string, vars: Read
 	const cmd = commandBasename(seg[0]!);
 	if (cmd === "popd") return UNKNOWN_CWD;
 	if (cmd !== "cd" && cmd !== "pushd" && cmd !== "chdir") return undefined;
-	let j = 1;
+	let [j, physical] = [1, false];
 	for (; j < seg.length; j++) {
 		const a = seg[j]!;
 		if (a === "--") {
@@ -681,14 +684,12 @@ function applyDirectoryChange(seg: readonly string[], curCwd: string, vars: Read
 		if (cmd === "pushd" ? /^[+-]/.test(a) : a.startsWith("-") && a !== "-" && !/^-[LPpe@]+$/.test(a))
 			return UNKNOWN_CWD;
 		if (cmd === "pushd" || !/^-[LPpe@]+$/.test(a)) break;
+		for (const ch of a.slice(1)) if (ch === "L" || ch === "P") physical = ch === "P";
 	}
-	if (j === seg.length)
-		return cmd === "pushd"
-			? UNKNOWN_CWD
-			: vars.has("HOME")
-				? resolveCdTarget(curCwd, vars.get("HOME") || "$UNSET_HOME", vars)
-				: homedir();
-	return seg.length - j > 1 || seg[j] === "-" ? UNKNOWN_CWD : resolveCdTarget(curCwd, seg[j]!, vars);
+	if (j === seg.length && cmd === "pushd") return UNKNOWN_CWD;
+	if (j < seg.length && (seg.length - j > 1 || seg[j] === "-")) return UNKNOWN_CWD;
+	const raw = j === seg.length ? (vars.has("HOME") ? vars.get("HOME") || "$UNSET_HOME" : homedir()) : seg[j]!;
+	return resolveCdTarget(curCwd, raw, vars, physical);
 }
 function resolveEnvDir(curCwd: string, raw: string | undefined, vars: ReadonlyMap<string, string>): string {
 	const exp = raw ? expandShellVars(raw, vars) : "";
@@ -857,8 +858,9 @@ function classifyEffectiveCommand(
 				break;
 			}
 			if (alias?.kind === "git") {
-				cur = ["git", ...alias.words, ...alias.rest];
-				continue;
+				cur = ["git", ...alias.globals, ...alias.words, ...alias.rest];
+				if (!seen.has(`${curCwd}\0${cur.join("\0")}`)) continue;
+				failUnclassified("cyclic git alias");
 			}
 			break;
 		}

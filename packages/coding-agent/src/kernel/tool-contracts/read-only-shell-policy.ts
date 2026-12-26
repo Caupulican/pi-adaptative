@@ -3124,18 +3124,18 @@ export function parseGitInlineAlias(args: readonly string[]) {
 		const m = env || a.startsWith("-c") ? /^alias\.([^=]+)=(.*)$/isu.exec(cfg ?? "") : null;
 		if (m) aliases.set(m[1]!.toLowerCase(), env ? null : m[2]!);
 	}
-	const value = aliases.get((args[i] ?? "").toLowerCase());
-	if (value === undefined) return undefined;
-	const rest = args.slice(i + 1);
-	if (value === null) return { kind: "unreadable" as const, reason: `git alias ${args[i]} comes from --config-env` };
-	if (value.startsWith("!")) return { kind: "shell" as const, body: value.slice(1), rest };
-	const words = tokenizeShellCommand(value, "posix")?.map((t) => t.value);
-	return words ? { kind: "git" as const, words, rest } : { kind: "unreadable" as const, reason: `alias ${args[i]}` };
+	const [n, globals, rest] = [args[i] ?? "", args.slice(1, i), args.slice(i + 1)];
+	const v = aliases.get(n.toLowerCase());
+	if (v === undefined) return undefined;
+	if (v === null) return { kind: "unreadable" as const, reason: `git alias ${n} comes from --config-env` };
+	if (v.startsWith("!")) return { kind: "shell" as const, body: v.slice(1), rest };
+	const w = tokenizeShellCommand(v, "posix")?.map((t) => t.value);
+	return w ? { kind: "git" as const, globals, words: w, rest } : { kind: "unreadable" as const, reason: `alias ${n}` };
 }
 function gitAliasInvocation(args: readonly string[], depth: number, out: ShellExecutions): string[] | undefined {
 	const alias = parseGitInlineAlias(args);
 	if (alias?.kind === "shell") collectLine(alias.body, "posix", depth + 1, out);
 	else if (alias?.kind === "unreadable") out.unjudged.push(alias.reason);
-	else if (alias?.kind === "git") return ["git", ...alias.words, ...alias.rest];
+	else if (alias?.kind === "git") return ["git", ...alias.globals, ...alias.words, ...alias.rest];
 	return undefined;
 }

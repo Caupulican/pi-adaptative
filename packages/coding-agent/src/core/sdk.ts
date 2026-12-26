@@ -24,6 +24,7 @@ import {
 } from "./adaptive/index.ts";
 import { AgentSession } from "./agent-session.ts";
 import { type SessionHostOptions, sessionHostOptions } from "./agent-session-contracts.ts";
+import { type AgentSessionRuntimeDiagnostic, createTrustedSettingsManager } from "./agent-session-services.ts";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
 import { compileExecutionCharter, type ExecutionCharter } from "./autonomy/execution-charter.ts";
 import type { SessionPrivatePathScope } from "./autonomy/worker-session-private-scope.ts";
@@ -45,6 +46,8 @@ import { DEFAULT_ACTIVE_TOOL_NAMES } from "./execution/default-tool-surface.ts";
 import { registerDefaultToolCatalog } from "./execution/lane-tool-surface.ts";
 import { registerAgentSessionFactory } from "./execution/runtime-ports.ts";
 import { PeerReviewJournal } from "./expert-routing/peer-review-journal.ts";
+import { isExtensionAllowedAtRuntime } from "./extension-import-authority.ts";
+import { applyPendingProviders } from "./extensions/factory-runtime.ts";
 import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
 import type { MachineReader } from "./fleet/capacity/machine-room.ts";
 import type { WorkerTerminalDeliveryInterposer } from "./foreground-terminal-handoff-controller.ts";
@@ -84,7 +87,7 @@ import { registerRuntimeBuilderFactory } from "./session-runtime-ports.ts";
 import { watchSessionActivation } from "./session-shutdown.ts";
 import { markGuardedProviderHandoffStream } from "./session-stream-chain.ts";
 import { applyResourceProfileOptions, type ResourceProfileOptions } from "./settings/resource-profile-blocks.ts";
-import { SettingsManager } from "./settings/settings-manager.ts";
+import type { SettingsManager } from "./settings/settings-manager.ts";
 import type { ResourceProfileFilterSettings } from "./settings/settings-schema.ts";
 import { SystemOneSteeringPlane } from "./steering/system-one-steering-plane.ts";
 import { capabilityArtifactsDir, configFile, steeringCertificatesFile } from "./storage/agent-paths.ts";
@@ -240,8 +243,10 @@ export interface CreateAgentSessionOptions extends SessionHostOptions, ResourceP
 	/** Session manager; its storage roots name the session's home. Default: an owner's session in the cwd's default dir. */
 	sessionManager?: SessionManager;
 
-	/** Settings manager. Default: SettingsManager.create(cwd, agentDir) */
+	/** Settings manager. Default: SettingsManager.create(cwd, agentDir, { projectTrusted }) */
 	settingsManager?: SettingsManager;
+	/** Whether project-local settings, instructions and extensions are trusted when settingsManager is omitted. */
+	projectTrusted?: boolean;
 	/** Session start event metadata for extension runtime startup. */
 	sessionStartEvent?: SessionStartEvent;
 	/** System One semantic control plane controller for Jev semantic validation. */
@@ -286,6 +291,8 @@ export interface CreateAgentSessionResult {
 	extensionsResult: LoadExtensionsResult;
 	/** Warning if session was restored with a different model than saved */
 	modelFallbackMessage?: string;
+	/** Non-fatal startup diagnostics collected while loading resources or applying options. */
+	diagnostics?: readonly AgentSessionRuntimeDiagnostic[];
 }
 
 // Re-exports
@@ -368,12 +375,14 @@ export async function openAgentSession(
 	if (options.agentDir && canonicalPath(options.agentDir) !== canonicalPath(agentDir))
 		throw new Error("createAgentSession: agentDir is not the directory its session manager's storage roots name.");
 	let resourceLoader = options.resourceLoader;
+	let ownedResourceLoader: DefaultResourceLoader | undefined;
+	let sessionConstructed = false;
 	// Use provided or create AuthStorage and ModelRegistry
-	const authPath = options.agentDir ? configFile(agentDir, "auth.json") : undefined;
-	const modelsPath = options.agentDir ? configFile(agentDir, "models.json") : undefined;
-	const authStorage = options.authStorage ?? AuthStorage.create(authPath);
-	const modelRegistry = options.modelRegistry ?? ModelRegistry.create(authStorage, modelsPath);
-	const settingsManager = options.settingsManager ?? SettingsManager.create(cwd, agentDir);
+	const authStorage = options.authStorage ?? AuthStorage.create(configFile(agentDir, "auth.json"));
+	const modelRegistry =
+		options.modelRegistry ?? ModelRegistry.create(authStorage, configFile(agentDir, "models.json"));
+	const settingsManager =
+		options.settingsManager ?? createTrustedSettingsManager(cwd, agentDir, options.projectTrusted);
 	configureHarnessLog(agentDir, settingsManager);
 	bindSavedBedrockScope(settingsManager, modelRegistry);
 	const standing = resolveSessionStanding(options);
@@ -383,10 +392,12 @@ export async function openAgentSession(
 		validateOrchestrationProfile(orchestrationProfile);
 		assertOrchestrationProfileOwnsOptions(orchestrationProfile, options);
 	}
+	const diagnostics: AgentSessionRuntimeDiagnostic[] = [];
 	const needsProfileReload = applyResourceProfileOptions(
 		settingsManager,
 		options,
 		source === "sdk" ? orchestrationProfile?.resourceProfileNames : undefined,
+		(message) => diagnostics.push({ type: "warning", message }),
 	);
 	const sessionManager = options.sessionManager ?? SessionManager.create(cwd, ownerSessionStorageRoots(agentDir));
 	// The session's home is its manager's: its own writes are admitted against the bundle lease taken there.
@@ -397,10 +408,28 @@ export async function openAgentSession(
 	let bundleTransferred = false;
 	try {
 		const loadResources = !resourceLoader || needsProfileReload;
-		resourceLoader ??= new DefaultResourceLoader({ cwd, agentDir, settingsManager });
+		if (!resourceLoader) {
+			ownedResourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });
+			resourceLoader = ownedResourceLoader;
+		}
 		if (loadResources) {
 			await resourceLoader.reload();
 			time("resourceLoader.reload");
+		}
+		const initialExtensionsResult = resourceLoader.getExtensions();
+		if (initialExtensionsResult?.runtime?.pendingProviderRegistrations?.length) {
+			applyPendingProviders(
+				initialExtensionsResult.runtime,
+				initialExtensionsResult.extensions.filter((extension) =>
+					isExtensionAllowedAtRuntime(settingsManager, extension),
+				),
+				(name, config) => modelRegistry.registerProvider(name, config),
+				(extensionPath, error) =>
+					diagnostics.push({
+						type: "error",
+						message: `Extension "${extensionPath}" error: ${error instanceof Error ? error.message : String(error)}`,
+					}),
+			);
 		}
 
 		// AgentSession installs the detached history after the startup hook. Only routing choices are needed here.
@@ -809,6 +838,7 @@ export async function openAgentSession(
 					(steeringPlane || systemOneController ? new AdaptiveRuntimeReadiness({ isUnbound: true }) : undefined),
 			});
 			constructed = session;
+			sessionConstructed = true;
 			using _activation = watchSessionActivation(session, activationSignal);
 			sessionRef.current = session;
 			// The AgentSession constructor builds the first runner; a reload swaps it through the same ref.
@@ -822,7 +852,7 @@ export async function openAgentSession(
 			await session.recoverGoalWorkEvidence();
 			activationSignal?.throwIfAborted();
 			// Phase B — Adaptive runtime late binding to live session-owned ports
-			if ((steeringPlane || systemOneController) && !options.adaptiveReadiness) {
+			if (steeringPlane || systemOneController) {
 				if (!steeringPlane && systemOneController) {
 					steeringPlane = new SystemOneSteeringPlane({
 						adapter: systemOneController.adapter,
@@ -871,6 +901,7 @@ export async function openAgentSession(
 					assertGoalIdentity: (goal) => assertGoalIdentityUnambiguous(sessionManager, goal),
 					runtime: durableTaskRuntime,
 					cwd,
+					getCwd: () => session.taskCwd,
 					getGoalState: () => session.getGoalStateSnapshot(),
 					synchronizeGoalState: (goal) => session.backgroundLanes.synchronizeGoalState(goal),
 					saveGoalState: (state, expected) => session.saveGoalStateSnapshot(state, expected),
@@ -914,7 +945,7 @@ export async function openAgentSession(
 					taskProfiles: session.backgroundLanes,
 					contractFactory: { createContract: (request) => session.backgroundLanes.previewWorkerContract(request) },
 					capabilityBuilder,
-					runtimeUpdateController: session.runtimeUpdates,
+					runtimeUpdateController: options.runtimeUpdateController ?? session.runtimeUpdates,
 					workerDispatcher,
 					mechanicalVerifier,
 					charter,
@@ -939,7 +970,13 @@ export async function openAgentSession(
 					},
 				});
 
-				session.attachAdaptiveRuntime(stack);
+				session.attachAdaptiveRuntime({
+					...stack,
+					...(options.adaptiveReadiness ? { readiness: options.adaptiveReadiness } : {}),
+					...(options.objectiveExecutionController
+						? { objectiveController: options.objectiveExecutionController }
+						: {}),
+				});
 			}
 			if (systemOneController) {
 				systemOneController.setTruthSource(
@@ -1005,6 +1042,7 @@ export async function openAgentSession(
 				getExtensionRunner,
 				extensionsResult,
 				modelFallbackMessage,
+				...(diagnostics.length > 0 ? { diagnostics } : {}),
 			};
 		} catch (error) {
 			if (constructed === undefined) {
@@ -1046,12 +1084,30 @@ export async function openAgentSession(
 			throw new Error(`${originalMessage} ${carriedWarnings}`, { cause: failure });
 		}
 	} catch (error) {
+		const failures: unknown[] = [error];
+		let resourceDisposeFailed = false;
+		if (!sessionConstructed && ownedResourceLoader) {
+			try {
+				await ownedResourceLoader.dispose();
+			} catch (disposeError) {
+				resourceDisposeFailed = true;
+				failures.push(disposeError);
+			}
+		}
 		if (!bundleTransferred) {
 			try {
 				bundleLease?.release();
 			} catch (releaseError) {
-				throw new AggregateError([error, releaseError], "Session creation and bundle lease release failed.");
+				failures.push(releaseError);
 			}
+		}
+		if (failures.length > 1) {
+			throw new AggregateError(
+				failures,
+				resourceDisposeFailed
+					? "Session creation and cleanup failed."
+					: "Session creation and bundle lease release failed.",
+			);
 		}
 		throw error;
 	}

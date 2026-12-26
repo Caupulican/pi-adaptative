@@ -2,17 +2,34 @@
 import "./entry/register-runtime-ports.ts";
 
 export { type Args, parseArgs } from "./cli/args.ts";
+export type { AdaptiveRuntimeReadiness } from "./core/adaptive/adaptive-runtime-readiness.ts";
 export {
 	AgentSession,
 	type AgentSessionConfig,
 	type AgentSessionEvent,
 	type AgentSessionEventListener,
+	type ExtensionBindingController,
+	type ExternalCapabilityAcquisitionGate,
+	type GoalSessionController,
+	type HumanInputController,
 	type ModelCycleResult,
 	type ParsedSkillBlock,
 	type PromptOptions,
+	type PromptSubmissionController,
 	parseSkillBlock,
+	type QueuedInputPersistenceController,
+	type SessionCacheController,
+	type SessionEdgeIntentController,
+	type SessionOperatorProjection,
+	type SessionSemanticPlaneController,
 	type SessionStats,
+	type SessionUnsettledLadderController,
+	type ToolProbeReport,
+	type ToolProbeResult,
+	type ToolProbeVerdict,
+	type WorkerSupervisionCoordinator,
 } from "./core/agent-session.ts";
+export type { SessionHostOptions } from "./core/agent-session-contracts.ts";
 export {
 	type ActiveSessionContext,
 	AgentSessionRuntime,
@@ -39,6 +56,7 @@ export * from "./core/autonomy/index.ts";
 export {
 	encodeWorkerSessionAllowedPaths,
 	PI_WORKER_ALLOWED_PATHS_ENV,
+	type SessionPrivatePathScope,
 } from "./core/autonomy/worker-session-private-scope.ts";
 export type { ChannelRuntimeState, ChannelStateView } from "./core/channels/channel-views.ts";
 export type { SessionChannelsView } from "./core/channels/session-channels.ts";
@@ -206,6 +224,8 @@ export {
 	wrapRegisteredTools,
 } from "./core/extensions/index.ts";
 export { createExtensionRuntime, discoverAndLoadExtensions } from "./core/extensions/loader.ts";
+export type { MachineReader } from "./core/fleet/capacity/machine-room.ts";
+export type { WorkerTerminalDeliveryInterposer } from "./core/foreground-terminal-handoff-controller.ts";
 // Channel and scheduler providers a deployment wrapper registers on a session (see docs/channels.md)
 export type {
 	ChannelCapabilities,
@@ -273,53 +293,24 @@ export {
 	selectPrimaryMetric,
 	serializeRunRecord,
 } from "./core/improvement-loop.ts";
-export { ModelRegistry } from "./core/models/model-registry.ts";
-// Objective Execution Controller & Jev Substrate
+export type { OwnerTextRange } from "./core/learning/owner-evidence-ledger.ts";
 export {
-	buildDeliveryBundle,
-	CURRENT_GOAL_MIGRATION_VERSION,
-	completionFailuresToRepairWork,
-	composeObjectiveRoute,
-	computeGoalStateDigest,
-	type DeliveryArtifact,
-	type DeliveryBundle,
-	type DeliveryTerminalStatus,
-	type DeliveryVerificationRecord,
-	type DisagreementTelemetryEvent,
-	type ExecutionLoopMode,
-	GOAL_MIGRATION_SCHEMA_VERSION,
-	GoalCompatibilityAdapter,
-	type GoalCompatibilityAdapterDeps,
-	GoalMigrationError,
-	type GoalMigrationRecord,
-	type LegacyEvidence,
-	type LegacyGoalStart,
-	type LegacyRequirement,
-	type LegacySatisfyRequirement,
-	migrateGoalState,
-	OBJECTIVE_ROUTE_SCHEMA_VERSION,
-	ObjectiveExecutionController,
-	type ObjectiveExecutionControllerDeps,
-	type ObjectiveRoute,
-	type ObjectiveRouteName,
-	type ObjectiveRouteProjection,
-	ObjectiveRouteValidationError,
-	ObjectiveStallDetector,
-	type ObjectiveTerminalResult,
-	projectObjectiveForRouting,
-	REPAIR_WORK_SCHEMA_VERSION,
-	type RepairWork,
-	type RepairWorkClass,
-	RepairWorkValidationError,
-	type RouteCompositionInput,
-	routeToTerminal,
-	type SemanticRouteJudgments,
-	type StallEvaluation,
-	type StallTrackerState,
-	VALID_OBJECTIVE_ROUTES,
-	validateObjectiveRoute,
-	validateRepairWork,
-} from "./core/objective-execution/index.ts";
+	type CurationDecisionRecord,
+	type CurationProposals,
+	type CuratorOptions,
+	computeCurationProposals,
+	computeSkillHealth,
+	DEFAULT_CURATOR_OPTIONS,
+	type DisuseBreadthGuard,
+	isPromotedFrontmatter,
+	type PromotedSkillInfo,
+	SkillCurator,
+	type SkillHealth,
+} from "./core/learning/skill-curator.ts";
+export { ModelRegistry } from "./core/models/model-registry.ts";
+export type { InitialRouterPool, SessionModelScope } from "./core/models/session-model-scope.ts";
+// Objective Execution Controller & Jev Substrate
+export * from "./core/objective-execution/index.ts";
 export type { SessionAutonomyStatus, StatusSection } from "./core/operator-projection/autonomy-status.ts";
 export { formatSessionAutonomyStatus } from "./core/operator-projection/autonomy-status-format.ts";
 export type { RunToolManifest, ToolDecision, ToolDecisionCode } from "./core/operator-projection/tool-manifest.ts";
@@ -332,6 +323,7 @@ export { managerSessionHomeNow } from "./core/orchestration/orchestration-homes.
 export * from "./core/orchestration/policy-compiler.ts";
 export * from "./core/orchestration/profile-registry.ts";
 export * from "./core/orchestration/profile-store.ts";
+export type { RuntimeUpdateController } from "./core/orchestration/runtime-update-controller.ts";
 export {
 	acquireSessionBundleLease,
 	type OrchestrationHome,
@@ -366,7 +358,64 @@ export type {
 	ResolvedResource,
 } from "./core/package-manager.ts";
 export { DefaultPackageManager } from "./core/package-manager.ts";
-export type { ResourceCollision, ResourceDiagnostic, ResourceLoader } from "./core/resource-loader.ts";
+export {
+	DurableOwnerRuleStore,
+	normalizeOwnerRule,
+	OWNER_RULE_JUDGED_PHASES,
+	type OwnerRulePolicy,
+	ownerRuleToSemanticRule,
+	renderOwnerRulesForMission,
+} from "./core/project-rules/durable-owner-rules.ts";
+export {
+	BUILTIN_FILE_CHECKS,
+	detectDynamicImportCall,
+	hasCompletePemBlock,
+	hasSyntaxIndependentCredential,
+	scanTemplateCredentials,
+	scopeChangeEvidence,
+} from "./core/project-rules/rule-evidence-helpers.ts";
+export {
+	boundedChange,
+	compileRulesFromText,
+	type DecisionEngine,
+	type DecisionEngineProgram,
+	PROJECT_RULE_PROGRAM_ID,
+	type ProjectRuleEngine,
+	SemanticProjectRuleController,
+} from "./core/project-rules/semantic-project-rule-controller.ts";
+export {
+	PROJECT_RULE_REPAIR_CUSTOM_TYPE,
+	type ProjectRuleAdmission,
+	SessionProjectRules,
+	type SessionProjectRulesDeps,
+	type TrustedRuleSource,
+} from "./core/project-rules/session-project-rules.ts";
+export {
+	blocksRuleTransition,
+	type CompletionRuleInput,
+	isBlockingViolation,
+	type MutationRuleInput,
+	type RuleConsequence,
+	type RuleDoubt,
+	type RuleFileScanFn,
+	type RuleFileScanResult,
+	type RuleOwner,
+	type RulePhase,
+	type RuleRepairWork,
+	type RuleSource,
+	type RuleTransitionResult,
+	type RuleValidationResult,
+	type RuleViolation,
+	type SemanticRule,
+	type TaskPostflightRuleInput,
+} from "./core/project-rules/types.ts";
+export type { SubscriptionAllowancePort } from "./core/provider-admission/subscription-allowance.ts";
+export type {
+	DefaultResourceLoaderOptions,
+	ResourceCollision,
+	ResourceDiagnostic,
+	ResourceLoader,
+} from "./core/resource-loader.ts";
 export { DefaultResourceLoader, loadProjectContextFiles } from "./core/resource-loader.ts";
 // SDK for programmatic usage
 export {
@@ -430,6 +479,12 @@ export {
 	resolveCredentialMigrationSources,
 } from "./core/secrets/credential-migration-source.ts";
 export { createPortableGitProjectKey, resolveCredentialProject } from "./core/secrets/credential-project.ts";
+export {
+	hasInvisibleUnicode,
+	scanContextFileThreats,
+	stripInvisibleUnicode,
+	type ThreatScope,
+} from "./core/security/context-threat-scanner.ts";
 export type { TreeNavigationResult } from "./core/session-tree-navigator.ts";
 export {
 	mergeResourceProfileMap,
@@ -437,6 +492,7 @@ export {
 	parseResourceProfileBlocks,
 	parseResourceProfileInput,
 	parseResourceProfileJson,
+	type ResourceProfileOptions,
 	stripResourceProfileBlocks,
 } from "./core/settings/resource-profile-blocks.ts";
 export { SettingsManager, type SettingsManagerCreateOptions } from "./core/settings/settings-manager.ts";
@@ -452,6 +508,19 @@ export type {
 	ResourceProfileSettings,
 	RetrySettings,
 } from "./core/settings/settings-schema.ts";
+export { readGlobalProjectTrustDefault } from "./core/settings/settings-storage.ts";
+export {
+	DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS,
+	EMPTY_SKILL_PROMPT_SECTIONS,
+	MAX_DISCOVERED_SKILL_HEADERS,
+	NEAR_DUPLICATE_SKILL_OVERLAP,
+	SkillDiscovery,
+	type SkillDiscoveryOptions,
+	type SkillHeader,
+	type SkillPromptSection,
+	type SkillSearchResult as SkillDiscoverySearchResult,
+	skillTokenOverlap,
+} from "./core/skill-header-discovery.ts";
 export {
 	DEFAULT_SKILL_IDLE_TIMEOUT_MS,
 	MAX_ACTIVE_SKILL_BODY_BYTES,
@@ -466,6 +535,7 @@ export {
 	type SkillVaultControllerOptions,
 	type SkillVaultStatus,
 } from "./core/skill-vault.ts";
+export type { SystemOneSteeringPlane } from "./core/steering/system-one-steering-plane.ts";
 // Auth and model registry
 export {
 	type ApiKeyCredential,
@@ -481,6 +551,9 @@ export {
 } from "./core/storage/auth-storage.ts";
 // Config paths
 export { getAgentDir, VERSION } from "./core/storage/runtime-config.ts";
+export type { SystemOneProviderChoice } from "./core/system-one/access.ts";
+export type { FileLister } from "./core/system-one/code-duplicates.ts";
+export type { SystemOneController } from "./core/system-one/controller.ts";
 export {
 	type HookExecutionOptions,
 	IntegrityHookCoordinator,
@@ -491,6 +564,18 @@ export {
 	PolicyPackValidationError,
 	resolveVerifiedPolicyPack,
 } from "./core/system-one/policy-pack.ts";
+export type { SystemOneHostSource, SystemOneSessionSource } from "./core/system-one/session-source.ts";
+export {
+	createSessionWorkEvidenceJournal,
+	readGoalWorkDiff,
+	WORK_EVIDENCE_CUSTOM_TYPE,
+} from "./core/system-one/session-work-diff.ts";
+export {
+	hasRepositoryOutcome,
+	readWorkDiff,
+	type WorkBaseline,
+	type WorkDiff,
+} from "./core/system-one/work-diff.ts";
 export { POLICY_OWNED_RUNTIME_TOOL_NAMES } from "./core/tool-capability-policy.ts";
 export {
 	type AskQuestion,
@@ -564,6 +649,7 @@ export {
 	type SecretStoreToolDetails,
 	type SecretStoreToolInput,
 	type SecretStoreToolOptions,
+	type Tool,
 	type ToolsOptions,
 	type TruncationOptions,
 	type TruncationResult,
@@ -587,13 +673,33 @@ export {
 // Jaccard overlap audit via `import { runSkillAudit } from "@caupulican/pi-adaptative"` instead of
 // carrying a duplicate copy.
 export {
+	createSkillAuditTool,
+	createSkillAuditToolDefinition,
+	draftSecurityWarnings,
 	jaccard,
 	runSkillAudit,
+	type SkillAuditInput,
 	type SkillAuditReport,
+	type SkillAuditToolDetails,
 	type SkillSummary,
+	safeAuditLabel,
 	tokenize,
 } from "./core/tools/skill-audit.ts";
-export { hasProjectTrustInputs, type ProjectTrustDecision, ProjectTrustStore } from "./core/trust-manager.ts";
+export {
+	createSkillifyTool,
+	createSkillifyToolDefinition,
+	type SkillifyInput,
+	type SkillifyReport,
+	type SkillifyToolDetails,
+	type SkillifyToolOptions,
+} from "./core/tools/skillify.ts";
+export {
+	hasProjectTrustInputs,
+	type ProjectTrustDecision,
+	ProjectTrustStore,
+	resolveProjectTrust,
+} from "./core/trust-manager.ts";
+export type { AgentIdentity } from "./core/util/agent-identity.ts";
 export {
 	ACTIVE_TURN_TTL_MS,
 	AUTO_RELOAD_COORDINATOR_TTL_MS,
@@ -605,12 +711,15 @@ export {
 	type ReloadBlockerOptions,
 	type ReloadSessionRecord,
 } from "./core/util/reload-blockers.ts";
+export type { TimerSource } from "./core/util/timer-port.ts";
+export type { WorktreeSyncEnginePorts } from "./core/worktree-sync/runtime.ts";
 export { CiSessionResource } from "./host/ci/ci-session-resource.ts";
 export {
 	type HostEventSessionBinding,
 	HostEventSessionResource,
 	type HostEventSessionResourceOptions,
 } from "./host/host-event-session-resource.ts";
+export type { CapabilityEnvelope } from "./kernel/autonomy-contracts.ts";
 export { createEventBus, type EventBus, type EventBusController } from "./kernel/event-bus.ts";
 // Footer data provider (git branch + extension statuses - data not otherwise available to extensions)
 export type { ReadonlyFooterDataProvider } from "./kernel/footer-data-contract.ts";
@@ -638,7 +747,14 @@ export {
 	type ValidationPolicyProvider,
 	validatePolicyPackStructure,
 } from "./kernel/hooks.ts";
-export { convertToLlm } from "./kernel/index.ts";
+export {
+	Agent,
+	type AgentMessage,
+	type AgentState,
+	type AgentTool,
+	convertToLlm,
+	type ThinkingLevel,
+} from "./kernel/index.ts";
 // Compaction
 export {
 	type BranchPreparation,

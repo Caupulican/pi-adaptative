@@ -1,5 +1,5 @@
 /** Factory builders for session projection, supervision, project rules, adaptive runtime, context report, and toolkit. */
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { basename, relative, resolve } from "node:path";
 import { type Api, type Model, planToolSchemaDisclosure } from "@caupulican/pi-ai";
 import type { Agent } from "../kernel/agent.ts";
@@ -9,6 +9,7 @@ import type { SemanticDecisionEngine } from "../kernel/decision/engine.ts";
 import { noulProbability } from "../kernel/decision/noul.ts";
 import { createDecisionProgram } from "../kernel/decision/program.ts";
 import type { OwnerInputLedger } from "../kernel/owner-input-ledger.ts";
+import { findRepositoryGitDirectory } from "../kernel/path-scope.ts";
 import { projectToolsForProvider } from "../kernel/provider-tool-projection.ts";
 import { classifyFailure } from "../kernel/reliability/classifier.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
@@ -312,7 +313,11 @@ export function createSessionProjectRules(deps: SessionProjectRulesWiringDeps): 
 			if (admitted !== undefined) return admitted;
 			return deps.resourceLoader
 				.getAgentsFiles()
-				.agentsFiles.flatMap((file) => (file.content ? [{ path: file.path, content: file.content }] : []));
+				.agentsFiles.flatMap((file) =>
+					file.content && !file.content.startsWith("[BLOCKED:")
+						? [{ path: file.path, content: file.content }]
+						: [],
+				);
 		},
 		getProjectRuleAdmission: () => deps.resourceLoader.getProjectRuleAdmission?.(),
 		getOwnerRulePolicies: () => deps.ownerRules.list(),
@@ -367,6 +372,7 @@ export interface SessionAdaptiveRuntimeAttachDeps {
 	readonly mutationLedger: {
 		bindObjective(objectiveId: string): void;
 		reconcile(objectiveId: string, repoRoot: string): void;
+		hasIncompleteDigest?(objectiveId: string): boolean;
 		provenOwnedPaths(objectiveId: string, targetRoot?: string): readonly string[];
 		writtenPaths(objectiveId: string, targetRoot?: string): readonly string[];
 		ownedDigests(
@@ -404,7 +410,7 @@ export interface SessionAdaptiveRuntimeAttachDeps {
 	>;
 	objectiveMutationId(): string;
 	readonly repositoryObserver: Pick<RepositoryMutationObserver, "deliveryBlockReason" | "waitForQuiescence"> &
-		Partial<Pick<RepositoryMutationObserver, "getWorkEvidence">>;
+		Partial<Pick<RepositoryMutationObserver, "getWorkEvidence" | "hasCoverageGap">>;
 	readonly runtimeBuilder: Pick<
 		RuntimeBuilderPort,
 		| "observeGoalEvidence"
@@ -541,6 +547,7 @@ export function attachSessionAdaptiveRuntime(
 			consumeControlDirective: (directive) => controller().consumeControlDirective(directive),
 			noteControlDirective: (directive) => controller().noteControlDirective(directive),
 		};
+		const deliveryRoot = findRepositoryGitDirectory(deps.cwd, "readable")?.root ?? deps.cwd;
 		stack.objectiveController.bindSessionExecutors({
 			rootExecutor: deps.goals.objectiveRootExecutor(),
 			reviewCorrectedOutcome: async (id, signal) => {
@@ -586,11 +593,11 @@ export function attachSessionAdaptiveRuntime(
 			pendingSupervisionRequests: () => deps.workerSupervision.getPendingRootRequests(),
 			consumePendingSupervisionRequest: (signalId) => deps.workerSupervision.consumePendingRootRequest(signalId),
 			repoRoot: deps.cwd,
-			gitExecutor: createRepoGitDelivery(deps.cwd),
+			gitExecutor: createRepoGitDelivery(deliveryRoot),
 			attributedMutationPaths: () => {
 				const objectiveId = deps.objectiveMutationId();
-				deps.mutationLedger.reconcile(objectiveId, deps.cwd);
-				return deps.mutationLedger.provenOwnedPaths(objectiveId);
+				deps.mutationLedger.reconcile(objectiveId, deliveryRoot);
+				return deps.mutationLedger.provenOwnedPaths(objectiveId, deliveryRoot);
 			},
 			observedMutationPaths: () => {
 				const objectiveId = deps.objectiveMutationId();
@@ -608,28 +615,50 @@ export function attachSessionAdaptiveRuntime(
 				const expandable = observed.filter(
 					(s) => s.observedMutation && s.pathScope === "repository" && s.baseline && !s.diagnostic,
 				);
-				const blockReason = deps.repositoryObserver.deliveryBlockReason(objectiveId);
-				const hasKnownObservedPaths = observed.some((s) => s.observedMutation && s.changedPaths.length > 0);
-				const blockImpliesIncomplete =
-					blockReason !== undefined && (blockReason !== "shell_mutation_unattributed" || !hasKnownObservedPaths);
-				let incomplete =
-					observed.some(
-						(s) =>
-							Boolean(s.diagnostic) ||
-							Boolean(s.pendingObservationIds?.length) ||
-							(s.pathScope === "repository" && !s.baseline) ||
-							(s.observedMutation === true && s.changedPaths.length === 0 && !expandable.includes(s)),
-					) || blockImpliesIncomplete;
-				if (expandable.length > 0) {
-					const diff = await readGoalWorkDiff(expandable, { signal });
+				const exactDeletionScopes = observed.filter(
+					(s) =>
+						s.observedMutation &&
+						s.pathScope !== "repository" &&
+						s.baseline &&
+						!s.diagnostic &&
+						s.repositoryRoot !== "unknown" &&
+						s.changedPaths.some((p) => !existsSync(resolve(s.repositoryRoot, p))),
+				);
+				const scopesToExpand = [...expandable, ...exactDeletionScopes];
+				let diff: Awaited<ReturnType<typeof readGoalWorkDiff>> | undefined;
+				if (scopesToExpand.length > 0) {
+					diff = await readGoalWorkDiff(scopesToExpand, { signal });
 					if (diff) {
-						for (const f of [...(diff.statusFiles ?? diff.files), ...diff.untracked])
+						for (const f of diff.statusFiles ?? [...diff.files, ...diff.untracked])
 							paths.push(translateObservedPath(deps.cwd, deps.cwd, f));
 						for (const f of diff.deletedFiles ?? [])
 							deletedPaths.push(translateObservedPath(deps.cwd, deps.cwd, f));
-						if (diff.diagnostic) incomplete = true;
 					}
 				}
+				const blockReason = deps.repositoryObserver.deliveryBlockReason(objectiveId);
+				const hasKnownObservedPaths = observed.some((s) => s.observedMutation && s.changedPaths.length > 0);
+				const expandedComplete = Boolean(scopesToExpand.length > 0 && diff && !diff.diagnostic);
+				const hasObserverGap = deps.repositoryObserver.hasCoverageGap
+					? deps.repositoryObserver.hasCoverageGap(objectiveId)
+					: blockReason !== undefined && blockReason !== "shell_mutation_unattributed";
+				const hasLedgerIncomplete = deps.mutationLedger.hasIncompleteDigest?.(objectiveId) === true;
+				const hasDriftWithoutExpansion = blockReason === "ownership_drift" && !expandedComplete;
+				const unexpandedShellBlock =
+					blockReason === "shell_mutation_unattributed" && !hasKnownObservedPaths && !expandedComplete;
+				const scopeIncomplete = observed.some(
+					(s) =>
+						Boolean(s.diagnostic) ||
+						Boolean(s.pendingObservationIds?.length) ||
+						(s.pathScope === "repository" && !s.baseline) ||
+						(s.observedMutation === true && s.changedPaths.length === 0 && !expandable.includes(s)),
+				);
+				const incomplete =
+					scopeIncomplete ||
+					Boolean(diff?.diagnostic) ||
+					hasObserverGap ||
+					hasLedgerIncomplete ||
+					hasDriftWithoutExpansion ||
+					unexpandedShellBlock;
 				return {
 					changedPaths: [...new Set(paths)],
 					incomplete,
@@ -638,7 +667,7 @@ export function attachSessionAdaptiveRuntime(
 			},
 			deliveryBlockReason: () => {
 				const objectiveId = deps.objectiveMutationId();
-				deps.mutationLedger.reconcile(objectiveId, deps.cwd);
+				deps.mutationLedger.reconcile(objectiveId, deliveryRoot);
 				return deps.repositoryObserver.deliveryBlockReason(objectiveId);
 			},
 			waitForRepositoryQuiescence: (objectiveId, signal) =>
@@ -661,7 +690,7 @@ export function attachSessionAdaptiveRuntime(
 						...(signal ? { signal } : {}),
 					});
 				}, signal),
-			ownedPathDigests: () => deps.mutationLedger.ownedDigests(deps.objectiveMutationId()),
+			ownedPathDigests: () => deps.mutationLedger.ownedDigests(deps.objectiveMutationId(), deliveryRoot),
 			localCommitBranch: () => deps.getLocalCommitBranch(),
 			ruleAuthority: () => deps.getRuleAuthority(),
 			...(() => {

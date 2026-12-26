@@ -278,6 +278,9 @@ async function digestFence(
 		} else mark = await streamHashFile(absolute, options);
 		if (!mark) return undefined;
 		entries.set(record.path, mark);
+		if (record.origPath && !entries.has(record.origPath)) {
+			entries.set(record.origPath, `renamed_to:${record.path}`);
+		}
 		hash.update(record.path);
 		hash.update("\0");
 		hash.update(mark);

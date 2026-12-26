@@ -335,7 +335,7 @@ export async function captureWorkBaseline(
 					root,
 					revision === "unborn"
 						? ["ls-files", "--cached", "-z"]
-						: ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", revision, "--"],
+						: ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", revision, "--"],
 					undefined,
 					undefined,
 					options,
@@ -498,7 +498,7 @@ export async function readWorkDiff(
 		if (current.root !== baseline.root) throw new Error("Repository baseline unavailable or scope changed");
 		const selected = paths?.length ? paths.map((path) => `:(literal)${path}`) : [];
 		const repositoryPrefix = options.qualifyRepositoryPaths
-			? `${current.root.replaceAll("\\", "/").replace(/\/+$/, "")}/`
+			? `${(process.platform === "win32" ? current.root.replaceAll("\\", "/") : current.root).replace(/\/+$/, "")}/`
 			: "";
 		const full = await git(
 			"diff",
@@ -577,7 +577,7 @@ export async function readWorkDiff(
 		)
 			.split("\0")
 			.filter((path) => added.has(path))
-			.map((path) => `${repositoryPrefix}${path}`);
+			.map((path) => qualifyNative(path));
 		const files = patchPaths(full);
 		const suppressions = addedSuppressions(full);
 		if (
