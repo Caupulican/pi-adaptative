@@ -14,7 +14,7 @@ test("full matrix proof rejects each missing, duplicate, pending or skipped job 
 			assert.equal(hasCompleteCiMatrix(complete.map((job, i) => i === index ? { ...job, ...patch } : job)), false);
 		}
 	}
-	assert.equal(hasCompleteCiMatrix(Array.from({ length: 2 }, () => complete[0])), false);
+	assert.equal(hasCompleteCiMatrix(Array.from({ length: complete.length }, () => complete[0])), false);
 });
 
 test("release proof rejects each missing, duplicated or unsuccessful check on either platform", () => {
