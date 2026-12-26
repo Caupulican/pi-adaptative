@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+### Changed
+
+- Refreshed the model catalogs and pricing. Added Claude Fable 5.2 (EU) on Amazon Bedrock, GLM-5.4 and Hy4.1 flash on Fireworks, Hy4.1 flash on Hugging Face, Hy4.1 flash (TEE) on OpenRouter, Kimi K3.2 Flash on OpenRouter and Vercel AI Gateway, and SubQ Savant 1.4 and 1.5 on OpenCode.
+
+### Removed
+
+- Models no longer listed by their provider: Nemotron 3 Nano 30B A3B on Hugging Face, Inkling Small on Hugging Face and OpenRouter, and Kimi K2.7 Code and Kimi K2.7 Code High Speed on Vercel AI Gateway.
+
 ## [0.105.53] - 2026-12-24
 
 ### Changed

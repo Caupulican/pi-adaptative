@@ -3,6 +3,11 @@
 ### Changed
 
 - A session's worker transcripts, mailboxes and event history are now kept for 365 days instead of 45 while the session's own transcript exists. Cleanup still removes at most 24 bundles per start, and an unanswered message still expires after 30 days.
+- `lookup` gives the output space short results leave unused to the longer ones, so fewer sections are cut.
+- Repeated rounds with a single read or search now get the batching note in Code Mode and for one-request `lookup` calls as well. The note names the batch form that is available.
+- Code Mode shows a log that is also the return value once, and lists a successful batch of the same read-only tool as one line of call times.
+- Direct `herdr agent wait` and `herdr pane wait-output` commands run as background tasks, like GitHub watches. `gh` waits are also recognized after `--repo`, and help requests stay in the foreground.
+- GitHub watches in one session share identical reads. Each watch keeps its own deadline and failure count.
 
 ## [0.105.53] - 2026-12-24
 
