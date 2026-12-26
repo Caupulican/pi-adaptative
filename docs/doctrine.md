@@ -2235,7 +2235,7 @@ Enforced by: packages/coding-agent/src/core/skill-header-discovery.ts; packages/
 **Durable stores enforce bounded age, count, and byte retention.** `decision-ledger.sqlite` prunes
 expired or excess rows and reclaims free pages outside the write transaction with vacuum and WAL
 truncation. `tool-performance.json` bounds host state via `HostStateStore.pruneHosts`. Startup
-may remove up to 24 eligible session bundles, with a 45-day floor for a bundle and its remaining
+may remove up to 24 eligible session bundles, with a 365-day floor for a bundle and its remaining
 transcript. Work-run retention preserves active leases and caps inactive runtime generations.
 Continuous-chat image deletion requires a complete reference scan under the reconciled project writer
 lease. A missing transform cache leaves the next retention sweep eligible.

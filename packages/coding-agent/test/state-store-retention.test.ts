@@ -485,8 +485,8 @@ it("preserves active cowork overlays and reclaims only orphaned generated files"
 	}
 });
 
-it("uses the shorter resumable bundle age and keeps a per-start removal cap", () => {
-	expect(SESSION_BUNDLE_RESUMABLE_MAX_AGE_MS).toBe(45 * 24 * 60 * 60 * 1000);
+it("keeps a resumable session's bundle for a year and keeps a per-start removal cap", () => {
+	expect(SESSION_BUNDLE_RESUMABLE_MAX_AGE_MS).toBe(365 * 24 * 60 * 60 * 1000);
 	expect(SESSION_BUNDLE_MAX_REMOVALS_PER_RUN).toBe(24);
 });
 

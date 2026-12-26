@@ -140,8 +140,9 @@ export const SESSION_BUNDLE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
  * A bundle whose session transcript still exists is kept until both are older than this: the session can
  * still be resumed, and its persistent workers' context must survive a long pause. A bundle whose transcript
  * is gone is not held by it (only {@link SESSION_BUNDLE_QUIET_FLOOR_MS} and the other gates apply).
+ * The bundle is the only copy of the workers' transcripts, so it stays readable for a year, like the session's own.
  */
-export const SESSION_BUNDLE_RESUMABLE_MAX_AGE_MS = 45 * 24 * 60 * 60 * 1000;
+export const SESSION_BUNDLE_RESUMABLE_MAX_AGE_MS = 365 * 24 * 60 * 60 * 1000;
 /** No bundle with a file newer than this is ever touched, whatever its session's state. */
 export const SESSION_BUNDLE_QUIET_FLOOR_MS = 24 * 60 * 60 * 1000;
 /** The failure reason an expired obligation is settled with. */

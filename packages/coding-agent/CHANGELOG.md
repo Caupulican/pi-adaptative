@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- A session's worker transcripts, mailboxes and event history are now kept for 365 days instead of 45 while the session's own transcript exists. Cleanup still removes at most 24 bundles per start, and an unanswered message still expires after 30 days.
+
 ## [0.105.53] - 2026-12-24
 
 ### Fixed
