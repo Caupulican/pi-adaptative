@@ -11,7 +11,6 @@ import type { CapabilityGap, CapabilitySpec } from "./types.ts";
 
 export class RuntimeAdaptationUnavailableError extends Error {
 	readonly code = "RUNTIME_ADAPTATION_UNAVAILABLE";
-
 	constructor(message: string = "Runtime adaptation updater is unavailable") {
 		super(message);
 		this.name = "RuntimeAdaptationUnavailableError";
@@ -66,20 +65,16 @@ export class RuntimeAdaptationCoordinator {
 	private busy = false;
 	private readonly steering: SystemOneSteeringPlane;
 	readonly runtimeUpdater?: RuntimeUpdateAdapter;
-
 	constructor(steering: SystemOneSteeringPlane, runtimeUpdater?: RuntimeUpdateAdapter) {
 		this.steering = steering;
 		this.runtimeUpdater = runtimeUpdater;
 	}
-
 	private computeDigest(data: unknown): string {
 		return strictCanonicalDigest(withoutUndefinedMembers(data));
 	}
-
 	getActiveTransaction(): RuntimeAdaptationTransaction | undefined {
 		return this.transaction;
 	}
-
 	async activate(input: ActivationInput): ReturnType<CapabilityActivator["activate"]> {
 		const {
 			objectiveId,
@@ -119,7 +114,6 @@ export class RuntimeAdaptationCoordinator {
 		);
 		certificateRefs.push(approval.certificate_id);
 		signal?.throwIfAborted();
-
 		const verify = async (projection: unknown, runPatchProof?: () => Promise<string>) => {
 			if (!(await verifier.verifyActivation(projection, spec))) {
 				throw new Error(`Mechanical activation verification failed for capability '${id}'`);
@@ -160,7 +154,6 @@ export class RuntimeAdaptationCoordinator {
 			certificateRefs.push(proof.certificate_id);
 			signal?.throwIfAborted();
 		};
-
 		if (spec.kind === "runtime_patch") {
 			const projection = await this.executeRuntimeModification(input, verify);
 			return { active: true, projection };
@@ -171,7 +164,6 @@ export class RuntimeAdaptationCoordinator {
 		await verify(result.projection);
 		return result;
 	}
-
 	private async executeRuntimeModification(
 		input: ActivationInput,
 		verify: (projection: unknown, runPatchProof: () => Promise<string>) => Promise<void>,
@@ -210,7 +202,6 @@ export class RuntimeAdaptationCoordinator {
 				updatedAt: new Date().toISOString(),
 			};
 		};
-
 		this.busy = true;
 		try {
 			snapshot = await updater.createSnapshot();

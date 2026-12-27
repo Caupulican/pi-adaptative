@@ -24,7 +24,6 @@ class AntigravityStreamFailure extends Error {
 	readonly headers: Headers | undefined;
 	readonly error: unknown;
 	readonly transport: boolean;
-
 	constructor(
 		message: string,
 		status: number | undefined,
@@ -49,7 +48,6 @@ export class AntigravityStreamAdapter {
 	private readonly maxRetryDelayMs: number;
 	private readonly continuation: AntigravityContinuationState;
 	private readonly onBeforeLeg?: () => void;
-
 	constructor(
 		body: AntigravityRequestBody,
 		headers: Headers,
@@ -72,13 +70,11 @@ export class AntigravityStreamAdapter {
 			options.maxRetries,
 		);
 	}
-
 	async open(): Promise<AsyncIterable<GoogleGenAiResponse>> {
 		// Keep initial 401 failures inside executeWithAuthRecovery's promise boundary.
 		const response = await this.openLeg(this.firstBody);
 		return this.readGeneration(response);
 	}
-
 	private async openLeg(body: string): Promise<Response> {
 		this.onBeforeLeg?.();
 		this.signal?.throwIfAborted();
@@ -114,7 +110,6 @@ export class AntigravityStreamAdapter {
 		if (!response.body) throw new Error("Antigravity returned no stream");
 		return response;
 	}
-
 	private async *readGeneration(firstResponse: Response): AsyncGenerator<GoogleGenAiResponse> {
 		let response = firstResponse;
 		for (;;) {
@@ -157,7 +152,6 @@ export class AntigravityStreamAdapter {
 			}
 		}
 	}
-
 	private async recover(error: unknown, dialFailure: boolean): Promise<GoogleGenAiResponse | undefined> {
 		this.signal?.throwIfAborted();
 		if (!(error instanceof AntigravityStreamFailure)) throw error;

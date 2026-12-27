@@ -54,7 +54,6 @@ function createLazyStream<TApi extends Api, TOptions extends StreamOptions, TMod
 ): StreamFunction<TApi, TOptions> {
 	return (model, context, options) => {
 		const outer = new AssistantMessageEventStream();
-
 		let partial: AssistantMessage | undefined;
 		loadModule()
 			.then(async (module) => {
@@ -78,7 +77,6 @@ function createLazyStream<TApi extends Api, TOptions extends StreamOptions, TMod
 				outer.push({ type: "error", reason: "error", error: message });
 				outer.end(message);
 			});
-
 		return outer;
 	};
 }
@@ -154,55 +152,46 @@ export function registerBuiltInApiProviders(): void {
 		stream: streamAnthropic,
 		streamSimple: streamSimpleAnthropic,
 	});
-
 	registerBaseApiProvider({
 		api: "openai-completions",
 		stream: streamOpenAICompletions,
 		streamSimple: streamSimpleOpenAICompletions,
 	});
-
 	registerBaseApiProvider({
 		api: "mistral-conversations",
 		stream: streamMistral,
 		streamSimple: streamSimpleMistral,
 	});
-
 	registerBaseApiProvider({
 		api: "openai-responses",
 		stream: streamOpenAIResponses,
 		streamSimple: streamSimpleOpenAIResponses,
 	});
-
 	registerBaseApiProvider({
 		api: "azure-openai-responses",
 		stream: streamAzureOpenAIResponses,
 		streamSimple: streamSimpleAzureOpenAIResponses,
 	});
-
 	registerBaseApiProvider({
 		api: "openai-codex-responses",
 		stream: streamOpenAICodexResponses,
 		streamSimple: streamSimpleOpenAICodexResponses,
 	});
-
 	registerBaseApiProvider({
 		api: "google-generative-ai",
 		stream: streamGoogle,
 		streamSimple: streamSimpleGoogle,
 	});
-
 	registerBaseApiProvider({
 		api: "google-vertex",
 		stream: streamGoogleVertex,
 		streamSimple: streamSimpleGoogleVertex,
 	});
-
 	registerBaseApiProvider({
 		api: "bedrock-converse-stream",
 		stream: streamBedrockLazy,
 		streamSimple: streamSimpleBedrockLazy,
 	});
-
 	registerBaseApiProvider({
 		api: "command-code-generate",
 		stream: streamCommandCode,

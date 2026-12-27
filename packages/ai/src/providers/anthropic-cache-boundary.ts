@@ -81,7 +81,6 @@ export function placeCacheBoundaryMarkers(
 			marked.set(index, [block]);
 		}
 	};
-
 	const last = messages.at(-1)!;
 	if (last.role === "user") {
 		if (typeof last.content === "string") {

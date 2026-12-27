@@ -153,7 +153,6 @@ export function isContextOverflow(message: AssistantMessage, contextWindow?: num
 			return true;
 		}
 	}
-
 	return false;
 }
 

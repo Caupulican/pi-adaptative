@@ -73,14 +73,11 @@ export interface AdaptiveRuntimeStatus {
 
 export class AdaptiveRuntimeReadiness {
 	private readonly deps: AdaptiveRuntimeReadinessDeps;
-
 	constructor(deps: AdaptiveRuntimeReadinessDeps) {
 		this.deps = deps;
 	}
-
 	getStatus(): AdaptiveRuntimeStatus {
 		const issues: string[] = [];
-
 		const matrix = this.deps.adaptiveCapabilities?.kindSupport ?? this.deps.kindSupport ?? CAPABILITY_KIND_SUPPORT;
 		for (const broken of verifyCapabilityKindActivationTruth(matrix)) {
 			issues.push(`capability kind '${broken.kind}': ${broken.detail} (ACT-002)`);
@@ -88,13 +85,11 @@ export class AdaptiveRuntimeReadiness {
 		const patchAdapter = this.deps.runtimeAdaptation?.runtimeUpdater;
 		if (matrix.runtime_patch?.available && !patchAdapter)
 			issues.push("Missing transactional runtime patch adapter (PH-080)");
-
 		if (this.deps.isUnbound === true) {
 			issues.push(
 				"Session adaptive ports are unbound (Phase A). Complete Phase B adaptive binding before asserting readiness (ERC-002)",
 			);
 		}
-
 		const steeringPlane = Boolean(this.deps.steeringPlane);
 		const adaptiveResolution = Boolean(this.deps.adaptiveResolution);
 		const specialistSynthesis = Boolean(this.deps.specialistSynthesis);
@@ -103,7 +98,6 @@ export class AdaptiveRuntimeReadiness {
 		const hmoeService = Boolean(this.deps.expertService);
 		const runtimeAdaptation = Boolean(this.deps.runtimeAdaptation);
 		const objectiveExecution = Boolean(this.deps.objectiveController);
-
 		if (!steeringPlane) issues.push("steeringPlane (SystemOneSteeringPlane) is not wired");
 		if (!adaptiveResolution) issues.push("adaptiveResolution (AdaptiveResolutionController) is not wired");
 		if (!specialistSynthesis) issues.push("specialistSynthesis (SpecialistSynthesisController) is not wired");
@@ -113,7 +107,6 @@ export class AdaptiveRuntimeReadiness {
 		if (!hmoeService) issues.push("expertService (ExpertSelectionService H-MoE) is not wired");
 		if (!runtimeAdaptation) issues.push("runtimeAdaptation (RuntimeAdaptationCoordinator) is not wired");
 		if (!objectiveExecution) issues.push("objectiveController (ObjectiveExecutionController) is not wired");
-
 		const isProduction = this.deps.mode === "production" || this.deps.provenance === "production-live";
 		if (isProduction) {
 			const required = {
@@ -156,24 +149,18 @@ export class AdaptiveRuntimeReadiness {
 				issues.push("ExecutionCharter is missing or a dummy charter (ERC-007)");
 			}
 		}
-
 		const steeringModel = this.deps.steeringPlane?.policy?.model?.id;
 		const steeringMode = this.deps.steeringPlane?.policy?.mode;
-
 		let certHealth: "healthy" | "degraded" | "unavailable" = "healthy";
 		if (!this.deps.steeringPlane) {
 			certHealth = "unavailable";
 		} else if (!this.deps.steeringPlane.certificates?.hasDurableBackend()) {
 			certHealth = "degraded";
 		}
-
 		const specRev = this.deps.specialistSynthesis?.catalog?.revision?.() ?? 1;
 		const capRev = this.deps.adaptiveCapabilities?.catalog?.revision?.() ?? 1;
-
 		const ready = issues.length === 0 && certHealth !== "unavailable" && Boolean(steeringModel);
-
 		const charterDigest = this.deps.charter ? sha256Json(this.deps.charter) : undefined;
-
 		return {
 			ready,
 			steeringModel,
@@ -198,7 +185,6 @@ export class AdaptiveRuntimeReadiness {
 			issues,
 		};
 	}
-
 	assertReady(input?: {
 		systemOneRequired?: boolean;
 		startOnly?: boolean;
@@ -207,15 +193,12 @@ export class AdaptiveRuntimeReadiness {
 	}): void {
 		const p = input?.profile ?? input;
 		const status = this.getStatus();
-
 		if (p?.systemOneRequired && status.certificatePersistenceHealth !== "healthy") {
 			throw new Error(
 				"Adaptive runtime is not ready: Durable certificate persistence backend is required in system_one_required mode (FC-004)",
 			);
 		}
-
 		const isRequired = p === undefined || p.systemOneRequired || p.startOnly || p.adaptiveEnabled;
-
 		if (isRequired && !status.ready) {
 			throw new Error(`Adaptive runtime is not ready: ${status.issues.join("; ")}`);
 		}

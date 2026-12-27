@@ -104,10 +104,8 @@ export function streamGoogleGenAi<TApi extends GoogleApiType>(
 		const created = createClient();
 		return model.api === "google-antigravity" ? created : wrapGoogleGenAiWireSend(created, options);
 	};
-
 	(async () => {
 		const output = createAssistantMessage(model);
-
 		try {
 			let client = createGuardedClient();
 			const params = await applyProviderPayloadHook(
@@ -131,7 +129,6 @@ export function streamGoogleGenAi<TApi extends GoogleApiType>(
 				{ preserveTransportWireState: true },
 			);
 			const toolNameMap = createToolNameMap(context.tools ?? []);
-
 			stream.push({ type: "start", partial: output });
 			const blocks = new SequentialContent(stream, output);
 			let generatedToolCallCount = 0;
@@ -155,10 +152,8 @@ export function streamGoogleGenAi<TApi extends GoogleApiType>(
 							if (part.text.length === 0 && !part.thoughtSignature) continue;
 							blocks.append(isThinking ? "thinking" : "text", part.text, part);
 						}
-
 						if (part.functionCall) {
 							blocks.close();
-
 							const providedId = part.functionCall.id;
 							const needsNewId =
 								!providedId ||
@@ -166,7 +161,6 @@ export function streamGoogleGenAi<TApi extends GoogleApiType>(
 							const toolCallId = needsNewId
 								? `${part.functionCall.name}_${Date.now()}_${++generatedToolCallCount}`
 								: providedId;
-
 							blocks.toolCall({
 								type: "toolCall",
 								id: toolCallId,
@@ -177,20 +171,17 @@ export function streamGoogleGenAi<TApi extends GoogleApiType>(
 						}
 					}
 				}
-
 				if (candidate?.finishReason) {
 					output.stopReason = mapStopReason(candidate.finishReason);
 					if (output.content.some((block) => block.type === "toolCall")) {
 						output.stopReason = "toolUse";
 					}
 				}
-
 				if (chunk.usageMetadata !== undefined || chunk.usageCredits !== undefined) {
 					output.usage = projectGoogleUsage(usageMetadata ?? {}, usageCredits, usageAccounting);
 					calculateCost(model, output.usage);
 				}
 			}
-
 			blocks.close();
 			completeAssistantStream(stream, output, options?.signal);
 		} catch (error) {
@@ -201,7 +192,6 @@ export function streamGoogleGenAi<TApi extends GoogleApiType>(
 			});
 		}
 	})();
-
 	return stream;
 }
 
@@ -212,7 +202,6 @@ export function buildGoogleGenerateContentParameters<TApi extends GoogleApiType>
 ): GenerateContentParameters {
 	const toolNameMap = createToolNameMap(context.tools ?? []);
 	const contents = convertMessages(model, context, toolNameMap);
-
 	const generationConfig: GenerateContentConfig = {};
 	if (options.temperature !== undefined && !isGemini4ArgonModel(model.id)) {
 		generationConfig.temperature = options.temperature;
@@ -220,7 +209,6 @@ export function buildGoogleGenerateContentParameters<TApi extends GoogleApiType>
 	if (options.maxTokens !== undefined) {
 		generationConfig.maxOutputTokens = options.maxTokens;
 	}
-
 	const config: GenerateContentConfig = {
 		...(Object.keys(generationConfig).length > 0 && generationConfig),
 		...(context.systemPrompt && { systemInstruction: sanitizeSurrogates(context.systemPrompt) }),
@@ -235,7 +223,6 @@ export function buildGoogleGenerateContentParameters<TApi extends GoogleApiType>
 				),
 			}),
 	};
-
 	if (context.tools && context.tools.length > 0 && options.toolChoice) {
 		config.toolConfig = {
 			functionCallingConfig: {
@@ -245,7 +232,6 @@ export function buildGoogleGenerateContentParameters<TApi extends GoogleApiType>
 	} else {
 		config.toolConfig = undefined;
 	}
-
 	if (options.thinking?.enabled && model.reasoning) {
 		if (isGemini4ArgonModel(model.id) && options.thinking.budgetTokens !== undefined) {
 			throw new Error("Gemini 4 Argon requires a thinking level, not a token budget");
@@ -272,14 +258,12 @@ export function buildGoogleGenerateContentParameters<TApi extends GoogleApiType>
 	} else if (model.reasoning && isGemini4ArgonModel(model.id)) {
 		config.thinkingConfig = toGoogleGenAiThinkingConfig(resolveGoogleThinkingConfig(model.id, "medium"), true);
 	}
-
 	if (options.signal) {
 		if (options.signal.aborted) {
 			throw new Error("Request aborted");
 		}
 		config.abortSignal = options.signal;
 	}
-
 	return {
 		model: model.id,
 		contents,
@@ -296,14 +280,12 @@ export function buildGoogleSimpleOptions<TApi extends GoogleApiType>(
 	if (options?.reasoning === "off" || (!options?.reasoning && !model.defaultThinkingLevel)) {
 		return propagateProviderTransportGuard(options, { ...base, thinking: { enabled: false } });
 	}
-
 	const clampedReasoning = resolveModelThinkingLevel(model, options?.reasoning);
 	if (clampedReasoning === "off") {
 		return propagateProviderTransportGuard(options, { ...base, thinking: { enabled: false } });
 	}
 	const effort = clampedReasoning as GoogleThinkingEffort;
 	const thinkingConfig = resolveGoogleThinkingConfig(model.id, effort, options?.thinkingBudgets);
-
 	return propagateProviderTransportGuard(options, {
 		...base,
 		thinking: {

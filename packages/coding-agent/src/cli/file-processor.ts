@@ -28,7 +28,6 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 	const autoResizeImages = options?.autoResizeImages ?? true;
 	const textParts: string[] = [];
 	const images: ImageContent[] = [];
-
 	for (const fileArg of fileArgs) {
 		let absolutePath: string;
 		try {
@@ -45,9 +44,7 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 			// Skip empty files
 			continue;
 		}
-
 		const mimeType = await detectSupportedImageMimeTypeFromFile(absolutePath);
-
 		if (mimeType) {
 			// Pathology guard only: real screenshots/photos sit far below this.
 			if (stats.size > MAX_ATTACHMENT_IMAGE_BYTES) {
@@ -58,7 +55,6 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 			}
 			// Handle image file
 			const content = await readFile(absolutePath);
-
 			const prepared = await prepareInlineImage(content, mimeType, autoResizeImages);
 			if (!prepared) {
 				textParts.push(
@@ -99,6 +95,5 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 			}
 		}
 	}
-
 	return { text: textParts.join(""), images };
 }

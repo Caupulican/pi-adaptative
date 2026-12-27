@@ -39,7 +39,6 @@ export function inspectAgentDirectoryLayout(
 			truncated: false,
 		};
 	}
-
 	const maxScannedEntries = boundedLimit(options.maxScannedEntries, MAX_SCANNED_ROOT_ENTRIES);
 	const maxReportedEntries = boundedLimit(options.maxReportedEntries, MAX_REPORTED_ROOT_ENTRIES);
 	const unexpectedEntries: string[] = [];

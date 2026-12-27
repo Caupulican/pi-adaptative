@@ -54,7 +54,6 @@ function nullableSchema(schema: JsonSchema): JsonSchema {
 	if (isRecord(copy.items)) copy.items = nullableSchema(copy.items);
 	else if (Array.isArray(copy.items)) copy.items = copy.items.map((m) => (isRecord(m) ? nullableSchema(m) : m));
 	if (!isRecord(copy.properties)) return copy;
-
 	const required = requiredNames(schema);
 	const properties: JsonSchema = {};
 	for (const [name, property] of Object.entries(copy.properties)) {
@@ -102,7 +101,6 @@ function dropFrom(value: unknown, schemas: readonly JsonSchema[]): unknown {
 		);
 	}
 	if (!isRecord(value)) return value;
-
 	const kept: Record<string, unknown> = {};
 	for (const [name, entry] of Object.entries(value)) {
 		const declared = schemas.flatMap((schema) => {

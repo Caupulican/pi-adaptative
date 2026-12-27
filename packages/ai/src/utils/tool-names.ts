@@ -33,7 +33,6 @@ function uniqueToolName(base: string, usedNames: Set<string>, reservedNames?: Re
 		usedNames.add(base);
 		return base;
 	}
-
 	let index = 2;
 	while (true) {
 		const suffix = `_${index}`;
@@ -52,7 +51,6 @@ export function createToolNameMap(tools: readonly Tool[], options?: ToolNameMapO
 	const providerToOriginal = new Map<string, string>();
 	const usedProviderNames = new Set<string>();
 	const allocated: string[] = [];
-
 	const allocate = (originalName: string): string => {
 		const existing = originalToProvider.get(originalName);
 		if (existing) return existing;
@@ -67,12 +65,10 @@ export function createToolNameMap(tools: readonly Tool[], options?: ToolNameMapO
 		providerToOriginal.set(providerName, originalName);
 		return providerName;
 	};
-
 	for (const tool of tools) {
 		if (originalToProvider.has(tool.name)) throw new TypeError(`Duplicate tool name '${tool.name}'.`);
 		allocate(tool.name);
 	}
-
 	const initialSize = allocated.length;
 	return {
 		get checkpoint() {

@@ -21,11 +21,9 @@ export interface CapabilityCatalogEntry {
 export class CapabilityCatalog {
 	private readonly entries = new Map<string, CapabilityCatalogEntry>();
 	private catalogRevision = 1;
-
 	constructor() {
 		this.seedStandardCapabilities();
 	}
-
 	private seedStandardCapabilities(): void {
 		const standards: CapabilityCatalogEntry[] = [
 			{
@@ -74,24 +72,19 @@ export class CapabilityCatalog {
 				lifetime: "global",
 			},
 		];
-
 		for (const entry of standards) {
 			this.entries.set(entry.capabilityId, entry);
 		}
 	}
-
 	revision(): number {
 		return this.catalogRevision;
 	}
-
 	listAll(): readonly CapabilityCatalogEntry[] {
 		return Array.from(this.entries.values());
 	}
-
 	get(capabilityId: string): CapabilityCatalogEntry | undefined {
 		return this.entries.get(capabilityId);
 	}
-
 	registerCapability(spec: CapabilitySpec, record?: CapabilityRecord): void {
 		const entry: CapabilityCatalogEntry = {
 			capabilityId: spec.capability_id,

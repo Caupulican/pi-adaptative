@@ -463,6 +463,29 @@ function boundedOccurrences(text: string, token: string): BoundedSpan[] {
 	return spans;
 }
 
+function hasExtThenSuppressionVerb(target: string, cursor: number, maxTokens: number): boolean {
+	let pos = cursor;
+	let sawExt = false;
+	for (let k = 0; k < maxTokens; k++) {
+		const wsMatch = HORIZONTAL_WS.exec(target.slice(pos));
+		if (!wsMatch) return false;
+		const tokStart = pos + wsMatch[0].length;
+		const tokMatch = UNQUOTED_PATH_TOKEN.exec(target.slice(tokStart));
+		if (!tokMatch) return false;
+		const raw = tokMatch[0];
+		if (raw.startsWith("./") || raw.startsWith("../")) return false;
+		const trimmed = raw.replace(TRAILING_SENTENCE_PUNCT, "");
+		if (!trimmed) return false;
+		const lower = trimmed.toLowerCase();
+		if (sawExt) return SUPPRESSION_VERBS.has(lower);
+		if (CLAUSE_PREDICATE_VERBS.has(lower)) return false;
+		if (trimmed.length < raw.length) return false;
+		if (HAS_FILE_EXTENSION.test(trimmed)) sawExt = true;
+		pos = tokStart + raw.length;
+	}
+	return false;
+}
+
 /** Resolve all bounded path mentions in `claim` once, letting the longest matching span consume its interval. */
 export function resolveClaimedPaths(claim: string, allPaths: readonly string[]): Set<string> {
 	const target = process.platform === "win32" ? claim.replaceAll("\\", "/") : claim;
@@ -537,16 +560,25 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 							end = pendingEnd;
 							if (awaitingVerbAfterExt) break;
 						}
-						if (
-							!CLAUSE_PREDICATE_VERBS.has(nextLower) &&
-							!awaitingVerbAfterExt &&
-							count < 6 &&
-							nextTrimmed.length === nextRaw.length
-						) {
-							sawVerb = true;
-							sawNonVerbAfterVerb = false;
-							cursor = nextStart + nextRaw.length;
-							continue;
+						if (!awaitingVerbAfterExt && count < 6 && nextTrimmed.length === nextRaw.length) {
+							let allowContinue = !CLAUSE_PREDICATE_VERBS.has(nextLower);
+							if (!allowContinue) {
+								const prefixMention = target.slice(start, end);
+								const lastTok = (prefixMention.split(/[^\S\r\n\u2028\u2029]+/).at(-1) ?? "")
+									.replace(/^(?:\.\/)+/, "")
+									.replace(/\/+$/, "");
+								const knownPrefix =
+									normalizeRelativeMention(prefixMention, byNormalized) !== null ||
+									(lastTok.length > 0 && suffixOwners.has(lastTok));
+								allowContinue =
+									!knownPrefix && hasExtThenSuppressionVerb(target, nextStart + nextRaw.length, 6 - count);
+							}
+							if (allowContinue) {
+								sawVerb = true;
+								sawNonVerbAfterVerb = false;
+								cursor = nextStart + nextRaw.length;
+								continue;
+							}
 						}
 					}
 					break;

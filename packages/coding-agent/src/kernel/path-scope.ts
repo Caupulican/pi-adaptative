@@ -271,8 +271,8 @@ function readGitMarkerDirSync(root: string, marker: string, preserveBase: boolea
 		if (stat.isDirectory()) return preserveBase ? marker : fs.realpathSync.native(marker);
 		if (stat.isFile()) {
 			const content = readBoundedRegularTextSync(marker, 8192)?.replace(/(?:\r?\n)+$/u, "");
-			if (!content || /[\r\n\0]/.test(content)) return undefined;
-			const pointer = /^gitdir:\s*(.+?)\s*$/iu.exec(content)?.[1];
+			if (!content || /[\r\n\0]/.test(content) || !content.startsWith("gitdir: ")) return undefined;
+			const pointer = content.slice("gitdir: ".length);
 			return pointer ? resolveGitPointerDirSync(root, pointer, preserveBase) : undefined;
 		}
 	} catch {
@@ -293,9 +293,7 @@ function readCommonDirEntrySync(gitDir: string, preserveBase: boolean): CommonDi
 	if (!entry.stat) return { status: "invalid" };
 	const rawCommon = readBoundedRegularTextSync(pointerFile, 8192)?.replace(/(?:\r?\n)+$/u, "");
 	if (!rawCommon || /[\r\n\0]/.test(rawCommon)) return { status: "invalid" };
-	const trimmed = rawCommon.trim();
-	if (!trimmed) return { status: "invalid" };
-	const commonDir = resolveGitPointerDirSync(gitDir, trimmed, preserveBase);
+	const commonDir = resolveGitPointerDirSync(gitDir, rawCommon, preserveBase);
 	return commonDir ? { status: "valid", commonDir, pointerFile } : { status: "invalid" };
 }
 

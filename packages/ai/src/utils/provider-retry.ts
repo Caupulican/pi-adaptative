@@ -47,7 +47,6 @@ export class ProviderRateLimitError extends Error {
 	readonly attempts: number;
 	readonly retryAfterMs?: number;
 	readonly directive?: ProviderRetryDirective;
-
 	constructor(
 		message: string,
 		options: {
@@ -104,7 +103,6 @@ export function getProviderRetryDirective(error: unknown): ProviderRetryDirectiv
 	const override = providerRetryDirectiveOverrides.get(error);
 	if (override) return override;
 	if (!isProviderError(error)) return undefined;
-
 	const shouldRetry = providerRetryPreference(error);
 	const retryAfterMs = getServerRetryDelayMs(error);
 	if (shouldRetry === undefined && retryAfterMs === undefined) return undefined;
@@ -198,7 +196,6 @@ export async function retryProviderRequest<T>(
 	const maxRetries = Math.max(0, Math.floor(options.maxRetries ?? 0));
 	let retriesRemaining = maxRetries;
 	let attempts = 0;
-
 	for (;;) {
 		try {
 			return await request();
@@ -207,14 +204,12 @@ export async function retryProviderRequest<T>(
 			if (guardError !== undefined) throw guardError;
 			if (options.signal?.aborted) throw createAbortError();
 			if (!isProviderError(error) || !isRetryableProviderError(error)) throw error;
-
 			attempts++;
 			const serverDelayMs = getServerRetryDelayMs(error);
 			const boundedServerDelayMs =
 				serverDelayMs === undefined
 					? undefined
 					: validateServerRetryDelayMs(serverDelayMs, options.maxRetryDelayMs, error);
-
 			if (retriesRemaining <= 0) {
 				const telemetryEvent: ProviderRetryTelemetry = {
 					attempts,
@@ -224,7 +219,6 @@ export async function retryProviderRequest<T>(
 				};
 				options.onRetry?.(telemetryEvent);
 				options.telemetry?.(telemetryEvent);
-
 				if (isRateLimitError(error)) {
 					const directive = getProviderRetryDirective(error);
 					throw new ProviderRateLimitError(error.message, {
@@ -239,11 +233,9 @@ export async function retryProviderRequest<T>(
 				}
 				throw error;
 			}
-
 			const retryIndex = maxRetries - retriesRemaining;
 			retriesRemaining--;
 			const delayMs = boundedServerDelayMs ?? getFallbackRetryDelayMs(retryIndex);
-
 			const telemetryEvent: ProviderRetryTelemetry = {
 				attempts,
 				delayMs,
@@ -252,7 +244,6 @@ export async function retryProviderRequest<T>(
 			};
 			options.onRetry?.(telemetryEvent);
 			options.telemetry?.(telemetryEvent);
-
 			await (options.sleep ?? abortableSleep)(delayMs, options.signal);
 		}
 	}

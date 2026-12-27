@@ -319,7 +319,6 @@ export function searchDeferredToolSchemas(plan: ToolSchemaDisclosurePlan, query:
 		}
 		return selected;
 	}
-
 	const normalized = boundedQuery.trim().toLowerCase();
 	const tokens = queryTokens(normalized);
 	if (tokens.length === 0) return [];

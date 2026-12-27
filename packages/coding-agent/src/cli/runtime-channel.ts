@@ -108,23 +108,19 @@ export class RuntimeChildChannel {
 	readonly origin: string;
 	private pending = false;
 	private committed = false;
-
 	constructor(envelope: RuntimeChildEnvelope) {
 		this.handoff = envelope.handoff;
 		this.origin = envelope.origin;
 	}
-
 	needsRollback(): boolean {
 		return this.handoff?.disposition === "candidate" && !this.committed;
 	}
-
 	async send(message: RuntimeSupervisorMessage): Promise<void> {
 		if (!process.send || !process.connected) throw new Error("Runtime supervisor disconnected.");
 		await new Promise<void>((resolve, reject) =>
 			process.send?.(message, (error: Error | null) => (error ? reject(error) : resolve())),
 		);
 	}
-
 	async request(
 		message: Extract<RuntimeSupervisorMessage, { type: "prepare" }> | { type: "commit"; id: string },
 		signal?: AbortSignal,

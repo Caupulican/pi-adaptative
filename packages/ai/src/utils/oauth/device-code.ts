@@ -67,9 +67,7 @@ export async function pollOAuthDeviceCodeFlow<T>(options: OAuthDeviceCodePollOpt
 				intervalMs = Math.max(intervalMs, Math.ceil(minimum * 1000));
 			}
 		}
-
 		nextPoll = performance.now() + intervalMs;
 	}
-
 	throw new Error(slowed ? SLOW_DOWN_TIMEOUT_MESSAGE : TIMEOUT_MESSAGE);
 }

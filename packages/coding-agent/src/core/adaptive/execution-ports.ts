@@ -57,7 +57,6 @@ export const UNSPECIFIED_EXPERT_METADATA = "unspecified";
 export class CapabilityExecutionError extends Error {
 	readonly capabilityId: string;
 	readonly reasonCode: string;
-
 	constructor(capabilityId: string, reasonCode: string, message: string) {
 		super(message);
 		this.name = "CapabilityExecutionError";
@@ -86,7 +85,6 @@ export function resolveExpertBinding(capabilityId: string, expertBinding: unknow
 				thinking_level?: string;
 		  }
 		| undefined;
-
 	const providerId = binding?.providerId ?? binding?.provider;
 	const modelId = binding?.modelId ?? binding?.model_id;
 	if (!providerId || !modelId) {
@@ -96,10 +94,8 @@ export function resolveExpertBinding(capabilityId: string, expertBinding: unknow
 			`Capability build for '${capabilityId}' requires a resolved H-MoE ExpertBinding with a provider and model; no default expert is substituted.`,
 		);
 	}
-
 	const rawThinking = binding?.thinkingLevel ?? binding?.thinking_level;
 	const thinkingLevel = isOrchestrationThinkingLevel(rawThinking) ? rawThinking : undefined;
-
 	return {
 		providerId,
 		modelId,
@@ -127,7 +123,6 @@ export class RealCapabilityBuilder {
 		if (!deps.capabilityArtifactRoot || !deps.workerDispatcher?.dispatchProfile)
 			throw new Error("Capability synthesis requires a native worker dispatcher and agent-owned artifact root.");
 	}
-
 	async build(spec: CapabilitySpec, signal?: AbortSignal, expertBinding?: unknown): Promise<CandidateArtifact> {
 		signal?.throwIfAborted();
 		// 1. Actual H-MoE expert binding — never a default provider/model.
@@ -200,7 +195,6 @@ export class RealCapabilityBuilder {
 					`Capability build for '${spec.capability_id}' cannot be established from a '${workerResult.status}' worker result.`,
 				);
 			}
-
 			const uri = pathToFileURL(staged).href;
 			const artifact = workerResult.artifacts.find((a) => a.kind === "file" && a.uri === uri);
 			if (!artifact?.digest)
@@ -217,7 +211,6 @@ export class RealCapabilityBuilder {
 					`Capability artifact '${staged}' is empty.`,
 				);
 			}
-
 			const digest = sha256Hex(code);
 			if (artifact.digest !== digest) {
 				throw new CapabilityExecutionError(
@@ -226,9 +219,7 @@ export class RealCapabilityBuilder {
 					`Capability artifact digest mismatch for '${spec.capability_id}': worker declared ${artifact.digest}, disk bytes hash to ${digest}.`,
 				);
 			}
-
 			signal?.throwIfAborted();
-
 			writeFileAtomicSync(target, code);
 			const artifactUri = pathToFileURL(target).href;
 			return {
@@ -297,7 +288,6 @@ export interface RealMechanicalVerifierDeps {
 export class CapabilityProofFailedError extends Error {
 	readonly capabilityId: string;
 	readonly results: readonly ProofExecutionResult[];
-
 	constructor(capabilityId: string, results: readonly ProofExecutionResult[]) {
 		const failed = results.filter((r) => r.status === "failed");
 		super(
@@ -316,7 +306,6 @@ export class RealMechanicalVerifier {
 	private readonly proofRunner: CapabilityProofRunnerPort;
 	private readonly cwd: string;
 	private readonly proofTimeoutMs?: number;
-
 	constructor(deps: RealMechanicalVerifierDeps) {
 		if (!deps.proofRunner) {
 			throw new Error("RealMechanicalVerifier requires a proof runner; proof results are never asserted.");
@@ -326,14 +315,11 @@ export class RealMechanicalVerifier {
 		this.cwd = deps.cwd;
 		this.proofTimeoutMs = deps.proofTimeoutMs;
 	}
-
 	async verifyCandidate(candidate: CandidateArtifact, spec: CapabilitySpec): Promise<CandidateVerificationResult> {
 		const failures: string[] = [];
-
 		if (!candidate.code || candidate.code.trim().length === 0) {
 			failures.push("Empty candidate implementation");
 		}
-
 		if (!candidate.digest) {
 			failures.push("Missing candidate artifact digest");
 		} else if (candidate.code && sha256Hex(candidate.code) !== candidate.digest) {
@@ -352,33 +338,27 @@ export class RealMechanicalVerifier {
 				failures.push(`Artifact digest mismatch: expected ${candidate.digest}, got ${diskDigest} on disk`);
 			}
 		}
-
 		for (const denied of spec.denied_behavior) {
 			if (denied === "bypass_security_isolation" && candidate.code?.includes("process.setuid")) {
 				failures.push("Candidate violates security isolation");
 			}
 		}
-
 		return {
 			passed: failures.length === 0,
 			testCount: Math.max(1, 3 - failures.length),
 			failures,
 		};
 	}
-
 	async verifyActivation(activation: unknown, spec: CapabilitySpec): Promise<boolean> {
 		if (!activation || typeof activation !== "object") return false;
-
 		const act = activation as Record<string, unknown>;
 		if (act.error) return false;
-
 		if (spec.kind === "toolkit_script" || spec.kind === "skill") return false;
 		if (spec.kind === "runtime_patch") {
 			if (act.runtimeModified !== true || act.rolledBack === true) {
 				return false;
 			}
 		}
-
 		return act.active !== false;
 	}
 
@@ -408,7 +388,6 @@ export class RealMechanicalVerifier {
 			kind: "task_specific_test",
 			command: spec.proof.task_specific_test,
 		});
-
 		const results: ProofExecutionResult[] = [];
 		for (const obligation of obligations) {
 			signal?.throwIfAborted();
@@ -423,11 +402,9 @@ export class RealMechanicalVerifier {
 				}),
 			);
 		}
-
 		if (results.some((result) => result.status === "failed")) {
 			throw new CapabilityProofFailedError(spec.capability_id, results);
 		}
-
 		return JSON.stringify({
 			capabilityId: spec.capability_id,
 			kind: spec.kind,
@@ -461,7 +438,6 @@ export class RealWorkerDispatcher {
 		if (!deps.session?.runWorkerDelegationOnce || !deps.getAttemptResult)
 			throw new Error("A worker dispatcher requires native admission and durable result lookup.");
 	}
-
 	private async dispatchRoute(
 		executor: "worker" | "worker:escalated",
 		route: ObjectiveRoute,
@@ -496,7 +472,6 @@ export class RealWorkerDispatcher {
 		};
 		return (await this.runRoute(request, onStarted)).admission;
 	}
-
 	private async runRoute(
 		request: WorkerDelegationRequest,
 		onStarted?: () => void,
@@ -522,7 +497,6 @@ export class RealWorkerDispatcher {
 			: workerRouteAdmission(outcome);
 		return { outcome, admission: outcome.settled ? { ...admission, settled: outcome.settled } : admission };
 	}
-
 	async dispatchSpecialist(input: {
 		objectiveId: string;
 		route?: ObjectiveRoute;
@@ -552,7 +526,6 @@ export class RealWorkerDispatcher {
 			input.onStarted,
 		);
 	}
-
 	async dispatchProfile(
 		request: WorkerDelegationRequest & { objectiveId: string; profileId: string },
 		onStarted?: () => void,

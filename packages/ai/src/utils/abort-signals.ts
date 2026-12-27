@@ -58,7 +58,6 @@ export function combineAbortSignals(signals: readonly (AbortSignal | undefined)[
 	if (activeSignals.length === 1) {
 		return { signal: activeSignals[0], cleanup: () => {} };
 	}
-
 	const controller = new AbortController();
 	const listeners: Array<{ signal: AbortSignal; listener: () => void }> = [];
 	const abort = (signal: AbortSignal) => {
@@ -66,7 +65,6 @@ export function combineAbortSignals(signals: readonly (AbortSignal | undefined)[
 			controller.abort(signal.reason);
 		}
 	};
-
 	for (const signal of activeSignals) {
 		if (signal.aborted) {
 			abort(signal);
@@ -76,7 +74,6 @@ export function combineAbortSignals(signals: readonly (AbortSignal | undefined)[
 		signal.addEventListener("abort", listener, { once: true });
 		listeners.push({ signal, listener });
 	}
-
 	return {
 		signal: controller.signal,
 		cleanup: () => {

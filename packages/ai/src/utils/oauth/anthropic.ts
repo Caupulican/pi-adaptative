@@ -205,7 +205,6 @@ async function exchangeAuthorizationCode(
 			`Token exchange request failed. url=${protocol.tokenUrl}; redirect_uri=${redirectUri}; response_type=authorization_code; details=${formatErrorDetails(error)}`,
 		);
 	}
-
 	return parseAnthropicCredentials(tokenData);
 }
 
@@ -249,7 +248,6 @@ export async function loginAnthropic(
 		options.onProgress?.("Local callback unavailable. Continuing with manual authorization.");
 		return undefined;
 	});
-
 	const inputLifetime = new AbortController();
 	const inputSignal = options.signal ? AbortSignal.any([options.signal, inputLifetime.signal]) : inputLifetime.signal;
 	let browserSucceeded = false;
@@ -276,7 +274,6 @@ export async function loginAnthropic(
 					: "Complete sign-in in a browser on this machine."
 				: "Complete sign-in in your browser and paste the full code, including the #.",
 		});
-
 		const authorization = await awaitAuthorizationInput(() => {
 			const manual = () =>
 				readManualCode(options, expectedState, inputSignal).then((code) => ({
@@ -289,7 +286,6 @@ export async function loginAnthropic(
 		}, inputSignal);
 		inputLifetime.abort();
 		if (authorization.redirectUri === protocol.manualRedirectUri) listener?.finish(false);
-
 		options.onProgress?.("Exchanging authorization code for tokens...");
 		const credentials = await exchangeAuthorizationCode(
 			protocol,
@@ -404,7 +400,6 @@ export async function refreshAnthropicToken(
 			{ cause: error },
 		);
 	}
-
 	return {
 		...parseAnthropicCredentials(
 			data,
@@ -423,7 +418,6 @@ export const anthropicOAuthProvider: OAuthProviderInterface = {
 	isSubscription: true,
 	usesCallbackServer: true,
 	requiresRefreshPersistencePreflight: true,
-
 	async login(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials> {
 		return loginAnthropic({
 			onAuth: callbacks.onAuth,
@@ -433,7 +427,6 @@ export const anthropicOAuthProvider: OAuthProviderInterface = {
 			signal: callbacks.signal,
 		});
 	},
-
 	async refreshToken(credentials: OAuthCredentials, options): Promise<OAuthCredentials> {
 		return refreshAnthropicToken(credentials.refresh, {
 			scopes: credentials.scopes,
@@ -443,15 +436,12 @@ export const anthropicOAuthProvider: OAuthProviderInterface = {
 			signal: options?.signal,
 		});
 	},
-
 	getApiKey(credentials: OAuthCredentials): string {
 		return credentials.access;
 	},
-
 	getRequestContext() {
 		return ANTHROPIC_OAUTH_CONTEXT;
 	},
-
 	mergeRefreshCommit(current, posted, received) {
 		if (current.refresh !== "" && current.refresh !== posted.refresh) return undefined;
 		const { refreshRefused: _refreshRefused, ...retained } = current;

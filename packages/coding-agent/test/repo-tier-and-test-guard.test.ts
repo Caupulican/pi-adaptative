@@ -1889,7 +1889,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 		// #8: mapfile/readarray -C, let, $(( expr )), indirect arith, declare -i
 		for (const command of [
 			"mapfile -C 'rm -f' arr <<< x",
-			"X=/tmp/safe; mapfile -c 1 -C 'rm -f \"$X\"; X=/home/me/data' arr <<< x",
+			"X=/tmp/safe; mapfile -c 1 -C 'rm -f \"$X\"; X=/home/me/data; :' arr <<< x",
 		]) {
 			expect(classes(command), command).toContain("destructive.fs");
 		}
@@ -1898,7 +1898,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"a='b'; b='x[$(git push --force origin main)]'; let 'c = a'",
 			"a='b'; b='x[$(git push --force origin main)]'; echo $(( a + 1 ))",
 			"a='b'; b='x[$(git push --force origin main)]'; declare -i z=a",
-			"mapfile -c 1 -C 'git push $X origin main; X=--force' arr <<< x",
+			"mapfile -c 1 -C 'git push $X origin main; X=--force; :' arr <<< x",
 		]) {
 			expect(classes(command), command).toContain("git.publish");
 		}
@@ -1933,12 +1933,15 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			expect(classes(command), command).toContain("settings.authority");
 		}
 		const extHost = mkdtempSync(join(homedir(), ".pi-tier1-r23-ext-"));
+		const nestedRepo = join(extHost, "repo");
+		mkdirSync(join(nestedRepo, ".git"), { recursive: true });
 		const extPosix = extHost.replace(/\\/g, "/");
+		const nestedRepoPosix = nestedRepo.replace(/\\/g, "/");
 		const repoPosix = repoCwd.replace(/\\/g, "/");
 		try {
 			for (const command of [
 				`env -i -C ${extPosix} bash -c 'rm -f "$PWD/foo"'`,
-				`env -i -C ${repoPosix} bash -c 'cd "$PWD" && cd .. && rm -f foo'`,
+				`env -i -C ${nestedRepoPosix} bash -c 'cd "$PWD" && cd .. && rm -f foo'`,
 				`cd ${extPosix}; cd ${repoPosix}; rm -f "$OLDPWD/foo"`,
 				`PWD=/tmp/safe bash -c 'rm -f "$PWD/foo"'`,
 			]) {
@@ -1953,6 +1956,86 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"env -i bash -c 'echo hi'",
 			"BASH_ENV=/tmp/hook.sh sh -c 'echo hi'",
 			"unset PWD; echo hi",
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+	});
+
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: descriptive test title
+	it("Round 24: enforces POSIX redir order, failed cd in &&/||, mapfile convergence, ${var}/$var arith, and persistent declare -i", () => {
+		const repoCwd = process.cwd();
+		const classify = (command: string, effectiveCwd = repoCwd) =>
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command },
+				cwd: effectiveCwd,
+				scopeCwd: repoCwd,
+				repoTier: "personal",
+			});
+		const classes = (command: string, effectiveCwd = repoCwd) =>
+			classify(command, effectiveCwd).map((op) => op.class);
+
+		// #8A: POSIX simple-command redirection ordering
+		expect(classes('F=--force; unset F >"/tmp/log$(git push $F origin main)"')).toContain("git.publish");
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+		expect(classes('F=/tmp/safe; rm -f "$F" >"${F:=/home/me/data}"')).toEqual([]);
+		expect(
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			classes('unset F; X="$F" sh -c \'git push "$X" origin main\' >"${F:=--force}"'),
+		).toEqual([]);
+
+		// #8B: Failed cd in && / || lists
+		for (const command of [
+			'cd /tmp/missing-dir || rm -f "$PWD/foo"',
+			'cd /tmp/safe && cd /tmp/missing-dir || rm -f "$PWD/foo"',
+			'false || cd /tmp/missing-dir || rm -f "$PWD/foo"',
+		]) {
+			expect(classes(command), command).toContain("destructive.fs");
+		}
+		expect(classify('cd /tmp/safe && rm -f "$PWD/foo"')).toEqual([]);
+
+		// #9B: mapfile 3-hop convergence (>2 passes) & non-convergence/budget fail-closed
+		expect(
+			classes('A=/tmp/safe; B=/tmp/safe; mapfile -c 1 -C \'rm -f "$A"; A="$B"; B=/home/me/data; :\' arr <<< x'),
+		).toContain("destructive.fs");
+		expect(
+			classes(
+				'A=0; B=0; C=0; D=0; E=0; F=0; G=0; H=0; I=0; mapfile -c 1 -C \'A="$B"; B="$C"; C="$D"; D="$E"; E="$F"; F="$G"; G="$H"; H="$I"; I=1; :\' arr <<< x',
+			),
+		).toContain("settings.authority");
+		const bigChain = Array.from({ length: 270 }, (_, i) => `echo ${i}`).join("; ");
+		expect(classes(`mapfile -c 1 -C '${bigChain}' arr <<< x`)).toContain("settings.authority");
+
+		// #9C: ${a} / $a inside arithmetic expansions
+		for (const command of [
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'a=$(true); GIT_CONFIG_COUNT=0; echo "$(( ${a} ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'GIT_CONFIG_COUNT=0; echo "$(( ${a}=1 ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			'GIT_CONFIG_COUNT=0; echo "$(( $a=1 ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+		expect(classify('a=1; echo "$(( ${a} + 1 ))"')).toEqual([]);
+
+		// #9D: persistent declare -i attribute lifecycle
+		for (const command of [
+			"a='x[$(git push --force origin main)]'; declare -i z; z=a",
+			"a='x[$(git push --force origin main)]'; declare -i z; declare z=a",
+			"a='x[$(git push --force origin main)]'; declare -i z; z=a echo hi",
+		]) {
+			expect(classes(command), command).toContain("git.publish");
+		}
+		for (const command of [
+			'GIT_CONFIG_COUNT=0; declare -i z; z="GIT_CONFIG_COUNT=1"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			'GIT_CONFIG_COUNT=0; eval "declare -i z"; z="GIT_CONFIG_COUNT=1"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+		for (const command of [
+			'GIT_CONFIG_COUNT=0; declare -i z; declare +i z; z="GIT_CONFIG_COUNT=1"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			'GIT_CONFIG_COUNT=0; declare -i z; unset z; z="GIT_CONFIG_COUNT=1"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
 		]) {
 			expect(classify(command), command).toEqual([]);
 		}

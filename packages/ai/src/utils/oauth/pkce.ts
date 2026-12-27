@@ -26,6 +26,5 @@ export async function generatePKCE(): Promise<{ verifier: string; challenge: str
 	const verifier = randomOAuthValue();
 	const hashBuffer = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
 	const challenge = base64urlEncode(new Uint8Array(hashBuffer));
-
 	return { verifier, challenge };
 }

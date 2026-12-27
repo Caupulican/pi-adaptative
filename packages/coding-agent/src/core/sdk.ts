@@ -78,8 +78,7 @@ import { resolveSessionStanding, type SessionStanding, sessionCapabilities } fro
 import { currentProviderLane } from "./provider-admission/lane-context.ts";
 import type { SubscriptionAllowancePort } from "./provider-admission/subscription-allowance.ts";
 import { getAttributionHeaders } from "./provider-attribution-headers.ts";
-import type { ResourceLoader } from "./resource-loader.ts";
-import { DefaultResourceLoader } from "./resource-loader.ts";
+import { DefaultResourceLoader, extensionDenial, type ResourceLoader } from "./resource-loader.ts";
 import { RuntimeBuilder, type RuntimeBuilderDeps } from "./runtime-builder.ts";
 import { mayMutateResourceProfileSettings, SdkActivationTransaction } from "./sdk-activation-transaction.ts";
 import { conditionalPayloadHook } from "./secrets/credential-request-projection.ts";
@@ -428,12 +427,17 @@ export async function openAgentSession(
 			ownedResourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });
 			resourceLoader = ownedResourceLoader;
 		}
+		const activeLoader = resourceLoader;
 		if (loadResources) {
+			const getExtensionAdmissionDenial: NonNullable<ResourceLoader["getExtensionAdmissionDenial"]> = (
+				path,
+				scope,
+			) => extensionDenial(activeLoader, path, scope);
 			if (options.resourceLoader && needsProfileReload) {
-				await resourceLoader.reload({ deferExtensionDispose: true });
+				await resourceLoader.reload({ deferExtensionDispose: true, getExtensionAdmissionDenial });
 				didDeferredReload = true;
 			} else {
-				await resourceLoader.reload();
+				await resourceLoader.reload({ getExtensionAdmissionDenial });
 			}
 			time("resourceLoader.reload");
 		}
@@ -447,8 +451,10 @@ export async function openAgentSession(
 			activationTx.unregisterRetiringProviders(retiringProviders);
 			applyPendingProviders(
 				runtime,
-				initialExtensionsResult.extensions.filter((extension) =>
-					isExtensionAllowedAtRuntime(settingsManager, extension),
+				initialExtensionsResult.extensions.filter(
+					(extension) =>
+						extensionDenial(activeLoader, extension.path, extension.sourceInfo.scope) === undefined &&
+						isExtensionAllowedAtRuntime(settingsManager, extension),
 				),
 				(name, config) => activationTx.registerProvider(name, config),
 				(extensionPath, error) =>

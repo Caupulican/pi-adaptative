@@ -9,7 +9,6 @@ import type { AdaptationNode, AdaptationNodeStatus } from "./types.ts";
 export class AdaptationCycleError extends Error {
 	readonly fromNodeId: string;
 	readonly toNodeId: string;
-
 	constructor(fromNodeId: string, toNodeId: string) {
 		super(`Adaptation cycle detected: cannot add dependency from ${fromNodeId} to ${toNodeId}`);
 		this.name = "AdaptationCycleError";
@@ -21,7 +20,6 @@ export class AdaptationCycleError extends Error {
 export class AdaptationGraph {
 	private readonly nodes = new Map<string, AdaptationNode>();
 	private readonly dependencies = new Map<string, Set<string>>(); // child -> Set of parents
-
 	addNode(node: AdaptationNode): AdaptationNode {
 		this.nodes.set(node.node_id, node);
 		if (!this.dependencies.has(node.node_id)) {
@@ -34,7 +32,6 @@ export class AdaptationGraph {
 		}
 		return node;
 	}
-
 	getNode(nodeId: string): AdaptationNode | undefined {
 		return this.nodes.get(nodeId);
 	}
@@ -52,7 +49,6 @@ export class AdaptationGraph {
 		if (this.canReach(parentId, childId)) {
 			throw new AdaptationCycleError(childId, parentId);
 		}
-
 		if (!this.dependencies.has(childId)) {
 			this.dependencies.set(childId, new Set());
 		}
@@ -66,10 +62,8 @@ export class AdaptationGraph {
 		if (fromId === targetId) return true;
 		if (visited.has(fromId)) return false;
 		visited.add(fromId);
-
 		const parents = this.dependencies.get(fromId);
 		if (!parents) return false;
-
 		for (const parentId of parents) {
 			if (this.canReach(parentId, targetId, visited)) {
 				return true;
@@ -77,7 +71,6 @@ export class AdaptationGraph {
 		}
 		return false;
 	}
-
 	updateStatus(nodeId: string, status: AdaptationNodeStatus): void {
 		const existing = this.nodes.get(nodeId);
 		if (existing) {
@@ -87,11 +80,9 @@ export class AdaptationGraph {
 			});
 		}
 	}
-
 	listNodes(): readonly AdaptationNode[] {
 		return Array.from(this.nodes.values());
 	}
-
 	summary(objectiveId?: string): Record<string, unknown> {
 		const nodes = Array.from(this.nodes.values()).map((n) => ({
 			id: n.node_id,
@@ -105,13 +96,11 @@ export class AdaptationGraph {
 			nodes,
 		};
 	}
-
 	serialize(): string {
 		const nodes = Array.from(this.nodes.values());
 		const deps = Array.from(this.dependencies.entries()).map(([k, v]) => [k, Array.from(v)]);
 		return JSON.stringify({ nodes, deps }, null, 2);
 	}
-
 	deserialize(jsonString: string): void {
 		this.nodes.clear();
 		this.dependencies.clear();

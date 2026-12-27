@@ -403,7 +403,6 @@ export async function fetchCommandCodeAccountUsage(
 	}
 	const base = resolveBaseUrl(options?.baseUrl);
 	const signal = createOAuthRequestSignal(options?.signal);
-
 	const getJson = (route: string, params?: Record<string, string | undefined>) =>
 		requestBoundedAccountJson({
 			url: buildEndpointUrl(base, route, params),
@@ -414,22 +413,18 @@ export async function fetchCommandCodeAccountUsage(
 			label: "Command Code account",
 			errorType: CommandCodeAccountError,
 		});
-
 	const whoamiJson = await getJson("/v1/whoami", { limits: "1" });
 	signal.throwIfAborted();
 	const whoami = parseWhoami(whoamiJson);
 	const orgId = whoami.org?.id;
-
 	const [creditsSettled, subscriptionSettled] = await Promise.allSettled([
 		getJson("/v1/billing/credits", { orgId }),
 		getJson("/v1/billing/subscriptions", { orgId }),
 	]);
 	signal.throwIfAborted();
-
 	const billingCredits = creditsSettled.status === "fulfilled" ? parseBillingCredits(creditsSettled.value) : undefined;
 	const subscription =
 		subscriptionSettled.status === "fulfilled" ? parseSubscription(subscriptionSettled.value) : undefined;
-
 	let usageSummary: CommandCodeUsageSummary | undefined;
 	try {
 		const summaryJson = await getJson("/v1/usage/summary", {
@@ -442,11 +437,9 @@ export async function fetchCommandCodeAccountUsage(
 		usageSummary = undefined;
 	}
 	signal.throwIfAborted();
-
 	const rawPlanId = subscription?.planId ?? billingCredits?.credits?.planId;
 	const plan = rawPlanId ? formatCommandCodePlanLabel(rawPlanId) : undefined;
 	const planMonthlyCredits = getCommandCodePlanMonthlyCredits(rawPlanId);
-
 	return {
 		whoami,
 		...(billingCredits ? { billingCredits } : {}),

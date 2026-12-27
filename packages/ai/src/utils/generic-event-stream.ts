@@ -12,7 +12,6 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 	private rejectFinalResult!: (error: Error) => void;
 	private isComplete: (event: T) => boolean;
 	private extractResult: (event: T) => R;
-
 	constructor(isComplete: (event: T) => boolean, extractResult: (event: T) => R) {
 		this.isComplete = isComplete;
 		this.extractResult = extractResult;
@@ -21,17 +20,14 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 			this.rejectFinalResult = reject;
 		});
 	}
-
 	protected isSettled(): boolean {
 		return this.settled;
 	}
-
 	private settleOk(result: R): void {
 		if (this.settled) return;
 		this.settled = true;
 		this.resolveFinalResult(result);
 	}
-
 	private settleMissing(): void {
 		if (this.settled) return;
 		this.settled = true;
@@ -41,10 +37,8 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 		// available to later awaiters without turning it into an unhandled rejection.
 		void this.finalResultPromise.catch(() => {});
 	}
-
 	push(event: T): void {
 		if (this.done) return;
-
 		if (this.isComplete(event)) {
 			this.done = true;
 			this.settleOk(this.extractResult(event));
@@ -58,7 +52,6 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 			this.queue.push(event);
 		}
 	}
-
 	end(result?: R): void {
 		this.done = true;
 		if (result !== undefined) {
@@ -72,7 +65,6 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 			waiter({ value: undefined as never, done: true });
 		}
 	}
-
 	async *[Symbol.asyncIterator](): AsyncIterator<T> {
 		while (true) {
 			if (this.queueHead < this.queue.length) {
@@ -96,7 +88,6 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 			}
 		}
 	}
-
 	result(): Promise<R> {
 		return this.finalResultPromise;
 	}

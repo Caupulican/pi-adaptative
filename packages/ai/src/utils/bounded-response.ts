@@ -8,7 +8,6 @@ export interface ResponseBounds {
 class ResponseLimitError extends Error {
 	readonly status: number;
 	readonly headers: Headers;
-
 	constructor(message: string, response: Response) {
 		super(message);
 		this.name = "ResponseLimitError";

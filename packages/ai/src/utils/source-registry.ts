@@ -22,7 +22,6 @@ export class SourceRegistry<T> {
 	private readonly entries = new Map<string, Array<SourceLayer<T>>>();
 	private readonly sourceKeys = new Map<string | undefined, Set<string>>();
 	private nextOrder = 1;
-
 	get(key: string): T | undefined {
 		const layer = this.entries.get(key)?.at(-1);
 		return layer ? layer.value : this.bases.get(key);
@@ -32,7 +31,6 @@ export class SourceRegistry<T> {
 	setBase(key: string, value: T): void {
 		this.bases.set(key, value);
 	}
-
 	private forEachSourceLayer(
 		sourceId: string,
 		visit: (key: string, layers: Array<SourceLayer<T>>, index: number) => void,
@@ -78,15 +76,12 @@ export class SourceRegistry<T> {
 		}
 		keys.add(key);
 	}
-
 	set(key: string, value: T, sourceId?: string): void {
 		this.setAt(key, value, sourceId);
 	}
-
 	values(): T[] {
 		return [...new Set([...this.bases.keys(), ...this.entries.keys()])].map((key) => this.get(key)!);
 	}
-
 	delete(key: string): void {
 		this.bases.delete(key);
 		for (const entry of this.entries.get(key) ?? []) {
@@ -96,13 +91,11 @@ export class SourceRegistry<T> {
 		}
 		this.entries.delete(key);
 	}
-
 	clear(): void {
 		this.bases.clear();
 		this.entries.clear();
 		this.sourceKeys.clear();
 	}
-
 	removeSource(sourceId: string): void {
 		this.forEachSourceLayer(sourceId, (key, layers, index) => {
 			layers.splice(index, 1);

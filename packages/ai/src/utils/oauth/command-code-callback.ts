@@ -119,7 +119,6 @@ export async function startCommandCodeCallback(
 	const graceTimers = new Set<ReturnType<typeof setTimeout>>();
 	let closing = false;
 	let closePromise: Promise<void> | undefined;
-
 	let server!: Server;
 	const close = () => {
 		if (closePromise) return closePromise;
@@ -130,14 +129,12 @@ export async function startCommandCodeCallback(
 		closePromise = closeServer(server);
 		return closePromise;
 	};
-
 	const finishHandoff = (handoff: CommandCodeHandoff | undefined, error?: unknown, description?: unknown) => {
 		if (closing) return;
 		void close().catch(() => {});
 		if (handoff) resolveHandoff(handoff);
 		else rejectHandoff(denialError(error, description));
 	};
-
 	const handleForm = (form: URLSearchParams, response: ServerResponse) => {
 		if (closing) return;
 		const error = form.get("error");
@@ -157,7 +154,6 @@ export async function startCommandCodeCallback(
 			sendHtml(response, 200, page, () => finishHandoff(undefined, error, description));
 			return;
 		}
-
 		const apiKey = form.get("apiKey");
 		const state = form.get("state");
 		const userId = form.get("userId");
@@ -178,7 +174,6 @@ export async function startCommandCodeCallback(
 			sendHtml(response, 403, oauthErrorHtml(...INVALID_STATE));
 			return;
 		}
-
 		pending = { apiKey, state, userId, userName, keyName };
 		const timer = setTimeout(() => {
 			graceTimers.delete(timer);
@@ -193,7 +188,6 @@ export async function startCommandCodeCallback(
 		});
 		response.end();
 	};
-
 	const handleJson = (body: string, response: ServerResponse) => {
 		if (closing) return;
 		let parsed: unknown;
@@ -216,7 +210,6 @@ export async function startCommandCodeCallback(
 		sendJson(response, 200);
 		finishHandoff(handoff, denied?.error, denied?.error_description);
 	};
-
 	const handleBody = (request: IncomingMessage, response: ServerResponse, contentType: string) => {
 		const rejectOversized = () => {
 			response.setHeader("Connection", "close");
@@ -255,7 +248,6 @@ export async function startCommandCodeCallback(
 			if (!closing && !oversized && !response.headersSent) sendJson(response, 500, "Request error");
 		});
 	};
-
 	server = createServer((request, response) => {
 		response.setHeader("Content-Type", "application/json");
 		if (closing) {
@@ -326,7 +318,6 @@ export async function startCommandCodeCallback(
 		}
 		handleBody(request, response, contentType);
 	});
-
 	const port = await new Promise<number>((resolve, reject) => {
 		const onListenError = (error: Error) => {
 			signal?.removeEventListener("abort", onAbort);
@@ -365,6 +356,5 @@ export async function startCommandCodeCallback(
 		await close().catch(() => {});
 		throw error;
 	}
-
 	return { port, waitForHandoff, close };
 }

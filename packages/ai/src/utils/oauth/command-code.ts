@@ -190,7 +190,6 @@ export async function loginCommandCode(callbacks: OAuthLoginCallbacks): Promise<
 				callbacks.onProgress?.("Could not start browser auth. Paste your API key below.");
 				return toCredentials(await waitForManualConfig(callbacks, signal));
 			}
-
 			signal.throwIfAborted();
 			const url = signInUrl(callback.port, state);
 			callbacks.onProgress?.(`Listening for the Command Code sign-in on ${LOOPBACK_HOST}:${callback.port}`);
@@ -206,7 +205,6 @@ export async function loginCommandCode(callbacks: OAuthLoginCallbacks): Promise<
 				return toCredentials(await waitForManualConfig(callbacks, signal));
 			}
 			signal.throwIfAborted();
-
 			manual = waitForManualConfig(callbacks, signal);
 			void manual.catch(() => {});
 			const first = await Promise.race([

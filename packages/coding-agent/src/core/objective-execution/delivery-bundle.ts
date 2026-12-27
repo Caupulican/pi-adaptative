@@ -50,6 +50,7 @@ export function sideEffectDetail<T>(receipt: SideEffectReceipt<T> | undefined): 
 export interface CommitReceipt {
 	readonly sha: string;
 	readonly message?: string;
+	readonly indexRepairPending?: true;
 }
 
 export interface PushReceipt {

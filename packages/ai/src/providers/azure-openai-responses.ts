@@ -48,7 +48,6 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 	(async () => {
 		const deploymentName = resolveDeploymentName(model, options);
 		const output = createAssistantMessage(model);
-
 		try {
 			// Create Azure OpenAI client
 			const apiKey = requireProviderApiKey(model.provider, options?.apiKey);
@@ -58,9 +57,7 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 			const send = prepareResponsesRequest(params, options);
 			const { data: openaiStream, response } = await send(client);
 			await beginAssistantResponseStream(stream, output, response, model, options?.onResponse);
-
 			await processResponsesStream(openaiStream, output, stream, model, { toolNameMap });
-
 			completeAssistantStream(stream, output, options?.signal);
 		} catch (error) {
 			terminateAssistantStreamWithError(stream, output, options?.signal, error, {
@@ -70,7 +67,6 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 			});
 		}
 	})();
-
 	return stream;
 };
 
@@ -81,7 +77,6 @@ export const streamSimpleAzureOpenAIResponses: StreamFunction<"azure-openai-resp
 ): AssistantMessageEventStream => {
 	const { base, clampedReasoning } = buildClampedSimpleOptions(model, options);
 	const reasoningEffort = mapCappedOpenAIEffort(clampedReasoning);
-
 	return streamAzureOpenAIResponses(
 		model,
 		context,
@@ -94,13 +89,10 @@ export const streamSimpleAzureOpenAIResponses: StreamFunction<"azure-openai-resp
 
 function createClient(model: Model<"azure-openai-responses">, apiKey: string, options?: AzureOpenAIResponsesOptions) {
 	const headers = { ...model.headers };
-
 	if (options?.headers) {
 		Object.assign(headers, options.headers);
 	}
-
 	const { baseUrl, apiVersion } = resolveAzureConfig(model, options);
-
 	return new AzureOpenAI({
 		apiKey,
 		apiVersion,
@@ -130,7 +122,6 @@ function buildParams(
 		...limits,
 		...(tools ? { tools } : {}),
 	};
-
 	if (model.reasoning) {
 		if (options?.reasoningEffort || options?.reasoningSummary !== undefined) {
 			const effort = options?.reasoningEffort
@@ -147,6 +138,5 @@ function buildParams(
 			};
 		}
 	}
-
 	return { params, toolNameMap };
 }

@@ -17,7 +17,6 @@ export function uuidv7(): string {
 	const random = new Uint8Array(16);
 	fillRandomBytes(random);
 	const timestamp = Date.now();
-
 	if (timestamp > lastTimestamp) {
 		sequence = random[6] * 0x1000000 + random[7] * 0x10000 + random[8] * 0x100 + random[9];
 		lastTimestamp = timestamp;
@@ -27,7 +26,6 @@ export function uuidv7(): string {
 			lastTimestamp++;
 		}
 	}
-
 	const bytes = new Uint8Array(16);
 	bytes[0] = (lastTimestamp / 0x10000000000) & 0xff;
 	bytes[1] = (lastTimestamp / 0x100000000) & 0xff;
@@ -45,7 +43,6 @@ export function uuidv7(): string {
 	bytes[13] = random[13];
 	bytes[14] = random[14];
 	bytes[15] = random[15];
-
 	const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0"));
 	return `${hex.slice(0, 4).join("")}-${hex.slice(4, 6).join("")}-${hex.slice(6, 8).join("")}-${hex.slice(8, 10).join("")}-${hex.slice(10, 16).join("")}`;
 }

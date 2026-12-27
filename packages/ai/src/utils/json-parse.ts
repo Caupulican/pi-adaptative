@@ -40,29 +40,24 @@ export function repairJson(json: string): string {
 		repaired.push(replacement);
 		unchangedStart = index + 1;
 	};
-
 	for (let index = 0; index < json.length; index++) {
 		const char = json[index];
-
 		if (!inString) {
 			if (char === '"') {
 				inString = true;
 			}
 			continue;
 		}
-
 		if (char === '"') {
 			inString = false;
 			continue;
 		}
-
 		if (char === "\\") {
 			const nextChar = json[index + 1];
 			if (nextChar === undefined) {
 				replaceCharacter(index, "\\\\");
 				continue;
 			}
-
 			if (nextChar === "u") {
 				const unicodeDigits = json.slice(index + 2, index + 6);
 				if (/^[0-9a-fA-F]{4}$/.test(unicodeDigits)) {
@@ -72,19 +67,15 @@ export function repairJson(json: string): string {
 				replaceCharacter(index, "\\\\");
 				continue;
 			}
-
 			if (VALID_JSON_ESCAPES.has(nextChar)) {
 				index += 1;
 				continue;
 			}
-
 			replaceCharacter(index, "\\\\");
 			continue;
 		}
-
 		if (isControlCharacter(char)) replaceCharacter(index, escapeControlCharacter(char));
 	}
-
 	if (repaired.length === 0) return json;
 	if (unchangedStart < json.length) repaired.push(json.slice(unchangedStart));
 	return repaired.join("");
@@ -120,7 +111,6 @@ export function parseStreamingJsonState<T = Record<string, unknown>>(
 	if (!partialJson || partialJson.trim() === "") {
 		return { complete: true, value: {} as T };
 	}
-
 	try {
 		return { complete: true, value: parseJsonWithRepair<T>(partialJson) };
 	} catch {
@@ -219,7 +209,6 @@ export function stageToolArguments(call: ToolCall, text: string, delta: string):
 		pending.read = false;
 		return;
 	}
-
 	const state: PendingToolArguments = { text, value: undefined, read: false, probeAfter: 4096 };
 	Object.defineProperty(call, "arguments", {
 		enumerable: true,

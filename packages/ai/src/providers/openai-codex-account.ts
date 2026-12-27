@@ -71,7 +71,6 @@ function normalizeAccountBaseUrl(baseUrl?: string): string {
 	if (normalized.endsWith("/codex/responses")) normalized = normalized.slice(0, -"/codex/responses".length);
 	else if (normalized.endsWith("/codex")) normalized = normalized.slice(0, -"/codex".length);
 	if (normalized.endsWith("/api")) normalized = normalized.slice(0, -"/api".length);
-
 	const url = new URL(normalized);
 	if (
 		(url.hostname === "chatgpt.com" || url.hostname === "chat.openai.com") &&

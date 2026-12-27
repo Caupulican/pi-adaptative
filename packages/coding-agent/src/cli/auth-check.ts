@@ -152,7 +152,6 @@ export async function runAuthCheck(
 	const options = parseAuthCheckArgs(args);
 	const providersToCheck = new Set<string>();
 	const reports: ProviderAuthReport[] = [];
-
 	if (options.provider) {
 		providersToCheck.add(options.provider);
 	} else if (options.model) {
@@ -184,19 +183,16 @@ export async function runAuthCheck(
 			}
 		}
 	}
-
 	const checked = await Promise.all(
 		Array.from(providersToCheck)
 			.sort()
 			.map((provider) => checkProviderAuth(provider, storage, { noRefresh: options.noRefresh })),
 	);
 	reports.push(...checked);
-
 	const success = reports.every(
 		(r) =>
 			r.status !== "error" && r.status !== "expired" && (options.provider || options.model ? r.configured : true),
 	);
-
 	if (options.json) {
 		console.log(JSON.stringify({ success, providers: reports }, null, 2));
 	} else {
@@ -211,7 +207,6 @@ export async function runAuthCheck(
 							: r.status === "error"
 								? chalk.red(`✗ error (${r.error})`)
 								: chalk.dim("○ not configured");
-
 			const details = [
 				r.type ? chalk.dim(`[${r.type}]`) : "",
 				r.source ? chalk.dim(`(source: ${r.source})`) : "",
@@ -224,17 +219,14 @@ export async function runAuthCheck(
 			]
 				.filter(Boolean)
 				.join(" ");
-
 			console.log(`  ${chalk.bold(r.provider.padEnd(16))} ${statusBadge} ${details}`);
 		}
 	}
-
 	return { success, providers: reports };
 }
 
 export async function handleAuthCommand(args: string[]): Promise<boolean> {
 	if (args[0] !== "auth") return false;
-
 	if (args[1] === "check") {
 		const result = await runAuthCheck(args.slice(2));
 		if (!result.success) {
@@ -242,7 +234,6 @@ export async function handleAuthCommand(args: string[]): Promise<boolean> {
 		}
 		return true;
 	}
-
 	if (args[1] === "--help" || args[1] === "-h" || !args[1]) {
 		console.log(`Usage: pi auth check [options]
 
@@ -257,6 +248,5 @@ Options:
 `);
 		return true;
 	}
-
 	return false;
 }

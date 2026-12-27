@@ -23,7 +23,6 @@ export class StreamingLineDecoder {
 	private length = 0;
 	private skipLeadingLf = false;
 	private skippingOversizedLine = false;
-
 	constructor(
 		maxLineChars: number,
 		options?: { overflow?: "throw" | "skip" | "window"; lineEndings?: "lf" | "any"; startColumn?: number },
@@ -52,7 +51,6 @@ export class StreamingLineDecoder {
 		if (last !== undefined) lines.push(last);
 		return lines;
 	}
-
 	push(text: string): string[] {
 		return this.pushRecords(text).map((line) => line.text);
 	}
@@ -66,7 +64,6 @@ export class StreamingLineDecoder {
 			this.skipLeadingLf = false;
 			if (text.startsWith("\n")) start = 1;
 		}
-
 		for (let index = start; index < text.length; index++) {
 			const char = text[index];
 			if (char !== "\n" && (this.lineEndings === "lf" || char !== "\r")) continue;
@@ -88,11 +85,9 @@ export class StreamingLineDecoder {
 		this.append(text.slice(start));
 		return lines;
 	}
-
 	finish(): string | undefined {
 		return this.finishRecord()?.text;
 	}
-
 	finishRecord(): StreamingLineRecord | undefined {
 		this.skipLeadingLf = false;
 		if (this.skippingOversizedLine) {
@@ -102,7 +97,6 @@ export class StreamingLineDecoder {
 		if (this.length === 0 && this.parts.length === 0) return undefined;
 		return this.takeLine();
 	}
-
 	private append(part: string): void {
 		if (part.length === 0 || this.skippingOversizedLine) return;
 		const start = this.length;
@@ -124,7 +118,6 @@ export class StreamingLineDecoder {
 		}
 		this.parts.push(part);
 	}
-
 	private takeLine(): StreamingLineRecord {
 		let text = this.parts.length === 0 ? "" : this.parts.length === 1 ? this.parts[0] : this.parts.join("");
 		let startColumn = 0;
@@ -144,7 +137,6 @@ export class StreamingLineDecoder {
 		this.resetLine();
 		return line;
 	}
-
 	private resetLine(): void {
 		this.parts = [];
 		this.length = 0;

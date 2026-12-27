@@ -76,7 +76,6 @@ export function getSchemaTypes(schema: JsonSchemaObject): string[] {
 			types.add("string");
 		}
 	};
-
 	addTypes(schema);
 	for (const nested of [...(schema.anyOf ?? []), ...(schema.oneOf ?? []), ...(schema.allOf ?? [])]) {
 		addTypes(nested);
@@ -101,7 +100,6 @@ function getEnumValues(schema: JsonSchemaObject): string[] {
 			values.push(candidate.const);
 		}
 	};
-
 	addValues(schema);
 	for (const nested of [...(schema.anyOf ?? []), ...(schema.oneOf ?? [])]) {
 		addValues(nested);
@@ -120,7 +118,6 @@ export function resolveSchemaAtPath(
 	let cursor: JsonSchemaObject | undefined = schema;
 	let parentSchema: JsonSchemaObject | undefined;
 	let propertyKey: string | undefined;
-
 	walk: for (const segment of path) {
 		if (!cursor) return { schema: undefined, parentSchema, propertyKey };
 		parentSchema = cursor;
@@ -156,7 +153,6 @@ export function resolveSchemaAtPath(
 		}
 		return { schema: undefined, parentSchema, propertyKey };
 	}
-
 	return { schema: cursor, parentSchema, propertyKey };
 }
 
@@ -207,7 +203,6 @@ function classifyModes(toolName: string, issue: Omit<ToolRepairIssue, "modes">):
 	const array = expectedTypes.includes("array");
 	const object = expectedTypes.includes("object");
 	const scalar = expectedTypes.some((type) => ["string", "number", "integer", "boolean"].includes(type));
-
 	if ((toolName === "bash" || toolName === "powershell") && issue.pathText === "command") {
 		if (Array.isArray(issue.value) && issue.value.every((item) => typeof item === "string")) {
 			modes.push("bashCommandArgvJoin");
@@ -216,7 +211,6 @@ function classifyModes(toolName: string, issue: Omit<ToolRepairIssue, "modes">):
 			modes.push("bashCommandUnwrap");
 		}
 	}
-
 	if (typeof issue.value === "string" && (array || object)) {
 		modes.push("jsonStringParse");
 		if (object) modes.push("jsonObjectPropertySalvage");
@@ -245,7 +239,6 @@ function classifyModes(toolName: string, issue: Omit<ToolRepairIssue, "modes">):
 	if (issue.value === null) {
 		modes.push(issue.required ? "nullRequiredBounce" : "nullOptionalDrop");
 	}
-
 	return modes;
 }
 
@@ -272,7 +265,6 @@ export function analyzeToolArgumentErrors(
 ): ToolRepairIssue[] {
 	const rootSchema = schema as JsonSchemaObject;
 	const issues = new Map<string, ToolRepairIssue>();
-
 	for (const error of errors) {
 		if (error.keyword === "required") continue;
 		const reported = parseInstancePath(error.instancePath);
@@ -293,6 +285,5 @@ export function analyzeToolArgumentErrors(
 			issues.set(issueBase.pathText, { ...issueBase, modes });
 		}
 	}
-
 	return [...issues.values()].sort((left, right) => comparePaths(left.path, right.path));
 }

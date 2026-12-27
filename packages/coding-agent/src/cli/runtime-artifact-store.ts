@@ -53,7 +53,6 @@ export class RuntimeArtifactStore {
 	private captures = 0;
 	private pruning: Promise<void> = Promise.resolve();
 	private pruneError: unknown;
-
 	constructor(origin: RuntimeOrigin | (() => Promise<RuntimeOrigin>), directory: string, pool?: string) {
 		this.origin = origin;
 		this.directory = directory;
@@ -68,7 +67,6 @@ export class RuntimeArtifactStore {
 		await this.pruning;
 		if (this.pruneError !== undefined) throw this.pruneError;
 	}
-
 	async capture(): Promise<string> {
 		if (this.owned.size + this.captures >= 3) throw new Error("Runtime artifact retention limit reached.");
 		this.captures++;
@@ -78,7 +76,6 @@ export class RuntimeArtifactStore {
 			this.captures--;
 		}
 	}
-
 	private async captureGeneration(): Promise<string> {
 		const origin = typeof this.origin === "function" ? await this.origin() : this.origin;
 		const root = await realpath(origin.root);
@@ -275,7 +272,6 @@ export class RuntimeArtifactStore {
 		if (!target) throw new Error("Runtime artifact is not owned by this supervisor.");
 		return { executable: target.executable, argsPrefix: [...target.argsPrefix] };
 	}
-
 	async retire(artifact: string): Promise<void> {
 		if (!this.owned.has(artifact)) throw new Error("Runtime artifact is not owned by this supervisor.");
 		await rm(artifact, { recursive: true, force: true });

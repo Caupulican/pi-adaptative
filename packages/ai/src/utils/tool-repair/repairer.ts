@@ -297,31 +297,25 @@ function normalizePropertyCaseAtPath(
 		return;
 	}
 	if (!isRecord(value)) return;
-
 	const schemaProps = collectSchemaProperties(schema);
 	const schemaKeys = new Set(Object.keys(schemaProps));
 	if (schemaKeys.size === 0) return;
-
 	const canonicalByLower = new Map<string, string[]>();
 	for (const key of schemaKeys) {
 		const lower = key.toLowerCase();
 		canonicalByLower.set(lower, [...(canonicalByLower.get(lower) ?? []), key]);
 	}
-
 	for (const key of Object.keys(value)) {
 		if (key in schemaProps) continue;
-
 		const lower = key.toLowerCase();
 		const stripped = lower.replace(/_/g, "");
 		const canonical = (canonicalByLower.get(lower) ?? [])[0] ?? (canonicalByLower.get(stripped) ?? [])[0];
-
 		if (canonical && !(canonical in value)) {
 			value[canonical] = value[key];
 			delete value[key];
 			repairs.push({ name: "propertyCaseNormalize", path: formatRepairPath([...path, canonical]) });
 			continue;
 		}
-
 		const aliasCanonical = findAliasCanonicalKey(key, schemaKeys);
 		if (aliasCanonical && !(aliasCanonical in value)) {
 			value[aliasCanonical] = value[key];
@@ -329,7 +323,6 @@ function normalizePropertyCaseAtPath(
 			repairs.push({ name: "propertyAliasNormalize", path: formatRepairPath([...path, aliasCanonical]) });
 		}
 	}
-
 	for (const [key, propertySchema] of Object.entries(schemaProps)) {
 		if (!(key in value)) continue;
 		normalizePropertyCaseAtPath(value[key], propertySchema, [...path, key], repairs);
@@ -411,7 +404,6 @@ export function repairToolArguments(
 			if (whole.Check(candidate)) return success();
 			if (!reanalyze()) return failure;
 		}
-
 		let transformed = false;
 		for (const issue of issues) {
 			if (issue.modes.includes("nullRequiredBounce")) continue;
@@ -426,10 +418,8 @@ export function repairToolArguments(
 				break;
 			}
 		}
-
 		if (whole.Check(candidate)) return success();
 		if (!transformed || pass + 1 === MAX_REPAIR_PASSES || !reanalyze()) return failure;
 	}
-
 	return failure;
 }

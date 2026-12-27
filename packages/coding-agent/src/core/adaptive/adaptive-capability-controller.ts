@@ -69,7 +69,6 @@ export interface CapabilityActivator {
 export class UnsupportedCapabilityKindError extends Error {
 	readonly requestedKind: CapabilityKind;
 	readonly reason: string;
-
 	constructor(requestedKind: CapabilityKind, reason: string) {
 		super(
 			`Capability kind '${requestedKind}' is not activatable by this runtime and no adequate supported kind replaces it: ${reason} (ACT-005)`,
@@ -168,7 +167,6 @@ export class AdaptiveCapabilityController {
 	setAdaptationSink(sink: ((adaptation: AdaptationProjection | undefined) => void) | undefined): void {
 		this.adaptationSink = sink;
 	}
-
 	private reportAdaptation(label: string, state: AdaptationProjection["state"] | undefined): void {
 		this.adaptationSink?.(state ? { kind: "capability", label, state } : undefined);
 	}
@@ -190,7 +188,6 @@ export class AdaptiveCapabilityController {
 		this.mechanicalVerifier = deps.mechanicalVerifier;
 		this.activator = deps.activator;
 		this.kindSupport = deps.kindSupport ?? CAPABILITY_KIND_SUPPORT;
-
 		this.registerDefaultActivators();
 		if (deps.activators) {
 			for (const [k, v] of Object.entries(deps.activators)) {
@@ -243,7 +240,6 @@ export class AdaptiveCapabilityController {
 						`Ephemeral script activation smoke failed for '${spec.capability_id}' (exit ${smoke.exitCode}): ${smoke.outputTail.trim()} (ACT-007)`,
 					);
 				}
-
 				return {
 					active: true,
 					projection: {
@@ -262,7 +258,6 @@ export class AdaptiveCapabilityController {
 				};
 			},
 		});
-
 		this.activators.set("extension", {
 			activate: async (candidate, spec) => {
 				const extensions = this.deps.extensionRuntime;
@@ -280,7 +275,6 @@ export class AdaptiveCapabilityController {
 						`Extension '${spec.capability_id}' is absent from the live extension registry after reload (ACT-009)`,
 					);
 				}
-
 				return {
 					active: true,
 					projection: {
@@ -298,7 +292,6 @@ export class AdaptiveCapabilityController {
 			},
 		});
 	}
-
 	async resolveOrBuild(input: ResolveOrBuildInput): Promise<EstablishedCapability> {
 		try {
 			return await this.resolveOrBuildUnreported(input);
@@ -307,12 +300,10 @@ export class AdaptiveCapabilityController {
 			this.reportAdaptation("", undefined);
 		}
 	}
-
 	private async resolveOrBuildUnreported(input: ResolveOrBuildInput): Promise<EstablishedCapability> {
 		if (input.signal?.aborted) {
 			throw new Error("Adaptive capability resolution aborted.");
 		}
-
 		const scope = {
 			objectiveId: input.objectiveId,
 			taskId: input.taskId,
@@ -325,7 +316,6 @@ export class AdaptiveCapabilityController {
 
 		// 2. Deep shortlist rerank / absolute fit
 		const deep = await this.resolver.rerankDeep(input.need, wide, scope);
-
 		if (deep.establishedCapability) {
 			return deep.establishedCapability;
 		}
@@ -346,9 +336,7 @@ export class AdaptiveCapabilityController {
 				fit: deep.absoluteFits[c.capabilityId] ?? 0,
 			})),
 		};
-
 		const lineageCerts: string[] = [wide.certificateId, deep.certificateId];
-
 		const gapCert = await this.steering.requireCertificate("JEV-009", gap, scope);
 		lineageCerts.push(gapCert.certificate_id);
 
@@ -361,7 +349,6 @@ export class AdaptiveCapabilityController {
 		const choice = (synthesisCert.answers.adaptation_class as { choice?: unknown })?.choice;
 		const kind = suggestedLevels.find((level) => level === choice);
 		if (!kind) throw new Error("JEV-010 did not choose an available capability kind (ACT-005)");
-
 		const capabilityId = `cap_${kind}_${randomUUID()}`;
 		// The builder is what a capability is built by, so its absence is still reported first
 		// (PH-060, PH-061); the spec below already depends on where that builder will write.
@@ -472,9 +459,7 @@ export class AdaptiveCapabilityController {
 			success_count: 1,
 			created_at: new Date().toISOString(),
 		};
-
 		this.catalog.registerCapability(spec, record);
-
 		return {
 			capabilityId,
 			kind,

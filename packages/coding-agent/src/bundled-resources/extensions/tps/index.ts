@@ -9,27 +9,21 @@ function isAssistantMessage(message: unknown): message is AssistantMessage {
 
 export default function (pi: ExtensionAPI) {
 	let agentStartMs: number | null = null;
-
 	pi.on("agent_start", () => {
 		agentStartMs = Date.now();
 	});
-
 	pi.on("agent_end", (event, ctx) => {
 		if (!ctx.hasUI) return;
 		if (agentStartMs === null) return;
-
 		const elapsedMs = Date.now() - agentStartMs;
 		agentStartMs = null;
 		if (elapsedMs <= 0) return;
-
 		let output = 0;
 		for (const message of event.messages) {
 			if (!isAssistantMessage(message)) continue;
 			output += message.usage.output || 0;
 		}
-
 		if (output <= 0) return;
-
 		const elapsedSeconds = elapsedMs / 1000;
 		const tokensPerSecond = output / elapsedSeconds;
 		const message = `TPS ${tokensPerSecond.toFixed(1)} tok/s`;

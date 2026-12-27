@@ -39,7 +39,6 @@ export function parseAuthorizationInput(input: string, expectedCallback?: string
 		.replace(/^['"]+|['"]+$/g, "")
 		.trim();
 	if (!value) return {};
-
 	function fromQuery(params: URLSearchParams): AuthorizationInput {
 		if (
 			expectedCallback &&
@@ -51,7 +50,6 @@ export function parseAuthorizationInput(input: string, expectedCallback?: string
 			return {};
 		return { code: params.get("code") ?? undefined, state: params.get("state") ?? undefined };
 	}
-
 	try {
 		const url = new URL(value);
 		if (
@@ -63,21 +61,17 @@ export function parseAuthorizationInput(input: string, expectedCallback?: string
 	} catch {
 		// Manual input may be a compact code/state pair or query-string fragment.
 	}
-
 	if (expectedCallback && (value.startsWith("?") || /^(?:error|code|state)=/.test(value))) {
 		return value.includes("#") ? {} : fromQuery(new URLSearchParams(value));
 	}
 	// A relative or malformed callback must not fall through to manual code parsing.
 	if (expectedCallback && (value.startsWith("//") || /[?&\s]/.test(value))) return {};
-
 	if (value.includes("#")) {
 		const [code, state, extra] = value.split("#", 3);
 		if (expectedCallback && (!state || extra !== undefined)) return {};
 		return { code, state };
 	}
-
 	if (!expectedCallback && value.includes("code=")) return fromQuery(new URLSearchParams(value));
-
 	return { code: value };
 }
 
@@ -97,14 +91,12 @@ export async function raceAuthorizationInput(
 			manualError = error instanceof Error ? error : new Error(String(error));
 			options.cancelWait();
 		});
-
 	const callback = await options.waitForCallback();
 	if (manualError) throw manualError;
 	if (callback?.code) {
 		assertExpectedState(callback, options);
 		return { source: "callback", ...callback };
 	}
-
 	await manualPromise;
 	if (manualError) throw manualError;
 	if (!manualInput) return undefined;

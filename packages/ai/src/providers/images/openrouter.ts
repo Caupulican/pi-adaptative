@@ -50,7 +50,6 @@ export const generateImagesOpenRouter: ImagesFunction<"openrouter-images", Image
 		stopReason: "stop",
 		timestamp: Date.now(),
 	};
-
 	try {
 		const apiKey = requireProviderApiKey(model.provider, options?.apiKey);
 		const client = createClient(model, apiKey, options?.headers);
@@ -62,20 +61,17 @@ export const generateImagesOpenRouter: ImagesFunction<"openrouter-images", Image
 				.withResponse(),
 		);
 		await options?.onResponse?.({ status: rawResponse.status, headers: headersToRecord(rawResponse.headers) }, model);
-
 		const imageResponse = response as OpenRouterImageGenerationResponse;
 		output.responseId = imageResponse.id;
 		if (imageResponse.usage) {
 			output.usage = parseChatCompletionUsage(imageResponse.usage, model);
 		}
-
 		const choice = imageResponse.choices[0];
 		if (choice) {
 			const content = choice.message.content;
 			if (typeof content === "string" && content.length > 0) {
 				output.output.push({ type: "text", text: content } satisfies TextContent);
 			}
-
 			for (const image of choice.message.images ?? []) {
 				const imageUrl = typeof image.image_url === "string" ? image.image_url : image.image_url?.url;
 				if (!imageUrl?.startsWith("data:")) continue;
@@ -88,7 +84,6 @@ export const generateImagesOpenRouter: ImagesFunction<"openrouter-images", Image
 				} satisfies ImageContent);
 			}
 		}
-
 		return output;
 	} catch (error) {
 		output.stopReason = options?.signal?.aborted ? "aborted" : "error";
@@ -132,7 +127,6 @@ function buildParams(model: ImagesModel<"openrouter-images">, context: ImagesCon
 			},
 		} satisfies ChatCompletionContentPartImage;
 	});
-
 	return {
 		model: model.id,
 		messages: [

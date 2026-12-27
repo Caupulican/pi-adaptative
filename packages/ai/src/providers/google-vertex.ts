@@ -69,11 +69,9 @@ function buildHttpOptions(
 			httpOptions.apiVersion = "";
 		}
 	}
-
 	if (model.headers || optionsHeaders) {
 		httpOptions.headers = { ...model.headers, ...optionsHeaders };
 	}
-
 	return Object.keys(httpOptions).length > 0 ? httpOptions : undefined;
 }
 

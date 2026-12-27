@@ -36,7 +36,6 @@ export function buildOpenAIClientHeaders<TApi extends Api>(
 			}),
 		);
 	}
-
 	const session = options.session;
 	if (session && model.provider === "xai") {
 		headers["x-grok-conv-id"] = session.id;
@@ -57,7 +56,6 @@ export function buildOpenAIClientHeaders<TApi extends Api>(
 			headers["x-grok-turn-idx"] = String(options.context.messages.filter((m) => m.role === "assistant").length + 1);
 		}
 	}
-
 	if (options.callerHeaders) Object.assign(headers, options.callerHeaders);
 	if (model.provider !== "cloudflare-ai-gateway") return headers;
 	return {

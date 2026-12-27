@@ -506,12 +506,10 @@ export class SequentialContent {
 	private readonly stream: AssistantMessageEventStream;
 	private readonly output: AssistantMessage;
 	private open?: TextContent | ThinkingContent;
-
 	constructor(stream: AssistantMessageEventStream, output: AssistantMessage) {
 		this.stream = stream;
 		this.output = output;
 	}
-
 	append(kind: "text" | "thinking", delta: string, signedPart?: Pick<ToolCall, "thoughtSignature">): void {
 		const { stream, output } = this;
 		if (this.open?.type !== kind) {
@@ -530,13 +528,11 @@ export class SequentialContent {
 		}
 		appendTextOrThinkingDelta(stream, output, this.open, output.content.length - 1, delta);
 	}
-
 	close(): void {
 		if (!this.open) return;
 		finishContentBlock(this.stream, this.output, this.open, this.output.content.length - 1);
 		this.open = undefined;
 	}
-
 	toolCall(toolCall: ToolCall): void {
 		const { stream, output } = this;
 		const contentIndex = output.content.push(toolCall) - 1;

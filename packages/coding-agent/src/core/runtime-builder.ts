@@ -2274,7 +2274,9 @@ export class RuntimeBuilder {
 			try {
 				await deps.getSettingsManager().reload();
 				// Reuse the reloaded settings generation; derive tool filter after embedded profiles are discovered.
-				const reloadOpts = { failOnExtensionErrors: true, deferExtensionDispose: true, skipSettingsReload: true };
+				const base = { failOnExtensionErrors: true, deferExtensionDispose: true, skipSettingsReload: true };
+				const getExtensionAdmissionDenial = (p: string, s?: PathMetadata["scope"]) => extensionDenial(loader, p, s);
+				const reloadOpts = { ...base, getExtensionAdmissionDenial };
 				await writer.runCandidateCallback(previousRunner, () => loader.reload(reloadOpts));
 				if (this._mutationAdmissionClosed) throw new Error("Runtime mutation aborted: session disposal began.");
 				deps.setToolProfileFilter(deps.profileFilter().deriveToolProfileFilter());

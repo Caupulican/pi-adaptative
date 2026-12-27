@@ -42,7 +42,6 @@ export function supportsPersistentThinking<TApi extends Api>(model: Model<TApi>)
 
 export function getSupportedThinkingLevels<TApi extends Api>(model: Model<TApi>): ModelThinkingLevel[] {
 	if (!model.reasoning) return ["off"];
-
 	const levels = RANKED_THINKING_LEVELS.filter((level) => {
 		const mapped = model.thinkingLevelMap?.[level];
 		if (mapped === null) return false;
@@ -113,11 +112,9 @@ export function clampThinkingLevel<TApi extends Api>(
 ): ModelThinkingLevel {
 	const availableLevels = getSupportedThinkingLevels(model);
 	if (availableLevels.includes(level)) return level;
-
 	if (level === "persistent") return resolveModelThinkingLevel(model, undefined);
 	const requestedIndex = RANKED_THINKING_LEVELS.indexOf(level);
 	if (requestedIndex === -1) return "off";
-
 	for (let index = requestedIndex; index < RANKED_THINKING_LEVELS.length; index++) {
 		const candidate = RANKED_THINKING_LEVELS[index];
 		if (availableLevels.includes(candidate)) return candidate;

@@ -25,12 +25,10 @@ export async function readPipedInput(
 	options: ReadPipedInputOptions = {},
 ): Promise<string | undefined> {
 	if (isTTY) return undefined;
-
 	const delayMs = options.delayMs ?? PIPED_STDIN_WAIT_NOTICE_MS;
 	const armTimer = options.setTimeout ?? defaultSetTimeout;
 	const disarmTimer = options.clearTimeout ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
 	const writeNotice = options.writeNotice ?? ((line) => process.stderr.write(`${line}\n`));
-
 	let timer: unknown;
 	let timerCleared = false;
 	const clearNoticeTimer = (): void => {
@@ -41,14 +39,12 @@ export async function readPipedInput(
 			timer = undefined;
 		}
 	};
-
 	timer = armTimer(() => {
 		if (timerCleared) return;
 		timerCleared = true;
 		timer = undefined;
 		writeNotice(PIPED_STDIN_WAIT_NOTICE);
 	}, delayMs);
-
 	input.setEncoding("utf8");
 	const chunks: string[] = [];
 	try {

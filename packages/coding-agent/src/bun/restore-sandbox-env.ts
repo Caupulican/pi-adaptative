@@ -17,7 +17,6 @@ export function restoreSandboxEnv(): void {
 
 	// If process.env already has entries, nothing to fix.
 	if (Object.keys(process.env).length > 0) return;
-
 	try {
 		const data = readFileSync("/proc/self/environ", "utf-8");
 		for (const entry of data.split("\0")) {

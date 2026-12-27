@@ -12,6 +12,7 @@ import { endpointMatchesPinned, formatDeliveryReceiptEndpoint, unresolvedError }
 import {
 	type ApprovedCandidateTree,
 	CandidateChangedBeforeDispatch,
+	CommitIndexSyncError,
 	candidateTreeDigest,
 	type DeliveryGitExecutor,
 	type DeployProofObservation,
@@ -107,6 +108,13 @@ async function commitCandidate(
 		const observation = await git.proveDelivery({ candidateUntrackedPaths: input.candidateUntrackedPaths }, signal);
 		return proveCommitReceipt(approved, result.sha, observation);
 	} catch (error) {
+		if (error instanceof CommitIndexSyncError) {
+			return {
+				state: "failed",
+				error: deliveryFailureMessage(error, {}),
+				detail: { sha: error.sha, indexRepairPending: true },
+			};
+		}
 		return gitFailure(error, {});
 	}
 }

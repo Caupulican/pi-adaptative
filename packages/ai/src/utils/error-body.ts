@@ -113,14 +113,12 @@ export function normalizeProviderError(error: unknown): NormalizedProviderError 
 	if (!(error instanceof Error)) {
 		return { message: safeJsonStringify(error), messageCarriesBody: false };
 	}
-
 	const sdkError = error as SdkErrorShape;
 	const status = extractStatus(sdkError);
 	const body = extractBody(sdkError);
 	const messageCarriesBody = body === undefined || error.message.includes(body);
 	const cause = status === undefined ? extractCauseChain(error) : undefined;
 	const retryAfterMs = getServerRetryDelayMs(sdkError, status);
-
 	return {
 		status,
 		body,

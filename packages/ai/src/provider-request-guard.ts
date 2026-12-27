@@ -272,11 +272,9 @@ export class ProviderResponseAccountScope {
 	constructor() {
 		invocationReceipts.set(this, new WeakMap());
 	}
-
 	bind<TOptions extends StreamOptions>(options: TOptions): TOptions {
 		return { ...options, [invocation]: this };
 	}
-
 	project(source: AssistantMessage, final?: AssistantMessage): AssistantMessage {
 		const account = verifiedAccount(invocationReceipts.get(this)!, source);
 		const target = final ?? source;

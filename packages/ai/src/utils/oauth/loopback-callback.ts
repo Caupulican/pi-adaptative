@@ -104,7 +104,6 @@ export async function startOAuthLoopbackCallback(options: OAuthLoopbackOptions):
 		pending = response;
 		settle({ code, state });
 	});
-
 	return new Promise((resolve, reject) => {
 		const fail = (error: Error): void => {
 			settle(error);

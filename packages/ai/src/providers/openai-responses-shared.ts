@@ -208,7 +208,6 @@ export function applyOpenAIServiceTierPricing<TApi extends Api>(
 	const multiplier =
 		serviceTier === "flex" ? 0.5 : serviceTier === "priority" ? (model.id === "gpt-5.5" ? 2.5 : 2) : 1;
 	if (multiplier === 1) return;
-
 	usage.cost.input *= multiplier;
 	usage.cost.output *= multiplier;
 	usage.cost.cacheRead *= multiplier;
@@ -335,12 +334,10 @@ export function convertResponsesMessages<TApi extends Api>(
 		const normalized = sanitized.length > 64 ? sanitized.slice(0, 64) : sanitized;
 		return normalized.replace(/_+$/, "");
 	};
-
 	const buildForeignResponsesItemId = (itemId: string): string => {
 		const normalized = `fc_${shortHash(itemId)}`;
 		return normalized.length > 64 ? normalized.slice(0, 64) : normalized;
 	};
-
 	const normalizeToolCallId = (id: string, _targetModel: Model<TApi>, source: AssistantMessage): string => {
 		if (!allowedToolCallProviders.has(model.provider) || !id.includes("|")) return normalizeIdPart(id);
 		const [callId, itemId] = id.split("|");
@@ -353,7 +350,6 @@ export function convertResponsesMessages<TApi extends Api>(
 		}
 		return `${normalizedCallId}|${normalizedItemId}`;
 	};
-
 	const render = (transformedMessages: Message[], messages: ResponseInput): void => {
 		for (const msg of transformedMessages) {
 			if (msg.role === "user") {
@@ -388,7 +384,6 @@ export function convertResponsesMessages<TApi extends Api>(
 					assistantMsg.provider === model.provider &&
 					assistantMsg.api === model.api;
 				let textBlockIndex = 0;
-
 				for (const block of msg.content) {
 					if (block.type === "thinking") {
 						if (block.thinkingSignature) {
@@ -439,7 +434,6 @@ export function convertResponsesMessages<TApi extends Api>(
 						const toolCall = block as ToolCall;
 						const [callId, itemIdRaw] = toolCall.id.split("|");
 						let itemId: string | undefined = itemIdRaw;
-
 						if (
 							model.api === "openai-codex-responses" &&
 							(toolCall.toolSearch ||
@@ -463,7 +457,6 @@ export function convertResponsesMessages<TApi extends Api>(
 						if (isDifferentModel && itemId?.startsWith("fc_")) {
 							itemId = undefined;
 						}
-
 						output.push({
 							type: "function_call",
 							id: useXaiCliFormat ? undefined : itemId,
@@ -499,7 +492,6 @@ export function convertResponsesMessages<TApi extends Api>(
 				const hasImages = msg.content.some((c): c is ImageContent => c.type === "image");
 				const hasText = textResult.length > 0;
 				const [callId] = (msg.toolCallId || "").split("|");
-
 				let output: string | ResponseFunctionCallOutputItemList;
 				if (hasImages && model.input.includes("image")) {
 					const contentParts: ResponseFunctionCallOutputItemList = [];
@@ -511,7 +503,6 @@ export function convertResponsesMessages<TApi extends Api>(
 				} else {
 					output = sanitizeSurrogates(hasText ? textResult : "(see attached image)");
 				}
-
 				messages.push({
 					type: "function_call_output",
 					call_id: callId,
@@ -692,7 +683,6 @@ export async function processResponsesStream<TApi extends Api>(
 			if (!item.encrypted_content) continue;
 			const block = reasoningBlocksById.get(item.id);
 			if (!block?.thinkingSignature) continue;
-
 			const storedItem = JSON.parse(block.thinkingSignature) as ResponseReasoningItem;
 			if (storedItem.encrypted_content) continue;
 			block.thinkingSignature = JSON.stringify({ ...storedItem, encrypted_content: item.encrypted_content });
@@ -746,10 +736,8 @@ export async function processResponsesStream<TApi extends Api>(
 		if (!item || (item.type !== "reasoning" && item.type !== "message" && item.type !== "function_call")) return;
 		const keys = outputItemKeys(item);
 		if (keys.some((key) => finalizedOutputItemKeys.has(key))) return;
-
 		let block: TextContent | ThinkingContent | (ToolCall & { partialJson?: string }) | undefined;
 		let isNew: boolean;
-
 		if (item.type === "reasoning") {
 			if (item.summary) {
 				item.summary = item.summary
@@ -929,7 +917,6 @@ export async function processResponsesStream<TApi extends Api>(
 		}
 		if (commitSuccessfulAssistantParse(output)) committedSuccessfulTerminal = true;
 	};
-
 	try {
 		for await (const event of openaiStream) {
 			if (event.type === "response.created") {
@@ -1057,7 +1044,6 @@ export async function processResponsesStream<TApi extends Api>(
 					currentBlock.partialJson = event.arguments;
 					currentBlock.arguments = parseStreamingJson(currentBlock.partialJson);
 					settleToolArguments(currentBlock);
-
 					if (previousPartialJson !== undefined && event.arguments.startsWith(previousPartialJson)) {
 						const delta = event.arguments.slice(previousPartialJson.length);
 						if (delta.length > 0) {

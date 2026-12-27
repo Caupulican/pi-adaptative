@@ -50,7 +50,6 @@ export class AdaptiveResolutionController {
 	readonly graph: AdaptationGraph;
 	private readonly specialistCatalog?: CatalogRevisionProvider;
 	private readonly capabilityCatalog?: CatalogRevisionProvider;
-
 	constructor(deps: {
 		steering: SystemOneSteeringPlane;
 		graph?: AdaptationGraph;
@@ -62,12 +61,10 @@ export class AdaptiveResolutionController {
 		this.specialistCatalog = deps.specialistCatalog;
 		this.capabilityCatalog = deps.capabilityCatalog;
 	}
-
 	async resolve(input: AdaptiveResolutionInput): Promise<AdaptiveResolution> {
 		if (input.signal?.aborted) {
 			throw new Error("Adaptive resolution aborted.");
 		}
-
 		const cert = await this.steering.requireCertificate(
 			"JEV-040",
 			{
@@ -87,7 +84,6 @@ export class AdaptiveResolutionController {
 				signal: input.signal,
 			},
 		);
-
 		const answers = cert.answers;
 		// System One owns the dimension (ERC-050, ERC-051): the tier its Choice lets code act on. An unsure
 		// choice adapts the strategy, the lowest tier; words in the request never pick a costlier one.
@@ -103,7 +99,6 @@ export class AdaptiveResolutionController {
 				: undefined;
 		const domainUnsure = tier === "specialist" && domain === undefined;
 		const dimension: AdaptiveDimension = domainUnsure ? "strategy" : tier;
-
 		const kindMap: Record<AdaptiveDimension, AdaptationNodeKind> = {
 			strategy: "strategy_change",
 			expert_reroute: "expert_reroute",
@@ -111,7 +106,6 @@ export class AdaptiveResolutionController {
 			capability: "capability_spec",
 			runtime: "runtime_patch",
 		};
-
 		const node: AdaptationNode = {
 			schema_version: "1.0",
 			node_id: `ADAPT-${dimension}-${Date.now()}-${randomUUID().slice(0, 8)}`,
@@ -121,13 +115,10 @@ export class AdaptiveResolutionController {
 			status: "active",
 			created_at: new Date().toISOString(),
 		};
-
 		this.graph.addNode(node);
-
 		let specialistNeed: SpecialistNeed | undefined;
 		let capabilityNeed: CapabilityNeed | undefined;
 		let runtimeNeed: Record<string, unknown> | undefined;
-
 		if (dimension === "specialist" && domain !== undefined) {
 			// JEV-040 asks only the domain: the chosen domain is what says the specialist is visual, and the rest of
 			// its profile follows from that.
@@ -163,7 +154,6 @@ export class AdaptiveResolutionController {
 				rollbackRequired: true,
 			};
 		}
-
 		return {
 			dimension,
 			...(specialistNeed?.specialty !== undefined ? { specialty: specialistNeed.specialty } : {}),

@@ -1420,13 +1420,14 @@ export class VirtualGit {
 				arg === "--show-toplevel" ||
 				arg === "--git-common-dir" ||
 				arg === "--git-path" ||
+				arg === "--git-dir" ||
 				arg === "--absolute-git-dir" ||
 				arg === "--is-inside-work-tree"
 			) {
 				if (!worktree) return { code: 128, stdout: "", stderr: NOT_A_REPOSITORY };
 				if (arg === "--show-toplevel") out.push(worktree.path);
 				else if (arg === "--git-common-dir") out.push(this.commonDir);
-				else if (arg === "--absolute-git-dir") out.push(worktree.gitDir);
+				else if (arg === "--git-dir" || arg === "--absolute-git-dir") out.push(worktree.gitDir);
 				else if (arg === "--is-inside-work-tree") out.push("true");
 				else out.push(join(worktree.gitDir, args[++index] ?? ""));
 				continue;

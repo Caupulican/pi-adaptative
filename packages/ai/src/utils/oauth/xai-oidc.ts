@@ -175,7 +175,6 @@ export async function verifyXaiIdToken(options: {
 		throw new Error("OIDC id_token validation failed");
 	}
 	if (!verified) throw new Error("OIDC id_token validation failed");
-
 	if (claims.iss !== options.discovery.issuer) throw new Error("xAI OIDC id_token issuer mismatch");
 	const audience = claims.aud;
 	if (

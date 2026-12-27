@@ -37,12 +37,10 @@ export interface DeepResolutionResult {
 export class CapabilityResolver {
 	private readonly catalog: CapabilityCatalog;
 	private readonly steering: SystemOneSteeringPlane;
-
 	constructor(catalog: CapabilityCatalog, steering: SystemOneSteeringPlane) {
 		this.catalog = catalog;
 		this.steering = steering;
 	}
-
 	private normalizeNeed(need: CapabilityNeed) {
 		return {
 			requiredOutcome: need.requiredOutcome,
@@ -64,9 +62,7 @@ export class CapabilityResolver {
 		if (options.signal?.aborted) {
 			throw new Error("Capability resolution aborted.");
 		}
-
 		const roster = this.catalog.compactRoster();
-
 		const cert = await this.steering.requireCertificate(
 			"JEV-007",
 			{
@@ -75,14 +71,12 @@ export class CapabilityResolver {
 			},
 			options,
 		);
-
 		const whichCandidateAns = cert.answers.which_candidate as
 			| {
 					choice?: string;
 					probabilities?: Record<string, number>;
 			  }
 			| undefined;
-
 		const probabilities = whichCandidateAns?.probabilities ?? {};
 		const selectedChoice = whichCandidateAns?.choice;
 
@@ -95,7 +89,6 @@ export class CapabilityResolver {
 				return { id, probability };
 			})
 			.sort((a, b) => b.probability - a.probability);
-
 		return {
 			need,
 			rankedCandidates,
@@ -128,7 +121,6 @@ export class CapabilityResolver {
 				shortlistedCandidates.push(entry);
 			}
 		}
-
 		const cert = await this.steering.requireCertificate(
 			"JEV-008",
 			{
@@ -143,7 +135,6 @@ export class CapabilityResolver {
 			},
 			options,
 		);
-
 		const answers = cert.answers;
 		// A candidate's absolute fit is only what System One answered: an unanswered fit is absent, never 0.
 		const absoluteFits: Record<string, number> = {};
@@ -196,7 +187,6 @@ export class CapabilityResolver {
 				const hasCertLineage =
 					Array.isArray(entry.record.certificate_refs) && entry.record.certificate_refs.length > 0;
 				const hasProof = Boolean(entry.spec.proof?.task_specific_test);
-
 				if (hasValidState && hasArtifact && hasCertLineage && hasProof) {
 					const established: EstablishedCapability = {
 						capabilityId: entry.capabilityId,
@@ -206,7 +196,6 @@ export class CapabilityResolver {
 						record: entry.record,
 						isExisting: true,
 					};
-
 					return {
 						need,
 						shortlistedCandidates,
@@ -218,7 +207,6 @@ export class CapabilityResolver {
 				}
 			}
 		}
-
 		return {
 			need,
 			shortlistedCandidates,

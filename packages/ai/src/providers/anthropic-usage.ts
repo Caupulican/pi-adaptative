@@ -15,12 +15,10 @@ export class AnthropicUsageAccumulator {
 	private providerReportedCost: number | undefined;
 	private outputReported = false;
 	private cacheWriteReported = false;
-
 	constructor(model: Model<"anthropic-messages">, usage: Usage) {
 		this.model = model;
 		this.usage = usage;
 	}
-
 	update(value: unknown): void {
 		if (!isRecord(value)) throw new Error("Invalid Anthropic usage metadata");
 		// Publish only after validation: malformed metadata cannot leave half-updated usage behind.

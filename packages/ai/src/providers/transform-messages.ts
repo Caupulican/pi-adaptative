@@ -52,21 +52,17 @@ export class MessageTransformCursor {
 	private pending: ToolCall[] = [];
 	private answered = new Set<string>();
 	private readonly undo?: (() => void)[];
-
 	constructor(reversible = false) {
 		if (reversible) this.undo = [];
 	}
-
 	get checkpoint(): number {
 		return this.undo?.length ?? 0;
 	}
-
 	rewind(checkpoint: number): void {
 		if (!this.undo || checkpoint < 0 || checkpoint > this.undo.length)
 			throw new RangeError("Invalid transform checkpoint");
 		while (this.undo.length > checkpoint) this.undo.pop()!();
 	}
-
 	private remember(set: Set<string>, id: string): void {
 		if (set.has(id)) return;
 		set.add(id);
@@ -74,7 +70,6 @@ export class MessageTransformCursor {
 			set.delete(id);
 		});
 	}
-
 	private replaceGroup(calls: ToolCall[]): void {
 		const pending = this.pending;
 		const answered = this.answered;
@@ -101,13 +96,11 @@ export class MessageTransformCursor {
 			}
 		}
 	}
-
 	private closeGroup(result: Message[]): void {
 		if (!this.pending.length) return;
 		this.finish(result);
 		this.replaceGroup([]);
 	}
-
 	private normalize<TApi extends Api>(
 		msg: Message,
 		model: Model<TApi>,
@@ -135,7 +128,6 @@ export class MessageTransformCursor {
 				assistantMsg.api === model.api &&
 				(assistantMsg.model === model.id ||
 					(model.api === "google-antigravity" && sameAntigravityGeminiPresetFamily(assistantMsg.model, model.id)));
-
 			const transformedContent = assistantMsg.content.flatMap((block) => {
 				if (block.type === "thinking") {
 					// Redacted thinking is opaque encrypted content, only valid for the same model.
@@ -154,7 +146,6 @@ export class MessageTransformCursor {
 						text: block.thinking,
 					};
 				}
-
 				if (block.type === "text") {
 					if (isSameModel) return block;
 					return {
@@ -162,16 +153,13 @@ export class MessageTransformCursor {
 						text: block.text,
 					};
 				}
-
 				if (block.type === "toolCall") {
 					const toolCall = block as ToolCall;
 					let normalizedToolCall: ToolCall = toolCall;
-
 					if (!isSameModel && toolCall.thoughtSignature) {
 						normalizedToolCall = { ...toolCall };
 						delete (normalizedToolCall as { thoughtSignature?: string }).thoughtSignature;
 					}
-
 					if (!isSameModel && normalizeToolCallId) {
 						const normalizedId = normalizeToolCallId(toolCall.id, model, assistantMsg);
 						if (normalizedId !== toolCall.id) {
@@ -186,13 +174,10 @@ export class MessageTransformCursor {
 							normalizedToolCall = { ...normalizedToolCall, id: normalizedId };
 						}
 					}
-
 					return normalizedToolCall;
 				}
-
 				return block;
 			});
-
 			return {
 				...assistantMsg,
 				content: transformedContent,
@@ -200,12 +185,10 @@ export class MessageTransformCursor {
 		}
 		return msg;
 	}
-
 	appender<TApi extends Api>(model: Model<TApi>, result: Message[], normalizeId?: NormalizeCall<TApi>) {
 		const project = modelImageProjection(model);
 		return (row: Message) => this.append(this.normalize(project ? project(row) : row, model, normalizeId), result);
 	}
-
 	private append(msg: Message, result: Message[]): void {
 		if (msg.role === "assistant") {
 			// If we have pending orphaned tool calls from a previous assistant, insert synthetic results now
@@ -231,7 +214,6 @@ export class MessageTransformCursor {
 			if (toolCalls.length > 0) {
 				this.replaceGroup(toolCalls);
 			}
-
 			result.push(msg);
 		} else if (msg.role === "toolResult") {
 			if (this.dropped.has(msg.toolCallId)) {

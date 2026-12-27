@@ -113,7 +113,6 @@ export function extractInlineChecksum(command: string): string | undefined {
 function classifyPythonAcquisition(command: string): AcquisitionClassification | undefined {
 	const reasons: string[] = [];
 	if (FETCH_TO_SHELL_PATTERN.test(command)) reasons.push("fetch_to_shell");
-
 	const hasArtifactUrl = NETWORK_FETCH_PATTERN.test(command);
 	const hasUrlRetrieve = /\burllib(?:\.request)?\.urlretrieve\s*\(/i.test(command);
 	const hasSubprocessDownload =
@@ -127,7 +126,6 @@ function classifyPythonAcquisition(command: string): AcquisitionClassification |
 		(PYTHON_BINARY_OR_EXEC_SINK_PATTERN.test(command) ||
 			(PYTHON_TEXT_DOWNLOAD_SINK_PATTERN.test(command) &&
 				(PYTHON_CODE_FILE_EXT_PATTERN.test(command) || !PYTHON_DATA_SERIALIZATION_PATTERN.test(command))));
-
 	if (hasArtifactUrl || hasUrlRetrieve || hasSubprocessDownload || hasHttpClientDownload) {
 		reasons.push("network_fetch");
 	}
@@ -166,7 +164,6 @@ export function classifyAcquisition(toolName: string, args: unknown): Acquisitio
 	const command = commandFromToolArgs(args);
 	if (!command) return undefined;
 	if (toolName === "python") return classifyPythonAcquisition(command);
-
 	const reasons: string[] = [];
 	if (FETCH_TO_SHELL_PATTERN.test(command)) reasons.push("fetch_to_shell");
 	if (NETWORK_FETCH_PATTERN.test(command)) reasons.push("network_fetch");
@@ -222,7 +219,6 @@ export async function screenAcquisition(
 	if (!classification) return undefined;
 	const gate = deps.getGate();
 	if (!gate) return undefined;
-
 	const primaryUrl = extractPrimaryDownloadUrl(classification.command);
 	const checksum = extractInlineChecksum(classification.command);
 	const decision = await gate.evaluateAcquisition({
@@ -238,9 +234,7 @@ export async function screenAcquisition(
 		signal,
 	});
 	deps.onDecision?.(decision, classification);
-
 	if (decision.allowed) return undefined;
-
 	if (decision.denied) {
 		return {
 			block: true,
@@ -248,7 +242,6 @@ export async function screenAcquisition(
 			failureCode: "owner_authorization_required",
 		};
 	}
-
 	const resolved = decision.resolvedRoute;
 	const replacement = resolved?.command
 		? ` Run this instead: ${resolved.command}`

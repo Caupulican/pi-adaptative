@@ -14,7 +14,6 @@ function renderPage(options: { title: string; heading: string; message: string; 
 	const heading = escapeHtml(options.heading);
 	const message = escapeHtml(options.message);
 	const details = options.details ? escapeHtml(options.details) : undefined;
-
 	return `<!doctype html>
 <html lang="en">
 <head>

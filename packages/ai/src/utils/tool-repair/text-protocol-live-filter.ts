@@ -50,7 +50,6 @@ export class TextProtocolLiveFilter {
 	private rawLength = 0;
 	private visibleText = "";
 	private completedEnvelopes = 0;
-
 	get visible(): string {
 		return this.visibleText;
 	}
@@ -64,18 +63,15 @@ export class TextProtocolLiveFilter {
 	get holdingPotentialEnvelope(): boolean {
 		return this.closer !== undefined || this.pending.length > 0;
 	}
-
 	advance(delta: string): string {
 		this.rawLength += delta.length;
 		this.consume(delta);
 		return this.visibleText;
 	}
-
 	finish(fullText: string): string {
 		if (fullText.length !== this.rawLength) this.rebuild(fullText);
 		return this.visibleText;
 	}
-
 	private rebuild(fullText: string): void {
 		this.pending = "";
 		this.closer = undefined;
@@ -84,12 +80,10 @@ export class TextProtocolLiveFilter {
 		this.completedEnvelopes = 0;
 		this.consume(fullText);
 	}
-
 	private consume(chunk: string): void {
 		if (chunk.length === 0) return;
 		this.pending += chunk;
 		const visibleParts: string[] = [];
-
 		while (this.pending.length > 0) {
 			if (this.closer !== undefined) {
 				const closerIndex = this.pending.indexOf(this.closer);
@@ -103,7 +97,6 @@ export class TextProtocolLiveFilter {
 				this.completedEnvelopes++;
 				continue;
 			}
-
 			if (!TEXT_PROTOCOL_ENVELOPE_TRIGGER.test(this.pending)) {
 				visibleParts.push(this.pending);
 				this.pending = "";
@@ -121,7 +114,6 @@ export class TextProtocolLiveFilter {
 			this.pending = this.pending.slice(match.index + match.pattern.opener.length);
 			this.closer = match.pattern.closer;
 		}
-
 		if (visibleParts.length > 0) this.visibleText += visibleParts.join("");
 	}
 }

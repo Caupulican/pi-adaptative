@@ -78,7 +78,6 @@ export function prepareAnthropicHistory(
 	if (proof) {
 		for (let i = oldRows; i < rows.length; i++) freezeOwnedJson(rows[i]?.message);
 	}
-
 	return {
 		rows,
 		shared: !!proof,

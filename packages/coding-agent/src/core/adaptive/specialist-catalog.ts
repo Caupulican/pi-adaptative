@@ -19,11 +19,9 @@ export interface SpecialistCatalogEntry {
 export class SpecialistCatalog {
 	private readonly entries = new Map<string, SpecialistCatalogEntry>();
 	private readonly catalogRevision = 1;
-
 	constructor() {
 		this.seedStandardRoles();
 	}
-
 	private seedStandardRoles(): void {
 		const standards: SpecialistCatalogEntry[] = [
 			{
@@ -69,29 +67,23 @@ export class SpecialistCatalog {
 				verifiedOutcomeCount: 10,
 			},
 		];
-
 		for (const entry of standards) {
 			this.entries.set(entry.specialistId, entry);
 		}
 	}
-
 	revision(): number {
 		return this.catalogRevision;
 	}
-
 	listAll(): readonly SpecialistCatalogEntry[] {
 		return Array.from(this.entries.values());
 	}
-
 	get(specialistId: string): SpecialistCatalogEntry | undefined {
 		return this.entries.get(specialistId);
 	}
-
 	searchBySpecialties(specialties: readonly string[]): readonly SpecialistCatalogEntry[] {
 		const targetSet = new Set(specialties.map((s) => s.toLowerCase()));
 		return this.listAll().filter((entry) => entry.specialties.some((s) => targetSet.has(s.toLowerCase())));
 	}
-
 	compactSummary(): readonly Record<string, unknown>[] {
 		return this.listAll().map((entry) => ({
 			id: entry.specialistId,

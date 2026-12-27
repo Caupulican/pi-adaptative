@@ -166,7 +166,6 @@ async function getWebSocketConstructor(): Promise<WebSocketConstructor | null> {
 	) {
 		const m = await dynamicImport("proxy-from-env");
 		const getProxyForUrl = (m as { getProxyForUrl: (url: string | object | URL) => string }).getProxyForUrl;
-
 		_cachedWebsocket = class extends WebSocket {
 			constructor(url: string | URL, options?: string | string[] | Record<string, unknown>) {
 				let _opts: Record<string, unknown> = {};
@@ -175,14 +174,12 @@ async function getWebSocketConstructor(): Promise<WebSocketConstructor | null> {
 				} else {
 					_opts = { ...options };
 				}
-
 				const proxy = getProxyForUrl(url.toString().replace(/^wss:/, "https:").replace(/^ws:/, "http:"));
 				super(url, { ..._opts, ...(proxy ? { proxy } : {}) } as any);
 			}
 		};
 		return _cachedWebsocket;
 	}
-
 	const ctor = (globalThis as { WebSocket?: unknown }).WebSocket;
 	if (typeof ctor !== "function") return null;
 	return ctor as unknown as WebSocketConstructor;
@@ -192,7 +189,6 @@ export class WebSocketCloseError extends Error {
 	readonly code?: number;
 	readonly reason?: string;
 	readonly wasClean?: boolean;
-
 	constructor(message: string, options?: { code?: number; reason?: string; wasClean?: boolean }) {
 		super(message);
 		this.name = "WebSocketCloseError";
@@ -277,22 +273,18 @@ async function connectWebSocket(
 	if (!WebSocketCtor) {
 		throw new Error("WebSocket transport is not available in this runtime");
 	}
-
 	const wsHeaders = headersToRecord(headers);
 	delete wsHeaders["OpenAI-Beta"];
-
 	return new Promise<WebSocketLike>((resolve, reject) => {
 		let settled = false;
 		let timeout: ReturnType<typeof setTimeout> | undefined;
 		let socket: WebSocketLike;
-
 		try {
 			socket = new WebSocketCtor(url, { headers: wsHeaders });
 		} catch (error) {
 			reject(error instanceof Error ? error : new Error(String(error)));
 			return;
 		}
-
 		const cleanup = () => {
 			if (timeout) {
 				clearTimeout(timeout);
@@ -327,12 +319,10 @@ async function connectWebSocket(
 		const onAbort = () => {
 			fail(new Error("Request was aborted"), "aborted");
 		};
-
 		socket.addEventListener("open", onOpen);
 		socket.addEventListener("error", onError);
 		socket.addEventListener("close", onClose);
 		signal?.addEventListener("abort", onAbort);
-
 		if (connectTimeoutMs > 0) {
 			timeout = setTimeout(() => {
 				fail(new Error(`WebSocket connect timeout after ${connectTimeoutMs}ms`), "connect_timeout");
@@ -364,7 +354,6 @@ export async function acquireWebSocket<TContinuation>(
 			release: () => closeWebSocketSilently(socket),
 		};
 	}
-
 	const connectionIdentity = getWebSocketConnectionIdentity(url, headers);
 	const cached = websocketSessionCache.get(sessionId) as CachedWebSocketConnection<TContinuation> | undefined;
 	if (
@@ -403,7 +392,6 @@ export async function acquireWebSocket<TContinuation>(
 			websocketSessionCache.delete(sessionId);
 		}
 	}
-
 	const socket = await connectWebSocket(url, headers, signal, connectTimeoutMs);
 	const current = websocketSessionCache.get(sessionId) as CachedWebSocketConnection<TContinuation> | undefined;
 	if (current && current !== cached && current.connectionIdentity === connectionIdentity) {
@@ -453,7 +441,6 @@ export function extractWebSocketError(event: unknown): Error {
 		if (typeof message === "string" && message.length > 0) {
 			return new Error(message);
 		}
-
 		const nestedError = "error" in event ? (event as { error?: unknown }).error : undefined;
 		if (nestedError instanceof Error && nestedError.message.length > 0) {
 			return nestedError;

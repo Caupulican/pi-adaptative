@@ -127,7 +127,6 @@ export function createProductionAdaptiveRuntimeStack(options: CreateAdaptiveRunt
 	if (!options.modelRegistry) {
 		throw new Error("Production adaptive runtime requires ModelRegistry (PRC-020)");
 	}
-
 	const objectiveRuntime = options.objectiveRuntime;
 	if (
 		typeof objectiveRuntime?.reconcileObjective !== "function" ||
@@ -168,11 +167,9 @@ export function createProductionAdaptiveRuntimeStack(options: CreateAdaptiveRunt
 		reloadStr === "()=>Promise.resolve()" ||
 		reloadStr === "async()=>undefined" ||
 		reloadStr === "()=>undefined";
-
 	if (isReloadNoOp) {
 		throw new Error("Missing or no-op RuntimeUpdateController rejected in production mode (ERC-003)");
 	}
-
 	const stack = assembleAdaptiveRuntimeStack(
 		options,
 		"production-live",
@@ -180,7 +177,6 @@ export function createProductionAdaptiveRuntimeStack(options: CreateAdaptiveRunt
 		taskProfiles,
 		options.charter,
 	);
-
 	const readinessArgs = {
 		systemOneRequired: Boolean(
 			options.persistentPath || options.agentDir || stack.certificateStore.hasDurableBackend(),
@@ -211,7 +207,6 @@ export function createProductionAdaptiveRuntimeStack(options: CreateAdaptiveRunt
 		assemblyReadiness.assertReady(readinessArgs);
 	}
 	stack.readiness.assertReady(readinessArgs);
-
 	return stack;
 }
 
@@ -347,7 +342,6 @@ function assembleAdaptiveRuntimeStack(
 			provenance,
 			mode: options.mode,
 		});
-
 	return {
 		provenance,
 		steeringPlane,
@@ -382,14 +376,12 @@ export function createTestAdaptiveRuntimeStack(options: CreateAdaptiveRuntimeSta
 			models: [],
 		}),
 	};
-
 	const charter =
 		options.charter ??
 		compileExecutionCharter({
 			objectiveId: "test-objective",
 			prompt: "Perform safe scoped execution",
 		});
-
 	const capabilityBuilder = options.capabilityBuilder ?? {
 		build: async (spec) => ({
 			capabilityId: spec.capability_id,
@@ -398,11 +390,9 @@ export function createTestAdaptiveRuntimeStack(options: CreateAdaptiveRuntimeSta
 			digest: "cap-digest-test",
 		}),
 	};
-
 	const contractFactory: WorkerExecutionContractFactory = options.contractFactory ?? {
 		createContract: (request) => ({ schemaVersion: 1, profileId: request.profileId, authority: request.authority }),
 	};
-
 	return assembleAdaptiveRuntimeStack(
 		{
 			...options,

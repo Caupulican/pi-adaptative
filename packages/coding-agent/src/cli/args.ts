@@ -107,10 +107,8 @@ export function parseArgs(args: string[]): Args {
 		unknownFlags: new Map(),
 		diagnostics: [],
 	};
-
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i];
-
 		if (arg === "--") {
 			for (let j = i + 1; j < args.length; j++) {
 				const restArg = args[j];
@@ -298,7 +296,6 @@ export function parseArgs(args: string[]): Args {
 			result.messages.push(arg);
 		}
 	}
-
 	return result;
 }
 
@@ -397,57 +394,40 @@ Extensions can register additional flags (e.g., --plan from plan-mode extension)
 ${chalk.bold("Examples:")}
   # Interactive mode
   ${APP_NAME}
-
   # Interactive mode with initial prompt
   ${APP_NAME} "List all .ts files in src/"
-
   # Include files in initial message
   ${APP_NAME} @prompt.md @image.png "What color is the sky?"
-
   # Non-interactive mode (process and exit)
   ${APP_NAME} -p "List all .ts files in src/"
   # (exit code 1 when the last turn failed or was cut off at the output limit)
   # (piped standard input is read to its end: a launcher that leaves it open redirects it from /dev/null)
-
   # Multiple messages (interactive)
   ${APP_NAME} "Read package.json" "What dependencies do we have?"
-
   # Continue previous session
   ${APP_NAME} --continue "What did we discuss?"
-
   # Start a named session
   ${APP_NAME} --name "Refactor auth module"
-
   # Use different model
   ${APP_NAME} --provider openai --model gpt-4o-mini "Help me refactor this code"
-
   # Use a provider's default model
   ${APP_NAME} --provider openai-codex "Use my ChatGPT subscription"
-
   # Use model with provider prefix (no --provider needed)
   ${APP_NAME} --model openai/gpt-4o "Help me refactor this code"
-
   # Use model with thinking level shorthand
   ${APP_NAME} --model sonnet:high "Solve this complex problem"
-
   # Limit model cycling to specific models
   ${APP_NAME} --models claude-sonnet,claude-haiku,gpt-4o
-
   # Limit to a specific provider with glob pattern
   ${APP_NAME} --models "github-copilot/*"
-
   # Cycle models with fixed thinking levels
   ${APP_NAME} --models sonnet:high,haiku:low
-
   # Start with a specific thinking level
   ${APP_NAME} --thinking high "Solve this complex problem"
-
   # Read-only mode (no file modifications possible)
   ${APP_NAME} --tools read,grep,find,ls -p "Review the code in src/"
-
   # Disable one tool while keeping the rest available
   ${APP_NAME} --exclude-tools ask_question
-
   # Export a session file to HTML
   ${APP_NAME} --export ~/${CONFIG_DIR_NAME}/agent/sessions/--path--/session.jsonl
   ${APP_NAME} --export session.jsonl output.html

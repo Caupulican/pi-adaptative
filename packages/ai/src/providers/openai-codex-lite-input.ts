@@ -25,14 +25,12 @@ export function withCodexLitePreamble(messages: ResponseInput, preamble: Respons
 
 export function groupCodexResponsesLiteTools(tools: Tool[]): Tool[] {
 	if (tools.length === 0) return [];
-
 	const functions: NamespaceTool.Function[] = tools.map((tool) => {
 		if (tool.type !== "function") {
 			throw new Error(`Unsupported Responses Lite tool type: ${tool.type}`);
 		}
 		return tool;
 	});
-
 	return [
 		{
 			type: "namespace",

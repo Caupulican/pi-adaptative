@@ -566,7 +566,6 @@ export const openaiCodexOAuthProvider: OAuthProviderInterface = {
 	name: "ChatGPT Plus/Pro (Codex Subscription)",
 	isSubscription: true,
 	usesCallbackServer: true,
-
 	async login(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials> {
 		const loginMethod = await awaitAuthorizationInput(
 			() =>
@@ -599,15 +598,12 @@ export const openaiCodexOAuthProvider: OAuthProviderInterface = {
 			signal: callbacks.signal,
 		});
 	},
-
 	async refreshToken(credentials: OAuthCredentials): Promise<OAuthCredentials> {
 		return refreshOpenAICodexToken(credentials.refresh, credentials);
 	},
-
 	getApiKey(credentials: OAuthCredentials): string {
 		return credentials.access;
 	},
-
 	getRequestHeaders(credentials: OAuthCredentials): Record<string, string> | undefined {
 		return credentials.chatgptAccountIsFedramp === true ? { [OPENAI_CODEX_FEDRAMP_HEADER]: "true" } : undefined;
 	},

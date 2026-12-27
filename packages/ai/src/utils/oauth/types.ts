@@ -115,7 +115,6 @@ export interface OAuthProviderInterface {
 
 	/** Convert credentials to API key string for the provider */
 	getApiKey(credentials: OAuthCredentials): string;
-
 	getRequestHeaders?(credentials: OAuthCredentials): Record<string, string> | undefined;
 
 	/** Project validated, non-secret provider state into one frozen request. */

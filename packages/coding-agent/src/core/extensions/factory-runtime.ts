@@ -24,6 +24,7 @@ import type {
 	MessageRenderer,
 	ProviderConfig,
 	RegisteredCommand,
+	RegisteredTool,
 	ToolDefinition,
 } from "./types.ts";
 
@@ -182,6 +183,7 @@ function createExtensionAPI(
 	cwd: string,
 	eventBus: EventBus,
 	agentDir: string,
+	stagedTools?: Map<string, RegisteredTool>,
 ): ExtensionAPI {
 	const generationAbort = new AbortController();
 	// This host-owned disposer is registered before the factory receives the API, so generation
@@ -252,7 +254,12 @@ function createExtensionAPI(
 			}
 			assertExtensionToolName(tool.name);
 			assertSessionIdentityDeclaration(tool);
-			extension.tools.set(tool.name, { definition: tool, sourceInfo: extension.sourceInfo });
+			const registered: RegisteredTool = { definition: tool, sourceInfo: extension.sourceInfo };
+			if (stagedTools) {
+				stagedTools.set(tool.name, registered);
+				return;
+			}
+			extension.tools.set(tool.name, registered);
 			runtime.refreshTools();
 		},
 		registerCommand(name: string, options: Omit<RegisteredCommand, "name" | "sourceInfo">): void {
@@ -453,8 +460,9 @@ function createFactoryAPI(
 	eventBus: EventBus,
 	agentDir: string,
 	toolOnly: readonly string[] | undefined,
+	stagedTools?: Map<string, RegisteredTool>,
 ): ExtensionAPI {
-	const api = createExtensionAPI(extension, runtime, cwd, eventBus, agentDir);
+	const api = createExtensionAPI(extension, runtime, cwd, eventBus, agentDir, stagedTools);
 	if (toolOnly === undefined) return api;
 	try {
 		return createToolOnlyExtensionAPI(api, extension, toolOnly);
@@ -479,20 +487,31 @@ export async function runExtensionFactory(
 		toolOnly,
 	}: { factoryTimeoutMs?: number; toolOnly?: readonly string[] } = {},
 ): Promise<void> {
+	const stagedTools = extension.lazy ? new Map<string, RegisteredTool>() : undefined;
+	const wasLazyLoaded = Boolean(extension.lazy?.loaded);
 	const snapshot = snapshotExtensionLoadRuntime(runtime, extension);
 	runtime.loadingGenerationOwners?.add(extension.disposers);
 	try {
-		const api = createFactoryAPI(extension, runtime, cwd, eventBus, agentDir, toolOnly);
+		const api = createFactoryAPI(extension, runtime, cwd, eventBus, agentDir, toolOnly, stagedTools);
 		const completion = Promise.resolve().then(() => factory(api));
 		if (!(await runSettlesWithin(completion, Math.max(0, timeoutMs))))
 			throw new ExtensionFactoryTimeoutError(`Extension factory timed out after ${timeoutMs}ms`);
 		await completion;
+		if (stagedTools) {
+			if (isExtensionGenerationInactive(extension)) {
+				throw new Error(`Extension generation is no longer active: ${extension.path}`);
+			}
+			for (const [name, registered] of stagedTools) extension.tools.set(name, registered);
+			if (extension.lazy) extension.lazy.loaded = true;
+			runtime.refreshTools?.();
+		}
 	} catch (error) {
 		// A lazy factory may retry an ordinary failure. A timed-out factory can still be running.
 		await disposeExtensionEventSubscriptions([extension], {
 			deactivate: !extension.lazy || error instanceof ExtensionFactoryTimeoutError,
 		});
 		restoreExtensionLoadRuntime(runtime, extension, snapshot);
+		if (extension.lazy) extension.lazy.loaded = wasLazyLoaded;
 		if (!extension.lazy) runtime.refreshTools?.();
 		throw error;
 	} finally {

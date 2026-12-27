@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import {
 	chmodSync,
 	cpSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -3905,12 +3906,35 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 		expect(splitRuleFrontmatter(header).invalidScope).toBe(true);
 		expect(compileRulesFromText(header, ".pi/rules/yaml-nested-block.md")).toEqual([]);
 	}
+	for (const [doc, expected] of [
+		[
+			'---\nnotes:\n- - ["a", "b"]\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n',
+			['- ["a", "b"]', "Active rule"],
+		],
+		['---\nnotes:\n- - "done"\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n', ['- "done"', "Active rule"]],
+	] as const) {
+		expect(splitRuleFrontmatter(doc).invalidScope).toBeUndefined();
+		expect(compileRulesFromText(doc, ".pi/rules/yaml-nested-block-active.md").map((r) => r.text)).toEqual(expected);
+	}
+
+	// Codex R23 #11: explicit YAML mapping keys (`?`) declaring scope names fail closed.
+	for (const header of [
+		"---\n? paths\n: src/**\n- Never use inline import\n",
+		'---\n? "paths"\n: src/**\n- Never use inline import\n',
+		"---\n? 'globs'\n: src/**\n- Never use inline import\n",
+		"---\n? paths\n\n# comment\n: src/**\n- Never use inline import\n",
+		"---\n? !!str paths\n: src/**\n- Never use inline import\n",
+		"---\n- ? paths\n  : src/**\n- Never use inline import\n",
+	]) {
+		expect(splitRuleFrontmatter(header).invalidScope).toBe(true);
+		expect(compileRulesFromText(header, ".pi/rules/yaml-explicit-key.md")).toEqual([]);
+	}
 	for (const doc of [
-		'---\nnotes:\n- - ["a", "b"]\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n',
-		'---\nnotes:\n- - "done"\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n',
+		"---\n? notes\n: src/**\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n",
+		"---\n? paths\n```yaml\n: src/**\n```\n- Active rule\n",
 	]) {
 		expect(splitRuleFrontmatter(doc).invalidScope).toBeUndefined();
-		expect(compileRulesFromText(doc, ".pi/rules/yaml-nested-block-active.md").map((r) => r.text)).toEqual([
+		expect(compileRulesFromText(doc, ".pi/rules/yaml-explicit-key-active.md").map((r) => r.text)).toEqual([
 			"Active rule",
 		]);
 	}
@@ -4239,6 +4263,19 @@ it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution"
 	expect(r22PredicateUnaccounted.failures.some((f) => f.id === "account_suppression_unaccounted:other/my")).toBe(true);
 	expect(r22PredicateUnaccounted.failures.some((f) => f.id === "account_suppression_unaccounted:src/Dockerfile")).toBe(
 		true,
+	);
+
+	// Codex R23 Later: clause predicate lookahead over spaced relative filenames without stealing unrelated suffixes.
+	expect(resolveClaimedPaths("./other/this is fine.ts suppresses a warning", ["src/fine.ts"])).toEqual(new Set());
+	expect(
+		resolveClaimedPaths("./other/this is fine.ts suppresses a warning", ["other/this is fine.ts", "src/fine.ts"]),
+	).toEqual(new Set(["other/this is fine.ts"]));
+	expect(
+		resolveClaimedPaths("./other/my disabled foo is fine.ts suppresses a warning", ["other/my", "src/fine.ts"]),
+	).toEqual(new Set());
+	expect(resolveClaimedPaths("./other/this is fine.ts", ["src/fine.ts"])).toEqual(new Set(["src/fine.ts"]));
+	expect(resolveClaimedPaths("./other/this is fine.ts, which suppresses a warning", ["src/fine.ts"])).toEqual(
+		new Set(["src/fine.ts"]),
 	);
 });
 
@@ -5374,7 +5411,7 @@ it("closes R20 #1 and R22 #2 branch/pushurl drift and final beforeWrite abort (5
 				expect(() => runGit(bareA, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
 				expect(() => runGit(bareB, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
 			} finally {
-				runGit(repo, "tag", "-f", "-m", "r20 tag", "v-r20-drift", nextSha);
+				runGit(repo, "update-ref", "--no-deref", "refs/tags/v-r20-drift", driftTagObj);
 			}
 			// pushTag: mutate remote.origin.pushurl on call #2 and return normally -> rejected with tag_push_upstream_drift.
 			try {
@@ -5438,6 +5475,23 @@ it("closes R20 #1 and R22 #2 branch/pushurl drift and final beforeWrite abort (5
 			expect(createTagBeforeWriteCalls).toBe(2);
 			expect(createTagAuthorityCalls).toBe(3);
 			expect(() => runGit(repo, "rev-parse", "--verify", "refs/tags/v-r22-auth")).toThrow();
+
+			// Codex R23 #3: tag() flipping tag.gpgSign=true on final beforeWrite (#2) fails closed and creates no ref.
+			try {
+				let signFlipCalls = 0;
+				const signFlipErr = await repoDelivery
+					.tag("v-r23-sign-flip", undefined, nextSha, () => {
+						signFlipCalls += 1;
+						if (signFlipCalls === 2) runGit(repo, "config", "--local", "tag.gpgSign", "true");
+					})
+					.catch((error: unknown) => error);
+				expect(signFlipErr).toBeInstanceOf(CandidateChangedBeforeDispatch);
+				expect((signFlipErr as Error).message).toBe("tag_signing_policy_changed");
+				expect(signFlipCalls).toBe(2);
+				expect(() => runGit(repo, "rev-parse", "--verify", "refs/tags/v-r23-sign-flip")).toThrow();
+			} finally {
+				unsetConfig("tag.gpgSign");
+			}
 
 			// commit: callback mutations and real pre-commit hooks.
 			const makeCommitRepo = (name: string) => {
@@ -5527,14 +5581,221 @@ it("closes R20 #1 and R22 #2 branch/pushurl drift and final beforeWrite abort (5
 				expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(otherSha);
 			}
 
+			// Codex R23 #1: same-parent branch switch on assertAuthority call #3 rejects and leaves both branches at parent.
+			{
+				const { commitRepo, adapter } = makeCommitRepo("commit-auth-switch-branch");
+				const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+				let authCalls = 0;
+				const switchErr = await adapter
+					.commit({
+						paths: ["owned.txt"],
+						approvedParent: approved.parent,
+						approvedTreeOid: approved.tree,
+						assertAuthority: () => {
+							authCalls += 1;
+							if (authCalls === 3) runGit(commitRepo, "checkout", "-b", "sibling", approved.parent);
+						},
+					})
+					.catch((error: unknown) => error);
+				expect(switchErr).toBeInstanceOf(CandidateChangedBeforeDispatch);
+				expect((switchErr as Error).message).toBe("commit_parent_mismatch");
+				expect(authCalls).toBe(3);
+				expect(runGit(commitRepo, "rev-parse", "refs/heads/main").trim()).toBe(approved.parent);
+				expect(runGit(commitRepo, "rev-parse", "refs/heads/sibling").trim()).toBe(approved.parent);
+			}
+
+			// Codex R23 #1: detached HEAD admission advances detached HEAD without moving main.
+			{
+				const commitRepo = join(dir, "commit-detached-head");
+				mkdirSync(commitRepo, { recursive: true });
+				runGit(commitRepo, "init");
+				configureRepoLocalGit(commitRepo);
+				runGit(commitRepo, "checkout", "-B", "main");
+				writeFileSync(join(commitRepo, "owned.txt"), "initial\n", "utf-8");
+				runGit(commitRepo, "add", "owned.txt");
+				runGit(commitRepo, "commit", "-m", "initial");
+				const initialHead = runGit(commitRepo, "rev-parse", "HEAD").trim();
+				runGit(commitRepo, "checkout", "--detach", initialHead);
+				const adapter = createRepoGitDelivery(commitRepo);
+				writeFileSync(join(commitRepo, "owned.txt"), "certified\n", "utf-8");
+				const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+				const committed = await adapter.commit({
+					paths: ["owned.txt"],
+					approvedParent: approved.parent,
+					approvedTreeOid: approved.tree,
+				});
+				expect(committed?.sha).toBeTruthy();
+				expect(committed?.sha).not.toBe(initialHead);
+				expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(committed?.sha);
+				expect(runGit(commitRepo, "rev-parse", "refs/heads/main").trim()).toBe(initialHead);
+				expect(() => runGit(commitRepo, "symbolic-ref", "--quiet", "HEAD")).toThrow();
+			}
+
+			// Codex R23 #2: unrelated staged baseline file remains staged after commit() on owned.txt.
+			{
+				const commitRepo = join(dir, "commit-index-baseline");
+				mkdirSync(commitRepo, { recursive: true });
+				runGit(commitRepo, "init");
+				configureRepoLocalGit(commitRepo);
+				runGit(commitRepo, "checkout", "-B", "main");
+				writeFileSync(join(commitRepo, "owned.txt"), "initial\n", "utf-8");
+				runGit(commitRepo, "add", "owned.txt");
+				runGit(commitRepo, "commit", "-m", "initial");
+				writeFileSync(join(commitRepo, "baseline.txt"), "baseline-staged\n", "utf-8");
+				runGit(commitRepo, "add", "baseline.txt");
+				const adapter = createRepoGitDelivery(commitRepo);
+				writeFileSync(join(commitRepo, "owned.txt"), "certified\n", "utf-8");
+				const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+				const committed = await adapter.commit({
+					paths: ["owned.txt"],
+					approvedParent: approved.parent,
+					approvedTreeOid: approved.tree,
+				});
+				expect(committed?.sha).toBeTruthy();
+				expect(runGit(commitRepo, "show", "HEAD:owned.txt")).toBe("certified\n");
+				expect(runGit(commitRepo, "ls-tree", "--name-only", "HEAD").trim().split("\n")).toEqual(["owned.txt"]);
+				expect(runGit(commitRepo, "diff", "--cached", "--name-only").trim()).toBe("baseline.txt");
+				expect(runGit(commitRepo, "show", ":baseline.txt")).toBe("baseline-staged\n");
+			}
+
+			// Codex R23 #2: concurrent staging of owned.txt on assertAuthority call #2 rejects without clobbering index.
+			{
+				const { commitRepo, initialHead, adapter } = makeCommitRepo("commit-index-race");
+				const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+				let authCalls = 0;
+				const indexErr = await adapter
+					.commit({
+						paths: ["owned.txt"],
+						approvedParent: approved.parent,
+						approvedTreeOid: approved.tree,
+						assertAuthority: () => {
+							authCalls += 1;
+							if (authCalls === 2) runGit(commitRepo, "add", "owned.txt");
+						},
+					})
+					.catch((error: unknown) => error);
+				expect(indexErr).toBeInstanceOf(CandidateChangedBeforeDispatch);
+				expect((indexErr as Error).message).toBe("index_changed_before_commit");
+				expect(authCalls).toBe(2);
+				expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
+				expect(runGit(commitRepo, "show", ":owned.txt")).toBe("certified\n");
+			}
+
+			// Codex R23 #2: pre-existing .git/index.lock rejects with index_locked and preserves the lockfile.
+			{
+				const { commitRepo, initialHead, adapter } = makeCommitRepo("commit-index-locked");
+				const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+				const lockPath = join(commitRepo, ".git", "index.lock");
+				writeFileSync(lockPath, "held\n", "utf-8");
+				try {
+					const lockErr = await adapter
+						.commit({
+							paths: ["owned.txt"],
+							approvedParent: approved.parent,
+							approvedTreeOid: approved.tree,
+						})
+						.catch((error: unknown) => error);
+					expect(lockErr).toBeInstanceOf(CandidateChangedBeforeDispatch);
+					expect((lockErr as Error).message).toBe("index_locked");
+					expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
+					expect(existsSync(lockPath)).toBe(true);
+					expect(readFileSync(lockPath, "utf-8")).toBe("held\n");
+				} finally {
+					rmSync(lockPath, { force: true });
+				}
+			}
+
+			// Codex R23 #3: config.worktree symlink/oversize and includeIf/relative-include parity checks fail closed.
+			{
+				const { commitRepo, initialHead, adapter } = makeCommitRepo("commit-config-parity");
+				const wtConfigPath = join(commitRepo, ".git", "config.worktree");
+				const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+
+				if (process.platform !== "win32") {
+					const wtTarget = join(dir, "wt-cfg-target");
+					writeFileSync(wtTarget, "", "utf-8");
+					symlinkSync(wtTarget, wtConfigPath);
+					try {
+						await expect(
+							adapter.commit({
+								paths: ["owned.txt"],
+								approvedParent: approved.parent,
+								approvedTreeOid: approved.tree,
+							}),
+						).rejects.toThrow("worktree_config_unsafe");
+						expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
+					} finally {
+						rmSync(wtConfigPath, { force: true });
+					}
+				}
+
+				writeFileSync(wtConfigPath, "#".repeat(65_537), "utf-8");
+				try {
+					await expect(
+						adapter.commit({
+							paths: ["owned.txt"],
+							approvedParent: approved.parent,
+							approvedTreeOid: approved.tree,
+						}),
+					).rejects.toThrow("worktree_config_unsafe");
+					expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
+				} finally {
+					rmSync(wtConfigPath, { force: true });
+				}
+
+				const onBranchCfg = join(dir, "onbranch.gitconfig");
+				writeFileSync(onBranchCfg, "[commit]\n\tgpgSign = true\n", "utf-8");
+				runGit(commitRepo, "config", "--local", "includeIf.onbranch:main.path", onBranchCfg);
+				try {
+					await expect(
+						adapter.commit({
+							paths: ["owned.txt"],
+							approvedParent: approved.parent,
+							approvedTreeOid: approved.tree,
+						}),
+					).rejects.toThrow("commit_config_mismatch");
+					expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
+				} finally {
+					try {
+						runGit(commitRepo, "config", "--local", "--unset-all", "includeIf.onbranch:main.path");
+					} catch {}
+				}
+
+				const relCfgPath = join(commitRepo, ".git", "rel.gitconfig");
+				writeFileSync(relCfgPath, "[user]\n\tname = Relative Config\n", "utf-8");
+				writeFileSync(wtConfigPath, "[include]\n\tpath = rel.gitconfig\n", "utf-8");
+				runGit(commitRepo, "config", "--local", "core.repositoryformatversion", "1");
+				runGit(commitRepo, "config", "--local", "extensions.worktreeConfig", "true");
+				try {
+					await expect(
+						adapter.commit({
+							paths: ["owned.txt"],
+							approvedParent: approved.parent,
+							approvedTreeOid: approved.tree,
+						}),
+					).rejects.toThrow("commit_config_mismatch");
+					expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
+				} finally {
+					rmSync(wtConfigPath, { force: true });
+					rmSync(relCfgPath, { force: true });
+					try {
+						runGit(commitRepo, "config", "--local", "--unset-all", "extensions.worktreeConfig");
+					} catch {}
+					runGit(commitRepo, "config", "--local", "core.repositoryformatversion", "0");
+				}
+			}
+
 			// commit: real pre-commit hook tests (POSIX-only shell hooks).
 			if (process.platform !== "win32") {
 				const { commitRepo, initialHead, adapter } = makeCommitRepo("commit-hooks");
+				runGit(commitRepo, "config", "--local", "--unset-all", "core.hooksPath");
 				const hooksDir = join(commitRepo, ".git", "hooks");
 				const hookPath = join(hooksDir, "pre-commit");
+				const markerPath = join(commitRepo, ".git", "hook-ran-exit1");
+				const injectedPath = join(commitRepo, "hook-added.txt");
 				const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
 				try {
-					writeFileSync(hookPath, "#!/bin/sh\nexit 1\n", "utf-8");
+					writeFileSync(hookPath, `#!/bin/sh\ntouch "${markerPath}"\nexit 1\n`, "utf-8");
 					chmodSync(hookPath, 0o755);
 					await expect(
 						adapter.commit({
@@ -5543,21 +5804,28 @@ it("closes R20 #1 and R22 #2 branch/pushurl drift and final beforeWrite abort (5
 							approvedTreeOid: approved.tree,
 						}),
 					).rejects.toThrow();
+					expect(existsSync(markerPath)).toBe(true);
 					expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
 
-					writeFileSync(join(commitRepo, "hook-added.txt"), "injected\n", "utf-8");
-					writeFileSync(hookPath, "#!/bin/sh\ngit add hook-added.txt\n", "utf-8");
+					writeFileSync(
+						hookPath,
+						"#!/bin/sh\nprintf 'injected\\n' > hook-added.txt\ngit add hook-added.txt\n",
+						"utf-8",
+					);
 					chmodSync(hookPath, 0o755);
-					// delivery-proof.ts writeBoundCommit throws Error("candidate_tree_mismatch") (not CandidateChangedBeforeDispatch) before update-ref.
-					await expect(
-						adapter.commit({
-							paths: ["owned.txt"],
-							approvedParent: approved.parent,
-							approvedTreeOid: approved.tree,
-						}),
-					).rejects.toThrow("candidate_tree_mismatch");
-					expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
-					rmSync(join(commitRepo, "hook-added.txt"), { force: true });
+					try {
+						// delivery-bound-commit.ts writeBoundCommit throws Error("candidate_tree_mismatch") (not CandidateChangedBeforeDispatch) before update-ref.
+						await expect(
+							adapter.commit({
+								paths: ["owned.txt"],
+								approvedParent: approved.parent,
+								approvedTreeOid: approved.tree,
+							}),
+						).rejects.toThrow("candidate_tree_mismatch");
+						expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
+					} finally {
+						rmSync(injectedPath, { force: true });
+					}
 
 					const { writeNodeFakeGpg } = createNodeFakeGpgHelper(dir, commitRepo, runGit);
 					const fakeGpg = writeNodeFakeGpg("r22-commit-gpg", "");
@@ -6181,6 +6449,53 @@ it("closes R21 #1 and R22 #3/#11 bare-repo inode swaps, symlink dot-dot resoluti
 						"session",
 					),
 				).toContain("invalid or unreadable");
+			}
+
+			// Codex R23 #4 (POSIX): trailing-space gitdir/commondir pointers stay distinct and leading extra spaces fail closed.
+			if (process.platform !== "win32") {
+				const tsWork = join(dir, "trailing-space-gitdir");
+				const adminNoSpace = join(tsWork, "admin");
+				const adminWithSpace = join(tsWork, "admin ");
+				const commonNoSpace = join(tsWork, "common");
+				const commonWithSpace = join(tsWork, "common ");
+				mkdirSync(adminNoSpace, { recursive: true });
+				mkdirSync(adminWithSpace, { recursive: true });
+				mkdirSync(commonNoSpace, { recursive: true });
+				mkdirSync(commonWithSpace, { recursive: true });
+				runGit(commonNoSpace, "init", "--bare");
+				runGit(commonWithSpace, "init", "--bare");
+				writeFileSync(join(adminNoSpace, "HEAD"), "ref: refs/heads/main\n", "utf-8");
+				writeFileSync(join(adminNoSpace, "commondir"), "../common\n", "utf-8");
+				writeFileSync(join(adminWithSpace, "HEAD"), "ref: refs/heads/main\n", "utf-8");
+				writeFileSync(join(adminWithSpace, "commondir"), "../common \n", "utf-8");
+				writeFileSync(join(tsWork, ".git"), "gitdir: admin \n", "utf-8");
+
+				const canonicalWork = realpathSync.native(tsWork);
+				const canonicalAdminSpace = realpathSync.native(adminWithSpace);
+				const canonicalAdminNoSpace = realpathSync.native(adminNoSpace);
+				const canonicalCommonSpace = realpathSync.native(commonWithSpace);
+				const canonicalCommonNoSpace = realpathSync.native(commonNoSpace);
+				expect(resolvePhysicalDeliveryRoot(tsWork)).toEqual({
+					root: canonicalWork,
+					valid: true,
+					gitDir: canonicalAdminSpace,
+				});
+				expect(realpathSync.native(readCommonGitDir(adminWithSpace)!)).toBe(canonicalCommonSpace);
+				const tsGitPaths = findRepositoryGitPaths(tsWork);
+				expect(tsGitPaths?.gitDirs).toContain(canonicalAdminSpace);
+				expect(tsGitPaths?.gitDirs).toContain(canonicalCommonSpace);
+				expect(tsGitPaths?.gitDirs).not.toContain(canonicalAdminNoSpace);
+				expect(tsGitPaths?.gitDirs).not.toContain(canonicalCommonNoSpace);
+
+				const leadSpaceWork = join(dir, "leading-space-gitdir");
+				const leadSpaceAdmin = join(leadSpaceWork, "admin");
+				mkdirSync(leadSpaceAdmin, { recursive: true });
+				writeFileSync(join(leadSpaceAdmin, "HEAD"), "ref: refs/heads/main\n", "utf-8");
+				writeFileSync(join(leadSpaceWork, ".git"), "gitdir:  admin\n", "utf-8");
+				expect(resolvePhysicalDeliveryRoot(leadSpaceWork).valid).toBe(false);
+				expect(findRepositoryGitPaths(leadSpaceWork)?.gitDirs ?? []).not.toContain(
+					realpathSync.native(leadSpaceAdmin),
+				);
 			}
 		});
 	} finally {

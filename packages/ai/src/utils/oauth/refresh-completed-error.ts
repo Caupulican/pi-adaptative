@@ -9,14 +9,12 @@ import type { OAuthCredentials } from "./types.ts";
 export class OAuthRefreshCompletedError extends Error {
 	readonly providerId: string;
 	#credentials: OAuthCredentials;
-
 	constructor(providerId: string, credentials: OAuthCredentials, cause: unknown) {
 		super(`OAuth refresh for ${providerId} completed, but account discovery failed`, { cause });
 		this.name = "OAuthRefreshCompletedError";
 		this.providerId = providerId;
 		this.#credentials = structuredClone(credentials);
 	}
-
 	get credentials(): OAuthCredentials {
 		return structuredClone(this.#credentials);
 	}

@@ -114,6 +114,7 @@ export interface ResourceReloadOptions {
 	deferExtensionDispose?: boolean;
 	/** Skip settings reload when the caller already loaded the target generation. */
 	skipSettingsReload?: boolean;
+	getExtensionAdmissionDenial?: (path: string, scope?: PathMetadata["scope"]) => string | undefined;
 }
 
 export interface ReconcilableExtensionCandidate {
@@ -1158,6 +1159,8 @@ export class DefaultResourceLoader implements ResourceLoader {
 			const cliEnabledSet = new Set(cliEnabledExtensions.map((entry) => canonicalizePath(entry)));
 			const admissionErrors: Array<{ path: string; error: string }> = [];
 			const admittedExtensionPaths: ExtensionLoadSpec[] = [];
+			const deny = (p: string, s?: PathMetadata["scope"]) =>
+				options.getExtensionAdmissionDenial?.(p, s) ?? extensionDenial(this, p, s);
 			for (const { path: entry, metadata } of candidates) {
 				if (workerCeiling && !isWorkerAdmittedExtensionPath(entry, workerGrantedExtensionPaths)) continue;
 				const toolOnly = workerCeiling ? this.workerToolOnlyGrant(entry) : undefined;
@@ -1165,13 +1168,13 @@ export class DefaultResourceLoader implements ResourceLoader {
 					admissionErrors.push({ path: entry, error: WORKER_EMPTY_TOOL_GRANT_MESSAGE });
 					continue;
 				}
-				const denial = extensionDenial(this, entry, metadata?.scope);
+				const denial = deny(entry, metadata?.scope);
 				if (denial !== undefined) {
 					if (cliEnabledSet.has(canonicalizePath(entry))) admissionErrors.push({ path: entry, error: denial });
 					continue;
 				}
 				const assertAdmitted = () => {
-					const reason = extensionDenial(this, entry, metadata?.scope);
+					const reason = deny(entry, metadata?.scope);
 					if (reason !== undefined) throw new Error(reason);
 				};
 				admittedExtensionPaths.push({ path: entry, ...(toolOnly ? { toolOnly } : {}), assertAdmitted });

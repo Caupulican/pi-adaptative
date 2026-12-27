@@ -229,7 +229,6 @@ export async function getOAuthApiKey(
 ): Promise<{ newCredentials: OAuthCredentials; apiKey: string } | null> {
 	const provider = resolveOAuthProvider(providerOrId);
 	const providerId = provider.id;
-
 	let creds = credentials[providerId];
 	if (!creds) {
 		return null;
@@ -254,7 +253,6 @@ export async function getOAuthApiKey(
 			creds = fallback;
 		}
 	}
-
 	const apiKey = provider.getApiKey(creds);
 	return { newCredentials: creds, apiKey };
 }

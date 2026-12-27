@@ -112,7 +112,6 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses", OpenAIRes
 	// Start async processing
 	(async () => {
 		const output = createAssistantMessage(model);
-
 		try {
 			if (missingCatalogModelId) {
 				throw new Error(`The model catalog has no xai model "${missingCatalogModelId}" for this service tier`);
@@ -162,7 +161,6 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses", OpenAIRes
 			);
 			if (model.provider === "xai") appendXaiResponseDiagnostics(output, response.headers);
 			await beginAssistantResponseStream(stream, output, response, model, options?.onResponse);
-
 			await processResponsesStream(openaiStream, output, stream, model, {
 				toolNameMap,
 				serviceTier: options?.serviceTier,
@@ -171,7 +169,6 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses", OpenAIRes
 						? undefined
 						: (usage, serviceTier) => applyOpenAIServiceTierPricing(usage, serviceTier, model),
 			});
-
 			completeAssistantStream(stream, output, options?.signal);
 		} catch (error) {
 			terminateAssistantStreamWithError(stream, output, options?.signal, error, {
@@ -181,7 +178,6 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses", OpenAIRes
 			});
 		}
 	})();
-
 	return stream;
 };
 
@@ -192,7 +188,6 @@ export const streamSimpleOpenAIResponses: StreamFunction<"openai-responses", Sim
 ): AssistantMessageEventStream => {
 	const { base, clampedReasoning } = buildClampedSimpleOptions(model, options, model.defaultThinkingLevel);
 	const reasoningEffort = clampedReasoning === "off" || clampedReasoning === "persistent" ? "none" : clampedReasoning;
-
 	return streamOpenAIResponses(
 		model,
 		context,
@@ -244,7 +239,6 @@ function buildParams(
 		...(tools ? { tools } : {}),
 		...(options?.toolChoice !== undefined ? { tool_choice: options.toolChoice } : {}),
 	};
-
 	if (model.reasoning && compat.supportsReasoningEffort) {
 		if (
 			options?.reasoningEffort ||
@@ -287,6 +281,5 @@ function buildParams(
 	if (model.samplingParams) {
 		Object.assign(params, model.samplingParams);
 	}
-
 	return { params, toolNameMap };
 }

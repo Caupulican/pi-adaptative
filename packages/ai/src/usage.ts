@@ -51,7 +51,6 @@ export function calculateCost(
 	usage.cost.output = (effectiveCost.output / 1000000) * usage.output;
 	usage.cost.cacheRead = (effectiveCost.cacheRead / 1000000) * usage.cacheRead;
 	usage.cost.cacheWrite = (effectiveCost.cacheWrite / 1000000) * usage.cacheWrite;
-
 	if (!options.providerSuppliedTotal) {
 		usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
 	}

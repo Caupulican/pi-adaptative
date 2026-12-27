@@ -56,7 +56,6 @@ async function startDeviceAuthorization(signal?: AbortSignal): Promise<DeviceAut
 		const text = await response.text().catch(() => "");
 		throw new Error(`Kimi Code device authorization failed with status ${response.status}${text ? `: ${text}` : ""}`);
 	}
-
 	const json = await readJson(response);
 	const deviceCode = json?.device_code;
 	const userCode = json?.user_code;
@@ -65,7 +64,6 @@ async function startDeviceAuthorization(signal?: AbortSignal): Promise<DeviceAut
 	if (typeof deviceCode !== "string" || typeof userCode !== "string" || !verificationUri || !verificationUriComplete) {
 		throw new Error(`Invalid Kimi Code device authorization response: ${JSON.stringify(json)}`);
 	}
-
 	const interval = json?.interval;
 	const expiresIn = json?.expires_in;
 	return {
@@ -124,7 +122,6 @@ async function pollForToken(device: DeviceAuthorization, signal?: AbortSignal): 
 					return { status: "failed", message: error instanceof Error ? error.message : String(error) };
 				}
 			}
-
 			const error = json?.error;
 			if (error === "authorization_pending") return { status: "pending" };
 			if (error === "slow_down") return { status: "slow_down" };
@@ -151,7 +148,6 @@ async function refreshKimiToken(refreshToken: string): Promise<OAuthCredentials>
 			const response = await postForm("token", { grant_type: "refresh_token", refresh_token: refreshToken });
 			const json = await readJson(response);
 			if (response.ok) return parseTokenResponse(json, "refresh");
-
 			const description = typeof json?.error_description === "string" ? `: ${json.error_description}` : "";
 			const message = `Kimi Code token refresh failed with status ${response.status}${description}`;
 			if (response.status === 401 || response.status === 403 || json?.error === "invalid_grant") {

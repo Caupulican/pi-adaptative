@@ -7,7 +7,6 @@ export function isAccountHeaderValue(value: unknown, maxLength = 64 * 1024): val
 export class AccountRequestError extends Error {
 	readonly status?: number;
 	readonly retryAfterMs?: number;
-
 	constructor(message: string, status?: number, retryAfterMs?: number) {
 		super(message);
 		this.status = status;

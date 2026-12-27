@@ -51,11 +51,9 @@ const OUTPUT_TAIL_BYTES = 2_048;
  */
 export class CapabilityProofRunner implements CapabilityProofRunnerPort {
 	private readonly defaultTimeoutMs: number;
-
 	constructor(options: { defaultTimeoutMs?: number } = {}) {
 		this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_PROOF_TIMEOUT_MS;
 	}
-
 	async runProof(request: ProofRunRequest): Promise<ProofExecutionResult> {
 		const command = request.command.trim();
 		if (!command) {
@@ -99,7 +97,6 @@ export class CapabilityProofRunner implements CapabilityProofRunnerPort {
 		// AbortSignal does not replay an abort that happened before listener registration. Refuse
 		// already-cancelled proof work before spawning it instead of letting it run to the timeout.
 		if (request.signal?.aborted) return finish(null, null, "aborted");
-
 		const isWindows = platform === "win32";
 		// `cmd /s /c` strips exactly one surrounding quote pair from the command line, so the
 		// command is wrapped here and reaches cmd verbatim even when it starts with a quoted path.
@@ -117,7 +114,6 @@ export class CapabilityProofRunner implements CapabilityProofRunnerPort {
 				});
 		child.stdout?.on("data", capture);
 		child.stderr?.on("data", capture);
-
 		const terminal = await waitForChildProcessWithTermination(child, {
 			signal: request.signal,
 			timeoutMs,

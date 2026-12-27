@@ -15,6 +15,7 @@ import {
 	readPackageIdentity,
 } from "../src/core/objective-execution/delivery-intent.ts";
 import {
+	CommitIndexSyncError,
 	candidateTreeDigest,
 	createRepoGitDelivery,
 	type DeliveryProofObservation,
@@ -630,4 +631,19 @@ it("does not echo pushed.endpoint into proveDelivery query.push when frozen.endp
 	});
 	expect(git.proveDelivery).toHaveBeenLastCalledWith({ candidateUntrackedPaths: [], push: expectedTarget }, undefined);
 	expect("endpoint" in (git.proveDelivery.mock.calls[1]?.[0]?.push ?? {})).toBe(false);
+});
+
+it("reports CommitIndexSyncError with indexRepairPending and does not mark candidate identity lost", async () => {
+	const { input, git } = fixture();
+	const sha = "a".repeat(40);
+	git.commit.mockRejectedValueOnce(new CommitIndexSyncError(sha, new Error("rename EPERM")));
+	const result = await executeDelivery(input);
+	expect(result.commit).toEqual({
+		state: "failed",
+		error: `commit_index_sync_failed:${sha}`,
+		detail: { sha, indexRepairPending: true },
+	});
+	expect(deliveryCandidateIdentityLost(result)).toBe(false);
+	expect(git.proveDelivery).not.toHaveBeenCalled();
+	expect(git.push).not.toHaveBeenCalled();
 });

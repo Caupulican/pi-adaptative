@@ -382,19 +382,26 @@ export class ExtensionRunner {
 	}
 
 	private guardLazyTool(ext: Extension, tool: RegisteredTool): RegisteredTool {
+		if (!ext.lazy) return tool;
 		const getDenial = this.getLazyExtensionDenial;
-		if (!ext.lazy || !getDenial) return tool;
 		const def = tool.definition;
+		const name = def.name;
+		const wasLoaded = Boolean(ext.lazy.loaded);
 		return {
 			sourceInfo: tool.sourceInfo,
 			definition: {
 				...def,
 				execute: async (toolCallId, params, signal, onUpdate, ctx) => {
 					if (ext.lazy && !ext.lazy.loaded) {
-						const denial = getDenial(ext);
+						const denial = getDenial?.(ext);
 						if (denial !== undefined) throw new Error(denial);
+						await (ext.lazy.loading ?? ext.lazy.load());
 					}
-					return def.execute(toolCallId, params, signal, onUpdate, ctx);
+					const active = ext.tools.get(name)?.definition;
+					if (!active || !ext.lazy?.loaded || (!wasLoaded && active === def)) {
+						throw new Error(`Lazy extension ${ext.path} did not register tool ${name}`);
+					}
+					return active.execute(toolCallId, params, signal, onUpdate, ctx);
 				},
 			},
 		};

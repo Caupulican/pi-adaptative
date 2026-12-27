@@ -65,7 +65,6 @@ export class SpecialistSynthesisController {
 	private readonly capabilityController?: SpecialistSynthesisControllerDeps["capabilityController"];
 	private readonly taskProfiles?: TaskProfileWriterPort;
 	private readonly contractFactory?: WorkerExecutionContractFactory;
-
 	constructor(deps: SpecialistSynthesisControllerDeps) {
 		this.steering = deps.steering;
 		this.catalog = deps.catalog;
@@ -74,7 +73,6 @@ export class SpecialistSynthesisController {
 		this.taskProfiles = deps.taskProfiles;
 		this.contractFactory = deps.contractFactory;
 	}
-
 	async resolveOrCreate(input: {
 		objectiveId: string;
 		taskId: string;
@@ -100,7 +98,6 @@ export class SpecialistSynthesisController {
 		if (!this.taskProfiles) {
 			throw new SpecialistMaterializationError("TaskProfileWriter is required for specialist synthesis");
 		}
-
 		const evidenceRevision = input.evidenceRevision ?? 1;
 		const allSpecialties = input.need.specialties ?? [input.need.specialty];
 		const candidates = this.catalog.searchBySpecialties(allSpecialties);
@@ -160,10 +157,8 @@ export class SpecialistSynthesisController {
 				certScope,
 			);
 		}
-
 		let spec: SpecialistSpec;
 		let isExisting = false;
-
 		if (existingEntry) {
 			isExisting = true;
 			spec = {
@@ -197,7 +192,6 @@ export class SpecialistSynthesisController {
 				long_context: input.need.cognitiveRequirements?.long_context ?? true,
 				tool_calling: input.need.cognitiveRequirements?.tool_calling ?? true,
 			};
-
 			spec = {
 				schema_version: "1.0",
 				specialist_id: specialistId,
@@ -254,7 +248,6 @@ export class SpecialistSynthesisController {
 				}
 			}
 		}
-
 		const dependenciesComplete = missingCaps.length === 0;
 		// Unresolved dependencies are a code fact that ends materialization; no judgment can change it.
 		if (!dependenciesComplete) {
@@ -303,7 +296,6 @@ export class SpecialistSynthesisController {
 			routingBand,
 			capabilityTier: spec.cognitive_requirements?.reasoning === "critical" ? "tier_3" : "tier_2",
 		};
-
 		const thinkingLevel = plan.primary.thinking_level;
 		if (!isOrchestrationThinkingLevel(thinkingLevel))
 			throw new SpecialistMaterializationError("Expert selection returned an invalid thinking level");
@@ -319,13 +311,11 @@ export class SpecialistSynthesisController {
 			thinkingLevel,
 			toolNames: spec.required_tools,
 		});
-
 		if (!profileResult.created || !profileResult.profileId) {
 			throw new SpecialistMaterializationError(
 				profileResult.reason ?? "TaskProfileWriter failed to create task profile",
 			);
 		}
-
 		const profileId = profileResult.profileId;
 
 		// Preview exactly the request native worker admission will revalidate at dispatch.
@@ -365,7 +355,6 @@ export class SpecialistSynthesisController {
 				signal: input.signal,
 			},
 		);
-
 		return {
 			request,
 			selection: plan,
@@ -402,7 +391,6 @@ export class SpecialistSynthesisController {
 				evidenceRevision: options.evidenceRevision ?? 1,
 			},
 		);
-
 		const missionFulfilled = readNoul(cert.answers.mission_fulfilled, "required_true", "advisory");
 		if (missionFulfilled === "unasked") {
 			throw new SpecialistMaterializationError("Missing JEV-036 mission_fulfilled answer");

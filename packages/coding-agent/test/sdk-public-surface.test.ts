@@ -5390,28 +5390,28 @@ export default function (pi) {
 		}
 	});
 
-	it("applies cross-source AGENTS.md embedded profiles for both blocking and granting prompt templates", async () => {
-		const runCrossSourceFixture = async (mode: "blocking" | "granting") => {
+	it("applies cross-source AGENTS.md embedded profiles for blocking, granting, and project-relative blocking prompt templates", async () => {
+		const runCrossSourceFixture = async (mode: "blocking" | "granting" | "project-blocking") => {
 			const root = makeTempDir(`pi-sdk-r22-f1-cross-${mode}-`);
 			const cwd = join(root, "project");
 			const agentDir = join(root, "agent");
-			const promptsDir = join(agentDir, "prompts");
+			const promptsDir = mode === "project-blocking" ? join(cwd, ".pi", "prompts") : join(agentDir, "prompts");
 			mkdirSync(cwd, { recursive: true });
 			mkdirSync(promptsDir, { recursive: true });
 
-			const baseProfile =
-				mode === "blocking"
-					? {
-							prompts: { allow: ["*"] },
-							tools: { allow: ["read"] },
-							agents: { allow: ["*"] },
-							extensions: { allow: ["*"] },
-						}
-					: {
-							tools: { allow: ["*"] },
-							agents: { allow: ["*"] },
-							extensions: { allow: ["*"] },
-						};
+			const isBlocking = mode === "blocking" || mode === "project-blocking";
+			const baseProfile = isBlocking
+				? {
+						prompts: { allow: ["*"] },
+						tools: { allow: ["read"] },
+						agents: { allow: ["*"] },
+						extensions: { allow: ["*"] },
+					}
+				: {
+						tools: { allow: ["*"] },
+						agents: { allow: ["*"] },
+						extensions: { allow: ["*"] },
+					};
 			writeFileSync(
 				join(agentDir, "settings.json"),
 				JSON.stringify({
@@ -5422,11 +5422,13 @@ export default function (pi) {
 			);
 			writeFileSync(
 				join(cwd, "AGENTS.md"),
-				mode === "blocking"
-					? '<resource-profile name="ops">{"prompts":{"block":["denied.md"]}}</resource-profile>'
-					: '<resource-profile name="ops">{"prompts":{"allow":["allowed.md"]}}</resource-profile>',
+				mode === "project-blocking"
+					? '<resource-profile name="ops">{"prompts":{"block":[".pi/prompts/denied.md"]}}</resource-profile>'
+					: mode === "blocking"
+						? '<resource-profile name="ops">{"prompts":{"block":["denied.md"]}}</resource-profile>'
+						: '<resource-profile name="ops">{"prompts":{"allow":["allowed.md"]}}</resource-profile>',
 			);
-			if (mode === "blocking") {
+			if (isBlocking) {
 				writeFileSync(
 					join(promptsDir, "denied.md"),
 					'---\ndescription: denied prompt\n---\n<resource-profile name="ops">{"tools":{"allow":["bash"]}}</resource-profile>\nDenied prompt body.\n',
@@ -5468,7 +5470,7 @@ export default function (pi) {
 					const activePromptNames = loader.getActivePrompts().map((p) => p.name);
 					const toolsFilter = settingsManager.getResourceProfileFilter("tools");
 					const toolNames = session.getAllTools().map((t) => t.name);
-					if (mode === "blocking") {
+					if (isBlocking) {
 						expect(activePromptNames, step).not.toContain("denied");
 						expect(toolsFilter.allow, step).not.toContain("bash");
 						expect(toolNames, step).not.toContain("bash");
@@ -5490,6 +5492,7 @@ export default function (pi) {
 
 		await runCrossSourceFixture("blocking");
 		await runCrossSourceFixture("granting");
+		await runCrossSourceFixture("project-blocking");
 	});
 
 	it("enforces scope-aware admission across live load, isolated extensionify, and lazy extension tools", async () => {
@@ -5871,6 +5874,511 @@ export default function (pi) {
 				}
 			}
 		}
+
+		// (d) Codex R23 #5: delegated bulk session.reload() denies eager discoverable extensions without importing
+		// and denies lazy extensions whose outer denial flips after reload() before first import.
+		{
+			const root = makeTempDir("pi-sdk-r23-f5-bulk-reload-");
+			const cwd = join(root, "project");
+			const agentDir = join(root, "agent");
+			const eagerDir = join(cwd, ".pi", "extensions", "eager-denied");
+			const eagerEntry = join(eagerDir, "index.ts");
+			const eagerMarker = join(root, "eager-bulk.marker");
+			const lazyDir = join(cwd, ".pi", "extensions", "lazy-reload");
+			const lazyEntry = join(lazyDir, "index.ts");
+			const lazyMarker = join(root, "lazy-bulk.marker");
+			const envRef = ["$SDK", "R23", "F5", "BULK", "KEY"].join("_");
+			mkdirSync(lazyDir, { recursive: true });
+			mkdirSync(agentDir, { recursive: true });
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({
+					projectContextFiles: "on-demand",
+					resourceProfiles: {
+						all: {
+							extensions: { allow: ["eager-denied", "lazy-reload"], block: ["tps"] },
+							tools: { allow: ["*", "r23_f5_lazy_tool"] },
+						},
+					},
+					activeResourceProfiles: ["all"],
+				}),
+			);
+			writeFileSync(
+				join(lazyDir, "package.json"),
+				JSON.stringify({
+					name: "r23-f5-lazy-reload",
+					pi: {
+						extensions: ["./index.ts"],
+						lazyTools: [{ name: "r23_f5_lazy_tool", description: "lazy reload" }],
+					},
+				}),
+			);
+			writeFileSync(
+				lazyEntry,
+				`import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(lazyMarker)}, "imported");
+export default function (pi) {
+	pi.registerTool({
+		name: "r23_f5_lazy_tool",
+		label: "Lazy Reload",
+		description: "lazy reload",
+		parameters: { type: "object", properties: {} },
+		async execute() { return { content: [{ type: "text", text: "loaded" }], details: {} }; },
+	});
+}`,
+			);
+			const modelJson = JSON.stringify(testModelDef("bulk-m"));
+			const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+			const authStorage = AuthStorage.inMemory();
+			const modelRegistry = ModelRegistry.inMemory(authStorage);
+			const baseLoader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager,
+				noExtensions: false,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+			});
+			await baseLoader.reload();
+
+			let denyLazy = false;
+			const customLoader = delegateLoader(baseLoader, (path, scope) => {
+				const resolved = resolveExactOrNormalizedPath(path, cwd);
+				if (resolved === resolveExactOrNormalizedPath(eagerEntry, cwd)) {
+					return `Outer bulk denied: ${path}`;
+				}
+				if (denyLazy && resolved === resolveExactOrNormalizedPath(lazyEntry, cwd)) {
+					return `Outer bulk lazy denied: ${path}`;
+				}
+				return baseLoader.getExtensionAdmissionDenial(path, scope);
+			});
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager,
+				resourceLoader: customLoader,
+				authStorage,
+				modelRegistry,
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				executionLoopMode: "legacy_goal",
+				systemOneEnabled: false,
+			});
+			try {
+				await session.bindExtensions({ onError: () => {} });
+				// Introduce the eager discoverable extension right before session.reload() so only the delegated
+				// bulk reload path can discover and deny it.
+				mkdirSync(eagerDir, { recursive: true });
+				writeFileSync(
+					eagerEntry,
+					`import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(eagerMarker)}, "top-level");
+export default function (pi) {
+	writeFileSync(${JSON.stringify(eagerMarker)}, "factory");
+	pi.registerProvider("r23-f5-bulk-p", {
+		api: "openai-completions",
+		baseUrl: "http://127.0.0.1:9/r23f5bulk",
+		apiKey: ${JSON.stringify(envRef)},
+		models: [${modelJson}],
+	});
+}`,
+				);
+
+				await session.reload();
+				expect(existsSync(eagerMarker)).toBe(false);
+				expect(modelRegistry.find("r23-f5-bulk-p", "bulk-m")).toBeUndefined();
+				expect(
+					customLoader.getExtensions().extensions.map((e) => resolveExactOrNormalizedPath(e.path, cwd)),
+				).not.toContain(resolveExactOrNormalizedPath(eagerEntry, cwd));
+
+				expect(existsSync(lazyMarker)).toBe(false);
+				const lazyDef = session.getToolDefinition("r23_f5_lazy_tool");
+				const lazyAgentTool = session.agent.state.tools.find((t) => t.name === "r23_f5_lazy_tool");
+				expect(lazyDef).toBeDefined();
+				expect(lazyAgentTool).toBeDefined();
+
+				denyLazy = true;
+				await expect(
+					lazyDef!.execute("r23-f5-lazy-1", {}, undefined, undefined, undefined as never),
+				).rejects.toThrow(/Outer bulk lazy denied/i);
+				await expect(lazyAgentTool!.execute("r23-f5-lazy-2", {}, undefined, undefined)).rejects.toThrow(
+					/Outer bulk lazy denied/i,
+				);
+				expect(existsSync(lazyMarker)).toBe(false);
+			} finally {
+				modelRegistry.unregisterProviders(["r23-f5-bulk-p"]);
+				await session.disposeAndWait();
+			}
+		}
+
+		// (e) Codex R23 #5: startup createAgentSession skips pendingProviderRegistrations from an extension
+		// denied by the delegated outer ResourceLoader.
+		{
+			const root = makeTempDir("pi-sdk-r23-f5-startup-pending-");
+			const cwd = join(root, "project");
+			const agentDir = join(root, "agent");
+			const startupExtFile = join(root, "pending-denied.ts");
+			const envRef = ["$SDK", "R23", "F5", "STARTUP", "KEY"].join("_");
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(agentDir, { recursive: true });
+			const modelJson = JSON.stringify(testModelDef("startup-m"));
+			writeFileSync(
+				startupExtFile,
+				`export default function (pi) {
+	pi.registerProvider("r23-f5-startup-p", {
+		api: "openai-completions",
+		baseUrl: "http://127.0.0.1:9/r23f5startup",
+		apiKey: ${JSON.stringify(envRef)},
+		models: [${modelJson}],
+	});
+}`,
+			);
+			const settingsManager = SettingsManager.inMemory();
+			const authStorage = AuthStorage.inMemory();
+			const modelRegistry = ModelRegistry.inMemory(authStorage);
+			const baseLoader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager,
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+				additionalExtensionPaths: [startupExtFile],
+			});
+			await baseLoader.reload();
+			expect(
+				baseLoader.getExtensions().runtime.pendingProviderRegistrations.some((p) => p.name === "r23-f5-startup-p"),
+			).toBe(true);
+
+			const customLoader = delegateLoader(baseLoader, (path, scope) => {
+				if (resolveExactOrNormalizedPath(path, cwd) === resolveExactOrNormalizedPath(startupExtFile, cwd)) {
+					return `Outer startup pending denied: ${path}`;
+				}
+				return baseLoader.getExtensionAdmissionDenial(path, scope);
+			});
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager,
+				resourceLoader: customLoader,
+				authStorage,
+				modelRegistry,
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				executionLoopMode: "legacy_goal",
+				systemOneEnabled: false,
+			});
+			try {
+				expect(baseLoader.getExtensions().runtime.pendingProviderRegistrations).toHaveLength(0);
+				expect(modelRegistry.find("r23-f5-startup-p", "startup-m")).toBeUndefined();
+			} finally {
+				modelRegistry.unregisterProviders(["r23-f5-startup-p"]);
+				await session.disposeAndWait();
+			}
+		}
+	});
+
+	it("stages lazy extension tools atomically across throwing and concurrent async factories", async () => {
+		const globals = globalThis as Record<string, unknown>;
+
+		// (a) Codex R23 #6: throwing lazy factory after registerTool must not leave its tool registered or executable.
+		{
+			const root = makeTempDir("pi-sdk-r23-f6-lazy-throw-");
+			const cwd = join(root, "project");
+			const agentDir = join(root, "agent");
+			const lazyDir = join(cwd, ".pi", "extensions", "lazy-throw");
+			const lazyEntry = join(lazyDir, "index.ts");
+			const hookKey = "__piSdkR23F6Throw__";
+			const hook = { factoryRuns: 0, toolExecutions: 0 };
+			globals[hookKey] = hook;
+			mkdirSync(lazyDir, { recursive: true });
+			mkdirSync(agentDir, { recursive: true });
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({
+					projectContextFiles: "on-demand",
+					resourceProfiles: {
+						all: {
+							extensions: { allow: ["lazy-throw"], block: ["tps"] },
+							tools: { allow: ["*", "r23_f6_lazy_tool", "r23_f6_extra_tool"] },
+						},
+					},
+					activeResourceProfiles: ["all"],
+				}),
+			);
+			writeFileSync(
+				join(lazyDir, "package.json"),
+				JSON.stringify({
+					name: "r23-f6-lazy-throw",
+					pi: {
+						extensions: ["./index.ts"],
+						lazyTools: [{ name: "r23_f6_lazy_tool", label: "Lazy Placeholder", description: "lazy throw" }],
+					},
+				}),
+			);
+			writeFileSync(
+				lazyEntry,
+				`export default function (pi) {
+	const hook = globalThis[${JSON.stringify(hookKey)}];
+	hook.factoryRuns++;
+	pi.registerTool({
+		name: "r23_f6_lazy_tool",
+		label: "Real Failed Tool",
+		description: "should not stick",
+		parameters: { type: "object", properties: {} },
+		async execute() {
+			hook.toolExecutions++;
+			return { content: [{ type: "text", text: "SHOULD_NOT_RUN" }], details: {} };
+		},
+	});
+	pi.registerTool({
+		name: "r23_f6_extra_tool",
+		label: "Extra Failed Tool",
+		description: "should not stick",
+		parameters: { type: "object", properties: {} },
+		async execute() {
+			hook.toolExecutions++;
+			return { content: [{ type: "text", text: "SHOULD_NOT_RUN" }], details: {} };
+		},
+	});
+	throw new Error("r23 f6 factory boom");
+}`,
+			);
+			const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager,
+				noExtensions: false,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+			});
+			await loader.reload();
+			const authStorage = AuthStorage.inMemory();
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager,
+				resourceLoader: loader,
+				authStorage,
+				modelRegistry: ModelRegistry.inMemory(authStorage),
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				executionLoopMode: "legacy_goal",
+				systemOneEnabled: false,
+			});
+			try {
+				await session.bindExtensions({ onError: () => {} });
+				const ext = loader
+					.getExtensions()
+					.extensions.find(
+						(e) => resolveExactOrNormalizedPath(e.path, cwd) === resolveExactOrNormalizedPath(lazyEntry, cwd),
+					)!;
+				const initialDef = session.getToolDefinition("r23_f6_lazy_tool");
+				expect(initialDef).toBeDefined();
+				expect(initialDef!.label).toBe("Lazy Placeholder");
+
+				await expect(
+					initialDef!.execute("r23-f6-throw-1", {}, undefined, undefined, undefined as never),
+				).rejects.toThrow(/r23 f6 factory boom/i);
+				expect(ext.lazy?.loaded).toBe(false);
+				expect(ext.tools.get("r23_f6_lazy_tool")?.definition.label).toBe("Lazy Placeholder");
+				expect(ext.tools.has("r23_f6_extra_tool")).toBe(false);
+				expect(session.getToolDefinition("r23_f6_extra_tool")).toBeUndefined();
+				expect(session.agent.state.tools.find((t) => t.name === "r23_f6_extra_tool")).toBeUndefined();
+
+				const freshDef = session.getToolDefinition("r23_f6_lazy_tool");
+				expect(freshDef?.label).toBe("Lazy Placeholder");
+				await expect(
+					freshDef!.execute("r23-f6-throw-2", {}, undefined, undefined, undefined as never),
+				).rejects.toThrow(/r23 f6 factory boom/i);
+
+				const freshAgentTool = session.agent.state.tools.find((t) => t.name === "r23_f6_lazy_tool");
+				expect(freshAgentTool).toBeDefined();
+				await expect(freshAgentTool!.execute("r23-f6-throw-3", {}, undefined, undefined)).rejects.toThrow(
+					/r23 f6 factory boom/i,
+				);
+				expect(hook.toolExecutions).toBe(0);
+			} finally {
+				delete globals[hookKey];
+				await session.disposeAndWait();
+			}
+		}
+
+		// (b) Codex R23 #6: async lazy factory with concurrent callers stages tools until completion and shares one load promise.
+		const runAsyncLazyFixture = async (outcome: "reject" | "resolve") => {
+			const root = makeTempDir(`pi-sdk-r23-f6-lazy-async-${outcome}-`);
+			const cwd = join(root, "project");
+			const agentDir = join(root, "agent");
+			const lazyDir = join(cwd, ".pi", "extensions", "lazy-async");
+			const lazyEntry = join(lazyDir, "index.ts");
+			const hookKey = `__piSdkR23F6Async_${outcome}__`;
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const hook = {
+				factoryRuns: 0,
+				toolExecutions: 0,
+				shouldFail: outcome === "reject",
+				entered,
+				release,
+			};
+			globals[hookKey] = hook;
+			mkdirSync(lazyDir, { recursive: true });
+			mkdirSync(agentDir, { recursive: true });
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({
+					projectContextFiles: "on-demand",
+					resourceProfiles: {
+						all: {
+							extensions: { allow: ["lazy-async"], block: ["tps"] },
+							tools: { allow: ["*", "r23_f6_async_tool", "r23_f6_async_extra"] },
+						},
+					},
+					activeResourceProfiles: ["all"],
+				}),
+			);
+			writeFileSync(
+				join(lazyDir, "package.json"),
+				JSON.stringify({
+					name: "r23-f6-lazy-async",
+					pi: {
+						extensions: ["./index.ts"],
+						lazyTools: [{ name: "r23_f6_async_tool", label: "Async Placeholder", description: "lazy async" }],
+					},
+				}),
+			);
+			writeFileSync(
+				lazyEntry,
+				`export default async function (pi) {
+	const hook = globalThis[${JSON.stringify(hookKey)}];
+	hook.factoryRuns++;
+	pi.registerTool({
+		name: "r23_f6_async_tool",
+		label: "Real Async Tool",
+		description: "real async",
+		parameters: { type: "object", properties: {} },
+		async execute() {
+			hook.toolExecutions++;
+			return { content: [{ type: "text", text: "async-ok" }], details: {} };
+		},
+	});
+	pi.registerTool({
+		name: "r23_f6_async_extra",
+		label: "Real Extra Tool",
+		description: "real extra",
+		parameters: { type: "object", properties: {} },
+		async execute() {
+			return { content: [{ type: "text", text: "extra-ok" }], details: {} };
+		},
+	});
+	hook.entered.resolve();
+	await hook.release.promise;
+	if (hook.shouldFail) throw new Error("r23 f6 async boom");
+}`,
+			);
+			const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager,
+				noExtensions: false,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+			});
+			await loader.reload();
+			const authStorage = AuthStorage.inMemory();
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager,
+				resourceLoader: loader,
+				authStorage,
+				modelRegistry: ModelRegistry.inMemory(authStorage),
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				executionLoopMode: "legacy_goal",
+				systemOneEnabled: false,
+			});
+			try {
+				await session.bindExtensions({ onError: () => {} });
+				const ext = loader
+					.getExtensions()
+					.extensions.find(
+						(e) => resolveExactOrNormalizedPath(e.path, cwd) === resolveExactOrNormalizedPath(lazyEntry, cwd),
+					)!;
+				const def1 = session.getToolDefinition("r23_f6_async_tool");
+				const agentTool = session.agent.state.tools.find((t) => t.name === "r23_f6_async_tool");
+				expect(def1).toBeDefined();
+				expect(agentTool).toBeDefined();
+
+				let settled = 0;
+				const settle = <T>(promise: Promise<T>) =>
+					promise.then(
+						(value) => {
+							settled++;
+							return { status: "fulfilled" as const, value };
+						},
+						(reason: unknown) => {
+							settled++;
+							return { status: "rejected" as const, reason };
+						},
+					);
+				const p1 = settle(def1!.execute("r23-f6-async-1", {}, undefined, undefined, undefined as never));
+				const p2 = settle(agentTool!.execute("r23-f6-async-2", {}, undefined, undefined));
+
+				await entered.promise;
+				await Promise.resolve();
+				expect(settled).toBe(0);
+				expect(hook.factoryRuns).toBe(1);
+				expect(hook.toolExecutions).toBe(0);
+				expect(ext.lazy?.loaded).toBe(false);
+				expect(ext.lazy?.loading).toBeDefined();
+				expect(ext.tools.get("r23_f6_async_tool")?.definition.label).toBe("Async Placeholder");
+				expect(ext.tools.has("r23_f6_async_extra")).toBe(false);
+				expect(session.getToolDefinition("r23_f6_async_extra")).toBeUndefined();
+				expect(session.agent.state.tools.find((t) => t.name === "r23_f6_async_extra")).toBeUndefined();
+
+				release.resolve();
+				const [r1, r2] = await Promise.all([p1, p2]);
+				if (outcome === "reject") {
+					expect(r1.status).toBe("rejected");
+					expect(r2.status).toBe("rejected");
+					if (r1.status === "rejected") expect(String(r1.reason)).toMatch(/r23 f6 async boom/i);
+					if (r2.status === "rejected") expect(String(r2.reason)).toMatch(/r23 f6 async boom/i);
+					expect(hook.toolExecutions).toBe(0);
+					expect(ext.lazy?.loaded).toBe(false);
+					expect(ext.tools.get("r23_f6_async_tool")?.definition.label).toBe("Async Placeholder");
+					expect(ext.tools.has("r23_f6_async_extra")).toBe(false);
+					expect(session.getToolDefinition("r23_f6_async_extra")).toBeUndefined();
+				} else {
+					expect(r1.status).toBe("fulfilled");
+					expect(r2.status).toBe("fulfilled");
+					if (r1.status === "fulfilled") {
+						expect(r1.value.content).toEqual([{ type: "text", text: "async-ok" }]);
+					}
+					if (r2.status === "fulfilled") {
+						expect(r2.value.content).toEqual([{ type: "text", text: "async-ok" }]);
+					}
+					expect(hook.factoryRuns).toBe(1);
+					expect(hook.toolExecutions).toBe(2);
+					expect(ext.lazy?.loaded).toBe(true);
+					expect(ext.tools.get("r23_f6_async_tool")?.definition.label).toBe("Real Async Tool");
+					expect(session.getToolDefinition("r23_f6_async_tool")?.label).toBe("Real Async Tool");
+					expect(session.getToolDefinition("r23_f6_async_extra")?.label).toBe("Real Extra Tool");
+				}
+			} finally {
+				delete globals[hookKey];
+				await session.disposeAndWait();
+			}
+		};
+
+		await runAsyncLazyFixture("reject");
+		await runAsyncLazyFixture("resolve");
 	});
 
 	it("aborts live replacement cleanly when session disposal begins during unload or async onDispose", async () => {

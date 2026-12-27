@@ -530,7 +530,6 @@ export async function startMaterializedProviderStream<TOptions extends StreamOpt
 	) => AssistantMessageEventStream | Promise<AssistantMessageEventStream>,
 ): Promise<AssistantMessageEventStream> {
 	if (!request.usesTextToolProtocol) return await startProviderStream(request.context, options);
-
 	const { abortController, providerOptions } = textToolProtocolOptions(options);
 	const stream = await startProviderStream(request.context, providerOptions);
 	return withTextToolProtocolResult(stream, model, request.sourceContext, options, abortController);

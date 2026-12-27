@@ -28,10 +28,8 @@ export function buildCopilotDynamicHeaders(params: {
 		"X-Initiator": inferCopilotInitiator(params.messages),
 		"Openai-Intent": "conversation-edits",
 	};
-
 	if (params.hasImages) {
 		headers["Copilot-Vision-Request"] = "true";
 	}
-
 	return headers;
 }

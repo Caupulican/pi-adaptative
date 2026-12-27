@@ -15,7 +15,6 @@ export type ClaudeInstallationInspection =
 export class ClaudeInstallationInspector {
 	private previous: { fileIdentity: string; checkedAt: number; result: ClaudeInstallationInspection } | undefined;
 	private readonly active = new Set<Promise<ClaudeInstallationInspection>>();
-
 	async inspect(override?: string, environment?: InstalledCliEnvironment): Promise<ClaudeInstallationInspection> {
 		if (typeof process === "undefined" || typeof process.getBuiltinModule !== "function") return { status: "absent" };
 		if (this.active.size >= 4) return { status: "unavailable" };
@@ -32,7 +31,6 @@ export class ClaudeInstallationInspector {
 			return { status: "unavailable" };
 		}
 	}
-
 	private async inspectInstallation(
 		override: string | undefined,
 		signal: AbortSignal,

@@ -660,8 +660,10 @@ const YAML_PENDING_TAIL_RE = new RegExp(
 );
 const UNTERMINATED_FENCE_RE = /^ {0,3}(?:```|~~~)/;
 const UNTERMINATED_SCOPE_KEY_RE = /(?:^|[{,\s])["']?(?:paths|globs)["']?[ \t]*:/im;
+const YAML_SCOPE_NAME_RE = /^(?:"(?:paths|globs)"|'(?:paths|globs)'|paths|globs)(?:[ \t]+#.*|[ \t]*)$/i;
 type YamlFlow = { depth: number; quote?: '"' | "'"; nodeStart: boolean; close?: number };
 type YamlTailKind = "block" | "pending" | "value" | '"' | "'" | YamlFlow;
+type YamlKind = YamlTailKind | `k${'"' | "'"}` | "qscope";
 const isYamlEnd = (c: string | undefined) => !c || c === " " || c === "\t";
 const isYamlColon = (s: string, i: number) => s[i] === ":" && isYamlEnd(s[i + 1]);
 const skipYamlWs = (s: string, i: number) => i + /^[ \t]*/.exec(s.slice(i))![0].length;
@@ -723,30 +725,25 @@ function closesYamlQuotedKey(lines: readonly string[], from: number, limit: numb
 	}
 	return false;
 }
-function yamlHeaderValueKind(
-	lines: readonly string[],
-	idx: number,
-	limit: number,
-): { kind: YamlTailKind | `k${'"' | "'"}`; indent: number } | undefined {
+function yamlHeaderValueKind(lines: readonly string[], idx: number, limit: number) {
 	const line = lines[idx]!;
 	let i = skipYamlWs(line, 0);
 	if (i >= line.length || line[i] === "#") return undefined;
-	let indent = i,
-		tailStart = -1;
+	let [indent, tailStart, qIndent] = [i, -1, -1];
 	while ((line[i] === "-" || line[i] === "?" || line[i] === ":") && isYamlEnd(line[i + 1])) {
+		if (line[i] === "?") qIndent = i;
 		[indent, tailStart, i] = [i, i + 1, skipYamlWs(line, i + 1)];
 	}
 	const isSeq = tailStart !== -1;
-	if (isSeq) {
-		const tail = line.slice(tailStart);
-		if (YAML_BLOCK_SCALAR_TAIL_RE.test(tail) || YAML_PENDING_TAIL_RE.test(tail))
-			return { kind: yamlTailKind(tail), indent };
-	}
+	const seqTail = isSeq ? line.slice(tailStart) : "";
+	if (isSeq && (YAML_BLOCK_SCALAR_TAIL_RE.test(seqTail) || YAML_PENDING_TAIL_RE.test(seqTail)))
+		return { kind: yamlTailKind(seqTail), indent };
 	const nodeStart = i;
 	i = skipYamlProps(line, i);
 	if (i >= line.length || line[i] === "#") return undefined;
+	if (qIndent !== -1 && YAML_SCOPE_NAME_RE.test(line.slice(i))) return { kind: "qscope" as const, indent: qIndent };
 	const ch = line[i];
-	const at = (k: YamlTailKind | `k${'"' | "'"}` | undefined) => (k ? { kind: k, indent: nodeStart } : undefined);
+	const at = (k: YamlKind | undefined) => (k ? { kind: k, indent: nodeStart } : undefined);
 	if (isYamlColon(line, i)) return at(yamlTailKind(line.slice(i + 1)));
 	if (ch === "[" || ch === "{") {
 		const flow = scanYamlFlow(line, i, 0, true);
@@ -769,16 +766,14 @@ function yamlHeaderValueKind(
 	}
 	return undefined;
 }
-function unterminatedHeaderSlice(body: string): { slice: string; exhausted: boolean } {
+function unterminatedHeaderSlice(body: string): { slice: string; hasScope: boolean; exhausted: boolean } {
 	const charTruncated = body.length > 8192;
 	const lines = body.slice(0, 8192).split("\n");
 	const limit = Math.min(lines.length, 256);
-	let [sawBlank, bounded, flowDepth, flowNodeStart] = [false, false, 0, false];
-	let blockScalarIndent: number | undefined,
-		pendingValueIndent: number | undefined,
-		openQuote: '"' | "'" | undefined,
-		openQuoteKeyIndent: number | undefined,
-		flowKeyIndent: number | undefined;
+	let [sawBlank, bounded, hasScope, flowDepth, flowNodeStart] = [false, false, false, 0, false];
+	let blockScalarIndent: number | undefined, pendingValueIndent: number | undefined;
+	let openQuote: '"' | "'" | undefined, openQuoteKeyIndent: number | undefined;
+	let flowKeyIndent: number | undefined, scopeKeyIndent: number | undefined;
 	const applyFlow = (flow: YamlFlow, line: string, keyIndent: number | undefined) => {
 		if (flow.depth > 0) {
 			[flowDepth, flowNodeStart, flowKeyIndent, openQuote] = [flow.depth, flow.nodeStart, keyIndent, flow.quote];
@@ -791,13 +786,10 @@ function unterminatedHeaderSlice(body: string): { slice: string; exhausted: bool
 			if (isYamlColon(line, after)) applyKind(yamlTailKind(line.slice(after + 1)), line, keyIndent);
 		}
 	};
-	const applyKind = (
-		kind: YamlTailKind | `k${'"' | "'"}` | undefined,
-		line: string,
-		keyIndent: number | undefined,
-	) => {
+	const applyKind = (kind: YamlKind | undefined, line: string, keyIndent: number | undefined) => {
 		if (kind === "block") blockScalarIndent = keyIndent;
 		else if (kind === "pending") pendingValueIndent = keyIndent;
+		else if (kind === "qscope") scopeKeyIndent = keyIndent;
 		else if (kind === '"' || kind === "'" || kind === 'k"' || kind === "k'") {
 			openQuote = kind.at(-1) as '"' | "'";
 			openQuoteKeyIndent = kind.startsWith("k") ? keyIndent : undefined;
@@ -840,6 +832,10 @@ function unterminatedHeaderSlice(body: string): { slice: string; exhausted: bool
 					continue;
 				}
 			}
+			if (scopeKeyIndent !== undefined && !isBlank && !line.trimStart().startsWith("#")) {
+				if (leadingSpaces === scopeKeyIndent && isYamlColon(line, leadingSpaces)) hasScope = true;
+				scopeKeyIndent = undefined;
+			}
 			const kind = !clipped && !isBlank ? yamlHeaderValueKind(lines, i, limit) : undefined;
 			const isProse = sawBlank && !isBlank && !/^[ \t]/.test(line) && !kind && !YAML_HEADER_LINE_RE.test(line);
 			if (!clipped && (UNTERMINATED_FENCE_RE.test(line) || isProse)) {
@@ -851,7 +847,7 @@ function unterminatedHeaderSlice(body: string): { slice: string; exhausted: bool
 		sawBlank = isBlank;
 		kept.push(line);
 	}
-	return { slice: kept.join("\n"), exhausted: !bounded && (lines.length > 256 || charTruncated) };
+	return { slice: kept.join("\n"), hasScope, exhausted: !bounded && (lines.length > 256 || charTruncated) };
 }
 
 export function splitRuleFrontmatter(text: string): {
@@ -868,7 +864,7 @@ export function splitRuleFrontmatter(text: string): {
 		afterEnd = endIdx === -1 ? -1 : normalized.indexOf("\n", endIdx + 4);
 	if (endIdx === -1 || normalized.slice(endIdx + 4, afterEnd === -1 ? normalized.length : afterEnd).trim()) {
 		const header = unterminatedHeaderSlice(normalized.slice(4));
-		if (header.exhausted || UNTERMINATED_SCOPE_KEY_RE.test(header.slice)) return invalid;
+		if (header.exhausted || header.hasScope || UNTERMINATED_SCOPE_KEY_RE.test(header.slice)) return invalid;
 		return { fileScope, scanText: normalized, lineOffset: 0 };
 	}
 	try {

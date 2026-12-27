@@ -35,15 +35,12 @@ const acceptedInputs = new WeakMap<readonly Message[], ResponsesReceipt>();
 export class ResponsesSearchCalls {
 	readonly entries = new Map<string, ToolCall["toolSearch"]>();
 	private readonly undo?: (() => void)[];
-
 	constructor(reversible: boolean) {
 		if (reversible) this.undo = [];
 	}
-
 	get checkpoint(): number {
 		return this.undo?.length ?? 0;
 	}
-
 	remember(callId: string, search: ToolCall["toolSearch"]): void {
 		const had = this.entries.has(callId);
 		const prior = this.entries.get(callId);
@@ -53,7 +50,6 @@ export class ResponsesSearchCalls {
 		});
 		this.entries.set(callId, search);
 	}
-
 	rewind(checkpoint: number): void {
 		if (!this.undo) return;
 		while (this.undo.length > checkpoint) this.undo.pop()!();

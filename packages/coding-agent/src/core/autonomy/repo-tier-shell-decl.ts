@@ -1,6 +1,6 @@
 /** POSIX shell walk state, nameref/transform lattice, env/inline-shell peelers, assign mutations, and decl builtins. */
 import type { ShellToken } from "../../kernel/tool-contracts/shell-command-parser.ts";
-import { commandBasename } from "./edge-policy.ts";
+import { commandBasename, type EdgeOperation } from "./edge-policy.ts";
 import {
 	applyShellAssignment,
 	type ExpandedShellArg,
@@ -25,7 +25,7 @@ import {
 
 const ARITH_HAS_ASSIGN_RE = /(?:<<=|>>=|[+\-*/%&^|]=|\+\+|--|(?<![=!<>])=(?!=))/;
 const ARITH_LHS_ASSIGN_RE =
-	/(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[([^\]]*)\]\s*)?(<<=|>>=|[+\-*/%&^|]=|=(?!=)|\+\+|--)/g;
+	/(?<![A-Za-z0-9_$])([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[([^\]]*)\]\s*)?(<<=|>>=|[+\-*/%&^|]=|=(?!=)|\+\+|--)/g;
 const ARITH_PREFIX_INC_RE = /(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)(?:\s*\[([^\]]*)\])?(?![A-Za-z0-9_])/g;
 const ARITH_IDENT_RE = /(?<![A-Za-z0-9_#])([A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_])/g;
 
@@ -34,6 +34,7 @@ export type ShellWalkState = {
 	readonly vars: ShellVarMap;
 	readonly namerefs: Map<string, string | "unknown">;
 	readonly transformed: Set<string>;
+	readonly integerVars: Set<string>;
 	physical?: boolean | "unknown";
 	envCleared?: boolean;
 	allexport?: boolean | "unknown";
@@ -44,6 +45,7 @@ export const cloneShellWalkState = (c: ShellWalkState): ShellWalkState => ({
 	vars: new Map(c.vars),
 	namerefs: new Map(c.namerefs),
 	transformed: new Set(c.transformed),
+	integerVars: new Set(c.integerVars),
 	physical: c.physical,
 	envCleared: c.envCleared,
 	allexport: c.allexport,
@@ -66,6 +68,7 @@ export function mergeNamerefs(
 
 export function mergeShellWalkStates(a: ShellWalkState, b: ShellWalkState, touched?: Set<string>): ShellWalkState {
 	const transformed = new Set([...a.transformed, ...b.transformed]);
+	const integerVars = new Set([...a.integerVars, ...b.integerVars]);
 	return {
 		cwd: a.cwd === b.cwd ? a.cwd : UNKNOWN_CWD,
 		physical: a.physical === b.physical ? a.physical : "unknown",
@@ -74,6 +77,7 @@ export function mergeShellWalkStates(a: ShellWalkState, b: ShellWalkState, touch
 		vars: mergeShellVarMaps(a.vars, b.vars, touched),
 		namerefs: mergeNamerefs(a.namerefs, b.namerefs),
 		transformed,
+		integerVars,
 	};
 }
 
@@ -85,12 +89,40 @@ export function assignShellWalkState(dst: ShellWalkState, src: ShellWalkState): 
 	for (const [k, v] of src.namerefs) dst.namerefs.set(k, v);
 	dst.transformed.clear();
 	for (const k of src.transformed) dst.transformed.add(k);
+	dst.integerVars.clear();
+	for (const k of src.integerVars) dst.integerVars.add(k);
 }
 
 export function poisonShellWalkState(ts: ShellWalkState, touched?: Set<string>): void {
 	poisonVarMap(ts.vars, touched);
 	ts.namerefs.set("*", "unknown");
 	ts.transformed.add("*");
+	ts.integerVars.add("*");
+}
+
+export const shellWalkSetsChanged = (
+	cur: ShellWalkState,
+	namerefs: ReadonlyMap<string, string | "unknown">,
+	transformed: ReadonlySet<string>,
+	integerVars: ReadonlySet<string>,
+): boolean =>
+	namerefs.size !== cur.namerefs.size ||
+	[...namerefs].some(([k, v]) => cur.namerefs.get(k) !== v) ||
+	transformed.size !== cur.transformed.size ||
+	[...transformed].some((k) => !cur.transformed.has(k)) ||
+	integerVars.size !== cur.integerVars.size ||
+	[...integerVars].some((k) => !cur.integerVars.has(k));
+
+export function copyShellWalkSetsInto(
+	cur: ShellWalkState,
+	namerefs: ReadonlyMap<string, string | "unknown">,
+	transformed: ReadonlySet<string>,
+	integerVars: ReadonlySet<string>,
+): void {
+	cur.namerefs.clear();
+	for (const [k, v] of namerefs) cur.namerefs.set(k, v);
+	for (const k of transformed) cur.transformed.add(k);
+	for (const k of integerVars) cur.integerVars.add(k);
 }
 
 export function applyPwdChange(ts: ShellWalkState, nextCwd: string, touched?: Set<string>): void {
@@ -129,7 +161,8 @@ export function shellWalkStatesEqual(a: ShellWalkState, b: ShellWalkState): bool
 		a.allexport !== b.allexport ||
 		a.vars.size !== b.vars.size ||
 		a.namerefs.size !== b.namerefs.size ||
-		a.transformed.size !== b.transformed.size
+		a.transformed.size !== b.transformed.size ||
+		a.integerVars.size !== b.integerVars.size
 	)
 		return false;
 	for (const [k, av] of a.vars) {
@@ -140,6 +173,7 @@ export function shellWalkStatesEqual(a: ShellWalkState, b: ShellWalkState): bool
 	}
 	for (const [k, av] of a.namerefs) if (b.namerefs.get(k) !== av) return false;
 	for (const k of a.transformed) if (!b.transformed.has(k)) return false;
+	for (const k of a.integerVars) if (!b.integerVars.has(k)) return false;
 	return true;
 }
 
@@ -185,7 +219,16 @@ export function initInlineShellState(
 	)
 		vars.set("PWD", unknownBinding(true));
 	else vars.set("PWD", setBinding(effCwd, true));
-	return { cwd: effCwd, vars, namerefs: new Map(), transformed: new Set(), envCleared, allexport, physical };
+	return {
+		cwd: effCwd,
+		vars,
+		namerefs: new Map(),
+		transformed: new Set(),
+		integerVars: new Set(),
+		envCleared,
+		allexport,
+		physical,
+	};
 }
 
 function splitEnvSplitString(raw: string): string[] | undefined {
@@ -502,6 +545,7 @@ function scanWordInOrder(
 				return collectStripped ? `${stripped} $ ` : "";
 			}
 			const body = src.slice(i + 2, close);
+			let emitName: string | undefined;
 			if (/^[ \t\n|]/u.test(body)) {
 				ctx.onAssignTarget("*");
 				ctx.onUnresolved?.("no-fork command substitution");
@@ -545,12 +589,15 @@ function scanWordInOrder(
 							false,
 							false,
 						);
-					}
+					} else if (!hasPrefix || body[0] === "!") emitName = name;
 				} else {
 					scanWordInOrder(rest, ctx, depth + 1, curInDouble, suppressSingle || curInDouble, false, false);
 				}
 			}
-			if (collectStripped) stripped += " $ ";
+			if (collectStripped) {
+				if (emitName && (/\w/.test(src[i - 1] ?? "") || /\w/.test(src[close + 1] ?? ""))) ctx.onAssignTarget("*");
+				stripped += emitName ? ` $${emitName} ` : " $ ";
+			}
 			i = close;
 			continue;
 		}
@@ -742,10 +789,18 @@ export function applyShellPrefixes(
 	touched: Set<string> | undefined,
 	commitVars: boolean,
 	hooks?: WordExpansionHooks,
+	expand = true,
+	readVars: ReadonlyShellVarMap = ts.vars,
 ): void {
 	for (const p of prefix) {
-		if (p.subscript) applyArithAssignMutations(p.subscript, ts, touched, hooks);
-		applyWordExpansionsInOrder(p.rawValue ?? p.value, ts, touched, hooks);
+		if (expand) {
+			if (p.subscript) applyArithAssignMutations(p.subscript, ts, touched, hooks);
+			applyWordExpansionsInOrder(p.rawValue ?? p.value, ts, touched, hooks);
+			const ref = resolveNamerefTarget(ts.namerefs, p.name);
+			const target = ref.poisonAll ? "*" : ref.isRef ? ref.target : p.name;
+			if (ts.integerVars.has(target) || ts.integerVars.has("*"))
+				applyArithAssignMutations(p.value, ts, touched, hooks);
+		}
 		if (commitVars)
 			applyShellAssignment(
 				p.name,
@@ -755,11 +810,55 @@ export function applyShellPrefixes(
 				touched,
 				p.rawValue,
 				p.append,
-				ts.vars,
+				readVars,
 				undefined,
 				Boolean(p.subscript),
 			);
 	}
+}
+
+const MAX_MAPFILE_CALLBACK_PASSES = 8;
+
+export function runMapfileCallback(
+	cb: ExpandedShellArg | undefined,
+	ts: ShellWalkState,
+	t: Set<string> | undefined,
+	why: string | undefined,
+	classify: (cmd: string, state: ShellWalkState) => EdgeOperation[] | undefined,
+	ops: EdgeOperation[],
+	canContinue: () => boolean,
+): void {
+	const fail = (op: string, msg: string) => {
+		poisonShellWalkState(ts, t);
+		[ts.cwd, ts.physical, ts.allexport] = [UNKNOWN_CWD, "unknown", "unknown"];
+		ops.push({ class: "settings.authority", operation: op, reason: `${msg} (Tier 1)` });
+	};
+	if (!cb || cb.unresolved || why) {
+		fail(cb?.value ?? "mapfile", why ?? "mapfile callback is unresolved");
+		return;
+	}
+	const cbCmd = `${cb.value} "$?" "$?"`;
+	for (let pass = 0; pass < MAX_MAPFILE_CALLBACK_PASSES; pass++) {
+		if (!canContinue()) {
+			fail(cbCmd, "mapfile callback budget exceeded");
+			return;
+		}
+		const next = cloneShellWalkState(ts);
+		const cbOps = classify(cbCmd, next);
+		if (cbOps === undefined) {
+			fail(cbCmd, "mapfile callback could not be classified");
+			return;
+		}
+		ops.push(...cbOps);
+		if (!canContinue()) {
+			fail(cbCmd, "mapfile callback budget exceeded");
+			return;
+		}
+		const merged = mergeShellWalkStates(ts, next, t);
+		if (shellWalkStatesEqual(ts, merged)) return;
+		assignShellWalkState(ts, merged);
+	}
+	fail(cbCmd, "mapfile callback did not converge");
 }
 
 export function applyShellDeclBuiltin(
@@ -776,12 +875,28 @@ export function applyShellDeclBuiltin(
 	const poisonAll = () => poisonShellWalkState(ts, touched);
 	const redecl = /^(?:declare|local|typeset)$/u.test(cmdName);
 	const isDecl = cmdName === "export" || cmdName === "readonly" || redecl;
-	let [sawF, sawV, sawN, readVar, declTransform, declInt] = [false, false, false, false, false, false];
-	let [declExport, declNameref] = [cmdName === "export" ? true : undefined, undefined] as [
+	let [sawF, sawV, sawN, readVar, declTransform] = [false, false, false, false, false];
+	let [declExport, declNameref, declInt] = [cmdName === "export" ? true : undefined, undefined, undefined] as [
+		boolean | undefined,
 		boolean | undefined,
 		boolean | undefined,
 	];
 	const isProtected = (name: string) => ts.transformed.has(name) || ts.transformed.has("*");
+	const targetOf = (lhs: string) => {
+		const ref = resolveNamerefTarget(ts.namerefs, lhs);
+		return ref.poisonAll ? "*" : ref.isRef ? ref.target : lhs;
+	};
+	const isIntLhs = (lhs: string) => {
+		if (declInt !== undefined) return declInt;
+		const target = targetOf(lhs);
+		return target === "*" || ts.integerVars.has(target) || ts.integerVars.has("*");
+	};
+	const updateIntAttr = (lhs: string) => {
+		if (!redecl || declInt === undefined) return;
+		const target = targetOf(lhs);
+		if (declInt) ts.integerVars.add(target);
+		else if (!ts.integerVars.has("*")) ts.integerVars.delete(target);
+	};
 	const markUnknown = (name: string, exp?: ShellVarExport) => {
 		ts.vars.set(name, unknownBinding(exp ?? ts.vars.get(name)?.exported ?? "unknown"));
 		touched?.add(name);
@@ -816,6 +931,7 @@ export function applyShellDeclBuiltin(
 			const target = ref.isRef ? ref.target : name;
 			if (isProtected(target)) markUnknown(target, expOverride);
 			else ts.vars.set(target, unsetBinding(false));
+			if (!ts.integerVars.has("*")) ts.integerVars.delete(target);
 			touched?.add(target);
 			return;
 		}
@@ -948,15 +1064,19 @@ export function applyShellDeclBuiltin(
 				if (rawAssign && !arg.maySplit && allowUnset) {
 					if (rawAssign.subscript) applyArithAssignMutations(rawAssign.subscript, ts, touched, hooks);
 					const lhs = rawAssign.name;
+					const intLhs = !(redecl && declNameref === true) && isIntLhs(lhs);
 					if (redecl && declNameref === true) {
 						ts.namerefs.set(lhs, "unknown");
 						markUnknown(lhs, effExport);
 						if (declTransform) ts.transformed.add(lhs);
-					} else if (rawAssign.append || declTransform || rawAssign.subscript !== undefined) {
+					} else if (rawAssign.append || declTransform || rawAssign.subscript !== undefined || intLhs) {
+						if (intLhs) applyArithAssignMutations(rawAssign.value, ts, touched, hooks);
+						updateIntAttr(lhs);
 						drop({ ...arg, value: lhs, unresolved: false }, 0, effExport);
 						if (declTransform || cmdName === "readonly") ts.transformed.add(lhs);
 					} else {
 						if (redecl && declNameref === false && !isProtected(lhs)) ts.namerefs.delete(lhs);
+						updateIntAttr(lhs);
 						assignDecl(lhs, rawAssign.value, rawAssign.value, false, effExport);
 						if (cmdName === "readonly") ts.transformed.add(lhs);
 					}
@@ -986,21 +1106,31 @@ export function applyShellDeclBuiltin(
 				const lhs = m ? m[1]! : /^[A-Za-z_]\w*(?:\[[^\]]*\])?$/u.test(a) ? a.replace(/\[.*$/u, "") : undefined;
 				if (lhs && !isProtected(lhs)) ts.namerefs.delete(lhs);
 			}
-			if (m && allowUnset && !declTransform && (!arg.expanded || (rawAssign && rawAssign.subscript === undefined))) {
+			const assignLhs = m ? m[1]! : subAssign?.name;
+			const intLhs = assignLhs !== undefined && isIntLhs(assignLhs);
+			if (
+				m &&
+				allowUnset &&
+				!declTransform &&
+				!intLhs &&
+				(!arg.expanded || (rawAssign && rawAssign.subscript === undefined))
+			) {
 				const isAppend = m[2] === "+";
+				updateIntAttr(m[1]!);
 				if (arg.raw !== undefined && !rawAssign) drop({ ...arg, value: m[1]! }, 0, effExport);
 				else assignDecl(m[1]!, m[3]!, rawAssign?.value, isAppend, effExport);
 				if (cmdName === "readonly") ts.transformed.add(m[1]!);
 			} else if (m || subAssign || /^[A-Za-z_]\w*\+=/u.test(a)) {
-				if (declInt && (m || subAssign))
-					applyArithAssignMutations(m ? m[3]! : subAssign!.value, ts, touched, hooks);
+				if (intLhs && (m || subAssign)) applyArithAssignMutations(m ? m[3]! : subAssign!.value, ts, touched, hooks);
 				if (subAssign?.subscript) applyArithAssignMutations(subAssign.subscript, ts, touched, hooks);
 				const target = subAssign ? subAssign.name : a.replace(/\+?=.*/su, "");
 				if (/^[A-Za-z_]\w*(?:\[[^\]]*\])?$/u.test(target)) {
+					updateIntAttr(target.replace(/\[.*$/u, ""));
 					drop({ ...arg, value: target }, 0, effExport);
 					if (declTransform || cmdName === "readonly") ts.transformed.add(target.replace(/\[.*$/u, ""));
 				} else if (arg.expanded) poisonAll();
 			} else if (/^[A-Za-z_]\w*$/u.test(a)) {
+				updateIntAttr(a);
 				if (effExport !== undefined && !declTransform) markExport(a, effExport);
 				else if (redecl || declTransform || (cmdName === "export" && a === "CDPATH")) drop(arg, 0, effExport);
 				if (declTransform || cmdName === "readonly") ts.transformed.add(a);

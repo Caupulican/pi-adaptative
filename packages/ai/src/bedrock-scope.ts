@@ -120,7 +120,6 @@ export async function discoverBedrockInferenceProfiles(
 ): Promise<{ inferenceProfileIds: string[] }> {
 	const normalized = normalizeConnection(connection);
 	await operations.getCallerIdentity(normalized);
-
 	const ids = new Set<string>();
 	const seenTokens = new Set<string>();
 	let nextToken: string | undefined;
@@ -150,13 +149,11 @@ export async function probeBedrockModelAccess(
 	if (modelIds.length > MAX_PROBE_MODELS) {
 		throw new Error(`Bedrock verification is bounded to ${MAX_PROBE_MODELS} model candidates.`);
 	}
-
 	function throwIfCancelled(): void {
 		const { signal } = normalized;
 		if (signal?.aborted)
 			throw signal.reason instanceof Error ? signal.reason : new Error("Bedrock verification was cancelled.");
 	}
-
 	const verifiedModelIds: string[] = [];
 	const failures: BedrockModelProbeFailure[] = [];
 	for (const modelId of modelIds) {

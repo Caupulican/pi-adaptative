@@ -85,7 +85,6 @@ class CommandCodeError extends Error {
 	readonly headers?: Headers;
 	/** The service's own word on trying again, when it gave one, and how many seconds it said to wait. */
 	readonly error?: { availability: { retryable: boolean; retry_after?: number } };
-
 	constructor(
 		message: string,
 		detail: {
@@ -313,7 +312,6 @@ function readToolInput(raw: unknown): ToolInput {
  */
 class UnreadEventKinds {
 	private readonly counts = new Map<string, number>();
-
 	add(kind: string): void {
 		const key = kind.length <= MAX_UNREAD_KIND_CHARS ? kind : `${kind.slice(0, MAX_UNREAD_KIND_CHARS - 1)}…`;
 		this.counts.set(key, (this.counts.get(key) ?? 0) + 1);
@@ -363,7 +361,6 @@ class CommandCodeTurn {
 	private readonly toolSchemas: ReadonlyMap<string, object>;
 	/** Kinds this turn read nothing from, counted across every post. */
 	private readonly unreadKinds = new UnreadEventKinds();
-
 	constructor(
 		model: Model<"command-code-generate">,
 		output: AssistantMessage,
@@ -488,7 +485,6 @@ class CommandCodeTurn {
 			details,
 		});
 	}
-
 	private toolCall(event: ServiceEvent): void {
 		const input = readToolInput(event.input ?? event.args);
 		const providerToolName = typeof event.toolName === "string" ? event.toolName : "";
@@ -497,7 +493,6 @@ class CommandCodeTurn {
 		if (sendsNullForUnset(this.model) && schema) input.arguments = dropNullOptionals(input.arguments, schema);
 		this.emitToolCall(toolInputEventId(event), providerToolName, input);
 	}
-
 	private emitToolCall(id: string | undefined, providerToolName: string, input: ToolInput): void {
 		this.blocks.toolCall({
 			type: "toolCall",
@@ -507,7 +502,6 @@ class CommandCodeTurn {
 			...(input.errorMessage ? { errorMessage: input.errorMessage } : {}),
 		});
 	}
-
 	private finishLeg(finish: ServiceEvent, cacheWriteSeen: number | undefined): string | undefined {
 		const reason = typeof finish.finishReason === "string" ? finish.finishReason : undefined;
 		const raw = typeof finish.rawFinishReason === "string" ? finish.rawFinishReason : reason;
@@ -523,7 +517,6 @@ class CommandCodeTurn {
 		usage.cacheWrite += cacheWrite;
 		usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 		calculateCost(this.model, usage);
-
 		for (const value of [reason, raw]) {
 			if (value !== undefined && REFUSAL_FINISH_REASONS.has(value.trim().toLowerCase())) {
 				throw new CommandCodeError(`Command Code finish reason: ${value}`, { retryable: false });
@@ -546,7 +539,6 @@ export const streamCommandCode: StreamFunction<"command-code-generate", CommandC
 ): AssistantMessageEventStream => {
 	markProviderTransportPreWire(options);
 	const stream = new AssistantMessageEventStream();
-
 	(async () => {
 		const output = createAssistantMessage(model);
 		let turn: CommandCodeTurn | undefined;
@@ -617,7 +609,6 @@ export const streamCommandCode: StreamFunction<"command-code-generate", CommandC
 			terminateAssistantStreamWithError(stream, output, options?.signal, error, { requestOptions: options });
 		}
 	})();
-
 	return stream;
 };
 

@@ -21,7 +21,6 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEve
 			},
 		);
 	}
-
 	override push(event: AssistantMessageEvent): void {
 		if (event.type === "done" || event.type === "error") {
 			const message = event.type === "done" ? event.message : event.error;
@@ -33,7 +32,6 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEve
 		}
 		super.push(event);
 	}
-
 	override end(result?: AssistantMessage): void {
 		if (result !== undefined || this.isSettled()) {
 			super.end(result);

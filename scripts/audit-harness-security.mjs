@@ -513,6 +513,66 @@ function matchUnquotedRedirOp(src, i, limit) {
 	return 0;
 }
 
+function stepNestedSubst(command, j, end, nest, budget, includeParam = false) {
+	const ch = command[j];
+	if (ch === "`") return findSubstClose(command, j + 1, end, true, nest + 1, budget);
+	if (ch === "$" && j + 1 < end && command[j + 1] === "(")
+		return findSubstClose(command, j + 2, end, false, nest + 1, budget);
+	if (includeParam && ch === "$" && j + 1 < end && command[j + 1] === "{")
+		return findParamSubstClose(command, j + 2, end, nest + 1);
+	return -1;
+}
+
+function stepSubstEscapeOrSingleQuote(command, j, end, scan) {
+	const ch = command[j];
+	if (scan.quote === "'") {
+		if (ch === "'") scan.quote = null;
+		return j;
+	}
+	if (ch === "\\" && j + 1 < end) {
+		const cont = skipLineContinuation(command, j, end);
+		scan.escapedChar = cont <= j;
+		return cont > j ? cont - 1 : j + 1;
+	}
+	return -1;
+}
+
+function findParamSubstClose(command, bodyStart, end, nest = 0) {
+	if (nest >= MAX_EXEC_SUBST_DEPTH) return end;
+	let braceDepth = 1;
+	const scan = { quote: null, escapedChar: false };
+	for (let j = bodyStart; j < end; j++) {
+		const ch = command[j];
+		const nextJ = stepSubstEscapeOrSingleQuote(command, j, end, scan);
+		if (nextJ !== -1) {
+			j = nextJ;
+			continue;
+		}
+		const nested = stepNestedSubst(command, j, end, nest, undefined, true);
+		if (nested !== -1) {
+			j = nested;
+			continue;
+		}
+		if (scan.quote === '"') {
+			if (ch === '"') scan.quote = null;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			scan.quote = ch;
+			continue;
+		}
+		if (ch === "{") {
+			braceDepth++;
+			continue;
+		}
+		if (ch === "}") {
+			braceDepth--;
+			if (braceDepth === 0) return j;
+		}
+	}
+	return end;
+}
+
 function readShellToken(command, start, { allowLeadingNewline = false, limit = command.length, stopAtHash = true } = {}) {
 	let i = skipHorizontalSpace(command, start, limit, allowLeadingNewline);
 	if (
@@ -535,6 +595,21 @@ function readShellToken(command, start, { allowLeadingNewline = false, limit = c
 			redir.operand += u;
 		}
 	};
+	const tryConsumeSubst = () => {
+		const ch = command[i];
+		let closeIdx = -1;
+		if (ch === "`") closeIdx = findSubstClose(command, i + 1, limit, true);
+		else if (ch === "$" && i + 1 < limit && command[i + 1] === "(")
+			closeIdx = findSubstClose(command, i + 2, limit, false);
+		else if (ch === "$" && i + 1 < limit && command[i + 1] === "{")
+			closeIdx = findParamSubstClose(command, i + 2, limit);
+		else return false;
+		const nextIdx = closeIdx < limit ? closeIdx + 1 : limit;
+		const chunk = command.slice(i, nextIdx);
+		appendChar(chunk, chunk);
+		i = nextIdx;
+		return true;
+	};
 	while (i < limit) {
 		const ch = command[i];
 		if (quote === "'") {
@@ -556,6 +631,7 @@ function readShellToken(command, start, { allowLeadingNewline = false, limit = c
 			}
 		}
 		if (quote === '"') {
+			if (tryConsumeSubst()) continue;
 			if (ch === '"') quote = null;
 			appendChar(ch, ch === '"' ? "" : ch);
 			i++;
@@ -567,6 +643,7 @@ function readShellToken(command, start, { allowLeadingNewline = false, limit = c
 			i++;
 			continue;
 		}
+		if (tryConsumeSubst()) continue;
 		const redirLen = matchUnquotedRedirOp(command, i, limit);
 		if (redirLen > 0) {
 			if (redir !== null) break;
@@ -705,43 +782,23 @@ function skipCommentAndNewline(command, start, limit = command.length) {
 	return i;
 }
 
-function readReceiverToken(command, start, limit = command.length) {
-	let i = skipHorizontalSpace(command, start, limit, false);
-	if (
-		i >= limit ||
-		/[;|\n\r)#<>]/.test(command[i]) ||
-		(command[i] === "&" && command[i + 1] !== ">")
-	) {
-		return null;
-	}
-	const first = command[i];
-	if (first === '"' || first === "'") {
-		let unquoted = "";
-		let j = i + 1;
-		while (j < limit) {
-			const ch = command[j];
-			if (first === '"' && ch === "\\" && j + 1 < limit) {
-				unquoted += command[j + 1];
-				j += 2;
-				continue;
+function readNextReceiverArg(state, limit = state.command.length, onRedir = null) {
+	while (true) {
+		const tok = readShellToken(state.command, state.pos, { limit });
+		if (!tok || tok.end <= state.pos) return null;
+		state.pos = tok.end;
+		if (tok.redir) {
+			const resolved = resolveRedirToken(state.command, tok, limit);
+			if (resolved.missingTarget) {
+				state.missingRedir = true;
+				return null;
 			}
-			if (ch === first) return { unquoted, end: j + 1 };
-			if (ch === "\n" || ch === "\r") return null;
-			unquoted += ch;
-			j++;
+			state.pos = resolved.end;
+			onRedir?.(resolved);
+			continue;
 		}
-		return null;
+		return tok;
 	}
-	let j = i;
-	while (j < limit && !/[ \t\r\n;|&)<>"']/.test(command[j])) j++;
-	return j === i ? null : { unquoted: command.slice(i, j), end: j };
-}
-
-function skipLeadingRedir(command, pos, limit = command.length) {
-	const tok = readShellToken(command, pos, { limit });
-	if (!tok || tok.end <= pos || !tok.redir) return null;
-	const resolved = resolveRedirToken(command, tok, limit);
-	return resolved ? resolved.end : tok.end;
 }
 
 function consumeReceiverWrapperStep(tok, activeWrapper, wrapperOptionsDone, readNextArg) {
@@ -792,17 +849,18 @@ function applyWrapperStateStep(state, tok, readNext) {
 }
 
 function matchShellReceiverAt(command, start, limit = command.length) {
-	const state = { pos: skipCommentAndNewline(command, start, limit), activeWrapper: null, wrapperOptionsDone: false };
+	const state = {
+		command,
+		pos: skipCommentAndNewline(command, start, limit),
+		activeWrapper: null,
+		wrapperOptionsDone: false,
+		missingRedir: false,
+	};
+	const readNext = () => readNextReceiverArg(state, limit);
 	for (let steps = 0; steps < 32; steps++) {
-		const redirEnd = skipLeadingRedir(command, state.pos, limit);
-		if (redirEnd !== null) {
-			state.pos = redirEnd;
-			continue;
-		}
-		const tok = readReceiverToken(command, state.pos, limit);
-		if (!tok || tok.end <= state.pos) return -1;
-		state.pos = tok.end;
-		const action = applyWrapperStateStep(state, tok, () => readReceiverToken(command, state.pos, limit));
+		const tok = readNext();
+		if (!tok) return -1;
+		const action = applyWrapperStateStep(state, tok, readNext);
 		if (action === "shell") return tok.end;
 		if (action === "reject") return -1;
 	}
@@ -1363,34 +1421,25 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = 
 		return end;
 	}
 	let parenDepth = 1;
-	let quote = null;
+	const scan = { quote: null, escapedChar: false };
 	let canStartComment = true;
 	const caseState = { caseStack: [], atCmdStart: true };
 	for (let j = bodyStart; j < end; j++) {
 		const ch = command[j];
-		if (quote === "'") {
-			if (ch === "'") quote = null;
+		scan.escapedChar = false;
+		const nextJ = stepSubstEscapeOrSingleQuote(command, j, end, scan);
+		if (nextJ !== -1) {
+			j = nextJ;
+			if (scan.escapedChar) {
+				markCaseWord(caseState);
+				canStartComment = false;
+			}
 			continue;
 		}
-		if (ch === "\\" && j + 1 < end) {
-			const cont = skipLineContinuation(command, j, end);
-			if (cont > j) {
-				j = cont - 1;
-				continue;
-			}
-			j++;
-			markCaseWord(caseState);
-			canStartComment = false;
-			continue;
-		}
-		if (quote === '"') {
-			if (ch === "`") {
-				j = findSubstClose(command, j + 1, end, true, nest + 1, budget);
-			} else if (ch === "$" && j + 1 < end && command[j + 1] === "(") {
-				j = findSubstClose(command, j + 2, end, false, nest + 1, budget);
-			} else if (ch === '"') {
-				quote = null;
-			}
+		if (scan.quote === '"') {
+			const nested = stepNestedSubst(command, j, end, nest, budget);
+			if (nested !== -1) j = nested;
+			else if (ch === '"') scan.quote = null;
 			continue;
 		}
 		if (ch === "#" && canStartComment) {
@@ -1402,7 +1451,7 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = 
 			continue;
 		}
 		if (ch === "'" || ch === '"') {
-			quote = ch;
+			scan.quote = ch;
 			markCaseWord(caseState);
 			canStartComment = false;
 			continue;
@@ -1770,29 +1819,28 @@ function findSuspiciousScriptMatches(command) {
 function isPipedToShellAt(command, pipeIdx, isPipeStderr, unquotedSeg) {
 	if (!producerStdoutHitsPipe(unquotedSeg, isPipeStderr)) return false;
 	const state = {
+		command,
 		pos: skipCommentAndNewline(command, pipeIdx + (isPipeStderr ? 2 : 1)),
 		activeWrapper: null,
 		wrapperOptionsDone: false,
+		missingRedir: false,
 	};
 	let matchedShell = false;
 	const recvFds = new Map([["0", "pipe"]]);
+	const onRedir = (resolved) =>
+		applyReceiverRedir(recvFds, resolved.fd, resolved.op, resolved.operand, resolved.operandRaw);
+	const readNext = () => readNextReceiverArg(state, command.length, onRedir);
 	for (let steps = 0; matchedShell || steps < 32; steps++) {
-		const tok = readShellToken(command, state.pos);
-		if (!tok || tok.end <= state.pos) break;
-		state.pos = tok.end;
-		if (tok.redir) {
-			const resolved = resolveRedirToken(command, tok);
-			if (resolved.missingTarget) {
+		const tok = readNext();
+		if (!tok) {
+			if (state.missingRedir) {
 				if (matchedShell) recvFds.set("0", "unknown");
 				else return false;
-				break;
 			}
-			state.pos = resolved.end;
-			applyReceiverRedir(recvFds, resolved.fd, resolved.op, resolved.operand, resolved.operandRaw);
-			continue;
+			break;
 		}
 		if (matchedShell) continue;
-		const action = applyWrapperStateStep(state, tok, () => readShellToken(command, state.pos));
+		const action = applyWrapperStateStep(state, tok, readNext);
 		if (action === "shell") matchedShell = true;
 		else if (action === "reject") return false;
 	}

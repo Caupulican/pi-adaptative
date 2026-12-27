@@ -353,7 +353,6 @@ function classifySimpleCommand(
 			.toLowerCase()
 			.replace(/\.(?:exe|cmd|bat)$/u, "");
 		const rest = args.slice(1);
-
 		const runningValues = RUNNING_WRAPPER_VALUE_OPTIONS.get(program);
 		if (runningValues) {
 			let next = afterWrapperOptions(
@@ -604,7 +603,6 @@ function classifyShellPackageInstall(
 					reason: stripped?.unresolvedReason ?? "Shell command could not be tokenized cleanly.",
 				};
 	}
-
 	let result: ShellAcquisitionAssessment = { kind: "none" };
 	const heredocIssue =
 		stripped?.unresolvedReason ??
@@ -630,7 +628,6 @@ function classifyShellPackageInstall(
 			}
 		}
 	}
-
 	if (dialect === "posix") {
 		const parsed = parseShellCompound(tokens, { allowHereDocuments: true });
 		if (typeof parsed === "string") {
@@ -642,7 +639,6 @@ function classifyShellPackageInstall(
 		}
 		return mergeAssessments(result, classifyCompoundNodes(parsed, dialect, depth, baseOffline));
 	}
-
 	for (const words of collectShellCommandWords(tokens)) {
 		result = mergeAssessments(result, classifySimpleCommand(words, dialect, depth, baseOffline));
 		if (result.kind === "package_install") return result;
@@ -693,7 +689,6 @@ export class ExternalCapabilityAcquisitionGate {
 	private readonly onSemanticFailure?: ExternalCapabilityAcquisitionGateDeps["onSemanticFailure"];
 	private readonly resolveRouteFn?: ExternalCapabilityAcquisitionGateDeps["resolveRoute"];
 	private readonly records: ExternalAcquisitionRecord[] = [];
-
 	constructor(deps: ExternalCapabilityAcquisitionGateDeps = {}) {
 		this.decisionEngine = deps.decisionEngine;
 		this.availableCapabilities = new Set(deps.availableCapabilities ?? []);
@@ -726,7 +721,6 @@ export class ExternalCapabilityAcquisitionGate {
 			allowPackageInstalls: this.charterAuthority.allowPackageInstalls || granted.allowPackageInstalls === true,
 		};
 	}
-
 	getRecords(): readonly ExternalAcquisitionRecord[] {
 		return [...this.records];
 	}
@@ -739,7 +733,6 @@ export class ExternalCapabilityAcquisitionGate {
 			: request.command
 				? sha256Hex(request.command)
 				: sha256Hex(request.source);
-
 		const deterministicFindings = this.inspectDeterministic(request, targetContent);
 		const authority = this.authorityNow();
 
@@ -754,7 +747,6 @@ export class ExternalCapabilityAcquisitionGate {
 				message: "Network downloads are not authorized by the execution charter.",
 			});
 		}
-
 		const inferredAssessment =
 			request.packageInstall === undefined && request.unresolvedExecution === undefined
 				? classifyPackageInstall(request, request.dialect)
@@ -764,7 +756,6 @@ export class ExternalCapabilityAcquisitionGate {
 		const unresolvedReason =
 			request.unresolvedReason ??
 			(inferredAssessment?.kind === "unresolved" ? inferredAssessment.reason : undefined);
-
 		if (!authority.allowPackageInstalls && packageInstall) {
 			deterministicFindings.push({
 				id: "charter-package-install-prohibited",
@@ -772,7 +763,6 @@ export class ExternalCapabilityAcquisitionGate {
 				message: "Package installs are not authorized by the execution charter.",
 			});
 		}
-
 		if (unresolvedExecution) {
 			const detail = unresolvedReason ? ` (${unresolvedReason})` : "";
 			deterministicFindings.push(
@@ -799,7 +789,6 @@ export class ExternalCapabilityAcquisitionGate {
 				message: "Executing externally-obtained script content is not authorized by the execution charter.",
 			});
 		}
-
 		const hasHardDeny = deterministicFindings.some((f) => f.level === "deny");
 		const hasRiskSignals = deterministicFindings.some(
 			(f) =>
@@ -823,7 +812,6 @@ export class ExternalCapabilityAcquisitionGate {
 					f.id === "security-control-tampering" ||
 					f.id === "shell-env-hijacking",
 			);
-
 			if (isSevereExploit || (!fetchToShell && !unpinnedPkg)) {
 				const record = this.createAndStoreRecord(request, digest, deterministicFindings, "deny", null);
 				const firstDeny = deterministicFindings.find((f) => f.level === "deny");
@@ -855,7 +843,6 @@ export class ExternalCapabilityAcquisitionGate {
 		let sideEffectsProportionate = true;
 		let sourceMatchesCapability = true;
 		let semanticDecisionObserved = false;
-
 		if (this.decisionEngine) {
 			try {
 				const judgedRequest = request.request?.trim() || "(no request recorded)";
@@ -909,7 +896,6 @@ export class ExternalCapabilityAcquisitionGate {
 				denied: true,
 			};
 		}
-
 		if (!acquisitionRequired || !sourceMatchesCapability) {
 			const record = this.createAndStoreRecord(request, digest, deterministicFindings, "deny", null);
 			return {
@@ -921,7 +907,6 @@ export class ExternalCapabilityAcquisitionGate {
 				denied: true,
 			};
 		}
-
 		if (!sideEffectsProportionate || saferExistingPreferred || hasRiskSignals) {
 			const safeRoute = this.determineSafeRoute(request);
 			return this.safeRouteDecision(
@@ -936,7 +921,6 @@ export class ExternalCapabilityAcquisitionGate {
 
 		// FR-089: Routine allow is silent
 		const record = this.createAndStoreRecord(request, digest, deterministicFindings, "allow", "direct_verified");
-
 		return {
 			disposition: "allow",
 			chosenRoute: "direct_verified",
@@ -947,7 +931,6 @@ export class ExternalCapabilityAcquisitionGate {
 			denied: false,
 		};
 	}
-
 	private inspectDeterministic(request: AcquisitionRequest, text: string): DeterministicFinding[] {
 		const codeText = stripShellCommentsAndQuotes(text);
 		const rules: readonly [boolean, string, "deny" | "warn", string][] = [
@@ -1056,7 +1039,6 @@ export class ExternalCapabilityAcquisitionGate {
 		if (this.resolveRouteFn) return this.resolveRouteFn(route, request);
 		return resolveDefaultSafeRoute(route, request);
 	}
-
 	private determineSafeRoute(request: AcquisitionRequest): string {
 		if (request.capabilityId && this.availableCapabilities.has(request.capabilityId)) return "existing_installed";
 		if (request.source.includes("npm") && this.installedPackages.has(request.source)) return "existing_installed";
@@ -1065,7 +1047,6 @@ export class ExternalCapabilityAcquisitionGate {
 		if (request.source.startsWith("http://") || request.source.startsWith("https://")) return "inspected_source";
 		return "local_minimal_synthesis";
 	}
-
 	private createAndStoreRecord(
 		request: AcquisitionRequest,
 		digest: string,

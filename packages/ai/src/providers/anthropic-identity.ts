@@ -31,12 +31,10 @@ export class AnthropicCompatibilityResolver {
 	private readonly now: () => number;
 	private cache: { key: string; expiresAt: number; snapshot: AnthropicCompatibilitySnapshot } | undefined;
 	private readonly pending = new Map<string, Promise<AnthropicCompatibilitySnapshot>>();
-
 	constructor(inspector: ClaudeCompatibilityInspectionPort, now: () => number = () => performance.now()) {
 		this.inspector = inspector;
 		this.now = now;
 	}
-
 	resolve(
 		key: string,
 		override?: string,
@@ -60,7 +58,6 @@ export class AnthropicCompatibilityResolver {
 		this.pending.set(key, promise);
 		return promise;
 	}
-
 	private async inspect(
 		override?: string,
 		environment?: InstalledCliEnvironment,
@@ -73,7 +70,6 @@ export class AnthropicCompatibilityResolver {
 		}
 		return this.snapshot(result);
 	}
-
 	private snapshot(result: ClaudeInstallationInspection): AnthropicCompatibilitySnapshot {
 		const reviewed =
 			result.status === "inspected"

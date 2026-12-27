@@ -50,7 +50,6 @@ function getProcEnv(key: string): string | undefined {
 
 	// If process.env already has entries, the bug is not triggered.
 	if (Object.keys(procEnv).length > 0) return undefined;
-
 	if (_procEnvCache === null) {
 		_procEnvCache = new Map();
 		try {
@@ -66,7 +65,6 @@ function getProcEnv(key: string): string | undefined {
 			// /proc/self/environ may not be readable.
 		}
 	}
-
 	return _procEnvCache.get(key);
 }
 
@@ -120,7 +118,6 @@ function getApiKeyEnvVars(provider: string): readonly string[] | undefined {
 	if (provider === "fugu") {
 		return ["SAKANA_API_KEY", "FUGU_API_KEY"];
 	}
-
 	const envMap: Record<string, string> = {
 		typesafe: "TYPESAFE_API_KEY",
 		openai: "OPENAI_API_KEY",
@@ -155,7 +152,6 @@ function getApiKeyEnvVars(provider: string): readonly string[] | undefined {
 		"xiaomi-token-plan-ams": "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
 		"xiaomi-token-plan-sgp": "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
 	};
-
 	const envVar = envMap[provider];
 	return envVar ? [envVar] : undefined;
 }
@@ -172,10 +168,8 @@ export function findEnvKeys(provider: string): string[] | undefined;
 export function findEnvKeys(provider: string): string[] | undefined {
 	const envVars = getApiKeyEnvVars(provider);
 	if (!envVars) return undefined;
-
 	const procEnv = getProcessEnv();
 	if (!procEnv) return undefined;
-
 	const found = envVars.filter((envVar) => !!procEnv[envVar] || !!getProcEnv(envVar));
 	return found.length > 0 ? found : undefined;
 }
@@ -228,12 +222,10 @@ export function getEnvApiKey(provider: string): string | undefined {
 			getProcEnv("GCLOUD_PROJECT")
 		);
 		const hasLocation = !!(procEnv?.GOOGLE_CLOUD_LOCATION || getProcEnv("GOOGLE_CLOUD_LOCATION"));
-
 		if (hasCredentials && hasProject && hasLocation) {
 			return "<authenticated>";
 		}
 	}
-
 	if (provider === "amazon-bedrock") {
 		// Amazon Bedrock supports multiple credential sources:
 		// 1. AWS_PROFILE - named profile from ~/.aws/credentials
@@ -262,7 +254,6 @@ export function getEnvApiKey(provider: string): string | undefined {
 			return "<authenticated>";
 		}
 	}
-
 	return undefined;
 }
 

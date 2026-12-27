@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, lstatSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { lstatSync, statSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 import {
 	isLocalGitEndpoint,
@@ -17,6 +17,7 @@ import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
 import { execCommand, GIT_SNAPSHOT_OPTIONS, withoutInheritedGitLocation } from "../util/exec.ts";
 import { createProcessScratchDirectory, removeProcessScratchDirectory } from "../util/process-scratch.ts";
+import { CommitIndexSyncError, captureOwnedIndexState, writeBoundCommit } from "./delivery-bound-commit.ts";
 import type { CommitReceipt, PublishReceipt, PushReceipt, SideEffectReceipt } from "./delivery-bundle.ts";
 import {
 	captureRemotePushTargetsSync,
@@ -48,6 +49,8 @@ import {
 const LOCAL_GIT_TIMEOUT_MS = 30_000;
 const NETWORK_GIT_TIMEOUT_MS = 120_000;
 const GIT_OUTPUT_MAX_BYTES = 1_048_576;
+
+export { CommitIndexSyncError };
 
 /** Only a check made before a Git write can authorize reconsidering the candidate. */
 export class CandidateChangedBeforeDispatch extends Error {}
@@ -288,7 +291,7 @@ async function gitRawOutput(repoRoot: string, args: readonly string[], options?:
 }
 
 const gitOutput = async (repoRoot: string, args: readonly string[], options?: GitRunOptions) =>
-	(await gitRawOutput(repoRoot, args, options)).replace(/\n$/, "");
+	(await gitRawOutput(repoRoot, args, options)).replace(/\r?\n$/u, "");
 
 const gitText = (repoRoot: string, args: readonly string[], options?: GitRunOptions) =>
 	gitOutput(repoRoot, args, options).then((text) => text.trim());
@@ -353,7 +356,7 @@ async function prepareSignedTagObject(deliveryRoot: string, tagName: string, sha
 		const objectFormat = await gitText(deliveryRoot, ["rev-parse", "--show-object-format"], { signal });
 		const objectsDir = resolve(
 			deliveryRoot,
-			await gitText(deliveryRoot, ["rev-parse", "--git-path", "objects"], { signal }),
+			await gitOutput(deliveryRoot, ["rev-parse", "--git-path", "objects"], { signal }),
 		);
 		const cfg = await gitExec(
 			deliveryRoot,
@@ -522,13 +525,34 @@ interface AdmissionBaseline {
 	readonly readable: boolean;
 	readonly paths: readonly string[];
 	readonly head: string;
+	readonly headRef?: string;
+}
+
+function captureHeadSymbolicRefSync(repoRoot: string): { ok: true; headRef?: string } | { ok: false } {
+	try {
+		const stdout = execFileSync("git", ["symbolic-ref", "-q", "HEAD"], {
+			cwd: repoRoot,
+			encoding: "utf8",
+			timeout: LOCAL_GIT_TIMEOUT_MS,
+			maxBuffer: GIT_OUTPUT_MAX_BYTES,
+			stdio: ["ignore", "pipe", "pipe"],
+			env: { ...withoutInheritedGitLocation(), GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" },
+		});
+		return { ok: true, headRef: stdout.replace(/\r?\n$/u, "") };
+	} catch (error) {
+		const status = (error as { status?: number | null })?.status;
+		if (status === 1) return { ok: true, headRef: undefined };
+		return { ok: false };
+	}
 }
 
 function captureBaseline(repoRoot: string): AdmissionBaseline {
 	try {
 		const head = execFileText(repoRoot, ["rev-parse", "HEAD"]);
+		const sym = captureHeadSymbolicRefSync(repoRoot);
+		if (!sym.ok) return { readable: false, paths: [], head: "" };
 		const porcelain = execFileText(repoRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
-		return { readable: true, paths: parsePorcelainZ(porcelain), head };
+		return { readable: true, paths: parsePorcelainZ(porcelain), head, headRef: sym.headRef };
 	} catch {
 		return { readable: false, paths: [], head: "" };
 	}
@@ -543,7 +567,7 @@ function execFileText(repoRoot: string, args: readonly string[]): string {
 		// A failure carries git's stderr in the thrown error instead of printing it to the host terminal.
 		stdio: ["ignore", "pipe", "pipe"],
 		env: { ...withoutInheritedGitLocation(), GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" },
-	}).replace(/\n$/, "");
+	}).replace(/\r?\n$/u, "");
 }
 
 function parseRemoteRefSha(listed: string, exactRef: string): string | undefined {
@@ -680,7 +704,7 @@ const asOptStr = (value: unknown) => (value === undefined ? undefined : asStr(va
 async function readHeadSymbolicRef(repoRoot: string, signal?: AbortSignal): Promise<string | undefined> {
 	const r = await gitExec(repoRoot, ["symbolic-ref", "-q", "HEAD"], { signal });
 	throwIfGitResultAbnormal(r);
-	if (r.code === 0) return r.stdout.trim();
+	if (r.code === 0) return r.stdout.replace(/\r?\n$/u, "");
 	if (r.code === 1) return undefined;
 	throw new Error(formatGitError(r.stderr));
 }
@@ -719,6 +743,18 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 	const admittedRemoteTargets = identityValid
 		? captureRemotePushTargetsSync(deliveryRoot)
 		: new Map<string, ResolvedPushTarget>();
+	const certifiedIndexStates = new Map<string, string>();
+	const certifiedIndexKey = (parent: string, tree: string, paths: readonly string[]) =>
+		`${parent}\0${tree}\0${paths.join("\0")}`;
+	const boundCommitGit = {
+		exec: gitExec,
+		throwIfAbnormal: throwIfGitResultAbnormal,
+		rawOutput: gitRawOutput,
+		output: gitOutput,
+		text: gitText,
+		assertQueryCode: assertGitQueryCode,
+		readHeadSymbolicRef,
+	};
 
 	function resolvePinnedTarget(
 		remote: string,
@@ -798,7 +834,10 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		if (head !== expectedSha) throw new CandidateChangedBeforeDispatch("stale_candidate");
 	}
 
-	async function assertOwnedPaths(paths: readonly string[], signal?: AbortSignal): Promise<string> {
+	async function assertOwnedPaths(
+		paths: readonly string[],
+		signal?: AbortSignal,
+	): Promise<{ parent: string; headRef: string | undefined }> {
 		assertVerifiedWorktree();
 		if (paths.length === 0 || !baseline.readable) throw new Error("delivery_unsafe_unowned_changes");
 		const current = await porcelainPaths(deliveryRoot, signal);
@@ -812,68 +851,23 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		}
 		const parent = await gitText(deliveryRoot, ["rev-parse", "HEAD"], { signal });
 		if (parent !== baseline.head && baseline.head) throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
-		return parent;
+		const headRef = await readHeadSymbolicRef(deliveryRoot, signal);
+		if (baseline.head && headRef !== baseline.headRef)
+			throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
+		return { parent, headRef };
 	}
 
 	async function certifyOwnedCandidate(
 		paths: readonly string[],
 		signal?: AbortSignal,
 	): Promise<ApprovedCandidateTree> {
-		const parent = await assertOwnedPaths(paths, signal);
+		const { parent } = await assertOwnedPaths(paths, signal);
+		const indexState = await captureOwnedIndexState(deliveryRoot, paths, signal);
 		const built = await buildOwnedTree(deliveryRoot, parent, paths, signal);
 		removeProcessScratchDirectory(built.directory);
+		const key = certifiedIndexKey(parent, built.tree, paths);
+		if (!certifiedIndexStates.has(key)) certifiedIndexStates.set(key, indexState);
 		return { parent, tree: built.tree, digest: candidateTreeDigest(built.tree) };
-	}
-
-	async function writeBoundCommit(
-		directory: string,
-		index: string,
-		approvedParent: string,
-		approvedTreeOid: string,
-		paths: readonly string[],
-		message: string,
-		signal?: AbortSignal,
-		assertAuthority?: () => void,
-	): Promise<string> {
-		const headRefBefore = await readHeadSymbolicRef(deliveryRoot, signal);
-		const tmpGitDir = join(directory, "gitdir");
-		mkdirSync(tmpGitDir);
-		writeFileSync(join(tmpGitDir, "HEAD"), `${approvedParent}\n`, "utf8");
-		writeFileSync(join(tmpGitDir, "commondir"), `${commonDir!.replaceAll("\\", "/")}\n`, "utf8");
-		const wtConfig = join(resolved.gitDir!, "config.worktree");
-		const wtStat = lstatSync(wtConfig, { throwIfNoEntry: false });
-		if (wtStat?.isFile() && !wtStat.isSymbolicLink() && wtStat.size <= 65_536) {
-			copyFileSync(wtConfig, join(tmpGitDir, "config.worktree"));
-		}
-		// shortcut: hooks see detached HEAD in tmpGitDir and update-ref assumes files ref storage; revisit for branch-aware hooks or reftable.
-		await gitText(deliveryRoot, ["-c", "core.bare=false", "commit", "-m", message], {
-			signal,
-			env: { GIT_DIR: tmpGitDir, GIT_WORK_TREE: deliveryRoot, GIT_INDEX_FILE: index },
-		});
-		const sha = await gitText(deliveryRoot, ["--git-dir", tmpGitDir, "rev-parse", "HEAD"], { signal });
-		if ((await gitText(deliveryRoot, ["rev-parse", `${sha}^{tree}`], { signal })) !== approvedTreeOid)
-			throw new Error("candidate_tree_mismatch");
-		if ((await gitText(deliveryRoot, ["rev-parse", `${sha}^`], { signal })) !== approvedParent)
-			throw new Error("commit_parent_mismatch");
-		await assertGitQueryCode(
-			deliveryRoot,
-			["rev-parse", "--verify", "--quiet", `${sha}^2`],
-			"commit_parent_mismatch",
-			signal,
-		);
-		if ((await readHeadSymbolicRef(deliveryRoot, signal)) !== headRefBefore)
-			throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
-		assertReadyToWrite(signal, undefined, assertAuthority);
-		const subject = message.split(/\r?\n/u, 1)[0]!.slice(0, 200);
-		const cas = await gitExec(deliveryRoot, ["update-ref", "-m", `commit: ${subject}`, "HEAD", sha, approvedParent], {
-			signal,
-		});
-		throwIfGitResultAbnormal(cas);
-		if (cas.code !== 0) throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
-		await gitText(deliveryRoot, ["--literal-pathspecs", "reset", "--quiet", sha, "--", ...paths], {
-			env: { GIT_LITERAL_PATHSPECS: "1" },
-		});
-		return sha;
 	}
 
 	return {
@@ -890,22 +884,33 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			if (certified.parent !== approvedParent) throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
 			if (certified.tree !== approvedTreeOid) throw new CandidateChangedBeforeDispatch("candidate_tree_mismatch");
 			assertReadyToWrite(signal, request.beforeWrite, request.assertAuthority);
-			const recheckedParent = await assertOwnedPaths(paths, signal);
-			if (recheckedParent !== approvedParent) throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
+			const rechecked = await assertOwnedPaths(paths, signal);
+			if (rechecked.parent !== approvedParent) throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
 			const built = await buildOwnedTree(deliveryRoot, approvedParent, paths, signal);
 			try {
 				if (built.tree !== approvedTreeOid) throw new CandidateChangedBeforeDispatch("candidate_tree_mismatch");
 				assertReadyToWrite(signal, undefined, request.assertAuthority);
-				const sha = await writeBoundCommit(
-					built.directory,
-					built.index,
+				const expectedIndexState =
+					certifiedIndexStates.get(certifiedIndexKey(approvedParent, approvedTreeOid, paths)) ??
+					(await captureOwnedIndexState(deliveryRoot, paths, signal));
+				const sha = await writeBoundCommit({
+					deliveryRoot,
+					resolvedGitDir: resolved.gitDir!,
+					commonDir: commonDir!,
+					directory: built.directory,
+					tempIndex: built.index,
 					approvedParent,
 					approvedTreeOid,
 					paths,
+					expectedIndexState,
+					headRefBefore: rechecked.headRef,
 					message,
 					signal,
-					request.assertAuthority,
-				);
+					assertAuthority: request.assertAuthority,
+					assertReadyToWrite,
+					candidateChanged: (reason) => new CandidateChangedBeforeDispatch(reason),
+					git: boundCommitGit,
+				});
 				return { sha };
 			} finally {
 				removeProcessScratchDirectory(built.directory);
@@ -988,6 +993,8 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			if (commitSha !== sha) throw new Error("tag_commit_mismatch");
 			assertReadyToWrite(signal, beforeWrite, assertAuthority);
 			await verifyTagReady();
+			if ((await shouldSignAnnotatedTag(deliveryRoot, signal)) !== mustSign)
+				throw new CandidateChangedBeforeDispatch("tag_signing_policy_changed");
 			assertReadyToWrite(signal, undefined, assertAuthority);
 			await gitText(deliveryRoot, ["update-ref", "--no-deref", ref, objectSha, "0".repeat(objectSha.length)], {
 				signal,

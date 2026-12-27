@@ -50,7 +50,6 @@ async function exchangeAuthorizationCode(
 		() => controller.abort(new Error("OpenRouter OAuth token exchange timed out")),
 		TOKEN_EXCHANGE_TIMEOUT_MS,
 	);
-
 	let response: Response;
 	let body: JsonObject = {};
 	try {
@@ -74,7 +73,6 @@ async function exchangeAuthorizationCode(
 		clearTimeout(timeout);
 		signal?.removeEventListener("abort", onAbort);
 	}
-
 	if (!response.ok) {
 		const detail = errorDetail(body);
 		throw new Error(`OpenRouter OAuth key exchange failed (HTTP ${response.status})${detail ? `: ${detail}` : ""}`);
@@ -99,7 +97,6 @@ async function startCallbackServer(
 		rejectCredential = reject;
 	});
 	void credential.catch(() => {});
-
 	let claimed = false;
 	let settled = false;
 	let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -116,7 +113,6 @@ async function startCallbackServer(
 				sendHtml(response, 409, oauthErrorHtml("This OAuth callback has already been used."));
 				return;
 			}
-
 			const oauthError = requestUrl.searchParams.get("error");
 			if (oauthError) {
 				const description = requestUrl.searchParams.get("error_description") ?? oauthError;
@@ -124,14 +120,12 @@ async function startCallbackServer(
 				finish({ error: new Error(`OpenRouter authorization failed: ${description}`) });
 				return;
 			}
-
 			const code = requestUrl.searchParams.get("code");
 			if (!code) {
 				sendHtml(response, 400, oauthErrorHtml("OpenRouter returned no authorization code."));
 				return;
 			}
 			claimed = true;
-
 			try {
 				const result = await exchangeAuthorizationCode(code, verifier, signal);
 				sendHtml(response, 200, oauthSuccessHtml("Signed in to OpenRouter. You may now close this page."));
@@ -143,7 +137,6 @@ async function startCallbackServer(
 			}
 		})();
 	});
-
 	const finish = (result: { credential: OAuthCredentials } | { error: Error }): void => {
 		if (settled) return;
 		settled = true;
@@ -153,7 +146,6 @@ async function startCallbackServer(
 		if ("credential" in result) resolveCredential(result.credential);
 		else rejectCredential(result.error);
 	};
-
 	await new Promise<void>((resolve, reject) => {
 		server.once("error", reject);
 		server.listen(0, callbackHost, () => {
@@ -161,7 +153,6 @@ async function startCallbackServer(
 			resolve();
 		});
 	});
-
 	server.on("error", (error) => finish({ error }));
 	onAbort = () => finish({ error: new Error("Login cancelled") });
 	signal?.addEventListener("abort", onAbort, { once: true });
@@ -171,7 +162,6 @@ async function startCallbackServer(
 		throw new Error("Login cancelled");
 	}
 	timeout = setTimeout(() => finish({ error: new Error("OpenRouter OAuth login timed out") }), LOGIN_TIMEOUT_MS);
-
 	const address = server.address();
 	if (!address || typeof address === "string") {
 		finish({ error: new Error("Could not determine the OpenRouter OAuth callback port") });

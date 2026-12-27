@@ -24,21 +24,16 @@ export async function listModels(modelRegistry: ListModelsModelSource, searchPat
 	if (loadError) {
 		console.error(chalk.yellow(`Warning: errors loading models.json:\n${loadError}`));
 	}
-
 	const models = modelRegistry.getAvailable({ includeHidden: true });
-
 	if (models.length === 0) {
 		console.log(formatNoModelsAvailableMessage());
 		return;
 	}
-
 	const filteredModels = createModelSearch()(models, searchPattern);
-
 	if (filteredModels.length === 0) {
 		console.log(`No models matching "${searchPattern}"`);
 		return;
 	}
-
 	const showPlan = filteredModels.some((model) => model.catalogMinimumPlan);
 	const showStatus = filteredModels.some((model) => model.catalogHidden);
 	const headers = ["provider", "model", "context", "max-out", "thinking", "images", "text-tools"];

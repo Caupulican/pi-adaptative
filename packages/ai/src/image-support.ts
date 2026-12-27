@@ -15,7 +15,6 @@ export function normalizeImageDataUrl(item: Pick<ImageContent, "data" | "mimeTyp
 	if (typeof item.data !== "string") return undefined;
 	const trimmed = item.data.trim();
 	if (trimmed.length === 0) return undefined;
-
 	let innerMime: string | undefined;
 	let rawPayload = trimmed;
 	if (/^data:/i.test(trimmed)) {
@@ -29,16 +28,13 @@ export function normalizeImageDataUrl(item: Pick<ImageContent, "data" | "mimeTyp
 	} else if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
 		return undefined;
 	}
-
 	const mime = normalizeImageMimeType(item.mimeType) ?? normalizeImageMimeType(innerMime);
 	if (!mime) return undefined;
-
 	const payload = rawPayload.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
 	if (payload.length === 0 || payload.length % 4 === 1) return undefined;
 	const remainder = payload.length % 4;
 	const padded = remainder === 0 ? payload : `${payload}${"=".repeat(4 - remainder)}`;
 	if (!/^[A-Za-z0-9+/]+={0,2}$/.test(padded)) return undefined;
-
 	try {
 		const decoded = atob(padded);
 		if (decoded.length === 0) return undefined;

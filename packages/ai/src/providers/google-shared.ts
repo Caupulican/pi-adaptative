@@ -74,7 +74,6 @@ function getGoogleThinkingBudget(
 	if (customBudget !== undefined) {
 		return customBudget;
 	}
-
 	const normalizedModelId = modelId.toLowerCase();
 	if (normalizedModelId.includes("2.5-pro")) {
 		const budgets: Record<GoogleThinkingEffort, number> = {
@@ -85,7 +84,6 @@ function getGoogleThinkingBudget(
 		};
 		return budgets[effort];
 	}
-
 	if (normalizedModelId.includes("2.5-flash-lite")) {
 		const budgets: Record<GoogleThinkingEffort, number> = {
 			minimal: 512,
@@ -95,7 +93,6 @@ function getGoogleThinkingBudget(
 		};
 		return budgets[effort];
 	}
-
 	if (normalizedModelId.includes("2.5-flash")) {
 		const budgets: Record<GoogleThinkingEffort, number> = {
 			minimal: 128,
@@ -105,7 +102,6 @@ function getGoogleThinkingBudget(
 		};
 		return budgets[effort];
 	}
-
 	return -1;
 }
 
@@ -228,7 +224,6 @@ export function convertMessages<T extends GoogleApiType>(
 		});
 		pendingToolResultImageParts = [];
 	};
-
 	for (const msg of transformedMessages) {
 		if (msg.role !== "toolResult") flushPendingToolResultImages();
 		if (msg.role === "user") {
@@ -260,7 +255,6 @@ export function convertMessages<T extends GoogleApiType>(
 			const parts: Part[] = [];
 			// transformMessages already removed signatures and converted thinking from incompatible models.
 			let firstFunctionCall = true;
-
 			for (const block of msg.content) {
 				if (block.type === "text" || block.type === "thinking") {
 					const thought = block.type === "thinking";
@@ -293,7 +287,6 @@ export function convertMessages<T extends GoogleApiType>(
 					parts.push(part);
 				}
 			}
-
 			if (parts.length === 0) continue;
 			contents.push({
 				role: "model",
@@ -305,7 +298,6 @@ export function convertMessages<T extends GoogleApiType>(
 			const imageContent = model.input.includes("image")
 				? msg.content.filter((c): c is ImageContent => c.type === "image")
 				: [];
-
 			const hasText = textResult.length > 0;
 			const hasImages = imageContent.length > 0;
 
@@ -316,14 +308,12 @@ export function convertMessages<T extends GoogleApiType>(
 
 			// Use "output" key for success, "error" key for errors as per SDK documentation
 			const responseValue = hasText ? sanitizeSurrogates(textResult) : hasImages ? "(see attached image)" : "";
-
 			const imageParts: Part[] = imageContent.map((imageBlock) => ({
 				inlineData: {
 					mimeType: imageBlock.mimeType,
 					data: imageBlock.data,
 				},
 			}));
-
 			const includeId = requiresToolCallId(model.id);
 			const functionResponsePart: Part = {
 				functionResponse: {
@@ -353,7 +343,6 @@ export function convertMessages<T extends GoogleApiType>(
 			}
 		}
 	}
-
 	flushPendingToolResultImages();
 	return contents;
 }

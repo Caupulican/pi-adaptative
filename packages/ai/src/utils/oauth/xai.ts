@@ -197,13 +197,11 @@ async function postForm(
 	const request = oauthFormRequest(fields, signal, options.headers);
 	const requestSignal = request.signal;
 	const response = await fetchXaiAuth(url, request, signal);
-
 	if (response.status === options.statusWithoutBody) {
 		void response.body?.cancel().catch(() => {});
 		signal?.throwIfAborted();
 		return { ok: response.ok, status: response.status, body: {} };
 	}
-
 	let body: JsonObject;
 	try {
 		requestSignal.throwIfAborted();
@@ -324,7 +322,6 @@ async function pollForTokens(
 					},
 				};
 			}
-
 			const error = response.body.error;
 			if (error === "authorization_pending") return { status: "pending" };
 			if (error === "slow_down") return { status: "slow_down" };
@@ -448,7 +445,6 @@ async function loginXaiBrowser(callbacks: OAuthLoginCallbacks): Promise<OAuthCre
 				? "Complete sign-in in your browser, or paste the resulting callback URL."
 				: "Complete sign-in in your browser.",
 		});
-
 		const callbackInput = callback.waitForAuthorization().then((authorization) => ({
 			...authorization,
 			source: "callback" as const,

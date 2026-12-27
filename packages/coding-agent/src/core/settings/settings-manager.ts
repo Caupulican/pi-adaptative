@@ -360,15 +360,19 @@ export class SettingsManager {
 		selection = this.profileSelection(this.configuredProfileNames()),
 		cwd = this.storage.getProfileResolutionBaseDir?.() ?? process.cwd(),
 	) {
-		this.profileDiagnosticKeys.clear();
+		const previousKeys = this.profileDiagnosticKeys;
+		this.profileDiagnosticKeys = new Set();
 		const registry = this.buildProfileRegistry(selection, cwd);
+		const messages: string[] = [];
 		for (const diagnostic of registry.listDiagnostics()) {
 			const path = diagnostic.path ? ` (${diagnostic.path})` : "";
-			this.reportProfileDiagnostic("global", `Profile diagnostic${path}: ${diagnostic.message}`);
+			messages.push(`Profile diagnostic${path}: ${diagnostic.message}`);
 		}
 		for (const { ref, profile } of registry.active) {
-			if (!profile) this.reportProfileDiagnostic("global", `Active profile not found: ${ref}`);
+			if (!profile) messages.push(`Active profile not found: ${ref}`);
 		}
+		this.errors = this.errors.filter((e) => !previousKeys.has(`${e.scope}:${e.error.message}`));
+		for (const message of messages) this.reportProfileDiagnostic("global", message);
 		return registry;
 	}
 	resolveActiveResourceProfiles(cwd?: string, options?: ResourceProfileLookupOptions) {

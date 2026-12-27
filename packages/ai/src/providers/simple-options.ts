@@ -55,10 +55,8 @@ export function adjustMaxTokensForThinking(
 	let thinkingBudget = thinkingBudgetForLevel(reasoningLevel, customBudgets);
 	const maxTokens =
 		baseMaxTokens === undefined ? modelMaxTokens : Math.min(baseMaxTokens + thinkingBudget, modelMaxTokens);
-
 	if (maxTokens <= thinkingBudget) {
 		thinkingBudget = Math.max(0, maxTokens - minOutputTokens);
 	}
-
 	return { maxTokens, thinkingBudget };
 }

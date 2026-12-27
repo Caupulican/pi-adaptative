@@ -83,14 +83,12 @@ export function artifactLoadProofSource(artifactPath: string, mode: "load" | "ca
  */
 export function compileCapabilityProofObligations(kind: CapabilityKind, artifactPath: string): CapabilitySpecProof {
 	const bytesProof = compileNodeProofCommand(artifactBytesProofSource(artifactPath));
-
 	if (kind === "runtime_patch" || kind === "composition") {
 		return {
 			deterministic_tests: [bytesProof],
 			task_specific_test: bytesProof,
 		};
 	}
-
 	return {
 		deterministic_tests: [bytesProof, compileNodeProofCommand(artifactLoadProofSource(artifactPath, "load"))],
 		task_specific_test: compileNodeProofCommand(artifactLoadProofSource(artifactPath, "callable")),

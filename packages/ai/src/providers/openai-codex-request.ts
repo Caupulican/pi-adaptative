@@ -71,7 +71,6 @@ export function buildRequestBody(
 					: []),
 			])
 		: messages;
-
 	const body: RequestBody = {
 		model: model.id,
 		store: false,
@@ -88,7 +87,6 @@ export function buildRequestBody(
 		parallel_tool_calls: !lite,
 		...(model.openaiCodexAccessProgram ? { access_programs: { cyber: model.openaiCodexAccessProgram } } : {}),
 	};
-
 	if (options?.temperature !== undefined) {
 		body.temperature = options.temperature;
 	}
@@ -97,11 +95,9 @@ export function buildRequestBody(
 	if (options?.serviceTier !== undefined && options.serviceTier !== "default") {
 		body.service_tier = options.serviceTier;
 	}
-
 	if (!lite && tools.length > 0) {
 		body.tools = tools;
 	}
-
 	const requestedEffort =
 		options?.reasoningEffort ??
 		(lite && model.defaultThinkingLevel !== "persistent" ? model.defaultThinkingLevel : undefined);
@@ -128,6 +124,5 @@ export function buildRequestBody(
 			...(lite ? { context: options?.reasoningContext ?? "all_turns" } : {}),
 		};
 	}
-
 	return body;
 }

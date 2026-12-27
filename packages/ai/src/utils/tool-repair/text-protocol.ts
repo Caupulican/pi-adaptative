@@ -166,7 +166,6 @@ function findToolEnvelopes(text: string): EnvelopeMatch[] {
 			body: text.slice(bodyStart, bodyEnd),
 		});
 	}
-
 	const toolCallEnvelope = new RegExp(`<${TOOL_CALL_TAG}>([\\s\\S]*?)</${TOOL_CALL_TAG}>`, "g");
 	for (const match of text.matchAll(toolCallEnvelope)) {
 		matches.push({
@@ -176,7 +175,6 @@ function findToolEnvelopes(text: string): EnvelopeMatch[] {
 			body: match[1] ?? "",
 		});
 	}
-
 	const fence = new RegExp(`\`\`\`(?:${FENCED_JSON_LABELS.join("|")})\\s*\\n([\\s\\S]*?)\\n?\`\`\``, "gi");
 	for (const match of text.matchAll(fence)) {
 		matches.push({
@@ -186,7 +184,6 @@ function findToolEnvelopes(text: string): EnvelopeMatch[] {
 			body: match[1] ?? "",
 		});
 	}
-
 	const functionEnvelope = new RegExp(
 		`<${FUNCTION_TAG}\\s+name=(["'])(.*?)\\1\\s*>([\\s\\S]*?)</${FUNCTION_TAG}\\s*>`,
 		"g",
@@ -200,7 +197,6 @@ function findToolEnvelopes(text: string): EnvelopeMatch[] {
 			body: match[3] ?? "",
 		});
 	}
-
 	return matches.sort((a, b) => a.start - b.start);
 }
 
@@ -422,7 +418,6 @@ function parseEnvelope(match: EnvelopeMatch): EnvelopeBody | undefined {
 		};
 	}
 	const parsed = parsedValue.value;
-
 	const wrappedTool = asRecord(parsed.tool);
 	const nameValue = parsed.name ?? (typeof parsed.tool === "string" ? parsed.tool : undefined) ?? wrappedTool?.name;
 	if (typeof nameValue !== "string") return undefined;

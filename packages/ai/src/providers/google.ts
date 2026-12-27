@@ -21,7 +21,6 @@ export const streamSimpleGoogle: StreamFunction<"google-generative-ai", SimpleSt
 	options?: SimpleStreamOptions,
 ) => {
 	const apiKey = requireProviderApiKey(model.provider, options?.apiKey);
-
 	return streamGoogle(model, context, buildGoogleSimpleOptions(model, options, apiKey));
 };
 
@@ -38,7 +37,6 @@ function createClient(
 	if (model.headers || optionsHeaders) {
 		httpOptions.headers = { ...model.headers, ...optionsHeaders };
 	}
-
 	return new GoogleGenAI({
 		apiKey,
 		httpOptions: Object.keys(httpOptions).length > 0 ? httpOptions : undefined,

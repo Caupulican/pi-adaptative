@@ -690,6 +690,7 @@ export function buildCommandEnvVars(
 		envCleared?: boolean;
 		namerefs?: ReadonlyMap<string, string | "unknown">;
 		transformed?: ReadonlySet<string>;
+		readVars?: ReadonlyShellVarMap;
 	},
 ): ShellVarMap {
 	const cmdVars: ShellVarMap = new Map();
@@ -703,7 +704,7 @@ export function buildCommandEnvVars(
 		}
 	}
 	if (prefix.length === 0) return cmdVars;
-	const readVars: ShellVarMap = new Map(callerVars);
+	const readVars: ShellVarMap = new Map(opts.readVars ?? callerVars);
 	for (const p of prefix) {
 		const prevRead = readVars.get(p.name);
 		const ref = resolveNamerefTarget(opts.namerefs, p.name);

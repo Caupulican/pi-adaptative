@@ -39,7 +39,6 @@ export class AntigravityContinuationState {
 	private suppressedFinish = false;
 	private forwardedTerminal = false;
 	private lastRetryError: unknown;
-
 	constructor(outputLimit: number | undefined, maxRetries?: number) {
 		if (maxRetries !== undefined && !Number.isFinite(maxRetries)) throw new Error("Invalid Antigravity retry count");
 		this.outputLimit = outputLimit;
@@ -48,16 +47,13 @@ export class AntigravityContinuationState {
 			Math.max(0, Math.floor(maxRetries ?? MAX_CHECKPOINT_RETRIES)),
 		);
 	}
-
 	get continuationToken(): string {
 		if (!this.checkpoint) throw new Error("Antigravity continuation has no checkpoint");
 		return this.checkpoint;
 	}
-
 	get retryCount(): number {
 		return this.checkpointRetries;
 	}
-
 	record(event: AntigravityStreamEvent): GoogleGenAiResponse {
 		const candidate = event.candidates?.[0];
 		if (candidate) {
@@ -173,16 +169,13 @@ export class AntigravityContinuationState {
 		this.lastRetryError = error;
 		return true;
 	}
-
 	finishBudgetError(): GoogleGenAiResponse | undefined {
 		if (this.continuationCount > 0 && !this.unsafeOutput) return this.maxTokensResponse();
 		return undefined;
 	}
-
 	private isContinuableFinish(finish: string | undefined): boolean {
 		return finish === "CONTINUATION" || finish === "MAX_TOKENS";
 	}
-
 	private canContinue(): boolean {
 		return (
 			this.isContinuableFinish(this.lastFinish) &&
@@ -193,7 +186,6 @@ export class AntigravityContinuationState {
 			this.hasOutputAllowance()
 		);
 	}
-
 	private hasOutputAllowance(): boolean {
 		const output =
 			this.priorThoughts +
@@ -202,7 +194,6 @@ export class AntigravityContinuationState {
 			(this.legUsage?.candidatesTokenCount ?? 0);
 		return !this.outputLimit || this.outputLimit <= 0 || output < this.outputLimit;
 	}
-
 	private commitLeg(checkpointOnly: boolean): void {
 		this.priorThoughts += checkpointOnly ? this.checkpointThoughts : (this.legUsage?.thoughtsTokenCount ?? 0);
 		this.priorAnswers += checkpointOnly ? this.checkpointAnswers : (this.legUsage?.candidatesTokenCount ?? 0);
@@ -216,7 +207,6 @@ export class AntigravityContinuationState {
 		this.suppressedFinish = false;
 		this.forwardedTerminal = false;
 	}
-
 	private projectUsage(current: GoogleUsageMetadata, prefix?: GoogleUsageMetadata): GoogleUsageMetadata {
 		const initial = prefix ?? this.initialUsage ?? current;
 		const promptTokenCount = initial.promptTokenCount ?? 0;
@@ -237,7 +227,6 @@ export class AntigravityContinuationState {
 			toolUsePromptTokensDetails: initial.toolUsePromptTokensDetails,
 		});
 	}
-
 	private maxTokensResponse(): GoogleGenAiResponse {
 		return {
 			candidates: [{ finishReason: "MAX_TOKENS" as FinishReason }],
