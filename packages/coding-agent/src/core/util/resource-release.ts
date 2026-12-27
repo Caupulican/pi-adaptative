@@ -98,20 +98,17 @@ export interface AsyncRetainedReleasesOptions<T> extends RetainedReleaseOptionsB
 const DEFAULT_BASE_DELAY_MS = 1_000;
 const DEFAULT_MAX_DELAY_MS = 30_000;
 const MAX_RETRY_ERROR_CHARS = 1_024;
-
 interface MutableEntry<T> {
 	readonly key: string;
 	readonly value: T;
 	cause: string;
 	failures: number;
 }
-
 function settledOutcome(result: ReleaseAttemptResult | undefined): SettledRelease<unknown>["outcome"] {
 	if (result === undefined || result === "released") return { kind: "released" };
 	if ("superseded" in result) return { kind: "superseded", detail: result.superseded };
 	return { kind: "abandoned", cause: result.abandoned, reaper: result.reaper };
 }
-
 /**
  * The bookkeeping both retry owners share. The backoff counts failed passes, not failed entries: a set that starts from
  * empty starts at the base delay, a pass over every entry with no failure resets it, and a filtered pass only ever
@@ -124,7 +121,6 @@ interface ReleasePass<T> {
 	fail(entry: MutableEntry<T>, error: unknown): void;
 	end(): unknown[];
 }
-
 abstract class RetainedReleaseSet<T> {
 	protected readonly entries = new Map<string, MutableEntry<T>>();
 	protected readonly base: RetainedReleaseOptionsBase<T>;
@@ -139,48 +135,38 @@ abstract class RetainedReleaseSet<T> {
 	private failedPasses = 0;
 	private isClosed = false;
 	private retryError: string | undefined;
-
 	protected constructor(options: RetainedReleaseOptionsBase<T>) {
 		this.base = options;
 		this.timers = options.timers ?? SYSTEM_TIMER_PORT;
 		this.baseDelayMs = options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS;
 		this.maxDelayMs = options.maxDelayMs ?? DEFAULT_MAX_DELAY_MS;
 	}
-
 	get retryOwner(): string {
 		return this.base.retryOwner;
 	}
-
 	get size(): number {
 		return this.entries.size;
 	}
-
 	/** True once `close()` ran: entries may remain, but no alarm is armed for them any more. */
 	get closed(): boolean {
 		return this.isClosed;
 	}
-
 	has(key: string): boolean {
 		return this.entries.has(key);
 	}
-
 	get(key: string): RetainedRelease<T> | undefined {
 		const entry = this.entries.get(key);
 		return entry === undefined ? undefined : { ...entry };
 	}
-
 	keys(): string[] {
 		return [...this.entries.keys()];
 	}
-
 	values(): T[] {
 		return [...this.entries.values()].map((entry) => entry.value);
 	}
-
 	entriesSnapshot(): RetainedRelease<T>[] {
 		return [...this.entries.values()].map((entry) => ({ ...entry }));
 	}
-
 	/**
 	 * Keeps a resource whose release failed with `error` and arms the backoff alarm. Retaining a key again replaces its
 	 * value and counts one more failure. Alarm failure leaves ownership retained and is reported separately.
@@ -193,14 +179,12 @@ abstract class RetainedReleaseSet<T> {
 		this.arm();
 		return { kind: "retained", cause, retryOwner: this.base.retryOwner };
 	}
-
 	/** The owner took the resource back (re-adoption) or another path released it: nothing retries it any more. */
 	delete(key: string): boolean {
 		const deleted = this.entries.delete(key);
 		if (deleted && this.entries.size === 0 && this.disarm().length === 0) this.retryError = undefined;
 		return deleted;
 	}
-
 	/** Wakes `listener` after every retry pass that settled at least one entry. */
 	subscribe(listener: (settled: readonly SettledRelease<T>[]) => void): () => void {
 		this.listeners.add(listener);
@@ -208,7 +192,6 @@ abstract class RetainedReleaseSet<T> {
 			this.listeners.delete(listener);
 		};
 	}
-
 	snapshot(): RetainedReleaseSnapshot {
 		return {
 			retryOwner: this.base.retryOwner,
@@ -217,15 +200,12 @@ abstract class RetainedReleaseSet<T> {
 			...(this.retryError !== undefined ? { retryError: this.retryError } : {}),
 		};
 	}
-
 	/** Invalidates the alarm for good, even if clearing it fails. Entries remain for a last-chance pass. */
 	close(): void {
 		this.isClosed = true;
 		this.disarm();
 	}
-
 	protected abstract scheduledRetry(): void;
-
 	/** One pass over the (matching) entries, captured before it starts; `end()` settles the bookkeeping and wakes listeners. */
 	protected beginPass(options: RetainedReleaseRetryOptions<T>): ReleasePass<T> {
 		const errors: unknown[] = [];
@@ -271,7 +251,6 @@ abstract class RetainedReleaseSet<T> {
 			},
 		};
 	}
-
 	private finishPass(
 		failed: boolean,
 		filtered: boolean,
@@ -299,7 +278,6 @@ abstract class RetainedReleaseSet<T> {
 			}
 		}
 	}
-
 	/** Infrastructure failure is an explicit result, never cancellation of the serial retry queue. */
 	protected reportRetryFailure(error: unknown): unknown[] {
 		const failure = new Error(`${this.retryOwner} retry infrastructure failed: ${causeHeadline(error)}`, {
@@ -315,7 +293,6 @@ abstract class RetainedReleaseSet<T> {
 		}
 		return [error];
 	}
-
 	private reportListener(error: unknown): void {
 		try {
 			this.base.reportListenerFailure?.(error);
@@ -323,7 +300,6 @@ abstract class RetainedReleaseSet<T> {
 			// The release already stands; a failing diagnostic sink cannot undo or repeat it.
 		}
 	}
-
 	private arm(): unknown[] {
 		if (this.isClosed || this.timer !== undefined || this.entries.size === 0) return [];
 		const delayMs = Math.min(this.maxDelayMs, this.baseDelayMs * 2 ** Math.min(this.failedPasses, 16));
@@ -345,7 +321,6 @@ abstract class RetainedReleaseSet<T> {
 		this.retryError = undefined;
 		return [];
 	}
-
 	private disarm(): unknown[] {
 		const timer = this.timer;
 		// Invalidate before the adapter call: a failed clear may still leave the callback queued.
@@ -361,16 +336,13 @@ abstract class RetainedReleaseSet<T> {
 		}
 	}
 }
-
 /** A retry owner whose release is synchronous: a pass runs to its end before `retry` returns. */
 export class RetainedReleases<T> extends RetainedReleaseSet<T> {
 	private readonly release: RetainedReleasesOptions<T>["release"];
-
 	constructor(options: RetainedReleasesOptions<T>) {
 		super(options);
 		this.release = options.release;
 	}
-
 	/** Attempts matching entries once; failures retain resources and report any unavailable retry alarm. */
 	retry(options: RetainedReleaseRetryOptions<T>): unknown[] {
 		try {
@@ -387,7 +359,6 @@ export class RetainedReleases<T> extends RetainedReleaseSet<T> {
 			return this.reportRetryFailure(error);
 		}
 	}
-
 	protected scheduledRetry(): void {
 		this.retry({ report: true });
 	}
@@ -400,27 +371,22 @@ export class RetainedReleases<T> extends RetainedReleaseSet<T> {
 export class AsyncRetainedReleases<T> extends RetainedReleaseSet<T> {
 	private readonly release: AsyncRetainedReleasesOptions<T>["release"];
 	private tail: Promise<unknown> = Promise.resolve();
-
 	constructor(options: AsyncRetainedReleasesOptions<T>) {
 		super(options);
 		this.release = options.release;
 	}
-
 	retry(options: RetainedReleaseRetryOptions<T>): Promise<unknown[]> {
 		const pass = this.tail.then(() => this.pass(options)).catch((error: unknown) => this.reportRetryFailure(error));
 		this.tail = pass;
 		return pass;
 	}
-
 	/** Resolves once every pass requested so far has ended. */
 	settled(): Promise<void> {
 		return this.tail.then(() => undefined);
 	}
-
 	protected scheduledRetry(): void {
 		void this.retry({ report: true });
 	}
-
 	private async pass(options: RetainedReleaseRetryOptions<T>): Promise<unknown[]> {
 		const pass = this.beginPass(options);
 		for (const entry of pass.entries) {

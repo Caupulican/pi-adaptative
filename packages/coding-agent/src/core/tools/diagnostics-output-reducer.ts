@@ -31,7 +31,6 @@ import type { OutputReducer, OutputReductionRequest } from "./output-reduction.t
  */
 const FRAMED_ERRORS_PER_MESSAGE: Record<OutputReductionLevel, number> = { standard: 2, compact: 1 };
 const FRAMED_ERRORS_TOTAL: Record<OutputReductionLevel, number> = { standard: 8, compact: 3 };
-
 interface Diagnostic {
 	path: string;
 	line: number;
@@ -42,14 +41,12 @@ interface Diagnostic {
 	/** Frame and note lines kept for errors, already indented for the grouped layout. */
 	frame: string[];
 }
-
 interface ParsedDiagnostics {
 	diagnostics: Diagnostic[];
 	/** Lines that belong to no diagnostic and are not progress noise, in order. */
 	other: string[];
 	droppedLines: number;
 }
-
 function locatedDiagnostic(
 	match: RegExpExecArray,
 	severity: Diagnostic["severity"],
@@ -66,31 +63,25 @@ function locatedDiagnostic(
 		frame: [],
 	};
 }
-
 const PROGRESS_LINE_RE =
 	/^\s*(?:Compiling|Checking|Downloading|Downloaded|Updating|Fresh|Blocking|Building|Documenting|Installing|Locking|Adding|Removing|Waiting)\b/u;
 const NPM_PROGRESS_RE = /^\s*[▐▌█░#=>-]*\s*(?:progress|reify|idealTree|fetchMetadata)\b/iu;
-
 /** cmake/make/ninja/go/dotnet/fpc build progress: `[ 12%] Building CXX object …`, `go: downloading …`. */
 const BUILD_PROGRESS_RE =
 	/^\s*(?:\[\s*\d+%\]|\[\d+\/\d+\]|go: (?:downloading|finding|extracting)\b|make(?:\[\d+\])?: (?:Entering|Leaving) directory|Restored\b|Determining projects to restore|Free Pascal Compiler version|Target (?:OS|CPU):|Compiling \S+\.p(?:as|p)$|Linking\b|\d+ lines compiled,)/u;
-
 function recordOther(line: string, other: string[]): 0 | 1 {
 	if (PROGRESS_LINE_RE.test(line) || NPM_PROGRESS_RE.test(line) || BUILD_PROGRESS_RE.test(line)) return 1;
 	other.push(line);
 	return 0;
 }
-
 // ---------------------------------------------------------------------------------------------
 // rustc (human format, as cargo check/build/clippy print it)
 // ---------------------------------------------------------------------------------------------
-
 const RUSTC_HEADER_RE = /^(error|warning)(?:\[([A-Za-z0-9_:]+)\])?: (.+)$/u;
 const RUSTC_LOCATION_RE = /^\s*-->\s+(.+?):(\d+):(\d+)\s*$/u;
 const RUSTC_LINT_NOTE_RE = /^\s*=\s+note: `#\[(?:warn|deny|forbid)\(([A-Za-z0-9_:]+)\)\]`/u;
 const RUSTC_SUMMARY_RE =
 	/^(?:warning: `[^`]+` \([^)]*\) generated \d+ warnings?|error: could not compile|error: aborting due to|warning: build failed|error: (?:test failed|process didn't exit successfully)|\s*Finished\b)/u;
-
 function parseRustc(lines: string[]): ParsedDiagnostics | undefined {
 	const diagnostics: Diagnostic[] = [];
 	const other: string[] = [];
@@ -159,25 +150,21 @@ function parseRustc(lines: string[]): ParsedDiagnostics | undefined {
 	if (diagnostics.length === 0 && dropped === 0) return undefined;
 	return { diagnostics, other, droppedLines: dropped };
 }
-
 // ---------------------------------------------------------------------------------------------
 // tsc: `path(line,col): error TS1234: message` (plain) or `path:line:col - error TS1234: message`
 // followed by a code frame (--pretty, colors already stripped by the generic stage)
 // ---------------------------------------------------------------------------------------------
-
 const TSC_LINE_RE = /^(.+?)\((\d+),(\d+)\): (error|warning) (TS\d+): (.+)$/u;
 const TSC_PRETTY_LINE_RE = /^(.+?):(\d+):(\d+) - (error|warning) (TS\d+): (.+)$/u;
 const TSC_SUMMARY_RE = /^Found \d+ errors?(?: in .+)?\.$/u;
 const TSC_TABLE_RE = /^(?:Errors\s+Files|\s+\d+\s+\S.*:\d+)$/u;
 /** Type-heavy messages run to thousands of characters; the head names the types, the raw output has the rest. */
 const MAX_MESSAGE_CHARS = 300;
-
 function clipMessage(message: string): string {
 	return message.length <= MAX_MESSAGE_CHARS
 		? message
 		: `${message.slice(0, MAX_MESSAGE_CHARS)}… [+${message.length - MAX_MESSAGE_CHARS} chars]`;
 }
-
 function parseTsc(lines: string[]): ParsedDiagnostics | undefined {
 	const diagnostics: Diagnostic[] = [];
 	const other: string[] = [];
@@ -212,14 +199,11 @@ function parseTsc(lines: string[]): ParsedDiagnostics | undefined {
 	if (diagnostics.length === 0) return undefined;
 	return { diagnostics, other, droppedLines: dropped };
 }
-
 // ---------------------------------------------------------------------------------------------
 // eslint (stylish): a path line, then `  line:col  severity  message  rule`, then `✖ N problems`
 // ---------------------------------------------------------------------------------------------
-
 const ESLINT_LINE_RE = /^\s+(\d+):(\d+)\s+(error|warning|✖|⚠)\s+(.+?)\s{2,}(\S+)$/u;
 const ESLINT_SUMMARY_RE = /^\s*(?:✖|✔|×)?\s*\d+ problems?\b/u;
-
 function parseEslint(lines: string[]): ParsedDiagnostics | undefined {
 	const diagnostics: Diagnostic[] = [];
 	const other: string[] = [];
@@ -259,18 +243,15 @@ function parseEslint(lines: string[]): ParsedDiagnostics | undefined {
 	if (diagnostics.length === 0) return undefined;
 	return { diagnostics, other, droppedLines: dropped };
 }
-
 // ---------------------------------------------------------------------------------------------
 // biome (default reporter without colors): `path:line:col rule [FIXABLE] ━━━`, then `× message`
 // ---------------------------------------------------------------------------------------------
-
 const BIOME_HEADER_RE = /^(\S+?):(\d+):(\d+) (\S+)(?:\s+FIXABLE)?\s+━+\s*$/u;
 const BIOME_MESSAGE_RE = /^\s*([×!i])\s+(.+)$/u;
 const BIOME_FRAME_RE = /^\s*>?\s*\d*\s*│/u;
 const BIOME_ADVICE_RE = /^\s*i\s+\S/u;
 const BIOME_SUMMARY_RE =
 	/^(?:Checked \d+ files? in .+|Found \d+ (?:errors?|warnings?)\.?|Formatter would have printed|Skipped \d+ files?\.?)/u;
-
 function parseBiome(lines: string[]): ParsedDiagnostics | undefined {
 	const diagnostics: Diagnostic[] = [];
 	const other: string[] = [];
@@ -320,16 +301,13 @@ function parseBiome(lines: string[]): ParsedDiagnostics | undefined {
 	if (diagnostics.length === 0) return undefined;
 	return { diagnostics, other, droppedLines: dropped };
 }
-
 // ---------------------------------------------------------------------------------------------
 // Language-agnostic grammars: what nearly every compiler and linter prints, one diagnostic per
 // line with a location. gcc/clang/mypy/pylint/htmlhint (GNU), MSVC and Free Pascal/Delphi
 // (parenthesised), Go (no severity word), PHP (`… in path on line N`), ruff/flake8 (code first).
 // Frames (indented source echoes, `~~~`/`^` markers) follow their diagnostic and are budgeted.
 // ---------------------------------------------------------------------------------------------
-
 type Severity = Diagnostic["severity"];
-
 function severityOf(word: string | undefined, fallback: Severity = "error"): Severity {
 	const lower = (word ?? "").toLowerCase();
 	if (lower.includes("error")) return "error";
@@ -337,13 +315,11 @@ function severityOf(word: string | undefined, fallback: Severity = "error"): Sev
 	if (["note", "info", "hint", "remark", "notice", "deprecated"].includes(lower)) return "info";
 	return fallback;
 }
-
 interface LocationGrammar {
 	name: string;
 	pattern: RegExp;
 	build(match: RegExpExecArray): Diagnostic;
 }
-
 const LOCATION_GRAMMARS: LocationGrammar[] = [
 	{
 		// PHP: `PHP Fatal error:  Uncaught Error: … in /app/x.php on line 12` (with or without the prefix).
@@ -398,11 +374,9 @@ const LOCATION_GRAMMARS: LocationGrammar[] = [
 		build: (match) => locatedDiagnostic(match, "error", clipMessage(match[4])),
 	},
 ];
-
 const FRAME_LINE_RE = /^(?:\s+\S|\s*\d+\s*\||\s*[~^]+)/u;
 /** A report is worth restructuring when at least this many lines are diagnostics. */
 const MIN_GENERIC_DIAGNOSTICS = 3;
-
 function matchLocation(line: string): Diagnostic | undefined {
 	for (const grammar of LOCATION_GRAMMARS) {
 		const match = grammar.pattern.exec(line);
@@ -410,7 +384,6 @@ function matchLocation(line: string): Diagnostic | undefined {
 	}
 	return undefined;
 }
-
 /** Count of lines any grammar accepts, stopping early: the cheap test `applies` runs on unknown commands. */
 export function countDiagnosticLines(text: string, stopAt = MIN_GENERIC_DIAGNOSTICS): number {
 	let count = 0;
@@ -446,11 +419,9 @@ function parseGeneric(lines: string[]): ParsedDiagnostics | undefined {
 	if (diagnostics.length < MIN_GENERIC_DIAGNOSTICS) return undefined;
 	return { diagnostics, other, droppedLines: dropped };
 }
-
 // ---------------------------------------------------------------------------------------------
 // Python tracebacks: keep the exception, the first frame and the last frames; the middle is a count.
 // ---------------------------------------------------------------------------------------------
-
 const TRACEBACK_HEADER_RE = /^Traceback \(most recent call last\):\s*$/u;
 const TRACEBACK_FRAME_RE = /^\s+File "(.+?)", line (\d+)(?:, in (.+))?$/u;
 const TRACEBACK_KEPT_TAIL: Record<OutputReductionLevel, number> = { standard: 3, compact: 2 };
@@ -510,20 +481,16 @@ export function reducePythonTracebacks(
 // ---------------------------------------------------------------------------------------------
 // Grouped rendering shared by every toolchain
 // ---------------------------------------------------------------------------------------------
-
 function positionOf(diagnostic: Diagnostic): string {
 	return diagnostic.column !== undefined ? `${diagnostic.line}:${diagnostic.column}` : `${diagnostic.line}`;
 }
-
 function messageKey(diagnostic: Diagnostic): string {
 	return `${diagnostic.severity}\0${diagnostic.code ?? ""}\0${diagnostic.message}`;
 }
-
 function labelOf(diagnostic: Diagnostic): string {
 	const code = diagnostic.code ? `[${diagnostic.code}]` : "";
 	return `${diagnostic.severity}${code}: ${diagnostic.message}`;
 }
-
 /** Frames survive for the first instances of each distinct message, within a total budget. */
 class FrameBudget {
 	private readonly perMessage = new Map<string, number>();
@@ -544,7 +511,6 @@ class FrameBudget {
 		}
 	}
 }
-
 function renderGrouped(parsed: ParsedDiagnostics, level: OutputReductionLevel): string {
 	const out: string[] = [];
 	const budget = new FrameBudget(level);
@@ -575,7 +541,6 @@ function renderGrouped(parsed: ParsedDiagnostics, level: OutputReductionLevel): 
 	for (const line of parsed.other) out.push(line);
 	return `${out.join("\n")}\n`;
 }
-
 function parserFor(
 	classification: CommandFamilyClassification,
 ): ((lines: string[]) => ParsedDiagnostics | undefined) | undefined {

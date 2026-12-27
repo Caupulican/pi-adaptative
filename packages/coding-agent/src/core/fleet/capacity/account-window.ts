@@ -52,7 +52,6 @@ const MAX_WORKER_AGE_MS = 6 * 60 * 60_000;
 /** The jitter bound of a window reopen whose length is unknown, and the cap of every reopen's jitter. */
 const REOPEN_JITTER_UNKNOWN_MS = 10_000;
 const REOPEN_JITTER_CAP_MS = 30_000;
-
 interface WindowRecord {
 	w: number;
 	ssthresh: number;
@@ -62,12 +61,10 @@ interface WindowRecord {
 	/** When the current block was recorded; its length bounds the reopen jitter. */
 	blockedAt?: number;
 }
-
 /** A live fleet worker on an account, as a process wrote it: its claim's account and the holder that claimed it. */
 interface WorkerRecord extends HolderRecord {
 	readonly account: string;
 }
-
 interface AccountsFile {
 	readonly v: 1;
 	readonly accounts: Readonly<Record<string, WindowRecord>>;
@@ -96,17 +93,14 @@ export interface AccountWindowCaller {
 function finiteNumber(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value);
 }
-
 function validEpochMs(value: unknown): value is number {
 	return finiteNumber(value) && Math.abs(value) <= MAX_TIME_CLIP_MS;
 }
-
 function formatRetryUntil(timestamp: number): string {
 	if (!validEpochMs(timestamp)) return "an unknown reset time";
 	const date = new Date(timestamp);
 	return Number.isFinite(date.getTime()) ? date.toISOString() : "an unknown reset time";
 }
-
 function parseAccountsFile(value: unknown): AccountsFile | undefined {
 	if (!isPlainRecord(value) || value.v !== 1 || !isPlainRecord(value.accounts)) return undefined;
 	const accounts: Record<string, WindowRecord> = {};
@@ -134,17 +128,14 @@ function parseAccountsFile(value: unknown): AccountsFile | undefined {
 		}
 	return { v: 1, accounts, workers };
 }
-
 function halfWindow(width: number): number {
 	return Math.max(1, Math.floor(width / 2));
 }
-
 /** The later decrease wins; between equal decreases, the later update. */
 function newer(a: WindowRecord, b: WindowRecord): WindowRecord {
 	if (a.lastDecreaseAt !== b.lastDecreaseAt) return a.lastDecreaseAt > b.lastDecreaseAt ? a : b;
 	return a.updatedAt >= b.updatedAt ? a : b;
 }
-
 /** One account's merged record: the newer window, and the later block while it still holds at `now`. */
 function mergeRecord(a: WindowRecord | undefined, b: WindowRecord | undefined, now: number): WindowRecord | undefined {
 	const winner = a && b ? newer(a, b) : (a ?? b);
@@ -161,7 +152,6 @@ function mergeRecord(a: WindowRecord | undefined, b: WindowRecord | undefined, n
 			}
 		: open;
 }
-
 /** A uniform fraction in [0, 1) seeded by this process, the account and the episode: no two processes reopen in step. */
 function seededFraction(accountKey: string, episode: number): number {
 	return sha256Prefix(`${process.pid}:${accountKey}:${episode}`, 4) / 2 ** 32;
@@ -183,7 +173,6 @@ export class AccountWindows {
 	/** Accounts last seen blocked; the first look after their block ended reopens them. */
 	private readonly blocked = new Set<string>();
 	private readonly listeners = new Set<(accountKey: string) => void>();
-
 	constructor(agentDir: string) {
 		this.file = new FleetSharedState(
 			join(agentDir, "state", "fleet", "accounts.json"),
@@ -193,7 +182,6 @@ export class AccountWindows {
 		addLiveHolder(this.holder);
 		this.adoptDisk(Date.now());
 	}
-
 	/** Calls `listener` with the account whose window grew or reopened, so waiters on it can be woken. */
 	subscribe(listener: (accountKey: string) => void): () => void {
 		this.listeners.add(listener);
@@ -201,7 +189,6 @@ export class AccountWindows {
 			this.listeners.delete(listener);
 		};
 	}
-
 	/** One fleet worker started on the account; the returned release ends its claim (idempotent). */
 	acquireWorker(accountKey: string): () => void {
 		this.running.set(accountKey, (this.running.get(accountKey) ?? 0) + 1);
@@ -221,7 +208,6 @@ export class AccountWindows {
 			this.persistWorkers();
 		};
 	}
-
 	/** One request on the account was dispatched; the returned settle folds how it ended into the window. */
 	begin(accountKey: string, caller: AccountWindowCaller): (outcome: ProviderRequestOutcome) => void {
 		const startedAt = caller.now();
@@ -230,7 +216,6 @@ export class AccountWindows {
 		const inUse = this.runningOf(accountKey) >= Math.floor(record.w) - 1;
 		return (outcome) => this.settle(accountKey, outcome, startedAt, inUse, caller);
 	}
-
 	/**
 	 * The account term of the room formula: 0 while a stated reset blocks the account (with `retryAt`), otherwise the
 	 * window less the fleet workers running on the account, capped by a reopened window's release budget.
@@ -268,7 +253,6 @@ export class AccountWindows {
 					: `${running} of ${window} worker(s) the account serves at once are running`,
 		};
 	}
-
 	/** The jitter added to a reopen at `retryAt`: uniform in [0, J), J = min(30 s, a tenth of the block's length). */
 	reopenJitterMs(accountKey: string, retryAt: number): number {
 		const record = this.records.get(accountKey);
@@ -277,7 +261,6 @@ export class AccountWindows {
 			length !== undefined && length > 0 ? Math.min(REOPEN_JITTER_CAP_MS, length / 10) : REOPEN_JITTER_UNKNOWN_MS;
 		return Math.floor(seededFraction(accountKey, retryAt) * bound);
 	}
-
 	/** Every account the fleet started work on, or that holds a block or a learned window. */
 	snapshot(caller: AccountWindowCaller): AccountWindowSnapshot[] {
 		const now = caller.now();
@@ -302,12 +285,10 @@ export class AccountWindows {
 			};
 		});
 	}
-
 	/** After a resume or a restart every window releases half of itself until its first success (thundering herd). */
 	rampAll(): void {
 		for (const [accountKey, record] of this.records) this.ramps.set(accountKey, halfWindow(record.w));
 	}
-
 	/** The fleet workers running on the account machine-wide: this process's own, and the live claims of the other processes. */
 	private runningOf(accountKey: string): number {
 		return (
@@ -315,14 +296,12 @@ export class AccountWindows {
 			this.liveOthers(Date.now()).filter((worker) => worker.account === accountKey).length
 		);
 	}
-
 	/** The worker records of the other processes that still hold: their process runs and the claim is within its age bound. */
 	private liveOthers(now: number): WorkerRecord[] {
 		return Object.values(this.diskWorkers).filter(
 			(worker) => worker.holder !== this.holder && holderAlive(worker, now, MAX_WORKER_AGE_MS),
 		);
 	}
-
 	private cap(w: number, providerLimit: number | undefined, caller: AccountWindowCaller): number {
 		const ceiling = Math.max(1, caller.ceiling());
 		return Math.max(
@@ -330,7 +309,6 @@ export class AccountWindows {
 			Math.min(w, ceiling, providerLimit !== undefined && providerLimit > 0 ? providerLimit : ceiling),
 		);
 	}
-
 	private record(accountKey: string, caller: AccountWindowCaller): WindowRecord {
 		return (
 			this.records.get(accountKey) ?? {
@@ -341,7 +319,6 @@ export class AccountWindows {
 			}
 		);
 	}
-
 	private isStaleCongestion(record: WindowRecord, now: number): boolean {
 		return (
 			record.lastDecreaseAt > 0 &&
@@ -349,7 +326,6 @@ export class AccountWindows {
 			(!validEpochMs(record.blockedUntil) || record.blockedUntil <= now)
 		);
 	}
-
 	/**
 	 * Restores a stale congestion threshold without advancing `lastDecreaseAt`, so multi-process mergeRecord()
 	 * accepts the decayed record over older peers while newer refusals still take precedence.
@@ -372,7 +348,6 @@ export class AccountWindows {
 		this.update(accountKey, updated, now);
 		return { ...updated, updatedAt: now };
 	}
-
 	private reopen(accountKey: string, record: WindowRecord): void {
 		const { blockedUntil: _blockedUntil, blockedAt: _blockedAt, ...open } = record;
 		this.records.set(accountKey, open);
@@ -383,7 +358,6 @@ export class AccountWindows {
 		}));
 		this.notify(accountKey);
 	}
-
 	private settle(
 		accountKey: string,
 		outcome: ProviderRequestOutcome,
@@ -462,12 +436,10 @@ export class AccountWindows {
 			}
 		}
 	}
-
 	private update(accountKey: string, record: WindowRecord, now: number): void {
 		this.records.set(accountKey, { ...record, updatedAt: now });
 		this.file.schedule((disk) => this.mergeFile(disk, now));
 	}
-
 	/**
 	 * Writes this instance's live claims. It is the same merge as a window write: the scheduler keeps one pending merge per
 	 * tick, so a claim written in the same tick as a window record must carry that record too.
@@ -475,7 +447,6 @@ export class AccountWindows {
 	private persistWorkers(): void {
 		this.file.schedule((disk) => this.mergeFile(disk, Date.now()));
 	}
-
 	/** The shared file's merge under its lock: this instance's window records and live claims over what the file holds. */
 	private mergeFile(disk: AccountsFile | undefined, now: number): AccountsFile {
 		const merged = new Map<string, WindowRecord>(Object.entries(disk?.accounts ?? {}));
@@ -489,7 +460,6 @@ export class AccountWindows {
 		this.diskWorkers = workers;
 		return { v: 1, accounts: Object.fromEntries(kept), workers: this.mergedWorkers(workers) };
 	}
-
 	/**
 	 * The worker records to write: this instance's live claims, then the other processes' records that still hold. Worker
 	 * liveness is the system clock (the claims' `at` and the other processes' reads use it), whatever clock the caller has.
@@ -504,7 +474,6 @@ export class AccountWindows {
 			.sort((a, b) => b[1].at - a[1].at);
 		return Object.fromEntries([...own, ...others].slice(0, MAX_WORKER_RECORDS));
 	}
-
 	/** Takes the shared file's newer facts when it changed since the last read. */
 	private adoptDisk(now: number): void {
 		const disk = this.file.readIfChanged();
@@ -517,7 +486,6 @@ export class AccountWindows {
 		// A file another build rewrote may have dropped this process's live claims: write them again.
 		if ([...this.claims.keys()].some((claimId) => this.diskWorkers[claimId] === undefined)) this.persistWorkers();
 	}
-
 	private notify(accountKey: string): void {
 		for (const listener of [...this.listeners]) {
 			try {
@@ -530,7 +498,6 @@ export class AccountWindows {
 }
 
 const windowsByAgentDir = new Map<string, AccountWindows>();
-
 /**
  * The process's account windows of `agentDir`. One object per agent directory, so every session on it shares the learned
  * windows and their reopen state; each lookup rebinds the clock and ceiling to the caller's, so a later session never

@@ -2329,3 +2329,203 @@ it("R33 #9 checks identity first and preserves receipts when publish or deploy g
 		{ state: "failed", error: "dep_id_boom", detail: { target: "prod" } },
 	]);
 });
+
+it("R34 #2 redacts ? and # inside SCP/userinfo passwords and unseparated tails linearly", () => {
+	const scp = (u: string, p: string, h: string) => [u, ":", p, "@", h].join("");
+	const scheme = (proto: string, u: string, p: string, h: string) => [proto, u, ":", p, "@", h].join("");
+	const sepCases = [
+		["https://one.invalid/pkg,", scp("user", "alpha?beta:gamma", "host:repo")].join(""),
+		["https://one.invalid/pkg,", scp("user", "alpha#beta:gamma", "host:repo")].join(""),
+		["//one.invalid/pkg,", scp("user", "alpha?beta:gamma", "host:repo")].join(""),
+		["//one.invalid/pkg,", scp("user", "alpha#beta:gamma", "host:repo")].join(""),
+		scp("user", "alpha?beta:gamma", "host:repo"),
+		scp("user", "alpha#beta:gamma", "host:repo"),
+	];
+	for (const raw of sepCases) {
+		const msg = ["push failed ", raw].join("");
+		for (const out of [
+			sanitizeDeliveryEndpoint(raw),
+			sanitizeDeliveryErrorText(msg, [raw]),
+			sanitizeDeliveryErrorText(msg),
+		]) {
+			expect(out).not.toContain("alpha");
+			expect(out).not.toContain("beta");
+			expect(out).not.toContain("gamma");
+			expect(out).toContain("host:repo");
+		}
+	}
+	const unsepCases = [
+		["https://one.invalid/pkg?", scp("user", "alpha?beta:gamma", "host:repo")].join(""),
+		["https://one.invalid/pkg#", scp("user", "alpha#beta:gamma", "host:repo")].join(""),
+		scheme("https://", "u", "alpha?beta:gamma", "one.invalid/pkg"),
+		scheme("https://", "u", "1234?beta:gamma", "one.invalid/pkg"),
+	];
+	for (const raw of unsepCases) {
+		const msg = ["push failed ", raw].join("");
+		for (const out of [
+			sanitizeDeliveryEndpoint(raw),
+			sanitizeDeliveryErrorText(msg, [raw]),
+			sanitizeDeliveryErrorText(msg),
+		]) {
+			expect(out).not.toContain("alpha");
+			expect(out).not.toContain("beta");
+			expect(out).not.toContain("gamma");
+			expect(out).toContain("[REDACTED]");
+		}
+	}
+	const longPairs = Array.from({ length: 500 }, (_, i) => `k${i}:v${i}`).join(",");
+	const longRaw = [longPairs, ",", scp("user", "alpha,beta:gamma", "host:repo")].join("");
+	const longOut = sanitizeDeliveryErrorText(["push failed ", longRaw].join(""));
+	expect(longOut).not.toContain("alpha");
+	expect(longOut).not.toContain("beta");
+	expect(longOut).not.toContain("gamma");
+	expect(longOut).toContain("host:repo");
+	expect(
+		sanitizeDeliveryRegistry(["https://one.invalid/pkg?", scp("user", "alpha?beta:gamma", "host:repo")].join("")),
+	).toBe("");
+	expect(sanitizeDeliveryRegistry(scheme("https://", "u", "1234?beta:gamma", "one.invalid/pkg"))).toBe("");
+});
+
+it("R34 #9 captures release and git methods once before dispatch, preserves receiver this, and fails cleanly on throwing getters", async () => {
+	const onceOrThrow = <T>(fn: T, err: string) => {
+		let reads = 0;
+		return () => {
+			if (++reads > 1) throw new Error(err);
+			return fn;
+		};
+	};
+	const relCharter = compileExecutionCharter({
+		objectiveId: "r34-release-method-getters",
+		initialGrants: {
+			release: {
+				package_publish: true,
+				package_name: "demo-pkg",
+				package_version: "1.0.0",
+				deploy_targets: ["staging", "prod"],
+			},
+		},
+	});
+	const pubRead = onceOrThrow(async function (this: unknown) {
+		expect((this as { label: string }).label).toBe("rel-ctx");
+		return { id: "pub-r34", packageName: "demo-pkg", version: "1.0.0" };
+	}, "publish_read2_boom");
+	const provePubRead = onceOrThrow(async function (this: unknown, publicationId: string) {
+		expect((this as { label: string }).label).toBe("rel-ctx");
+		return { publicationId, packageName: "demo-pkg", version: "1.0.0" };
+	}, "provePublish_read2_boom");
+	const deployRead = onceOrThrow(async function (this: unknown, target: string) {
+		expect((this as { label: string }).label).toBe("rel-ctx");
+		return { id: `dep-${target}` };
+	}, "deploy_read2_boom");
+	const proveDeployRead = onceOrThrow(async function (this: unknown, target: string) {
+		expect((this as { label: string }).label).toBe("rel-ctx");
+		return { target, deploymentId: `dep-${target}` };
+	}, "proveDeploy_read2_boom");
+	const relObj = {
+		label: "rel-ctx",
+		get publish() {
+			return pubRead();
+		},
+		get provePublish() {
+			return provePubRead();
+		},
+		get deploy() {
+			return deployRead();
+		},
+		get proveDeploy() {
+			return proveDeployRead();
+		},
+	};
+	const relRes = await executeDelivery({
+		charter: relCharter,
+		candidateUntrackedPaths: [],
+		attributedPaths: [],
+		release: relObj,
+	});
+	expect(relRes.publish).toMatchObject({ state: "proven", detail: { publicationId: "pub-r34" } });
+	expect(relRes.deploy).toEqual([
+		{ state: "proven", detail: { target: "staging", deploymentId: "dep-staging" } },
+		{ state: "proven", detail: { target: "prod", deploymentId: "dep-prod" } },
+	]);
+
+	const gitCharter = compileExecutionCharter({
+		objectiveId: "r34-git-method-getters",
+		initialGrants: { git: { commit: true, push: true, tag_name: "v1", tag_push: true } },
+		admission: { upstream, baselineDirty: false, detached: false },
+	});
+	const head = "committed-r34";
+	const proveDeliveryRead = onceOrThrow(async function (this: unknown, { push }: DeliveryProofQuery) {
+		expect((this as { label: string }).label).toBe("git-ctx");
+		return {
+			head,
+			tree: "tree",
+			parent: "reviewed",
+			attributableResidue: [],
+			push: push ? { ...upstream, observedSha: head } : undefined,
+		};
+	}, "proveDelivery_read2_boom");
+	const proveTagRead = onceOrThrow(async function (this: unknown, tag: string) {
+		expect((this as { label: string }).label).toBe("git-ctx");
+		return { tag, commitSha: head, objectSha: `obj-${head}` };
+	}, "proveTag_read2_boom");
+	const pushTagRead = onceOrThrow(async function (this: unknown) {
+		expect((this as { label: string }).label).toBe("git-ctx");
+		return { remote: upstream.remote, tag: "v1", observedSha: head, observedObjectSha: `obj-${head}` };
+	}, "pushTag_read2_boom");
+	const gitObj = {
+		label: "git-ctx",
+		commit: async () => ({ sha: head }),
+		push: async () => upstream,
+		tag: async () => ({ tag: "v1", targetSha: head, objectSha: `obj-${head}` }),
+		get proveDelivery() {
+			return proveDeliveryRead();
+		},
+		get proveTag() {
+			return proveTagRead();
+		},
+		get pushTag() {
+			return pushTagRead();
+		},
+	};
+	const gitRes = await executeDelivery({
+		charter: gitCharter,
+		git: gitObj,
+		approvedCandidate: { parent: "reviewed", tree: "tree", digest: candidateTreeDigest("tree") },
+		candidateRevision: "reviewed",
+		candidateUntrackedPaths: [],
+		attributedPaths: ["src/main.ts"],
+		worktreeClean: false,
+	});
+	expect(gitRes.commit?.state).toBe("proven");
+	expect(gitRes.tag?.state).toBe("proven");
+	expect(gitRes.tag_push?.state).toBe("proven");
+	expect(gitRes.push?.state).toBe("proven");
+
+	const failPushTagRes = await executeDelivery({
+		charter: gitCharter,
+		git: {
+			commit: async () => ({ sha: head }),
+			push: async () => upstream,
+			tag: async () => ({ tag: "v1", targetSha: head, objectSha: `obj-${head}` }),
+			proveDelivery: async ({ push }: DeliveryProofQuery) => ({
+				head,
+				tree: "tree",
+				parent: "reviewed",
+				attributableResidue: [],
+				push: push ? { ...upstream, observedSha: head } : undefined,
+			}),
+			proveTag: async (tag: string) => ({ tag, commitSha: head, objectSha: `obj-${head}` }),
+			get pushTag(): never {
+				throw new Error("push_tag_getter_boom");
+			},
+		},
+		approvedCandidate: { parent: "reviewed", tree: "tree", digest: candidateTreeDigest("tree") },
+		candidateRevision: "reviewed",
+		candidateUntrackedPaths: [],
+		attributedPaths: ["src/main.ts"],
+		worktreeClean: false,
+	});
+	expect(failPushTagRes.commit).toMatchObject({ state: "proven", detail: { sha: head } });
+	expect(failPushTagRes.tag).toMatchObject({ state: "proven", detail: { tag: "v1", objectSha: `obj-${head}` } });
+	expect(failPushTagRes.tag_push).toEqual({ state: "failed", error: "push_tag_getter_boom" });
+});

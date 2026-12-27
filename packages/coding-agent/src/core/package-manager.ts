@@ -1576,8 +1576,8 @@ export class DefaultPackageManager implements PackageManager {
 		const merge = (a: Record<string, ResourceProfileSettings>, b?: Record<string, ResourceProfileSettings>) =>
 			b ? mergeResourceProfileMap(a, b) : a;
 		const globalAdd = additionalDiscoveredProfiles ?? {};
-		const trustAdd = projectTrusted ? merge(globalAdd, additionalProjectTrustDiscoveredProfiles) : globalAdd;
-		const mergedAdd = allowProjectContent ? merge(trustAdd, additionalProjectDiscoveredProfiles) : trustAdd;
+		const trustAdd = projectTrusted ? (additionalProjectTrustDiscoveredProfiles ?? {}) : {};
+		const mergedAdd = allowProjectContent ? (additionalProjectDiscoveredProfiles ?? {}) : trustAdd;
 		const scanOptions: ResourceProfileLookupOptions = { discoveredDefinitions: mergedAdd };
 		const trustOnlyScanOptions: ResourceProfileLookupOptions = { discoveredDefinitions: trustAdd };
 		const globalScanOptions: ResourceProfileLookupOptions = { discoveredDefinitions: globalAdd, ignoreProject: true };
@@ -1622,7 +1622,7 @@ export class DefaultPackageManager implements PackageManager {
 			}
 		}
 		this.settingsManager.replaceDiscoveredResourceProfileDefinitions(
-			merge(globalProfiles, additionalDiscoveredProfiles),
+			merge(globalProfiles, globalAdd),
 			allowProjectContent ? merge(projectProfiles, mergedAdd) : undefined,
 			projectTrusted ? merge(projectTrustProfiles, trustAdd) : undefined,
 		);

@@ -371,9 +371,7 @@ export class SettingsManager {
 		if (ignoreProject || !this.projectTrusted) return this.discoveredResourceProfileDefinitions;
 		if (this.areProjectInstructionsEnabled() && this.projectDiscoveredResourceProfileDefinitions !== undefined)
 			return this.projectDiscoveredResourceProfileDefinitions;
-		if (this.projectTrustDiscoveredResourceProfileDefinitions !== undefined)
-			return this.projectTrustDiscoveredResourceProfileDefinitions;
-		return this.discoveredResourceProfileDefinitions;
+		return this.projectTrustDiscoveredResourceProfileDefinitions ?? {};
 	}
 	private buildProfileRegistry(
 		{ external, names } = this.profileSelection(this.configuredProfileNames()),
@@ -895,7 +893,7 @@ export class SettingsManager {
 			const base =
 				this.projectDiscoveredResourceProfileDefinitions ??
 				this.projectTrustDiscoveredResourceProfileDefinitions ??
-				this.discoveredResourceProfileDefinitions;
+				{};
 			this.projectDiscoveredResourceProfileDefinitions = mergeResourceProfileMap(
 				mergeResourceProfileMap(base, profiles),
 				projectProfiles,

@@ -76,9 +76,7 @@ export interface SemanticEvaluationDurableSink {
 function settledDoubtKeys(sink: SemanticEvaluationDurableSink, evaluationId?: string) {
 	return sink.readSettledDoubtKeys?.(evaluationId) ?? sink.readDoubtDecisions?.() ?? [];
 }
-
 const MAX_RECENT_EVALUATIONS = 32;
-
 /** Records every semantic evaluation the session runs, on every path. */
 export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, SemanticUncertaintyPort {
 	private lastOutcomeAt?: string;
@@ -101,21 +99,17 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 	private durableFailure?: string;
 	private settlingAutomatic = false;
 	private readonly now: () => number;
-
 	constructor(now: () => number = Date.now) {
 		this.now = now;
 	}
-
 	/** Binds the durable ledger; resolved per call so a lazily opened store is picked up. */
 	bindDurable(resolve: () => SemanticEvaluationDurableSink | undefined, getSessionId?: () => string): void {
 		this.durable = resolve;
 		this.getSessionId = getSessionId;
 	}
-
 	getDurableFailure(): string | undefined {
 		return this.durableFailure;
 	}
-
 	start(input: {
 		programId: string;
 		consequence?: Consequence;
@@ -143,7 +137,6 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 		this.toDurable((sink) => sink.start(record), sink);
 		return record.evaluationId;
 	}
-
 	noteResponse(evaluationId: string, response: SemanticResponseEvidence): void {
 		const record = this.open.get(evaluationId);
 		if (!record) return;
@@ -162,7 +155,6 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 			...(refs.size ? { usageRefs: [...refs.values()] } : {}),
 		});
 	}
-
 	settleOk(
 		evaluationId: string,
 		verdict?: string,
@@ -181,7 +173,6 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 		}
 		this.push(start, "ok", verdict, reasons, questionStates, certificateId);
 	}
-
 	settleFailed(evaluationId: string, error: unknown): void {
 		this.noteFailureReceipts(evaluationId, error);
 		const start = this.take(evaluationId);
@@ -198,7 +189,6 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 		}
 		this.push(start, "failed", undefined, reasons);
 	}
-
 	/** Aborted/cancelled evaluation: leaves last real outcome intact while recording the interruption. */
 	settleCancelled(evaluationId: string, error?: unknown): void {
 		this.noteFailureReceipts(evaluationId, error);
@@ -206,12 +196,10 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 		if (!start) return;
 		this.push(start, "cancelled");
 	}
-
 	private noteFailureReceipts(evaluationId: string, error: unknown): void {
 		const receipts = semanticFailureReceipts(error);
 		if (receipts.length) this.noteResponse(evaluationId, { receipts });
 	}
-
 	noteVerdict(
 		evaluationId: string,
 		verdict: string,
@@ -230,7 +218,6 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 			(sink, updated) => sink.noteVerdict(evaluationId, verdict, reasons, updated.questionStates),
 		);
 	}
-
 	/** Patch a settled record, re-observe doubts, persist, and notify; false when not in memory. */
 	private updateSettled(
 		evaluationId: string,
@@ -248,7 +235,6 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 		this.notify(updated);
 		return true;
 	}
-
 	/** Record a bounded/redacted decision trace on an open, settled, or durable-only evaluation. */
 	noteTrace(evaluationId: string, trace: SemanticDecisionTrace): void {
 		this.refreshSession();
@@ -262,29 +248,24 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 		if (!this.updateSettled(evaluationId, (original) => ({ ...original, trace: bounded }), write))
 			this.toDurable(write, this.durable?.());
 	}
-
 	/** Completed evaluations, oldest first, bounded. */
 	getRecentEvaluations(): readonly SemanticEvaluationRecord[] {
 		this.refreshSession();
 		return this.recent;
 	}
-
 	getLastEvaluation(): SemanticEvaluationRecord | undefined {
 		this.refreshSession();
 		return this.recent.at(-1);
 	}
-
 	/** Fires on every settlement and verdict note; the Execution pane's System One previews hang off it. */
 	subscribe(listener: (record: SemanticEvaluationRecord) => void): () => void {
 		return this.listeners.subscribe(listener);
 	}
-
 	/** `bound` = plane exists; `configured` = System One enabled (so unbound + configured = `no-engine`). */
 	getHealth(bound: boolean, configured = false): SemanticPlaneHealth {
 		this.refreshSession();
 		return { ...this.healthSnapshot(bound, configured), unresolvedDoubts: this.doubts.snapshot() };
 	}
-
 	/** Advisory work remains visible in whole-plane health without taking root submission authority. */
 	hasForegroundEvaluations(): boolean {
 		this.refreshSession();
@@ -294,23 +275,19 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 		}
 		return false;
 	}
-
 	/** Recovery and evaluation boundaries own writes. Pure inspection must not dispose a question. */
 	settleAdvisoryDoubts(): void {
 		this.refreshSession();
 		this.settleAutomaticDoubts(this.durable?.());
 	}
-
 	listOwnSession(): readonly SemanticDoubt[] {
 		this.refreshSession();
 		return this.doubts.snapshot();
 	}
-
 	getSessionIdentity(): string | undefined {
 		this.refreshSession();
 		return this.sessionId;
 	}
-
 	readOwnSessionDecision(evaluationId: string, question: string): SemanticDoubtDecision | undefined {
 		this.refreshSession();
 		try {
@@ -322,7 +299,6 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 			return undefined;
 		}
 	}
-
 	resolveOwnSession(input: ResolveSemanticDoubtInput): ResolveSemanticDoubtResult {
 		this.refreshSession();
 		if (
@@ -359,13 +335,11 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 		if (record) this.notify(record);
 		return { resolved: true };
 	}
-
 	private ownsDoubt(doubt: SemanticDoubt): boolean {
 		return !(
 			doubt.evaluationScope?.kind === "session" && doubt.evaluationScope.id !== (this.sessionId ?? "process-local")
 		);
 	}
-
 	/** Persist conservative decisions for own-session non-worker_task_fit doubts; failures stay open for retry. */
 	private settleAutomaticDoubts(sink: SemanticEvaluationDurableSink | undefined): void {
 		if (this.settlingAutomatic || !sink?.recordDoubtDecision || (sink.sessionId && sink.sessionId !== this.sessionId))
@@ -418,14 +392,12 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 			this.settlingAutomatic = false;
 		}
 	}
-
 	private trimRecent(records: SemanticEvaluationRecord[], doubts: SemanticDoubtTracker): void {
 		while (records.length > MAX_RECENT_EVALUATIONS) {
 			const removed = records.shift();
 			if (removed) doubts.forgetRecent(removed.evaluationId);
 		}
 	}
-
 	private refreshSession(): void {
 		const sink = this.durable?.();
 		const sessionId = this.getSessionId?.() ?? sink?.sessionId;
@@ -489,7 +461,6 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 			}
 		}
 	}
-
 	private healthSnapshot(bound: boolean, configured: boolean): SemanticPlaneHealth {
 		if (!bound) return { state: configured ? "no-engine" : "unbound" };
 		const open = [...this.open.values()].filter(
@@ -513,7 +484,6 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 			...(this.lastFailure && this.lastFailureKind ? { lastFailureKind: this.lastFailureKind } : {}),
 		};
 	}
-
 	/** A settle for an unknown id is a no-op: the recorder can never be left `evaluating`. */
 	private take(evaluationId: string): SemanticEvaluationStart | undefined {
 		this.refreshSession();
@@ -521,7 +491,6 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 		if (start) this.open.delete(evaluationId);
 		return start;
 	}
-
 	private push(
 		start: SemanticEvaluationStart,
 		outcome: SemanticEvaluationRecord["outcome"],
@@ -556,7 +525,6 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 		if (current && outcome === "ok") this.settleAutomaticDoubts(this.durable?.());
 		if (current) this.notify(record);
 	}
-
 	private notify(record: SemanticEvaluationRecord): void {
 		this.listeners.notify(
 			(listener) => listener(record),
@@ -565,7 +533,6 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 			},
 		);
 	}
-
 	private toDurable(
 		write: (sink: SemanticEvaluationDurableSink) => void,
 		sink: SemanticEvaluationDurableSink | undefined,

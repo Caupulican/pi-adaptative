@@ -6,7 +6,6 @@
  * runner) that implements these provider contracts and registers them; the core only manages their
  * lifecycle. The shipped transports implement the same contract, so the core treats them alike.
  */
-
 /** What an inbound event is. Any other kind a provider reports is journaled and ignored. */
 export type ChannelMessageKind = "message" | "reaction";
 
@@ -181,13 +180,11 @@ interface LifecycleRun {
 	settlement: Promise<LifecycleSettlement>;
 	bounded: Promise<LifecycleOutcome>;
 }
-
 interface DesiredProviderStart {
 	id: number;
 	operation: () => void | Promise<void>;
 	isCurrent: () => boolean;
 }
-
 interface ProviderStartAttempt {
 	request: DesiredProviderStart;
 	settlement: Promise<LifecycleSettlement>;
@@ -195,13 +192,11 @@ interface ProviderStartAttempt {
 	stopRequested?: Promise<void>;
 	stopSucceeded?: boolean;
 }
-
 interface ProviderStopAttempt {
 	settlement: Promise<LifecycleSettlement>;
 	bounded?: Promise<void>;
 	forStartAttempt?: ProviderStartAttempt;
 }
-
 interface ProviderLifecycleState {
 	desiredStart?: DesiredProviderStart;
 	lastStartAttemptId?: number;
@@ -211,7 +206,6 @@ interface ProviderLifecycleState {
 	/** The text the last rejected channel start threw. */
 	startFailure?: string;
 }
-
 /**
  * Holds registered channel + scheduler providers and drives their lifecycle. A session starts all
  * registered providers when it binds and stops them on dispose. Registration is additive and idempotent
@@ -231,7 +225,6 @@ export class GatewayRegistry {
 	private readonly onChannelStarting: (name: string) => void;
 	private readonly onChannelStart: (name: string, outcome: LifecycleOutcome, reason?: string) => void;
 	private readonly onChannelStatus: (name: string, status: ChannelProviderStatus) => void;
-
 	constructor(options: GatewayRegistryOptions = {}) {
 		this.lifecycleTimeoutMs = options.lifecycleTimeoutMs ?? DEFAULT_GATEWAY_LIFECYCLE_TIMEOUT_MS;
 		if (!Number.isSafeInteger(this.lifecycleTimeoutMs) || this.lifecycleTimeoutMs < 1) {
@@ -243,7 +236,6 @@ export class GatewayRegistry {
 		this.onChannelStart = options.onChannelStart ?? (() => {});
 		this.onChannelStatus = options.onChannelStatus ?? (() => {});
 	}
-
 	/** A channel start bound to the provider's own name, admitted only while `admitChannel` holds and it is the registered one. */
 	private requestChannelStart(channel: ChannelProvider): Promise<void> {
 		if (!this.admitChannel(channel.name)) return Promise.resolve();
@@ -275,7 +267,6 @@ export class GatewayRegistry {
 			() => this.channels.get(channel.name) === channel && this.admitChannel(channel.name),
 		);
 	}
-
 	private reportChannelStart(provider: LifecycleProvider, outcome: LifecycleOutcome): void {
 		if (this.channels.get(provider.name) !== provider) return;
 		const reason = outcome === "rejected" ? this.providerLifecycle.get(provider)?.startFailure : undefined;
@@ -283,7 +274,6 @@ export class GatewayRegistry {
 			this.onChannelStart(provider.name, outcome, reason);
 		} catch {}
 	}
-
 	private isCurrentChannelAttempt(
 		channel: ChannelProvider,
 		state: ProviderLifecycleState,
@@ -297,7 +287,6 @@ export class GatewayRegistry {
 			(state.startAttempt === undefined || state.startAttempt.request.id === requestId)
 		);
 	}
-
 	/** Only the registered provider, while its active start request is still current, speaks for its channel. */
 	private reportChannelStatus(
 		channel: ChannelProvider,
@@ -310,7 +299,6 @@ export class GatewayRegistry {
 			this.onChannelStatus(channel.name, status);
 		} catch {}
 	}
-
 	/**
 	 * Re-read `admitChannel` for every registered channel while started: a newly admitted one starts, one no longer
 	 * admitted stops. A start already wanted is not repeated; a start that failed is no longer wanted, so it is tried again.
@@ -328,7 +316,6 @@ export class GatewayRegistry {
 		}
 		return Promise.all(pending).then(() => {});
 	}
-
 	private beginLifecycle(
 		providerName: string,
 		phase: LifecyclePhase,
@@ -367,7 +354,6 @@ export class GatewayRegistry {
 		})();
 		return { settlement, bounded };
 	}
-
 	private trackLifecycle(pending: Promise<void>): void {
 		this.pendingLifecycle.add(pending);
 		void pending.then(
@@ -375,7 +361,6 @@ export class GatewayRegistry {
 			() => this.pendingLifecycle.delete(pending),
 		);
 	}
-
 	private stateFor(provider: LifecycleProvider): ProviderLifecycleState {
 		let state = this.providerLifecycle.get(provider);
 		if (!state) {
@@ -384,7 +369,6 @@ export class GatewayRegistry {
 		}
 		return state;
 	}
-
 	private requestProviderStart(
 		provider: LifecycleProvider,
 		createOperation: (requestId: number) => () => void | Promise<void>,
@@ -395,7 +379,6 @@ export class GatewayRegistry {
 		state.desiredStart = { id: requestId, operation: createOperation(requestId), isCurrent };
 		return this.startDesiredProvider(provider, state);
 	}
-
 	private startDesiredProvider(provider: LifecycleProvider, state: ProviderLifecycleState): Promise<void> {
 		const desired = state.desiredStart;
 		if (
@@ -416,7 +399,6 @@ export class GatewayRegistry {
 		this.trackLifecycle(bounded);
 		return bounded;
 	}
-
 	private async observeProviderStart(
 		provider: LifecycleProvider,
 		state: ProviderLifecycleState,
@@ -434,7 +416,6 @@ export class GatewayRegistry {
 		}
 		await this.finishProviderStart(provider, state, attempt, outcome, false);
 	}
-
 	private async finishProviderStart(
 		provider: LifecycleProvider,
 		state: ProviderLifecycleState,
@@ -460,7 +441,6 @@ export class GatewayRegistry {
 		}
 		await this.startDesiredProvider(provider, state);
 	}
-
 	private requestProviderStop(provider: LifecycleProvider): Promise<void> {
 		const state = this.stateFor(provider);
 		state.desiredStart = undefined;
@@ -478,7 +458,6 @@ export class GatewayRegistry {
 		}
 		return this.startProviderStop(provider, state);
 	}
-
 	private startProviderStop(
 		provider: LifecycleProvider,
 		state: ProviderLifecycleState,
@@ -503,7 +482,6 @@ export class GatewayRegistry {
 		this.trackLifecycle(bounded);
 		return bounded;
 	}
-
 	private async observeProviderStop(
 		provider: LifecycleProvider,
 		state: ProviderLifecycleState,
@@ -521,7 +499,6 @@ export class GatewayRegistry {
 		if (attempt.forStartAttempt && outcome === "fulfilled") attempt.forStartAttempt.stopSucceeded = true;
 		await this.finishProviderStop(provider, state, attempt, outcome);
 	}
-
 	private async finishProviderStop(
 		provider: LifecycleProvider,
 		state: ProviderLifecycleState,
@@ -538,13 +515,11 @@ export class GatewayRegistry {
 		}
 		await this.startDesiredProvider(provider, state);
 	}
-
 	private async drainLifecycle(): Promise<void> {
 		while (this.pendingLifecycle.size > 0) {
 			await Promise.allSettled([...this.pendingLifecycle]);
 		}
 	}
-
 	registerChannel(provider: ChannelProvider): void {
 		// Stop a same-named provider being replaced so its listeners/sockets don't leak (Bug #17).
 		const existing = this.channels.get(provider.name);
@@ -553,7 +528,6 @@ export class GatewayRegistry {
 		this.channels.set(provider.name, provider);
 		if (this.started) void this.requestChannelStart(provider);
 	}
-
 	/** Forget the channel registered under `name` and stop it; resolves once its bounded stop settled. */
 	unregisterChannel(name: string): Promise<void> {
 		const existing = this.channels.get(name);
@@ -561,7 +535,6 @@ export class GatewayRegistry {
 		this.channels.delete(name);
 		return this.requestProviderStop(existing);
 	}
-
 	registerScheduler(provider: JobSchedulerProvider): void {
 		const existing = this.schedulers.get(provider.name);
 		if (existing === provider) return;
@@ -574,23 +547,18 @@ export class GatewayRegistry {
 				() => this.schedulers.get(provider.name) === provider,
 			);
 	}
-
 	getChannel(name: string): ChannelProvider | undefined {
 		return this.channels.get(name);
 	}
-
 	get channelCount(): number {
 		return this.channels.size;
 	}
-
 	get channelNames(): string[] {
 		return [...this.channels.keys()];
 	}
-
 	get schedulerCount(): number {
 		return this.schedulers.size;
 	}
-
 	/** Start every registered provider the registry admits; each channel's inbound messages reach `onInbound` under its name. */
 	async start(onInbound: GatewayInboundHandler): Promise<void> {
 		if (this.started) {
@@ -611,7 +579,6 @@ export class GatewayRegistry {
 		]);
 		await this.drainLifecycle();
 	}
-
 	/** Stop every registered provider. Best-effort; always leaves the registry stopped. */
 	async stop(): Promise<void> {
 		if (!this.started) {

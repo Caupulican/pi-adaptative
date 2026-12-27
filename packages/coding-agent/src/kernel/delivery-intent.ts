@@ -185,23 +185,89 @@ const SCHEME_URL_TOKEN_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s'"`<>]+/g;
 const SCHEME_REL_SENSITIVE_TOKEN_RE =
 	/(^|[^\w/:\\])(\/\/(?:[^\s/?#'"`<>\\@]+@[^\s'"`<>]+|[^\s/?#'"`<>\\]+(?:\/[^\s?#'"`<>]*)?[?#][^\s'"`<>]*))/g;
 const SCHEME_USERINFO_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/?#]*@/;
-const SCP_USER_SRC = "[^\\s:@/\\\\'\"`<>([={,;\\])}][^\\s:@/\\\\'\"`<>,;]*";
-const SCP_PASS_SRC = "[^\\s/\\\\'\"`<>]+";
-const SCP_HOST_SRC = "[^\\s:@/\\\\'\"`<>\\[\\](),;{}]+:";
-const SCP_USERINFO_RE = new RegExp(
-	`(^|[\\s'"\`<>([={,;]|::)${SCP_USER_SRC}:${SCP_PASS_SRC}@(${SCP_HOST_SRC}[^\\s'"\`<>]+)`,
-	"g",
-);
+const SCP_HOST_STOP_RE = /[\s:@/\\'"`<>[\](),;{}]/;
+const SCP_PASS_STOP_RE = /[\s/\\'"`<>]/;
+const SCP_USER_FIRST_STOP_RE = /[\s:@/\\'"`<>([={,;\]})]/;
+const SCP_USER_REST_STOP_RE = /[\s:@/\\'"`<>,;]/;
+const SCP_BOUNDARY_CHAR_RE = /[\s'"`<>([={,;]/;
 const REGISTRY_FORBIDDEN_CHAR_RE = /[\s\\\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
 const SIMPLE_HOST_PORT_RE = /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::\d{1,5})?$/;
 const LIST_SEP_CHAR_RE = /[,;)}\]]/;
-const NEXT_SCHEME_Y = /[[({]*(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|\/\/)/y;
-const NEXT_SCP_Y = new RegExp(`[[({]*${SCP_USER_SRC}:${SCP_PASS_SRC}@${SCP_HOST_SRC}`, "y");
 const TOKEN_SCHEME_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?<=^|[^\w/:\\])\/\//g;
-const COMPLETE_SCP_END_RE = new RegExp(
-	`(?:^|[\\s'"\`<>([={,;]|::)${SCP_USER_SRC}:${SCP_PASS_SRC}@${SCP_HOST_SRC}[^\\s'"\`<>]*$`,
-);
-const INCOMPLETE_SCP_END_RE = new RegExp(`(?:^|[\\s'"\`<>([={,;]|::)${SCP_USER_SRC}:${SCP_PASS_SRC}$`);
+
+function findScpHostEnd(text: string, atIdx: number): number {
+	let j = atIdx + 1;
+	while (j < text.length && !SCP_HOST_STOP_RE.test(text[j]!)) j++;
+	return j > atIdx + 1 && j < text.length && text[j] === ":" ? j + 1 : -1;
+}
+
+function advanceScpUserColon(
+	text: string,
+	scanFrom: number,
+	limit: number,
+): { scanFrom: number; savedStart: number; savedColon: number } {
+	let i = scanFrom;
+	while (i < limit) {
+		const atBoundary =
+			i === 0 || SCP_BOUNDARY_CHAR_RE.test(text[i - 1]!) || (i >= 2 && text[i - 2] === ":" && text[i - 1] === ":");
+		if (atBoundary && !SCP_USER_FIRST_STOP_RE.test(text[i]!)) {
+			let p = i + 1;
+			while (p < limit && !SCP_USER_REST_STOP_RE.test(text[p]!)) p++;
+			if (p < limit && text[p] === ":") return { scanFrom: p + 1, savedStart: i, savedColon: p };
+			if (p < limit && (text[p] === "," || text[p] === ";" || text[p] === "@")) {
+				i = p + 1;
+				continue;
+			}
+			if (p === limit) return { scanFrom: i, savedStart: -1, savedColon: -1 };
+		}
+		i++;
+	}
+	return { scanFrom: limit, savedStart: -1, savedColon: -1 };
+}
+
+function scanScpLinear(seg: string, detectOnly: boolean): string | boolean {
+	let at = seg.indexOf("@");
+	if (at < 0) return detectOnly ? false : seg;
+	let out = "",
+		emitted = 0,
+		runStart = 0,
+		runCheckedEnd = 0,
+		lastRunStart = -1,
+		scanFrom = 0,
+		savedStart = -1,
+		savedColon = -1;
+	while (at >= 0) {
+		if (findScpHostEnd(seg, at) > 0) {
+			for (let k = Math.max(runStart, runCheckedEnd); k < at; k++) {
+				if (SCP_PASS_STOP_RE.test(seg[k]!)) runStart = k + 1;
+			}
+			runCheckedEnd = at;
+			if (runStart !== lastRunStart) {
+				lastRunStart = runStart;
+				scanFrom = runStart;
+				savedStart = -1;
+				savedColon = -1;
+			}
+			if (savedColon < 0) ({ scanFrom, savedStart, savedColon } = advanceScpUserColon(seg, scanFrom, at));
+			if (savedStart >= 0 && savedColon >= 0 && savedColon < at - 1) {
+				if (detectOnly) return true;
+				out += seg.slice(emitted, savedStart);
+				emitted = at + 1;
+				runStart = runCheckedEnd = emitted;
+				lastRunStart = savedStart = savedColon = -1;
+				at = seg.indexOf("@", emitted);
+				continue;
+			}
+		}
+		at = seg.indexOf("@", at + 1);
+	}
+	return detectOnly ? false : emitted === 0 ? seg : `${out}${seg.slice(emitted)}`;
+}
+const hasScpCredential = (text: string): boolean => scanScpLinear(text, true) as boolean;
+const stripScpLinear = (seg: string): string => scanScpLinear(seg, false) as string;
+
+const hasEmbeddedCred = (text: string): boolean =>
+	text.includes("://") || /\/\/[^\s/@]*@/.test(text) || hasScpCredential(text);
 
 function isValidRawHostPort(authority: string): boolean {
 	if (!authority || authority.includes("@") || !SIMPLE_HOST_PORT_RE.test(authority)) return false;
@@ -219,6 +285,9 @@ export function sanitizeDeliveryRegistry(registry: string): string {
 	const isHttp = /^https?:\/\/[^/?#\\]/i.test(trimmed);
 	const isSchemeRel = !isHttp && /^\/\/[^/?#\\]/.test(trimmed);
 	if (!isHttp && !isSchemeRel) return "";
+	const body = isSchemeRel ? trimmed.slice(2) : trimmed.slice(trimmed.indexOf("://") + 3);
+	if (hasEmbeddedCred(body) || stripScpLinear(trimmed) !== trimmed) return "";
+	if (/^[^/?#\\@]*:[^/?#\\@]*[?#][^/\s]*@/.test(body)) return "";
 	const hadTrailingSlash = /\/$/.test(trimmed.replace(/[?#].*$/, ""));
 	try {
 		const url = new URL(isSchemeRel ? `https:${trimmed}` : trimmed);
@@ -265,7 +334,41 @@ export function isLocalGitEndpoint(endpoint: string, platform: NodeJS.Platform =
 	return true;
 }
 
+function sanitizeEmbeddedTail(rawTail: string): string {
+	const qhIdx = rawTail.search(/[?#]/);
+	if (qhIdx < 0) return sanitizeUrlListText(rawTail);
+	const sepBefore = rawTail.slice(0, qhIdx).search(/[\s,;)}\]]/);
+	if (sepBefore >= 0) {
+		return `${sanitizeUrlListText(rawTail.slice(0, sepBefore))}${rawTail[sepBefore]}${sanitizeUrlListText(rawTail.slice(sepBefore + 1))}`;
+	}
+	const before = rawTail.slice(0, qhIdx);
+	const after = rawTail.slice(qhIdx);
+	if (hasEmbeddedCred(after)) {
+		const cleanBefore = hasEmbeddedCred(before) ? sanitizeUrlListText(before) : before;
+		return `${cleanBefore}[REDACTED]`;
+	}
+	return hasEmbeddedCred(before) ? sanitizeUrlListText(before) : before;
+}
+
 function sanitizeSchemeUrl(endpoint: string): string {
+	const schemeEnd = endpoint.indexOf("://");
+	let authorityEnd = -1;
+	if (schemeEnd >= 0) {
+		for (let k = schemeEnd + 3; k < endpoint.length; k++) {
+			const ch = endpoint[k]!;
+			if (ch === "/" || ch === "?" || ch === "#") {
+				authorityEnd = k;
+				break;
+			}
+		}
+	}
+	const rawAuth =
+		schemeEnd >= 0 ? endpoint.slice(schemeEnd + 3, authorityEnd >= 0 ? authorityEnd : endpoint.length) : "";
+	const rawTail = authorityEnd >= 0 ? endpoint.slice(authorityEnd) : "";
+	if ((rawTail.startsWith("?") || rawTail.startsWith("#")) && rawAuth.includes(":") && /^[^\s/\\]*@/.test(rawTail)) {
+		return "[REDACTED]";
+	}
+	const tailHasCred = rawTail.length > 0 && hasEmbeddedCred(rawTail);
 	const hadTrailingSlash = /\/$/.test(endpoint.replace(/[?#].*$/, ""));
 	let cleaned = endpoint;
 	let parsedOk = false;
@@ -280,39 +383,34 @@ function sanitizeSchemeUrl(endpoint: string): string {
 	} catch {
 		cleaned = endpoint;
 	}
+	if (tailHasCred) {
+		if (parsedOk) {
+			const cleanSchemeEnd = cleaned.indexOf("://");
+			const cleanPathStart = cleanSchemeEnd >= 0 ? cleaned.indexOf("/", cleanSchemeEnd + 3) : -1;
+			const origin = cleanPathStart >= 0 ? cleaned.slice(0, cleanPathStart) : cleaned.replace(/[?#].*$/, "");
+			return `${origin}${sanitizeEmbeddedTail(rawTail)}`;
+		}
+		const cleanAuth = rawAuth.replace(/^[^/?#]*@/, "");
+		if (!isValidRawHostPort(cleanAuth)) return "[REDACTED]";
+		return `${endpoint.slice(0, schemeEnd + 3)}${cleanAuth}${sanitizeEmbeddedTail(rawTail)}`;
+	}
 	const noQueryHash = cleaned.replace(/[?#].*$/, "");
 	if (!parsedOk && !SCHEME_USERINFO_RE.test(noQueryHash)) {
-		const schemeIdx = noQueryHash.indexOf("://");
-		if (schemeIdx >= 0) {
-			const rest = noQueryHash.slice(schemeIdx + 3);
-			const slashIdx = rest.indexOf("/");
-			const rawAuth = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
-			if (!isValidRawHostPort(rawAuth)) return "[REDACTED]";
-		}
+		if (!isValidRawHostPort(rawAuth)) return "[REDACTED]";
 	}
 	cleaned = noQueryHash.replace(SCHEME_USERINFO_RE, "$1");
-	const schemeEnd = cleaned.indexOf("://");
-	const authorityEnd = schemeEnd >= 0 ? cleaned.indexOf("/", schemeEnd + 3) : -1;
-	if (authorityEnd >= 0) {
-		const tail = cleaned.slice(authorityEnd);
-		SCP_USERINFO_RE.lastIndex = 0;
-		const hasScp = SCP_USERINFO_RE.test(tail);
-		SCP_USERINFO_RE.lastIndex = 0;
-		if (/:\/\//.test(tail) || /\/\/[^\s/@]*@/.test(tail) || hasScp)
-			cleaned = `${cleaned.slice(0, authorityEnd)}${sanitizeUrlListText(tail)}`;
-	}
 	return !hadTrailingSlash && cleaned.endsWith("/") ? cleaned.slice(0, -1) : cleaned;
 }
 
 function sanitizeErrorFragment(fragment: string): string {
-	return fragment
+	const withSchemes = fragment
 		.replace(SCHEME_URL_TOKEN_RE, sanitizeSchemeUrlToken)
 		.replace(SCHEME_REL_SENSITIVE_TOKEN_RE, (_full, prefix: string, token: string) => {
 			const [core, trailing] = stripTrailingDelimiters(token);
 			const clean = sanitizeDeliveryRegistry(core);
 			return `${prefix}${clean || "[REDACTED]"}${trailing}`;
-		})
-		.replace(SCP_USERINFO_RE, "$1$2");
+		});
+	return stripScpLinear(withSchemes);
 }
 
 function stripTrailingDelimiters(token: string): [string, string] {
@@ -344,6 +442,10 @@ function sanitizeSchemeUrlToken(token: string): string {
 
 export function sanitizeDeliveryEndpoint(endpoint: string): string {
 	if (SCHEME_URL_PREFIX_RE.test(endpoint)) return sanitizeSchemeUrl(endpoint);
+	if (endpoint.startsWith("//")) {
+		const body = endpoint.slice(2);
+		if (hasEmbeddedCred(body) || /^[^\s/?#'"`<>\\@]+@/.test(body)) return sanitizeUrlListText(endpoint);
+	}
 	if (isLocalGitEndpoint(endpoint)) return endpoint;
 	const helperIdx = remoteHelperSplit(endpoint);
 	if (helperIdx > 0) {
@@ -351,62 +453,141 @@ export function sanitizeDeliveryEndpoint(endpoint: string): string {
 		const rhs = endpoint.slice(helperIdx + 2);
 		return `${helper}::${sanitizeErrorFragment(sanitizeDeliveryEndpoint(rhs))}`;
 	}
-	return endpoint.replace(/[?#].*$/, "").replace(/^[^@/?#\s]+@/, "");
+	return endpoint.replace(/^[^@\s/\\]+@/, "").replace(/[?#].*$/, "");
 }
 
 function sanitizeUrlListText(text: string): string {
-	let result = "";
-	let segStart = 0;
-	let tokenStart = 0;
-	for (let i = 0; i < text.length; i++) {
+	const len = text.length;
+	// Pre-collect scheme positions once (O(N)).
+	const schemes: { start: number; authStart: number }[] = [];
+	TOKEN_SCHEME_RE.lastIndex = 0;
+	for (let m = TOKEN_SCHEME_RE.exec(text); m !== null; m = TOKEN_SCHEME_RE.exec(text)) {
+		schemes.push({ start: m.index, authStart: m.index + m[0].length });
+	}
+	// Pre-collect valid SCP `@` positions and chunk boundaries once (O(N)).
+	const scpAts: number[] = [];
+	const scpHostEnds: number[] = [];
+	for (let at = text.indexOf("@"); at >= 0; at = text.indexOf("@", at + 1)) {
+		const hostEnd = findScpHostEnd(text, at);
+		if (hostEnd > 0) {
+			scpAts.push(at);
+			scpHostEnds.push(hostEnd);
+		}
+	}
+	const skipOpen = (pos: number) => {
+		let p = pos;
+		while (p < len && (text[p] === "[" || text[p] === "(" || text[p] === "{")) p++;
+		return p;
+	};
+	// Precompute last valid SCP `@` per non-SCP_PASS_STOP_RE chunk (O(N)).
+	const chunkLastScpAt = new Int32Array(len).fill(-1);
+	if (scpAts.length > 0) {
+		for (let aIdx = 0, cStart = 0; cStart < len && aIdx < scpAts.length; ) {
+			while (cStart < len && SCP_PASS_STOP_RE.test(text[cStart]!)) cStart++;
+			let cEnd = cStart;
+			while (cEnd < len && !SCP_PASS_STOP_RE.test(text[cEnd]!)) cEnd++;
+			let lastAt = -1;
+			while (aIdx < scpAts.length && scpAts[aIdx]! < cEnd) {
+				if (scpAts[aIdx]! >= cStart) lastAt = scpAts[aIdx]!;
+				aIdx++;
+			}
+			if (lastAt >= 0) chunkLastScpAt.fill(lastAt, cStart, lastAt);
+			cStart = cEnd + 1;
+		}
+	}
+	const startsWithScpAt = (afterSep: number): boolean => {
+		const p0 = skipOpen(afterSep);
+		if (p0 >= len) return false;
+		const lastAt = chunkLastScpAt[p0]!;
+		if (lastAt < 0 || SCP_USER_FIRST_STOP_RE.test(text[p0]!)) return false;
+		let p = p0 + 1;
+		while (p < lastAt && !SCP_USER_REST_STOP_RE.test(text[p]!)) p++;
+		return p < lastAt - 1 && text[p] === ":";
+	};
+	// Monotonic O(N) run state for complete/incomplete SCP checks before separators.
+	let result = "",
+		segStart = 0,
+		tokenStart = 0,
+		schemePtr = 0,
+		runStart = 0,
+		runScanIdx = 0;
+	let scpScanFrom = 0,
+		scpSavedStart = -1,
+		scpSavedColon = -1,
+		scpPtr = 0,
+		lastCompleteEnd = -1;
+	let lastTokenScheme: { start: number; authStart: number } | undefined;
+	const advanceRun = (to: number) => {
+		const prevRun = runStart;
+		for (let k = runScanIdx; k < to; k++) {
+			if (SCP_PASS_STOP_RE.test(text[k]!)) runStart = k + 1;
+		}
+		runScanIdx = to;
+		if (runStart !== prevRun) {
+			scpScanFrom = runStart;
+			scpSavedStart = -1;
+			scpSavedColon = -1;
+		}
+		if (scpSavedColon < 0 && runStart < to) {
+			({
+				scanFrom: scpScanFrom,
+				savedStart: scpSavedStart,
+				savedColon: scpSavedColon,
+			} = advanceScpUserColon(text, scpScanFrom, to));
+		}
+		while (scpPtr < scpAts.length && scpAts[scpPtr]! < runStart) scpPtr++;
+		while (scpPtr < scpAts.length && scpHostEnds[scpPtr]! <= to) {
+			if (scpSavedStart >= 0 && scpSavedColon >= 0 && scpSavedColon < scpAts[scpPtr]! - 1)
+				lastCompleteEnd = scpHostEnds[scpPtr]!;
+			scpPtr++;
+		}
+	};
+	for (let i = 0; i < len; i++) {
 		const ch = text[i]!;
 		if (/\s/.test(ch)) {
 			tokenStart = i + 1;
+			lastTokenScheme = undefined;
 			continue;
 		}
+		while (schemePtr < schemes.length && schemes[schemePtr]!.start < tokenStart) schemePtr++;
 		if (!LIST_SEP_CHAR_RE.test(ch)) continue;
-		NEXT_SCHEME_Y.lastIndex = i + 1;
-		const nextIsScheme = NEXT_SCHEME_Y.test(text);
-		NEXT_SCP_Y.lastIndex = i + 1;
-		const nextIsScp = NEXT_SCP_Y.test(text);
-		if (!nextIsScheme && !nextIsScp) continue;
-
-		const token = text.slice(tokenStart, i);
-		TOKEN_SCHEME_RE.lastIndex = 0;
-		let lastScheme: { start: number; authStart: number } | undefined;
-		for (let m = TOKEN_SCHEME_RE.exec(token); m !== null; m = TOKEN_SCHEME_RE.exec(token)) {
-			lastScheme = { start: tokenStart + m.index, authStart: m.index + m[0].length };
+		while (schemePtr < schemes.length && schemes[schemePtr]!.start < i) {
+			lastTokenScheme = schemes[schemePtr]!;
+			schemePtr++;
 		}
-
+		const afterOpen = skipOpen(i + 1);
+		const nextIsScheme = schemePtr < schemes.length && schemes[schemePtr]!.start === afterOpen;
+		const nextIsScp = startsWithScpAt(i + 1);
+		if (!nextIsScheme && !nextIsScp) continue;
 		let shouldSplit = false;
-		if (lastScheme) {
-			const auth = token.slice(lastScheme.authStart);
-			if (/[/?#]/.test(auth)) {
-				shouldSplit = true;
-			} else if (nextIsScheme) {
-				if (auth.includes("@") || isValidRawHostPort(auth)) {
-					shouldSplit = true;
-				} else {
+		if (lastTokenScheme && lastTokenScheme.start >= tokenStart) {
+			const auth = text.slice(lastTokenScheme.authStart, i);
+			if (/[/?#]/.test(auth)) shouldSplit = true;
+			else if (nextIsScheme) {
+				if (auth.includes("@") || isValidRawHostPort(auth)) shouldSplit = true;
+				else {
 					let tokenEnd = i + 1;
-					while (tokenEnd < text.length && !/\s/.test(text[tokenEnd]!)) tokenEnd++;
-					const [, trailing] = stripTrailingDelimiters(text.slice(lastScheme.start, tokenEnd));
-					result += `${sanitizeErrorFragment(text.slice(segStart, lastScheme.start))}[REDACTED]${trailing}`;
-					segStart = tokenEnd;
-					tokenStart = tokenEnd;
+					while (tokenEnd < len && !/\s/.test(text[tokenEnd]!)) tokenEnd++;
+					const [, trailing] = stripTrailingDelimiters(text.slice(lastTokenScheme.start, tokenEnd));
+					result += `${sanitizeErrorFragment(text.slice(segStart, lastTokenScheme.start))}[REDACTED]${trailing}`;
+					segStart = tokenStart = tokenEnd;
+					lastTokenScheme = undefined;
 					i = tokenEnd - 1;
 					continue;
 				}
 			}
-		} else if (nextIsScheme) {
-			shouldSplit = true;
-		} else if (nextIsScp) {
-			shouldSplit = COMPLETE_SCP_END_RE.test(token) || !INCOMPLETE_SCP_END_RE.test(token);
+		} else if (nextIsScheme) shouldSplit = true;
+		else if (nextIsScp) {
+			advanceRun(i);
+			const complete = lastCompleteEnd > runStart && lastCompleteEnd <= i;
+			const incomplete = scpSavedStart >= 0 && scpSavedColon >= 0 && scpSavedColon < i - 1;
+			shouldSplit = complete || !incomplete;
 		}
-
 		if (shouldSplit) {
 			result += `${sanitizeErrorFragment(text.slice(segStart, i))}${ch}`;
-			segStart = i + 1;
-			tokenStart = i + 1;
+			segStart = tokenStart = runStart = runScanIdx = scpScanFrom = i + 1;
+			scpSavedStart = scpSavedColon = lastCompleteEnd = -1;
+			lastTokenScheme = undefined;
 		}
 	}
 	return `${result}${sanitizeErrorFragment(text.slice(segStart))}`;

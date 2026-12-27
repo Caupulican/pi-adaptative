@@ -108,7 +108,7 @@ export interface ResourceLoaderSettingsSource {
 		projectProfiles?: Record<string, ResourceProfileSettings>,
 	): void;
 	areProjectInstructionsEnabled(): boolean;
-	getActiveResourceProfileNames(): string[];
+	getActiveResourceProfileNames(options?: { ignoreProject?: boolean }): string[];
 	getEffectiveExternalResourceRoots(): string[];
 	getGlobalSettings(): Settings;
 	getNpmCommand(): string[] | undefined;
@@ -555,19 +555,20 @@ export class DefaultResourceLoader implements ResourceLoader {
 			.filter((path) => !this.isInstructionPathAdmitted(path))
 			.map((path) => (exact ? resolvePath(path, this.cwd) : this.resolveExactOrTrimmedPath(path)));
 	}
-	private isGloballyAdmittedAgentsFile(file: RawContextFile, projectRoots?: readonly string[]): boolean {
-		const opts = { ignoreProject: true, includeDiscovered: false };
-		return (
-			file.isGlobal &&
-			!this.isProjectInstructionPath(file.path, projectRoots) &&
-			!isResourceExplicitlyDisabledWithCanonical(
-				this.settingsManager,
-				"agents",
-				file.path,
-				...this.profileArgs(file.path),
-				opts,
-			)
-		);
+	private disAgents(p: string, ignoreProject = false) {
+		const opts = ignoreProject ? { ignoreProject, includeDiscovered: false } : { includeDiscovered: false };
+		return isResourceExplicitlyDisabledWithCanonical(this.settingsManager, "agents", p, ...this.profileArgs(p), opts);
+	}
+	private agentsProfileAdmission(projectRoots?: readonly string[]) {
+		const sm = this.settingsManager;
+		const trusted = sm.isProjectTrusted();
+		const gBase = (f: RawContextFile) => f.isGlobal && !this.isProjectInstructionPath(f.path, projectRoots);
+		return {
+			globalNames: sm.getActiveResourceProfileNames({ ignoreProject: true }),
+			isGlobal: (f: RawContextFile) => gBase(f) && !this.disAgents(f.path, true),
+			isTrust: (f: RawContextFile) => trusted && gBase(f) && !this.disAgents(f.path),
+			isProject: (f: RawContextFile) => trusted && sm.areProjectInstructionsEnabled() && !this.disAgents(f.path),
+		};
 	}
 	private collectAdmittedAgentsProfiles(projectRoots?: readonly string[]) {
 		// Global files always load; project/ancestor files require `projectContextFiles: "on-demand"` and no `-nc`.
@@ -579,13 +580,11 @@ export class DefaultResourceLoader implements ResourceLoader {
 			includeProject: !this.noContextFiles && this.settingsManager.getProjectContextFiles() === "on-demand",
 			shouldRead: (p) =>
 				this.isInstructionPathAdmitted(p, undefined, projectRoots) &&
-				!isResourceExplicitlyDisabledWithCanonical(this.settingsManager, "agents", p, ...this.profileArgs(p), {
-					includeDiscovered: false,
-				}),
+				(!this.disAgents(p) || (isGlobalAgentsFile(p, this.agentDir) && !this.disAgents(p, true))),
 		});
 		const active = this.settingsManager.getActiveResourceProfileNames();
-		const isGlobal = (f: RawContextFile) => this.isGloballyAdmittedAgentsFile(f, projectRoots);
-		return { rawAgentsFiles, ...collectAgentsEmbeddedProfiles(rawAgentsFiles, active, isGlobal) };
+		const adm = this.agentsProfileAdmission(projectRoots);
+		return { rawAgentsFiles, ...collectAgentsEmbeddedProfiles(rawAgentsFiles, active, adm) };
 	}
 	private profileBases(p: string, m?: Pick<PathMetadata, "scope" | "baseDir">, fallback?: string): string[] {
 		return resolveResourceProfileBaseDirs(p, {
@@ -1169,7 +1168,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 				Object.values(d).some((m) => Object.keys(m).length > 0);
 			const reconcileStable = async (files: RawContextFile[], target = extensionsResult, onEvict?: OnEvict) => {
 				const names = this.settingsManager.getActiveResourceProfileNames();
-				const s = collectAgentsEmbeddedProfiles(files, names, (f) => this.isGloballyAdmittedAgentsFile(f));
+				const s = collectAgentsEmbeddedProfiles(files, names, this.agentsProfileAdmission());
 				const resolved = await this.resolveWithProfiles(s, deny);
 				const evicted: Extension[] = [];
 				target.extensions = target.extensions.filter((ext) => {

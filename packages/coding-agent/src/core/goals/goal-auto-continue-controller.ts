@@ -28,7 +28,6 @@ import type { GoalRuntimeSnapshot, GoalRuntimeSnapshotSettings } from "./goal-ru
 function isDeadlineWait(continuation: GoalRuntimeSnapshot["continuation"]): boolean {
 	return continuation.action === "waiting" && continuation.resumeAt !== undefined;
 }
-
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface GoalAutoContinueControllerSettingsSource {
 	getAutonomySettings(): Required<AutonomySettings>;
@@ -60,7 +59,6 @@ type GoalAutoContinueScheduleSettings = Pick<
 	ReturnType<GoalAutoContinueControllerSettingsSource["getAutonomySettings"]>,
 	"goalAutoContinue" | "goalAutoContinueDelayMs" | "maxStallTurns"
 >;
-
 /**
  * `workerDeadline` is the never-hang wake owned by a goal waiting on a bound worker; `continuation`
  * submits the next pass. Only the former is armed unconditionally when a pass ends.
@@ -68,10 +66,8 @@ type GoalAutoContinueScheduleSettings = Pick<
 type GoalAutoContinueTimerPlan =
 	| { action: "clear" }
 	| { action: "arm"; delayMs: number; wake: "workerDeadline" | "continuation"; planWait: boolean };
-
 const INITIAL_SCHEDULED_FAILURE_RETRY_MS = 1_000;
 const MAX_SCHEDULED_FAILURE_RETRY_MS = 60_000;
-
 /**
  * The continuation waits for the foreground and is itself foreground work.
  * Its own wait and prompt run inside this store so they do not observe that bit.
@@ -103,11 +99,9 @@ export class GoalAutoContinueController {
 	private _schedulerSettings: GoalAutoContinueScheduleSettings | undefined;
 	private _unsubscribeSettingsChanges: (() => void) | undefined;
 	private readonly deps: GoalAutoContinueControllerDeps;
-
 	constructor(deps: GoalAutoContinueControllerDeps) {
 		this.deps = deps;
 	}
-
 	/**
 	 * True while an idle continuation is armed or already running. A run is NOT settled in that
 	 * window: the debounce timer will drive another turn without any new input, so a settled
@@ -116,7 +110,6 @@ export class GoalAutoContinueController {
 	hasPendingContinuation(): boolean {
 		return this._timer !== undefined || this._isContinuing;
 	}
-
 	/** Why continuation is running, waiting or stopped, for the owner's status lines. Describes; never decides. */
 	describeState(snapshot: GoalRuntimeSnapshot): GoalAutoContinueState {
 		const facts = this.schedulerFacts();
@@ -127,12 +120,10 @@ export class GoalAutoContinueController {
 			continuation: snapshot.continuation,
 		});
 	}
-
 	/** The reason, stable across requests, that stops automatic continuation of a goal that is still working. */
 	hold(): GoalAutoContinueHold | undefined {
 		return goalAutoContinueHold(this.schedulerFacts());
 	}
-
 	private schedulerFacts(): Omit<GoalAutoContinueFacts, "continuation"> {
 		return {
 			enabled: this.deps.getSettingsManager().getAutonomySettings().goalAutoContinue,
@@ -144,11 +135,9 @@ export class GoalAutoContinueController {
 			interrupted: this._interruptedByOwner,
 		};
 	}
-
 	clearTimer(): void {
 		this.cancelTimer(true);
 	}
-
 	dispose(): void {
 		if (this._disposed) return;
 		this._disposed = true;
@@ -156,7 +145,6 @@ export class GoalAutoContinueController {
 		this._unsubscribeSettingsChanges = undefined;
 		this.clearTimer();
 	}
-
 	scheduleFromIdle(options?: PromptOptions): void {
 		if (options?.autoContinueGoal === false || this._disposed || this.deps.isDisposed()) return;
 		// A wake requested while a pass runs (an objective terminal's restart, a transient-failure
@@ -168,7 +156,6 @@ export class GoalAutoContinueController {
 		}
 		this.planAndArm("any");
 	}
-
 	private planAndArm(wakes: "any" | "workerDeadline"): void {
 		this._interruptedByOwner = false;
 		const settingsManager = this.deps.getSettingsManager();
@@ -188,7 +175,6 @@ export class GoalAutoContinueController {
 		this._retryingAfterFailure = false;
 		this.armTimer(plan.delayMs, true, plan.planWait);
 	}
-
 	/**
 	 * A plan step changed: an armed plan wait re-decides now instead of at its deadline, through the one scheduler. A pass
 	 * still running takes the re-decision at its end. An owner interrupt still wins.
@@ -202,7 +188,6 @@ export class GoalAutoContinueController {
 			this.handleScheduledFailure(error);
 		}
 	}
-
 	/**
 	 * Every pass, whichever entry point admitted it, ends here. A goal left waiting on a bound worker
 	 * always gets its never-hang deadline wake; a further pass is armed only when something asked for
@@ -220,7 +205,6 @@ export class GoalAutoContinueController {
 			}
 		});
 	}
-
 	/** Reconcile a permanent live tool-surface transition with any admitted continuation. */
 	reconcileToolAvailability(resumeGoalToolAvailable?: () => boolean): void {
 		if (this._disposed || this.deps.isDisposed()) return;
@@ -246,7 +230,6 @@ export class GoalAutoContinueController {
 		}
 		if (this.tryMarkGoalToolUnavailable()) this.clearTimer();
 	}
-
 	private tryMarkGoalToolUnavailable(): boolean {
 		try {
 			// Persist the terminal durable state before publishing that the timer is gone. If
@@ -262,7 +245,6 @@ export class GoalAutoContinueController {
 		}
 		return true;
 	}
-
 	private planTimer(
 		settings: ReturnType<GoalAutoContinueControllerSettingsSource["getAutonomySettings"]>,
 	): GoalAutoContinueTimerPlan {
@@ -295,7 +277,6 @@ export class GoalAutoContinueController {
 				}
 			: { action: "arm", delayMs: goalAutoContinueDelayMs, wake: "continuation", planWait: false };
 	}
-
 	private armTimer(delayMs: number, notify = true, planWait = false): void {
 		// Acquire the replacement before releasing the last valid timer. Planning or allocation
 		// failure therefore cannot erase the only event that owns future goal progress.
@@ -319,11 +300,9 @@ export class GoalAutoContinueController {
 		if (previous !== undefined) timers.clearTimeout(previous);
 		if (notify) this.deps.onContinuationActivity?.();
 	}
-
 	async continueExclusive(options: GoalContinuationLoopOptions): Promise<GoalContinuationLoopResult> {
 		return this.continueWithMode(options, false);
 	}
-
 	private async continueWithMode(
 		options: GoalContinuationLoopOptions,
 		scheduled: boolean,
@@ -333,7 +312,6 @@ export class GoalAutoContinueController {
 		if (initialGuard) return initialGuard;
 		return ownIdleContinuationAdmission.run(true, () => this.continueAdmitted(options, scheduled));
 	}
-
 	private async continueAdmitted(
 		options: GoalContinuationLoopOptions,
 		scheduled: boolean,
@@ -381,14 +359,12 @@ export class GoalAutoContinueController {
 			this.deps.onContinuationActivity?.();
 		}
 	}
-
 	private unavailableResult(options: GoalContinuationLoopOptions): GoalContinuationLoopResult | undefined {
 		if (this._disposed || this.deps.isDisposed()) return this.skippedResult(options, "session_disposed");
 		if (this.deps.isGoalToolActive()) return undefined;
 		this.deps.markGoalToolUnavailable();
 		return this.skippedResult(options, "goal_tool_unavailable");
 	}
-
 	private async runScheduled(): Promise<void> {
 		if (this._disposed || this.deps.isDisposed()) return;
 		if (this._isContinuing) {
@@ -438,7 +414,6 @@ export class GoalAutoContinueController {
 			}
 		}
 	}
-
 	private scheduledContinuationAllowed(snapshot: GoalRuntimeSnapshot): boolean {
 		if (snapshot.continuation.action !== "continue") return false;
 		const goalId = snapshot.goalState?.goalId;
@@ -448,12 +423,10 @@ export class GoalAutoContinueController {
 			!this.deps.hasInFlightLaneForGoal(goalId)
 		);
 	}
-
 	private emitContinuationFailure(error: unknown): void {
 		const message = error instanceof Error ? error.message : String(error);
 		this.deps.emit({ type: "warning", message: `Goal auto-continuation failed: ${message}` });
 	}
-
 	private handleScheduledFailure(error: unknown): void {
 		this.emitContinuationFailure(error);
 		if (this._disposed || this.deps.isDisposed()) return;
@@ -481,7 +454,6 @@ export class GoalAutoContinueController {
 			});
 		}
 	}
-
 	private cancelTimer(notify: boolean): boolean {
 		this._retryingAfterFailure = false;
 		this._armedPlanWait = false;
@@ -491,7 +463,6 @@ export class GoalAutoContinueController {
 		if (notify) this.deps.onContinuationActivity?.();
 		return true;
 	}
-
 	private ensureSettingsSubscription(
 		settingsManager: GoalAutoContinueControllerSettingsSource,
 		settings: ReturnType<GoalAutoContinueControllerSettingsSource["getAutonomySettings"]>,
@@ -506,7 +477,6 @@ export class GoalAutoContinueController {
 		}
 		this._unsubscribeSettingsChanges = settingsManager.subscribeChanges(() => this.reconcileSettingsChange());
 	}
-
 	private reconcileSettingsChange(): void {
 		if (this._disposed) return;
 		const settings = this.deps.getSettingsManager().getAutonomySettings();
@@ -530,7 +500,6 @@ export class GoalAutoContinueController {
 			this._replanAfterPass = true;
 			return;
 		}
-
 		try {
 			this.scheduleFromIdle();
 		} catch (error) {
@@ -545,7 +514,6 @@ export class GoalAutoContinueController {
 			});
 		}
 	}
-
 	private schedulerSettings(
 		settings: ReturnType<GoalAutoContinueControllerSettingsSource["getAutonomySettings"]>,
 	): GoalAutoContinueScheduleSettings {
@@ -555,7 +523,6 @@ export class GoalAutoContinueController {
 			maxStallTurns: settings.maxStallTurns,
 		};
 	}
-
 	private skippedResult(
 		options: GoalContinuationLoopOptions,
 		stopReason: "already_continuing" | "session_disposed" | "goal_tool_unavailable" | "continuation_not_allowed",

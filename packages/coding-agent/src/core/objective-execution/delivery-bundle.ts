@@ -660,10 +660,14 @@ export function provePushReceipt(
 	const epR = readPropSafe(rawRemote, "endpoint");
 	if (!epR.ok) return failErr(epR.error);
 	const epStr = typeof epR.value === "string" ? epR.value : undefined;
+	const bestObsSha = () => {
+		const r = readPropSafe(rawRemote, "observedSha");
+		return r.ok && typeof r.value === "string" ? r.value : "";
+	};
 	if (remoteR.value !== targetRemote)
-		return { state: "failed", error: "push_remote_mismatch", detail: baseFail(epStr) };
+		return { state: "failed", error: "push_remote_mismatch", detail: baseFail(epStr, bestObsSha()) };
 	if (targetEndpoint !== undefined && !endpointMatchesPinned(epStr, targetEndpoint))
-		return { state: "failed", error: "push_remote_mismatch", detail: baseFail(epStr) };
+		return { state: "failed", error: "push_remote_mismatch", detail: baseFail(epStr, bestObsSha()) };
 	const refR = readPropSafe(rawRemote, "ref");
 	if (!refR.ok) return failErr(refR.error, epStr);
 	const obsShaR = readPropSafe(rawRemote, "observedSha");

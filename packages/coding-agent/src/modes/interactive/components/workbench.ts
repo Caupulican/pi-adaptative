@@ -151,7 +151,6 @@ export interface WorkbenchGeometry {
 function leftPaneZoneMinimum(mode: WorkbenchLeftPaneMode): number {
 	return (mode === "chats" ? MIN_CHAT_ROSTER_WIDTH : MIN_GRAPH_WIDTH) + 2 + MIN_CHAT_WIDTH;
 }
-
 /** The proportional split for a given budget: the work area's share of what is left after the divider and the header. */
 export function autoWorkAreaRows(available: number): number {
 	return Math.max(0, Math.floor((available - 2) * AUTO_WORK_AREA_SHARE));
@@ -282,11 +281,9 @@ export class WorkbenchComponent extends Container {
 		this.mouseMode = enabled;
 		this.localRevision++;
 	}
-
 	setTranscriptKey(readKey: () => string): void {
 		this.transcriptKey = readKey;
 	}
-
 	constructor(options: WorkbenchOptions) {
 		super();
 		this.options = options;
@@ -304,11 +301,9 @@ export class WorkbenchComponent extends Container {
 		}
 		this.conversation = createRootConversationWindow(options, getSelectionStyle);
 	}
-
 	get isCollapsed(): boolean {
 		return this.collapsed;
 	}
-
 	replaceDockComponent(current: Component, next: Component): void {
 		if (current === next) return;
 		const dockIndex = this.options.dock.indexOf(current);
@@ -402,7 +397,6 @@ export class WorkbenchComponent extends Container {
 		const index = this.chatRosterPane.rowAt(column, row);
 		return index !== undefined ? this.chatTargetsByRow[index] : undefined;
 	}
-
 	/** Open or close a stage's detail; the detail is drawn by the List view, so a click switches to it. */
 	toggleGraphStage(stage: DecisionStage): void {
 		this.graphPane.toggleStage(stage);
@@ -622,7 +616,6 @@ export class WorkbenchComponent extends Container {
 	headerAction(column: number): WorkbenchHeaderButtonAction | undefined {
 		return this.headerButtons.find((button) => column >= button.start && column < button.end)?.action;
 	}
-
 	hitTest(column: number, row: number): WorkbenchHit {
 		if (
 			row >= this.conversationTop &&
@@ -682,14 +675,12 @@ export class WorkbenchComponent extends Container {
 		}
 		return "other";
 	}
-
 	toConversationPoint(column: number, row: number): { row: number; column: number } {
 		return {
 			row: Math.max(0, Math.min(this.conversationHeight - 1, row - this.conversationTop)),
 			column: Math.max(0, Math.min(this.conversationWidth, column - this.conversationLeft)),
 		};
 	}
-
 	override get renderRevision(): number | undefined {
 		return readWorkbenchRenderRevision(this.revTracker, {
 			options: this.options,
@@ -707,7 +698,6 @@ export class WorkbenchComponent extends Container {
 				this.options.chatRoster !== undefined,
 		});
 	}
-
 	override invalidate(): void {
 		super.invalidate();
 		this.localRevision++;
@@ -723,7 +713,6 @@ export class WorkbenchComponent extends Container {
 		this.execution?.invalidate();
 		for (const section of this.sections) if (!Array.isArray(section.body)) section.body.invalidate();
 	}
-
 	/** The work's name; the application and location are on the terminal title and the status line. */
 	private headline(columns: number): string[] {
 		const fallback = this.options.title?.() ?? "";
@@ -731,7 +720,6 @@ export class WorkbenchComponent extends Container {
 		if (!title) return [];
 		return [surfaceRow(` ${labelRow(title, "", Math.max(0, columns - 2))} `, columns)];
 	}
-
 	private conversationHeader(columns: number, originX = 0): string {
 		const text = interfaceText().panes;
 		const header = this.options.conversationHeader?.();
@@ -764,7 +752,6 @@ export class WorkbenchComponent extends Container {
 			this.headerButtons,
 		);
 	}
-
 	/** What a collapsed work area holds: its section titles, and Execution only when it has evidence. Empty when it holds nothing. */
 	private collapsedSummary(columns: number): string {
 		const text = interfaceText().panes;
@@ -779,7 +766,6 @@ export class WorkbenchComponent extends Container {
 		const toggle = keyText("app.execution.toggle");
 		return [`▸ ${blocks.join(" · ")}`, toggle && `${toggle} ${text.expand}`].filter(Boolean).join(" · ");
 	}
-
 	/** Expanded: a drag handle and nothing else; the editor's placeholder and `?` carry the keys. Collapsed: the summary, or a bare rule when there is nothing to name. */
 	private divider(columns: number, expanded: boolean, junctions: readonly WorkbenchDividerJunction[]): string {
 		return renderWorkbenchDivider(
@@ -790,7 +776,6 @@ export class WorkbenchComponent extends Container {
 			this.mouseMode,
 		);
 	}
-
 	private statusLine(columns: number): string {
 		const options = this.options;
 		return this.statusLineCache.render(
@@ -807,7 +792,6 @@ export class WorkbenchComponent extends Container {
 			columns,
 		);
 	}
-
 	private inspectorContent(width: number): { title: string; meta: string; lines: string[] } {
 		const text = interfaceText().panes;
 		const body = (section: WorkbenchSection | undefined, placeholder: string): string[] =>
@@ -835,7 +819,6 @@ export class WorkbenchComponent extends Container {
 			lines.push("", labelRow(label(section), section.meta ?? "", width), ...body(section, ""));
 		return { title: text.sections.plan, meta: plan?.meta ?? "", lines };
 	}
-
 	/** The plan and team beside the evidence: shown when there is work or standing members to list, unless the operator hid them or Execution is maximized. */
 	private showsInspector(): boolean {
 		return (
@@ -844,7 +827,6 @@ export class WorkbenchComponent extends Container {
 			this.sections.some((section) => !section.quiet || section.standing)
 		);
 	}
-
 	private renderSourceLines(source: Component | undefined, kind: "shell" | "exec", width: number): string[] {
 		if (!source) return [];
 		const clamped = Math.max(1, width);
@@ -855,7 +837,6 @@ export class WorkbenchComponent extends Container {
 		this.frameExecutionLines.set(key, lines);
 		return lines;
 	}
-
 	/** A user shell on show, or a command or file effect that renders rows: what Execution would draw. */
 	private hasExecutionEvidence(columns: number): boolean {
 		const shell = lastUserShell(this.options.conversation);
@@ -864,17 +845,14 @@ export class WorkbenchComponent extends Container {
 		if (this.execution.hasContent) return this.execution.hasContent();
 		return this.renderSourceLines(this.execution, "exec", columns - 2).length > 0;
 	}
-
 	/** The last `!` command in the Root transcript, resolved once per conversation revision. */
 	private userShell(): BashExecutionComponent | undefined {
 		return lastUserShell(this.options.conversation);
 	}
-
 	/** Neither a command or file effect nor a plan to show: the work area takes no rows and has no divider. */
 	private workAreaIsEmpty(columns: number): boolean {
 		return !this.showsInspector() && !this.hasExecutionEvidence(columns);
 	}
-
 	private renderUpper(columns: number, height: number, top: number, originX = 0): string[] {
 		this.secondaryUpperHeader = -1;
 		const executionTitle = interfaceText().panes.execution;
@@ -954,7 +932,6 @@ export class WorkbenchComponent extends Container {
 			...drawInsp(columns, top + executionHeight + 1, height - 1 - executionHeight, width),
 		];
 	}
-
 	/**
 	 * The graph's width inside a conversation zone, or 0 when it folds: hidden, no source, a zone too
 	 * narrow for side-by-side, or one that cannot give the graph its minimum beside a readable chat.
@@ -969,7 +946,6 @@ export class WorkbenchComponent extends Container {
 			Math.min(zoneWidth - 2 - MIN_CHAT_WIDTH, Math.floor(zoneWidth * (this.graphFraction + Number.EPSILON))),
 		);
 	}
-
 	/** This frame's roster, composed on first use so a frame that draws no roster never asks the host for one. */
 	private chatRosterForFrame(): WorkbenchChatRosterSnapshot | undefined {
 		if (!this.frameChatRosterComposed) {
@@ -978,7 +954,6 @@ export class WorkbenchComponent extends Container {
 		}
 		return this.frameChatRoster;
 	}
-
 	/**
 	 * The one fit rule of the left pane: the operator's mode first, then the other, each only when it has
 	 * something to draw and fits beside a readable chat at `zoneWidth`. A mode that cannot fit falls back to
@@ -995,7 +970,6 @@ export class WorkbenchComponent extends Container {
 			(mode) => zoneWidth >= leftPaneZoneMinimum(mode) && (mode === "graph" ? hasGraph() : hasChats()),
 		);
 	}
-
 	/**
 	 * Whether the roster offers the way to the graph: only where the graph fits. A graph the operator hid composes no
 	 * model this frame, so its source stands in, and the chip shows it again.
@@ -1006,7 +980,6 @@ export class WorkbenchComponent extends Container {
 			(this.frameGraphModel !== undefined || (this.graphHidden && this.graphSource !== undefined))
 		);
 	}
-
 	/** What the left pane draws now at `zoneWidth`: the Decision graph or the Chats & Teams roster, or nothing. */
 	private effectiveLeftPaneMode(zoneWidth: number): WorkbenchLeftPaneMode | undefined {
 		if (this.leftPaneHidden) return undefined;
@@ -1026,7 +999,6 @@ export class WorkbenchComponent extends Container {
 			},
 		);
 	}
-
 	/** What showing the left pane would draw at `zoneWidth`, whatever hides it now. */
 	private leftPaneToOpen(zoneWidth: number): WorkbenchLeftPaneMode | undefined {
 		const hasGraph = () => this.graphSource !== undefined;
@@ -1036,12 +1008,10 @@ export class WorkbenchComponent extends Container {
 			this.resolveLeftPaneMode(zoneWidth, hasGraph, () => false)
 		);
 	}
-
 	/** The left pane's mode: the Decision graph or the Chats & Teams roster. */
 	get leftSidebarMode(): WorkbenchLeftPaneMode {
 		return this.leftPaneMode;
 	}
-
 	/** Switch the left pane to the side it is not drawing; choosing the graph shows it again if the operator hid it. */
 	toggleLeftPaneMode(): void {
 		const next = (this.leftPaneKind ?? this.leftPaneMode) === "chats" ? "graph" : "chats";
@@ -1051,7 +1021,6 @@ export class WorkbenchComponent extends Container {
 		this.leftPaneHidden = false;
 		this.invalidate();
 	}
-
 	private conversationRows(width: number, originX: number, height: number): string[] {
 		const inner = Math.max(1, width - 2);
 		this.conversationLeft = originX + 1;
@@ -1060,7 +1029,6 @@ export class WorkbenchComponent extends Container {
 		const body = this.conversationRowCache.fit(raw, inner, width, height, this.conversation.frameRevision);
 		return [paneHeaderRow(this.conversationHeader(width, originX), width), ...body];
 	}
-
 	/**
 	 * The conversation zone: its header row and `height` rows below it. With the graph shown, the
 	 * Decision graph pane takes the left of every row (its title beside the conversation header) and
@@ -1134,7 +1102,6 @@ export class WorkbenchComponent extends Container {
 		const right = this.conversationRows(rightWidth, originX + rightX, height);
 		return joinPaneRows(left, right, false);
 	}
-
 	private renderColumns(columns: number, leftWidth: number, available: number, top: number): string[] {
 		const rightX = leftWidth + 2;
 		const rightWidth = Math.max(1, columns - rightX);
@@ -1149,14 +1116,12 @@ export class WorkbenchComponent extends Container {
 		const right = this.renderUpper(rightWidth, available, top, rightX);
 		return joinPaneRows(left, right, true, false, this.secondaryUpperHeader);
 	}
-
 	override render(width: number): string[] {
 		const columns = Math.max(1, width);
 		this.lastFrameLines = this.renderFrame(columns);
 		this.viewportSelection.reconcile((column, row) => this.paneBoundsAt(column, row));
 		return this.viewportSelection.highlight(this.lastFrameLines, columns, getSelectionStyle());
 	}
-
 	private renderFrame(columns: number): string[] {
 		// Publish composition changes; mounted children retain their focus/lifecycle owners.
 		this.inspectorPane.hide();

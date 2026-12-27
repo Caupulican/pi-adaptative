@@ -29,7 +29,10 @@ import {
 	readFileDescriptorBoundedSync,
 	withStableFileDescriptorSync,
 } from "../packages/coding-agent/src/kernel/storage/bounded-file.ts";
-import { classifyPosixShellInvocation } from "../packages/coding-agent/src/kernel/tool-contracts/posix-shell-options.ts";
+import {
+	classifyPosixShellInvocation,
+	tokenHasPosixExpansion,
+} from "../packages/coding-agent/src/kernel/tool-contracts/posix-shell-options.ts";
 import { pathContains } from "../packages/coding-agent/src/kernel/utils/paths.ts";
 import { stripAnsi } from "../packages/coding-agent/src/utils/ansi.ts";
 
@@ -2140,6 +2143,7 @@ function extractExecPayloads(command, segStart, segEnd, insideDouble, execDepth,
 		}
 		if (consumedAsFdPrefix) continue;
 		if (text.length > 0 || hasQuote || hasQuoteOrEscape) {
+			const raw = src.slice(wordStart, i);
 			map.push(srcAt(i));
 			words.push({
 				text,
@@ -2149,6 +2153,7 @@ function extractExecPayloads(command, segStart, segEnd, insideDouble, execDepth,
 				isRedirTarget: nextIsRedir,
 				hasQuote,
 				hasQuoteOrEscape,
+				unresolved: tokenHasPosixExpansion({ kind: "arg", value: text, raw }),
 			});
 			nextIsRedir = false;
 			if (wordEndedByRedir) {
@@ -2190,8 +2195,30 @@ function extractExecPayloads(command, segStart, segEnd, insideDouble, execDepth,
 			}
 			const shellWords = [w];
 			for (let arg = readNextArg(); arg; arg = readNextArg()) shellWords.push(arg);
-			const inv = classifyPosixShellInvocation(shellWords.map((word) => ({ value: word.text })));
-			return inv?.kind === "inline" && inv.scriptIndex !== undefined ? asExecPayload(shellWords[inv.scriptIndex]) : [];
+			const inv = classifyPosixShellInvocation(
+				shellWords.map((word) => ({ value: word.text, unresolved: word.unresolved })),
+			);
+			if (!inv || inv.kind === "query") return [];
+			const firstUnresolved = shellWords.findIndex((word, idx) => idx > 0 && word.unresolved);
+			const unresolvedOption =
+				inv.unresolved &&
+				(inv.kind !== "inline" ||
+					inv.scriptIndex === undefined ||
+					(firstUnresolved > 0 && firstUnresolved < inv.scriptIndex));
+			if (unresolvedOption) {
+				if (budget) budget.incomplete = true;
+				const payloads = [];
+				if (inv.kind === "inline" && inv.scriptIndex !== undefined) {
+					payloads.push(...asExecPayload(shellWords[inv.scriptIndex]));
+				}
+				const start = firstUnresolved > 0 ? firstUnresolved : 1;
+				for (let k = start; k < shellWords.length; k++) {
+					if (inv.kind === "inline" && k === inv.scriptIndex) continue;
+					payloads.push(...asExecPayload(shellWords[k]));
+				}
+				return payloads;
+			}
+			return inv.kind === "inline" && inv.scriptIndex !== undefined ? asExecPayload(shellWords[inv.scriptIndex]) : [];
 		}
 		if (base === "eval") {
 			const args = [];

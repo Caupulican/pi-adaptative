@@ -546,8 +546,9 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 	const hasLaterPred = (from: number): boolean => {
 		for (let pos = from, saw = false, sawPost = true, lastNonEnd = false; ; ) {
 			const k = readTok(pos);
-			if (!k || atP(k)) return false;
+			if (!k) return false;
 			if (CLAUSE_PREDICATE_VERBS.has(k[3])) return saw;
+			if (atP(k)) return false;
 			if (CLAUSE_CONJUNCTIONS.has(k[3])) {
 				if (sawPost && !lastNonEnd) {
 					const head = pathClauseHead(k[1]);

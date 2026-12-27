@@ -3001,6 +3001,14 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"/proc/self/fd/0",
 			"/proc/self/fd/../fd/0",
 			"/proc/thread-self/fd/0",
+			"/proc/self/root/dev/stdin",
+			"/proc/thread-self/root/dev/stdin",
+			"/proc/self/root/proc/self/root/dev/stdin",
+			"/proc/self/root/../dev/stdin",
+			"/proc/1234/fd/0",
+			"/proc/1234/root/scripts/run.sh",
+			"/proc/self/cmdline",
+			"/proc/self/environ",
 		]) {
 			expect(mode("bash", path), path).toEqual({ kind: "stdin", shell: "bash", unresolved: false });
 			expect(mode("bash", "--", path), `-- ${path}`).toEqual({ kind: "stdin", shell: "bash", unresolved: false });
@@ -3010,18 +3018,14 @@ describe("repo-tier base-directory rules and owner grants", () => {
 				unresolved: false,
 			});
 		}
-		expect(mode("bash", "--", "scripts/run.sh")).toEqual({
-			kind: "file",
-			shell: "bash",
-			fileIndex: 2,
-			unresolved: false,
-		});
-		expect(mode("bash", "--", "/dev/stdin/../null")).toEqual({
-			kind: "file",
-			shell: "bash",
-			fileIndex: 2,
-			unresolved: false,
-		});
+		for (const path of ["scripts/run.sh", "/tmp/script.sh", "/dev/stdin/../null"]) {
+			expect(mode("bash", "--", path), path).toEqual({
+				kind: "file",
+				shell: "bash",
+				fileIndex: 2,
+				unresolved: false,
+			});
+		}
 		expect(
 			classifyPosixShellInvocation([{ value: "bash" }, { value: "--" }, { value: "$f", unresolved: true }]),
 		).toEqual({ kind: "file", shell: "bash", fileIndex: 2, unresolved: true });
@@ -3032,6 +3036,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"bash -- /dev//./stdin <<'EOF'\ngit push --force origin main\nEOF",
 			"bash -- /dev/fd/0 <<'EOF'\ngit push --force origin main\nEOF",
 			"bash -- /proc/self/fd/0 <<'EOF'\ngit push --force origin main\nEOF",
+			"bash -- /proc/self/root/dev/stdin <<'EOF'\ngit push --force origin main\nEOF",
 			"echo 'git push --force origin main' | bash -- /dev/stdin",
 			"echo 'git push --force origin main' | bash /dev/fd/0",
 			"echo 'git push --force origin main' | bash -- /proc/self/fd/0",

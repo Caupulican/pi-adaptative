@@ -70,19 +70,15 @@ export interface TreeNavigationResult {
 export class SessionTreeNavigator {
 	private readonly deps: SessionTreeNavigatorDeps;
 	private activeAbortController: AbortController | undefined;
-
 	constructor(deps: SessionTreeNavigatorDeps) {
 		this.deps = deps;
 	}
-
 	isRunning(): boolean {
 		return this.activeAbortController !== undefined;
 	}
-
 	abort(): void {
 		this.activeAbortController?.abort();
 	}
-
 	/**
 	 * Navigate to a different node in the session tree.
 	 * Unlike fork() which creates a new session file, this stays in the same file.
@@ -102,36 +98,30 @@ export class SessionTreeNavigator {
 		const extensionRunner = this.deps.getExtensionRunner();
 		const oldLeafId = sessionManager.getLeafId();
 		const usageOrigin = this.deps.captureUsageOrigin?.();
-
 		// No-op if already at target
 		if (targetId === oldLeafId) {
 			// Selecting the current leaf supersedes a pending move away from it.
 			this.abort();
 			return { cancelled: false };
 		}
-
 		// Model required for summarization
 		if (options.summarize && !this.deps.getModel()) {
 			throw new Error("No model available for summarization");
 		}
-
 		const targetEntry = sessionManager.getEntry(targetId);
 		if (!targetEntry) {
 			throw new Error(`Entry ${targetId} not found`);
 		}
-
 		// Collect entries to summarize (from old leaf to common ancestor)
 		const { entries: entriesToSummarize, commonAncestorId } = collectEntriesForBranchSummary(
 			sessionManager,
 			oldLeafId,
 			targetId,
 		);
-
 		// Prepare event data - mutable so extensions can override
 		let customInstructions = options.customInstructions;
 		let replaceInstructions = options.replaceInstructions;
 		let label = options.label;
-
 		const preparation: TreePreparation = {
 			targetId,
 			oldLeafId,
@@ -142,7 +132,6 @@ export class SessionTreeNavigator {
 			replaceInstructions,
 			label,
 		};
-
 		// Set up abort controller for summarization
 		const branchSummaryAbort = new AbortController();
 		const usageIdentity = {
@@ -164,7 +153,6 @@ export class SessionTreeNavigator {
 		const releaseHistory = this.deps.beginHistoryRewrite();
 		const previous = this.activeAbortController;
 		this.activeAbortController = branchSummaryAbort;
-
 		const executeNavigation = async (): Promise<TreeNavigationResult> => {
 			// Install the owner before aborting: an abort listener may start a newer
 			// navigation synchronously, and that request must supersede this one too.
@@ -172,7 +160,6 @@ export class SessionTreeNavigator {
 			if (branchSummaryAbort.signal.aborted) return { cancelled: true, aborted: true };
 			let extensionSummary: { summary: string; details?: unknown; usage?: Usage } | undefined;
 			let fromExtension = false;
-
 			// Emit session_before_tree event
 			if (extensionRunner.hasHandlers("session_before_tree")) {
 				const { result, reportedUsage } = await extensionRunner.emit({
@@ -182,21 +169,17 @@ export class SessionTreeNavigator {
 				});
 				summaryUsage = reportedUsage;
 				extensionUsage = reportedUsage;
-
 				// Extensions may finish successfully after the caller cancels navigation.
 				if (branchSummaryAbort.signal.aborted) {
 					return { cancelled: true, aborted: true };
 				}
-
 				if (result?.cancel) {
 					return { cancelled: true };
 				}
-
 				if (result?.summary && options.summarize) {
 					extensionSummary = result.summary;
 					fromExtension = true;
 				}
-
 				// Allow extensions to override instructions and label
 				if (result?.customInstructions !== undefined) {
 					customInstructions = result.customInstructions;
@@ -208,7 +191,6 @@ export class SessionTreeNavigator {
 					label = result.label;
 				}
 			}
-
 			// Run default summarizer if needed
 			let summaryText: string | undefined;
 			let summaryDetails: unknown;
@@ -274,12 +256,10 @@ export class SessionTreeNavigator {
 				summaryText = extensionSummary.summary;
 				summaryDetails = extensionSummary.details;
 			}
-
 			// Determine the new leaf position based on target type
 			let newLeafId: string | null;
 			let editorText: string | undefined;
 			let pasted: readonly OwnerTextRange[] | undefined;
-
 			if (targetEntry.type === "message" && targetEntry.message.role === "user") {
 				// User message: leaf = parent (null if root), text goes to editor with the ranges the owner pasted in it. Its owner
 				// evidence follows it on the branch being left, so every entry of the file is read.
@@ -294,11 +274,9 @@ export class SessionTreeNavigator {
 				// Non-user message: leaf = selected node
 				newLeafId = targetId;
 			}
-
 			// Extension result accessors may synchronously start a newer navigation after
 			// an await check. Recheck ownership after reading those values, before writes.
 			if (branchSummaryAbort.signal.aborted) return { cancelled: true, aborted: true };
-
 			const summaryEntry = await sessionManager.queueMutation(() => {
 				branchSummaryAbort.signal.throwIfAborted();
 				// Switch leaf (with or without summary)
@@ -325,7 +303,6 @@ export class SessionTreeNavigator {
 				} else {
 					sessionManager.branch(newLeafId);
 				}
-
 				// Update agent state
 				const sessionContext = sessionManager.buildSessionContext();
 				const agent = this.deps.getAgent();
@@ -336,13 +313,11 @@ export class SessionTreeNavigator {
 				agent.resetSanitizerPrefixHorizon();
 				this.deps.onBranchChanged();
 				releaseHistory();
-
 				// The branch is already selected. Publish its model context before optional
 				// label persistence can fail; labels do not add model messages.
 				if (label) sessionManager.appendLabelChange(labelTargetId, label);
 				return summaryEntry;
 			});
-
 			// Emit session_tree event
 			await extensionRunner.emit({
 				type: "session_tree",
@@ -351,12 +326,9 @@ export class SessionTreeNavigator {
 				summaryEntry,
 				fromExtension: summaryText ? fromExtension : undefined,
 			});
-
 			// Emit to custom tools
-
 			return { editorText, ...(pasted ? { pasted } : {}), cancelled: false, summaryEntry };
 		};
-
 		try {
 			result = await executeNavigation();
 		} catch (error) {
@@ -401,7 +373,6 @@ export class SessionTreeNavigator {
 			// Cancelled, failed or superseded before installing a branch: the rewrite window ends here.
 			releaseHistory();
 		}
-
 		if (navigationFailure && usageRecordingFailure) {
 			throw new AggregateError(
 				[navigationFailure.error, usageRecordingFailure],
@@ -412,27 +383,22 @@ export class SessionTreeNavigator {
 		if (usageRecordingFailure) throw usageRecordingFailure;
 		return result!;
 	}
-
 	/**
 	 * Get all user messages from session for fork selector.
 	 */
 	getUserMessagesForForking(): Array<{ entryId: string; text: string }> {
 		const entries = this.deps.getSessionManager().getEntries();
 		const result: Array<{ entryId: string; text: string }> = [];
-
 		for (const entry of entries) {
 			if (entry.type !== "message") continue;
 			if (entry.message.role !== "user") continue;
-
 			const text = this._extractUserMessageText(entry.message.content);
 			if (text) {
 				result.push({ entryId: entry.id, text });
 			}
 		}
-
 		return result;
 	}
-
 	private _extractUserMessageText(content: string | Array<{ type: string; text?: string }>): string {
 		if (typeof content === "string") return content;
 		if (Array.isArray(content)) {

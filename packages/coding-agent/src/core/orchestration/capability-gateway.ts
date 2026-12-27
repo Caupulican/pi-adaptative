@@ -149,7 +149,6 @@ const BUDGET_EXHAUSTION_DECISION_CODES: ReadonlySet<GatewayDecisionCode> = new S
 
 export class CapabilityGatewayDeniedError extends BoundedCompletionFailureError {
 	readonly reasonCode: GatewayDecisionCode;
-
 	constructor(reasonCode: GatewayDecisionCode, message: string) {
 		super(BUDGET_EXHAUSTION_DECISION_CODES.has(reasonCode) ? "budget_exhausted" : "failed", reasonCode, message);
 		this.name = "CapabilityGatewayDeniedError";
@@ -163,9 +162,7 @@ const PATH_CAPABILITIES: ReadonlySet<HarnessCapability> = new Set([
 	"worktree.read",
 	"worktree.mutate",
 ]);
-
 const WRITE_CAPABILITIES: ReadonlySet<HarnessCapability> = new Set(["filesystem.write", "worktree.mutate"]);
-
 function resolveRealPath(cwd: string, value: string): string | undefined {
 	try {
 		return safeRealpathSync(resolve(cwd, value));
@@ -173,7 +170,6 @@ function resolveRealPath(cwd: string, value: string): string | undefined {
 		return undefined;
 	}
 }
-
 function validatedUsageDelta(delta: GatewayUsageDelta): AttemptUsageSnapshot {
 	const {
 		inputTokens = 0,
@@ -204,11 +200,9 @@ function validatedUsageDelta(delta: GatewayUsageDelta): AttemptUsageSnapshot {
 		);
 	}
 }
-
 function gatewayUsage({ activeWallClockMs, ...usage }: AttemptUsageSnapshot): GatewayUsageSnapshot {
 	return { ...usage, wallClockMs: activeWallClockMs };
 }
-
 /**
  * Per-invocation enforcement for an already-compiled grant. The compiler controls what may be
  * loaded; this gateway independently rechecks authority, path scope, expiry, and cumulative budget
@@ -230,7 +224,6 @@ export class CapabilityGateway {
 	private usageAccounting?: GatewayUsageAccountingPort;
 	private usageStarted = false;
 	private dirtyUsage = false;
-
 	constructor(options: CapabilityGatewayOptions) {
 		try {
 			this.localUsage = validateAttemptUsageSnapshot(options.initialUsage ?? EMPTY_ATTEMPT_USAGE);
@@ -249,7 +242,6 @@ export class CapabilityGateway {
 		this.startedAt = this.currentTime();
 		this.publishUsage();
 	}
-
 	/** Install the registered baseline before this gateway authorizes or charges any work. */
 	bindUsageAccounting(port: GatewayUsageAccountingPort): void {
 		if (this.usageAccounting) throw new Error("CapabilityGateway: accounting is already bound.");
@@ -263,7 +255,6 @@ export class CapabilityGateway {
 		this.usageAccounting = port;
 		this.publishUsage();
 	}
-
 	/** Persist cumulative local counters. A failed/ambiguous write can retry this exact state. */
 	flushUsage(options?: { final?: boolean }): void {
 		let recorded = false;
@@ -295,7 +286,6 @@ export class CapabilityGateway {
 		}
 		if (!recorded) throw recordFailure;
 	}
-
 	/** Publish canonical plus pending usage after either direct persistence or an owned retry. */
 	publishUsage(): void {
 		if (!this.sharedBudget) return;
@@ -306,7 +296,6 @@ export class CapabilityGateway {
 		}
 		this.sharedBudget.recordAttemptUsage(gatewayUsage(accounting.total), accounting);
 	}
-
 	/** Shutdown stops active time, but received billing facts may still be recorded afterward. */
 	stopUsageClock(): void {
 		if (this.stoppedAt === undefined) {
@@ -314,7 +303,6 @@ export class CapabilityGateway {
 			this.dirtyUsage = true;
 		}
 	}
-
 	async execute<T>(
 		manifest: ToolCapabilityManifest,
 		toolName: string,
@@ -324,7 +312,6 @@ export class CapabilityGateway {
 		this.authorizeToolCall(manifest, toolName, params);
 		return await invoke();
 	}
-
 	/** Immediate execution authorization; validates again before charging the one admitted call. */
 	authorizeToolCall(manifest: ToolCapabilityManifest, toolName: string, params: unknown, facts?: ToolCallFacts): void {
 		this.checkToolCallEligibility(manifest, toolName, params, facts);
@@ -333,7 +320,6 @@ export class CapabilityGateway {
 		this.flushUsage();
 		this.audit(toolName, "allow", "allowed");
 	}
-
 	private charge(delta: AttemptUsageSnapshot, source: "tool-call count" | "usage delta"): void {
 		try {
 			this.localUsage = addAttemptUsage(this.localUsage, delta);
@@ -343,7 +329,6 @@ export class CapabilityGateway {
 		this.usageStarted = true;
 		this.dirtyUsage ||= isMeteredDelta(delta);
 	}
-
 	/** Billing for the request being admitted, held by its receipt owner after this returns. */
 	requestIsMetered(): boolean {
 		const metered = this.meteredSpend();
@@ -355,7 +340,6 @@ export class CapabilityGateway {
 			);
 		return metered;
 	}
-
 	recordUsage(delta: GatewayUsageDelta, metered = this.meteredSpend()): void {
 		const usage = validatedUsageDelta(delta);
 		// Legacy unsplit baselines are classified once by the durable accounting owner.
@@ -365,7 +349,6 @@ export class CapabilityGateway {
 		// from persistence inside this delta callback would let a receipt retry add the delta twice.
 		if (!this.usageAccounting) this.publishUsage();
 	}
-
 	/** The linked executor records request admission before transport and its receipt before closure. */
 	providerRequest(open: boolean): void {
 		if (this.localUsage.providerRequestsOpened === undefined) return;
@@ -375,14 +358,12 @@ export class CapabilityGateway {
 		);
 		this.flushUsage();
 	}
-
 	/** Enforce resumed cumulative budgets before a provider request that has no tool-call boundary. */
 	assertBudgetAvailable(subject = "provider"): void {
 		this.flushUsage();
 		this.enforceBudget(subject);
 		this.sharedBudget?.assertBudgetAvailable(subject);
 	}
-
 	async reserveProviderBudget(
 		requestedMaxTokens: number,
 		subject = "provider",
@@ -415,28 +396,23 @@ export class CapabilityGateway {
 			release: () => undefined,
 		};
 	}
-
 	remainingAttemptTokenBudget(): number | undefined {
 		const maximum = this.grant.budget.maxTokens;
 		return maximum === undefined ? undefined : Math.max(0, maximum - budgetedTokens(this.getUsage()));
 	}
-
 	remainingTokenBudget(): number | undefined {
 		return this.intersectRemainingTokens(this.sharedBudget?.remainingTokens());
 	}
-
 	/** A request's own reservation must not invalidate the context that preceded its admission. */
 	remainingContextTokenBudget(): number | undefined {
 		return this.intersectRemainingTokens(this.sharedBudget?.remainingContextTokens());
 	}
-
 	private intersectRemainingTokens(sharedRemaining: number | undefined): number | undefined {
 		const localRemaining = this.remainingAttemptTokenBudget();
 		if (localRemaining === undefined) return sharedRemaining;
 		if (sharedRemaining === undefined) return localRemaining;
 		return Math.min(localRemaining, sharedRemaining);
 	}
-
 	getUsage(): GatewayUsageSnapshot {
 		const accounting = this.getProjectedAccounting();
 		const local = accounting?.total ?? this.getLocalUsage();
@@ -446,7 +422,6 @@ export class CapabilityGateway {
 			this.sharedBudget ? reconcileAttemptUsage(local, this.sharedBudget.getAttemptUsage()) : local,
 		);
 	}
-
 	private getProjectedAccounting(): AttemptUsageAccounting | undefined {
 		if (!this.usageAccounting) return undefined;
 		return projectPendingAttemptGenerationUsage(
@@ -455,11 +430,9 @@ export class CapabilityGateway {
 			this.getLocalUsage(),
 		);
 	}
-
 	private getLocalUsage(): AttemptUsageSnapshot {
 		return { ...this.localUsage, activeWallClockMs: this.wallClockMsAt(this.currentTime()) };
 	}
-
 	/**
 	 * Non-metering eligibility check before a caller crosses an asynchronous policy boundary. `facts` are what the tool's
 	 * owner read about the target `params` name (`ToolCallFacts`); absent, the call keeps the tool's strictest requirement.
@@ -524,7 +497,6 @@ export class CapabilityGateway {
 			}
 		}
 	}
-
 	private enforceBudget(toolName: string): void {
 		const budget = this.grant.budget;
 		const usage = this.getUsage();
@@ -542,7 +514,6 @@ export class CapabilityGateway {
 			this.deny(toolName, "wall_clock_budget_exhausted", "Wall-clock budget exhausted.");
 		}
 	}
-
 	private currentTime(): number {
 		const now = this.now();
 		if (!Number.isFinite(now)) {
@@ -550,7 +521,6 @@ export class CapabilityGateway {
 		}
 		return now;
 	}
-
 	private wallClockMsAt(now: number): number {
 		const elapsed = (this.stoppedAt ?? now) - this.startedAt;
 		if (!Number.isFinite(elapsed)) {
@@ -563,7 +533,6 @@ export class CapabilityGateway {
 		this.lastWallClockMs = Math.max(this.lastWallClockMs, wallClockMs);
 		return this.lastWallClockMs;
 	}
-
 	/** Every spelling the tool may open for `rawPath` must lie inside a grant root and outside every denied path. */
 	private pathAllowed(
 		rawPath: string,
@@ -612,12 +581,10 @@ export class CapabilityGateway {
 			return allowedRoots.some((root) => isPathWithinScope(target, root));
 		});
 	}
-
 	private deny(toolName: string, reasonCode: GatewayDecisionCode, message: string): never {
 		this.audit(toolName, "deny", reasonCode);
 		throw new CapabilityGatewayDeniedError(reasonCode, message);
 	}
-
 	private audit(toolName: string, outcome: "allow" | "deny", reasonCode: GatewayDecisionCode): void {
 		this.onAudit?.({
 			grantId: this.grant.grantId,

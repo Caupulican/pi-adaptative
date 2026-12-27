@@ -24,8 +24,10 @@ import { join } from "node:path";
 import { anchorPathWithoutCollapsingDotDot } from "../../kernel/path-scope.ts";
 import { readBoundedFileSync } from "../../kernel/storage/bounded-file.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
+import { getJavaScriptRuntime } from "../process-matrix/javascript-runtime.ts";
 
 export const lockReflogReadSeam = { readSync, writeSync, fsyncSync };
+export const hookVerifierRuntimeSeam = { getJavaScriptRuntime };
 
 const HEAD_FILE_MAX_BYTES = 4096;
 const COPY_CHUNK_BYTES = 64 * 1024;
@@ -736,9 +738,13 @@ export function writeVerifiedHookShimsSync(input: {
 	);
 	writeFileSync(manifestPath, JSON.stringify({ markerPath, hooks: manifestHooks }), "utf8");
 	writeFileSync(verifyScript, VERIFY_HOOK_SCRIPT, "utf8");
+	const runtime = hookVerifierRuntimeSeam.getJavaScriptRuntime();
+	const runtimeEnv = Object.entries(runtime.environment)
+		.map(([k, v]) => `${k}=${shQuote(v)} `)
+		.join("");
 	for (const h of hooks) {
 		const shimPath = join(scratchHooksDir, h.hookName);
-		const body = `#!/bin/sh\nNODE_OPTIONS= ${shQuote(process.execPath)} ${shQuote(verifyScript)} ${shQuote(manifestPath)} ${shQuote(h.hookName)} || exit 1\nexec ${shQuote(h.hookPath)} "$@"\n`;
+		const body = `#!/bin/sh\nNODE_OPTIONS= ${runtimeEnv}${shQuote(runtime.executable)} ${shQuote(verifyScript)} ${shQuote(manifestPath)} ${shQuote(h.hookName)} || exit 1\nexec ${shQuote(h.hookPath)} "$@"\n`;
 		writeFileSync(shimPath, body, "utf8");
 		if (process.platform !== "win32") chmodSync(shimPath, 0o755);
 	}

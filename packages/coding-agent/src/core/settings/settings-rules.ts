@@ -365,8 +365,9 @@ function canonicalizeGlobPrefix(dirPrefix: string, suffix: string, baseDir?: str
 	return `${escapedDir}${escapedDir.endsWith("/") ? "" : "/"}${toPosixPath(suffix)}`;
 }
 const MAX_BRACE_WORKLIST = 10_000;
+const BRACE_SEQ_RE = /^(?:-?\d+\.\.-?\d+|[a-zA-Z]\.\.[a-zA-Z])(?:\.\.-?\d+)?$/;
 function findFirstExpandableBrace(pattern: string): { start: number; end: number } | undefined {
-	const stack: Array<{ start: number; sep: boolean }> = [];
+	const stack: Array<{ start: number; comma: boolean }> = [];
 	let best: { start: number; end: number } | undefined;
 	for (let i = 0; i < pattern.length; i++) {
 		const ch = pattern[i];
@@ -377,14 +378,13 @@ function findFirstExpandableBrace(pattern: string): { start: number; end: number
 			if (pattern[j] === "]") j += 1;
 			while (j < pattern.length && pattern[j] !== "]") j += pattern[j] === "\\" ? 2 : 1;
 			if (j < pattern.length) i = j;
-		} else if (ch === "{") stack.push({ start: i, sep: false });
-		else if (ch === "," && stack.length > 0) stack[stack.length - 1]!.sep = true;
-		else if (ch === "." && pattern[i + 1] === "." && stack.length > 0) {
-			stack[stack.length - 1]!.sep = true;
-			i += 1;
-		} else if (ch === "}" && stack.length > 0) {
+		} else if (ch === "{") stack.push({ start: i, comma: false });
+		else if (ch === "," && stack.length > 0) stack[stack.length - 1]!.comma = true;
+		else if (ch === "}" && stack.length > 0) {
 			const top = stack.pop()!;
-			if (top.sep && (!best || top.start < best.start)) best = { start: top.start, end: i };
+			const expandable =
+				pattern[top.start - 1] !== "$" && (top.comma || BRACE_SEQ_RE.test(pattern.slice(top.start + 1, i)));
+			if (expandable && (!best || top.start < best.start)) best = { start: top.start, end: i };
 		}
 	}
 	return best;
@@ -440,8 +440,9 @@ function expandGlobPatternCandidates(pattern: string, baseDirs: readonly string[
 			}
 		}
 		if (brace && braceSlice && (braceSlice.includes("/") || p.indexOf("/", brace.end) !== -1)) {
-			const expanded = braceExpand(braceSlice);
-			if (seen.size + expanded.length > MAX_BRACE_WORKLIST)
+			const remaining = MAX_BRACE_WORKLIST - seen.size;
+			const expanded = braceExpand(braceSlice, { braceExpandMax: remaining + 1 });
+			if (expanded.length > remaining)
 				throw new Error(`Glob pattern brace expansion exceeded ${MAX_BRACE_WORKLIST} entries: ${pattern}`);
 			for (const alt of expanded) {
 				const next = `${p.slice(0, brace.start)}${alt}${p.slice(brace.end + 1)}`;
@@ -499,7 +500,7 @@ function getResourceProfileMatchCandidates(
 	return [...candidates];
 }
 // Cache default-option globs across files and reloads, never one entry per candidate.
-const resourceGlobs = new Map<string, Minimatch>();
+const resourceGlobs = new Map<string, { glob: Minimatch; count: number }>();
 export function matchesResourceProfilePattern(
 	resourcePath: string,
 	patterns: string[],
@@ -509,20 +510,31 @@ export function matchesResourceProfilePattern(
 	const candidates = getResourceProfileMatchCandidates(resourcePath, baseDir);
 	const baseDirs = normalizeBaseDirs(baseDir);
 	const nocase = process.platform === "win32" && isPathLikeResource(resourcePath, baseDirs);
-	return patterns.some((pattern) =>
-		expandGlobPatternCandidates(pattern, baseDirs).some((normalizedPattern) => {
+	return patterns.some((pattern) => {
+		let remaining = MAX_BRACE_WORKLIST;
+		const fail = () => {
+			throw new Error(`Glob pattern brace expansion exceeded ${MAX_BRACE_WORKLIST} entries: ${pattern}`);
+		};
+		return expandGlobPatternCandidates(pattern, baseDirs).some((normalizedPattern) => {
 			const cacheKey = `${nocase ? "i:" : "s:"}${normalizedPattern}`;
-			let glob = resourceGlobs.get(cacheKey);
-			if (!glob) {
-				glob = nocase
-					? new Minimatch(normalizedPattern, { nocase: true, windowsNoMagicRoot: false })
-					: new Minimatch(normalizedPattern);
+			let entry = resourceGlobs.get(cacheKey);
+			if (!entry) {
+				const unnegated = normalizedPattern.replace(/^!+/, "");
+				const count =
+					normalizedPattern.startsWith("#") || !unnegated.includes("{")
+						? 1
+						: braceExpand(unnegated, { braceExpandMax: remaining + 1 }).length;
+				if (count > remaining) fail();
+				const opts = { braceExpandMax: count, ...(nocase ? { nocase: true, windowsNoMagicRoot: false } : {}) };
+				entry = { glob: new Minimatch(normalizedPattern, opts), count };
 				if (resourceGlobs.size >= 1024) resourceGlobs.delete(resourceGlobs.keys().next().value!);
-				resourceGlobs.set(cacheKey, glob);
+				resourceGlobs.set(cacheKey, entry);
 			}
-			return candidates.some((candidate) => glob.match(candidate));
-		}),
-	);
+			if (entry.count > remaining) fail();
+			remaining -= entry.count;
+			return candidates.some((candidate) => entry.glob.match(candidate));
+		});
+	});
 }
 /** An explicit block overrides a matching allow. An empty allow list imposes no restriction. */
 export function resourceProfileAllowsPath(

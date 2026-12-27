@@ -115,7 +115,6 @@ export const NEEDLE_PINNED_COMMIT = "ffb1c5144c5a16cb8ec650dbc8a6f6fd3854f8f2";
 const NEEDLE_HF_MODEL_REPO = "Cactus-Compute/needle";
 const NEEDLE_CHECKPOINT_FILENAME = "needle.pkl";
 const NEEDLE_TOOL_CALL_MARKER = "<tool_call>";
-
 /**
  * Pinned integrity for `needle.pkl` — see the module-level SECURITY note: this is a pickle file
  * (arbitrary code execution on load by construction), so every download is verified against this
@@ -129,7 +128,6 @@ export const NEEDLE_WEIGHTS_BYTES = 52_633_098;
 
 const NEEDLE_COMMAND_TIMEOUT_MS = 10 * 60_000;
 const NEEDLE_KILL_GRACE_MS = 2_000;
-
 const NEEDLE_SMOKE_QUERY = "What's the weather in San Francisco?";
 export const NEEDLE_SMOKE_TOOLS = [
 	{
@@ -213,7 +211,6 @@ function hashingPassThrough(hash: ReturnType<typeof createHash>): Transform {
 		},
 	});
 }
-
 const defaultRunCommand = createRuntimeCommandRunner({
 	timeoutMs: NEEDLE_COMMAND_TIMEOUT_MS,
 	killGraceMs: NEEDLE_KILL_GRACE_MS,
@@ -228,7 +225,6 @@ export class NeedleRuntime {
 	private readonly _hasNvidiaGpu: () => boolean;
 	private readonly _platform: () => string;
 	private readonly _weightsIntegrity: NeedleWeightsIntegrity;
-
 	constructor(args: { agentDir: string; deps?: NeedleRuntimeDeps }) {
 		this._agentDir = args.agentDir;
 		this._exists = args.deps?.existsFn ?? existsSync;
@@ -242,33 +238,26 @@ export class NeedleRuntime {
 			bytes: NEEDLE_WEIGHTS_BYTES,
 		};
 	}
-
 	runtimeDir(): string {
 		return agentRuntimesDir("needle", this._agentDir);
 	}
-
 	modelsDir(): string {
 		return agentModelsDir("needle", this._agentDir);
 	}
-
 	checkpointPath(): string {
 		return join(this.modelsDir(), NEEDLE_CHECKPOINT_FILENAME);
 	}
-
 	private _srcDir(): string {
 		return join(this.runtimeDir(), "src");
 	}
-
 	private _venvDir(): string {
 		return join(this.runtimeDir(), "venv");
 	}
-
 	/** The installed `needle` console script (from `[project.scripts]`, written by `pip install -e`)
 	 * — the only invokable entry point, since `needle/cli.py` has no `__main__` guard. */
 	private _entryPath(): string {
 		return venvExecutable(this._venvDir(), this._platform(), "needle");
 	}
-
 	async detect(): Promise<NeedleDetectResult> {
 		const installed = this._exists(this._entryPath());
 		const manifest = readRuntimeManifest(this.runtimeDir());
@@ -283,7 +272,6 @@ export class NeedleRuntime {
 			checkpointPresent: this._exists(this.checkpointPath()),
 		};
 	}
-
 	/**
 	 * Clone the pinned needle commit and build a contained, pi-owned runtime (consent-gated by the
 	 * caller, same contract as OllamaRuntime#installManaged / PrismLlamaCppRuntime#installManaged —
@@ -304,15 +292,12 @@ export class NeedleRuntime {
 				error: "python-missing: python3 (>=3.11) is required to run needle. Install Python 3.11+ (e.g. `apt-get install python3 python3-venv`, `brew install python@3.12`) and try again.",
 			};
 		}
-
 		mkdirSync(this.runtimeDir(), { recursive: true });
 		const srcDir = this._srcDir();
 		if (this._exists(srcDir)) rmSync(srcDir, { recursive: true, force: true });
-
 		onProgress?.(`Cloning ${NEEDLE_REPO_URL}…`);
 		const cloned = await this._cloneAtPinnedCommit(srcDir);
 		if (!cloned.ok) return cloned;
-
 		onProgress?.(`Creating isolated Python venv at ${this._venvDir()}…`);
 		const venv = await this._runCommand("python3", ["-m", "venv", this._venvDir()]);
 		if (!venv.ok) return { ok: false, error: `setup-fail: ${runtimeCommandErrorTail(venv.error ?? venv.stderr)}` };
@@ -320,39 +305,32 @@ export class NeedleRuntime {
 		if (!this._exists(python)) {
 			return { ok: false, error: `setup-fail: venv created but ${python} was not found` };
 		}
-
 		onProgress?.("Upgrading pip inside the pi-managed venv…");
 		const pipUpgrade = await this._runCommand(python, ["-m", "pip", "install", "--upgrade", "pip"]);
 		if (!pipUpgrade.ok) {
 			return { ok: false, error: `setup-fail: ${runtimeCommandErrorTail(pipUpgrade.error ?? pipUpgrade.stderr)}` };
 		}
-
 		onProgress?.("Installing needle (editable) into the pi-managed venv…");
 		const install = await this._runCommand(python, ["-m", "pip", "install", "-e", srcDir]);
 		if (!install.ok)
 			return { ok: false, error: `setup-fail: ${runtimeCommandErrorTail(install.error ?? install.stderr)}` };
-
 		const cudaAvailable = this._hasNvidiaGpu();
 		onProgress?.(cudaAvailable ? "Installing JAX (CUDA 12 backend)…" : "Installing JAX (CPU backend)…");
 		const jaxArgs = cudaAvailable ? ["jax[cuda12]"] : ["jax"];
 		const jax = await this._runCommand(python, ["-m", "pip", "install", "-U", ...jaxArgs]);
 		if (!jax.ok) return { ok: false, error: `setup-fail: ${runtimeCommandErrorTail(jax.error ?? jax.stderr)}` };
-
 		onProgress?.("Verifying the needle install…");
 		const verify = await this._runCommand(python, ["-c", "import jax, needle; print(needle.__file__)"]);
 		if (!verify.ok)
 			return { ok: false, error: `verify-fail: ${runtimeCommandErrorTail(verify.error ?? verify.stderr)}` };
-
 		const entryCommand = this._entryPath();
 		if (!this._exists(entryCommand)) {
 			return { ok: false, error: `verify-fail: install reported success but ${entryCommand} was not found` };
 		}
-
 		writeRuntimeManifest(this.runtimeDir(), { commit: NEEDLE_PINNED_COMMIT, entryCommand });
 		onProgress?.("needle installed.");
 		return { ok: true };
 	}
-
 	/**
 	 * A plain `git clone --depth 1` only lands on {@link NEEDLE_PINNED_COMMIT} when it still happens
 	 * to be the remote's current default-branch tip. Fetching the exact SHA directly instead (verified
@@ -372,7 +350,6 @@ export class NeedleRuntime {
 		}
 		return { ok: true };
 	}
-
 	/**
 	 * Download the pretrained base weights (`needle.pkl`). `needle run` takes an explicit
 	 * `--checkpoint` and does NOT auto-download one (unlike `needle playground`/`finetune`) — see the
@@ -390,7 +367,6 @@ export class NeedleRuntime {
 		const destPath = this.checkpointPath();
 		const url = `https://huggingface.co/${NEEDLE_HF_MODEL_REPO}/resolve/main/${NEEDLE_CHECKPOINT_FILENAME}`;
 		mkdirSync(this.modelsDir(), { recursive: true });
-
 		const expected = this._weightsIntegrity;
 		const verify = (bytes: number | undefined, digest: string) => {
 			if (bytes === expected.bytes && digest === expected.sha256) return undefined;

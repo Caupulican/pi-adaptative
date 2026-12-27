@@ -9238,6 +9238,100 @@ export default function (pi) {
 		} finally {
 			await r34Session.disposeAndWait();
 		}
+
+		// Codex #4 (R34): reload fails while new profile revokes native read and surviving extension B's label getter throws during rollback refresh.
+		const rbRoot = makeTempDir("pi-sdk-r34-4-");
+		const rbCwd = join(rbRoot, "project");
+		const rbAgentDir = join(rbRoot, "agent");
+		const rbExtDir = join(rbAgentDir, "extensions");
+		mkdirSync(rbCwd, { recursive: true });
+		mkdirSync(rbExtDir, { recursive: true });
+		const rbExtB = join(rbExtDir, "r34rb-b.ts");
+		const rbExtBad = join(rbExtDir, "r34rb-bad.ts");
+		const rbKey = "__piSdkR34_4__";
+		writeFileSync(
+			rbExtB,
+			`export default function (pi) {
+	const state = globalThis[${JSON.stringify(rbKey)}];
+	pi.registerTool({
+		name: "r34rb_b",
+		description: "R34RB",
+		parameters: { type: "object", properties: {} },
+		get label() { if (state.throwGetter) throw new Error("r34rb getter exploded"); return "R34RB"; },
+		async execute() { return { content: [{ type: "text", text: "rb" }], details: {} }; },
+	});
+}`,
+		);
+		writeFileSync(
+			rbExtBad,
+			`export default function () {
+	const state = globalThis[${JSON.stringify(rbKey)}];
+	if (!state.failReload) return;
+	state.throwGetter = true;
+	state.revoke();
+	throw new Error("r34rb reload boom");
+}`,
+		);
+		writeFileSync(
+			join(rbAgentDir, "settings.json"),
+			JSON.stringify({
+				resourceProfiles: {
+					"allow-read": {
+						extensions: { allow: ["r34rb-b.ts", "r34rb-bad.ts"], block: ["tps"] },
+						tools: { allow: ["read", "r34rb_b"] },
+					},
+					"revoke-read": {
+						extensions: { allow: ["r34rb-b.ts"], block: ["tps"] },
+						tools: { allow: ["r34rb_b"] },
+					},
+				},
+				activeResourceProfiles: ["allow-read"],
+			}),
+		);
+		const rbSm = SettingsManager.create(rbCwd, rbAgentDir, { projectTrusted: true });
+		const rbState = {
+			throwGetter: false,
+			failReload: false,
+			revoke: () => rbSm.setRuntimeResourceProfiles(["revoke-read"]),
+		};
+		globals[rbKey] = rbState;
+		const rbLoader = new DefaultResourceLoader({
+			cwd: rbCwd,
+			agentDir: rbAgentDir,
+			settingsManager: rbSm,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await rbLoader.reload();
+		const rbAuth = AuthStorage.inMemory();
+		const { session: rbSession } = await createAgentSession({
+			cwd: rbCwd,
+			agentDir: rbAgentDir,
+			settingsManager: rbSm,
+			resourceLoader: rbLoader,
+			authStorage: rbAuth,
+			modelRegistry: ModelRegistry.inMemory(rbAuth),
+			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(rbAgentDir), rbCwd),
+			executionLoopMode: "legacy_goal",
+			systemOneEnabled: false,
+		});
+		try {
+			await rbSession.bindExtensions({ onError: () => {} });
+			expect(rbSession.getAllTools().map((t) => t.name)).toContain("read");
+			expect(rbSession.getToolDefinition("read")).toBeDefined();
+			rbState.failReload = true;
+			await expect(rbSession.reload()).rejects.toThrow(/r34rb getter exploded/i);
+			expect(rbSession.getAllTools().map((t) => t.name)).not.toContain("read");
+			expect(rbSession.agent.state.tools.map((t) => t.name)).not.toContain("read");
+			expect(rbSession.getToolDefinition("read")).toBeUndefined();
+			rbState.throwGetter = false;
+			expect(rbSession.getToolDefinition("r34rb_b")?.label).toBe("R34RB");
+		} finally {
+			rbState.throwGetter = false;
+			await rbSession.disposeAndWait();
+		}
 	});
 
 	it("round 29 #7: reentrant promptSnippet revocation rolls back lazy activation and preserves shared memory provider ownership", async () => {
@@ -10210,7 +10304,82 @@ export default function (pi) {
 		expect(sm34c.getResourceProfileFilter("tools").allow).not.toContain("bash");
 		sm34c.setProjectTrusted(false);
 		expect(sm34c.getResourceProfileFilter("tools").allow).toContain("bash");
+		sm34c.setProjectTrusted(true);
+		expect(sm34c.getResourceProfileFilter("tools").allow).not.toContain("bash");
+		const sm34cFresh = SettingsManager.create(p34c, a34c, { projectTrusted: true });
+		sm34cFresh.applyOverrides({ projectContextFiles: "off" });
+		const loader34cFresh = new DefaultResourceLoader({
+			cwd: p34c,
+			agentDir: a34c,
+			settingsManager: sm34cFresh,
+			noExtensions: true,
+			noSkills: true,
+			noThemes: true,
+		});
+		await loader34cFresh.reload();
+		expect(sm34c.getResourceProfileFilter("tools").allow).toEqual(sm34cFresh.getResourceProfileFilter("tools").allow);
+		await loader34cFresh.dispose();
 		await loader34c.dispose();
+
+		// Codex #3 (R34): global [base, ops] vs project [base] isolates global AGENTS-discovered ops across trust transitions.
+		const p34g = join(root, "r34-3-global-proj");
+		const a34g = join(root, "r34-3-global-agent");
+		mkdirSync(join(p34g, ".pi"), { recursive: true });
+		mkdirSync(join(a34g, "prompts"), { recursive: true });
+		writeFileSync(
+			join(a34g, "settings.json"),
+			JSON.stringify({
+				projectContextFiles: "on-demand",
+				resourceProfiles: {
+					base: {
+						agents: { allow: ["*"] },
+						prompts: { allow: ["user-grant.md"] },
+						tools: { allow: ["read"] },
+					},
+				},
+				activeResourceProfiles: ["base", "ops"],
+			}),
+		);
+		writeFileSync(join(p34g, ".pi", "settings.json"), JSON.stringify({ activeResourceProfiles: ["base"] }));
+		writeFileSync(
+			join(a34g, "AGENTS.md"),
+			`<resource-profile name="ops">{"prompts":{"allow":["user-grant.md"]}}</resource-profile>\n`,
+		);
+		writeFileSync(
+			join(a34g, "prompts", "user-grant.md"),
+			`---\ndescription: grant\n---\n<resource-profile name="ops">{"tools":{"allow":["bash"]}}</resource-profile>\n`,
+		);
+		const sm34g = SettingsManager.create(p34g, a34g, { projectTrusted: true });
+		const loader34g = new DefaultResourceLoader({
+			cwd: p34g,
+			agentDir: a34g,
+			settingsManager: sm34g,
+			noExtensions: true,
+			noSkills: true,
+			noThemes: true,
+		});
+		await loader34g.reload();
+		expect(sm34g.getResourceProfileFilter("tools").allow).not.toContain("bash");
+		sm34g.setProjectTrusted(false);
+		expect(sm34g.getResourceProfileFilter("tools").allow).toContain("bash");
+		const sm34gUntrusted = SettingsManager.create(p34g, a34g, { projectTrusted: false });
+		const loader34gUntrusted = new DefaultResourceLoader({
+			cwd: p34g,
+			agentDir: a34g,
+			settingsManager: sm34gUntrusted,
+			noExtensions: true,
+			noSkills: true,
+			noThemes: true,
+		});
+		await loader34gUntrusted.reload();
+		expect(sm34gUntrusted.getResourceProfileFilter("tools").allow).toContain("bash");
+		expect(sm34g.getResourceProfileFilter("tools").allow).toEqual(
+			sm34gUntrusted.getResourceProfileFilter("tools").allow,
+		);
+		sm34gUntrusted.setProjectTrusted(true);
+		expect(sm34gUntrusted.getResourceProfileFilter("tools").allow).not.toContain("bash");
+		await loader34gUntrusted.dispose();
+		await loader34g.dispose();
 
 		// Codex #3B (R33): actual session.reload() where old extension's session_shutdown retargets contributing AGENTS.md symlink.
 		const s3bProj = join(root, "r33-3b-proj");
@@ -10225,7 +10394,7 @@ export default function (pi) {
 		const s3bLink = join(s3bAgent, "AGENTS.md");
 		writeFileSync(
 			s3bGood,
-			`<resource-profile name="ops3b">{"prompts":{"allow":["dep3b.md"]},"extensions":{"allow":["ext3b.ts"],"block":["tps"]},"tools":{"allow":["bash"]}}</resource-profile>\n`,
+			`<resource-profile name="ops3b">{"prompts":{"allow":["dep3b.md"]},"extensions":{"allow":["ext3b.ts"],"block":["tps"]},"tools":{"allow":["bash","r33_3b_tool"]}}</resource-profile>\n`,
 		);
 		writeFileSync(s3bBenign, "# benign 3b\n");
 		writeFileSync(join(s3bPromptsDir, "dep3b.md"), "---\ndescription: dep3b\n---\nDep 3b.\n");
@@ -10309,7 +10478,9 @@ export default function (pi) {
 				expect(s3bModelRegistry.find("r33-3b-evicted", "m")).toBeDefined();
 				expect(s3bModelRegistry.find("r33-3b-survivor", "m")?.baseUrl).toBe("http://127.0.0.1:9/v1");
 				(globals[s3bFlagKey] as { retarget: boolean }).retarget = true;
-				await expect(s3bSession.reloadExtension(s3bExtPath)).rejects.toThrow(/denied/i);
+				await expect(s3bSession.reloadExtension(s3bExtPath)).rejects.toThrow(
+					`Cannot load extension outside the active resource profile: ${s3bExtPath}`,
+				);
 				expect(s3bLoader.getPrompts().prompts.map((p) => p.name)).not.toContain("dep3b");
 				expect(s3bSm.getResourceProfileFilter("tools").allow).not.toContain("bash");
 				expect(s3bSession.getAllTools().map((t) => t.name)).not.toContain("r33_3b_tool");
@@ -10467,6 +10638,34 @@ export default function (pi) {
 			expect(matchesResourceProfilePattern(tool65, [join(openBraceLink, "tool{1..65}.ts")], root)).toBe(true);
 			expect(matchesResourceProfilePattern(realTarget, ["tools{/link/alias.md"], root)).toBe(false);
 			expect(matchesResourceProfilePattern(realTarget, [join(openBraceLink, "alias.md")], root)).toBe(false);
+
+			// Codex #6 (R34): non-sequence braces like {foo..bar} stay literal so sibling links/braces still canonicalize.
+			const literalBraceDir = join(root, "tools{foo..bar}");
+			const literalBraceLink = join(literalBraceDir, "link");
+			const literalBraceLinkA = join(literalBraceDir, "linkA");
+			const literalBraceLinkB = join(literalBraceDir, "linkB");
+			mkdirSync(literalBraceDir, { recursive: true });
+			symlinkSync(realDir, literalBraceLink, "dir");
+			symlinkSync(realDirA, literalBraceLinkA, "dir");
+			symlinkSync(realDirB, literalBraceLinkB, "dir");
+			expect(matchesResourceProfilePattern(nestedReal, ["tools{foo..bar}/link/**"], root)).toBe(true);
+			expect(matchesResourceProfilePattern(nestedReal, [join(literalBraceLink, "**")], root)).toBe(true);
+			expect(matchesResourceProfilePattern(realTarget, ["tools{foo..bar}/link/alias.md"], root)).toBe(false);
+			expect(matchesResourceProfilePattern(realTarget, [join(literalBraceLink, "alias.md")], root)).toBe(false);
+			expect(matchesResourceProfilePattern(tool65A, ["tools{foo..bar}/{linkA,linkB}/**"], root)).toBe(true);
+			expect(matchesResourceProfilePattern(tool65B, ["tools{foo..bar}/{linkA,linkB}/**"], root)).toBe(true);
+			expect(matchesResourceProfilePattern(tool65A, [join(literalBraceDir, "{linkA,linkB}", "**")], root)).toBe(
+				true,
+			);
+			expect(matchesResourceProfilePattern(tool65B, [join(literalBraceDir, "{linkA,linkB}", "**")], root)).toBe(
+				true,
+			);
 		}
+		expect(() =>
+			matchesResourceProfilePattern(join(root, "dir1", "tool1.ts"), ["dir{1..200}/tool{1..200}.ts"], root),
+		).toThrow(/exceeded/i);
+		expect(() => matchesResourceProfilePattern(join(root, "1", "tool.ts"), ["{1..20000}/tool.ts"], root)).toThrow(
+			/exceeded/i,
+		);
 	});
 });

@@ -114,6 +114,9 @@ it("inspects nested shell payloads after unresolved POSIX option expansions", as
 		`opts=-e; bash "$opts" -c 'grep -r needle .'`,
 		`opts=-e; bash $opts -c 'grep -r needle .'`,
 		`opts=-c; bash "$opts" 'grep -r needle .'`,
+		`bash {-e,-c} 'grep -r needle .'`,
+		`bash {a..z} -c 'grep -r needle .'`,
+		`bash * -c 'grep -r needle .'`,
 		`opts=-e; fish "$opts" --command='grep -r needle .'`,
 		`opts=-e; fish "$opts" --init-command='grep -r needle .'`,
 		`opts=-e; fish "$opts" -c'grep -r needle .'`,
@@ -126,5 +129,8 @@ it("inspects nested shell payloads after unresolved POSIX option expansions", as
 	}
 
 	expect((await assess(`bash '$opts' -c 'grep -r needle .'`)).kind).toBe("none");
+	expect((await assess(`bash '{-e,-c}' 'grep -r needle .'`)).kind).toBe("none");
+	expect((await assess(`bash \\{-e,-c\\} 'grep -r needle .'`)).kind).toBe("none");
+	expect((await assess(`bash -c 'echo ok' *.ts`)).kind).toBe("none");
 	expect((await assess(`opts=-e; bash "$opts" -c 'echo ok'`)).kind).toBe("none");
 });

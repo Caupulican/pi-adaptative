@@ -121,7 +121,6 @@ export class LeaderController {
 			() => deps.now(),
 		);
 	}
-
 	/** Follows the store and reconciles what the last process left: a restart adopts every open delegation. */
 	start(): void {
 		if (this.unsubscribe || this.passes.disposed) return;
@@ -134,7 +133,6 @@ export class LeaderController {
 		this.unsubscribe = undefined;
 		this.listeners.clear();
 	}
-
 	/** Every delegation, oldest first; the panel and `/lead` read it. */
 	snapshot(): DelegationRecord[] {
 		return this.ledger.list();
@@ -143,7 +141,6 @@ export class LeaderController {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);
 	}
-
 	/** Whether a turn belongs to a delegation (see `turnBelongsToDelegation`). */
 	private belongs(snapshot: TaskRuntimeProjection, record: DelegationRecord, attempt: AttemptRuntimeState): boolean {
 		return turnBelongsToDelegation({
@@ -154,7 +151,6 @@ export class LeaderController {
 			bots: () => this.deps.bots(),
 		});
 	}
-
 	/** Every turn that belongs to a delegation, oldest first. */
 	private turnsOf(snapshot: TaskRuntimeProjection, record: DelegationRecord): AttemptRuntimeState[] {
 		const linked = linkedLeaderMachine(record);
@@ -173,14 +169,12 @@ export class LeaderController {
 				.sort((left, right) => left.createdAt.localeCompare(right.createdAt))
 		);
 	}
-
 	/** Opens a leader's fleet subtree once; a goal still running keeps it open. */
 	private ensureSubtree(leader: string, parentLeader: string | undefined): void {
 		if (this.openSubtrees.has(leader)) return;
 		this.deps.openSubtree(leader, parentLeader);
 		this.openSubtrees.add(leader);
 	}
-
 	/** Releases a leader's fleet subtree when its goal is over. A leader with another goal running keeps it: that goal is the subtree's work now. */
 	private releaseSubtree(leader: string, reasonCode: string): void {
 		const current = this.currentFor(leader);
@@ -189,17 +183,14 @@ export class LeaderController {
 		this.deps.closeSubtree(leader, reasonCode);
 		this.openSubtrees.delete(leader);
 	}
-
 	/** The open delegation a leader is working, else the oldest one waiting for it. */
 	currentFor(leader: string): DelegationRecord | undefined {
 		return currentDelegationFor(this.ledger.list(), leader);
 	}
-
 	/** True while a bot leads an open delegation: retiring it then would orphan the goal. */
 	leadsOpenDelegation(alias: string): boolean {
 		return this.ledger.list().some((record) => isOpenDelegation(record) && record.charter.leader === alias);
 	}
-
 	/** A delegation's leader turn is the delegation's input: its terminal notice is claimed here and acknowledged by the reconcile pass, which acts from the durable store, never from the notice. */
 	claimsTerminal(record: Pick<WorkerTerminalHandoffRecord, "attemptId">): boolean {
 		if (!record.attemptId) return false;
@@ -210,12 +201,10 @@ export class LeaderController {
 		if (claimed) queueMicrotask(() => this.trigger());
 		return claimed;
 	}
-
 	/** Opens a delegation for the orchestrator; dispatch follows as soon as the leader is free. */
 	delegate(lead: LeadRequest, idempotencyKey?: string): LeadResult {
 		return this.open(lead, { envelope: rootLeaderEnvelope(this.deps.maxDepth()) }, idempotencyKey);
 	}
-
 	/** Opens a nested delegation: a running leader that may delegate hands a part of its goal to a standing leader it names. The part's envelope is its parent's narrowed, and its Outcome goes to the parent leader. */
 	delegateFrom(parentLeader: string, lead: LeadRequest, idempotencyKey?: string): LeadResult {
 		const parent = this.requireCurrent(parentLeader);
@@ -239,7 +228,6 @@ export class LeaderController {
 			idempotencyKey,
 		);
 	}
-
 	/** Opens a delegation under a parent envelope: the leader is the named standing leader or, for the orchestrator's own delegation only, a goal leader appointed for it (only the orchestrator creates bots); the chain is admitted (no cycle, not too deep) and the envelope narrowed. A nested delegation is refused when it names no standing leader or its leader already leads a goal; a root delegation queues behind it. */
 	private open(
 		lead: LeadRequest,
@@ -349,7 +337,6 @@ export class LeaderController {
 			...(ahead ? { queuedBehind: ahead.title } : {}),
 		};
 	}
-
 	/** Sends the leader more words for its goal; the update is recorded on the delegation first. `fromLeader` names the parent leader that sent it; without it the words come from the orchestrator. */
 	async update(leader: string, text: string, fromLeader?: string, idempotencyKey?: string): Promise<void> {
 		const record = this.requireCurrent(leader);
@@ -378,7 +365,6 @@ export class LeaderController {
 			this.notifyListeners();
 		}
 	}
-
 	/** A leader's question in the middle of its goal: delivered now, the goal stays open, and the answer (`bot` action ask from the orchestrator, or `bot_message` send from the parent leader of a nested goal) is the leader's next turn. The question reserves its keyed identity before delivery; after delivery the goal waits for a later leader turn. A question that did not land is refused, so the leader knows to ask again. */
 	async askRoot(leader: string, question: string, idempotencyKey?: string): Promise<BotAskRootResult> {
 		const record = this.currentFor(leader);
@@ -467,15 +453,12 @@ export class LeaderController {
 		});
 		return this.ledger.get(record.objectiveId) ?? record;
 	}
-
 	/** The spend bots answering in sessions of their own made for a goal's mail, which its budget counts. */
 	private readonly mailSpent = (objectiveId: string): number => this.deps.mail.goalSpentUsd(objectiveId);
-
 	/** The goal no longer waits for the mail `mailId`: its reply was handed on, it was not sent, or it expired unread. */
 	mailEnded(mailId: string, end: GoalMailEnd): void {
 		this.deps.mail.ended(mailId, end);
 	}
-
 	/** The original goal of this mail, including a handed-on reply retried after its goal closed. */
 	goalOfMail(mailId: string): { objectiveId: string; state: "open" | "closed" } | undefined {
 		const objectiveId = this.deps.mail.getMail(mailId)?.objectiveId;
@@ -483,12 +466,10 @@ export class LeaderController {
 		const record = this.ledger.get(objectiveId);
 		return { objectiveId, state: record && isOpenDelegation(record) ? "open" : "closed" };
 	}
-
 	/** The mail the goal's workers sent bots that answer in sessions of their own, open and recently ended. */
 	goalMails(objectiveId: string): readonly GoalMail[] {
 		return this.deps.mail.goalMails(objectiveId);
 	}
-
 	/** Reads again the mail the open goals wait for: a store a reply waits in changed outside this session's stores (it was set aside as unreadable), so a mail it held may be gone. */
 	recheckMail(): void {
 		this.trigger();
@@ -498,11 +479,9 @@ export class LeaderController {
 		if (!record) throw new Error(`${leader} leads no open goal.`);
 		return record;
 	}
-
 	// -------------------------------------------------------------------------------------------------------------
 	// Reconcile: one pass at a time, rerun when the store moved while it ran.
 	// -------------------------------------------------------------------------------------------------------------
-
 	private trigger(): void {
 		if (!this.closing) this.passes.trigger();
 	}
@@ -520,7 +499,6 @@ export class LeaderController {
 		this.deps.stop(record.charter.leader);
 		return true;
 	}
-
 	/** Only a final linked report can enter ordinary outcome settlement. Each other step owns its own replay key. */
 	private async advanceLinked(
 		record: DelegationRecord,
@@ -749,7 +727,6 @@ export class LeaderController {
 		changed = (await this.dispatchQueued(bots)) || changed;
 		if (changed) this.notifyListeners();
 	}
-
 	/** The open delegation a nested goal was handed on under: its parent leader receives the goal's notices while that goal is open. Undefined for a goal the orchestrator delegated, and once its parent is closed or missing (the orchestrator hears about it then). */
 	private parentOf(
 		record: DelegationRecord,
@@ -784,7 +761,6 @@ export class LeaderController {
 		});
 		return run;
 	}
-
 	/** Sends a notice from a nested leader (`fromLeader`) to the parent leader of its goal, filed under that parent's goal. The key makes a repeated send one message, so a restart that sends again delivers nothing twice. A send that did not land propagates its error to the caller. */
 	private async sendToParent(
 		parent: DelegationRecord,
@@ -798,7 +774,6 @@ export class LeaderController {
 			...(linkedLeaderMachine(child) ? { thirdParty: true } : {}),
 		});
 	}
-
 	/** Every pending terminal notice of a delegation's leader turn is consumed here; the store already says what it means. */
 	private acknowledgeClaimed(snapshot: TaskRuntimeProjection, records: readonly DelegationRecord[]): void {
 		const ids: string[] = [];
@@ -816,7 +791,6 @@ export class LeaderController {
 			.workers()
 			.some((worker) => runtimes.has(worker.agentId) && worker.status !== "retired" && worker.activity !== "idle");
 	}
-
 	/** One delegation per leader at a time, oldest first, and only once the leader has no other turn running. */
 	private async dispatchQueued(bots: ReadonlyMap<string, LeaderBotView>): Promise<boolean> {
 		const records = this.ledger.list().filter(isOpenDelegation);
@@ -866,7 +840,6 @@ export class LeaderController {
 		}
 		return changed;
 	}
-
 	/** Ends a delegation before its leader did: stop the leader and its bots, record the Outcome, wake the orchestrator. Its nested goals end first, deepest first, and every one is recorded closed before any is settled: a settled nested goal's Outcome then goes to the orchestrator, not to a parent that is closing. */
 	private forceClose(record: DelegationRecord, reason: DelegationCloseReason, remedy?: string): DelegationRecord {
 		for (const child of openDescendantsDeepestFirst(this.ledger.list(), record.objectiveId))
@@ -879,7 +852,6 @@ export class LeaderController {
 			);
 		return this.closeRecord(record, reason, remedy);
 	}
-
 	/** Stops one delegation's leader and records its Outcome as the close: the settle (delivery) follows the whole cascade. */
 	private closeRecord(record: DelegationRecord, reason: DelegationCloseReason, remedy?: string): DelegationRecord {
 		if (record.state === "running" || record.state === "paused") this.stopTurns(record, reason);
@@ -891,7 +863,6 @@ export class LeaderController {
 		);
 		return this.recordOutcome(record, snapshot, leaderTurns, ownedTurns, reason, remedy);
 	}
-
 	/** Commit the outcome before any delivery, including recovery of an externally closed objective. */
 	private recordOutcome(
 		record: DelegationRecord,
@@ -919,7 +890,6 @@ export class LeaderController {
 		}));
 		return closed;
 	}
-
 	/** After a close: wake the orchestrator (or the parent leader) once with the Outcome, then retire a goal leader whose only goal this was. */
 	private async settleClosed(
 		record: DelegationRecord,
@@ -963,7 +933,6 @@ export class LeaderController {
 		}
 		this.settled.add(record.objectiveId);
 	}
-
 	/** Delivers a closed goal's Outcome once: to its parent leader while that goal is open (recorded on the goal, so a restart does not send again), else to the orchestrator as before. Returns whether the Outcome is delivered. */
 	private async deliverOutcome(
 		record: DelegationRecord,
@@ -1016,7 +985,6 @@ export class LeaderController {
 			}),
 		);
 	}
-
 	/** A leader's turn that ended with a question. An `ask_root` question goes to the parent leader of a nested goal, an `ask_owner` question always to the orchestrator; the answer is the leader's next turn. */
 	private async deliverQuestion(
 		record: DelegationRecord,

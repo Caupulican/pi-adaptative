@@ -39,18 +39,15 @@ const UP = 1;
 const DOWN = 2;
 const LEFT = 4;
 const RIGHT = 8;
-
 const LIGHT = 0;
 const HEAVY = 1;
 const DOUBLE = 2;
-
 /** Glyph per line mask (up=1, down=2, left=4, right=8), one table per weight class. */
 const GLYPHS: readonly (readonly string[])[] = [
 	[" ", "│", "│", "│", "─", "┘", "┐", "┤", "─", "└", "┌", "├", "─", "┴", "┬", "┼"],
 	[" ", "┃", "┃", "┃", "━", "┛", "┓", "┫", "━", "┗", "┏", "┣", "━", "┻", "┳", "╋"],
 	[" ", "║", "║", "║", "═", "╝", "╗", "╣", "═", "╚", "╔", "╠", "═", "╩", "╦", "╬"],
 ];
-
 /** Rounded light corners; any further direction on the cell falls back to the tee in `GLYPHS`. */
 const ROUNDED_CORNERS: Readonly<Record<number, string>> = {
 	[UP | LEFT]: "╯",
@@ -58,40 +55,32 @@ const ROUNDED_CORNERS: Readonly<Record<number, string>> = {
 	[UP | RIGHT]: "╰",
 	[DOWN | RIGHT]: "╭",
 };
-
 /** Dashed straight runs per weight class; the double class has no dashed form and stays solid. */
 const DASHED_HORIZONTAL: readonly (string | undefined)[] = ["┄", "┅", undefined];
 const DASHED_VERTICAL: readonly (string | undefined)[] = ["┆", "┇", undefined];
-
 const ARROW_DOWN = "↓";
 const ARROW_UP = "↑";
 const ARROW_RIGHT = "→";
 const ARROW_LEFT = "←";
 const ELLIPSIS = "…";
-
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-
 function requireInteger(name: string, value: number): void {
 	if (!Number.isInteger(value)) throw new Error(`Canvas ${name} must be an integer, got ${value}`);
 }
-
 function requireSize(name: string, value: number): void {
 	requireInteger(name, value);
 	if (value < 0) throw new Error(`Canvas ${name} must not be negative, got ${value}`);
 }
-
 function requireRect(rect: CanvasRect): void {
 	requireInteger("rect.x", rect.x);
 	requireInteger("rect.y", rect.y);
 	requireSize("rect.w", rect.w);
 	requireSize("rect.h", rect.h);
 }
-
 function isControl(grapheme: string): boolean {
 	const code = grapheme.codePointAt(0) ?? 0;
 	return code < 0x20 || (code >= 0x7f && code < 0xa0);
 }
-
 /** Split text into display graphemes with their cell widths; control and zero-width clusters draw nothing. */
 function measureGraphemes(text: string): { glyph: string; cells: number }[] {
 	const out: { glyph: string; cells: number }[] = [];
@@ -102,7 +91,6 @@ function measureGraphemes(text: string): { glyph: string; cells: number }[] {
 	}
 	return out;
 }
-
 function checkGlyph(glyph: string): number {
 	const parts = [...graphemeSegmenter.segment(glyph)];
 	if (parts.length !== 1) throw new Error(`Canvas glyph must be exactly one grapheme, got ${JSON.stringify(glyph)}`);
@@ -113,14 +101,12 @@ function checkGlyph(glyph: string): number {
 	}
 	return cells;
 }
-
 function arrowFor(direction: number): string {
 	if (direction === DOWN) return ARROW_DOWN;
 	if (direction === UP) return ARROW_UP;
 	if (direction === RIGHT) return ARROW_RIGHT;
 	return ARROW_LEFT;
 }
-
 function deriveGlyph(mask: number, weight: number, rounded: boolean, dashed: boolean): string {
 	if (rounded && weight === LIGHT) {
 		const corner = ROUNDED_CORNERS[mask];
@@ -132,7 +118,6 @@ function deriveGlyph(mask: number, weight: number, rounded: boolean, dashed: boo
 	}
 	return GLYPHS[weight][mask];
 }
-
 /**
  * A grid of terminal cells painted with text and box-drawing glyphs. Lines and box borders write
  * direction masks, and the glyph of every line cell is derived from its accumulated mask, so
@@ -153,7 +138,6 @@ export class CellCanvas {
 	private readonly arrows: string[];
 	private readonly heads: Uint8Array;
 	private readonly continuations: Uint8Array;
-
 	constructor(width: number, height: number) {
 		requireSize("width", width);
 		requireSize("height", height);
@@ -172,13 +156,11 @@ export class CellCanvas {
 		this.heads = new Uint8Array(count);
 		this.continuations = new Uint8Array(count);
 	}
-
 	put(x: number, y: number, glyph: string, style?: CellStyle, hit?: string): void {
 		requireInteger("x", x);
 		requireInteger("y", y);
 		this.writeGlyph(x, y, glyph, checkGlyph(glyph), style, hit);
 	}
-
 	/**
 	 * One decorative glyph in exactly one canvas cell, whatever its measured width: a glyph the terminal may
 	 * draw two columns wide (East Asian ambiguous) must not shift the cells after it. The caller that owns the
@@ -190,7 +172,6 @@ export class CellCanvas {
 		checkGlyph(glyph);
 		this.writeGlyph(x, y, glyph, 1, style, hit);
 	}
-
 	text(
 		x: number,
 		y: number,
@@ -211,7 +192,6 @@ export class CellCanvas {
 			options?.hit,
 		);
 	}
-
 	fill(rect: CanvasRect, glyph: string, style?: CellStyle, hit?: string): void {
 		requireRect(rect);
 		const cells = checkGlyph(glyph);
@@ -224,7 +204,6 @@ export class CellCanvas {
 			}
 		}
 	}
-
 	box(rect: CanvasRect, options: BoxOptions): void {
 		requireRect(rect);
 		const { border } = options;
@@ -242,7 +221,6 @@ export class CellCanvas {
 			}
 		}
 	}
-
 	line(points: readonly Point[], options: LineOptions = {}): void {
 		if (points.length < 2) throw new Error(`Canvas line needs at least 2 points, got ${points.length}`);
 		for (const point of points) {
@@ -291,14 +269,12 @@ export class CellCanvas {
 			this.placeArrow(from, from.y === to.y ? (to.x > from.x ? LEFT : RIGHT) : to.y > from.y ? UP : DOWN);
 		}
 	}
-
 	hitAt(x: number, y: number): string | undefined {
 		requireInteger("x", x);
 		requireInteger("y", y);
 		if (!this.inRange(x, y)) return undefined;
 		return this.hits[y * this.width + x];
 	}
-
 	/** One string per row, exactly `width` cells: runs of equal style go through `paint`, wide-glyph continuations are skipped. */
 	rows(paint: (text: string, style: CellStyle) => string): string[] {
 		const out: string[] = [];
@@ -325,11 +301,9 @@ export class CellCanvas {
 		}
 		return out;
 	}
-
 	private inRange(x: number, y: number): boolean {
 		return x >= 0 && x < this.width && y >= 0 && y < this.height;
 	}
-
 	/** Break the wide pair that cell `i` belongs to, blanking the half that is not being overwritten. */
 	private releasePair(i: number): void {
 		if (this.continuations[i]) {
@@ -343,7 +317,6 @@ export class CellCanvas {
 			this.glyphs[i + 1] = " ";
 		}
 	}
-
 	/** Make cell `i` a plain glyph cell: no line state, style replaced. */
 	private resetCell(i: number, glyph: string, style: CellStyle | undefined, hit: string | undefined): void {
 		this.releasePair(i);
@@ -356,12 +329,10 @@ export class CellCanvas {
 		this.setStyle(i, style);
 		if (hit !== undefined) this.hits[i] = hit;
 	}
-
 	private setStyle(i: number, style: CellStyle | undefined): void {
 		this.tones[i] = style?.tone;
 		this.bolds[i] = style?.bold ? 1 : 0;
 	}
-
 	private writeGlyph(
 		x: number,
 		y: number,
@@ -386,7 +357,6 @@ export class CellCanvas {
 		this.heads[i] = 1;
 		this.continuations[i + 1] = 1;
 	}
-
 	/** Write graphemes left to right inside `limit` cells, returning the cells used (clipping by the canvas is not counted). */
 	private writeText(
 		x: number,
@@ -423,7 +393,6 @@ export class CellCanvas {
 		}
 		return used;
 	}
-
 	/** OR `mask` into one line cell and re-derive its glyph; weights mix by taking the heavier. */
 	private mergeLine(
 		x: number,
@@ -455,14 +424,12 @@ export class CellCanvas {
 		this.glyphs[i] =
 			this.arrows[i] || deriveGlyph(this.masks[i], this.weights[i], this.rounded[i] === 1, this.dashed[i] === 1);
 	}
-
 	private placeArrow(at: Point, direction: number): void {
 		if (!this.inRange(at.x, at.y)) return;
 		const i = at.y * this.width + at.x;
 		this.arrows[i] = arrowFor(direction);
 		this.glyphs[i] = this.arrows[i];
 	}
-
 	private drawBorder(rect: CanvasRect, border: Exclude<BoxBorder, "none">, style: CellStyle | undefined): void {
 		const weight = border === "heavy" ? HEAVY : border === "double" ? DOUBLE : LIGHT;
 		const round = border === "rounded";
@@ -481,7 +448,6 @@ export class CellCanvas {
 			this.mergeLine(right, y, UP | DOWN, weight, false, false, style, undefined);
 		}
 	}
-
 	/** Title in the top border, two cells in with a blank either side; skipped when no cell is left for it. */
 	private drawTitle(rect: CanvasRect, options: BoxOptions): void {
 		const room = rect.w - 4;

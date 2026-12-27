@@ -76,12 +76,10 @@ interface StoredImageEntry {
 	/** A fresh pin holds this image: pruning never deletes it and its size is outside the retention budget. */
 	pinned: boolean;
 }
-
 interface StoredPin {
 	path: string;
 	mtimeMs: number;
 }
-
 interface StoreScan {
 	entries: StoredImageEntry[];
 	/** Pin sidecars by the file name of the image they hold. */
@@ -90,14 +88,12 @@ interface StoreScan {
 	complete: boolean;
 	entryCount: number;
 }
-
 interface StoredImageClaim {
 	path: string;
 	images: string[];
 	sealed: boolean;
 	mtimeMs: number;
 }
-
 function imageIdentity(path: string, match: RegExpExecArray) {
 	return {
 		sessionKey: match[1]!,
@@ -107,7 +103,6 @@ function imageIdentity(path: string, match: RegExpExecArray) {
 		mimeType: IMAGE_FORMATS[match[4] as keyof typeof IMAGE_FORMATS],
 	};
 }
-
 function resolveConfiguredDirectory(directory: string, cwd: string): string {
 	const trimmed = directory.trim();
 	const expanded = trimmed === "~" ? homedir() : trimmed.replace(/^~(?=[/\\])/, homedir());
@@ -130,13 +125,11 @@ export class SessionImageStore {
 	readonly directory: string;
 	private readonly sessionKey: string;
 	private readonly now: () => number;
-
 	constructor(options: SessionImageStoreOptions) {
 		this.directory = resolveSessionImageDirectory(options);
 		this.sessionKey = sha256Hex(options.sessionId).slice(0, 16);
 		this.now = options.now ?? Date.now;
 	}
-
 	/** Directory-wide: pruning and the pin-byte budget are shared by every session here. */
 	private withStoreLock<T>(operation: () => T): T {
 		mkdirSync(this.directory, { recursive: true });
@@ -144,13 +137,11 @@ export class SessionImageStore {
 			throw new Error(`Attachment path is not a directory: ${this.directory}`);
 		return withFileLockSync(resolve(this.directory, ".image-store"), operation, { retries: 0 });
 	}
-
 	/** Validate and durably retain provider-neutral image content, reusing its claimed sequence only
 	 * when that sequence already contains the exact same bytes and normalized MIME type. */
 	retainContent(content: ImageContent, preferredSequence?: number): StoredSessionImage {
 		return this.withStoreLock(() => this.retainContentLocked(content, preferredSequence));
 	}
-
 	private retainContentLocked(content: ImageContent, preferredSequence?: number): StoredSessionImage {
 		const compactBase64 = content.data.trim();
 		const extension = requiredImageExtension(content.mimeType);
@@ -170,12 +161,10 @@ export class SessionImageStore {
 		}
 		return this.writeLocked(bytes, extension);
 	}
-
 	write(bytes: Uint8Array, mimeType: string): StoredSessionImage {
 		const extension = requiredImageExtension(mimeType);
 		return this.withStoreLock(() => this.writeLocked(bytes, extension));
 	}
-
 	private writeLocked(bytes: Uint8Array, extension: keyof typeof IMAGE_FORMATS): StoredSessionImage {
 		if (bytes.byteLength === 0 || bytes.byteLength > MAX_IMAGE_BYTES) {
 			throw new Error(`Clipboard image must be between 1 byte and ${MAX_IMAGE_BYTES} bytes`);
@@ -208,7 +197,6 @@ export class SessionImageStore {
 		if (!written) {
 			throw new Error("Clipboard image sequence is exhausted");
 		}
-
 		try {
 			this.prune(path);
 		} catch (error) {
@@ -219,7 +207,6 @@ export class SessionImageStore {
 		}
 		return { sequence, path, mimeType: IMAGE_FORMATS[extension], bytes: new Uint8Array(bytes) };
 	}
-
 	/**
 	 * Refresh a published claim without changing membership, or legacy sidecars for an older record.
 	 * Returns sequences refused because their exact image is absent or the shared byte budget is full.
@@ -227,7 +214,6 @@ export class SessionImageStore {
 	pin(sequences: readonly number[], claimId?: string): number[] {
 		return this.withStoreLock(() => this.pinLocked(sequences, claimId));
 	}
-
 	private pinLocked(sequences: readonly number[], claimId?: string, preparing = false, exactName?: string): number[] {
 		if (sequences.length === 0) return [];
 		const scan = this.scan();
@@ -288,7 +274,6 @@ export class SessionImageStore {
 		}
 		return missing;
 	}
-
 	/** Retain and pin before another writer may prune. The caller owns this unpublished claim. */
 	retainPinnedContent(claimId: string, content: ImageContent, preferredSequence?: number): StoredSessionImage {
 		return this.withStoreLock(() => {
@@ -299,7 +284,6 @@ export class SessionImageStore {
 			return stored;
 		});
 	}
-
 	/** Seal membership before publishing a record that names the claim. */
 	sealPinClaim(claimId: string): void {
 		this.withStoreLock(() => {
@@ -309,7 +293,6 @@ export class SessionImageStore {
 			this.writeClaim(path, claim.images, true);
 		});
 	}
-
 	/** Release only this publication's claim; other records' pins are independent. */
 	releasePinClaim(claimId: string): void {
 		this.withStoreLock(() => {
@@ -323,17 +306,14 @@ export class SessionImageStore {
 			}
 		});
 	}
-
 	private claimPath(claimId: string): string {
 		if (!isImagePinClaimId(claimId)) throw new Error("Invalid image pin claim identity.");
 		return resolve(this.directory, `pi-pin-${this.sessionKey}-${claimId}.json`);
 	}
-
 	private writeClaim(path: string, images: string[], sealed: boolean): void {
 		if (images.length > MAX_CLAIM_IMAGES) throw new Error("Image pin claim exceeds its reference bound.");
 		writeFileAtomicSync(path, JSON.stringify({ version: 1, images, sealed }));
 	}
-
 	private readClaim(path: string, sessionKey: string): StoredImageClaim | undefined {
 		const stats = lstatSync(path, { throwIfNoEntry: false });
 		if (!stats) return undefined;
@@ -353,7 +333,6 @@ export class SessionImageStore {
 			throw new Error("Malformed image pin claim.");
 		return { path, images: value.images, sealed: value.sealed, mtimeMs: stats.mtimeMs };
 	}
-
 	private findEntry(
 		entries: StoredImageEntry[],
 		sequence: number,
@@ -368,7 +347,6 @@ export class SessionImageStore {
 		if (matches.length > 1) throw new Error(`Attachment sequence ${sequence} is ambiguous.`);
 		return matches[0];
 	}
-
 	/** Preserve an unreadable attachment's exact durable identity during record replacement. */
 	retainPinnedReference(
 		claimId: string,
@@ -399,7 +377,6 @@ export class SessionImageStore {
 			return { sequence: entry.sequence, mimeType: entry.mimeType, name };
 		});
 	}
-
 	private exactReference(
 		name: string,
 		sequence: number,
@@ -409,12 +386,10 @@ export class SessionImageStore {
 			throw new Error("Invalid exact attachment identity.");
 		return imageIdentity(resolve(this.directory, name), match);
 	}
-
 	/** Release legacy sidecars except the given sequences. Publication claims have independent ownership. */
 	unpinExcept(keep: readonly number[]): void {
 		this.withStoreLock(() => this.unpinExceptLocked(keep));
 	}
-
 	private unpinExceptLocked(keep: readonly number[]): void {
 		const scan = this.scan();
 		const kept = new Set(keep);
@@ -427,7 +402,6 @@ export class SessionImageStore {
 			} catch {}
 		}
 	}
-
 	read(sequence: number, claimId?: string, exactName?: string): StoredSessionImage | undefined {
 		if (!Number.isSafeInteger(sequence) || sequence < 1 || sequence > MAX_SEQUENCE) return undefined;
 		if (exactName === undefined && claimId !== undefined) {
@@ -439,11 +413,9 @@ export class SessionImageStore {
 			? this.readUnclaimed([sequence], false)[0]
 			: this.readEntry(this.exactReference(exactName, sequence));
 	}
-
 	readLatest(): StoredSessionImage | undefined {
 		return this.readUnclaimed([], true)[0];
 	}
-
 	// One bounded directory snapshot per request. Check ambiguity only for the sequences consulted.
 	private readUnclaimed(requested: Iterable<number>, allowLatest: boolean): StoredSessionImage[] {
 		const scan = this.scan(false);
@@ -466,7 +438,6 @@ export class SessionImageStore {
 			}
 		return resolved;
 	}
-
 	resolveReferences(text: string, options: { allowLatest?: boolean } = {}): ImageContent[] {
 		try {
 			const requested = new Set<number>();
@@ -482,7 +453,6 @@ export class SessionImageStore {
 			return [];
 		}
 	}
-
 	private referencesLatestImage(text: string): boolean {
 		return (
 			/\b(?:the|this|that|latest|last|pasted|attached|clipboard)\s+(?:image|screenshot|picture|photo)\b/i.test(
@@ -493,7 +463,6 @@ export class SessionImageStore {
 			)
 		);
 	}
-
 	private readEntry(
 		entry: Pick<StoredImageEntry, "path" | "sequence" | "mimeType" | "digest">,
 	): StoredSessionImage | undefined {
@@ -513,7 +482,6 @@ export class SessionImageStore {
 			return ignoreMissing(error);
 		}
 	}
-
 	private scan(readClaims = true): StoreScan {
 		const entries: StoredImageEntry[] = [];
 		const pins = new Map<string, StoredPin>();
@@ -577,7 +545,6 @@ export class SessionImageStore {
 		}
 		return { entries, pins, claims, complete, entryCount: scanned };
 	}
-
 	private prune(protectedPath: string): void {
 		const scan = this.scan();
 		if (!scan.complete) {
@@ -602,7 +569,6 @@ export class SessionImageStore {
 				unlinkSync(pin.path);
 			} catch {}
 		}
-
 		const retained = this.scan();
 		if (!retained.complete) {
 			throw new Error(`Attachment directory exceeds the ${MAX_SCANNED_ENTRIES}-entry inspection bound`);

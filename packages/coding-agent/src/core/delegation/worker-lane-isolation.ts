@@ -100,24 +100,20 @@ const EXPECTED_SHARED_REASONS: ReadonlySet<string> = new Set([
 	"checkout_dirty",
 	"dependencies_installed_in_checkout",
 ]);
-
 /** Binding result leaving the lane with its owner (now owned, already owned, or owned by another worker). */
 const LANE_KEPT_BY_BIND: ReadonlySet<string> = new Set(["bound", "already_bound", "binding_conflict"]);
-
 /** Lane release refusals a later retry may not meet. */
 const RETRYABLE_LANE_RELEASE_CODES: ReadonlySet<string> = new Set([
 	"git_error",
 	"default_branch_unresolved",
 	"repository_checkout_unavailable",
 ]);
-
 /** Whether `target` is `base` or inside it by path text, or else by real path when both are resolvable. */
 function placedWithin(base: string, target: string): boolean {
 	if (pathContains(base, target)) return true;
 	const [realBase, realTarget] = [nativeRealPath(base), nativeRealPath(target)];
 	return realBase !== undefined && realTarget !== undefined && pathContains(realBase, realTarget);
 }
-
 /** Relocate `entry` under `root` into `laneRoot` (text first, then `nativeRealPath` for symlinks/8.3 paths). */
 export function relocatedInto(root: string, laneRoot: string, entry: string, base = root): string {
 	const resolved = resolve(base, entry);
@@ -145,7 +141,6 @@ interface LaneAt {
 	readonly laneKey: string;
 	readonly worktreePath: string;
 }
-
 /** Place `sessionCwd` inside `laneRoot` relative to `checkout` (or at `laneRoot` if at/outside top). */
 function placementIn(laneRoot: string, checkout: string, sessionCwd: string): WorkerLanePlacementAt {
 	const moved = relocatedInto(checkout, laneRoot, sessionCwd);
@@ -159,7 +154,6 @@ export class WorkerLaneIsolation {
 	constructor(deps: WorkerLaneIsolationDeps) {
 		this.deps = deps;
 	}
-
 	/** Create a lane for a fresh writing worker at `cwd` (implicit only when default isolation is on); explains refusal. */
 	async create(cwd: string, requested?: "worktree"): Promise<WorkerLaneCreation> {
 		if (requested !== "worktree" && !this.deps.isolateByDefault())
@@ -183,7 +177,6 @@ export class WorkerLaneIsolation {
 		}
 		return created;
 	}
-
 	/** Remove an unused lane created for a failed start; never removes a lane bound to a worker. */
 	async discard(worktreePath: string): Promise<void> {
 		const engine = this.laneEngine(worktreePath);
@@ -204,7 +197,6 @@ export class WorkerLaneIsolation {
 			this.deps.warn(`Unused worker lane removal failed: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
-
 	/** Land the lane at `cwd` via the land gate; returns remaining items or `undefined` if not a lane. */
 	async land(
 		cwd: string,
@@ -219,19 +211,16 @@ export class WorkerLaneIsolation {
 		});
 		return landingOutcome(found.laneKey, result);
 	}
-
 	/** Rebase main into the lane at `cwd` (`abortSync` unwinds conflicts); `undefined` if not a lane. */
 	async sync(cwd: string): Promise<SyncLaneResult | undefined> {
 		const found = await this.laneAt(cwd);
 		return found ? syncLaneEngine(found.engine, { laneKey: found.laneKey }) : undefined;
 	}
-
 	/** Aborts the sync in progress in the lane at `cwd`. `undefined` when `cwd` is no lane. */
 	async abortSync(cwd: string): Promise<AbortSyncResult | undefined> {
 		const found = await this.laneAt(cwd);
 		return found ? abortLaneSync(found.engine, { laneKey: found.laneKey }) : undefined;
 	}
-
 	/** Read-only check whether lane `cwd`'s tip is in main (or lane `into`); call only on stale-reported lanes. */
 	async tipContained(cwd: string, into?: string): Promise<boolean | undefined> {
 		const found = await this.laneAt(cwd);
@@ -247,17 +236,14 @@ export class WorkerLaneIsolation {
 			...(intoLaneKey !== undefined ? { intoLaneKey } : {}),
 		});
 	}
-
 	/** Whether `directory` is the lane's worktree or inside it. */
 	isInsideLane(worktreePath: string, directory: string): boolean {
 		return pathContains(worktreePath, directory);
 	}
-
 	/** True when admission redone for the lane matches the worker chosen before isolation. */
 	carriesSameWorker(shared: OrchestrationProfile, inLane: OrchestrationProfile): boolean {
 		return sameWorkerApartFromPlace(shared, inLane);
 	}
-
 	/** The key of the lane at `cwd`; undefined when `cwd` is not a lane. */
 	async laneKeyAt(cwd: string): Promise<string | undefined> {
 		return (await this.laneAt(cwd))?.laneKey;
@@ -266,25 +252,21 @@ export class WorkerLaneIsolation {
 		const engine = this.deps.engineDeps(cwd);
 		return engine && isUnderLaneRoot(engine, cwd) ? engine : undefined;
 	}
-
 	/** The engine deps and key of the lane at `cwd`; undefined when `cwd` is not a lane. */
 	private async laneAt(cwd: string, engine = this.laneEngine(cwd)): Promise<LaneAt | undefined> {
 		if (!engine) return undefined;
 		const lane = await findLaneByDirectory(engine, cwd);
 		return lane ? { engine, laneKey: lane.laneKey, worktreePath: lane.worktreePath } : undefined;
 	}
-
 	/** Locate the lane in the configured layout. Callers choose whether to verify its live registration. */
 	private layoutRoot(directory: string, engine = this.deps.engineDeps(directory)): string | undefined {
 		return engine && laneWorktreeOf(engine, directory);
 	}
-
 	/** The key of the lane `directory` lies in among `laneSources`: its real root, read while the lane exists. */
 	private sourceKey(engine: WorktreeSyncEngineDeps, directory: string): string | undefined {
 		const laneRoot = this.layoutRoot(directory, engine);
 		return laneRoot && canonical(laneRoot);
 	}
-
 	/** Resolve `sessionCwd`'s placement inside the lane containing `directory`; `undefined` if no lane/checkout. */
 	async placementAt(directory: string, sessionCwd: string): Promise<WorkerLanePlacementAt | undefined> {
 		const engine = this.deps.engineDeps(directory);
@@ -298,7 +280,6 @@ export class WorkerLaneIsolation {
 		this.laneSources.set(key, { laneRoot: found.lane.worktreePath, checkout: found.checkout });
 		return placementIn(found.lane.worktreePath, found.checkout, sessionCwd);
 	}
-
 	/** Move a request into the lane containing `laneDirectory` (`keepDirectory` keeps prior dir); throws if unresolved. */
 	async placeRequest(
 		request: Pick<WorkerDelegationRequest, "authority" | "savedIntent">,
@@ -313,12 +294,10 @@ export class WorkerLaneIsolation {
 		const moved = this.relocateRequest(request, placed.checkout, executionContext, placed.laneRoot, sessionCwd);
 		return { executionContext, ...moved };
 	}
-
 	/** The authoritative lane root for a directory in that lane; undefined when the registration cannot be resolved. */
 	async laneRootAt(cwd: string): Promise<string | undefined> {
 		return (await this.laneAt(cwd))?.worktreePath;
 	}
-
 	/** Sync mover for placing a parent ceiling into `directory`'s lane (cached source or registration); `undefined` if none. */
 	laneOf(directory: string, sessionCwd: string): WorkerLaneMove | undefined {
 		const laneRoot = this.layoutRoot(directory);
@@ -331,7 +310,6 @@ export class WorkerLaneIsolation {
 		if (!cached && !("unplaced" in source)) this.laneSources.set(key, source);
 		return "unplaced" in source ? source : (entry) => relocatedInto(source.checkout, source.laneRoot, entry);
 	}
-
 	/** A goal's authority needs the current registration, never the cached placement of a retired lane. */
 	goalLaneOf(directory: string, sessionCwd: string): WorkerLaneMove | undefined {
 		const laneRoot = this.layoutRoot(directory);
@@ -348,12 +326,10 @@ export class WorkerLaneIsolation {
 			? move
 			: { unplaced: "the goal's project is not the lane's registered source checkout" };
 	}
-
 	/** Whether `directory` lies in the area lane worktrees are created in (a cheap check, no git). */
 	isLaneDirectory(directory: string): boolean {
 		return this.laneEngine(directory) !== undefined;
 	}
-
 	/** Relocate request workspace, write paths, and saved intent into `context`'s lane relative to `root`. */
 	relocateRequest(
 		request: Pick<WorkerDelegationRequest, "authority" | "savedIntent">,
@@ -395,7 +371,6 @@ export class WorkerLaneIsolation {
 				: {}),
 		};
 	}
-
 	/** Translate an admitted workspace into `laneRoot` relative to `root`, preserving all other grants. */
 	relocateContract(
 		contract: WorkerExecutionContract,
@@ -436,7 +411,6 @@ export class WorkerLaneIsolation {
 			...(contract.verifier ? { verifier: move(contract.verifier) } : {}),
 		});
 	}
-
 	/** The repository `directory` belongs to, as a comparable key (undefined when it is not in one). */
 	async repositoryKey(directory: string): Promise<string | undefined> {
 		const engine = this.deps.engineDeps(directory);
@@ -447,7 +421,6 @@ export class WorkerLaneIsolation {
 			return undefined;
 		}
 	}
-
 	/** Source repo of the lane at `directory` if bound to `agentId`; `undefined` for any other lane. */
 	async boundLaneRepositoryKey(directory: string, agentId: string): Promise<string | undefined> {
 		const engine = this.laneEngine(directory);
@@ -459,7 +432,6 @@ export class WorkerLaneIsolation {
 			return undefined;
 		}
 	}
-
 	/** Bind unowned lane at `cwd` to `agentId`; leaves lanes bound to another worker untouched. */
 	async bind(cwd: string, agentId: string): Promise<void> {
 		const engine = this.laneEngine(cwd);
@@ -473,7 +445,6 @@ export class WorkerLaneIsolation {
 			this.deps.warn(`Worker lane bind failed: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
-
 	/** Check the registered owner before stopping the source. Recovery may find its reserved successor already bound. */
 	async assertTransferOwner(cwd: string, sourceAgentId: string, reservedSuccessor?: string): Promise<void> {
 		const engine = await this.transferEngine(cwd);
@@ -495,7 +466,6 @@ export class WorkerLaneIsolation {
 		if (lane) throw new Error(`Cannot hand off lane '${lane.laneKey}' outside the configured worktree root.`);
 		return undefined;
 	}
-
 	/** Keep the existing checkout and replace its worker binding before admitting the successor. */
 	async transfer(cwd: string, sourceAgentId: string, successorAgentId: string): Promise<void> {
 		const engine = await this.transferEngine(cwd);
@@ -506,7 +476,6 @@ export class WorkerLaneIsolation {
 			`Cannot transfer worker ${sourceAgentId}'s worktree in ${cwd}: ${bound?.message ?? bound?.code ?? "lane not found"}.`,
 		);
 	}
-
 	/** Bounded claim finding for unlanded changes in `agentId`'s own lane; `undefined` otherwise. */
 	async claimFinding(cwd: string, agentId: string): Promise<WorkerHostFinding | undefined> {
 		const engine = this.laneEngine(cwd);
@@ -529,7 +498,6 @@ export class WorkerLaneIsolation {
 			return undefined;
 		}
 	}
-
 	/** Release `agentId`'s retired lane only if clean; keep dirty lanes as `abandoned`, skip others as `superseded`, reject errors. */
 	async release(
 		cwd: string,

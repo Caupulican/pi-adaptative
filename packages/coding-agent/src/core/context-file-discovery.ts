@@ -185,24 +185,29 @@ export function loadProjectContextFiles(options: {
 	);
 }
 
+type AgentsPred = (file: RawContextFile) => boolean;
+type Adm = { globalNames?: readonly string[] } & Partial<Record<"isGlobal" | "isTrust" | "isProject", AgentsPred>>;
 /** Partition embedded `<resource-profile>` blocks from already-read context files by admission tier. */
 export function collectAgentsEmbeddedProfiles(
 	files: readonly RawContextFile[],
 	activeProfileNames?: readonly string[],
-	isGlobalAdmitted?: (file: RawContextFile) => boolean,
+	admission?: AgentsPred | Adm,
 ) {
 	const agentEmbeddedProfiles: Record<string, ResourceProfileSettings> = {};
 	const projectTrustAgentEmbeddedProfiles: Record<string, ResourceProfileSettings> = {};
 	const projectAgentEmbeddedProfiles: Record<string, ResourceProfileSettings> = {};
 	const names = activeProfileNames?.length ? [...activeProfileNames] : undefined;
+	const opts =
+		typeof admission === "function" ? { isGlobal: (f: RawContextFile) => f.isGlobal && admission(f) } : admission;
+	const gNames = opts?.globalNames ? (opts.globalNames.length ? [...opts.globalNames] : undefined) : names;
 	for (const file of files) {
-		const target = !file.isGlobal
-			? projectAgentEmbeddedProfiles
-			: !isGlobalAdmitted || isGlobalAdmitted(file)
-				? agentEmbeddedProfiles
-				: projectTrustAgentEmbeddedProfiles;
+		const isGlobal = opts?.isGlobal ? opts.isGlobal(file) : file.isGlobal;
+		const isTrust = opts?.isTrust ? opts.isTrust(file) : file.isGlobal && !isGlobal;
+		const isProject = opts?.isProject ? opts.isProject(file) : !file.isGlobal;
 		try {
-			collectResourceProfileBlocks(file.rawContent, names, target);
+			if (isGlobal) collectResourceProfileBlocks(file.rawContent, gNames, agentEmbeddedProfiles);
+			if (isTrust) collectResourceProfileBlocks(file.rawContent, names, projectTrustAgentEmbeddedProfiles);
+			if (isProject) collectResourceProfileBlocks(file.rawContent, names, projectAgentEmbeddedProfiles);
 		} catch {}
 	}
 	return { agentEmbeddedProfiles, projectTrustAgentEmbeddedProfiles, projectAgentEmbeddedProfiles };

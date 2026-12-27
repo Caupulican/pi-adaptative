@@ -124,8 +124,6 @@ export interface CompileExecutionCharterInput {
 	admission?: DeliveryAdmission;
 }
 
-const NEG_PREFIX_SRC = "(?:do\\s+not|don'?t|never|no|without)";
-const ACTION_VERB_SRC = "(?:create|creating|tag|tagging|build|building)";
 const TAG_MOD_SRC = "(?:(?:the|a|an|this|that|new)\\s+)?(?:git\\s+)?";
 const TAG_TOKEN_SEP_SRC = "(?:[ \\t\\r\\n]+|[^\\S \\t\\r\\n]+[ \\t\\r\\n]*)";
 const TAG_TOKEN_SRC = "((?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|`[^`\\r\\n]*`)(?=[.,;)]?(?:\\s|$))|[^ \\t\\r\\n]+)";
@@ -142,33 +140,225 @@ const UNNAMED_TAG_PUSH_RE = new RegExp(
 	"gi",
 );
 const TAG_ACTION_PLACEHOLDER = "__pi_tag_action__";
-const ART_SRC = "(?:(?:the|a|an|this|that|new)\\s+)?";
-const DEST_STOP_SRC =
-	"(?:and|or|nor|to|onto|when|after|before|if|only|unless|until|while|then|but|yet|please|never|no|not|without|do|don'?t|commit|committing|push|pushing|tag|tagging|deploy|deploying|publish|publishing|release|releasing|create|creating|build|building)";
-const DEST_WORD_SRC = `(?!${DEST_STOP_SRC}\\b)[a-z0-9][a-z0-9_/-]*(?:[.:][a-z0-9_/-]+)*`;
-const TO_DEST_SRC = `\\s+(?:to|onto)\\s+${ART_SRC}${DEST_WORD_SRC}(?:\\s+${DEST_WORD_SRC})?`;
-const DEPLOY_TARGET_WORD_SRC = "(?!(?:when|after|if|only|and|or|to)\\b)[a-z0-9_-]+";
-const DEPLOY_ACTION_SRC = `deploy(?:ing)?(?:\\s+(?:to\\s+)?${DEPLOY_TARGET_WORD_SRC})?`;
-const PUSH_ACTION_SRC = `push(?:ing)?(?:${TO_DEST_SRC}|\\s+${ART_SRC}${DEST_WORD_SRC}(?:${TO_DEST_SRC}|\\s+${DEST_WORD_SRC})?)?`;
-const COMMIT_ACTION_SRC = `commit(?:ting)?(?:\\s+${ART_SRC}(?:changes|code|files?|it|this|anything))?(?:${TO_DEST_SRC})?`;
-const PUBLISH_ACTION_SRC = `(?:(?:npm|package)\\s+)?publish(?:ing)?(?:\\s+${ART_SRC}(?:package|it|this))?(?:${TO_DEST_SRC})?`;
-const RELEASE_ACTION_SRC =
-	"(?:(?:create|creating)\\s+)?(?:(?:the|a|an|this|that|new)\\s+)?(?:github\\s+)?releas(?:e|ing)";
-const BRANCH_ACTION_SRC = "(?:(?:create|creating)\\s+)?(?:(?:the|a|an|this|that|new)\\s+)?branch(?:es|ing)?";
+const DEPLOY_TARGET_WORD_SRC = "(?!(?:when|after|if|only|and|or|to)(?![a-z0-9_-]))[a-z0-9_-]+";
 const DEPLOY_TARGET_RE = new RegExp(`\\bdeploy(?:ing)?\\s+(?:to\\s+)?(${DEPLOY_TARGET_WORD_SRC})\\b`, "gi");
-const NEG_ITEM_SRC = `(?:(?:(?:create|creating|push|pushing)\\s+)?${TAG_MOD_SRC}tags?(?:${TO_DEST_SRC})?|${TAG_ACTION_PLACEHOLDER}(?:${TO_DEST_SRC})?|${PUSH_ACTION_SRC}|${COMMIT_ACTION_SRC}|${DEPLOY_ACTION_SRC}|${PUBLISH_ACTION_SRC}|${RELEASE_ACTION_SRC}|${BRANCH_ACTION_SRC}|${ACTION_VERB_SRC})`;
-const NEG_LIST_SPAN_RE = new RegExp(
-	`\\b(${NEG_PREFIX_SRC}\\s+)(${NEG_ITEM_SRC}(?:(?:\\s*,\\s*${NEG_ITEM_SRC})*\\s*,?\\s+(?:and|or|&)\\s+${NEG_ITEM_SRC})*)`,
-	"gi",
-);
 const TAG_STOPWORDS = new Set(["and", "or", "&", "to", "when", "the", "a"]);
+const ARTICLES = new Set(["the", "a", "an", "this", "that", "new"]);
+const DEST_STOP_WORDS = new Set([
+	"and",
+	"or",
+	"nor",
+	"to",
+	"onto",
+	"when",
+	"after",
+	"before",
+	"if",
+	"only",
+	"unless",
+	"until",
+	"while",
+	"then",
+	"but",
+	"yet",
+	"please",
+	"never",
+	"no",
+	"not",
+	"without",
+	"do",
+	"don't",
+	"dont",
+	"commit",
+	"committing",
+	"push",
+	"pushing",
+	"tag",
+	"tagging",
+	"deploy",
+	"deploying",
+	"publish",
+	"publishing",
+	"release",
+	"releasing",
+	"create",
+	"creating",
+	"build",
+	"building",
+]);
+const DEPLOY_STOP_WORDS = new Set(["when", "after", "if", "only", "and", "or", "to"]);
+const COMMIT_OBJECTS = new Set(["changes", "code", "file", "files", "it", "this", "anything"]);
+const PUBLISH_OBJECTS = new Set(["package", "it", "this"]);
+const ACTION_VERBS = new Set(["create", "creating", "tag", "tagging", "build", "building"]);
+const DEST_TOKEN_RE = /^[a-z0-9][a-z0-9_/-]*(?:[.:][a-z0-9_/-]+)*$/;
+const DEPLOY_TOKEN_RE = /^[a-z0-9_-]+$/;
+const ASCII_WORD_START_RE = /[a-zA-Z0-9_]/;
+const ASCII_WORD_BODY_RE = /[a-zA-Z0-9_/-]/;
+
+interface NegToken {
+	readonly start: number;
+	readonly end: number;
+	readonly lower: string;
+	readonly wsOnly: boolean;
+}
+
+function tokenizeNegText(text: string): NegToken[] {
+	const tokens: NegToken[] = [];
+	const len = text.length;
+	let i = 0;
+	let wsOnly = false;
+	while (i < len) {
+		const ch = text[i]!;
+		if (ch === "," || ch === "&") {
+			tokens.push({ start: i, end: i + 1, lower: ch, wsOnly: tokens.length > 0 && wsOnly });
+			i++;
+			wsOnly = true;
+		} else if (ASCII_WORD_START_RE.test(ch)) {
+			const start = i;
+			let j = i + 1;
+			while (j < len && ASCII_WORD_BODY_RE.test(text[j]!)) j++;
+			while (j + 1 < len && (text[j] === "." || text[j] === ":") && ASCII_WORD_BODY_RE.test(text[j + 1]!)) {
+				j++;
+				while (j < len && ASCII_WORD_BODY_RE.test(text[j]!)) j++;
+			}
+			let lower = text.slice(start, j).toLowerCase();
+			if (
+				lower === "don" &&
+				text[j] === "'" &&
+				(text[j + 1] === "t" || text[j + 1] === "T") &&
+				!ASCII_WORD_START_RE.test(text[j + 2] ?? "")
+			) {
+				j += 2;
+				lower = "don't";
+			}
+			tokens.push({ start, end: j, lower, wsOnly: tokens.length > 0 && wsOnly });
+			i = j;
+			wsOnly = true;
+		} else {
+			if (!/\s/.test(ch)) wsOnly = false;
+			i++;
+		}
+	}
+	return tokens;
+}
+
+const isDestWord = (tok: NegToken) => DEST_TOKEN_RE.test(tok.lower) && !DEST_STOP_WORDS.has(tok.lower);
+const isDeployTarget = (tok: NegToken) => DEPLOY_TOKEN_RE.test(tok.lower) && !DEPLOY_STOP_WORDS.has(tok.lower);
+
+function readToDest(tokens: readonly NegToken[], i: number): number {
+	if (i >= tokens.length || !tokens[i]!.wsOnly || (tokens[i]!.lower !== "to" && tokens[i]!.lower !== "onto")) return i;
+	let j = i + 1;
+	if (j < tokens.length && tokens[j]!.wsOnly && ARTICLES.has(tokens[j]!.lower)) j++;
+	if (j < tokens.length && tokens[j]!.wsOnly && isDestWord(tokens[j]!)) {
+		return j + 1 < tokens.length && tokens[j + 1]!.wsOnly && isDestWord(tokens[j + 1]!) ? j + 2 : j + 1;
+	}
+	return i;
+}
+
+function matchOptArticleBefore(tokens: readonly NegToken[], j: number, pred: (tok: NegToken) => boolean): number {
+	if (
+		j + 1 < tokens.length &&
+		tokens[j]!.wsOnly &&
+		ARTICLES.has(tokens[j]!.lower) &&
+		tokens[j + 1]!.wsOnly &&
+		pred(tokens[j + 1]!)
+	)
+		return j + 1;
+	return j < tokens.length && tokens[j]!.wsOnly && pred(tokens[j]!) ? j : -1;
+}
+
+function matchNegItem(tokens: readonly NegToken[], i: number): number {
+	const len = tokens.length;
+	if (i >= len) return -1;
+	const first = tokens[i]!.lower;
+	if (first === TAG_ACTION_PLACEHOLDER) return readToDest(tokens, i + 1);
+	const adj = (k: number) => k < len && (k === i || tokens[k]!.wsOnly);
+	const isCreate = first === "create" || first === "creating";
+	let k = isCreate || first === "push" || first === "pushing" ? i + 1 : i;
+	if (adj(k) && ARTICLES.has(tokens[k]!.lower)) k++;
+	if (adj(k) && tokens[k]!.lower === "git") k++;
+	if (adj(k) && (tokens[k]!.lower === "tag" || tokens[k]!.lower === "tags")) return readToDest(tokens, k + 1);
+	if (first === "push" || first === "pushing") {
+		const toEnd = readToDest(tokens, i + 1);
+		if (toEnd > i + 1) return toEnd;
+		const destIdx = matchOptArticleBefore(tokens, i + 1, isDestWord);
+		if (destIdx < 0) return i + 1;
+		const toEnd2 = readToDest(tokens, destIdx + 1);
+		if (toEnd2 > destIdx + 1) return toEnd2;
+		return destIdx + 1 < len && tokens[destIdx + 1]!.wsOnly && isDestWord(tokens[destIdx + 1]!)
+			? destIdx + 2
+			: destIdx + 1;
+	}
+	if (first === "commit" || first === "committing") {
+		const objIdx = matchOptArticleBefore(tokens, i + 1, (t) => COMMIT_OBJECTS.has(t.lower));
+		return readToDest(tokens, objIdx >= 0 ? objIdx + 1 : i + 1);
+	}
+	if (first === "deploy" || first === "deploying") {
+		const n = i + 1;
+		if (n < len && tokens[n]!.wsOnly) {
+			if (tokens[n]!.lower === "to")
+				return n + 1 < len && tokens[n + 1]!.wsOnly && isDeployTarget(tokens[n + 1]!) ? n + 2 : n;
+			if (isDeployTarget(tokens[n]!)) return n + 1;
+		}
+		return n;
+	}
+	const pk = first === "npm" || first === "package" ? (i + 1 < len && tokens[i + 1]!.wsOnly ? i + 1 : -1) : i;
+	if (pk >= 0 && pk < len && (tokens[pk]!.lower === "publish" || tokens[pk]!.lower === "publishing")) {
+		const objIdx = matchOptArticleBefore(tokens, pk + 1, (t) => PUBLISH_OBJECTS.has(t.lower));
+		return readToDest(tokens, objIdx >= 0 ? objIdx + 1 : pk + 1);
+	}
+	let rk = isCreate ? i + 1 : i;
+	if (adj(rk) && ARTICLES.has(tokens[rk]!.lower)) rk++;
+	const bk = rk;
+	if (adj(rk) && tokens[rk]!.lower === "github") rk++;
+	if (adj(rk) && (tokens[rk]!.lower === "release" || tokens[rk]!.lower === "releasing")) return rk + 1;
+	if (
+		adj(bk) &&
+		(tokens[bk]!.lower === "branch" || tokens[bk]!.lower === "branches" || tokens[bk]!.lower === "branching")
+	)
+		return bk + 1;
+	return ACTION_VERBS.has(first) ? i + 1 : -1;
+}
 
 function collectNegatedSpans(text: string): { bodyStart: number; end: number; body: string }[] {
+	const tokens = tokenizeNegText(text);
 	const spans: { bodyStart: number; end: number; body: string }[] = [];
-	NEG_LIST_SPAN_RE.lastIndex = 0;
-	for (let m = NEG_LIST_SPAN_RE.exec(text); m !== null; m = NEG_LIST_SPAN_RE.exec(text)) {
-		const bodyStart = m.index + m[1]!.length;
-		spans.push({ bodyStart, end: m.index + m[0].length, body: m[2]! });
+	const len = tokens.length;
+	for (let i = 0; i < len; ) {
+		const w = tokens[i]!.lower;
+		const itemStart =
+			w === "do" && i + 1 < len && tokens[i + 1]!.wsOnly && tokens[i + 1]!.lower === "not"
+				? i + 2
+				: w === "don't" || w === "dont" || w === "never" || w === "no" || w === "without"
+					? i + 1
+					: -1;
+		const item1End =
+			itemStart >= 0 && itemStart < len && tokens[itemStart]!.wsOnly ? matchNegItem(tokens, itemStart) : -1;
+		if (item1End < 0) {
+			i++;
+			continue;
+		}
+		const bodyStart = tokens[itemStart]!.start;
+		let confirmedEnd = tokens[item1End - 1]!.end;
+		let cursor = item1End;
+		while (cursor < len && tokens[cursor]!.wsOnly) {
+			const hasComma = tokens[cursor]!.lower === ",";
+			const c = hasComma ? cursor + 1 : cursor;
+			if (c >= len || !tokens[c]!.wsOnly) break;
+			const nextLow = tokens[c]!.lower;
+			if (nextLow === "and" || nextLow === "or" || nextLow === "&") {
+				const nextEnd = c + 1 < len && tokens[c + 1]!.wsOnly ? matchNegItem(tokens, c + 1) : -1;
+				if (nextEnd < 0) break;
+				confirmedEnd = tokens[nextEnd - 1]!.end;
+				cursor = nextEnd;
+			} else if (hasComma) {
+				const nextEnd = matchNegItem(tokens, c);
+				if (nextEnd < 0) break;
+				cursor = nextEnd;
+			} else break;
+		}
+		spans.push({ bodyStart, end: confirmedEnd, body: text.slice(bodyStart, confirmedEnd) });
+		i = cursor;
 	}
 	return spans;
 }

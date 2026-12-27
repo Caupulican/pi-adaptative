@@ -58,7 +58,6 @@ export * from "./worker-outcome-words.ts";
 // Source codes -> BlockerCode. Exact matches first, then prefixes for parameterized codes. A code no row names maps to
 // `unclassified` and is logged, so the taxonomy gains an entry instead of a guess.
 // ---------------------------------------------------------------------------------------------------------------------
-
 const EXACT_SOURCE_CODES: Readonly<Record<string, BlockerCode>> = {
 	// timeout ends: the one table of timeout codes and their blockers lives with the lane projection that reads them
 	...WORKER_TIMEOUT_BLOCKERS,
@@ -172,7 +171,6 @@ const EXACT_SOURCE_CODES: Readonly<Record<string, BlockerCode>> = {
 	"machine_refused:peer_budget_out": "capacity_unavailable",
 	owner_cancelled: "cancelled_by_owner",
 };
-
 const PREFIX_SOURCE_CODES: readonly (readonly [string, BlockerCode])[] = [
 	["worker_task_model_inadequate", "model_unfit"],
 	["orchestration_model_unavailable:", "model_unavailable"],
@@ -183,17 +181,14 @@ const PREFIX_SOURCE_CODES: readonly (readonly [string, BlockerCode])[] = [
 	["fanout_race", "superseded"],
 	["machine_refused:", "placement_unreachable"],
 ];
-
 /** The prefix a linked machine's reported blocker carries: `remote_reported:<blocker>` names the blocker it reported. */
 const REMOTE_REPORTED = "remote_reported:";
-
 /** The blocker each verifier verdict settles to: an accepted one clears it, a rejection is a failed check, an inconclusive one is unverified. */
 const VERDICT_BLOCKERS: Record<VerifierVerdict["kind"], BlockerCode> = {
 	accepted: "none",
 	rejected: "verification_failed",
 	inconclusive: "unverified_result",
 };
-
 /** The blocker one host source code names; undefined when no row names it. `none` for an accepted completion. */
 export function blockerForSourceCode(code: string): BlockerCode | undefined {
 	if (code === "worker_completed") return "none";
@@ -214,7 +209,6 @@ export function blockerForSourceCode(code: string): BlockerCode | undefined {
 // Claim facts: the host-normalized claim fields the projection reads. When the terminal path has no claim (verification
 // reconcile, cancellation, recovery), the same attempt's previous outcome supplies what the host had judged.
 // ---------------------------------------------------------------------------------------------------------------------
-
 interface ClaimFacts {
 	readonly status?: WorkerClaimStatus;
 	readonly verdict?: WorkerHostVerdictKind;
@@ -228,11 +222,9 @@ interface ClaimFacts {
 	readonly inconclusiveIds: ReadonlySet<string>;
 	readonly changedFiles?: readonly string[];
 }
-
 function isWorkerDeclarableBlocker(value: unknown): value is WorkerDeclarableBlocker {
 	return WORKER_DECLARABLE_BLOCKERS.some((code) => code === value);
 }
-
 function claimFacts(claim: WorkerClaim): ClaimFacts {
 	const verdict = claim.hostVerdict;
 	const declared = claim.report?.blockerCode;
@@ -252,7 +244,6 @@ function claimFacts(claim: WorkerClaim): ClaimFacts {
 		changedFiles: claim.changedFiles,
 	};
 }
-
 function carriedClaimFacts(previous: Outcome): ClaimFacts {
 	return {
 		judgedByCode: false,
@@ -264,7 +255,6 @@ function carriedClaimFacts(previous: Outcome): ClaimFacts {
 		changedFiles: previous.changedFiles,
 	};
 }
-
 // ---------------------------------------------------------------------------------------------------------------------
 // Projection
 // ---------------------------------------------------------------------------------------------------------------------
@@ -307,12 +297,10 @@ function settledChecks(
 			.map((entry) => [entry.id, false] as const),
 	]);
 }
-
 interface BlockerChoice {
 	readonly blocker: BlockerCode;
 	readonly source?: string;
 }
-
 type ProjectionLaneStatus =
 	| "succeeded"
 	| "partial"
@@ -321,7 +309,6 @@ type ProjectionLaneStatus =
 	| "canceled"
 	| "timeout"
 	| "budget_exhausted";
-
 /**
  * The outcome of one terminal attempt, computed from durable facts: the attempt and its result, the reconciled
  * verification, and the host-normalized claim. Undefined while the attempt is still running.
@@ -452,7 +439,6 @@ function projectCoverage(
 		}));
 	return { required, covered, uncovered };
 }
-
 function uncoveredReason(
 	id: string,
 	facts: ClaimFacts | undefined,
@@ -473,7 +459,6 @@ function uncoveredReason(
 	if (facts?.status === "completed" || laneStatus === "succeeded") return "no_evidence";
 	return "not_attempted";
 }
-
 function collectSourceCodes(
 	attempt: AttemptRuntimeState,
 	laneReasonCode: string | undefined,
@@ -493,7 +478,6 @@ function collectSourceCodes(
 		.slice(0, OUTCOME_LIMITS.maxSourceCodes)
 		.map((code) => boundedText(code, OUTCOME_LIMITS.maxStringChars));
 }
-
 const FINDING_BLOCKERS: Readonly<Record<WorkerHostFindingCode, BlockerCode>> = {
 	overlap: "unverified_result",
 	protected_path: "scope_denied",
@@ -501,7 +485,6 @@ const FINDING_BLOCKERS: Readonly<Record<WorkerHostFindingCode, BlockerCode>> = {
 	mutation_uncertain: "unverified_result",
 	lane: "unverified_result",
 };
-
 function selectBlocker(args: {
 	laneStatus: ProjectionLaneStatus | "running";
 	awaitingVerification: boolean;
@@ -563,18 +546,15 @@ function selectBlocker(args: {
 	if (facts?.status === "completed") return { blocker: "unverified_result", source: reasonCode };
 	return mapped;
 }
-
 function mappedBlocker(code: string | undefined): BlockerChoice {
 	if (code === undefined) return { blocker: "unclassified" };
 	return { blocker: blockerForSourceCode(code) ?? "unclassified", source: code };
 }
-
 /** The blocker a timeout end names by its exact reason code; a code outside the timeout set is not a timeout end. */
 function timeoutBlocker(code: string | undefined): BlockerChoice {
 	if (code === undefined || !isWorkerTimeoutReasonCode(code)) return { blocker: "unclassified" };
 	return { blocker: WORKER_TIMEOUT_BLOCKERS[code], source: code };
 }
-
 /** A completion error is classified through its host diagnostic when one was retained. */
 function classifiedCompletionError(attempt: AttemptRuntimeState): BlockerChoice {
 	if (!attempt.reasonDetail) return { blocker: "unclassified", source: "completion_error" };
@@ -582,7 +562,6 @@ function classifiedCompletionError(attempt: AttemptRuntimeState): BlockerChoice 
 	const blocker = blockerForSourceCode(classified.reason);
 	return { blocker: blocker && blocker !== "none" ? blocker : "unclassified", source: classified.reason };
 }
-
 function attemptProvider(attempt: AttemptRuntimeState): string {
 	return (
 		attempt.runningModel?.provider ??
@@ -591,9 +570,7 @@ function attemptProvider(attempt: AttemptRuntimeState): string {
 		"unknown"
 	);
 }
-
 const CLAIM_STATUS_BLOCKS: ReadonlySet<BlockerAttribution> = new Set(["owner", "harness", "task"]);
-
 /** S1-S9 of the outcome table, first match wins. */
 function selectStatus(
 	laneStatus: ProjectionLaneStatus | "running",
@@ -619,7 +596,6 @@ function selectStatus(
 	// S7 (failed, timeout or budget with nothing covered), S8 (completed but not accepted) and S9 all read failed.
 	return "failed";
 }
-
 function assuranceFor(
 	status: OutcomeStatus,
 	required: readonly string[],
@@ -634,7 +610,6 @@ function assuranceFor(
 	if (facts?.verdict === "accepted" && facts.judgedByCode) return "host_verified";
 	return required.length === 0 ? "unverified" : "host_verified";
 }
-
 const ARTIFACT_KINDS: Readonly<Record<ArtifactContract["kind"], OutcomeArtifactKind>> = {
 	diff: "file",
 	file: "file",
@@ -643,14 +618,12 @@ const ARTIFACT_KINDS: Readonly<Record<ArtifactContract["kind"], OutcomeArtifactK
 	log: "receipt",
 	"structured-data": "receipt",
 };
-
 function outcomeArtifacts(artifacts: readonly ArtifactContract[]): Outcome["artifacts"] {
 	return artifacts
 		.filter((artifact) => artifact.uri.length > 0 && artifact.uri.length <= OUTCOME_LIMITS.maxRefChars)
 		.slice(0, OUTCOME_LIMITS.maxArtifacts)
 		.map((artifact) => ({ kind: ARTIFACT_KINDS[artifact.kind], ref: artifact.uri }));
 }
-
 function changedFilesFromArtifacts(artifacts: readonly ArtifactContract[]): string[] {
 	return artifacts.flatMap((artifact) => {
 		if (!artifact.artifactId.startsWith("changed-file-") || !artifact.uri.startsWith("file:")) return [];
@@ -661,7 +634,6 @@ function changedFilesFromArtifacts(artifacts: readonly ArtifactContract[]): stri
 		}
 	});
 }
-
 function outcomeCost(attempt: AttemptRuntimeState, checkpoints: TaskRuntimeProjection["checkpoints"]): Outcome["cost"] {
 	const total = attempt.usageAccounting?.total;
 	const usd = recordedAttemptCostUsd(attempt, checkpoints);
@@ -672,7 +644,6 @@ function outcomeCost(attempt: AttemptRuntimeState, checkpoints: TaskRuntimeProje
 		outputTokens: Math.max(0, Math.round(total?.outputTokens ?? attempt.result?.usage.outputTokens ?? 0)),
 	};
 }
-
 function outcomeAttempts(
 	previous: Outcome | undefined,
 	attempt: AttemptRuntimeState,
@@ -693,7 +664,6 @@ function outcomeAttempts(
 	const earlier = (previous?.attempts ?? []).filter((entry) => entry.attemptId !== attempt.attemptId);
 	return [...earlier, current].slice(-OUTCOME_LIMITS.maxAttempts);
 }
-
 /** Drop the least load-bearing lists until the record fits its serialized bound. */
 function withinSerializedBound(outcome: Outcome): Outcome {
 	const size = (value: Outcome): number => Buffer.byteLength(JSON.stringify(value), "utf8");
@@ -706,7 +676,6 @@ function withinSerializedBound(outcome: Outcome): Outcome {
 	}
 	return bounded;
 }
-
 /** Whether two outcomes say the same thing; identity, generation, time and the digest pointer are not content. */
 export function sameOutcomeContent(left: Outcome, right: Outcome): boolean {
 	const content = ({ outcomeId: _id, generation: _g, recordedAt: _r, digestRef: _d, ...rest }: Outcome) => rest;
@@ -716,7 +685,6 @@ export function sameOutcomeContent(left: Outcome, right: Outcome): boolean {
 // ---------------------------------------------------------------------------------------------------------------------
 // Aggregation (joins and leaders)
 // ---------------------------------------------------------------------------------------------------------------------
-
 const STATUS_SEVERITY: Readonly<Record<OutcomeStatus, number>> = {
 	succeeded: 0,
 	partial: 1,
@@ -724,7 +692,6 @@ const STATUS_SEVERITY: Readonly<Record<OutcomeStatus, number>> = {
 	failed: 3,
 	blocked: 4,
 };
-
 /** The outcome of a join or leader scope from its children's outcomes; the identity is the caller's. */
 export function aggregateOutcomes(
 	children: readonly Outcome[],
@@ -793,7 +760,6 @@ export function aggregateOutcomes(
 // ---------------------------------------------------------------------------------------------------------------------
 // Subscribers: notified after an outcome is durably recorded.
 // ---------------------------------------------------------------------------------------------------------------------
-
 type OutcomeListener = (outcome: Outcome, sessionId: string) => void;
 const outcomeListeners = new Set<OutcomeListener>();
 

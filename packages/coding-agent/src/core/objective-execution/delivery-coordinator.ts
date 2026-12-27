@@ -91,6 +91,15 @@ function assertDeliveryCurrent(input: DeliveryExecutionInput): void {
 	input.beforeEffect?.();
 }
 
+function readMethodSafe<T extends (...args: never[]) => unknown>(
+	obj: unknown,
+	key: string,
+): { ok: true; fn: T | undefined } | { ok: false; error: unknown } {
+	const r = readPropSafe(obj, key);
+	if (!r.ok) return r;
+	return { ok: true, fn: typeof r.value === "function" ? (r.value as T) : undefined };
+}
+
 function readStringFields<K extends string>(
 	obj: unknown,
 	keys: readonly K[],
@@ -108,13 +117,22 @@ function readStringFields<K extends string>(
 	return ok ? { ok: true, values } : { ok: false, error, values };
 }
 
+type CapturedMethod<T extends (...args: never[]) => unknown> =
+	| { ok: true; fn: T | undefined }
+	| { ok: false; error: unknown };
+
 async function commitCandidate(
 	input: DeliveryExecutionInput,
 	charter: ExecutionCharter,
+	gitObj: DeliveryGitExecutor | undefined,
+	commitMethod: CapturedMethod<NonNullable<DeliveryGitExecutor["commit"]>>,
+	proveDeliveryMethod: CapturedMethod<NonNullable<DeliveryGitExecutor["proveDelivery"]>>,
 ): Promise<SideEffectReceipt<CommitReceipt>> {
-	const { git, signal, attributedPaths: paths } = input;
-	if (!git?.commit) return { state: "failed", error: "Git commit unavailable" };
-	if (!git.proveDelivery) return { state: "failed", error: "delivery_proof_unavailable" };
+	const { signal, attributedPaths: paths } = input;
+	if (!commitMethod.ok) return gitFailure(commitMethod.error, {});
+	if (!commitMethod.fn) return { state: "failed", error: "Git commit unavailable" };
+	if (!proveDeliveryMethod.ok) return gitFailure(proveDeliveryMethod.error, {});
+	if (!proveDeliveryMethod.fn) return { state: "failed", error: "delivery_proof_unavailable" };
 	try {
 		const approved = input.approvedCandidate;
 		if (!approved?.tree || !approved.parent) return { state: "failed", error: "candidate_tree_unavailable" };
@@ -124,7 +142,7 @@ async function commitCandidate(
 			return gitFailure(new CandidateChangedBeforeDispatch("candidate_revision_mismatch"), {});
 		const intent = charter.delivery.git.commit;
 		assertDeliveryCurrent(input);
-		const result = await git.commit({
+		const result = await commitMethod.fn.call(gitObj, {
 			paths,
 			approvedParent: approved.parent,
 			approvedTreeOid: approved.tree,
@@ -136,7 +154,8 @@ async function commitCandidate(
 		const committedSha = result && typeof result === "object" ? result.sha : undefined;
 		if (!committedSha) return { state: "failed", error: "Missing sha" };
 		try {
-			const observation = await git.proveDelivery(
+			const observation = await proveDeliveryMethod.fn.call(
+				gitObj,
 				{ candidateUntrackedPaths: input.candidateUntrackedPaths },
 				signal,
 			);
@@ -173,15 +192,20 @@ async function pushCandidate(
 	charter: ExecutionCharter,
 	sha: string,
 	prior: DeliverySideEffects,
+	gitObj: DeliveryGitExecutor | undefined,
+	pushMethod: CapturedMethod<NonNullable<DeliveryGitExecutor["push"]>>,
+	proveDeliveryMethod: CapturedMethod<NonNullable<DeliveryGitExecutor["proveDelivery"]>>,
 ): Promise<SideEffectReceipt<PushReceipt>> {
-	const { git, signal } = input;
+	const { signal } = input;
 	const frozen = charter.delivery.git.push;
 	if (!frozen)
 		return { state: "failed", error: unresolvedError(charter.delivery, "push") ?? "push_upstream_unavailable" };
 	const targetErr = validateExactBranchPushTarget(frozen);
 	if (targetErr) return { state: "failed", error: targetErr };
-	if (!git?.push) return { state: "failed", error: "Git push unavailable" };
-	if (!git.proveDelivery) return { state: "failed", error: "delivery_proof_unavailable" };
+	if (!pushMethod.ok) return gitFailure(pushMethod.error, prior);
+	if (!pushMethod.fn) return { state: "failed", error: "Git push unavailable" };
+	if (!proveDeliveryMethod.ok) return gitFailure(proveDeliveryMethod.error, prior);
+	if (!proveDeliveryMethod.fn) return { state: "failed", error: "delivery_proof_unavailable" };
 	const target = {
 		remote: frozen.remote,
 		ref: frozen.ref,
@@ -192,8 +216,8 @@ async function pushCandidate(
 	try {
 		assertDeliveryCurrent(input);
 		const pushed = input.beforeEffect
-			? await git.push(target, signal, undefined, input.beforeEffect)
-			: await git.push(target, signal);
+			? await pushMethod.fn.call(gitObj, target, signal, undefined, input.beforeEffect)
+			: await pushMethod.fn.call(gitObj, target, signal);
 		const pushedR = readStringFields(pushed, ["ref", "remote", "endpoint"]);
 		const { ref: pushedRef, remote: pushedRemote, endpoint: pushedEndpoint } = pushedR.values;
 		const pushFail = (err: string): SideEffectReceipt<PushReceipt> => {
@@ -223,7 +247,8 @@ async function pushCandidate(
 				? { ...target, endpoint: pushedEndpoint }
 				: target;
 		try {
-			const observation = await git.proveDelivery(
+			const observation = await proveDeliveryMethod.fn.call(
+				gitObj,
 				{ candidateUntrackedPaths: input.candidateUntrackedPaths, push: target },
 				signal,
 			);
@@ -281,12 +306,39 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 		github_release?: DeliverySideEffects["github_release"];
 	} = {};
 
+	const gitR = readPropSafe(input, "git");
+	const gitObj =
+		gitR.ok && gitR.value && typeof gitR.value === "object" ? (gitR.value as DeliveryGitExecutor) : undefined;
+	const releaseR = readPropSafe(input, "release");
+	const releaseObj =
+		releaseR.ok && releaseR.value && typeof releaseR.value === "object"
+			? (releaseR.value as DeliveryReleaseExecutor)
+			: undefined;
+
+	let cachedProveDelivery: CapturedMethod<NonNullable<DeliveryGitExecutor["proveDelivery"]>> | undefined;
+	const getProveDelivery = () => {
+		if (!gitR.ok) return gitR;
+		if (!cachedProveDelivery) {
+			cachedProveDelivery = gitObj
+				? readMethodSafe<NonNullable<DeliveryGitExecutor["proveDelivery"]>>(gitObj, "proveDelivery")
+				: { ok: true, fn: undefined };
+		}
+		return cachedProveDelivery;
+	};
+
 	// Every dependent effect consumes a proven receipt. Missing downstream entries mean no attempt.
 	let targetSha = input.candidateRevision;
 	if (charter.git.commit) {
-		sideEffects.commit = gitBlocked
-			? { state: "failed", error: "delivery_unsafe_unowned_changes" }
-			: await commitCandidate(input, charter);
+		if (gitBlocked) {
+			sideEffects.commit = { state: "failed", error: "delivery_unsafe_unowned_changes" };
+		} else if (!gitR.ok) {
+			sideEffects.commit = gitFailure(gitR.error, sideEffects);
+		} else {
+			const commitMethod = gitObj
+				? readMethodSafe<NonNullable<DeliveryGitExecutor["commit"]>>(gitObj, "commit")
+				: { ok: true as const, fn: undefined };
+			sideEffects.commit = await commitCandidate(input, charter, gitObj, commitMethod, getProveDelivery());
+		}
 		if (sideEffects.commit.state !== "proven") return sideEffects;
 		targetSha = sideEffects.commit.detail.sha;
 	}
@@ -305,13 +357,27 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 					...(dirty ? { candidateChangedBeforeDispatch: true } : {}),
 				},
 			};
-		if (!input.git?.tag || !input.git.proveTag)
+		if (!gitR.ok) return { ...sideEffects, tag: gitFailure(gitR.error, sideEffects) };
+		const tagMethod = gitObj
+			? readMethodSafe<NonNullable<DeliveryGitExecutor["tag"]>>(gitObj, "tag")
+			: { ok: true as const, fn: undefined };
+		const proveTagMethod = gitObj
+			? readMethodSafe<NonNullable<DeliveryGitExecutor["proveTag"]>>(gitObj, "proveTag")
+			: { ok: true as const, fn: undefined };
+		const pushTagMethod = tag.push
+			? gitObj
+				? readMethodSafe<NonNullable<DeliveryGitExecutor["pushTag"]>>(gitObj, "pushTag")
+				: { ok: true as const, fn: undefined }
+			: { ok: true as const, fn: undefined };
+		if (!tagMethod.ok) return { ...sideEffects, tag: gitFailure(tagMethod.error, sideEffects) };
+		if (!proveTagMethod.ok) return { ...sideEffects, tag: gitFailure(proveTagMethod.error, sideEffects) };
+		if (!tagMethod.fn || !proveTagMethod.fn)
 			return { ...sideEffects, tag: { state: "failed", error: "tag_proof_unavailable" } };
 		try {
 			assertDeliveryCurrent(input);
 			const tagged = input.beforeEffect
-				? await input.git.tag(tag.name, input.signal, targetSha, undefined, input.beforeEffect)
-				: await input.git.tag(tag.name, input.signal, targetSha);
+				? await tagMethod.fn.call(gitObj, tag.name, input.signal, targetSha, undefined, input.beforeEffect)
+				: await tagMethod.fn.call(gitObj, tag.name, input.signal, targetSha);
 			const tagR = readStringFields(tagged, ["tag", "objectSha", "targetSha"]);
 			const { tag: taggedTag, objectSha: taggedObjectSha, targetSha: taggedTargetSha } = tagR.values;
 			const createdDetail = {
@@ -331,7 +397,7 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 					reportedTag: tag.name,
 					expectedTargetSha: targetSha,
 					expectedObjectSha: taggedObjectSha,
-					observation: await input.git.proveTag(tag.name, input.signal),
+					observation: await proveTagMethod.fn.call(gitObj, tag.name, input.signal),
 				});
 				sideEffects.tag =
 					receipt.state === "failed" && receipt.detail === undefined
@@ -364,7 +430,8 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 		}
 		if (tag.push) {
 			try {
-				if (!tag.remote || !input.git.pushTag) throw new Error("tag_push_unavailable");
+				if (!pushTagMethod.ok) return { ...sideEffects, tag_push: gitFailure(pushTagMethod.error, sideEffects) };
+				if (!tag.remote || !pushTagMethod.fn) throw new Error("tag_push_unavailable");
 				const tagTargetErr = validateExactTagPushTarget({
 					remote: tag.remote,
 					name: tag.name,
@@ -383,8 +450,8 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 					...(tag.localDestination !== undefined ? { localDestination: tag.localDestination } : {}),
 				};
 				const pushed = input.beforeEffect
-					? await input.git.pushTag(pushTagRequest, input.signal, undefined, input.beforeEffect)
-					: await input.git.pushTag(pushTagRequest, input.signal);
+					? await pushTagMethod.fn.call(gitObj, pushTagRequest, input.signal, undefined, input.beforeEffect)
+					: await pushTagMethod.fn.call(gitObj, pushTagRequest, input.signal);
 				const pushTagR = readStringFields(pushed, [
 					"remote",
 					"endpoint",
@@ -469,7 +536,19 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 					candidateChangedBeforeDispatch: true,
 				},
 			};
-		sideEffects.push = await pushCandidate(input, charter, targetSha, sideEffects);
+		if (!gitR.ok) return { ...sideEffects, push: gitFailure(gitR.error, sideEffects) };
+		const pushMethod = gitObj
+			? readMethodSafe<NonNullable<DeliveryGitExecutor["push"]>>(gitObj, "push")
+			: { ok: true as const, fn: undefined };
+		sideEffects.push = await pushCandidate(
+			input,
+			charter,
+			targetSha,
+			sideEffects,
+			gitObj,
+			pushMethod,
+			getProveDelivery(),
+		);
 		if (sideEffects.push.state !== "proven") return sideEffects;
 	}
 
@@ -482,13 +561,25 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 	const reportedDeploys: { target: string; id?: string; error?: string }[] = [];
 	if (charter.release.package_publish) {
 		const blocked = unresolvedError(intent, "package_publish");
+		const publishMethod = !releaseR.ok
+			? releaseR
+			: releaseObj
+				? readMethodSafe<NonNullable<DeliveryReleaseExecutor["publish"]>>(releaseObj, "publish")
+				: { ok: true as const, fn: undefined };
+		const provePublishMethod = !releaseR.ok
+			? releaseR
+			: releaseObj
+				? readMethodSafe<NonNullable<DeliveryReleaseExecutor["provePublish"]>>(releaseObj, "provePublish")
+				: { ok: true as const, fn: undefined };
 		if (blocked) publishError = blocked;
-		else if (!input.release?.publish) publishError = "Package publish unavailable";
-		else if (!input.release.provePublish) publishError = "publish_proof_unavailable";
+		else if (!publishMethod.ok) publishError = deliveryFailureMessage(publishMethod.error, sideEffects);
+		else if (!provePublishMethod.ok) publishError = deliveryFailureMessage(provePublishMethod.error, sideEffects);
+		else if (!publishMethod.fn) publishError = "Package publish unavailable";
+		else if (!provePublishMethod.fn) publishError = "publish_proof_unavailable";
 		else {
 			try {
 				assertDeliveryCurrent(input);
-				const pubRes = await input.release.publish();
+				const pubRes = await publishMethod.fn.call(releaseObj);
 				const idR = readPropSafe(pubRes, "id");
 				if (!idR.ok) publishError = deliveryFailureMessage(idR.error, sideEffects);
 				else if (idR.value) {
@@ -516,9 +607,9 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 			}
 		}
 		let publishObservation: PublishProofObservation | undefined;
-		if (reportedPublicationId && publishError === undefined && input.release?.provePublish) {
+		if (reportedPublicationId && publishError === undefined && provePublishMethod.ok && provePublishMethod.fn) {
 			try {
-				publishObservation = await input.release.provePublish(reportedPublicationId);
+				publishObservation = await provePublishMethod.fn.call(releaseObj, reportedPublicationId);
 			} catch (error) {
 				publishError = deliveryFailureMessage(error);
 			}
@@ -551,15 +642,35 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 		if (sideEffects.publish.state !== "proven") return sideEffects;
 	}
 
+	let proveDeployMethod: CapturedMethod<NonNullable<DeliveryReleaseExecutor["proveDeploy"]>> = {
+		ok: true,
+		fn: undefined,
+	};
 	if (charter.release.deploy_targets.length > 0) {
-		if (!input.release?.deploy || !input.release.proveDeploy) {
+		const deployMethod = !releaseR.ok
+			? releaseR
+			: releaseObj
+				? readMethodSafe<NonNullable<DeliveryReleaseExecutor["deploy"]>>(releaseObj, "deploy")
+				: { ok: true as const, fn: undefined };
+		proveDeployMethod = !releaseR.ok
+			? releaseR
+			: releaseObj
+				? readMethodSafe<NonNullable<DeliveryReleaseExecutor["proveDeploy"]>>(releaseObj, "proveDeploy")
+				: { ok: true as const, fn: undefined };
+		if (!deployMethod.ok) {
+			const err = deliveryFailureMessage(deployMethod.error, sideEffects);
+			for (const target of charter.release.deploy_targets) reportedDeploys.push({ target, error: err });
+		} else if (!proveDeployMethod.ok) {
+			const err = deliveryFailureMessage(proveDeployMethod.error, sideEffects);
+			for (const target of charter.release.deploy_targets) reportedDeploys.push({ target, error: err });
+		} else if (!deployMethod.fn || !proveDeployMethod.fn) {
 			for (const target of charter.release.deploy_targets)
 				reportedDeploys.push({ target, error: "deploy_adapter_unavailable" });
 		} else {
 			for (const target of charter.release.deploy_targets) {
 				try {
 					assertDeliveryCurrent(input);
-					const depRes = await input.release.deploy(target);
+					const depRes = await deployMethod.fn.call(releaseObj, target);
 					const idR = readPropSafe(depRes, "id");
 					if (!idR.ok)
 						reportedDeploys.push({
@@ -591,9 +702,9 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 		for (const deployment of reportedDeploys) {
 			let deployObservation: DeployProofObservation | undefined;
 			let error = deployment.error;
-			if (deployment.id && error === undefined && input.release?.proveDeploy) {
+			if (deployment.id && error === undefined && proveDeployMethod.ok && proveDeployMethod.fn) {
 				try {
-					deployObservation = await input.release.proveDeploy(deployment.target);
+					deployObservation = await proveDeployMethod.fn.call(releaseObj, deployment.target);
 				} catch (caught) {
 					error = deliveryFailureMessage(caught);
 				}

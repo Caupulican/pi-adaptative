@@ -612,6 +612,7 @@ export class RuntimeBuilder {
 	/** The lane tool names the last application offered; one no longer offered is dropped from the base set. */
 	private _backgroundLaneToolNames: ReadonlySet<string> = new Set();
 	private _toolSurfaceNeedsRebuild = false;
+	private _policyRebuildPending = false;
 	private _peerReviewController: PeerReviewController | undefined;
 	/** Root's tool mechanics as the last build resolved them, shared with every worker lane. */
 	private _sharedLaneToolOptions: SharedLaneToolOptions = {};
@@ -1045,6 +1046,15 @@ export class RuntimeBuilder {
 		const next = this._computeLaneTools(toolAccess.allows, this._baseToolDefinitions, this._backgroundLaneToolNames);
 		this._backgroundLaneToolNames = next.laneNames;
 	}
+	private _pruneToolSurface(prevDefs: Map<string, ToolDefinitionEntry>, denied: ReadonlySet<object>): void {
+		const { _toolDefinitions: d, _toolRegistry: r, _toolPromptSnippets: s, _toolPromptGuidelines: g } = this;
+		const a = this.deps.getAgent();
+		const { tools, ...m } = pruneToolSurfaceAfterPolicyDrift(d, r, s, g, a.state.tools, prevDefs, denied, (n) =>
+			this._isToolAllowedAtRuntime(n),
+		);
+		Object.assign(this, m);
+		a.state.tools = tools;
+	}
 	refreshToolRegistry(options?: {
 		activeToolNames?: string[];
 		includeAllExtensionTools?: boolean;
@@ -1061,7 +1071,9 @@ export class RuntimeBuilder {
 		const runner = this.deps.getExtensionRunner();
 		const preDeniedOwners = runner.getDeniedExtensionOwners();
 		const hasDeniedTool = [...this._toolDefinitions.values()].some((e) => e.owner && preDeniedOwners.has(e.owner));
-		if (options?.reconcileIfChanged && !filterChanged && !hasDeniedTool) return;
+		const mustRebuild = this._policyRebuildPending;
+		if (options?.reconcileIfChanged && !filterChanged && !hasDeniedTool && !mustRebuild) return;
+		this._policyRebuildPending = false;
 		if (filterChanged) {
 			this.deps.setToolProfileFilter(derivedFilter);
 			this._toolSurfaceNeedsRebuild = true;
@@ -1259,27 +1271,15 @@ export class RuntimeBuilder {
 			this.deps.setBaseSystemPrompt(prev.baseSysPrompt);
 			this.deps.setRequestedActiveToolNames(prev.requested);
 			this.deps.setUnboundToolGrantWarnings([...prev.warnings]);
-			const [postFilter, deniedOwners] = [
-				profileFilter.deriveToolProfileFilter(),
-				runner.getDeniedExtensionOwners(),
-			];
+			const postFilter = profileFilter.deriveToolProfileFilter();
+			const deniedOwners = runner.getDeniedExtensionOwners();
 			const postChanged = !profileFilter.areToolProfileFiltersEqual(currentFilter, postFilter);
 			if (postChanged || deniedOwners.size > 0) {
 				if (postChanged || !profileFilter.areToolProfileFiltersEqual(derivedFilter, postFilter))
 					this.deps.setToolProfileFilter(postFilter);
 				this._toolSurfaceNeedsRebuild = true;
-				const { tools, ...maps } = pruneToolSurfaceAfterPolicyDrift(
-					this._toolDefinitions,
-					this._toolRegistry,
-					this._toolPromptSnippets,
-					this._toolPromptGuidelines,
-					agent.state.tools,
-					prev.defs,
-					deniedOwners,
-					(n) => this._isToolAllowedAtRuntime(n),
-				);
-				Object.assign(this, maps);
-				agent.state.tools = tools;
+				this._policyRebuildPending = postChanged && !options?.reconcileIfChanged;
+				this._pruneToolSurface(prev.defs, deniedOwners);
 			} else if (filterChanged) this.deps.setToolProfileFilter(currentFilter);
 			throw error;
 		}
@@ -1360,13 +1360,15 @@ export class RuntimeBuilder {
 			const profileFilter = this.deps.profileFilter();
 			const derivedFilter = profileFilter.deriveToolProfileFilter();
 			const filterChanged = !profileFilter.areToolProfileFiltersEqual(restoredFilter, derivedFilter);
-			if (filterChanged || snapshot.extensionRunner.hasDeniedExtensions()) {
+			const deniedOwners = snapshot.extensionRunner.getDeniedExtensionOwners();
+			if (filterChanged || deniedOwners.size > 0) {
 				if (filterChanged) this.deps.setToolProfileFilter(derivedFilter);
+				this._toolSurfaceNeedsRebuild = true;
+				this._pruneToolSurface(snapshot.toolDefinitions, deniedOwners);
 				this.refreshToolRegistry({
 					activeToolNames: snapshot.requestedActiveToolNames,
 					assertCurrent: options?.assertCurrent ?? (() => {}),
 				});
-				this._toolSurfaceNeedsRebuild = true;
 			}
 		}
 	}
@@ -1430,6 +1432,7 @@ export class RuntimeBuilder {
 		// A new generation decides its own omissions; names an earlier generation decided do not linger.
 		this._accessOmissions.clear();
 		this._toolSurfaceNeedsRebuild = false;
+		this._policyRebuildPending = false;
 		const toolAccess = this._createToolAccessPolicy();
 		// Artifact-producing tools must not emit a "Full output: artifact tool-output:<id>" handle nothing can resolve: when
 		// artifact_retrieve is excluded, blocked or outside an allowlist, grep/find/run_toolkit_script get no artifact store

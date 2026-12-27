@@ -22,7 +22,10 @@ export type ShellInvocationMode =
 	| { readonly kind: "query"; readonly shell: string };
 
 const POSIX_SHELLS = new Set(["sh", "bash", "dash", "ash", "zsh", "ksh", "mksh"]);
-const STDIN_DEVICE_RE = /^\/(?:dev\/(?:stdin|fd\/\d+)|proc\/(?:self|thread-self)\/fd\/\d+)$/u;
+const PROC_TARGET_RE = /^(?:self|thread-self|\d+)$/u;
+const STDIN_DEVICE_RE = /^\/(?:dev\/(?:stdin|fd\/\d+)|proc\/(?:self|thread-self|\d+)\/fd\/\d+)$/u;
+const PROC_PATH_RE = /^\/proc(?:\/|$)/u;
+const BRACE_SEQ_RE = /^(?:[+-]?\d+\.\.[+-]?\d+|[A-Za-z]\.\.[A-Za-z])(?:\.\.[+-]?\d+)?$/u;
 const POSIX_EXPANSION_HEAD_RE = /[A-Za-z0-9_@*#?$!{([-]/u;
 const POSIX_O_OPTS = new Set(
 	"allexport errexit ignoreeof monitor noclobber noglob noexec nolog notify nounset verbose vi xtrace emacs physical pipefail posix".split(
@@ -52,37 +55,58 @@ function skipRawContinuations(src: string, index: number): number {
 	return i;
 }
 
+function stepPosixQuote(src: string, i: number, quote: "" | "'" | '"'): [number, "" | "'" | '"'] | undefined {
+	const ch = src[i]!;
+	if (quote === "'") return [i, ch === "'" ? "" : quote];
+	if (ch === "\\") return [src[i + 1] === "\r" && src[i + 2] === "\n" ? i + 2 : i + 1, quote];
+	if (ch === quote) return [i, ""];
+	if (!quote && (ch === "'" || ch === '"')) return [i, ch];
+	return undefined;
+}
+
+function hasUnquotedClosingBracket(src: string, openIdx: number): boolean {
+	let i = openIdx + 1;
+	if (src[i] === "!" || src[i] === "^") i++;
+	if (src[i] === "]") i++;
+	for (let quote: "" | "'" | '"' = ""; i < src.length; i++) {
+		const stepped = stepPosixQuote(src, i, quote);
+		if (stepped) [i, quote] = stepped;
+		else if (!quote && src[i] === "]") return true;
+	}
+	return false;
+}
+
 /** True when a tokenized POSIX word can expand at runtime outside single quotes. */
 export function tokenHasPosixExpansion(token: ShellToken): boolean {
 	if (token.expansions?.length || token.dollarQuoted) return true;
 	if (token.raw === undefined) return /[$`]/u.test(token.value);
 	const src = token.raw;
-	let quote: "" | "'" | '"' = "";
+	const braces: { start: number; hasComma: boolean }[] = [];
+	let [quote, noCloseBracket] = ["" as "" | "'" | '"', false];
 	for (let i = 0; i < src.length; i++) {
+		const stepped = stepPosixQuote(src, i, quote);
+		if (stepped) {
+			[i, quote] = stepped;
+			continue;
+		}
 		const ch = src[i]!;
-		if (quote === "'") {
-			if (ch === "'") quote = "";
-			continue;
-		}
-		if (ch === "\\") {
-			i = src[i + 1] === "\r" && src[i + 2] === "\n" ? i + 2 : i + 1;
-			continue;
-		}
-		if (ch === quote) {
-			quote = "";
-			continue;
-		}
-		if (!quote && (ch === "'" || ch === '"')) {
-			quote = ch;
-			continue;
-		}
 		if (ch === "`") return true;
-		if (ch === "$") {
+		else if (ch === "$") {
 			const next = src[skipRawContinuations(src, i + 1)];
 			if (next !== undefined && (POSIX_EXPANSION_HEAD_RE.test(next) || (!quote && (next === "'" || next === '"'))))
 				return true;
-		} else if (!quote && (ch === "<" || ch === ">") && src[skipRawContinuations(src, i + 1)] === "(") {
-			return true;
+		} else if (!quote) {
+			if (ch === "*" || ch === "?") return true;
+			if (ch === "[" && !noCloseBracket) {
+				if (hasUnquotedClosingBracket(src, i)) return true;
+				noCloseBracket = true;
+			} else if ((ch === "<" || ch === ">") && src[skipRawContinuations(src, i + 1)] === "(") return true;
+			else if (ch === "{") braces.push({ start: i, hasComma: false });
+			else if (ch === "," && braces.length > 0) braces[braces.length - 1]!.hasComma = true;
+			else if (ch === "}" && braces.length > 0) {
+				const f = braces.pop()!;
+				if (f.hasComma || BRACE_SEQ_RE.test(src.slice(f.start + 1, i))) return true;
+			}
 		}
 	}
 	return false;
@@ -91,12 +115,18 @@ export function tokenHasPosixExpansion(token: ShellToken): boolean {
 function isStdinDevicePath(value: string): boolean {
 	if (!value.startsWith("/")) return false;
 	const parts: string[] = [];
+	let crossPidRoot = false;
 	for (const part of value.split("/")) {
 		if (!part || part === ".") continue;
 		if (part === "..") parts.pop();
 		else parts.push(part);
+		if (parts.length === 3 && parts[0] === "proc" && PROC_TARGET_RE.test(parts[1]!) && parts[2] === "root") {
+			if (parts[1] !== "self" && parts[1] !== "thread-self") crossPidRoot = true;
+			parts.length = 0;
+		}
 	}
-	return STDIN_DEVICE_RE.test(`/${parts.join("/")}`);
+	const normalized = `/${parts.join("/")}`;
+	return crossPidRoot || STDIN_DEVICE_RE.test(normalized) || PROC_PATH_RE.test(normalized);
 }
 
 function finish(
@@ -168,17 +198,8 @@ export function classifyPosixShellInvocation(args: readonly ShellInvocationArg[]
 	const shell = baseName(args[0].value);
 	if (shell === "fish") return classifyFish(args);
 	if (!POSIX_SHELLS.has(shell)) return undefined;
-	let [sawC, sawS, sawShort, sawStart, sawQuery, sawEnd, bad, i] = [
-		false,
-		false,
-		false,
-		false,
-		false,
-		false,
-		false,
-		1,
-	];
-	let [allexport, physical] = [undefined as ShellOptFlag | undefined, undefined as ShellOptFlag | undefined];
+	let [sawC, sawS, sawShort, sawStart, sawQuery, sawEnd, bad] = [false, false, false, false, false, false, false];
+	let [allexport, physical, i] = [undefined as ShellOptFlag | undefined, undefined as ShellOptFlag | undefined, 1];
 	for (; i < args.length; i++) {
 		const a = args[i]!;
 		if (a.unresolved) {

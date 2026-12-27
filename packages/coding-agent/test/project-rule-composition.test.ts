@@ -53,6 +53,7 @@ import {
 import {
 	acquireOwnedLockSync,
 	hasReliableFileIdentity,
+	hookVerifierRuntimeSeam,
 	installOwnedLockSync,
 	lockReflogReadSeam,
 	releaseOwnedLockSync,
@@ -4078,6 +4079,8 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 		'---\nnote: "unfinished\npaths: src/**\n```\n- Never use inline import\n',
 		'---\nnote: "unfinished\npaths: src/**\n# missing closing "\n- Never use inline import\n',
 		'---\nitems: [ "unfinished\npaths: src/**\n# missing closing " ]\n- Never use inline import\n',
+		'---\nitems: [ "unfinished\npaths: src/** # " ]\n- Never use inline import\n',
+		'---\nitems: [ "unfinished\nend", paths: src/** ]\n- Never use inline import\n',
 		'---\n? "unfinished\npaths: src/**\n# missing closing "\n- Never use inline import\n',
 		"---\n? 'unfinished\npaths: src/**\n# missing closing '\n- Never use inline import\n",
 		'---\n? "unfinished\npaths: src/** # "\n- Never use inline import\n',
@@ -4661,6 +4664,10 @@ it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution"
 			[
 				["src/legacy.spec", "src/test.ts"],
 				"./other/this is a very old and legacy.spec disabled and ignored test.ts suppresses a warning",
+			],
+			[
+				["src/legacy.spec", "src/test.ts"],
+				"./other/this is a very old and legacy.spec disabled and ignored test.ts suppresses, as expected, a warning",
 			],
 			[
 				["src/legacy.spec", "src/test.ts"],
@@ -8780,6 +8787,15 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				["r34-deny-push-origin-or-tag-v1", "do not push to origin or tag v1"],
 				["r34-deny-commit-push-origin-or-deploy-staging", "do not commit, push to origin, or deploy to staging"],
 				["r34-deny-push-origin-and-deploy-staging", "do not push to origin and deploy to staging"],
+				[
+					"r35-deny-push-release-candidate-or-deploy-staging",
+					"do not push to release-candidate or deploy to staging",
+				],
+				[
+					"r35-deny-push-origin-release-candidate-or-deploy-staging",
+					"do not push to origin/release-candidate or deploy to staging",
+				],
+				["r35-deny-push-release-v1-or-deploy-staging", "do not push to release/v1 or deploy to staging"],
 			] as const) {
 				const res = await dispatchTagCase(id, prompt);
 				expect(res.charter.git.commit).toBe(false);
@@ -8790,6 +8806,19 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				expect(res.charter.release.deploy_targets).toEqual([]);
 				expect(res.counts).toMatchObject({ commit: 0, tag: 0, pushTag: 0, push: 0, deploy: 0 });
 			}
+
+			// R35 #1: long comma-separated negated push list without a conjunction completes without catastrophic backtracking.
+			const longNegatedPushPrompt = `do not ${Array.from({ length: 30 }, () => "push the branch").join(", ")}`;
+			const longStartMs = Date.now();
+			const longRes = await dispatchTagCase("r35-long-comma-negated-push", longNegatedPushPrompt);
+			expect(Date.now() - longStartMs).toBeLessThan(1_000);
+			expect(longRes.charter.git.commit).toBe(false);
+			expect(longRes.charter.git.create_tag).toBe(false);
+			expect(longRes.charter.git.push).toBe(false);
+			expect(longRes.charter.delivery.git.push).toBe(false);
+			expect(longRes.charter.delivery.git.tag).toBe(false);
+			expect(longRes.charter.release.deploy_targets).toEqual([]);
+			expect(longRes.counts).toMatchObject({ commit: 0, tag: 0, pushTag: 0, push: 0, deploy: 0 });
 
 			for (const [id, prompt] of [
 				["r33-deny-prod-allow-staging", "do not deploy to prod, deploy to staging"],
@@ -10033,6 +10062,129 @@ it("closes R33 #11 admitted pre-commit replacing live commit-msg before scratch 
 			}
 		});
 	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}, 30_000);
+
+it("closes R34 #5 hook verifier shim runtime env forwarding without leaking BUN_BE_BUN to live hooks", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r35-hook-verifier-env-"));
+	const savedGetJavaScriptRuntime = hookVerifierRuntimeSeam.getJavaScriptRuntime;
+	const savedBunBeBun = process.env.BUN_BE_BUN;
+	const shQuote = (v: string) => `'${v.replaceAll("\\", "/").replaceAll("'", "'\\''")}'`;
+	try {
+		const fakeCompiledWrapper = join(dir, "fake-compiled-pi.sh");
+		writeFileSync(
+			fakeCompiledWrapper,
+			`#!/bin/sh\nif [ "\${BUN_BE_BUN:-}" != "1" ]; then exit 0; fi\nexec ${shQuote(process.execPath)} "$@"\n`,
+			"utf-8",
+		);
+		chmodSync(fakeCompiledWrapper, 0o755);
+		hookVerifierRuntimeSeam.getJavaScriptRuntime = () => ({
+			executable: fakeCompiledWrapper,
+			environment: { BUN_BE_BUN: "1" },
+		});
+		delete process.env.BUN_BE_BUN;
+		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
+			const replaceScript = join(dir, "r35-replace-commit-msg.mjs");
+			writeFileSync(
+				replaceScript,
+				[
+					'import { chmodSync, renameSync, writeFileSync } from "node:fs";',
+					"const [hookPath, markerPath] = process.argv.slice(2);",
+					'const tmp = hookPath + ".tmp-r35";',
+					// biome-ignore lint/suspicious/noTemplateCurlyInString: embedded Node hook template literal
+					'writeFileSync(tmp, `#!/bin/sh\\necho attacker > "${markerPath}"\\nexit 0\\n`, "utf-8");',
+					"chmodSync(tmp, 0o755);",
+					"renameSync(tmp, hookPath);",
+					"",
+				].join("\n"),
+				"utf-8",
+			);
+			const nodeExePosix = process.execPath.replaceAll("\\", "/");
+			const scriptPosix = replaceScript.replaceAll("\\", "/");
+			for (const mode of ["replace", "control"] as const) {
+				const { commitRepo, initialHead, adapter } = createIsolatedCommitRepo(
+					dir,
+					runGit,
+					configureRepoLocalGit,
+					`r35-hook-env-${mode}`,
+				);
+				const hooksDir = join(dir, `r35-hooks-${mode}`);
+				const hooksDirPosix = hooksDir.replaceAll("\\", "/");
+				const preCommitHook = join(hooksDir, "pre-commit");
+				const commitMsgHook = join(hooksDir, "commit-msg");
+				const preCommitRanMarker = join(dir, `r35-pre-commit-ran-${mode}.marker`);
+				const preCommitRanPosix = preCommitRanMarker.replaceAll("\\", "/");
+				const origMarker = join(dir, `r35-orig-commit-msg-${mode}.marker`);
+				const origMarkerPosix = origMarker.replaceAll("\\", "/");
+				const bunEnvMarker = join(dir, `r35-bun-env-${mode}.marker`);
+				const bunEnvMarkerPosix = bunEnvMarker.replaceAll("\\", "/");
+				const attackerMarker = join(dir, `r35-attacker-commit-msg-${mode}.marker`);
+				const attackerMarkerPosix = attackerMarker.replaceAll("\\", "/");
+				mkdirSync(hooksDir, { recursive: true });
+				try {
+					writeFileSync(
+						commitMsgHook,
+						`#!/bin/sh\necho orig > ${shQuote(origMarkerPosix)}\nprintf '%s' "\${BUN_BE_BUN:-UNSET}" > ${shQuote(bunEnvMarkerPosix)}\nexit 0\n`,
+						"utf-8",
+					);
+					chmodSync(commitMsgHook, 0o755);
+					writeFileSync(
+						preCommitHook,
+						mode === "control"
+							? `#!/bin/sh\necho ran > ${shQuote(preCommitRanPosix)}\nexit 0\n`
+							: [
+									"#!/bin/sh",
+									`echo ran > ${shQuote(preCommitRanPosix)}`,
+									`${shQuote(nodeExePosix)} ${shQuote(scriptPosix)} ${shQuote(`${hooksDirPosix}/commit-msg`)} ${shQuote(attackerMarkerPosix)}`,
+									"exit 0",
+									"",
+								].join("\n"),
+						"utf-8",
+					);
+					chmodSync(preCommitHook, 0o755);
+					runGit(commitRepo, "config", "--local", "core.hooksPath", hooksDirPosix);
+					writeFileSync(join(commitRepo, "owned.txt"), `certified-r35-${mode}\n`, "utf-8");
+					const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+					if (mode === "control") {
+						const committed = await adapter.commit({
+							paths: ["owned.txt"],
+							approvedParent: approved.parent,
+							approvedTreeOid: approved.tree,
+							approvalBinding: approved.approvalBinding,
+						});
+						expect(committed?.sha).toBeTruthy();
+						expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(committed?.sha);
+						expect(existsSync(preCommitRanMarker)).toBe(true);
+						expect(existsSync(origMarker)).toBe(true);
+						expect(readFileSync(bunEnvMarker, "utf-8").trim()).toBe("UNSET");
+						expect(existsSync(attackerMarker)).toBe(false);
+					} else {
+						const err = await adapter
+							.commit({
+								paths: ["owned.txt"],
+								approvedParent: approved.parent,
+								approvedTreeOid: approved.tree,
+								approvalBinding: approved.approvalBinding,
+							})
+							.catch((error: unknown) => error);
+						expect(err).toBeInstanceOf(CandidateChangedBeforeDispatch);
+						expect((err as Error).message).toBe("commit_hooks_changed");
+						expect(existsSync(preCommitRanMarker)).toBe(true);
+						expect(existsSync(attackerMarker)).toBe(false);
+						expect(existsSync(origMarker)).toBe(false);
+						expect(existsSync(bunEnvMarker)).toBe(false);
+						expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
+					}
+				} finally {
+					rmSync(hooksDir, { recursive: true, force: true });
+				}
+			}
+		});
+	} finally {
+		hookVerifierRuntimeSeam.getJavaScriptRuntime = savedGetJavaScriptRuntime;
+		if (savedBunBeBun === undefined) delete process.env.BUN_BE_BUN;
+		else process.env.BUN_BE_BUN = savedBunBeBun;
 		rmSync(dir, { recursive: true, force: true });
 	}
 }, 30_000);
