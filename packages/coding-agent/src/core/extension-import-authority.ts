@@ -180,7 +180,9 @@ export function isResourceExplicitlyDisabledWithCanonical(
 	baseContext?: { readonly scope?: string; readonly cwd?: string; readonly agentDir?: string },
 	options?: ResourceProfileLookupOptions,
 ): boolean {
-	const ev = settings.createResourcePolicyEvaluator?.(kind, options);
+	const ev = Object.hasOwn(settings, "isResourceAllowedByProfile")
+		? undefined
+		: settings.createResourcePolicyEvaluator?.(kind, options);
 	return isCandidateDisabled(settings, kind, resourcePath, baseDir, baseContext, options, ev, new Map());
 }
 /** Hoisted per-pass resource allow check (shares profile evaluation and canonical path memo across a list). */
@@ -190,7 +192,9 @@ export function createResourcePathAllower(
 	baseContext?: { readonly scope?: string; readonly cwd?: string; readonly agentDir?: string },
 	options?: ResourceProfileLookupOptions,
 ) {
-	const ev = settings.createResourcePolicyEvaluator?.(kind, options);
+	const ev = Object.hasOwn(settings, "isResourceAllowedByProfile")
+		? undefined
+		: settings.createResourcePolicyEvaluator?.(kind, options);
 	const canon: PathMemo = new Map();
 	return (resourcePath: string, baseDir: string | readonly string[] = ""): boolean => {
 		if (isCandidateDisabled(settings, kind, resourcePath, baseDir, baseContext, options, ev, canon)) return false;

@@ -1287,6 +1287,8 @@ export class RuntimeBuilder {
 				this._toolSurfaceNeedsRebuild = true;
 				this._policyRebuildPending = postChanged && !options?.reconcileIfChanged;
 				this._pruneToolSurface(prev.defs, deniedOwners, assertCurrent);
+				if (!profileFilter.areToolProfileFiltersEqual(postFilter, profileFilter.deriveToolProfileFilter()))
+					throw new Error("Tool policy changed during corrective refresh; unstable runtime generation.");
 			} else if (filterChanged) this.deps.setToolProfileFilter(currentFilter);
 			throw error;
 		}

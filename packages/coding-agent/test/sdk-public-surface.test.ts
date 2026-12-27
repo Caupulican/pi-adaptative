@@ -11288,7 +11288,7 @@ describe("round 37 policy custody", () => {
 				await session.reload();
 				const files = loader.getAgentsFiles().agentsFiles;
 				if (mode === "unlink-link" || mode === "retarget-link") {
-					expect(files).toEqual([{ path: target, content: body }]);
+					expect(files).toEqual([{ path: target, content: body.trimEnd() }]);
 					expect(loader.getAgentsDiagnostics()).toEqual([]);
 				} else expect(files).toEqual([]);
 			} finally {

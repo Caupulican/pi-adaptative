@@ -459,7 +459,6 @@ export function matchesResourceProfilePattern(
 			new Minimatch(normalized, {
 				optimizationLevel: 0,
 				braceExpandMax: entry.count,
-				...(nocase ? { nocase: true, windowsNoMagicRoot: false } : {}),
 			});
 		if (!entry.parsed && entry.count <= 32) entry.parsed = parsed;
 		const magicPatterns = new Set<string>();

@@ -113,7 +113,7 @@ describe("CacheCustody conversation isolation", () => {
 
 		custody.sanction("gc", "pack", { conversation: "conv-a", lane: "main" });
 		const sibling = custody.classify({
-			conversation: "conv-b",
+			conversation: "conv-c",
 			lane: "main",
 			prefixIntact: false,
 			firstDivergentKind: "user",
