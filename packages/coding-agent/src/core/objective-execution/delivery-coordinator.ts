@@ -146,6 +146,7 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 	const sideEffects: {
 		commit?: DeliverySideEffects["commit"];
 		tag?: DeliverySideEffects["tag"];
+		tag_push?: DeliverySideEffects["tag_push"];
 		push?: DeliverySideEffects["push"];
 		publish?: DeliverySideEffects["publish"];
 		deploy?: DeliverySideEffects["deploy"];
@@ -185,22 +186,44 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 			sideEffects.tag = proveTagReceipt({
 				reportedTag: tag.name,
 				expectedTargetSha: targetSha,
+				expectedObjectSha: tagged.objectSha,
 				observation: await input.git.proveTag(tag.name, input.signal),
 			});
 			if (sideEffects.tag.state !== "proven") return sideEffects;
-			if (tag.push) {
+		} catch (error) {
+			return { ...sideEffects, tag: gitFailure(error, sideEffects) };
+		}
+		if (tag.push) {
+			try {
 				if (!tag.remote || !input.git.pushTag) throw new Error("tag_push_unavailable");
 				assertDeliveryCurrent(input);
+				const expectedObjectSha = sideEffects.tag.detail.objectSha;
 				const pushed = await input.git.pushTag(
-					{ remote: tag.remote, name: tag.name, expectedSha: targetSha },
+					{
+						remote: tag.remote,
+						name: tag.name,
+						expectedSha: targetSha,
+						...(expectedObjectSha ? { expectedObjectSha } : {}),
+					},
 					input.signal,
 					input.beforeEffect,
 				);
 				if (pushed?.tag !== tag.name || pushed.observedSha !== targetSha || pushed.remote !== tag.remote)
 					throw new Error("tag_push_sha_mismatch");
+				if (expectedObjectSha && pushed.observedObjectSha !== expectedObjectSha)
+					throw new Error("tag_push_object_mismatch");
+				sideEffects.tag_push = {
+					state: "proven",
+					detail: {
+						remote: pushed.remote,
+						tag: pushed.tag,
+						observedSha: pushed.observedSha,
+						...(pushed.observedObjectSha ? { observedObjectSha: pushed.observedObjectSha } : {}),
+					},
+				};
+			} catch (error) {
+				return { ...sideEffects, tag_push: gitFailure(error, sideEffects) };
 			}
-		} catch (error) {
-			return { ...sideEffects, tag: gitFailure(error, sideEffects) };
 		}
 	}
 	if (charter.git.push) {
@@ -319,6 +342,7 @@ export function deliveryReceiptFailed(sideEffects: DeliverySideEffects): boolean
 	return (
 		sideEffects.commit?.state === "failed" ||
 		sideEffects.tag?.state === "failed" ||
+		sideEffects.tag_push?.state === "failed" ||
 		sideEffects.push?.state === "failed" ||
 		sideEffects.publish?.state === "failed" ||
 		sideEffects.github_release?.state === "failed" ||

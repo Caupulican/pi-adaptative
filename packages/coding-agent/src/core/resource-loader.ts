@@ -48,6 +48,7 @@ import {
 	loadExtension,
 	loadExtensionFromFactory,
 	loadExtensions,
+	WORKER_EMPTY_TOOL_GRANT_MESSAGE,
 } from "./extensions/loader.ts";
 import type { Extension, ExtensionFactory, ExtensionRuntime, LoadExtensionsResult } from "./extensions/types.ts";
 import { DefaultPackageManager } from "./package-manager.ts";
@@ -564,7 +565,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		return scope !== "project" && !this.isProjectInstructionPath(resourcePath, projectRoots);
 	}
 	private normalizeExtensionPath(rawPath: string, metadataByPath?: Map<string, PathMetadata>): string {
-		const normalized = resolvePath(rawPath, this.cwd, { normalizeUnicodeSpaces: true });
+		const normalized = resolvePath(rawPath, this.cwd);
 		const meta = metadataByPath?.get(rawPath);
 		if (meta && !metadataByPath!.has(normalized)) metadataByPath!.set(normalized, meta);
 		return normalized;
@@ -686,22 +687,26 @@ export class DefaultResourceLoader implements ResourceLoader {
 		eventBus: EventBus,
 		runtime: ExtensionRuntime,
 	): Promise<{ extension: Extension | null; error: string | null }> {
-		const resolvedExtensionPath = resolvePath(extensionPath, cwd, { normalizeUnicodeSpaces: true });
+		const exactPath = resolvePath(extensionPath, cwd);
+		const normalizedPath = resolvePath(extensionPath, cwd, { normalizeUnicodeSpaces: true });
+		const finalPath = existsSync(exactPath) ? exactPath : normalizedPath;
 		const projectRoots = Array.from(
 			new Set([
 				...collectProjectInstructionRoots(this.cwd),
 				...(cwd === this.cwd ? [] : collectProjectInstructionRoots(cwd)),
 			]),
 		);
-		if (!this.isInstructionPathAdmitted(resolvedExtensionPath, undefined, projectRoots))
-			return this.blockedExtensionLoadResult(resolvedExtensionPath);
 		if (
-			isWorkerSession() &&
-			!isWorkerAdmittedExtensionPath(resolvedExtensionPath, this.workerGrantedExtensionPaths())
+			!this.isInstructionPathAdmitted(exactPath, undefined, projectRoots) ||
+			!this.isInstructionPathAdmitted(finalPath, undefined, projectRoots)
 		)
+			return this.blockedExtensionLoadResult(finalPath);
+		if (isWorkerSession() && !isWorkerAdmittedExtensionPath(finalPath, this.workerGrantedExtensionPaths()))
 			return this.workerCeilingLoadResult();
-		const toolOnly = this.workerToolOnlyGrant(resolvedExtensionPath);
-		return loadExtension(resolvedExtensionPath, cwd, eventBus, runtime, {
+		const toolOnly = this.workerToolOnlyGrant(finalPath);
+		if (toolOnly !== undefined && toolOnly.length === 0)
+			return { extension: null, error: WORKER_EMPTY_TOOL_GRANT_MESSAGE };
+		return loadExtension(finalPath, cwd, eventBus, runtime, {
 			fresh: true,
 			alreadyResolved: true,
 			agentDir: this.agentDir,
@@ -884,9 +889,17 @@ export class DefaultResourceLoader implements ResourceLoader {
 			const hasProfileExtensionAuthority = hasProfileExtensionImportAuthority(this.settingsManager);
 			const extensionProfileFilter = this.settingsManager.getResourceProfileFilter("extensions");
 			const allowExtension = (path: string) => resourceProfileAllowsPath(extensionProfileFilter, path, this.cwd);
+			const allowConfiguredExtension = (path: string) => {
+				const meta = metadataByPath.get(path);
+				const baseDir =
+					meta?.baseDir ?? (meta?.scope === "project" ? join(this.cwd, CONFIG_DIR_NAME) : this.agentDir);
+				return resourceProfileAllowsPath(extensionProfileFilter, path, resolve(baseDir));
+			};
 			// CLI paths carry owner grants bounded by active profile/disables; other disk extensions need an active profile.
 			const profileFilteredCliExtensions = cliEnabledExtensions.filter(allowExtension);
-			const profileFilteredConfiguredExtensions = hasProfileExtensionAuthority ? enabledExtensions : [];
+			const profileFilteredConfiguredExtensions = hasProfileExtensionAuthority
+				? enabledExtensions.filter(allowConfiguredExtension)
+				: [];
 			const defaultOnBundledExtensions = bundledExtensions.filter(
 				(entryPath) =>
 					isDefaultOnBundledExtension(entryPath, "bundled") &&
@@ -926,18 +939,24 @@ export class DefaultResourceLoader implements ResourceLoader {
 			);
 			// Workers load only passive bundled extensions (whole) and launch-granted files (tool-only); report refusals.
 			const workerCeiling = isWorkerSession();
+			const workerEmptyGrantErrors: Array<{ path: string; error: string }> = [];
 			const admittedExtensionPaths = workerCeiling
 				? extensionPaths
 						.filter((entry) => isWorkerAdmittedExtensionPath(entry, workerGrantedExtensionPaths))
-						.map((entry) => {
+						.flatMap((entry) => {
 							const toolOnly = this.workerToolOnlyGrant(entry);
-							return toolOnly ? { path: entry, toolOnly } : entry;
+							if (toolOnly !== undefined && toolOnly.length === 0) {
+								workerEmptyGrantErrors.push({ path: entry, error: WORKER_EMPTY_TOOL_GRANT_MESSAGE });
+								return [];
+							}
+							return [toolOnly ? { path: entry, toolOnly } : entry];
 						})
 				: extensionPaths;
 			const extensionsResult = await loadExtensions(admittedExtensionPaths, this.cwd, this.eventBus, {
 				agentDir: this.agentDir,
 				alreadyResolved: true,
 			});
+			extensionsResult.errors.push(...workerEmptyGrantErrors);
 			loaded = extensionsResult.extensions;
 			if (workerCeiling) {
 				for (const path of cliEnabledExtensions.filter(

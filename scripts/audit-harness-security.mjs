@@ -619,13 +619,20 @@ function splitAttachedRedir(raw) {
 	return m ? { op: m[1], target: m[2] } : null;
 }
 
+function findNewlineBounded(command, from, limit) {
+	for (let k = from; k < limit; k++) {
+		if (command[k] === "\n") return k;
+	}
+	return -1;
+}
+
 function skipCommentAndNewline(command, start, limit = command.length) {
 	let i = start;
 	while (i < limit) {
 		i = skipHorizontalSpace(command, i, limit, true);
 		if (i >= limit || command[i] !== "#") break;
-		const nl = command.indexOf("\n", i + 1);
-		i = nl === -1 || nl >= limit ? limit : nl + 1;
+		const nl = findNewlineBounded(command, i + 1, limit);
+		i = nl === -1 ? limit : nl + 1;
 	}
 	return i;
 }
@@ -738,17 +745,16 @@ function matchShellReceiverAt(command, start, limit = command.length) {
 	return -1;
 }
 
-function scanPipeProducer(command, segStart, pipeIdx, isPipeStderr, limit, matches) {
-	const seg = command.slice(segStart, pipeIdx);
-	const curlMatch = PRODUCER_CURL_RE.exec(seg);
+function scanPipeProducer(command, segStart, segMasked, pipeIdx, isPipeStderr, limit, matches) {
+	const curlMatch = PRODUCER_CURL_RE.exec(segMasked);
 	let label = null;
 	let matchIndex = -1;
 	if (curlMatch) {
 		label = "pipe-to-shell";
 		matchIndex = curlMatch.index;
 	} else {
-		const b64Match = PRODUCER_BASE64_RE.exec(seg);
-		if (b64Match && BASE64_DECODE_FLAG_RE.test(seg.slice(b64Match.index + b64Match[0].length))) {
+		const b64Match = PRODUCER_BASE64_RE.exec(segMasked);
+		if (b64Match && BASE64_DECODE_FLAG_RE.test(segMasked.slice(b64Match.index + b64Match[0].length))) {
 			label = "encoded-exec";
 			matchIndex = b64Match.index;
 		}
@@ -760,58 +766,205 @@ function scanPipeProducer(command, segStart, pipeIdx, isPipeStderr, limit, match
 	}
 }
 
-function findSuspiciousScriptMatches(command) {
-	const matches = [];
-	const scanRange = (start, end, depth, insideDouble) => {
-		let segStart = start;
-		let quote = null;
-		let quoteStart = -1;
-		for (let i = start; i <= end; i++) {
-			if (i === end) {
-				if (quote !== null) scanRange(quoteStart + 1, end, depth + 1, false);
-				break;
-			}
-			const ch = command[i];
-			const isEscapedQuote = insideDouble && ch === "\\" && i + 1 < end && command[i + 1] === '"';
-			if (quote === "'") {
-				if (ch === "'") {
-					if (depth < 2) scanRange(quoteStart + 1, i, depth + 1, false);
-					quote = null;
-				}
+function findSubstClose(command, bodyStart, end, isBacktick, nest = 0) {
+	if (nest > 16) return end;
+	if (isBacktick) {
+		for (let j = bodyStart; j < end; j++) {
+			const ch = command[j];
+			if (ch === "\\" && j + 1 < end) {
+				j++;
 				continue;
 			}
-			if (isEscapedQuote && depth < 2) {
-				if (quote === '"') {
-					scanRange(quoteStart + 2, i, depth + 1, false);
-					quote = null;
-				} else {
-					quote = '"';
-					quoteStart = i;
+			if (ch === "`") return j;
+		}
+		return end;
+	}
+	let parenDepth = 1;
+	let quote = null;
+	let atCmdStart = true;
+	const caseStack = [];
+	for (let j = bodyStart; j < end; j++) {
+		const ch = command[j];
+		if (quote === "'") {
+			if (ch === "'") quote = null;
+			continue;
+		}
+		if (ch === "\\" && j + 1 < end) {
+			j++;
+			atCmdStart = false;
+			continue;
+		}
+		if (quote === '"') {
+			if (ch === "`") {
+				j = findSubstClose(command, j + 1, end, true, nest + 1);
+			} else if (ch === "$" && j + 1 < end && command[j + 1] === "(") {
+				j = findSubstClose(command, j + 2, end, false, nest + 1);
+			} else if (ch === '"') {
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === "#" && (j === bodyStart || /[ \t\r\n;|&()]/.test(command[j - 1]))) {
+			const nl = findNewlineBounded(command, j + 1, end);
+			if (nl === -1) return end;
+			j = nl;
+			atCmdStart = true;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			atCmdStart = false;
+			continue;
+		}
+		if (ch === "`") {
+			j = findSubstClose(command, j + 1, end, true, nest + 1);
+			atCmdStart = false;
+			continue;
+		}
+		if (ch === "$" && j + 1 < end && command[j + 1] === "(") {
+			j = findSubstClose(command, j + 2, end, false, nest + 1);
+			atCmdStart = false;
+			continue;
+		}
+		if (ch === "(") {
+			if (caseStack[caseStack.length - 1] !== "pat") parenDepth++;
+			atCmdStart = true;
+			continue;
+		}
+		if (ch === ")") {
+			if (caseStack[caseStack.length - 1] === "pat") {
+				caseStack[caseStack.length - 1] = "body";
+				atCmdStart = true;
+				continue;
+			}
+			parenDepth--;
+			if (parenDepth === 0) return j;
+			continue;
+		}
+		if (ch === ";" && j + 1 < end && (command[j + 1] === ";" || command[j + 1] === "&")) {
+			if (caseStack[caseStack.length - 1] === "body") caseStack[caseStack.length - 1] = "pat";
+			j += command[j + 1] === ";" && j + 2 < end && command[j + 2] === "&" ? 2 : 1;
+			atCmdStart = true;
+			continue;
+		}
+		if (/[;\n|&]/.test(ch)) {
+			atCmdStart = true;
+			continue;
+		}
+		if (ch === " " || ch === "\t" || ch === "\r") continue;
+		if (/[A-Za-z_]/.test(ch)) {
+			let wEnd = j + 1;
+			while (wEnd < end && /[A-Za-z0-9_-]/.test(command[wEnd])) wEnd++;
+			const word = command.slice(j, wEnd);
+			const top = caseStack[caseStack.length - 1];
+			if (atCmdStart && word === "case") {
+				caseStack.push("hdr");
+				atCmdStart = false;
+			} else if (top === "hdr" && word === "in") {
+				caseStack[caseStack.length - 1] = "pat";
+				atCmdStart = false;
+			} else if (atCmdStart && (top === "body" || top === "pat") && word === "esac") {
+				caseStack.pop();
+				atCmdStart = false;
+			} else {
+				atCmdStart = word === "then" || word === "do" || word === "else" || word === "elif";
+			}
+			j = wEnd - 1;
+			continue;
+		}
+		atCmdStart = false;
+	}
+	return end;
+}
+
+function findSuspiciousScriptMatches(command) {
+	const matches = [];
+	const scanDoubleQuoted = (openIdx, end, depth) => {
+		const shouldScan = depth < 2;
+		let literalStart = openIdx + 1;
+		const flushLiteral = (litEnd) => {
+			if (shouldScan && litEnd > literalStart) scanRange(literalStart, litEnd, depth + 1, true);
+		};
+		for (let j = openIdx + 1; j < end; j++) {
+			const qch = command[j];
+			if (qch === "\\" && j + 1 < end) {
+				j++;
+				continue;
+			}
+			if (qch === "`") {
+				const substEnd = findSubstClose(command, j + 1, end, true);
+				flushLiteral(j);
+				if (shouldScan && substEnd > j + 1) scanRange(j + 1, substEnd, depth + 1, false);
+				literalStart = substEnd + 1;
+				j = substEnd;
+				continue;
+			}
+			if (qch === "$" && j + 1 < end && command[j + 1] === "(") {
+				const substEnd = findSubstClose(command, j + 2, end, false);
+				flushLiteral(j);
+				if (shouldScan && substEnd > j + 2) scanRange(j + 2, substEnd, depth + 1, false);
+				literalStart = substEnd + 1;
+				j = substEnd;
+				continue;
+			}
+			if (qch === '"') {
+				flushLiteral(j);
+				return j;
+			}
+		}
+		flushLiteral(end);
+		return end;
+	};
+	const scanRange = (start, end, depth, insideDouble) => {
+		let segStart = start;
+		let segMasked = "";
+		for (let i = start; i < end; i++) {
+			const ch = command[i];
+			if (insideDouble && ch === "\\" && i + 1 < end && command[i + 1] === '"') {
+				let close = i + 2;
+				while (close < end) {
+					if (command[close] === "\\" && close + 1 < end) {
+						if (command[close + 1] === '"') break;
+						close += 2;
+						continue;
+					}
+					close++;
 				}
-				i++;
+				if (depth < 2 && close > i + 2) scanRange(i + 2, close, depth + 1, false);
+				const stop = close < end ? close + 2 : end;
+				segMasked += " ".repeat(stop - i);
+				i = stop - 1;
 				continue;
 			}
 			if (ch === "\\" && i + 1 < end) {
-				i = Math.max(i + 1, skipLineContinuation(command, i, end) - 1);
-				continue;
-			}
-			if (quote === '"') {
-				if (!insideDouble && ch === '"') {
-					if (depth < 2) scanRange(quoteStart + 1, i, depth + 1, true);
-					quote = null;
-				}
+				const next = skipLineContinuation(command, i, end);
+				const adv = next > i ? next : i + 2;
+				segMasked += next > i ? " ".repeat(adv - i) : command.slice(i, adv);
+				i = adv - 1;
 				continue;
 			}
 			if (ch === "#" && (i === start || /[ \t\r\n;|&()]/.test(command[i - 1]))) {
-				const nl = command.indexOf("\n", i + 1);
-				const stop = nl === -1 || nl > end ? end : nl;
+				const nl = findNewlineBounded(command, i + 1, end);
+				const stop = nl === -1 ? end : nl;
 				i = stop;
 				segStart = stop + 1;
+				segMasked = "";
 				continue;
 			}
-			if (depth < 2 && (ch === "'" || (!insideDouble && ch === '"'))) {
-				quote = ch;
-				quoteStart = i;
+			if (ch === "'") {
+				let close = i + 1;
+				while (close < end && command[close] !== "'") close++;
+				if (depth < 2 && close > i + 1) scanRange(i + 1, close, depth + 1, false);
+				const stop = close < end ? close + 1 : end;
+				segMasked += " ".repeat(stop - i);
+				i = stop - 1;
+				continue;
+			}
+			if (!insideDouble && ch === '"') {
+				const closeQuote = scanDoubleQuoted(i, end, depth);
+				const stop = closeQuote < end ? closeQuote + 1 : end;
+				segMasked += " ".repeat(stop - i);
+				i = stop - 1;
 				continue;
 			}
 			const nextCh = i + 1 < end ? command[i + 1] : "";
@@ -823,13 +976,17 @@ function findSuspiciousScriptMatches(command) {
 				ch === "&" && nextCh !== "&" && nextCh !== ">" && command[i - 1] !== ">" && command[i - 1] !== "<";
 			const isSep =
 				ch === ";" || ch === "\n" || ch === "\r" || isPipe || isLogicalOr || isLogicalAnd || isBackground;
-			if (!isSep) continue;
+			if (!isSep) {
+				segMasked += ch;
+				continue;
+			}
 
 			if (isPipe) {
-				scanPipeProducer(command, segStart, i, isPipeStderr, end, matches);
+				scanPipeProducer(command, segStart, segMasked, i, isPipeStderr, end, matches);
 			}
 			if (isPipeStderr || isLogicalOr || isLogicalAnd) i++;
 			segStart = i + 1;
+			segMasked = "";
 		}
 	};
 	scanRange(0, command.length, 0, false);
@@ -968,7 +1125,7 @@ function findQuotedOutputSpans(command) {
 			continue;
 		}
 		if (ch === "#" && (i === 0 || /[\s;&|()]/.test(command[i - 1]))) {
-			const nl = command.indexOf("\n", i + 1);
+			const nl = findNewlineBounded(command, i + 1, command.length);
 			i = nl === -1 ? command.length : nl - 1;
 			continue;
 		}

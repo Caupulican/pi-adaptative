@@ -373,17 +373,26 @@ function citedEvidenceIds(state: AccountContext["state"]): string[] {
 
 const PATH_CHAR = /[A-Za-z0-9_./\\-]/;
 
-function boundedOccurrences(text: string, token: string): Array<{ start: number; end: number }> {
+function boundedOccurrences(
+	text: string,
+	token: string,
+): Array<{ start: number; end: number; relativePrefixed: boolean }> {
 	if (!token) return [];
-	const spans: Array<{ start: number; end: number }> = [];
+	const spans: Array<{ start: number; end: number; relativePrefixed: boolean }> = [];
 	let from = 0;
 	while (from <= text.length - token.length) {
 		const idx = text.indexOf(token, from);
 		if (idx === -1) break;
-		const before = idx === 0 ? "" : text[idx - 1]!;
 		const after = idx + token.length >= text.length ? "" : text[idx + token.length]!;
-		if ((!before || !PATH_CHAR.test(before)) && (!after || !PATH_CHAR.test(after))) {
-			spans.push({ start: idx, end: idx + token.length });
+		if (!after || !PATH_CHAR.test(after)) {
+			let start = idx;
+			while (start >= 2 && text[start - 2] === "." && text[start - 1] === "/") {
+				start -= 2;
+			}
+			const before = start === 0 ? "" : text[start - 1]!;
+			if (!before || !PATH_CHAR.test(before)) {
+				spans.push({ start, end: idx + token.length, relativePrefixed: start < idx });
+			}
 		}
 		from = idx + 1;
 	}
@@ -416,7 +425,11 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 	for (const [suffix, owner] of suffixOwners) {
 		const resolvedOwner = byNormalized.has(suffix) ? suffix : owner;
 		for (const span of boundedOccurrences(target, suffix)) {
-			candidates.push({ ...span, normalized: resolvedOwner });
+			candidates.push({
+				start: span.start,
+				end: span.end,
+				normalized: span.relativePrefixed ? (byNormalized.has(suffix) ? suffix : null) : resolvedOwner,
+			});
 		}
 	}
 	candidates.sort((a, b) => b.end - b.start - (a.end - a.start) || a.start - b.start);

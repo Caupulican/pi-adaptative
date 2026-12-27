@@ -96,6 +96,7 @@ export function provePushReceipt(
 export interface TagProofObservation {
 	readonly tag: string;
 	readonly commitSha: string;
+	readonly objectSha?: string;
 }
 
 export interface PublishProofObservation {
@@ -118,17 +119,28 @@ export function proveTagReceipt(input: {
 	readonly reportedTag?: string;
 	readonly tagError?: string;
 	readonly expectedTargetSha?: string;
+	readonly expectedObjectSha?: string;
 	readonly observation?: TagProofObservation;
-}): SideEffectReceipt<{ tag: string; targetSha: string }> {
+}): SideEffectReceipt<{ tag: string; targetSha: string; objectSha?: string }> {
 	if (input.tagError) return { state: "failed", error: input.tagError };
 	if (!input.reportedTag) return { state: "failed", error: "Missing tag" };
 	if (!input.expectedTargetSha) return { state: "failed", error: "tag_target_unspecified" };
 	if (!input.observation) return { state: "failed", error: "tag_proof_unavailable" };
 	if (input.observation.tag !== input.reportedTag) return { state: "failed", error: "tag_name_mismatch" };
+	if (input.expectedObjectSha && input.observation.objectSha !== input.expectedObjectSha) {
+		return { state: "failed", error: "tag_object_mismatch" };
+	}
 	if (!input.observation.commitSha || input.observation.commitSha !== input.expectedTargetSha) {
 		return { state: "failed", error: "tag_commit_mismatch" };
 	}
-	return { state: "proven", detail: { tag: input.observation.tag, targetSha: input.observation.commitSha } };
+	return {
+		state: "proven",
+		detail: {
+			tag: input.observation.tag,
+			targetSha: input.observation.commitSha,
+			...(input.observation.objectSha ? { objectSha: input.observation.objectSha } : {}),
+		},
+	};
 }
 
 export function provePublishReceipt(input: {
@@ -354,14 +366,17 @@ function execFileText(repoRoot: string, args: readonly string[]): string {
 	}).replace(/\n$/, "");
 }
 
-function peeledTagSha(listed: string, name: string): string {
+function parseRemoteTagShas(listed: string, name: string): { objectSha: string; commitSha: string } {
+	const ref = `refs/tags/${name}`;
 	const lines = listed
 		.split(/\r?\n/u)
 		.map((line) => line.trim())
 		.filter((line) => line.length > 0);
-	const peeled = lines.find((line) => line.endsWith(`refs/tags/${name}^{}`));
-	const exact = lines.find((line) => line.endsWith(`refs/tags/${name}`));
-	return ((peeled ?? exact)?.split(/\s+/u)[0] ?? "").trim();
+	const peeled = lines.find((line) => line.endsWith(`\t${ref}^{}`));
+	const exact = lines.find((line) => line.endsWith(`\t${ref}`));
+	const objectSha = (exact?.split(/\s+/u)[0] ?? "").trim();
+	const commitSha = ((peeled ?? exact)?.split(/\s+/u)[0] ?? "").trim();
+	return { objectSha, commitSha };
 }
 
 export interface DeliveryGitExecutor {
@@ -376,12 +391,17 @@ export interface DeliveryGitExecutor {
 		signal: AbortSignal | undefined,
 		targetSha: string,
 		beforeWrite?: () => void,
-	): Promise<{ tag: string; targetSha?: string } | undefined>;
+	): Promise<{ tag: string; targetSha?: string; objectSha?: string } | undefined>;
 	pushTag?(
-		request: { readonly remote: string; readonly name: string; readonly expectedSha: string },
+		request: {
+			readonly remote: string;
+			readonly name: string;
+			readonly expectedSha: string;
+			readonly expectedObjectSha?: string;
+		},
 		signal?: AbortSignal,
 		beforeWrite?: () => void,
-	): Promise<{ remote: string; tag: string; observedSha: string } | undefined>;
+	): Promise<{ remote: string; tag: string; observedSha: string; observedObjectSha?: string } | undefined>;
 	proveDelivery?(query: DeliveryProofQuery, signal?: AbortSignal): Promise<DeliveryProofObservation>;
 	proveTag?(tag: string, signal?: AbortSignal): Promise<TagProofObservation>;
 	certifyOwnedCandidate?(paths: readonly string[], signal?: AbortSignal): Promise<ApprovedCandidateTree>;
@@ -607,26 +627,30 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			await requireCleanHead(sha, signal);
 			assertVerifiedWorktree();
 			await gitText(deliveryRoot, ["tag", "-m", tagName, tagName, sha], { signal });
-			const commitSha = await gitText(deliveryRoot, ["rev-parse", `${tagName}^{}`], { signal });
+			const objectSha = await gitText(deliveryRoot, ["rev-parse", `refs/tags/${tagName}`], { signal });
+			const commitSha = await gitText(deliveryRoot, ["rev-parse", `${objectSha}^{}`], { signal });
 			if (commitSha !== sha) throw new Error("tag_commit_mismatch");
-			return { tag: tagName, targetSha: commitSha };
+			return { tag: tagName, targetSha: commitSha, objectSha };
 		},
 		async pushTag(request, signal, beforeWrite) {
 			assertVerifiedWorktree();
 			const name = typeof request?.name === "string" ? request.name.trim() : "";
 			const remote = typeof request?.remote === "string" ? request.remote : "";
 			const expectedSha = typeof request?.expectedSha === "string" ? request.expectedSha : "";
+			const expectedObject =
+				typeof request?.expectedObjectSha === "string" ? request.expectedObjectSha.trim() || undefined : undefined;
 			if (!name) throw new Error("tag_name_required");
 			if (!remote) throw new Error("tag_push_upstream_unavailable");
 			const ref = `refs/tags/${name}`;
 			const object = await gitText(deliveryRoot, ["rev-parse", ref], { signal });
 			const commit = await gitText(deliveryRoot, ["rev-parse", `${object}^{}`], { signal });
+			if (expectedObject && object !== expectedObject) throw new Error("tag_object_mismatch");
 			if (commit !== expectedSha) throw new Error("tag_commit_mismatch");
 			beforeWrite?.();
 			assertVerifiedWorktree();
 			const objectNow = await gitText(deliveryRoot, ["rev-parse", ref], { signal });
 			const commitNow = await gitText(deliveryRoot, ["rev-parse", `${objectNow}^{}`], { signal });
-			if (objectNow !== object) throw new CandidateChangedBeforeDispatch("tag_object_mismatch");
+			if (objectNow !== (expectedObject ?? object)) throw new CandidateChangedBeforeDispatch("tag_object_mismatch");
 			if (commitNow !== expectedSha) throw new CandidateChangedBeforeDispatch("tag_commit_mismatch");
 			assertVerifiedWorktree();
 			await gitText(deliveryRoot, ["push", remote, `${objectNow}:${ref}`], { signal, network: true });
@@ -634,9 +658,10 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 				signal,
 				network: true,
 			});
-			const observedSha = peeledTagSha(listed, name);
+			const { objectSha: observedObjectSha, commitSha: observedSha } = parseRemoteTagShas(listed, name);
+			if (!observedObjectSha || observedObjectSha !== objectNow) throw new Error("tag_push_object_mismatch");
 			if (!observedSha || observedSha !== expectedSha) throw new Error("tag_push_sha_mismatch");
-			return { remote, tag: name, observedSha };
+			return { remote, tag: name, observedSha, observedObjectSha };
 		},
 		async proveDelivery(query, signal) {
 			assertVerifiedWorktree();
@@ -672,7 +697,9 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		},
 		async proveTag(tag, signal) {
 			assertVerifiedWorktree();
-			return { tag, commitSha: await gitText(deliveryRoot, ["rev-parse", `${tag}^{}`], { signal }) };
+			const objectSha = await gitText(deliveryRoot, ["rev-parse", `refs/tags/${tag}`], { signal });
+			const commitSha = await gitText(deliveryRoot, ["rev-parse", `${objectSha}^{}`], { signal });
+			return { tag, commitSha, objectSha };
 		},
 	};
 }

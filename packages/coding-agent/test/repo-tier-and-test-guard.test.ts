@@ -1054,6 +1054,9 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"git -c alias.diagnose='!git commit -n' diagnose",
 			"git -c alias.bugreport='!git commit -n' bugreport",
 			"git -c alias.hook='!git commit -n' hook",
+			"git -c alias.send-email='!git commit -n' send-email",
+			"git -c alias.difftool='!git commit -n' difftool",
+			"git -c alias.mergetool='!git commit -n' mergetool",
 			'env -S "-i git commit -n -m x"',
 			"env -S \"env 'A=x\\\\'' git commit -n\"",
 		]) {
@@ -1100,6 +1103,11 @@ describe("repo-tier base-directory rules and owner grants", () => {
 				`if true; then X=${extHost.replace(/\\/g, "/")}; fi; rm "\${X:-/tmp/safe}"`,
 				`X=${extHost.replace(/\\/g, "/")}; printf -v X %s ${extHost.replace(/\\/g, "/")}; rm -f "\${X:-/tmp/safe}"`,
 				`X=${extHost.replace(/\\/g, "/")}; read X; rm -f "\${X:-/tmp/safe}"`,
+				'X=/tmp/safe; read -a X; rm -f "$X"',
+				'X=/tmp/safe; read -aX; rm -f "$X"',
+				'REPLY=/tmp/safe; read -r; rm -f "$REPLY"',
+				`X=${extHost.replace(/\\/g, "/")}; unset -f X; rm -f "\${X:-/tmp/safe}"`,
+				`X=${extHost.replace(/\\/g, "/")}; unset -v -f X; rm -f "\${X:-/tmp/safe}"`,
 				`X=${extHost.replace(/\\/g, "/")}; declare X; rm -f "\${X:-/tmp/safe}"`,
 				`if cd ${extHost.replace(/\\/g, "/")}; then rm rel; fi`,
 				`if true; then cd ${extHost.replace(/\\/g, "/")}; fi; rm rel`,
@@ -1111,6 +1119,9 @@ describe("repo-tier base-directory rules and owner grants", () => {
 				).toContain("destructive.fs");
 			}
 			expect(classify(`X=${extHost.replace(/\\/g, "/")}; unset X; rm -f "\${X:-/tmp/safe}"`, repoCwd)).toEqual([]);
+			expect(classify(`X=${extHost.replace(/\\/g, "/")}; unset -f -v X; rm -f "\${X:-/tmp/safe}"`, repoCwd)).toEqual(
+				[],
+			);
 			if (trySymlink(extSub, repoLink, "dir")) {
 				for (const linkCmd of [
 					`rm ${repoLink.replace(/\\/g, "/")}/foo`,
@@ -1226,6 +1237,25 @@ describe("repo-tier base-directory rules and owner grants", () => {
 				{ getRepoTier: () => "personal", getCwd: () => cwd },
 				"bash",
 				{ command: splitLimitCmd },
+				cwd,
+				() => collectEdgeGrants([], EDGE_CLASSES),
+			)?.block,
+		).toBe(true);
+
+		const posixQuote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
+		let deepInlineCmd = "rm -f /etc/passwd";
+		for (let i = 0; i < 7; i++) deepInlineCmd = `sh -c ${posixQuote(deepInlineCmd)}`;
+		expect(classify(deepInlineCmd)).toContainEqual({
+			class: "settings.authority",
+			operation: "rm -f /etc/passwd",
+			reason: "nested depth exceeded (Tier 1)",
+			ungrantable: true,
+		});
+		expect(
+			enforceRepoTierBoundary(
+				{ getRepoTier: () => "personal", getCwd: () => cwd },
+				"bash",
+				{ command: deepInlineCmd },
 				cwd,
 				() => collectEdgeGrants([], EDGE_CLASSES),
 			)?.block,

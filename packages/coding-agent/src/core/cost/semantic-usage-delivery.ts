@@ -71,7 +71,6 @@ import {
 	sameIdentity,
 } from "./session-ledger-port.ts";
 import { type SemanticUsageReport, semanticUsageReportOf } from "./usage-records.ts";
-
 /** Why a receipt stays owed: the write or read it waits on, or the lifetime of the owner it outlived. */
 export type SemanticUsagePendingReason =
 	| "deferred_first_reply"
@@ -79,7 +78,6 @@ export type SemanticUsagePendingReason =
 	| "ledger_unverified"
 	| "foreign_binding"
 	| "disposed";
-
 /**
  * What became of one paid response's usage. Only `physically_recorded` confirms the spend in the session's ledger;
  * `durably_pending` keeps the receipt retained in this session's journal until its identical row is confirmed;
@@ -99,7 +97,6 @@ export type SemanticUsageOutcome =
 				| "not_retained";
 			readonly cause: string;
 	  };
-
 /** The held reports that the ledger may not carry yet. Readers exclude report ids their ledger already holds. */
 export interface SemanticUsageProjection {
 	/** Changes whenever the held set or the live identity binding changes, so a memoized reader can tell its totals are stale. */
@@ -111,13 +108,10 @@ export interface SemanticUsageProjection {
 	/** Overflow history spend counts live; it has no durable copy for reopen. */
 	readonly overflow?: { readonly usage: Usage; readonly reports: number };
 }
-
 export type SpendCounts = (spend: { readonly provider: string; readonly model: string }) => boolean;
 export type { SemanticOperationSpending };
-
 /** What a discard does with a candidate's own file: removed, kept as evidence, or none (the candidate owns no file). */
 export type DiscardDisposition = "removed" | "kept" | "none";
-
 export interface SemanticUsageSnapshot {
 	/** Dispatched requests whose measured usage is still unknown. Never counted as zero-cost reports. */
 	readonly unresolved: number;
@@ -130,7 +124,6 @@ export interface SemanticUsageSnapshot {
 	/** Pending journals of other session identities beside this session file: evidence, never charged here. */
 	readonly unmatched: readonly string[];
 }
-
 export interface MaintenanceUsageLease extends SystemOneUsageLease {
 	/** Recheck the captured session after callback-bearing admission work. */
 	assertCurrent(): void;
@@ -138,7 +131,6 @@ export interface MaintenanceUsageLease extends SystemOneUsageLease {
 	beginRequest(request: UnresolvedUsageRequest): void;
 	cancelUndispatchedRequest(requestId: string): void;
 }
-
 /** One session's usage owner: the reviewer's sink, admission's confirmation, and the session's pending journal. */
 export interface SessionSemanticUsageDelivery extends SystemOneUsageSink {
 	captureOrigin(): AccountingOrigin;
@@ -172,7 +164,6 @@ export interface SessionSemanticUsageDelivery extends SystemOneUsageSink {
 	/** Attempts one last delivery, then releases the timers and listeners. The sidecar keeps what is not confirmed. */
 	dispose(): void;
 }
-
 interface HeldReceipt {
 	readonly payload: TypeSafeUsageReceipt;
 	readonly report: SemanticUsageReport;
@@ -184,7 +175,6 @@ interface HeldReceipt {
 	readonly canonicalConfirmed?: true;
 	retainFailure?: JournalFailure;
 }
-
 type CanonicalStep =
 	| { readonly kind: "persisted" }
 	| {
@@ -193,14 +183,11 @@ type CanonicalStep =
 			readonly cause: string;
 	  }
 	| { readonly kind: "conflict"; readonly cause: string };
-
 /** The result of one retention attempt: retained, refused, or a different payload already stands for the identity. */
 type RetainOutcome = "retained" | "conflict" | "failed";
-
 /** The journal operations whose success or failure is tracked on its own: each recovers and warns independently. */
 type JournalOperation = "read" | "retain" | "remove" | "quarantine" | "reconcile" | "ledger" | "overflow";
 type WriteOperation = "retain" | "remove";
-
 const RETRY_MIN_MS = 1_000;
 const RETRY_MAX_MS = 60_000;
 const SUMMARY_OBSERVE_INTERVAL_MS = 30_000;
@@ -209,7 +196,6 @@ const UNMATCHED_NAMES_IN_WARNING = 2;
 // The fact only: the remedy (the journal keeps the report until a new session manager reads the file) is in PENDING_SUFFIX,
 // so a held cause carried in a bounded status line is never cut in the middle of its remedy.
 const UNCERTAIN_LEDGER_CAUSE = "Session persistence state is uncertain after a failed write";
-
 /** The noun a usage warning names: a System One review's receipt, or a history summary's spend report. */
 function usageSubject(route: SystemOneUsageRoute | undefined): string {
 	if (route === "compaction") return "A compaction usage report";
@@ -219,7 +205,6 @@ function usageSubject(route: SystemOneUsageRoute | undefined): string {
 	if (route === "routine_intake") return "A routine intake usage report";
 	return route === "history_summary" ? "A history summary usage report" : "A System One usage receipt";
 }
-
 /** Plain code-unit order: the same on every host, unlike a locale-sensitive comparison. */
 function compareCodeUnits(left: string, right: string): number {
 	return left < right ? -1 : left > right ? 1 : 0;
@@ -242,7 +227,6 @@ const PENDING_SUFFIX: Record<SemanticUsagePendingReason, string> = {
 	foreign_binding: "it is kept in its session journal",
 	disposed: "it is kept in its session journal",
 };
-
 function standingEntry(record: JournalRecord): HeldReceipt {
 	return {
 		payload: record.payload,
@@ -254,14 +238,12 @@ function standingEntry(record: JournalRecord): HeldReceipt {
 		...(record.canonicalConfirmed === true ? { canonicalConfirmed: true as const } : {}),
 	};
 }
-
 function unretained(
 	cause: string,
 	reason: Extract<SemanticUsageOutcome, { kind: "unretained" }>["reason"] = "storage_refused",
 ): SemanticUsageOutcome {
 	return { kind: "unretained", reason, cause };
 }
-
 /** Leases hand their unused slots back through this, so the owner's reservation count stays exact. */
 interface LeaseOwner {
 	assertCurrent(identity: SemanticUsageLedgerIdentity): void;
@@ -270,7 +252,6 @@ interface LeaseOwner {
 	recordLease(identity: SemanticUsageLedgerIdentity, receipt: TypeSafeUsageReceipt): SemanticUsageOutcome;
 	returnSlots(count: number, route: SystemOneUsageRoute | undefined): void;
 }
-
 class SemanticUsageLease implements MaintenanceUsageLease {
 	private readonly owner: LeaseOwner;
 	private readonly identity: SemanticUsageLedgerIdentity;
@@ -281,7 +262,6 @@ class SemanticUsageLease implements MaintenanceUsageLease {
 	private admitting = false;
 	private readonly requests = new Set<string>();
 	private readonly cancelledRequests = new Set<string>();
-
 	constructor(
 		owner: LeaseOwner,
 		identity: SemanticUsageLedgerIdentity,
@@ -295,7 +275,6 @@ class SemanticUsageLease implements MaintenanceUsageLease {
 		this.route = route;
 		this.origin = Object.freeze(origin);
 	}
-
 	beginRequest(request: UnresolvedUsageRequest, phase?: "dispatched"): void {
 		if (this.released || this.admitting || this.unused < 1 || this.requests.has(request.requestId))
 			throw new SystemOneUsageRefusal("No reserved usage slot is available for this request");
@@ -318,12 +297,10 @@ class SemanticUsageLease implements MaintenanceUsageLease {
 		}
 		this.requests.add(request.requestId);
 	}
-
 	assertCurrent(): void {
 		if (this.released) throw new SystemOneUsageRefusal("The usage lease has ended");
 		this.owner.assertCurrent(this.identity);
 	}
-
 	cancelUndispatchedRequest(requestId: string): void {
 		if (this.cancelledRequests.has(requestId)) return;
 		if (this.released || !this.requests.has(requestId))
@@ -332,7 +309,6 @@ class SemanticUsageLease implements MaintenanceUsageLease {
 		this.requests.delete(requestId);
 		this.cancelledRequests.add(requestId);
 	}
-
 	record(receipt: TypeSafeUsageReceipt): SystemOneUsageOutcome {
 		if (this.released && !this.requests.has(receipt.receiptId)) {
 			return { kind: "unretained", cause: "the usage lease was released before its response was recorded" };
@@ -347,7 +323,6 @@ class SemanticUsageLease implements MaintenanceUsageLease {
 			origin: this.origin,
 		});
 	}
-
 	release(): void {
 		if (this.released) return;
 		this.released = true;
@@ -355,10 +330,8 @@ class SemanticUsageLease implements MaintenanceUsageLease {
 		this.unused = 0;
 	}
 }
-
 /** Live journals only. Several managers can briefly own the same file during session replacement. */
 const journalOwners = new Set<SemanticUsageDelivery>();
-
 /** Retains each paid receipt until its identical ledger row is confirmed. Retry uses the session clock. */
 class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner {
 	private readonly capture: () => AccountingOrigin;
@@ -410,7 +383,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 	private discardRouted = false;
 	private deferredHandoff: ((disposition: DiscardDisposition) => void) | undefined;
 	private overflow: { usage: Usage; reports: number } | undefined;
-
 	constructor(
 		ledger: SemanticUsageLedgerPort,
 		timers: TimerPort,
@@ -456,23 +428,18 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		if (this.bound.persisted) this.runReconcile();
 		if (this.boundSlot) journalOwners.add(this);
 	}
-
 	get disposed(): boolean {
 		return this.isDisposed;
 	}
-
 	summarySpendIdentity(): SemanticUsageLedgerIdentity {
 		return captureSummarySpendIdentity(this.ledger, this.bound, this.isDisposed);
 	}
-
 	captureOrigin(): AccountingOrigin {
 		return Object.freeze({ ...this.capture() });
 	}
-
 	begin(route?: SystemOneUsageRoute, origin = this.captureOrigin()): SystemOneUsageLease {
 		return this.reserveResponses(SYSTEM_ONE_RESPONSES_PER_EVALUATION, route, origin);
 	}
-
 	beginMaintenance(
 		route: CompletionUsageRoute,
 		maxResponses: number,
@@ -480,7 +447,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 	): MaintenanceUsageLease {
 		return this.reserveResponses(maxResponses, route, origin);
 	}
-
 	private reserveResponses(
 		maxResponses: number,
 		route: SystemOneUsageRoute | undefined,
@@ -528,25 +494,21 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		if (route === "history_summary") this.historyReserved += maxResponses;
 		return new SemanticUsageLease(this, identity, maxResponses, normalized, route);
 	}
-
 	returnSlots(count: number, route: SystemOneUsageRoute | undefined): void {
 		this.reserved -= count;
 		if (route === "history_summary") this.historyReserved -= count;
 	}
-
 	private get obligations(): number {
 		let count = this.held.size;
 		for (const id of this.unresolved.keys()) if (!this.held.has(id)) count++;
 		return count;
 	}
-
 	private get historyObligations(): number {
 		const ids = new Set<string>();
 		for (const [id, entry] of this.held) if (entry.payload.route === "history_summary") ids.add(id);
 		for (const [id, request] of this.unresolved) if (request.route === "history_summary") ids.add(id);
 		return ids.size;
 	}
-
 	beginRequest(identity: SemanticUsageLedgerIdentity, request: UnresolvedUsageRequest, phase?: "dispatched"): void {
 		const reservation = parseUnresolvedUsageRequest(request);
 		if (
@@ -604,7 +566,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		}
 		this.syncObserveTimer();
 	}
-
 	assertCurrent(identity: SemanticUsageLedgerIdentity): void {
 		if (
 			this.isDisposed ||
@@ -615,7 +576,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		)
 			throw new SystemOneUsageRefusal("Request usage identity is invalid or no longer active");
 	}
-
 	cancelUndispatchedRequest(identity: SemanticUsageLedgerIdentity, requestId: string): void {
 		if (!sameIdentity(identity, this.bound))
 			throw new SystemOneUsageRefusal("No matching request reservation can be retired");
@@ -630,7 +590,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		this.undispatchedRequests.add(requestId);
 		this.retireUndispatchedRequest(requestId);
 	}
-
 	private retireUndispatchedRequest(requestId: string): void {
 		const request = this.unresolved.get(requestId);
 		if (!request || !this.undispatchedRequests.has(requestId)) return;
@@ -671,14 +630,12 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		this.undispatchedRequests.delete(requestId);
 		this.clearUnresolved(requestId);
 	}
-
 	hasUsageReceipt(requestId: string): boolean {
 		return (
 			!this.unresolved.has(requestId) &&
 			(this.held.has(requestId) || this.ledger.findCanonical(requestId) !== undefined)
 		);
 	}
-
 	reportUnresolvedRequest(requestId: string, memoryOnly = false): void {
 		if (!this.unresolved.has(requestId) || this.warnedRequests.has(requestId)) return;
 		this.warnedRequests.add(requestId);
@@ -690,7 +647,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			// A host diagnostic callback cannot discard a retained accounting obligation.
 		}
 	}
-
 	/**
 	 * Already paid, so it is recorded through the System One path (retention, canonical row, subject-named warnings) while the
 	 * journal has room. The bounds are the System One ones, combined: held, plus reserved, plus this report must fit the record
@@ -712,7 +668,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		}
 		this.recordLease(this.bound, receipt);
 	}
-
 	recordMaintenanceUsage(component: UsageComponent, route: MaintenanceUsageRoute, origin?: AccountingOrigin): void {
 		if (origin !== undefined && origin.sessionId !== this.bound.sessionId)
 			throw new MaintenanceUsageRetentionError("Maintenance usage origin belongs to a different session");
@@ -732,7 +687,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		if (outcome.kind === "unretained")
 			throw new MaintenanceUsageRetentionError(`Maintenance usage could not be retained: ${outcome.cause}`);
 	}
-
 	private historyReceipt(usage: Usage, call: HistoryUsageCall): TypeSafeUsageReceipt {
 		return {
 			...priceCompletedUsage(call.provider, call.model, usage),
@@ -744,7 +698,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			...(call.origin ? { origin: { ...call.origin } } : {}),
 		};
 	}
-
 	/**
 	 * A summary that finishes after its session ended. No live owner counts it, so the spend is kept in the session journal alone,
 	 * for the next session manager that opens the file. Without a journal copy it is warned as unretained.
@@ -775,7 +728,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			"history_summary",
 		);
 	}
-
 	/** The one bounded live sum of paid spend the journal had no room for; the warning says it is not durable. */
 	private keepOverflow(usage: Usage): void {
 		if (this.overflow === undefined) this.overflow = { usage: structuredClone(usage), reports: 1 };
@@ -789,7 +741,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			`${usageSubject("history_summary")} could not be retained (${HISTORY_OVERFLOW_CAUSE}); its spend is counted in this session's live total only and is lost when the session is reopened.`,
 		);
 	}
-
 	recordLease(identity: SemanticUsageLedgerIdentity, receipt: TypeSafeUsageReceipt): SemanticUsageOutcome {
 		let outcome: SemanticUsageOutcome;
 		try {
@@ -806,7 +757,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		if (outcome.kind !== "physically_recorded" && !isBuffered) this.warnUnrecorded(outcome, receipt.route);
 		return outcome;
 	}
-
 	confirm(receipt: TypeSafeUsageReceipt): SemanticUsageOutcome {
 		try {
 			return this.confirmReceipt(receipt);
@@ -814,7 +764,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			return this.unexpectedOutcome(receipt.receiptId, error);
 		}
 	}
-
 	pendingProjection(): SemanticUsageProjection {
 		this.syncRetiredUndispatched();
 		const matches = sameIdentity(this.ledger.identity(), this.bound);
@@ -843,7 +792,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			...(matches && this.overflow ? { overflow: this.overflow } : {}),
 		};
 	}
-
 	spending(operationPrefix: string, operationId: string, counts?: SpendCounts): SemanticOperationSpending {
 		if (!operationPrefix || !operationId.startsWith(operationPrefix))
 			throw new SystemOneUsageRefusal("Spending projection requires an operation within its explicit prefix");
@@ -900,12 +848,10 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		if (!Number.isFinite(totalUsd) || !Number.isFinite(operationUsd)) unresolved = true;
 		return { totalUsd, operationUsd, unresolved };
 	}
-
 	subscribeSpending(listener: () => void): () => void {
 		this.spendingListeners.add(listener);
 		return () => this.spendingListeners.delete(listener);
 	}
-
 	private notifySpending(): void {
 		for (const listener of this.spendingListeners) {
 			try {
@@ -915,7 +861,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			}
 		}
 	}
-
 	snapshot(): SemanticUsageSnapshot {
 		let retained = 0;
 		for (const entry of this.held.values()) if (entry.retained) retained += 1;
@@ -927,7 +872,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			unmatched: this.unmatched,
 		};
 	}
-
 	bindDiagnostics(warn: (message: string) => void): void {
 		this.warnSink = warn;
 		for (const message of this.bufferedWarnings.splice(0)) warn(message);
@@ -941,12 +885,10 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			);
 		}
 	}
-
 	/** Stops routing this owner's warnings once they are taken: a late one is held by the owner, never shown at an unrelated flush. */
 	detachDiagnostics(): void {
 		this.warnSink = undefined;
 	}
-
 	/**
 	 * Routes this owner's warnings, its dispose handoff included, to `warn`: the session is being discarded and no subscriber will
 	 * attach to it. The handoff waits for the runtime's file decision (finishDiscard), so it names the decided disposition.
@@ -955,14 +897,12 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		this.discardRouted = true;
 		this.bindDiagnostics(warn);
 	}
-
 	/** Produces a routed discard's handoff now that the runtime has decided its file. The owner must already be disposed. */
 	emitDiscardHandoff(disposition: DiscardDisposition): void {
 		const handoff = this.deferredHandoff;
 		this.deferredHandoff = undefined;
 		handoff?.(disposition);
 	}
-
 	dispose(): void {
 		if (this.isDisposed) return;
 		try {
@@ -1013,7 +953,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		if (this.discardRouted) this.deferredHandoff = handoff;
 		else handoff("none");
 	}
-
 	private confirmReceipt(receipt: TypeSafeUsageReceipt): SemanticUsageOutcome {
 		const known = this.held.get(receipt.receiptId);
 		if (known) return this.deliverKnown(receipt, known);
@@ -1037,7 +976,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			"not_retained",
 		);
 	}
-
 	private recordReceipt(identity: SemanticUsageLedgerIdentity, receipt: TypeSafeUsageReceipt): SemanticUsageOutcome {
 		const request = this.unresolved.get(receipt.receiptId);
 		if (request && !requestMatchesReceipt(request, receipt)) return this.conflict(receipt);
@@ -1103,13 +1041,11 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		this.revision += 1;
 		return this.deliverHeld(receipt.receiptId, entry);
 	}
-
 	/** A receipt already held under its identity: the same payload is the same obligation; a different payload is evidence. */
 	private deliverKnown(receipt: TypeSafeUsageReceipt, known: HeldReceipt): SemanticUsageOutcome {
 		if (!samePayload(known.payload, receipt)) return this.conflict(receipt);
 		return this.deliverHeld(receipt.receiptId, known);
 	}
-
 	/** A late response whose session identity has changed: retained to its own identity's journal only, never delivered here. */
 	private recordForeign(slot: JournalSlot, record: JournalRecord): SemanticUsageOutcome {
 		const outcome: JournalStandingOutcome = {};
@@ -1136,7 +1072,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			cause: "the session identity changed before this usage was recorded; it stays with its original session file",
 		};
 	}
-
 	/**
 	 * Canonical delivery for a held entry: retain first when the journal can write, then the ledger step (always), then
 	 * release the held record once its identical row is read back.
@@ -1173,7 +1108,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		}
 		return this.pendingOutcome(entry, step.reason, step.cause);
 	}
-
 	/**
 	 * Retention is one journal write. While the sidecar is unread, its retain operation is failing, or the journal is full,
 	 * it is not attempted per response (each attempt can block on a locked file): the entry stays held, and the retry retains
@@ -1190,7 +1124,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		}
 		return this.retain(entry, slot);
 	}
-
 	/** One ledger step: the existing canonical row, or one append, then the physical read-back of that row. */
 	private canonicalStep(report: SemanticUsageReport): CanonicalStep {
 		const pending = (
@@ -1240,7 +1173,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		if (this.fenceCause !== undefined) return pending("ledger_uncertain", this.fenceCause);
 		return pending("deferred_first_reply", "the usage row is buffered until the first reply is written");
 	}
-
 	/** Append-only delivery for a session that writes no file: there is no sidecar and no physical row to confirm. */
 	private appendInMemory(report: SemanticUsageReport): SemanticUsageOutcome {
 		if (this.isDisposed) return { kind: "unretained", reason: "storage_refused", cause: "the session has ended" };
@@ -1259,7 +1191,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			return { kind: "unretained", reason: "storage_refused", cause: causeOf(error) };
 		}
 	}
-
 	private retain(entry: HeldReceipt, slot: JournalSlot): RetainOutcome {
 		const summarySpendPending =
 			entry.summarySpendPending ?? (entry.payload.summaryAccounting !== undefined ? true : undefined);
@@ -1288,7 +1219,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		entry.retainFailure = undefined;
 		return "retained";
 	}
-
 	private pendingOutcome(entry: HeldReceipt, reason: SemanticUsagePendingReason, cause: string): SemanticUsageOutcome {
 		if (entry.retained) return { kind: "durably_pending", reason, cause };
 		// No journal at all (a persisted session whose id fails the kernel's session id rule): the ledger row decides, and only a pending
@@ -1297,7 +1227,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		const failure = entry.retainFailure ?? { reason: "storage_refused", cause: "retention was not attempted" };
 		return unretained(boundedCause(`${cause}; the report is not retained: ${failure.cause}`), failure.reason);
 	}
-
 	/**
 	 * The row is confirmed, so the held record is released now. Its journal copy is removed when the journal can write;
 	 * until then it is a confirmed row's stale copy, counted as evidence and never as pending or not retained.
@@ -1311,7 +1240,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		this.clearUnresolved(reportId);
 		if (this.removeReady) this.retireCopy(slot, reportId, entry.payload);
 	}
-
 	private clearUnresolved(reportId: string): void {
 		const changed = this.unresolved.delete(reportId);
 		this.undispatchedRequests.delete(reportId);
@@ -1322,7 +1250,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			this.notifySpending();
 		}
 	}
-
 	private retireCopy(slot: JournalSlot, reportId: string, payload: TypeSafeUsageReceipt): void {
 		const change: JournalChange =
 			payload.summaryAccounting !== undefined
@@ -1342,7 +1269,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			);
 		}
 	}
-
 	/** Retries stale copies in order; after a failed removal the rest wait, so a failing journal is not written per copy. */
 	private removeStaleCopies(slot: JournalSlot): void {
 		let attempted = false;
@@ -1352,7 +1278,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			this.retireCopy(slot, reportId, payload);
 		}
 	}
-
 	/**
 	 * A canonical row that differs from the held payload: the held payload is evidence and its own journal copy is removed;
 	 * a different record standing in the journal for this identity is adopted, so its own delivery continues.
@@ -1365,13 +1290,11 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		this.revision += 1;
 		this.warnConflict(cause);
 	}
-
 	private conflict(receipt: TypeSafeUsageReceipt): SemanticUsageOutcome {
 		this.keepConflict(receipt, undefined);
 		this.warnConflict(RECEIPT_CONFLICT_CAUSE);
 		return { kind: "unretained", reason: "conflict", cause: RECEIPT_CONFLICT_CAUSE };
 	}
-
 	/**
 	 * Writes one conflicting payload as evidence in the same journal write that removes the held record it contradicts (only
 	 * its own copy: the held payload's journal record). Reports the standing record of another payload, if one holds the identity.
@@ -1411,7 +1334,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			return { written: false };
 		}
 	}
-
 	/** Locked writes recover only that operation; quarantine requires re-retaining the other held copies. */
 	private writeJournal(
 		operation: WriteOperation,
@@ -1433,7 +1355,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		);
 		this.evidenceMoved(keep);
 	}
-
 	/** The moved-aside copies went with the evidence: held records are retained again, and stale copies are simply gone. */
 	private evidenceMoved(keep: HeldReceipt | undefined): void {
 		this.baselineUncertain = true;
@@ -1446,7 +1367,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		this.staleCopies.clear();
 		this.scheduleReconcile();
 	}
-
 	/** Classifies one failed write. A capacity refusal holds further writes for the pass; any other failure marks that operation not ready and arms the retry. */
 	private failJournal(operation: WriteOperation, error: unknown): JournalFailure {
 		const failure = classifyJournalFailure(error);
@@ -1472,7 +1392,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		this.scheduleRetry();
 		return failure;
 	}
-
 	/** Other identities' sidecars beside this session file: unmatched evidence, listed once and never charged here. */
 	private listUnmatched(slot: JournalSlot): void {
 		let names: string[];
@@ -1492,7 +1411,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			`${names.length} pending usage journal(s) from another session identity are kept as evidence and are not charged to this session: ${listed}${more}.`,
 		);
 	}
-
 	/**
 	 * Adopts a validated journal. A held newcomer whose identity the journal holds with another payload is evidence first
 	 * (written beside the journal's record); a failed evidence write leaves the sidecar unadopted until a retry. Returns false then.
@@ -1521,7 +1439,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		this.syncObserveTimer();
 		return true;
 	}
-
 	/** A physically proven summary is replayed only against the meter's standing reservation. */
 	private confirmedSummaryReceipt(
 		request: UnresolvedUsageRequest | undefined,
@@ -1537,7 +1454,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		}
 		return { kind: "physically_recorded", scope: "ledger" };
 	}
-
 	private retireMeterCancelled(receiptId: string): void {
 		const oldest = this.meterCancelledRequests.values().next().value;
 		if (this.meterCancelledRequests.size >= SEMANTIC_USAGE_JOURNAL_MAX_RECORDS && oldest !== undefined)
@@ -1545,12 +1461,10 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		this.meterCancelledRequests.add(receiptId);
 		this.clearUnresolved(receiptId);
 	}
-
 	private syncRetiredUndispatched(): void {
 		if (!this.boundSlot || this.isDisposed || !sameIdentity(this.bound, this.ledger.identity())) return;
 		for (const id of retiredUndispatchedRequestIds(this.boundSlot, this.unresolved)) this.retireMeterCancelled(id);
 	}
-
 	/** Recover a crash between canonical persistence and removal of pre-dispatch uncertainty. */
 	private reconcileUnresolved(): void {
 		const slot = this.boundSlot;
@@ -1573,7 +1487,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			if (this.removeReady) this.retireCopy(slot, id, receipt);
 		}
 	}
-
 	private load(slot: JournalSlot): void {
 		try {
 			if (!this.adoptDocument(readJournal(slot))) return;
@@ -1592,7 +1505,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			);
 		}
 	}
-
 	/**
 	 * Corrupt content is moved aside under the lock. The change re-reads the file there: a valid journal found by then is kept
 	 * and adopted, never removed; a journal that was moved aside leaves nothing to keep.
@@ -1623,7 +1535,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			);
 		}
 	}
-
 	/** Probes retention with one write that keeps the content; a success recovers the retain operation only. */
 	private probe(slot: JournalSlot): void {
 		try {
@@ -1636,7 +1547,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			);
 		}
 	}
-
 	/**
 	 * One pass: the sidecar is read or probed as needed, then every held receipt goes through the ledger step. Journal
 	 * writes are skipped while their operation is not ready, so a failing journal is not written per receipt.
@@ -1681,12 +1591,10 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		}
 		this.syncObserveTimer();
 	}
-
 	private clearTimer(handle: unknown): undefined {
 		if (handle !== undefined) this.timers.clearTimeout(handle);
 		return undefined;
 	}
-
 	private syncObserveTimer(): void {
 		if (!this.boundSlot || this.isDisposed || !hasSummaryUnresolvedCandidate(this.unresolved)) {
 			this.observeTimer = this.clearTimer(this.observeTimer);
@@ -1700,7 +1608,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			this.syncObserveTimer();
 		}, SUMMARY_OBSERVE_INTERVAL_MS);
 	}
-
 	/** A scheduled or constructor pass never throws out of its callback: an unexpected failure is reported and retried. */
 	private runReconcile(): void {
 		try {
@@ -1714,7 +1621,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			);
 		}
 	}
-
 	private scheduleMutationIdleReconcile(): void {
 		if (!this.ledger.whenMutationIdle) this.scheduleRetry();
 		else if (!this.mutationIdleWaiting && !this.isDisposed) {
@@ -1730,7 +1636,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			);
 		}
 	}
-
 	/** Event-driven wake-up after a persisted batch. While a backoff retry is armed, storage is failing: the timer resumes the work. */
 	private scheduleReconcile(): void {
 		if (this.reconcileQueued || this.isDisposed || this.retryTimer !== undefined) return;
@@ -1741,7 +1646,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			if (!this.isDisposed && this.retryTimer === undefined) this.runReconcile();
 		});
 	}
-
 	/**
 	 * Backoff for failed journal operations only: one alarm at a time on the `semantic-usage` port, from 1 s doubling to 60 s.
 	 * The port's default alarm is unreferenced, so a pending retry never holds a one-shot process open.
@@ -1756,7 +1660,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			if (!this.isDisposed) this.runReconcile();
 		}, delay);
 	}
-
 	/** An unexpected failure is an unconfirmed obligation: typed, retried, and never thrown into a caller. */
 	private unexpectedOutcome(reportId: string, error: unknown): SemanticUsageOutcome {
 		this.scheduleRetry();
@@ -1766,7 +1669,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			? this.pendingOutcome(entry, "ledger_uncertain", cause)
 			: { kind: "unretained", reason: "storage_refused", cause };
 	}
-
 	private warnUnrecorded(outcome: SemanticUsageOutcome, route?: SystemOneUsageRoute): void {
 		if (outcome.kind === "physically_recorded") return;
 		const subject = usageSubject(route);
@@ -1781,13 +1683,11 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			`${subject} could not be retained (${outcome.cause}); its spend is not in this session's usage record.`,
 		);
 	}
-
 	private warnConflict(cause: string): void {
 		this.warn(
 			`A System One usage receipt conflicts with a recorded report of the same identity (${cause}); its payload is kept as evidence.`,
 		);
 	}
-
 	/** Warn once for each held usage route affected by the failed write. Its own pending outcome reports the current receipt. */
 	private noteLedgerFence(steppingId?: string): void {
 		if (this.fenceCause !== undefined) return;
@@ -1804,7 +1704,6 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			);
 		}
 	}
-
 	/** A retry-driven message: emitted once per distinct text per operation until that operation succeeds again. */
 	private warnOnce(operation: JournalOperation, message: string): void {
 		const warned = this.warnedByOperation.get(operation) ?? new Set<string>();
@@ -1813,11 +1712,9 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		this.warnedByOperation.set(operation, warned);
 		this.warn(message);
 	}
-
 	private operationRecovered(operation: JournalOperation): void {
 		this.warnedByOperation.delete(operation);
 	}
-
 	private warn(message: string): void {
 		if (this.warnSink) return void this.warnSink(message);
 		// Before diagnostics are bound, the first warnings are kept and the rest are counted; bind reports the count.
@@ -1825,9 +1722,7 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		else this.droppedWarnings += 1;
 	}
 }
-
 const deliveries = new WeakMap<SessionManager, SemanticUsageDelivery>();
-
 /** A fresh owner recovers the disposed session's journal and inherits its retry clock. */
 export function sessionSemanticUsageOf(manager: SessionManager, timers?: TimerPort): SessionSemanticUsageDelivery {
 	const existing = deliveries.get(manager);
@@ -1841,20 +1736,16 @@ export function sessionSemanticUsageOf(manager: SessionManager, timers?: TimerPo
 	deliveries.set(manager, delivery);
 	return delivery;
 }
-
 /** Each discard step addresses only the existing owner. Final reconciliation precedes the file decision. */
 export function disposeDiscardedSessionUsage(manager: SessionManager): void {
 	deliveries.get(manager)?.dispose();
 }
-
 export function finishDiscardedSessionUsage(manager: SessionManager, disposition: DiscardDisposition): void {
 	deliveries.get(manager)?.emitDiscardHandoff(disposition);
 }
-
 export function releaseDiscardedSessionUsage(manager: SessionManager): void {
 	deliveries.get(manager)?.detachDiagnostics();
 }
-
 export function routeDiscardedSessionUsage(manager: SessionManager, warn: (message: string) => void): void {
 	deliveries.get(manager)?.routeDiscardedWarnings(warn);
 }

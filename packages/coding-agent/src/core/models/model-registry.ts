@@ -853,7 +853,20 @@ export class ModelRegistry implements ModelRegistryContract {
 		const nextRegisteredProviders = new Map(this.registeredProviders);
 		nextRegisteredProviders.set(providerName, mergedConfig);
 		const computed = this.computeModels(nextRegisteredProviders);
-		const priorPositions = token ? this.snapshotProviderPositions(providerName) : undefined;
+		const existingPositions = existing ? this.snapshotProviderPositions(providerName) : undefined;
+		const priorPositions = token ? (existingPositions ?? this.snapshotProviderPositions(providerName)) : undefined;
+		const keepApi =
+			existingPositions &&
+			migratedConfig.streamSimple === undefined &&
+			existing?.streamSimple !== undefined &&
+			mergedConfig.api === existing.api;
+		const keepOAuth = existingPositions && migratedConfig.oauth === undefined && existing?.oauth !== undefined;
+		const preservedPositions = existingPositions
+			? {
+					apiPositions: keepApi ? existingPositions.apiPositions : new Map(),
+					oauthPositions: keepOAuth ? existingPositions.oauthPositions : new Map(),
+				}
+			: undefined;
 		if (existing) {
 			// Reapply the whole registration over disk, including headers a replacement no longer supplies.
 			const { requests, headers } = computed.base.config;
@@ -865,14 +878,23 @@ export class ModelRegistry implements ModelRegistryContract {
 			for (const { id } of existing.models ?? []) restore(id);
 			for (const id of Object.keys(existing.modelOverrides ?? {})) restore(id);
 		}
-		this.applyProviderRequestConfig(providerName, mergedConfig);
+		this.applyProviderRequestConfig(providerName, mergedConfig, preservedPositions);
 		this.registeredProviders = nextRegisteredProviders;
+		const priorGen = this.getProviderGeneration(providerName);
+		const appliedGen = this.bumpProviderGeneration(providerName);
 		if (token && priorPositions) {
-			this.providerTxStack.record(providerName, token, priorPositions, existing, migratedConfig);
+			this.providerTxStack.record(
+				providerName,
+				token,
+				priorPositions,
+				existing,
+				migratedConfig,
+				priorGen,
+				appliedGen,
+			);
 		} else {
 			this.providerTxStack.clearProvider(providerName);
 		}
-		this.bumpProviderGeneration(providerName);
 		this.publishModels(computed);
 	}
 
@@ -986,6 +1008,7 @@ export class ModelRegistry implements ModelRegistryContract {
 		const eligible: Array<{
 			name: string;
 			existing: ProviderConfigInput;
+			priorGen: number;
 			positions: ProviderPositionSnapshot | undefined;
 		}> = [];
 		const seen = new Set<string>();
@@ -994,20 +1017,18 @@ export class ModelRegistry implements ModelRegistryContract {
 			const existing = this.registeredProviders.get(name);
 			if (!existing) continue;
 			seen.add(name);
-			eligible.push({
-				name,
-				existing,
-				positions: token ? this.snapshotProviderPositions(name) : undefined,
-			});
+			const positions = token ? this.snapshotProviderPositions(name) : undefined;
+			eligible.push({ name, existing, priorGen: generation, positions });
 		}
 		// Phase 2: record and remove all eligible providers after every snapshot is captured.
 		const removed: string[] = [];
-		for (const { name, existing, positions } of eligible) {
-			if (token && positions) this.providerTxStack.record(name, token, positions, existing, undefined);
-			else this.providerTxStack.clearProvider(name);
+		for (const { name, existing, priorGen, positions } of eligible) {
 			this.registeredProviders.delete(name);
 			this.unregisterProviderIntegrations(name);
-			this.bumpProviderGeneration(name);
+			const appliedGen = this.bumpProviderGeneration(name);
+			if (token && positions)
+				this.providerTxStack.record(name, token, positions, existing, undefined, priorGen, appliedGen);
+			else this.providerTxStack.clearProvider(name);
 			removed.push(name);
 		}
 		if (removed.length > 0) this.rebuildRequestConfigsAndModels();
@@ -1018,18 +1039,19 @@ export class ModelRegistry implements ModelRegistryContract {
 	rollbackProviderTransaction(token: symbol): void {
 		const restores = this.providerTxStack.rollback(token);
 		if (restores.length === 0) return;
-		for (const { name, restore } of restores) {
+		for (const { name, restore, wasTop } of restores) {
 			const current = this.registeredProviders.get(name);
-			const livePositions = current && restore.config ? this.snapshotProviderPositions(name) : undefined;
+			const livePositions = !wasTop && current && restore.config ? this.snapshotProviderPositions(name) : undefined;
 			const sameApi =
 				livePositions !== undefined &&
 				current?.api === restore.config?.api &&
 				current?.streamSimple === restore.config?.streamSimple;
 			const sameOAuth = livePositions !== undefined && current?.oauth === restore.config?.oauth;
-			this.applyRestoredProvider(name, restore.config, {
-				apiPositions: sameApi ? livePositions!.apiPositions : restore.apiPositions,
-				oauthPositions: sameOAuth ? livePositions!.oauthPositions : restore.oauthPositions,
-			});
+			const [apiPositions, oauthPositions] = [
+				sameApi ? livePositions!.apiPositions : restore.apiPositions,
+				sameOAuth ? livePositions!.oauthPositions : restore.oauthPositions,
+			];
+			this.applyRestoredProvider(name, restore.config, { apiPositions, oauthPositions }, restore.generation);
 		}
 		this.rebuildRequestConfigsAndModels();
 	}
@@ -1052,6 +1074,7 @@ export class ModelRegistry implements ModelRegistryContract {
 		name: string,
 		config: ProviderConfigInput | undefined,
 		positions?: ProviderPositionSnapshot,
+		restoredGeneration?: number,
 	): void {
 		this.unregisterProviderIntegrations(name);
 		if (config === undefined) this.registeredProviders.delete(name);
@@ -1060,7 +1083,10 @@ export class ModelRegistry implements ModelRegistryContract {
 			this.registeredProviders.set(name, cloned);
 			this.registerProviderIntegrations(name, cloned, positions);
 		}
-		this.bumpProviderGeneration(name);
+		if (restoredGeneration !== undefined) {
+			if (restoredGeneration === 0) this.providerGenerations.delete(name);
+			else this.providerGenerations.set(name, restoredGeneration);
+		} else this.bumpProviderGeneration(name);
 	}
 
 	private snapshotProviderPositions(providerName: string): ProviderPositionSnapshot {
@@ -1098,7 +1124,7 @@ export class ModelRegistry implements ModelRegistryContract {
 		// Register OAuth provider if provided
 		if (config.oauth) {
 			this.oauthIntegrationProviders.add(providerName);
-			if (positions)
+			if (positions && positions.oauthPositions.size > 0)
 				registerOAuthProviderAt({ ...config.oauth, id: providerName }, source, positions.oauthPositions);
 			else {
 				unregisterOAuthProviders(source);
@@ -1113,7 +1139,8 @@ export class ModelRegistry implements ModelRegistryContract {
 					streamSimple(model, context, options as SimpleStreamOptions),
 				streamSimple,
 			};
-			if (positions) registerApiProviderAt(provider, source, positions.apiPositions);
+			if (positions && positions.apiPositions.size > 0)
+				registerApiProviderAt(provider, source, positions.apiPositions);
 			else {
 				unregisterApiProviders(source);
 				registerApiProvider(provider, source);
@@ -1121,8 +1148,12 @@ export class ModelRegistry implements ModelRegistryContract {
 		}
 	}
 
-	private applyProviderRequestConfig(providerName: string, config: ProviderConfigInput): void {
-		this.registerProviderIntegrations(providerName, config);
+	private applyProviderRequestConfig(
+		providerName: string,
+		config: ProviderConfigInput,
+		positions?: ProviderPositionSnapshot,
+	): void {
+		this.registerProviderIntegrations(providerName, config, positions);
 		this.storeProviderRequestConfig(providerName, config);
 		for (const { id, headers } of config.models ?? []) this.storeModelHeaders(providerName, id, headers);
 	}

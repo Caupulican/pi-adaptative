@@ -80,7 +80,13 @@ export interface DeliverySideEffects {
 	readonly commit?: SideEffectReceipt<CommitReceipt>;
 	readonly push?: SideEffectReceipt<PushReceipt>;
 	readonly deploy?: readonly SideEffectReceipt<DeployReceipt>[];
-	readonly tag?: SideEffectReceipt<{ tag: string; targetSha?: string }>;
+	readonly tag?: SideEffectReceipt<{ tag: string; targetSha?: string; objectSha?: string }>;
+	readonly tag_push?: SideEffectReceipt<{
+		remote: string;
+		tag: string;
+		observedSha: string;
+		observedObjectSha?: string;
+	}>;
 	readonly publish?: SideEffectReceipt<PublishReceipt>;
 	readonly github_release?: SideEffectReceipt<GithubReleaseReceipt>;
 }

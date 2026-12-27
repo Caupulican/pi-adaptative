@@ -83,21 +83,30 @@ export function compileRulesFromText(text: string, sourcePath: string): Semantic
 	const lines = scanText.split("\n"),
 		rules: SemanticRule[] = [];
 	let currentPhase: RulePhase = "mutation";
-	let openFence: { char: string; len: number; maxIndent: number } | undefined;
+	let openFence: { char: string; len: number; maxIndent: number; minContainerIndent: number } | undefined;
 	let containerIndent = 0;
 	for (let i = 0; i < lines.length; i++) {
 		const raw = lines[i]!;
 		if (openFence) {
-			const closeMatch = /^( *)(`{3,}|~{3,})[ \t]*$/.exec(raw);
 			if (
-				closeMatch &&
-				closeMatch[1]!.length <= openFence.maxIndent &&
-				closeMatch[2]![0] === openFence.char &&
-				closeMatch[2]!.length >= openFence.len
+				openFence.minContainerIndent > 0 &&
+				raw.trim().length > 0 &&
+				/^ */.exec(raw)![0].length < openFence.minContainerIndent
 			) {
 				openFence = undefined;
+				containerIndent = 0;
+			} else {
+				const closeMatch = /^( *)(`{3,}|~{3,})[ \t]*$/.exec(raw);
+				if (
+					closeMatch &&
+					closeMatch[1]!.length <= openFence.maxIndent &&
+					closeMatch[2]![0] === openFence.char &&
+					closeMatch[2]!.length >= openFence.len
+				) {
+					openFence = undefined;
+				}
+				continue;
 			}
-			continue;
 		}
 		if (raw.trim().length > 0) {
 			const leadingSpaces = /^ */.exec(raw)![0].length;
@@ -117,7 +126,12 @@ export function compileRulesFromText(text: string, sourcePath: string): Semantic
 			const markerText = openMatch[2]!;
 			const info = fenceTarget.slice(openMatch[0].length);
 			if (markerText[0] !== "`" || !info.includes("`")) {
-				openFence = { char: markerText[0]!, len: markerText.length, maxIndent: containerIndent + 3 };
+				openFence = {
+					char: markerText[0]!,
+					len: markerText.length,
+					maxIndent: containerIndent + 3,
+					minContainerIndent: containerIndent,
+				};
 				continue;
 			}
 		}

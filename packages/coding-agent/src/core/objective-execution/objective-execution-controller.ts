@@ -1924,7 +1924,9 @@ export class ObjectiveExecutionController {
 			return result.deliveryBundle;
 		}
 		const runtime = await this.deps.runtime.reconcileObjective(objectiveId);
-		return this.buildBundle(objectiveId, unsuccessfulDeliveryStatus(result.status), runtime);
+		return this.buildBundle(objectiveId, unsuccessfulDeliveryStatus(result.status), runtime, {
+			reasonCodes: result.reasonCodes,
+		});
 	}
 	private runSpecialistWorkerExecution(
 		runtime: TaskRuntimeProjection,

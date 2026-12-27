@@ -16,6 +16,7 @@ import {
 	type AttemptRuntimeState,
 	type TaskRuntimeProjection,
 	terminalAttemptStatus,
+	terminalTaskStatus,
 } from "../orchestration/task-runtime-state.ts";
 import { ObjectiveExecutionInterruptedError } from "./current-objective-execution.ts";
 import type { DeliveryTerminalStatus } from "./delivery-bundle.ts";
@@ -238,7 +239,7 @@ function hasNonTerminalWork(snapshot: TaskRuntimeProjection, obligation: Obligat
 	}
 	const taskId = durableTaskId ?? obligation.taskId;
 	const taskStatus = snapshot.tasks[taskId]?.task.status;
-	return taskStatus === "pending" || taskStatus === "ready" || taskStatus === "running";
+	return taskStatus !== undefined && !terminalTaskStatus(taskStatus);
 }
 
 function rebindExpiredAttempt(
@@ -247,34 +248,51 @@ function rebindExpiredAttempt(
 ): PendingResponsibilityCheck | undefined {
 	let expiredIds: string[] | undefined;
 	let sharedTaskId: string | null | undefined;
+	let widenTaskId: string | undefined;
 	for (const attempt of Object.values(snapshot.attempts)) {
-		if (
-			attempt.status === "expired" &&
-			attempt.result === undefined &&
-			attemptMatchesObligation(attempt, obligation)
-		) {
+		if (!attemptMatchesObligation(attempt, obligation)) continue;
+		if (attempt.status === "expired" && attempt.result === undefined) {
 			if (!expiredIds) expiredIds = [];
 			expiredIds.push(attempt.attemptId);
 			if (sharedTaskId === undefined) sharedTaskId = attempt.taskId || null;
 			else if (sharedTaskId !== attempt.taskId) sharedTaskId = null;
+		} else if (
+			obligation.attemptId === attempt.attemptId &&
+			(attempt.status === "partial" || attempt.status === "blocked") &&
+			(obligation.durableTaskId || attempt.taskId)
+		) {
+			widenTaskId = obligation.durableTaskId ?? attempt.taskId;
 		}
 	}
-	if (!expiredIds) return undefined;
+	if (!expiredIds && widenTaskId === undefined) return undefined;
 	const nextPreAttemptIds = new Set(obligation.preAttemptIds);
-	let clearAttemptId = false;
-	for (const id of expiredIds) {
+	let clearAttemptId = widenTaskId !== undefined;
+	for (const id of expiredIds ?? []) {
 		nextPreAttemptIds.add(id);
 		if (obligation.attemptId === id) clearAttemptId = true;
 	}
 	const { attemptId: _dropped, ...rest } = obligation;
+	const nextDurableTaskId =
+		obligation.durableTaskId ?? widenTaskId ?? (typeof sharedTaskId === "string" ? sharedTaskId : undefined);
 	return {
 		...rest,
 		...(!clearAttemptId && obligation.attemptId !== undefined ? { attemptId: obligation.attemptId } : {}),
-		...(obligation.durableTaskId === undefined && typeof sharedTaskId === "string"
-			? { durableTaskId: sharedTaskId }
-			: {}),
+		...(nextDurableTaskId !== undefined ? { durableTaskId: nextDurableTaskId } : {}),
 		preAttemptIds: nextPreAttemptIds,
 	};
+}
+
+function isCancelledBeforeLeaseOrStart(attempt: AttemptRuntimeState): boolean {
+	return (
+		attempt.status === "cancelled" &&
+		attempt.result === undefined &&
+		attempt.lease === undefined &&
+		attempt.executionStartedAt === undefined &&
+		attempt.firstStartedAt === undefined &&
+		attempt.checkpointIds.length === 0 &&
+		attempt.usageAccounting === undefined &&
+		(attempt.parentWrites === undefined || Object.keys(attempt.parentWrites).length === 0)
+	);
 }
 
 export function hasMatchingAttemptForObligation(
@@ -288,7 +306,19 @@ export function isDurablyCancelledBeforeStart(
 	snapshot: TaskRuntimeProjection,
 	obligation: PendingResponsibilityCheck,
 ): boolean {
-	if (hasMatchingAttemptForObligation(snapshot, obligation)) return false;
+	if (hasNonTerminalWork(snapshot, obligation)) return false;
+	const matching = Object.values(snapshot.attempts).filter((attempt) => attemptMatchesObligation(attempt, obligation));
+	if (matching.length > 0) {
+		if (!matching.every(isCancelledBeforeLeaseOrStart)) return false;
+		if (obligation.durableTaskId) {
+			const related = Object.values(snapshot.attempts).filter(
+				(attempt) =>
+					!obligation.preAttemptIds.has(attempt.attemptId) && attempt.taskId === obligation.durableTaskId,
+			);
+			if (!related.every(isCancelledBeforeLeaseOrStart)) return false;
+		}
+		return true;
+	}
 	if (obligation.explicitlyRefused === true) return true;
 	if (obligation.durableTaskId) {
 		const task = snapshot.tasks[obligation.durableTaskId];
@@ -551,6 +581,7 @@ export function unsuccessfulDeliveryStatus(
 	switch (status) {
 		case "blocked":
 			return "blocked_external";
+		case "incomplete":
 		case "cancelled":
 		case "budget_exhausted":
 		case "semantic_gate_unavailable":

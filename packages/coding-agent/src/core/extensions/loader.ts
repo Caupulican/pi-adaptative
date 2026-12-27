@@ -180,6 +180,8 @@ async function loadExtensionModule(
 	return typeof factory !== "function" ? undefined : factory;
 }
 
+export const WORKER_EMPTY_TOOL_GRANT_MESSAGE = "Extension worker grant permits no tools.";
+
 export async function loadExtension(
 	extensionPath: string,
 	cwd: string,
@@ -195,6 +197,9 @@ export async function loadExtension(
 		toolOnly?: readonly string[];
 	},
 ): Promise<{ extension: Extension | null; error: string | null }> {
+	if (opts?.toolOnly !== undefined && opts.toolOnly.length === 0) {
+		return { extension: null, error: WORKER_EMPTY_TOOL_GRANT_MESSAGE };
+	}
 	const resolvedPath = opts?.alreadyResolved
 		? extensionPath
 		: resolvePath(extensionPath, cwd, { normalizeUnicodeSpaces: true });
@@ -323,6 +328,10 @@ export async function loadExtensions(
 			? extPath
 			: resolvePath(extPath, resolvedCwd, { normalizeUnicodeSpaces: true });
 		const toolOnly = normalized.toolOnly;
+		if (toolOnly !== undefined && toolOnly.length === 0) {
+			errors.push({ path: extPath, error: WORKER_EMPTY_TOOL_GRANT_MESSAGE });
+			continue;
+		}
 		const lazyTools = (normalized.lazyTools ?? inferLazyToolsForExtensionPath(resolvedPath))
 			?.filter((tool) => typeof tool.name === "string" && tool.name.trim())
 			// A tool-only load never presents another tool of the file, not even as a lazy placeholder.

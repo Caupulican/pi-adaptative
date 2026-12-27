@@ -20,6 +20,11 @@ import {
 	type SessionAdaptiveRuntimeAttachDeps,
 	type SessionProjectRulesWiringDeps,
 } from "../src/core/agent-session-composition.ts";
+import { compileExecutionCharter } from "../src/core/autonomy/execution-charter.ts";
+import {
+	deliveryCandidateIdentityLost,
+	executeDelivery,
+} from "../src/core/objective-execution/delivery-coordinator.ts";
 import {
 	CandidateChangedBeforeDispatch,
 	createRepoGitDelivery,
@@ -38,6 +43,7 @@ import {
 	createFilePendingResponsibilityStore,
 	dispatchObjectiveRoute,
 	flushPendingResponsibilityObligations,
+	isDurablyCancelledBeforeStart,
 	PENDING_RESPONSIBILITY_MAX_BYTES,
 	type PendingResponsibilityCheck,
 	runPostMutationGuard,
@@ -53,6 +59,7 @@ import {
 	matchesFileScope,
 	scanTemplateCredentials,
 	scopeChangeEvidence,
+	splitRuleFrontmatter,
 	splitUnifiedDiffSections,
 	toProjectRelativePath,
 } from "../src/core/project-rules/rule-evidence-helpers.ts";
@@ -3691,6 +3698,12 @@ it("closes R13-D container-relative fences and R14-D same-line list fence opener
 	expect(compileRulesFromText("- ```inline``` is discouraged", "AGENTS.md").map((r) => r.text)).toEqual([
 		"```inline``` is discouraged",
 	]);
+
+	// R15-D #9a: unclosed list fence ends on nonblank dedent and still extracts the following sibling rule.
+	const unclosedListFence = ["- ~~~md", "  - Never use eval", "- Never use dynamic import"].join("\n");
+	expect(
+		compileRulesFromText(unclosedListFence, "AGENTS.md").map((r) => ({ text: r.text, line: r.source.line })),
+	).toEqual([{ text: "Never use dynamic import", line: 3 }]);
 });
 
 it("closes R13-D and R14-D YAML block scalar header boundaries across indicator orders", () => {
@@ -3706,6 +3719,13 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 		].join("\n");
 		expect(compileRulesFromText(blockScalarHeader, ".pi/rules/block-scalar.md")).toEqual([]);
 	}
+
+	// R15-D #9b: unterminated frontmatter with sequence block scalar keeps scanning past the indented fence.
+	const seqBlockScalarHeader = ["---", "notes:", "  - |2-", "    ```", "    example", "paths:", '  - "src/**"'].join(
+		"\n",
+	);
+	expect(splitRuleFrontmatter(seqBlockScalarHeader)).toMatchObject({ invalidScope: true });
+	expect(compileRulesFromText(seqBlockScalarHeader, ".pi/rules/seq-block-scalar.md")).toEqual([]);
 });
 
 it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution", () => {
@@ -3762,6 +3782,29 @@ it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution"
 	expect(ambiguousResult.failures.some((f) => f.id === "account_suppression_unaccounted:a/my widget.ts")).toBe(true);
 	expect(ambiguousResult.failures.some((f) => f.id === "account_suppression_unaccounted:b/my widget.ts")).toBe(true);
 	expect(ambiguousResult.failures.some((f) => f.id === "account_suppression_unaccounted:c/widget.ts")).toBe(true);
+
+	// R15-D #11: relative ./ prefix reserves the entire mention and never transfers credit to shorter suffixes.
+	const relativeSpacedResult = checkSpacedSuppressions(
+		["src/my widget.ts", "src/widget.ts"],
+		"./src/my widget.ts suppresses an unrelated type warning",
+	);
+	expect(relativeSpacedResult.failures.some((f) => f.id === "account_suppression_unaccounted:src/widget.ts")).toBe(
+		true,
+	);
+	expect(relativeSpacedResult.failures.some((f) => f.id === "account_suppression_unaccounted:src/my widget.ts")).toBe(
+		false,
+	);
+
+	const relativeAmbiguousResult = checkSpacedSuppressions(
+		["a/my widget.ts", "c/widget.ts"],
+		"./my widget.ts suppresses an unrelated type warning",
+	);
+	expect(relativeAmbiguousResult.failures.some((f) => f.id === "account_suppression_unaccounted:a/my widget.ts")).toBe(
+		true,
+	);
+	expect(relativeAmbiguousResult.failures.some((f) => f.id === "account_suppression_unaccounted:c/widget.ts")).toBe(
+		true,
+	);
 });
 
 it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact object swap rejection", async () => {
@@ -3837,6 +3880,48 @@ it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact o
 				}),
 			).rejects.toThrow(CandidateChangedBeforeDispatch);
 			expect(() => runGit(bareRemote, "rev-parse", "--verify", "refs/tags/v-swap-ann")).toThrow();
+
+			// R15-D #6: end-to-end executeDelivery tag+push binds objectSha and keeps tag proven when pushTag fails.
+			for (const [tagName, replaceTag] of [
+				["v-r15-lw", () => runGit(tagRepo, "tag", "-f", "v-r15-lw", tagSha)],
+				["v-r15-ann", () => runGit(tagRepo, "tag", "-f", "-m", "re-annotated", "v-r15-ann", tagSha)],
+			] as const) {
+				let capturedExpectedObjectSha: string | undefined;
+				let originalObjectSha: string | undefined;
+				const charter = compileExecutionCharter({
+					objectiveId: `r15-tag-${tagName}`,
+					initialGrants: { git: { tag_name: tagName, tag_push: true } },
+					admission: {
+						upstream: { remote: "origin", ref: "refs/heads/main" },
+						baselineDirty: false,
+						detached: false,
+					},
+				});
+				const sideEffects = await executeDelivery({
+					charter,
+					git: {
+						...tagDelivery,
+						async pushTag(request, signal, beforeWrite) {
+							capturedExpectedObjectSha = (request as { expectedObjectSha?: string }).expectedObjectSha;
+							originalObjectSha = runGit(tagRepo, "rev-parse", `refs/tags/${tagName}`).trim();
+							replaceTag();
+							return tagDelivery.pushTag!(request, signal, beforeWrite);
+						},
+					},
+					candidateRevision: tagSha,
+					candidateUntrackedPaths: [],
+					attributedPaths: [],
+					worktreeClean: true,
+				});
+				expect(capturedExpectedObjectSha).toBe(originalObjectSha);
+				expect(sideEffects.tag?.state).toBe("proven");
+				expect(sideEffects.tag_push).toMatchObject({
+					state: "failed",
+					error: expect.stringContaining("tag_object_mismatch"),
+				});
+				expect(deliveryCandidateIdentityLost(sideEffects)).toBe(false);
+				expect(() => runGit(bareRemote, "rev-parse", "--verify", `refs/tags/${tagName}`)).toThrow();
+			}
 		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -4294,6 +4379,13 @@ it("closes R14-D postflight sustained drift incomplete return and artifact snaps
 		expect(pfSpy).not.toHaveBeenCalled();
 		expect(evalSpy).toHaveBeenCalledTimes(1);
 
+		// R15-D #10: public runToDelivery preserves incomplete status and postflight_evidence_drift failed gate.
+		const deliveryBundle = await controller.runToDelivery("o-pf-sustained");
+		expect(deliveryBundle).toMatchObject({
+			terminal_status: "incomplete",
+			failed_gates: expect.arrayContaining(["postflight_evidence_drift"]),
+		});
+
 		// _snapshotFingerprint must distinguish artifactId, hash (digest), and sizeBytes changes.
 		const fp = (
 			controller as unknown as {
@@ -4349,5 +4441,136 @@ it("closes R14-D postflight sustained drift incomplete return and artifact snaps
 		).not.toBe(baseFp);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("closes R15-D partial-task settlement and never-started cancellation contracts", async () => {
+	// #4: partial attempt on a blocked task must not retire obligation; successor completion reviews both a.ts and b.ts.
+	const partialOrigin = { objectiveId: "o-part", cycleId: "c-part", executor: "worker" };
+	const partialProj = makeActiveObjectiveProjection("o-part", "Partial settlement");
+	partialProj.tasks = {
+		"durable-part-task": {
+			task: { status: "blocked" },
+			attemptIds: ["att-part-1"],
+		} as unknown as (typeof partialProj.tasks)[string],
+	};
+	partialProj.attempts = {
+		"att-part-1": {
+			attemptId: "att-part-1",
+			taskId: "durable-part-task",
+			status: "partial",
+			dispatch: { objectiveRouteOrigin: partialOrigin },
+			result: { objectiveId: "o-part", artifacts: [{ kind: "file", uri: "a.ts" }] },
+		} as unknown as (typeof partialProj.attempts)[string],
+	};
+	const partialObligation: PendingResponsibilityCheck = {
+		obligationId: "o-part:c-part:worker",
+		objectiveId: "o-part",
+		taskId: "o-part-implement-1",
+		durableTaskId: "durable-part-task",
+		attemptId: "att-part-1",
+		cycleId: "c-part",
+		executor: "worker",
+		responsibility: { statement: "Partial work", targetLocation: "src/part.ts" },
+		preAttemptIds: new Set(),
+		pendingStart: false,
+	};
+	const partialMap = new Map([[partialObligation.obligationId, partialObligation]]);
+	const partialPostMutation = vi.fn(async (_input: { mutatedFile: string }) => ({ unintentionalDuplicate: false }));
+	const partialPorts = {
+		deps: {
+			runtime: { reconcileObjective: async () => partialProj },
+			responsibilityController: {
+				preImplementation: vi.fn(async () => {}),
+				postMutation: partialPostMutation,
+			} as unknown as NonNullable<ObjectiveExecutionControllerDeps["responsibilityController"]>,
+		},
+		pendingResponsibilityChecks: partialMap,
+	};
+	expect(await flushPendingResponsibilityObligations(partialPorts, "o-part", partialProj)).toEqual({
+		unresolvedCount: 1,
+	});
+	expect(partialPostMutation).not.toHaveBeenCalled();
+	expect(partialMap.has(partialObligation.obligationId)).toBe(true);
+
+	partialProj.tasks = {
+		...partialProj.tasks,
+		"durable-part-task": {
+			task: { status: "completed" },
+			attemptIds: ["att-part-1", "att-part-2"],
+		} as unknown as (typeof partialProj.tasks)[string],
+	};
+	partialProj.attempts = {
+		...partialProj.attempts,
+		"att-part-2": {
+			attemptId: "att-part-2",
+			taskId: "durable-part-task",
+			status: "completed",
+			dispatch: { objectiveRouteOrigin: partialOrigin },
+			result: { objectiveId: "o-part", artifacts: [{ kind: "file", uri: "b.ts" }] },
+		} as unknown as (typeof partialProj.attempts)[string],
+	};
+	expect(await flushPendingResponsibilityObligations(partialPorts, "o-part", partialProj)).toEqual({
+		unresolvedCount: 0,
+	});
+	expect(partialPostMutation.mock.calls.map(([input]) => input.mutatedFile).sort()).toEqual(["a.ts", "b.ts"]);
+	expect(partialMap.has(partialObligation.obligationId)).toBe(false);
+
+	// #5: unleased never-started cancelled attempt retires cleanly; started cancelled attempt stays unresolved.
+	const cancelOrigin = { objectiveId: "o-cancel", cycleId: "c-cancel", executor: "worker" };
+	for (const [executionStartedAt, expectedCancelled, expectedUnresolved] of [
+		[undefined, true, 0],
+		["2026-11-26T12:00:01.000Z", false, 1],
+	] as const) {
+		const proj = makeActiveObjectiveProjection("o-cancel", "Cancelled before start");
+		proj.tasks = {
+			"durable-cancel-task": {
+				task: { status: "cancelled" },
+				attemptIds: ["att-cancel"],
+			} as unknown as (typeof proj.tasks)[string],
+		};
+		proj.attempts = {
+			"att-cancel": {
+				attemptId: "att-cancel",
+				taskId: "durable-cancel-task",
+				status: "cancelled",
+				checkpointIds: [],
+				dispatch: { objectiveRouteOrigin: cancelOrigin },
+				...(executionStartedAt ? { executionStartedAt } : {}),
+			} as unknown as (typeof proj.attempts)[string],
+		};
+		const obligation: PendingResponsibilityCheck = {
+			obligationId: "o-cancel:c-cancel:worker",
+			objectiveId: "o-cancel",
+			taskId: "o-cancel-implement-1",
+			durableTaskId: "durable-cancel-task",
+			attemptId: "att-cancel",
+			cycleId: "c-cancel",
+			executor: "worker",
+			responsibility: { statement: "Cancelled work", targetLocation: "src/cancel.ts" },
+			preAttemptIds: new Set(),
+			pendingStart: true,
+		};
+		expect(isDurablyCancelledBeforeStart(proj, obligation)).toBe(expectedCancelled);
+		const map = new Map([[obligation.obligationId, obligation]]);
+		const postMutation = vi.fn(async () => ({ unintentionalDuplicate: false }));
+		expect(
+			await flushPendingResponsibilityObligations(
+				{
+					deps: {
+						runtime: { reconcileObjective: async () => proj },
+						responsibilityController: {
+							preImplementation: vi.fn(async () => {}),
+							postMutation,
+						} as unknown as NonNullable<ObjectiveExecutionControllerDeps["responsibilityController"]>,
+					},
+					pendingResponsibilityChecks: map,
+				},
+				"o-cancel",
+				proj,
+			),
+		).toEqual({ unresolvedCount: expectedUnresolved });
+		expect(postMutation).not.toHaveBeenCalled();
+		expect(map.has(obligation.obligationId)).toBe(!expectedCancelled);
 	}
 });

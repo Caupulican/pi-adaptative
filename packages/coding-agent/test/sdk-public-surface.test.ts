@@ -1,9 +1,15 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { getApiProvider } from "@caupulican/pi-ai/api-registry";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
+import {
+	encodeWorkerExtensionToolGrants,
+	PI_WORKER_EXTENSION_TOOLS_ENV,
+} from "../src/core/execution/worker-extension-grants.ts";
+import { createExtensionRuntime, loadExtension, loadExtensions } from "../src/core/extensions/loader.ts";
+import { ExtensionRunner } from "../src/core/extensions/runner.ts";
 import { DefaultPackageManager } from "../src/core/package-manager.ts";
 import { isGlobalAgentsFile } from "../src/core/resource-loader.ts";
 import { SessionLifecycleOps } from "../src/core/session-lifecycle-ops.ts";
@@ -83,6 +89,8 @@ import {
 	type Tool,
 	WORK_EVIDENCE_CUSTOM_TYPE,
 } from "../src/index.ts";
+import { PI_SESSION_ROLE_ENV } from "../src/kernel/boundary-ports.ts";
+import { createEventBus } from "../src/kernel/event-bus.ts";
 
 const tempDirs: string[] = [];
 
@@ -1876,6 +1884,9 @@ describe("SDK public surface", () => {
 			expect(getApiProvider(apiName)).toBeUndefined();
 			expect(registry.find("mixed-p", "model-a")).toBeUndefined();
 			expect(registry.find("mixed-p", "model-b")?.id).toBe("model-b");
+			expect(registry.getRegisteredProviderConfig("mixed-p")?.api).toBe("openai-completions");
+			expect(registry.getRegisteredProviderConfig("mixed-p")?.streamSimple).toBeUndefined();
+			expect(registry.getRegisteredProviderConfig("mixed-p")?.baseUrl).toBe("http://127.0.0.1:9/b");
 			// Reverse order: surviving txB commits BEFORE earlier txA rolls back.
 			const txC = registry.beginProviderTransaction();
 			registry.registerProviderInTransaction(
@@ -1905,6 +1916,9 @@ describe("SDK public surface", () => {
 			expect(getApiProvider(apiName)).toBeUndefined();
 			expect(registry.find("mixed-p", "model-c")).toBeUndefined();
 			expect(registry.find("mixed-p", "model-d")?.id).toBe("model-d");
+			expect(registry.getRegisteredProviderConfig("mixed-p")?.api).toBe("openai-completions");
+			expect(registry.getRegisteredProviderConfig("mixed-p")?.streamSimple).toBeUndefined();
+			expect(registry.getRegisteredProviderConfig("mixed-p")?.baseUrl).toBe("http://127.0.0.1:9/d");
 		} finally {
 			registry.unregisterProviders(["mixed-p"]);
 		}
@@ -2038,6 +2052,210 @@ describe("SDK public surface", () => {
 			expect(dynRes.error).toBeTruthy();
 		} finally {
 			await loader.dispose();
+		}
+	});
+
+	it("keeps NBSP and ASCII-space extension siblings isolated and refuses empty toolOnly grants before import", async () => {
+		const root = makeTempDir("pi-sdk-ext-nbsp-sibling-");
+		const cwd = join(root, "child");
+		const extDir = join(root, "exts");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(extDir, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const nbspMarker = join(root, "nbsp-loaded.flag");
+		const asciiMarker = join(root, "ascii-loaded.flag");
+		const nbspExt = join(extDir, "ext\u00A0a.ts");
+		const asciiExt = join(extDir, "ext a.ts");
+		const extBody = (marker: string, toolName: string) =>
+			[
+				'import { writeFileSync } from "node:fs";',
+				`writeFileSync(${JSON.stringify(marker)}, "loaded");`,
+				"export default function (pi) {",
+				`  pi.registerTool({ name: ${JSON.stringify(toolName)}, label: "Probe", description: "Probe", parameters: { type: "object", properties: {} }, async execute() { return { content: [], details: {} }; } });`,
+				"}",
+			].join("\n");
+		writeFileSync(nbspExt, extBody(nbspMarker, "granted_probe"));
+		writeFileSync(asciiExt, extBody(asciiMarker, "ungranted_probe"));
+
+		const emptyDirect = await loadExtension(asciiExt, cwd, createEventBus(), createExtensionRuntime(), {
+			toolOnly: [],
+		});
+		expect(emptyDirect.extension).toBeNull();
+		expect(emptyDirect.error).toMatch(/permits no tools/i);
+		const emptyBatch = await loadExtensions([{ path: asciiExt, toolOnly: [] }], cwd, createEventBus());
+		expect(emptyBatch.extensions).toHaveLength(0);
+		expect(emptyBatch.errors[0]?.error).toMatch(/permits no tools/i);
+		expect(existsSync(asciiMarker)).toBe(false);
+
+		const prevRole = process.env[PI_SESSION_ROLE_ENV];
+		const prevGrants = process.env[PI_WORKER_EXTENSION_TOOLS_ENV];
+		process.env[PI_SESSION_ROLE_ENV] = "worker";
+		process.env[PI_WORKER_EXTENSION_TOOLS_ENV] = encodeWorkerExtensionToolGrants([
+			{ tool: "granted_probe", extensionPath: nbspExt },
+		]);
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: SettingsManager.inMemory(),
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		try {
+			const blockedAscii = await loader.loadIsolatedExtension(asciiExt, cwd);
+			expect(blockedAscii.extension).toBeNull();
+			expect(blockedAscii.error).toBeTruthy();
+			expect(existsSync(asciiMarker)).toBe(false);
+
+			const allowedNbsp = await loader.loadIsolatedExtension(nbspExt, cwd);
+			expect(allowedNbsp.error).toBeNull();
+			expect(allowedNbsp.extension?.tools.has("granted_probe")).toBe(true);
+			expect(existsSync(nbspMarker)).toBe(true);
+			expect(existsSync(asciiMarker)).toBe(false);
+		} finally {
+			if (prevRole === undefined) delete process.env[PI_SESSION_ROLE_ENV];
+			else process.env[PI_SESSION_ROLE_ENV] = prevRole;
+			if (prevGrants === undefined) delete process.env[PI_WORKER_EXTENSION_TOOLS_ENV];
+			else process.env[PI_WORKER_EXTENSION_TOOLS_ENV] = prevGrants;
+			await loader.dispose();
+		}
+	});
+
+	it("preserves owner generation across rollback and protects newer replacements during live reload", () => {
+		const root = makeTempDir("pi-sdk-gen-receipt-");
+		const envRef = ["$SDK", "GEN", "RECEIPT", "KEY"].join("_");
+		const registry = ModelRegistry.inMemory(AuthStorage.inMemory());
+		const runtime = createExtensionRuntime();
+		const runner = new ExtensionRunner(
+			[],
+			runtime,
+			root,
+			SessionManager.inMemory(ownerSessionStorageRoots(join(root, "agent")), root),
+			registry,
+		);
+		try {
+			registry.registerProvider("gen-p", {
+				api: "openai-completions",
+				baseUrl: "http://127.0.0.1:9/old",
+				apiKey: envRef,
+				models: [testModelDef("gen-old")],
+			});
+			const baseGen = registry.getProviderGeneration("gen-p");
+			const tx = registry.beginProviderTransaction();
+			expect(registry.unregisterProvidersIfGenerationMatches([{ name: "gen-p", generation: baseGen }], tx)).toEqual([
+				"gen-p",
+			]);
+			expect(registry.find("gen-p", "gen-old")).toBeUndefined();
+			registry.rollbackProviderTransaction(tx);
+			expect(registry.getProviderGeneration("gen-p")).toBe(baseGen);
+			expect(registry.find("gen-p", "gen-old")?.id).toBe("gen-old");
+			expect(registry.unregisterProvidersIfGenerationMatches([{ name: "gen-p", generation: baseGen }])).toEqual([
+				"gen-p",
+			]);
+			expect(registry.find("gen-p", "gen-old")).toBeUndefined();
+
+			// Live reload conditional retirement must preserve a newer external replacement.
+			const initialConfig = {
+				api: "openai-completions" as const,
+				baseUrl: "http://127.0.0.1:9/ext",
+				apiKey: envRef,
+				models: [testModelDef("ext-old")],
+			};
+			registry.registerProvider("live-p", initialConfig);
+			const extGen = registry.getProviderGeneration("live-p");
+			runtime.providerRegistrations.set("live-p", { config: initialConfig, generation: extGen });
+			expect(runner.getRegisteredProviders()).toEqual([{ name: "live-p", generation: extGen }]);
+			registry.registerProvider("live-p", {
+				api: "openai-completions",
+				baseUrl: "http://127.0.0.1:9/newer",
+				apiKey: envRef,
+				models: [testModelDef("ext-newer")],
+			});
+			expect(registry.unregisterProvidersIfGenerationMatches(runner.getRegisteredProviders())).toEqual([]);
+			expect(registry.find("live-p", "ext-newer")?.id).toBe("ext-newer");
+		} finally {
+			registry.unregisterProviders(["gen-p", "live-p"]);
+		}
+	});
+
+	it("preserves reset-before-merge on tx replay and keeps hidden handler order on metadata-only edits", () => {
+		const resetApi = "sdk-reset-replay-api" as Api;
+		const orderApi = "sdk-hidden-order-api" as Api;
+		const envRef = ["$SDK", "ORDER", "REPLAY", "KEY"].join("_");
+		const hits: string[] = [];
+		const makeHandler = (tag: string) =>
+			(() => {
+				hits.push(tag);
+				return {};
+			}) as unknown as NonNullable<Parameters<ModelRegistry["registerProvider"]>[1]["streamSimple"]>;
+		const ctx = { messages: [] } as unknown as Parameters<
+			NonNullable<ReturnType<typeof getApiProvider>>["streamSimple"]
+		>[1];
+		const registry = ModelRegistry.inMemory(AuthStorage.inMemory());
+		try {
+			registry.registerProvider("reset-p", {
+				api: resetApi,
+				streamSimple: makeHandler("base"),
+				baseUrl: "http://127.0.0.1:9/base",
+				apiKey: envRef,
+				models: [testModelDef("base-m")],
+			});
+			const baseGen = registry.getProviderGeneration("reset-p");
+			const txA = registry.beginProviderTransaction();
+			expect(
+				registry.unregisterProvidersIfGenerationMatches([{ name: "reset-p", generation: baseGen }], txA),
+			).toEqual(["reset-p"]);
+			registry.registerProviderInTransaction(
+				"reset-p",
+				{
+					api: "openai-completions",
+					baseUrl: "http://127.0.0.1:9/replaced",
+					apiKey: envRef,
+					models: [testModelDef("replaced-m")],
+				},
+				txA,
+			);
+			registry.commitProviderTransaction(txA);
+			expect(getApiProvider(resetApi)).toBeUndefined();
+
+			const txB = registry.beginProviderTransaction();
+			registry.registerProviderInTransaction("reset-p", { headers: { "x-txb": "1" } }, txB);
+			registry.rollbackProviderTransaction(txB);
+			expect(getApiProvider(resetApi)).toBeUndefined();
+			expect(registry.find("reset-p", "base-m")).toBeUndefined();
+			expect(registry.find("reset-p", "replaced-m")?.id).toBe("replaced-m");
+
+			// Metadata-only edit to hidden source A under B must not promote A above B (live or after rollback).
+			registry.registerProvider("hidden-a", {
+				api: orderApi,
+				streamSimple: makeHandler("A"),
+				baseUrl: "http://127.0.0.1:9/ha",
+				apiKey: envRef,
+				models: [testModelDef("ha-m")],
+			});
+			registry.registerProvider("active-b", {
+				api: orderApi,
+				streamSimple: makeHandler("B"),
+				baseUrl: "http://127.0.0.1:9/ab",
+				apiKey: envRef,
+				models: [testModelDef("ab-m")],
+			});
+			const probe = { api: orderApi } as unknown as Model<Api>;
+			const txMeta = registry.beginProviderTransaction();
+			registry.registerProviderInTransaction("hidden-a", { headers: { "x-meta": "1" } }, txMeta);
+			getApiProvider(orderApi)!.streamSimple(probe, ctx);
+			expect(hits).toEqual(["B"]);
+			registry.rollbackProviderTransaction(txMeta);
+			getApiProvider(orderApi)!.streamSimple(probe, ctx);
+			expect(hits).toEqual(["B", "B"]);
+			registry.unregisterProviders(["active-b"]);
+			getApiProvider(orderApi)!.streamSimple(probe, ctx);
+			expect(hits).toEqual(["B", "B", "A"]);
+		} finally {
+			registry.unregisterProviders(["reset-p", "hidden-a", "active-b"]);
 		}
 	});
 });

@@ -926,7 +926,7 @@ function classifyEffectiveCommand(
 	return ops;
 }
 function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: number): EdgeOperation[] | undefined {
-	if (d > MAX_SHELL_COMPOUND_DEPTH) return undefined;
+	if (d > MAX_SHELL_COMPOUND_DEPTH) return [ungrantable(cmd, "nested depth exceeded (Tier 1)")];
 	const { scratchDirs, budget } = ctx;
 	const stripped = stripPosixHereDocumentBodies(cmd);
 	const tokens = tokenizeShellCommand(stripped.text, "posix", { compound: true });
@@ -959,10 +959,12 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 		const cmdVars = new Map(ts.vars);
 		for (const [k, v] of prefix) applyShellAssignment(k, v, { cwd: ts.cwd, vars: cmdVars }, scratchDirs);
 		const cmdName = commandBasename(seg[0]!);
-		const drop = (name: string) => {
-			if (cmdName !== "unset") ts.vars.set(name, UNKNOWN_VAR);
-			else if (name === "TMPDIR" || name === "CDPATH") ts.vars.set(name, "");
-			else ts.vars.delete(name);
+		let [unsetFn, readVar] = [false, false];
+		const drop = (raw: string) => {
+			const name = raw.replace(/\[.*$/u, "");
+			if (cmdName === "unset" && name !== "TMPDIR" && name !== "CDPATH") ts.vars.delete(name);
+			else ts.vars.set(name, cmdName === "unset" ? "" : UNKNOWN_VAR);
+			if (cmdName === "read") readVar = true;
 			touched?.add(name);
 		};
 		const isDecl = /^(?:export|declare|typeset|local|readonly)$/u.test(cmdName);
@@ -970,20 +972,23 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 			const redecl = /^(?:declare|local|typeset)$/u.test(cmdName);
 			for (let j = 1, end = false; j < seg.length; j++) {
 				const a = seg[j]!;
+				const opt = cmdName === "printf" ? "-v" : cmdName === "read" ? "-a" : "";
 				if (!end && a === "--") end = true;
+				else if (opt && !end && a === opt && seg[j + 1]) drop(seg[++j]!);
+				else if (opt && !end && a.startsWith(opt) && a.length > 2) drop(a.slice(2));
 				else if (cmdName === "printf") {
 					if (end) break;
-					if (a === "-v" && seg[j + 1]) drop(seg[++j]!.replace(/\[.*$/u, ""));
-					else if (a.startsWith("-v") && a.length > 2) drop(a.slice(2).replace(/\[.*$/u, ""));
-				} else if (!end && cmdName === "read" && /^-[adinNptu]$/u.test(a)) j++;
-				else if (!end && a.startsWith("-")) continue;
-				else if (isDecl) {
+				} else if (!end && cmdName === "read" && /^-[dinNptu]$/u.test(a)) j++;
+				else if (!end && a.startsWith("-")) {
+					if (cmdName === "unset") unsetFn = a.includes("v") ? false : a.includes("f") || unsetFn;
+				} else if (isDecl) {
 					const m = SHELL_VAR_ASSIGN_RE.exec(a);
 					if (m && allowUnset) applyShellAssignment(m[1]!, m[2]!, ts, scratchDirs, touched);
 					else if (m || /^[A-Za-z_]\w*\+=/u.test(a)) drop(a.replace(/\+?=.*/su, ""));
 					else if ((redecl || (cmdName === "export" && a === "CDPATH")) && /^[A-Za-z_]\w*$/u.test(a)) drop(a);
-				} else drop(a.replace(/\[.*$/u, ""));
+				} else if (!(cmdName === "unset" && unsetFn)) drop(a);
 			}
+			if (cmdName === "read" && !readVar) drop("REPLY");
 			return;
 		}
 		if (applySetOptions(seg, ts)) return;

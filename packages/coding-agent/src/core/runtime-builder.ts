@@ -2261,7 +2261,7 @@ export class RuntimeBuilder {
 			const previousRunner = this.deps.getExtensionRunner();
 			const snapshot = this._createReloadRuntimeSnapshot();
 			const rebuild = this._extensionRebuildOptions(previousRunner, writer);
-			const previousExtensionProviderNames = previousRunner.getRegisteredProviderNames();
+			const previousExtensionProviders = previousRunner.getRegisteredProviders();
 			const reloadErrors: string[] = [];
 			let newRunner: ExtensionRunner | undefined;
 			let offReloadErrors: (() => void) | undefined;
@@ -2291,7 +2291,7 @@ export class RuntimeBuilder {
 				}
 				// Replace the previous extension-owned provider generation before binding the new one. The
 				// bulk refresh also preserves API/OAuth streams for surviving non-extension providers.
-				this.deps.getModelRegistry().unregisterProviders(previousExtensionProviderNames);
+				this.deps.getModelRegistry().unregisterProvidersIfGenerationMatches(previousExtensionProviders);
 				offReloadErrors = this.buildRuntime({
 					...rebuild,
 					onError: (error) => {

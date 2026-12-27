@@ -261,9 +261,17 @@ export class ExtensionRunner {
 		this.modelRegistry = modelRegistry;
 	}
 
+	/** Provider names and owner generation receipts owned by this extension generation. */
+	getRegisteredProviders(): Array<{ name: string; generation: number }> {
+		return Array.from(this.runtime.providerRegistrations.entries(), ([name, reg]) => ({
+			name,
+			generation: reg.generation ?? this.modelRegistry.getProviderGeneration(name),
+		}));
+	}
+
 	/** Provider names owned by this extension generation, used for atomic reload replacement. */
 	getRegisteredProviderNames(): string[] {
-		return [...this.runtime.providerRegistrations.keys()];
+		return this.getRegisteredProviders().map((entry) => entry.name);
 	}
 
 	bindCore(

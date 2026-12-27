@@ -16,11 +16,13 @@ export interface ProviderPositionSnapshot {
 
 export interface ProviderLayerSnapshot extends ProviderPositionSnapshot {
 	config: ProviderConfigInput | undefined;
+	generation: number;
 }
 
 interface ProviderStackEntry extends ProviderLayerSnapshot {
 	token: symbol;
 	committed?: boolean;
+	reset?: boolean;
 }
 
 function replayProviderConfigs(
@@ -29,7 +31,9 @@ function replayProviderConfigs(
 ): ProviderConfigInput | undefined {
 	let current = baseConfig ? cloneProviderConfigInput(baseConfig) : undefined;
 	for (const entry of entries) {
-		current = entry.config === undefined ? undefined : mergeRegisteredProviderConfig(current, entry.config);
+		if (entry.config === undefined) current = undefined;
+		else if (entry.reset) current = cloneProviderConfigInput(entry.config);
+		else current = mergeRegisteredProviderConfig(current, entry.config);
 	}
 	return current;
 }
@@ -42,7 +46,8 @@ function fieldPositions(
 ): Map<string, number> {
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i]!;
-		if (entry.config === undefined || setsField(entry)) return new Map(entry[field]);
+		if (setsField(entry)) return new Map(entry[field]);
+		if (entry.config === undefined || entry.reset) return new Map();
 	}
 	return new Map(base?.[field]);
 }
@@ -69,6 +74,8 @@ export class ProviderMutationStack {
 		priorPositions: ProviderPositionSnapshot,
 		priorConfig: ProviderConfigInput | undefined,
 		rawConfig: ProviderConfigInput | undefined,
+		priorGen: number,
+		appliedGen: number,
 	): void {
 		let keys = this.txKeys.get(token);
 		if (!keys) {
@@ -78,9 +85,11 @@ export class ProviderMutationStack {
 		keys.add(name);
 		let stack = this.stacks.get(name);
 		let entryConfig = rawConfig ? cloneProviderConfigInput(rawConfig) : undefined;
+		let reset = rawConfig === undefined;
 		if (!stack) {
 			this.bases.set(name, {
 				config: priorConfig ? cloneProviderConfigInput(priorConfig) : undefined,
+				generation: priorGen,
 				apiPositions: new Map(priorPositions.apiPositions),
 				oauthPositions: new Map(priorPositions.oauthPositions),
 			});
@@ -95,6 +104,7 @@ export class ProviderMutationStack {
 			const existingIndex = stack.findIndex((entry) => entry.token === token);
 			if (existingIndex !== -1) {
 				const existingEntry = stack.splice(existingIndex, 1)[0]!;
+				reset = existingEntry.reset || entryConfig === undefined;
 				if (entryConfig !== undefined && existingEntry.config !== undefined) {
 					entryConfig = mergeRegisteredProviderConfig(existingEntry.config, entryConfig);
 				}
@@ -103,6 +113,8 @@ export class ProviderMutationStack {
 		stack.push({
 			token,
 			config: entryConfig,
+			generation: appliedGen,
+			reset,
 			apiPositions: new Map(),
 			oauthPositions: new Map(),
 		});
@@ -132,6 +144,7 @@ export class ProviderMutationStack {
 		const baseConfig = replayProviderConfigs(prevBase?.config, committedSlice);
 		this.bases.set(name, {
 			config: baseConfig ? cloneProviderConfigInput(baseConfig) : undefined,
+			generation: committedSlice.at(-1)!.generation,
 			apiPositions: fieldPositions(
 				committedSlice,
 				prevBase,
@@ -159,8 +172,8 @@ export class ProviderMutationStack {
 		});
 	}
 
-	rollback(token: symbol): Array<{ name: string; restore: ProviderLayerSnapshot }> {
-		const restores: Array<{ name: string; restore: ProviderLayerSnapshot }> = [];
+	rollback(token: symbol): Array<{ name: string; restore: ProviderLayerSnapshot; wasTop: boolean }> {
+		const restores: Array<{ name: string; restore: ProviderLayerSnapshot; wasTop: boolean }> = [];
 		this.forEachTxEntry(token, (name, stack, index) => {
 			const base = this.bases.get(name);
 			const wasTop = index === stack.length - 1;
@@ -170,7 +183,7 @@ export class ProviderMutationStack {
 			if (stack.length === 0) {
 				this.stacks.delete(name);
 				this.bases.delete(name);
-				if (base) restores.push({ name, restore: { ...base, config: afterConfig } });
+				if (base) restores.push({ name, restore: { ...base, config: afterConfig }, wasTop: true });
 				return;
 			}
 			if (wasTop || !isDeepStrictEqual(beforeConfig, afterConfig)) {
@@ -178,6 +191,7 @@ export class ProviderMutationStack {
 					name,
 					restore: {
 						config: afterConfig,
+						generation: stack.at(-1)!.generation,
 						apiPositions: fieldPositions(
 							stack,
 							base,
@@ -186,6 +200,7 @@ export class ProviderMutationStack {
 						),
 						oauthPositions: fieldPositions(stack, base, "oauthPositions", (e) => e.config?.oauth !== undefined),
 					},
+					wasTop,
 				});
 			}
 			this.drainCommittedPrefix(name, stack);

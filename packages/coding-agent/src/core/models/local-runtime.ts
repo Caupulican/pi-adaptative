@@ -54,7 +54,6 @@ import {
 export type { RuntimeCommandResult, RuntimeCommandRunner } from "./runtime-process.ts";
 
 const MAX_OLLAMA_PULL_LINE_CHARS = 64 * 1024 * 1024;
-
 /**
  * Local model runtime manager (local-model-lifecycle-design.md): Ollama first, interface kept
  * runtime-agnostic. Pi SPAWNS the serve process itself with OWNED model storage
@@ -66,15 +65,12 @@ const MAX_OLLAMA_PULL_LINE_CHARS = 64 * 1024 * 1024;
  * module is never exposed as a model-invokable tool; install is GUIDE MODE (exact manual steps,
  * never `curl | sh`); removal is explicit, disclosed, and never automatic.
  */
-
 export type OllamaStoreKind = "pi-owned" | "user" | "external";
-
 export interface OllamaStoreSummary {
 	kind: OllamaStoreKind;
 	path: string;
 	modelCount: number;
 }
-
 export interface LocalRuntimeStatus {
 	binaryPath?: string;
 	binarySource?: "system" | "user" | "pi-owned";
@@ -92,22 +88,18 @@ export interface LocalRuntimeStatus {
 	serverModels: InstalledLocalModel[];
 	serverModelsError?: string;
 }
-
 export interface InstalledLocalModel {
 	name: string;
 	sizeBytes: number;
 	digest?: string;
 }
-
 function requestTimeout(signal?: AbortSignal, ms = 10_000): AbortSignal {
 	const timeout = AbortSignal.timeout(ms);
 	return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
-
 function modelRequestFailure(error: unknown) {
 	return { ok: false as const, error: redactKnownSecrets(error instanceof Error ? error.message : String(error)) };
 }
-
 async function parseOllamaTags(response: Response): Promise<InstalledLocalModel[]> {
 	const { models } = (await response.json()) as { models?: unknown };
 	if (models == null) return [];
@@ -120,14 +112,12 @@ async function parseOllamaTags(response: Response): Promise<InstalledLocalModel[
 			...(typeof model.digest === "string" ? { digest: model.digest } : {}),
 		}));
 }
-
 interface OllamaPsModel {
 	name?: string;
 	model?: string;
 	size?: number;
 	size_vram?: number;
 }
-
 export interface OllamaImportResult {
 	sourceDir: string;
 	targetDir: string;
@@ -138,14 +128,11 @@ export interface OllamaImportResult {
 	blobsSkipped: number;
 	bytesImported: number;
 }
-
 export interface OllamaModelInfo {
 	modelInfo: Record<string, unknown>;
 	capabilities: string[];
 }
-
 export type OllamaModelParameter = string | number | boolean;
-
 /** Current structured `/api/create` contract. Keep raw Modelfile syntax out of callers so managed
  * profiles and context sizing cannot drift from the runtime adapter's supported request shape. */
 export interface OllamaCreateModelInput {
@@ -156,17 +143,13 @@ export interface OllamaCreateModelInput {
 	parser?: string;
 	parameters?: Readonly<Record<string, OllamaModelParameter>>;
 }
-
 /** Pinned ollama release for the managed installer below. Bump here when needed — one constant. */
 export const OLLAMA_PINNED_VERSION = "0.40.13";
-
 export type OllamaAssetKind = "tar-zst" | "tar-gz" | "zip";
-
 export interface OllamaReleaseAsset {
 	name: string;
 	kind: OllamaAssetKind;
 }
-
 /**
  * Maps a platform/arch pair (node's `os.platform()`/`os.arch()`) to the exact ollama release asset
  * name for {@link OLLAMA_PINNED_VERSION} — verified against the real ollama/ollama GitHub release
@@ -190,7 +173,6 @@ export function resolveOllamaAsset(plat: string, architecture: string): OllamaRe
 	}
 	return undefined;
 }
-
 export interface LocalRuntimeDeps {
 	fetchFn?: typeof fetch;
 	spawnFn?: ManagedRuntimeSpawn;
@@ -226,7 +208,6 @@ export interface LocalRuntimeDeps {
 		kind: OllamaAssetKind,
 	) => Promise<{ ok: boolean; error?: string }>;
 }
-
 const DEFAULT_BASE_URL = "http://127.0.0.1:11434";
 const HEALTH_TIMEOUT_MS = 2_000;
 const LOCAL_RUNTIME_COMMAND_TIMEOUT_MS = 15 * 60_000;
@@ -243,12 +224,10 @@ const TRANSFORMERS_SERVER_RELATIVE_PATH = join("runtimes", "hf-transformers-open
 const TRANSFORMERS_PINNED_PACKAGES = ["transformers==5.16.1", "huggingface-hub==1.30.0", "safetensors==0.8.0"];
 const TRANSFORMERS_REQUIRED_MODULES = ["torch", "transformers", "huggingface_hub", "safetensors"];
 const TORCH_PINNED_VERSION = "2.14.0";
-
 /** Registration uses the OpenAI-compatible /v1 endpoint; lifecycle calls use the server root. */
 export function localRuntimeServerUrl(baseUrl: string): string {
 	return baseUrl.replace(/\/(?:v1\/?)?$/, "");
 }
-
 export function normalizeOllamaBaseUrl(baseUrl = DEFAULT_BASE_URL): string {
 	const normalized = localRuntimeServerUrl(baseUrl);
 	try {
@@ -261,16 +240,13 @@ export function normalizeOllamaBaseUrl(baseUrl = DEFAULT_BASE_URL): string {
 		return normalized;
 	}
 }
-
 interface RuntimeStartResult {
 	started: boolean;
 	reason: string;
 }
-
 function cancelledRuntimeStart(): RuntimeStartResult {
 	return { started: false, reason: "start_cancelled" };
 }
-
 async function awaitRuntimeStart(args: {
 	attempts: number;
 	serverUp: () => Promise<boolean>;
@@ -288,7 +264,6 @@ async function awaitRuntimeStart(args: {
 	args.onTimeout();
 	return { started: false, reason: "health_check_timeout" };
 }
-
 function terminateManagedRuntimeProcess(child: ChildProcess): void {
 	void waitForChildProcessWithTermination(child, {
 		signal: AbortSignal.abort(),
@@ -298,24 +273,20 @@ function terminateManagedRuntimeProcess(child: ChildProcess): void {
 		child.unref();
 	});
 }
-
 function isHardlinkFallbackError(error: unknown): boolean {
 	if (typeof error !== "object" || error === null) return false;
 	const code = (error as { code?: unknown }).code;
 	return code === "EXDEV" || code === "EACCES" || code === "EPERM";
 }
-
 const runCommandDefault = createRuntimeCommandRunner({
 	timeoutMs: LOCAL_RUNTIME_COMMAND_TIMEOUT_MS,
 	killGraceMs: LOCAL_RUNTIME_KILL_GRACE_MS,
 });
-
 export function resolveTransformersBaseUrl(modelId: string, baseUrl?: string): string {
 	if (baseUrl !== undefined) return localRuntimeServerUrl(baseUrl);
 	const port = TRANSFORMERS_PORT_BASE + (fnv1aHash32(modelId) % TRANSFORMERS_PORT_SPAN);
 	return `http://127.0.0.1:${port}`;
 }
-
 export class OllamaRuntime {
 	private readonly _agentDir: string;
 	private readonly _baseUrl: string;
@@ -337,7 +308,6 @@ export class OllamaRuntime {
 	private _child: ManagedRuntimeChild | undefined;
 	private _childModelsDir: string | undefined;
 	private _ownsListener = false;
-
 	constructor(args: {
 		agentDir: string;
 		baseUrl?: string;
@@ -369,19 +339,15 @@ export class OllamaRuntime {
 		this._extractArchiveFn =
 			args.deps?.extractArchive ?? ((input, destDir, kind) => this._extractArchive(input, destDir, kind));
 	}
-
 	get lifetime(): AbortSignal {
 		return this._starts.signal;
 	}
-
 	get baseUrl(): string {
 		return this._baseUrl;
 	}
-
 	ownedModelsDir(): string {
 		return agentModelsDir("ollama", this._agentDir);
 	}
-
 	async importVerifiedBlob(args: { file: string; sha256: string; size: number; signal: AbortSignal }): Promise<void> {
 		const assertOwned = () => {
 			args.signal.throwIfAborted();
@@ -423,15 +389,12 @@ export class OllamaRuntime {
 			},
 		});
 	}
-
 	userModelsDir(): string {
 		return join(this._homeDir, ".ollama", "models");
 	}
-
 	private _storeSummary(kind: OllamaStoreKind, path: string): OllamaStoreSummary {
 		return { kind, path, modelCount: this._walkFiles(join(path, "manifests")).length };
 	}
-
 	private _walkFiles(root: string): string[] {
 		if (!this._exists(root)) return [];
 		let entries: Dirent[];
@@ -448,7 +411,6 @@ export class OllamaRuntime {
 		}
 		return files;
 	}
-
 	private _findBinary(): { path: string; source: "system" | "user" | "pi-owned" } | undefined {
 		const binaryName = this._platform() === "win32" ? "ollama.exe" : "ollama";
 		const piOwned = join(agentRuntimesDir("ollama", this._agentDir), "bin", binaryName);
@@ -462,11 +424,9 @@ export class OllamaRuntime {
 		}
 		return undefined;
 	}
-
 	private async _serverUp(): Promise<boolean> {
 		return (await this._serverModels()).up;
 	}
-
 	private async _serverModels(): Promise<{ up: boolean; models: InstalledLocalModel[]; error?: string }> {
 		try {
 			const response = await this._tags(AbortSignal.timeout(HEALTH_TIMEOUT_MS));
@@ -480,7 +440,6 @@ export class OllamaRuntime {
 			return { up: false, models: [] };
 		}
 	}
-
 	private _hasOwnedListener(): boolean {
 		return (
 			this._ownsListener &&
@@ -489,7 +448,6 @@ export class OllamaRuntime {
 			this._child.signalCode === null
 		);
 	}
-
 	private _activeStoreSummary(
 		serverModelCount: number,
 		ownedStore: OllamaStoreSummary,
@@ -508,7 +466,6 @@ export class OllamaRuntime {
 		}
 		return { kind: "external", path: "external/unknown", modelCount: serverModelCount };
 	}
-
 	async detect(): Promise<LocalRuntimeStatus> {
 		const binary = this._findBinary();
 		const serverModels = await this._serverModels();
@@ -532,7 +489,6 @@ export class OllamaRuntime {
 			...(serverModels.error && { serverModelsError: serverModels.error }),
 		};
 	}
-
 	importUserModels(): OllamaImportResult {
 		const sourceDir = this.userModelsDir();
 		const targetDir = this.ownedModelsDir();
@@ -577,7 +533,6 @@ export class OllamaRuntime {
 		}
 		return result;
 	}
-
 	/**
 	 * Manual-steps fallback text — shown when the managed install below wasn't offered (headless),
 	 * was declined, or itself failed. #31 reversed the stance for ollama specifically: pi CAN install
@@ -589,7 +544,6 @@ export class OllamaRuntime {
 			join(this._homeDir, ".local", "share", "ollama-dist"),
 		);
 	}
-
 	/** Which decompressor to use for a `.tar.zst` asset — native (this Node's own zlib) is always
 	 * preferred when available, even if a system `zstd` ALSO exists, since it needs no external
 	 * dependency at all. Verified per-runtime by feature detection (see the constructor), not by
@@ -599,7 +553,6 @@ export class OllamaRuntime {
 		if (this._hasCommand("zstd")) return { kind: "system" };
 		return { kind: "unavailable" };
 	}
-
 	/**
 	 * Managed install (#31): a consent-gated, controlled download of the pinned ollama release into
 	 * pi's OWN runtimes dir (`<agentDir>/runtimes/ollama/`) — never `curl | sh`, never a second
@@ -614,7 +567,6 @@ export class OllamaRuntime {
 	): Promise<{ ok: boolean; error?: string }> {
 		const asset = resolveOllamaAsset(this._platform(), this._arch());
 		if (!asset) return { ok: false, error: "unsupported-platform" };
-
 		const downloadUrl = `https://github.com/ollama/ollama/releases/download/v${OLLAMA_PINNED_VERSION}/${asset.name}`;
 		const destDir = agentRuntimesDir("ollama", this._agentDir);
 		const extracted = await installRuntimeArchive(
@@ -627,7 +579,6 @@ export class OllamaRuntime {
 			signal,
 		);
 		if (!extracted.ok) return extracted;
-
 		const binaryName = this._platform() === "win32" ? "ollama.exe" : "ollama";
 		const binaryPath = join(destDir, "bin", binaryName);
 		if (!this._exists(binaryPath)) {
@@ -636,7 +587,6 @@ export class OllamaRuntime {
 		onProgress?.(interfaceText().localModels.installProgress.ollamaInstalled);
 		return { ok: true };
 	}
-
 	/** Real extraction: `tar-gz` lets `tar` itself gunzip; `tar-zst` decompresses first (native
 	 * node:zlib preferred, system `zstd` as fallback, an honest error if neither exists — see
 	 * {@link _chooseZstdStrategy}); `zip` needs a seekable file, so it's buffered to disk first. */
@@ -654,7 +604,6 @@ export class OllamaRuntime {
 			return { ok: false, error: `extract-fail: ${error instanceof Error ? error.message : String(error)}` };
 		}
 	}
-
 	private async _extractTar(
 		input: NodeJS.ReadableStream,
 		destDir: string,
@@ -723,13 +672,11 @@ export class OllamaRuntime {
 		}
 		return { ok: true };
 	}
-
 	private _startServer(modelsDir: string, retainForOperation = false): Promise<RuntimeStartResult> {
 		return this._starts.run(JSON.stringify({ modelsDir, retainForOperation }), (isCurrent) =>
 			this._startServerOnce(modelsDir, isCurrent, retainForOperation),
 		);
 	}
-
 	private async _startServerOnce(
 		modelsDir: string,
 		isCurrent: () => boolean,
@@ -789,7 +736,6 @@ export class OllamaRuntime {
 		if (this._child === child) await this.stopAndWait();
 		return result.started ? cancelledRuntimeStart() : result;
 	}
-
 	/**
 	 * Start a pi-managed serve with OWNED storage and the hardened env verified on this class of
 	 * hardware. No-op (reported) when a server already responds — pi never double-serves. Used by
@@ -798,7 +744,6 @@ export class OllamaRuntime {
 	start(options?: { retainForOperation?: boolean }): Promise<RuntimeStartResult> {
 		return this._startServer(this.ownedModelsDir(), options?.retainForOperation ?? false);
 	}
-
 	/** Admit a standalone operation only with an idle listener and the Pi-managed binary. Cleanup stays with its caller. */
 	async startExclusiveOwned(signal: AbortSignal, errors: { running: string; binary: string }): Promise<void> {
 		const status = await this.detect();
@@ -809,12 +754,10 @@ export class OllamaRuntime {
 		signal.throwIfAborted();
 		if (!started.started) throw new Error(`Ollama start: ${started.reason}`);
 	}
-
 	/** Start against one caller-selected store; acceptance harnesses use this on an isolated port. */
 	startWithModelsStore(modelsDir: string): Promise<RuntimeStartResult> {
 		return this._startServer(modelsDir);
 	}
-
 	/** Resource hygiene only: stops the pi-managed serve process; never deletes anything. */
 	stop(): { stopped: boolean } {
 		this._starts.retire();
@@ -826,12 +769,10 @@ export class OllamaRuntime {
 		terminateManagedRuntimeProcess(child as ChildProcess);
 		return { stopped: true };
 	}
-
 	/** Retain the owning process while an operation or its shutdown is pending. */
 	retainForOperation(): void {
 		this._child?.ref();
 	}
-
 	/** Stop a child owned by this instance and wait for its terminal event before replacement. */
 	async stopAndWait(): Promise<boolean> {
 		const child = this._child;
@@ -856,7 +797,6 @@ export class OllamaRuntime {
 			throw new Error("Ollama process remained alive after shutdown");
 		return true;
 	}
-
 	/** The version served by the active endpoint, not a guessed local binary version. */
 	async version(signal?: AbortSignal): Promise<string> {
 		const response = await this._fetch(`${this._baseUrl}/api/version`, {
@@ -868,17 +808,14 @@ export class OllamaRuntime {
 			throw new Error("Ollama version response is invalid");
 		return data.version;
 	}
-
 	private async _tags(signal: AbortSignal): Promise<Response> {
 		const response = await this._fetch(`${this._baseUrl}/api/tags`, { signal });
 		if (!response.ok) throw new Error(`ollama list failed: HTTP ${response.status}`);
 		return response;
 	}
-
 	async list(signal?: AbortSignal): Promise<InstalledLocalModel[]> {
 		return parseOllamaTags(await this._tags(requestTimeout(signal)));
 	}
-
 	async listResidentModels(): Promise<InstalledLocalModel[]> {
 		const response = await this._fetch(`${this._baseUrl}/api/ps`, { signal: AbortSignal.timeout(10_000) });
 		if (!response.ok) throw new Error(`ollama ps failed: HTTP ${response.status}`);
@@ -887,15 +824,12 @@ export class OllamaRuntime {
 			.map((model) => ({ name: model.name ?? model.model, sizeBytes: model.size_vram ?? model.size ?? 0 }))
 			.filter((model): model is InstalledLocalModel => typeof model.name === "string" && model.name.length > 0);
 	}
-
 	async ensureResident(model: string): Promise<{ ok: boolean; error?: string }> {
 		return this._postKeepAlive(model, this._profile.keepAlive);
 	}
-
 	async releaseResident(model: string): Promise<{ ok: boolean; error?: string }> {
 		return this._postKeepAlive(model, 0);
 	}
-
 	private _postKeepAlive(model: string, keepAlive: string | number) {
 		return this._requestModelMutation(
 			"generate",
@@ -909,7 +843,6 @@ export class OllamaRuntime {
 			AbortSignal.timeout(60_000),
 		);
 	}
-
 	private async _modelRequest(
 		operation: "generate" | "show" | "create" | "delete" | "pull",
 		body: object,
@@ -931,7 +864,6 @@ export class OllamaRuntime {
 		}
 		return response;
 	}
-
 	async show(
 		ref: string,
 		signal?: AbortSignal,
@@ -947,7 +879,6 @@ export class OllamaRuntime {
 			return modelRequestFailure(error);
 		}
 	}
-
 	private async _requestModelMutation(
 		operation: "create" | "delete" | "generate",
 		body: object,
@@ -960,7 +891,6 @@ export class OllamaRuntime {
 			return modelRequestFailure(error);
 		}
 	}
-
 	async createModel(
 		args: OllamaCreateModelInput,
 		signal?: AbortSignal,
@@ -972,7 +902,6 @@ export class OllamaRuntime {
 			requestTimeout(signal, 60_000),
 		);
 	}
-
 	/** Pull a model through the server API (weights land in the SERVER's models dir). */
 	async pull(
 		ref: string,
@@ -1019,13 +948,11 @@ export class OllamaRuntime {
 			return modelRequestFailure(error);
 		}
 	}
-
 	/** EXPLICIT user action only — callers must have shown what gets deleted and confirmed. */
 	async remove(ref: string): Promise<{ ok: boolean; error?: string }> {
 		return this._requestModelMutation("delete", { model: ref });
 	}
 }
-
 export interface TransformersRuntimeStatus {
 	runtimeInstalled: boolean;
 	serverUp: boolean;
@@ -1035,7 +962,6 @@ export interface TransformersRuntimeStatus {
 	cacheDir: string;
 	serverScriptPath: string;
 }
-
 export class TransformersRuntime {
 	private readonly _agentDir: string;
 	private readonly _modelId: string;
@@ -1049,7 +975,6 @@ export class TransformersRuntime {
 	private readonly _serverScriptPath: string;
 	private readonly _starts = new SerializedOperationCoordinator<RuntimeStartResult>();
 	private _proc?: Pick<ChildProcess, "pid" | "kill" | "unref" | "on">;
-
 	constructor(args: { agentDir: string; modelId: string; baseUrl?: string; deps?: LocalRuntimeDeps }) {
 		this._agentDir = args.agentDir;
 		this._modelId = args.modelId;
@@ -1060,35 +985,27 @@ export class TransformersRuntime {
 		this._serverScriptPath =
 			args.deps?.transformersServerScriptPath ?? join(getBundledResourcesDir(), TRANSFORMERS_SERVER_RELATIVE_PATH);
 	}
-
 	get lifetime(): AbortSignal {
 		return this._starts.signal;
 	}
-
 	get baseUrl(): string {
 		return this._baseUrl;
 	}
-
 	get modelId(): string {
 		return this._modelId;
 	}
-
 	get runtimeDir(): string {
 		return agentRuntimesDir(TRANSFORMERS_RUNTIME_DIR_NAME, this._agentDir);
 	}
-
 	get venvDir(): string {
 		return join(this.runtimeDir, TRANSFORMERS_VENV_DIR_NAME);
 	}
-
 	get cacheDir(): string {
 		return agentModelsDir("huggingface", this._agentDir);
 	}
-
 	get pythonPath(): string {
 		return venvExecutable(this.venvDir, this._platform(), "python");
 	}
-
 	private runtimeEnv(): NodeJS.ProcessEnv {
 		const venvBin = dirname(this.pythonPath);
 		return {
@@ -1102,7 +1019,6 @@ export class TransformersRuntime {
 			HF_HUB_DISABLE_TELEMETRY: "1",
 		};
 	}
-
 	private async serverUp(): Promise<boolean> {
 		try {
 			const response = await this._fetch(`${this._baseUrl}/health`, {
@@ -1115,7 +1031,6 @@ export class TransformersRuntime {
 			return false;
 		}
 	}
-
 	async detect(): Promise<TransformersRuntimeStatus> {
 		const serverUp = await this.serverUp();
 		return {
@@ -1128,7 +1043,6 @@ export class TransformersRuntime {
 			serverScriptPath: this._serverScriptPath,
 		};
 	}
-
 	private pythonCandidates(): Array<{ command: string; args: string[] }> {
 		const envPython = process.env.PYTHON?.trim();
 		const envCandidates = envPython ? [{ command: envPython, args: [] }] : [];
@@ -1136,7 +1050,6 @@ export class TransformersRuntime {
 			? [...envCandidates, { command: "py", args: ["-3"] }, { command: "python", args: [] }]
 			: [...envCandidates, { command: "python", args: [] }, { command: "python3", args: [] }];
 	}
-
 	private async findPython(): Promise<{ command: string; args: string[] } | undefined> {
 		for (const candidate of this.pythonCandidates()) {
 			const result = await this._runCommand(candidate.command, [...candidate.args, "--version"]);
@@ -1144,7 +1057,6 @@ export class TransformersRuntime {
 		}
 		return undefined;
 	}
-
 	private torchInstallArgs(): string[] {
 		if (this._platform() === "darwin") {
 			return ["-m", "pip", "install", `torch==${TORCH_PINNED_VERSION}`];
@@ -1158,7 +1070,6 @@ export class TransformersRuntime {
 			"https://download.pytorch.org/whl/cpu",
 		];
 	}
-
 	private async runPython(args: string[], onProgress?: (status: string) => void): Promise<RuntimeCommandResult> {
 		return this._runCommand(this.pythonPath, args, {
 			env: this.runtimeEnv(),
@@ -1170,7 +1081,6 @@ export class TransformersRuntime {
 				: undefined,
 		});
 	}
-
 	private async runtimeDependenciesInstalled(): Promise<boolean> {
 		if (!this._exists(this.pythonPath)) return false;
 		const modules = JSON.stringify(TRANSFORMERS_REQUIRED_MODULES);
@@ -1180,7 +1090,6 @@ export class TransformersRuntime {
 		]);
 		return result.ok;
 	}
-
 	private readPyvenvHome(): string | undefined {
 		const pyvenvCfg = join(this.venvDir, "pyvenv.cfg");
 		if (!this._exists(pyvenvCfg)) return undefined;
@@ -1195,7 +1104,6 @@ export class TransformersRuntime {
 			return undefined;
 		}
 	}
-
 	private async venvInterpreterCoherent(): Promise<boolean> {
 		const pyvenvHome = this.readPyvenvHome();
 		if (!pyvenvHome) return false;
@@ -1205,12 +1113,10 @@ export class TransformersRuntime {
 		if (!basePrefix) return true;
 		return pyvenvHome === basePrefix || pyvenvHome.startsWith(basePrefix) || basePrefix.startsWith(pyvenvHome);
 	}
-
 	private async venvHealthy(): Promise<boolean> {
 		const pip = await this.runPython(["-m", "pip", "--version"]);
 		return pip.ok && (await this.venvInterpreterCoherent());
 	}
-
 	private linuxVenvPackageCommand(): string {
 		try {
 			const osRelease = readFileSync("/etc/os-release", "utf8").toLowerCase();
@@ -1223,21 +1129,18 @@ export class TransformersRuntime {
 		}
 		return "sudo apt install python3-venv";
 	}
-
 	private venvInstallHint(): string {
 		if (this._platform() === "darwin") return "install Python from python.org or run: brew install python";
 		if (this._platform() === "win32") return "install Python 3 from python.org, then run: py -3 -m venv <path>";
 		if (this._platform() === "linux") return this.linuxVenvPackageCommand();
 		return "install Python with venv/ensurepip support for this platform";
 	}
-
 	private venvFailure(error: string | undefined): { ok: false; error: string } {
 		return {
 			ok: false,
 			error: `venv-fail: ${runtimeCommandErrorTail(error)}. Install Python venv support: ${this.venvInstallHint()}`,
 		};
 	}
-
 	private async createVenv(onProgress?: (status: string) => void): Promise<{ ok: boolean; error?: string }> {
 		const python = await this.findPython();
 		if (!python) return { ok: false, error: "python-missing" };
@@ -1247,7 +1150,6 @@ export class TransformersRuntime {
 		if (!this._exists(this.pythonPath)) return this.venvFailure(`${this.pythonPath} was not created`);
 		return { ok: true };
 	}
-
 	private async repairExistingVenv(onProgress?: (status: string) => void): Promise<{ ok: boolean; error?: string }> {
 		if (await this.venvHealthy()) return { ok: true };
 		onProgress?.(interfaceText().localModels.installProgress.repairingVenv);
@@ -1257,7 +1159,6 @@ export class TransformersRuntime {
 		rmSync(this.venvDir, { recursive: true, force: true });
 		return this.createVenv(onProgress);
 	}
-
 	private async ensurePipAvailable(onProgress?: (status: string) => void): Promise<{ ok: boolean; error?: string }> {
 		const pip = await this.runPython(["-m", "pip", "--version"]);
 		if (pip.ok) return { ok: true };
@@ -1267,7 +1168,6 @@ export class TransformersRuntime {
 		const verified = await this.runPython(["-m", "pip", "--version"]);
 		return verified.ok ? { ok: true } : this.venvFailure(verified.error ?? verified.stderr);
 	}
-
 	async installManaged(onProgress?: (status: string) => void): Promise<{ ok: boolean; error?: string }> {
 		mkdirSync(this.runtimeDir, { recursive: true });
 		mkdirSync(this.cacheDir, { recursive: true });
@@ -1281,7 +1181,6 @@ export class TransformersRuntime {
 		}
 		const pipReady = await this.ensurePipAvailable(onProgress);
 		if (!pipReady.ok) return pipReady;
-
 		const messages = interfaceText().localModels.installProgress;
 		for (const [step, message, args] of [
 			["pip-upgrade", messages.upgradingPip, ["-m", "pip", "install", "--upgrade", "pip"]],
@@ -1301,14 +1200,12 @@ export class TransformersRuntime {
 			"import torch, transformers, huggingface_hub; print(transformers.__version__)",
 		]);
 	}
-
 	private async runInstallStep(step: string, args: string[], onProgress?: (status: string) => void) {
 		const result = await this.runPython(args, onProgress);
 		return result.ok
 			? { ok: true }
 			: { ok: false, error: `${step}-fail: ${runtimeCommandErrorTail(result.error ?? result.stderr)}` };
 	}
-
 	async downloadModel(onProgress?: (status: string) => void): Promise<{ ok: boolean; error?: string }> {
 		if (!this._exists(this.pythonPath)) return { ok: false, error: "runtime-missing" };
 		if (!(await this.runtimeDependenciesInstalled())) return { ok: false, error: "runtime-dependencies-missing" };
@@ -1322,11 +1219,9 @@ export class TransformersRuntime {
 			onProgress,
 		);
 	}
-
 	start(): Promise<RuntimeStartResult> {
 		return this._starts.run("transformers", (isCurrent) => this.startOnce(isCurrent));
 	}
-
 	private async startOnce(isCurrent: () => boolean): Promise<RuntimeStartResult> {
 		if (!isCurrent()) return cancelledRuntimeStart();
 		const serverUp = await this.serverUp();
@@ -1362,7 +1257,6 @@ export class TransformersRuntime {
 			onTimeout: () => this.stop(),
 		});
 	}
-
 	stop(): { stopped: boolean } {
 		this._starts.retire();
 		const child = this._proc;
@@ -1371,7 +1265,6 @@ export class TransformersRuntime {
 		terminateManagedRuntimeProcess(child as ChildProcess);
 		return { stopped: true };
 	}
-
 	installGuide(): string[] {
 		return interfaceText().localModels.models.installGuide.transformers({
 			venvDir: this.venvDir,
