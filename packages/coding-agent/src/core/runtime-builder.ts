@@ -696,8 +696,7 @@ export class RuntimeBuilder {
 			getSensitiveValues: () => this.deps.getModelRegistry().getKnownCredentialValues(),
 			// Data from the retired local vault remains protected even though it is no longer executable.
 			protectedFiles: [secretVaultFile(deps.getAgentDir()), ...this._credentialBootstrapFiles],
-			// Private harness roots stay lexically guarded on worker process tools as well as direct file tools;
-			// only this session's own tool-streams run directory is exempted for read-only inspection.
+			// Keep private harness roots lexically guarded; exempt only this session's tool-streams run dir for reads.
 			protectedDirectories: [
 				managedSecretEnvDir(deps.getAgentDir()),
 				...(this._pathEnvelopes.privatePaths?.deniedPaths ?? []),
@@ -758,8 +757,7 @@ export class RuntimeBuilder {
 			detail,
 		});
 		const refusal = (name: string): ToolDecisionReason | undefined => {
-			// Strict worker UAC ceiling wins over every explicit grant: a worker process holds only the
-			// allow-listed surface, so catalogue and extension tools are never inherited by default.
+			// Strict worker UAC ceiling overrides explicit grants; workers never inherit catalogue/extension tools.
 			if (isWorkerSession() && !isWorkerProcessToolAllowed(name, grantedExtensionTools))
 				return { code: "capability-ceiling", owner: "worker tool ceiling", detail: "outside the worker surface" };
 			const isMem = historyCompanions && (name === "zoom" || name === "date");
@@ -863,8 +861,7 @@ export class RuntimeBuilder {
 						envelope: childEnvelope,
 						maxBytes: SCOUT_CITED_FILE_MAX_BYTES,
 					}),
-				// Lets the scout register itself in the reload-gate quiesce registry (see
-				// reload-blockers.ts) for its own agentDir — the same key `_assertReloadQuiescent` reads.
+				// Register scout in reload-gate quiesce registry (reload-blockers.ts) under agentDir.
 				getAgentDir: () => this.deps.getAgentDir(),
 			});
 			return await controller.run(query, maxTurns);
@@ -1022,6 +1019,7 @@ export class RuntimeBuilder {
 		prevDefs: Map<string, ToolDefinitionEntry>,
 		denied: ReadonlySet<object>,
 		assertCurrent = () => {},
+		rebuildPrompt = true,
 	): void {
 		const { _toolDefinitions: d, _toolRegistry: r, _toolPromptSnippets: s, _toolPromptGuidelines: g } = this;
 		const a = this.deps.getAgent();
@@ -1034,22 +1032,30 @@ export class RuntimeBuilder {
 		const requested = this.deps.getRequestedActiveToolNames();
 		const changed =
 			tools.length !== p.length || m._toolPromptSnippets.size !== s.size || m._toolPromptGuidelines.size !== g.size;
-		try {
-			this.deps.setActiveToolsByName(
-				tools.map((t) => t.name),
-				assertCurrent,
-			);
-			this.deps.setRequestedActiveToolNames(requested);
-		} catch (cause) {
-			assertCurrent();
-			a.state.tools = [];
+		const clearPrompt = () => {
 			a.state.systemPrompt = "";
 			this.deps.setBaseSystemPrompt("");
 			this.deps.setRequestedActiveToolNames(requested);
 			this.deps.onSafetyRemoval?.("policy-drift tool surface clear");
-			throw cause;
+		};
+		if (!rebuildPrompt) {
+			assertCurrent();
+			clearPrompt();
+		} else {
+			try {
+				this.deps.setActiveToolsByName(
+					tools.map((t) => t.name),
+					assertCurrent,
+				);
+				this.deps.setRequestedActiveToolNames(requested);
+			} catch (cause) {
+				assertCurrent();
+				a.state.tools = [];
+				clearPrompt();
+				throw cause;
+			}
+			if (changed) this.deps.onSafetyRemoval?.("policy-drift tool surface prune");
 		}
-		if (changed) this.deps.onSafetyRemoval?.("policy-drift tool surface prune");
 		if (hasError) throw error;
 	}
 	refreshToolRegistry(options?: {
@@ -1085,6 +1091,7 @@ export class RuntimeBuilder {
 		};
 		let preDeniedOwners = new Set<object>();
 		let preFailed = false;
+		let correctiveStarted = false;
 		try {
 			const inspected = runner.inspectDeniedExtensionOwners();
 			preDeniedOwners = inspected.denied;
@@ -1257,6 +1264,7 @@ export class RuntimeBuilder {
 			if (drifted) {
 				if (options?.reconcileIfChanged)
 					throw new Error("Tool policy changed during corrective refresh; unstable runtime generation.");
+				correctiveStarted = true;
 				this.refreshToolRegistry({ assertCurrent, reconcileIfChanged: true });
 			}
 		} catch (error) {
@@ -1285,10 +1293,24 @@ export class RuntimeBuilder {
 				if (postChanged || !profileFilter.areToolProfileFiltersEqual(derivedFilter, postFilter))
 					this.deps.setToolProfileFilter(postFilter);
 				this._toolSurfaceNeedsRebuild = true;
-				this._policyRebuildPending = postChanged && !options?.reconcileIfChanged;
-				this._pruneToolSurface(prev.defs, deniedOwners, assertCurrent);
-				if (!profileFilter.areToolProfileFiltersEqual(postFilter, profileFilter.deriveToolProfileFilter()))
-					throw new Error("Tool policy changed during corrective refresh; unstable runtime generation.");
+				const rebuildPrompt = !options?.reconcileIfChanged && !correctiveStarted;
+				this._policyRebuildPending = postChanged && rebuildPrompt;
+				this._pruneToolSurface(prev.defs, deniedOwners, assertCurrent, rebuildPrompt);
+				if (rebuildPrompt) {
+					const latestFilter = profileFilter.deriveToolProfileFilter();
+					const latestOwners = runner.inspectDeniedExtensionOwners();
+					if (
+						!profileFilter.areToolProfileFiltersEqual(postFilter, latestFilter) ||
+						(!ownerHasError && latestOwners.hasError) ||
+						[...latestOwners.denied].some((o) => !deniedOwners.has(o))
+					) {
+						this.deps.setToolProfileFilter(latestFilter);
+						this._policyRebuildPending = false;
+						for (const o of latestOwners.denied) deniedOwners.add(o);
+						this._pruneToolSurface(prev.defs, deniedOwners, assertCurrent, false);
+						throw new Error("Tool policy changed during corrective refresh; unstable runtime generation.");
+					}
+				}
 			} else if (filterChanged) this.deps.setToolProfileFilter(currentFilter);
 			throw error;
 		}
@@ -1342,9 +1364,7 @@ export class RuntimeBuilder {
 		this.deps.memory.restoreReloadSnapshot(snapshot.memory);
 		restoreRuntimeMemoryOwnership(snapshot.runtimeMemory);
 		this.deps.setUnboundToolGrantWarnings([...snapshot.unboundToolGrantWarnings]);
-		// setExtensionRunner restores both _extensionRunner and _extensionRunnerRef.current together
-		// (the same field-then-ref pair the host wrote at every assignment site); nothing reads the
-		// ref between the two writes, so folding them is unobservable.
+		// Restores _extensionRunner and _extensionRunnerRef.current atomically.
 		this.deps.setExtensionRunner(snapshot.extensionRunner);
 		this._baseToolDefinitions = snapshot.baseToolDefinitions;
 		this._backgroundLaneToolNames = snapshot.backgroundLaneToolNames;
@@ -1434,9 +1454,7 @@ export class RuntimeBuilder {
 		this._toolSurfaceNeedsRebuild = false;
 		this._policyRebuildPending = false;
 		const toolAccess = this._createToolAccessPolicy();
-		// Artifact-producing tools must not emit a "Full output: artifact tool-output:<id>" handle nothing can resolve: when
-		// artifact_retrieve is excluded, blocked or outside an allowlist, grep/find/run_toolkit_script get no artifact store
-		// and fall back to their bounded preview, with no payload or meta file written and no retrieval promised.
+		// Omit artifact store when artifact_retrieve is unavailable so tools stay on bounded previews.
 		const toolArtifactStore =
 			!baseToolsOverride && toolAccess.allows("artifact_retrieve") ? this.deps.getToolArtifactStore() : undefined;
 		const resourceLoader = this.deps.getResourceLoader();
@@ -1696,8 +1714,7 @@ export class RuntimeBuilder {
 					this._baseToolDefinitions.set(definition.name, definition);
 				}
 			}
-			// Declared above the goal tools so one settings/deps factory backs both the goal's lane-first dispatch
-			// (`createLaneWorktree`, below) and the `worktree_sync` tool registered later in this method.
+			// Hoisted so goal lane-first dispatch and `worktree_sync` share one settings/deps factory.
 			const worktreeSyncSettings =
 				toolAccess.allows(LEGACY_GOAL_TOOL_NAME) || toolAccess.allows("worktree_sync")
 					? settingsManager.getWorktreeSyncSettings()
@@ -1760,10 +1777,7 @@ export class RuntimeBuilder {
 					// Live lane/claim accessors shared with delegate action=status.
 					getWorkerClaimSnapshots: () => this.deps.getWorkerClaimSnapshots(),
 					getTaskRuntimeSnapshot: () => this.deps.getTaskRuntimeSnapshot?.(),
-					// dispatch_worker's tool-layer side effect for the default (in_process) route: starts a
-					// real in-process worker lane through the SAME starter the delegate tool uses (below),
-					// adapted from its `{started:true;record}|{started:false;skipReason}` shape onto this
-					// tool's narrower `{laneId}|{skipReason}` shape.
+					// Start default in_process worker lane via the delegate starter, mapped to {laneId}|{skipReason}.
 					startWorkerDelegation: async (args, signal) => {
 						const outcome = await this.deps.startWorkerDelegation(
 							{
@@ -1788,17 +1802,14 @@ export class RuntimeBuilder {
 								resolveManagedLaneId: (id) => this.deps.resolveManagedLaneId(id),
 								getGoalId: () => this.deps.getGoalStateSnapshot()?.goalId,
 								evaluateWorkerLaneRefusal: () => this.deps.getLaneWorkerRefusal(),
-								// Lane-first dispatch, wired ONLY when worktree-sync is enabled -- absent otherwise,
-								// so a disabled/default session gets the existing byte-identical fire_task params.
+								// Wire lane-first dispatch only when worktree-sync is enabled to preserve default fire_task params.
 								createLaneWorktree: worktreeSyncSettings?.enabled
 									? async (laneArgs) => {
 											const created = await createLane(worktreeSyncEngineDeps(), {
 												...(laneArgs.goalId !== undefined ? { goalId: laneArgs.goalId } : {}),
 												requirementId: laneArgs.requirementId,
 											});
-											// Never fake a lane: any non-"ok" engine code (max lanes, invalid key, git
-											// error, ...) is refused, mapped by the caller onto the stable
-											// "worktree_create_failed" skip reason before any fire_task call runs.
+											// Refuse any non-"ok" engine code; caller maps it to "worktree_create_failed".
 											if (created.code !== "ok") return { skipReason: created.code };
 											return { laneKey: created.lane.laneKey, worktreePath: created.lane.worktreePath };
 										}
@@ -1882,9 +1893,7 @@ export class RuntimeBuilder {
 				});
 				this._baseToolDefinitions.set(pipelineToolDefinition.name, pipelineToolDefinition);
 			}
-			// Batch lookup: each request runs through the registry's own executor for its kind and the session gate's
-			// admission, so it is offered only where at least one of those tools is allowed; a kind whose tool is
-			// withheld refuses at the request.
+			// Batch lookup runs through registry executors + session gate; offer only if at least one kind is allowed.
 			const admitNestedToolCall = this.deps.admitNestedToolCall;
 			const lookupTools = LOOKUP_SUB_TOOL_NAMES.filter((name) => toolAccess.allows(name));
 			if (admitNestedToolCall && toolAccess.allows(LOOKUP_TOOL_NAME) && lookupTools.length) {
@@ -1898,8 +1907,7 @@ export class RuntimeBuilder {
 				this._baseToolDefinitions.set(LOOKUP_TOOL_NAME, lookupToolDefinition);
 			}
 			if (toolAccess.allows("ask_question")) {
-				// Objective correlation is live only while a goal is actually executing: an ask outside
-				// one keeps the tool's original behavior, with no ledger write and no arbitration.
+				// Correlate with an objective only while a goal is executing; outside one, keep original behavior.
 				const activeObjective = (): GoalState | undefined => {
 					const goal = this.deps.getGoalStateSnapshot();
 					return goal && isGoalExecutionActive(goal.status) ? goal : undefined;
@@ -1981,8 +1989,7 @@ export class RuntimeBuilder {
 				const assignToolDefinition = createAssignToolDefinition(delegateToolDefinition);
 				this._baseToolDefinitions.set(assignToolDefinition.name, assignToolDefinition);
 			}
-			// Registered but not default-active: probes spend tokens on the probed model, so
-			// activation is an explicit choice (settings/profile/setActiveTools or /autonomy fitness).
+			// Registered inactive by default because probes spend tokens; activate explicitly.
 			if (toolAccess.allows("model_fitness")) {
 				const modelFitnessToolDefinition = createModelFitnessToolDefinition({
 					runProbe: (args) => this.deps.runModelFitness(args),
@@ -2045,8 +2052,7 @@ export class RuntimeBuilder {
 							signal,
 						);
 					},
-					// Reflex brain (fitness-gated local model): resolves ambiguous requests into a
-					// registry pick. Best-effort — absent/unfit brain keeps the shortlist behavior.
+					// Fitness-gated local reflex brain resolves ambiguous requests; fallback keeps shortlist.
 					interpret: async (request, scripts) => {
 						const model = this.deps.resolveCurationModelIfFit();
 						if (!model) return undefined;
@@ -2065,12 +2071,7 @@ export class RuntimeBuilder {
 				});
 				this._baseToolDefinitions.set(runToolkitScriptToolDefinition.name, runToolkitScriptToolDefinition);
 			}
-			// Worktree-sync (opt-in): the closed-action lane workflow tool, plus -- for a session
-			// launched lane-bound (PI_WORKTREE_LANE) -- the G8/G10 lane gate wrapped UNDER the
-			// file-mutation tools (edit/write, plus integration-sensitive bash checks), so a sync_required lane fails closed with the
-			// exact recovery step rather than relying on prompt compliance. `worktreeSyncSettings` /
-			// `worktreeSyncEngineDeps` are hoisted above (declared before the goal-tool registration)
-			// so the goal->herdr lane-first dispatch dep and this tool share one settings/deps source.
+			// Opt-in worktree-sync tool and G8/G10 lane gate; shares hoisted settings/engine deps with goal dispatch.
 			if (toolAccess.allows("worktree_sync") && worktreeSyncSettings?.enabled) {
 				const worktreeSyncToolDefinition = createWorktreeSyncToolDefinition({
 					engineDeps: worktreeSyncEngineDeps,
@@ -2196,9 +2197,7 @@ export class RuntimeBuilder {
 	reload(options?: RuntimeReloadOptions): Promise<void> {
 		if (this._reloadPromise) {
 			this._assertMutationAdmissionOpen();
-			// State can change while a generation is being validated. Coalesce any number of
-			// overlapping requests into one follow-up generation instead of silently treating a
-			// later profile/settings mutation as part of the already-snapshotted generation.
+			// Coalesce overlapping mutations during validation into one follow-up generation.
 			this._reloadRequested = true;
 			if (options?.beforeReload) this._reloadPreludes.add(options.beforeReload);
 			return this._reloadPromise;

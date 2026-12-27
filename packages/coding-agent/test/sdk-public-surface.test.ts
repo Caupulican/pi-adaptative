@@ -9032,6 +9032,34 @@ export default function (pi) {
 			expect(txSession.getToolDefinition("read")).toBeUndefined();
 			expect(txSession.getToolDefinition("r30_tx_orig")).toBeUndefined();
 			expect(txSession.agent.state.tools).toEqual([]);
+			expect(txSession.agent.state.systemPrompt).toBe("");
+			txSm.setRuntimeResourceProfiles(["allow"]);
+			await txSession.reconcileLoadedExtensions();
+			let directCalls = 0;
+			let inDirectSwitch = false;
+			const directSpy = vi.spyOn(spyBuilder, "rebuildSystemPrompt").mockImplementation((toolNames) => {
+				if (inDirectSwitch) return origRebuild(toolNames);
+				directCalls += 1;
+				inDirectSwitch = true;
+				try {
+					if (directCalls === 1) txSm.setRuntimeResourceProfiles(["owner-denied-read-only"]);
+					else if (directCalls === 2) txSm.setRuntimeResourceProfiles(["deny"]);
+				} finally {
+					inDirectSwitch = false;
+				}
+				return origRebuild(toolNames);
+			});
+			try {
+				expect(() =>
+					(txSession["_runtimeBuilder"] as { refreshToolRegistry: () => void }).refreshToolRegistry(),
+				).toThrow(/unstable runtime generation/i);
+			} finally {
+				directSpy.mockRestore();
+			}
+			expect(directCalls).toBe(2);
+			expect(txSession.agent.state.tools).toEqual([]);
+			expect(txSession.getToolDefinition("read")).toBeUndefined();
+			expect(txSession.agent.state.systemPrompt).toBe("");
 		} finally {
 			await txSession.disposeAndWait();
 		}
