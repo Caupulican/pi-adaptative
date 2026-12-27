@@ -122,7 +122,8 @@ export interface CompileExecutionCharterInput {
 }
 const TAG_MOD_SRC = "(?:(?:the|a|an|this|that|new)\\s+)?(?:git\\s+)?";
 const TAG_TOKEN_SEP_SRC = "(?:[ \\t\\r\\n]+|[^\\S \\t\\r\\n]+[ \\t\\r\\n]*)";
-const TAG_TOKEN_SRC = "((?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|`[^`\\r\\n]*`)(?=[.,;)]?(?:\\s|$))|[^ \\t\\r\\n,;&]+[,;]?)";
+const QUOTED_DEST_SRC = "(?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|`[^`\\r\\n]*`)(?=$|[^\\w])|[\"'`][^ \\t\\r\\n,;&]*";
+const TAG_TOKEN_SRC = `(${QUOTED_DEST_SRC}|[^ \\t\\r\\n,;&]+[,;]?)`;
 const TAG_JOIN_SRC = "and/or|and|or|&";
 const TAG_AND_PUSH_SRC = `tag(?:ging)?\\s+(${TAG_JOIN_SRC})\\s+push(?:ing)?`;
 const COMPOUND_TAG_VERB_SRC = `(?:creat(?:e|ing)(?:\\s*,\\s*|\\s+(?:${TAG_JOIN_SRC})\\s+))?tag(?:ging)?\\s+(?:${TAG_JOIN_SRC})\\s+push(?:ing)?`;
@@ -154,12 +155,18 @@ const DEST_BOUNDARIES = new Set([
 	),
 ]);
 const DEST_STOP_WORDS = new Set([...DEST_BOUNDARIES, ...DEST_VERBS]);
-const NEWLINE_ACTIONS = new Set([...DEST_VERBS, "npm", "package", "github"]);
-const NEXT_DEST_RE = /(\s+)([^\s,;&()/][^\s,;&]*)/y;
+const SHELL_ACTIONS = "run|execute|build|test|compile|script";
+const SHELL_ACTION_RE = new RegExp(`\\b(?:${SHELL_ACTIONS})\\b`, "i");
+const ACQUIRE_VERBS = "install|download|fetch|curl|wget";
+const ACQUIRE_ACTION_RE = new RegExp(`^(?:${ACQUIRE_VERBS}|pull)$`);
+const ACTION_STARTS = new Set([
+	...DEST_VERBS,
+	...`npm|pip|package|github|branch|${SHELL_ACTIONS}|${ACQUIRE_VERBS}|pull`.split("|"),
+]);
+const NEXT_DEST_RE = new RegExp(`(\\s+)(${QUOTED_DEST_SRC}|[^\\s,;&()/][^\\s,;&]*)`, "y");
 const DEPLOY_STOP_WORDS = new Set(["when", "after", "if", "only", "and", "or", "to"]);
 const COMMIT_OBJECTS = new Set(["changes", "code", "file", "files", "it", "this", "anything"]);
 const PUBLISH_OBJECTS = new Set(["package", "it", "this"]);
-const ACTION_VERBS = new Set(["create", "creating", "tag", "tagging", "build", "building"]);
 const DEST_TOKEN_RE = /^[a-z0-9][a-z0-9_/-]*(?:[.:][a-z0-9_/-]+)*$/;
 const DEPLOY_TOKEN_RE = /^[a-z0-9_-]+$/;
 const ASCII_WORD_START_RE = /[a-zA-Z0-9_]/;
@@ -177,7 +184,7 @@ function tokenizeNegText(text: string): NegToken[] {
 	let wsOnly = false;
 	while (i < len) {
 		const ch = text[i]!;
-		if (ch === "," || ch === "&" || ch === "/") {
+		if (ch === "," || ch === ";" || ch === "&" || ch === "/") {
 			tokens.push({ start: i, end: i + 1, lower: ch, wsOnly: tokens.length > 0 && wsOnly });
 			i++;
 			wsOnly = true;
@@ -243,15 +250,11 @@ function readToDest(tokens: readonly NegToken[], i: number): number {
 	return end < 0 ? i : Math.max(end, readDestEnd(tokens, end));
 }
 function matchOptArticleBefore(tokens: readonly NegToken[], j: number, pred: (tok: NegToken) => boolean): number {
-	if (
-		j + 1 < tokens.length &&
-		tokens[j]!.wsOnly &&
-		ARTICLES.has(tokens[j]!.lower) &&
-		tokens[j + 1]!.wsOnly &&
-		pred(tokens[j + 1]!)
-	)
-		return j + 1;
-	return j < tokens.length && tokens[j]!.wsOnly && pred(tokens[j]!) ? j : -1;
+	const word = tokens[j];
+	if (!word?.wsOnly) return -1;
+	const next = tokens[j + 1];
+	if (ARTICLES.has(word.lower) && next?.wsOnly && pred(next)) return j + 1;
+	return pred(word) ? j : -1;
 }
 function matchNegItem(tokens: readonly NegToken[], i: number): number {
 	const len = tokens.length;
@@ -286,22 +289,21 @@ function matchNegItem(tokens: readonly NegToken[], i: number): number {
 		}
 		return n;
 	}
-	const pk = first === "npm" || first === "package" ? (i + 1 < len && tokens[i + 1]!.wsOnly ? i + 1 : -1) : i;
-	if (pk >= 0 && pk < len && (tokens[pk]!.lower === "publish" || tokens[pk]!.lower === "publishing")) {
+	const pk = (first === "npm" || first === "package" || first === "pip") && adj(i + 1) ? i + 1 : i;
+	const verb = tokens[pk]!.lower;
+	if (verb === "publish" || verb === "publishing") {
 		const objIdx = matchOptArticleBefore(tokens, pk + 1, (t) => PUBLISH_OBJECTS.has(t.lower));
 		return readToDest(tokens, objIdx >= 0 ? objIdx + 1 : pk + 1);
 	}
+	if (SHELL_ACTION_RE.test(verb) || ACQUIRE_ACTION_RE.test(verb) || (first === "npm" && verb === "i"))
+		return Math.max(pk + 1, readOptArticleDestEnd(tokens, pk + 1));
 	let rk = isCreate ? i + 1 : i;
 	if (adj(rk) && ARTICLES.has(tokens[rk]!.lower)) rk++;
 	const bk = rk;
 	if (adj(rk) && tokens[rk]!.lower === "github") rk++;
 	if (adj(rk) && (tokens[rk]!.lower === "release" || tokens[rk]!.lower === "releasing")) return rk + 1;
-	if (
-		adj(bk) &&
-		(tokens[bk]!.lower === "branch" || tokens[bk]!.lower === "branches" || tokens[bk]!.lower === "branching")
-	)
-		return bk + 1;
-	return ACTION_VERBS.has(first) ? i + 1 : -1;
+	if (adj(bk) && /^branch(?:es|ing)?$/.test(tokens[bk]!.lower)) return bk + 1;
+	return ACTION_STARTS.has(first) ? i + 1 : -1;
 }
 function collectNegatedSpans(text: string): { bodyStart: number; end: number; body: string }[] {
 	const tokens = tokenizeNegText(text);
@@ -325,21 +327,17 @@ function collectNegatedSpans(text: string): { bodyStart: number; end: number; bo
 		let confirmedEnd = tokens[item1End - 1]!.end;
 		let cursor = item1End;
 		while (cursor < len && tokens[cursor]!.wsOnly) {
-			const hasComma = tokens[cursor]!.lower === ",";
-			const c = hasComma ? cursor + 1 : cursor;
+			const sep = tokens[cursor]!.lower;
+			const c = sep === "," || sep === ";" ? cursor + 1 : cursor;
 			if (c >= len || !tokens[c]!.wsOnly) break;
 			const nextLow = tokens[c]!.lower;
-			if (nextLow === "and" || nextLow === "or" || nextLow === "&" || nextLow === "/") {
-				const nextIdx = isAndOrAt(tokens, c) ? c + 3 : c + 1;
-				const nextEnd = nextIdx < len && tokens[nextIdx]!.wsOnly ? matchNegItem(tokens, nextIdx) : -1;
-				if (nextEnd < 0) break;
-				confirmedEnd = tokens[nextEnd - 1]!.end;
-				cursor = nextEnd;
-			} else if (hasComma) {
-				const nextEnd = matchNegItem(tokens, c);
-				if (nextEnd < 0) break;
-				cursor = nextEnd;
-			} else break;
+			const joined = nextLow === "and" || nextLow === "or" || nextLow === "&" || nextLow === "/";
+			if (!joined && sep !== ",") break;
+			const nextIdx = !joined ? c : isAndOrAt(tokens, c) ? c + 3 : c + 1;
+			const nextEnd = tokens[nextIdx]?.wsOnly ? matchNegItem(tokens, nextIdx) : -1;
+			if (nextEnd < 0) break;
+			if (joined) confirmedEnd = tokens[nextEnd - 1]!.end;
+			cursor = nextEnd;
 		}
 		spans.push({ bodyStart, end: confirmedEnd, body: text.slice(bodyStart, confirmedEnd) });
 		i = cursor;
@@ -384,20 +382,14 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	// Pass 1: collect non-stopword tag directive spans without swallowing trailing punctuation or negation prefixes.
 	const directives: {
 		verb: string;
-		isPush: boolean;
 		parsed: ReturnType<typeof normalizePromptTagToken>;
-		mappedStart: number;
-		mappedEnd: number;
+		start: number;
+		end: number;
 	}[] = [];
 	const distinctTagTokens = new Set<string>();
 	const promptPushTagTokens = new Set<string>();
-	let hasPromptTagDirective = false;
-	let anyTagInvalid = false;
-	let denyTagCreate = false;
-	let denyTagPush = false;
-	let parenDepth = 0,
-		parenCursor = 0,
-		cursor = 0;
+	let [hasPromptTagDirective, anyTagInvalid, denyTagCreate, denyTagPush] = [false, false, false, false];
+	let [parenDepth, parenCursor, cursor] = [0, 0, 0];
 	let negScopePrompt = "";
 	TAG_DIRECTIVE_RE.lastIndex = 0;
 	for (let match = TAG_DIRECTIVE_RE.exec(rawPrompt); match !== null; match = TAG_DIRECTIVE_RE.exec(rawPrompt)) {
@@ -412,15 +404,17 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		const nounless = match[3] && !parsed.quoted;
 		if (DEST_BOUNDARIES.has(bare) || (!nounless && ARTICLES.has(bare))) continue;
 		let end = TAG_DIRECTIVE_RE.lastIndex - parsed.trailingLength;
-		let ambiguous =
-			DEST_VERBS.has(bare) || (nounless && (ARTICLES.has(bare) || /\bor\b/.test(verb) || /\S\s+\S/.test(bare)));
+		let nextAction = false;
+		let ambiguous = DEST_VERBS.has(bare) || Boolean(match[3] && /\bor\b/.test(verb));
+		if (nounless && (ARTICLES.has(bare) || /\S\s+\S/.test(bare))) ambiguous = true;
 		if (nounless && !parsed.trailingLength) {
 			NEXT_DEST_RE.lastIndex = end;
 			const next = NEXT_DEST_RE.exec(rawPrompt);
 			if (next) {
 				const ref = normalizePromptTagToken(next[2]!, parenDepth > 0);
 				const low = ref.token.toLowerCase();
-				if (ref.quoted || (!DEST_BOUNDARIES.has(low) && !(/[\r\n]/.test(next[1]!) && NEWLINE_ACTIONS.has(low)))) {
+				nextAction = !ref.quoted && /[\r\n]/.test(next[1]!) && ACTION_STARTS.has(low);
+				if (!nextAction && (ref.quoted || !DEST_BOUNDARIES.has(low))) {
 					ambiguous = true;
 					end = NEXT_DEST_RE.lastIndex - ref.trailingLength;
 				}
@@ -428,15 +422,17 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		}
 		if (ambiguous) {
 			negScopePrompt += rawPrompt.slice(cursor, TAG_DIRECTIVE_RE.lastIndex - rawToken.length);
-			TAG_DIRECTIVE_RE.lastIndex = cursor = end;
-			continue;
+		} else {
+			const conj = TAG_JOIN_RE.exec(verb)?.[1];
+			negScopePrompt += rawPrompt.slice(cursor, match.index);
+			const start = negScopePrompt.length;
+			if (conj) negScopePrompt += `${TAG_ACTION_PLACEHOLDER} ${conj} `;
+			negScopePrompt += TAG_ACTION_PLACEHOLDER;
+			directives.push({ verb, parsed, start, end: negScopePrompt.length });
 		}
-		const conj = TAG_JOIN_RE.exec(verb)?.[1];
-		negScopePrompt += rawPrompt.slice(cursor, match.index);
-		const mappedStart = negScopePrompt.length;
-		negScopePrompt += conj ? `${TAG_ACTION_PLACEHOLDER} ${conj} ${TAG_ACTION_PLACEHOLDER}` : TAG_ACTION_PLACEHOLDER;
-		directives.push({ verb, isPush: verb.includes("push"), parsed, mappedStart, mappedEnd: negScopePrompt.length });
-		cursor = end;
+		// A new action line continues a negated list without becoming a second destination.
+		if (nextAction) negScopePrompt += " and ";
+		TAG_DIRECTIVE_RE.lastIndex = cursor = end;
 	}
 	negScopePrompt += rawPrompt.slice(cursor);
 
@@ -444,16 +440,17 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	const negSpans = collectNegatedSpans(negScopePrompt);
 	let tagSpanIdx = 0;
 	for (const d of directives) {
-		while (tagSpanIdx < negSpans.length && negSpans[tagSpanIdx]!.end < d.mappedEnd) tagSpanIdx++;
+		while (tagSpanIdx < negSpans.length && negSpans[tagSpanIdx]!.end < d.end) tagSpanIdx++;
 		const span = negSpans[tagSpanIdx];
-		if (span !== undefined && d.mappedStart >= span.bodyStart && d.mappedEnd <= span.end) {
-			if (d.isPush) denyTagPush = true;
+		const isPush = d.verb.includes("push");
+		if (span && d.start >= span.bodyStart && d.end <= span.end) {
+			if (isPush) denyTagPush = true;
 			if (!d.verb || d.verb.includes("creat") || d.verb.includes("tag")) denyTagCreate = true;
 			continue;
 		}
 		if (/\bor\b/i.test(d.verb)) continue;
 		hasPromptTagDirective = true;
-		if (d.isPush) promptPushTagTokens.add(d.parsed.token);
+		if (isPush) promptPushTagTokens.add(d.parsed.token);
 		if (d.parsed.invalid) anyTagInvalid = true;
 		distinctTagTokens.add(d.parsed.token);
 	}
@@ -533,9 +530,9 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	const grantForcePush = Boolean(input.initialGrants?.git?.force_push); // force push is never granted from bare prompt text
 
 	// External acquisition: granted only by trusted start text or an explicit initial grant.
-	const denyAcquisition = /\b(?:do\s+not|don'?t|never|no)\s+(?:install|download|fetch|add\s+(?:a\s+)?dependenc)/i.test(
-		rawPrompt,
-	);
+	const denyAcquisition =
+		denyInSpans(negSpans, `(?:${ACQUIRE_VERBS}|pull\\s+(?:the\\s+)?(?:image|binary|archive)|npm\\s+i)`) ||
+		/\b(?:do\s+not|don'?t|never|no)\s+(?:install|download|fetch|add\s+(?:a\s+)?dependenc)/i.test(rawPrompt);
 	const grantFullAuthorization =
 		!/\b(?:do\s+not|don'?t|never|no|not|without)\s+full\s*authorization\b/i.test(rawPrompt) &&
 		/\bfull\s*authorization\b/i.test(negScopePrompt);
@@ -554,7 +551,7 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 			Boolean(input.initialGrants?.acquisition?.network_downloads));
 	const grantShellExecution =
 		grantFullAuthorization ||
-		/\b(?:run|execute|build|test|compile|script)\b/i.test(negScopePrompt) ||
+		(SHELL_ACTION_RE.test(negScopePrompt) && !negSpans.some((s) => SHELL_ACTION_RE.test(s.body))) ||
 		Boolean(input.initialGrants?.acquisition?.shell_execution);
 
 	// Detect deploy targets and remove any explicitly negated targets.

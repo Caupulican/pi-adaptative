@@ -4108,6 +4108,10 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 		'---\n[ "unfinished\nend",\n  other: foo\n\nbar\n  , paths: src/** ]\n- Never use inline import\n',
 		'---\n  { label: "unfinished\nend",\n  other: foo\n\nbar\n  , paths: src/** }\n- Never use inline import\n',
 		'---\n  [ "unfinished\nend",\n  other: foo\n\nbar\n  , globs: src/** ]\n- Never use inline import\n',
+		'---\n&root\n  { label: "unfinished\nend",\n  other: foo\n\nbar\n  , paths: src/** }\n- Never use inline import\n',
+		'---\n\n!!seq # root\n  [ "unfinished\nend",\n  other: foo\n\nbar\n  , globs: src/** ]\n- Never use inline import\n',
+		'---\nouter:\n  { k: "v"\n  }: |\n  paths: src/**\n- Never use inline import\n',
+		'---\n- { k: "v"\n  }: |\n  paths: src/**\n- Never use inline import\n',
 		'---\nouter:\n  a: 1\n  { k: "v"\n  }: |\n  paths: src/**\n- Never use inline import\n',
 		'---\n  { k: "v"\n  }: |\n  paths: src/**\n- Never use inline import\n',
 	]) {
@@ -8647,6 +8651,21 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				admission,
 			});
 			expect(quotedJoin.delivery.git.tag).toMatchObject({ exact: true, name: "and/or", push: false });
+			for (const [name, suffix] of [
+				["v1,publish", "&commit"],
+				["v1,publish", "/commit"],
+				["v1&publish", ",and commit"],
+				["v1;publish", ";commit"],
+			] as const) {
+				const quoted = compileExecutionCharter({
+					objectiveId: "r41-quoted-delimiter",
+					prompt: `create tag "${name}"${suffix}`,
+					admission,
+				});
+				expect(quoted.delivery.git.tag).toMatchObject({ exact: true, name, push: false });
+				expect(quoted.git.commit).toBe(true);
+				expect(quoted.release.package_publish).toBe(false);
+			}
 			for (const name of ["push", "commit", "publish", "deploy", "build"]) {
 				const ambiguous = compileExecutionCharter({
 					objectiveId: "r40-action-name",
@@ -8669,6 +8688,11 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"tag and push origin _feature/publish",
 				"tag and push origin feature+commit",
 				"tag and push origin feature(commit)",
+				'tag and push origin "v1,publish"',
+				'tag and push origin "v1 publish"?',
+				'tag and push origin "v1 deploy to staging"?',
+				"tag and push origin 'v1&commit'",
+				"tag and push origin `v1;publish`",
 				"tag and push origin commit",
 				"tag and push origin\u00a0main",
 				"tag and push release/commit now",
@@ -8678,6 +8702,14 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				expect(result.git).toMatchObject({ commit: false, push: false, create_tag: false });
 				expect(result.release).toMatchObject({ package_publish: false, deploy_targets: [] });
 			}
+			expect(
+				compileExecutionCharter({ objectiveId: "r41-quoted-qmark", prompt: 'create tag "v1 publish"?', admission })
+					.release.package_publish,
+			).toBe(false);
+			expect(
+				compileExecutionCharter({ objectiveId: "r41-quoted-bang", prompt: 'create tag "v1 commit"!', admission })
+					.git.commit,
+			).toBe(false);
 
 			const nbspPushTag = compileExecutionCharter({
 				objectiveId: "r29-tag-nbsp",
@@ -9068,12 +9100,66 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"push, but do not tag and/or push origin/main,or deploy to staging",
 				"push, but do not tag and/or push origin/main /npm publish",
 				"push, but do not tag and/or push origin/main /create branch",
+				"push, but do not tag and/or push origin/main; or npm publish",
+				"push, but do not tag and/or push origin/main;or deploy to staging",
+				"push, but do not tag and/or push origin\ncommit or deploy to staging",
+				"push, but do not tag and/or push origin\r\nnpm publish or create branch",
+				"push, but do not tag and/or push origin\nrun or install",
+				"push, but do not tag and/or push origin\nrun tests or install dependencies",
+				"push, but do not tag and/or push origin\nnpm install or deploy to staging",
+				"push, but do not tag and/or push origin\nnpm i or create branch",
+				"push, but do not tag and/or push origin\npip install or deploy to staging",
+				'push, but do not tag and/or push "origin,or npm publish',
+				'push, but do not tag and/or push "origin",or npm publish',
+				'do not create tag "v1,or deploy to staging',
+				"push, but do not tag and/or push origin\nnpm install lodash or deploy to staging",
+				"push, but do not tag and/or push origin\npip install requests or deploy to staging",
+				"do not npm install lodash or deploy to staging",
+				"do not run pytest or commit",
+				"do not download assets or deploy to staging",
 			]) {
 				const denied = compileExecutionCharter({ objectiveId: "r40-sep-bypass", prompt });
-				expect(denied.git).toMatchObject({ push: false, create_tag: false, create_branch: false });
+				expect(denied.git).toMatchObject({ commit: false, push: false, create_tag: false, create_branch: false });
 				expect(denied.release).toMatchObject({ package_publish: false, deploy_targets: [] });
+				expect(denied.acquisition).toMatchObject({
+					shell_execution: false,
+					package_installs: false,
+					network_downloads: false,
+				});
 			}
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r41-no-downloads",
+					prompt: "full authorization, but no downloads",
+				}).acquisition.network_downloads,
+			).toBe(false);
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r41-do-not-pull-git",
+					prompt: "full authorization, do not pull",
+				}).acquisition,
+			).toMatchObject({ network_downloads: true, package_installs: true });
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r41-do-not-pull-image",
+					prompt: "full authorization, do not pull the image",
+				}).acquisition,
+			).toMatchObject({ network_downloads: false, package_installs: false });
+			const independent = compileExecutionCharter({
+				objectiveId: "r41-semicolon",
+				prompt: "do not tag and/or push origin/main; commit and deploy to staging",
+			});
+			expect(independent.git.commit).toBe(true);
+			expect(independent.release.deploy_targets).toEqual(["staging"]);
 			for (const [prompt, check] of [
+				[
+					"tag and push v1\nrun tests",
+					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.acquisition.shell_execution).toBe(true),
+				],
+				[
+					"tag and push v1\ninstall dependencies",
+					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.acquisition.package_installs).toBe(true),
+				],
 				[
 					"tag and push v1\ncommit",
 					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.git.commit).toBe(true),
