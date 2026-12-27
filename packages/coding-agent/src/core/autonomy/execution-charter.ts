@@ -183,14 +183,18 @@ const PUBLISH_OBJECTS = new Set(["package", "it", "this"]);
 const DEST_TOKEN_RE = /^[a-z0-9][a-z0-9_/-]*(?:[.:][a-z0-9_/-]+)*$/;
 const DEPLOY_TOKEN_RE = /^[a-z0-9_-]+$/;
 type NegToken = Readonly<{ start: number; end: number; lower: string }>;
-function tokenizeNegText(text: string): NegToken[] {
-	const tokens: NegToken[] = [];
-	const negTokRe = /don't(?!\w)|\w[\w-]*(?:[.:](?!(?:do[ \t]+not|don'?t|never|no|without)(?![\w-]))[\w-]+)*|\S/gi;
-	for (const m of text.matchAll(negTokRe)) {
-		tokens.push({ start: m.index, end: m.index + m[0].length, lower: m[0].toLowerCase() });
-	}
-	return tokens;
-}
+const NEG_OPERAND_SRC = `(?:[${TAG_ACTION_PLACEHOLDER}${PULL_ACTION_PLACEHOLDER}]|(?:${[...[...ACTION_STARTS].filter((w) => w !== PULL_ACTION_PLACEHOLDER), "git", "tags", "branches", "branching", "grant", "give", "full(?:authorization)?", "add", "set(?:up)?"].join("|")}|(?:${[...ARTICLES].join("|")})\\s+(?:(?:git\\s+)?tags?|(?:github\\s+)?releas(?:e|ing)|branch(?:es|ing)?))\\b)`;
+// Split a negator after punctuation only when followed by a negatable action operand.
+const NEG_TOK_RE = new RegExp(
+	`don't(?!\\w)|\\w[\\w-]*(?:[.:](?!(?:do\\s+not|don'?t|never|no|without)\\s+${NEG_OPERAND_SRC})[\\w-]+)*|\\S`,
+	"gi",
+);
+const tokenizeNegText = (text: string): NegToken[] =>
+	Array.from(text.matchAll(NEG_TOK_RE), (m) => ({
+		start: m.index,
+		end: m.index + m[0].length,
+		lower: m[0].toLowerCase(),
+	}));
 const isDeployTarget = (tok: NegToken) => DEPLOY_TOKEN_RE.test(tok.lower) && !DEPLOY_STOP_WORDS.has(tok.lower);
 const continuesDest = (t: readonly NegToken[], i: number): boolean =>
 	i + 2 < t.length &&
@@ -231,13 +235,22 @@ const COMMAND_ARG_RE = new RegExp(
 	`([\\s,;&]+)(don't\\b|(?:${ARG_PART_SRC}|,(?=[<>=!~])|&(?=[\\w.-]+=))+(?:${OPEN_QUOTE_SRC})?|${OPEN_QUOTE_SRC})`,
 	"iy",
 );
-const GIT_VALUE_SRC =
-	/(?:\\(?:[ \t](?![ \t]*(?:pull\b|-))|[;&|"'`])?|"(?:\\[^\r\n]|[^"\\\r\n])*"|'[^'\r\n]*'|`[^`\r\n]*`|[^\s;&|"'\\`])+/
-		.source;
+// Prefer Windows separators for git.exe and Windows paths. Else a backslash can escape a space.
+const WIN_ROOT_SRC = "(?:[a-z]:[\\\\/]|\\\\\\\\)";
+const WINDOWS_PATH_SRC = `(?:[\\w.-]+=)?(?:["'\`]?${WIN_ROOT_SRC}|[\\w.-]*\\\\(?=[\\w.]))`;
+const WINDOWS_VALUE_SRC = `(?:"${WIN_ROOT_SRC}[^"\\r\\n]*"|"(?!${WIN_ROOT_SRC})(?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])*"|'[^'\\r\\n]*'|\`[^\`\\r\\n]*\`|[^\\s;&|"'\`])+`;
+const SHELL_VALUE_SRC = /(?:\\[^\r\n]|"(?:\\[^\r\n]|[^"\\\r\n])*"|'[^'\r\n]*'|`[^`\r\n]*`|[^\s;&|"'\\`])+/.source;
+const GIT_VALUE_SRC = `(?:(?=${WINDOWS_PATH_SRC})${WINDOWS_VALUE_SRC}|(?!${WINDOWS_PATH_SRC})${SHELL_VALUE_SRC})`;
 const GIT_LONG_VAL_OPT = "(?:git-dir|work-tree|namespace|exec-path|super-prefix|config-env|attr-source)";
-const GIT_OPTION_SRC = `(?:-c[ \\t]*${GIT_VALUE_SRC}|-(?!c)[a-z]|--${GIT_LONG_VAL_OPT}(?:=|[ \\t]+)${GIT_VALUE_SRC}|--(?!${GIT_LONG_VAL_OPT}(?:[= \\t]|$))[\\w-]+(?:=${GIT_VALUE_SRC})?)`;
+function gitPrefix(executable: string, value: string): string {
+	const qCmd = (q: '"' | "'") =>
+		`${q === "'" ? "(?<!\\w)" : ""}${q}(?:(?:[a-z]:|\\.{1,2}|~)?[\\\\/](?:[^${q}\\r\\n,;&|]*[\\\\/])?|(?!(?:[a-z]:|\\.{1,2}|~)?[\\\\/])[^${q}\\r\\n\\s,;&|]*[\\\\/])?${executable}${q}`;
+	const command = `(?:\\b${executable}|${qCmd('"')}|${qCmd("'")})`;
+	const option = `(?:-c[ \\t]*${value}|-(?!c)[a-z]|--${GIT_LONG_VAL_OPT}(?:=|[ \\t]+)${value}|--(?!${GIT_LONG_VAL_OPT}(?:[= \\t]|$))[\\w-]+(?:=${value})?)`;
+	return `${command}(?:[ \\t]+${option})*`;
+}
 const PULL_MASK_RE = new RegExp(
-	`\\bgit(?:\\.exe)?(?:[ \\t]+${GIT_OPTION_SRC})*(?:[ \\t]+(pull)\\b)?|\\b(pull)(?=[ \\t]+(?:--?[\\w-]+|[\\w.-]+/|(?:origin|upstream)\\b))`,
+	`(?:${gitPrefix("git\\.exe", WINDOWS_VALUE_SRC)}|${gitPrefix("git", GIT_VALUE_SRC)})(?:[ \\t]+(pull)(?![\\w-]))?|\\b(pull)(?=[ \\t]+(?:--?[\\w-]+|[\\w.-]+/|(?:origin|upstream)\\b))`,
 	"gi",
 );
 function commandArgsEnd(text: string, end: number, singleLine = false): number {
@@ -268,13 +281,25 @@ function commandArgsEnd(text: string, end: number, singleLine = false): number {
 		if (!q && !depth.some(Boolean) && /[.!?]$/.test(arg) && !/^\.{1,2}$/.test(arg)) return end - 1;
 	}
 }
+function isGitPathPrefix(p: string): boolean {
+	if (/^(?:[a-z]:|\.{1,2}|~)[\\/]|^\\\\|^\/[^/]+\//i.test(p) || (p.endsWith("\\") && p.length > 1)) return true;
+	const parts = p.endsWith("/") && !/^\/+$|:/.test(p) ? p.slice(0, -1).split("/") : undefined;
+	return !!parts && !parts.some((s) => startsAction(s.toLowerCase()) || /^(?:tags|branches|branching)$/i.test(s));
+}
 function maskPullRefs(text: string): string {
 	let [out, cur] = ["", 0];
 	for (const m of text.matchAll(PULL_MASK_RE)) {
 		if (m.index < cur || !(m[1] || m[2])) continue;
 		// Keep a single list item so neither Git options nor refspecs can be interpreted as actions.
-		out += `${text.slice(cur, m.index)}${PULL_ACTION_PLACEHOLDER}`;
+		let start = m.index;
+		if (m[1] && !/["']/.test(m[0][0]!) && /[\\/]/.test(text[start - 1] ?? "")) {
+			while (start > cur && !/[\s,;&|"'`()[\]{}]/.test(text[start - 1]!)) start--;
+			// A slash may also join actions, as in "do not push/git pull" or "do not commit /git pull".
+			if (!isGitPathPrefix(text.slice(start, m.index))) start = m.index;
+		}
+		out += `${text.slice(cur, start)}${PULL_ACTION_PLACEHOLDER}`;
 		cur = commandArgsEnd(text, m.index + m[0].length, true);
+		if (/^[[({]/.test(text[cur] ?? "")) out += " ";
 	}
 	return out + text.slice(cur);
 }
@@ -283,6 +308,7 @@ function matchNegItem(text: string, tokens: readonly NegToken[], i: number): num
 	if (i >= len) return -1;
 	const first = tokens[i]!.lower;
 	if (first === TAG_ACTION_PLACEHOLDER) return readToDest(tokens, i + 1);
+	if (first === "git" && i + 1 < len && tokens[i + 1]!.lower !== "git") return matchNegItem(text, tokens, i + 1);
 	const isCreate = first === "create" || first === "creating";
 	const isPush = first === "push" || first === "pushing";
 	let k = isCreate || isPush ? i + 1 : i;
@@ -309,7 +335,7 @@ function matchNegItem(text: string, tokens: readonly NegToken[], i: number): num
 		}
 		return n;
 	}
-	const pk = /^(?:npm|package|pip|git)$/.test(first) && i + 1 < len ? i + 1 : i;
+	const pk = /^(?:npm|package|pip)$/.test(first) && i + 1 < len ? i + 1 : i;
 	const verb = tokens[pk]!.lower;
 	if (verb === "publish" || verb === "publishing") {
 		const objIdx = matchOptArticleBefore(tokens, pk + 1, (t) => PUBLISH_OBJECTS.has(t.lower));
@@ -658,6 +684,17 @@ const acquisitionDenials = {
 function missingAcquisition(key: keyof ExecutionCharterAcquisitionPolicy): AuthorityDecision {
 	return { outcome: "deny", reason: acquisitionDenials[key], missingAuthority: `acquisition:${key}` };
 }
+function gitDecision(
+	git: ExecutionCharterGitPolicy,
+	key: Exclude<keyof ExecutionCharterGitPolicy, "force_push">,
+): AuthorityDecision {
+	if (git[key]) return { outcome: "allow", grantRef: `charter:git.${key}` };
+	return {
+		outcome: "deny",
+		reason: `Git ${key} is not authorized in the execution charter`,
+		missingAuthority: `git:${key}`,
+	};
+}
 /**
  * Mechanically evaluates an action against the compiled ExecutionCharter (and optional live owner
  * grants recorded mid-session). Returns allow or deny. Never returns an interactive approval prompt.
@@ -690,53 +727,13 @@ export function evaluateCharterAuthority(
 		return { outcome: "allow", grantRef: "charter:git.force_push" };
 	}
 
-	// Push check
 	if (action.pushRequested || action.kind === "push" || action.kind === "git_push") {
-		if (!charter.git.push) {
-			return {
-				outcome: "deny",
-				reason: "Git push is not authorized in the execution charter",
-				missingAuthority: "git:push",
-			};
-		}
-		return { outcome: "allow", grantRef: "charter:git.push" };
+		return gitDecision(charter.git, "push");
 	}
-
-	// Commit check
-	if (action.kind === "commit" || action.kind === "git_commit") {
-		if (!charter.git.commit) {
-			return {
-				outcome: "deny",
-				reason: "Git commit is not authorized in the execution charter",
-				missingAuthority: "git:commit",
-			};
-		}
-		return { outcome: "allow", grantRef: "charter:git.commit" };
-	}
-
-	// Git tag check
-	if (action.kind === "create_tag" || action.kind === "git_tag") {
-		if (!charter.git.create_tag) {
-			return {
-				outcome: "deny",
-				reason: "Git create_tag is not authorized in the execution charter",
-				missingAuthority: "git:create_tag",
-			};
-		}
-		return { outcome: "allow", grantRef: "charter:git.create_tag" };
-	}
-
-	// Git branch check
-	if (action.kind === "create_branch" || action.kind === "git_branch") {
-		if (!charter.git.create_branch) {
-			return {
-				outcome: "deny",
-				reason: "Git create_branch is not authorized in the execution charter",
-				missingAuthority: "git:create_branch",
-			};
-		}
-		return { outcome: "allow", grantRef: "charter:git.create_branch" };
-	}
+	if (action.kind === "commit" || action.kind === "git_commit") return gitDecision(charter.git, "commit");
+	if (action.kind === "create_tag" || action.kind === "git_tag") return gitDecision(charter.git, "create_tag");
+	if (action.kind === "create_branch" || action.kind === "git_branch")
+		return gitDecision(charter.git, "create_branch");
 
 	// Package publish check
 	if (action.publishRequested || action.kind === "publish" || action.kind === "package_publish") {

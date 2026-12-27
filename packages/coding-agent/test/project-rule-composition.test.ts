@@ -29,7 +29,7 @@ import {
 	type SessionAdaptiveRuntimeAttachDeps,
 	type SessionProjectRulesWiringDeps,
 } from "../src/core/agent-session-composition.ts";
-import { compileExecutionCharter } from "../src/core/autonomy/execution-charter.ts";
+import { compileExecutionCharter, evaluateCharterAuthority } from "../src/core/autonomy/execution-charter.ts";
 import { readScopeViolation } from "../src/core/autonomy/read-scope-admission.ts";
 import {
 	type BoundCommitGitOps,
@@ -8626,6 +8626,31 @@ for (const scenario of process.platform === "win32" ? [0, 1, 2, 3] : [0, 1, 2, 3
 	}, 30_000);
 }
 
+it("preserves Git grant references, denial keys and force-push precedence", () => {
+	const allowed = compileExecutionCharter({
+		objectiveId: "r45-git-grants",
+		initialGrants: { git: { push: true, commit: true, create_tag: true, create_branch: true } },
+	});
+	const denied = compileExecutionCharter({ objectiveId: "r45-no-grants" });
+	for (const [kind, key] of [
+		["git_push", "push"],
+		["git_commit", "commit"],
+		["git_tag", "create_tag"],
+		["git_branch", "create_branch"],
+	] as const) {
+		expect(evaluateCharterAuthority(allowed, { kind })).toEqual({ outcome: "allow", grantRef: `charter:git.${key}` });
+		expect(evaluateCharterAuthority(denied, { kind })).toEqual({
+			outcome: "deny",
+			reason: `Git ${key} is not authorized in the execution charter`,
+			missingAuthority: `git:${key}`,
+		});
+	}
+	expect(evaluateCharterAuthority(allowed, { kind: "push", forcePushRequested: true })).toMatchObject({
+		outcome: "deny",
+		missingAuthority: "git:force_push",
+	});
+});
+
 it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwrite custody (5B-8a)", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-r29-delivery-5b8a-"));
 	try {
@@ -9166,9 +9191,33 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"do not git pull origin feature(no-publish) or commit",
 				"do not git pull origin\nmain or deploy to staging",
 				"do not git pull origin/main (fast-forward only) or deploy to staging",
+				"do not git pull origin/main(fast-forward only) or deploy to staging",
+				"do not git -C /tmp/my\\ -repo pull origin main or deploy to staging",
+				"do not git -C /tmp/my\\ pull-request pull origin main or deploy to staging",
+				"do not /usr/bin/git -C repo pull origin main or deploy to staging",
+				"push, but do not push/git pull origin main",
+				"do not commit/push/git pull origin main or deploy to staging",
+				'do not "C:\\Program Files\\Git\\bin\\git.exe" -C C:\\repo\\ pull origin main or deploy to staging',
+				"do not C:\\Tools\\Git\\bin\\git.exe -C C:\\repo\\ pull origin main or deploy to staging",
 				"do not git.exe -C C:\\repo\\ pull origin main or deploy to staging",
+				"do not commit /git pull origin main or deploy to staging",
+				"do not tools\\git.exe pull origin main or deploy to staging",
+				"do not ~/bin/git pull origin main or deploy to staging",
+				"do not bin/git pull origin main or deploy to staging",
+				'do not git -C "C:\\repo\\" pull origin main or deploy to staging',
+				"do not git -c core.worktree=C:\\repo\\ pull origin main or deploy to staging",
+				"do not push HEAD:no to origin or deploy to staging",
+				"do not push feature.no onto main or deploy to staging",
+				"do not push to git.no main or deploy to staging",
+				"do not push to git.no new/feature or deploy to staging",
+				'push, but do not push/"git" pull origin main',
+				"do not git push origin main or deploy to staging",
+				"do not git commit or deploy to staging",
+				"do not git branch or deploy to staging",
 				"do not create tag\ngit pull origin\nmain or deploy to staging",
 				"do not create tag\ngit pull origin/main (fast-forward only) or deploy to staging",
+				"do not create tag\ngit pull origin/main(fast-forward only) or deploy to staging",
+				"do not tag and push\ngit pull origin/main[fast-forward only] or commit",
 				"do not create tag\ngit pull origin/main,or deploy to staging",
 				'do not git -C "repo path" pull origin main or commit',
 				"do not git pull origin tag v1 or deploy to staging",
@@ -9258,6 +9307,21 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"git pull origin feature\\(publish\\)",
 				"git pull origin feature{publish}",
 				"git -C C:\\work\\publish\\ pull origin main",
+				"git -C C:\\work\\publish\\ --no-pager pull origin main",
+				"git.exe -C .\\ pull origin publish",
+				"git.exe -C repo\\ pull origin publish",
+				"git -C .\\ publish pull origin main",
+				"git -C \\\\host\\publish\\ pull origin main",
+				"git -C /tmp/my\\ -publish pull origin main",
+				"git -C /tmp/my\\ pull-request/publish pull origin main",
+				'git -C "C:\\work\\publish\\" pull origin main',
+				'git -C "\\\\host\\publish\\" pull origin main',
+				"git -c core.worktree=C:\\work\\publish\\ pull origin main",
+				'git -c core.worktree="C:\\work\\publish\\" pull origin main',
+				'git.exe -c user.name="a\\" publish" pull origin main',
+				'git.exe -C "C:\\work\\publish\\" -c user.name="a\\" publish" pull origin main',
+				'"./git" pull origin publish',
+				'"tools\\git.exe" pull origin publish',
 			]) {
 				const result = compileExecutionCharter({ objectiveId: "r42-pull-ref", prompt: `${prompt} and commit` });
 				expect(result.release.package_publish).toBe(false);
@@ -9274,6 +9338,15 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"push, git pull origin/main foo(bar:do not push)",
 				"push, git pull origin/main foo(bar/do not push)",
 				"push, git pull origin/main foo(bar:don't push)",
+				"push, git pull origin/main foo(bar:do\nnot push)",
+				"push, git pull origin/main foo(bar.do\u00a0not push)",
+				"push, create tag\ngit pull origin/main(foo:do not push)",
+				"push, 'don't push and /usr/bin/git' pull origin main",
+				"push; don't push feature/git' pull origin main",
+				'push, "do not push; /usr/bin/git" pull origin main',
+				'push, "do not push /usr/bin/git" pull origin main',
+				"push, git pull origin/main foo(bar:no git push)",
+				"push, git pull origin/main foo(bar:do not git pull origin main or push)",
 			]) {
 				expect(compileExecutionCharter({ objectiveId: "r43-pull-denial", prompt }).git.push).toBe(false);
 			}
@@ -9289,6 +9362,19 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 			});
 			expect(refspecNo.git.push).toBe(false);
 			expect(refspecNo.release.deploy_targets).toEqual([]);
+			for (const ref of ["HEAD:no", "HEAD:never", "HEAD:no/release", "feature.no", "HEAD:without"]) {
+				for (const prompt of [
+					`do not push origin ${ref} or deploy to staging`,
+					`do not push ${ref} to origin or deploy to staging`,
+				]) {
+					const charter = compileExecutionCharter({ objectiveId: "r45-refspec-ending", prompt });
+					expect(charter.git.push).toBe(false);
+					expect(charter.release.deploy_targets).toEqual([]);
+				}
+			}
+			expect(
+				compileExecutionCharter({ objectiveId: "r45-escaped-space", prompt: "git -C my\\ pull push" }).git.push,
+			).toBe(true);
 			expect(
 				compileExecutionCharter({
 					objectiveId: "r44-pull-backslash-redos",
