@@ -718,35 +718,46 @@ export class ExtensionBindingController {
 				getSystemPrompt: () => this.deps.getSystemPrompt(),
 			},
 			{
-				registerProvider: (name, config) => {
+				providerTx: {
+					begin: () =>
+						this.reloadProviderTx ? undefined : this.deps.getModelRegistry().beginProviderTransaction(),
+					commit: (token) => this.deps.getModelRegistry().commitProviderTransaction(token),
+					rollback: (token) => {
+						this.deps.getModelRegistry().rollbackProviderTransaction(token);
+						this.deps.refreshCurrentModelFromRegistry();
+					},
+				},
+				registerProvider: (name, config, tx) => {
 					assertResourceMutation();
 					if (this.isProviderRunnerRetiring(runner)) {
 						throw new Error("Retiring extension cannot register providers during shutdown.");
 					}
 					const registry = this.deps.getModelRegistry();
-					if (this.reloadProviderTx) registry.registerProviderInTransaction(name, config, this.reloadProviderTx);
+					const activeTx = tx ?? this.reloadProviderTx;
+					if (activeTx) registry.registerProviderInTransaction(name, config, activeTx);
 					else registry.registerProvider(name, config);
 					this.deps.refreshCurrentModelFromRegistry();
 				},
-				unregisterProvider: (name) => {
+				unregisterProvider: (name, tx) => {
 					assertResourceMutation();
 					if (this.isProviderRunnerRetiring(runner)) return false;
 					const registry = this.deps.getModelRegistry();
-					if (this.reloadProviderTx)
+					const activeTx = tx ?? this.reloadProviderTx;
+					if (activeTx)
 						registry.unregisterProvidersIfGenerationMatches(
 							[{ name, generation: registry.getProviderGeneration(name) }],
-							this.reloadProviderTx,
+							activeTx,
 						);
 					else registry.unregisterProvider(name);
 					this.deps.refreshCurrentModelFromRegistry();
 					return true;
 				},
-				unregisterProviderIfGenerationMatches: (name, generation) => {
+				unregisterProviderIfGenerationMatches: (name, generation, tx) => {
 					assertResourceMutation();
 					if (this.isProviderRunnerRetiring(runner)) return false;
 					this.deps
 						.getModelRegistry()
-						.unregisterProvidersIfGenerationMatches([{ name, generation }], this.reloadProviderTx);
+						.unregisterProvidersIfGenerationMatches([{ name, generation }], tx ?? this.reloadProviderTx);
 					this.deps.refreshCurrentModelFromRegistry();
 					return true;
 				},

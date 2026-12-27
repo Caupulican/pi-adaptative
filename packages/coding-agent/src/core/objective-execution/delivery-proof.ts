@@ -27,8 +27,10 @@ import {
 	CommitPublicationIndeterminateError,
 	captureOwnedIndexState,
 	captureTagSigningPolicy,
+	dispatchBoundTagRef,
 	expectedOwnedIndexStateFromTree,
 	prepareSignedTagObject,
+	TagPublicationIndeterminateError,
 	writeBoundCommit,
 } from "./delivery-bound-commit.ts";
 import type { CommitReceipt, PublishReceipt, PushReceipt, SideEffectReceipt } from "./delivery-bundle.ts";
@@ -65,7 +67,7 @@ const LOCAL_GIT_TIMEOUT_MS = 30_000;
 const NETWORK_GIT_TIMEOUT_MS = 120_000;
 const GIT_OUTPUT_MAX_BYTES = 1_048_576;
 
-export { CommitIndexSyncError, CommitPublicationIndeterminateError };
+export { CommitIndexSyncError, CommitPublicationIndeterminateError, TagPublicationIndeterminateError };
 
 /** Only a check made before a Git write can authorize reconsidering the candidate. */
 export class CandidateChangedBeforeDispatch extends Error {}
@@ -206,20 +208,19 @@ export function provePublishReceipt(input: {
 	readonly reportedId?: string;
 	readonly error?: string;
 	readonly expectedIntegrity?: string;
+	readonly reportedMetadata?: Pick<PublishReceipt, "packageName" | "version" | "registry" | "integrity">;
 	readonly observation?: PublishProofObservation;
 }): SideEffectReceipt<PublishReceipt> {
-	if (input.error) return { state: "failed", error: input.error };
+	const failDetail = input.reportedId
+		? { detail: { publicationId: input.reportedId, ...input.reportedMetadata } }
+		: {};
+	if (input.error) return { state: "failed", error: input.error, ...failDetail };
 	if (!input.reportedId) return { state: "failed", error: "Missing id" };
-	if (!input.observation) return { state: "failed", error: "publish_proof_unavailable" };
-	if (input.observation.publicationId !== input.reportedId) {
-		return { state: "failed", error: "publish_id_mismatch" };
-	}
-	if (
-		(input.expectedIntegrity && input.observation.integrity !== input.expectedIntegrity) ||
-		(input.expectedIntegrity && !input.observation.integrity)
-	) {
-		return { state: "failed", error: "publish_integrity_mismatch" };
-	}
+	if (!input.observation) return { state: "failed", error: "publish_proof_unavailable", ...failDetail };
+	if (input.observation.publicationId !== input.reportedId)
+		return { state: "failed", error: "publish_id_mismatch", ...failDetail };
+	if (input.expectedIntegrity && input.observation.integrity !== input.expectedIntegrity)
+		return { state: "failed", error: "publish_integrity_mismatch", ...failDetail };
 	return {
 		state: "proven",
 		detail: {
@@ -240,27 +241,26 @@ export function proveDeployReceipt(input: {
 	readonly expectedArtifactDigest?: string;
 	readonly observation?: DeployProofObservation;
 }): SideEffectReceipt<{ target: string; deploymentId?: string }> {
-	if (input.error) return { state: "failed", error: input.error, detail: { target: input.target } };
-	if (!input.reportedId) return { state: "failed", error: "Missing id", detail: { target: input.target } };
-	if (!input.observation)
-		return { state: "failed", error: "deploy_proof_unavailable", detail: { target: input.target } };
-	if (input.observation.target !== input.target || input.observation.deploymentId !== input.reportedId) {
-		return { state: "failed", error: "deploy_id_mismatch", detail: { target: input.target } };
-	}
+	const detail = input.reportedId
+		? { target: input.target, deploymentId: input.reportedId }
+		: { target: input.target };
+	if (input.error) return { state: "failed", error: input.error, detail };
+	if (!input.reportedId) return { state: "failed", error: "Missing id", detail };
+	if (!input.observation) return { state: "failed", error: "deploy_proof_unavailable", detail };
+	if (input.observation.target !== input.target || input.observation.deploymentId !== input.reportedId)
+		return { state: "failed", error: "deploy_id_mismatch", detail };
 	if (
 		input.observation.deployedRevision !== undefined &&
 		input.expectedRevision !== undefined &&
 		input.observation.deployedRevision !== input.expectedRevision
-	) {
-		return { state: "failed", error: "deploy_revision_mismatch", detail: { target: input.target } };
-	}
+	)
+		return { state: "failed", error: "deploy_revision_mismatch", detail };
 	if (
 		input.observation.artifactDigest !== undefined &&
 		input.expectedArtifactDigest !== undefined &&
 		input.observation.artifactDigest !== input.expectedArtifactDigest
-	) {
-		return { state: "failed", error: "deploy_artifact_mismatch", detail: { target: input.target } };
-	}
+	)
+		return { state: "failed", error: "deploy_artifact_mismatch", detail };
 	return {
 		state: "proven",
 		detail: { target: input.observation.target, deploymentId: input.observation.deploymentId },
@@ -1051,13 +1051,17 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			assertReadyToWrite(signal, undefined, assertAuthority);
 			await verifyTagReady();
 			await assertTagSigningPolicyUnchanged(deliveryRoot, tagPolicy, boundCommitGit, candidateChanged, signal);
-			await gitTextWithInput(
+			assertReadyToWrite(signal, undefined, assertAuthority);
+			return dispatchBoundTagRef({
 				deliveryRoot,
-				["update-ref", "--stdin", "-z"],
-				`verify HEAD\0${sha}\0option no-deref\0create ${ref}\0${objectSha}\0`,
-				{ signal },
-			);
-			return { tag: tagName, targetSha: commitSha, objectSha };
+				tagName,
+				ref,
+				sha,
+				objectSha,
+				commitSha,
+				signal,
+				git: boundCommitGit,
+			});
 		},
 		async pushTag(request, signal, beforeWrite, assertAuthority) {
 			assertVerifiedWorktree();

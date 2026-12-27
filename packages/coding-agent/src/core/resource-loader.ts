@@ -44,6 +44,7 @@ import {
 	hasProfileExtensionImportAuthority,
 	isDefaultOnBundledExtension,
 	isExtensionPathAllowedForImport,
+	isResourceExplicitlyDisabledWithCanonical,
 	isResourcePathAllowedWithCanonical,
 	isWorkerAdmittedExtensionPath,
 	isWorkerSafeExtensionPath,
@@ -300,6 +301,8 @@ export function loadRawProjectContextFiles(options: {
 	projectTrusted?: boolean;
 	/** When true, walk cwd/ancestor context files. Default is global `agentDir` files only. */
 	includeProject?: boolean;
+	/** Optional pre-read gate evaluated before canonicalization, deduping, or reading from disk. */
+	shouldRead?: (filePath: string) => boolean;
 	/** Testable filesystem case semantics; production defaults to the current platform. */
 	platform?: NodeJS.Platform;
 }): Array<{ path: string; rawContent: string }> {
@@ -312,6 +315,7 @@ export function loadRawProjectContextFiles(options: {
 	const seen = new Set<string>();
 	const readNew = (dir: string, blockProjectTargets = false) =>
 		loadRawContextFilesFromDir(dir, (filePath) => {
+			if (options.shouldRead && !options.shouldRead(filePath)) return false;
 			if (
 				blockProjectTargets &&
 				isProjectInstructionDenied(filePath, {
@@ -354,13 +358,7 @@ export function loadProjectContextFiles(options: {
 	includeProject?: boolean;
 	platform?: NodeJS.Platform;
 }): Array<{ path: string; content?: string }> {
-	return loadRawProjectContextFiles({
-		cwd: options.cwd,
-		agentDir: options.agentDir,
-		projectTrusted: options.projectTrusted,
-		includeProject: options.includeProject === true,
-		platform: options.platform,
-	}).map((file) =>
+	return loadRawProjectContextFiles(options).map((file) =>
 		isGlobalAgentsFile(file.path, options.agentDir, options.platform)
 			? { path: file.path, content: sanitizeContextFileContent(file.path, file.rawContent) }
 			: { path: file.path },
@@ -553,7 +551,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		return {
 			projectContextEnabled: !this.noContextFiles && this.settingsManager.getProjectContextFiles() === "on-demand",
 			projectTrusted: this.settingsManager.isProjectTrusted(),
-			isPathAllowed: (path: string) => this.settingsManager.isResourceAllowedByProfile("agents", path, this.cwd),
+			isPathAllowed: (path: string) => this.allowResource("agents", path),
 		};
 	}
 	private readAdmittedAgentsContent(filePath: string): string | undefined {
@@ -664,18 +662,21 @@ export class DefaultResourceLoader implements ResourceLoader {
 		agentEmbeddedProfiles: Record<string, ResourceProfileSettings>;
 	} {
 		// Global files always load; project/ancestor files require `projectContextFiles: "on-demand"` and no `-nc`.
+		// Metadata-only discovery of `<resource-profile>` blocks; denied/disabled files never read from disk.
 		const rawAgentsFiles = loadRawProjectContextFiles({
 			cwd: this.cwd,
 			agentDir: this.agentDir,
 			projectTrusted: this.settingsManager.isProjectTrusted(),
 			includeProject: !this.noContextFiles && this.settingsManager.getProjectContextFiles() === "on-demand",
-		}).filter((file) => this.isInstructionPathAdmitted(file.path, undefined, projectRoots));
+			shouldRead: (p) =>
+				this.isInstructionPathAdmitted(p, undefined, projectRoots) &&
+				!isResourceExplicitlyDisabledWithCanonical(this.settingsManager, "agents", p, ...this.profileArgs(p), {
+					includeDiscovered: false,
+				}),
+		});
 		const agentEmbeddedProfiles: Record<string, ResourceProfileSettings> = {};
 		const activeProfileNames = this.settingsManager.getActiveResourceProfileNames();
-		// Metadata-only discovery of `<resource-profile>` blocks; denied/disabled files never contribute definitions.
-		const opts = { includeDiscovered: false };
 		for (const file of rawAgentsFiles) {
-			if (this.settingsManager.isResourceExplicitlyDisabled("agents", file.path, this.cwd, opts)) continue;
 			try {
 				collectResourceProfileBlocks(file.rawContent, activeProfileNames, agentEmbeddedProfiles);
 			} catch {}
@@ -1400,10 +1401,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 			frontmatterCache: this.skillFrontmatter,
 			isPathAllowed: (path) => {
 				const meta = metadataByPath?.get(path);
-				if (
-					!this.settingsManager.isResourceAllowedByProfile("skills", path, this.profileBases(path, meta, this.cwd))
-				)
-					return false;
+				if (!this.allowResource("skills", path, meta)) return false;
 				// A directory scan can encounter a link into the project beneath an admitted user root.
 				if (this.isInstructionPathAdmitted(path, meta?.scope)) return true;
 				if (basename(path) === "SKILL.md" && dirname(dirname(path)) === userSkillsDir && !isWorkerSession())
@@ -1439,13 +1437,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 				// Profile UAC and instruction boundary: denied prompt templates are never read from disk.
 				isPathAllowed: (path) => {
 					const meta = metadataByPath?.get(path);
-					return (
-						this.settingsManager.isResourceAllowedByProfile(
-							"prompts",
-							path,
-							this.profileBases(path, meta, this.cwd),
-						) && this.isInstructionPathAdmitted(path, meta?.scope)
-					);
+					return this.allowResource("prompts", path, meta) && this.isInstructionPathAdmitted(path, meta?.scope);
 				},
 			});
 			const winners = new Map<string, PromptTemplate>();

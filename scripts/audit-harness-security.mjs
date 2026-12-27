@@ -575,7 +575,6 @@ function findParamSubstClose(
 		if (budget) budget.incomplete = true;
 		return end;
 	}
-	let braceDepth = 1;
 	const scan = { quote: null, escapedChar: false };
 	for (let j = bodyStart; j < end; j++) {
 		const ch = command[j];
@@ -607,14 +606,7 @@ function findParamSubstClose(
 			scan.quote = ch;
 			continue;
 		}
-		if (ch === "{") {
-			braceDepth++;
-			continue;
-		}
-		if (ch === "}") {
-			braceDepth--;
-			if (braceDepth === 0) return j;
-		}
+		if (ch === "}") return j;
 	}
 	if (markUnclosed && budget) budget.incomplete = true;
 	return end;
@@ -1972,6 +1964,7 @@ function findQuotedOutputSpans(command, budget = null) {
 	let segIsOutputCmd = null;
 	let segUnquoted = "";
 	let segSpans = [];
+	let segIncompleteParam = false;
 	let canStartComment = true;
 
 	const pushSubSpan = (subEnd) => {
@@ -1985,6 +1978,7 @@ function findQuotedOutputSpans(command, budget = null) {
 			for (const span of segSpans) spans.push(span);
 		}
 		segSpans = [];
+		segIncompleteParam = false;
 	};
 
 	const maybeRecordSpan = (quoteEnd) => {
@@ -2037,6 +2031,7 @@ function findQuotedOutputSpans(command, budget = null) {
 					});
 					if (closeIdx >= command.length) {
 						quoteComplexExec = true;
+						segIncompleteParam = true;
 						i = closeIdx;
 						continue;
 					}
@@ -2115,6 +2110,8 @@ function findQuotedOutputSpans(command, budget = null) {
 				i = closeIdx;
 				continue;
 			}
+			if (cmdSubstDepth === 0) segUnquoted += ch;
+			segIncompleteParam = true;
 			canStartComment = false;
 		} else if (cmdSubstDepth === 0 && !inBacktick) {
 			const redirLen = matchUnquotedRedirOp(command, i, command.length);
@@ -2123,13 +2120,13 @@ function findQuotedOutputSpans(command, budget = null) {
 				i += redirLen - 1;
 				canStartComment = false;
 			} else if (ch === ";" || ch === "\n") {
-				flushSeg(false);
+				flushSeg(segIncompleteParam);
 				segHeadStart = i + 1;
 				segIsOutputCmd = null;
 				segUnquoted = "";
 				canStartComment = true;
 			} else if ((ch === "&" && command[i + 1] === "&") || (ch === "|" && command[i + 1] === "|")) {
-				flushSeg(false);
+				flushSeg(segIncompleteParam);
 				segHeadStart = i + 2;
 				segIsOutputCmd = null;
 				segUnquoted = "";
@@ -2144,7 +2141,7 @@ function findQuotedOutputSpans(command, budget = null) {
 				segUnquoted = "";
 				canStartComment = true;
 			} else if (ch === "&") {
-				flushSeg(false);
+				flushSeg(segIncompleteParam);
 				segHeadStart = i + 1;
 				segIsOutputCmd = null;
 				segUnquoted = "";
@@ -2163,7 +2160,7 @@ function findQuotedOutputSpans(command, budget = null) {
 			}
 		}
 	}
-	flushSeg(false);
+	flushSeg(segIncompleteParam);
 	return spans;
 }
 

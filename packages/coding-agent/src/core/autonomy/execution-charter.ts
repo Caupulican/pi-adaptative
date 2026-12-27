@@ -8,11 +8,12 @@
  * produce an AuthorityBlockRecord and trigger alternative route search without mid-run prompts.
  */
 
-import type {
-	DeliveryAdmission,
-	DeliveryInitialGitGrant,
-	DeliveryInitialReleaseGrant,
-	DeliveryIntent,
+import {
+	type DeliveryAdmission,
+	type DeliveryInitialGitGrant,
+	type DeliveryInitialReleaseGrant,
+	type DeliveryIntent,
+	isValidTagName,
 } from "../../kernel/delivery-intent.ts";
 import { getL2bRuntimePort } from "../../kernel/l2b-runtime-ports.ts";
 import type { ProposedAction } from "./authority-envelope.ts";
@@ -123,6 +124,46 @@ export interface CompileExecutionCharterInput {
 	admission?: DeliveryAdmission;
 }
 
+const TAG_DIRECTIVE_RE =
+	/\b(?:(create[ \t\r\n]+and[ \t\r\n]+push|push|create)[ \t\r\n]+)?tag[ \t\r\n]+((?:"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`)(?=[.,;)]?(?:[ \t\r\n]|$))|[^ \t\r\n]+)/gi;
+const TAG_STOPWORDS = new Set(["and", "to", "when", "the", "a"]);
+
+function hasUnclosedParen(text: string): boolean {
+	let depth = 0;
+	for (const ch of text) {
+		if (ch === "(") depth++;
+		else if (ch === ")" && depth > 0) depth--;
+	}
+	return depth > 0;
+}
+
+function normalizePromptTagToken(
+	rawToken: string,
+	prefixBeforeMatch: string,
+): { readonly token: string; readonly quoted: boolean; readonly invalid: boolean } {
+	const first = rawToken[0];
+	const last = rawToken[rawToken.length - 1];
+	const isQuote = (c: string | undefined) => c === '"' || c === "'" || c === "`";
+	if (rawToken.length >= 2 && isQuote(first) && last === first) {
+		const unwrapped = rawToken.slice(1, -1);
+		return { token: unwrapped, quoted: true, invalid: unwrapped.length === 0 };
+	}
+	let token = rawToken;
+	if (token.endsWith(",") || token.endsWith(";")) token = token.slice(0, -1);
+	else if (token.endsWith(".") && !token.endsWith("..")) token = token.slice(0, -1);
+	else if (token.endsWith(")") && !token.includes("(") && hasUnclosedParen(prefixBeforeMatch)) {
+		token = token.slice(0, -1);
+	}
+	const f = token[0];
+	const l = token[token.length - 1];
+	if (token.length >= 2 && isQuote(f) && l === f) {
+		const unwrapped = token.slice(1, -1);
+		return { token: unwrapped, quoted: true, invalid: unwrapped.length === 0 };
+	}
+	if (isQuote(f) || isQuote(l)) return { token, quoted: false, invalid: true };
+	return { token, quoted: false, invalid: token.length === 0 || !isValidTagName(token) };
+}
+
 /**
  * Compiles trusted natural language instructions and initial policy into an immutable ExecutionCharter.
  * Strictly ignores untrusted content (worker outputs, repository text, web content) from expanding authority.
@@ -138,14 +179,33 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 
 	// Check authorizations. Work verbs do not grant commit: fix, implement, repair, refactor, build.
 	// `push tag <name>` is a tag push, not a branch push. Strip those spans before looking for branch push.
-	const branchPushPrompt = rawPrompt
-		.replace(/\bcreate\s+and\s+push\s+tag\s+[A-Za-z0-9._/-]+/gi, " ")
-		.replace(/\bpush\s+tag\s+[A-Za-z0-9._/-]+/gi, " ");
+	const pushSpans: [number, number][] = [];
+	const distinctTagTokens = new Set<string>();
+	let hasPromptTagDirective = false;
+	let hasPromptTagPush = false;
+	let anyTagInvalid = false;
+	TAG_DIRECTIVE_RE.lastIndex = 0;
+	for (let match = TAG_DIRECTIVE_RE.exec(rawPrompt); match !== null; match = TAG_DIRECTIVE_RE.exec(rawPrompt)) {
+		const verb = match[1]?.toLowerCase() ?? "";
+		const isPush = verb.includes("push");
+		const parsed = normalizePromptTagToken(match[2]!, rawPrompt.slice(0, match.index));
+		if (!parsed.quoted && TAG_STOPWORDS.has(parsed.token.toLowerCase())) continue;
+		hasPromptTagDirective = true;
+		if (isPush) {
+			hasPromptTagPush = true;
+			pushSpans.push([match.index, match.index + match[0].length]);
+		}
+		if (parsed.invalid) anyTagInvalid = true;
+		distinctTagTokens.add(parsed.token);
+	}
+	let branchPushPrompt = rawPrompt;
+	for (let i = pushSpans.length - 1; i >= 0; i--) {
+		const [start, end] = pushSpans[i]!;
+		branchPushPrompt = `${branchPushPrompt.slice(0, start)} ${branchPushPrompt.slice(end)}`;
+	}
+	branchPushPrompt = branchPushPrompt.replace(/\b(?:create[ \t\r\n]+and[ \t\r\n]+)?push[ \t\r\n]+tag\b/gi, " ");
 	const grantPush = !denyPush && (/\bpush\b/i.test(branchPushPrompt) || Boolean(input.initialGrants?.git?.push));
-	const grantTagPush =
-		!denyPush &&
-		(/\b(?:create\s+and\s+push|push)\s+tag\s+(?!and\b|to\b|when\b|the\b|a\b)[A-Za-z0-9._/-]+/i.test(rawPrompt) ||
-			Boolean(input.initialGrants?.git?.tag_push));
+	const grantTagPush = !denyPush && (hasPromptTagPush || Boolean(input.initialGrants?.git?.tag_push));
 	const grantCommit = !denyCommit && (/\bcommit\b/i.test(prompt) || Boolean(input.initialGrants?.git?.commit));
 	const grantPublish =
 		!denyPublish &&
@@ -154,13 +214,18 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	const grantGithubRelease =
 		/\b(github\s+release|create\s+release|tag\s+and\s+release)\b/i.test(prompt) ||
 		Boolean(input.initialGrants?.release?.github_release);
-	const tagNameFromPrompt = rawPrompt.match(
-		/\b(?:create\s+)?tag\s+(?!and\b|to\b|when\b|the\b|a\b)([A-Za-z0-9._/-]+)/i,
-	);
 	const grantTagName = input.initialGrants?.git?.tag_name;
-	const explicitTagName =
-		grantTagName !== undefined ? (grantTagName.length > 0 ? grantTagName : undefined) : tagNameFromPrompt?.[1];
-	const grantCreateTag = Boolean(explicitTagName) || Boolean(input.initialGrants?.git?.create_tag);
+	let explicitTagName: string | undefined;
+	if (grantTagName !== undefined) {
+		explicitTagName = grantTagName.length > 0 ? grantTagName : undefined;
+	} else if (hasPromptTagDirective) {
+		if (anyTagInvalid) explicitTagName = "~invalid";
+		else if (distinctTagTokens.size === 1) explicitTagName = distinctTagTokens.values().next().value;
+	}
+	const grantCreateTag =
+		Boolean(explicitTagName) ||
+		(grantTagName === undefined && hasPromptTagDirective) ||
+		Boolean(input.initialGrants?.git?.create_tag);
 	const grantCreateBranch =
 		/\b(branch|create\s+branch)\b/i.test(prompt) || Boolean(input.initialGrants?.git?.create_branch);
 	const grantForcePush = Boolean(input.initialGrants?.git?.force_push); // force push is never granted from bare prompt text

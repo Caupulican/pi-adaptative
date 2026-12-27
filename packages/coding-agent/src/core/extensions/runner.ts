@@ -20,8 +20,8 @@ import { assertToolResultProofUnchanged } from "../proof/proof-sheet.ts";
 import type { KeybindingsConfig } from "../util/keybindings.ts";
 import { runRuntimeCandidateHandler } from "../util/runtime-generation-admission.ts";
 import {
-	applyPendingProviders,
 	assertActiveProviderOwner,
+	bindProviderRuntime,
 	extensionSetupSessionManager,
 	isExtensionOwnerActive,
 } from "./factory-runtime.ts";
@@ -289,12 +289,17 @@ export class ExtensionRunner {
 		actions: ExtensionActions,
 		contextActions: ExtensionContextActions,
 		providerActions?: {
-			registerProvider?: (name: string, config: ProviderConfig) => void;
+			registerProvider?: (name: string, config: ProviderConfig, tx?: symbol) => void;
 			// biome-ignore lint/suspicious/noConfusingVoidType: void allows bare return statements
-			unregisterProvider?: (name: string) => boolean | void;
-			// biome-ignore lint/suspicious/noConfusingVoidType: void allows bare return statements
-			unregisterProviderIfGenerationMatches?: (name: string, generation: number) => boolean | void;
+			unregisterProvider?: (name: string, tx?: symbol) => boolean | void;
+			unregisterProviderIfGenerationMatches?: (
+				name: string,
+				generation: number,
+				tx?: symbol,
+				// biome-ignore lint/suspicious/noConfusingVoidType: void allows bare return statements
+			) => boolean | void;
 			setProviderModelScope?: (provider: string, modelIds: Iterable<string> | undefined) => void;
+			providerTx?: ExtensionRuntime["providerTx"];
 		},
 	): void {
 		this.runtime.assertResourceMutation = actions.assertResourceMutation ?? (() => {});
@@ -327,33 +332,14 @@ export class ExtensionRunner {
 		this.contextActions = contextActions;
 		this.setProviderModelScopeAction = providerActions?.setProviderModelScope;
 		this.runtime.activeGenerationOwners = new Set(this.extensions.map((e) => e.disposers));
-		const applyRegisterProvider = applyPendingProviders(
+		bindProviderRuntime(
 			this.runtime,
 			this.extensions,
-			(name, config) => {
-				if (providerActions?.registerProvider) providerActions.registerProvider(name, config);
-				else this.modelRegistry.registerProvider(name, config);
-				return this.modelRegistry.getProviderGeneration(name);
-			},
+			this.modelRegistry,
+			providerActions,
 			(path, error) => this.reportHandlerError(path, "register_provider", error),
+			this.getLazyExtensionDenial,
 		);
-		this.runtime.registerProvider = (name, config, extensionPath, owner) => {
-			assertActiveProviderOwner(this.runtime, extensionPath, owner);
-			applyRegisterProvider(name, config, extensionPath!, owner);
-		};
-		this.runtime.unregisterProvider = (name, extensionPath, owner) => {
-			assertActiveProviderOwner(this.runtime, extensionPath, owner);
-			const entry = this.runtime.providerRegistrations.get(name);
-			if (!entry || entry.extensionPath !== extensionPath || (owner && entry.owner !== owner)) return;
-			let applied = true;
-			if (entry.generation !== undefined) {
-				if (providerActions?.unregisterProviderIfGenerationMatches)
-					applied = providerActions.unregisterProviderIfGenerationMatches(name, entry.generation) !== false;
-				else this.modelRegistry.unregisterProvidersIfGenerationMatches([{ name, generation: entry.generation }]);
-			} else if (providerActions?.unregisterProvider) applied = providerActions.unregisterProvider(name) !== false;
-			else this.modelRegistry.unregisterProvider(name);
-			if (applied) this.runtime.providerRegistrations.delete(name);
-		};
 	}
 	bindCommandContext(actions?: ExtensionCommandContextActions): void {
 		this.commands = actions ?? unboundCommands;
@@ -657,7 +643,7 @@ export class ExtensionRunner {
 				throw new Error(`Extension generation is no longer active: ${capturedOwner.path}`);
 			}
 		};
-		const assertWriteOwner = (): Extension => {
+		const assertWriteOwner = (requireAdmitted = false): Extension => {
 			assertViewActive();
 			const owner = capturedOwner ?? this.resolveExtensionOwner(extensionPath);
 			if (!owner || isExtensionGenerationInactive(owner)) {
@@ -668,23 +654,24 @@ export class ExtensionRunner {
 				);
 			}
 			assertActiveProviderOwner(this.runtime, owner.path, owner.disposers);
+			if (requireAdmitted) this.assertExtensionExecutable(owner);
 			return owner;
 		};
 		return createBoundModelRegistryView(this.modelRegistry, assertViewActive, {
 			registerProvider: (name, config) => {
-				const owner = assertWriteOwner();
+				const owner = assertWriteOwner(true);
 				this.runtime.registerProvider(name, config as ProviderConfig, owner.path, owner.disposers);
 			},
 			unregisterProvider: (name) => {
-				const owner = assertWriteOwner();
+				const owner = assertWriteOwner(false);
 				this.runtime.unregisterProvider(name, owner.path, owner.disposers);
 			},
 			unregisterProviders: (names) => {
-				const owner = assertWriteOwner();
+				const owner = assertWriteOwner(false);
 				for (const name of names) this.runtime.unregisterProvider(name, owner.path, owner.disposers);
 			},
 			setProviderModelScope: (provider, modelIds) => {
-				assertWriteOwner();
+				assertWriteOwner(true);
 				if (this.setProviderModelScopeAction) this.setProviderModelScopeAction(provider, modelIds);
 				else this.modelRegistry.setProviderModelScope(provider, modelIds);
 			},

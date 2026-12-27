@@ -762,6 +762,7 @@ export interface SettingsReloadSnapshot {
 	globalSettings: Settings;
 	projectSettings: Settings;
 	directoryProfileSettings: Settings;
+	runtimeOverrides?: Settings;
 	runtimeResourceProfiles: string[] | undefined;
 	inlineResourceProfileDefinitions: Record<string, ProfileDefinitionInput>;
 	discoveredResourceProfileDefinitions: Record<string, ResourceProfileSettings>;

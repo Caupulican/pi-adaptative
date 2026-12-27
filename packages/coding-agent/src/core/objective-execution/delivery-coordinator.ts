@@ -23,6 +23,7 @@ import {
 	provePublishReceipt,
 	provePushReceipt,
 	proveTagReceipt,
+	TagPublicationIndeterminateError,
 } from "./delivery-proof.ts";
 
 export interface PreparedPackageArtifact {
@@ -279,6 +280,21 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 			}
 			if (sideEffects.tag.state !== "proven") return sideEffects;
 		} catch (error) {
+			if (error instanceof TagPublicationIndeterminateError) {
+				return {
+					...sideEffects,
+					tag: {
+						state: "failed",
+						error: deliveryFailureMessage(error, sideEffects),
+						detail: {
+							tag: error.tag,
+							targetSha: error.targetSha,
+							objectSha: error.objectSha,
+							publicationIndeterminate: true,
+						},
+					},
+				};
+			}
 			return { ...sideEffects, tag: gitFailure(error, sideEffects) };
 		}
 		if (tag.push) {
@@ -343,6 +359,9 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 
 	let reportedPublicationId: string | undefined;
 	let reportedIntegrity: string | undefined;
+	let reportedPublishMeta:
+		| { packageName?: string; version?: string; registry?: string; integrity?: string }
+		| undefined;
 	let publishError: string | undefined;
 	const reportedDeploys: { target: string; id?: string; error?: string }[] = [];
 	if (charter.release.package_publish) {
@@ -356,7 +375,18 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 				const pubRes = await input.release.publish();
 				if (pubRes && typeof pubRes === "object" && "id" in pubRes && pubRes.id) {
 					reportedPublicationId = String(pubRes.id);
-					if ("integrity" in pubRes && typeof pubRes.integrity === "string") reportedIntegrity = pubRes.integrity;
+					const meta: { packageName?: string; version?: string; registry?: string; integrity?: string } = {};
+					if ("packageName" in pubRes && typeof pubRes.packageName === "string" && pubRes.packageName)
+						meta.packageName = pubRes.packageName;
+					if ("version" in pubRes && typeof pubRes.version === "string" && pubRes.version)
+						meta.version = pubRes.version;
+					if ("registry" in pubRes && typeof pubRes.registry === "string" && pubRes.registry)
+						meta.registry = pubRes.registry;
+					if ("integrity" in pubRes && typeof pubRes.integrity === "string" && pubRes.integrity) {
+						reportedIntegrity = pubRes.integrity;
+						meta.integrity = pubRes.integrity;
+					}
+					if (Object.keys(meta).length > 0) reportedPublishMeta = meta;
 				} else publishError = "Missing id";
 			} catch (error) {
 				publishError = deliveryFailureMessage(error, sideEffects);
@@ -374,6 +404,7 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 			reportedId: reportedPublicationId,
 			error: publishError,
 			expectedIntegrity: input.expectedArtifactDigest ?? reportedIntegrity,
+			reportedMetadata: reportedPublishMeta,
 			observation: publishObservation,
 		});
 		if (sideEffects.publish.state !== "proven") return sideEffects;

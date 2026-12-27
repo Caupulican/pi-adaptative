@@ -1175,3 +1175,26 @@ export function findDeleteRoots(rest: readonly string[]): string[] | undefined {
 	for (; i < rest.length && !/^(?:-|[()!,]$)/.test(rest[i]!); i++) roots.push(rest[i]!);
 	return roots.length > 0 ? roots : ["."];
 }
+
+export function reconstructSimplePrintf(fmt: ExpandedShellArg, vals: readonly ExpandedShellArg[]): string | undefined {
+	if (fmt.unresolved || fmt.value.includes("\\") || vals.some((v) => v.unresolved || v.maySplit)) return undefined;
+	let [out, idx] = ["", 0];
+	do {
+		const startIdx = idx;
+		for (let i = 0; i < fmt.value.length; i++) {
+			if (fmt.value[i] !== "%") out += fmt.value[i];
+			else {
+				const sp = fmt.value[++i];
+				if (sp === "%") out += "%";
+				else if (sp === "s") out += vals[idx++]?.value ?? "";
+				else if (sp === "d" || sp === "i" || sp === "u") {
+					const v = vals[idx++]?.value ?? "0";
+					if (!(sp === "u" ? /^\+?\d+$/ : /^[+-]?\d+$/).test(v)) return undefined;
+					out += v;
+				} else return undefined;
+			}
+		}
+		if (idx === startIdx) break;
+	} while (idx < vals.length);
+	return out;
+}

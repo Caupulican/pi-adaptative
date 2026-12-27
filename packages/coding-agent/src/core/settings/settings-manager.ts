@@ -235,6 +235,7 @@ export class SettingsManager {
 	private globalSettings: Settings;
 	private projectSettings: Settings;
 	private directoryProfileSettings: Settings;
+	private runtimeOverrides: Settings = {};
 	private runtimeResourceProfiles: string[] | undefined;
 	private inlineResourceProfileDefinitions: Record<string, ProfileDefinitionInput> = {};
 	private discoveredResourceProfileDefinitions: Record<string, ResourceProfileSettings> = {};
@@ -339,16 +340,34 @@ export class SettingsManager {
 		const external = readExternalProfiles(this.getEffectiveExternalResourceRoots());
 		return { external, names: configured ?? external.names };
 	}
+	private mergeInlineDefinitions(
+		base: Record<string, ProfileDefinitionInput>,
+		profiles: Record<string, ResourceProfileSettings | ProfileDefinitionInput>,
+	): Record<string, ProfileDefinitionInput> {
+		const next = { ...base };
+		for (const [name, input] of Object.entries(profiles)) {
+			const existing = next[name];
+			const definition = Object.hasOwn(input, "resources")
+				? (input as ProfileDefinitionInput)
+				: { resources: input as ResourceProfileSettings };
+			const resources = mergeResourceProfileSettings(existing?.resources, definition.resources);
+			next[name] = mergeProfileDefinition(name, definition, resources, existing);
+		}
+		return next;
+	}
 	private buildProfileRegistry(
 		{ external, names } = this.profileSelection(this.configuredProfileNames()),
 		cwd = this.storage.getProfileResolutionBaseDir?.() ?? process.cwd(),
 		discoveredDefinitions: Record<string, ResourceProfileSettings> = this.discoveredResourceProfileDefinitions,
 	) {
+		const inlineResourceProfileDefinitions = this.runtimeOverrides.resourceProfiles
+			? this.mergeInlineDefinitions(this.inlineResourceProfileDefinitions, this.runtimeOverrides.resourceProfiles)
+			: this.inlineResourceProfileDefinitions;
 		return new ProfileRegistry({
 			globalSettings: this.globalSettings,
 			projectSettings: this.projectSettings,
 			directoryProfileSettings: this.directoryProfileSettings,
-			inlineResourceProfileDefinitions: this.inlineResourceProfileDefinitions,
+			inlineResourceProfileDefinitions,
 			discoveredResourceProfileDefinitions: discoveredDefinitions,
 			profilesDir: this.storage.getProfilesDir?.(),
 			external,
@@ -396,12 +415,15 @@ export class SettingsManager {
 		return registry.resolveProfileRef(profileRef, this.storage.getProfileResolutionBaseDir?.() ?? process.cwd());
 	}
 	private mergeEffectiveSettings(globalSettings: Settings = this.globalSettings): Settings {
-		return mergeSettingsLayers(
-			globalSettings,
-			this.projectSettings,
-			this.directoryProfileSettings,
-			this.runtimeResourceProfiles,
-		);
+		const merged = mergeSettingsLayers(globalSettings, this.projectSettings, this.directoryProfileSettings);
+		const withOverrides =
+			Object.keys(this.runtimeOverrides).length > 0 ? deepMergeSettings(merged, this.runtimeOverrides) : merged;
+		return this.runtimeResourceProfiles === undefined
+			? withOverrides
+			: deepMergeSettings(withOverrides, {
+					activeResourceProfile: this.runtimeResourceProfiles,
+					activeResourceProfiles: this.runtimeResourceProfiles,
+				});
 	}
 	private recomputeSettings(): void {
 		this.settings = this.mergeEffectiveSettings();
@@ -535,12 +557,19 @@ export class SettingsManager {
 		}
 		return filter;
 	}
+	private resourceDisableLayers(): Settings[] {
+		return [
+			this.globalSettings,
+			this.projectSettings,
+			this.directoryProfileSettings,
+			this.runtimeOverrides,
+			this.settings,
+		];
+	}
 	private legacyResourceFilter(kind: ResourceProfileKind): ResourceProfileFilterSettings {
-		return mergeResourceProfileFilters([
-			collectLegacyDisabledFilterFromSettings(this.globalSettings, kind),
-			collectLegacyDisabledFilterFromSettings(this.projectSettings, kind),
-			collectLegacyDisabledFilterFromSettings(this.directoryProfileSettings, kind),
-		]);
+		return mergeResourceProfileFilters(
+			this.resourceDisableLayers().map((layer) => collectLegacyDisabledFilterFromSettings(layer, kind)),
+		);
 	}
 	getResourceProfileFilter(
 		kind: ResourceProfileKind,
@@ -560,7 +589,7 @@ export class SettingsManager {
 	): boolean {
 		const userDisabled = this.legacyResourceFilter(kind).block;
 		if (matchesResourceProfilePattern(resourcePath, userDisabled ?? [], baseDir)) return true;
-		for (const layer of [this.globalSettings, this.projectSettings, this.directoryProfileSettings]) {
+		for (const layer of this.resourceDisableLayers()) {
 			if (isResourceDisabledByTopLevelOverrides(layer, kind, resourcePath, baseDir)) return true;
 		}
 		for (const profile of this.resolveActiveResourceProfiles(undefined, options)) {
@@ -571,8 +600,8 @@ export class SettingsManager {
 	}
 	/** Profile grants the user's own disable list overrides. RATIFIED precedence: a user disable (`disabledResources` / `!` overrides) is a hard off-switch that always WINS over a profile allow (the legacy disabled filter merges into every profile filter as a block, and blocks beat allows). This helper only SURFACES the conflict so a granted-but-disabled resource doesn't look like a broken grant. */
 	getProfileGrantsOverriddenByUserDisable(kind: ResourceProfileKind): string[] {
-		const disabled = this.settings.disabledResources?.[kind] ?? [];
-		if (!Array.isArray(disabled) || disabled.length === 0) return [];
+		const disabled = this.legacyResourceFilter(kind).block ?? [];
+		if (disabled.length === 0) return [];
 		const conflicts = new Set<string>();
 		for (const profile of this.resolveActiveResourceProfiles()) {
 			const filter = profile?.resources[kind];
@@ -678,6 +707,7 @@ export class SettingsManager {
 			globalSettings: structuredClone(this.globalSettings),
 			projectSettings: structuredClone(this.projectSettings),
 			directoryProfileSettings: structuredClone(this.directoryProfileSettings),
+			runtimeOverrides: structuredClone(this.runtimeOverrides),
 			runtimeResourceProfiles:
 				this.runtimeResourceProfiles === undefined ? undefined : [...this.runtimeResourceProfiles],
 			inlineResourceProfileDefinitions: structuredClone(this.inlineResourceProfileDefinitions),
@@ -700,6 +730,7 @@ export class SettingsManager {
 		this.globalSettings = structuredClone(snapshot.globalSettings);
 		this.projectSettings = structuredClone(snapshot.projectSettings);
 		this.directoryProfileSettings = structuredClone(snapshot.directoryProfileSettings);
+		this.runtimeOverrides = structuredClone(snapshot.runtimeOverrides ?? {});
 		this.runtimeResourceProfiles =
 			snapshot.runtimeResourceProfiles === undefined ? undefined : [...new Set(snapshot.runtimeResourceProfiles)];
 		this.inlineResourceProfileDefinitions = structuredClone(snapshot.inlineResourceProfileDefinitions);
@@ -726,8 +757,8 @@ export class SettingsManager {
 			if (workerDelegation) normalizedOverrides.workerDelegation = workerDelegation;
 			else delete normalizedOverrides.workerDelegation;
 		}
-		this.settings = deepMergeSettings(this.settings, normalizedOverrides);
-		this.notifyChanges();
+		this.runtimeOverrides = deepMergeSettings(this.runtimeOverrides, normalizedOverrides);
+		this.recomputeSettings();
 	}
 	/** Select runtime-only resource profiles, e.g. from CLI/subagent launch options. */
 	setRuntimeResourceProfiles(profileNames: string[]): void {
@@ -738,16 +769,10 @@ export class SettingsManager {
 	addInlineResourceProfileDefinitions(
 		profiles: Record<string, ResourceProfileSettings | ProfileDefinitionInput>,
 	): void {
-		const next = { ...this.inlineResourceProfileDefinitions };
-		for (const [name, input] of Object.entries(profiles)) {
-			const existing = next[name];
-			const definition = Object.hasOwn(input, "resources")
-				? (input as ProfileDefinitionInput)
-				: { resources: input as ResourceProfileSettings };
-			const resources = mergeResourceProfileSettings(existing?.resources, definition.resources);
-			next[name] = mergeProfileDefinition(name, definition, resources, existing);
-		}
-		this.inlineResourceProfileDefinitions = next;
+		this.inlineResourceProfileDefinitions = this.mergeInlineDefinitions(
+			this.inlineResourceProfileDefinitions,
+			profiles,
+		);
 		this.refreshProfileRegistry();
 	}
 	/** Replace profile definitions discovered inside loaded resource files. Never writes to disk. */

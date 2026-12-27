@@ -291,12 +291,10 @@ export interface RuntimeBuilderSettingsSource extends ShellSettingsSource {
 	restoreReloadSnapshot(snapshot: SettingsReloadSnapshot): void;
 	settings: Settings;
 }
-
 interface ToolDefinitionEntry {
 	definition: ToolDefinition;
 	sourceInfo: SourceInfo;
 }
-
 /** Bind goal-selected requirement identity as runtime metadata, outside the model-facing delegate schema. */
 export function createGoalWorkerDelegationRequest(args: {
 	requirementId: string;
@@ -312,7 +310,6 @@ export function createGoalWorkerDelegationRequest(args: {
 		},
 	};
 }
-
 interface ReloadRuntimeSnapshot {
 	extensionRunner: ExtensionRunner;
 	settings: ReturnType<RuntimeBuilderSettingsSource["createReloadSnapshot"]>;
@@ -335,7 +332,6 @@ interface ReloadRuntimeSnapshot {
 	agentSystemPrompt: string;
 	baseSystemPrompt: string;
 }
-
 export interface RuntimeBuilderDeps
 	extends Required<Pick<GoalCompletionSources, "getVerificationTracker" | "getBackgroundToolTasks">> {
 	/** The standing's reads: `zoom`/`date` beside `memory` (ownsHistory), the skill tool's `repair` (curatesOwnerSkills). */
@@ -370,7 +366,6 @@ export interface RuntimeBuilderDeps
 	getResourceLoader(): ResourceLoader;
 	/** Host-owned transient skill lifecycle shared by tool execution and context projection. */
 	readonly skillVault: SkillVaultController;
-
 	/** Live extension runner (host-owned; pervasive). */
 	getExtensionRunner(): ExtensionRunner;
 	/** Store the extension runner AND update the Agent's mutable `_extensionRunnerRef.current` (both together). */
@@ -378,7 +373,6 @@ export interface RuntimeBuilderDeps
 	/** Base (extension-free) system prompt; captured/restored by the reload snapshot. */
 	getBaseSystemPrompt(): string;
 	setBaseSystemPrompt(prompt: string): void;
-
 	/** SDK-provided plain tools, synthesized into the registry alongside built-ins. */
 	getCustomTools(): ToolDefinition[];
 	/** Optional plain-tool override; when set, the built-in factory + core diagnostics are skipped. */
@@ -389,7 +383,6 @@ export interface RuntimeBuilderDeps
 	/** Pre-filter tool REQUEST (never the capability/profile-filtered active set) preserved across a rebuild. */
 	getRequestedActiveToolNames(): string[] | undefined;
 	setRequestedActiveToolNames(names: string[] | undefined): void;
-
 	/** Resource-profile tool allow/block filter + the raw allow/exclude sets applied during registry build. */
 	getToolProfileFilter(): Required<ResourceProfileFilterSettings> | undefined;
 	setToolProfileFilter(filter: Required<ResourceProfileFilterSettings> | undefined): void;
@@ -417,7 +410,6 @@ export interface RuntimeBuilderDeps
 	/** Sink for the unbound-profile-tool-grant warnings surfaced in /context. */
 	setUnboundToolGrantWarnings(warnings: string[]): void;
 	getUnboundToolGrantWarnings(): string[];
-
 	/** Currently-active tool names (reads agent.state.tools; the pre-filter fallback for a rebuild). */
 	getActiveToolNames(): string[];
 	/** Apply the recomputed active set (capability filter + required artifact/delegation companions live here). */
@@ -425,7 +417,6 @@ export interface RuntimeBuilderDeps
 	/** Normalize a tool's prompt snippet / guidelines through the system-prompt builder. */
 	normalizePromptSnippet(text: string | undefined): string | undefined;
 	normalizePromptGuidelines(guidelines: string[] | undefined): string[];
-
 	/** Lazy because the binding owner is constructed after this builder. */
 	extensionBinding(): Pick<
 		ExtensionBindingController,
@@ -439,7 +430,6 @@ export interface RuntimeBuilderDeps
 	>;
 	/** Notify extensions-changed listeners after a single-extension live op. */
 	notifyExtensionsChanged(): void;
-
 	/** Session-scoped tool-output artifact store for artifact-producing tools and artifact_retrieve (gated on the profile). */
 	getToolArtifactStore(): ArtifactStore;
 	/** The session's context-GC store, where `artifact_retrieve context:<key>` originals live. */
@@ -463,7 +453,6 @@ export interface RuntimeBuilderDeps
 	getBackgroundLaneTools?(): readonly ToolDefinition[];
 	/** Lazily resolve durable image storage only for a persisted/configured session. */
 	getSessionImageStore(): Pick<SessionImageStore, "retainContent"> | undefined;
-
 	/** Memory owns provider tools, diagnostics and reload activation/rollback. */
 	readonly memory: Pick<
 		MemoryController,
@@ -477,7 +466,6 @@ export interface RuntimeBuilderDeps
 	getSelfCompactionView?(): SelfCompactionView;
 	/** Under ICM, what the provider wire carries instead of the rebuilt session context; undefined otherwise. */
 	getContinuousChatAudit?(): ContinuousChatAudit | undefined;
-
 	/** Goal-tool state accessors. */
 	getGoalStateSnapshot(): GoalState | undefined;
 	getOrdinaryOpeningEntryId?(): string | undefined;
@@ -576,27 +564,21 @@ export interface RuntimeBuilderDeps
 		provider?: string;
 		model?: string;
 	}): LaneWorkerRefusal | undefined | Promise<LaneWorkerRefusal | undefined>;
-
 	/** Post-rebuild doctor helpers (validate the rebuilt runtime can render a context). */
 	createAgentContextSnapshot(): AgentContext;
 	getContextUsage(): ContextUsage | undefined;
-
 	/** Reload/live-op preflight refusal guards (identical refusal behavior; host-checked). */
 	isStreaming(): boolean;
 	isCompacting(): boolean;
-
 	/** Extension bindings present — gate for re-emitting session_start on reload. */
 	getExtensionUIContext(): ExtensionUIContext | undefined;
 	getExtensionCommandContextActions(): ExtensionCommandContextActions | undefined;
 	getExtensionShutdownHandler(): ShutdownHandler | undefined;
 	getExtensionErrorListener(): ExtensionErrorListener | undefined;
-
 	/** Stop spawned local runtimes no longer eligible after a committed reload. */
 	reconcileLocalRuntimes?(): void;
 }
-
 type ToolDecisionReason = Omit<ToolDecision, "tool">;
-
 interface RuntimeToolAccessPolicy {
 	allowedToolNames: ReadonlySet<string> | undefined;
 	toolProfileFilters: readonly Required<ResourceProfileFilterSettings>[];
@@ -604,7 +586,6 @@ interface RuntimeToolAccessPolicy {
 }
 
 export type { RuntimeReloadOptions };
-
 /**
  * Owns the tool-registry build and the self-modification-safe extension reload extracted from
  * {@link AgentSession}. See the module header for the snapshot-ownership and host-binding boundaries.
@@ -614,12 +595,10 @@ export class RuntimeBuilder {
 	get credentialExposureBoundary(): CredentialExposureBoundary {
 		return this._credentialExposureBoundary;
 	}
-
 	/** The tool mechanics a worker lane shares with root (see `SharedLaneToolOptions`). */
 	getSharedLaneToolOptions(): SharedLaneToolOptions {
 		return this._sharedLaneToolOptions;
 	}
-
 	// Tool registry for extension getTools/setTools
 	private _toolRegistry: Map<string, AgentTool> = new Map();
 	/** The access policy's latest refusal per tool name, and the other omission rules' (see `getToolOmissions`). */
@@ -657,12 +636,10 @@ export class RuntimeBuilder {
 	/** Extension tools the launcher explicitly granted this worker process (never a builtin name). */
 	private readonly _workerExtensionToolNames: ReadonlySet<string>;
 	private readonly _taskDirectories: TaskDirectoryRuntime;
-
 	/** The directory task tools (and requirement checks) run in. */
 	get taskCwd(): string {
 		return this._taskDirectories.cwd;
 	}
-
 	/** Run a host-owned workflow under the same admitted directory context as a task-bound tool. */
 	withTaskDirectoryContext<T>(
 		operation: () => T | Promise<T>,
@@ -679,7 +656,6 @@ export class RuntimeBuilder {
 		isBuiltin: (name) => this.getToolSourceInfo(name)?.source === "builtin",
 	});
 	readonly observeGoalEvidence = (evidence: GoalEvidenceRef) => this._goalEvidence.observe(evidence);
-
 	constructor(deps: RuntimeBuilderDeps) {
 		this.deps = deps;
 		const builtinToolNames: ReadonlySet<string> = allToolNames;
@@ -761,7 +737,6 @@ export class RuntimeBuilder {
 			authorize: (request, signal) => this._authorizeToolkitScriptAt(this._taskDirectories.cwd, request, signal),
 		});
 	}
-
 	private async _authorizeToolkitScriptAt(
 		cwd: string,
 		{ script, args }: ToolkitScriptAuthorizationRequest,
@@ -775,7 +750,6 @@ export class RuntimeBuilder {
 			reason: `Dangerous script "${script.name}" requires host authorization.`,
 		};
 	}
-
 	/**
 	 * Resolve the construction and activation policy once for a runtime generation. This is the
 	 * UAC choke point: callers must consult it before invoking a tool factory, not merely before
@@ -836,7 +810,6 @@ export class RuntimeBuilder {
 			},
 		};
 	}
-
 	/**
 	 * Read-only: why each tool this runtime decided on is not on its active surface, as each rule decided it: the access
 	 * policy, a setting that switches the tool off, the model capability filter (for the session model, and for the
@@ -851,17 +824,14 @@ export class RuntimeBuilder {
 			...this._unboundGrantOmissions,
 		];
 	}
-
 	/** The model capability filter's withheld names for the active surface it just set (`partitionToolNamesForCapability`). */
 	noteCapabilityOmissions(withheld: readonly ToolDecision[]): void {
 		this._capabilityOmissions = [...withheld];
 	}
-
 	/** What the routed model's capability class left out of the turn in progress; an empty list when the turn ends. */
 	noteRoutedCapabilityOmissions(withheld: readonly ToolDecision[]): void {
 		this._routedOmissions = [...withheld];
 	}
-
 	private async _runContextScout(
 		query: string,
 		maxTurns: number | undefined,
@@ -925,27 +895,22 @@ export class RuntimeBuilder {
 			runtimeLease.release();
 		}
 	}
-
 	/** Whether a tool name is present in the live wrapped registry. */
 	hasTool(name: string): boolean {
 		return this._toolRegistry.has(name);
 	}
-
 	/** The live wrapped tool for a name, if registered (activation lookup). */
 	getRegisteredTool(name: string): AgentTool | undefined {
 		return this._toolRegistry.get(name);
 	}
-
 	/** A registered tool's normalized prompt snippet, if any. */
 	getToolPromptSnippet(name: string): string | undefined {
 		return this._toolPromptSnippets.get(name);
 	}
-
 	/** A registered tool's normalized prompt guidelines, if any. */
 	getToolPromptGuidelines(name: string): string[] | undefined {
 		return this._toolPromptGuidelines.get(name);
 	}
-
 	/** Get all configured tools with name, description, parameter schema, prompt guidelines, and source metadata. */
 	getAllTools(): ToolInfo[] {
 		return Array.from(this._toolDefinitions.values()).map(({ definition, sourceInfo }) => ({
@@ -956,20 +921,16 @@ export class RuntimeBuilder {
 			sourceInfo,
 		}));
 	}
-
 	getToolDefinition(name: string): ToolDefinition | undefined {
 		return this._toolDefinitions.get(name)?.definition;
 	}
-
 	goalCompletionSources(): GoalCompletionSources {
 		return sessionGoalCompletionSources(this.deps, () => this._taskDirectories.cwd);
 	}
-
 	/** Whether the current tool generation holds a goal tool, the only way a goal the session holds is followed and closed. */
 	holdsGoalTools(): boolean {
 		return [LEGACY_GOAL_TOOL_NAME, ...GOAL_LIFECYCLE_TOOL_NAMES].some((name) => this._toolDefinitions.has(name));
 	}
-
 	getPeerReviewController(): PeerReviewController | undefined {
 		return !this._mutationAdmissionClosed &&
 			!isWorkerSession() &&
@@ -978,7 +939,6 @@ export class RuntimeBuilder {
 			? this._peerReviewController
 			: undefined;
 	}
-
 	peerFollowUp(openingEntryId: string) {
 		// Losing tool access stops dispatch but does not erase reports the opening already owns.
 		const controller = this._peerReviewController;
@@ -987,19 +947,15 @@ export class RuntimeBuilder {
 		const available = !!controller?.canDisposition && this.deps.getActiveToolNames().includes("peer");
 		return { reviewIds, available };
 	}
-
 	private isSystemOneEnabled(): boolean {
 		return this.deps.systemOne?.enabled ?? isSystemOneEnabled(this.deps.getSettingsManager());
 	}
-
 	getToolSourceInfo(name: string): SourceInfo | undefined {
 		return this._toolDefinitions.get(name)?.sourceInfo;
 	}
-
 	get credentialManager(): CredentialManager {
 		return this._credentialManager;
 	}
-
 	/** Release the session's mutation payload, task directory, tool-stream leases and command run (notices to `holdWarning`). */
 	async dispose(holdWarning?: (message: string) => void): Promise<void> {
 		this.assertCanAwaitDisposal();
@@ -1016,20 +972,16 @@ export class RuntimeBuilder {
 			"Runtime resource disposal failed",
 		);
 	}
-
 	/** Close only this builder's ingress; sibling sessions retain their shared directory admission. */
 	closeMutationAdmission(): void {
 		this._mutationAdmissionClosed = true;
 	}
-
 	assertCanAwaitDisposal(): void {
 		this._activeMutation?.writer.assertCanAwaitSettlement();
 	}
-
 	get hasPendingMutation(): boolean {
 		return this._activeMutation !== undefined;
 	}
-
 	/** Accepted mutations retain their writer through recovery and normal finally release. */
 	async settleMutations(report?: (event: WaitStatusEvent) => void, clock?: TimerPort): Promise<void> {
 		const mutation = this._activeMutation;
@@ -1065,7 +1017,6 @@ export class RuntimeBuilder {
 		if (outcome.end.kind !== "satisfied")
 			throw new RuntimeGenerationAdmissionError(`Runtime mutation settlement ended ${outcome.end.kind}.`);
 	}
-
 	private _assertMutationAdmissionOpen() {
 		if (this._mutationAdmissionClosed)
 			throw new RuntimeGenerationAdmissionError("Cannot replace runtime resources after session disposal began.");
@@ -1073,10 +1024,8 @@ export class RuntimeBuilder {
 		admission.assertExternalMutationRequest();
 		return admission;
 	}
-
 	private readonly _assertResourceMutation = () =>
 		runtimeGenerationAdmission(this.deps.getAgentDir()).assertResourceMutation(this.deps.getExtensionRunner());
-
 	private _computeLaneTools(
 		allows: RuntimeToolAccessPolicy["allows"],
 		baseDefs: Map<string, ToolDefinition>,
@@ -1088,12 +1037,10 @@ export class RuntimeBuilder {
 		for (const d of offered) baseDefs.set(d.name, d);
 		return { baseDefs, laneNames: nextNames };
 	}
-
 	private _applyBackgroundLaneTools(toolAccess: RuntimeToolAccessPolicy): void {
 		const next = this._computeLaneTools(toolAccess.allows, this._baseToolDefinitions, this._backgroundLaneToolNames);
 		this._backgroundLaneToolNames = next.laneNames;
 	}
-
 	refreshToolRegistry(options?: {
 		activeToolNames?: string[];
 		includeAllExtensionTools?: boolean;
@@ -1283,7 +1230,6 @@ export class RuntimeBuilder {
 			throw error;
 		}
 	}
-
 	private _createReloadRuntimeSnapshot(): ReloadRuntimeSnapshot {
 		const agent = this.deps.getAgent();
 		const toolProfileFilter = this.deps.getToolProfileFilter();
@@ -1313,7 +1259,6 @@ export class RuntimeBuilder {
 			baseSystemPrompt: this.deps.getBaseSystemPrompt(),
 		};
 	}
-
 	private _restoreReloadRuntimeSnapshot(snapshot: ReloadRuntimeSnapshot, options?: { skipProviders?: boolean }): void {
 		this.deps.getSettingsManager().restoreReloadSnapshot(snapshot.settings);
 		if (!options?.skipProviders) this.deps.getModelRegistry().restoreReloadSnapshot(snapshot.modelRegistry);
@@ -1347,31 +1292,25 @@ export class RuntimeBuilder {
 		this.deps.getSessionManager().branch(snapshot.sessionLeafId);
 		this.deps.extensionBinding().applyExtensionBindings(snapshot.extensionRunner);
 	}
-
 	private _doctorReloadRuntime(): void {
 		assertNoExtensionReloadErrors(this.deps.getResourceLoader().getExtensions().errors, "doctor");
-
 		const missingActiveTools = this.deps.getActiveToolNames().filter((name) => !this._toolRegistry.has(name));
 		if (missingActiveTools.length > 0) {
 			throw new Error(
 				`Extension reload failed doctor: active tool(s) missing after reload: ${missingActiveTools.join(", ")}`,
 			);
 		}
-
 		for (const tool of this.deps.getAgent().state.tools) {
 			if (!this._toolDefinitions.has(tool.name)) {
 				throw new Error(`Extension reload failed doctor: tool ${tool.name} missing from definition registry`);
 			}
 		}
-
 		this.deps.createAgentContextSnapshot();
 		this.deps.getContextUsage();
 	}
-
 	private getActiveToolsForCodeMode(): readonly AgentTool[] {
 		return this.deps.getAgent().state.tools;
 	}
-
 	/** Bind native factories before decorators, so reload snapshots and guards own the same executor. */
 	private bindNativeDefinition(create: (cwd: string, shellKey?: string) => ToolDef): ToolDef {
 		const definition = create(this.deps.getCwd());
@@ -1380,7 +1319,6 @@ export class RuntimeBuilder {
 		);
 		return { ...definition, bindInvocation: tool.bindInvocation };
 	}
-
 	buildRuntime(options: {
 		activeToolNames?: string[];
 		flagValues?: Map<string, boolean | string>;
@@ -2239,7 +2177,6 @@ export class RuntimeBuilder {
 	private _assertReloadQuiescent(action: string): void {
 		assertReloadQuiescent(this.deps.getAgentDir(), this.deps.isStreaming(), this.deps.isCompacting(), action);
 	}
-
 	private async _reloadOnce(writer: RuntimeMutationLease, requiredExtensionPath?: string): Promise<void> {
 		writer.assertCurrent();
 		if (this._mutationAdmissionClosed) throw new Error("Runtime mutation aborted: session disposal began.");
@@ -2396,7 +2333,6 @@ export class RuntimeBuilder {
 			candidateAttempt.discard();
 		}
 	}
-
 	/** Unload one extension, rebuild the runtime, and fall back to full reload on error. */
 	async unloadExtensionLive(extensionPath: string, options?: RuntimeReloadOptions): Promise<void> {
 		const writer = this._beginMutation("unload extension", options);
@@ -2404,7 +2340,6 @@ export class RuntimeBuilder {
 			this._changeExtensionLive(extensionPath, "unload", true, writer),
 		);
 	}
-
 	/** Keep unload, compare-and-restore, and optional reload under one runtime writer. */
 	async rollbackExtensionLive(
 		path: string,
@@ -2670,7 +2605,6 @@ export class RuntimeBuilder {
 	previewTaskAutomationContext(): TaskAutomationContextPlan {
 		return this._taskAutomationAdapter.previewContext();
 	}
-
 	/**
 	 * Whether executing the call reaches the edge again with no call: a `task_automation` run of a dangerous automation
 	 * passes its toolkit authorizer (`enforceEdgeOperation`), which holds it once more on a remote-owner run.

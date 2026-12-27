@@ -1592,6 +1592,8 @@ export class DefaultPackageManager implements PackageManager {
 				if (instructionBoundary && isProjectInstructionDenied(path, instructionBoundary)) continue;
 				const scanPath = this.getResourceProfileScanPath(resourceType, path);
 				if (!scanPath) continue;
+				if (scanPath !== path && !this.isResourceAllowedByProfile(resourceType, scanPath, entry, scanOptions))
+					continue;
 				if (
 					resourceType === "extensions" &&
 					getExtensionAdmissionDenial &&

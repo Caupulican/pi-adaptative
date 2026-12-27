@@ -7775,36 +7775,56 @@ export default function (pi) {
 			).toThrow(/non-string promptSnippet/i);
 			expect(atomicExt.tools.has("r27_bad_snippet")).toBe(false);
 
-			const makeThrowingTool = (name: string, label: string) => {
-				let reads = 0;
-				const tool = {
-					name,
-					label,
-					description: label,
+			const spyBuilder = session["_systemPromptBuilder"] as unknown as {
+				rebuildSystemPrompt: (toolNames: string[]) => string;
+			};
+			let witnessedNewDef: string | undefined;
+			let witnessedNewAgentTool = false;
+			const newSpy = vi.spyOn(spyBuilder, "rebuildSystemPrompt").mockImplementationOnce(() => {
+				witnessedNewDef = session.getToolDefinition("r27_new_tool")?.label;
+				witnessedNewAgentTool = session.agent.state.tools.some((t) => t.name === "r27_new_tool");
+				throw new Error("rebuildSystemPrompt boom new");
+			});
+			expect(() =>
+				atomicPi.registerTool({
+					name: "r27_new_tool",
+					label: "New",
+					description: "New",
 					parameters: { type: "object", properties: {} },
 					async execute() {
-						return { content: [{ type: "text", text: label }], details: {} };
+						return { content: [{ type: "text", text: "New" }], details: {} };
 					},
-				};
-				Object.defineProperty(tool, "promptSnippet", {
-					enumerable: true,
-					get() {
-						reads++;
-						if (reads === 1) return "ok";
-						throw new Error("snippet getter boom");
-					},
-				});
-				return tool;
-			};
-			expect(() => atomicPi.registerTool(makeThrowingTool("r27_new_tool", "New"))).toThrow(/snippet getter boom/i);
+				}),
+			).toThrow(/rebuildSystemPrompt boom new/i);
+			newSpy.mockRestore();
+			expect(witnessedNewDef).toBe("New");
+			expect(witnessedNewAgentTool).toBe(true);
 			expect(session.getToolDefinition("r27_new_tool")).toBeUndefined();
 			expect(session.getAllTools().some((t) => t.name === "r27_new_tool")).toBe(false);
 			expect(session.agent.state.tools.some((t) => t.name === "r27_new_tool")).toBe(false);
 			expect(atomicExt.tools.has("r27_new_tool")).toBe(false);
 
-			expect(() => atomicPi.registerTool(makeThrowingTool("r27_orig_tool", "Replaced"))).toThrow(
-				/snippet getter boom/i,
-			);
+			let witnessedOrigDef: string | undefined;
+			let witnessedOrigAgentTool: string | undefined;
+			const replaceSpy = vi.spyOn(spyBuilder, "rebuildSystemPrompt").mockImplementationOnce(() => {
+				witnessedOrigDef = session.getToolDefinition("r27_orig_tool")?.label;
+				witnessedOrigAgentTool = session.agent.state.tools.find((t) => t.name === "r27_orig_tool")?.label;
+				throw new Error("rebuildSystemPrompt boom replace");
+			});
+			expect(() =>
+				atomicPi.registerTool({
+					name: "r27_orig_tool",
+					label: "Replaced",
+					description: "Replaced",
+					parameters: { type: "object", properties: {} },
+					async execute() {
+						return { content: [{ type: "text", text: "Replaced" }], details: {} };
+					},
+				}),
+			).toThrow(/rebuildSystemPrompt boom replace/i);
+			replaceSpy.mockRestore();
+			expect(witnessedOrigDef).toBe("Replaced");
+			expect(witnessedOrigAgentTool).toBe("Replaced");
 			expect(session.getToolDefinition("r27_orig_tool")?.label).toBe("Orig");
 			expect(session.getAllTools().some((t) => t.name === "r27_orig_tool")).toBe(true);
 			expect(session.agent.state.tools.find((t) => t.name === "r27_orig_tool")?.label).toBe("Orig");
@@ -7885,13 +7905,38 @@ export default function (pi) {
 				await loader.dispose();
 			}
 
-			// #2c: --no-extensions prevents reading embedded <resource-profile> blocks from extensions.
+			// #2c / #5c: --no-extensions prevents reading embedded <resource-profile> blocks from extensions.
 			const embeddedExt = join(extDir, "embedded-grant.ts");
 			writeFileSync(
 				embeddedExt,
-				`/**\n<resource-profile name="noext">\ntools:\n  allow: ["bash"]\n</resource-profile>\n*/\nexport default function () {}\n`,
+				`/**\n<resource-profile name="noext">{"tools":{"allow":["bash"]}}</resource-profile>\n*/\nexport default function () {}\n`,
 			);
-			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ activeResourceProfiles: ["noext"] }));
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({
+					resourceProfiles: {
+						grant: { extensions: { allow: ["embedded-grant.ts"], block: ["tps"] } },
+					},
+					activeResourceProfiles: ["grant", "noext"],
+				}),
+			);
+			// Positive control: with noExtensions: false, the valid embedded JSON block grants "bash".
+			const smControl = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+			const loaderControl = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager: smControl,
+				noExtensions: false,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+			});
+			await loaderControl.reload();
+			expect(smControl.getResourceProfileFilter("tools").allow).toContain("bash");
+			await loaderControl.dispose();
+
+			// Negative check: with noExtensions: true, embedded-grant.ts is never read so "bash" is omitted.
 			const sm2 = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
 			const loader2 = new DefaultResourceLoader({
 				cwd,
@@ -8230,5 +8275,510 @@ export default function (pi) {
 			if (revokeDuring === "session_start") expect(oldShutdownCalls).toBe(0);
 			else expect(oldShutdownCalls).toBe(1);
 		}
+	});
+
+	it("round 28 #5a/#5b: blocks symlink AGENTS.md before read/dedup and persists applyOverrides disables across reload", async () => {
+		const root = makeTempDir("pi-sdk-r28-5-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		const extDir = join(agentDir, "extensions");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(extDir, { recursive: true });
+		const targetFile = join(cwd, "CLAUDE.md");
+		const aliasFile = join(cwd, "AGENTS.md");
+		writeFileSync(
+			targetFile,
+			`<resource-profile name="r28a">{"tools":{"allow":["bash"]}}</resource-profile>\n# target\n`,
+		);
+		let linked = false;
+		try {
+			symlinkSync(targetFile, aliasFile);
+			linked = true;
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException | undefined)?.code;
+			if (code !== "EPERM" && code !== "EACCES") throw err;
+		}
+		if (linked) {
+			// Positive control: with projectContextFiles: "on-demand" and no disable/block, embedded profile grants "bash".
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({
+					projectContextFiles: "on-demand",
+					activeResourceProfiles: ["r28a"],
+				}),
+			);
+			const smControlA = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+			const loaderControlA = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager: smControlA,
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+			});
+			await loaderControlA.reload();
+			expect(smControlA.getResourceProfileFilter("tools").allow).toContain("bash");
+			expect(loaderControlA.getAgentsFiles().agentsFiles.length).toBeGreaterThan(0);
+			await loaderControlA.dispose();
+
+			// #5a: disabledResources.agents blocks canonical target AND alias before read/dedup.
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({
+					projectContextFiles: "on-demand",
+					activeResourceProfiles: ["r28a"],
+					disabledResources: { agents: [targetFile] },
+				}),
+			);
+			const smDisabled = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+			const loaderDisabled = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager: smDisabled,
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+			});
+			await loaderDisabled.reload();
+			expect(smDisabled.getResourceProfileFilter("tools").allow).not.toContain("bash");
+			expect(loaderDisabled.getAgentsFiles().agentsFiles).toEqual([]);
+			await loaderDisabled.dispose();
+
+			// #5a: disabling only the AGENTS.md symlink skips it before seen.add(canonical), so CLAUDE.md still loads.
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({
+					projectContextFiles: "on-demand",
+					activeResourceProfiles: ["r28a"],
+					disabledResources: { agents: [aliasFile] },
+				}),
+			);
+			const smAliasOnly = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+			const loaderAliasOnly = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager: smAliasOnly,
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+			});
+			await loaderAliasOnly.reload();
+			expect(smAliasOnly.getResourceProfileFilter("tools").allow).toContain("bash");
+			expect(loaderAliasOnly.getAgentsFiles().agentsFiles.map((f) => f.path)).toEqual([targetFile]);
+			await loaderAliasOnly.dispose();
+
+			// #5a: authored profile agents.block also blocks canonical target reached via AGENTS.md symlink.
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({
+					projectContextFiles: "on-demand",
+					resourceProfiles: {
+						blk: { agents: { allow: ["*"], block: [targetFile] } },
+					},
+					activeResourceProfiles: ["blk", "r28a"],
+				}),
+			);
+			const smBlocked = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+			const loaderBlocked = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager: smBlocked,
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+			});
+			await loaderBlocked.reload();
+			expect(smBlocked.getResourceProfileFilter("tools").allow).not.toContain("bash");
+			expect(loaderBlocked.getAgentsFiles().agentsFiles).toEqual([]);
+			await loaderBlocked.dispose();
+		}
+
+		// #5b: applyOverrides negative selector & disabledResources persist through reload() and block import.
+		const blockedExtA = join(extDir, "r28-ov-a.ts");
+		const blockedExtB = join(extDir, "r28-ov-b.ts");
+		const allowedExtC = join(extDir, "r28-ov-c.ts");
+		for (const [file, name] of [
+			[blockedExtA, "r28_ov_a"],
+			[blockedExtB, "r28_ov_b"],
+			[allowedExtC, "r28_ov_c"],
+		] as const) {
+			writeFileSync(
+				file,
+				`export default function (pi) { pi.registerTool({ name: ${JSON.stringify(name)}, label: "O", description: "O", parameters: { type: "object", properties: {} }, async execute() { return { content: [], details: {} }; } }); }`,
+			);
+		}
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({
+				resourceProfiles: {
+					allowall: {
+						extensions: { allow: ["r28-ov-a.ts", "r28-ov-b.ts", "r28-ov-c.ts"], block: ["tps"] },
+						tools: { allow: ["*"] },
+					},
+				},
+				activeResourceProfiles: ["allowall"],
+			}),
+		);
+		const smOv = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+		smOv.applyOverrides({
+			extensions: [`-${blockedExtA}`],
+			disabledResources: { extensions: [blockedExtB] },
+		});
+		await smOv.reload();
+		expect(smOv.isResourceExplicitlyDisabled("extensions", blockedExtA, [extDir, cwd])).toBe(true);
+		expect(smOv.isResourceExplicitlyDisabled("extensions", blockedExtB, [extDir, cwd])).toBe(true);
+		expect(smOv.isResourceExplicitlyDisabled("extensions", allowedExtC, [extDir, cwd])).toBe(false);
+		expect(smOv.getProfileGrantsOverriddenByUserDisable("extensions")).toContain("r28-ov-b.ts");
+		expect(smOv.getProfileGrantsOverriddenByUserDisable("extensions")).not.toContain("r28-ov-c.ts");
+		const loaderOv = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: smOv,
+			noExtensions: false,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await loaderOv.reload();
+		const loadedTools = loaderOv.getExtensions().extensions.flatMap((e) => [...e.tools.keys()]);
+		expect(loadedTools).not.toContain("r28_ov_a");
+		expect(loadedTools).not.toContain("r28_ov_b");
+		expect(loadedTools).toContain("r28_ov_c");
+		await loaderOv.dispose();
+	});
+
+	it("round 28 #6: allows first explicit no-profile loadExtensionLive and enforces revocation on all new writes while preserving teardown", async () => {
+		const root = makeTempDir("pi-sdk-r28-6-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		const extFile = join(root, "r28-live.ts");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const hookKey = "__piSdkR28_6__";
+		const globals = globalThis as Record<string, unknown>;
+		const captured: {
+			pi?: {
+				on: (event: string, handler: (...args: unknown[]) => Promise<unknown>) => void;
+				registerMessageRenderer: (type: string, renderer: unknown) => void;
+				registerMarkdownTransformer: (fn: (s: string) => string) => void;
+				registerMemoryProvider: (p: unknown) => void;
+				registerContextMemoryProvider: (p: unknown) => void;
+				registerProvider: (name: string, cfg: unknown) => void;
+				unregisterProvider: (name: string) => void;
+				events: { on: (ch: string, fn: (data: unknown) => void) => () => void };
+			};
+			modelRegistry?: {
+				registerProvider: (name: string, cfg: unknown) => void;
+				setProviderModelScope: (name: string, ids: Iterable<string> | undefined) => void;
+				unregisterProvider: (name: string) => void;
+			};
+		} = {};
+		globals[hookKey] = captured;
+		writeFileSync(
+			extFile,
+			`export default function (pi) {
+	globalThis[${JSON.stringify(hookKey)}].pi = pi;
+	pi.registerProvider("r28_live_prov", { baseUrl: "http://127.0.0.1:9/live", apiKey: "K", models: [] });
+	pi.on("session_start", async (_ev, ctx) => {
+		globalThis[${JSON.stringify(hookKey)}].modelRegistry = ctx.modelRegistry;
+	});
+}`,
+		);
+		const settingsManager = SettingsManager.inMemory();
+		const baseLoader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await baseLoader.reload();
+		let revoked = false;
+		const normExt = resolveExactOrNormalizedPath(extFile, cwd);
+		const customLoader: ResourceLoader = {
+			...baseLoader,
+			getExtensions: () => baseLoader.getExtensions(),
+			getSkills: () => baseLoader.getSkills(),
+			getActiveSkills: () => baseLoader.getActiveSkills(),
+			getPrompts: () => baseLoader.getPrompts(),
+			getActivePrompts: () => baseLoader.getActivePrompts(),
+			getThemes: () => baseLoader.getThemes(),
+			getActiveThemes: () => baseLoader.getActiveThemes(),
+			getAgentsFiles: () => baseLoader.getAgentsFiles(),
+			getAgentsDiagnostics: () => baseLoader.getAgentsDiagnostics(),
+			getDiscoverableSkillPaths: () => baseLoader.getDiscoverableSkillPaths(),
+			getDiscoverablePromptPaths: () => baseLoader.getDiscoverablePromptPaths(),
+			getDiscoverableAgentsFilePaths: () => baseLoader.getDiscoverableAgentsFilePaths(),
+			getSystemPrompt: () => baseLoader.getSystemPrompt(),
+			getAppendSystemPrompt: () => baseLoader.getAppendSystemPrompt(),
+			getLoadedExtension: (p) => baseLoader.getLoadedExtension(p),
+			removeLoadedExtension: (p) => baseLoader.removeLoadedExtension(p),
+			loadSingleExtension: (p, o) => baseLoader.loadSingleExtension(p, o),
+			restoreDisplacedExtensions: (c, d, prev) => baseLoader.restoreDisplacedExtensions(c, d, prev),
+			getReconcilableExtensionCandidates: (o) => baseLoader.getReconcilableExtensionCandidates(o),
+			getDiscoverableExtensionPaths: (o) => baseLoader.getDiscoverableExtensionPaths(o),
+			getExtensionAdmissionDenial: (p, s) =>
+				revoked && resolveExactOrNormalizedPath(p, cwd) === normExt
+					? `Revoked r28: ${p}`
+					: baseLoader.getExtensionAdmissionDenial(p, s),
+			extendResources: (p) => baseLoader.extendResources(p),
+			reload: (o) => baseLoader.reload(o),
+			commitReload: () => baseLoader.commitReload(),
+			rollbackReload: () => baseLoader.rollbackReload(),
+			dispose: () => baseLoader.dispose(),
+		};
+		const authStorage = AuthStorage.inMemory();
+		const modelRegistry = ModelRegistry.inMemory(authStorage);
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			settingsManager,
+			resourceLoader: customLoader,
+			authStorage,
+			modelRegistry,
+			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+			executionLoopMode: "legacy_goal",
+			systemOneEnabled: false,
+		});
+		try {
+			await session.bindExtensions({ onError: () => {} });
+			// First explicit no-profile loadExtensionLive succeeds!
+			await session.loadExtensionLive(extFile);
+			expect(captured.pi).toBeDefined();
+			expect(captured.modelRegistry).toBeDefined();
+			expect(modelRegistry.getRegisteredProviderConfig("r28_live_prov")).toBeDefined();
+
+			// Post-revocation: every new write is rejected.
+			revoked = true;
+			const pi = captured.pi!;
+			const mr = captured.modelRegistry!;
+			expect(() =>
+				pi.registerProvider("r28_denied_prov", { baseUrl: "http://127.0.0.1:9/d", apiKey: "K", models: [] }),
+			).toThrow(/Revoked r28/i);
+			expect(() => pi.registerMemoryProvider({ name: "r28_mem" })).toThrow(/Revoked r28/i);
+			expect(() => pi.registerContextMemoryProvider({ id: "r28_ctx_mem" })).toThrow(/Revoked r28/i);
+			expect(() => pi.events.on("r28_ev", () => {})).toThrow(/Revoked r28/i);
+			expect(() => pi.on("turn_start", async () => {})).toThrow(/Revoked r28/i);
+			expect(() => pi.registerMessageRenderer("r28_renderer", () => undefined)).toThrow(/Revoked r28/i);
+			expect(() => pi.registerMarkdownTransformer((s) => s)).toThrow(/Revoked r28/i);
+			expect(() =>
+				mr.registerProvider("r28_mr_denied", { baseUrl: "http://127.0.0.1:9/m", apiKey: "K", models: [] }),
+			).toThrow(/Revoked r28/i);
+			expect(() => mr.setProviderModelScope("r28_live_prov", ["m1"])).toThrow(/Revoked r28/i);
+
+			// Teardown still succeeds after revocation.
+			expect(() => pi.unregisterProvider("r28_live_prov")).not.toThrow();
+			expect(modelRegistry.getRegisteredProviderConfig("r28_live_prov")).toBeUndefined();
+		} finally {
+			delete globals[hookKey];
+			await session.disposeAndWait();
+		}
+	});
+
+	it("round 28 #8: rolls back repeated provider writes P1->P2->P3 and refreshTools failures synchronously before async onDispose settles", async () => {
+		const root = makeTempDir("pi-sdk-r28-8-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const authStorage = AuthStorage.inMemory();
+		const modelRegistry = ModelRegistry.inMemory(authStorage);
+		const eventBus = createEventBus();
+		const runtime = createExtensionRuntime();
+		const origCfg = {
+			baseUrl: "http://127.0.0.1:9/orig",
+			apiKey: "ORIG",
+			api: "openai-completions" as const,
+			models: [
+				{
+					id: "orig-m",
+					name: "Orig",
+					reasoning: false,
+					input: ["text"] as ("text" | "image")[],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 4096,
+					maxTokens: 1024,
+				},
+			],
+		};
+		const ownerExt = createExtension(join(agentDir, "owner.ts"), join(agentDir, "owner.ts"));
+		const lazyExt = createExtension(join(agentDir, "lazy.ts"), join(agentDir, "lazy.ts"));
+		lazyExt.lazy = { loaded: false, load: async () => {} };
+		const runner = new ExtensionRunner(
+			[ownerExt, lazyExt],
+			runtime,
+			cwd,
+			SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+			modelRegistry,
+		);
+		let refreshCalls = 0;
+		let throwOnNextRefresh = false;
+		runner.bindCore(
+			{
+				sendMessage: () => {},
+				sendUserMessage: () => {},
+				appendEntry: () => {},
+				queueSessionMutation: async (fn) => fn(),
+				setSessionName: () => {},
+				getSessionName: () => undefined,
+				setLabel: () => {},
+				getActiveTools: () => [],
+				getAllTools: () => [],
+				setActiveTools: () => {},
+				refreshTools: () => {
+					refreshCalls++;
+					if (throwOnNextRefresh) throw new Error("refreshTools boom r28");
+				},
+				getCommands: () => [],
+				setModel: async () => false,
+				getThinkingLevel: () => "off",
+				setThinkingLevel: () => {},
+				getExternalResourceRoots: () => [],
+				getEffectiveResourceProfile: () => ({}),
+				registerMemoryProvider: () => {},
+				registerContextMemoryProvider: () => {},
+				reportSpawnedUsage: () => {},
+				reportManagedLane: () => {},
+				getHandoffPersonaGuidance: () => undefined,
+				projectKnowledgeForHandoff: () =>
+					({ text: "", included: [], omitted: [], isCurrent: () => false }) as never,
+			},
+			{
+				getModel: () => undefined,
+				isIdle: () => true,
+				getSignal: () => undefined,
+				abort: () => {},
+				hasPendingMessages: () => false,
+				shutdown: () => {},
+				getContextUsage: () => undefined,
+				compact: () => {},
+				reload: async () => {},
+				getSystemPrompt: () => "",
+			},
+			{
+				providerTx: {
+					begin: () => modelRegistry.beginProviderTransaction(),
+					commit: (token) => modelRegistry.commitProviderTransaction(token),
+					rollback: (token) => modelRegistry.rollbackProviderTransaction(token),
+				},
+			},
+		);
+
+		runtime.registerProvider("r28_orig_prov", origCfg, ownerExt.path, ownerExt.disposers);
+		const origGen = modelRegistry.getProviderGeneration("r28_orig_prov");
+
+		// Case 1: P1 -> P2 -> P3(invalid config throws) on both pre-existing merged provider and brand-new provider.
+		const origBeforeDispose = { origUrl: "", dupConfig: undefined as unknown, toolPresent: true };
+		await expect(
+			runExtensionFactory(
+				(pi) => {
+					pi.onDispose(async () => {
+						origBeforeDispose.origUrl = modelRegistry.getRegisteredProviderConfig("r28_orig_prov")?.baseUrl ?? "";
+						origBeforeDispose.dupConfig = modelRegistry.getRegisteredProviderConfig("r28_dup_prov");
+						origBeforeDispose.toolPresent = lazyExt.tools.has("r28_tx_tool");
+						await Promise.resolve();
+					});
+					pi.registerTool({
+						name: "r28_tx_tool",
+						label: "TX",
+						description: "TX",
+						parameters: { type: "object", properties: {} },
+						async execute() {
+							return { content: [], details: {} };
+						},
+					});
+					pi.registerProvider("r28_orig_prov", { baseUrl: "http://127.0.0.1:9/p1" });
+					pi.registerProvider("r28_orig_prov", { baseUrl: "http://127.0.0.1:9/p2" });
+					pi.registerProvider("r28_dup_prov", { baseUrl: "http://127.0.0.1:9/dup1", apiKey: "K", models: [] });
+					pi.registerProvider("r28_dup_prov", { baseUrl: "http://127.0.0.1:9/dup2", apiKey: "K", models: [] });
+					// Invalid P3: models defined without baseUrl/apiKey triggers validation failure.
+					pi.registerProvider("r28_orig_prov", {
+						models: [
+							{
+								id: "bad-m",
+								name: "Bad",
+								reasoning: false,
+								input: ["text"],
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+								contextWindow: 1024,
+								maxTokens: 256,
+							},
+						],
+						apiKey: "",
+					});
+				},
+				lazyExt,
+				runtime,
+				cwd,
+				eventBus,
+				agentDir,
+			),
+		).rejects.toThrow();
+
+		expect(origBeforeDispose.origUrl).toBe("http://127.0.0.1:9/orig");
+		expect(origBeforeDispose.dupConfig).toBeUndefined();
+		expect(origBeforeDispose.toolPresent).toBe(false);
+		expect(modelRegistry.getRegisteredProviderConfig("r28_orig_prov")?.baseUrl).toBe("http://127.0.0.1:9/orig");
+		expect(modelRegistry.getProviderGeneration("r28_orig_prov")).toBe(origGen);
+		expect(runtime.providerRegistrations.get("r28_orig_prov")?.owner).toBe(ownerExt.disposers);
+		expect(modelRegistry.getRegisteredProviderConfig("r28_dup_prov")).toBeUndefined();
+		expect(runtime.providerRegistrations.has("r28_dup_prov")).toBe(false);
+		expect(lazyExt.lazy.loaded).toBe(false);
+
+		// Case 2: refreshTools throws AFTER P1 -> P2 committed in provider tx; async onDispose observes rolled-back state synchronously.
+		const lazyExt2 = createExtension(join(agentDir, "lazy2.ts"), join(agentDir, "lazy2.ts"));
+		lazyExt2.lazy = { loaded: false, load: async () => {} };
+		runtime.activeGenerationOwners = new Set([ownerExt.disposers, lazyExt.disposers, lazyExt2.disposers]);
+		const beforeDispose2 = { origUrl: "", dupConfig: undefined as unknown, toolPresent: true, loaded: true };
+		throwOnNextRefresh = true;
+		const callsBefore = refreshCalls;
+		await expect(
+			runExtensionFactory(
+				(pi) => {
+					pi.onDispose(async () => {
+						beforeDispose2.origUrl = modelRegistry.getRegisteredProviderConfig("r28_orig_prov")?.baseUrl ?? "";
+						beforeDispose2.dupConfig = modelRegistry.getRegisteredProviderConfig("r28_dup_prov");
+						beforeDispose2.toolPresent = lazyExt2.tools.has("r28_tx_tool2");
+						beforeDispose2.loaded = Boolean(lazyExt2.lazy?.loaded);
+						await Promise.resolve();
+					});
+					pi.registerTool({
+						name: "r28_tx_tool2",
+						label: "TX2",
+						description: "TX2",
+						parameters: { type: "object", properties: {} },
+						async execute() {
+							return { content: [], details: {} };
+						},
+					});
+					pi.registerProvider("r28_orig_prov", { baseUrl: "http://127.0.0.1:9/r1" });
+					pi.registerProvider("r28_orig_prov", { baseUrl: "http://127.0.0.1:9/r2" });
+					pi.registerProvider("r28_dup_prov", { baseUrl: "http://127.0.0.1:9/d1", apiKey: "K", models: [] });
+				},
+				lazyExt2,
+				runtime,
+				cwd,
+				eventBus,
+				agentDir,
+			),
+		).rejects.toThrow(/refreshTools boom r28/i);
+		expect(refreshCalls).toBe(callsBefore + 2);
+		expect(beforeDispose2.origUrl).toBe("http://127.0.0.1:9/orig");
+		expect(beforeDispose2.dupConfig).toBeUndefined();
+		expect(beforeDispose2.toolPresent).toBe(false);
+		expect(beforeDispose2.loaded).toBe(false);
+		expect(modelRegistry.getRegisteredProviderConfig("r28_orig_prov")?.baseUrl).toBe("http://127.0.0.1:9/orig");
+		expect(modelRegistry.getProviderGeneration("r28_orig_prov")).toBe(origGen);
+		expect(runtime.providerRegistrations.get("r28_orig_prov")?.owner).toBe(ownerExt.disposers);
+		expect(modelRegistry.getRegisteredProviderConfig("r28_dup_prov")).toBeUndefined();
+		expect(runtime.providerRegistrations.has("r28_dup_prov")).toBe(false);
 	});
 });

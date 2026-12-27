@@ -12,7 +12,6 @@ import { stripBom } from "../../utils/text.ts";
 import { type ColorMode, hexToRgb, setGlobalTheme, Theme, type ThemeBg, type ThemeColor } from "../theme-model.ts";
 
 const BUILTIN_THEME_NAMES = new Set(["dark", "light", "matrix-machine"]);
-
 const FALLBACK_DARK_THEME_JSON: ThemeJson = {
 	name: "dark",
 	vars: {
@@ -105,9 +104,7 @@ const FALLBACK_DARK_THEME_JSON: ThemeJson = {
 		infoBg: "#3c3728",
 	},
 };
-
 const validateThemeJson = Compile(ThemeJsonSchema);
-
 function resolveVarRefs(
 	value: ColorValue,
 	vars: Record<string, ColorValue>,
@@ -125,7 +122,6 @@ function resolveVarRefs(
 	visited.add(value);
 	return resolveVarRefs(vars[value], vars, visited);
 }
-
 function resolveThemeColors<T extends Record<string, ColorValue>>(
 	colors: T,
 	vars: Record<string, ColorValue> = {},
@@ -136,13 +132,10 @@ function resolveThemeColors<T extends Record<string, ColorValue>>(
 	}
 	return resolved as Record<keyof T, string | number>;
 }
-
 // ============================================================================
 // Theme Loading
 // ============================================================================
-
 let BUILTIN_THEMES: Record<string, ThemeJson> | undefined;
-
 function getBuiltinThemes(): Record<string, ThemeJson> {
 	if (!BUILTIN_THEMES) {
 		const themesDir = getThemesDir();
@@ -157,25 +150,20 @@ function getBuiltinThemes(): Record<string, ThemeJson> {
 				console.error(`Warning: Failed to load builtin theme ${name}:`, e);
 			}
 		}
-
 		if (!themes.dark) {
 			themes.dark = FALLBACK_DARK_THEME_JSON;
 		}
-
 		BUILTIN_THEMES = themes;
 	}
 	return BUILTIN_THEMES;
 }
-
 export function getAvailableThemes(): string[] {
 	return getAvailableThemesWithPaths().map(({ name }) => name);
 }
-
 export interface ThemeInfo {
 	name: string;
 	path: string | undefined;
 }
-
 export function getAvailableThemesWithPaths(): ThemeInfo[] {
 	const themesDir = getThemesDir();
 	const result: ThemeInfo[] = [];
@@ -187,31 +175,25 @@ export function getAvailableThemesWithPaths(): ThemeInfo[] {
 		seen.add(themeInfo.name);
 		result.push(themeInfo);
 	};
-
 	// Built-in themes
 	for (const name of Object.keys(getBuiltinThemes())) {
 		addTheme({ name, path: path.join(themesDir, `${name}.json`) });
 	}
-
 	// Custom themes
 	for (const themeInfo of getCustomThemeInfos()) {
 		addTheme(themeInfo);
 	}
-
 	for (const [name, theme] of registeredThemes.entries()) {
 		addTheme({ name, path: theme.sourcePath });
 	}
-
 	return result.sort((a, b) => a.name.localeCompare(b.name));
 }
-
 function getCustomThemeInfos(): ThemeInfo[] {
 	const customThemesDir = getCustomThemesDir();
 	const result: ThemeInfo[] = [];
 	if (!fs.existsSync(customThemesDir)) {
 		return result;
 	}
-
 	for (const file of fs.readdirSync(customThemesDir)) {
 		if (!file.endsWith(".json")) {
 			continue;
@@ -229,7 +211,6 @@ function getCustomThemeInfos(): ThemeInfo[] {
 	}
 	return result;
 }
-
 function readThemeJson(file: string, label = file): ThemeJson {
 	const content = fs.readFileSync(file, "utf-8");
 	let json: unknown;
@@ -242,7 +223,6 @@ function readThemeJson(file: string, label = file): ThemeJson {
 		const errors = Array.from(validateThemeJson.Errors(json));
 		const missingColors = new Set<string>();
 		const otherErrors: string[] = [];
-
 		for (const error of errors) {
 			if (error.keyword === "required" && error.instancePath === "/colors") {
 				const requiredProperties = (error.params as { requiredProperties?: string[] }).requiredProperties;
@@ -251,11 +231,9 @@ function readThemeJson(file: string, label = file): ThemeJson {
 				}
 				continue;
 			}
-
 			const path = error.instancePath || "/";
 			otherErrors.push(`  - ${path}: ${error.message}`);
 		}
-
 		const words = interfaceText().labels.theme;
 		let errorMessage = `${words.invalid(label)}\n`;
 		if (missingColors.size > 0) {
@@ -270,13 +248,10 @@ function readThemeJson(file: string, label = file): ThemeJson {
 		if (otherErrors.length > 0) {
 			errorMessage += `\n\n${words.otherErrors}\n${otherErrors.join("\n")}`;
 		}
-
 		throw new Error(errorMessage);
 	}
-
 	return json as ThemeJson;
 }
-
 function loadThemeJson(name: string): ThemeJson {
 	const builtinThemes = getBuiltinThemes();
 	if (name in builtinThemes) {
@@ -294,7 +269,6 @@ function loadThemeJson(name: string): ThemeJson {
 	}
 	return readThemeJson(themePath, name);
 }
-
 function createTheme(themeJson: ThemeJson, mode?: ColorMode, sourcePath?: string): Theme {
 	const colorMode = mode ?? detectColorDepth(getCapabilities().trueColor);
 	const resolvedColors = resolveThemeColors(themeJson.colors, themeJson.vars);
@@ -314,15 +288,12 @@ function createTheme(themeJson: ThemeJson, mode?: ColorMode, sourcePath?: string
 		sourcePath,
 	});
 }
-
 export function loadThemeFromPath(themePath: string, mode?: ColorMode): Theme {
 	return createTheme(readThemeJson(themePath), mode, themePath);
 }
-
 function loadTheme(name: string): Theme {
 	return registeredThemes.get(name) ?? createTheme(loadThemeJson(name));
 }
-
 export function getThemeByName(name: string): Theme | undefined {
 	try {
 		return loadTheme(name);
@@ -330,26 +301,21 @@ export function getThemeByName(name: string): Theme | undefined {
 		return undefined;
 	}
 }
-
 export type TerminalTheme = "dark" | "light";
-
 export interface RgbColor {
 	r: number;
 	g: number;
 	b: number;
 }
-
 export interface TerminalThemeDetection {
 	theme: TerminalTheme;
 	source: "terminal background" | "COLORFGBG" | "fallback";
 	detail: string;
 	confidence: "high" | "low";
 }
-
 export interface TerminalThemeDetectionOptions {
 	env?: NodeJS.ProcessEnv;
 }
-
 function getColorFgBgBackgroundIndex(colorfgbg: string): number | undefined {
 	const parts = colorfgbg.split(";");
 	for (let i = parts.length - 1; i >= 0; i--) {
@@ -360,7 +326,6 @@ function getColorFgBgBackgroundIndex(colorfgbg: string): number | undefined {
 	}
 	return undefined;
 }
-
 function getRgbColorLuminance({ r, g, b }: RgbColor): number {
 	const toLinear = (channel: number) => {
 		const value = channel / 255;
@@ -368,15 +333,12 @@ function getRgbColorLuminance({ r, g, b }: RgbColor): number {
 	};
 	return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
 }
-
 function getAnsiColorLuminance(index: number): number {
 	return getRgbColorLuminance(hexToRgb(ansi256ToHex(index)));
 }
-
 export function getThemeForRgbColor(rgb: RgbColor): TerminalTheme {
 	return getRgbColorLuminance(rgb) >= 0.5 ? "light" : "dark";
 }
-
 function parseOscHexChannel(channel: string): number | undefined {
 	if (!/^[0-9a-f]+$/i.test(channel)) {
 		return undefined;
@@ -387,13 +349,11 @@ function parseOscHexChannel(channel: string): number | undefined {
 	}
 	return Math.round((parseInt(channel, 16) / max) * 255);
 }
-
 export function parseOsc11BackgroundColor(data: string): RgbColor | undefined {
 	const match = data.match(/^\x1b\]11;([^\x07\x1b]*)(?:\x07|\x1b\\)$/i);
 	if (!match) {
 		return undefined;
 	}
-
 	const value = match[1].trim();
 	if (value.startsWith("#")) {
 		const hex = value.slice(1);
@@ -408,7 +368,6 @@ export function parseOsc11BackgroundColor(data: string): RgbColor | undefined {
 		}
 		return undefined;
 	}
-
 	const rgbValue = value.replace(/^rgba?:/i, "");
 	const [red, green, blue] = rgbValue.split("/");
 	if (red === undefined || green === undefined || blue === undefined) {
@@ -419,7 +378,6 @@ export function parseOsc11BackgroundColor(data: string): RgbColor | undefined {
 	const b = parseOscHexChannel(blue);
 	return r !== undefined && g !== undefined && b !== undefined ? { r, g, b } : undefined;
 }
-
 export function detectTerminalBackground(options: TerminalThemeDetectionOptions = {}): TerminalThemeDetection {
 	const env = options.env ?? process.env;
 	const colorfgbg = env.COLORFGBG || "";
@@ -432,7 +390,6 @@ export function detectTerminalBackground(options: TerminalThemeDetectionOptions 
 			confidence: "high",
 		};
 	}
-
 	return {
 		theme: "dark",
 		source: "fallback",
@@ -440,17 +397,14 @@ export function detectTerminalBackground(options: TerminalThemeDetectionOptions 
 		confidence: "low",
 	};
 }
-
 export function getDefaultTheme(): string {
 	return detectTerminalBackground().theme;
 }
-
 let currentThemeName: string | undefined;
 let themeWatcher: fs.FSWatcher | undefined;
 let themeReloadTimer: NodeJS.Timeout | undefined;
 let onThemeChangeCallback: (() => void) | undefined;
 const registeredThemes = new Map<string, Theme>();
-
 export function setRegisteredThemes(themes: Theme[]): void {
 	registeredThemes.clear();
 	for (const theme of themes) {
@@ -459,15 +413,12 @@ export function setRegisteredThemes(themes: Theme[]): void {
 		}
 	}
 }
-
 export function initTheme(themeName?: string, enableWatcher = false): void {
 	applyTheme(themeName ?? getDefaultTheme(), enableWatcher);
 }
-
 export function setTheme(name: string, enableWatcher = false): { success: boolean; error?: string } {
 	return applyTheme(name, enableWatcher, onThemeChangeCallback);
 }
-
 /** Startup is silent. Interactive changes notify only after a successful installation. */
 function applyTheme(name: string, enableWatcher: boolean, notify?: () => void): { success: boolean; error?: string } {
 	stopThemeWatcher();
@@ -484,14 +435,12 @@ function applyTheme(name: string, enableWatcher: boolean, notify?: () => void): 
 		return { success: false, error: error instanceof Error ? error.message : String(error) };
 	}
 }
-
 export function setThemeInstance(themeInstance: Theme): void {
 	stopThemeWatcher();
 	setGlobalTheme(themeInstance);
 	currentThemeName = "<in-memory>";
 	onThemeChangeCallback?.();
 }
-
 /** Only the current registration may detach the listener, even when two registrations use the same callback. */
 export function onThemeChange(callback: () => void): () => void {
 	const notify = () => callback();
@@ -500,13 +449,11 @@ export function onThemeChange(callback: () => void): () => void {
 		if (onThemeChangeCallback === notify) onThemeChangeCallback = undefined;
 	};
 }
-
 function startThemeWatcher(name: string): void {
 	const directory = getCustomThemesDir();
 	const fileName = `${name}.json`;
 	const file = path.join(directory, fileName);
 	if (!fs.existsSync(file)) return;
-
 	// The same theme can be reopened. A delayed event from its previous watcher has no authority.
 	let watcher: fs.FSWatcher | null = null;
 	watcher = watchWithErrorHandler(
@@ -533,7 +480,6 @@ function startThemeWatcher(name: string): void {
 	);
 	themeWatcher = watcher ?? undefined;
 }
-
 export function stopThemeWatcher(): void {
 	const watcher = themeWatcher;
 	themeWatcher = undefined;
@@ -541,11 +487,9 @@ export function stopThemeWatcher(): void {
 	themeReloadTimer = undefined;
 	closeWatcher(watcher);
 }
-
 // ============================================================================
 // HTML Export Helpers
 // ============================================================================
-
 /**
  * Get resolved theme colors as CSS-compatible hex strings.
  * Used by HTML export to generate CSS custom properties.
@@ -555,10 +499,8 @@ export function getResolvedThemeColors(themeName?: string): Record<string, strin
 	const isLight = name === "light";
 	const themeJson = loadThemeJson(name);
 	const resolved = resolveThemeColors(themeJson.colors, themeJson.vars);
-
 	// Default text color for empty values (terminal uses default fg color)
 	const defaultText = isLight ? "#1f2328" : "#e5e5e7";
-
 	const cssColors: Record<string, string> = {};
 	for (const [key, value] of Object.entries(resolved)) {
 		if (typeof value === "number") {
@@ -572,7 +514,6 @@ export function getResolvedThemeColors(themeName?: string): Record<string, strin
 	}
 	return cssColors;
 }
-
 /**
  * Check if a theme is a "light" theme (for CSS that needs light/dark variants).
  */
@@ -580,7 +521,6 @@ export function isLightTheme(themeName?: string): boolean {
 	// Currently just check the name - could be extended to analyze colors
 	return themeName === "light";
 }
-
 /**
  * Get explicit export colors from theme JSON, if specified.
  * Returns undefined for each color that isn't explicitly set.
@@ -595,7 +535,6 @@ export function getThemeExportColors(themeName?: string): {
 		const themeJson = loadThemeJson(name);
 		const exportSection = themeJson.export;
 		if (!exportSection) return {};
-
 		const vars = themeJson.vars ?? {};
 		const resolve = (value: ColorValue | undefined): string | undefined => {
 			if (value === undefined) return undefined;
@@ -604,7 +543,6 @@ export function getThemeExportColors(themeName?: string): {
 			if (resolved === "") return undefined;
 			return resolved;
 		};
-
 		return {
 			pageBg: resolve(exportSection.pageBg),
 			cardBg: resolve(exportSection.cardBg),
@@ -614,7 +552,6 @@ export function getThemeExportColors(themeName?: string): {
 		return {};
 	}
 }
-
 registerThemeLoaderPort({
 	getResolvedThemeColors,
 	getThemeExportColors,

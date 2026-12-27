@@ -4,10 +4,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { compileExecutionCharter } from "../src/core/autonomy/execution-charter.ts";
+import { GoalLoopController } from "../src/core/goal-loop-controller.ts";
 import { GoalSessionController } from "../src/core/goals/goal-session-controller.ts";
 import { createGoalState } from "../src/core/goals/goal-state.ts";
 import { appendGoalStateSnapshot } from "../src/core/goals/session-goal-state.ts";
 import { ObjectiveExecutionInterruptedError } from "../src/core/objective-execution/current-objective-execution.ts";
+import {
+	dispatchBoundTagRef,
+	TagPublicationIndeterminateError,
+} from "../src/core/objective-execution/delivery-bound-commit.ts";
+import { formatDeliveryRecoveryWarning } from "../src/core/objective-execution/delivery-bundle.ts";
 import {
 	type DeliveryExecutionInput,
 	deliveryCandidateIdentityLost,
@@ -201,7 +207,12 @@ it("holds deployment when the registry matches the adapter but differs from the 
 			proveDeploy: async (target) => ({ target, deploymentId: "unreachable" }),
 		},
 	});
-	expect(result.publish).toEqual({ state: "failed", error: "publish_integrity_mismatch" });
+	expect(result.publish).toEqual({
+		state: "failed",
+		error: "publish_integrity_mismatch",
+		detail: { publicationId: "example@1.0.0", integrity: "different" },
+	});
+	expect(deliveryHasRecordedReceipt(result)).toBe(true);
 	expect(deploy).not.toHaveBeenCalled();
 });
 
@@ -247,7 +258,7 @@ it.each([false, true])(
 				attributedPaths: paths,
 				candidateUntrackedPaths: [],
 			});
-			expect(approve).toHaveBeenCalledTimes(invalidate ? 2 : 4);
+			expect(approve).toHaveBeenCalledTimes(invalidate ? 2 : 7);
 			const head = git("rev-parse", "HEAD");
 			if (invalidate) {
 				expect(head).toBe(approved.parent);
@@ -310,7 +321,10 @@ it("aborts before git commit when admission fails on call 3 after recheck", asyn
 	}
 });
 
-it("aborts before update-ref when admission fails on call 4 after bound commit", async () => {
+it.each([
+	[4, "held-before-scratch-commit"],
+	[7, "held-before-update-ref"],
+] as const)("aborts when admission fails on call %i (%s)", async (failCall, reason) => {
 	const cwd = mkdtempSync(join(tmpdir(), "pi-delivery-"));
 	const git = (...args: string[]) =>
 		execFileSync("git", args, {
@@ -330,17 +344,14 @@ it("aborts before update-ref when admission fails on call 4 after bound commit",
 		writeFileSync(join(cwd, "tracked.txt"), "after\n");
 		const paths = ["tracked.txt"];
 		const approved = await adapter.certifyOwnedCandidate(paths);
-		const approve = vi
-			.fn()
-			.mockImplementationOnce(() => {})
-			.mockImplementationOnce(() => {})
-			.mockImplementationOnce(() => {})
-			.mockImplementation(() => {
-				throw new Error("held-before-update-ref");
-			});
+		let calls = 0;
+		const approve = vi.fn(() => {
+			calls++;
+			if (calls >= failCall) throw new Error(reason);
+		});
 		const result = await executeDelivery({
 			charter: compileExecutionCharter({
-				objectiveId: "local-call-4",
+				objectiveId: `local-call-${failCall}`,
 				initialGrants: { git: { commit: true } },
 				admission: { upstream: null, baselineDirty: false, detached: false },
 			}),
@@ -351,9 +362,9 @@ it("aborts before update-ref when admission fails on call 4 after bound commit",
 			attributedPaths: paths,
 			candidateUntrackedPaths: [],
 		});
-		expect(approve).toHaveBeenCalledTimes(4);
+		expect(approve).toHaveBeenCalledTimes(failCall);
 		expect(git("rev-parse", "HEAD")).toBe(approved.parent);
-		expect(result.commit).toEqual({ state: "failed", error: "held-before-update-ref" });
+		expect(result.commit).toEqual({ state: "failed", error: reason });
 	} finally {
 		rmSync(cwd, { recursive: true, force: true, maxRetries: 5 });
 	}
@@ -903,11 +914,15 @@ it("GoalSessionController surfaces deliveryRecoveryReceipt and warning on interr
 	const result = await goalController.continueOnce({ maxStallTurns: 3 });
 	expect(emitWarning).toHaveBeenCalledTimes(1);
 	expect(emitWarning.mock.calls[0]?.[0]).toContain("g-orig");
+	expect(result.deliveryRecoveryGoalId).toBe("g-orig");
 	expect(result.deliveryRecoveryReceipt?.commit).toEqual({
 		state: "failed",
 		error: "aborted_after_commit",
 		detail: { sha },
 	});
+	expect(goalController.getDeliveryRecoveryReceipt("g-orig")).toEqual(result.deliveryRecoveryReceipt);
+	expect(goalController.takeDeliveryRecoveryReceipt("g-orig")).toEqual(result.deliveryRecoveryReceipt);
+	expect(goalController.getDeliveryRecoveryReceipt("g-orig")).toBeUndefined();
 	expect(current.goalId).toBe("g-repl");
 	expect(current.status).toBe("active");
 	expect(commitTerminalCompletion).not.toHaveBeenCalled();
@@ -918,13 +933,14 @@ it("preserves tag detail and blocks retry when proveTag aborts after git.tag (R2
 	const { git } = fixture(false);
 	const targetSha = "b".repeat(40);
 	const objectSha = "c".repeat(40);
+	const proveError = new ObjectiveExecutionInterruptedError("goal_changed");
 	const charter = compileExecutionCharter({
 		objectiveId: "tag-only",
 		initialGrants: { git: { create_tag: true, tag_name: "v1.0.0" } },
 		admission: { upstream: null, baselineDirty: false, detached: false },
 	});
 	git.tag.mockResolvedValueOnce({ tag: "v1.0.0", targetSha, objectSha });
-	git.proveTag.mockRejectedValueOnce(new ObjectiveExecutionInterruptedError("goal_changed"));
+	git.proveTag.mockRejectedValueOnce(proveError);
 	const result = await executeDelivery({
 		charter,
 		git,
@@ -935,9 +951,290 @@ it("preserves tag detail and blocks retry when proveTag aborts after git.tag (R2
 	});
 	expect(result.tag).toEqual({
 		state: "failed",
-		error: "goal_changed",
+		error: proveError.message,
 		detail: { tag: "v1.0.0", targetSha, objectSha },
 	});
 	expect(deliveryHasRecordedReceipt(result)).toBe(true);
 	expect(deliveryCandidateIdentityLost(result)).toBe(false);
+});
+
+it("reconciles abnormal tag update-ref and maps indeterminate failure to publicationIndeterminate receipt (R28 #9)", async () => {
+	const sha = "a".repeat(40);
+	const objectSha = "b".repeat(40);
+	const throwIfAbnormal = (r: { killed: boolean; truncated: boolean; errorMessage?: string }) => {
+		if (r.killed || r.truncated || r.errorMessage) throw new Error(r.errorMessage || "killed");
+	};
+	const landedGit = {
+		throwIfAbnormal,
+		exec: vi.fn(async (_root: string, args: readonly string[]) => {
+			if (args[0] === "update-ref")
+				return {
+					code: -1,
+					stdout: "",
+					stderr: "killed",
+					truncated: false,
+					stdoutTruncated: false,
+					stderrTruncated: false,
+					killed: true,
+				};
+			if (args[0] === "symbolic-ref")
+				return {
+					code: 1,
+					stdout: "",
+					stderr: "",
+					truncated: false,
+					stdoutTruncated: false,
+					stderrTruncated: false,
+					killed: false,
+				};
+			return {
+				code: 0,
+				stdout: `${objectSha}\n`,
+				stderr: "",
+				truncated: false,
+				stdoutTruncated: false,
+				stderrTruncated: false,
+				killed: false,
+			};
+		}),
+	};
+	await expect(
+		dispatchBoundTagRef({
+			deliveryRoot: "/repo",
+			tagName: "v1.0.0",
+			ref: "refs/tags/v1.0.0",
+			sha,
+			objectSha,
+			commitSha: sha,
+			git: landedGit,
+		}),
+	).resolves.toEqual({ tag: "v1.0.0", targetSha: sha, objectSha });
+
+	const absentGit = {
+		throwIfAbnormal,
+		exec: vi.fn(async (_root: string, args: readonly string[]) =>
+			args[0] === "update-ref"
+				? {
+						code: -1,
+						stdout: "",
+						stderr: "killed",
+						truncated: false,
+						stdoutTruncated: false,
+						stderrTruncated: false,
+						killed: true,
+					}
+				: {
+						code: 1,
+						stdout: "",
+						stderr: "",
+						truncated: false,
+						stdoutTruncated: false,
+						stderrTruncated: false,
+						killed: false,
+					},
+		),
+	};
+	await expect(
+		dispatchBoundTagRef({
+			deliveryRoot: "/repo",
+			tagName: "v1.0.0",
+			ref: "refs/tags/v1.0.0",
+			sha,
+			objectSha,
+			commitSha: sha,
+			git: absentGit,
+		}),
+	).rejects.toBeInstanceOf(TagPublicationIndeterminateError);
+
+	const { git } = fixture(false);
+	git.tag.mockRejectedValueOnce(new TagPublicationIndeterminateError("v1.0.0", sha, objectSha, new Error("killed")));
+	const res = await executeDelivery({
+		charter: compileExecutionCharter({
+			objectiveId: "tag-indet",
+			initialGrants: { git: { create_tag: true, tag_name: "v1.0.0" } },
+			admission: { upstream: null, baselineDirty: false, detached: false },
+		}),
+		git,
+		candidateRevision: sha,
+		candidateUntrackedPaths: [],
+		attributedPaths: [],
+		worktreeClean: true,
+	});
+	expect(res.tag).toEqual({
+		state: "failed",
+		error: "tag_publication_indeterminate:v1.0.0",
+		detail: { tag: "v1.0.0", targetSha: sha, objectSha, publicationIndeterminate: true },
+	});
+	expect(deliveryHasRecordedReceipt(res)).toBe(true);
+	expect(deliveryCandidateIdentityLost(res)).toBe(false);
+});
+
+it("preserves publish and deploy IDs on proof failure and blocks retry (R28 #9)", async () => {
+	const pubRes = await executeDelivery({
+		charter: compileExecutionCharter({
+			objectiveId: "pub-proof-fail",
+			initialGrants: {
+				release: { package_publish: true, package_name: "pkg", package_version: "1.2.3" },
+			},
+		}),
+		candidateUntrackedPaths: [],
+		attributedPaths: [],
+		release: {
+			publish: async () => ({
+				id: "pkg@1.2.3",
+				packageName: "pkg",
+				version: "1.2.3",
+				registry: "https://registry.invalid",
+				integrity: "sha512-abc",
+			}),
+			provePublish: async () => {
+				throw new Error("registry_timeout");
+			},
+		},
+	});
+	expect(pubRes.publish).toEqual({
+		state: "failed",
+		error: "registry_timeout",
+		detail: {
+			publicationId: "pkg@1.2.3",
+			packageName: "pkg",
+			version: "1.2.3",
+			registry: "https://registry.invalid",
+			integrity: "sha512-abc",
+		},
+	});
+	expect(deliveryHasRecordedReceipt(pubRes)).toBe(true);
+	expect(deliveryCandidateIdentityLost(pubRes)).toBe(false);
+
+	const depRes = await executeDelivery({
+		charter: compileExecutionCharter({
+			objectiveId: "dep-proof-fail",
+			initialGrants: { release: { deploy_targets: ["prod"] } },
+		}),
+		candidateUntrackedPaths: [],
+		attributedPaths: [],
+		release: {
+			deploy: async () => ({ id: "dep-42" }),
+			proveDeploy: async () => {
+				throw new Error("deploy_probe_timeout");
+			},
+		},
+	});
+	expect(depRes.deploy).toEqual([
+		{ state: "failed", error: "deploy_probe_timeout", detail: { target: "prod", deploymentId: "dep-42" } },
+	]);
+	expect(deliveryHasRecordedReceipt(depRes)).toBe(true);
+	expect(deliveryCandidateIdentityLost(depRes)).toBe(false);
+});
+
+it.each(["replaced", "session_disposed"] as const)(
+	"GoalLoopController returns deliveryRecoveryReceipt and deliveryRecoveryGoalId on %s (R28 #9)",
+	async (mode) => {
+		const at = "2026-11-26T00:00:00.000Z";
+		const orig = createGoalState({ goalId: "g-orig", userGoal: "Original", now: at });
+		const repl = createGoalState({ goalId: "g-repl", userGoal: "Replacement", now: at });
+		let current = orig;
+		const receipt = { commit: { state: "failed" as const, error: "aborted", detail: { sha: "e".repeat(40) } } };
+		const snap = (goalState: typeof orig) => ({
+			goalState,
+			continuation: {
+				action: "continue" as const,
+				reasonCode: "goal_active" as const,
+				message: "",
+				openRequirementIds: [],
+				blockedRequirementIds: [],
+			},
+			hasInFlightWork: false,
+		});
+		const loop = new GoalLoopController({
+			getGoalRuntimeSnapshot: () => snap(current) as never,
+			prompt: async () => undefined,
+			recordGoalContinuationFailure: () => {},
+			markGoalBudgetLimited: () => {},
+		});
+		const result = await loop.continueGoalLoop({ maxTurns: 2, maxStallTurns: 3 }, async (before) => {
+			if (mode === "replaced") current = repl;
+			return {
+				submitted: false,
+				snapshot: before,
+				deliveryRecoveryReceipt: receipt,
+				deliveryRecoveryGoalId: "g-orig",
+				...(mode === "session_disposed" ? { stopReason: "session_disposed" as const } : {}),
+			};
+		});
+		expect(result.deliveryRecoveryReceipt).toEqual(receipt);
+		expect(result.deliveryRecoveryGoalId).toBe("g-orig");
+		expect(result.stopReason).toBe(mode === "session_disposed" ? "session_disposed" : "continuation_not_allowed");
+	},
+);
+
+it("formatDeliveryRecoveryWarning includes structured recovery identifiers (R28 #9)", () => {
+	const sha = "a".repeat(40);
+	const objectSha = "b".repeat(40);
+	const warning = formatDeliveryRecoveryWarning("g-struct", {
+		commit: {
+			state: "failed",
+			error: "sync_fail",
+			detail: { sha, indexRepairPending: true, publicationIndeterminate: true },
+		},
+		tag: {
+			state: "failed",
+			error: "tag_indet",
+			detail: { tag: "v1.2.3", targetSha: sha, objectSha, publicationIndeterminate: true },
+		},
+		tag_push: {
+			state: "proven",
+			detail: {
+				remote: "origin",
+				endpoint: "https://example.invalid/repo.git",
+				tag: "v1.2.3",
+				observedSha: sha,
+				observedObjectSha: objectSha,
+			},
+		},
+		push: {
+			state: "proven",
+			detail: {
+				remote: "origin",
+				ref: "refs/heads/main",
+				endpoint: "https://example.invalid/repo.git",
+				observedSha: sha,
+			},
+		},
+		publish: {
+			state: "failed",
+			error: "proof_fail",
+			detail: {
+				publicationId: "pkg@1.2.3",
+				packageName: "pkg",
+				version: "1.2.3",
+				registry: "https://registry.invalid",
+				integrity: "sha512-xyz",
+			},
+		},
+		github_release: { state: "succeeded", detail: { repository: "org/repo", tag: "v1.2.3" } },
+		deploy: [{ state: "failed", error: "probe_fail", detail: { target: "prod", deploymentId: "dep-9" } }],
+	});
+	for (const token of [
+		`sha=${sha}`,
+		"indexRepairPending=true",
+		"publicationIndeterminate=true",
+		"tag=v1.2.3",
+		`objectSha=${objectSha}`,
+		`targetSha=${sha}`,
+		"remote=origin",
+		"ref=refs/heads/main",
+		"endpoint=https://example.invalid/repo.git",
+		`observedSha=${sha}`,
+		`observedObjectSha=${objectSha}`,
+		"publicationId=pkg@1.2.3",
+		"packageName=pkg",
+		"version=1.2.3",
+		"registry=https://registry.invalid",
+		"integrity=sha512-xyz",
+		"repository=org/repo",
+		"deploymentId=dep-9",
+	]) {
+		expect(warning).toContain(token);
+	}
 });

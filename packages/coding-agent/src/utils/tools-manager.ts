@@ -45,7 +45,6 @@ export const RG_VERSION = "15.2.0";
 export const JQ_VERSION = "1.8.2";
 export const UV_VERSION = "0.13.8";
 export const HERDR_VERSION = "0.9.5";
-
 interface ToolConfig {
 	name: string;
 	repo: string; // GitHub repo (e.g., "sharkdp/fd")
@@ -59,7 +58,6 @@ interface ToolConfig {
 	pinnedVersion: string;
 	sha256ByAsset?: Readonly<Record<string, string>>;
 }
-
 const TOOLS: Record<"bw" | "bws" | "fd" | "herdr" | "jq" | "jscpd" | "rg" | "uv", ToolConfig> = {
 	herdr: {
 		name: "Herdr",
@@ -259,14 +257,11 @@ const TOOLS: Record<"bw" | "bws" | "fd" | "herdr" | "jq" | "jscpd" | "rg" | "uv"
 		},
 	},
 };
-
 export type ManagedToolName = keyof typeof TOOLS;
-
 export function getToolDownloadKind(tool: ManagedToolName, targetPlatform: string = platform()): "archive" | "binary" {
 	const kind = TOOLS[tool].downloadKind;
 	return typeof kind === "function" ? kind(targetPlatform) : (kind ?? "archive");
 }
-
 /** Directory layouts retain app-local runtimes alongside the executable instead of discarding them. */
 export function getManagedToolBinaryPath(
 	tool: ManagedToolName,
@@ -280,48 +275,39 @@ export function getManagedToolBinaryPath(
 			: toolsDir;
 	return join(root, config.binaryName + (targetPlatform === "win32" ? ".exe" : ""));
 }
-
 export type ManagedToolProvisionFailureCode =
 	| "offline"
 	| "unsupported_platform"
 	| "installation_failed"
 	| "not_found_after_install"
 	| "unknown_tool";
-
 export type ManagedToolResolution =
 	| { status: "available"; path: string }
 	| { status: "unavailable"; failureCode: ManagedToolProvisionFailureCode; message: string };
-
 export type ManagedToolResolver = (tool: ManagedToolName, silent?: boolean) => Promise<ManagedToolResolution>;
-
 export function formatManagedToolProvisioningFailure(
 	tool: ManagedToolName,
 	resolution: Extract<ManagedToolResolution, { status: "unavailable" }>,
 ): string {
 	return `PI_TOOL_PROVISIONING_FAILED [${resolution.failureCode}] ${tool}: ${resolution.message}`;
 }
-
 export interface PinnedToolAsset {
 	version: string;
 	assetName: string;
 	expectedSha256: string;
 }
-
 interface CachedToolPath {
 	path: string;
 	mtimeMs: number;
 }
-
 function isCachedToolPath(value: unknown): value is CachedToolPath {
 	if (typeof value !== "object" || value === null) return false;
 	const candidate = value as Record<string, unknown>;
 	return typeof candidate.path === "string" && typeof candidate.mtimeMs === "number";
 }
-
 function getToolPathCacheFile(): string {
 	return cacheFile(getAgentDir(), "tool-paths.json");
 }
-
 /** Read the persisted cross-run tool-path cache. Missing/corrupt/foreign entries are dropped silently -- a cold cache just means the next resolve re-probes and repopulates it. */
 function readToolPathCache(): Partial<Record<ManagedToolName, CachedToolPath>> {
 	try {
@@ -337,7 +323,6 @@ function readToolPathCache(): Partial<Record<ManagedToolName, CachedToolPath>> {
 		return {};
 	}
 }
-
 function writeToolPathCacheEntry(tool: ManagedToolName, entry: CachedToolPath): void {
 	try {
 		const cacheDir = agentCacheDir(getAgentDir());
@@ -349,7 +334,6 @@ function writeToolPathCacheEntry(tool: ManagedToolName, entry: CachedToolPath): 
 		// Best-effort: a failed cache write only costs the next run its probe, same as a cold cache.
 	}
 }
-
 /** A cached entry is fresh only while its file still exists at the same path with the same mtime -- a deleted/moved/replaced binary invalidates it and forces a re-probe below. */
 function isCachedToolPathFresh(entry: CachedToolPath): boolean {
 	try {
@@ -358,13 +342,11 @@ function isCachedToolPathFresh(entry: CachedToolPath): boolean {
 		return false;
 	}
 }
-
 function getPathExtensionCandidates(): readonly string[] {
 	if (platform() !== "win32") return [""];
 	const pathExt = process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD";
 	return ["", ...pathExt.split(";").filter(Boolean)];
 }
-
 /**
  * Resolve a command after its version probe succeeded, so the cross-run cache can verify its mtime.
  */
@@ -386,7 +368,6 @@ function resolveOnSystemPath(binaryName: string): string | null {
 	}
 	return null;
 }
-
 function cacheResolvedSystemPath(tool: ManagedToolName, resolvedPath: string): void {
 	try {
 		writeToolPathCacheEntry(tool, { path: resolvedPath, mtimeMs: statSync(resolvedPath).mtimeMs });
@@ -394,10 +375,8 @@ function cacheResolvedSystemPath(tool: ManagedToolName, resolvedPath: string): v
 		// Stat raced with a delete between resolve and here: nothing to cache, still return the path below.
 	}
 }
-
 /** Maximum filesystem inspections made by installed-only discovery. No process or cache writes. */
 export const INSTALLED_TOOL_METADATA_BOUND = 512;
-
 export function resolveInstalledExecutable(names: readonly string[], preferred: readonly string[] = []): string | null {
 	const pathValue = process.env.PATH ?? "";
 	if (pathValue.length > 65_536 || names.length > 8 || preferred.length > 8) return null;
@@ -426,16 +405,13 @@ export function resolveInstalledExecutable(names: readonly string[], preferred: 
 	}
 	return null;
 }
-
 // Get the path to a tool (system-wide or in our tools dir)
 export function getToolPath(tool: ManagedToolName, options?: { installedOnly: boolean }): string | null {
 	return runVersionChecksSync(findToolPath(tool, options));
 }
-
 function* findToolPath(tool: ManagedToolName, options?: { installedOnly: boolean }): ToolVersionChecks<string | null> {
 	const config = TOOLS[tool];
 	if (!config) return null;
-
 	// Check our tools directory first
 	const localPath = getManagedToolBinaryPath(tool);
 	if (options?.installedOnly) {
@@ -444,10 +420,8 @@ function* findToolPath(tool: ManagedToolName, options?: { installedOnly: boolean
 	if (existsSync(localPath)) {
 		return localPath;
 	}
-
 	// Check system PATH - if found, just return the command name (it's in PATH)
 	const systemBinaryNames = config.systemBinaryNames ?? [config.binaryName];
-
 	// Persist the resolved absolute path + mtime across runs
 	// (<agentDir>/cache/tool-paths.json) so a warm run can skip the probe entirely and just
 	// stat the cached path instead. KNOWN LIMITATION: if a *different* binary of the same name
@@ -459,7 +433,6 @@ function* findToolPath(tool: ManagedToolName, options?: { installedOnly: boolean
 	if (cached && isCachedToolPathFresh(cached) && (!config.verifyCachedCommand || (yield cached.path)?.code === 0)) {
 		return cached.path;
 	}
-
 	for (const systemBinaryName of systemBinaryNames) {
 		if ((yield systemBinaryName)?.code === 0) {
 			const resolved = resolveOnSystemPath(systemBinaryName);
@@ -472,10 +445,8 @@ function* findToolPath(tool: ManagedToolName, options?: { installedOnly: boolean
 			return systemBinaryName;
 		}
 	}
-
 	return null;
 }
-
 /**
  * Runs `<command> --version` (or `versionArgs`) and returns its trimmed
  * combined stdout+stderr, or undefined if the command can't be run. Used by
@@ -487,12 +458,10 @@ function* findToolPath(tool: ManagedToolName, options?: { installedOnly: boolean
 export function probeVersion(command: string, versionArgs: readonly string[] = ["--version"]): string | undefined {
 	return readToolVersion(command, versionArgs)?.output;
 }
-
 function* inspectTool(tool: ManagedToolName): ToolVersionChecks<{ path: string | null; version?: string }> {
 	const path = yield* findToolPath(tool);
 	return path ? { path, version: (yield path)?.output } : { path };
 }
-
 /**
  * Compares a tool's reported output against its pinned version string using integer component comparison.
  * Exported pure function (no I/O).
@@ -519,36 +488,28 @@ export function compareReportedToolVersion(
 	}
 	return "current";
 }
-
 // Download a file from URL
 async function downloadFile(url: string, dest: string): Promise<void> {
 	const response = await fetch(url, {
 		signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
 	});
-
 	if (!response.ok) {
 		throw new Error(`Failed to download: ${response.status}`);
 	}
-
 	if (!response.body) {
 		throw new Error("No response body");
 	}
-
 	const fileStream = createWriteStream(dest);
 	await pipeline(Readable.fromWeb(response.body as any), fileStream);
 }
-
 export async function verifyFileSha256(filePath: string, expectedSha256: string): Promise<boolean> {
 	return (await sha256File(filePath)) === expectedSha256.toLowerCase();
 }
-
 function findBinaryRecursively(rootDir: string, binaryFileName: string): string | null {
 	const stack: string[] = [rootDir];
-
 	while (stack.length > 0) {
 		const currentDir = stack.pop();
 		if (!currentDir) continue;
-
 		const entries = readdirSync(currentDir, { withFileTypes: true });
 		for (const entry of entries) {
 			const fullPath = join(currentDir, entry.name);
@@ -560,10 +521,8 @@ function findBinaryRecursively(rootDir: string, binaryFileName: string): string 
 			}
 		}
 	}
-
 	return null;
 }
-
 async function extractTarGzArchive(
 	archivePath: string,
 	extractDir: string,
@@ -579,7 +538,6 @@ async function extractTarGzArchive(
 	const failure = result.stderr.trim() || result.stdout.trim() || status;
 	throw new Error(`Failed to extract ${assetName}: tar: ${failure}`);
 }
-
 async function extractZipArchive(archivePath: string, extractDir: string, assetName: string): Promise<void> {
 	try {
 		await extractZipFile(archivePath, extractDir);
@@ -587,7 +545,6 @@ async function extractZipArchive(archivePath: string, extractDir: string, assetN
 		throw new Error(`Failed to extract ${assetName}: ${error instanceof Error ? error.message : String(error)}`);
 	}
 }
-
 /** Move a verified upstream standalone executable into Pi's managed bin directory. */
 function installStandaloneBinaryAsset(
 	downloadedPath: string,
@@ -607,7 +564,6 @@ function installStandaloneBinaryAsset(
 	);
 	if (publication.status === "failed") throw new Error(`Failed to publish managed binary: ${publication.reason}`);
 }
-
 /** Publish the verified archive's application directory together, without overwriting a live generation. */
 function installToolArchiveDirectory(extractedBinary: string, binaryPath: string, agentDir: string): void {
 	if (!statSync(extractedBinary).isFile()) throw new Error("Managed archive executable is not a regular file.");
@@ -620,10 +576,8 @@ function installToolArchiveDirectory(extractedBinary: string, binaryPath: string
 	if (publication.status === "failed") throw new Error(`Failed to publish managed archive: ${publication.reason}`);
 	if (!publication.attributed) throw new Error("Managed archive publication could not be attributed.");
 }
-
 // SDK sessions can install the same tool into different managed roots in one process.
 const toolInstalls = new KeyedSingleFlight<string | undefined>();
-
 async function downloadTool(
 	tool: ManagedToolName,
 	binaryPath: string,
@@ -632,24 +586,19 @@ async function downloadTool(
 	const agentDir = getAgentDir();
 	const config: ToolConfig = TOOLS[tool];
 	if (!config) throw new Error(`Unknown tool: ${tool}`);
-
 	const plat = platform();
 	const architecture = arch();
-
 	// Pinned tools are reproducible and verified before installation.
 	const version = config.pinnedVersion;
-
 	// Get asset name for this platform
 	const assetName = config.getAssetName(version, plat, architecture);
 	if (!assetName) {
 		throw new Error(`Unsupported platform: ${plat}/${architecture}`);
 	}
-
 	const downloadUrl = `https://github.com/${config.repo}/releases/download/${config.tagPrefix}${version}/${assetName}`;
 	const downloadWorkDir = getProcessWorkRun(agentDir, "downloads", "tools").path;
 	const archivePath = join(downloadWorkDir, assetName);
 	const binaryExt = plat === "win32" ? ".exe" : "";
-
 	// Download and verify pinned artifacts before extraction.
 	await downloadFile(downloadUrl, archivePath);
 	const expectedSha256 = config.sha256ByAsset?.[assetName];
@@ -659,7 +608,6 @@ async function downloadTool(
 	if (expectedSha256 && !(await verifyFileSha256(archivePath, expectedSha256))) {
 		throw new Error(`SHA-256 verification failed for ${assetName}`);
 	}
-
 	if (getToolDownloadKind(tool, plat) === "binary") {
 		try {
 			installStandaloneBinaryAsset(archivePath, binaryPath, plat, agentDir);
@@ -668,7 +616,6 @@ async function downloadTool(
 		}
 		return binaryPath;
 	}
-
 	// Extract into a unique temp directory. Tool downloads can run concurrently
 	// during startup, so sharing a fixed directory causes races.
 	const extractDir = join(
@@ -676,7 +623,6 @@ async function downloadTool(
 		`extract-${config.binaryName}-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
 	);
 	mkdirSync(extractDir, { recursive: true });
-
 	try {
 		if (assetName.endsWith(".tar.gz")) {
 			await extractTarGzArchive(archivePath, extractDir, assetName, onDiagnostic);
@@ -685,7 +631,6 @@ async function downloadTool(
 		} else {
 			throw new Error(`Unsupported archive format: ${assetName}`);
 		}
-
 		// Find the binary in extracted files. Some archives contain files directly
 		// at root, others nest under a versioned subdirectory.
 		const binaryFileName = config.binaryName + binaryExt;
@@ -704,10 +649,8 @@ async function downloadTool(
 		rmSync(archivePath, { force: true });
 		rmSync(extractDir, { recursive: true, force: true });
 	}
-
 	return binaryPath;
 }
-
 // Termux package names for tools
 const TERMUX_PACKAGES: Partial<Record<ManagedToolName, string>> = {
 	fd: "fd",
@@ -716,7 +659,6 @@ const TERMUX_PACKAGES: Partial<Record<ManagedToolName, string>> = {
 	rg: "ripgrep",
 	uv: "uv",
 };
-
 async function installTermuxManagedTool(tool: ManagedToolName, silent: boolean): Promise<string | undefined> {
 	const packageName = TERMUX_PACKAGES[tool];
 	if (!packageName) throw new Error(`${TOOLS[tool].name} has no supported Termux package`);
@@ -733,7 +675,6 @@ async function installTermuxManagedTool(tool: ManagedToolName, silent: boolean):
 	}
 	return getToolPath(tool) ?? undefined;
 }
-
 /** Ensure a tool is available while retaining the exact bounded provisioning outcome for callers. */
 export async function ensureToolWithDiagnostics(
 	tool: ManagedToolName,
@@ -761,7 +702,6 @@ export async function ensureToolWithDiagnostics(
 	if (!config) {
 		return { status: "unavailable", failureCode: "unknown_tool", message: `Unknown managed tool: ${tool}` };
 	}
-
 	const { path: existingPath, version } = await runVersionChecks(inspectTool(tool), probes);
 	probes?.signal.throwIfAborted();
 	const managedPath = getManagedToolBinaryPath(tool);
@@ -789,7 +729,6 @@ export async function ensureToolWithDiagnostics(
 		const message = `${config.name} not found. Offline mode enabled, skipping download.`;
 		return failed(message, "offline");
 	}
-
 	// Termux uses its own packages. Only the required uv runtime is installed automatically.
 	if (android && tool !== "uv") {
 		const packageName = TERMUX_PACKAGES[tool];
@@ -816,7 +755,6 @@ export async function ensureToolWithDiagnostics(
 	}
 	return { status: "available", path: existingPath };
 }
-
 /**
  * Resolves a managed tool only when it is already installed, and never downloads one: the resolver of a lane that holds
  * no network grant, whose host must not reach the network or install software on its behalf.
@@ -830,7 +768,6 @@ export async function resolveInstalledManagedTool(tool: ManagedToolName): Promis
 		message: `${tool} is not installed, and this lane holds no network grant to download it.`,
 	};
 }
-
 // Compatibility projection for callers that only need a path. New tool execution paths should use
 // ensureToolWithDiagnostics so failure identity is not discarded at the provisioning boundary.
 export async function ensureTool(tool: ManagedToolName, silent: boolean = false): Promise<string | undefined> {

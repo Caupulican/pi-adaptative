@@ -83,7 +83,12 @@ export interface DeliverySideEffects {
 	readonly commit?: SideEffectReceipt<CommitReceipt>;
 	readonly push?: SideEffectReceipt<PushReceipt>;
 	readonly deploy?: readonly SideEffectReceipt<DeployReceipt>[];
-	readonly tag?: SideEffectReceipt<{ tag: string; targetSha?: string; objectSha?: string }>;
+	readonly tag?: SideEffectReceipt<{
+		tag: string;
+		targetSha?: string;
+		objectSha?: string;
+		publicationIndeterminate?: true;
+	}>;
 	readonly tag_push?: SideEffectReceipt<{
 		remote: string;
 		endpoint?: string;
@@ -281,12 +286,43 @@ export class DeliveryRecoveryReceiptStore {
 	}
 }
 
+const RECOVERY_DETAIL_FIELDS = [
+	"sha",
+	"indexRepairPending",
+	"publicationIndeterminate",
+	"tag",
+	"objectSha",
+	"targetSha",
+	"remote",
+	"ref",
+	"endpoint",
+	"observedSha",
+	"observedObjectSha",
+	"publicationId",
+	"packageName",
+	"version",
+	"registry",
+	"integrity",
+	"repository",
+	"deploymentId",
+] as const;
+
 export function formatDeliveryRecoveryWarning(goalId: string, sideEffects: DeliverySideEffects): string {
+	const fmt = (d: unknown) => {
+		if (!d || typeof d !== "object") return "";
+		const rec = d as Record<string, unknown>;
+		const kv = RECOVERY_DETAIL_FIELDS.flatMap((k) => {
+			const v = rec[k];
+			return v === undefined || v === "" || v === false ? [] : [`${k}=${String(v)}`];
+		});
+		return kv.length ? `[${kv.join(", ")}]` : "";
+	};
 	const parts: string[] = [];
 	const add = (name: string, r: SideEffectReceipt<unknown> | undefined) => {
 		if (!r) return;
-		if (r.state !== "failed") parts.push(`${name}:${r.state}`);
-		else if (r.detail !== undefined) parts.push(`${name}:failed(${r.error})`);
+		const d = fmt(r.detail);
+		if (r.state !== "failed") parts.push(`${name}:${r.state}${d}`);
+		else if (r.detail !== undefined) parts.push(`${name}:failed(${r.error})${d}`);
 	};
 	add("commit", sideEffects.commit);
 	add("tag", sideEffects.tag);
@@ -294,11 +330,12 @@ export function formatDeliveryRecoveryWarning(goalId: string, sideEffects: Deliv
 	add("push", sideEffects.push);
 	add("publish", sideEffects.publish);
 	if (sideEffects.github_release && sideEffects.github_release.state !== "failed") {
-		parts.push(`github_release:${sideEffects.github_release.state}`);
+		parts.push(`github_release:${sideEffects.github_release.state}${fmt(sideEffects.github_release.detail)}`);
 	}
 	for (const d of sideEffects.deploy ?? []) {
-		if (d.state !== "failed") parts.push(`deploy(${d.detail.target}):${d.state}`);
-		else if (d.detail?.deploymentId) parts.push(`deploy(${d.detail.target}):failed(${d.error})`);
+		const info = fmt(d.detail);
+		if (d.state !== "failed") parts.push(`deploy(${d.detail.target}):${d.state}${info}`);
+		else if (d.detail?.deploymentId) parts.push(`deploy(${d.detail.target}):failed(${d.error})${info}`);
 	}
 	return `Delivery side effects recorded for goal ${goalId} before interruption (${parts.join(", ") || "recorded receipt"}). Inspect git/release state before retrying.`;
 }

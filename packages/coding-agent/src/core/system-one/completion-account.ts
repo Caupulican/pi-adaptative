@@ -487,7 +487,6 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 	}
 	const findExtEndBeforeSuppressionVerb = (start: number, cursor: number, maxTokens: number): number | undefined => {
 		let pos = cursor;
-		let matchedEnd: number | undefined;
 		let prevKnownEnd: number | undefined;
 		let prevKnownExact = false;
 		let provisionalEnd: number | undefined;
@@ -503,7 +502,6 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 			const trimmed = raw.replace(TRAILING_SENTENCE_PUNCT, "");
 			if (!trimmed) return provisionalEnd;
 			const lower = trimmed.toLowerCase();
-			if (matchedEnd !== undefined) return SUPPRESSION_VERBS.has(lower) ? matchedEnd : provisionalEnd;
 			if (SUPPRESSION_VERBS.has(lower) && prevKnownEnd !== undefined) {
 				if (!provisionalExact || prevKnownExact || CLAUSE_PREDICATE_VERBS.has(lower)) {
 					provisionalEnd = prevKnownEnd;
@@ -513,9 +511,8 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 			if (CLAUSE_PREDICATE_VERBS.has(lower)) return provisionalEnd;
 			if (trimmed.length < raw.length) return provisionalEnd;
 			const tokEnd = tokStart + trimmed.length;
-			if (HAS_FILE_EXTENSION.test(trimmed)) matchedEnd = tokEnd;
 			const exact = normalizeRelativeMention(target.slice(start, tokEnd), byNormalized) !== null;
-			prevKnownEnd = exact || suffixOwners.has(trimmed) ? tokEnd : undefined;
+			prevKnownEnd = exact || HAS_FILE_EXTENSION.test(trimmed) || suffixOwners.has(trimmed) ? tokEnd : undefined;
 			prevKnownExact = exact;
 			pos = tokStart + raw.length;
 		}
@@ -555,7 +552,7 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 			let pendingEnd: number | undefined;
 			let sawVerb = false;
 			let sawNonVerbAfterVerb = false;
-			let awaitingVerbAfterExt = false;
+			let sawExt = false;
 			for (let count = 0; count < 7; count++) {
 				const wsMatch = HORIZONTAL_WS.exec(target.slice(cursor));
 				if (!wsMatch) break;
@@ -569,11 +566,10 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 				const nextLower = nextTrimmed.toLowerCase();
 				if (RELATIVE_STOP_WORDS.has(nextLower)) {
 					if (SUPPRESSION_VERBS.has(nextLower)) {
-						if (pendingEnd !== undefined && (!sawVerb || sawNonVerbAfterVerb || awaitingVerbAfterExt)) {
+						if (pendingEnd !== undefined && (!sawVerb || sawNonVerbAfterVerb)) {
 							end = pendingEnd;
-							if (awaitingVerbAfterExt) break;
 						}
-						if (!awaitingVerbAfterExt && count < 6 && nextTrimmed.length === nextRaw.length) {
+						if (count < 6 && nextTrimmed.length === nextRaw.length) {
 							if (CLAUSE_PREDICATE_VERBS.has(nextLower)) {
 								const prefixMention = target.slice(start, end);
 								const lastTok = (prefixMention.split(/[^\S\r\n\u2028\u2029]+/).at(-1) ?? "")
@@ -581,7 +577,7 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 									.replace(/\/+$/, "");
 								const knownPrefix =
 									normalizeRelativeMention(prefixMention, byNormalized) !== null ||
-									(lastTok.length > 0 && suffixOwners.has(lastTok));
+									(lastTok.length > 0 && (suffixOwners.has(lastTok) || HAS_FILE_EXTENSION.test(lastTok)));
 								const lookaheadEnd = knownPrefix
 									? undefined
 									: findExtEndBeforeSuppressionVerb(start, nextStart + nextRaw.length, 6 - count);
@@ -596,16 +592,13 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 					}
 					break;
 				}
-				if (awaitingVerbAfterExt || count === 6) break;
+				if (count === 6) break;
 				const tokEnd = nextStart + nextTrimmed.length;
-				if (HAS_FILE_EXTENSION.test(nextTrimmed)) {
-					if (!sawVerb) {
-						end = tokEnd;
-						break;
-					}
+				if (HAS_FILE_EXTENSION.test(nextTrimmed) && !sawVerb && !sawExt) {
+					end = tokEnd;
+					sawExt = true;
 					if (nextTrimmed.length < nextRaw.length) break;
 					pendingEnd = tokEnd;
-					awaitingVerbAfterExt = true;
 					cursor = nextStart + nextRaw.length;
 					continue;
 				}

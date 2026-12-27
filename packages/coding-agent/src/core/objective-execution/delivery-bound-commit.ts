@@ -21,7 +21,7 @@ import { execCommand, withoutInheritedGitLocation } from "../util/exec.ts";
 import { createProcessScratchDirectory, removeProcessScratchDirectory } from "../util/process-scratch.ts";
 import {
 	acquireOwnedLockSync,
-	appendWorktreeHeadReflog,
+	appendWorktreeHeadReflogSync,
 	assertRegularIndexFileSync,
 	copyRegularFileToPathSync,
 	type FileIdentity,
@@ -30,6 +30,7 @@ import {
 	isOwnedLockPathSync,
 	matchesDirIdentitySync,
 	type OwnedLockHandle,
+	prepareWorktreeHeadReflogLine,
 	readHeadLineSync,
 	releaseOwnedLockSync,
 	replaceLockFromFileSync,
@@ -69,6 +70,85 @@ export class CommitPublicationIndeterminateError extends Error {
 		this.cause = cause;
 		this.reconciliationCause = reconciliationCause;
 	}
+}
+
+export class TagPublicationIndeterminateError extends Error {
+	readonly tag: string;
+	readonly targetSha: string;
+	readonly objectSha: string;
+	readonly publicationIndeterminate = true as const;
+	readonly reconciliationCause?: unknown;
+	constructor(tag: string, targetSha: string, objectSha: string, cause: unknown, reconciliationCause?: unknown) {
+		super(`tag_publication_indeterminate:${tag}`);
+		this.name = "TagPublicationIndeterminateError";
+		this.tag = tag;
+		this.targetSha = targetSha;
+		this.objectSha = objectSha;
+		this.cause = cause;
+		this.reconciliationCause = reconciliationCause;
+	}
+}
+
+export async function dispatchBoundTagRef(input: {
+	readonly deliveryRoot: string;
+	readonly tagName: string;
+	readonly ref: string;
+	readonly sha: string;
+	readonly objectSha: string;
+	readonly commitSha: string;
+	readonly signal?: AbortSignal;
+	readonly git: Pick<BoundCommitGitOps, "exec" | "throwIfAbnormal">;
+}): Promise<{ readonly tag: string; readonly targetSha: string; readonly objectSha: string }> {
+	const { deliveryRoot, tagName, ref, sha, objectSha, commitSha, signal, git } = input;
+	let pubAbnormalOrThrown = false;
+	let pubError: unknown;
+	try {
+		const res = await git.exec(deliveryRoot, ["update-ref", "--stdin", "-z"], {
+			signal,
+			stdin: `verify HEAD\0${sha}\0option no-deref\0create ${ref}\0${objectSha}\0`,
+		});
+		try {
+			git.throwIfAbnormal(res);
+		} catch (error) {
+			pubAbnormalOrThrown = true;
+			pubError = error;
+		}
+		if (!pubAbnormalOrThrown && res.code !== 0) {
+			pubError = new Error(formatIndexGitError(res.stderr || res.stdout));
+		}
+	} catch (error) {
+		pubAbnormalOrThrown = true;
+		pubError = error;
+	}
+	if (pubError !== undefined) {
+		const reconcileSignal = AbortSignal.timeout(RECONCILE_TIMEOUT_MS);
+		let reconcileCause: unknown;
+		try {
+			const sym = await git.exec(deliveryRoot, ["symbolic-ref", "-q", ref], { signal: reconcileSignal });
+			git.throwIfAbnormal(sym);
+			if (sym.code === 1) {
+				const observed = await git.exec(deliveryRoot, ["show-ref", "--verify", "--hash", "--", ref], {
+					signal: reconcileSignal,
+				});
+				git.throwIfAbnormal(observed);
+				if (observed.code === 0 && observed.stdout.trim() === objectSha) {
+					return { tag: tagName, targetSha: commitSha, objectSha };
+				}
+				if (observed.code !== 0 && observed.code !== 1) {
+					reconcileCause = new Error(formatIndexGitError(observed.stderr || observed.stdout));
+				}
+			} else if (sym.code !== 0) {
+				reconcileCause = new Error(formatIndexGitError(sym.stderr || sym.stdout));
+			}
+		} catch (error) {
+			reconcileCause = error;
+		}
+		if (pubAbnormalOrThrown || reconcileCause !== undefined) {
+			throw new TagPublicationIndeterminateError(tagName, commitSha, objectSha, pubError, reconcileCause);
+		}
+		throw pubError;
+	}
+	return { tag: tagName, targetSha: commitSha, objectSha };
 }
 
 export interface BoundCommitGitResult {
@@ -301,13 +381,19 @@ function hasExecutableHookSync(realHooksDir: string | undefined, hookName: strin
 	return inspectExecutableHookSync(realHooksDir, hookName) !== undefined;
 }
 
-function sha256HookFileSync(hookPath: string): { readonly resolvedPath: string; readonly sha256: string } {
+function sha256HookFileSync(hookPath: string): {
+	readonly resolvedPath: string;
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly sha256: string;
+} {
 	let fd: number | undefined;
 	try {
 		const resolvedPath = realpathSync(hookPath);
 		fd = openSync(resolvedPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-		if (!fstatSync(fd).isFile()) throw new Error("hook_resolution_unsafe");
-		return { resolvedPath, sha256: sha256FdSync(fd) };
+		const fst = fstatSync(fd, { bigint: true });
+		if (!fst.isFile()) throw new Error("hook_resolution_unsafe");
+		return { resolvedPath, dev: fst.dev, ino: fst.ino, sha256: sha256FdSync(fd) };
 	} catch (error) {
 		if (error instanceof Error && error.message === "hook_resolution_unsafe") throw error;
 		throw new Error("hook_resolution_unsafe", { cause: error });
@@ -316,12 +402,19 @@ function sha256HookFileSync(hookPath: string): { readonly resolvedPath: string; 
 	}
 }
 
+function writeHookShimSync(dir: string, hookName: string, targetPath: string): void {
+	const shimPath = join(dir, hookName);
+	const execTarget = process.platform === "win32" ? targetPath.replace(/\\/g, "/") : targetPath;
+	writeFileSync(shimPath, `#!/bin/sh\nexec '${execTarget.replace(/'/g, "'\\''")}' "$@"\n`, "utf8");
+	if (process.platform !== "win32") chmodSync(shimPath, 0o755);
+}
+
 function captureBoundHooksSnapSync(realHooksDir: string | undefined): string {
 	return BOUND_HOOK_NAMES.map((hookName) => {
 		const info = inspectExecutableHookSync(realHooksDir, hookName);
 		if (!info) return `${hookName}:absent`;
-		const { resolvedPath, sha256 } = sha256HookFileSync(info.hookPath);
-		return `${hookName}:${resolvedPath}:${info.mode}:${sha256}`;
+		const { resolvedPath, dev, ino, sha256 } = sha256HookFileSync(info.hookPath);
+		return `${hookName}:${resolvedPath}:${dev}:${ino}:${info.mode}:${sha256}`;
 	}).join("\0");
 }
 
@@ -575,20 +668,35 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 	const scratchHooksDir = join(directory, "hooks");
 	mkdirSync(scratchHooksDir);
 	let initialHasRefTxHook = false;
+	let refTxHooksDir: string | undefined;
+	let admittedRefTx:
+		| {
+				readonly hookPath: string;
+				readonly resolvedPath: string;
+				readonly mode: number;
+				readonly dev: bigint;
+				readonly ino: bigint;
+				readonly sha256: string;
+		  }
+		| undefined;
 	const initialHooksSnap = BOUND_HOOK_NAMES.map((hookName) => {
 		const info = inspectExecutableHookSync(realHooksDir, hookName);
 		if (!info) return `${hookName}:absent`;
-		if (hookName === "reference-transaction") initialHasRefTxHook = true;
-		const { resolvedPath, sha256 } = sha256HookFileSync(info.hookPath);
-		if (hookName !== "reference-transaction") {
-			const shimPath = join(scratchHooksDir, hookName);
-			const execTarget = process.platform === "win32" ? info.hookPath.replace(/\\/g, "/") : info.hookPath;
-			const escaped = execTarget.replace(/'/g, "'\\''");
-			writeFileSync(shimPath, `#!/bin/sh\nexec '${escaped}' "$@"\n`, "utf8");
-			if (process.platform !== "win32") chmodSync(shimPath, 0o755);
+		const { resolvedPath, dev, ino, sha256 } = sha256HookFileSync(info.hookPath);
+		if (hookName === "reference-transaction") {
+			initialHasRefTxHook = true;
+			admittedRefTx = { hookPath: info.hookPath, resolvedPath, mode: info.mode, dev, ino, sha256 };
+			refTxHooksDir = join(directory, "ref-tx-hooks");
+			mkdirSync(refTxHooksDir);
+			writeHookShimSync(refTxHooksDir, hookName, resolvedPath);
+		} else {
+			writeHookShimSync(scratchHooksDir, hookName, info.hookPath);
 		}
-		return `${hookName}:${resolvedPath}:${info.mode}:${sha256}`;
+		return `${hookName}:${resolvedPath}:${dev}:${ino}:${info.mode}:${sha256}`;
 	}).join("\0");
+	assertApprovalBinding?.();
+	assertReadyToWrite(signal, undefined, assertAuthority);
+	assertApprovalBinding?.();
 	await git.text(
 		deliveryRoot,
 		["-c", "core.bare=false", "-c", `core.hooksPath=${scratchHooksDir}`, "commit", "-m", message],
@@ -622,6 +730,21 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 	if ((await git.readHeadSymbolicRef(deliveryRoot, signal)) !== headRefBefore) {
 		throw candidateChanged("commit_parent_mismatch");
 	}
+	const logCfg = parseLastConfigValue(realCfg, "core.logallrefupdates");
+	const reflogEnabled = logCfg === undefined || /^(?:true|always|1|yes|on)$/iu.test(logCfg.trim());
+	let preparedReflogLine: Buffer | undefined;
+	try {
+		preparedReflogLine = await prepareWorktreeHeadReflogLine({
+			deliveryRoot,
+			approvedParent,
+			sha,
+			message,
+			signal,
+			git,
+		});
+	} catch (error) {
+		if (signal?.aborted) throw error;
+	}
 	const realIndexPath = resolve(
 		deliveryRoot,
 		await git.output(deliveryRoot, ["rev-parse", "--git-path", "index"], { signal }),
@@ -654,10 +777,18 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 				env: { GIT_INDEX_FILE: stagedIndex, GIT_LITERAL_PATHSPECS: "1" },
 			});
 		}
-		replaceLockFromFileSync(stagedIndex, indexLock);
+		try {
+			replaceLockFromFileSync(stagedIndex, indexLock);
+		} catch (error) {
+			if (error instanceof Error && (error.message === "lock_lost" || error.message === "lock_tampered")) {
+				if (!isOwnedLockPathSync(indexLock)) indexLock.owned = false;
+				throw candidateChanged("index_lock_lost");
+			}
+			throw error;
+		}
 		assertReadyToWrite(signal, undefined, assertAuthority);
-		if (!isOwnedLockPathSync(indexLock)) {
-			indexLock.owned = false;
+		if (!hasExpectedLockBytesSync(indexLock)) {
+			if (!isOwnedLockPathSync(indexLock)) indexLock.owned = false;
 			throw candidateChanged("index_lock_lost");
 		}
 		let headLock: OwnedLockHandle;
@@ -682,14 +813,29 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 			if (liveCfg !== realCfg || captureCommitEnvSnap() !== initialEnvSnap) {
 				throw candidateChanged("commit_config_changed");
 			}
+			let reflogAppended = false;
+			const appendReflogOnceSync = () => {
+				if (reflogAppended || !preparedReflogLine) return;
+				reflogAppended = true;
+				try {
+					appendWorktreeHeadReflogSync({
+						resolvedGitDir,
+						gitDirId,
+						reflogEnabled,
+						line: preparedReflogLine,
+					});
+				} catch {
+					// Reflog append is best-effort and must not fail an already-landed commit.
+				}
+			};
 			const assertHeadAndLocksSync = (expectedHead: string) => {
-				signal?.throwIfAborted();
+				assertReadyToWrite(signal, undefined, assertAuthority);
 				assertApprovalBinding?.();
 				if (captureBoundHooksSnapSync(realHooksDir) !== initialHooksSnap) {
 					throw candidateChanged("commit_hooks_changed");
 				}
-				if (!isOwnedLockPathSync(headLock)) {
-					headLock.owned = false;
+				if (!hasExpectedLockBytesSync(headLock)) {
+					if (!isOwnedLockPathSync(headLock)) headLock.owned = false;
 					throw candidateChanged("head_lock_lost");
 				}
 				if (!hasExpectedLockBytesSync(indexLock)) {
@@ -700,9 +846,9 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 					throw candidateChanged("commit_parent_mismatch");
 				}
 			};
-			assertHeadAndLocksSync(headRefBefore !== undefined ? `ref: ${headRefBefore}` : approvedParent);
 			let headRefTransitionConfirmed = false;
 			if (headRefBefore !== undefined) {
+				assertHeadAndLocksSync(`ref: ${headRefBefore}`);
 				if (/[\r\n\0]/.test(commonDir)) throw new Error("delivery_repository_unverified");
 				const tmpPubGitDir = join(directory, "pub-git");
 				mkdirSync(tmpPubGitDir);
@@ -799,16 +945,38 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 				headRefTransitionConfirmed = true;
 			} else {
 				const refTxStdin = join(directory, "ref-tx-stdin");
+				const verifyAdmittedRefTxSync = () => {
+					if (!admittedRefTx || !refTxHooksDir) return false;
+					try {
+						const info = inspectExecutableHookSync(realHooksDir, "reference-transaction");
+						if (!info || info.mode !== admittedRefTx.mode) return false;
+						const live = sha256HookFileSync(info.hookPath);
+						return (
+							live.resolvedPath === admittedRefTx.resolvedPath &&
+							live.dev === admittedRefTx.dev &&
+							live.ino === admittedRefTx.ino &&
+							live.sha256 === admittedRefTx.sha256
+						);
+					} catch {
+						return false;
+					}
+				};
+				let detachedPrepared = false;
 				const runRefTx = (
 					state: "prepared" | "aborted" | "committed",
 					hookSignal: AbortSignal,
 					ignoreMissing = true,
-				) =>
-					git.exec(
+				) => {
+					if (!verifyAdmittedRefTxSync()) {
+						if (state === "prepared") throw candidateChanged("commit_hooks_changed");
+						return undefined;
+					}
+					if (state === "prepared") detachedPrepared = true;
+					return git.exec(
 						deliveryRoot,
 						[
 							"-c",
-							`core.hooksPath=${realHooksDir}`,
+							`core.hooksPath=${refTxHooksDir}`,
 							"hook",
 							"run",
 							...(ignoreMissing ? ["--ignore-missing"] : []),
@@ -819,6 +987,7 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 						],
 						{ signal: hookSignal, env: { GIT_INDEX_FILE: tempIndex } },
 					);
+				};
 				let abortedRefTx = false;
 				const abortRefTxOnce = async () => {
 					if (abortedRefTx) return;
@@ -829,8 +998,8 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 						// Best-effort abort notification.
 					}
 				};
-				let detachedPrepared = false;
 				if (initialHasRefTxHook && realHooksDir !== undefined) {
+					assertHeadAndLocksSync(approvedParent);
 					writeFileSync(refTxStdin, `${approvedParent} ${sha} HEAD\n`, "utf8");
 					let prepErr: unknown;
 					try {
@@ -839,14 +1008,15 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 							signal ?? AbortSignal.timeout(LOCAL_GIT_TIMEOUT_MS),
 							false,
 						);
-						git.throwIfAbnormal(prepRes);
-						if (prepRes.code !== 0) prepErr = new Error(formatIndexGitError(prepRes.stderr || prepRes.stdout));
+						if (prepRes) {
+							git.throwIfAbnormal(prepRes);
+							if (prepRes.code !== 0) prepErr = new Error(formatIndexGitError(prepRes.stderr || prepRes.stdout));
+						}
 					} catch (error) {
 						prepErr = error;
 					}
-					detachedPrepared = true;
 					if (prepErr !== undefined) {
-						await abortRefTxOnce();
+						if (detachedPrepared) await abortRefTxOnce();
 						let mutated = false;
 						try {
 							mutated = readHeadLineSync(realHeadPath) !== approvedParent;
@@ -894,11 +1064,14 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 						throw new CommitPublicationIndeterminateError(sha, publishErr);
 					}
 				}
-				if (detachedCommitted && detachedPrepared) {
-					try {
-						await runRefTx("committed", AbortSignal.timeout(POST_COMMIT_TIMEOUT_MS), true);
-					} catch {
-						// HEAD already moved to sha; committed notification is best-effort.
+				if (detachedCommitted) {
+					appendReflogOnceSync();
+					if (detachedPrepared) {
+						try {
+							await runRefTx("committed", AbortSignal.timeout(POST_COMMIT_TIMEOUT_MS), true);
+						} catch {
+							// HEAD already moved to sha; committed notification is best-effort.
+						}
 					}
 				}
 				headRefTransitionConfirmed = detachedCommitted;
@@ -932,29 +1105,13 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 							throw new Error("head_ref_changed_after_publish");
 						}
 						verifyHeadAttached();
+						appendReflogOnceSync();
 					} else if (readHeadLineSync(realHeadPath) !== sha) {
 						throw new Error("head_changed_after_publish");
 					}
 					installOwnedLockSync(indexLock, realIndexPath);
 				} catch (error) {
 					indexSyncError = new CommitIndexSyncError(sha, error);
-				}
-				try {
-					const logCfg = parseLastConfigValue(realCfg, "core.logallrefupdates");
-					const reflogEnabled = logCfg === undefined || /^(?:true|always|1|yes|on)$/iu.test(logCfg.trim());
-					await appendWorktreeHeadReflog({
-						deliveryRoot,
-						resolvedGitDir,
-						gitDirId,
-						reflogEnabled,
-						approvedParent,
-						sha,
-						message,
-						timeoutMs: RECONCILE_TIMEOUT_MS,
-						git,
-					});
-				} catch {
-					// Reflog append is best-effort and must not fail an already-landed commit.
 				}
 				if (indexSyncError) throw indexSyncError;
 			}

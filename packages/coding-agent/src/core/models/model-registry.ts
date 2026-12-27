@@ -76,7 +76,6 @@ import { bindRegistryRequestHeaders, hasAuthenticationHeaders, hasUsableRequestA
 import { applyOAuthModelModifier, RequestModelSnapshots } from "./request-model-snapshots.ts";
 
 let validateModelsConfig: ReturnType<typeof Compile> | undefined;
-
 /** Result of loading custom models from models.json */
 interface CustomModelsResult {
 	models: Model<Api>[];
@@ -86,11 +85,9 @@ interface CustomModelsResult {
 	headers?: ReadonlyMap<string, Record<string, string>>;
 	error: string | undefined;
 }
-
 function emptyCustomModelsResult(error?: string): CustomModelsResult {
 	return { models: [], overrides: new Map(), error };
 }
-
 /** Clear the config value command cache. Exported for testing. */
 export const clearApiKeyCache = clearConfigValueCache;
 type OAuthModifier = OAuthProviderInterface["modifyModels"];
@@ -111,7 +108,6 @@ const reloadSources = new WeakMap<
 	}
 >();
 let nextModelRegistryId = 1;
-
 /**
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
@@ -141,7 +137,6 @@ export class ModelRegistry implements ModelRegistryContract {
 	private readonly modelsJsonPath: string | undefined;
 	private readonly agentDir: string | undefined;
 	private readonly catalog: CommandCodeCatalog;
-
 	private constructor(authStorage: AuthStorage, modelsJsonPath: string | undefined) {
 		this.authStorage = authStorage;
 		this.modelsJsonPath = modelsJsonPath ? normalizePath(modelsJsonPath) : undefined;
@@ -156,19 +151,15 @@ export class ModelRegistry implements ModelRegistryContract {
 		this.base = this.loadBaseModels(this.commandCodePath);
 		this.recomputeModels();
 	}
-
 	static create(authStorage: AuthStorage, modelsJsonPath: string = join(getAgentDir(), "models.json")): ModelRegistry {
 		return new ModelRegistry(authStorage, modelsJsonPath);
 	}
-
 	static inMemory(authStorage: AuthStorage): ModelRegistry {
 		return new ModelRegistry(authStorage, undefined);
 	}
-
 	subscribeRefresh(listener: () => void): () => void {
 		return this.refreshListeners.subscribe(listener);
 	}
-
 	/**
 	 * Reload models from disk (built-in + custom from models.json).
 	 */
@@ -220,7 +211,6 @@ export class ModelRegistry implements ModelRegistryContract {
 		const cred = this.authStorage.get(provider);
 		return cred?.type === "oauth" ? cred : undefined;
 	}
-
 	private computeModels(
 		registeredProviders: ReadonlyMap<string, ProviderConfigInput>,
 		withoutOAuthProvider?: string,
@@ -255,7 +245,6 @@ export class ModelRegistry implements ModelRegistryContract {
 		models = models.filter((model) => !retiredDaybreakModelError(model.provider, model.id));
 		return { base, models, synced, modifiers };
 	}
-
 	private recomputeModels(): void {
 		this.publishModels(this.computeModels(this.registeredProviders));
 	}
@@ -286,7 +275,6 @@ export class ModelRegistry implements ModelRegistryContract {
 		if (!isDeepStrictEqual(this.syncedOAuthCredentials.get(providerId), oauthCred)) return true;
 		return oauthCred !== undefined && this.syncedOAuthModifiers.get(providerId) !== modifyModels;
 	}
-
 	private hasUnsyncedOAuthModels(): boolean {
 		// Expiry need not change the credential revision. No file or network access on this path.
 		if (this.base.commandCodePath !== this.commandCodePath) return true;
@@ -318,13 +306,11 @@ export class ModelRegistry implements ModelRegistryContract {
 		}
 		return false;
 	}
-
 	/** Keep provider models in sync when AuthStorage refreshes or replaces OAuth credentials. */
 	private syncOAuthModels(): void {
 		if (!this.hasUnsyncedOAuthModels()) return;
 		this.recomputeModels();
 	}
-
 	/** Public metadata precedes provider overrides, per-model overrides, then explicit custom models. */
 	private loadBaseModels(
 		commandCodePath: string | undefined,
@@ -337,7 +323,6 @@ export class ModelRegistry implements ModelRegistryContract {
 					? discovered.models.filter((model) => !model.catalogHidden || config.includeHiddenCommandCode)
 					: getModels(provider);
 			const providerOverride = config.overrides.get(provider);
-
 			return models.map((base) => {
 				const model =
 					providerOverride?.baseUrl || providerOverride?.compat
@@ -358,14 +343,11 @@ export class ModelRegistry implements ModelRegistryContract {
 		}
 		return { config, commandCodePath, catalogVersion: discovered?.version, models: merged };
 	}
-
 	private loadCustomModels(modelsJsonPath: string): CustomModelsResult {
 		if (!existsSync(modelsJsonPath)) return emptyCustomModelsResult();
-
 		try {
 			const content = readFileSync(modelsJsonPath, "utf-8");
 			const parsed = JSON.parse(stripJsonComments(content)) as unknown;
-
 			validateModelsConfig ??= Compile(ModelsConfigSchema);
 			if (!validateModelsConfig.Check(parsed)) {
 				const errors =
@@ -377,11 +359,8 @@ export class ModelRegistry implements ModelRegistryContract {
 					`Custom models were not loaded: a setting has the wrong format.\n${errors}\n\nFile: ${modelsJsonPath}`,
 				);
 			}
-
 			const config = parsed as ModelsConfig;
-
 			validateModelProviders(config, new Set(getProviders()));
-
 			const overrides = new Map<string, ProviderOverride>();
 			const models: Model<Api>[] = [];
 			for (const [provider, definition] of Object.entries(config.providers)) {
@@ -436,30 +415,25 @@ export class ModelRegistry implements ModelRegistryContract {
 			);
 		}
 	}
-
 	private startAuthScan(): ProviderAuthScan {
 		return { models: this.models, revision: this.authStorage.changeRevision, results: new Map() };
 	}
-
 	/** Automatic callers see public choices. Only find() resolves System One judges by ID. */
 	getAll(options?: ModelCatalogOptions): Model<Api>[] {
 		this.syncOAuthModels();
 		return this.requestModels.conversationalModels(this.models, options);
 	}
-
 	/** Share stable auth checks within one listing. Scope and headers belong to each model. */
 	getAvailable(options?: ModelCatalogOptions): Model<Api>[] {
 		this.syncOAuthModels();
 		return this.availableModels(this.models, options);
 	}
-
 	private availableModels(models: Model<Api>[], options?: ModelCatalogOptions, keyProvider?: string): Model<Api>[] {
 		const scan = this.startAuthScan();
 		return this.requestModels.conversationalModels(models, options, (model) =>
 			this.hasScopedAuth(model, scan, keyProvider),
 		);
 	}
-
 	/** Known request credentials for the exposure boundary, without refreshing providers or running commands. */
 	getKnownCredentialValues(): string[] {
 		try {
@@ -494,7 +468,6 @@ export class ModelRegistry implements ModelRegistryContract {
 		for (const model of this.models) addHeaders(model.headers);
 		return [...values];
 	}
-
 	/** Restrict one provider to an exact, externally verified set of model IDs. */
 	setProviderModelScope(provider: string, modelIds: Iterable<string> | undefined): void {
 		this.writeProviderModelScope(provider, modelIds);
@@ -509,39 +482,32 @@ export class ModelRegistry implements ModelRegistryContract {
 		else this.providerModelScopes.set(provider, next);
 		this.providerTxStack.recordScope(provider, prior, next, token);
 	}
-
 	getProviderModelScope(provider: string): string[] | undefined {
 		const scope = this.providerModelScopes.get(provider);
 		return scope ? [...scope] : undefined;
 	}
-
 	/** Find by canonical ID, provider-declared alias, or a unique renamed `:free` variant. */
 	find(provider: string, modelId: string): Model<Api> | undefined {
 		this.syncOAuthModels();
 		return this.requestModels.find(this.models, provider, modelId);
 	}
-
 	/** Retired IDs cannot become aliases. An SDK caller's own definition keeps its route. */
 	resolveSelectionModel(model: Model<Api>): Model<Api> | undefined {
 		this.syncOAuthModels();
 		return this.requestModels.currentSelection(this.models, model);
 	}
-
 	/** Whether the provider's verified model scope, when one is set, offers this model. */
 	isModelInProviderScope(model: Model<Api>): boolean {
 		const scope = this.providerModelScopes.get(model.provider);
 		return !scope || scope.has(model.id);
 	}
-
 	hasConfiguredAuth(model: Model<Api>): boolean {
 		return this.hasScopedAuth(model);
 	}
-
 	private hasScopedAuth(model: Model<Api>, scan?: ProviderAuthScan, keyProvider?: string): boolean {
 		if (!this.isModelInProviderScope(model)) return false;
 		return model.provider === keyProvider || model.provider === "llama-cpp" || this.hasCredential(model, scan);
 	}
-
 	private hasCredential(model: Model<Api>, scan?: ProviderAuthScan): boolean {
 		const { provider } = model;
 		const reuse =
@@ -557,7 +523,6 @@ export class ModelRegistry implements ModelRegistryContract {
 		}
 		return configured || (model.headers !== undefined && hasAuthenticationHeaders(model.headers));
 	}
-
 	getAuthenticatedProviders(): string[] {
 		this.syncOAuthModels();
 		const providers = new Set<string>();
@@ -567,14 +532,12 @@ export class ModelRegistry implements ModelRegistryContract {
 		}
 		return [...providers].sort((left, right) => left.localeCompare(right));
 	}
-
 	canUseResolvedRequestAuth(
 		model: Model<Api>,
 		auth: ResolvedRequestAuth,
 	): auth is Extract<ResolvedRequestAuth, { ok: true }> {
 		return auth.ok && (hasUsableRequestAuth(auth) || (!this.isUsingOAuth(model) && this.hasConfiguredAuth(model)));
 	}
-
 	private storeProviderRequestConfig(
 		provider: string,
 		{
@@ -590,7 +553,6 @@ export class ModelRegistry implements ModelRegistryContract {
 		for (const [id, override] of overrides) this.storeModelHeaders(provider, id, override.headers);
 		return overrides;
 	}
-
 	private storeModelHeaders(providerName: string, modelId: string, headers?: Record<string, string>): void {
 		const key = modelIdentityKey(providerName, modelId);
 		if (!headers || Object.keys(headers).length === 0) {
@@ -599,7 +561,6 @@ export class ModelRegistry implements ModelRegistryContract {
 		}
 		this.modelRequestHeaders.set(key, headers);
 	}
-
 	private catalogWithoutOAuth(provider: string): Model<Api>[] {
 		let catalog = this.nonOAuthRequestCatalogs.get(provider);
 		if (!catalog) {
@@ -608,7 +569,6 @@ export class ModelRegistry implements ModelRegistryContract {
 		}
 		return catalog;
 	}
-
 	/** Resolve explicit CLI choices without binding a key or applying this provider's saved login. */
 	runtimeKeyModelSource(provider: string) {
 		const catalog = () => {
@@ -624,7 +584,6 @@ export class ModelRegistry implements ModelRegistryContract {
 			getError: () => this.getError(),
 		};
 	}
-
 	/** Validate against the key catalog again at binding, including changes since discovery. */
 	resolveRuntimeKeyModel(model: Model<Api>): Model<Api> {
 		const current = this.runtimeKeyModelSource(model.provider).find(model.provider, model.id);
@@ -632,7 +591,6 @@ export class ModelRegistry implements ModelRegistryContract {
 			throw new Error(`Model ${model.provider}/${model.id} is unavailable for this key`);
 		return this.requestModels.resolve(current, this.catalogWithoutOAuth(model.provider), undefined, undefined);
 	}
-
 	/** Get API key and request headers for a model. */
 	async getApiKeyAndHeaders(model: Model<Api>, options?: { accountListing?: boolean }): Promise<ResolvedRequestAuth> {
 		try {
@@ -664,7 +622,6 @@ export class ModelRegistry implements ModelRegistryContract {
 			const catalog =
 				runtimeOverride && credential?.type === "oauth" ? this.catalogWithoutOAuth(model.provider) : this.models;
 			const requestModel = this.requestModels.resolve(model, catalog, oauthProvider, oauthCredential);
-
 			const headersFor = (id: string) => this.modelRequestHeaders.get(modelIdentityKey(model.provider, id));
 			const configuredHeaders = headersFor(model.id);
 			const requestHeaders = bindRegistryRequestHeaders(
@@ -741,7 +698,6 @@ export class ModelRegistry implements ModelRegistryContract {
 			};
 		}
 	}
-
 	/** Recover a locally stored OAuth credential rejected by the provider. */
 	async recoverRejectedOAuthApiKey(
 		model: Model<Api>,
@@ -770,7 +726,6 @@ export class ModelRegistry implements ModelRegistryContract {
 		}
 		return recovered;
 	}
-
 	/** Auth status for a provider without executing command-backed config values. */
 	getProviderAuthStatus(provider: string): AuthStatus {
 		const authStatus = this.authStorage.getAuthStatus(provider);
@@ -778,25 +733,20 @@ export class ModelRegistry implements ModelRegistryContract {
 		if (provider === "llama-cpp") return { configured: true, source: "runtime", label: "no API key required" };
 		const providerApiKey = this.providerRequestConfigs.get(provider)?.apiKey;
 		if (!providerApiKey) return authStatus;
-
 		if (isCommandConfigValue(providerApiKey)) {
 			return { configured: true, source: "models_json_command" };
 		}
-
 		const envVarNames = getConfigValueEnvVarNames(providerApiKey);
 		if (envVarNames.length > 0) {
 			return isConfigValueConfigured(providerApiKey)
 				? { configured: true, source: "environment", label: envVarNames.join(", ") }
 				: { configured: false };
 		}
-
 		return { configured: true, source: "models_json_key" };
 	}
-
 	/** Get display name for a provider. */
 	getProviderDisplayName(provider: string): string {
 		const registeredProvider = this.registeredProviders.get(provider);
-
 		return (
 			registeredProvider?.name ??
 			registeredProvider?.oauth?.name ??
@@ -805,12 +755,10 @@ export class ModelRegistry implements ModelRegistryContract {
 			provider
 		);
 	}
-
 	/** Configured request credential, consulted for account identity after storage and environment credentials. */
 	getConfiguredUsageAccount(provider: string, prepare: boolean): ReturnType<typeof configuredUsageAccount> {
 		return configuredUsageAccount(provider, this.providerRequestConfigs.get(provider), prepare);
 	}
-
 	/** Get API key for a provider. */
 	async getApiKeyForProvider(provider: string): Promise<string | undefined> {
 		if (provider === "llama-cpp") {
@@ -827,11 +775,9 @@ export class ModelRegistry implements ModelRegistryContract {
 		if (apiKey !== undefined) {
 			return apiKey;
 		}
-
 		const providerApiKey = this.providerRequestConfigs.get(provider)?.apiKey;
 		return providerApiKey ? resolveConfigValueUncached(providerApiKey) : undefined;
 	}
-
 	/** Check if a model is using OAuth credentials (subscription). */
 	isUsingOAuth(model: Model<Api>): boolean {
 		if (this.authStorage.getRuntimeApiKey(model.provider)) return false;
@@ -918,7 +864,6 @@ export class ModelRegistry implements ModelRegistryContract {
 		reloadSources.set(snapshot, { modifiers: new Map(this.syncedOAuthModifiers), base: this.base, gens, pos });
 		return snapshot;
 	}
-
 	/** Restore a captured generation, including global API/OAuth registrations. */
 	restoreReloadSnapshot(snapshot: ModelRegistryReloadSnapshot): void {
 		this.providerRequestConfigs = cloneMapValues(snapshot.providerRequestConfigs, (c) => ({ ...c }));
@@ -947,7 +892,6 @@ export class ModelRegistry implements ModelRegistryContract {
 			this.publishModels({ base: this.base, models: cloneModels(snapshot.models), synced, modifiers });
 		}
 	}
-
 	/** Restore original models and keep the remaining API and OAuth registrations. */
 	unregisterProvider(providerName: string): void {
 		this.unregisterProviders([providerName]);
@@ -1122,7 +1066,6 @@ export class ModelRegistry implements ModelRegistryContract {
 		this.integrationSources.clear();
 		this.oauthIntegrationProviders.clear();
 	}
-
 	private registerProviderIntegrations(
 		providerName: string,
 		config: ProviderConfigInput,
@@ -1156,7 +1099,6 @@ export class ModelRegistry implements ModelRegistryContract {
 			}
 		}
 	}
-
 	private applyProviderRequestConfig(
 		providerName: string,
 		config: ProviderConfigInput,
@@ -1166,7 +1108,6 @@ export class ModelRegistry implements ModelRegistryContract {
 		this.storeProviderRequestConfig(providerName, config);
 		for (const { id, headers } of config.models ?? []) this.storeModelHeaders(providerName, id, headers);
 	}
-
 	private applyRegisteredProviderModels(
 		models: Model<Api>[],
 		providerName: string,
@@ -1191,5 +1132,4 @@ export class ModelRegistry implements ModelRegistryContract {
 		return next;
 	}
 }
-
 const cloneOptionalCred = (cred: OAuthCredential | undefined) => (cred ? structuredClone(cred) : undefined);

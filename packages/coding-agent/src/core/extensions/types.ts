@@ -1340,8 +1340,20 @@ export interface ExtensionRuntimeState {
 	/** Marks this extension instance as stale after runtime replacement or reload. */
 	invalidate: (message?: string) => void;
 	/** Register or unregister a provider. Before bindCore(): queues registrations / removes from queue. After bindCore(): calls ModelRegistry directly for immediate effect. */
-	registerProvider: (name: string, config: ProviderConfig, extensionPath?: string, owner?: object) => void;
-	unregisterProvider: (name: string, extensionPath?: string, owner?: object) => void;
+	registerProvider: (
+		name: string,
+		config: ProviderConfig,
+		extensionPath?: string,
+		owner?: object,
+		tx?: symbol,
+	) => void;
+	unregisterProvider: (name: string, extensionPath?: string, owner?: object, tx?: symbol) => void;
+	/** Optional host transaction hooks so one factory attempt commits or rolls back repeated provider writes atomically. */
+	providerTx?: {
+		begin: () => symbol | undefined;
+		commit: (tx: symbol) => void;
+		rollback: (tx: symbol) => void;
+	};
 	/** Bound provider registrations, retained so failed factory transactions can restore removals/overrides. */
 	providerRegistrations: Map<
 		string,

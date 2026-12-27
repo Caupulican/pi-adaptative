@@ -62,9 +62,7 @@ import type { TimerPort } from "../util/timer-port.ts";
 import type { SteerDecision, WaitStatusEvent } from "../util/wait.ts";
 
 export type { GoalToolEvidenceResolution, GoalUserEvidenceResolution };
-
 /* ── Goal completion host slice (replaces L3 -> L6 `RuntimeBuilderDeps` import) ── */
-
 export interface GoalCompletionHostDeps {
 	getWorkerLaneRecords(): readonly LaneRecord[];
 	getVerificationTracker(): Pick<VerificationObligationTracker, "getActiveIds" | "isBackgroundResultSuperseded">;
@@ -73,9 +71,7 @@ export interface GoalCompletionHostDeps {
 	getPipelineRunSnapshot: () => PipelineRun | undefined;
 	getSystemOneController?(): { verification: Pick<VerificationCoordinator, "status"> } | undefined;
 }
-
 /* ── Goal evidence resolution slice (replaces L3 -> L5 `core/tools/goal.ts` import) ── */
-
 export interface GoalEvidenceResolverDeps {
 	cwd?: () => string;
 	resolveFileEvidence?: (uri: string, signal?: AbortSignal) => Promise<GoalFileEvidenceResolution>;
@@ -87,28 +83,23 @@ export interface GoalEvidenceResolverDeps {
 		"requestId" | "status" | "parentReviewRequired" | "parentReviewedAt" | "hostVerdict"
 	>[];
 }
-
 /* ── Skill broker & audit contracts (replaces L3/L4 -> L5 `skill.ts` / `skill-audit.ts` imports) ── */
-
 export interface SkillHeaderShape {
 	readonly name: string;
 	readonly description: string;
 }
-
 export interface SkillSearchResultShape {
 	readonly candidates: readonly SkillHeaderShape[];
 	readonly ranking?: "exact" | "format" | "intent" | "semantic" | "lexical";
 	readonly semantic?: "reused" | "uncertain" | "unavailable";
 	readonly ambiguous?: true;
 }
-
 export interface SkillPromptSectionShape {
 	readonly name: string;
 	readonly section: string;
 	readonly recordId?: string;
 	readonly discovery?: { readonly sourceId: string; readonly order: number; readonly digest: string };
 }
-
 export type SkillReadResultShape =
 	| { ok: true; name: string; description: string; body: string }
 	| {
@@ -116,7 +107,6 @@ export type SkillReadResultShape =
 			reason: "not_found" | "body_too_large" | "invalid_body" | "read_failed" | "excluded" | "project_context_off";
 			message: string;
 	  };
-
 export interface ReadOnlySkillBroker {
 	search(query: string, signal?: AbortSignal): SkillSearchResultShape | Promise<SkillSearchResultShape>;
 	readonly headers?: {
@@ -135,7 +125,6 @@ export interface ReadOnlySkillBroker {
 	};
 	read(name: string): SkillReadResultShape;
 }
-
 export interface SkillAuditToolOptions {
 	/** Host-owned metadata source. Omitted uses the foreground global discovery path. */
 	getSkills?: () => readonly Skill[];
@@ -146,7 +135,6 @@ export interface SkillAuditToolOptions {
 	maxComparisonPairs?: number;
 	maxDraftFieldChars?: number;
 }
-
 export interface SkillAuditRunOptions {
 	signal?: AbortSignal;
 	/** Maximum number of host-provided skills considered by a bounded worker audit. */
@@ -156,7 +144,6 @@ export interface SkillAuditRunOptions {
 	/** Maximum characters accepted in each draft field before any discovery or comparison work. */
 	maxDraftFieldChars?: number;
 }
-
 export interface SkillSummary {
 	name: string;
 	description: string;
@@ -164,7 +151,6 @@ export interface SkillSummary {
 	scope: string;
 	keywords: string[];
 }
-
 export interface SkillAuditReport {
 	generatedAt: string;
 	skills: SkillSummary[];
@@ -174,9 +160,7 @@ export interface SkillAuditReport {
 	truncated?: boolean;
 	recommendations?: string[];
 }
-
 /* ── CodeMode tool options & nested-call port types ── */
-
 export interface CodeModeExecuteToolOptions {
 	readonly getTools: () => readonly CodeModeSourceTool[];
 	readonly getHost?: () =>
@@ -185,22 +169,17 @@ export interface CodeModeExecuteToolOptions {
 	readonly pureSurface?: boolean;
 	readonly getCwd?: () => string;
 }
-
 /* ── L6 `createAgentSession` / `openAgentSession` factory port ── */
-
 export interface AgentSessionFactoryPort<TOptions = Record<string, unknown>, TResult = { session: unknown }> {
 	createAgentSession(options?: TOptions): Promise<TResult>;
 	openAgentSession(options: TOptions, mode: "prepared"): Promise<TResult>;
 }
-
 let registeredSessionFactory: AgentSessionFactoryPort<never, unknown> | undefined;
-
 export function registerAgentSessionFactory<TOptions, TResult>(
 	factory: AgentSessionFactoryPort<TOptions, TResult>,
 ): void {
 	registeredSessionFactory = factory as unknown as AgentSessionFactoryPort<never, unknown>;
 }
-
 function requireAgentSessionFactory(): AgentSessionFactoryPort<unknown, unknown> {
 	if (!registeredSessionFactory) {
 		throw new Error(
@@ -209,22 +188,18 @@ function requireAgentSessionFactory(): AgentSessionFactoryPort<unknown, unknown>
 	}
 	return registeredSessionFactory as unknown as AgentSessionFactoryPort<unknown, unknown>;
 }
-
 export function createAgentSessionViaPort<TOptions = Record<string, unknown>, TResult = { session: unknown }>(
 	options?: TOptions,
 ): Promise<TResult> {
 	return requireAgentSessionFactory().createAgentSession(options) as Promise<TResult>;
 }
-
 export function openAgentSessionViaPort<TOptions = Record<string, unknown>, TResult = { session: unknown }>(
 	options: TOptions,
 	mode: "prepared",
 ): Promise<TResult> {
 	return requireAgentSessionFactory().openAgentSession(options, mode) as Promise<TResult>;
 }
-
 /* ── L5 tool-surface adapter ports (registered by L5 modules & L6 `sdk.ts`) ── */
-
 export interface TaskAutomationInput {
 	action: "status" | "spec" | "validate" | "run" | "bind";
 	name?: string;
@@ -238,10 +213,8 @@ export interface TaskAutomationInput {
 	background?: boolean;
 	[key: string]: unknown;
 }
-
 // ToolDefinition callbacks are contravariant in parameter/details types; registry ports store heterogeneous defs.
 type AnyToolDefinition = ToolDefinition<any, any>;
-
 export interface ToolSurfaceAdapters {
 	createTaskAutomationToolDefinition?: (controller: TaskAutomationController) => AnyToolDefinition;
 	createBotMailToolDefinition?: (
@@ -272,13 +245,10 @@ export interface ToolSurfaceAdapters {
 		signal?: AbortSignal,
 	) => Promise<unknown>;
 }
-
 const registeredToolAdapters: ToolSurfaceAdapters = {};
-
 export function registerToolSurfaceAdapters(adapters: Partial<ToolSurfaceAdapters>): void {
 	Object.assign(registeredToolAdapters, adapters);
 }
-
 function requireToolAdapter<K extends keyof ToolSurfaceAdapters>(key: K): NonNullable<ToolSurfaceAdapters[K]> {
 	const adapter = registeredToolAdapters[key];
 	if (!adapter) {
@@ -288,43 +258,35 @@ function requireToolAdapter<K extends keyof ToolSurfaceAdapters>(key: K): NonNul
 	}
 	return adapter as NonNullable<ToolSurfaceAdapters[K]>;
 }
-
 export function createTaskAutomationToolDefinitionViaPort(controller: TaskAutomationController): ToolDefinition {
 	return requireToolAdapter("createTaskAutomationToolDefinition")(controller);
 }
-
 export function createBotMailToolDefinitionViaPort(
 	port: BotMailPort,
 	resolveInvocation: (toolCallId: string, toolName: string) => string | undefined,
 ): ToolDefinition<TSchema> {
 	return requireToolAdapter("createBotMailToolDefinition")(port, resolveInvocation);
 }
-
 export function createBotToolDefinitionViaPort(port: BotToolPort): ToolDefinition {
 	return requireToolAdapter("createBotToolDefinition")(port);
 }
-
 export function createCodeModeExecuteToolDefinitionViaPort(options: CodeModeExecuteToolOptions): ToolDefinition {
 	return requireToolAdapter("createCodeModeExecuteToolDefinition")(options);
 }
-
 export function createCodeModeSearchToolDefinitionViaPort(
 	getTools: () => readonly CodeModeSourceTool[],
 ): ToolDefinition {
 	return requireToolAdapter("createCodeModeSearchToolDefinition")(getTools);
 }
-
 export function createPlanToolDefinitionViaPort(getPort: () => PlanExecutorPort | undefined): ToolDefinition {
 	return requireToolAdapter("createPlanToolDefinition")(getPort);
 }
-
 export function wrapToolDefinitionViaPort<TParameters extends TSchema, TDetails = unknown>(
 	definition: ToolDefinition<TParameters, TDetails>,
 	ctxFactory?: () => ExtensionContext,
 ): AgentTool<TParameters, TDetails> {
 	return requireToolAdapter("wrapToolDefinition")(definition, ctxFactory);
 }
-
 export function runSkillAuditViaPort(
 	cwd: string,
 	draftSkill?: { name?: string; description?: string; body?: string },
@@ -334,7 +296,6 @@ export function runSkillAuditViaPort(
 ): SkillAuditReport {
 	return requireToolAdapter("runSkillAudit")(cwd, draftSkill, providedSkills, redactPath, runOptions);
 }
-
 export function startNestedCallViaPort<TOutcome = unknown>(
 	host: import("../../kernel/tool-contracts/nested-tool-call-contracts.ts").NestedCallHost,
 	parentToolCallId: string,
@@ -352,12 +313,9 @@ export function startNestedCallViaPort<TOutcome = unknown>(
 		signal,
 	) as Promise<TOutcome>;
 }
-
 /* ── Delegate event parameter schemas & action executor (lifted verbatim from `core/tools/delegate-events.ts`) ── */
-
 export const DELEGATE_EVENT_ACTIONS = ["events", "subscriptions"] as const;
 export type DelegateEventAction = (typeof DELEGATE_EVENT_ACTIONS)[number];
-
 export interface DelegateEventInput {
 	readonly taskId?: string;
 	readonly eventId?: string;
@@ -367,7 +325,6 @@ export interface DelegateEventInput {
 	readonly expectedRevision?: number;
 	readonly subscriptions?: readonly HostEventSubscriptionInput[];
 }
-
 export interface DelegateEventToolDetails {
 	readonly started: true;
 	readonly action: DelegateEventAction;
@@ -376,7 +333,6 @@ export interface DelegateEventToolDetails {
 	readonly changed: boolean;
 	readonly taskId?: string;
 }
-
 export function createDelegateEventParameterSchemas() {
 	const identifier = Type.String({ minLength: 1, maxLength: MAX_ORCHESTRATION_IDENTIFIER_LENGTH });
 	return {
@@ -416,7 +372,6 @@ export function createDelegateEventParameterSchemas() {
 		),
 	};
 }
-
 export function executeDelegateEventAction(
 	action: DelegateEventAction,
 	input: DelegateEventInput,
@@ -470,9 +425,7 @@ export function executeDelegateEventAction(
 		details,
 	};
 }
-
 /* ── L3 session-facade runtime ports (registered by L6 `entry/register-runtime-ports.ts`) ── */
-
 export interface L3SessionRuntimePorts {
 	createDefaultResourceLoader?: (options: DefaultResourceLoaderOptionsPort) => ReloadableResourceLoaderPort;
 	loadAwayResources?: (cwd: string, agentDir: string, role: AwayResourcesRole) => Promise<AwayResourcesResultPort>;
@@ -499,13 +452,10 @@ export interface L3SessionRuntimePorts {
 		options: IsolatedTextCompletionOptions,
 	) => Promise<IsolatedTextCompletionResult>;
 }
-
 const registeredL3SessionPorts: L3SessionRuntimePorts = {};
-
 export function registerL3SessionRuntimePorts(ports: Partial<L3SessionRuntimePorts>): void {
 	Object.assign(registeredL3SessionPorts, ports);
 }
-
 function requireL3SessionPort<K extends keyof L3SessionRuntimePorts>(key: K): NonNullable<L3SessionRuntimePorts[K]> {
 	const port = registeredL3SessionPorts[key];
 	if (!port) {
@@ -515,13 +465,11 @@ function requireL3SessionPort<K extends keyof L3SessionRuntimePorts>(key: K): No
 	}
 	return port as NonNullable<L3SessionRuntimePorts[K]>;
 }
-
 export function createDefaultResourceLoaderViaPort(
 	options: DefaultResourceLoaderOptionsPort,
 ): ReloadableResourceLoaderPort {
 	return requireL3SessionPort("createDefaultResourceLoader")(options);
 }
-
 export function loadAwayResourcesViaPort<TSettings = unknown>(
 	cwd: string,
 	agentDir: string,
@@ -532,11 +480,9 @@ export function loadAwayResourcesViaPort<TSettings = unknown>(
 		resourceLoader: AwayResourcesResultPort["resourceLoader"];
 	}>;
 }
-
 export function usageScopeViaPort(sessionManager: SessionManager): string {
 	return requireL3SessionPort("usageScope")(sessionManager);
 }
-
 export function boundSessionTurnTimeViaPort(
 	session: SessionTurnTimeBoundHost,
 	timers: TimerPort,
@@ -544,11 +490,9 @@ export function boundSessionTurnTimeViaPort(
 ): () => void {
 	return requireL3SessionPort("boundSessionTurnTime")(session, timers, bound);
 }
-
 export function createSupervisionViaPort(deps: SupervisionWiringDeps): WorkerSupervisionCoordinator {
 	return requireL3SessionPort("createSupervision")(deps);
 }
-
 export function createSteerAwareWaitViaPort(
 	sessionId: string | undefined,
 	signal: AbortSignal | undefined,
@@ -556,27 +500,22 @@ export function createSteerAwareWaitViaPort(
 ): { readonly signal: AbortSignal | undefined; readonly finalize: () => Promise<SteerDecision | undefined> } {
 	return requireL3SessionPort("createSteerAwareWait")(sessionId, signal, report);
 }
-
 export function formatContextFilesForPromptViaPort(
 	contextFiles: ReadonlyArray<{ path: string; content?: string }>,
 	options: { deferContents: boolean; canRead: boolean },
 ): string {
 	return requireL3SessionPort("formatContextFilesForPrompt")(contextFiles, options);
 }
-
 export function createGoalLoopControllerViaPort(deps: GoalLoopControllerDeps): GoalLoopControllerPort {
 	return requireL3SessionPort("createGoalLoopController")(deps);
 }
-
 export function goalBudgetExhaustionViaPort(state: GoalState): string | undefined {
 	return requireL3SessionPort("goalBudgetExhaustion")(state);
 }
-
 export function runIsolatedTextCompletionViaPort(
 	runner: IsolatedCompletionRunner,
 	options: IsolatedTextCompletionOptions,
 ): Promise<IsolatedTextCompletionResult> {
 	return requireL3SessionPort("runIsolatedTextCompletion")(runner, options);
 }
-
 export type { SessionManager };

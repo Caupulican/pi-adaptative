@@ -19,7 +19,11 @@ import {
 	sameGoalExecution,
 	sameGoalInstance,
 } from "../objective-execution/current-objective-execution.ts";
-import { formatDeliveryRecoveryWarning } from "../objective-execution/delivery-bundle.ts";
+import {
+	DeliveryRecoveryReceiptStore,
+	type DeliverySideEffects,
+	formatDeliveryRecoveryWarning,
+} from "../objective-execution/delivery-bundle.ts";
 import { deliveryHasRecordedReceipt } from "../objective-execution/delivery-coordinator.ts";
 import type { ExecutionLoopMode, ObjectiveExecutionController } from "../objective-execution/index.ts";
 import type { ObjectiveExecutionControllerDeps } from "../objective-execution/objective-execution-controller.ts";
@@ -180,6 +184,7 @@ export class GoalSessionController {
 	private startAuthority: ExplicitGoalStartAuthority | undefined;
 	private executorsBoundTo?: ObjectiveExecutionController;
 	private readonly queuedOwnerChatGoals = new WeakMap<AgentMessage, QueuedOwnerChatGoal>();
+	private readonly deliveryRecoveryReceipts = new DeliveryRecoveryReceiptStore();
 	constructor(deps: GoalSessionControllerDeps) {
 		this.deps = deps;
 		this.turns = createGoalTurns(
@@ -310,6 +315,12 @@ export class GoalSessionController {
 	}
 	getState(): GoalState | undefined {
 		return readGoalProofState(this.deps);
+	}
+	getDeliveryRecoveryReceipt(goalId: string): DeliverySideEffects | undefined {
+		return this.deliveryRecoveryReceipts.get(goalId);
+	}
+	takeDeliveryRecoveryReceipt(goalId: string): DeliverySideEffects | undefined {
+		return this.deliveryRecoveryReceipts.take(goalId);
 	}
 	/** Resume a system-blocked goal (`"system"` honors recovery allowance; `"owner"` restarts it). */
 	resumeSystemBlockedGoal(now = new Date().toISOString(), source: GoalResumeSource = "system"): string | undefined {
@@ -948,12 +959,16 @@ export class GoalSessionController {
 		const surfaceRecoveryReceipt = () => {
 			if (!recoveryReceipt || recoveryWarningEmitted) return;
 			recoveryWarningEmitted = true;
+			this.deliveryRecoveryReceipts.record(state.goalId, recoveryReceipt);
 			try {
 				this.deps.emitWarning(formatDeliveryRecoveryWarning(state.goalId, recoveryReceipt));
 			} catch {
 				// Warning emission must not mask the recovery receipt or primary error.
 			}
 		};
+		const recoveryMeta = recoveryReceipt
+			? { deliveryRecoveryReceipt: recoveryReceipt, deliveryRecoveryGoalId: state.goalId }
+			: {};
 		try {
 			if ("error" in pass && pass.error instanceof ObjectiveExecutionInterruptedError) throw pass.error;
 			signal?.throwIfAborted();
@@ -968,9 +983,7 @@ export class GoalSessionController {
 					submitted,
 					snapshot: snapshot(),
 					...(restart ? { continuationRestartScheduled: true } : {}),
-					...(terminal?.status !== "complete" && recoveryReceipt
-						? { deliveryRecoveryReceipt: recoveryReceipt }
-						: {}),
+					...(terminal?.status !== "complete" ? recoveryMeta : {}),
 					...(turn ? { turnOutcome: turn.result?.outcome ?? "completed" } : {}),
 					...(turn?.result?.endedEmpty ? { endedEmpty: true } : {}),
 				},
@@ -987,18 +1000,27 @@ export class GoalSessionController {
 						submitted,
 						snapshot: snapshot(),
 						...(submitted ? { turnOutcome: reported ? "completed" : "interrupted" } : {}),
-						...(recoveryReceipt ? { deliveryRecoveryReceipt: recoveryReceipt } : {}),
+						...recoveryMeta,
 					},
 					disposed: error.reason === "session_disposed",
 				};
 			}
 			if (isContinuationNotAdmitted(error) || error instanceof GoalBudgetExhaustedError) throw error;
 			if (error instanceof ObjectiveRootTurnInterruptedError)
-				return { result: { submitted, snapshot: snapshot(), turnOutcome: "interrupted" }, disposed: false };
+				return {
+					result: { submitted, snapshot: snapshot(), turnOutcome: "interrupted", ...recoveryMeta },
+					disposed: false,
+				};
 			this.recordContinuationFailure(error, state);
 			if (error instanceof ObjectiveRootTurnErroredError)
 				return {
-					result: { submitted, snapshot: snapshot(), turnOutcome: "errored", turnError: error.message },
+					result: {
+						submitted,
+						snapshot: snapshot(),
+						turnOutcome: "errored",
+						turnError: error.message,
+						...recoveryMeta,
+					},
 					disposed: false,
 				};
 			throw error;

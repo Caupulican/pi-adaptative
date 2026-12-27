@@ -51,20 +51,16 @@ import { SEALED_FEATURE } from "./session-keys.ts";
 
 const DEFAULT_PORT = 7788;
 const DEFAULT_HOST = "127.0.0.1";
-
 const MAX_OUTGOING_RECEIPTS = 200;
 const MAX_OUTGOING_RECEIPT_BYTES = MAX_OUTGOING_RECEIPTS * 256;
-
 interface OutgoingChatClaim {
 	readonly key: string;
 	readonly digest: string;
 }
-
 interface OutgoingChatReceipt extends OutgoingChatClaim {
 	/** Only a completed local transport write has a wire ID. */
 	readonly id?: string;
 }
-
 function readOutgoingReceipts(path: string): OutgoingChatReceipt[] {
 	try {
 		const { content, truncated } = readFilePrefixSync(path, MAX_OUTGOING_RECEIPT_BYTES, "Remote outgoing receipts");
@@ -88,15 +84,12 @@ function readOutgoingReceipts(path: string): OutgoingChatReceipt[] {
 		throw error;
 	}
 }
-
 /** Local claim ownership for keyed hub sends, separate from the visible chat log. */
 class OutgoingChatReceipts {
 	private readonly dir: string;
-
 	constructor(agentDir: string) {
 		this.dir = join(agentDir, "remote", "outgoing-receipts");
 	}
-
 	/** Durable replay admission for keyed sends, kept outside the visible conversation. */
 	claim(machine: string, claim: OutgoingChatClaim, preflight: () => void): string | undefined {
 		return this.updateOutgoing(machine, claim, (receipts, index) => {
@@ -116,7 +109,6 @@ class OutgoingChatReceipts {
 			return { changed: true };
 		});
 	}
-
 	/** Release a proved unsent claim (no ID), or retain the locally accepted wire ID. */
 	finish(machine: string, claim: OutgoingChatClaim, id?: string): void {
 		this.updateOutgoing(machine, claim, (receipts, index) => {
@@ -126,7 +118,6 @@ class OutgoingChatReceipts {
 			return { changed: true };
 		});
 	}
-
 	private updateOutgoing(
 		machine: string,
 		claim: OutgoingChatClaim,
@@ -145,7 +136,6 @@ class OutgoingChatReceipts {
 		});
 	}
 }
-
 export interface RemoteHubControllerDeps {
 	readonly agentDir: string;
 	readonly getStore: () => PersistentBotTeamStore;
@@ -155,7 +145,6 @@ export interface RemoteHubControllerDeps {
 	/** The session's worker ports for remote work placement; absent, this session neither places nor runs jobs. */
 	readonly jobs?: RemoteJobPorts;
 }
-
 export class RemoteHubController {
 	private readonly deps: RemoteHubControllerDeps;
 	private hub: RemoteHub | undefined;
@@ -180,7 +169,6 @@ export class RemoteHubController {
 	private readonly withdrawLinkContext?: () => void;
 	/** The session's remote work placement, when it has worker ports. */
 	readonly jobs: RemoteJobs | undefined;
-
 	constructor(deps: RemoteHubControllerDeps) {
 		this.deps = deps;
 		this.timers = deps.timers ?? SYSTEM_TIMER_PORT;
@@ -201,15 +189,12 @@ export class RemoteHubController {
 				depth: () => this.chainDepth(),
 			});
 	}
-
 	get machineName(): string {
 		return this.identity.name;
 	}
-
 	get agentDir(): string {
 		return this.deps.agentDir;
 	}
-
 	/**
 	 * Starts listening when the owner turned the hub on earlier; a port that cannot be had is reported, not thrown. When
 	 * another session on this agent directory hosts the hub, this one does not bind and says nothing: `/remote status`
@@ -222,7 +207,6 @@ export class RemoteHubController {
 		});
 		return this.starting;
 	}
-
 	private async startConfigured(): Promise<string | undefined> {
 		if (this.deps.jobs?.placementOnly) {
 			if (RemoteJobs.linked(this.deps.agentDir)) this.jobs?.start();
@@ -242,7 +226,6 @@ export class RemoteHubController {
 			return `The hub could not listen${where} (${error instanceof Error ? error.message : "unknown error"}).`;
 		}
 	}
-
 	/** Ends the session's hub and its job layer (the session is closing). */
 	async stop(): Promise<void> {
 		this.stopped = true;
@@ -259,7 +242,6 @@ export class RemoteHubController {
 		this.withdrawLinkContext?.();
 		await closing;
 	}
-
 	/**
 	 * Stops hosting the hub and lets the host go. The job layer stays: a machine still joined to a hub keeps its running jobs
 	 * until they end, and its runner follows the link (`refreshLink`).
@@ -273,7 +255,6 @@ export class RemoteHubController {
 		this.hostLock = undefined;
 		return closing;
 	}
-
 	private async closeHub(): Promise<void> {
 		await this.hub?.close();
 		this.hub = undefined;
@@ -281,7 +262,6 @@ export class RemoteHubController {
 		this.transport?.dispose();
 		this.transport = undefined;
 	}
-
 	/** Holds the link host for this agent directory (keeping a hold this session already has); false when another does. */
 	private takeHost(away = false): boolean {
 		if (this.hostLock?.stillHeld()) return true;
@@ -293,7 +273,6 @@ export class RemoteHubController {
 		this.stopWatchingHost = undefined;
 		return true;
 	}
-
 	/** Waits, by watching the lock file, for the hosting session to let the hub go, then starts it here. */
 	private watchHost(): void {
 		if (this.stopWatchingHost) return;
@@ -305,12 +284,10 @@ export class RemoteHubController {
 			});
 		});
 	}
-
 	/** The other session hosting the hub here, when this one does not. */
 	private hostedElsewhere(): LinkHostOwner | undefined {
 		return this.hub || this.hostLock?.stillHeld() ? undefined : linkHostOwner(this.deps.agentDir);
 	}
-
 	/** The machines the hosting session has joined right now, by name, when that session is another one. */
 	private hostedMachines(): Map<string, HubMachineLinkState> {
 		if (!this.hostedElsewhere()) return new Map();
@@ -320,18 +297,15 @@ export class RemoteHubController {
 				.map((machine) => [machine.name, machine]),
 		);
 	}
-
 	private chainDepth(): number {
 		if (this.hub) return this.hub.chainDepth();
 		const depths = [...this.hostedMachines().values()].map((machine) => machine.depth);
 		return depths.length === 0 ? 0 : 1 + Math.max(...depths);
 	}
-
 	/** Reports the ids of this machine's own joiners to a hub it joined, so that hub can refuse a loop. */
 	setUpSubtree(read: () => readonly string[]): void {
 		this.upSubtree = read;
 	}
-
 	/** The ids of the machines joined here and theirs (the hosting session's, when it is another one). */
 	reachableIds(): string[] {
 		if (this.hub) return this.hub.reachableIds();
@@ -340,7 +314,6 @@ export class RemoteHubController {
 			machine.connected ? [machineId, ...machine.subtree] : [],
 		);
 	}
-
 	/** A desktop waits for the holder to release. The daemon retries on its renewal only while the desktop is away. */
 	async resumeSaved(waitForRelease: boolean, saved: HubConfig): Promise<void> {
 		if (this.stopped || (this.listeningOn?.host === saved.host && this.listeningOn.port === saved.port)) return;
@@ -358,7 +331,6 @@ export class RemoteHubController {
 		}
 		await this.bind(config.host, config.port);
 	}
-
 	/** A desktop command issued during handback waits for the daemon's renewal, bounded even if its process stalls. */
 	private async waitForAwayRelease(): Promise<void> {
 		if (this.stopped || !this.hostedElsewhere()?.away) return;
@@ -375,7 +347,6 @@ export class RemoteHubController {
 			if (!this.hostedElsewhere()?.away) done();
 		});
 	}
-
 	/** Keep concurrent owner changes in order and let teardown join a bind already in flight. */
 	private configure<T>(change: () => Promise<T>): Promise<T> {
 		const previous = this.reconfiguring ?? this.starting;
@@ -385,11 +356,9 @@ export class RemoteHubController {
 			if (this.reconfiguring === changed) this.reconfiguring = undefined;
 		});
 	}
-
 	listen(host = DEFAULT_HOST, port = DEFAULT_PORT): Promise<number> {
 		return this.configure(() => this.configureListener(host, port));
 	}
-
 	private async configureListener(host: string, port: number): Promise<number> {
 		await this.closeHub();
 		await warmHostIdentity();
@@ -401,7 +370,6 @@ export class RemoteHubController {
 		this.deps.onConfigChanged?.();
 		return bound;
 	}
-
 	private async bind(host: string, port: number): Promise<number> {
 		this.jobs?.start();
 		const transport = new JobTransport({
@@ -438,11 +406,9 @@ export class RemoteHubController {
 		this.listeningOn = { host, port: bound };
 		return bound;
 	}
-
 	stopListening(): Promise<void> {
 		return this.configure(() => this.disableListener());
 	}
-
 	private async disableListener(): Promise<void> {
 		await this.waitForAwayRelease();
 		if (this.stopped) return;
@@ -457,7 +423,6 @@ export class RemoteHubController {
 		// Turning the hub off unlinks the machine only when nothing else links it; a running job keeps the runner until it ends.
 		this.jobs?.refreshLink();
 	}
-
 	status(): {
 		name: string;
 		listening?: { host: string; port: number };
@@ -473,7 +438,6 @@ export class RemoteHubController {
 			machines: this.list(),
 		};
 	}
-
 	list(): { name: string; connected: boolean; sealed: boolean; revoked: boolean; createdAt: string }[] {
 		const hosted = this.hub ? undefined : this.hostedMachines();
 		return listHubMachines(this.deps.agentDir).map((machine) => {
@@ -487,26 +451,21 @@ export class RemoteHubController {
 			};
 		});
 	}
-
 	isRemote(agentId: string): boolean {
 		return this.deps.getStore().getBot(agentId)?.remote === true;
 	}
-
 	isOnline(agentId: string): boolean {
 		return this.hub ? this.hub.isConnected(agentId) : this.hostedMachines().has(agentId);
 	}
-
 	/** A joined machine's roster row from facts: connected or not, the jobs placed there, its room. */
 	rosterWords(agentId: string): RemoteRosterWords {
 		const online = this.isOnline(agentId);
 		return this.jobs?.rosterWords(agentId, online) ?? { state: online ? "idle" : "offline" };
 	}
-
 	/** A worker row of a job placed on another machine, in plain words; any other row as it is. */
 	describeLane(view: ManagedLaneView): ManagedLaneView {
 		return this.jobs?.describeLane(view) ?? view;
 	}
-
 	/** Lets a machine join as a bot named `name`; the token goes to the owner once, to carry to that machine. */
 	add(name: string): { token: string; address: string } {
 		// Refused before anything is written: a machine record without its bot would be a machine that can never join.
@@ -535,7 +494,6 @@ export class RemoteHubController {
 			address: `${host}:${this.listeningOn?.port ?? readPort(readHubConfig(this.deps.agentDir))}`,
 		};
 	}
-
 	/** Cuts a machine off and retires its bot; its chat log stays. */
 	revoke(name: string): boolean {
 		const record = revokeHubMachine(this.deps.agentDir, name);
@@ -546,7 +504,6 @@ export class RemoteHubController {
 		if (record.machineId) this.jobs?.client.revokeMachine(record.machineId);
 		return true;
 	}
-
 	/**
 	 * Gives a joined machine a new secret and cuts its connection; it joins again with the new token. Its install id is
 	 * kept, so its jobs survive. The token goes to the owner once.
@@ -558,7 +515,6 @@ export class RemoteHubController {
 		harnessLog.info("link", "a joined machine's secret was rotated", { machine: name });
 		return { token };
 	}
-
 	private requireHub(name: string): RemoteHub {
 		if (this.hub) return this.hub;
 		const elsewhere = this.hostedElsewhere();
@@ -568,7 +524,6 @@ export class RemoteHubController {
 				: "This session is not a hub: turn it on with /remote listen.",
 		);
 	}
-
 	/** Sends the owner's own words to a joined machine; its answer arrives into the machine's chat, live where it is open. */
 	send(name: string, text: string, idempotencyKey?: string): string {
 		const hub = this.requireHub(name);
@@ -579,13 +534,11 @@ export class RemoteHubController {
 		harnessLog.debug("link", "a message was sent to a machine", { machine: name, chars: text.length });
 		return id;
 	}
-
 	private assertChatAvailable(hub: RemoteHub, name: string, text: string): void {
 		if (this.hub !== hub || !hub.isConnected(name)) throw new Error(`${name} is not connected.`);
 		if (text.length === 0 || text.length > MAX_MESSAGE_CHARS)
 			throw new Error(`A message to ${name} is 1 to ${MAX_MESSAGE_CHARS} characters.`);
 	}
-
 	private claimChat(
 		hub: RemoteHub,
 		name: string,
@@ -604,7 +557,6 @@ export class RemoteHubController {
 		const replayId = this.outgoing.claim(name, claim, () => this.assertChatAvailable(hub, name, text));
 		return replayId === undefined ? { claim } : { replayId };
 	}
-
 	private sendRecordedChat(hub: RemoteHub, name: string, text: string, id: string, claim?: OutgoingChatClaim): void {
 		try {
 			hub.send(name, text, id);
@@ -630,7 +582,6 @@ export class RemoteHubController {
 			});
 		}
 	}
-
 	/**
 	 * Asks a joined machine on behalf of the orchestrator: a conversation turn that is a lane (`RemoteJobClient.ask`), so
 	 * the answer, or the machine going silent, offline or revoked, ends the lane and reaches the asking session through
@@ -666,7 +617,6 @@ export class RemoteHubController {
 		harnessLog.debug("link", "a conversation turn was placed on a machine", { machine: name, chars: text.length });
 		return placed.handle.jobId;
 	}
-
 	/** The machine's chat, as the bot chat shows any bot's: the owner's words as user messages, the machine's as replies. */
 	chat(name: string): AgentMessage[] {
 		return this.chats.read(name).map((entry): AgentMessage => {
@@ -692,7 +642,6 @@ export class RemoteHubController {
 			return message;
 		});
 	}
-
 	/**
 	 * A machine's answer: always chat. Only a final answer to a conversation turn the orchestrator placed ends that lane;
 	 * an interim one (`final` false) leaves it open for the answer that follows.
@@ -719,13 +668,11 @@ export class RemoteHubController {
 		// A replay may be completing the durable ask after the earlier chat append succeeded.
 		if (final !== false) transport.completeAsk(machineId, id, text);
 	}
-
 	/** Roster notifications are in-process signals and do not mutate the shared bot store. */
 	subscribe(listener: (change: BotTeamChange) => void): () => void {
 		this.listeners.add(listener);
 		return () => void this.listeners.delete(listener);
 	}
-
 	private notify(change: BotTeamChange): void {
 		for (const listener of this.listeners) {
 			try {
@@ -735,13 +682,11 @@ export class RemoteHubController {
 			}
 		}
 	}
-
 	private queuePreview(machine: string): void {
 		if (this.stopped) return;
 		this.pendingPreviews.add(machine);
 		this.flushPreviews();
 	}
-
 	private flushPreviews(): void {
 		if (this.stopped) return;
 		for (const machine of this.pendingPreviews) {
@@ -775,7 +720,6 @@ export class RemoteHubController {
 			}, 1_000);
 		}
 	}
-
 	private writeConfig(config: HubConfig): void {
 		const path = join(this.deps.agentDir, "remote", "hub.json");
 		const content = `${JSON.stringify(config, null, 1)}\n`;
@@ -787,17 +731,14 @@ export class RemoteHubController {
 		);
 	}
 }
-
 function readPort(config: HubConfig | undefined): number {
 	return config?.port ?? DEFAULT_PORT;
 }
-
 /** The plain words for a hub another session on this agent directory hosts. */
 export function hostedElsewhereText(owner: LinkHostOwner | undefined, then: string): string {
 	if (!owner) return "Another session on this machine is taking the hub; try again in a moment.";
 	return `The hub for this agent directory runs in ${hostDescription(owner)}; ${then}.`;
 }
-
 /** The hosting session in the owner's words; one whose process cannot be checked is said to be so. */
 export function hostDescription(owner: LinkHostOwner): string {
 	if (owner.away) return `the away daemon (process ${owner.pid})`;
@@ -805,5 +746,4 @@ export function hostDescription(owner: LinkHostOwner): string {
 	if (owner.standing === "unknown") return `a session whose process (${owner.pid}) could not be checked`;
 	return `another session on this machine (process ${owner.pid})`;
 }
-
 export type { HubMachineRecord };

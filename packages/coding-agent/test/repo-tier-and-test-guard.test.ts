@@ -2303,4 +2303,74 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			expect(classify(command), command).toEqual([]);
 		}
 	});
+
+	it("Round 28: enforces concrete for-items, printf -v/-i builtins without git tail, and quoted arith ops", () => {
+		const repoCwd = process.cwd();
+		const classify = (command: string, effectiveCwd = repoCwd) =>
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command },
+				cwd: effectiveCwd,
+				scopeCwd: repoCwd,
+				repoTier: "personal",
+			});
+		const classes = (command: string, effectiveCwd = repoCwd) =>
+			classify(command, effectiveCwd).map((op) => op.class);
+		const gitHookTail = "GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x";
+		const forcePush = "x[$(git push --force origin main)]";
+		const manyItems = Array.from({ length: 17 }, (_, i) => i).join(" ");
+
+		// Concrete for-loop item binding, nameref deref, delayed propagation, positional, >16 limit
+		expect(classes(`for a in 0 '${forcePush}'; do declare -i i; i=$a; done`)).toContain("git.publish");
+		expect(classes(`declare -i i; for i in 0 '${forcePush}'; do :; done`)).toContain("git.publish");
+		expect(classes(`declare -n r=a; for a in 0 '${forcePush}'; do declare -i i; i=$a; done`)).toContain(
+			"git.publish",
+		);
+		expect(classes(`declare -n r=a; for a in 0 '${forcePush}'; do declare -i i; i=$r; done`)).toContain(
+			"git.publish",
+		);
+		expect(classes(`b=0; for a in '${forcePush}' 0; do declare -i i; i=$b; b=$a; done`)).toContain("git.publish");
+		expect(classes("declare -i i; for i; do :; done")).toContain("settings.authority");
+		expect(classes(`for a in ${manyItems}; do :; done`)).toContain("settings.authority");
+		for (const command of [
+			`for a in '${forcePush}'; do :; done`,
+			`export GIT_CONFIG_COUNT=0; for a in; do GIT_CONFIG_COUNT=1; done; ${gitHookTail}`,
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+
+		// printf -v and -i value-assigning builtins (no trailing git)
+		expect(classes(`declare -i x; printf -v x %s '${forcePush}'`)).toContain("git.publish");
+		expect(classes(`declare -i x; printf -v x '${forcePush}'`)).toContain("git.publish");
+		expect(classes("declare -i x; printf -v x %s%s 'x[$(git push' ' --force origin main)]'")).toContain(
+			"git.publish",
+		);
+		for (const command of [
+			"declare -i x; printf -v x %b 1",
+			'declare -i x; printf -v "$U" %s 1',
+			"declare -i x; read x <<< 1",
+			"declare -i x; mapfile x <<< 1",
+			"declare -i x; getopts a x",
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+		for (const command of [
+			"declare -i x; printf -v x %s 1",
+			`export GIT_CONFIG_COUNT=0; declare -i x; printf -v x %s 1; ${gitHookTail}`,
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+
+		// Quoted/escaped arithmetic operator splicing
+		for (const command of [
+			`export GIT_CONFIG_COUNT=0; echo $(( GIT_CONFIG_COUNT +'+' )); ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; echo $(( GIT_CONFIG_COUNT +"+" )); ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; echo $(( GIT_CONFIG_COUNT +\\+ )); ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; echo $(( GIT_CONFIG_COUNT +"=" 1 )); ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; echo $(( GIT_CONFIG_COUNT +$'+' )); ${gitHookTail}`,
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+		expect(classify(`export GIT_CONFIG_COUNT=0; echo $(( 1 + '2' )); ${gitHookTail}`)).toEqual([]);
+	});
 });

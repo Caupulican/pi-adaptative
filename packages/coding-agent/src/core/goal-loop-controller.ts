@@ -19,6 +19,7 @@ import {
 	sameGoalExecution,
 	sameGoalInstance,
 } from "./objective-execution/current-objective-execution.ts";
+import type { DeliverySideEffects } from "./objective-execution/delivery-bundle.ts";
 import type { GoalLoopControllerDeps } from "./orchestration/session-contracts.ts";
 
 export function goalBudgetExhaustion(state: GoalState): string | undefined {
@@ -111,12 +112,20 @@ export class GoalLoopController {
 			typeof maxWallClockMinutes === "number" && maxWallClockMinutes > 0 ? maxWallClockMinutes * 60_000 : undefined;
 		let turnsSubmitted = 0;
 		let strikes = 0;
+		let recoveryReceipt: DeliverySideEffects | undefined;
+		let recoveryGoalId: string | undefined;
 		const empty = createEmptyPassRunawayTracker(this.deps.onEmptyContinuationRunaway);
 		const snapshot = () => this.deps.getGoalRuntimeSnapshot({ maxStallTurns });
 		const stop = (
 			stopReason: GoalContinuationLoopStopReason,
 			finalSnapshot = snapshot(),
-		): GoalContinuationLoopResult => ({ turnsSubmitted, stopReason, finalSnapshot });
+		): GoalContinuationLoopResult => ({
+			turnsSubmitted,
+			stopReason,
+			finalSnapshot,
+			...(recoveryReceipt ? { deliveryRecoveryReceipt: recoveryReceipt } : {}),
+			...(recoveryGoalId ? { deliveryRecoveryGoalId: recoveryGoalId } : {}),
+		});
 		const exhausted = (goal: GoalState) => {
 			const reason = goalBudgetExhaustion(goal);
 			if (reason) this.deps.markGoalBudgetLimited(reason);
@@ -143,6 +152,10 @@ export class GoalLoopController {
 				throw error;
 			}
 			if (pass.submitted) turnsSubmitted++;
+			if (pass.deliveryRecoveryReceipt) {
+				recoveryReceipt = pass.deliveryRecoveryReceipt;
+				recoveryGoalId = pass.deliveryRecoveryGoalId ?? goal.goalId;
+			}
 			if (pass.stopReason === "session_disposed") return stop(pass.stopReason, pass.snapshot);
 			// Only the live generation may be stopped, charged for a failure or sent through recovery.
 			let after = snapshot();

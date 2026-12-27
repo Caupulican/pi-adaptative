@@ -56,8 +56,8 @@ import {
 	peelEnvPrefix,
 	poisonShellWalkState,
 	posixShellInlineScript,
-	runMapfileCallback,
 	type ShellWalkState,
+	shellWalkStatesEqual,
 	type WordExpansionHooks,
 	walkShellLoop,
 } from "./repo-tier-shell-decl.ts";
@@ -757,6 +757,34 @@ function classifyEffectiveCommand(
 	}
 	if (hop === 16 && cur.length > 0) failUnclassified();
 	return ops;
+}
+function runMapfileCallback(
+	cb: ExpandedShellArg | undefined,
+	ts: ShellWalkState,
+	t: Set<string> | undefined,
+	why: string | undefined,
+	classify: (cmd: string, state: ShellWalkState) => EdgeOperation[] | undefined,
+	ops: EdgeOperation[],
+	canContinue: () => boolean,
+): void {
+	const cbCmd = cb && !cb.unresolved && !why ? `${cb.value} "$?" "$?"` : (cb?.value ?? "mapfile");
+	let err = !cb || cb.unresolved || why ? (why ?? "mapfile callback is unresolved") : undefined;
+	for (let pass = 0; !err && pass < 8; pass++) {
+		const next = cloneShellWalkState(ts);
+		const cbOps = canContinue() ? classify(cbCmd, next) : undefined;
+		if (cbOps) ops.push(...cbOps);
+		if (!canContinue()) err = "mapfile callback budget exceeded";
+		else if (!cbOps) err = "mapfile callback could not be classified";
+		else {
+			const merged = mergeShellWalkStates(ts, next, t);
+			if (shellWalkStatesEqual(ts, merged)) return;
+			assignShellWalkState(ts, merged);
+		}
+	}
+	poisonShellWalkState(ts, t);
+	[ts.cwd, ts.physical, ts.allexport] = [UNKNOWN_CWD, "unknown", "unknown"];
+	const reason = `${err ?? "mapfile callback did not converge"} (Tier 1)`;
+	ops.push({ class: "settings.authority", operation: cbCmd, reason });
 }
 function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: number): EdgeOperation[] | undefined {
 	if (d > MAX_SHELL_COMPOUND_DEPTH) return [ungrantable(cmd, "nested depth exceeded (Tier 1)")];

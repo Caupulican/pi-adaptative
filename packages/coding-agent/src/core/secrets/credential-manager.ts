@@ -14,7 +14,6 @@ const MAX_PROFILE_CHARS = 96;
 const MAX_DESCRIPTION_CHARS = 256;
 const MAX_PROJECT_BINDINGS = 64;
 const MAX_SESSION_KEY_BYTES = 16 * 1024;
-
 export type CredentialManagerErrorCode =
 	| "ambiguous_project_binding"
 	| "invalid_description"
@@ -26,71 +25,57 @@ export type CredentialManagerErrorCode =
 	| "profile_exists"
 	| "profile_not_found"
 	| "project_not_bound";
-
 export class CredentialManagerError extends Error {
 	readonly code: CredentialManagerErrorCode;
-
 	constructor(code: CredentialManagerErrorCode, message: string) {
 		super(message);
 		this.name = "CredentialManagerError";
 		this.code = code;
 	}
 }
-
 export type CredentialStorageErrorCode =
 	| "malformed_provider_data"
 	| "not_connected"
 	| "profile_not_found"
 	| "provider_command_failed"
 	| "provider_unavailable";
-
 export class CredentialStorageError extends Error {
 	readonly code: CredentialStorageErrorCode;
-
 	constructor(code: CredentialStorageErrorCode, message: string) {
 		super(message);
 		this.name = "CredentialStorageError";
 		this.code = code;
 	}
 }
-
 export interface CredentialProjectIdentity {
 	key: string;
 	root: string;
 	label: string;
 	portable: boolean;
 }
-
 export type CredentialProjectResolver = (cwd: string) => Promise<CredentialProjectIdentity>;
-
 export interface CredentialVariable {
 	name: string;
 	value: string;
 }
-
 export interface CredentialProfileRecord {
 	profile: string;
 	description?: string;
 	variables: CredentialVariable[];
 	projectKeys: string[];
 }
-
 export interface StoredCredentialProfileSummary {
 	profile: string;
 	description?: string;
 	variableNames: string[];
 	projectKeys: string[];
 }
-
 export type CredentialStorageProvider = "bitwarden_password_manager" | "bitwarden_secrets_manager";
-
 export interface MachineCredentialSession {
 	provider: CredentialStorageProvider;
 	sessionKey: string;
 }
-
 export type MachineCredentialSessionResolver = (signal?: AbortSignal) => Promise<MachineCredentialSession | undefined>;
-
 export interface CredentialProfileStorage {
 	connect(sessionKey: string, signal?: AbortSignal, provider?: CredentialStorageProvider): Promise<void>;
 	refresh?(signal?: AbortSignal): Promise<void>;
@@ -100,21 +85,18 @@ export interface CredentialProfileStorage {
 	deleteProfile(profile: string, signal?: AbortSignal): Promise<void>;
 	lock(): void;
 }
-
 export interface CredentialProfileSummary {
 	profile: string;
 	description?: string;
 	variableNames: string[];
 	boundToCurrentProject: boolean;
 }
-
 export interface CredentialActivationResult {
 	status: "activated";
 	profile: string;
 	variableNames: string[];
 	project: string;
 }
-
 export interface CredentialMutationResult {
 	status: "bound" | "removed" | "stored";
 	profile: string;
@@ -122,12 +104,10 @@ export interface CredentialMutationResult {
 	project?: string;
 	portable?: boolean;
 }
-
 export interface CredentialConnectionStatus {
 	connected: boolean;
 	sessionAvailable: boolean;
 }
-
 export interface CredentialManagerOptions {
 	storage: CredentialProfileStorage;
 	resolveProject: CredentialProjectResolver;
@@ -135,13 +115,11 @@ export interface CredentialManagerOptions {
 	resolveMachineSession?: MachineCredentialSessionResolver;
 	onEnvironmentChanged?: () => void;
 }
-
 interface ActiveCredentialEnvironment {
 	profile: string;
 	root: string;
 	values: Record<string, string>;
 }
-
 export function validateCredentialProfileName(profile: string): string {
 	if (!PROFILE_PATTERN.test(profile) || profile.length > MAX_PROFILE_CHARS) {
 		throw new CredentialManagerError(
@@ -151,7 +129,6 @@ export function validateCredentialProfileName(profile: string): string {
 	}
 	return profile;
 }
-
 export function validateCredentialDescription(description: string | undefined): string | undefined {
 	if (description === undefined) return undefined;
 	if (
@@ -167,7 +144,6 @@ export function validateCredentialDescription(description: string | undefined): 
 	}
 	return description;
 }
-
 function validateProjectIdentity(identity: CredentialProjectIdentity): CredentialProjectIdentity {
 	if (
 		!PROJECT_KEY_PATTERN.test(identity.key) ||
@@ -180,7 +156,6 @@ function validateProjectIdentity(identity: CredentialProjectIdentity): Credentia
 	}
 	return { ...identity, root: canonicalizeExistingPath(identity.root) };
 }
-
 export function validateCredentialProfileRecord(record: CredentialProfileRecord): CredentialProfileRecord {
 	validateCredentialProfileName(record.profile);
 	validateCredentialDescription(record.description);
@@ -216,7 +191,6 @@ export function validateCredentialProfileRecord(record: CredentialProfileRecord)
 	}
 	return record;
 }
-
 /** Optional discovery skips invalid candidates. Explicit setup reports the same validation failure. */
 export function validSessionKey(value: string | undefined): string | undefined {
 	return value !== undefined &&
@@ -226,14 +200,12 @@ export function validSessionKey(value: string | undefined): string | undefined {
 		? value
 		: undefined;
 }
-
 function validateSessionKey(sessionKey: string): string {
 	if (!validSessionKey(sessionKey)) {
 		throw new CredentialManagerError("invalid_session_key", "The Bitwarden session key is invalid.");
 	}
 	return sessionKey;
 }
-
 function canonicalizeExistingPath(path: string): string {
 	const absolute = resolve(path);
 	try {
@@ -242,11 +214,9 @@ function canonicalizeExistingPath(path: string): string {
 		return absolute;
 	}
 }
-
 function cloneEnvironment(values: Record<string, string>): Record<string, string> {
 	return Object.fromEntries(Object.entries(values));
 }
-
 /** Canonical exact-value replacement for host-known credentials shared with standalone adapters. */
 export function createCredentialTextRedactor(values: Iterable<string>): (text: string) => string {
 	const uniqueValues = [...new Set([...values].filter((value) => value.length > 0))].sort(
@@ -258,11 +228,9 @@ export function createCredentialTextRedactor(values: Iterable<string>): (text: s
 		return redacted;
 	};
 }
-
 export function redactCredentialValues(text: string, values: Iterable<string>): string {
 	return createCredentialTextRedactor(values)(text);
 }
-
 function requireProfile(
 	summaries: readonly StoredCredentialProfileSummary[],
 	profile: string,
@@ -271,7 +239,6 @@ function requireProfile(
 	if (!summary) throw new CredentialManagerError("profile_not_found", "Credential profile was not found.");
 	return summary;
 }
-
 function assertProjectBinding(profile: { projectKeys: string[] }, identity: CredentialProjectIdentity): void {
 	if (!profile.projectKeys.includes(identity.key)) {
 		throw new CredentialManagerError(
@@ -280,7 +247,6 @@ function assertProjectBinding(profile: { projectKeys: string[] }, identity: Cred
 		);
 	}
 }
-
 export class CredentialManager {
 	private readonly storage: CredentialProfileStorage;
 	private readonly resolveProject: CredentialProjectResolver;
@@ -295,7 +261,6 @@ export class CredentialManager {
 	private connectionPromise: Promise<void> | undefined;
 	private connectionGeneration = 0;
 	private connected = false;
-
 	constructor(options: CredentialManagerOptions) {
 		this.storage = options.storage;
 		this.resolveProject = options.resolveProject;
@@ -308,7 +273,6 @@ export class CredentialManager {
 		this.sessionKeyForRedaction = this.pendingSessionKey;
 		this.rebuildSensitiveValues();
 	}
-
 	get status(): CredentialConnectionStatus {
 		return {
 			connected: this.connected,
@@ -316,7 +280,6 @@ export class CredentialManager {
 				this.connected || Boolean(this.pendingSessionKey) || this.resolveMachineSession !== undefined,
 		};
 	}
-
 	async connect(sessionKey: string, signal?: AbortSignal): Promise<void> {
 		const previousConnection = this.connectionPromise;
 		this.connectionGeneration++;
@@ -339,12 +302,10 @@ export class CredentialManager {
 			privateSessionKey = "";
 		}
 	}
-
 	async ensureAvailable(signal?: AbortSignal): Promise<CredentialConnectionStatus> {
 		await this.ensureConnected(signal);
 		return this.status;
 	}
-
 	async listForProject(cwd: string, signal?: AbortSignal): Promise<CredentialProfileSummary[]> {
 		const { generation, identity, summaries } = await this.projectProfiles(cwd, signal);
 		this.assertAccessGeneration(generation);
@@ -355,7 +316,6 @@ export class CredentialManager {
 			boundToCurrentProject: summary.projectKeys.includes(identity.key),
 		}));
 	}
-
 	async activateForProject(cwd: string, profile?: string, signal?: AbortSignal): Promise<CredentialActivationResult> {
 		const { generation, identity, summaries } = await this.projectProfiles(cwd, signal);
 		this.assertAccessGeneration(generation);
@@ -379,7 +339,6 @@ export class CredentialManager {
 			}
 			selected = candidates[0];
 		}
-
 		const record = await this.readProfile(selected.profile, signal);
 		this.assertAccessGeneration(generation);
 		assertProjectBinding(record, identity);
@@ -391,7 +350,6 @@ export class CredentialManager {
 			project: identity.label,
 		};
 	}
-
 	async storeForProject(
 		cwd: string,
 		input: { profile: string; description?: string; dotenv: string },
@@ -404,7 +362,6 @@ export class CredentialManager {
 			signal,
 		);
 	}
-
 	async prepareForMigration(
 		cwd: string,
 		input: { profile: string; replaceExisting?: boolean },
@@ -413,7 +370,6 @@ export class CredentialManager {
 		const { generation } = await this.prepareStore(cwd, input, "preflight", signal);
 		this.assertAccessGeneration(generation);
 	}
-
 	private async prepareStore(
 		cwd: string,
 		input: { profile: string; replaceExisting?: boolean; description?: string },
@@ -434,7 +390,6 @@ export class CredentialManager {
 		}
 		return { generation, profile, description, identity, existing };
 	}
-
 	async storeVariablesForProject(
 		cwd: string,
 		input: { profile: string; description?: string; variables: CredentialVariable[]; replaceExisting?: boolean },
@@ -454,7 +409,6 @@ export class CredentialManager {
 		};
 		return this.writeProjectProfile("stored", generation, identity, profile, record, signal);
 	}
-
 	async bindProfileToProject(cwd: string, profile: string, signal?: AbortSignal): Promise<CredentialMutationResult> {
 		await this.ensureConnected(signal);
 		const { generation } = this.beginMutation({ profile });
@@ -465,11 +419,9 @@ export class CredentialManager {
 		this.assertAccessGeneration(generation);
 		return this.writeProjectProfile("bound", generation, identity, profile, record, signal);
 	}
-
 	private async readProfile(profile: string, signal?: AbortSignal): Promise<CredentialProfileRecord> {
 		return validateCredentialProfileRecord(await this.storage.readProfile(profile, signal));
 	}
-
 	private async writeProjectProfile(
 		status: "stored" | "bound",
 		generation: number,
@@ -492,7 +444,6 @@ export class CredentialManager {
 			portable: identity.portable,
 		};
 	}
-
 	async removeProfile(profile: string, signal?: AbortSignal): Promise<CredentialMutationResult> {
 		await this.ensureConnected(signal);
 		const { generation } = this.beginMutation({ profile });
@@ -512,14 +463,12 @@ export class CredentialManager {
 		if (removedActiveEnvironment) this.onEnvironmentChanged();
 		return { status: "removed", profile, variableNames: [...summary.variableNames] };
 	}
-
 	getEnvironmentForCwd(cwd: string): Record<string, string> | undefined {
 		const target = resolve(cwd);
 		const direct = this.findActiveEnvironment(target);
 		const selected = direct ?? this.findActiveEnvironment(canonicalizeExistingPath(target));
 		return selected ? cloneEnvironment(selected.values) : undefined;
 	}
-
 	private findActiveEnvironment(target: string): ActiveCredentialEnvironment | undefined {
 		let selected: ActiveCredentialEnvironment | undefined;
 		for (const active of this.activeEnvironments.values()) {
@@ -528,15 +477,12 @@ export class CredentialManager {
 		}
 		return selected;
 	}
-
 	hasEnvironmentForCwd(cwd: string): boolean {
 		return this.getEnvironmentForCwd(cwd) !== undefined;
 	}
-
 	redactSensitiveText(text: string, additionalValues: readonly string[] = []): string {
 		return redactCredentialValues(text, [...this.sensitiveValues, ...additionalValues]);
 	}
-
 	createSensitiveTextRedactor(additionalValues: readonly string[] = []): (text: string) => string {
 		const key = JSON.stringify(additionalValues);
 		const cached = this.textRedactors.get(key);
@@ -550,7 +496,6 @@ export class CredentialManager {
 		this.textRedactors.set(key, redact);
 		return redact;
 	}
-
 	lock(): void {
 		const hadActiveEnvironment = this.activeEnvironments.size > 0;
 		this.connectionGeneration++;
@@ -565,7 +510,6 @@ export class CredentialManager {
 		this.sensitiveValues.clear();
 		if (hadActiveEnvironment) this.onEnvironmentChanged();
 	}
-
 	private async ensureConnected(signal?: AbortSignal): Promise<void> {
 		if (this.connected) return;
 		if (this.connectionPromise) return this.connectionPromise;
@@ -627,7 +571,6 @@ export class CredentialManager {
 			if (this.connectionPromise === connectionPromise) this.connectionPromise = undefined;
 		}
 	}
-
 	private assertAccessGeneration(generation: number): void {
 		if (generation === this.connectionGeneration && this.connected) return;
 		throw new CredentialManagerError(
@@ -635,13 +578,11 @@ export class CredentialManager {
 			"Bitwarden credential access was cancelled when the owner locked credentials.",
 		);
 	}
-
 	private beginMutation(input: { profile: string }) {
 		const generation = this.connectionGeneration;
 		this.assertAccessGeneration(generation);
 		return { generation, profile: validateCredentialProfileName(input.profile) };
 	}
-
 	private async projectProfiles(cwd: string, signal?: AbortSignal, generation?: number) {
 		// Reads refresh before selection. A mutation arrives with its already validated connection.
 		if (generation === undefined) {
@@ -657,14 +598,12 @@ export class CredentialManager {
 		this.assertAccessGeneration(generation);
 		return { generation, identity, summaries };
 	}
-
 	private activate(root: string, record: CredentialProfileRecord): void {
 		const values = Object.fromEntries(record.variables.map((variable) => [variable.name, variable.value]));
 		this.activeEnvironments.set(resolve(root), { profile: record.profile, root: resolve(root), values });
 		this.rebuildSensitiveValues();
 		this.onEnvironmentChanged();
 	}
-
 	private rebuildSensitiveValues(): void {
 		this.textRedactors.clear();
 		this.sensitiveValues.clear();

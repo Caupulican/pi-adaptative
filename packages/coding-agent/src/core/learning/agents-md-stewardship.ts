@@ -34,7 +34,6 @@ import { isPlainRecord } from "../util/value-guards.ts";
 
 export type AgentsMdScope = "global" | "project";
 export type StewardshipLayer = "code_guard" | "skill" | "project_agents_md" | "global_agents_md" | "none";
-
 export interface AgentsMdBudgetPolicy {
 	readonly maxLines: number;
 	readonly maxBytes: number;
@@ -42,7 +41,6 @@ export interface AgentsMdBudgetPolicy {
 	readonly overrideWindowDays: number;
 	readonly rejectionCooldownDays: number;
 }
-
 export const DEFAULT_AGENTS_MD_BUDGET_POLICY: AgentsMdBudgetPolicy = Object.freeze({
 	maxLines: DEFAULT_LEARNING_POLICY_AGENTS_MD_MAX_LINES,
 	maxBytes: DEFAULT_LEARNING_POLICY_AGENTS_MD_MAX_BYTES,
@@ -50,7 +48,6 @@ export const DEFAULT_AGENTS_MD_BUDGET_POLICY: AgentsMdBudgetPolicy = Object.free
 	overrideWindowDays: DEFAULT_LEARNING_POLICY_AGENTS_MD_OVERRIDE_WINDOW_DAYS,
 	rejectionCooldownDays: DEFAULT_LEARNING_POLICY_AGENTS_MD_REJECTION_COOLDOWN_DAYS,
 });
-
 export interface StewardshipLessonInput {
 	readonly ruleKey: string;
 	readonly summary: string;
@@ -62,18 +59,15 @@ export interface StewardshipLessonInput {
 	readonly recurringSessions?: number;
 	readonly recurringRepos?: number;
 }
-
 export interface StewardshipRouteDecision {
 	readonly layer: StewardshipLayer;
 	readonly reason: string;
 }
-
 export type AgentsMdTriggerKind =
 	| "code_superseded_prune"
 	| "override_decay_prune"
 	| "budget_trim"
 	| "recurring_addition";
-
 export interface AgentsMdProposalItem {
 	readonly ruleKey: string;
 	readonly trigger: AgentsMdTriggerKind;
@@ -83,12 +77,10 @@ export interface AgentsMdProposalItem {
 	readonly endLine?: number;
 	readonly replacementText?: string;
 }
-
 export interface AgentsMdTextStats {
 	readonly lines: number;
 	readonly bytes: number;
 }
-
 export interface AgentsMdStewardshipProposal {
 	readonly v: 1;
 	readonly proposalOnly: true;
@@ -106,31 +98,26 @@ export interface AgentsMdStewardshipProposal {
 	readonly evidenceCount: number;
 	readonly createdAt: string;
 }
-
 export interface AgentsMdRuleOverrideRecord {
 	readonly ruleKey: string;
 	readonly cwd: string;
 	readonly reason: string;
 	readonly recordedAt: string;
 }
-
 export interface AgentsMdSuppressionRecord {
 	readonly ruleKey: string;
 	readonly suppressedUntil: string;
 	readonly rejectedAt: string;
 }
-
 interface StewardshipStoreState {
 	v: 1;
 	overrides: AgentsMdRuleOverrideRecord[];
 	suppressions: Record<string, AgentsMdSuppressionRecord>;
 	pendingByTarget: Record<string, AgentsMdStewardshipProposal>;
 }
-
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const MAX_OVERRIDE_RECORDS = 200;
 const DIFF_CONTEXT_LINES = 2;
-
 export function budgetPolicyFromLearningSettings(
 	settings?: Partial<
 		Pick<
@@ -153,18 +140,15 @@ export function budgetPolicyFromLearningSettings(
 			settings?.agentsMdRejectionCooldownDays ?? DEFAULT_AGENTS_MD_BUDGET_POLICY.rejectionCooldownDays,
 	};
 }
-
 export function measureAgentsMdText(content: string): AgentsMdTextStats {
 	const normalized = normalizeLineEndings(content);
 	if (!normalized) return { lines: 0, bytes: 0 };
 	const lines = normalized.endsWith("\n") ? normalized.slice(0, -1).split("\n").length : normalized.split("\n").length;
 	return { lines, bytes: Buffer.byteLength(normalized, "utf8") };
 }
-
 function normalizeLineEndings(content: string): string {
 	return content.replace(/\r\n/g, "\n");
 }
-
 export function normalizeStewardshipRuleKey(raw: string): string {
 	return raw
 		.trim()
@@ -173,7 +157,6 @@ export function normalizeStewardshipRuleKey(raw: string): string {
 		.replace(/^-+|-+$/g, "")
 		.slice(0, 80);
 }
-
 /**
  * Route a recurring lesson to the lowest authoritative layer first:
  * (1) code/config guard -> (2) skill -> (3) project AGENTS.md -> (4) global AGENTS.md.
@@ -210,7 +193,6 @@ export function routeStewardshipLesson(input: StewardshipLessonInput): Stewardsh
 		reason: "cross-repository standing preference or voice belongs in <agentDir>/AGENTS.md",
 	};
 }
-
 interface MarkdownBlock {
 	readonly startLine: number; // 1-based inclusive
 	readonly endLine: number; // 1-based inclusive
@@ -218,7 +200,6 @@ interface MarkdownBlock {
 	readonly text: string;
 	readonly isHeading: boolean;
 }
-
 function parseMarkdownBlocks(content: string): MarkdownBlock[] {
 	const normalized = normalizeLineEndings(content);
 	if (!normalized.trim()) return [];
@@ -251,12 +232,10 @@ function parseMarkdownBlocks(content: string): MarkdownBlock[] {
 	}
 	return blocks;
 }
-
 const REPO_TIER_PROSE_RE =
 	/\b(?:two[- ]tier\s+approval|tier\s*1\b[\s\S]{0,160}\btier\s*2|repo-tiers\.json|always[- ]gate[\s\S]{0,120}auto[- ]execut)/i;
 const TEST_GUARD_PROSE_RE =
 	/\b(?:local\s+test(?:s|\s+execution)\s+(?:is|are)\s+on[- ]demand\s+only|do\s+not\s+run\s+tests\s+locally\s+unless)\b/i;
-
 /**
  * Dynamically detect prose blocks in `AGENTS.md` that duplicate guards already enforced in code/config
  * for this user (`repo-tiers.json` / `edge.repoTier`, active `OwnerForbiddenPractice` guards).
@@ -276,7 +255,6 @@ export function detectCodeSupersededSections(input: {
 	const blocks = parseMarkdownBlocks(input.content).filter((b) => !b.isHeading);
 	const items: AgentsMdProposalItem[] = [];
 	const testGuardBlocks: MarkdownBlock[] = [];
-
 	for (const block of blocks) {
 		if (hasRepoTierGuard && REPO_TIER_PROSE_RE.test(block.text)) {
 			items.push({
@@ -300,7 +278,6 @@ export function detectCodeSupersededSections(input: {
 			testGuardBlocks.push(block);
 		}
 	}
-
 	if (testGuardBlocks.length > 0 && externalTestGuard) {
 		for (const [idx, block] of testGuardBlocks.entries()) {
 			items.push({
@@ -328,7 +305,6 @@ export function detectCodeSupersededSections(input: {
 	}
 	return items;
 }
-
 /**
  * Detect rules overridden frequently enough within the rolling window (`>= threshold`) that they should be
  * relaxed or removed rather than causing recurring RULE CONFLICT friction.
@@ -373,9 +349,7 @@ export function detectOverrideDecayPrunes(input: {
 	}
 	return items;
 }
-
 const WORKFLOW_PROSE_RE = /\b(?:workflow|step\s+1|checklist|procedure|how\s+to|runbook)\b/i;
-
 function selectBudgetTrimBlock(
 	blocks: readonly MarkdownBlock[],
 	excludedRanges: ReadonlySet<string>,
@@ -399,7 +373,6 @@ function selectBudgetTrimBlock(
 		summary: "1-in, 1-out budget trim: retire trailing rule block to stay within AGENTS.md line/byte cap",
 	};
 }
-
 function applyBlockEdits(content: string, edits: readonly AgentsMdProposalItem[]): string {
 	const normalized = normalizeLineEndings(content);
 	const lines =
@@ -429,7 +402,6 @@ function applyBlockEdits(content: string, edits: readonly AgentsMdProposalItem[]
 	while (compact.length > 0 && compact.at(-1)?.trim() === "") compact.pop();
 	return compact.length === 0 ? "" : `${compact.join("\n")}\n`;
 }
-
 /** Build a standard unified diff between `before` and `after`. */
 export function buildUnifiedDiff(targetLabel: string, before: string, after: string): string {
 	const oldLines =
@@ -438,7 +410,6 @@ export function buildUnifiedDiff(targetLabel: string, before: string, after: str
 		normalizeLineEndings(after) === "" ? [] : normalizeLineEndings(after).replace(/\n$/, "").split("\n");
 	const ops = computeLineDiff(oldLines, newLines);
 	if (ops.every((op) => op.type === "equal")) return "";
-
 	const header = [`--- a/${targetLabel}`, `+++ b/${targetLabel}`];
 	const changeIndices = ops.map((op, i) => (op.type === "equal" ? -1 : i)).filter((i) => i >= 0);
 	const hunks: Array<{ start: number; end: number }> = [];
@@ -468,9 +439,7 @@ export function buildUnifiedDiff(targetLabel: string, before: string, after: str
 	}
 	return `${header.join("\n")}\n`;
 }
-
 type DiffOp = { type: "equal" | "delete" | "insert"; line: string };
-
 function computeLineDiff(a: readonly string[], b: readonly string[]): DiffOp[] {
 	const n = a.length;
 	const m = b.length;
@@ -500,7 +469,6 @@ function computeLineDiff(a: readonly string[], b: readonly string[]): DiffOp[] {
 	while (j < m) out.push({ type: "insert", line: b[j++]! });
 	return out;
 }
-
 /**
  * Evaluate all three triggers + optional recurring additions and produce at most ONE batched
  * proposal with an exact unified diff, enforcing cooldown suppression and 1-in/1-out budgets.
@@ -527,7 +495,6 @@ export function buildBatchedAgentsMdProposal(input: {
 		const until = Date.parse(entry.suppressedUntil);
 		return Number.isFinite(until) && until > nowMs;
 	};
-
 	const heldAdditions: Array<{ ruleKey: string; reason: string }> = [];
 	const selected: AgentsMdProposalItem[] = [
 		...detectCodeSupersededSections({
@@ -544,7 +511,6 @@ export function buildBatchedAgentsMdProposal(input: {
 			nowMs,
 		}),
 	].filter((item) => !isSuppressed(item.ruleKey));
-
 	// Deduplicate overlapping line ranges.
 	const seenRanges = new Set<string>();
 	const items: AgentsMdProposalItem[] = [];
@@ -554,7 +520,6 @@ export function buildBatchedAgentsMdProposal(input: {
 		seenRanges.add(rangeKey);
 		items.push(item);
 	}
-
 	const expectedLayer: StewardshipLayer = input.scope === "global" ? "global_agents_md" : "project_agents_md";
 	for (const addition of input.additions ?? []) {
 		if (isSuppressed(addition.ruleKey)) {
@@ -575,9 +540,7 @@ export function buildBatchedAgentsMdProposal(input: {
 			replacementText: body,
 		});
 	}
-
 	if (items.length === 0) return { heldAdditions };
-
 	// Enforce hard line/byte budget (1-in, 1-out or trim to fit).
 	let candidateContent = applyBlockEdits(input.currentContent, items);
 	let stats = measureAgentsMdText(candidateContent);
@@ -601,7 +564,6 @@ export function buildBatchedAgentsMdProposal(input: {
 		candidateContent = applyBlockEdits(input.currentContent, items);
 		stats = measureAgentsMdText(candidateContent);
 	}
-
 	// If still over budget even after trims and there were additions, hold the additions rather than exceeding budget.
 	if (stats.lines > budget.maxLines || stats.bytes > budget.maxBytes) {
 		for (let i = items.length - 1; i >= 0; i--) {
@@ -616,11 +578,9 @@ export function buildBatchedAgentsMdProposal(input: {
 		candidateContent = applyBlockEdits(input.currentContent, items);
 		stats = measureAgentsMdText(candidateContent);
 	}
-
 	const before = normalizeLineEndings(input.currentContent);
 	const unifiedDiff = buildUnifiedDiff(nodePath.basename(input.targetPath) || "AGENTS.md", before, candidateContent);
 	if (!unifiedDiff) return { heldAdditions };
-
 	const beforeStats = measureAgentsMdText(before);
 	const evidenceCount = items.reduce((sum, item) => sum + item.evidenceCount, 0);
 	const id = `agents-${sha256Hex(`${input.targetPath}\n${unifiedDiff}`).slice(0, 10)}`;
@@ -645,7 +605,6 @@ export function buildBatchedAgentsMdProposal(input: {
 		},
 	};
 }
-
 /** Format a single concise owner review summary with evidence count, budget delta, and exact unified diff. */
 export function formatAgentsMdStewardshipProposal(proposal: AgentsMdStewardshipProposal): string {
 	const sign = (n: number) => (n > 0 ? `+${n}` : `${n}`);
@@ -662,11 +621,9 @@ export function formatAgentsMdStewardshipProposal(proposal: AgentsMdStewardshipP
 		`Apply with \`/learn apply ${proposal.id}\` or dismiss with \`/learn reject ${proposal.id}\`.`,
 	].join("\n");
 }
-
 function defaultStoreState(): StewardshipStoreState {
 	return { v: 1, overrides: [], suppressions: {}, pendingByTarget: {} };
 }
-
 function readStoreState(filePath: string): StewardshipStoreState {
 	if (!existsSync(filePath)) return defaultStoreState();
 	try {
@@ -686,22 +643,17 @@ function readStoreState(filePath: string): StewardshipStoreState {
 		return defaultStoreState();
 	}
 }
-
 export class AgentsMdStewardshipStore {
 	readonly filePath: string;
-
 	constructor(agentDir: string) {
 		this.filePath = stateFile(agentDir, "learning", "agents-md-stewardship");
 	}
-
 	read(): StewardshipStoreState {
 		return readStoreState(this.filePath);
 	}
-
 	listPending(): AgentsMdStewardshipProposal[] {
 		return Object.values(this.read().pendingByTarget);
 	}
-
 	findPending(idOrScope?: string): AgentsMdStewardshipProposal | undefined {
 		const pending = this.listPending();
 		if (pending.length === 0) return undefined;
@@ -709,7 +661,6 @@ export class AgentsMdStewardshipStore {
 		const query = idOrScope.trim();
 		return pending.find((p) => p.id === query || p.scope === query);
 	}
-
 	savePending(proposal: AgentsMdStewardshipProposal): void {
 		withFileLockSync(this.filePath, () => {
 			const state = readStoreState(this.filePath);
@@ -717,7 +668,6 @@ export class AgentsMdStewardshipStore {
 			writeFileAtomicSync(this.filePath, `${JSON.stringify(state, null, 2)}\n`);
 		});
 	}
-
 	clearPending(proposalId: string): AgentsMdStewardshipProposal | undefined {
 		return withFileLockSync(this.filePath, () => {
 			const state = readStoreState(this.filePath);
@@ -731,7 +681,6 @@ export class AgentsMdStewardshipStore {
 			return undefined;
 		});
 	}
-
 	recordOverride(
 		record: AgentsMdRuleOverrideRecord,
 		windowDays = DEFAULT_LEARNING_POLICY_AGENTS_MD_OVERRIDE_WINDOW_DAYS,
@@ -751,7 +700,6 @@ export class AgentsMdStewardshipStore {
 			writeFileAtomicSync(this.filePath, `${JSON.stringify(state, null, 2)}\n`);
 		});
 	}
-
 	recordRejections(ruleKeys: readonly string[], cooldownDays: number, nowMs = Date.now()): void {
 		const suppressedUntil = new Date(nowMs + cooldownDays * DAY_MS).toISOString();
 		const rejectedAt = new Date(nowMs).toISOString();
@@ -766,7 +714,6 @@ export class AgentsMdStewardshipStore {
 		});
 	}
 }
-
 /** Resolve symlinks so atomic writes update the backing file while preserving the symlink itself. */
 export function resolveSymlinkSafeWriteTarget(targetPath: string): string {
 	try {
@@ -782,7 +729,6 @@ export function resolveSymlinkSafeWriteTarget(targetPath: string): string {
 		return targetPath;
 	}
 }
-
 export function applyApprovedAgentsMdProposal(input: {
 	agentDir: string;
 	proposalId: string;
@@ -811,7 +757,6 @@ export function applyApprovedAgentsMdProposal(input: {
 		preservedSymlink,
 	};
 }
-
 export function rejectAgentsMdProposal(input: {
 	agentDir: string;
 	proposalId: string;
@@ -832,7 +777,6 @@ export function rejectAgentsMdProposal(input: {
 		reason: `rejected ${cleared.id}; suppressed ${cleared.items.length} rule(s) for ${cooldownDays}d`,
 	};
 }
-
 /** Record an owner `RULE CONFLICT` or explicit rule override for rolling override-decay analysis. */
 export function recordAgentsMdRuleOverride(input: {
 	agentDir: string;
@@ -855,7 +799,6 @@ export function recordAgentsMdRuleOverride(input: {
 		nowMs,
 	);
 }
-
 function readOptionalAgentsFile(filePath: string): string | undefined {
 	if (!existsSync(filePath)) return undefined;
 	try {
@@ -864,7 +807,6 @@ function readOptionalAgentsFile(filePath: string): string | undefined {
 		return undefined;
 	}
 }
-
 /**
  * Evaluate and persist at most ONE batched `AGENTS.md` stewardship proposal across standard paths
  * (`<agentDir>/AGENTS.md` and `<cwd>/AGENTS.md`) using active guards, override history, and budget caps.
@@ -890,7 +832,6 @@ export function reviewAgentsMdStewardship(input: {
 		input.cwd && nodePath.resolve(input.cwd) !== nodePath.resolve(input.agentDir)
 			? nodePath.join(input.cwd, "AGENTS.md")
 			: undefined;
-
 	const additions = input.additions ?? [];
 	const candidates: Array<{ scope: AgentsMdScope; targetPath: string }> = [
 		{ scope: "global", targetPath: globalPath },
@@ -898,7 +839,6 @@ export function reviewAgentsMdStewardship(input: {
 	];
 	const allHeld: Array<{ ruleKey: string; reason: string }> = [];
 	const globalContent = readOptionalAgentsFile(globalPath) ?? "";
-
 	for (const candidate of candidates) {
 		const currentContent =
 			candidate.scope === "global" ? globalContent : (readOptionalAgentsFile(candidate.targetPath) ?? "");
@@ -933,7 +873,6 @@ export function reviewAgentsMdStewardship(input: {
 			return { proposal: built.proposal, heldAdditions: allHeld };
 		}
 	}
-
 	for (const addition of additions) {
 		const routed = routeStewardshipLesson(addition);
 		if (routed.layer !== "global_agents_md" && routed.layer !== "project_agents_md") {
@@ -942,7 +881,6 @@ export function reviewAgentsMdStewardship(input: {
 	}
 	return { heldAdditions: allHeld };
 }
-
 /** Resolve the model-visible rule-authority note while logging `RULE CONFLICT` / user overrides for decay tracking. */
 export function resolveRuleAuthorityAndTrackOverride(
 	host: { getAgentDir(): string; getCwd(): string; getLastUserRequest(): string },

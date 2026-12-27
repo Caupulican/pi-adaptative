@@ -38,7 +38,6 @@ export interface OwnedLockHandle {
 	fd: number | undefined;
 	readonly id: OwnedLockIdentity;
 	owned: boolean;
-	dirtyWrite?: boolean;
 }
 
 export function hasReliableFileIdentity(st: FileIdentity): boolean {
@@ -166,7 +165,7 @@ export function acquireOwnedLockSync(lockPath: string): OwnedLockHandle {
 			expectedSize: fst.size,
 			expectedDigest: EMPTY_SHA256,
 		};
-		return { path: lockPath, fd, id, owned: true, dirtyWrite: false };
+		return { path: lockPath, fd, id, owned: true };
 	} catch (error) {
 		if (fd !== undefined) {
 			const toClose = fd;
@@ -233,33 +232,62 @@ export function hasExpectedLockBytesSync(handle: OwnedLockHandle): boolean {
 	}
 }
 
+function syncPartialLockIdentity(fd: number, handle: OwnedLockHandle): void {
+	try {
+		const fst = fstatSync(fd, { bigint: true });
+		if (fst.isFile()) {
+			handle.id.expectedSize = fst.size;
+			handle.id.expectedDigest = sha256FdSync(fd);
+		}
+	} catch {
+		// Keep last known expected state if re-inspection fails.
+	}
+}
+
 export function replaceLockFromFileSync(srcPath: string, handle: OwnedLockHandle): void {
 	if (!handle.owned || handle.fd === undefined) throw new Error("lock_not_owned");
 	const dstFd = handle.fd;
-	handle.dirtyWrite = true;
-	const { size, digest } = withRegularReadFdSync(srcPath, (srcFd) => {
-		ftruncateSync(dstFd, 0);
-		const copied = copyFdToFdSync(srcFd, dstFd);
-		fsyncSync(dstFd);
-		return copied;
-	});
-	handle.id.expectedSize = size;
-	handle.id.expectedDigest = digest;
-	handle.dirtyWrite = false;
+	let truncated = false;
+	try {
+		const { size, digest } = withRegularReadFdSync(srcPath, (srcFd) => {
+			assertLockIntactSync(handle);
+			ftruncateSync(dstFd, 0);
+			truncated = true;
+			handle.id.expectedSize = 0n;
+			handle.id.expectedDigest = EMPTY_SHA256;
+			const copied = copyFdToFdSync(srcFd, dstFd);
+			fsyncSync(dstFd);
+			return copied;
+		});
+		handle.id.expectedSize = size;
+		handle.id.expectedDigest = digest;
+	} catch (error) {
+		if (truncated) syncPartialLockIdentity(dstFd, handle);
+		throw error;
+	}
 }
 
 export function writeOwnedLockBytesSync(handle: OwnedLockHandle, data: Buffer): void {
 	if (!handle.owned || handle.fd === undefined) throw new Error("lock_not_owned");
-	handle.dirtyWrite = true;
-	ftruncateSync(handle.fd, 0);
-	writeAllSync(handle.fd, data, data.length, 0);
-	fsyncSync(handle.fd);
-	handle.id.expectedSize = BigInt(data.length);
-	handle.id.expectedDigest = sha256Hex(data);
-	handle.dirtyWrite = false;
+	const dstFd = handle.fd;
+	let truncated = false;
+	try {
+		assertLockIntactSync(handle);
+		ftruncateSync(dstFd, 0);
+		truncated = true;
+		handle.id.expectedSize = 0n;
+		handle.id.expectedDigest = EMPTY_SHA256;
+		writeAllSync(dstFd, data, data.length, 0);
+		fsyncSync(dstFd);
+		handle.id.expectedSize = BigInt(data.length);
+		handle.id.expectedDigest = sha256Hex(data);
+	} catch (error) {
+		if (truncated) syncPartialLockIdentity(dstFd, handle);
+		throw error;
+	}
 }
 
-function assertInstallReadySync(handle: OwnedLockHandle): void {
+function assertLockIntactSync(handle: OwnedLockHandle): void {
 	if (!isOwnedLockPathSync(handle)) {
 		handle.owned = false;
 		throw new Error("lock_lost");
@@ -275,10 +303,10 @@ function assertInstallReadySync(handle: OwnedLockHandle): void {
 
 export function installOwnedLockSync(handle: OwnedLockHandle, targetPath: string, onBeforeRename?: () => void): void {
 	if (!handle.owned) throw new Error("lock_lost");
-	assertInstallReadySync(handle);
+	assertLockIntactSync(handle);
 	if (process.platform === "win32") {
 		closeHandleFdSync(handle);
-		assertInstallReadySync(handle);
+		assertLockIntactSync(handle);
 	}
 	onBeforeRename?.();
 	renameSync(handle.path, targetPath);
@@ -309,7 +337,7 @@ export function releaseOwnedLockSync(handle: OwnedLockHandle): void {
 				// Proceed to path verification so our own lockfile is not leaked unnecessarily.
 			}
 		}
-		if (isOwnedLockPathSync(handle) && (handle.dirtyWrite === true || hasExpectedLockBytesSync(handle))) {
+		if (isOwnedLockPathSync(handle) && hasExpectedLockBytesSync(handle)) {
 			unlinkSync(handle.path);
 		}
 	} catch {
@@ -343,15 +371,12 @@ function checkGitDirSync(resolvedGitDir: string, gitDirId?: FileIdentity): FileI
 	}
 }
 
-export async function appendWorktreeHeadReflog(input: {
+export async function prepareWorktreeHeadReflogLine(input: {
 	readonly deliveryRoot: string;
-	readonly resolvedGitDir: string;
-	readonly gitDirId?: FileIdentity;
-	readonly reflogEnabled: boolean;
 	readonly approvedParent: string;
 	readonly sha: string;
 	readonly message: string;
-	readonly timeoutMs: number;
+	readonly signal?: AbortSignal;
 	readonly git: {
 		readonly text: (
 			repoRoot: string,
@@ -359,11 +384,28 @@ export async function appendWorktreeHeadReflog(input: {
 			options?: { readonly signal?: AbortSignal },
 		) => Promise<string>;
 	};
-}): Promise<void> {
-	const { deliveryRoot, resolvedGitDir, gitDirId, reflogEnabled, approvedParent, sha, message, timeoutMs, git } =
-		input;
-	const preGitDirId = checkGitDirSync(resolvedGitDir, gitDirId);
-	if (!preGitDirId) return;
+}): Promise<Buffer | undefined> {
+	const ident = (
+		await input.git.text(input.deliveryRoot, ["show", "-s", "--format=%cn <%ce> %cd", "--date=raw", input.sha], {
+			signal: input.signal,
+		})
+	).replace(/[\t\r\n\0]/gu, " ");
+	if (!ident) return undefined;
+	const subject = input.message
+		.split(/\r?\n/u, 1)[0]!
+		.replace(/[\t\r\n\0]/gu, " ")
+		.slice(0, 200);
+	return Buffer.from(`${input.approvedParent} ${input.sha} ${ident}\tcommit: ${subject}\n`, "utf8");
+}
+
+export function appendWorktreeHeadReflogSync(input: {
+	readonly resolvedGitDir: string;
+	readonly gitDirId?: FileIdentity;
+	readonly reflogEnabled: boolean;
+	readonly line: Buffer;
+}): void {
+	const { resolvedGitDir, gitDirId, reflogEnabled, line } = input;
+	if (!checkGitDirSync(resolvedGitDir, gitDirId)) return;
 	const logsDir = join(resolvedGitDir, "logs");
 	const headLogPath = join(logsDir, "HEAD");
 	const logsSt = lstatSync(logsDir, { throwIfNoEntry: false, bigint: true });
@@ -371,18 +413,6 @@ export async function appendWorktreeHeadReflog(input: {
 	const headLogSt = lstatSync(headLogPath, { throwIfNoEntry: false, bigint: true });
 	if (headLogSt && (headLogSt.isSymbolicLink() || !headLogSt.isFile() || headLogSt.nlink !== 1n)) return;
 	if (!reflogEnabled && !headLogSt) return;
-	const ident = (
-		await git.text(deliveryRoot, ["show", "-s", "--format=%cn <%ce> %cd", "--date=raw", sha], {
-			signal: AbortSignal.timeout(timeoutMs),
-		})
-	).replace(/[\t\r\n\0]/gu, " ");
-	if (!ident) return;
-	const sanitizedSubject = message
-		.split(/\r?\n/u, 1)[0]!
-		.replace(/[\t\r\n\0]/gu, " ")
-		.slice(0, 200);
-	const expectedGitDir = gitDirId ?? (hasReliableFileIdentity(preGitDirId) ? preGitDirId : undefined);
-	if (!checkGitDirSync(resolvedGitDir, expectedGitDir)) return;
 	try {
 		mkdirSync(logsDir, { mode: 0o777 });
 	} catch (error) {
@@ -416,7 +446,6 @@ export async function appendWorktreeHeadReflog(input: {
 		if (pathAfter.isSymbolicLink() || !pathAfter.isFile() || pathAfter.dev !== fst.dev || pathAfter.ino !== fst.ino) {
 			return;
 		}
-		const line = Buffer.from(`${approvedParent} ${sha} ${ident}\tcommit: ${sanitizedSubject}\n`, "utf8");
 		writeAllSync(fd, line, line.length);
 	} finally {
 		closeSync(fd);

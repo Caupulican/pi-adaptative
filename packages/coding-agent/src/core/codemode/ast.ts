@@ -6,7 +6,6 @@ export interface SourceLoc {
 	readonly line: number;
 	readonly column: number;
 }
-
 export type BinaryOperator =
 	| "+"
 	| "-"
@@ -30,9 +29,7 @@ export type BinaryOperator =
 	| "&"
 	| "^"
 	| "|";
-
 export type LogicalOperator = "&&" | "||" | "??";
-
 export type AssignmentOperator =
 	| "="
 	| "+="
@@ -50,14 +47,11 @@ export type AssignmentOperator =
 	| "&&="
 	| "||="
 	| "??=";
-
 export type UnaryOperator = "!" | "~" | "+" | "-" | "typeof" | "void" | "delete";
-
 export interface Program extends SourceLoc {
 	readonly type: "Program";
 	readonly body: readonly Statement[];
 }
-
 export type Statement =
 	| BlockStatement
 	| VariableDeclaration
@@ -76,24 +70,20 @@ export type Statement =
 	| TryStatement
 	| ThrowStatement
 	| EmptyStatement;
-
 export interface BlockStatement extends SourceLoc {
 	readonly type: "BlockStatement";
 	readonly body: readonly Statement[];
 }
-
 export interface VariableDeclaration extends SourceLoc {
 	readonly type: "VariableDeclaration";
 	readonly kind: "const" | "let" | "var";
 	readonly declarations: readonly VariableDeclarator[];
 }
-
 export interface VariableDeclarator extends SourceLoc {
 	readonly type: "VariableDeclarator";
 	readonly id: Pattern;
 	readonly init: Expression | null;
 }
-
 export interface FunctionDeclaration extends SourceLoc {
 	readonly type: "FunctionDeclaration";
 	readonly id: string;
@@ -101,36 +91,30 @@ export interface FunctionDeclaration extends SourceLoc {
 	readonly body: BlockStatement;
 	readonly async: boolean;
 }
-
 export interface ExpressionStatement extends SourceLoc {
 	readonly type: "ExpressionStatement";
 	readonly expression: Expression;
 }
-
 export interface ReturnStatement extends SourceLoc {
 	readonly type: "ReturnStatement";
 	readonly argument: Expression | null;
 }
-
 export interface IfStatement extends SourceLoc {
 	readonly type: "IfStatement";
 	readonly test: Expression;
 	readonly consequent: Statement;
 	readonly alternate: Statement | null;
 }
-
 export interface WhileStatement extends SourceLoc {
 	readonly type: "WhileStatement";
 	readonly test: Expression;
 	readonly body: Statement;
 }
-
 export interface DoWhileStatement extends SourceLoc {
 	readonly type: "DoWhileStatement";
 	readonly body: Statement;
 	readonly test: Expression;
 }
-
 export interface ForStatement extends SourceLoc {
 	readonly type: "ForStatement";
 	readonly init: VariableDeclaration | Expression | null;
@@ -138,7 +122,6 @@ export interface ForStatement extends SourceLoc {
 	readonly update: Expression | null;
 	readonly body: Statement;
 }
-
 export interface ForInOfStatement extends SourceLoc {
 	readonly type: "ForInOfStatement";
 	readonly kind: "in" | "of";
@@ -147,57 +130,47 @@ export interface ForInOfStatement extends SourceLoc {
 	readonly right: Expression;
 	readonly body: Statement;
 }
-
 export interface SwitchStatement extends SourceLoc {
 	readonly type: "SwitchStatement";
 	readonly discriminant: Expression;
 	readonly cases: readonly SwitchCase[];
 }
-
 export interface SwitchCase extends SourceLoc {
 	readonly type: "SwitchCase";
 	readonly test: Expression | null;
 	readonly consequent: readonly Statement[];
 }
-
 export interface LabeledStatement extends SourceLoc {
 	readonly type: "LabeledStatement";
 	readonly label: string;
 	readonly body: Statement;
 }
-
 export interface BreakStatement extends SourceLoc {
 	readonly type: "BreakStatement";
 	readonly label: string | null;
 }
-
 export interface ContinueStatement extends SourceLoc {
 	readonly type: "ContinueStatement";
 	readonly label: string | null;
 }
-
 export interface TryStatement extends SourceLoc {
 	readonly type: "TryStatement";
 	readonly block: BlockStatement;
 	readonly handler: CatchClause | null;
 	readonly finalizer: BlockStatement | null;
 }
-
 export interface CatchClause extends SourceLoc {
 	readonly type: "CatchClause";
 	readonly param: Pattern | null;
 	readonly body: BlockStatement;
 }
-
 export interface ThrowStatement extends SourceLoc {
 	readonly type: "ThrowStatement";
 	readonly argument: Expression;
 }
-
 export interface EmptyStatement extends SourceLoc {
 	readonly type: "EmptyStatement";
 }
-
 export type Pattern =
 	| IdentifierPattern
 	| AssignmentPattern
@@ -205,18 +178,15 @@ export type Pattern =
 	| ArrayPattern
 	| ObjectPattern
 	| MemberPattern;
-
 export interface IdentifierPattern extends SourceLoc {
 	readonly type: "IdentifierPattern";
 	readonly name: string;
 }
-
 export interface AssignmentPattern extends SourceLoc {
 	readonly type: "AssignmentPattern";
 	readonly left: Pattern;
 	readonly right: Expression;
 }
-
 export interface RestElement extends SourceLoc {
 	readonly type: "RestElement";
 	readonly argument: Pattern;

@@ -18,7 +18,7 @@ export interface RetiringProviderEntry {
 }
 
 type SavedRuntimeActions = ExtensionActions &
-	Pick<ExtensionRuntime, "registerProvider" | "unregisterProvider" | "getExtensionDenial">;
+	Pick<ExtensionRuntime, "registerProvider" | "unregisterProvider" | "getExtensionDenial" | "providerTx">;
 
 function snapshotRuntimeActions(runtime: ExtensionRuntime): SavedRuntimeActions {
 	return {
@@ -50,6 +50,7 @@ function snapshotRuntimeActions(runtime: ExtensionRuntime): SavedRuntimeActions 
 		projectKnowledgeForHandoff: runtime.projectKnowledgeForHandoff,
 		registerProvider: runtime.registerProvider,
 		unregisterProvider: runtime.unregisterProvider,
+		providerTx: runtime.providerTx,
 	};
 }
 

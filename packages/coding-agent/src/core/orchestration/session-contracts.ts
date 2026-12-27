@@ -291,12 +291,15 @@ export interface GoalContinuationOnceResult {
 	endedEmpty?: boolean;
 	/** Delivery side effects recorded before a non-complete or interrupted cycle exited. */
 	deliveryRecoveryReceipt?: DeliverySideEffects;
+	deliveryRecoveryGoalId?: string;
 }
 
 export interface GoalContinuationLoopResult {
 	turnsSubmitted: number;
 	stopReason: import("../../kernel/session-contracts.ts").GoalContinuationLoopStopReason;
 	finalSnapshot: GoalRuntimeSnapshot;
+	deliveryRecoveryReceipt?: DeliverySideEffects;
+	deliveryRecoveryGoalId?: string;
 }
 
 /**
