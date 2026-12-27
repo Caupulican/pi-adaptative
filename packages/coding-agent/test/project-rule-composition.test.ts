@@ -9263,6 +9263,14 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.acquisition.package_installs).toBe(true),
 				],
 				[
+					"git pull\nset up dependencies",
+					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.acquisition.package_installs).toBe(true),
+				],
+				[
+					"do not set up dependencies",
+					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.acquisition.package_installs).toBe(false),
+				],
+				[
 					"open a pull request and commit",
 					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.git.commit).toBe(true),
 				],

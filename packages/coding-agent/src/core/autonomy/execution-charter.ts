@@ -530,18 +530,17 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	const grantForcePush = Boolean(input.initialGrants?.git?.force_push); // force push is never granted from bare prompt text
 
 	// External acquisition: granted only by trusted start text or an explicit initial grant.
+	const dep = "(?:add\\s+(?:a\\s+)?|set\\s*up\\s+)dependenc";
 	const denyAcquisition =
 		denyInSpans(negSpans, `(?:${ACQUIRE_VERBS}|${PULL_ASSET_SRC}|npm\\s+i)`) ||
-		/\b(?:do\s+not|don'?t|never|no)\s+(?:install|download|fetch|add\s+(?:a\s+)?dependenc)/i.test(rawPrompt);
+		new RegExp(`\\b(?:do\\s+not|don'?t|never|no)\\s+(?:install|download|fetch|${dep})`, "i").test(rawPrompt);
 	const grantFullAuthorization =
 		!/\b(?:do\s+not|don'?t|never|no|not|without)\s+full\s*authorization\b/i.test(rawPrompt) &&
 		/\bfull\s*authorization\b/i.test(negScopePrompt);
 	const grantPackageInstalls =
 		!denyAcquisition &&
 		(grantFullAuthorization ||
-			/\b(?:install|npm\s+i(?:nstall)?|pip\s+install|add\s+(?:a\s+)?dependenc|set\s*up\s+dependenc)\b/i.test(
-				negScopePrompt,
-			) ||
+			new RegExp(`\\b(?:install|npm\\s+i(?:nstall)?|pip\\s+install|${dep}(?:y|ies))\\b`, "i").test(negScopePrompt) ||
 			Boolean(input.initialGrants?.acquisition?.package_installs));
 	const grantNetworkDownloads =
 		!denyAcquisition &&
