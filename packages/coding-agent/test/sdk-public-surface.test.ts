@@ -11529,12 +11529,13 @@ describe("round 37 policy custody", () => {
 		},
 	);
 
-	it("admits canonicalized always-trusted roots on win32 short paths while rejecting project symlinks", () => {
-		const root = "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\d\\skills";
-		const canonRoot = "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\d\\skills";
-		const cwd = "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\d";
-		const canonCwd = "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\d";
-		const map = (p: string) => p.replace("RUNNER~1", "runneradmin").replace("\\proj-link\\", "\\skills\\");
+	it("admits canonicalized always-trusted roots on short/symlinked temp paths while rejecting project symlinks", () => {
+		const base = tmpdir();
+		const cwd = join(base, "short-root-r38");
+		const canonCwd = join(base, "long-root-r38");
+		const root = join(cwd, "skills");
+		const canonRoot = join(canonCwd, "skills");
+		const map = (p: string) => p.replace("short-root-r38", "long-root-r38").replace("proj-link-r38", "skills");
 		const opts = {
 			resolvedCwd: cwd,
 			projectRoots: [cwd, canonCwd],
@@ -11542,10 +11543,10 @@ describe("round 37 policy custody", () => {
 			canonicalProjectRoots: [canonCwd],
 			alwaysTrustedRoots: [root],
 			canonicalize: map,
-			platform: "win32" as const,
+			platform: process.platform,
 		};
-		expect(isAlwaysTrustedInstructionRootPath(`${canonRoot}\\a\\SKILL.md`, opts)).toBe(true);
-		expect(isAlwaysTrustedInstructionRootPath(`${cwd}\\proj-link\\SKILL.md`, opts)).toBe(false);
+		expect(isAlwaysTrustedInstructionRootPath(join(canonRoot, "a", "SKILL.md"), opts)).toBe(true);
+		expect(isAlwaysTrustedInstructionRootPath(join(cwd, "proj-link-r38", "SKILL.md"), opts)).toBe(false);
 	});
 
 	it("does not revoke global extension prompts when disabling instructions on an untrusted project", async () => {
