@@ -337,7 +337,6 @@ function buildCodeModeToolBindings(tools: readonly CodeModeSourceTool[]): CodeMo
 			if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
 		}
 	}
-
 	const countSafeNames = (names: ReadonlySet<string>) => {
 		const counts = new Map<string, number>();
 		for (const name of names) {
@@ -348,7 +347,6 @@ function buildCodeModeToolBindings(tools: readonly CodeModeSourceTool[]): CodeMo
 	};
 	const safeNamespaceCounts = countSafeNames(rawNamespaces);
 	const safeFlatCounts = countSafeNames(rawTopLevelNames);
-
 	return uniqueTools.map((tool) => {
 		const { namespace, member } = splitNamespace(tool.name);
 		const category = inferCategory(tool.name, namespace);
@@ -356,14 +354,12 @@ function buildCodeModeToolBindings(tools: readonly CodeModeSourceTool[]): CodeMo
 		const readOnly = tool.readOnly === true;
 		const mutation = isMutationTool(tool);
 		const deferred = isDeferredTool(tool);
-
 		const exactName = JSON.stringify(tool.name);
 		const needsDispatcher = RESERVED_TOOL_SURFACE_KEYS.has(tool.name);
 		let callPath = needsDispatcher ? "tools.call" : `tools[${exactName}]`;
 		let safeNamespace: string | undefined;
 		let safeMember: string | undefined;
 		let safeFlatName: string | undefined;
-
 		if (namespace === "core") {
 			const candidate = toSafeIdentifier(tool.name);
 			if (candidate && candidate === tool.name && !rawNamespaces.has(candidate)) {
@@ -401,14 +397,12 @@ function buildCodeModeToolBindings(tools: readonly CodeModeSourceTool[]): CodeMo
 				callPath = `tools.${resolvedNs}[${JSON.stringify(member)}]`;
 			}
 		}
-
 		const parameters = nestedParameters(tool);
 		const paramType = isEmptyObjectParameters(parameters) ? "args?: {}" : `args: ${renderTsType(parameters, 0)}`;
 		const result = hasStructuredToolData(tool.name)
 			? "string & { readonly text: string; readonly data: Record<string, unknown> }"
 			: "string";
 		const signature = `async ${callPath}(${needsDispatcher ? `name: ${exactName}, ` : ""}${paramType}): Promise<${result}>`;
-
 		return {
 			tool,
 			namespace,
@@ -519,16 +513,13 @@ function scoreEntry(entry: CodeModeToolEntry, queryLower: string, tokens: readon
 	const summaryLower = entry.summary.toLowerCase();
 	const sigLower = entry.signature.toLowerCase();
 	const combined = `${nameLower} ${callLower} ${nsLower} ${catLower} ${summaryLower} ${sigLower}`;
-
 	for (const token of tokens) {
 		if (!combined.includes(token) && !parameterHints(entry).includes(token)) return 0;
 	}
-
 	let score = 1;
 	if (nameLower === queryLower || callLower === queryLower) score += 100;
 	else if (nameLower.startsWith(queryLower)) score += 50;
 	else if (nameLower.includes(queryLower)) score += 30;
-
 	for (const token of tokens) {
 		if (nameLower.includes(token)) score += 20;
 		if (nsLower.includes(token) || catLower.includes(token)) score += 12;
@@ -585,7 +576,6 @@ export function searchCodeModeCatalog(
 	const inGroup = (entry: CodeModeToolEntry, group: string | undefined) =>
 		!group || entry.namespace.toLowerCase() === group || entry.category.toLowerCase() === group;
 	let filtered = catalog.filter((entry) => inGroup(entry, namespaceFilter) && inGroup(entry, categoryFilter));
-
 	const query = input.query?.trim() ?? "";
 	if (query.length > 0) {
 		const selectNames = parseSelectNames(query);
@@ -606,7 +596,6 @@ export function searchCodeModeCatalog(
 			(left, right) => left.namespace.localeCompare(right.namespace) || left.name.localeCompare(right.name),
 		);
 	}
-
 	const total = filtered.length;
 	const matches = filtered.slice(0, limit).map((entry) => toSearchMatch(entry, detail));
 	if (total > 0) return { total, matches, text: formatSearchText(total, matches, detail) };

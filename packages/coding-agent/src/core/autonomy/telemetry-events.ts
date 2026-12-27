@@ -115,7 +115,6 @@ export function redactTelemetryValue(value: unknown, depth = 0): unknown {
 	if (depth > 20) {
 		return "[Depth Limit Exceeded]";
 	}
-
 	if (typeof value === "string") {
 		if (BEARER_RE.test(value)) {
 			return "[REDACTED BEARER TOKEN]";
@@ -125,11 +124,9 @@ export function redactTelemetryValue(value: unknown, depth = 0): unknown {
 		}
 		return value;
 	}
-
 	if (value === null || typeof value !== "object") {
 		return value;
 	}
-
 	if (Array.isArray(value)) {
 		const result: unknown[] = [];
 		for (const item of value) {
@@ -141,7 +138,6 @@ export function redactTelemetryValue(value: unknown, depth = 0): unknown {
 	// It is an object
 	const obj = value as Record<string, unknown>;
 	const result: Record<string, unknown> = {};
-
 	for (const key of Object.keys(obj)) {
 		const lowercaseKey = key.toLowerCase();
 		if (SECRET_KEYS.has(lowercaseKey)) {
@@ -150,6 +146,5 @@ export function redactTelemetryValue(value: unknown, depth = 0): unknown {
 			result[key] = redactTelemetryValue(obj[key], depth + 1);
 		}
 	}
-
 	return result;
 }

@@ -213,7 +213,6 @@ export class BrainCurator {
 	private _localChars = 0;
 	private _digestsServed = 0;
 	private _draining = false;
-
 	enqueue(job: CurationJob): void {
 		if (this._results.has(job.key) || this._queue.has(job.key)) return;
 		if (this._queue.size >= MAX_QUEUE) {
@@ -236,21 +235,17 @@ export class BrainCurator {
 	noteDigestServed(): void {
 		this._digestsServed++;
 	}
-
 	getRelevance(scope: ContextRelevanceScope): { relevant: boolean; confidence: number } | undefined {
 		const result = this._results.get(contextRelevanceKey(scope));
 		if (!result?.ok || result.kind !== "relevance" || result.relevant === undefined) return undefined;
 		return { relevant: result.relevant, confidence: result.confidence ?? 0 };
 	}
-
 	hasWork(): boolean {
 		return this._queue.size > 0;
 	}
-
 	get isDraining(): boolean {
 		return this._draining;
 	}
-
 	telemetry(): CurationTelemetrySnapshot {
 		return {
 			jobsRun: this._jobsRun,
@@ -327,7 +322,6 @@ export class BrainCurator {
 		}
 		return completed;
 	}
-
 	private _storeResult(result: CurationResult): void {
 		if (this._results.size >= MAX_RESULTS) {
 			const oldest = this._results.keys().next().value;

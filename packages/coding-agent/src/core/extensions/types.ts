@@ -1480,7 +1480,7 @@ export interface Extension {
 	lazy?: {
 		loaded: boolean;
 		loading?: Promise<void>;
-		load(): Promise<void>;
+		load(assertAdmitted?: () => void): Promise<void>;
 	};
 	/** Present when this extension was loaded only for a tool grant (a worker process's launch profile): the factory saw a restricted API (`tool-only-api.ts`) in which only the granted tools register and every other registration or session action was ignored and recorded here, bounded. */
 	toolOnly?: ExtensionToolOnlyView;

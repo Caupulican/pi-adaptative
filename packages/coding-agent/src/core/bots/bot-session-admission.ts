@@ -38,7 +38,6 @@ export interface BotSessionAdmissionPorts {
 
 export class BotSessionAdmission {
 	private readonly ports: BotSessionAdmissionPorts;
-
 	constructor(ports: BotSessionAdmissionPorts) {
 		this.ports = ports;
 	}

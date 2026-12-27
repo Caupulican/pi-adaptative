@@ -17,7 +17,6 @@ export class BotWatchExpiry {
 	/** The end the armed timer is for. */
 	private timerEnd: number | undefined;
 	private stopped = false;
-
 	constructor(timers: () => TimerPort, expired: (agentIds: readonly string[]) => void) {
 		this.timers = timers;
 		this.expired = expired;
@@ -30,7 +29,6 @@ export class BotWatchExpiry {
 		this.ends.set(agentId, atMs);
 		this.arm();
 	}
-
 	private arm(): void {
 		const next = Math.min(...this.ends.values());
 		if (this.timerEnd !== undefined && this.timerEnd <= next) return;
@@ -40,13 +38,11 @@ export class BotWatchExpiry {
 		this.timerEnd = next;
 		this.timer = port.setTimeout(() => this.fire(), Math.min(Math.max(0, next - port.now()), MAX_WAIT_MS));
 	}
-
 	private disarm(): void {
 		if (this.timer !== undefined) this.timers().clearTimeout(this.timer);
 		this.timer = undefined;
 		this.timerEnd = undefined;
 	}
-
 	private fire(): void {
 		this.timer = undefined;
 		this.timerEnd = undefined;

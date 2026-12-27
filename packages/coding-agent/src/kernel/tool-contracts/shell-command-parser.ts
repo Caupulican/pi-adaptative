@@ -659,6 +659,7 @@ export type ShellCompoundNode = (
 	/** Set on a command that reads the previous command's output (it follows `|` or `|&`): the two are one pipeline. */
 	readonly piped?: true;
 	readonly listOp?: "&&" | "||";
+	readonly negated?: true;
 };
 
 /** How deep compound commands may nest before a reader of the structure stops. */
@@ -749,12 +750,12 @@ export function parseShellCompound(
 		if (depth > MAX_COMPOUND_DEPTH)
 			return `it nests compound commands deeper than the gate judges (${MAX_COMPOUND_DEPTH} levels)`;
 		const nodes: ShellCompoundNode[] = [];
-		let piped = false;
-		let listOp: "&&" | "||" | undefined;
+		let [piped, listOp, negated] = [false, undefined as "&&" | "||" | undefined, false];
 		while (index < tokens.length) {
 			const token = tokens[index]!;
 			if (token.kind === "operator" || token.kind === "pipe") {
 				if (LIST_SEPARATORS.has(token.value)) {
+					negated = false;
 					if (token.value === "|" || token.value === "|&") [piped, listOp] = [true, undefined];
 					else if (token.value === "&&" || token.value === "||") [piped, listOp] = [false, token.value];
 					else if (token.value !== "\n" && token.value !== "\r") [piped, listOp] = [false, undefined];
@@ -765,13 +766,19 @@ export function parseShellCompound(
 			}
 			const word = reserved(token);
 			if (word !== undefined && closers.has(word)) return nodes;
+			if (word === "!") {
+				if (!piped) negated = !negated;
+				index++;
+				continue;
+			}
 			const node = command(depth);
 			if (typeof node === "string") return node;
 			if (!node) continue;
+			const extra = { ...(piped ? { piped: true as const } : {}), ...(listOp ? { listOp } : {}) };
 			nodes.push(
-				piped || listOp ? { ...node, ...(piped ? { piped: true } : {}), ...(listOp ? { listOp } : {}) } : node,
+				piped || listOp || negated ? { ...node, ...extra, ...(negated ? { negated: true as const } : {}) } : node,
 			);
-			[piped, listOp] = [false, undefined];
+			[piped, listOp, negated] = [false, undefined, false];
 		}
 		return closers.size === 0 ? nodes : `it leaves a compound command open (no ${[...closers].join(" or ")})`;
 	};
@@ -790,9 +797,6 @@ export function parseShellCompound(
 			return closed(closer, (redirections) => ({ kind: "group", subshell, body, redirections }));
 		}
 		switch (word) {
-			case "!":
-				index++;
-				return undefined;
 			case "if": {
 				index++;
 				const lists: ShellCompoundNode[][] = [];

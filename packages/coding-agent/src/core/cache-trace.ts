@@ -351,7 +351,6 @@ export class PromptPrefixMonitor {
 			reported === MAX_REPORTS_PER_CONVERSATION ? " Further changes in this conversation are not reported." : "";
 		return `Prompt cache prefix changed between requests: ${change}. Cache reuse may be reduced from that point.${suffix}`;
 	}
-
 	private writeTrace(
 		sessionId: string | undefined,
 		conversationId: string | undefined,

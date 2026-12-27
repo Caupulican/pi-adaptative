@@ -21,18 +21,15 @@ export class LaneToolUsage {
 	private checkpoint: (() => void) | undefined;
 	private checkpointPending = false;
 	private closed = false;
-
 	constructor(recordUsage?: (usage: BilledUsage) => void, beginInvocation?: () => void, closeInvocation?: () => void) {
 		this.recordUsage = recordUsage;
 		this.beginInvocation = beginInvocation ?? (() => undefined);
 		this.closeInvocation = closeInvocation ?? (() => undefined);
 	}
-
 	bindCheckpoint(checkpoint: () => void): void {
 		if (this.checkpoint) throw new Error("Lane tool usage already has a checkpoint owner.");
 		this.checkpoint = checkpoint;
 	}
-
 	assertOpen(): void {
 		if (this.closed) throw new Error("Lane tool usage owner is closed.");
 	}
@@ -108,7 +105,6 @@ export class LaneToolUsage {
 		// Persist before the tool returns, archives evidence, or waits for another transport attempt.
 		this.flushCheckpoint();
 	}
-
 	settle(toolCallId: string, usage?: Usage): void {
 		if (usage) this.report(toolCallId, usage);
 		else this.flushCheckpoint();
@@ -124,14 +120,12 @@ export class LaneToolUsage {
 		this.pendingFinalReceipts.delete(toolCallId);
 		this.finishSettlement();
 	}
-
 	private flushCheckpoint(): void {
 		if (!this.checkpointPending || !this.checkpoint) return;
 		this.checkpoint();
 		// A failed durable write remains pending even when its receipt is already charged.
 		this.checkpointPending = false;
 	}
-
 	close(): void {
 		this.closed = true;
 		// Stop new execution immediately, but preserve billing for admitted asynchronous work.

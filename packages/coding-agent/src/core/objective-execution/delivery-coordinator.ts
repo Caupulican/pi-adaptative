@@ -13,6 +13,7 @@ import {
 	type ApprovedCandidateTree,
 	CandidateChangedBeforeDispatch,
 	CommitIndexSyncError,
+	CommitPublicationIndeterminateError,
 	candidateTreeDigest,
 	type DeliveryGitExecutor,
 	type DeployProofObservation,
@@ -100,14 +101,35 @@ async function commitCandidate(
 			paths,
 			approvedParent: approved.parent,
 			approvedTreeOid: approved.tree,
+			...(approved.approvalBinding !== undefined ? { approvalBinding: approved.approvalBinding } : {}),
 			message: intent ? intent.message : undefined,
 			...(input.beforeEffect ? { assertAuthority: input.beforeEffect } : {}),
 			signal,
 		});
 		if (!result?.sha) return { state: "failed", error: "Missing sha" };
-		const observation = await git.proveDelivery({ candidateUntrackedPaths: input.candidateUntrackedPaths }, signal);
-		return proveCommitReceipt(approved, result.sha, observation);
+		const committedSha = result.sha;
+		try {
+			const observation = await git.proveDelivery(
+				{ candidateUntrackedPaths: input.candidateUntrackedPaths },
+				signal,
+			);
+			const receipt = proveCommitReceipt(approved, committedSha, observation);
+			return receipt.state === "failed" && !receipt.detail ? { ...receipt, detail: { sha: committedSha } } : receipt;
+		} catch (proveError) {
+			return {
+				state: "failed",
+				error: deliveryFailureMessage(proveError),
+				detail: { sha: committedSha },
+			};
+		}
 	} catch (error) {
+		if (error instanceof CommitPublicationIndeterminateError) {
+			return {
+				state: "failed",
+				error: deliveryFailureMessage(error, {}),
+				detail: { sha: error.sha, publicationIndeterminate: true },
+			};
+		}
 		if (error instanceof CommitIndexSyncError) {
 			return {
 				state: "failed",

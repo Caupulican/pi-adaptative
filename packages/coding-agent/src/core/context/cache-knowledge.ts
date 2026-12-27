@@ -59,7 +59,6 @@ export class CacheKnowledge {
 		string,
 		{ rows: CacheObservationRecord[]; curves: Map<string, SurvivalCurve> }
 	>();
-
 	constructor(
 		getLedger: () => CacheKnowledgeLedgerPort | undefined,
 		settings: SurvivalSettings = CACHE_SURVIVAL_CALIBRATION,
@@ -132,7 +131,6 @@ export class CacheKnowledge {
 			},
 		};
 	}
-
 	medianWorkerPrefixTokens(now: number): number | undefined {
 		return this.getLedger()?.medianWorkerPrefixTokens(now - negligibleAgeMs(this.settings.halfLifeMs));
 	}
@@ -181,7 +179,6 @@ export class CacheKnowledge {
 		};
 		return { afterRatio: estimate("after"), outputRatio: estimate("output"), laneEffectiveN };
 	}
-
 	private curve(lane: string, now: number, previous?: CacheResponsePolicy): SurvivalCurve | undefined {
 		const policy = previous?.cachePolicy;
 		if (!policy || policy.lane !== lane || policy.kind === "unknown") return undefined;

@@ -135,7 +135,6 @@ export async function executeCollaborationTurn(
 			);
 	signal?.throwIfAborted();
 	if (initialStopped.terminalId !== input.terminalId) throw new Error("Collaboration pane occupant changed.");
-
 	const settlement = await waitForTurnSettlement({
 		backend,
 		target: input.target,
@@ -151,12 +150,10 @@ export async function executeCollaborationTurn(
 		subscribeReport,
 		isTurnActive,
 	});
-
 	signal?.throwIfAborted();
 	const finalSettled = settlement.agent;
 	const claim = settlement.claim;
 	const question = settlement.question;
-
 	const read = await backend.readAgent(input.target, 200);
 	if (read.paneId !== finalSettled.paneId) throw new Error("Collaboration evidence belongs to another pane.");
 	const current = await backend.getAgent(input.target);

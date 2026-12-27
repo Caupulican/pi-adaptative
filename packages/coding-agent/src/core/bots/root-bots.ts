@@ -78,7 +78,6 @@ export class RootBots {
 	/** The cause last logged per worker whose mailbox did not read, until it reads again or is gone: each logged once. */
 	private readonly unreadMailboxes = new Map<string, string>();
 	private readonly warn: (message: string) => void;
-
 	constructor(deps: BackgroundLaneControllerDeps, ports: RootBotsPorts) {
 		this.ports = ports;
 		this.sessionId = () => deps.getSessionManager().getSessionId();
@@ -119,7 +118,6 @@ export class RootBots {
 			ask: (agentId, message, key) => this.ask(agentId, message, key),
 		});
 	}
-
 	private async ask(agentId: string, message: string, key?: string): Promise<void> {
 		try {
 			const leaders = this.ports.leaders();

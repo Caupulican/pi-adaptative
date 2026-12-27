@@ -7,7 +7,6 @@
 export class BotUnreachableError extends Error {
 	readonly agentId: string;
 	readonly state: "missing" | "retired";
-
 	constructor(agentId: string, state: "missing" | "retired") {
 		super(
 			state === "missing"

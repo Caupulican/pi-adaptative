@@ -272,10 +272,8 @@ function* assessEnvelopeScope(
 	if (!lexicallyExemptRead && ctx.allowed.length > 0 && !(yield* matchesAllowedScope(ctx.lexicalTarget, ctx))) {
 		return { allowed: false, reasonCode: "path_outside_allowed_roots" };
 	}
-
 	const { resolved: target } = yield ctx.lexicalTarget;
 	if (!target) return { allowed: false, reasonCode: "path_outside_allowed_roots" };
-
 	const matchingExemptReads = resolvedExemptReads.filter(
 		(entry) =>
 			matchesEnvelopeCandidate(
@@ -287,7 +285,6 @@ function* assessEnvelopeScope(
 				entry.resolved,
 			) && matchesEnvelopeCandidate(target, entry.raw, ctx.scopeCwd, ctx.flavor, ctx.caseSensitive, entry.resolved),
 	);
-
 	let exempt = false;
 	for (const exemptPath of ctx.exempt) {
 		const { resolved } = yield resolveExecutionPath(exemptPath, ctx.scopeCwd, ctx.flavor);
@@ -317,11 +314,9 @@ function* assessEnvelopeScope(
 			}
 		}
 	}
-
 	if (matchingExemptReads.length > 0 || ctx.allowed.length === 0 || (yield* matchesAllowedScope(target, ctx))) {
 		return { allowed: true, target };
 	}
-
 	return { allowed: false, reasonCode: "path_outside_allowed_roots", target };
 }
 
@@ -473,7 +468,6 @@ export function wrapToolWithEnvelopeScope<T extends EnvelopeScopedTool>(
 				undefined,
 				denialGuidance,
 			);
-
 		const execute = (...args: Parameters<Execute>): ReturnType<Execute> => {
 			const params = args[1];
 			const signal = args[2] as AbortSignal | undefined;
@@ -500,7 +494,6 @@ export function wrapToolWithEnvelopeScope<T extends EnvelopeScopedTool>(
 						return await executor.execute(...args);
 					})() as ReturnType<Execute>;
 				}
-
 				for (const rawPath of paths) {
 					const assessment = assessPathWithinEnvelopeSync(envelope, rawPath, {
 						cwd: executionContext?.cwd ?? cwd,

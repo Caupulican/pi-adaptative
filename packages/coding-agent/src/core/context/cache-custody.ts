@@ -129,7 +129,6 @@ export class CacheCustody {
 		const waiting = this.queue.findIndex((pending) => pending.kind === kind);
 		if (waiting >= 0) this.queue.splice(waiting, 1);
 	}
-
 	get deferredCount(): number {
 		return this.queue.length;
 	}

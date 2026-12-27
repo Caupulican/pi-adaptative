@@ -116,7 +116,6 @@ function classifySingleInvocation(
 	const tool = commandBasename(argv[index]!);
 	const rest = argv.slice(index + 1);
 	const pos = rest.filter((token) => !token.startsWith("-") && token !== "--");
-
 	if (tool === "cargo") {
 		const action = pos[0]?.startsWith("+") ? pos[1] : pos[0];
 		if (action !== "test" && action !== "t" && action !== "bench" && action !== "nextest") return;
@@ -138,7 +137,6 @@ function classifySingleInvocation(
 	if (matchesTrialScriptPath(argv[index]!) && /\.(?:[cm]?[jt]s|py|sh|ps1|cmd|bat)$/i.test(argv[index]!)) {
 		return argv[index];
 	}
-
 	if (WRAPPED_EXEC_RUNNERS.has(tool)) {
 		const inner = pos[0]?.toLowerCase();
 		if (inner && DIRECT_TEST_RUNNERS.has(commandBasename(inner))) return `${tool} ${inner}`;
@@ -147,10 +145,8 @@ function classifySingleInvocation(
 			return `${tool} cypress`;
 		}
 	}
-
 	if (tool === "playwright" && pos[0]?.toLowerCase() === "test") return "playwright test";
 	if (tool === "cypress" && (pos[0]?.toLowerCase() === "run" || pos[0]?.toLowerCase() === "open")) return "cypress";
-
 	if (tool === "node" && rest.some((arg) => arg === "--test" || arg.startsWith("--test="))) return "node --test";
 	if (["node", "tsx", "ts-node", "python", "python3", "py", "bash", "sh", "pwsh", "powershell"].includes(tool)) {
 		const script = pos[0];
@@ -163,7 +159,6 @@ function classifySingleInvocation(
 		const mod = rest[mIdx + 1]?.toLowerCase();
 		if (mod === "pytest" || mod === "unittest" || mod === "nose2") return `${tool} -m ${mod}`;
 	}
-
 	if (tool === "go" && pos[0] === "test") {
 		const flags = beforeSeparator(rest);
 		const testArgs = flags.indexOf("-args");
@@ -174,7 +169,6 @@ function classifySingleInvocation(
 		return `${tool} test`;
 	}
 	if (tool === "deno" && pos[0] === "test") return "deno test";
-
 	if (NODE_PKG_MANAGERS.has(tool)) {
 		const options = beforeSeparator(rest);
 		const operands: string[] = [];

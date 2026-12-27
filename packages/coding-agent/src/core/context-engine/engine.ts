@@ -31,7 +31,6 @@ export class ContextEngine {
 	private prefix: PromptPrefix;
 	private active?: PendingTurn;
 	private frameSeq = 0;
-
 	constructor(options: ContextEngineOptions) {
 		this.gate = options.gate ?? new PrefixCustodyGate();
 		this.prefix = {
@@ -40,24 +39,19 @@ export class ContextEngine {
 			warm: options.warm ?? false,
 		};
 	}
-
 	get epoch(): PrefixEpoch {
 		return this.prefix.epoch;
 	}
-
 	get currentPrefix(): PromptPrefix {
 		return this.prefix;
 	}
-
 	epochFor(model: CacheLaneModel): PrefixEpoch {
 		return { epoch: this.epoch.epoch, laneFingerprint: laneFingerprintForModel(model) };
 	}
-
 	selectLane(model: CacheLaneModel | undefined): void {
 		const lane = laneFingerprintForModel(model);
 		if (this.epoch.laneFingerprint !== lane) this.resetHistory(lane);
 	}
-
 	resetHistory(nextLaneFingerprint = this.epoch.laneFingerprint): void {
 		this.applyMutation({
 			kind: "lane_reset",
@@ -66,7 +60,6 @@ export class ContextEngine {
 			reason: "session lane changed",
 		});
 	}
-
 	applyMutation(mutation: PrefixMutation): PrefixMutationDecision {
 		const { decision, prefix } = this.gate.apply(this.prefix, mutation);
 		if (decision.allowed) {
@@ -107,7 +100,6 @@ export class ContextEngine {
 			throw error;
 		}
 	}
-
 	beginTurn(id = `turn-${++this.frameSeq}`, signal?: AbortSignal): TurnFrame {
 		if (this.active) throw new Error(`Turn frame ${this.active.frame.id} is already active`);
 		const frame = { id, baseEpoch: this.epoch };
@@ -116,11 +108,9 @@ export class ContextEngine {
 		this.active = { frame, detach: () => signal?.removeEventListener("abort", abort) };
 		return frame;
 	}
-
 	isCurrent(frame: TurnFrame): boolean {
 		return this.active?.frame === frame && this.epoch === frame.baseEpoch;
 	}
-
 	commitTurn(mutations: readonly PrefixMutation[]): void {
 		if (!this.active || this.active.committed) throw new Error("No open turn frame");
 		let prefix = this.prefix;
@@ -146,20 +136,16 @@ export class ContextEngine {
 		this.deferredCold.push(...deferred);
 		this.release();
 	}
-
 	rollbackTurn(frame = this.active?.frame): void {
 		if (frame && frame === this.active?.frame) this.release();
 	}
-
 	private release(): void {
 		this.active?.detach?.();
 		this.active = undefined;
 	}
-
 	pendingColdCount(): number {
 		return this.deferredCold.length;
 	}
-
 	drainColdMoment(_reason?: string): readonly string[] {
 		this.prefix = { ...this.prefix, warm: false };
 		return this.deferredCold.splice(0).map((mutation) => {

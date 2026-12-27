@@ -1482,10 +1482,26 @@ export class VirtualGit {
 	private symbolicRef(args: readonly string[], cwd: string): GitOutcome {
 		const worktree = this.worktreeFor(cwd);
 		if (!worktree) return { code: 128, stdout: "", stderr: NOT_A_REPOSITORY };
-		if (args[0] !== "--short" || args[1] !== "HEAD") throw new Error(`Unscripted symbolic-ref: ${args.join(" ")}`);
-		if (worktree.head.kind !== "branch")
-			return { code: 128, stdout: "", stderr: "fatal: ref HEAD is not a symbolic ref\n" };
-		return { code: 0, stdout: `${worktree.head.ref.replace("refs/heads/", "")}\n`, stderr: "" };
+		let quiet = false;
+		let short = false;
+		let index = 0;
+		while (index < args.length) {
+			const arg = args[index];
+			if (arg === "-q" || arg === "--quiet") quiet = true;
+			else if (arg === "--short") short = true;
+			else break;
+			index += 1;
+		}
+		if (args[index] !== "HEAD" || index !== args.length - 1) {
+			throw new Error(`Unscripted symbolic-ref: ${args.join(" ")}`);
+		}
+		if (worktree.head.kind !== "branch") {
+			return quiet
+				? { code: 1, stdout: "", stderr: "" }
+				: { code: 128, stdout: "", stderr: "fatal: ref HEAD is not a symbolic ref\n" };
+		}
+		const ref = short ? worktree.head.ref.replace(/^refs\/heads\//, "") : worktree.head.ref;
+		return { code: 0, stdout: `${ref}\n`, stderr: "" };
 	}
 
 	private worktreeCommand(args: readonly string[], cwd: string): GitOutcome {

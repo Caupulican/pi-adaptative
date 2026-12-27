@@ -36,7 +36,6 @@ export class CodeModeError extends Error {
 export class CodeModeSyntaxError extends CodeModeError {
 	readonly line?: number;
 	readonly column?: number;
-
 	constructor(message: string, line?: number, column?: number) {
 		const suffix = line !== undefined ? ` (line ${line}${column !== undefined ? `:${column}` : ""})` : "";
 		super(`${message}${suffix}`);
@@ -72,7 +71,6 @@ export type ToolErrorKind = "refused" | "error" | "limit" | "cancelled";
 export class ToolError extends CodeModeError {
 	readonly tool: string;
 	readonly kind: ToolErrorKind;
-
 	constructor(tool: string, kind: ToolErrorKind, message: string) {
 		super(`${tool}: ${message}`);
 		this.name = "ToolError";

@@ -58,7 +58,6 @@ export class BotChargeMark {
 	private readonly transcript: Pick<SessionManager, "getHeader" | "getEntries" | "getSessionId" | "appendCustomEntry">;
 	/** The session file instance the reach was read for, and what its marks hold. */
 	private read: MarkRead | undefined;
-
 	constructor(transcript: BotChargeMark["transcript"]) {
 		this.transcript = transcript;
 	}
@@ -75,7 +74,6 @@ export class BotChargeMark {
 	markedAt(): number | undefined {
 		return this.marks().at;
 	}
-
 	private marks(): MarkRead {
 		const sessionId = this.transcript.getSessionId();
 		const instance = botSessionInstance(this.transcript);

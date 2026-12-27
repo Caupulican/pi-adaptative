@@ -48,7 +48,6 @@ function checkEnvelopeAndToolCapabilities(input: EvaluateToolGateInput): {
 			paths: [],
 		};
 	}
-
 	const envelope = input.envelope;
 	if (envelope.deniedTools?.includes(input.toolName)) {
 		return {
@@ -61,7 +60,6 @@ function checkEnvelopeAndToolCapabilities(input: EvaluateToolGateInput): {
 			paths: [],
 		};
 	}
-
 	if (envelope.allowedTools && !envelope.allowedTools.includes(input.toolName)) {
 		return {
 			earlyOutcome: {
@@ -73,7 +71,6 @@ function checkEnvelopeAndToolCapabilities(input: EvaluateToolGateInput): {
 			paths: [],
 		};
 	}
-
 	if (!hasCapabilityPolicyForTool(input.toolName)) {
 		return {
 			earlyOutcome: {
@@ -85,7 +82,6 @@ function checkEnvelopeAndToolCapabilities(input: EvaluateToolGateInput): {
 			paths: [],
 		};
 	}
-
 	const callCapabilities = resolveToolCallCapabilities(envelope.capabilities, input.toolName, input.args, input.facts);
 	if (!callCapabilities) {
 		const requirement = describeCapabilityRequirementForTool(input.toolName, input.args, input.facts);
@@ -99,7 +95,6 @@ function checkEnvelopeAndToolCapabilities(input: EvaluateToolGateInput): {
 			paths: [],
 		};
 	}
-
 	const pathAccess = resolveToolCallPathAccess(envelope.capabilities, input.toolName, input.args, input.facts);
 	const paths = pathAccess === "none" ? [] : extractCandidatePaths(input.toolName, input.args);
 	return { paths, ...(pathAccess !== "none" ? { pathAccess } : {}) };
@@ -143,7 +138,6 @@ export function evaluateToolGate(input: EvaluateToolGateInput): GateOutcome {
 	const checked = checkEnvelopeAndToolCapabilities(input);
 	if (checked.earlyOutcome) return checked.earlyOutcome;
 	const envelope = input.envelope!;
-
 	const blocked = checkPathAssessments(checked.paths, (targetPath) =>
 		assessPathWithinEnvelopeSync(envelope, targetPath, {
 			cwd: input.cwd,
@@ -154,7 +148,6 @@ export function evaluateToolGate(input: EvaluateToolGateInput): GateOutcome {
 		}),
 	);
 	if (blocked) return blocked;
-
 	return finalizeGateOutcome();
 }
 
@@ -162,7 +155,6 @@ export async function evaluateToolGateAsync(input: EvaluateToolGateInput): Promi
 	const checked = checkEnvelopeAndToolCapabilities(input);
 	if (checked.earlyOutcome) return checked.earlyOutcome;
 	const envelope = input.envelope!;
-
 	for (const targetPath of checked.paths) {
 		const assessment = await assessPathWithinEnvelopeAsync(envelope, targetPath, {
 			cwd: input.cwd,
@@ -175,6 +167,5 @@ export async function evaluateToolGateAsync(input: EvaluateToolGateInput): Promi
 			return pathBlockOutcome(targetPath, assessment.reasonCode ?? "path_outside_allowed_roots");
 		}
 	}
-
 	return finalizeGateOutcome();
 }

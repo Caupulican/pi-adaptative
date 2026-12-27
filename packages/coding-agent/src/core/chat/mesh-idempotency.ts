@@ -13,11 +13,9 @@ type IncomingReceipt = { readonly promise: Promise<IncomingOutcome>; outcome?: I
 
 export class IncomingChatReceipts {
 	private readonly receipts = new Map<string, IncomingReceipt>();
-
 	clear(): void {
 		this.receipts.clear();
 	}
-
 	receive(key: string, retryFailed: boolean, deliver: () => Promise<IncomingOutcome>): Promise<IncomingOutcome> {
 		const previous = this.receipts.get(key);
 		if (previous) {
@@ -40,7 +38,6 @@ export class IncomingChatReceipts {
 				return Promise.resolve({ failed: true, reply: "The session is already accepting too many peer messages." });
 			}
 		}
-
 		const receipt: IncomingReceipt = {
 			promise: Promise.resolve()
 				.then(deliver)

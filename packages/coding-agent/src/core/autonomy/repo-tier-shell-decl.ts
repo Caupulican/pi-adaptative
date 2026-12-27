@@ -504,6 +504,15 @@ function scanWordInOrder(
 		boolean,
 		string,
 	];
+	const failUnclosed = (reason: string): string => {
+		ctx.onAssignTarget("*");
+		ctx.onUnresolved?.(reason);
+		return collectStripped ? `${stripped} $ ` : "";
+	};
+	const scanInner = (sub: string, inDbl: boolean) =>
+		scanWordInOrder(sub, ctx, depth + 1, inDbl, suppressSingle || inDbl, false, false);
+	const isAdjoined = (before: number, after: number) =>
+		/[\w$]/.test(src[before] ?? "") || /[\w$]/.test(src[after] ?? "");
 	for (let i = 0; i < src.length; i++) {
 		const ch = src[i]!;
 		if (quote === "'") {
@@ -525,13 +534,12 @@ function scanWordInOrder(
 		if (ch === "`") {
 			dollar = false;
 			const close = findBacktickClose(src, i + 1);
-			if (close < 0) {
-				ctx.onAssignTarget("*");
-				ctx.onUnresolved?.("unclosed backtick command substitution");
-				return collectStripped ? `${stripped} $ ` : "";
-			}
+			if (close < 0) return failUnclosed("unclosed backtick command substitution");
 			ctx.onNestedScript?.(unescapeBacktick(src.slice(i + 1, close), quote === '"'));
-			if (collectStripped) stripped += " $ ";
+			if (collectStripped) {
+				ctx.onAssignTarget("*");
+				stripped += " $ ";
+			}
 			i = close;
 			continue;
 		}
@@ -539,13 +547,9 @@ function scanWordInOrder(
 			dollar = false;
 			const curInDouble = quote === '"';
 			const close = findBalancedClose(src, i + 2, "{", "}", !curInDouble && !suppressSingle);
-			if (close < 0) {
-				ctx.onAssignTarget("*");
-				ctx.onUnresolved?.("unclosed parameter expansion");
-				return collectStripped ? `${stripped} $ ` : "";
-			}
+			if (close < 0) return failUnclosed("unclosed parameter expansion");
 			const body = src.slice(i + 2, close);
-			let emitName: string | undefined;
+			let [emitName, safeArithSubst] = [undefined as string | undefined, false];
 			if (/^[ \t\n|]/u.test(body)) {
 				ctx.onAssignTarget("*");
 				ctx.onUnresolved?.("no-fork command substitution");
@@ -556,7 +560,9 @@ function scanWordInOrder(
 				if (nm) {
 					const name = nm[0];
 					let pos = name.length;
+					let hasSub = false;
 					if (rest[pos] === "[") {
+						hasSub = true;
 						const subEnd = findBalancedClose(rest, pos + 1, "[", "]", !curInDouble && !suppressSingle);
 						if (subEnd < 0) ctx.onAssignTarget("*");
 						else {
@@ -565,37 +571,50 @@ function scanWordInOrder(
 						}
 					}
 					const [op, op2] = [rest[pos], rest[pos + 1]];
-					if (!hasPrefix && (op === "=" || (op === ":" && op2 === "="))) {
-						const rhsStart = op === "=" ? pos + 1 : pos + 2;
-						scanWordInOrder(
-							rest.slice(rhsStart),
-							ctx,
-							depth + 1,
-							curInDouble,
-							suppressSingle || curInDouble,
-							false,
-							false,
-						);
+					const isDefOp =
+						!hasPrefix &&
+						op !== undefined &&
+						("-+=?".includes(op) || (op === ":" && op2 !== undefined && "-+=?".includes(op2)));
+					const isAssignOp = !hasPrefix && (op === "=" || (op === ":" && op2 === "="));
+					if (isDefOp && collectStripped && !hasSub) {
+						const rhs = rest.slice(op === ":" ? pos + 2 : pos + 1);
+						const preBound = lookupShellVarBinding(ctx.vars, name, ctx.envCleared);
+						const hasColon = op === ":";
+						const baseOp = hasColon ? op2! : op;
+						const knownSet = preBound?.kind === "set" && (!hasColon || preBound.value !== "");
+						const knownEmpty =
+							preBound?.kind === "unset" || (hasColon && preBound?.kind === "set" && preBound.value === "");
+						let arithRhs = false;
+						if (baseOp === "+") {
+							if (!knownEmpty) {
+								arithRhs = true;
+								scanArithInOrder(rhs, ctx, depth + 1, curInDouble);
+							}
+						} else {
+							if (!knownEmpty) scanArithVarValue(name, ctx, depth, preBound);
+							if (!knownSet) {
+								arithRhs = true;
+								scanArithInOrder(rhs, ctx, depth + 1, curInDouble);
+							}
+						}
+						if (!arithRhs) scanInner(rhs, curInDouble);
+						if (isAssignOp) ctx.onAssignTarget(name);
+						safeArithSubst = true;
+					} else if (isAssignOp) {
+						scanInner(rest.slice(op === "=" ? pos + 1 : pos + 2), curInDouble);
 						ctx.onAssignTarget(name);
-					} else if (op === ":" && !"-+?=".includes(op2 ?? "")) {
+					} else if (op === ":" && (op2 === undefined || !"-+?=".includes(op2))) {
 						scanArithInOrder(rest.slice(pos + 1), ctx, depth + 1, curInDouble);
 					} else if (op !== undefined) {
-						scanWordInOrder(
-							rest.slice(pos + 1),
-							ctx,
-							depth + 1,
-							curInDouble,
-							suppressSingle || curInDouble,
-							false,
-							false,
-						);
-					} else if (!hasPrefix || body[0] === "!") emitName = name;
-				} else {
-					scanWordInOrder(rest, ctx, depth + 1, curInDouble, suppressSingle || curInDouble, false, false);
-				}
+						scanInner(rest.slice(pos + 1), curInDouble);
+					} else if (!hasPrefix && !hasSub) emitName = name;
+					else if (!collectStripped && body[0] === "!") emitName = name;
+					else if (body[0] === "#") safeArithSubst = true;
+				} else if (/^(?:[?$#!]|#[0-9])$/u.test(body)) safeArithSubst = true;
+				else scanInner(rest, curInDouble);
 			}
 			if (collectStripped) {
-				if (emitName && (/\w/.test(src[i - 1] ?? "") || /\w/.test(src[close + 1] ?? ""))) ctx.onAssignTarget("*");
+				if (isAdjoined(i - 1, close + 1) || (!emitName && !safeArithSubst)) ctx.onAssignTarget("*");
 				stripped += emitName ? ` $${emitName} ` : " $ ";
 			}
 			i = close;
@@ -613,24 +632,19 @@ function scanWordInOrder(
 				}
 			}
 			const close = findBalancedClose(src, i + 2, "(", ")", true, true);
-			if (close < 0) {
-				ctx.onAssignTarget("*");
-				ctx.onUnresolved?.("unclosed command substitution");
-				return collectStripped ? `${stripped} $ ` : "";
-			}
+			if (close < 0) return failUnclosed("unclosed command substitution");
 			ctx.onNestedScript?.(src.slice(i + 2, close));
-			if (collectStripped) stripped += " $ ";
+			if (collectStripped) {
+				ctx.onAssignTarget("*");
+				stripped += " $ ";
+			}
 			i = close;
 			continue;
 		}
 		if (ch === "$" && src[i + 1] === "[") {
 			dollar = false;
 			const close = findBalancedClose(src, i + 2, "[", "]", true, false);
-			if (close < 0) {
-				ctx.onAssignTarget("*");
-				ctx.onUnresolved?.("unclosed arithmetic expansion");
-				return collectStripped ? `${stripped} $ ` : "";
-			}
+			if (close < 0) return failUnclosed("unclosed arithmetic expansion");
 			scanArithInOrder(src.slice(i + 2, close), ctx, depth + 1, quote === '"');
 			if (collectStripped) stripped += " $ ";
 			i = close;
@@ -639,16 +653,14 @@ function scanWordInOrder(
 		if (allowProcess && quote === "" && (ch === "<" || ch === ">") && src[i + 1] === "(") {
 			dollar = false;
 			const close = findBalancedClose(src, i + 2, "(", ")", true, true);
-			if (close < 0) {
-				ctx.onAssignTarget("*");
-				ctx.onUnresolved?.("unclosed process substitution");
-				return collectStripped ? `${stripped} $ ` : "";
-			}
+			if (close < 0) return failUnclosed("unclosed process substitution");
 			ctx.onNestedScript?.(src.slice(i + 2, close));
 			if (collectStripped) stripped += " $ ";
 			i = close;
 			continue;
 		}
+		if (collectStripped && ch === "$" && (/[0-9@*-]/.test(src[i + 1] ?? "") || (quote === "" && src[i + 1] === "'")))
+			ctx.onAssignTarget("*");
 		if (quote === '"') {
 			if (ch === '"') quote = "";
 			if (collectStripped) stripped += ch;
@@ -665,6 +677,21 @@ function scanWordInOrder(
 		if (collectStripped) stripped += ch;
 	}
 	return stripped;
+}
+
+function scanArithVarValue(
+	ident: string,
+	ctx: WordScanCtx,
+	depth: number,
+	bound = lookupShellVarBinding(ctx.vars, ident, ctx.envCleared),
+): void {
+	if (ctx.seenArithVars.has(ident)) return;
+	if (bound?.kind === "unknown") {
+		if (!bound.numeric) ctx.onAssignTarget("*");
+	} else if (bound?.kind === "set" && !/^\s*(?:[+-]?\d+)?\s*$/.test(bound.value)) {
+		ctx.seenArithVars.add(ident);
+		scanArithInOrder(bound.value, ctx, depth + 1, false);
+	}
 }
 
 function scanArithInOrder(expr: string, ctx: WordScanCtx, depth = 0, inDouble = false): void {
@@ -687,24 +714,16 @@ function scanArithInOrder(expr: string, ctx: WordScanCtx, depth = 0, inDouble = 
 		if (sub) scanArithInOrder(sub, ctx, depth + 1, inDouble);
 		return " ";
 	});
-	const hasResidualAssign = ARITH_HAS_ASSIGN_RE.test(after);
+	const hasResidualAssign = ARITH_HAS_ASSIGN_RE.test(after) || /\$\w+\$|\w\$\w/.test(after);
 	for (const m of after.matchAll(ARITH_IDENT_RE)) readIdents.push(m[1]!);
-	for (const ident of readIdents) {
-		if (ctx.seenArithVars.has(ident)) continue;
-		const bound = lookupShellVarBinding(ctx.vars, ident, ctx.envCleared);
-		if (bound?.kind === "unknown") {
-			if (!bound.numeric) ctx.onAssignTarget("*");
-		} else if (
-			bound?.kind === "set" &&
-			!/^\s*(?:[+-]?\d+)?\s*$/.test(bound.value) &&
-			!/^\s*\/[^$`]*$/.test(bound.value)
-		) {
-			ctx.seenArithVars.add(ident);
-			scanArithInOrder(bound.value, ctx, depth + 1, false);
-		}
-	}
+	for (const ident of readIdents) scanArithVarValue(ident, ctx, depth);
 	for (const name of assignedNames) ctx.onAssignTarget(name, true);
 	if (hasResidualAssign) ctx.onAssignTarget("*");
+}
+
+export function dropTouchedVars(s: ShellWalkState, bt: Set<string>): void {
+	if (bt.has("*")) poisonShellWalkState(s);
+	else for (const n of [...bt]) invalidateAssignTarget(n, s, bt);
 }
 
 function invalidateAssignTarget(target: string, ts: ShellWalkState, touched?: Set<string>, numeric = false): void {
@@ -789,18 +808,13 @@ export function applyShellPrefixes(
 	touched: Set<string> | undefined,
 	commitVars: boolean,
 	hooks?: WordExpansionHooks,
-	expand = true,
-	readVars: ReadonlyShellVarMap = ts.vars,
 ): void {
 	for (const p of prefix) {
-		if (expand) {
-			if (p.subscript) applyArithAssignMutations(p.subscript, ts, touched, hooks);
-			applyWordExpansionsInOrder(p.rawValue ?? p.value, ts, touched, hooks);
-			const ref = resolveNamerefTarget(ts.namerefs, p.name);
-			const target = ref.poisonAll ? "*" : ref.isRef ? ref.target : p.name;
-			if (ts.integerVars.has(target) || ts.integerVars.has("*"))
-				applyArithAssignMutations(p.value, ts, touched, hooks);
-		}
+		if (p.subscript) applyArithAssignMutations(p.subscript, ts, touched, hooks);
+		applyWordExpansionsInOrder(p.rawValue ?? p.value, ts, touched, hooks);
+		const ref = resolveNamerefTarget(ts.namerefs, p.name);
+		const target = ref.poisonAll ? "*" : ref.isRef ? ref.target : p.name;
+		if (ts.integerVars.has(target) || ts.integerVars.has("*")) applyArithAssignMutations(p.value, ts, touched, hooks);
 		if (commitVars)
 			applyShellAssignment(
 				p.name,
@@ -810,7 +824,7 @@ export function applyShellPrefixes(
 				touched,
 				p.rawValue,
 				p.append,
-				readVars,
+				ts.vars,
 				undefined,
 				Boolean(p.subscript),
 			);
@@ -979,12 +993,11 @@ export function applyShellDeclBuiltin(
 			const arg = args[j]!;
 			const a = arg.value;
 			if (!end && a === "--") end = true;
-			else if (!end && a.startsWith("-") && a.length > 1) {
-				if (arg.unresolved) {
-					poisonAll();
-					hooks?.onMapfileCallback?.(undefined, "mapfile option is unresolved");
-					return;
-				}
+			else if (!end && arg.unresolved) {
+				poisonAll();
+				hooks?.onMapfileCallback?.(undefined, "mapfile option is unresolved");
+				return;
+			} else if (!end && a.startsWith("-") && a.length > 1) {
 				for (let k = 1; k < a.length; k++) {
 					const opt = a[k]!;
 					if ("dnOsuCc".includes(opt)) {
@@ -1027,7 +1040,8 @@ export function applyShellDeclBuiltin(
 		else if (pv && a.length === 2 && args[j + 1]) drop(args[++j]!);
 		else if (pv && a.length > 2) drop(arg, 2);
 		else if (cmdName === "printf") {
-			if (end) break;
+			if (!end && arg.unresolved) poisonAll();
+			break;
 		} else if (!end && cmdName === "read" && a.startsWith("-") && a.length > 1) {
 			if (arg.unresolved) poisonAll();
 			for (let k = 1; k < a.length; k++) {

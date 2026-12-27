@@ -62,13 +62,11 @@ export function parseRegExp(pattern: string, flags: string): ParsedRegExp {
 	if (!VALID_FLAGS_RE.test(flags) || new Set(flags).size !== flags.length) {
 		throw new CodeModeSyntaxError("Unsupported or duplicate RegExp flags");
 	}
-
 	const unicode = flags.includes("u");
 	let pos = 0;
 	let captureCount = 0;
 	const groupNames: Record<string, number> = Object.create(null);
 	let hasLookaround = false;
-
 	const nodeUnits = (node: RegexNode): number => {
 		switch (node.kind) {
 			case "empty":
@@ -96,13 +94,11 @@ export function parseRegExp(pattern: string, flags: string): ParsedRegExp {
 			}
 		}
 	};
-
 	const assertComplexity = (units: number): void => {
 		if (units > MAX_NFA_STATES) {
 			throw new CodeModeLimitError("RegExp complexity limit exceeded");
 		}
 	};
-
 	const readCodePoint = (): number => {
 		if (unicode) {
 			const cp = pattern.codePointAt(pos)!;
@@ -111,7 +107,6 @@ export function parseRegExp(pattern: string, flags: string): ParsedRegExp {
 		}
 		return pattern.charCodeAt(pos++);
 	};
-
 	const readHex = (digits: number): number => {
 		if (pos + digits > pattern.length) {
 			throw new CodeModeSyntaxError("Incomplete RegExp hex escape");
@@ -123,7 +118,6 @@ export function parseRegExp(pattern: string, flags: string): ParsedRegExp {
 		pos += digits;
 		return Number.parseInt(slice, 16);
 	};
-
 	const readBracedHex = (): number => {
 		const close = pattern.indexOf("}", pos);
 		if (close === -1) throw new CodeModeSyntaxError("Unterminated RegExp Unicode escape");
@@ -136,7 +130,6 @@ export function parseRegExp(pattern: string, flags: string): ParsedRegExp {
 		pos = close + 1;
 		return value;
 	};
-
 	const parseClassEscape = (): { shorthand?: ShorthandKind; codePoint?: number } => {
 		if (pos >= pattern.length) throw new CodeModeSyntaxError("Trailing backslash in RegExp");
 		const esc = pattern[pos++];
@@ -189,7 +182,6 @@ export function parseRegExp(pattern: string, flags: string): ParsedRegExp {
 				return { codePoint: readCodePoint() };
 		}
 	};
-
 	const parseCharClass = (): RegexNode => {
 		pos++; // skip '['
 		let negated = false;
@@ -242,7 +234,6 @@ export function parseRegExp(pattern: string, flags: string): ParsedRegExp {
 		if (!closed) throw new CodeModeSyntaxError("Unterminated character class");
 		return { kind: "charClass", negated, ranges, shorthands };
 	};
-
 	const parseGroupName = (): string => {
 		const end = pattern.indexOf(">", pos);
 		if (end === -1 || end === pos) throw new CodeModeSyntaxError("Invalid named capturing group");
@@ -253,7 +244,6 @@ export function parseRegExp(pattern: string, flags: string): ParsedRegExp {
 		pos = end + 1;
 		return name;
 	};
-
 	const containsRepeat = (node: RegexNode): boolean => {
 		switch (node.kind) {
 			case "repeat":
@@ -269,7 +259,6 @@ export function parseRegExp(pattern: string, flags: string): ParsedRegExp {
 				return false;
 		}
 	};
-
 	const parseAtom = (): RegexNode => {
 		const ch = pattern[pos];
 		if (ch === undefined || ch === "|" || ch === ")") {
@@ -375,7 +364,6 @@ export function parseRegExp(pattern: string, flags: string): ParsedRegExp {
 		}
 		return { kind: "literal", codePoint: readCodePoint() };
 	};
-
 	const parseQuantifierSuffix = (atom: RegexNode): RegexNode => {
 		let min: number;
 		let max: number | null;
@@ -416,7 +404,6 @@ export function parseRegExp(pattern: string, flags: string): ParsedRegExp {
 		assertComplexity(nodeUnits(repeated));
 		return repeated;
 	};
-
 	const parseSequence = (): RegexNode => {
 		const parts: RegexNode[] = [];
 		while (pos < pattern.length && pattern[pos] !== "|" && pattern[pos] !== ")") {
@@ -428,7 +415,6 @@ export function parseRegExp(pattern: string, flags: string): ParsedRegExp {
 		if (parts.length === 1) return parts[0]!;
 		return { kind: "seq", parts };
 	};
-
 	const parseAlternation = (): RegexNode => {
 		const branches: RegexNode[] = [parseSequence()];
 		while (pattern[pos] === "|") {
@@ -438,14 +424,12 @@ export function parseRegExp(pattern: string, flags: string): ParsedRegExp {
 		if (branches.length === 1) return branches[0]!;
 		return { kind: "alt", branches };
 	};
-
 	const ast = parseAlternation();
 	if (pos !== pattern.length) {
 		throw new CodeModeSyntaxError("Unmatched closing parenthesis in RegExp");
 	}
 	const unitCount = nodeUnits(ast);
 	assertComplexity(unitCount);
-
 	return {
 		ast,
 		flags,
@@ -465,7 +449,6 @@ export function parseRegExp(pattern: string, flags: string): ParsedRegExp {
  */
 export function isProvablyLinearAst(parsed: ParsedRegExp): boolean {
 	const ignoreCase = parsed.flags.includes("i");
-
 	type AsciiMask = { known: boolean; bits: Uint32Array };
 	const fullMask = (): AsciiMask => ({ known: false, bits: new Uint32Array(4) });
 	const emptyMask = (): AsciiMask => ({ known: true, bits: new Uint32Array(4) });
@@ -494,7 +477,6 @@ export function isProvablyLinearAst(parsed: ParsedRegExp): boolean {
 		}
 		return true;
 	};
-
 	const atomAsciiMask = (node: RegexNode): AsciiMask => {
 		if (node.kind === "literal") {
 			const mask = emptyMask();
@@ -530,7 +512,6 @@ export function isProvablyLinearAst(parsed: ParsedRegExp): boolean {
 		}
 		return fullMask();
 	};
-
 	const firstChars = (node: RegexNode): { nullable: boolean; mask: AsciiMask } => {
 		switch (node.kind) {
 			case "empty":
@@ -573,13 +554,11 @@ export function isProvablyLinearAst(parsed: ParsedRegExp): boolean {
 			}
 		}
 	};
-
 	const unwrapSingleCharAtom = (node: RegexNode): RegexNode | undefined => {
 		if (node.kind === "literal" || node.kind === "charClass") return node;
 		if (node.kind === "group") return unwrapSingleCharAtom(node.child);
 		return undefined;
 	};
-
 	const startsWithUnmultilineAnchor = (node: RegexNode): boolean => {
 		if (parsed.flags.includes("m")) return false;
 		if (node.kind === "anchor") return node.anchor === "start";
@@ -588,7 +567,6 @@ export function isProvablyLinearAst(parsed: ParsedRegExp): boolean {
 		return false;
 	};
 	const anchoredStart = startsWithUnmultilineAnchor(parsed.ast);
-
 	const checkNode = (
 		node: RegexNode,
 		inRepeat: boolean,
@@ -661,7 +639,6 @@ export function isProvablyLinearAst(parsed: ParsedRegExp): boolean {
 			}
 		}
 	};
-
 	const atRootEnd = true;
 	return checkNode(parsed.ast, false, emptyMask(), atRootEnd, true);
 }

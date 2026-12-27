@@ -54,7 +54,6 @@ export class AgentSessionWorkState {
 	private readonly background = new IndependentObserverSet<() => void>();
 	private queued = false;
 	private cancelPending?: () => void;
-
 	constructor(ports: AgentSessionWorkStatePorts) {
 		this.ports = ports;
 	}
@@ -82,7 +81,6 @@ export class AgentSessionWorkState {
 			);
 		});
 	};
-
 	subscribeActivity(listener: () => void): () => void {
 		// Foreground recovery also wakes on continuation and self-compaction changes.
 		const offForeground = this.ports.foregroundRecovery().subscribeActivity(listener);
@@ -92,7 +90,6 @@ export class AgentSessionWorkState {
 			offBackground();
 		};
 	}
-
 	isSettled(): boolean {
 		return (
 			this.isForegroundSettled() &&
@@ -100,7 +97,6 @@ export class AgentSessionWorkState {
 			!this.ports.backgroundLanes().hasActivity
 		);
 	}
-
 	cancelSettlement(): void {
 		this.cancelPending?.();
 	}
@@ -157,7 +153,6 @@ export class AgentSessionWorkState {
 			throw error;
 		}
 	}
-
 	getSessionWorkState(): SessionWorkerState {
 		const activity = this.ports.getForegroundActivity();
 		const lanes = this.ports.backgroundLanes();

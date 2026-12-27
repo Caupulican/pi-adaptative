@@ -88,7 +88,6 @@ export class BotSessionSpend {
 	private readonly ledger: BotSpendLedger;
 	private readonly windows: BotSpendWindows;
 	private readonly transcript: SessionManager;
-
 	constructor(
 		agentId: string,
 		home: Pick<BotHome, "spendFile">,

@@ -173,7 +173,6 @@ export interface WorkerToolAdapterSources {
  */
 export class WorkerToolAdapterRegistry {
 	private readonly adapters = new Map<string, WorkerToolAdapter>();
-
 	register(adapter: WorkerToolAdapter): this {
 		const name = adapter.name.trim();
 		if (!name) throw new TypeError("Worker tool adapter name must not be empty.");
@@ -184,19 +183,15 @@ export class WorkerToolAdapterRegistry {
 		this.adapters.set(name, Object.freeze({ ...adapter, name }));
 		return this;
 	}
-
 	has(name: string): boolean {
 		return this.adapters.has(name);
 	}
-
 	names(): readonly string[] {
 		return [...this.adapters.keys()];
 	}
-
 	description(name: string): string | undefined {
 		return this.adapters.get(name)?.description;
 	}
-
 	materialize(name: string, context: WorkerToolAdapterContext): WorkerToolAdapterMaterialization {
 		const adapter = this.adapters.get(name);
 		if (!adapter) return { ok: false, reason: unsupportedWorkerToolReason(name) };

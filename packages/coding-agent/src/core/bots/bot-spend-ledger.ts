@@ -207,7 +207,6 @@ export class BotSpendLedger {
 	private held = false;
 	/** The owner was told the record is held in place. */
 	private toldHeld = false;
-
 	constructor(file: string, ports: BotSpendLedgerPorts) {
 		this.file = file;
 		this.ports = ports;

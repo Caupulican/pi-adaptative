@@ -463,27 +463,27 @@ function boundedOccurrences(text: string, token: string): BoundedSpan[] {
 	return spans;
 }
 
-function hasExtThenSuppressionVerb(target: string, cursor: number, maxTokens: number): boolean {
+function findExtEndBeforeSuppressionVerb(target: string, cursor: number, maxTokens: number): number | undefined {
 	let pos = cursor;
-	let sawExt = false;
+	let extEnd: number | undefined;
 	for (let k = 0; k < maxTokens; k++) {
 		const wsMatch = HORIZONTAL_WS.exec(target.slice(pos));
-		if (!wsMatch) return false;
+		if (!wsMatch) return undefined;
 		const tokStart = pos + wsMatch[0].length;
 		const tokMatch = UNQUOTED_PATH_TOKEN.exec(target.slice(tokStart));
-		if (!tokMatch) return false;
+		if (!tokMatch) return undefined;
 		const raw = tokMatch[0];
-		if (raw.startsWith("./") || raw.startsWith("../")) return false;
+		if (raw.startsWith("./") || raw.startsWith("../")) return undefined;
 		const trimmed = raw.replace(TRAILING_SENTENCE_PUNCT, "");
-		if (!trimmed) return false;
+		if (!trimmed) return undefined;
 		const lower = trimmed.toLowerCase();
-		if (sawExt) return SUPPRESSION_VERBS.has(lower);
-		if (CLAUSE_PREDICATE_VERBS.has(lower)) return false;
-		if (trimmed.length < raw.length) return false;
-		if (HAS_FILE_EXTENSION.test(trimmed)) sawExt = true;
+		if (extEnd !== undefined) return SUPPRESSION_VERBS.has(lower) ? extEnd : undefined;
+		if (CLAUSE_PREDICATE_VERBS.has(lower)) return undefined;
+		if (trimmed.length < raw.length) return undefined;
+		if (HAS_FILE_EXTENSION.test(trimmed)) extEnd = tokStart + trimmed.length;
 		pos = tokStart + raw.length;
 	}
-	return false;
+	return undefined;
 }
 
 /** Resolve all bounded path mentions in `claim` once, letting the longest matching span consume its interval. */
@@ -561,8 +561,7 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 							if (awaitingVerbAfterExt) break;
 						}
 						if (!awaitingVerbAfterExt && count < 6 && nextTrimmed.length === nextRaw.length) {
-							let allowContinue = !CLAUSE_PREDICATE_VERBS.has(nextLower);
-							if (!allowContinue) {
+							if (CLAUSE_PREDICATE_VERBS.has(nextLower)) {
 								const prefixMention = target.slice(start, end);
 								const lastTok = (prefixMention.split(/[^\S\r\n\u2028\u2029]+/).at(-1) ?? "")
 									.replace(/^(?:\.\/)+/, "")
@@ -570,15 +569,16 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 								const knownPrefix =
 									normalizeRelativeMention(prefixMention, byNormalized) !== null ||
 									(lastTok.length > 0 && suffixOwners.has(lastTok));
-								allowContinue =
-									!knownPrefix && hasExtThenSuppressionVerb(target, nextStart + nextRaw.length, 6 - count);
+								const lookaheadEnd = knownPrefix
+									? undefined
+									: findExtEndBeforeSuppressionVerb(target, nextStart + nextRaw.length, 6 - count);
+								if (lookaheadEnd !== undefined) end = lookaheadEnd;
+								break;
 							}
-							if (allowContinue) {
-								sawVerb = true;
-								sawNonVerbAfterVerb = false;
-								cursor = nextStart + nextRaw.length;
-								continue;
-							}
+							sawVerb = true;
+							sawNonVerbAfterVerb = false;
+							cursor = nextStart + nextRaw.length;
+							continue;
 						}
 					}
 					break;

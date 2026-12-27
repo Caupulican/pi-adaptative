@@ -181,20 +181,17 @@ export class ProtectedPathWatch {
 	private readonly runBaseline: Fingerprints;
 	private readonly runBaselineAt: number;
 	private coverage: "within_bounds" | "truncated" | "reported" = "within_bounds";
-
 	constructor(workerId: string, cwd: string, agentDir: string) {
 		this.workerId = workerId;
 		this.scope = protectedPathScope(cwd, agentDir);
 		this.runBaselineAt = Date.now();
 		this.runBaseline = this.snapshot();
 	}
-
 	private snapshot(): Fingerprints {
 		const { entries, truncated } = fingerprint(this.scope.paths, this.scope.explained);
 		if (truncated && this.coverage === "within_bounds") this.coverage = "truncated";
 		return entries;
 	}
-
 	private record(change: { path: string; before: string; after: string }, scope: ProtectedPathFinding["scope"]): void {
 		const key = `${scope}\0${change.path}`;
 		if (this.seen.has(key)) return;

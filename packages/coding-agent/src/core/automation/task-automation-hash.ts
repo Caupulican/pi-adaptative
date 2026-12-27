@@ -17,7 +17,6 @@ export function computeScriptFileHash(scriptPath: string, cwd: string): string |
 	if (!scriptPath || typeof scriptPath !== "string" || !cwd || typeof cwd !== "string") {
 		return undefined;
 	}
-
 	try {
 		const root = realpathSync(resolve(cwd));
 		const target = realpathSync(resolve(cwd, scriptPath));

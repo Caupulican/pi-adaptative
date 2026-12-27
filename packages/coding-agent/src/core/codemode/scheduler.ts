@@ -160,7 +160,6 @@ export class CodeModeScheduler {
 		dispatch: createConcurrencyLimiter(MAX_CODEMODE_CONCURRENT_DISPATCH_CALLS),
 	} satisfies Record<PoolKind, PoolLimiter>;
 	private readonly admitParallel = createConcurrencyLimiter(MAX_CODEMODE_CONCURRENT_ADMISSIONS);
-
 	private runInPool<T>(pool: PoolKind, task: () => Promise<T>, signal: AbortSignal): Promise<T> {
 		// Acquire the process or search slot before the general I/O slot so queued work cannot starve I/O.
 		if (pool === "process") {
@@ -175,7 +174,6 @@ export class CodeModeScheduler {
 		}
 		return assertNever(pool);
 	}
-
 	async schedule<T, TProducer = unknown>(request: ScheduleCallRequest<T, TProducer>): Promise<T> {
 		const {
 			policy,
@@ -188,7 +186,6 @@ export class CodeModeScheduler {
 			onImmediateSettled,
 		} = request;
 		let abandonStarted: (() => void) | undefined;
-
 		const runBody = async (started: StartedRunCall<TProducer>): Promise<T> => {
 			abandonStarted = started.abandon;
 			const guardedRun = async (): Promise<NestedCallOutcome<TProducer>> => {
@@ -198,7 +195,6 @@ export class CodeModeScheduler {
 			const outcome = await this.runInPool(policy.pool, guardedRun, signal);
 			return onBodySettled(started, outcome);
 		};
-
 		const startLockedBody = (started: StartedRunCall<TProducer>): Promise<T> => {
 			abandonStarted = started.abandon;
 			if (!started.isReadOnly || started.isMutation) {
@@ -210,7 +206,6 @@ export class CodeModeScheduler {
 			const key = resolveMutationKey(started.mutationTarget, started.cwd ?? defaultCwd);
 			return sharedMutationByPath(key, () => runBody(started), signal);
 		};
-
 		const runAtReservedPosition = async (): Promise<T> => {
 			const prevAdmission = this.admissionTail;
 			const step = Promise.withResolvers<void>();
@@ -228,7 +223,6 @@ export class CodeModeScheduler {
 			}
 			return await bodyPromise;
 		};
-
 		try {
 			if (policy.admission === "fifo") return await runAtReservedPosition();
 			const pending = this.admitParallel(async () => {

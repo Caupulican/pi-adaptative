@@ -15,7 +15,9 @@ import {
 	readPackageIdentity,
 } from "../src/core/objective-execution/delivery-intent.ts";
 import {
+	CandidateChangedBeforeDispatch,
 	CommitIndexSyncError,
+	CommitPublicationIndeterminateError,
 	candidateTreeDigest,
 	createRepoGitDelivery,
 	type DeliveryProofObservation,
@@ -645,5 +647,57 @@ it("reports CommitIndexSyncError with indexRepairPending and does not mark candi
 	});
 	expect(deliveryCandidateIdentityLost(result)).toBe(false);
 	expect(git.proveDelivery).not.toHaveBeenCalled();
+	expect(git.push).not.toHaveBeenCalled();
+});
+
+it("forwards approvalBinding from certified candidate into git.commit (R25 #1)", async () => {
+	const { input, git } = fixture();
+	const binding = "r25-approval-binding-01";
+	const resultWithBinding = await executeDelivery({
+		...input,
+		approvedCandidate: { ...input.approvedCandidate!, approvalBinding: binding },
+	});
+	expect(resultWithBinding.commit?.state).toBe("proven");
+	expect(git.commit).toHaveBeenCalledWith(expect.objectContaining({ approvalBinding: binding }));
+
+	git.commit.mockClear();
+	const resultWithoutBinding = await executeDelivery(input);
+	expect(resultWithoutBinding.commit?.state).toBe("proven");
+	const callArgs = git.commit.mock.calls[0] as unknown as [Record<string, unknown>] | undefined;
+	expect("approvalBinding" in (callArgs?.[0] ?? {})).toBe(false);
+});
+
+it("reports CommitPublicationIndeterminateError without losing candidate identity (R25 #4)", async () => {
+	const { input, git } = fixture();
+	const sha = "b".repeat(40);
+	git.commit.mockRejectedValueOnce(new CommitPublicationIndeterminateError(sha, new Error("update-ref timeout")));
+	const result = await executeDelivery(input);
+	expect(result.commit).toEqual({
+		state: "failed",
+		error: `commit_publication_indeterminate:${sha}`,
+		detail: { sha, publicationIndeterminate: true },
+	});
+	expect(result.commit?.state === "failed" ? result.commit.candidateChangedBeforeDispatch : undefined).toBeUndefined();
+	expect(deliveryCandidateIdentityLost(result)).toBe(false);
+	expect(git.proveDelivery).not.toHaveBeenCalled();
+	expect(git.push).not.toHaveBeenCalled();
+});
+
+it.each([
+	["ObjectiveExecutionInterruptedError", new ObjectiveExecutionInterruptedError("goal_changed")],
+	["CandidateChangedBeforeDispatch", new CandidateChangedBeforeDispatch("head_moved_post_commit")],
+] as const)("preserves landed sha when proveDelivery throws %s after commit (R25 #4)", async (_label, proveError) => {
+	const { input, git } = fixture();
+	const sha = "c".repeat(40);
+	git.commit.mockResolvedValueOnce({ sha });
+	git.proveDelivery.mockRejectedValueOnce(proveError);
+	const result = await executeDelivery(input);
+	expect(result.commit).toEqual({
+		state: "failed",
+		error: proveError.message,
+		detail: { sha },
+	});
+	expect(result.commit?.state === "failed" ? result.commit.candidateChangedBeforeDispatch : undefined).toBeUndefined();
+	expect(deliveryCandidateIdentityLost(result)).toBe(false);
 	expect(git.push).not.toHaveBeenCalled();
 });

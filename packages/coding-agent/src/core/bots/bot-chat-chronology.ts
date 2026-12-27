@@ -82,7 +82,6 @@ export class BotChatChronology {
 		readonly AgentMessage[],
 		{ readonly inbox: readonly AgentMessage[]; readonly result: AgentMessage[] }
 	>();
-
 	view(
 		earlier: readonly AgentMessage[],
 		current: readonly AgentMessage[],
@@ -115,7 +114,6 @@ export class BotChatChronology {
 				return cached.result;
 			}
 		}
-
 		const result =
 			earlier.length && !inbox.length
 				? mergeByTime(earlier, current)

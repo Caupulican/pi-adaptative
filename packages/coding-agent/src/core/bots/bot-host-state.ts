@@ -153,7 +153,6 @@ export class BotHostStateWriter {
 	private readonly file: string;
 	private readonly base: Omit<BotHostState, "state">;
 	private lastText: string | undefined;
-
 	constructor(
 		agentDir: string,
 		base: { agentId: string; hostKind: BotHostKind; hostSessionId?: string; botSessionId: string; holder: string },

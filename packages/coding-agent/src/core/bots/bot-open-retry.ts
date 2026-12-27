@@ -104,7 +104,6 @@ interface Attempts {
 export class BotOpenRetries {
 	private readonly ports: BotOpenRetryPorts;
 	private readonly attempts = new Map<string, Attempts>();
-
 	constructor(ports: BotOpenRetryPorts) {
 		this.ports = ports;
 	}
@@ -146,7 +145,6 @@ export class BotOpenRetries {
 		this.attempts.get(agentId)?.alarm?.stop();
 		this.attempts.delete(agentId);
 	}
-
 	stop(): void {
 		for (const { alarm } of this.attempts.values()) alarm?.stop();
 		this.attempts.clear();

@@ -20,6 +20,7 @@ import {
 	createExtension,
 	createExtensionRuntime,
 	EXTENSION_FACTORY_TIMEOUT_MS,
+	isExtensionOwnerActive,
 	runExtensionFactory,
 } from "./factory-runtime.ts";
 import { isExtensionGenerationInactive } from "./lifecycle.ts";
@@ -223,10 +224,26 @@ export async function loadExtension(
 	}
 }
 
+function assertLazyExtensionActive(
+	runtime: ExtensionRuntime,
+	extension: Extension,
+	assertAdmitted?: () => void,
+	callAssertAdmitted?: () => void,
+): void {
+	runtime.assertActive();
+	if (isExtensionGenerationInactive(extension) || !isExtensionOwnerActive(runtime, extension.disposers)) {
+		throw new Error(`Lazy extension generation is no longer active: ${extension.path}`);
+	}
+	assertAdmitted?.();
+	callAssertAdmitted?.();
+}
+
 function createLazyToolDefinition(
 	extension: Extension,
+	runtime: ExtensionRuntime,
 	manifest: LazyToolManifest,
 	load: () => Promise<void>,
+	assertAdmitted?: () => void,
 ): ToolDefinition {
 	const name = String(manifest.name).trim();
 	const definition: ToolDefinition = {
@@ -246,7 +263,10 @@ function createLazyToolDefinition(
 				? manifest.executionMode
 				: undefined,
 		execute: async (toolCallId, params, signal, onUpdate, ctx) => {
+			const assertCurrent = () => assertLazyExtensionActive(runtime, extension, assertAdmitted);
+			assertCurrent();
 			await load();
+			assertCurrent();
 			const loadedDefinition = extension.tools.get(name)?.definition;
 			if (!loadedDefinition || loadedDefinition === definition) {
 				throw new Error(`Lazy extension ${extension.path} did not register tool ${name}`);
@@ -272,26 +292,35 @@ function createLazyExtension(
 	const extension = createExtension(extensionPath, resolvedPath);
 	// Marked before the factory has run: a granted lazy tool's very first call already gets the restricted context.
 	if (toolOnly !== undefined) markToolOnlyExtension(extension, toolOnly);
-	const load = async (): Promise<void> => {
-		if (isExtensionGenerationInactive(extension)) {
-			throw new Error(`Lazy extension generation is no longer active: ${extension.path}`);
-		}
+	const load = async (callAssertAdmitted?: () => void): Promise<void> => {
+		const assertCurrent = () => assertLazyExtensionActive(runtime, extension, assertAdmitted, callAssertAdmitted);
+		assertCurrent();
 		if (extension.lazy?.loaded) return;
-		if (extension.lazy?.loading) return extension.lazy.loading;
+		if (extension.lazy?.loading) {
+			await extension.lazy.loading;
+			assertCurrent();
+			return;
+		}
 
 		const loading = (async () => {
-			assertAdmitted?.();
+			assertCurrent();
 			const factory = await loadExtensionModule(resolvedPath, transformCacheAgentDir);
 			if (!factory) {
 				throw new Error(`Extension does not export a valid factory function: ${extensionPath}`);
 			}
-			await runExtensionFactory(factory, extension, runtime, cwd, eventBus, agentDir, { toolOnly });
+			assertCurrent();
+			await runExtensionFactory(factory, extension, runtime, cwd, eventBus, agentDir, {
+				toolOnly,
+				assertAdmitted: assertCurrent,
+			});
+			assertCurrent();
 			if (extension.lazy) extension.lazy.loaded = true;
 		})();
 
 		if (extension.lazy) extension.lazy.loading = loading;
 		try {
 			await loading;
+			assertCurrent();
 		} finally {
 			if (extension.lazy) extension.lazy.loading = undefined;
 		}
@@ -301,7 +330,7 @@ function createLazyExtension(
 	for (const tool of lazyTools) {
 		const name = String(tool.name).trim();
 		extension.tools.set(name, {
-			definition: createLazyToolDefinition(extension, tool, load),
+			definition: createLazyToolDefinition(extension, runtime, tool, load, assertAdmitted),
 			sourceInfo: extension.sourceInfo,
 		});
 	}

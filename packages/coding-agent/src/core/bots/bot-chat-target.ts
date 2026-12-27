@@ -39,11 +39,9 @@ export function parseDirectChatAddress(
 	if (body.length === 0) {
 		return undefined;
 	}
-
 	if (rawTarget === "root" || rawTarget === "brain") {
 		return { target: { kind: "root" }, body };
 	}
-
 	if (rawTarget.startsWith("team:")) {
 		const teamId = rawTarget.slice(5);
 		if (!teamId || !BOT_OR_TEAM_ID_REGEX.test(teamId)) {
@@ -51,7 +49,6 @@ export function parseDirectChatAddress(
 		}
 		return { target: { kind: "team", teamId }, body };
 	}
-
 	if (rawTarget.startsWith("bot:")) {
 		const agentId = rawTarget.slice(4);
 		if (!agentId || !BOT_OR_TEAM_ID_REGEX.test(agentId)) {
@@ -59,14 +56,11 @@ export function parseDirectChatAddress(
 		}
 		return { target: { kind: "bot", agentId }, body };
 	}
-
 	if (knownTeamIds.has(rawTarget)) {
 		return { target: { kind: "team", teamId: rawTarget }, body };
 	}
-
 	if (knownBotIds.has(rawTarget)) {
 		return { target: { kind: "bot", agentId: rawTarget }, body };
 	}
-
 	return undefined;
 }

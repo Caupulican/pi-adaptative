@@ -211,7 +211,6 @@ export class SlackChannelProvider extends ChannelTransport implements ChannelPro
 	private readonly tokenPaths: { readonly app: string; readonly bot: string };
 	private readonly webSocketOverride: typeof globalThis.WebSocket | undefined;
 	private tokens: SlackTokens | undefined;
-
 	constructor(options: SlackChannelProviderOptions) {
 		super(options);
 		this.tokenPaths = slackTokenPaths(options.agentDir);
@@ -235,11 +234,9 @@ export class SlackChannelProvider extends ChannelTransport implements ChannelPro
 			}),
 		};
 	}
-
 	protected forgetRun(): void {
 		this.tokens = undefined;
 	}
-
 	async send(message: ChannelMessage): Promise<void> {
 		const target = typeof message.address === "string" ? ADDRESS.exec(message.address) : null;
 		const channel = target?.[1];
@@ -276,7 +273,6 @@ export class SlackChannelProvider extends ChannelTransport implements ChannelPro
 			classifyRefusal: classifySlackRefusal,
 		});
 	}
-
 	private call(
 		method: "apps.connections.open" | "chat.postMessage",
 		token: keyof SlackTokens,

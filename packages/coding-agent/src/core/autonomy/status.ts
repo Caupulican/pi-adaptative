@@ -82,32 +82,26 @@ function sanitizeMetadata(
 
 export function formatAutonomyStatus(args: AutonomyStatusSnapshot): string {
 	const parts: string[] = [];
-
 	if (args.latestRoute) {
 		const risk = args.latestRoute.risk ? ` (${redactAndTruncateString(args.latestRoute.risk)})` : "";
 		parts.push(
 			`Route: ${redactAndTruncateString(args.latestRoute.tier)}${risk} - ${redactAndTruncateString(args.latestRoute.reasonCode)}`,
 		);
 	}
-
 	if (args.latestGate) {
 		parts.push(
 			`Gate: ${redactAndTruncateString(args.latestGate.gate)} = ${redactAndTruncateString(args.latestGate.outcome)} (${redactAndTruncateString(args.latestGate.reasonCode)})`,
 		);
 	}
-
 	if (args.costSummary) {
 		parts.push(`Costs: ${getL2bRuntimePort().formatStatusCostSummary(args.costSummary)}`);
 	}
-
 	if (args.activeGoal) {
 		parts.push(`Goal: ${redactAndTruncateString(args.activeGoal.status)}`);
 	}
-
 	if (args.activeLaneCount !== undefined) {
 		parts.push(`Lanes: ${args.activeLaneCount}`);
 	}
-
 	if (parts.length === 0) return "Autonomy: idle";
 	return parts.join(" | ");
 }
@@ -115,17 +109,14 @@ export function formatAutonomyStatus(args: AutonomyStatusSnapshot): string {
 function formatDiagnosticSection(name: string, entries?: readonly DiagnosticEntry[]): string | undefined {
 	const words = interfaceText().autonomyCommands.diagnostics;
 	if (!entries || entries.length === 0) return undefined;
-
 	const lines: string[] = [words.section(name)];
 	for (const entry of entries) {
 		let header = `- ${redactAndTruncateString(entry.title)}`;
 		if (entry.reasonCode) header += ` [${redactAndTruncateString(entry.reasonCode)}]`;
 		lines.push(header);
-
 		if (entry.summary) {
 			lines.push(words.summary(redactAndTruncateString(entry.summary)));
 		}
-
 		if (entry.metadata) {
 			lines.push(words.metadata(JSON.stringify(sanitizeMetadata(entry.metadata))));
 		}
@@ -145,7 +136,6 @@ export function formatAutonomyDiagnostics(args: AutonomyDiagnosticSnapshot): str
 		formatDiagnosticSection(words.goals, args.goals),
 		formatDiagnosticSection(words.processMemory, args.processMemory),
 	].filter((section): section is string => Boolean(section));
-
 	if (sections.length === 0) return words.none;
 	return sections.join("\n\n");
 }

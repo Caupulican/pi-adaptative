@@ -124,7 +124,6 @@ export function buildBotPlanWorkerRequest(input: {
 	if (bot.remote === true || bot.retired) throw new Error("A named local bot plan target is unavailable.");
 	const writes = (request.authority?.writePaths?.length ?? 0) > 0;
 	if (writes && bot.canWrite !== true) throw new Error("A read-only bot cannot receive a writing plan step.");
-
 	const botStart = botWorkerStart(workerModelPinPolicy, bot);
 	const planAuthority = request.authority;
 	const botAuthority = botStart.authority;

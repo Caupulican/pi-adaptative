@@ -15,11 +15,9 @@ type Entries = Map<number, WeakMap<ToolResultMessage, { source: ToolResultMessag
 export class AcceptedPromptPreviews {
 	private accepted?: { scope: string; entries: Entries; order: number };
 	private sequence = 0;
-
 	get started(): boolean {
 		return this.sequence !== 0;
 	}
-
 	begin(scope: string) {
 		const order = ++this.sequence;
 		const previous = this.accepted;

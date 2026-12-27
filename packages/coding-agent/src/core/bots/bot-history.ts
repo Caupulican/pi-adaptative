@@ -416,7 +416,6 @@ export class BotHistory {
 	private readonly stopping = new AbortController();
 	/** The last read of the bots read last, oldest first. */
 	private readonly cache = new Map<string, CachedHistory>();
-
 	constructor(ports: BotHistoryPorts) {
 		this.ports = ports;
 	}

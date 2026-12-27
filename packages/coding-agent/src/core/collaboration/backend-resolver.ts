@@ -108,7 +108,6 @@ export async function resolveCollaborationBackend(
 		await probeHerdrSocket(socketPath, options.connect);
 		return backend;
 	}
-
 	return createHerdrBackend({
 		session: job.sessionName,
 		ensureRunning: options.ensureRunning,

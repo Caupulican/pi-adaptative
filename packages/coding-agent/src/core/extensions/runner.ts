@@ -19,7 +19,12 @@ import { createBoundModelRegistryView, type ModelRegistryContract } from "../mod
 import { assertToolResultProofUnchanged } from "../proof/proof-sheet.ts";
 import type { KeybindingsConfig } from "../util/keybindings.ts";
 import { runRuntimeCandidateHandler } from "../util/runtime-generation-admission.ts";
-import { applyPendingProviders, assertActiveProviderOwner, extensionSetupSessionManager } from "./factory-runtime.ts";
+import {
+	applyPendingProviders,
+	assertActiveProviderOwner,
+	extensionSetupSessionManager,
+	isExtensionOwnerActive,
+} from "./factory-runtime.ts";
 import { isExtensionGenerationInactive } from "./lifecycle.ts";
 import { resolveExtensionShortcuts } from "./shortcut-resolution.ts";
 import { DEFAULT_STALE_EXTENSION_CONTEXT_MESSAGE } from "./stale-context.ts";
@@ -387,16 +392,31 @@ export class ExtensionRunner {
 		const def = tool.definition;
 		const name = def.name;
 		const wasLoaded = Boolean(ext.lazy.loaded);
+		const assertExtensionAdmitted = () => {
+			if (isExtensionGenerationInactive(ext)) {
+				throw new Error(`Lazy extension generation is no longer active: ${ext.path}`);
+			}
+			const denial = getDenial?.(ext);
+			if (denial !== undefined) throw new Error(denial);
+		};
+		const assertExecutable = () => {
+			this.assertActive();
+			if (!this.extensions.includes(ext) || !isExtensionOwnerActive(this.runtime, ext.disposers)) {
+				throw new Error(`Lazy extension generation is no longer active: ${ext.path}`);
+			}
+			assertExtensionAdmitted();
+		};
 		return {
 			sourceInfo: tool.sourceInfo,
 			definition: {
 				...def,
 				execute: async (toolCallId, params, signal, onUpdate, ctx) => {
+					assertExecutable();
 					if (ext.lazy && !ext.lazy.loaded) {
-						const denial = getDenial?.(ext);
-						if (denial !== undefined) throw new Error(denial);
-						await (ext.lazy.loading ?? ext.lazy.load());
+						if (ext.lazy.loading) await ext.lazy.loading;
+						else await ext.lazy.load(assertExtensionAdmitted);
 					}
+					assertExecutable();
 					const active = ext.tools.get(name)?.definition;
 					if (!active || !ext.lazy?.loaded || (!wasLoaded && active === def)) {
 						throw new Error(`Lazy extension ${ext.path} did not register tool ${name}`);

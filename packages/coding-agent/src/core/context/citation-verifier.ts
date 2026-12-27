@@ -55,7 +55,6 @@ export function verifyCitation(citation: Citation, file: CitedFile): CitationChe
 	if (snippet === "") {
 		return end <= lineCount ? { status: "verified" } : { status: "dropped", reason: "out_of_range" };
 	}
-
 	const span = end - start;
 	const matches: number[] = [];
 	for (const [index, line] of lines.entries()) {
@@ -63,7 +62,6 @@ export function verifyCitation(citation: Citation, file: CitedFile): CitationChe
 	}
 	if (matches.length === 0) return { status: "dropped", reason: "snippet_not_found" };
 	if (matches.includes(start) && end <= lineCount) return { status: "verified" };
-
 	const fitting = matches.filter((line) => line + span <= lineCount);
 	if (fitting.length === 0) return { status: "dropped", reason: "out_of_range" };
 	if (fitting.length > 1) return { status: "dropped", reason: "ambiguous" };

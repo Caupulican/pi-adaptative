@@ -221,24 +221,20 @@ export class SendPacer {
 	private readonly timers: TimerPort;
 	private readonly spacingMs: number;
 	private readonly nextSendAt = new Map<string, number>();
-
 	constructor(timers: TimerPort, spacingMs = 1000) {
 		this.timers = timers;
 		this.spacingMs = spacingMs;
 	}
-
 	async wait(destination: string, signal: AbortSignal): Promise<void> {
 		const wait = (this.nextSendAt.get(destination) ?? 0) - this.timers.now();
 		if (wait > 0) await pause(this.timers, wait, signal);
 	}
-
 	sent(destination: string): void {
 		const now = this.timers.now();
 		if (this.nextSendAt.size >= MAX_PACED_DESTINATIONS)
 			for (const [entry, at] of this.nextSendAt) if (at <= now) this.nextSendAt.delete(entry);
 		this.nextSendAt.set(destination, now + this.spacingMs);
 	}
-
 	clear(): void {
 		this.nextSendAt.clear();
 	}
@@ -270,7 +266,6 @@ export interface PacedSend {
 export class ChannelSendError extends Error {
 	readonly certainty: EffectFailureDisposition;
 	readonly permanent?: boolean;
-
 	constructor(
 		message: string,
 		certainty: EffectFailureDisposition,
@@ -414,11 +409,9 @@ export class ConnectionReport {
 	private failures = 0;
 	private refusals = 0;
 	private rejections = 0;
-
 	constructor(run: ConnectionReport["run"]) {
 		this.run = run;
 	}
-
 	private suspend(reason: string): void {
 		if (this.reported === reason) return;
 		this.reported = reason;
@@ -454,7 +447,6 @@ export class ConnectionReport {
 			}
 		}
 	}
-
 	backoff(attempt: number): Promise<void> {
 		return pause(this.run.timers, computeRetryDelayMs(TRANSIENT_BACKOFF, attempt), this.run.signal);
 	}
@@ -487,7 +479,6 @@ export abstract class ChannelTransport {
 	private readonly fetchOverride: typeof globalThis.fetch | undefined;
 	private abort: AbortController | undefined;
 	private loop: Promise<void> | undefined;
-
 	constructor(options: ChannelTransportOptions) {
 		this.fetchOverride = options.fetch;
 		this.timers = options.timers ?? SYSTEM_TIMER_PORT;
@@ -508,7 +499,6 @@ export abstract class ChannelTransport {
 		});
 		this.loop = this.receive(onInbound, reports, abort.signal);
 	}
-
 	async stop(): Promise<void> {
 		this.abort?.abort();
 		this.abort = undefined;
@@ -534,7 +524,6 @@ export abstract class ChannelTransport {
 
 	/** Drops what the run held (its secrets among them) once its loop ended. */
 	protected abstract forgetRun(): void;
-
 	protected abstract receive(
 		onInbound: ChannelInboundHandler,
 		reports: ConnectionReport,

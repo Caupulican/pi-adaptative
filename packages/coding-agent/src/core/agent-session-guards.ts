@@ -105,7 +105,6 @@ export function handleToolValidationEscalation(deps: SessionGuardDeps, event: To
 		at: new Date().toISOString(),
 	};
 	deps.appendCustomEntry(TOOL_VALIDATION_ESCALATION_CUSTOM_TYPE, record);
-
 	const model = deps.findModel(event.provider, event.model);
 	if (model && deps.isLocalOrManagedModel(model)) {
 		deps.maybeAutoProbe(model);

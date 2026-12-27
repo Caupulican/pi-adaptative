@@ -456,11 +456,9 @@ export function deriveSelfCompactionState(branch: readonly SessionEntry[], suppr
 
 export class SelfCompactionStateScan {
 	private remembered: { leafId: string; state: SelfCompactionState; suppressedId?: string } | undefined;
-
 	reset(): void {
 		this.remembered = undefined;
 	}
-
 	find(index: SessionEntryIndex, suppressedId?: string): SelfCompactionState {
 		const leafId = index.leafId;
 		if (leafId === null) {

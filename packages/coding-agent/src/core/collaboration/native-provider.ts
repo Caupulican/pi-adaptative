@@ -185,7 +185,6 @@ export class NativeProviderRegistry {
 	private readonly strategies = new Map<string, NativeProviderStrategy>();
 	private readonly run: BoundedCommandRunner;
 	private readonly selfLaunch: typeof getStableSelfLaunchTarget;
-
 	constructor(
 		run: BoundedCommandRunner = runBoundedCommand,
 		additional: readonly NativeProviderStrategy[] = [],
@@ -216,7 +215,6 @@ export class NativeProviderRegistry {
 		}
 		return { executable: selection.executable ?? strategy.executable, argsPrefix: [], lifecycle: "external-cli" };
 	}
-
 	async inspect(id: string, selection: NativeProviderSelection = {}): Promise<NativeProviderReadiness> {
 		const strategy = this.strategies.get(id);
 		const base: NativeProviderReadiness = {
@@ -275,7 +273,6 @@ export class NativeProviderRegistry {
 			evidence: id === "agy" ? "model-catalog" : "native-status",
 		};
 	}
-
 	async list(): Promise<NativeProviderReadiness[]> {
 		return Promise.all([...this.strategies.keys()].map((id) => this.inspect(id)));
 	}

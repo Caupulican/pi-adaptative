@@ -61,7 +61,6 @@ export class CompactionOperation {
 	readonly trigger: CompactionTrigger;
 	readonly usageComponents: UsageComponent[] = [];
 	retention?: readonly EvidenceRetentionDecision[];
-
 	constructor(
 		trigger: CompactionTrigger,
 		manager: CompactionJournal,
@@ -74,36 +73,29 @@ export class CompactionOperation {
 		this.controller = controller;
 		this.assertBranch = manager.captureBranchContext();
 	}
-
 	get signal(): AbortSignal {
 		return this.controller.signal;
 	}
-
 	abort(): void {
 		this.controller.abort();
 	}
-
 	get checkpoint(): Checkpoint | undefined {
 		return "checkpoint" in this.phase ? this.phase.checkpoint : undefined;
 	}
-
 	decision(continueTurn = false, skipReason?: string): AutomaticCompactionDecision {
 		return { checkpointId: this.checkpoint?.latestCompactionEntryId, continueTurn, skipReason };
 	}
-
 	assertCurrent(): void {
 		if (this.signal.aborted || this.phase.kind === "finalized") throw new Error("Compaction cancelled");
 		this.assertScope();
 		this.assertBranch();
 		if (this.signal.aborted) throw new Error("Compaction cancelled");
 	}
-
 	prepare(): void {
 		this.assertCurrent();
 		if (this.phase.kind !== "admitted") throw new Error("Compaction already prepared");
 		this.phase = { kind: "preparing" };
 	}
-
 	generate({ firstKeptEntryId, tokensBefore, summarizerInputTokens }: Preparation): void {
 		this.assertCurrent();
 		const prior = this.phase;
@@ -154,11 +146,9 @@ export class CompactionOperation {
 			};
 		};
 	}
-
 	loopLoggedEnd(): void {
 		this.endLogOwner = "loop";
 	}
-
 	finish(outcome: "success" | "failure" | "cancelled", error?: unknown): void {
 		const prior = this.phase;
 		if (prior.kind === "finalized") return;

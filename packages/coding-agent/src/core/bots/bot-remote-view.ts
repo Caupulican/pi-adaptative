@@ -172,7 +172,6 @@ export class BotRemoteView {
 	private homeWatchFailed = false;
 	private recheck: unknown;
 	private stopped = false;
-
 	constructor(ports: BotRemoteViewPorts, holder: string) {
 		this.ports = ports;
 		this.holder = holder;
@@ -366,14 +365,12 @@ export class BotRemoteView {
 			return ignoreMissing(error);
 		}
 	}
-
 	private headerReader(agentId: string): typeof readSessionHeaderResult {
 		return (file) => {
 			const header = this.transcripts.get(agentId)?.followedHeader(file);
 			return header ? { ok: true, header } : readSessionHeaderResult(file);
 		};
 	}
-
 	private transcript(agentId: string, file: string): SessionTranscriptView {
 		const prior = this.transcripts.get(agentId);
 		this.transcripts.delete(agentId);

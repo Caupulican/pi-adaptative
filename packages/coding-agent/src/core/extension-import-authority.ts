@@ -1,8 +1,8 @@
-import { basename, dirname, extname } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { pathContains } from "../kernel/utils/paths.ts";
 import { canonicalizePath } from "../utils/paths.ts";
 import type { ResourceProfileKind, ResourceProfileLookupOptions } from "./settings/settings-schema.ts";
-import { getBundledExtensionsDir } from "./storage/runtime-config.ts";
+import { CONFIG_DIR_NAME, getBundledExtensionsDir } from "./storage/runtime-config.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface ExtensionImportAuthoritySettingsSource {
@@ -11,15 +11,49 @@ export interface ExtensionImportAuthoritySettingsSource {
 	isResourceAllowedByProfile(
 		kind: ResourceProfileKind,
 		resourcePath: string,
-		baseDir?: string,
+		baseDir?: string | readonly string[],
 		options?: ResourceProfileLookupOptions,
 	): boolean;
 	isResourceExplicitlyDisabled(
 		kind: ResourceProfileKind,
 		resourcePath: string,
-		baseDir?: string,
+		baseDir?: string | readonly string[],
 		options?: ResourceProfileLookupOptions,
 	): boolean;
+}
+
+/** Resolve all applicable profile match base directories for a resource path (including project root and `.pi`). */
+export function resolveResourceProfileBaseDirs(
+	resourcePath: string,
+	context: {
+		readonly scope?: string;
+		readonly baseDir?: string;
+		readonly cwd?: string;
+		readonly agentDir?: string;
+	} = {},
+): string[] {
+	const bases = new Set<string>();
+	const add = (dir: string | undefined) => {
+		if (dir) bases.add(resolve(dir));
+	};
+	add(context.baseDir);
+	const projectDir = context.cwd ? resolve(context.cwd) : undefined;
+	const resolvedPath = resourcePath.startsWith("<") ? undefined : resolve(resourcePath);
+	const canonicalPath = resolvedPath ? canonicalizePath(resolvedPath) : undefined;
+	const inProject =
+		projectDir !== undefined &&
+		(context.scope === "project" ||
+			(resolvedPath !== undefined &&
+				(pathContains(projectDir, resolvedPath) ||
+					(canonicalPath !== undefined && pathContains(projectDir, canonicalPath)))));
+	if (inProject) {
+		add(join(projectDir, CONFIG_DIR_NAME));
+		add(projectDir);
+	} else if (context.scope === "user") {
+		add(context.agentDir);
+	}
+	if (bases.size === 0) add(context.cwd ?? context.agentDir);
+	return [...bases];
 }
 
 export type ExtensionImportAuthority = "explicit" | "profile" | "default-on";
@@ -76,14 +110,28 @@ export function isExtensionPathAllowedForImport(
 	settingsManager: ExtensionImportAuthoritySettingsSource,
 	extensionPath: string,
 	authority: ExtensionImportAuthority,
-	baseDir = "",
+	baseDir: string | readonly string[] = "",
 	options?: ResourceProfileLookupOptions,
 ): boolean {
+	const canonicalDenied = () => {
+		if (extensionPath.startsWith("<")) return false;
+		const resolvedPath = resolve(extensionPath);
+		const canonicalPath = canonicalizePath(resolvedPath);
+		return (
+			canonicalPath !== resolvedPath &&
+			settingsManager.isResourceExplicitlyDisabled("extensions", canonicalPath, baseDir, options)
+		);
+	};
 	if (authority === "default-on") {
-		return !settingsManager.isResourceExplicitlyDisabled("extensions", extensionPath, baseDir, options);
+		return (
+			!settingsManager.isResourceExplicitlyDisabled("extensions", extensionPath, baseDir, options) &&
+			!canonicalDenied()
+		);
 	}
 	if (authority === "profile" && !hasProfileExtensionImportAuthority(settingsManager)) return false;
-	return settingsManager.isResourceAllowedByProfile("extensions", extensionPath, baseDir, options);
+	return (
+		settingsManager.isResourceAllowedByProfile("extensions", extensionPath, baseDir, options) && !canonicalDenied()
+	);
 }
 
 export function isExtensionAllowedAtRuntime(
@@ -91,9 +139,10 @@ export function isExtensionAllowedAtRuntime(
 	extension: {
 		readonly path: string;
 		readonly resolvedPath: string;
-		readonly sourceInfo: { readonly source: string; readonly baseDir?: string };
+		readonly sourceInfo: { readonly source: string; readonly baseDir?: string; readonly scope?: string };
 	},
 	explicitLivePaths?: ReadonlySet<string>,
+	cwd?: string,
 ): boolean {
 	const { path, resolvedPath, sourceInfo } = extension;
 	const profileActive = hasProfileExtensionImportAuthority(settings);
@@ -105,5 +154,10 @@ export function isExtensionAllowedAtRuntime(
 				(sourceInfo.source === "cli" || explicitLivePaths?.has(path) || explicitLivePaths?.has(resolvedPath))
 			? "explicit"
 			: "profile";
-	return isExtensionPathAllowedForImport(settings, path, authority, sourceInfo.baseDir);
+	const baseDirs = resolveResourceProfileBaseDirs(path, {
+		scope: sourceInfo.scope,
+		baseDir: sourceInfo.baseDir,
+		cwd,
+	});
+	return isExtensionPathAllowedForImport(settings, path, authority, baseDirs);
 }

@@ -123,7 +123,6 @@ export const COLLABORATION_PANE_NOT_FOUND = "pane_not_found";
 export class CollaborationBackendError extends Error {
 	readonly code: string;
 	readonly delivery: "not-submitted" | "unknown";
-
 	constructor(code: string, message: string, delivery: "not-submitted" | "unknown" = "unknown") {
 		super(message);
 		this.name = "CollaborationBackendError";

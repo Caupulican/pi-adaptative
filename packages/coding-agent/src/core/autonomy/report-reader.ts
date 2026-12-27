@@ -13,18 +13,15 @@ export function createReportReader(invalid: (message: string) => never) {
 		}
 		return record;
 	}
-
 	function requiredBoundedString(value: unknown, label: string, maximumChars: number): string {
 		if (typeof value !== "string" || value.length === 0) invalid(`${label} must be a non-empty string.`);
 		if (value.length > maximumChars) invalid(`${label} exceeds ${maximumChars} characters.`);
 		return value;
 	}
-
 	function optionalBoundedString(value: unknown, label: string, maximumChars: number): string | undefined {
 		if (value === undefined) return undefined;
 		return requiredBoundedString(value, label, maximumChars);
 	}
-
 	function boundedArray<T>(
 		value: unknown,
 		label: string,
@@ -42,11 +39,9 @@ export function createReportReader(invalid: (message: string) => never) {
 		}
 		return copied;
 	}
-
 	function stringArray(value: unknown, label: string, maximumItems: number, maximumChars: number): string[] {
 		return boundedArray(value, label, maximumItems, (entry, at) => requiredBoundedString(entry, at, maximumChars));
 	}
-
 	function recordArray<T>(
 		value: unknown,
 		label: string,
@@ -55,6 +50,5 @@ export function createReportReader(invalid: (message: string) => never) {
 	): T[] {
 		return boundedArray(value, label, maximumItems, (entry, at) => read(ownDataRecord(entry, at), at));
 	}
-
 	return { ownDataRecord, requiredBoundedString, optionalBoundedString, boundedArray, stringArray, recordArray };
 }

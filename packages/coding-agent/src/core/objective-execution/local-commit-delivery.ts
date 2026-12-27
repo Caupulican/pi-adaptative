@@ -2,23 +2,14 @@
  * A task bound to local commits refuses `git push` on the root and on every worker.
  * Quote-aware: `echo git push` is not a push. A real `git push`, including after sudo, is.
  */
-import { execFileSync } from "node:child_process";
 import { isGitExecutableToken, lexShellCommand } from "../../kernel/git-shell-lexer.ts";
 import type { ExecutionCharter } from "../autonomy/execution-charter.ts";
+import { readHeadSymbolicRefSync } from "./delivery-intent.ts";
 
 /** The branch checked out at `cwd`, or undefined when detached or not a git checkout. */
 export function readHeadBranch(cwd: string): string | undefined {
-	try {
-		const name = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
-			cwd,
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "ignore"],
-		}).trim();
-		if (!name || name === "HEAD") return undefined;
-		return name;
-	} catch {
-		return undefined;
-	}
+	const head = readHeadSymbolicRefSync(cwd);
+	return head.ok ? head.branch : undefined;
 }
 
 const LEADING_WRAPPERS = new Set(["sudo", "command", "exec", "nohup", "time", "nice", "doas"]);

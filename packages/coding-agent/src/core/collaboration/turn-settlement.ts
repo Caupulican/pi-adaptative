@@ -106,13 +106,10 @@ export async function waitForAgentEventCondition<T>(options: AgentEventWaitOptio
 		subscribeReport,
 		check,
 	} = options;
-
 	signal?.throwIfAborted();
-
 	let unsubscribeBackend: (() => void) | undefined;
 	let unsubscribeReport: (() => void) | undefined;
 	let settled = false;
-
 	return new Promise<T>((resolve, reject) => {
 		const cleanup = () => {
 			if (settled) return;
@@ -122,27 +119,22 @@ export async function waitForAgentEventCondition<T>(options: AgentEventWaitOptio
 			unsubscribeBackend?.();
 			unsubscribeReport?.();
 		};
-
 		const fail = (reason: unknown) => {
 			if (settled) return;
 			cleanup();
 			reject(reason);
 		};
 		const onAbort = () => fail(signal?.reason ?? new Error("Aborted"));
-
 		if (signal?.aborted) {
 			reject(signal.reason ?? new Error("Aborted"));
 			return;
 		}
 		signal?.addEventListener("abort", onAbort, { once: true });
-
 		const remainingMs = Math.max(1, timeoutMs - (Date.now() - startTime));
 		const timer = setTimeout(() => fail(new Error(timeoutMessage)), remainingMs);
-
 		const occupant = { terminalId, paneId };
 		let inFlight = false;
 		let rerun = false;
-
 		const triggerCheck = () => {
 			if (settled) return;
 			if (inFlight) {
@@ -195,7 +187,6 @@ export async function waitForAgentEventCondition<T>(options: AgentEventWaitOptio
 				fail(err);
 			}
 		};
-
 		void (async () => {
 			// The entry read and predicate run inside this lifecycle, so the abort listener and the
 			// deadline installed above already cover them. A backend read or predicate that never
@@ -208,7 +199,6 @@ export async function waitForAgentEventCondition<T>(options: AgentEventWaitOptio
 			if (!backend.subscribeEvents && !subscribeReport) {
 				return fail(new Error("No event sources available for event-driven waiting."));
 			}
-
 			try {
 				if (backend.subscribeEvents) {
 					backend
@@ -243,11 +233,9 @@ export async function waitForAgentEventCondition<T>(options: AgentEventWaitOptio
 						})
 						.catch(fail);
 				}
-
 				if (subscribeReport) {
 					unsubscribeReport = subscribeReport(triggerCheck);
 				}
-
 				triggerCheck();
 			} catch (err) {
 				fail(err);
@@ -320,19 +308,15 @@ export async function waitForTurnSettlement(input: SettlementWaitInput): Promise
 		subscribeReport,
 		isTurnActive,
 	} = input;
-
 	signal?.throwIfAborted();
 	if (!samePaneOccupant(initialAgent, input)) {
 		throw new Error("Collaboration pane occupant changed.");
 	}
-
 	let claim = getValidClaim(readClaim, turnId);
 	let question = getValidQuestion(readQuestion, turnId, initialAgent.status);
-
 	if (initialAgent.status === "blocked" && !initialAgent.launchPending) {
 		return { agent: initialAgent, claim, question };
 	}
-
 	const hasEventSources = Boolean(backend.subscribeEvents || subscribeReport);
 	if (!hasEventSources) {
 		if (initialAgent.status === "working") {
@@ -340,7 +324,6 @@ export async function waitForTurnSettlement(input: SettlementWaitInput): Promise
 		}
 		return { agent: initialAgent, claim, question };
 	}
-
 	return waitForAgentEventCondition<SettlementResult>({
 		backend,
 		target,

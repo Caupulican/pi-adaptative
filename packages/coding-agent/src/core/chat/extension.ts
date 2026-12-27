@@ -55,7 +55,6 @@ export function piChatExtension(pi: ExtensionAPI, options: ChatExtensionOptions 
 	let activeUi: ExtensionUIContext | undefined;
 	let sessionManager: ReadonlySessionManager | undefined;
 	let agentActive = false;
-
 	const flushPendingCards = () => {
 		if (agentActive) return;
 		for (const card of pendingCards.splice(0)) pi.sendMessage(card);
@@ -68,7 +67,6 @@ export function piChatExtension(pi: ExtensionAPI, options: ChatExtensionOptions 
 		pendingCards.push(card);
 		while (pendingCards.length > MAX_PENDING_VISIBLE_CARDS) pendingCards.shift();
 	};
-
 	const handleIncoming = async (message: IncomingPeerMessage): Promise<string> => {
 		const manager = sessionManager;
 		if (!manager) throw new Error("NOT DELIVERED: the session is not active.");
@@ -110,7 +108,6 @@ export function piChatExtension(pi: ExtensionAPI, options: ChatExtensionOptions 
 			inFlight.delete(ref);
 		}
 		if (!accepted) throw new Error("NOT DELIVERED: the session did not accept the message.");
-
 		appendChatAudit(stateRoot, {
 			kind: "agent_receive",
 			id: message.id,
@@ -188,21 +185,17 @@ export function piChatExtension(pi: ExtensionAPI, options: ChatExtensionOptions 
 		});
 		return false;
 	};
-
 	const runtime: ChatRuntime = {
 		stateRoot,
 		identity,
 		mesh: new ChatMesh({ self: identity, stateRoot, onIncoming: handleIncoming, onExpired: handleExpired }),
 		inboundHops: new Map(),
 	};
-
 	registerChatCommand(pi, runtime);
 	if (runtime.mesh.supported) registerChatTools(pi, runtime);
-
 	pi.on("resources_discover", () => ({
 		skillPaths: [join(getBundledResourcesDir(), "extensions", CHAT_EXTENSION_NAME, "skills", CHAT_EXTENSION_NAME)],
 	}));
-
 	pi.on("session_start", async (_event, ctx) => {
 		// The mesh id is the session's: it names this peer again after a resume or a restart.
 		const bound = bindSessionIdentity(runtime.identity, ctx.sessionManager.getSessionId());

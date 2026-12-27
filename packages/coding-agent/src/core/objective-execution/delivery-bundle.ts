@@ -51,6 +51,7 @@ export interface CommitReceipt {
 	readonly sha: string;
 	readonly message?: string;
 	readonly indexRepairPending?: true;
+	readonly publicationIndeterminate?: true;
 }
 
 export interface PushReceipt {

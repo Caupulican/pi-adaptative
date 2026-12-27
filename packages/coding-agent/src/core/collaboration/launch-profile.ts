@@ -28,7 +28,6 @@ export class WorkerLaunchProfileError extends Error {
 	readonly rejectedTools: readonly string[];
 	/** Actionable reason per rejected tool (only where the rejection has a specific, fixable cause). */
 	readonly reasons: Readonly<Record<string, string>>;
-
 	constructor(rejectedTools: readonly string[], reasons: Readonly<Record<string, string>> = {}) {
 		const displayNames = rejectedTools.map((tool) => (tool ? `'${tool}'` : "<empty>"));
 		const detail = rejectedTools

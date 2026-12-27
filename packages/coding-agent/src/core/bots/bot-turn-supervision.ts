@@ -82,7 +82,6 @@ export class BotTurnSupervision implements SessionTurnObserver {
 	private readonly coordinator: WorkerSupervisionCoordinator;
 	private turn: SupervisedTurn | undefined;
 	private turns = 0;
-
 	constructor(session: SupervisedSession, options: BotTurnSupervisionOptions) {
 		this.session = session;
 		this.options = options;
@@ -151,12 +150,10 @@ export class BotTurnSupervision implements SessionTurnObserver {
 	stop(): void {
 		this.endTurn();
 	}
-
 	private endTurn(): void {
 		this.turn?.ended.abort();
 		this.turn = undefined;
 	}
-
 	private observeCall(turn: SupervisedTurn, toolCallId: string, toolName: string, isError: boolean): void {
 		const args = turn.argsByCall.get(toolCallId);
 		turn.argsByCall.delete(toolCallId);
@@ -185,7 +182,6 @@ export class BotTurnSupervision implements SessionTurnObserver {
 		// Supervision runs beside the turn, never in front of it, and never fails it.
 		void this.coordinator.observe(observation, turn.ended.signal).catch(() => undefined);
 	}
-
 	private async steer(directive: string, delivery: "queue" | "now"): Promise<void> {
 		const message = { customType: BOT_SUPERVISION_STEER_CUSTOM_TYPE, content: directive, display: true };
 		if (delivery === "now" && this.session.isStreaming) {

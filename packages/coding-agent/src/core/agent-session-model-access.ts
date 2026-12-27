@@ -44,19 +44,15 @@ export class AgentSessionModelAccess {
 	pinned = false;
 	/** The hosts' holds on moves to metered models (`MeteredMoveGate`); none: they are not held. */
 	private readonly meteredMoves = new Set<MeteredMoveGate>();
-
 	constructor(ports: AgentSessionModelAccessPorts) {
 		this.ports = ports;
 	}
-
 	private requestIdentityIsStable?: () => boolean;
-
 	bindRequestIdentity(): void {
 		const agent = this.ports.agent();
 		const { streamFn, onPayload } = agent;
 		this.requestIdentityIsStable = () => agent.streamFn === streamFn && agent.onPayload === onPayload;
 	}
-
 	canReuseAccountIdentity(): boolean {
 		const extensions = this.ports.extensionRunner();
 		return (
@@ -82,7 +78,6 @@ export class AgentSessionModelAccess {
 		if (this.ports.foregroundRecovery().isModelExhausted(formatModelRef(model))) return "model_quota_exhausted";
 		return this.ports.accountModels().unavailableCause(model);
 	}
-
 	isUnusable(model: Model<Api>): boolean {
 		return this.unusableCause(model) !== undefined;
 	}
@@ -156,7 +151,6 @@ export class AgentSessionModelAccess {
 		});
 		return to;
 	}
-
 	async getRequiredRequestAuth(model: Model<Api>): Promise<RequestAuth> {
 		const result = await this.ports.modelRegistry().getApiKeyAndHeaders(model);
 		if (!result.ok) {
@@ -177,7 +171,6 @@ export class AgentSessionModelAccess {
 				headers,
 			};
 		}
-
 		const isOAuth = this.ports.modelRegistry().isUsingOAuth(model);
 		if (isOAuth) {
 			throw new Error(
@@ -262,7 +255,6 @@ export class AgentSessionModelAccess {
 			return;
 		this.recordTalker(model, [reason]);
 	}
-
 	async recordSelectedTalker(model: Model<Api>, assertCurrent: () => void): Promise<void> {
 		await this.ports.sessionManager().queueMutation(() => {
 			assertCurrent();

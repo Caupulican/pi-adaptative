@@ -122,27 +122,22 @@ export class AgentSession extends AgentSessionDelegationFacade {
 		}
 		this._operatorProjection.refresh();
 	}
-
 	setDeliveryState(state: DeliveryState): void {
 		this._setDeliveryState(state);
 	}
-
 	setOperatorBlocker(blocker: string | undefined): void {
 		this._operatorBlocker = blocker;
 		this._operatorProjection.refresh();
 	}
-
 	get systemOneWorkerControl() {
 		return this._getSystemOneWorkerControl();
 	}
-
 	async reloadExtension(extensionPath: string): Promise<void> {
 		await this._cache.liveReload.requestExactRuntime(extensionPath, () =>
 			this._runtimeBuilder.reloadExtension(extensionPath),
 		);
 		this._notifyExtensionsChanged();
 	}
-
 	attachAdaptiveRuntime(stack: SessionAdaptiveRuntimeStack): void {
 		attachSessionAdaptiveRuntime(
 			{
@@ -214,7 +209,6 @@ export class AgentSession extends AgentSessionDelegationFacade {
 		const ui = runner.getUIContext();
 		return (title, message, options) => ui.confirm(title, message, options);
 	}
-
 	getContextCompositionReport(): ContextCompositionReport {
 		return buildSessionContextCompositionReport({
 			agent: this.agent,
@@ -240,15 +234,12 @@ export class AgentSession extends AgentSessionDelegationFacade {
 			buildForegroundEnvelopeFromState: () => this._buildForegroundEnvelopeFromState(),
 		});
 	}
-
 	formatContextCompositionDashboard(): string {
 		return formatContextCompositionDashboard(this.getContextCompositionReport());
 	}
-
 	observeHarnessNoticeOrWarn(...args: Parameters<HarnessNoticeController["observeOrWarn"]>): boolean {
 		return this._harnessNotices.observeOrWarn(...args);
 	}
-
 	subscribe(listener: AgentSessionEventListener, options?: { publishesMessageEdits: true }): () => void {
 		if (!options?.publishesMessageEdits) this._hasMutableEventListeners = true;
 		this._eventListeners = [...this._eventListeners, listener];
@@ -258,7 +249,6 @@ export class AgentSession extends AgentSessionDelegationFacade {
 			if (index !== -1) this._eventListeners = this._eventListeners.toSpliced(index, 1);
 		};
 	}
-
 	onExtensionsChanged(cb: () => void): () => void {
 		this._extensionsChangedListeners.push(cb);
 		return () => {
@@ -266,38 +256,30 @@ export class AgentSession extends AgentSessionDelegationFacade {
 			if (index !== -1) this._extensionsChangedListeners.splice(index, 1);
 		};
 	}
-
 	get state(): AgentState {
 		return this.agent.state;
 	}
-
 	get isPreparingSubmission(): boolean {
 		return (
 			this._promptSubmission.isPreparingSubmission ||
 			(!this.isStreaming && this._foregroundRecovery.getCurrentSubmissionEpoch() !== undefined)
 		);
 	}
-
 	get retryAttempt(): number {
 		return this._foregroundRecovery.attempt;
 	}
-
 	get taskCwd(): string {
 		return this._runtimeBuilder.taskCwd;
 	}
-
 	getAllTools() {
 		return this._runtimeBuilder.getAllTools();
 	}
-
 	getToolDefinition(name: string) {
 		return this._runtimeBuilder.getToolDefinition(name);
 	}
-
 	getPeerReviewController() {
 		return this._runtimeBuilder.getPeerReviewController();
 	}
-
 	get nativeActivity() {
 		return {
 			foreground: this._foregroundRecovery,
@@ -305,93 +287,71 @@ export class AgentSession extends AgentSessionDelegationFacade {
 			subscribeActivity: (listener: () => void) => this._workState.subscribeActivity(listener),
 		};
 	}
-
 	get isCompacting(): boolean {
 		return this._compaction.isRunning() || this._treeNavigator.isRunning();
 	}
-
 	get messages(): AgentMessage[] {
 		return this.agent.state.messages;
 	}
-
 	get steeringMode(): "all" | "one-at-a-time" {
 		return this.agent.steeringMode;
 	}
-
 	get followUpMode(): "all" | "one-at-a-time" {
 		return this.agent.followUpMode;
 	}
-
 	get sessionFile(): string | undefined {
 		return this.sessionManager.getSessionFile();
 	}
-
 	getForegroundActivity(): { sessionId: string; epoch?: number; busy: boolean } {
 		return this._foregroundRecovery.getActivitySnapshot(this.sessionManager.getSessionId());
 	}
-
 	checkOrphanedObjectiveWatchdog(): boolean {
 		return this._workState.checkOrphanedObjectiveWatchdog();
 	}
-
 	subscribeForegroundActivity(listener: () => void): () => void {
 		return this._foregroundRecovery.subscribeActivity(listener);
 	}
-
 	get sessionName(): string | undefined {
 		return this.sessionManager.getSessionName();
 	}
-
 	get scopedModels() {
 		return this._modelScope.cycling ?? [];
 	}
-
 	setScopedModels(
 		scopedModels: Array<{ model: Model<Api>; thinkingLevel?: import("../kernel/types.ts").ThinkingLevel }>,
 	): void {
 		this._modelScope.cycling = scopedModels;
 	}
-
 	setRouterPool(pool: RouterPoolState | undefined): void {
 		this._modelScope.router = pool;
 	}
-
 	get modelScope(): Pick<SessionModelScope, "selection" | "apply"> {
 		return this._modelScope;
 	}
-
 	get promptTemplates(): ReadonlyArray<PromptTemplate> {
 		return this._resourceLoader.getActivePrompts();
 	}
-
 	get resourceLoader(): ResourceLoader {
 		return this._resourceLoader;
 	}
-
 	getLocalRuntime(baseUrl?: string) {
 		return this._localRuntimeController.getLocalRuntime(baseUrl);
 	}
-
 	getTransformersRuntime(modelId: string, baseUrl?: string) {
 		return this._localRuntimeController.getTransformersRuntime(modelId, baseUrl);
 	}
-
 	getPrismLlamaCppRuntime() {
 		return this._localRuntimeController.getPrismLlamaCppRuntime();
 	}
-
 	getModelRouterStatus(formatLabel?: (label: string) => string): string {
 		return this._modelRouter.getStatus(formatLabel);
 	}
-
 	override prompt(text: string, options?: PromptOptions): ReturnType<PromptSubmissionController["prompt"]> {
 		return super.prompt(text, options);
 	}
-
 	override bindExtensions(bindings: ExtensionBindings): ReturnType<ExtensionBindingController["bindExtensions"]> {
 		return super.bindExtensions(bindings);
 	}
-
 	restoreGoalRuntimeAfterResume(): { readonly resumed: boolean; readonly usageWait?: RestoredUsageWait } {
 		const usageWait = this._usageReset.restoreWait(this.getGoalStateSnapshot());
 		return {
@@ -399,15 +359,12 @@ export class AgentSession extends AgentSessionDelegationFacade {
 			...(usageWait ? { usageWait } : {}),
 		};
 	}
-
 	saveTaskStepsStateSnapshot(state: TaskStepsState): string {
 		return this._saveTaskStepsStateSnapshot(state);
 	}
-
 	recordAcceptedWorkerEvidence(): void {
 		this._recordAcceptedWorkerEvidence();
 	}
-
 	getProviderLoadView(): ProviderLoadView {
 		return buildProviderLoadView({
 			agentDir: this._agentDir,
@@ -416,7 +373,6 @@ export class AgentSession extends AgentSessionDelegationFacade {
 			configuredLimits: this.settingsManager.getProviderAdmissionSettings().limits,
 		});
 	}
-
 	setEmergencyStop(engaged: boolean, reason?: string): boolean {
 		if (engaged) {
 			engageEmergencyStop(this._agentDir, reason);
@@ -424,11 +380,9 @@ export class AgentSession extends AgentSessionDelegationFacade {
 		}
 		return liftEmergencyStop(this._agentDir);
 	}
-
 	get cwd(): string {
 		return this._cwd;
 	}
-
 	applyAutoLearnProposals(
 		set: AutoLearnProposalSet,
 		runId: string,
@@ -448,7 +402,6 @@ export class AgentSession extends AgentSessionDelegationFacade {
 			),
 		);
 	}
-
 	createReplacedSessionContext(extensionPath?: string): ReplacedSessionContext {
 		const context = Object.defineProperties(
 			{},
@@ -458,19 +411,15 @@ export class AgentSession extends AgentSessionDelegationFacade {
 		context.sendUserMessage = (content, options) => this.sendUserMessage(content, options);
 		return context;
 	}
-
 	hasExtensionHandlers(eventType: string): boolean {
 		return this._extensionRunner.hasHandlers(eventType);
 	}
-
 	setWorkEvidenceJournal(journal: RepositoryWorkEvidenceJournal): void {
 		this._repositoryObserver.setWorkEvidenceJournal(journal);
 	}
-
 	recoverGoalWorkEvidence(): Promise<void> {
 		return this._repositoryObserver.recoverWorkEvidence(this.objectiveMutationId());
 	}
-
 	getGoalWorkEvidence(): readonly RepositoryWorkEvidenceScope[] {
 		return this._repositoryObserver.getWorkEvidence(this.objectiveMutationId());
 	}

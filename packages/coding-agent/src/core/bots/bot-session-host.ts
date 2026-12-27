@@ -359,7 +359,6 @@ export class BotSessionHost {
 		const entry = this.entries.get(agentId);
 		return entry !== undefined && this.stops.take(agentId, entry).failure === undefined;
 	}
-
 	private takeInbox(agentId: string): void {
 		void this.inbox
 			.drain(agentId)
@@ -424,7 +423,6 @@ export class BotSessionHost {
 			this.ports.warn(interfaceText().botTeam.botHistoryRunNotRecorded(agentId, errorText(error)));
 		}
 	}
-
 	private idleTimers(): TimerPort {
 		return this.ports.timers().port("bot-sessions");
 	}
@@ -434,15 +432,12 @@ export class BotSessionHost {
 		this.listeners.add(listener);
 		return () => void this.listeners.delete(listener);
 	}
-
 	private changed(agentId: string): void {
 		this.changedMany([agentId]);
 	}
-
 	private changedMany(agentIds: readonly string[]): void {
 		for (const listener of [...this.listeners]) listener(agentIds);
 	}
-
 	private localState(entry: BotSessionEntry): BotSessionState {
 		if (this.isRunning(entry)) return "running";
 		return entry.session.deliverablePendingMessageCount > 0 ? "queued" : "idle";
@@ -456,11 +451,9 @@ export class BotSessionHost {
 			this.ports.warn(interfaceText().botTeam.botStateNotPublished(entry.agentId, errorText(error)));
 		}
 	}
-
 	private isRunning(entry: BotSessionEntry, ownInFlight = 0): boolean {
 		return entry.inFlight > ownInFlight || entry.session.getSessionWorkState().busy;
 	}
-
 	private isBusy(entry: BotSessionEntry, ownInFlight = 0): boolean {
 		return this.isRunning(entry, ownInFlight) || entry.session.deliverablePendingMessageCount > 0;
 	}
@@ -790,13 +783,11 @@ export class BotSessionHost {
 	private holdsLoaded(entry: BotSessionEntry): boolean {
 		return botWorkHoldsSession(entry, this.idleTimers().now() + BOT_SESSION_IDLE_BOUND_MS);
 	}
-
 	private touch(entry: BotSessionEntry): void {
 		if (entry.idleTimer === undefined) return;
 		this.idleTimers().clearTimeout(entry.idleTimer);
 		entry.idleTimer = undefined;
 	}
-
 	private armIdle(entry: BotSessionEntry): void {
 		this.touch(entry);
 		if (this.stopped || this.entries.get(entry.agentId) !== entry) return;
@@ -989,7 +980,6 @@ export class BotSessionHost {
 			this.ports.warn(interfaceText().botTeam.botTurnOutcomeNotRecorded(agentId, errorText(error)));
 		}
 	}
-
 	private closeInBackground(agentId: string, next?: "retake"): void {
 		void this.close(agentId).then(next === "retake" ? () => this.owed.ask(agentId) : undefined, (error: unknown) =>
 			this.ports.warn(interfaceText().botTeam.botSessionCloseFailed(agentId, errorText(error))),
@@ -1133,7 +1123,6 @@ export class BotSessionHost {
 		if (!entry) this.owed.ask(agentId);
 		else if (!this.holdsLoaded(entry)) this.closeInBackground(agentId, "retake");
 	}
-
 	private hasHome(agentId: string): boolean {
 		return existsSync(botHomeOf(this.ports.agentDir(), agentId).profileFile);
 	}

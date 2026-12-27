@@ -97,11 +97,9 @@ export class LaneToolAdmission {
 	private budgetFailure: { readonly error: unknown } | undefined;
 	private observer: ((event: LaneToolAdmissionEvent) => void) | undefined;
 	private hadObserver = false;
-
 	constructor(options: LaneToolAdmissionOptions) {
 		this.options = options;
 	}
-
 	assertHealthy(): void {
 		const failure = this.fatalFailure ?? this.budgetFailure;
 		if (failure) throw failure.error;
@@ -122,7 +120,6 @@ export class LaneToolAdmission {
 			if (this.observer === observer) this.observer = undefined;
 		};
 	}
-
 	private readCorrection(toolName: string, args: unknown): string | undefined {
 		const { cwd, readScope, readGrant, laneReadCounterpart } = this.options;
 		if (toolName !== "read" || !laneReadCounterpart || !readGrant || !args || typeof args !== "object") return;
@@ -363,7 +360,6 @@ export class LaneToolAdmission {
 			return this.projectFailure(error, signal, toolName, args);
 		}
 	}
-
 	private projectFailure(
 		error: unknown,
 		signal: AbortSignal | undefined,

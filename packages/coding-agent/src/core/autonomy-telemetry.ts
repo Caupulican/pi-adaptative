@@ -67,9 +67,7 @@ export class AutonomyTelemetry {
 	private _lastAutonomyGateOutcome?: GateOutcome;
 	/** G8: bounded (cap {@link GATE_OUTCOME_HISTORY_LIMIT}) history of gate outcomes; tail is latest. */
 	private readonly _gateOutcomeHistory: GateOutcomeHistoryEntry[] = [];
-
 	private readonly deps: AutonomyTelemetryDeps;
-
 	constructor(deps: AutonomyTelemetryDeps) {
 		this.deps = deps;
 	}
@@ -129,10 +127,8 @@ export class AutonomyTelemetry {
 	getGateOutcomeHistory(): GateOutcomeHistoryEntry[] {
 		return this._gateOutcomeHistory.map((entry) => ({ ...entry }));
 	}
-
 	getStatusSnapshot(): AutonomyStatusSnapshot {
 		const snapshot: AutonomyStatusSnapshot = {};
-
 		const lastRouterDecision = this.deps.getLastModelRouterDecision();
 		if (lastRouterDecision?.route) {
 			snapshot.latestRoute = {
@@ -141,7 +137,6 @@ export class AutonomyTelemetry {
 				risk: lastRouterDecision.route.risk,
 			};
 		}
-
 		if (this._lastAutonomyGateOutcome) {
 			snapshot.latestGate = {
 				outcome: this._lastAutonomyGateOutcome.outcome,
@@ -149,12 +144,10 @@ export class AutonomyTelemetry {
 				reasonCode: this._lastAutonomyGateOutcome.reasonCode,
 			};
 		}
-
 		const costSummary = this.deps.getCostSummary();
 		if (hasCostSummarySignal(costSummary)) {
 			snapshot.costSummary = costSummary;
 		}
-
 		const goal = this.deps.getGoalStateSnapshot();
 		if (goal) {
 			snapshot.activeGoal = {
@@ -171,7 +164,6 @@ export class AutonomyTelemetry {
 		if (activeLaneCount > 0) {
 			snapshot.activeLaneCount = activeLaneCount;
 		}
-
 		return snapshot;
 	}
 
@@ -199,7 +191,6 @@ export class AutonomyTelemetry {
 				}),
 			);
 		}
-
 		if (this._lastAutonomyGateOutcome) {
 			const gate = this._lastAutonomyGateOutcome;
 			snapshot.gates = [
@@ -211,7 +202,6 @@ export class AutonomyTelemetry {
 				},
 			];
 		}
-
 		const costs: DiagnosticEntry[] = [];
 		const costSummary = this.deps.getCostSummary();
 		if (costSummary.currentCost > 0 || hasSubagentCostSignal(costSummary)) {
@@ -227,7 +217,6 @@ export class AutonomyTelemetry {
 			costs.push({ title: share.label, summary: `${share.amount} included in CURRENT` });
 		}
 		if (costs.length > 0) snapshot.costs = costs;
-
 		const lanes = getLaneRecordSnapshots(entries);
 		const laneEntries = (type: "research" | "worker"): DiagnosticEntry[] =>
 			lanes
@@ -250,7 +239,6 @@ export class AutonomyTelemetry {
 		if (researchEntries.length > 0) {
 			snapshot.research = researchEntries;
 		}
-
 		const delegationEntries = laneEntries("worker");
 		for (const claim of getWorkerClaimSnapshots(entries).slice(-maxEntriesPerFamily)) {
 			delegationEntries.push({
@@ -266,7 +254,6 @@ export class AutonomyTelemetry {
 		if (delegationEntries.length > 0) {
 			snapshot.delegation = delegationEntries;
 		}
-
 		const learningEntries: DiagnosticEntry[] = [];
 		for (const decision of getLearningDecisionSnapshots(entries).slice(-maxEntriesPerFamily)) {
 			learningEntries.push({
@@ -287,7 +274,6 @@ export class AutonomyTelemetry {
 		if (learningEntries.length > 0) {
 			snapshot.learning = learningEntries;
 		}
-
 		if (goal) {
 			snapshot.goals = [
 				{
@@ -302,7 +288,6 @@ export class AutonomyTelemetry {
 				},
 			];
 		}
-
 		const processMemory = getProcessMemoryMb();
 		snapshot.processMemory = [
 			{
@@ -314,7 +299,6 @@ export class AutonomyTelemetry {
 				},
 			},
 		];
-
 		return snapshot;
 	}
 }

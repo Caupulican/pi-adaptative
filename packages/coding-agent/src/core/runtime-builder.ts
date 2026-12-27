@@ -407,6 +407,7 @@ export interface RuntimeBuilderDeps
 		| "getToolProfileFilters"
 		| "areToolProfileFiltersEqual"
 		| "isExtensionPathAllowed"
+		| "getRuntimeExtensionDenial"
 		| "filterExtensionsForRuntime"
 		| "planReconciledExtensions"
 		| "createReloadSnapshot"
@@ -2121,7 +2122,7 @@ export class RuntimeBuilder {
 			this.deps.getCwd(),
 			this.deps.getSessionManager(),
 			this.deps.getModelRegistry(),
-			(ext) => extensionDenial(this.deps.getResourceLoader(), ext.path, ext.sourceInfo.scope),
+			(ext) => this._runtimeExtensionDenial(ext),
 		);
 		const offBuildErrors = options.onError ? runner.onError(options.onError) : undefined;
 		this.deps.setExtensionRunner(runner);
@@ -2274,9 +2275,13 @@ export class RuntimeBuilder {
 			try {
 				await deps.getSettingsManager().reload();
 				// Reuse the reloaded settings generation; derive tool filter after embedded profiles are discovered.
-				const base = { failOnExtensionErrors: true, deferExtensionDispose: true, skipSettingsReload: true };
 				const getExtensionAdmissionDenial = (p: string, s?: PathMetadata["scope"]) => extensionDenial(loader, p, s);
-				const reloadOpts = { ...base, getExtensionAdmissionDenial };
+				const reloadOpts = {
+					failOnExtensionErrors: true,
+					deferExtensionDispose: true,
+					skipSettingsReload: true,
+					getExtensionAdmissionDenial,
+				};
 				await writer.runCandidateCallback(previousRunner, () => loader.reload(reloadOpts));
 				if (this._mutationAdmissionClosed) throw new Error("Runtime mutation aborted: session disposal began.");
 				deps.setToolProfileFilter(deps.profileFilter().deriveToolProfileFilter());
@@ -2405,12 +2410,7 @@ export class RuntimeBuilder {
 		}
 	}
 
-	/**
-	 * Unload a single extension without full reload.
-	 * Runs the extension's session_shutdown lifecycle, unregisters its providers,
-	 * disposes its event subscriptions, and rebuilds the runtime.
-	 * Falls back to full reload on error.
-	 */
+	/** Unload one extension, rebuild the runtime, and fall back to full reload on error. */
 	async unloadExtensionLive(extensionPath: string, options?: RuntimeReloadOptions): Promise<void> {
 		const writer = this._beginMutation("unload extension", options);
 		return this._settleLiveExtensionMutation(writer, () =>
@@ -2478,12 +2478,7 @@ export class RuntimeBuilder {
 			includeAllExtensionTools: true,
 		};
 	}
-	/**
-	 * Load a single extension without full reload.
-	 * Loads the extension with fresh import, rebuilds the runtime,
-	 * and runs the extension's session_start lifecycle.
-	 * Falls back to full reload on error.
-	 */
+	/** Load one extension live with fresh import, runtime rebuild, and session_start. */
 	async loadExtensionLive(extensionPath: string, options?: RuntimeReloadOptions): Promise<void> {
 		const resolvedPath = resolveExactOrNormalizedPath(extensionPath, this.deps.getCwd());
 		const writer = this._beginMutation("load extension", options);
@@ -2578,24 +2573,30 @@ export class RuntimeBuilder {
 		if (error || !extension) throw new Error(error || `Failed to load extension: ${extensionPath}`);
 		return { extension, displaced: displaced ?? [] };
 	}
-	private _assertExtensionLoadAllowed(extensionPath: string, authority: ExtensionImportAuthority, baseDir = ""): void {
-		if (!this.deps.profileFilter().isExtensionPathAllowed(extensionPath, authority, baseDir)) {
-			throw new Error(`Cannot load extension outside the active resource profile: ${extensionPath}`);
-		}
+	private _runtimeExtensionDenial(ext: Extension): string | undefined {
+		return (
+			extensionDenial(this.deps.getResourceLoader(), ext.path, ext.sourceInfo.scope) ??
+			this.deps.profileFilter().getRuntimeExtensionDenial(ext, this._explicitLiveExtensionPaths)
+		);
 	}
-	/**
-	 * Reconcile loaded extensions with the active profile.
-	 * Loads extensions that should be enabled but aren't, and unloads extensions that shouldn't be.
-	 * Falls back to full reload if any individual load/unload fails.
-	 */
+	private _assertExtensionLoadAllowed(p: string, a: ExtensionImportAuthority, b = "", s?: PathMetadata["scope"]) {
+		if (!this.deps.profileFilter().isExtensionPathAllowed(p, a, b, s))
+			throw new Error(`Cannot load extension outside the active resource profile: ${p}`);
+	}
+	/** Reconcile loaded extensions with the active profile, falling back to full reload on failure. */
 	async reconcileLoadedExtensions(options?: RuntimeReloadOptions): Promise<void> {
 		const writer = this._beginMutation("reconcile extensions", options);
 		return this._settleLiveExtensionMutation(writer, async (markRolledBack) => {
 			const loader = this.deps.getResourceLoader();
 			const cwd = this.deps.getCwd();
 			const map = (path: string): ReconcilableExtensionCandidate => ({ path, authority: "profile", baseDir: cwd });
+			const deny = {
+				getExtensionAdmissionDenial: (p: string, s?: PathMetadata["scope"]) => extensionDenial(loader, p, s),
+			};
 			const getCands = loader.getReconcilableExtensionCandidates?.bind(loader);
-			const candidates = getCands ? await getCands() : (await loader.getDiscoverableExtensionPaths()).map(map);
+			const candidates = getCands
+				? await getCands(deny)
+				: (await loader.getDiscoverableExtensionPaths(deny)).map(map);
 			const { loadedExtensions, extensions } = this._resolveRuntimeExtensions();
 			const profileFilter = this.deps.profileFilter();
 			const prevFilter = this.deps.getToolProfileFilter();
@@ -2619,7 +2620,7 @@ export class RuntimeBuilder {
 				}
 				for (const [path, plan] of plans) {
 					if (plan.authority === "loaded" || loader.getLoadedExtension(path)) continue;
-					this._assertExtensionLoadAllowed(path, plan.authority, plan.baseDir);
+					this._assertExtensionLoadAllowed(path, plan.authority, plan.baseDir, plan.metadata?.scope);
 					const onRollback = rebuilt ? undefined : markRolledBack;
 					await this._changeExtensionLive(path, plan.authority, false, writer, plan.metadata, onRollback);
 					rebuilt = true;

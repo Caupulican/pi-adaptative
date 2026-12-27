@@ -99,7 +99,6 @@ export async function loginBedrockSsoProfile(profile: string, options: BedrockSs
 		);
 	}
 	if (options.signal?.aborted) throw new Error("AWS SSO login was cancelled");
-
 	const existing = activeLogins.get(normalized);
 	if (existing && !existing.controller.signal.aborted) return waitForSharedLogin(existing, options.signal);
 	const controller = new AbortController();

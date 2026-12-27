@@ -325,7 +325,6 @@ export function validateTaskAutomationContract(contract: unknown): { valid: bool
 	if (!contract || typeof contract !== "object") {
 		return { valid: false, errors: ["Contract must be a valid object."] };
 	}
-
 	const errors: string[] = [];
 
 	// Semantic cross-field check for negative controls expectedExitCode 0
@@ -338,14 +337,12 @@ export function validateTaskAutomationContract(contract: unknown): { valid: bool
 			}
 		}
 	}
-
 	if (c.outputs && typeof c.outputs === "object") {
 		const out = c.outputs as { contains?: string };
 		if (typeof out.contains !== "string" || out.contains.trim().length === 0) {
 			errors.push("outputs.contains is required and must be a non-empty string.");
 		}
 	}
-
 	if (c.verifier && typeof c.verifier === "object") {
 		const v = c.verifier as { expectedOutput?: string };
 		if (typeof v.expectedOutput !== "string" || v.expectedOutput.trim().length === 0) {
@@ -361,6 +358,5 @@ export function validateTaskAutomationContract(contract: unknown): { valid: bool
 			errors.push(`${path}${err.message}`);
 		}
 	}
-
 	return { valid: errors.length === 0, errors };
 }

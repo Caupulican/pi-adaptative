@@ -112,7 +112,6 @@ function createToolsObject(
 		if (name === CODEMODE_SEARCH_TOOL_NAME) return Promise.resolve(runSearch(args));
 		return invokeTool(name, args);
 	};
-
 	const namespaceObjects = new Map<string, Record<string, unknown>>();
 	const ensureNamespaceObject = (nsKey: string): Record<string, unknown> | undefined => {
 		const existing = namespaceObjects.get(nsKey);
@@ -123,7 +122,6 @@ function createToolsObject(
 		toolsObject[nsKey] = nsObj;
 		return nsObj;
 	};
-
 	for (const { entry, namespace, member, safeNamespace, safeMember, safeFlatName } of bindings) {
 		const fn = (args?: unknown) => invokeTool(entry.name, args);
 		if (!(entry.name in toolsObject)) toolsObject[entry.name] = fn;
@@ -139,7 +137,6 @@ function createToolsObject(
 			}
 		}
 	}
-
 	for (const nsObj of namespaceObjects.values()) Object.freeze(nsObj);
 	return Object.freeze(toolsObject);
 }
@@ -162,7 +159,6 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 	const inflight = new Set<Promise<void>>();
 	const callTimers = new Set<ReturnType<typeof setTimeout>>();
 	let resumeAfterIdleText: string | undefined;
-
 	const failWith = (
 		n: number,
 		toolName: string,
@@ -184,7 +180,6 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 				throw new ToolFailedError(toolName, bounded);
 		}
 	};
-
 	const settleOutcome = (
 		n: number,
 		toolName: string,
@@ -230,14 +225,12 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 		}
 		return failWith(n, toolName, outcome.status, startedCallMs, outcome.reason ?? outcome.text, evidence);
 	};
-
 	const invokeTool = (requested: string, rawArgs: unknown): Promise<unknown> => {
 		const available = grantedMap.has(requested);
 		const toolName = available ? requested : requested.slice(0, MAX_CODEMODE_TRACE_REASON_CHARS);
 		const n = ledger.nextCallNumber();
 		const startedCallMs = Date.now();
 		if (n <= options.maxCalls) ledger.recordToolUse(toolName);
-
 		const runPromise = (async (): Promise<unknown> => {
 			if (!available || toolName === CODEMODE_EXECUTE_TOOL_NAME || toolName === "tool_search") {
 				ledger.markNonReadOnly();
@@ -393,7 +386,6 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 				clearTimeout(callTimer);
 			}
 		})();
-
 		const tracked = runPromise.then(
 			() => undefined,
 			() => undefined,
@@ -402,17 +394,14 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 		void tracked.finally(() => inflight.delete(tracked));
 		return runPromise;
 	};
-
 	const runSearch = (queryOrOpts?: unknown): CodeModeSearchResult =>
 		searchCodeModeCatalog(options.grantedTools, normalizeSearchOptions(queryOrOpts));
-
 	const abort = (): void => {
 		if (!ledger.markClosed()) return;
 		for (const timer of callTimers) clearTimeout(timer);
 		callTimers.clear();
 		runAbort.abort(new Error("the codemode run ended"));
 	};
-
 	const drain = async (signal?: AbortSignal, graceMs = 250): Promise<void> => {
 		if (inflight.size === 0) return;
 		const settled = Promise.allSettled([...inflight]).then(() => undefined);
@@ -445,7 +434,6 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 			if (timer !== undefined) clearTimeout(timer);
 		}
 	};
-
 	return {
 		toolsObject: createToolsObject(bindings, grantedMap, runSearch, invokeTool),
 		snapshot: () => ledger.snapshot(),

@@ -38,7 +38,6 @@ export class BotLoadedStops {
 	private readonly retries: BotOpenRetries;
 	/** The cause last told of a bot's stop that its loaded session could not take (`botFailureCause`): told once per cause. */
 	private readonly told = new Map<string, string>();
-
 	constructor(ports: BotLoadedStopsPorts) {
 		this.ports = ports;
 		this.retries = new BotOpenRetries({

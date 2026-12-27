@@ -28,7 +28,6 @@ export function isTaskAutomationDefinition(value: unknown): value is TaskAutomat
 	if (value.state === "ready" && !value.evidence) {
 		return false;
 	}
-
 	if (value.evidence !== undefined) {
 		if (typeof value.evidence.workspaceCwd !== "string" || value.evidence.workspaceCwd.trim().length === 0) {
 			return false;
@@ -45,7 +44,6 @@ export function isTaskAutomationDefinition(value: unknown): value is TaskAutomat
 		// Evidence must be consistent with declared negative fixtures
 		const contractNeg = (value.contract as TaskAutomationOperationContract).verifier.negativeControls;
 		if (value.evidence.negativeControls.length !== contractNeg.length) return false;
-
 		for (let i = 0; i < contractNeg.length; i++) {
 			const res = value.evidence.negativeControls[i];
 			const fixture = contractNeg[i];
@@ -58,7 +56,6 @@ export function isTaskAutomationDefinition(value: unknown): value is TaskAutomat
 			if (res.error && Buffer.byteLength(res.error, "utf8") > MAX_OUTPUT_EXCERPT_BYTES) return false;
 		}
 	}
-
 	if (value.lastExecution !== undefined) {
 		if (value.lastExecution.outcome === "succeeded") {
 			if (value.lastExecution.exitCode !== 0) return false;
@@ -78,7 +75,6 @@ export function isTaskAutomationDefinition(value: unknown): value is TaskAutomat
 			return false;
 		}
 	}
-
 	return true;
 }
 
@@ -92,7 +88,6 @@ export function isTaskAutomationState(value: unknown): value is TaskAutomationSt
 		if (names.has(lower)) return false;
 		names.add(lower);
 	}
-
 	return value.automations.every(isTaskAutomationDefinition);
 }
 

@@ -663,7 +663,8 @@ const UNTERMINATED_SCOPE_KEY_RE = /(?:^|[{,\s])["']?(?:paths|globs)["']?[ \t]*:/
 const YAML_SCOPE_NAME_RE = /^(?:"(?:paths|globs)"|'(?:paths|globs)'|paths|globs)(?:[ \t]+#.*|[ \t]*)$/i;
 type YamlFlow = { depth: number; quote?: '"' | "'"; nodeStart: boolean; close?: number };
 type YamlTailKind = "block" | "pending" | "value" | '"' | "'" | YamlFlow;
-type YamlKind = YamlTailKind | `k${'"' | "'"}` | "qscope";
+type YamlKind = YamlTailKind | `k${'"' | "'"}` | "qscope" | "qpending" | "qblock";
+const asQKind = (q: boolean, k: YamlTailKind): YamlKind => (q && (k === "pending" || k === "block") ? `q${k}` : k);
 const isYamlEnd = (c: string | undefined) => !c || c === " " || c === "\t";
 const isYamlColon = (s: string, i: number) => s[i] === ":" && isYamlEnd(s[i + 1]);
 const skipYamlWs = (s: string, i: number) => i + /^[ \t]*/.exec(s.slice(i))![0].length;
@@ -731,13 +732,13 @@ function yamlHeaderValueKind(lines: readonly string[], idx: number, limit: numbe
 	if (i >= line.length || line[i] === "#") return undefined;
 	let [indent, tailStart, qIndent] = [i, -1, -1];
 	while ((line[i] === "-" || line[i] === "?" || line[i] === ":") && isYamlEnd(line[i + 1])) {
-		if (line[i] === "?") qIndent = i;
+		qIndent = line[i] === "?" ? i : -1;
 		[indent, tailStart, i] = [i, i + 1, skipYamlWs(line, i + 1)];
 	}
 	const isSeq = tailStart !== -1;
 	const seqTail = isSeq ? line.slice(tailStart) : "";
 	if (isSeq && (YAML_BLOCK_SCALAR_TAIL_RE.test(seqTail) || YAML_PENDING_TAIL_RE.test(seqTail)))
-		return { kind: yamlTailKind(seqTail), indent };
+		return { kind: asQKind(qIndent !== -1, yamlTailKind(seqTail)), indent };
 	const nodeStart = i;
 	i = skipYamlProps(line, i);
 	if (i >= line.length || line[i] === "#") return undefined;
@@ -771,7 +772,8 @@ function unterminatedHeaderSlice(body: string): { slice: string; hasScope: boole
 	const lines = body.slice(0, 8192).split("\n");
 	const limit = Math.min(lines.length, 256);
 	let [sawBlank, bounded, hasScope, flowDepth, flowNodeStart] = [false, false, false, 0, false];
-	let blockScalarIndent: number | undefined, pendingValueIndent: number | undefined;
+	let [pendingQ, qBlock] = [false, 0 as 0 | 1 | 2];
+	let blockScalarIndent: number | undefined, pendingIndent: number | undefined;
 	let openQuote: '"' | "'" | undefined, openQuoteKeyIndent: number | undefined;
 	let flowKeyIndent: number | undefined, scopeKeyIndent: number | undefined;
 	const applyFlow = (flow: YamlFlow, line: string, keyIndent: number | undefined) => {
@@ -787,8 +789,8 @@ function unterminatedHeaderSlice(body: string): { slice: string; hasScope: boole
 		}
 	};
 	const applyKind = (kind: YamlKind | undefined, line: string, keyIndent: number | undefined) => {
-		if (kind === "block") blockScalarIndent = keyIndent;
-		else if (kind === "pending") pendingValueIndent = keyIndent;
+		if (kind === "block" || kind === "qblock") [blockScalarIndent, qBlock] = [keyIndent, kind === "qblock" ? 1 : 0];
+		else if (kind === "pending" || kind === "qpending") [pendingIndent, pendingQ] = [keyIndent, kind === "qpending"];
 		else if (kind === "qscope") scopeKeyIndent = keyIndent;
 		else if (kind === '"' || kind === "'" || kind === 'k"' || kind === "k'") {
 			openQuote = kind.at(-1) as '"' | "'";
@@ -816,17 +818,21 @@ function unterminatedHeaderSlice(body: string): { slice: string; hasScope: boole
 			applyFlow(scanYamlFlow(line, 0, flowDepth, flowNodeStart), line, flowKeyIndent);
 		} else if (
 			(blockScalarIndent !== undefined && (isBlank || leadingSpaces > blockScalarIndent)) ||
-			(pendingValueIndent !== undefined && (isBlank || line.trimStart().startsWith("#")))
+			(pendingIndent !== undefined && (isBlank || line.trimStart().startsWith("#")))
 		) {
-			// Inside an indented block scalar, or blank/comment before a pending YAML value.
+			if (blockScalarIndent !== undefined && qBlock > 0 && !isBlank)
+				qBlock = qBlock === 1 && /^(?:paths|globs)$/i.test(line.trim()) ? 2 : 0;
 		} else {
-			blockScalarIndent = undefined;
-			if (pendingValueIndent !== undefined) {
-				const pvIndent = pendingValueIndent;
-				const pk = !clipped && leadingSpaces > pvIndent ? yamlTailKind(line) : "value";
-				if (pk !== "pending") pendingValueIndent = undefined;
-				if (pk !== "value") {
-					applyKind(pk, line, pvIndent);
+			if (qBlock === 2) scopeKeyIndent = blockScalarIndent;
+			[blockScalarIndent, qBlock] = [undefined, 0];
+			if (pendingIndent !== undefined) {
+				const [pvIndent, pvQ] = [pendingIndent, pendingQ];
+				const ok = !clipped && leadingSpaces > pvIndent;
+				const pk = ok ? yamlTailKind(line) : "value";
+				if (pk !== "pending") [pendingIndent, pendingQ] = [undefined, false];
+				if (ok && (pk !== "value" || (pvQ && YAML_SCOPE_NAME_RE.test(line.slice(skipYamlProps(line, 0)))))) {
+					if (pk === "value") scopeKeyIndent = pvIndent;
+					else applyKind(asQKind(pvQ, pk), line, pvIndent);
 					sawBlank = false;
 					kept.push(line);
 					continue;

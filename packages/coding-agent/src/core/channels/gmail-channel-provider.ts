@@ -524,14 +524,12 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 	/** The mail whose reads Gmail refused last, and how many times in a row. */
 	private refusedMail: { readonly id: string; readonly count: number } | undefined;
 	private readonly warned = new Set<string>();
-
 	constructor(options: GmailChannelProviderOptions) {
 		super(options);
 		this.credentialsPath = gmailCredentialsPath(options.agentDir);
 		this.cursorPath = gmailCursorPath(options.agentDir);
 		this.warn = options.warn;
 	}
-
 	protected forgetRun(): void {
 		this.credentials = undefined;
 		this.access = undefined;
@@ -540,7 +538,6 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 		this.refusedMail = undefined;
 		this.warned.clear();
 	}
-
 	async send(message: ChannelMessage): Promise<void> {
 		const target = readReplyTarget(message.address);
 		if (!target)
@@ -642,7 +639,6 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 		}
 		return this.refreshing;
 	}
-
 	private async requestToken(signal: AbortSignal): Promise<TokenOutcome> {
 		const credentials = this.credentials;
 		if (!credentials || signal.aborted) return { kind: "sign_in_stopped" };
@@ -693,7 +689,6 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 			if (this.access?.token === token.token) this.access = undefined;
 		}
 	}
-
 	private api(token: string, request: GmailRequest, signal: AbortSignal): Promise<ApiOutcome> {
 		const { query, body } = request;
 		return postJsonApi({

@@ -196,13 +196,11 @@ class CurrentPanePlacementStrategy implements CollaborationPlacementStrategy {
 	private readonly job: CollaborationJob;
 	private readonly store: CollaborationJobStore;
 	private lastPlacedPaneId?: string;
-
 	constructor(backend: CollaborationBackend, job: CollaborationJob, store: CollaborationJobStore) {
 		this.backend = backend;
 		this.job = job;
 		this.store = store;
 	}
-
 	async init(): Promise<{ workspaceId: string }> {
 		if (!this.job.callerPaneId) throw new Error("Missing caller pane handle for current-pane placement.");
 		const caller = await this.backend.getPane(this.job.callerPaneId);
@@ -214,7 +212,6 @@ class CurrentPanePlacementStrategy implements CollaborationPlacementStrategy {
 			throw new Error("Caller pane handle is stale, moved or replaced; refusing to mutate shared session.");
 		if (this.job.callerTerminalId && caller.terminalId !== this.job.callerTerminalId)
 			throw new Error("Caller terminal handle changed; refusing to mutate shared session.");
-
 		this.store.update(this.job.id, (current) => {
 			current.workspaceId = caller.workspaceId;
 			current.callerTerminalId = caller.terminalId;
@@ -222,7 +219,6 @@ class CurrentPanePlacementStrategy implements CollaborationPlacementStrategy {
 		this.lastPlacedPaneId = caller.paneId;
 		return { workspaceId: caller.workspaceId };
 	}
-
 	async createNextPane(
 		index: number,
 		agent: CollaborationAgent,
@@ -238,7 +234,6 @@ class CurrentPanePlacementStrategy implements CollaborationPlacementStrategy {
 			env: environment,
 		});
 	}
-
 	markPlaced(paneId: string): void {
 		this.lastPlacedPaneId = paneId;
 	}
@@ -250,7 +245,6 @@ class ManagedWorkspacePlacementStrategy implements CollaborationPlacementStrateg
 	private readonly store: CollaborationJobStore;
 	private readonly environments: readonly Record<string, string>[];
 	private rootPane?: CollaborationPane;
-
 	constructor(
 		backend: CollaborationBackend,
 		job: CollaborationJob,
@@ -262,7 +256,6 @@ class ManagedWorkspacePlacementStrategy implements CollaborationPlacementStrateg
 		this.store = store;
 		this.environments = environments;
 	}
-
 	async init(): Promise<{ workspaceId: string }> {
 		const first = this.job.agents[0];
 		const workspace = await this.backend.createWorkspace({
@@ -276,7 +269,6 @@ class ManagedWorkspacePlacementStrategy implements CollaborationPlacementStrateg
 		});
 		return { workspaceId: workspace.workspaceId };
 	}
-
 	async createNextPane(
 		index: number,
 		agent: CollaborationAgent,
@@ -586,7 +578,6 @@ export class CollaborationCoordinator {
 			// pane, so it creates nothing here.
 			if (job.placement === "managed-workspace")
 				for (const agent of job.agents) store.beginAcquisition(job.id, agent.id);
-
 			const init = await strategy.init();
 			workspaceId = init.workspaceId;
 
@@ -788,14 +779,11 @@ export class CollaborationCoordinator {
 		const target = job.agents.find((agent) => agent.id === (agentId ?? job.agents[0].id));
 		if (!target?.backendName || !target.terminalId || !target.paneId)
 			throw new Error("Persistent agent has no live launch identity.");
-
 		const isStoreActive = ["reserved", "running"].includes(target.status);
-
 		if (target.provider === "agy") {
 			const backend = await this.deps.backend(job, false);
 			const live = await backend.getAgent(target.backendName);
 			if (!samePaneOccupant(live, target)) throw new Error("Collaboration pane occupant changed before follow-up.");
-
 			const isRunning = isStoreActive || live.status === "working";
 			if (isRunning) {
 				if (!isStoreActive) {
@@ -859,7 +847,6 @@ export class CollaborationCoordinator {
 				`Cannot steer running agent for provider "${target.provider}"; only agy supports interactive steering.`,
 			);
 		}
-
 		this.assertActive();
 		this.refresh();
 		const agent = store.reserveTurn(

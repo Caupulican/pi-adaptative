@@ -96,32 +96,25 @@ export function buildHumanEdgeRequest(input: {
 export class DurableHumanEdgeLedger {
 	private readonly requests: Map<string, HumanEdgeRequest>;
 	private readonly decisions: Map<string, HumanEdgeDecision>;
-
 	constructor() {
 		this.requests = new Map<string, HumanEdgeRequest>();
 		this.decisions = new Map<string, HumanEdgeDecision>();
 	}
-
 	recordRequest(req: HumanEdgeRequest): void {
 		this.requests.set(req.id, req);
 	}
-
 	recordDecision(dec: HumanEdgeDecision): void {
 		this.decisions.set(dec.id, dec);
 	}
-
 	getRequest(id: string): HumanEdgeRequest | undefined {
 		return this.requests.get(id);
 	}
-
 	getDecision(id: string): HumanEdgeDecision | undefined {
 		return this.decisions.get(id);
 	}
-
 	getAllRequests(): readonly HumanEdgeRequest[] {
 		return Array.from(this.requests.values());
 	}
-
 	getAllDecisions(): readonly HumanEdgeDecision[] {
 		return Array.from(this.decisions.values());
 	}
@@ -145,7 +138,6 @@ export class DurableHumanEdgeLedger {
 				dec.exact_scope === exactScope ||
 				(actionDigest !== undefined && dec.exact_scope === actionDigest) ||
 				(dec.exact_scope.endsWith("/*") && exactScope.startsWith(dec.exact_scope.slice(0, -2)));
-
 			if (matches) {
 				if (dec.scope_type === "one_shot") {
 					this.decisions.delete(id);
@@ -155,7 +147,6 @@ export class DurableHumanEdgeLedger {
 		}
 		return false;
 	}
-
 	findActiveGrant(exactScope: string): HumanEdgeDecision | undefined {
 		const now = Date.now();
 		for (const dec of this.decisions.values()) {
@@ -184,7 +175,6 @@ export function requiresHumanEdge(
 	if (validation.allowed) {
 		return undefined;
 	}
-
 	const requiredAuthority = validation.requiredAuthority ?? `Authorize action: ${action.kind}`;
 	const actionDigest = computeActionDigest(action);
 
@@ -192,7 +182,6 @@ export function requiresHumanEdge(
 	if (ledger?.checkAndConsumeGrant(requiredAuthority, actionDigest)) {
 		return undefined;
 	}
-
 	const req = buildHumanEdgeRequest({
 		objectiveId,
 		taskId,
@@ -206,7 +195,6 @@ export function requiresHumanEdge(
 		impact: validation.impact,
 		workCanContinue,
 	});
-
 	ledger?.recordRequest(req);
 	return req;
 }

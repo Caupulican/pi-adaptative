@@ -153,7 +153,6 @@ export class BotSpendWindows {
 	private readonly ledger: Pick<BotSpendLedger, "windows" | "touch" | "flush">;
 	private readonly transcript: Pick<SessionManager, "getEntry" | "getLeafId" | "getSessionId">;
 	private readonly ports: BotSpendWindowPorts;
-
 	constructor(
 		ledger: Pick<BotSpendLedger, "windows" | "touch" | "flush">,
 		transcript: Pick<SessionManager, "getEntry" | "getLeafId" | "getSessionId">,
@@ -541,7 +540,6 @@ export class BotSpendWindows {
 			else this.unsettledWindows.set(entryId, { windowId, attempts });
 		}
 	}
-
 	private windowIdOf(entryId: string): string {
 		return `${this.transcript.getSessionId()}/${entryId}`;
 	}

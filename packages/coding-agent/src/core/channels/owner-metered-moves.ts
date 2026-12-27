@@ -60,15 +60,12 @@ export class OwnerMeteredMoves implements MeteredMoveGate {
 	private readonly ports: OwnerMeteredMovePorts;
 	/** The channels and cause kinds a move was not reserved or charged for, told once each until the channel's next one is. */
 	private readonly told = new Set<string>();
-
 	constructor(ports: OwnerMeteredMovePorts) {
 		this.ports = ports;
 	}
-
 	fits(): boolean {
 		return this.decide("fits");
 	}
-
 	reserve(mode: MeteredMoveMode = "admit"): boolean {
 		return this.decide(mode);
 	}
@@ -109,7 +106,6 @@ export class OwnerMeteredMoves implements MeteredMoveGate {
 		);
 		return new Set(ids.map((batch) => batch.id));
 	}
-
 	private reserveBatches(state: ChannelJournalState, ids: ReadonlySet<string>): ChannelJournalState {
 		if (ids.size === 0) return state;
 		return {
@@ -218,7 +214,6 @@ export class OwnerMeteredMoves implements MeteredMoveGate {
 		const words = interfaceText().notices.channels.owner;
 		this.ports.warn(charge ? words.moveNotCharged(name, cause) : words.moveNotReserved(name, cause));
 	}
-
 	private clearTold(name: string): void {
 		for (const key of this.told) if (key.startsWith(`${name}\n`)) this.told.delete(key);
 	}

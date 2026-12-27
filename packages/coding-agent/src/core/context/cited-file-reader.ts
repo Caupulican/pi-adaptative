@@ -29,7 +29,6 @@ export function readScoutCitedFile(path: string, access: CitedFileAccess): Cited
 	const allowed = (candidate: string): boolean =>
 		access.envelope === undefined ||
 		getL2aPolicyRuntimePort().isPathWithinEnvelope(access.envelope, candidate, access.cwd, access.scopeCwd);
-
 	let real: string;
 	try {
 		real = realpathSync(target);

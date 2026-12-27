@@ -21,14 +21,12 @@ export class SessionNativePiActivityRuntime implements AgentSessionRuntimeResour
 	private generation = 0;
 	private activated: boolean;
 	private readonly options: Parameters<typeof attachNativePiActivity>[1];
-
 	constructor(
 		options: NonNullable<Parameters<typeof attachNativePiActivity>[1]> & { deferInitialSettlement?: boolean } = {},
 	) {
 		this.options = options;
 		this.activated = !options.deferInitialSettlement;
 	}
-
 	get active(): boolean {
 		return this.handle !== undefined;
 	}
@@ -65,7 +63,6 @@ export class SessionNativePiActivityRuntime implements AgentSessionRuntimeResour
 			else await handle?.dispose();
 		});
 	}
-
 	private report(error: unknown): void {
 		const failure = error instanceof Error ? error : new Error(String(error));
 		try {
@@ -82,12 +79,10 @@ export class SessionNativePiActivityRuntime implements AgentSessionRuntimeResour
 		this.handle?.refresh();
 		await this.handle?.flush();
 	}
-
 	stop(): Promise<void> {
 		this.generation++;
 		return this.replace(async () => {});
 	}
-
 	private replace(install: () => Promise<void>): Promise<void> {
 		const pending = this.operation.then(async () => {
 			const old = this.handle;

@@ -33,23 +33,18 @@ type Phase =
 export class IdlePreparation {
 	private phase?: Phase;
 	private readonly timers: TimerPort;
-
 	constructor(timers: TimerPort = SYSTEM_TIMER_PORT) {
 		this.timers = timers;
 	}
-
 	get view(): IdlePreparationView | undefined {
 		return this.phase?.view;
 	}
-
 	get job(): Preparation | undefined {
 		return this.phase && "job" in this.phase ? this.phase.job : undefined;
 	}
-
 	get settingsKey(): string | undefined {
 		return this.phase && "settingsKey" in this.phase ? this.phase.settingsKey : this.job?.settingsKey;
 	}
-
 	get epoch(): PrefixEpoch | undefined {
 		return this.phase && "epoch" in this.phase ? this.phase.epoch : this.job?.epoch;
 	}
@@ -84,7 +79,6 @@ export class IdlePreparation {
 		this.phase = job ? { kind: "draining", job, view } : view ? { kind: "settled", view } : undefined;
 		job?.abort.abort();
 	}
-
 	arm(
 		view: Armed,
 		settingsKey: string,

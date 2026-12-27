@@ -293,11 +293,9 @@ export class OwnerPush {
 	private readonly inFlightPresentations = new Set<string>();
 	private readonly inFlightNotices = new Set<string>();
 	private readonly admittedChannels = new Map<string, Set<string>>();
-
 	constructor(host: OwnerPushHost) {
 		this.host = host;
 	}
-
 	private recordAdmittedChannel(key: string, channel: string): void {
 		let channels = this.admittedChannels.get(key);
 		if (!channels) {
@@ -306,7 +304,6 @@ export class OwnerPush {
 		}
 		channels.add(channel);
 	}
-
 	private custodyOf(channel: string, holder: ExpectedChannelHolder | undefined): "held" | "not_held" | "fault" {
 		if (this.host.checkCustody) return this.host.checkCustody(channel, holder);
 		return this.host.serves(channel, holder) ? "held" : "not_held";
@@ -442,7 +439,6 @@ export class OwnerPush {
 		const holder = expectedHolder ?? this.host.expectedHolder?.(channel);
 		return (await this.drainInternal(channel, holder)).ok;
 	}
-
 	private async drainInternal(
 		channel: string,
 		holder: ExpectedChannelHolder | undefined,
@@ -675,7 +671,6 @@ export class OwnerPush {
 			}
 		}
 	}
-
 	private settleNoticesInState(
 		state: ChannelJournalState,
 		journalPath: string,
@@ -766,7 +761,6 @@ export class OwnerPush {
 		}
 		return noticeIdx;
 	}
-
 	private queueNotice(channel: string, key: string, said: string, warnOnError = true, retractable = false): boolean {
 		if (retractable) this.recordAdmittedChannel(key, channel);
 		try {
@@ -815,7 +809,6 @@ export class OwnerPush {
 			},
 		).result;
 	}
-
 	private releaseClaimInState(state: ChannelJournalState, k: string, attemptAt?: number): void {
 		if (!state.ownerPushes) return;
 		const remaining = state.ownerPushes.filter(
@@ -829,7 +822,6 @@ export class OwnerPush {
 		);
 		state.ownerPushes = remaining.length > 0 ? remaining : undefined;
 	}
-
 	private async dispatchTargets(
 		channel: string,
 		provider: ChannelProvider,
@@ -1051,7 +1043,6 @@ export class OwnerPush {
 			attemptedCount,
 		};
 	}
-
 	private async send(channel: string, key: string, text: string, options: PushOptions): Promise<boolean> {
 		const policy = this.host.ownerPolicy(channel);
 		const provider = this.host.provider(channel);
@@ -1125,7 +1116,6 @@ export class OwnerPush {
 		}
 		return sent;
 	}
-
 	private updateUnshownPush(
 		channel: string,
 		k: string,

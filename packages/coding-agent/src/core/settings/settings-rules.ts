@@ -333,18 +333,30 @@ export function getDirectoryResourceProfileInfo(
 		path: join(directoryProfilesDir(resolvePath(agentDir)), hash, "settings.json"),
 	};
 }
-function getResourceProfileMatchCandidates(resourcePath: string, baseDir: string): readonly string[] {
-	const resolvedBase = baseDir ? resolvePath(baseDir) : "";
+function getResourceProfileMatchCandidates(
+	resourcePath: string,
+	baseDir: string | readonly string[],
+): readonly string[] {
+	const baseDirs = typeof baseDir === "string" ? [baseDir] : baseDir.length > 0 ? baseDir : [""];
 	const parentDir = dirname(resourcePath);
 	const file = toPosixPath(resourcePath);
 	const parent = toPosixPath(parentDir);
-	const rel = resolvedBase ? toPosixPath(relative(resolvedBase, resourcePath)) : file;
-	const parentRel = resolvedBase ? toPosixPath(relative(resolvedBase, parentDir)) : parent;
-	return [rel, basename(resourcePath), file, parentRel, basename(parentDir), parent];
+	const candidates = new Set<string>([basename(resourcePath), file, basename(parentDir), parent]);
+	for (const dir of baseDirs) {
+		if (!dir) continue;
+		const resolvedBase = resolvePath(dir);
+		candidates.add(toPosixPath(relative(resolvedBase, resourcePath)));
+		candidates.add(toPosixPath(relative(resolvedBase, parentDir)));
+	}
+	return [...candidates];
 }
 // Cache default-option globs across files and reloads, never one entry per candidate.
 const resourceGlobs = new Map<string, Minimatch>();
-export function matchesResourceProfilePattern(resourcePath: string, patterns: string[], baseDir = ""): boolean {
+export function matchesResourceProfilePattern(
+	resourcePath: string,
+	patterns: string[],
+	baseDir: string | readonly string[] = "",
+): boolean {
 	if (patterns.length === 0) return false;
 	const candidates = getResourceProfileMatchCandidates(resourcePath, baseDir);
 	return patterns.some((pattern) => {
@@ -362,14 +374,18 @@ export function matchesResourceProfilePattern(resourcePath: string, patterns: st
 export function resourceProfileAllowsPath(
 	filter: Required<ResourceProfileFilterSettings>,
 	resourcePath: string,
-	baseDir: string,
+	baseDir: string | readonly string[],
 ): boolean {
 	return (
 		(filter.allow.length === 0 || matchesResourceProfilePattern(resourcePath, filter.allow, baseDir)) &&
 		!matchesResourceProfilePattern(resourcePath, filter.block, baseDir)
 	);
 }
-function matchesExactResourceProfilePattern(resourcePath: string, patterns: string[], baseDir: string): boolean {
+function matchesExactResourceProfilePattern(
+	resourcePath: string,
+	patterns: string[],
+	baseDir: string | readonly string[],
+): boolean {
 	if (patterns.length === 0) return false;
 	const candidates = getResourceProfileMatchCandidates(resourcePath, baseDir);
 	return patterns.some((pattern) => {
@@ -385,7 +401,7 @@ export function isResourceOverridePattern(pattern: string): boolean {
 export function selectResourcePaths(
 	paths: readonly string[],
 	patterns: readonly string[],
-	baseDir: string,
+	baseDir: string | readonly string[],
 ): Set<string> {
 	if (!patterns.length) return new Set(paths);
 	const allow: string[] = [],
@@ -474,12 +490,15 @@ export function isResourceDisabledByTopLevelOverrides(
 	settings: Settings,
 	kind: ResourceProfileKind,
 	resourcePath: string,
-	baseDir: string,
+	baseDir: string | readonly string[],
 ): boolean {
 	if (kind === "agents" || kind === "tools") return false;
 	const entries = settings[kind];
 	if (!Array.isArray(entries)) return false;
-	return !selectResourcePaths([resourcePath], entries.filter(isResourceOverridePattern), baseDir).has(resourcePath);
+	const overrides = entries.filter(isResourceOverridePattern);
+	if (overrides.length === 0) return false;
+	const baseDirs = typeof baseDir === "string" ? [baseDir] : baseDir.length > 0 ? baseDir : [""];
+	return baseDirs.some((dir) => !selectResourcePaths([resourcePath], overrides, dir).has(resourcePath));
 }
 export function mergeResourceProfileFilters(
 	filters: readonly (ResourceProfileFilterSettings | undefined)[],

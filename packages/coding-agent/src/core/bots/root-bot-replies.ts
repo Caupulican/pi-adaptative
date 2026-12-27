@@ -322,24 +322,20 @@ export class RootBotReplies {
 	private again = false;
 	private retry: unknown;
 	private retryMs = RETRY_MIN_MS;
-
 	constructor(ports: RootBotReplyPorts) {
 		this.ports = ports;
 	}
-
 	start(): void {
 		if (this.unsubscribe) return;
 		this.unsubscribe = this.inbox().subscribe(this.ports.sessionId(), () => this.trigger());
 		this.trigger();
 	}
-
 	close(): void {
 		this.unsubscribe?.();
 		this.unsubscribe = undefined;
 		if (this.retry !== undefined) this.ports.timers.clearTimeout(this.retry);
 		this.retry = undefined;
 	}
-
 	private inbox(): MessageInbox {
 		const { timers } = this.ports;
 		return replyInbox(this.ports.agentDir(), () => timers.now());
@@ -349,7 +345,6 @@ export class RootBotReplies {
 	private read<T>(inbox: MessageInbox, read: () => T): T {
 		return readingReplies(inbox, this.ports.sessionId(), (message) => this.setAside(message), read);
 	}
-
 	private setAside(message: string): void {
 		this.ports.warn(message);
 		this.ports.setAside();
@@ -360,7 +355,6 @@ export class RootBotReplies {
 		const inbox = this.inbox();
 		return this.read(inbox, () => inbox.pending(this.ports.sessionId())).some((entry) => entry.id === replyId);
 	}
-
 	private trigger(): void {
 		if (!this.unsubscribe) return;
 		if (this.running) {
@@ -378,7 +372,6 @@ export class RootBotReplies {
 			else this.retryMs = RETRY_MIN_MS;
 		});
 	}
-
 	private retryLater(): void {
 		if (this.retry !== undefined) return;
 		const delay = this.retryMs;

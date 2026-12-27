@@ -51,47 +51,38 @@ export class CodeModeLedger {
 	private totalExcerptChars = 0;
 	private readonly startedAt = Date.now();
 	private readonly onProgress?: (snapshot: () => CodeModeReport) => void;
-
 	constructor(onProgress?: (snapshot: () => CodeModeReport) => void) {
 		this.onProgress = onProgress;
 	}
-
 	nextCallNumber(): number {
 		if (this.reportFrozen) return this.calls;
 		return ++this.calls;
 	}
-
 	isClosed(): boolean {
 		return this.closed;
 	}
-
 	markClosed(): boolean {
 		if (this.closed) return false;
 		this.closed = true;
 		return true;
 	}
-
 	isFrozen(): boolean {
 		return this.reportFrozen;
 	}
-
 	markNonReadOnly(): void {
 		if (this.reportFrozen) return;
 		this.nonReadOnlyInvoked = true;
 	}
-
 	recordToolUse(toolName: string): void {
 		if (this.reportFrozen) return;
 		if (!(toolName in this.byTool)) this.toolsUsed.push(toolName);
 		this.byTool[toolName] = (this.byTool[toolName] ?? 0) + 1;
 	}
-
 	recordCheck(passed: boolean): void {
 		if (this.reportFrozen) return;
 		if (passed) this.passedChecks++;
 		else this.failedCheck = true;
 	}
-
 	recordSettledMutation(path?: string): void {
 		if (this.reportFrozen) return;
 		this.settledMutations++;
@@ -100,7 +91,6 @@ export class CodeModeLedger {
 			this.changedPaths.push(path);
 		}
 	}
-
 	recordSettlement(
 		n: number,
 		toolName: string,
@@ -141,7 +131,6 @@ export class CodeModeLedger {
 		}
 		this.onProgress?.(() => this.snapshot());
 	}
-
 	retainImages(images: readonly ImageContent[] | undefined): void {
 		if (this.reportFrozen || !images?.length) return;
 		for (const image of images) {
@@ -152,13 +141,11 @@ export class CodeModeLedger {
 			this.attachedImageBytes += bytes;
 		}
 	}
-
 	freeze(unsettledCount: number): void {
 		if (this.reportFrozen) return;
 		this.unsettledAfterAbort = unsettledCount;
 		this.reportFrozen = true;
 	}
-
 	snapshot(): CodeModeReport {
 		return {
 			tools: [...this.toolsUsed],
@@ -187,7 +174,6 @@ export class CodeModeLedger {
 			...(this.unsettledAfterAbort > 0 ? { unsettledAfterAbort: this.unsettledAfterAbort } : {}),
 		};
 	}
-
 	getImages(): readonly ImageContent[] {
 		return [...this.attachedImages];
 	}

@@ -87,7 +87,6 @@ export class HerdrBackend implements CollaborationBackend {
 	readonly shared: boolean;
 	private readonly options: HerdrBackendOptions;
 	private readonly run: BoundedCommandRunner;
-
 	constructor(options: HerdrBackendOptions) {
 		this.shared = Boolean(options.shared);
 		if (this.shared) {
@@ -102,7 +101,6 @@ export class HerdrBackend implements CollaborationBackend {
 		this.options = options;
 		this.run = options.run ?? runBoundedCommand;
 	}
-
 	private connect(path: string, timeoutMs: number, signal?: AbortSignal): Promise<HerdrEventChannel> {
 		const deadline = AbortSignal.timeout(timeoutMs);
 		return (this.options.connect ?? connectHerdrChannel)(
@@ -110,7 +108,6 @@ export class HerdrBackend implements CollaborationBackend {
 			signal ? AbortSignal.any([deadline, signal]) : deadline,
 		);
 	}
-
 	private async request(
 		args: string[],
 		type: string | undefined,
@@ -158,7 +155,6 @@ export class HerdrBackend implements CollaborationBackend {
 		if (type !== undefined && result.type !== type) return malformed();
 		return result;
 	}
-
 	async createWorkspace(input: CollaborationLocation & { label: string }): Promise<CollaborationWorkspace> {
 		if (!input.label || input.label.length > 256 || input.label.includes("\0"))
 			throw new Error("Invalid collaboration workspace label.");
@@ -174,7 +170,6 @@ export class HerdrBackend implements CollaborationBackend {
 			return malformed();
 		return { workspaceId: rootPane.workspaceId, tabId: rootPane.tabId, rootPane };
 	}
-
 	async splitPane(
 		input: CollaborationLocation & { paneId: string; direction?: "right" | "down" },
 	): Promise<CollaborationPane> {
@@ -194,7 +189,6 @@ export class HerdrBackend implements CollaborationBackend {
 			).pane,
 		);
 	}
-
 	async startAgent(input: CollaborationStart): Promise<CollaborationAgent> {
 		if (!/^[a-z][a-z0-9_-]{0,31}$/.test(input.name) || !/^[a-z][a-z0-9_-]{0,31}$/.test(input.kind))
 			throw new Error("Invalid collaboration agent name/kind.");
@@ -264,19 +258,16 @@ export class HerdrBackend implements CollaborationBackend {
 			return malformed();
 		return result;
 	}
-
 	async getAgent(value: string): Promise<CollaborationAgent> {
 		const result = agentReply(await this.request(["agent", "get", target(value)], "agent_info"));
 		if (!matchesAgentTarget(result, value)) return malformed();
 		return result;
 	}
-
 	async listAgents(): Promise<CollaborationAgent[]> {
 		const result = await this.request(["agent", "list"], "agent_list");
 		if (!Array.isArray(result.agents) || result.agents.length > 256) return malformed();
 		return result.agents.map(parseHerdrAgent);
 	}
-
 	async prompt(input: CollaborationPrompt, signal?: AbortSignal): Promise<CollaborationAgent> {
 		if (
 			!input.text.trim() ||
@@ -337,7 +328,6 @@ export class HerdrBackend implements CollaborationBackend {
 			);
 		return result;
 	}
-
 	async answerQuestion(input: CollaborationQuestionAnswer, signal?: AbortSignal): Promise<CollaborationAgent> {
 		if (!this.options.socketPath)
 			throw new CollaborationBackendError(
@@ -458,7 +448,6 @@ export class HerdrBackend implements CollaborationBackend {
 			connection.close();
 		}
 	}
-
 	async sendKeys(targetValue: string, keys: readonly string[]): Promise<void> {
 		if (keys.length === 0) return;
 		for (const key of keys) {
@@ -466,7 +455,6 @@ export class HerdrBackend implements CollaborationBackend {
 		}
 		await this.request(["agent", "send-keys", target(targetValue), ...keys], undefined);
 	}
-
 	async readAgent(value: string, lines = 120): Promise<CollaborationRead> {
 		if (!Number.isInteger(lines) || lines < 1 || lines > 2000)
 			throw new Error("Collaboration read lines must be between 1 and 2000.");
@@ -508,7 +496,6 @@ export class HerdrBackend implements CollaborationBackend {
 			revision: result.revision,
 		};
 	}
-
 	async getPane(paneId: string): Promise<CollaborationPane> {
 		try {
 			const result = pane((await this.request(["pane", "get", target(paneId)], "pane_info")).pane);
@@ -524,7 +511,6 @@ export class HerdrBackend implements CollaborationBackend {
 			throw error;
 		}
 	}
-
 	async closePane(paneId: string): Promise<void> {
 		await this.request(["pane", "close", target(paneId)], undefined);
 	}
@@ -546,7 +532,6 @@ export class HerdrBackend implements CollaborationBackend {
 			);
 		await this.request(["server", "stop"], undefined);
 	}
-
 	async subscribeEvents(
 		paneId: string,
 		listener: (event: CollaborationEvent) => void,
@@ -603,13 +588,11 @@ export class HerdrBackend implements CollaborationBackend {
 			throw error;
 		}
 	}
-
 	async notify(title: string, body: string): Promise<void> {
 		if (!title || title.length > 256 || body.length > 2000 || `${title}${body}`.includes("\0"))
 			throw new Error("Invalid collaboration notification.");
 		await this.request(["notification", "show", title, "--body", body, "--sound", "none"], "notification_show");
 	}
-
 	async reportMetadata(
 		workspaceId: string,
 		tokens: Readonly<Record<string, string | null>>,

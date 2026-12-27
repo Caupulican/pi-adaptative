@@ -443,7 +443,6 @@ export function piCollaborationExtension(pi: ExtensionAPI, options: Collaboratio
 		close();
 	});
 	pi.onDispose(close);
-
 	const prepare = async (
 		ctx: ExtensionContext,
 		params: Params,
@@ -616,7 +615,6 @@ export function piCollaborationExtension(pi: ExtensionAPI, options: Collaboratio
 		}
 		return { job: result, pendingModelSelections };
 	};
-
 	pi.registerTool({
 		name: "pi_collaboration",
 		label: "Persistent collaboration",

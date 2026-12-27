@@ -125,7 +125,6 @@ function checkProposedAction(action: ProposedAction, envelope: AuthorityEnvelope
 			impact: "External network requests may exfiltrate data or mutate external state",
 		};
 	}
-
 	if ((action.pushRequested || action.forcePushRequested) && envelope.external.push !== true) {
 		return {
 			allowed: false,
@@ -136,7 +135,6 @@ function checkProposedAction(action: ProposedAction, envelope: AuthorityEnvelope
 			impact: "Publishing changes to remote upstream affects shared repository state",
 		};
 	}
-
 	if (action.deployRequested && envelope.external.deploy !== true) {
 		return {
 			allowed: false,
@@ -147,7 +145,6 @@ function checkProposedAction(action: ProposedAction, envelope: AuthorityEnvelope
 			impact: "Deployment modifies production or live environments",
 		};
 	}
-
 	if (action.publishRequested && envelope.external.publish !== true) {
 		return {
 			allowed: false,
@@ -158,7 +155,6 @@ function checkProposedAction(action: ProposedAction, envelope: AuthorityEnvelope
 			impact: "Publishing packages is irreversible",
 		};
 	}
-
 	if (action.destructiveRequested && envelope.external.destructive !== true) {
 		return {
 			allowed: false,
@@ -181,7 +177,6 @@ function checkProposedAction(action: ProposedAction, envelope: AuthorityEnvelope
 			impact: "Exceeds authorized financial budget",
 		};
 	}
-
 	return { allowed: true };
 }
 

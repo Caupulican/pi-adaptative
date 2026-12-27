@@ -34,16 +34,13 @@ export class JournalDirWatch {
 	private readonly extraNeedsCatchUp = new Set<string>();
 	private retryTimer: ReturnType<typeof setTimeout> | undefined;
 	private retryMs = 1_000;
-
 	constructor(deps: JournalDirWatchDeps) {
 		this.deps = deps;
 	}
-
 	private clearRetry(): void {
 		if (this.retryTimer) clearTimeout(this.retryTimer);
 		this.retryTimer = undefined;
 	}
-
 	private scheduleReattach(): void {
 		if (!this.wanted || this.retryTimer) return;
 		const delay = this.retryMs;
@@ -57,7 +54,6 @@ export class JournalDirWatch {
 		timer.unref?.();
 		this.retryTimer = timer;
 	}
-
 	private notifyChange(): void {
 		try {
 			this.deps.onChange();
@@ -65,20 +61,17 @@ export class JournalDirWatch {
 			this.deps.onFailure(error instanceof Error ? error.message : String(error));
 		}
 	}
-
 	private reportExtraFailure(key: string, reason: string): void {
 		if (this.extraFailures.get(key) === reason) return;
 		this.extraFailures.set(key, reason);
 		this.deps.onFailure(reason);
 	}
-
 	private closeExtraWatcher(dir: string): void {
 		const entry = this.extraWatchers.get(dir);
 		if (!entry) return;
 		entry.watcher.close();
 		this.extraWatchers.delete(dir);
 	}
-
 	private resolveExtraDirs(): readonly string[] {
 		if (!this.deps.extraDirs) return [];
 		try {
@@ -90,7 +83,6 @@ export class JournalDirWatch {
 			return [];
 		}
 	}
-
 	private syncExtraWatchers(): boolean {
 		let catchUp = false;
 		const wanted = new Set(this.resolveExtraDirs());

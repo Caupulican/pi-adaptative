@@ -48,6 +48,7 @@ import {
 	assignShellWalkState,
 	cloneShellWalkState,
 	copyShellWalkSetsInto,
+	dropTouchedVars,
 	initInlineShellState,
 	mergeNamerefs,
 	mergeShellWalkStates,
@@ -77,11 +78,9 @@ import {
 	quotePosixArg,
 	type ReadonlyShellVarMap,
 	resolveEnvDir,
-	resolveNamerefTarget,
 	splitShellPrefixTokens,
 	toExpandedArg,
 	UNKNOWN_CWD,
-	unknownBinding,
 } from "./repo-tier-shell-vars.ts";
 import { createLocalTestExecutionChecker } from "./test-execution-guard.ts";
 
@@ -785,34 +784,32 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 		for (const redir of redirs)
 			if (redir.target && !/^\d*<<-?$/u.test(redir.operator)) visitWord(redir.target, cur, touched);
 	};
+	type ShellOutcome = { ok: ShellWalkState; fail: ShellWalkState };
+	const sameOf = (s: ShellWalkState): ShellOutcome => ({ ok: s, fail: s });
+	const join = (a: ShellWalkState, b: ShellWalkState, t?: Set<string>) =>
+		a === b ? a : mergeShellWalkStates(a, b, t);
 	const handleSimple = (
 		rawWords: readonly (ShellToken | string)[],
 		ts: ShellWalkState,
 		touched?: Set<string>,
 		allowUnset = false,
 		redirs?: ShellCompoundNode["redirections"],
-	) => {
+	): ShellOutcome => {
 		const { prefix, seg: rawSeg } = splitShellPrefixTokens(rawWords);
 		const expandedSeg =
 			rawSeg.length > 0
 				? expandCallerPosixWords(rawSeg, ts.vars, ts.envCleared, (tok) => visitWord(tok, ts, touched))
 				: [];
+		if (rawSeg.length === 0 || expandedSeg.length === 0) {
+			applyShellPrefixes(prefix, ts, scratchDirs, touched, true, wordHooks(ts));
+			if (redirs) execRedirs(redirs, ts, touched);
+			return sameOf(ts);
+		}
 		applyShellPrefixes(prefix, ts, scratchDirs, touched, false, wordHooks(ts));
 		const preRedirVars = redirs?.length && prefix.length > 0 ? new Map(ts.vars) : undefined;
 		if (redirs) execRedirs(redirs, ts, touched);
-		if (rawSeg.length === 0 || expandedSeg.length === 0)
-			return applyShellPrefixes(
-				prefix,
-				ts,
-				scratchDirs,
-				touched,
-				true,
-				wordHooks(ts),
-				false,
-				preRedirVars ?? ts.vars,
-			);
 		const peeled = peelInProcessBuiltinWrappers(expandedSeg);
-		if (peeled.kind === "noop") return;
+		if (peeled.kind === "noop") return sameOf(ts);
 		if (peeled.kind === "unresolved") {
 			poisonShellWalkState(ts, touched);
 			ops.push({
@@ -820,7 +817,7 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 				operation: expandedSeg.map((a) => a.value).join(" "),
 				reason: `${peeled.reason} (Tier 1)`,
 			});
-			return;
+			return sameOf(ts);
 		}
 		const args = peeled.args;
 		const cmdName = commandBasename(args[0]!.value);
@@ -844,9 +841,9 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 						() => budget.visits <= MAX_COMPOUND_VISITS,
 					),
 			});
-			return;
+			return sameOf(ts);
 		}
-		if (applySetOptions(args, ts)) return;
+		if (applySetOptions(args, ts)) return sameOf(ts);
 		const envOpts = (exportedOnly: boolean) => ({
 			exportedOnly,
 			envCleared: ts.envCleared,
@@ -856,11 +853,14 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 		});
 		const inProcVars = buildCommandEnvVars(prefix, ts.cwd, ts.vars, scratchDirs, envOpts(false));
 		const nextDir = applyDirectoryChange(args, ts.cwd, inProcVars, ts.physical ?? false, ts.envCleared);
-		if (nextDir !== undefined) applyPwdChange(ts, nextDir, touched);
-		else {
-			const childVars = buildCommandEnvVars(prefix, ts.cwd, ts.vars, scratchDirs, envOpts(true));
-			ops.push(...classifyEffectiveCommand(args, ts.cwd, ctx, childVars, d, ts.envCleared));
+		if (nextDir !== undefined) {
+			const fail = cloneShellWalkState(ts);
+			applyPwdChange(ts, nextDir, touched);
+			return { ok: ts, fail };
 		}
+		const childVars = buildCommandEnvVars(prefix, ts.cwd, ts.vars, scratchDirs, envOpts(true));
+		ops.push(...classifyEffectiveCommand(args, ts.cwd, ctx, childVars, d, ts.envCleared));
+		return sameOf(ts);
 	};
 	const parsed = parseShellCompound(tokens, { allowHereDocuments: true });
 	if (typeof parsed === "string") {
@@ -877,143 +877,127 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 			if (!spendBudget(budget, ops)) break;
 			let seg = rawSeg;
 			while (seg.length > 0 && /^(?:if|then|elif|else|do|while|until|!|\{)$/.test(seg[0]!)) seg = seg.slice(1);
-			if (seg.length > 0) handleSimple(seg, fb, undefined, false);
+			if (seg.length > 0) {
+				const out = handleSimple(seg, fb, undefined, false);
+				if (out.ok !== out.fail) assignShellWalkState(fb, join(out.ok, out.fail));
+			}
 		}
 		return ops;
 	}
-	const execNode = (node: ShellCompoundNode, cur: ShellWalkState, touched?: Set<string>): boolean => {
+	const execNode = (node: ShellCompoundNode, cur: ShellWalkState, t?: Set<string>): ShellOutcome | undefined => {
 		if (!spendBudget(budget, ops)) {
 			[cur.cwd, cur.physical, cur.allexport] = [UNKNOWN_CWD, "unknown", "unknown"];
-			return false;
+			return undefined;
 		}
-		if (node.kind === "simple") handleSimple(node.words, cur, touched, true, node.redirections);
-		else {
-			execRedirs(node.redirections, cur, touched);
-			if (node.kind === "group") {
-				walkNodes(node.body, node.subshell ? cloneShellWalkState(cur) : cur, node.subshell ? undefined : touched);
-			} else if (node.kind === "if" || node.kind === "case" || node.kind === "loop") {
-				const bt = new Set<string>(node.kind === "loop" && node.variable ? [node.variable.value] : []);
-				let patState = cur;
-				if (node.kind === "loop") for (const w of node.words) visitWord(w, cur, bt);
-				else if (node.kind === "case") {
-					visitWord(node.word, cur, touched);
-					patState = cloneShellWalkState(cur);
-					for (const p of node.patterns) visitWord(p, patState, bt);
-				}
-				let [nextCwd, nextPhysical, nextAllexport] = [cur.cwd, cur.physical, cur.allexport];
-				let nextNamerefs = new Map(cur.namerefs);
-				const [nextTransformed, nextIntegerVars] = [new Set(cur.transformed), new Set(cur.integerVars)];
-				const dropVars = (s: ShellWalkState) => {
-					if (bt.has("*")) return poisonShellWalkState(s);
-					for (const n of [...bt]) {
-						const ref = resolveNamerefTarget(s.namerefs, n);
-						if (ref.poisonAll) {
-							poisonShellWalkState(s);
-							s.vars.set(n, unknownBinding("unknown"));
-							continue;
-						}
-						s.vars.set(n, unknownBinding("unknown"));
-						if (ref.isRef) {
-							s.vars.set(ref.target, unknownBinding("unknown"));
-							bt.add(ref.target);
-						}
-					}
-				};
-				const run = (list: readonly ShellCompoundNode[], base: ShellWalkState) => {
-					const st = cloneShellWalkState(base);
-					walkNodes(list, st, bt);
-					if (st.cwd !== cur.cwd) nextCwd = UNKNOWN_CWD;
-					if (st.physical !== cur.physical) nextPhysical = "unknown";
-					if (st.allexport !== cur.allexport) nextAllexport = "unknown";
-					nextNamerefs = mergeNamerefs(nextNamerefs, st.namerefs);
-					for (const k of st.transformed) nextTransformed.add(k);
-					for (const k of st.integerVars) nextIntegerVars.add(k);
-					return st;
-				};
-				if (node.kind === "if")
-					for (let i = 0, b = cur; i < node.lists.length; i += 2) {
-						b = run(node.lists[i]!, b);
-						if (i + 1 < node.lists.length) run(node.lists[i + 1]!, b);
-					}
-				else if (node.kind === "loop") {
-					run(node.body, run(node.condition, cur));
-					const changed =
-						nextCwd !== cur.cwd ||
-						nextPhysical !== cur.physical ||
-						nextAllexport !== cur.allexport ||
-						shellWalkSetsChanged(cur, nextNamerefs, nextTransformed, nextIntegerVars);
-					const newTaint = changed || [...bt].some((n) => n === "*" || cur.vars.get(n)?.kind !== "unknown");
-					if (budget.visits <= MAX_COMPOUND_VISITS && newTaint) {
-						const it: ShellWalkState = {
-							cwd: nextCwd,
-							vars: new Map(cur.vars),
-							namerefs: new Map(nextNamerefs),
-							transformed: new Set(nextTransformed),
-							integerVars: new Set(nextIntegerVars),
-							physical: nextPhysical,
-							envCleared: cur.envCleared,
-							allexport: nextAllexport,
-						};
-						dropVars(it);
-						run(node.body, run(node.condition, it));
-					}
-				} else for (const list of node.lists) run(list, patState);
-				[cur.cwd, cur.physical, cur.allexport] = [nextCwd, nextPhysical, nextAllexport];
-				copyShellWalkSetsInto(cur, nextNamerefs, nextTransformed, nextIntegerVars);
-				dropVars(cur);
-				for (const name of bt) touched?.add(name);
+		if (node.kind === "simple") return handleSimple(node.words, cur, t, true, node.redirections);
+		execRedirs(node.redirections, cur, t);
+		if (node.kind === "group") {
+			if (node.subshell) {
+				walkNodes(node.body, cloneShellWalkState(cur));
+				return sameOf(cur);
 			}
+			const pre = node.redirections.length > 0 ? cloneShellWalkState(cur) : undefined;
+			const out = walkNodes(node.body, cur, t);
+			return out && pre ? { ok: out.ok, fail: join(pre, out.fail, t) } : out;
 		}
-		return true;
-	};
-	const execPipeline = (stages: readonly ShellCompoundNode[], target: ShellWalkState, touched?: Set<string>) => {
-		if (stages.length === 1) return execNode(stages[0]!, target, touched);
-		let last = target;
-		for (const s of stages) {
-			last = cloneShellWalkState(target);
-			if (!execNode(s, last)) return false;
+		if (node.kind === "if" || node.kind === "case" || node.kind === "loop") {
+			const bt = new Set<string>(node.kind === "loop" && node.variable ? [node.variable.value] : []);
+			let patState = cur;
+			if (node.kind === "loop") for (const w of node.words) visitWord(w, cur, bt);
+			else if (node.kind === "case") {
+				visitWord(node.word, cur, t);
+				patState = cloneShellWalkState(cur);
+				for (const p of node.patterns) visitWord(p, patState, bt);
+			}
+			let [nextCwd, nextPhysical, nextAllexport] = [cur.cwd, cur.physical, cur.allexport];
+			let nextNamerefs = new Map(cur.namerefs);
+			const [nextTransformed, nextIntegerVars] = [new Set(cur.transformed), new Set(cur.integerVars)];
+			const run = (list: readonly ShellCompoundNode[], base: ShellWalkState): ShellOutcome => {
+				const st = cloneShellWalkState(base);
+				const out = walkNodes(list, st, bt) ?? sameOf(st);
+				if (st.cwd !== cur.cwd) nextCwd = UNKNOWN_CWD;
+				if (st.physical !== cur.physical) nextPhysical = "unknown";
+				if (st.allexport !== cur.allexport) nextAllexport = "unknown";
+				nextNamerefs = mergeNamerefs(nextNamerefs, st.namerefs);
+				for (const k of st.transformed) nextTransformed.add(k);
+				for (const k of st.integerVars) nextIntegerVars.add(k);
+				return out;
+			};
+			if (node.kind === "if")
+				for (let i = 0, b = cur; i < node.lists.length; i += 2) {
+					const cond = run(node.lists[i]!, b);
+					if (i + 1 < node.lists.length) run(node.lists[i + 1]!, cond.ok);
+					b = cond.fail;
+				}
+			else if (node.kind === "loop") {
+				const step = (base: ShellWalkState) => {
+					const c = run(node.condition, base);
+					run(node.body, join(c.ok, c.fail, bt));
+				};
+				step(cur);
+				const changed =
+					nextCwd !== cur.cwd ||
+					nextPhysical !== cur.physical ||
+					nextAllexport !== cur.allexport ||
+					shellWalkSetsChanged(cur, nextNamerefs, nextTransformed, nextIntegerVars);
+				const newTaint = changed || [...bt].some((n) => n === "*" || cur.vars.get(n)?.kind !== "unknown");
+				if (budget.visits <= MAX_COMPOUND_VISITS && newTaint) {
+					const it: ShellWalkState = {
+						cwd: nextCwd,
+						vars: new Map(cur.vars),
+						namerefs: new Map(nextNamerefs),
+						transformed: new Set(nextTransformed),
+						integerVars: new Set(nextIntegerVars),
+						physical: nextPhysical,
+						envCleared: cur.envCleared,
+						allexport: nextAllexport,
+					};
+					dropTouchedVars(it, bt);
+					step(it);
+				}
+			} else for (const list of node.lists) run(list, patState);
+			[cur.cwd, cur.physical, cur.allexport] = [nextCwd, nextPhysical, nextAllexport];
+			copyShellWalkSetsInto(cur, nextNamerefs, nextTransformed, nextIntegerVars);
+			dropTouchedVars(cur, bt);
+			for (const name of bt) t?.add(name);
 		}
-		assignShellWalkState(target, mergeShellWalkStates(target, last, touched));
-		return true;
+		return sameOf(cur);
 	};
-	const walkNodes = (nodes: readonly ShellCompoundNode[], cur: ShellWalkState, touched?: Set<string>): void => {
+	const execPipeline = (stages: readonly ShellCompoundNode[], entry: ShellWalkState, t?: Set<string>) => {
+		let out: ShellOutcome | undefined;
+		for (let i = 0; i < stages.length; i++) {
+			out = execNode(stages[i]!, cloneShellWalkState(entry), i === stages.length - 1 ? t : undefined);
+			if (!out) return undefined;
+		}
+		if (!out) return undefined;
+		if (stages.length > 1) out = { ok: join(entry, out.ok, t), fail: join(entry, join(out.ok, out.fail, t), t) };
+		return stages[0]!.negated ? { ok: out.fail, fail: out.ok } : out;
+	};
+	const walkNodes = (nodes: readonly ShellCompoundNode[], cur: ShellWalkState, t?: Set<string>) => {
 		const pipes: Array<{ listOp?: "&&" | "||"; stages: ShellCompoundNode[] }> = [];
-		for (const n of nodes) {
+		for (const n of nodes)
 			if (n.piped && pipes.length > 0) pipes[pipes.length - 1]!.stages.push(n);
 			else pipes.push({ listOp: n.listOp, stages: [n] });
-		}
-		let [andSt, orSt] = [undefined as ShellWalkState | undefined, undefined as ShellWalkState | undefined];
-		const flush = () => {
-			if (!andSt || !orSt) return;
-			assignShellWalkState(cur, mergeShellWalkStates(andSt, orSt, touched));
-			[andSt, orSt] = [undefined, undefined];
-		};
-		for (let i = 0; i < pipes.length; i++) {
-			const pipe = pipes[i]!;
-			if (pipe.listOp === "&&" || pipe.listOp === "||") {
-				andSt ??= cloneShellWalkState(cur);
-				orSt ??= cloneShellWalkState(cur);
-				const isAnd = pipe.listOp === "&&";
-				const target = isAnd ? andSt : orSt;
-				const skipped = cloneShellWalkState(target);
-				if (!execPipeline(pipe.stages, target, touched)) {
-					[cur.cwd, cur.physical] = [UNKNOWN_CWD, "unknown"];
-					return;
-				}
-				const joined = mergeShellWalkStates(skipped, target, touched);
-				if (isAnd) orSt = mergeShellWalkStates(orSt, joined, touched);
-				else {
-					andSt = mergeShellWalkStates(andSt, joined, touched);
-					orSt = joined;
-				}
-			} else {
-				flush();
-				const pre = pipes[i + 1]?.listOp ? cloneShellWalkState(cur) : undefined;
-				if (!execPipeline(pipe.stages, cur, touched)) return;
-				if (pre) [andSt, orSt] = [cloneShellWalkState(cur), mergeShellWalkStates(pre, cur, touched)];
+		let out: ShellOutcome | undefined;
+		for (const { listOp, stages } of pipes) {
+			const base = out ?? sameOf(cur);
+			const entry =
+				listOp === "&&" ? base.ok : listOp === "||" ? base.fail : out ? join(base.ok, base.fail, t) : cur;
+			const next = execPipeline(stages, entry, t);
+			if (!next) {
+				[cur.cwd, cur.physical, cur.allexport] = [UNKNOWN_CWD, "unknown", "unknown"];
+				return undefined;
 			}
+			out =
+				listOp === "&&"
+					? { ok: next.ok, fail: join(base.fail, next.fail, t) }
+					: listOp === "||"
+						? { ok: join(base.ok, next.ok, t), fail: next.fail }
+						: next;
 		}
-		flush();
+		const final = out ?? sameOf(cur);
+		assignShellWalkState(cur, join(final.ok, final.fail, t));
+		return final;
 	};
 	walkNodes(parsed, st);
 	return ops;
@@ -1069,8 +1053,11 @@ function applySimpleLexedSegments(segs: readonly (readonly string[])[], st: Shel
 			lexState.physical ?? false,
 			lexState.envCleared,
 		);
-		if (nextDir !== undefined) applyPwdChange(lexState, nextDir);
-		else {
+		if (nextDir !== undefined) {
+			const fail = cloneShellWalkState(lexState);
+			applyPwdChange(lexState, nextDir);
+			assignShellWalkState(lexState, mergeShellWalkStates(lexState, fail));
+		} else {
 			const childVars = buildCommandEnvVars(prefix, lexState.cwd, lexState.vars, ctx.scratchDirs, envOpts(true));
 			ops.push(...classifyEffectiveCommand(args, lexState.cwd, ctx, childVars, depth, lexState.envCleared));
 		}

@@ -78,7 +78,6 @@ export function registerChatTools(pi: ExtensionAPI, runtime: ChatRuntime): void 
 			},
 		});
 	}
-
 	if (!toolNameTaken(pi, "agent_send")) {
 		pi.registerTool({
 			name: "agent_send",

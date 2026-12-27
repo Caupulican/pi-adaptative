@@ -140,7 +140,6 @@ function makeVMClosure(
 				return evalExpr(body, fnEnv, ctx);
 			});
 		};
-
 		try {
 			const result = run();
 			if (isAsync) {
@@ -160,7 +159,6 @@ function makeVMClosure(
 			ctx.callDepth--;
 		}
 	};
-
 	closure = createClosureRecord(name, params.length, isAsync, invoke);
 	return closure;
 }
@@ -222,7 +220,6 @@ function bindPattern(
 		}
 		declareBinding(targetEnv, name, mode, val, true);
 	};
-
 	switch (pattern.type) {
 		case "IdentifierPattern":
 			writeIdent(pattern.name, value);
@@ -715,7 +712,6 @@ export async function runConfinedScript(
 ): Promise<ConfinedExecutionResult> {
 	const startedAt = Date.now();
 	if (options?.signal?.aborted) throw new CodeModeLimitError("Script execution aborted");
-
 	const rawTimeoutMs = options?.timeoutMs ?? DEFAULT_CODEMODE_TIMEOUT_SECONDS * 1000;
 	const baseTimeoutMs = Math.max(1, Math.min(rawTimeoutMs, MAX_CODEMODE_TIMEOUT_SECONDS * 1000));
 	const timeoutMs = Math.max(
@@ -749,11 +745,9 @@ export async function runConfinedScript(
 			expression?.column,
 		);
 	}
-
 	const { promise: abortPromise, reject: rejectAbort } = Promise.withResolvers<never>();
 	const lifetime = new AbortController();
 	abortPromise.catch(() => {});
-
 	const ctx: ExecContext = {
 		steps: 0,
 		maxSteps: options?.maxSteps ?? MAX_VM_STEPS,
@@ -800,7 +794,6 @@ export async function runConfinedScript(
 			this.logs.push(line);
 		},
 	};
-
 	const triggerAbort = (err: Error): void => {
 		if (ctx.aborted) return;
 		ctx.aborted = true;
@@ -808,13 +801,11 @@ export async function runConfinedScript(
 		ctx.rejectAbort(err);
 		lifetime.abort(err);
 	};
-
 	const timeoutId = setTimeout(() => {
 		triggerAbort(new CodeModeLimitError(`Script execution timed out after ${timeoutMs}ms`));
 	}, timeoutMs);
 	const onSignalAbort = () => triggerAbort(new CodeModeLimitError("Script execution aborted"));
 	options?.signal?.addEventListener("abort", onSignalAbort, { once: true });
-
 	try {
 		const globalEnv = createEnv(null, true, undefined);
 		for (const [k, v] of Object.entries(createSafeGlobals(ctx))) {
@@ -834,7 +825,6 @@ export async function runConfinedScript(
 				programEnv.bindings.set(k, { kind: "readonly", value, initialized: true });
 			}
 		}
-
 		hoistBlock(program.body, programEnv, ctx);
 		const sig = await Promise.race([
 			Promise.resolve(evalStatementList(program.body, 0, programEnv, ctx)),

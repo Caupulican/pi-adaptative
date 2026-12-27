@@ -167,7 +167,6 @@ export class LaneTracker {
 	private _nextLaneNumber = 1;
 	private readonly _now: () => string;
 	private readonly _onChange: (() => void) | undefined;
-
 	constructor(options?: { now?: () => string; onChange?: () => void }) {
 		this._now = options?.now ?? (() => new Date().toISOString());
 		this._onChange = options?.onChange;
@@ -179,7 +178,6 @@ export class LaneTracker {
 			this._nextLaneNumber = Math.floor(next);
 		}
 	}
-
 	private _evictOldTerminal(): void {
 		let terminal = 0;
 		for (const record of this._lanes.values()) {
@@ -195,7 +193,6 @@ export class LaneTracker {
 			}
 		}
 	}
-
 	start(args: { type: LaneType; label?: string; goalId?: string; worktreeLaneKey?: string }): LaneRecord {
 		const record: LaneRecord = {
 			laneId: `${args.type}-${this._nextLaneNumber++}`,
@@ -211,7 +208,6 @@ export class LaneTracker {
 		this._onChange?.();
 		return cloneLaneRecordForStorage(record);
 	}
-
 	complete(
 		laneId: string,
 		args: { status: LaneTerminalStatus; reasonCode?: string; costUsd?: number; evidenceEntryId?: string },
@@ -231,7 +227,6 @@ export class LaneTracker {
 		this._onChange?.();
 		return cloneLaneRecordForStorage(next);
 	}
-
 	getRecords(): LaneRecord[] {
 		return Array.from(this._lanes.values(), cloneLaneRecordForStorage);
 	}

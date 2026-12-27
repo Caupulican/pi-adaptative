@@ -89,12 +89,10 @@ export class BotRuntimeBindings {
 	private current = bindingIndex();
 	// Unbound runtime IDs are opaque (managed lanes include ':'), not serialized bot binding keys.
 	private readonly generationContexts = new Map<string, BotRuntimeContext>();
-
 	constructor(manager: () => SessionManager, records: BotRecords) {
 		this.manager = manager;
 		this.records = records;
 	}
-
 	private read() {
 		const manager = this.manager();
 		const session = manager.getSessionId();
@@ -107,7 +105,6 @@ export class BotRuntimeBindings {
 		this.generationContexts.clear();
 		return bindings;
 	}
-
 	private decode(data: unknown) {
 		const manager = this.manager();
 		const bindings = bindingIndex();
@@ -133,16 +130,13 @@ export class BotRuntimeBindings {
 		// Forks copy custom history, but a new parent owns no workers from that history.
 		return inherited ? bindingIndex() : bindings;
 	}
-
 	preferredId(context: BotRuntimeContext): string {
 		return context.teamId === undefined ? context.agentId : groupBotRuntimeId(contextKey(context));
 	}
-
 	runtime(alias: string, teamId?: string, teamIncarnationId?: string): string {
 		const context = { agentId: alias, teamId, teamIncarnationId };
 		return this.read().byKey.get(contextKey(context)) ?? this.preferredId(context);
 	}
-
 	revision(): object {
 		return this.read();
 	}
@@ -170,7 +164,6 @@ export class BotRuntimeBindings {
 	generationContext(runtime: string): BotRuntimeContext {
 		return { ...this.resolveGeneration(runtime) };
 	}
-
 	private resolveGeneration(runtime: string): BotRuntimeContext {
 		let context = this.read().byRuntime.get(runtime) ?? this.generationContexts.get(runtime);
 		if (context) return context;
@@ -186,7 +179,6 @@ export class BotRuntimeBindings {
 		this.generationContexts.set(runtime, context);
 		return context;
 	}
-
 	runtimes(alias: string): string[] {
 		// A bot started before runtimes were bound ran under its own alias; a delegate worker's id is never a bot's runtime.
 		const result = new Set(isBotId(alias) ? [alias] : []);
@@ -197,13 +189,11 @@ export class BotRuntimeBindings {
 		}
 		return [...result];
 	}
-
 	assertCapacity(alias: string, teamId?: string, teamIncarnationId?: string): void {
 		const bindings = this.read().byKey;
 		if (!bindings.has(contextKey({ agentId: alias, teamId, teamIncarnationId })) && bindings.size >= MAX_BINDINGS)
 			throw new Error("Bot runtime binding limit exceeded.");
 	}
-
 	bind(alias: string, runtime: string, teamId?: string, teamIncarnationId?: string): void {
 		this.assertCapacity(alias, teamId, teamIncarnationId);
 		if (!ID.test(alias) || !ID.test(runtime)) throw new Error("Invalid bot runtime binding.");

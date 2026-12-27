@@ -107,7 +107,6 @@ export class PrefixCustodyGate {
 				};
 		}
 	}
-
 	apply(
 		current: PromptPrefix,
 		mutation: PrefixMutation,

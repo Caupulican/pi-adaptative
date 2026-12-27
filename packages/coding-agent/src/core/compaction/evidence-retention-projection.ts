@@ -102,7 +102,6 @@ export function collectToolCallResultPairs(
 	const obligations = pins.unresolvedProofObligations ?? [];
 	const startIndex = Math.max(0, range?.startIndex ?? 0);
 	const endIndex = Math.min(branch.length, range?.endIndex ?? branch.length);
-
 	for (let index = startIndex; index < endIndex; index++) {
 		const message = entryMessage(branch[index]!);
 		if (!message) continue;
@@ -112,7 +111,6 @@ export function collectToolCallResultPairs(
 			}
 			continue;
 		}
-
 		const site = callSites.get(message.toolCallId);
 		if (!site) continue;
 		const text = resultText(message);
@@ -130,7 +128,6 @@ export function collectToolCallResultPairs(
 			isProofObligation: mentionsObligation || pinnedToolNames.has(message.toolName),
 		});
 	}
-
 	return pairs;
 }
 
@@ -166,7 +163,6 @@ function createRetentionMessageProjector(decisions: readonly EvidenceRetentionDe
 		byCallId.set(decision.callId, decision.disposition);
 		artifactRefs.set(decision.callId, decision);
 	}
-
 	const projectMessage = (message: AgentMessage): AgentMessage | undefined => {
 		if (message.role === "assistant") {
 			const keptContent = message.content.filter(
@@ -179,7 +175,6 @@ function createRetentionMessageProjector(decisions: readonly EvidenceRetentionDe
 			return keptContent.length > 0 ? { ...message, content: keptContent } : undefined;
 		}
 		if (message.role !== "toolResult") return message;
-
 		const disposition = byCallId.get(message.toolCallId);
 		if (disposition === "drop_pair") {
 			dropped.add(message.toolCallId);
@@ -245,11 +240,9 @@ export function applyRetentionDecisionsToBranch(
 	}
 	const removedScopeStarts: string[] = [];
 	const scopeStartReplacements = new Map<string, string>();
-
 	for (const entry of branch) {
 		const message = entryMessage(entry);
 		let nextEntry: SessionEntry = entry;
-
 		if (message) {
 			const projectedMessage = projectMessages.projectMessage(message);
 			if (!projectedMessage) {
@@ -274,7 +267,6 @@ export function applyRetentionDecisionsToBranch(
 		);
 		retainedParentId = (nextEntry as { id?: string }).id ?? retainedParentId;
 	}
-
 	return {
 		branch: projected,
 		droppedCallIds: projectMessages.getDroppedCallIds(),

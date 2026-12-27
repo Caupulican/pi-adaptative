@@ -74,7 +74,6 @@ export function inspectAgentDirectoryLayout(
 			handle?.closeSync();
 		} catch {}
 	}
-
 	return {
 		agentDir: resolvedAgentDir,
 		scannedEntries,

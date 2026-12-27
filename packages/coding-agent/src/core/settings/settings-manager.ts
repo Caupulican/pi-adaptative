@@ -555,7 +555,7 @@ export class SettingsManager {
 	isResourceExplicitlyDisabled(
 		kind: ResourceProfileKind,
 		resourcePath: string,
-		baseDir = "",
+		baseDir: string | readonly string[] = "",
 		options?: ResourceProfileLookupOptions,
 	): boolean {
 		const userDisabled = this.legacyResourceFilter(kind).block;
@@ -586,13 +586,17 @@ export class SettingsManager {
 	isResourceAllowedByProfile(
 		kind: ResourceProfileKind,
 		resourcePath: string,
-		baseDir = "",
+		baseDir: string | readonly string[] = "",
 		options?: ResourceProfileLookupOptions,
 	): boolean {
 		return resourceProfileAllowsPath(this.getResourceProfileFilter(kind, options), resourcePath, baseDir);
 	}
 	/** Whether the ACTIVE PROFILE alone denies this resource — the user's own legacy `disabledResources` list is ignored. A "withheld by the active resource profile" report must use this, not `isResourceAllowedByProfile`: that check merges the user's own disables in, so a plain user-disabled resource (no profile even mentioning it) would otherwise be misattributed to the profile. */
-	isResourceDeniedByActiveProfile(kind: ResourceProfileKind, resourcePath: string, baseDir = ""): boolean {
+	isResourceDeniedByActiveProfile(
+		kind: ResourceProfileKind,
+		resourcePath: string,
+		baseDir: string | readonly string[] = "",
+	): boolean {
 		return !resourceProfileAllowsPath(this.computeProfileOnlyResourceFilter(kind), resourcePath, baseDir);
 	}
 	/** Situational soul(s) of the currently active profile(s): a system-prompt identity prefix injected while the profile is active. Multiple active profiles' souls are concatenated. */

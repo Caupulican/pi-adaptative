@@ -84,7 +84,6 @@ export type BotInboxGiven = "take" | "given" | "keep" | "gone";
 /** Per-entry stop epoch and live submission counter shared with {@link BotSessionHost}. */
 export class BotEntryGates<T extends object> {
 	private readonly gates = new WeakMap<T, { stops: number; submitted: number }>();
-
 	for(entry: T): { stops: number; submitted: number } {
 		let gate = this.gates.get(entry);
 		if (!gate) {
@@ -93,7 +92,6 @@ export class BotEntryGates<T extends object> {
 		}
 		return gate;
 	}
-
 	stopEpoch(entry: T | undefined): number {
 		return entry ? this.for(entry).stops : 0;
 	}
@@ -141,7 +139,6 @@ export class BotInboxDrain {
 	/** What the poll last told for each bot whose inbox it did not take: one cause is told once. */
 	private readonly toldNotTaken = new Map<string, string>();
 	private stopped = false;
-
 	constructor(ports: BotInboxDrainPorts) {
 		this.ports = ports;
 	}

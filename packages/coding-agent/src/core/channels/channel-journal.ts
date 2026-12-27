@@ -795,7 +795,6 @@ export interface ChannelJournalUpdate<T> {
 export class ChannelJournal {
 	readonly path: string;
 	private readonly channel: string;
-
 	constructor(agentDir: string, channel: string) {
 		this.path = join(agentDir, "channels", `${channel}.json`);
 		this.channel = channel;

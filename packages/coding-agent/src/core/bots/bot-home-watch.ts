@@ -73,7 +73,6 @@ export function watchBotHomes(
 	let flushTimer: unknown;
 	let closed = false;
 	let root: FSWatcher | undefined;
-
 	const close = () => {
 		closed = true;
 		if (flushTimer !== undefined) timers.clearTimeout(flushTimer);
@@ -196,7 +195,6 @@ export function watchBotHomes(
 			() => dropHome(home),
 		);
 	};
-
 	try {
 		root = watchDir(
 			dir,

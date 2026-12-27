@@ -209,7 +209,6 @@ export class BotOwedWork {
 	private readonly failedStops = new Map<string, { readonly key: string; readonly cause: string }>();
 	/** Owner stops this process could not yet persist, shared across hosts. */
 	readonly unrecorded: UnrecordedBotStops;
-
 	constructor(ports: BotOwedWorkPorts, unrecorded: UnrecordedBotStops) {
 		this.ports = ports;
 		this.unrecorded = unrecorded;
@@ -603,14 +602,12 @@ export class BotOwedWork {
 			this.openIfOwed(agentId, true);
 		return true;
 	}
-
 	private record(agentId: string, scope: RecordedRefusal["scope"], key: string | undefined, error: unknown): void {
 		const refusal = error instanceof BotModelRefusedError ? error.refusal : undefined;
 		const recorded: RecordedRefusal = { scope, key, cause: refusal?.cause, clearsAt: refusal?.clearsAt };
 		this.refusals.set(agentId, recorded);
 		this.armRetake(agentId, recorded);
 	}
-
 	private forgetRefusal(agentId: string): void {
 		this.refusals.delete(agentId);
 		this.armRetake(agentId, undefined);
@@ -695,7 +692,6 @@ export class BotOwedWork {
 		if (again.swept && this.openRetries.pending(agentId)) return;
 		this.resumeOwed(agentId, again.swept);
 	}
-
 	private resumeOwed(agentId: string, swept = false): void {
 		try {
 			this.openIfOwed(agentId, swept);

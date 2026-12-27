@@ -227,11 +227,9 @@ export class ContextPipeline {
 		},
 	);
 	private readonly _latestCompactionScan = new LatestCompactionEntryScan();
-
 	private _ephemeralContextRoot: string | undefined;
 	private _contextStorageReleased = false;
 	private readonly deps: ContextPipelineDeps;
-
 	constructor(deps: ContextPipelineDeps) {
 		this.deps = deps;
 	}
@@ -243,16 +241,13 @@ export class ContextPipeline {
 		this._ephemeralContextRoot ??= createProcessScratchDirectory("pi-worker-context-");
 		return this._ephemeralContextRoot;
 	}
-
 	private _activeContextStore(): [root: string, sessionId: string] {
 		return [this._contextStoreRoot(), this.deps.getSessionManager().getSessionId()];
 	}
-
 	private _ensureContextStoreRetention(): ContextStoreRetentionLease {
 		this._contextStoreRetentionLease ??= acquireContextStoreRetention(...this._activeContextStore());
 		return this._contextStoreRetentionLease;
 	}
-
 	private _contextStoreDir(kind: "gc" | "artifacts"): string {
 		const lease = this._contextStoreRetentionLease;
 		if (lease) return kind === "gc" ? lease.gcDir : lease.artifactsDir;
@@ -288,10 +283,8 @@ export class ContextPipeline {
 	contextGcStorageDir(): string {
 		return this._contextStoreDir("gc");
 	}
-
 	private readonly canRetrieveOriginal = (tools: readonly string[] = this.deps.getActiveToolNames()) =>
 		tools.includes("artifact_retrieve");
-
 	applyPathAliases(messages: AgentMessage[], conversationKey = "foreground"): PathAliasSyncResult {
 		// A disposed owner or an unaliased tier never acquires alias storage.
 		const isActive = () => !this.deps.isDisposed() && this.deps.isPathAliasingEnabled?.() !== false;
@@ -305,15 +298,12 @@ export class ContextPipeline {
 			? this._pathAliasRuntime.sync(messages, true, { conversationKey })
 			: this._pathAliasRuntime.syncInactive(messages, conversationKey);
 	}
-
 	peekPathAliasTable(conversationKey = "foreground"): PathAliasTable {
 		return this._pathAliasRuntime?.peekTable(conversationKey) ?? { cwd: this.deps.getCwd(), entries: [] };
 	}
-
 	peekDisplayPathAliasTable(): PathAliasTable {
 		return this._pathAliasRuntime?.peekDisplayTable() ?? { cwd: this.deps.getCwd(), entries: [] };
 	}
-
 	evictPathAliasConversation(conversationKey: string): void {
 		this._pathAliasRuntime?.evictConversation(conversationKey);
 	}
@@ -378,7 +368,6 @@ export class ContextPipeline {
 	private _buildSessionEntryIdLookup(): SessionToolResultEntrySnapshot {
 		return this._sessionToolResultEntries.capture(this.deps.getSessionManager());
 	}
-
 	private _buildContextAuditOptions(): ContextAuditOptions {
 		return { turnIndex: this.deps.getTurnIndex(), artifactStore: this._toolArtifactStore };
 	}
@@ -626,11 +615,9 @@ export class ContextPipeline {
 			);
 		}
 	}
-
 	resolveCurationModelIfFit(): Model<Api> | undefined {
 		return this.resolveCuration()?.model;
 	}
-
 	private resolveCuration() {
 		const settings = this.deps.getSettingsManager().getContextCurationSettings();
 		if (!settings.enabled || !settings.model) {
@@ -652,7 +639,6 @@ export class ContextPipeline {
 		this._lastCurationSkipReason = undefined;
 		return { model, maxJobsPerTurn: settings.maxJobsPerTurn };
 	}
-
 	maybeDrainBrainCuration(recordEntry: CurationEntryWriter): void {
 		try {
 			if (!this._brainCurator.hasWork() || this._brainCurator.isDraining) return;
@@ -735,7 +721,6 @@ export class ContextPipeline {
 			laneKind: "curation",
 		});
 	}
-
 	private async _drainBrainCuration(
 		model: Model<Api>,
 		maxJobs: number,
@@ -804,7 +789,6 @@ export class ContextPipeline {
 	getPromptEnforcementReport(): PromptEnforcementReport {
 		return this._latestPromptEnforcementReport ?? { turnIndex: this.deps.getTurnIndex(), items: [] };
 	}
-
 	applyContextGc(
 		messages: AgentMessage[],
 		writePayloads: boolean,
@@ -962,7 +946,6 @@ export class ContextPipeline {
 			compactionTriggerTokens: trigger,
 		});
 	}
-
 	getContextGcReport(messages?: AgentMessage[]): ContextGcReport {
 		// Read-only status/report view (tests, dashboards) with no live provider request behind it,
 		// so there is no `sentPrefixCount` to honor here — 0 shows full packing potential, same as
@@ -973,31 +956,25 @@ export class ContextPipeline {
 			emptyContextGcReport(this.deps.getSettingsManager().getContextGcSettings().enabled)
 		);
 	}
-
 	observeProviderUsage(messages: AgentMessage[], usageMessage: AssistantMessage): void {
 		if (usageMessage.stopReason === "error" || usageMessage.stopReason === "aborted") {
 			return;
 		}
-
 		const compactionEntry = this._latestCompactionScan.find(this.deps.getSessionManager()).checkpoint;
 		if (!compactionEntry || usageMessage.timestamp <= new Date(compactionEntry.timestamp).getTime()) return;
-
 		const estimate = this._messageTokens.estimateContext(messages);
 		if (estimate.lastUsageIndex === null || messages[estimate.lastUsageIndex] !== usageMessage) return;
-
 		const coveredChars = this._coveredChars.fold(messages, estimate.lastUsageIndex + 1).count;
 		this._tokenBudget.anchor(estimate.usageTokens, coveredChars, {
 			checkpointId: compactionEntry.id,
 			timestamp: usageMessage.timestamp,
 		});
 	}
-
 	estimateCurrentContextTokens(messages: AgentMessage[]): number {
 		const estimate = this._messageTokens.estimateContext(messages);
 		if (estimate.lastUsageIndex === null) {
 			return this._tokenBudget.estimateDelta(this._coveredChars.fold(messages).count);
 		}
-
 		const usageMessage = messages[estimate.lastUsageIndex];
 		const compactionEntry = this._latestCompactionScan.find(this.deps.getSessionManager()).checkpoint;
 		if (usageMessage?.role !== "assistant" || !compactionEntry) {
@@ -1008,11 +985,9 @@ export class ContextPipeline {
 		if (usageTimestamp <= compactionTimestamp) {
 			return this._tokenBudget.estimateDelta(this._coveredChars.fold(messages).count);
 		}
-
 		if (!this._tokenBudget.covers(compactionEntry.id, usageTimestamp, estimate.usageTokens)) {
 			return estimate.tokens;
 		}
-
 		let deltaChars = 0;
 		for (let i = estimate.lastUsageIndex + 1; i < messages.length; i++) deltaChars += messageChars(messages[i]!);
 		return this._tokenBudget.current(deltaChars, estimate.tokens);

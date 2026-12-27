@@ -10,7 +10,6 @@ export type BotFailureWords = (text: InterfaceText) => string;
  */
 export class BotOwnerError extends Error {
 	readonly words: BotFailureWords;
-
 	constructor(words: BotFailureWords, options?: ErrorOptions) {
 		super(words(interfaceText()), options);
 		this.name = "BotOwnerError";

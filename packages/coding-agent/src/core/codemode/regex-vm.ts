@@ -202,7 +202,6 @@ export function compilePikeProgram(parsed: ParsedRegExp): CompiledPikeProgram {
 	const unicode = parsed.flags.includes("u");
 	const global = parsed.flags.includes("g");
 	const sticky = parsed.flags.includes("y");
-
 	const instructions: PikeInst[] = [];
 	const emit = (inst: PikeInst): number => {
 		if (instructions.length >= MAX_NFA_STATES) {
@@ -212,7 +211,6 @@ export function compilePikeProgram(parsed: ParsedRegExp): CompiledPikeProgram {
 		instructions.push(inst);
 		return index;
 	};
-
 	const emitNode = (node: RegexNode): void => {
 		switch (node.kind) {
 			case "empty":
@@ -303,12 +301,10 @@ export function compilePikeProgram(parsed: ParsedRegExp): CompiledPikeProgram {
 			}
 		}
 	};
-
 	emit({ op: "save", slot: 0 });
 	emitNode(parsed.ast);
 	emit({ op: "save", slot: 1 });
 	emit({ op: "match" });
-
 	return {
 		instructions,
 		captureCount: parsed.captureCount,
@@ -359,7 +355,6 @@ export function execPikeVM(
 	const visited = new Int32Array(insts.length);
 	let gen = 0;
 	let workPending = 1;
-
 	const flushWork = () => {
 		if (workPending > 0) {
 			budget.trackWork(workPending);
@@ -373,7 +368,6 @@ export function execPikeVM(
 			workPending = 0;
 		}
 	};
-
 	const checkAssert = (anchor: AnchorKind, pos: number): boolean => {
 		switch (anchor) {
 			case "start":
@@ -391,9 +385,7 @@ export function execPikeVM(
 			}
 		}
 	};
-
 	type Thread = { pc: number; slots: Int32Array };
-
 	const addThread = (list: Thread[], pc: number, slots: Int32Array, pos: number): void => {
 		if (visited[pc] === gen) return;
 		visited[pc] = gen;
@@ -439,7 +431,6 @@ export function execPikeVM(
 				list.push({ pc, slots });
 		}
 	};
-
 	const matchesCode = (inst: PikeInst, code: number): boolean => {
 		switch (inst.op) {
 			case "literal": {
@@ -454,18 +445,14 @@ export function execPikeVM(
 				return false;
 		}
 	};
-
 	const initialSlots = new Int32Array(slotCount);
 	initialSlots.fill(-1);
-
 	let current: Thread[] = [];
 	let next: Thread[] = [];
 	let bestMatch: Int32Array | undefined;
-
 	let pos = Math.max(0, Math.min(startIndex, input.length));
 	gen++;
 	addThread(current, 0, initialSlots, pos);
-
 	while (pos <= input.length) {
 		const hasInput = pos < input.length;
 		let code = -1;
@@ -478,7 +465,6 @@ export function execPikeVM(
 				code = input.charCodeAt(pos);
 			}
 		}
-
 		gen++;
 		for (let i = 0; i < current.length; i++) {
 			const thread = current[i]!;
@@ -499,16 +485,13 @@ export function execPikeVM(
 		if (!program.sticky && !bestMatch && hasInput) {
 			addThread(next, 0, initialSlots, pos + stepWidth);
 		}
-
 		if (next.length === 0 || !hasInput) {
 			break;
 		}
-
 		current = next;
 		next = [];
 		pos += stepWidth;
 	}
-
 	flushWork();
 	return bestMatch ? buildExecResult(program, input, bestMatch) : null;
 }

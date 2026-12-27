@@ -112,7 +112,6 @@ export class OwnerWaitingNotices {
 	/** The reading queued past the caller's stack; `stop` leaves it nothing to do. */
 	private queued: object | undefined;
 	private failure: string | undefined;
-
 	constructor(deps: OwnerWaitingNoticesDeps) {
 		this.deps = deps;
 	}
@@ -237,7 +236,6 @@ export class OwnerWaitingNotices {
 		}
 		return undefined;
 	}
-
 	private arm(at: number, now: number): void {
 		this.disarm();
 		const handle = this.deps.timers.setTimeout(
@@ -250,7 +248,6 @@ export class OwnerWaitingNotices {
 		);
 		this.alarm = { at, handle };
 	}
-
 	private disarm(): void {
 		if (this.alarm === undefined) return;
 		this.deps.timers.clearTimeout(this.alarm.handle);

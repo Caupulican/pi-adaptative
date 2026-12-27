@@ -23,7 +23,6 @@ export function buildForegroundEnvelope(args: {
 	maxTurnUsd?: number;
 }): CapabilityEnvelope {
 	const { turnIndex, activeToolNames, cwd, maxTurnUsd } = args;
-
 	const capabilities: HarnessCapability[] = [];
 	const seen = new Set<HarnessCapability>();
 	for (const toolName of activeToolNames) {
@@ -33,7 +32,6 @@ export function buildForegroundEnvelope(args: {
 			capabilities.push(capability);
 		}
 	}
-
 	const envelope: CapabilityEnvelope = {
 		id: `foreground-turn-${turnIndex}`,
 		capabilities,

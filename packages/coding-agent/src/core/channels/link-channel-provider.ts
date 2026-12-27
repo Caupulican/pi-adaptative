@@ -34,11 +34,9 @@ export class LinkChannelProvider implements ChannelProvider {
 	private readonly states = new Map<string, LinkState>();
 	private report: ChannelStatusReporter | undefined;
 	private transport: JobTransport | undefined;
-
 	constructor(options: { agentDir: string }) {
 		this.agentDir = options.agentDir;
 	}
-
 	start(onInbound: ChannelInboundHandler, report?: ChannelStatusReporter): void {
 		this.report = report;
 		const identity = loadIdentity(this.agentDir);
@@ -85,7 +83,6 @@ export class LinkChannelProvider implements ChannelProvider {
 			client.start();
 		}
 	}
-
 	send(message: ChannelMessage): void {
 		assertChannelSendAuthorized("link", message.authorize);
 		const [address, id] = (message.address ?? "").split("|");
@@ -94,7 +91,6 @@ export class LinkChannelProvider implements ChannelProvider {
 		// An unset `final` is an in-turn message: it goes to the hub as an interim answer, so the ask's lane stays open.
 		if (!client.reply(id, message.text, message.final === true)) throw new Error("the hub is not connected");
 	}
-
 	stop(): void {
 		for (const client of this.clients.values()) client.stop();
 		this.clients.clear();

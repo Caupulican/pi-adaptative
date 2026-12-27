@@ -97,7 +97,6 @@ function skipPrimaryType(cursor: TypeSkipCursor, stopBeforeBlock: boolean): void
 	) {
 		cursor.next();
 	}
-
 	const tok = cursor.cur();
 	if (tok.type === "punc" && tok.value === "(") {
 		skipBalancedTokens(cursor, "(", ")");
@@ -124,7 +123,6 @@ function skipPrimaryType(cursor: TypeSkipCursor, stopBeforeBlock: boolean): void
 			tok.column,
 		);
 	}
-
 	while (cursor.match("punc", "[")) {
 		skipBalancedTokens(cursor, "[", "]");
 	}

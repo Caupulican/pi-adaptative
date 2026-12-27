@@ -177,25 +177,40 @@ export function createExtension(extensionPath: string, resolvedPath: string): Ex
 	};
 }
 
+interface FactoryRegistrationState {
+	state: "pending" | "live" | "discarded";
+	stagedTools?: Map<string, RegisteredTool>;
+	assertAdmitted?: () => void;
+}
+
 function createExtensionAPI(
 	extension: Extension,
 	runtime: ExtensionRuntime,
 	cwd: string,
 	eventBus: EventBus,
 	agentDir: string,
-	stagedTools?: Map<string, RegisteredTool>,
+	registration: FactoryRegistrationState,
 ): ExtensionAPI {
 	const generationAbort = new AbortController();
 	// This host-owned disposer is registered before the factory receives the API, so generation
 	// teardown cancels admitted commands before any extension-owned disposer can wait on them.
-	extension.disposers.push(() => generationAbort.abort());
+	extension.disposers.push(() => {
+		registration.state = "discarded";
+		registration.stagedTools?.clear();
+		registration.stagedTools = undefined;
+		generationAbort.abort();
+	});
 	const sharedRuntime = runtime;
 	runtime = new Proxy(sharedRuntime, {
 		get(target, property, receiver) {
 			if (property === "assertActive") {
 				return () => {
 					target.assertActive();
-					if (isExtensionGenerationInactive(extension) || !isExtensionOwnerActive(target, extension.disposers)) {
+					if (
+						registration.state === "discarded" ||
+						isExtensionGenerationInactive(extension) ||
+						!isExtensionOwnerActive(target, extension.disposers)
+					) {
 						throw new Error(`Extension generation is no longer active: ${extension.path}`);
 					}
 				};
@@ -244,6 +259,7 @@ function createExtensionAPI(
 		},
 		registerTool(tool: ToolDefinition): void {
 			runtime.assertActive();
+			registration.assertAdmitted?.();
 			// A malformed parameter schema used to be accepted here and only failed later, inside
 			// provider request serialization, taking every tool of the request down with it.
 			// Hand-ported from upstream acaa253cc (#9300).
@@ -255,8 +271,8 @@ function createExtensionAPI(
 			assertExtensionToolName(tool.name);
 			assertSessionIdentityDeclaration(tool);
 			const registered: RegisteredTool = { definition: tool, sourceInfo: extension.sourceInfo };
-			if (stagedTools) {
-				stagedTools.set(tool.name, registered);
+			if (registration.state === "pending" && registration.stagedTools) {
+				registration.stagedTools.set(tool.name, registered);
 				return;
 			}
 			extension.tools.set(tool.name, registered);
@@ -460,9 +476,9 @@ function createFactoryAPI(
 	eventBus: EventBus,
 	agentDir: string,
 	toolOnly: readonly string[] | undefined,
-	stagedTools?: Map<string, RegisteredTool>,
+	registration: FactoryRegistrationState,
 ): ExtensionAPI {
-	const api = createExtensionAPI(extension, runtime, cwd, eventBus, agentDir, stagedTools);
+	const api = createExtensionAPI(extension, runtime, cwd, eventBus, agentDir, registration);
 	if (toolOnly === undefined) return api;
 	try {
 		return createToolOnlyExtensionAPI(api, extension, toolOnly);
@@ -485,27 +501,48 @@ export async function runExtensionFactory(
 	{
 		factoryTimeoutMs: timeoutMs = EXTENSION_FACTORY_TIMEOUT_MS,
 		toolOnly,
-	}: { factoryTimeoutMs?: number; toolOnly?: readonly string[] } = {},
+		assertAdmitted,
+	}: { factoryTimeoutMs?: number; toolOnly?: readonly string[]; assertAdmitted?: () => void } = {},
 ): Promise<void> {
-	const stagedTools = extension.lazy ? new Map<string, RegisteredTool>() : undefined;
+	const registration: FactoryRegistrationState = {
+		state: "pending",
+		stagedTools: extension.lazy ? new Map<string, RegisteredTool>() : undefined,
+		assertAdmitted,
+	};
 	const wasLazyLoaded = Boolean(extension.lazy?.loaded);
 	const snapshot = snapshotExtensionLoadRuntime(runtime, extension);
+	const assertCurrent = () => {
+		runtime.assertActive();
+		if (
+			registration.state === "discarded" ||
+			isExtensionGenerationInactive(extension) ||
+			(extension.lazy && runtime.activeGenerationOwners && !runtime.activeGenerationOwners.has(extension.disposers))
+		) {
+			throw new Error(`Extension generation is no longer active: ${extension.path}`);
+		}
+		assertAdmitted?.();
+	};
 	runtime.loadingGenerationOwners?.add(extension.disposers);
 	try {
-		const api = createFactoryAPI(extension, runtime, cwd, eventBus, agentDir, toolOnly, stagedTools);
+		assertCurrent();
+		const api = createFactoryAPI(extension, runtime, cwd, eventBus, agentDir, toolOnly, registration);
 		const completion = Promise.resolve().then(() => factory(api));
 		if (!(await runSettlesWithin(completion, Math.max(0, timeoutMs))))
 			throw new ExtensionFactoryTimeoutError(`Extension factory timed out after ${timeoutMs}ms`);
 		await completion;
-		if (stagedTools) {
-			if (isExtensionGenerationInactive(extension)) {
-				throw new Error(`Extension generation is no longer active: ${extension.path}`);
-			}
-			for (const [name, registered] of stagedTools) extension.tools.set(name, registered);
+		assertCurrent();
+		registration.state = "live";
+		if (registration.stagedTools) {
+			for (const [name, registered] of registration.stagedTools) extension.tools.set(name, registered);
+			registration.stagedTools.clear();
+			registration.stagedTools = undefined;
 			if (extension.lazy) extension.lazy.loaded = true;
 			runtime.refreshTools?.();
 		}
 	} catch (error) {
+		registration.state = "discarded";
+		registration.stagedTools?.clear();
+		registration.stagedTools = undefined;
 		// A lazy factory may retry an ordinary failure. A timed-out factory can still be running.
 		await disposeExtensionEventSubscriptions([extension], {
 			deactivate: !extension.lazy || error instanceof ExtensionFactoryTimeoutError,

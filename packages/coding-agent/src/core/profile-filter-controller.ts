@@ -7,6 +7,7 @@ import {
 	type ExtensionImportAuthority,
 	isExtensionAllowedAtRuntime,
 	isExtensionPathAllowedForImport,
+	resolveResourceProfileBaseDirs,
 } from "./extension-import-authority.ts";
 import type { Extension } from "./extensions/index.ts";
 import type { ModelRegistry } from "./models/model-registry.ts";
@@ -25,9 +26,21 @@ export interface ProfileFilterControllerSettingsSource {
 	resolveActiveResourceProfiles: SettingsManager["resolveActiveResourceProfiles"];
 	getResourceProfileFilter(kind: ResourceProfileKind): Required<ResourceProfileFilterSettings>;
 	hasExplicitActiveResourceProfileSelection(): boolean;
-	isResourceAllowedByProfile(kind: ResourceProfileKind, resourcePath: string, baseDir?: string): boolean;
-	isResourceDeniedByActiveProfile(kind: ResourceProfileKind, resourcePath: string, baseDir?: string): boolean;
-	isResourceExplicitlyDisabled(kind: ResourceProfileKind, resourcePath: string, baseDir?: string): boolean;
+	isResourceAllowedByProfile(
+		kind: ResourceProfileKind,
+		resourcePath: string,
+		baseDir?: string | readonly string[],
+	): boolean;
+	isResourceDeniedByActiveProfile(
+		kind: ResourceProfileKind,
+		resourcePath: string,
+		baseDir?: string | readonly string[],
+	): boolean;
+	isResourceExplicitlyDisabled(
+		kind: ResourceProfileKind,
+		resourcePath: string,
+		baseDir?: string | readonly string[],
+	): boolean;
 }
 
 export interface ProfileFilterControllerDeps {
@@ -59,6 +72,42 @@ export interface ProfileFilterReloadSnapshot {
 	profileDeniedExtensionCount: number;
 	profileControlledModel: boolean;
 	profileControlledThinking: boolean;
+}
+
+function createFilteredMapView<V>(source: Map<string, V>, allow: (key: string) => boolean): Map<string, V> {
+	const allowedEntries = (): Array<[string, V]> => {
+		const out: Array<[string, V]> = [];
+		for (const [k, v] of source.entries()) {
+			if (allow(k)) out.push([k, v]);
+		}
+		return out;
+	};
+	const view: Map<string, V> = new Proxy(source, {
+		get(target, prop) {
+			if (prop === "size") return allowedEntries().length;
+			if (prop === "has") return (key: string) => allow(key) && target.has(key);
+			if (prop === "get") return (key: string) => (allow(key) ? target.get(key) : undefined);
+			if (prop === "keys")
+				return () =>
+					allowedEntries()
+						.map(([k]) => k)
+						.values();
+			if (prop === "values")
+				return () =>
+					allowedEntries()
+						.map(([, v]) => v)
+						.values();
+			if (prop === "entries" || prop === Symbol.iterator) return () => allowedEntries().values();
+			if (prop === "forEach") {
+				return (cb: (value: V, key: string, map: Map<string, V>) => void, thisArg?: unknown) => {
+					for (const [k, v] of allowedEntries()) cb.call(thisArg, v, k, view);
+				};
+			}
+			const value = Reflect.get(target, prop, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+	return view;
 }
 
 export class ProfileFilterController {
@@ -138,7 +187,7 @@ export class ProfileFilterController {
 		}
 		for (const path of explicitLivePaths) {
 			const scope = this.deps.getResourceLoader().getLoadedExtension(path)?.sourceInfo.scope ?? "temporary";
-			if (isAdmitted(path, scope) && this.isExtensionPathAllowed(path, "explicit", cwd)) {
+			if (isAdmitted(path, scope) && this.isExtensionPathAllowed(path, "explicit", cwd, scope)) {
 				targetPlans.set(path, { authority: "explicit", baseDir: cwd });
 			}
 		}
@@ -146,7 +195,7 @@ export class ProfileFilterController {
 			if (
 				!targetPlans.has(path) &&
 				isAdmitted(path, metadata?.scope) &&
-				this.isExtensionPathAllowed(path, authority, baseDir)
+				this.isExtensionPathAllowed(path, authority, baseDir, metadata?.scope)
 			) {
 				targetPlans.set(path, { authority, baseDir, metadata });
 			}
@@ -181,12 +230,34 @@ export class ProfileFilterController {
 	}
 
 	/** Decide whether a path has authority to cross the import boundary. Explicit owner loads may proceed without a profile, while discovery-driven loads require an active profile grant. User disables remain a hard stop for both paths. */
-	isExtensionPathAllowed(extensionPath: string, authority: ExtensionImportAuthority, baseDir = ""): boolean {
-		return isExtensionPathAllowedForImport(this.deps.getSettingsManager(), extensionPath, authority, baseDir);
+	isExtensionPathAllowed(
+		extensionPath: string,
+		authority: ExtensionImportAuthority,
+		baseDir: string | readonly string[] = "",
+		scope?: PathMetadata["scope"],
+	): boolean {
+		const effectiveBases =
+			typeof baseDir === "string"
+				? resolveResourceProfileBaseDirs(extensionPath, {
+						scope,
+						baseDir: baseDir || undefined,
+						cwd: this.deps.getCwd(),
+					})
+				: baseDir;
+		return isExtensionPathAllowedForImport(this.deps.getSettingsManager(), extensionPath, authority, effectiveBases);
+	}
+
+	getRuntimeExtensionDenial(ext: Extension, explicitLivePaths?: ReadonlySet<string>): string | undefined {
+		if (!isExtensionAllowedAtRuntime(this.deps.getSettingsManager(), ext, explicitLivePaths, this.deps.getCwd())) {
+			return `Extension is not allowed by the active resource profile: ${ext.path}`;
+		}
+		return undefined;
 	}
 
 	filterExtensionsForRuntime(extensions: Extension[], explicitLiveExtensionPaths?: ReadonlySet<string>): Extension[] {
 		const settingsManager = this.deps.getSettingsManager();
+		const cwd = this.deps.getCwd();
+		const allowName = (name: string) => this.isToolOrCommandAllowedByProfile(name);
 		this._inertExtensionWarnings = [];
 		this._profileDeniedExtensionCount = 0;
 		if (settingsManager.getActiveResourceProfileNames().length === 0) {
@@ -200,32 +271,24 @@ export class ProfileFilterController {
 			// only runtime authorities. Discovery alone must never promote an extension into executable code.
 			// This baseline is not a profile denial, so it is not counted as withheld.
 			const allowedExtensions = extensions.filter((extension) =>
-				isExtensionAllowedAtRuntime(settingsManager, extension, explicitLiveExtensionPaths),
+				isExtensionAllowedAtRuntime(settingsManager, extension, explicitLiveExtensionPaths, cwd),
 			);
 			if (this.getToolProfileFilters().length === 0) return allowedExtensions;
 			return allowedExtensions.map((extension) => ({
 				...extension,
-				tools: new Map(
-					Array.from(extension.tools.entries()).filter(([name]) => this.isToolOrCommandAllowedByProfile(name)),
-				),
-				commands: new Map(
-					Array.from(extension.commands.entries()).filter(([name]) => this.isToolOrCommandAllowedByProfile(name)),
-				),
+				tools: createFilteredMapView(extension.tools, allowName),
+				commands: createFilteredMapView(extension.commands, allowName),
 			}));
 		}
 		const hasToolOrCommandGate = this._hasToolOrCommandProfileGate();
 		const allowedExtensions = extensions.filter((extension) =>
-			isExtensionAllowedAtRuntime(settingsManager, extension, explicitLiveExtensionPaths),
+			isExtensionAllowedAtRuntime(settingsManager, extension, explicitLiveExtensionPaths, cwd),
 		);
 		this._profileDeniedExtensionCount = extensions.length - allowedExtensions.length;
 		return allowedExtensions.map((extension) => {
 			if (!hasToolOrCommandGate) return extension;
-			const tools = new Map(
-				Array.from(extension.tools.entries()).filter(([name]) => this.isToolOrCommandAllowedByProfile(name)),
-			);
-			const commands = new Map(
-				Array.from(extension.commands.entries()).filter(([name]) => this.isToolOrCommandAllowedByProfile(name)),
-			);
+			const tools = createFilteredMapView(extension.tools, allowName);
+			const commands = createFilteredMapView(extension.commands, allowName);
 			// G12: an extension the profile ALLOWS whose every tool and command the tools filter
 			// then denies loads and runs lifecycle hooks but is completely uninvocable — surface
 			// it instead of presenting a "loaded" extension that silently does nothing.

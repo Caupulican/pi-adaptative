@@ -9,13 +9,10 @@ import {
 export class CompactionRouteMemory {
 	private route?: { key: string; failures: number; inputTokens: number };
 	private activeRun?: object;
-
 	private readonly getSessionId: () => string | undefined;
-
 	constructor(getSessionId: () => string | undefined) {
 		this.getSessionId = getSessionId;
 	}
-
 	async run(
 		auxiliary: Model<any> | (() => Model<any>),
 		sessionModel: Model<any>,

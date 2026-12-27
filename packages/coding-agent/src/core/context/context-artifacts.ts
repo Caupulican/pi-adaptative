@@ -132,7 +132,6 @@ function allowsArtifactBytes(size: number, options: ArtifactReadOptions | undefi
 export function createInMemoryArtifactStore(): ArtifactStore {
 	const artifacts = new Map<string, StoredArtifact>();
 	const cleanedUp = new Set<string>();
-
 	return {
 		write(request: ArtifactWriteRequest): ArtifactRecord {
 			const id = generateArtifactId(request);
@@ -141,13 +140,11 @@ export function createInMemoryArtifactStore(): ArtifactStore {
 				cleanedUp.delete(id);
 				return { ref: existing.ref, content: existing.content };
 			}
-
 			const ref = createArtifactRef(id, request);
 			artifacts.set(id, { ref, content: request.content, references: new Set() });
 			cleanedUp.delete(id);
 			return { ref, content: request.content };
 		},
-
 		read(id: string, options?: ArtifactReadOptions): ArtifactRecord | MissingArtifactMarker {
 			const stored = artifacts.get(id);
 			if (!stored) {
@@ -157,32 +154,26 @@ export function createInMemoryArtifactStore(): ArtifactStore {
 				return { id, missing: true, reason: "unavailable" };
 			return { ref: stored.ref, content: stored.content };
 		},
-
 		readRef(id: string): ContextArtifactRef | undefined {
 			return artifacts.get(id)?.ref;
 		},
-
 		has(id: string): boolean {
 			return artifacts.has(id);
 		},
-
 		addReference(id: string, holderId: string): boolean {
 			const stored = artifacts.get(id);
 			if (!stored) return false;
 			stored.references.add(holderId);
 			return true;
 		},
-
 		removeReference(id: string, holderId: string): boolean {
 			const stored = artifacts.get(id);
 			if (!stored) return false;
 			return stored.references.delete(holderId);
 		},
-
 		referenceCount(id: string): number {
 			return artifacts.get(id)?.references.size ?? 0;
 		},
-
 		cleanup(): string[] {
 			const deleted: string[] = [];
 			for (const [id, stored] of artifacts) {
@@ -371,7 +362,6 @@ export function createFileArtifactStore(options: FileArtifactStoreOptions): Arti
 			rmdirSync(referencesDir(baseDir, id));
 		} catch {}
 	};
-
 	const updateReference = (id: string, holderId: string, action: "add" | "remove") =>
 		withReferences(id, () => {
 			if (action === "add" && !existsSync(payloadPath(baseDir, id))) return false;
@@ -379,7 +369,6 @@ export function createFileArtifactStore(options: FileArtifactStoreOptions): Arti
 			if (action === "remove") pruneReferences(id);
 			return true;
 		}) ?? false;
-
 	const store: ArtifactStore = {
 		write(request: ArtifactWriteRequest): ArtifactRecord {
 			ensureBaseDir();
@@ -391,7 +380,6 @@ export function createFileArtifactStore(options: FileArtifactStoreOptions): Arti
 					cleanedUpThisInstance.delete(id);
 					return { ref: existingMeta.ref, content: readFileSync(existingPayloadPath, "utf8") };
 				}
-
 				const ref = createArtifactRef(id, request);
 				writeFileAtomicSync(existingPayloadPath, request.content);
 				writeMeta(baseDir, id, { ref, references: [] });
@@ -399,7 +387,6 @@ export function createFileArtifactStore(options: FileArtifactStoreOptions): Arti
 				return { ref, content: request.content };
 			});
 		},
-
 		read(id: string, options?: ArtifactReadOptions): ArtifactRecord | MissingArtifactMarker {
 			if (!isSafeArtifactId(id)) return { id, missing: true, reason: "not_found" };
 			const directory = readDirectory();
@@ -419,7 +406,6 @@ export function createFileArtifactStore(options: FileArtifactStoreOptions): Arti
 				return { id, missing: true, reason: "unavailable" };
 			}
 		},
-
 		readRef(id: string): ContextArtifactRef | undefined {
 			return readSingleArtifactRef(store, id);
 		},
@@ -442,11 +428,9 @@ export function createFileArtifactStore(options: FileArtifactStoreOptions): Arti
 				visit(id, ref);
 			}
 		},
-
 		has(id: string): boolean {
 			return store.readRef(id) !== undefined;
 		},
-
 		addReference: (id, holderId) => updateReference(id, holderId, "add"),
 		removeReference: (id, holderId) => updateReference(id, holderId, "remove"),
 

@@ -668,7 +668,6 @@ export interface LockedBotStop {
 export class UnrecordedBotStops {
 	private readonly held = new Map<string, OwnerStopRequest>();
 	private readonly agentDir: string;
-
 	constructor(agentDir: string) {
 		this.agentDir = agentDir;
 	}

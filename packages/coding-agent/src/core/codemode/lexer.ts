@@ -168,7 +168,6 @@ export function tokenize(source: string): Token[] {
 	if (exceedsUtf8Limit(source, MAX_SCRIPT_BYTES)) {
 		throw new CodeModeLimitError(`Script exceeds maximum size of ${MAX_SCRIPT_BYTES} bytes`);
 	}
-
 	const tokens: Token[] = [];
 	const templateBraceStack: number[] = [];
 	const parenHeaderStack: boolean[] = [];
@@ -177,9 +176,7 @@ export function tokenize(source: string): Token[] {
 	let line = 1;
 	let lineStart = 0;
 	let sawNewline = false;
-
 	const col = () => pos - lineStart + 1;
-
 	function advanceChar(): string {
 		const ch = source[pos++];
 		if (ch === "\n") {
@@ -194,7 +191,6 @@ export function tokenize(source: string): Token[] {
 		}
 		return ch;
 	}
-
 	function canPrecedeRegex(): boolean {
 		if (tokens.length === 0) return true;
 		const prev = tokens[tokens.length - 1];
@@ -218,7 +214,6 @@ export function tokenize(source: string): Token[] {
 		}
 		return false;
 	}
-
 	function pushToken(
 		type: TokenType,
 		value: string,
@@ -254,7 +249,6 @@ export function tokenize(source: string): Token[] {
 		}
 		sawNewline = false;
 	}
-
 	function readEscape(inTemplate: boolean, startLine: number, startCol: number): string {
 		if (pos >= len) throw new CodeModeSyntaxError("Unterminated escape sequence", startLine, startCol);
 		const ch = source[pos];
@@ -316,7 +310,6 @@ export function tokenize(source: string): Token[] {
 				return ch === "0" ? "\0" : ch;
 		}
 	}
-
 	function scanString(quote: string, startLine: number, startCol: number): void {
 		pos++; // skip opening quote
 		let out = "";
@@ -338,7 +331,6 @@ export function tokenize(source: string): Token[] {
 		}
 		throw new CodeModeSyntaxError("Unterminated string literal", startLine, startCol);
 	}
-
 	function scanTemplate(isHead: boolean, startLine: number, startCol: number): void {
 		if (isHead) pos++; // skip opening `
 		let cooked = "";
@@ -372,7 +364,6 @@ export function tokenize(source: string): Token[] {
 		}
 		throw new CodeModeSyntaxError("Unterminated template literal", startLine, startCol);
 	}
-
 	function scanRegex(startLine: number, startCol: number): void {
 		pos++; // skip opening /
 		const patStart = pos;
@@ -418,7 +409,6 @@ export function tokenize(source: string): Token[] {
 		}
 		throw new CodeModeSyntaxError("Unterminated regular expression literal", startLine, startCol);
 	}
-
 	function readDigits(
 		checkDigit: (code: number) => boolean,
 		allowEmpty: boolean,
@@ -449,7 +439,6 @@ export function tokenize(source: string): Token[] {
 		}
 		return digits;
 	}
-
 	function scanNumber(startLine: number, startCol: number): void {
 		let numValue: number;
 		const start = pos;
@@ -481,7 +470,6 @@ export function tokenize(source: string): Token[] {
 		}
 		pushToken("number", source.slice(start, pos), startLine, startCol, { numValue });
 	}
-
 	function scanDecimal(startLine: number, startCol: number): number {
 		let repr = "";
 		if (source[pos] !== ".") {
@@ -502,7 +490,6 @@ export function tokenize(source: string): Token[] {
 		}
 		return Number(repr);
 	}
-
 	while (pos < len) {
 		const ch = source[pos];
 		// Whitespace
@@ -535,7 +522,6 @@ export function tokenize(source: string): Token[] {
 			while (pos < len && source[pos] !== "\n" && source[pos] !== "\r") pos++;
 			continue;
 		}
-
 		const startLine = line;
 		const startCol = col();
 
@@ -560,7 +546,6 @@ export function tokenize(source: string): Token[] {
 			pushToken("punc", "}", startLine, startCol);
 			continue;
 		}
-
 		if (ch === "'" || ch === '"') {
 			scanString(ch, startLine, startCol);
 			continue;
@@ -604,7 +589,6 @@ export function tokenize(source: string): Token[] {
 			}
 		}
 		if (matchedMulti) continue;
-
 		if (ch === "=") {
 			pos++;
 			pushToken("assign", "=", startLine, startCol);
@@ -620,10 +604,8 @@ export function tokenize(source: string): Token[] {
 			pushToken("op", ch, startLine, startCol);
 			continue;
 		}
-
 		throw new CodeModeSyntaxError(`Unexpected character '${ch}'`, startLine, startCol);
 	}
-
 	pushToken("eof", "", line, col());
 	return tokens;
 }

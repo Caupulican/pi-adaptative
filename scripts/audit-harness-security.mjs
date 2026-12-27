@@ -513,13 +513,13 @@ function matchUnquotedRedirOp(src, i, limit) {
 	return 0;
 }
 
-function stepNestedSubst(command, j, end, nest, budget, includeParam = false) {
+function stepNestedSubst(command, j, end, nest, budget, includeParam = false, insideDouble = false) {
 	const ch = command[j];
 	if (ch === "`") return findSubstClose(command, j + 1, end, true, nest + 1, budget);
 	if (ch === "$" && j + 1 < end && command[j + 1] === "(")
 		return findSubstClose(command, j + 2, end, false, nest + 1, budget);
 	if (includeParam && ch === "$" && j + 1 < end && command[j + 1] === "{")
-		return findParamSubstClose(command, j + 2, end, nest + 1);
+		return findParamSubstClose(command, j + 2, end, nest + 1, budget, insideDouble);
 	return -1;
 }
 
@@ -537,8 +537,11 @@ function stepSubstEscapeOrSingleQuote(command, j, end, scan) {
 	return -1;
 }
 
-function findParamSubstClose(command, bodyStart, end, nest = 0) {
-	if (nest >= MAX_EXEC_SUBST_DEPTH) return end;
+function findParamSubstClose(command, bodyStart, end, nest = 0, budget = null, insideDouble = false) {
+	if (nest >= MAX_EXEC_SUBST_DEPTH) {
+		if (budget) budget.incomplete = true;
+		return end;
+	}
 	let braceDepth = 1;
 	const scan = { quote: null, escapedChar: false };
 	for (let j = bodyStart; j < end; j++) {
@@ -548,7 +551,7 @@ function findParamSubstClose(command, bodyStart, end, nest = 0) {
 			j = nextJ;
 			continue;
 		}
-		const nested = stepNestedSubst(command, j, end, nest, undefined, true);
+		const nested = stepNestedSubst(command, j, end, nest, budget, true, insideDouble);
 		if (nested !== -1) {
 			j = nested;
 			continue;
@@ -557,7 +560,7 @@ function findParamSubstClose(command, bodyStart, end, nest = 0) {
 			if (ch === '"') scan.quote = null;
 			continue;
 		}
-		if (ch === "'" || ch === '"') {
+		if (ch === '"' || (!insideDouble && ch === "'")) {
 			scan.quote = ch;
 			continue;
 		}
@@ -573,7 +576,11 @@ function findParamSubstClose(command, bodyStart, end, nest = 0) {
 	return end;
 }
 
-function readShellToken(command, start, { allowLeadingNewline = false, limit = command.length, stopAtHash = true } = {}) {
+function readShellToken(
+	command,
+	start,
+	{ allowLeadingNewline = false, limit = command.length, stopAtHash = true, budget = null } = {},
+) {
 	let i = skipHorizontalSpace(command, start, limit, allowLeadingNewline);
 	if (
 		i >= limit ||
@@ -595,15 +602,9 @@ function readShellToken(command, start, { allowLeadingNewline = false, limit = c
 			redir.operand += u;
 		}
 	};
-	const tryConsumeSubst = () => {
-		const ch = command[i];
-		let closeIdx = -1;
-		if (ch === "`") closeIdx = findSubstClose(command, i + 1, limit, true);
-		else if (ch === "$" && i + 1 < limit && command[i + 1] === "(")
-			closeIdx = findSubstClose(command, i + 2, limit, false);
-		else if (ch === "$" && i + 1 < limit && command[i + 1] === "{")
-			closeIdx = findParamSubstClose(command, i + 2, limit);
-		else return false;
+	const tryConsumeSubst = (inDouble = false) => {
+		const closeIdx = stepNestedSubst(command, i, limit, -1, budget, true, inDouble);
+		if (closeIdx === -1) return false;
 		const nextIdx = closeIdx < limit ? closeIdx + 1 : limit;
 		const chunk = command.slice(i, nextIdx);
 		appendChar(chunk, chunk);
@@ -631,7 +632,7 @@ function readShellToken(command, start, { allowLeadingNewline = false, limit = c
 			}
 		}
 		if (quote === '"') {
-			if (tryConsumeSubst()) continue;
+			if (tryConsumeSubst(true)) continue;
 			if (ch === '"') quote = null;
 			appendChar(ch, ch === '"' ? "" : ch);
 			i++;
@@ -664,7 +665,7 @@ function readShellToken(command, start, { allowLeadingNewline = false, limit = c
 	return { raw, unquoted, end: i, redir };
 }
 
-function resolveRedirToken(command, tok, limit = command.length, { stopAtHash = true } = {}) {
+function resolveRedirToken(command, tok, limit = command.length, { stopAtHash = true, budget = null } = {}) {
 	if (!tok.redir) return null;
 	if (tok.redir.operandRaw !== "") {
 		return {
@@ -676,7 +677,7 @@ function resolveRedirToken(command, tok, limit = command.length, { stopAtHash = 
 			missingTarget: false,
 		};
 	}
-	const target = readShellToken(command, tok.end, { limit, stopAtHash });
+	const target = readShellToken(command, tok.end, { limit, stopAtHash, budget });
 	if (!target || target.end <= tok.end || target.redir) {
 		return {
 			fd: tok.redir.fd,
@@ -697,19 +698,27 @@ function resolveRedirToken(command, tok, limit = command.length, { stopAtHash = 
 	};
 }
 
-function producerStdoutHitsPipe(unquotedSeg, isPipeStderr) {
+function producerStdoutHitsPipe(unquotedSeg, isPipeStderr, budget = null) {
 	if (/[()]/.test(unquotedSeg)) return true;
+	const localBudget = { incomplete: false };
 	const fds = new Map([
 		["1", "pipe"],
 		["2", "stderr"],
 	]);
 	let pos = 0;
 	while (pos < unquotedSeg.length) {
-		const tok = readShellToken(unquotedSeg, pos, { allowLeadingNewline: true, stopAtHash: false });
+		const tok = readShellToken(unquotedSeg, pos, {
+			allowLeadingNewline: true,
+			stopAtHash: false,
+			budget: localBudget,
+		});
 		if (!tok || tok.end <= pos) break;
 		pos = tok.end;
 		if (!tok.redir) continue;
-		const redir = resolveRedirToken(unquotedSeg, tok, unquotedSeg.length, { stopAtHash: false });
+		const redir = resolveRedirToken(unquotedSeg, tok, unquotedSeg.length, {
+			stopAtHash: false,
+			budget: localBudget,
+		});
 		if (!redir) continue;
 		pos = redir.end;
 		if (redir.op === "&>" || redir.op === "&>>") {
@@ -738,6 +747,10 @@ function producerStdoutHitsPipe(unquotedSeg, isPipeStderr) {
 			continue;
 		}
 		fds.set(src, redir.missingTarget || !redir.operandRaw || /[$`]/.test(redir.operandRaw) ? "unknown" : "file");
+	}
+	if (localBudget.incomplete) {
+		if (budget) budget.incomplete = true;
+		return true;
 	}
 	if (isPipeStderr) fds.set("2", fds.get("1") ?? "unknown");
 	const stdout = fds.get("1");
@@ -782,13 +795,24 @@ function skipCommentAndNewline(command, start, limit = command.length) {
 	return i;
 }
 
+function createReceiverState(command, start, limit = command.length, budget = null) {
+	return {
+		command,
+		pos: skipCommentAndNewline(command, start, limit),
+		activeWrapper: null,
+		wrapperOptionsDone: false,
+		missingRedir: false,
+		budget,
+	};
+}
+
 function readNextReceiverArg(state, limit = state.command.length, onRedir = null) {
 	while (true) {
-		const tok = readShellToken(state.command, state.pos, { limit });
+		const tok = readShellToken(state.command, state.pos, { limit, budget: state.budget });
 		if (!tok || tok.end <= state.pos) return null;
 		state.pos = tok.end;
 		if (tok.redir) {
-			const resolved = resolveRedirToken(state.command, tok, limit);
+			const resolved = resolveRedirToken(state.command, tok, limit, { budget: state.budget });
 			if (resolved.missingTarget) {
 				state.missingRedir = true;
 				return null;
@@ -801,70 +825,82 @@ function readNextReceiverArg(state, limit = state.command.length, onRedir = null
 	}
 }
 
-function consumeReceiverWrapperStep(tok, activeWrapper, wrapperOptionsDone, readNextArg) {
-	if (activeWrapper === "command" && !wrapperOptionsDone) {
-		if (tok.unquoted === "--") return { action: "optionsDone" };
-		if (/^-[pVv]+$/.test(tok.unquoted)) {
-			return /[vV]/.test(tok.unquoted) ? { action: "reject" } : { action: "continue" };
+function stepShellWrapper(state, text, readNextArg, { mode = "receiver", hasQuote = false } = {}) {
+	const isProducer = mode === "producer";
+	if (state.activeWrapper === "command" && !state.wrapperOptionsDone) {
+		if (text === "--") {
+			state.wrapperOptionsDone = true;
+			return "optionsDone";
 		}
-	} else if (activeWrapper === "env" && !wrapperOptionsDone) {
-		if (tok.unquoted === "--") return { action: "optionsDone" };
-		if (tok.unquoted === "-u" || tok.unquoted === "--unset" || tok.unquoted === "-C" || tok.unquoted === "--chdir") {
-			const arg = readNextArg();
-			return arg ? { action: "continue", nextPos: arg.end } : { action: "reject" };
+		if (/^-[pVv]+$/.test(text)) return /[vV]/.test(text) ? "reject" : "continue";
+	} else if (state.activeWrapper === "env" && !state.wrapperOptionsDone) {
+		if (text === "--") {
+			state.wrapperOptionsDone = true;
+			return "optionsDone";
+		}
+		if (text === "-u" || text === "--unset" || text === "-C" || text === "--chdir") {
+			return readNextArg() ? "continue" : "reject";
 		}
 		if (
-			tok.unquoted === "-" ||
-			/^-[i0v]+$/.test(tok.unquoted) ||
-			tok.unquoted.startsWith("--unset=") ||
-			tok.unquoted.startsWith("--chdir=") ||
-			tok.unquoted === "--ignore-environment" ||
-			tok.unquoted === "--null"
+			text === "-" ||
+			/^-[i0v]+$/.test(text) ||
+			text.startsWith("--unset=") ||
+			text.startsWith("--chdir=") ||
+			text === "--ignore-environment" ||
+			text === "--null"
 		) {
-			return { action: "continue" };
+			return "continue";
 		}
-	} else if (activeWrapper === "exec" && !wrapperOptionsDone) {
-		if (tok.unquoted === "--") return { action: "optionsDone" };
-		if (tok.unquoted === "-a") {
-			const arg = readNextArg();
-			return arg ? { action: "continue", nextPos: arg.end } : { action: "reject" };
+	} else if (state.activeWrapper === "exec" && !state.wrapperOptionsDone) {
+		if (text === "--") {
+			state.wrapperOptionsDone = true;
+			return "optionsDone";
 		}
-		if (/^-[cl]+$/.test(tok.unquoted)) return { action: "continue" };
+		if (text === "-a") return readNextArg() ? "continue" : "reject";
+		if (/^-[cl]+$/.test(text)) return "continue";
+	} else if (isProducer && state.activeWrapper === "time" && !state.wrapperOptionsDone) {
+		if (text === "--") {
+			state.wrapperOptionsDone = true;
+			return "optionsDone";
+		}
+		if (text === "-p") return "continue";
 	}
-	if (ENV_ASSIGNMENT_RE.test(tok.unquoted)) return { action: "continue" };
-	const base = tok.unquoted.replace(/^.*[/\\]/, "").toLowerCase();
-	if (SHELL_RECEIVER_WRAPPER_RE.test(base)) return { action: "wrapper", wrapper: base };
-	return SHELL_RECEIVER_RE.test(base) ? { action: "shell" } : { action: "reject" };
-}
-
-function applyWrapperStateStep(state, tok, readNext) {
-	const step = consumeReceiverWrapperStep(tok, state.activeWrapper, state.wrapperOptionsDone, readNext);
-	if (step.nextPos !== undefined) state.pos = step.nextPos;
-	if (step.action === "optionsDone") state.wrapperOptionsDone = true;
-	else if (step.action === "wrapper") {
-		state.activeWrapper = step.wrapper;
+	if (ENV_ASSIGNMENT_RE.test(text)) return "continue";
+	if (isProducer && !hasQuote && (!state.activeWrapper || state.activeWrapper === "time")) {
+		if (SKIP_FLOW_KEYWORDS.has(text)) return "continue";
+		if (text === "time") {
+			state.activeWrapper = "time";
+			state.wrapperOptionsDone = false;
+			return "wrapper";
+		}
+	}
+	const base = text.replace(/^.*[/\\]/, "").toLowerCase();
+	if (SHELL_RECEIVER_WRAPPER_RE.test(base)) {
+		state.activeWrapper = base;
 		state.wrapperOptionsDone = false;
+		return "wrapper";
 	}
-	return step.action;
+	if (isProducer) return "cmd";
+	return SHELL_RECEIVER_RE.test(base) ? "shell" : "reject";
 }
 
-function matchShellReceiverAt(command, start, limit = command.length) {
-	const state = {
-		command,
-		pos: skipCommentAndNewline(command, start, limit),
-		activeWrapper: null,
-		wrapperOptionsDone: false,
-		missingRedir: false,
-	};
+function matchShellReceiverAt(command, start, limit = command.length, budget = null) {
+	const recvBudget = { incomplete: false };
+	const state = createReceiverState(command, start, limit, recvBudget);
 	const readNext = () => readNextReceiverArg(state, limit);
+	let matchedEnd = -1;
 	for (let steps = 0; steps < 32; steps++) {
 		const tok = readNext();
-		if (!tok) return -1;
-		const action = applyWrapperStateStep(state, tok, readNext);
-		if (action === "shell") return tok.end;
-		if (action === "reject") return -1;
+		if (!tok) break;
+		const action = stepShellWrapper(state, tok.unquoted, readNext, { mode: "receiver" });
+		if (action === "shell") {
+			matchedEnd = tok.end;
+			break;
+		}
+		if (action === "reject") break;
 	}
-	return -1;
+	if (recvBudget.incomplete && budget) budget.incomplete = true;
+	return matchedEnd;
 }
 
 const PRODUCER_CURL_CMD_RE = /^(?:curl|wget)(?:\.exe)?$/i;
@@ -872,6 +908,31 @@ const PRODUCER_BASE64_CMD_RE = /^base64(?:\.exe)?$/i;
 const BASE64_DECODE_WORD_RE = /^(?:-[A-Za-z]*d[A-Za-z]*|--decode)$/i;
 const OUTPUT_CMD_NAME_RE = /^(?:echo|printf)$/i;
 const PRODUCER_WS_RE = /[ \t\r\n\f\v\u00a0]/;
+
+function collectSubstsInParam(src, bodyStart, closeIdx, baseOffset, out, budget, insideDouble = false) {
+	const scan = { quote: insideDouble ? '"' : null, escapedChar: false };
+	for (let j = bodyStart; j < closeIdx; j++) {
+		const nextJ = stepSubstEscapeOrSingleQuote(src, j, closeIdx, scan);
+		if (nextJ !== -1) {
+			j = nextJ;
+			continue;
+		}
+		const ch = src[j];
+		if (ch === "`" || (ch === "$" && j + 1 < closeIdx && src[j + 1] === "(")) {
+			const isBacktick = ch === "`";
+			const innerStart = j + (isBacktick ? 1 : 2);
+			const innerClose = findSubstClose(src, innerStart, closeIdx, isBacktick, 0, budget);
+			out.push({ text: src.slice(innerStart, innerClose), start: baseOffset + innerStart });
+			j = innerClose;
+			continue;
+		}
+		if (scan.quote === '"') {
+			if (ch === '"') scan.quote = null;
+		} else if (ch === "'" || ch === '"') {
+			scan.quote = ch;
+		}
+	}
+}
 
 function tokenizeProducerSegment(rawSeg, segStart, insideDouble = false, budget = null) {
 	const words = [];
@@ -939,19 +1000,27 @@ function tokenizeProducerSegment(rawSeg, segStart, insideDouble = false, budget 
 					break;
 				}
 			}
-			const tryPushSubst = (ch) => {
-				if (ch === "`") {
+			const tryPushSubst = (ch, inDouble = insideDouble) => {
+				const isBacktick = ch === "`";
+				const isCmdSubst = ch === "$" && i + 1 < len && rawSeg[i + 1] === "(";
+				if (isBacktick || isCmdSubst) {
 					hasSubst = true;
-					const s = consumeSubst(i, 1, true);
+					const s = consumeSubst(i, isBacktick ? 1 : 2, isBacktick);
 					(substs ??= []).push({ text: s.body, start: segStart + s.bodyStart });
 					i = s.end;
 					return true;
 				}
-				if (ch === "$" && i + 1 < len && rawSeg[i + 1] === "(") {
-					hasSubst = true;
-					const s = consumeSubst(i, 2, false);
-					(substs ??= []).push({ text: s.body, start: segStart + s.bodyStart });
-					i = s.end;
+				if (ch === "$" && i + 1 < len && rawSeg[i + 1] === "{") {
+					const closeIdx = findParamSubstClose(rawSeg, i + 2, len, 0, budget, inDouble);
+					const end = closeIdx < len ? closeIdx + 1 : len;
+					text += rawSeg.slice(i, end);
+					const nested = [];
+					collectSubstsInParam(rawSeg, i + 2, closeIdx, segStart, nested, budget, inDouble);
+					if (nested.length > 0) {
+						hasSubst = true;
+						(substs ??= []).push(...nested);
+					}
+					i = end;
 					return true;
 				}
 				return false;
@@ -982,7 +1051,7 @@ function tokenizeProducerSegment(rawSeg, segStart, insideDouble = false, budget 
 						i++;
 						break;
 					}
-					if (tryPushSubst(qc)) continue;
+					if (tryPushSubst(qc, true)) continue;
 					if (qc === "\\" && i + 1 < len && '"\\$`'.includes(rawSeg[i + 1])) {
 						text += rawSeg[i + 1];
 						i += 2;
@@ -1102,125 +1171,53 @@ function isCasePatternPipe(ch, next, state) {
 
 function classifyProducerWords(words, depth = 0, budget = null) {
 	let idx = 0;
-	let activeWrapper = null;
-	let wrapperOptionsDone = false;
-	while (idx < words.length) {
-		const w = words[idx];
-		if (w.isRedirTarget) {
-			idx++;
-			continue;
+	const state = { activeWrapper: null, wrapperOptionsDone: false };
+	const readNextArg = () => {
+		while (idx < words.length) {
+			const w = words[idx++];
+			if (!w.isRedirTarget) return w;
 		}
+		return null;
+	};
+	const inspectSubsts = (list) => {
+		if (depth < MAX_EXEC_SUBST_DEPTH) return classifySubstList(list, depth + 1, budget);
+		if (budget) budget.incomplete = true;
+		return null;
+	};
+	while (true) {
+		const w = readNextArg();
+		if (!w) return null;
 		const t = w.text;
-		if (activeWrapper === "command" && !wrapperOptionsDone) {
-			if (t === "--") {
-				wrapperOptionsDone = true;
-				idx++;
-				continue;
-			}
-			if (/^-[pVv]+$/.test(t)) {
-				if (/[vV]/.test(t)) return null;
-				idx++;
-				continue;
-			}
-		} else if (activeWrapper === "env" && !wrapperOptionsDone) {
-			if (t === "--") {
-				wrapperOptionsDone = true;
-				idx++;
-				continue;
-			}
-			if (t === "-u" || t === "--unset" || t === "-C" || t === "--chdir") {
-				idx += 2;
-				continue;
-			}
-			if (
-				t === "-" ||
-				/^-[i0v]+$/.test(t) ||
-				t.startsWith("--unset=") ||
-				t.startsWith("--chdir=") ||
-				t === "--ignore-environment" ||
-				t === "--null"
-			) {
-				idx++;
-				continue;
-			}
-		} else if (activeWrapper === "exec" && !wrapperOptionsDone) {
-			if (t === "--") {
-				wrapperOptionsDone = true;
-				idx++;
-				continue;
-			}
-			if (t === "-a") {
-				idx += 2;
-				continue;
-			}
-			if (/^-[cl]+$/.test(t)) {
-				idx++;
-				continue;
-			}
-		} else if (activeWrapper === "time" && !wrapperOptionsDone) {
-			if (t === "--") {
-				wrapperOptionsDone = true;
-				idx++;
-				continue;
-			}
-			if (t === "-p") {
-				idx++;
-				continue;
-			}
-		}
-		if (
-			ENV_ASSIGNMENT_RE.test(t) ||
-			(!w.hasQuote && (!activeWrapper || activeWrapper === "time") && SKIP_FLOW_KEYWORDS.has(t))
-		) {
+		const action = stepShellWrapper(state, t, readNextArg, { mode: "producer", hasQuote: w.hasQuote });
+		if (action === "reject") return null;
+		if (action === "optionsDone" || action === "wrapper") continue;
+		if (action === "continue") {
 			if (w.hasSubst && w.substs) {
-				if (depth < MAX_EXEC_SUBST_DEPTH) {
-					const found = classifySubstList(w.substs, depth + 1, budget);
-					if (found) return found;
-				} else if (budget) {
-					budget.incomplete = true;
-				}
+				const found = inspectSubsts(w.substs);
+				if (found) return found;
 			}
-			idx++;
-			continue;
-		}
-		if (!w.hasQuote && t === "time") {
-			activeWrapper = "time";
-			wrapperOptionsDone = false;
-			idx++;
 			continue;
 		}
 		const base = t.replace(/^.*[/\\]/, "").toLowerCase();
-		if (SHELL_RECEIVER_WRAPPER_RE.test(base)) {
-			activeWrapper = base;
-			wrapperOptionsDone = false;
-			idx++;
-			continue;
-		}
 		if (OUTPUT_CMD_NAME_RE.test(base)) {
-			for (let j = idx; j < words.length; j++) {
+			for (let j = idx - 1; j < words.length; j++) {
 				if (words[j].hasSubst && words[j].substs) {
-					if (depth < MAX_EXEC_SUBST_DEPTH) {
-						const found = classifySubstList(words[j].substs, depth + 1, budget);
-						if (found) return found;
-					} else if (budget) {
-						budget.incomplete = true;
-					}
+					const found = inspectSubsts(words[j].substs);
+					if (found) return found;
 				}
 			}
 			return null;
 		}
 		if (PRODUCER_CURL_CMD_RE.test(base)) return { label: "pipe-to-shell", start: w.start };
 		if (PRODUCER_BASE64_CMD_RE.test(base)) {
-			for (let j = idx + 1; j < words.length; j++) {
-				if (words[j].isRedirTarget) continue;
-				if (words[j].text === "--") break;
-				if (BASE64_DECODE_WORD_RE.test(words[j].text)) return { label: "encoded-exec", start: w.start };
+			for (let next = readNextArg(); next; next = readNextArg()) {
+				if (next.text === "--") break;
+				if (BASE64_DECODE_WORD_RE.test(next.text)) return { label: "encoded-exec", start: w.start };
 			}
 			return null;
 		}
 		return null;
 	}
-	return null;
 }
 
 function splitSubstSegments(text, baseOffset, budget = null) {
@@ -1248,9 +1245,8 @@ function splitSubstSegments(text, baseOffset, budget = null) {
 			continue;
 		}
 		if (quote === '"') {
-			if (ch === "`") i = findSubstClose(text, i + 1, len, true, 0, budget);
-			else if (ch === "$" && i + 1 < len && text[i + 1] === "(")
-				i = findSubstClose(text, i + 2, len, false, 0, budget);
+			const nested = stepNestedSubst(text, i, len, -1, budget, true, true);
+			if (nested !== -1) i = nested;
 			else if (ch === '"') quote = null;
 			continue;
 		}
@@ -1270,14 +1266,9 @@ function splitSubstSegments(text, baseOffset, budget = null) {
 			canStartComment = false;
 			continue;
 		}
-		if (ch === "`") {
-			i = findSubstClose(text, i + 1, len, true, 0, budget);
-			markCaseWord(caseState);
-			canStartComment = false;
-			continue;
-		}
-		if (ch === "$" && i + 1 < len && text[i + 1] === "(") {
-			i = findSubstClose(text, i + 2, len, false, 0, budget);
+		const nested = stepNestedSubst(text, i, len, -1, budget, true);
+		if (nested !== -1) {
+			i = nested;
 			markCaseWord(caseState);
 			canStartComment = false;
 			continue;
@@ -1398,7 +1389,7 @@ function scanPipeProducer(
 		if (!hit) hit = fallbackMatch();
 	}
 	if (!hit) return;
-	const receiverEnd = matchShellReceiverAt(command, pipeIdx + (isPipeStderr ? 2 : 1), limit);
+	const receiverEnd = matchShellReceiverAt(command, pipeIdx + (isPipeStderr ? 2 : 1), limit, budget);
 	if (receiverEnd !== -1) {
 		matches.push({ label: hit.label, start: hit.start, end: receiverEnd });
 	}
@@ -1437,7 +1428,7 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = 
 			continue;
 		}
 		if (scan.quote === '"') {
-			const nested = stepNestedSubst(command, j, end, nest, budget);
+			const nested = stepNestedSubst(command, j, end, nest, budget, true, true);
 			if (nested !== -1) j = nested;
 			else if (ch === '"') scan.quote = null;
 			continue;
@@ -1456,14 +1447,9 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = 
 			canStartComment = false;
 			continue;
 		}
-		if (ch === "`") {
-			j = findSubstClose(command, j + 1, end, true, nest + 1, budget);
-			markCaseWord(caseState);
-			canStartComment = false;
-			continue;
-		}
-		if (ch === "$" && j + 1 < end && command[j + 1] === "(") {
-			j = findSubstClose(command, j + 2, end, false, nest + 1, budget);
+		const nested = stepNestedSubst(command, j, end, nest, budget, true);
+		if (nested !== -1) {
+			j = nested;
 			markCaseWord(caseState);
 			canStartComment = false;
 			continue;
@@ -1537,9 +1523,8 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = 
 	return end;
 }
 
-function findSuspiciousScriptMatches(command) {
+function findSuspiciousScriptMatches(command, budget = { incomplete: false }) {
 	const matches = [];
-	const budget = { incomplete: false };
 	const isOutputSeg = (segStart) => {
 		OUTPUT_CMD_HEAD_RE.lastIndex = segStart;
 		return OUTPUT_CMD_HEAD_RE.test(command);
@@ -1816,15 +1801,13 @@ function findSuspiciousScriptMatches(command) {
 	return { matches, incomplete: budget.incomplete };
 }
 
-function isPipedToShellAt(command, pipeIdx, isPipeStderr, unquotedSeg) {
-	if (!producerStdoutHitsPipe(unquotedSeg, isPipeStderr)) return false;
-	const state = {
-		command,
-		pos: skipCommentAndNewline(command, pipeIdx + (isPipeStderr ? 2 : 1)),
-		activeWrapper: null,
-		wrapperOptionsDone: false,
-		missingRedir: false,
-	};
+function isPipedToShellAt(command, pipeIdx, isPipeStderr, unquotedSeg, budget = null) {
+	const prodBudget = { incomplete: false };
+	const hitsPipe = producerStdoutHitsPipe(unquotedSeg, isPipeStderr, prodBudget);
+	if (prodBudget.incomplete && budget) budget.incomplete = true;
+	if (!hitsPipe) return false;
+	const recvBudget = { incomplete: false };
+	const state = createReceiverState(command, pipeIdx + (isPipeStderr ? 2 : 1), command.length, recvBudget);
 	let matchedShell = false;
 	const recvFds = new Map([["0", "pipe"]]);
 	const onRedir = (resolved) =>
@@ -1833,23 +1816,24 @@ function isPipedToShellAt(command, pipeIdx, isPipeStderr, unquotedSeg) {
 	for (let steps = 0; matchedShell || steps < 32; steps++) {
 		const tok = readNext();
 		if (!tok) {
-			if (state.missingRedir) {
-				if (matchedShell) recvFds.set("0", "unknown");
-				else return false;
-			}
+			if (state.missingRedir && matchedShell) recvFds.set("0", "unknown");
 			break;
 		}
 		if (matchedShell) continue;
-		const action = applyWrapperStateStep(state, tok, readNext);
+		const action = stepShellWrapper(state, tok.unquoted, readNext, { mode: "receiver" });
 		if (action === "shell") matchedShell = true;
-		else if (action === "reject") return false;
+		else if (action === "reject") break;
+	}
+	if (recvBudget.incomplete) {
+		if (budget) budget.incomplete = true;
+		return true;
 	}
 	if (!matchedShell) return false;
 	const stdin = recvFds.get("0");
 	return stdin === "pipe" || stdin === "unknown";
 }
 
-function findQuotedOutputSpans(command) {
+function findQuotedOutputSpans(command, budget = null) {
 	const spans = [];
 	let quote = null;
 	let quoteSubStart = -1;
@@ -1999,7 +1983,7 @@ function findQuotedOutputSpans(command) {
 				i++;
 			} else if (ch === "|") {
 				const isPipeStderr = command[i + 1] === "&";
-				flushSeg(isPipedToShellAt(command, i, isPipeStderr, segUnquoted));
+				flushSeg(isPipedToShellAt(command, i, isPipeStderr, segUnquoted, budget));
 				if (isPipeStderr) i++;
 				segHeadStart = i + 1;
 				segIsOutputCmd = null;
@@ -2046,8 +2030,9 @@ function auditPackageJson(cwdReal, coverage, findings) {
 	if (isPlainObject(pkg.scripts)) {
 		for (const [name, command] of Object.entries(pkg.scripts)) {
 			if (typeof command !== "string") continue;
-			const quotedSpans = findQuotedOutputSpans(command);
-			const { matches, incomplete } = findSuspiciousScriptMatches(command);
+			const budget = { incomplete: false };
+			const quotedSpans = findQuotedOutputSpans(command, budget);
+			const { matches, incomplete } = findSuspiciousScriptMatches(command, budget);
 			if (incomplete) {
 				coverage.skipped++;
 				findings.push({

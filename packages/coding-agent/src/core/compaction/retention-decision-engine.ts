@@ -94,7 +94,6 @@ export function createRetentionDecisionEngine(
 				)
 				.map(definitionOf);
 			if (decisions.length === 0) return {};
-
 			const requestedTier = (options as { readonly tier?: SystemOneRequestTier } | undefined)?.tier;
 			const tier = requestedTier ?? (options?.occupancy === "background" ? "advisory" : undefined);
 			const evaluation = await engine.evaluate(
@@ -108,7 +107,6 @@ export function createRetentionDecisionEngine(
 					...(options?.selfSettledMiddleBand ? { selfSettledMiddleBand: true } : {}),
 				},
 			);
-
 			const answers: Record<string, RetentionAnswer> = {};
 			for (const [id, result] of Object.entries(evaluation.results)) {
 				const answer = answerOf(result);

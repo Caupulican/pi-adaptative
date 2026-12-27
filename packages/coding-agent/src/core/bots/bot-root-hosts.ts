@@ -137,7 +137,6 @@ export class BotRootHostReader {
 	private readonly agentDir: string;
 	private readonly warn: (message: string) => void;
 	private readonly told = new Set<string>();
-
 	constructor(agentDir: string, warn: (message: string) => void) {
 		this.agentDir = agentDir;
 		this.warn = warn;

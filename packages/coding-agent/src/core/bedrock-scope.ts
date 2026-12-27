@@ -149,7 +149,6 @@ export async function verifyBedrockScope(
 	const models = modelRegistry.getAll();
 	let candidates: string[];
 	let verification: BedrockScopeSettings["verification"];
-
 	if (bearerToken) {
 		candidates = selectBedrockTierModelIds(models, undefined, normalized.region);
 		verification = "runtime";
@@ -162,7 +161,6 @@ export async function verifyBedrockScope(
 	if (candidates.length === 0) {
 		throw new Error(`No catalogued Anthropic inference profiles were discovered in ${normalized.region}.`);
 	}
-
 	const probe = dependencies.probeModelAccess ?? probeBedrockModelAccess;
 	const result = await probe({
 		...normalized,
@@ -170,7 +168,6 @@ export async function verifyBedrockScope(
 		...(bearerToken ? { bearerToken } : {}),
 	});
 	if (result.verifiedModelIds.length === 0) throw noVerifiedModelsError(result);
-
 	return {
 		region: normalized.region,
 		...(normalized.profile ? { profile: normalized.profile } : {}),

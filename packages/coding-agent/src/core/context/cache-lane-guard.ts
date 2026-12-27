@@ -62,7 +62,6 @@ export class CacheLaneGuard {
 	private readonly workerEarlyVerdicts = new Map<string, string>();
 	private readonly workerEnvelopeTokens = new Map<string, number>();
 	private readonly sanctionedBreakKindByRequestId = new Map<string, string>();
-
 	constructor(deps: CacheLaneGuardDeps) {
 		this.deps = deps;
 		this.knowledge = new CacheKnowledge(() => this.deps.getDecisionLedger());
@@ -349,7 +348,6 @@ export class CacheLaneGuard {
 			// Telemetry only.
 		}
 	}
-
 	recordDecision(decision: Omit<CacheDecisionRecord, "sessionId" | "cwd">): void {
 		try {
 			this.deps.getDecisionLedger()?.recordCacheDecision({

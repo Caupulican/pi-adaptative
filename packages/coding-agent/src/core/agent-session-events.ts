@@ -86,7 +86,6 @@ export class AgentSessionEvents {
 	private readonly ports: AgentSessionEventsPorts;
 	/** Arms the session's waits on what its calls start outside it (a push's CI, a dispatched run, a release). */
 	private readonly autoWatches: WatchAutoArm;
-
 	constructor(ports: AgentSessionEventsPorts) {
 		this.ports = ports;
 		this.autoWatches = new WatchAutoArm({
@@ -115,7 +114,6 @@ export class AgentSessionEvents {
 			disposed: () => ports.disposed(),
 		});
 	}
-
 	emit(event: AgentSessionEvent): void {
 		if (
 			this.ports.isClosingRuntimeWaitOnly() &&
@@ -143,15 +141,12 @@ export class AgentSessionEvents {
 			}
 		}
 	}
-
 	noteNestedToolStart(toolCallId: string, toolName: string, args: unknown): void {
 		this.autoWatches.noteStart(toolCallId, toolName, args);
 	}
-
 	noteNestedToolEnd(toolCallId: string, result: unknown): void {
 		this.autoWatches.noteEnd(toolCallId, result);
 	}
-
 	async handleAgentEvent(event: AgentEvent): Promise<void> {
 		if (event.type === "agent_end") {
 			this.ports.runtimeUpdates().noteRunEnd(this.ports.agent().signal);
@@ -199,7 +194,6 @@ export class AgentSessionEvents {
 		// A handler that was already awaiting an extension when the closing sequence gave up on it (the bounded settle) resumes
 		// into owners that are being or have been closed: it stops here instead of writing to them. The loss was disclosed.
 		if (this.ports.closingConsumerReleased()) return;
-
 		const suppressRetryPromptEvent =
 			(event.type === "message_start" || event.type === "message_end") &&
 			(event.message.role === "user" || event.message.role === "custom") &&
@@ -217,7 +211,6 @@ export class AgentSessionEvents {
 		if (!suppressRetryPromptEvent && !suppressAlreadyDisplayedUserMessage) {
 			this.emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
 		}
-
 		if (event.type === "message_end") {
 			compactToolResultDetailsForRetention(event.message);
 			let messagePersisted = false;
@@ -437,7 +430,6 @@ export class AgentSessionEvents {
 	noteToolTerminals(records: readonly { readonly toolCallId: string; readonly output?: string }[]): void {
 		for (const record of records) this.autoWatches.noteTerminal(record.toolCallId, record.output ?? "");
 	}
-
 	private notePersistedUser(message: AgentMessage): void {
 		if (message.role !== "user") return;
 		this.ports.durableCustomMessageTurns().noteOwnerChannelUserPersisted(message);
@@ -445,7 +437,6 @@ export class AgentSessionEvents {
 			this.ports.foregroundRecovery().retractMessageOrigin?.(message, true);
 		}
 	}
-
 	private retractRefusedUser(message: AgentMessage): void {
 		this.ports.agent().removeMessage(message);
 		this.ports.foregroundRecovery().retractMessageOrigin?.(message);
@@ -453,11 +444,9 @@ export class AgentSessionEvents {
 		if (!heldResult?.withdrewEcho) this.emit({ type: "user_message_withdrawn", message });
 		if (!heldResult?.held) this.ports.emitQueueUpdate();
 	}
-
 	private _willRetryAfterAgentEnd(event: Extract<AgentEvent, { type: "agent_end" }>): boolean {
 		return this.ports.foregroundRecovery().willRetryAfterAgentEnd(event);
 	}
-
 	noteSystemOneTaskDirectoryUnavailable(error: unknown): void {
 		// A verification that meets its task directory already released by a closing session is not a directory to repair: the session
 		// is ending and the verification is not run. Say that, and keep the repair advice for a live session.

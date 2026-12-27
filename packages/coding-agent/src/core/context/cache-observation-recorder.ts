@@ -109,11 +109,9 @@ export function cacheRetention(
 export class CacheObservationRecorder {
 	private readonly lanes = new Map<string, CacheObservationSeed>();
 	private readonly seed: ((sessionId: string, lane: string) => CacheObservationSeed | undefined) | undefined;
-
 	constructor(seed?: (sessionId: string, lane: string) => CacheObservationSeed | undefined) {
 		this.seed = seed;
 	}
-
 	observe(input: CacheObservationInput): Omit<CacheObservationRecord, "sessionId" | "cwd"> | undefined {
 		const { cacheRead, prompt: promptTokens } = cachePromptCounts(input.usage);
 		if (promptTokens <= 0) return undefined;

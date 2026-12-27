@@ -161,7 +161,6 @@ export function buildRetentionProgram(pairs: readonly ToolCallResultPair[]): Dec
 			},
 		});
 	});
-
 	return {
 		schema_version: "2.0",
 		program_id: RETENTION_PROGRAM_ID,
@@ -250,16 +249,13 @@ export async function applyConservativeRetentionPolicy(
 ): Promise<{ decisions: EvidenceRetentionDecision[]; artifactRefsCreated: number }> {
 	const decisions: EvidenceRetentionDecision[] = [];
 	let artifactRefsCreated = 0;
-
 	for (const pair of pairs) {
 		const callAnswer = evaluation?.answers?.[`keep_call::${pair.callId}`];
 		const resultAnswer = evaluation?.answers?.[`keep_result::${pair.callId}`];
 		const callProb = noulProbability(callAnswer);
 		const resultProb = noulProbability(resultAnswer);
-
 		let disposition: RetentionDisposition;
 		let artifactRef: string | undefined;
-
 		if (!lettingGo(resultAnswer)) {
 			disposition = "keep_exact";
 		} else if (!lettingGo(callAnswer)) {
@@ -278,7 +274,6 @@ export async function applyConservativeRetentionPolicy(
 		} else {
 			disposition = "drop_pair";
 		}
-
 		decisions.push({
 			callId: pair.callId,
 			disposition,
@@ -287,7 +282,6 @@ export async function applyConservativeRetentionPolicy(
 			...(artifactRef !== undefined ? { artifactRef } : {}),
 		});
 	}
-
 	return { decisions, artifactRefsCreated };
 }
 
@@ -299,14 +293,11 @@ export async function applyConservativeRetentionPolicy(
  */
 export class EvidenceRetentionPlanner {
 	private lastStats?: CompactionAuditStats;
-
 	getLastAuditStats(): CompactionAuditStats | undefined {
 		return this.lastStats;
 	}
-
 	async plan(input: RetentionPlanningInput): Promise<RetentionPlanningResult> {
 		input.signal?.throwIfAborted();
-
 		const totalPairs = input.toolPairs.length;
 		const pinnedPairsList: ToolCallResultPair[] = [];
 		const eligiblePairsList: ToolCallResultPair[] = [];
@@ -316,7 +307,6 @@ export class EvidenceRetentionPlanner {
 			input.preserveRecentCount !== undefined && input.preserveRecentCount > 0
 				? Math.max(0, totalPairs - input.preserveRecentCount)
 				: Number.POSITIVE_INFINITY;
-
 		for (let i = 0; i < totalPairs; i++) {
 			const pair = input.toolPairs[i]!;
 			const isRecent = i >= preserveRecentThreshold;
@@ -326,20 +316,17 @@ export class EvidenceRetentionPlanner {
 				pair.hasError ||
 				pair.isProofObligation ||
 				Boolean(input.isDeterministicallyPinned?.(pair));
-
 			if (isPinned) {
 				pinnedPairsList.push(pair);
 			} else {
 				eligiblePairsList.push(pair);
 			}
 		}
-
 		const pinnedDecisions: EvidenceRetentionDecision[] = pinnedPairsList.map((pair) => ({
 			callId: pair.callId,
 			disposition: "keep_exact",
 			reason: "deterministically_pinned",
 		}));
-
 		const judgeEnabled = input.enableRetentionEvalV2 ?? process.env.PI_ENABLE_RETENTION_EVAL_V2 === "1";
 
 		// If no eligible pairs to prune, judge quarantined (opt-in only), or no decision engine, keep all exact (FR-028, FR-029)
@@ -379,7 +366,6 @@ export class EvidenceRetentionPlanner {
 				? { unresolvedProofObligations: input.unresolvedProofObligations }
 				: {}),
 		});
-
 		try {
 			const engine = input.decisionEngine;
 			const evaluations: Awaited<ReturnType<DecisionEngine["evaluate"]>>[] = new Array(requests.length);
@@ -439,13 +425,10 @@ export class EvidenceRetentionPlanner {
 				reason: `fallback_after_system_one_error: ${failureReason}`,
 			}));
 		}
-
 		const allDecisions = [...pinnedDecisions, ...evaluatedDecisions];
-
 		let exactResultsKept = 0;
 		let resultsTruncated = 0;
 		let pairsRemoved = 0;
-
 		for (const d of allDecisions) {
 			if (d.disposition === "keep_exact") {
 				exactResultsKept++;
@@ -455,9 +438,7 @@ export class EvidenceRetentionPlanner {
 				pairsRemoved++;
 			}
 		}
-
 		const retainedCount = exactResultsKept + resultsTruncated;
-
 		const stats: CompactionAuditStats = {
 			eligiblePairs: eligiblePairsList.length,
 			pinnedPairs: pinnedPairsList.length,
@@ -474,7 +455,6 @@ export class EvidenceRetentionPlanner {
 		const summaryEvent = failureReason
 			? `Context retention unavailable · ${totalPairs} tool results retained exactly · proof preserved`
 			: `Context optimized · ${totalPairs} tool results → ${retainedCount} retained · proof preserved`;
-
 		const changed = resultsTruncated + pairsRemoved > 0;
 		harnessLog.log(changed ? "info" : "debug", "compaction", "tool-result retention pass finished", () => ({
 			totalPairs,

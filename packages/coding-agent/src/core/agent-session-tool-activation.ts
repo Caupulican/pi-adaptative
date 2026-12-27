@@ -37,11 +37,9 @@ export interface AgentSessionToolActivationPorts {
 
 export class AgentSessionToolActivation {
 	private readonly ports: AgentSessionToolActivationPorts;
-
 	constructor(ports: AgentSessionToolActivationPorts) {
 		this.ports = ports;
 	}
-
 	applyActiveTools(toolNames: string[], assertCurrent?: () => void): void {
 		this.ports.runtimeAdmission().mutateResources(
 			"active tools",
@@ -63,7 +61,6 @@ export class AgentSessionToolActivation {
 					this.ports.model(),
 				);
 				this.ports.runtimeBuilder().noteCapabilityOmissions(capability.withheld);
-
 				const tools: AgentTool[] = [];
 				const validToolNames: string[] = [];
 				const seen = new Set<string>();
@@ -75,7 +72,6 @@ export class AgentSessionToolActivation {
 					tools.push(tool);
 					validToolNames.push(name);
 				};
-
 				for (const name of capability.kept) {
 					addIfRegistered(name);
 				}
@@ -105,7 +101,6 @@ export class AgentSessionToolActivation {
 					.reconcileGoalContinuationToolAvailability(
 						() => this.ports.goals().resumeGoalToolAvailable() !== undefined,
 					);
-
 				this.ports.checkContextWindowUsageWarning();
 			},
 			assertCurrent,

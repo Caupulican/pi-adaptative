@@ -133,13 +133,10 @@ export class LocalTestPermission {
 	private readonly pending = new Map<OwnerInputId, PendingInstruction>();
 	private decided = 0;
 	private grant?: TestGrant;
-
 	private readonly host: PermissionHost;
-
 	constructor(host: PermissionHost) {
 		this.host = host;
 	}
-
 	stage(ledger: Pick<OwnerInputLedger, "whenUndelivered">, id: OwnerInputId, order: number, typed: string): void {
 		if (!isOwnerSpokenInputId(id)) return;
 		const instruction = localTestInstruction(typed);
@@ -159,7 +156,6 @@ export class LocalTestPermission {
 			});
 		ledger.whenUndelivered(id, () => this.pending.delete(id));
 	}
-
 	private task(): string | number | undefined {
 		// Ephemeral sessions have no durable ordinary-work opening. Their submission can still own a live steer.
 		return this.host.getTestTask?.() ?? this.host.getCurrentSubmissionEpoch();
@@ -227,7 +223,6 @@ export class LocalTestPermission {
 			assertCurrent: decision.assertCurrent,
 		};
 	};
-
 	current(cwd: string, worker?: WorkerTestCaller): LocalTestScope | undefined {
 		const grant = this.grant;
 		if (!grant) return undefined;

@@ -34,7 +34,6 @@ export interface BotModelRefusal {
 export class BotModelRefusedError extends BotOwnerError {
 	override readonly name = "BotModelRefusedError";
 	readonly refusal: BotModelRefusal;
-
 	constructor(agentId: string, refusal: BotModelRefusal) {
 		super((text) => text.botTeam.botModelRefused(agentId, refusal.words(text)));
 		this.refusal = refusal;

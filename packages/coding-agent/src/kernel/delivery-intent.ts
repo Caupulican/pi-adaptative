@@ -128,6 +128,19 @@ export function isValidBranchPushRef(ref: string): boolean {
 	return ref.startsWith("refs/heads/") && isValidRefSuffix(ref.slice("refs/heads/".length));
 }
 
+/** Parse `git symbolic-ref -q HEAD` stdout without trimming meaningful trailing spaces in ref names. */
+export function parseSymbolicHeadRef(stdout: string): string | undefined {
+	const ref = stdout.replace(/\r?\n$/u, "");
+	return ref || undefined;
+}
+
+/** Extract the local branch name from a symbolic HEAD ref, or undefined when not under `refs/heads/`. */
+export function branchNameFromSymbolicHeadRef(headRef: string | undefined): string | undefined {
+	if (!headRef?.startsWith("refs/heads/")) return undefined;
+	const branch = headRef.slice("refs/heads/".length);
+	return branch || undefined;
+}
+
 export function isValidTagName(name: string): boolean {
 	return isValidRefSuffix(name);
 }

@@ -34,7 +34,6 @@ function canonicalizeMutationPath(normalized: string, isWin: boolean): string {
 	let resolved: string[] = [];
 	let missingPrefix = false;
 	let hops = 0;
-
 	while (pending.length > 0) {
 		const seg = pending.shift();
 		if (seg === undefined || seg === "" || seg === ".") continue;

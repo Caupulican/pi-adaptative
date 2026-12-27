@@ -173,13 +173,11 @@ export class TelegramChannelProvider extends ChannelTransport implements Channel
 	private readonly tokenPath: string;
 	private readonly warn: (message: string) => void;
 	private token: string | undefined;
-
 	constructor(options: TelegramChannelProviderOptions) {
 		super(options);
 		this.tokenPath = telegramTokenPath(options.agentDir);
 		this.warn = options.warn;
 	}
-
 	protected readSecrets(): void {
 		this.token = readChannelTokenFile({
 			path: this.tokenPath,
@@ -188,11 +186,9 @@ export class TelegramChannelProvider extends ChannelTransport implements Channel
 			shapeHint: "a bot token (digits, a colon, then the secret)",
 		});
 	}
-
 	protected forgetRun(): void {
 		this.token = undefined;
 	}
-
 	async send(message: ChannelMessage): Promise<void> {
 		const chatId = message.address;
 		if (typeof chatId !== "string" || !/^-?\d{1,20}$/.test(chatId))
@@ -214,7 +210,6 @@ export class TelegramChannelProvider extends ChannelTransport implements Channel
 			refusal: (outcome) => this.sendRefusal(outcome.status),
 		});
 	}
-
 	private sendRefusal(status: number): string {
 		if (status === 401 || status === 404)
 			return `Telegram rejected the bot token (HTTP ${status}); the reply was not sent.`;
@@ -224,7 +219,6 @@ export class TelegramChannelProvider extends ChannelTransport implements Channel
 		if (status >= 500) return `Telegram answered the reply with HTTP ${status}; it may have been delivered.`;
 		return `Telegram refused the reply (HTTP ${status}); it was not sent.`;
 	}
-
 	private async call(
 		method: "getUpdates" | "sendMessage" | "answerCallbackQuery",
 		body: Record<string, unknown>,

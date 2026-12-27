@@ -110,7 +110,6 @@ export class SavedSessionLedger {
 		string,
 		{ readonly file: string; readonly identity: string | undefined; readonly read: SavedSessionRead }
 	>();
-
 	read(agentId: string, file: string, agentDir: string): SavedSessionRead {
 		const identity = fileIdentity(file);
 		const known = this.reads.get(agentId);

@@ -272,7 +272,6 @@ function botMailTargetRefusal(
 /** The mail of the bots one host runs: each send names its sender from the session it comes from, never from the words. */
 export class BotMail {
 	private readonly host: BotMailHost;
-
 	constructor(host: BotMailHost) {
 		this.host = host;
 	}
@@ -284,13 +283,11 @@ export class BotMail {
 			send: (to, text, invocation) => this.send(agentId, to, text, invocation),
 		};
 	}
-
 	private sending(agentId: string): { readonly branch: readonly SessionEntry[]; readonly sender: BotSender } {
 		const sending = this.host.sending(agentId);
 		if (!sending) throw new Error(`Not sent: bot ${agentId} has no session open here.`);
 		return sending;
 	}
-
 	private peers(agentId: string): readonly BotMailPeer[] {
 		const { sender } = this.sending(agentId);
 		const runsHere = (record: PersistentBotRecord) => this.host.runsAsSession(record, sender);
@@ -300,7 +297,6 @@ export class BotMail {
 			.filter((bot) => !botMailTargetRefusal(agentId, bot.agentId, bot, runsHere))
 			.map(({ agentId, displayName }) => ({ agentId, displayName }));
 	}
-
 	private requireTarget(from: string, to: string, sender: BotSender): void {
 		const refusal = botMailTargetRefusal(from, to, this.host.store().getBot(to), (record) =>
 			this.host.runsAsSession(record, sender),
@@ -333,7 +329,6 @@ export class BotMail {
 		this.requireTarget(from, to, sender);
 		return this.deliver(to, mail, sender);
 	}
-
 	private async deliver(to: string, mail: ReturnedMail, sender: BotSender): Promise<BotMailSent> {
 		try {
 			const result = await this.host.deliver(to, mail.prompt, { mode: "queue" }, mail.origin, sender);

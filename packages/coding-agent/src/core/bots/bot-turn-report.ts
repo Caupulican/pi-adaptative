@@ -170,7 +170,6 @@ export class BotTurnAccounting {
 	/** A mark was not kept and the owner was told; told again only after a mark is kept. */
 	private markNotKeptTold = false;
 	private closed = false;
-
 	constructor(
 		agentId: string,
 		session: BotTurnAccounting["session"],
@@ -490,7 +489,6 @@ export class BotTurnAccounting {
 		);
 		if (held.length > 0) this.settle(held);
 	}
-
 	private unwatch(): void {
 		this.watching?.stop();
 		this.watching = undefined;

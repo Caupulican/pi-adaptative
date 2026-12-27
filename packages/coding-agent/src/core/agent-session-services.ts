@@ -214,7 +214,9 @@ export async function createAgentSessionServices(
 		const extensionsResult = resourceLoader.getExtensions();
 		applyPendingProviders(
 			extensionsResult.runtime,
-			extensionsResult.extensions.filter((extension) => isExtensionAllowedAtRuntime(settingsManager, extension)),
+			extensionsResult.extensions.filter((extension) =>
+				isExtensionAllowedAtRuntime(settingsManager, extension, undefined, cwd),
+			),
 			(name, config) => {
 				modelRegistry.registerProvider(name, config);
 				return modelRegistry.getProviderGeneration(name);

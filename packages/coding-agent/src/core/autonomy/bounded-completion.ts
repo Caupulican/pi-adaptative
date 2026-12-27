@@ -117,7 +117,6 @@ export async function runBoundedCompletion(args: BoundedCompletionRequest): Prom
 	const signals: AbortSignal[] = [timeoutController.signal];
 	if (args.signal) signals.push(args.signal);
 	const signal = AbortSignal.any(signals);
-
 	let settled: ExecutorSettlement | undefined;
 	const execution = Promise.resolve()
 		.then(() => args.execute(signal))
@@ -132,7 +131,6 @@ export async function runBoundedCompletion(args: BoundedCompletionRequest): Prom
 			},
 		);
 	if (args.signal?.aborted) resolveAbort();
-
 	try {
 		const winner = await Promise.race([execution, abortPromise]);
 		if (winner.kind === "abort") {
@@ -152,7 +150,6 @@ export async function runBoundedCompletion(args: BoundedCompletionRequest): Prom
 				}),
 			};
 		}
-
 		if (winner.kind === "error") {
 			return {
 				failure:
@@ -165,7 +162,6 @@ export async function runBoundedCompletion(args: BoundedCompletionRequest): Prom
 						: executorFailure(winner.error),
 			};
 		}
-
 		const completion = winner.completion;
 		if (args.signal?.aborted || timeoutController.signal.aborted) {
 			return {

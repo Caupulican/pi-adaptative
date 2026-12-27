@@ -33,7 +33,7 @@ import { isOfflineModeEnabled } from "../utils/managed-tool-policy.ts";
 import { canonicalizePath, isLocalPath, markPathIgnoredByCloudSync, resolvePath } from "../utils/paths.ts";
 import { getProcessWorkRun } from "../utils/work-directory.ts";
 import { discoverSkillFiles } from "./context/skill-discovery.ts";
-import { hasProfileExtensionImportAuthority } from "./extension-import-authority.ts";
+import { hasProfileExtensionImportAuthority, resolveResourceProfileBaseDirs } from "./extension-import-authority.ts";
 import { resolveExtensionIndexEntry } from "./extensions/entry-resolution.ts";
 import { isStdoutTakenOver } from "./output-guard.ts";
 import { collectProjectInstructionRoots, isProjectInstructionDenied } from "./project-instruction-boundary.ts";
@@ -41,6 +41,7 @@ import { collectResourceProfileBlocks, mergeResourceProfileMap } from "./setting
 import {
 	isResourceOverridePattern,
 	matchesResourceProfilePattern,
+	resourceProfileAllowsPath,
 	selectResourcePaths,
 } from "./settings/settings-rules.ts";
 import type {
@@ -72,13 +73,13 @@ export interface PackageManagerSettingsSource {
 	isResourceAllowedByProfile(
 		kind: ResourceProfileKind,
 		resourcePath: string,
-		baseDir?: string,
+		baseDir?: string | readonly string[],
 		options?: ResourceProfileLookupOptions,
 	): boolean;
 	isResourceExplicitlyDisabled(
 		kind: ResourceProfileKind,
 		resourcePath: string,
-		baseDir?: string,
+		baseDir?: string | readonly string[],
 		options?: ResourceProfileLookupOptions,
 	): boolean;
 	replaceDiscoveredResourceProfileDefinitions(profiles: Record<string, ResourceProfileSettings>): void;
@@ -428,7 +429,10 @@ export class DefaultPackageManager implements PackageManager {
 	}
 	async resolve(
 		onMissing?: (source: string) => Promise<MissingSourceAction>,
-		options?: { additionalDiscoveredProfiles?: Record<string, ResourceProfileSettings> },
+		options?: {
+			additionalDiscoveredProfiles?: Record<string, ResourceProfileSettings>;
+			getExtensionAdmissionDenial?: (path: string, scope?: PathMetadata["scope"]) => string | undefined;
+		},
 	): Promise<ResolvedPaths> {
 		const accumulator = this.createAccumulator();
 		const globalSettings = this.settingsManager.getGlobalSettings();
@@ -477,7 +481,11 @@ export class DefaultPackageManager implements PackageManager {
 			);
 		}
 		this.addAutoDiscoveredResources(accumulator, globalSettings, projectSettings, globalBaseDir, projectBaseDir);
-		this.collectEmbeddedResourceProfiles(accumulator, options?.additionalDiscoveredProfiles);
+		this.collectEmbeddedResourceProfiles(
+			accumulator,
+			options?.additionalDiscoveredProfiles,
+			options?.getExtensionAdmissionDenial,
+		);
 		this.applyResourceProfileFilters(accumulator);
 		return this.toResolvedPaths(accumulator);
 	}
@@ -1439,8 +1447,15 @@ export class DefaultPackageManager implements PackageManager {
 		enabled: boolean,
 	): void {
 		if (!path) return;
-		if (!map.has(path)) {
+		const existing = map.get(path);
+		if (!existing) {
 			map.set(path, { metadata, enabled });
+			return;
+		}
+		if (resourcePrecedenceRank(metadata) < resourcePrecedenceRank(existing.metadata)) {
+			map.set(path, { metadata, enabled: existing.enabled && enabled });
+		} else if (!enabled && existing.enabled) {
+			map.set(path, { metadata: existing.metadata, enabled: false });
 		}
 	}
 	private createAccumulator(): ResourceAccumulator {
@@ -1462,14 +1477,15 @@ export class DefaultPackageManager implements PackageManager {
 		} catch {}
 		return undefined;
 	}
-	private getResourceBaseDirs(entry: { metadata: PathMetadata }): string[] {
-		const baseDir = resolve(
-			entry.metadata.baseDir ??
+	private getResourceBaseDirs(resourcePath: string, entry: { metadata: PathMetadata }): string[] {
+		return resolveResourceProfileBaseDirs(resourcePath, {
+			scope: entry.metadata.scope,
+			baseDir:
+				entry.metadata.baseDir ??
 				(entry.metadata.scope === "project" ? join(this.cwd, CONFIG_DIR_NAME) : this.agentDir),
-		);
-		if (entry.metadata.scope !== "project") return [baseDir];
-		const projectDir = resolve(this.cwd);
-		return baseDir === projectDir ? [baseDir] : [baseDir, projectDir];
+			cwd: this.cwd,
+			agentDir: this.agentDir,
+		});
 	}
 	private isResourceAllowedByProfile(
 		resourceType: ResourceProfileKind,
@@ -1481,16 +1497,23 @@ export class DefaultPackageManager implements PackageManager {
 			options,
 		),
 	): boolean {
-		const baseDirs = this.getResourceBaseDirs(entry);
-		const allowed =
-			filter.allow.length === 0 ||
-			baseDirs.some((baseDir) => matchesResourceProfilePattern(resourcePath, filter.allow, baseDir));
-		const blocked = baseDirs.some((baseDir) => matchesResourceProfilePattern(resourcePath, filter.block, baseDir));
-		return allowed && !blocked;
+		const baseDirs = this.getResourceBaseDirs(resourcePath, entry);
+		if (!resourceProfileAllowsPath(filter, resourcePath, baseDirs)) return false;
+		const resolvedPath = resolve(resourcePath);
+		const canonicalPath = canonicalizePath(resolvedPath);
+		if (canonicalPath !== resolvedPath && filter.block.length > 0) {
+			if (
+				matchesResourceProfilePattern(canonicalPath, filter.block, this.getResourceBaseDirs(canonicalPath, entry))
+			) {
+				return false;
+			}
+		}
+		return true;
 	}
 	private collectEmbeddedResourceProfiles(
 		accumulator: ResourceAccumulator,
 		additionalDiscoveredProfiles?: Record<string, ResourceProfileSettings>,
+		getExtensionAdmissionDenial?: (path: string, scope?: PathMetadata["scope"]) => string | undefined,
 	): void {
 		const activeProfileNames = this.settingsManager.getActiveResourceProfileNames();
 		const allowProjectContent =
@@ -1510,7 +1533,14 @@ export class DefaultPackageManager implements PackageManager {
 		for (const resourceType of RESOURCE_TYPES) {
 			if (resourceType === "themes") continue;
 			const target = accumulator[resourceType];
-			for (const [path, entry] of target) {
+			const entries = Array.from(target.entries()).sort(
+				(a, b) => resourcePrecedenceRank(a[1].metadata) - resourcePrecedenceRank(b[1].metadata),
+			);
+			const seenCanonical = new Set<string>();
+			for (const [path, entry] of entries) {
+				const canonical = canonicalizePath(resolve(path));
+				if (seenCanonical.has(canonical)) continue;
+				seenCanonical.add(canonical);
 				// Embedded profile discovery is content I/O, not metadata discovery. A disabled or
 				// profile-denied resource cannot be read to define the authority that would then admit
 				// itself. Configured extensions also stay metadata-only when no profile is active.
@@ -1519,12 +1549,27 @@ export class DefaultPackageManager implements PackageManager {
 						? hasProfileExtensionImportAuthority(this.settingsManager) &&
 							this.isResourceAllowedByProfile(resourceType, path, entry, scanOptions)
 						: this.isResourceAllowedByProfile(resourceType, path, entry, scanOptions);
-				if (!entry.enabled || !allowed) {
+				if (!entry.enabled || !allowed) continue;
+				if (
+					resourceType === "extensions" &&
+					getExtensionAdmissionDenial &&
+					(getExtensionAdmissionDenial(path, entry.metadata.scope) !== undefined ||
+						(canonical !== path && getExtensionAdmissionDenial(canonical, entry.metadata.scope) !== undefined))
+				) {
 					continue;
 				}
 				if (instructionBoundary && isProjectInstructionDenied(path, instructionBoundary)) continue;
 				const scanPath = this.getResourceProfileScanPath(resourceType, path);
 				if (!scanPath) continue;
+				if (
+					resourceType === "extensions" &&
+					getExtensionAdmissionDenial &&
+					scanPath !== path &&
+					scanPath !== canonical &&
+					getExtensionAdmissionDenial(scanPath, entry.metadata.scope) !== undefined
+				) {
+					continue;
+				}
 				if (instructionBoundary && isProjectInstructionDenied(scanPath, instructionBoundary)) continue;
 				try {
 					const { size } = statSync(scanPath);

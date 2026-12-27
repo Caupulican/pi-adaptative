@@ -10,6 +10,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+	branchNameFromSymbolicHeadRef,
 	type DeliveryAdmission,
 	type DeliveryInitialGitGrant,
 	type DeliveryInitialReleaseGrant,
@@ -27,6 +28,7 @@ import {
 	isValidTagName,
 	type LocalGitDestinationIdentity,
 	type PackagePublishIntent,
+	parseSymbolicHeadRef,
 	sanitizeDeliveryEndpoint,
 	sanitizeDeliveryErrorText,
 	validateExactBranchPushTarget,
@@ -60,7 +62,9 @@ export type {
 };
 export {
 	anchorPathWithoutCollapsingDotDot,
+	branchNameFromSymbolicHeadRef,
 	isLocalGitEndpoint,
+	parseSymbolicHeadRef,
 	resolveAnchoredRealpathSync,
 	sanitizeDeliveryEndpoint,
 	sanitizeDeliveryErrorText,
@@ -373,16 +377,36 @@ export function captureRemotePushEndpointsSync(repoRoot: string): Map<string, st
 	return endpoints;
 }
 
+export function readHeadSymbolicRefSync(
+	repoRoot: string,
+): { ok: true; headRef?: string; branch?: string } | { ok: false } {
+	const res = gitSync(repoRoot, ["symbolic-ref", "-q", "HEAD"]);
+	if (res.error) return { ok: false };
+	if (res.status === 0) {
+		const headRef = parseSymbolicHeadRef(res.stdout);
+		const branch = branchNameFromSymbolicHeadRef(headRef);
+		return {
+			ok: true,
+			...(headRef !== undefined ? { headRef } : {}),
+			...(branch !== undefined ? { branch } : {}),
+		};
+	}
+	if (res.status === 1) return { ok: true };
+	return { ok: false };
+}
+
 /** One admission observation. A failed read is dirty and detached so delivery cannot assume a clean tree. */
 export function observeDeliveryAdmission(repoRoot: string, npmCommand?: readonly string[]): DeliveryAdmission {
 	const failed: DeliveryAdmission = { upstream: null, baselineDirty: true, detached: true };
 	try {
 		if (resolvePhysicalGitMetadataSync(repoRoot).status !== "valid") return failed;
-		const branch = gitText(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+		const head = readHeadSymbolicRefSync(repoRoot);
+		if (!head.ok) return failed;
+		const branch = head.branch;
 		const porcelain = gitText(repoRoot, ["status", "--porcelain", "--untracked-files=all"]);
-		const detached = branch === "HEAD";
+		const detached = branch === undefined;
 		let upstream: DeliveryAdmission["upstream"] = null;
-		if (!detached) {
+		if (branch !== undefined) {
 			try {
 				const remoteRes = gitSync(repoRoot, ["config", "--null", "--get-all", `branch.${branch}.remote`]);
 				const mergeRes = gitSync(repoRoot, ["config", "--null", "--get-all", `branch.${branch}.merge`]);

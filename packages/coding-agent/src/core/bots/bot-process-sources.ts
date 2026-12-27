@@ -162,7 +162,6 @@ export function botProcessSources(input: BotProcessSourcesInput): BotProcessSour
 			...(room.exit !== undefined ? { clearsAt: room.exit } : {}),
 		};
 	};
-
 	const senderIn = (cwd: string): BotSender => {
 		const place = realPathIdentity(cwd);
 		const known = senders.get(place);
@@ -225,7 +224,6 @@ export function botProcessSources(input: BotProcessSourcesInput): BotProcessSour
 		senders.set(place, sender);
 		return sender;
 	};
-
 	const ports: BotSessionHostPorts = {
 		agentDir: () => agentDir,
 		// No root answers here: a bot works in the directory its session worked in, and the process's own one otherwise.
@@ -255,7 +253,6 @@ export function botProcessSources(input: BotProcessSourcesInput): BotProcessSour
 		hostKind: () => "daemon",
 		leavesTo: (cwd) => input.leavesTo(cwd),
 	};
-
 	return {
 		ports,
 		refresh: async (credentials) => {

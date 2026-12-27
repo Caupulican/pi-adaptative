@@ -308,9 +308,7 @@ export function survivalCurve(
 	const bounds = policy?.lane === lane ? cacheExpiryBounds(previous) : undefined;
 	const ttlMs = bounds?.coldAfterMs;
 	const warmUntilMs = bounds?.warmUntilMs;
-
 	if (ttlMs !== undefined) lastIndex = Math.max(lastIndex, gapBinIndex(ttlMs, settings.binsPerDecade) + 1);
-
 	const raw: (number | undefined)[] = [];
 	const weights: number[] = [];
 	const sources: SurvivalBin["source"][] = [];
@@ -335,7 +333,6 @@ export function survivalCurve(
 		);
 	}
 	const monotone = nonIncreasing(raw, weights);
-
 	return {
 		lane,
 		bins: monotone.map((retained, index) => {

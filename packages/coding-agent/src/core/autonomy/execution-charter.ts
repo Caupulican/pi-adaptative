@@ -209,7 +209,6 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		release: input.initialGrants?.release,
 		admission: input.admission,
 	});
-
 	return {
 		schema_version: "1.0",
 		objective_id: input.objectiveId,
@@ -391,7 +390,6 @@ export function evaluateCharterAuthority(
 				: "grant:acquisition.package_installs",
 		};
 	}
-
 	if (
 		action.networkRequested ||
 		action.kind === "network_download" ||
@@ -412,7 +410,6 @@ export function evaluateCharterAuthority(
 				: "grant:acquisition.network_downloads",
 		};
 	}
-
 	if (action.kind === "external_acquisition" || action.kind === "external:acquisition") {
 		if (!acquisition.package_installs) {
 			return {
@@ -436,7 +433,6 @@ export function evaluateCharterAuthority(
 					: "grant:acquisition",
 		};
 	}
-
 	if (
 		action.kind === "shell_execution" ||
 		action.kind === "external_shell_execution" ||
@@ -465,7 +461,6 @@ export function evaluateCharterAuthority(
 		action.kind.startsWith("destructive") ||
 		action.kind.startsWith("publish") ||
 		action.kind.startsWith("deploy");
-
 	if (isHighImpactAction) {
 		return {
 			outcome: "deny",
@@ -483,7 +478,6 @@ export function evaluateCharterAuthority(
  */
 export class DurableAuthorityBlockLedger {
 	private readonly blocks: AuthorityBlockRecord[] = [];
-
 	recordBlock(input: {
 		objectiveId: string;
 		action: string;
@@ -503,7 +497,6 @@ export class DurableAuthorityBlockLedger {
 		this.blocks.push(record);
 		return record;
 	}
-
 	getBlocks(objectiveId?: string): readonly AuthorityBlockRecord[] {
 		if (objectiveId) {
 			return this.blocks.filter((b) => b.objective_id === objectiveId);

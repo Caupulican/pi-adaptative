@@ -327,7 +327,6 @@ export function replaceSafeString(
 		throw new CodeModeRuntimeError("String.prototype.replaceAll called with a non-global RegExp argument");
 	}
 	const out = new BoundedText(budget.maxStringBytes);
-
 	const emitReplacement = (
 		match: string,
 		captures: readonly (string | undefined)[],
@@ -344,7 +343,6 @@ export function replaceSafeString(
 			appendExpandedTemplate(out, template, match, str, offset, captures, groups);
 		}
 	};
-
 	if (!(searchArg instanceof RegExp)) {
 		const needle = scriptString(searchArg, budget);
 		budget.trackWork(str.length + 1);
@@ -372,7 +370,6 @@ export function replaceSafeString(
 		out.append(str.slice(from));
 		return out.finish();
 	}
-
 	let from = 0;
 	const emitMatch = (match: BoundedRegExpMatch) => {
 		const matched = match[0] ?? "";

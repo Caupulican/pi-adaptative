@@ -82,7 +82,6 @@ export class BotRelease {
 	private readonly owed = new Set<string>();
 	private readonly retries: BotOpenRetries;
 	private readonly finishing = new Set<string>();
-
 	constructor(ports: BotReleasePorts) {
 		this.ports = ports;
 		this.retries = new BotOpenRetries({
@@ -257,7 +256,6 @@ export class BotRelease {
 				ports.warn(interfaceText().botTeam.botSessionCloseFailed(agentId, errorText(error))),
 			);
 	}
-
 	private clearRelease(agentDir: string, agentId: string): void {
 		clearOwedRelease(agentDir, agentId);
 		this.owed.delete(agentId);

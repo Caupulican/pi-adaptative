@@ -9,20 +9,16 @@ import { type CacheResponsePolicy, cacheExpiryBounds } from "./context/cache-sur
 
 export class CacheClock {
 	private response: CacheResponsePolicy | undefined;
-
 	observe(event: AgentSessionEvent, now = Date.now()): void {
 		if (event.type !== "message_end" || event.message.role !== "assistant") return;
 		this.response = { observedAt: now, cachePolicy: messageCachePolicy(event.message) };
 	}
-
 	remainingMs(now = Date.now()): number | undefined {
 		return this.status(now)?.remainingMs;
 	}
-
 	nextBoundaryMs(now = Date.now()): number | undefined {
 		return this.status(now)?.nextBoundaryMs;
 	}
-
 	private status(now: number): { remainingMs?: number; nextBoundaryMs?: number } | undefined {
 		const response = this.response;
 		const bounds = cacheExpiryBounds(response);

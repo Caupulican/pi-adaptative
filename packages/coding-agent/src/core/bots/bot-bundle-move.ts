@@ -93,7 +93,6 @@ export type BotBundleMove =
 export class BotBundleSplitError extends AggregateError {
 	readonly inBotHome: readonly string[];
 	readonly inOwnerHome: readonly string[];
-
 	constructor(sessionId: string, errors: unknown[], inBotHome: string[], inOwnerHome: string[]) {
 		super(
 			errors,

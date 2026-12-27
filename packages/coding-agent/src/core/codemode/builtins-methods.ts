@@ -506,7 +506,6 @@ export function invokeBuiltinMethod(
 ): { handled: true; value: unknown } | { handled: false } {
 	assertAllowedPropertyKey(prop);
 	target = scriptScalar(promiseValue(target));
-
 	if (Array.isArray(target) && ARRAY_METHODS.has(prop)) {
 		return { handled: true, value: resolveArrayMethod(target, prop, args, budget) };
 	}

@@ -1730,8 +1730,8 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			expect(classes(command), command).toContain("destructive.fs");
 		}
 		for (const command of [
-			"GIT_CONFIG_COUNT=0; echo $((GIT_CONFIG_COUNT = 1)); GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
-			"GIT_CONFIG_COUNT=0; echo $((GIT_CONFIG_COUNT++)); GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+			"export GIT_CONFIG_COUNT=0; echo $((GIT_CONFIG_COUNT = 1)); GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+			"export GIT_CONFIG_COUNT=0; echo $((GIT_CONFIG_COUNT++)); GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
 		]) {
 			expect(classes(command), command).toContain("settings.authority");
 		}
@@ -1749,8 +1749,8 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			expect(classes(command), command).toContain("destructive.fs");
 		}
 		for (const command of [
-			"GIT_CONFIG_COUNT=0; (( GIT_CONFIG_COUNT = 1 )); GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
-			"GIT_CONFIG_COUNT=0; let 'GIT_CONFIG_COUNT=1'; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+			"export GIT_CONFIG_COUNT=0; (( GIT_CONFIG_COUNT = 1 )); GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+			"export GIT_CONFIG_COUNT=0; let 'GIT_CONFIG_COUNT=1'; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
 		]) {
 			expect(classes(command), command).toContain("settings.authority");
 		}
@@ -1873,7 +1873,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 		}
 		expect(
 			classes(
-				'GIT_CONFIG_COUNT=0; echo "$((GIT_CONFIG_COUNT = 1))$(GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x)"',
+				'export GIT_CONFIG_COUNT=0; echo "$((GIT_CONFIG_COUNT = 1))$(GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x)"',
 			),
 		).toContain("settings.authority");
 		// #7 benign ordering
@@ -2009,10 +2009,10 @@ describe("repo-tier base-directory rules and owner grants", () => {
 		// #9C: ${a} / $a inside arithmetic expansions
 		for (const command of [
 			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
-			'a=$(true); GIT_CONFIG_COUNT=0; echo "$(( ${a} ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			'a=$(true); export GIT_CONFIG_COUNT=0; echo "$(( ${a} ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
 			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
-			'GIT_CONFIG_COUNT=0; echo "$(( ${a}=1 ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
-			'GIT_CONFIG_COUNT=0; echo "$(( $a=1 ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			'export GIT_CONFIG_COUNT=0; echo "$(( ${a}=1 ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			'export GIT_CONFIG_COUNT=0; echo "$(( $a=1 ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
 		]) {
 			expect(classes(command), command).toContain("settings.authority");
 		}
@@ -2028,14 +2028,95 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			expect(classes(command), command).toContain("git.publish");
 		}
 		for (const command of [
-			'GIT_CONFIG_COUNT=0; declare -i z; z="GIT_CONFIG_COUNT=1"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
-			'GIT_CONFIG_COUNT=0; eval "declare -i z"; z="GIT_CONFIG_COUNT=1"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			'export GIT_CONFIG_COUNT=0; declare -i z; z="GIT_CONFIG_COUNT=1"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			'export GIT_CONFIG_COUNT=0; eval "declare -i z"; z="GIT_CONFIG_COUNT=1"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
 		]) {
 			expect(classes(command), command).toContain("settings.authority");
 		}
 		for (const command of [
-			'GIT_CONFIG_COUNT=0; declare -i z; declare +i z; z="GIT_CONFIG_COUNT=1"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
-			'GIT_CONFIG_COUNT=0; declare -i z; unset z; z="GIT_CONFIG_COUNT=1"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			'export GIT_CONFIG_COUNT=0; declare -i z; declare +i z; z="GIT_CONFIG_COUNT=1"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			'export GIT_CONFIG_COUNT=0; declare -i z; unset z; z="GIT_CONFIG_COUNT=1"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+	});
+
+	it("Round 25: enforces assignment ordering, two-state cd/! negation, arith substitutions, and unresolved mapfile/printf opts", () => {
+		const repoCwd = process.cwd();
+		const classify = (command: string, effectiveCwd = repoCwd) =>
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command },
+				cwd: effectiveCwd,
+				scopeCwd: repoCwd,
+				repoTier: "personal",
+			});
+		const classes = (command: string, effectiveCwd = repoCwd) =>
+			classify(command, effectiveCwd).map((op) => op.class);
+
+		// #6(a): left-to-right assignment ordering without command word
+		for (const command of [
+			'X=/tmp/safe; X=/home/me/data Y="$X" >/dev/null; rm -f "$Y"',
+			'X=/tmp/safe; X=/home/me/data Y="$(rm -f "$X")"',
+		]) {
+			expect(classes(command), command).toContain("destructive.fs");
+		}
+		expect(classify('X=/tmp/safe; Y="$X" X=/home/me/data >/dev/null; rm -f "$Y"')).toEqual([]);
+
+		// #6(b,c): two-state { ok, fail }, failed cd, and ! pipeline negation
+		for (const command of [
+			'cd /tmp/missing-dir; rm -f "$PWD/foo"',
+			'! cd /tmp/missing-dir && rm -f "$PWD/foo"',
+			'if ! cd /tmp/missing-dir; then rm -f "$PWD/foo"; fi',
+			'until cd /tmp/missing-dir; do rm -f "$PWD/foo"; done',
+			'while ! cd /tmp/missing-dir; do rm -f "$PWD/foo"; done',
+			'f() { :; }; cd /tmp/missing-dir; rm -f "$PWD/foo"',
+			'{ cd /tmp/safe; } 2>/nonexistent; rm -f "$PWD/foo"',
+		]) {
+			expect(classes(command), command).toContain("destructive.fs");
+		}
+		expect(classify('! false && cd /tmp/safe && rm -f "$PWD/foo"')).toEqual([]);
+
+		// #7(a): arithmetic parameter substitutions and dynamic expansions
+		for (const command of [
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'export GIT_CONFIG_COUNT=0; expr="GIT_CONFIG_COUNT=1"; echo "$(( ${expr:-0} ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'export GIT_CONFIG_COUNT=0; echo "$(( ${x:-GIT_CONFIG_COUNT=1} ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'export GIT_CONFIG_COUNT=0; x=1; echo "$(( ${x:+GIT_CONFIG_COUNT=1} ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'export GIT_CONFIG_COUNT=0; expr="1"; echo "$(( ${expr#x} ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			"export GIT_CONFIG_COUNT=0; expr='/1,GIT_CONFIG_COUNT=1'; echo \"$(( 1 $expr ))\"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+			'export GIT_CONFIG_COUNT=0; echo "$(( $(echo GIT_CONFIG_COUNT=1) ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'export GIT_CONFIG_COUNT=0; echo "$(( ${a}${b} ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			'export GIT_CONFIG_COUNT=0; echo "$(( $1 ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			"export GIT_CONFIG_COUNT=0; echo \"$(( $'1' ))\"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+		for (const command of [
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'export GIT_CONFIG_COUNT=0; unset expr; echo "$(( ${expr:-0} ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'export GIT_CONFIG_COUNT=0; x=1; echo "$(( ${x:-GIT_CONFIG_COUNT=1} ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'export GIT_CONFIG_COUNT=0; unset x; echo "$(( ${x:+GIT_CONFIG_COUNT=1} ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'export GIT_CONFIG_COUNT=0; s=abc; echo "$(( ${#s} + $? ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+
+		// #7(b): unresolved option positions in mapfile/readarray and printf
+		expect(classes("mapfile -c 1 \"$OPT\" 'git push --force origin main; :' arr <<< x")).toContain(
+			"settings.authority",
+		);
+		expect(classes('X=/tmp/safe; printf "$OPT" X /home/me/data; rm -f "$X"')).toContain("destructive.fs");
+		for (const command of [
+			'X=/tmp/safe; printf "%s\\n" /home/me/data; rm -f "$X"',
+			'X=/tmp/safe; printf -- "$OPT" /home/me/data; rm -f "$X"',
 		]) {
 			expect(classify(command), command).toEqual([]);
 		}

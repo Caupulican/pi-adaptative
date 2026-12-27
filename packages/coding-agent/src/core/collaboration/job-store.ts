@@ -465,7 +465,6 @@ export function prepareCollaborationPrompt(
 				"Message IDs must start with a lowercase letter and contain only lowercase letters, digits, underscores or hyphens (64 characters maximum). Messages are limited to 4096 UTF-8 bytes. Reuse the exact same ID and text only when retrying a submission whose receipt was lost. The mailbox queues until that peer has stopped and its parent handoff is acknowledged; it never interrupts a pending question. The command carries identifiers only; never read or print a credential file.",
 			].join("\n\n")
 		: rawPrompt;
-
 	const bytes = Buffer.byteLength(prepared, "utf8");
 	if (bytes > MAX_COLLABORATION_PROMPT_BYTES) {
 		throw new Error(
@@ -1394,7 +1393,6 @@ export class CollaborationJobStore {
 			assertTurnCapacity(agent);
 			assertCollaborationReportCapability(agent.provider, agent.profile);
 			prepareCollaborationPrompt(current, agentId, prompt, this.directory);
-
 			request = {
 				requestId: randomUUID(),
 				priorTurnId,

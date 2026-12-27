@@ -68,7 +68,6 @@ interface RosterSnapshot {
 export class BotRoster {
 	private readonly host: BotRosterHost;
 	private cached: RosterSnapshot | undefined;
-
 	constructor(host: BotRosterHost) {
 		this.host = host;
 	}
@@ -88,7 +87,6 @@ export class BotRoster {
 	chatCount(defaultModelRef: string): number {
 		return this.snapshot(defaultModelRef).chatCount;
 	}
-
 	private snapshot(defaultModelRef: string, teamId?: string): RosterSnapshot {
 		const delegateActive = this.host.isDelegateToolActive();
 		const bindings = this.host.bindings();

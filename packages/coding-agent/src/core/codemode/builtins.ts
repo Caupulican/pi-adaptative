@@ -147,17 +147,14 @@ function createPromiseFromExecutor(args: readonly unknown[], budget?: BuiltinsBu
 export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknown> {
 	const globals = createNullObject();
 	installCodecBuiltins(globals, budget, sanitizeJsonValue);
-
 	const makeLog = (level: string) =>
 		makeHostFn(level, (_t, args) => {
 			budget.writeLog(level, args);
 			return undefined;
 		});
-
 	const safeConsole = createNullObject();
 	for (const lvl of ["log", "info", "warn", "error", "debug"]) safeConsole[lvl] = makeLog(lvl);
 	globals.console = safeConsole;
-
 	const safeJson = createNullObject();
 	safeJson.parse = makeHostFn("parse", (_t, args) => {
 		const text = scriptString(args[0] ?? "", budget);
@@ -202,7 +199,6 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 		});
 	});
 	globals.JSON = safeJson;
-
 	const safeMath = createNullObject();
 	for (const key of Object.getOwnPropertyNames(Math)) {
 		const val = (Math as unknown as Record<string, unknown>)[key];
@@ -218,7 +214,6 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 				: val;
 	}
 	globals.Math = safeMath;
-
 	const objectCtor = (args: readonly unknown[]) => {
 		if (args[0] === undefined || args[0] === null) {
 			budget.trackAlloc(1);
@@ -279,7 +274,6 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 			is: makeHostFn("is", (_t, args) => Object.is(scriptScalar(args[0]), scriptScalar(args[1]))),
 		},
 	});
-
 	const makeArrayCtor = (args: readonly unknown[]): unknown[] => {
 		if (args.length === 1 && typeof args[0] === "number") {
 			const len = args[0];
@@ -318,7 +312,6 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 			}),
 		},
 	});
-
 	globals.parseInt = makeHostFn("parseInt", (_t, args) =>
 		Number.parseInt(scriptString(args[0], budget), args[1] !== undefined ? scriptNumber(args[1], budget) : undefined),
 	);
@@ -341,7 +334,6 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 			NEGATIVE_INFINITY: Number.NEGATIVE_INFINITY,
 		},
 	});
-
 	globals.String = makeHostFn(
 		"String",
 		(_t, args) => (args.length === 0 ? "" : budget.trackString(scriptString(args[0], budget))),
@@ -368,7 +360,6 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 		},
 	);
 	globals.Boolean = makeHostFn("Boolean", (_t, args) => Boolean(scriptScalar(args[0])));
-
 	const makeRegExp = (args: readonly unknown[]) => {
 		const pattern =
 			args[0] instanceof RegExp ? args[0].source : args[0] === undefined ? "" : scriptString(args[0], budget);
@@ -377,7 +368,6 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 		return createSafeRegExp(pattern, flags, budget);
 	};
 	globals.RegExp = makeHostFn("RegExp", (_t, args) => makeRegExp(args), { construct: makeRegExp, ctorClass: RegExp });
-
 	globals.Map = makeHostFn(
 		"Map",
 		() => {
@@ -396,7 +386,6 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 			ctorClass: Map,
 		},
 	);
-
 	globals.Set = makeHostFn(
 		"Set",
 		() => {
@@ -415,7 +404,6 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 			ctorClass: Set,
 		},
 	);
-
 	globals.Date = makeHostFn("Date", () => new Date().toString(), {
 		construct: (args) => {
 			budget.trackAlloc(1);
@@ -437,7 +425,6 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 			UTC: makeHostFn("UTC", (_t, args) => Date.UTC(...readDateArgs(args, budget))),
 		},
 	});
-
 	const promiseList = (value: unknown) =>
 		Array.from(value as Iterable<unknown>, (item) => {
 			budget.trackAlloc(1);
@@ -461,7 +448,6 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 			},
 		},
 	);
-
 	globals.URL = makeHostFn(
 		"URL",
 		() => {
@@ -477,7 +463,6 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 			ctorClass: URL,
 		},
 	);
-
 	globals.URLSearchParams = makeHostFn(
 		"URLSearchParams",
 		() => {
@@ -523,7 +508,6 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 			ctorClass: URLSearchParams,
 		},
 	);
-
 	globals.encodeURIComponent = makeHostFn("encodeURIComponent", (_t, args) =>
 		budget.trackString(encodeURIComponent(scriptString(args[0], budget))),
 	);
@@ -541,7 +525,6 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 	globals.structuredClone = makeHostFn("structuredClone", (_t, args) =>
 		clonePlainData(args[0], (count) => budget.trackAlloc(count)),
 	);
-
 	const registerCtor = (
 		name: string,
 		factory: (args: readonly unknown[]) => unknown,
@@ -556,7 +539,6 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 		globals[name] = fn;
 		if (alias) globals[alias] = fn;
 	};
-
 	for (const [name, Ctor] of [
 		["Error", Error],
 		["TypeError", TypeError],
@@ -565,7 +547,6 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 	] as const) {
 		registerCtor(name, (args) => new Ctor(args[0] === undefined ? "" : scriptString(args[0], budget)), Ctor);
 	}
-
 	registerCtor(
 		"ToolError",
 		(args) =>
@@ -589,7 +570,6 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 			alias,
 		);
 	}
-
 	globals.undefined = undefined;
 	globals.NaN = Number.NaN;
 	globals.Infinity = Number.POSITIVE_INFINITY;

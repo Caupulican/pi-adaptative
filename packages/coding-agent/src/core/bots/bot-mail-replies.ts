@@ -228,7 +228,6 @@ export type BotMailSession = Pick<BotSessionEntry, "agentId" | "sessionManager" 
  */
 export class BotMailAnswering {
 	private readonly ports: BotMailAnsweringPorts;
-
 	constructor(ports: BotMailAnsweringPorts) {
 		this.ports = ports;
 	}
@@ -242,7 +241,6 @@ export class BotMailAnswering {
 			(message) => this.ports.warn(message),
 		);
 	}
-
 	private host(entry?: BotMailSession): BotMailReplyHost {
 		return {
 			replyToRoot: (reply) => this.replyToRoot(reply),
@@ -251,7 +249,6 @@ export class BotMailAnswering {
 			warn: (message) => (entry?.sender ?? this.ports).warn(message),
 		};
 	}
-
 	turnEnded(entry: BotMailSession, since: number): void {
 		const { agentId, sessionManager } = entry;
 		sendBotMailAnswers(this.host(entry), { agentId, branch: sessionManager.getBranch() }, since);
@@ -272,7 +269,6 @@ export class BotMailAnswering {
 			return error instanceof BotReplyUndeliverable;
 		}
 	}
-
 	async settle(entry: BotMailSession, origin: TurnOriginRecord | undefined, item?: BotInboxItem): Promise<boolean> {
 		if (origin === undefined) return true;
 		const { agentId, sessionManager } = entry;
@@ -282,7 +278,6 @@ export class BotMailAnswering {
 			entry,
 		);
 	}
-
 	refuse(agentId: string, origin: TurnOriginRecord | undefined, reason: string): Promise<boolean> {
 		return this.deliverOutcome(agentId, (host) => refuseUntakenMail(host, agentId, origin, reason));
 	}

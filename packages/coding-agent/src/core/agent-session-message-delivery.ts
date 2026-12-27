@@ -71,11 +71,9 @@ export interface AgentSessionMessageDeliveryPorts {
 
 export class AgentSessionMessageDelivery {
 	private readonly ports: AgentSessionMessageDeliveryPorts;
-
 	constructor(ports: AgentSessionMessageDeliveryPorts) {
 		this.ports = ports;
 	}
-
 	async deliverCustomMessageWithLease<T>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" } | undefined,
@@ -93,7 +91,6 @@ export class AgentSessionMessageDelivery {
 				assertCurrent,
 			);
 	}
-
 	private async admitCustomMessage<T>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" } | undefined,
@@ -112,7 +109,6 @@ export class AgentSessionMessageDelivery {
 			this.ports.foregroundRecovery().releaseSubmission(submissionLease);
 		}
 	}
-
 	async deliverCustomMessage<T>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" } | undefined,
@@ -163,12 +159,10 @@ export class AgentSessionMessageDelivery {
 			});
 		}
 	}
-
 	private shouldQueueTurnForLiveConsumer(submissionLease?: ForegroundSubmissionLease): boolean {
 		const foreground = this.ports.foregroundRecovery();
 		return foreground.hasLiveConsumer && !foreground.ownsSubmission(submissionLease);
 	}
-
 	private shouldQueueForForeground(submissionLease?: ForegroundSubmissionLease): boolean {
 		const state = this.ports.getSessionWorkState();
 		// Even a fresh submission lease cannot insert a message between a detached tool call and its result.
@@ -179,12 +173,10 @@ export class AgentSessionMessageDelivery {
 			!this.ports.foregroundRecovery().ownsSubmission(submissionLease)
 		);
 	}
-
 	private queueCustomMessage(message: CustomMessage, deliverAs?: "steer" | "followUp"): void {
 		if (deliverAs === "followUp") this.ports.agent().followUp(message);
 		else this.ports.agent().steer(message);
 	}
-
 	async deliverUserMessageWithLease(
 		content: string | (TextContent | ImageContent)[],
 		options: SendUserMessageOptions | undefined,
@@ -193,7 +185,6 @@ export class AgentSessionMessageDelivery {
 		// Normalize content to text string + optional images
 		let text: string;
 		let images: ImageContent[] | undefined;
-
 		if (typeof content === "string") {
 			text = content;
 		} else {
@@ -254,7 +245,6 @@ export class AgentSessionMessageDelivery {
 	steerSessionNotice(customType: string, text: string, parentWriteId?: string): Promise<boolean> {
 		return this.deliverSessionNotice(customType, text, { triggerTurn: true, deliverAs: "steer" }, parentWriteId);
 	}
-
 	private deliverSessionNotice(
 		customType: string,
 		text: string,

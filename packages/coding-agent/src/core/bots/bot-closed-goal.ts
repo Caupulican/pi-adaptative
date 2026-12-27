@@ -22,9 +22,7 @@ export interface ClosedGoalMark {
 export class BotClosedGoals {
 	/** The marks (or their removal, `null`) this process could not write, by bot. */
 	private readonly unwritten = new Map<string, ClosedGoalMark | null>();
-
 	private readonly agentDir: () => string;
-
 	constructor(agentDir: () => string) {
 		this.agentDir = agentDir;
 	}
@@ -59,7 +57,6 @@ export class BotClosedGoals {
 	forget(agentId: string): void {
 		this.unwritten.delete(agentId);
 	}
-
 	private read(agentId: string): ClosedGoalMark | undefined {
 		const file = this.file(agentId);
 		const text = readTextIfPresent(file);
@@ -79,7 +76,6 @@ export class BotClosedGoals {
 			throw new Error(`${file}: not a closed goal mark (version 1, instance, goal).`);
 		return { instance: value.instance, goal: value.goal };
 	}
-
 	private file(agentId: string): string {
 		return botClosedGoalFile(this.agentDir(), agentId);
 	}

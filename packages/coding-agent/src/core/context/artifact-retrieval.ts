@@ -68,7 +68,6 @@ export function retrieveArtifactSlice(
 	if (isMissingArtifactMarker(record)) {
 		return { found: false, missingReason: record.reason };
 	}
-
 	const mode = request.mode ?? "head";
 	// Read preserves authoritative lineage failures; image payloads never become raw text slices.
 	if (mode === "metadata" || record.ref.kind === "image") {

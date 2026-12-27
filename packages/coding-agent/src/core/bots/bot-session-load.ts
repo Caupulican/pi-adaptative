@@ -129,7 +129,6 @@ export interface BotSessionLoadPorts {
 export class BotSessionLoader {
 	private readonly ports: BotSessionLoadPorts;
 	private readonly holder: string;
-
 	constructor(ports: BotSessionLoadPorts, holder: string) {
 		this.ports = ports;
 		this.holder = holder;

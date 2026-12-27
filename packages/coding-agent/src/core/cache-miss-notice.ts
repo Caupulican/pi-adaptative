@@ -28,7 +28,6 @@ export function detectCacheMissNotice(
 	idleTtlMs: number = DEFAULT_CACHE_TTL_MS,
 ): CacheMissNotice | undefined {
 	if (!previous) return undefined;
-
 	const previousPromptTokens = previous.usage.input + previous.usage.cacheRead + previous.usage.cacheWrite;
 	if (previousPromptTokens <= 0) return undefined;
 
@@ -36,14 +35,12 @@ export function detectCacheMissNotice(
 	// working; well under half is treated as evidence of a miss.
 	const missed = current.usage.cacheRead < previousPromptTokens * 0.5;
 	if (!missed) return undefined;
-
 	if (current.modelKey !== previous.modelKey) {
 		return {
 			reason: "model_switch",
 			message: `Notice: prompt cache reset -- model changed from ${previous.modelKey} to ${current.modelKey}.`,
 		};
 	}
-
 	const idleMs = current.timestamp - previous.timestamp;
 	if (idleMs > idleTtlMs) {
 		const idleMinutes = Math.round(idleMs / 60_000);
@@ -52,7 +49,6 @@ export function detectCacheMissNotice(
 			message: `Notice: prompt cache miss after an idle gap of ~${idleMinutes}m.`,
 		};
 	}
-
 	return undefined;
 }
 

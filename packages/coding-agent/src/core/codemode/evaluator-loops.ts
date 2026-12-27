@@ -86,14 +86,12 @@ export function evalLoopStmt(
 			initStep = ops.evalExpr(init, iterEnv, ctx);
 		}
 	}
-
 	const advance = (): MaybePromise<unknown> => {
 		if (loopNames?.length) iterEnv = copyLoopBindings(iterEnv, loopNames);
 		if (stmt.type === "ForStatement" && stmt.update) return ops.evalExpr(stmt.update, iterEnv, ctx);
 	};
 	const afterBody = (sig: StmtSignal): MaybePromise<StmtSignal> =>
 		loopExit(sig, activeLabel) ?? chain(advance(), runIter);
-
 	const runIter = (): MaybePromise<StmtSignal> => {
 		while (true) {
 			tick(ctx);
@@ -113,7 +111,6 @@ export function evalLoopStmt(
 			if (isPromiseLike(update)) return update.then(runIter);
 		}
 	};
-
 	return chain(initStep, runIter);
 }
 
@@ -174,14 +171,12 @@ function iterateValues(
 		}
 		return ops.bindPattern(stmt.left, val, iterEnv, "assign", ctx);
 	};
-
 	const afterBody = (sig: StmtSignal): MaybePromise<StmtSignal> => loopExit(sig, activeLabel) ?? step();
 	const resumeBody = (iterEnv: Env) => chain(ops.evalStmt(stmt.body, iterEnv, ctx), afterBody);
 	const runOneAsync = (val: unknown): MaybePromise<StmtSignal> => {
 		const iterEnv = createEnv(env, false, env.thisValue);
 		return chain(bindItem(val, iterEnv), () => resumeBody(iterEnv));
 	};
-
 	const step = (): MaybePromise<StmtSignal> => {
 		while (true) {
 			tick(ctx);
@@ -215,7 +210,6 @@ export function evalSwitchStmt(
 	return chain(ops.evalExpr(stmt.discriminant, env, ctx), (disc) => {
 		const switchEnv = createEnv(env, false, env.thisValue);
 		for (const c of stmt.cases) ops.hoistBlock(c.consequent, switchEnv, ctx);
-
 		let defaultIdx = -1;
 		let i = 0;
 		const findMatch = (): MaybePromise<number> => {
@@ -234,7 +228,6 @@ export function evalSwitchStmt(
 			}
 			return defaultIdx;
 		};
-
 		const runFrom = (caseIdx: number): MaybePromise<StmtSignal> => {
 			if (caseIdx < 0) return NORMAL;
 			let ci = caseIdx;
@@ -275,7 +268,6 @@ export function evalTryStmt(
 			return ops.evalStatementList(stmt.handler!.body.body, 0, catchEnv, ctx);
 		});
 	};
-
 	const runFinally = (
 		outcome: { ok: true; sig: StmtSignal } | { ok: false; err: unknown },
 	): MaybePromise<StmtSignal> => {
@@ -290,7 +282,6 @@ export function evalTryStmt(
 			throw outcome.err;
 		});
 	};
-
 	type Outcome = { ok: true; sig: StmtSignal } | { ok: false; err: unknown };
 	const settle = (run: () => MaybePromise<StmtSignal>): MaybePromise<Outcome> => {
 		const ok = (sig: StmtSignal): Outcome => ({ ok: true, sig });

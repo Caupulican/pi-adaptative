@@ -248,15 +248,12 @@ export class AwayChannelHosts {
 			),
 	});
 	private closed = false;
-
 	constructor(input: AwayChannelHostsInput) {
 		this.input = input;
 	}
-
 	private now(): number {
 		return this.input.timers.port("routines").now();
 	}
-
 	private report(cause: string, message: string): void {
 		if (this.reported.get(cause) === message) return;
 		this.reported.set(cause, message);
@@ -353,7 +350,6 @@ export class AwayChannelHosts {
 		const settings = SettingsManager.create(cwd, this.input.agentDir, { projectTrusted: false });
 		return `${this.credentialStamp}|${cwd}|${settings.getDefaultProvider() ?? ""}/${settings.getDefaultModel() ?? ""}|${this.ownerHoldersKey(channel)}`;
 	}
-
 	private ownerHoldersKey(channel: AwayChannel): string {
 		if (!ownerWanted(channel)) return "";
 		try {
@@ -444,7 +440,6 @@ export class AwayChannelHosts {
 			.join(",");
 		return { holder, controlReplies, notices };
 	}
-
 	private refreshHolder(host: AwayChannelHost, forceExternalWake = false): void {
 		const wakeChannel = () => {
 			if (typeof host.channels.handleExternalJournalChange === "function") {
@@ -479,11 +474,9 @@ export class AwayChannelHosts {
 			host.channels.wakePendingControls();
 		}
 	}
-
 	private ensureWatch(): void {
 		if (!this.closed) this.watch.sync(true);
 	}
-
 	private registerProvider(host: AwayChannelHost, { name, policy }: AwayChannel): void {
 		if (host.registered) return;
 		let provider: ChannelProvider | undefined;
@@ -709,13 +702,11 @@ export class AwayChannelHosts {
 		}
 		return { session, sessionManager: manager, unrecorded: () => unrecorded() };
 	}
-
 	private async closeOwnerSession(owner: AwayOwnerSession | undefined): Promise<void> {
 		if (!owner) return;
 		owner.unrecorded();
 		await owner.session.disposeAndWait();
 	}
-
 	private startHost(
 		channel: AwayChannel,
 		session: AwayChannelSessionPort,
