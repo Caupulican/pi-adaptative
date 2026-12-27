@@ -185,8 +185,8 @@ const DEPLOY_TOKEN_RE = /^[a-z0-9_-]+$/;
 type NegToken = Readonly<{ start: number; end: number; lower: string }>;
 function tokenizeNegText(text: string): NegToken[] {
 	const tokens: NegToken[] = [];
-	// Keep punctuation as tokens so only the argument reader can cross it.
-	for (const m of text.matchAll(/don't(?!\w)|\w[\w-]*(?:[.:][\w-]+)*|\S/gi)) {
+	const negTokRe = /don't(?!\w)|\w[\w-]*(?:[.:](?!(?:do[ \t]+not|don'?t|never|no|without)(?![\w-]))[\w-]+)*|\S/gi;
+	for (const m of text.matchAll(negTokRe)) {
 		tokens.push({ start: m.index, end: m.index + m[0].length, lower: m[0].toLowerCase() });
 	}
 	return tokens;
@@ -231,13 +231,11 @@ const COMMAND_ARG_RE = new RegExp(
 	`([\\s,;&]+)(don't\\b|(?:${ARG_PART_SRC}|,(?=[<>=!~])|&(?=[\\w.-]+=))+(?:${OPEN_QUOTE_SRC})?|${OPEN_QUOTE_SRC})`,
 	"iy",
 );
-// Git option values can contain commas and shell escapes. Keep the alternatives disjoint.
 const GIT_VALUE_SRC =
 	/(?:\\(?:[ \t](?![ \t]*(?:pull\b|-))|[;&|"'`])?|"(?:\\[^\r\n]|[^"\\\r\n])*"|'[^'\r\n]*'|`[^`\r\n]*`|[^\s;&|"'\\`])+/
 		.source;
 const GIT_LONG_VAL_OPT = "(?:git-dir|work-tree|namespace|exec-path|super-prefix|config-env|attr-source)";
 const GIT_OPTION_SRC = `(?:-c[ \\t]*${GIT_VALUE_SRC}|-(?!c)[a-z]|--${GIT_LONG_VAL_OPT}(?:=|[ \\t]+)${GIT_VALUE_SRC}|--(?!${GIT_LONG_VAL_OPT}(?:[= \\t]|$))[\\w-]+(?:=${GIT_VALUE_SRC})?)`;
-// Consume option prefixes once, even for non-pull commands.
 const PULL_MASK_RE = new RegExp(
 	`\\bgit(?:\\.exe)?(?:[ \\t]+${GIT_OPTION_SRC})*(?:[ \\t]+(pull)\\b)?|\\b(pull)(?=[ \\t]+(?:--?[\\w-]+|[\\w.-]+/|(?:origin|upstream)\\b))`,
 	"gi",

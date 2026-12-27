@@ -9280,9 +9280,15 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 			expect(
 				compileExecutionCharter({
 					objectiveId: "r44-pull-mid-bracket-neg",
-					prompt: "commit, git pull origin/main foo(bar-never commit)",
+					prompt: "commit, git pull origin/main foo(bar:never commit)",
 				}).git.commit,
 			).toBe(false);
+			const refspecNo = compileExecutionCharter({
+				objectiveId: "r44-refspec-no-deploy",
+				prompt: "do not push origin HEAD:no-deploy or deploy to staging",
+			});
+			expect(refspecNo.git.push).toBe(false);
+			expect(refspecNo.release.deploy_targets).toEqual([]);
 			expect(
 				compileExecutionCharter({
 					objectiveId: "r44-pull-backslash-redos",
