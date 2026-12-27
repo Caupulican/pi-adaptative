@@ -653,8 +653,10 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 		lanesEnded: Promise<void>,
 	): Promise<void> {
 		const { safely, track, trackRequired, finish } = createSessionShutdownTracker();
-		safely(() => this._extensionRunner.invalidate());
-		if (!this._preserveResourceLoaderOnDispose) {
+		if (this._preserveResourceLoaderOnDispose) {
+			safely(() => this._extensionRunner.retire());
+		} else {
+			safely(() => this._extensionRunner.invalidate());
 			trackRequired(async () => this._resourceLoader.dispose?.());
 		}
 		track(() =>

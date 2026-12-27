@@ -110,6 +110,14 @@ export function addedSuppressions(patch: string): AddedSuppression[] {
 	let inHunk = false;
 	let oldRem = 0;
 	let newRem = 0;
+	const enterHunk = (line: string): boolean => {
+		const hunk = HUNK_HEADER.exec(line);
+		if (!hunk) return false;
+		oldRem = hunk[1] === undefined ? 1 : Number.parseInt(hunk[1], 10);
+		newRem = hunk[2] === undefined ? 1 : Number.parseInt(hunk[2], 10);
+		inHunk = oldRem > 0 || newRem > 0;
+		return true;
+	};
 	for (const rawLine of patch.split("\n")) {
 		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
 		if (!inHunk) {
@@ -118,12 +126,7 @@ export function addedSuppressions(patch: string): AddedSuppression[] {
 				path = header ? header.to || header.from : "";
 				continue;
 			}
-			const hunk = HUNK_HEADER.exec(line);
-			if (hunk) {
-				oldRem = hunk[1] === undefined ? 1 : Number.parseInt(hunk[1], 10);
-				newRem = hunk[2] === undefined ? 1 : Number.parseInt(hunk[2], 10);
-				inHunk = oldRem > 0 || newRem > 0;
-			}
+			enterHunk(line);
 			continue;
 		}
 		if (line.startsWith("\\ No newline at end of file")) continue;
@@ -150,12 +153,7 @@ export function addedSuppressions(patch: string): AddedSuppression[] {
 			const header = parseDiffGitHeader(line);
 			path = header ? header.to || header.from : "";
 		} else {
-			const hunk = HUNK_HEADER.exec(line);
-			if (hunk) {
-				oldRem = hunk[1] === undefined ? 1 : Number.parseInt(hunk[1], 10);
-				newRem = hunk[2] === undefined ? 1 : Number.parseInt(hunk[2], 10);
-				inHunk = oldRem > 0 || newRem > 0;
-			}
+			enterHunk(line);
 		}
 	}
 	return found;

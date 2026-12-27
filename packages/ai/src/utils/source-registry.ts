@@ -30,11 +30,34 @@ export class SourceRegistry<T> {
 		this.bases.set(key, value);
 	}
 
-	set(key: string, value: T, sourceId?: string): void {
+	private forEachSourceLayer(
+		sourceId: string,
+		visit: (key: string, layers: Array<{ value: T; sourceId?: string }>, index: number) => void,
+	): void {
+		const keys = this.sourceKeys.get(sourceId);
+		if (!keys) return;
+		for (const key of keys) {
+			const layers = this.entries.get(key);
+			if (!layers) continue;
+			const index = layers.findIndex((entry) => entry.sourceId === sourceId);
+			if (index !== -1) visit(key, layers, index);
+		}
+	}
+
+	/** Capture the current layer index of every key owned by `sourceId`. */
+	snapshotSourcePositions(sourceId: string): Map<string, number> {
+		const positions = new Map<string, number>();
+		this.forEachSourceLayer(sourceId, (key, _layers, index) => positions.set(key, index));
+		return positions;
+	}
+
+	/** Insert or replace `sourceId`'s layer at `index` (or append when omitted) so rollback restores original precedence. */
+	setAt(key: string, value: T, sourceId?: string, index?: number): void {
 		const layers = this.entries.get(key) ?? [];
 		const previous = layers.findIndex((entry) => entry.sourceId === sourceId);
 		if (previous !== -1) layers.splice(previous, 1);
-		layers.push({ value, sourceId });
+		if (index === undefined) layers.push({ value, sourceId });
+		else layers.splice(Math.min(Math.max(0, index), layers.length), 0, { value, sourceId });
 		this.entries.set(key, layers);
 		let keys = this.sourceKeys.get(sourceId);
 		if (!keys) {
@@ -42,6 +65,10 @@ export class SourceRegistry<T> {
 			this.sourceKeys.set(sourceId, keys);
 		}
 		keys.add(key);
+	}
+
+	set(key: string, value: T, sourceId?: string): void {
+		this.setAt(key, value, sourceId);
 	}
 
 	values(): T[] {
@@ -65,15 +92,10 @@ export class SourceRegistry<T> {
 	}
 
 	removeSource(sourceId: string): void {
-		const keys = this.sourceKeys.get(sourceId);
-		if (!keys) return;
-		for (const key of keys) {
-			const layers = this.entries.get(key);
-			if (!layers) continue;
-			const index = layers.findIndex((entry) => entry.sourceId === sourceId);
-			if (index !== -1) layers.splice(index, 1);
+		this.forEachSourceLayer(sourceId, (key, layers, index) => {
+			layers.splice(index, 1);
 			if (layers.length === 0) this.entries.delete(key);
-		}
+		});
 		this.sourceKeys.delete(sourceId);
 	}
 }

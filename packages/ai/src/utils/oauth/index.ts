@@ -80,6 +80,20 @@ export function registerOAuthProvider(provider: OAuthProviderInterface, sourceId
 	oauthProviderRegistry.set(provider.id, provider, sourceId);
 }
 
+/** Snapshot the current layer indices for `sourceId` so rollback preserves global precedence. */
+export function snapshotOAuthProviderPositions(sourceId: string): Map<string, number> {
+	return oauthProviderRegistry.snapshotSourcePositions(sourceId);
+}
+
+/** Restore or register an OAuth provider at its previously captured layer index. */
+export function registerOAuthProviderAt(
+	provider: OAuthProviderInterface,
+	sourceId: string,
+	positions: ReadonlyMap<string, number>,
+): void {
+	oauthProviderRegistry.setAt(provider.id, provider, sourceId, positions.get(provider.id));
+}
+
 /** Retire one runtime owner's overrides without disturbing external registrations. */
 export function unregisterOAuthProviders(sourceId: string): void {
 	oauthProviderRegistry.removeSource(sourceId);

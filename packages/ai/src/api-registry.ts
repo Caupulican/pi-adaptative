@@ -29,6 +29,20 @@ export function registerApiProvider<TApi extends Api, TOptions extends StreamOpt
 	apiProviderRegistry.set(provider.api, wrapProvider(provider), sourceId);
 }
 
+/** Snapshot the current layer indices for `sourceId` so rollback preserves global precedence. */
+export function snapshotApiProviderPositions(sourceId: string): Map<string, number> {
+	return apiProviderRegistry.snapshotSourcePositions(sourceId);
+}
+
+/** Restore or register an API provider at its previously captured layer index. */
+export function registerApiProviderAt<TApi extends Api, TOptions extends StreamOptions>(
+	provider: ApiProvider<TApi, TOptions>,
+	sourceId: string,
+	positions: ReadonlyMap<string, number>,
+): void {
+	apiProviderRegistry.setAt(provider.api, wrapProvider(provider), sourceId, positions.get(provider.api));
+}
+
 /** Register the fallback provider below anonymous and named overrides. */
 export function registerBaseApiProvider<TApi extends Api, TOptions extends StreamOptions>(
 	provider: ApiProvider<TApi, TOptions>,

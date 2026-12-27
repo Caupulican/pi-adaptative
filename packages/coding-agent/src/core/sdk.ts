@@ -418,9 +418,11 @@ export async function openAgentSession(
 		// It releases an interrupted cleanup of the session, told once the session is built.
 		bundleLease = await acquireOpeningSessionLease(sessionManager, options.bundleLeaseRole ?? "session");
 		const loadResources = !resourceLoader || needsProfileReload;
-		const previousProviderNames =
+		const retiringProviders =
 			options.resourceLoader && needsProfileReload
-				? [...(resourceLoader?.getExtensions()?.runtime?.providerRegistrations?.keys() ?? [])]
+				? activationTx.captureRetiringProviders([
+						...(resourceLoader?.getExtensions()?.runtime?.providerRegistrations?.keys() ?? []),
+					])
 				: [];
 		if (!resourceLoader) {
 			ownedResourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });
@@ -438,9 +440,11 @@ export async function openAgentSession(
 		activationSignal?.throwIfAborted();
 		const initialExtensionsResult = resourceLoader.getExtensions();
 		const runtime = initialExtensionsResult?.runtime;
-		if (runtime && (previousProviderNames.length > 0 || runtime.pendingProviderRegistrations.length > 0)) {
+		if (runtime && !ownedResourceLoader) {
 			activationTx.captureRuntime(runtime);
-			activationTx.unregisterProviders(previousProviderNames);
+		}
+		if (runtime && (retiringProviders.length > 0 || runtime.pendingProviderRegistrations.length > 0)) {
+			activationTx.unregisterRetiringProviders(retiringProviders);
 			applyPendingProviders(
 				runtime,
 				initialExtensionsResult.extensions.filter((extension) =>
@@ -1054,20 +1058,28 @@ export async function openAgentSession(
 			activationSignal?.throwIfAborted();
 			await session.initializeMemory();
 			activationSignal?.throwIfAborted();
-			if (session.isDisposed) throw new Error("Session activation was cancelled before commit.");
+			if (session.isDisposed) throw new Error("Session activation was cancelled before handoff.");
 			const extensionsResult = resourceLoader.getExtensions();
-			if (didDeferredReload) {
-				await resourceLoader.commitReload?.();
-				didDeferredReload = false;
-			}
 			activationSignal?.throwIfAborted();
-			if (session.isDisposed) throw new Error("Session activation was cancelled during commit.");
-			// Single synchronous handoff point (no further awaits).
+			if (session.isDisposed) throw new Error("Session activation was cancelled before handoff.");
+			// Single synchronous handoff point: keep the previous generation recoverable until here.
 			activationWatcher?.disarm();
+			activationTx.commit();
 			if (options.backgroundInputStartup !== "host") session.startBackgroundInputs();
 			observeSessionCleanupRelease(session, sessionManager);
 			session.setPreserveResourceLoaderOnDispose(false);
 			activationCommitted = true;
+			if (didDeferredReload) {
+				try {
+					await resourceLoader.commitReload?.();
+				} catch (commitErr) {
+					diagnostics.push({
+						type: "warning",
+						message: `Deferred resource reload cleanup warning: ${commitErr instanceof Error ? commitErr.message : String(commitErr)}`,
+					});
+				}
+				didDeferredReload = false;
+			}
 			return {
 				session,
 				sessionManager,

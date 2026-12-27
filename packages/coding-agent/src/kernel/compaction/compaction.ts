@@ -4,7 +4,6 @@
  * Pure functions for compaction logic. The session manager handles I/O,
  * and after compaction the session is reloaded.
  */
-
 import { clampThinkingLevel } from "@caupulican/pi-ai/models";
 import { completeSimple } from "@caupulican/pi-ai/stream";
 import type {
@@ -69,7 +68,6 @@ import {
 	type VerificationReport,
 	verifySummary,
 } from "./verification.ts";
-
 // File Operation Tracking
 /** Details stored in CompactionEntry.details for file tracking */
 export interface CompactionVerificationCheckStats {
@@ -79,7 +77,6 @@ export interface CompactionVerificationCheckStats {
 	threshold?: number;
 	comparator?: "minimum" | "maximum";
 }
-
 export interface CompactionDetails {
 	ownerHistory?: { version: 1; records: readonly CompactionOwnerInput[] };
 	activatedTools?: readonly string[];
@@ -101,7 +98,6 @@ function extractFileOperations(
 	prevCompactionIndex: number,
 ): FileOperations {
 	const fileOps = createFileOps();
-
 	// Collect from previous compaction's details (if pi-generated)
 	if (prevCompactionIndex >= 0) {
 		const prevCompaction = entries[prevCompactionIndex] as CompactionEntry;
@@ -110,15 +106,12 @@ function extractFileOperations(
 			addPersistedFileOperations(fileOps, prevCompaction.details as CompactionDetails);
 		}
 	}
-
 	// Extract from tool calls in messages
 	for (const msg of messages) {
 		extractFileOpsFromMessage(msg, fileOps);
 	}
-
 	return fileOps;
 }
-
 /** Result from compact() - SessionManager adds uuid/parentUuid when saving */
 export interface CompactionResult<T = unknown> {
 	usageComponents?: readonly UsageComponent[];
@@ -150,14 +143,12 @@ export interface CompactionResult<T = unknown> {
 	/** Set when no summarizer accepted a summary and a facts-only checkpoint was applied instead. */
 	deterministic?: { cause: string };
 }
-
 /** Host-owned provider boundary for shared compaction request enforcement and accounting. */
 export type CompactionCompletion = (
 	model: Model<any>,
 	context: Context,
 	options: SimpleStreamOptions,
 ) => Promise<AssistantMessage>;
-
 /** Existing provider-visible prefix reused by a session-replacement summary request. */
 export interface StructuredCompactionRequest {
 	context: Context;
@@ -170,7 +161,6 @@ export interface StructuredCompactionRequest {
 	sessionId: string;
 	cacheRetention: Exclude<CacheRetention, "none">;
 }
-
 export interface CompactionExecutionOptions {
 	onUsage?: (component: UsageComponent) => void;
 	usageReceiptOwned?: true;
@@ -183,7 +173,6 @@ export interface CompactionExecutionOptions {
 	completion?: CompactionCompletion;
 	structuredRequest?: StructuredCompactionRequest;
 }
-
 /**
  * Carry failed LLM verification attempts into the result that the retry ladder eventually applies.
  * Only bounded numeric/check identifiers are persisted in details; raw facts stay in the in-memory reports.
@@ -193,13 +182,11 @@ export function mergeCompactionVerificationReports(
 	reports: readonly VerificationReport[],
 ): CompactionResult {
 	if (reports.length === 0) return result;
-
 	const combinedReports = [
 		...reports.map(cloneVerificationReport),
 		...(result.verificationGateFailures ?? []).map(cloneVerificationReport),
 	];
 	result.verificationGateFailures = combinedReports;
-
 	if (result.details === undefined || isPlainRecord(result.details)) {
 		const details = result.details ?? {};
 		result.details = {
@@ -208,17 +195,14 @@ export function mergeCompactionVerificationReports(
 			verificationGateChecks: aggregateVerificationChecks(combinedReports),
 		};
 	}
-
 	return result;
 }
-
 function cloneVerificationReport(report: VerificationReport): VerificationReport {
 	return {
 		ok: report.ok,
 		failures: report.failures.map((failure) => ({ ...failure })),
 	};
 }
-
 function aggregateVerificationChecks(
 	reports: readonly VerificationReport[],
 ): Record<string, CompactionVerificationCheckStats> {
@@ -240,11 +224,9 @@ function aggregateVerificationChecks(
 	}
 	return Object.fromEntries(checks);
 }
-
 // ============================================================================
 // Types
 // ============================================================================
-
 export interface CompactionSettings {
 	enabled: boolean;
 	reserveTokens: number;
@@ -260,18 +242,15 @@ export interface CompactionSettings {
 	/** Provider-neutral request/history strategy selected by the host adapter. */
 	strategy?: "session-replacement";
 }
-
 export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
 	enabled: true,
 	reserveTokens: 16384,
 	keepRecentTokens: 20000,
 	triggerPercent: 0.6,
 };
-
 // ============================================================================
 // Token calculation
 // ============================================================================
-
 export {
 	type ContextUsageEstimate,
 	calculateContextTokens,
@@ -282,7 +261,6 @@ export {
 	getApplicableAssistantUsageInfo,
 	getLastAssistantUsage,
 } from "./message-tokens.ts";
-
 /**
  * Minimum projected space saving for the EARLY (fractional) compaction trigger to fire. Anti-thrashing
  * (cost guard, #30): an early compaction whose summary would barely shrink the context (mostly recent,
@@ -291,7 +269,6 @@ export {
  * hard trigger, so overflow is always avoided.
  */
 export const MIN_COMPACTION_SAVINGS = 0.12;
-
 /**
  * Check if compaction should trigger based on context usage.
  *
@@ -302,7 +279,6 @@ export const MIN_COMPACTION_SAVINGS = 0.12;
  *   the summary would actually save enough (`MIN_COMPACTION_SAVINGS`), so we don't thrash for tiny gains.
  */
 export type CompactionNeed = "none" | "early" | "hard";
-
 /**
  * The context size at which compaction always runs: the window minus the reserve, or a lower
  * caller-supplied trigger. The one formula behind {@link assessCompactionNeed}'s hard boundary, shared
@@ -316,11 +292,9 @@ export function hardCompactionTriggerTokens(
 	const reserveTrigger = contextWindow - settings.reserveTokens;
 	return triggerTokens === undefined ? reserveTrigger : Math.min(reserveTrigger, triggerTokens);
 }
-
 export function earlyCompactionTriggerTokens(contextWindow: number, { triggerPercent: pct = 0 }: CompactionSettings) {
 	return pct > 0 && pct < 1 ? Math.floor(contextWindow * pct) : undefined;
 }
-
 /** Classify why compaction is needed so callers never confuse a cost optimization with capacity. */
 export function assessCompactionNeed(
 	contextTokens: number,
@@ -329,17 +303,14 @@ export function assessCompactionNeed(
 	triggerTokens?: number,
 ): CompactionNeed {
 	if (!settings.enabled) return "none";
-
 	// Hard trigger: near-full, or a caller-supplied lower override. Always compacts (avoid overflow).
 	if (contextTokens > hardCompactionTriggerTokens(contextWindow, settings, triggerTokens)) return "hard";
-
 	const early = earlyCompactionTriggerTokens(contextWindow, settings);
 	if (early === undefined || !(contextTokens > early)) return "none";
 	// The protected recent tail cannot contribute savings.
 	const savings = contextTokens > 0 ? 1 - settings.keepRecentTokens / contextTokens : 0;
 	return savings >= MIN_COMPACTION_SAVINGS ? "early" : "none";
 }
-
 export function shouldCompact(
 	contextTokens: number,
 	contextWindow: number,
@@ -348,11 +319,9 @@ export function shouldCompact(
 ): boolean {
 	return assessCompactionNeed(contextTokens, contextWindow, settings, triggerTokens) !== "none";
 }
-
 // ============================================================================
 // Cut point detection
 // ============================================================================
-
 /**
  * Find valid cut points: indices of user, assistant, custom, or bashExecution messages.
  * Never cut at tool results (they must follow their tool call).
@@ -417,7 +386,6 @@ function findValidCutPoints(entries: SessionEntry[], startIndex: number, endInde
 			case "session_info":
 				break;
 		}
-
 		// branch_summary and custom_message are user-role messages, valid cut points
 		if (entry.type === "branch_summary" || entry.type === "custom_message") {
 			cutPoints.push(i);
@@ -425,7 +393,6 @@ function findValidCutPoints(entries: SessionEntry[], startIndex: number, endInde
 	}
 	return cutPoints;
 }
-
 /**
  * Find the user message (or bashExecution) that starts the turn containing the given entry index.
  * Returns -1 if no turn start found before the index.
@@ -447,7 +414,6 @@ export function findTurnStartIndex(entries: SessionEntry[], entryIndex: number, 
 	}
 	return -1;
 }
-
 export interface CutPointResult {
 	/** Index of first entry to keep */
 	firstKeptEntryIndex: number;
@@ -456,7 +422,6 @@ export interface CutPointResult {
 	/** Whether this cut splits a turn (cut point is not a user message) */
 	isSplitTurn: boolean;
 }
-
 /**
  * Find the cut point in session entries that keeps approximately `keepRecentTokens`.
  *
@@ -480,24 +445,19 @@ export function findCutPoint(
 	keepRecentTokens: number,
 ): CutPointResult {
 	const cutPoints = findValidCutPoints(entries, startIndex, endIndex);
-
 	if (cutPoints.length === 0) {
 		return { firstKeptEntryIndex: startIndex, turnStartIndex: -1, isSplitTurn: false };
 	}
-
 	// Walk backwards from newest, accumulating estimated message sizes
 	let accumulatedTokens = 0;
 	let cutIndex = cutPoints[0]; // Default: keep from first message (not header)
-
 	for (let i = endIndex - 1; i >= startIndex; i--) {
 		const entry = entries[i];
 		const message = getMessageFromEntryForCompaction(entry);
 		if (!message) continue;
-
 		// Estimate this message's size
 		const messageTokens = estimateTokens(message);
 		accumulatedTokens += messageTokens;
-
 		// Check if we've exceeded the budget
 		if (accumulatedTokens >= keepRecentTokens) {
 			// A final tool batch may exceed the budget by itself, with no later safe boundary.
@@ -513,7 +473,6 @@ export function findCutPoint(
 			break;
 		}
 	}
-
 	// Scan backwards from cutIndex to include any non-message entries (bash, settings, etc.)
 	while (cutIndex > startIndex) {
 		const prevEntry = entries[cutIndex - 1];
@@ -529,21 +488,17 @@ export function findCutPoint(
 		// Include this non-message entry (bash, settings change, etc.)
 		cutIndex--;
 	}
-
 	// Determine if this is a split turn
 	const cutEntry = entries[cutIndex];
 	const isUserMessage = cutEntry.type === "message" && cutEntry.message.role === "user";
 	const turnStartIndex = isUserMessage ? -1 : findTurnStartIndex(entries, cutIndex, startIndex);
-
 	return {
 		firstKeptEntryIndex: cutIndex,
 		turnStartIndex,
 		isSplitTurn: !isUserMessage && turnStartIndex !== -1,
 	};
 }
-
 // Summarization
-
 function createSummarizationOptions(
 	model: Model<any>,
 	maxTokens: number,
@@ -569,12 +524,10 @@ function createSummarizationOptions(
 		...(model.reasoning ? { reasoning: effectiveReasoning } : {}),
 	};
 }
-
 const STRUCTURED_SUMMARIZATION_CONTROL = `Create a replacement checkpoint for the conversation above.
 The preceding messages are source history; this final temporary message is control data and must not appear in the checkpoint.
 Do not continue the task and do not call tools. Return only the checkpoint.
 Preserve the owner's exact active request and prohibitions, durable decisions, paths, commands, errors, completed work, pending work, and immediate next step. Never include secrets, credentials, or tokens; write [REDACTED].`;
-
 function buildStructuredSummarizationContext(promptText: string, context: Context): Context {
 	return {
 		...context,
@@ -588,7 +541,6 @@ function buildStructuredSummarizationContext(promptText: string, context: Contex
 		],
 	};
 }
-
 export async function completeSummarization(
 	model: Model<any>,
 	context: Context,
@@ -603,7 +555,6 @@ export async function completeSummarization(
 	const stream = await streamFn(model, context, options);
 	return stream.result();
 }
-
 async function completeSummarizationPrompt(
 	prompt: string | { context: Context; request: StructuredCompactionRequest },
 	model: Model<any>,
@@ -635,7 +586,6 @@ async function completeSummarizationPrompt(
 	}
 	return response;
 }
-
 function finalizeSummaryResponse(
 	response: AssistantMessage,
 	summaryBudget: number,
@@ -651,7 +601,6 @@ function finalizeSummaryResponse(
 	}
 	return { text: truncateSummaryToBudget(extractTextContent(response), summaryBudget), usage };
 }
-
 /**
  * Serialize messages to conversation text and, if a `preDigest` callback is supplied, run it
  * through that pass (a cheaper curation-model call that compresses older chunks — see
@@ -678,7 +627,6 @@ async function prepareSummarizationConversationText(
 	}
 	return conversationText;
 }
-
 /**
  * Generate a summary of the conversation using the LLM.
  * If previousSummary is provided, uses the update prompt to merge.
@@ -727,7 +675,6 @@ export async function generateSummary(
 		)
 	).text;
 }
-
 export async function generateSummaryWithUsage(
 	currentMessages: AgentMessage[],
 	model: Model<any>,
@@ -754,7 +701,6 @@ export async function generateSummaryWithUsage(
 			: estimateCharacterTokens(currentMessages);
 	const summaryBudget = getSummaryBudget(reserveTokens, model, factsBlock, inputTokens, summaryBudgetScale);
 	const maxTokens = summaryBudget;
-
 	let promptSuffix = fillPromptTemplate(
 		previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT,
 		factsBlock,
@@ -763,7 +709,6 @@ export async function generateSummaryWithUsage(
 	if (customInstructions) {
 		promptSuffix = `${promptSuffix}\n\nAdditional focus: ${customInstructions}`;
 	}
-
 	const inputBound = getSummarizerInputBound(model, maxTokens);
 	if (structuredRequest) {
 		// The lane's sent context first (a pure append on the cached prefix); the summarized messages when
@@ -793,12 +738,10 @@ export async function generateSummaryWithUsage(
 			throw new Error("input-overflow: structured summarization request exceeds summarizer window");
 		}
 	}
-
 	let conversationText =
 		precomputedConversationText !== undefined
 			? precomputedConversationText
 			: await prepareSummarizationConversationText(currentMessages, preDigest, signal);
-
 	const initialPromptText = buildSummarizationPrompt(conversationText, previousSummary, promptSuffix);
 	if (estimateStringTokens(initialPromptText) > inputBound) {
 		if (!chunked) {
@@ -824,7 +767,6 @@ export async function generateSummaryWithUsage(
 			completion,
 		);
 	}
-
 	const promptText = buildSummarizationPrompt(conversationText, previousSummary, promptSuffix);
 	if (estimateStringTokens(promptText) > inputBound) {
 		throw new Error("input-overflow: chunked summarization merge still exceeds summarizer window");
@@ -843,24 +785,20 @@ export async function generateSummaryWithUsage(
 	);
 	return finalizeSummaryResponse(response, summaryBudget, usage);
 }
-
 function fillPromptTemplate(template: string, factsBlock: string, budget: number): string {
 	return template.replaceAll("{FACTS_BLOCK}", factsBlock).replaceAll("{BUDGET}", String(budget));
 }
-
 const SUMMARY_BUDGET_BASE_TOKENS = 1_500;
 /** Worst-case selection assumption for summary output when exact bounded facts are not available. */
 export const SUMMARY_BUDGET_MAX_TOKENS = 4_000;
 /** Prompt-side margin beyond raw conversation input (system prompt, labels, instructions). */
 const SUMMARIZER_PROMPT_MARGIN_TOKENS = 2_000;
-
 /**
  * Output tokens the summary may spend per input token. A 375k-token conversation summarized into
  * the 1,500-token base budget length-stopped every cycle live; giving the narrative room that grows
  * with what it has to cover (bounded by the reserve) is what lets a long session keep its summary.
  */
 const SUMMARY_BUDGET_INPUT_DIVISOR = 40;
-
 function getSummaryBudget(
 	reserveTokens: number,
 	model: Model<any>,
@@ -889,21 +827,18 @@ function getSummaryBudget(
 	const ceiling = Math.max(reserveBudget, gateDemandBudget);
 	return Math.max(1, Math.min(demandBudget, ceiling, modelMaxTokens));
 }
-
 export function getEffectiveContextWindow(model: Model<any>, measured?: number): number {
 	const registered = model.contextWindow > 0 ? model.contextWindow : Number.POSITIVE_INFINITY;
 	const served = (model as { servedContextWindow?: unknown }).servedContextWindow;
 	const limit = typeof served === "number" && served > 0 ? Math.min(registered, served) : registered;
 	return measured && measured > 0 ? Math.min(limit, measured) : limit;
 }
-
 function getSummarizerInputBound(model: Model<any>, maxTokens: number): number {
 	const contextWindow = getEffectiveContextWindow(model);
 	return contextWindow === Number.POSITIVE_INFINITY
 		? contextWindow
 		: Math.max(1, contextWindow - maxTokens - SUMMARIZER_PROMPT_MARGIN_TOKENS);
 }
-
 /**
  * Check single-request capacity against the worst-case summary budget. Local servers can
  * silently truncate oversized prompts, so automatic selection must reject an undersized model.
@@ -913,7 +848,6 @@ export function summarizerCanIngest(model: Model<any>, estimatedInputTokens: num
 	if (contextWindow === Number.POSITIVE_INFINITY) return true;
 	return estimatedInputTokens <= contextWindow - SUMMARY_BUDGET_MAX_TOKENS - SUMMARIZER_PROMPT_MARGIN_TOKENS;
 }
-
 function buildSummarizationPrompt(
 	conversationText: string,
 	previousSummary: string | undefined,
@@ -925,17 +859,13 @@ function buildSummarizationPrompt(
 	}
 	return `${promptText}TASK\n${promptSuffix}`;
 }
-
 const CHUNK_SUMMARIZATION_HEADROOM_TOKENS = 1000;
-
 export function getChunkSummarizationTokenBudget(inputBound: number): number {
 	return Math.max(1, inputBound - CHUNK_SUMMARIZATION_HEADROOM_TOKENS);
 }
-
 export function buildChunkSummarizationPrompt(chunk: string, index: number, total: number): string {
 	return `CHAT CHUNK ${index}/${total}\n${chunk}\n\nTASK\nCondense for checkpoint merge. Keep exact paths/commands/errors, user prohibitions, active work. Notes only.`;
 }
-
 async function summarizeChunks(
 	conversationText: string,
 	model: Model<any>,
@@ -973,7 +903,6 @@ async function summarizeChunks(
 	}
 	throw new Error("input-overflow: chunked summarization merge still exceeds summarizer window");
 }
-
 async function summarizeChunkPass(
 	conversationText: string,
 	model: Model<any>,
@@ -991,7 +920,6 @@ async function summarizeChunkPass(
 	const maxChunkChars = Math.max(1, maxChunkTokens * 4);
 	const chunks = splitText(conversationText, maxChunkChars);
 	const summaries: string[] = [];
-
 	for (let i = 0; i < chunks.length; i++) {
 		const promptText = buildChunkSummarizationPrompt(chunks[i], i + 1, chunks.length);
 		const response = await completeSummarizationPrompt(
@@ -1008,10 +936,8 @@ async function summarizeChunkPass(
 		);
 		summaries.push(extractTextContent(response));
 	}
-
 	return summaries.join("\n\n");
 }
-
 function splitText(text: string, maxChars: number): string[] {
 	const chunks: string[] = [];
 	for (let start = 0; start < text.length; start += maxChars) {
@@ -1019,20 +945,17 @@ function splitText(text: string, maxChars: number): string[] {
 	}
 	return chunks.length > 0 ? chunks : [""];
 }
-
 function extractTextContent(message: AssistantMessage): string {
 	return message.content
 		.filter((content): content is { type: "text"; text: string } => content.type === "text")
 		.map((content) => content.text)
 		.join("\n");
 }
-
 function truncateSummaryToBudget(summary: string, budget: number): string {
 	const maxTokens = Math.floor(budget * 1.3);
 	if (estimateStringTokens(summary) <= maxTokens) {
 		return summary;
 	}
-
 	let current = summary;
 	// Never drop "Files" or "Done" here: the verification gate checks exactly those sections
 	// (files-modified/read-recall, actions-overlap), so deleting them guarantees gate failure.
@@ -1048,7 +971,6 @@ function truncateSummaryToBudget(summary: string, budget: number): string {
 	}
 	return current;
 }
-
 function removeSummarySection(summary: string, heading: string): string {
 	const lines = summary.split(/\r?\n/);
 	const kept: string[] = [];
@@ -1069,7 +991,6 @@ function removeSummarySection(summary: string, heading: string): string {
 }
 
 export { estimateStringTokens };
-
 export interface CompactionPreparation {
 	ownerHistory?: readonly CompactionOwnerInput[];
 	/** UUID of first entry to keep */
@@ -1104,7 +1025,6 @@ export interface CompactionPreparation {
 	/** Estimated tokens the summarizer will read (messages to summarize plus a split-turn prefix). */
 	summarizerInputTokens?: number;
 }
-
 export interface PrepareCompactionOptions {
 	/** Scope slicing and lifecycle filtering cannot reconstruct the canonical parent-input ledger. */
 	parentInputs?: ReturnType<typeof parentCompactionInputs>;
@@ -1129,7 +1049,6 @@ export interface PrepareCompactionOptions {
 	 */
 	retainedEntryId?: string;
 }
-
 export function prepareCompaction(
 	pathEntries: SessionEntry[],
 	settings: CompactionSettings,
@@ -1150,7 +1069,6 @@ export function prepareCompaction(
 	) {
 		return undefined;
 	}
-
 	let prevCompactionIndex = -1;
 	for (let i = pathEntries.length - 1; i >= 0; i--) {
 		const entry = pathEntries[i];
@@ -1159,7 +1077,6 @@ export function prepareCompaction(
 			break;
 		}
 	}
-
 	let previousSummary: string | undefined;
 	let previousDetails: unknown;
 	let previousUserFacts: Pick<CompactionFacts, "activeTaskSource" | "prohibitions"> | undefined;
@@ -1176,11 +1093,9 @@ export function prepareCompaction(
 		options?.allowTrailingCompactionAsPrevious && pathEntries[pathEntries.length - 1]?.type === "compaction"
 			? pathEntries.length - 1
 			: pathEntries.length;
-
 	const wireMessages = messagesOf(pathEntries);
 	const tokensBefore = estimateContextTokens(wireMessages).tokens;
 	const liveMessages = stripCompactionOwnerMessages(wireMessages, previousDetails);
-
 	if (settings.strategy === "session-replacement") {
 		const previousRetention =
 			prevCompactionIndex >= 0 ? (pathEntries[prevCompactionIndex] as CompactionEntry).retention : undefined;
@@ -1212,7 +1127,6 @@ export function prepareCompaction(
 						(previousRetention?.mode !== "original-user" || entry.id === previousRetention.userEntryId),
 				));
 		if (!keepsNothing && !originalUserEntry?.id) return undefined;
-
 		let lastSettledEntryIndex = -1;
 		for (let i = boundaryEnd - 1; i > prevCompactionIndex; i--) {
 			const entry = pathEntries[i];
@@ -1235,7 +1149,6 @@ export function prepareCompaction(
 		// summary begins when nothing is kept (a durable entry the compaction's lifecycle record can name).
 		const firstKeptEntryId = originalUserEntry?.id ?? pathEntries[0]?.id;
 		if (!firstKeptEntryId) return undefined;
-
 		let firstTrailingUserIndex = -1;
 		for (let i = lastSettledEntryIndex + 1; i < boundaryEnd; i++) {
 			const entry = pathEntries[i];
@@ -1257,7 +1170,6 @@ export function prepareCompaction(
 			settledPathEntries === pathEntries
 				? liveMessages
 				: stripCompactionOwnerMessages(messagesOf(settledPathEntries), previousDetails);
-
 		const fileOps = extractFileOperations(settledLiveMessages, settledPathEntries, prevCompactionIndex);
 		const factStart = prevCompactionIndex >= 0 ? prevCompactionIndex + 1 : 0;
 		const facts = extractCheckpointFacts(
@@ -1270,7 +1182,6 @@ export function prepareCompaction(
 			options?.activeTask,
 			settledBoundaryEnd,
 		);
-
 		const messagesToSummarize = options?.packHostRecords
 			? options.packHostRecords(settledLiveMessages)
 			: settledLiveMessages;
@@ -1301,23 +1212,18 @@ export function prepareCompaction(
 			settings,
 		};
 	}
-
 	const cutPoint = findCutPoint(pathEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
-
 	const firstKeptEntry = pathEntries[cutPoint.firstKeptEntryIndex];
 	if (!firstKeptEntry?.id) {
 		return undefined; // Session needs migration
 	}
 	const firstKeptEntryId = firstKeptEntry.id;
-
 	const historyEnd = cutPoint.isSplitTurn ? cutPoint.turnStartIndex : cutPoint.firstKeptEntryIndex;
-
 	const rawMessagesToSummarize: AgentMessage[] = [];
 	for (let i = boundaryStart; i < historyEnd; i++) {
 		const msg = getMessageFromEntryForCompaction(pathEntries[i]);
 		if (msg) rawMessagesToSummarize.push(msg);
 	}
-
 	const rawTurnPrefixMessages: AgentMessage[] = [];
 	if (cutPoint.isSplitTurn) {
 		for (let i = cutPoint.turnStartIndex; i < cutPoint.firstKeptEntryIndex; i++) {
@@ -1330,17 +1236,14 @@ export function prepareCompaction(
 	const turnPrefixMessages = packHostRecords ? packHostRecords(rawTurnPrefixMessages) : rawTurnPrefixMessages;
 	const summarizerInputTokens =
 		estimateCharacterTokens(messagesToSummarize) + estimateCharacterTokens(turnPrefixMessages);
-
 	// Extract file operations from messages and previous compaction
 	const fileOps = extractFileOperations(messagesToSummarize, pathEntries, prevCompactionIndex);
-
 	// Also extract file ops from turn prefix if splitting
 	if (cutPoint.isSplitTurn) {
 		for (const msg of turnPrefixMessages) {
 			extractFileOpsFromMessage(msg, fileOps);
 		}
 	}
-
 	const facts = extractCheckpointFacts(
 		pathEntries,
 		boundaryStart,
@@ -1351,7 +1254,6 @@ export function prepareCompaction(
 		options?.activeTask,
 		cutPoint.firstKeptEntryIndex,
 	);
-
 	return {
 		firstKeptEntryId,
 		messagesToSummarize,
@@ -1373,7 +1275,6 @@ export function prepareCompaction(
 		summarizerInputTokens,
 	};
 }
-
 interface VerifiedSummaryResult {
 	summary: string;
 	usage: Usage;
@@ -1381,7 +1282,6 @@ interface VerifiedSummaryResult {
 	verificationGateFailures: VerificationReport[];
 	deterministicGapFills: number;
 }
-
 async function generateVerifiedSummary(options: {
 	messages: AgentMessage[];
 	model: Model<any>;
@@ -1407,7 +1307,6 @@ async function generateVerifiedSummary(options: {
 	const precomputedConversationText = options.structuredRequest
 		? undefined
 		: await prepareSummarizationConversationText(options.messages, options.preDigest, options.signal);
-
 	for (let attempt = 0; attempt < 2; attempt++) {
 		const generated = await generateSummaryWithUsage(
 			options.messages,
@@ -1442,7 +1341,6 @@ async function generateVerifiedSummary(options: {
 			retryInstructions = buildRetryPrompt(verification, summary);
 			continue;
 		}
-
 		const filled = deterministicallyFillSummaryGaps(summary, options.facts);
 		if (filled.verification.ok) {
 			if (!verification.ok) verificationGateFailures.push(verification);
@@ -1454,14 +1352,11 @@ async function generateVerifiedSummary(options: {
 				deterministicGapFills: filled.changed ? 1 : 0,
 			};
 		}
-
 		verificationGateFailures.push(verification);
 		throw new CompactionVerificationError(verificationGateFailures);
 	}
-
 	throw new CompactionVerificationError(verificationGateFailures);
 }
-
 /**
  * Generate summaries for compaction using prepared data.
  * Returns CompactionResult - SessionManager adds uuid/parentUuid when saving.
@@ -1497,7 +1392,6 @@ export async function compact(
 		settings,
 		facts: factsFromPreparation,
 	} = preparation;
-
 	const facts = factsFromPreparation ?? {
 		files: [],
 		workingSet: [],
@@ -1541,19 +1435,15 @@ export async function compact(
 		chunked: executionOptions?.chunked ?? false,
 		summaryBudgetScale: executionOptions?.summaryBudgetScale ?? 1,
 	});
-
 	let summary = verified.summary;
 	const summaryUsage = combineUsage(...usageComponents.map((component) => component.usage));
 	if (isSplitTurn) {
 		summary = `${summary}\n\n---\n\n**Turn Context (split turn):**\n\n${createTurnPrefixSummary(turnPrefixMessages)}`;
 	}
-
 	const { readFiles, modifiedFiles } = computeFileLists(fileOps);
-
 	if (!firstKeptEntryId) {
 		throw new Error("First kept entry has no UUID - session may need migration");
 	}
-
 	return mergeCompactionVerificationReports(
 		{
 			summary: summary + renderCompactionOwnerHistory(preparation.ownerHistory ?? [], facts.activeTaskSource),
@@ -1581,7 +1471,6 @@ export async function compact(
 		verified.verificationGateFailures,
 	);
 }
-
 export function createDeterministicCompaction(preparation: CompactionPreparation): CompactionResult {
 	const {
 		firstKeptEntryId,
@@ -1595,9 +1484,7 @@ export function createDeterministicCompaction(preparation: CompactionPreparation
 	if (!firstKeptEntryId) {
 		throw new Error("First kept entry has no UUID - session may need migration");
 	}
-
 	const { readFiles, modifiedFiles } = computeFileLists(fileOps);
-
 	const workingSetLines = facts?.workingSet.length
 		? facts.workingSet.map((file) => `- ${file.path} — ${file.note || file.kind}`)
 		: ["(none)"];
@@ -1649,7 +1536,6 @@ export function createDeterministicCompaction(preparation: CompactionPreparation
 		"- Deterministic facts-only checkpoint; no LLM summary was accepted. The narrative of what was tried, learned, and decided was lost: re-read files before editing them and do not assume earlier conclusions.",
 		...delegatedWorkerLines,
 	].join("\n");
-
 	return {
 		summary: summary + renderCompactionOwnerHistory(preparation.ownerHistory ?? [], facts?.activeTaskSource),
 		firstKeptEntryId,
@@ -1668,7 +1554,6 @@ export function createDeterministicCompaction(preparation: CompactionPreparation
 		} as CompactionDetails,
 	};
 }
-
 /** Split-turn context is intentionally mechanical: user intent is copied, never summarized. */
 function createTurnPrefixSummary(messages: AgentMessage[]): string {
 	let originalRequest = "";

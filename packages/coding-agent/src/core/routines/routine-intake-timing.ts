@@ -301,7 +301,6 @@ export function statesIntakeTiming(owner: OwnerWords): boolean {
 			readsGithub(language, owner.text, tokens, everywhere),
 	);
 }
-
 /** An enclosed task is usable only when a windowed interval leaves actual work words in it. */
 export function enclosedIntakeInstructionHasWork(owner: OwnerWords, instruction: IntakeTextSpan): boolean {
 	const tokens = tokenize(owner);
@@ -738,7 +737,6 @@ function watchLifetime(
 	if (next && (standing || until)) return { refused: exactReason(when) };
 	return until ? "until" : standing ? "standing" : "next";
 }
-
 /** How the owner reads each GitHub kind in a cadence. */
 const GITHUB_KIND_NAMES: Readonly<Record<GithubThreadEventKind, string>> = {
 	"pull-request-comment": "a pull request comment",
@@ -749,7 +747,6 @@ const GITHUB_KIND_NAMES: Readonly<Record<GithubThreadEventKind, string>> = {
 	"pull-request-merged": "a merge",
 	"pull-request-closed": "a close without merge",
 };
-
 /**
  * A GitHub watch: its kinds from the occurrence words of its excerpt, its pull request, branch and authors only from
  * what the owner typed (`#12`, `PR 12`, `branch name`, `@login`), and "my PR" as the signed-in login's own pull
@@ -844,7 +841,6 @@ function compileGithub(
 			: [],
 	);
 }
-
 function compileCalendar(
 	reading: Reading,
 	timing: Exclude<IntakeTiming, { kind: "event" | "github" }>,
@@ -954,7 +950,6 @@ function compileCalendar(
 		when,
 	);
 }
-
 /**
  * Cron has no last-day rule, so a day the month may lack is compiled as stated and the months without a run are said
  * in the cadence; "the last day of the month" refuses.
@@ -964,7 +959,6 @@ const SHORT_MONTHS: Readonly<Record<number, string>> = {
 	30: ", with no run in February",
 	31: ", with no run in February, April, June, September and November",
 };
-
 /**
  * A request meant only until something happens gets the owner's words for that end and a 14-day bound; a one-time CI
  * watch stops after its run or after 14 days. The host cannot watch an end stated in words: the routine keeps them and
@@ -1009,7 +1003,6 @@ function withLifetime(
 	);
 	return "refused" in watch ? watch : { ...watch, endCondition };
 }
-
 /** A standing request omits `lasts`; a one-time calendar request may also say next_time_only. */
 function lifetimeMatches(lifetime: Lifetime, lasts: IntakeLifetime | undefined): boolean {
 	switch (lifetime) {
@@ -1023,7 +1016,6 @@ function lifetimeMatches(lifetime: Lifetime, lasts: IntakeLifetime | undefined):
 			return lasts !== "until_condition";
 	}
 }
-
 function compiled(
 	schedule: RoutineScheduleInput,
 	cadence: string,
@@ -1039,51 +1031,38 @@ function compiled(
 		return { refused: exactReason(when) };
 	}
 }
-
 function sameMembers(left: readonly string[], right: readonly string[]): boolean {
 	return new Set(left).size === right.length && left.every((item) => right.includes(item));
 }
-
 // ---------------------------------------------------------------------------------------------------------------
 // Refusal reasons: the owner's notice reads "Could not schedule what reads as a request: <reason> - <instruction>".
-
 const LENGTH_REASON = "its schedule cannot be described within the kept length";
-
 /** The owner's words, whitespace-collapsed, without NUL and cut to {@link MAX_QUOTED_CHARS}, in quotes. */
 function quoted(words: string): string {
 	const plain = words.replace(/\0/gu, "").replace(/\s+/gu, " ").trim();
 	return `"${plain.length <= MAX_QUOTED_CHARS ? plain : `${plain.slice(0, MAX_QUOTED_CHARS - 1).trimEnd()}…`}"`;
 }
-
 function placeReason(words: string): string {
 	return `the host cannot place ${quoted(words)} in a schedule`;
 }
-
 function exactReason(words: string): string {
 	return `the host cannot schedule ${quoted(words)} exactly`;
 }
-
 function differsReason(when: string): string {
 	return `the host reads ${quoted(when)} differently from the proposed timing`;
 }
-
 function tokenWords(text: string, tokens: readonly Token[]): string {
 	return tokens.map((token) => text.slice(token.start, token.end)).join(" ");
 }
-
 function spanText(text: string, tokens: readonly Token[], span: TokenSpan): string {
 	return text.slice(tokens[span.first]!.start, tokens[span.last - 1]!.end);
 }
-
 function constructWords(text: string, tokens: readonly Token[], construct: Construct): string {
 	return spanText(text, tokens, { first: construct.start, last: construct.end });
 }
-
 // ---------------------------------------------------------------------------------------------------------------
 // Tokens
-
 type TokenKind = "word" | "number" | "clock" | "hclock" | "decimal" | "foreign";
-
 interface Token {
 	readonly kind: TokenKind;
 	/** Folded text: accents removed and lowercase; `a.m` and `p.m` read as `am` and `pm`. */
@@ -1101,13 +1080,11 @@ interface Token {
 	/** The original word is two or more capital letters ("EST"). */
 	readonly upper: boolean;
 }
-
 /** Token indices, end exclusive. */
 interface TokenSpan {
 	readonly first: number;
 	readonly last: number;
 }
-
 /**
  * `9:30` clock, `9h`/`9h30` clock (an interval after an interval marker), decimals, ASCII digit runs, other digit runs
  * (never read, always timing), `a.m`/`p.m` (ending at the `m`: the period after it is the meridiem's), and letter
@@ -1126,7 +1103,6 @@ const TOKEN_KINDS: readonly (TokenKind | undefined)[] = [
 	"word",
 ];
 const SENTENCE_END = /[.!?;\n]/u;
-
 /** Folds per code point (NFD, marks removed, lowercase) and keeps each folded character's original offsets. */
 function fold(text: string, shown?: Uint8Array): { text: string; starts: number[]; ends: number[] } {
 	let folded = "";
@@ -1144,7 +1120,6 @@ function fold(text: string, shown?: Uint8Array): { text: string; starts: number[
 	}
 	return { text: folded, starts, ends };
 }
-
 /** The owner's stated words as tokens; shown text (pasted, quoted, code) is removed and ends a run. */
 function tokenize(owner: OwnerWords): Token[] {
 	const text = owner.text;
@@ -1188,11 +1163,9 @@ function tokenize(owner: OwnerWords): Token[] {
 	}
 	return tokens;
 }
-
 function foldedWords(text: string): string[] {
 	return [...fold(text).text.matchAll(TOKEN_PATTERN)].map((match) => (match[6] ? `${match[6]}m` : match[0]));
 }
-
 /** The tokens wholly inside the excerpt; an excerpt edge that cuts a token ("9 hours" inside "19 hours") refuses. */
 function excerptSpan(tokens: readonly Token[], excerpt: IntakeTextSpan): TokenSpan | undefined {
 	let first = -1;
@@ -1210,14 +1183,12 @@ function excerptSpan(tokens: readonly Token[], excerpt: IntakeTextSpan): TokenSp
 	}
 	return first < 0 ? undefined : { first, last };
 }
-
 function spanHas(tokens: readonly Token[], span: TokenSpan, phrase: string): boolean {
 	const parts = phrase.split(" ");
 	for (let index = span.first; index + parts.length <= span.last; index++)
 		if (parts.every((part, offset) => tokens[index + offset]!.text === part)) return true;
 	return false;
 }
-
 /** The end of the longest listed phrase at `index` whose tokens lie before `end` and in no construct. */
 function freePhrase(
 	tokens: readonly Token[],
@@ -1235,7 +1206,6 @@ function freePhrase(
 	}
 	return best;
 }
-
 /** A CI subject and an outcome word of one language, within the span. */
 function readsCi(language: Language, tokens: readonly Token[], span: TokenSpan): boolean {
 	return (
@@ -1243,10 +1213,8 @@ function readsCi(language: Language, tokens: readonly Token[], span: TokenSpan):
 		Object.values(language.outcomes).some((phrases) => phrases.some((phrase) => spanHas(tokens, span, phrase)))
 	);
 }
-
 const eventVocabularies = new Map<Language, readonly string[]>();
 const githubVocabularies = new Map<Language, readonly string[]>();
-
 /**
  * Watch fillers, subjects, outcomes or occurrences, and lifetime words outside constructs and typed names.
  * Each source keeps its own vocabulary, so a CI excerpt cannot borrow GitHub words or vice versa.
@@ -1274,10 +1242,8 @@ function watchVocabulary(language: Language, watch: "ci" | "github"): readonly s
 	}
 	return vocabulary;
 }
-
 const githubWordSets = new Map<Language, ReadonlySet<string>>();
 const eventWordSets = new Map<Language, ReadonlySet<string>>();
-
 /** The single words that carry a watch of either source, for stray and modifier sentences. */
 function watchWordsOf(language: Language, watch: "ci" | "github"): ReadonlySet<string> {
 	const cache = watch === "ci" ? eventWordSets : githubWordSets;
@@ -1295,7 +1261,6 @@ function watchWordsOf(language: Language, watch: "ci" | "github"): ReadonlySet<s
 	}
 	return words;
 }
-
 /**
  * A GitHub subject (a pull request or issue word, a typed `#12` or `@login`) together with an occurrence word of one language,
  * within the span: a lone common word ("merged", "review") never buys an extraction.
@@ -1312,16 +1277,13 @@ function readsGithub(language: Language, text: string, tokens: readonly Token[],
 			);
 	return subject && language.githubKinds.some(([phrase]) => spanHas(tokens, span, phrase));
 }
-
 // ---------------------------------------------------------------------------------------------------------------
 // Constructs
-
 type DateRef =
 	| { readonly kind: "today" }
 	| { readonly kind: "tomorrow" }
 	| { readonly kind: "weekday"; readonly day: number }
 	| { readonly kind: "day"; readonly day: number; readonly month?: number };
-
 interface ClockValue {
 	readonly type: "clock";
 	readonly hour: number;
@@ -1334,7 +1296,6 @@ interface ClockValue {
 	/** First token of the stated time itself, after any marker such as "at". */
 	readonly core: number;
 }
-
 type ConstructValue =
 	| { readonly type: "refusal" }
 	/** `marked`: named as a zone ("UTC", "Lisbon time", "hora de Lisboa"), not a bare city. */
@@ -1355,15 +1316,11 @@ type ConstructValue =
 	| { readonly type: "part"; readonly part: PartOfDay; readonly recurring: boolean }
 	| ClockValue
 	| { readonly type: "date"; readonly date: DateRef };
-
 /** A recognized construct over token indices `[start, end)`. */
 type Construct = ConstructValue & { readonly start: number; readonly end: number };
-
 type Hit = readonly [end: number, value: ConstructValue];
 type ConstructReader = (reader: TokenReader, index: number) => Hit | undefined;
-
 const REFUSAL: ConstructValue = { type: "refusal" };
-
 /** Construct types that state a schedule on their own or with others; each successful compile derives from one. */
 const SCHEDULE_TYPES: ReadonlySet<ConstructValue["type"]> = new Set([
 	"interval",
@@ -1377,28 +1334,23 @@ const SCHEDULE_TYPES: ReadonlySet<ConstructValue["type"]> = new Set([
 	"todayPart",
 	"date",
 ]);
-
 /** Reads one run of tokens with one language's tables. */
 class TokenReader {
 	readonly tokens: readonly Token[];
 	readonly end: number;
 	readonly language: Language;
-
 	constructor(tokens: readonly Token[], end: number, language: Language) {
 		this.tokens = tokens;
 		this.end = end;
 		this.language = language;
 	}
-
 	token(index: number): Token | undefined {
 		return index < this.end ? this.tokens[index] : undefined;
 	}
-
 	word(index: number): string | undefined {
 		const token = this.token(index);
 		return token?.kind === "word" ? token.text : undefined;
 	}
-
 	/** End of the longest listed phrase starting at `index`. */
 	phrase(index: number, phrases: readonly string[]): number | undefined {
 		let best: number | undefined;
@@ -1409,19 +1361,16 @@ class TokenReader {
 		}
 		return best;
 	}
-
 	/** The longest listed phrase starting at `index`, with its value. */
 	entry<T>(index: number, entries: readonly (readonly [string, T])[]): readonly [number, T] | undefined {
 		return longestEntry(this.tokens, index, this.end, entries);
 	}
-
 	/** Skips up to two listed connector words. */
 	skip(index: number, words: readonly string[]): number {
 		let at = index;
 		while (at < index + 2 && words.includes(this.word(at) ?? "")) at++;
 		return at;
 	}
-
 	/** Skips up to two listed phrases. */
 	skipPhrases(index: number, phrases: readonly string[]): number {
 		let at = index;
@@ -1432,7 +1381,6 @@ class TokenReader {
 		}
 		return at;
 	}
-
 	/** Digits, or this language's number words, with a tens word joined to a unit word ("twenty five", "vinte e um"). */
 	number(index: number): readonly [number, number] | undefined {
 		const token = this.token(index);
@@ -1446,7 +1394,6 @@ class TokenReader {
 		}
 		return [index + 1, value];
 	}
-
 	/** A day number written as an ordinal: "15th", "1º". */
 	ordinalDay(index: number): readonly [number, number] | undefined {
 		const token = this.token(index);
@@ -1462,7 +1409,6 @@ class TokenReader {
 		return day >= 1 && day <= 31 ? [index + 2, day] : undefined;
 	}
 }
-
 function parseTokens(tokens: readonly Token[], language: Language): Construct[] {
 	const constructs: Construct[] = [];
 	for (let runStart = 0; runStart < tokens.length; ) {
@@ -1482,7 +1428,6 @@ function parseTokens(tokens: readonly Token[], language: Language): Construct[] 
 	}
 	return constructs;
 }
-
 function readConstruct(reader: TokenReader, index: number, readers: readonly ConstructReader[]): Hit | undefined {
 	for (const read of readers) {
 		const hit = read(reader, index);
@@ -1490,20 +1435,17 @@ function readConstruct(reader: TokenReader, index: number, readers: readonly Con
 	}
 	return undefined;
 }
-
 function phraseReader(pick: (language: Language) => readonly string[], value: ConstructValue): ConstructReader {
 	return (reader, index) => {
 		const end = reader.phrase(index, pick(reader.language));
 		return end === undefined ? undefined : [end, value];
 	};
 }
-
 function intervalOf(minutes: number): ConstructValue {
 	return minutes % 60 === 0
 		? { type: "interval", every: minutes / 60, unit: "hour" }
 		: { type: "interval", every: minutes, unit: "minute" };
 }
-
 /**
  * UTC/GMT, "<city> time", "hora de <city>", or a bare city: the zone must then be the model's. A city that is also an
  * ordinary word ("Christmas", "Lima") counts only capitalized and marked as a zone. A UTC offset, a zone abbreviation
@@ -1538,9 +1480,7 @@ function readZone(reader: TokenReader, index: number): Hit | undefined {
 	const after = language.zoneWords.includes(word) ? reader.phrase(index + 1, language.zoneAfter) : undefined;
 	return after === undefined ? undefined : [after, REFUSAL];
 }
-
 let cityZoneTable: ReadonlyMap<string, string> | undefined;
-
 function cityZones(): ReadonlyMap<string, string> {
 	if (!cityZoneTable) {
 		const table = new Map<string, string>();
@@ -1553,7 +1493,6 @@ function cityZones(): ReadonlyMap<string, string> {
 	}
 	return cityZoneTable;
 }
-
 function readCity(
 	reader: TokenReader,
 	index: number,
@@ -1567,7 +1506,6 @@ function readCity(
 	}
 	return undefined;
 }
-
 /** Portuguese "de 2 em 2 horas": an interval when both numbers agree, else a refusal. */
 function readStepInterval(reader: TokenReader, index: number): Hit | undefined {
 	const language = reader.language;
@@ -1584,7 +1522,6 @@ function readStepInterval(reader: TokenReader, index: number): Hit | undefined {
 		unit === null || every !== second[1] || every < 1 || every > 10_000 ? REFUSAL : { type: "interval", every, unit },
 	];
 }
-
 /** "every time", "whenever" (standing) or "the next time" (one-time) before a CI condition. */
 function readEvent(reader: TokenReader, index: number): Hit | undefined {
 	const standing = reader.phrase(index, reader.language.eventStanding);
@@ -1593,9 +1530,7 @@ function readEvent(reader: TokenReader, index: number): Hit | undefined {
 		return [next, { type: "event", lifetime: "next" }];
 	return standing === undefined ? undefined : [standing, { type: "event", lifetime: "standing" }];
 }
-
 const listedRefusals = new Map<Language, readonly string[]>();
-
 /** Listed wordings the host cannot schedule exactly: exceptions, rare cadences, working hours, meal and day events. */
 function readListedRefusal(reader: TokenReader, index: number): Hit | undefined {
 	const language = reader.language;
@@ -1613,7 +1548,6 @@ function readListedRefusal(reader: TokenReader, index: number): Hit | undefined 
 	const end = reader.phrase(index, phrases);
 	return end === undefined ? undefined : [end, REFUSAL];
 }
-
 /** A window or range of times: "between 9 and 5", "from 9 to 17", "9-17", "9am to 5pm", "das 9 às 18". */
 function readWindow(reader: TokenReader, index: number): Hit | undefined {
 	const language = reader.language;
@@ -1631,7 +1565,6 @@ function readWindow(reader: TokenReader, index: number): Hit | undefined {
 	if (second?.[1].type !== "clock") return [connector, REFUSAL];
 	return [second[0], { type: "window", from: first[1], to: second[1] }];
 }
-
 /**
  * A duration or relative start: "for 2 weeks", "during the next hour", "in 10 minutes", "daqui a 5 minutos", "en los
  * próximos 3 días". A weak opener ("in", "nos", "en") needs a count or an upcoming-word before its unit.
@@ -1654,7 +1587,6 @@ function readDuration(reader: TokenReader, index: number): Hit | undefined {
 	if (!language.units.has(reader.word(unitAt) ?? "")) return undefined;
 	return strong !== undefined || count || upcoming ? [unitAt + 1, REFUSAL] : undefined;
 }
-
 /** A stated start: "starting Monday", "a partir de amanhã", "a partir del 5". */
 function readStart(reader: TokenReader, index: number): Hit | undefined {
 	const language = reader.language;
@@ -1669,7 +1601,6 @@ function readStart(reader: TokenReader, index: number): Hit | undefined {
 		? [at + 1, REFUSAL]
 		: undefined;
 }
-
 /** A negation directly before timing, up to two fillers apart: "not on Fridays", "nunca à noite". */
 function readNegation(reader: TokenReader, index: number): Hit | undefined {
 	const language = reader.language;
@@ -1681,7 +1612,6 @@ function readNegation(reader: TokenReader, index: number): Hit | undefined {
 	}
 	return undefined;
 }
-
 /** "5/11", "5/11/2026": the day and month order is not stated. */
 function readNumericDate(reader: TokenReader, index: number): Hit | undefined {
 	if (reader.token(index)?.kind !== "number") return undefined;
@@ -1690,7 +1620,6 @@ function readNumericDate(reader: TokenReader, index: number): Hit | undefined {
 	const third = reader.token(index + 2);
 	return [third?.kind === "number" && third.gap === "/" ? index + 3 : index + 2, REFUSAL];
 }
-
 /** Wordings the host cannot compile faithfully; each refuses wherever the excerpts' sentences hold it. */
 function readRefusal(reader: TokenReader, index: number): Hit | undefined {
 	const language = reader.language;
@@ -1734,18 +1663,15 @@ function readRefusal(reader: TokenReader, index: number): Hit | undefined {
 	}
 	return undefined;
 }
-
 /** An until-word with words after it; an until-word before timing ("until Friday") is a refusal instead. */
 function readUntil(reader: TokenReader, index: number): Hit | undefined {
 	const end = reader.phrase(index, reader.language.until);
 	return end !== undefined && reader.token(end) ? [end, { type: "until" }] : undefined;
 }
-
 const readAllWeek = phraseReader((language) => language.allWeek, { type: "allWeek" });
 const readDaily = phraseReader((language) => language.daily, { type: "daily" });
 const readWeekly = phraseReader((language) => language.weekly, { type: "weekly" });
 const readMonthly = phraseReader((language) => language.monthly, { type: "monthly" });
-
 /** "every 15th", "todo dia 15", "cada día 15": a day of every month; "todo dia 9 da manhã" is an hour instead. */
 function readMonthDay(reader: TokenReader, index: number): Hit | undefined {
 	const language = reader.language;
@@ -1763,14 +1689,12 @@ function readMonthDay(reader: TokenReader, index: number): Hit | undefined {
 	const first = reader.phrase(marker, language.first);
 	return first === undefined ? undefined : [first, { type: "monthDay", day: 1 }];
 }
-
 function readMarkedDays(reader: TokenReader, index: number): Hit | undefined {
 	const marker = reader.phrase(index, reader.language.dayMarkers);
 	const days = marker === undefined ? undefined : readDayList(reader, marker);
 	if (!days || marker === undefined) return undefined;
 	return days === "refuse" ? [marker + 1, REFUSAL] : [days.end, { type: "days", days: days.days, recurring: true }];
 }
-
 function readDays(reader: TokenReader, index: number): Hit | undefined {
 	const days = readDayList(reader, index);
 	if (!days) return undefined;
@@ -1778,14 +1702,12 @@ function readDays(reader: TokenReader, index: number): Hit | undefined {
 		? [index + 1, REFUSAL]
 		: [days.end, { type: "days", days: days.days, recurring: days.recurring }];
 }
-
 interface DayItem {
 	readonly end: number;
 	readonly days: readonly number[];
 	/** Plural names, plural groups and ranges recur on their own; a single name needs a recurrence marker. */
 	readonly recurring: boolean;
 }
-
 /** Day items joined by "and", "e", "y", commas or ampersands. */
 function readDayList(reader: TokenReader, index: number): DayItem | "refuse" | undefined {
 	const first = readDayItem(reader, index);
@@ -1807,7 +1729,6 @@ function readDayList(reader: TokenReader, index: number): DayItem | "refuse" | u
 	}
 	return { end, days: [...days].sort((left, right) => left - right), recurring };
 }
-
 function readDayItem(reader: TokenReader, index: number): DayItem | "refuse" | undefined {
 	const language = reader.language;
 	const group = reader.entry(index, language.dayGroups);
@@ -1830,7 +1751,6 @@ function readDayItem(reader: TokenReader, index: number): DayItem | "refuse" | u
 	}
 	return from === undefined ? { end: start.end, days: [start.day], recurring: start.plural } : undefined;
 }
-
 function readWeekday(
 	reader: TokenReader,
 	index: number,
@@ -1850,12 +1770,10 @@ function readWeekday(
 	if (language.nth.includes(word) && language.nthNouns.includes(reader.word(end) ?? "")) return "refuse";
 	return { end, day: entry[0], plural };
 }
-
 const readPartCadence: ConstructReader = (reader, index) => {
 	const hit = reader.entry(index, reader.language.partCadence);
 	return hit && [hit[0], { type: "partCadence", part: hit[1] }];
 };
-
 function readInterval(reader: TokenReader, index: number): Hit | undefined {
 	const language = reader.language;
 	const marker = reader.phrase(index, language.intervalMarkers);
@@ -1876,22 +1794,18 @@ function readInterval(reader: TokenReader, index: number): Hit | undefined {
 	if (!unit || every < 1 || every > 10_000) return [at + 1, REFUSAL];
 	return [at + 1, { type: "interval", every, unit }];
 }
-
 const readBareInterval: ConstructReader = (reader, index) => {
 	const hit = reader.entry(index, reader.language.bareIntervals);
 	return hit && [hit[0], intervalOf(hit[1])];
 };
-
 const readTodayPart: ConstructReader = (reader, index) => {
 	const hit = reader.entry(index, reader.language.todayParts);
 	return hit && [hit[0], { type: "todayPart", part: hit[1] }];
 };
-
 function readPart(reader: TokenReader, index: number): Hit | undefined {
 	const hit = reader.entry(index, reader.language.parts);
 	return hit && [hit[0], { type: "part", part: hit[1][0], recurring: hit[1][1] }];
 }
-
 /** A part of the day right after a number: "9 in the morning", "8 da noite", "9 de la mañana", "9 tonight". */
 function partFollows(reader: TokenReader, index: number): boolean {
 	if (readTodayPart(reader, index)) return true;
@@ -1900,7 +1814,6 @@ function partFollows(reader: TokenReader, index: number): boolean {
 		return at !== undefined && readPart(reader, at) !== undefined;
 	});
 }
-
 function namedClock(reader: TokenReader, named: readonly [number, readonly [number, boolean]], core: number): Hit {
 	const minutes = reader.entry(named[0], reader.language.namedMinutes);
 	const minute = minutes?.[1] ?? 0;
@@ -1909,7 +1822,6 @@ function namedClock(reader: TokenReader, named: readonly [number, readonly [numb
 		{ type: "clock", hour: named[1][0], minute, exact: true, noon: named[1][1] && minute === 0, hForm: false, core },
 	];
 }
-
 /**
  * A stated clock: `9:30`, `9h` and the noon and midnight words ("12 noon", "meio-dia e meia") stand alone. A plain
  * number needs a strong marker ("at", "às", "a las"), a meridiem, "o'clock" or a following part of the day; after a
@@ -2004,7 +1916,6 @@ function readClock(reader: TokenReader, index: number): Hit | undefined {
 	exact ||= hour === 0 || hour >= 13;
 	return [end, { type: "clock", hour, minute, exact, noon: false, hForm, core }];
 }
-
 /** today, tomorrow, a day of the month with or without its month. */
 function readDate(reader: TokenReader, index: number): Hit | undefined {
 	const language = reader.language;
@@ -2023,7 +1934,6 @@ function readDate(reader: TokenReader, index: number): Hit | undefined {
 	const number = reader.ordinalDay(at) ?? reader.number(at);
 	return number && dateHit(number[0], number[1], month);
 }
-
 function readDayNumber(reader: TokenReader, index: number): readonly [number, number] | undefined {
 	const language = reader.language;
 	const firstAt = (at: number) => {
@@ -2045,19 +1955,16 @@ function readDayNumber(reader: TokenReader, index: number): readonly [number, nu
 	const number = reader.number(index);
 	return number && readMonthAfter(reader, number[0]) ? number : undefined;
 }
-
 function readMonthAfter(reader: TokenReader, index: number): readonly [number, number] | undefined {
 	const at = reader.skip(index, reader.language.ofWords);
 	const month = reader.language.months.get(reader.word(at) ?? "");
 	return month === undefined ? undefined : [at + 1, month];
 }
-
 function dateHit(end: number, day: number, month: number | undefined): Hit | undefined {
 	if (day < 1 || day > 31) return undefined;
 	if (month !== undefined && day > new Date(Date.UTC(2024, month, 0)).getUTCDate()) return [end, REFUSAL];
 	return [end, { type: "date", date: month === undefined ? { kind: "day", day } : { kind: "day", day, month } }];
 }
-
 /** Every reader that yields timing, in the order tried at each position. */
 const TIMING_READERS: readonly ConstructReader[] = [
 	readAllWeek,
@@ -2091,15 +1998,12 @@ const CONSTRUCT_READERS: readonly ConstructReader[] = [
 	readUntil,
 	...TIMING_READERS,
 ];
-
 // ---------------------------------------------------------------------------------------------------------------
 // Derivation
-
 interface Timed {
 	readonly clock?: ClockValue & { readonly end: number };
 	readonly part?: PartOfDay;
 }
-
 type Derived =
 	| {
 			readonly kind: "interval";
@@ -2110,9 +2014,7 @@ type Derived =
 	| (Timed & { readonly kind: "monthly"; readonly day: number })
 	| (Timed & { readonly kind: "daily"; readonly days: readonly number[] })
 	| (Timed & { readonly kind: "once"; readonly date: DateRef });
-
 const EVERY_DAY: readonly number[] = [0, 1, 2, 3, 4, 5, 6];
-
 /**
  * The schedule the excerpt's constructs state, each slot from exactly one construct; any conflict refuses. Daily
  * wording, a recurring part of the day and the whole week run on all seven days; named recurring days narrow daily
@@ -2212,7 +2114,6 @@ function derive(constructs: readonly Construct[]): Derived | undefined {
 	if (date) return { ...timed, kind: "once", date };
 	return clock ? { ...timed, kind: "once", date: { kind: "today" } } : undefined;
 }
-
 interface ResolvedClock {
 	readonly hour: number;
 	readonly minute: number;
@@ -2220,7 +2121,6 @@ interface ResolvedClock {
 	readonly readings: readonly string[];
 	readonly defaults: readonly string[];
 }
-
 /**
  * The hour: an exact clock as stated (a part of the day that contradicts it refuses); an hour without am or pm, or an
  * `8h` hour with a part of the day, read through the stated part, else on a 24-hour clock with the choice announced
@@ -2257,7 +2157,6 @@ function resolveClock(
 	}
 	return { hour: DEFAULT_HOUR, minute: 0, readings: [], defaults: [`${pad(DEFAULT_HOUR)}:00, as no time was stated`] };
 }
-
 /** An hour from 1 to 12 read through a stated part of the day; undefined when the pair does not name one hour. */
 function partReading(part: PartOfDay, hour: number): number | undefined {
 	switch (part) {
@@ -2273,7 +2172,6 @@ function partReading(part: PartOfDay, hour: number): number | undefined {
 			return undefined;
 	}
 }
-
 function partHolds(part: PartOfDay, hour: number): boolean {
 	switch (part) {
 		case "morning":
@@ -2288,7 +2186,6 @@ function partHolds(part: PartOfDay, hour: number): boolean {
 			return hour >= 18 || hour <= 5;
 	}
 }
-
 /** The cron day-of-week field of a daily request: the stated days, which the model's days must match when given. */
 function intakeDays(
 	stated: readonly number[],
@@ -2302,7 +2199,6 @@ function intakeDays(
 	if (key === "0,6") return { field: "0,6", label: "weekends" };
 	return { field: key, label: `every ${stated.map((day) => WEEKDAY_NAMES[day]).join(", ")}` };
 }
-
 /**
  * The routine's zone: the zone the excerpt states ("UTC", "Lisbon time", a city) must be exactly the model's, and the
  * model names none when the excerpt states none; then it is the host's zone.
@@ -2325,16 +2221,13 @@ function intakeZone(
 	}
 	return zone === word ? zone : { refused: differsReason(when) };
 }
-
 // ---------------------------------------------------------------------------------------------------------------
 // Dates
-
 interface CalendarDate {
 	readonly year: number;
 	readonly month: number;
 	readonly day: number;
 }
-
 /**
  * The date of a one-time request, read from the day the owner sent it: today, tomorrow, the next named weekday one to
  * six days ahead (the sent weekday itself is ambiguous and refuses), the next day of that number within 31 days, or a
@@ -2364,43 +2257,35 @@ function onceDate(ref: DateRef, sent: CalendarDate): CalendarDate | undefined {
 		}
 	}
 }
-
 function shiftDate(date: CalendarDate, days: number): CalendarDate {
 	const shifted = new Date(Date.UTC(date.year, date.month - 1, date.day + days));
 	return { year: shifted.getUTCFullYear(), month: shifted.getUTCMonth() + 1, day: shifted.getUTCDate() };
 }
-
 function validDate(year: number, month: number, day: number): CalendarDate | undefined {
 	const check = new Date(Date.UTC(year, month - 1, day));
 	return check.getUTCFullYear() === year && check.getUTCMonth() === month - 1 && check.getUTCDate() === day
 		? { year, month, day }
 		: undefined;
 }
-
 function isoDate(date: CalendarDate): string {
 	return `${String(date.year).padStart(4, "0")}-${pad(date.month)}-${pad(date.day)}`;
 }
-
 /** `YYYY-MM-DD HH:MM` on a 24-hour clock in the zone. */
 function localStamp(instant: number, zone: string): string {
 	const { year, month, day, hour, minute } = localDate(instant, zone);
 	return `${year}-${pad(month)}-${pad(day)} ${pad(hour)}:${pad(minute)}`;
 }
-
 function localDate(instant: number, zone: string): CalendarDate & { hour: number; minute: number } {
 	const parts = zoneFormat(zone).formatToParts(instant);
 	const part = (type: string) => Number(parts.find((entry) => entry.type === type)?.value);
 	return { year: part("year"), month: part("month"), day: part("day"), hour: part("hour"), minute: part("minute") };
 }
-
 function sameDate(left: CalendarDate, right: CalendarDate): boolean {
 	return left.year === right.year && left.month === right.month && left.day === right.day;
 }
-
 function pad(value: number): string {
 	return String(value).padStart(2, "0");
 }
-
 /** Digits, clock forms and other digits always carry timing; words do when any table lists them as timing words. */
 function isAnchor(token: Token): boolean {
 	return token.kind !== "word" || ANCHORS.has(token.text);

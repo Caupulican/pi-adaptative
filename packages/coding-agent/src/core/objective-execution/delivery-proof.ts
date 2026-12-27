@@ -1,7 +1,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { lstatSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { findRepositoryGitDirectory } from "../../kernel/path-scope.ts";
+import { findRepositoryGitDirectory, readCommonGitDir } from "../../kernel/path-scope.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
 import { GIT_SNAPSHOT_OPTIONS, withoutInheritedGitLocation } from "../util/exec.ts";
@@ -446,6 +446,28 @@ function sameIdentity(a: FilesystemIdentity | undefined, b: FilesystemIdentity |
 	return a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino;
 }
 
+function resolveCommonGitDir(gitDir: string): { commonDir: string; pointerFile?: string } | undefined {
+	const pointerFile = join(gitDir, "commondir");
+	let pointerExists = false;
+	try {
+		pointerExists = lstatSync(pointerFile, { throwIfNoEntry: false }) !== undefined;
+	} catch {
+		return undefined;
+	}
+	if (pointerExists) {
+		try {
+			const raw = readCommonGitDir(gitDir);
+			if (!raw) return undefined;
+			const commonDir = canonicalizePath(resolvePath(raw));
+			if (!statDirIdentity(commonDir)) return undefined;
+			return { commonDir, pointerFile };
+		} catch {
+			return undefined;
+		}
+	}
+	return statDirIdentity(gitDir) ? { commonDir: gitDir } : undefined;
+}
+
 /** Only the adapter reaches Git. A local receipt never needs a configured remote. */
 export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExecutor> {
 	const resolved = resolvePhysicalDeliveryRoot(repoRoot);
@@ -453,27 +475,40 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 	const rootIdentity = resolved.valid ? statDirIdentity(deliveryRoot) : undefined;
 	const gitDirIdentity = resolved.valid && resolved.gitDir ? statDirIdentity(resolved.gitDir) : undefined;
 	const gitMarkerIdentity = resolved.valid ? lstatMarkerIdentity(join(deliveryRoot, ".git")) : undefined;
+	const common = resolved.valid && resolved.gitDir ? resolveCommonGitDir(resolved.gitDir) : undefined;
+	const commonDirIdentity = common ? statDirIdentity(common.commonDir) : undefined;
+	const hasCommonDirPointer = Boolean(common?.pointerFile);
+	const commonDirPointerIdentity = common?.pointerFile ? lstatMarkerIdentity(common.pointerFile) : undefined;
 	const identityValid =
 		resolved.valid &&
 		resolved.gitDir !== undefined &&
 		rootIdentity !== undefined &&
 		gitDirIdentity !== undefined &&
-		gitMarkerIdentity !== undefined;
+		gitMarkerIdentity !== undefined &&
+		common !== undefined &&
+		commonDirIdentity !== undefined &&
+		(!hasCommonDirPointer || commonDirPointerIdentity !== undefined);
 	const baseline: AdmissionBaseline = identityValid
 		? captureBaseline(deliveryRoot)
 		: { readable: false, paths: [], head: "" };
 	const baselinePaths = new Set(baseline.paths);
 
 	function assertVerifiedWorktree(): void {
-		if (!identityValid || !resolved.gitDir) throw new Error("delivery_repository_unverified");
+		if (!identityValid || !resolved.gitDir || !common) throw new Error("delivery_repository_unverified");
 		const live = resolvePhysicalDeliveryRoot(repoRoot);
 		if (!live.valid || live.root !== deliveryRoot || live.gitDir !== resolved.gitDir) {
 			throw new Error("delivery_repository_unverified");
 		}
+		const liveCommon = resolveCommonGitDir(live.gitDir);
 		if (
 			!sameIdentity(statDirIdentity(live.root), rootIdentity) ||
 			!sameIdentity(statDirIdentity(live.gitDir), gitDirIdentity) ||
-			!sameIdentity(lstatMarkerIdentity(join(live.root, ".git")), gitMarkerIdentity)
+			!sameIdentity(lstatMarkerIdentity(join(live.root, ".git")), gitMarkerIdentity) ||
+			!liveCommon ||
+			liveCommon.commonDir !== common.commonDir ||
+			!sameIdentity(statDirIdentity(liveCommon.commonDir), commonDirIdentity) ||
+			Boolean(liveCommon.pointerFile) !== hasCommonDirPointer ||
+			(hasCommonDirPointer && !sameIdentity(lstatMarkerIdentity(liveCommon.pointerFile!), commonDirPointerIdentity))
 		) {
 			throw new Error("delivery_repository_unverified");
 		}
@@ -530,6 +565,10 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			if (certified.tree !== approvedTreeOid) throw new CandidateChangedBeforeDispatch("candidate_tree_mismatch");
 			request.beforeWrite?.();
 			assertVerifiedWorktree();
+			const rechecked = await certifyOwnedCandidate(paths, signal);
+			if (rechecked.parent !== approvedParent) throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
+			if (rechecked.tree !== approvedTreeOid) throw new CandidateChangedBeforeDispatch("candidate_tree_mismatch");
+			// Path-based `git commit` still re-reads the working tree after this JS check returns (not kernel-atomic).
 			await gitText(deliveryRoot, ["--literal-pathspecs", "commit", "-m", message, "--", ...paths], {
 				signal,
 				env: { GIT_LITERAL_PATHSPECS: "1" },
@@ -548,6 +587,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			await requireCleanHead(expectedSha, signal);
 			beforeWrite?.();
 			assertVerifiedWorktree();
+			await requireCleanHead(expectedSha, signal);
 			await gitText(deliveryRoot, ["push", remote, `${expectedSha}:${ref}`], {
 				signal,
 				network: true,
@@ -562,6 +602,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			await requireCleanHead(sha, signal);
 			beforeWrite?.();
 			assertVerifiedWorktree();
+			await requireCleanHead(sha, signal);
 			await gitText(deliveryRoot, ["tag", "-m", tagName, tagName, sha], { signal });
 			const commitSha = await gitText(deliveryRoot, ["rev-parse", `${tagName}^{}`], { signal });
 			if (commitSha !== sha) throw new Error("tag_commit_mismatch");
@@ -580,7 +621,10 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			if (commit !== expectedSha) throw new Error("tag_commit_mismatch");
 			beforeWrite?.();
 			assertVerifiedWorktree();
-			await gitText(deliveryRoot, ["push", remote, `${object}:${ref}`], { signal, network: true });
+			const objectNow = await gitText(deliveryRoot, ["rev-parse", ref], { signal });
+			const commitNow = await gitText(deliveryRoot, ["rev-parse", `${objectNow}^{}`], { signal });
+			if (commitNow !== expectedSha) throw new CandidateChangedBeforeDispatch("tag_commit_mismatch");
+			await gitText(deliveryRoot, ["push", remote, `${objectNow}:${ref}`], { signal, network: true });
 			const listed = await gitText(deliveryRoot, ["ls-remote", remote, ref, `${ref}^{}`], {
 				signal,
 				network: true,

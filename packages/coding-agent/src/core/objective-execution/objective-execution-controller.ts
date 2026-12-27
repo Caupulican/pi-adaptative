@@ -93,18 +93,17 @@ import {
 	type WorkerRouteAdmission,
 } from "./objective-route.ts";
 import {
-	collectMatchingSettledAttempts,
 	dispatchObjectiveRoute,
 	executeObjectiveRetrieval,
-	executeObjectiveSpecialist,
 	executeObjectiveWorker,
 	executeWithRouteAdmission,
-	hasMatchingAttemptForObligation,
+	flushPendingResponsibilityObligations,
 	type ObjectiveWaiter,
 	ObjectiveWorkerWait,
 	type PendingResponsibilityCheck,
 	type PendingResponsibilityStore,
-	runPostMutationGuard,
+	runObjectiveSpecialistExecution,
+	unsuccessfulDeliveryStatus,
 } from "./objective-route-execution.ts";
 import {
 	composeObjectiveRoute,
@@ -138,20 +137,6 @@ export interface DisagreementTelemetryEvent {
 type RouteAcknowledgment =
 	| { readonly kind: "supervision"; readonly signalId: string }
 	| { readonly kind: "system_one"; readonly directive: SystemOneControlDirective };
-function unsuccessfulDeliveryStatus(
-	status: ObjectiveTerminalResult["status"],
-): Exclude<DeliveryTerminalStatus, "complete"> {
-	switch (status) {
-		case "blocked":
-			return "blocked_external";
-		case "cancelled":
-		case "budget_exhausted":
-		case "semantic_gate_unavailable":
-			return status;
-		default:
-			return "unrecoverable";
-	}
-}
 type ObjectiveWorkerDispatch = (
 	route: ObjectiveRoute,
 	signal?: AbortSignal,
@@ -334,6 +319,7 @@ export class ObjectiveExecutionController {
 	private readonly routeWaitAttempts = new WeakMap<ObjectiveRoute, readonly AttemptRuntimeState[]>();
 	private readonly completedVerificationRecoveries = new Map<string, string>();
 	private readonly pendingResponsibilityChecks = new Map<string, PendingResponsibilityCheck>();
+	private responsibilityStoreUnreadable = false;
 	private cycleCounter = 0;
 	private _lastBinding?: ExpertBinding;
 	private _lastRoute?: ObjectiveRoute;
@@ -439,13 +425,23 @@ export class ObjectiveExecutionController {
 		if (executors.responsibilityObligations) this.loadPendingResponsibilityChecks();
 	}
 	private loadPendingResponsibilityChecks(): void {
-		for (const entry of this.deps.responsibilityObligations?.load() ?? []) {
+		const loaded = this.deps.responsibilityObligations?.load();
+		if (!loaded) return;
+		if (!loaded.ok) {
+			this.responsibilityStoreUnreadable = true;
+			return;
+		}
+		this.responsibilityStoreUnreadable = false;
+		for (const entry of loaded.entries) {
 			if (!this.pendingResponsibilityChecks.has(entry.obligationId)) {
 				this.pendingResponsibilityChecks.set(entry.obligationId, entry);
 			}
 		}
 	}
 	private persistPendingResponsibilityChecks(): void {
+		if (this.responsibilityStoreUnreadable) {
+			throw new Error("pending_responsibility_guard_unreadable");
+		}
 		this.deps.responsibilityObligations?.save([...this.pendingResponsibilityChecks.values()]);
 	}
 	setOwnerBlockerSink(sink: ((blocker: string | undefined) => void) | undefined): void {
@@ -1206,6 +1202,11 @@ export class ObjectiveExecutionController {
 					// Check reruns can replace the previous proof. Review the synchronized receipts that just ran.
 					const reconciled = await this.deps.runtime.reconcileObjective(objectiveId);
 					this.assertExecutionCurrent(objectiveId, signal);
+					if (this.responsibilityStoreUnreadable) {
+						return this.rejectedCompletion(signal, objectiveId, reconciled, [
+							"pending_responsibility_guard_unreadable",
+						]);
+					}
 					const { unresolvedCount } = await this.flushPendingResponsibilityCheck(objectiveId, reconciled, signal);
 					if (unresolvedCount > 0) {
 						return this.rejectedCompletion(signal, objectiveId, reconciled, [
@@ -1676,11 +1677,21 @@ export class ObjectiveExecutionController {
 			if (recoveryFingerprint) this.completedVerificationRecoveries.set(objectiveId, recoveryFingerprint);
 			const ruleAuthority = this.deps.ruleAuthority?.() ?? "unset";
 			if (this.deps.projectRules && ruleAuthority !== "user") {
-				const { evidenceRevision, artifacts, verificationMatrix, acceptanceEvidence } =
-					await this._resolveCanonicalEvidenceState(
+				let postflightResolved:
+					| Awaited<ReturnType<ObjectiveExecutionController["_resolveCanonicalEvidenceState"]>>
+					| undefined;
+				for (let attempt = 0; attempt <= 3; attempt++) {
+					const candidate = await this._resolveCanonicalEvidenceState(
 						objectiveId,
 						await this.deps.runtime.reconcileObjective(objectiveId),
 					);
+					if (!candidate.drifted) {
+						postflightResolved = candidate;
+						break;
+					}
+				}
+				if (!postflightResolved) continue;
+				const { evidenceRevision, artifacts, verificationMatrix, acceptanceEvidence } = postflightResolved;
 				const postflightState = { evidenceRevision, artifacts, verificationMatrix, acceptanceEvidence };
 				const { deletedFiles, ...ruleInput } = await this.observedRuleInput(postflightState.artifacts, signal);
 				const postflight = await this.deps.projectRules.validateTaskPostflight(
@@ -1721,34 +1732,21 @@ export class ObjectiveExecutionController {
 			}
 		}
 	}
-	private async flushPendingResponsibilityCheck(
+	private flushPendingResponsibilityCheck(
 		objectiveId: string,
 		runtime: TaskRuntimeProjection,
 		signal?: AbortSignal,
 	): Promise<{ unresolvedCount: number }> {
-		let unresolvedCount = 0;
-		for (const pending of this.pendingResponsibilityChecks.values()) {
-			if (pending.objectiveId !== objectiveId) continue;
-			const settled = collectMatchingSettledAttempts(runtime, pending);
-			if (settled.length > 0) {
-				await runPostMutationGuard(
-					{ deps: this.deps },
-					{
-						objectiveId,
-						taskId: pending.taskId,
-						responsibility: pending.responsibility,
-						attempts: settled,
-						signal,
-					},
-				);
-				this.pendingResponsibilityChecks.delete(pending.obligationId);
-				this.persistPendingResponsibilityChecks();
-			} else if (pending.settledWithoutStart && !hasMatchingAttemptForObligation(runtime, pending)) {
-				this.pendingResponsibilityChecks.delete(pending.obligationId);
-				this.persistPendingResponsibilityChecks();
-			} else unresolvedCount++;
-		}
-		return { unresolvedCount };
+		return flushPendingResponsibilityObligations(
+			{
+				deps: this.deps,
+				pendingResponsibilityChecks: this.pendingResponsibilityChecks,
+				persistPendingResponsibilityChecks: () => this.persistPendingResponsibilityChecks(),
+			},
+			objectiveId,
+			runtime,
+			signal,
+		);
 	}
 	private async _dispatchWithExpertSelection(
 		objectiveId: string,
@@ -1757,6 +1755,15 @@ export class ObjectiveExecutionController {
 		escalated: boolean,
 		signal?: AbortSignal,
 	): Promise<ObjectiveTerminalResult | undefined> {
+		if (this.responsibilityStoreUnreadable && route.route === "implement") {
+			const reasonCodes = ["pending_responsibility_guard_unreadable"];
+			return {
+				status: "unrecoverable",
+				reasonCodes,
+				cycleCount: this.cycleCounter,
+				deliveryBundle: await this.buildBundle(objectiveId, "unrecoverable", runtime, { reasonCodes }),
+			};
+		}
 		return dispatchObjectiveRoute(
 			{
 				deps: this.deps,
@@ -1823,17 +1830,22 @@ export class ObjectiveExecutionController {
 		objectiveId: string,
 		snap: TaskRuntimeProjection,
 		evidence: readonly EvidenceContract[],
+		artifacts: readonly { artifactId?: string; path: string; kind?: string; unresolved?: true }[] = [],
 	): string {
 		const rec = snap.objectives[objectiveId];
 		const trusted = evidence
 			.filter((e) => e.trusted === true)
 			.map((e) => [e.evidenceId, e.kind, e.summary, e.artifactIds])
 			.sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+		const artifactParts = artifacts
+			.map((a) => [a.path, a.kind ?? "", a.unresolved === true])
+			.sort((a, b) => String(a[0]).localeCompare(String(b[0])));
 		return JSON.stringify([
 			evidenceMarkerOf(snap, objectiveId, this.deps.getGoalProgress?.()),
 			rec?.objective.updatedAt ?? "",
 			rec?.goalSource?.lastCorrection?.ownerEntryId ?? "",
 			trusted,
+			artifactParts,
 		]);
 	}
 	private async _resolveCanonicalEvidenceState(objectiveId: string, runtime: TaskRuntimeProjection) {
@@ -1847,13 +1859,20 @@ export class ObjectiveExecutionController {
 			objRecord?.evidence ??
 			[];
 		const acceptanceEvidence = rawEvidence.filter((e) => e.trusted === true);
-		const beforeDrift = canonical ? this._snapshotFingerprint(objectiveId, snapshot, canonical.evidence) : undefined;
+		const beforeDrift = canonical
+			? this._snapshotFingerprint(objectiveId, snapshot, canonical.evidence, canonical.artifacts)
+			: undefined;
 		const externalRevision = await this.deps.evidence?.getEvidenceRevision?.(objectiveId);
 		if (canonical && this.deps.evidence?.getEvidenceRevision) {
 			const rechecked = this.deps.runtime.getCanonicalEvidenceSnapshot?.(objectiveId);
 			if (
 				!rechecked ||
-				this._snapshotFingerprint(objectiveId, rechecked.snapshot ?? runtime, rechecked.evidence) !== beforeDrift
+				this._snapshotFingerprint(
+					objectiveId,
+					rechecked.snapshot ?? runtime,
+					rechecked.evidence,
+					rechecked.artifacts,
+				) !== beforeDrift
 			) {
 				return {
 					snapshot,
@@ -1895,7 +1914,7 @@ export class ObjectiveExecutionController {
 		const runtime = await this.deps.runtime.reconcileObjective(objectiveId);
 		return this.buildBundle(objectiveId, unsuccessfulDeliveryStatus(result.status), runtime);
 	}
-	private async runSpecialistWorkerExecution(
+	private runSpecialistWorkerExecution(
 		runtime: TaskRuntimeProjection,
 		route: ObjectiveRoute,
 		need: SpecialistNeed,
@@ -1904,49 +1923,18 @@ export class ObjectiveExecutionController {
 		evidenceRevision?: number,
 	): Promise<WorkerResultContract | undefined> {
 		const objectiveId = route.objective_id;
-		this.assertExecutionCurrent(objectiveId, signal);
-		const { workerDispatcher, expertSelector, specialistSynthesis } = this.deps;
-		if (!workerDispatcher?.dispatchSpecialist || !expertSelector || !specialistSynthesis)
-			throw new Error("Specialist execution requires synthesis, expert admission and a specialist dispatcher.");
-		const { request, selection, ...specialist } = await specialistSynthesis.resolveOrCreate({
-			objectiveId,
-			taskId: `${objectiveId}-spec-${this.cycleCounter}`,
+		return runObjectiveSpecialistExecution(
+			{
+				deps: this.deps,
+				cycle: this.cycleCounter,
+				assertCurrent: () => this.assertExecutionCurrent(objectiveId, signal),
+				noteExecutor: (executor) => this._noteExecutor(route, runtime, executor),
+			},
+			route,
 			need,
 			charter,
 			signal,
-		});
-		this.assertExecutionCurrent(objectiveId, signal);
-		const reservation = await expertSelector.reserve(request, selection, signal);
-		const workerResult = await executeObjectiveSpecialist(
-			(admit) => {
-				this.assertExecutionCurrent(objectiveId, signal);
-				return workerDispatcher.dispatchSpecialist!({ route, onStarted: admit, objectiveId, specialist, signal });
-			},
-			(executor) => this._noteExecutor(route, runtime, executor),
-			() => expertSelector.release(reservation),
+			evidenceRevision,
 		);
-		this.assertExecutionCurrent(objectiveId, signal);
-		if (workerResult) {
-			if (workerResult.objectiveId !== objectiveId)
-				throw new Error("Specialist returned evidence for a different objective.");
-			const normalizedEvidence = {
-				resultId: workerResult.resultId,
-				status: workerResult.status,
-				summary: workerResult.summary,
-				artifacts: workerResult.artifacts,
-				changedFiles: workerResult.artifacts.map((a) => a.uri),
-				toolCalls: workerResult.usage.toolCalls,
-				usage: workerResult.usage,
-				modelBinding: specialist.expert,
-			};
-			await this.deps.systemOne?.recordHostEvidence?.(normalizedEvidence);
-			this.assertExecutionCurrent(objectiveId, signal);
-			await specialistSynthesis.evaluateEffectiveness(specialist, normalizedEvidence, {
-				objectiveId,
-				taskId: workerResult.taskId,
-				evidenceRevision,
-			});
-		}
-		return workerResult;
 	}
 }

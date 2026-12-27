@@ -2,7 +2,6 @@
  * Agent loop that works with AgentMessage throughout.
  * Transforms to Message[] only at the LLM call boundary.
  */
-
 import { EventStream, isFirstTokenEvent } from "@caupulican/pi-ai/event-stream";
 import { REPEATED_SUCCESSFUL_TOOL_CALL_FAILURE, type ToolFailurePhase } from "@caupulican/pi-ai/tool-repair-registry";
 import type { AssistantMessage, ToolResultMessage } from "@caupulican/pi-ai/types";
@@ -147,14 +146,11 @@ export {
 	resolveRequestPreflightMaxTokens,
 } from "./provider-request-planner.ts";
 export { getToolCallRepairInfo } from "./tool-result-events.ts";
-
 export type AgentEventSink = (event: AgentEvent) => Promise<void> | void;
-
 /** Bound simultaneous tool starts without imposing a failure-count or operation-count stop. */
 const DEFAULT_TOOL_CONCURRENCY = 4;
 const MIN_TOOL_CONCURRENCY = 1;
 const MAX_TOOL_CONCURRENCY = 16;
-
 /** Bounded no-progress state retained across host-owned continuations of one logical prompt. */
 export interface AgentLoopContinuationState {
 	requestOpening?: AgentMessage;
@@ -182,7 +178,6 @@ export interface AgentLoopContinuationState {
 	 */
 	providerRequestPrefixState?: ProviderRequestPrefixState;
 }
-
 /**
  * @param initialSanitizerSentPrefixCount Starting value for the SESSION-scoped sanitizer mark (see
  * `ProviderRequestPrefixState` in types.ts). Defaults to 0, correct for any caller with no session
@@ -218,7 +213,6 @@ export function createAgentLoopContinuationState(
 		},
 	};
 }
-
 /**
  * Start an agent loop with a new prompt message.
  * The prompt is added to the context and events are emitted for it.
@@ -232,7 +226,6 @@ export function agentLoop(
 ): EventStream<AgentEvent, AgentMessage[]> {
 	return streamAgentLoop(config, signal, (emit) => runAgentLoop(prompts, context, config, emit, signal, streamFn));
 }
-
 /**
  * Continue an agent loop from the current context without adding a new message.
  * Used for retries - context already has user message or tool results.
@@ -248,10 +241,8 @@ export function agentLoopContinue(
 	streamFn?: StreamFn,
 ): EventStream<AgentEvent, AgentMessage[]> {
 	assertContinuableContext(context);
-
 	return streamAgentLoop(config, signal, (emit) => runAgentLoopContinue(context, config, emit, signal, streamFn));
 }
-
 function streamAgentLoop(
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
@@ -269,7 +260,6 @@ function streamAgentLoop(
 		.then((messages) => stream.end(messages));
 	return stream;
 }
-
 export async function runAgentLoop(
 	prompts: AgentMessage[],
 	context: AgentContext,
@@ -304,7 +294,6 @@ export async function runAgentLoop(
 		return newMessages;
 	}
 	if (prompts.length === 0 && !turnStarted) await emit({ type: "turn_start" });
-
 	currentContext.requestOpening = continuationState.requestOpening = selectRequestOpening(
 		newMessages.length ? newMessages : currentContext.messages.slice(-1),
 		currentContext,
@@ -315,7 +304,6 @@ export async function runAgentLoop(
 	await runLoop(currentContext, newMessages, config, signal, emit, streamFn, continuationState);
 	return newMessages;
 }
-
 export async function runAgentLoopContinue(
 	context: AgentContext,
 	config: AgentLoopConfig,
@@ -325,43 +313,35 @@ export async function runAgentLoopContinue(
 	continuationState: AgentLoopContinuationState = createAgentLoopContinuationState(),
 ): Promise<AgentMessage[]> {
 	assertContinuableContext(context);
-
 	const newMessages: AgentMessage[] = [];
 	const currentContext = requestContextForOpening(context, [], config, continuationState);
-
 	await emit({ type: "agent_start" });
 	if (providerTurnLimitReached(config, continuationState)) {
 		await emitProviderTurnLimitStop(config, continuationState, newMessages, emit);
 		return newMessages;
 	}
 	await emit({ type: "turn_start" });
-
 	await runLoop(currentContext, newMessages, config, signal, emit, streamFn, continuationState);
 	return newMessages;
 }
-
 function assertContinuableContext(context: AgentContext): void {
 	if (context.messages.length === 0) {
 		throw new Error("Cannot continue: no messages in context");
 	}
-
 	if (context.messages[context.messages.length - 1].role === "assistant") {
 		throw new Error("Cannot continue from message role: assistant");
 	}
 }
-
 function createAgentStream(): EventStream<AgentEvent, AgentMessage[]> {
 	return new EventStream<AgentEvent, AgentMessage[]>(
 		(event: AgentEvent) => event.type === "agent_end",
 		(event: AgentEvent) => (event.type === "agent_end" ? event.messages : []),
 	);
 }
-
 function providerTurnLimitReached(config: AgentLoopConfig, continuationState: AgentLoopContinuationState): boolean {
 	const limit = config.maxProviderTurns ?? DEFAULT_MAX_PROVIDER_TURNS;
 	return limit > 0 && continuationState.providerTurns >= limit;
 }
-
 async function emitProviderTurnLimitStop(
 	config: AgentLoopConfig,
 	continuationState: AgentLoopContinuationState,
@@ -375,13 +355,11 @@ async function emitProviderTurnLimitStop(
 	});
 	await emit({ type: "agent_end", messages: newMessages });
 }
-
 function textProtocolBatchSignature(
 	toolCalls: readonly { readonly name: string; readonly arguments?: unknown }[],
 ): string {
 	return JSON.stringify(toolCalls.map((toolCall) => getToolExecutionKey(toolCall.name, toolCall.arguments ?? null)));
 }
-
 /**
  * Main loop logic shared by agentLoop and agentLoopContinue.
  */
@@ -514,11 +492,9 @@ async function runLoop(
 		continuationState.requestOpening = currentContext.requestOpening;
 		return true;
 	};
-
 	// Outer loop: continues when queued follow-up messages arrive after agent would stop
 	run: while (true) {
 		let hasMoreToolCalls = firstTurn;
-
 		// Inner loop: process tool calls and steering messages
 		while (hasMoreToolCalls || pendingMessages.length > 0) {
 			if (signal?.aborted) break run;
@@ -598,7 +574,6 @@ async function runLoop(
 			const message = response.message;
 			previousAssistantForDegenerateCollapse = response.comparisonMessage;
 			newMessages.push(message);
-
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
 				continuationState.emptyTurnTracker?.reset();
 				await emit({ type: "turn_end", message, toolResults: [] });
@@ -606,9 +581,7 @@ async function runLoop(
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
 			}
-
 			const toolCalls = message.content.filter((c) => c.type === "toolCall");
-
 			const toolResults: ToolResultMessage[] = [];
 			hasMoreToolCalls = false;
 			let batchHandoff: ExecutedToolCallBatch["handoff"];
@@ -638,7 +611,6 @@ async function runLoop(
 				toolResults.push(...executedToolBatch.messages);
 				hasMoreToolCalls = !executedToolBatch.terminate;
 				batchHandoff = executedToolBatch.handoff;
-
 				for (const result of toolResults) {
 					currentContext.messages.push(result);
 					newMessages.push(result);
@@ -681,7 +653,6 @@ async function runLoop(
 			const verificationBlocksCompletion =
 				!emptyStop && !batchHandoff && verificationObligations.getIdsOpenedThisRun().length > 0;
 			if (verificationBlocksCompletion && !signal?.aborted) hasMoreToolCalls = true;
-
 			await emit({ type: "turn_end", message, toolResults });
 			openTurnStarted = false;
 			if (typeof batchHandoff === "object") {
@@ -714,7 +685,6 @@ async function runLoop(
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
 			}
-
 			// One call failing identically N times ends the run, whatever else rode in its batches:
 			// keyed on the ledger's own count, not on batch or result-text repetition.
 			const repeatLimit = config.maxRepeatedFailures ?? DEFAULT_MAX_REPEATED_FAILURES;
@@ -768,7 +738,6 @@ async function runLoop(
 				);
 				break run;
 			}
-
 			const nextTurnContext = {
 				message,
 				toolResults,
@@ -795,7 +764,6 @@ async function runLoop(
 					reasoning: nextTurnSnapshot.thinkingLevel ?? config.reasoning,
 				};
 			}
-
 			if (
 				!verificationBlocksCompletion &&
 				(await config.shouldStopAfterTurn?.({
@@ -808,12 +776,10 @@ async function runLoop(
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
 			}
-
 			// An aborted run starts nothing further, and it does not drain what is queued: the queued input stays queued for its owner
 			// (a provider that ignores the abort and completes normally must not pull the next round into a closing session).
 			pendingMessages = signal?.aborted ? [] : (await config.getSteeringMessages?.()) || [];
 		}
-
 		// Agent would stop here. Check for follow-up messages (never for an aborted run, see above).
 		if (signal?.aborted) break;
 		const followUpMessages =
@@ -827,14 +793,11 @@ async function runLoop(
 			pendingMessages = followUpMessages;
 			continue;
 		}
-
 		break;
 	}
-
 	if (openTurnStarted && signal?.aborted) await emitFailedTurn(config, signal, emit, newMessages);
 	await emit({ type: "agent_end", messages: newMessages });
 }
-
 /**
  * Spend one final provider request so a stopped run closes in the model's own words.
  *
@@ -878,7 +841,6 @@ async function streamToollessClosingTurn(
 	newMessages.push(message);
 	await emit({ type: "turn_end", message, toolResults: [] });
 }
-
 /**
  * Start one provider request through the canonical agent-loop boundary.
  *
@@ -894,7 +856,6 @@ export async function startAgentProviderRequest(
 ): Promise<Awaited<ReturnType<StreamFn>>> {
 	return startPlannedAgentProviderRequest(context, config, signal, streamFn);
 }
-
 type StartedAssistantResponse = {
 	activeFailureRecords: readonly ToolFailureMemoryRecord[];
 	message: AssistantMessage;
@@ -902,7 +863,6 @@ type StartedAssistantResponse = {
 	comparisonMessage: AssistantMessage;
 	requestId: AgentRequestId;
 };
-
 type AssistantResponsePolicy = {
 	requireCurrentPresentation?: boolean;
 	rejectToolCalls?: boolean;
@@ -910,7 +870,6 @@ type AssistantResponsePolicy = {
 	closingTools?: readonly AgentTool[];
 	verificationObligations?: VerificationObligationTracker;
 };
-
 /**
  * Stream an assistant response from the LLM.
  * This is where AgentMessage[] gets transformed to Message[] for the LLM.
@@ -947,7 +906,6 @@ async function streamAssistantResponse(
 		 * ever arrives. The perf profile and the interactive live row read the same predicate.
 		 */
 		let firstTokenAt: number | undefined;
-
 		responseEvents: for await (const event of response.stream) {
 			if (policy?.requireCurrentPresentation && signal?.aborted) continue;
 			switch (event.type) {
@@ -957,7 +915,6 @@ async function streamAssistantResponse(
 					addedPartial = true;
 					await emit({ type: "message_start", message: { ...partialMessage } });
 					break;
-
 				case "text_start":
 				case "text_delta":
 				case "text_end":
@@ -982,7 +939,6 @@ async function streamAssistantResponse(
 						}
 					}
 					break;
-
 				case "done":
 				case "error":
 					break responseEvents;
@@ -993,7 +949,6 @@ async function streamAssistantResponse(
 		// transformed or persisted. Unconditional: every path that reaches here saw a real terminal
 		// event, so this is never fabricated the way a value would be if set before the loop.
 		const streamEndAt = Date.now();
-
 		signal?.removeEventListener("abort", onOuterAbort);
 		const providerMessage = await response.stream.result();
 		// A transport may produce only a terminal event. Complete the awaitable opening notification
@@ -1060,7 +1015,6 @@ async function streamAssistantResponse(
 		signal?.removeEventListener("abort", onOuterAbort);
 	}
 }
-
 interface ToolExecutionContext {
 	/** Prepared leases not yet transferred to their real execution's completion. */
 	pendingPreparations: Set<() => void>;
@@ -1081,7 +1035,6 @@ interface ToolExecutionContext {
 	signal?: AbortSignal;
 	emit: AgentEventSink;
 }
-
 /**
  * Execute tool calls from an assistant message.
  */
@@ -1144,7 +1097,6 @@ async function executeToolCalls(
 	}
 	return batch;
 }
-
 function releasePendingPreparations(execCtx: ToolExecutionContext): unknown[] {
 	const errors: unknown[] = [];
 	for (const release of execCtx.pendingPreparations) {
@@ -1157,7 +1109,6 @@ function releasePendingPreparations(execCtx: ToolExecutionContext): unknown[] {
 	}
 	return errors;
 }
-
 type ExecutedToolCallBatch = {
 	messages: ToolResultMessage[];
 	executedCalls?: readonly { name: string; arguments: Record<string, unknown> }[];
@@ -1166,19 +1117,15 @@ type ExecutedToolCallBatch = {
 	handoff?: Exclude<AgentToolResult<unknown>["handoff"], CommittedToolReport> | PublishedToolReport;
 	failure?: { cause: unknown };
 };
-
 type SuccessfulTextProtocolBatch = {
 	signature: string;
 	modelSignature: string;
 	results: readonly SuccessfulTextProtocolResult[];
 };
-
 type SuccessfulTextProtocolResult = { message: ToolResultMessage; operationKey: string };
-
 type StartedToolCall =
 	| { kind: "finalized"; finalized: FinalizedToolCallOutcome }
 	| { kind: "prepared"; preparation: PreparedToolCall };
-
 async function prepareAndStartToolCall(
 	execCtx: ToolExecutionContext,
 	toolCall: AgentToolCall,
@@ -1219,7 +1166,6 @@ async function prepareAndStartToolCall(
 	execCtx.pendingPreparations.add(preparation.release);
 	return { kind: "prepared", preparation };
 }
-
 async function finalizeStartedToolCall(
 	execCtx: ToolExecutionContext,
 	started: StartedToolCall,
@@ -1250,7 +1196,6 @@ async function finalizeStartedToolCall(
 		throw cause;
 	}
 }
-
 /** Release before any event delivery or sibling drain, then publish through normal settlement. */
 function finalizeAbandonedPreparedToolCall(
 	execCtx: ToolExecutionContext,
@@ -1285,7 +1230,6 @@ function finalizeAbandonedPreparedToolCall(
 		batchFailure: { cause },
 	};
 }
-
 async function reservePreparedToolCalls(
 	execCtx: ToolExecutionContext,
 	preparedCalls: readonly { preparation: PreparedToolCall; index: number }[],
@@ -1320,7 +1264,6 @@ async function reservePreparedToolCalls(
 		await emitToolExecutionStart(prepared.toolCall, execCtx.emit);
 	}
 }
-
 /** Settle and publish the real result of an ordered call before admitting its next sibling. */
 async function executeBarrierToolCall(
 	execCtx: ToolExecutionContext,
@@ -1343,7 +1286,6 @@ async function executeBarrierToolCall(
 	}
 	const finalized = await finalizeStartedToolCall(execCtx, started);
 	execCtx.toolFailureRecoveryGate.apply(finalized.executionGateEffect);
-
 	await emitToolExecutionEnd(finalized, execCtx.emit);
 	const { message: toolResultMessage } = await emitToolResultMessage(finalized, execCtx.emit);
 	// A handoff may publish a foreground placeholder, but a barrier call still owns the execution
@@ -1352,14 +1294,12 @@ async function executeBarrierToolCall(
 	if (awaitDetached && finalized.backgroundCompletion) await finalized.backgroundCompletion.catch(() => undefined);
 	return { finalized, toolResultMessage };
 }
-
 async function executeToolCallsSequential(
 	execCtx: ToolExecutionContext,
 	toolCalls: AgentToolCall[],
 ): Promise<ExecutedToolCallBatch> {
 	const finalizedCalls: FinalizedToolCallOutcome[] = [];
 	const messages = execCtx.messages;
-
 	for (const [index, toolCall] of toolCalls.entries()) {
 		const tool = execCtx.context.tools?.find((candidate) => candidate.name === toolCall.name);
 		const foreground = toolCallExecutionMode(tool, toolCall) === "foreground_barrier";
@@ -1374,17 +1314,13 @@ async function executeToolCallsSequential(
 		messages.push(toolResultMessage);
 		if (finalized.batchFailure) throw finalized.batchFailure.cause;
 		if (finalized.deliveryFailure) throw finalized.deliveryFailure;
-
 		if (finalized.committedReport || execCtx.signal?.aborted) break;
 	}
-
 	return finalizeExecutedToolBatch(messages, finalizedCalls);
 }
-
 type ToolExecutionGroup =
 	| { kind: "barrier"; call: AgentToolCall; index: number; foreground: boolean }
 	| { kind: "parallel"; entries: { call: AgentToolCall; index: number }[] };
-
 /**
  * S2 - order-preserving partition (replaces whole-batch `hasSequentialToolCall` poisoning). Walk
  * `toolCalls` in emission order; a tool whose `executionMode === "sequential"` closes the
@@ -1439,11 +1375,9 @@ function partitionToolCalls(
 	}
 	return groups;
 }
-
 function toolCallExecutionMode(tool: AgentTool | undefined, call: AgentToolCall) {
 	return typeof tool?.executionMode === "function" ? tool.executionMode(call.arguments) : tool?.executionMode;
 }
-
 /** True when this call's raw arguments mention any file an earlier sibling declared it will mutate. */
 function referencesMutationTarget(call: AgentToolCall, mutationTargets: ReadonlySet<string>): boolean {
 	if (mutationTargets.size === 0) return false;
@@ -1453,7 +1387,6 @@ function referencesMutationTarget(call: AgentToolCall, mutationTargets: Readonly
 	}
 	return false;
 }
-
 /**
  * S3 - refill-batch pool (replaces the fixed-size wave barrier): whenever k slots are free, prepare
  * serially, reserve as ONE `reservePreparedToolCalls` wave, then dispatch; slots refill on individual
@@ -1494,7 +1427,6 @@ async function pooledExecuteToolCalls(
 		await emitToolExecutionEnd(finalized, execCtx.emit);
 		if (finalized.deliveryFailure) throw finalized.deliveryFailure;
 	};
-
 	let next = 0;
 	try {
 		while (next < entries.length && !execCtx.signal?.aborted && !failure) {
@@ -1565,7 +1497,6 @@ async function pooledExecuteToolCalls(
 	// reaching it) is simply absent from the result, not a placeholder.
 	return { finalized: results.filter((entry): entry is FinalizedToolCallOutcome => entry !== undefined), failure };
 }
-
 async function executeToolCallsPartitioned(
 	execCtx: ToolExecutionContext,
 	toolCalls: AgentToolCall[],
@@ -1574,7 +1505,6 @@ async function executeToolCallsPartitioned(
 	const width = resolveToolConcurrency(execCtx.config);
 	const orderedFinalizedCalls: FinalizedToolCallOutcome[] = [];
 	const messages = execCtx.messages;
-
 	for (const [groupIndex, group] of groups.entries()) {
 		if (execCtx.signal?.aborted) break;
 		if (group.kind === "barrier") {
@@ -1606,10 +1536,8 @@ async function executeToolCallsPartitioned(
 		if (settled.failure) throw settled.failure.cause;
 		if (groupIndex < groups.length - 1) await drainPendingBackgroundCompletions(settled.finalized);
 	}
-
 	return finalizeExecutedToolBatch(messages, orderedFinalizedCalls);
 }
-
 type PreparedToolCall = {
 	foregroundBarrier?: boolean;
 	binding?: BoundToolInvocation;
@@ -1628,7 +1556,6 @@ type PreparedToolCall = {
 	validationEvent?: ToolArgumentValidationTelemetryEvent;
 	form: ReturnType<typeof toolCallForm>;
 };
-
 type ImmediateToolCallOutcome = {
 	executionScope?: string;
 	kind: "immediate";
@@ -1644,7 +1571,6 @@ type ImmediateToolCallOutcome = {
 	repeatedToolFailure?: boolean;
 	validationEvent?: ToolArgumentValidationTelemetryEvent;
 };
-
 type ExecutedToolCallOutcome = (
 	| {
 			result: AgentToolResult<any>;
@@ -1662,7 +1588,6 @@ type ExecutedToolCallOutcome = (
 ) & {
 	progressDeliveryFailed?: boolean;
 };
-
 type FinalizedToolCallOutcome = {
 	committedReport?: CommittedToolReport;
 	toolCall: AgentToolCall;
@@ -1676,25 +1601,20 @@ type FinalizedToolCallOutcome = {
 	/** Present only for an accepted handoff; sequential batches await it before their next body. */
 	backgroundCompletion?: Promise<FinalizedToolCallOutcome>;
 };
-
 type ToolValidationFailureEpisode = {
 	repeats: number;
 	escalated: boolean;
 };
-
 /** Bounded LRU episodes keyed by tool + deterministic validator/provider failure signature. */
 type ToolValidationFailureTracker = Map<string, ToolValidationFailureEpisode>;
-
 type ValidationFailureHandling = {
 	message: string;
 	providerFeedback?: string;
 };
-
 const DEFAULT_TOOL_VALIDATION_ESCALATION_THRESHOLD = 3;
 const REPEATED_SUCCESS_RESULT_MAX_CHARS = 2_048;
 const MAX_PROVIDER_PARSE_DIAGNOSTIC_CHARS = 480;
 const MAX_TRACKED_VALIDATION_FAILURE_EPISODES = 8;
-
 function createRepeatedSuccessfulToolCallOutcome(
 	previousResult: ToolResultMessage | undefined,
 ): ImmediateToolCallOutcome {
@@ -1717,7 +1637,6 @@ function createRepeatedSuccessfulToolCallOutcome(
 		...(previousResult ? { repeatedSuccessfulCall: { previousToolCallId: previousResult.toolCallId } } : {}),
 	};
 }
-
 /**
  * One wording for a cancellation, whether the call was stopped before it started or threw mid-flight.
  * A named abort (`agent.abort("send now")`) keeps its name so the transcript can tell an operator
@@ -1739,7 +1658,6 @@ function abortedToolCallText(abortReason?: unknown, toolMessage?: string): strin
 	// something else (partial output, the command's own status line) earns a second line.
 	return detail && detail !== headline && detail !== reason ? `${headline}\n${detail}` : headline;
 }
-
 function createAbortedToolCallOutcome(
 	validationEvent: ToolArgumentValidationTelemetryEvent | undefined,
 	abortReason?: unknown,
@@ -1755,7 +1673,6 @@ function createAbortedToolCallOutcome(
 		validationEvent,
 	};
 }
-
 function createPolicyDeniedToolCallOutcome(denial: BeforeToolCallResult): ImmediateToolCallOutcome {
 	const diagnostic = denial.reason || "Tool execution was blocked";
 	return {
@@ -1771,7 +1688,6 @@ function createPolicyDeniedToolCallOutcome(denial: BeforeToolCallResult): Immedi
 		diagnostic,
 	};
 }
-
 function finalizeExecutedToolBatch(
 	messages: ToolResultMessage[],
 	calls: FinalizedToolCallOutcome[],
@@ -1797,7 +1713,6 @@ function finalizeExecutedToolBatch(
 	const handoff = terminate && calls.every((call) => call.result.handoff === true);
 	return { messages, executedCalls, allCompleted, terminate, ...(handoff ? { handoff: true } : {}) };
 }
-
 function createValidationBounceTelemetry(
 	config: AgentLoopConfig,
 	toolCall: AgentToolCall,
@@ -1816,11 +1731,9 @@ function createValidationBounceTelemetry(
 		executionOutcome: "not_run",
 	};
 }
-
 function resetValidationFailureTracker(tracker: ToolValidationFailureTracker): void {
 	tracker.clear();
 }
-
 function emitToolArgumentValidationTelemetry(
 	config: AgentLoopConfig,
 	event: ToolArgumentValidationTelemetryEvent | undefined,
@@ -1830,19 +1743,15 @@ function emitToolArgumentValidationTelemetry(
 	if (!event) return;
 	config.onToolArgumentValidation?.({ ...event, executionOutcome, taught });
 }
-
 function toolValidationEscalationThreshold(config: AgentLoopConfig): number {
 	return config.toolValidationEscalationThreshold ?? DEFAULT_TOOL_VALIDATION_ESCALATION_THRESHOLD;
 }
-
 function toolEnvironment(): Record<string, string | undefined> | undefined {
 	return typeof process === "object" && process ? process.env : undefined;
 }
-
 function isValidToolConcurrency(value: number): boolean {
 	return Number.isInteger(value) && value >= MIN_TOOL_CONCURRENCY && value <= MAX_TOOL_CONCURRENCY;
 }
-
 /** Complete trimmed decimal integer in the supported range 1-16; anything else is ignored. */
 function parseToolConcurrencyEnv(value: string | undefined): number | undefined {
 	if (!value) return undefined;
@@ -1851,7 +1760,6 @@ function parseToolConcurrencyEnv(value: string | undefined): number | undefined 
 	const parsed = Number(trimmed);
 	return Number.isSafeInteger(parsed) && isValidToolConcurrency(parsed) ? parsed : undefined;
 }
-
 /**
  * S1 pool-width resolution. Precedence: `PI_TOOL_CONCURRENCY` env > `config.toolConcurrency` >
  * `DEFAULT_TOOL_CONCURRENCY`. The PI_TOOL_PARALLELISM_DISABLED switch
@@ -1865,7 +1773,6 @@ function resolveToolConcurrency(config: AgentLoopConfig): number {
 	}
 	return DEFAULT_TOOL_CONCURRENCY;
 }
-
 function recordValidationBounce(
 	signature: string,
 	toolName: string,
@@ -1880,12 +1787,10 @@ function recordValidationBounce(
 		escalated: previous?.escalated ?? false,
 	};
 	retainToolFailure(tracker, episodeKey, episode, MAX_TRACKED_VALIDATION_FAILURE_EPISODES);
-
 	const threshold = toolValidationEscalationThreshold(config);
 	if (threshold <= 0 || episode.repeats < threshold || episode.escalated) {
 		return { message: "" };
 	}
-
 	episode.escalated = true;
 	config.onToolValidationEscalation?.({
 		tool: toolName,
@@ -1899,7 +1804,6 @@ function recordValidationBounce(
 		providerFeedback: materializeToolValidationFeedback(enrichment),
 	};
 }
-
 function handleValidationFailure(
 	error: ToolArgumentFailure,
 	config: AgentLoopConfig,
@@ -1923,7 +1827,6 @@ function handleValidationFailure(
 		...(handling.providerFeedback ? { providerFeedback: handling.providerFeedback } : {}),
 	};
 }
-
 function truncateProviderValidationFeedback(value: string, maxChars: number): string {
 	const sanitized = sanitizeBinaryOutput(value).trim();
 	if (sanitized.length <= maxChars) return sanitized;
@@ -1932,7 +1835,6 @@ function truncateProviderValidationFeedback(value: string, maxChars: number): st
 	if (code >= 0xd800 && code <= 0xdbff) end--;
 	return `${sanitized.slice(0, end)}…`;
 }
-
 function parserDiagnosticFromRawArguments(toolCall: AgentToolCall): string | undefined {
 	const rawArguments = toolCall.rawArguments;
 	if (!isRecordObject(rawArguments)) return undefined;
@@ -1947,9 +1849,7 @@ function parserDiagnosticFromRawArguments(toolCall: AgentToolCall): string | und
 		MAX_PROVIDER_PARSE_DIAGNOSTIC_CHARS,
 	);
 }
-
 const MAX_UNKNOWN_TOOL_PREVIEW = 8;
-
 /**
  * An invented name usually starts with the tool the model meant (`task_steps vis-à-vis …`,
  * `write_path_D_/…`): name that tool first, then preview the closest declared names rather than
@@ -1985,7 +1885,6 @@ function unknownToolCorrection(attempted: string, tools: readonly AgentTool[]): 
 		: "Choose an exact name from the currently available tool list; put instructions and parameters in its JSON arguments object.";
 	return `${lead} Available tools (preview): ${available || "none"}.`;
 }
-
 async function prepareToolCall(
 	execCtx: ToolExecutionContext,
 	toolCall: AgentToolCall,
@@ -2027,7 +1926,6 @@ async function prepareToolCall(
 			validationEvent: createValidationBounceTelemetry(config, toolCall, "unknown_tool"),
 		};
 	}
-
 	if (toolCall.errorMessage) {
 		const parserDetail = truncateProviderValidationFeedback(
 			toolCall.errorMessage,
@@ -2053,7 +1951,6 @@ async function prepareToolCall(
 			validationEvent: createValidationBounceTelemetry(config, toolCall, "malformed_call"),
 		};
 	}
-
 	let validationEvent: ToolArgumentValidationTelemetryEvent | undefined;
 	let binding: BoundToolInvocation | undefined;
 	let recoveryReservation: ToolFailureRecoveryReservation | undefined;
@@ -2247,7 +2144,6 @@ async function prepareToolCall(
 		if (!admitted) release();
 	}
 }
-
 function finalizeUnstartedToolCall(
 	toolCall: AgentToolCall,
 	tool: AgentTool<any> | undefined,
@@ -2274,7 +2170,6 @@ function finalizeUnstartedToolCall(
 		},
 	};
 }
-
 function finalizeRejectedToolCall(
 	toolCall: AgentToolCall,
 	tool: AgentTool<any> | undefined,
@@ -2335,13 +2230,11 @@ function finalizeRejectedToolCall(
 		},
 	};
 }
-
 type LinkedToolAbort = {
 	signal: AbortSignal;
 	detachForeground(): void;
 	cancel(): void;
 };
-
 function createLinkedToolAbort(foregroundSignal: AbortSignal | undefined): LinkedToolAbort {
 	const controller = new AbortController();
 	const abortFromForeground = (): void => controller.abort(foregroundSignal?.reason);
@@ -2362,7 +2255,6 @@ function createLinkedToolAbort(foregroundSignal: AbortSignal | undefined): Linke
 		cancel: () => controller.abort(),
 	};
 }
-
 /** Delivery faults do not change whether the underlying operation started or completed. */
 function retainToolDeliveryFailure(
 	finalized: FinalizedToolCallOutcome,
@@ -2400,7 +2292,6 @@ function retainToolDeliveryFailure(
 			new Error(phase === "cleanup" ? "tool_cleanup_failed" : "tool_progress_delivery_failed"),
 	};
 }
-
 async function executeAndFinalizePreparedToolCall(
 	currentContext: AgentContext,
 	assistantMessage: AssistantMessage,
@@ -2464,7 +2355,6 @@ async function executeAndFinalizePreparedToolCall(
 		return cleanupErrors.length > 0 ? retainToolDeliveryFailure(settled.value, "cleanup") : settled.value;
 	})();
 	if (!executionAbort || !config.backgroundHandoff) return callForm.inForeground(completion);
-
 	const clock = callForm.armClock();
 	const triggers: Array<Promise<{ kind: "deadline" | "manual" }>> = clock ? [clock.reached] : [];
 	let unsubscribeHandoffRequest: (() => void) | undefined;
@@ -2497,7 +2387,6 @@ async function executeAndFinalizePreparedToolCall(
 	if (unsubscribeFailed) return retainToolDeliveryFailure(await callForm.inForeground(completion), "cleanup");
 	if (outcome.kind === "completed") return outcome.value;
 	if (executionAbort.signal.aborted || !canHandOffToolCalls(config)) return callForm.inForeground(completion);
-
 	let handoffAccepted = false;
 	// A handed-off call leaves the batch, so the batch never applies its effect: the background
 	// completion is the only place left that can tell the governor what this operation did.
@@ -2525,7 +2414,6 @@ async function executeAndFinalizePreparedToolCall(
 	}
 	handoffAccepted = handoff !== undefined;
 	if (!handoff) return callForm.inForeground(completion);
-
 	emitForegroundUpdates = false;
 	callForm.handedOff();
 	executionAbort.detachForeground();
@@ -2545,7 +2433,6 @@ async function executeAndFinalizePreparedToolCall(
 		backgroundCompletion: handedOffCompletion,
 	};
 }
-
 async function executePreparedToolCall(
 	prepared: PreparedToolCall,
 	args: unknown,
@@ -2634,7 +2521,6 @@ async function executePreparedToolCall(
 		progressDeliveryFailed: await progress.finish(),
 	};
 }
-
 async function finalizeExecutedToolCall(
 	currentContext: AgentContext,
 	assistantMessage: AssistantMessage,
@@ -2686,7 +2572,6 @@ async function finalizeExecutedToolCall(
 	let afterHookFailed = false;
 	let failureRecorded = false;
 	let executionGateEffect: ToolFailureRecoveryGateEffect | undefined;
-
 	if (config.afterToolCall) {
 		try {
 			const afterResult = await config.afterToolCall(
@@ -2720,7 +2605,6 @@ async function finalizeExecutedToolCall(
 			isError = true;
 		}
 	}
-
 	if (afterHookFailed ? executed.isError : isError) {
 		const usage = result.usage;
 		const failureOutput =
@@ -2839,7 +2723,6 @@ async function finalizeExecutedToolCall(
 			};
 		}
 	}
-
 	const taught = appendRepairTeachNotes(result, prepared.toolCall, repairTeachTracker, config);
 	// A failure record already names the filled arguments in its correction; every other outcome says it here.
 	const repairedResult =
@@ -2880,7 +2763,6 @@ async function finalizeExecutedToolCall(
 		isError ? "failed" : "succeeded",
 		taught.taught ? "note" : "none",
 	);
-
 	const finalized: FinalizedToolCallOutcome = {
 		toolCall: prepared.toolCall,
 		executedArgs: executed.executedArgs ?? (prepared.args as Record<string, unknown>),

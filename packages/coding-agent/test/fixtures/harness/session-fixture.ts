@@ -3969,6 +3969,7 @@ export class HarnessWorld {
 					}
 				: undefined;
 		let extensionLoader: DefaultResourceLoader | undefined;
+		let rawDisposeLoader: (() => Promise<void>) | undefined;
 		if (options.extensionFactories !== undefined || options.extensionReadFailure !== undefined) {
 			extensionLoader = new DefaultResourceLoader({
 				cwd,
@@ -3976,6 +3977,7 @@ export class HarnessWorld {
 				settingsManager,
 				extensionFactories: [...(options.extensionFactories ?? []), ...(okfFactory ? [okfFactory] : [])],
 			});
+			rawDisposeLoader = extensionLoader.dispose.bind(extensionLoader);
 			await extensionLoader.reload();
 		}
 		if (extensionLoader !== undefined && options.extensionReadFailure !== undefined) {
@@ -3985,73 +3987,84 @@ export class HarnessWorld {
 				if (this.io.consumedFaults.includes(failure.afterFault)) throw new Error(failure.message);
 				return readExtensions();
 			};
-			const disposeLoader = extensionLoader.dispose.bind(extensionLoader);
+			const disposeLoader = rawDisposeLoader ?? extensionLoader.dispose.bind(extensionLoader);
 			extensionLoader.dispose = () => {
 				failure.probe.loaderDisposals++;
 				return disposeLoader();
 			};
 		}
-		const { session, getExtensionRunner, extensionsResult } = await createAgentSession({
-			cwd,
-			hostedChannels: options.hostedChannels,
-			agentDir,
-			...(isOkf ? { backgroundInputStartup: "host" as const } : {}),
-			// Closing warnings (a session's terminal disclosures) reach the world's warnings, not the process's stderr, unless the creation
-			// supplies its own sink (`null`: none).
-			onClosingWarnings:
-				options.closingSink === undefined
-					? (warnings) => this.noteWarnings(warnings, agentDir)
-					: (options.closingSink ?? undefined),
-			authStorage: this.authStorage,
-			modelRegistry,
-			settingsManager,
-			sessionManager,
-			...(options.resourceLoader === undefined && extensionLoader === undefined
-				? {}
-				: { resourceLoader: options.resourceLoader ?? extensionLoader }),
-			...(options.executionLoopMode === undefined ? {} : { executionLoopMode: options.executionLoopMode }),
-			...(options.subscriptionAllowance === undefined
-				? {}
-				: { subscriptionAllowance: options.subscriptionAllowance }),
-			...(options.maxRetainedTerminalTasks === undefined
-				? {}
-				: { maxRetainedTerminalTasks: options.maxRetainedTerminalTasks }),
-			...(options.workerTerminalDelivery === undefined
-				? {}
-				: { workerTerminalDelivery: options.workerTerminalDelivery }),
-			...(options.codeDuplicateFileLister === undefined
-				? {}
-				: { codeDuplicateFileLister: options.codeDuplicateFileLister }),
-			...(options.orchestrationProfile === undefined
-				? { model }
-				: {
-						orchestrationProfile: options.orchestrationProfile,
-						...(options.model === undefined ? {} : { model: options.model }),
-					}),
-			// Worker tracks are admitted through the router pool: with routing on, delegation accepts only pool members.
-			routerPool: {
-				source: "sdk_models",
-				models: routerModels,
-			},
-			systemOneFetch: this.systemOne.fetch,
-			timers: this.timers,
-			machineFacts: "machineFacts" in options ? options.machineFacts : readHarnessMachineFacts,
-			systemOneEnabled,
-			...(omitShellOperations ? {} : { shellOperations: this.shell }),
-			customTools: options.customTools,
-			// Worktree-sync git runs against the same stateful repository the SDK's own git reads see.
-			worktreeSyncEnginePorts: {
-				// Git runs against the virtual repository; the engine's sh/cmd gate commands run through the scripted shell port.
-				exec: (command, args, options) =>
-					command === "git"
-						? this.git.exec(command, args, options)
-						: this.shell.execEngine(command, args, options),
-				observe: (pid) => (this.processTable.isAlive(pid) ? "alive" : "dead"),
-				pid: this.processTable.self,
-				// A share-mode rename failure the virtual IO raises retries on every platform, on the session clock.
-				atomicWrite: { isTransientError: isTransientFsShareError },
-			},
-		});
+		let createResult: Awaited<ReturnType<typeof createAgentSession>>;
+		try {
+			createResult = await createAgentSession({
+				cwd,
+				hostedChannels: options.hostedChannels,
+				agentDir,
+				...(isOkf ? { backgroundInputStartup: "host" as const } : {}),
+				// Closing warnings (a session's terminal disclosures) reach the world's warnings, not the process's stderr, unless the creation
+				// supplies its own sink (`null`: none).
+				onClosingWarnings:
+					options.closingSink === undefined
+						? (warnings) => this.noteWarnings(warnings, agentDir)
+						: (options.closingSink ?? undefined),
+				authStorage: this.authStorage,
+				modelRegistry,
+				settingsManager,
+				sessionManager,
+				...(options.resourceLoader === undefined && extensionLoader === undefined
+					? {}
+					: { resourceLoader: options.resourceLoader ?? extensionLoader }),
+				...(options.executionLoopMode === undefined ? {} : { executionLoopMode: options.executionLoopMode }),
+				...(options.subscriptionAllowance === undefined
+					? {}
+					: { subscriptionAllowance: options.subscriptionAllowance }),
+				...(options.maxRetainedTerminalTasks === undefined
+					? {}
+					: { maxRetainedTerminalTasks: options.maxRetainedTerminalTasks }),
+				...(options.workerTerminalDelivery === undefined
+					? {}
+					: { workerTerminalDelivery: options.workerTerminalDelivery }),
+				...(options.codeDuplicateFileLister === undefined
+					? {}
+					: { codeDuplicateFileLister: options.codeDuplicateFileLister }),
+				...(options.orchestrationProfile === undefined
+					? { model }
+					: {
+							orchestrationProfile: options.orchestrationProfile,
+							...(options.model === undefined ? {} : { model: options.model }),
+						}),
+				// Worker tracks are admitted through the router pool: with routing on, delegation accepts only pool members.
+				routerPool: {
+					source: "sdk_models",
+					models: routerModels,
+				},
+				systemOneFetch: this.systemOne.fetch,
+				timers: this.timers,
+				machineFacts: "machineFacts" in options ? options.machineFacts : readHarnessMachineFacts,
+				systemOneEnabled,
+				...(omitShellOperations ? {} : { shellOperations: this.shell }),
+				customTools: options.customTools,
+				// Worktree-sync git runs against the same stateful repository the SDK's own git reads see.
+				worktreeSyncEnginePorts: {
+					// Git runs against the virtual repository; the engine's sh/cmd gate commands run through the scripted shell port.
+					exec: (command, args, options) =>
+						command === "git"
+							? this.git.exec(command, args, options)
+							: this.shell.execEngine(command, args, options),
+					observe: (pid) => (this.processTable.isAlive(pid) ? "alive" : "dead"),
+					pid: this.processTable.self,
+					// A share-mode rename failure the virtual IO raises retries on every platform, on the session clock.
+					atomicWrite: { isTransientError: isTransientFsShareError },
+				},
+			});
+		} catch (error) {
+			if (rawDisposeLoader) {
+				try {
+					await rawDisposeLoader();
+				} catch {}
+			}
+			throw error;
+		}
+		const { session, getExtensionRunner, extensionsResult } = createResult;
 		// Caller observation of production operations only: each native method runs unchanged, and its promise (preflight and tail
 		// included) is what close joins. Test synchronization gates are never tracked.
 		const trace = this.trace;
@@ -5558,7 +5571,8 @@ export const SDK_CONSTRUCTION_FAILURE_EXPECTED: SdkConstructionFailureWitness = 
 	drained: {
 		failure: { message: SDK_EXTENSION_READ_FAILURE },
 		sinkCalls: [[SDK_MEMORY_WARNING]],
-		loaderDisposals: 1,
+		// Caller-supplied resourceLoader instances remain owned by the caller on failed createAgentSession (rollback/retry).
+		loaderDisposals: 0,
 		memoryFaultFired: true,
 		worldWarnings: [],
 	},
@@ -5572,7 +5586,8 @@ export const SDK_CONSTRUCTION_FAILURE_EXPECTED: SdkConstructionFailureWitness = 
 			},
 		},
 		sinkCalls: [[SDK_MEMORY_WARNING]],
-		loaderDisposals: 1,
+		// Caller-supplied resourceLoader instances remain owned by the caller on failed createAgentSession (rollback/retry).
+		loaderDisposals: 0,
 		memoryFaultFired: true,
 		worldWarnings: [],
 	},
@@ -5582,7 +5597,8 @@ export const SDK_CONSTRUCTION_FAILURE_EXPECTED: SdkConstructionFailureWitness = 
 			cause: { name: "Error", message: SDK_EXTENSION_READ_FAILURE },
 		},
 		sinkCalls: [],
-		loaderDisposals: 1,
+		// Caller-supplied resourceLoader instances remain owned by the caller on failed createAgentSession (rollback/retry).
+		loaderDisposals: 0,
 		memoryFaultFired: true,
 		worldWarnings: [],
 	},
@@ -5608,7 +5624,8 @@ export const SDK_CONSTRUCTION_FAILURE_EXPECTED: SdkConstructionFailureWitness = 
 				],
 			},
 		},
-		loaderDisposals: 1,
+		// Caller-supplied resourceLoader instances remain owned by the caller on failed createAgentSession (rollback/retry).
+		loaderDisposals: 0,
 		memoryFaultFired: true,
 		worldWarnings: [],
 		artifactFiles: { seeded: 2, afterDisposal: 2 },
@@ -5619,7 +5636,8 @@ export const SDK_CONSTRUCTION_FAILURE_EXPECTED: SdkConstructionFailureWitness = 
 			message: `${SDK_EXTENSION_READ_FAILURE} ${SDK_MEMORY_WARNING}`,
 			cause: { name: "Error", message: SDK_EXTENSION_READ_FAILURE },
 		},
-		loaderDisposals: 1,
+		// Caller-supplied resourceLoader instances remain owned by the caller on failed createAgentSession (rollback/retry).
+		loaderDisposals: 0,
 		memoryFaultFired: true,
 		worldWarnings: [],
 		artifactFiles: { seeded: 2, afterDisposal: 0 },

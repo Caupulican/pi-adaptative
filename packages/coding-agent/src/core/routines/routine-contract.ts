@@ -96,7 +96,6 @@ import {
 	watchConditionSchema,
 } from "./watch-contract.ts";
 import { parseWorkerWatchScope, type WorkerWatchScope } from "./worker-watch-scope.ts";
-
 export const MIN_ROUTINE_INTERVAL_MS = 10_000;
 export const MAX_ROUTINE_ID_CHARS = 128;
 export const MAX_ROUTINE_COMMAND_ID_CHARS = 64;
@@ -151,7 +150,6 @@ export const MAX_ROUTINE_INTAKE_NOTICE_PROMPT_CHARS = 600;
 /** Every intake spend is accounted under this operation prefix, one operation per pass. */
 export const ROUTINE_INTAKE_OPERATION_PREFIX = "routine-intake:";
 const MAX_ROUTINE_SOURCE_ID_CHARS = 512;
-
 const expiresAtField = Type.Optional(
 	Type.Integer({
 		minimum: 0,
@@ -160,7 +158,6 @@ const expiresAtField = Type.Optional(
 			"Optional UTC epoch-ms end, in the future. No new slot or CI attempt is taken at or after it; once work already admitted has finished and been delivered, the routine is removed and the owner is told once. Send a later value to extend it.",
 	}),
 );
-
 const readyFields = {
 	readyBy: Type.Optional(
 		Type.Literal(true, {
@@ -177,7 +174,6 @@ const readyFields = {
 		}),
 	),
 };
-
 const intervalSchema = Type.Object(
 	{
 		kind: Type.Literal("interval"),
@@ -205,7 +201,6 @@ const onceSchema = Type.Object(
 	},
 	{ additionalProperties: false },
 );
-
 const calendarSchema = Type.Object(
 	{
 		kind: Type.Literal("calendar"),
@@ -249,7 +244,6 @@ const calendarSchema = Type.Object(
 	},
 	{ additionalProperties: false },
 );
-
 export const ciEventSchema = Type.Object(
 	{
 		kind: Type.Literal("event"),
@@ -281,7 +275,6 @@ export const ciEventSchema = Type.Object(
 	},
 	{ additionalProperties: false },
 );
-
 const githubEventSchema = Type.Object(
 	{
 		kind: Type.Literal("event"),
@@ -320,7 +313,6 @@ const githubEventSchema = Type.Object(
 	},
 	{ additionalProperties: false },
 );
-
 const watchEventSchema = Type.Object(
 	{
 		kind: Type.Literal("event"),
@@ -339,7 +331,6 @@ const watchEventSchema = Type.Object(
 	},
 	{ additionalProperties: false },
 );
-
 // Persisted schedules admit the authored fields plus their host-owned anchors.
 const scheduleInputFields = {
 	interval: Object.keys(intervalSchema.properties),
@@ -349,7 +340,6 @@ const scheduleInputFields = {
 	watch: Object.keys(watchEventSchema.properties),
 	once: Object.keys(onceSchema.properties),
 };
-
 /** Only schedules the host can execute are accepted; calendar rules are validated by the calendar owner. */
 export const routineScheduleInputSchema = Type.Union([
 	intervalSchema,
@@ -359,7 +349,6 @@ export const routineScheduleInputSchema = Type.Union([
 	githubEventSchema,
 	watchEventSchema,
 ]);
-
 /** Model-facing authoring input. Recipient and compiled authority are host-owned and absent from this schema. */
 export const routineAuthoringSchema = Type.Object(
 	{
@@ -369,7 +358,6 @@ export const routineAuthoringSchema = Type.Object(
 	},
 	{ additionalProperties: false },
 );
-
 export type RoutineScheduleInput = Static<typeof routineScheduleInputSchema>;
 export type RoutineAuthoringInput = Static<typeof routineAuthoringSchema>;
 /**
@@ -416,12 +404,10 @@ export type RoutineCursor =
 			readonly fires: number;
 			readonly spent?: true;
 	  };
-
 export type PersistentRoutineTarget =
 	| { readonly kind: "bot"; readonly agentId: string }
 	| { readonly kind: "team"; readonly teamId: string; readonly teamIncarnationId?: string }
 	| { readonly kind: "session"; readonly parentSessionId: string };
-
 /** Explicit schedule. The cursor is mutable independently of immutable routine revision. */
 export type RoutineSchedule =
 	/**
@@ -445,14 +431,12 @@ export type RoutineSchedule =
 	| RoutineGithubSchedule
 	/** A condition the host evaluates in code while the session is open; the store decides its firings. */
 	| RoutineWatchSchedule;
-
 /**
  * Early start of a clock slot: with `readyBy` the slot is when the result should be ready, so its run may be claimed
  * up to the lead before it ({@link routineStartWindow}); `readyLeadMs` fixes the lead, otherwise it is derived from
  * the routine's measured runs ({@link routineReadyLead}). Neither is part of slot identity ({@link routineSlotRule}).
  */
 export interface RoutineReadyWindow extends Readonly<Pick<Static<typeof intervalSchema>, "readyBy" | "readyLeadMs">> {}
-
 export interface RoutineGithubSchedule extends Readonly<Omit<Static<typeof githubEventSchema>, "kinds" | "authors">> {
 	readonly kinds: readonly GithubThreadEventKind[];
 	readonly authors?: readonly string[];
@@ -460,7 +444,6 @@ export interface RoutineGithubSchedule extends Readonly<Omit<Static<typeof githu
 	readonly anchorReplayGaps: string;
 	readonly anchorAt: number;
 }
-
 /**
  * A condition the host evaluates in code while the session is open. It is decided by the watch monitor and the store,
  * never by the session's host-event ledger, so it carries no ledger anchor.
@@ -468,16 +451,13 @@ export interface RoutineGithubSchedule extends Readonly<Omit<Static<typeof githu
 export interface RoutineWatchSchedule extends Readonly<Omit<Static<typeof watchEventSchema>, "condition">> {
 	readonly condition: WatchCondition;
 }
-
 /** The event schedules the session's host-event ledger decides: CI attempts and GitHub occurrences. */
 export type RoutineEventSchedule = Exclude<Extract<RoutineSchedule, { kind: "event" }>, RoutineWatchSchedule>;
-
 /** Host-owned ledger position an event routine is authored at: later events only. */
 export interface RoutineEventAnchor {
 	readonly ordinal: number;
 	readonly replayGaps: string;
 }
-
 /** One retained host event as the owning session decides it; never a copy of ledger custody. */
 export interface RoutineHostEventFact {
 	readonly acceptedOrdinal: number;
@@ -493,12 +473,10 @@ export interface RoutineHostEventFact {
 	 */
 	readonly rootApplicable: boolean;
 }
-
 export interface RoutineHostEventFeed {
 	readonly events: readonly RoutineHostEventFact[];
 	readonly replayGaps: string;
 }
-
 /** How a routine came to exist when the host, not a tool call, created it. Fixed at creation. */
 export interface RoutineOrigin {
 	readonly kind: "owner-intake";
@@ -509,7 +487,6 @@ export interface RoutineOrigin {
 	/** The end the owner stated, in their own words, for a request meant only until something happens; told to each run. */
 	readonly endCondition?: string;
 }
-
 /** One owner request an intake pass extracted and grounded, decided at most once. */
 export interface RoutineIntakeRequest {
 	readonly key: string;
@@ -530,13 +507,11 @@ export interface RoutineIntakeRequest {
 	 */
 	readonly outcome?: RoutineIntakeDecision;
 }
-
 /** How one intake request ended: a routine, a refusal the owner is told about, or nothing to tell (no request). */
 export type RoutineIntakeDecision =
 	| { readonly kind: "created"; readonly routineId: string }
 	| { readonly kind: "refused"; readonly reason: string }
 	| { readonly kind: "passed" };
-
 /** The intake pass in flight, retained so a restart neither re-reads its sources nor spends on them twice. */
 export interface RoutineIntakeBatch {
 	readonly operationId: string;
@@ -548,14 +523,12 @@ export interface RoutineIntakeBatch {
 	/** Requests the same extraction found but the host could not compile, retained with the requests. */
 	readonly dropped?: readonly RoutineIntakeDrop[];
 }
-
 /** One consumed intake origin, kept for replay refusal and the per-session window cap. */
 export interface RoutineIntakeConsumption {
 	readonly key: string;
 	readonly parentSessionId: string;
 	readonly at: number;
 }
-
 /** One session's routine-intake state in the routine store. */
 export interface RoutineIntakeSession {
 	readonly parentSessionId: string;
@@ -571,7 +544,6 @@ export interface RoutineIntakeSession {
 	readonly unannounced?: readonly RoutineIntakeNoticeRecord[];
 	readonly updatedAt: number;
 }
-
 /** One write of a session's intake state; its parts apply together. */
 export interface RoutineIntakeChange {
 	/** The newest owner source intake finished with; never moved back. */
@@ -583,7 +555,6 @@ export interface RoutineIntakeChange {
 	/** Request keys whose notices the transcript accepted. */
 	readonly announced?: readonly string[];
 }
-
 /** A host intake creation whose parent branch changed after its request was judged; nothing was written. */
 export class RoutineIntakeBranchChanged extends Error {
 	constructor(message: string) {
@@ -591,20 +562,16 @@ export class RoutineIntakeBranchChanged extends Error {
 		this.name = "RoutineIntakeBranchChanged";
 	}
 }
-
 /** Why the store refused a host intake creation; anything else thrown is not a refusal and may be retried. */
 export type RoutineIntakeRefusalReason = "consumed" | "window_cap" | "live_cap" | "admission";
-
 export class RoutineIntakeRefusal extends Error {
 	readonly reason: RoutineIntakeRefusalReason;
-
 	constructor(reason: RoutineIntakeRefusalReason, message: string) {
 		super(message);
 		this.name = "RoutineIntakeRefusal";
 		this.reason = reason;
 	}
 }
-
 /**
  * A host's admission guard refused a routine dispatch (its session opened, its away host closed, its origin left the
  * branch). When no execution of the run exists, nothing was handed to an executor and the run returns to pending.
@@ -615,7 +582,6 @@ export class RoutineAdmissionRefused extends Error {
 		this.name = "RoutineAdmissionRefused";
 	}
 }
-
 export interface PersistentRoutineDefinition extends RoutineSaveOrigin {
 	readonly routineId: string;
 	readonly incarnationId: string;
@@ -634,7 +600,6 @@ export interface PersistentRoutineDefinition extends RoutineSaveOrigin {
 	readonly createdAt: string;
 	readonly updatedAt: string;
 }
-
 /** Store input is host-authored. Tool callers provide RoutineAuthoringInput, never a target or snapshot. */
 export interface UpsertPersistentRoutineInput extends RoutineSaveOrigin {
 	readonly routineId: string;
@@ -671,7 +636,6 @@ export interface UpsertPersistentRoutineInput extends RoutineSaveOrigin {
 	 */
 	readonly toolAnsweredSources?: readonly string[];
 }
-
 export type RoutineOccurrencePhase = "pending" | "claimed" | "dispatching" | "running" | "uncertain" | "terminal";
 export type RoutineOccurrenceTrigger =
 	| { readonly kind: "schedule"; readonly scheduledAt: number; readonly missedCount: number }
@@ -721,7 +685,6 @@ export type RoutineEventTrigger =
 			readonly bodiesElided?: true;
 	  };
 export type RoutineTerminalOutcome = "succeeded" | "failed" | "cancelled" | "uncertain";
-
 export interface RoutineResult {
 	readonly outcome: RoutineTerminalOutcome;
 	readonly summary: string;
@@ -734,7 +697,6 @@ export interface RoutineResult {
 	/** The worker reported, and the host accepted, that this succeeded run found the routine's stated end reached. */
 	readonly conditionMet?: true;
 }
-
 export interface RoutineOccurrence {
 	readonly occurrenceId: string;
 	readonly routineId: string;
@@ -777,15 +739,12 @@ export interface RoutineOccurrence {
 	 */
 	readonly progressUntrusted?: true;
 }
-
 /** Why a due run was not run away for lack of room under the away spend bound. */
 export const ROUTINE_AWAY_SPEND_REFUSAL =
 	"the away spend bound (routines.away.maxUsdPerDay) has no room for another run in the last 24 hours; this run waits for its session to open.";
-
 /** Why a due slot was not run away while an earlier run away of its routine is not yet delivered. */
 export const ROUTINE_AWAY_HELD_REASON =
 	"an earlier run away of it has not been delivered to its session yet, so later slots wait for the session to open and its next run's missed count covers them.";
-
 /** Recreating a routine with the same id never transfers its previous runs. */
 export function routineOwnsOccurrence(
 	routine: Pick<PersistentRoutineDefinition, "routineId" | "incarnationId">,
@@ -793,7 +752,6 @@ export function routineOwnsOccurrence(
 ): boolean {
 	return occurrence.routineId === routine.routineId && occurrence.definition.incarnationId === routine.incarnationId;
 }
-
 /**
  * Whether an away claim holds the routine's next slot: a run away of this incarnation is unfinished, or its result is
  * not yet delivered. One run away per routine waits for its session at a time; later slots stay due for the session.
@@ -817,7 +775,6 @@ export function routineAwayHeld(
 	}
 	return false;
 }
-
 /**
  * Whether the journal may drop an entry: everything it owes was delivered, and it is finished, or uncertain past
  * {@link ROUTINE_UNCERTAIN_RETENTION_MS} since its last transition (its uncertainty was already delivered).
@@ -830,7 +787,6 @@ export function routineOccurrenceSettled(item: RoutineOccurrence, nowMs: number)
 			(item.phase === "uncertain" && item.updatedAt <= nowMs - ROUTINE_UNCERTAIN_RETENTION_MS))
 	);
 }
-
 /**
  * When an entry stops holding journal room by time alone: an uncertain run whose uncertainty was delivered, once the
  * uncertain retention passes. Undefined when it settles only with a store change, or already settled.
@@ -845,7 +801,6 @@ export function routineSettlesAt(item: RoutineOccurrence, nowMs: number): number
 	const at = item.updatedAt + ROUTINE_UNCERTAIN_RETENTION_MS;
 	return at > nowMs ? at : undefined;
 }
-
 /**
  * Whether a routine may admit one more run: it holds fewer than {@link ROUTINE_JOURNAL_SHARE} unsettled entries; when
  * it may not, the earliest instant one of them settles by time (undefined: only a store change frees its share).
@@ -865,17 +820,14 @@ export function routineJournalShare(
 	}
 	return held < ROUTINE_JOURNAL_SHARE ? { fits: true } : { fits: false, ...(exit === undefined ? {} : { exit }) };
 }
-
 /** Whether the journal may drop the entry now: settled, and no longer charged to the away spend bound. */
 export function routineJournalRemovable(item: RoutineOccurrence, nowMs: number): boolean {
 	return routineOccurrenceSettled(item, nowMs) && !routineAwayCharged(item, nowMs);
 }
-
 export interface RoutineDelivery {
 	readonly occurrence: RoutineOccurrence;
 	readonly result: RoutineResult;
 }
-
 export interface RoutineDefinitionView extends PersistentRoutineDefinition {
 	readonly cursor: RoutineCursor;
 	readonly nextRunAt: number;
@@ -913,13 +865,11 @@ export interface RoutineDefinitionView extends PersistentRoutineDefinition {
 	 */
 	readonly progress?: RoutineProgress;
 }
-
 export interface RoutineConditionMet {
 	readonly at: number;
 	/** The occurrence whose result reported it. */
 	readonly occurrenceId: string;
 }
-
 export interface RoutineFailurePause {
 	/** Failed results in a row that paused it. */
 	readonly after: number;
@@ -929,9 +879,7 @@ export interface RoutineFailurePause {
 	/** That result's first line, redacted and bounded. */
 	readonly lastError: string;
 }
-
 export const ROUTINE_LAST_STATUSES = ["queued", "running", "succeeded", "failed", "cancelled", "uncertain"] as const;
-
 /** The instant a claim is attributed to: its scheduled slot, the manual request time or the event claim time. */
 export function routineTriggerAt(trigger: RoutineOccurrenceTrigger): number {
 	if (trigger.kind === "schedule") return trigger.scheduledAt;
@@ -939,7 +887,6 @@ export function routineTriggerAt(trigger: RoutineOccurrenceTrigger): number {
 	if (trigger.kind === "condition") return trigger.metAt;
 	return trigger.kind === "manual" ? trigger.requestedAt : trigger.triggeredAt;
 }
-
 /**
  * Whether a routine has ended at `nowMs`: its one-run event routine took its run (`spent`, whose result is the last
  * word), a run reported the end the owner stated met (`condition`, announced once), or its end time passed
@@ -961,7 +908,6 @@ export function routineEnded(
 		return "spent";
 	return schedule.expiresAt !== undefined && nowMs >= schedule.expiresAt ? "expired" : undefined;
 }
-
 /**
  * Whether every occurrence of the routine's incarnation is past dispatch and has its results delivered, so removing
  * the routine loses no run and no result.
@@ -978,7 +924,6 @@ export function routineOccurrencesSettled(
 	}
 	return true;
 }
-
 /**
  * Whether an event satisfies an event schedule's filter: a CI attempt a CI filter, a GitHub occurrence a GitHub
  * filter. Root applicability is decided by the caller.
@@ -995,7 +940,6 @@ export function routineEventMatches(
 		(schedule.workflowPath === undefined || schedule.workflowPath === event.workflowPath)
 	);
 }
-
 /** What a GitHub routine asks its session's source to collect; it starts at the instant its filter was saved. */
 export function routineGithubInterest(schedule: RoutineGithubSchedule): GithubThreadInterest {
 	return {
@@ -1007,14 +951,12 @@ export function routineGithubInterest(schedule: RoutineGithubSchedule): GithubTh
 		since: new Date(schedule.anchorAt).toISOString(),
 	};
 }
-
 /** Every event a run carries, oldest first; the deciding one last. */
 export function routineTriggerEvents(
 	trigger: RoutineEventTrigger,
 ): readonly (CiAttemptTerminalEvent | GithubThreadEvent)[] {
 	return "earlier" in trigger && trigger.earlier ? [...trigger.earlier, trigger.event] : [trigger.event];
 }
-
 export interface RoutineOccurrenceClaimInput {
 	readonly nowMs: number;
 	/** Opening instant of the live session, for session-only clock slot eligibility. */
@@ -1036,7 +978,6 @@ export interface RoutineOccurrenceClaimInput {
 	/** Present only for a host running routines away: every claim it makes is admitted under this bound. */
 	readonly away?: RoutineAwayClaimGate;
 }
-
 /** A closed parent's event routines its away feed asks the store to decide; the store rechecks each under its lock. */
 export interface AwayEventDecisionInput {
 	readonly nowMs: number;
@@ -1045,7 +986,6 @@ export interface AwayEventDecisionInput {
 	/** The host events the away feed holds sealed for this parent. */
 	readonly hostEvents: RoutineHostEventFeed;
 }
-
 export interface AwayEventDecisionResult {
 	/** Pending occurrences recorded for decided attempts. */
 	readonly decided: readonly string[];
@@ -1056,7 +996,6 @@ export interface AwayEventDecisionResult {
 	/** Routines holding their whole journal share; their new attempts stay undecided. */
 	readonly shareFull: readonly string[];
 }
-
 export interface RoutineClaimResult {
 	readonly claimed: readonly RoutineOccurrence[];
 	/**
@@ -1084,7 +1023,6 @@ export interface RoutineClaimResult {
 	 */
 	readonly awayHeld: readonly string[];
 }
-
 export interface RoutineEventDecision {
 	/**
 	 * The routine's cursor once these events are decided, before any occurrence is recorded: `skipped` adds the
@@ -1094,13 +1032,11 @@ export interface RoutineEventDecision {
 	/** Current matching attempts, oldest first, excluding replay keys already held by the caller. */
 	readonly candidates: readonly RoutineHostEventFact[];
 }
-
 export function routineJournalKeys(occurrences: Iterable<RoutineOccurrence>): ReadonlySet<string> {
 	const keys = new Set<string>();
 	for (const occurrence of occurrences) for (const key of routineOccurrenceReplayKeys(occurrence)) keys.add(key);
 	return keys;
 }
-
 /**
  * Decides an event routine against the retained host events, with the root note's gate: the event's source has
  * sealed in this live session, the event is its subject's current completed observation, and the subject is a
@@ -1158,7 +1094,6 @@ export function decideRoutineEvents(
 	if (!candidates.length && isDeepStrictEqual(next, cursor)) return undefined;
 	return { cursor: next, candidates };
 }
-
 /** Ledger order; snapshots of one seal share an ordinal and are ordered by source position, then identity. */
 export function compareRoutineHostEvents(left: RoutineHostEventFact, right: RoutineHostEventFact): number {
 	return (
@@ -1167,14 +1102,12 @@ export function compareRoutineHostEvents(left: RoutineHostEventFact, right: Rout
 		(left.event.eventId < right.event.eventId ? -1 : left.event.eventId > right.event.eventId ? 1 : 0)
 	);
 }
-
 export interface RoutineOccurrenceListFilter {
 	readonly parentSessionId?: string;
 	readonly routineId?: string;
 	readonly phases?: readonly RoutineOccurrencePhase[];
 	readonly limit?: number;
 }
-
 export function parseRoutineAuthoringInput(value: unknown): RoutineAuthoringInput {
 	if (!isPlainRecord(value) || !hasOnlyKeys(value, ["routineId", "prompt", "schedule"]))
 		throw new TypeError("Routine authoring input is invalid.");
@@ -1189,7 +1122,6 @@ export function parseRoutineAuthoringInput(value: unknown): RoutineAuthoringInpu
 	const schedule = parseRoutineScheduleInput(value.schedule);
 	return { routineId: value.routineId, prompt: value.prompt.trim(), schedule };
 }
-
 export function parseRoutineScheduleInput(
 	value: unknown,
 ): Exclude<RoutineScheduleInput, { source: "watch" }> | RoutineWatchSchedule {
@@ -1274,9 +1206,7 @@ export function parseRoutineScheduleInput(
 		"Routine schedule must be an executable interval, one-time UTC instant, calendar rule, CI event filter, GitHub event filter or watch condition.",
 	);
 }
-
 type GithubRoutineFilter = Omit<Static<typeof githubEventSchema>, "stopAfterFirstRun" | "expiresAt">;
-
 /**
  * The canonical GitHub filter: kinds in contract order, logins lowercase and distinct, and the kind table's listener
  * rules (a high-volume kind needs a scope that narrows it).
@@ -1334,7 +1264,6 @@ function githubRoutineFilter(value: Record<string, unknown>): GithubRoutineFilte
 		...(authors === undefined ? {} : { authors }),
 	};
 }
-
 /** Unique conclusions in contract order; an omitted filter means failed attempts only. */
 function canonicalRoutineConclusions(value: unknown): CiTerminalConclusion[] {
 	if (value === undefined) return ["failure"];
@@ -1347,7 +1276,6 @@ function canonicalRoutineConclusions(value: unknown): CiTerminalConclusion[] {
 		throw new TypeError("Routine CI conclusions must be a non-empty list of distinct terminal conclusions.");
 	return CI_TERMINAL_CONCLUSIONS.filter((conclusion) => value.includes(conclusion));
 }
-
 /** Authored form of a stored schedule, without host-owned anchors. */
 export function routineScheduleInputOf(schedule: RoutineSchedule): RoutineScheduleInput {
 	const fields = scheduleInputFields[schedule.kind === "event" ? schedule.source : schedule.kind];
@@ -1361,7 +1289,6 @@ export function routineScheduleInputOf(schedule: RoutineSchedule): RoutineSchedu
 	}
 	return input as RoutineScheduleInput;
 }
-
 /**
  * Fields that place slots. Start windows (the late bounds and the early `readyBy` lead) and end times are excluded:
  * changing one must neither replay nor move a slot, so an end time is extended in place.
@@ -1403,7 +1330,6 @@ export function routineSlotRule(schedule: RoutineScheduleInput): RoutineSchedule
 			};
 	}
 }
-
 /**
  * Why this runtime cannot place a stored schedule's slots: a calendar zone saved on a runtime whose time zone data has
  * it and missing here. Undefined for every other schedule.
@@ -1412,7 +1338,6 @@ export function routineZoneUnsupported(schedule: RoutineSchedule): string | unde
 	if (schedule.kind !== "calendar" || isCalendarTimeZone(schedule.timeZone)) return undefined;
 	return `Calendar time zone "${schedule.timeZone}" is not supported by this runtime, so the routine's slots cannot be placed here.`;
 }
-
 /**
  * When the cursor's next slot may start, the one due computation the live session and the away daemon share: `slot`
  * is the slot's identity, `opensAt` the earliest instant its run may be claimed. Without `readyBy`, for a slot at or
@@ -1443,12 +1368,10 @@ export function routineStartWindow(
 	const floor = previous === undefined ? slot - lead : previous + Math.ceil((slot - previous) / 2);
 	return { slot, opensAt: Math.min(slot, Math.max(slot - lead, floor, Date.parse(routine.updatedAt))) };
 }
-
 /** When a stored routine's next slot may start ({@link routineStartWindow}); `nextRunAt` when it has no slot. */
 export function routineOpensAt(routine: RoutineDefinitionView, occurrences: Iterable<RoutineOccurrence>): number {
 	return routineStartWindow(routine, routine.cursor, occurrences)?.opensAt ?? routine.nextRunAt;
 }
-
 /** Phases of a run that has not finished: a `readyBy` window does not open early while one exists. */
 export const ROUTINE_UNFINISHED_PHASES: readonly RoutineOccurrencePhase[] = [
 	"pending",
@@ -1457,7 +1380,6 @@ export const ROUTINE_UNFINISHED_PHASES: readonly RoutineOccurrencePhase[] = [
 	"running",
 	"uncertain",
 ];
-
 /** Cursor of a newly authored or changed schedule; a calendar rule that never matches a representable instant gets null. */
 export function initialRoutineCursor(schedule: RoutineSchedule): RoutineCursor {
 	switch (schedule.kind) {
@@ -1479,7 +1401,6 @@ export function initialRoutineCursor(schedule: RoutineSchedule): RoutineCursor {
 				: { kind: "event", throughOrdinal: schedule.anchorOrdinal, replayGaps: schedule.anchorReplayGaps };
 	}
 }
-
 /** Cursor once the slot at `scheduledAt` is consumed (claimed, reported or already journaled). */
 export function routineCursorAfter(
 	schedule: Exclude<RoutineSchedule, { kind: "event" }>,
@@ -1491,7 +1412,6 @@ export function routineCursorAfter(
 		return { kind: "calendar", nextAt: nextCalendarSlotAfter(schedule, scheduledAt) ?? null };
 	return { kind: "once", consumed: true };
 }
-
 /** The slot before the cursor's next one, when one exists after the anchor; undefined for once and event schedules. */
 export function routinePreviousSlot(schedule: RoutineSchedule, cursor: RoutineCursor): number | undefined {
 	if (schedule.kind === "interval" && cursor.kind === "interval" && cursor.nextIndex > 1)
@@ -1500,7 +1420,6 @@ export function routinePreviousSlot(schedule: RoutineSchedule, cursor: RoutineCu
 	const previous = latestCalendarSlotAtOrBefore(schedule, cursor.nextAt - 1, schedule.anchorAt);
 	return previous > schedule.anchorAt ? previous : undefined;
 }
-
 /**
  * A clock cursor restarted at the first slot after `nowMs`, when the slot before its next one is later than `nowMs`.
  * The cursor then moved past a slot that is still in the future: it was consumed while the clock read later than now
@@ -1529,7 +1448,6 @@ export function rebasedRoutineCursor(
 		...(cursor.skipped === undefined ? {} : { skipped: cursor.skipped }),
 	};
 }
-
 export function parseRoutineDefinition(value: unknown): PersistentRoutineDefinition | undefined {
 	if (
 		!isPlainRecord(value) ||
@@ -1606,7 +1524,6 @@ export function parseRoutineDefinition(value: unknown): PersistentRoutineDefinit
 		return undefined;
 	}
 }
-
 export function parseRoutineDefinitionView(value: unknown): RoutineDefinitionView | undefined {
 	if (!isPlainRecord(value)) return undefined;
 	const {
@@ -1740,7 +1657,6 @@ export function parseRoutineDefinitionView(value: unknown): RoutineDefinitionVie
 		return undefined;
 	}
 }
-
 export function parseRoutineOccurrence(value: unknown): RoutineOccurrence | undefined {
 	if (
 		!isPlainRecord(value) ||
@@ -2106,7 +2022,6 @@ export function parseRoutineOccurrence(value: unknown): RoutineOccurrence | unde
 		return undefined;
 	}
 }
-
 /** Both retained result versions obey the same payload identity and delivery contract. */
 function parseRoutineResult(value: unknown, parentSessionId: string): RoutineResult {
 	if (
@@ -2160,7 +2075,6 @@ function parseRoutineResult(value: unknown, parentSessionId: string): RoutineRes
 		...(value.conditionMet === true ? { conditionMet: true as const } : {}),
 	};
 }
-
 /** Read migration for pre-contract bot/team interval records in `routineSchedules` or the old `routines` key. */
 export function parseLegacyRoutineDefinition(value: unknown): PersistentRoutineDefinition | undefined {
 	if (!isPlainRecord(value) || value.schedule !== undefined) return parseRoutineDefinition(value);
@@ -2189,7 +2103,6 @@ export function parseLegacyRoutineDefinition(value: unknown): PersistentRoutineD
 		updatedAt: value.updatedAt,
 	});
 }
-
 /** Validate the authored fields once, then require the stored anchors and canonical filters. */
 export function parseRoutineSchedule(value: unknown): RoutineSchedule {
 	if (!isPlainRecord(value)) throw new TypeError("Routine schedule is invalid.");
@@ -2251,7 +2164,6 @@ export function parseRoutineSchedule(value: unknown): RoutineSchedule {
 		return authored;
 	throw new TypeError("Persisted watch schedule requires a canonical condition.");
 }
-
 export function parseRoutineTarget(value: unknown): PersistentRoutineTarget {
 	if (!isPlainRecord(value)) throw new TypeError("Routine target is invalid.");
 	if (value.kind === "bot" && hasOnlyKeys(value, ["kind", "agentId"]))
@@ -2268,11 +2180,9 @@ export function parseRoutineTarget(value: unknown): PersistentRoutineTarget {
 		return { kind: "session", parentSessionId: boundedString(value.parentSessionId, 200, "parent session id") };
 	throw new TypeError("Routine target kind is unsupported.");
 }
-
 export function isRoutineId(value: string): boolean {
 	return value.length > 0 && value.length <= MAX_ROUTINE_ID_CHARS && /^[A-Za-z0-9][A-Za-z0-9_.-]*$/u.test(value);
 }
-
 export function parseRoutineCursor(value: unknown): RoutineCursor {
 	if (!isPlainRecord(value)) throw new TypeError("Routine cursor is invalid.");
 	if (value.consumedAt !== undefined && !isEpochMillis(value.consumedAt))
@@ -2334,7 +2244,6 @@ export function parseRoutineCursor(value: unknown): RoutineCursor {
 		};
 	throw new TypeError("Routine cursor is invalid.");
 }
-
 function parseRoutineOrigin(value: unknown): RoutineOrigin {
 	if (
 		!isPlainRecord(value) ||
@@ -2349,13 +2258,11 @@ function parseRoutineOrigin(value: unknown): RoutineOrigin {
 		...parseEndCondition(value.endCondition),
 	};
 }
-
 function parseEndCondition(value: unknown): { endCondition?: string } {
 	return value === undefined
 		? {}
 		: { endCondition: boundedString(value, MAX_ROUTINE_INTAKE_TEXT_CHARS, "intake end condition") };
 }
-
 /** Optional host-chosen timing parts: a bounded, non-empty list of bounded descriptions. */
 function parseIntakeDefaults(value: unknown): { defaults?: readonly string[] } {
 	if (value === undefined) return {};
@@ -2365,7 +2272,6 @@ function parseIntakeDefaults(value: unknown): { defaults?: readonly string[] } {
 		defaults: value.map((entry: unknown) => boundedString(entry, MAX_ROUTINE_INTAKE_TEXT_CHARS, "intake default")),
 	};
 }
-
 /** The host's intake identity for one creation; a malformed one is a programming error, not a refusal. */
 export function parseRoutineIntakeOrigin(value: unknown): RoutineIntakeOrigin {
 	if (
@@ -2381,7 +2287,6 @@ export function parseRoutineIntakeOrigin(value: unknown): RoutineIntakeOrigin {
 		...parseEndCondition(value.endCondition),
 	};
 }
-
 /** The persisted consumed-origin journal, oldest first; one malformed or repeated entry rejects the whole journal. */
 export function parseRoutineIntakeConsumptions(value: unknown): RoutineIntakeConsumption[] {
 	if (!Array.isArray(value) || value.length > MAX_ROUTINE_INTAKE_ORIGINS)
@@ -2404,7 +2309,6 @@ export function parseRoutineIntakeConsumptions(value: unknown): RoutineIntakeCon
 		};
 	});
 }
-
 /** The persisted per-session intake states, least recently written first; one invalid entry rejects them all. */
 export function parseRoutineIntakeSessions(value: unknown): RoutineIntakeSession[] {
 	if (!Array.isArray(value) || value.length > MAX_ROUTINE_INTAKE_SESSIONS)
@@ -2461,7 +2365,6 @@ export function parseRoutineIntakeSessions(value: unknown): RoutineIntakeSession
 		};
 	});
 }
-
 /** One retained intake notice; a malformed one rejects the session state. */
 export function parseRoutineIntakeNoticeRecord(value: unknown): RoutineIntakeNoticeRecord {
 	if (
@@ -2512,7 +2415,6 @@ export function parseRoutineIntakeNoticeRecord(value: unknown): RoutineIntakeNot
 		outcome: parsed,
 	};
 }
-
 function parseIntakeDecision(value: unknown): RoutineIntakeDecision {
 	if (isPlainRecord(value)) {
 		if (value.kind === "created" && hasOnlyKeys(value, ["kind", "routineId"]))
@@ -2526,7 +2428,6 @@ function parseIntakeDecision(value: unknown): RoutineIntakeDecision {
 	}
 	throw new TypeError("Routine intake decision is invalid.");
 }
-
 /**
  * One retained intake pass of `parentSessionId`; every source must be one of that session's. `origin` is the
  * unreleased notice anchor notices no longer use (each delivery captures its own); it is read and dropped.
@@ -2613,7 +2514,6 @@ export function parseRoutineIntakeBatch(value: unknown, parentSessionId: string)
 		...(dropped === undefined ? {} : { dropped }),
 	};
 }
-
 export function nextRoutineAt(schedule: RoutineSchedule, cursor: RoutineCursor): number | undefined {
 	if (schedule.kind === "once") {
 		if (cursor.kind !== "once") throw new TypeError("Routine cursor does not match its schedule.");
@@ -2633,11 +2533,9 @@ export function nextRoutineAt(schedule: RoutineSchedule, cursor: RoutineCursor):
 	const nextAt = schedule.anchorAt + schedule.intervalMs * cursor.nextIndex;
 	return Number.isSafeInteger(nextAt) && nextAt <= MAX_DATE_EPOCH_MS ? nextAt : undefined;
 }
-
 function validIsoInstant(value: unknown): value is string {
 	return isCanonicalIsoTimestamp(value) && Date.parse(value) >= 0;
 }
-
 /**
  * A quiet result, and one reporting the stated end met, extend the original payload so results without them keep
  * their digest.
@@ -2653,7 +2551,6 @@ export function routineResultDigest(
 		`${outcome}\0${summary}\0${recipient}${quiet ? "\0owner-update:none" : ""}${conditionMet ? "\0condition-met" : ""}`,
 	);
 }
-
 export function routineOccurrenceId(
 	definition: Pick<PersistentRoutineDefinition, "incarnationId" | "revision">,
 	trigger: RoutineOccurrenceTrigger,
@@ -2679,7 +2576,6 @@ export function routineOccurrenceId(
 	}
 	return `${definition.incarnationId}:${definition.revision}:${suffix}`;
 }
-
 /** A GitHub run is keyed by the occurrences it carries, as a set: a re-presented batch is the same occurrence. */
 function githubBatchId(
 	definition: Pick<PersistentRoutineDefinition, "incarnationId" | "revision">,
@@ -2688,7 +2584,6 @@ function githubBatchId(
 	const key = ["github", ...[...eventIds].sort()];
 	return `${definition.incarnationId}:${definition.revision}:event:${sha256Json(key)}`;
 }
-
 /**
  * The replay key of one event for a routine revision: what its journal entry or, once pruned, its tombstone records.
  * A CI attempt's is its occurrence id; a GitHub occurrence's is the id a run carrying it alone would have, so every
@@ -2702,7 +2597,6 @@ export function routineEventKey(
 		? routineOccurrenceId(definition, { kind: "event", triggeredAt: 0, acceptedOrdinal: 0, missedCount: 0, event })
 		: githubBatchId(definition, [event.eventId]);
 }
-
 /** The replay keys an occurrence consumes: its own id, and for a GitHub run every carried occurrence's key. */
 export function routineOccurrenceReplayKeys(
 	occurrence: Pick<RoutineOccurrence, "occurrenceId" | "trigger" | "definition">,
@@ -2716,11 +2610,9 @@ export function routineOccurrenceReplayKeys(
 		]),
 	];
 }
-
 function isElidedGithubEvent(event: GithubThreadEvent): boolean {
 	return event.body === undefined || (event.body.text === "" && (event.body.truncated || event.body.bytes === 0));
 }
-
 /**
  * A delivered GitHub run's history without the third party's words: each carried body keeps only its length, the
  * rest of the occurrence stays. The same object when there is nothing to drop (not a delivered terminal GitHub run,

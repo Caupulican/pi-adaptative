@@ -48,22 +48,10 @@ const ATTACHED_REDIR_RE = /^(?:\d*|&)(?:<<<?|<<-?|>>?\|?|<>&?|<).+/;
 const PRODUCER_REDIR_RE = /(?:(&>>?)|(?:(?:^|[\s;|&()])(\d+))?(>>?\|?))\s*(&\d+-?|&-|&[^\s;|&()]*|[^\s;|&()]*)/g;
 const RECV_REDIR_OP_RE = /^(\d*)(<<<?|<<-?|<>|<&|<|>>?\|?|>&?)$/;
 const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const SHELL_PIPE_TARGET = String.raw`\|&?\s*(?:["']?(?:(?:[A-Za-z]:)?(?:[\\/][^/\s\\;|&"']+)*[\\/])?(?:env|command|exec)["']?\s+(?:(?:-[uCa]|--unset|--chdir)\s+\S+|-(?!(?:[uCa]|-unset|-chdir)\s)\S*|[A-Za-z_][A-Za-z0-9_]*=\S*)\s+)*["']?(?:(?:[A-Za-z]:)?(?:[\\/][^/\s\\;|&"']+)*[\\/])?(?:sh|bash|zsh|dash|pwsh|powershell)(?:\.exe)?["']?(?=$|[\s;|&)<>"'])`;
-
-const SUSPICIOUS_SCRIPT_PATTERNS = [
-	{
-		label: "pipe-to-shell",
-		pattern: new RegExp(String.raw`\b(?:curl|wget)\b[^|;&]*${SHELL_PIPE_TARGET}`, "i"),
-	},
-	{
-		label: "encoded-exec",
-		pattern: new RegExp(String.raw`\bbase64\b[^|;&]*-d[^|;&]*${SHELL_PIPE_TARGET}`, "i"),
-	},
-	{
-		label: "eval-fetch",
-		pattern: /\beval\s+["']?\$\(\s*(?:curl|wget)\b/i,
-	},
-];
+const PRODUCER_CURL_RE = /\b(?:curl|wget)\b/i;
+const PRODUCER_BASE64_RE = /\bbase64\b/i;
+const BASE64_DECODE_FLAG_RE = /-d/i;
+const EVAL_FETCH_RE = /\beval\s+["']?\$\(\s*(?:curl|wget)\b/gi;
 
 function isPlainObject(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -487,10 +475,17 @@ function checkFileDependency(spec, cwdReal) {
 		: { flagged: true, reason: "uses a file: dependency resolving outside the repository root" };
 }
 
-function readShellToken(command, start) {
+function readShellToken(command, start, { allowLeadingNewline = false } = {}) {
 	let i = start;
-	while (i < command.length && /\s/.test(command[i])) i++;
-	if (i >= command.length || /[;|\n)]/.test(command[i]) || (command[i] === "&" && command[i + 1] !== ">")) return null;
+	while (
+		i < command.length &&
+		(command[i] === " " || command[i] === "\t" || (allowLeadingNewline && (command[i] === "\n" || command[i] === "\r")))
+	) {
+		i++;
+	}
+	if (i >= command.length || /[;|\n\r)#]/.test(command[i]) || (command[i] === "&" && command[i + 1] !== ">")) {
+		return null;
+	}
 	let raw = "";
 	let unquoted = "";
 	let quote = null;
@@ -605,25 +600,201 @@ function splitAttachedRedir(raw) {
 	return m ? { op: m[1], target: m[2] } : null;
 }
 
+function skipCommentAndNewline(command, start) {
+	let i = start;
+	while (i < command.length) {
+		while (i < command.length && /[ \t\r\n]/.test(command[i])) i++;
+		if (command[i] !== "#") break;
+		const nl = command.indexOf("\n", i + 1);
+		i = nl === -1 ? command.length : nl + 1;
+	}
+	return i;
+}
+
+function readReceiverToken(command, start) {
+	let i = start;
+	while (i < command.length && (command[i] === " " || command[i] === "\t")) i++;
+	if (
+		i >= command.length ||
+		/[;|\n\r)#<>]/.test(command[i]) ||
+		(command[i] === "&" && command[i + 1] !== ">")
+	) {
+		return null;
+	}
+	const first = command[i];
+	if (first === '"' || first === "'") {
+		let unquoted = "";
+		let j = i + 1;
+		while (j < command.length) {
+			const ch = command[j];
+			if (first === '"' && ch === "\\" && j + 1 < command.length) {
+				unquoted += command[j + 1];
+				j += 2;
+				continue;
+			}
+			if (ch === first) return { unquoted, end: j + 1 };
+			if (ch === "\n" || ch === "\r") return null;
+			unquoted += ch;
+			j++;
+		}
+		return null;
+	}
+	let j = i;
+	while (j < command.length && !/[\s;|&)<>"']/.test(command[j])) j++;
+	return j === i ? null : { unquoted: command.slice(i, j), end: j };
+}
+
+function skipLeadingRedir(command, pos) {
+	const tok = readShellToken(command, pos);
+	if (!tok) return null;
+	if (STANDALONE_REDIR_RE.test(tok.raw)) {
+		const target = readShellToken(command, tok.end);
+		return target ? target.end : tok.end;
+	}
+	if (ATTACHED_REDIR_RE.test(tok.raw)) return tok.end;
+	return null;
+}
+
+function consumeReceiverWrapperStep(tok, activeWrapper, wrapperOptionsDone, readNextArg) {
+	if (activeWrapper === "command" && !wrapperOptionsDone) {
+		if (tok.unquoted === "--") return { action: "optionsDone" };
+		if (/^-[pVv]+$/.test(tok.unquoted)) {
+			return /[vV]/.test(tok.unquoted) ? { action: "reject" } : { action: "continue" };
+		}
+	} else if (activeWrapper === "env" && !wrapperOptionsDone) {
+		if (tok.unquoted === "--") return { action: "optionsDone" };
+		if (tok.unquoted === "-u" || tok.unquoted === "--unset" || tok.unquoted === "-C" || tok.unquoted === "--chdir") {
+			const arg = readNextArg();
+			return arg ? { action: "continue", nextPos: arg.end } : { action: "reject" };
+		}
+		if (
+			tok.unquoted === "-" ||
+			/^-[i0v]+$/.test(tok.unquoted) ||
+			tok.unquoted.startsWith("--unset=") ||
+			tok.unquoted.startsWith("--chdir=") ||
+			tok.unquoted === "--ignore-environment" ||
+			tok.unquoted === "--null"
+		) {
+			return { action: "continue" };
+		}
+	} else if (activeWrapper === "exec" && !wrapperOptionsDone) {
+		if (tok.unquoted === "--") return { action: "optionsDone" };
+		if (tok.unquoted === "-a") {
+			const arg = readNextArg();
+			return arg ? { action: "continue", nextPos: arg.end } : { action: "reject" };
+		}
+		if (/^-[cl]+$/.test(tok.unquoted)) return { action: "continue" };
+	}
+	if (ENV_ASSIGNMENT_RE.test(tok.unquoted)) return { action: "continue" };
+	const base = tok.unquoted.replace(/^.*[/\\]/, "").toLowerCase();
+	if (SHELL_RECEIVER_WRAPPER_RE.test(base)) return { action: "wrapper", wrapper: base };
+	return SHELL_RECEIVER_RE.test(base) ? { action: "shell" } : { action: "reject" };
+}
+
+function applyWrapperStateStep(state, tok, readNext) {
+	const step = consumeReceiverWrapperStep(tok, state.activeWrapper, state.wrapperOptionsDone, readNext);
+	if (step.nextPos !== undefined) state.pos = step.nextPos;
+	if (step.action === "optionsDone") state.wrapperOptionsDone = true;
+	else if (step.action === "wrapper") {
+		state.activeWrapper = step.wrapper;
+		state.wrapperOptionsDone = false;
+	}
+	return step.action;
+}
+
+function matchShellReceiverAt(command, start) {
+	const state = { pos: skipCommentAndNewline(command, start), activeWrapper: null, wrapperOptionsDone: false };
+	for (let steps = 0; steps < 32; steps++) {
+		const redirEnd = skipLeadingRedir(command, state.pos);
+		if (redirEnd !== null) {
+			state.pos = redirEnd;
+			continue;
+		}
+		const tok = readReceiverToken(command, state.pos);
+		if (!tok) return -1;
+		state.pos = tok.end;
+		const action = applyWrapperStateStep(state, tok, () => readReceiverToken(command, state.pos));
+		if (action === "shell") return tok.end;
+		if (action === "reject") return -1;
+	}
+	return -1;
+}
+
+function findSuspiciousScriptMatches(command) {
+	const matches = [];
+	let segStart = 0;
+	for (let i = 0; i <= command.length; i++) {
+		const ch = i < command.length ? command[i] : ";";
+		const isPipe = ch === "|" && command[i + 1] !== "|";
+		const isPipeStderr = isPipe && command[i + 1] === "&";
+		const isLogicalOr = ch === "|" && command[i + 1] === "|";
+		const isLogicalAnd = ch === "&" && command[i + 1] === "&";
+		const isBackground =
+			ch === "&" &&
+			command[i + 1] !== "&" &&
+			command[i + 1] !== ">" &&
+			command[i - 1] !== ">" &&
+			command[i - 1] !== "<";
+		const isSep =
+			i === command.length ||
+			ch === ";" ||
+			ch === "\n" ||
+			ch === "\r" ||
+			isPipe ||
+			isLogicalOr ||
+			isLogicalAnd ||
+			isBackground;
+		if (!isSep) continue;
+
+		if (isPipe) {
+			const seg = command.slice(segStart, i);
+			const receiverEnd = matchShellReceiverAt(command, i + (isPipeStderr ? 2 : 1));
+			if (receiverEnd !== -1) {
+				const curlMatch = PRODUCER_CURL_RE.exec(seg);
+				if (curlMatch) {
+					matches.push({ label: "pipe-to-shell", start: segStart + curlMatch.index, end: receiverEnd });
+				} else {
+					const b64Match = PRODUCER_BASE64_RE.exec(seg);
+					if (b64Match && BASE64_DECODE_FLAG_RE.test(seg.slice(b64Match.index + b64Match[0].length))) {
+						matches.push({ label: "encoded-exec", start: segStart + b64Match.index, end: receiverEnd });
+					}
+				}
+			}
+		}
+
+		if (isPipeStderr || isLogicalOr || isLogicalAnd) i++;
+		segStart = i + 1;
+	}
+
+	EVAL_FETCH_RE.lastIndex = 0;
+	for (let m = EVAL_FETCH_RE.exec(command); m !== null; m = EVAL_FETCH_RE.exec(command)) {
+		matches.push({ label: "eval-fetch", start: m.index, end: m.index + m[0].length });
+	}
+	matches.sort((a, b) => a.start - b.start);
+	return matches;
+}
+
 function isPipedToShellAt(command, pipeIdx, isPipeStderr, unquotedSeg) {
 	if (!producerStdoutHitsPipe(unquotedSeg, isPipeStderr)) return false;
-	let pos = pipeIdx + (isPipeStderr ? 2 : 1);
-	let activeWrapper = null;
-	let wrapperOptionsDone = false;
+	const state = {
+		pos: skipCommentAndNewline(command, pipeIdx + (isPipeStderr ? 2 : 1)),
+		activeWrapper: null,
+		wrapperOptionsDone: false,
+	};
 	let matchedShell = false;
 	const recvFds = new Map([["0", "pipe"]]);
 	for (let steps = 0; matchedShell || steps < 32; steps++) {
-		const tok = readShellToken(command, pos);
+		const tok = readShellToken(command, state.pos);
 		if (!tok) break;
-		pos = tok.end;
+		state.pos = tok.end;
 		if (STANDALONE_REDIR_RE.test(tok.raw)) {
-			const target = readShellToken(command, pos);
+			const target = readShellToken(command, state.pos);
 			if (!target) {
 				if (matchedShell) recvFds.set("0", "unknown");
 				else return false;
 				break;
 			}
-			pos = target.end;
+			state.pos = target.end;
 			applyReceiverRedir(recvFds, tok.raw, target.raw);
 			continue;
 		}
@@ -633,51 +804,9 @@ function isPipedToShellAt(command, pipeIdx, isPipeStderr, unquotedSeg) {
 			continue;
 		}
 		if (matchedShell) continue;
-		if (activeWrapper === "command" && !wrapperOptionsDone) {
-			if (tok.unquoted === "--") {
-				wrapperOptionsDone = true;
-				continue;
-			}
-			if (/^-[pVv]+$/.test(tok.unquoted)) {
-				if (/[vV]/.test(tok.unquoted)) return false;
-				continue;
-			}
-		} else if (activeWrapper === "env" && !wrapperOptionsDone) {
-			if (tok.unquoted === "--") {
-				wrapperOptionsDone = true;
-				continue;
-			}
-			if (tok.unquoted === "-u" || tok.unquoted === "--unset" || tok.unquoted === "-C" || tok.unquoted === "--chdir") {
-				const arg = readShellToken(command, pos);
-				if (!arg) return false;
-				pos = arg.end;
-				continue;
-			}
-			if (tok.unquoted === "-" || /^-[i0v]+$/.test(tok.unquoted) || tok.unquoted.startsWith("--unset=") || tok.unquoted.startsWith("--chdir=") || tok.unquoted === "--ignore-environment" || tok.unquoted === "--null") {
-				continue;
-			}
-		} else if (activeWrapper === "exec" && !wrapperOptionsDone) {
-			if (tok.unquoted === "--") {
-				wrapperOptionsDone = true;
-				continue;
-			}
-			if (tok.unquoted === "-a") {
-				const arg = readShellToken(command, pos);
-				if (!arg) return false;
-				pos = arg.end;
-				continue;
-			}
-			if (/^-[cl]+$/.test(tok.unquoted)) continue;
-		}
-		if (ENV_ASSIGNMENT_RE.test(tok.unquoted)) continue;
-		const base = tok.unquoted.replace(/^.*[/\\]/, "").toLowerCase();
-		if (SHELL_RECEIVER_WRAPPER_RE.test(base)) {
-			activeWrapper = base;
-			wrapperOptionsDone = false;
-			continue;
-		}
-		if (!SHELL_RECEIVER_RE.test(base)) return false;
-		matchedShell = true;
+		const action = applyWrapperStateStep(state, tok, () => readShellToken(command, state.pos));
+		if (action === "shell") matchedShell = true;
+		else if (action === "reject") return false;
 	}
 	if (!matchedShell) return false;
 	const stdin = recvFds.get("0");
@@ -850,35 +979,28 @@ function auditPackageJson(cwdReal, coverage, findings) {
 			const quotedSpans = findQuotedOutputSpans(command);
 			let firstAdvisory = null;
 			let emittedCritical = false;
-			for (const rule of SUSPICIOUS_SCRIPT_PATTERNS) {
-				const globalPattern = new RegExp(
-					rule.pattern.source,
-					rule.pattern.flags.includes("g") ? rule.pattern.flags : `${rule.pattern.flags}g`,
-				);
-				let spanIdx = 0;
-				for (const match of command.matchAll(globalPattern)) {
-					const mStart = match.index;
-					const mEnd = mStart + match[0].length;
-					while (spanIdx < quotedSpans.length && quotedSpans[spanIdx][1] <= mStart) {
-						spanIdx++;
-					}
-					const advisory =
-						spanIdx < quotedSpans.length && quotedSpans[spanIdx][0] < mStart && mEnd <= quotedSpans[spanIdx][1];
-					if (!advisory) {
-						findings.push({
-							severity: "critical",
-							category: "suspicious-script",
-							path: reportedPath,
-							detail: `Script "${sanitizeLabel(name)}" matched suspicious ${rule.label} pattern (command omitted).`,
-						});
-						emittedCritical = true;
-						break;
-					}
-					if (!firstAdvisory) {
-						firstAdvisory = rule;
-					}
+			let spanIdx = 0;
+			for (const match of findSuspiciousScriptMatches(command)) {
+				while (spanIdx < quotedSpans.length && quotedSpans[spanIdx][1] <= match.start) {
+					spanIdx++;
 				}
-				if (emittedCritical) break;
+				const advisory =
+					spanIdx < quotedSpans.length &&
+					quotedSpans[spanIdx][0] < match.start &&
+					match.end <= quotedSpans[spanIdx][1];
+				if (!advisory) {
+					findings.push({
+						severity: "critical",
+						category: "suspicious-script",
+						path: reportedPath,
+						detail: `Script "${sanitizeLabel(name)}" matched suspicious ${match.label} pattern (command omitted).`,
+					});
+					emittedCritical = true;
+					break;
+				}
+				if (!firstAdvisory) {
+					firstAdvisory = match;
+				}
 			}
 			if (!emittedCritical && firstAdvisory) {
 				findings.push({

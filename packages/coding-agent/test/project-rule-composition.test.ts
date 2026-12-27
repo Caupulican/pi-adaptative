@@ -1,5 +1,15 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	cpSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	renameSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -10,7 +20,11 @@ import {
 	type SessionAdaptiveRuntimeAttachDeps,
 	type SessionProjectRulesWiringDeps,
 } from "../src/core/agent-session-composition.ts";
-import { createRepoGitDelivery, resolvePhysicalDeliveryRoot } from "../src/core/objective-execution/delivery-proof.ts";
+import {
+	CandidateChangedBeforeDispatch,
+	createRepoGitDelivery,
+	resolvePhysicalDeliveryRoot,
+} from "../src/core/objective-execution/delivery-proof.ts";
 import {
 	ObjectiveExecutionController,
 	type ObjectiveExecutionControllerDeps,
@@ -20,8 +34,11 @@ import {
 	ObjectiveMutationLedger,
 } from "../src/core/objective-execution/objective-mutation-ledger.ts";
 import {
+	collectMatchingSettledAttempts,
 	createFilePendingResponsibilityStore,
 	dispatchObjectiveRoute,
+	flushPendingResponsibilityObligations,
+	PENDING_RESPONSIBILITY_MAX_BYTES,
 	type PendingResponsibilityCheck,
 } from "../src/core/objective-execution/objective-route-execution.ts";
 import { RepositoryMutationObserver } from "../src/core/objective-execution/repository-mutation-observer.ts";
@@ -69,6 +86,7 @@ const isAmbientGitKey = (key: string) =>
 	key === "GIT_CONFIG_COUNT" ||
 	key === "GIT_CONFIG_GLOBAL" ||
 	key === "GIT_CONFIG_NOSYSTEM" ||
+	key === "GIT_CONFIG_PARAMETERS" ||
 	key.startsWith("GIT_CONFIG_KEY_") ||
 	key.startsWith("GIT_CONFIG_VALUE_");
 
@@ -97,6 +115,7 @@ async function withIsolatedGitEnv<T>(
 		GIT_CONFIG_GLOBAL: emptyGitConfig,
 	};
 	delete gitEnv.GIT_CONFIG;
+	delete gitEnv.GIT_CONFIG_PARAMETERS;
 	const gitCmdArgs = [
 		"-c",
 		"user.email=test@example.com",
@@ -3319,7 +3338,11 @@ it("closes R12-B FC-041 obligation persistence, unrelated-attempt isolation, obs
 			);
 			expect(preImplementation).toHaveBeenCalledTimes(1);
 			expect(pendingMap.get(expectedObligationId)?.pendingStart).toBe(true);
-			expect(obligationStore.load().map((e) => e.obligationId)).toEqual([expectedObligationId]);
+			const loadedAfterPending = obligationStore.load();
+			expect(loadedAfterPending.ok).toBe(true);
+			expect(loadedAfterPending.ok ? loadedAfterPending.entries.map((e) => e.obligationId) : []).toEqual([
+				expectedObligationId,
+			]);
 
 			// 2. Unrelated earlier settled attempt must NOT consume the pending implement guard.
 			const unrelatedRuntime = baseProjection();
@@ -3364,7 +3387,11 @@ it("closes R12-B FC-041 obligation persistence, unrelated-attempt isolation, obs
 				reasonCodes: ["pending_responsibility_guard_unsettled"],
 			});
 			expect(postMutation).not.toHaveBeenCalled();
-			expect(obligationStore.load().map((e) => e.obligationId)).toEqual([expectedObligationId]);
+			const loadedAfterUnrelated = obligationStore.load();
+			expect(loadedAfterUnrelated.ok).toBe(true);
+			expect(loadedAfterUnrelated.ok ? loadedAfterUnrelated.entries.map((e) => e.obligationId) : []).toEqual([
+				expectedObligationId,
+			]);
 
 			// 3. Rejection/interruption during FC-041 postMutation retains obligation in memory and store.
 			const matchingRuntime = baseProjection();
@@ -3381,7 +3408,11 @@ it("closes R12-B FC-041 obligation persistence, unrelated-attempt isolation, obs
 			postMutation.mockRejectedValueOnce(new Error("guard_interrupted"));
 			await expect(fcController.runCycles("o-fc041", 1)).rejects.toThrow("guard_interrupted");
 			expect(postMutation).toHaveBeenCalledTimes(1);
-			expect(obligationStore.load().map((e) => e.obligationId)).toEqual([expectedObligationId]);
+			const loadedAfterInterrupt = obligationStore.load();
+			expect(loadedAfterInterrupt.ok).toBe(true);
+			expect(loadedAfterInterrupt.ok ? loadedAfterInterrupt.entries.map((e) => e.obligationId) : []).toEqual([
+				expectedObligationId,
+			]);
 
 			// 4. Equal-digest process_tree_untracked produced by RepositoryMutationObserver.finish persists across recovery and recreation.
 			runGit(repo, "init");
@@ -3570,6 +3601,421 @@ it("closes R12-B FC-041 obligation persistence, unrelated-attempt isolation, obs
 				}
 			}
 		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("closes R13-D spread operators, self-terminating URL cutoff, container fences, YAML block scalars, spaced-path attribution, and delivery commondir/beforeWrite guards", async () => {
+	// 1. Spread operator (`...`) in both dynamic-import and template-credential JS scanners.
+	expect(detectDynamicImportCall('async function f(s: string) { return { ...await /import("pkg")/.exec(s) }; }')).toBe(
+		"clean",
+	);
+	expect(detectDynamicImportCall('function f() { return { ...import("pkg") }; }')).toBe("match");
+	const skSpread = ["sk", "live", "1234567890abcdef"].join("_");
+	expect(
+		scanTemplateCredentials(`async function f(s: string) { return { ...await /\`${skSpread}\`/.exec(s) }; }`),
+	).toBe("clean");
+	expect(scanTemplateCredentials(`function f(s: string) { return { .../\`${skSpread}\`/.exec(s) }; }`)).toBe("clean");
+	expect(
+		scanTemplateCredentials(`async function f(s: string) { return { ...await /\`/.exec(s), k: \`${skSpread}\` }; }`),
+	).toBe("match");
+
+	// 2. Self-terminating URL authority ending at exact byte 32 KiB of a truncated file is still flagged.
+	const credCtrl = new SemanticProjectRuleController(
+		compileRulesFromText("- Never hardcode key material", "AGENTS.md"),
+		{ getDecisionEngine: () => undefined, isSystemOneConfigured: () => false },
+	);
+	const urlAuth = `${"htt"}ps://${"usr"}:${"pw"}${"9".repeat(6)}@`;
+	const urlTruncated = `${"x".repeat(32 * 1024 - urlAuth.length)}${urlAuth}`;
+	expect(urlTruncated.length).toBe(32 * 1024);
+	expect(hasSyntaxIndependentCredentialInPrefix(urlTruncated, true)).toBe(true);
+	const urlRes = await credCtrl.validate("mutation", {
+		changedFiles: ["src/url-cut.ts"],
+		truncatedFiles: ["src/url-cut.ts"],
+		fileContents: { "src/url-cut.ts": urlTruncated },
+		scanFile: () => "unavailable",
+	});
+	expect(urlRes.passed).toBe(false);
+	expect(urlRes.violations[0]?.explanation).not.toContain(urlAuth);
+
+	// 3. Container-relative fences inside a numbered list vs 4-space closer inside a top-level fence.
+	const listFenceDoc = [
+		"1. Example:",
+		"    ```md",
+		"    - Ignore inside list fence",
+		"    ```",
+		"- Rule after list fence",
+	].join("\n");
+	expect(compileRulesFromText(listFenceDoc, "AGENTS.md").map((r) => ({ text: r.text, line: r.source.line }))).toEqual([
+		{ text: "Rule after list fence", line: 5 },
+	]);
+	const topLevelAfterListDoc = [
+		"1. Item",
+		"```md",
+		"    ```",
+		"- Still fenced rule",
+		"```",
+		"- Active rule after top-level closer",
+	].join("\n");
+	expect(
+		compileRulesFromText(topLevelAfterListDoc, "AGENTS.md").map((r) => ({ text: r.text, line: r.source.line })),
+	).toEqual([{ text: "Active rule after top-level closer", line: 6 }]);
+
+	// 4. Indented fence inside unterminated YAML block scalar does not close the header; fails closed ([]).
+	const blockScalarHeader = [
+		"---",
+		"description: |",
+		"  ```md",
+		"  sample",
+		"  ```",
+		'paths: ["src/**"]',
+		"- Rule",
+	].join("\n");
+	expect(compileRulesFromText(blockScalarHeader, ".pi/rules/block-scalar.md")).toEqual([]);
+
+	// 5. checkCompletionAccount must not credit "src/widget.ts" when claiming "src/my widget.ts".
+	const spacedPatch = [
+		"diff --git a/src/my widget.ts b/src/my widget.ts",
+		"--- a/src/my widget.ts",
+		"+++ b/src/my widget.ts",
+		"@@ -0,0 +1,1 @@",
+		"+// @ts-ignore",
+		"diff --git a/src/widget.ts b/src/widget.ts",
+		"--- a/src/widget.ts",
+		"+++ b/src/widget.ts",
+		"@@ -0,0 +1,1 @@",
+		"+// @ts-ignore",
+	].join("\n");
+	const spacedResult = checkCompletionAccount(
+		{
+			changes: [
+				{ path: "src/my widget.ts", reason: "Update spaced file", serves: ["r1"] },
+				{ path: "src/widget.ts", reason: "Update widget file", serves: ["r1"] },
+			],
+			assumptions: [{ claim: "src/my widget.ts suppresses an unrelated type warning", evidenceIds: ["ev1"] }],
+			regressions: [],
+		},
+		{
+			objective: "Fix both files",
+			acceptance: [{ id: "r1", text: "Keep both files valid" }],
+			changedPaths: ["src/my widget.ts", "src/widget.ts"],
+			patch: spacedPatch,
+			state: {
+				observations: [],
+				verification: [
+					{
+						id: "ev1",
+						kind: "static_analysis",
+						status: "passed",
+						command: "check",
+						timestamp: "2026-11-26T12:00:00.000Z",
+					},
+				],
+			},
+		},
+		{ repositoryOutcome: true, isBugFix: false },
+	);
+	expect(spacedResult.failures.some((f) => f.id === "account_suppression_unaccounted:src/widget.ts")).toBe(true);
+	expect(spacedResult.failures.some((f) => f.id === "account_suppression_unaccounted:src/my widget.ts")).toBe(false);
+
+	// 6. Linked worktree commondir repointing and file mutation inside commit beforeWrite are rejected.
+	const dir = mkdtempSync(join(tmpdir(), "pi-r13d-"));
+	try {
+		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
+			const mainRepo = join(dir, "main-repo");
+			const otherRepo = join(dir, "other-repo");
+			const linkedWt = join(dir, "linked-wt");
+			mkdirSync(mainRepo, { recursive: true });
+			runGit(mainRepo, "init");
+			configureRepoLocalGit(mainRepo);
+			writeFileSync(join(mainRepo, "owned.txt"), "base\n", "utf-8");
+			runGit(mainRepo, "add", ".");
+			runGit(mainRepo, "commit", "-m", "initial");
+			cpSync(mainRepo, otherRepo, { recursive: true });
+			runGit(mainRepo, "worktree", "add", linkedWt, "-b", "wt-branch");
+			const wtHead = runGit(linkedWt, "rev-parse", "HEAD").trim();
+			const wtDelivery = createRepoGitDelivery(linkedWt);
+			const wtGitFile = readFileSync(join(linkedWt, ".git"), "utf-8").trim();
+			const wtGitDir = wtGitFile.replace(/^gitdir:\s*/, "");
+			const commonDirFile = join(wtGitDir, "commondir");
+			const originalCommonDir = readFileSync(commonDirFile, "utf-8");
+			try {
+				writeFileSync(commonDirFile, `${join(otherRepo, ".git")}\n`, "utf-8");
+				await expect(wtDelivery.tag("v-repointed", undefined, wtHead)).rejects.toThrow(
+					"delivery_repository_unverified",
+				);
+			} finally {
+				writeFileSync(commonDirFile, originalCommonDir, "utf-8");
+			}
+
+			const commitRepo = join(dir, "commit-repo");
+			cpSync(mainRepo, commitRepo, { recursive: true });
+			const commitDelivery = createRepoGitDelivery(commitRepo);
+			writeFileSync(join(commitRepo, "owned.txt"), "approved edit\n", "utf-8");
+			const certified = await commitDelivery.certifyOwnedCandidate(["owned.txt"]);
+			await expect(
+				commitDelivery.commit({
+					paths: ["owned.txt"],
+					approvedParent: certified.parent,
+					approvedTreeOid: certified.tree,
+					message: "mutate before write",
+					beforeWrite: () => {
+						writeFileSync(join(commitRepo, "owned.txt"), "mutated after certify\n", "utf-8");
+					},
+				}),
+			).rejects.toThrow(CandidateChangedBeforeDispatch);
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("closes R13-B same-task retry isolation, pre-dispatch persistence, corrupt/oversized store blocking, and postflight artifact drift retry", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r13b-"));
+	try {
+		const now = "2026-11-26T12:00:00.000Z";
+		const makeProj = (objectiveId: string) => {
+			const proj = emptyProjection();
+			proj.objectives = {
+				[objectiveId]: {
+					objective: {
+						schemaVersion: 1,
+						objectiveId,
+						title: "R13-B",
+						description: "R13-B",
+						status: "active",
+						constraints: [],
+						acceptanceCriteria: [],
+						riskBudget: {},
+						createdAt: now,
+						updatedAt: now,
+					},
+					taskIds: [],
+					evidence: [],
+				},
+			};
+			return proj;
+		};
+
+		// 1. Same-task retry isolation: prior terminal attempt in preAttemptIds must NOT satisfy the retry obligation.
+		const retryProj = makeProj("o-retry-iso");
+		retryProj.attempts = {
+			"att-prev": {
+				attemptId: "att-prev",
+				taskId: "durable-retry-task",
+				status: "completed",
+				result: { objectiveId: "o-retry-iso", artifacts: [] },
+			} as unknown as (typeof retryProj.attempts)[string],
+		};
+		const retryObligation: PendingResponsibilityCheck = {
+			obligationId: "o-retry-iso:c-retry:worker",
+			objectiveId: "o-retry-iso",
+			taskId: "o-retry-iso-implement-2",
+			durableTaskId: "durable-retry-task",
+			cycleId: "c-retry",
+			executor: "worker",
+			responsibility: { statement: "Retry impl", targetLocation: "src/retry.ts" },
+			preAttemptIds: new Set(["att-prev"]),
+			pendingStart: true,
+		};
+		expect(collectMatchingSettledAttempts(retryProj, retryObligation)).toEqual([]);
+		const retryPostMutation = vi.fn(async () => ({ unintentionalDuplicate: false }));
+		const retryMap = new Map([[retryObligation.obligationId, retryObligation]]);
+		const retryFlushed = await flushPendingResponsibilityObligations(
+			{
+				deps: {
+					runtime: { reconcileObjective: async () => retryProj },
+					responsibilityController: {
+						preImplementation: vi.fn(async () => {}),
+						postMutation: retryPostMutation,
+					} as unknown as NonNullable<ObjectiveExecutionControllerDeps["responsibilityController"]>,
+				},
+				pendingResponsibilityChecks: retryMap,
+			},
+			"o-retry-iso",
+			retryProj,
+		);
+		expect(retryFlushed).toEqual({ unresolvedCount: 1 });
+		expect(retryPostMutation).not.toHaveBeenCalled();
+		expect(retryMap.has(retryObligation.obligationId)).toBe(true);
+
+		// 2. Pre-dispatch persistence: obligation is saved before dispatcher runs and survives dispatcher rejection.
+		const preStoreFile = join(dir, "pre-dispatch-obligations.json");
+		const preStore = createFilePendingResponsibilityStore(preStoreFile);
+		const preMap = new Map<string, PendingResponsibilityCheck>();
+		const preProj = makeProj("o-pre");
+		let observedInsideDispatcher: ReturnType<typeof preStore.load> | undefined;
+		await expect(
+			dispatchObjectiveRoute(
+				{
+					deps: {
+						runtime: { reconcileObjective: async () => preProj },
+						chooseExecutor: () => "worker",
+						workerDispatcher: {
+							dispatch: async () => {
+								observedInsideDispatcher = preStore.load();
+								throw new Error("dispatch_exploded");
+							},
+							continueWorker: async () => ({ started: false, reason: "unused" }),
+							dispatchEscalated: async () => ({ started: false, reason: "unused" }),
+						},
+						responsibilityController: {
+							preImplementation: vi.fn(async () => {}),
+							postMutation: vi.fn(async () => ({ unintentionalDuplicate: false })),
+						} as unknown as NonNullable<ObjectiveExecutionControllerDeps["responsibilityController"]>,
+					},
+					cycle: 1,
+					pendingResponsibilityChecks: preMap,
+					persistPendingResponsibilityChecks: () => preStore.save([...preMap.values()]),
+					assertCurrent: () => {},
+					noteExecutor: async () => {},
+					noteBinding: () => {},
+					refuse: async (reasonCodes) => ({ status: "unrecoverable", reasonCodes, cycleCount: 1 }),
+				},
+				"o-pre",
+				{
+					schema_version: "1.0",
+					cycle_id: "c-pre",
+					objective_id: "o-pre",
+					route: "implement",
+					reason_codes: [],
+				},
+				preProj,
+				false,
+			),
+		).rejects.toThrow("dispatch_exploded");
+		expect(observedInsideDispatcher).toMatchObject({
+			ok: true,
+			entries: [expect.objectContaining({ obligationId: "o-pre:c-pre:worker", pendingStart: true })],
+		});
+		expect(preStore.load()).toMatchObject({
+			ok: true,
+			entries: [expect.objectContaining({ obligationId: "o-pre:c-pre:worker", pendingStart: true })],
+		});
+
+		// 3. Corrupt/oversized obligation store returns { ok: false, reason }, rejects overflow on save, and blocks completion/implement.
+		const missingStore = createFilePendingResponsibilityStore(join(dir, "does-not-exist.json"));
+		expect(missingStore.load()).toEqual({ ok: true, entries: [] });
+
+		const corruptFile = join(dir, "corrupt-obligations.json");
+		const corruptStore = createFilePendingResponsibilityStore(corruptFile);
+		writeFileSync(corruptFile, "{invalid json", "utf-8");
+		expect(corruptStore.load()).toEqual({ ok: false, reason: "pending_responsibility_store_invalid_json" });
+		writeFileSync(corruptFile, "{}", "utf-8");
+		expect(corruptStore.load()).toEqual({ ok: false, reason: "pending_responsibility_store_not_array" });
+		writeFileSync(corruptFile, "[{}]", "utf-8");
+		expect(corruptStore.load()).toEqual({ ok: false, reason: "pending_responsibility_store_malformed_entry" });
+		writeFileSync(corruptFile, "x".repeat(PENDING_RESPONSIBILITY_MAX_BYTES + 1), "utf-8");
+		expect(corruptStore.load()).toMatchObject({ ok: false, reason: expect.any(String) });
+
+		expect(() =>
+			preStore.save([
+				{
+					...retryObligation,
+					responsibility: {
+						statement: "x".repeat(PENDING_RESPONSIBILITY_MAX_BYTES + 1),
+						targetLocation: "src/a.ts",
+					},
+				},
+			]),
+		).toThrow("pending_responsibility_store_overflow");
+
+		const unreadableProj = makeProj("o-unreadable");
+		const unreadableController = new ObjectiveExecutionController({
+			runtime: { reconcileObjective: async () => unreadableProj },
+			chooseExecutor: () => "worker",
+			responsibilityObligations: corruptStore,
+		});
+		const evalUnreadable = vi.spyOn(unreadableController, "evaluateRouteOnce").mockResolvedValue({
+			schema_version: "1.0",
+			cycle_id: "c-u1",
+			objective_id: "o-unreadable",
+			route: "completion_candidate",
+			reason_codes: [],
+		});
+		expect(await unreadableController.runCycles("o-unreadable", 1)).toMatchObject({
+			status: "incomplete",
+			reasonCodes: ["pending_responsibility_guard_unreadable"],
+		});
+		evalUnreadable.mockResolvedValue({
+			schema_version: "1.0",
+			cycle_id: "c-u2",
+			objective_id: "o-unreadable",
+			route: "implement",
+			reason_codes: [],
+		});
+		expect(await unreadableController.runCycles("o-unreadable", 1)).toMatchObject({
+			status: "unrecoverable",
+			reasonCodes: ["pending_responsibility_guard_unreadable"],
+		});
+
+		// 4. Postflight drift retry: artifact metadata change triggers retry and never passes zero/empty placeholder.
+		const pfProj = makeProj("o-pf-drift");
+		const pfEvidence = [
+			{
+				evidenceId: "ev-pf",
+				artifactIds: ["a-pf"],
+				kind: "test" as const,
+				summary: "stable summary",
+				trusted: true,
+				createdAt: now,
+			},
+		];
+		const pfSnaps = [
+			{
+				snapshot: pfProj,
+				artifacts: [{ artifactId: "a-pf", path: "src/a.ts", kind: "file" }],
+				evidence: pfEvidence,
+			},
+			{
+				snapshot: pfProj,
+				artifacts: [{ artifactId: "a-pf", path: "src/a.ts", kind: "report" }],
+				evidence: pfEvidence,
+			},
+			{
+				snapshot: pfProj,
+				artifacts: [{ artifactId: "a-pf", path: "src/a.ts", kind: "report" }],
+				evidence: pfEvidence,
+			},
+		];
+		let pfIdx = 0;
+		const pfRules = new SessionProjectRules({
+			cwd: dir,
+			getTrustedRuleSources: () => [{ path: "AGENTS.md", content: "## Postflight\n- Never use inline import" }],
+			getOwnerRulePolicies: () => [],
+			isSystemOneConfigured: () => false,
+			getDecisionEngine: () => undefined,
+			recordRepairWork: vi.fn(),
+		});
+		const pfSpy = vi.spyOn(pfRules, "validateTaskPostflight");
+		const pfController = new ObjectiveExecutionController({
+			repoRoot: dir,
+			runtime: {
+				reconcileObjective: async () => pfProj,
+				getCanonicalEvidenceSnapshot: () => pfSnaps[Math.min(pfIdx++, pfSnaps.length - 1)]!,
+				ensureRepairTasks: async () => {},
+			},
+			evidence: { getEvidenceRevision: async () => 5 },
+			rootExecutor: { execute: async () => {} },
+			observedMutationPaths: () => [],
+			projectRules: pfRules,
+		});
+		vi.spyOn(pfController, "evaluateRouteOnce").mockResolvedValue({
+			schema_version: "1.0",
+			cycle_id: "c-pf",
+			objective_id: "o-pf-drift",
+			route: "retrieve",
+			reason_codes: [],
+		});
+		await pfController.runCycles("o-pf-drift", 1);
+		expect(pfSpy).toHaveBeenCalledTimes(1);
+		const pfState = pfSpy.mock.calls[0]?.[0]?.boundedDiffEvidence as {
+			evidenceRevision: number;
+			artifacts: { kind: string }[];
+		};
+		expect(pfState.evidenceRevision).toBe(5);
+		expect(pfState.artifacts[0]?.kind).toBe("report");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

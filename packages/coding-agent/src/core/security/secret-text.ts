@@ -7,6 +7,16 @@ export function redactTypeSafeKeys(text: string, replacement = "[REDACTED]"): st
 	return text.replace(new RegExp(TYPESAFE_API_CREDENTIAL.source, "g"), replacement);
 }
 
+/** Immutable pattern descriptor for callers needing boundary-aware matching without shared regex state. */
+export interface CredentialPatternSource {
+	readonly source: string;
+	readonly flags: string;
+	readonly selfTerminating?: boolean;
+}
+
+const PEM_PRIVATE_KEY_BLOCK = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/;
+const URL_AUTHORITY_CREDENTIAL = /https?:\/\/[^\s/:@]+:[^\s/@]+@/i;
+
 /** Distinct provider formats also rejected in Git objects, even for short credentials. */
 const CREDENTIAL_LITERALS: readonly RegExp[] = [
 	/\bpair1\.[a-z0-9-]{1,63}\.[a-z0-9-]{1,63}\.[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{44}(?![A-Za-z0-9_-])/,
@@ -17,8 +27,8 @@ const CREDENTIAL_LITERALS: readonly RegExp[] = [
 	/\bGOCSPX-[A-Za-z0-9_-]{20,}/,
 	/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/,
 	/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
-	/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/,
-	/https?:\/\/[^\s/:@]+:[^\s/@]+@/i,
+	PEM_PRIVATE_KEY_BLOCK,
+	URL_AUTHORITY_CREDENTIAL,
 ];
 
 /** These also match short documentation placeholders and prose such as "basic authentication". */
@@ -78,6 +88,26 @@ const SECRET_MASK_PATTERNS: readonly RegExp[] = [...SECRET_LIKE_PATTERNS, ...OUT
 const GLOBAL_SECRET_MASKS = globalPatterns(SECRET_MASK_PATTERNS);
 const GLOBAL_PROSE_SHAPES = globalPatterns(PROSE_TOKEN_SHAPES);
 const GLOBAL_TOKEN_SHAPES = globalPatterns([...TOKEN_SHAPE_PATTERNS, ...OUTBOUND_ONLY_TOKEN_SHAPES]);
+
+const patternSource = (pattern: RegExp, selfTerminating?: true): CredentialPatternSource =>
+	Object.freeze(
+		selfTerminating
+			? { source: pattern.source, flags: pattern.flags.replace("g", ""), selfTerminating }
+			: { source: pattern.source, flags: pattern.flags.replace("g", "") },
+	);
+
+/** Non-PEM concrete credential descriptors shared with prefix/cutoff scanners without exposing mutable RegExp state. */
+export const CONCRETE_CREDENTIAL_PATTERN_SOURCES: readonly CredentialPatternSource[] = Object.freeze([
+	...CREDENTIAL_LITERALS.filter((re) => re !== PEM_PRIVATE_KEY_BLOCK).map((re) =>
+		patternSource(re, re === URL_AUTHORITY_CREDENTIAL ? true : undefined),
+	),
+	...OUTBOUND_ONLY_TOKEN_SHAPES.map((re) => patternSource(re)),
+]);
+
+/** Prose-shaped credential descriptors shared with prefix/cutoff scanners (callers enforce minimum length). */
+export const PROSE_CREDENTIAL_PATTERN_SOURCES: readonly CredentialPatternSource[] = Object.freeze(
+	PROSE_TOKEN_SHAPES.map((re) => patternSource(re)),
+);
 
 /** Concrete key material in repository objects. Short documentation placeholders still require masking on egress. */
 export function hasCredentialLiteral(text: string): boolean {

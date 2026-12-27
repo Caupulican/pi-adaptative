@@ -676,11 +676,16 @@ export class DefaultResourceLoader implements ResourceLoader {
 		eventBus: EventBus,
 		runtime: ExtensionRuntime,
 	): Promise<{ extension: Extension | null; error: string | null }> {
-		if (!this.isInstructionPathAdmitted(extensionPath)) return this.blockedExtensionLoadResult(extensionPath);
-		if (isWorkerSession() && !isWorkerAdmittedExtensionPath(extensionPath, this.workerGrantedExtensionPaths()))
+		const resolvedExtensionPath = isLocalPath(extensionPath) ? resolvePath(extensionPath, cwd) : extensionPath;
+		if (!this.isInstructionPathAdmitted(resolvedExtensionPath))
+			return this.blockedExtensionLoadResult(resolvedExtensionPath);
+		if (
+			isWorkerSession() &&
+			!isWorkerAdmittedExtensionPath(resolvedExtensionPath, this.workerGrantedExtensionPaths())
+		)
 			return this.workerCeilingLoadResult();
-		const toolOnly = this.workerToolOnlyGrant(extensionPath);
-		return loadExtension(extensionPath, cwd, eventBus, runtime, {
+		const toolOnly = this.workerToolOnlyGrant(resolvedExtensionPath);
+		return loadExtension(resolvedExtensionPath, cwd, eventBus, runtime, {
 			fresh: true,
 			agentDir: this.agentDir,
 			...(toolOnly ? { toolOnly } : {}),
@@ -1144,8 +1149,10 @@ export class DefaultResourceLoader implements ResourceLoader {
 				agentDir: this.agentDir,
 				promptPaths: admittedPromptPaths,
 				includeDefaults: false,
-				// Profile UAC: denied prompt templates are never read from disk.
-				isPathAllowed: (path) => this.settingsManager.isResourceAllowedByProfile("prompts", path, this.cwd),
+				// Profile UAC and instruction boundary: denied prompt templates are never read from disk.
+				isPathAllowed: (path) =>
+					this.settingsManager.isResourceAllowedByProfile("prompts", path, this.cwd) &&
+					this.isInstructionPathAdmitted(path, metadataByPath?.get(path)?.scope),
 			});
 			const winners = new Map<string, PromptTemplate>();
 			const diagnostics: ResourceDiagnostic[] = [];

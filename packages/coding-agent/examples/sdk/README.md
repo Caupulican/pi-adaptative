@@ -67,7 +67,10 @@ const services = await createAgentSessionServices({
     systemPromptOverride: (base) => `${base}\n\nBe concise.`,
   },
 });
-const { session } = await createAgentSessionFromServices({ services });
+const { session } = await createAgentSessionFromServices({
+  services,
+  sessionManager: SessionManager.create(cwd, ownerSessionStorageRoots(agentDir)),
+});
 
 // Read-only
 const { session } = await createAgentSession({ tools: ["read", "grep", "find", "ls"], authStorage, modelRegistry });

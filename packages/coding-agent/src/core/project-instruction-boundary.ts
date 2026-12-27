@@ -1,3 +1,4 @@
+/** Shared pre-read boundary deciding whether a path belongs to a denied project checkout. */
 import { existsSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { canonicalizePath, getCwdRelativePath, isLocalPath, resolvePath } from "../utils/paths.ts";
@@ -59,6 +60,8 @@ export interface ProjectInstructionBoundaryOptions {
 export function isAlwaysTrustedInstructionRootPath(
 	candidatePath: string,
 	options: {
+		resolvedCwd: string;
+		projectRoots: readonly string[];
 		canonicalCwd: string;
 		canonicalProjectRoots: readonly string[];
 		alwaysTrustedRoots: readonly string[];
@@ -72,20 +75,31 @@ export function isAlwaysTrustedInstructionRootPath(
 	const normCwd = normalizeBoundaryPath(options.canonicalCwd, platform);
 	const targetsProject =
 		isPathWithin(canonicalCandidate, options.canonicalCwd, platform) ||
-		options.canonicalProjectRoots.some((root) => isPathWithin(canonicalCandidate, root, platform));
+		options.canonicalProjectRoots.some((root) => isPathWithin(canonicalCandidate, root, platform)) ||
+		isPathWithin(candidatePath, options.resolvedCwd, platform) ||
+		options.projectRoots.some((root) => isPathWithin(candidatePath, root, platform));
 	return options.alwaysTrustedRoots.some((root) => {
 		const resolvedRoot = resolvePath(root);
 		const canonicalRoot = canon(resolvedRoot);
+		const normResolvedRoot = normalizeBoundaryPath(resolvedRoot, platform);
 		const normRoot = normalizeBoundaryPath(canonicalRoot, platform);
 		if (!isPathWithin(candidatePath, resolvedRoot, platform)) return false;
 		if (!isPathWithin(canonicalCandidate, canonicalRoot, platform)) return false;
-		// A nested checkout inside a trusted root must never inherit that root's exemption.
-		const nestedProjectRoots = [options.canonicalCwd, ...options.canonicalProjectRoots].filter(
+		// A nested checkout inside a trusted root must never inherit that root's exemption (lexically or canonically).
+		const nestedLexicalProjectRoots = [options.resolvedCwd, ...options.projectRoots].filter(
+			(projectRoot) =>
+				isPathWithin(projectRoot, resolvedRoot, platform) &&
+				normalizeBoundaryPath(projectRoot, platform) !== normResolvedRoot,
+		);
+		if (nestedLexicalProjectRoots.some((projectRoot) => isPathWithin(candidatePath, projectRoot, platform))) {
+			return false;
+		}
+		const nestedCanonicalProjectRoots = [options.canonicalCwd, ...options.canonicalProjectRoots].filter(
 			(projectRoot) =>
 				isPathWithin(projectRoot, canonicalRoot, platform) &&
 				normalizeBoundaryPath(projectRoot, platform) !== normRoot,
 		);
-		if (nestedProjectRoots.some((projectRoot) => isPathWithin(canonicalCandidate, projectRoot, platform))) {
+		if (nestedCanonicalProjectRoots.some((projectRoot) => isPathWithin(canonicalCandidate, projectRoot, platform))) {
 			return false;
 		}
 		if (!targetsProject) return true;
@@ -132,6 +146,8 @@ export function isProjectInstructionDenied(resourcePath: string, options: Projec
 	for (const candidate of candidates) {
 		if (
 			isAlwaysTrustedInstructionRootPath(candidate, {
+				resolvedCwd,
+				projectRoots: options.projectRoots,
 				canonicalCwd,
 				canonicalProjectRoots,
 				alwaysTrustedRoots: options.alwaysTrustedRoots,

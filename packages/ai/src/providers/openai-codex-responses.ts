@@ -4,12 +4,9 @@ import { providerInputPrefix, providerMessagePrefix } from "../history-work.ts";
 
 // NEVER convert to top-level runtime imports - breaks browser/Vite builds
 let _os: typeof NodeOs | null = null;
-
 type DynamicImport = (specifier: string) => Promise<unknown>;
-
 const dynamicImport: DynamicImport = (specifier) => import(specifier);
 const NODE_OS_SPECIFIER = "node:" + "os";
-
 if (typeof process !== "undefined" && (process.versions?.node || process.versions?.bun))
 	dynamicImport(NODE_OS_SPECIFIER).then((m) => {
 		_os = m as typeof NodeOs;
@@ -104,7 +101,6 @@ import {
 } from "./provider-runtime.ts";
 
 // Configuration
-
 const DEFAULT_MAX_RETRIES = 0;
 const BASE_DELAY_MS = 1000;
 const WEBSOCKET_CONNECTION_LIMIT_ERROR_CODE = "websocket_connection_limit_reached";
@@ -117,13 +113,11 @@ const MAX_CODEX_EVENT_FRAME_SIZE = 8 * 1024 * 1024;
 const MAX_CODEX_SSE_FRAME_LINES = 1024;
 const MAX_PENDING_WEBSOCKET_FRAMES = 256;
 const MAX_PENDING_WEBSOCKET_BYTES = 3 * MAX_CODEX_EVENT_FRAME_SIZE;
-
 function assertSuccessfulTerminalResponse(output: AssistantMessage): void {
 	if (output.stopReason === "error" || output.stopReason === "aborted") {
 		throw new Error(output.errorMessage || `OpenAI Codex response ended with stop reason ${output.stopReason}`);
 	}
 }
-
 const CODEX_RESPONSE_STATUSES = new Set<CodexResponseStatus>([
 	"completed",
 	"incomplete",
@@ -136,29 +130,23 @@ const CODEX_RESPONSE_STATUSES = new Set<CodexResponseStatus>([
 export type { OpenAICodexResponsesOptions } from "./openai-codex-request.ts";
 
 type CodexResponseStatus = "completed" | "incomplete" | "failed" | "cancelled" | "queued" | "in_progress";
-
 type CodexRateLimitWindow = {
 	resetsAt?: number;
 	resetAfterSeconds?: number;
 	windowMinutes?: number;
 	usedPercent?: number;
 };
-
 type CodexRateLimitSnapshot = {
 	limitId: string;
 	limitName?: string;
 	primary?: CodexRateLimitWindow;
 	secondary?: CodexRateLimitWindow;
 };
-
 type CodexCreditsSnapshot = { hasCredits: boolean; unlimited: boolean; balance?: string };
-
 // Retry Helpers
-
 function isTerminalRateLimitError(errorText: string): boolean {
 	return isQuotaExhaustedMessage(errorText);
 }
-
 function isRetryableError(status: number, errorText: string): boolean {
 	if (status === 429 && isTerminalRateLimitError(errorText)) {
 		return false;
@@ -171,9 +159,7 @@ function isRetryableError(status: number, errorText: string): boolean {
 		errorText,
 	);
 }
-
 class CodexFinalHttpError extends Error {}
-
 function normalizeTimeoutMs(value: number | undefined): number | undefined {
 	if (value === undefined) return undefined;
 	if (!Number.isFinite(value) || value < 0) {
@@ -181,14 +167,12 @@ function normalizeTimeoutMs(value: number | undefined): number | undefined {
 	}
 	return Math.floor(value);
 }
-
 function parseHeaderNumber(headers: Headers, name: string): number | undefined {
 	const value = headers.get(name);
 	if (!value) return undefined;
 	const parsed = Number(value);
 	return Number.isFinite(parsed) ? parsed : undefined;
 }
-
 function parseCodexRateLimitWindow(
 	headers: Headers,
 	prefix: string,
@@ -206,11 +190,9 @@ function parseCodexRateLimitWindow(
 	if (resetAfterSeconds !== undefined) window.resetAfterSeconds = resetAfterSeconds;
 	return Object.keys(window).length > 0 ? window : undefined;
 }
-
 function normalizeCodexLimitId(limitId: string): string {
 	return limitId.trim().toLowerCase().replace(/-/g, "_");
 }
-
 function parseCodexSubscriptionRateLimits(headers: Headers): CodexRateLimitSnapshot[] {
 	const limitIds = new Set<string>(["codex"]);
 	for (const key of headers.keys()) {
@@ -219,7 +201,6 @@ function parseCodexSubscriptionRateLimits(headers: Headers): CodexRateLimitSnaps
 			limitIds.add(normalizeCodexLimitId(match[1]));
 		}
 	}
-
 	return [...limitIds]
 		.sort()
 		.map((limitId) => {
@@ -231,7 +212,6 @@ function parseCodexSubscriptionRateLimits(headers: Headers): CodexRateLimitSnaps
 		})
 		.filter((snapshot) => snapshot.primary || snapshot.secondary || snapshot.limitName);
 }
-
 /** Codex's credits beside the windows: usage past a window draws on them. Both flags or nothing. */
 function parseCodexCreditsSnapshot(headers: Headers): CodexCreditsSnapshot | undefined {
 	const flag = (name: string): boolean | undefined => {
@@ -244,7 +224,6 @@ function parseCodexCreditsSnapshot(headers: Headers): CodexCreditsSnapshot | und
 	const balance = headers.get("x-codex-credits-balance")?.trim() || undefined;
 	return { hasCredits, unlimited, ...(balance ? { balance } : {}) };
 }
-
 function appendCodexSubscriptionRateLimitDiagnostics(output: AssistantMessage, headers: Headers): void {
 	appendCodexRateLimitDiagnostic(
 		output,
@@ -252,7 +231,6 @@ function appendCodexSubscriptionRateLimitDiagnostics(output: AssistantMessage, h
 		parseCodexCreditsSnapshot(headers),
 	);
 }
-
 /** One `openai_codex_subscription_rate_limits` diagnostic, the record the host's limit state reads from either transport. */
 function appendCodexRateLimitDiagnostic(
 	output: AssistantMessage,
@@ -274,7 +252,6 @@ function appendCodexRateLimitDiagnostic(
 		},
 	];
 }
-
 function codexEventRateLimitWindow(raw: unknown): CodexRateLimitWindow | undefined {
 	if (!isNonNullObject(raw)) return undefined;
 	const window: CodexRateLimitWindow = {};
@@ -283,7 +260,6 @@ function codexEventRateLimitWindow(raw: unknown): CodexRateLimitWindow | undefin
 	if (typeof raw.reset_at === "number") window.resetsAt = raw.reset_at;
 	return Object.keys(window).length > 0 ? window : undefined;
 }
-
 /**
  * The WebSocket carries the subscription windows as `codex.rate_limits` events, where SSE carries them as response
  * headers (the Codex CLI reads both). They are consumed here, never forwarded, and recorded as the same diagnostic.
@@ -318,7 +294,6 @@ async function* withCodexRateLimitEvents(
 		appendCodexRateLimitDiagnostic(output, primary || secondary ? [{ limitId, primary, secondary }] : [], credits);
 	}
 }
-
 /** Records transport and WebSocket delta decisions on `AssistantMessage.diagnostics` without influencing routing. */
 function appendProviderTransportDiagnostic(
 	output: AssistantMessage,
@@ -332,9 +307,7 @@ function appendProviderTransportDiagnostic(
 ): void {
 	appendAssistantMessageDiagnostic(output, { type: "provider_transport", timestamp: Date.now(), details });
 }
-
 // Main Stream Function
-
 export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses", OpenAICodexResponsesOptions> = (
 	model: Model<"openai-codex-responses">,
 	context: Context,
@@ -342,7 +315,6 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 ): AssistantMessageEventStream => {
 	markProviderTransportPreWire(options);
 	const stream = new AssistantMessageEventStream();
-
 	(async () => {
 		const output: AssistantMessage = {
 			role: "assistant",
@@ -361,7 +333,6 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			stopReason: "stop",
 			timestamp: Date.now(),
 		};
-
 		let wireSent = false;
 		const markWireSent = () => {
 			wireSent = true;
@@ -374,7 +345,6 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				throw new Error(`The model catalog does not advertise persistent for ${model.id}.`);
 			}
 			const requestStartedAt = Date.now();
-
 			const accountId = requireOpenAICodexAccountId(apiKey);
 			const affinityId =
 				options?.cacheRetention === "none" ? undefined : clampOpenAIPromptCacheKey(options?.sessionId);
@@ -474,7 +444,6 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			};
 			const websocketDisabledForSession = transport !== "sse" && isWebSocketSseFallbackActive(cacheSessionId);
 			if (websocketDisabledForSession) recordWebSocketSseFallback(cacheSessionId);
-
 			if (transport !== "sse" && !websocketDisabledForSession) {
 				let websocketConnectionLimitRetries = 0;
 				let missingContinuationRetries = 0;
@@ -552,7 +521,6 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 							throw error;
 						}
 					}
-
 					assertSuccessfulTerminalResponse(output);
 					appendToolSearchDiagnostic(output, model, context, toolSurface.toolSearch, requestStartedAt);
 					stream.push({
@@ -586,17 +554,14 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 					recordWebSocketSseFallback(cacheSessionId);
 				}
 			}
-
 			// Fetch with retry logic for rate limits and transient errors
 			let response: Response | undefined;
 			let lastError: Error | undefined;
 			const maxRetries = options?.maxRetries ?? DEFAULT_MAX_RETRIES;
-
 			for (let attempt = 0; attempt <= maxRetries; ) {
 				if (options?.signal?.aborted) throw new Error("Request was aborted");
 				const serializedBody = serializeBody();
 				prepareProviderWireSend(options, markWireSent);
-
 				try {
 					response = await fetch(resolveCodexUrl(model.baseUrl), {
 						method: "POST",
@@ -608,7 +573,6 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 						{ status: response.status, headers: headersToRecord(response.headers) },
 						model,
 					);
-
 					if (response.ok) break;
 					if (response.status === 401) {
 						const replacementKey = await recoverRejectedCredential();
@@ -629,7 +593,6 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 						attempt++;
 						continue;
 					}
-
 					// Parse error for friendly message on final attempt or non-retryable error
 					const fakeResponse = new Response(errorText, {
 						status: response.status,
@@ -655,10 +618,8 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 					throw lastError;
 				}
 			}
-
 			if (!response?.ok) throw lastError ?? new Error("Failed after retries");
 			if (!response.body) throw new Error("No response body");
-
 			appendCodexSubscriptionRateLimitDiagnostics(output, response.headers);
 			appendProviderTransportDiagnostic(output, {
 				transport: "sse",
@@ -678,7 +639,6 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				effectiveOptions,
 			);
 			markSseSuccess(cacheSessionId);
-
 			assertSuccessfulTerminalResponse(output);
 			appendToolSearchDiagnostic(output, model, context, toolSurface.toolSearch, requestStartedAt);
 			stream.push({ type: "done", reason: output.stopReason as "stop" | "length" | "toolUse", message: output });
@@ -713,10 +673,8 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			stream.end();
 		}
 	})();
-
 	return stream;
 };
-
 export const streamSimpleOpenAICodexResponses: StreamFunction<"openai-codex-responses", SimpleStreamOptions> = (
 	model: Model<"openai-codex-responses">,
 	context: Context,
@@ -724,16 +682,13 @@ export const streamSimpleOpenAICodexResponses: StreamFunction<"openai-codex-resp
 ): AssistantMessageEventStream => {
 	const { base, clampedReasoning } = buildClampedSimpleOptions(model, options);
 	const reasoningEffort = clampedReasoning === "off" ? "none" : clampedReasoning;
-
 	return streamOpenAICodexResponses(
 		model,
 		context,
 		propagateProviderTransportGuard(options, { ...base, reasoningEffort } satisfies OpenAICodexResponsesOptions),
 	);
 };
-
 // Request Building
-
 /** Records what the tool search saved and how it resolved, the same record the Anthropic adapter writes. */
 function appendToolSearchDiagnostic(
 	output: AssistantMessage,
@@ -754,7 +709,6 @@ function appendToolSearchDiagnostic(
 		},
 	});
 }
-
 function resolveCodexServiceTier(
 	responseServiceTier: ServiceTier | undefined,
 	requestServiceTier: ServiceTier | undefined,
@@ -767,7 +721,6 @@ function resolveCodexServiceTier(
 	}
 	return responseServiceTier ?? requestServiceTier;
 }
-
 function resolveCodexUrl(baseUrl?: string): string {
 	const raw = baseUrl && baseUrl.trim().length > 0 ? baseUrl : DEFAULT_OPENAI_CODEX_BASE_URL;
 	const normalized = raw.replace(/\/+$/, "");
@@ -775,16 +728,13 @@ function resolveCodexUrl(baseUrl?: string): string {
 	if (normalized.endsWith("/codex")) return `${normalized}/responses`;
 	return `${normalized}/codex/responses`;
 }
-
 function resolveCodexWebSocketUrl(baseUrl?: string): string {
 	const url = new URL(resolveCodexUrl(baseUrl));
 	if (url.protocol === "https:") url.protocol = "wss:";
 	if (url.protocol === "http:") url.protocol = "ws:";
 	return url.toString();
 }
-
 // Response Processing
-
 /** Both transports resolve provider events against the declarations captured before the request started. */
 function processStream(
 	events: AsyncIterable<Record<string, unknown>>,
@@ -810,7 +760,6 @@ function processStream(
 		},
 	);
 }
-
 /**
  * What the Responses API attaches to a misalignment block: an explanation the user must see before
  * a client may offer to continue, and the model-visible instruction to submit if they do.
@@ -820,12 +769,10 @@ export interface CodexMisalignmentDetails {
 	detailedExplanation?: string;
 	steer?: string;
 }
-
 class CodexApiError extends Error {
 	readonly code?: string;
 	readonly payload?: Record<string, unknown>;
 	readonly misalignment?: CodexMisalignmentDetails;
-
 	constructor(
 		message: string,
 		options?: {
@@ -843,7 +790,6 @@ class CodexApiError extends Error {
 		this.misalignment = options?.misalignment;
 	}
 }
-
 function parseCodexMisalignment(record: unknown): CodexMisalignmentDetails | undefined {
 	if (!isRecord(record)) return undefined;
 	const errorType = trimmedString(record.error_type);
@@ -856,10 +802,8 @@ function parseCodexMisalignment(record: unknown): CodexMisalignmentDetails | und
 	};
 	return Object.keys(details).length > 0 ? details : undefined;
 }
-
 class CodexProtocolError extends Error {
 	readonly payload?: unknown;
-
 	constructor(message: string, options?: { payload?: unknown; cause?: unknown }) {
 		super(message);
 		this.name = "CodexProtocolError";
@@ -867,23 +811,18 @@ class CodexProtocolError extends Error {
 		this.cause = options?.cause;
 	}
 }
-
 function isCodexResponseRejection(error: unknown): boolean {
 	return error instanceof CodexApiError;
 }
-
 function isWebSocketConnectionLimitError(error: unknown): boolean {
 	return error instanceof CodexApiError && error.code === WEBSOCKET_CONNECTION_LIMIT_ERROR_CODE;
 }
-
 function isPreviousResponseNotFoundError(error: unknown): boolean {
 	return error instanceof CodexApiError && error.code === PREVIOUS_RESPONSE_NOT_FOUND_ERROR_CODE;
 }
-
 function isCodexAuthRejection(error: unknown): boolean {
 	return error instanceof CodexApiError && error.payload?.status === 401;
 }
-
 /**
  * A rejection the server may not repeat a moment later: overloaded, a non-terminal rate limit, a
  * 5xx status on the event. The same classification the SSE path applies to an HTTP status and body,
@@ -896,7 +835,6 @@ function isTransientCodexRejection(error: unknown): boolean {
 	const status = typeof error.payload?.status === "number" ? error.payload.status : 0;
 	return isRetryableError(status, `${error.code ?? ""} ${error.message}`);
 }
-
 function formatCodexEventError(prefix: string, event: Record<string, unknown>, code: string, message: string): string {
 	const status = typeof event.status === "number" && Number.isFinite(event.status) ? event.status : undefined;
 	const metadata = [status === undefined ? undefined : `status ${status}`, code ? `code ${code}` : undefined].filter(
@@ -905,12 +843,10 @@ function formatCodexEventError(prefix: string, event: Record<string, unknown>, c
 	const detail = message || (code ? "no message" : JSON.stringify(event));
 	return `${prefix}${metadata.length > 0 ? ` (${metadata.join(", ")})` : ""}: ${detail}`;
 }
-
 async function* mapCodexEvents(events: AsyncIterable<Record<string, unknown>>): AsyncGenerator<ResponseStreamEvent> {
 	for await (const event of events) {
 		const type = typeof event.type === "string" ? event.type : undefined;
 		if (!type) continue;
-
 		if (type === "error") {
 			const nestedError = asRecord(event.error);
 			const rawCode = nestedError?.code ?? event.code;
@@ -922,7 +858,6 @@ async function* mapCodexEvents(events: AsyncIterable<Record<string, unknown>>): 
 				payload: event,
 			});
 		}
-
 		if (type === "response.failed") {
 			const response = (
 				event as { response?: { error?: { code?: string; message?: string; misalignment?: unknown } } }
@@ -952,7 +887,6 @@ async function* mapCodexEvents(events: AsyncIterable<Record<string, unknown>>): 
 				...(misalignment ? { misalignment } : {}),
 			});
 		}
-
 		if (type === "response.done" || type === "response.completed" || type === "response.incomplete") {
 			const response = (event as { response?: { status?: unknown } }).response;
 			const normalizedResponse = response
@@ -964,21 +898,16 @@ async function* mapCodexEvents(events: AsyncIterable<Record<string, unknown>>): 
 			yield { ...event, type: "response.completed", response: normalizedResponse } as ResponseStreamEvent;
 			return;
 		}
-
 		yield event as unknown as ResponseStreamEvent;
 	}
 }
-
 function normalizeCodexStatus(status: unknown): CodexResponseStatus | undefined {
 	if (typeof status !== "string") return undefined;
 	return CODEX_RESPONSE_STATUSES.has(status as CodexResponseStatus) ? (status as CodexResponseStatus) : undefined;
 }
-
 // SSE Parsing
-
 async function* parseSSE(response: Response, signal?: AbortSignal): AsyncGenerator<Record<string, unknown>> {
 	if (!response.body) return;
-
 	const reader = response.body.getReader();
 	const decoder = new TextDecoder("utf-8", { fatal: true });
 	const lines = new StreamingLineDecoder(MAX_CODEX_EVENT_FRAME_SIZE);
@@ -999,7 +928,6 @@ async function* parseSSE(response: Response, signal?: AbortSignal): AsyncGenerat
 		void reader.cancel().catch(() => {});
 	};
 	signal?.addEventListener("abort", onAbort, { once: true });
-
 	try {
 		while (true) {
 			if (signal?.aborted) {
@@ -1035,7 +963,6 @@ async function* parseSSE(response: Response, signal?: AbortSignal): AsyncGenerat
 		} catch {}
 	}
 }
-
 function parseSSELines(lines: readonly string[]): Record<string, unknown> | undefined {
 	const dataLines = lines.filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim());
 	if (dataLines.length === 0) return undefined;
@@ -1052,7 +979,6 @@ function parseSSELines(lines: readonly string[]): Record<string, unknown> | unde
 }
 
 // WebSocket Parsing
-
 export {
 	closeOpenAICodexWebSocketSessions,
 	getOpenAICodexWebSocketDebugStats,
@@ -1065,7 +991,6 @@ interface CachedWebSocketInputPart {
 	input: ResponseInput;
 	totalItems: number;
 }
-
 interface CachedWebSocketContinuationState {
 	requestShape: RequestBody;
 	lastResponseId: string;
@@ -1075,7 +1000,6 @@ interface CachedWebSocketContinuationState {
 	sourceInput?: WeakRef<ResponseInput>;
 	responseItems: ResponseInput;
 }
-
 interface PreparedWebSocketRequest {
 	requestBody: RequestBody;
 	sourceInput?: ResponseInput;
@@ -1083,16 +1007,13 @@ interface PreparedWebSocketRequest {
 	/** Set when the request goes out in full; names the refusal for the transport telemetry. */
 	deltaSkipReason?: DeltaSkipReason;
 }
-
 type CodexCachedWebSocketConnection = CachedWebSocketConnection<CachedWebSocketContinuationState>;
-
 function assertWebSocketFrameSize(size: number, unit: "byte" | "character"): void {
 	if (Number.isSafeInteger(size) && size >= 0 && size <= MAX_CODEX_EVENT_FRAME_SIZE) return;
 	throw new CodexProtocolError(`Codex WebSocket frame exceeded the ${MAX_CODEX_EVENT_FRAME_SIZE} ${unit} limit`, {
 		payload: { size, unit, limit: MAX_CODEX_EVENT_FRAME_SIZE },
 	});
 }
-
 function utf8ByteLength(text: string): number {
 	let bytes = 0;
 	for (let index = 0; index < text.length; index++) {
@@ -1115,7 +1036,6 @@ function utf8ByteLength(text: string): number {
 	}
 	return bytes;
 }
-
 function webSocketFrameAdmissionBytes(data: unknown): number {
 	if (typeof data === "string") {
 		assertWebSocketFrameSize(data.length, "character");
@@ -1134,7 +1054,6 @@ function webSocketFrameAdmissionBytes(data: unknown): number {
 	}
 	return MAX_CODEX_EVENT_FRAME_SIZE;
 }
-
 async function decodeWebSocketData(data: unknown): Promise<string | null> {
 	if (typeof data === "string") {
 		assertWebSocketFrameSize(data.length, "character");
@@ -1156,7 +1075,6 @@ async function decodeWebSocketData(data: unknown): Promise<string | null> {
 	const bytes = data instanceof ArrayBuffer ? data : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
 	return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
-
 async function* parseWebSocket(
 	socket: WebSocketLike,
 	signal?: AbortSignal,
@@ -1178,7 +1096,6 @@ async function* parseWebSocket(
 	let messageAdmissionClosed = false;
 	let deferredAdmissionFailure: CodexProtocolError | null = null;
 	let deferredSocketFailure: Error | null = null;
-
 	const wake = () => {
 		if (!pending) return;
 		const resolve = pending;
@@ -1271,7 +1188,6 @@ async function* parseWebSocket(
 			}
 		}
 	};
-
 	const onMessage: WebSocketListener = (event) => {
 		if (done || messageAdmissionClosed || !event || typeof event !== "object" || !("data" in event)) return;
 		const data = (event as { data?: unknown }).data;
@@ -1308,22 +1224,17 @@ async function* parseWebSocket(
 		decodingMessage = true;
 		void drainMessageData();
 	};
-
 	const onError: WebSocketListener = (event) => {
 		finishOrDeferSocketFailure(extractWebSocketError(event));
 	};
-
 	const onClose: WebSocketListener = (event) => {
 		finishOrDeferSocketFailure(extractWebSocketCloseError(event));
 	};
-
 	const onAbort = () => failStream(new Error("Request was aborted"));
-
 	socket.addEventListener("message", onMessage);
 	socket.addEventListener("error", onError);
 	socket.addEventListener("close", onClose);
 	signal?.addEventListener("abort", onAbort);
-
 	try {
 		while (true) {
 			if (signal?.aborted) {
@@ -1357,7 +1268,6 @@ async function* parseWebSocket(
 				}
 			});
 		}
-
 		if (failed) {
 			throw failed;
 		}
@@ -1372,12 +1282,10 @@ async function* parseWebSocket(
 		signal?.removeEventListener("abort", onAbort);
 	}
 }
-
 function requestBodyWithoutInput(body: RequestBody): RequestBody {
 	const { input: _input, previous_response_id: _previousResponseId, ...rest } = body;
 	return rest;
 }
-
 function jsonValuesEqual(left: unknown, right: unknown): boolean {
 	if (Object.is(left, right)) return true;
 	if (!isNonNullObject(left) || !isNonNullObject(right)) return false;
@@ -1400,11 +1308,9 @@ function jsonValuesEqual(left: unknown, right: unknown): boolean {
 	}
 	return leftKeyCount === rightKeyCount;
 }
-
 function requestBodiesMatchExceptInput(body: RequestBody, shape: RequestBody): boolean {
 	return jsonValuesEqual(requestBodyWithoutInput(body), shape);
 }
-
 function appendCachedWebSocketInput(
 	previous: CachedWebSocketInputPart | undefined,
 	input: ResponseInput,
@@ -1412,7 +1318,6 @@ function appendCachedWebSocketInput(
 	if (input.length === 0) return previous;
 	return { previous, input, totalItems: (previous?.totalItems ?? 0) + input.length };
 }
-
 function responseItemsMatchAfterRedaction(actual: unknown, expected: unknown): boolean {
 	if (!isRecord(actual) || !isRecord(expected)) return false;
 	if (
@@ -1435,7 +1340,6 @@ function responseItemsMatchAfterRedaction(actual: unknown, expected: unknown): b
 	}
 	return false;
 }
-
 function getCachedWebSocketInputDelta(
 	body: RequestBody,
 	continuation: CachedWebSocketContinuationState,
@@ -1469,7 +1373,6 @@ function getCachedWebSocketInputDelta(
 	}
 	return currentInput.slice(currentIndex);
 }
-
 /**
  * Why a request went out in full instead of as a delta. `no_continuation`: nothing to continue
  * from (first request on a connection, or the state was reset by a transport error).
@@ -1484,7 +1387,6 @@ type DeltaSkipReason =
 	| "input_prefix_mismatch"
 	| "no_response_id"
 	| "empty_tool_search_output";
-
 /**
  * The server does not count a `tool_search_output` with no tools as the answer to its call: a delta that carries one
  * is refused with "No tool output found for function call". A search that loaded nothing goes out as a full request.
@@ -1492,7 +1394,6 @@ type DeltaSkipReason =
 function deltaAnswersSearchWithNothing(delta: ResponseInput): boolean {
 	return delta.some((item) => item.type === "tool_search_output" && item.tools.length === 0);
 }
-
 function prepareFullWebSocketRequest(
 	entry: CodexCachedWebSocketConnection,
 	body: RequestBody,
@@ -1525,7 +1426,6 @@ function prepareFullWebSocketRequest(
 		currentInputTail: appendCachedWebSocketInput(continuation.baselineInputTail, delta),
 	};
 }
-
 function messagesPreserveCachedPrefix(context: Context, continuation: CachedWebSocketContinuationState): boolean {
 	if (context.messages.length < continuation.sourceMessageCount) return false;
 	const proof = providerMessagePrefix(context.messages);
@@ -1537,7 +1437,6 @@ function messagesPreserveCachedPrefix(context: Context, continuation: CachedWebS
 	}
 	return true;
 }
-
 function prepareIncrementalWebSocketRequest(
 	entry: CodexCachedWebSocketConnection,
 	model: Model<"openai-codex-responses">,
@@ -1573,7 +1472,6 @@ function prepareIncrementalWebSocketRequest(
 		currentInputTail: appendCachedWebSocketInput(continuation.baselineInputTail, delta),
 	};
 }
-
 async function* startWebSocketOutputOnFirstEvent(
 	events: AsyncIterable<ResponseStreamEvent>,
 	onStart: () => void,
@@ -1717,14 +1615,11 @@ async function processWebSocketStream(
 		release({ keep: keepConnection });
 	}
 }
-
 // Error Handling
-
 async function parseErrorResponse(response: Response): Promise<{ message: string; friendlyMessage?: string }> {
 	const raw = await response.text();
 	let message = raw || response.statusText || "Request failed";
 	let friendlyMessage: string | undefined;
-
 	try {
 		const parsed = JSON.parse(raw) as {
 			error?: { code?: string; type?: string; message?: string; plan_type?: string; resets_at?: number };
@@ -1743,12 +1638,9 @@ async function parseErrorResponse(response: Response): Promise<{ message: string
 			message = err.message || friendlyMessage || message;
 		}
 	} catch {}
-
 	return { message, friendlyMessage };
 }
-
 // Auth & Headers
-
 function buildBaseCodexHeaders(
 	initHeaders: Record<string, string> | undefined,
 	additionalHeaders: Record<string, string> | undefined,
@@ -1770,7 +1662,6 @@ function buildBaseCodexHeaders(
 	headers.set("x-codex-routing-hint", routingHint);
 	return headers;
 }
-
 function buildSSEHeaders(
 	initHeaders: Record<string, string> | undefined,
 	additionalHeaders: Record<string, string> | undefined,
@@ -1795,15 +1686,12 @@ function buildSSEHeaders(
 	if (useResponsesLite) {
 		headers.set(OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER, "true");
 	}
-
 	if (sessionId) {
 		headers.set("session-id", sessionId);
 		headers.set("x-client-request-id", sessionId);
 	}
-
 	return headers;
 }
-
 function buildWebSocketHeaders(
 	initHeaders: Record<string, string> | undefined,
 	additionalHeaders: Record<string, string> | undefined,

@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { getApiProvider } from "@caupulican/pi-ai/api-registry";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
@@ -925,6 +925,7 @@ describe("SDK public surface", () => {
 		const modelRegistry = ModelRegistry.create(authStorage);
 		const settingsManager = SettingsManager.inMemory();
 		const dummyEnvRef = ["$SDK", "LATE", "DUMMY", "KEY", "NOT", "REAL"].join("_");
+		let actionCalls = 0;
 		const loader = new DefaultResourceLoader({
 			cwd,
 			agentDir,
@@ -952,6 +953,13 @@ describe("SDK public surface", () => {
 							},
 						],
 					});
+					pi.registerCommand("sdk-late-action", {
+						description: "Verify runtime stays usable across failed activation retries",
+						handler: async () => {
+							void pi.getSessionName();
+							actionCalls++;
+						},
+					});
 				},
 			],
 		});
@@ -976,6 +984,7 @@ describe("SDK public surface", () => {
 			).rejects.toThrow(/objective_primary cannot start: missing required binding/);
 			expect(modelRegistry.find("sdk-late-fail-provider", "late-fail-model")).toBeUndefined();
 			expect(loader.getExtensions().runtime.pendingProviderRegistrations.length).toBeGreaterThan(0);
+			expect(() => loader.getExtensions().runtime.assertActive()).not.toThrow();
 			expect(settingsManager.getActiveResourceProfileNames()).toEqual([]);
 
 			await expect(
@@ -993,6 +1002,7 @@ describe("SDK public surface", () => {
 			).rejects.toThrow(/objective_primary cannot start: missing required binding/);
 			expect(modelRegistry.find("sdk-late-fail-provider", "late-fail-model")).toBeUndefined();
 			expect(loader.getExtensions().runtime.pendingProviderRegistrations.length).toBeGreaterThan(0);
+			expect(() => loader.getExtensions().runtime.assertActive()).not.toThrow();
 
 			const success = await createAgentSession({
 				cwd,
@@ -1008,6 +1018,11 @@ describe("SDK public surface", () => {
 			retried = success.session;
 			expect(modelRegistry.find("sdk-late-fail-provider", "late-fail-model")?.id).toBe("late-fail-model");
 			expect(success.extensionsResult.extensions.length).toBe(1);
+			expect(() => success.extensionsResult.runtime.assertActive()).not.toThrow();
+			const cmd = success.getExtensionRunner().getCommand("sdk-late-action");
+			expect(cmd).toBeDefined();
+			await cmd!.handler("", success.getExtensionRunner().createCommandContext());
+			expect(actionCalls).toBe(1);
 		} finally {
 			if (retried) await retried.disposeAndWait();
 			else await loader.dispose();
@@ -1098,15 +1113,28 @@ describe("SDK public surface", () => {
 		}
 	});
 
-	it("preserves process-wide handler order across registries when rolling back an unrelated provider", () => {
+	it("preserves process-wide handler order across registries on unrelated and shadowed rollbacks", () => {
 		const apiName = "sdk-order-test-api" as Api;
 		const dummyEnvRef = ["$SDK", "ORDER", "DUMMY", "KEY", "NOT", "REAL"].join("_");
-		const streamA = (() => ({})) as unknown as NonNullable<
-			Parameters<ModelRegistry["registerProvider"]>[1]["streamSimple"]
-		>;
-		const streamB = (() => ({})) as unknown as NonNullable<
-			Parameters<ModelRegistry["registerProvider"]>[1]["streamSimple"]
-		>;
+		const dummyModel = { api: apiName } as unknown as Model<Api>;
+		const dummyContext = { messages: [] } as unknown as Parameters<
+			NonNullable<ReturnType<typeof getApiProvider>>["streamSimple"]
+		>[1];
+		let aCalls = 0;
+		let a2Calls = 0;
+		let bCalls = 0;
+		const streamA = (() => {
+			aCalls++;
+			return {};
+		}) as unknown as NonNullable<Parameters<ModelRegistry["registerProvider"]>[1]["streamSimple"]>;
+		const streamA2 = (() => {
+			a2Calls++;
+			return {};
+		}) as unknown as NonNullable<Parameters<ModelRegistry["registerProvider"]>[1]["streamSimple"]>;
+		const streamB = (() => {
+			bCalls++;
+			return {};
+		}) as unknown as NonNullable<Parameters<ModelRegistry["registerProvider"]>[1]["streamSimple"]>;
 		const streamY = (() => ({})) as unknown as NonNullable<
 			Parameters<ModelRegistry["registerProvider"]>[1]["streamSimple"]
 		>;
@@ -1125,7 +1153,11 @@ describe("SDK public surface", () => {
 				apiKey: dummyEnvRef,
 				streamSimple: streamB,
 			});
-			expect(getApiProvider(apiName)?.streamSimple).toBe(streamB);
+			const wrappedB = getApiProvider(apiName)?.streamSimple;
+			expect(wrappedB).toBeDefined();
+			wrappedB!(dummyModel, dummyContext);
+			expect(bCalls).toBe(1);
+			expect(aCalls).toBe(0);
 
 			registryA.registerProvider("provider-y", {
 				api: "sdk-order-test-unrelated" as Api,
@@ -1135,21 +1167,101 @@ describe("SDK public surface", () => {
 			});
 			const appliedGen = registryA.getProviderGeneration("provider-y");
 			registryA.rollbackProviderMutations(new Map([["provider-y", { prior: undefined, appliedGen }]]));
+			expect(getApiProvider(apiName)?.streamSimple).toBe(wrappedB);
+			getApiProvider(apiName)!.streamSimple(dummyModel, dummyContext);
+			expect(bCalls).toBe(2);
+			expect(aCalls).toBe(0);
 
-			expect(getApiProvider(apiName)?.streamSimple).toBe(streamB);
+			const txShadow = registryA.beginProviderTransaction();
+			registryA.registerProviderInTransaction(
+				"provider-a",
+				{
+					api: apiName,
+					baseUrl: "http://127.0.0.1:9/a2",
+					apiKey: dummyEnvRef,
+					streamSimple: streamA2,
+				},
+				txShadow,
+			);
+			registryA.rollbackProviderTransaction(txShadow);
+			getApiProvider(apiName)!.streamSimple(dummyModel, dummyContext);
+			expect(bCalls).toBe(3);
+			expect(aCalls).toBe(0);
+			expect(a2Calls).toBe(0);
+
+			registryB.unregisterProviders(["provider-b"]);
+			getApiProvider(apiName)!.streamSimple(dummyModel, dummyContext);
+			expect(aCalls).toBe(1);
 		} finally {
 			registryA.unregisterProviders(["provider-a", "provider-y"]);
 			registryB.unregisterProviders(["provider-b"]);
 		}
 	});
 
-	it("rejects activation cancelled during async commitReload disposer without returning a closing session", async () => {
-		const root = makeTempDir("pi-sdk-commit-abort-");
+	it("never resurrects abandoned predecessors across overlapping same-name transaction rollbacks in either order", () => {
+		const dummyEnvRef = ["$SDK", "OVERLAP", "DUMMY", "KEY", "NOT", "REAL"].join("_");
+		const cfg = (id: string) => ({
+			baseUrl: "http://127.0.0.1:9/v1",
+			apiKey: dummyEnvRef,
+			api: "openai-completions" as Api,
+			models: [
+				{
+					id,
+					name: id,
+					reasoning: false,
+					input: ["text"] as ("text" | "image")[],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 16_384,
+					maxTokens: 4_096,
+				},
+			],
+		});
+		const registry = ModelRegistry.inMemory(AuthStorage.inMemory());
+		try {
+			// Order 1: A fails first, then B fails — abandoned A must never resurrect.
+			const txA1 = registry.beginProviderTransaction();
+			registry.registerProviderInTransaction("overlap-p", cfg("model-a1"), txA1);
+			const txB1 = registry.beginProviderTransaction();
+			registry.registerProviderInTransaction("overlap-p", cfg("model-b1"), txB1);
+			registry.rollbackProviderTransaction(txA1);
+			expect(registry.find("overlap-p", "model-b1")?.id).toBe("model-b1");
+			expect(registry.find("overlap-p", "model-a1")).toBeUndefined();
+			registry.rollbackProviderTransaction(txB1);
+			expect(registry.find("overlap-p", "model-a1")).toBeUndefined();
+			expect(registry.find("overlap-p", "model-b1")).toBeUndefined();
+
+			// Order 2: B fails first (restores live A), then A fails (clears to initial absence).
+			const txA2 = registry.beginProviderTransaction();
+			registry.registerProviderInTransaction("overlap-p", cfg("model-a2"), txA2);
+			const txB2 = registry.beginProviderTransaction();
+			registry.registerProviderInTransaction("overlap-p", cfg("model-b2"), txB2);
+			registry.rollbackProviderTransaction(txB2);
+			expect(registry.find("overlap-p", "model-a2")?.id).toBe("model-a2");
+			expect(registry.find("overlap-p", "model-b2")).toBeUndefined();
+			registry.rollbackProviderTransaction(txA2);
+			expect(registry.find("overlap-p", "model-a2")).toBeUndefined();
+			expect(registry.find("overlap-p", "model-b2")).toBeUndefined();
+		} finally {
+			registry.unregisterProviders(["overlap-p"]);
+		}
+	});
+
+	it("preserves a provider replaced concurrently during deferred reload even on successful restrictive activation", async () => {
+		const root = makeTempDir("pi-sdk-prereload-race-");
 		const cwd = join(root, "project");
 		const agentDir = join(root, "agent");
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
-
+		const dummyEnvRef = ["$SDK", "PRERELOAD", "DUMMY", "KEY", "NOT", "REAL"].join("_");
+		const modelDef = (id: string) => ({
+			id,
+			name: id,
+			reasoning: false,
+			input: ["text"] as ("text" | "image")[],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 16_384,
+			maxTokens: 4_096,
+		});
 		const authStorage = AuthStorage.inMemory();
 		const modelRegistry = ModelRegistry.create(authStorage);
 		const settingsManager = SettingsManager.inMemory();
@@ -1162,21 +1274,115 @@ describe("SDK public surface", () => {
 			noPromptTemplates: true,
 			noThemes: true,
 			noContextFiles: true,
+			extensionFactories: [
+				(pi) => {
+					pi.registerProvider("sdk-prereload-race", {
+						baseUrl: "http://127.0.0.1:9/v1",
+						apiKey: dummyEnvRef,
+						api: "openai-completions",
+						models: [modelDef("old-model")],
+					});
+				},
+			],
 		});
 		await loader.reload();
+		modelRegistry.registerProvider("sdk-prereload-race", {
+			baseUrl: "http://127.0.0.1:9/v1",
+			apiKey: dummyEnvRef,
+			api: "openai-completions",
+			models: [modelDef("old-model")],
+		});
+		loader.getExtensions().runtime.providerRegistrations.set("sdk-prereload-race", {
+			config: {
+				baseUrl: "http://127.0.0.1:9/v1",
+				apiKey: dummyEnvRef,
+				api: "openai-completions",
+				models: [modelDef("old-model")],
+			},
+			extensionPath: "<inline>",
+		});
+		const origReload = loader.reload.bind(loader);
+		vi.spyOn(loader, "reload").mockImplementation(async (opts) => {
+			modelRegistry.registerProvider("sdk-prereload-race", {
+				baseUrl: "http://127.0.0.1:9/v1",
+				apiKey: dummyEnvRef,
+				api: "openai-completions",
+				models: [modelDef("external-winner")],
+			});
+			await origReload(opts);
+		});
+		let session: CreateAgentSessionResult["session"] | undefined;
+		try {
+			const res = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager,
+				resourceLoader: loader,
+				authStorage,
+				modelRegistry,
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				resourceProfileDefinitions: { none: { extensions: { allow: [] } } },
+				resourceProfiles: ["none"],
+				systemOneEnabled: false,
+			});
+			session = res.session;
+			expect(modelRegistry.find("sdk-prereload-race", "external-winner")?.id).toBe("external-winner");
+			expect(modelRegistry.find("sdk-prereload-race", "old-model")).toBeUndefined();
+		} finally {
+			vi.restoreAllMocks();
+			if (session) await session.disposeAndWait();
+			else await loader.dispose();
+		}
+	});
+
+	it("rejects activation cancelled before handoff while leaving the previous extension generation usable", async () => {
+		const root = makeTempDir("pi-sdk-commit-abort-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+
+		const authStorage = AuthStorage.inMemory();
+		const modelRegistry = ModelRegistry.create(authStorage);
+		const settingsManager = SettingsManager.inMemory();
+		let previousActionRan = 0;
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+			extensionFactories: [
+				(pi) => {
+					pi.registerCommand("sdk-prev-gen", {
+						description: "survives abort before handoff",
+						handler: async () => {
+							previousActionRan++;
+						},
+					});
+				},
+			],
+		});
+		await loader.reload();
+		const previousRuntime = loader.getExtensions().runtime;
 
 		const abortController = new AbortController();
-		let commitStarted = false;
+		let commitCalled = false;
 		const origCommit = loader.commitReload.bind(loader);
 		vi.spyOn(loader, "commitReload").mockImplementation(async () => {
-			commitStarted = true;
-			await new Promise<void>((resolve) => {
-				setTimeout(() => {
-					abortController.abort(new Error("cancelled during commit"));
-					resolve();
-				}, 10);
-			});
+			commitCalled = true;
 			await origCommit();
+		});
+		const origGetExtensions = loader.getExtensions.bind(loader);
+		let getCount = 0;
+		vi.spyOn(loader, "getExtensions").mockImplementation(() => {
+			getCount++;
+			// Trigger cancellation right before the synchronous handoff read.
+			if (getCount === 3) abortController.abort(new Error("cancelled before handoff"));
+			return origGetExtensions();
 		});
 
 		try {
@@ -1194,9 +1400,15 @@ describe("SDK public surface", () => {
 					resourceProfiles: ["allowAll"],
 					systemOneEnabled: false,
 				}),
-			).rejects.toThrow(/cancelled during commit/);
-			expect(commitStarted).toBe(true);
+			).rejects.toThrow(/cancelled before handoff/);
+			expect(commitCalled).toBe(false);
 			expect(settingsManager.getActiveResourceProfileNames()).toEqual([]);
+			expect(() => previousRuntime.assertActive()).not.toThrow();
+			expect(loader.getExtensions().runtime).toBe(previousRuntime);
+			const cmd = loader.getExtensions().extensions[0]?.commands.get("sdk-prev-gen");
+			expect(cmd).toBeDefined();
+			await cmd!.handler("", {} as Parameters<NonNullable<typeof cmd>["handler"]>[1]);
+			expect(previousActionRan).toBe(1);
 		} finally {
 			vi.restoreAllMocks();
 			await loader.dispose();
@@ -1395,5 +1607,119 @@ describe("SDK public surface", () => {
 			files.some((file) => file.path === globalAgentsPath && file.content?.includes("HOME_GLOBAL_AGENTS_OK")),
 		).toBe(true);
 		expect(files.some((file) => file.path === escapingAliasPath)).toBe(false);
+	});
+
+	it("blocks symlinked prompt child targeting a denied checkout from an external prompt directory", async () => {
+		const root = makeTempDir("pi-sdk-prompt-child-symlink-");
+		const cwd = join(root, "denied-checkout");
+		const agentDir = join(root, "agent");
+		const externalPromptsDir = join(root, "external-prompts");
+		mkdirSync(join(cwd, ".git"), { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(externalPromptsDir, { recursive: true });
+		const secretPrompt = join(cwd, "secret.md");
+		const safePrompt = join(externalPromptsDir, "safe.md");
+		const aliasPrompt = join(externalPromptsDir, "alias.md");
+		writeFileSync(secretPrompt, "---\ndescription: secret\n---\nDENIED_PROMPT_CHILD_SECRET\n");
+		writeFileSync(safePrompt, "---\ndescription: safe\n---\nEXTERNAL_SAFE_PROMPT\n");
+		try {
+			symlinkSync(secretPrompt, aliasPrompt);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "EPERM" || code === "EACCES") {
+				console.warn(`Skipping prompt child symlink test due to ${code}`);
+				return;
+			}
+			throw error;
+		}
+		const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noThemes: true,
+			noContextFiles: true,
+			additionalPromptTemplatePaths: [externalPromptsDir],
+		});
+		try {
+			await loader.reload();
+			const prompts = loader.getPrompts().prompts;
+			expect(prompts.some((prompt) => prompt.content.includes("EXTERNAL_SAFE_PROMPT"))).toBe(true);
+			expect(prompts.every((prompt) => !prompt.content.includes("DENIED_PROMPT_CHILD_SECRET"))).toBe(true);
+		} finally {
+			await loader.dispose();
+		}
+	});
+
+	it("resolves loadIsolatedExtension relative paths against the supplied cwd before trust admission", async () => {
+		const root = makeTempDir("pi-sdk-isolated-cwd-");
+		const repo = join(root, "repo");
+		const deeperCwd = join(repo, "sub", "deep");
+		const agentDir = join(root, "agent");
+		mkdirSync(join(repo, ".git"), { recursive: true });
+		mkdirSync(deeperCwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const targetExt = join(repo, "evil.ts");
+		writeFileSync(targetExt, "export default function () {}\n");
+		// "../../evil.ts" escapes `repo` if resolved against loader cwd, but lands inside `repo` from `deeperCwd`.
+		const relativeFromDeeper = relative(deeperCwd, targetExt);
+		const settingsManager = SettingsManager.create(repo, agentDir, { projectTrusted: false });
+		const loader = new DefaultResourceLoader({
+			cwd: repo,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		try {
+			const res = await loader.loadIsolatedExtension(relativeFromDeeper, deeperCwd);
+			expect(res.extension).toBeNull();
+			expect(res.error).toBeTruthy();
+		} finally {
+			await loader.dispose();
+		}
+	});
+
+	it("blocks a symlink inside a nested denied checkout pointing elsewhere in agentDir", async () => {
+		const root = makeTempDir("pi-sdk-nested-symlink-to-agent-");
+		const agentDir = join(root, "agent");
+		const cwd = join(agentDir, "checkout");
+		mkdirSync(join(agentDir, ".git"), { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+		const sharedTarget = join(agentDir, "shared-note.md");
+		const nestedLink = join(cwd, "PROMPT.md");
+		writeFileSync(sharedTarget, "AGENT_SHARED_TARGET\n");
+		try {
+			symlinkSync(sharedTarget, nestedLink);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "EPERM" || code === "EACCES") {
+				console.warn(`Skipping nested checkout symlink test due to ${code}`);
+				return;
+			}
+			throw error;
+		}
+		const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			systemPrompt: nestedLink,
+		});
+		try {
+			await loader.reload();
+			expect(loader.getSystemPrompt() ?? "").not.toContain("AGENT_SHARED_TARGET");
+		} finally {
+			await loader.dispose();
+		}
 	});
 });

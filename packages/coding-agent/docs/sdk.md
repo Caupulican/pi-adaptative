@@ -541,6 +541,8 @@ import {
   createAgentSessionFromServices,
   createAgentSessionServices,
   getAgentDir,
+  ownerSessionStorageRoots,
+  SessionManager,
 } from "@caupulican/pi-adaptative";
 
 const cwd = process.cwd();
@@ -553,7 +555,10 @@ const services = await createAgentSessionServices({
   },
 });
 
-const { session } = await createAgentSessionFromServices({ services });
+const { session } = await createAgentSessionFromServices({
+  services,
+  sessionManager: SessionManager.create(cwd, ownerSessionStorageRoots(agentDir)),
+});
 ```
 
 > See [examples/sdk/03-custom-prompt.ts](../examples/sdk/03-custom-prompt.ts)
@@ -657,6 +662,8 @@ import {
   createAgentSessionFromServices,
   createAgentSessionServices,
   getAgentDir,
+  ownerSessionStorageRoots,
+  SessionManager,
 } from "@caupulican/pi-adaptative";
 
 const cwd = process.cwd();
@@ -676,7 +683,10 @@ const services = await createAgentSessionServices({
   },
 });
 
-const { session } = await createAgentSessionFromServices({ services });
+const { session } = await createAgentSessionFromServices({
+  services,
+  sessionManager: SessionManager.create(cwd, ownerSessionStorageRoots(agentDir)),
+});
 ```
 
 Extensions can register tools, subscribe to events, add commands, and more. See [extensions.md](extensions.md) for the full API.
@@ -773,6 +783,8 @@ import {
   createAgentSessionFromServices,
   createAgentSessionServices,
   getAgentDir,
+  ownerSessionStorageRoots,
+  SessionManager,
 } from "@caupulican/pi-adaptative";
 
 const cwd = process.cwd();
@@ -790,7 +802,10 @@ const services = await createAgentSessionServices({
   },
 });
 
-const { session } = await createAgentSessionFromServices({ services });
+const { session } = await createAgentSessionFromServices({
+  services,
+  sessionManager: SessionManager.create(cwd, ownerSessionStorageRoots(agentDir)),
+});
 ```
 
 > See [examples/sdk/07-context-files.ts](../examples/sdk/07-context-files.ts)

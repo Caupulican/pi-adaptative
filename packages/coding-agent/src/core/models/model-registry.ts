@@ -1,15 +1,22 @@
 /** Model registry - manages built-in and custom models and resolves API key/request auth. */
 
-import { registerApiProvider, unregisterApiProviders } from "@caupulican/pi-ai/api-registry";
+import {
+	registerApiProvider,
+	registerApiProviderAt,
+	snapshotApiProviderPositions,
+	unregisterApiProviders,
+} from "@caupulican/pi-ai/api-registry";
 import { getEnvApiKey, getEnvAuthHeaders } from "@caupulican/pi-ai/env-api-keys";
 import { getModels, getProviders, retiredDaybreakModelError } from "@caupulican/pi-ai/models";
 import {
 	getOAuthProvider,
 	type OAuthProviderInterface,
 	registerOAuthProvider,
+	registerOAuthProviderAt,
+	snapshotOAuthProviderPositions,
 	unregisterOAuthProviders,
 } from "@caupulican/pi-ai/oauth";
-import type { Api, KnownProvider, Model, OpenAICompletionsCompat, SimpleStreamOptions } from "@caupulican/pi-ai/types";
+import type { Api, KnownProvider, Model, SimpleStreamOptions, StreamOptions } from "@caupulican/pi-ai/types";
 import { formatValidationPath } from "@caupulican/pi-ai/validation-path";
 import { existsSync, readFileSync } from "fs";
 import { dirname, join } from "path";
@@ -17,7 +24,6 @@ import { Compile } from "typebox/compile";
 import { isDeepStrictEqual } from "util";
 import { IndependentObserverSet } from "../../kernel/observer-dispatch.ts";
 import { BUILT_IN_PROVIDER_DISPLAY_NAMES } from "../../kernel/provider-display-names.ts";
-import { warnDeprecation } from "../../utils/deprecation.ts";
 import { stripJsonComments } from "../../utils/json.ts";
 import { normalizePath } from "../../utils/paths.ts";
 import {
@@ -33,7 +39,6 @@ import {
 	getConfigValueEnvVarNames,
 	isCommandConfigValue,
 	isConfigValueConfigured,
-	isLegacyEnvVarNameConfigValue,
 	resolveConfigValue,
 	resolveConfigValueOrThrow,
 	resolveConfigValueUncached,
@@ -49,69 +54,26 @@ import {
 	type ResolvedRequestAuth,
 } from "./model-registry-contract.ts";
 import {
-	type ModelOverride,
 	type ModelsConfig,
 	ModelsConfigSchema,
 	type ProviderOverride,
 	type ProviderRequestConfig,
 	validateModelProviders,
 } from "./models-config-schema.ts";
+import {
+	applyModelOverride,
+	configuredModel,
+	mergeCompat,
+	mergeRegisteredProviderConfig,
+	migrateLegacyRegisterProviderConfigValues,
+	ProviderMutationStack,
+	type ProviderPositionSnapshot,
+	validateProviderConfig,
+} from "./provider-mutation-stack.ts";
 import { bindRegistryRequestHeaders, hasAuthenticationHeaders, hasUsableRequestAuth } from "./request-auth.ts";
 import { applyOAuthModelModifier, RequestModelSnapshots } from "./request-model-snapshots.ts";
 
-// Schema for custom model definition
-const DEFAULT_MODEL_CONTEXT_WINDOW = 128000;
-const DEFAULT_MODEL_MAX_TOKENS = 16384;
-/** Keep assumed limits distinguishable from explicit declarations when selecting workers. */
-function configuredModel(
-	provider: string,
-	modelDef: NonNullable<ProviderConfigInput["models"]>[number],
-	api: Api,
-	baseUrl: string,
-): Model<Api> {
-	return {
-		id: modelDef.id,
-		name: modelDef.name,
-		provider,
-		api,
-		baseUrl,
-		reasoning: modelDef.reasoning,
-		defaultThinkingLevel: modelDef.defaultThinkingLevel,
-		thinkingLevelMap: modelDef.thinkingLevelMap,
-		input: modelDef.input,
-		cost: modelDef.cost,
-		headers: undefined,
-		compat: modelDef.compat,
-		contextWindow: modelDef.contextWindow ?? DEFAULT_MODEL_CONTEXT_WINDOW,
-		...(modelDef.contextWindow === undefined ? { contextWindowDefaulted: true } : {}),
-		textToolCallProtocol: modelDef.textToolCallProtocol,
-		...(modelDef.textToolCallProtocol === undefined ? { toolCallingUndeclared: true } : {}),
-		maxTokens: modelDef.maxTokens ?? DEFAULT_MODEL_MAX_TOKENS,
-	};
-}
 let validateModelsConfig: ReturnType<typeof Compile> | undefined;
-
-function migrateLegacyRegisterProviderConfigValue(providerName: string, field: string, value: string): string {
-	if (!isLegacyEnvVarNameConfigValue(value)) return value;
-	warnDeprecation(
-		`registerProvider("${providerName}") ${field} value "${value}" is treated as a legacy environment variable reference. This will no longer be detected as an environment variable reference in a future release. Pass "$${value}" instead.`,
-	);
-	return `$${value}`;
-}
-
-/** Migrate only the detached registry copy, including credentials in per-model headers. */
-function migrateLegacyRegisterProviderConfigValues(provider: string, input: ProviderConfigInput): ProviderConfigInput {
-	const config = cloneProviderConfigInput(input);
-	const migrate = (field: string, headers?: Record<string, string>) => {
-		if (!headers) return;
-		for (const [key, value] of Object.entries(headers))
-			headers[key] = migrateLegacyRegisterProviderConfigValue(provider, `${field} header "${key}"`, value);
-	};
-	if (config.apiKey) config.apiKey = migrateLegacyRegisterProviderConfigValue(provider, "apiKey", config.apiKey);
-	migrate("headers", config.headers);
-	for (const model of config.models ?? []) migrate(`model "${model.id}" headers`, model.headers);
-	return config;
-}
 
 /** Result of loading custom models from models.json */
 interface CustomModelsResult {
@@ -125,75 +87,6 @@ interface CustomModelsResult {
 
 function emptyCustomModelsResult(error?: string): CustomModelsResult {
 	return { models: [], overrides: new Map(), error };
-}
-
-function mergeCompat(
-	baseCompat: Model<Api>["compat"],
-	overrideCompat: ModelOverride["compat"],
-): Model<Api>["compat"] | undefined {
-	if (!overrideCompat) return baseCompat;
-
-	// These are the only nested routing fields. All other compatibility fields replace their base.
-	const base = baseCompat as OpenAICompletionsCompat | undefined;
-	const override = overrideCompat as OpenAICompletionsCompat;
-	const merged = { ...base, ...override };
-	if (base?.openRouterRouting || override.openRouterRouting)
-		merged.openRouterRouting = { ...base?.openRouterRouting, ...override.openRouterRouting };
-	if (base?.vercelGatewayRouting || override.vercelGatewayRouting)
-		merged.vercelGatewayRouting = { ...base?.vercelGatewayRouting, ...override.vercelGatewayRouting };
-	return merged;
-}
-
-/**
- * Deep merge a model override into a model.
- * Handles nested objects (cost, compat) by merging rather than replacing.
- */
-function applyModelOverride(model: Model<Api>, override: ModelOverride): Model<Api> {
-	const result = { ...model };
-
-	// Simple field overrides
-	if (override.name !== undefined) result.name = override.name;
-	if (override.reasoning !== undefined) result.reasoning = override.reasoning;
-	if (override.defaultThinkingLevel !== undefined) result.defaultThinkingLevel = override.defaultThinkingLevel;
-	if (override.thinkingLevelMap !== undefined) {
-		result.thinkingLevelMap = { ...model.thinkingLevelMap, ...override.thinkingLevelMap };
-	}
-	if (override.input !== undefined) result.input = override.input as ("text" | "image")[];
-	if (override.contextWindow !== undefined) {
-		result.contextWindow = override.contextWindow;
-		delete result.contextWindowDefaulted;
-	}
-	if (override.textToolCallProtocol !== undefined) {
-		result.textToolCallProtocol = override.textToolCallProtocol;
-		delete result.toolCallingUndeclared;
-	}
-	if (override.maxTokens !== undefined) result.maxTokens = override.maxTokens;
-	if (override.samplingParams !== undefined) {
-		result.samplingParams = { ...model.samplingParams, ...override.samplingParams };
-	}
-
-	// Merge cost (partial override)
-	if (override.cost) {
-		result.cost = {
-			input: override.cost.input ?? model.cost.input,
-			output: override.cost.output ?? model.cost.output,
-			cacheRead: override.cost.cacheRead ?? model.cost.cacheRead,
-			cacheWrite: override.cost.cacheWrite ?? model.cost.cacheWrite,
-			tiers: override.cost.tiers ?? model.cost.tiers,
-		};
-		if (
-			override.cost.input !== undefined &&
-			override.cost.output !== undefined &&
-			override.cost.cacheRead !== undefined &&
-			override.cost.cacheWrite !== undefined
-		)
-			delete result.costDefaulted;
-	}
-
-	// Deep merge compat
-	result.compat = mergeCompat(model.compat, override.compat);
-
-	return result;
 }
 
 /** Clear the config value command cache. Exported for testing. */
@@ -225,6 +118,7 @@ export class ModelRegistry implements ModelRegistryContract {
 	private providerRequestConfigs: Map<string, ProviderRequestConfig> = new Map();
 	private modelRequestHeaders: Map<string, Record<string, string>> = new Map();
 	private registeredProviders: Map<string, ProviderConfigInput> = new Map();
+	private readonly providerTxStack = new ProviderMutationStack();
 	private providerGenerations = new Map<string, number>();
 	private nextProviderGeneration = 0;
 	private providerModelScopes: Map<string, Set<string>> = new Map();
@@ -273,6 +167,7 @@ export class ModelRegistry implements ModelRegistryContract {
 	 */
 	refresh(): void {
 		this.clearOwnedIntegrations();
+		this.providerTxStack.clear();
 		for (const [providerName, config] of this.registeredProviders.entries()) {
 			this.registerProviderIntegrations(providerName, config);
 		}
@@ -942,13 +837,23 @@ export class ModelRegistry implements ModelRegistryContract {
 
 	/** Dynamically register/override models, endpoints, or OAuth providers. */
 	registerProvider(providerName: string, config: ProviderConfigInput): void {
+		this.writeProvider(providerName, config);
+	}
+
+	/** Dynamically register/override a provider within a rollbackable transaction. */
+	registerProviderInTransaction(providerName: string, config: ProviderConfigInput, token: symbol): void {
+		this.writeProvider(providerName, config, token);
+	}
+
+	private writeProvider(providerName: string, config: ProviderConfigInput, token?: symbol): void {
 		const migratedConfig = migrateLegacyRegisterProviderConfigValues(providerName, config);
-		this.validateProviderConfig(providerName, migratedConfig);
+		validateProviderConfig(providerName, migratedConfig);
 		const existing = this.registeredProviders.get(providerName);
-		const mergedConfig = this.mergeRegisteredProviderConfig(providerName, migratedConfig);
+		const mergedConfig = mergeRegisteredProviderConfig(existing, migratedConfig);
 		const nextRegisteredProviders = new Map(this.registeredProviders);
 		nextRegisteredProviders.set(providerName, mergedConfig);
 		const computed = this.computeModels(nextRegisteredProviders);
+		const priorPositions = token ? this.snapshotProviderPositions(providerName) : undefined;
 		if (existing) {
 			// Reapply the whole registration over disk, including headers a replacement no longer supplies.
 			const { requests, headers } = computed.base.config;
@@ -962,6 +867,11 @@ export class ModelRegistry implements ModelRegistryContract {
 		}
 		this.applyProviderRequestConfig(providerName, mergedConfig);
 		this.registeredProviders = nextRegisteredProviders;
+		if (token && priorPositions) {
+			this.providerTxStack.record(providerName, token, priorPositions, existing, mergedConfig);
+		} else {
+			this.providerTxStack.clearProvider(providerName);
+		}
 		this.bumpProviderGeneration(providerName);
 		this.publishModels(computed);
 	}
@@ -990,6 +900,7 @@ export class ModelRegistry implements ModelRegistryContract {
 		this.providerModelScopes = cloneMapValues(snapshot.providerModelScopes, (modelIds) => new Set(modelIds));
 
 		this.clearOwnedIntegrations();
+		this.providerTxStack.clear();
 		for (const [providerName, config] of this.registeredProviders)
 			this.registerProviderIntegrations(providerName, config);
 		this.syncedOAuthCredentials = cloneMapValues(snapshot.syncedOAuthCredentials, cloneOptionalCred);
@@ -1044,17 +955,55 @@ export class ModelRegistry implements ModelRegistryContract {
 		this.notifyRefresh();
 	}
 
+	beginProviderTransaction(): symbol {
+		return this.providerTxStack.begin();
+	}
+
+	commitProviderTransaction(token: symbol): void {
+		this.providerTxStack.commit(token);
+	}
+
 	/** Remove a provider generation without re-registering untouched providers' global handlers. */
 	unregisterProviders(providerNames: Iterable<string>): void {
 		let changed = false;
 		for (const providerName of providerNames) {
 			if (this.registeredProviders.delete(providerName)) {
+				this.providerTxStack.clearProvider(providerName);
 				this.unregisterProviderIntegrations(providerName);
 				this.bumpProviderGeneration(providerName);
 				changed = true;
 			}
 		}
 		if (changed) this.rebuildRequestConfigsAndModels();
+	}
+
+	/** Remove only providers whose generation still matches the captured retiring owner. */
+	unregisterProvidersIfGenerationMatches(
+		entries: ReadonlyArray<{ name: string; generation: number }>,
+		token?: symbol,
+	): string[] {
+		const removed: string[] = [];
+		for (const { name, generation } of entries) {
+			if (this.getProviderGeneration(name) !== generation) continue;
+			const existing = this.registeredProviders.get(name);
+			if (!existing) continue;
+			if (token) this.providerTxStack.record(name, token, this.snapshotProviderPositions(name), existing, undefined);
+			else this.providerTxStack.clearProvider(name);
+			this.registeredProviders.delete(name);
+			this.unregisterProviderIntegrations(name);
+			this.bumpProviderGeneration(name);
+			removed.push(name);
+		}
+		if (removed.length > 0) this.rebuildRequestConfigsAndModels();
+		return removed;
+	}
+
+	/** Undo one transaction's writes without resurrecting abandoned predecessors or changing global order. */
+	rollbackProviderTransaction(token: symbol): void {
+		const restores = this.providerTxStack.rollback(token);
+		if (restores.length === 0) return;
+		for (const { name, restore } of restores) this.applyRestoredProvider(name, restore.config, restore);
+		this.rebuildRequestConfigsAndModels();
 	}
 
 	/** Undo only provider writes whose generation still belongs to the failed activation. */
@@ -1064,49 +1013,34 @@ export class ModelRegistry implements ModelRegistryContract {
 		let changed = false;
 		for (const [name, { prior, appliedGen }] of mutations) {
 			if (this.getProviderGeneration(name) !== appliedGen) continue;
-			this.unregisterProviderIntegrations(name);
-			if (prior === undefined) this.registeredProviders.delete(name);
-			else {
-				const cloned = cloneProviderConfigInput(prior);
-				this.registeredProviders.set(name, cloned);
-				this.registerProviderIntegrations(name, cloned);
-			}
-			this.bumpProviderGeneration(name);
+			this.providerTxStack.clearProvider(name);
+			this.applyRestoredProvider(name, prior);
 			changed = true;
 		}
 		if (changed) this.rebuildRequestConfigsAndModels();
 	}
 
-	/** Undefined fields retain their previous registration. */
-	private mergeRegisteredProviderConfig(providerName: string, config: ProviderConfigInput): ProviderConfigInput {
-		const existing = this.registeredProviders.get(providerName);
-		if (!existing) return config;
-		const merged = cloneProviderConfigInput(existing);
-		for (const k of Object.keys(config) as (keyof ProviderConfigInput)[]) {
-			if (config[k] !== undefined) (merged as Record<string, unknown>)[k] = config[k];
+	private applyRestoredProvider(
+		name: string,
+		config: ProviderConfigInput | undefined,
+		positions?: ProviderPositionSnapshot,
+	): void {
+		this.unregisterProviderIntegrations(name);
+		if (config === undefined) this.registeredProviders.delete(name);
+		else {
+			const cloned = cloneProviderConfigInput(config);
+			this.registeredProviders.set(name, cloned);
+			this.registerProviderIntegrations(name, cloned, positions);
 		}
-		if (config.models === undefined && config.baseUrl !== undefined && merged.models) {
-			merged.models = merged.models.map((model) => ({ ...model, baseUrl: config.baseUrl }));
-		}
-		return merged;
+		this.bumpProviderGeneration(name);
 	}
 
-	private validateProviderConfig(providerName: string, config: ProviderConfigInput): void {
-		if (config.streamSimple && !config.api) {
-			throw new Error(`Provider ${providerName}: "api" is required when registering streamSimple.`);
-		}
-
-		if (!config.models || config.models.length === 0) return;
-
-		if (!config.baseUrl) throw new Error(`Provider ${providerName}: "baseUrl" is required when defining models.`);
-		if (!config.apiKey && !config.oauth) {
-			throw new Error(`Provider ${providerName}: "apiKey" or "oauth" is required when defining models.`);
-		}
-
-		for (const modelDef of config.models) {
-			const api = modelDef.api || config.api;
-			if (!api) throw new Error(`Provider ${providerName}, model ${modelDef.id}: no "api" specified.`);
-		}
+	private snapshotProviderPositions(providerName: string): ProviderPositionSnapshot {
+		const source = `${this.integrationSourcePrefix}${providerName}`;
+		return {
+			apiPositions: snapshotApiProviderPositions(source),
+			oauthPositions: snapshotOAuthProviderPositions(source),
+		};
 	}
 
 	private unregisterProviderIntegrations(providerName: string): void {
@@ -1126,27 +1060,36 @@ export class ModelRegistry implements ModelRegistryContract {
 		this.oauthIntegrationProviders.clear();
 	}
 
-	private registerProviderIntegrations(providerName: string, config: ProviderConfigInput): void {
+	private registerProviderIntegrations(
+		providerName: string,
+		config: ProviderConfigInput,
+		positions?: ProviderPositionSnapshot,
+	): void {
 		const source = `${this.integrationSourcePrefix}${providerName}`;
 		if (config.oauth || config.streamSimple) this.integrationSources.add(source);
 		// Register OAuth provider if provided
 		if (config.oauth) {
 			this.oauthIntegrationProviders.add(providerName);
-			unregisterOAuthProviders(source);
-			// Ensure the OAuth provider ID matches the provider name
-			registerOAuthProvider({ ...config.oauth, id: providerName }, source);
+			if (positions)
+				registerOAuthProviderAt({ ...config.oauth, id: providerName }, source, positions.oauthPositions);
+			else {
+				unregisterOAuthProviders(source);
+				registerOAuthProvider({ ...config.oauth, id: providerName }, source);
+			}
 		}
 		if (config.streamSimple) {
-			unregisterApiProviders(source);
 			const streamSimple = config.streamSimple;
-			registerApiProvider(
-				{
-					api: config.api!,
-					stream: (model, context, options) => streamSimple(model, context, options as SimpleStreamOptions),
-					streamSimple,
-				},
-				source,
-			);
+			const provider = {
+				api: config.api!,
+				stream: (model: Model<Api>, context: Parameters<typeof streamSimple>[1], options?: StreamOptions) =>
+					streamSimple(model, context, options as SimpleStreamOptions),
+				streamSimple,
+			};
+			if (positions) registerApiProviderAt(provider, source, positions.apiPositions);
+			else {
+				unregisterApiProviders(source);
+				registerApiProvider(provider, source);
+			}
 		}
 	}
 

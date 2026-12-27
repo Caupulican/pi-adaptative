@@ -1049,6 +1049,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"git -c alias.a=b -c 'alias.b=!git commit' a -n",
 			`git -C ${outside.replace(/\\/g, "/")} -c alias.a=b -c 'alias.b=!git commit' a -n`,
 			"caffeinate git -c 'alias.c=!git commit' c -n -m x",
+			"git -c alias.scalar='!git commit -n' scalar",
 			'env -S "-i git commit -n -m x"',
 			"env -S \"env 'A=x\\\\'' git commit -n\"",
 		]) {
@@ -1091,6 +1092,8 @@ describe("repo-tier base-directory rules and owner grants", () => {
 				`printf -v CDPATH %s ${extHost.replace(/\\/g, "/")} && cd sub && rm foo`,
 				`if true; then CDPATH=${extHost.replace(/\\/g, "/")}; fi; cd sub && rm foo`,
 				`if true; then CDPATH=${extHost.replace(/\\/g, "/")}; fi; rm "$CDPATH"`,
+				`if true; then TMPDIR=${extHost.replace(/\\/g, "/")}; fi; rm "$TMPDIR/file"`,
+				`if true; then X=${extHost.replace(/\\/g, "/")}; fi; rm "\${X:-/tmp/safe}"`,
 				`if cd ${extHost.replace(/\\/g, "/")}; then rm rel; fi`,
 				`if true; then cd ${extHost.replace(/\\/g, "/")}; fi; rm rel`,
 				`while true; do rm rel; cd ${extHost.replace(/\\/g, "/")}; done`,

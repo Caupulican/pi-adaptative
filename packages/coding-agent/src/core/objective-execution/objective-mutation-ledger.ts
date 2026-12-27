@@ -21,8 +21,9 @@ export interface OwnedPathDigest {
 export type DeliveryOwnershipBlock = "shell_mutation_unattributed" | "ownership_drift";
 
 export function normalizeRepoRelativePath(repoRoot: string, filePath: string): string | undefined {
-	const absolute = isAbsolute(filePath) ? resolve(filePath) : resolve(repoRoot, filePath);
-	return relativePathInside(repoRoot, absolute) || undefined;
+	const canonRoot = canonicalizeDir(repoRoot);
+	const abs = isAbsolute(filePath) ? canonicalizeExistingParent(filePath) : resolve(canonRoot, filePath);
+	return relativePathInside(canonRoot, abs) || undefined;
 }
 
 export function hashFileContents(absolutePath: string, repoRoot?: string): string | undefined {

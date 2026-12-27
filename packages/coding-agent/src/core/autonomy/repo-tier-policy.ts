@@ -360,7 +360,7 @@ function tryRealpath(p: string): string | undefined {
 const REBUILDABLE_CACHE_RE = /^(?:__pycache__|\.(?:pytest_cache|mypy_cache|ruff_cache|vitest|turbo|next|nuxt))$/;
 const SHELL_VAR_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
 const SHELL_VAR_REF_RE = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))/g;
-const MAX_SHELL_COMPOUND_DEPTH = 6;
+const [MAX_SHELL_COMPOUND_DEPTH, MAX_COMPOUND_VISITS] = [6, 256];
 const [UNRESOLVED_SHELL_VALUE, UNKNOWN_VAR] = ["$__unresolved__", "\0unknown"];
 function expandShellVars(raw: string, vars: ReadonlyMap<string, string>, depth = 0): string {
 	if (depth > 4) return raw;
@@ -607,7 +607,7 @@ function applyShellAssignment(
 ): void {
 	touched?.add(name);
 	const unresolved = () =>
-		state.vars.set(name, name === "TMPDIR" ? "" : name === "CDPATH" ? UNKNOWN_VAR : UNRESOLVED_SHELL_VALUE);
+		state.vars.set(name, name === "TMPDIR" || name === "CDPATH" ? UNKNOWN_VAR : UNRESOLVED_SHELL_VALUE);
 	if (/\$\(|`/.test(rawValue)) {
 		const resolved = resolveMktempTarget(rawValue, state.cwd, state.vars, scratchDirs);
 		if (resolved) state.vars.set(name, resolved);
@@ -961,8 +961,8 @@ function classifyPosixCommand(
 		for (const [k, v] of prefix) applyShellAssignment(k, v, { cwd: targetState.cwd, vars: cmdVars }, scratchDirs);
 		const cmdName = commandBasename(seg[0]!);
 		const drop = (name: string) => {
-			if (name === "TMPDIR" || (name === "CDPATH" && cmdName === "unset")) targetState.vars.set(name, "");
-			else if (name === "CDPATH") targetState.vars.set(name, UNKNOWN_VAR);
+			if ((name === "TMPDIR" || name === "CDPATH") && cmdName === "unset") targetState.vars.set(name, "");
+			else if (name === "TMPDIR" || name === "CDPATH") targetState.vars.set(name, UNKNOWN_VAR);
 			else targetState.vars.delete(name);
 			touched?.add(name);
 		};
@@ -1001,33 +1001,37 @@ function classifyPosixCommand(
 		for (const rawSeg of lexed.segments) handleSimple(rawSeg, fb, undefined, false);
 		return ops;
 	}
+	const walkBudget = { visits: 0 };
 	const walkNodes = (nodes: readonly ShellCompoundNode[], cur: ShellWalkState, touched?: Set<string>): void => {
 		for (const node of nodes) {
+			if (++walkBudget.visits > MAX_COMPOUND_VISITS) {
+				[cur.cwd, cur.physical] = [UNKNOWN_CWD, "unknown"];
+				if (walkBudget.visits === MAX_COMPOUND_VISITS + 1)
+					ops.push({ class: "settings.authority", operation: "shell", reason: "compound limit (Tier 1)" });
+				return;
+			}
 			for (const redir of node.redirections) inspectToken(redir.target, cur);
 			if (node.kind === "simple") {
-				const targetState = node.piped ? clone(cur) : cur;
-				for (const word of node.words) inspectToken(word, targetState);
-				handleSimple(
-					node.words.map((w) => w.value),
-					targetState,
-					node.piped ? undefined : touched,
-					true,
-				);
+				const ts = node.piped ? clone(cur) : cur;
+				const words = node.words.map((w) => {
+					inspectToken(w, ts);
+					return w.value;
+				});
+				handleSimple(words, ts, node.piped ? undefined : touched, true);
 			} else if (node.kind === "group") {
 				const iso = node.subshell || node.piped;
 				walkNodes(node.body, iso ? clone(cur) : cur, iso ? undefined : touched);
 			} else if (node.kind === "if" || node.kind === "case" || node.kind === "loop") {
-				const branchTouched = new Set<string>(node.kind === "loop" && node.variable ? [node.variable.value] : []);
-				const [beforeCwd, beforePhysical] = [cur.cwd, cur.physical];
-				let [nextCwd, nextPhysical] = [beforeCwd, beforePhysical];
+				const bt = new Set<string>(node.kind === "loop" && node.variable ? [node.variable.value] : []);
+				let [nextCwd, nextPhysical] = [cur.cwd, cur.physical];
 				const dropVars = (s: ShellWalkState) => {
-					for (const n of branchTouched) n === "CDPATH" ? s.vars.set(n, UNKNOWN_VAR) : s.vars.delete(n);
+					for (const n of bt) s.vars.set(n, UNKNOWN_VAR);
 				};
 				const run = (list: readonly ShellCompoundNode[], base: ShellWalkState) => {
 					const st = clone(base);
-					walkNodes(list, st, branchTouched);
-					if (st.cwd !== beforeCwd) nextCwd = UNKNOWN_CWD;
-					if (st.physical !== beforePhysical) nextPhysical = "unknown";
+					walkNodes(list, st, bt);
+					if (st.cwd !== cur.cwd) nextCwd = UNKNOWN_CWD;
+					if (st.physical !== cur.physical) nextPhysical = "unknown";
 					return st;
 				};
 				if (node.kind === "if")
@@ -1037,7 +1041,9 @@ function classifyPosixCommand(
 					}
 				else if (node.kind === "loop") {
 					run(node.body, run(node.condition, cur));
-					if (nextCwd !== beforeCwd || nextPhysical !== beforePhysical || branchTouched.size > 0) {
+					const changed = nextCwd !== cur.cwd || nextPhysical !== cur.physical;
+					const newTaint = changed || [...bt].some((n) => cur.vars.get(n) !== UNKNOWN_VAR);
+					if (walkBudget.visits <= MAX_COMPOUND_VISITS && newTaint) {
 						const it: ShellWalkState = { cwd: nextCwd, vars: new Map(cur.vars), physical: nextPhysical };
 						dropVars(it);
 						run(node.body, run(node.condition, it));
@@ -1045,7 +1051,7 @@ function classifyPosixCommand(
 				} else for (const list of node.lists) run(list, cur);
 				[cur.cwd, cur.physical] = [nextCwd, nextPhysical];
 				dropVars(cur);
-				for (const name of branchTouched) touched?.add(name);
+				for (const name of bt) touched?.add(name);
 			}
 		}
 	};
@@ -1072,11 +1078,8 @@ function applySimpleLexedSegments(
 		for (const [k, v] of prefix) cmdVars.set(k, expandShellVars(v, cmdVars));
 		if (applySetOptions(seg, lexState)) continue;
 		const nextDir = applyDirectoryChange(seg, lexState.cwd, cmdVars, lexState.physical ?? false);
-		if (nextDir !== undefined) {
-			lexState.cwd = nextDir;
-			continue;
-		}
-		ops.push(...classifyEffectiveCommand(seg, lexState.cwd, scopeCwd, repoTier, scratchDirs, cmdVars, depth));
+		if (nextDir !== undefined) lexState.cwd = nextDir;
+		else ops.push(...classifyEffectiveCommand(seg, lexState.cwd, scopeCwd, repoTier, scratchDirs, cmdVars, depth));
 	}
 	return ops;
 }

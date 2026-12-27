@@ -83,24 +83,38 @@ export function compileRulesFromText(text: string, sourcePath: string): Semantic
 	const lines = scanText.split("\n"),
 		rules: SemanticRule[] = [];
 	let currentPhase: RulePhase = "mutation";
-	let openFence: { char: string; len: number } | undefined;
+	let openFence: { char: string; len: number; maxIndent: number } | undefined;
+	let containerIndent = 0;
 	for (let i = 0; i < lines.length; i++) {
 		const raw = lines[i]!;
 		if (openFence) {
-			const closeMatch = /^( {0,3})(`{3,}|~{3,})[ \t]*$/.exec(raw);
-			if (closeMatch && closeMatch[2]![0] === openFence.char && closeMatch[2]!.length >= openFence.len) {
+			const closeMatch = /^( *)(`{3,}|~{3,})[ \t]*$/.exec(raw);
+			if (
+				closeMatch &&
+				closeMatch[1]!.length <= openFence.maxIndent &&
+				closeMatch[2]![0] === openFence.char &&
+				closeMatch[2]!.length >= openFence.len
+			) {
 				openFence = undefined;
 			}
 			continue;
 		}
-		const openMatch = /^( {0,3})(`{3,}|~{3,})/.exec(raw);
-		if (openMatch) {
+		if (raw.trim().length > 0) {
+			const leadingSpaces = /^ */.exec(raw)![0].length;
+			if (leadingSpaces < containerIndent) containerIndent = 0;
+		}
+		const openMatch = /^( *)(`{3,}|~{3,})/.exec(raw);
+		if (openMatch && openMatch[1]!.length <= containerIndent + 3) {
 			const markerText = openMatch[2]!;
 			const info = raw.slice(openMatch[0].length);
 			if (markerText[0] !== "`" || !info.includes("`")) {
-				openFence = { char: markerText[0]!, len: markerText.length };
+				openFence = { char: markerText[0]!, len: markerText.length, maxIndent: containerIndent + 3 };
 				continue;
 			}
+		}
+		const listMatch = /^( *)((?:[-*+]|\d+[.)]) +)/.exec(raw);
+		if (listMatch) {
+			containerIndent = listMatch[1]!.length + listMatch[2]!.length;
 		}
 		const marker = SEMANTIC_RULE_MARKER.exec(raw);
 		const line = raw.replace(SEMANTIC_RULE_MARKER, "").trim();

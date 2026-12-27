@@ -373,34 +373,60 @@ function citedEvidenceIds(state: AccountContext["state"]): string[] {
 
 const PATH_CHAR = /[A-Za-z0-9_./\\-]/;
 
-function containsBounded(text: string, token: string): boolean {
-	if (!token) return false;
+function boundedOccurrences(text: string, token: string): Array<{ start: number; end: number }> {
+	if (!token) return [];
+	const spans: Array<{ start: number; end: number }> = [];
 	let from = 0;
 	while (from <= text.length - token.length) {
 		const idx = text.indexOf(token, from);
-		if (idx === -1) return false;
+		if (idx === -1) break;
 		const before = idx === 0 ? "" : text[idx - 1]!;
 		const after = idx + token.length >= text.length ? "" : text[idx + token.length]!;
-		if ((!before || !PATH_CHAR.test(before)) && (!after || !PATH_CHAR.test(after))) return true;
+		if ((!before || !PATH_CHAR.test(before)) && (!after || !PATH_CHAR.test(after))) {
+			spans.push({ start: idx, end: idx + token.length });
+		}
 		from = idx + 1;
 	}
-	return false;
+	return spans;
 }
 
-/** An assumption accounts for a changed file when its claim names the exact path or an unambiguous bounded suffix. */
-function claimNamesPath(claim: string, path: string, allPaths: readonly string[]): boolean {
+/** Resolve all bounded path mentions in `claim` once, letting the longest matching span consume its interval. */
+export function resolveClaimedPaths(claim: string, allPaths: readonly string[]): Set<string> {
 	const target = process.platform === "win32" ? claim.replaceAll("\\", "/") : claim;
-	const normalized = normalizePath(path);
-	if (containsBounded(target, normalized)) return true;
-	const normalizedAll = [...new Set(allPaths.map(normalizePath))];
-	const segments = normalized.split("/");
-	for (let i = 1; i < segments.length; i++) {
-		const suffix = segments.slice(i).join("/");
-		if (!containsBounded(target, suffix)) continue;
-		const matching = normalizedAll.filter((candidate) => candidate === suffix || candidate.endsWith(`/${suffix}`));
-		if (matching.length === 1 && matching[0] === normalized) return true;
+	const byNormalized = new Map<string, string[]>();
+	for (const original of allPaths) {
+		const norm = normalizePath(original);
+		const list = byNormalized.get(norm);
+		if (list) list.push(original);
+		else byNormalized.set(norm, [original]);
 	}
-	return false;
+	const normalizedAll = [...byNormalized.keys()];
+	const candidates: Array<{ start: number; end: number; normalized: string }> = [];
+	for (const normalized of normalizedAll) {
+		for (const span of boundedOccurrences(target, normalized)) {
+			candidates.push({ ...span, normalized });
+		}
+		const segments = normalized.split("/");
+		for (let i = 1; i < segments.length; i++) {
+			const suffix = segments.slice(i).join("/");
+			const matching = normalizedAll.filter((candidate) => candidate === suffix || candidate.endsWith(`/${suffix}`));
+			if (matching.length !== 1 || matching[0] !== normalized) continue;
+			for (const span of boundedOccurrences(target, suffix)) {
+				candidates.push({ ...span, normalized });
+			}
+		}
+	}
+	candidates.sort((a, b) => b.end - b.start - (a.end - a.start) || a.start - b.start);
+	const covered: Array<{ start: number; end: number }> = [];
+	const claimed = new Set<string>();
+	for (const candidate of candidates) {
+		if (covered.some((span) => candidate.start < span.end && span.start < candidate.end)) continue;
+		covered.push({ start: candidate.start, end: candidate.end });
+		for (const original of byNormalized.get(candidate.normalized) ?? []) {
+			claimed.add(original);
+		}
+	}
+	return claimed;
 }
 
 export const COMPLETION_ACCOUNT_GUIDANCE = `Complete repository work with \`account\`: { changes: [{ path, reason, serves: [requirement id or supported file], evidenceIds? }], assumptions: [{ claim, evidenceIds }], regressions: [{ path, evidenceIds }], cause: { claim, evidenceIds, paths? } for a bug fix }. Cover every changed file. path accepts a string or up to ${COMPLETION_ACCOUNT_LIMITS.pathsPerChange} explicit paths sharing reason, serves and evidenceIds. No directories, globs or ambiguous suffixes. For interacting parts, name the sequence and combined outcome in regressions.path and cite evidence showing them together. Use ids from \`get\`. cause.paths selects complete diffs. Never shrink production code to fit review limits.`;
@@ -586,8 +612,11 @@ export function checkCompletionAccount(
 	// assumption that accounts for it like any other, shown which suppression it answers.
 	const suppressions = context.suppressions ?? addedSuppressions(context.patch);
 	const allChangedPaths = [...new Set([...context.changedPaths, ...suppressions.map((hit) => hit.path)])];
+	const claimedByAssumption = account.assumptions.map((assumption) =>
+		resolveClaimedPaths(assumption.claim, allChangedPaths),
+	);
 	for (const path of new Set(suppressions.map((hit) => hit.path)))
-		if (!account.assumptions.some((assumption) => claimNamesPath(assumption.claim, path, allChangedPaths))) {
+		if (!claimedByAssumption.some((claimed) => claimed.has(path))) {
 			const hits = suppressions.filter((hit) => hit.path === path);
 			failures.push({
 				id: `account_suppression_unaccounted:${normalizePath(path)}`,
@@ -595,17 +624,19 @@ export function checkCompletionAccount(
 				required_next_proof: `Fix what the suppression silences and remove it, or add an assumption that names \`${path}\` with evidenceIds showing why the silenced rule does not apply here (skill root-cause-debugging).`,
 			});
 		}
-	for (const assumption of account.assumptions)
+	account.assumptions.forEach((assumption, index) => {
+		const claimed = claimedByAssumption[index]!;
 		cited(
 			"assumption",
 			`assumption "${assumption.claim.slice(0, 80)}"`,
 			assumption.claim,
 			assumption.evidenceIds,
 			suppressions
-				.filter((hit) => claimNamesPath(assumption.claim, hit.path, allChangedPaths))
+				.filter((hit) => claimed.has(hit.path))
 				.map((hit) => `The change adds the suppression \`${hit.directive}\` to ${hit.path}.`)
 				.join("\n"),
 		);
+	});
 	for (const regression of account.regressions)
 		cited(
 			"regression",

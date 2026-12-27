@@ -3,7 +3,11 @@ import { isAbsolute, posix, relative, resolve } from "node:path";
 import { minimatch } from "minimatch";
 import { normalizeSlashes, pathContains } from "../../kernel/utils/paths.ts";
 import { parseFrontmatter } from "../../utils/frontmatter.ts";
-import { hasCredentialLiteral, TYPESAFE_API_CREDENTIAL } from "../security/secret-text.ts";
+import {
+	CONCRETE_CREDENTIAL_PATTERN_SOURCES,
+	hasCredentialLiteral,
+	PROSE_CREDENTIAL_PATTERN_SOURCES,
+} from "../security/secret-text.ts";
 import type { RuleFileScanResult, SemanticRule } from "./types.ts";
 
 const MAX_RULE_CHANGE_CHARS = 24 * 1024;
@@ -166,6 +170,10 @@ export function detectDynamicImportCall(src: string): RuleFileScanResult {
 			}
 			[prevWord, regexAllowed, i] = [wasDot ? "" : word, !wasDot && REGEX_PREFIX_WORDS.has(word), e];
 		} else {
+			if (c === "." && src[i + 1] === "." && src[i + 2] === ".") {
+				[prevDot, regexAllowed, prevWord, prevPunct, i] = [false, true, "", "...", i + 3];
+				continue;
+			}
 			if ((c === "+" || c === "-") && src[i + 1] === c) {
 				[prevWord, prevPunct, i] = ["", c + c, i + 2];
 				continue;
@@ -211,31 +219,8 @@ function checkTemplateFragment(text: string, tplSlot?: string): boolean {
 	return hasCredentialLiteral(scrubbed);
 }
 
-// Mirrors non-PEM concrete credential patterns from ../security/secret-text.ts so truncated prefix
-// checks can require matchEnd < scrubbed.length without stripping lookahead-bearing suffixes.
-const PREFIX_CREDENTIAL_PATTERNS: readonly RegExp[] = [
-	/\bpair1\.[a-z0-9-]{1,63}\.[a-z0-9-]{1,63}\.[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{44}(?![A-Za-z0-9_-])/g,
-	/\bsk_(?:live|test)_[A-Za-z0-9]{8,}\b/gi,
-	/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/gi,
-	/\b(?:npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,})\b/gi,
-	/\bGOCSPX-[A-Za-z0-9_-]{20,}/g,
-	/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g,
-	/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
-	/https?:\/\/[^\s/:@]+:[^\s/@]+@/gi,
-	/\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_])/g,
-	/\bglpat-[0-9A-Za-z_-]{20,}(?![0-9A-Za-z_])/g,
-	/(?:(?<=\/bot)|(?<![A-Za-z0-9_]))\d{8,12}:[A-Za-z0-9_-]{30,64}(?![A-Za-z0-9_-])/g,
-	/(?<![A-Za-z0-9_])1\/\/[A-Za-z0-9_-]{40,}/g,
-];
-
-const PREFIX_PROSE_CREDENTIAL_PATTERNS: readonly RegExp[] = [
-	new RegExp(TYPESAFE_API_CREDENTIAL.source, "g"),
-	/\bsk-(?:proj-|ant-)?[A-Za-z0-9._-]{8,}\b/gi,
-	/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/gi,
-	/\bxapp-[A-Za-z0-9-]{20,}\b/g,
-	/\bya29\.(?=[A-Za-z0-9._~+/-]{20})[A-Za-z0-9_-]*(?:[.~+/]+[A-Za-z0-9_-]+)*=*/g,
-	/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/-]{8,}=*/gi,
-];
+const toGlobalRegExp = (d: { readonly source: string; readonly flags: string }): RegExp =>
+	new RegExp(d.source, d.flags.includes("g") ? d.flags : `${d.flags}g`);
 
 const scrubSyntaxIndependent = (fragment: string, preserveLength = false): string =>
 	fragment
@@ -256,21 +241,30 @@ export function hasSyntaxIndependentCredential(fragment: string): boolean {
 
 /**
  * Checks a possibly truncated prefix without modifying trailing characters, so regex lookaheads see
- * the real following characters. When truncated, only matches ending strictly before EOF count.
+ * the real following characters. When truncated, self-terminating matches may end at EOF; all other
+ * matches must end strictly before EOF.
  */
 export function hasSyntaxIndependentCredentialInPrefix(fragment: string, isTruncated: boolean): boolean {
 	if (!isTruncated) return hasSyntaxIndependentCredential(fragment);
 	if (!fragment) return false;
 	if (hasCompletePemBlock(fragment)) return true;
 	const scrubbed = scrubSyntaxIndependent(fragment, true);
-	for (const pattern of PREFIX_CREDENTIAL_PATTERNS) {
+	for (const descriptor of CONCRETE_CREDENTIAL_PATTERN_SOURCES) {
+		const pattern = toGlobalRegExp(descriptor);
 		for (const match of scrubbed.matchAll(pattern)) {
-			if (match.index + match[0].length < scrubbed.length) return true;
+			const matchEnd = match.index + match[0].length;
+			if (descriptor.selfTerminating ? matchEnd <= scrubbed.length : matchEnd < scrubbed.length) return true;
 		}
 	}
-	for (const pattern of PREFIX_PROSE_CREDENTIAL_PATTERNS) {
+	for (const descriptor of PROSE_CREDENTIAL_PATTERN_SOURCES) {
+		const pattern = toGlobalRegExp(descriptor);
 		for (const match of scrubbed.matchAll(pattern)) {
-			if (match[0].length >= 32 && match.index + match[0].length < scrubbed.length) return true;
+			const matchEnd = match.index + match[0].length;
+			if (
+				match[0].length >= 32 &&
+				(descriptor.selfTerminating ? matchEnd <= scrubbed.length : matchEnd < scrubbed.length)
+			)
+				return true;
 		}
 	}
 	return false;
@@ -416,6 +410,13 @@ export function scanTemplateCredentials(src: string): RuleFileScanResult {
 			frame.regexAllowed = !wasDot && REGEX_PREFIX_WORDS.has(word);
 			i = e;
 		} else {
+			if (c === "." && src[i + 1] === "." && src[i + 2] === ".") {
+				frame.prevDot = false;
+				frame.regexAllowed = true;
+				frame.prevWord = "";
+				i += 3;
+				continue;
+			}
 			if ((c === "+" || c === "-") && src[i + 1] === c) {
 				frame.prevWord = "";
 				frame.prevDot = false;
@@ -674,6 +675,8 @@ export const filterDiffForScope = (
 };
 
 const YAML_HEADER_LINE_RE = /^(?:[ \t]*(?:#|-|\?|[\]{},:]|"|')|[ \t]+|["']?[A-Za-z0-9_.-]+["']?[ \t]*:)/;
+const YAML_BLOCK_SCALAR_KEY_RE = /:\s*[|>][+-]?\d*(?:\s+#.*)?$/;
+const UNTERMINATED_FENCE_RE = /^ {0,3}(?:```|~~~)/;
 const UNTERMINATED_SCOPE_KEY_RE = /(?:^|[{,\s])["']?(?:paths|globs)["']?[ \t]*:/im;
 
 function unterminatedHeaderSlice(body: string): { slice: string; exhausted: boolean } {
@@ -682,18 +685,31 @@ function unterminatedHeaderSlice(body: string): { slice: string; exhausted: bool
 	const limit = Math.min(lines.length, 256);
 	let sawBlank = false;
 	let bounded = false;
+	let blockScalarIndent: number | undefined;
 	const kept: string[] = [];
 	for (let i = 0; i < limit; i++) {
 		const line = lines[i]!;
 		const isClippedLastLine = charTruncated && i === lines.length - 1;
-		if (!isClippedLastLine && /^[ \t]*(?:```|~~~)/.test(line)) {
+		const isBlank = line.trim().length === 0;
+		const leadingSpaces = /^ */.exec(line)![0].length;
+		if (blockScalarIndent !== undefined) {
+			if (isBlank || leadingSpaces > blockScalarIndent) {
+				sawBlank = isBlank;
+				kept.push(line);
+				continue;
+			}
+			blockScalarIndent = undefined;
+		}
+		if (!isClippedLastLine && UNTERMINATED_FENCE_RE.test(line)) {
 			bounded = true;
 			break;
 		}
-		const isBlank = line.trim().length === 0;
 		if (!isClippedLastLine && sawBlank && !isBlank && !/^[ \t]/.test(line) && !YAML_HEADER_LINE_RE.test(line)) {
 			bounded = true;
 			break;
+		}
+		if (!isClippedLastLine && !line.trimStart().startsWith("#") && YAML_BLOCK_SCALAR_KEY_RE.test(line)) {
+			blockScalarIndent = leadingSpaces;
 		}
 		sawBlank = isBlank;
 		kept.push(line);
