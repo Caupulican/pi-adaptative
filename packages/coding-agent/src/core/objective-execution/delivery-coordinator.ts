@@ -6,6 +6,7 @@ import {
 	type DeliverySideEffects,
 	isValidPackageIntegrity,
 	type PushReceipt,
+	readPropSafe,
 	type SideEffectReceipt,
 	sanitizeDeliveryFailureText,
 } from "./delivery-bundle.ts";
@@ -88,6 +89,23 @@ function gitFailure(error: unknown, prior: DeliverySideEffects): SideEffectRecei
 function assertDeliveryCurrent(input: DeliveryExecutionInput): void {
 	input.signal?.throwIfAborted();
 	input.beforeEffect?.();
+}
+
+function readStringFields<K extends string>(
+	obj: unknown,
+	keys: readonly K[],
+): { ok: boolean; error?: unknown; values: Partial<Record<K, string>> } {
+	const values: Partial<Record<K, string>> = {};
+	let error: unknown;
+	let ok = true;
+	for (const k of keys) {
+		const r = readPropSafe(obj, k);
+		if (!r.ok && ok) {
+			error = r.error;
+			ok = false;
+		} else if (r.ok && typeof r.value === "string") values[k] = r.value;
+	}
+	return ok ? { ok: true, values } : { ok: false, error, values };
 }
 
 async function commitCandidate(
@@ -176,21 +194,13 @@ async function pushCandidate(
 		const pushed = input.beforeEffect
 			? await git.push(target, signal, undefined, input.beforeEffect)
 			: await git.push(target, signal);
-		const {
-			ref: pushedRef,
-			remote: pushedRemote,
-			endpoint: pushedEndpoint,
-		} = pushed && typeof pushed === "object" ? pushed : ({} as Partial<NonNullable<typeof pushed>>);
-		if (!pushedRef) return { state: "failed", error: "Missing ref" };
-		if (
-			pushedRef !== frozen.ref ||
-			(pushedRemote !== undefined && pushedRemote !== frozen.remote) ||
-			(frozen.endpoint !== undefined && !endpointMatchesPinned(pushedEndpoint, frozen.endpoint))
-		) {
+		const pushedR = readStringFields(pushed, ["ref", "remote", "endpoint"]);
+		const { ref: pushedRef, remote: pushedRemote, endpoint: pushedEndpoint } = pushedR.values;
+		const pushFail = (err: string): SideEffectReceipt<PushReceipt> => {
 			const driftEndpoint = pushedEndpoint ?? frozen.endpoint;
 			return {
 				state: "failed",
-				error: "push_upstream_drift",
+				error: err,
 				detail: {
 					remote: frozen.remote,
 					ref: frozen.ref,
@@ -199,7 +209,15 @@ async function pushCandidate(
 					observedSha: "",
 				},
 			};
-		}
+		};
+		if (!pushedR.ok) return pushFail(deliveryFailureMessage(pushedR.error));
+		if (!pushedRef) return { state: "failed", error: "Missing ref" };
+		if (
+			pushedRef !== frozen.ref ||
+			(pushedRemote !== undefined && pushedRemote !== frozen.remote) ||
+			(frozen.endpoint !== undefined && !endpointMatchesPinned(pushedEndpoint, frozen.endpoint))
+		)
+			return pushFail("push_upstream_drift");
 		const receiptTarget =
 			target.endpoint === undefined && pushedEndpoint !== undefined
 				? { ...target, endpoint: pushedEndpoint }
@@ -294,18 +312,20 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 			const tagged = input.beforeEffect
 				? await input.git.tag(tag.name, input.signal, targetSha, undefined, input.beforeEffect)
 				: await input.git.tag(tag.name, input.signal, targetSha);
-			const {
-				tag: taggedTag,
-				objectSha: taggedObjectSha,
-				targetSha: taggedTargetSha,
-			} = tagged && typeof tagged === "object" ? tagged : ({} as Partial<NonNullable<typeof tagged>>);
+			const tagR = readStringFields(tagged, ["tag", "objectSha", "targetSha"]);
+			const { tag: taggedTag, objectSha: taggedObjectSha, targetSha: taggedTargetSha } = tagR.values;
+			const createdDetail = {
+				tag: taggedTag ?? tag.name,
+				targetSha: taggedTargetSha ?? targetSha,
+				...(taggedObjectSha ? { objectSha: taggedObjectSha } : {}),
+			};
+			if (!tagR.ok)
+				return {
+					...sideEffects,
+					tag: { state: "failed", error: deliveryFailureMessage(tagR.error), detail: createdDetail },
+				};
 			if (taggedTag !== tag.name) throw new Error("tag_name_mismatch");
 			if (!taggedObjectSha) throw new Error("tag_object_missing");
-			const createdDetail = {
-				tag: taggedTag,
-				targetSha: taggedTargetSha ?? targetSha,
-				objectSha: taggedObjectSha,
-			};
 			try {
 				const receipt = proveTagReceipt({
 					reportedTag: tag.name,
@@ -365,13 +385,20 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 				const pushed = input.beforeEffect
 					? await input.git.pushTag(pushTagRequest, input.signal, undefined, input.beforeEffect)
 					: await input.git.pushTag(pushTagRequest, input.signal);
+				const pushTagR = readStringFields(pushed, [
+					"remote",
+					"endpoint",
+					"tag",
+					"observedSha",
+					"observedObjectSha",
+				]);
 				const {
 					remote: pushedRemote,
 					endpoint: pushedEndpoint,
 					tag: pushedTag,
 					observedSha: pushedObservedSha,
 					observedObjectSha: pushedObservedObjectSha,
-				} = pushed && typeof pushed === "object" ? pushed : ({} as Partial<NonNullable<typeof pushed>>);
+				} = pushTagR.values;
 				const tagEndpoint = pushedEndpoint ?? tag.endpoint;
 				const tagFail = (err: string) => ({
 					state: "failed" as const,
@@ -386,6 +413,7 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 						...(pushedObservedObjectSha !== undefined ? { observedObjectSha: pushedObservedObjectSha } : {}),
 					},
 				});
+				if (!pushTagR.ok) return { ...sideEffects, tag_push: tagFail(deliveryFailureMessage(pushTagR.error)) };
 				if (pushedTag !== tag.name || pushedObservedSha !== targetSha || pushedRemote !== tag.remote)
 					return { ...sideEffects, tag_push: tagFail("tag_push_sha_mismatch") };
 				if (tag.endpoint !== undefined && !endpointMatchesPinned(pushedEndpoint, tag.endpoint))
@@ -461,34 +489,30 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 			try {
 				assertDeliveryCurrent(input);
 				const pubRes = await input.release.publish();
-				const {
-					id: rawId,
-					packageName: rawPackageName,
-					version: rawVersion,
-					registry: rawRegistry,
-					integrity: rawIntegrity,
-				} = pubRes && typeof pubRes === "object" ? pubRes : ({} as Partial<NonNullable<typeof pubRes>>);
-				if (rawId) {
-					reportedPublicationId = String(rawId);
+				const idR = readPropSafe(pubRes, "id");
+				if (!idR.ok) publishError = deliveryFailureMessage(idR.error, sideEffects);
+				else if (idR.value) {
+					reportedPublicationId = String(idR.value);
 					const meta: { packageName?: string; version?: string; registry?: string; integrity?: string } = {};
-					if (typeof rawPackageName === "string" && rawPackageName) meta.packageName = rawPackageName;
-					if (typeof rawVersion === "string" && rawVersion) meta.version = rawVersion;
-					if (typeof rawRegistry === "string" && rawRegistry) {
-						const cleanReg = formatDeliveryReceiptRegistry(rawRegistry);
-						if (cleanReg) meta.registry = cleanReg;
-					}
-					if (rawIntegrity !== undefined) {
-						if (isValidPackageIntegrity(rawIntegrity)) {
-							reportedIntegrity = rawIntegrity.trim();
-							meta.integrity = reportedIntegrity;
-						} else {
-							reportedIntegrity = "";
+					for (const key of ["packageName", "version", "registry", "integrity"] as const) {
+						const r = readPropSafe(pubRes, key);
+						if (!r.ok) {
+							publishError ??= deliveryFailureMessage(r.error);
+							continue;
+						}
+						if (key === "integrity") {
+							if (r.value === undefined) continue;
+							if (isValidPackageIntegrity(r.value)) meta.integrity = reportedIntegrity = r.value.trim();
+							else reportedIntegrity = "";
+						} else if (typeof r.value === "string" && r.value) {
+							const val = key === "registry" ? formatDeliveryReceiptRegistry(r.value) : r.value;
+							if (val) meta[key] = val;
 						}
 					}
 					if (Object.keys(meta).length > 0) reportedPublishMeta = meta;
 				} else publishError = "Missing id";
 			} catch (error) {
-				publishError = deliveryFailureMessage(error, sideEffects);
+				publishError = deliveryFailureMessage(error, reportedPublicationId ? undefined : sideEffects);
 			}
 		}
 		let publishObservation: PublishProofObservation | undefined;
@@ -507,13 +531,23 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 						? input.expectedArtifactDigest.trim()
 						: ""
 					: reportedIntegrity;
-		sideEffects.publish = provePublishReceipt({
-			reportedId: reportedPublicationId,
-			error: publishError,
-			expectedIntegrity,
-			reportedMetadata: reportedPublishMeta,
-			observation: publishObservation,
-		});
+		try {
+			sideEffects.publish = provePublishReceipt({
+				reportedId: reportedPublicationId,
+				error: publishError,
+				expectedIntegrity,
+				reportedMetadata: reportedPublishMeta,
+				observation: publishObservation,
+			});
+		} catch (error) {
+			sideEffects.publish = {
+				state: "failed",
+				error: deliveryFailureMessage(error),
+				...(reportedPublicationId
+					? { detail: { publicationId: reportedPublicationId, ...reportedPublishMeta } }
+					: {}),
+			};
+		}
 		if (sideEffects.publish.state !== "proven") return sideEffects;
 	}
 
@@ -526,10 +560,14 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 				try {
 					assertDeliveryCurrent(input);
 					const depRes = await input.release.deploy(target);
-					const depId = depRes && typeof depRes === "object" ? depRes.id : undefined;
-					if (depId) {
-						reportedDeploys.push({ target, id: String(depId) });
-					} else reportedDeploys.push({ target, error: "Missing id" });
+					const idR = readPropSafe(depRes, "id");
+					if (!idR.ok)
+						reportedDeploys.push({
+							target,
+							error: deliveryFailureMessage(idR.error, reportedDeploys.length ? undefined : sideEffects),
+						});
+					else if (idR.value) reportedDeploys.push({ target, id: String(idR.value) });
+					else reportedDeploys.push({ target, error: "Missing id" });
 				} catch (error) {
 					reportedDeploys.push({
 						target,
@@ -560,16 +598,26 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 					error = deliveryFailureMessage(caught);
 				}
 			}
-			deployReceipts.push(
-				proveDeployReceipt({
-					target: deployment.target,
-					reportedId: deployment.id,
-					error,
-					expectedRevision: input.expectedDeployRevision ?? targetSha,
-					expectedArtifactDigest: input.expectedArtifactDigest,
-					observation: deployObservation,
-				}),
-			);
+			try {
+				deployReceipts.push(
+					proveDeployReceipt({
+						target: deployment.target,
+						reportedId: deployment.id,
+						error,
+						expectedRevision: input.expectedDeployRevision ?? targetSha,
+						expectedArtifactDigest: input.expectedArtifactDigest,
+						observation: deployObservation,
+					}),
+				);
+			} catch (caught) {
+				deployReceipts.push({
+					state: "failed",
+					error: deliveryFailureMessage(caught),
+					detail: deployment.id
+						? { target: deployment.target, deploymentId: deployment.id }
+						: { target: deployment.target },
+				});
+			}
 		}
 		sideEffects.deploy = deployReceipts;
 	}

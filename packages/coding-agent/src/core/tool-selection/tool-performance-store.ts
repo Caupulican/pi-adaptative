@@ -106,15 +106,12 @@ export interface ToolExecutionObservation {
 function statKey(key: ToolPerformanceKey): string {
 	return `${key.modelRef}\0${key.intentClass}\0${key.tool}`;
 }
-
 function capturePerformanceKey(key: ToolPerformanceKey): ToolPerformanceKey {
 	return { modelRef: key.modelRef, intentClass: key.intentClass, tool: key.tool };
 }
-
 function intentAgreementKey(modelRef: string, intentClass: ToolSelectionIntentClass): string {
 	return `${modelRef}\0${intentClass}`;
 }
-
 function isIntentRecord(
 	value: unknown,
 ): value is Record<string, unknown> & Pick<ToolPerformanceKey, "modelRef" | "intentClass"> {
@@ -124,7 +121,6 @@ function isIntentRecord(
 		INTENT_CLASSES.some((intent) => intent === value.intentClass)
 	);
 }
-
 function isStats(value: unknown): value is ToolPerformanceStats {
 	return (
 		isIntentRecord(value) &&
@@ -145,7 +141,6 @@ function isStats(value: unknown): value is ToolPerformanceStats {
 		isTimestamp(value.lastUsedAt)
 	);
 }
-
 function isObservation(value: unknown): value is ToolSelectionObservation {
 	return (
 		isIntentRecord(value) &&
@@ -179,7 +174,6 @@ function isObservation(value: unknown): value is ToolSelectionObservation {
 		isOptionalMeasurement(value.outputTokenEstimate)
 	);
 }
-
 function isIntentAgreement(value: unknown): value is ToolSelectionIntentAgreement {
 	return (
 		isIntentRecord(value) &&
@@ -194,7 +188,6 @@ function isIntentAgreement(value: unknown): value is ToolSelectionIntentAgreemen
 		isTimestamp(value.lastUpdatedAt)
 	);
 }
-
 function emptyStats(key: ToolPerformanceKey, at: string): ToolPerformanceStats {
 	return {
 		...key,
@@ -207,7 +200,6 @@ function emptyStats(key: ToolPerformanceKey, at: string): ToolPerformanceStats {
 		lastUsedAt: at,
 	};
 }
-
 function emptyIntentAgreement(
 	modelRef: string,
 	intentClass: ToolSelectionIntentClass,
@@ -223,24 +215,19 @@ function emptyIntentAgreement(
 		lastUpdatedAt: at,
 	};
 }
-
 function isTimestamp(value: unknown): value is string {
 	return typeof value === "string" && Number.isFinite(Date.parse(value));
 }
-
 function isOptionalMeasurement(value: unknown): boolean {
 	return value === undefined || isNonNegativeFinite(value);
 }
-
 function finiteNonNegative(value: unknown): number | undefined {
 	return isNonNegativeFinite(value) ? value : undefined;
 }
-
 function updateEwma(previous: number | undefined, next: number | undefined): number | undefined {
 	if (next === undefined) return previous;
 	return previous === undefined ? next : previous + EWMA_ALPHA * (next - previous);
 }
-
 function updateDeviation(
 	previousValue: number | undefined,
 	previousDeviation: number | undefined,
@@ -250,11 +237,9 @@ function updateDeviation(
 	const deviation = previousValue === undefined ? 0 : Math.abs(next - previousValue);
 	return updateEwma(previousDeviation, deviation);
 }
-
 function encodedObservationBytes(observation: ToolSelectionObservation): number {
 	return Buffer.byteLength(JSON.stringify(observation), "utf8");
 }
-
 function trimObservations(observations: ToolSelectionObservation[]): {
 	observations: ToolSelectionObservation[];
 	bytes: number;
@@ -266,7 +251,6 @@ function trimObservations(observations: ToolSelectionObservation[]): {
 	if (observations.length <= MAX_OBSERVATIONS_PER_HOST && bytes <= MAX_OBSERVATION_BYTES_PER_HOST) {
 		return { observations, bytes };
 	}
-
 	const retained: ToolSelectionObservation[] = [];
 	bytes = 2;
 	for (let index = observations.length - 1; index >= 0 && retained.length < MAX_OBSERVATIONS_PER_HOST; index -= 1) {
@@ -279,7 +263,6 @@ function trimObservations(observations: ToolSelectionObservation[]): {
 	retained.reverse();
 	return { observations: retained, bytes };
 }
-
 function parseHost(value: unknown, hostId: string): HostToolPerformanceData | undefined {
 	if (
 		!isRecordObject(value) ||
@@ -307,10 +290,8 @@ function parseHost(value: unknown, hostId: string): HostToolPerformanceData | un
 		),
 	);
 }
-
 const statTime = (record: ToolPerformanceStats) => record.lastUsedAt;
 const agreementTime = (record: ToolSelectionIntentAgreement) => record.lastUpdatedAt;
-
 function hostData(
 	host: HostFingerprint,
 	samples: HostToolPerformanceData["stats"] = {},
@@ -330,11 +311,9 @@ function hostData(
 		intentAgreementBytes: intentAgreement.bytes,
 	};
 }
-
 function encodedEvidenceEntryBytes<T>(key: string, value: T): number {
 	return Buffer.byteLength(JSON.stringify(key), "utf8") + 1 + Buffer.byteLength(JSON.stringify(value), "utf8");
 }
-
 /** Same retention policy for both aggregate maps; load always measures bytes instead of trusting disk counters. */
 function trimEvidenceRecords<T>(
 	records: Record<string, T>,
@@ -360,7 +339,6 @@ function trimEvidenceRecords<T>(
 	}
 	return { records: Object.fromEntries(retained), bytes: retainedBytes };
 }
-
 /** Ordinary updates measure only the changed record; rescan/sort only at a retention boundary. */
 function putEvidenceRecord<T>(
 	records: Record<string, T>,
@@ -375,7 +353,6 @@ function putEvidenceRecord<T>(
 	records[key] = value;
 	return trimEvidenceRecords(records, timestamp, bytes - removed + encodedEvidenceEntryBytes(key, value) + comma);
 }
-
 /**
  * Fold the rows stored under earlier host ids of this machine into one row. A stats or agreement record
  * keeps the version backed by more samples (never a sum, so folding the same rows twice cannot
@@ -408,7 +385,6 @@ function foldLegacyToolPerformanceHosts(
 		rows: Object.keys(data.stats).length + Object.keys(data.intentAgreement).length + data.observations.length,
 	};
 }
-
 function hostLastActivityMs(data: HostToolPerformanceData): number {
 	let latest = 0;
 	const include = (at: string) => {
@@ -420,7 +396,6 @@ function hostLastActivityMs(data: HostToolPerformanceData): number {
 	for (const agreement of Object.values(data.intentAgreement)) include(agreement.lastUpdatedAt);
 	return latest;
 }
-
 /** Retains the current host plus the most recent bounded peer hosts within host-count and byte caps. */
 export function pruneToolPerformanceHosts(
 	hosts: Readonly<Record<string, HostToolPerformanceData>>,
@@ -452,7 +427,6 @@ export function pruneToolPerformanceHosts(
 
 export class ToolPerformanceStore {
 	private readonly storage: HostStateStore<HostToolPerformanceData>;
-
 	constructor(
 		filePath: string,
 		options: {
@@ -472,7 +446,6 @@ export class ToolPerformanceStore {
 			writeBehind: options.writeBehind,
 		});
 	}
-
 	static forAgentDir(
 		agentDir: string,
 		options: {
@@ -483,23 +456,19 @@ export class ToolPerformanceStore {
 	): ToolPerformanceStore {
 		return new ToolPerformanceStore(stateFile(agentDir, "tool-performance.json"), options);
 	}
-
 	/** Persist every pending write-behind observation now; see HostStateStore.flush. */
 	flush(): void {
 		this.storage.flush();
 	}
-
 	/** Flush and stop batching; the session owning this store calls it on dispose. */
 	close(): void {
 		this.storage.close();
 	}
-
 	private putStats(host: HostToolPerformanceData, key: string, value: ToolPerformanceStats): void {
 		const bounded = putEvidenceRecord(host.stats, host.statsBytes, key, value, statTime);
 		host.stats = bounded.records;
 		host.statsBytes = bounded.bytes;
 	}
-
 	getStatsForModel(modelRef: string, intentClass?: ToolSelectionIntentClass): ToolPerformanceStats[] {
 		const host = this.storage.getHost();
 		if (!host) return [];
@@ -509,13 +478,11 @@ export class ToolPerformanceStore {
 			),
 		);
 	}
-
 	getAllIntentAgreements(modelRef: string): ToolSelectionIntentAgreement[] {
 		const host = this.storage.getHost();
 		if (!host) return [];
 		return structuredClone(Object.values(host.intentAgreement).filter((record) => record.modelRef === modelRef));
 	}
-
 	recordValidation(
 		inputKey: ToolPerformanceKey,
 		outcome: "repaired" | "bounced",
@@ -535,7 +502,6 @@ export class ToolPerformanceStore {
 			return { result: undefined, changed: true };
 		});
 	}
-
 	recordExecution(input: ToolExecutionObservation): void {
 		// The replay callback owns this bounded snapshot. Caller mutation, reuse or later
 		// freezing of persisted state must never change the evidence already admitted.
@@ -591,7 +557,6 @@ export class ToolPerformanceStore {
 				host.observations = trimmed.observations;
 				host.observationBytes = trimmed.bytes;
 			}
-
 			const currentAgreement =
 				host.intentAgreement[agreementKey] ?? emptyIntentAgreement(key.modelRef, key.intentClass, at);
 			const nextAgreement: ToolSelectionIntentAgreement = {
@@ -612,7 +577,6 @@ export class ToolPerformanceStore {
 			);
 			host.intentAgreement = boundedAgreement.records;
 			host.intentAgreementBytes = boundedAgreement.bytes;
-
 			return { result: undefined, changed: true };
 		});
 	}

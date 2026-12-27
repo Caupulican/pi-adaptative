@@ -509,16 +509,7 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 	type Tok = NonNullable<ReturnType<typeof readTok>>;
 	const isPath = (k: Tok) => k[5] || HAS_FILE_EXTENSION.test(k[2]) || k[2].includes("/") || suffixOwners.has(k[2]);
 	const atP = (k: Tok) => k[4] || /^[,;:]/.test(target[k[0]] ?? "");
-	const hasLaterPred = (from: number) => {
-		for (let i = 0, pos = from, saw = false; i < 6; i++) {
-			const k = readTok(pos);
-			if (!k || atP(k) || CLAUSE_CONJUNCTIONS.has(k[3])) return false;
-			if (CLAUSE_PREDICATE_VERBS.has(k[3])) return saw;
-			[saw, pos] = [saw || isPath(k), k[0]];
-		}
-		return false;
-	};
-	const startsPathLedClause = (afterPos: number): boolean => {
+	const pathClauseHead = (afterPos: number): boolean | number => {
 		const f = readTok(afterPos);
 		if (!f) return false;
 		let [pos, punct, multi] = [f[0], atP(f), false];
@@ -542,7 +533,7 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 			const k = readTok(pos);
 			if (!k) return false;
 			if (CLAUSE_PREDICATE_VERBS.has(k[3])) return true;
-			if (SUPPRESSION_VERBS.has(k[3])) return !hasLaterPred(k[0]);
+			if (SUPPRESSION_VERBS.has(k[3])) return k[0];
 			if ((k[3] === "and" || k[3] === "or") && !sawMod) {
 				const n = readTok(k[0]);
 				if (!n || !isPath(n)) return false;
@@ -551,6 +542,30 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 			} else if (!sawMod && CLAUSE_SUBJECT_MODIFIERS.has(k[3])) [sawMod, pos] = [true, k[0]];
 			else return false;
 		}
+	};
+	const hasLaterPred = (from: number): boolean => {
+		for (let pos = from, saw = false, sawPost = true, lastNonEnd = false; ; ) {
+			const k = readTok(pos);
+			if (!k || atP(k)) return false;
+			if (CLAUSE_PREDICATE_VERBS.has(k[3])) return saw;
+			if (CLAUSE_CONJUNCTIONS.has(k[3])) {
+				if (sawPost && !lastNonEnd) {
+					const head = pathClauseHead(k[1]);
+					if (head === true) return false;
+					if (typeof head === "number") {
+						[pos, saw, sawPost, lastNonEnd] = [head, false, true, false];
+						continue;
+					}
+				}
+				[sawPost, lastNonEnd, pos] = [false, false, k[0]];
+				continue;
+			}
+			[saw, sawPost, lastNonEnd, pos] = [saw || isPath(k), true, NON_CLAUSE_END_WORDS.has(k[3]), k[0]];
+		}
+	};
+	const startsPathLedClause = (afterPos: number): boolean => {
+		const head = pathClauseHead(afterPos);
+		return typeof head === "number" ? !hasLaterPred(head) : head;
 	};
 	const findExtEndBeforeSuppressionVerb = (start: number, cursor: number, reqPred = false): number | undefined => {
 		let [pos, prevEx, provEx, sawPost, lastNonEnd] = [cursor, false, false, false, false];

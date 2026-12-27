@@ -65,11 +65,9 @@ function providerOAuthCredentials(credentials: OAuthCredentials): OAuthCredentia
 	const { type: _type, refreshRefused: _refreshRefused, ...providerCredentials } = credentials;
 	return providerCredentials;
 }
-
 /** A run of 24+ unbroken token characters: access/refresh tokens and JWT segments look like this,
  *  provider ids and ordinary prose do not. */
 const TOKEN_LIKE_RE = /[A-Za-z0-9_]{24,}/g;
-
 /** The failure text a provider or the lock layer produced, with anything token-shaped removed. */
 function redactRefreshFailureReason(error: unknown): string {
 	// Follow the cause chain: the refresh wrapper names the provider, its cause names what the
@@ -87,7 +85,6 @@ function redactRefreshFailureReason(error: unknown): string {
 	if (redacted.length === 0) return "no reason reported";
 	return redacted.length > 300 ? `${redacted.slice(0, 300)}...` : redacted;
 }
-
 /** A stored OAuth credential exists for the provider but cannot produce a usable key: it expired and the refresh failed, was refused, or could not be attempted. This is not "no API key". The credential is there, so telling the user no key is configured sends them to the wrong fix; the message names the credential, when it expired, why the refresh failed, and the command that repairs it. The message is the user-facing text: layers that flatten a rejection to its message (the model registry's request-auth resolution does) pass it through unchanged, and structured consumers read {@link providerId}, {@link expiresAt} and {@link reason}. */
 export class OAuthCredentialUnusableError extends Error {
 	readonly providerId: string;
@@ -131,7 +128,6 @@ type OAuthStorageRevision = {
 	data: number;
 	provider: number;
 };
-
 /** Credential storage backed by a JSON file. */
 export class AuthStorage {
 	private readonly changeListeners = new IndependentObserverSet<(provider?: string) => void>();
@@ -179,24 +175,20 @@ export class AuthStorage {
 			(error) => this.recordError(error),
 		);
 	}
-
 	/** Set a runtime API key override (not persisted to disk). Used for CLI --api-key flag. */
 	setRuntimeApiKey(provider: string, apiKey: string): void {
 		if (this.runtimeOverrides.get(provider) === apiKey) return;
 		this.runtimeOverrides.set(provider, apiKey);
 		this.notifyChange(provider);
 	}
-
 	/** Effective explicit override, without refreshing credentials or executing key commands. */
 	getRuntimeApiKey(provider: string): string | undefined {
 		return this.runtimeOverrides.get(provider);
 	}
-
 	/** Remove a runtime API key override. */
 	removeRuntimeApiKey(provider: string): void {
 		if (this.runtimeOverrides.delete(provider)) this.notifyChange(provider);
 	}
-
 	/** Set a fallback resolver for API keys not found in auth.json or env vars. Used for custom provider keys from models.json. */
 	setFallbackResolver(resolver: (provider: string) => string | undefined): void {
 		this.fallbackResolver = resolver;
@@ -214,7 +206,6 @@ export class AuthStorage {
 		if (!isRecordObject(data)) throw new Error("Credential storage must contain a JSON object.");
 		return data as AuthStorageData;
 	}
-
 	/** Reload credentials from storage. */
 	reload(): void {
 		let content: string | undefined;
@@ -310,22 +301,18 @@ export class AuthStorage {
 		this.notifyChange(recovering && persisted ? undefined : provider);
 		return persisted;
 	}
-
 	/** Get credential for a provider. */
 	get(provider: string): AuthCredential | undefined {
 		return this.data[provider] ?? undefined;
 	}
-
 	/** Set credential for a provider. Returns whether persistence succeeded; a failed write retains the existing session-only behavior and records its error for the host. */
 	set(provider: string, credential: AuthCredential): boolean {
 		return this.changeCredential(provider, structuredClone(credential));
 	}
-
 	/** Remove credential for a provider. */
 	remove(provider: string): boolean {
 		return this.changeCredential(provider, undefined);
 	}
-
 	/** List all providers with credentials. */
 	list(): string[] {
 		return Object.keys(this.data);
@@ -341,17 +328,14 @@ export class AuthStorage {
 		}
 		return options;
 	}
-
 	/** Check if credentials exist for a provider in auth.json. */
 	has(provider: string): boolean {
 		return provider in this.data;
 	}
-
 	/** Expiry and caller-supplied resolvers can change the answer even within one synchronous listing. */
 	canReuseAuthCheck(provider: string, revision: number): boolean {
 		return revision === this.authRevision && !this.fallbackResolver && this.data[provider]?.type !== "oauth";
 	}
-
 	/** A failed reload leaves the previous snapshot in memory. Only a session-only login remains usable. */
 	private oauthStorageError(provider: string): string | undefined {
 		return !this.reloadState.readable && !this.unpersistedChanges.has(provider)
@@ -368,7 +352,6 @@ export class AuthStorage {
 			!this.refreshRefused(provider, credential)
 		);
 	}
-
 	/** Check for any configured auth without refreshing OAuth tokens. */
 	hasAuth(provider: string): boolean {
 		if (this.getRuntimeApiKey(provider)) return true;
@@ -387,7 +370,6 @@ export class AuthStorage {
 		if (this.fallbackResolver?.(provider)) return true;
 		return false;
 	}
-
 	/** Describe the credential a logout would remove, even under a temporary runtime override. */
 	getStoredAuthStatus(provider: string): AuthStatus | undefined {
 		const credential = this.get(provider);
@@ -405,7 +387,6 @@ export class AuthStorage {
 		}
 		return status;
 	}
-
 	/** Return auth status without exposing credential values or refreshing tokens. */
 	getAuthStatus(provider: string): AuthStatus {
 		if (this.getRuntimeApiKey(provider)) return { configured: true, source: "runtime", label: "--api-key" };
@@ -420,12 +401,10 @@ export class AuthStorage {
 		}
 		return { configured: false };
 	}
-
 	/** Get all credentials (for passing to getOAuthApiKey). */
 	getAll(): AuthStorageData {
 		return { ...this.data };
 	}
-
 	/** Current known host credentials, read locally without refreshing OAuth or running config commands. */
 	getKnownCredentialValues(providers: Iterable<string> = []): string[] {
 		const values = new Set<string>();
@@ -461,7 +440,6 @@ export class AuthStorage {
 		this.errors = [];
 		return drained;
 	}
-
 	/** Login to an OAuth provider. */
 	async login(providerId: OAuthProviderId, callbacks: OAuthLoginCallbacks): Promise<void> {
 		callbacks.signal?.throwIfAborted();
@@ -483,7 +461,6 @@ export class AuthStorage {
 			if (this.pendingLogins.get(providerId) === attempt) this.pendingLogins.delete(providerId);
 		}
 	}
-
 	/** Logout from a provider. */
 	logout(provider: string): void {
 		if (!this.remove(provider)) throw new CredentialPersistenceError(provider, "remove");
@@ -491,7 +468,6 @@ export class AuthStorage {
 	private captureOAuthStorageRevision(providerId: string): OAuthStorageRevision {
 		return { data: this.dataRevision, provider: this.providerRevisions.get(providerId) ?? this.reloadRevision };
 	}
-
 	/** Project refusal only onto the exact stored refresh token that the provider rejected. Callers hold the storage lock. */
 	private refusedOAuthCredential(
 		providerId: string,
@@ -506,7 +482,6 @@ export class AuthStorage {
 		}
 		return { ...credential, refreshRefused: true };
 	}
-
 	/** Publish a refresh or recovery snapshot only after the backend commits and releases its lock. */
 	private async withOAuthStorageLock<T>(
 		providerId: string,
@@ -557,7 +532,6 @@ export class AuthStorage {
 		}
 		return committed.result;
 	}
-
 	/** Serialize one provider's refresh across processes, but keep network I/O outside the auth-file transaction. The second short transaction compares the posted credential; a provider strategy may merge metadata-only siblings, while logout, replacement and sibling rotation still win. */
 	private async withOAuthRefreshLock(
 		providerId: string,
@@ -712,7 +686,6 @@ export class AuthStorage {
 	private markStaleRefreshAttempted(providerId: string, credential: OAuthCredentials): void {
 		this.staleRefreshAttempted.set(providerId, this.staleCredentialKey(credential));
 	}
-
 	/** Whether a stored OAuth credential must be refreshed before use: when it expired, or when the provider finds it stale (still valid, stored by an older version that lacks data it now reads). A stale credential stays usable, so its upgrade is tried once per credential state in this process: a provider whose refresh keeps failing is not re-asked on every request, while a newly stored or reloaded credential remains eligible. */
 	private needsOAuthRefresh(providerId: string, provider: OAuthProviderInterface, cred: OAuthCredentials): boolean {
 		if (Date.now() >= cred.expires) return true;
@@ -726,7 +699,6 @@ export class AuthStorage {
 			!!cred.refreshRefused || (Boolean(cred.refresh) && this.refusedRefreshTokens.get(providerId) === cred.refresh)
 		);
 	}
-
 	/** Choose reuse, metadata upgrade or rotation against the credential reread under the lock. */
 	private async refreshOAuthTokenWithLock(
 		providerId: string,
@@ -759,7 +731,6 @@ export class AuthStorage {
 			}
 		});
 	}
-
 	/** After asynchronous work, only project an unexpired key that is still selected and readable. */
 	private resolvedOAuthKey(
 		providerId: string,
@@ -776,7 +747,6 @@ export class AuthStorage {
 			return undefined;
 		return provider.getApiKey(credential);
 	}
-
 	/** Recover a rejected stored key without rotating a concurrent replacement. */
 	async recoverRejectedOAuthApiKey(providerId: string, rejectedApiKey: string): Promise<string | undefined> {
 		if (this.runtimeOverrides.has(providerId) || this.oauthStorageError(providerId)) return undefined;
@@ -788,12 +758,10 @@ export class AuthStorage {
 		// A concurrent metadata edit can retain the key that triggered recovery.
 		return key === rejectedApiKey ? undefined : key;
 	}
-
 	/** Stored OAuth only: never executes key commands or resolves runtime/env/fallback API keys. Returns undefined when the provider has no stored OAuth credential at all. When one exists but is expired and unusable, this throws {@link OAuthCredentialUnusableError} instead of returning undefined — an expired credential is a different failure from a missing one, and reporting it as "no API key" hid a four-day-stale token behind the wrong instruction. */
 	getOAuthRequestHeaders(providerId: string, apiKey: string): Record<string, string> | undefined {
 		return this.getOAuthRequestProjection(providerId, apiKey).credentialHeaders;
 	}
-
 	/** Stored OAuth only: freeze every provider-owned request projection beside the matching key. */
 	getOAuthRequestProjection(
 		providerId: string,
@@ -820,7 +788,6 @@ export class AuthStorage {
 			...(providerRequestContext !== undefined ? { providerRequestContext } : {}),
 		};
 	}
-
 	/** Stored OAuth only: freeze provider-owned, non-secret session state beside the matching key. */
 	getOAuthRequestContext(providerId: string, apiKey: string): Readonly<Record<string, unknown>> | undefined {
 		return this.getOAuthRequestProjection(providerId, apiKey).providerRequestContext;
@@ -917,7 +884,6 @@ export class AuthStorage {
 			throw new OAuthCredentialUnusableError(providerId, updated.expires, redactRefreshFailureReason(error));
 		}
 	}
-
 	/** Get API key for a provider. Priority: 1. Runtime override (CLI --api-key) 2. API key from auth.json 3. OAuth token from auth.json (auto-refreshed with locking) 4. Environment variable 5. Fallback resolver (models.json custom providers) Throws {@link OAuthCredentialUnusableError} when the provider's stored OAuth credential is expired and unrefreshable: that is a different failure from "no key configured", and the lower-priority sources below it must not quietly stand in for the credential the user chose. */
 	async getApiKey(providerId: string, options?: { includeFallback?: boolean }): Promise<string | undefined> {
 		// Runtime override takes highest priority
@@ -936,18 +902,15 @@ export class AuthStorage {
 				throw new Error("The selected OAuth login is unavailable for " + providerId + ". Check /login.");
 			return key;
 		}
-
 		// Fall back to environment variable
 		const envKey = getEnvApiKey(providerId);
 		if (envKey) return envKey;
-
 		// Fall back to custom resolver (e.g., models.json custom providers)
 		if (options?.includeFallback !== false) {
 			return this.fallbackResolver?.(providerId) ?? undefined;
 		}
 		return undefined;
 	}
-
 	/** Get all registered OAuth providers */
 	getOAuthProviders() {
 		return getOAuthProviders();

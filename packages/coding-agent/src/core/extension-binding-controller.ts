@@ -381,11 +381,24 @@ export class ExtensionBindingController {
 		},
 	): Promise<void> {
 		this.setReloadProviderTransaction(undefined);
-		this.deps.getModelRegistry().rollbackProviderTransaction(opts.reloadTx);
 		if (opts.reloadCommitted) {
+			const { extensions, runtime } = this.deps.getResourceLoader().getExtensions();
+			const activeOwners = new Set<object>(extensions.map((ext) => ext.disposers));
+			const registry = this.deps.getModelRegistry();
+			for (const [name, reg] of [...runtime.providerRegistrations]) {
+				if (reg.owner && activeOwners.has(reg.owner)) continue;
+				registry.unregisterProvidersIfGenerationMatches(
+					[{ name, generation: reg.generation ?? registry.getProviderGeneration(name) }],
+					opts.reloadTx,
+				);
+				runtime.providerRegistrations.delete(name);
+			}
+			registry.commitProviderTransaction(opts.reloadTx);
+			this.deps.refreshCurrentModelFromRegistry();
 			previousRunner.invalidate();
 			return;
 		}
+		this.deps.getModelRegistry().rollbackProviderTransaction(opts.reloadTx);
 		if (newRunner && newRunner !== previousRunner)
 			newRunner.invalidate(
 				"This extension ctx was discarded because reload failed; Pi restored the previous valid runtime.",

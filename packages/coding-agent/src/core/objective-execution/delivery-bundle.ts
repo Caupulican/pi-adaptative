@@ -622,42 +622,67 @@ export function proveCommitReceipt(
 	return { state: "proven", detail: { sha } };
 }
 
+export function readPropSafe(obj: unknown, key: string): { ok: true; value: unknown } | { ok: false; error: unknown } {
+	if (!obj || typeof obj !== "object") return { ok: true, value: undefined };
+	try {
+		return { ok: true, value: (obj as Record<string, unknown>)[key] };
+	} catch (error) {
+		return { ok: false, error };
+	}
+}
+
 export function provePushReceipt(
 	target: BranchPushTarget,
 	observation: DeliveryProofObservation,
 ): SideEffectReceipt<PushReceipt> {
 	const { remote: targetRemote, ref: targetRef, expectedSha: targetExpectedSha, endpoint: targetEndpoint } = target;
-	const { head: obsHead, attributableResidue, push: rawRemote } = observation;
-	const remoteSnap =
-		rawRemote && typeof rawRemote === "object"
-			? (({ remote, ref, endpoint, expectedSha, observedSha, publicationIndeterminate }) => ({
-					remote,
-					ref,
-					...(endpoint !== undefined ? { endpoint } : {}),
-					...(expectedSha !== undefined ? { expectedSha } : {}),
-					observedSha,
-					...(publicationIndeterminate !== undefined ? { publicationIndeterminate } : {}),
-				}))(rawRemote)
-			: undefined;
 	if (!isValidBranchPushRef(targetRef)) return { state: "failed", error: "push_upstream_unavailable" };
-	const rawEndpoint = remoteSnap?.endpoint ?? targetEndpoint;
-	const failDetail: PushReceipt = {
+	const { head: obsHead, attributableResidue, push: rawRemote } = observation;
+	const baseFail = (ep?: unknown, obsSha = ""): PushReceipt => {
+		const rawEp = typeof ep === "string" ? ep : targetEndpoint;
+		return {
+			remote: targetRemote,
+			ref: targetRef,
+			...(rawEp !== undefined ? { endpoint: formatDeliveryReceiptEndpoint(rawEp) } : {}),
+			expectedSha: targetExpectedSha,
+			observedSha: obsSha,
+		};
+	};
+	const failErr = (error: unknown, ep?: unknown, obsSha = ""): SideEffectReceipt<PushReceipt> => ({
+		state: "failed",
+		error: sanitizeDeliveryFailureText(error),
+		detail: baseFail(ep, obsSha),
+	});
+	if (!rawRemote || typeof rawRemote !== "object")
+		return { state: "failed", error: "push_remote_mismatch", detail: baseFail() };
+	const remoteR = readPropSafe(rawRemote, "remote");
+	if (!remoteR.ok) return failErr(remoteR.error);
+	const epR = readPropSafe(rawRemote, "endpoint");
+	if (!epR.ok) return failErr(epR.error);
+	const epStr = typeof epR.value === "string" ? epR.value : undefined;
+	if (remoteR.value !== targetRemote)
+		return { state: "failed", error: "push_remote_mismatch", detail: baseFail(epStr) };
+	if (targetEndpoint !== undefined && !endpointMatchesPinned(epStr, targetEndpoint))
+		return { state: "failed", error: "push_remote_mismatch", detail: baseFail(epStr) };
+	const refR = readPropSafe(rawRemote, "ref");
+	if (!refR.ok) return failErr(refR.error, epStr);
+	const obsShaR = readPropSafe(rawRemote, "observedSha");
+	if (!obsShaR.ok) return failErr(obsShaR.error, epStr);
+	const obsSha = typeof obsShaR.value === "string" ? obsShaR.value : "";
+	if (refR.value !== targetRef || obsSha !== targetExpectedSha)
+		return { state: "failed", error: "push_sha_mismatch", detail: baseFail(epStr, obsSha) };
+	const expShaR = readPropSafe(rawRemote, "expectedSha");
+	if (!expShaR.ok) return failErr(expShaR.error, epStr, obsSha);
+	const indetR = readPropSafe(rawRemote, "publicationIndeterminate");
+	if (!indetR.ok) return failErr(indetR.error, epStr, obsSha);
+	const detail: PushReceipt = {
 		remote: targetRemote,
 		ref: targetRef,
-		...(rawEndpoint !== undefined ? { endpoint: formatDeliveryReceiptEndpoint(rawEndpoint) } : {}),
-		expectedSha: targetExpectedSha,
-		observedSha: remoteSnap?.observedSha ?? "",
+		...(epStr !== undefined ? { endpoint: formatDeliveryReceiptEndpoint(epStr) } : {}),
+		...(expShaR.value !== undefined ? { expectedSha: expShaR.value as string } : {}),
+		observedSha: obsSha,
+		...(indetR.value !== undefined ? { publicationIndeterminate: indetR.value as true } : {}),
 	};
-	if (!remoteSnap || remoteSnap.remote !== targetRemote)
-		return { state: "failed", error: "push_remote_mismatch", detail: failDetail };
-	if (targetEndpoint !== undefined && !endpointMatchesPinned(remoteSnap.endpoint, targetEndpoint))
-		return { state: "failed", error: "push_remote_mismatch", detail: failDetail };
-	if (remoteSnap.ref !== targetRef || remoteSnap.observedSha !== targetExpectedSha)
-		return { state: "failed", error: "push_sha_mismatch", detail: failDetail };
-	const detail: PushReceipt =
-		remoteSnap.endpoint !== undefined
-			? { ...remoteSnap, endpoint: formatDeliveryReceiptEndpoint(remoteSnap.endpoint) }
-			: remoteSnap;
 	// A remote update already happened. Drift here cannot be retried as an undispatched candidate.
 	if (obsHead !== targetExpectedSha || attributableResidue.length)
 		return {
@@ -676,22 +701,23 @@ export function proveTagReceipt(input: {
 	readonly observation?: TagProofObservation;
 }): SideEffectReceipt<{ tag: string; targetSha: string; objectSha: string }> {
 	const { tagError, reportedTag, expectedTargetSha, expectedObjectSha, observation: rawObs } = input;
-	const obsSnap =
-		rawObs && typeof rawObs === "object"
-			? (({ tag, commitSha, objectSha }) => ({ tag, commitSha, objectSha }))(rawObs)
-			: undefined;
 	if (tagError) return { state: "failed", error: tagError };
 	if (!reportedTag) return { state: "failed", error: "Missing tag" };
 	if (!expectedTargetSha) return { state: "failed", error: "tag_target_unspecified" };
-	if (!obsSnap) return { state: "failed", error: "tag_proof_unavailable" };
-	if (obsSnap.tag !== reportedTag) return { state: "failed", error: "tag_name_mismatch" };
-	if (!expectedObjectSha || !obsSnap.objectSha || obsSnap.objectSha !== expectedObjectSha)
+	if (!rawObs || typeof rawObs !== "object") return { state: "failed", error: "tag_proof_unavailable" };
+	const tagR = readPropSafe(rawObs, "tag");
+	if (!tagR.ok) return { state: "failed", error: sanitizeDeliveryFailureText(tagR.error) };
+	if (tagR.value !== reportedTag) return { state: "failed", error: "tag_name_mismatch" };
+	const objR = readPropSafe(rawObs, "objectSha");
+	if (!objR.ok) return { state: "failed", error: sanitizeDeliveryFailureText(objR.error) };
+	if (!expectedObjectSha || !objR.value || objR.value !== expectedObjectSha)
 		return { state: "failed", error: "tag_object_mismatch" };
-	if (!obsSnap.commitSha || obsSnap.commitSha !== expectedTargetSha)
-		return { state: "failed", error: "tag_commit_mismatch" };
+	const commitR = readPropSafe(rawObs, "commitSha");
+	if (!commitR.ok) return { state: "failed", error: sanitizeDeliveryFailureText(commitR.error) };
+	if (!commitR.value || commitR.value !== expectedTargetSha) return { state: "failed", error: "tag_commit_mismatch" };
 	return {
 		state: "proven",
-		detail: { tag: obsSnap.tag, targetSha: obsSnap.commitSha, objectSha: obsSnap.objectSha },
+		detail: { tag: tagR.value as string, targetSha: commitR.value as string, objectSha: objR.value as string },
 	};
 }
 
@@ -703,48 +729,48 @@ export function provePublishReceipt(input: {
 	readonly observation?: PublishProofObservation;
 }): SideEffectReceipt<PublishReceipt> {
 	const { reportedId, error, expectedIntegrity, reportedMetadata: rawMeta, observation: rawObs } = input;
-	const metaSnap =
-		rawMeta && typeof rawMeta === "object"
-			? (({ packageName, version, registry, integrity }) => {
-					const cleanReg = registry !== undefined ? formatDeliveryReceiptRegistry(registry) : "";
-					return {
-						...(packageName !== undefined ? { packageName } : {}),
-						...(version !== undefined ? { version } : {}),
-						...(cleanReg ? { registry: cleanReg } : {}),
-						...(integrity !== undefined ? { integrity } : {}),
-					};
-				})(rawMeta)
-			: undefined;
-	const obsSnap =
-		rawObs && typeof rawObs === "object"
-			? (({ publicationId, packageName, version, registry, integrity }) => ({
-					publicationId,
-					packageName,
-					version,
-					registry,
-					integrity,
-				}))(rawObs)
-			: undefined;
+	const metaSnap: { packageName?: string; version?: string; registry?: string; integrity?: string } = {};
+	if (rawMeta && typeof rawMeta === "object") {
+		for (const key of ["packageName", "version", "registry", "integrity"] as const) {
+			const r = readPropSafe(rawMeta, key);
+			if (!r.ok || r.value === undefined) continue;
+			if (key === "registry") {
+				const cleanReg = typeof r.value === "string" ? formatDeliveryReceiptRegistry(r.value) : "";
+				if (cleanReg) metaSnap.registry = cleanReg;
+			} else metaSnap[key] = r.value as string;
+		}
+	}
 	const failDetail = reportedId ? { detail: { publicationId: reportedId, ...metaSnap } } : {};
 	if (error) return { state: "failed", error, ...failDetail };
 	if (!reportedId) return { state: "failed", error: "Missing id" };
-	if (!obsSnap) return { state: "failed", error: "publish_proof_unavailable", ...failDetail };
-	if (obsSnap.publicationId !== reportedId) return { state: "failed", error: "publish_id_mismatch", ...failDetail };
+	if (!rawObs || typeof rawObs !== "object")
+		return { state: "failed", error: "publish_proof_unavailable", ...failDetail };
+	const idR = readPropSafe(rawObs, "publicationId");
+	if (!idR.ok) return { state: "failed", error: sanitizeDeliveryFailureText(idR.error), ...failDetail };
+	if (idR.value !== reportedId) return { state: "failed", error: "publish_id_mismatch", ...failDetail };
+	const intR = readPropSafe(rawObs, "integrity");
+	if (!intR.ok) return { state: "failed", error: sanitizeDeliveryFailureText(intR.error), ...failDetail };
 	if (
 		(expectedIntegrity !== undefined &&
-			(!isValidPackageIntegrity(expectedIntegrity) || obsSnap.integrity !== expectedIntegrity)) ||
-		(obsSnap.integrity !== undefined && !isValidPackageIntegrity(obsSnap.integrity))
+			(!isValidPackageIntegrity(expectedIntegrity) || intR.value !== expectedIntegrity)) ||
+		(intR.value !== undefined && !isValidPackageIntegrity(intR.value))
 	)
 		return { state: "failed", error: "publish_integrity_mismatch", ...failDetail };
-	const obsReg = obsSnap.registry ? formatDeliveryReceiptRegistry(obsSnap.registry) : "";
+	const nameR = readPropSafe(rawObs, "packageName");
+	if (!nameR.ok) return { state: "failed", error: sanitizeDeliveryFailureText(nameR.error), ...failDetail };
+	const verR = readPropSafe(rawObs, "version");
+	if (!verR.ok) return { state: "failed", error: sanitizeDeliveryFailureText(verR.error), ...failDetail };
+	const regR = readPropSafe(rawObs, "registry");
+	if (!regR.ok) return { state: "failed", error: sanitizeDeliveryFailureText(regR.error), ...failDetail };
+	const obsReg = typeof regR.value === "string" && regR.value ? formatDeliveryReceiptRegistry(regR.value) : "";
 	return {
 		state: "proven",
 		detail: {
-			publicationId: obsSnap.publicationId,
-			...(obsSnap.packageName ? { packageName: obsSnap.packageName } : {}),
-			...(obsSnap.version ? { version: obsSnap.version } : {}),
+			publicationId: idR.value as string,
+			...(nameR.value ? { packageName: nameR.value as string } : {}),
+			...(verR.value ? { version: verR.value as string } : {}),
 			...(obsReg ? { registry: obsReg } : {}),
-			...(obsSnap.integrity ? { integrity: obsSnap.integrity } : {}),
+			...(intR.value ? { integrity: intR.value as string } : {}),
 		},
 	};
 }
@@ -758,32 +784,22 @@ export function proveDeployReceipt(input: {
 	readonly observation?: DeployProofObservation;
 }): SideEffectReceipt<{ target: string; deploymentId?: string }> {
 	const { target, reportedId, error, expectedRevision, expectedArtifactDigest, observation: rawObs } = input;
-	const obsSnap =
-		rawObs && typeof rawObs === "object"
-			? (({ target: obsTarget, deploymentId, deployedRevision, artifactDigest }) => ({
-					target: obsTarget,
-					deploymentId,
-					deployedRevision,
-					artifactDigest,
-				}))(rawObs)
-			: undefined;
 	const detail = reportedId ? { target, deploymentId: reportedId } : { target };
 	if (error) return { state: "failed", error, detail };
 	if (!reportedId) return { state: "failed", error: "Missing id", detail };
-	if (!obsSnap) return { state: "failed", error: "deploy_proof_unavailable", detail };
-	if (obsSnap.target !== target || obsSnap.deploymentId !== reportedId)
-		return { state: "failed", error: "deploy_id_mismatch", detail };
-	if (
-		obsSnap.deployedRevision !== undefined &&
-		expectedRevision !== undefined &&
-		obsSnap.deployedRevision !== expectedRevision
-	)
+	if (!rawObs || typeof rawObs !== "object") return { state: "failed", error: "deploy_proof_unavailable", detail };
+	const tR = readPropSafe(rawObs, "target");
+	if (!tR.ok) return { state: "failed", error: sanitizeDeliveryFailureText(tR.error), detail };
+	const idR = readPropSafe(rawObs, "deploymentId");
+	if (!idR.ok) return { state: "failed", error: sanitizeDeliveryFailureText(idR.error), detail };
+	if (tR.value !== target || idR.value !== reportedId) return { state: "failed", error: "deploy_id_mismatch", detail };
+	const revR = readPropSafe(rawObs, "deployedRevision");
+	if (!revR.ok) return { state: "failed", error: sanitizeDeliveryFailureText(revR.error), detail };
+	if (revR.value !== undefined && expectedRevision !== undefined && revR.value !== expectedRevision)
 		return { state: "failed", error: "deploy_revision_mismatch", detail };
-	if (
-		obsSnap.artifactDigest !== undefined &&
-		expectedArtifactDigest !== undefined &&
-		obsSnap.artifactDigest !== expectedArtifactDigest
-	)
+	const artR = readPropSafe(rawObs, "artifactDigest");
+	if (!artR.ok) return { state: "failed", error: sanitizeDeliveryFailureText(artR.error), detail };
+	if (artR.value !== undefined && expectedArtifactDigest !== undefined && artR.value !== expectedArtifactDigest)
 		return { state: "failed", error: "deploy_artifact_mismatch", detail };
-	return { state: "proven", detail: { target: obsSnap.target, deploymentId: obsSnap.deploymentId } };
+	return { state: "proven", detail: { target: tR.value as string, deploymentId: idR.value as string } };
 }

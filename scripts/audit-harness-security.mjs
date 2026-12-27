@@ -29,6 +29,7 @@ import {
 	readFileDescriptorBoundedSync,
 	withStableFileDescriptorSync,
 } from "../packages/coding-agent/src/kernel/storage/bounded-file.ts";
+import { classifyPosixShellInvocation } from "../packages/coding-agent/src/kernel/tool-contracts/posix-shell-options.ts";
 import { pathContains } from "../packages/coding-agent/src/kernel/utils/paths.ts";
 import { stripAnsi } from "../packages/coding-agent/src/utils/ansi.ts";
 
@@ -44,7 +45,6 @@ const WINDOWS_DRIVE_RE = /^[A-Za-z]:(?:[\\/]|$)/;
 const OUTPUT_CMD_HEAD_RE = /\s*(?:echo|printf)\b/y;
 const SHELL_RECEIVER_RE = /^(?:sh|bash|zsh|dash|pwsh|powershell)(?:\.exe)?$/i;
 const EXEC_SHELL_CMD_RE = /^(?:sh|bash|zsh|dash|ksh|ash|mksh|pwsh|powershell)(?:\.exe)?$/i;
-const EXEC_SHELL_LONG_OPT_ARG_RE = /^--(?:rcfile|init-file)$/;
 const SHELL_RECEIVER_WRAPPER_RE = /^(?:env|command|exec)$/;
 const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const PRODUCER_CURL_RE = /\b(?:curl|wget)\b/i;
@@ -2188,38 +2188,10 @@ function extractExecPayloads(command, segStart, segEnd, insideDouble, execDepth,
 				}
 				return [];
 			}
-			let sawC = false;
-			let operand = null;
-			for (let arg = readNextArg(); arg; arg = readNextArg()) {
-				const t = arg.text;
-				if (t === "--" || t === "-") {
-					operand = readNextArg();
-					break;
-				}
-				if (EXEC_SHELL_LONG_OPT_ARG_RE.test(t)) {
-					readNextArg();
-					continue;
-				}
-				if (t.startsWith("--")) continue;
-				if ((t.startsWith("-") || t.startsWith("+")) && t.length > 1) {
-					const on = t[0] === "-";
-					for (let k = 1; k < t.length; k++) {
-						const ch = t[k];
-						if (on && ch === "c") sawC = true;
-						else if (ch === "o" || ch === "O") {
-							if (ch === "O" || base === "bash") readNextArg();
-							else {
-								if (k + 1 === t.length) readNextArg();
-								break;
-							}
-						}
-					}
-					continue;
-				}
-				operand = arg;
-				break;
-			}
-			return sawC ? asExecPayload(operand) : [];
+			const shellWords = [w];
+			for (let arg = readNextArg(); arg; arg = readNextArg()) shellWords.push(arg);
+			const inv = classifyPosixShellInvocation(shellWords.map((word) => ({ value: word.text })));
+			return inv?.kind === "inline" && inv.scriptIndex !== undefined ? asExecPayload(shellWords[inv.scriptIndex]) : [];
 		}
 		if (base === "eval") {
 			const args = [];

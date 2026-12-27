@@ -1,4 +1,6 @@
 /** Shared POSIX and fish shell invocation option classifier (pure L0). */
+import type { ShellToken } from "./shell-command-parser.ts";
+
 export type ShellOptFlag = boolean | "unknown";
 export interface ShellInvocationArg {
 	readonly value: string;
@@ -20,6 +22,8 @@ export type ShellInvocationMode =
 	| { readonly kind: "query"; readonly shell: string };
 
 const POSIX_SHELLS = new Set(["sh", "bash", "dash", "ash", "zsh", "ksh", "mksh"]);
+const STDIN_DEVICE_RE = /^\/(?:dev\/(?:stdin|fd\/\d+)|proc\/(?:self|thread-self)\/fd\/\d+)$/u;
+const POSIX_EXPANSION_HEAD_RE = /[A-Za-z0-9_@*#?$!{([-]/u;
 const POSIX_O_OPTS = new Set(
 	"allexport errexit ignoreeof monitor noclobber noglob noexec nolog notify nounset verbose vi xtrace emacs physical pipefail posix".split(
 		" ",
@@ -38,18 +42,77 @@ const FISH_SHORT = new Set(["c", "C", "d", "o", "f", "p", "P"]);
 const baseName = (t: string): string =>
 	(t.replace(/\\/gu, "/").split("/").at(-1) ?? t).toLowerCase().replace(/\.(?:exe|cmd|bat|ps1)$/u, "");
 
+function skipRawContinuations(src: string, index: number): number {
+	let i = index;
+	while (src[i] === "\\") {
+		if (src[i + 1] === "\n") i += 2;
+		else if (src[i + 1] === "\r" && src[i + 2] === "\n") i += 3;
+		else break;
+	}
+	return i;
+}
+
+/** True when a tokenized POSIX word can expand at runtime outside single quotes. */
+export function tokenHasPosixExpansion(token: ShellToken): boolean {
+	if (token.expansions?.length || token.dollarQuoted) return true;
+	if (token.raw === undefined) return /[$`]/u.test(token.value);
+	const src = token.raw;
+	let quote: "" | "'" | '"' = "";
+	for (let i = 0; i < src.length; i++) {
+		const ch = src[i]!;
+		if (quote === "'") {
+			if (ch === "'") quote = "";
+			continue;
+		}
+		if (ch === "\\") {
+			i = src[i + 1] === "\r" && src[i + 2] === "\n" ? i + 2 : i + 1;
+			continue;
+		}
+		if (ch === quote) {
+			quote = "";
+			continue;
+		}
+		if (!quote && (ch === "'" || ch === '"')) {
+			quote = ch;
+			continue;
+		}
+		if (ch === "`") return true;
+		if (ch === "$") {
+			const next = src[skipRawContinuations(src, i + 1)];
+			if (next !== undefined && (POSIX_EXPANSION_HEAD_RE.test(next) || (!quote && (next === "'" || next === '"'))))
+				return true;
+		} else if (!quote && (ch === "<" || ch === ">") && src[skipRawContinuations(src, i + 1)] === "(") {
+			return true;
+		}
+	}
+	return false;
+}
+
+function isStdinDevicePath(value: string): boolean {
+	if (!value.startsWith("/")) return false;
+	const parts: string[] = [];
+	for (const part of value.split("/")) {
+		if (!part || part === ".") continue;
+		if (part === "..") parts.pop();
+		else parts.push(part);
+	}
+	return STDIN_DEVICE_RE.test(`/${parts.join("/")}`);
+}
+
 function finish(
 	shell: string,
+	args: readonly ShellInvocationArg[],
 	i: number,
-	len: number,
 	sawS: boolean,
 	bad: boolean,
 	query: boolean,
 ): ShellInvocationMode {
 	if (query) return { kind: "query", shell };
-	return !sawS && i < len
-		? { kind: "file", shell, fileIndex: i, unresolved: bad }
-		: { kind: "stdin", shell, unresolved: bad };
+	const file = !sawS && i < args.length ? args[i] : undefined;
+	if (file && !(file.unresolved !== true && isStdinDevicePath(file.value))) {
+		return { kind: "file", shell, fileIndex: i, unresolved: bad || Boolean(file.unresolved) };
+	}
+	return { kind: "stdin", shell, unresolved: bad || Boolean(file?.unresolved) };
 }
 
 function classifyFish(args: readonly ShellInvocationArg[]): ShellInvocationMode {
@@ -97,7 +160,7 @@ function classifyFish(args: readonly ShellInvocationArg[]): ShellInvocationMode 
 		const extra = !sawC ? { readsStdin: true as const } : {};
 		return { kind: "inline", shell: "fish", scriptIndex, script: scripts.join("\n"), unresolved: bad, ...extra };
 	}
-	return finish("fish", i, args.length, false, bad, sawQuery && !sawOther && !sawEnd && !bad && i >= args.length);
+	return finish("fish", args, i, false, bad, sawQuery && !sawOther && !sawEnd && !bad && i >= args.length);
 }
 
 export function classifyPosixShellInvocation(args: readonly ShellInvocationArg[]): ShellInvocationMode | undefined {
@@ -163,8 +226,8 @@ export function classifyPosixShellInvocation(args: readonly ShellInvocationArg[]
 	if (!sawC)
 		return finish(
 			shell,
+			args,
 			i,
-			args.length,
 			sawS,
 			bad,
 			sawQuery && !sawS && !sawShort && !sawStart && !sawEnd && !bad && i >= args.length,

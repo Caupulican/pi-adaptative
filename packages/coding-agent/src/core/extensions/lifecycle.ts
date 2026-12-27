@@ -153,16 +153,18 @@ export function stripEvictedExtensionResources(
 }
 
 /** Drop revoked tools from cached maps and active agent state after a policy drift error. */
-export function pruneToolSurfaceAfterPolicyDrift<D extends { sourceInfo?: SourceInfo }, T extends { name: string }>(
+export function pruneToolSurfaceAfterPolicyDrift<
+	D extends { sourceInfo?: SourceInfo; owner?: object },
+	T extends { name: string },
+>(
 	defs: Map<string, D>,
 	registry: Map<string, T>,
 	snippets: Map<string, string>,
 	guidelines: Map<string, string[]>,
 	tools: T[],
 	prevDefs: Map<string, D>,
-	postDenied: boolean,
+	deniedOwners: ReadonlySet<object>,
 	isAllowed: (name: string) => boolean,
-	hasExtTool: (name: string) => boolean,
 ): {
 	_toolDefinitions: Map<string, D>;
 	_toolRegistry: Map<string, T>;
@@ -172,7 +174,12 @@ export function pruneToolSurfaceAfterPolicyDrift<D extends { sourceInfo?: Source
 } {
 	const isExt = (s?: SourceInfo) =>
 		Boolean(s && s.source !== "builtin" && !(s.source === "sdk" && /^<(?:sdk|memory):/.test(s.path)));
-	const keep = (n: string) => isAllowed(n) && (!postDenied || !isExt(prevDefs.get(n)?.sourceInfo) || hasExtTool(n));
+	const keep = (n: string) => {
+		if (!isAllowed(n)) return false;
+		if (deniedOwners.size === 0) return true;
+		const entry = prevDefs.get(n);
+		return !isExt(entry?.sourceInfo) || (entry?.owner !== undefined && !deniedOwners.has(entry.owner));
+	};
 	const prune = <V>(m: Map<string, V>) => new Map([...m].filter(([n]) => keep(n)));
 	return {
 		_toolDefinitions: prune(defs),

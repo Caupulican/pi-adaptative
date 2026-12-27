@@ -2978,4 +2978,66 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			expect(classify(command), command).toEqual([]);
 		}
 	});
+
+	it("Round 34 #7: classifies stdin device paths (with and without --) as stdin and keeps ordinary files separate", () => {
+		const repoCwd = process.cwd();
+		const classify = (command: string) =>
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command },
+				cwd: repoCwd,
+				scopeCwd: repoCwd,
+				repoTier: "personal",
+			});
+		const classes = (command: string) => classify(command).map((op) => op.class);
+		const mode = (...argv: string[]) => classifyPosixShellInvocation(argv.map((value) => ({ value })));
+
+		for (const path of [
+			"/dev/stdin",
+			"/dev/./stdin",
+			"/dev//./stdin",
+			"/dev/fd/0",
+			"/dev//fd/0",
+			"/proc/self/fd/0",
+			"/proc/self/fd/../fd/0",
+			"/proc/thread-self/fd/0",
+		]) {
+			expect(mode("bash", path), path).toEqual({ kind: "stdin", shell: "bash", unresolved: false });
+			expect(mode("bash", "--", path), `-- ${path}`).toEqual({ kind: "stdin", shell: "bash", unresolved: false });
+			expect(mode("fish", "--", path), `fish -- ${path}`).toEqual({
+				kind: "stdin",
+				shell: "fish",
+				unresolved: false,
+			});
+		}
+		expect(mode("bash", "--", "scripts/run.sh")).toEqual({
+			kind: "file",
+			shell: "bash",
+			fileIndex: 2,
+			unresolved: false,
+		});
+		expect(mode("bash", "--", "/dev/stdin/../null")).toEqual({
+			kind: "file",
+			shell: "bash",
+			fileIndex: 2,
+			unresolved: false,
+		});
+		expect(
+			classifyPosixShellInvocation([{ value: "bash" }, { value: "--" }, { value: "$f", unresolved: true }]),
+		).toEqual({ kind: "file", shell: "bash", fileIndex: 2, unresolved: true });
+
+		for (const command of [
+			"bash /dev/stdin <<'EOF'\ngit push --force origin main\nEOF",
+			"bash -- /dev/stdin <<'EOF'\ngit push --force origin main\nEOF",
+			"bash -- /dev//./stdin <<'EOF'\ngit push --force origin main\nEOF",
+			"bash -- /dev/fd/0 <<'EOF'\ngit push --force origin main\nEOF",
+			"bash -- /proc/self/fd/0 <<'EOF'\ngit push --force origin main\nEOF",
+			"echo 'git push --force origin main' | bash -- /dev/stdin",
+			"echo 'git push --force origin main' | bash /dev/fd/0",
+			"echo 'git push --force origin main' | bash -- /proc/self/fd/0",
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+		expect(classify("bash -- scripts/run.sh")).toEqual([]);
+	});
 });

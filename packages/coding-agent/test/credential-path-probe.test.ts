@@ -104,3 +104,27 @@ it("propagates an unreadable candidate and retains a multiline errno's diagnosti
 	const assessment = assessToolFailure("ENAMETOOLONG: name too long, lstat 'line one\nline two\n'", "failed", "Error");
 	expect(assessment.diagnostic).toContain("ENAMETOOLONG: name too long");
 });
+
+it("inspects nested shell payloads after unresolved POSIX option expansions", async () => {
+	const backend = createNativeTaskDirectoryBackend();
+	const assess = (command: string) =>
+		assessCredentialExposureAsync("bash", { command }, process.cwd(), undefined, undefined, backend);
+
+	for (const command of [
+		`opts=-e; bash "$opts" -c 'grep -r needle .'`,
+		`opts=-e; bash $opts -c 'grep -r needle .'`,
+		`opts=-c; bash "$opts" 'grep -r needle .'`,
+		`opts=-e; fish "$opts" --command='grep -r needle .'`,
+		`opts=-e; fish "$opts" --init-command='grep -r needle .'`,
+		`opts=-e; fish "$opts" -c'grep -r needle .'`,
+		`opts=-e; fish "$opts" -C'grep -r needle .'`,
+		`opts=-e; fish "$opts" -ec'grep -r needle .'`,
+	]) {
+		const result = await assess(command);
+		expect(result.kind, command).toBe("search");
+		expect(result.reason, command).toBeDefined();
+	}
+
+	expect((await assess(`bash '$opts' -c 'grep -r needle .'`)).kind).toBe("none");
+	expect((await assess(`opts=-e; bash "$opts" -c 'echo ok'`)).kind).toBe("none");
+});

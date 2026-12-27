@@ -14,7 +14,11 @@ import {
 	dispatchBoundTagRef,
 	TagPublicationIndeterminateError,
 } from "../src/core/objective-execution/delivery-bound-commit.ts";
-import { formatDeliveryRecoveryWarning, provePublishReceipt } from "../src/core/objective-execution/delivery-bundle.ts";
+import {
+	formatDeliveryRecoveryWarning,
+	provePublishReceipt,
+	sanitizeDeliveryFailureText,
+} from "../src/core/objective-execution/delivery-bundle.ts";
 import {
 	type DeliveryExecutionInput,
 	deliveryCandidateIdentityLost,
@@ -24,6 +28,7 @@ import {
 import {
 	type LocalGitDestinationIdentity,
 	readPackageIdentity,
+	sanitizeDeliveryEndpoint,
 	sanitizeDeliveryErrorText,
 	sanitizeDeliveryRegistry,
 } from "../src/core/objective-execution/delivery-intent.ts";
@@ -2207,3 +2212,120 @@ it.each([
 		}
 	},
 );
+
+it("R33 #2 redacts multi-comma SCP credentials through error and failure projection without leaking prefixes", () => {
+	const scp = (u: string, p: string, h: string) => [u, ":", p, "@", h].join("");
+	const cases = [
+		["https://one.invalid/pkg,", scp("user", "alpha,beta:gamma", "host:repo")].join(""),
+		["//one.invalid/pkg,", scp("user", "alpha,beta:gamma", "host:repo")].join(""),
+		scp("user", "alpha,beta,gamma:delta", "host:repo"),
+		["port:80,", scp("user", "alpha,beta:gamma", "host:repo")].join(""),
+	];
+	for (const raw of cases) {
+		const msg = ["push failed ", raw].join("");
+		const cleaned = sanitizeDeliveryErrorText(msg);
+		const projected = sanitizeDeliveryFailureText(new Error(msg));
+		for (const out of [cleaned, projected]) {
+			expect(out).not.toContain("alpha");
+			expect(out).not.toContain("beta");
+			expect(out).not.toContain("gamma");
+			expect(out).not.toContain("delta");
+			expect(out).toContain("host:repo");
+		}
+	}
+	const schemeOut = sanitizeDeliveryEndpoint(cases[0]!);
+	expect(schemeOut).toBe("https://one.invalid/pkg,host:repo");
+	expect(schemeOut).not.toContain("alpha");
+});
+
+it("R33 #9 checks identity first and preserves receipts when publish or deploy getters throw", async () => {
+	const pubCharter = compileExecutionCharter({
+		objectiveId: "r33-publish-getter",
+		initialGrants: { release: { package_publish: true, package_name: "demo-pkg", package_version: "1.0.0" } },
+	});
+	const throwingPubRes = await executeDelivery({
+		charter: pubCharter,
+		candidateUntrackedPaths: [],
+		attributedPaths: [],
+		release: {
+			publish: async () =>
+				({
+					id: "pub-1",
+					packageName: "demo-pkg",
+					get registry(): string {
+						throw new Error("reg_getter_boom");
+					},
+				}) as { id: string; packageName?: string; registry?: string },
+			provePublish: async (publicationId) => ({ publicationId }),
+		},
+	});
+	expect(throwingPubRes.publish).toMatchObject({
+		state: "failed",
+		error: "reg_getter_boom",
+		detail: { publicationId: "pub-1", packageName: "demo-pkg" },
+	});
+
+	let mismatchGetterHit = false;
+	const mismatchReceipt = provePublishReceipt({
+		reportedId: "pub-1",
+		reportedMetadata: { packageName: "demo-pkg" },
+		observation: {
+			publicationId: "pub-other",
+			get registry(): string {
+				mismatchGetterHit = true;
+				throw new Error("should_not_run");
+			},
+		},
+	});
+	expect(mismatchGetterHit).toBe(false);
+	expect(mismatchReceipt).toMatchObject({
+		state: "failed",
+		error: "publish_id_mismatch",
+		detail: { publicationId: "pub-1", packageName: "demo-pkg" },
+	});
+
+	const matchingObsRes = await executeDelivery({
+		charter: pubCharter,
+		candidateUntrackedPaths: [],
+		attributedPaths: [],
+		release: {
+			publish: async () => ({ id: "pub-2", packageName: "demo-pkg" }),
+			provePublish: async (publicationId) => ({
+				publicationId,
+				get registry(): string {
+					throw new Error("obs_reg_boom");
+				},
+			}),
+		},
+	});
+	expect(matchingObsRes.publish).toMatchObject({
+		state: "failed",
+		error: "obs_reg_boom",
+		detail: { publicationId: "pub-2", packageName: "demo-pkg" },
+	});
+
+	const deployCharter = compileExecutionCharter({
+		objectiveId: "r33-deploy-getter",
+		initialGrants: { release: { deploy_targets: ["staging", "prod"] } },
+	});
+	const deployRes = await executeDelivery({
+		charter: deployCharter,
+		candidateUntrackedPaths: [],
+		attributedPaths: [],
+		release: {
+			deploy: async (target) => {
+				if (target === "staging") return { id: "dep-1" };
+				return {
+					get id(): string {
+						throw new Error("dep_id_boom");
+					},
+				} as { id: string };
+			},
+			proveDeploy: async (target) => ({ target, deploymentId: "dep-1" }),
+		},
+	});
+	expect(deployRes.deploy).toEqual([
+		{ state: "proven", detail: { target: "staging", deploymentId: "dep-1" } },
+		{ state: "failed", error: "dep_id_boom", detail: { target: "prod" } },
+	]);
+});

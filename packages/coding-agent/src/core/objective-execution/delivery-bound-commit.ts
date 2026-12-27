@@ -1,6 +1,6 @@
 /** Bound scratch-admin-dir commit, atomic ref publication, and locked real-index sync. */
 import { randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { sanitizeDeliveryErrorText } from "../../kernel/delivery-intent.ts";
 import { resolveAnchoredRealpathSync } from "../../kernel/path-scope.ts";
@@ -38,8 +38,9 @@ import {
 	releaseOwnedLockSync,
 	replaceLockFromFileSync,
 	sha256HookFileSync,
-	writeHookShimSync,
+	type VerifiedHookShimEntry,
 	writeOwnedLockBytesSync,
+	writeVerifiedHookShimsSync,
 } from "./delivery-lock-reflog.ts";
 
 const LOCAL_GIT_TIMEOUT_MS = 30_000;
@@ -640,6 +641,7 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 	assertCommitConfigAndEnvSync(deliveryRoot, realCfg, initialEnvSnap, candidateChanged);
 	mkdirSync(scratchHooksDir);
 	const initialHooksDirId = captureHooksDirIdentitySync(configuredHooksPath);
+	const scratchHooks: VerifiedHookShimEntry[] = [];
 	const initialDirSnap = initialHooksDirId
 		? `dir:${initialHooksDirId.resolvedPath}:${initialHooksDirId.dev}:${initialHooksDirId.ino}`
 		: "dir:absent";
@@ -649,7 +651,7 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 			const verified = inspectVerifiedHookSync(initialHooksDirId, hookName);
 			if (!verified) return `${hookName}:absent`;
 			const { info, live } = verified;
-			const { resolvedPath, dev, ino, mode, sha256 } = live;
+			const { resolvedPath, dev, ino, mode, size, sha256 } = live;
 			if (hookName === "reference-transaction" || hookName === "post-commit") {
 				const snap: AdmittedHookSnapshot = {
 					dirId: initialHooksDirId!,
@@ -667,28 +669,59 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 					admittedPostCommit = snap;
 				}
 			} else {
-				writeHookShimSync(scratchHooksDir, hookName, info.hookPath);
+				scratchHooks.push({
+					hookName,
+					dirId: initialHooksDirId!,
+					hookPath: info.hookPath,
+					resolvedPath,
+					dev,
+					ino,
+					mode,
+					size,
+					sha256,
+				});
 			}
 			return `${hookName}:${resolvedPath}:${dev}:${ino}:${mode}:${sha256}`;
 		}),
 	].join("\0");
+	let hookDriftMarker: string | undefined;
+	if (scratchHooks.length > 0) {
+		const verifierDir = join(directory, "hook-verifier");
+		hookDriftMarker = join(verifierDir, "drift.marker");
+		writeVerifiedHookShimsSync({ scratchHooksDir, verifierDir, markerPath: hookDriftMarker, hooks: scratchHooks });
+	}
 	if (captureBoundHooksSnapSync(configuredHooksPath, BOUND_HOOK_NAMES) !== initialHooksSnap) {
 		throw candidateChanged("commit_hooks_changed");
 	}
-	await git.text(
-		deliveryRoot,
-		["-c", "core.bare=false", "-c", `core.hooksPath=${scratchHooksDir}`, "commit", "-m", message],
-		{
-			signal,
-			env: {
-				...withoutInheritedGitLocation(),
-				GIT_DIR: tmpGitDir,
-				GIT_WORK_TREE: deliveryRoot,
-				GIT_INDEX_FILE: tempIndex,
-				GIT_OBJECT_DIRECTORY: realObjectsDir,
+	try {
+		await git.text(
+			deliveryRoot,
+			["-c", "core.bare=false", "-c", `core.hooksPath=${scratchHooksDir}`, "commit", "-m", message],
+			{
+				signal,
+				env: {
+					...withoutInheritedGitLocation(),
+					GIT_DIR: tmpGitDir,
+					GIT_WORK_TREE: deliveryRoot,
+					GIT_INDEX_FILE: tempIndex,
+					GIT_OBJECT_DIRECTORY: realObjectsDir,
+				},
 			},
-		},
-	);
+		);
+	} catch (error) {
+		if (!signal?.aborted) {
+			let drifted = Boolean(hookDriftMarker && existsSync(hookDriftMarker));
+			if (!drifted) {
+				try {
+					drifted = captureBoundHooksSnapSync(configuredHooksPath, BOUND_HOOK_NAMES) !== initialHooksSnap;
+				} catch {
+					drifted = true;
+				}
+			}
+			if (drifted) throw candidateChanged("commit_hooks_changed");
+		}
+		throw error;
+	}
 	const sha = await git.text(deliveryRoot, ["--git-dir", tmpGitDir, "rev-parse", "HEAD"], {
 		signal,
 		env: { ...withoutInheritedGitLocation(), GIT_OBJECT_DIRECTORY: realObjectsDir },

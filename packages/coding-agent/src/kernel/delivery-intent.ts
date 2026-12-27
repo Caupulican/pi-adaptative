@@ -185,16 +185,23 @@ const SCHEME_URL_TOKEN_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s'"`<>]+/g;
 const SCHEME_REL_SENSITIVE_TOKEN_RE =
 	/(^|[^\w/:\\])(\/\/(?:[^\s/?#'"`<>\\@]+@[^\s'"`<>]+|[^\s/?#'"`<>\\]+(?:\/[^\s?#'"`<>]*)?[?#][^\s'"`<>]*))/g;
 const SCHEME_USERINFO_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/?#]*@/;
-const SCP_USERINFO_RE = /(^|[\s'"`<>([={,;]|::)[^\s:@/\\'"`<>]+:[^\s/\\'"`<>]+@([^\s:/\\'"`<>]+:[^\s'"`<>]+)/g;
+const SCP_USER_SRC = "[^\\s:@/\\\\'\"`<>([={,;\\])}][^\\s:@/\\\\'\"`<>,;]*";
+const SCP_PASS_SRC = "[^\\s/\\\\'\"`<>]+";
+const SCP_HOST_SRC = "[^\\s:@/\\\\'\"`<>\\[\\](),;{}]+:";
+const SCP_USERINFO_RE = new RegExp(
+	`(^|[\\s'"\`<>([={,;]|::)${SCP_USER_SRC}:${SCP_PASS_SRC}@(${SCP_HOST_SRC}[^\\s'"\`<>]+)`,
+	"g",
+);
 const REGISTRY_FORBIDDEN_CHAR_RE = /[\s\\\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
 const SIMPLE_HOST_PORT_RE = /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::\d{1,5})?$/;
 const LIST_SEP_CHAR_RE = /[,;)}\]]/;
 const NEXT_SCHEME_Y = /[[({]*(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|\/\/)/y;
-const NEXT_SCP_Y = /[[({]*[^\s:@/\\'"`<>[\](),;{}]+:[^\s/\\'"`<>[\](),;{}]+@[^\s:/\\'"`<>[\](),;{}]+:/y;
+const NEXT_SCP_Y = new RegExp(`[[({]*${SCP_USER_SRC}:${SCP_PASS_SRC}@${SCP_HOST_SRC}`, "y");
 const TOKEN_SCHEME_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?<=^|[^\w/:\\])\/\//g;
-const SCP_TOKEN_PREFIX_RE = /(?:^|[\s'"`<>([={,;]|::)([^'"`<>([={,;\s]*)$/;
-const COMPLETE_SCP_RE = /^[^\s:@/\\'"`<>]+:[^\s/\\'"`<>]+@[^\s:/\\'"`<>]+:[^\s'"`<>]*$/;
-const SCP_USER_PASS_PREFIX_RE = /^[^\s:@/\\'"`<>]+:[^\s/\\'"`<>]+$/;
+const COMPLETE_SCP_END_RE = new RegExp(
+	`(?:^|[\\s'"\`<>([={,;]|::)${SCP_USER_SRC}:${SCP_PASS_SRC}@${SCP_HOST_SRC}[^\\s'"\`<>]*$`,
+);
+const INCOMPLETE_SCP_END_RE = new RegExp(`(?:^|[\\s'"\`<>([={,;]|::)${SCP_USER_SRC}:${SCP_PASS_SRC}$`);
 
 function isValidRawHostPort(authority: string): boolean {
 	if (!authority || authority.includes("@") || !SIMPLE_HOST_PORT_RE.test(authority)) return false;
@@ -288,8 +295,11 @@ function sanitizeSchemeUrl(endpoint: string): string {
 	const authorityEnd = schemeEnd >= 0 ? cleaned.indexOf("/", schemeEnd + 3) : -1;
 	if (authorityEnd >= 0) {
 		const tail = cleaned.slice(authorityEnd);
-		if (/:\/\//.test(tail) || /\/\/[^\s/@]*@/.test(tail))
-			cleaned = `${cleaned.slice(0, authorityEnd)}${sanitizeErrorFragment(tail)}`;
+		SCP_USERINFO_RE.lastIndex = 0;
+		const hasScp = SCP_USERINFO_RE.test(tail);
+		SCP_USERINFO_RE.lastIndex = 0;
+		if (/:\/\//.test(tail) || /\/\/[^\s/@]*@/.test(tail) || hasScp)
+			cleaned = `${cleaned.slice(0, authorityEnd)}${sanitizeUrlListText(tail)}`;
 	}
 	return !hadTrailingSlash && cleaned.endsWith("/") ? cleaned.slice(0, -1) : cleaned;
 }
@@ -390,13 +400,7 @@ function sanitizeUrlListText(text: string): string {
 		} else if (nextIsScheme) {
 			shouldSplit = true;
 		} else if (nextIsScp) {
-			const scpMatch = SCP_TOKEN_PREFIX_RE.exec(token);
-			const scpCandidate = scpMatch ? scpMatch[1]! : token;
-			if (scpCandidate.includes("@")) {
-				shouldSplit = COMPLETE_SCP_RE.test(scpCandidate);
-			} else if (!SCP_USER_PASS_PREFIX_RE.test(scpCandidate)) {
-				shouldSplit = true;
-			}
+			shouldSplit = COMPLETE_SCP_END_RE.test(token) || !INCOMPLETE_SCP_END_RE.test(token);
 		}
 
 		if (shouldSplit) {

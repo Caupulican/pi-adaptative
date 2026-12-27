@@ -1560,6 +1560,8 @@ export class DefaultPackageManager implements PackageManager {
 	): void {
 		const activeProfileNames = this.settingsManager.getActiveResourceProfileNames();
 		const profileNames = activeProfileNames.length > 0 ? activeProfileNames : undefined;
+		const globalActiveProfileNames = this.settingsManager.getActiveResourceProfileNames({ ignoreProject: true });
+		const globalProfileNames = globalActiveProfileNames.length > 0 ? globalActiveProfileNames : undefined;
 		const projectTrusted = this.settingsManager.isProjectTrusted();
 		const allowProjectContent = projectTrusted && this.settingsManager.areProjectInstructionsEnabled();
 		const projectBoundary = {
@@ -1580,7 +1582,7 @@ export class DefaultPackageManager implements PackageManager {
 		const trustOnlyScanOptions: ResourceProfileLookupOptions = { discoveredDefinitions: trustAdd };
 		const globalScanOptions: ResourceProfileLookupOptions = { discoveredDefinitions: globalAdd, ignoreProject: true };
 		const extAuthority = hasProfileExtensionImportAuthority(this.settingsManager);
-		const globalExtAuthority = this.settingsManager.getActiveResourceProfileNames({ ignoreProject: true }).length > 0;
+		const globalExtAuthority = globalActiveProfileNames.length > 0;
 		for (const resourceType of activeTypes) {
 			if (resourceType === "themes") continue;
 			const target = accumulator[resourceType];
@@ -1592,46 +1594,37 @@ export class DefaultPackageManager implements PackageManager {
 				const canonical = canonicalizePath(resolve(path));
 				if (seenCanonical.has(canonical)) continue;
 				seenCanonical.add(canonical);
-				const isAllowed = (opts: ResourceProfileLookupOptions, auth: boolean, p = path) =>
-					(resourceType !== "extensions" || auth) && this.isResourceAllowedByProfile(resourceType, p, entry, opts);
-				if (!entry.enabled || !isAllowed(scanOptions, extAuthority)) continue;
+				if (!entry.enabled) continue;
 				const extDenied = (p: string) =>
 					resourceType === "extensions" && getExtensionAdmissionDenial?.(p, entry.metadata.scope) !== undefined;
 				if (extDenied(path) || (canonical !== path && extDenied(canonical))) continue;
-				if (!allowProjectContent && isProjectInstructionDenied(path, projectBoundary)) continue;
 				const scanPath = this.getResourceProfileScanPath(resourceType, path);
-				if (!scanPath || (scanPath !== path && !isAllowed(scanOptions, extAuthority, scanPath))) continue;
-				if (scanPath !== path && scanPath !== canonical && extDenied(scanPath)) continue;
-				if (!allowProjectContent && isProjectInstructionDenied(scanPath, projectBoundary)) continue;
-				const globalAllowed =
-					isAllowed(globalScanOptions, globalExtAuthority) &&
-					(scanPath === path || isAllowed(globalScanOptions, globalExtAuthority, scanPath));
+				if (!scanPath || (scanPath !== path && scanPath !== canonical && extDenied(scanPath))) continue;
+				const isAllowed = (opts: ResourceProfileLookupOptions, auth: boolean, p = path) =>
+					(resourceType !== "extensions" || auth) && this.isResourceAllowedByProfile(resourceType, p, entry, opts);
+				const ok = (opts: ResourceProfileLookupOptions, auth: boolean) =>
+					isAllowed(opts, auth) && (scanPath === path || isAllowed(opts, auth, scanPath));
 				const isProjectFile =
 					entry.metadata.scope === "project" ||
 					isProjectInstructionDenied(path, projectBoundary) ||
 					isProjectInstructionDenied(scanPath, projectBoundary);
-				const trustOnlyAllowed =
-					!isProjectFile &&
-					!globalAllowed &&
-					projectTrusted &&
-					isAllowed(trustOnlyScanOptions, extAuthority) &&
-					(scanPath === path || isAllowed(trustOnlyScanOptions, extAuthority, scanPath));
-				const bucket =
-					isProjectFile || (!globalAllowed && !trustOnlyAllowed)
-						? projectProfiles
-						: globalAllowed
-							? globalProfiles
-							: projectTrustProfiles;
+				const globalAllowed = !isProjectFile && ok(globalScanOptions, globalExtAuthority);
+				const trustOnlyAllowed = !isProjectFile && projectTrusted && ok(trustOnlyScanOptions, extAuthority);
+				const projectAllowed = allowProjectContent && ok(scanOptions, extAuthority);
+				if (!globalAllowed && !trustOnlyAllowed && !projectAllowed) continue;
 				try {
 					if (statSync(scanPath).size > MAX_RESOURCE_PROFILE_SCAN_BYTES) continue;
-					collectResourceProfileBlocks(readFileSync(scanPath, "utf-8"), profileNames, bucket);
+					const raw = readFileSync(scanPath, "utf-8");
+					if (globalAllowed) collectResourceProfileBlocks(raw, globalProfileNames, globalProfiles);
+					if (trustOnlyAllowed) collectResourceProfileBlocks(raw, profileNames, projectTrustProfiles);
+					if (projectAllowed) collectResourceProfileBlocks(raw, profileNames, projectProfiles);
 				} catch {}
 			}
 		}
 		this.settingsManager.replaceDiscoveredResourceProfileDefinitions(
 			merge(globalProfiles, additionalDiscoveredProfiles),
-			allowProjectContent ? merge(projectProfiles, additionalProjectDiscoveredProfiles) : {},
-			projectTrusted ? merge(projectTrustProfiles, additionalProjectTrustDiscoveredProfiles) : {},
+			allowProjectContent ? merge(projectProfiles, mergedAdd) : undefined,
+			projectTrusted ? merge(projectTrustProfiles, trustAdd) : undefined,
 		);
 	}
 	private applyResourceProfileFilters(accumulator: ResourceAccumulator): void {

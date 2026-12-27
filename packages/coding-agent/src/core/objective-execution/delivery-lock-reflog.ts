@@ -612,6 +612,7 @@ export function sha256HookFileSync(hookPath: string): {
 	readonly dev: bigint;
 	readonly ino: bigint;
 	readonly mode: number;
+	readonly size: bigint;
 	readonly sha256: string;
 } {
 	let fd: number | undefined;
@@ -650,7 +651,7 @@ export function sha256HookFileSync(hookPath: string): {
 		) {
 			throw new Error("hook_resolution_unsafe");
 		}
-		return { resolvedPath, dev: fst.dev, ino: fst.ino, mode: Number(fst.mode), sha256 };
+		return { resolvedPath, dev: fst.dev, ino: fst.ino, mode: Number(fst.mode), size: fst.size, sha256 };
 	} catch (error) {
 		if (error instanceof Error && error.message === "hook_resolution_unsafe") throw error;
 		throw new Error("hook_resolution_unsafe", { cause: error });
@@ -659,11 +660,88 @@ export function sha256HookFileSync(hookPath: string): {
 	}
 }
 
-export function writeHookShimSync(dir: string, hookName: string, targetPath: string): void {
-	const shimPath = join(dir, hookName);
-	const execTarget = process.platform === "win32" ? targetPath.replace(/\\/g, "/") : targetPath;
-	writeFileSync(shimPath, `#!/bin/sh\nexec '${execTarget.replace(/'/g, "'\\''")}' "$@"\n`, "utf8");
-	if (process.platform !== "win32") chmodSync(shimPath, 0o755);
+export interface VerifiedHookShimEntry {
+	readonly hookName: string;
+	readonly dirId: PinnedHooksDirIdentity;
+	readonly hookPath: string;
+	readonly resolvedPath: string;
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly mode: number;
+	readonly size: bigint;
+	readonly sha256: string;
+}
+
+const shQuote = (v: string) => `'${(process.platform === "win32" ? v.replace(/\\/g, "/") : v).replace(/'/g, "'\\''")}'`;
+
+const VERIFY_HOOK_SCRIPT = `import { createHash } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from "node:fs";
+const [manifestPath, hookName] = process.argv.slice(2);
+let markerPath, fd;
+const fail = () => {
+	if (fd !== undefined) { try { closeSync(fd); } catch {} fd = undefined; }
+	if (markerPath) { try { writeFileSync(markerPath, "commit_hooks_changed\\n", "utf8"); } catch {} }
+	process.stderr.write("commit_hooks_changed\\n");
+	process.exit(1);
+};
+try {
+	const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+	markerPath = manifest.markerPath;
+	const e = manifest.hooks?.[hookName];
+	if (!e) fail();
+	const dirReal = realpathSync.native(e.dirPath), dirSt = statSync(dirReal, { bigint: true });
+	if (dirReal !== e.dirPath || !dirSt.isDirectory() || String(dirSt.dev) !== e.dirDev || String(dirSt.ino) !== e.dirIno) fail();
+	const preLst = lstatSync(e.hookPath, { bigint: true });
+	if (!e.wasSymlink && preLst.isSymbolicLink()) fail();
+	const preSt = statSync(e.hookPath, { bigint: true }), resolved = realpathSync.native(e.hookPath);
+	if (!preSt.isFile() || resolved !== e.resolvedPath || String(preSt.dev) !== e.dev || String(preSt.ino) !== e.ino || Number(preSt.mode) !== e.mode || String(preSt.size) !== e.size) fail();
+	fd = openSync(e.wasSymlink ? resolved : e.hookPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+	const fst = fstatSync(fd, { bigint: true });
+	if (!fst.isFile() || String(fst.dev) !== e.dev || String(fst.ino) !== e.ino || Number(fst.mode) !== e.mode || String(fst.size) !== e.size) fail();
+	const hash = createHash("sha256"), buf = Buffer.allocUnsafe(65536);
+	for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0; ) hash.update(n === buf.length ? buf : buf.subarray(0, n));
+	const postFst = fstatSync(fd, { bigint: true }), postLst = lstatSync(e.hookPath, { bigint: true }), postSt = statSync(e.hookPath, { bigint: true }), postReal = realpathSync.native(e.hookPath);
+	if ((!e.wasSymlink && postLst.isSymbolicLink()) || postReal !== resolved || !postFst.isFile() || postFst.dev !== fst.dev || postFst.ino !== fst.ino || postFst.mode !== fst.mode || postFst.size !== fst.size || postFst.mtimeNs !== fst.mtimeNs || postFst.ctimeNs !== fst.ctimeNs || !postSt.isFile() || postSt.dev !== fst.dev || postSt.ino !== fst.ino || postSt.mode !== fst.mode || postSt.size !== fst.size) fail();
+	if (hash.digest("hex") !== e.sha256) fail();
+} catch { fail(); } finally { if (fd !== undefined) { try { closeSync(fd); } catch {} } }
+`;
+
+export function writeVerifiedHookShimsSync(input: {
+	readonly scratchHooksDir: string;
+	readonly verifierDir: string;
+	readonly markerPath: string;
+	readonly hooks: readonly VerifiedHookShimEntry[];
+}): void {
+	const { scratchHooksDir, verifierDir, markerPath, hooks } = input;
+	mkdirSync(verifierDir, { recursive: true });
+	const manifestPath = join(verifierDir, "hooks-manifest.json");
+	const verifyScript = join(verifierDir, "verify-hook.mjs");
+	const manifestHooks = Object.fromEntries(
+		hooks.map((h) => [
+			h.hookName,
+			{
+				dirPath: h.dirId.resolvedPath,
+				dirDev: String(h.dirId.dev),
+				dirIno: String(h.dirId.ino),
+				hookPath: h.hookPath,
+				resolvedPath: h.resolvedPath,
+				wasSymlink: lstatSync(h.hookPath).isSymbolicLink(),
+				dev: String(h.dev),
+				ino: String(h.ino),
+				mode: h.mode,
+				size: String(h.size),
+				sha256: h.sha256,
+			},
+		]),
+	);
+	writeFileSync(manifestPath, JSON.stringify({ markerPath, hooks: manifestHooks }), "utf8");
+	writeFileSync(verifyScript, VERIFY_HOOK_SCRIPT, "utf8");
+	for (const h of hooks) {
+		const shimPath = join(scratchHooksDir, h.hookName);
+		const body = `#!/bin/sh\nNODE_OPTIONS= ${shQuote(process.execPath)} ${shQuote(verifyScript)} ${shQuote(manifestPath)} ${shQuote(h.hookName)} || exit 1\nexec ${shQuote(h.hookPath)} "$@"\n`;
+		writeFileSync(shimPath, body, "utf8");
+		if (process.platform !== "win32") chmodSync(shimPath, 0o755);
+	}
 }
 
 export function inspectVerifiedHookSync(dirId: PinnedHooksDirIdentity | undefined, hookName: string) {

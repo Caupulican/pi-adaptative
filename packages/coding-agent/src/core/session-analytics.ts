@@ -173,7 +173,6 @@ export class SessionAnalytics {
 	};
 	private _rawSpawnedReports?: { entryCount: number; entries: Map<string, string> };
 	private readonly compaction = new LatestCompactionEntryScan();
-
 	private readonly deps: SessionAnalyticsDeps;
 	private readonly accountingHistory: SessionAccountingHistory;
 	private usageLedgerHandle: SqliteStoreHandle | undefined;
@@ -181,7 +180,6 @@ export class SessionAnalytics {
 	private usageLedgerUnavailable = false;
 	/** The metered part of each background share `getSpawnedMeteredUsd` read, fixed at its first reading, per session. */
 	private _fixedBackgroundMetered: { readonly sessionId: string; readonly byShare: Map<string, number> } | undefined;
-
 	constructor(deps: SessionAnalyticsDeps) {
 		this.deps = deps;
 		this.accountingHistory = new SessionAccountingHistory({
@@ -202,7 +200,6 @@ export class SessionAnalytics {
 			},
 		});
 	}
-
 	private ensureUsageLedger(): SessionUsageLedger | undefined {
 		if (this.usageLedger) return this.usageLedger;
 		if (this.usageLedgerUnavailable) return undefined;
@@ -222,12 +219,10 @@ export class SessionAnalytics {
 			return undefined;
 		}
 	}
-
 	private getAccountingEntries(): readonly SessionEntry[] {
 		this.getAccountingSession();
 		return this.accountingHistory.entries();
 	}
-
 	/** Resolves once the accounting history's load in flight, if any, has finished and released the session file. */
 	dispose(): Promise<void> {
 		return this.accountingHistory.close().finally(() => {
@@ -237,7 +232,6 @@ export class SessionAnalytics {
 			this.usageLedger = undefined;
 		});
 	}
-
 	getSessionStats(): SessionStats {
 		let userMessages = 0;
 		let assistantMessages = 0;
@@ -247,7 +241,6 @@ export class SessionAnalytics {
 		const usage = createEmptyUsage();
 		// Explicit root tool and maintenance charges replace their inline usage; each receipt counts once.
 		const toolReportIds = new Set<string>();
-
 		for (const entry of this.getAccountingEntries()) {
 			const entryUsage = directSessionUsage(entry, toolReportIds);
 			if (entryUsage) addUsage(usage, entryUsage);
@@ -264,7 +257,6 @@ export class SessionAnalytics {
 				toolCalls += assistantMsg.content.filter((c) => c.type === "toolCall").length;
 			}
 		}
-
 		const toolArgumentValidation = this.deps.getToolArgumentValidationStats();
 		const compactionGates = this.getCompactionGateStats();
 		const sessionId = this.deps.getSessionManager().getSessionId();
@@ -274,7 +266,6 @@ export class SessionAnalytics {
 		} catch {
 			// A missing or busy diagnostics ledger cannot invalidate recorded usage.
 		}
-
 		return {
 			sessionFile: this.deps.getSessionManager().getSessionFile(),
 			sessionId,
@@ -297,7 +288,6 @@ export class SessionAnalytics {
 			compactionGates,
 		};
 	}
-
 	getCompactionGateStats(): SessionStats["compactionGates"] {
 		let gateFailures = 0;
 		let deterministicGapFills = 0;
@@ -341,7 +331,6 @@ export class SessionAnalytics {
 		}
 		return { gateFailures, deterministicGapFills, compactionsWithGateFailures, checks: Object.fromEntries(checks) };
 	}
-
 	/** Cumulative usage (full breakdown) for this session's entire spawn subtree: its own direct assistant, tool and summary charges PLUS every `spawned_usage` report it has rolled up. Single source of truth for "how much did this session and everything it spawned spend" — used by print-mode to emit a child's total so a spawner can roll it up via {@link addSpawnedUsage}. Including the `spawned_usage` reports is what keeps the single-hop invariant intact: a child that itself spawned grandchildren must report own + sub-usage in one number, or the parent silently under-counts the grandchildren. */
 	getCumulativeUsage(): Usage {
 		const pending = this.deps.getPendingSemanticUsage();
@@ -351,7 +340,6 @@ export class SessionAnalytics {
 			pending.overflow?.usage,
 		);
 	}
-
 	/** The cumulative usage the session's ledger holds (`getCumulativeUsage` without the paid System One usage not recorded yet): what a charge of the session's spend reads, so it covers recorded usage only. Until the historical accounting has loaded, or when its load failed, it may read less than the session spent: `settled` says it is all of it. With `metered`, the reading carries the cost and metered part of the shares the entries after `metered.afterEntryId` hold (`sharesPastEntry`), read from the same records: a charge fixes each share's metered part once, when it first counts. With `recordedBy`, it carries the usage the entries recorded by then hold (`usageRecordedBy`). */
 	getDurableCumulativeUsage(
 		metered?: {
@@ -372,7 +360,6 @@ export class SessionAnalytics {
 			...(recordedBy !== undefined ? { recordedBy: usageRecordedBy(entries, recordedBy) } : {}),
 		};
 	}
-
 	/**
 	 * Record usage spent by a spawned/subagent session so the footer can roll it into the
 	 * displayed cost. Persisted as a `CustomEntry` (`customType: "spawned_usage"`, Model A) so
@@ -412,7 +399,6 @@ export class SessionAnalytics {
 		this.deps.onDailyUsageUpdated?.();
 		return entryId;
 	}
-
 	/** Deliver an immutable outbox receipt through the existing spawned-usage ledger. Only a matching record read back from the owning parent's file permits the sender to discard its receipt. New sessions buffer entries before their first assistant; successful append alone is insufficient. */
 	createSpawnedUsageReceiptPort(isCurrent: () => boolean): {
 		isCurrent(): boolean;
@@ -426,7 +412,6 @@ export class SessionAnalytics {
 			},
 		};
 	}
-
 	private getAccountingSession() {
 		const sessionManager = this.deps.getSessionManager();
 		const entryCount = sessionManager.getEntryCount?.() ?? sessionManager.getEntries().length;
@@ -453,7 +438,6 @@ export class SessionAnalytics {
 		this._accountingSession = { ...captureSessionBinding(sessionManager), entryCount, lastEntry: tail };
 		return this._accountingSession;
 	}
-
 	/** The entry that first recorded each spawned report id in the session's own transcript. Physical append idempotency must not consult recovered or virtual accounting rows. */
 	private getRawSpawnedReportEntries(): ReadonlyMap<string, string> {
 		const { session, entryCount: count } = this.getAccountingSession();
@@ -467,7 +451,6 @@ export class SessionAnalytics {
 		this._rawSpawnedReports = index;
 		return index.entries;
 	}
-
 	private getCurrentSessionCostTotals(): CurrentSessionCostAccumulator {
 		const { session: sessionManager, entryCount } = this.getAccountingSession();
 		const entries = this.accountingHistory.entries();
@@ -505,7 +488,6 @@ export class SessionAnalytics {
 		}
 		return cache.accumulator;
 	}
-
 	/** Aggregate all recorded spawned-usage reports (see {@link addSpawnedUsage}). The append-ordered accumulator processes only new entries, so repeated turns do not rescan the full session. */
 	getSpawnedUsage(): SpawnedUsageTotals {
 		// The same pending projection as CURRENT: background spend /context reads is never below it (the cost guard reads its
@@ -514,7 +496,6 @@ export class SessionAnalytics {
 		const totals = projectPendingSemanticCost(this.getCurrentSessionCostTotals(), pending.reports, pending.overflow);
 		return { cost: totals.subagentCost, reports: totals.subagentReports };
 	}
-
 	/** The metered (API) part of the background spend {@link getSpawnedUsage} totals (spawned reports, usage receipts, history summaries and their journal's overflow, held reports included), in dollars, read share by share as every dollar ceiling reads spend (`meteredUsageShare`): `billing` the models' billing, `workers` the session's worker attempts. Each share's metered part is fixed at its first reading in this process (`usageShareKey`), so a share is never read again under the models and billing of a later reading (a subscription logged in or out): the guard's turn baseline and its later readings differ by the shares new since. The journal's overflow, which names no share, is read as it is. */
 	getSpawnedMeteredUsd(
 		billing: SpendBilling,
@@ -549,7 +530,6 @@ export class SessionAnalytics {
 			pending.overflow?.usage,
 		);
 	}
-
 	getCostSummary(now = new Date()): SessionCostSummary {
 		const { entryCount } = this.getAccountingSession();
 		const window = getLocalDayWindow(now);
@@ -589,7 +569,6 @@ export class SessionAnalytics {
 		};
 		return summary;
 	}
-
 	getTaskAndModelMetrics(
 		options: {
 			goalState?: TaskMetricsGoalInput;
@@ -655,7 +634,6 @@ export class SessionAnalytics {
 		};
 		return summary;
 	}
-
 	getDailyUsageTotals(now = new Date()): DailyUsageTotals {
 		const binding = this.getAccountingSession();
 		const { session: sessionManager, sessionFile } = binding;
@@ -723,14 +701,11 @@ export class SessionAnalytics {
 						this.deps.onDailyUsageUpdated?.();
 				});
 		}
-
 		return totals;
 	}
-
 	getDailyUsageBreakdown(formatLabel?: (label: string) => string, now = new Date()): string {
 		return formatDailyUsageBreakdown(this.getDailyUsageTotals(now), formatLabel);
 	}
-
 	/** Spend and proactive wakes inside `window` across the sessions the daily totals cover, counting this session's held paid receipts its ledger does not carry yet. Uncached: an admission decision reads current evidence, and the aggregator's per-file cache keeps the rescan of unchanged files cheap. */
 	aggregateUsageWindow(window: DailyUsageWindow): Promise<DailyUsageTotals> {
 		const { session: sessionManager, sessionFile } = this.getAccountingSession();
@@ -746,20 +721,16 @@ export class SessionAnalytics {
 			this.ensureUsageLedger(),
 		);
 	}
-
 	private _contextUsageCache?: {
 		messages: readonly AgentMessage[];
 		revision: number;
 		estimate: ReturnType<typeof estimateContextTokens>;
 	};
-
 	getContextUsage(): ContextUsage | undefined {
 		const model = this.deps.getModel();
 		if (!model) return undefined;
-
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return undefined;
-
 		// After compaction, the last assistant usage reflects pre-compaction context size.
 		// Walk backward only to the nearest compaction instead of rebuilding the whole branch on
 		// every footer invalidation; the distance is bounded by the live post-compaction context.
@@ -767,7 +738,6 @@ export class SessionAnalytics {
 		if (checkpoint && !(usage && calculateContextTokens(usage) > 0)) {
 			return { tokens: null, contextWindow, percent: null };
 		}
-
 		const messages = this.deps.getMessages();
 		const revision = messageRevision(messages);
 		const cached = this._contextUsageCache;
@@ -776,7 +746,6 @@ export class SessionAnalytics {
 				? cached.estimate
 				: estimateContextTokens(messages);
 		this._contextUsageCache = revision === undefined ? undefined : { messages, revision, estimate };
-
 		// Under ICM a turn's requests carry only that turn after its chat view: usage recorded before the turn start
 		// measured an earlier turn's request, so until this turn's first response the size is unknown, as after compaction.
 		const turnStart = this.deps.getContinuousChatTurnStartIndex?.(messages);
@@ -784,14 +753,12 @@ export class SessionAnalytics {
 			return { tokens: null, contextWindow, percent: null };
 		}
 		const percent = (estimate.tokens / contextWindow) * 100;
-
 		return {
 			tokens: estimate.tokens,
 			contextWindow,
 			percent,
 		};
 	}
-
 	/**
 	 * Export session to HTML.
 	 * @param outputPath Optional output path (defaults to session directory)
@@ -800,14 +767,12 @@ export class SessionAnalytics {
 	async exportToHtml(outputPath?: string): Promise<string> {
 		const sessionManager = this.deps.getSessionManager();
 		const themeName = this.deps.getSettingsManager().getTheme();
-
 		// Create tool renderer if we have an extension runner (for custom tool HTML rendering)
 		const toolRenderer: ToolHtmlRenderer = createToolHtmlRenderer({
 			getToolDefinition: (name) => this.deps.getToolDefinition(name),
 			theme,
 			cwd: sessionManager.getCwd(),
 		});
-
 		return await exportSessionToHtml(sessionManager, this.deps.getState(), {
 			outputPath,
 			themeName,
@@ -815,7 +780,6 @@ export class SessionAnalytics {
 			agentDir: this.deps.getAgentDir(),
 		});
 	}
-
 	/**
 	 * Export the current session branch to a JSONL file.
 	 * Writes the session header followed by all entries on the current branch path.
@@ -836,7 +800,6 @@ export class SessionAnalytics {
 			timestamp: new Date().toISOString(),
 			cwd: sessionManager.getCwd(),
 		};
-
 		const branchEntries = sessionManager.getBranch();
 		function* linearizedEntries(): Generator<SessionHeader | SessionEntry> {
 			yield header;
@@ -849,7 +812,6 @@ export class SessionAnalytics {
 		writeJsonLinesSync(filePath, linearizedEntries());
 		return filePath;
 	}
-
 	/**
 	 * Get text content of last assistant message.
 	 * Useful for /copy command.

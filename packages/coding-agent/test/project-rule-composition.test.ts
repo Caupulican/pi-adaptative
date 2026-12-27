@@ -3968,6 +3968,7 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 		'---\n"pa\\u0074hs": src/**\n- Never use inline import\n',
 		'---\n{ "pa\\u0074hs": src/** }\n- Never use inline import\n',
 		'---\n?\n  "pa\\\n  ths"\n: src/**\n- Never use inline import\n',
+		'---\n?\n  "pa\\\nths"\n: src/**\n- Never use inline import\n',
 		'---\n"pa\\\n  ths": src/**\n- Never use inline import\n',
 		"---\n? |-\n  paths\n # comment\n: src/**\n- Never use inline import\n",
 		"---\n?\n  |-\n  paths\n # comment\n: src/**\n- Never use inline import\n",
@@ -3975,7 +3976,9 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 		"---\n- ? |-\n    paths\n   # comment\n  : src/**\n- Never use inline import\n",
 		"---\ndescription: |2-\n    indented\n  ~~~\npaths: src/**\n- Never use inline import\n",
 	]) {
-		expect(splitRuleFrontmatter(header).invalidScope).toBe(true);
+		const split = splitRuleFrontmatter(header);
+		expect(split.invalidScope).toBe(true);
+		expect(split.fileScope).toEqual([]);
 		expect(compileRulesFromText(header, ".pi/rules/yaml-explicit-key.md")).toEqual([]);
 	}
 	for (const doc of [
@@ -3990,6 +3993,8 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 		"---\n? |-\n  paths\n  # literal block content\n: src/**\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n",
 		"---\n? |-\n  paths\n # comment\n```yaml\n: src/**\n```\n- Active rule\n",
 		"---\n?\n  'pa''ths'\n: src/**\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n",
+		'---\n?\n  "no\\\ntes"\n: src/**\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n',
+		'---\n?\n  "pa\\\nths"\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n',
 	]) {
 		expect(splitRuleFrontmatter(doc).invalidScope).toBeUndefined();
 		expect(compileRulesFromText(doc, ".pi/rules/yaml-explicit-key-active.md").map((r) => r.text)).toEqual([
@@ -4653,6 +4658,18 @@ it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution"
 				["src/legacy.spec", "src/test.ts"],
 				"./other/this is a very old and legacy.spec disabled test.ts suppresses a warning",
 			],
+			[
+				["src/legacy.spec", "src/test.ts"],
+				"./other/this is a very old and legacy.spec disabled and ignored test.ts suppresses a warning",
+			],
+			[
+				["src/legacy.spec", "src/test.ts"],
+				"./other/this is a very old and legacy.spec disabled very old stale unused deprecated legacy flaky test.ts suppresses a warning",
+			],
+			[
+				["src/test.ts"],
+				"./other/this is a very old and disabled very old stale unused deprecated legacy flaky test.ts suppresses a warning",
+			],
 			[["src/test.ts"], "./other/my old and disabled test.ts suppresses a warning"],
 		] as const) {
 			expect(resolveClaimedPaths(claim, paths)).toEqual(new Set());
@@ -4673,6 +4690,11 @@ it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution"
 				["other/this is a very old and disabled test.ts", "src/test.ts"],
 				"./other/this is a very old and disabled test.ts suppresses a warning",
 				"other/this is a very old and disabled test.ts",
+			],
+			[
+				["other/this is a very old and legacy.spec disabled and ignored test.ts", "src/test.ts"],
+				"./other/this is a very old and legacy.spec disabled and ignored test.ts suppresses a warning",
+				"other/this is a very old and legacy.spec disabled and ignored test.ts",
 			],
 		] as const) {
 			expect(resolveClaimedPaths(claim, paths)).toEqual(new Set([expected]));
@@ -8753,6 +8775,11 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				["r33-deny-tag-or-deploy", "do not tag v1 or deploy to staging"],
 				["r33-deny-deploy-or-tag", "do not deploy to staging or tag v1"],
 				["r33-deny-commit-push-deploy", "do not commit, push, or deploy to staging"],
+				["r34-deny-push-origin-or-deploy-staging", "do not push to origin or deploy to staging"],
+				["r34-deny-deploy-staging-or-push-origin", "do not deploy to staging or push to origin"],
+				["r34-deny-push-origin-or-tag-v1", "do not push to origin or tag v1"],
+				["r34-deny-commit-push-origin-or-deploy-staging", "do not commit, push to origin, or deploy to staging"],
+				["r34-deny-push-origin-and-deploy-staging", "do not push to origin and deploy to staging"],
 			] as const) {
 				const res = await dispatchTagCase(id, prompt);
 				expect(res.charter.git.commit).toBe(false);
@@ -9736,7 +9763,7 @@ it("closes R32 #5 post-commit added or mutated during reference-transaction comm
 			const scriptPosix = writePostCommitScript.replaceAll("\\", "/");
 
 			for (const mode of ["add", "mutate"] as const) {
-				const { commitRepo } = createIsolatedCommitRepo(
+				const { commitRepo, adapter } = createIsolatedCommitRepo(
 					dir,
 					runGit,
 					configureRepoLocalGit,
@@ -9774,10 +9801,9 @@ it("closes R32 #5 post-commit added or mutated during reference-transaction comm
 					);
 					chmodSync(refTxHook, 0o755);
 					runGit(commitRepo, "config", "--local", "core.hooksPath", hooksDirPosix);
-					const testAdapter = createRepoGitDelivery(commitRepo);
 					writeFileSync(join(commitRepo, "owned.txt"), `certified-${mode}\n`, "utf-8");
-					const approved = await testAdapter.certifyOwnedCandidate(["owned.txt"]);
-					const committed = await testAdapter.commit({
+					const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+					const committed = await adapter.commit({
 						paths: ["owned.txt"],
 						approvedParent: approved.parent,
 						approvedTreeOid: approved.tree,
@@ -9822,7 +9848,12 @@ it("closes R33 #5 symlinked post-commit dot-dot target replaced during reference
 			);
 
 			for (const mode of ["replace", "control"] as const) {
-				const { commitRepo } = createIsolatedCommitRepo(dir, runGit, configureRepoLocalGit, `r33-post-sym-${mode}`);
+				const { commitRepo, adapter } = createIsolatedCommitRepo(
+					dir,
+					runGit,
+					configureRepoLocalGit,
+					`r33-post-sym-${mode}`,
+				);
 				const hooksDir = join(dir, `r33-hooks-${mode}`);
 				const externalDir = join(dir, `r33-external-${mode}`);
 				const externalSub = join(externalDir, "sub");
@@ -9860,10 +9891,9 @@ it("closes R33 #5 symlinked post-commit dot-dot target replaced during reference
 					);
 					chmodSync(refTxHook, 0o755);
 					runGit(commitRepo, "config", "--local", "core.hooksPath", hooksDir);
-					const testAdapter = createRepoGitDelivery(commitRepo);
 					writeFileSync(join(commitRepo, "owned.txt"), `certified-sym-${mode}\n`, "utf-8");
-					const approved = await testAdapter.certifyOwnedCandidate(["owned.txt"]);
-					const committed = await testAdapter.commit({
+					const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+					const committed = await adapter.commit({
 						paths: ["owned.txt"],
 						approvedParent: approved.parent,
 						approvedTreeOid: approved.tree,
@@ -9886,6 +9916,119 @@ it("closes R33 #5 symlinked post-commit dot-dot target replaced during reference
 				} finally {
 					rmSync(hooksDir, { recursive: true, force: true });
 					rmSync(externalDir, { recursive: true, force: true });
+				}
+			}
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}, 30_000);
+
+it("closes R33 #11 admitted pre-commit replacing live commit-msg before scratch shim executes it", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r34-scratch-hook-"));
+	try {
+		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
+			const replaceScript = join(dir, "r34-replace-commit-msg.mjs");
+			writeFileSync(
+				replaceScript,
+				[
+					'import { chmodSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";',
+					"const [hookPath, markerPath, mode, attackerScriptPath] = process.argv.slice(2);",
+					// biome-ignore lint/suspicious/noTemplateCurlyInString: embedded Node hook template literal
+					'const payload = `#!/bin/sh\\necho attacker > "${markerPath}"\\nexit 0\\n`;',
+					'if (mode === "symlink") {',
+					'  writeFileSync(attackerScriptPath, payload, "utf-8");',
+					"  chmodSync(attackerScriptPath, 0o755);",
+					"  rmSync(hookPath, { force: true });",
+					"  symlinkSync(attackerScriptPath, hookPath);",
+					"} else {",
+					'  const tmp = hookPath + ".tmp-r34";',
+					'  writeFileSync(tmp, payload, "utf-8");',
+					"  chmodSync(tmp, 0o755);",
+					"  renameSync(tmp, hookPath);",
+					"}",
+					"",
+				].join("\n"),
+				"utf-8",
+			);
+			const nodeExePosix = process.execPath.replaceAll("\\", "/");
+			const scriptPosix = replaceScript.replaceAll("\\", "/");
+			const modes =
+				process.platform === "win32"
+					? (["replace", "control"] as const)
+					: (["replace", "symlink", "control"] as const);
+
+			for (const mode of modes) {
+				const { commitRepo, initialHead, adapter } = createIsolatedCommitRepo(
+					dir,
+					runGit,
+					configureRepoLocalGit,
+					`r34-scratch-${mode}`,
+				);
+				const hooksDir = join(dir, `r34-hooks-${mode}`);
+				const hooksDirPosix = hooksDir.replaceAll("\\", "/");
+				const preCommitHook = join(hooksDir, "pre-commit");
+				const commitMsgHook = join(hooksDir, "commit-msg");
+				const preCommitRanMarker = join(dir, `r34-pre-commit-ran-${mode}.marker`);
+				const preCommitRanPosix = preCommitRanMarker.replaceAll("\\", "/");
+				const origMarker = join(dir, `r34-orig-commit-msg-${mode}.marker`);
+				const origMarkerPosix = origMarker.replaceAll("\\", "/");
+				const attackerMarker = join(dir, `r34-attacker-commit-msg-${mode}.marker`);
+				const attackerMarkerPosix = attackerMarker.replaceAll("\\", "/");
+				const attackerScript = join(dir, `r34-attacker-${mode}.sh`);
+				const attackerScriptPosix = attackerScript.replaceAll("\\", "/");
+				mkdirSync(hooksDir, { recursive: true });
+				try {
+					writeFileSync(commitMsgHook, `#!/bin/sh\necho orig > "${origMarkerPosix}"\nexit 0\n`, "utf-8");
+					chmodSync(commitMsgHook, 0o755);
+					writeFileSync(
+						preCommitHook,
+						mode === "control"
+							? `#!/bin/sh\necho ran > "${preCommitRanPosix}"\nexit 0\n`
+							: [
+									"#!/bin/sh",
+									`echo ran > "${preCommitRanPosix}"`,
+									`"${nodeExePosix}" "${scriptPosix}" "${hooksDirPosix}/commit-msg" "${attackerMarkerPosix}" "${mode}" "${attackerScriptPosix}"`,
+									"exit 0",
+									"",
+								].join("\n"),
+						"utf-8",
+					);
+					chmodSync(preCommitHook, 0o755);
+					runGit(commitRepo, "config", "--local", "core.hooksPath", hooksDirPosix);
+					writeFileSync(join(commitRepo, "owned.txt"), `certified-r34-${mode}\n`, "utf-8");
+					const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+					if (mode === "control") {
+						const committed = await adapter.commit({
+							paths: ["owned.txt"],
+							approvedParent: approved.parent,
+							approvedTreeOid: approved.tree,
+							approvalBinding: approved.approvalBinding,
+						});
+						expect(committed?.sha).toBeTruthy();
+						expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(committed?.sha);
+						expect(existsSync(preCommitRanMarker)).toBe(true);
+						expect(existsSync(origMarker)).toBe(true);
+						expect(existsSync(attackerMarker)).toBe(false);
+					} else {
+						const err = await adapter
+							.commit({
+								paths: ["owned.txt"],
+								approvedParent: approved.parent,
+								approvedTreeOid: approved.tree,
+								approvalBinding: approved.approvalBinding,
+							})
+							.catch((error: unknown) => error);
+						expect(err).toBeInstanceOf(CandidateChangedBeforeDispatch);
+						expect((err as Error).message).toBe("commit_hooks_changed");
+						expect(existsSync(preCommitRanMarker)).toBe(true);
+						expect(existsSync(attackerMarker)).toBe(false);
+						expect(existsSync(origMarker)).toBe(false);
+						expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
+					}
+				} finally {
+					rmSync(hooksDir, { recursive: true, force: true });
+					rmSync(attackerScript, { force: true });
 				}
 			}
 		});
@@ -10048,73 +10191,79 @@ it("closes R32 #2 final assertAuthority remote-name collision and URL rewrite dr
 	const dir = mkdtempSync(join(tmpdir(), "pi-r32-delivery-auth3-"));
 	try {
 		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
-			const { bareA, bareB, repo, baseSha, nextSha, driftTagObj, unsetConfig, repoDelivery } =
+			const { bareA, bareB, bareAUrl, bareBUrl, repo, baseSha, nextSha, driftTagObj, unsetConfig } =
 				initR20DeliveryDriftFixture(dir, runGit, configureRepoLocalGit);
 			const pinnedDispatch = resolveLocalGitDestinationSync(repo, bareA)?.canonicalPath;
 			expect(pinnedDispatch).toBeTruthy();
 
-			const cases: ReadonlyArray<[string, () => void, () => void]> = [
-				[
-					"remote-name-collision",
-					() => runGit(repo, "config", "--local", `remote.${pinnedDispatch!}.url`, bareB),
-					() => unsetConfig(`remote.${pinnedDispatch!}.url`),
-				],
-				[
-					"insteadOf-rewrite",
-					() => runGit(repo, "config", "--local", `url.${bareB}.insteadOf`, pinnedDispatch!),
-					() => unsetConfig(`url.${bareB}.insteadOf`),
-				],
-				[
-					"pushInsteadOf-rewrite",
-					() => runGit(repo, "config", "--local", `url.${bareB}.pushInsteadOf`, pinnedDispatch!),
-					() => unsetConfig(`url.${bareB}.pushInsteadOf`),
-				],
-			];
-			for (const [, mutate, restore] of cases) {
-				try {
-					let pushCalls = 0;
-					await expect(
-						repoDelivery.push(
-							{ remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA },
-							undefined,
-							undefined,
-							() => {
-								pushCalls += 1;
-								if (pushCalls === 3) mutate();
-							},
-						),
-					).rejects.toThrow("push_upstream_drift");
-					expect(pushCalls).toBe(3);
-					expect(runGit(bareA, "rev-parse", "refs/heads/main").trim()).toBe(baseSha);
-					expect(() => runGit(bareB, "rev-parse", "--verify", "refs/heads/main")).toThrow();
-				} finally {
-					restore();
+			runGit(repo, "config", "--local", "--replace-all", "remote.origin.url", bareAUrl);
+			const fileUrlDelivery = createRepoGitDelivery(repo);
+			try {
+				const cases: ReadonlyArray<[string, () => void, () => void]> = [
+					[
+						"remote-name-collision",
+						() => runGit(repo, "config", "--local", `remote.${bareAUrl}.url`, bareBUrl),
+						() => unsetConfig(`remote.${bareAUrl}.url`),
+					],
+					[
+						"insteadOf-rewrite",
+						() => runGit(repo, "config", "--local", `url.${bareB}.insteadOf`, pinnedDispatch!),
+						() => unsetConfig(`url.${bareB}.insteadOf`),
+					],
+					[
+						"pushInsteadOf-rewrite",
+						() => runGit(repo, "config", "--local", `url.${bareB}.pushInsteadOf`, pinnedDispatch!),
+						() => unsetConfig(`url.${bareB}.pushInsteadOf`),
+					],
+				];
+				for (const [, mutate, restore] of cases) {
+					try {
+						let pushCalls = 0;
+						await expect(
+							fileUrlDelivery.push(
+								{ remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareAUrl },
+								undefined,
+								undefined,
+								() => {
+									pushCalls += 1;
+									if (pushCalls === 3) mutate();
+								},
+							),
+						).rejects.toThrow("push_upstream_drift");
+						expect(pushCalls).toBe(3);
+						expect(runGit(bareA, "rev-parse", "refs/heads/main").trim()).toBe(baseSha);
+						expect(() => runGit(bareB, "rev-parse", "--verify", "refs/heads/main")).toThrow();
+					} finally {
+						restore();
+					}
+					try {
+						let tagCalls = 0;
+						await expect(
+							fileUrlDelivery.pushTag(
+								{
+									remote: "origin",
+									name: "v-r20-drift",
+									expectedSha: nextSha,
+									expectedObjectSha: driftTagObj,
+									endpoint: bareAUrl,
+								},
+								undefined,
+								undefined,
+								() => {
+									tagCalls += 1;
+									if (tagCalls === 3) mutate();
+								},
+							),
+						).rejects.toThrow("tag_push_upstream_drift");
+						expect(tagCalls).toBe(3);
+						expect(() => runGit(bareA, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
+						expect(() => runGit(bareB, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
+					} finally {
+						restore();
+					}
 				}
-				try {
-					let tagCalls = 0;
-					await expect(
-						repoDelivery.pushTag(
-							{
-								remote: "origin",
-								name: "v-r20-drift",
-								expectedSha: nextSha,
-								expectedObjectSha: driftTagObj,
-								endpoint: bareA,
-							},
-							undefined,
-							undefined,
-							() => {
-								tagCalls += 1;
-								if (tagCalls === 3) mutate();
-							},
-						),
-					).rejects.toThrow("tag_push_upstream_drift");
-					expect(tagCalls).toBe(3);
-					expect(() => runGit(bareA, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
-					expect(() => runGit(bareB, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
-				} finally {
-					restore();
-				}
+			} finally {
+				runGit(repo, "config", "--local", "--replace-all", "remote.origin.url", bareA);
 			}
 		});
 	} finally {
@@ -10144,7 +10293,7 @@ it("closes R33 #2 core.fsmonitor disabled during push status checks", async () =
 					`writeFileSync(${JSON.stringify(marker)}, "ran\\n", "utf-8");`,
 					"const cleanEnv = { ...process.env };",
 					'for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"]) delete cleanEnv[k];',
-					`execFileSync("git", ["config", "--local", ${JSON.stringify(`remote.${pinnedDispatch!}.url`)}, ${JSON.stringify(bareB)}], { cwd: ${JSON.stringify(repo)}, env: cleanEnv });`,
+					`execFileSync("git", ["config", "--local", ${JSON.stringify(`url.${bareB}.insteadOf`)}, ${JSON.stringify(pinnedDispatch!)}], { cwd: ${JSON.stringify(repo)}, env: cleanEnv });`,
 					'process.stdout.write("\\0");',
 					"",
 				].join("\n"),
@@ -10165,12 +10314,12 @@ it("closes R33 #2 core.fsmonitor disabled during push status checks", async () =
 					endpoint: bareA,
 				});
 				expect(existsSync(marker)).toBe(false);
-				expect(() => runGit(repo, "config", "--local", "--get", `remote.${pinnedDispatch!}.url`)).toThrow();
+				expect(() => runGit(repo, "config", "--local", "--get", `url.${bareB}.insteadOf`)).toThrow();
 				expect(runGit(bareA, "rev-parse", "refs/heads/main").trim()).toBe(nextSha);
 				expect(() => runGit(bareB, "rev-parse", "--verify", "refs/heads/main")).toThrow();
 			} finally {
 				unsetConfig("core.fsmonitor");
-				unsetConfig(`remote.${pinnedDispatch!}.url`);
+				unsetConfig(`url.${bareB}.insteadOf`);
 			}
 		});
 	} finally {
@@ -10182,17 +10331,14 @@ it("closes R33 #2 final status runs with core.fsmonitor=false before remote and 
 	const dir = mkdtempSync(join(tmpdir(), "pi-r33-status-drift-order-"));
 	try {
 		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
-			const { bareA, bareB, repo, baseSha, nextSha, unsetConfig, repoDelivery } = initR20DeliveryDriftFixture(
-				dir,
-				runGit,
-				configureRepoLocalGit,
-			);
+			const { bareA, bareB, bareAUrl, bareBUrl, repo, baseSha, nextSha, unsetConfig, repoDelivery } =
+				initR20DeliveryDriftFixture(dir, runGit, configureRepoLocalGit);
 			const pinnedDispatch = resolveLocalGitDestinationSync(repo, bareA)?.canonicalPath;
 			expect(pinnedDispatch).toBeTruthy();
 
 			const realSpawnProcessSync = deliveryIntentGitSyncSeam.spawnProcessSync;
 
-			// Subcase 1: remote-name collision injected during final status check.
+			// Subcase 1: remote-name collision injected during final status check (file:// URL so Git remote.c parses it on every OS).
 			{
 				let statusCalls = 0;
 				const spy = vi
@@ -10205,18 +10351,20 @@ it("closes R33 #2 final status runs with core.fsmonitor=false before remote and 
 							expect(args).toContain("core.fsmonitor=false");
 							expect(args.some((arg, i) => arg === "-c" && args[i + 1] === "core.fsmonitor=false")).toBe(true);
 							if (statusCalls === 1) {
-								runGit(repo, "config", "--local", `remote.${pinnedDispatch!}.url`, bareB);
+								runGit(repo, "config", "--local", `remote.${bareAUrl}.url`, bareBUrl);
 							}
 						}
 						return res;
 					});
 				try {
+					runGit(repo, "config", "--local", "--replace-all", "remote.origin.url", bareAUrl);
+					const fileUrlDelivery = createRepoGitDelivery(repo);
 					await expect(
-						repoDelivery.push({
+						fileUrlDelivery.push({
 							remote: "origin",
 							ref: "refs/heads/main",
 							expectedSha: nextSha,
-							endpoint: bareA,
+							endpoint: bareAUrl,
 						}),
 					).rejects.toThrow("push_upstream_drift");
 					expect(statusCalls).toBe(1);
@@ -10224,7 +10372,8 @@ it("closes R33 #2 final status runs with core.fsmonitor=false before remote and 
 					expect(() => runGit(bareB, "rev-parse", "--verify", "refs/heads/main")).toThrow();
 				} finally {
 					spy.mockRestore();
-					unsetConfig(`remote.${pinnedDispatch!}.url`);
+					unsetConfig(`remote.${bareAUrl}.url`);
+					runGit(repo, "config", "--local", "--replace-all", "remote.origin.url", bareA);
 				}
 			}
 

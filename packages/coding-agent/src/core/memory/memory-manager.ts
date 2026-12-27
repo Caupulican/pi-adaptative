@@ -49,16 +49,13 @@ export interface MemoryLifecycleDiagnostic {
 
 const DEFAULT_LIFECYCLE_TIMEOUT_MS = 8_000;
 const MAX_LIFECYCLE_DIAGNOSTICS = 32;
-
 type ProviderOperationResult<T> =
 	| { status: "ok"; value: T }
 	| { status: "timeout" }
 	| { status: "error"; error: unknown };
-
 interface AbandonedProviderState {
 	pendingOperations: number;
 }
-
 /**
  * A provider failure as a diagnostic message: its kind and its own text as one line, known secret shapes masked on the raw bounded text
  * (the shared diagnostic owner scans, masks and cuts it) and only then control characters escaped for the terminal. The kind is part of
@@ -88,7 +85,6 @@ export class MemoryManager {
 	private systemPromptBlockCache?: { key: string; text: string };
 	private readonly lifecycleTimeoutMs: number;
 	private readonly lifecycleDiagnostics: MemoryLifecycleDiagnostic[] = [];
-
 	// Core reserved tool names to prevent hijacking or schema corruption.
 	private static readonly RESERVED_CORE_TOOL_NAMES = new Set([
 		"read",
@@ -104,9 +100,7 @@ export class MemoryManager {
 		"skill_search",
 		"skill_open",
 	]);
-
 	private readonly report: (line: string, diagnostic?: MemoryLifecycleDiagnostic) => void;
-
 	constructor(options: MemoryManagerOptions = {}) {
 		this.report = options.report ?? ((line) => console.error(line));
 		const timeout = options.lifecycleTimeoutMs ?? DEFAULT_LIFECYCLE_TIMEOUT_MS;
@@ -115,17 +109,14 @@ export class MemoryManager {
 		}
 		this.lifecycleTimeoutMs = timeout;
 	}
-
 	/** Bounded, source-labelled diagnostics for lifecycle failures; no provider payloads are retained. */
 	public getLifecycleDiagnostics(): MemoryLifecycleDiagnostic[] {
 		return this.lifecycleDiagnostics.map((diagnostic) => ({ ...diagnostic }));
 	}
-
 	/** Activation truth, including providers whose availability check returned false. */
 	public isProviderActive(name: string): boolean {
 		return this.activeProviders.has(name);
 	}
-
 	private recordLifecycleDiagnostic(diagnostic: MemoryLifecycleDiagnostic): void {
 		if (this.lifecycleDiagnostics.length >= MAX_LIFECYCLE_DIAGNOSTICS) {
 			this.lifecycleDiagnostics.shift();
@@ -136,7 +127,6 @@ export class MemoryManager {
 			diagnostic,
 		);
 	}
-
 	private abandonProvider(provider: MemoryProvider): void {
 		// A timed-out Promise cannot be cancelled. Removing the provider prevents a late completion
 		// from racing a later hook and makes abandonment the one mandatory recovery path.
@@ -145,14 +135,12 @@ export class MemoryManager {
 		state.pendingOperations += 1;
 		MemoryManager.ABANDONED_PROVIDERS.set(provider, state);
 	}
-
 	private releaseAbandonedProvider(provider: MemoryProvider): void {
 		const state = MemoryManager.ABANDONED_PROVIDERS.get(provider);
 		if (state === undefined) return;
 		state.pendingOperations -= 1;
 		if (state.pendingOperations <= 0) MemoryManager.ABANDONED_PROVIDERS.delete(provider);
 	}
-
 	private async invokeProvider<T>(
 		provider: MemoryProvider,
 		operation: MemoryLifecycleOperation,
@@ -196,12 +184,10 @@ export class MemoryManager {
 			if (timeout !== undefined) clearTimeout(timeout);
 		}
 	}
-
 	public registerProvider(p: MemoryProvider): void {
 		if (this.providers.some((prov) => prov.name === p.name)) {
 			throw new Error(`Memory provider ${p.name} is already registered.`);
 		}
-
 		if (p.getToolDefinitions) {
 			let tools: ToolDefinition[] = [];
 			try {
@@ -209,7 +195,6 @@ export class MemoryManager {
 			} catch (err) {
 				throw new Error(`Failed to get tool definitions from provider ${p.name}: ${describeProviderError(err)}`);
 			}
-
 			for (const tool of tools) {
 				if (MemoryManager.RESERVED_CORE_TOOL_NAMES.has(tool.name)) {
 					throw new Error(`Memory provider ${p.name} tried to register reserved core tool: ${tool.name}`);
@@ -220,21 +205,17 @@ export class MemoryManager {
 					);
 				}
 			}
-
 			for (const tool of tools) {
 				this.registeredToolNames.add(tool.name);
 			}
 		}
-
 		this.providers.push(p);
 	}
-
 	public async initializeAll(sessionId: string, input: MemoryLifecycleInput): Promise<void> {
 		const ctx = memoryLifecycleContext(input);
 		this.ctx = ctx;
 		this.activeProviders.clear();
 		this.systemPromptBlockCache = undefined;
-
 		for (const p of this.providers) {
 			if (MemoryManager.ABANDONED_PROVIDERS.has(p)) {
 				this.recordLifecycleDiagnostic({
@@ -247,18 +228,15 @@ export class MemoryManager {
 			}
 			const availability = await this.invokeProvider(p, "isAvailable", () => p.isAvailable());
 			if (availability.status !== "ok" || !availability.value) continue;
-
 			const initialized = await this.invokeProvider(p, "initialize", () => p.initialize(sessionId, ctx));
 			if (initialized.status === "ok") this.activeProviders.add(p.name);
 		}
 	}
-
 	private static budgetKey(budget?: MemoryPromptBudget): string {
 		return budget === undefined
 			? "none"
 			: `${budget.enabled}:${budget.compact}:${budget.maxLines}:${budget.maxEstimatedTokens}:${budget.maxChars}`;
 	}
-
 	/**
 	 * The static block's cache key: the budget plus every active provider's declared block token, so the block
 	 * is composed again only when a provider's own rendering policy changed, never per turn.
@@ -280,7 +258,6 @@ export class MemoryManager {
 		}
 		return JSON.stringify([MemoryManager.budgetKey(budget), tokens]);
 	}
-
 	/** The cached static block for a budget; composed on a miss, never announced to providers as installed. */
 	public buildSystemPromptBlock(budget?: MemoryPromptBudget): string {
 		const key = this.blockKey(budget);
@@ -291,7 +268,6 @@ export class MemoryManager {
 		this.systemPromptBlockCache = { key, text };
 		return text;
 	}
-
 	/**
 	 * The static block the system-prompt builder is about to install. Same cache as
 	 * {@link buildSystemPromptBlock}, plus one thing a cached read must never do: tell each provider
@@ -318,7 +294,6 @@ export class MemoryManager {
 		}
 		return text;
 	}
-
 	/**
 	 * Compose the memory block freshly from the providers, BYPASSING the frozen cache used by the
 	 * system prompt. Used by end-of-loop reflection so its confront-before-write sees the live memory
@@ -331,7 +306,6 @@ export class MemoryManager {
 	): string {
 		return this._composeSystemPromptBlock(budget, admittedProviders);
 	}
-
 	private _composeSystemPromptBlock(
 		budget?: MemoryPromptBudget,
 		admittedProviders?: ReadonlySet<MemoryProvider>,
@@ -358,7 +332,6 @@ export class MemoryManager {
 		}
 		return blocks.join("\n\n");
 	}
-
 	public async prefetch(query: string, options: MemoryPrefetchOptions = {}): Promise<string> {
 		const results: string[] = [];
 		for (const p of this.providers) {
@@ -388,19 +361,16 @@ export class MemoryManager {
 		}
 		return results.join("\n\n");
 	}
-
 	/** Whether this admitted generation has a provider whose turn hook can change prefetch state. */
 	public hasActiveTurnSyncProvider(): boolean {
 		return this.providers.some(
 			(provider) => this.activeProviders.has(provider.name) && provider.syncTurn !== undefined,
 		);
 	}
-
 	public async syncTurn(user: string, assistant: string): Promise<void> {
 		if (this.ctx && !this.ctx.ownsMemoryWrites) {
 			return; // Write-gated: a session that does not own the owner's memory writes nothing
 		}
-
 		for (const p of this.providers) {
 			if (!this.activeProviders.has(p.name) || !p.syncTurn) {
 				continue;
@@ -408,7 +378,6 @@ export class MemoryManager {
 			await this.invokeProvider(p, "syncTurn", () => p.syncTurn!(user, assistant));
 		}
 	}
-
 	/** One insight per contributing provider, each a whole record for the caller to bound. */
 	public async onPreCompress(): Promise<string[]> {
 		const insights: string[] = [];
@@ -423,12 +392,10 @@ export class MemoryManager {
 		}
 		return insights;
 	}
-
 	public async onSessionEnd(): Promise<void> {
 		if (this.ctx && !this.ctx.ownsMemoryWrites) {
 			return; // Write-gated: a session that does not own the owner's memory writes nothing
 		}
-
 		for (const p of this.providers) {
 			if (!this.activeProviders.has(p.name) || !p.onSessionEnd) {
 				continue;
@@ -436,7 +403,6 @@ export class MemoryManager {
 			await this.invokeProvider(p, "onSessionEnd", () => p.onSessionEnd!());
 		}
 	}
-
 	public async shutdownAll(): Promise<void> {
 		// Shutdown in reverse registration order
 		const reversed = [...this.providers].reverse();
@@ -448,7 +414,6 @@ export class MemoryManager {
 		}
 		this.activeProviders.clear();
 	}
-
 	public getToolDefinitions(): ToolDefinition[] {
 		const tools: ToolDefinition[] = [];
 		for (const p of this.providers) {
@@ -463,7 +428,6 @@ export class MemoryManager {
 		}
 		return tools;
 	}
-
 	public getContextMarkers(): string[] {
 		const markers = new Set<string>();
 		for (const p of this.providers) {
@@ -481,7 +445,6 @@ export class MemoryManager {
 		}
 		return [...markers];
 	}
-
 	public reset(): void {
 		this.providers.length = 0;
 		this.activeProviders.clear();

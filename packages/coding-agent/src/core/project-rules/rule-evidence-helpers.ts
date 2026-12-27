@@ -747,12 +747,12 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 	const charTruncated = body.length > 8192;
 	const lines = body.slice(0, 8192).split("\n");
 	const limit = Math.min(lines.length, 256);
-	let [sawBlank, bounded, hasScope, flowDepth, idx, noFence] = [false, false, false, 0, 0, false];
+	let [sawBlank, bounded, hasScope, flowDepth, idx, noFence, dRew] = [false, false, false, 0, 0, false, false];
 	let uStart: number | undefined,
 		flowKeyIndent = 0,
 		scopeKeyIndent: number | undefined;
 	const rewind = () => {
-		[idx, q, flowDepth, uStart, noFence, sawBlank] = [uStart!, undefined, 0, undefined, true, false];
+		[idx, q, flowDepth, uStart, noFence, sawBlank, dRew] = [uStart!, undefined, 0, undefined, true, false, false];
 	};
 	const anchors = new Set<string>();
 	const scanFlow = (s: string, i: number, d: number, ns: boolean, aq = false, ps = false) =>
@@ -795,38 +795,33 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 		const clipped = charTruncated && idx === lines.length - 1;
 		if (q) {
 			const dedented = !isBlank && leadingSpaces <= q.indent;
-			const close = dedented ? -1 : scanYamlQuoted(line, 0, q.ch);
+			const close = dedented && !q.buf ? -1 : scanYamlQuoted(line, 0, q.ch);
 			if (dedented || close !== -1) {
 				const prev = q;
-				const decoded = !dedented && q.buf ? `${q.buf}\n${line.slice(0, close)}` : "";
-				const rest = dedented ? "" : line.slice(close);
-				const after = prev.mode === "k" ? skipYamlWs(line, close) : -1;
+				const decoded = close !== -1 && q.buf ? `${q.buf}\n${line.slice(0, close)}` : "";
+				const isScope = !!decoded && isYamlScopeName(decoded);
+				const [rest, rew] = [close === -1 ? "" : line.slice(close), dedented && flowDepth === 0];
+				const after = prev.mode === "k" && close !== -1 ? skipYamlWs(line, close) : -1;
 				const ok =
-					!dedented &&
+					close !== -1 &&
 					(flowDepth > 0
 						? /^(?:[ \t]*(?:[,\]}:]|$)|[ \t]+#)/.test(rest)
 						: prev.mode === "k"
-							? line[after] === ":"
-							: YAML_END_RE.test(rest));
+							? line[after] === ":" && (!rew || hasScope || isScope)
+							: YAML_END_RE.test(rest) && (!rew || (prev.mode === "q" && isScope)));
 				if (!ok) {
 					if (hasScope) break;
 					rewind();
 					continue;
 				}
 				q = undefined;
-				if (flowDepth > 0)
-					applyFlow(
-						scanFlow(line, close, flowDepth, false, true, !!decoded && isYamlScopeName(decoded)),
-						line,
-						flowKeyIndent,
-					);
+				if (flowDepth > 0) applyFlow(scanFlow(line, close, flowDepth, false, true, isScope), line, flowKeyIndent);
 				else {
-					uStart = undefined;
-					if (prev.mode === "q") {
-						if (decoded && isYamlScopeName(decoded)) scopeKeyIndent = prev.indent;
-					} else if (prev.mode === "k" && line[after] === ":") {
-						hasScope ||= !!decoded && isYamlScopeName(decoded);
-						applyTail(line.slice(after + 1), line, prev.indent);
+					if (!rew) uStart = undefined;
+					if (prev.mode === "q" && isScope) [scopeKeyIndent, dRew] = [prev.indent, rew];
+					else if (prev.mode === "k" && line[after] === ":") {
+						hasScope ||= isScope;
+						if (!rew) applyTail(line.slice(after + 1), line, prev.indent);
 					}
 				}
 			} else if (flowDepth > 0 || q.mode) q.buf = `${q.buf}\n${line}`;
@@ -860,6 +855,11 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 			if (scopeKeyIndent !== undefined && !isBlank && !line.trimStart().startsWith("#")) {
 				hasScope ||= leadingSpaces === scopeKeyIndent && isYamlColon(line, leadingSpaces);
 				scopeKeyIndent = undefined;
+				if (dRew && !hasScope) {
+					rewind();
+					continue;
+				}
+				dRew = false;
 			}
 			const kind = !clipped && !isBlank ? yamlHeaderValueKind(lines, idx, limit, anchors) : undefined;
 			if (

@@ -83,11 +83,9 @@ import { hasReliableFileIdentity } from "./delivery-lock-reflog.ts";
  * `gpg.program` or pass `--no-gpg-sign`. `GIT_TERMINAL_PROMPT=0` and `GCM_INTERACTIVE=never` keep
  * subprocesses noninteractive; interactive prompts fail the bounded timeout instead of waiting.
  */
-
 const LOCAL_GIT_TIMEOUT_MS = 30_000;
 const NETWORK_GIT_TIMEOUT_MS = 120_000;
 const GIT_OUTPUT_MAX_BYTES = 1_048_576;
-
 function parseGitConfigNullPairs(raw: string): string[] {
 	const args: string[] = [];
 	for (const entry of raw.split("\0")) {
@@ -98,7 +96,6 @@ function parseGitConfigNullPairs(raw: string): string[] {
 	}
 	return args;
 }
-
 function formatAlternateObjectsDir(objectsDir: string): string {
 	const entry =
 		objectsDir.includes(delimiter) || objectsDir.startsWith('"')
@@ -192,7 +189,6 @@ interface GitRunOptions {
 	readonly redactEndpoints?: readonly string[];
 	readonly stdin?: string;
 }
-
 function formatGitError(raw: unknown, rawEndpoints?: readonly string[]): string {
 	return (
 		redactKnownSecrets(sanitizeDeliveryErrorText(String(raw ?? ""), rawEndpoints))
@@ -214,28 +210,22 @@ async function gitExec(repoRoot: string, args: readonly string[], options?: GitR
 	});
 	return { ...result, truncated: result.stdoutTruncated || result.stderrTruncated };
 }
-
 function throwIfGitResultAbnormal(r: Awaited<ReturnType<typeof gitExec>>, redactEndpoints?: readonly string[]): void {
 	if (r.killed || r.truncated || r.errorMessage !== undefined)
 		throw new Error(formatGitError(r.stderr || r.errorMessage, redactEndpoints));
 }
-
 async function gitRawOutput(repoRoot: string, args: readonly string[], options?: GitRunOptions): Promise<string> {
 	const r = await gitExec(repoRoot, args, options);
 	throwIfGitResultAbnormal(r, options?.redactEndpoints);
 	if (r.code !== 0) throw new Error(formatGitError(r.stderr || r.stdout, options?.redactEndpoints));
 	return r.stdout;
 }
-
 const gitOutput = async (repoRoot: string, args: readonly string[], options?: GitRunOptions) =>
 	(await gitRawOutput(repoRoot, args, options)).replace(/\r?\n$/u, "");
-
 const gitText = (repoRoot: string, args: readonly string[], options?: GitRunOptions) =>
 	gitOutput(repoRoot, args, options).then((text) => text.trim());
-
 const gitTextWithInput = (repoRoot: string, args: readonly string[], stdin: string, options?: GitRunOptions) =>
 	gitText(repoRoot, args, { ...options, stdin });
-
 async function assertGitQueryCode(
 	repoRoot: string,
 	args: readonly string[],
@@ -247,15 +237,12 @@ async function assertGitQueryCode(
 	if (r.code === 0) throw new Error(presentError);
 	if (r.code !== 1) throw new Error(formatGitError(r.stderr));
 }
-
 const assertDirectTagRef = (repoRoot: string, ref: string, signal?: AbortSignal) =>
 	assertGitQueryCode(repoRoot, ["symbolic-ref", "-q", ref], "tag_ref_symbolic", signal);
-
 async function assertDirectTagRefAbsent(repoRoot: string, ref: string, signal?: AbortSignal): Promise<void> {
 	await assertDirectTagRef(repoRoot, ref, signal);
 	await assertGitQueryCode(repoRoot, ["show-ref", "--verify", "--quiet", "--", ref], "tag_already_exists", signal);
 }
-
 async function readDirectTagRef(repoRoot: string, ref: string, signal?: AbortSignal) {
 	await assertDirectTagRef(repoRoot, ref, signal);
 	const objectSha = await gitText(repoRoot, ["show-ref", "--verify", "--hash", "--", ref], { signal });
@@ -286,9 +273,7 @@ function attributableResidue(porcelain: string, candidateUntrackedPaths: readonl
 	}
 	return residue;
 }
-
 const HEX_SHA_RE = /^[0-9a-f]{40,64}$/iu;
-
 async function assertDirectPushEndpointSafe(
 	repoRoot: string,
 	endpoint: string,
@@ -309,7 +294,6 @@ async function assertDirectPushEndpointSafe(
 	if (cfg.code !== 0 && cfg.code !== 1) throw new Error(driftError);
 	if (cfg.code === 0 && candidates.some((c) => !isPushEndpointFixedPoint(c, cfg.stdout))) throw new Error(driftError);
 }
-
 async function resolveLiveSinglePushEndpoint(
 	repoRoot: string,
 	remote: string,
@@ -326,7 +310,6 @@ async function resolveLiveSinglePushEndpoint(
 	await assertDirectPushEndpointSafe(repoRoot, endpoint, driftError, signal, dispatchTarget);
 	return endpoint;
 }
-
 /** The branch's own upstream. No remote name or ref is assumed. */
 async function trackedUpstream(
 	repoRoot: string,
@@ -356,16 +339,13 @@ async function trackedUpstream(
 	);
 	return { remote, ref, endpoint };
 }
-
 const SAFE_STATUS_ARGS = ["--no-pager", "-c", "core.fsmonitor=false", "status"] as const;
-
 async function porcelainPaths(repoRoot: string, signal?: AbortSignal): Promise<string[]> {
 	const text = await gitOutput(repoRoot, [...SAFE_STATUS_ARGS, "--porcelain=v1", "-z", "--untracked-files=all"], {
 		signal,
 	});
 	return parsePorcelainZ(text);
 }
-
 async function buildOwnedTree(
 	repoRoot: string,
 	parent: string,
@@ -398,7 +378,6 @@ async function buildOwnedTree(
 		throw error;
 	}
 }
-
 interface AdmissionBaseline {
 	/** False when the baseline could not be read. Nothing can be attributed without it. */
 	readonly readable: boolean;
@@ -406,7 +385,6 @@ interface AdmissionBaseline {
 	readonly head: string;
 	readonly headRef?: string;
 }
-
 function captureBaseline(repoRoot: string): AdmissionBaseline {
 	try {
 		const head = execFileText(repoRoot, ["rev-parse", "HEAD"]);
@@ -418,7 +396,6 @@ function captureBaseline(repoRoot: string): AdmissionBaseline {
 		return { readable: false, paths: [], head: "" };
 	}
 }
-
 function execFileText(repoRoot: string, args: readonly string[]): string {
 	return execFileSync("git", args, {
 		cwd: repoRoot,
@@ -430,7 +407,6 @@ function execFileText(repoRoot: string, args: readonly string[]): string {
 		env: { ...withoutInheritedGitLocation(), GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" },
 	}).replace(/\r?\n$/u, "");
 }
-
 function parseRemoteRefSha(listed: string, exactRef: string): string | undefined {
 	let found: string | undefined;
 	for (const line of listed.split(/\r?\n/u)) {
@@ -441,7 +417,6 @@ function parseRemoteRefSha(listed: string, exactRef: string): string | undefined
 	}
 	return found;
 }
-
 function parseRemoteTagShas(listed: string, name: string): { objectSha: string; commitSha: string } {
 	const ref = `refs/tags/${name}`;
 	const exact = parseRemoteRefSha(listed, ref) ?? "";
@@ -491,7 +466,6 @@ interface PhysicalDeliveryIdentity {
 	readonly commonDir?: string;
 	readonly commonDirPointerFile?: string;
 }
-
 function resolvePhysicalDeliveryIdentity(repoRoot: string): PhysicalDeliveryIdentity {
 	const physical = canonicalizePath(resolvePath(repoRoot));
 	if (!statDirIdentity(physical)) return { root: physical, valid: false };
@@ -519,7 +493,6 @@ function resolvePhysicalDeliveryIdentity(repoRoot: string): PhysicalDeliveryIden
 		...(meta.commonDirPointerFile ? { commonDirPointerFile: meta.commonDirPointerFile } : {}),
 	};
 }
-
 /**
  * Resolve the physical Git checkout root and verify that the nearest `.git` marker agrees with
  * `git rev-parse`. Fails closed (`valid: false`) on missing, unreadable, malformed, or mismatched boundaries.
@@ -538,7 +511,6 @@ interface FilesystemIdentity {
 	readonly dev: bigint;
 	readonly ino: bigint;
 }
-
 function statId(path: string, lstat = false): FilesystemIdentity | undefined {
 	try {
 		const st = lstat ? lstatSync(path, { bigint: true }) : statSync(path, { bigint: true });
@@ -555,20 +527,16 @@ function assertValidTagName(raw: unknown): string {
 	if (!isValidTagName(name)) throw new Error("tag_name_invalid");
 	return name;
 }
-
 const sameIdentity = (a?: FilesystemIdentity, b?: FilesystemIdentity) =>
 	!!a && !!b && hasReliableFileIdentity(a) && hasReliableFileIdentity(b) && a.dev === b.dev && a.ino === b.ino;
-
 function cloneLocalArg(raw: unknown, driftError: string): LocalGitDestinationIdentity | undefined {
 	if (raw === undefined) return undefined;
 	const cloned = cloneLocalDestinationIdentity(raw);
 	if (!cloned) throw new Error(driftError);
 	return cloned;
 }
-
 const asStr = (value: unknown) => (typeof value === "string" ? value : "");
 const asOptStr = (value: unknown) => (value === undefined ? undefined : asStr(value));
-
 async function readHeadSymbolicRef(repoRoot: string, signal?: AbortSignal): Promise<string | undefined> {
 	const r = await gitExec(repoRoot, ["symbolic-ref", "-q", "HEAD"], { signal });
 	throwIfGitResultAbnormal(r);
@@ -576,15 +544,12 @@ async function readHeadSymbolicRef(repoRoot: string, signal?: AbortSignal): Prom
 	if (r.code === 1) return undefined;
 	throw new Error(formatGitError(r.stderr));
 }
-
 function canonicalizeOwnedPaths(paths: readonly string[]): readonly string[] {
 	return Object.freeze([...new Set(paths)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
 }
-
 function sameStringList(a: readonly string[], b: readonly string[]): boolean {
 	return a.length === b.length && a.every((value, i) => value === b[i]);
 }
-
 function captureWorktreeIds(id: PhysicalDeliveryIdentity) {
 	if (!id.valid || !id.gitDir || !id.commonDir) return undefined;
 	const rootId = statDirIdentity(id.root);
@@ -604,7 +569,6 @@ function captureWorktreeIds(id: PhysicalDeliveryIdentity) {
 		pointerId,
 	};
 }
-
 /** Only the adapter reaches Git. A local receipt never needs a configured remote. */
 export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExecutor> {
 	const resolved = resolvePhysicalDeliveryIdentity(repoRoot);
@@ -641,7 +605,6 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		assertQueryCode: assertGitQueryCode,
 		readHeadSymbolicRef,
 	};
-
 	function resolvePinnedTarget(
 		remote: string,
 		targetEndpoint: string | undefined,
@@ -662,14 +625,12 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		const local = admittedLocal ?? callerLocal;
 		return { endpoint, local, dispatch: local?.canonicalPath ?? endpoint };
 	}
-
 	const pinnedNetworkOptions = (dispatch: string, pinnedEndpoint: string, signal?: AbortSignal): GitRunOptions => ({
 		signal,
 		network: true,
 		env: withPinnedGitUrlConfig(withoutInheritedGitLocation(), dispatch),
 		redactEndpoints: [pinnedEndpoint, dispatch],
 	});
-
 	async function listPinnedRemoteRefs(
 		pinned: { readonly endpoint: string; readonly local?: LocalGitDestinationIdentity; readonly dispatch: string },
 		refs: readonly string[],
@@ -684,7 +645,6 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			pinnedNetworkOptions(pinned.dispatch, pinned.endpoint, signal),
 		);
 	}
-
 	async function dispatchPush(
 		refspec: string,
 		pinned: { readonly endpoint: string; readonly local?: LocalGitDestinationIdentity; readonly dispatch: string },
@@ -705,7 +665,6 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			return error;
 		}
 	}
-
 	function assertVerifiedWorktree(): void {
 		if (!initialIds) throw new Error("delivery_repository_unverified");
 		const live = captureWorktreeIds(resolvePhysicalDeliveryIdentity(repoRoot));
@@ -724,21 +683,18 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			throw new Error("delivery_repository_unverified");
 		}
 	}
-
 	function assertReadyToWrite(signal?: AbortSignal, beforeWrite?: () => void, assertAuthority?: () => void): void {
 		signal?.throwIfAborted();
 		beforeWrite?.();
 		if (assertAuthority && assertAuthority !== beforeWrite) assertAuthority();
 		assertVerifiedWorktree();
 	}
-
 	async function requireCleanHead(expectedSha: string, signal?: AbortSignal): Promise<void> {
 		if ((await porcelainPaths(deliveryRoot, signal)).length)
 			throw new CandidateChangedBeforeDispatch("commit_required_for_dirty_candidate");
 		const head = await gitText(deliveryRoot, ["rev-parse", "HEAD"], { signal });
 		if (head !== expectedSha) throw new CandidateChangedBeforeDispatch("stale_candidate");
 	}
-
 	async function assertOwnedPaths(
 		paths: readonly string[],
 		signal?: AbortSignal,
@@ -761,7 +717,6 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
 		return { parent, headRef };
 	}
-
 	async function assertTagRefFormat(raw: unknown, signal?: AbortSignal): Promise<{ name: string; ref: string }> {
 		const name = assertValidTagName(raw);
 		const ref = `refs/tags/${name}`;
@@ -772,7 +727,6 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		}
 		return { name, ref };
 	}
-
 	async function certifyOwnedCandidate(
 		rawPaths: readonly string[],
 		signal?: AbortSignal,
@@ -815,7 +769,6 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			releaseTail();
 		}
 	}
-
 	return {
 		certifyOwnedCandidate,
 		async commit(request) {

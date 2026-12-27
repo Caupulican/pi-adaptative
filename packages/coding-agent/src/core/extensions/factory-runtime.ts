@@ -555,9 +555,7 @@ function createExtensionAPI(
 			} catch (error) {
 				if (previousTool !== undefined) extension.tools.set(tool.name, previousTool);
 				else extension.tools.delete(tool.name);
-				try {
-					runtime.refreshTools(undefined, !refreshed);
-				} catch {}
+				runtime.refreshTools(undefined, !refreshed);
 				throw error;
 			}
 		},

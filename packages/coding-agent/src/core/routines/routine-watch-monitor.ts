@@ -32,7 +32,6 @@ import { routineWorkerAuthority, type WorkerWatchAuthority } from "./worker-watc
 
 /** Wait after the last file-system event before a file or process is observed, so a burst of writes is one observation. */
 const WATCH_DEBOUNCE_MS = 300;
-
 /** One watch a monitor samples, as its store lists it: its id (a routine's or a session watch's), incarnation and condition. */
 export interface ObservedWatch {
 	readonly routineId: string;
@@ -98,17 +97,14 @@ export interface RoutineWatchMonitorDeps {
 
 /** Consecutive checks of a watch the session refused before its armer is told: one refused tick is not a failing watch. */
 const WATCH_FAILING_AFTER = 5;
-
 /** How long an event-driven watch's firing that found the journal full waits before it is offered to the store again. */
 const WATCH_HELD_RETRY_MS = 60_000;
-
 /** Why a watch is failing: its checks are refused or cannot run, or its firing finds no room in the routine journal. */
 export type WatchFailingCause = "check-failed" | "journal-full";
 
 /** The reason a firing the journal has no room for is held, in the words the armer is told. */
 const JOURNAL_FULL_REASON =
 	"the routine journal has no room for another firing until earlier runs settle or their results are delivered";
-
 /**
  * A watch whose last `failures` attempts failed for one `cause`: checks the session refused or could not run, or a firing
  * the journal had no room for; with the reason in plain words (redacted and bounded).
@@ -143,21 +139,17 @@ interface ArmedWatch {
 	failingReported: boolean;
 	failingDelivery: WatchFailingDelivery<WatchFailing> | undefined;
 }
-
 /** Why a condition is not being followed, as a class for the log; never the condition itself. */
 type SkipClass = "watcher-failed";
-
 /** One directory whose events report a path or a managed process; `name` limits them to one entry of it. */
 interface FollowTarget {
 	readonly directory: string;
 	readonly recursive: boolean;
 	readonly name?: string;
 }
-
 function followKey(target: FollowTarget): string {
 	return `${target.directory}|${target.recursive}|${target.name ?? ""}`;
 }
-
 function isDirectory(path: string): boolean {
 	try {
 		return statSync(path).isDirectory();
@@ -165,7 +157,6 @@ function isDirectory(path: string): boolean {
 		return false;
 	}
 }
-
 /** The directories to watch for a path that is not a file: a pattern's fixed base (the nearest one that exists), recursive when it reaches deeper than one level. */
 function patternTarget(pattern: string): FollowTarget {
 	const { base, deeper } = splitWatchPattern(pattern);
@@ -173,7 +164,6 @@ function patternTarget(pattern: string): FollowTarget {
 	while (!isDirectory(directory) && dirname(directory) !== directory) directory = dirname(directory);
 	return { directory, recursive: deeper };
 }
-
 /**
  * Where the events of a condition come from: a file or folder through its own folder (a rename-over save or a
  * not-yet-existing path still reports) and, for a folder watched for changes, the folder itself; a pattern through
@@ -192,13 +182,11 @@ function followTargets(condition: WatchCondition, agentDir: string): FollowTarge
 		targets.push({ directory: condition.path, recursive: false });
 	return targets;
 }
-
 function watchesOf(
 	routine: RoutineDefinitionView,
 ): routine is RoutineDefinitionView & { schedule: RoutineWatchSchedule } {
 	return routine.schedule.kind === "event" && routine.schedule.source === "watch";
 }
-
 /** Join every pending stop or observation. Keep synchronous release failures ahead of asynchronous ones. */
 export function finishRoutineShutdown(
 	done: PromiseWithResolvers<void>,
@@ -227,17 +215,14 @@ export class RoutineWatchMonitor {
 	private unsubscribe: (() => void) | undefined;
 	private disposed = false;
 	private disposeCompletion: Promise<void> | undefined;
-
 	constructor(deps: RoutineWatchMonitorDeps) {
 		this.deps = deps;
 	}
-
 	start(): void {
 		if (this.disposed || this.unsubscribe) return;
 		this.unsubscribe = this.deps.watches.subscribe(() => this.onStoreChange());
 		this.sync();
 	}
-
 	dispose(): Promise<void> {
 		if (this.disposeCompletion) return this.disposeCompletion;
 		this.disposed = true;
@@ -258,11 +243,9 @@ export class RoutineWatchMonitor {
 		finishRoutineShutdown(done, observations, message, failures);
 		return this.disposeCompletion;
 	}
-
 	private get active(): boolean {
 		return !this.disposed && !this.deps.isDisposed();
 	}
-
 	private onStoreChange(): void {
 		if (!this.active) return;
 		try {
@@ -272,7 +255,6 @@ export class RoutineWatchMonitor {
 			this.warn(error);
 		}
 	}
-
 	/** Arms what the store's enabled, unended watches ask for and disarms what no longer applies. */
 	private sync(): void {
 		const wanted = new Map<string, ObservedWatch>();
@@ -290,7 +272,6 @@ export class RoutineWatchMonitor {
 		for (const [routineId, routine] of wanted)
 			if (!this.armed.has(routineId) && this.skipped.get(routineId) !== watchKey(routine)) this.arm(routine);
 	}
-
 	private arm(routine: ObservedWatch): void {
 		const { condition } = routine;
 		const key = watchKey(routine);
@@ -334,7 +315,6 @@ export class RoutineWatchMonitor {
 		// The first observation sets the baseline (or fires, when the store's cursor says the state changed while closed).
 		void this.observe(watch);
 	}
-
 	/** Brings the directory watchers of an event-driven condition in line with where its events come from now. */
 	private follow(watch: ArmedWatch): void {
 		const wanted = new Map(
@@ -365,7 +345,6 @@ export class RoutineWatchMonitor {
 			watch.watchers.set(key, watcher);
 		}
 	}
-
 	private debounce(watch: ArmedWatch): void {
 		if (!this.active || watch.abort.signal.aborted || this.armed.get(watch.routineId) !== watch) return;
 		if (watch.timer !== undefined) this.deps.timers.clearTimeout(watch.timer);
@@ -374,13 +353,11 @@ export class RoutineWatchMonitor {
 			void this.observe(watch);
 		}, WATCH_DEBOUNCE_MS);
 	}
-
 	private skip(routineId: string, key: string, condition: WatchCondition, reason: SkipClass, error: unknown): void {
 		this.skipped.set(routineId, key);
 		harnessLog.debug("routines", "a watch was skipped", { routineId, condition: condition.type, reason });
 		this.warn(error);
 	}
-
 	/** One observation, then the next on the cadence of a timer-based condition (never overlapping the last). */
 	private observe(watch: ArmedWatch): Promise<void> {
 		if (watch.running) {
@@ -398,12 +375,10 @@ export class RoutineWatchMonitor {
 		);
 		return observation;
 	}
-
 	private forgetObservation(watch: ArmedWatch, active: Set<Promise<void>>, observation: Promise<void>): void {
 		active.delete(observation);
 		if (active.size === 0 && this.observations.get(watch) === active) this.observations.delete(watch);
 	}
-
 	private async observeRunning(watch: ArmedWatch): Promise<void> {
 		try {
 			let sample: WatchSample | undefined;
@@ -443,7 +418,6 @@ export class RoutineWatchMonitor {
 			}
 		}
 	}
-
 	/**
 	 * Counts a check the session refused or could not run, or a firing the journal had no room for: a failure that stays
 	 * until something is changed. A check with no observation (the target is down, a network error, a timeout) is not
@@ -484,7 +458,6 @@ export class RoutineWatchMonitor {
 		watch.failingDelivery = delivery;
 		delivery.start();
 	}
-
 	/**
 	 * An attempt that worked ends the streak of its own cause only: a check that ran ends a check-failed streak, a firing
 	 * the journal took (or held behind an undelivered one) ends a journal-full streak. A later failure starts counting
@@ -498,7 +471,6 @@ export class RoutineWatchMonitor {
 		watch.failingDelivery?.cancel();
 		watch.failingDelivery = undefined;
 	}
-
 	/**
 	 * The session does not admit this check now (a command its rules refuse): nothing is observed, nothing fires, and the
 	 * reason is recorded once in plain words. The watch stays armed and tries again on its next tick, since a grant the
@@ -511,7 +483,6 @@ export class RoutineWatchMonitor {
 		});
 		this.reportOnce(watch.routineId, error);
 	}
-
 	/** One plain-words warning per distinct reason: a watch that keeps failing the same way says so once. */
 	private reportOnce(routineId: string, error: unknown): void {
 		const reason = error instanceof Error ? error.message : String(error);
@@ -519,7 +490,6 @@ export class RoutineWatchMonitor {
 		this.faults.set(routineId, reason);
 		this.warn(error);
 	}
-
 	/** A pattern's base or a watched folder may appear after the watch is armed: its watchers move with it. */
 	private refollow(watch: ArmedWatch): void {
 		try {
@@ -530,7 +500,6 @@ export class RoutineWatchMonitor {
 			this.skip(watch.routineId, watch.key, watch.condition, "watcher-failed", error);
 		}
 	}
-
 	private async submit(watch: ArmedWatch, sample: WatchSample): Promise<void> {
 		if (!this.active || watch.abort.signal.aborted) return;
 		try {
@@ -570,7 +539,6 @@ export class RoutineWatchMonitor {
 			this.reportOnce(watch.routineId, error);
 		}
 	}
-
 	/**
 	 * A firing the journal has no room for: counted as a failing attempt, and offered again after
 	 * {@link WATCH_HELD_RETRY_MS} when the watch has no timer of its own, since a file event or a store change may never
@@ -592,13 +560,11 @@ export class RoutineWatchMonitor {
 			if (watch.pending) void this.submit(watch, watch.pending);
 		}, WATCH_HELD_RETRY_MS);
 	}
-
 	private disarm(watch: ArmedWatch): void {
 		const failures = this.release(watch);
 		if (failures.length > 0)
 			this.warn(new AggregateError(failures, "Routine watch could not close its directory watchers"));
 	}
-
 	/** Abort sampling, clear cadence, and close every owned handle; callers decide how to report captured failures. */
 	private release(watch: ArmedWatch): unknown[] {
 		const failures: unknown[] = [];
@@ -620,7 +586,6 @@ export class RoutineWatchMonitor {
 		failures.push(...this.closeWatchers(watch));
 		return failures;
 	}
-
 	private closeWatchers(watch: ArmedWatch): unknown[] {
 		const failures: unknown[] = [];
 		for (const [key, watcher] of watch.watchers) {
@@ -635,7 +600,6 @@ export class RoutineWatchMonitor {
 		else this.retiredWatchers.delete(watch);
 		return failures;
 	}
-
 	private warn(error: unknown): void {
 		try {
 			this.deps.warn(

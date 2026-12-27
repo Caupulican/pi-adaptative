@@ -8915,7 +8915,7 @@ export default function (pi) {
 			JSON.stringify({
 				resourceProfiles: {
 					allow: { extensions: { allow: ["r30-tx.ts"], block: ["tps"] }, tools: { allow: ["*"] } },
-					owner_denied_read_only: { extensions: { block: ["*"] }, tools: { allow: ["read"] } },
+					"owner-denied-read-only": { extensions: { block: ["*"] }, tools: { allow: ["read"] } },
 					deny: { extensions: { block: ["*"] }, tools: { block: ["*"] } },
 				},
 				activeResourceProfiles: ["allow"],
@@ -8997,11 +8997,11 @@ export default function (pi) {
 			nonRevokingSpy.mockRestore();
 			expect(txSession.agent.state.tools.length).toBe(allowToolCount);
 			expect(txSession.getToolDefinition("r30_tx_orig")?.label).toBe("Orig");
-			// Codex #4 (R33): consecutive allow -> owner_denied_read_only -> deny policy switches prune read and ext tools without unbounded recursion.
+			// Codex #4 (R33): consecutive allow -> owner-denied-read-only -> deny policy switches prune read and ext tools without unbounded recursion.
 			let rebuildCalls = 0;
 			const seqSpy = vi.spyOn(spyBuilder, "rebuildSystemPrompt").mockImplementation((toolNames) => {
 				rebuildCalls += 1;
-				if (rebuildCalls === 1) txSm.setRuntimeResourceProfiles(["owner_denied_read_only"]);
+				if (rebuildCalls === 1) txSm.setRuntimeResourceProfiles(["owner-denied-read-only"]);
 				else if (rebuildCalls === 2) txSm.setRuntimeResourceProfiles(["deny"]);
 				return origRebuild(toolNames);
 			});
@@ -9057,11 +9057,11 @@ export default function (pi) {
 						extensions: { allow: ["r30-eager-a.ts", "r30-eager-b.ts"], block: ["tps"] },
 						tools: { allow: ["*"] },
 					},
-					deny_tool_a: {
+					"deny-tool-a": {
 						extensions: { allow: ["r30-eager-a.ts"], block: ["tps"] },
 						tools: { allow: ["read"] },
 					},
-					only_b: { extensions: { allow: ["r30-eager-b.ts"], block: ["tps"] }, tools: { allow: ["*"] } },
+					"only-b": { extensions: { allow: ["r30-eager-b.ts"], block: ["tps"] }, tools: { allow: ["*"] } },
 				},
 				activeResourceProfiles: ["both"],
 			}),
@@ -9069,7 +9069,7 @@ export default function (pi) {
 		const eagerSm = SettingsManager.create(eagerCwd, eagerAgentDir, { projectTrusted: true });
 		globals[eagerHookKey] = {
 			pi: undefined as undefined | { registerTool: (t: unknown) => void },
-			revoke: () => eagerSm.setRuntimeResourceProfiles(["only_b"]),
+			revoke: () => eagerSm.setRuntimeResourceProfiles(["only-b"]),
 		};
 		const eagerLoader = new DefaultResourceLoader({
 			cwd: eagerCwd,
@@ -9099,7 +9099,7 @@ export default function (pi) {
 			const savedToolA = eagerSession.getToolDefinition("r30_eager_a_tool")!;
 			expect(savedToolA).toBeDefined();
 			// Tool-only denial while extension stays admitted blocks saved eager handle.
-			eagerSm.setRuntimeResourceProfiles(["deny_tool_a"]);
+			eagerSm.setRuntimeResourceProfiles(["deny-tool-a"]);
 			await expect(
 				savedToolA.execute("c-tool-deny", {}, undefined, undefined, undefined as never),
 			).rejects.toThrow();
@@ -9123,6 +9123,120 @@ export default function (pi) {
 			await expect(savedToolA2.execute("c1", {}, undefined, undefined, undefined as never)).rejects.toThrow();
 		} finally {
 			await eagerSession.disposeAndWait();
+		}
+
+		// Codex #6 (R33): policy-drift pruning uses exact owner identity without reading live extension getters.
+		const r34Root = makeTempDir("pi-sdk-r33-6-");
+		const r34Cwd = join(r34Root, "project");
+		const r34AgentDir = join(r34Root, "agent");
+		const r34ExtDir = join(r34AgentDir, "extensions");
+		mkdirSync(r34Cwd, { recursive: true });
+		mkdirSync(r34ExtDir, { recursive: true });
+		const r34A = join(r34ExtDir, "r34-a.ts");
+		const r34B = join(r34ExtDir, "r34-b.ts");
+		const r34Key = "__piSdkR33_6__";
+		globals[r34Key] = {
+			piB: undefined as undefined | { registerTool: (t: unknown) => void },
+			throwGetter: false,
+		};
+		writeFileSync(
+			r34A,
+			`export default function (pi) {
+	pi.registerTool({ name: "r34_shared", label: "FromA", description: "FromA", parameters: { type: "object", properties: {} }, async execute() { return { content: [{ type: "text", text: "a" }], details: {} }; } });
+	pi.registerTool({ name: "r34_only_a", label: "OnlyA", description: "OnlyA", parameters: { type: "object", properties: {} }, async execute() { return { content: [{ type: "text", text: "oa" }], details: {} }; } });
+}`,
+		);
+		writeFileSync(
+			r34B,
+			`export default function (pi) {
+	const state = globalThis[${JSON.stringify(r34Key)}];
+	state.piB = pi;
+	pi.registerTool({ name: "r34_shared", label: "FromB", description: "FromB", parameters: { type: "object", properties: {} }, async execute() { return { content: [{ type: "text", text: "b" }], details: {} }; } });
+	const throwingTool = {
+		name: "r34_throwing_b",
+		description: "ThrowingB",
+		parameters: { type: "object", properties: {} },
+		get label() { if (state.throwGetter) throw new Error("r34 getter exploded"); return "ThrowingB"; },
+		async execute() { return { content: [{ type: "text", text: "tb" }], details: {} }; },
+	};
+	pi.registerTool(throwingTool);
+}`,
+		);
+		writeFileSync(
+			join(r34AgentDir, "settings.json"),
+			JSON.stringify({
+				resourceProfiles: {
+					both: { extensions: { allow: ["r34-a.ts", "r34-b.ts"], block: ["tps"] }, tools: { allow: ["*"] } },
+					"only-b": { extensions: { allow: ["r34-b.ts"], block: ["tps"] }, tools: { allow: ["*"] } },
+				},
+				activeResourceProfiles: ["both"],
+			}),
+		);
+		const r34Sm = SettingsManager.create(r34Cwd, r34AgentDir, { projectTrusted: true });
+		const r34Loader = new DefaultResourceLoader({
+			cwd: r34Cwd,
+			agentDir: r34AgentDir,
+			settingsManager: r34Sm,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		const r34Auth = AuthStorage.inMemory();
+		const { session: r34Session } = await createAgentSession({
+			cwd: r34Cwd,
+			agentDir: r34AgentDir,
+			settingsManager: r34Sm,
+			resourceLoader: r34Loader,
+			authStorage: r34Auth,
+			modelRegistry: ModelRegistry.inMemory(r34Auth),
+			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(r34AgentDir), r34Cwd),
+			executionLoopMode: "legacy_goal",
+			systemOneEnabled: false,
+		});
+		try {
+			await r34Session.bindExtensions({ onError: () => {} });
+			await r34Session.loadExtensionLive(r34A);
+			await r34Session.loadExtensionLive(r34B);
+			expect(r34Session.getToolDefinition("r34_shared")?.label).toBe("FromA");
+			expect(r34Session.getToolDefinition("r34_only_a")?.label).toBe("OnlyA");
+			expect(r34Session.getToolDefinition("r34_throwing_b")?.label).toBe("ThrowingB");
+			const r34SpyBuilder = r34Session["_systemPromptBuilder"] as unknown as {
+				rebuildSystemPrompt: (toolNames: string[]) => string;
+			};
+			const r34State = globals[r34Key] as {
+				piB: { registerTool: (t: unknown) => void };
+				throwGetter: boolean;
+			};
+			const r34Spy = vi.spyOn(r34SpyBuilder, "rebuildSystemPrompt").mockImplementationOnce(() => {
+				r34State.throwGetter = true;
+				r34Sm.setRuntimeResourceProfiles(["only-b"]);
+				throw new Error("r34 drift boom");
+			});
+			expect(() =>
+				r34State.piB.registerTool({
+					name: "r34_trigger",
+					label: "Trigger",
+					description: "Trigger",
+					parameters: { type: "object", properties: {} },
+					async execute() {
+						return { content: [], details: {} };
+					},
+				}),
+			).toThrow(/r34 drift boom/i);
+			r34Spy.mockRestore();
+			expect(r34Session.getToolDefinition("r34_only_a")).toBeUndefined();
+			expect(r34Session.getAllTools().map((t) => t.name)).not.toContain("r34_only_a");
+			expect(r34Session.getToolDefinition("r34_shared")).toBeUndefined();
+			expect(r34Session.getAllTools().map((t) => t.name)).not.toContain("r34_shared");
+			expect(r34Session.agent.state.tools.map((t) => t.name)).not.toContain("r34_shared");
+			r34State.throwGetter = false;
+			expect(r34Session.getToolDefinition("r34_throwing_b")?.label).toBe("ThrowingB");
+			expect(r34Session.getAllTools().map((t) => t.name)).toContain("r34_throwing_b");
+			expect(r34Session.agent.state.tools.map((t) => t.name)).toContain("r34_throwing_b");
+		} finally {
+			await r34Session.disposeAndWait();
 		}
 	});
 
@@ -9535,7 +9649,8 @@ export default function (pi) {
 				cwd,
 				agentDir,
 				settingsManager: sm,
-				noExtensions: mode === "live",
+				noExtensions: true,
+				additionalExtensionPaths: mode === "reload" ? [extA, extB] : undefined,
 				noSkills: true,
 				noPromptTemplates: true,
 				noThemes: true,
@@ -9786,8 +9901,8 @@ export default function (pi) {
 		writeFileSync(
 			join(assistProj, ".pi", "settings.json"),
 			JSON.stringify({
-				resourceProfiles: { proj_grant: { prompts: { allow: ["assisted.md"] } } },
-				activeResourceProfiles: ["base", "proj_grant", "ops"],
+				resourceProfiles: { "proj-grant": { prompts: { allow: ["assisted.md"] } } },
+				activeResourceProfiles: ["base", "proj-grant", "ops"],
 			}),
 		);
 		writeFileSync(
@@ -10026,8 +10141,9 @@ export default function (pi) {
 					join(p3a, ".pi", "settings.json"),
 					JSON.stringify({
 						resourceProfiles: {
-							ops: { prompts: { allow: ["user-grant.md"] } },
+							"proj-grant": { prompts: { allow: ["user-grant.md"] } },
 						},
+						activeResourceProfiles: ["base", "proj-grant", "ops"],
 					}),
 				);
 			}
@@ -10047,6 +10163,54 @@ export default function (pi) {
 			else expect(sm3a.getResourceProfileFilter("tools").allow).toContain("bash");
 			await loader3a.dispose();
 		}
+
+		// Codex #4 (R33): conflicting base definitions across global vs project settings isolate State 1, State 2, and State 3.
+		const p34c = join(root, "r33-4-conflict-proj");
+		const a34c = join(root, "r33-4-conflict-agent");
+		mkdirSync(join(p34c, ".pi"), { recursive: true });
+		mkdirSync(join(a34c, "prompts"), { recursive: true });
+		writeFileSync(
+			join(a34c, "settings.json"),
+			JSON.stringify({
+				projectContextFiles: "on-demand",
+				resourceProfiles: {
+					base: { prompts: { allow: ["user-grant.md"] }, tools: { allow: ["read"] } },
+				},
+				activeResourceProfiles: ["base", "ops"],
+			}),
+		);
+		writeFileSync(
+			join(p34c, ".pi", "settings.json"),
+			JSON.stringify({
+				resourceProfiles: {
+					base: { prompts: { allow: ["none.md"] }, tools: { allow: ["read"] } },
+				},
+			}),
+		);
+		writeFileSync(
+			join(p34c, "AGENTS.md"),
+			`<resource-profile name="ops">{"prompts":{"allow":["user-grant.md"]}}</resource-profile>\n`,
+		);
+		writeFileSync(
+			join(a34c, "prompts", "user-grant.md"),
+			`---\ndescription: grant\n---\n<resource-profile name="ops">{"tools":{"allow":["bash"]}}</resource-profile>\n`,
+		);
+		const sm34c = SettingsManager.create(p34c, a34c, { projectTrusted: true });
+		const loader34c = new DefaultResourceLoader({
+			cwd: p34c,
+			agentDir: a34c,
+			settingsManager: sm34c,
+			noExtensions: true,
+			noSkills: true,
+			noThemes: true,
+		});
+		await loader34c.reload();
+		expect(sm34c.getResourceProfileFilter("tools").allow).toContain("bash");
+		sm34c.applyOverrides({ projectContextFiles: "off" });
+		expect(sm34c.getResourceProfileFilter("tools").allow).not.toContain("bash");
+		sm34c.setProjectTrusted(false);
+		expect(sm34c.getResourceProfileFilter("tools").allow).toContain("bash");
+		await loader34c.dispose();
 
 		// Codex #3B (R33): actual session.reload() where old extension's session_shutdown retargets contributing AGENTS.md symlink.
 		const s3bProj = join(root, "r33-3b-proj");
@@ -10089,14 +10253,33 @@ export default function (pi) {
 			);
 			const globals = globalThis as unknown as Record<string, unknown>;
 			const s3bFlagKey = "__piSdkR33_3b__";
-			globals[s3bFlagKey] = { retarget: false };
+			globals[s3bFlagKey] = { retarget: false, gen: 0 };
 			writeFileSync(
 				join(s3bExtDir, "retarget3b.ts"),
-				`import { symlinkSync, unlinkSync } from "node:fs"; export default function (pi) { pi.on("session_shutdown", () => { if (!globalThis[${JSON.stringify(s3bFlagKey)}].retarget) return; unlinkSync(${JSON.stringify(s3bLink)}); symlinkSync(${JSON.stringify(s3bBenign)}, ${JSON.stringify(s3bLink)}); }); }`,
+				`import { symlinkSync, unlinkSync } from "node:fs"; export default function (pi) {
+	const s = globalThis[${JSON.stringify(s3bFlagKey)}];
+	s.gen += 1;
+	pi.registerProvider("r33-3b-survivor", {
+		baseUrl: "http://127.0.0.1:9/v" + s.gen,
+		apiKey: "test-key-r33-3b",
+		api: "openai-completions",
+		models: [{ id: "m", name: "Survivor", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 16384, maxTokens: 4096 }],
+	});
+	pi.on("session_shutdown", () => { if (!s.retarget) return; unlinkSync(${JSON.stringify(s3bLink)}); symlinkSync(${JSON.stringify(s3bBenign)}, ${JSON.stringify(s3bLink)}); });
+}`,
 			);
+			const s3bExtPath = join(s3bExtDir, "ext3b.ts");
 			writeFileSync(
-				join(s3bExtDir, "ext3b.ts"),
-				`export default function (pi) { pi.registerTool({ name: "r33_3b_tool", label: "3B", description: "3B", parameters: { type: "object", properties: {} }, async execute() { return { content: [], details: {} }; } }); }`,
+				s3bExtPath,
+				`export default function (pi) {
+	pi.registerProvider("r33-3b-evicted", {
+		baseUrl: "http://127.0.0.1:9/evicted",
+		apiKey: "test-key-r33-3b",
+		api: "openai-completions",
+		models: [{ id: "m", name: "Evicted", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 16384, maxTokens: 4096 }],
+	});
+	pi.registerTool({ name: "r33_3b_tool", label: "3B", description: "3B", parameters: { type: "object", properties: {} }, async execute() { return { content: [], details: {} }; } });
+}`,
 			);
 			const s3bSm = SettingsManager.create(s3bProj, s3bAgent, { projectTrusted: true });
 			const s3bLoader = new DefaultResourceLoader({
@@ -10108,13 +10291,14 @@ export default function (pi) {
 			});
 			await s3bLoader.reload();
 			const s3bAuth = AuthStorage.inMemory();
+			const s3bModelRegistry = ModelRegistry.inMemory(s3bAuth);
 			const { session: s3bSession } = await createAgentSession({
 				cwd: s3bProj,
 				agentDir: s3bAgent,
 				settingsManager: s3bSm,
 				resourceLoader: s3bLoader,
 				authStorage: s3bAuth,
-				modelRegistry: ModelRegistry.inMemory(s3bAuth),
+				modelRegistry: s3bModelRegistry,
 				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(s3bAgent), s3bProj),
 				executionLoopMode: "legacy_goal",
 				systemOneEnabled: false,
@@ -10122,12 +10306,17 @@ export default function (pi) {
 			try {
 				await s3bSession.bindExtensions({ onError: () => {} });
 				expect(s3bSession.getAllTools().map((t) => t.name)).toContain("r33_3b_tool");
+				expect(s3bModelRegistry.find("r33-3b-evicted", "m")).toBeDefined();
+				expect(s3bModelRegistry.find("r33-3b-survivor", "m")?.baseUrl).toBe("http://127.0.0.1:9/v1");
 				(globals[s3bFlagKey] as { retarget: boolean }).retarget = true;
-				await s3bSession.reload();
+				await expect(s3bSession.reloadExtension(s3bExtPath)).rejects.toThrow(/denied/i);
 				expect(s3bLoader.getPrompts().prompts.map((p) => p.name)).not.toContain("dep3b");
 				expect(s3bSm.getResourceProfileFilter("tools").allow).not.toContain("bash");
 				expect(s3bSession.getAllTools().map((t) => t.name)).not.toContain("r33_3b_tool");
 				expect(s3bSession.getToolDefinition("r33_3b_tool")).toBeUndefined();
+				expect(s3bModelRegistry.find("r33-3b-evicted", "m")).toBeUndefined();
+				expect(s3bLoader.getExtensions().runtime.providerRegistrations.has("r33-3b-evicted")).toBe(false);
+				expect(s3bModelRegistry.find("r33-3b-survivor", "m")?.baseUrl).toBe("http://127.0.0.1:9/v2");
 			} finally {
 				await s3bSession.disposeAndWait();
 			}
@@ -10236,6 +10425,48 @@ export default function (pi) {
 			// Leaf-symlink control under tools]/link: alias must not dereference to target.
 			expect(matchesResourceProfilePattern(realTarget, ["tools]/link/alias.md"], root)).toBe(false);
 			expect(matchesResourceProfilePattern(realTarget, [join(bracketLink, "alias.md")], root)).toBe(false);
+
+			// Codex #5 (R33): large brace expansions (>64 rows), divergent dir braces, unclosed "{", and leaf symlink control.
+			const tool65 = join(realDir, "tool65.ts");
+			writeFileSync(tool65, "export default function () {}");
+			expect(matchesResourceProfilePattern(tool65, ["link/tool{1..65}.ts"], root)).toBe(true);
+			expect(matchesResourceProfilePattern(tool65, [join(linkDir, "tool{1..65}.ts")], root)).toBe(true);
+			const realDirA = join(root, "realA");
+			const realDirB = join(root, "realB");
+			const linkDirA = join(root, "linkA");
+			const linkDirB = join(root, "linkB");
+			mkdirSync(realDirA, { recursive: true });
+			mkdirSync(realDirB, { recursive: true });
+			const tool65A = join(realDirA, "tool65.ts");
+			const tool65B = join(realDirB, "tool65.ts");
+			writeFileSync(tool65A, "export default function () {}");
+			writeFileSync(tool65B, "export default function () {}");
+			symlinkSync(realDirA, linkDirA, "dir");
+			symlinkSync(realDirB, linkDirB, "dir");
+			expect(matchesResourceProfilePattern(tool65A, ["{linkA,linkB}/tool{1..65}.ts"], root)).toBe(true);
+			expect(matchesResourceProfilePattern(tool65B, ["{linkA,linkB}/tool{1..65}.ts"], root)).toBe(true);
+			expect(matchesResourceProfilePattern(tool65A, [join(root, "{linkA,linkB}", "tool{1..65}.ts")], root)).toBe(
+				true,
+			);
+			expect(matchesResourceProfilePattern(tool65B, [join(root, "{linkA,linkB}", "tool{1..65}.ts")], root)).toBe(
+				true,
+			);
+			const real70 = join(root, "real70");
+			const link70 = join(root, "link70");
+			mkdirSync(real70, { recursive: true });
+			const toolIn70 = join(real70, "tool.ts");
+			writeFileSync(toolIn70, "export default function () {}");
+			symlinkSync(real70, link70, "dir");
+			expect(matchesResourceProfilePattern(toolIn70, ["link{1..70}/tool.ts"], root)).toBe(true);
+			expect(matchesResourceProfilePattern(toolIn70, [join(root, "link{1..70}", "tool.ts")], root)).toBe(true);
+			const openBraceDir = join(root, "tools{");
+			const openBraceLink = join(openBraceDir, "link");
+			mkdirSync(openBraceDir, { recursive: true });
+			symlinkSync(realDir, openBraceLink, "dir");
+			expect(matchesResourceProfilePattern(tool65, ["tools{/link/tool{1..65}.ts"], root)).toBe(true);
+			expect(matchesResourceProfilePattern(tool65, [join(openBraceLink, "tool{1..65}.ts")], root)).toBe(true);
+			expect(matchesResourceProfilePattern(realTarget, ["tools{/link/alias.md"], root)).toBe(false);
+			expect(matchesResourceProfilePattern(realTarget, [join(openBraceLink, "alias.md")], root)).toBe(false);
 		}
 	});
 });

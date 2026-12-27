@@ -15,7 +15,10 @@ import {
 	type ExecutionPathAuthority,
 } from "../../kernel/index.ts";
 import { runWithPersistedOutputMask } from "../../kernel/tool-contracts/persisted-output-mask.ts";
-import { classifyPosixShellInvocation } from "../../kernel/tool-contracts/posix-shell-options.ts";
+import {
+	classifyPosixShellInvocation,
+	tokenHasPosixExpansion,
+} from "../../kernel/tool-contracts/posix-shell-options.ts";
 import {
 	MAX_TRACKED_DIRECTORIES,
 	redirectTakesTarget,
@@ -299,6 +302,8 @@ type CredentialRisk =
 	| "directory_overflow";
 interface ShellInvocationSegment {
 	invocation: string[];
+	/** Parallel to `invocation`: true when the POSIX token can expand at runtime. */
+	unresolved: boolean[];
 	/** The index of the program word: after assignments and unquoted compound-command words; the length when none. */
 	program: number;
 	/** Files read through input redirections (`<`, `N<`, `<>`). */
@@ -315,9 +320,10 @@ function nestedCommandLines(token: ShellToken): string[] {
 		...(token.groups ?? []).map((group) => group.body),
 	];
 }
-function parseShellInvocations(tokens: readonly ShellToken[]): ShellInvocationSegment[] {
+function parseShellInvocations(tokens: readonly ShellToken[], dialect: ShellCommandDialect): ShellInvocationSegment[] {
 	const segments: ShellInvocationSegment[] = [];
 	let invocation: string[] = [];
+	let unresolved: boolean[] = [];
 	let program: number | undefined;
 	let inputs: string[] = [];
 	let nested: string[] = [];
@@ -325,7 +331,7 @@ function parseShellInvocations(tokens: readonly ShellToken[]): ShellInvocationSe
 	let readsPipe = false;
 	const push = () => {
 		if (invocation.length > 0 || inputs.length > 0)
-			segments.push({ invocation, program: program ?? invocation.length, inputs, nested, readsPipe });
+			segments.push({ invocation, unresolved, program: program ?? invocation.length, inputs, nested, readsPipe });
 	};
 	for (const token of tokens) {
 		if (token.kind === "arg") {
@@ -337,6 +343,7 @@ function parseShellInvocations(tokens: readonly ShellToken[]): ShellInvocationSe
 					(!token.quoted && COMPOUND_COMMAND_WORDS.has(token.value));
 				if (program === undefined && !prefix) program = invocation.length;
 				invocation.push(token.value);
+				unresolved.push(dialect === "posix" && tokenHasPosixExpansion(token));
 			}
 			redirectTarget = undefined;
 			continue;
@@ -351,6 +358,7 @@ function parseShellInvocations(tokens: readonly ShellToken[]): ShellInvocationSe
 		}
 		push();
 		invocation = [];
+		unresolved = [];
 		program = undefined;
 		inputs = [];
 		nested = [];
@@ -462,17 +470,23 @@ function inspectToolCredentialRisk(
 interface ParsedInvocationCommand {
 	toolName: string;
 	args: string[];
+	unresolved: boolean[];
 	searchTool?: ShellContentSearchTool;
 	envRisk?: "process_environment";
 	isInspectionCommand: boolean;
 }
-function parseInvocationCommand(invocation: readonly string[], index: number): ParsedInvocationCommand {
+function parseInvocationCommand(
+	invocation: readonly string[],
+	unresolvedFlags: readonly boolean[],
+	index: number,
+): ParsedInvocationCommand {
 	const toolName = (invocation[index].split(/[\\/]/u).at(-1) ?? "").toLowerCase().replace(/\.exe$/u, "");
 	const args = invocation.slice(index + 1);
 	const inspected = inspectToolCredentialRisk(toolName, args);
 	return {
 		toolName,
 		args,
+		unresolved: unresolvedFlags.slice(index + 1),
 		searchTool: inspected.searchTool,
 		envRisk: inspected.risk,
 		isInspectionCommand: SHELL_INSPECTION_COMMANDS.has(toolName),
@@ -518,18 +532,50 @@ function workingDirectoriesAfter(
 	}
 	return next.length > MAX_TRACKED_DIRECTORIES ? undefined : next;
 }
-/** The command line a shell program runs from its arguments (`bash -c '...'`, `pwsh -Command ...`), judged like its caller's. */
-function nestedShellScript(
+const FISH_OTHER_VALUE_SHORT = new Set(["d", "o", "f", "p", "P"]);
+function fishAttachedCommand(arg: string): string | undefined {
+	if (!arg.startsWith("-") || arg.startsWith("--")) return undefined;
+	for (let k = 1; k < arg.length; k++) {
+		const ch = arg[k]!;
+		if (FISH_OTHER_VALUE_SHORT.has(ch)) return undefined;
+		if (ch === "c" || ch === "C") return k + 1 < arg.length ? arg.slice(k + 1) : undefined;
+	}
+	return undefined;
+}
+/** Command lines a shell program runs from its arguments (`bash -c '...'`, `pwsh -Command ...`, or args past an unresolved option). */
+function nestedShellScripts(
 	toolName: string,
 	args: readonly string[],
-): { line: string; dialect: ShellCommandDialect } | undefined {
-	const mode = classifyPosixShellInvocation([toolName, ...args].map((value) => ({ value })));
-	if (mode?.kind === "inline" && mode.scriptIndex !== undefined) return { line: mode.script, dialect: "posix" };
+	unresolved: readonly boolean[],
+): { lines: string[]; dialect: ShellCommandDialect } | undefined {
+	const mode = classifyPosixShellInvocation([
+		{ value: toolName, unresolved: false },
+		...args.map((value, index) => ({ value, unresolved: Boolean(unresolved[index]) })),
+	]);
+	if (mode) {
+		const lines: string[] = [];
+		const add = (line: string) => {
+			if (line && !lines.includes(line)) lines.push(line);
+		};
+		if (mode.kind === "inline" && mode.scriptIndex !== undefined) add(mode.script);
+		if (mode.kind !== "query" && mode.unresolved) {
+			const first = unresolved.indexOf(true);
+			for (let i = first < 0 ? 0 : first; i < args.length; i++) {
+				const arg = args[i]!;
+				add(arg);
+				if (mode.shell === "fish") {
+					const attached = /^--(?:init-)?command=(.+)$/su.exec(arg)?.[1] ?? fishAttachedCommand(arg);
+					if (attached) add(attached);
+				}
+			}
+		}
+		return lines.length > 0 ? { lines, dialect: "posix" } : undefined;
+	}
 	if (toolName !== "powershell" && toolName !== "pwsh") return undefined;
 	const option = args.findIndex((arg) => /^-(?:c|command)$/iu.test(arg));
 	return option < 0 || option + 1 >= args.length
 		? undefined
-		: { line: args.slice(option + 1).join(" "), dialect: "powershell" };
+		: { lines: [args.slice(option + 1).join(" ")], dialect: "powershell" };
 }
 /**
  * The credential walk over one shell command line, shared by the synchronous and asynchronous checks: nested command
@@ -569,14 +615,16 @@ function* shellCredentialRisk(
 		}
 		return undefined;
 	};
-	const segments = parseShellInvocations(shellTokens);
+	const segments = parseShellInvocations(shellTokens, dialect);
 	const programsOnly =
 		!nested &&
 		dialect === "posix" &&
 		segments.every(
 			(segment) =>
 				segment.program >= segment.invocation.length ||
-				DATA_ONLY_PROGRAMS.has(parseInvocationCommand(segment.invocation, segment.program).toolName),
+				DATA_ONLY_PROGRAMS.has(
+					parseInvocationCommand(segment.invocation, segment.unresolved, segment.program).toolName,
+				),
 		);
 	for (const segment of segments) {
 		for (const line of segment.nested) {
@@ -588,12 +636,14 @@ function* shellCredentialRisk(
 		}
 		const end = programsOnly ? Math.min(segment.program + 1, segment.invocation.length) : segment.invocation.length;
 		for (let index = programsOnly ? segment.program : 0; index < end; index++) {
-			const cmd = parseInvocationCommand(segment.invocation, index);
+			const cmd = parseInvocationCommand(segment.invocation, segment.unresolved, index);
 			if (cmd.envRisk) return cmd.envRisk;
-			const script = nestedShellScript(cmd.toolName, cmd.args);
+			const script = nestedShellScripts(cmd.toolName, cmd.args, cmd.unresolved);
 			if (script) {
-				const risk = yield* nestedRisk(script.line, script.dialect);
-				if (risk) return risk;
+				for (const line of script.lines) {
+					const risk = yield* nestedRisk(line, script.dialect);
+					if (risk) return risk;
+				}
 				continue;
 			}
 			if (cmd.searchTool) {

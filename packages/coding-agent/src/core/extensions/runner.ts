@@ -409,6 +409,7 @@ export class ExtensionRunner {
 				throw new Error(`Tool "${def.name}" is not allowed by the active resource profile.`);
 		};
 		return {
+			owner: ext.disposers,
 			sourceInfo: tool.sourceInfo,
 			definition: {
 				...def,

@@ -37,7 +37,6 @@ const GIT_TIMEOUT_MS = 5_000;
 /** When GitHub is asked again for the run a `gh workflow run` started, after the call ended: GitHub creates a dispatched run a few seconds after accepting the dispatch, so the first listing may hold none yet. */
 const DISPATCH_LISTING_DELAYS_MS = [3_000, 10_000, 30_000, 60_000] as const;
 const DISPATCH_LISTING_TIMEOUT_MS = 60_000;
-
 /** A tag a release is cut from: a version, optionally v-prefixed, with a pre-release or build suffix. */
 const VERSION_TAG = /^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$/u;
 /** One updated ref of `git push`'s report: its flag (fast-forward, forced, new), summary, source and destination. */
@@ -52,7 +51,6 @@ const REPO_ARGUMENT = /^(?:[A-Za-z0-9.-]+\/)?([A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_
 const DISPATCH_VALUE_OPTIONS = new Set(["-f", "--field", "-F", "--raw-field"]);
 const PACKAGE_RUNNERS = new Set(["npm", "pnpm", "yarn", "bun"]);
 const LEADING_WRAPPERS = new Set(["sudo", "command", "exec", "nohup", "time", "nice", "doas", "env"]);
-
 /** One arming the host makes for the session. */
 export interface AutoWatchRequest {
 	readonly watchId: string;
@@ -132,7 +130,6 @@ interface StartedCall {
 	readonly dispatches: readonly DispatchedWorkflow[];
 	readonly releases: boolean;
 }
-
 /** What one `gh workflow run` dispatches: the workflow, and the ref and repository when it names them. */
 export interface DispatchedWorkflow {
 	readonly workflow: string;
@@ -146,7 +143,6 @@ interface PlannedWatch {
 	/** Why the watch may never see a result: CI was not known to run for the commit when it was armed. */
 	readonly caveat?: string;
 }
-
 /** What a call's output was read as: the watches to arm, the subjects armed nowhere and why, the pushed commits CI does not run for, the dispatches looked for. */
 interface CallPlan {
 	readonly planned: readonly PlannedWatch[];
@@ -154,7 +150,6 @@ interface CallPlan {
 	readonly noCi: readonly string[];
 	readonly dispatched: readonly DispatchedWorkflow[];
 }
-
 /** The command segments a call runs: a shell call's lexed segments, or a process call's executable and arguments. */
 function commandSegments(toolName: string, args: unknown): readonly (readonly string[])[] {
 	const record = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
@@ -173,7 +168,6 @@ function commandSegments(toolName: string, args: unknown): readonly (readonly st
 	}
 	return [];
 }
-
 /** A segment's tokens past its leading wrappers (`sudo`, `env`, ...) and their options and assignments. */
 function invoked(segment: readonly string[]): readonly string[] {
 	let index = 0;
@@ -186,12 +180,10 @@ function invoked(segment: readonly string[]): readonly string[] {
 	}
 	return segment.slice(index).map((token, position) => (position === 0 ? executableName(token) : token));
 }
-
 function executableName(token: string): string {
 	const base = token.split(/[\\/]/u).pop() ?? token;
 	return base.replace(/\.(?:exe|cmd)$/iu, "").toLowerCase();
 }
-
 /** `gh workflow run <workflow> [--ref ref] [-R repo]`: the workflow it dispatches; undefined for any other command. */
 function dispatchedWorkflow(tokens: readonly string[]): DispatchedWorkflow | undefined {
 	if (tokens[0] !== "gh" || tokens[1] !== "workflow" || tokens[2] !== "run") return undefined;
@@ -214,7 +206,6 @@ function dispatchedWorkflow(tokens: readonly string[]): DispatchedWorkflow | und
 		...(repo === undefined ? {} : { repo }),
 	};
 }
-
 /** A package script whose name starts with `release` (`npm run release:patch`, `pnpm release`, `yarn run release`). */
 function runsReleaseScript(tokens: readonly string[]): boolean {
 	if (!PACKAGE_RUNNERS.has(tokens[0] ?? "")) return false;
@@ -222,7 +213,6 @@ function runsReleaseScript(tokens: readonly string[]): boolean {
 	const script = verb === "run" || verb === "run-script" ? tokens[2] : tokens[0] === "npm" ? undefined : verb;
 	return script !== undefined && /^release(?:$|[:._-])/u.test(script);
 }
-
 /** What a call starting now may start outside the session; undefined for a call that starts nothing a watch reads. */
 function resolveGitPushDir(segment: readonly string[], currentCwd: string): string | undefined {
 	if (segment[0] !== "git") return undefined;
@@ -256,7 +246,6 @@ function resolveGitPushDir(segment: readonly string[], currentCwd: string): stri
 	}
 	return undefined;
 }
-
 function pushDirectories(toolName: string, args: unknown, baseCwd: string): readonly string[] {
 	const name = toolName.toLowerCase();
 	if (name === "run_process" || name === "run-process") {
@@ -304,7 +293,6 @@ export function classifyStartedCall(
 type PushedRef =
 	| { readonly kind: "tag"; readonly tag: string }
 	| { readonly kind: "commit"; readonly revision: string; readonly destination: string };
-
 /** The refs `git push`'s report says it created or updated; rejected, deleted and up-to-date refs are none. */
 export function pushedRefs(output: string): PushedRef[] {
 	const refs: PushedRef[] = [];
@@ -351,7 +339,6 @@ function resolveCommit(cwd: string, revision: string): Promise<string | undefine
 		);
 	});
 }
-
 function resultText(result: unknown): string {
 	const content = result && typeof result === "object" ? Reflect.get(result, "content") : undefined;
 	if (!Array.isArray(content)) return "";
@@ -363,7 +350,6 @@ function resultText(result: unknown): string {
 		)
 		.join("\n");
 }
-
 /** The stub a call handed off to the background ends with (`BackgroundToolTaskController.handoff`): its task, running. */
 function isBackgroundHandoff(result: unknown): boolean {
 	const details = result && typeof result === "object" ? Reflect.get(result, "details") : undefined;
@@ -374,7 +360,6 @@ function isBackgroundHandoff(result: unknown): boolean {
 		Reflect.get(details, "status") === "running"
 	);
 }
-
 /** Whether CI runs for a pushed commit; a reading cut short (the plan's bound) is not known. */
 async function ciRunsFor(
 	triggers: CiPushTriggers,
@@ -391,11 +376,9 @@ async function ciRunsFor(
 		};
 	}
 }
-
 function shortHash(text: string): string {
 	return sha256Hex(text).slice(0, 12);
 }
-
 function watchIdOf(source: GithubWatchSource, armer: AutoArmContext["armer"]): string {
 	const subject =
 		source.type === "ci"
@@ -406,15 +389,12 @@ function watchIdOf(source: GithubWatchSource, armer: AutoArmContext["armer"]): s
 	// A worker's wait on a subject is a record of its own beside the session's, so its id names the worker's runtime.
 	return armer.kind === "worker" ? `auto-w${shortHash(armer.runtimeId).slice(0, 8)}-${subject}` : `auto-${subject}`;
 }
-
 /** What a source waits on, in the words of the note the armer reads. */
 function subjectOf(source: GithubWatchSource): string {
 	return describeGithubWatchSource(source, englishText().chat.watch.github);
 }
-
 const ON_FIRE =
 	"Read the result. On a failure, inspect the failed job and repair its cause; once it succeeded, continue the work that waited on it. When the deadline passes first, find out why it has not finished.";
-
 function dispatchText(dispatch: DispatchedWorkflow): string {
 	return `workflow ${dispatch.workflow}${dispatch.ref === undefined ? "" : ` on ${dispatch.ref}`}${dispatch.repo === undefined ? "" : ` of ${dispatch.repo}`}`;
 }
@@ -423,11 +403,9 @@ export class WatchAutoArm {
 	private readonly deps: WatchAutoArmDeps;
 	private readonly started = new Map<string, StartedCall>();
 	private queue: Promise<void> = Promise.resolve();
-
 	constructor(deps: WatchAutoArmDeps) {
 		this.deps = deps;
 	}
-
 	/** A tool call starts: one that may start outside work is remembered until it ends. */
 	noteStart(toolCallId: string, toolName: string, args: unknown): void {
 		const call = classifyStartedCall(toolName, args, this.deps.cwd());
@@ -440,47 +418,39 @@ export class WatchAutoArm {
 				stopClockStartedAt: OWNER_STOP_CLOCK.now(),
 			});
 	}
-
 	/** A tool call ended: what its output says it started is armed after the arms of the calls that ended before it. A call handed off to the background ended with a stub; it is read at its terminal instead ({@link noteTerminal}). */
 	noteEnd(toolCallId: string, result: unknown): void {
 		if (!isBackgroundHandoff(result)) this.armAfter(toolCallId, resultText(result));
 	}
-
 	/** A call's body ended with `result`, as a lane reports its calls (`LaneToolExecutionObserver.end`): a lane hands no call off to the background, so its result is the call's own output and is read whatever it holds. */
 	noteFinished(toolCallId: string, result: unknown): void {
 		this.armAfter(toolCallId, resultText(result));
 	}
-
 	/** A call handed off to the background reached its terminal with `output`. */
 	noteTerminal(toolCallId: string, output: string): void {
 		this.armAfter(toolCallId, output);
 	}
-
 	private armAfter(toolCallId: string, output: string): void {
 		const call = this.started.get(toolCallId);
 		if (!call) return;
 		this.started.delete(toolCallId);
 		this.enqueue(call, () => this.armFor(call, output));
 	}
-
 	/** Runs one arming step for `call` after the ones before it; a failure is the owner's to hear, never the queue's end. */
 	private enqueue(call: StartedCall, step: () => Promise<void>): void {
 		this.queue = this.queue.then(step).catch((error: unknown) => {
 			if (!this.silenced(call)) this.deps.failed(error, call.stopClockStartedAt);
 		});
 	}
-
 	/** Whether the armer is gone or the session's watches stopped: what a read ended by that says is no one's to hear. */
 	private closed(port: WatchAutoArmPort | undefined): boolean {
 		return this.deps.disposed() || port?.closing.aborted === true;
 	}
-
 	/** Whether nothing of `call` is told: its armer is gone, the watches stopped, or an owner's stop ended its work. */
 	private silenced(call: StartedCall): boolean {
 		const port = this.deps.port();
 		return this.closed(port) || port?.stopEnded(call.stopClockStartedAt) === true;
 	}
-
 	private async armFor(call: StartedCall, output: string): Promise<void> {
 		const port = this.deps.port();
 		const { context } = call;
@@ -515,7 +485,6 @@ export class WatchAutoArm {
 		});
 		for (const dispatch of plan.dispatched) this.followDispatch(call, dispatch, 0);
 	}
-
 	private async armPlanned(
 		planned: readonly PlannedWatch[],
 		call: StartedCall,
@@ -551,13 +520,11 @@ export class WatchAutoArm {
 		}
 		return { armed, missed };
 	}
-
 	private missedLines(missed: readonly string[]): string[] {
 		return missed.length === 0
 			? []
 			: [`The host armed no watch on: ${missed.join("; ")}. Wait on it yourself if your work needs its result.`];
 	}
-
 	/** Tells the armer the note on `call`, without holding the arms of later calls: it may land only at a later boundary. Nothing is told of a call an owner's stop ended, whichever armer made it: checked here when the note is told, and for a note told before the stop, by its armer's own path (the session's takes it back from its queue when the stop is applied, `SessionAutoWatchPort.tellNote`; a worker's is its attempt's to read, failed once that stops reading, `worker-host-tools.ts`). */
 	private tell(call: StartedCall, note: WatchAutoArmNote): void {
 		if ((note.informational.length === 0 && note.action.length === 0) || this.silenced(call)) return;
@@ -565,7 +532,6 @@ export class WatchAutoArm {
 			if (!this.silenced(call)) this.deps.failed(error, call.stopClockStartedAt);
 		});
 	}
-
 	/** Asks GitHub, after the next delay, for the runs of a dispatched workflow created since the call began, outside the arming order; the oldest one no watch of the session holds yet is armed in that order. Asked again after each delay until one is listed, then the armer is told none was. */
 	private followDispatch(call: StartedCall, dispatch: DispatchedWorkflow, attempt: number): void {
 		const port = this.deps.port();
@@ -575,7 +541,6 @@ export class WatchAutoArm {
 			void this.listDispatched(call, dispatch, attempt);
 		}, delay);
 	}
-
 	private async listDispatched(call: StartedCall, dispatch: DispatchedWorkflow, attempt: number): Promise<void> {
 		const port = this.deps.port();
 		const reader = port?.github();
@@ -631,7 +596,6 @@ export class WatchAutoArm {
 			});
 		});
 	}
-
 	/** The subjects a call's output names, at most {@link MAX_SUBJECTS_PER_CALL}, each once: a commit's CI only while the CI source follows the checkout and unless its workflow's triggers settle that it does not run for the push, a run or a release only while the host offers its reader of GitHub, so no watch is armed that nothing can read or that cannot fire; a run only when GitHub created it after the call began, a tag's release only when none existed before it. Every subject left out is named with why, and a commit CI was not known to run for is armed with why. */
 	private async plan(call: StartedCall, output: string, port: WatchAutoArmPort): Promise<CallPlan> {
 		const planned = new Map<string, PlannedWatch>();

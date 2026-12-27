@@ -15,7 +15,6 @@ interface BackendQueueState {
 	queues: Map<string, Promise<void>>;
 	registration: Promise<void>;
 }
-
 interface FileMutationQueueRegistration {
 	key: string;
 	currentQueue: Promise<void>;
@@ -28,7 +27,6 @@ interface FileMutationQueueRegistration {
  * caller (normally one worktree); emission order inside it is partitioned by announcing session.
  */
 const backendQueues = new WeakMap<FileMutationQueueBackend, BackendQueueState>();
-
 /**
  * Group lock shared by file mutations and command runs.
  *
@@ -48,18 +46,15 @@ const backendQueues = new WeakMap<FileMutationQueueBackend, BackendQueueState>()
  * the other.
  */
 type LockGroup = "mutation" | "shell" | "exclusive";
-
 interface LockWaiter {
 	group: LockGroup;
 	admit: () => void;
 	/** Detaches the abort listener, so a waiter admitted normally leaves nothing armed behind it. */
 	detach: () => void;
 }
-
 function groupsShareTheLock(waiting: LockGroup, holding: LockGroup): boolean {
 	return waiting === holding && waiting !== "exclusive";
 }
-
 /**
  * Emission-order bookkeeping for one assistant message's tool-call wave.
  *
@@ -78,7 +73,6 @@ function groupsShareTheLock(waiting: LockGroup, holding: LockGroup): boolean {
 export type ToolCallKind = "mutation" | "shell" | "other";
 
 type AnnouncedCall = { readonly id: string };
-
 interface ToolCallAnnouncement {
 	/** The prepared call shared by the start and after hooks. Synthetic child holds have no hook. */
 	readonly call?: AnnouncedCall;
@@ -97,14 +91,12 @@ interface ToolCallAnnouncement {
 	 */
 	announcer: string | undefined;
 }
-
 interface EarlierCallWaiter {
 	index: number;
 	awaited: ToolCallKind;
 	announcer: string | undefined;
 	resolve: () => void;
 }
-
 interface ExclusiveHold {
 	/** Releases this run's place in the lock. Set once the run has actually joined. */
 	release?: () => void;
@@ -115,12 +107,10 @@ interface ExclusiveHold {
 	/** True once the hold has been released early, or its `fn` has settled: nothing left to release. */
 	done: boolean;
 }
-
 /** Provider call ids are local to a session; encode the complete owner tuple without delimiter ambiguity. */
 function ownedCallId(callId: string, announcer: string | undefined): string {
 	return JSON.stringify([announcer ?? null, callId]);
 }
-
 /**
  * One worktree's group lock and the emission-order announcements of the sessions working in it.
  *
@@ -145,11 +135,9 @@ export class MutationLockScope {
 	private readonly exclusiveHolds = new Map<string, ExclusiveHold>();
 	/** A disposed scope leaves the registry only once nothing in it is still live. */
 	private disposeRequested = false;
-
 	constructor(key: string) {
 		this.key = key;
 	}
-
 	/** Nothing holds, waits for, or is announced in this scope: it carries no state worth keeping. */
 	get idle(): boolean {
 		return (
@@ -161,18 +149,15 @@ export class MutationLockScope {
 			this.exclusiveHolds.size === 0
 		);
 	}
-
 	requestDispose(): void {
 		this.disposeRequested = true;
 		this.settle();
 	}
-
 	/** Drop a disposed scope from the registry at the first moment it holds nothing. */
 	private settle(): void {
 		if (!this.disposeRequested || this.users > 0 || !this.idle) return;
 		if (mutationLockScopes.get(this.key) === this) mutationLockScopes.delete(this.key);
 	}
-
 	/** Admit every waiter at the front of the queue that can share the lock with the current holders. */
 	private pumpLock(): void {
 		while (this.waiters.length > 0) {
@@ -185,7 +170,6 @@ export class MutationLockScope {
 			head.admit();
 		}
 	}
-
 	/**
 	 * Join `group`. Joins synchronously when the lock is free or already held by the same group and
 	 * nobody is queued, so a run that starts checking the holders right after can never miss this join.
@@ -208,7 +192,6 @@ export class MutationLockScope {
 			},
 		);
 	}
-
 	releaseLock(): void {
 		if (!this.holders) return;
 		this.holders.count -= 1;
@@ -224,7 +207,6 @@ export class MutationLockScope {
 		this.pumpLock();
 		this.settle();
 	}
-
 	/**
 	 * Wait until no file mutation holds the lock. Aborting the wait removes this waiter, so an abandoned
 	 * wait never leaves a resolver armed for the next drain.
@@ -242,7 +224,6 @@ export class MutationLockScope {
 			this.drainWaiters.delete(waiter);
 		}
 	}
-
 	private hasPendingCallBefore(index: number, kind: ToolCallKind, announcer: string | undefined): boolean {
 		for (const announcement of this.announcements.values()) {
 			if (announcement.announcer !== announcer) continue;
@@ -250,7 +231,6 @@ export class MutationLockScope {
 		}
 		return false;
 	}
-
 	private releaseClearedWaiters(): void {
 		for (const waiter of [...this.earlierCallWaiters]) {
 			if (this.hasPendingCallBefore(waiter.index, waiter.awaited, waiter.announcer)) continue;
@@ -258,7 +238,6 @@ export class MutationLockScope {
 			waiter.resolve();
 		}
 	}
-
 	/** Record the wave's emission order before any body starts. Release is fenced to this announcement. */
 	announce(
 		call: AnnouncedCall,
@@ -281,13 +260,11 @@ export class MutationLockScope {
 		this.releaseClearedWaiters();
 		return () => this.removeAnnouncement(identity, announcement);
 	}
-
 	retire(call: AnnouncedCall, announcer?: string): void {
 		const identity = ownedCallId(call.id, announcer);
 		const announcement = this.announcements.get(identity);
 		if (announcement?.call === call) this.removeAnnouncement(identity, announcement);
 	}
-
 	private removeAnnouncement(identity: string, announcement: ToolCallAnnouncement): void {
 		if (this.announcements.get(identity) !== announcement) return;
 		this.announcements.delete(identity);
@@ -303,7 +280,6 @@ export class MutationLockScope {
 		this.releaseClearedWaiters();
 		this.settle();
 	}
-
 	/** The announcement stops being "pending": it joined the lock, or it never will. */
 	private markAnnouncementJoined(
 		callId: string | undefined,
@@ -317,7 +293,6 @@ export class MutationLockScope {
 		announcement.joined = true;
 		this.releaseClearedWaiters();
 	}
-
 	private resolveAnnouncement(
 		callId: string | undefined,
 		announcer: string | undefined,
@@ -330,7 +305,6 @@ export class MutationLockScope {
 		const parent = this.announcements.get(ownedCallId(callId.slice(0, hashIndex), announcer));
 		return parent ? { announcement: parent, isOwn: false } : undefined;
 	}
-
 	/**
 	 * Declare an announced call a command run. Taking the group lock is the declaration: only the run
 	 * itself knows it is one, since the host announces a command exactly like any other non-mutating
@@ -343,7 +317,6 @@ export class MutationLockScope {
 		if (resolved.isOwn) resolved.announcement.kind = "shell";
 		return true;
 	}
-
 	/**
 	 * Wait until no call of `awaited` announced EARLIER than `callId` is still pending. Returns at once
 	 * for a call that was never announced, so a host that does not announce sees today's behavior.
@@ -369,7 +342,6 @@ export class MutationLockScope {
 			this.earlierCallWaiters.delete(waiter);
 		}
 	}
-
 	/** See {@link withExclusiveMutationBarrier}; this is that barrier inside one scope. */
 	runExclusive<T>(
 		fn: () => Promise<T>,
@@ -424,7 +396,6 @@ export class MutationLockScope {
 				this.exclusiveHolds.delete(holdIdentity);
 			this.settle();
 		};
-
 		return (async () => {
 			// Emission order, before the lock is touched: a command run must not outrun a file mutation
 			// its own batch emitted earlier but that has not reached the lock yet. This wait has to happen
@@ -481,7 +452,6 @@ export class MutationLockScope {
 			}
 		})();
 	}
-
 	/** See {@link releaseExclusiveHold}; this is that release inside one scope. */
 	releaseHold(holdId: string, announcer: string | undefined): boolean {
 		const hold = this.exclusiveHolds.get(ownedCallId(holdId, announcer));
@@ -501,7 +471,6 @@ export class MutationLockScope {
 		release();
 		return true;
 	}
-
 	/** Join the mutation group and mark this call's announcement covered by the holders. */
 	async joinMutationGroup(
 		callId: string | undefined,
@@ -522,7 +491,6 @@ export class MutationLockScope {
 export const DEFAULT_MUTATION_SCOPE = "process";
 
 const mutationLockScopes = new Map<string, MutationLockScope>();
-
 /** The lock and announcements for one scope key, created on first use. */
 export function getMutationLockScope(key: string = DEFAULT_MUTATION_SCOPE): MutationLockScope {
 	let scope = mutationLockScopes.get(key);
@@ -665,7 +633,6 @@ export async function withFileMutationQueue<T>(
 		await scope.joinMutationGroup(options?.callId, signal, options?.announcer);
 		holdsLock = true;
 		if (signal?.aborted) throw signal.reason;
-
 		// 3) Resolve canonical file key and register in the per-file queue while holding the group lock.
 		const keyPromise = raceAbort(backend.resolveKey(filePath), signal);
 		keyPromise.catch(() => undefined);
@@ -681,7 +648,6 @@ export async function withFileMutationQueue<T>(
 			if (typeof key !== "string" || key.length === 0)
 				throw new Error("Mutation backend returned an invalid resource identity.");
 			const currentQueue = queues.get(key) ?? Promise.resolve();
-
 			let releaseNext!: () => void;
 			const nextQueue = new Promise<void>((resolveQueue) => {
 				releaseNext = resolveQueue;
@@ -689,14 +655,12 @@ export async function withFileMutationQueue<T>(
 			const chainedQueue = currentQueue.then(() => nextQueue);
 			registeredQueue = { key, currentQueue, chainedQueue, releaseNext };
 			queues.set(key, chainedQueue);
-
 			return registeredQueue;
 		});
 		state.registration = registration.then(
 			() => undefined,
 			() => undefined,
 		);
-
 		const { currentQueue } = await raceAbort(registration, signal);
 		await raceAbort(currentQueue, signal);
 		// The predecessor can settle in the same turn that cancellation arrives. Recheck at the exact

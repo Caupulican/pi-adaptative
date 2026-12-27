@@ -125,8 +125,7 @@ export interface CompileExecutionCharterInput {
 }
 
 const NEG_PREFIX_SRC = "(?:do\\s+not|don'?t|never|no|without)";
-const ACTION_VERB_SRC =
-	"(?:create|creating|commit|committing|tag|tagging|push|pushing|publish|publishing|release|releasing|deploy|deploying|build|building)";
+const ACTION_VERB_SRC = "(?:create|creating|tag|tagging|build|building)";
 const TAG_MOD_SRC = "(?:(?:the|a|an|this|that|new)\\s+)?(?:git\\s+)?";
 const TAG_TOKEN_SEP_SRC = "(?:[ \\t\\r\\n]+|[^\\S \\t\\r\\n]+[ \\t\\r\\n]*)";
 const TAG_TOKEN_SRC = "((?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|`[^`\\r\\n]*`)(?=[.,;)]?(?:\\s|$))|[^ \\t\\r\\n]+)";
@@ -143,14 +142,21 @@ const UNNAMED_TAG_PUSH_RE = new RegExp(
 	"gi",
 );
 const TAG_ACTION_PLACEHOLDER = "__pi_tag_action__";
+const ART_SRC = "(?:(?:the|a|an|this|that|new)\\s+)?";
+const DEST_STOP_SRC =
+	"(?:and|or|nor|to|onto|when|after|before|if|only|unless|until|while|then|but|yet|please|never|no|not|without|do|don'?t|commit|committing|push|pushing|tag|tagging|deploy|deploying|publish|publishing|release|releasing|create|creating|build|building)";
+const DEST_WORD_SRC = `(?!${DEST_STOP_SRC}\\b)[a-z0-9][a-z0-9_/-]*(?:[.:][a-z0-9_/-]+)*`;
+const TO_DEST_SRC = `\\s+(?:to|onto)\\s+${ART_SRC}${DEST_WORD_SRC}(?:\\s+${DEST_WORD_SRC})?`;
 const DEPLOY_TARGET_WORD_SRC = "(?!(?:when|after|if|only|and|or|to)\\b)[a-z0-9_-]+";
 const DEPLOY_ACTION_SRC = `deploy(?:ing)?(?:\\s+(?:to\\s+)?${DEPLOY_TARGET_WORD_SRC})?`;
-const PUBLISH_ACTION_SRC = "(?:(?:npm|package)\\s+)?publish(?:ing)?(?:\\s+(?:(?:the|a|an|this|that)\\s+)?package)?";
+const PUSH_ACTION_SRC = `push(?:ing)?(?:${TO_DEST_SRC}|\\s+${ART_SRC}${DEST_WORD_SRC}(?:${TO_DEST_SRC}|\\s+${DEST_WORD_SRC})?)?`;
+const COMMIT_ACTION_SRC = `commit(?:ting)?(?:\\s+${ART_SRC}(?:changes|code|files?|it|this|anything))?(?:${TO_DEST_SRC})?`;
+const PUBLISH_ACTION_SRC = `(?:(?:npm|package)\\s+)?publish(?:ing)?(?:\\s+${ART_SRC}(?:package|it|this))?(?:${TO_DEST_SRC})?`;
 const RELEASE_ACTION_SRC =
 	"(?:(?:create|creating)\\s+)?(?:(?:the|a|an|this|that|new)\\s+)?(?:github\\s+)?releas(?:e|ing)";
 const BRANCH_ACTION_SRC = "(?:(?:create|creating)\\s+)?(?:(?:the|a|an|this|that|new)\\s+)?branch(?:es|ing)?";
 const DEPLOY_TARGET_RE = new RegExp(`\\bdeploy(?:ing)?\\s+(?:to\\s+)?(${DEPLOY_TARGET_WORD_SRC})\\b`, "gi");
-const NEG_ITEM_SRC = `(?:(?:(?:create|creating|push|pushing)\\s+)?${TAG_MOD_SRC}tags?|${DEPLOY_ACTION_SRC}|${PUBLISH_ACTION_SRC}|${RELEASE_ACTION_SRC}|${BRANCH_ACTION_SRC}|${ACTION_VERB_SRC}|${TAG_ACTION_PLACEHOLDER})`;
+const NEG_ITEM_SRC = `(?:(?:(?:create|creating|push|pushing)\\s+)?${TAG_MOD_SRC}tags?(?:${TO_DEST_SRC})?|${TAG_ACTION_PLACEHOLDER}(?:${TO_DEST_SRC})?|${PUSH_ACTION_SRC}|${COMMIT_ACTION_SRC}|${DEPLOY_ACTION_SRC}|${PUBLISH_ACTION_SRC}|${RELEASE_ACTION_SRC}|${BRANCH_ACTION_SRC}|${ACTION_VERB_SRC})`;
 const NEG_LIST_SPAN_RE = new RegExp(
 	`\\b(${NEG_PREFIX_SRC}\\s+)(${NEG_ITEM_SRC}(?:(?:\\s*,\\s*${NEG_ITEM_SRC})*\\s*,?\\s+(?:and|or|&)\\s+${NEG_ITEM_SRC})*)`,
 	"gi",

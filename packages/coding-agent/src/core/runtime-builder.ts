@@ -299,6 +299,7 @@ export interface RuntimeBuilderSettingsSource extends ShellSettingsSource {
 interface ToolDefinitionEntry {
 	definition: ToolDefinition;
 	sourceInfo: SourceInfo;
+	owner?: object;
 }
 /** Bind goal-selected requirement identity as runtime metadata, outside the model-facing delegate schema. */
 export function createGoalWorkerDelegationRequest(args: {
@@ -1059,7 +1060,8 @@ export class RuntimeBuilder {
 		const filterChanged = !profileFilter.areToolProfileFiltersEqual(currentFilter, derivedFilter);
 		const runner = this.deps.getExtensionRunner();
 		const preDeniedOwners = runner.getDeniedExtensionOwners();
-		if (options?.reconcileIfChanged && !filterChanged && preDeniedOwners.size === 0) return;
+		const hasDeniedTool = [...this._toolDefinitions.values()].some((e) => e.owner && preDeniedOwners.has(e.owner));
+		if (options?.reconcileIfChanged && !filterChanged && !hasDeniedTool) return;
 		if (filterChanged) {
 			this.deps.setToolProfileFilter(derivedFilter);
 			this._toolSurfaceNeedsRebuild = true;
@@ -1092,7 +1094,7 @@ export class RuntimeBuilder {
 			const nextBaseToolDefinitions = lanes.baseDefs;
 			const nextBackgroundLaneToolNames = lanes.laneNames;
 			const baseToolSource = this.deps.getBaseToolsOverride() ? "sdk" : "builtin";
-			const src = (d: ToolDefinition, prefix: string, source: string) => ({
+			const src = (d: ToolDefinition, prefix: string, source: string): ToolDefinitionEntry => ({
 				definition: d,
 				sourceInfo: createSyntheticSourceInfo(`<${prefix}:${d.name}>`, { source }),
 			});
@@ -1112,7 +1114,11 @@ export class RuntimeBuilder {
 					.map((d) => [d.name, baseSource(d)]),
 			);
 			for (const tool of allCustomTools)
-				definitionRegistry.set(tool.definition.name, { definition: tool.definition, sourceInfo: tool.sourceInfo });
+				definitionRegistry.set(tool.definition.name, {
+					definition: tool.definition,
+					sourceInfo: tool.sourceInfo,
+					owner: tool.owner,
+				});
 			const snippets = new Map<string, string>();
 			const guidelines = new Map<string, string[]>();
 			for (const { definition } of definitionRegistry.values()) {
@@ -1253,9 +1259,12 @@ export class RuntimeBuilder {
 			this.deps.setBaseSystemPrompt(prev.baseSysPrompt);
 			this.deps.setRequestedActiveToolNames(prev.requested);
 			this.deps.setUnboundToolGrantWarnings([...prev.warnings]);
-			const [postFilter, postDenied] = [profileFilter.deriveToolProfileFilter(), runner.hasDeniedExtensions()];
+			const [postFilter, deniedOwners] = [
+				profileFilter.deriveToolProfileFilter(),
+				runner.getDeniedExtensionOwners(),
+			];
 			const postChanged = !profileFilter.areToolProfileFiltersEqual(currentFilter, postFilter);
-			if (postChanged || postDenied) {
+			if (postChanged || deniedOwners.size > 0) {
 				if (postChanged || !profileFilter.areToolProfileFiltersEqual(derivedFilter, postFilter))
 					this.deps.setToolProfileFilter(postFilter);
 				this._toolSurfaceNeedsRebuild = true;
@@ -1266,9 +1275,8 @@ export class RuntimeBuilder {
 					this._toolPromptGuidelines,
 					agent.state.tools,
 					prev.defs,
-					postDenied,
+					deniedOwners,
 					(n) => this._isToolAllowedAtRuntime(n),
-					(n) => runner.getToolDefinition(n) !== undefined,
 				);
 				Object.assign(this, maps);
 				agent.state.tools = tools;
@@ -1354,16 +1362,11 @@ export class RuntimeBuilder {
 			const filterChanged = !profileFilter.areToolProfileFiltersEqual(restoredFilter, derivedFilter);
 			if (filterChanged || snapshot.extensionRunner.hasDeniedExtensions()) {
 				if (filterChanged) this.deps.setToolProfileFilter(derivedFilter);
-				try {
-					this.refreshToolRegistry({
-						activeToolNames: snapshot.requestedActiveToolNames,
-						assertCurrent: options?.assertCurrent ?? (() => {}),
-					});
-					this._toolSurfaceNeedsRebuild = true;
-				} catch (error) {
-					if (filterChanged) this.deps.setToolProfileFilter(restoredFilter);
-					throw error;
-				}
+				this.refreshToolRegistry({
+					activeToolNames: snapshot.requestedActiveToolNames,
+					assertCurrent: options?.assertCurrent ?? (() => {}),
+				});
+				this._toolSurfaceNeedsRebuild = true;
 			}
 		}
 	}
@@ -2365,8 +2368,8 @@ export class RuntimeBuilder {
 						deps.setToolProfileFilter(deps.profileFilter().deriveToolProfileFilter());
 						this.buildRuntime(rebuild);
 						const rebuilt = deps.getExtensionRunner();
-						assertRequired(rebuilt);
 						await reapplyAndRefresh();
+						assertRequired(rebuilt);
 						return rebuilt;
 					},
 				});

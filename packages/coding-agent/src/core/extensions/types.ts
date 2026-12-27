@@ -1263,6 +1263,7 @@ export type ExtensionFactory = (pi: ExtensionAPI) => void | Promise<void>;
 export interface RegisteredTool {
 	definition: ToolDefinition;
 	sourceInfo: SourceInfo;
+	owner?: object;
 }
 export interface ExtensionFlag {
 	name: string;

@@ -243,8 +243,9 @@ export class SettingsManager {
 	private inlineResourceProfileDefinitions: Record<string, ProfileDefinitionInput> = {};
 	private inlineResourceProfileDefinitionsVersion = 0;
 	private discoveredResourceProfileDefinitions: Record<string, ResourceProfileSettings> = {};
-	private projectTrustDiscoveredResourceProfileDefinitions: Record<string, ResourceProfileSettings> = {};
-	private projectDiscoveredResourceProfileDefinitions: Record<string, ResourceProfileSettings> = {};
+	private projectTrustDiscoveredResourceProfileDefinitions: Record<string, ResourceProfileSettings> | undefined =
+		undefined;
+	private projectDiscoveredResourceProfileDefinitions: Record<string, ResourceProfileSettings> | undefined = undefined;
 	settings: Settings;
 	private projectTrusted: boolean;
 	private projectTrustedVersion = 0;
@@ -368,16 +369,11 @@ export class SettingsManager {
 		ignoreProject = false,
 	): Record<string, ResourceProfileSettings> {
 		if (ignoreProject || !this.projectTrusted) return this.discoveredResourceProfileDefinitions;
-		const merged = Object.keys(this.projectTrustDiscoveredResourceProfileDefinitions).length
-			? mergeResourceProfileMap(
-					this.discoveredResourceProfileDefinitions,
-					this.projectTrustDiscoveredResourceProfileDefinitions,
-				)
-			: this.discoveredResourceProfileDefinitions;
-		return this.areProjectInstructionsEnabled() &&
-			Object.keys(this.projectDiscoveredResourceProfileDefinitions).length
-			? mergeResourceProfileMap(merged, this.projectDiscoveredResourceProfileDefinitions)
-			: merged;
+		if (this.areProjectInstructionsEnabled() && this.projectDiscoveredResourceProfileDefinitions !== undefined)
+			return this.projectDiscoveredResourceProfileDefinitions;
+		if (this.projectTrustDiscoveredResourceProfileDefinitions !== undefined)
+			return this.projectTrustDiscoveredResourceProfileDefinitions;
+		return this.discoveredResourceProfileDefinitions;
 	}
 	private buildProfileRegistry(
 		{ external, names } = this.profileSelection(this.configuredProfileNames()),
@@ -698,8 +694,8 @@ export class SettingsManager {
 		if (!trusted) {
 			this.projectSettings = {};
 			this.projectSettingsLoadError = null;
-			this.projectTrustDiscoveredResourceProfileDefinitions = {};
-			this.projectDiscoveredResourceProfileDefinitions = {};
+			this.projectTrustDiscoveredResourceProfileDefinitions = undefined;
+			this.projectDiscoveredResourceProfileDefinitions = undefined;
 			this.recomputeSettings();
 			return;
 		}
@@ -729,8 +725,8 @@ export class SettingsManager {
 		this.modifiedProjectFields.clear();
 		const projectLoad = SettingsManager.tryLoadFromStorage(this.storage, "project", this.projectTrusted);
 		if (!this.projectTrusted) {
-			this.projectTrustDiscoveredResourceProfileDefinitions = {};
-			this.projectDiscoveredResourceProfileDefinitions = {};
+			this.projectTrustDiscoveredResourceProfileDefinitions = undefined;
+			this.projectDiscoveredResourceProfileDefinitions = undefined;
 		}
 		if (!projectLoad.error) {
 			this.projectSettings = projectLoad.settings;
@@ -806,10 +802,10 @@ export class SettingsManager {
 			this.modifiedProjectFields = new Set(snapshot.modifiedProjectFields);
 			this.projectSettingsLoadError = snapshot.projectSettingsLoadError;
 			this.projectTrustDiscoveredResourceProfileDefinitions = structuredClone(
-				snapshot.projectTrustDiscoveredResourceProfileDefinitions ?? {},
+				snapshot.projectTrustDiscoveredResourceProfileDefinitions,
 			);
 			this.projectDiscoveredResourceProfileDefinitions = structuredClone(
-				snapshot.projectDiscoveredResourceProfileDefinitions ?? {},
+				snapshot.projectDiscoveredResourceProfileDefinitions,
 			);
 		}
 		this.directoryProfileSettings = structuredClone(snapshot.directoryProfileSettings);
@@ -864,13 +860,16 @@ export class SettingsManager {
 	/** Replace profile definitions discovered inside loaded resource files. Never writes to disk. */
 	replaceDiscoveredResourceProfileDefinitions(
 		profiles: Record<string, ResourceProfileSettings>,
-		projectProfiles: Record<string, ResourceProfileSettings> = {},
-		projectTrustProfiles: Record<string, ResourceProfileSettings> = {},
+		projectProfiles?: Record<string, ResourceProfileSettings>,
+		projectTrustProfiles?: Record<string, ResourceProfileSettings>,
 	): void {
 		this.discoveredResourceProfileDefinitions = { ...profiles };
-		this.projectTrustDiscoveredResourceProfileDefinitions = this.projectTrusted ? { ...projectTrustProfiles } : {};
+		this.projectTrustDiscoveredResourceProfileDefinitions =
+			this.projectTrusted && projectTrustProfiles !== undefined ? { ...projectTrustProfiles } : undefined;
 		this.projectDiscoveredResourceProfileDefinitions =
-			this.projectTrusted && this.areProjectInstructionsEnabled() ? { ...projectProfiles } : {};
+			this.projectTrusted && this.areProjectInstructionsEnabled() && projectProfiles !== undefined
+				? { ...projectProfiles }
+				: undefined;
 		this.refreshProfileRegistry();
 	}
 	/** Add profile definitions discovered after resource resolution, e.g. context agent files. Never writes to disk. */
@@ -882,9 +881,23 @@ export class SettingsManager {
 			this.discoveredResourceProfileDefinitions,
 			profiles,
 		);
-		if (this.projectTrusted && this.areProjectInstructionsEnabled()) {
+		if (this.projectTrusted && this.projectTrustDiscoveredResourceProfileDefinitions !== undefined) {
+			this.projectTrustDiscoveredResourceProfileDefinitions = mergeResourceProfileMap(
+				this.projectTrustDiscoveredResourceProfileDefinitions,
+				profiles,
+			);
+		}
+		if (
+			this.projectTrusted &&
+			this.areProjectInstructionsEnabled() &&
+			(this.projectDiscoveredResourceProfileDefinitions !== undefined || Object.keys(projectProfiles).length > 0)
+		) {
+			const base =
+				this.projectDiscoveredResourceProfileDefinitions ??
+				this.projectTrustDiscoveredResourceProfileDefinitions ??
+				this.discoveredResourceProfileDefinitions;
 			this.projectDiscoveredResourceProfileDefinitions = mergeResourceProfileMap(
-				this.projectDiscoveredResourceProfileDefinitions,
+				mergeResourceProfileMap(base, profiles),
 				projectProfiles,
 			);
 		}
