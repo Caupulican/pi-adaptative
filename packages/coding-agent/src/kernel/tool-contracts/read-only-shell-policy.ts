@@ -47,7 +47,6 @@ const EFFECTFUL_INTERPRETERS = new Set([
 	"yarn",
 ]);
 const SHELL_WRAPPERS = new Set(["bash", "dash", "sh", "zsh"]);
-
 /** Programs the read-only line admits; their options, subcommands and operands are judged below. */
 const READ_ONLY_COMMANDS = new Set([
 	":",
@@ -126,7 +125,6 @@ const READ_ONLY_COMMANDS = new Set([
 	"whoami",
 	"yarn",
 ]);
-
 const READ_ONLY_SYSTEMCTL_SUBCOMMANDS = new Set([
 	"cat",
 	"is-active",
@@ -139,7 +137,6 @@ const READ_ONLY_SYSTEMCTL_SUBCOMMANDS = new Set([
 	"status",
 ]);
 const READ_ONLY_NPM_SUBCOMMANDS = new Set(["info", "list", "ls", "outdated", "view", "whoami"]);
-
 /**
  * Programs that read the machine's own state (services, logs, processes, sockets, filesystem and host figures) rather than
  * the files a command names. A confined lane's shell does not run them.
@@ -166,10 +163,8 @@ const MACHINE_STATE_READERS = new Set([
  * configuration (`npm list -g`, `npm root -g`); a confined lane runs none of them, only the version query.
  */
 const NPM_FAMILY_COMMANDS = new Set(["npm", "pnpm", "yarn"]);
-
 /** Node runs arbitrary code; only printing its version and syntax-checking a file read nothing else. */
 const NODE_READ_ONLY_RE = /^(?:-v|--version|-c|--check)$/u;
-
 /**
  * Variables a command may set: none of them names a program, a library, a configuration file or a path that
  * another program reads, so setting one cannot turn a read into anything else. Every other variable can
@@ -180,7 +175,6 @@ const ALLOWED_ASSIGNMENT_RE = /^(?:LANG|LC_[A-Z]+|TZ|NO_COLOR|COLUMNS|TERM|FORCE
 const TEST_RUN_ASSIGNMENT_RE = /^(?:CI|NODE_ENV)$/u;
 const ALLOWED_ASSIGNMENT_TEXT = "LANG, LC_*, TZ, NO_COLOR, COLUMNS, TERM and FORCE_COLOR";
 const ASSIGNMENT_RE = /^([A-Za-z_][A-Za-z0-9_]*)\+?=/u;
-
 /**
  * A run of the project's own tests: how a requirement check proves code works. It executes project
  * code the agent may already run, and may write the runner's own caches and reports; an option that
@@ -190,14 +184,12 @@ const TEST_RUN_RE =
 	/^(?:(?:(?:npx|bunx)|(?:pnpm|yarn)\s+exec)\s+)?(?:vitest\s+run|jest|mocha|pytest)(?:\s|$)|^node\s+--test(?:\s|$)|^python3?\s+-m\s+(?:pytest|unittest)(?:\s|$)|^(?:go|cargo|deno|bun)\s+test(?:\s|$)|^(?:npm|pnpm|yarn)\s+(?:run\s+)?test(?::\S+)?(?:\s|$)/u;
 const TEST_RUN_WRITE_OPTION_RE = /^(?:-u|--update\S*|--watch\S*|--fix\S*)$/u;
 const MAX_NESTED_SHELL_DEPTH = 2;
-
 /** Programs that list the directory they run in when they are given no path operand (`ls`, `find -name x`). */
 const IMPLICIT_CWD_LISTING_PROGRAMS = new Set(["ls", "find", "fd", "tree", "du"]);
 
 export function executableName(token: string): string {
 	return (token.replace(/\\/gu, "/").split("/").at(-1) ?? token).toLowerCase().replace(/\.exe$/u, "");
 }
-
 /**
  * What a read-only worker lane may reach beyond the read/write line, supplied by the lane's own tool
  * surface. A lane reaches the network only with `network.http`, creates files only inside its own
@@ -230,13 +222,11 @@ export interface ReadOnlyShellLaneScope {
 	 */
 	isDeniedPath(absolutePath: string): boolean;
 }
-
 /**
  * How a judged command may write files. `none`: not at all (the router's mutation line). `new`: only into a path
  * that does not exist yet (requirement checks). `scratch`: only inside the lane's scratch directory.
  */
 type WriteRule = "none" | "new" | "scratch";
-
 interface JudgeContext {
 	readonly dialect: ShellCommandDialect;
 	readonly depth: number;
@@ -409,7 +399,6 @@ const COMMAND_WRAPPERS = new Set([
 	"watch",
 	"xargs",
 ]);
-
 /** A program the gate judges by name: what a wrapper program (`timeout 5 curl ...`) runs. */
 function isKnownProgram(name: string): boolean {
 	return (
@@ -423,7 +412,6 @@ function isKnownProgram(name: string): boolean {
 		name === "new-object"
 	);
 }
-
 function gitNetworkReach(args: readonly string[]): string | undefined {
 	let index = 1;
 	while (index < args.length && args[index]!.startsWith("-"))
@@ -438,7 +426,6 @@ function gitNetworkReach(args: readonly string[]): string | undefined {
 		? `git ${subcommand} ${action}`
 		: undefined;
 }
-
 /** The network client a command runs (`curl`, `git fetch`, `npm view`), looking through wrapper programs. */
 function networkReach(args: readonly string[]): string | undefined {
 	const prefix = parseShellInvocationPrefixes([...args]);
@@ -479,7 +466,6 @@ const AWK_PROGRAM_EFFECT_RE =
 /** awk options that load code, read the program from a file or write a profile, dump or pretty-print file. */
 const AWK_EFFECT_OPTION_LETTERS = "fiolpdDEW";
 const AWK_EFFECT_LONG_OPTION_RE = /^--(?:file|include|load|pretty-print|profile|dump-variables|debug|exec)(?:=|$)/u;
-
 /**
  * awk program text with the contents of its string and regular-expression literals removed, so a `|` in
  * `/a|b/` or a `>` in `"a > b"` is not read as a pipe or an output redirection. A `/` opens a regular
@@ -502,7 +488,6 @@ function awkCodeOutsideLiterals(program: string): string {
 	}
 	return code;
 }
-
 /**
  * The program texts of an awk/sed-style invocation: those its options give, else its first operand.
  * `option` reads one option word (`next()` consumes the following word) and returns a program text, nothing,
@@ -531,7 +516,6 @@ function programTextsOf(
 	if (programs.length === 0 && positional[0] !== undefined) programs.push(positional[0]);
 	return programs;
 }
-
 /** The awk program texts in `args`, or undefined when an option loads code or writes a file. */
 function awkProgramTexts(args: readonly string[]): string[] | undefined {
 	return programTextsOf(args, (arg, next) => {
@@ -550,7 +534,6 @@ function awkProgramTexts(args: readonly string[]): string[] | undefined {
 		return undefined;
 	});
 }
-
 /** The sed scripts in `args`, or undefined when a script comes from a file the gate cannot read. */
 function sedScripts(args: readonly string[]): string[] | undefined {
 	return programTextsOf(args, (arg, next) => {
@@ -573,7 +556,6 @@ function sedScripts(args: readonly string[]): string[] | undefined {
 		return undefined;
 	});
 }
-
 /**
  * Whether a sed script runs a command (`e`, `s///e`), writes a file (`w`, `W`, `s///w`) or reads one into
  * its output (`r`, `R`). Addresses, substitution bodies, inserted text and labels are skipped, so a
@@ -628,7 +610,6 @@ function sedScriptHasEffects(script: string): boolean {
 	}
 	return false;
 }
-
 /** jq program text that imports or includes a module file: jq reads it from its library path. */
 const JQ_MODULE_DIRECTIVE_RE = /(?:^|[^\w$."])(?:import|include)\s+"/u;
 /** curl short options that write a file, read a configuration, upload or send a request body, or change the method. */
@@ -641,7 +622,6 @@ const CURL_FILE_VALUE_RE = /^@|%output\{/u;
 const FIND_EFFECT_PREDICATE_RE = /^-(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)$/u;
 const JOURNALCTL_EFFECT_OPTION_RE =
 	/^--(?:vacuum-[a-z]+|rotate|flush|sync|relinquish-var|smart-relinquish-var|setup-keys|update-catalog|cursor-file)(?:=|$)/u;
-
 /** Why a curl invocation writes a file, reads a local or configured one, or sends more than a GET; undefined when it does not. */
 function curlEffect(rest: readonly string[]): string | undefined {
 	for (let index = 0; index < rest.length; index++) {
@@ -674,7 +654,6 @@ function curlEffect(rest: readonly string[]): string | undefined {
 	}
 	return undefined;
 }
-
 /**
  * Whether a ps option word takes the next word as its value. In a short cluster the first value-taking letter takes
  * the rest of the word (`-Ostat`), so only a cluster that ends in one (`-u`, `-eo`) takes the next word.
@@ -687,7 +666,6 @@ function psOptionTakesNextWord(word: string): boolean {
 	}
 	return false;
 }
-
 /**
  * Why a program on the read-only list would still run another program, write a file or read a file its
  * command line does not name, through an option or its own program text; undefined when it does not.
@@ -696,7 +674,6 @@ function psOptionTakesNextWord(word: string): boolean {
  */
 /** Checksum tools' `-c`/`--check` open every file each line of the checksum list names. */
 const CHECKSUM_CHECK_OPTION_RE = /^(?:--check|-[a-zA-Z]*c[a-zA-Z]*)$/u;
-
 /**
  * The options by which a reader takes the names of files, paths or patterns from a file or from stdin, and then opens or
  * prints what they name. The names are data the gate cannot judge (`printf '/x' | sort --files0-from=-` opens `/x`), so the
@@ -815,7 +792,6 @@ function invocationEffect(commandArgs: readonly string[]): string | undefined {
 		? undefined
 		: `${name} ${JSON.stringify(effect)} can run another program or touch a file`;
 }
-
 /**
  * Variables the gate resolves paths with (`$TMPDIR`, `~`, `cd`). None is on the assignment allowlist, so a command
  * never reassigns them; `env -u` and `env -i` are refused for them too, and the lane's shell keeps its variables
@@ -835,7 +811,6 @@ const NETWORK_SHARE_RE = /^(?:\\\\\?\\UNC\\|[\\/]{2}(?![?.][\\/]))/iu;
 const MAX_GLOB_MATCHES = 2000;
 /** The entries a link-following search's tree may hold for the gate to judge every link in it. */
 const MAX_FOLLOWED_ENTRIES = 20_000;
-
 /** Programs on the read-only list that open none of their operands. */
 const NON_PATH_PROGRAMS = new Set([
 	":",
@@ -868,7 +843,6 @@ const NON_PATH_PROGRAMS = new Set([
 	"which",
 	"whoami",
 ]);
-
 /** How a program's arguments separate program text, patterns and counts from the paths it opens. */
 interface OperandSyntax {
 	/** Options whose value is text (a pattern, count or name), never a path. */
@@ -886,7 +860,6 @@ interface OperandSyntax {
 	/** Only the operands before the first predicate are paths (find). */
 	readonly pathsBeforePredicates?: boolean;
 }
-
 const SEARCH_PROGRAM_SOURCES = new Set(["-e", "--regexp", "-f", "--file"]);
 const OPERAND_SYNTAX: ReadonlyMap<string, OperandSyntax> = new Map([
 	[
@@ -1062,7 +1035,6 @@ const PLAIN_OPERAND_SYNTAX: OperandSyntax = {
 	programSources: new Set(),
 	positionalProgram: false,
 };
-
 interface ParsedOperands {
 	/** Words the program opens as paths (option values after `=` and attached paths included). */
 	readonly paths: string[];
@@ -1071,7 +1043,6 @@ interface ParsedOperands {
 	/** The positional program text, when the program takes one and no option supplied it. */
 	readonly program?: string;
 }
-
 /**
  * How an option word splits for `syntax`: its key (case-insensitive for PowerShell parameters; a short option's
  * first letter), the whole option without a `=value`, and the value written in the same word.
@@ -1090,13 +1061,11 @@ function optionParts(name: string, arg: string): { key: string; whole: string; a
 	}
 	return { key: arg.slice(0, 2), whole: arg, ...(arg.length > 2 ? { attached: arg.slice(2) } : {}) };
 }
-
 /** The words a find global option takes before its starting points: -H, -L, -P, -Olevel, and -D with its debug option. */
 function findGlobalOptionWidth(arg: string): number {
 	if (arg === "-H" || arg === "-L" || arg === "-P" || /^-O\d+$/u.test(arg)) return 1;
 	return arg === "-D" ? 2 : 0;
 }
-
 /** The words of one invocation the program opens, and its positional program text. */
 function pathOperandsWithProgram(name: string, args: readonly string[]): ParsedOperands {
 	const syntax = OPERAND_SYNTAX.get(name) ?? PLAIN_OPERAND_SYNTAX;
@@ -1174,7 +1143,6 @@ function pathOperandsWithProgram(name: string, args: readonly string[]): ParsedO
 	}
 	return { paths, recursivePaths, ...(program !== undefined ? { program } : {}) };
 }
-
 /** Whether the program reads the contents of every file below a directory operand. */
 function searchesRecursively(name: string, args: readonly string[]): boolean {
 	const rest = args.slice(1);
@@ -1203,7 +1171,6 @@ function searchesRecursively(name: string, args: readonly string[]): boolean {
 			return false;
 	}
 }
-
 /**
  * Whether a recursive search descends through the symbolic links it meets below its roots (`rg -L`, `grep -R`, a
  * `diff -r` without `--no-dereference`, `Get-ChildItem -FollowSymlink`); a link named as an operand is judged by where
@@ -1236,18 +1203,15 @@ function followsLinks(name: string, args: readonly string[]): boolean {
 			return false;
 	}
 }
-
 /** The directories a command line may be running in, grown by every `cd` it passes. */
 interface WorkingDirectories {
 	list: string[];
 	/** A `cd` went somewhere the gate cannot resolve; a requirement check's later writes cannot be checked. */
 	unknown: boolean;
 }
-
 function insideScratch(target: string, lane: ReadOnlyShellLaneScope): boolean {
 	return lane.scratchRoots.some((root) => isPathWithinScope(target, root));
 }
-
 /** A word with `~`, `$HOME` and the scratch variables expanded the way the lane's shell expands them; undefined when anything else would expand. */
 function expandLaneWord(word: string, dialect: ShellCommandDialect, lane: ReadOnlyShellLaneScope): string | undefined {
 	let value = word;
@@ -1266,7 +1230,6 @@ function expandLaneWord(word: string, dialect: ShellCommandDialect, lane: ReadOn
 	);
 	return unresolved || value.includes("$") ? undefined : value;
 }
-
 /** The existing paths a glob word names from `cwd`, or undefined when there are more than the gate checks. */
 function globMatches(pattern: string, cwd: string): string[] | undefined {
 	const matches: string[] = [];
@@ -1281,7 +1244,6 @@ function globMatches(pattern: string, cwd: string): string[] | undefined {
 	}
 	return matches;
 }
-
 /**
  * Every path an expanded word may reach from `cwd`: the lexical path, the path the kernel reaches through symbolic
  * links (a `..` after a link leaves the link's target), and for a glob every match from both forms of its literal
@@ -1300,7 +1262,6 @@ function reachedPaths(expanded: string, cwd: string, word: string): string[] | s
 		return `it names ${word}, a path the gate cannot resolve`;
 	}
 }
-
 /**
  * A glob word's matches from `cwd`, per base the glob is read from (the lexical and the physical form of its literal
  * prefix), with the prefix as written. A string is a refusal; a filesystem error throws.
@@ -1328,10 +1289,8 @@ function globExpansion(
 	}
 	return expansion;
 }
-
 /** A reference to a variable a `for` loop binds: `$name` or `${name}`, the name ending where a shell name ends. */
 const LOOP_REFERENCE_RE = /\$(?:\{([a-z][a-z0-9]*)\}|([a-z][a-z0-9]*)(?![A-Za-z0-9_]))/gu;
-
 /**
  * The spellings of `word` with the loop variables it references replaced by every value their loops bind (each
  * variable takes one value per spelling, the value of one pass). A string is a refusal; unbound references stay.
@@ -1358,7 +1317,6 @@ function boundSpellings(word: string, values: ReadonlyMap<string, readonly strin
 	}
 	return spellings;
 }
-
 /**
  * Judges every spelling of a word that references bound loop variables, each in a context without the bindings;
  * undefined when the word references none, so the caller judges it as written.
@@ -1378,7 +1336,6 @@ function judgeBoundSpellings(
 	}
 	return { violation: undefined };
 }
-
 /**
  * The values a lane's `for` loop binds its variable to, each word judged as a path first (a glob there lists what it
  * matches): a plain word is its expanded text, a glob its matches spelled as the shell spells them (the prefix as
@@ -1434,7 +1391,6 @@ function loopValues(
 	}
 	return [...values];
 }
-
 function deniedPathViolation(target: string, recursive: boolean, lane: ReadOnlyShellLaneScope): string | undefined {
 	if (insideScratch(target, lane)) return undefined;
 	if (lane.isDeniedPath(target))
@@ -1450,7 +1406,6 @@ function deniedPathViolation(target: string, recursive: boolean, lane: ReadOnlyS
 	const reached = lane.harnessStoragePaths.find((storage) => roots.some((root) => isPathWithinScope(storage, root)));
 	return reached === undefined ? undefined : `it searches ${target}, which holds the private harness path ${reached}`;
 }
-
 /**
  * Why a search that follows symbolic links below `root` reaches what the lane may not read. A link is judged by where
  * it leads, file or directory, and a linked directory is searched in turn, once per canonical path, so a link inside
@@ -1504,7 +1459,6 @@ function followedLinkViolation(root: string, lane: ReadOnlyShellLaneScope): stri
 	}
 	return undefined;
 }
-
 function lanePathViolation(
 	word: string,
 	cwds: readonly string[],
@@ -1533,7 +1487,6 @@ function lanePathViolation(
 	}
 	return undefined;
 }
-
 /** Why writing `word` breaks the context's write rule; undefined when the write is allowed. */
 function writeViolation(word: string, cwds: WorkingDirectories, context: JudgeContext): string | undefined {
 	if (STREAM_TARGET_RE.test(word) || (context.dialect === "powershell" && POWERSHELL_NULL_TARGET_RE.test(word)))
@@ -1567,7 +1520,6 @@ function writeViolation(word: string, cwds: WorkingDirectories, context: JudgeCo
 	}
 	return undefined;
 }
-
 /** The directories `cd <target>` (or `Set-Location`) may leave the shell in; a string is a refusal. */
 function changeDirectory(
 	target: string | undefined,
@@ -1617,7 +1569,6 @@ function changeDirectory(
 	cwds.list = [...next];
 	return undefined;
 }
-
 /**
  * The directories a program runs in after `env -C <dir>` or `git -C <dir>`: only the entered ones, since the program
  * does not run when the change fails. A string is a refusal.
@@ -1633,7 +1584,6 @@ function programDirectories(
 	const entered = next.list.filter((cwd) => !cwds.list.includes(cwd));
 	return { list: entered.length > 0 ? entered : next.list, unknown: next.unknown };
 }
-
 /** The nearest directory at or above `cwd` that holds a `.git` entry: what git reads from. */
 function repositoryRoot(cwd: string): string | undefined {
 	for (let directory = cwd; ; directory = nodePath.dirname(directory)) {
@@ -1641,15 +1591,12 @@ function repositoryRoot(cwd: string): string | undefined {
 		if (nodePath.dirname(directory) === directory) return undefined;
 	}
 }
-
 function assignmentViolation(name: string, testRun: boolean): string | undefined {
 	if (ALLOWED_ASSIGNMENT_RE.test(name) || (testRun && TEST_RUN_ASSIGNMENT_RE.test(name))) return undefined;
 	return `it sets ${name}, which can change what a program runs or reads; only ${ALLOWED_ASSIGNMENT_TEXT} may be set`;
 }
-
 /** `${...}` forms that only read a variable: a name, its length, a default, an alternative, a pattern removal or replacement. */
 const PARAMETER_EXPANSION_RE = /^#?(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])(?=$|:?[-+?=]|##?|%%?|\/\/?|\^\^?|,,?)/u;
-
 /** Why the shell would run or evaluate something while expanding `token`; undefined when it only substitutes text. */
 function expansionViolation(token: ShellToken): string | undefined {
 	for (const expansion of token.expansions ?? []) {
@@ -1674,14 +1621,12 @@ function expansionViolation(token: ShellToken): string | undefined {
 	}
 	return undefined;
 }
-
 function isTestRun(args: readonly string[]): boolean {
 	let index = 0;
 	while (index < args.length && ASSIGNMENT_RE.test(args[index]!)) index++;
 	const rest = args.slice(index);
 	return TEST_RUN_RE.test(rest.join(" ")) && !rest.some((arg) => TEST_RUN_WRITE_OPTION_RE.test(arg));
 }
-
 /** Operands `[[`, `test` and `[` evaluate arithmetically or as array subscripts must be plain, or they run code. */
 function testOperandViolation(name: string, args: readonly string[]): string | undefined {
 	for (let index = 1; index < args.length; index++) {
@@ -1701,7 +1646,6 @@ function testOperandViolation(name: string, args: readonly string[]): string | u
 	}
 	return undefined;
 }
-
 /** Programs whose every option only reads: what xargs may run outside a lane, where its input may carry options. */
 const XARGS_READ_ONLY_PROGRAMS = new Set([
 	"basename",
@@ -1738,7 +1682,6 @@ const GIT_GLOBAL_FLAGS = new Set([
 	"--no-replace-objects",
 	"--bare",
 ]);
-
 /**
  * Reads a wrapper's own options: `values` take the next word (or an attached value), `flags` take none; a string
  * is a refusal. Returns the index of the first word after the options.
@@ -1755,7 +1698,6 @@ function wrappedViolation(
 	if (start >= args.length) return optional ? undefined : `${executableName(args[0] ?? "")} names no program to run`;
 	return programViolation(args.slice(start), cwds, context);
 }
-
 function xargsViolation(args: readonly string[], cwds: WorkingDirectories, context: JudgeContext): string | undefined {
 	// Options left out (`-p`, `-o`, `--process-slot-var`) ask the terminal or set a variable: refused as unjudged.
 	const start = skipWrapperOptions(args, 1, XARGS_FLAGS, XARGS_VALUE_OPTIONS, (option, value) => {
@@ -1771,7 +1713,6 @@ function xargsViolation(args: readonly string[], cwds: WorkingDirectories, conte
 		return `xargs runs ${inner} on paths from its input, which the gate cannot check`;
 	return wrappedViolation(args, start, cwds, context, true);
 }
-
 function envViolation(args: readonly string[], cwds: WorkingDirectories, context: JudgeContext): string | undefined {
 	let index = 1;
 	let clears = false;
@@ -1822,7 +1763,6 @@ function envViolation(args: readonly string[], cwds: WorkingDirectories, context
 	if (clears && context.lane) return "it clears the environment the gate resolves paths with (env -i)";
 	return programViolation(args.slice(index), programCwds, context);
 }
-
 function nestedShellViolation(
 	name: string,
 	args: readonly string[],
@@ -1851,7 +1791,6 @@ function nestedShellViolation(
 	if (!/^-(?:c|command)$/iu.test(args[index] ?? "")) return `${name} runs something other than one -Command`;
 	return nested(args.slice(index + 1).join(" "), "powershell");
 }
-
 const SAFE_SSH_FLAGS = new Set(["-4", "-6", "-q", "-t"]);
 const SAFE_SSH_VALUE_FLAGS = new Set(["-l", "-p"]);
 const SAFE_SSH_OPTIONS = new Set([
@@ -1862,13 +1801,11 @@ const SAFE_SSH_OPTIONS = new Set([
 	"serveralivecountmax",
 	"serveraliveinterval",
 ]);
-
 function isSafeSshOption(value: string): boolean {
 	const separator = value.indexOf("=");
 	if (separator <= 0 || separator === value.length - 1) return false;
 	return SAFE_SSH_OPTIONS.has(value.slice(0, separator).toLowerCase());
 }
-
 /** `ssh host command`: the remote command is judged by the read/write line alone; the lane rules are local. */
 function sshViolation(args: readonly string[], context: JudgeContext): string | undefined {
 	if (context.depth >= MAX_NESTED_SHELL_DEPTH) return "ssh nests shells deeper than the gate judges";
@@ -1910,10 +1847,8 @@ function sshViolation(args: readonly string[], context: JudgeContext): string | 
 		{ ...context, dialect: "posix", depth: context.depth + 1, writes: "none", lane: undefined },
 	);
 }
-
 /** Options of git subcommands whose value is a file git reads. */
 const GIT_FILE_VALUE_OPTIONS = new Set(["--contents", "--exclude-from", "-X", "--file", "-f"]);
-
 function gitViolation(args: readonly string[], cwds: WorkingDirectories, context: JudgeContext): string | undefined {
 	let index = 1;
 	const directories: string[] = [];
@@ -2021,7 +1956,6 @@ function gitViolation(args: readonly string[], cwds: WorkingDirectories, context
 	}
 	return undefined;
 }
-
 /** The lane's path rules for the operands of a program that opens them. */
 function laneOperandViolation(
 	name: string,
@@ -2061,7 +1995,6 @@ function laneOperandViolation(
 	}
 	return undefined;
 }
-
 /** The rules for one program on the read-only list (or a requirement check's type check). */
 function leafViolation(args: readonly string[], cwds: WorkingDirectories, context: JudgeContext): string | undefined {
 	const name = executableName(args[0]!);
@@ -2136,7 +2069,6 @@ function leafViolation(args: readonly string[], cwds: WorkingDirectories, contex
 	}
 	return lane ? laneOperandViolation(name, args, cwds, context, lane) : undefined;
 }
-
 /** The rules for one program and its arguments, looking through `command`, `env` and the wrapper programs. */
 function programViolation(
 	args: readonly string[],
@@ -2223,7 +2155,6 @@ function programViolation(
 			return leafViolation(args, cwds, context);
 	}
 }
-
 /** The rules for one simple command: its assignments, then its program. */
 function invocationViolation(
 	args: readonly string[],
@@ -2242,7 +2173,6 @@ function invocationViolation(
 	if (index === args.length || testRun) return undefined;
 	return programViolation(args.slice(index), cwds, context);
 }
-
 function redirectionViolation(
 	redirection: ShellRedirection,
 	cwds: WorkingDirectories,
@@ -2256,7 +2186,6 @@ function redirectionViolation(
 	if (operator.includes(">")) return writeViolation(target.value, cwds, context);
 	return context.lane ? lanePathViolation(target.value, cwds.list, false, context, context.lane) : undefined;
 }
-
 /**
  * Splits a tokenized command line into simple commands (words and redirections) and judges each with the separator
  * that preceded it; the first refusal ends the walk. With `onUnread`, a here-document or a redirection without a file
@@ -2308,7 +2237,6 @@ function judgeSimpleCommands(
 	}
 	return judge(words, redirections, previous);
 }
-
 /**
  * Lowercase names a shell itself reads: zsh ties `path`, `cdpath`, `fpath`, `manpath` and `mailpath` to their
  * uppercase variables, and its other special parameters change lookup, prompts or positional parameters.
@@ -2338,7 +2266,6 @@ const SHELL_LOWERCASE_PARAMETERS = new Set([
 	"userdirs",
 	"watch",
 ]);
-
 /**
  * A variable a loop or `read` sets keeps its value in the shell, so it follows the assignment allowlist widened by
  * lowercase names, which programs do not read from their environment by convention; a lowercase name the shell itself
@@ -2349,7 +2276,6 @@ function boundVariableViolation(name: string, binding: { what: string; example: 
 		return undefined;
 	return `it binds the ${binding.what} ${name}, which may be a variable programs or the shell read; use another name of lowercase letters and digits (${binding.example})`;
 }
-
 /**
  * The variables a `read` sets (its name operands and an `-a` array name; option values are not names) follow the
  * bound-variable rule, and none may be a loop variable whose values the gate substitutes for its references.
@@ -2383,7 +2309,6 @@ function readVariableViolation(
 	}
 	return undefined;
 }
-
 /** The rules for one simple command: the expansions in its words, its redirections, then its invocation. */
 function simpleCommandViolation(
 	words: readonly ShellToken[],
@@ -2407,7 +2332,6 @@ function simpleCommandViolation(
 				context,
 			);
 }
-
 /**
  * The rules for a list of commands read with their compound structure. Every simple command in every body is judged
  * like a top-level one. A compound command's redirections are judged from the directories it starts in. A `( ... )`
@@ -2480,7 +2404,6 @@ function compoundViolation(
 	}
 	return undefined;
 }
-
 /**
  * The rules over a whole command line: every simple command (split on `;`, `&&`, `||`, `|`, `|&`, `&` and line
  * breaks by the shared tokenizer, inside the compound commands `parseShellCompound` reads), its redirections and
@@ -2493,7 +2416,6 @@ function walkCommand(command: string, cwds: WorkingDirectories, context: JudgeCo
 	const nodes = parseShellCompound(tokens);
 	return typeof nodes === "string" ? nodes : compoundViolation(nodes, cwds, context);
 }
-
 /** PowerShell's built-in aliases for the cmdlets below (and for `cd`), as the language resolves them. */
 const POWERSHELL_ALIASES: ReadonlyMap<string, string> = new Map([
 	["dir", "get-childitem"],
@@ -2607,7 +2529,6 @@ const POWERSHELL_PURE_STATIC_METHODS: ReadonlyMap<string, ReadonlySet<string>> =
 ]);
 const POWERSHELL_VARIABLE_PARAMETER_RE =
 	/^-(?:outvariable|ov|errorvariable|ev|warningvariable|wv|informationvariable|iv|pipelinevariable|pv)(?::|$)/iu;
-
 /** Why evaluating one PowerShell word runs something the gate does not judge; its groups are judged as statements. */
 function powerShellWordViolation(
 	token: ShellToken,
@@ -2644,7 +2565,6 @@ function powerShellWordViolation(
 	}
 	return undefined;
 }
-
 /** A hashtable's entries are `key = statement`; every statement is judged. */
 function powerShellHashtableViolation(
 	body: string,
@@ -2682,7 +2602,6 @@ function powerShellHashtableViolation(
 	}
 	return undefined;
 }
-
 /** The rules for one cmdlet on the list. */
 function powerShellCmdletViolation(
 	name: string,
@@ -2711,7 +2630,6 @@ function powerShellCmdletViolation(
 		? laneOperandViolation(name, [name, ...args.slice(1)], cwds, context, lane)
 		: undefined;
 }
-
 /**
  * The PowerShell walk: statements and pipeline elements split by the PowerShell tokenizer, script blocks,
  * subexpressions and hashtables judged as statements of their own, cmdlets resolved through their aliases.
@@ -2760,7 +2678,6 @@ function walkPowerShell(command: string, cwds: WorkingDirectories, context: Judg
 		return programViolation(args, cwds, context);
 	});
 }
-
 /**
  * Why a read-only lane may not run `command`, or undefined when it may.
  *
@@ -2803,7 +2720,6 @@ export function readOnlyShellViolation(
 		},
 	);
 }
-
 /**
  * The programs a command runs when it only reads (writes nothing at all), or undefined when it may change
  * something: the line the router's escalation, the work boundary and System One's observational check draw.
@@ -2828,12 +2744,10 @@ export function readOnlyShellPrograms(
 		? context.programs
 		: undefined;
 }
-
 /** Programs whose effects stay with semantic judgment even when the read/write line admits their arguments. */
 export function isEffectfulReadOnlyProgram(name: string): boolean {
 	return EFFECTFUL_INTERPRETERS.has(name) || SHELL_WRAPPERS.has(name);
 }
-
 /** The tokenizer visits wrappers, nested lines, substitutions and branches. Dynamic code and unreadable input
  * are reported in unjudged. Redirected files are writes. Script files are never executed or read. */
 export interface ShellExecutions {
@@ -2841,7 +2755,6 @@ export interface ShellExecutions {
 	readonly writes: string[];
 	readonly unjudged: string[];
 }
-
 /** Only a direct command in powershell.exe or pwsh.exe inherits the native Windows host. */
 const windowsPowerShell = new WeakSet<readonly string[]>();
 export const isWindowsPowerShellInvocation = (argv: readonly string[]): boolean => windowsPowerShell.has(argv);
@@ -2871,7 +2784,6 @@ export function shellExecutions(command: string, dialect: ShellCommandDialect = 
 	collectLine(command, dialect, 0, executions);
 	return executions;
 }
-
 /** `shellExecutions` for an argument vector a tool runs without a shell (`run_process`). */
 export function argvExecutions(argv: readonly string[]): ShellExecutions {
 	const executions: ShellExecutions = { invocations: [], writes: [], unjudged: [] };
@@ -2879,7 +2791,6 @@ export function argvExecutions(argv: readonly string[]): ShellExecutions {
 	collectSimpleCommand(words, [], "posix", 0, executions);
 	return executions;
 }
-
 function collectLine(
 	command: string,
 	shell: ShellCommandDialect | "windows",
@@ -2928,7 +2839,6 @@ function collectLine(
 		(reason) => out.unjudged.push(reason),
 	);
 }
-
 function collectNodes(nodes: readonly ShellCompoundNode[], depth: number, out: ShellExecutions): void {
 	for (const node of nodes) {
 		if (node.kind === "simple") {
@@ -2956,7 +2866,6 @@ function collectNodes(nodes: readonly ShellCompoundNode[], depth: number, out: S
 		}
 	}
 }
-
 function collectRedirections(
 	redirections: readonly ShellRedirection[],
 	dialect: ShellCommandDialect,
@@ -2969,7 +2878,6 @@ function collectRedirections(
 		if (operator.includes(">")) out.writes.push(target.value);
 	}
 }
-
 /** Command text inside a word: POSIX command and process substitutions, PowerShell blocks and subexpressions. */
 function collectExpansions(word: ShellToken, dialect: ShellCommandDialect, depth: number, out: ShellExecutions): void {
 	const nested = extractNestedExpansionScripts(word.expansions);
@@ -2979,7 +2887,6 @@ function collectExpansions(word: ShellToken, dialect: ShellCommandDialect, depth
 		if (group.kind === "block" || group.kind === "subexpression" || group.kind === "group")
 			collectLine(group.body, dialect, depth + 1, out);
 }
-
 function collectSimpleCommand(
 	words: readonly ShellToken[],
 	redirections: readonly ShellRedirection[],
@@ -3010,7 +2917,6 @@ function collectSimpleCommand(
 	}
 	out.unjudged.push("it nests wrappers deeper than the gate reads");
 }
-
 /** What a wrapper runs, read here; undefined when the invocation runs nothing more the line names. */
 function wrappedInvocation(args: readonly string[], depth: number, out: ShellExecutions): string[] | undefined {
 	const name = executableName(args[0]!);

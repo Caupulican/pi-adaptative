@@ -8,8 +8,18 @@ import { getBundledExtensionsDir } from "./storage/runtime-config.ts";
 export interface ExtensionImportAuthoritySettingsSource {
 	getActiveResourceProfileNames(): string[];
 	hasExplicitActiveResourceProfileSelection?(): boolean;
-	isResourceAllowedByProfile(kind: ResourceProfileKind, resourcePath: string, baseDir?: string): boolean;
-	isResourceExplicitlyDisabled(kind: ResourceProfileKind, resourcePath: string, baseDir?: string): boolean;
+	isResourceAllowedByProfile(
+		kind: ResourceProfileKind,
+		resourcePath: string,
+		baseDir?: string,
+		options?: { includeDiscovered?: boolean },
+	): boolean;
+	isResourceExplicitlyDisabled(
+		kind: ResourceProfileKind,
+		resourcePath: string,
+		baseDir?: string,
+		options?: { includeDiscovered?: boolean },
+	): boolean;
 }
 
 export type ExtensionImportAuthority = "explicit" | "profile" | "default-on";
@@ -67,12 +77,13 @@ export function isExtensionPathAllowedForImport(
 	extensionPath: string,
 	authority: ExtensionImportAuthority,
 	baseDir = "",
+	options?: { includeDiscovered?: boolean },
 ): boolean {
 	if (authority === "default-on") {
-		return !settingsManager.isResourceExplicitlyDisabled("extensions", extensionPath, baseDir);
+		return !settingsManager.isResourceExplicitlyDisabled("extensions", extensionPath, baseDir, options);
 	}
 	if (authority === "profile" && !hasProfileExtensionImportAuthority(settingsManager)) return false;
-	return settingsManager.isResourceAllowedByProfile("extensions", extensionPath, baseDir);
+	return settingsManager.isResourceAllowedByProfile("extensions", extensionPath, baseDir, options);
 }
 
 export function isExtensionAllowedAtRuntime(

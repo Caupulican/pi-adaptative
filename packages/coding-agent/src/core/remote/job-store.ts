@@ -123,7 +123,6 @@ export interface PlacementKey {
 	readonly idempotencyKey: string;
 	readonly plan?: { readonly planId: string; readonly nodeId: string; readonly version: number };
 }
-
 interface StoredJob {
 	readonly v: 1 | 2;
 	readonly jobId: string;
@@ -205,7 +204,6 @@ export interface ExecutorJobRecord extends StoredJob {
 	readonly pendingInvoice?: PendingJobInvoice;
 	readonly invoiceRetainSince?: number;
 }
-
 const MAX_OUTBOX = 64;
 const JOURNAL_MAX_BYTES = 512 * 1024;
 /** A finished record is kept this long for replay detection, then removed by the next scan. */
@@ -215,12 +213,10 @@ export const jobsDir = (agentDir: string): string => join(agentDir, "remote", "j
 export const outDir = (agentDir: string): string => join(jobsDir(agentDir), "out");
 export const inDir = (agentDir: string): string => join(jobsDir(agentDir), "in");
 const turnsDir = (agentDir: string): string => join(jobsDir(agentDir), "turns");
-
 /** A turn ledger's file: the machine id as lowercase hex, then the placement key's SHA-256 (a key is bounded, its file name is not). */
 function turnFileName(machineId: string, idempotencyKey: string): string {
 	return `${Buffer.from(machineId, "utf8").toString("hex")}.${sha256Hex(idempotencyKey)}.json`;
 }
-
 /** The placement key as a record stores it: a bounded idempotency key and, when present, its plan step. Invalid keys are dropped. */
 function placementOf(value: unknown): PlacementKey | undefined {
 	if (!isPlainRecord(value)) return undefined;
@@ -237,11 +233,9 @@ function placementOf(value: unknown): PlacementKey | undefined {
 		return undefined;
 	return { idempotencyKey, plan: { planId: plan.planId, nodeId: plan.nodeId, version: plan.version } };
 }
-
 function pickOne<T extends string>(values: readonly T[], value: unknown): T | undefined {
 	return values.find((entry) => entry === value);
 }
-
 function parseStoredJob(value: Record<string, unknown>): StoredJob | undefined {
 	const { jobId, offerDigest, deadlineAt } = value;
 	if (typeof jobId !== "string" || typeof offerDigest !== "string" || !isNonNegativeSafeInteger(deadlineAt))
@@ -251,7 +245,6 @@ function parseStoredJob(value: Record<string, unknown>): StoredJob | undefined {
 	const cancel = pickOne(JOB_CANCEL_REASONS, value.cancel);
 	return { v: value.v as 1 | 2, jobId, offer, offerDigest, deadlineAt, ...(cancel ? { cancel } : {}) };
 }
-
 function parsePlacerRecord(value: Record<string, unknown>, job: StoredJob): PlacerJobRecord | undefined {
 	const state = pickOne(["pending", "accepted", "refused", "terminal", "ended"] as const, value.state);
 	const { executorId, executorName, ownerSession, laneId, createdAt, lastSeq } = value;
@@ -323,7 +316,6 @@ function parsePlacerRecord(value: Record<string, unknown>, job: StoredJob): Plac
 		...(isNonNegativeSafeInteger(value.invoiceAppliedAt) ? { invoiceAppliedAt: value.invoiceAppliedAt } : {}),
 	};
 }
-
 function parseExecutorRecord(value: Record<string, unknown>, job: StoredJob): ExecutorJobRecord | undefined {
 	const state = pickOne(["admitted", "running", "terminal"] as const, value.state);
 	const { placerId, placerName, admittedAt, seq, ackedSeq, outbox: entries = [] } = value;
@@ -396,7 +388,6 @@ function parseExecutorRecord(value: Record<string, unknown>, job: StoredJob): Ex
 		...(isNonNegativeSafeInteger(value.invoiceRetainSince) ? { invoiceRetainSince: value.invoiceRetainSince } : {}),
 	};
 }
-
 /**
  * What a record file holds, read now. `absent` only when no file exists. `unreadable` when a file exists that this build does not
  * parse as its record (damaged, or another build's format): an unreadable record is never taken for an absent one.
@@ -405,7 +396,6 @@ export type RecordRead<T> =
 	| { readonly kind: "absent" }
 	| { readonly kind: "unreadable" }
 	| { readonly kind: "valid"; readonly record: T };
-
 /** What a record name holds after a create: a readable record (written now, or the one already there), or an unreadable file. */
 export type RecordCreate<T> = { readonly kind: "valid"; readonly record: T } | { readonly kind: "unreadable" };
 
@@ -421,7 +411,6 @@ export interface UnreadableRecord {
 	/** The file's last write, epoch milliseconds: the bound of whether the record may still name a live job. */
 	readonly mtimeMs: number;
 }
-
 /**
  * A cancel marker a directory holds: the record it names (machine and job) and the reason it was cancelled with. It is present
  * whether or not the record it names reads; a reader decides what the marker does from the record's state.
@@ -431,26 +420,22 @@ export interface CancelMark {
 	readonly jobId: string;
 	readonly reason: JobCancelReason;
 }
-
 /** One directory read in full: its readable records by logical name, every file it cannot read, and its cancel markers. */
 export interface RecordScan<T> {
 	readonly valid: ReadonlyMap<string, T>;
 	readonly unreadable: readonly UnreadableRecord[];
 	readonly marks: readonly CancelMark[];
 }
-
 /** The placed records of one synchronous pass (`JobStore.placedScan`). */
 export type PlacedPass = RecordScan<PlacerJobRecord>;
 
 /** Record files this build cannot read, already reported by path: each is reported once, until its file reads again. */
 const reportedUnreadable = new Set<string>();
-
 /**
  * The grace past an unreadable record's bound before it stops holding room: a writer may still be finishing the file, and the
  * placer's own deadline grace is one minute.
  */
 const UNREADABLE_GRACE_MS = 10 * 60_000;
-
 /** Only a missing path is absent. Invalid records must still block replay and replacement. */
 function readRecord<T>(
 	path: string,
@@ -474,12 +459,10 @@ function readRecord<T>(
 		return { kind: "unreadable" };
 	}
 }
-
 /** The last write of a file, epoch milliseconds; 0 when the file is gone (it then holds no room). */
 function mtimeOf(path: string): number {
 	return statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0;
 }
-
 function reportUnreadable(
 	path: string,
 	side: "placer" | "executor",
@@ -494,7 +477,6 @@ function reportUnreadable(
 		file: basename(path),
 	});
 }
-
 /**
  * The unreadable records that still hold a machine's room at `now`. One past its bound is left in place: it names no job that can still
  * be live, so it holds no room, and it is named once in a warning. `holdMs` is the link's offline hold, which the bound includes.
@@ -520,10 +502,8 @@ export function unreadableHoldingRoom(
 		return false;
 	});
 }
-
 /** The reason of a stop whose marker is damaged: the stop is kept, and its reason is not known. */
 const MARKER_UNREADABLE: JobCancelReason = "marker_unreadable";
-
 /** A damaged cancel marker is still a stop: its reason is `marker_unreadable`. Reported once, until it reads again. */
 function reportUnreadableMark(path: string, side: "placer" | "executor"): void {
 	if (reportedUnreadable.has(path)) return;
@@ -533,25 +513,20 @@ function reportUnreadableMark(path: string, side: "placer" | "executor"): void {
 		file: basename(path),
 	});
 }
-
 type RecordParser<T> = (value: Record<string, unknown>, job: StoredJob) => T | undefined;
-
 /** One directory of JSON records, each changed only under its own file lock, keyed by logical name (`<machineId>.<jobId>`). */
 class RecordDir<T extends PlacerJobRecord | ExecutorJobRecord> {
 	readonly dir: string;
 	private readonly side: "placer" | "executor";
 	private readonly parse: RecordParser<T>;
-
 	constructor(dir: string, side: "placer" | "executor", parse: RecordParser<T>) {
 		this.dir = dir;
 		this.side = side;
 		this.parse = parse;
 	}
-
 	private path(name: string): string {
 		return join(this.dir, recordFileName(name));
 	}
-
 	/** One identity for the file, record, offer and replayable frames on both read and write. */
 	private matches(name: string, record: T): boolean {
 		const peer = "placerId" in record ? record.placerId : record.executorId;
@@ -561,16 +536,13 @@ class RecordDir<T extends PlacerJobRecord | ExecutorJobRecord> {
 			record.outbox.every(({ seq, frame }) => frame.jobId === record.jobId && frame.seq === seq)
 		);
 	}
-
 	private write(name: string, record: T): void {
 		if (!this.matches(name, record)) throw new Error("Job record identity changed.");
 		writeFileAtomicSync(this.path(name), `${JSON.stringify(record)}\n`, { mode: 0o600 });
 	}
-
 	private markPath(name: string): string {
 		return join(this.dir, recordFileName(name, CANCEL_EXTENSION));
 	}
-
 	/** What the record named `name` holds now. A file this build cannot read is reported once, until it reads again. */
 	inspect(name: string): RecordRead<T> {
 		const path = this.path(name);
@@ -591,13 +563,11 @@ class RecordDir<T extends PlacerJobRecord | ExecutorJobRecord> {
 		reportUnreadable(path, this.side, { machineId: parts?.machineId, jobId: parts?.jobId });
 		return state;
 	}
-
 	/** The record named `name` when it is readable; `undefined` for an absent one and for an unreadable one. */
 	read(name: string): T | undefined {
 		const state = this.inspect(name);
 		return state.kind === "valid" ? state.record : undefined;
 	}
-
 	/**
 	 * What the cancel marker beside the record named `name` holds. A marker that exists but holds no reason this build reads (damaged, or
 	 * another build's) is still a stop: it is `damaged`, and its reason is `marker_unreadable`. Undefined when there is no marker. A damaged
@@ -618,31 +588,26 @@ class RecordDir<T extends PlacerJobRecord | ExecutorJobRecord> {
 		reportedUnreadable.delete(path);
 		return { reason, damaged: false };
 	}
-
 	/** The reason of the cancel marker beside the record named `name`, or undefined when there is none. A damaged marker's stop is `marker_unreadable`. */
 	cancelMarkOf(name: string): JobCancelReason | undefined {
 		return this.readMark(name)?.reason;
 	}
-
 	/** Keeps a stop for the record named `name` beside it, under the record's lock. The first readable stop kept is the one kept; a damaged marker is replaced. */
 	private writeCancelMark(name: string, reason: JobCancelReason): void {
 		const current = this.readMark(name);
 		if (current !== undefined && !current.damaged) return;
 		writeFileAtomicSync(this.markPath(name), `${reason}\n`, { mode: 0o600 });
 	}
-
 	/** Keeps a stop for a record this build cannot read, beside it. The record file itself is never written. */
 	markCancel(name: string, reason: JobCancelReason): void {
 		withFileLockSync(this.path(name), () => this.writeCancelMark(name, reason));
 	}
-
 	/** Removes the cancel marker beside the record named `name`, if any. */
 	clearCancelMark(name: string): void {
 		const path = this.markPath(name);
 		rmSync(path, { force: true });
 		reportedUnreadable.delete(path);
 	}
-
 	/**
 	 * Applies `change` to the record under its lock, as `update` does, with one difference: a record this build cannot read is not
 	 * changed, and a cancel marker with `reason` is kept beside it instead, so a stop is never lost to an unreadable record. A readable
@@ -669,7 +634,6 @@ class RecordDir<T extends PlacerJobRecord | ExecutorJobRecord> {
 			return next === undefined ? "unchanged" : "changed";
 		});
 	}
-
 	/**
 	 * The directory read in full, one file each. A file whose name holds no machine id and job id is unreadable and names no machine:
 	 * it still counts (`unreadable`), and is reported. Cancel markers are read as they are, and every readable one is returned.
@@ -703,11 +667,9 @@ class RecordDir<T extends PlacerJobRecord | ExecutorJobRecord> {
 		}
 		return { valid, unreadable, marks };
 	}
-
 	list(): T[] {
 		return [...this.scan().valid.values()];
 	}
-
 	/** Applies `change` to the current record under its lock; `undefined` from `change` writes nothing. */
 	update(name: string, change: (current: T) => T | undefined): T | undefined {
 		const path = this.path(name);
@@ -720,7 +682,6 @@ class RecordDir<T extends PlacerJobRecord | ExecutorJobRecord> {
 			return next;
 		});
 	}
-
 	/**
 	 * Writes `record` under `name` unless the name holds a file, under the record's lock. Returns the record now held under the name: the
 	 * record written, or the record already there. A file this build cannot read is never overwritten. A cancel marker beside an absent
@@ -736,7 +697,6 @@ class RecordDir<T extends PlacerJobRecord | ExecutorJobRecord> {
 			return { kind: "valid", record };
 		});
 	}
-
 	/** A concurrent update or readmission invalidates the retention scan's decision. */
 	remove(name: string, expected: T): boolean {
 		const path = this.path(name);
@@ -748,7 +708,6 @@ class RecordDir<T extends PlacerJobRecord | ExecutorJobRecord> {
 		});
 	}
 }
-
 /** Filename shared by incoming and outgoing job stores, keyed by the counterpart machine and job. */
 export const remoteRecordName = (machineId: string, jobId: string): string => `${machineId}.${jobId}`;
 
@@ -758,19 +717,16 @@ export const remoteRecordName = (machineId: string, jobId: string): string => `$
  */
 const placedPasses = new Map<string, PlacedPass>();
 const unappliedTerminalOwners = new WeakMap<PlacedPass, ReadonlySet<string>>();
-
 /** Both stores of one agent directory. */
 export class JobStore {
 	readonly agentDir: string;
 	readonly out: RecordDir<PlacerJobRecord>;
 	readonly in: RecordDir<ExecutorJobRecord>;
-
 	constructor(agentDir: string) {
 		this.agentDir = agentDir;
 		this.out = new RecordDir(outDir(agentDir), "placer", parsePlacerRecord);
 		this.in = new RecordDir(inDir(agentDir), "executor", parseExecutorRecord);
 	}
-
 	/**
 	 * The placed records of this directory as one synchronous pass reads them: the directory is read once per pass, not once per
 	 * call. A fleet pass reads every machine's room in turn; the pass ends with the microtask queue, since other processes write too.
@@ -786,7 +742,6 @@ export class JobStore {
 		});
 		return pass;
 	}
-
 	/** Sessions that must reopen to apply a placed job's terminal. All bots in a sweep share one scan. */
 	hasUnappliedTerminal(sessionId: string): boolean {
 		const pass = this.placedScan();
@@ -805,12 +760,10 @@ export class JobStore {
 		}
 		return owners.has(sessionId);
 	}
-
 	/** Drops the directory's pass after a write to `out`: every store over the directory reads it again. */
 	private dropPlacedPass(): void {
 		placedPasses.delete(this.out.dir);
 	}
-
 	/**
 	 * Placed jobs on `machineId` that are not sent yet: they will take that machine's room. A pending record past its deadline is ended by
 	 * whichever session reads it (`RemoteJobClient.reconcile`), so it takes no room. An unreadable record may be one of them, so it counts
@@ -826,7 +779,6 @@ export class JobStore {
 			if (entry.machineId === undefined || entry.machineId === machineId) pending += 1;
 		return pending;
 	}
-
 	/**
 	 * The turn ledger of a placement key on `machineId`: the highest turn ever raised for it. `absent` when no turn was raised yet; `unreadable`
 	 * when the ledger file cannot be read, so no turn can be told spent or fresh and nothing is placed under the key.
@@ -836,7 +788,6 @@ export class JobStore {
 			isPositiveSafeInteger(value.turn) ? value.turn : undefined,
 		);
 	}
-
 	/**
 	 * Raises the turn ledger of a placement key to `turn`, under the ledger's lock; a lower or equal turn changes nothing. Returns false, and
 	 * writes nothing, when the ledger cannot be read (it is never overwritten). Called before the turn's lane is dispatched, so a turn is
@@ -853,16 +804,13 @@ export class JobStore {
 			return true;
 		});
 	}
-
 	private turnPath(machineId: string, idempotencyKey: string): string {
 		return join(turnsDir(this.agentDir), turnFileName(machineId, idempotencyKey));
 	}
-
 	/** What the placer's record of the job `jobId` placed on `machineId` holds now. */
 	placedState(machineId: string, jobId: string): RecordRead<PlacerJobRecord> {
 		return this.out.inspect(remoteRecordName(machineId, jobId));
 	}
-
 	/**
 	 * The machine a placed job `jobId` was placed on, from the record that names it, readable or not; undefined when no record of
 	 * this directory names it.
@@ -872,7 +820,6 @@ export class JobStore {
 		for (const record of pass.valid.values()) if (record.jobId === jobId) return record.executorId;
 		return pass.unreadable.find((entry) => entry.jobId === jobId)?.machineId;
 	}
-
 	/**
 	 * Creates the placer's record unless the job id already holds a file. Returns what the id holds afterwards: the record written,
 	 * the record already there, or `unreadable` (a file this build cannot read is never overwritten).
@@ -885,7 +832,6 @@ export class JobStore {
 			? createRoutineJob(jobsDir(this.agentDir), record.routineScope, name, create)
 			: create();
 	}
-
 	updatePlaced(
 		machineId: string,
 		jobId: string,
@@ -913,24 +859,20 @@ export class JobStore {
 			return versioned;
 		});
 	}
-
 	/** Keeps a stop for a placed record this build cannot read (`cancel` in the placer's `out/`). */
 	markPlacedCancel(machineId: string, jobId: string, reason: JobCancelReason): void {
 		this.dropPlacedPass();
 		this.out.markCancel(remoteRecordName(machineId, jobId), reason);
 	}
-
 	/** Removes the cancel marker of a placed record, once the stop it carried is applied to the record. */
 	clearPlacedCancelMark(machineId: string, jobId: string): void {
 		this.dropPlacedPass();
 		this.out.clearCancelMark(remoteRecordName(machineId, jobId));
 	}
-
 	/** The cancel markers beside the placed records of this directory, in the current pass. */
 	placedCancelMarks(): readonly CancelMark[] {
 		return this.placedScan().marks;
 	}
-
 	/**
 	 * Stops an admitted job of `placerId`: a readable record takes the cancel (unless it is finished or already cancelled); a record this
 	 * build cannot read takes a cancel marker instead (`RecordDir.cancel`).
@@ -940,7 +882,6 @@ export class JobStore {
 			current.state === "terminal" || current.cancel ? undefined : { ...current, cancel: reason },
 		);
 	}
-
 	/** Stops every job `placerId` placed here: the readable records and the unreadable ones the store's files name for it. */
 	cancelExecutedFrom(placerId: string, reason: JobCancelReason): void {
 		const pass = this.in.scan();
@@ -950,7 +891,6 @@ export class JobStore {
 			if (entry.machineId === placerId && entry.jobId !== undefined)
 				this.cancelExecuted(placerId, entry.jobId, reason);
 	}
-
 	/**
 	 * Admits a peer's offer at most once. A record for the placer and job id with the same digest is a replay (the
 	 * placer resent it after a lost link); another digest under the same ids is a conflict and changes nothing. A record
@@ -969,7 +909,6 @@ export class JobStore {
 			? { kind: "replay", record: state.record }
 			: { kind: "conflict" };
 	}
-
 	updateExecuted(
 		placerId: string,
 		jobId: string,
@@ -985,7 +924,6 @@ export class JobStore {
 			return next;
 		});
 	}
-
 	/** Appends one outbox frame with the next number; the outbox never holds more than its bound (oldest progress first). */
 	appendOutbox(
 		placerId: string,
@@ -1037,7 +975,6 @@ export class JobStore {
 			};
 		});
 	}
-
 	/** Replaces a matching pending invoice with one sequenced outbox frame under the job lock. */
 	appendFinalInvoice(
 		placerId: string,
@@ -1074,7 +1011,6 @@ export class JobStore {
 			return next;
 		});
 	}
-
 	/**
 	 * Removes resolved records after retention. An outstanding invoice keeps both sides' evidence until it is resolved;
 	 * an applied invoice starts a fresh retention window, as does an executor invoice appended to its outbox.
@@ -1107,7 +1043,6 @@ export class JobStore {
 		for (const record of expired) this.in.remove(remoteRecordName(record.placerId, record.jobId), record);
 	}
 }
-
 /** One journal line: who, which job, what happened; never a label, an instruction or a summary. */
 export function journalJob(
 	agentDir: string,
@@ -1130,9 +1065,7 @@ export function journalJob(
 		});
 	}
 }
-
 const runnerPath = (agentDir: string): string => join(jobsDir(agentDir), "runner.json");
-
 /** Publishes the session that runs placed jobs here; a peer's advert reads it while that session is alive. */
 export function publishRunner(
 	agentDir: string,
@@ -1156,7 +1089,6 @@ export function readRunner(agentDir: string): RunnerAdvert | undefined {
 		return undefined;
 	}
 }
-
 /**
  * Jobs admitted here from every placer and not finished yet, the unreadable records included: what an advert's room is reduced by.
  * An unreadable record may be a live job, so it counts while it may still be one (`unreadableHoldingRoom`); a room is never advertised
@@ -1168,14 +1100,12 @@ export function activeExecutorJobs(store: JobStore, now: number, holdMs: number)
 	for (const record of scan.valid.values()) if (record.state !== "terminal") active += 1;
 	return active;
 }
-
 /** One executor snapshot supplies both startup cleanup and terminal acknowledgements. */
 export function finishedPlacedJobReferences(records: readonly ExecutorJobRecord[]): string[] {
 	return records.flatMap((record) =>
 		record.state === "terminal" && !record.pendingInvoice ? [placedJobReference(record.placerId, record.jobId)] : [],
 	);
 }
-
 /**
  * Whether this agent directory's job store records the placed job named by `reference` as ended (its outcome is in the
  * outbox, or delivered). The store is keyed by placer and job id together, so both must match.

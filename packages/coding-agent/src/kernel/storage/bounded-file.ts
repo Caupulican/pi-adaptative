@@ -11,6 +11,7 @@ import {
 	readSync,
 	realpathSync,
 	type Stats,
+	statSync,
 } from "node:fs";
 import { type FileHandle, lstat as lstatAsync, open as openAsync } from "node:fs/promises";
 import { pathContains } from "../utils/paths.ts";
@@ -327,6 +328,38 @@ export function readBoundedTextFileSync(
 	options?: BoundedReadOptions,
 ): string {
 	return readBoundedFileSync(filePath, maxBytes, label, options).toString("utf-8");
+}
+
+/** Follow symlinks and read a regular file bounded to `maxBytes`; returns undefined for non-files, oversized files, or I/O errors. */
+export function readBoundedRegularTextSync(filePath: string, maxBytes = 8192): string | undefined {
+	validateByteLimit(maxBytes);
+	let fd: number | undefined;
+	try {
+		const pre = statSync(filePath);
+		if (!pre.isFile() || pre.size > maxBytes) return undefined;
+		fd = openSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+		const st = fstatSync(fd);
+		if (!st.isFile() || st.size > maxBytes) return undefined;
+		const buf = Buffer.allocUnsafe(maxBytes + 1);
+		let total = 0;
+		while (total <= maxBytes) {
+			const n = readSync(fd, buf, total, buf.length - total, null);
+			if (n === 0) break;
+			total += n;
+		}
+		if (total > maxBytes) return undefined;
+		return buf.subarray(0, total).toString("utf8");
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				// Ignore close errors on a read-only descriptor.
+			}
+		}
+	}
 }
 
 /** Only absence at initial lookup is empty; unavailable paths and interrupted reads remain errors. */

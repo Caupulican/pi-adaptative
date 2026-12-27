@@ -338,22 +338,29 @@ export class SettingsManager {
 		const external = readExternalProfiles(this.getEffectiveExternalResourceRoots());
 		return { external, names: configured ?? external.names };
 	}
-	private refreshProfileRegistry(
+	private buildProfileRegistry(
 		{ external, names } = this.profileSelection(this.configuredProfileNames()),
 		cwd = this.storage.getProfileResolutionBaseDir?.() ?? process.cwd(),
+		includeDiscovered = true,
 	) {
-		this.profileDiagnosticKeys.clear();
-		const registry = new ProfileRegistry({
+		return new ProfileRegistry({
 			globalSettings: this.globalSettings,
 			projectSettings: this.projectSettings,
 			directoryProfileSettings: this.directoryProfileSettings,
 			inlineResourceProfileDefinitions: this.inlineResourceProfileDefinitions,
-			discoveredResourceProfileDefinitions: this.discoveredResourceProfileDefinitions,
+			discoveredResourceProfileDefinitions: includeDiscovered ? this.discoveredResourceProfileDefinitions : {},
 			profilesDir: this.storage.getProfilesDir?.(),
 			external,
 			names,
 			cwd,
 		});
+	}
+	private refreshProfileRegistry(
+		selection = this.profileSelection(this.configuredProfileNames()),
+		cwd = this.storage.getProfileResolutionBaseDir?.() ?? process.cwd(),
+	) {
+		this.profileDiagnosticKeys.clear();
+		const registry = this.buildProfileRegistry(selection, cwd, true);
 		for (const diagnostic of registry.listDiagnostics()) {
 			const path = diagnostic.path ? ` (${diagnostic.path})` : "";
 			this.reportProfileDiagnostic("global", `Profile diagnostic${path}: ${diagnostic.message}`);
@@ -363,13 +370,16 @@ export class SettingsManager {
 		}
 		return registry;
 	}
-	resolveActiveResourceProfiles(cwd?: string) {
+	resolveActiveResourceProfiles(cwd?: string, options?: { includeDiscovered?: boolean }) {
 		const names = this.configuredProfileNames();
 		if (names?.length === 0) return [];
 		const selection = this.profileSelection(names);
-		return selection.names.length
-			? this.refreshProfileRegistry(selection, cwd).active.map((entry) => entry.profile)
-			: [];
+		if (!selection.names.length) return [];
+		const registry =
+			options?.includeDiscovered === false
+				? this.buildProfileRegistry(selection, cwd, false)
+				: this.refreshProfileRegistry(selection, cwd);
+		return registry.active.map((entry) => entry.profile);
 	}
 	resolveProfileRef(profileRef: string, registry = this.getProfileRegistry()) {
 		return registry.resolveProfileRef(profileRef, this.storage.getProfileResolutionBaseDir?.() ?? process.cwd());
@@ -499,8 +509,11 @@ export class SettingsManager {
 		return this.getActiveResourceProfileNames().length > 0;
 	}
 	/** Aggregate ONLY the active profiles' contribution to a resource kind's filter — the user's own legacy `disabledResources` list is not merged in. Includes the strict-UAC deny-all (an authority-bearing kind no active profile mentions is denied outright); that denial is profile-driven too. Shared by `getResourceProfileFilter` (which merges the legacy disable list on top) and `isResourceDeniedByActiveProfile` (which must attribute a denial to the profile ALONE — a user-only disable must never be reported as "withheld by the active resource profile"). */
-	private computeProfileOnlyResourceFilter(kind: ResourceProfileKind): Required<ResourceProfileFilterSettings> {
-		const profiles = this.resolveActiveResourceProfiles();
+	private computeProfileOnlyResourceFilter(
+		kind: ResourceProfileKind,
+		options?: { includeDiscovered?: boolean },
+	): Required<ResourceProfileFilterSettings> {
+		const profiles = this.resolveActiveResourceProfiles(undefined, options);
 		const filter = mergeResourceProfileFilters(profiles.map((profile) => profile?.resources[kind]));
 		// Strict UAC: an active profile set is the COMPLETE grant. An authority-bearing kind that no
 		// active profile explicitly mentions is denied outright — grant-all must be said out loud
@@ -518,18 +531,26 @@ export class SettingsManager {
 			collectLegacyDisabledFilterFromSettings(this.directoryProfileSettings, kind),
 		]);
 	}
-	getResourceProfileFilter(kind: ResourceProfileKind): Required<ResourceProfileFilterSettings> {
+	getResourceProfileFilter(
+		kind: ResourceProfileKind,
+		options?: { includeDiscovered?: boolean },
+	): Required<ResourceProfileFilterSettings> {
 		return mergeResourceProfileFilters([
 			this.legacyResourceFilter(kind),
-			this.computeProfileOnlyResourceFilter(kind),
+			this.computeProfileOnlyResourceFilter(kind, options),
 		]);
 	}
 	/** Explicit off-switch for passive default-on resources. Unlike the strict profile grant, an omitted allow entry is not a disable: only disabledResources, the resource selector's negative filters, or an authored profile block wins. This keeps default-on cosmetic resources available without weakening the import boundary for ordinary authority-bearing extensions. */
-	isResourceExplicitlyDisabled(kind: ResourceProfileKind, resourcePath: string, baseDir = ""): boolean {
+	isResourceExplicitlyDisabled(
+		kind: ResourceProfileKind,
+		resourcePath: string,
+		baseDir = "",
+		options?: { includeDiscovered?: boolean },
+	): boolean {
 		const userDisabled = this.legacyResourceFilter(kind).block;
 		if (matchesResourceProfilePattern(resourcePath, userDisabled ?? [], baseDir)) return true;
 		if (isResourceDisabledByTopLevelOverrides(this.settings, kind, resourcePath, baseDir)) return true;
-		for (const profile of this.resolveActiveResourceProfiles()) {
+		for (const profile of this.resolveActiveResourceProfiles(undefined, options)) {
 			const explicitBlocks = profile?.resources[kind]?.block ?? [];
 			if (matchesResourceProfilePattern(resourcePath, explicitBlocks, baseDir)) return true;
 		}
@@ -551,8 +572,13 @@ export class SettingsManager {
 		}
 		return [...conflicts];
 	}
-	isResourceAllowedByProfile(kind: ResourceProfileKind, resourcePath: string, baseDir = ""): boolean {
-		return resourceProfileAllowsPath(this.getResourceProfileFilter(kind), resourcePath, baseDir);
+	isResourceAllowedByProfile(
+		kind: ResourceProfileKind,
+		resourcePath: string,
+		baseDir = "",
+		options?: { includeDiscovered?: boolean },
+	): boolean {
+		return resourceProfileAllowsPath(this.getResourceProfileFilter(kind, options), resourcePath, baseDir);
 	}
 	/** Whether the ACTIVE PROFILE alone denies this resource — the user's own legacy `disabledResources` list is ignored. A "withheld by the active resource profile" report must use this, not `isResourceAllowedByProfile`: that check merges the user's own disables in, so a plain user-disabled resource (no profile even mentioning it) would otherwise be misattributed to the profile. */
 	isResourceDeniedByActiveProfile(kind: ResourceProfileKind, resourcePath: string, baseDir = ""): boolean {

@@ -19,6 +19,7 @@ import {
 	createRepoGitDelivery,
 	type DeliveryProofObservation,
 	type DeliveryProofQuery,
+	provePushReceipt,
 } from "../src/core/objective-execution/delivery-proof.ts";
 import { applyLocalCommitCharter } from "../src/core/objective-execution/local-commit-delivery.ts";
 import { createRepoReleaseDelivery } from "../src/core/objective-execution/release-delivery.ts";
@@ -233,7 +234,7 @@ it.each([false, true])(
 				attributedPaths: paths,
 				candidateUntrackedPaths: [],
 			});
-			expect(approve).toHaveBeenCalledTimes(2);
+			expect(approve).toHaveBeenCalledTimes(invalidate ? 2 : 3);
 			const head = git("rev-parse", "HEAD");
 			if (invalidate) {
 				expect(head).toBe(approved.parent);
@@ -247,6 +248,54 @@ it.each([false, true])(
 		}
 	},
 );
+
+it("aborts before git commit when admission fails on call 3 after recheck", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-delivery-"));
+	const git = (...args: string[]) =>
+		execFileSync("git", args, {
+			cwd,
+			encoding: "utf8",
+			env: withoutInheritedGitLocation(),
+			stdio: ["ignore", "pipe", "pipe"],
+		}).trim();
+	try {
+		git("init", "--quiet");
+		git("config", "user.name", "Fixture");
+		git("config", "user.email", "fixture@example.invalid");
+		writeFileSync(join(cwd, "tracked.txt"), "before\n");
+		git("add", "tracked.txt");
+		git("commit", "-m", "base");
+		const adapter = createRepoGitDelivery(cwd);
+		writeFileSync(join(cwd, "tracked.txt"), "after\n");
+		const paths = ["tracked.txt"];
+		const approved = await adapter.certifyOwnedCandidate(paths);
+		const approve = vi
+			.fn()
+			.mockImplementationOnce(() => {})
+			.mockImplementationOnce(() => {})
+			.mockImplementation(() => {
+				throw new Error("held-after-recheck");
+			});
+		const result = await executeDelivery({
+			charter: compileExecutionCharter({
+				objectiveId: "local-call-3",
+				initialGrants: { git: { commit: true } },
+				admission: { upstream: null, baselineDirty: false, detached: false },
+			}),
+			git: adapter,
+			beforeEffect: approve,
+			candidateRevision: approved.parent,
+			approvedCandidate: approved,
+			attributedPaths: paths,
+			candidateUntrackedPaths: [],
+		});
+		expect(approve).toHaveBeenCalledTimes(3);
+		expect(git("rev-parse", "HEAD")).toBe(approved.parent);
+		expect(result.commit).toEqual({ state: "failed", error: "held-after-recheck" });
+	} finally {
+		rmSync(cwd, { recursive: true, force: true, maxRetries: 5 });
+	}
+});
 
 it("returns an interrupted admission to the goal loop, retaining receipts if delivery already began", async () => {
 	const { input, git } = fixture();
@@ -494,4 +543,43 @@ it("strips credential-bearing push URLs from receipts and errors and forwards lo
 		undefined,
 		undefined,
 	);
+});
+
+it("does not echo pushed.endpoint into proveDelivery query.push when frozen.endpoint is undefined", async () => {
+	const goodEndpoint = "https://good.example/repo.git";
+	const evilEndpoint = "https://evil.example/repo.git";
+	const { input, git, local } = fixture(false);
+	expect(input.charter?.delivery.git.push).toEqual({ exact: true, remote: upstream.remote, ref: upstream.ref });
+	const expectedTarget = { ...upstream, expectedSha: local.head };
+
+	git.push.mockResolvedValueOnce({ ...upstream, endpoint: goodEndpoint });
+	git.proveDelivery.mockResolvedValueOnce({
+		...local,
+		push: { ...upstream, endpoint: evilEndpoint, observedSha: local.head },
+	});
+	expect((await executeDelivery(input)).push).toEqual({
+		state: "failed",
+		error: "push_remote_mismatch",
+	});
+	expect(git.proveDelivery).toHaveBeenLastCalledWith({ candidateUntrackedPaths: [], push: expectedTarget }, undefined);
+	expect("endpoint" in (git.proveDelivery.mock.calls[0]?.[0]?.push ?? {})).toBe(false);
+
+	expect(
+		provePushReceipt(
+			{ ...expectedTarget, endpoint: goodEndpoint },
+			{ ...local, push: { ...upstream, endpoint: evilEndpoint, observedSha: local.head } },
+		),
+	).toEqual({ state: "failed", error: "push_remote_mismatch" });
+
+	git.push.mockResolvedValueOnce({ ...upstream, endpoint: goodEndpoint });
+	git.proveDelivery.mockResolvedValueOnce({
+		...local,
+		push: { ...upstream, endpoint: goodEndpoint, observedSha: local.head },
+	});
+	expect((await executeDelivery(input)).push).toEqual({
+		state: "proven",
+		detail: { ...upstream, endpoint: goodEndpoint, observedSha: local.head },
+	});
+	expect(git.proveDelivery).toHaveBeenLastCalledWith({ candidateUntrackedPaths: [], push: expectedTarget }, undefined);
+	expect("endpoint" in (git.proveDelivery.mock.calls[1]?.[0]?.push ?? {})).toBe(false);
 });

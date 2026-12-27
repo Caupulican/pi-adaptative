@@ -142,13 +142,15 @@ async function pushCandidate(
 			(frozen.endpoint !== undefined && !endpointMatchesPinned(pushed.endpoint, frozen.endpoint))
 		)
 			return { state: "failed", error: "push_upstream_drift" };
-		const proofEndpoint = target.endpoint ?? pushed.endpoint;
-		const proofTarget = proofEndpoint !== undefined ? { ...target, endpoint: proofEndpoint } : target;
 		const observation = await git.proveDelivery(
-			{ candidateUntrackedPaths: input.candidateUntrackedPaths, push: proofTarget },
+			{ candidateUntrackedPaths: input.candidateUntrackedPaths, push: target },
 			signal,
 		);
-		return provePushReceipt(proofTarget, observation);
+		const receiptTarget =
+			target.endpoint === undefined && pushed.endpoint !== undefined
+				? { ...target, endpoint: pushed.endpoint }
+				: target;
+		return provePushReceipt(receiptTarget, observation);
 	} catch (error) {
 		return gitFailure(error, prior);
 	}

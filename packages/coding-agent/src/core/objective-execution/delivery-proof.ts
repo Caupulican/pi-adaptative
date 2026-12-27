@@ -11,7 +11,8 @@ import {
 	validateExactBranchPushTarget,
 	validateExactTagPushTarget,
 } from "../../kernel/delivery-intent.ts";
-import { findRepositoryGitDirectory, readCommonGitDir } from "../../kernel/path-scope.ts";
+import { findRepositoryGitDirectory } from "../../kernel/path-scope.ts";
+import { readBoundedRegularTextSync } from "../../kernel/storage/bounded-file.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
@@ -29,6 +30,7 @@ import {
 	parseSinglePushEndpointOutput,
 	pushEndpointCandidates,
 	type ResolvedPushTarget,
+	resolveAnchoredRealpathSync,
 	resolveLocalGitDestinationSync,
 	URL_REWRITE_CONFIG_PATTERN,
 	withPinnedGitUrlConfig,
@@ -780,15 +782,11 @@ function resolveCommonGitDir(gitDir: string): { commonDir: string; pointerFile?:
 		return undefined;
 	}
 	if (pointerExists) {
-		try {
-			const raw = readCommonGitDir(gitDir);
-			if (!raw) return undefined;
-			const commonDir = canonicalizePath(resolvePath(raw));
-			if (!statDirIdentity(commonDir)) return undefined;
-			return { commonDir, pointerFile };
-		} catch {
-			return undefined;
-		}
+		const rawCommon = readBoundedRegularTextSync(pointerFile, 8192)?.trim();
+		if (!rawCommon) return undefined;
+		const commonDir = resolveAnchoredRealpathSync(gitDir, rawCommon);
+		if (!commonDir || !statDirIdentity(commonDir)) return undefined;
+		return { commonDir, pointerFile };
 	}
 	return statDirIdentity(gitDir) ? { commonDir: gitDir } : undefined;
 }
@@ -829,10 +827,11 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		driftError: string,
 	): { endpoint: string; local?: LocalGitDestinationIdentity; dispatch: string } {
 		const admitted = admittedRemoteTargets.get(remote);
-		const matchesAdmitted =
-			admitted !== undefined &&
-			(targetEndpoint === undefined || endpointMatchesPinned(targetEndpoint, admitted.endpoint));
-		const endpoint = matchesAdmitted ? admitted.endpoint : targetEndpoint;
+		if (admitted !== undefined && targetEndpoint !== undefined && targetEndpoint !== admitted.endpoint) {
+			throw new Error(driftError);
+		}
+		const matchesAdmitted = admitted !== undefined;
+		const endpoint = targetEndpoint ?? admitted?.endpoint;
 		if (!endpoint || !isValidPushEndpoint(endpoint)) throw new Error(missingError);
 		if (
 			matchesAdmitted &&
@@ -949,12 +948,11 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			const certified = await certifyOwnedCandidate(paths, signal);
 			if (certified.parent !== approvedParent) throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
 			if (certified.tree !== approvedTreeOid) throw new CandidateChangedBeforeDispatch("candidate_tree_mismatch");
-			request.beforeWrite?.();
-			assertVerifiedWorktree();
+			assertReadyToWrite(signal, request.beforeWrite);
 			const rechecked = await certifyOwnedCandidate(paths, signal);
 			if (rechecked.parent !== approvedParent) throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
 			if (rechecked.tree !== approvedTreeOid) throw new CandidateChangedBeforeDispatch("candidate_tree_mismatch");
-			assertVerifiedWorktree();
+			assertReadyToWrite(signal, request.beforeWrite);
 			// Path-based `git commit` still re-reads the working tree after this JS check returns (not kernel-atomic).
 			await gitText(deliveryRoot, ["--literal-pathspecs", "commit", "-m", message, "--", ...paths], {
 				signal,
@@ -992,8 +990,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			await verifyPushTarget();
 			assertReadyToWrite(signal, beforeWrite);
 			await verifyPushTarget();
-			signal?.throwIfAborted();
-			assertVerifiedWorktree();
+			assertReadyToWrite(signal, beforeWrite);
 			assertPinnedLocalDestination(pinned.endpoint, pinned.local, "push_upstream_drift");
 			await gitText(
 				deliveryRoot,
@@ -1092,8 +1089,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			const { objectSha: objectFinal, commitSha: commitFinal } = await readDirectTagRef(deliveryRoot, ref, signal);
 			if (objectFinal !== objectNow) throw new CandidateChangedBeforeDispatch("tag_object_mismatch");
 			if (commitFinal !== expectedSha) throw new CandidateChangedBeforeDispatch("tag_commit_mismatch");
-			signal?.throwIfAborted();
-			assertVerifiedWorktree();
+			assertReadyToWrite(signal, beforeWrite);
 			assertPinnedLocalDestination(pinned.endpoint, pinned.local, "tag_push_upstream_drift");
 			const netOpts = pinnedNetworkOptions(pinned.dispatch, pinned.endpoint, signal);
 			await gitText(

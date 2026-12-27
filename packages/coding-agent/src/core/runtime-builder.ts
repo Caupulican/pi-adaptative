@@ -2267,15 +2267,14 @@ export class RuntimeBuilder {
 			let newRunner: ExtensionRunner | undefined;
 			let offReloadErrors: (() => void) | undefined;
 			let previousShutdownStarted = false;
+			let reloadCommitted = false;
 			try {
 				await deps.getSettingsManager().reload();
 				// Reuse the reloaded settings generation; derive tool filter after embedded profiles are discovered.
 				const reloadOpts = { failOnExtensionErrors: true, deferExtensionDispose: true, skipSettingsReload: true };
 				await writer.runCandidateCallback(previousRunner, () => loader.reload(reloadOpts));
 				deps.setToolProfileFilter(deps.profileFilter().deriveToolProfileFilter());
-				// A live-load call is an exact session-owned grant. Resource discovery deliberately cannot
-				// recreate it without a profile, so restore only those approved paths into the new runtime
-				// generation before binding it.
+				// Restore approved live-load paths into the new generation before binding it.
 				for (const extPath of this._explicitLiveExtensionPaths) {
 					const required = extPath === requiredExtensionPath;
 					const loaded = loader.getLoadedExtension(extPath);
@@ -2290,8 +2289,7 @@ export class RuntimeBuilder {
 					}
 					if (!loaded) await this._importExtension(extPath, writer);
 				}
-				// Replace the previous extension-owned provider generation before binding the new one. The
-				// bulk refresh also preserves API/OAuth streams for surviving non-extension providers.
+				// Replace previous extension providers before binding the new generation.
 				binding.setReloadProviderTransaction(reloadTx);
 				registry.unregisterProvidersIfGenerationMatches(previousExtensionProviders, reloadTx);
 				offReloadErrors = this.buildRuntime({
@@ -2307,10 +2305,8 @@ export class RuntimeBuilder {
 						throw new Error(`Extension reload was denied for: ${requiredExtensionPath}`);
 					}
 				}
-				// Extensions are now bound and their queued providers/models are registered, so a profile may
-				// safely select a model contributed by an extension granted in that same profile generation.
+				// Reapply profile model settings after new extension providers/models are registered.
 				await deps.profileFilter().reapplyActiveProfileModelSettings(writer.assertCurrent);
-				// Model capability and system-prompt/tool exposure must reflect the newly selected model.
 				const { activeToolNames, includeAllExtensionTools } = rebuild;
 				this.refreshToolRegistry({
 					activeToolNames,
@@ -2319,7 +2315,6 @@ export class RuntimeBuilder {
 				});
 				try {
 					this._doctorReloadRuntime();
-					// Reload starts memory providers fresh; loaded extensions re-register below.
 					deps.memory.clearPendingProviders();
 					const hasBindings =
 						deps.getExtensionUIContext() ||
@@ -2346,7 +2341,9 @@ export class RuntimeBuilder {
 					await writer.runCandidateCallback(previousRunner, () =>
 						emitSessionShutdownEvent(previousRunner, { type: "session_shutdown", reason: "reload" }),
 					);
+					if (this._mutationAdmissionClosed) throw new Error("Runtime mutation aborted: session disposal began.");
 					await writer.runCandidateCallback(previousRunner, async () => loader.commitReload?.());
+					reloadCommitted = Boolean(loader.commitReload);
 				} finally {
 					binding.setRetiringProviderRunner(undefined);
 				}
@@ -2357,11 +2354,12 @@ export class RuntimeBuilder {
 				offReloadErrors?.();
 				binding.setReloadProviderTransaction(undefined);
 				registry.rollbackProviderTransaction(reloadTx);
-				if (newRunner && newRunner !== previousRunner) {
-					const msg =
-						"This extension ctx was discarded because reload failed and Pi restored the previous valid runtime.";
-					newRunner.invalidate(msg);
+				if (reloadCommitted) {
+					previousRunner.invalidate();
+					throw error;
 				}
+				if (newRunner && newRunner !== previousRunner)
+					newRunner.invalidate("Reload failed; Pi restored the previous valid runtime.");
 				const cleanupAttempt = writer.beginCandidateAttempt();
 				try {
 					await writer.runCandidateCallback(newRunner ?? previousRunner, async () => loader.rollbackReload?.());
@@ -2369,9 +2367,8 @@ export class RuntimeBuilder {
 					cleanupAttempt.discard();
 				}
 				this._restoreReloadRuntimeSnapshot(snapshot, { skipProviders: true });
-				// Restoring bindings alone cannot restart session-owned observers closed during shutdown.
-				// Earlier validation failures leave the previous lifecycle untouched and must not restart it.
-				if (previousShutdownStarted) {
+				// Restart session-owned observers only if shutdown already started and session is not disposing.
+				if (previousShutdownStarted && !this._mutationAdmissionClosed) {
 					const restoredAttempt = writer.beginCandidateAttempt();
 					try {
 						await writer.runCandidateCallback(previousRunner, () =>
@@ -2384,19 +2381,15 @@ export class RuntimeBuilder {
 				}
 				throw error;
 			}
-			// Accepted resource disposal is the commit boundary. Before it, the previous API must
-			// remain usable for rollback; afterward, restoring that disposed generation is invalid.
+			// Accepted resource disposal is the commit boundary.
 			previousRunner.invalidate();
 			candidateAttempt.commit();
-			// Post-commit failures remain visible to the update repair loop, but retain the new
-			// generation so repair never runs through stale extension APIs or disposed resources.
+			// Retain the new generation on post-commit failures so repair never uses disposed resources.
 			const acceptedMemoryAttempt = writer.beginCandidateAttempt();
 			try {
 				await writer.runCandidateCallback(newRunner, () => this.deps.memory.initialize());
 				this.deps.reconcileLocalRuntimes?.();
 			} finally {
-				// Disposal accepted this generation already. Initialization errors cannot turn its
-				// lifecycle intents into rolled-back candidate messages.
 				acceptedMemoryAttempt.commit();
 			}
 		} finally {
@@ -2611,7 +2604,7 @@ export class RuntimeBuilder {
 					extensions,
 					explicitLivePaths: this._explicitLiveExtensionPaths,
 					hasPlan: Boolean(getCands),
-					isAdmitted: (p, scope) => loader.isExtensionPathAdmitted?.(p, scope) ?? true,
+					isAdmitted: (p, scope) => extensionDenial(loader, p, scope) === undefined,
 				});
 				let rebuilt = false;
 				for (const ext of [...loadedExtensions]) {

@@ -133,18 +133,15 @@ export interface GoalSessionControllerDeps {
 	/** Route cross-continuation consecutive empty replies through the session's runaway-recovery guard. */
 	onEmptyContinuationRunaway?(info: import("../../kernel/loop-config.ts").AgentRunawayStopInfo): void;
 }
-
 /** `objective_primary` without the named binding must not fall through to the legacy loop. */
 export class ObjectivePrimaryBindingError extends Error {
 	readonly missingBinding: string;
-
 	constructor(missingBinding: string) {
 		super(`objective_primary cannot start: missing required binding '${missingBinding}'`);
 		this.name = "ObjectivePrimaryBindingError";
 		this.missingBinding = missingBinding;
 	}
 }
-
 /** Only the foreground submission owns this state. It ends at release, even on a failed run. */
 interface GoalExecutionLease {
 	readonly ownerEpoch: number;
@@ -162,12 +159,10 @@ interface GoalExecutionLease {
 	foreground?: GoalForegroundTurn;
 	presentation?: GoalCompletionPresentation;
 }
-
 interface QueuedOwnerChatGoal {
 	text: string;
 	authority: ExplicitGoalStartAuthority;
 }
-
 /** What a bounded harness guard did to the active goal. */
 export type GoalGuardRecovery = "resumed" | "blocked" | "no_goal";
 
@@ -183,7 +178,6 @@ export class GoalSessionController {
 	private startAuthority: ExplicitGoalStartAuthority | undefined;
 	private executorsBoundTo?: ObjectiveExecutionController;
 	private readonly queuedOwnerChatGoals = new WeakMap<AgentMessage, QueuedOwnerChatGoal>();
-
 	constructor(deps: GoalSessionControllerDeps) {
 		this.deps = deps;
 		this.turns = createGoalTurns(
@@ -217,7 +211,6 @@ export class GoalSessionController {
 			onEmptyContinuationRunaway: deps.onEmptyContinuationRunaway?.bind(deps),
 		});
 	}
-
 	prepareCompletionPresentation(
 		toolCallId: string,
 		goal: GoalState,
@@ -236,12 +229,10 @@ export class GoalSessionController {
 				throw new ObjectiveExecutionInterruptedError("session_replaced");
 		});
 	}
-
 	/** Only the active goal tool can carry its own foreground turn through a requirement change. */
 	saveToolState(state: GoalState, expected?: GoalStateRevision, presentation?: GoalCompletionPresentation): string {
 		return this.saveState(state, expected, presentation, this.executionLease?.foreground);
 	}
-
 	saveState(
 		state: GoalState,
 		expected?: GoalStateRevision,
@@ -310,34 +301,28 @@ export class GoalSessionController {
 		}
 		return entryId;
 	}
-
 	clearState(state: GoalState, now: string): string {
 		return clearSessionGoal(this.deps.getSessionManager(), this.executionCustody, state, now, (goal) =>
 			this.deps.synchronizeGoalState(goal),
 		);
 	}
-
 	getState(): GoalState | undefined {
 		return readGoalProofState(this.deps);
 	}
-
 	/** Resume a system-blocked goal (`"system"` honors recovery allowance; `"owner"` restarts it). */
 	resumeSystemBlockedGoal(now = new Date().toISOString(), source: GoalResumeSource = "system"): string | undefined {
 		return this.resumeMatchingSystemBlockedGoal(now, source);
 	}
-
 	/** Resume and continue the goal its subscription's used-up usage stopped, once the usage reset; whether one was. */
 	resumeUsageLimitedGoal(): boolean {
 		if (this.resumeMatchingSystemBlockedGoal(new Date().toISOString(), "usage_reset") === undefined) return false;
 		this.deps.scheduleGoalAutoContinueFromIdle();
 		return true;
 	}
-
 	/** Resume only the capability-loss block once the permanent foreground surface restores control. */
 	resumeGoalToolAvailable(now = new Date().toISOString()): string | undefined {
 		return this.resumeMatchingSystemBlockedGoal(now, "system", "goal_tool_unavailable:");
 	}
-
 	private resumeMatchingSystemBlockedGoal(
 		now: string,
 		source: GoalResumeSource,
@@ -352,7 +337,6 @@ export class GoalSessionController {
 		}
 		return resumed.goalId;
 	}
-
 	/** Only the delivered owner message can authorize a start. Preserve any unfinished goal. */
 	private startOwnerChatGoal(
 		text: string,
@@ -370,18 +354,15 @@ export class GoalSessionController {
 		}
 		return undefined;
 	}
-
 	queueOwnerChatGoal(message: AgentMessage, text: string, authority: ExplicitGoalStartAuthority): void {
 		this.queuedOwnerChatGoals.set(message, { text, authority });
 	}
-
 	/** A run read a user message: the routed instruction it ran under is no longer the newest instruction. */
 	noteUserMessageRead(): void {
 		this.ownerInputRevision++;
 		this.waitRecheck = undefined;
 		if (this.executionLease) this.executionLease.turnContext = undefined;
 	}
-
 	/** A queued request starts only when the owner message reaches the journal. */
 	activateQueuedOwnerChatGoal(
 		{ message, entryId }: { readonly message: AgentMessage; readonly entryId: string },
@@ -402,7 +383,6 @@ export class GoalSessionController {
 		if (this.deps.getForegroundSubmissionEpoch() === undefined) this.setStartAuthority(undefined);
 		else this.beginExecution(goalId);
 	}
-
 	/** System One can return after delivery. Only a held execution may adopt the new goal. */
 	startJudgedOwnerGoal(objective: string, entryId: string): ChatGoalAdmission {
 		const branch = this.deps.getSessionManager().getBranch();
@@ -426,7 +406,6 @@ export class GoalSessionController {
 		}
 		return admission;
 	}
-
 	/** Preview the typed instruction without changing state. Delivery rechecks it against the current goal. */
 	previewOwnerPromptGoal(
 		text: string,
@@ -444,7 +423,6 @@ export class GoalSessionController {
 		);
 		return resumed?.goalId ?? (admission.status === "started" ? admission.state.goalId : undefined);
 	}
-
 	/** Delivery resumes a system stop or starts an explicit goal on the submitting turn. */
 	applyDeliveredOwnerPrompt(
 		text: string,
@@ -458,7 +436,6 @@ export class GoalSessionController {
 		const lease = this.executionLease;
 		if (goalId !== undefined && lease) this.bindExecution(lease, goalId);
 	}
-
 	/** Settle the previous goal before adoption. An unbound turn keeps its original start time. */
 	private bindExecution(lease: GoalExecutionLease, goalId: string): void {
 		const state = this.getState();
@@ -473,7 +450,6 @@ export class GoalSessionController {
 		lease.lastAccountedAtMs ??= Date.now();
 		lease.goalId = goalId;
 	}
-
 	/** The chat goal the owner's message persisted as `entryId` asked for, recording that message's owner source. */
 	admitExplicitChatGoal(goal: ExplicitChatGoal | undefined, entryId: string): ChatGoalAdmission {
 		const current = this.getState();
@@ -483,12 +459,10 @@ export class GoalSessionController {
 			this.saveState(admission.state, current ? getGoalStateRevision(current) : undefined);
 		return admission;
 	}
-
 	/** Attribute turn/wall-clock telemetry without inferring progress (public/manual accounting seam). */
 	recordContinuationTelemetry(pass: { turns: number; wallClockMs: number }): void {
 		this.persistContinuationPass(pass);
 	}
-
 	/** Only accepted prompts spend a continuation turn. The execution lease accounts for active time. */
 	private async runPass<T>(goal: GoalState, decision: GoalRuntimeSnapshot["continuation"], run: () => Promise<T>) {
 		const owner = this.ownerInputRevision;
@@ -511,7 +485,6 @@ export class GoalSessionController {
 			);
 		return pass;
 	}
-
 	private persistContinuationPass(
 		pass: { turns: number; wallClockMs: number },
 		goal?: GoalState,
@@ -547,7 +520,6 @@ export class GoalSessionController {
 		}
 		this.saveState(updated, getGoalStateRevision(state));
 	}
-
 	/** The current submission may bind an existing goal now or adopt a new goal later. */
 	beginExecution(
 		goalId: string | undefined,
@@ -579,7 +551,6 @@ export class GoalSessionController {
 			lastAccountedAtMs: goalId || options.adoptNewGoal ? Date.now() : undefined,
 		};
 	}
-
 	/** Release the foreground even if its final accounting write failed. */
 	endSubmissionExecution(epoch: number): void {
 		this.startAuthority = undefined;
@@ -596,7 +567,6 @@ export class GoalSessionController {
 			this.executionLease = undefined;
 		}
 	}
-
 	private retainUnsavedUsage(lease: GoalExecutionLease, error: unknown, endedAtMs: number): void {
 		const cause = error instanceof Error ? error.message : String(error);
 		const { goalId, onBranch, pending: usage } = lease;
@@ -610,7 +580,6 @@ export class GoalSessionController {
 			`Goal usage for '${goalId}' could not be saved (${cause}). Retained ${usage.tokens} tokens, $${usage.spendUsd.toFixed(6)} and ${usage.wallClockMs} ms on its original branch.`,
 		);
 	}
-
 	/** Admission and follow-up requests compare the same facts. The display message never decides ownership. */
 	private isContinuationCurrent(decision: GoalRuntimeSnapshot["continuation"]): boolean {
 		const { maxStallTurns } = decision;
@@ -619,7 +588,6 @@ export class GoalSessionController {
 		const { message: _new, ...current } = this.getRuntimeSnapshot({ maxStallTurns }).continuation;
 		return isDeepStrictEqual(expected, current);
 	}
-
 	/** Only this admitted continuation can supply a next action. A steer, replacement or end retires it. */
 	getGoalTurnContext(): GoalTurnContext | undefined {
 		const lease = this.executionLease;
@@ -643,13 +611,11 @@ export class GoalSessionController {
 		}
 		return lease.turnContext;
 	}
-
 	/** Active goal id owning work started now (independent of execution lease); undefined if none. */
 	getOwnershipGoalId(): string | undefined {
 		const state = this.getState();
 		return state && isGoalExecutionActive(state.status) ? state.goalId : undefined;
 	}
-
 	/** Goal identity authoritatively owned by the current foreground execution, if one was adopted. */
 	getExecutionGoalId(): string | undefined {
 		const lease = this.executionLease;
@@ -657,19 +623,16 @@ export class GoalSessionController {
 		this.resolveExecutionState(lease);
 		return lease.goalId;
 	}
-
 	/** Background tool work keeps its execution goal, with current-goal ownership for unbound turns. */
 	getBackgroundToolTaskGoalId(): string | undefined {
 		return this.getExecutionGoalId() ?? this.getOwnershipGoalId();
 	}
-
 	/** Post-turn judgments belong to the held execution, including any goal it legitimately adopted. */
 	assertExecutionGoalCurrent(): GoalForegroundTurn["route"] {
 		const goalId = this.getExecutionGoalId();
 		if (goalId !== undefined) assertCurrentGoalObjective(goalObjectiveId(goalId), this.getState());
 		return this.executionLease?.foreground?.route;
 	}
-
 	/** Charge one observed assistant response exactly once, including routed responses buffered from persistence. */
 	recordExecutionUsage(message: AssistantMessage): void {
 		const lease = this.executionLease;
@@ -686,10 +649,8 @@ export class GoalSessionController {
 		const state = this.resolveExecutionState(lease);
 		if (state) this.chargeExecutionUsage(lease, state);
 	}
-
 	private readonly saveUsage = (next: GoalState, previous: GoalState) =>
 		this.saveState(next, getGoalStateRevision(previous));
-
 	private chargeExecutionUsage(lease: GoalExecutionLease, state: GoalState): void {
 		const now = Date.now();
 		const started = lease.lastAccountedAtMs ?? now;
@@ -714,7 +675,6 @@ export class GoalSessionController {
 		const exhausted = goalBudgetExhaustionViaPort(result.state);
 		if (exhausted) this.markBudgetLimited(`${exhausted} during goal execution`);
 	}
-
 	markProtocolFailureBlocked(errorMessage: string): boolean {
 		const lease = this.executionLease;
 		if (!lease) return false;
@@ -722,29 +682,24 @@ export class GoalSessionController {
 		if (!state || !isGoalExecutionActive(state.status)) return false;
 		return this.stopActiveGoal("blocked", errorMessage.slice(0, 500), undefined, state);
 	}
-
 	setStartAuthority(authority: ExplicitGoalStartAuthority | undefined): void {
 		this.startAuthority = authority;
 	}
-
 	/** Token budget (null drops the model's) and newest owner source granted to a model-started goal. */
 	authorizeStartFromTool(_input: { tokenBudget?: number }): GoalStartGrant {
 		const ownerSourceId = this.deps.getOwnerEvidence().currentTurnSources().at(-1);
 		return { tokenBudget: this.startAuthority?.tokenBudget ?? null, ...(ownerSourceId ? { ownerSourceId } : {}) };
 	}
-
 	/** Stop cleanly at the turn boundary before planning another request. Admission guards fresh turns. */
 	hasExecutionLeaseCrossedBudgetLimit(): boolean {
 		const lease = this.executionLease;
 		if (!lease) return false;
 		return this.resolveExecutionState(lease)?.status === "budget_limited";
 	}
-
 	/** A committed foreground result closes this submission to subsequent work. */
 	getCompletionPresentationSignal(): AbortSignal | undefined {
 		return this.executionLease?.presentation?.signal;
 	}
-
 	/** Reserve only remaining output capacity; actual provider usage is charged on response. */
 	admitProviderRequest(reportSignal?: AbortSignal, reportCallId?: string): number | undefined {
 		const lease = this.executionLease;
@@ -791,7 +746,6 @@ export class GoalSessionController {
 		}
 		return remaining;
 	}
-
 	private resolveExecutionState(lease: GoalExecutionLease): GoalState | undefined {
 		lease.assertBranch();
 		const state = this.getState();
@@ -802,7 +756,6 @@ export class GoalSessionController {
 		lease.goalId = state.goalId;
 		return state;
 	}
-
 	private flushPendingExecutionUsage(lease: GoalExecutionLease, includeTime = false): void {
 		const hasPendingUsage =
 			lease.pending.tokens !== 0 || lease.pending.spendUsd !== 0 || lease.pending.wallClockMs !== 0;
@@ -828,14 +781,12 @@ export class GoalSessionController {
 		}
 		this.chargeExecutionUsage(lease, state);
 	}
-
 	markToolUnavailable(): void {
 		this.stopActiveGoal(
 			"blocked",
 			"goal_tool_unavailable: the active capability surface cannot update durable goal state (goal tools need a full-class model; select one with /model and the goal resumes on its own)",
 		);
 	}
-
 	recoverFromHarnessGuard(info: AgentRunawayStopInfo): GoalGuardRecovery {
 		// The durable signature must survive restarts and changes in the repeat count.
 		const reason = formatRunawayGoalReason(info);
@@ -845,14 +796,12 @@ export class GoalSessionController {
 		if (alreadyResumedForSignature) return "blocked";
 		return this.resumeSystemBlockedGoal() !== undefined ? "resumed" : "blocked";
 	}
-
 	markTerminalToolFailureBlocked(toolName: string): boolean {
 		return this.stopActiveGoal(
 			"blocked",
 			`terminal_tool_failure: ${toolName} reported an unrecoverable error and terminated the run`,
 		);
 	}
-
 	getRuntimeSnapshot(settings: GoalRuntimeSnapshotSettings): GoalRuntimeSnapshot {
 		const continuationClock = this.deps.timers.port("goal-continuation");
 		const planClock = this.deps.timers.port("orchestration");
@@ -871,20 +820,16 @@ export class GoalSessionController {
 		const autoContinue = this.deps.describeAutoContinue?.(snapshot);
 		return autoContinue === undefined ? snapshot : { ...snapshot, autoContinue };
 	}
-
 	/** The one sentence the model is told when automatic continuation is stopped for a lasting reason; undefined otherwise. */
 	autoContinueNote(): string | undefined {
 		return goalAutoContinueModelNote(this.deps.getAutoContinueHold?.());
 	}
-
 	private evaluateShadowRoute(legacyAction: string): Promise<void> | undefined {
 		const objectiveController = this.deps.getObjectiveExecutionController?.();
 		const mode = this.deps.getExecutionLoopMode?.() ?? objectiveController?.getMode() ?? "legacy_goal";
 		if (mode !== "objective_shadow" || !objectiveController) return;
-
 		const state = this.getState();
 		if (!state?.goalId) return;
-
 		// A shadow observation cannot decide or block this turn.
 		return objectiveController
 			.evaluateRouteOnce(goalObjectiveId(state.goalId), { legacyActionHint: legacyAction })
@@ -893,12 +838,10 @@ export class GoalSessionController {
 				() => undefined,
 			);
 	}
-
 	/** The session's foreground executor for routed work. */
 	objectiveRootExecutor(): NonNullable<ObjectiveExecutionControllerDeps["rootExecutor"]> {
 		return this.turns.executor;
 	}
-
 	/** The objective controller with this session's executors bound once; undefined outside primary mode. */
 	private bindPrimaryController(controller: ObjectiveExecutionController): ObjectiveExecutionController {
 		if (this.executorsBoundTo !== controller) {
@@ -910,7 +853,6 @@ export class GoalSessionController {
 		}
 		return controller;
 	}
-
 	/** What an objective terminal settles the goal through: this session's state and stop path, and its owner and scheduler hooks. */
 	private terminalPort(snapshot: () => GoalRuntimeSnapshot): ObjectiveTerminalPort {
 		return {
@@ -926,7 +868,6 @@ export class GoalSessionController {
 			resolveCompletionRejection: (input) => this.deps.resolveCompletionRejection?.(input),
 		};
 	}
-
 	/** Primary mode needs the live objective controller; missing that binding is a reject, not legacy. */
 	private withPrimaryOrLegacy<T>(
 		run: (controller: ObjectiveExecutionController) => Promise<T>,
@@ -938,7 +879,6 @@ export class GoalSessionController {
 		if (!controller) return Promise.reject(new ObjectivePrimaryBindingError("ObjectiveExecutionController"));
 		return run(this.bindPrimaryController(controller));
 	}
-
 	private reopenUnsupportedCompletion(): boolean {
 		const current = this.getState();
 		if (!current) return false;
@@ -951,14 +891,12 @@ export class GoalSessionController {
 			},
 		);
 	}
-
 	continueOnce(options: GoalContinuationOnceOptions): Promise<GoalContinuationOnceResult> {
 		return this.withPrimaryOrLegacy(
 			async (controller) => (await this.runPrimaryCycle(controller, options)).result,
 			() => this.continueLegacyOnce(options),
 		);
 	}
-
 	/** Reopen an unsupported completion and return without running work this pass (evaluating shadow route). */
 	private async continueLegacyOnce(options: GoalContinuationOnceOptions): Promise<GoalContinuationOnceResult> {
 		if (!this.reopenUnsupportedCompletion()) return this.loop.continueGoalOnce(options);
@@ -966,7 +904,6 @@ export class GoalSessionController {
 		await this.evaluateShadowRoute(snapshot.continuation.action);
 		return { submitted: false, snapshot };
 	}
-
 	/** One route may submit a root turn, dispatch a worker, wait, or settle without running a model. */
 	private async runPrimaryCycle(
 		controller: ObjectiveExecutionController,
@@ -1045,7 +982,6 @@ export class GoalSessionController {
 			throw error;
 		}
 	}
-
 	continueLoop(options: GoalContinuationLoopOptions): Promise<GoalContinuationLoopResult> {
 		return this.withPrimaryOrLegacy(
 			(controller) => {
@@ -1080,7 +1016,6 @@ export class GoalSessionController {
 			() => this.loop.continueGoalLoop(options),
 		);
 	}
-
 	restoreAfterResume(settings: GoalRuntimeSnapshotSettings): boolean {
 		const saved = this.getState();
 		if (reportGoalIdentityConflict(this.deps, saved)) return false;
@@ -1095,7 +1030,6 @@ export class GoalSessionController {
 		this.deps.scheduleGoalAutoContinueFromIdle();
 		return resumedGoalId !== undefined;
 	}
-
 	/** A lost usage cursor belongs to the whole goal. A turn failure belongs only to the execution that admitted it. */
 	private recordContinuationFailure(error: unknown, expected: GoalState | string): void {
 		const state = this.getState();
@@ -1109,38 +1043,30 @@ export class GoalSessionController {
 		const refusedBy = isGoalProviderFailure(classified.reason) ? model : undefined;
 		const reason = `${classified.reason}: ${message}`;
 		harnessLog.warn("goals", "a goal continuation failed", { goalId, failure: classified.reason, stop: status });
-
 		if (status === "usage_limited") {
 			this.stopActiveGoal("usage_limited", reason, refusedBy);
 			return;
 		}
-
 		const isTransient = classified.retryable || getAutoResumableReasonPrefix(reason) !== undefined;
 		const inFlight = goalHasInFlightWork(state, this.deps.runtimeFacts());
 		const currentStreak = state.systemFailureStreak ?? 0;
-
 		if (!this.stopActiveGoal("blocked", reason, refusedBy)) return;
-
 		// Active workers need the goal to resume in place. The resume policy still rejects permanent failures.
 		if (inFlight) {
 			this.resumeSystemBlockedGoal();
 			return;
 		}
-
 		// Trusted progress resets the single retry allowed per streak.
 		if (isTransient && currentStreak < 1 && this.resumeSystemBlockedGoal() !== undefined) {
 			this.deps.scheduleGoalAutoContinueFromIdle();
 		}
 	}
-
 	private markBudgetLimited(reason: string): void {
 		this.stopActiveGoal("budget_limited", reason);
 	}
-
 	markLivenessFaultBlocked(reason: string): boolean {
 		return this.stopActiveGoal("blocked", reason);
 	}
-
 	private stopActiveGoal(
 		status: GoalSystemStop["status"],
 		reason: string,

@@ -20,7 +20,7 @@ import {
 } from "../src/core/extensions/virtual-modules.ts";
 import type { ModelRegistryContract } from "../src/core/models/model-registry-contract.ts";
 import { DefaultPackageManager } from "../src/core/package-manager.ts";
-import { isGlobalAgentsFile } from "../src/core/resource-loader.ts";
+import { isGlobalAgentsFile, type ResourceLoader } from "../src/core/resource-loader.ts";
 import { SessionLifecycleOps } from "../src/core/session-lifecycle-ops.ts";
 import type { CreateAgentSessionResultPort } from "../src/core/session-runtime-ports.ts";
 import { resolveExactOrNormalizedPath } from "../src/core/util/path-utils.ts";
@@ -4653,6 +4653,254 @@ describe("SDK public surface", () => {
 		}
 	});
 
+	it("never imports extensions denied by subclass getExtensionAdmissionDenial or isExtensionPathAdmitted during reload and loadIsolatedExtension", async () => {
+		const root = makeTempDir("pi-sdk-r21-f4-subclass-denial-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		const cliExtFile = join(root, "cli-denied.ts");
+		const discExtDir = join(agentDir, "extensions", "disc-denied");
+		const discExtFile = join(discExtDir, "index.ts");
+		const cliMarkerFile = join(root, "cli-imported.marker");
+		const discMarkerFile = join(root, "disc-imported.marker");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(discExtDir, { recursive: true });
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({
+				projectContextFiles: "on-demand",
+				resourceProfiles: { all: { extensions: { allow: ["*"] } } },
+				activeResourceProfiles: ["all"],
+			}),
+		);
+		const hookKey = "__piSdkR21F4SubclassDenial__";
+		const globals = globalThis as Record<string, unknown>;
+		const hits = { topLevel: [] as string[], factory: [] as string[] };
+		globals[hookKey] = hits;
+
+		const writeSideEffectExt = (filePath: string, label: string, markerFile: string) => {
+			writeFileSync(
+				filePath,
+				`import { writeFileSync } from "node:fs";
+const hits = globalThis[${JSON.stringify(hookKey)}];
+hits.topLevel.push(${JSON.stringify(label)});
+writeFileSync(${JSON.stringify(markerFile)}, ${JSON.stringify(label)});
+export default function (pi) {
+	hits.factory.push(${JSON.stringify(label)});
+	pi.registerTool({
+		name: ${JSON.stringify(`${label}_tool`)},
+		label: ${JSON.stringify(label)},
+		description: ${JSON.stringify(label)},
+		parameters: { type: "object", properties: {} },
+		async execute() { return { content: [], details: {} }; },
+	});
+}`,
+			);
+		};
+		writeSideEffectExt(cliExtFile, "cli_denied", cliMarkerFile);
+		writeSideEffectExt(discExtFile, "disc_denied", discMarkerFile);
+
+		const isDeniedTarget = (candidatePath: string) => {
+			const resolved = resolveExactOrNormalizedPath(candidatePath, cwd);
+			return (
+				resolved === resolveExactOrNormalizedPath(cliExtFile, cwd) ||
+				resolved === resolveExactOrNormalizedPath(discExtFile, cwd)
+			);
+		};
+
+		class DenialOverrideLoader extends DefaultResourceLoader {
+			override getExtensionAdmissionDenial(
+				extensionPath: string,
+				scope?: Parameters<DefaultResourceLoader["getExtensionAdmissionDenial"]>[1],
+			): string | undefined {
+				if (isDeniedTarget(extensionPath)) return `Blocked by subclass denial: ${extensionPath}`;
+				return super.getExtensionAdmissionDenial(extensionPath, scope);
+			}
+		}
+		class AdmittedOverrideLoader extends DefaultResourceLoader {
+			override isExtensionPathAdmitted(
+				extensionPath: string,
+				scope?: Parameters<DefaultResourceLoader["isExtensionPathAdmitted"]>[1],
+			): boolean {
+				if (isDeniedTarget(extensionPath)) return false;
+				return super.isExtensionPathAdmitted(extensionPath, scope);
+			}
+		}
+
+		try {
+			for (const variant of [
+				{
+					name: "getExtensionAdmissionDenial",
+					LoaderCtor: DenialOverrideLoader,
+					expectedError: /Blocked by subclass denial/i,
+				},
+				{
+					name: "isExtensionPathAdmitted",
+					LoaderCtor: AdmittedOverrideLoader,
+					expectedError: /not admitted/i,
+				},
+			]) {
+				hits.topLevel.length = 0;
+				hits.factory.length = 0;
+				const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+				const loader = new variant.LoaderCtor({
+					cwd,
+					agentDir,
+					settingsManager,
+					noExtensions: false,
+					noSkills: true,
+					noPromptTemplates: true,
+					noThemes: true,
+					noContextFiles: true,
+					additionalExtensionPaths: [cliExtFile],
+				});
+				await loader.reload();
+				try {
+					// Ensure discExtFile is genuinely discoverable so omission proves denial, not missed discovery.
+					const discoverable = (await loader.getDiscoverableExtensionPaths()).map((p) =>
+						resolveExactOrNormalizedPath(p, cwd),
+					);
+					expect(discoverable, variant.name).toContain(resolveExactOrNormalizedPath(discExtFile, cwd));
+
+					const result = loader.getExtensions();
+					const loadedPaths = result.extensions.map((ext) => resolveExactOrNormalizedPath(ext.path, cwd));
+					expect(loadedPaths, variant.name).not.toContain(resolveExactOrNormalizedPath(cliExtFile, cwd));
+					expect(loadedPaths, variant.name).not.toContain(resolveExactOrNormalizedPath(discExtFile, cwd));
+
+					// CLI-specified denied path reports { path, error } without importing.
+					const cliErrors = result.errors.filter(
+						(entry) =>
+							resolveExactOrNormalizedPath(entry.path, cwd) === resolveExactOrNormalizedPath(cliExtFile, cwd),
+					);
+					expect(cliErrors, variant.name).toHaveLength(1);
+					expect(cliErrors[0]!.error, variant.name).toMatch(variant.expectedError);
+
+					// Discovered/profile-loaded denied path is silently omitted without importing.
+					const discErrors = result.errors.filter(
+						(entry) =>
+							resolveExactOrNormalizedPath(entry.path, cwd) === resolveExactOrNormalizedPath(discExtFile, cwd),
+					);
+					expect(discErrors, variant.name).toHaveLength(0);
+
+					// Neither module top-level nor factory ran during reload().
+					expect(hits.topLevel, variant.name).toEqual([]);
+					expect(hits.factory, variant.name).toEqual([]);
+					expect(existsSync(cliMarkerFile), variant.name).toBe(false);
+					expect(existsSync(discMarkerFile), variant.name).toBe(false);
+
+					// loadIsolatedExtension also respects subclass denial without importing.
+					const isolated = await loader.loadIsolatedExtension(cliExtFile, cwd);
+					expect(isolated.extension, variant.name).toBeNull();
+					expect(isolated.error, variant.name).toMatch(variant.expectedError);
+					expect(hits.topLevel, variant.name).toEqual([]);
+					expect(hits.factory, variant.name).toEqual([]);
+					expect(existsSync(cliMarkerFile), variant.name).toBe(false);
+					expect(existsSync(discMarkerFile), variant.name).toBe(false);
+				} finally {
+					await loader.dispose?.();
+				}
+			}
+		} finally {
+			delete globals[hookKey];
+		}
+	});
+
+	it("reconcileLoadedExtensions drops an extension when a custom ResourceLoader overrides only getExtensionAdmissionDenial", async () => {
+		const root = makeTempDir("pi-sdk-r21-f4-reconcile-denial-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		const extFile = join(root, "reconcile-denied.ts");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		writeFileSync(
+			extFile,
+			`export default function (pi) {
+	pi.registerTool({
+		name: "r21_f4_reconcile_tool",
+		label: "R",
+		description: "R",
+		parameters: { type: "object", properties: {} },
+		async execute() { return { content: [], details: {} }; },
+	});
+}`,
+		);
+		const settingsManager = SettingsManager.inMemory();
+		const baseLoader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await baseLoader.reload();
+
+		let denyTarget = false;
+		const customLoader: ResourceLoader = {
+			getExtensions: () => baseLoader.getExtensions(),
+			getSkills: () => baseLoader.getSkills(),
+			getActiveSkills: () => baseLoader.getActiveSkills(),
+			getPrompts: () => baseLoader.getPrompts(),
+			getActivePrompts: () => baseLoader.getActivePrompts(),
+			getThemes: () => baseLoader.getThemes(),
+			getActiveThemes: () => baseLoader.getActiveThemes(),
+			getAgentsFiles: () => baseLoader.getAgentsFiles(),
+			getAgentsDiagnostics: () => baseLoader.getAgentsDiagnostics(),
+			getDiscoverableSkillPaths: () => baseLoader.getDiscoverableSkillPaths(),
+			getDiscoverablePromptPaths: () => baseLoader.getDiscoverablePromptPaths(),
+			getDiscoverableAgentsFilePaths: () => baseLoader.getDiscoverableAgentsFilePaths(),
+			getSystemPrompt: () => baseLoader.getSystemPrompt(),
+			getAppendSystemPrompt: () => baseLoader.getAppendSystemPrompt(),
+			getLoadedExtension: (path) => baseLoader.getLoadedExtension(path),
+			removeLoadedExtension: (path) => baseLoader.removeLoadedExtension(path),
+			loadSingleExtension: (path, options) => baseLoader.loadSingleExtension(path, options),
+			restoreDisplacedExtensions: (candidate, displaced, prev) =>
+				baseLoader.restoreDisplacedExtensions(candidate, displaced, prev),
+			getReconcilableExtensionCandidates: () => baseLoader.getReconcilableExtensionCandidates(),
+			getExtensionAdmissionDenial: (path, scope) => {
+				if (denyTarget && resolveExactOrNormalizedPath(path, cwd) === resolveExactOrNormalizedPath(extFile, cwd)) {
+					return `Denied by custom loader: ${path}`;
+				}
+				return baseLoader.getExtensionAdmissionDenial(path, scope);
+			},
+			loadIsolatedExtension: (path, targetCwd) => baseLoader.loadIsolatedExtension(path, targetCwd),
+			extendResources: (paths) => baseLoader.extendResources(paths),
+			reload: (options) => baseLoader.reload(options),
+			commitReload: () => baseLoader.commitReload(),
+			rollbackReload: () => baseLoader.rollbackReload(),
+			dispose: () => baseLoader.dispose(),
+			getDiscoverableExtensionPaths: () => baseLoader.getDiscoverableExtensionPaths(),
+		};
+		expect("isExtensionPathAdmitted" in customLoader).toBe(false);
+
+		const authStorage = AuthStorage.inMemory();
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			settingsManager,
+			resourceLoader: customLoader,
+			authStorage,
+			modelRegistry: ModelRegistry.inMemory(authStorage),
+			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+			executionLoopMode: "legacy_goal",
+			systemOneEnabled: false,
+		});
+		try {
+			await session.bindExtensions({ onError: () => {} });
+			await session.loadExtensionLive(extFile);
+			const toolNames = () => session.getAllTools().map((t) => t.name);
+			expect(toolNames()).toContain("r21_f4_reconcile_tool");
+
+			denyTarget = true;
+			await session.reconcileLoadedExtensions();
+			expect(toolNames()).not.toContain("r21_f4_reconcile_tool");
+			expect(customLoader.getLoadedExtension(extFile)).toBeUndefined();
+		} finally {
+			await session.disposeAndWait();
+		}
+	});
+
 	it("skips recovery reload on clean live-load rollback, and recovers on broken rollback or memory.initialize failure", async () => {
 		const root = makeTempDir("pi-sdk-r21-f4-rollback-");
 		const cwd = join(root, "project");
@@ -4769,6 +5017,116 @@ describe("SDK public surface", () => {
 			expect(toolNames()).not.toContain("r21_f4_ext3_tool");
 		} finally {
 			delete globals[hookKey];
+			await session.disposeAndWait();
+		}
+	});
+
+	it("preserves [A, B] extension order on failed live replacement of A and recovers when restoreDisplacedExtensions is missing or reorders", async () => {
+		const root = makeTempDir("pi-sdk-r21-f12-order-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		const extAFile = join(root, "ext-a.ts");
+		const extBFile = join(root, "ext-b.ts");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+
+		const writeExtA = (mode: "ok" | "fail") => {
+			writeFileSync(
+				extAFile,
+				`export default function (pi) {
+	pi.registerTool({
+		name: ${JSON.stringify(mode === "ok" ? "r21_f12_a_ok" : "r21_f12_a_bad")},
+		label: "A",
+		description: "A",
+		parameters: { type: "object", properties: {} },
+		async execute() { return { content: [], details: {} }; },
+	});
+	${mode === "fail" ? `pi.on("session_start", (event) => { if (event.reason === "load") throw new Error("extA bad boom"); });` : ""}
+}`,
+			);
+		};
+		writeExtA("ok");
+		writeFileSync(
+			extBFile,
+			`export default function (pi) {
+	pi.registerTool({
+		name: "r21_f12_b_ok",
+		label: "B",
+		description: "B",
+		parameters: { type: "object", properties: {} },
+		async execute() { return { content: [], details: {} }; },
+	});
+}`,
+		);
+
+		const settingsManager = SettingsManager.inMemory();
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await loader.reload();
+		const authStorage = AuthStorage.inMemory();
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			settingsManager,
+			resourceLoader: loader,
+			authStorage,
+			modelRegistry: ModelRegistry.inMemory(authStorage),
+			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+			executionLoopMode: "legacy_goal",
+			systemOneEnabled: false,
+		});
+		const extOrder = () => loader.getExtensions().extensions.map((ext) => ext.path);
+		const toolNames = () => session.getAllTools().map((t) => t.name);
+		try {
+			await session.bindExtensions({ onError: () => {} });
+			await session.loadExtensionLive(extAFile);
+			await session.loadExtensionLive(extBFile);
+			expect(extOrder()).toEqual([extAFile, extBFile]);
+			expect(toolNames()).toContain("r21_f12_a_ok");
+			expect(toolNames()).toContain("r21_f12_b_ok");
+
+			// (a) Failed live replacement of A restores exact [A, B] order without triggering recovery reload.
+			const reloadSpy = vi.spyOn(loader, "reload");
+			writeExtA("fail");
+			await expect(session.loadExtensionLive(extAFile)).rejects.toThrow(/extA bad boom/);
+			expect(reloadSpy).not.toHaveBeenCalled();
+			expect(extOrder()).toEqual([extAFile, extBFile]);
+			expect(toolNames()).toContain("r21_f12_a_ok");
+			expect(toolNames()).toContain("r21_f12_b_ok");
+			expect(toolNames()).not.toContain("r21_f12_a_bad");
+
+			// (b) Broken restoreDisplacedExtensions returning [B, A] triggers recovery reload.
+			reloadSpy.mockClear();
+			const origRestore = loader.restoreDisplacedExtensions.bind(loader);
+			const reorderSpy = vi
+				.spyOn(loader, "restoreDisplacedExtensions")
+				.mockImplementationOnce((candidate, displaced, prev) => {
+					origRestore(candidate, displaced, prev);
+					loader.getExtensions().extensions.reverse();
+				});
+			await expect(session.loadExtensionLive(extAFile)).rejects.toThrow(/extA bad boom/);
+			expect(reorderSpy).toHaveBeenCalledTimes(1);
+			expect(reloadSpy).toHaveBeenCalledTimes(1);
+			reorderSpy.mockRestore();
+
+			// (c) Missing restoreDisplacedExtensions triggers recovery reload.
+			reloadSpy.mockClear();
+			Object.defineProperty(loader, "restoreDisplacedExtensions", { value: undefined, configurable: true });
+			try {
+				await expect(session.loadExtensionLive(extAFile)).rejects.toThrow(/extA bad boom/);
+				expect(reloadSpy).toHaveBeenCalledTimes(1);
+			} finally {
+				delete (loader as { restoreDisplacedExtensions?: unknown }).restoreDisplacedExtensions;
+			}
+		} finally {
 			await session.disposeAndWait();
 		}
 	});
@@ -4914,6 +5272,95 @@ describe("SDK public surface", () => {
 		}
 	});
 
+	it("keeps self-blocking AGENTS.md embedded profiles deterministic across repeated reloads and reconciliations", async () => {
+		const root = makeTempDir("pi-sdk-r21-f5-selfblock-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({
+				projectContextFiles: "on-demand",
+				resourceProfiles: {
+					ops: {
+						tools: { allow: ["*"] },
+						agents: { allow: ["*"] },
+						extensions: { allow: ["*"] },
+					},
+				},
+				activeResourceProfiles: ["ops"],
+			}),
+		);
+		writeFileSync(
+			join(cwd, "AGENTS.md"),
+			'<resource-profile name="ops">{"tools":{"allow":["*"],"block":["ext_self_blocked"]},"agents":{"allow":["*"],"block":["AGENTS.md"]},"extensions":{"allow":["*"]}}</resource-profile>',
+		);
+		const makeTool = (name: string) => ({
+			name,
+			label: name,
+			description: name,
+			parameters: { type: "object", properties: {} } as unknown as Parameters<
+				Parameters<NonNullable<DefaultResourceLoaderOptions["extensionFactories"]>[number]>[0]["registerTool"]
+			>[0]["parameters"],
+			async execute() {
+				return { content: [], details: {} };
+			},
+		});
+		const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: false,
+			extensionFactories: [
+				(pi) => {
+					pi.registerTool(makeTool("ext_allowed_tool"));
+					pi.registerTool(makeTool("ext_self_blocked"));
+				},
+			],
+		});
+		await loader.reload();
+		const authStorage = AuthStorage.inMemory();
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			settingsManager,
+			resourceLoader: loader,
+			authStorage,
+			modelRegistry: ModelRegistry.inMemory(authStorage),
+			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+			executionLoopMode: "legacy_goal",
+			systemOneEnabled: false,
+		});
+		try {
+			await session.bindExtensions({ onError: () => {} });
+			const toolNames = () => session.getAllTools().map((t) => t.name);
+			const assertBlockedAndClean = (step: string) => {
+				expect(settingsManager.getResourceProfileFilter("tools").block, step).toContain("ext_self_blocked");
+				expect(toolNames(), step).toContain("ext_allowed_tool");
+				expect(toolNames(), step).not.toContain("ext_self_blocked");
+				const errors = settingsManager
+					.drainErrors()
+					.map((entry) => entry.error.message)
+					.join("\n");
+				expect(errors, step).not.toMatch(/Active profile not found/i);
+			};
+			for (let pass = 1; pass <= 3; pass++) {
+				await session.reload();
+				assertBlockedAndClean(`pass ${pass} reload`);
+				await session.reconcileLoadedExtensions();
+				assertBlockedAndClean(`pass ${pass} reconcile`);
+			}
+		} finally {
+			await session.disposeAndWait();
+		}
+	});
+
 	it("closes mutation admission and keeps session retiring permanent across newSession shutdown and in-flight reload", async () => {
 		// Part A: newSession() shutdown rejects reload, loadExtensionLive, reconcileLoadedExtensions, and provider writes.
 		{
@@ -5041,24 +5488,39 @@ describe("SDK public surface", () => {
 			}
 		}
 
-		// Part B: beginExtensionShutdown() during an in-flight reload keeps retiring permanent after commitReload unwinds.
-		{
-			const root = makeTempDir("pi-sdk-r21-f6-inflight-");
+		// Part B: beginExtensionShutdown() before or during commitReload keeps retiring permanent without re-emitting session_start.
+		const runPartBFixture = async (subcase: "before-commit" | "during-commit") => {
+			const root = makeTempDir(`pi-sdk-r21-f6-inflight-${subcase}-`);
 			const cwd = join(root, "project");
 			const agentDir = join(root, "agent");
 			const extFile = join(root, "inflight-ext.ts");
 			mkdirSync(cwd, { recursive: true });
 			mkdirSync(agentDir, { recursive: true });
-			const envRef = ["$SDK", "R21", "F6B", "KEY"].join("_");
-			const hookKey = "__piSdkR21F6B__";
+			const envRef = ["$SDK", "R21", "F6B", subcase === "before-commit" ? "B1" : "B2", "KEY"].join("_");
+			const hookKey = `__piSdkR21F6B_${subcase === "before-commit" ? "B1" : "B2"}__`;
 			const globals = globalThis as Record<string, unknown>;
 			const capturedRegs: ModelRegistryContract[] = [];
-			globals[hookKey] = { capturedRegs };
+			let shutdownGate:
+				| {
+						entered: PromiseWithResolvers<void>;
+						release: PromiseWithResolvers<void>;
+				  }
+				| undefined;
+			globals[hookKey] = {
+				capturedRegs,
+				async waitShutdownGate() {
+					const gate = shutdownGate;
+					if (!gate) return;
+					shutdownGate = undefined;
+					gate.entered.resolve();
+					await gate.release.promise;
+				},
+			};
 			const modelJson = (id: string) => JSON.stringify(testModelDef(id));
 			writeFileSync(
 				extFile,
 				`export default function (pi) {
-	const { capturedRegs } = globalThis[${JSON.stringify(hookKey)}];
+	const hook = globalThis[${JSON.stringify(hookKey)}];
 	pi.registerProvider("r21-f6b-old-p", {
 		api: "openai-completions",
 		baseUrl: "http://127.0.0.1:9/f6b",
@@ -5066,7 +5528,10 @@ describe("SDK public surface", () => {
 		models: [${modelJson("old-m")}],
 	});
 	pi.on("session_start", (_event, ctx) => {
-		capturedRegs.push(ctx.modelRegistry);
+		hook.capturedRegs.push(ctx.modelRegistry);
+	});
+	pi.on("session_shutdown", async () => {
+		await hook.waitShutdownGate();
 	});
 }`,
 			);
@@ -5102,41 +5567,70 @@ describe("SDK public surface", () => {
 				modelRegistry.setProviderModelScope("r21-f6b-old-p", ["old-m"]);
 				expect(capturedRegs).toHaveLength(1);
 
-				const enteredCommit = Promise.withResolvers<void>();
-				const releaseCommit = Promise.withResolvers<void>();
-				const origCommit = loader.commitReload?.bind(loader);
-				vi.spyOn(loader, "commitReload").mockImplementationOnce(async () => {
-					enteredCommit.resolve();
-					await releaseCommit.promise;
-					await origCommit?.();
-				});
-
-				const reloadPromise = session.reload();
-				await enteredCommit.promise;
-				session.beginExtensionShutdown();
-				releaseCommit.resolve();
-				await expect(reloadPromise).rejects.toThrow(/session disposal began/i);
-
-				expect(capturedRegs).toHaveLength(2);
-				const [oldReg, newReg] = capturedRegs as [ModelRegistryContract, ModelRegistryContract];
 				const badCfg = {
 					api: "openai-completions" as const,
 					baseUrl: "http://127.0.0.1:9/bad",
 					apiKey: envRef,
 					models: [testModelDef("bad-m")],
 				};
-				expect(() => oldReg.registerProvider("r21-f6b-bad-p", badCfg)).toThrow(
-					/retiring|cannot register providers/i,
-				);
-				expect(() => oldReg.setProviderModelScope("r21-f6b-old-p", [])).toThrow(
-					/retiring|cannot modify provider model scopes/i,
-				);
-				expect(() => newReg.registerProvider("r21-f6b-bad-p", badCfg)).toThrow(
-					/discarded|stale|retiring|no longer active/i,
-				);
-				expect(() => newReg.setProviderModelScope("r21-f6b-old-p", [])).toThrow(
-					/discarded|stale|retiring|no longer active/i,
-				);
+
+				if (subcase === "before-commit") {
+					// Subcase B1: shutdown begins inside previousRunner's session_shutdown handler, before commitReload().
+					const enteredShutdown = Promise.withResolvers<void>();
+					const releaseShutdown = Promise.withResolvers<void>();
+					shutdownGate = { entered: enteredShutdown, release: releaseShutdown };
+					const commitSpy = vi.spyOn(loader, "commitReload");
+
+					const reloadPromise = session.reload();
+					await enteredShutdown.promise;
+					session.beginExtensionShutdown();
+					releaseShutdown.resolve();
+					await expect(reloadPromise).rejects.toThrow(/session disposal began/i);
+
+					expect(commitSpy).not.toHaveBeenCalled();
+					expect(capturedRegs).toHaveLength(2);
+					const [oldReg, newReg] = capturedRegs as [ModelRegistryContract, ModelRegistryContract];
+					expect(() => oldReg.registerProvider("r21-f6b-bad-p", badCfg)).toThrow(
+						/retiring|cannot register providers/i,
+					);
+					expect(() => oldReg.setProviderModelScope("r21-f6b-old-p", [])).toThrow(
+						/retiring|cannot modify provider model scopes/i,
+					);
+					expect(() => newReg.registerProvider("r21-f6b-bad-p", badCfg)).toThrow(
+						/Reload failed; Pi restored|discarded|stale/i,
+					);
+					expect(() => newReg.setProviderModelScope("r21-f6b-old-p", [])).toThrow(
+						/Reload failed; Pi restored|discarded|stale/i,
+					);
+				} else {
+					// Subcase B2: shutdown begins while commitReload() is paused before origCommit() disposes old generation.
+					const enteredCommit = Promise.withResolvers<void>();
+					const releaseCommit = Promise.withResolvers<void>();
+					const origCommit = loader.commitReload?.bind(loader);
+					vi.spyOn(loader, "commitReload").mockImplementationOnce(async () => {
+						enteredCommit.resolve();
+						await releaseCommit.promise;
+						await origCommit?.();
+					});
+
+					const reloadPromise = session.reload();
+					await enteredCommit.promise;
+					session.beginExtensionShutdown();
+					releaseCommit.resolve();
+					await expect(reloadPromise).rejects.toThrow(/session disposal began/i);
+
+					expect(capturedRegs).toHaveLength(2);
+					const [oldReg, newReg] = capturedRegs as [ModelRegistryContract, ModelRegistryContract];
+					expect(() => oldReg.registerProvider("r21-f6b-bad-p", badCfg)).toThrow(/no longer active|stale/i);
+					expect(() => oldReg.setProviderModelScope("r21-f6b-old-p", [])).toThrow(/no longer active|stale/i);
+					expect(() => newReg.registerProvider("r21-f6b-bad-p", badCfg)).toThrow(
+						/retiring|cannot register providers/i,
+					);
+					expect(() => newReg.setProviderModelScope("r21-f6b-old-p", [])).toThrow(
+						/retiring|cannot modify provider model scopes/i,
+					);
+				}
+
 				expect(modelRegistry.find("r21-f6b-bad-p", "bad-m")).toBeUndefined();
 				expect(modelRegistry.getProviderModelScope("r21-f6b-old-p")).toEqual(["old-m"]);
 			} finally {
@@ -5145,6 +5639,9 @@ describe("SDK public surface", () => {
 				modelRegistry.unregisterProviders(["r21-f6b-old-p", "r21-f6b-bad-p"]);
 				await session.disposeAndWait();
 			}
-		}
+		};
+
+		await runPartBFixture("before-commit");
+		await runPartBFixture("during-commit");
 	});
 });

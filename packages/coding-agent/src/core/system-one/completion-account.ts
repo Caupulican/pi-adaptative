@@ -531,7 +531,7 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 					if (SUPPRESSION_VERBS.has(nextLower)) {
 						if (pendingEnd !== undefined && (!sawVerb || sawNonVerbAfterVerb || awaitingVerbAfterExt)) {
 							end = pendingEnd;
-							if (sawVerb || awaitingVerbAfterExt) break;
+							if (awaitingVerbAfterExt) break;
 						}
 						if (!awaitingVerbAfterExt && count < 6 && nextTrimmed.length === nextRaw.length) {
 							sawVerb = true;

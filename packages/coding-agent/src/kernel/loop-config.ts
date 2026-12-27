@@ -40,7 +40,6 @@ export interface AgentStreamOptions extends SimpleStreamOptions {
 	 */
 	conversationId?: string;
 }
-
 /**
  * Stream function used by the agent loop.
  *
@@ -55,7 +54,6 @@ export type StreamFn = (
 	context: Context,
 	options?: AgentStreamOptions,
 ) => AssistantMessageEventStream | Promise<AssistantMessageEventStream>;
-
 /**
  * Holder for TWO DELIBERATELY DIFFERENT "already sent to the provider" high-water marks (see
  * `provider-request-planner.ts`). A plain `WeakMap` keyed by config object identity loses either
@@ -127,7 +125,6 @@ export interface ProviderRequestPrefixState {
 	 */
 	sanitizerMemory?: ToolFailureContextMemory;
 }
-
 /**
  * Result returned from `beforeToolCall`.
  *
@@ -144,7 +141,6 @@ export interface BeforeToolCallResult {
 	/** Stable policy identity used by the recovery registry, including transient refusals. */
 	failureCode?: string;
 }
-
 /**
  * Partial override returned from `afterToolCall`.
  *
@@ -171,7 +167,6 @@ export interface AfterToolCallResult {
 	 */
 	terminate?: boolean;
 }
-
 /** Context passed to `beforeToolCall`. */
 export interface BeforeToolCallContext {
 	/**
@@ -202,7 +197,6 @@ export interface BeforeToolCallContext {
 	/** Current agent context at the time the tool call is prepared. */
 	context: AgentContext;
 }
-
 /** A call-specific preflight rejection persisted before its canonical tool result is emitted. */
 export interface ToolCallPreflightRejectionContext {
 	requestId: AgentRequestId;
@@ -214,7 +208,6 @@ export interface ToolCallPreflightRejectionContext {
 	diagnostic?: string;
 	executionScope?: string;
 }
-
 /** Context passed to `afterToolCall`. */
 export interface AfterToolCallContext {
 	/** The same binding used at admission, retained through detached completion. */
@@ -234,7 +227,6 @@ export interface AfterToolCallContext {
 	/** Current agent context at the time the tool call is finalized. */
 	context: AgentContext;
 }
-
 /** Policy-finalized result of a tool call that outlived its foreground turn. */
 export interface BackgroundToolCallCompletion {
 	/** Original tool call identity. */
@@ -244,7 +236,6 @@ export interface BackgroundToolCallCompletion {
 	/** Final error classification after policy overrides. */
 	isError: boolean;
 }
-
 /** Context offered to a host when a prepared tool call crosses its foreground latency budget. */
 export type BackgroundToolCallTrigger = "requested" | "tool" | "clock" | "manual";
 
@@ -264,7 +255,6 @@ export interface BackgroundToolCallContext extends BeforeToolCallContext {
 	/** Abort only this detached execution. */
 	cancel(): void;
 }
-
 /** Immediate foreground result returned when the host accepts ownership of a slow tool call. */
 export interface BackgroundToolCallHandoff {
 	/** Bounded result telling the model how to address the session-owned task. */
@@ -272,7 +262,6 @@ export interface BackgroundToolCallHandoff {
 	/** Optional foreground error classification. Defaults to `result.isError === true`. */
 	isError?: boolean;
 }
-
 /** The host side of a background handoff, one shape so that a host cannot wire one half of it. */
 export interface BackgroundToolCallHost {
 	/** Clock for the handoff alarm and the foreground time charged to this task. Defaults to the system clock. */
@@ -289,7 +278,6 @@ export interface BackgroundToolCallHost {
 	 */
 	handoff(context: BackgroundToolCallContext): BackgroundToolCallHandoff | undefined;
 }
-
 /** Context passed to the durable tool-start reservation boundary. */
 export interface ToolCallStartContext extends BeforeToolCallContext {
 	/** Accepted provider request identity is mandatory at the durable reservation boundary. */
@@ -307,7 +295,6 @@ export interface ToolCallStartContext extends BeforeToolCallContext {
 	 */
 	mutation: boolean;
 }
-
 /**
  * Live resources held by a successful tool-start reservation, independent of durable result evidence.
  * The host owns cleanup until its start hook returns; if it throws, it must release acquired resources.
@@ -316,7 +303,6 @@ export interface ToolCallStartReservation {
 	/** Synchronous, infallible and idempotent. Release only this wave's resource for the named call. */
 	release(callId: string): void;
 }
-
 /**
  * Reserve one or more prepared tool calls before their side effects begin.
  *
@@ -332,7 +318,6 @@ export type ToolCallStartHook = (
 	signal?: AbortSignal,
 	// biome-ignore lint/suspicious/noConfusingVoidType: Hooks returning Promise<void> must compose with reservation-returning branches; undefined would reject that valid union.
 ) => void | ToolCallStartReservation | Promise<void | ToolCallStartReservation>;
-
 /** Context passed to `shouldStopAfterTurn`. */
 export interface ShouldStopAfterTurnContext {
 	/** The assistant message that completed the turn. */
@@ -344,7 +329,6 @@ export interface ShouldStopAfterTurnContext {
 	/** Messages that this loop invocation will return if it exits at this point. Prompt runs include the initial prompt messages; continuation runs do not include pre-existing context messages. */
 	newMessages: AgentMessage[];
 }
-
 /** Replacement runtime state used by the agent loop before starting another provider request. */
 export interface AgentLoopTurnUpdate {
 	/** Reconcile the live loop with its Agent-owned transcript and refresh only the supplied envelope. */
@@ -362,7 +346,6 @@ export type AgentRunawayStopReason =
 	| "repeated_tool_call"
 	| "provider_turn_limit"
 	| "consecutive_empty_replies";
-
 /** Semantic cause and evidence for a host-enforced runaway/cost stop. */
 export interface AgentRunawayStopInfo {
 	reason: AgentRunawayStopReason;
@@ -371,7 +354,6 @@ export interface AgentRunawayStopInfo {
 	/** The failing call's diagnostic when the stop came from one call failing identically. */
 	detail?: string;
 }
-
 /** A host's request that the loop stop and have the model report, see {@link AgentLoopConfig.getHaltRequest}. */
 export interface AgentHaltRequest {
 	/** Injected into the transcript before the closing request, so the model sees why it stopped. */
@@ -435,7 +417,6 @@ export interface AgentContextPlanRequest {
 	 */
 	measureRequest?: (plan: AgentContextPlanPayload) => Promise<number>;
 }
-
 /**
  * Model-visible content a request carries outside the planned history. A plan reads it only to learn what the model
  * sees on the wire (the path-alias legend names every alias visible there); it never rewrites, reorders or reconciles
@@ -459,7 +440,6 @@ export interface AgentContextWire {
 	 */
 	readonly carry?: true;
 }
-
 /** The materialized fresh request offered to an optional host-owned provider history window. */
 export interface ProviderHistoryCandidate {
 	readonly model: Model<Api>;
@@ -477,7 +457,6 @@ export interface ProviderHistoryCandidate {
 	/** The kernel owns every row of the fresh native wire. */
 	readonly certifiedWire?: boolean;
 }
-
 /** Request-local projection; a rejected or measured candidate never advances the host's history window. */
 export interface AgentProviderHistoryPlan {
 	/** Record the first-seen revisions of objects built during actual provider materialization. */
@@ -488,7 +467,6 @@ export interface AgentProviderHistoryPlan {
 	accept(candidate: ProviderHistoryCandidate, messages: readonly Message[], lastSource?: AgentMessage): void;
 	observeAssistant(provider: AssistantMessage, final: AssistantMessage): void;
 }
-
 /**
  * Replay-safe context plan. `messages` is compactable history. `transientMessages` and
  * `transientSystemPrompt` are mandatory request-local context that compaction must never summarize
@@ -554,7 +532,6 @@ export interface AgentContextPlan {
 	/** Release request-local planning resources when a plan is not accepted. */
 	discard?: () => void;
 }
-
 /** The data a request measurement may inspect, with no lifecycle callbacks or authority. */
 export type AgentContextPlanPayload = Pick<
 	AgentContextPlan,
@@ -567,7 +544,6 @@ export type AgentContextPlanPayload = Pick<
 	| "compressionPolicy"
 	| "excludeToolActivation"
 >;
-
 /** A replay-safe planning hook as installed on an agent. */
 export type AgentContextPlanFn = NonNullable<AgentLoopConfig["planContext"]>;
 
@@ -584,7 +560,6 @@ export interface SentPrefixDisturbanceInfo {
 	/** The `sentPrefixCount` this admission attempt was computed against. */
 	sentPrefixCount: number;
 }
-
 /** Provider-ready request inspected after full materialization and immediately before transport. */
 export interface RequestPreflightContext {
 	model: Model<Api>;
@@ -592,14 +567,12 @@ export interface RequestPreflightContext {
 	/** Current owner-selected output cap before request-local narrowing. */
 	maxTokens?: number;
 }
-
 /** Request-local limits. A returned output cap can only narrow the current owner/model limit. */
 export interface RequestPreflightResult {
 	maxTokens?: number;
 	/** Release this exact reservation if its plan is discarded before it can reach transport. */
 	discardUndispatched?: () => void;
 }
-
 /** Exact materialization offered to the host-owned compaction/admission gate. */
 export interface ProviderRequestAdmissionContext extends RequestPreflightContext {
 	/** Agent-level request snapshot from which this materialization was planned. */
@@ -609,7 +582,6 @@ export interface ProviderRequestAdmissionContext extends RequestPreflightContext
 	/** Zero-based admission generation; increments only after an accepted history replan. */
 	attempt: number;
 }
-
 /** Exact accepted provider request offered to the host-owned durable lifecycle boundary. */
 export interface ProviderRequestSnapshotContext extends ProviderRequestAdmissionContext {
 	/** Fixed extent even when sourceContext is borrowed only for the callback. */
@@ -631,7 +603,6 @@ export interface ProviderRequestSnapshotContext extends ProviderRequestAdmission
 	/** Zero-based admission generation for the accepted plan. */
 	attempt: number;
 }
-
 /** Ephemeral model/auth snapshot resolved before model-dependent request preparation. */
 export interface ResolvedProviderRequestAuth {
 	model?: Model<Api>;
@@ -652,7 +623,6 @@ export type ProviderRequestModelOptions = Pick<
 export type ProviderRequestAdmissionResult =
 	| { action: "send"; maxTokens?: number }
 	| { action: "replan"; context: AgentContext };
-
 /** What a follow-up hook may need to know about the run it is called from. */
 export interface FollowUpState {
 	/** Provider requests spent so far in this run. */
@@ -668,7 +638,6 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	/** Admit host-owned queued inputs before they can enter working history or reach a provider. */
 	admitQueuedInput?: (message: AgentMessage, signal?: AbortSignal) => boolean | Promise<boolean>;
 	resolveResponseMode?: (context: AgentContext) => "answer_only" | "default" | undefined;
-
 	/**
 	 * Run-scoped storage for the provider-request prefix high-water mark; see
 	 * {@link ProviderRequestPrefixState}. The agent loop creates and injects this once per run and
@@ -679,10 +648,8 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	 * let the loop manage it.
 	 */
 	providerRequestPrefixState?: ProviderRequestPrefixState;
-
 	/** Identity of the owner whose accepted provider projection persists across turns. */
 	providerMessageProjectionOwner?: object;
-
 	/**
 	 * Converts AgentMessage[] to LLM-compatible Message[] before each LLM call.
 	 *
@@ -710,7 +677,6 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	 * ```
 	 */
 	convertToLlm: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
-
 	/**
 	 * Optional transform applied to the context before `convertToLlm`.
 	 *
@@ -732,13 +698,11 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	 * ```
 	 */
 	transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
-
 	/**
 	 * Preferred two-phase replacement for `transformContext`. Planning is replay-safe and may run
 	 * again after compaction or invalidation; only the accepted plan's `commit` is invoked.
 	 */
 	planContext?: (request: AgentContextPlanRequest, signal?: AbortSignal) => Promise<AgentContextPlan>;
-
 	/**
 	 * Observability hook fired when the `messages` returned by `planContext` OR `transformContext`
 	 * rewrites, reorders, or removes a message at or below `sentPrefixCount` (see
@@ -761,7 +725,6 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	 * fix then is to re-clamp the mark before scanning, not to weaken this hook. Must not throw.
 	 */
 	onSentPrefixDisturbance?: (info: SentPrefixDisturbanceInfo) => void;
-
 	/**
 	 * Host-owned admission gate over the complete provider-visible materialization. It may accept the
 	 * request or compact durable history and return a replacement source context for replanning.
@@ -770,7 +733,6 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 		request: ProviderRequestAdmissionContext,
 		signal?: AbortSignal,
 	) => ProviderRequestAdmissionResult | Promise<ProviderRequestAdmissionResult>;
-
 	/**
 	 * Runs after admission against the exact transport-ready context, immediately before every provider request.
 	 *
@@ -782,7 +744,6 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 		context: RequestPreflightContext,
 		signal?: AbortSignal,
 	) => RequestPreflightResult | undefined | Promise<RequestPreflightResult | undefined>;
-
 	/**
 	 * Persist or otherwise reserve the accepted provider request before transport begins.
 	 *
@@ -792,7 +753,6 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	onProviderRequestSnapshot?: (context: ProviderRequestSnapshotContext, signal?: AbortSignal) => void | Promise<void>;
 	/** The callback retains sourceBoundary and only borrows sourceContext during its invocation. */
 	borrowProviderSnapshotSource?: boolean;
-
 	/**
 	 * Internal wiring seam, not a host extension point: the agent loop creates and injects this once
 	 * per run, the same way it injects {@link providerRequestPrefixState}, and a host driving the loop
@@ -818,7 +778,6 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	 * place.
 	 */
 	onTransientRecordsCommitted?: (records: AgentMessage[]) => void | Promise<void>;
-
 	/**
 	 * Resolve the reasoning effort after context transformation and immediately before the provider
 	 * request. This supports request-local policy decisions that must not mutate persisted agent state.
@@ -844,7 +803,6 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 			sessionId?: string;
 		},
 	) => SimpleStreamOptions["reasoning"];
-
 	/**
 	 * Resolves an API key dynamically for each LLM call.
 	 *
@@ -854,7 +812,6 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	 * Contract: must not throw or reject. Return undefined when no key is available.
 	 */
 	getApiKey?: (provider: string, model?: Model<Api>) => Promise<string | undefined> | string | undefined;
-
 	/**
 	 * Resolve one routed model and its complete auth projection before request preparation. When present,
 	 * this is authoritative over `getApiKey`; a returned model must retain the routed provider and ID.
@@ -869,7 +826,6 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 		model: Model<Api>,
 		signal?: AbortSignal,
 	) => ProviderRequestModelOptions | Promise<ProviderRequestModelOptions>;
-
 	/**
 	 * Called after each turn fully completes and `turn_end` has been emitted.
 	 *
@@ -881,7 +837,6 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	 * Contract: must not throw or reject. Throwing interrupts the low-level agent loop without producing a normal event sequence.
 	 */
 	shouldStopAfterTurn?: (context: ShouldStopAfterTurnContext) => boolean | Promise<boolean>;
-
 	/**
 	 * Runaway-loop backstop. A model stuck repeating the SAME tool call (identical name + arguments) —
 	 * because a tool keeps erroring, or it is confused/oscillating — makes no progress yet keeps
@@ -892,7 +847,6 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	 * Default: {@link DEFAULT_MAX_STALL_TURNS}.
 	 */
 	maxStallTurns?: number;
-
 	/**
 	 * Host halt request, polled before every provider request. When it returns a request the loop
 	 * injects `userMessage` into the transcript, spends one final tool-free provider request so the
@@ -904,14 +858,12 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	 * receives the request again is the host's decision.
 	 */
 	getHaltRequest?: () => AgentHaltRequest | undefined;
-
 	/**
 	 * Per-call repeated-failure guard: a failure key whose ledger occurrence reaches this count
 	 * stops the run with `repeated_tool_call`. Defaults to {@link DEFAULT_MAX_REPEATED_FAILURES};
 	 * hosts follow the model's capability tier. Zero disables it.
 	 */
 	maxRepeatedFailures?: number;
-
 	/**
 	 * Optional provider-request fuse for one logical prompt, including host continuations.
 	 * Unlike {@link maxStallTurns}, this also catches varied tool churn that never repeats an exact
@@ -920,13 +872,11 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	 * {@link DEFAULT_MAX_PROVIDER_TURNS}.
 	 */
 	maxProviderTurns?: number;
-
 	/**
 	 * Observability hook fired once if either the repeated-call backstop or explicit provider-turn fuse trips,
 	 * just before the loop stops. Lets the host surface/log the exact cause. Must not throw.
 	 */
 	onRunawayStop?: (info: AgentRunawayStopInfo) => void;
-
 	/**
 	 * Called after `turn_end` and before the loop decides whether another provider request should start.
 	 * Return replacement context/model/thinking state to affect the next turn in this run.
@@ -947,7 +897,6 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	prepareNextTurn?: (
 		context: PrepareNextTurnContext,
 	) => AgentLoopTurnUpdate | undefined | Promise<AgentLoopTurnUpdate | undefined>;
-
 	/**
 	 * Returns steering messages to inject into the conversation mid-run.
 	 *
@@ -960,7 +909,6 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	 * Contract: must not throw or reject. Return [] when no steering messages are available.
 	 */
 	getSteeringMessages?: () => Promise<AgentMessage[]>;
-
 	/**
 	 * Returns follow-up messages to process after the agent would otherwise stop.
 	 *
@@ -976,7 +924,6 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	 * Contract: must not throw or reject. Return [] when no follow-up messages are available.
 	 */
 	getFollowUpMessages?: (state: FollowUpState) => Promise<AgentMessage[]>;
-
 	/**
 	 * The host's projection of the context's held system prompt into the one a request sends. Applied once per request
 	 * at the provider boundary (`startPlannedAgentProviderRequestWithId`), after the loop took in every message that
@@ -984,7 +931,6 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	 * the variant is always counted by the request that carries it. Unset: the held prompt is sent as is.
 	 */
 	projectSystemPrompt?: (systemPrompt: string) => string;
-
 	/**
 	 * Tool execution mode.
 	 * - "sequential": execute tool calls one by one
@@ -1003,7 +949,6 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	 * Default: "parallel"
 	 */
 	toolExecution?: ToolExecutionMode;
-
 	/**
 	 * Pool width for "parallel" mode's parallel groups (see `toolExecution`): the maximum number
 	 * of prepared calls dispatched at once within one group. Slots are refilled as they free, so a
@@ -1017,7 +962,6 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	 * Default: 4
 	 */
 	toolConcurrency?: number;
-
 	/** Disable in-band tool repair teaching notes. Default: enabled. */
 	toolArgumentTeachEnabled?: boolean;
 	/**
@@ -1034,25 +978,21 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	 * every validated call was a visible row of the per-turn profile for a two-microsecond answer.
 	 */
 	toolArgumentRepairEnabled?: boolean;
-
 	/**
 	 * Observe tool argument validation outcomes. Events contain only shape metadata
 	 * (outcome, model/provider/tool, failure modes, repairs) and never argument values.
 	 */
 	onToolArgumentValidation?: (event: ToolArgumentValidationTelemetryEvent) => void;
-
 	/**
 	 * Number of consecutive identical validation bounces before adding full schema/example feedback
 	 * and notifying the host. Set to 0 to disable. Default: 3.
 	 */
 	toolValidationEscalationThreshold?: number;
-
 	/**
 	 * Fired when a repeated identical tool validation failure reaches the escalation threshold.
 	 * Hosts with model routers can use this signal to move the next turn off a cheap route.
 	 */
 	onToolValidationEscalation?: (event: ToolValidationEscalationEvent) => void;
-
 	/**
 	 * Called before a tool is executed, after arguments have been validated.
 	 *
@@ -1060,16 +1000,13 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	 * The hook receives the agent abort signal and is responsible for honoring it.
 	 */
 	beforeToolCall?: (context: BeforeToolCallContext, signal?: AbortSignal) => Promise<BeforeToolCallResult | undefined>;
-
 	/** Persist a preflight rejection before the normal tool-result event can be interrupted. */
 	onToolCallPreflightRejected?: (
 		context: ToolCallPreflightRejectionContext,
 		signal?: AbortSignal,
 	) => void | Promise<void>;
-
 	/** Reserve prepared tool calls before execution. See {@link ToolCallStartHook}. */
 	onToolCallStart?: ToolCallStartHook;
-
 	/**
 	 * Called after a tool finishes executing, before `tool_execution_end` and tool-result message events are emitted.
 	 *
@@ -1083,13 +1020,11 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	 * The hook receives the agent abort signal and is responsible for honoring it.
 	 */
 	afterToolCall?: (context: AfterToolCallContext, signal?: AbortSignal) => Promise<AfterToolCallResult | undefined>;
-
 	/**
 	 * Foreground latency budget for prepared tool calls. When it elapses, `backgroundHandoff` may
 	 * transfer the still-running execution to a host-owned task. Disabled unless both fields exist.
 	 */
 	backgroundToolCallAfterMs?: number;
-
 	/** The host that takes calls into background tasks. Unset: no call is handed off. */
 	backgroundHandoff?: BackgroundToolCallHost;
 

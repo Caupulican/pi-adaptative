@@ -502,6 +502,21 @@ function skipHorizontalSpace(command, start, limit, allowNewlines = false) {
 	return i;
 }
 
+function matchUnquotedRedirOp(src, i, limit) {
+	const ch = src[i];
+	const next = i + 1 < limit ? src[i + 1] : "";
+	if (ch === ">") return next === "|" || next === "&" || next === ">" ? 2 : 1;
+	if (ch === "<") {
+		if (next === "<") {
+			const third = i + 2 < limit ? src[i + 2] : "";
+			return third === "<" || third === "-" ? 3 : 2;
+		}
+		return next === "&" || next === ">" ? 2 : 1;
+	}
+	if (ch === "&" && next === ">") return i + 2 < limit && src[i + 2] === ">" ? 3 : 2;
+	return 0;
+}
+
 function readShellToken(command, start, { allowLeadingNewline = false, limit = command.length } = {}) {
 	let i = skipHorizontalSpace(command, start, limit, allowLeadingNewline);
 	if (i >= limit || /[;|\n\r)#]/.test(command[i]) || (command[i] === "&" && command[i + 1] !== ">")) {
@@ -539,18 +554,19 @@ function readShellToken(command, start, { allowLeadingNewline = false, limit = c
 			i++;
 			continue;
 		}
-		const prev = command[i - 1];
-		if (ch === "<" || ch === ">") {
+		const redirLen = matchUnquotedRedirOp(command, i, limit);
+		if (redirLen > 0) {
 			if (!isRedir) {
-				if (raw === "" || raw === "&" || /^\d+$/.test(raw)) isRedir = true;
+				if (raw === "" || /^\d+$/.test(raw)) isRedir = true;
 				else break;
 			}
-		} else if (
-			/[ \t\r\n;|)]/.test(ch) ||
-			(ch === "&" && prev !== ">" && prev !== "<" && !(raw === "" && command[i + 1] === ">"))
-		) {
-			break;
+			const op = command.slice(i, i + redirLen);
+			raw += op;
+			unquoted += op;
+			i += redirLen;
+			continue;
 		}
+		if (/[ \t\r\n;|&)]/.test(ch)) break;
 		raw += ch;
 		unquoted += ch;
 		i++;
@@ -1111,6 +1127,7 @@ function splitSubstSegments(text, baseOffset, budget = null) {
 	const len = text.length;
 	let segStart = 0;
 	let quote = null;
+	let canStartComment = true;
 	const caseState = { caseStack: [], atCmdStart: true };
 	for (let i = 0; i < len; i++) {
 		const ch = text[i];
@@ -1119,8 +1136,14 @@ function splitSubstSegments(text, baseOffset, budget = null) {
 			continue;
 		}
 		if (ch === "\\" && i + 1 < len) {
+			const cont = skipLineContinuation(text, i, len);
+			if (cont > i) {
+				i = cont - 1;
+				continue;
+			}
 			i++;
 			markCaseWord(caseState);
+			canStartComment = false;
 			continue;
 		}
 		if (quote === '"') {
@@ -1130,33 +1153,38 @@ function splitSubstSegments(text, baseOffset, budget = null) {
 			else if (ch === '"') quote = null;
 			continue;
 		}
-		if (ch === "#" && (i === segStart || /[ \t\r\n;|&()]/.test(text[i - 1]))) {
+		if (ch === "#" && canStartComment) {
 			const nl = findNewlineBounded(text, i + 1, len);
 			if (nl === -1) break;
 			if (nl > segStart) segments.push({ text: text.slice(segStart, nl), start: baseOffset + segStart });
 			i = nl;
 			segStart = nl + 1;
 			resetCaseCmdStart(caseState);
+			canStartComment = true;
 			continue;
 		}
 		if (ch === "'" || ch === '"') {
 			quote = ch;
 			markCaseWord(caseState);
+			canStartComment = false;
 			continue;
 		}
 		if (ch === "`") {
 			i = findSubstClose(text, i + 1, len, true, 0, budget);
 			markCaseWord(caseState);
+			canStartComment = false;
 			continue;
 		}
 		if (ch === "$" && i + 1 < len && text[i + 1] === "(") {
 			i = findSubstClose(text, i + 2, len, false, 0, budget);
 			markCaseWord(caseState);
+			canStartComment = false;
 			continue;
 		}
 		if (ch === "(") {
 			if (isCasePatternState(caseState)) markCaseWord(caseState);
 			else resetCaseCmdStart(caseState);
+			canStartComment = true;
 			continue;
 		}
 		if (ch === ")") {
@@ -1164,6 +1192,7 @@ function splitSubstSegments(text, baseOffset, budget = null) {
 				if (i > segStart) segments.push({ text: text.slice(segStart, i), start: baseOffset + segStart });
 				segStart = i + 1;
 			}
+			canStartComment = true;
 			continue;
 		}
 		const caseTermAdv = tryStepCaseTerminator(text, i, len, caseState);
@@ -1171,34 +1200,51 @@ function splitSubstSegments(text, baseOffset, budget = null) {
 			if (i > segStart) segments.push({ text: text.slice(segStart, i), start: baseOffset + segStart });
 			i += caseTermAdv;
 			segStart = i + 1;
+			canStartComment = true;
+			continue;
+		}
+		const redirLen = matchUnquotedRedirOp(text, i, len);
+		if (redirLen > 0) {
+			i += redirLen - 1;
+			markCaseWord(caseState);
+			canStartComment = false;
 			continue;
 		}
 		const next = i + 1 < len ? text[i + 1] : "";
 		if (isCasePatternPipe(ch, next, caseState)) {
 			markCaseWord(caseState);
+			canStartComment = true;
 			continue;
 		}
-		const prev = i > 0 ? text[i - 1] : "";
-		const isPipe = ch === "|" && prev !== ">";
+		const isPipe = ch === "|";
 		const isDoubleSep = (ch === "&" && next === "&") || (isPipe && (next === "|" || next === "&"));
-		const isSingleBg = ch === "&" && next !== "&" && next !== ">" && prev !== ">" && prev !== "<";
+		const isSingleBg = ch === "&" && next !== "&";
 		if (ch === ";" || ch === "\n" || ch === "\r" || isPipe || isDoubleSep || isSingleBg) {
 			if (i > segStart) segments.push({ text: text.slice(segStart, i), start: baseOffset + segStart });
 			if (isDoubleSep) i++;
 			segStart = i + 1;
 			resetCaseCmdStart(caseState);
+			canStartComment = true;
 			continue;
 		}
-		if (ch === " " || ch === "\t") continue;
-		if ((ch === "!" || ch === "{") && caseState.atCmdStart) continue;
+		if (ch === " " || ch === "\t") {
+			canStartComment = true;
+			continue;
+		}
+		if ((ch === "!" || ch === "{") && caseState.atCmdStart) {
+			canStartComment = false;
+			continue;
+		}
 		if (/[A-Za-z_]/.test(ch)) {
 			let wEnd = i + 1;
 			while (wEnd < len && /[A-Za-z0-9_-]/.test(text[wEnd])) wEnd++;
 			stepCaseWordBounded(text, i, wEnd, 0, len, caseState);
 			i = wEnd - 1;
+			canStartComment = false;
 			continue;
 		}
 		markCaseWord(caseState);
+		canStartComment = false;
 	}
 	if (segStart < len) segments.push({ text: text.slice(segStart), start: baseOffset + segStart });
 	return segments;
@@ -1275,6 +1321,7 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = 
 	}
 	let parenDepth = 1;
 	let quote = null;
+	let canStartComment = true;
 	const caseState = { caseStack: [], atCmdStart: true };
 	for (let j = bodyStart; j < end; j++) {
 		const ch = command[j];
@@ -1283,8 +1330,14 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = 
 			continue;
 		}
 		if (ch === "\\" && j + 1 < end) {
+			const cont = skipLineContinuation(command, j, end);
+			if (cont > j) {
+				j = cont - 1;
+				continue;
+			}
 			j++;
 			markCaseWord(caseState);
+			canStartComment = false;
 			continue;
 		}
 		if (quote === '"') {
@@ -1297,26 +1350,30 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = 
 			}
 			continue;
 		}
-		if (ch === "#" && (j === bodyStart || /[ \t\r\n;|&()]/.test(command[j - 1]))) {
+		if (ch === "#" && canStartComment) {
 			const nl = findNewlineBounded(command, j + 1, end);
 			if (nl === -1) return end;
 			j = nl;
 			resetCaseCmdStart(caseState);
+			canStartComment = true;
 			continue;
 		}
 		if (ch === "'" || ch === '"') {
 			quote = ch;
 			markCaseWord(caseState);
+			canStartComment = false;
 			continue;
 		}
 		if (ch === "`") {
 			j = findSubstClose(command, j + 1, end, true, nest + 1, budget);
 			markCaseWord(caseState);
+			canStartComment = false;
 			continue;
 		}
 		if (ch === "$" && j + 1 < end && command[j + 1] === "(") {
 			j = findSubstClose(command, j + 2, end, false, nest + 1, budget);
 			markCaseWord(caseState);
+			canStartComment = false;
 			continue;
 		}
 		if (ch === "(") {
@@ -1325,43 +1382,65 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = 
 				parenDepth++;
 				resetCaseCmdStart(caseState);
 			}
+			canStartComment = true;
 			continue;
 		}
 		if (ch === ")") {
-			if (tryStepCasePatternClose(caseState)) continue;
+			if (tryStepCasePatternClose(caseState)) {
+				canStartComment = true;
+				continue;
+			}
 			parenDepth--;
 			if (parenDepth === 0) return j;
+			canStartComment = true;
 			continue;
 		}
 		const caseTermAdv = tryStepCaseTerminator(command, j, end, caseState);
 		if (caseTermAdv > 0) {
 			j += caseTermAdv;
+			canStartComment = true;
+			continue;
+		}
+		const redirLen = matchUnquotedRedirOp(command, j, end);
+		if (redirLen > 0) {
+			j += redirLen - 1;
+			markCaseWord(caseState);
+			canStartComment = false;
 			continue;
 		}
 		const nextCh = j + 1 < end ? command[j + 1] : "";
 		if (isCasePatternPipe(ch, nextCh, caseState)) {
 			markCaseWord(caseState);
+			canStartComment = true;
 			continue;
 		}
-		const prevCh = j > bodyStart ? command[j - 1] : "";
-		const isPipe = ch === "|" && prevCh !== ">";
+		const isPipe = ch === "|";
 		const isDoubleSep = (ch === "&" && nextCh === "&") || (isPipe && (nextCh === "|" || nextCh === "&"));
-		const isSingleBg = ch === "&" && nextCh !== "&" && nextCh !== ">" && prevCh !== ">" && prevCh !== "<";
+		const isSingleBg = ch === "&" && nextCh !== "&";
 		if (ch === ";" || ch === "\n" || isPipe || isDoubleSep || isSingleBg) {
 			if (isDoubleSep) j++;
 			resetCaseCmdStart(caseState);
+			canStartComment = true;
 			continue;
 		}
-		if (ch === " " || ch === "\t" || ch === "\r") continue;
-		if ((ch === "!" || ch === "{") && caseState.atCmdStart) continue;
+		if (ch === " " || ch === "\t" || ch === "\r") {
+			canStartComment = true;
+			continue;
+		}
+		if ((ch === "!" || ch === "{") && caseState.atCmdStart) {
+			canStartComment = false;
+			continue;
+		}
 		if (/[A-Za-z_]/.test(ch)) {
 			let wEnd = j + 1;
 			while (wEnd < end && /[A-Za-z0-9_-]/.test(command[wEnd])) wEnd++;
 			stepCaseWordBounded(command, j, wEnd, bodyStart, end, caseState);
 			j = wEnd - 1;
+			canStartComment = false;
 			continue;
 		}
 		markCaseWord(caseState);
+		canStartComment = false;
 	}
 	return end;
 }
@@ -1448,6 +1527,7 @@ function findSuspiciousScriptMatches(command) {
 		let segStart = start;
 		let segMasked = "";
 		let outMasked = "";
+		let canStartComment = true;
 		const caseState = { caseStack: [], atCmdStart: true };
 		const appendMasked = (text) => {
 			segMasked += text;
@@ -1471,6 +1551,7 @@ function findSuspiciousScriptMatches(command) {
 				const stop = close < end ? close + 2 : end;
 				appendMasked(maskQuotedWord(i, 2, close, stop, segStart));
 				markCaseWord(caseState);
+				canStartComment = false;
 				i = stop - 1;
 				continue;
 			}
@@ -1478,11 +1559,14 @@ function findSuspiciousScriptMatches(command) {
 				const next = skipLineContinuation(command, i, end);
 				const adv = next > i ? next : i + 2;
 				appendMasked(next > i ? " ".repeat(adv - i) : command.slice(i, adv));
-				if (next === i) markCaseWord(caseState);
+				if (next === i) {
+					markCaseWord(caseState);
+					canStartComment = false;
+				}
 				i = adv - 1;
 				continue;
 			}
-			if (ch === "#" && (i === start || /[ \t\r\n;|&()]/.test(command[i - 1]))) {
+			if (ch === "#" && canStartComment) {
 				const nl = findNewlineBounded(command, i + 1, end);
 				const stop = nl === -1 ? end : nl;
 				outMasked += " ".repeat(stop - i + (nl === -1 ? 0 : 1));
@@ -1490,6 +1574,7 @@ function findSuspiciousScriptMatches(command) {
 				segStart = stop + 1;
 				segMasked = "";
 				resetCaseCmdStart(caseState);
+				canStartComment = true;
 				continue;
 			}
 			if (ch === "'") {
@@ -1501,6 +1586,7 @@ function findSuspiciousScriptMatches(command) {
 				const stop = close < end ? close + 1 : end;
 				appendMasked(maskQuotedWord(i, 1, close, stop, segStart));
 				markCaseWord(caseState);
+				canStartComment = false;
 				i = stop - 1;
 				continue;
 			}
@@ -1509,6 +1595,7 @@ function findSuspiciousScriptMatches(command) {
 				const stop = closeIdx < end ? closeIdx + 1 : end;
 				appendMasked(masked);
 				markCaseWord(caseState);
+				canStartComment = false;
 				i = stop - 1;
 				continue;
 			}
@@ -1523,6 +1610,7 @@ function findSuspiciousScriptMatches(command) {
 				);
 				appendMasked(substMasked);
 				markCaseWord(caseState);
+				canStartComment = false;
 				i = substEnd;
 				continue;
 			}
@@ -1530,6 +1618,7 @@ function findSuspiciousScriptMatches(command) {
 				if (isCasePatternState(caseState)) markCaseWord(caseState);
 				else resetCaseCmdStart(caseState);
 				appendMasked(ch);
+				canStartComment = true;
 				continue;
 			}
 			if (ch === ")") {
@@ -1537,9 +1626,11 @@ function findSuspiciousScriptMatches(command) {
 					outMasked += ")";
 					segStart = i + 1;
 					segMasked = "";
+					canStartComment = true;
 					continue;
 				}
 				appendMasked(ch);
+				canStartComment = true;
 				continue;
 			}
 			const caseTermAdv = tryStepCaseTerminator(command, i, end, caseState);
@@ -1548,37 +1639,50 @@ function findSuspiciousScriptMatches(command) {
 				i += caseTermAdv;
 				segStart = i + 1;
 				segMasked = "";
+				canStartComment = true;
+				continue;
+			}
+			const redirLen = matchUnquotedRedirOp(command, i, end);
+			if (redirLen > 0) {
+				appendMasked(command.slice(i, i + redirLen));
+				i += redirLen - 1;
+				markCaseWord(caseState);
+				canStartComment = false;
 				continue;
 			}
 			const nextCh = i + 1 < end ? command[i + 1] : "";
 			if (isCasePatternPipe(ch, nextCh, caseState)) {
 				markCaseWord(caseState);
 				appendMasked(ch);
+				canStartComment = true;
 				continue;
 			}
-			const prevCh = i > start ? command[i - 1] : "";
-			const isPipe = ch === "|" && prevCh !== ">" && nextCh !== "|";
+			const isPipe = ch === "|" && nextCh !== "|";
 			const isPipeStderr = isPipe && nextCh === "&";
-			const isLogicalOr = ch === "|" && prevCh !== ">" && nextCh === "|";
+			const isLogicalOr = ch === "|" && nextCh === "|";
 			const isLogicalAnd = ch === "&" && nextCh === "&";
-			const isBackground = ch === "&" && nextCh !== "&" && nextCh !== ">" && prevCh !== ">" && prevCh !== "<";
+			const isBackground = ch === "&" && nextCh !== "&";
 			const isSep =
 				ch === ";" || ch === "\n" || ch === "\r" || isPipe || isLogicalOr || isLogicalAnd || isBackground;
 			if (!isSep) {
 				if (ch === " " || ch === "\t") {
 					appendMasked(ch);
+					canStartComment = true;
 				} else if ((ch === "!" || ch === "{") && caseState.atCmdStart) {
 					appendMasked(ch);
+					canStartComment = false;
 				} else if (/[A-Za-z_]/.test(ch)) {
 					let wEnd = i + 1;
 					while (wEnd < end && /[A-Za-z0-9_-]/.test(command[wEnd])) wEnd++;
 					const word = command.slice(i, wEnd);
 					stepCaseWordBounded(command, i, wEnd, start, end, caseState);
 					appendMasked(word);
+					canStartComment = false;
 					i = wEnd - 1;
 				} else {
 					markCaseWord(caseState);
 					appendMasked(ch);
+					canStartComment = false;
 				}
 				continue;
 			}
@@ -1606,6 +1710,7 @@ function findSuspiciousScriptMatches(command) {
 			segStart = i + 1;
 			segMasked = "";
 			resetCaseCmdStart(caseState);
+			canStartComment = true;
 		}
 		return outMasked;
 	};
@@ -1672,6 +1777,7 @@ function findQuotedOutputSpans(command) {
 	let segIsOutputCmd = null;
 	let segUnquoted = "";
 	let segSpans = [];
+	let canStartComment = true;
 
 	const pushSubSpan = (subEnd) => {
 		if (quoteIsOutputArg && subEnd > quoteSubStart + 1) {
@@ -1703,7 +1809,17 @@ function findQuotedOutputSpans(command) {
 			continue;
 		}
 		if (ch === "\\" && i + 1 < command.length) {
-			i++;
+			if (quote !== '"') {
+				const cont = skipLineContinuation(command, i, command.length);
+				if (cont === i) {
+					canStartComment = false;
+					i++;
+				} else {
+					i = cont - 1;
+				}
+			} else {
+				i++;
+			}
 			continue;
 		}
 		if (quote === '"') {
@@ -1744,24 +1860,29 @@ function findQuotedOutputSpans(command) {
 			}
 			continue;
 		}
-		if (ch === "#" && (i === 0 || /[\s;&|()]/.test(command[i - 1]))) {
+		if (ch === "#" && canStartComment) {
 			const nl = findNewlineBounded(command, i + 1, command.length);
 			i = nl === -1 ? command.length : nl - 1;
+			canStartComment = true;
 			continue;
 		}
 		if (ch === "`") {
 			inBacktick = !inBacktick;
+			canStartComment = inBacktick;
 		} else if (ch === "$" && command[i + 1] === "(") {
 			cmdSubstDepth++;
+			canStartComment = true;
 			i++;
 		} else if (ch === ")" && cmdSubstDepth > 0) {
 			cmdSubstDepth--;
+			canStartComment = false;
 		} else if (ch === "'" || ch === '"') {
 			quote = ch;
 			quoteSubStart = i;
 			quoteSubSpans = [];
 			quoteComplexExec = false;
 			execOpenIdx = -1;
+			canStartComment = false;
 			if (cmdSubstDepth > 0 || inBacktick) {
 				quoteIsOutputArg = false;
 			} else {
@@ -1772,34 +1893,49 @@ function findQuotedOutputSpans(command) {
 				quoteIsOutputArg = segIsOutputCmd;
 			}
 		} else if (cmdSubstDepth === 0 && !inBacktick) {
-			if (ch === ";" || ch === "\n") {
+			const redirLen = matchUnquotedRedirOp(command, i, command.length);
+			if (redirLen > 0) {
+				segUnquoted += command.slice(i, i + redirLen);
+				i += redirLen - 1;
+				canStartComment = false;
+			} else if (ch === ";" || ch === "\n") {
 				flushSeg(false);
 				segHeadStart = i + 1;
 				segIsOutputCmd = null;
 				segUnquoted = "";
-			} else if (
-				(ch === "&" && command[i + 1] === "&") ||
-				(ch === "|" && (i === 0 || command[i - 1] !== ">") && command[i + 1] === "|")
-			) {
+				canStartComment = true;
+			} else if ((ch === "&" && command[i + 1] === "&") || (ch === "|" && command[i + 1] === "|")) {
 				flushSeg(false);
 				segHeadStart = i + 2;
 				segIsOutputCmd = null;
 				segUnquoted = "";
+				canStartComment = true;
 				i++;
-			} else if (ch === "|" && (i === 0 || command[i - 1] !== ">")) {
+			} else if (ch === "|") {
 				const isPipeStderr = command[i + 1] === "&";
 				flushSeg(isPipedToShellAt(command, i, isPipeStderr, segUnquoted));
 				if (isPipeStderr) i++;
 				segHeadStart = i + 1;
 				segIsOutputCmd = null;
 				segUnquoted = "";
-			} else if (ch === "&" && command[i - 1] !== ">" && command[i - 1] !== "<" && command[i + 1] !== ">") {
+				canStartComment = true;
+			} else if (ch === "&") {
 				flushSeg(false);
 				segHeadStart = i + 1;
 				segIsOutputCmd = null;
 				segUnquoted = "";
+				canStartComment = true;
 			} else {
 				segUnquoted += ch;
+				canStartComment = ch === " " || ch === "\t" || ch === "\r" || ch === "(" || ch === ")";
+			}
+		} else {
+			const redirLen = matchUnquotedRedirOp(command, i, command.length);
+			if (redirLen > 0) {
+				i += redirLen - 1;
+				canStartComment = false;
+			} else {
+				canStartComment = /[\s;&|()]/.test(ch);
 			}
 		}
 	}

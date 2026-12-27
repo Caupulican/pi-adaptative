@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
 import type { PathScope, PathScopeDecision } from "./autonomy-contracts.ts";
+import { readBoundedRegularTextSync } from "./storage/bounded-file.ts";
 import { safeRealpathSync } from "./storage/realpath.ts";
 import { type ExecutionPathFlavor, executionPathApi, pathContains } from "./utils/paths.ts";
 
@@ -208,10 +209,8 @@ export function findRepositoryGitDirectory(cwd: string, policy: "boundary" | "re
 				const stat = fs.statSync(marker);
 				if (stat.isDirectory()) return { root, gitDir: marker };
 				if (stat.isFile()) {
-					const pointer = fs
-						.readFileSync(marker, "utf8")
-						.match(/^gitdir:\s*(.+?)\s*$/im)?.[1]
-						?.trim();
+					const content = readBoundedRegularTextSync(marker, 8192);
+					const pointer = content?.match(/^gitdir:\s*(.+?)\s*$/im)?.[1]?.trim();
 					if (pointer) return { root, gitDir: path.resolve(root, pointer) };
 				}
 			} catch {
@@ -229,7 +228,7 @@ export function findRepositoryGitDirectory(cwd: string, policy: "boundary" | "re
 export function readCommonGitDir(gitDir: string): string | undefined {
 	const file = path.join(gitDir, "commondir");
 	if (!fs.existsSync(file)) return undefined;
-	const pointer = fs.readFileSync(file, "utf8").trim();
+	const pointer = readBoundedRegularTextSync(file, 8192)?.trim();
 	return pointer ? path.resolve(gitDir, pointer) : undefined;
 }
 

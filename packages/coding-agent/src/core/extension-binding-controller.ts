@@ -323,6 +323,7 @@ export class ExtensionBindingController {
 		let offErrors: (() => void) | undefined;
 		let committed = false;
 		let retiringDisplaced = false;
+		const prevExtensions = [...loader.getExtensions().extensions];
 		this.setReloadProviderTransaction(tx);
 		try {
 			loaded = await hooks.importExtension();
@@ -369,7 +370,12 @@ export class ExtensionBindingController {
 					} finally {
 						this.setRetiringProviderRunner(undefined);
 					}
-					loader.restoreDisplacedExtensions?.(loaded.extension, loaded.displaced);
+					if (!loader.restoreDisplacedExtensions) rollbackFailed = true;
+					else loader.restoreDisplacedExtensions(loaded.extension, loaded.displaced, prevExtensions);
+				}
+				const restored = loader.getExtensions().extensions;
+				if (restored.length !== prevExtensions.length || restored.some((ext, idx) => ext !== prevExtensions[idx])) {
+					rollbackFailed = true;
 				}
 				hooks.restoreSnapshot();
 				writer.runCandidateConstruction(previousRunner, () => this.bindExtensionCore(previousRunner));

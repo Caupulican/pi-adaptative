@@ -249,22 +249,15 @@ export function hasSyntaxIndependentCredentialInPrefix(fragment: string, isTrunc
 	if (!fragment) return false;
 	if (hasCompletePemBlock(fragment)) return true;
 	const scrubbed = scrubSyntaxIndependent(fragment, true);
-	for (const descriptor of CONCRETE_CREDENTIAL_PATTERN_SOURCES) {
-		const pattern = toGlobalRegExp(descriptor);
-		for (const match of scrubbed.matchAll(pattern)) {
-			const matchEnd = match.index + match[0].length;
-			if (descriptor.selfTerminating ? matchEnd <= scrubbed.length : matchEnd < scrubbed.length) return true;
-		}
-	}
-	for (const descriptor of PROSE_CREDENTIAL_PATTERN_SOURCES) {
-		const pattern = toGlobalRegExp(descriptor);
-		for (const match of scrubbed.matchAll(pattern)) {
-			const matchEnd = match.index + match[0].length;
-			if (
-				match[0].length >= 32 &&
-				(descriptor.selfTerminating ? matchEnd <= scrubbed.length : matchEnd < scrubbed.length)
-			)
-				return true;
+	for (const [sources, minLen] of [
+		[CONCRETE_CREDENTIAL_PATTERN_SOURCES, 0],
+		[PROSE_CREDENTIAL_PATTERN_SOURCES, 32],
+	] as const) {
+		for (const d of sources) {
+			for (const m of scrubbed.matchAll(toGlobalRegExp(d))) {
+				const end = m.index + m[0].length;
+				if (m[0].length >= minLen && end <= scrubbed.length - (d.selfTerminating ? 0 : 1)) return true;
+			}
 		}
 	}
 	return false;
@@ -286,9 +279,21 @@ export function scanTemplateCredentials(src: string): RuleFileScanResult {
 	if (hasCompletePemBlock(src)) return "match";
 	if (!src.includes("`")) return checkTemplateFragment(src) ? "match" : "clean";
 	const tplSlot = pickUnusedChar(src, "\u0001");
-	const stack: TemplateScanFrame[] = [
-		{ mode: "code", chunks: [], braces: 0, regexAllowed: true, prevWord: "", prevDot: false, condParens: [] },
-	];
+	const mkFrame = (mode: TemplateScanFrame["mode"], chunks: string[], regexAllowed: boolean): TemplateScanFrame => ({
+		mode,
+		chunks,
+		braces: 0,
+		regexAllowed,
+		prevWord: "",
+		prevDot: false,
+		condParens: [],
+	});
+	const resetToken = (f: TemplateScanFrame, regexAllowed: boolean) => {
+		f.regexAllowed = regexAllowed;
+		f.prevWord = "";
+		f.prevDot = false;
+	};
+	const stack: TemplateScanFrame[] = [mkFrame("code", [], true)];
 	let tplDepth = 0;
 	let i = 0;
 	let segStart = 0;
@@ -305,24 +310,13 @@ export function scanTemplateCredentials(src: string): RuleFileScanResult {
 				flush(frame, i + 1);
 				stack.pop();
 				if (checkTemplateFragment(frame.chunks.join(""), tplSlot)) return "match";
-				const parent = stack[stack.length - 1]!;
-				parent.regexAllowed = false;
-				parent.prevWord = "";
-				parent.prevDot = false;
+				resetToken(stack[stack.length - 1]!, false);
 				i++;
 				segStart = i;
 			} else if (c === "$" && src[i + 1] === "{") {
 				if (++tplDepth > MAX_TEMPLATE_DEPTH) return "unavailable";
 				flush(frame, i);
-				stack.push({
-					mode: "expr",
-					chunks: [],
-					braces: 0,
-					regexAllowed: true,
-					prevWord: "",
-					prevDot: false,
-					condParens: [],
-				});
+				stack.push(mkFrame("expr", [], true));
 				i += 2;
 				segStart = i;
 			} else {
@@ -337,39 +331,25 @@ export function scanTemplateCredentials(src: string): RuleFileScanResult {
 			i = close === -1 ? src.length : close + 2;
 		} else if (c === "'" || c === '"') {
 			i = skipQuoted(src, i, c);
-			frame.regexAllowed = false;
-			frame.prevWord = "";
-			frame.prevDot = false;
+			resetToken(frame, false);
 		} else if (c === "`") {
 			flush(frame, i);
 			frame.chunks.push("`");
 			frame.prevDot = false;
-			stack.push({
-				mode: "tpl",
-				chunks: ["`"],
-				braces: 0,
-				regexAllowed: false,
-				prevWord: "",
-				prevDot: false,
-				condParens: [],
-			});
+			stack.push(mkFrame("tpl", ["`"], false));
 			i++;
 			segStart = i;
 		} else if (c === "/") {
 			if (frame.regexAllowed) {
 				i = skipRegexLiteral(src, i).next;
-				frame.regexAllowed = false;
+				resetToken(frame, false);
 			} else {
 				i++;
-				frame.regexAllowed = true;
+				resetToken(frame, true);
 			}
-			frame.prevWord = "";
-			frame.prevDot = false;
 		} else if (c === "{" && frame.mode === "expr") {
 			frame.braces++;
-			frame.regexAllowed = true;
-			frame.prevWord = "";
-			frame.prevDot = false;
+			resetToken(frame, true);
 			i++;
 		} else if (c === "}" && frame.mode === "expr") {
 			if (frame.braces === 0) {
@@ -384,21 +364,15 @@ export function scanTemplateCredentials(src: string): RuleFileScanResult {
 				segStart = i;
 			} else {
 				frame.braces--;
-				frame.regexAllowed = true;
-				frame.prevWord = "";
-				frame.prevDot = false;
+				resetToken(frame, true);
 				i++;
 			}
 		} else if (c === "(") {
 			frame.condParens.push(COND_WORDS.has(frame.prevWord));
-			frame.regexAllowed = true;
-			frame.prevWord = "";
-			frame.prevDot = false;
+			resetToken(frame, true);
 			i++;
 		} else if (c === ")") {
-			frame.regexAllowed = frame.condParens.pop() ?? false;
-			frame.prevWord = "";
-			frame.prevDot = false;
+			resetToken(frame, frame.condParens.pop() ?? false);
 			i++;
 		} else if (/[a-zA-Z_$]/.test(c)) {
 			let e = i + 1;
@@ -411,9 +385,7 @@ export function scanTemplateCredentials(src: string): RuleFileScanResult {
 			i = e;
 		} else {
 			if (c === "." && src[i + 1] === "." && src[i + 2] === ".") {
-				frame.prevDot = false;
-				frame.regexAllowed = true;
-				frame.prevWord = "";
+				resetToken(frame, true);
 				i += 3;
 				continue;
 			}
@@ -644,35 +616,39 @@ export function splitUnifiedDiffSections(diff: string, cwd?: string): DiffSectio
 	return sections;
 }
 
-export function addedLinesForFile(
+const pickCompleteDiff = (
 	sections: readonly DiffSection[],
-	file: string,
-	files: readonly string[],
-): string | undefined {
+	match: (path: string) => boolean,
+	singleOk: boolean,
+): readonly DiffSection[] | undefined => {
 	if (sections.some((s) => s.invalid)) return undefined;
 	const picked = sections.some((s) => s.path)
-		? sections.filter((s) => s.path === file)
-		: files.length === 1
+		? sections.filter((s) => s.path && match(s.path))
+		: singleOk
 			? sections
 			: [];
-	if (!picked.length || picked.some((s) => !s.complete)) return undefined;
-	return picked.flatMap((s) => s.added).join("\n");
-}
+	return !picked.length || picked.some((s) => !s.complete) ? undefined : picked;
+};
+
+export const addedLinesForFile = (sections: readonly DiffSection[], file: string, files: readonly string[]) =>
+	pickCompleteDiff(sections, (p) => p === file, files.length === 1)
+		?.flatMap((s) => s.added)
+		.join("\n");
 
 export const filterDiffForScope = (
 	sections: readonly DiffSection[],
 	scope: readonly string[] | undefined,
 	all: readonly string[],
-) => {
-	if (!sections.length || sections.some((s) => s.invalid)) return undefined;
-	const matching = sections.some((s) => s.path)
-		? sections.filter((s) => s.path && matchesFileScope(scope, s.path))
-		: all.length === 1 && matchesFileScope(scope, all[0]!)
-			? sections
-			: [];
-	if (!matching.length || matching.some((s) => !s.complete)) return undefined;
-	return matching.map((s) => s.lines.join("\n")).join("\n");
-};
+) =>
+	sections.length
+		? pickCompleteDiff(
+				sections,
+				(p) => matchesFileScope(scope, p),
+				all.length === 1 && matchesFileScope(scope, all[0]!),
+			)
+				?.map((s) => s.lines.join("\n"))
+				.join("\n")
+		: undefined;
 
 const YAML_HEADER_LINE_RE = /^(?:[ \t]*(?:#|-|\?|[\]{},:])|[ \t]+|["']?[A-Za-z0-9_.-]+["']?[ \t]*:)/;
 const YAML_PROP = "(?:&[^\\s,[\\]{}]+|!<[^>\\s]+>|![^<\\s,[\\]{}][^\\s,[\\]{}]*|!)";
@@ -684,7 +660,8 @@ const YAML_PENDING_TAIL_RE = new RegExp(
 );
 const UNTERMINATED_FENCE_RE = /^ {0,3}(?:```|~~~)/;
 const UNTERMINATED_SCOPE_KEY_RE = /(?:^|[{,\s])["']?(?:paths|globs)["']?[ \t]*:/im;
-type YamlTailKind = "block" | "pending" | "value" | '"' | "'";
+type YamlFlow = { depth: number; quote?: '"' | "'"; nodeStart: boolean; close?: number };
+type YamlTailKind = "block" | "pending" | "value" | '"' | "'" | YamlFlow;
 const isYamlEnd = (c: string | undefined) => !c || c === " " || c === "\t";
 const isYamlColon = (s: string, i: number) => s[i] === ":" && isYamlEnd(s[i + 1]);
 const skipYamlWs = (s: string, i: number) => i + /^[ \t]*/.exec(s.slice(i))![0].length;
@@ -700,11 +677,43 @@ function scanYamlQuoted(line: string, start: number, quote: '"' | "'"): number {
 	}
 	return -1;
 }
+function scanYamlFlow(line: string, start: number, depth: number, nodeStart: boolean, afterQ = false): YamlFlow {
+	let i = start;
+	while (i < line.length) {
+		i = nodeStart ? skipYamlProps(line, i) : skipYamlWs(line, i);
+		if (i >= line.length) break;
+		const c = line[i]!;
+		if (c === "#" && (i === 0 || line[i - 1] === " " || line[i - 1] === "\t")) break;
+		if (c === "[" || c === "{") [depth, nodeStart, afterQ, i] = [depth + 1, true, false, i + 1];
+		else if (c === "]" || c === "}") {
+			[depth, nodeStart, afterQ, i] = [Math.max(0, depth - 1), false, false, i + 1];
+			if (depth === 0) return { depth: 0, nodeStart: false, close: i };
+		} else if (
+			c === "," ||
+			(c === "?" && isYamlEnd(line[i + 1])) ||
+			(c === ":" && (afterQ || isYamlEnd(line[i + 1]) || "[]{},".includes(line[i + 1]!)))
+		)
+			[nodeStart, afterQ, i] = [true, false, i + 1];
+		else if (nodeStart && (c === '"' || c === "'")) {
+			const close = scanYamlQuoted(line, i + 1, c);
+			if (close === -1) return { depth, quote: c, nodeStart: false };
+			[i, nodeStart, afterQ] = [close, false, true];
+		} else {
+			if (nodeStart && depth > 0 && YAML_PENDING_TAIL_RE.test(line.slice(i))) break;
+			[nodeStart, afterQ, i] = [false, false, i + 1];
+		}
+	}
+	return { depth, nodeStart };
+}
 function yamlTailKind(tail: string): YamlTailKind {
 	if (YAML_BLOCK_SCALAR_TAIL_RE.test(tail)) return "block";
 	if (YAML_PENDING_TAIL_RE.test(tail)) return "pending";
 	const i = skipYamlProps(tail, 0);
 	const ch = tail[i];
+	if (ch === "[" || ch === "{") {
+		const flow = scanYamlFlow(tail, i, 0, true);
+		return flow.depth > 0 ? flow : "value";
+	}
 	return ch === '"' || ch === "'" ? (scanYamlQuoted(tail, i + 1, ch) === -1 ? ch : "value") : "value";
 }
 function closesYamlQuotedKey(lines: readonly string[], from: number, limit: number, quote: '"' | "'"): boolean {
@@ -714,7 +723,11 @@ function closesYamlQuotedKey(lines: readonly string[], from: number, limit: numb
 	}
 	return false;
 }
-function yamlHeaderValueKind(lines: readonly string[], idx: number, limit: number) {
+function yamlHeaderValueKind(
+	lines: readonly string[],
+	idx: number,
+	limit: number,
+): YamlTailKind | `k${'"' | "'"}` | undefined {
 	const line = lines[idx]!;
 	let i = skipYamlWs(line, 0);
 	if (i >= line.length || line[i] === "#") return undefined;
@@ -728,6 +741,15 @@ function yamlHeaderValueKind(lines: readonly string[], idx: number, limit: numbe
 	if (i >= line.length || line[i] === "#") return undefined;
 	const ch = line[i];
 	if (isYamlColon(line, i)) return yamlTailKind(line.slice(i + 1));
+	if (ch === "[" || ch === "{") {
+		const flow = scanYamlFlow(line, i, 0, true);
+		if (flow.depth > 0) return flow;
+		if (flow.close !== undefined) {
+			const after = skipYamlWs(line, flow.close);
+			if (isYamlColon(line, after)) return yamlTailKind(line.slice(after + 1));
+		}
+		return isSeq ? "value" : undefined;
+	}
 	if (ch === '"' || ch === "'") {
 		const c = scanYamlQuoted(line, i + 1, ch);
 		if (c === -1) return closesYamlQuotedKey(lines, idx + 1, limit, ch) ? `k${ch}` : isSeq ? ch : undefined;
@@ -744,12 +766,36 @@ function unterminatedHeaderSlice(body: string): { slice: string; exhausted: bool
 	const charTruncated = body.length > 8192;
 	const lines = body.slice(0, 8192).split("\n");
 	const limit = Math.min(lines.length, 256);
-	let sawBlank = false;
-	let bounded = false;
-	let blockScalarIndent: number | undefined;
-	let pendingValueIndent: number | undefined;
-	let openQuote: '"' | "'" | undefined;
-	let openQuoteKeyIndent: number | undefined;
+	let [sawBlank, bounded, flowDepth, flowNodeStart] = [false, false, 0, false];
+	let blockScalarIndent: number | undefined,
+		pendingValueIndent: number | undefined,
+		openQuote: '"' | "'" | undefined,
+		openQuoteKeyIndent: number | undefined,
+		flowKeyIndent: number | undefined;
+	const applyFlow = (flow: YamlFlow, line: string, keyIndent: number | undefined) => {
+		if (flow.depth > 0) {
+			[flowDepth, flowNodeStart, flowKeyIndent, openQuote] = [flow.depth, flow.nodeStart, keyIndent, flow.quote];
+			if (flow.quote) openQuoteKeyIndent = undefined;
+			return;
+		}
+		[flowDepth, flowNodeStart, flowKeyIndent] = [0, false, undefined];
+		if (flow.close !== undefined) {
+			const after = skipYamlWs(line, flow.close);
+			if (isYamlColon(line, after)) applyKind(yamlTailKind(line.slice(after + 1)), line, keyIndent);
+		}
+	};
+	const applyKind = (
+		kind: YamlTailKind | `k${'"' | "'"}` | undefined,
+		line: string,
+		keyIndent: number | undefined,
+	) => {
+		if (kind === "block") blockScalarIndent = keyIndent;
+		else if (kind === "pending") pendingValueIndent = keyIndent;
+		else if (kind === '"' || kind === "'" || kind === 'k"' || kind === "k'") {
+			openQuote = kind.at(-1) as '"' | "'";
+			openQuoteKeyIndent = kind.startsWith("k") ? keyIndent : undefined;
+		} else if (kind && typeof kind === "object") applyFlow(kind, line, keyIndent);
+	};
 	const kept: string[] = [];
 	for (let i = 0; i < limit; i++) {
 		const line = lines[i]!;
@@ -762,13 +808,13 @@ function unterminatedHeaderSlice(body: string): { slice: string; exhausted: bool
 				const keyIndent = openQuoteKeyIndent;
 				const after = keyIndent === undefined ? -1 : skipYamlWs(line, close);
 				openQuote = openQuoteKeyIndent = undefined;
-				if (keyIndent !== undefined && isYamlColon(line, after)) {
-					const tk = yamlTailKind(line.slice(after + 1));
-					if (tk === "block") blockScalarIndent = keyIndent;
-					else if (tk === "pending") pendingValueIndent = keyIndent;
-					else if (tk === '"' || tk === "'") openQuote = tk;
+				if (flowDepth > 0) applyFlow(scanYamlFlow(line, close, flowDepth, false, true), line, flowKeyIndent);
+				else if (keyIndent !== undefined && isYamlColon(line, after)) {
+					applyKind(yamlTailKind(line.slice(after + 1)), line, keyIndent);
 				}
 			}
+		} else if (flowDepth > 0) {
+			applyFlow(scanYamlFlow(line, 0, flowDepth, flowNodeStart), line, flowKeyIndent);
 		} else if (
 			(blockScalarIndent !== undefined && (isBlank || leadingSpaces > blockScalarIndent)) ||
 			(pendingValueIndent !== undefined && (isBlank || line.trimStart().startsWith("#")))
@@ -777,11 +823,11 @@ function unterminatedHeaderSlice(body: string): { slice: string; exhausted: bool
 		} else {
 			blockScalarIndent = undefined;
 			if (pendingValueIndent !== undefined) {
-				const pk = !clipped && leadingSpaces > pendingValueIndent ? yamlTailKind(line) : "value";
-				if (pk === "block") blockScalarIndent = pendingValueIndent;
-				else if (pk === '"' || pk === "'") openQuote = pk;
+				const pvIndent = pendingValueIndent;
+				const pk = !clipped && leadingSpaces > pvIndent ? yamlTailKind(line) : "value";
 				if (pk !== "pending") pendingValueIndent = undefined;
 				if (pk !== "value") {
+					applyKind(pk, line, pvIndent);
 					sawBlank = false;
 					kept.push(line);
 					continue;
@@ -793,12 +839,7 @@ function unterminatedHeaderSlice(body: string): { slice: string; exhausted: bool
 				bounded = true;
 				break;
 			}
-			if (kind === "block") blockScalarIndent = leadingSpaces;
-			else if (kind === "pending") pendingValueIndent = leadingSpaces;
-			else if (kind === '"' || kind === "'" || kind === 'k"' || kind === "k'") {
-				openQuote = kind.at(-1) as '"' | "'";
-				openQuoteKeyIndent = kind.startsWith("k") ? leadingSpaces : undefined;
-			}
+			applyKind(kind, line, leadingSpaces);
 		}
 		sawBlank = isBlank;
 		kept.push(line);
@@ -847,29 +888,18 @@ export function splitRuleFrontmatter(text: string): {
 export function matchesFileScope(scope: readonly string[] | undefined, normFile: string): boolean {
 	if (isAllScope(scope)) return true;
 	const file = normalizeFileForMatch(normFile);
+	const isWin = process.platform === "win32";
 	return scope!.some((raw) => {
 		const pattern = normalizeScopePattern(raw);
-		if (process.platform !== "win32") {
-			const sentinel = pickUnusedChar(`${file}${pattern}`, "\uE000");
-			const maskedFile = file.replaceAll("\\", sentinel);
-			const maskedPattern = pattern.replaceAll("\\\\", sentinel);
-			if (maskedPattern.endsWith("/**") && !GLOB_CHAR_RE.test(maskedPattern.slice(0, -3))) {
-				const base = maskedPattern.slice(0, -3);
-				return maskedFile === base || maskedFile.startsWith(`${base}/`);
-			}
-			if (!GLOB_CHAR_RE.test(maskedPattern)) {
-				const literal = maskedPattern.replace(/\\(.)/g, "$1");
-				return maskedFile === literal || maskedFile.startsWith(`${literal}/`);
-			}
-			return minimatch(maskedFile, maskedPattern, { dot: true });
+		const sentinel = isWin ? "" : pickUnusedChar(`${file}${pattern}`, "\uE000");
+		const f = isWin ? file : file.replaceAll("\\", sentinel);
+		const p = isWin ? pattern : pattern.replaceAll("\\\\", sentinel);
+		const base = p.endsWith("/**") ? p.slice(0, -3) : p;
+		if (!GLOB_CHAR_RE.test(base)) {
+			const lit = isWin || p !== base ? base : base.replace(/\\(.)/g, "$1");
+			return f === lit || f.startsWith(`${lit}/`);
 		}
-		if (pattern.endsWith("/**") && !GLOB_CHAR_RE.test(pattern.slice(0, -3))) {
-			const base = pattern.slice(0, -3);
-			return file === base || file.startsWith(`${base}/`);
-		}
-		return !GLOB_CHAR_RE.test(pattern)
-			? file === pattern || file.startsWith(`${pattern}/`)
-			: minimatch(file, pattern, { dot: true });
+		return minimatch(f, p, { dot: true });
 	});
 }
 
@@ -912,41 +942,23 @@ function deliveredCompleteSections(origSecs: readonly DiffSection[], bounded: st
 const artifactPath = (r: Record<string, unknown>) =>
 	typeof r.path === "string" ? r.path : typeof r.uri === "string" ? r.uri : undefined;
 
+const allStr = (v: unknown, ok: (s: string) => boolean) =>
+	Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "string" && ok(x));
+
 const filterScopedRecords = (
 	list: unknown,
 	inScope: (p: string) => boolean,
 	inScopeIds: ReadonlySet<string>,
 ): unknown[] | undefined => {
 	if (!Array.isArray(list)) return undefined;
-	const kept: unknown[] = [];
-	for (const e of list) {
-		if (!e || typeof e !== "object" || Array.isArray(e)) continue;
+	const kept = list.filter((e) => {
+		if (!e || typeof e !== "object" || Array.isArray(e)) return false;
 		const item = e as Record<string, unknown>;
-		let hasAssoc = false;
-		if ("path" in item) {
-			hasAssoc = true;
-			if (typeof item.path !== "string" || !inScope(item.path)) continue;
-		}
-		if ("paths" in item) {
-			hasAssoc = true;
-			if (
-				!Array.isArray(item.paths) ||
-				item.paths.length === 0 ||
-				!item.paths.every((p) => typeof p === "string" && inScope(p))
-			)
-				continue;
-		}
-		if ("artifactIds" in item) {
-			hasAssoc = true;
-			if (
-				!Array.isArray(item.artifactIds) ||
-				item.artifactIds.length === 0 ||
-				!item.artifactIds.every((id) => typeof id === "string" && inScopeIds.has(id))
-			)
-				continue;
-		}
-		if (hasAssoc) kept.push(item);
-	}
+		const okPath = !("path" in item) || (typeof item.path === "string" && inScope(item.path));
+		const okPaths = !("paths" in item) || allStr(item.paths, inScope);
+		const okIds = !("artifactIds" in item) || allStr(item.artifactIds, (id) => inScopeIds.has(id));
+		return okPath && okPaths && okIds && ("path" in item || "paths" in item || "artifactIds" in item);
+	});
 	return kept.length ? kept : undefined;
 };
 
@@ -975,19 +987,15 @@ export function scopeChangeEvidence(
 	const rel = (p: string) => toProjectRelativePath(p, cwd);
 	const inScope = (p: string) => matchesFileScope(scope, rel(p));
 	const hasAllScoped = (covered: ReadonlySet<string>) => scopedFiles.every((f) => covered.has(f));
-	const filterEnt = (list: unknown) =>
-		Array.isArray(list) ? list.filter((e) => typeof e?.path === "string" && inScope(e.path)) : undefined;
 	const filterContentEntries = (list: unknown) =>
 		Array.isArray(list)
 			? list.filter((e) => typeof e?.path === "string" && typeof e?.content === "string" && inScope(e.path))
 			: undefined;
-	const filterMap = (obj: unknown, requireString = false) =>
+	const filterMap = (obj: unknown) =>
 		Object.fromEntries(
-			Object.entries(obj as Record<string, unknown>).filter(
-				([k, v]) => inScope(k) && (!requireString || typeof v === "string"),
-			),
+			Object.entries(obj as Record<string, unknown>).filter(([k, v]) => inScope(k) && typeof v === "string"),
 		);
-	const scopedContents = ctx?.fileContents ? (filterMap(ctx.fileContents, true) as Record<string, string>) : undefined;
+	const scopedContents = ctx?.fileContents ? (filterMap(ctx.fileContents) as Record<string, string>) : undefined;
 	const applyScopedContents = (target: Record<string, unknown>, created: boolean) => {
 		Object.assign(target, boundedChange(undefined, scopedContents!, created));
 		if (ctx?.truncatedFiles?.some(inScope)) target.truncated = true;
@@ -995,24 +1003,20 @@ export function scopeChangeEvidence(
 	const parseDiff = (raw: string) =>
 		raw === ctx?.diffContent && ctx?.parsedDiff ? ctx.parsedDiff : splitUnifiedDiffSections(raw, cwd);
 	const missingScoped = ctx?.missingFiles ? scopedFiles.filter((f) => ctx.missingFiles!.has(f)) : [];
-	const coverDiff = (
-		covered: Set<string>,
-		secs?: readonly DiffSection[],
-		origSecs: readonly DiffSection[] | undefined = secs,
-	) => {
+	const coverDiff = (covered: Set<string>, secs?: readonly DiffSection[], origSecs = secs) => {
 		if (!secs?.length || secs.some((s) => s.invalid)) return;
 		if (secs.some((s) => s.path)) {
-			const origCount = new Map<string, number>();
+			const [origCount, deliveredCount] = [new Map<string, number>(), new Map<string, number>()];
 			for (const s of origSecs ?? secs) if (s.path) origCount.set(s.path, (origCount.get(s.path) ?? 0) + 1);
-			const deliveredCount = new Map<string, number>();
 			for (const s of secs)
 				if (s.path && s.complete) deliveredCount.set(s.path, (deliveredCount.get(s.path) ?? 0) + 1);
-			for (const [p, count] of deliveredCount) {
-				if (count > 0 && count === origCount.get(p)) covered.add(p);
-			}
-		} else if (allFiles.length === 1 && secs.every((s) => s.complete)) {
-			if (!origSecs || secs.length === origSecs.length) covered.add(allFiles[0]!);
-		}
+			for (const [p, n] of deliveredCount) if (n > 0 && n === origCount.get(p)) covered.add(p);
+		} else if (
+			allFiles.length === 1 &&
+			secs.every((s) => s.complete) &&
+			(!origSecs || secs.length === origSecs.length)
+		)
+			covered.add(allFiles[0]!);
 	};
 	const missingBlocked = (secs?: readonly DiffSection[]) =>
 		missingScoped.length > 0 &&
@@ -1048,15 +1052,15 @@ export function scopeChangeEvidence(
 	}
 	if (!change || typeof change !== "object" || Array.isArray(change)) return fallbackContents();
 	const rec = change as Record<string, unknown>;
-	const recEntries = Object.entries(rec);
+	const scopedRecEntries = Object.entries(rec);
 	const allRelSet = new Set(allFiles.map(rel));
 	if (
-		recEntries.length > 0 &&
-		recEntries.every(([, v]) => typeof v === "string") &&
-		recEntries.some(([k]) => allRelSet.has(rel(k)))
+		scopedRecEntries.length &&
+		scopedRecEntries.every(([, v]) => typeof v === "string") &&
+		scopedRecEntries.some(([k]) => allRelSet.has(rel(k)))
 	) {
 		if (missingScoped.length) return unpart;
-		const scopedMap = filterMap(rec, true) as Record<string, string>;
+		const scopedMap = filterMap(rec) as Record<string, string>;
 		const mapCovered = new Set<string>([...deletedScoped, ...Object.keys(scopedMap).map(rel)]);
 		if ((!nonEmpty(scopedMap) && !deletedScoped.length) || !hasAllScoped(mapCovered)) return unpart;
 		if (nonEmpty(scopedMap)) Object.assign(out, boundedChange(undefined, scopedMap, ctx?.toolName === "write"));
@@ -1100,7 +1104,7 @@ export function scopeChangeEvidence(
 				k === "ownedPaths" && Array.isArray(v)
 					? v.filter((p) => typeof p === "string" && inScope(p))
 					: k === "ownedDigests" && Array.isArray(v)
-						? filterEnt(v)
+						? v.filter((e) => typeof e?.path === "string" && inScope(e.path))
 						: v,
 			]),
 		);
@@ -1108,8 +1112,7 @@ export function scopeChangeEvidence(
 	const hasAfter = Array.isArray(rec.filesAfterChange),
 		hasCreated = Array.isArray(rec.createdFiles),
 		hasPatch = typeof rec.patch === "string";
-	let patchSecs: readonly DiffSection[] | undefined;
-	let deliveredPatchSecs: readonly DiffSection[] | undefined;
+	let patchSecs: readonly DiffSection[] | undefined, deliveredPatchSecs: readonly DiffSection[] | undefined;
 	let patchClipped = false;
 	if (hasPatch || (ctx?.diffContent !== undefined && !hasAfter && !hasCreated)) {
 		patchSecs = parseDiff(ctx?.diffContent ?? (rec.patch as string));
@@ -1130,7 +1133,7 @@ export function scopeChangeEvidence(
 		}
 	}
 	if (rec.fileContents && typeof rec.fileContents === "object" && !Array.isArray(rec.fileContents)) {
-		const filtered = filterMap(rec.fileContents, true);
+		const filtered = filterMap(rec.fileContents);
 		if (nonEmpty(filtered)) out.fileContents = filtered;
 	}
 	if (Array.isArray(rec.paths)) out.paths = rec.paths.filter((p) => typeof p === "string" && inScope(p));
@@ -1139,20 +1142,17 @@ export function scopeChangeEvidence(
 		!nonEmpty(out.createdFiles) &&
 		typeof out.patch !== "string" &&
 		nonEmpty(scopedContents)
-	) {
+	)
 		applyScopedContents(out, ctx?.toolName === "write");
-	}
 	const markCovered = (list: unknown, covered: Set<string>) => {
 		if (!Array.isArray(list)) return;
 		for (const e of list) {
 			if (!e || typeof e !== "object") continue;
-			const item = e as Record<string, unknown>;
-			if (typeof item.path === "string") covered.add(rel(item.path));
-			if (Array.isArray(item.paths)) {
-				for (const p of item.paths) if (typeof p === "string") covered.add(rel(p));
-			}
-			if (Array.isArray(item.artifactIds)) {
-				for (const id of item.artifactIds) {
+			const { path, paths, artifactIds } = e as Record<string, unknown>;
+			if (typeof path === "string") covered.add(rel(path));
+			if (Array.isArray(paths)) for (const p of paths) if (typeof p === "string") covered.add(rel(p));
+			if (Array.isArray(artifactIds)) {
+				for (const id of artifactIds) {
 					const ap = typeof id === "string" ? inScopeIdPaths.get(id) : undefined;
 					if (ap) covered.add(ap);
 				}
@@ -1161,13 +1161,11 @@ export function scopeChangeEvidence(
 	};
 	const covered = new Set<string>(deletedScoped);
 	if (deletedScoped.length) out.deletedFiles = deletedScoped;
-	markCovered(out.filesAfterChange, covered);
-	markCovered(out.createdFiles, covered);
+	for (const k of ["filesAfterChange", "createdFiles", "acceptanceEvidence", "verificationMatrix"] as const)
+		markCovered(out[k], covered);
 	if (out.fileContents && typeof out.fileContents === "object")
 		for (const k of Object.keys(out.fileContents as Record<string, unknown>)) covered.add(rel(k));
 	if (typeof out.patch === "string") coverDiff(covered, deliveredPatchSecs, patchSecs);
-	markCovered(out.acceptanceEvidence, covered);
-	if (Array.isArray(out.verificationMatrix)) markCovered(out.verificationMatrix, covered);
 	if (patchClipped && !hasAllScoped(covered) && nonEmpty(scopedContents)) {
 		const contentCovered = new Set<string>([...deletedScoped, ...Object.keys(scopedContents!).map(rel)]);
 		if (!missingScoped.length && hasAllScoped(contentCovered)) {
@@ -1184,13 +1182,7 @@ export function scopeChangeEvidence(
 	if (missingBlocked(typeof out.patch === "string" ? deliveredPatchSecs : undefined)) return unpart;
 	const hasConcrete =
 		typeof out.patch === "string" ||
-		[
-			"filesAfterChange",
-			"createdFiles",
-			"fileContents",
-			"acceptanceEvidence",
-			"verificationMatrix",
-			"deletedFiles",
-		].some((k) => nonEmpty(out[k]));
+		["filesAfterChange", "createdFiles", "fileContents"].some((k) => nonEmpty(out[k])) ||
+		["acceptanceEvidence", "verificationMatrix", "deletedFiles"].some((k) => nonEmpty(out[k]));
 	return hasConcrete && hasAllScoped(covered) ? { value: out } : unpart;
 }

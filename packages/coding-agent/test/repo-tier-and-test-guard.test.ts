@@ -1686,4 +1686,149 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			expect(classify(command), command).toEqual([]);
 		}
 	});
+
+	it("blocks Round 22 shell policy gaps (Codex R21 #7, #8) without benign false positives", () => {
+		const repoCwd = process.cwd();
+		const classify = (command: string, effectiveCwd = repoCwd) =>
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command },
+				cwd: effectiveCwd,
+				scopeCwd: effectiveCwd,
+				repoTier: "personal",
+			});
+		const classes = (command: string, effectiveCwd = repoCwd) =>
+			classify(command, effectiveCwd).map((op) => op.class);
+
+		// #7A: Assigning parameter expansions & arithmetic mutations
+		for (const command of [
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'unset F; echo "${F:=--force}"; git push $F origin main',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'unset F; echo "${F=--force}"; git push $F origin main',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'unset F; echo "${A:-${F:=--force}}"; git push $F origin main',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'unset F; X="${F:=--force}"; git push $F origin main',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'unset F; git push "${F:=--force}" "$F" origin main',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'unset F; echo "${F:=--force}" "$(git push $F origin main)"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'unset F; for x in "${F:=--force}"; do :; done; git push $F origin main',
+		]) {
+			expect(classes(command), command).toContain("git.publish");
+		}
+		for (const command of [
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'unset F; F2="${F:=/home/me/data}" sh -c \'rm -f "$F"\'',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'declare -n R=X; X=/tmp/safe; echo "${R:=/home/me/data}"; rm -f "$X"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'unset F; echo hi > "${F:=/home/me/data}"; rm -f "$F"',
+		]) {
+			expect(classes(command), command).toContain("destructive.fs");
+		}
+		for (const command of [
+			"GIT_CONFIG_COUNT=0; echo $((GIT_CONFIG_COUNT = 1)); GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+			"GIT_CONFIG_COUNT=0; echo $((GIT_CONFIG_COUNT++)); GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+
+		// #7B: Subscripted assignments, arithmetic commands, and var-mutating builtins
+		for (const command of [
+			'X=/tmp/safe; declare -a X[0]=/home/me/data; rm -f "$X"',
+			'X=/tmp/safe; X[0]=/home/me/data; rm -f "$X"',
+			'X=/tmp/safe; X[0]+=/home/me/data; rm -f "$X"',
+			'X=/tmp/safe; declare -n R=X; R[0]=/home/me/data; rm -f "$X"',
+			'X=/tmp/safe; X=( /home/me/data ); rm -f "$X"',
+			"X=/tmp/safe; let 'X=1'; rm -f \"$X\"",
+			'X=/tmp/safe; mapfile -t X <<< /home/me/data; rm -f "$X"',
+		]) {
+			expect(classes(command), command).toContain("destructive.fs");
+		}
+		for (const command of [
+			"GIT_CONFIG_COUNT=0; (( GIT_CONFIG_COUNT = 1 )); GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+			"GIT_CONFIG_COUNT=0; let 'GIT_CONFIG_COUNT=1'; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+
+		// #7 benign
+		for (const command of [
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'unset F; echo "${F:---force}"; git push $F origin main',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			"F=/tmp/safe; echo '${F:=/home/me/data}'; rm -f \"$F\"",
+			'F=/tmp/safe; echo $((F == 1)); rm -f "$F"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'F=/tmp/safe; echo $((1 + ${X:--1})); rm -f "$F"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'F=/tmp/safe; echo "$(echo "${F:=/home/me/data}")"; rm -f "$F"',
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+
+		// #8A: Poison var map shadowing
+		for (const command of [
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'export X=/tmp/safe; env -u "$(printf X)" bash -c \'rm -f "${X:-/home/me/data}"\'',
+			"X=/tmp/safe; declare -n R=$UNKNOWN; R=/home/me/data B=$X sh -c 'rm -f \"$B\"'",
+		]) {
+			expect(classes(command), command).toContain("destructive.fs");
+		}
+		expect(
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			classify('export X=/tmp/safe; env -u "$(printf X)" X=/tmp/safe bash -c \'rm -f "${X:-/home/me/data}"\''),
+		).toEqual([]);
+
+		// #8B: Child shell startup options, SHELLOPTS, and BASH_ENV
+		for (const command of [
+			"bash -ac 'unset GIT_CONFIG_COUNT; GIT_CONFIG_COUNT=1; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x'",
+			"BASH_ENV=/tmp/hook.sh bash -c 'true'",
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+		for (const command of [
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			"sh -ac 'X=/home/me/data; sh -c '\\''rm -f \"${X:-/tmp/safe}\"'\\'''",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			"bash -o allexport -c 'X=/home/me/data; sh -c '\\''rm -f \"${X:-/tmp/safe}\"'\\'''",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			"SHELLOPTS=allexport bash -c 'X=/home/me/data; sh -c '\\''rm -f \"${X:-/tmp/safe}\"'\\'''",
+		]) {
+			expect(classes(command), command).toContain("destructive.fs");
+		}
+		expect(classes("bash -O extglob -c 'git push --force origin main'")).toContain("git.publish");
+		for (const command of [
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			"bash -ac 'X=/tmp/safe; sh -c '\\''rm -f \"${X:-/home/me/data}\"'\\'''",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			"SHELLOPTS=allexport bash +a -c 'X=/home/me/data; sh -c '\\''rm -f \"${X:-/tmp/safe}\"'\\'''",
+			"ENV=prod sh -c 'echo hi'",
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+
+		// #8B: physical option (-P / -o physical) with symlink
+		const linkHost = mkdtempSync(join(repoCwd, ".pi-tier1-r22-link-"));
+		const extHost = mkdtempSync(join(homedir(), ".pi-tier1-r22-ext-"));
+		const repoLink = join(linkHost, "ext");
+		try {
+			symlinkSync(extHost, repoLink, "dir");
+			for (const command of [
+				`bash -Pc 'cd ${repoLink.replace(/\\/g, "/")}/.. && rm foo'`,
+				`bash -o physical -c 'cd ${repoLink.replace(/\\/g, "/")}/.. && rm foo'`,
+			]) {
+				expect(classes(command), command).toContain("destructive.fs");
+			}
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException).code;
+			if (code !== "EPERM" && code !== "EACCES") throw err;
+		} finally {
+			rmSync(linkHost, { recursive: true, force: true });
+			rmSync(extHost, { recursive: true, force: true });
+		}
+	});
 });

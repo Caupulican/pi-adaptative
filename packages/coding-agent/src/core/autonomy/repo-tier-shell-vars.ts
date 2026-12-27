@@ -57,10 +57,18 @@ export interface ExpandedShellArg {
 }
 export interface ShellPrefixAssignment {
 	readonly name: string;
+	readonly subscript?: string;
 	readonly rawValue?: string;
+	readonly rawToken?: ShellToken;
 	readonly value: string;
 	readonly quotedValue: boolean;
 	readonly append?: boolean;
+}
+export interface ParsedPrefixAssign {
+	readonly name: string;
+	readonly subscript?: string;
+	readonly append: boolean;
+	readonly value: string;
 }
 interface ExpansionPart {
 	text: string;
@@ -100,6 +108,15 @@ export function resolveNamerefTarget(
 		seen.add(cur);
 		[cur, isRef] = [ref, true];
 	}
+}
+
+export function poisonVarMap(vars: ShellVarMap, touched?: Set<string>): void {
+	for (const k of vars.keys()) {
+		vars.set(k, unknownBinding("unknown"));
+		touched?.add(k);
+	}
+	vars.set("*", unknownBinding("unknown"));
+	touched?.add("*");
 }
 
 export function lookupShellVarBinding(
@@ -495,19 +512,65 @@ export function expandCallerPosixWords(
 	tokens: readonly (ShellToken | string)[],
 	vars: ReadonlyShellVarMap,
 	envCleared = false,
+	onTokenExpanded?: (token: ShellToken | string) => boolean | undefined,
 ): ExpandedShellArg[] {
-	const ifs = resolveIfsValue(vars, envCleared);
+	let ifs = resolveIfsValue(vars, envCleared);
 	const out: ExpandedShellArg[] = [];
 	for (const token of tokens) {
 		const raw = typeof token === "string" ? undefined : token.raw;
 		if (typeof token !== "string" && raw !== undefined && !/[$`]/.test(raw)) {
 			out.push({ value: token.value, unresolved: false, expanded: false, maySplit: false, raw });
-			continue;
+		} else {
+			const exp = expandPosixShellWord(token, vars, { substituteUnresolved: true, envCleared, collectParts: true });
+			out.push(...splitWordPartsByIfs(exp.parts ?? [], ifs, exp.expanded, raw));
 		}
-		const exp = expandPosixShellWord(token, vars, { substituteUnresolved: true, envCleared, collectParts: true });
-		out.push(...splitWordPartsByIfs(exp.parts ?? [], ifs, exp.expanded, raw));
+		if (onTokenExpanded?.(token)) ifs = resolveIfsValue(vars, envCleared);
 	}
 	return out;
+}
+
+export function parseShellPrefixAssign(src: string): ParsedPrefixAssign | undefined {
+	const m = SHELL_PREFIX_ASSIGN_RE.exec(src);
+	if (m) return { name: m[1]!, append: m[2] === "+", value: m[3]! };
+	const subStart = /^([A-Za-z_][A-Za-z0-9_]*)\[/u.exec(src);
+	if (!subStart) return undefined;
+	const name = subStart[1]!;
+	let [depth, quote, inDollarSingle, dollar] = [1, "" as "" | "'" | '"', false, false];
+	let i = name.length + 1;
+	for (; i < src.length && depth > 0; i++) {
+		const ch = src[i]!;
+		if (quote === "'") {
+			if (inDollarSingle && ch === "\\" && i + 1 < src.length) i++;
+			else if (ch === "'") [quote, inDollarSingle] = ["", false];
+			continue;
+		}
+		if (ch === "\\" && i + 1 < src.length) {
+			dollar = false;
+			i++;
+			continue;
+		}
+		if (quote === '"') {
+			if (ch === '"') quote = "";
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			inDollarSingle = ch === "'" && dollar;
+			quote = ch;
+			dollar = false;
+		} else if (ch === "[") {
+			dollar = false;
+			depth++;
+		} else if (ch === "]") {
+			dollar = false;
+			if (--depth === 0) break;
+		} else dollar = ch === "$";
+	}
+	if (depth !== 0) return undefined;
+	const subscript = src.slice(name.length + 1, i);
+	const after = src[i + 1];
+	if (after === "=") return { name, subscript, append: false, value: src.slice(i + 2) };
+	if (after === "+" && src[i + 2] === "=") return { name, subscript, append: true, value: src.slice(i + 3) };
+	return undefined;
 }
 
 export function splitShellPrefixTokens(words: readonly (ShellToken | string)[]): {
@@ -520,18 +583,21 @@ export function splitShellPrefixTokens(words: readonly (ShellToken | string)[]):
 		const word = words[i]!;
 		const val = typeof word === "string" ? word : word.value;
 		const raw = typeof word === "string" ? undefined : word.raw;
-		const assign = SHELL_PREFIX_ASSIGN_RE.exec(raw !== undefined ? stripPosixLineContinuations(raw) : val);
+		const assign = parseShellPrefixAssign(raw !== undefined ? stripPosixLineContinuations(raw) : val);
 		if (!assign) break;
-		const valAssign = SHELL_PREFIX_ASSIGN_RE.exec(val);
-		const [name, append, rawValue] = [assign[1]!, assign[2] === "+", assign[3]!];
+		const valAssign = parseShellPrefixAssign(val);
 		const quotedValue =
-			raw !== undefined ? /['"\\]/.test(rawValue) && (typeof word === "string" || !word.expansions?.length) : false;
+			raw !== undefined
+				? /['"\\]/.test(assign.value) && (typeof word === "string" || !word.expansions?.length)
+				: false;
 		prefix.push({
-			name,
-			...(raw !== undefined ? { rawValue } : {}),
-			value: valAssign ? valAssign[3]! : rawValue,
+			name: assign.name,
+			...(assign.subscript !== undefined ? { subscript: assign.subscript } : {}),
+			...(raw !== undefined ? { rawValue: assign.value } : {}),
+			...(typeof word !== "string" ? { rawToken: word } : {}),
+			value: valAssign ? valAssign.value : assign.value,
 			quotedValue,
-			...(append ? { append: true } : {}),
+			...(assign.append ? { append: true } : {}),
 		});
 	}
 	return { prefix, seg: words.slice(i) };
@@ -554,12 +620,12 @@ export function applyShellAssignment(
 	append = false,
 	readVars: ReadonlyShellVarMap = state.vars,
 	explicitExport?: boolean,
+	isSubscript = false,
 ): void {
 	const ref = resolveNamerefTarget(state.namerefs, name);
 	if (ref.poisonAll) {
-		state.vars.set("*", unknownBinding("unknown"));
-		for (const k of state.vars.keys()) [state.vars.set(k, unknownBinding("unknown")), touched?.add(k)];
-		return void touched?.add("*");
+		poisonVarMap(state.vars, touched);
+		return;
 	}
 	if (ref.isRef) {
 		state.vars.set(name, unknownBinding("unknown"));
@@ -580,7 +646,7 @@ export function applyShellAssignment(
 					: prev?.exported === false || state.envCleared
 						? false
 						: "unknown";
-	if (state.transformed?.has(name) || state.transformed?.has("*"))
+	if (isSubscript || state.transformed?.has(name) || state.transformed?.has("*"))
 		return void state.vars.set(name, unknownBinding(nextExported));
 	const commit = (val: string) => {
 		if (!append) return void state.vars.set(name, setBinding(val, nextExported));
@@ -646,9 +712,10 @@ export function buildCommandEnvVars(
 			p.append,
 			readVars,
 			true,
+			Boolean(p.subscript),
 		);
 		const nextVal = cmdVars.get(p.name);
-		if (ref.poisonAll) readVars.set("*", unknownBinding("unknown"));
+		if (ref.poisonAll) poisonVarMap(readVars);
 		else if (ref.isRef) readVars.set(ref.target, unknownBinding("unknown"));
 		readVars.set(
 			p.name,
@@ -754,42 +821,6 @@ export function peelInProcessBuiltinWrappers(args: readonly ExpandedShellArg[]):
 	return { kind: "unresolved", reason: "nested in-process wrapper depth exceeded" };
 }
 
-function splitEnvSplitString(raw: string): string[] | undefined {
-	const words: string[] = [];
-	let [word, hasWord, quote] = ["", false, "" as "" | "'" | '"'];
-	for (let i = 0; i < raw.length; i++) {
-		const ch = raw[i]!;
-		if (quote === "'") {
-			if (ch === "'") quote = "";
-			else if (ch === "\\" && (raw[i + 1] === "'" || raw[i + 1] === "\\")) word += raw[++i]!;
-			else if (ch === "\\") return undefined;
-			else word += ch;
-		} else if (quote === '"') {
-			if (ch === '"') quote = "";
-			else if (ch === "$") return undefined;
-			else if (ch === "\\") {
-				const n = raw[++i];
-				if (n === "_") word += " ";
-				else if (n === '"' || n === "\\" || n === "#" || n === " ") word += n;
-				else return undefined;
-			} else word += ch;
-		} else if (/\s/.test(ch)) {
-			if (hasWord) words.push(word);
-			[word, hasWord] = ["", false];
-		} else if (ch === "'" || ch === '"') [quote, hasWord] = [ch, true];
-		else if (ch === "$" || ch === "#") return undefined;
-		else if (ch === "\\") {
-			const n = raw[++i];
-			if (n === "_") {
-				if (hasWord) words.push(word);
-				[word, hasWord] = ["", false];
-			} else if (n === "'" || n === '"' || n === "\\" || n === "#" || n === " ") [word, hasWord] = [word + n, true];
-			else return undefined;
-		} else [word, hasWord] = [word + ch, true];
-	}
-	return quote ? undefined : hasWord ? [...words, word] : words;
-}
-
 export function resolveEnvDir(curCwd: string, raw: string | undefined): string {
 	if (!raw || /[$`\0]/.test(raw)) return UNKNOWN_CWD;
 	const rawExp = expandTildeRaw(raw);
@@ -877,103 +908,6 @@ export function applyDirectoryChange(
 		(curCwd === UNKNOWN_CWD && !isFullyAbsolutePath(rawTarget))
 		? UNKNOWN_CWD
 		: nodePath.resolve(curCwd === UNKNOWN_CWD ? "/" : curCwd, rawTarget);
-}
-
-export type PeeledEnv =
-	| { argv: ExpandedShellArg[]; vars: ShellVarMap; cwd: string; envCleared: boolean }
-	| { unreadable: true };
-
-export function peelEnvPrefix(
-	args: readonly ExpandedShellArg[],
-	baseVars: ReadonlyShellVarMap,
-	baseCwd: string,
-	baseCleared = false,
-): PeeledEnv | undefined {
-	let [cur, vars, cwd, cleared, splitCount] = [
-		[...args],
-		undefined as ShellVarMap | undefined,
-		baseCwd,
-		baseCleared,
-		0,
-	];
-	while (cur.length > 0 && !cur[0]!.unresolved && commandBasename(cur[0]!.value) === "env") {
-		const next: ShellVarMap = new Map(vars ?? baseVars);
-		let [nextCwd, nextCleared, i, optsDone] = [cwd, cleared, 1, false];
-		for (; i < cur.length; i++) {
-			const arg = cur[i]!;
-			const a = arg.value;
-			if (!optsDone) {
-				if (arg.unresolved) return { unreadable: true };
-				if (a === "--") optsDone = true;
-				else if (a === "-" || a === "-i" || a === "--ignore-environment") [nextCleared] = [true, next.clear()];
-				else if (a === "-C" || a === "--chdir" || a.startsWith("--chdir=")) {
-					const valArg = a.startsWith("--chdir=") ? { ...arg, value: a.slice(8) } : cur[++i];
-					if (valArg?.maySplit) return { unreadable: true };
-					nextCwd = !valArg || valArg.unresolved ? UNKNOWN_CWD : resolveEnvDir(nextCwd, valArg.value);
-				} else if (a === "-u" || a === "--unset" || a.startsWith("--unset=")) {
-					const valArg = a.startsWith("--unset=") ? { ...arg, value: a.slice(8) } : cur[++i];
-					if (valArg?.maySplit) return { unreadable: true };
-					if (!valArg || valArg.unresolved) next.set("*", unknownBinding("unknown"));
-					else next.set(valArg.value, unsetBinding(false));
-				} else if (a === "-S" || a === "--split-string" || a.startsWith("-S") || a.startsWith("--split-string=")) {
-					if (++splitCount > 4) return { unreadable: true };
-					const separate = a === "-S" || a === "--split-string";
-					const valArg = separate ? cur[i + 1] : { ...arg, value: a.startsWith("-S") ? a.slice(2) : a.slice(15) };
-					const splitWords = !valArg || valArg.unresolved ? undefined : splitEnvSplitString(valArg.value);
-					if (!splitWords) return { unreadable: true };
-					cur = [...cur.slice(0, i), ...splitWords.map(toExpandedArg), ...cur.slice(i + (separate ? 2 : 1))];
-					i--;
-				} else if (a.startsWith("-")) return { unreadable: true };
-				else optsDone = true;
-				if (!optsDone || a === "--") continue;
-			}
-			const rawAssign =
-				arg.raw !== undefined ? SHELL_PREFIX_ASSIGN_RE.exec(stripPosixLineContinuations(arg.raw)) : null;
-			if (arg.unresolved) {
-				if (rawAssign && !arg.maySplit) next.set(rawAssign[1]!, unknownBinding(true));
-				else return { unreadable: true };
-				continue;
-			}
-			const eq = a.indexOf("=");
-			if (eq <= 0) break;
-			next.set(a.slice(0, eq), setBinding(a.slice(eq + 1), true));
-		}
-		if (i >= cur.length) return undefined;
-		[cur, vars, cwd, cleared] = [cur.slice(i), next, nextCwd, nextCleared];
-	}
-	return vars ? { argv: cur, vars, cwd, envCleared: cleared } : undefined;
-}
-
-export type InlineScriptResult =
-	| { script: string; shell: string; unresolved: boolean }
-	| { unresolved: true }
-	| undefined;
-
-export function posixShellInlineScript(args: readonly ExpandedShellArg[]): InlineScriptResult {
-	const shell = commandBasename(args[0]?.value ?? "");
-	if (args[0]?.unresolved || !/^(?:sh|bash|dash|ash|zsh|ksh|mksh)$/.test(shell)) return undefined;
-	let [sawC, optUnresolved, i] = [false, false, 1];
-	for (; i < args.length; i++) {
-		const a = args[i]!;
-		if (a.unresolved) {
-			optUnresolved = true;
-			if (sawC) break;
-			continue;
-		}
-		const v = a.value;
-		if (v === "--") {
-			i++;
-			break;
-		}
-		if (v === "-o" || v === "+o" || v === "--rcfile" || v === "--init-file") {
-			if (args[++i]?.unresolved) optUnresolved = true;
-		} else if (/^[-+][A-Za-z]+$/.test(v)) {
-			if (/^-[A-Za-z]*c[A-Za-z]*$/.test(v)) sawC = true;
-			else if (v === "-s") return optUnresolved ? { unresolved: true } : undefined;
-		} else if (!v.startsWith("--")) break;
-	}
-	if (!sawC) return optUnresolved ? { unresolved: true } : undefined;
-	return { script: args[i]?.value ?? "", shell, unresolved: optUnresolved || Boolean(args[i]?.unresolved) };
 }
 
 const isSafeUnresolvedGitConfig = (arg: ExpandedShellArg, inlinePrefixLen: number): boolean => {

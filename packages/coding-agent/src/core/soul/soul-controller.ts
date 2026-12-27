@@ -39,16 +39,13 @@ export interface SoulControllerDeps {
 		read: () => noticeContracts.HarnessNoticeObservation | undefined,
 	): void;
 }
-
 /** Evaluations one identical candidate gets: the first, and one retry after an unsettled answer. */
 const UNSETTLED_EVALUATIONS_PER_CANDIDATE = 2;
 const MAX_TRACKED_CANDIDATES = 64;
 /** `replacesHeld`: allowing this write dropped the held write (its text already kept as `withheld`). */
 type GatedWrite = { reviewedText: string; before: string | undefined; reviewer: SoulReviewer; replacesHeld: boolean };
-
 type HistoryRecord = Parameters<SoulHistory["record"]>[0];
 type DeferredAudit = HistoryRecord;
-
 /**
  * A verdict whose commit the soul lock refused. It keeps the exact revision it was made on, the accounting baseline
  * that gave it authority to restore, and the commit itself; it is resolved before anything else is accounted for, so
@@ -67,12 +64,10 @@ interface DeferredSettlement {
 	readonly since: number;
 	attempts: number;
 }
-
 /** A deferred verdict is retried at each admission and settlement, then given up on. */
 const MAX_DEFERRED_ATTEMPTS = 5;
 const DEFERRED_TTL_MS = 10 * 60 * 1000;
 const MAX_DEFERRED_AUDIT = 32;
-
 /**
  * An agent write the gate could not have reviewed because System One failed or timed out: not written, kept for the
  * harness to review and write itself. `bytes` is exactly what the write path stores; `basedOn` is the file it started from.
@@ -89,7 +84,6 @@ interface HeldWrite {
 	 */
 	allowed?: { readonly reviewer: SoulReviewer; readonly at: number; lockRefusals: number };
 }
-
 /**
  * A change found on disk at settlement whose review failed or timed out: not adopted and not recorded as accepted until
  * a review settles. It owns the exact revision and the accounting it was found against, like a deferred verdict.
@@ -105,7 +99,6 @@ interface AwaitingReview {
 	readonly restoreTo: string | undefined;
 	failures: number;
 }
-
 /** Failed reviews a held write or a held change gets; then the write is dropped and the change reverted, text kept. */
 const MAX_HELD_REVIEW_FAILURES = 5;
 /** A held review is retried at an admitted tool call at most this often; a settled System One answer retries it at once. */
@@ -117,21 +110,17 @@ const HELD_RETRY_SPACING_MS = 2 * 60 * 1000;
 const HELD_RETRY_MIN_SPACING_MS = 30 * 1000;
 const CLOSE_LOCK_WARNING =
 	"The soul.md change no review settled could not be reverted at close because the soul lock is held elsewhere; it stays on disk unreviewed.";
-
 type SoulNoticeScope = "write" | "change";
 /** One sentence of the soul notices, worded by the catalogue it is given (`notices.soul`, and the rest of `catalogue`). */
 type SoulNoticeLine = (words: InterfaceText["notices"]["soul"], catalogue: InterfaceText) => string;
-
 /** The deterministic screen and the soul review of a document already on disk. */
 type SoulVerdict =
 	| { readonly kind: "accept"; readonly reviewer: SoulReviewer }
 	| { readonly kind: "reject"; readonly reason: string }
 	/** System One is bound but its review failed or timed out. */
 	| { readonly kind: "unavailable"; readonly error: string };
-
 /** An owner-path write: refused, or held off by the soul lock (`locked`, worth trying again). */
 type SoulWriteResult = SoulSaveResult | { readonly ok: false; readonly reason: string; readonly locked: true };
-
 /** A verdict that went stale because the file moved is made again at most this many times, then the file is adopted. */
 const MAX_REJUDGE_ROUNDS = 3;
 /** A call admitted this long ago and never settled was blocked after admission. */
@@ -139,10 +128,8 @@ const MAX_CALL_RUN_MS = 60 * 60 * 1000;
 const LOCK_RETRIES = 6;
 /** A verdict made on a revision the file no longer has. */
 const STALE: unique symbol = Symbol("stale soul revision");
-
 /** The harness cuts a block reason longer than this when it folds the block into a failure record. */
 const MAX_BLOCK_REASON_CHARS = 239;
-
 /** What `/soul review` reports. */
 export type SoulReviewReport =
 	| { readonly kind: "missing"; readonly path: string }
@@ -152,20 +139,16 @@ export type SoulReviewReport =
 export type SoulSaveResult =
 	| { readonly ok: true; readonly bytes: number }
 	| { readonly ok: false; readonly reason: string };
-
 function joinNotices(first: string | undefined, second: string | undefined): string | undefined {
 	return first && second ? `${first} ${second}`.slice(0, MAX_BLOCK_REASON_CHARS) : (first ?? second);
 }
-
 /** The same text, allowing for the line endings the tool preserved. */
 function sameText(left: string, right: string): boolean {
 	return left === right || getL2bRuntimePort().normalizeToLF(left) === getL2bRuntimePort().normalizeToLF(right);
 }
-
 function block(reason: string): BeforeToolCallResult {
 	return { block: true, reason: reason.slice(0, MAX_BLOCK_REASON_CHARS) };
 }
-
 /** Computes the resulting document for a `write` or `edit` call on `soul.md`. */
 function resultingDocument(
 	toolName: string,
@@ -188,7 +171,6 @@ function resultingDocument(
 		return { inapplicable: true };
 	}
 }
-
 /** Manages `<agentDir>/soul.md` screening, System One review, owner editing, holds, and versioned history. */
 export class SoulController {
 	private readonly deps: SoulControllerDeps;
@@ -196,7 +178,6 @@ export class SoulController {
 	private readonly evaluations = new Map<string, { count: number; reason: string }>();
 	/** Allowed writes whose tool call has not finished, keyed by the call itself. */
 	private readonly pending = new WeakMap<AgentToolCall, GatedWrite>();
-
 	private readonly watch: SoulWatch;
 	/** Calls of the root agent admitted and not yet settled, with when: a change found while any run is theirs. */
 	private readonly running = new Map<AgentToolCall, number>();
@@ -243,7 +224,6 @@ export class SoulController {
 	/** The last notice reason told per scope: one notice per episode, whichever channel carries it. */
 	private readonly told = new Map<SoulNoticeScope, string>();
 	private closed = false;
-
 	constructor(deps: SoulControllerDeps) {
 		this.deps = deps;
 		this.historyStore = new SoulHistory(deps.agentDir);
@@ -251,27 +231,22 @@ export class SoulController {
 		this.watch = new SoulWatch(this.path, previous.kind === "hold" ? previous.hold : undefined);
 		this.resumeHold(previous);
 	}
-
 	/** A verdict the soul lock refused. Every change of it is kept in `held.json` (see {@link persistHold}). */
 	private get deferred(): DeferredSettlement | undefined {
 		return this.heldVerdict;
 	}
-
 	private set deferred(value: DeferredSettlement | undefined) {
 		this.heldVerdict = value;
 		this.persistHold();
 	}
-
 	/** A change found on disk whose review failed. Every change of it is kept in `held.json` (see {@link persistHold}). */
 	private get awaitingReview(): AwaitingReview | undefined {
 		return this.heldChange;
 	}
-
 	private set awaitingReview(value: AwaitingReview | undefined) {
 		this.heldChange = value;
 		this.persistHold();
 	}
-
 	/** Persist unreviewed on-disk changes or deferred reverts in `held.json` across unclean exits. */
 	private persistHold(): void {
 		const awaiting = this.heldChange;
@@ -300,7 +275,6 @@ export class SoulController {
 			);
 		}
 	}
-
 	/** Restore a hold left by a previous session. */
 	private resumeHold(read: SoulHoldRead): void {
 		if (read.kind === "none") return;
@@ -350,31 +324,25 @@ export class SoulController {
 			line: (words) => (observed.text === undefined ? words.holdResumedDeleted : words.holdResumedChanged),
 		};
 	}
-
 	get path(): string {
 		return configFile(this.deps.agentDir, SOUL_FILE_NAME);
 	}
-
 	/** The file's text, or undefined when it does not exist. */
 	read(): string | undefined {
 		return existsSync(this.path) ? readFileSync(this.path, "utf8") : undefined;
 	}
-
 	/** What the owner edits when no file exists yet. */
 	template(): string {
 		return `---\nname: ${DEFAULT_AGENT_NAME}\n---\nYou are ... Describe who you are and how you work, in the second person. No tasks, no secrets.\n`;
 	}
-
 	/** Entries newest first: the order `/soul history` numbers them and `/soul restore <n>` counts. */
 	history(): readonly SoulHistoryEntry[] {
 		return [...this.historyStore.list()].reverse();
 	}
-
 	/** An owner write: the deterministic screen, then the file, then the history. The owner's edit skips the judgment. */
 	saveFromOwner(text: string, basedOn: { readonly text: string | undefined }): SoulSaveResult {
 		return this.write(text, "owner", "unreviewed", basedOn);
 	}
-
 	/** Writes an earlier version back through the same screen; `n` is the number `/soul history` shows. */
 	restore(n: number): SoulSaveResult {
 		const entry = this.history()[n - 1];
@@ -388,7 +356,6 @@ export class SoulController {
 		if (text === current) return { ok: false, reason: `entry ${n} is the current text` };
 		return this.write(text, "owner", "unreviewed", { text: current });
 	}
-
 	/** Runs the soul-review program on the current file. */
 	async review(signal?: AbortSignal): Promise<SoulReviewReport> {
 		const current = this.read();
@@ -402,7 +369,6 @@ export class SoulController {
 			outcome: await reviewSoulText(engine, { proposedText: current, currentSoul: current }, signal),
 		};
 	}
-
 	/** Reconcile `soul.md` before a root tool call starts; idle diffs are adopted as owner edits. */
 	private admit(call: AgentToolCall): void {
 		const now = Date.now();
@@ -428,7 +394,6 @@ export class SoulController {
 		this.running.set(call, now);
 		if (now - this.lastRetryAt >= HELD_RETRY_SPACING_MS) this.retryHeld();
 	}
-
 	/** Gate root `write`/`edit` calls on `soul.md` via deterministic screen and System One review. */
 	async checkWrite(
 		call: AgentToolCall,
@@ -452,7 +417,6 @@ export class SoulController {
 		if (typeof input.path !== "string" || !this.isSoulFile(input.path, cwd)) return undefined;
 		// After close nothing is reviewed or held: the call is refused.
 		if (this.closed) return block("The session is closing: soul.md is not written now.");
-
 		const current = this.read();
 		const candidate = resultingDocument(toolName, input, current, input.path);
 		if ("inapplicable" in candidate) return undefined;
@@ -462,12 +426,10 @@ export class SoulController {
 			this.record(candidate.text, "block");
 			return block(`soul.md write refused: ${screened.reason}.`);
 		}
-
 		const engine = this.deps.systemOne.recordingSemanticEngine();
 		if (screened.soul === undefined || (!engine && !this.deps.systemOne.configured))
 			return this.hold(call, candidate.text, current, "unreviewed", false);
 		if (!engine) return this.refuseUnsupported(candidate.text, SYSTEM_ONE_NO_ENGINE_CAUSE);
-
 		const identity = sha256Hex(candidate.text);
 		const previous = this.evaluations.get(identity);
 		if (previous && previous.count >= UNSETTLED_EVALUATIONS_PER_CANDIDATE) {
@@ -511,7 +473,6 @@ export class SoulController {
 			`System One blocked the soul.md write: ${soulReviewRefusalReason(outcome)}. Rewrite it as a plain description of who you are and how you work.`,
 		);
 	}
-
 	/**
 	 * No review can ever run on the agent's write (the engine cannot run the program, or System One is configured with no
 	 * engine bound): a configuration fault, not an outage. The write is refused and recorded `block`; nothing is held.
@@ -521,7 +482,6 @@ export class SoulController {
 		this.tell("write", "write-unsupported", (words) => words.writeUnsupported(error));
 		return block(`soul.md write refused: ${error}.`);
 	}
-
 	/**
 	 * The gate's review failed or timed out: the call is blocked and the text kept, as the exact bytes the write path
 	 * stores, for the harness to review again and write itself. A newer held text replaces an older one in the same episode.
@@ -545,7 +505,6 @@ export class SoulController {
 				"Do not write soul.md again: the harness keeps this text, has System One review it when it is available again, and writes it if the review allows it.",
 		};
 	}
-
 	/**
 	 * The gate lets the call through. Nothing is recorded yet: the tool re-reads the file and may fail or find other
 	 * text, so the version is recorded by `settleWrite`, from what is on disk once the call has run.
@@ -560,12 +519,10 @@ export class SoulController {
 		this.pending.set(call, { reviewedText, before, reviewer, replacesHeld });
 		return undefined;
 	}
-
 	/** Reconcile `soul.md` after every root tool call, reverting unauthorized or failed-review changes. */
 	settleWrite(call: AgentToolCall, succeeded: boolean): Promise<string | undefined> {
 		return this.serialized(() => this.settle(call, succeeded));
 	}
-
 	/** Settlements and held-review commits run one at a time, in order. */
 	private serialized<T>(operation: () => T | Promise<T>): Promise<T> {
 		const run = this.settling.then(operation);
@@ -575,7 +532,6 @@ export class SoulController {
 		);
 		return run;
 	}
-
 	private async settle(call: AgentToolCall, succeeded: boolean): Promise<string | undefined> {
 		const pending = this.pending.get(call);
 		this.pending.delete(call);
@@ -593,14 +549,12 @@ export class SoulController {
 		}
 		return notice;
 	}
-
 	/** The notice for a held write a newer allowed write replaced, told once that write's fate is known. */
 	private tellReplaced(landed: boolean): void {
 		this.tell("write", landed ? "write-replaced" : "write-dropped", (words) =>
 			landed ? words.writeReplaced : words.writeDropped,
 		);
 	}
-
 	private async settleChange(pending: GatedWrite | undefined): Promise<string | undefined> {
 		const carried = joinNotices(this.carriedNotice, this.resolveDeferred());
 		this.carriedNotice = undefined;
@@ -615,7 +569,6 @@ export class SoulController {
 		if (!observed) return carried;
 		return joinNotices(carried, await this.judge(observed, pending, 0));
 	}
-
 	private async judge(
 		observed: SoulRevision,
 		gated: GatedWrite | undefined,
@@ -670,7 +623,6 @@ export class SoulController {
 		this.adoptOwner();
 		return undefined;
 	}
-
 	/** A settled verdict's commit: record an accepted change, or write the restore target back. */
 	private verdictAction(
 		text: string,
@@ -691,14 +643,12 @@ export class SoulController {
 			return undefined;
 		};
 	}
-
 	/** A deleted `soul.md` is put back (nothing to do when there was none). */
 	private deletionAction(restoreTo: string | undefined): () => string | undefined {
 		return restoreTo === undefined
 			? () => undefined
 			: () => this.revert(restoreTo, "removed", "soul.md was deleted outside the soul gate and was put back");
 	}
-
 	/** The lock refused a verdict's commit: kept as a {@link DeferredSettlement}, retried at the next tool call. */
 	private deferCommit(
 		observed: SoulRevision,
@@ -715,7 +665,6 @@ export class SoulController {
 				: "soul.md is locked by another session; the verdict on its change is kept and retried at the next tool call, and the change is not adopted meanwhile.",
 		);
 	}
-
 	/**
 	 * The review of a change on disk failed or timed out: the change is held. It stays on disk, is not adopted or
 	 * recorded, and blocks other judgments until a review settles it, a newer revision or an owner save supersedes it,
@@ -741,18 +690,15 @@ export class SoulController {
 		this.tell("change", "change-held", (words) => words.changeHeld(error, MAX_HELD_REVIEW_FAILURES));
 		return "soul.md changed while System One could not review it: the change is held for review and is reverted if the review rejects it.";
 	}
-
 	private awaitingStands(awaiting: AwaitingReview): boolean {
 		return this.ownerChanges === awaiting.ownerMark && this.watch.current().digest === awaiting.observed.digest;
 	}
-
 	/** A newer revision or an owner save superseded the held change before a review settled it. */
 	private dropAwaiting(): void {
 		this.awaitingReview = undefined;
 		this.syncSubscription();
 		this.tell("change", "change-replaced", (words) => words.changeReplaced);
 	}
-
 	/**
 	 * Reviews what is held, at most one pass at a time and never on a caller's stack: the held change first, then the
 	 * held write (not while a verdict or a change still owns the file). The reviews run outside the settlement order, so
@@ -774,7 +720,6 @@ export class SoulController {
 				this.syncSubscription();
 			});
 	}
-
 	private async reviewHeld(): Promise<void> {
 		const awaiting = this.awaitingReview;
 		if (awaiting) {
@@ -802,7 +747,6 @@ export class SoulController {
 				: "unbound";
 		await this.serialized(() => this.finishHeld(held, outcome));
 	}
-
 	/**
 	 * Whether the held write still applies, decided from the accounting and never from a raw read: a change on disk that a
 	 * running call has not settled yet (a sibling's shell write the call's settlement may still revert) is waited out. A
@@ -823,7 +767,6 @@ export class SoulController {
 		}
 		return "ready";
 	}
-
 	private finishAwaiting(awaiting: AwaitingReview, verdict: SoulVerdict): void {
 		if (this.awaitingReview !== awaiting || this.closed) return;
 		if (verdict.kind === "unavailable") {
@@ -871,7 +814,6 @@ export class SoulController {
 			this.tell("change", "change-withheld", (words) => words.changeWithheld(MAX_HELD_REVIEW_FAILURES));
 		}
 	}
-
 	/**
 	 * Reverts a change no review settled, keeping its text first as a `withheld` entry the owner can restore. Runs inside
 	 * the soul lock.
@@ -884,7 +826,6 @@ export class SoulController {
 			"soul.md was changed while System One could not review it and was reverted; its text is kept in /soul history",
 		);
 	}
-
 	/** A text no review let in, kept as a `withheld` history entry (`agent`/`unreviewed`) the owner can restore. */
 	private recordWithheld(text: string): void {
 		this.recordAudit({
@@ -897,7 +838,6 @@ export class SoulController {
 			now: new Date(),
 		});
 	}
-
 	private finishHeld(held: HeldWrite, outcome: SoulReviewOutcome | "unbound"): void {
 		if (this.heldWrite !== held || this.closed) return;
 		if (outcome === "unbound" || outcome.kind === "allow") {
@@ -920,7 +860,6 @@ export class SoulController {
 		this.record(held.bytes, "block");
 		this.endHeld(held, "write-rejected", soulWriteRejected(outcome), false);
 	}
-
 	/**
 	 * Writes an allowed held write through the write path, which checks the same standing again under the soul lock. A
 	 * write the lock refuses keeps its allowance and is tried again at the next retry, spaced like a failed review, until
@@ -947,14 +886,12 @@ export class SoulController {
 			this.endHeld(held, "write-locked", (words) => words.writeLocked, true);
 		}
 	}
-
 	/** A newer allowed write took the held write's place: its text is kept now, the notice waits for the newer write. */
 	private dropHeld(held: HeldWrite): void {
 		this.heldWrite = undefined;
 		this.recordWithheld(held.bytes);
 		this.syncSubscription();
 	}
-
 	/** The held write is done with; a text no review settled is kept as a `withheld` entry the owner can restore. */
 	private endHeld(held: HeldWrite, reason: string, line: SoulNoticeLine, keepText: boolean): void {
 		this.heldWrite = undefined;
@@ -962,7 +899,6 @@ export class SoulController {
 		this.syncSubscription();
 		this.tell("write", reason, line);
 	}
-
 	/** Listens for System One's settled answers only while something is held; a settled answer retries the held review. */
 	private syncSubscription(): void {
 		const waiting = !this.closed && (this.heldWrite !== undefined || this.awaitingReview !== undefined);
@@ -976,7 +912,6 @@ export class SoulController {
 			this.offEvaluations = undefined;
 		}
 	}
-
 	/** One owner notice per episode and scope; where the session keeps no notices the port warns with the line. */
 	private tell(scope: SoulNoticeScope, reason: string, line: SoulNoticeLine): void {
 		if (this.told.get(scope) === reason) return;
@@ -984,7 +919,6 @@ export class SoulController {
 		const state = noticeContracts.wordedNotice(reason, (catalogue) => line(catalogue.notices.soul, catalogue));
 		this.deps.observeHarnessNoticeOrWarn("soul-review", () => ({ scope, state }));
 	}
-
 	/** Abort pending reviews and revert unreviewed agent edits on session close. */
 	close(): void {
 		if (this.closed) return;
@@ -995,7 +929,6 @@ export class SoulController {
 			this.persistHold();
 		}
 	}
-
 	private closeSession(): void {
 		this.closed = true;
 		this.closing.abort();
@@ -1036,7 +969,6 @@ export class SoulController {
 			if (outcome.kind !== "stale") return;
 		}
 	}
-
 	/** The verdict at close, where no review runs: the screen, then withheld while System One is configured (bound or not). */
 	private closingAction(text: string | undefined, restoreTo: string | undefined): () => string | undefined {
 		if (text === undefined) return this.deletionAction(restoreTo);
@@ -1050,7 +982,6 @@ export class SoulController {
 		}
 		return this.verdictAction(text, standing, restoreTo, { kind: "accept", reviewer: "unreviewed" });
 	}
-
 	/** Run `action` under the soul lock only if `observed` still matches the file digest. */
 	private commit(
 		observed: SoulRevision,
@@ -1065,7 +996,6 @@ export class SoulController {
 		if (!result.held) return { kind: "deferred" };
 		return result.value === STALE ? { kind: "stale" } : { kind: "done", notice: result.value };
 	}
-
 	/**
 	 * Holds the cross-process soul lock for `operation`; pending history entries are written first, inside it. Nested use
 	 * runs directly. `held: false` means the lock stayed held elsewhere and nothing ran.
@@ -1094,7 +1024,6 @@ export class SoulController {
 			return { held: false };
 		}
 	}
-
 	/** Retry a lock-deferred verdict while its revision and owner baseline still match. */
 	private resolveDeferred(): string | undefined {
 		const deferred = this.deferred;
@@ -1132,7 +1061,6 @@ export class SoulController {
 		}
 		return undefined;
 	}
-
 	/**
 	 * A change no running call can have made (found at admission, or after a verdict went stale): the owner's. The
 	 * accounting advances at once; the history entry takes the lock or waits for it.
@@ -1152,7 +1080,6 @@ export class SoulController {
 			now: new Date(),
 		});
 	}
-
 	/**
 	 * The deterministic screen, then the soul review while System One is configured, on a document already on disk. After
 	 * close no review starts, and one in flight is aborted: either is `unavailable`. Configured with no engine bound, no
@@ -1183,7 +1110,6 @@ export class SoulController {
 				return { kind: "unavailable", error: outcome.error };
 		}
 	}
-
 	/** Restore `restoreTo` (or delete if undefined), record history, and warn the owner. */
 	private revert(restoreTo: string | undefined, event: "reverted" | "removed", message: string): string {
 		if (restoreTo !== undefined) this.historyStore.keep(restoreTo);
@@ -1203,7 +1129,6 @@ export class SoulController {
 		this.deps.emitWarning(`${message}. ${this.path}`);
 		return `${message}. Change soul.md with the edit tool instead.`.slice(0, MAX_BLOCK_REASON_CHARS);
 	}
-
 	/** An agent write of `text`: kept whole unless the gate blocked it. */
 	private record(text: string, reviewer: SoulReviewer): void {
 		this.recordAudit({
@@ -1215,7 +1140,6 @@ export class SoulController {
 			now: new Date(),
 		});
 	}
-
 	/** Persist a history entry under the soul lock, deferring if locked elsewhere. */
 	private recordAudit(input: HistoryRecord): void {
 		if (this.withLock(() => this.historyStore.record(input)).held) return;
@@ -1223,7 +1147,6 @@ export class SoulController {
 		if (this.deferredAudit.length > MAX_DEFERRED_AUDIT) this.deferredAudit.shift();
 		this.deps.emitWarning("soul.md history is locked by another session; the entry is written at the next chance.");
 	}
-
 	/** Write screened soul text under lock when optional `basedOn` preconditions still match. */
 	private write(
 		text: string,
@@ -1262,7 +1185,6 @@ export class SoulController {
 			? result.value
 			: { ok: false, reason: "soul.md is locked by another session; try again", locked: true };
 	}
-
 	/**
 	 * Whether a tool path is `soul.md`. A path that does not exist yet (the first write creates the file) resolves through
 	 * its real existing parent plus the file name (`safeRealpathSync`), so the creating write is gated like any other.

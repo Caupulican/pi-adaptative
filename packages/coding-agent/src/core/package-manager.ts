@@ -65,8 +65,18 @@ export interface PackageManagerSettingsSource {
 	getProjectSettings(): Settings;
 	getResourceProfileFilter(kind: ResourceProfileKind): Required<ResourceProfileFilterSettings>;
 	isProjectTrusted(): boolean;
-	isResourceAllowedByProfile(kind: ResourceProfileKind, resourcePath: string, baseDir?: string): boolean;
-	isResourceExplicitlyDisabled(kind: ResourceProfileKind, resourcePath: string, baseDir?: string): boolean;
+	isResourceAllowedByProfile(
+		kind: ResourceProfileKind,
+		resourcePath: string,
+		baseDir?: string,
+		options?: { includeDiscovered?: boolean },
+	): boolean;
+	isResourceExplicitlyDisabled(
+		kind: ResourceProfileKind,
+		resourcePath: string,
+		baseDir?: string,
+		options?: { includeDiscovered?: boolean },
+	): boolean;
 	replaceDiscoveredResourceProfileDefinitions(profiles: Record<string, ResourceProfileSettings>): void;
 	setPackages(packages: PackageSource[]): void;
 	setProjectPackages(packages: PackageSource[]): void;
@@ -1452,9 +1462,6 @@ export class DefaultPackageManager implements PackageManager {
 		accumulator: ResourceAccumulator,
 		additionalDiscoveredProfiles?: Record<string, ResourceProfileSettings>,
 	): void {
-		this.settingsManager.replaceDiscoveredResourceProfileDefinitions(
-			additionalDiscoveredProfiles ? { ...additionalDiscoveredProfiles } : {},
-		);
 		const activeProfileNames = this.settingsManager.getActiveResourceProfileNames();
 		const allowProjectContent =
 			this.settingsManager.isProjectTrusted() && this.settingsManager.areProjectInstructionsEnabled();
@@ -1479,8 +1486,12 @@ export class DefaultPackageManager implements PackageManager {
 					(entry.metadata.scope === "project" ? join(this.cwd, CONFIG_DIR_NAME) : this.agentDir);
 				const allowed =
 					resourceType === "extensions"
-						? isExtensionPathAllowedForImport(this.settingsManager, path, "profile", baseDir)
-						: this.settingsManager.isResourceAllowedByProfile(resourceType, path, baseDir);
+						? isExtensionPathAllowedForImport(this.settingsManager, path, "profile", baseDir, {
+								includeDiscovered: false,
+							})
+						: this.settingsManager.isResourceAllowedByProfile(resourceType, path, baseDir, {
+								includeDiscovered: false,
+							});
 				if (!entry.enabled || !allowed) {
 					continue;
 				}

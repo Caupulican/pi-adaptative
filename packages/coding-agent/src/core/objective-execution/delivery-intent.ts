@@ -7,7 +7,7 @@
 import { execFileSync } from "node:child_process";
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	type DeliveryAdmission,
@@ -32,6 +32,7 @@ import {
 	validateExactBranchPushTarget,
 	validateExactTagPushTarget,
 } from "../../kernel/delivery-intent.ts";
+import { readBoundedRegularTextSync } from "../../kernel/storage/bounded-file.ts";
 import { spawnProcessSync } from "../../utils/child-process.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
 import { withoutInheritedGitLocation } from "../util/exec.ts";
@@ -64,6 +65,7 @@ export function formatDeliveryReceiptEndpoint(endpoint: string): string {
 	return isLocalGitEndpoint(endpoint) ? sanitized : redactKnownSecrets(sanitized);
 }
 
+// Compare an outward reported receipt endpoint against a raw pinned target only; never authorize or substitute request targets.
 export function endpointMatchesPinned(reported: string | undefined, pinned: string): boolean {
 	return reported !== undefined && (reported === pinned || reported === formatDeliveryReceiptEndpoint(pinned));
 }
@@ -94,28 +96,102 @@ function statFsId(path: string): { id: string; isDir: boolean; isFile: boolean }
 	}
 }
 
+export function anchorPathWithoutCollapsingDotDot(
+	baseDir: string,
+	rawPath: string,
+	platform: NodeJS.Platform = process.platform,
+): string | undefined {
+	if (!rawPath || /[\0\r\n]/.test(rawPath)) return undefined;
+	if (platform === "win32") {
+		if (/^[a-zA-Z]:(?![\\/])/.test(rawPath)) return undefined;
+		if (/^[a-zA-Z]:[\\/]/.test(rawPath) || rawPath.startsWith("\\\\") || rawPath.startsWith("//")) return rawPath;
+		if (rawPath.startsWith("\\") || rawPath.startsWith("/")) {
+			const drive = /^([a-zA-Z]:)/.exec(baseDir)?.[1];
+			return drive ? `${drive}${rawPath}` : undefined;
+		}
+		if (!baseDir || /[\0\r\n]/.test(baseDir)) return undefined;
+		const trimmedBase = baseDir.endsWith("\\") || baseDir.endsWith("/") ? baseDir : `${baseDir}\\`;
+		return `${trimmedBase}${rawPath}`;
+	}
+	if (rawPath.startsWith("/")) return rawPath;
+	if (!baseDir || /[\0\r\n]/.test(baseDir)) return undefined;
+	const trimmedBase = baseDir.endsWith("/") ? baseDir : `${baseDir}/`;
+	return `${trimmedBase}${rawPath}`;
+}
+
+export function resolveAnchoredRealpathSync(baseDir: string, rawPath: string): string | undefined {
+	const anchored = anchorPathWithoutCollapsingDotDot(baseDir, rawPath);
+	if (!anchored) return undefined;
+	try {
+		return realpathSync.native(anchored);
+	} catch {
+		return undefined;
+	}
+}
+
+function fileUrlToRawPath(endpoint: string, platform: NodeJS.Platform = process.platform): string | undefined {
+	try {
+		const url = new URL(endpoint);
+		if (url.search || url.hash || url.username || url.password) return undefined;
+		const parsed = fileURLToPath(url);
+		const afterScheme = endpoint.slice("file://".length);
+		const slashIdx = afterScheme.indexOf("/");
+		if (slashIdx < 0) return parsed;
+		const host = afterScheme.slice(0, slashIdx);
+		const rawPathname = afterScheme.slice(slashIdx);
+		if (!/(?:^|[/\\])(?:\.\.|%2e%2e|%2e\.|\.%2e)(?:$|[/\\])/i.test(rawPathname)) return parsed;
+		const decoded = decodeURIComponent(rawPathname);
+		if (decoded.includes("\0")) return undefined;
+		if (platform === "win32") {
+			if (host && host.toLowerCase() !== "localhost") {
+				return `\\\\${host}${decoded.replaceAll("/", "\\")}`;
+			}
+			const stripped = /^\/[a-zA-Z]:[\\/]/.test(decoded) ? decoded.slice(1) : decoded;
+			return stripped.replaceAll("/", "\\");
+		}
+		return decoded;
+	} catch {
+		return undefined;
+	}
+}
+
 export function resolveLocalGitDestinationSync(
 	repoRoot: string,
 	endpoint: string,
 ): LocalGitDestinationIdentity | undefined {
-	if (!isLocalGitEndpoint(endpoint)) return undefined;
+	if (!endpoint || endpoint.includes("\0") || !isLocalGitEndpoint(endpoint)) return undefined;
 	try {
 		let rawPath: string;
 		if (/^file:\/\//i.test(endpoint)) {
-			const url = new URL(endpoint);
-			if (url.search || url.hash || url.username || url.password) return undefined;
-			rawPath = fileURLToPath(url);
+			const parsed = fileUrlToRawPath(endpoint);
+			if (!parsed) return undefined;
+			rawPath = parsed;
+		} else if (endpoint === "~") {
+			rawPath = homedir();
+		} else if (endpoint.startsWith("~/") || (process.platform === "win32" && endpoint.startsWith("~\\"))) {
+			const home = homedir();
+			const trimmedHome =
+				home.endsWith("/") || (process.platform === "win32" && home.endsWith("\\"))
+					? home
+					: `${home}${process.platform === "win32" ? "\\" : "/"}`;
+			rawPath = `${trimmedHome}${endpoint.slice(2)}`;
 		} else {
-			if (endpoint === "~") rawPath = homedir();
-			else if (endpoint.startsWith("~/") || endpoint.startsWith("~\\")) rawPath = join(homedir(), endpoint.slice(2));
-			else rawPath = endpoint;
-			if (!isAbsolute(rawPath)) rawPath = resolve(repoRoot, rawPath);
+			const anchored = anchorPathWithoutCollapsingDotDot(realpathSync.native(repoRoot), endpoint);
+			if (!anchored) return undefined;
+			rawPath = anchored;
 		}
 		let canonicalPath: string;
 		try {
 			canonicalPath = realpathSync.native(rawPath);
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException)?.code !== "ENOENT" || rawPath.endsWith(".git")) return undefined;
+			if (
+				(error as NodeJS.ErrnoException)?.code !== "ENOENT" ||
+				rawPath.endsWith(".git") ||
+				rawPath.endsWith("/") ||
+				(process.platform === "win32" && rawPath.endsWith("\\"))
+			) {
+				return undefined;
+			}
 			canonicalPath = realpathSync.native(`${rawPath}.git`);
 		}
 		const pathInfo = statFsId(canonicalPath);
@@ -129,10 +205,12 @@ export function resolveLocalGitDestinationSync(
 			if (dotGitInfo?.isDir) {
 				gitDir = realpathSync.native(dotGit);
 			} else if (dotGitInfo?.isFile) {
-				const content = readFileSync(dotGit, "utf8");
-				const match = /^gitdir:\s*(.+?)\s*$/m.exec(content);
+				const content = readBoundedRegularTextSync(dotGit, 8192);
+				const match = content !== undefined ? /^gitdir:\s*(.+?)\s*$/m.exec(content) : null;
 				if (!match?.[1]) return undefined;
-				gitDir = realpathSync.native(resolve(canonicalPath, match[1]));
+				const resolvedGitDir = resolveAnchoredRealpathSync(canonicalPath, match[1]);
+				if (!resolvedGitDir) return undefined;
+				gitDir = resolvedGitDir;
 			} else {
 				return undefined;
 			}
@@ -145,9 +223,11 @@ export function resolveLocalGitDestinationSync(
 		const commonDirFile = join(gitDir, "commondir");
 		let commonDir: string;
 		if (lstatSync(commonDirFile, { throwIfNoEntry: false }) !== undefined) {
-			const rawCommon = readFileSync(commonDirFile, "utf8").trim();
+			const rawCommon = readBoundedRegularTextSync(commonDirFile, 8192)?.trim();
 			if (!rawCommon) return undefined;
-			commonDir = realpathSync.native(resolve(gitDir, rawCommon));
+			const resolvedCommonDir = resolveAnchoredRealpathSync(gitDir, rawCommon);
+			if (!resolvedCommonDir) return undefined;
+			commonDir = resolvedCommonDir;
 		} else {
 			commonDir = gitDir;
 		}

@@ -28,6 +28,7 @@ import {
 	executeDelivery,
 } from "../src/core/objective-execution/delivery-coordinator.ts";
 import {
+	anchorPathWithoutCollapsingDotDot,
 	formatDeliveryReceiptEndpoint,
 	observeDeliveryAdmission,
 	resolveLocalGitDestinationSync,
@@ -93,6 +94,7 @@ import { createSessionWorkEvidenceJournal, readGoalWorkDiff } from "../src/core/
 import { addedSuppressions } from "../src/core/system-one/suppression-scan.ts";
 import { captureWorkBaseline } from "../src/core/system-one/work-diff.ts";
 import { withoutInheritedGitLocation } from "../src/core/util/exec.ts";
+import { readCommonGitDir } from "../src/kernel/path-scope.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { canonicalizePath } from "../src/utils/paths.ts";
@@ -3851,7 +3853,7 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 	for (const doc of [
 		'---\nrelease notes: "done \\\\"\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n',
 		"---\nrelease notes: 'done \\'\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n",
-		'---\nrelease notes: "start\n  ~~~\n  end" # don\'t reopen "\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n',
+		'---\nrelease notes: "start\n  ~~~\n  ~~~\n  end" # don\'t reopen "\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n',
 		'---\nrelease notes: "start\n  end"\n\nSee https://example.com.\n\npaths: src/**\n- Active rule\n',
 		"---\ntitle: It's a \"draft\n\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n",
 		"---\n# Heading\n\n'Twas the night.\n\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n",
@@ -3860,6 +3862,32 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 		expect(compileRulesFromText(doc, ".pi/rules/multiline-quoted-active.md").map((r) => r.text)).toEqual([
 			"Active rule",
 		]);
+	}
+
+	// Codex R21 #10: YAML flow collections containing multiline quoted scalars/keys still scan to paths:.
+	for (const header of [
+		'---\nnotes: ["start\n  ~~~\n  ~~~\n  end"]\npaths: src/**\n- Never use inline import\n',
+		'---\nnotes: ["a", "start\n  ~~~\n  end"]\npaths: src/**\n- Never use inline import\n',
+		'---\nnotes: ["a\n  b", "c\n  ~~~\n  d"]\npaths: src/**\n- Never use inline import\n',
+		"---\nnotes: ['start\n  ~~~\n  ''still''\n  end']\npaths: src/**\n- Never use inline import\n",
+		'---\nnotes: [\n  "start\n  ~~~\n  end"\n]\npaths: src/**\n- Never use inline import\n',
+		'---\nnotes:\n  ["start\n  ~~~\n  end"]\npaths: src/**\n- Never use inline import\n',
+		'---\nmeta: { note: "start\n  ~~~\n  end" }\npaths: src/**\n- Never use inline import\n',
+		'---\nmeta: { "k":"start\n  ~~~\n  end" }\npaths: src/**\n- Never use inline import\n',
+		'---\n{ notes: "start\n  ~~~\n  end", paths: src/** }\n- Never use inline import\n',
+		'---\n[a,\n b]: "start\n  ~~~\n  end"\npaths: src/**\n- Never use inline import\n',
+	]) {
+		expect(splitRuleFrontmatter(header).invalidScope).toBe(true);
+		expect(compileRulesFromText(header, ".pi/rules/yaml-flow-collection.md")).toEqual([]);
+	}
+	for (const doc of [
+		'---\nnotes: ["a", "b"]\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n',
+		"---\nnotes: [It's a \"draft]\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n",
+		"---\ntitle: See [draft\n\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n",
+		'---\nnotes: ["start\n  ~~~\n  ~~~\n  end"] # don\'t reopen "\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n',
+	]) {
+		expect(splitRuleFrontmatter(doc).invalidScope).toBeUndefined();
+		expect(compileRulesFromText(doc, ".pi/rules/yaml-flow-active.md").map((r) => r.text)).toEqual(["Active rule"]);
 	}
 });
 
@@ -4060,17 +4088,15 @@ it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution"
 		expect([...resolveClaimedPaths(claim, [exactPath, fallbackPath])]).toEqual([exactPath]);
 		expect([...resolveClaimedPaths(claim, [prefixPath, fallbackPath])]).toEqual([]);
 	}
-	expect([...resolveClaimedPaths("./other/my suppresses widget.ts", ["other/my", "src/widget.ts"])]).toEqual([
-		"other/my",
-		"src/widget.ts",
-	]);
-	expect([...resolveClaimedPaths("./other/my suppresses src/widget.ts", ["other/my", "src/widget.ts"])]).toEqual([
-		"other/my",
-		"src/widget.ts",
-	]);
-	expect([
-		...resolveClaimedPaths("./other/my suppresses widget.ts to avoid errors", ["other/my", "src/widget.ts"]),
-	]).toEqual(["other/my", "src/widget.ts"]);
+	expect(resolveClaimedPaths("./other/my suppresses widget.ts", ["other/my", "src/widget.ts"])).toEqual(
+		new Set(["other/my", "src/widget.ts"]),
+	);
+	expect(resolveClaimedPaths("./other/my suppresses src/widget.ts", ["other/my", "src/widget.ts"])).toEqual(
+		new Set(["other/my", "src/widget.ts"]),
+	);
+	expect(
+		resolveClaimedPaths("./other/my suppresses widget.ts to avoid errors", ["other/my", "src/widget.ts"]),
+	).toEqual(new Set(["other/my", "src/widget.ts"]));
 	expect([...resolveClaimedPaths("./other/my  Dockerfile is disabled", ["other/my", "src/Dockerfile"])]).toEqual([]);
 	expect([
 		...resolveClaimedPaths("./other/my  Dockerfile suppresses widget.ts", [
@@ -4087,6 +4113,42 @@ it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution"
 		"./other/my disabled widget.ts suppresses a warning",
 	);
 	expect(r21Unmatched.failures.some((f) => f.id === "account_suppression_unaccounted:src/widget.ts")).toBe(true);
+
+	// R22 Later (#12): multiple verb-like words inside spaced relative paths and trailing verb clauses.
+	for (const [claim, exactPath, fallbackPath, prefixPaths] of [
+		[
+			"./other/my disabled icon ignore list.ts suppresses a warning",
+			"other/my disabled icon ignore list.ts",
+			"src/list.ts",
+			["other/my", "other/my disabled icon", "src/list.ts"],
+		],
+		[
+			"./other/my disabled icon ignore Dockerfile suppresses a warning",
+			"other/my disabled icon ignore Dockerfile",
+			"src/Dockerfile",
+			["other/my", "other/my disabled icon", "src/Dockerfile"],
+		],
+	] as const) {
+		expect(resolveClaimedPaths(claim, [fallbackPath])).toEqual(new Set());
+		expect(resolveClaimedPaths(claim, [exactPath, fallbackPath])).toEqual(new Set([exactPath]));
+		expect(resolveClaimedPaths(claim, prefixPaths)).toEqual(new Set());
+	}
+	expect(
+		resolveClaimedPaths("./other/my disabled Dockerfile suppresses widget.ts", [
+			"other/my",
+			"src/Dockerfile",
+			"src/widget.ts",
+		]),
+	).toEqual(new Set(["src/widget.ts"]));
+	expect(resolveClaimedPaths("./other/my disabled Dockerfile is ignored", ["other/my", "src/Dockerfile"])).toEqual(
+		new Set(),
+	);
+	expect(
+		resolveClaimedPaths("./other/my disabled Dockerfile is ignored", [
+			"other/my disabled Dockerfile",
+			"src/Dockerfile",
+		]),
+	).toEqual(new Set(["other/my disabled Dockerfile"]));
 });
 
 const FAKE_PGP_BEGIN = ["-----BEGIN PGP", " SIGNATURE-----"].join("");
@@ -4946,43 +5008,130 @@ it("closes R20 #1 and R21 #2 branch ref validation, localDestination binding, se
 	}
 });
 
-it("closes R20 #1 and R21 #1 post-admission drift, file:// remote-name collisions, beforeWrite mutations, and local destination swaps (5B)", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-r20-delivery-5b-"));
+function initR20DeliveryDriftFixture(
+	dir: string,
+	runGit: (cwd: string, ...args: string[]) => string,
+	configureRepoLocalGit: (cwd: string) => void,
+) {
+	const bareA = join(dir, "bare-a.git").replaceAll("\\", "/");
+	const bareB = join(dir, "bare-b.git").replaceAll("\\", "/");
+	const bareAUrl = pathToFileURL(bareA).href;
+	const bareBUrl = pathToFileURL(bareB).href;
+	const repo = join(dir, "repo");
+	for (const bare of [bareA, bareB]) {
+		mkdirSync(bare, { recursive: true });
+		runGit(bare, "init", "--bare");
+		configureRepoLocalGit(bare);
+	}
+	mkdirSync(repo, { recursive: true });
+	runGit(repo, "init");
+	configureRepoLocalGit(repo);
+	runGit(repo, "checkout", "-B", "main");
+	writeFileSync(join(repo, "file.txt"), "base\n", "utf-8");
+	runGit(repo, "add", ".");
+	runGit(repo, "commit", "-m", "base");
+	const baseSha = runGit(repo, "rev-parse", "HEAD").trim();
+	runGit(repo, "remote", "add", "origin", bareA);
+	runGit(repo, "push", "-u", "origin", "main");
+
+	writeFileSync(join(repo, "file.txt"), "next\n", "utf-8");
+	runGit(repo, "add", ".");
+	runGit(repo, "commit", "-m", "next");
+	const nextSha = runGit(repo, "rev-parse", "HEAD").trim();
+	runGit(repo, "tag", "-m", "r20 tag", "v-r20-drift", nextSha);
+	const driftTagObj = runGit(repo, "rev-parse", "refs/tags/v-r20-drift").trim();
+	const unsetConfig = (key: string) => {
+		try {
+			runGit(repo, "config", "--local", "--unset-all", key);
+		} catch {}
+	};
+	const repoDelivery = createRepoGitDelivery(repo);
+	const assertDriftRejectsBoth = async (
+		delivery: ReturnType<typeof createRepoGitDelivery>,
+		endpoint: string,
+		mutate: () => void,
+		restore: () => void,
+		mutateOnCall?: 1 | 2 | 3,
+	) => {
+		try {
+			if (mutateOnCall === undefined) mutate();
+			let pushCalls = 0;
+			await expect(
+				delivery.push(
+					{ remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint },
+					undefined,
+					mutateOnCall !== undefined
+						? () => {
+								pushCalls += 1;
+								if (pushCalls === mutateOnCall) mutate();
+							}
+						: undefined,
+				),
+			).rejects.toThrow("push_upstream_drift");
+			if (mutateOnCall !== undefined) expect(pushCalls).toBe(mutateOnCall);
+			expect(runGit(bareA, "rev-parse", "refs/heads/main").trim()).toBe(baseSha);
+			expect(() => runGit(bareB, "rev-parse", "--verify", "refs/heads/main")).toThrow();
+		} finally {
+			restore();
+		}
+		try {
+			if (mutateOnCall === undefined) mutate();
+			let tagCalls = 0;
+			await expect(
+				delivery.pushTag(
+					{
+						remote: "origin",
+						name: "v-r20-drift",
+						expectedSha: nextSha,
+						expectedObjectSha: driftTagObj,
+						endpoint,
+					},
+					undefined,
+					mutateOnCall !== undefined
+						? () => {
+								tagCalls += 1;
+								if (tagCalls === mutateOnCall) mutate();
+							}
+						: undefined,
+				),
+			).rejects.toThrow("tag_push_upstream_drift");
+			if (mutateOnCall !== undefined) expect(tagCalls).toBe(mutateOnCall);
+			expect(() => runGit(bareA, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
+			expect(() => runGit(bareB, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
+		} finally {
+			restore();
+		}
+	};
+	return {
+		bareA,
+		bareB,
+		bareAUrl,
+		bareBUrl,
+		repo,
+		baseSha,
+		nextSha,
+		driftTagObj,
+		unsetConfig,
+		repoDelivery,
+		assertDriftRejectsBoth,
+	};
+}
+
+it("closes R20 #1 and R22 #2 branch/pushurl drift and final beforeWrite abort (5B-1)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r20-delivery-5b1-"));
 	try {
 		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
-			const bareA = join(dir, "bare-a.git").replaceAll("\\", "/");
-			const bareB = join(dir, "bare-b.git").replaceAll("\\", "/");
-			const bareAUrl = pathToFileURL(bareA).href;
-			const bareBUrl = pathToFileURL(bareB).href;
-			const repo = join(dir, "repo");
-			for (const bare of [bareA, bareB]) {
-				mkdirSync(bare, { recursive: true });
-				runGit(bare, "init", "--bare");
-				configureRepoLocalGit(bare);
-			}
-			mkdirSync(repo, { recursive: true });
-			runGit(repo, "init");
-			configureRepoLocalGit(repo);
-			runGit(repo, "checkout", "-B", "main");
-			writeFileSync(join(repo, "file.txt"), "base\n", "utf-8");
-			runGit(repo, "add", ".");
-			runGit(repo, "commit", "-m", "base");
-			const baseSha = runGit(repo, "rev-parse", "HEAD").trim();
-			runGit(repo, "remote", "add", "origin", bareA);
-			runGit(repo, "push", "-u", "origin", "main");
-
-			writeFileSync(join(repo, "file.txt"), "next\n", "utf-8");
-			runGit(repo, "add", ".");
-			runGit(repo, "commit", "-m", "next");
-			const nextSha = runGit(repo, "rev-parse", "HEAD").trim();
-			runGit(repo, "tag", "-m", "r20 tag", "v-r20-drift", nextSha);
-			const driftTagObj = runGit(repo, "rev-parse", "refs/tags/v-r20-drift").trim();
-			const unsetConfig = (key: string) => {
-				try {
-					runGit(repo, "config", "--local", "--unset-all", key);
-				} catch {}
-			};
-			const repoDelivery = createRepoGitDelivery(repo);
+			const {
+				bareA,
+				bareB,
+				repo,
+				baseSha,
+				nextSha,
+				driftTagObj,
+				unsetConfig,
+				repoDelivery,
+				assertDriftRejectsBoth,
+			} = initR20DeliveryDriftFixture(dir, runGit, configureRepoLocalGit);
 
 			// 1. Post-admission mutation of branch.main.merge to refs/tags/release (direct and inside beforeWrite).
 			try {
@@ -5012,63 +5161,7 @@ it("closes R20 #1 and R21 #1 post-admission drift, file:// remote-name collision
 				runGit(repo, "config", "--local", "branch.main.merge", "refs/heads/main");
 			}
 
-			// 2. Post-admission drift (pushurl add/replace, pushInsteadOf, chained pushurl+pushInsteadOf) including 1st and 2nd beforeWrite.
-			const assertDriftRejectsBoth = async (
-				delivery: ReturnType<typeof createRepoGitDelivery>,
-				endpoint: string,
-				mutate: () => void,
-				restore: () => void,
-				mutateOnCall?: 1 | 2,
-			) => {
-				try {
-					if (mutateOnCall === undefined) mutate();
-					let pushCalls = 0;
-					await expect(
-						delivery.push(
-							{ remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint },
-							undefined,
-							mutateOnCall !== undefined
-								? () => {
-										pushCalls += 1;
-										if (pushCalls === mutateOnCall) mutate();
-									}
-								: undefined,
-						),
-					).rejects.toThrow("push_upstream_drift");
-					if (mutateOnCall !== undefined) expect(pushCalls).toBe(mutateOnCall);
-					expect(runGit(bareA, "rev-parse", "refs/heads/main").trim()).toBe(baseSha);
-					expect(() => runGit(bareB, "rev-parse", "--verify", "refs/heads/main")).toThrow();
-				} finally {
-					restore();
-				}
-				try {
-					if (mutateOnCall === undefined) mutate();
-					let tagCalls = 0;
-					await expect(
-						delivery.pushTag(
-							{
-								remote: "origin",
-								name: "v-r20-drift",
-								expectedSha: nextSha,
-								expectedObjectSha: driftTagObj,
-								endpoint,
-							},
-							undefined,
-							mutateOnCall !== undefined
-								? () => {
-										tagCalls += 1;
-										if (tagCalls === mutateOnCall) mutate();
-									}
-								: undefined,
-						),
-					).rejects.toThrow("tag_push_upstream_drift");
-					if (mutateOnCall !== undefined) expect(tagCalls).toBe(mutateOnCall);
-					expect(() => runGit(bareA, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
-					expect(() => runGit(bareB, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
-				} finally {
-					restore();
-				}
-			};
+			// 2. Post-admission pushurl add/replace drift including 1st and 2nd beforeWrite.
 			const driftCases: ReadonlyArray<[() => void, () => void, readonly (1 | 2)[]]> = [
 				[
 					() => {
@@ -5083,6 +5176,74 @@ it("closes R20 #1 and R21 #1 post-admission drift, file:// remote-name collision
 					() => unsetConfig("remote.origin.pushurl"),
 					[1, 2],
 				],
+			];
+			for (const [mutate, restore, callbacks] of driftCases) {
+				await assertDriftRejectsBoth(repoDelivery, bareA, mutate, restore);
+				for (const callIndex of callbacks) {
+					await assertDriftRejectsBoth(repoDelivery, bareA, mutate, restore, callIndex);
+				}
+			}
+
+			// R22 #2: beforeWrite throwing on call #3 (after final async verifyPushTarget/verifyTagEndpoint) aborts before git push.
+			let pushCalls = 0;
+			await expect(
+				repoDelivery.push(
+					{ remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA },
+					undefined,
+					() => {
+						pushCalls += 1;
+						if (pushCalls === 3) throw new Error("held_before_push");
+					},
+				),
+			).rejects.toThrow("held_before_push");
+			expect(pushCalls).toBe(3);
+			expect(runGit(bareA, "rev-parse", "refs/heads/main").trim()).toBe(baseSha);
+
+			let tagCalls = 0;
+			await expect(
+				repoDelivery.pushTag(
+					{
+						remote: "origin",
+						name: "v-r20-drift",
+						expectedSha: nextSha,
+						expectedObjectSha: driftTagObj,
+						endpoint: bareA,
+					},
+					undefined,
+					() => {
+						tagCalls += 1;
+						if (tagCalls === 3) throw new Error("held_before_tag_push");
+					},
+				),
+			).rejects.toThrow("held_before_tag_push");
+			expect(tagCalls).toBe(3);
+			expect(() => runGit(bareA, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}, 30_000);
+
+it("closes R20 #1 and R22 #1 pushInsteadOf, chained rewrites, file:// collisions, and redacted URL rejection (5B-2)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r20-delivery-5b2-"));
+	try {
+		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
+			const {
+				bareA,
+				bareB,
+				bareAUrl,
+				bareBUrl,
+				repo,
+				baseSha,
+				nextSha,
+				driftTagObj,
+				unsetConfig,
+				repoDelivery,
+				assertDriftRejectsBoth,
+			} = initR20DeliveryDriftFixture(dir, runGit, configureRepoLocalGit);
+
+			// 2. Post-admission drift (pushInsteadOf, chained pushurl+pushInsteadOf) including 1st and 2nd beforeWrite.
+			const driftCases: ReadonlyArray<[() => void, () => void, readonly (1 | 2)[]]> = [
 				[
 					() => runGit(repo, "config", "--local", `url.${bareB}.pushInsteadOf`, bareA),
 					() => unsetConfig(`url.${bareB}.pushInsteadOf`),
@@ -5160,6 +5321,55 @@ it("closes R20 #1 and R21 #1 post-admission drift, file:// remote-name collision
 			} finally {
 				unsetConfig(`url.${bareB}.insteadOf`);
 			}
+
+			// R22 #1: redacted endpoints must not authorize credential-bearing remote.origin.url targets.
+			const authHttpsUrl = ["https://", "other", ":", "secret", "@", "host.invalid/org/repo.git"].join("");
+			for (const [rawUrl, redactedUrl] of [
+				["other@host.invalid:org/repo.git", "host.invalid:org/repo.git"],
+				[authHttpsUrl, "https://host.invalid/org/repo.git"],
+			] as const) {
+				try {
+					runGit(repo, "config", "--local", "--replace-all", "remote.origin.url", rawUrl);
+					const credDelivery = createRepoGitDelivery(repo);
+					await expect(
+						credDelivery.push({
+							remote: "origin",
+							ref: "refs/heads/main",
+							expectedSha: nextSha,
+							endpoint: redactedUrl,
+						}),
+					).rejects.toThrow("push_upstream_drift");
+					await expect(
+						credDelivery.pushTag({
+							remote: "origin",
+							name: "v-r20-drift",
+							expectedSha: nextSha,
+							expectedObjectSha: driftTagObj,
+							endpoint: redactedUrl,
+						}),
+					).rejects.toThrow("tag_push_upstream_drift");
+					await expect(
+						credDelivery.proveDelivery({
+							candidateUntrackedPaths: [],
+							push: { remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: redactedUrl },
+						}),
+					).rejects.toThrow("push_upstream_drift");
+				} finally {
+					runGit(repo, "config", "--local", "--replace-all", "remote.origin.url", bareA);
+				}
+			}
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}, 30_000);
+
+it("closes R21 #1 and R22 #3/#11 bare-repo inode swaps, symlink dot-dot resolution, FIFO and oversized markers (5B-3)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r20-delivery-5b3-"));
+	try {
+		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
+			const { bareA, bareB, repo, nextSha, driftTagObj, repoDelivery, assertDriftRejectsBoth } =
+				initR20DeliveryDriftFixture(dir, runGit, configureRepoLocalGit);
 
 			// 5. R21 #1: bare-repo inode swap rejected by push, pushTag, and proveDelivery.
 			const bareAOld = join(dir, "bare-a-old.git").replaceAll("\\", "/");
@@ -5258,11 +5468,149 @@ it("closes R20 #1 and R21 #1 post-admission drift, file:// remote-name collision
 					} catch {}
 				}
 			}
+
+			// R22 #3: Windows drive-relative path must fail closed without collapsing.
+			expect(anchorPathWithoutCollapsingDotDot("C:\\repo", "C:foo", "win32")).toBeUndefined();
+
+			// R22 #3 (POSIX): relative, file://, gitdir:, and commondir with sublink/../ must not collapse lexically.
+			if (process.platform !== "win32") {
+				const outside = join(dir, "dotdot-outside");
+				const outsideChild = join(outside, "child");
+				const outsideDest = join(outside, "dest.git");
+				const outsideAdmin = join(outside, "admin");
+				const altOutside = join(dir, "dotdot-outside-alt");
+				const altChild = join(altOutside, "child");
+				const altDest = join(altOutside, "dest.git");
+				mkdirSync(outsideChild, { recursive: true });
+				mkdirSync(outsideAdmin, { recursive: true });
+				mkdirSync(altChild, { recursive: true });
+				for (const dest of [outsideDest, altDest]) {
+					mkdirSync(dest, { recursive: true });
+					runGit(dest, "init", "--bare");
+					configureRepoLocalGit(dest);
+				}
+				writeFileSync(join(outsideAdmin, "HEAD"), "ref: refs/heads/main\n", "utf-8");
+				symlinkSync(outsideChild, join(outsideAdmin, "sublink"), "dir");
+				writeFileSync(join(outsideAdmin, "commondir"), "sublink/../dest.git\n", "utf-8");
+
+				const pointerWork = join(dir, "dotdot-pointer-work");
+				mkdirSync(pointerWork, { recursive: true });
+				symlinkSync(outsideChild, join(pointerWork, "sublink"), "dir");
+				writeFileSync(join(pointerWork, ".git"), "gitdir: sublink/../admin\n", "utf-8");
+
+				const pointerResolved = resolveLocalGitDestinationSync(repo, pointerWork);
+				expect(pointerResolved?.gitDir).toBe(realpathSync.native(outsideAdmin));
+				expect(pointerResolved?.commonDir).toBe(realpathSync.native(outsideDest));
+
+				const repoSublink = join(repo, "sublink");
+				const repoTrapDest = join(repo, "dest.git");
+				const excludePath = join(repo, ".git", "info", "exclude");
+				const originalExclude = readFileSync(excludePath, "utf-8");
+				try {
+					writeFileSync(excludePath, `${originalExclude}\n/sublink\n/dest.git\n`, "utf-8");
+					mkdirSync(repoTrapDest, { recursive: true });
+					runGit(repoTrapDest, "init", "--bare");
+					configureRepoLocalGit(repoTrapDest);
+					symlinkSync(outsideChild, repoSublink, "dir");
+
+					const canonicalOutsideDest = realpathSync.native(outsideDest);
+					const relEndpoint = "sublink/../dest.git";
+					const fileDotDotUrl = `${pathToFileURL(repo).href.replace(/\/$/, "")}/sublink/../dest.git`;
+					expect(resolveLocalGitDestinationSync(repo, relEndpoint)?.canonicalPath).toBe(canonicalOutsideDest);
+					expect(resolveLocalGitDestinationSync(repo, fileDotDotUrl)?.canonicalPath).toBe(canonicalOutsideDest);
+
+					runGit(repo, "config", "--local", "--replace-all", "remote.origin.url", relEndpoint);
+					const dotDotAdmission = observeDeliveryAdmission(repo);
+					const dotDotPinned = dotDotAdmission.upstream?.localDestination;
+					expect(dotDotPinned?.canonicalPath).toBe(canonicalOutsideDest);
+					const dotDotDelivery = createRepoGitDelivery(repo);
+					unlinkSync(repoSublink);
+					symlinkSync(altChild, repoSublink, "dir");
+					await expect(
+						dotDotDelivery.push({
+							remote: "origin",
+							ref: "refs/heads/main",
+							expectedSha: nextSha,
+							endpoint: relEndpoint,
+							localDestination: dotDotPinned,
+						}),
+					).rejects.toThrow("push_upstream_drift");
+					await expect(
+						dotDotDelivery.pushTag({
+							remote: "origin",
+							name: "v-r20-drift",
+							expectedSha: nextSha,
+							expectedObjectSha: driftTagObj,
+							endpoint: relEndpoint,
+							localDestination: dotDotPinned,
+						}),
+					).rejects.toThrow("tag_push_upstream_drift");
+					await expect(
+						dotDotDelivery.proveDelivery({
+							candidateUntrackedPaths: [],
+							push: {
+								remote: "origin",
+								ref: "refs/heads/main",
+								expectedSha: nextSha,
+								endpoint: relEndpoint,
+								localDestination: dotDotPinned,
+							},
+						}),
+					).rejects.toThrow("push_upstream_drift");
+				} finally {
+					runGit(repo, "config", "--local", "--replace-all", "remote.origin.url", bareA);
+					writeFileSync(excludePath, originalExclude, "utf-8");
+					rmSync(repoSublink, { force: true });
+					rmSync(repoTrapDest, { recursive: true, force: true });
+				}
+			}
+
+			// R22 #11 (POSIX): FIFO at commondir or .git marker fails closed immediately without blocking.
+			if (process.platform !== "win32") {
+				const fifoCommonRepo = join(dir, "fifo-common-repo");
+				const fifoCommonGitDir = join(fifoCommonRepo, ".git");
+				mkdirSync(join(fifoCommonGitDir, "objects"), { recursive: true });
+				writeFileSync(join(fifoCommonGitDir, "HEAD"), "ref: refs/heads/main\n", "utf-8");
+				execFileSync("mkfifo", [join(fifoCommonGitDir, "commondir")]);
+				expect(resolveLocalGitDestinationSync(repo, fifoCommonRepo)).toBeUndefined();
+				expect(readCommonGitDir(fifoCommonGitDir)).toBeUndefined();
+				await expect(createRepoGitDelivery(fifoCommonRepo).tag("v-fifo", undefined, nextSha)).rejects.toThrow(
+					"delivery_repository_unverified",
+				);
+
+				const fifoDotGitRepo = join(dir, "fifo-dotgit-repo");
+				mkdirSync(fifoDotGitRepo, { recursive: true });
+				execFileSync("mkfifo", [join(fifoDotGitRepo, ".git")]);
+				expect(resolveLocalGitDestinationSync(repo, fifoDotGitRepo)).toBeUndefined();
+				await expect(createRepoGitDelivery(fifoDotGitRepo).tag("v-fifo", undefined, nextSha)).rejects.toThrow(
+					"delivery_repository_unverified",
+				);
+			}
+
+			// R22 #11 (cross-platform): oversized (>8192 bytes) commondir and .git markers fail closed immediately.
+			const bigCommonRepo = join(dir, "big-common-repo");
+			const bigCommonGitDir = join(bigCommonRepo, ".git");
+			mkdirSync(join(bigCommonGitDir, "objects"), { recursive: true });
+			writeFileSync(join(bigCommonGitDir, "HEAD"), "ref: refs/heads/main\n", "utf-8");
+			writeFileSync(join(bigCommonGitDir, "commondir"), `${"x".repeat(8193)}\n`, "utf-8");
+			expect(resolveLocalGitDestinationSync(repo, bigCommonRepo)).toBeUndefined();
+			expect(readCommonGitDir(bigCommonGitDir)).toBeUndefined();
+			await expect(createRepoGitDelivery(bigCommonRepo).tag("v-big", undefined, nextSha)).rejects.toThrow(
+				"delivery_repository_unverified",
+			);
+
+			const bigDotGitRepo = join(dir, "big-dotgit-repo");
+			mkdirSync(bigDotGitRepo, { recursive: true });
+			writeFileSync(join(bigDotGitRepo, ".git"), `gitdir: ${bareA}\n${"#".repeat(8193)}\n`, "utf-8");
+			expect(resolveLocalGitDestinationSync(repo, bigDotGitRepo)).toBeUndefined();
+			await expect(createRepoGitDelivery(bigDotGitRepo).tag("v-big", undefined, nextSha)).rejects.toThrow(
+				"delivery_repository_unverified",
+			);
 		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
-});
+}, 30_000);
 
 function makeActiveObjectiveProjection(objectiveId: string, title: string, now = "2026-11-26T12:00:00.000Z") {
 	const proj = emptyProjection();

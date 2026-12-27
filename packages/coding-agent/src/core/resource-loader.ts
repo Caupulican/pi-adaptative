@@ -73,6 +73,7 @@ import type {
 import { configFile, resourceDir } from "./storage/agent-paths.ts";
 import { collectResourceFilesRecursively, readResourceDirectory } from "./util/resource-traversal.ts";
 
+type ProfileOpts = { includeDiscovered?: boolean };
 /** Settings read by this module; the composition root passes SettingsManager. */
 export interface ResourceLoaderSettingsSource {
 	addDiscoveredResourceProfileDefinitions(profiles: Record<string, ResourceProfileSettings>): void;
@@ -85,8 +86,8 @@ export interface ResourceLoaderSettingsSource {
 	getProjectSettings(): Settings;
 	getResourceProfileFilter(kind: ResourceProfileKind): Required<ResourceProfileFilterSettings>;
 	isProjectTrusted(): boolean;
-	isResourceAllowedByProfile(kind: ResourceProfileKind, resourcePath: string, baseDir?: string): boolean;
-	isResourceExplicitlyDisabled(kind: ResourceProfileKind, resourcePath: string, baseDir?: string): boolean;
+	isResourceAllowedByProfile(kind: ResourceProfileKind, path: string, baseDir?: string, opts?: ProfileOpts): boolean;
+	isResourceExplicitlyDisabled(kind: ResourceProfileKind, path: string, baseDir?: string, opts?: ProfileOpts): boolean;
 	reload(): Promise<void>;
 	replaceDiscoveredResourceProfileDefinitions(profiles: Record<string, ResourceProfileSettings>): void;
 	setPackages(packages: PackageSource[]): void;
@@ -152,7 +153,11 @@ export interface ResourceLoader {
 		path: string,
 		options?: { exact?: boolean; metadata?: PathMetadata },
 	): Promise<{ extension: Extension | null; error: string | null; displaced?: Extension[] }>;
-	restoreDisplacedExtensions?(candidate: Extension, displaced: readonly Extension[]): void;
+	restoreDisplacedExtensions?(
+		candidate: Extension,
+		displaced: readonly Extension[],
+		prev?: readonly Extension[],
+	): void;
 	getReconcilableExtensionCandidates?(): Promise<ReconcilableExtensionCandidate[]>;
 	/** Pure admission denial reason for an extension path, or undefined when admitted. */
 	getExtensionAdmissionDenial?(path: string, scope?: PathMetadata["scope"]): string | undefined;
@@ -440,6 +445,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	private readonly alwaysTrustedInstructionRoots: string[];
 	private pendingReloadSnapshot: ResourceLoaderSnapshot | undefined;
 	private reloadCanonicalPaths: Map<string, string> | undefined;
+	private readonly displacedOrderByCandidate = new WeakMap<Extension, Extension[]>();
 
 	constructor(options: DefaultResourceLoaderOptions) {
 		this.cwd = resolvePath(options.cwd);
@@ -658,8 +664,9 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const agentEmbeddedProfiles: Record<string, ResourceProfileSettings> = {};
 		const activeProfileNames = this.settingsManager.getActiveResourceProfileNames();
 		// Metadata-only discovery of `<resource-profile>` blocks; denied/disabled files never contribute definitions.
+		const opts = { includeDiscovered: false };
 		for (const file of rawAgentsFiles) {
-			if (this.settingsManager.isResourceExplicitlyDisabled("agents", file.path, this.cwd)) continue;
+			if (this.settingsManager.isResourceExplicitlyDisabled("agents", file.path, this.cwd, opts)) continue;
 			try {
 				collectResourceProfileBlocks(file.rawContent, activeProfileNames, agentEmbeddedProfiles);
 			} catch {}
@@ -869,9 +876,12 @@ export class DefaultResourceLoader implements ResourceLoader {
 	async getReconcilableExtensionCandidates(): Promise<ReconcilableExtensionCandidate[]> {
 		const projectRoots = collectProjectInstructionRoots(this.cwd);
 		const { resolvedPaths, cliExtensionPaths } = await this.resolveConfiguredPackages(false, projectRoots);
-		const metadataByPath = new Map<string, PathMetadata>();
-		return this.collectAdmittedExtensionPlan(resolvedPaths, cliExtensionPaths, metadataByPath, projectRoots)
-			.candidates;
+		const plan = this.collectAdmittedExtensionPlan(resolvedPaths, cliExtensionPaths, new Map(), projectRoots);
+		return plan.candidates.filter(
+			(c) =>
+				this.checkExtensionAdmission(c.path, this.cwd, c.metadata?.scope, { exact: true, allowSynthetic: true })
+					.error === null && extensionDenial(this, c.path, c.metadata?.scope) === undefined,
+		);
 	}
 	private checkExtensionAdmission(
 		extensionPath: string,
@@ -938,22 +948,43 @@ export class DefaultResourceLoader implements ResourceLoader {
 				this.applyExtensionSourceInfo([loaded], new Map([[loaded.path, options.metadata]]));
 			}
 			// Drop any stale generation at the same path before registering the fresh one for _buildRuntime().
-			displaced = this.extensionsResult.extensions.filter(
-				(e) => e.path === loaded.path || e.resolvedPath === loaded.resolvedPath,
-			);
-			this.extensionsResult.extensions = this.extensionsResult.extensions.filter(
-				(e) => e.path !== loaded.path && e.resolvedPath !== loaded.resolvedPath,
-			);
-			this.extensionsResult.extensions.push(loaded);
+			const previousOrder = [...this.extensionsResult.extensions];
+			const same = (e: Extension) => e.path === loaded.path || e.resolvedPath === loaded.resolvedPath;
+			displaced = previousOrder.filter(same);
+			const firstIndex = previousOrder.findIndex(same);
+			const remaining = previousOrder.filter((e) => !same(e));
+			if (firstIndex >= 0) remaining.splice(firstIndex, 0, loaded);
+			else remaining.push(loaded);
+			this.extensionsResult.extensions = remaining;
+			this.displacedOrderByCandidate.set(loaded, previousOrder);
 		}
 		return displaced?.length ? { ...result, displaced } : result;
 	}
-	restoreDisplacedExtensions(candidate: Extension, displaced: readonly Extension[]): void {
-		const next = this.extensionsResult.extensions.filter(
-			(e) => e !== candidate && e.disposers !== candidate.disposers,
-		);
-		for (const ext of displaced) if (!next.some((e) => e.disposers === ext.disposers)) next.push(ext);
-		this.extensionsResult.extensions = next;
+	restoreDisplacedExtensions(
+		candidate: Extension,
+		displaced: readonly Extension[],
+		prev?: readonly Extension[],
+	): void {
+		const order = prev ?? this.displacedOrderByCandidate.get(candidate);
+		this.displacedOrderByCandidate.delete(candidate);
+		const cur = this.extensionsResult.extensions;
+		const without = cur.filter((e) => e !== candidate && e.disposers !== candidate.disposers);
+		if (order) {
+			const available = new Map([...without, ...displaced].map((e) => [e.disposers, e]));
+			const seen = new Set<object>();
+			this.extensionsResult.extensions = [...order, ...without].flatMap((ext) => {
+				const resolved = available.get(ext.disposers);
+				if (!resolved || seen.has(resolved.disposers)) return [];
+				seen.add(resolved.disposers);
+				return [resolved];
+			});
+			return;
+		}
+		const idx = cur.findIndex((e) => e === candidate || e.disposers === candidate.disposers);
+		const missing = displaced.filter((ext) => !without.some((e) => e.disposers === ext.disposers));
+		if (idx >= 0) without.splice(idx, 0, ...missing);
+		else without.push(...missing);
+		this.extensionsResult.extensions = without;
 	}
 	async loadIsolatedExtension(
 		extensionPath: string,
@@ -971,6 +1002,8 @@ export class DefaultResourceLoader implements ResourceLoader {
 	): Promise<{ extension: Extension | null; error: string | null }> {
 		const admission = this.checkExtensionAdmission(extensionPath, cwd, options?.scope, options);
 		if (admission.error !== null) return { extension: null, error: admission.error };
+		const denial = extensionDenial(this, admission.finalPath, options?.scope);
+		if (denial !== undefined) return { extension: null, error: denial };
 		return loadExtension(admission.finalPath, cwd, eventBus, runtime, {
 			fresh: true,
 			alreadyResolved: true,
@@ -1125,27 +1158,31 @@ export class DefaultResourceLoader implements ResourceLoader {
 				cliExtensionPaths,
 				metadataByPath,
 			);
-			const extensionPaths = candidates.map((candidate) => candidate.path);
 			// Workers load only passive bundled extensions (whole) and launch-granted files (tool-only); report refusals.
 			const workerCeiling = isWorkerSession();
-			const workerEmptyGrantErrors: Array<{ path: string; error: string }> = [];
-			const admittedExtensionPaths = workerCeiling
-				? extensionPaths
-						.filter((entry) => isWorkerAdmittedExtensionPath(entry, workerGrantedExtensionPaths))
-						.flatMap((entry) => {
-							const toolOnly = this.workerToolOnlyGrant(entry);
-							if (toolOnly !== undefined && toolOnly.length === 0) {
-								workerEmptyGrantErrors.push({ path: entry, error: WORKER_EMPTY_TOOL_GRANT_MESSAGE });
-								return [];
-							}
-							return [toolOnly ? { path: entry, toolOnly } : entry];
-						})
-				: extensionPaths;
+			const cliEnabledSet = new Set(cliEnabledExtensions.map((entry) => canonicalizePath(entry)));
+			const admissionErrors: Array<{ path: string; error: string }> = [];
+			const admittedExtensionPaths: Array<string | { path: string; toolOnly: readonly string[] }> = [];
+			for (const entryCandidate of candidates) {
+				const entry = entryCandidate.path;
+				if (workerCeiling && !isWorkerAdmittedExtensionPath(entry, workerGrantedExtensionPaths)) continue;
+				const toolOnly = workerCeiling ? this.workerToolOnlyGrant(entry) : undefined;
+				if (toolOnly !== undefined && toolOnly.length === 0) {
+					admissionErrors.push({ path: entry, error: WORKER_EMPTY_TOOL_GRANT_MESSAGE });
+					continue;
+				}
+				const denial = extensionDenial(this, entry, entryCandidate.metadata?.scope);
+				if (denial !== undefined) {
+					if (cliEnabledSet.has(canonicalizePath(entry))) admissionErrors.push({ path: entry, error: denial });
+					continue;
+				}
+				admittedExtensionPaths.push(toolOnly ? { path: entry, toolOnly } : entry);
+			}
 			const extensionsResult = await loadExtensions(admittedExtensionPaths, this.cwd, this.eventBus, {
 				agentDir: this.agentDir,
 				alreadyResolved: true,
 			});
-			extensionsResult.errors.push(...workerEmptyGrantErrors);
+			extensionsResult.errors.push(...admissionErrors);
 			loaded = extensionsResult.extensions;
 			if (workerCeiling) {
 				for (const path of cliEnabledExtensions.filter(

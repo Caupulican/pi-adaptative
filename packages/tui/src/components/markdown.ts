@@ -62,25 +62,21 @@ function trimPartialClosingFences(tokens: readonly Token[]): void {
 	if (!marker) {
 		return;
 	}
-
 	const fenceChar = marker[0];
 	const partialClosingFence = new RegExp(`\\n${fenceChar}{1,${marker.length - 1}}$`);
 	if (partialClosingFence.test(token.raw)) {
 		token.text = token.text.replace(partialClosingFence, "");
 	}
 }
-
 const markdownParser = new Marked();
 markdownParser.setOptions({
 	tokenizer: new StrictStrikethroughTokenizer(),
 });
-
 function lexMarkdown(source: string): readonly Token[] {
 	const tokens = markdownParser.lexer(source);
 	trimPartialClosingFences(tokens);
 	return tokens;
 }
-
 /**
  * Default text styling for markdown content.
  * Applied to all text unless overridden by markdown formatting.
@@ -103,7 +99,6 @@ export interface DefaultTextStyle {
 export type MarkdownAlertKind = AlertKind;
 
 const ALERT_MARKER = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*\n?/i;
-
 /**
  * Theme functions for markdown elements.
  * Each function takes text and returns styled text with ANSI codes.
@@ -147,7 +142,6 @@ export interface MarkdownOptions {
 	/** Preserve source ordered-list markers instead of normalizing them from the list start. */
 	preserveOrderedListMarkers?: boolean;
 }
-
 interface InlineStyleContext {
 	applyText: (text: string) => string;
 	stylePrefix: string;
@@ -160,7 +154,6 @@ export class Markdown extends CachedTextComponent implements Component {
 	private defaultStylePrefix?: string;
 	private streaming?: StreamingMarkdown;
 	private streamingActive = false;
-
 	constructor(
 		text: string,
 		paddingX: number,
@@ -174,7 +167,6 @@ export class Markdown extends CachedTextComponent implements Component {
 		this.defaultTextStyle = defaultTextStyle;
 		this.options = options ? { ...options } : {};
 	}
-
 	/** The live preview can defer work until the authoritative final Markdown render. */
 	setStreaming(streaming: boolean): void {
 		if (this.streamingActive === streaming) return;
@@ -182,13 +174,11 @@ export class Markdown extends CachedTextComponent implements Component {
 		if (streaming) this.streaming = new StreamingMarkdown();
 		this.renderState.invalidate();
 	}
-
 	override invalidate(): void {
 		super.invalidate();
 		this.streaming?.clear();
 		this.defaultStylePrefix = undefined;
 	}
-
 	protected layoutRows({ normalizedText, contentWidth }: PreparedTextBlock, width: number): TerminalRows {
 		const wrapped = this.streaming
 			? this.streaming.render(
@@ -211,7 +201,6 @@ export class Markdown extends CachedTextComponent implements Component {
 			isPassthrough: isImageLine,
 		});
 	}
-
 	private getBlockquotePrefix(token: Tokens.Blockquote): { alertKind?: AlertKind; prefix: string; width: number } {
 		const alertKind = this.theme.alert ? this.alertKindOf(token) : undefined;
 		const barStyle = alertKind
@@ -220,7 +209,6 @@ export class Markdown extends CachedTextComponent implements Component {
 		const prefix = barStyle("│ ");
 		return { alertKind, prefix, width: visibleWidth(prefix) };
 	}
-
 	private renderTokenRows(tokens: readonly Token[], width: number, start = 0, end = tokens.length): string[] {
 		const wrapped: string[] = [];
 		for (let i = start; i < end; i++) {
@@ -239,7 +227,6 @@ export class Markdown extends CachedTextComponent implements Component {
 		}
 		return wrapped;
 	}
-
 	private renderPlainPreview(text: string, width: number): string[] {
 		// The cut can start inside terminal control data. Only printable source reaches this preview.
 		const plain = Array.from(text, (char) => {
@@ -248,7 +235,6 @@ export class Markdown extends CachedTextComponent implements Component {
 		}).join("");
 		return ["…", ...wrapTextWithAnsi(this.applyDefaultStyle(plain), width)];
 	}
-
 	/**
 	 * Apply default text style to a string.
 	 * This is the base styling applied to all text content.
@@ -261,17 +247,14 @@ export class Markdown extends CachedTextComponent implements Component {
 		}
 		return this.applyConfiguredDefaultStyle(text);
 	}
-
 	private applyConfiguredDefaultStyle(text: string): string {
 		const style = this.defaultTextStyle;
 		if (!style) return text;
 		let styled = text;
-
 		// Apply foreground color (NOT background - that's applied at padding stage)
 		if (style.color) {
 			styled = style.color(styled);
 		}
-
 		// Apply text decorations using this.theme
 		if (style.bold) {
 			styled = this.theme.bold(styled);
@@ -285,41 +268,33 @@ export class Markdown extends CachedTextComponent implements Component {
 		if (style.underline) {
 			styled = this.theme.underline(styled);
 		}
-
 		return styled;
 	}
-
 	private getDefaultStylePrefix(): string {
 		if (!this.defaultTextStyle) {
 			return "";
 		}
-
 		if (this.defaultStylePrefix !== undefined) {
 			return this.defaultStylePrefix;
 		}
-
 		const sentinel = "\u0000";
 		const styled = this.applyConfiguredDefaultStyle(sentinel);
-
 		const sentinelIndex = styled.indexOf(sentinel);
 		this.defaultStylePrefix = sentinelIndex >= 0 ? styled.slice(0, sentinelIndex) : "";
 		return this.defaultStylePrefix;
 	}
-
 	private getStylePrefix(styleFn: (text: string) => string): string {
 		const sentinel = "\u0000";
 		const styled = styleFn(sentinel);
 		const sentinelIndex = styled.indexOf(sentinel);
 		return sentinelIndex >= 0 ? styled.slice(0, sentinelIndex) : "";
 	}
-
 	private getDefaultInlineStyleContext(): InlineStyleContext {
 		return {
 			applyText: (text: string) => this.applyDefaultStyle(text),
 			stylePrefix: this.getDefaultStylePrefix(),
 		};
 	}
-
 	private renderToken(
 		token: Token,
 		width: number,
@@ -327,12 +302,10 @@ export class Markdown extends CachedTextComponent implements Component {
 		styleContext?: InlineStyleContext,
 	): string[] {
 		const lines: string[] = [];
-
 		switch (token.type) {
 			case "heading": {
 				const headingLevel = token.depth;
 				const headingPrefix = `${"#".repeat(headingLevel)} `;
-
 				// Build a heading-specific style context so inline tokens (codespan, bold, etc.)
 				// restore heading styling after their own ANSI resets instead of falling back to
 				// the default text style.
@@ -342,12 +315,10 @@ export class Markdown extends CachedTextComponent implements Component {
 				} else {
 					headingStyleFn = (text: string) => this.theme.heading(this.theme.bold(text), headingLevel);
 				}
-
 				const headingStyleContext: InlineStyleContext = {
 					applyText: headingStyleFn,
 					stylePrefix: this.getStylePrefix(headingStyleFn),
 				};
-
 				const headingText = this.renderInlineTokens(token.tokens || [], headingStyleContext);
 				const styledHeading = headingLevel >= 2 ? headingStyleFn(headingPrefix) + headingText : headingText;
 				lines.push(styledHeading);
@@ -356,7 +327,6 @@ export class Markdown extends CachedTextComponent implements Component {
 				}
 				break;
 			}
-
 			case "paragraph": {
 				const paragraphText = this.renderInlineTokens(token.tokens || [], styleContext);
 				lines.push(paragraphText);
@@ -366,11 +336,9 @@ export class Markdown extends CachedTextComponent implements Component {
 				}
 				break;
 			}
-
 			case "text":
 				lines.push(this.renderInlineTokens([token], styleContext));
 				break;
-
 			case "code": {
 				const indent = this.theme.codeBlockIndent ?? "  ";
 				const label = this.theme.codeBlockLabel;
@@ -419,7 +387,6 @@ export class Markdown extends CachedTextComponent implements Component {
 				}
 				break;
 			}
-
 			case "list": {
 				const listLines = this.renderList(token as Tokens.List, 0, width, styleContext);
 				lines.push(...listLines);
@@ -427,13 +394,11 @@ export class Markdown extends CachedTextComponent implements Component {
 				// (the space token will handle it)
 				break;
 			}
-
 			case "table": {
 				const tableLines = this.renderTable(token as Tokens.Table, width, nextTokenType, styleContext);
 				lines.push(...tableLines);
 				break;
 			}
-
 			case "blockquote": {
 				const {
 					alertKind,
@@ -451,10 +416,8 @@ export class Markdown extends CachedTextComponent implements Component {
 					const lineWithReappliedStyle = line.replace(/\x1b\[0m/g, `\x1b[0m${quoteStylePrefix}`);
 					return quoteStyle(lineWithReappliedStyle);
 				};
-
 				// Calculate available width for quote content using actual measured border width (supports ambiguous-wide mode)
 				const quoteContentWidth = Math.max(1, width - quotePrefixWidth);
-
 				// Blockquotes contain block-level tokens (paragraph, list, code, etc.), so render
 				// children with renderToken() instead of renderInlineTokens().
 				// Default message style should not apply inside blockquotes.
@@ -473,12 +436,10 @@ export class Markdown extends CachedTextComponent implements Component {
 						...this.renderToken(quoteToken, quoteContentWidth, nextQuoteToken?.type, quoteInlineStyleContext),
 					);
 				}
-
 				// Avoid rendering an extra empty quote line before the outer blockquote spacing.
 				while (renderedQuoteLines.length > 0 && renderedQuoteLines[renderedQuoteLines.length - 1] === "") {
 					renderedQuoteLines.pop();
 				}
-
 				for (const quoteLine of renderedQuoteLines) {
 					const styledLine = applyQuoteStyle(quoteLine);
 					const wrappedLines = wrapTextWithAnsi(styledLine, quoteContentWidth);
@@ -491,36 +452,30 @@ export class Markdown extends CachedTextComponent implements Component {
 				}
 				break;
 			}
-
 			case "hr":
 				lines.push(this.theme.hr("─".repeat(Math.min(width, 80))));
 				if (nextTokenType && nextTokenType !== "space") {
 					lines.push(""); // Add spacing after horizontal rules (unless space token follows)
 				}
 				break;
-
 			case "html":
 				// Render HTML as plain text (escaped for terminal)
 				if ("raw" in token && typeof token.raw === "string") {
 					lines.push(this.applyDefaultStyle(token.raw.trim()));
 				}
 				break;
-
 			case "space":
 				// Space tokens represent blank lines in markdown
 				lines.push("");
 				break;
-
 			default:
 				// Handle any other token types as plain text
 				if ("text" in token && typeof token.text === "string") {
 					lines.push(token.text);
 				}
 		}
-
 		return lines;
 	}
-
 	/** The callout kind of a `> [!NOTE]` style quote, when its first line is the marker. */
 	private alertKindOf(token: Tokens.Blockquote): MarkdownAlertKind | undefined {
 		const first = token.tokens?.[0];
@@ -528,7 +483,6 @@ export class Markdown extends CachedTextComponent implements Component {
 		const match = ALERT_MARKER.exec(first.text);
 		return match ? (match[1].toLowerCase() as MarkdownAlertKind) : undefined;
 	}
-
 	/** The quote's tokens with the `[!KIND]` marker taken off the first paragraph. */
 	private withoutAlertMarker(token: Tokens.Blockquote): Token[] {
 		const [first, ...rest] = token.tokens ?? [];
@@ -541,7 +495,6 @@ export class Markdown extends CachedTextComponent implements Component {
 			(entry) => !(entry.type === "paragraph" && entry.text === ""),
 		);
 	}
-
 	/** Plain text with its references (paths, `#42`) in the theme's reference style; the rest keeps the surrounding style. */
 	private renderTextWithReferences(text: string, applyText: (text: string) => string, stylePrefix: string): string {
 		const reference = this.theme.reference;
@@ -559,7 +512,6 @@ export class Markdown extends CachedTextComponent implements Component {
 		if (last < text.length) parts.push(applyText(text.slice(last)));
 		return parts.join("");
 	}
-
 	private renderInlineTokens(tokens: Token[], styleContext?: InlineStyleContext): string {
 		const parts: string[] = [];
 		const resolvedStyleContext = styleContext ?? this.getDefaultInlineStyleContext();
@@ -568,7 +520,6 @@ export class Markdown extends CachedTextComponent implements Component {
 			const segments: string[] = text.split("\n");
 			return segments.map((segment: string) => applyText(segment)).join("\n");
 		};
-
 		for (const token of tokens) {
 			switch (token.type) {
 				case "text":
@@ -579,28 +530,23 @@ export class Markdown extends CachedTextComponent implements Component {
 						parts.push(this.renderTextWithReferences(token.text, applyTextWithNewlines, stylePrefix));
 					}
 					break;
-
 				case "paragraph":
 					// Paragraph tokens contain nested inline tokens
 					parts.push(this.renderInlineTokens(token.tokens || [], resolvedStyleContext));
 					break;
-
 				case "strong": {
 					const boldContent = this.renderInlineTokens(token.tokens || [], resolvedStyleContext);
 					parts.push((this.theme.strong ?? this.theme.bold)(boldContent), stylePrefix);
 					break;
 				}
-
 				case "em": {
 					const italicContent = this.renderInlineTokens(token.tokens || [], resolvedStyleContext);
 					parts.push((this.theme.emphasis ?? this.theme.italic)(italicContent), stylePrefix);
 					break;
 				}
-
 				case "codespan":
 					parts.push(this.theme.code(token.text), stylePrefix);
 					break;
-
 				case "link": {
 					const linkText = this.renderInlineTokens(token.tokens || [], resolvedStyleContext);
 					const styledLink = this.theme.link(this.theme.underline(linkText));
@@ -622,24 +568,20 @@ export class Markdown extends CachedTextComponent implements Component {
 					}
 					break;
 				}
-
 				case "br":
 					parts.push("\n");
 					break;
-
 				case "del": {
 					const delContent = this.renderInlineTokens(token.tokens || [], resolvedStyleContext);
 					parts.push(this.theme.strikethrough(delContent), stylePrefix);
 					break;
 				}
-
 				case "html":
 					// Render inline HTML as plain text
 					if ("raw" in token && typeof token.raw === "string") {
 						parts.push(applyTextWithNewlines(token.raw));
 					}
 					break;
-
 				default:
 					// Handle any other inline token types as plain text
 					if ("text" in token && typeof token.text === "string") {
@@ -647,19 +589,15 @@ export class Markdown extends CachedTextComponent implements Component {
 					}
 			}
 		}
-
 		while (stylePrefix && parts[parts.length - 1] === stylePrefix) {
 			parts.pop();
 		}
-
 		return parts.join("");
 	}
-
 	private getOrderedListMarker(item: Tokens.ListItem): string | undefined {
 		const match = /^(?: {0,3})(\d{1,9}[.)])[ \t]+/.exec(item.raw);
 		return match ? `${match[1]} ` : undefined;
 	}
-
 	/**
 	 * Render a list with proper nesting support
 	 */
@@ -668,7 +606,6 @@ export class Markdown extends CachedTextComponent implements Component {
 		const indent = "    ".repeat(depth);
 		// Use the list's start property (defaults to 1 for ordered lists)
 		const startNumber = typeof token.start === "number" ? token.start : 1;
-
 		for (let i = 0; i < token.items.length; i++) {
 			const item = token.items[i];
 			const bullet = token.ordered
@@ -684,14 +621,12 @@ export class Markdown extends CachedTextComponent implements Component {
 			const continuationPrefix = indent + " ".repeat(visibleWidth(marker));
 			const itemWidth = Math.max(1, width - visibleWidth(firstPrefix));
 			let renderedAnyLine = false;
-
 			for (const itemToken of item.tokens) {
 				if (itemToken.type === "list") {
 					lines.push(...this.renderList(itemToken as Tokens.List, depth + 1, width, styleContext));
 					renderedAnyLine = true;
 					continue;
 				}
-
 				const itemLines = this.renderToken(itemToken, itemWidth, undefined, styleContext);
 				for (const line of itemLines) {
 					for (const wrappedLine of wrapTextWithAnsi(line, itemWidth)) {
@@ -701,15 +636,12 @@ export class Markdown extends CachedTextComponent implements Component {
 					}
 				}
 			}
-
 			if (!renderedAnyLine) {
 				lines.push(firstPrefix);
 			}
 		}
-
 		return lines;
 	}
-
 	/**
 	 * Get the visible width of the longest word in a string.
 	 */
@@ -724,7 +656,6 @@ export class Markdown extends CachedTextComponent implements Component {
 		}
 		return Math.min(longest, maxWidth);
 	}
-
 	/**
 	 * Wrap a table cell to fit into a column.
 	 *
@@ -734,7 +665,6 @@ export class Markdown extends CachedTextComponent implements Component {
 	private wrapCellText(text: string, maxWidth: number): string[] {
 		return wrapTextWithAnsi(text, Math.max(1, maxWidth));
 	}
-
 	/**
 	 * Render a table with width-aware cell wrapping.
 	 * Cells that don't fit are wrapped to multiple lines.
@@ -747,11 +677,9 @@ export class Markdown extends CachedTextComponent implements Component {
 	): string[] {
 		const lines: string[] = [];
 		const numCols = token.header.length;
-
 		if (numCols === 0) {
 			return lines;
 		}
-
 		// Calculate border overhead: "│ " + (n-1) * " │ " + " │"
 		// = 2 + (n-1) * 3 + 2 = 3n + 1
 		const borderOverhead = 3 * numCols + 1;
@@ -764,9 +692,7 @@ export class Markdown extends CachedTextComponent implements Component {
 			}
 			return fallbackLines;
 		}
-
 		const maxUnbrokenWordWidth = 30;
-
 		// Calculate natural column widths (what each column needs without constraints)
 		const renderedHeaders: string[] = new Array(numCols);
 		const renderedRows: string[][] = new Array(token.rows.length);
@@ -792,25 +718,20 @@ export class Markdown extends CachedTextComponent implements Component {
 			}
 			renderedRows[rowIndex] = renderedRow;
 		}
-
 		let minColumnWidths = minWordWidths;
 		let minCellsWidth = minColumnWidths.reduce((a, b) => a + b, 0);
-
 		if (minCellsWidth > availableForCells) {
 			minColumnWidths = new Array(numCols).fill(1);
 			const remaining = availableForCells - numCols;
-
 			if (remaining > 0) {
 				const totalWeight = minWordWidths.reduce((total, width) => total + Math.max(0, width - 1), 0);
 				const growth = minWordWidths.map((width) => {
 					const weight = Math.max(0, width - 1);
 					return totalWeight > 0 ? Math.floor((weight / totalWeight) * remaining) : 0;
 				});
-
 				for (let i = 0; i < numCols; i++) {
 					minColumnWidths[i] += growth[i] ?? 0;
 				}
-
 				const allocated = growth.reduce((total, width) => total + width, 0);
 				let leftover = remaining - allocated;
 				for (let i = 0; leftover > 0 && i < numCols; i++) {
@@ -818,14 +739,11 @@ export class Markdown extends CachedTextComponent implements Component {
 					leftover--;
 				}
 			}
-
 			minCellsWidth = minColumnWidths.reduce((a, b) => a + b, 0);
 		}
-
 		// Calculate column widths that fit within available width
 		const totalNaturalWidth = naturalWidths.reduce((a, b) => a + b, 0) + borderOverhead;
 		let columnWidths: number[];
-
 		if (totalNaturalWidth <= availableWidth) {
 			// Everything fits naturally
 			columnWidths = naturalWidths.map((width, index) => Math.max(width, minColumnWidths[index]));
@@ -844,7 +762,6 @@ export class Markdown extends CachedTextComponent implements Component {
 				}
 				return minWidth + grow;
 			});
-
 			// Adjust for rounding errors - distribute remaining space
 			const allocated = columnWidths.reduce((a, b) => a + b, 0);
 			let remaining = availableForCells - allocated;
@@ -862,7 +779,6 @@ export class Markdown extends CachedTextComponent implements Component {
 				}
 			}
 		}
-
 		// Borders take the rule tone, so the cells carry the eye; columns follow the markdown alignment row.
 		const border = (text: string) => this.theme.hr(text);
 		const bar = border("│");
@@ -874,7 +790,6 @@ export class Markdown extends CachedTextComponent implements Component {
 			return text + " ".repeat(gap);
 		};
 		const joinRow = (cells: string[]) => `${bar} ${cells.join(` ${bar} `)} ${bar}`;
-
 		const borderCells = columnWidths.map((width) => "─".repeat(width));
 		const wrapRow = (row: string[]) => row.map((text, index) => this.wrapCellText(text, columnWidths[index]));
 		const pushRow = (cells: string[][], header = false) => {
@@ -887,12 +802,10 @@ export class Markdown extends CachedTextComponent implements Component {
 				lines.push(joinRow(parts));
 			}
 		};
-
 		lines.push(border(`┌─${borderCells.join("─┬─")}─┐`));
 		pushRow(wrapRow(renderedHeaders), true);
 		const separator = border(`├─${borderCells.join("─┼─")}─┤`);
 		lines.push(separator);
-
 		// A row rule appears only when some body cell wraps.
 		const wrappedRows = renderedRows.map(wrapRow);
 		const anyWrapped = wrappedRows.some((cells) => cells.some((cell) => cell.length > 1));
@@ -901,7 +814,6 @@ export class Markdown extends CachedTextComponent implements Component {
 			pushRow(wrappedRows[index]);
 		}
 		lines.push(border(`└─${borderCells.join("─┴─")}─┘`));
-
 		if (nextTokenType && nextTokenType !== "space") {
 			lines.push(""); // Add spacing after table
 		}
