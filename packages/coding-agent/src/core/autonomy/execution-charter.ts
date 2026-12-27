@@ -132,13 +132,13 @@ const TAG_AND_PUSH_SRC = `tag(?:ging)?\\s+(${TAG_JOIN_SRC})\\s+push(?:ing)?`;
 const COMPOUND_TAG_VERB_SRC = `(?:creat(?:e|ing)(?:\\s*,\\s*|\\s+(?:${TAG_JOIN_SRC})\\s+))?tag(?:ging)?\\s+(?:${TAG_JOIN_SRC})\\s+push(?:ing)?`;
 const SIMPLE_TAG_VERB_SRC = `(?:create(?:\\s+(?:${TAG_JOIN_SRC})\\s+push)?|creating(?:\\s+(?:${TAG_JOIN_SRC})\\s+pushing)?|push|pushing)`;
 const TAG_DIRECTIVE_RE = new RegExp(
-	`\\b(?:(${COMPOUND_TAG_VERB_SRC})(?:${TAG_TOKEN_SEP_SRC}${TAG_MOD_SRC}tag${TAG_TOKEN_SEP_SRC}${TAG_TOKEN_SRC}|(?!${TAG_TOKEN_SEP_SRC}(?:${TAG_MOD_SRC})?tags?(?:\\s|$))${TAG_TOKEN_SEP_SRC}${TAG_TOKEN_SRC})|(?:(${SIMPLE_TAG_VERB_SRC})\\s+)?(?:${TAG_MOD_SRC})tag${TAG_TOKEN_SEP_SRC}${TAG_TOKEN_SRC})`,
+	`\\b(?:(${COMPOUND_TAG_VERB_SRC})(?:${TAG_TOKEN_SEP_SRC}${TAG_MOD_SRC}tag${TAG_TOKEN_SEP_SRC}${TAG_TOKEN_SRC}|(?!${TAG_TOKEN_SEP_SRC}(?:${TAG_MOD_SRC})?tags?(?:\\s|$))${TAG_TOKEN_SEP_SRC}${TAG_TOKEN_SRC})|(?:(${SIMPLE_TAG_VERB_SRC})[^\\S\\r\\n]+)?(?:${TAG_MOD_SRC})tag${TAG_TOKEN_SEP_SRC}${TAG_TOKEN_SRC})`,
 	"gi",
 );
 const TAG_NOUN_SRC = `${TAG_MOD_SRC}tags?\\b`;
 const TAG_JOIN_RE = new RegExp(`\\s(${TAG_JOIN_SRC})\\s`, "i");
 const UNNAMED_TAG_PUSH_RE = new RegExp(
-	`\\b(?:(?:create|creating)\\s+(?:${TAG_JOIN_SRC})\\s+)?push(?:ing)?\\s+${TAG_NOUN_SRC}`,
+	`\\b(?:(?:create|creating)\\s+(?:${TAG_JOIN_SRC})\\s+)?push(?:ing)?[^\\S\\r\\n]+${TAG_NOUN_SRC}`,
 	"gi",
 );
 // Each marker is a single token outside both the Git ref and deploy target alphabets.
@@ -178,6 +178,7 @@ const ACTION_STARTS = new Set([
 const NEXT_DEST_RE = new RegExp(`(\\s+)(${QUOTED_DEST_SRC}|[^\\s,;&()/][^\\s,;&]*)`, "iy");
 const startsAction = (word: string) =>
 	ACTION_STARTS.has(word) || /^(?:grant|give|full(?:authorization)?|add|set(?:up)?)$/.test(word);
+const startsLineAction = (word: string) => word === "git" || startsAction(word.replace(/[.!?:)\]}]+$/, ""));
 const DEPLOY_STOP_WORDS = new Set(["when", "after", "if", "only", "and", "or", "to"]);
 const COMMIT_OBJECTS = new Set(["changes", "code", "file", "files", "it", "this", "anything"]);
 const PUBLISH_OBJECTS = new Set(["package", "it", "this"]);
@@ -242,16 +243,21 @@ const WINDOWS_VALUE_SRC = `(?:"${WIN_Q_ROOT}[^"\\r\\n]*"|"(?!${WIN_Q_ROOT})${DQ_
 const SHELL_VALUE_SRC = `(?:\\\\[^\\r\\n]|${SHELL_QUOTE_SRC}|[^\\s;&|"'\\\\\`])+`;
 const GIT_VALUE_SRC = `(?:(?=${WINDOWS_PATH_SRC})${WINDOWS_VALUE_SRC}|(?!${WINDOWS_PATH_SRC})${SHELL_VALUE_SRC})`;
 const GIT_LONG_VAL_OPT = "(?:git-dir|work-tree|namespace|exec-path|super-prefix|config-env|attr-source)";
+const GIT_VERBS = ["push", "commit", "branch"];
+const GIT_VERB_SRC = `pull|${GIT_VERBS.join("|")}`;
+const DIRECT_PUSH_TAG_RE = new RegExp(`^[ \\t]+${TAG_NOUN_SRC}(?=$|[\\s,;&)\\]}]|\\.(?=[\\s,;&)\\]}]|$))`, "i");
 function gitPrefix(executable: string, value: string): string {
 	const qCmd = (q: '"' | "'") =>
 		`${q === "'" ? "(?<!\\w)" : ""}${q}(?:[^${q}\\s,;&|\\\\/]*[\\\\/](?:[^${q}\\r\\n,;&|]*[\\\\/])?)?${executable}${q}`;
 	const command = `(?:\\b${executable}|${qCmd('"')}|${qCmd("'")})`;
+	// A later quoted option or ref must not turn a path's final backslash into an escaped quote.
+	const path = `(?:core\\.worktree=)?"(?:core\\.worktree=(?!/)|(?![\\w.-]+=|/))[^"\\r\\n]*\\\\"(?=[ \\t]+(?:-c|-(?!c)[a-z](?=[ \\t]|$)|--[\\w-]+|(?:${GIT_VERB_SRC})(?![\\w-])))`;
+	value = `(?:${path}|${value})`;
 	const option = `(?:-c[ \\t]*${value}|-(?!c)[a-z]|--${GIT_LONG_VAL_OPT}(?:=|[ \\t]+)${value}|--(?!${GIT_LONG_VAL_OPT}(?:[= \\t]|$))[\\w-]+(?:=${value})?)`;
 	return `${command}(?:[ \\t]+${option})*`;
 }
-const GIT_VERBS = ["push", "commit", "branch"];
 const GIT_COMMAND_RE = new RegExp(
-	`(?:${gitPrefix("git\\.exe", WINDOWS_VALUE_SRC)}|${gitPrefix("git", GIT_VALUE_SRC)})(?:[ \\t]+(pull|${GIT_VERBS.join("|")})(?![\\w-]))?|\\b(pull)(?=[ \\t]+(?:--?[\\w-]+|[\\w.-]+/|(?:origin|upstream)\\b))`,
+	`(?:${gitPrefix("git\\.exe", WINDOWS_VALUE_SRC)}|${gitPrefix("git", GIT_VALUE_SRC)})(?:[ \\t]+(${GIT_VERB_SRC})(?![\\w-]))?|\\b(pull)(?=[ \\t]+(?:--?[\\w-]+|[\\w.-]+/|(?:origin|upstream)\\b))`,
 	"gi",
 );
 function commandArgsEnd(text: string, end: number, singleLine = false): number {
@@ -261,8 +267,7 @@ function commandArgsEnd(text: string, end: number, singleLine = false): number {
 		if (!m) return end;
 		const [gap, raw] = [m[1]!, m[2]!];
 		const arg = raw.toLowerCase();
-		if (/[\r\n]/.test(gap) && (singleLine || (!depth.some(Boolean) && (startsAction(arg) || arg === "git"))))
-			return end;
+		if (/[\r\n]/.test(gap) && (singleLine || (!depth.some(Boolean) && startsLineAction(arg)))) return end;
 		if (!depth.some(Boolean) && (/[,;&]/.test(gap) || (DEST_BOUNDARIES.has(arg) && !/^(?:on)?to$/.test(arg))))
 			return end;
 		if (singleLine && /^[[({]/.test(arg)) return end;
@@ -281,15 +286,50 @@ function commandArgsEnd(text: string, end: number, singleLine = false): number {
 			} else if (")]}".includes(c) && --depth[")]}".indexOf(c)]! < 0) return end - raw.length + k;
 		}
 		if (singleLine && depth.some(Boolean)) return openAt;
+		// Keep an attached refusal visible without exposing the preceding ref as a grant.
+		const cut = singleLine && !q ? attachedRefusalLen(text, arg, end) : 0;
+		if (cut) return end - cut;
 		if (!q && !depth.some(Boolean) && /[.!?]$/.test(arg) && !/^\.{1,2}$/.test(arg)) return end - 1;
 	}
+}
+function attachedRefusalLen(text: string, arg: string, end: number): number {
+	const m = /[.:/](do|don'?t|never|no|without)$/.exec(arg);
+	const after = m ? text.slice(end) : "";
+	if (!m || !/^\s+\S/.test(after) || (m[1] === "do" && !/^\s+not\s/i.test(after))) return 0;
+	const win = text.slice(end - m[0].length + 1, end - m[0].length + 97);
+	const toks = tokenizeNegText(win);
+	const itemEnd = matchNegItem(win, toks, m[1] === "do" ? 2 : 1);
+	if (itemEnd < 0) return 0;
+	const t = toks[itemEnd];
+	const bad = t?.lower === "/" && t.start === toks[itemEnd - 1]!.end && matchNegItem(win, toks, itemEnd + 1) < 0;
+	return bad ? 0 : m[0].length;
+}
+const PUSH_ARG_RE = new RegExp(`${SHELL_QUOTE_SRC}|[^\\s]+`, "g");
+const TAG_REFSPEC_RE = /^(?:[^:]*:)?\+?refs\/tags\/[^:]*$/i;
+function isTagOnlyPushArgs(rawArgs: string): boolean {
+	const pos: string[] = [];
+	let [hasTag, hasRemote, skip, dash] = [false, false, false, false];
+	for (const [raw] of rawArgs.matchAll(PUSH_ARG_RE)) {
+		if (skip) skip = false;
+		else if (!dash && raw === "--") dash = true;
+		else if (!dash && raw.startsWith("-")) {
+			hasTag ||= /^--tags$/i.test(raw);
+			hasRemote ||= /^--repo(?:=|$)/i.test(raw);
+			skip = /^(?:-o|--(?:push-option|repo|receive-pack|exec|signed|force-with-lease))$/i.test(raw);
+		} else pos.push(/^["'`].*["'`]$/.test(raw) && raw[0] === raw.at(-1) ? raw.slice(1, -1) : raw);
+	}
+	let i = !hasRemote && pos.length > 0 && pos[0]!.toLowerCase() !== "tag" && !TAG_REFSPEC_RE.test(pos[0]!) ? 1 : 0;
+	for (; i < pos.length; i++) {
+		if (pos[i]!.toLowerCase() === "tag" && i + 1 < pos.length) [hasTag, i] = [true, i + 1];
+		else if (TAG_REFSPEC_RE.test(pos[i]!)) hasTag = true;
+		else return false;
+	}
+	return hasTag;
 }
 const isActionSeg = (s: string) => startsAction(s.toLowerCase()) || /^(?:tags|branches|branching)$/i.test(s);
 function isGitPathPrefix(p: string): boolean {
 	if (/^(?:[a-z]:|\.{1,2}|~)[\\/]|^\\\\|^\/[^/]+\//i.test(p)) return true;
-	if (p.length < 2 || (p.endsWith("/") && p.includes(":"))) return false;
-	const first = p.slice(0, p.search(/[\\/]/));
-	return !!first && !first.includes(":") && !isActionSeg(first);
+	return p.length > 1 && !p.startsWith("/") && !p.includes(":");
 }
 function normalizeGitCommands(text: string): string {
 	let [out, cur] = ["", 0];
@@ -299,18 +339,20 @@ function normalizeGitCommands(text: string): string {
 		let start = m.index;
 		if (m[1] && !/["']/.test(m[0][0]!) && /[\\/]/.test(text[start - 1] ?? "")) {
 			while (start > cur && !/[\s,;&|"'`()[\]{}]/.test(text[start - 1]!)) start--;
-			while (start < m.index && !isGitPathPrefix(text.slice(start, m.index))) {
-				const slash = text.indexOf("/", start);
-				if (slash >= 0 && slash < m.index && isActionSeg(text.slice(start, slash))) start = slash + 1;
-				else {
-					start = m.index;
-					break;
-				}
+			// A slash immediately after the preceding verb is a join, not an absolute path.
+			if (start === cur && cur && text[start] === "/") start++;
+			for (const part of text.slice(start, m.index).split("/")) {
+				if (!isActionSeg(part)) break;
+				start += part.length + 1;
 			}
+			if (!isGitPathPrefix(text.slice(start, m.index))) start = m.index;
 		}
-		const pull = (m[1] ?? m[2])!.toLowerCase() === "pull";
-		out += text.slice(cur, start) + (pull ? PULL_ACTION_PLACEHOLDER : `git ${m[1]}`);
-		cur = pull ? commandArgsEnd(text, m.index + m[0].length, true) : m.index + m[0].length;
+		const verb = (m[1] ?? m[2])!.toLowerCase();
+		const end = m.index + m[0].length;
+		out += text.slice(cur, start) + (verb === "pull" ? PULL_ACTION_PLACEHOLDER : `git ${verb}`);
+		cur = verb === "push" && DIRECT_PUSH_TAG_RE.test(text.slice(end)) ? end : commandArgsEnd(text, end, true);
+		// A remote-qualified tag refspec alone grants neither branch push nor local tag creation.
+		if (verb === "push" && isTagOnlyPushArgs(text.slice(end, cur))) out += " tags";
 		if (/^[[({]/.test(text[cur] ?? "")) out += " ";
 	}
 	return out + text.slice(cur);
@@ -489,7 +531,7 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 			if (next) {
 				const ref = normalizePromptTagToken(next[2]!, parenDepth > 0);
 				const low = ref.token.toLowerCase();
-				nextAction = !ref.quoted && /[\r\n]/.test(next[1]!) && startsAction(low);
+				nextAction = !ref.quoted && /[\r\n]/.test(next[1]!) && startsLineAction(low);
 				if (!nextAction && (ref.quoted || !DEST_BOUNDARIES.has(low))) {
 					ambiguous = true;
 					end = NEXT_DEST_RE.lastIndex - ref.trailingLength;
@@ -701,27 +743,29 @@ const acquisitionDenials = {
 	network_downloads: "Network downloads are not authorized in the execution charter",
 	shell_execution: "External shell execution is not authorized in the execution charter",
 };
+const deny = (reason: string, missingAuthority: string) => ({ outcome: "deny" as const, reason, missingAuthority });
 function missingAcquisition(key: keyof ExecutionCharterAcquisitionPolicy): AuthorityDecision {
-	return { outcome: "deny", reason: acquisitionDenials[key], missingAuthority: `acquisition:${key}` };
+	return deny(acquisitionDenials[key], `acquisition:${key}`);
 }
 function acquisitionDecision(
 	charter: ExecutionCharterAcquisitionPolicy,
 	effective: ExecutionCharterAcquisitionPolicy,
 	key: keyof ExecutionCharterAcquisitionPolicy,
+	networkRequested = false,
 ): AuthorityDecision {
 	if (!effective[key]) return missingAcquisition(key);
-	return { outcome: "allow", grantRef: `${charter[key] ? "charter" : "grant"}:acquisition.${key}` };
-}
-function gitDecision(
-	git: ExecutionCharterGitPolicy,
-	key: Exclude<keyof ExecutionCharterGitPolicy, "force_push">,
-): AuthorityDecision {
-	if (git[key]) return { outcome: "allow", grantRef: `charter:git.${key}` };
+	if (networkRequested && !effective.network_downloads) return missingAcquisition("network_downloads");
 	return {
-		outcome: "deny",
-		reason: `Git ${key} is not authorized in the execution charter`,
-		missingAuthority: `git:${key}`,
+		outcome: "allow",
+		grantRef: `${charter[key] && (!networkRequested || charter.network_downloads) ? "charter" : "grant"}:acquisition.${key}`,
 	};
+}
+function gitDecision(git: ExecutionCharterGitPolicy, key: keyof ExecutionCharterGitPolicy): AuthorityDecision {
+	if (git[key]) return { outcome: "allow", grantRef: `charter:git.${key}` };
+	return deny(
+		`Git ${key === "force_push" ? "force push" : key} is not authorized in the execution charter`,
+		`git:${key}`,
+	);
 }
 /**
  * Mechanically evaluates an action against the compiled ExecutionCharter (and optional live owner
@@ -734,30 +778,17 @@ export function evaluateCharterAuthority(
 ): AuthorityDecision {
 	// Destructive check
 	if (action.destructiveRequested || action.kind === "destructive" || action.kind.startsWith("destructive:")) {
-		return {
-			outcome: "deny",
-			reason: "Destructive actions are not authorized in the execution charter",
-			missingAuthority: "system:destructive",
-		};
+		return deny("Destructive actions are not authorized in the execution charter", "system:destructive");
 	}
 
 	// Force-push check, deliberately ABOVE the plain push check: a force push rewrites published
 	// history, so a `git.push` grant never authorizes it and an ungranted force push is denied even
 	// when pushing is allowed.
 	if (action.forcePushRequested || action.kind === "force_push" || action.kind === "git_force_push") {
-		if (!charter.git.force_push) {
-			return {
-				outcome: "deny",
-				reason: "Git force push is not authorized in the execution charter",
-				missingAuthority: "git:force_push",
-			};
-		}
-		return { outcome: "allow", grantRef: "charter:git.force_push" };
+		return gitDecision(charter.git, "force_push");
 	}
 
-	if (action.pushRequested || action.kind === "push" || action.kind === "git_push") {
-		return gitDecision(charter.git, "push");
-	}
+	if (action.pushRequested || /^(?:git_)?push$/.test(action.kind)) return gitDecision(charter.git, "push");
 	if (action.kind === "commit" || action.kind === "git_commit") return gitDecision(charter.git, "commit");
 	if (action.kind === "create_tag" || action.kind === "git_tag") return gitDecision(charter.git, "create_tag");
 	if (action.kind === "create_branch" || action.kind === "git_branch")
@@ -765,57 +796,39 @@ export function evaluateCharterAuthority(
 
 	// Package publish check
 	if (action.publishRequested || action.kind === "publish" || action.kind === "package_publish") {
-		if (!charter.release.package_publish) {
-			return {
-				outcome: "deny",
-				reason: "Package publish is not authorized in the execution charter",
-				missingAuthority: "release:package_publish",
-			};
-		}
+		if (!charter.release.package_publish)
+			return deny("Package publish is not authorized in the execution charter", "release:package_publish");
 		return { outcome: "allow", grantRef: "charter:release.package_publish" };
 	}
 
 	// Deploy check (PH-103: exact deploy target)
 	if (action.deployRequested || action.kind === "deploy" || action.kind.startsWith("deploy")) {
-		if (charter.release.deploy_targets.length === 0) {
-			return {
-				outcome: "deny",
-				reason: "Deployment is not authorized in the execution charter (no deploy targets)",
-				missingAuthority: "release:deploy",
-			};
-		}
+		if (charter.release.deploy_targets.length === 0)
+			return deny("Deployment is not authorized in the execution charter (no deploy targets)", "release:deploy");
 		if (action.deployTarget && !charter.release.deploy_targets.includes(action.deployTarget)) {
-			return {
-				outcome: "deny",
-				reason: `Deployment target '${action.deployTarget}' is not authorized in the execution charter`,
-				missingAuthority: `release:deploy:${action.deployTarget}`,
-			};
+			return deny(
+				`Deployment target '${action.deployTarget}' is not authorized in the execution charter`,
+				`release:deploy:${action.deployTarget}`,
+			);
 		}
 		return { outcome: "allow", grantRef: "charter:release.deploy" };
 	}
 
 	// Cost budget check
-	if (action.costIncurred && charter.max_cost_usd != null) {
-		if (action.costIncurred > charter.max_cost_usd) {
-			return {
-				outcome: "deny",
-				reason: `Action cost ($${action.costIncurred}) exceeds charter max cost ($${charter.max_cost_usd})`,
-				missingAuthority: "budget:cost_ceiling",
-			};
-		}
+	if (action.costIncurred && charter.max_cost_usd != null && action.costIncurred > charter.max_cost_usd) {
+		return deny(
+			`Action cost ($${action.costIncurred}) exceeds charter max cost ($${charter.max_cost_usd})`,
+			"budget:cost_ceiling",
+		);
 	}
 
 	// External acquisition check: combine compiled charter grants with live mid-session owner grants
 	// so explicit mid-session authorization (e.g., package.install) is not blocked by stale start_only state.
 	const acquisition = resolveCharterAcquisitionPolicy(charter, grantedAuthority);
-	if (/^(?:external[_:])?package_install$/.test(action.kind)) {
-		if (acquisition.package_installs && action.networkRequested && !acquisition.network_downloads)
-			return missingAcquisition("network_downloads");
-		return acquisitionDecision(charter.acquisition, acquisition, "package_installs");
-	}
-	if (action.networkRequested || /^(?:external[_:])?network_download$/.test(action.kind)) {
-		return acquisitionDecision(charter.acquisition, acquisition, "network_downloads");
-	}
+	const acq = (k: keyof ExecutionCharterAcquisitionPolicy, net = false) =>
+		acquisitionDecision(charter.acquisition, acquisition, k, net);
+	if (/^(?:external[_:])?package_install$/.test(action.kind)) return acq("package_installs", action.networkRequested);
+	if (/^(?:external[_:])?network_download$/.test(action.kind)) return acq("network_downloads");
 	if (action.kind === "external_acquisition" || action.kind === "external:acquisition") {
 		if (!acquisition.package_installs) return missingAcquisition("package_installs");
 		if (!acquisition.network_downloads) return missingAcquisition("network_downloads");
@@ -827,19 +840,17 @@ export function evaluateCharterAuthority(
 					: "grant:acquisition",
 		};
 	}
-	if (/^(?:external[_:])?shell_execution$/.test(action.kind)) {
-		return acquisitionDecision(charter.acquisition, acquisition, "shell_execution");
-	}
+	if (/^(?:external[_:])?shell_execution$/.test(action.kind)) return acq("shell_execution", action.networkRequested);
 
 	// PH-104: Closed-world impact: unknown git/release/external/destructive action classes default DENY
 	if (/^(?:git|release|external|destructive|publish|deploy)/.test(action.kind)) {
-		return {
-			outcome: "deny",
-			reason: `Action kind '${action.kind}' is an unauthorized high-impact git/release/external/destructive action`,
-			missingAuthority: `action:${action.kind}`,
-		};
+		return deny(
+			`Action kind '${action.kind}' is an unauthorized high-impact git/release/external/destructive action`,
+			`action:${action.kind}`,
+		);
 	}
 
+	if (action.networkRequested) return acquisitionDecision(charter.acquisition, acquisition, "network_downloads");
 	// Default permit for standard internal autonomous operations
 	return { outcome: "allow", grantRef: `charter:standard:${action.kind}` };
 }
@@ -868,9 +879,6 @@ export class DurableAuthorityBlockLedger {
 		return record;
 	}
 	getBlocks(objectiveId?: string): readonly AuthorityBlockRecord[] {
-		if (objectiveId) {
-			return this.blocks.filter((b) => b.objective_id === objectiveId);
-		}
-		return this.blocks;
+		return objectiveId ? this.blocks.filter((b) => b.objective_id === objectiveId) : this.blocks;
 	}
 }

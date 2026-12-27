@@ -8647,8 +8647,18 @@ it("preserves Git grant references, denial keys and force-push precedence", () =
 	}
 	expect(evaluateCharterAuthority(allowed, { kind: "push", forcePushRequested: true })).toMatchObject({
 		outcome: "deny",
+		reason: "Git force push is not authorized in the execution charter",
 		missingAuthority: "git:force_push",
 	});
+	expect(
+		evaluateCharterAuthority(
+			compileExecutionCharter({
+				objectiveId: "r47-force-push",
+				initialGrants: { git: { force_push: true } },
+			}),
+			{ kind: "git_force_push" },
+		),
+	).toEqual({ outcome: "allow", grantRef: "charter:git.force_push" });
 	expect(evaluateCharterAuthority(denied, { kind: "package_install" })).toMatchObject({
 		outcome: "deny",
 		missingAuthority: "acquisition:package_installs",
@@ -8670,6 +8680,51 @@ it("preserves Git grant references, denial keys and force-push precedence", () =
 	expect(evaluateCharterAuthority(denied, { kind: "external:custom" })).toMatchObject({
 		outcome: "deny",
 		missingAuthority: "action:external:custom",
+	});
+});
+
+it("requires the action's own authority alongside requested network access", () => {
+	const charter = compileExecutionCharter({ objectiveId: "r47-network" });
+	const network = { allowNetworkDownloads: true };
+	for (const [kind, missingAuthority] of [
+		["external:custom", "action:external:custom"],
+		["git_unknown", "action:git_unknown"],
+		["external_acquisition", "acquisition:package_installs"],
+		["external:package_install", "acquisition:package_installs"],
+		["external:shell_execution", "acquisition:shell_execution"],
+	] as const) {
+		expect(evaluateCharterAuthority(charter, { kind, networkRequested: true }, network)).toMatchObject({
+			outcome: "deny",
+			missingAuthority,
+		});
+	}
+	const shell = { kind: "external_shell_execution", networkRequested: true };
+	expect(evaluateCharterAuthority(charter, shell, { shell_execution: true })).toMatchObject({
+		outcome: "deny",
+		missingAuthority: "acquisition:network_downloads",
+	});
+	expect(evaluateCharterAuthority(charter, shell, { ...network, shell_execution: true })).toEqual({
+		outcome: "allow",
+		grantRef: "grant:acquisition.shell_execution",
+	});
+	expect(
+		evaluateCharterAuthority(
+			charter,
+			{ kind: "external:acquisition", networkRequested: true },
+			{ ...network, package_installs: true },
+		),
+	).toEqual({ outcome: "allow", grantRef: "grant:acquisition" });
+	expect(evaluateCharterAuthority(charter, { kind: "read", networkRequested: true }, network)).toEqual({
+		outcome: "allow",
+		grantRef: "grant:acquisition.network_downloads",
+	});
+	const charterWithShell = compileExecutionCharter({
+		objectiveId: "r47-network-mixed",
+		initialGrants: { acquisition: { shell_execution: true } },
+	});
+	expect(evaluateCharterAuthority(charterWithShell, shell, network)).toEqual({
+		outcome: "allow",
+		grantRef: "grant:acquisition.shell_execution",
 	});
 });
 
@@ -9187,6 +9242,7 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"push, but do not tag and/or push origin\npip install requests or deploy to staging",
 				"push, but do not tag and/or push origin\ngrant full authorization",
 				"push, but do not tag and/or push origin\ngit -C repo pull origin main or deploy to staging",
+				"push, but do not tag and/or push origin\ngit commit or deploy to staging",
 				"do not npm install lodash or deploy to staging",
 				"do not run pytest or commit",
 				"do not download assets or deploy to staging",
@@ -9264,9 +9320,22 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"push, but do not push/tools\\git.exe pull origin main",
 				"push, but do not push/C:\\Tools\\git.exe pull origin main",
 				"do not commit/bin/git pull origin main or deploy to staging",
+				"do not git commit/bin/git pull origin main or deploy to staging",
+				"do not git commit/push/git pull origin main or deploy to staging",
+				`do not git commit/${"push/".repeat(128)}git pull origin main or deploy to staging`,
+				"push, but do not push/publish\\git.exe pull origin main",
+				'do not git -C "repo\\" -c user.name="Jane Doe" pull origin main or deploy to staging',
 				"do not push/bin/git push origin main or deploy to staging",
 				'do not git.exe -C "repo\\" pull origin main or deploy to staging',
 				'do not git -C "repo\\" push origin main or deploy to staging',
+				"do not git push HEAD:no to origin or deploy to staging",
+				"do not git push to git.no main or deploy to staging",
+				"do not git push feature.no onto main or deploy to staging",
+				"do not git push to git.no publish-docs or commit",
+				"do not git push to git.no release/v1 or deploy to staging",
+				"do not git push origin foo:do bar or deploy to staging",
+				"do not git pull origin HEAD:no to upstream or deploy to staging",
+				'do not git -C "repo\\" push/deploy to staging "now"',
 				'do not git commit -m \\\\"a or b" or deploy to staging',
 				'do not git commit -m "C:\\repo\\" or deploy to staging',
 				"do not create tag\ngit pull origin\nmain or deploy to staging",
@@ -9386,9 +9455,16 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				'git -C "publish\\" pull origin main',
 				'git.exe -C "publish\\" pull origin main',
 				'git -C "my repo\\publish\\" pull origin main',
+				'git -C "publish\\" -c user.name="Jane Doe" pull origin main',
+				'git.exe -C "publish\\" pull origin "main"',
+				'git -c core.worktree="publish\\" pull origin "main"',
+				"publish\\git.exe pull origin main",
 				'git -c user.name="a\\b\\" publish" pull origin main',
 				'git.exe -c user.name="a\\b\\" publish" pull origin main',
 				'git.exe -c x=\\\\"a publish" pull origin main',
+				"git pull git.no publish-docs",
+				'git --work-tree "/tmp/\\" -publish" pull origin main',
+				'git -C "a\\" -publish" pull origin main',
 			]) {
 				const result = compileExecutionCharter({ objectiveId: "r42-pull-ref", prompt: `${prompt} and commit` });
 				expect(result.release.package_publish).toBe(false);
@@ -9414,6 +9490,16 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				'push, "do not push /usr/bin/git" pull origin main',
 				"push, git pull origin/main foo(bar:no git push)",
 				"push, git pull origin/main foo(bar:do not git pull origin main or push)",
+				"push, but do not git push origin main --tags",
+				"push, but do not git push origin main refs/tags/v1",
+				"push, but do not git push origin main tag v1",
+				'push, but do not git push -o "skip tag" origin main',
+				"push, but do not git push origin main --delete refs/tags/v1",
+				"push, but do not git push --repo origin main --tags",
+				"push, but do not git push tag/v1",
+				"push, git push origin/main foo:do not push",
+				"push, git push origin/main foo:never push/commit",
+				"push, git push origin foo:never git pull origin main or push",
 			]) {
 				expect(compileExecutionCharter({ objectiveId: "r43-pull-denial", prompt }).git.push).toBe(false);
 			}
@@ -9499,6 +9585,41 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 			expect(
 				compileExecutionCharter({ objectiveId: "r47-nl-run-git-push", prompt: "do not run tests\ngit push" }),
 			).toMatchObject({ acquisition: { shell_execution: false }, git: { push: true } });
+			for (const [prompt, git] of [
+				["do not run tests\ncreate tag v1.", { create_tag: true }],
+				["do not git commit\npush.", { commit: false, push: true }],
+				["push, but do not git push\ngit tag v1", { push: false, create_tag: true }],
+				["git branch feature/commit", { create_branch: true, commit: false }],
+				["git commit -m tag v1", { commit: true, create_tag: false }],
+				["git push origin tag v1", { push: false, create_tag: false }],
+				["git push origin v1:refs/tags/v1", { push: false, create_tag: false }],
+				["git push origin +refs/tags/v1", { push: false, create_tag: false }],
+				['git push origin "refs/tags/v1"', { push: false, create_tag: false }],
+				["git push origin '+refs/tags/v1'", { push: false, create_tag: false }],
+				["git push origin publish:no", { push: true }],
+				["git push publish:never commit", { push: true, commit: false }],
+				['git -c "user.name=a\\" push now" pull origin main', { push: false }],
+				["git push origin feature/publish", { push: true }],
+				['git commit -m "publish and install dependencies"', { commit: true }],
+				["do not git commit\npush).", { commit: false, push: true }],
+				["git push git.no publish-docs", { push: true }],
+				["git push origin HEAD:no commit-msg", { push: true, commit: false }],
+				["git push tag/publish", { push: true }],
+				["git push tag-publish", { push: true }],
+				["git push tag:publish", { push: true }],
+				["git push tag.commit", { push: true, commit: false }],
+				["git push tags/install", { push: true }],
+				["git push origin refs/tags/v1:refs/heads/main", { push: true, create_tag: false }],
+				['git --work-tree "/tmp/\\" push now" pull origin main', { push: false }],
+				['git -c core.worktree="/tmp/\\" push now" pull origin main', { push: false }],
+				['git -c "core.worktree=/tmp/\\" push now" pull origin main', { push: false }],
+			] as const) {
+				expect(compileExecutionCharter({ objectiveId: "r47-argument-scope", prompt })).toMatchObject({
+					git,
+					release: { package_publish: false },
+					acquisition: { shell_execution: false, package_installs: false },
+				});
+			}
 			expect(
 				compileExecutionCharter({
 					objectiveId: "r44-pull-backslash-redos",
@@ -9688,6 +9809,10 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				],
 				[
 					"tag and push v1\ncommit",
+					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.git.commit).toBe(true),
+				],
+				[
+					"tag and push v1\ngit commit",
 					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.git.commit).toBe(true),
 				],
 				[
