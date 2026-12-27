@@ -372,26 +372,67 @@ function citedEvidenceIds(state: AccountContext["state"]): string[] {
 }
 
 const PATH_CHAR = /[A-Za-z0-9_./\\-]/;
+const QUOTED_RELATIVE_PATH = /"((?:\.\.?\/)+[^"\r\n]+)"|'((?:\.\.?\/)+[^'\r\n]+)'|`((?:\.\.?\/)+[^`\r\n]+)`/g;
+const RELATIVE_SEGMENT = /^(?:\.\.?|[A-Za-z0-9_.-]+)$/;
 
-function boundedOccurrences(
-	text: string,
-	token: string,
-): Array<{ start: number; end: number; relativePrefixed: boolean }> {
+function normalizeRelativeMention(mention: string, byNormalized: ReadonlyMap<string, string[]>): string | null {
+	if (/(?:^|\/)\.\.(?:\/|$)/.test(mention)) return null;
+	const stripped = mention.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+	return byNormalized.has(stripped) ? stripped : null;
+}
+
+function relativePrefixStart(text: string, idx: number): number | undefined {
+	if (idx <= 0 || text[idx - 1] !== "/") return undefined;
+	let pos = idx;
+	let sawRelative = false;
+	while (pos > 0 && text[pos - 1] === "/") {
+		let segStart = pos - 1;
+		while (segStart > 0 && text[segStart - 1] !== "/" && PATH_CHAR.test(text[segStart - 1]!)) {
+			segStart--;
+		}
+		const segment = text.slice(segStart, pos - 1);
+		if (!segment || !RELATIVE_SEGMENT.test(segment)) break;
+		if (segment === "." || segment === "..") sawRelative = true;
+		pos = segStart;
+	}
+	if (!sawRelative) return undefined;
+	if (pos > 0 && PATH_CHAR.test(text[pos - 1]!)) return undefined;
+	return pos;
+}
+
+interface BoundedSpan {
+	start: number;
+	end: number;
+	relativePrefixed: boolean;
+	relativePrefixStart?: number;
+}
+
+function boundedOccurrences(text: string, token: string): BoundedSpan[] {
 	if (!token) return [];
-	const spans: Array<{ start: number; end: number; relativePrefixed: boolean }> = [];
+	const spans: BoundedSpan[] = [];
 	let from = 0;
 	while (from <= text.length - token.length) {
 		const idx = text.indexOf(token, from);
 		if (idx === -1) break;
 		const after = idx + token.length >= text.length ? "" : text[idx + token.length]!;
 		if (!after || !PATH_CHAR.test(after)) {
-			let start = idx;
-			while (start >= 2 && text[start - 2] === "." && text[start - 1] === "/") {
-				start -= 2;
-			}
-			const before = start === 0 ? "" : text[start - 1]!;
-			if (!before || !PATH_CHAR.test(before)) {
-				spans.push({ start, end: idx + token.length, relativePrefixed: start < idx });
+			const relStart = relativePrefixStart(text, idx);
+			if (relStart !== undefined) {
+				spans.push({
+					start: relStart,
+					end: idx + token.length,
+					relativePrefixed: true,
+					relativePrefixStart: relStart,
+				});
+			} else {
+				let start = idx;
+				while (start >= 2 && text[start - 2] === "." && text[start - 1] === "/") {
+					start -= 2;
+				}
+				const before = start === 0 ? "" : text[start - 1]!;
+				if (!before || !PATH_CHAR.test(before)) {
+					spans.push({ start, end: idx + token.length, relativePrefixed: start < idx });
+				}
 			}
 		}
 		from = idx + 1;
@@ -422,13 +463,29 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 		}
 	}
 	const candidates: Array<{ start: number; end: number; normalized: string | null }> = [];
+	for (const match of target.matchAll(QUOTED_RELATIVE_PATH)) {
+		const inner = match[1] ?? match[2] ?? match[3] ?? "";
+		const start = match.index! + 1;
+		candidates.push({
+			start,
+			end: start + inner.length,
+			normalized: normalizeRelativeMention(inner, byNormalized),
+		});
+	}
 	for (const [suffix, owner] of suffixOwners) {
 		const resolvedOwner = byNormalized.has(suffix) ? suffix : owner;
 		for (const span of boundedOccurrences(target, suffix)) {
 			candidates.push({
 				start: span.start,
 				end: span.end,
-				normalized: span.relativePrefixed ? (byNormalized.has(suffix) ? suffix : null) : resolvedOwner,
+				normalized:
+					span.relativePrefixStart !== undefined
+						? normalizeRelativeMention(target.slice(span.start, span.end), byNormalized)
+						: span.relativePrefixed
+							? byNormalized.has(suffix)
+								? suffix
+								: null
+							: resolvedOwner,
 			});
 		}
 	}

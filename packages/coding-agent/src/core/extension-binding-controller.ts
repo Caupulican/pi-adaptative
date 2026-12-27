@@ -197,9 +197,14 @@ export class ExtensionBindingController {
 	private readonly deps: ExtensionBindingControllerDeps;
 	private extensionAbortHandler?: () => void;
 	private extensionErrorUnsubscriber?: () => void;
+	private reloadProviderTx: symbol | undefined;
 
 	constructor(deps: ExtensionBindingControllerDeps) {
 		this.deps = deps;
+	}
+
+	setReloadProviderTransaction(token: symbol | undefined): void {
+		this.reloadProviderTx = token;
 	}
 
 	async bindExtensions(bindings: ExtensionBindings): Promise<void> {
@@ -459,12 +464,21 @@ export class ExtensionBindingController {
 			{
 				registerProvider: (name, config) => {
 					assertResourceMutation();
-					this.deps.getModelRegistry().registerProvider(name, config);
+					const registry = this.deps.getModelRegistry();
+					if (this.reloadProviderTx) registry.registerProviderInTransaction(name, config, this.reloadProviderTx);
+					else registry.registerProvider(name, config);
 					this.deps.refreshCurrentModelFromRegistry();
 				},
 				unregisterProvider: (name) => {
 					assertResourceMutation();
 					this.deps.getModelRegistry().unregisterProvider(name);
+					this.deps.refreshCurrentModelFromRegistry();
+				},
+				unregisterProviderIfGenerationMatches: (name, generation) => {
+					assertResourceMutation();
+					this.deps
+						.getModelRegistry()
+						.unregisterProvidersIfGenerationMatches([{ name, generation }], this.reloadProviderTx);
 					this.deps.refreshCurrentModelFromRegistry();
 				},
 			},

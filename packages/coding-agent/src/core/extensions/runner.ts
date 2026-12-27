@@ -280,6 +280,7 @@ export class ExtensionRunner {
 		providerActions?: {
 			registerProvider?: (name: string, config: ProviderConfig) => void;
 			unregisterProvider?: (name: string) => void;
+			unregisterProviderIfGenerationMatches?: (name: string, generation: number) => void;
 		},
 	): void {
 		this.runtime.sendMessage = actions.sendMessage;
@@ -318,8 +319,14 @@ export class ExtensionRunner {
 			},
 			(path, error) => this.reportHandlerError(path, "register_provider", error),
 		);
-		this.runtime.unregisterProvider = (name) => {
-			if (providerActions?.unregisterProvider) providerActions.unregisterProvider(name);
+		this.runtime.unregisterProvider = (name, extensionPath) => {
+			const entry = this.runtime.providerRegistrations.get(name);
+			if (extensionPath !== undefined && (!entry || entry.extensionPath !== extensionPath)) return;
+			if (entry?.generation !== undefined) {
+				if (providerActions?.unregisterProviderIfGenerationMatches)
+					providerActions.unregisterProviderIfGenerationMatches(name, entry.generation);
+				else this.modelRegistry.unregisterProvidersIfGenerationMatches([{ name, generation: entry.generation }]);
+			} else if (providerActions?.unregisterProvider) providerActions.unregisterProvider(name);
 			else this.modelRegistry.unregisterProvider(name);
 			this.runtime.providerRegistrations.delete(name);
 		};

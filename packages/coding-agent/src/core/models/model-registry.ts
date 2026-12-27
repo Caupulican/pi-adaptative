@@ -62,6 +62,8 @@ import {
 } from "./models-config-schema.ts";
 import {
 	applyModelOverride,
+	cloneMapValues,
+	cloneModels,
 	configuredModel,
 	mergeCompat,
 	mergeRegisteredProviderConfig,
@@ -101,7 +103,12 @@ type CatalogBase = {
 };
 const reloadSources = new WeakMap<
 	ModelRegistryReloadSnapshot,
-	{ modifiers: Map<string, OAuthModifier>; base: CatalogBase }
+	{
+		modifiers: Map<string, OAuthModifier>;
+		base: CatalogBase;
+		gens: Map<string, number>;
+		pos: Map<string, ProviderPositionSnapshot>;
+	}
 >();
 let nextModelRegistryId = 1;
 
@@ -903,46 +910,47 @@ export class ModelRegistry implements ModelRegistryContract {
 		const snapshot: ModelRegistryReloadSnapshot = {
 			baseModels: cloneModels(this.base.models),
 			models: cloneModels(this.models),
-			providerRequestConfigs: cloneMapValues(this.providerRequestConfigs, (config) => ({ ...config })),
-			modelRequestHeaders: cloneMapValues(this.modelRequestHeaders, (headers) => ({ ...headers })),
+			providerRequestConfigs: cloneMapValues(this.providerRequestConfigs, (c) => ({ ...c })),
+			modelRequestHeaders: cloneMapValues(this.modelRequestHeaders, (h) => ({ ...h })),
 			registeredProviders: cloneMapValues(this.registeredProviders, cloneProviderConfigInput),
-			providerModelScopes: cloneMapValues(this.providerModelScopes, (modelIds) => new Set(modelIds)),
+			providerModelScopes: cloneMapValues(this.providerModelScopes, (ids) => new Set(ids)),
 			syncedOAuthCredentials: cloneMapValues(this.syncedOAuthCredentials, cloneOptionalCred),
 			loadError: this.base.config.error,
 		};
-		reloadSources.set(snapshot, { modifiers: new Map(this.syncedOAuthModifiers), base: this.base });
+		const pos = new Map<string, ProviderPositionSnapshot>();
+		for (const n of this.registeredProviders.keys()) pos.set(n, this.snapshotProviderPositions(n));
+		const gens = new Map(this.providerGenerations);
+		reloadSources.set(snapshot, { modifiers: new Map(this.syncedOAuthModifiers), base: this.base, gens, pos });
 		return snapshot;
 	}
 
 	/** Restore a captured generation, including global API/OAuth registrations. */
 	restoreReloadSnapshot(snapshot: ModelRegistryReloadSnapshot): void {
-		this.providerRequestConfigs = cloneMapValues(snapshot.providerRequestConfigs, (config) => ({ ...config }));
-		this.modelRequestHeaders = cloneMapValues(snapshot.modelRequestHeaders, (headers) => ({ ...headers }));
+		this.providerRequestConfigs = cloneMapValues(snapshot.providerRequestConfigs, (c) => ({ ...c }));
+		this.modelRequestHeaders = cloneMapValues(snapshot.modelRequestHeaders, (h) => ({ ...h }));
 		this.registeredProviders = cloneMapValues(snapshot.registeredProviders, cloneProviderConfigInput);
-		this.providerModelScopes = cloneMapValues(snapshot.providerModelScopes, (modelIds) => new Set(modelIds));
-
+		this.providerModelScopes = cloneMapValues(snapshot.providerModelScopes, (ids) => new Set(ids));
 		this.clearOwnedIntegrations();
 		this.providerTxStack.clear();
-		for (const [providerName, config] of this.registeredProviders)
-			this.registerProviderIntegrations(providerName, config);
-		this.syncedOAuthCredentials = cloneMapValues(snapshot.syncedOAuthCredentials, cloneOptionalCred);
 		const restored = reloadSources.get(snapshot);
+		for (const [n, g] of restored?.gens ?? []) {
+			this.providerGenerations.set(n, g);
+			if (g > this.nextProviderGeneration) this.nextProviderGeneration = g;
+		}
+		for (const [n, cfg] of this.registeredProviders) this.registerProviderIntegrations(n, cfg, restored?.pos.get(n));
+		this.syncedOAuthCredentials = cloneMapValues(snapshot.syncedOAuthCredentials, cloneOptionalCred);
 		// Roll back local registrations without reverting a concurrently refreshed catalog.
 		const reuse = restored && restored.base.catalogVersion === this.base.catalogVersion;
-		this.base = reuse
-			? { ...restored.base, models: cloneModels(snapshot.baseModels) }
-			: this.loadBaseModels(this.commandCodePath, restored?.base.config ?? this.base.config);
+		const load = () => this.loadBaseModels(this.commandCodePath, restored?.base.config ?? this.base.config);
+		this.base = reuse ? { ...restored.base, models: cloneModels(snapshot.baseModels) } : load();
 		this.syncedOAuthModifiers = new Map(restored?.modifiers);
 		this.syncedAuthRevision = -1;
 		this.syncedOAuthProviders = [];
 		if (!reuse || this.hasUnsyncedOAuthModels()) this.recomputeModels();
-		else
-			this.publishModels({
-				base: this.base,
-				models: cloneModels(snapshot.models),
-				synced: this.syncedOAuthCredentials,
-				modifiers: this.syncedOAuthModifiers,
-			});
+		else {
+			const { syncedOAuthCredentials: synced, syncedOAuthModifiers: modifiers } = this;
+			this.publishModels({ base: this.base, models: cloneModels(snapshot.models), synced, modifiers });
+		}
 	}
 
 	/** Restore original models and keep the remaining API and OAuth registrations. */
@@ -1184,11 +1192,3 @@ export class ModelRegistry implements ModelRegistryContract {
 }
 
 const cloneOptionalCred = (cred: OAuthCredential | undefined) => (cred ? structuredClone(cred) : undefined);
-
-function cloneMapValues<K, V>(source: ReadonlyMap<K, V>, clone: (value: V) => V): Map<K, V> {
-	return new Map(Array.from(source, ([key, value]) => [key, clone(value)]));
-}
-
-function cloneModels(models: readonly Model<Api>[]): Model<Api>[] {
-	return models.map((model) => structuredClone(model));
-}

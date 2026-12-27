@@ -50,7 +50,7 @@ const RECV_REDIR_OP_RE = /^(\d*)(<<<?|<<-?|<>|<&|<|>>?\|?|>&?)$/;
 const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const PRODUCER_CURL_RE = /\b(?:curl|wget)\b/i;
 const PRODUCER_BASE64_RE = /\bbase64\b/i;
-const BASE64_DECODE_FLAG_RE = /-d/i;
+const BASE64_DECODE_FLAG_RE = /(?:^|\s)(?:-[A-Za-z]*d[A-Za-z]*|--decode)(?:\s|$)/i;
 const EVAL_FETCH_RE = /\beval\s+["']?\$\(\s*(?:curl|wget)\b/gi;
 
 function isPlainObject(value) {
@@ -539,8 +539,10 @@ function readShellToken(command, start, { allowLeadingNewline = false, limit = c
 		}
 		const prev = command[i - 1];
 		if (ch === "<" || ch === ">") {
-			if (raw === "" || raw === "&" || /^\d+$/.test(raw)) isRedir = true;
-			else if (!isRedir) break;
+			if (!isRedir) {
+				if (raw === "" || raw === "&" || /^\d+$/.test(raw)) isRedir = true;
+				else break;
+			}
 		} else if (
 			/[ \t\r\n;|)]/.test(ch) ||
 			(ch === "&" && prev !== ">" && prev !== "<" && !(raw === "" && command[i + 1] === ">"))
@@ -879,11 +881,39 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0) {
 
 function findSuspiciousScriptMatches(command) {
 	const matches = [];
-	const scanDoubleQuoted = (openIdx, end, depth) => {
+	const isOutputSeg = (segStart) => {
+		OUTPUT_CMD_HEAD_RE.lastIndex = segStart;
+		return OUTPUT_CMD_HEAD_RE.test(command);
+	};
+	const maskQuotedWord = (openIdx, openLen, closeIdx, stop, segStart) => {
+		const inner = command.slice(openIdx + openLen, closeIdx);
+		if (!isOutputSeg(segStart) && inner.length > 0 && !/[\s;|&()<>$`\\]/.test(inner)) {
+			return " ".repeat(openLen) + inner + " ".repeat(stop - closeIdx);
+		}
+		return " ".repeat(stop - openIdx);
+	};
+	const scanDoubleQuoted = (openIdx, end, depth, segStart) => {
 		const shouldScan = depth < 2;
 		let literalStart = openIdx + 1;
+		let hasSubst = false;
+		let masked = " ";
 		const flushLiteral = (litEnd) => {
-			if (shouldScan && litEnd > literalStart) scanRange(literalStart, litEnd, depth + 1, true);
+			if (litEnd <= literalStart) return;
+			if (shouldScan) scanRange(literalStart, litEnd, depth + 1, true);
+			masked += " ".repeat(litEnd - literalStart);
+		};
+		const scanSubst = (j, openLen, isBacktick) => {
+			hasSubst = true;
+			const bodyStart = j + openLen;
+			const substEnd = findSubstClose(command, bodyStart, end, isBacktick);
+			flushLiteral(j);
+			const innerMasked =
+				shouldScan && substEnd > bodyStart
+					? scanRange(bodyStart, substEnd, depth + 1, false)
+					: " ".repeat(Math.max(0, substEnd - bodyStart));
+			masked += " ".repeat(openLen) + innerMasked + (substEnd < end ? " " : "");
+			literalStart = substEnd + 1;
+			return substEnd;
 		};
 		for (let j = openIdx + 1; j < end; j++) {
 			const qch = command[j];
@@ -892,32 +922,36 @@ function findSuspiciousScriptMatches(command) {
 				continue;
 			}
 			if (qch === "`") {
-				const substEnd = findSubstClose(command, j + 1, end, true);
-				flushLiteral(j);
-				if (shouldScan && substEnd > j + 1) scanRange(j + 1, substEnd, depth + 1, false);
-				literalStart = substEnd + 1;
-				j = substEnd;
+				j = scanSubst(j, 1, true);
 				continue;
 			}
 			if (qch === "$" && j + 1 < end && command[j + 1] === "(") {
-				const substEnd = findSubstClose(command, j + 2, end, false);
-				flushLiteral(j);
-				if (shouldScan && substEnd > j + 2) scanRange(j + 2, substEnd, depth + 1, false);
-				literalStart = substEnd + 1;
-				j = substEnd;
+				j = scanSubst(j, 2, false);
 				continue;
 			}
 			if (qch === '"') {
 				flushLiteral(j);
-				return j;
+				const stop = j + 1;
+				return {
+					closeIdx: j,
+					masked: hasSubst ? `${masked} ` : maskQuotedWord(openIdx, 1, j, stop, segStart),
+				};
 			}
 		}
 		flushLiteral(end);
-		return end;
+		return {
+			closeIdx: end,
+			masked: hasSubst ? masked : maskQuotedWord(openIdx, 1, end, end, segStart),
+		};
 	};
 	const scanRange = (start, end, depth, insideDouble) => {
 		let segStart = start;
 		let segMasked = "";
+		let outMasked = "";
+		const appendMasked = (text) => {
+			segMasked += text;
+			outMasked += text;
+		};
 		for (let i = start; i < end; i++) {
 			const ch = command[i];
 			if (insideDouble && ch === "\\" && i + 1 < end && command[i + 1] === '"') {
@@ -932,20 +966,21 @@ function findSuspiciousScriptMatches(command) {
 				}
 				if (depth < 2 && close > i + 2) scanRange(i + 2, close, depth + 1, false);
 				const stop = close < end ? close + 2 : end;
-				segMasked += " ".repeat(stop - i);
+				appendMasked(maskQuotedWord(i, 2, close, stop, segStart));
 				i = stop - 1;
 				continue;
 			}
 			if (ch === "\\" && i + 1 < end) {
 				const next = skipLineContinuation(command, i, end);
 				const adv = next > i ? next : i + 2;
-				segMasked += next > i ? " ".repeat(adv - i) : command.slice(i, adv);
+				appendMasked(next > i ? " ".repeat(adv - i) : command.slice(i, adv));
 				i = adv - 1;
 				continue;
 			}
 			if (ch === "#" && (i === start || /[ \t\r\n;|&()]/.test(command[i - 1]))) {
 				const nl = findNewlineBounded(command, i + 1, end);
 				const stop = nl === -1 ? end : nl;
+				outMasked += " ".repeat(stop - i + (nl === -1 ? 0 : 1));
 				i = stop;
 				segStart = stop + 1;
 				segMasked = "";
@@ -956,14 +991,14 @@ function findSuspiciousScriptMatches(command) {
 				while (close < end && command[close] !== "'") close++;
 				if (depth < 2 && close > i + 1) scanRange(i + 1, close, depth + 1, false);
 				const stop = close < end ? close + 1 : end;
-				segMasked += " ".repeat(stop - i);
+				appendMasked(maskQuotedWord(i, 1, close, stop, segStart));
 				i = stop - 1;
 				continue;
 			}
 			if (!insideDouble && ch === '"') {
-				const closeQuote = scanDoubleQuoted(i, end, depth);
-				const stop = closeQuote < end ? closeQuote + 1 : end;
-				segMasked += " ".repeat(stop - i);
+				const { closeIdx, masked } = scanDoubleQuoted(i, end, depth, segStart);
+				const stop = closeIdx < end ? closeIdx + 1 : end;
+				appendMasked(masked);
 				i = stop - 1;
 				continue;
 			}
@@ -977,17 +1012,23 @@ function findSuspiciousScriptMatches(command) {
 			const isSep =
 				ch === ";" || ch === "\n" || ch === "\r" || isPipe || isLogicalOr || isLogicalAnd || isBackground;
 			if (!isSep) {
-				segMasked += ch;
+				appendMasked(ch);
 				continue;
 			}
 
 			if (isPipe) {
 				scanPipeProducer(command, segStart, segMasked, i, isPipeStderr, end, matches);
 			}
-			if (isPipeStderr || isLogicalOr || isLogicalAnd) i++;
+			if (isPipeStderr || isLogicalOr || isLogicalAnd) {
+				outMasked += "  ";
+				i++;
+			} else {
+				outMasked += " ";
+			}
 			segStart = i + 1;
 			segMasked = "";
 		}
+		return outMasked;
 	};
 	scanRange(0, command.length, 0, false);
 

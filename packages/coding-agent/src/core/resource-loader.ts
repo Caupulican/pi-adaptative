@@ -927,14 +927,18 @@ export class DefaultResourceLoader implements ResourceLoader {
 			const profileFilteredGrantedExtensions = workerGrantedExtensionPaths.filter(allowExtension);
 			const extensionPaths = this.filterInstructionPaths(
 				this.noExtensions
-					? this.mergePaths(profileFilteredCliExtensions, profileFilteredGrantedExtensions)
-					: this.mergePaths(profileFilteredCliExtensions, [
-							...profileFilteredGrantedExtensions,
-							...defaultOnBundledExtensions,
-							...profileFilteredBundledExtensions,
-							...profileFilteredConfiguredExtensions,
-							...profileFilteredExternalExtensions,
-						]),
+					? this.mergePaths(profileFilteredCliExtensions, profileFilteredGrantedExtensions, true)
+					: this.mergePaths(
+							profileFilteredCliExtensions,
+							[
+								...profileFilteredGrantedExtensions,
+								...defaultOnBundledExtensions,
+								...profileFilteredBundledExtensions,
+								...profileFilteredConfiguredExtensions,
+								...profileFilteredExternalExtensions,
+							],
+							true,
+						),
 				metadataByPath,
 			);
 			// Workers load only passive bundled extensions (whole) and launch-granted files (tool-only); report refusals.
@@ -1289,11 +1293,11 @@ export class DefaultResourceLoader implements ResourceLoader {
 			baseDir: statSync(normalizedPath).isDirectory() ? normalizedPath : resolve(normalizedPath, ".."),
 		};
 	}
-	private mergePaths(primary: string[], additional: string[]): string[] {
+	private mergePaths(primary: string[], additional: string[], preserveSpelling = false): string[] {
 		const merged: string[] = [];
 		const seen = new Set<string>();
 		for (const p of [...primary, ...additional]) {
-			const resolved = this.resolveResourcePath(p);
+			const resolved = preserveSpelling ? resolvePath(p, this.cwd) : this.resolveResourcePath(p);
 			const canonicalPath = canonicalizePath(resolved);
 			if (seen.has(canonicalPath)) continue;
 			seen.add(canonicalPath);

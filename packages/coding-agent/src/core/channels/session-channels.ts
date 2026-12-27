@@ -1,5 +1,4 @@
 /** Root-session channel coordinator: providers, admission, turn routing, and outbox-backed replies/drafts. */
-
 import { harnessLog } from "../../kernel/harness-log.ts";
 import * as noticeContracts from "../../kernel/harness-notice-contracts.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
@@ -210,10 +209,8 @@ import { OwnerWaitingNotices } from "./owner-waiting-notices.ts";
 
 /** Sessions of this process serving channels: a channel one of them gives up is offered to the others at once. */
 const startedSessions = new Set<SessionChannels>();
-
 /** What the delivery pass found in the journal for this session. */
 type DeliveryPick = ReturnType<typeof pickWaitingChannelBatch> | { readonly kind: "not_holder" };
-
 /** An owner turn this session offered or runs: its `live` closure, its spend observer, whether it was stopped. */
 interface OwnerRun extends OwnerMoveRun {
 	readonly ownerSessionId?: string;
@@ -222,10 +219,8 @@ interface OwnerRun extends OwnerMoveRun {
 	stopped: false | OwnerChannelStop;
 	unobserve?: () => void;
 }
-
 /** What a session exposes: a deployment wrapper registers providers and reads their states; it never starts them. */
 export type SessionChannelsView = Pick<SessionChannels, "registerChannel" | "registerScheduler" | "getStates">;
-
 export interface SessionChannelsDeps extends SessionChannelsOwnerDeps, Pick<BatchBranchSource, "getModelRegistry"> {
 	readonly ownerTasks?: OwnerTaskPort;
 	getAgentDir(): string;
@@ -253,7 +248,6 @@ export interface SessionChannelsDeps extends SessionChannelsOwnerDeps, Pick<Batc
 	/** Set for the daemon's host while no open session serves; tracks away marks and spend bounds. */
 	away?: AwayChannelServing;
 }
-
 interface ChannelRuntime {
 	state: ChannelRuntimeState;
 	detail?: string;
@@ -270,7 +264,6 @@ interface ChannelRuntime {
 	/** Exact `state.holder.gen` token captured when this session acquired custody. */
 	holderGen?: string;
 }
-
 export class SessionChannels {
 	private readonly deps: SessionChannelsDeps;
 	private readonly registry: GatewayRegistry;
@@ -336,7 +329,6 @@ export class SessionChannels {
 	private readonly channelRetries = new Map<string, ChannelRetryBackoff>();
 	/** The cause the last reading of the subscription's usage failed with, told once (`ownerQuota`); none after one read. */
 	private usageUnreadTold: string | undefined;
-
 	constructor(deps: SessionChannelsDeps) {
 		this.deps = deps;
 		const checkJournalCustody = (name: string, expected?: ExpectedChannelHolder): "held" | "not_held" | "fault" => {
@@ -414,20 +406,16 @@ export class SessionChannels {
 			},
 		});
 	}
-
 	private now(): number {
 		return this.deps.now?.() ?? Date.now();
 	}
-
 	/** The session this serves channels for: the id the journal records it by. */
 	sessionId(): string {
 		return this.deps.getSessionManager().getSessionId();
 	}
-
 	private ownerSessionId(servingSessionId?: string): string {
 		return this.deps.getOwnerSessionManager?.()?.getSessionId?.() ?? servingSessionId ?? this.sessionId();
 	}
-
 	private journal(name: string): ChannelJournal {
 		let journal = this.journals.get(name);
 		if (!journal) {
@@ -436,7 +424,6 @@ export class SessionChannels {
 		}
 		return journal;
 	}
-
 	private runtime(name: string): ChannelRuntime {
 		let runtime = this.runtimes.get(name);
 		if (!runtime) {
@@ -445,21 +432,17 @@ export class SessionChannels {
 		}
 		return runtime;
 	}
-
 	private policy(name: string): ResolvedChannelPolicy | undefined {
 		const resolution = this.deps.getChannelPolicies().get(name);
 		return resolution?.kind === "policy" && resolution.policy.mode === "explicit" ? resolution.policy : undefined;
 	}
-
 	private readonly canHold = (name: string) => Boolean(this.policy(name) && this.registry.getChannel(name));
-
 	/** The channel's policy while it carries owner authority in this session: wired, shipped, platform ids, listed. */
 	private ownerPolicy(name: string): ResolvedChannelPolicy | undefined {
 		if (!this.started || !ownerChannelWired(this.deps)) return undefined;
 		const policy = this.policy(name);
 		return policy && ownerAuthority(this.registry.getChannel(name), policy) ? policy : undefined;
 	}
-
 	/** Engaged, or not known (no probe, or the probe failed): no owner turn starts. */
 	private emergencyStopEngaged(): boolean {
 		try {
@@ -468,7 +451,6 @@ export class SessionChannels {
 			return true;
 		}
 	}
-
 	/** Read the owner pool's current quota (`readOwnerQuota`); failures warn once per cause until one succeeds. */
 	private ownerQuota(policy: ResolvedChannelPolicy): OwnerQuotaAllowance {
 		return readOwnerQuota(this.deps.ownerDelivery, policy, (unread) => {
@@ -477,7 +459,6 @@ export class SessionChannels {
 			this.usageUnreadTold = unread;
 		});
 	}
-
 	/** Why no owner turn may start now (`ownerRefusalWords`), optionally skipping dollar capacity checks. */
 	private ownerTurnRefusal(
 		name: string,
@@ -493,7 +474,6 @@ export class SessionChannels {
 			room: (quota) => ownerRoom(name, state, policy, now, skipDollars || !ownerDollarsApply(quota)),
 		});
 	}
-
 	/** The closure an owner turn's every guarded call asks (`ownerLiveCheck`). */
 	private ownerLive(name: string, senderDigest: string, policy: ResolvedChannelPolicy): () => boolean {
 		return ownerLiveCheck({
@@ -508,7 +488,6 @@ export class SessionChannels {
 			isServing: () => this.started && !this.deps.isDisposed() && ownerChannelWired(this.deps),
 		});
 	}
-
 	/** Register a deployment-supplied channel. It starts only under its policy, now or once the session starts. */
 	registerChannel(provider: ChannelProvider): void {
 		this.wrapperNames.add(provider.name);
@@ -519,11 +498,9 @@ export class SessionChannels {
 		this.refreshTaskAuthority(provider.name);
 		if (this.started) this.adoptChannelRecovery(provider.name);
 	}
-
 	registerScheduler(provider: JobSchedulerProvider): void {
 		this.registry.registerScheduler(provider);
 	}
-
 	/** Register shipped transports for explicit built-in channels not covered by wrappers; retire when removed. */
 	private syncBuiltIns(): void {
 		syncBuiltInChannels({
@@ -543,17 +520,14 @@ export class SessionChannels {
 			observeNotice: this.deps.observeNotice,
 		});
 	}
-
 	/** Every registered channel and what it is doing, and a built-in one whose policy cannot be read; read-only. */
 	getStates(): ChannelStateView[] {
 		return collectChannelStates(this.registry.channelNames, this.runtimes, this.started);
 	}
-
 	/** Whether any channel has an explicit policy: the release tool is offered only then. */
 	hasExplicitPolicy(): boolean {
 		return hasExplicitChannelPolicy(this.deps.getChannelPolicies());
 	}
-
 	/** Start serving the session's channels, hands-off, once it binds; only a session that serves channels starts them. */
 	start(): void {
 		if (this.started || !this.deps.servesChannels() || this.deps.isDisposed()) return;
@@ -579,13 +553,11 @@ export class SessionChannels {
 		for (const name of new Set([...this.deps.getChannelPolicies().keys(), ...this.registry.channelNames]))
 			this.adoptChannelRecovery(name);
 	}
-
 	private armFaultWake(channel?: string, scope: "notice" | "work" = "work"): void {
 		if (channel !== undefined) recordChannelRetry(this.channelRetries, channel, this.now(), scope);
 		else this.noteWorkFault();
 		if (!this.routing) this.armWake();
 	}
-
 	private adoptChannelRecovery(name: string): boolean {
 		return adoptSessionChannelRecovery({
 			agentDir: this.deps.getAgentDir(),
@@ -607,7 +579,6 @@ export class SessionChannels {
 			onFault: () => this.armFaultWake(),
 		});
 	}
-
 	private custodyState(channel: string): ChannelCustodyState {
 		if (this.deps.isDisposed()) return "unheld";
 		try {
@@ -616,7 +587,6 @@ export class SessionChannels {
 			return "fault";
 		}
 	}
-
 	private custodySibling(channel: string): SessionChannels | undefined {
 		return [...startedSessions].find(
 			(other) =>
@@ -625,7 +595,6 @@ export class SessionChannels {
 				other.custodyState(channel) === "held",
 		);
 	}
-
 	private handoffRecovery(channel?: string, keepFailedInMaps = false): ReadonlySet<string> {
 		const failed = handoffControlRecovery(
 			this.deps.getAgentDir(),
@@ -638,11 +607,9 @@ export class SessionChannels {
 		if (keepFailedInMaps && failed.size > 0) this.armFaultWake();
 		return failed;
 	}
-
 	private expectedHolder(name: string): ExpectedChannelHolder {
 		return { sessionId: this.sessionId(), pid: process.pid, gen: this.runtime(name).holderGen };
 	}
-
 	private parkRecovery(rollback?: PendingControlRollback, reply?: PendingDecisionReply): void {
 		parkChannelControlRecovery({
 			agentDir: this.deps.getAgentDir(),
@@ -659,7 +626,6 @@ export class SessionChannels {
 			reply,
 		});
 	}
-
 	/** Merge unflushed control recovery items from a stopping session and arm the recovery wake. */
 	adoptPendingControlRecovery(recovery: PendingControlRecovery): void {
 		if (
@@ -675,7 +641,6 @@ export class SessionChannels {
 		this.noteWorkFault();
 		this.armWake();
 	}
-
 	/** Stop every provider and give up held channels; daemon host settles closed batches while open sessions leave gaps. */
 	async stop(): Promise<void> {
 		const wasStarted = this.started;
@@ -735,7 +700,6 @@ export class SessionChannels {
 			for (const other of startedSessions) if (other !== this) queueMicrotask(() => other.scheduleWork());
 		}
 	}
-
 	private settleOnClose(name: string): void {
 		const now = this.now();
 		try {
@@ -757,7 +721,6 @@ export class SessionChannels {
 			);
 		}
 	}
-
 	private setState(name: string, state: ChannelRuntimeState, detail?: string, worded?: Worded): void {
 		updateChannelRuntimeState({
 			name,
@@ -770,7 +733,6 @@ export class SessionChannels {
 		});
 		this.syncDirWatch();
 	}
-
 	/** The registry's start gate: policy, name and the one serving session. Never throws. */
 	private admit(name: string): boolean {
 		if (!this.started || this.deps.isDisposed()) return false;
@@ -821,7 +783,6 @@ export class SessionChannels {
 		this.adoptChannelRecovery(name);
 		return true;
 	}
-
 	/** Whether another live session holds the channel, read without writing the journal. */
 	private servedElsewhere(name: string): boolean {
 		const runtime = this.runtime(name);
@@ -831,7 +792,6 @@ export class SessionChannels {
 				: this.expectedHolder(name);
 		return isChannelServedElsewhere(this.journal(name), expected);
 	}
-
 	private dropHold(name: string): false {
 		this.channelRetries.delete(name);
 		this.ownerNotice(name, undefined);
@@ -840,7 +800,6 @@ export class SessionChannels {
 		if (runtime.holding) this.releaseHold(name);
 		return false;
 	}
-
 	/** Whether another live session holds the channel that this one may not take from it. */
 	private heldAgainst(
 		journalPath: string,
@@ -855,7 +814,6 @@ export class SessionChannels {
 			this.deps.away !== undefined,
 		);
 	}
-
 	/** Settle accepted batches of dead processes into gaps, leaving live sessions' and unknown-process day batches intact. */
 	private settleDeadBatches(
 		name: string,
@@ -875,7 +833,6 @@ export class SessionChannels {
 			source: this.deps,
 		});
 	}
-
 	/** Claim channel hold unless another live session holds it; preempts away hosts and settles dead batches. */
 	private takeHold(name: string): boolean {
 		const sessionId = this.sessionId();
@@ -909,7 +866,6 @@ export class SessionChannels {
 		} else if (!away) this.tellUntold(name);
 		return true;
 	}
-
 	/** Reads only; follow ends once no non-recovering accepted batch or live offer of the preempted host may answer. */
 	private followStep(name: string, preempted: string): boolean {
 		const busy = isPreemptedHostBusy(name, this.journal(name), preempted, this.now());
@@ -922,7 +878,6 @@ export class SessionChannels {
 		}
 		return true;
 	}
-
 	/** Tell the owner what the channel journal holds that no session has told yet (unless still following a preempted host). */
 	private tellUntold(name: string): void {
 		if (!this.started || this.deps.away || this.deps.isDisposed()) return;
@@ -940,7 +895,6 @@ export class SessionChannels {
 			warn: this.deps.warn,
 		});
 	}
-
 	/** Run the work pass again at the session's next saved entry: a notice saved before it would wait unkept. */
 	private awaitTranscript(): void {
 		if (this.transcriptWait) return;
@@ -950,7 +904,6 @@ export class SessionChannels {
 			this.scheduleWork();
 		});
 	}
-
 	/** Watch the journal directory while following a host, waiting on a channel, or serving owner authority. */
 	private syncDirWatch(): void {
 		const watched = ([, runtime]: [string, ChannelRuntime]) =>
@@ -959,38 +912,32 @@ export class SessionChannels {
 			this.started && !this.deps.away && (this.followed.size > 0 || [...this.runtimes].some(watched)),
 		);
 	}
-
 	private wakeControls(): boolean {
 		if (!this.started || this.deps.isDisposed() || this.deps.away?.isShuttingDown?.()) return false;
 		const { wake, failed } = checkHeldControlWake(this.deps.getAgentDir(), this.runtimes, (ch) => this.journal(ch));
 		if (wake) this.scheduleWork();
 		return failed;
 	}
-
 	/** Wake a work pass when a held channel has pending deferred owner controls; arms bounded retry on read faults. */
 	wakePendingControls(): void {
 		if (this.wakeControls()) this.armFaultWake();
 	}
-
 	private noteWorkFault(): void {
 		const now = this.now();
 		if (this.workRetryAt !== undefined && this.workRetryAt > now) return;
 		this.workRetryAt = now + this.workRetryMs;
 		this.workRetryMs = Math.min(60_000, this.workRetryMs * 2);
 	}
-
 	private refreshChannels(): void {
 		void this.registry.refreshChannels().catch((error: unknown) => {
 			harnessLog.warn("channels", "channel ownership could not be refreshed", { reason: causeHeadline(error) });
 		});
 	}
-
 	private async drainNotices(name: string, holder?: ExpectedChannelHolder): Promise<boolean> {
 		const ok = await this.ownerPush.drain(name, holder);
 		if (!ok) recordChannelRetry(this.channelRetries, name, this.now(), "notice");
 		return ok;
 	}
-
 	/** Re-syncs channels, drains notices, wakes pending controls, and recomputes expiry wakes after journal edits. */
 	handleExternalJournalChange(channels: Iterable<string> = this.runtimes.keys(), priorFailed = false): void {
 		for (const name of channels) {
@@ -1008,7 +955,6 @@ export class SessionChannels {
 		if (priorFailed) this.armFaultWake();
 		else if (!this.routing) this.armWake();
 	}
-
 	private journalChanged(): void {
 		let failed = false;
 		for (const [name, preempted] of this.followed) if (!this.followStep(name, preempted)) failed = true;
@@ -1017,22 +963,18 @@ export class SessionChannels {
 		this.handleExternalJournalChange(this.runtimes.keys(), failed);
 		this.syncDirWatch();
 	}
-
 	/** Another session of this process waiting on a channel, or yielding one, re-reads it past the caller's stack. */
 	private offerToOthers(): void {
 		for (const other of startedSessions) if (other !== this) queueMicrotask(() => other.refreshChannels());
 	}
-
 	/** Re-read channel ownership (starts newly servable channels and stops any taken over by another session). */
 	refresh(): void {
 		if (this.started) this.refreshChannels();
 	}
-
 	/** The policies changed outside the settings files (a hub was joined or left): read them again. */
 	reload(): void {
 		this.onSettingsChanged();
 	}
-
 	private endChannelHold(name: string, yielded = false): ChannelJournal {
 		this.channelRetries.delete(name);
 		const runtime = this.runtime(name);
@@ -1045,14 +987,12 @@ export class SessionChannels {
 		deleteLiveHolder(journal.path, { sessionId: this.sessionId(), gen });
 		return journal;
 	}
-
 	/** The journal names another holder: stop delivering, keep routing what this session accepted, and re-admit. */
 	private lostHold(name: string): void {
 		this.endChannelHold(name, true);
 		this.handoffRecovery(name, this.started);
 		this.refreshChannels();
 	}
-
 	/** Give the channel up; the batches this session accepted are still routed while it runs (`draining`). */
 	private releaseHold(name: string): void {
 		this.followed.delete(name);
@@ -1074,7 +1014,6 @@ export class SessionChannels {
 		this.offerToOthers();
 		this.scheduleWork();
 	}
-
 	private fencedDigests(name: string): Set<string> {
 		const journal = this.journal(name);
 		return fencedControlDigests({
@@ -1089,7 +1028,6 @@ export class SessionChannels {
 			hasOrphanedReply: hasOrphanedRecoveryForSession,
 		});
 	}
-
 	private refreshTaskAuthority(name: string): void {
 		if (!this.runtime(name).holding) return;
 		const policy = this.ownerPolicy(name);
@@ -1100,7 +1038,6 @@ export class SessionChannels {
 			policy ? digest(policyFingerprint(policy)) : undefined,
 		);
 	}
-
 	private onSettingsChanged(): void {
 		for (const name of this.runtimes.keys()) this.refreshTaskAuthority(name);
 		if (!this.started) return;
@@ -1117,11 +1054,9 @@ export class SessionChannels {
 			this.deps.warn(`The channel release tool could not follow the channel policy yet: ${causeHeadline(error)}`);
 		}
 	}
-
 	private onActivity(): void {
 		if (this.started) this.scheduleWork();
 	}
-
 	/** Reply routing and delivery run after the caller's stack, one pass at a time. */
 	private scheduleWork(): void {
 		if (this.drainQueued) return;
@@ -1131,7 +1066,6 @@ export class SessionChannels {
 			void this.work();
 		});
 	}
-
 	private async work(): Promise<void> {
 		if (!this.started || this.deps.isDisposed() || this.deps.away?.isShuttingDown?.()) return;
 		if (this.routing) {
@@ -1325,7 +1259,6 @@ export class SessionChannels {
 			this.syncDirWatch();
 		}
 	}
-
 	private retainedRecovery(): Set<string> {
 		return collectRetainedRecoveryChannels(
 			this.pendingControlRollbacks.values(),
@@ -1333,13 +1266,11 @@ export class SessionChannels {
 			this.persistedRecoveryChannels,
 		);
 	}
-
 	private clearWake(): void {
 		if (!this.wake) return;
 		(this.deps.wakeTimers ?? SYSTEM_TIMER_PORT).clearTimeout(this.wake.handle);
 		this.wake = undefined;
 	}
-
 	private nextWakeAt(now: number): { readonly at: number | undefined; readonly failed: boolean } {
 		return computeNextChannelWakeAt({
 			runtimes: this.runtimes,
@@ -1369,7 +1300,6 @@ export class SessionChannels {
 				}),
 		});
 	}
-
 	/** Arm one expiry/unlock or fault-retry timer so resting channels recover without polling. */
 	private armWake(resetOnClean = false): void {
 		if (!this.started) return;
@@ -1399,13 +1329,11 @@ export class SessionChannels {
 		this.wake = { at, handle };
 		harnessLog.debug("channels", "an expiry wake was armed", { inMs: at - now });
 	}
-
 	/** Tell the owner what the journal recorded that they have not been told: a reset and its gaps. */
 	private afterJournal(name: string, reset: boolean): void {
 		if (reset)
 			this.deps.warn(`Channel ${name}: its journal could not be read; it was moved aside and a new one started.`);
 	}
-
 	/** An inbound event, from the provider's own handler. Resolves once the journal holds it; throws to make it redeliver. */
 	private async receive(name: string, raw: ChannelMessage): Promise<void> {
 		const policy = this.started && !this.deps.away?.isShuttingDown?.() ? this.policy(name) : undefined;
@@ -1516,7 +1444,6 @@ export class SessionChannels {
 				},
 			);
 	}
-
 	/** Why the channel delivers no third party's turn now (`channelCapWords`), or undefined. Reads the state it is given. */
 	private capReason(name: string, policy: ResolvedChannelPolicy, state: ChannelJournalState, now: number) {
 		const { wakes, usd } = channelDayUsage(state, now);
@@ -1524,7 +1451,6 @@ export class SessionChannels {
 		const usage = () => turnUsageHold(this.deps);
 		return channelCapWords(name, policy, { wakes, usd, openDrafts, maxDrafts: MAX_DRAFTS, usage });
 	}
-
 	/** Settles stale offers/dead accepted batches before picking the next waiting third-party or owner turn. */
 	private pickDelivery(
 		name: string,
@@ -1567,7 +1493,6 @@ export class SessionChannels {
 			awayUnmetered: awayHostUnmetered(this.deps.away),
 		});
 	}
-
 	/** Deliver the oldest waiting conversation; reads journal first and locks only on mutation or delivery. */
 	private deliverNext(name: string, policy: ResolvedChannelPolicy): void {
 		const runtime = this.runtime(name);
@@ -1612,7 +1537,6 @@ export class SessionChannels {
 		if (pick.owner) this.offerOwner(name, policy, pick.batch, pick.batchId);
 		else this.offer(name, pick.batch, pick.batchId);
 	}
-
 	/** Free the offer marks of a batch this session did not deliver. */
 	private unmarkOffer(name: string, batchId: string, sessionId: string): void {
 		try {
@@ -1621,7 +1545,6 @@ export class SessionChannels {
 			// Left marked: the next delivery pass of the channel's holder frees it.
 		}
 	}
-
 	/** The record of a batch the turn of this session accepted; it answers `latest`. */
 	private acceptedBatch(
 		name: string,
@@ -1645,7 +1568,6 @@ export class SessionChannels {
 			ownerRun,
 		});
 	}
-
 	/** Record an accepted batch: its messages leave the pending list as delivered, the batch is kept once. */
 	private recordAccepted(name: string, batch: ChannelBatchRecord, now: number, requireHeld = false): boolean {
 		try {
@@ -1661,7 +1583,6 @@ export class SessionChannels {
 			return false;
 		}
 	}
-
 	/** Hand the batch the journal marked offered to this session to the session; record it once accepted. */
 	private offer(name: string, messages: readonly ChannelPendingMessage[], batchId: string): void {
 		const runtime = this.runtime(name);
@@ -1685,7 +1606,6 @@ export class SessionChannels {
 			warn: this.deps.warn,
 		});
 	}
-
 	/** Hand an offered owner batch to `ownerDelivery`, recording its accepted batch and spend observer. */
 	private offerOwner(
 		name: string,
@@ -1724,7 +1644,6 @@ export class SessionChannels {
 			warn: this.deps.warn,
 		});
 	}
-
 	/** Deliver one owner turn (message or approval) with `live` and spend observation; aborts immediately if `live` is false. */
 	private deliverOwnerTurn(
 		name: string,
@@ -1760,7 +1679,6 @@ export class SessionChannels {
 			warn: this.deps.warn,
 		});
 	}
-
 	/** Stop an owner turn that passed its per-turn bound or lost authority; re-abort if spend continues. */
 	private onOwnerUsage(ref: string, usd: number): void {
 		const run = this.ownerRuns.get(ref);
@@ -1778,18 +1696,15 @@ export class SessionChannels {
 			this.stopOwnerRun(ref, run, dollars ? "bound" : "quota");
 		else if (!run.live()) this.stopOwnerRun(ref, run, "authority");
 	}
-
 	/** An owner turn started: on a metered model its subscription batch is charged to its pool (`OwnerMeteredMoves`). */
 	private onOwnerStarted(name: string): void {
 		const policy = this.policy(name);
 		if (!policy || ownerDollarsApply(this.ownerQuota(policy))) this.ownerMoveGate().reserve("charge");
 	}
-
 	private ownerMoveGate() {
 		const session = () => this.deps.getOwnerSessionManager?.() ?? this.deps.getSessionManager();
 		return createOwnerMeteredMoveGate(this.ownerMoves, this.ownerRuns, (c) => this.journal(c), session);
 	}
-
 	private abortOwnerRun(ref: string, name: string, stop: OwnerChannelStop): void {
 		try {
 			this.deps.ownerDelivery?.abortRun(ref, stop, name);
@@ -1797,7 +1712,6 @@ export class SessionChannels {
 			this.deps.warn(`Channel ${name}: an owner turn could not be aborted (${causeHeadline(error)}).`);
 		}
 	}
-
 	/** Abort an owner turn (or its offer), keeping spend observed until settled and notifying the owner if authorized. */
 	private stopOwnerRun(ref: string, run: OwnerRun, why: "bound" | "quota" | "authority" | "owner" | undefined): void {
 		if (!run.stopped) {
@@ -1822,7 +1736,6 @@ export class SessionChannels {
 		if (told) void this.ownerPush.push(run.name, `stopped:${ref}`, told);
 		this.scheduleWork();
 	}
-
 	private endOwnerRun(ref: string, release = false): void {
 		const run = this.ownerRuns.get(ref);
 		if (run) {
@@ -1831,7 +1744,6 @@ export class SessionChannels {
 		}
 		if (release) this.deps.ownerDelivery?.releaseRun?.(ref);
 	}
-
 	/** Settle accepted turns whose answer arrived; returns whether any stay pending. */
 	private async routeReplies(
 		name: string,
@@ -1878,7 +1790,6 @@ export class SessionChannels {
 		}
 		return waiting;
 	}
-
 	/** Saves a draft or marks the batch replied and sends parts cleanly. */
 	private async deliverReply(
 		name: string,
@@ -1910,7 +1821,6 @@ export class SessionChannels {
 			keepDraft: (body, reason, cost, options) => this.keepDraft(name, batch, body, reason, cost, options),
 		});
 	}
-
 	/** Settle an ended owner turn; answers sent while sub-work continues track late-answer cursors. */
 	private async routeOwnerReply(
 		name: string,
@@ -1932,7 +1842,6 @@ export class SessionChannels {
 		}
 		await this.sendOwnerAnswer(name, policy, batch, outcome.text, usd, "accepted", lateAfter);
 	}
-
 	/** Routes one owner answer to private chat while live, or saves it as a draft when policy/authority/secret blocks sending. */
 	private async sendOwnerAnswer(
 		name: string,
@@ -1986,7 +1895,6 @@ export class SessionChannels {
 			);
 		return delivery;
 	}
-
 	private latePass(name: string): LateAnswerPass {
 		return {
 			name,
@@ -2000,7 +1908,6 @@ export class SessionChannels {
 			meteredUsd: (spend) => meteredSpendUsd(spend, this.deps.getModelRegistry?.()),
 		};
 	}
-
 	private settleBatch(
 		name: string,
 		batch: string | Pick<ChannelBatchRecord, "id" | "holderGen" | "acceptanceId">,
@@ -2032,7 +1939,6 @@ export class SessionChannels {
 			}),
 		).result;
 	}
-
 	private keepDraft(
 		name: string,
 		batch: ChannelBatchRecord,
@@ -2064,7 +1970,6 @@ export class SessionChannels {
 		if (!draft) return;
 		observeChannelDraftNotice(this.deps.observeNotice, name, batch.id, draft.id, reason, from);
 	}
-
 	/** Warn once per channel while listed owner senders lack authority; clear when fixed or emptied. */
 	private ownerNotice(name: string, policy: ResolvedChannelPolicy | undefined): void {
 		syncOwnerAuthorityNotice({
@@ -2075,7 +1980,6 @@ export class SessionChannels {
 			ownerNotices: this.ownerNotices,
 		});
 	}
-
 	private holdsJournal(name: string, expected?: ExpectedChannelHolder): boolean {
 		const runtime = this.runtimes.get(name);
 		if (!runtime?.holding) return false;
@@ -2084,7 +1988,6 @@ export class SessionChannels {
 			matchesHolder(this.journal(name).read().result.holder, expected ?? this.expectedHolder(name))
 		);
 	}
-
 	private ownsBatch(batch: ChannelBatchRecord): boolean {
 		return (
 			batch.sessionId === this.sessionId() &&
@@ -2092,12 +1995,10 @@ export class SessionChannels {
 			(batch.holderGen === undefined || this.ownedBatchGens.has(batch.holderGen))
 		);
 	}
-
 	/** Whether `gen` belongs to any journal hold generation acquired by this session instance. */
 	hasOwnedGen(gen: string): boolean {
 		return this.ownedBatchGens.has(gen);
 	}
-
 	private readOwnerControl(): OwnerChannelControl | undefined {
 		try {
 			return this.deps.ownerControl?.();
@@ -2105,7 +2006,6 @@ export class SessionChannels {
 			return undefined;
 		}
 	}
-
 	/** Hear the drafts the hosting session holds through its current control handle; re-subscribe when it changes. */
 	private syncOwnerSubscription(): void {
 		const control = this.started && ownerChannelWired(this.deps) ? this.readOwnerControl() : undefined;
@@ -2140,7 +2040,6 @@ export class SessionChannels {
 			this.deps.warn(`Channels: held drafts cannot be shown on the owner's chat (${causeHeadline(error)}).`);
 		}
 	}
-
 	private flushRecoveryPass(activeWork: boolean, onFailedChannel: (channel: string) => void): void {
 		flushControlRecovery({
 			replies: this.pendingDecisionReplies,
@@ -2165,12 +2064,10 @@ export class SessionChannels {
 			},
 		});
 	}
-
 	private wakeOtherControlSessions(scheduleSelf = false): void {
 		if (scheduleSelf) this.scheduleWork();
 		for (const other of startedSessions) if (other !== this) queueMicrotask(() => other.wakePendingControls());
 	}
-
 	/** Answer one owner control word; it never becomes a turn. Replies go to the chat it came from. */
 	private async runOwnerControl(
 		name: string,
@@ -2363,14 +2260,12 @@ export class SessionChannels {
 			if (!keepLocked) this.runningControls.delete(controlKey);
 		}
 	}
-
 	/** The pending reply drafts of every channel with an explicit policy. */
 	listDrafts(): ChannelDraftView[] {
 		return explicitChannels(this.deps.getChannelPolicies()).flatMap(([name]) =>
 			projectChannelDraftViews(name, this.journal(name).read().result, sendInFlight),
 		);
 	}
-
 	/** Verified senders held in the last 24 hours whose id the owner notice could not name, because the sender chose it. */
 	listHeldSenders(): ChannelHeldSenderView[] {
 		const now = this.now();
@@ -2378,7 +2273,6 @@ export class SessionChannels {
 			projectHeldSenderViews(name, policy, this.journal(name).read().result, this.registry.getChannel(name), now),
 		);
 	}
-
 	/** Daily bound usage and undelivered state across explicit channels (read-only, no third-party text). */
 	readJournalSummaries(): ChannelJournalSummary[] {
 		return collectChannelJournalSummaries(
@@ -2390,7 +2284,6 @@ export class SessionChannels {
 			this.now(),
 		);
 	}
-
 	/** Claim an open draft (`sending`) and send or dismiss it at-most-once; failed transport releases the claim. */
 	async settleDraft(id: string, action: "send" | "dismiss"): Promise<string> {
 		return settleChannelDraft({

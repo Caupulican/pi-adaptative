@@ -1270,7 +1270,8 @@ export class DefaultPackageManager implements PackageManager {
 		return this.cwd;
 	}
 	private resolvePathFromBase(input: string, baseDir: string): string {
-		return resolvePath(input, baseDir, { homeDir: getHomeDir(), trim: true });
+		const exact = resolvePath(input, baseDir, { homeDir: getHomeDir() });
+		return existsSync(exact) ? exact : resolvePath(input, baseDir, { homeDir: getHomeDir(), trim: true });
 	}
 	private collectPackageResources(
 		packageRoot: string,

@@ -253,7 +253,7 @@ import { createToolTaskToolDefinition, type ToolTaskDependencies } from "./tools
 import { createWorktreeSyncToolDefinition } from "./tools/worktree-sync.ts";
 import { execCommand } from "./util/exec.ts";
 import type { FileEncodingRule } from "./util/file-encoding-metadata.ts";
-import { resolveToCwd } from "./util/path-utils.ts";
+import { resolveExactOrNormalizedPath, resolveToCwd } from "./util/path-utils.ts";
 import { assertReloadQuiescent } from "./util/reload-blockers.ts";
 import {
 	RuntimeGenerationAdmissionError,
@@ -425,7 +425,7 @@ export interface RuntimeBuilderDeps
 	/** Lazy because the binding owner is constructed after this builder. */
 	extensionBinding(): Pick<
 		ExtensionBindingController,
-		"bindExtensionCore" | "applyExtensionBindings" | "extendResourcesFromExtensions"
+		"bindExtensionCore" | "applyExtensionBindings" | "extendResourcesFromExtensions" | "setReloadProviderTransaction"
 	>;
 	/** Notify extensions-changed listeners after a single-extension live op. */
 	notifyExtensionsChanged(): void;
@@ -1326,9 +1326,9 @@ export class RuntimeBuilder {
 		};
 	}
 
-	private _restoreReloadRuntimeSnapshot(snapshot: ReloadRuntimeSnapshot): void {
+	private _restoreReloadRuntimeSnapshot(snapshot: ReloadRuntimeSnapshot, options?: { skipProviders?: boolean }): void {
 		this.deps.getSettingsManager().restoreReloadSnapshot(snapshot.settings);
-		this.deps.getModelRegistry().restoreReloadSnapshot(snapshot.modelRegistry);
+		if (!options?.skipProviders) this.deps.getModelRegistry().restoreReloadSnapshot(snapshot.modelRegistry);
 		this.deps.setToolProfileFilter(
 			snapshot.toolProfileFilter
 				? { allow: [...snapshot.toolProfileFilter.allow], block: [...snapshot.toolProfileFilter.block] }
@@ -2167,7 +2167,7 @@ export class RuntimeBuilder {
 	async reloadExtension(extensionPath: string, options?: RuntimeReloadOptions): Promise<void> {
 		const writer = this._beginMutation("reload extension", options);
 		try {
-			const path = resolveToCwd(extensionPath, this.deps.getCwd());
+			const path = resolveExactOrNormalizedPath(extensionPath, this.deps.getCwd());
 			this._assertExtensionLoadAllowed(path, "explicit");
 			const alreadyGranted = this._explicitLiveExtensionPaths.has(path);
 			this._explicitLiveExtensionPaths.add(path);
@@ -2257,71 +2257,69 @@ export class RuntimeBuilder {
 	private async _reloadOnce(writer: RuntimeMutationLease): Promise<void> {
 		writer.assertCurrent();
 		const candidateAttempt = writer.beginCandidateAttempt();
+		const deps = this.deps;
+		const registry = deps.getModelRegistry();
+		const binding = deps.extensionBinding();
+		const loader = deps.getResourceLoader();
 		try {
-			const previousRunner = this.deps.getExtensionRunner();
+			const previousRunner = deps.getExtensionRunner();
 			const snapshot = this._createReloadRuntimeSnapshot();
 			const rebuild = this._extensionRebuildOptions(previousRunner, writer);
 			const previousExtensionProviders = previousRunner.getRegisteredProviders();
+			const reloadTx = registry.beginProviderTransaction();
 			const reloadErrors: string[] = [];
 			let newRunner: ExtensionRunner | undefined;
 			let offReloadErrors: (() => void) | undefined;
 			let previousShutdownStarted = false;
 			try {
-				await this.deps.getSettingsManager().reload();
+				await deps.getSettingsManager().reload();
 				// Re-derive the tool filter from the freshly reloaded settings generation.
-				this.deps.setToolProfileFilter(this.deps.profileFilter().deriveToolProfileFilter());
+				deps.setToolProfileFilter(deps.profileFilter().deriveToolProfileFilter());
 				// Consume the same settings generation during resource discovery.
-				await writer.runCandidateCallback(previousRunner, () =>
-					this.deps.getResourceLoader().reload({
-						failOnExtensionErrors: true,
-						deferExtensionDispose: true,
-						skipSettingsReload: true,
-					}),
-				);
+				const reloadOpts = { failOnExtensionErrors: true, deferExtensionDispose: true, skipSettingsReload: true };
+				await writer.runCandidateCallback(previousRunner, () => loader.reload(reloadOpts));
 				// A live-load call is an exact session-owned grant. Resource discovery deliberately cannot
 				// recreate it without a profile, so restore only those approved paths into the new runtime
 				// generation before binding it.
 				for (const extensionPath of this._explicitLiveExtensionPaths) {
-					if (
-						this.deps.profileFilter().isExtensionPathAllowed(extensionPath, "explicit") &&
-						!this.deps.getResourceLoader().getLoadedExtension(extensionPath)
-					) {
+					const allowed = deps.profileFilter().isExtensionPathAllowed(extensionPath, "explicit");
+					if (allowed && !loader.getLoadedExtension(extensionPath)) {
 						await this._importExtension(extensionPath, writer);
 					}
 				}
 				// Replace the previous extension-owned provider generation before binding the new one. The
 				// bulk refresh also preserves API/OAuth streams for surviving non-extension providers.
-				this.deps.getModelRegistry().unregisterProvidersIfGenerationMatches(previousExtensionProviders);
+				binding.setReloadProviderTransaction(reloadTx);
+				registry.unregisterProvidersIfGenerationMatches(previousExtensionProviders, reloadTx);
 				offReloadErrors = this.buildRuntime({
 					...rebuild,
-					onError: (error) => {
-						reloadErrors.push(`${error.extensionPath} ${error.event}: ${error.error}`);
-					},
+					onError: (e) => reloadErrors.push(`${e.extensionPath} ${e.event}: ${e.error}`),
 				});
-				const candidateRunner = this.deps.getExtensionRunner();
+				const candidateRunner = deps.getExtensionRunner();
 				newRunner = candidateRunner;
 				// Extensions are now bound and their queued providers/models are registered, so a profile may
 				// safely select a model contributed by an extension granted in that same profile generation.
-				await this.deps.profileFilter().reapplyActiveProfileModelSettings(writer.assertCurrent);
+				await deps.profileFilter().reapplyActiveProfileModelSettings(writer.assertCurrent);
 				// Model capability and system-prompt/tool exposure must reflect the newly selected model.
+				const { activeToolNames, includeAllExtensionTools } = rebuild;
 				this.refreshToolRegistry({
-					activeToolNames: rebuild.activeToolNames,
-					includeAllExtensionTools: rebuild.includeAllExtensionTools,
+					activeToolNames,
+					includeAllExtensionTools,
 					assertCurrent: writer.assertCurrent,
 				});
 				try {
 					this._doctorReloadRuntime();
 					// Reload starts memory providers fresh; loaded extensions re-register below.
-					this.deps.memory.clearPendingProviders();
+					deps.memory.clearPendingProviders();
 					const hasBindings =
-						this.deps.getExtensionUIContext() ||
-						this.deps.getExtensionCommandContextActions() ||
-						this.deps.getExtensionShutdownHandler() ||
-						this.deps.getExtensionErrorListener();
+						deps.getExtensionUIContext() ||
+						deps.getExtensionCommandContextActions() ||
+						deps.getExtensionShutdownHandler() ||
+						deps.getExtensionErrorListener();
 					if (hasBindings) {
 						await writer.runCandidateCallback(candidateRunner, async () => {
 							await candidateRunner.emit({ type: "session_start", reason: "reload" });
-							await this.deps.extensionBinding().extendResourcesFromExtensions("reload");
+							await binding.extendResourcesFromExtensions("reload");
 						});
 						this._doctorReloadRuntime();
 					}
@@ -2329,33 +2327,32 @@ export class RuntimeBuilder {
 					offReloadErrors?.();
 					offReloadErrors = undefined;
 				}
-				if (reloadErrors.length > 0) {
+				if (reloadErrors.length > 0)
 					throw new Error(`Extension reload failed doctor: ${reloadErrors.slice(0, 6).join("; ")}`);
-				}
+				binding.setReloadProviderTransaction(undefined);
 				previousShutdownStarted = previousRunner.hasHandlers("session_shutdown");
 				await writer.runCandidateCallback(previousRunner, () =>
 					emitSessionShutdownEvent(previousRunner, { type: "session_shutdown", reason: "reload" }),
 				);
-				await writer.runCandidateCallback(previousRunner, async () =>
-					this.deps.getResourceLoader().commitReload?.(),
-				);
+				await writer.runCandidateCallback(previousRunner, async () => loader.commitReload?.());
+				registry.commitProviderTransaction(reloadTx);
 			} catch (error) {
 				candidateAttempt.discard();
 				offReloadErrors?.();
+				binding.setReloadProviderTransaction(undefined);
+				registry.rollbackProviderTransaction(reloadTx);
 				if (newRunner && newRunner !== previousRunner) {
-					newRunner.invalidate(
-						"This extension ctx was discarded because reload failed and Pi restored the previous valid runtime.",
-					);
+					const msg =
+						"This extension ctx was discarded because reload failed and Pi restored the previous valid runtime.";
+					newRunner.invalidate(msg);
 				}
 				const cleanupAttempt = writer.beginCandidateAttempt();
 				try {
-					await writer.runCandidateCallback(newRunner ?? previousRunner, async () =>
-						this.deps.getResourceLoader().rollbackReload?.(),
-					);
+					await writer.runCandidateCallback(newRunner ?? previousRunner, async () => loader.rollbackReload?.());
 				} finally {
 					cleanupAttempt.discard();
 				}
-				this._restoreReloadRuntimeSnapshot(snapshot);
+				this._restoreReloadRuntimeSnapshot(snapshot, { skipProviders: true });
 				// Restoring bindings alone cannot restart session-owned observers closed during shutdown.
 				// Earlier validation failures leave the previous lifecycle untouched and must not restart it.
 				if (previousShutdownStarted) {

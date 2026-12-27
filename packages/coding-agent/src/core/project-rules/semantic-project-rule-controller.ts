@@ -75,6 +75,16 @@ function markerField<T extends string>(fields: string, name: string, allowed: re
 	return allowed.find((candidate) => candidate === value);
 }
 
+/** Measure indentation width in columns using CommonMark 4-column tab stops. */
+function advanceIndentCols(str: string, startCol = 0): number {
+	let col = startCol;
+	for (let k = 0; k < str.length; k++) col += str[k] === "\t" ? 4 - (col % 4) : 1;
+	return col;
+}
+function leadingIndentCols(line: string): number {
+	return advanceIndentCols(/^[ \t]*/.exec(line)![0]);
+}
+
 /** Compiles SemanticRule entries from Markdown source text (e.g. AGENTS.md, .pi/rules/*.md). FR-041, FR-042. */
 export function compileRulesFromText(text: string, sourcePath: string): SemanticRule[] {
 	const digest = sha256Hex(text);
@@ -91,15 +101,15 @@ export function compileRulesFromText(text: string, sourcePath: string): Semantic
 			if (
 				openFence.minContainerIndent > 0 &&
 				raw.trim().length > 0 &&
-				/^ */.exec(raw)![0].length < openFence.minContainerIndent
+				leadingIndentCols(raw) < openFence.minContainerIndent
 			) {
 				openFence = undefined;
 				containerIndent = 0;
 			} else {
-				const closeMatch = /^( *)(`{3,}|~{3,})[ \t]*$/.exec(raw);
+				const closeMatch = /^([ \t]*)(`{3,}|~{3,})[ \t]*$/.exec(raw);
 				if (
 					closeMatch &&
-					closeMatch[1]!.length <= openFence.maxIndent &&
+					advanceIndentCols(closeMatch[1]!) <= openFence.maxIndent &&
 					closeMatch[2]![0] === openFence.char &&
 					closeMatch[2]!.length >= openFence.len
 				) {
@@ -108,20 +118,20 @@ export function compileRulesFromText(text: string, sourcePath: string): Semantic
 				continue;
 			}
 		}
-		if (raw.trim().length > 0) {
-			const leadingSpaces = /^ */.exec(raw)![0].length;
-			if (leadingSpaces < containerIndent) containerIndent = 0;
+		if (raw.trim().length > 0 && leadingIndentCols(raw) < containerIndent) {
+			containerIndent = 0;
 		}
-		const listMatch = /^( *)((?:[-*+]|\d+[.)]) +)(.*)$/.exec(raw);
+		const listMatch = /^([ \t]*)((?:[-*+]|\d+[.)])[ \t]+)(.*)$/.exec(raw);
 		const prevIndent = containerIndent;
+		const listIndentCols = listMatch ? advanceIndentCols(listMatch[1]!) : 0;
 		if (listMatch) {
-			containerIndent = listMatch[1]!.length + listMatch[2]!.length;
+			containerIndent = advanceIndentCols(listMatch[2]!, listIndentCols);
 		}
 		const fenceTarget = listMatch ? listMatch[3]! : raw;
-		const openMatch = /^( *)(`{3,}|~{3,})/.exec(fenceTarget);
+		const openMatch = /^([ \t]*)(`{3,}|~{3,})/.exec(fenceTarget);
 		if (
 			openMatch &&
-			(listMatch ? listMatch[1]!.length <= prevIndent + 3 : openMatch[1]!.length <= containerIndent + 3)
+			(listMatch ? listIndentCols <= prevIndent + 3 : advanceIndentCols(openMatch[1]!) <= containerIndent + 3)
 		) {
 			const markerText = openMatch[2]!;
 			const info = fenceTarget.slice(openMatch[0].length);

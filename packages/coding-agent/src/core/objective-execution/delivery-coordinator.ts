@@ -183,6 +183,7 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 			assertDeliveryCurrent(input);
 			const tagged = await input.git.tag(tag.name, input.signal, targetSha, input.beforeEffect);
 			if (tagged?.tag !== tag.name) throw new Error("tag_name_mismatch");
+			if (!tagged.objectSha) throw new Error("tag_object_missing");
 			sideEffects.tag = proveTagReceipt({
 				reportedTag: tag.name,
 				expectedTargetSha: targetSha,
@@ -198,27 +199,27 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 				if (!tag.remote || !input.git.pushTag) throw new Error("tag_push_unavailable");
 				assertDeliveryCurrent(input);
 				const expectedObjectSha = sideEffects.tag.detail.objectSha;
+				if (!expectedObjectSha) throw new Error("tag_object_missing");
 				const pushed = await input.git.pushTag(
 					{
 						remote: tag.remote,
 						name: tag.name,
 						expectedSha: targetSha,
-						...(expectedObjectSha ? { expectedObjectSha } : {}),
+						expectedObjectSha,
 					},
 					input.signal,
 					input.beforeEffect,
 				);
 				if (pushed?.tag !== tag.name || pushed.observedSha !== targetSha || pushed.remote !== tag.remote)
 					throw new Error("tag_push_sha_mismatch");
-				if (expectedObjectSha && pushed.observedObjectSha !== expectedObjectSha)
-					throw new Error("tag_push_object_mismatch");
+				if (pushed.observedObjectSha !== expectedObjectSha) throw new Error("tag_push_object_mismatch");
 				sideEffects.tag_push = {
 					state: "proven",
 					detail: {
 						remote: pushed.remote,
 						tag: pushed.tag,
 						observedSha: pushed.observedSha,
-						...(pushed.observedObjectSha ? { observedObjectSha: pushed.observedObjectSha } : {}),
+						observedObjectSha: pushed.observedObjectSha,
 					},
 				};
 			} catch (error) {

@@ -33,9 +33,14 @@ function fixture(commit = true) {
 	const git = {
 		commit: vi.fn(async () => ({ sha: head })),
 		push: vi.fn(async () => upstream),
-		tag: vi.fn(async () => ({ tag: "v1", targetSha: head })),
-		pushTag: vi.fn(async () => ({ remote: upstream.remote, tag: "v1", observedSha: head })),
-		proveTag: vi.fn(async () => ({ tag: "v1", commitSha: head })),
+		tag: vi.fn(async () => ({ tag: "v1", targetSha: head, objectSha: `tag-obj-${head}` })),
+		pushTag: vi.fn(async () => ({
+			remote: upstream.remote,
+			tag: "v1",
+			observedSha: head,
+			observedObjectSha: `tag-obj-${head}`,
+		})),
+		proveTag: vi.fn(async () => ({ tag: "v1", commitSha: head, objectSha: `tag-obj-${head}` })),
 		proveDelivery: vi.fn(async ({ push }: DeliveryProofQuery) => ({
 			...local,
 			push: push ? { ...upstream, observedSha: head } : undefined,

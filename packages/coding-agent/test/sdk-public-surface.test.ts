@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import type { Api, Model } from "@caupulican/pi-ai";
@@ -14,6 +15,7 @@ import { DefaultPackageManager } from "../src/core/package-manager.ts";
 import { isGlobalAgentsFile } from "../src/core/resource-loader.ts";
 import { SessionLifecycleOps } from "../src/core/session-lifecycle-ops.ts";
 import type { CreateAgentSessionResultPort } from "../src/core/session-runtime-ports.ts";
+import { resolveExactOrNormalizedPath } from "../src/core/util/path-utils.ts";
 import * as publicSurface from "../src/index.ts";
 import {
 	type AdaptiveRuntimeReadiness,
@@ -110,11 +112,25 @@ const testModelDef = (id: string) => ({
 	maxTokens: 4_096,
 });
 
-afterEach(() => {
+const createStreamProbe = (api: Api) => {
+	const hits: string[] = [];
+	const makeHandler = (tag: string) =>
+		(() => {
+			hits.push(tag);
+			return {};
+		}) as unknown as NonNullable<Parameters<ModelRegistry["registerProvider"]>[1]["streamSimple"]>;
+	const ctx = { messages: [] } as unknown as Parameters<
+		NonNullable<ReturnType<typeof getApiProvider>>["streamSimple"]
+	>[1];
+	const probe = { api } as unknown as Model<Api>;
+	return { hits, makeHandler, ctx, probe };
+};
+
+afterEach(async () => {
 	vi.restoreAllMocks();
 	while (tempDirs.length > 0) {
 		const dir = tempDirs.pop();
-		if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+		if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
 	}
 });
 
@@ -467,7 +483,7 @@ describe("SDK public surface", () => {
 		mkdirSync(agentDir, { recursive: true });
 
 		const authStorage = AuthStorage.inMemory();
-		const modelRegistry = ModelRegistry.create(authStorage);
+		const modelRegistry = ModelRegistry.inMemory(authStorage);
 		const settingsManager = SettingsManager.inMemory();
 		const dummyEnvRef = ["$SDK", "RB", "DUMMY", "KEY", "NOT", "REAL"].join("_");
 		const loader = new DefaultResourceLoader({
@@ -843,7 +859,7 @@ describe("SDK public surface", () => {
 		mkdirSync(agentDir, { recursive: true });
 
 		const authStorage = AuthStorage.inMemory();
-		const modelRegistry = ModelRegistry.create(authStorage);
+		const modelRegistry = ModelRegistry.inMemory(authStorage);
 		const settingsManager = SettingsManager.inMemory();
 		const dummyEnvRef = ["$SDK", "CONC", "DUMMY", "KEY", "NOT", "REAL"].join("_");
 		const sampleModel = (id: string, name: string) => ({
@@ -944,7 +960,7 @@ describe("SDK public surface", () => {
 		mkdirSync(agentDir, { recursive: true });
 
 		const authStorage = AuthStorage.inMemory();
-		const modelRegistry = ModelRegistry.create(authStorage);
+		const modelRegistry = ModelRegistry.inMemory(authStorage);
 		const settingsManager = SettingsManager.inMemory();
 		const dummyEnvRef = ["$SDK", "LATE", "DUMMY", "KEY", "NOT", "REAL"].join("_");
 		let actionCalls = 0;
@@ -1059,7 +1075,7 @@ describe("SDK public surface", () => {
 		mkdirSync(agentDir, { recursive: true });
 
 		const authStorage = AuthStorage.inMemory();
-		const modelRegistry = ModelRegistry.create(authStorage);
+		const modelRegistry = ModelRegistry.inMemory(authStorage);
 		const settingsManager = SettingsManager.inMemory();
 		const dummyEnvRef = ["$SDK", "RACE", "DUMMY", "KEY", "NOT", "REAL"].join("_");
 		const sampleModel = (id: string, name: string) => ({
@@ -1285,7 +1301,7 @@ describe("SDK public surface", () => {
 			maxTokens: 4_096,
 		});
 		const authStorage = AuthStorage.inMemory();
-		const modelRegistry = ModelRegistry.create(authStorage);
+		const modelRegistry = ModelRegistry.inMemory(authStorage);
 		const settingsManager = SettingsManager.inMemory();
 		const loader = new DefaultResourceLoader({
 			cwd,
@@ -1365,7 +1381,7 @@ describe("SDK public surface", () => {
 		mkdirSync(agentDir, { recursive: true });
 
 		const authStorage = AuthStorage.inMemory();
-		const modelRegistry = ModelRegistry.create(authStorage);
+		const modelRegistry = ModelRegistry.inMemory(authStorage);
 		const settingsManager = SettingsManager.inMemory();
 		let previousActionRan = 0;
 		const loader = new DefaultResourceLoader({
@@ -1932,7 +1948,7 @@ describe("SDK public surface", () => {
 		mkdirSync(agentDir, { recursive: true });
 		const envRef = ["$SDK", "HANDOFF", "DUMMY", "KEY"].join("_");
 		const authStorage = AuthStorage.inMemory();
-		const modelRegistry = ModelRegistry.create(authStorage);
+		const modelRegistry = ModelRegistry.inMemory(authStorage);
 		const settingsManager = SettingsManager.inMemory();
 		let includeProvider = false;
 		const loader = new DefaultResourceLoader({
@@ -2185,15 +2201,7 @@ describe("SDK public surface", () => {
 		const resetApi = "sdk-reset-replay-api" as Api;
 		const orderApi = "sdk-hidden-order-api" as Api;
 		const envRef = ["$SDK", "ORDER", "REPLAY", "KEY"].join("_");
-		const hits: string[] = [];
-		const makeHandler = (tag: string) =>
-			(() => {
-				hits.push(tag);
-				return {};
-			}) as unknown as NonNullable<Parameters<ModelRegistry["registerProvider"]>[1]["streamSimple"]>;
-		const ctx = { messages: [] } as unknown as Parameters<
-			NonNullable<ReturnType<typeof getApiProvider>>["streamSimple"]
-		>[1];
+		const { hits, makeHandler, ctx, probe } = createStreamProbe(orderApi);
 		const registry = ModelRegistry.inMemory(AuthStorage.inMemory());
 		try {
 			registry.registerProvider("reset-p", {
@@ -2218,11 +2226,10 @@ describe("SDK public surface", () => {
 				},
 				txA,
 			);
-			registry.commitProviderTransaction(txA);
-			expect(getApiProvider(resetApi)).toBeUndefined();
-
 			const txB = registry.beginProviderTransaction();
 			registry.registerProviderInTransaction("reset-p", { headers: { "x-txb": "1" } }, txB);
+			registry.commitProviderTransaction(txA);
+			expect(getApiProvider(resetApi)).toBeUndefined();
 			registry.rollbackProviderTransaction(txB);
 			expect(getApiProvider(resetApi)).toBeUndefined();
 			expect(registry.find("reset-p", "base-m")).toBeUndefined();
@@ -2243,7 +2250,6 @@ describe("SDK public surface", () => {
 				apiKey: envRef,
 				models: [testModelDef("ab-m")],
 			});
-			const probe = { api: orderApi } as unknown as Model<Api>;
 			const txMeta = registry.beginProviderTransaction();
 			registry.registerProviderInTransaction("hidden-a", { headers: { "x-meta": "1" } }, txMeta);
 			getApiProvider(orderApi)!.streamSimple(probe, ctx);
@@ -2256,6 +2262,324 @@ describe("SDK public surface", () => {
 			expect(hits).toEqual(["B", "B", "A"]);
 		} finally {
 			registry.unregisterProviders(["reset-p", "hidden-a", "active-b"]);
+		}
+	});
+
+	it("preserves exact NBSP spelling in resolveExactOrNormalizedPath and DefaultResourceLoader.reload()", async () => {
+		const root = makeTempDir("pi-sdk-nbsp-reload-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		const extRoot = join(root, "exts");
+		const trailingDir = join(extRoot, "plug\u00A0");
+		const trimmedDir = join(extRoot, "plug");
+		const nbspFile = join(extRoot, "mod\u00A0a.ts");
+		const asciiFile = join(extRoot, "mod a.ts");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(trailingDir, { recursive: true });
+		mkdirSync(trimmedDir, { recursive: true });
+		const toolExt = (name: string) =>
+			`export default function (pi) { pi.registerTool({ name: ${JSON.stringify(name)}, label: "P", description: "P", parameters: { type: "object", properties: {} }, async execute() { return { content: [], details: {} }; } }); }`;
+		writeFileSync(join(trailingDir, "index.ts"), toolExt("trailing_nbsp_tool"));
+		writeFileSync(join(trimmedDir, "index.ts"), toolExt("trimmed_sibling_tool"));
+		writeFileSync(nbspFile, toolExt("exact_nbsp_file_tool"));
+		writeFileSync(asciiFile, toolExt("ascii_sibling_file_tool"));
+
+		expect(resolveExactOrNormalizedPath(nbspFile, cwd)).toBe(nbspFile);
+		expect(resolveExactOrNormalizedPath(join(extRoot, "missing\u00A0a.ts"), cwd)).toBe(join(extRoot, "missing a.ts"));
+
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: SettingsManager.inMemory(),
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+			additionalExtensionPaths: [nbspFile, join(trailingDir, "index.ts")],
+		});
+		try {
+			await loader.reload();
+			const tools = loader.getExtensions().extensions.flatMap((ext) => [...ext.tools.keys()]);
+			expect(tools).toContain("exact_nbsp_file_tool");
+			expect(tools).not.toContain("ascii_sibling_file_tool");
+			expect(tools).toContain("trailing_nbsp_tool");
+			expect(tools).not.toContain("trimmed_sibling_tool");
+		} finally {
+			await loader.dispose();
+		}
+	});
+
+	it("rolls back failed live reload atomically, keeps hidden order, retries restrictive reload, and survives external replacement", async () => {
+		const root = makeTempDir("pi-sdk-live-reload-tx-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const apiName = "sdk-live-reload-order-api" as Api;
+		const envRef = ["$SDK", "LIVE", "RELOAD", "KEY"].join("_");
+		const { hits, makeHandler, ctx, probe } = createStreamProbe(apiName);
+
+		let includeExt = true;
+		let failOnStart = false;
+		let replaceExternally = false;
+		const authStorage = AuthStorage.inMemory();
+		const modelRegistry = ModelRegistry.inMemory(authStorage);
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: SettingsManager.inMemory(),
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+			extensionFactories: [
+				(pi) => {
+					if (includeExt) {
+						pi.registerProvider("ext-reload-p", {
+							api: apiName,
+							streamSimple: makeHandler("ext"),
+							baseUrl: "http://127.0.0.1:9/ext",
+							apiKey: envRef,
+							models: [testModelDef("ext-v1")],
+						});
+					}
+					pi.on("session_start", (event) => {
+						if (event.reason !== "reload") return;
+						if (replaceExternally) {
+							modelRegistry.registerProvider("ext-reload-p", {
+								api: "openai-completions",
+								baseUrl: "http://127.0.0.1:9/concurrent",
+								apiKey: envRef,
+								models: [testModelDef("ext-concurrent")],
+							});
+						}
+						if (failOnStart) throw new Error("boom during start");
+					});
+				},
+			],
+		});
+		await loader.reload();
+
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			settingsManager: SettingsManager.inMemory(),
+			resourceLoader: loader,
+			authStorage,
+			modelRegistry,
+			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+			executionLoopMode: "legacy_goal",
+			systemOneEnabled: false,
+		});
+		try {
+			await session.bindExtensions({ onError: () => {} });
+			const initialGen = modelRegistry.getProviderGeneration("ext-reload-p");
+			modelRegistry.registerProvider("external-top", {
+				api: apiName,
+				streamSimple: makeHandler("top"),
+				baseUrl: "http://127.0.0.1:9/top",
+				apiKey: envRef,
+				models: [testModelDef("top-m")],
+			});
+			getApiProvider(apiName)!.streamSimple(probe, ctx);
+			expect(hits).toEqual(["top"]);
+
+			// Fail reload after previous extension providers were retired: receipt and hidden order must be restored.
+			failOnStart = true;
+			await expect(session.reload()).rejects.toThrow(/boom during start/);
+			expect(modelRegistry.find("ext-reload-p", "ext-v1")?.id).toBe("ext-v1");
+			expect(modelRegistry.getProviderGeneration("ext-reload-p")).toBe(initialGen);
+			getApiProvider(apiName)!.streamSimple(probe, ctx);
+			expect(hits).toEqual(["top", "top"]);
+
+			// Retry restrictive reload: restored receipt still matches so ext-reload-p is cleanly retired.
+			includeExt = false;
+			failOnStart = false;
+			await session.reload();
+			expect(modelRegistry.find("ext-reload-p", "ext-v1")).toBeUndefined();
+			expect(modelRegistry.find("external-top", "top-m")?.id).toBe("top-m");
+
+			// Re-add extension provider, then verify concurrent external replacement survives a failing reload.
+			includeExt = true;
+			await session.reload();
+			expect(modelRegistry.find("ext-reload-p", "ext-v1")?.id).toBe("ext-v1");
+			failOnStart = true;
+			replaceExternally = true;
+			await expect(session.reload()).rejects.toThrow(/boom during start/);
+			expect(modelRegistry.find("ext-reload-p", "ext-concurrent")?.id).toBe("ext-concurrent");
+			expect(modelRegistry.find("ext-reload-p", "ext-v1")).toBeUndefined();
+		} finally {
+			modelRegistry.unregisterProviders(["ext-reload-p", "external-top"]);
+			await session.disposeAndWait();
+		}
+	});
+
+	it("guards live unload against deleting another extension's provider or a newer external owner", () => {
+		const root = makeTempDir("pi-sdk-live-unload-");
+		const envRef = ["$SDK", "UNLOAD", "KEY"].join("_");
+		const registry = ModelRegistry.inMemory(AuthStorage.inMemory());
+		const runtime = createExtensionRuntime();
+		const runner = new ExtensionRunner(
+			[],
+			runtime,
+			root,
+			SessionManager.inMemory(ownerSessionStorageRoots(join(root, "agent")), root),
+			registry,
+		);
+		const noop = () => {};
+		runner.bindCore(
+			{
+				sendMessage: noop,
+				sendUserMessage: noop,
+				appendEntry: noop,
+				queueSessionMutation: noop,
+				setSessionName: noop,
+				getSessionName: () => undefined,
+				setLabel: noop,
+				getActiveTools: () => [],
+				getAllTools: () => [],
+				setActiveTools: noop,
+				getCommands: () => [],
+				setModel: async () => false,
+				getThinkingLevel: () => "off",
+				setThinkingLevel: noop,
+				getExternalResourceRoots: () => [],
+				getEffectiveResourceProfile: () => ({ allow: [], block: [] }),
+				registerMemoryProvider: noop,
+				registerContextMemoryProvider: noop,
+				reportSpawnedUsage: () => undefined,
+				reportManagedLane: noop,
+				getHandoffPersonaGuidance: () => undefined,
+				projectKnowledgeForHandoff: () => ({ ok: false, reason: "test" }),
+			} as unknown as Parameters<ExtensionRunner["bindCore"]>[0],
+			{
+				getModel: () => undefined,
+				isIdle: () => true,
+				getSignal: () => undefined,
+				abort: noop,
+				hasPendingMessages: () => false,
+				shutdown: noop,
+				getContextUsage: () => undefined,
+				compact: noop,
+				reload: async () => {},
+				getSystemPrompt: () => "",
+			} as unknown as Parameters<ExtensionRunner["bindCore"]>[1],
+		);
+		try {
+			const extConfig = {
+				api: "openai-completions" as const,
+				baseUrl: "http://127.0.0.1:9/ext-a",
+				apiKey: envRef,
+				models: [testModelDef("owned-a")],
+			};
+			registry.registerProvider("owned-p", extConfig);
+			const genA = registry.getProviderGeneration("owned-p");
+			runtime.providerRegistrations.set("owned-p", {
+				config: extConfig,
+				extensionPath: "/ext/a.ts",
+				generation: genA,
+			});
+
+			// Wrong extension caller must leave both provider and receipt untouched.
+			runtime.unregisterProvider("owned-p", "/ext/b.ts");
+			expect(registry.find("owned-p", "owned-a")?.id).toBe("owned-a");
+			expect(runtime.providerRegistrations.has("owned-p")).toBe(true);
+
+			// Newer external replacement must survive old owner's unload.
+			registry.registerProvider("owned-p", {
+				api: "openai-completions",
+				baseUrl: "http://127.0.0.1:9/external-new",
+				apiKey: envRef,
+				models: [testModelDef("external-new")],
+			});
+			runtime.unregisterProvider("owned-p", "/ext/a.ts");
+			expect(registry.find("owned-p", "external-new")?.id).toBe("external-new");
+			expect(runtime.providerRegistrations.has("owned-p")).toBe(false);
+		} finally {
+			registry.unregisterProviders(["owned-p"]);
+		}
+	});
+
+	it("replays interleaved chronological transactions and preserves moved API handler ordering on rollback", () => {
+		const apiX = "sdk-move-api-x" as Api;
+		const apiY = "sdk-move-api-y" as Api;
+		const envRef = ["$SDK", "CHRONO", "KEY"].join("_");
+		const { hits, makeHandler, ctx, probe: probeY } = createStreamProbe(apiY);
+		const registry = ModelRegistry.inMemory(AuthStorage.inMemory());
+		try {
+			// Interleaved: txA remove, txB register, txA headers, txC meta.
+			registry.registerProvider("ix-p", {
+				api: apiX,
+				streamSimple: makeHandler("base"),
+				baseUrl: "http://127.0.0.1:9/base",
+				apiKey: envRef,
+				models: [testModelDef("base-m")],
+			});
+			const baseGen = registry.getProviderGeneration("ix-p");
+			const txA = registry.beginProviderTransaction();
+			expect(registry.unregisterProvidersIfGenerationMatches([{ name: "ix-p", generation: baseGen }], txA)).toEqual([
+				"ix-p",
+			]);
+			const txB = registry.beginProviderTransaction();
+			registry.registerProviderInTransaction(
+				"ix-p",
+				{
+					api: "openai-completions",
+					baseUrl: "http://127.0.0.1:9/b",
+					apiKey: envRef,
+					headers: { "x-b": "1" },
+					models: [testModelDef("b-m")],
+				},
+				txB,
+			);
+			registry.registerProviderInTransaction("ix-p", { headers: { "x-a": "1" } }, txA);
+			const txC = registry.beginProviderTransaction();
+			registry.registerProviderInTransaction("ix-p", { headers: { "x-c": "1" } }, txC);
+
+			// Rolling back txC preserves B + A.headers.
+			registry.rollbackProviderTransaction(txC);
+			expect(registry.find("ix-p", "b-m")?.id).toBe("b-m");
+			expect(registry.getRegisteredProviderConfig("ix-p")?.headers).toEqual({ "x-a": "1" });
+
+			// Rolling back txA preserves base + B (restoring base streamSimple and B's headers, dropping A's headers).
+			registry.rollbackProviderTransaction(txA);
+			const afterA = registry.getRegisteredProviderConfig("ix-p");
+			expect(afterA?.streamSimple).toBeDefined();
+			expect(afterA?.headers).toEqual({ "x-b": "1" });
+			expect(registry.find("ix-p", "b-m")?.id).toBe("b-m");
+
+			// Cross-API move: A on X -> txA moves A to Y -> B registers on Y -> txB edits A headers -> rollback txB keeps B active.
+			registry.registerProvider("move-a", {
+				api: apiX,
+				streamSimple: makeHandler("A"),
+				baseUrl: "http://127.0.0.1:9/ma",
+				apiKey: envRef,
+				models: [testModelDef("ma-m")],
+			});
+			const moveTxA = registry.beginProviderTransaction();
+			registry.registerProviderInTransaction("move-a", { api: apiY }, moveTxA);
+			registry.registerProvider("move-b", {
+				api: apiY,
+				streamSimple: makeHandler("B"),
+				baseUrl: "http://127.0.0.1:9/mb",
+				apiKey: envRef,
+				models: [testModelDef("mb-m")],
+			});
+			const moveTxB = registry.beginProviderTransaction();
+			registry.registerProviderInTransaction("move-a", { headers: { "x-m": "1" } }, moveTxB);
+			getApiProvider(apiY)!.streamSimple(probeY, ctx);
+			expect(hits).toEqual(["B"]);
+			registry.rollbackProviderTransaction(moveTxB);
+			getApiProvider(apiY)!.streamSimple(probeY, ctx);
+			expect(hits).toEqual(["B", "B"]);
+			registry.unregisterProviders(["move-b"]);
+			getApiProvider(apiY)!.streamSimple(probeY, ctx);
+			expect(hits).toEqual(["B", "B", "A"]);
+		} finally {
+			registry.unregisterProviders(["ix-p", "move-a", "move-b"]);
 		}
 	});
 });

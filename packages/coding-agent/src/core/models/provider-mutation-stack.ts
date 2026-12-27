@@ -52,10 +52,30 @@ function fieldPositions(
 	return new Map(base?.[field]);
 }
 
+function apiPositionsForConfig(
+	entries: readonly ProviderStackEntry[],
+	base: ProviderLayerSnapshot | undefined,
+	afterConfig: ProviderConfigInput | undefined,
+): Map<string, number> {
+	if (afterConfig?.api) {
+		for (let i = entries.length - 1; i >= 0; i--) {
+			const entry = entries[i]!;
+			if (entry.apiPositions.has(afterConfig.api)) return new Map(entry.apiPositions);
+			if (entry.config === undefined || entry.reset) return new Map();
+		}
+	}
+	return fieldPositions(
+		entries,
+		base,
+		"apiPositions",
+		(e) => e.config?.streamSimple !== undefined || e.config?.api !== undefined,
+	);
+}
+
 /**
  * Tracks overlapping transactional provider writes above each provider's committed base.
- * Stores raw per-transaction deltas and replays surviving entries over the base on rollback
- * so failed earlier handlers/fields never leak into surviving later transactions.
+ * Stores raw per-transaction deltas in chronological order and replays surviving entries over
+ * the base on rollback so failed earlier handlers/fields never leak or reorder surviving writes.
  */
 export class ProviderMutationStack {
 	private readonly bases = new Map<string, ProviderLayerSnapshot>();
@@ -84,8 +104,8 @@ export class ProviderMutationStack {
 		}
 		keys.add(name);
 		let stack = this.stacks.get(name);
-		let entryConfig = rawConfig ? cloneProviderConfigInput(rawConfig) : undefined;
-		let reset = rawConfig === undefined;
+		const entryConfig = rawConfig ? cloneProviderConfigInput(rawConfig) : undefined;
+		const reset = rawConfig === undefined;
 		if (!stack) {
 			this.bases.set(name, {
 				config: priorConfig ? cloneProviderConfigInput(priorConfig) : undefined,
@@ -97,17 +117,9 @@ export class ProviderMutationStack {
 			this.stacks.set(name, stack);
 		} else {
 			const previousTop = stack.at(-1);
-			if (previousTop && previousTop.token !== token) {
+			if (previousTop) {
 				previousTop.apiPositions = new Map(priorPositions.apiPositions);
 				previousTop.oauthPositions = new Map(priorPositions.oauthPositions);
-			}
-			const existingIndex = stack.findIndex((entry) => entry.token === token);
-			if (existingIndex !== -1) {
-				const existingEntry = stack.splice(existingIndex, 1)[0]!;
-				reset = existingEntry.reset || entryConfig === undefined;
-				if (entryConfig !== undefined && existingEntry.config !== undefined) {
-					entryConfig = mergeRegisteredProviderConfig(existingEntry.config, entryConfig);
-				}
 			}
 		}
 		stack.push({
@@ -120,17 +132,12 @@ export class ProviderMutationStack {
 		});
 	}
 
-	private forEachTxEntry(
-		token: symbol,
-		visit: (name: string, stack: ProviderStackEntry[], index: number) => void,
-	): void {
+	private forEachTxEntry(token: symbol, visit: (name: string, stack: ProviderStackEntry[]) => void): void {
 		const keys = this.txKeys.get(token);
 		if (!keys) return;
 		for (const name of keys) {
 			const stack = this.stacks.get(name);
-			if (!stack) continue;
-			const index = stack.findIndex((entry) => entry.token === token);
-			if (index !== -1) visit(name, stack, index);
+			if (stack?.some((entry) => entry.token === token)) visit(name, stack);
 		}
 		this.txKeys.delete(token);
 	}
@@ -145,12 +152,7 @@ export class ProviderMutationStack {
 		this.bases.set(name, {
 			config: baseConfig ? cloneProviderConfigInput(baseConfig) : undefined,
 			generation: committedSlice.at(-1)!.generation,
-			apiPositions: fieldPositions(
-				committedSlice,
-				prevBase,
-				"apiPositions",
-				(e) => e.config?.streamSimple !== undefined,
-			),
+			apiPositions: apiPositionsForConfig(committedSlice, prevBase, baseConfig),
 			oauthPositions: fieldPositions(
 				committedSlice,
 				prevBase,
@@ -166,19 +168,21 @@ export class ProviderMutationStack {
 	}
 
 	commit(token: symbol): void {
-		this.forEachTxEntry(token, (name, stack, index) => {
-			stack[index]!.committed = true;
+		this.forEachTxEntry(token, (name, stack) => {
+			for (const entry of stack) if (entry.token === token) entry.committed = true;
 			this.drainCommittedPrefix(name, stack);
 		});
 	}
 
 	rollback(token: symbol): Array<{ name: string; restore: ProviderLayerSnapshot; wasTop: boolean }> {
 		const restores: Array<{ name: string; restore: ProviderLayerSnapshot; wasTop: boolean }> = [];
-		this.forEachTxEntry(token, (name, stack, index) => {
+		this.forEachTxEntry(token, (name, stack) => {
 			const base = this.bases.get(name);
-			const wasTop = index === stack.length - 1;
+			const wasTop = stack.at(-1)?.token === token;
 			const beforeConfig = replayProviderConfigs(base?.config, stack);
-			stack.splice(index, 1);
+			const remaining = stack.filter((entry) => entry.token !== token);
+			stack.length = 0;
+			stack.push(...remaining);
 			const afterConfig = replayProviderConfigs(base?.config, stack);
 			if (stack.length === 0) {
 				this.stacks.delete(name);
@@ -192,12 +196,7 @@ export class ProviderMutationStack {
 					restore: {
 						config: afterConfig,
 						generation: stack.at(-1)!.generation,
-						apiPositions: fieldPositions(
-							stack,
-							base,
-							"apiPositions",
-							(e) => e.config?.streamSimple !== undefined,
-						),
+						apiPositions: apiPositionsForConfig(stack, base, afterConfig),
 						oauthPositions: fieldPositions(stack, base, "oauthPositions", (e) => e.config?.oauth !== undefined),
 					},
 					wasTop,
@@ -368,4 +367,12 @@ export function applyModelOverride(model: Model<Api>, override: ModelOverride): 
 	}
 	result.compat = mergeCompat(model.compat, override.compat);
 	return result;
+}
+
+export function cloneMapValues<K, V>(source: ReadonlyMap<K, V>, clone: (value: V) => V): Map<K, V> {
+	return new Map(Array.from(source, ([key, value]) => [key, clone(value)]));
+}
+
+export function cloneModels(models: readonly Model<Api>[]): Model<Api>[] {
+	return models.map((model) => structuredClone(model));
 }

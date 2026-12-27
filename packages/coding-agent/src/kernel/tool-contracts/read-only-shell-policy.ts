@@ -3103,7 +3103,7 @@ function wrappedInvocation(args: readonly string[], depth: number, out: ShellExe
 	return undefined;
 }
 const GIT_BUILTINS = new Set(
-	"add am annotate apply archive bisect blame branch bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout cherry cherry-pick clean column commit commit-tree config count-objects credential describe diff diff-files diff-index diff-tree fast-export fast-import fmt-merge-msg for-each-ref format-patch fsck gc grep hash-object help init interpret-trailers log ls-files ls-remote ls-tree mailinfo mailsplit maintenance merge merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-subtree merge-tree mktag mktree multi-pack-index mv name-rev notes pack-objects pack-redundant pack-refs patch-id prune prune-packed range-diff read-tree rebase receive-pack reflog remote repack replace request-pull rerere reset restore rev-list rev-parse revert rm send-pack shortlog show show-branch show-index show-ref sparse-checkout stage stash status stripspace submodule switch symbolic-ref tag unpack-file unpack-objects update-index update-ref upload-archive upload-pack var verify-commit verify-pack verify-tag version whatchanged worktree write-tree".split(
+	"add am annotate apply archive bisect blame branch bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout cherry cherry-pick clean column commit commit-tree config count-objects credential describe diff diff-files diff-index diff-tree fast-export fast-import fmt-merge-msg for-each-ref format-patch fsck gc grep hash-object help init interpret-trailers log ls-files ls-remote ls-tree mailinfo mailsplit maintenance merge merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-subtree merge-tree mktag mktree multi-pack-index mv name-rev notes pack-objects pack-redundant pack-refs patch-id prune prune-packed range-diff read-tree rebase receive-pack reflog remote repack replace rerere reset restore rev-list rev-parse revert rm send-pack shortlog show show-branch show-index show-ref sparse-checkout stage stash status stripspace submodule switch symbolic-ref tag unpack-file unpack-objects update-index update-ref upload-archive upload-pack var verify-commit verify-pack verify-tag version whatchanged worktree write-tree".split(
 		" ",
 	),
 );
@@ -3122,7 +3122,7 @@ export function parseGitInlineAlias(args: readonly string[]) {
 	}
 	const [n, globals, rest] = [args[i] ?? "", args.slice(1, i), args.slice(i + 1)];
 	const lower = n.toLowerCase();
-	if (GIT_NETWORK_SUBCOMMANDS.has(lower) || GIT_BUILTINS.has(lower)) return undefined;
+	if ((lower !== "request-pull" && GIT_NETWORK_SUBCOMMANDS.has(lower)) || GIT_BUILTINS.has(lower)) return undefined;
 	const v = aliases.get(lower);
 	if (v === undefined) return undefined;
 	if (v === null) return { kind: "unreadable" as const, reason: `git alias ${n} comes from --config-env` };

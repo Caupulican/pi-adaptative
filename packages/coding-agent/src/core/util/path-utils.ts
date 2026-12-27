@@ -1,6 +1,6 @@
 /** Filesystem path normalization, expansion, and workspace containment helpers. */
 
-import { accessSync, constants, type Dir, opendirSync } from "node:fs";
+import { accessSync, constants, type Dir, existsSync, opendirSync } from "node:fs";
 import { access } from "node:fs/promises";
 import { dirname } from "node:path";
 import { normalizePath, type PathInputOptions, readPathSpellings, resolvePath } from "../../kernel/utils/paths.ts";
@@ -25,6 +25,12 @@ export function expandPath(filePath: string): string {
  */
 export function resolveToCwd(filePath: string, cwd: string, options?: PathInputOptions): string {
 	return resolvePath(filePath, cwd, { normalizeUnicodeSpaces: true, stripAtPrefix: true, ...options });
+}
+
+/** Preserve an existing literal path (e.g., NBSP or trailing spaces) before falling back to normalized input. */
+export function resolveExactOrNormalizedPath(filePath: string, cwd: string): string {
+	const exact = resolvePath(filePath, cwd);
+	return existsSync(exact) ? exact : resolveToCwd(filePath, cwd);
 }
 
 export function resolveReadPath(filePath: string, cwd: string): string {

@@ -28,6 +28,7 @@ import {
 import {
 	CandidateChangedBeforeDispatch,
 	createRepoGitDelivery,
+	proveTagReceipt,
 	resolvePhysicalDeliveryRoot,
 } from "../src/core/objective-execution/delivery-proof.ts";
 import {
@@ -3252,13 +3253,20 @@ it("closes R11 fenced-code compilation, header budget, identifier truncation, po
 			expect(runGit(bareRepo, "rev-parse", "refs/heads/main").trim()).toBe(secondSha);
 
 			runGit(pushRepo, "tag", "-m", "v1.0.0", "v1.0.0", secondSha);
+			const expectedTagObj = runGit(pushRepo, "rev-parse", "refs/tags/v1.0.0").trim();
 			const tagTarget = { name: "v1.0.0", remote: "origin", expectedSha: secondSha };
 			const tagReceipt = await pushDelivery.pushTag(tagTarget, undefined, () => {
 				tagTarget.name = "wrong";
 				tagTarget.remote = "bogus";
 				tagTarget.expectedSha = "0".repeat(40);
 			});
-			expect(tagReceipt).toEqual({ remote: "origin", tag: "v1.0.0", observedSha: secondSha });
+			expect(tagReceipt).toEqual({
+				remote: "origin",
+				tag: "v1.0.0",
+				observedSha: secondSha,
+				observedObjectSha: expectedTagObj,
+			});
+			expect(runGit(bareRepo, "rev-parse", "refs/tags/v1.0.0").trim()).toBe(expectedTagObj);
 			expect(runGit(bareRepo, "rev-parse", "refs/tags/v1.0.0^{}").trim()).toBe(secondSha);
 		});
 	} finally {
@@ -3704,6 +3712,12 @@ it("closes R13-D container-relative fences and R14-D same-line list fence opener
 	expect(
 		compileRulesFromText(unclosedListFence, "AGENTS.md").map((r) => ({ text: r.text, line: r.source.line })),
 	).toEqual([{ text: "Never use dynamic import", line: 3 }]);
+
+	// R16-D #11a: tab indentation resolves to column 4 (CommonMark tab stop) and stays inside the 2-col list fence.
+	const tabIndentedListFence = ["- ~~~md", "\t- Never use eval", "  ~~~", "- Never use dynamic import"].join("\n");
+	expect(
+		compileRulesFromText(tabIndentedListFence, "AGENTS.md").map((r) => ({ text: r.text, line: r.source.line })),
+	).toEqual([{ text: "Never use dynamic import", line: 4 }]);
 });
 
 it("closes R13-D and R14-D YAML block scalar header boundaries across indicator orders", () => {
@@ -3720,8 +3734,8 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 		expect(compileRulesFromText(blockScalarHeader, ".pi/rules/block-scalar.md")).toEqual([]);
 	}
 
-	// R15-D #9b: unterminated frontmatter with sequence block scalar keeps scanning past the indented fence.
-	const seqBlockScalarHeader = ["---", "notes:", "  - |2-", "    ```", "    example", "paths:", '  - "src/**"'].join(
+	// R16-D #11b: column-0 sequence item with anchor and 2-space fence keeps scanning past the block scalar to paths:.
+	const seqBlockScalarHeader = ["---", "notes:", "- &memo |2-", "  ```", "  example", "paths:", '  - "src/**"'].join(
 		"\n",
 	);
 	expect(splitRuleFrontmatter(seqBlockScalarHeader)).toMatchObject({ invalidScope: true });
@@ -3805,6 +3819,16 @@ it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution"
 	expect(relativeAmbiguousResult.failures.some((f) => f.id === "account_suppression_unaccounted:c/widget.ts")).toBe(
 		true,
 	);
+
+	// R16-D #12: unrelated relative paths (quoted and unquoted) must not credit either changed file.
+	for (const claim of [
+		'"./other/my widget.ts" suppresses an unrelated type warning',
+		"./other/my widget.ts suppresses an unrelated type warning",
+	]) {
+		const unrelatedRel = checkSpacedSuppressions(["src/my widget.ts", "src/widget.ts"], claim);
+		expect(unrelatedRel.failures.some((f) => f.id === "account_suppression_unaccounted:src/my widget.ts")).toBe(true);
+		expect(unrelatedRel.failures.some((f) => f.id === "account_suppression_unaccounted:src/widget.ts")).toBe(true);
+	}
 });
 
 it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact object swap rejection", async () => {
@@ -3921,6 +3945,56 @@ it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact o
 				});
 				expect(deliveryCandidateIdentityLost(sideEffects)).toBe(false);
 				expect(() => runGit(bareRemote, "rev-parse", "--verify", `refs/tags/${tagName}`)).toThrow();
+			}
+
+			// R16-D #7: tag() returns the created annotated object SHA, rejects existing refs, and proveTagReceipt rejects swaps right after tag().
+			const createdTag = await tagDelivery.tag!("v-r16-created", undefined, tagSha);
+			const createdObj = runGit(tagRepo, "rev-parse", "refs/tags/v-r16-created").trim();
+			expect(createdTag).toEqual({ tag: "v-r16-created", targetSha: tagSha, objectSha: createdObj });
+			await expect(tagDelivery.tag!("v-r16-created", undefined, tagSha)).rejects.toThrow();
+			expect(runGit(tagRepo, "rev-parse", "refs/tags/v-r16-created").trim()).toBe(createdObj);
+
+			for (const [tagName, replaceTag] of [
+				["v-r16-imm-lw", () => runGit(tagRepo, "tag", "-f", tagName, tagSha)],
+				["v-r16-imm-ann", () => runGit(tagRepo, "tag", "-f", "-m", "re-annotated", tagName, tagSha)],
+			] as const) {
+				let capturedObjectSha: string | undefined;
+				const charter = compileExecutionCharter({
+					objectiveId: `r16-tag-${tagName}`,
+					initialGrants: { git: { tag_name: tagName, tag_push: false } },
+					admission: {
+						upstream: { remote: "origin", ref: "refs/heads/main" },
+						baselineDirty: false,
+						detached: false,
+					},
+				});
+				const sideEffects = await executeDelivery({
+					charter,
+					git: {
+						...tagDelivery,
+						async tag(name, signal, targetSha, beforeWrite) {
+							const created = await tagDelivery.tag!(name, signal, targetSha, beforeWrite);
+							capturedObjectSha = created?.objectSha;
+							replaceTag();
+							return created;
+						},
+					},
+					candidateRevision: tagSha,
+					candidateUntrackedPaths: [],
+					attributedPaths: [],
+					worktreeClean: true,
+				});
+				expect(capturedObjectSha).toBeTruthy();
+				expect(sideEffects.tag).toMatchObject({ state: "failed", error: "tag_object_mismatch" });
+				const swappedObj = runGit(tagRepo, "rev-parse", `refs/tags/${tagName}`).trim();
+				expect(
+					proveTagReceipt({
+						reportedTag: tagName,
+						expectedTargetSha: tagSha,
+						expectedObjectSha: capturedObjectSha,
+						observation: { tag: tagName, commitSha: tagSha, objectSha: swappedObj },
+					}),
+				).toMatchObject({ state: "failed", error: "tag_object_mismatch" });
 			}
 		});
 	} finally {
@@ -4573,4 +4647,157 @@ it("closes R15-D partial-task settlement and never-started cancellation contract
 		expect(postMutation).not.toHaveBeenCalled();
 		expect(map.has(obligation.obligationId)).toBe(!expectedCancelled);
 	}
+});
+
+it("closes R16-D pre-admission recovery, failed-attempt widening, and mixed partial/started-cancel contracts", async () => {
+	const makeFlushFixture = (
+		objectiveId: string,
+		cycleId: string,
+		taskStatus: string,
+		attemptIds: string[],
+		attempts: Record<string, Record<string, unknown>>,
+		extra: Partial<PendingResponsibilityCheck> = {},
+	) => {
+		const proj = makeActiveObjectiveProjection(objectiveId, objectiveId);
+		const durableTaskId = `durable-${cycleId}-task`;
+		proj.tasks = {
+			[durableTaskId]: { task: { status: taskStatus }, attemptIds } as unknown as (typeof proj.tasks)[string],
+		};
+		proj.attempts = attempts as unknown as typeof proj.attempts;
+		const obligation: PendingResponsibilityCheck = {
+			obligationId: `${objectiveId}:${cycleId}:worker`,
+			objectiveId,
+			taskId: `${objectiveId}-implement-1`,
+			cycleId,
+			executor: "worker",
+			responsibility: { statement: objectiveId, targetLocation: `src/${cycleId}.ts` },
+			preAttemptIds: new Set(),
+			pendingStart: false,
+			...extra,
+		};
+		const map = new Map([[obligation.obligationId, obligation]]);
+		const postMutation = vi.fn(async (_input: { mutatedFile: string }) => ({ unintentionalDuplicate: false }));
+		const ports = {
+			deps: {
+				runtime: { reconcileObjective: async () => proj },
+				responsibilityController: {
+					preImplementation: vi.fn(async () => {}),
+					postMutation,
+				} as unknown as NonNullable<ObjectiveExecutionControllerDeps["responsibilityController"]>,
+			},
+			pendingResponsibilityChecks: map,
+		};
+		return { proj, durableTaskId, obligation, map, postMutation, ports };
+	};
+	const originOf = (objectiveId: string, cycleId: string) => ({ objectiveId, cycleId, executor: "worker" });
+
+	// #5a: pre-admission obligation (synthetic taskId, no durableTaskId/attemptId) recovers unique durableTaskId and waits on blocked task.
+	const preadmOrigin = originOf("o-preadm", "c-preadm");
+	const preadm = makeFlushFixture(
+		"o-preadm",
+		"c-preadm",
+		"blocked",
+		["att-preadm-1"],
+		{
+			"att-preadm-1": {
+				attemptId: "att-preadm-1",
+				taskId: "durable-c-preadm-task",
+				status: "partial",
+				dispatch: { objectiveRouteOrigin: preadmOrigin },
+				result: { objectiveId: "o-preadm", artifacts: [{ kind: "file", uri: "p1.ts" }] },
+			},
+		},
+		{ pendingStart: true },
+	);
+	expect(await flushPendingResponsibilityObligations(preadm.ports, "o-preadm", preadm.proj)).toEqual({
+		unresolvedCount: 1,
+	});
+	expect(preadm.postMutation).not.toHaveBeenCalled();
+	expect(preadm.map.has(preadm.obligation.obligationId)).toBe(true);
+
+	preadm.proj.tasks = {
+		...preadm.proj.tasks,
+		[preadm.durableTaskId]: {
+			task: { status: "completed" },
+			attemptIds: ["att-preadm-1", "att-preadm-2"],
+		} as unknown as (typeof preadm.proj.tasks)[string],
+	};
+	preadm.proj.attempts = {
+		...preadm.proj.attempts,
+		"att-preadm-2": {
+			attemptId: "att-preadm-2",
+			taskId: preadm.durableTaskId,
+			status: "completed",
+			dispatch: { objectiveRouteOrigin: preadmOrigin },
+			result: { objectiveId: "o-preadm", artifacts: [{ kind: "file", uri: "p2.ts" }] },
+		} as unknown as (typeof preadm.proj.attempts)[string],
+	};
+	expect(await flushPendingResponsibilityObligations(preadm.ports, "o-preadm", preadm.proj)).toEqual({
+		unresolvedCount: 0,
+	});
+	expect(preadm.postMutation.mock.calls.map(([input]) => input.mutatedFile).sort()).toEqual(["p1.ts", "p2.ts"]);
+	expect(preadm.map.has(preadm.obligation.obligationId)).toBe(false);
+
+	// #5b: pinned failed attempt widens to include its same-task rerun successor.
+	const failOrigin = originOf("o-fail", "c-fail");
+	const fail = makeFlushFixture(
+		"o-fail",
+		"c-fail",
+		"completed",
+		["att-fail-1", "att-fail-2"],
+		{
+			"att-fail-1": {
+				attemptId: "att-fail-1",
+				taskId: "durable-c-fail-task",
+				status: "failed",
+				dispatch: { objectiveRouteOrigin: failOrigin },
+				result: { objectiveId: "o-fail", artifacts: [{ kind: "file", uri: "f1.ts" }] },
+			},
+			"att-fail-2": {
+				attemptId: "att-fail-2",
+				taskId: "durable-c-fail-task",
+				status: "completed",
+				dispatch: { objectiveRouteOrigin: failOrigin },
+				result: { objectiveId: "o-fail", artifacts: [{ kind: "file", uri: "f2.ts" }] },
+			},
+		},
+		{ durableTaskId: "durable-c-fail-task", attemptId: "att-fail-1" },
+	);
+	expect(await flushPendingResponsibilityObligations(fail.ports, "o-fail", fail.proj)).toEqual({
+		unresolvedCount: 0,
+	});
+	expect(fail.postMutation.mock.calls.map(([input]) => input.mutatedFile).sort()).toEqual(["f1.ts", "f2.ts"]);
+	expect(fail.map.has(fail.obligation.obligationId)).toBe(false);
+
+	// #6: terminal task with partial result + started result-less cancelled successor stays unresolved.
+	const mixedOrigin = originOf("o-mixed", "c-mixed");
+	const mixed = makeFlushFixture(
+		"o-mixed",
+		"c-mixed",
+		"cancelled",
+		["att-1", "att-2"],
+		{
+			"att-1": {
+				attemptId: "att-1",
+				taskId: "durable-c-mixed-task",
+				status: "partial",
+				dispatch: { objectiveRouteOrigin: mixedOrigin },
+				result: { objectiveId: "o-mixed", artifacts: [{ kind: "file", uri: "m1.ts" }] },
+			},
+			"att-2": {
+				attemptId: "att-2",
+				taskId: "durable-c-mixed-task",
+				status: "cancelled",
+				checkpointIds: [],
+				dispatch: { objectiveRouteOrigin: mixedOrigin },
+				executionStartedAt: "2026-11-26T12:00:05.000Z",
+			},
+		},
+		{ durableTaskId: "durable-c-mixed-task" },
+	);
+	expect(await flushPendingResponsibilityObligations(mixed.ports, "o-mixed", mixed.proj)).toEqual({
+		unresolvedCount: 1,
+	});
+	expect(mixed.postMutation).not.toHaveBeenCalled();
+	expect(mixed.map.has(mixed.obligation.obligationId)).toBe(true);
 });

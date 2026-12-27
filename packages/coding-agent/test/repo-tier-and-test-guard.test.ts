@@ -1057,6 +1057,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"git -c alias.send-email='!git commit -n' send-email",
 			"git -c alias.difftool='!git commit -n' difftool",
 			"git -c alias.mergetool='!git commit -n' mergetool",
+			"git -c alias.request-pull='!git commit -n' request-pull",
 			'env -S "-i git commit -n -m x"',
 			"env -S \"env 'A=x\\\\'' git commit -n\"",
 		]) {
@@ -1105,9 +1106,13 @@ describe("repo-tier base-directory rules and owner grants", () => {
 				`X=${extHost.replace(/\\/g, "/")}; read X; rm -f "\${X:-/tmp/safe}"`,
 				'X=/tmp/safe; read -a X; rm -f "$X"',
 				'X=/tmp/safe; read -aX; rm -f "$X"',
+				'X=/tmp/safe; read -raX; rm -f "$X"',
+				'X=/tmp/safe; read -ra X; rm -f "$X"',
+				"X=/tmp/safe; unset 'X[1]'; rm -f \"$X\"",
 				'REPLY=/tmp/safe; read -r; rm -f "$REPLY"',
 				`X=${extHost.replace(/\\/g, "/")}; unset -f X; rm -f "\${X:-/tmp/safe}"`,
 				`X=${extHost.replace(/\\/g, "/")}; unset -v -f X; rm -f "\${X:-/tmp/safe}"`,
+				`X=${extHost.replace(/\\/g, "/")}; unset -f -v X; rm -f "\${X:-/tmp/safe}"`,
 				`X=${extHost.replace(/\\/g, "/")}; declare X; rm -f "\${X:-/tmp/safe}"`,
 				`if cd ${extHost.replace(/\\/g, "/")}; then rm rel; fi`,
 				`if true; then cd ${extHost.replace(/\\/g, "/")}; fi; rm rel`,
@@ -1119,7 +1124,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 				).toContain("destructive.fs");
 			}
 			expect(classify(`X=${extHost.replace(/\\/g, "/")}; unset X; rm -f "\${X:-/tmp/safe}"`, repoCwd)).toEqual([]);
-			expect(classify(`X=${extHost.replace(/\\/g, "/")}; unset -f -v X; rm -f "\${X:-/tmp/safe}"`, repoCwd)).toEqual(
+			expect(classify(`X=${extHost.replace(/\\/g, "/")}; unset -v X; rm -f "\${X:-/tmp/safe}"`, repoCwd)).toEqual(
 				[],
 			);
 			if (trySymlink(extSub, repoLink, "dir")) {

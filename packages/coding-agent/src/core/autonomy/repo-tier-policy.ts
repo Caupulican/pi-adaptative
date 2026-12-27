@@ -46,9 +46,7 @@ import { createLocalTestExecutionChecker } from "./test-execution-guard.ts";
 export type { RepoTier, RepoTierOverride, RepoTierRule, RepoTiersManifest };
 
 const REPO_TIERS = new Set<RepoTier>(["personal", "shared", "client"]);
-export function isRepoTier(value: unknown): value is RepoTier {
-	return typeof value === "string" && REPO_TIERS.has(value as RepoTier);
-}
+export const isRepoTier = (v: unknown): v is RepoTier => typeof v === "string" && REPO_TIERS.has(v as RepoTier);
 let cachedManifest:
 	| { path: string; mtimeMs: number; size: number; manifest: RepoTiersManifest | undefined }
 	| undefined;
@@ -174,9 +172,7 @@ export function resolveRepoTier(input: {
 			continue;
 		}
 		if (slot === "defaultTier") return manifest.defaultTier;
-		for (const rule of manifest.rules) {
-			if (rule.tier === slot && ruleMatches(rule, resolvedCwd, remotes)) return slot;
-		}
+		for (const rule of manifest.rules) if (rule.tier === slot && ruleMatches(rule, resolvedCwd, remotes)) return slot;
 	}
 	return manifest.defaultTier;
 }
@@ -415,12 +411,9 @@ function resolveMktempTarget(
 		argv.push(token.value);
 	}
 	if (commandBasename(argv[0]!) !== "mktemp") return undefined;
-	let hasT = false;
-	let hasTmpdirFlag = false;
-	let baseDir: string | undefined;
-	let suffix: string | undefined;
+	let [hasT, hasTmpdirFlag, endOfOpts] = [false, false, false];
+	let [baseDir, suffix] = [undefined as string | undefined, undefined as string | undefined];
 	const templates: string[] = [];
-	let endOfOpts = false;
 	for (let i = 1; i < argv.length; i++) {
 		const arg = argv[i]!;
 		if (endOfOpts || !arg.startsWith("-") || arg === "-") templates.push(arg);
@@ -757,15 +750,10 @@ function peelEnvPrefix(
 	baseVars: ReadonlyMap<string, string>,
 	baseCwd: string,
 ): PeeledEnv | undefined {
-	let cur = argv;
-	let vars: Map<string, string> | undefined;
-	let cwd = baseCwd;
-	let splitCount = 0;
+	let [cur, vars, cwd, splitCount] = [argv, undefined as Map<string, string> | undefined, baseCwd, 0];
 	while (cur.length > 0 && commandBasename(cur[0]!) === "env") {
 		const next = new Map(vars ?? baseVars);
-		let nextCwd = cwd;
-		let i = 1;
-		let optsDone = false;
+		let [nextCwd, i, optsDone] = [cwd, 1, false];
 		for (; i < cur.length; i++) {
 			const a = cur[i]!;
 			if (!optsDone) {
@@ -822,8 +810,7 @@ function classifyEffectiveCommand(
 	const { scopeCwd, repoTier, scratchDirs, budget } = ctx;
 	if (budget.visits > MAX_COMPOUND_VISITS) return [];
 	if (depth > MAX_SHELL_COMPOUND_DEPTH) return [ungrantable(seg.join(" "), "nested depth exceeded (Tier 1)")];
-	const ops: EdgeOperation[] = [];
-	const seen = new Set<string>();
+	const [ops, seen] = [[] as EdgeOperation[], new Set<string>()];
 	let [cur, curCwd, curVars] = [seg, cwd, baseVars];
 	const failUnclassified = (reason = "nested command could not be classified", op = cur.join(" ")) =>
 		ops.push({ class: "settings.authority", operation: op, reason: `${reason} (Tier 1)` });
@@ -959,11 +946,12 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 		const cmdVars = new Map(ts.vars);
 		for (const [k, v] of prefix) applyShellAssignment(k, v, { cwd: ts.cwd, vars: cmdVars }, scratchDirs);
 		const cmdName = commandBasename(seg[0]!);
-		let [unsetFn, readVar] = [false, false];
+		let [sawF, sawV, readVar] = [false, false, false];
 		const drop = (raw: string) => {
 			const name = raw.replace(/\[.*$/u, "");
-			if (cmdName === "unset" && name !== "TMPDIR" && name !== "CDPATH") ts.vars.delete(name);
-			else ts.vars.set(name, cmdName === "unset" ? "" : UNKNOWN_VAR);
+			if (cmdName !== "unset" || raw.includes("[")) ts.vars.set(name, UNKNOWN_VAR);
+			else if (name === "TMPDIR" || name === "CDPATH") ts.vars.set(name, "");
+			else ts.vars.delete(name);
 			if (cmdName === "read") readVar = true;
 			touched?.add(name);
 		};
@@ -972,21 +960,29 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 			const redecl = /^(?:declare|local|typeset)$/u.test(cmdName);
 			for (let j = 1, end = false; j < seg.length; j++) {
 				const a = seg[j]!;
-				const opt = cmdName === "printf" ? "-v" : cmdName === "read" ? "-a" : "";
+				const pv = cmdName === "printf" && !end && a.startsWith("-v");
 				if (!end && a === "--") end = true;
-				else if (opt && !end && a === opt && seg[j + 1]) drop(seg[++j]!);
-				else if (opt && !end && a.startsWith(opt) && a.length > 2) drop(a.slice(2));
+				else if (pv && a.length === 2 && seg[j + 1]) drop(seg[++j]!);
+				else if (pv && a.length > 2) drop(a.slice(2));
 				else if (cmdName === "printf") {
 					if (end) break;
-				} else if (!end && cmdName === "read" && /^-[dinNptu]$/u.test(a)) j++;
-				else if (!end && a.startsWith("-")) {
-					if (cmdName === "unset") unsetFn = a.includes("v") ? false : a.includes("f") || unsetFn;
+				} else if (!end && cmdName === "read" && a.startsWith("-") && a.length > 1) {
+					for (let k = 1; k < a.length; k++) {
+						const ch = a[k]!;
+						if (ch === "a" || "dinNptu".includes(ch)) {
+							if (ch === "a" && (a.slice(k + 1) || seg[j + 1])) drop(a.slice(k + 1) || seg[++j]!);
+							else if (ch !== "a" && k + 1 === a.length) j++;
+							break;
+						}
+					}
+				} else if (!end && a.startsWith("-")) {
+					if (cmdName === "unset") [sawF, sawV] = [sawF || a.includes("f"), sawV || a.includes("v")];
 				} else if (isDecl) {
 					const m = SHELL_VAR_ASSIGN_RE.exec(a);
 					if (m && allowUnset) applyShellAssignment(m[1]!, m[2]!, ts, scratchDirs, touched);
 					else if (m || /^[A-Za-z_]\w*\+=/u.test(a)) drop(a.replace(/\+?=.*/su, ""));
 					else if ((redecl || (cmdName === "export" && a === "CDPATH")) && /^[A-Za-z_]\w*$/u.test(a)) drop(a);
-				} else if (!(cmdName === "unset" && unsetFn)) drop(a);
+				} else if (cmdName !== "unset" || (!(sawF && sawV) && !sawF)) drop(a);
 			}
 			if (cmdName === "read" && !readVar) drop("REPLY");
 			return;

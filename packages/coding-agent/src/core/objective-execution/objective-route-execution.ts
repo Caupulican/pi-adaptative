@@ -196,22 +196,36 @@ type ObligationIdentity = Pick<
 	"objectiveId" | "taskId" | "durableTaskId" | "attemptId" | "cycleId" | "executor" | "preAttemptIds"
 >;
 
+function attemptHasForeignOrigin(attempt: AttemptRuntimeState, obligation: ObligationIdentity): boolean {
+	const origin = attempt.dispatch?.objectiveRouteOrigin;
+	return Boolean(
+		origin &&
+			(origin.objectiveId !== obligation.objectiveId ||
+				origin.cycleId !== obligation.cycleId ||
+				(origin.executor && origin.executor !== obligation.executor)),
+	);
+}
+
+function attemptMatchesOrigin(attempt: AttemptRuntimeState, obligation: ObligationIdentity): boolean {
+	if (obligation.preAttemptIds.has(attempt.attemptId)) return false;
+	if (attempt.result && attempt.result.objectiveId !== obligation.objectiveId) return false;
+	const origin = attempt.dispatch?.objectiveRouteOrigin;
+	return Boolean(
+		origin &&
+			origin.objectiveId === obligation.objectiveId &&
+			origin.cycleId === obligation.cycleId &&
+			(!origin.executor || origin.executor === obligation.executor),
+	);
+}
+
 function attemptMatchesObligation(attempt: AttemptRuntimeState, obligation: ObligationIdentity): boolean {
 	if (obligation.preAttemptIds.has(attempt.attemptId)) return false;
 	if (attempt.result && attempt.result.objectiveId !== obligation.objectiveId) return false;
 	if (obligation.attemptId && attempt.attemptId !== obligation.attemptId) return false;
 	if (obligation.durableTaskId && attempt.taskId !== obligation.durableTaskId) return false;
-	const origin = attempt.dispatch?.objectiveRouteOrigin;
-	if (
-		origin &&
-		(origin.objectiveId !== obligation.objectiveId ||
-			origin.cycleId !== obligation.cycleId ||
-			(origin.executor && origin.executor !== obligation.executor))
-	) {
-		return false;
-	}
+	if (attemptHasForeignOrigin(attempt, obligation)) return false;
 	if (obligation.attemptId) return attempt.attemptId === obligation.attemptId;
-	if (origin) return true;
+	if (attempt.dispatch?.objectiveRouteOrigin) return true;
 	if (obligation.durableTaskId) return attempt.taskId === obligation.durableTaskId;
 	return attempt.taskId === obligation.taskId;
 }
@@ -242,43 +256,79 @@ function hasNonTerminalWork(snapshot: TaskRuntimeProjection, obligation: Obligat
 	return taskStatus !== undefined && !terminalTaskStatus(taskStatus);
 }
 
-function rebindExpiredAttempt(
+export type ObligationSettlement =
+	| { readonly kind: "pending"; readonly current: PendingResponsibilityCheck }
+	| { readonly kind: "cancelled_before_start"; readonly current: PendingResponsibilityCheck }
+	| {
+			readonly kind: "review";
+			readonly current: PendingResponsibilityCheck;
+			readonly attempts: AttemptRuntimeState[];
+	  };
+
+export function reconcileObligationIdentity(
 	snapshot: TaskRuntimeProjection,
 	obligation: PendingResponsibilityCheck,
-): PendingResponsibilityCheck | undefined {
-	let expiredIds: string[] | undefined;
-	let sharedTaskId: string | null | undefined;
-	let widenTaskId: string | undefined;
-	for (const attempt of Object.values(snapshot.attempts)) {
-		if (!attemptMatchesObligation(attempt, obligation)) continue;
-		if (attempt.status === "expired" && attempt.result === undefined) {
-			if (!expiredIds) expiredIds = [];
-			expiredIds.push(attempt.attemptId);
-			if (sharedTaskId === undefined) sharedTaskId = attempt.taskId || null;
-			else if (sharedTaskId !== attempt.taskId) sharedTaskId = null;
-		} else if (
-			obligation.attemptId === attempt.attemptId &&
-			(attempt.status === "partial" || attempt.status === "blocked") &&
-			(obligation.durableTaskId || attempt.taskId)
-		) {
-			widenTaskId = obligation.durableTaskId ?? attempt.taskId;
+): { readonly obligation: PendingResponsibilityCheck; readonly ambiguous: boolean } {
+	let nextDurableTaskId = obligation.durableTaskId;
+	if (nextDurableTaskId === undefined) {
+		const taskIds = new Set<string>();
+		for (const attempt of Object.values(snapshot.attempts)) {
+			if (attemptMatchesOrigin(attempt, obligation) && attempt.taskId) taskIds.add(attempt.taskId);
+		}
+		if (taskIds.size > 1) return { obligation, ambiguous: true };
+		if (taskIds.size === 1) nextDurableTaskId = [...taskIds][0];
+	}
+	const nextPreAttemptIds = new Set(obligation.preAttemptIds);
+	let clearAttemptId = false;
+	const working: ObligationIdentity = {
+		...obligation,
+		...(nextDurableTaskId !== undefined ? { durableTaskId: nextDurableTaskId } : {}),
+	};
+	if (obligation.attemptId !== undefined) {
+		const pinned = snapshot.attempts[obligation.attemptId];
+		if (pinned && attemptMatchesObligation(pinned, working)) {
+			if (pinned.status === "expired" && pinned.result === undefined) {
+				nextPreAttemptIds.add(pinned.attemptId);
+				clearAttemptId = true;
+				nextDurableTaskId = nextDurableTaskId ?? (pinned.taskId || undefined);
+			} else if (pinned.status === "partial" || pinned.status === "blocked" || pinned.status === "failed") {
+				clearAttemptId = true;
+				nextDurableTaskId = nextDurableTaskId ?? (pinned.taskId || undefined);
+			}
 		}
 	}
-	if (!expiredIds && widenTaskId === undefined) return undefined;
-	const nextPreAttemptIds = new Set(obligation.preAttemptIds);
-	let clearAttemptId = widenTaskId !== undefined;
-	for (const id of expiredIds ?? []) {
-		nextPreAttemptIds.add(id);
-		if (obligation.attemptId === id) clearAttemptId = true;
-	}
 	const { attemptId: _dropped, ...rest } = obligation;
-	const nextDurableTaskId =
-		obligation.durableTaskId ?? widenTaskId ?? (typeof sharedTaskId === "string" ? sharedTaskId : undefined);
-	return {
+	const postPin: ObligationIdentity = {
 		...rest,
 		...(!clearAttemptId && obligation.attemptId !== undefined ? { attemptId: obligation.attemptId } : {}),
 		...(nextDurableTaskId !== undefined ? { durableTaskId: nextDurableTaskId } : {}),
 		preAttemptIds: nextPreAttemptIds,
+	};
+	let sharedTaskId: string | null | undefined;
+	for (const attempt of Object.values(snapshot.attempts)) {
+		if (!attemptMatchesObligation(attempt, postPin)) continue;
+		if (attempt.status === "expired" && attempt.result === undefined) {
+			nextPreAttemptIds.add(attempt.attemptId);
+			if (sharedTaskId === undefined) sharedTaskId = attempt.taskId || null;
+			else if (sharedTaskId !== attempt.taskId) sharedTaskId = null;
+		}
+	}
+	if (nextDurableTaskId === undefined && typeof sharedTaskId === "string") nextDurableTaskId = sharedTaskId;
+	if (
+		!clearAttemptId &&
+		nextDurableTaskId === obligation.durableTaskId &&
+		nextPreAttemptIds.size === obligation.preAttemptIds.size
+	) {
+		return { obligation, ambiguous: false };
+	}
+	return {
+		ambiguous: false,
+		obligation: {
+			...rest,
+			...(!clearAttemptId && obligation.attemptId !== undefined ? { attemptId: obligation.attemptId } : {}),
+			...(nextDurableTaskId !== undefined ? { durableTaskId: nextDurableTaskId } : {}),
+			preAttemptIds: nextPreAttemptIds,
+		},
 	};
 }
 
@@ -295,30 +345,10 @@ function isCancelledBeforeLeaseOrStart(attempt: AttemptRuntimeState): boolean {
 	);
 }
 
-export function hasMatchingAttemptForObligation(
-	snapshot: TaskRuntimeProjection,
-	obligation: ObligationIdentity,
-): boolean {
-	return Object.values(snapshot.attempts).some((attempt) => attemptMatchesObligation(attempt, obligation));
-}
-
-export function isDurablyCancelledBeforeStart(
+function isDurablyCancelledBeforeStartZeroAttempts(
 	snapshot: TaskRuntimeProjection,
 	obligation: PendingResponsibilityCheck,
 ): boolean {
-	if (hasNonTerminalWork(snapshot, obligation)) return false;
-	const matching = Object.values(snapshot.attempts).filter((attempt) => attemptMatchesObligation(attempt, obligation));
-	if (matching.length > 0) {
-		if (!matching.every(isCancelledBeforeLeaseOrStart)) return false;
-		if (obligation.durableTaskId) {
-			const related = Object.values(snapshot.attempts).filter(
-				(attempt) =>
-					!obligation.preAttemptIds.has(attempt.attemptId) && attempt.taskId === obligation.durableTaskId,
-			);
-			if (!related.every(isCancelledBeforeLeaseOrStart)) return false;
-		}
-		return true;
-	}
 	if (obligation.explicitlyRefused === true) return true;
 	if (obligation.durableTaskId) {
 		const task = snapshot.tasks[obligation.durableTaskId];
@@ -335,6 +365,52 @@ export function isDurablyCancelledBeforeStart(
 	return false;
 }
 
+export function evaluateObligationSettlement(
+	snapshot: TaskRuntimeProjection,
+	obligation: PendingResponsibilityCheck,
+): ObligationSettlement {
+	const reconciled = reconcileObligationIdentity(snapshot, obligation);
+	const current = reconciled.obligation;
+	if (reconciled.ambiguous || hasNonTerminalWork(snapshot, current)) return { kind: "pending", current };
+	const relevantAttempts = Object.values(snapshot.attempts).filter((attempt) => {
+		if (current.preAttemptIds.has(attempt.attemptId)) return false;
+		if (attemptMatchesObligation(attempt, current)) return true;
+		return (
+			current.durableTaskId !== undefined &&
+			attempt.taskId === current.durableTaskId &&
+			!attemptHasForeignOrigin(attempt, current)
+		);
+	});
+	const reviewable: AttemptRuntimeState[] = [];
+	for (const attempt of relevantAttempts) {
+		if (terminalAttemptStatus(attempt.status) && attempt.result !== undefined) {
+			if (attempt.result.objectiveId !== current.objectiveId) return { kind: "pending", current };
+			reviewable.push(attempt);
+		} else if (!isCancelledBeforeLeaseOrStart(attempt)) {
+			return { kind: "pending", current };
+		}
+	}
+	if (reviewable.length > 0) return { kind: "review", current, attempts: reviewable };
+	if (relevantAttempts.length > 0 || isDurablyCancelledBeforeStartZeroAttempts(snapshot, current)) {
+		return { kind: "cancelled_before_start", current };
+	}
+	return { kind: "pending", current };
+}
+
+export function hasMatchingAttemptForObligation(
+	snapshot: TaskRuntimeProjection,
+	obligation: ObligationIdentity,
+): boolean {
+	return Object.values(snapshot.attempts).some((attempt) => attemptMatchesObligation(attempt, obligation));
+}
+
+export function isDurablyCancelledBeforeStart(
+	snapshot: TaskRuntimeProjection,
+	obligation: PendingResponsibilityCheck,
+): boolean {
+	return evaluateObligationSettlement(snapshot, obligation).kind === "cancelled_before_start";
+}
+
 export async function flushPendingResponsibilityObligations(
 	ports: Pick<RouteExecutionPorts, "deps" | "pendingResponsibilityChecks" | "persistPendingResponsibilityChecks">,
 	objectiveId: string,
@@ -346,31 +422,30 @@ export async function flushPendingResponsibilityObligations(
 	let unresolvedCount = 0;
 	for (const pending of [...checks.values()]) {
 		if (pending.objectiveId !== objectiveId) continue;
-		const current = rebindExpiredAttempt(runtime, pending) ?? pending;
-		if (current !== pending) {
-			checks.set(current.obligationId, current);
+		const settlement = evaluateObligationSettlement(runtime, pending);
+		if (settlement.current !== pending) {
+			checks.set(settlement.current.obligationId, settlement.current);
 			ports.persistPendingResponsibilityChecks?.();
 		}
 		if (!ports.deps.responsibilityController) {
 			unresolvedCount++;
 			continue;
 		}
-		const settled = collectMatchingSettledAttempts(runtime, current);
-		if (settled.length > 0 && !hasNonTerminalWork(runtime, current)) {
+		if (settlement.kind === "review") {
 			await runPostMutationGuard(
 				{ deps: ports.deps },
 				{
 					objectiveId,
-					taskId: current.taskId,
-					responsibility: current.responsibility,
-					attempts: settled,
+					taskId: settlement.current.taskId,
+					responsibility: settlement.current.responsibility,
+					attempts: settlement.attempts,
 					signal,
 				},
 			);
-			checks.delete(current.obligationId);
+			checks.delete(settlement.current.obligationId);
 			ports.persistPendingResponsibilityChecks?.();
-		} else if (isDurablyCancelledBeforeStart(runtime, current)) {
-			checks.delete(current.obligationId);
+		} else if (settlement.kind === "cancelled_before_start") {
+			checks.delete(settlement.current.obligationId);
 			ports.persistPendingResponsibilityChecks?.();
 		} else {
 			unresolvedCount++;
@@ -898,21 +973,23 @@ export async function dispatchObjectiveRoute(
 		ports.persistPendingResponsibilityChecks?.();
 		const afterDispatch = await ports.deps.runtime.reconcileObjective(objectiveId);
 		ports.assertCurrent();
-		const current = rebindExpiredAttempt(afterDispatch, obligation) ?? obligation;
-		if (current !== obligation) {
-			ports.pendingResponsibilityChecks?.set(current.obligationId, current);
+		const settlement = evaluateObligationSettlement(afterDispatch, obligation);
+		if (settlement.current !== obligation) {
+			ports.pendingResponsibilityChecks?.set(settlement.current.obligationId, settlement.current);
 			ports.persistPendingResponsibilityChecks?.();
 		}
-		const settled = collectMatchingSettledAttempts(afterDispatch, current);
-		if (settled.length > 0 && !hasNonTerminalWork(afterDispatch, current)) {
+		if (settlement.kind === "review") {
 			await runPostMutationGuard(ports, {
 				objectiveId,
-				taskId: current.taskId,
-				responsibility: current.responsibility,
-				attempts: settled,
+				taskId: settlement.current.taskId,
+				responsibility: settlement.current.responsibility,
+				attempts: settlement.attempts,
 				signal,
 			});
-			ports.pendingResponsibilityChecks?.delete(current.obligationId);
+			ports.pendingResponsibilityChecks?.delete(settlement.current.obligationId);
+			ports.persistPendingResponsibilityChecks?.();
+		} else if (settlement.kind === "cancelled_before_start") {
+			ports.pendingResponsibilityChecks?.delete(settlement.current.obligationId);
 			ports.persistPendingResponsibilityChecks?.();
 		}
 	}

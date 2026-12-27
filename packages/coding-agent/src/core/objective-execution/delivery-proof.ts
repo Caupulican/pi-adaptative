@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { findRepositoryGitDirectory, readCommonGitDir } from "../../kernel/path-scope.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
-import { GIT_SNAPSHOT_OPTIONS, withoutInheritedGitLocation } from "../util/exec.ts";
+import { execCommand, GIT_SNAPSHOT_OPTIONS, withoutInheritedGitLocation } from "../util/exec.ts";
 import { createProcessScratchDirectory, removeProcessScratchDirectory } from "../util/process-scratch.ts";
 import type { CommitReceipt, PublishReceipt, PushReceipt, SideEffectReceipt } from "./delivery-bundle.ts";
 
@@ -96,7 +96,7 @@ export function provePushReceipt(
 export interface TagProofObservation {
 	readonly tag: string;
 	readonly commitSha: string;
-	readonly objectSha?: string;
+	readonly objectSha: string;
 }
 
 export interface PublishProofObservation {
@@ -121,13 +121,17 @@ export function proveTagReceipt(input: {
 	readonly expectedTargetSha?: string;
 	readonly expectedObjectSha?: string;
 	readonly observation?: TagProofObservation;
-}): SideEffectReceipt<{ tag: string; targetSha: string; objectSha?: string }> {
+}): SideEffectReceipt<{ tag: string; targetSha: string; objectSha: string }> {
 	if (input.tagError) return { state: "failed", error: input.tagError };
 	if (!input.reportedTag) return { state: "failed", error: "Missing tag" };
 	if (!input.expectedTargetSha) return { state: "failed", error: "tag_target_unspecified" };
 	if (!input.observation) return { state: "failed", error: "tag_proof_unavailable" };
 	if (input.observation.tag !== input.reportedTag) return { state: "failed", error: "tag_name_mismatch" };
-	if (input.expectedObjectSha && input.observation.objectSha !== input.expectedObjectSha) {
+	if (
+		!input.expectedObjectSha ||
+		!input.observation.objectSha ||
+		input.observation.objectSha !== input.expectedObjectSha
+	) {
 		return { state: "failed", error: "tag_object_mismatch" };
 	}
 	if (!input.observation.commitSha || input.observation.commitSha !== input.expectedTargetSha) {
@@ -138,7 +142,7 @@ export function proveTagReceipt(input: {
 		detail: {
 			tag: input.observation.tag,
 			targetSha: input.observation.commitSha,
-			...(input.observation.objectSha ? { objectSha: input.observation.objectSha } : {}),
+			objectSha: input.observation.objectSha,
 		},
 	};
 }
@@ -248,6 +252,33 @@ function gitOutput(repoRoot: string, args: readonly string[], options?: GitRunOp
 
 function gitText(repoRoot: string, args: readonly string[], options?: GitRunOptions): Promise<string> {
 	return gitOutput(repoRoot, args, options).then((text) => text.trim());
+}
+
+async function gitTextWithInput(
+	repoRoot: string,
+	args: readonly string[],
+	stdin: string,
+	options?: GitRunOptions,
+): Promise<string> {
+	const result = await execCommand("git", [...args], repoRoot, {
+		stdin,
+		signal: options?.signal,
+		timeout: options?.network ? NETWORK_GIT_TIMEOUT_MS : LOCAL_GIT_TIMEOUT_MS,
+		maxBuffer: GIT_OUTPUT_MAX_BYTES,
+		env: {
+			...withoutInheritedGitLocation(),
+			GIT_TERMINAL_PROMPT: "0",
+			GCM_INTERACTIVE: "never",
+			...options?.env,
+		},
+	});
+	if (result.code !== 0 || result.killed || result.stdoutTruncated || result.stderrTruncated) {
+		const detail = String(result.stderr || result.errorMessage || "git failed")
+			.trim()
+			.slice(0, 500);
+		throw new Error(detail || "git failed");
+	}
+	return result.stdout.replace(/\n$/, "").trim();
 }
 
 export function parsePorcelainZ(text: string): string[] {
@@ -391,7 +422,7 @@ export interface DeliveryGitExecutor {
 		signal: AbortSignal | undefined,
 		targetSha: string,
 		beforeWrite?: () => void,
-	): Promise<{ tag: string; targetSha?: string; objectSha?: string } | undefined>;
+	): Promise<{ tag: string; targetSha?: string; objectSha: string } | undefined>;
 	pushTag?(
 		request: {
 			readonly remote: string;
@@ -401,7 +432,7 @@ export interface DeliveryGitExecutor {
 		},
 		signal?: AbortSignal,
 		beforeWrite?: () => void,
-	): Promise<{ remote: string; tag: string; observedSha: string; observedObjectSha?: string } | undefined>;
+	): Promise<{ remote: string; tag: string; observedSha: string; observedObjectSha: string } | undefined>;
 	proveDelivery?(query: DeliveryProofQuery, signal?: AbortSignal): Promise<DeliveryProofObservation>;
 	proveTag?(tag: string, signal?: AbortSignal): Promise<TagProofObservation>;
 	certifyOwnedCandidate?(paths: readonly string[], signal?: AbortSignal): Promise<ApprovedCandidateTree>;
@@ -621,15 +652,25 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			const tagName = typeof name === "string" ? name : "";
 			const sha = typeof targetSha === "string" ? targetSha : "";
 			if (!tagName.trim()) throw new Error("tag_name_required");
+			if (/[\r\n\0]/.test(tagName)) throw new Error("tag_name_invalid");
 			await requireCleanHead(sha, signal);
 			beforeWrite?.();
 			assertVerifiedWorktree();
 			await requireCleanHead(sha, signal);
-			assertVerifiedWorktree();
-			await gitText(deliveryRoot, ["tag", "-m", tagName, tagName, sha], { signal });
-			const objectSha = await gitText(deliveryRoot, ["rev-parse", `refs/tags/${tagName}`], { signal });
+			const ident = await gitText(deliveryRoot, ["var", "GIT_COMMITTER_IDENT"], { signal });
+			const objectSha = await gitTextWithInput(
+				deliveryRoot,
+				["mktag"],
+				`object ${sha}\ntype commit\ntag ${tagName}\ntagger ${ident}\n\n${tagName}\n`,
+				{ signal },
+			);
+			if (!/^[0-9a-f]{40,64}$/iu.test(objectSha)) throw new Error("tag_object_invalid");
 			const commitSha = await gitText(deliveryRoot, ["rev-parse", `${objectSha}^{}`], { signal });
 			if (commitSha !== sha) throw new Error("tag_commit_mismatch");
+			assertVerifiedWorktree();
+			await gitText(deliveryRoot, ["update-ref", `refs/tags/${tagName}`, objectSha, "0".repeat(objectSha.length)], {
+				signal,
+			});
 			return { tag: tagName, targetSha: commitSha, objectSha };
 		},
 		async pushTag(request, signal, beforeWrite) {
