@@ -53,6 +53,8 @@ export interface CreateAgentSessionResultPort {
 	extensionsResult: LoadExtensionsResult;
 	/** Warning if session was restored with a different model than saved */
 	modelFallbackMessage?: string;
+	/** Non-fatal startup diagnostics collected while loading resources or applying options. */
+	diagnostics?: readonly { type: "info" | "warning" | "error"; message: string }[];
 }
 
 /** Narrow L4 surface over L6 `RuntimeBuilder` used by session facade controllers. */

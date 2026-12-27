@@ -28,6 +28,7 @@ import type { ModelRegistry } from "./models/model-registry.ts";
 import type { InitialRouterPool } from "./models/session-model-scope.ts";
 import type { ExecutionLoopMode, ObjectiveExecutionController } from "./objective-execution/index.ts";
 import type { OrchestrationProfile } from "./orchestration/contracts.ts";
+import type { RuntimeUpdateController } from "./orchestration/runtime-update-controller.ts";
 import type { SessionBundleLease } from "./orchestration/session-bundle-lifecycle.ts";
 import type { SessionStanding } from "./orchestration/session-standing.ts";
 import type { SubscriptionAllowancePort } from "./provider-admission/subscription-allowance.ts";
@@ -181,6 +182,8 @@ export interface AgentSessionConfig {
 	steeringPlane?: SystemOneSteeringPlane;
 	/** Diagnostic readiness gate for adaptive runtime components. */
 	adaptiveReadiness?: AdaptiveRuntimeReadiness;
+	/** Optional pre-built runtime update controller for adaptive runtime coordination. */
+	runtimeUpdateController?: RuntimeUpdateController;
 	/** Process and file-probe ports for the worktree-sync engine; see {@link WorktreeSyncEnginePorts}. */
 	worktreeSyncEnginePorts?: WorktreeSyncEnginePorts;
 	/** Shell backend for bash, shared by root and every worker lane (see CreateAgentSessionOptions). */

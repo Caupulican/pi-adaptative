@@ -569,11 +569,20 @@ export class DefaultResourceLoader implements ResourceLoader {
 	}
 	private isAlwaysTrustedInstructionLocation(candidatePath: string): boolean {
 		const canonicalCandidate = this.canonicalInstructionPath(candidatePath);
+		const canonicalCwd = this.canonicalInstructionPath(this.cwd);
+		const canonicalRoots = this.projectInstructionRoots.map((root) => this.canonicalInstructionPath(root));
+		const targetsProject =
+			isPathWithin(canonicalCandidate, canonicalCwd) ||
+			canonicalRoots.some((root) => isPathWithin(canonicalCandidate, root));
 		return this.alwaysTrustedInstructionRoots.some((root) => {
 			const resolvedRoot = resolvePath(root);
+			const canonicalRoot = this.canonicalInstructionPath(resolvedRoot);
 			return (
 				isPathWithin(candidatePath, resolvedRoot) &&
-				isPathWithin(canonicalCandidate, this.canonicalInstructionPath(resolvedRoot))
+				isPathWithin(canonicalCandidate, canonicalRoot) &&
+				(!targetsProject ||
+					isPathWithin(canonicalRoot, canonicalCwd) ||
+					canonicalRoots.some((projectRoot) => isPathWithin(canonicalRoot, projectRoot)))
 			);
 		});
 	}
@@ -597,7 +606,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		return false;
 	}
 	private isInstructionPathAdmitted(resourcePath: string, scope?: PathMetadata["scope"]): boolean {
-		if (this.settingsManager.areProjectInstructionsEnabled()) return true;
+		if (this.settingsManager.isProjectTrusted() && this.settingsManager.areProjectInstructionsEnabled()) return true;
 		return scope !== "project" && !this.isProjectInstructionPath(resourcePath);
 	}
 	private filterInstructionPaths(paths: string[], metadataByPath?: Map<string, PathMetadata>): string[] {

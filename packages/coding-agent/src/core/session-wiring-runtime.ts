@@ -574,27 +574,29 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			shouldStopGoalExecutionAfterTurn: () => this._goals.hasExecutionLeaseCrossedBudgetLimit(),
 			shouldStopForRuntimeUpdate: () => this.runtimeUpdates.shouldStopAfterTurn(),
 		});
-		this.runtimeUpdates = new RuntimeUpdateController({
-			sessionManager: this.sessionManager,
-			acquireUpdateQuiescence: async (signal) => this._memory.continuousChatHost()?.runtime.pauseAndDrain(signal),
-			getMessages: () => this.agent.state.messages,
-			ownsProcessSingletons: () => this._caps.ownsProcessSingletons,
-			onStopped: () => this._goals.markTerminalToolFailureBlocked("runtime_update"),
-			resume: (prepare) => this._durableCustomMessageTurns.continue(prepare, this._goals.getOwnershipGoalId()),
-			reload: async (path, ownerHandoff) => {
-				await this._compaction.cancelIdlePreparationAndWait();
-				await (path
-					? this._runtimeBuilder.reloadExtension(path, { ownerHandoff })
-					: this._runtimeBuilder.reload({ ownerHandoff }));
-				this._notifyExtensionsChanged();
-			},
-			appendNotice: (content) =>
-				this._messageDelivery.deliverCustomMessage(
-					{ customType: "runtime-update-notice", content, display: true },
-					undefined,
-					this._promptSubmission.foregroundPromptLease,
-				),
-		});
+		this.runtimeUpdates =
+			config.runtimeUpdateController ??
+			new RuntimeUpdateController({
+				sessionManager: this.sessionManager,
+				acquireUpdateQuiescence: async (signal) => this._memory.continuousChatHost()?.runtime.pauseAndDrain(signal),
+				getMessages: () => this.agent.state.messages,
+				ownsProcessSingletons: () => this._caps.ownsProcessSingletons,
+				onStopped: () => this._goals.markTerminalToolFailureBlocked("runtime_update"),
+				resume: (prepare) => this._durableCustomMessageTurns.continue(prepare, this._goals.getOwnershipGoalId()),
+				reload: async (path, ownerHandoff) => {
+					await this._compaction.cancelIdlePreparationAndWait();
+					await (path
+						? this._runtimeBuilder.reloadExtension(path, { ownerHandoff })
+						: this._runtimeBuilder.reload({ ownerHandoff }));
+					this._notifyExtensionsChanged();
+				},
+				appendNotice: (content) =>
+					this._messageDelivery.deliverCustomMessage(
+						{ customType: "runtime-update-notice", content, display: true },
+						undefined,
+						this._promptSubmission.foregroundPromptLease,
+					),
+			});
 		this._toolRecoveryLogger = new ToolRecoveryLogger({
 			enabled: toolRepairSettings.logging,
 			session: this.sessionManager,

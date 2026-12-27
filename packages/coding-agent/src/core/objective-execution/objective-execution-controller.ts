@@ -174,6 +174,10 @@ export interface ObjectiveExecutionControllerDeps {
 		getSourceRevision?(objectiveId: string): Promise<string> | string;
 		getArtifacts?(objectiveId: string): Promise<readonly DeliveryArtifact[]> | readonly DeliveryArtifact[];
 		getAcceptanceEvidence?(objectiveId: string): Promise<readonly EvidenceContract[]> | readonly EvidenceContract[];
+		getCanonicalEvidenceSnapshot?(objectiveId: string): {
+			readonly artifacts: readonly { artifactId?: string; path: string; kind?: string; unresolved?: true }[];
+			readonly evidence: readonly EvidenceContract[];
+		};
 		getLimitations?(objectiveId: string): Promise<readonly string[]> | readonly string[];
 	};
 	systemOne?: {
@@ -739,16 +743,17 @@ export class ObjectiveExecutionController {
 		return { status: "unrecoverable", reasonCodes, cycleCount: this.cycleCounter, deliveryBundle };
 	}
 	private async observedRuleInput(
-		artifacts: readonly { path: string; unresolved?: true }[],
+		artifacts: readonly { path: string; kind?: string; unresolved?: true }[],
 		signal?: AbortSignal,
 	): Promise<{ changedFiles: string[]; coverageIncomplete: boolean; deletedFiles: readonly string[] }> {
 		const resolved = await this.deps.resolveObservedRuleScope?.(signal);
 		const observed =
 			resolved?.changedPaths ?? this.deps.observedMutationPaths?.() ?? this.deps.attributedMutationPaths?.() ?? [];
+		const artifactPaths = artifacts
+			.filter((a) => a.unresolved !== true && (a.kind === undefined || a.kind === "file"))
+			.map((a) => a.path);
 		return {
-			changedFiles: [
-				...new Set([...observed, ...artifacts.filter((a) => a.unresolved !== true).map((a) => a.path)]),
-			],
+			changedFiles: [...new Set([...observed, ...artifactPaths])],
 			coverageIncomplete: resolved?.incomplete === true,
 			deletedFiles: resolved?.deletedPaths ?? [],
 		};
@@ -1753,9 +1758,14 @@ export class ObjectiveExecutionController {
 			(await this.deps.evidence?.getEvidenceRevision?.(objectiveId)) ??
 			(await this.deps.runtime.getEvidenceRevision?.(objectiveId)) ??
 			evidenceMarkerOf(runtime, objectiveId, this.deps.getGoalProgress?.());
-		const artifacts = (await this.deps.runtime.getArtifacts?.(objectiveId)) ?? [];
-		const acceptanceEvidence =
-			(await this.deps.runtime.getAcceptanceEvidence?.(objectiveId)) ?? objRecord?.evidence ?? [];
+		const canonical = this.deps.runtime.getCanonicalEvidenceSnapshot?.(objectiveId);
+		const artifacts = canonical?.artifacts ?? (await this.deps.runtime.getArtifacts?.(objectiveId)) ?? [];
+		const rawEvidence =
+			canonical?.evidence ??
+			(await this.deps.runtime.getAcceptanceEvidence?.(objectiveId)) ??
+			objRecord?.evidence ??
+			[];
+		const acceptanceEvidence = rawEvidence.filter((e) => e.trusted === true);
 		const verificationMatrix: Record<string, unknown> = {};
 		for (const e of acceptanceEvidence) {
 			if (e.kind === "test" || e.kind === "review") verificationMatrix[e.evidenceId] = e.summary;

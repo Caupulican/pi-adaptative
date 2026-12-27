@@ -233,14 +233,11 @@ interface LatestCustomEntryCache {
 	readonly byId: Map<string, SessionEntry>;
 	readonly perType: Map<string, { leafId: string | null; match: CustomEntry | undefined }>;
 }
-
 const MAX_LATEST_CUSTOM_ENTRY_CACHE_TYPES = 32;
-
 interface BranchCustomEntriesCache {
 	readonly byId: Map<string, SessionEntry>;
 	readonly perKey: Map<string, { leafId: string | null; entries: readonly CustomEntry[] }>;
 }
-
 interface LifecycleActiveCache {
 	leafId: string | null;
 	currentRequestId?: string;
@@ -255,17 +252,14 @@ interface LifecycleActiveCache {
 	compactionEnds: Set<string>;
 	assistantToolsByIdentity: Map<string, AssistantToolReference | "duplicate">;
 }
-
 interface ProviderResponseReference {
 	assistantMessageEntryId: string;
 	outcome: Exclude<ProviderRequestTerminalEntry["outcome"], "interrupted">;
 }
-
 interface AssistantToolReference {
 	requestId?: string;
 	toolName: string;
 }
-
 type SessionPersistArgs = [
 	entries: readonly SessionEntry[],
 	encodedEntries: readonly string[],
@@ -273,7 +267,6 @@ type SessionPersistArgs = [
 	assertCurrent?: () => void,
 	options?: { flushBuffered?: boolean; identity?: SessionAppendIdentity; canonicalPublication?: true },
 ];
-
 type SessionAppendEntriesArgs = [
 	entries: readonly SessionEntry[],
 	preencodedEntries?: readonly string[],
@@ -285,13 +278,11 @@ type SessionAppendEntriesArgs = [
 		onCommitted?: (receipt: SessionAppendReceipt) => void;
 	},
 ];
-
 interface SessionPersistenceResult {
 	readonly event: SessionEntriesPersistedEvent;
 	/** The write was confirmed by readback; its original I/O error must still reach the caller after publication. */
 	readonly recoveredFailure?: { readonly error: unknown };
 }
-
 export type ReadonlySessionManager = Pick<
 	SessionManager,
 	| "getCwd"
@@ -321,15 +312,12 @@ export type ReadonlySessionManager = Pick<
 	| "inspectSessionLifecycle"
 	| "planSessionLifecycleRepair"
 >;
-
 /** A process-local cursor over a saved session shown by another host. Reuse only synchronously. */
 export type SessionTranscriptView = Pick<
 	SessionManager,
 	"getLatestCustomEntryOnBranch" | "readSessionContext" | "followedHeader"
 >;
-
 export { getDefaultSessionDir, getDefaultSessionDirCandidates } from "./session-default-dirs.ts";
-
 /**
  * Manages conversation sessions as append-only trees in JSONL files with branch-leaf tracking.
  * Use buildSessionContext() to resolve the active root-to-leaf message list across compactions.
@@ -405,7 +393,6 @@ export class SessionManager {
 	};
 	private readonly parentEvidence = new ParentInputConsumptionSources(this.parentInputEntries);
 	private readonly parentInputReceipts = new ParentInputReceipts(this.parentInputEntries);
-
 	private constructor(
 		cwd: string,
 		sessionDir: string,
@@ -423,7 +410,6 @@ export class SessionManager {
 		this.persist = persist;
 		this.readOnly = readOnly;
 		this.canonicalOnly = canonicalOnly;
-
 		if (sessionFile) {
 			if (readOnly) {
 				assertAdoptableSessionHeader(resolvePath(sessionFile));
@@ -440,7 +426,6 @@ export class SessionManager {
 			this.newSession(newSessionOptions);
 		}
 	}
-
 	/** Switch to a different session file (used for resume and branching) */
 	setSessionFile(sessionFile: string): void {
 		this.assertMutationReady();
@@ -465,7 +450,6 @@ export class SessionManager {
 		this._announcePersistenceFence();
 		if (receipt) this._emitEntriesPersisted(receipt);
 	}
-
 	private _setSessionFile(sessionFile: string, requireComplete = false): SessionEntriesPersistedEvent | undefined {
 		const mustReadComplete = requireComplete || this.canonicalOnly;
 		if (!mustReadComplete) return this._loadSessionFile(sessionFile, false);
@@ -503,7 +487,6 @@ export class SessionManager {
 			throw error;
 		}
 	}
-
 	private _loadSessionFile(sessionFile: string, mustReadComplete: boolean): SessionEntriesPersistedEvent | undefined {
 		this._invalidateSessionContextCache();
 		this._resetEntryFileIndex(true);
@@ -552,7 +535,6 @@ export class SessionManager {
 				break;
 			}
 			if (indexedEveryColdPayload) this.indexedSessionFileBytes = loaded.indexedBytes;
-
 			// Only a genuinely empty file may be initialized in place. Any non-empty file
 			// without a valid header is preserved for explicit recovery rather than destroyed.
 			if (this.fileEntries.length === 0) {
@@ -568,14 +550,11 @@ export class SessionManager {
 				this.flushed = true;
 				return receipt;
 			}
-
 			const loadedHeader = this.fileEntries[0];
 			if (loadedHeader.type !== "session") throw new Error("Session header is missing.");
 			this.sessionId = loadedHeader.id;
-
 			this.inheritedSessionIds = collectParentSessionIds(loadedHeader.parentSession, dirname(this.sessionFile));
 			this._ensureEntryFileLocations(this.coldPayloadEntryIds);
-
 			const migrated = migrateToCurrentVersion(this.fileEntries);
 			validateLoadedLifecycleEntries(this.fileEntries);
 			// Validate and index the complete parent graph before a migration rewrite can
@@ -602,13 +581,11 @@ export class SessionManager {
 			}
 			const receipt = migrated && !this.readOnly ? this._rewriteFile(this.sessionFile, sourceRevision) : undefined;
 			if (migrated && !this.readOnly) this.payloadsHaveStoredIds = true;
-
 			// Bound in-memory retention: oversized tool result details from disk would
 			// otherwise be pinned in fileEntries for the whole process lifetime.
 			for (const entry of this.fileEntries) {
 				if (entry.type === "message") compactToolResultDetailsForRetention(entry.message);
 			}
-
 			this.flushed = true;
 			if (payloadsHaveStoredIds || !this.readOnly) this._releaseExistingCompactedMessagePayloads();
 			this.settledPayloads.reset();
@@ -620,7 +597,6 @@ export class SessionManager {
 			this.sessionFile = explicitPath; // preserve explicit path from --session flag
 		}
 	}
-
 	newSession(options?: NewSessionOptions): string | undefined {
 		this.assertMutationReady();
 		this.leaveBranch(null);
@@ -647,20 +623,17 @@ export class SessionManager {
 		this.settledPayloads.reset();
 		this.persistenceStateUncertain = false;
 		this._announcePersistenceFence();
-
 		if (this.persist) {
 			const fileTimestamp = timestamp.replace(/[:.]/g, "-");
 			this.sessionFile = join(this.getSessionDir(), `${fileTimestamp}_${this.sessionId}.jsonl`);
 		}
 		return this.sessionFile;
 	}
-
 	private _resetEntryFileIndex(clearColdPayloads = false): void {
 		this.entryFileLocations.clear();
 		this.indexedSessionFileBytes = 0;
 		if (clearColdPayloads) this.coldPayloadEntryIds.clear();
 	}
-
 	private _buildIndex(): void {
 		const { entries, byId, labelsById, labelTimestampsById, leafId } = indexSessionTree(this.fileEntries);
 		this.entries = entries;
@@ -673,7 +646,6 @@ export class SessionManager {
 			if (!byId.has(id)) this.coldPayloadEntryIds.delete(id);
 		}
 	}
-
 	private _resetTreeCaches(): void {
 		this._invalidateSessionContextCache();
 		this.messageEntryIndex = undefined;
@@ -682,7 +654,6 @@ export class SessionManager {
 		this.latestCustomEntryCache = undefined;
 		this.branchCustomEntriesCache = undefined;
 	}
-
 	private _rewriteFile(targetFile = this.sessionFile, expected?: Stats): SessionEntriesPersistedEvent | undefined {
 		this.assertMutationReady();
 		if (!this.persist || !targetFile) return;
@@ -739,30 +710,24 @@ export class SessionManager {
 			{ session: this, revision: expected ?? this.storageRevision },
 		);
 	}
-
 	isPersisted(): boolean {
 		return this.persist;
 	}
-
 	/** A configured path alone does not mean the first buffered entries have reached disk. */
 	hasDurableSessionFile(): boolean {
 		return this.persist && this.flushed && this.sessionFile !== undefined;
 	}
-
 	/** Whether the entry is already written to the session file. Entries buffered before the first flush are not. */
 	isEntryPersisted(entryId: string): boolean {
 		return this.persist && this._getEntryFileLocation(entryId) !== undefined;
 	}
-
 	isEntryDurableForSession(entryId: string): boolean {
 		return this.persist ? this.isEntryPersisted(entryId) : !this.persistenceStateUncertain && this.byId.has(entryId);
 	}
-
 	/** Whether a failed write left the file's state unknown: appends are refused until the file is reopened. */
 	isPersistenceStateUncertain(): boolean {
 		return this.persistenceStateUncertain;
 	}
-
 	/**
 	 * Calls the listener when the fence above is set or lifted, after the operation settled (a value set and cleared inside
 	 * one operation announces nothing). Called synchronously inside the write or reopen: it reads
@@ -774,7 +739,6 @@ export class SessionManager {
 			this.persistenceFenceListeners.delete(listener);
 		};
 	}
-
 	private _announcePersistenceFence(): void {
 		if (this.persistenceStateUncertain === this.persistenceFenceAnnounced) return;
 		this.persistenceFenceAnnounced = this.persistenceStateUncertain;
@@ -786,13 +750,11 @@ export class SessionManager {
 			}
 		}
 	}
-
 	private leaveBranch(nextParentId: string | null): void {
 		if (nextParentId !== null && !this.byId.has(nextParentId)) throw new Error(`Entry ${nextParentId} not found`);
 		this.navigationRevision.departedLeaf = this.leafId;
 		this.navigationRevision = {};
 	}
-
 	/** Match the tip at departure or its descendants. A shared fork point alone identifies only that exact leaf. */
 	captureBranchReturn(sharedForkId?: string): (view?: SessionManager) => boolean {
 		const { sessionId, sessionFile, navigationRevision } = this;
@@ -804,7 +766,6 @@ export class SessionManager {
 			return tip != null && view.getBranch(undefined, tip).length > 0;
 		};
 	}
-
 	/** Fence work across navigation while allowing ordinary appends on its original branch. */
 	captureBranchContext(): () => void {
 		const { sessionId, sessionFile, navigationRevision: revision } = this;
@@ -813,7 +774,6 @@ export class SessionManager {
 				throw new Error("Session branch changed before work was admitted.");
 		};
 	}
-
 	/** Persist the buffered prefix when another durable owner is about to reference it. Nothing buffered is not a write. */
 	flushBufferedEntries(): void {
 		if (!this.persist || this.flushed) return;
@@ -828,37 +788,29 @@ export class SessionManager {
 		if (result?.recoveredFailure)
 			throw new SessionAppendCommittedError({ ...identity, durability: "persisted" }, result.recoveredFailure.error);
 	}
-
 	getCwd(): string {
 		return this.cwd;
 	}
-
 	getSessionDir(): string {
 		return this.sessionDir;
 	}
-
 	usesDefaultSessionDir(): boolean {
 		return this.persist && getDefaultSessionDirCandidates(this.cwd, this.roots.agentDir).includes(this.sessionDir);
 	}
-
 	/** Where the session's state lives; the admission of a write to its file names these roots. */
 	getStorageRoots(): SessionStorageRoots {
 		return this.roots;
 	}
-
 	getSessionId(): string {
 		return this.sessionId;
 	}
-
 	/** Current session id followed by the bounded, de-duplicated ids of sessions it was forked from. */
 	getSessionLineageIds(): string[] {
 		return [this.sessionId, ...[...this.inheritedSessionIds].filter((id) => id !== this.sessionId)];
 	}
-
 	getSessionFile(): string | undefined {
 		return this.sessionFile;
 	}
-
 	private _ensureEntryFileLocations(retainedIds: ReadonlySet<string>): void {
 		if (!this.payloadsHaveStoredIds) return;
 		if (retainedIds.size === 0 || !this.sessionFile || !existsSync(this.sessionFile)) return;
@@ -891,7 +843,6 @@ export class SessionManager {
 			retainedIds,
 		);
 	}
-
 	private _getEntryFileLocation(entryId: string): SessionEntryFileLocation | undefined {
 		if (!this.payloadsHaveStoredIds) return undefined;
 		let location = this.entryFileLocations.get(entryId);
@@ -900,7 +851,6 @@ export class SessionManager {
 		location = this.entryFileLocations.get(entryId);
 		return location;
 	}
-
 	private _readCompactedMessageProperty(entryId: string, property: "content" | "output"): unknown {
 		if (!this.sessionFile) throw new Error(`Compacted session payload ${entryId} is unavailable`);
 		const location = this._getEntryFileLocation(entryId);
@@ -912,7 +862,6 @@ export class SessionManager {
 		}
 		return (entry.message as unknown as Record<string, unknown>)[property];
 	}
-
 	readHistoryPage(start = this.leafId, options?: SessionHistoryPageOptions): Promise<SessionHistoryPage> {
 		return readSessionHistoryPage(
 			{
@@ -927,7 +876,6 @@ export class SessionManager {
 			options,
 		);
 	}
-
 	private _releaseMessageProperty(
 		entry: SessionMessageEntry,
 		property: SessionMessagePayloadProperty,
@@ -941,14 +889,12 @@ export class SessionManager {
 			minimumRetainedChars,
 		);
 	}
-
 	private _releasableMessageProperties(
 		entry: SessionMessageEntry,
 		minimumRetainedChars?: number,
 	): SessionMessagePayloadProperty[] {
 		return releasableSessionMessageProperties(entry, minimumRetainedChars);
 	}
-
 	private _releaseExistingCompactedMessagePayloads(): void {
 		visitSessionAncestry(this.getLeafEntry(), this.byId, (current) => {
 			if (current.type === "compaction") {
@@ -962,7 +908,6 @@ export class SessionManager {
 			}
 		});
 	}
-
 	private _releaseCompactedMessagePayloads(
 		firstKeptEntryId: string,
 		compactionParentId: string | null,
@@ -1015,11 +960,9 @@ export class SessionManager {
 			for (const property of release.properties) this._releaseMessageProperty(release.entry, property);
 		}
 	}
-
 	private _persistEntries(...args: SessionPersistArgs): SessionPersistenceResult | undefined {
 		return this.#appendOrder.sync(this.#persistEntriesOperation(...args));
 	}
-
 	*#persistEntriesOperation(
 		...[
 			entries,
@@ -1044,7 +987,6 @@ export class SessionManager {
 				"Session persistence state is uncertain after a failed write; reopen the session file or start a new session before appending.",
 			);
 		}
-
 		const initialFlush = !this.flushed;
 		const shouldFlush =
 			!initialFlush ||
@@ -1061,7 +1003,6 @@ export class SessionManager {
 		signal?.throwIfAborted();
 		assertCurrent();
 		if (!this.flushed && !shouldFlush) return;
-
 		let writeStarted = false;
 		let recoveredFailure: { readonly error: unknown } | undefined;
 		if (initialFlush || encodedEntries.length > 0) {
@@ -1142,7 +1083,6 @@ export class SessionManager {
 			...(recoveredFailure ? { recoveredFailure } : {}),
 		};
 	}
-
 	/** Capture the exact row written by a single synchronous append without re-encoding its source. */
 	capturePersistedAppend(operation: () => string): { entryId: string; encodedEntry: string } {
 		this.assertMutationReady();
@@ -1158,17 +1098,14 @@ export class SessionManager {
 			this.persistedAppendCapture = undefined;
 		}
 	}
-
 	private _nextEntryHeader(parentId = this.leafId) {
 		this.assertMutationReady();
 		return sessionEntryHeader(generateId(this.byId), parentId);
 	}
-
 	assertMutationReady(): void {
 		this.#appendOrder.assertSynchronousAdmission();
 		if (this.readOnly) throw new Error("Read-only session inspection cannot mutate history.");
 	}
-
 	/** Admit a synchronous commit step after any earlier worker receipt has published. */
 	queueMutation<T>(commit: () => T, replacement?: AdjacentMutationReplacement<T>): Promise<T> {
 		const assertCurrent = this.captureBranchContext();
@@ -1178,7 +1115,6 @@ export class SessionManager {
 			return commit();
 		}, replacement);
 	}
-
 	/** Serialization can call getters; a prepared row must retain the session and branch it was built against. */
 	private _capturePersistenceContext(): () => void {
 		const { sessionId, sessionFile, leafId, byId, fileEntries } = this;
@@ -1197,7 +1133,6 @@ export class SessionManager {
 				throw new Error("Session context changed while preparing persistence.");
 		};
 	}
-
 	/**
 	 * Subscribe to durable persistence of committed entries. In-memory appends that have not reached
 	 * the session file are never announced; a failed or uncertain write announces nothing.
@@ -1208,7 +1143,6 @@ export class SessionManager {
 			this.entriesPersistedListeners.delete(listener);
 		};
 	}
-
 	/**
 	 * Subscribe to persistence observers that threw. Called synchronously inside the write that announced the entries
 	 * (possibly inside a caller's transaction), so a listener only records the failure and reports it later.
@@ -1219,7 +1153,6 @@ export class SessionManager {
 			this.observerErrorListeners.delete(listener);
 		};
 	}
-
 	private _emitEntriesPersisted(event: SessionEntriesPersistedEvent): void {
 		for (const listener of [...this.entriesPersistedListeners]) {
 			try {
@@ -1236,7 +1169,6 @@ export class SessionManager {
 			}
 		}
 	}
-
 	_persist(entry: SessionEntry): void {
 		this.assertMutationReady();
 		const assertCurrent = this._capturePersistenceContext();
@@ -1245,14 +1177,12 @@ export class SessionManager {
 		const result = this._persistEntries([entry], [encodedEntry], undefined, assertCurrent, { identity });
 		if (result) this._emitEntriesPersisted(result.event);
 	}
-
 	private _indexAppendedEntry(entry: SessionEntry): void {
 		this.fileEntries.push(entry);
 		this.entries.push(entry);
 		this.byId.set(entry.id, entry);
 		this.leafId = entry.id;
 	}
-
 	private _appendEntries(...args: SessionAppendEntriesArgs): void {
 		this.assertMutationReady();
 		const first = args[0][0];
@@ -1260,7 +1190,6 @@ export class SessionManager {
 			throw new Error("Session leaf changed while preparing the append.");
 		this.#appendOrder.sync(this.#appendEntriesOperation(...args));
 	}
-
 	*#appendEntriesOperation(
 		...[entries, preencodedEntries, signal, publication]: SessionAppendEntriesArgs
 	): SessionAppendOperation<void> {
@@ -1335,7 +1264,6 @@ export class SessionManager {
 		}
 		if (recoveredFailure) throw new SessionAppendCommittedError(committed, recoveredFailure.error);
 	}
-
 	/** Entry holding this exact message in the current session. */
 	getMessageEntryId(message: object): string | undefined {
 		if (this.messageEntryIndex?.byId !== this.byId) {
@@ -1354,17 +1282,14 @@ export class SessionManager {
 		const entry = sessionContextMessageEntries.get(message);
 		return entry && this.byId.get(entry.id) === entry ? entry.id : undefined;
 	}
-
 	/** Whether this exact durably committed entry still belongs to the current branch. */
 	isEntryOnDurableBranch(entryId: string): boolean {
 		return this.isEntryDurableForSession(entryId) && this._getLifecycleActiveCache().positions.has(entryId);
 	}
-
 	private _appendEntry(entry: SessionEntry, beforeNotify?: () => void): string {
 		this._appendEntries([entry], undefined, undefined, { beforeNotify });
 		return entry.id;
 	}
-
 	private _getLifecycleActiveCache(): LifecycleActiveCache {
 		if (this.lifecycleActiveCache?.leafId === this.leafId) return this.lifecycleActiveCache;
 		const branch: SessionEntry[] = [];
@@ -1388,7 +1313,6 @@ export class SessionManager {
 		this.lifecycleActiveCache = cache;
 		return cache;
 	}
-
 	/** Apply one canonical branch entry to both rebuilt and incrementally advanced lifecycle caches. */
 	private _applyLifecycleCacheEntry(cache: LifecycleActiveCache, entry: SessionEntry, position: number): void {
 		cache.positions.set(entry.id, position);
@@ -1444,7 +1368,6 @@ export class SessionManager {
 		}
 		cache.leafId = entry.id;
 	}
-
 	private _advanceLifecycleActiveCache(entry: SessionEntry): void {
 		const cache = this.lifecycleActiveCache;
 		if (!cache || cache.leafId !== entry.parentId) {
@@ -1453,22 +1376,18 @@ export class SessionManager {
 		}
 		this._applyLifecycleCacheEntry(cache, entry, cache.positions.size);
 	}
-
 	private _invalidateSessionContextCache(): void {
 		this.sessionContextCache = undefined;
 	}
-
 	/** Append a message as child of current leaf and advance leaf (returns entry id).
 	 * CompactionSummaryMessage and BranchSummaryMessage must use appendCompaction()/appendBranchSummary() as top-level entries. */
 	appendMessage(message: Message | CustomMessage | BashExecutionMessage, origin?: AgentMessageOrigin): string {
 		return this._appendEntry(sessionMessageEntry(this._nextEntryHeader(), message, origin));
 	}
-
 	/** Encode a mixed batch before its one durable publication. */
 	appendMessageBatch(...args: SessionMessageBatchCommitArgs): string[] {
 		return this.#appendOrder.sync(this.#messageBatchOperation(...args));
 	}
-
 	appendMessageBatchWithReceipt(
 		args: SessionMessageBatchCommitArgs,
 		finish: (failure?: SessionAppendFailure) => string[],
@@ -1477,21 +1396,17 @@ export class SessionManager {
 			finishSessionAppend(this.#messageBatchOperation(...args), this.captureBranchContext(), finish),
 		);
 	}
-
 	/** The Linux Workbench opts into off-thread appends for its root session. */
 	enableBackgroundAppends(): void {
 		this.#backgroundAppends = process.platform === "linux";
 	}
-
 	settleBackgroundAppends(): Promise<void> {
 		this.#backgroundAppends = false;
 		return this.#appendOrder.whenIdle();
 	}
-
 	whenMutationIdle(): Promise<void> {
 		return this.#appendOrder.whenIdle();
 	}
-
 	async appendMessageBatchAwaitable(
 		args: SessionMessageBatchCommitArgs,
 		finish: (failure?: SessionAppendFailure) => string[],
@@ -1507,7 +1422,6 @@ export class SessionManager {
 			return this.#appendOrder.run(append);
 		return this.#appendOrder.mutate(() => this.#appendOrder.sync(append));
 	}
-
 	*#messageBatchOperation(
 		...[batch, onCommitted, attempt]: SessionMessageBatchCommitArgs
 	): SessionAppendOperation<string[]> {
@@ -1531,7 +1445,6 @@ export class SessionManager {
 		});
 		return entries.map((entry) => entry.id);
 	}
-
 	/** Append a thinking level change as child of current leaf, then advance leaf. Returns entry id. */
 	appendThinkingLevelChange(thinkingLevel: string): string {
 		return this._appendEntry({
@@ -1540,7 +1453,6 @@ export class SessionManager {
 			thinkingLevel,
 		});
 	}
-
 	/** Append a model change as child of current leaf, then advance leaf. Returns entry id. */
 	appendModelChange(provider: string, modelId: string): string {
 		return this._appendEntry({
@@ -1550,7 +1462,6 @@ export class SessionManager {
 			modelId,
 		});
 	}
-
 	/** Append a compaction summary as child of current leaf, then advance leaf. Returns entry id. */
 	appendCompaction<T = unknown>(
 		summary: string,
@@ -1599,7 +1510,6 @@ export class SessionManager {
 			this._releaseCompactedMessagePayloads(firstKeptEntryId, compactionParentId, retention, entry.id);
 		});
 	}
-
 	private _findAssistantToolCall(assistantMessageEntryId: string, callId: string): AssistantToolReference {
 		const cache = this._getLifecycleActiveCache();
 		if (!cache.positions.has(assistantMessageEntryId)) {
@@ -1619,7 +1529,6 @@ export class SessionManager {
 		}
 		return reference;
 	}
-
 	private _validateForegroundToolStartBatch(entries: readonly ForegroundToolStartEntry[]): void {
 		const cache = this._getLifecycleActiveCache();
 		const seen = new Set<string>();
@@ -1641,7 +1550,6 @@ export class SessionManager {
 			}
 		}
 	}
-
 	private _validateProviderRequestTerminal(entry: ProviderRequestTerminalEntry): void {
 		validateSessionLifecycleEntry(entry);
 		const cache = this._getLifecycleActiveCache();
@@ -1668,7 +1576,6 @@ export class SessionManager {
 			throw new Error(`Provider request terminal contradicts its canonical assistant response: ${entry.requestId}.`);
 		}
 	}
-
 	private _validateForegroundToolTerminal(entry: ForegroundToolTerminalEntry): void {
 		validateSessionLifecycleEntry(entry);
 		const call = this._findAssistantToolCall(entry.assistantMessageEntryId, entry.callId);
@@ -1708,7 +1615,6 @@ export class SessionManager {
 			throw new Error(`Foreground tool terminal metadata contradicts its canonical result: ${entry.id}.`);
 		}
 	}
-
 	private _validateCompactionStart(entry: CompactionStartEntry): void {
 		validateSessionLifecycleEntry(entry);
 		const cache = this._getLifecycleActiveCache();
@@ -1723,7 +1629,6 @@ export class SessionManager {
 			);
 		}
 	}
-
 	private _validateCompactionEnd(entry: CompactionEndEntry): void {
 		validateSessionLifecycleEntry(entry);
 		const cache = this._getLifecycleActiveCache();
@@ -1749,7 +1654,6 @@ export class SessionManager {
 			);
 		}
 	}
-
 	/** Append a bounded provider request snapshot before its transport starts. */
 	appendRequestSnapshot(snapshot: SessionRequestSnapshotInput): string {
 		const entry: RequestSnapshotEntry = {
@@ -1762,7 +1666,6 @@ export class SessionManager {
 		validateRequestSnapshotReferences(entry, this._getLifecycleActiveCache(), this.byId);
 		return this._appendEntry(entry);
 	}
-
 	/** Append the bounded terminal outcome for one provider request. */
 	appendProviderRequestTerminal(
 		requestId: string,
@@ -1793,7 +1696,6 @@ export class SessionManager {
 		} else this._appendEntry(entry);
 		return entry.id;
 	}
-
 	/** Append a bounded batch of foreground tool execution start markers in one durable publication. */
 	appendForegroundToolStarts(starts: readonly ForegroundToolStartInput[]): string[] {
 		this.assertMutationReady();
@@ -1815,7 +1717,6 @@ export class SessionManager {
 		this._appendEntries(entries);
 		return entries.map((entry) => entry.id);
 	}
-
 	/** Append one bounded foreground tool execution start marker. */
 	appendForegroundToolStart(
 		requestId: string,
@@ -1825,7 +1726,6 @@ export class SessionManager {
 	): string {
 		return this.appendForegroundToolStarts([{ requestId, assistantMessageEntryId, callId, toolName }])[0]!;
 	}
-
 	/** Append a bounded foreground tool terminal marker. */
 	appendForegroundToolTerminal(
 		requestId: string,
@@ -1848,7 +1748,6 @@ export class SessionManager {
 		this._validateForegroundToolTerminal(entry);
 		return this._appendEntry(entry);
 	}
-
 	/** Append a bounded compaction transaction start marker. */
 	appendCompactionStart(
 		compactionId: string,
@@ -1868,7 +1767,6 @@ export class SessionManager {
 		this._validateCompactionStart(entry);
 		return this._appendEntry(entry, onCommitted);
 	}
-
 	/** Append a bounded compaction transaction end marker. */
 	appendCompactionEnd(
 		compactionId: string,
@@ -1885,7 +1783,6 @@ export class SessionManager {
 		this._validateCompactionEnd(entry);
 		return this._appendEntry(entry);
 	}
-
 	/** Append a custom entry (for extensions) as child of current leaf, then advance leaf. */
 	appendCustomEntry(customType: string, data?: unknown): string {
 		return this._appendEntry({
@@ -1895,7 +1792,6 @@ export class SessionManager {
 			data,
 		});
 	}
-
 	/** Append a session info entry (e.g., display name). Returns entry id. */
 	appendSessionInfo(name: string): string {
 		return this._appendEntry({
@@ -1904,7 +1800,6 @@ export class SessionManager {
 			name: name.trim(),
 		});
 	}
-
 	/** Get the current session name from the latest session_info entry, if any. */
 	getSessionName(): string | undefined {
 		// Walk entries in reverse to find the latest session_info entry.
@@ -1927,22 +1822,18 @@ export class SessionManager {
 			throw new Error("Worker tool invocation is missing or ambiguous in its provider request.");
 		return sessionLifecycleToolIdentityKey(cache.currentRequestId, call.entryId, callId);
 	}
-
 	/** Return lifecycle records on one branch without exposing lifecycle data to model context. */
 	getSessionLifecycleIndex(fromId?: string | null): SessionLifecycleIndex {
 		return indexSessionLifecycle(this.entries, fromId === undefined ? this.leafId : fromId);
 	}
-
 	/** Inspect lifecycle balance on one branch without mutating or appending repair records. */
 	inspectSessionLifecycle(fromId?: string | null): SessionLifecycleInspection {
 		return inspectSessionLifecycle(this.entries, fromId === undefined ? this.leafId : fromId);
 	}
-
 	/** Plan deterministic lifecycle repair for one branch without mutating the session. */
 	planSessionLifecycleRepair(fromId?: string | null): SessionLifecycleRepairPlan {
 		return planSessionLifecycleRepair(this.entries, fromId === undefined ? this.leafId : fromId);
 	}
-
 	private _parentInputIndex(): ParentInputIndex {
 		if (this.parentInputCache?.byId === this.byId && this.parentInputCache.leafId === this.leafId)
 			return this.parentInputCache.index;
@@ -1950,29 +1841,23 @@ export class SessionManager {
 		this.parentInputCache = { byId: this.byId, leafId: this.leafId, index };
 		return index;
 	}
-
 	getParentCompactionInputs() {
 		return parentCompactionInputs(this._parentInputIndex());
 	}
-
 	getPendingParentInputs(mode?: ParentInputMode): readonly PersistedParentInput[] {
 		return this._parentInputIndex().pendingInputs(mode);
 	}
-
 	/** The saved input on any branch. Replay must match its exact metadata, including mode. */
 	getParentInput(deliveryId: string): PersistedParentInput | undefined {
 		return this.parentInputReceipts.find(deliveryId);
 	}
-
 	/** Held inputs their producer skipped on this branch; their saved bodies never reach the model. */
 	getSkippedParentInputIds(): ReadonlySet<string> {
 		return this._parentInputIndex().skippedInputs();
 	}
-
 	getProactiveAngleWakeEntryIds(): ReadonlySet<string> {
 		return this._parentInputIndex().getAngleWakeEntryIds();
 	}
-
 	/** Skip a stale held note or unopened turn input. Returns false for selected, bound or no longer pending inputs. */
 	skipPendingParentInput(
 		deliveryId: string,
@@ -2034,7 +1919,6 @@ export class SessionManager {
 		if (owners.size >= MAX_PENDING_PARENT_INPUTS) throw new Error("Parent note owner capacity exceeded.");
 		owners.set(inputId, { used: false });
 	}
-
 	/** Only batches proved visible at transport may keep their placement in this submission's history. */
 	getBoundParentNotes(epoch: number | undefined): readonly ParentNoteSelection[] {
 		const admission = this.parentNoteAdmission;
@@ -2045,7 +1929,6 @@ export class SessionManager {
 			if (id && selection && parentEntryAdmitted(this.activeParentWake?.window, id)) bound.push(selection);
 		return bound;
 	}
-
 	/** A request projection borrows canonical note bodies; it never appends them a second time. */
 	captureParentNotes(messages: readonly AgentMessage[], epoch: number | undefined): ParentNoteSelection | undefined {
 		this.plannedParentNotes = undefined;
@@ -2064,7 +1947,6 @@ export class SessionManager {
 			maySelect ||= !owner.used || (!owner.ownerEntryId && owner.selection !== undefined);
 		}
 		if (!maySelect) return undefined;
-
 		const present = new Set<string>();
 		const newest = messages.at(-1);
 		const appendedOwner = admission.owners.size === 1 && newest ? this.getParentNoteOwnerId(newest) : undefined;
@@ -2117,7 +1999,6 @@ export class SessionManager {
 		}
 		return undefined;
 	}
-
 	getParentNoteOwnerId(message: AgentMessage): string | undefined {
 		if (message.role !== "user") return undefined;
 		const stamped = ownerInputIdOf(message);
@@ -2126,7 +2007,6 @@ export class SessionManager {
 		const entry = id ? this.getEntry(id) : undefined;
 		return entry?.type === "message" ? entry.ownerInputId : undefined;
 	}
-
 	/** Exact owner and selected content proof, after canonical owner persistence and before transport. */
 	recordParentNoteRequest(
 		requestId: string,
@@ -2227,7 +2107,6 @@ export class SessionManager {
 			return appendWithParentInputGuard(() => this._appendParentMessage(message), withAppend);
 		});
 	}
-
 	/** Replay lookup and live producer admission share the transcript lock with the steered body. */
 	appendSteeredParentInput(
 		message: CustomMessage<unknown>,
@@ -2304,7 +2183,6 @@ export class SessionManager {
 			);
 		} else append();
 	}
-
 	settleParentInputWake(wakeId: string): void {
 		this.assertMutationReady();
 		const index = this._parentInputIndex();
@@ -2336,7 +2214,6 @@ export class SessionManager {
 			if (!this.isEntryDurableForSession(report.id)) throw new Error("Parent wake settlement was not persisted.");
 		});
 	}
-
 	private _withParentInputMutation<T>(origin: ParentInputOrigin, operation: () => T): T {
 		this.assertMutationReady();
 		const assertOrigin = (): void => {
@@ -2362,7 +2239,6 @@ export class SessionManager {
 			},
 		);
 	}
-
 	/**
 	 * Append a custom message entry (for extensions) that participates in LLM context.
 	 * @param customType Extension identifier for filtering on reload
@@ -2389,19 +2265,15 @@ export class SessionManager {
 			if (source !== undefined) sessionContextMessageEntries.set(source, entry);
 		});
 	}
-
 	getLeafId(): string | null {
 		return this.leafId;
 	}
-
 	getLeafEntry(): SessionEntry | undefined {
 		return this.leafId ? this.byId.get(this.leafId) : undefined;
 	}
-
 	getEntry(id: string): SessionEntry | undefined {
 		return this.byId.get(id);
 	}
-
 	/**
 	 * Get all direct children of an entry.
 	 */
@@ -2414,14 +2286,12 @@ export class SessionManager {
 		}
 		return children;
 	}
-
 	/**
 	 * Get the label for an entry, if any.
 	 */
 	getLabel(id: string): string | undefined {
 		return this.labelsById.get(id);
 	}
-
 	/**
 	 * Set or clear a label on an entry.
 	 * Labels are user-defined markers for bookmarking/navigation.
@@ -2447,7 +2317,6 @@ export class SessionManager {
 			}
 		});
 	}
-
 	/**
 	 * Walk to the root or the requested inclusive ancestor, returning entries in path order.
 	 * Includes all entry types (messages, compaction, model changes, etc.).
@@ -2463,7 +2332,6 @@ export class SessionManager {
 		});
 		return ancestorId !== undefined && path.at(-1)?.id !== ancestorId ? [] : path.reverse();
 	}
-
 	/**
 	 * Hydrate message payloads on the requested branch segment. A missing ancestor yields an empty segment.
 	 */
@@ -2476,11 +2344,9 @@ export class SessionManager {
 				coldIds.add(entry.id);
 			}
 		}
-
 		if (coldIds.size > 0 && this.sessionFile) {
 			this._ensureEntryFileLocations(coldIds);
 		}
-
 		const hydratedBranch: SessionEntry[] = [];
 		for (let i = 0; i < branch.length; i++) {
 			const entry = branch[i];
@@ -2500,10 +2366,8 @@ export class SessionManager {
 				hydratedBranch.push(entry);
 			}
 		}
-
 		return hydratedBranch;
 	}
-
 	/**
 	 * Most recent custom entry of `customType` on the active branch, walking leaf→root
 	 * ancestry (same traversal direction as getBranch(), but stops at the first match instead
@@ -2530,7 +2394,6 @@ export class SessionManager {
 		}
 		return match;
 	}
-
 	/**
 	 * Every custom entry of the given types on the active branch, in branch order. A caller that reads
 	 * them on every request (edge grants and revokes) pays for the entries appended since its last read,
@@ -2556,14 +2419,12 @@ export class SessionManager {
 		this.branchCustomEntriesCache.perKey.set(key, { leafId: this.leafId, entries });
 		return entries;
 	}
-
 	private _latestCustomEntryCacheForIndex(): LatestCustomEntryCache {
 		if (this.latestCustomEntryCache?.byId !== this.byId) {
 			this.latestCustomEntryCache = { byId: this.byId, perType: new Map() };
 		}
 		return this.latestCustomEntryCache;
 	}
-
 	/**
 	 * Walk the ancestry from `start` for the newest `customType` entry. When `cached` names a leaf
 	 * that turns out to be an ancestor of `start` (the ordinary append-only case), the walk stops
@@ -2581,7 +2442,6 @@ export class SessionManager {
 		if (cached && stop?.id === cached.leafId) return cached.match;
 		return stop?.type === "custom" ? stop : undefined;
 	}
-
 	/**
 	 * Build the session context (what gets sent to the LLM).
 	 * Uses tree traversal from current leaf.
@@ -2589,7 +2449,6 @@ export class SessionManager {
 	buildSessionContext(): SessionContext {
 		return this.readSessionContext((context) => cloneSessionContext(context));
 	}
-
 	/** Borrow the current append-only projection for a synchronous, read-only traversal. */
 	readSessionContext<Result>(read: (context: Readonly<SessionContext>) => Result): Result {
 		let cached = this.sessionContextCache;
@@ -2602,7 +2461,6 @@ export class SessionManager {
 		}
 		return read(cached.context);
 	}
-
 	/**
 	 * Get session header.
 	 */
@@ -2610,7 +2468,6 @@ export class SessionManager {
 		const h = this.fileEntries.find((e) => e.type === "session");
 		return h ? (h as SessionHeader) : null;
 	}
-
 	/**
 	 * Get all session entries (excludes header). Returns a shallow copy.
 	 * The session is append-only: use appendXXX() to add entries, branch() to
@@ -2619,18 +2476,15 @@ export class SessionManager {
 	getEntries(): SessionEntry[] {
 		return this.entries.slice();
 	}
-
 	/** Entries appended at or after `startIndex`, returned as a defensive shallow slice. */
 	getEntriesSince(startIndex: number): SessionEntry[] {
 		const normalizedStart = Number.isFinite(startIndex) ? Math.max(0, Math.floor(startIndex)) : 0;
 		return this.entries.slice(normalizedStart);
 	}
-
 	/** Return current session entry count without allocating a defensive entries array. */
 	getEntryCount(): number {
 		return this.entries.length;
 	}
-
 	/** User and assistant turns on the session: what a hidden-history placeholder can stand for. */
 	getConversationEntryCount(): number {
 		let count = 0;
@@ -2639,7 +2493,6 @@ export class SessionManager {
 		}
 		return count;
 	}
-
 	/**
 	 * Release own payload properties from one already-persisted message without reopening the
 	 * session. Calling this immediately after append advances the bounded file-location cursor only
@@ -2664,7 +2517,6 @@ export class SessionManager {
 		if (!location) throw new Error(`Persisted session message ${entryId} has no canonical file location.`);
 		for (const property of properties) this._releaseMessageProperty(entry, property, minimumRetainedChars);
 	}
-
 	/**
 	 * Move every newly settled message payload before `endExclusive` to the canonical JSONL file.
 	 *
@@ -2710,7 +2562,6 @@ export class SessionManager {
 		}
 		return endIndex;
 	}
-
 	/**
 	 * The byte offsets of the given entries' canonical JSONL lines, for the lines the file holds at or past `fromOffset` (a line
 	 * boundary). One sequential scan from `fromOffset` to the end of the file, stopping early once every id is found; an id absent
@@ -2735,7 +2586,6 @@ export class SessionManager {
 		}
 		return new Map([...locations].map(([id, location]) => [id, location.offset]));
 	}
-
 	/**
 	 * Read only a bounded UTF-8 prefix of one persisted entry's canonical JSONL record.
 	 * This lets owners classify cold payloads without invoking a disk-backed message getter or
@@ -2750,7 +2600,6 @@ export class SessionManager {
 		if (!location) return undefined;
 		return readSessionFileRangeSync(this.sessionFile, { ...location, length: Math.min(maxBytes, location.length) });
 	}
-
 	/**
 	 * Return recent user-entered prompt text for input recall, oldest entry first, each with the entry that holds it.
 	 * This walks only the active branch and does not build/render full session context.
@@ -2758,7 +2607,6 @@ export class SessionManager {
 	getRecentUserInputHistory(limit = 100): Array<{ entryId: string; text: string }> {
 		return recentSessionUserInputHistory(this.getLeafEntry(), this.byId, limit);
 	}
-
 	/**
 	 * Get the session as a tree structure. Returns a shallow defensive copy of all entries.
 	 * A well-formed session has exactly one root (first entry with parentId === null).
@@ -2768,14 +2616,12 @@ export class SessionManager {
 		const entries = this.getEntries();
 		const nodeMap = new Map<string, SessionTreeNode>();
 		const roots: SessionTreeNode[] = [];
-
 		// Create nodes with resolved labels
 		for (const entry of entries) {
 			const label = this.labelsById.get(entry.id);
 			const labelTimestamp = this.labelTimestampsById.get(entry.id);
 			nodeMap.set(entry.id, { entry, children: [], label, labelTimestamp });
 		}
-
 		// Build tree
 		for (const entry of entries) {
 			const node = nodeMap.get(entry.id)!;
@@ -2791,7 +2637,6 @@ export class SessionManager {
 				}
 			}
 		}
-
 		// Sort children by timestamp (oldest first, newest at bottom)
 		// Use iterative approach to avoid stack overflow on deep trees
 		const stack: SessionTreeNode[] = [...roots];
@@ -2800,10 +2645,8 @@ export class SessionManager {
 			node.children.sort((a, b) => new Date(a.entry.timestamp).getTime() - new Date(b.entry.timestamp).getTime());
 			stack.push(...node.children);
 		}
-
 		return roots;
 	}
-
 	/** Select an existing parent or the root for future appends, preserving existing branches. */
 	branch(branchFromId: string | null): void {
 		this.assertMutationReady();
@@ -2812,12 +2655,10 @@ export class SessionManager {
 		this.leafId = branchFromId;
 		this.lifecycleActiveCache = undefined;
 	}
-
 	/** Select the root so the next append has no parent. */
 	resetLeaf(): void {
 		this.branch(null);
 	}
-
 	/** Branch from an entry or the root and append a summary of the path being left. */
 	branchWithSummary(
 		branchFromId: string | null,
@@ -2848,7 +2689,6 @@ export class SessionManager {
 		this._appendEntries([entry], undefined, signal);
 		return entry.id;
 	}
-
 	/**
 	 * Create an independent session manager containing only the path from root to the specified
 	 * leaf. The source manager is not mutated, so callers can prepare a replacement runtime before
@@ -2862,15 +2702,12 @@ export class SessionManager {
 		if (path.length === 0) {
 			throw new Error(`Entry ${leafId} not found`);
 		}
-
 		// Filter out LabelEntry from path - we'll recreate them from the resolved map
 		const pathWithoutLabels = path.filter((e) => e.type !== "label");
-
 		const newSessionId = createSessionId();
 		const timestamp = new Date().toISOString();
 		const fileTimestamp = timestamp.replace(/[:.]/g, "-");
 		const newSessionFile = join(this.getSessionDir(), `${fileTimestamp}_${newSessionId}.jsonl`);
-
 		const header: SessionHeader = {
 			type: "session",
 			version: CURRENT_SESSION_VERSION,
@@ -2879,7 +2716,6 @@ export class SessionManager {
 			cwd: this.cwd,
 			parentSession: this.persist ? previousSessionFile : undefined,
 		};
-
 		// Collect labels for entries in the path
 		const pathEntryIds = new Set(pathWithoutLabels.map((e) => e.id));
 		const labelsToWrite: Array<{ targetId: string; label: string; timestamp: string }> = [];
@@ -2888,7 +2724,6 @@ export class SessionManager {
 				labelsToWrite.push({ targetId, label, timestamp: this.labelTimestampsById.get(targetId)! });
 			}
 		}
-
 		// Label entries belong to the copied branch, not the source manager.
 		const labelEntries: LabelEntry[] = [];
 		let parentId = pathWithoutLabels[pathWithoutLabels.length - 1]?.id || null;
@@ -2904,7 +2739,6 @@ export class SessionManager {
 			labelEntries.push(labelEntry);
 			parentId = labelEntry.id;
 		}
-
 		const branched = new SessionManager(this.cwd, this.sessionDir, undefined, this.persist, roots);
 		branched.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
 		branched.sessionId = newSessionId;
@@ -2915,7 +2749,6 @@ export class SessionManager {
 			if (pathEntryIds.has(id)) branched.coldPayloadEntryIds.add(id);
 		}
 		branched._buildIndex();
-
 		// Copied owner input and lifecycle evidence retain the same durability rule as an ordinary append.
 		// Empty/non-durable prefixes still defer to _persist(), without a duplicate-header write.
 		if (this.persist && branched.fileEntries.some(requiresSessionFile)) {
@@ -2929,7 +2762,6 @@ export class SessionManager {
 		}
 		return branched;
 	}
-
 	/**
 	 * Create a branch and make it current on this manager.
 	 *
@@ -2962,7 +2794,6 @@ export class SessionManager {
 		this.payloadsHaveStoredIds = branched.payloadsHaveStoredIds;
 		return this.sessionFile;
 	}
-
 	/**
 	 * Create a new session.
 	 * @param cwd Working directory (stored in session header)
@@ -2979,7 +2810,6 @@ export class SessionManager {
 		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd, roots.agentDir);
 		return new SessionManager(cwd, dir, undefined, true, roots, options);
 	}
-
 	/** Materialize only a known never-persisted empty session; callers must validate its independent identity evidence. */
 	static materializeMissingEmptySession(args: {
 		cwd: string;
@@ -3004,7 +2834,6 @@ export class SessionManager {
 		manager.flushBufferedEntries();
 		return manager;
 	}
-
 	/**
 	 * Open a specific session file.
 	 * @param path Path to session file
@@ -3015,7 +2844,6 @@ export class SessionManager {
 	static open(path: string, roots: SessionStorageRoots, sessionDir?: string, cwdOverride?: string): SessionManager {
 		return SessionManager._open(path, roots, sessionDir, cwdOverride, false, false);
 	}
-
 	/**
 	 * Open the session file at `path`, or start session `id` in it when it is missing or empty: the file of a session
 	 * whose owner recorded its id (a bot's pointer). A file that holds another session, or anything but a session, is
@@ -3040,7 +2868,6 @@ export class SessionManager {
 		if (manager.getSessionId() !== id) throw new Error(`Session file ${path} holds another session than ${id}.`);
 		return manager;
 	}
-
 	/**
 	 * Follow a saved conversation without reopening its prefix. A replacement file, changed branch,
 	 * checkpoint or legacy file goes through the complete read-only open and its graph validation.
@@ -3061,7 +2888,6 @@ export class SessionManager {
 		}
 		return SessionManager._open(path, roots(), undefined, undefined, true, false);
 	}
-
 	private _transcriptChange(file: string): "same" | "append" | undefined {
 		const before = this.storageRevision;
 		if (!before || !this.readOnly || this.sessionFile !== file) return undefined;
@@ -3072,12 +2898,10 @@ export class SessionManager {
 			return "append";
 		return undefined;
 	}
-
 	/** The validated header of an unchanged or appended file. A changed file must read its own. */
 	followedHeader(path: string): SessionHeader | null {
 		return this._transcriptChange(resolvePath(path)) ? this.getHeader() : null;
 	}
-
 	private _followTranscriptAppend(file: string, before: Stats): boolean {
 		const loaded = readLinearTranscriptAppend(file, before, this.leafId, this.byId);
 		if (!loaded) return false;
@@ -3097,17 +2921,14 @@ export class SessionManager {
 		this.storageRevision = loaded.revision;
 		return true;
 	}
-
 	/** Inspect existing history without repairing, migrating or creating any file on disk. */
 	static openReadOnly(path: string, roots: SessionStorageRoots): ReadonlySessionManager {
 		return SessionManager._open(path, roots, undefined, undefined, true, false);
 	}
-
 	/** Existing worker histories are canonical; opening them never repairs storage. `roots` name the parent's home. */
 	static openCanonical(path: string, roots: SessionStorageRoots, sessionDir?: string): SessionManager {
 		return SessionManager._open(path, roots, sessionDir, undefined, false, true);
 	}
-
 	private static _open(
 		path: string,
 		roots: SessionStorageRoots,
@@ -3125,7 +2946,6 @@ export class SessionManager {
 		const dir = sessionDir ? normalizePath(sessionDir) : resolve(resolvedPath, "..");
 		return new SessionManager(cwd, dir, resolvedPath, true, roots, starting, readOnly, canonicalOnly);
 	}
-
 	/**
 	 * Continue the most recent session, or create new if none.
 	 * @param cwd Working directory
@@ -3146,7 +2966,6 @@ export class SessionManager {
 		if (mostRecent) return new SessionManager(cwd, resolve(mostRecent, ".."), mostRecent, true, roots);
 		return new SessionManager(cwd, dirs[0], undefined, true, roots);
 	}
-
 	/**
 	 * Create an in-memory session (no file persistence: usesDefaultSessionDir is false). `roots` name where the session's
 	 * orchestration state lives (`ownerSessionStorageRoots(agentDir)` for the owner's).
@@ -3154,7 +2973,6 @@ export class SessionManager {
 	static inMemory(roots: SessionStorageRoots, cwd: string = process.cwd()): SessionManager {
 		return new SessionManager(cwd, "", undefined, false, roots);
 	}
-
 	/**
 	 * Fork a session from another project directory into the current project.
 	 * Creates a new session in the target cwd with the full history from the source session.
@@ -3176,12 +2994,10 @@ export class SessionManager {
 		if (sourceEntries.length === 0) {
 			throw new Error(`Cannot fork: source session file is empty or invalid: ${resolvedSourcePath}`);
 		}
-
 		const sourceHeader = sourceEntries.find((e) => e.type === "session") as SessionHeader | undefined;
 		if (!sourceHeader) {
 			throw new Error(`Cannot fork: source session has no header: ${resolvedSourcePath}`);
 		}
-
 		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(resolvedTargetCwd, roots.agentDir);
 		// Create new session file with new ID but forked content
 		if (options?.id !== undefined) {
@@ -3191,7 +3007,6 @@ export class SessionManager {
 		const timestamp = new Date().toISOString();
 		const fileTimestamp = timestamp.replace(/[:.]/g, "-");
 		const newSessionFile = join(dir, `${fileTimestamp}_${newSessionId}.jsonl`);
-
 		// Write new header pointing to source as parent, with updated cwd
 		const newHeader: SessionHeader = {
 			type: "session",
@@ -3212,10 +3027,8 @@ export class SessionManager {
 				publishSessionFileExclusive(temporary, newSessionFile),
 			);
 		});
-
 		return new SessionManager(resolvedTargetCwd, dir, newSessionFile, true, roots);
 	}
-
 	/**
 	 * List all sessions for a directory.
 	 * @param cwd Working directory (used to compute default session directory)
@@ -3231,7 +3044,6 @@ export class SessionManager {
 	): Promise<SessionInfo[]> {
 		return listCwdSessions(cwd, agentDir, sessionDir, onProgress);
 	}
-
 	/**
 	 * List all sessions across all project directories under the sessions root.
 	 * @param sessionsDir Sessions root dir to scan for per-project subdirectories (e.g. <agentDir>/sessions).

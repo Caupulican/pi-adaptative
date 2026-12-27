@@ -31,7 +31,7 @@ import type { RepairWork } from "./objective-repair-work.ts";
 import type { ObjectiveRoute, ObjectiveTerminalResult } from "./objective-route.ts";
 import type { StallEvaluation } from "./objective-stall-fingerprint.ts";
 
-function artifactUriToPath(uri: string): string | undefined {
+export function artifactUriToPath(uri: string): string | undefined {
 	if (!uri) return undefined;
 	if (uri.startsWith("file:")) {
 		try {
@@ -203,11 +203,13 @@ export class SessionObjectiveRuntime {
 	 * Resolve trusted attempt evidence (`ev.trusted === true`) and artifacts local to the producing
 	 * attempt, namespaced `${attemptId}:${id}` so equal IDs across attempts never collide.
 	 */
-	resolveAttemptEvidence(objectiveId: string): {
+	resolveAttemptEvidence(
+		objectiveId: string,
+		snapshot: TaskRuntimeProjection = this.deps.runtime.getSnapshot(),
+	): {
 		readonly artifacts: readonly DeliveryArtifact[];
 		readonly evidence: readonly EvidenceContract[];
 	} {
-		const snapshot = this.deps.runtime.getSnapshot();
 		const objective = snapshot.objectives[objectiveId];
 		if (!objective) return { artifacts: [], evidence: [] };
 		const artifacts: DeliveryArtifact[] = [];
@@ -267,35 +269,61 @@ export class SessionObjectiveRuntime {
 		return { artifacts, evidence };
 	}
 
-	/** Trusted objective-level and attempt-level acceptance evidence with namespaced attempt IDs. */
-	getAcceptanceEvidence(objectiveId: string): readonly EvidenceContract[] {
-		const objectiveEvidence = this.deps.runtime.getSnapshot().objectives[objectiveId]?.evidence ?? [];
-		return [...objectiveEvidence, ...this.resolveAttemptEvidence(objectiveId).evidence];
-	}
-
-	/** Artifacts the objective's trusted evidence points at, via the artifact store or producing attempts. */
-	getArtifacts(objectiveId: string): readonly DeliveryArtifact[] {
+	private collectCanonicalEvidence(
+		objectiveId: string,
+		snapshot: TaskRuntimeProjection,
+	): {
+		readonly artifacts: readonly DeliveryArtifact[];
+		readonly evidence: readonly EvidenceContract[];
+	} {
 		const store = this.deps.getArtifactStore?.();
-		const evidence = this.deps.runtime.getSnapshot().objectives[objectiveId]?.evidence ?? [];
-		const out: DeliveryArtifact[] = [];
+		const objectiveEvidence = (snapshot.objectives[objectiveId]?.evidence ?? []).filter(
+			(item) => item.trusted === true,
+		);
+		const artifacts: DeliveryArtifact[] = [];
 		const seen = new Set<string>();
-		for (const item of evidence) {
-			if (item.trusted !== true) continue;
+		for (const item of objectiveEvidence) {
 			for (const artifactId of item.artifactIds) {
 				const ref = store?.readRef(artifactId);
 				if (ref?.path) {
-					out.push({ artifactId, path: ref.path, kind: ref.kind ?? item.kind });
+					artifacts.push({ artifactId, path: ref.path, kind: ref.kind ?? item.kind });
 				} else {
-					out.push({ artifactId, path: artifactId, unresolved: true, kind: item.kind });
+					artifacts.push({ artifactId, path: artifactId, unresolved: true, kind: item.kind });
 				}
 				seen.add(artifactId);
 			}
 		}
-		for (const artifact of this.resolveAttemptEvidence(objectiveId).artifacts) {
+		const attempt = this.resolveAttemptEvidence(objectiveId, snapshot);
+		for (const artifact of attempt.artifacts) {
 			if (artifact.artifactId && seen.has(artifact.artifactId)) continue;
-			out.push(artifact);
+			artifacts.push(artifact);
 		}
-		return out;
+		return {
+			artifacts,
+			evidence: [...objectiveEvidence, ...attempt.evidence],
+		};
+	}
+
+	/** Read trusted objective and attempt evidence plus resolved artifacts from a single runtime snapshot. */
+	getCanonicalEvidenceSnapshot(objectiveId: string): {
+		readonly artifacts: readonly DeliveryArtifact[];
+		readonly evidence: readonly EvidenceContract[];
+	} {
+		return this.collectCanonicalEvidence(objectiveId, this.deps.runtime.getSnapshot());
+	}
+
+	/** Trusted objective-level and attempt-level acceptance evidence with namespaced attempt IDs. */
+	getAcceptanceEvidence(objectiveId: string): readonly EvidenceContract[] {
+		const snapshot = this.deps.runtime.getSnapshot();
+		const objectiveEvidence = (snapshot.objectives[objectiveId]?.evidence ?? []).filter(
+			(item) => item.trusted === true,
+		);
+		return [...objectiveEvidence, ...this.resolveAttemptEvidence(objectiveId, snapshot).evidence];
+	}
+
+	/** Artifacts the objective's trusted evidence points at, via the artifact store or producing attempts. */
+	getArtifacts(objectiveId: string): readonly DeliveryArtifact[] {
+		return this.collectCanonicalEvidence(objectiveId, this.deps.runtime.getSnapshot()).artifacts;
 	}
 
 	/** What still stands between the objective and a clean completion: its open verifications. */

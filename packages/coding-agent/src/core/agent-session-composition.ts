@@ -9,7 +9,6 @@ import type { SemanticDecisionEngine } from "../kernel/decision/engine.ts";
 import { noulProbability } from "../kernel/decision/noul.ts";
 import { createDecisionProgram } from "../kernel/decision/program.ts";
 import type { OwnerInputLedger } from "../kernel/owner-input-ledger.ts";
-import { findRepositoryGitDirectory } from "../kernel/path-scope.ts";
 import { projectToolsForProvider } from "../kernel/provider-tool-projection.ts";
 import { classifyFailure } from "../kernel/reliability/classifier.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
@@ -17,6 +16,7 @@ import { runOrQueueCustomEntry } from "../kernel/session-mutation-queue.ts";
 import type { SessionWorkState } from "../kernel/session-work-state.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import { normalizeSlashes, pathContains } from "../kernel/utils/paths.ts";
+import { canonicalizePath } from "../utils/paths.ts";
 import { ExternalCapabilityAcquisitionGate } from "./acquisition/external-capability-acquisition-gate.ts";
 import type { AdaptiveCapabilityController } from "./adaptive/adaptive-capability-controller.ts";
 import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readiness.ts";
@@ -84,7 +84,7 @@ import type { AccountModelCatalog } from "./model-router/account-models.ts";
 import type { ModelRouterController } from "./model-router-controller.ts";
 import type { ModelRegistry } from "./models/model-registry.ts";
 import { assertCurrentGoalObjective } from "./objective-execution/current-objective-execution.ts";
-import { createRepoGitDelivery } from "./objective-execution/delivery-proof.ts";
+import { createRepoGitDelivery, resolvePhysicalDeliveryRoot } from "./objective-execution/delivery-proof.ts";
 import type {
 	ExecutionLoopMode,
 	ObjectiveExecutionController,
@@ -432,7 +432,7 @@ export interface SessionAdaptiveRuntimeAttachDeps {
 function translateObservedPath(absCwd: string, rawRoot: string | undefined, filePath: string): string {
 	const canon = (p: string) => {
 		try {
-			return realpathSync(p);
+			return realpathSync.native(p);
 		} catch {
 			return resolve(p);
 		}
@@ -547,7 +547,7 @@ export function attachSessionAdaptiveRuntime(
 			consumeControlDirective: (directive) => controller().consumeControlDirective(directive),
 			noteControlDirective: (directive) => controller().noteControlDirective(directive),
 		};
-		const deliveryRoot = findRepositoryGitDirectory(deps.cwd, "readable")?.root ?? deps.cwd;
+		const deliveryRoot = resolvePhysicalDeliveryRoot(deps.cwd).root;
 		stack.objectiveController.bindSessionExecutors({
 			rootExecutor: deps.goals.objectiveRootExecutor(),
 			reviewCorrectedOutcome: async (id, signal) => {
@@ -638,8 +638,16 @@ export function attachSessionAdaptiveRuntime(
 				const blockReason = deps.repositoryObserver.deliveryBlockReason(objectiveId);
 				const hasKnownObservedPaths = observed.some((s) => s.observedMutation && s.changedPaths.length > 0);
 				const expandedComplete = Boolean(scopesToExpand.length > 0 && diff && !diff.diagnostic);
+				const recoveredRoots = expandedComplete
+					? new Set(
+							scopesToExpand
+								.map((s) => s.repositoryRoot)
+								.filter((root): root is string => Boolean(root) && root !== "unknown")
+								.map((root) => canonicalizePath(resolve(root))),
+						)
+					: undefined;
 				const hasObserverGap = deps.repositoryObserver.hasCoverageGap
-					? deps.repositoryObserver.hasCoverageGap(objectiveId)
+					? deps.repositoryObserver.hasCoverageGap(objectiveId, recoveredRoots ? { recoveredRoots } : undefined)
 					: blockReason !== undefined && blockReason !== "shell_mutation_unattributed";
 				const hasLedgerIncomplete = deps.mutationLedger.hasIncompleteDigest?.(objectiveId) === true;
 				const hasDriftWithoutExpansion = blockReason === "ownership_drift" && !expandedComplete;

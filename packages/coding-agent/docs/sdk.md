@@ -161,15 +161,18 @@ import {
 const createRuntime: CreateAgentSessionRuntimeFactory = async ({ cwd, agentDir, sessionStartEvent }) => {
   const services = await createAgentSessionServices({ cwd, agentDir });
   return prepareAgentSessionRuntime({
-    activate: async (sessionManager) => ({
-      ...(await createAgentSessionFromServices({
+    activate: async (sessionManager) => {
+      const activated = await createAgentSessionFromServices({
         services,
         sessionManager,
         sessionStartEvent,
-      })),
-      services,
-      diagnostics: services.diagnostics,
-    }),
+      });
+      return {
+        ...activated,
+        services,
+        diagnostics: [...services.diagnostics, ...(activated.diagnostics ?? [])],
+      };
+    },
     dispose: () => services.resourceLoader.dispose?.(),
   });
 };
@@ -536,14 +539,14 @@ Use a `ResourceLoader` to override the system prompt. `DefaultResourceLoader` re
 ```typescript
 import {
   createAgentSession,
+  createAgentSessionServices,
   DefaultResourceLoader,
   getAgentDir,
-  SettingsManager,
 } from "@caupulican/pi-adaptative";
 
 const cwd = process.cwd();
 const agentDir = getAgentDir();
-const settingsManager = SettingsManager.create(cwd, agentDir);
+const { settingsManager } = await createAgentSessionServices({ cwd, agentDir });
 
 const loader = new DefaultResourceLoader({
   cwd,
@@ -660,14 +663,14 @@ Extensions are loaded by the `ResourceLoader`. `DefaultResourceLoader` discovers
 ```typescript
 import {
   createAgentSession,
+  createAgentSessionServices,
   DefaultResourceLoader,
   getAgentDir,
-  SettingsManager,
 } from "@caupulican/pi-adaptative";
 
 const cwd = process.cwd();
 const agentDir = getAgentDir();
-const settingsManager = SettingsManager.create(cwd, agentDir);
+const { settingsManager } = await createAgentSessionServices({ cwd, agentDir });
 
 const loader = new DefaultResourceLoader({
   cwd,
@@ -698,15 +701,15 @@ Extensions can register tools, subscribe to events, add commands, and more. See 
 
 ```typescript
 import {
+  createAgentSessionServices,
   createEventBus,
   DefaultResourceLoader,
   getAgentDir,
-  SettingsManager,
 } from "@caupulican/pi-adaptative";
 
 const cwd = process.cwd();
 const agentDir = getAgentDir();
-const settingsManager = SettingsManager.create(cwd, agentDir);
+const { settingsManager } = await createAgentSessionServices({ cwd, agentDir });
 const eventBus = createEventBus();
 const loader = new DefaultResourceLoader({
   cwd,
@@ -726,22 +729,32 @@ eventBus.on("my-extension:status", (data) => console.log(data));
 ```typescript
 import {
   createAgentSession,
+  createSyntheticSourceInfo,
   DefaultResourceLoader,
   getAgentDir,
+  ProjectTrustStore,
+  readGlobalProjectTrustDefault,
+  resolveProjectTrust,
   SettingsManager,
   type Skill,
 } from "@caupulican/pi-adaptative";
 
 const cwd = process.cwd();
 const agentDir = getAgentDir();
-const settingsManager = SettingsManager.create(cwd, agentDir);
+const projectTrusted = resolveProjectTrust(
+  cwd,
+  new ProjectTrustStore(agentDir, { readOnly: true }),
+  readGlobalProjectTrustDefault(agentDir),
+);
+const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted });
 
 const customSkill: Skill = {
   name: "my-skill",
   description: "Custom instructions",
   filePath: "/path/to/SKILL.md",
   baseDir: "/path/to",
-  source: "custom",
+  sourceInfo: createSyntheticSourceInfo("/path/to/SKILL.md", { source: "custom" }),
+  disableModelInvocation: false,
 };
 
 const loader = new DefaultResourceLoader({
@@ -778,14 +791,14 @@ Already-materialized caller data remains distinct: literal `systemPrompt`/`appen
 ```typescript
 import {
   createAgentSession,
+  createAgentSessionServices,
   DefaultResourceLoader,
   getAgentDir,
-  SettingsManager,
 } from "@caupulican/pi-adaptative";
 
 const cwd = process.cwd();
 const agentDir = getAgentDir();
-const settingsManager = SettingsManager.create(cwd, agentDir);
+const { settingsManager } = await createAgentSessionServices({ cwd, agentDir });
 
 const loader = new DefaultResourceLoader({
   cwd,
@@ -815,21 +828,31 @@ const { session } = await createAgentSession({
 ```typescript
 import {
   createAgentSession,
+  createSyntheticSourceInfo,
   DefaultResourceLoader,
   getAgentDir,
   type PromptTemplate,
+  ProjectTrustStore,
+  readGlobalProjectTrustDefault,
+  resolveProjectTrust,
   SettingsManager,
 } from "@caupulican/pi-adaptative";
 
 const cwd = process.cwd();
 const agentDir = getAgentDir();
-const settingsManager = SettingsManager.create(cwd, agentDir);
+const projectTrusted = resolveProjectTrust(
+  cwd,
+  new ProjectTrustStore(agentDir, { readOnly: true }),
+  readGlobalProjectTrustDefault(agentDir),
+);
+const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted });
 
 const customCommand: PromptTemplate = {
   name: "deploy",
   description: "Deploy the application",
-  source: "(custom)",
   content: "# Deploy\n\n1. Build\n2. Test\n3. Deploy",
+  sourceInfo: createSyntheticSourceInfo("/virtual/deploy.md", { source: "custom" }),
+  filePath: "/virtual/deploy.md",
 };
 
 const loader = new DefaultResourceLoader({
@@ -932,15 +955,18 @@ const allSessions = await SessionManager.listAll(join(getAgentDir(), "sessions")
 const createRuntime: CreateAgentSessionRuntimeFactory = async ({ cwd, agentDir, sessionStartEvent }) => {
   const services = await createAgentSessionServices({ cwd, agentDir });
   return prepareAgentSessionRuntime({
-    activate: async (sessionManager) => ({
-      ...(await createAgentSessionFromServices({
+    activate: async (sessionManager) => {
+      const activated = await createAgentSessionFromServices({
         services,
         sessionManager,
         sessionStartEvent,
-      })),
-      services,
-      diagnostics: services.diagnostics,
-    }),
+      });
+      return {
+        ...activated,
+        services,
+        diagnostics: [...services.diagnostics, ...(activated.diagnostics ?? [])],
+      };
+    },
     dispose: () => services.resourceLoader.dispose?.(),
   });
 };
@@ -1002,13 +1028,21 @@ sm.createBranchedSession(leafId);       // Extract path to new file
 ```typescript
 import { createAgentSession, SettingsManager, ownerSessionStorageRoots, getAgentDir, SessionManager } from "@caupulican/pi-adaptative";
 
-// Default: loads from files (global + project merged)
+// Default: prefer createAgentSessionServices() to resolve project trust automatically,
+// or resolve trust explicitly before calling SettingsManager.create().
+const cwd = process.cwd();
+const agentDir = getAgentDir();
+const projectTrusted = resolveProjectTrust(
+  cwd,
+  new ProjectTrustStore(agentDir, { readOnly: true }),
+  readGlobalProjectTrustDefault(agentDir),
+);
 const { session } = await createAgentSession({
-  settingsManager: SettingsManager.create(),
+  settingsManager: SettingsManager.create(cwd, agentDir, { projectTrusted }),
 });
 
 // With overrides
-const settingsManager = SettingsManager.create();
+const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted });
 settingsManager.applyOverrides({
   compaction: { enabled: false },
   retry: { enabled: true, maxRetries: 5 },
@@ -1022,13 +1056,20 @@ const { session } = await createAgentSession({
 });
 
 // Custom directories
+const customCwd = "/custom/cwd";
+const customAgentDir = "/custom/agent";
+const customTrusted = resolveProjectTrust(
+  customCwd,
+  new ProjectTrustStore(customAgentDir, { readOnly: true }),
+  readGlobalProjectTrustDefault(customAgentDir),
+);
 const { session } = await createAgentSession({
-  settingsManager: SettingsManager.create("/custom/cwd", "/custom/agent"),
+  settingsManager: SettingsManager.create(customCwd, customAgentDir, { projectTrusted: customTrusted }),
 });
 ```
 
 **Static factories:**
-- `SettingsManager.create(cwd?, agentDir?)` - Load from files
+- `SettingsManager.create(cwd?, agentDir?, options?)` - Load from files (pass `{ projectTrusted }` resolved via `resolveProjectTrust`, or prefer `createAgentSessionServices({ cwd, agentDir })`)
 - `SettingsManager.inMemory(settings?)` - No file I/O
 
 **Project-specific settings:**
@@ -1050,8 +1091,8 @@ Project overrides global. Nested objects merge keys. Setters modify global setti
 
 ### Project Trust and Adaptive Runtime Overrides
 
-- **`projectTrusted`:** Both `CreateAgentSessionOptions` and `CreateAgentSessionServicesOptions` accept `projectTrusted?: boolean` to control whether project-local settings, instructions, and extensions are trusted when `settingsManager` is omitted. When unset, it resolves via `resolveProjectTrust(cwd, new ProjectTrustStore(agentDir, { readOnly: true }), readGlobalProjectTrustDefault(agentDir))`.
-- **`runtimeUpdateController` and Phase B override preservation:** When `steeringPlane` or `systemOneController` is active, Phase B late binding runs using `options.runtimeUpdateController ?? session.runtimeUpdates` and preserves caller-supplied `options.adaptiveReadiness` and `options.objectiveExecutionController` overrides when calling `session.attachAdaptiveRuntime(...)`.
+- **`projectTrusted`:** Both `CreateAgentSessionOptions` and `CreateAgentSessionServicesOptions` accept `projectTrusted?: boolean` to control whether project-local settings, instructions, and extensions are trusted when `settingsManager` is omitted (prefer `createAgentSessionServices({ cwd, agentDir, projectTrusted })` over calling `SettingsManager.create()` directly without resolving trust). When unset, it resolves via `resolveProjectTrust(cwd, new ProjectTrustStore(agentDir, { readOnly: true }), readGlobalProjectTrustDefault(agentDir))`.
+- **`runtimeUpdateController` and Phase B override preservation:** `options.runtimeUpdateController` is passed into Phase B adaptive runtime binding (and exposed on `session.runtimeUpdates` when wired by the session constructor); caller-supplied `options.adaptiveReadiness` and `options.objectiveExecutionController` overrides are preserved when calling `session.attachAdaptiveRuntime(...)`.
 
 ## ResourceLoader
 
@@ -1061,13 +1102,22 @@ Use `DefaultResourceLoader` to discover extensions, skills, prompts, themes, and
 import {
   DefaultResourceLoader,
   getAgentDir,
+  ProjectTrustStore,
+  readGlobalProjectTrustDefault,
+  resolveProjectTrust,
   SettingsManager,
 } from "@caupulican/pi-adaptative";
 
+const agentDir = getAgentDir();
+const projectTrusted = resolveProjectTrust(
+  cwd,
+  new ProjectTrustStore(agentDir, { readOnly: true }),
+  readGlobalProjectTrustDefault(agentDir),
+);
 const loader = new DefaultResourceLoader({
   cwd,
-  agentDir: getAgentDir(),
-  settingsManager: SettingsManager.create(cwd, getAgentDir()),
+  agentDir,
+  settingsManager: SettingsManager.create(cwd, agentDir, { projectTrusted }),
 });
 await loader.reload();
 
@@ -1216,15 +1266,18 @@ import {
 const createRuntime: CreateAgentSessionRuntimeFactory = async ({ cwd, agentDir, sessionStartEvent }) => {
   const services = await createAgentSessionServices({ cwd, agentDir });
   return prepareAgentSessionRuntime({
-    activate: async (sessionManager) => ({
-      ...(await createAgentSessionFromServices({
+    activate: async (sessionManager) => {
+      const activated = await createAgentSessionFromServices({
         services,
         sessionManager,
         sessionStartEvent,
-      })),
-      services,
-      diagnostics: services.diagnostics,
-    }),
+      });
+      return {
+        ...activated,
+        services,
+        diagnostics: [...services.diagnostics, ...(activated.diagnostics ?? [])],
+      };
+    },
     dispose: () => services.resourceLoader.dispose?.(),
   });
 };
@@ -1265,15 +1318,18 @@ import {
 const createRuntime: CreateAgentSessionRuntimeFactory = async ({ cwd, agentDir, sessionStartEvent }) => {
   const services = await createAgentSessionServices({ cwd, agentDir });
   return prepareAgentSessionRuntime({
-    activate: async (sessionManager) => ({
-      ...(await createAgentSessionFromServices({
+    activate: async (sessionManager) => {
+      const activated = await createAgentSessionFromServices({
         services,
         sessionManager,
         sessionStartEvent,
-      })),
-      services,
-      diagnostics: services.diagnostics,
-    }),
+      });
+      return {
+        ...activated,
+        services,
+        diagnostics: [...services.diagnostics, ...(activated.diagnostics ?? [])],
+      };
+    },
     dispose: () => services.resourceLoader.dispose?.(),
   });
 };
@@ -1311,15 +1367,18 @@ import {
 const createRuntime: CreateAgentSessionRuntimeFactory = async ({ cwd, agentDir, sessionStartEvent }) => {
   const services = await createAgentSessionServices({ cwd, agentDir });
   return prepareAgentSessionRuntime({
-    activate: async (sessionManager) => ({
-      ...(await createAgentSessionFromServices({
+    activate: async (sessionManager) => {
+      const activated = await createAgentSessionFromServices({
         services,
         sessionManager,
         sessionStartEvent,
-      })),
-      services,
-      diagnostics: services.diagnostics,
-    }),
+      });
+      return {
+        ...activated,
+        services,
+        diagnostics: [...services.diagnostics, ...(activated.diagnostics ?? [])],
+      };
+    },
     dispose: () => services.resourceLoader.dispose?.(),
   });
 };

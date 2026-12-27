@@ -48,7 +48,13 @@ import { registerAgentSessionFactory } from "./execution/runtime-ports.ts";
 import { PeerReviewJournal } from "./expert-routing/peer-review-journal.ts";
 import { isExtensionAllowedAtRuntime } from "./extension-import-authority.ts";
 import { applyPendingProviders } from "./extensions/factory-runtime.ts";
-import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
+import type {
+	ExtensionRunner,
+	ExtensionRuntime,
+	LoadExtensionsResult,
+	SessionStartEvent,
+	ToolDefinition,
+} from "./extensions/index.ts";
 import type { MachineReader } from "./fleet/capacity/machine-room.ts";
 import type { WorkerTerminalDeliveryInterposer } from "./foreground-terminal-handoff-controller.ts";
 import { ObjectivePrimaryBindingError } from "./goals/goal-session-controller.ts";
@@ -58,7 +64,7 @@ import { accountModelCatalogOf } from "./model-router/account-models.ts";
 import { ModelAdaptationStore } from "./models/adaptation-store.ts";
 import { FitnessStore } from "./models/fitness-store.ts";
 import { ModelRegistry } from "./models/model-registry.ts";
-import { requestAuthOrThrow } from "./models/model-registry-contract.ts";
+import { type ModelRegistryReloadSnapshot, requestAuthOrThrow } from "./models/model-registry-contract.ts";
 import { findInitialModel, resolveProfileModelSettings, resolveSavedModel } from "./models/model-resolver.ts";
 import { materializeRequestAuth } from "./models/request-auth.ts";
 import type { InitialRouterPool } from "./models/session-model-scope.ts";
@@ -377,6 +383,11 @@ export async function openAgentSession(
 	let resourceLoader = options.resourceLoader;
 	let ownedResourceLoader: DefaultResourceLoader | undefined;
 	let sessionConstructed = false;
+	let mutatedRegistry = false;
+	let registrySnapshot: ModelRegistryReloadSnapshot | undefined;
+	let extRuntime: ExtensionRuntime | undefined;
+	let savedPending: ExtensionRuntime["pendingProviderRegistrations"] | undefined;
+	let savedOwned: ExtensionRuntime["providerRegistrations"] | undefined;
 	// Use provided or create AuthStorage and ModelRegistry
 	const authStorage = options.authStorage ?? AuthStorage.create(configFile(agentDir, "auth.json"));
 	const modelRegistry =
@@ -408,6 +419,10 @@ export async function openAgentSession(
 	let bundleTransferred = false;
 	try {
 		const loadResources = !resourceLoader || needsProfileReload;
+		const previousProviderNames =
+			options.resourceLoader && needsProfileReload
+				? [...(resourceLoader?.getExtensions()?.runtime?.providerRegistrations?.keys() ?? [])]
+				: [];
 		if (!resourceLoader) {
 			ownedResourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });
 			resourceLoader = ownedResourceLoader;
@@ -416,10 +431,21 @@ export async function openAgentSession(
 			await resourceLoader.reload();
 			time("resourceLoader.reload");
 		}
+		activationSignal?.throwIfAborted();
 		const initialExtensionsResult = resourceLoader.getExtensions();
-		if (initialExtensionsResult?.runtime?.pendingProviderRegistrations?.length) {
+		const runtime = initialExtensionsResult?.runtime;
+		if (runtime && (previousProviderNames.length > 0 || runtime.pendingProviderRegistrations.length > 0)) {
+			extRuntime = runtime;
+			registrySnapshot =
+				typeof modelRegistry.createReloadSnapshot === "function" ? modelRegistry.createReloadSnapshot() : undefined;
+			savedPending = [...runtime.pendingProviderRegistrations];
+			savedOwned = new Map(runtime.providerRegistrations);
+			mutatedRegistry = true;
+			if (previousProviderNames.length > 0 && typeof modelRegistry.unregisterProviders === "function") {
+				modelRegistry.unregisterProviders(previousProviderNames);
+			}
 			applyPendingProviders(
-				initialExtensionsResult.runtime,
+				runtime,
 				initialExtensionsResult.extensions.filter((extension) =>
 					isExtensionAllowedAtRuntime(settingsManager, extension),
 				),
@@ -836,6 +862,7 @@ export async function openAgentSession(
 				adaptiveReadiness:
 					adaptiveReadiness ??
 					(steeringPlane || systemOneController ? new AdaptiveRuntimeReadiness({ isUnbound: true }) : undefined),
+				runtimeUpdateController: options.runtimeUpdateController,
 			});
 			constructed = session;
 			sessionConstructed = true;
@@ -925,6 +952,8 @@ export async function openAgentSession(
 					getSelectionJudge: () =>
 						settingsManager.getModelRouterSettings().enabled ? session.systemOneController : undefined,
 					objectiveRuntime,
+					objectiveController: options.objectiveExecutionController,
+					readiness: options.adaptiveReadiness,
 					loopMode: executionLoopMode,
 					completionProfile: resolveEffectiveCompletionProfile({
 						requestedProfile: systemOneSettings.completionProfile,
@@ -970,13 +999,7 @@ export async function openAgentSession(
 					},
 				});
 
-				session.attachAdaptiveRuntime({
-					...stack,
-					...(options.adaptiveReadiness ? { readiness: options.adaptiveReadiness } : {}),
-					...(options.objectiveExecutionController
-						? { objectiveController: options.objectiveExecutionController }
-						: {}),
-				});
+				session.attachAdaptiveRuntime(stack);
 			}
 			if (systemOneController) {
 				systemOneController.setTruthSource(
@@ -1086,12 +1109,35 @@ export async function openAgentSession(
 	} catch (error) {
 		const failures: unknown[] = [error];
 		let resourceDisposeFailed = false;
-		if (!sessionConstructed && ownedResourceLoader) {
-			try {
-				await ownedResourceLoader.dispose();
-			} catch (disposeError) {
-				resourceDisposeFailed = true;
-				failures.push(disposeError);
+		let rollbackFailed = false;
+		if (!sessionConstructed) {
+			if (mutatedRegistry && registrySnapshot && typeof modelRegistry.restoreReloadSnapshot === "function") {
+				try {
+					modelRegistry.restoreReloadSnapshot(registrySnapshot);
+				} catch (rollbackError) {
+					rollbackFailed = true;
+					failures.push(rollbackError);
+				}
+			}
+			if (!ownedResourceLoader && extRuntime && savedPending && savedOwned) {
+				try {
+					extRuntime.pendingProviderRegistrations = savedPending;
+					extRuntime.providerRegistrations.clear();
+					for (const [name, registration] of savedOwned) {
+						extRuntime.providerRegistrations.set(name, registration);
+					}
+				} catch (rollbackError) {
+					rollbackFailed = true;
+					failures.push(rollbackError);
+				}
+			}
+			if (ownedResourceLoader) {
+				try {
+					await ownedResourceLoader.dispose();
+				} catch (disposeError) {
+					resourceDisposeFailed = true;
+					failures.push(disposeError);
+				}
 			}
 		}
 		if (!bundleTransferred) {
@@ -1106,7 +1152,9 @@ export async function openAgentSession(
 				failures,
 				resourceDisposeFailed
 					? "Session creation and cleanup failed."
-					: "Session creation and bundle lease release failed.",
+					: rollbackFailed
+						? "Session creation and provider rollback failed."
+						: "Session creation and bundle lease release failed.",
 			);
 		}
 		throw error;

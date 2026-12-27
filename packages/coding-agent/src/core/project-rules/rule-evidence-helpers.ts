@@ -46,7 +46,7 @@ function skipWsAndComments(s: string, i: number): number {
 	}
 	return i;
 }
-const REGEX_PREFIX_PUNCT = "=,;:!&|?{}~+-*%^<>";
+const REGEX_PREFIX_PUNCT = "=,;:!&|?{}~+-*%^<>[";
 const MAX_TEMPLATE_DEPTH = 32;
 const URL_CRED_RE = /https?:\/\/([^\s/:@]+):([^\s/@]+)@/gi;
 const PEM_BEGIN_RE = /-----BEGIN [A-Z ]*PRIVATE KEY-----/g;
@@ -340,24 +340,28 @@ export function scanTemplateCredentials(src: string): RuleFileScanResult {
 	for (const frame of stack) {
 		if (checkTemplateFragment(frame.chunks.join(""), tplSlot)) return "match";
 	}
-	return "clean";
+	return stack.length > 1 ? "unavailable" : "clean";
 }
 
 export type BuiltinCheck = readonly [string, (f: string, c: string) => boolean | RuleFileScanResult, string, string];
-export const BUILTIN_FILE_CHECKS: readonly BuiltinCheck[] = [
-	[
-		"inline import",
-		(_f, c) => detectDynamicImportCall(c),
-		"Inline dynamic import detected",
-		"Move import to top-level import statement",
-	],
-	[
-		"hardcode key",
-		(_f, c) => scanTemplateCredentials(c),
-		"Potential hardcoded secret detected",
-		"Move credentials to environment variables or a secret store",
-	],
-];
+export const BUILTIN_FILE_CHECKS: readonly BuiltinCheck[] = Object.freeze(
+	(
+		[
+			[
+				"inline import",
+				(_f, c) => detectDynamicImportCall(c),
+				"Inline dynamic import detected",
+				"Move import to top-level import statement",
+			],
+			[
+				"hardcode key",
+				(_f, c) => scanTemplateCredentials(c),
+				"Potential hardcoded secret detected",
+				"Move credentials to environment variables or a secret store",
+			],
+		] satisfies readonly BuiltinCheck[]
+	).map((entry) => Object.freeze(entry)),
+);
 
 export function splitScopeGlobs(raw: string): string[] | undefined {
 	let brace = 0,
@@ -573,6 +577,25 @@ export const filterDiffForScope = (
 	return matching.map((s) => s.lines.join("\n")).join("\n");
 };
 
+const YAML_HEADER_LINE_RE = /^(?:[ \t]*(?:#|-|\?|[\]{},:]|"|')|[ \t]+|["']?[A-Za-z0-9_.-]+["']?[ \t]*:)/;
+const UNTERMINATED_SCOPE_KEY_RE = /(?:^|[{,\s])["']?(?:paths|globs)["']?[ \t]*:/im;
+
+function unterminatedHeaderSlice(body: string): string {
+	const lines = body.slice(0, 8192).split("\n");
+	const limit = Math.min(lines.length, 256);
+	let sawBlank = false;
+	const kept: string[] = [];
+	for (let i = 0; i < limit; i++) {
+		const line = lines[i]!;
+		if (/^[ \t]*(?:```|~~~)/.test(line)) break;
+		const isBlank = line.trim().length === 0;
+		if (sawBlank && !isBlank && !/^[ \t]/.test(line) && !YAML_HEADER_LINE_RE.test(line)) break;
+		sawBlank = isBlank;
+		kept.push(line);
+	}
+	return kept.join("\n");
+}
+
 export function splitRuleFrontmatter(text: string): {
 	fileScope: string[];
 	scanText: string;
@@ -586,7 +609,7 @@ export function splitRuleFrontmatter(text: string): {
 	const endIdx = normalized.indexOf("\n---", 3),
 		afterEnd = endIdx === -1 ? -1 : normalized.indexOf("\n", endIdx + 4);
 	if (endIdx === -1 || normalized.slice(endIdx + 4, afterEnd === -1 ? normalized.length : afterEnd).trim()) {
-		if (/^[ \t]*["']?(?:paths|globs)["']?[ \t]*:/im.test(normalized.slice(4))) return invalid;
+		if (UNTERMINATED_SCOPE_KEY_RE.test(unterminatedHeaderSlice(normalized.slice(4)))) return invalid;
 		return { fileScope, scanText: normalized, lineOffset: 0 };
 	}
 	try {
@@ -727,7 +750,15 @@ export function scopeChangeEvidence(
 	cwd?: string,
 	ctx?: ScopeEvidenceCtx,
 ): { value: unknown; unpartitionable?: boolean } {
-	if (canonicalizeScope(scope)[0] === "**/*") return { value: change };
+	const deletedScoped = ctx?.deletedFiles
+		? scopedFiles.filter((f) => ctx.deletedFiles!.has(f) && !ctx.missingFiles?.has(f))
+		: [];
+	if (canonicalizeScope(scope)[0] === "**/*") {
+		if (deletedScoped.length === 0) return { value: change };
+		return change && typeof change === "object" && !Array.isArray(change)
+			? { value: { ...change, deletedFiles: deletedScoped } }
+			: { value: { patch: change, deletedFiles: deletedScoped } };
+	}
 	const out: Record<string, unknown> = { scope, changedFiles: scopedFiles };
 	const unpart = { value: undefined, unpartitionable: true };
 	const rel = (p: string) => toProjectRelativePath(p, cwd);
@@ -753,15 +784,23 @@ export function scopeChangeEvidence(
 	const parseDiff = (raw: string) =>
 		raw === ctx?.diffContent && ctx?.parsedDiff ? ctx.parsedDiff : splitUnifiedDiffSections(raw, cwd);
 	const missingScoped = ctx?.missingFiles ? scopedFiles.filter((f) => ctx.missingFiles!.has(f)) : [];
-	const deletedScoped = ctx?.deletedFiles
-		? scopedFiles.filter((f) => ctx.deletedFiles!.has(f) && !ctx.missingFiles?.has(f))
-		: [];
-	const coverDiff = (covered: Set<string>, secs?: readonly DiffSection[]) => {
+	const coverDiff = (
+		covered: Set<string>,
+		secs?: readonly DiffSection[],
+		origSecs: readonly DiffSection[] | undefined = secs,
+	) => {
 		if (!secs?.length || secs.some((s) => s.invalid)) return;
 		if (secs.some((s) => s.path)) {
-			for (const s of secs) if (s.path && s.complete) covered.add(s.path);
+			const origCount = new Map<string, number>();
+			for (const s of origSecs ?? secs) if (s.path) origCount.set(s.path, (origCount.get(s.path) ?? 0) + 1);
+			const deliveredCount = new Map<string, number>();
+			for (const s of secs)
+				if (s.path && s.complete) deliveredCount.set(s.path, (deliveredCount.get(s.path) ?? 0) + 1);
+			for (const [p, count] of deliveredCount) {
+				if (count > 0 && count === origCount.get(p)) covered.add(p);
+			}
 		} else if (allFiles.length === 1 && secs.every((s) => s.complete)) {
-			covered.add(allFiles[0]!);
+			if (!origSecs || secs.length === origSecs.length) covered.add(allFiles[0]!);
 		}
 	};
 	const missingBlocked = (secs?: readonly DiffSection[]) =>
@@ -791,7 +830,7 @@ export function scopeChangeEvidence(
 		const bPatch = boundedChange(patch, {}, false);
 		const deliveredPatchSecs = bPatch.truncated ? deliveredCompleteSections(secs, bPatch.patch ?? "", cwd) : secs;
 		const covered = new Set<string>(deletedScoped);
-		coverDiff(covered, deliveredPatchSecs);
+		coverDiff(covered, deliveredPatchSecs, secs);
 		if (deletedScoped.length) out.deletedFiles = deletedScoped;
 		if (bPatch.truncated && !hasAllScoped(covered)) return fallbackContents(true);
 		return missingBlocked(deliveredPatchSecs) || !hasAllScoped(covered) ? unpart : { value: { ...out, ...bPatch } };
@@ -915,7 +954,7 @@ export function scopeChangeEvidence(
 	markCovered(out.createdFiles, covered);
 	if (out.fileContents && typeof out.fileContents === "object")
 		for (const k of Object.keys(out.fileContents as Record<string, unknown>)) covered.add(rel(k));
-	if (typeof out.patch === "string") coverDiff(covered, deliveredPatchSecs);
+	if (typeof out.patch === "string") coverDiff(covered, deliveredPatchSecs, patchSecs);
 	markCovered(out.acceptanceEvidence, covered);
 	if (Array.isArray(out.verificationMatrix)) markCovered(out.verificationMatrix, covered);
 	if (patchClipped && !hasAllScoped(covered) && nonEmpty(scopedContents)) {

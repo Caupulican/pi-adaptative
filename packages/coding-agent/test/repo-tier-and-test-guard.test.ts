@@ -1057,6 +1057,8 @@ describe("repo-tier base-directory rules and owner grants", () => {
 					`cd -P ${repoLink.replace(/\\/g, "/")}/.. && rm foo`,
 					`cd -P ${repoLink.replace(/\\/g, "/")} && cd -P .. && rm foo`,
 					`cd -L -P ${repoLink.replace(/\\/g, "/")}/.. && rm foo`,
+					`set -P && cd ${repoLink.replace(/\\/g, "/")}/.. && rm foo`,
+					`CDPATH=${extSub.replace(/\\/g, "/")} cd sub && rm foo`,
 					`find -L ${repoLink.replace(/\\/g, "/")} -delete`,
 					`find ${repoLink.replace(/\\/g, "/")}/ -delete`,
 				]) {
@@ -1066,6 +1068,10 @@ describe("repo-tier base-directory rules and owner grants", () => {
 					).toContain("destructive.fs");
 				}
 				expect(classify(`cd -P -L ${repoLink.replace(/\\/g, "/")}/.. && rm foo`, repoCwd)).toEqual([]);
+				expect(classify(`set -P && cd -L ${repoLink.replace(/\\/g, "/")}/.. && rm foo`, repoCwd)).toEqual([]);
+				expect(classify(`set -P && set +P && cd ${repoLink.replace(/\\/g, "/")}/.. && rm foo`, repoCwd)).toEqual(
+					[],
+				);
 			}
 			if (trySymlink(repoFile, extLink, "file")) {
 				for (const extLinkCmd of [
@@ -1118,6 +1124,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			`sh -c "GIT_CONFIG_PARAMETERS=\\"'core.hooksPath=/dev/null'\\" env -i git commit -m x"`,
 			"git commit -- -n",
 			"git --config-env=alias.c=EV status",
+			"git -c alias.a=status -c 'alias.status=!git commit' a -n",
 			"env -S 'git commit -m \"hello\\_world\"'",
 			"env -S \"git status -s 'a\\\\\\\\b'\"",
 			`env -S 'git status '\\''a\\\\b'\\'''`,

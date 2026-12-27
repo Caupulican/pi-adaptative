@@ -74,6 +74,10 @@ export interface CreateAdaptiveRuntimeStackOptions {
 	readonly runtimeUpdateController?: RuntimeUpdateController;
 	/** The objective controller reconciles through the live session. */
 	readonly objectiveRuntime?: ObjectiveExecutionControllerDeps["runtime"];
+	/** Pre-built objective execution controller to reuse instead of constructing a new one. */
+	readonly objectiveController?: ObjectiveExecutionController;
+	/** Pre-built adaptive runtime readiness gate to validate and reuse instead of constructing a new one. */
+	readonly readiness?: AdaptiveRuntimeReadiness;
 	/** Loop mode the objective controller reports (`getMode`); the session's own setting wins at run time. */
 	readonly loopMode?: ObjectiveExecutionControllerDeps["mode"];
 	readonly completionProfile?: ObjectiveExecutionControllerDeps["completionProfile"];
@@ -282,41 +286,45 @@ function assembleAdaptiveRuntimeStack(
 	});
 
 	// 8. Objective execution controller
-	const objectiveController = new ObjectiveExecutionController({
-		runtime: objectiveRuntime,
-		...(options.loopMode ? { mode: options.loopMode } : {}),
-		...(options.completionProfile ? { completionProfile: options.completionProfile } : {}),
-		...(options.reviewer ? { reviewer: options.reviewer } : {}),
-		steeringPlane,
-		adaptiveResolution,
-		specialistSynthesis,
-		adaptiveCapabilities,
-		responsibilityController,
-		expertSelector: expertService,
-		outcomeRecorder: expertOutcomeRecorder,
-		executionCharter: charter,
-		workerDispatcher: options.workerDispatcher,
-		projectRules: options.projectRules,
-	});
+	const objectiveController =
+		options.objectiveController ??
+		new ObjectiveExecutionController({
+			runtime: objectiveRuntime,
+			...(options.loopMode ? { mode: options.loopMode } : {}),
+			...(options.completionProfile ? { completionProfile: options.completionProfile } : {}),
+			...(options.reviewer ? { reviewer: options.reviewer } : {}),
+			steeringPlane,
+			adaptiveResolution,
+			specialistSynthesis,
+			adaptiveCapabilities,
+			responsibilityController,
+			expertSelector: expertService,
+			outcomeRecorder: expertOutcomeRecorder,
+			executionCharter: charter,
+			workerDispatcher: options.workerDispatcher,
+			projectRules: options.projectRules,
+		});
 
 	// 9. Adaptive runtime readiness
-	const readiness = new AdaptiveRuntimeReadiness({
-		steeringPlane,
-		adaptiveResolution,
-		specialistSynthesis,
-		adaptiveCapabilities,
-		responsibilityController,
-		runtimeAdaptation,
-		objectiveController,
-		expertService,
-		charter,
-		workerDispatcher: options.workerDispatcher,
-		capabilityBuilder: options.capabilityBuilder,
-		runtimeUpdater: options.runtimeUpdateController,
-		mechanicalVerifier: options.mechanicalVerifier,
-		provenance,
-		mode: options.mode,
-	});
+	const readiness =
+		options.readiness ??
+		new AdaptiveRuntimeReadiness({
+			steeringPlane,
+			adaptiveResolution,
+			specialistSynthesis,
+			adaptiveCapabilities,
+			responsibilityController,
+			runtimeAdaptation,
+			objectiveController,
+			expertService,
+			charter,
+			workerDispatcher: options.workerDispatcher,
+			capabilityBuilder: options.capabilityBuilder,
+			runtimeUpdater: options.runtimeUpdateController,
+			mechanicalVerifier: options.mechanicalVerifier,
+			provenance,
+			mode: options.mode,
+		});
 
 	return {
 		provenance,

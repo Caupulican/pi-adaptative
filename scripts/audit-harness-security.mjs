@@ -39,9 +39,14 @@ const MAX_FILES_PER_ROOT = 200;
 const MAX_FILE_BYTES = 256 * 1024;
 const MAX_LABEL_CHARS = 160;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:(?:[\\/]|$)/;
-const SHELL_PIPE_AFTER_RE = /\s*\|\s*(?:sh|bash|zsh|dash|pwsh|powershell)\b/iy;
 const OUTPUT_CMD_HEAD_RE = /\s*(?:echo|printf)\b/y;
 const CASE_KEYWORD_RE = /\bcase\b/;
+const SHELL_RECEIVER_RE = /^(?:sh|bash|zsh|dash|pwsh|powershell)(?:\.exe)?$/i;
+const SHELL_RECEIVER_WRAPPER_RE = /^(?:env|command|exec)$/;
+const STANDALONE_REDIR_RE = /^(?:\d*|&)(?:<<<?|<<-?|>>?\|?|<>&?|<)$/;
+const ATTACHED_REDIR_RE = /^(?:\d*|&)(?:<<<?|<<-?|>>?\|?|<>&?|<).+/;
+const PRODUCER_REDIR_RE = /(?:(&>>?)|(?:(?:^|[\s;|&()])(\d+))?(>>?\|?))\s*(&\d+|[^\s;|&()]+)/g;
+const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 const SUSPICIOUS_SCRIPT_PATTERNS = [
 	{
@@ -480,6 +485,130 @@ function checkFileDependency(spec, cwdReal) {
 		: { flagged: true, reason: "uses a file: dependency resolving outside the repository root" };
 }
 
+function readShellToken(command, start) {
+	let i = start;
+	while (i < command.length && /\s/.test(command[i])) i++;
+	if (i >= command.length || /[;|\n)]/.test(command[i]) || (command[i] === "&" && command[i + 1] !== ">")) return null;
+	let raw = "";
+	let unquoted = "";
+	let quote = null;
+	while (i < command.length) {
+		const ch = command[i];
+		if (quote === "'") {
+			if (ch === "'") quote = null;
+			else unquoted += ch;
+			raw += ch;
+			i++;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < command.length) {
+			raw += ch + command[i + 1];
+			unquoted += command[i + 1];
+			i += 2;
+			continue;
+		}
+		if (quote === '"') {
+			if (ch === '"') quote = null;
+			else unquoted += ch;
+			raw += ch;
+			i++;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			raw += ch;
+			i++;
+			continue;
+		}
+		if (/[\s;|\n)]/.test(ch) || (ch === "&" && command[i - 1] !== ">" && command[i - 1] !== "<" && command[i + 1] !== ">"))
+			break;
+		raw += ch;
+		unquoted += ch;
+		i++;
+	}
+	return { raw, unquoted, end: i };
+}
+
+function producerStdoutHitsPipe(unquotedSeg) {
+	let stdoutToPipe = true;
+	PRODUCER_REDIR_RE.lastIndex = 0;
+	for (let m = PRODUCER_REDIR_RE.exec(unquotedSeg); m !== null; m = PRODUCER_REDIR_RE.exec(unquotedSeg)) {
+		const [, bothRedir, fd, , target] = m;
+		if (bothRedir) {
+			stdoutToPipe = false;
+			continue;
+		}
+		if (fd === undefined || fd === "" || fd === "1") {
+			if (target !== "&1") stdoutToPipe = false;
+		}
+	}
+	return stdoutToPipe;
+}
+
+function isPipedToShellAt(command, pipeIdx, isPipeStderr, unquotedSeg) {
+	if (!isPipeStderr && !producerStdoutHitsPipe(unquotedSeg)) return false;
+	let pos = pipeIdx + (isPipeStderr ? 2 : 1);
+	let activeWrapper = null;
+	let wrapperOptionsDone = false;
+	for (let steps = 0; steps < 32; steps++) {
+		const tok = readShellToken(command, pos);
+		if (!tok) return false;
+		pos = tok.end;
+		if (STANDALONE_REDIR_RE.test(tok.raw)) {
+			const target = readShellToken(command, pos);
+			if (!target) return false;
+			pos = target.end;
+			continue;
+		}
+		if (ATTACHED_REDIR_RE.test(tok.raw)) continue;
+		if (activeWrapper === "command" && !wrapperOptionsDone) {
+			if (tok.unquoted === "--") {
+				wrapperOptionsDone = true;
+				continue;
+			}
+			if (/^-[pVv]+$/.test(tok.unquoted)) {
+				if (/[vV]/.test(tok.unquoted)) return false;
+				continue;
+			}
+		} else if (activeWrapper === "env" && !wrapperOptionsDone) {
+			if (tok.unquoted === "--") {
+				wrapperOptionsDone = true;
+				continue;
+			}
+			if (tok.unquoted === "-u" || tok.unquoted === "--unset" || tok.unquoted === "-C" || tok.unquoted === "--chdir") {
+				const arg = readShellToken(command, pos);
+				if (!arg) return false;
+				pos = arg.end;
+				continue;
+			}
+			if (tok.unquoted === "-" || /^-[i0v]+$/.test(tok.unquoted) || tok.unquoted.startsWith("--unset=") || tok.unquoted.startsWith("--chdir=") || tok.unquoted === "--ignore-environment" || tok.unquoted === "--null") {
+				continue;
+			}
+		} else if (activeWrapper === "exec" && !wrapperOptionsDone) {
+			if (tok.unquoted === "--") {
+				wrapperOptionsDone = true;
+				continue;
+			}
+			if (tok.unquoted === "-a") {
+				const arg = readShellToken(command, pos);
+				if (!arg) return false;
+				pos = arg.end;
+				continue;
+			}
+			if (/^-[cl]+$/.test(tok.unquoted)) continue;
+		}
+		if (ENV_ASSIGNMENT_RE.test(tok.unquoted)) continue;
+		const base = tok.unquoted.replace(/^.*[/\\]/, "").toLowerCase();
+		if (SHELL_RECEIVER_WRAPPER_RE.test(base)) {
+			activeWrapper = base;
+			wrapperOptionsDone = false;
+			continue;
+		}
+		return SHELL_RECEIVER_RE.test(base);
+	}
+	return false;
+}
+
 function findQuotedOutputSpans(command) {
 	const spans = [];
 	let quote = null;
@@ -492,6 +621,7 @@ function findQuotedOutputSpans(command) {
 	let cmdSubstDepth = 0;
 	let segHeadStart = 0;
 	let segIsOutputCmd = null;
+	let segUnquoted = "";
 	let segSpans = [];
 
 	const pushSubSpan = (subEnd) => {
@@ -597,20 +727,27 @@ function findQuotedOutputSpans(command) {
 				flushSeg(false);
 				segHeadStart = i + 1;
 				segIsOutputCmd = null;
+				segUnquoted = "";
 			} else if ((ch === "&" && command[i + 1] === "&") || (ch === "|" && command[i + 1] === "|")) {
 				flushSeg(false);
 				segHeadStart = i + 2;
 				segIsOutputCmd = null;
+				segUnquoted = "";
 				i++;
 			} else if (ch === "|") {
-				SHELL_PIPE_AFTER_RE.lastIndex = i;
-				flushSeg(SHELL_PIPE_AFTER_RE.test(command));
+				const isPipeStderr = command[i + 1] === "&";
+				flushSeg(isPipedToShellAt(command, i, isPipeStderr, segUnquoted));
+				if (isPipeStderr) i++;
 				segHeadStart = i + 1;
 				segIsOutputCmd = null;
+				segUnquoted = "";
 			} else if (ch === "&" && command[i - 1] !== ">" && command[i - 1] !== "<" && command[i + 1] !== ">") {
 				flushSeg(false);
 				segHeadStart = i + 1;
 				segIsOutputCmd = null;
+				segUnquoted = "";
+			} else {
+				segUnquoted += ch;
 			}
 		}
 	}

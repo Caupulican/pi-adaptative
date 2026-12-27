@@ -2,6 +2,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { findRepositoryGitDirectory } from "../../kernel/path-scope.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
+import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
 import { GIT_SNAPSHOT_OPTIONS, withoutInheritedGitLocation } from "../util/exec.ts";
 import { createProcessScratchDirectory, removeProcessScratchDirectory } from "../util/process-scratch.ts";
 import type { CommitReceipt, PublishReceipt, PushReceipt, SideEffectReceipt } from "./delivery-bundle.ts";
@@ -301,10 +302,23 @@ async function treeForPaths(repoRoot: string, paths: readonly string[], signal?:
 	const index = join(directory, "index");
 	try {
 		const snapshot = (...args: string[]) =>
-			gitText(repoRoot, [...GIT_SNAPSHOT_OPTIONS, ...args], { signal, env: { GIT_INDEX_FILE: index } });
+			gitText(repoRoot, [...GIT_SNAPSHOT_OPTIONS, ...args], {
+				signal,
+				env: { GIT_INDEX_FILE: index, GIT_LITERAL_PATHSPECS: "1" },
+			});
 		await snapshot("read-tree", "HEAD");
-		if (paths.length > 0) await snapshot("add", "--", ...paths);
-		return await snapshot("write-tree");
+		if (paths.length > 0) await snapshot("--literal-pathspecs", "add", "--", ...paths);
+		const tree = await snapshot("write-tree");
+		const diffOut = await gitOutput(
+			repoRoot,
+			["diff-tree", "--no-ext-diff", "--no-textconv", "--no-renames", "-r", "--name-only", "-z", "HEAD", tree],
+			{ signal },
+		);
+		const owned = new Set(paths);
+		for (const changed of diffOut.split("\0")) {
+			if (changed && !owned.has(changed)) throw new Error("delivery_unsafe_unowned_changes");
+		}
+		return tree;
 	} finally {
 		removeProcessScratchDirectory(directory);
 	}
@@ -372,10 +386,41 @@ export interface DeliveryGitExecutor {
 	certifyOwnedCandidate?(paths: readonly string[], signal?: AbortSignal): Promise<ApprovedCandidateTree>;
 }
 
+/**
+ * Resolve the physical Git checkout root and verify that the nearest `.git` marker agrees with
+ * `git rev-parse --show-toplevel`. Fails closed (`valid: false`) on missing, unreadable, malformed,
+ * or mismatched repository boundaries.
+ */
+export function resolvePhysicalDeliveryRoot(repoRoot: string): { readonly root: string; readonly valid: boolean } {
+	const physical = canonicalizePath(resolvePath(repoRoot));
+	let marker: ReturnType<typeof findRepositoryGitDirectory>;
+	try {
+		// shortcut: findRepositoryGitDirectory only exposes "boundary" | "readable" (no "strict" policy in kernel/path-scope.ts).
+		marker = findRepositoryGitDirectory(physical, "boundary");
+	} catch {
+		return { root: physical, valid: false };
+	}
+	if (!marker?.gitDir) return { root: physical, valid: false };
+	let toplevel: string;
+	try {
+		toplevel = execFileText(physical, ["rev-parse", "--show-toplevel"]);
+	} catch {
+		return { root: physical, valid: false };
+	}
+	const canonicalizedToplevel = canonicalizePath(resolvePath(toplevel));
+	if (canonicalizePath(resolvePath(marker.root)) !== canonicalizedToplevel) {
+		return { root: physical, valid: false };
+	}
+	return { root: canonicalizedToplevel, valid: true };
+}
+
 /** Only the adapter reaches Git. A local receipt never needs a configured remote. */
 export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExecutor> {
-	const deliveryRoot = findRepositoryGitDirectory(repoRoot, "readable")?.root ?? repoRoot;
-	const baseline = captureBaseline(deliveryRoot);
+	const resolved = resolvePhysicalDeliveryRoot(repoRoot);
+	const deliveryRoot = resolved.root;
+	const baseline: AdmissionBaseline = resolved.valid
+		? captureBaseline(deliveryRoot)
+		: { readable: false, paths: [], head: "" };
 	const baselinePaths = new Set(baseline.paths);
 
 	async function requireCleanHead(expectedSha: string, signal?: AbortSignal): Promise<void> {
@@ -389,6 +434,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		paths: readonly string[],
 		signal?: AbortSignal,
 	): Promise<ApprovedCandidateTree> {
+		if (!resolved.valid) throw new Error("delivery_repository_unverified");
 		if (paths.length === 0 || !baseline.readable) throw new Error("delivery_unsafe_unowned_changes");
 		const current = await porcelainPaths(deliveryRoot, signal);
 		const owned = new Set(paths);
@@ -416,6 +462,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 	return {
 		certifyOwnedCandidate,
 		async commit(request) {
+			if (!resolved.valid) throw new Error("delivery_repository_unverified");
 			const signal = request.signal;
 			if (!request.approvedParent || !request.approvedTreeOid) throw new Error("candidate_tree_unavailable");
 			const certified = await certifyOwnedCandidate(request.paths, signal);
@@ -425,11 +472,15 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 				throw new CandidateChangedBeforeDispatch("candidate_tree_mismatch");
 			const message = request.message?.trim() || "Complete objective";
 			request.beforeWrite?.();
-			await gitText(deliveryRoot, ["commit", "-m", message, "--", ...request.paths], { signal });
+			await gitText(deliveryRoot, ["--literal-pathspecs", "commit", "-m", message, "--", ...request.paths], {
+				signal,
+				env: { GIT_LITERAL_PATHSPECS: "1" },
+			});
 			const sha = await gitText(deliveryRoot, ["rev-parse", "HEAD"], { signal });
 			return { sha };
 		},
 		async push(target, signal, beforeWrite) {
+			if (!resolved.valid) throw new Error("delivery_repository_unverified");
 			if (!target?.remote || !target.ref?.startsWith("refs/")) throw new Error("push_upstream_unavailable");
 			const live = await trackedUpstream(deliveryRoot, signal);
 			if (live.remote !== target.remote || live.ref !== target.ref) throw new Error("push_upstream_drift");
@@ -442,6 +493,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			return { remote: target.remote, ref: target.ref };
 		},
 		async tag(name, signal, targetSha, beforeWrite) {
+			if (!resolved.valid) throw new Error("delivery_repository_unverified");
 			if (!name?.trim()) throw new Error("tag_name_required");
 			await requireCleanHead(targetSha, signal);
 			beforeWrite?.();

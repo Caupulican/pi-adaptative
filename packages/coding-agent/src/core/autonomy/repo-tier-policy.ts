@@ -596,7 +596,7 @@ function classifyShellArgv(
 	}
 	return ops;
 }
-type ShellWalkState = { cwd: string; readonly vars: Map<string, string> };
+type ShellWalkState = { cwd: string; readonly vars: Map<string, string>; physical?: boolean };
 function applyShellAssignment(
 	name: string,
 	rawValue: string,
@@ -663,32 +663,54 @@ function splitEnvSplitString(raw: string): string[] | undefined {
 }
 function resolveCdTarget(curCwd: string, raw: string, vars: ReadonlyMap<string, string>, physical = false): string {
 	if (physical) return resolveEnvDir(curCwd, raw, vars);
-	const target = expandShellVars(raw, vars);
-	const rawTarget = expandTildeRaw(target);
-	const bad = /[$`]/.test(target) || isDriveRelativePath(rawTarget);
-	return bad || (curCwd === UNKNOWN_CWD && !isFullyAbsolutePath(rawTarget))
+	const target = expandShellVars(raw, vars),
+		rawTarget = expandTildeRaw(target);
+	return /[$`]/.test(target) ||
+		isDriveRelativePath(rawTarget) ||
+		(curCwd === UNKNOWN_CWD && !isFullyAbsolutePath(rawTarget))
 		? UNKNOWN_CWD
 		: nodePath.resolve(curCwd === UNKNOWN_CWD ? "/" : curCwd, rawTarget);
 }
-function applyDirectoryChange(seg: readonly string[], curCwd: string, vars: ReadonlyMap<string, string>) {
+function applySetOptions(seg: readonly string[], state: { physical?: boolean }): boolean {
+	if (commandBasename(seg[0]!) !== "set") return false;
+	for (let j = 1; j < seg.length; j++) {
+		const a = seg[j]!;
+		if (a === "--" || a === "-" || !/^[+-][A-Za-z]+$/.test(a)) break;
+		const on = a[0] === "-";
+		for (let k = 1; k < a.length; k++) {
+			if (a[k] === "P") state.physical = on;
+			else if (a[k] === "o") {
+				if ((a.slice(k + 1) || seg[++j]) === "physical") state.physical = on;
+				break;
+			}
+		}
+	}
+	return true;
+}
+function applyDirectoryChange(
+	seg: readonly string[],
+	curCwd: string,
+	vars: ReadonlyMap<string, string>,
+	defaultPhysical = false,
+) {
 	const cmd = commandBasename(seg[0]!);
 	if (cmd === "popd") return UNKNOWN_CWD;
 	if (cmd !== "cd" && cmd !== "pushd" && cmd !== "chdir") return undefined;
-	let [j, physical] = [1, false];
+	let [j, physical] = [1, defaultPhysical];
 	for (; j < seg.length; j++) {
 		const a = seg[j]!;
-		if (a === "--") {
-			j++;
-			break;
-		}
+		if (a === "--" && ++j) break;
 		if (cmd === "pushd" ? /^[+-]/.test(a) : a.startsWith("-") && a !== "-" && !/^-[LPpe@]+$/.test(a))
 			return UNKNOWN_CWD;
 		if (cmd === "pushd" || !/^-[LPpe@]+$/.test(a)) break;
 		for (const ch of a.slice(1)) if (ch === "L" || ch === "P") physical = ch === "P";
 	}
-	if (j === seg.length && cmd === "pushd") return UNKNOWN_CWD;
-	if (j < seg.length && (seg.length - j > 1 || seg[j] === "-")) return UNKNOWN_CWD;
+	if ((j === seg.length && cmd === "pushd") || (j < seg.length && (seg.length - j > 1 || seg[j] === "-")))
+		return UNKNOWN_CWD;
 	const raw = j === seg.length ? (vars.has("HOME") ? vars.get("HOME") || "$UNSET_HOME" : homedir()) : seg[j]!;
+	const cdpath =
+		cmd === "pushd" || j === seg.length ? "" : vars.has("CDPATH") ? vars.get("CDPATH") : process.env.CDPATH;
+	if (cdpath && !/^(?:[\\/]|~(?:[\\/]|$)|\.\.?(?:[\\/]|$)|[a-zA-Z]:)/.test(raw)) return UNKNOWN_CWD;
 	return resolveCdTarget(curCwd, raw, vars, physical);
 }
 function resolveEnvDir(curCwd: string, raw: string | undefined, vars: ReadonlyMap<string, string>): string {
@@ -792,23 +814,13 @@ function classifyEffectiveCommand(
 	const failUnclassified = (reason = "nested command could not be classified") =>
 		ops.push({ class: "settings.authority", operation: cur.join(" "), reason: `${reason} (Tier 1)` });
 	const evalInline = (s: string, inlineCwd = curCwd, inlineVars = curVars): EdgeOperation[] => {
-		const parsed = classifyPosixCommand(
-			s,
-			{ cwd: inlineCwd, vars: new Map(inlineVars) },
-			scopeCwd,
-			repoTier,
-			scratchDirs,
-			depth + 1,
-		);
+		const st = { cwd: inlineCwd, vars: new Map(inlineVars) };
+		const parsed = classifyPosixCommand(s, st, scopeCwd, repoTier, scratchDirs, depth + 1);
 		if (parsed !== undefined) return parsed;
 		const lexed = depth + 1 > MAX_SHELL_COMPOUND_DEPTH ? undefined : lexShellCommand(s);
 		if (!lexed?.ok)
 			return [
-				{
-					class: "settings.authority",
-					operation: s,
-					reason: "nested command could not be classified (Tier 1)",
-				},
+				{ class: "settings.authority", operation: s, reason: "nested command could not be classified (Tier 1)" },
 			];
 		const fallbackOps: EdgeOperation[] = [];
 		applySimpleLexedSegments(
@@ -934,7 +946,11 @@ function classifyPosixCommand(
 	const inspectToken = (token: ShellToken | undefined, localState: ShellWalkState): void => {
 		if (!token?.expansions?.length) return;
 		for (const script of extractNestedExpansionScripts(token.expansions).scripts) {
-			const ns: ShellWalkState = { cwd: localState.cwd, vars: new Map(localState.vars) };
+			const ns: ShellWalkState = {
+				cwd: localState.cwd,
+				vars: new Map(localState.vars),
+				physical: localState.physical,
+			};
 			const nestedOps = classifyPosixCommand(script, ns, scopeCwd, repoTier, scratchDirs, depth + 1);
 			if (nestedOps) ops.push(...nestedOps);
 			else {
@@ -960,7 +976,7 @@ function classifyPosixCommand(
 		for (const [k, v] of prefix) applyShellAssignment(k, v, { cwd: targetState.cwd, vars: cmdVars }, scratchDirs);
 		const cmdName = commandBasename(seg[0]!);
 		const drop = (name: string) => {
-			if (name === "TMPDIR") targetState.vars.set(name, "");
+			if (name === "TMPDIR" || name === "CDPATH") targetState.vars.set(name, "");
 			else targetState.vars.delete(name);
 			touched?.add(name);
 		};
@@ -985,27 +1001,26 @@ function classifyPosixCommand(
 			}
 			return;
 		}
-		const nextDir = applyDirectoryChange(seg, targetState.cwd, cmdVars);
-		if (nextDir !== undefined) {
-			targetState.cwd = nextDir;
-			return;
-		}
-		ops.push(...classifyEffectiveCommand(seg, targetState.cwd, scopeCwd, repoTier, scratchDirs, cmdVars, depth));
+		if (applySetOptions(seg, targetState)) return;
+		const nextDir = applyDirectoryChange(seg, targetState.cwd, cmdVars, targetState.physical ?? false);
+		if (nextDir !== undefined) targetState.cwd = nextDir;
+		else ops.push(...classifyEffectiveCommand(seg, targetState.cwd, scopeCwd, repoTier, scratchDirs, cmdVars, depth));
 	};
 	const parsed = parseShellCompound(tokens, { allowHereDocuments: true });
 	if (typeof parsed === "string") {
 		for (const token of tokens) inspectToken(token, state);
 		const lexed = lexShellCommand(cmd);
 		if (!lexed.ok) return ops.length > 0 ? ops : undefined;
-		const fallbackState: ShellWalkState = { cwd: state.cwd, vars: new Map(state.vars) };
-		for (const rawSeg of lexed.segments) handleSimple(rawSeg, fallbackState, undefined, false);
+		const fb: ShellWalkState = { cwd: state.cwd, vars: new Map(state.vars), physical: state.physical };
+		for (const rawSeg of lexed.segments) handleSimple(rawSeg, fb, undefined, false);
 		return ops;
 	}
+	const clone = (c: ShellWalkState): ShellWalkState => ({ cwd: c.cwd, vars: new Map(c.vars), physical: c.physical });
 	const walkNodes = (nodes: readonly ShellCompoundNode[], cur: ShellWalkState, touched?: Set<string>): void => {
 		for (const node of nodes) {
 			for (const redir of node.redirections) inspectToken(redir.target, cur);
 			if (node.kind === "simple") {
-				const targetState: ShellWalkState = node.piped ? { cwd: cur.cwd, vars: new Map(cur.vars) } : cur;
+				const targetState = node.piped ? clone(cur) : cur;
 				for (const word of node.words) inspectToken(word, targetState);
 				handleSimple(
 					node.words.map((w) => w.value),
@@ -1014,16 +1029,12 @@ function classifyPosixCommand(
 					true,
 				);
 			} else if (node.kind === "group") {
-				const isolated = node.subshell || node.piped;
-				walkNodes(
-					node.body,
-					isolated ? { cwd: cur.cwd, vars: new Map(cur.vars) } : cur,
-					isolated ? undefined : touched,
-				);
+				const iso = node.subshell || node.piped;
+				walkNodes(node.body, iso ? clone(cur) : cur, iso ? undefined : touched);
 			} else if (node.kind === "if" || node.kind === "case" || node.kind === "loop") {
 				const branchTouched = new Set<string>(node.kind === "loop" && node.variable ? [node.variable.value] : []);
-				const lists = node.kind === "loop" ? [node.condition, node.body] : node.lists;
-				for (const list of lists) walkNodes(list, { cwd: cur.cwd, vars: new Map(cur.vars) }, branchTouched);
+				for (const list of node.kind === "loop" ? [node.condition, node.body] : node.lists)
+					walkNodes(list, clone(cur), branchTouched);
 				for (const name of branchTouched) {
 					cur.vars.delete(name);
 					touched?.add(name);
@@ -1044,22 +1055,22 @@ function applySimpleLexedSegments(
 	startVars?: ReadonlyMap<string, string>,
 	depth = 0,
 ): void {
-	let currentCwd = startCwd;
-	const vars = new Map(startVars);
+	const lexState: ShellWalkState = { cwd: startCwd, vars: new Map(startVars) };
 	for (const rawSeg of segments) {
 		const { prefix, seg } = splitShellPrefix(rawSeg);
 		if (seg.length === 0) {
-			for (const [k, v] of prefix) vars.set(k, expandShellVars(v, vars));
+			for (const [k, v] of prefix) lexState.vars.set(k, expandShellVars(v, lexState.vars));
 			continue;
 		}
-		const cmdVars = new Map(vars);
+		const cmdVars = new Map(lexState.vars);
 		for (const [k, v] of prefix) cmdVars.set(k, expandShellVars(v, cmdVars));
-		const nextDir = applyDirectoryChange(seg, currentCwd, cmdVars);
+		if (applySetOptions(seg, lexState)) continue;
+		const nextDir = applyDirectoryChange(seg, lexState.cwd, cmdVars, lexState.physical ?? false);
 		if (nextDir !== undefined) {
-			currentCwd = nextDir;
+			lexState.cwd = nextDir;
 			continue;
 		}
-		ops.push(...classifyEffectiveCommand(seg, currentCwd, scopeCwd, repoTier, scratchDirs, cmdVars, depth));
+		ops.push(...classifyEffectiveCommand(seg, lexState.cwd, scopeCwd, repoTier, scratchDirs, cmdVars, depth));
 	}
 }
 /** Classify Tier 1 operations for a tool call under `repoTier` (`[]` for personal Tier 2 work). */
@@ -1090,14 +1101,8 @@ export function classifyTier1BoundaryOperations(input: {
 	const scratchDirs = input.scratchDirs ?? [];
 	const cmd = typeof args.command === "string" ? args.command : undefined;
 	if ((name === "bash" || name === "shell") && cmd !== undefined) {
-		const compoundOps = classifyPosixCommand(
-			cmd,
-			{ cwd: input.cwd, vars: new Map() },
-			input.scopeCwd,
-			input.repoTier,
-			scratchDirs,
-			0,
-		);
+		const init: ShellWalkState = { cwd: input.cwd, vars: new Map() };
+		const compoundOps = classifyPosixCommand(cmd, init, input.scopeCwd, input.repoTier, scratchDirs, 0);
 		if (compoundOps !== undefined) return compoundOps;
 	}
 	if ((name === "bash" || name === "shell" || name === "powershell") && cmd !== undefined) {
@@ -1158,21 +1163,21 @@ export function createSessionBoundaryGates(
 	},
 	localTests: LocalTestPermission,
 ) {
-	const resolveRepoTierForCwd = (cwd = deps.getCwd()): RepoTier | undefined =>
+	const resolveTier = (cwd = deps.getCwd()): RepoTier | undefined =>
 		resolveRepoTier({
 			cwd,
 			agentDir: deps.getAgentDir(),
 			explicitTier: deps.getSettingsManager().getEdgeSettings().repoTier,
 		});
-	const getProtectedWritePaths = (cwd = deps.getCwd()): ProtectedWritePaths =>
-		thirdPartyProtectedWritePaths(cwd, deps.getAgentDir(), deps.getSessionManager());
+	const edgeFor = (cwd = deps.getCwd()) => ({
+		getRepoTier: () => resolveTier(cwd),
+		getCwd: () => cwd,
+		getAgentDir: deps.getAgentDir,
+		getProtectedWritePaths: () => thirdPartyProtectedWritePaths(cwd, deps.getAgentDir(), deps.getSessionManager()),
+	});
 	const checkLocalTestExecution = createLocalTestExecutionChecker(deps, localTests);
 	return {
-		edgeDeps: {
-			getRepoTier: () => resolveRepoTierForCwd(),
-			getAgentDir: deps.getAgentDir,
-			getProtectedWritePaths: () => getProtectedWritePaths(),
-		},
+		edgeDeps: edgeFor(),
 		checkLocalTestExecution,
 		checkWorkerBoundary: (
 			toolName: string,
@@ -1182,17 +1187,6 @@ export function createSessionBoundaryGates(
 			worker: WorkerTestCaller,
 		): BeforeToolCallResult | undefined =>
 			checkLocalTestExecution(toolName, args, executionCwd, worker) ??
-			enforceRepoTierBoundary(
-				{
-					getRepoTier: () => resolveRepoTierForCwd(executionCwd),
-					getCwd: () => executionCwd,
-					getAgentDir: deps.getAgentDir,
-					getProtectedWritePaths: () => getProtectedWritePaths(executionCwd),
-				},
-				toolName,
-				args,
-				executionCwd,
-				getGrants,
-			),
+			enforceRepoTierBoundary(edgeFor(executionCwd), toolName, args, executionCwd, getGrants),
 	};
 }

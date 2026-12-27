@@ -276,7 +276,7 @@ export class SemanticProjectRuleController {
 					return "match";
 				}
 				if (full !== undefined) {
-					const safeFull = truncatedSet.has(f) ? full.replace(/[\w$:+/@.-]+$/, "") : full;
+					const safeFull = truncatedSet.has(f) ? full.replace(/[A-Za-z0-9_$-]+$/, "") : full;
 					if (safeFull && hasSyntaxIndependentCredential(safeFull)) {
 						push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
 						return "match";

@@ -4,6 +4,7 @@
  * in-flight calls, and unexplained deltas.
  */
 import { randomUUID } from "node:crypto";
+import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
 import { consumeProcessTreeUntracked } from "../../utils/process-group-wait.ts";
 import type { WorkBaseline, WorkEvidenceOperationOptions } from "../system-one/work-diff.ts";
 import { normalizeRepoRelativePath, type ObjectiveMutationLedger } from "./objective-mutation-ledger.ts";
@@ -167,7 +168,8 @@ function observationOptions(signal?: AbortSignal): WorkEvidenceOperationOptions 
 export class RepositoryMutationObserver {
 	private readonly inflight = new Map<string, RepositoryObservationToken>();
 	private readonly reasons = new Map<string, string>();
-	private readonly coverageGaps = new Map<string, Set<string>>();
+	private readonly permanentGaps = new Map<string, Set<string>>();
+	private readonly recoverableGapRoots = new Map<string, Set<string>>();
 	private readonly waiters = new Set<Waiter>();
 	private readonly ledger: ObjectiveMutationLedger;
 	private readonly hooks: FingerprintHooks | undefined;
@@ -384,7 +386,7 @@ export class RepositoryMutationObserver {
 			if (!token.before?.ok || !after.ok) {
 				const failed = token.before?.ok ? after : token.before;
 				const reason = failed && !failed.ok ? failed.reason : "repository_fingerprint_unavailable";
-				this.mark(token.objectiveId, reason);
+				this.mark(token.objectiveId, reason, repositoryRoot);
 				await this.recordObservedChange(token, repositoryRoot, [], {
 					operationSucceeded: input.operationSucceeded,
 					diagnostic: reason,
@@ -852,11 +854,19 @@ export class RepositoryMutationObserver {
 		});
 	}
 
-	hasCoverageGap(objectiveId: string): boolean {
+	hasCoverageGap(objectiveId: string, options?: { readonly recoveredRoots?: ReadonlySet<string> }): boolean {
 		if (this.hasInFlight(objectiveId)) return true;
 		this.discardStaleVolatileEvidence(objectiveId);
 		if (this.volatileEvidence.has(objectiveId)) return true;
-		return (this.coverageGaps.get(objectiveId)?.size ?? 0) > 0;
+		if ((this.permanentGaps.get(objectiveId)?.size ?? 0) > 0) return true;
+		const recoverable = this.recoverableGapRoots.get(objectiveId);
+		if (!recoverable || recoverable.size === 0) return false;
+		const recovered = options?.recoveredRoots;
+		if (!recovered || recovered.size === 0) return true;
+		for (const root of recoverable) {
+			if (!recovered.has(root)) return true;
+		}
+		return false;
 	}
 
 	deliveryBlockReason(objectiveId: string): string | undefined {
@@ -866,12 +876,18 @@ export class RepositoryMutationObserver {
 		return this.reasons.get(objectiveId) ?? this.ledger.deliveryBlockReason(objectiveId);
 	}
 
-	private mark(objectiveId: string, reason: string): void {
+	private mark(objectiveId: string, reason: string, recoverableRoot?: string): void {
 		if (!this.reasons.has(objectiveId)) this.reasons.set(objectiveId, reason);
 		if (reason !== "shell_mutation_unattributed") {
-			const gaps = this.coverageGaps.get(objectiveId) ?? new Set<string>();
-			gaps.add(reason);
-			this.coverageGaps.set(objectiveId, gaps);
+			if (recoverableRoot && recoverableRoot !== "unknown") {
+				const roots = this.recoverableGapRoots.get(objectiveId) ?? new Set<string>();
+				roots.add(canonicalizePath(resolvePath(recoverableRoot)));
+				this.recoverableGapRoots.set(objectiveId, roots);
+			} else {
+				const gaps = this.permanentGaps.get(objectiveId) ?? new Set<string>();
+				gaps.add(reason);
+				this.permanentGaps.set(objectiveId, gaps);
+			}
 		}
 		this.ledger.markShellUnsafe(objectiveId);
 	}

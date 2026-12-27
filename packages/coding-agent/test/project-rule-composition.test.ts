@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -10,18 +10,22 @@ import {
 	type SessionAdaptiveRuntimeAttachDeps,
 	type SessionProjectRulesWiringDeps,
 } from "../src/core/agent-session-composition.ts";
+import { createRepoGitDelivery, resolvePhysicalDeliveryRoot } from "../src/core/objective-execution/delivery-proof.ts";
 import {
 	ObjectiveExecutionController,
 	type ObjectiveExecutionControllerDeps,
 } from "../src/core/objective-execution/objective-execution-controller.ts";
 import { ObjectiveMutationLedger } from "../src/core/objective-execution/objective-mutation-ledger.ts";
+import { RepositoryMutationObserver } from "../src/core/objective-execution/repository-mutation-observer.ts";
 import { SessionObjectiveRuntime } from "../src/core/objective-execution/session-objective-runtime.ts";
 import { emptyProjection } from "../src/core/orchestration/task-runtime-projection.ts";
 import {
+	BUILTIN_FILE_CHECKS,
 	hasSyntaxIndependentCredential,
 	matchesFileScope,
 	scanTemplateCredentials,
 	scopeChangeEvidence,
+	splitUnifiedDiffSections,
 	toProjectRelativePath,
 } from "../src/core/project-rules/rule-evidence-helpers.ts";
 import {
@@ -30,11 +34,13 @@ import {
 } from "../src/core/project-rules/semantic-project-rule-controller.ts";
 import { SessionProjectRules } from "../src/core/project-rules/session-project-rules.ts";
 import { SystemOneDisabledError } from "../src/core/system-one/access.ts";
+import { diffForPath, patchPaths } from "../src/core/system-one/completion-account.ts";
 import type { TerminalCompletionOptions } from "../src/core/system-one/completion-proof.ts";
 import { captureWorkBaseline } from "../src/core/system-one/work-diff.ts";
 import { withoutInheritedGitLocation } from "../src/core/util/exec.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import { canonicalizePath } from "../src/utils/paths.ts";
 
 function objectiveLoop(
 	rules: SessionProjectRules,
@@ -556,10 +562,9 @@ it("handles Round 3 regressions: completion disk evidence, dotted scopes, counte
 		).toMatchObject({ passed: false, checkedRules: 1 });
 	}
 
-	const detCtrl = new SemanticProjectRuleController(
-		compileRulesFromText("- Never use inline import\n- Never hardcode key material", "AGENTS.md"),
-		engine,
-	);
+	const detRules = compileRulesFromText("- Never use inline import\n- Never hardcode key material", "AGENTS.md");
+	const inlineImportRuleId = detRules.find((r) => r.text.toLowerCase().includes("inline import"))!.rule_id;
+	const detCtrl = new SemanticProjectRuleController(detRules, engine);
 	const trickyDiff = [
 		"--- src/a.ts",
 		"+++ src/a.ts",
@@ -582,7 +587,7 @@ it("handles Round 3 regressions: completion disk evidence, dotted scopes, counte
 	).toContain("+++ counter;");
 	expect(await detCtrl.validate("mutation", { changedFiles: ["src/a.ts"], diffContent: trickyDiff })).toMatchObject({
 		passed: true,
-		doubts: expect.arrayContaining([expect.objectContaining({ cause: "unavailable" })]),
+		doubts: expect.arrayContaining([expect.objectContaining({ ruleId: inlineImportRuleId, cause: "unavailable" })]),
 	});
 	expect(
 		await detCtrl.validate("mutation", {
@@ -591,7 +596,7 @@ it("handles Round 3 regressions: completion disk evidence, dotted scopes, counte
 		}),
 	).toMatchObject({
 		passed: true,
-		doubts: expect.arrayContaining([expect.objectContaining({ cause: "unavailable" })]),
+		doubts: expect.arrayContaining([expect.objectContaining({ ruleId: inlineImportRuleId, cause: "unavailable" })]),
 	});
 
 	expect(
@@ -664,7 +669,7 @@ it("uses observedMutationPaths for postflight and completion rule checks even wh
 			runtime.objectives = {
 				o: {
 					objective: {
-						schemaVersion: 1,
+						schemaVersion: 1 as const,
 						objectiveId: "o",
 						title: "H3",
 						description: "H3",
@@ -734,7 +739,7 @@ it("enforces ruleAuthority across all four states during task postflight (H4)", 
 			runtime.objectives = {
 				o: {
 					objective: {
-						schemaVersion: 1,
+						schemaVersion: 1 as const,
 						objectiveId: "o",
 						title: "H4",
 						description: "H4",
@@ -1068,8 +1073,8 @@ it("unions repositoryObserver.getWorkEvidence paths into observedMutationPaths (
 			const subPaths = subDeps.observedMutationPaths?.() ?? [];
 			const sharedAbs =
 				process.platform === "win32"
-					? realpathSync(join(dir, "shared.ts")).replaceAll("\\", "/")
-					: realpathSync(join(dir, "shared.ts"));
+					? realpathSync.native(join(dir, "shared.ts")).replaceAll("\\", "/")
+					: realpathSync.native(join(dir, "shared.ts"));
 			expect(subPaths.filter((p) => p === "src/a.ts")).toHaveLength(1);
 			expect(subPaths).toContain(sharedAbs);
 			expect(subPaths.some((p) => p.endsWith("/lib.ts"))).toBe(true);
@@ -1077,8 +1082,8 @@ it("unions repositoryObserver.getWorkEvidence paths into observedMutationPaths (
 			// R7-M1: two distinct roots with the same relative filename stay distinct in resolveObservedRuleScope.
 			const sibSharedAbs =
 				process.platform === "win32"
-					? realpathSync(join(sibling, "shared.ts")).replaceAll("\\", "/")
-					: realpathSync(join(sibling, "shared.ts"));
+					? realpathSync.native(join(sibling, "shared.ts")).replaceAll("\\", "/")
+					: realpathSync.native(join(sibling, "shared.ts"));
 			const twoRootDeps: ObjectiveExecutionControllerDeps = {
 				runtime: { reconcileObjective: async () => emptyProjection() },
 			};
@@ -1155,16 +1160,27 @@ it("unions repositoryObserver.getWorkEvidence paths into observedMutationPaths (
 			// R7-H8 + R8-H9: isolated temp git repo verifying staged, committed, and unstaged renames.
 			const emptyGitConfig = join(dir, "empty.gitconfig");
 			writeFileSync(emptyGitConfig, "", "utf-8");
-			const gitEnv = {
+			const gitEnv: NodeJS.ProcessEnv = {
 				...withoutInheritedGitLocation(process.env),
 				GIT_CONFIG_NOSYSTEM: "1",
 				GIT_CONFIG_GLOBAL: emptyGitConfig,
 			};
-			const gitArgs = ["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "-c", "diff.renames=true"];
+			delete gitEnv.GIT_CONFIG;
+			const gitArgs = [
+				"-c",
+				"commit.gpgsign=false",
+				"-c",
+				"core.hooksPath=/dev/null",
+				"-c",
+				"diff.renames=true",
+				"-c",
+				"user.email=test@example.com",
+				"-c",
+				"user.name=Test User",
+			];
 			const runGit = (...args: string[]) => execFileSync("git", [...gitArgs, ...args], { cwd: gitDir, env: gitEnv });
 			runGit("init");
-			runGit("config", "user.email", "test@example.com");
-			runGit("config", "user.name", "Test User");
+			runGit("config", "--local", "diff.renames", "true");
 			mkdirSync(join(gitDir, "src"), { recursive: true });
 			writeFileSync(join(gitDir, "src", "a.ts"), "export const renamed = 1;\n", "utf-8");
 			runGit("add", ".");
@@ -1384,7 +1400,7 @@ it("scans <=1 MiB contiguously, rejects isolated-hunk negative credit, invalidat
 					objectives: {
 						o: {
 							objective: {
-								schemaVersion: 1,
+								schemaVersion: 1 as const,
 								objectiveId: "o",
 								title: "t",
 								description: "d",
@@ -1674,7 +1690,7 @@ it("closes R7-B contracts: incomplete coverage, URL/PEM creds, M2-M7, M10 symlin
 					objectives: {
 						o: {
 							objective: {
-								schemaVersion: 1,
+								schemaVersion: 1 as const,
 								objectiveId: "o",
 								title: "t",
 								description: "d",
@@ -2192,7 +2208,7 @@ it("closes R8 regressions: cross-repo root, lost observation gap, POSIX scope ma
 					objectives: {
 						o: {
 							objective: {
-								schemaVersion: 1,
+								schemaVersion: 1 as const,
 								objectiveId: "o",
 								title: "t",
 								description: "d",
@@ -2352,5 +2368,403 @@ it("closes R8 regressions: cross-repo root, lost observation gap, POSIX scope ma
 		rmSync(dir, { recursive: true, force: true });
 		rmSync(otherRepo, { recursive: true, force: true });
 		if (posixBsRoot) rmSync(posixBsRoot, { recursive: true, force: true });
+	}
+});
+
+it("closes R9/R10 lexer, scope, truncation, frontmatter, repeated-section, freeze, and observer-ordering contracts", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r10c-"));
+	const proto = ["https:", "//"].join("");
+	const credPair = ["alice", "s3cr3t"].join(":");
+	const awsKey = ["AKIA", "0123456789ABCDEF"].join("");
+	try {
+		// Universal **/* rule sees verified deletedFiles on object and non-object change payloads.
+		const deletedSet = new Set(["src/removed.ts"]);
+		expect(
+			scopeChangeEvidence({ patch: "diff" }, ["**/*"], ["src/removed.ts"], ["src/removed.ts"], dir, {
+				deletedFiles: deletedSet,
+			}).value,
+		).toEqual({ patch: "diff", deletedFiles: ["src/removed.ts"] });
+		expect(
+			scopeChangeEvidence("raw-diff", ["**/*"], ["src/removed.ts"], ["src/removed.ts"], dir, {
+				deletedFiles: deletedSet,
+			}).value,
+		).toEqual({ patch: "raw-diff", deletedFiles: ["src/removed.ts"] });
+		expect(
+			scopeChangeEvidence({ patch: "diff" }, ["**/*"], ["src/kept.ts"], ["src/kept.ts"], dir, {
+				deletedFiles: new Set(),
+			}).value,
+		).toEqual({ patch: "diff" });
+
+		// Truncated >32 KiB line preserving complete credential URL authority whose trailing path crosses boundary.
+		const credCtrl = new SemanticProjectRuleController(
+			compileRulesFromText("- Never hardcode key material", "AGENTS.md"),
+			{ getDecisionEngine: () => undefined, isSystemOneConfigured: () => false },
+		);
+		const urlPrefix = `export const u="${proto}${credPair}@example.org/`;
+		const longCredLine = `${urlPrefix}${"p".repeat(32 * 1024 - urlPrefix.length)}`;
+		expect(longCredLine.length).toBe(32 * 1024);
+		const urlTruncRes = await credCtrl.validate("mutation", {
+			changedFiles: ["src/min.ts"],
+			truncatedFiles: ["src/min.ts"],
+			fileContents: { "src/min.ts": longCredLine },
+			scanFile: () => "unavailable",
+		});
+		expect(urlTruncRes.passed).toBe(false);
+		expect(urlTruncRes.violations[0]?.explanation).not.toContain(credPair);
+
+		// Truncated cut identifier at boundary still withheld as unavailable.
+		const cutKey = `${"x".repeat(32 * 1024 - awsKey.length - 1)}"${awsKey}`;
+		expect(
+			await credCtrl.validate("mutation", {
+				changedFiles: ["src/cut-id.ts"],
+				truncatedFiles: ["src/cut-id.ts"],
+				fileContents: { "src/cut-id.ts": cutKey },
+				scanFile: () => "unavailable",
+			}),
+		).toMatchObject({ passed: true, violations: [], doubts: [expect.objectContaining({ cause: "unavailable" })] });
+
+		// Computed index `[` regex start + unfinished template stack returns unavailable.
+		const importCtrl = new SemanticProjectRuleController(
+			compileRulesFromText("- Never use inline import", "AGENTS.md"),
+			{ getDecisionEngine: () => undefined, isSystemOneConfigured: () => false },
+		);
+		expect(
+			(
+				await importCtrl.validate("mutation", {
+					changedFiles: ["idx1.ts"],
+					fileContents: { "idx1.ts": `const n = items[/'/.source.length]; const m = import("pkg");` },
+				})
+			).passed,
+		).toBe(false);
+		expect(
+			(
+				await importCtrl.validate("mutation", {
+					changedFiles: ["idx2.ts"],
+					fileContents: { "idx2.ts": "const n = items[/import(foo)/.source.length];" },
+				})
+			).passed,
+		).toBe(true);
+		expect(scanTemplateCredentials(`const s = \`${"$"}{items[/'/.source.length]}\`;`)).toBe("clean");
+		expect(scanTemplateCredentials(`const s = \`${"$"}{unclosed`)).toBe("unavailable");
+
+		// Unterminated YAML flow-mapping rejected; horizontal-rule Markdown with later fenced YAML preserved.
+		expect(compileRulesFromText("---\n{paths: ['src/**']}\n- Rule\n", ".pi/rules/flow-map.md")).toEqual([]);
+		expect(
+			compileRulesFromText(
+				"---\n# Overview\n\n- Keep things simple\n\n```yaml\npaths:\n  - src/**\n```\n",
+				".pi/rules/fenced-bt.md",
+			),
+		).toMatchObject([{ scope: ["**/*"] }]);
+		expect(
+			compileRulesFromText(
+				"---\n# Overview\n\n- Keep things simple\n\n~~~yaml\nglobs:\n  - src/**\n~~~\n",
+				".pi/rules/fenced-tilde.md",
+			),
+		).toMatchObject([{ scope: ["**/*"] }]);
+
+		// BUILTIN_FILE_CHECKS is deeply frozen.
+		expect(Object.isFrozen(BUILTIN_FILE_CHECKS)).toBe(true);
+		for (const entry of BUILTIN_FILE_CHECKS) {
+			expect(Object.isFrozen(entry)).toBe(true);
+		}
+
+		// Repeated patch sections for same path: clipping the second section must NOT credit the file.
+		const repeatedClipped = [
+			"--- src/a.ts",
+			"+++ src/a.ts",
+			"@@ -1,1 +1,1 @@",
+			"-const first = 1;",
+			"+const first = 2;",
+			"--- src/a.ts",
+			"+++ src/a.ts",
+			"@@ -10,1 +10,1 @@",
+			`-const second = "${"a".repeat(12 * 1024)}";`,
+			`+const second = "${"b".repeat(13 * 1024)}";`,
+		].join("\n");
+		expect(
+			scopeChangeEvidence(repeatedClipped, ["src/**/*.ts"], ["src/a.ts"], ["src/a.ts"], dir).unpartitionable,
+		).toBe(true);
+		const repeatedIntact = [
+			"--- src/a.ts",
+			"+++ src/a.ts",
+			"@@ -1,1 +1,1 @@",
+			"-const first = 1;",
+			"+const first = 2;",
+			"--- src/a.ts",
+			"+++ src/a.ts",
+			"@@ -10,1 +10,1 @@",
+			"-const second = 1;",
+			"+const second = 2;",
+		].join("\n");
+		expect(
+			scopeChangeEvidence(repeatedIntact, ["src/**/*.ts"], ["src/a.ts"], ["src/a.ts"], dir).unpartitionable,
+		).toBeUndefined();
+
+		// C-quoted POSIX backslash filename: completion-account decodes it cleanly, while rule-evidence-helpers fails closed.
+		const cQuotedDiff = [
+			'diff --git "a/src/a\\\\b.ts" "b/src/a\\\\b.ts"',
+			'--- "a/src/a\\\\b.ts"',
+			'+++ "b/src/a\\\\b.ts"',
+			"@@ -1,1 +1,1 @@",
+			"-const a = 1;",
+			"+const a = 2;",
+		].join("\n");
+		expect(patchPaths(cQuotedDiff)).toEqual(["src/a\\b.ts"]);
+		expect(diffForPath(cQuotedDiff, "src/a\\b.ts")).toContain('diff --git "a/src/a\\\\b.ts" "b/src/a\\\\b.ts"');
+		expect(splitUnifiedDiffSections(cQuotedDiff, dir).some((s) => s.invalid)).toBe(true);
+
+		// Real RepositoryMutationObserver mark ordering: shell_mutation_unattributed then process_tree_untracked stays incomplete.
+		const observer = new RepositoryMutationObserver(new ObjectiveMutationLedger());
+		const mark = (
+			observer as unknown as { mark(objectiveId: string, reason: string, recoverableRoot?: string): void }
+		).mark.bind(observer);
+		mark("o-ord", "shell_mutation_unattributed");
+		expect(observer.hasCoverageGap("o-ord")).toBe(false);
+		mark("o-ord", "process_tree_untracked");
+		expect(observer.hasCoverageGap("o-ord")).toBe(true);
+		expect(observer.deliveryBlockReason("o-ord")).toBe("shell_mutation_unattributed");
+
+		// R9/R10-A: recoverable fingerprint gap clears with recoveredRoots, while permanent process_tree_untracked stays incomplete.
+		const recRoot = join(dir, "rec-repo");
+		const otherRecRoot = join(dir, "other-repo");
+		mkdirSync(recRoot, { recursive: true });
+		mkdirSync(otherRecRoot, { recursive: true });
+		mark("o-rec", "repository_fingerprint_unavailable", recRoot);
+		expect(observer.hasCoverageGap("o-rec")).toBe(true);
+		expect(observer.hasCoverageGap("o-rec", { recoveredRoots: new Set([canonicalizePath(otherRecRoot)]) })).toBe(
+			true,
+		);
+		expect(observer.hasCoverageGap("o-rec", { recoveredRoots: new Set([canonicalizePath(recRoot)]) })).toBe(false);
+		mark("o-rec", "process_tree_untracked");
+		expect(observer.hasCoverageGap("o-rec", { recoveredRoots: new Set([canonicalizePath(recRoot)]) })).toBe(true);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("closes R9/R10-A delivery-root, literal-pathspec, canonical-evidence, and report-artifact isolation contracts", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r10a-"));
+	const outside = mkdtempSync(join(tmpdir(), "pi-r10a-out-"));
+	const repoA = mkdtempSync(join(tmpdir(), "pi-r10a-a-"));
+	const repoB = mkdtempSync(join(tmpdir(), "pi-r10a-b-"));
+	try {
+		const emptyGitConfig = join(dir, "empty.gitconfig");
+		writeFileSync(emptyGitConfig, "", "utf-8");
+		const gitEnv: NodeJS.ProcessEnv = {
+			...withoutInheritedGitLocation(process.env),
+			GIT_CONFIG_NOSYSTEM: "1",
+			GIT_CONFIG_GLOBAL: emptyGitConfig,
+		};
+		delete gitEnv.GIT_CONFIG;
+		const gitCmdArgs = [
+			"-c",
+			"user.email=test@example.com",
+			"-c",
+			"user.name=Test User",
+			"-c",
+			"commit.gpgsign=false",
+			"-c",
+			"core.hooksPath=/dev/null",
+		];
+		const runGit = (cwd: string, ...args: string[]) =>
+			execFileSync("git", [...gitCmdArgs, ...args], { cwd, env: gitEnv, encoding: "utf8" });
+
+		// R9 #1: symlink in checkout A pointing into a subdirectory of checkout B with identical HEAD commits.
+		runGit(repoA, "init");
+		writeFileSync(join(repoA, "a-file.txt"), "v1\n", "utf-8");
+		writeFileSync(join(repoA, "b-file.txt"), "v1\n", "utf-8");
+		runGit(repoA, "add", ".");
+		runGit(repoA, "commit", "-m", "initial");
+		cpSync(repoA, repoB, { recursive: true });
+		mkdirSync(join(repoB, "sub"), { recursive: true });
+		expect(runGit(repoA, "rev-parse", "HEAD").trim()).toBe(runGit(repoB, "rev-parse", "HEAD").trim());
+		const linkIntoB = join(repoA, "link-to-b");
+		let linked = false;
+		try {
+			symlinkSync(join(repoB, "sub"), linkIntoB);
+			linked = true;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code !== "EPERM" && code !== "EACCES") throw error;
+			console.warn(`R9 #1 symlink delivery-root assertion skipped (${code})`);
+		}
+		if (linked) {
+			const resolved = resolvePhysicalDeliveryRoot(linkIntoB);
+			expect(resolved).toEqual({ root: canonicalizePath(repoB), valid: true });
+			expect(resolved.root).not.toBe(canonicalizePath(repoA));
+			const delivery = createRepoGitDelivery(linkIntoB);
+			writeFileSync(join(repoB, "b-file.txt"), "v2-in-b\n", "utf-8");
+			writeFileSync(join(repoA, "a-file.txt"), "v2-in-a\n", "utf-8");
+			const approved = await delivery.certifyOwnedCandidate(["b-file.txt"]);
+			expect(approved.parent).toBe(runGit(repoB, "rev-parse", "HEAD").trim());
+			await expect(delivery.certifyOwnedCandidate(["a-file.txt"])).rejects.toThrow(
+				"delivery_unsafe_unowned_changes",
+			);
+		}
+
+		// R9 #2: literal pathspec `report-?.md` with baseline-dirty `report-a.md` (POSIX only; `?` is invalid on Windows).
+		if (process.platform !== "win32") {
+			const litRepo = join(dir, "lit-repo");
+			mkdirSync(litRepo, { recursive: true });
+			runGit(litRepo, "init");
+			runGit(litRepo, "config", "--local", "user.email", "test@example.com");
+			runGit(litRepo, "config", "--local", "user.name", "Test User");
+			runGit(litRepo, "config", "--local", "commit.gpgsign", "false");
+			runGit(litRepo, "config", "--local", "core.hooksPath", "/dev/null");
+			writeFileSync(join(litRepo, "report-?.md"), "base q\n", "utf-8");
+			writeFileSync(join(litRepo, "report-a.md"), "base a\n", "utf-8");
+			runGit(litRepo, "add", ".");
+			runGit(litRepo, "commit", "-m", "initial");
+			writeFileSync(join(litRepo, "report-a.md"), "dirty baseline a\n", "utf-8");
+			const litDelivery = createRepoGitDelivery(litRepo);
+			writeFileSync(join(litRepo, "report-?.md"), "owned change q\n", "utf-8");
+			const certified = await litDelivery.certifyOwnedCandidate(["report-?.md"]);
+			await litDelivery.commit({
+				paths: ["report-?.md"],
+				approvedParent: certified.parent,
+				approvedTreeOid: certified.tree,
+				message: "update literal report-?",
+			});
+			const committedFiles = runGit(litRepo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "HEAD")
+				.split("\0")
+				.filter(Boolean);
+			expect(committedFiles).toEqual(["report-?.md"]);
+			const statusEntries = runGit(litRepo, "status", "--porcelain=v1", "-z").split("\0").filter(Boolean);
+			expect(statusEntries.some((entry) => entry.endsWith("report-a.md"))).toBe(true);
+			expect(statusEntries.some((entry) => entry.endsWith("report-?.md"))).toBe(false);
+		}
+
+		// R9 #5 + Medium: single snapshot consistency, mixed-trust evidence exclusion, and out-of-root report artifact exclusion.
+		const codePath = join(dir, "src", "code.ts");
+		const reportPath = join(outside, "worker-report.md");
+		mkdirSync(join(dir, "src"), { recursive: true });
+		writeFileSync(codePath, "export const ok = 1;\n", "utf-8");
+		writeFileSync(reportPath, "report text\n", "utf-8");
+		const getSnapshot = vi.fn(() => ({
+			...emptyProjection(),
+			objectives: {
+				o: {
+					objective: {
+						schemaVersion: 1 as const,
+						objectiveId: "o",
+						title: "R9 #5",
+						description: "R9 #5",
+						status: "active" as const,
+						constraints: [],
+						acceptanceCriteria: [],
+						riskBudget: {},
+						createdAt: "",
+						updatedAt: "",
+					},
+					taskIds: [],
+					evidence: [
+						{
+							evidenceId: "e-ok",
+							artifactIds: ["a1"],
+							kind: "test" as const,
+							summary: "ok",
+							trusted: true,
+							createdAt: "",
+						},
+						{
+							evidenceId: "e-bad",
+							artifactIds: ["a2"],
+							kind: "test" as const,
+							summary: "untrusted",
+							trusted: false,
+							createdAt: "",
+						},
+					],
+				},
+			},
+		}));
+		const rt = new SessionObjectiveRuntime({
+			cwd: dir,
+			runtime: { getSnapshot } as unknown as ConstructorParameters<typeof SessionObjectiveRuntime>[0]["runtime"],
+			getGoalState: () => undefined,
+			synchronizeGoalState: () => {},
+			saveGoalState: () => {},
+			emitWarning: () => {},
+			getArtifactStore: () =>
+				({
+					readRef: (id: string) =>
+						id === "a1"
+							? { path: codePath, kind: "file" }
+							: id === "a2"
+								? { path: reportPath, kind: "report" }
+								: undefined,
+				}) as ReturnType<NonNullable<ConstructorParameters<typeof SessionObjectiveRuntime>[0]["getArtifactStore"]>>,
+		});
+		const snap = rt.getCanonicalEvidenceSnapshot("o");
+		expect(getSnapshot).toHaveBeenCalledTimes(1);
+		expect(snap.evidence.map((e) => e.evidenceId)).toEqual(["e-ok"]);
+		expect(rt.getAcceptanceEvidence("o").map((e) => e.evidenceId)).toEqual(["e-ok"]);
+
+		const rules = new SessionProjectRules({
+			cwd: dir,
+			getTrustedRuleSources: () => [{ path: "AGENTS.md", content: "## Postflight\n- Never use inline import" }],
+			getOwnerRulePolicies: () => [],
+			isSystemOneConfigured: () => false,
+			getDecisionEngine: () => undefined,
+			recordRepairWork: vi.fn(),
+		});
+		const postflightSpy = vi.spyOn(rules, "validateTaskPostflight");
+		const controller = new ObjectiveExecutionController({
+			repoRoot: dir,
+			runtime: {
+				reconcileObjective: async () => getSnapshot(),
+				getCanonicalEvidenceSnapshot: () => ({
+					artifacts: [
+						{ path: codePath, kind: "file" },
+						{ path: reportPath, kind: "report" },
+					],
+					evidence: [
+						{
+							evidenceId: "e-ok",
+							artifactIds: ["a1"],
+							kind: "test",
+							summary: "ok",
+							trusted: true,
+							createdAt: "",
+						},
+						{
+							evidenceId: "e-bad",
+							artifactIds: ["a2"],
+							kind: "test",
+							summary: "untrusted",
+							trusted: false,
+							createdAt: "",
+						},
+					],
+				}),
+				ensureRepairTasks: async () => {},
+			},
+			rootExecutor: { execute: async () => {} },
+			observedMutationPaths: () => [],
+			projectRules: rules,
+		});
+		vi.spyOn(controller, "evaluateRouteOnce").mockResolvedValue({
+			schema_version: "1.0",
+			cycle_id: "c",
+			objective_id: "o",
+			route: "retrieve",
+			reason_codes: [],
+		});
+		await controller.runCycles("o", 1);
+		expect(postflightSpy).toHaveBeenCalledTimes(1);
+		const passedInput = postflightSpy.mock.calls[0]?.[0];
+		expect(passedInput?.changedFiles).toEqual([codePath]);
+		expect(passedInput?.changedFiles).not.toContain(reportPath);
+		const proof = passedInput?.boundedDiffEvidence as {
+			acceptanceEvidence: { evidenceId: string }[];
+			verificationMatrix: Record<string, unknown>;
+		};
+		expect(proof.acceptanceEvidence.map((e) => e.evidenceId)).toEqual(["e-ok"]);
+		expect(proof.verificationMatrix).toEqual({ "e-ok": "ok" });
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(outside, { recursive: true, force: true });
+		rmSync(repoA, { recursive: true, force: true });
+		rmSync(repoB, { recursive: true, force: true });
 	}
 });

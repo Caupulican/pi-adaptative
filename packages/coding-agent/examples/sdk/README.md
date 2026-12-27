@@ -36,6 +36,7 @@ import { getModel } from "@caupulican/pi-ai";
 import {
   AuthStorage,
   createAgentSession,
+  createAgentSessionServices,
   DefaultResourceLoader,
   getAgentDir,
   ModelRegistry,
@@ -55,21 +56,21 @@ const { session } = await createAgentSession({ authStorage, modelRegistry });
 const model = getModel("anthropic", "claude-opus-4-5");
 const { session } = await createAgentSession({ model, thinkingLevel: "high", authStorage, modelRegistry });
 
-// Modify prompt
+// Modify prompt (prefer createAgentSessionServices() to resolve project trust automatically)
 const cwd = process.cwd();
 const agentDir = getAgentDir();
-const settingsManager = SettingsManager.create(cwd, agentDir);
+const services = await createAgentSessionServices({ cwd, agentDir });
 const loader = new DefaultResourceLoader({
   cwd,
   agentDir,
-  settingsManager,
+  settingsManager: services.settingsManager,
   systemPromptOverride: (base) => `${base}\n\nBe concise.`,
 });
 await loader.reload();
 const { session } = await createAgentSession({
   cwd,
   agentDir,
-  settingsManager,
+  settingsManager: services.settingsManager,
   resourceLoader: loader,
   authStorage,
   modelRegistry,
@@ -139,7 +140,7 @@ await session.prompt("Hello");
 | `customTools` | `[]` | Additional tool definitions |
 | `resourceLoader` | DefaultResourceLoader | Resource loader for extensions, skills, prompts, themes |
 | `sessionManager` | `SessionManager.create(cwd, ownerSessionStorageRoots(agentDir))` | Persistence; its storage roots name the session's agent directory and orchestration home |
-| `settingsManager` | `SettingsManager.create(cwd, agentDir)` | Settings overrides |
+| `settingsManager` | Trust-resolved `SettingsManager.create(cwd, agentDir, { projectTrusted })` (or prefer `createAgentSessionServices()`) | Settings overrides |
 
 ## Events
 

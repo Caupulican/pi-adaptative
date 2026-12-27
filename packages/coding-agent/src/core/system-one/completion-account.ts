@@ -241,23 +241,109 @@ export function completionChangedPaths(observed: readonly string[], recorded: re
 	return [...new Set([...paths, ...recorded.map((path) => resolvePath(path, paths) ?? path)])];
 }
 
+const GIT_C_ESCAPES: Record<string, number> = {
+	a: 0x07,
+	b: 0x08,
+	f: 0x0c,
+	n: 0x0a,
+	r: 0x0d,
+	t: 0x09,
+	v: 0x0b,
+	"\\": 0x5c,
+	'"': 0x22,
+};
+
+function decodeGitCQuoted(input: string, start: number): { readonly value: string; readonly next: number } | undefined {
+	if (input[start] !== '"') return undefined;
+	const bytes: number[] = [];
+	let i = start + 1;
+	while (i < input.length) {
+		const ch = input[i]!;
+		if (ch === '"') return { value: Buffer.from(bytes).toString("utf8"), next: i + 1 };
+		if (ch === "\\") {
+			i++;
+			if (i >= input.length) return undefined;
+			const esc = input[i]!;
+			const mapped = GIT_C_ESCAPES[esc];
+			if (mapped !== undefined) {
+				bytes.push(mapped);
+				i++;
+				continue;
+			}
+			const octal = input.slice(i, i + 3);
+			if (/^[0-7]{3}$/.test(octal)) {
+				const byte = Number.parseInt(octal, 8);
+				if (byte > 0xff) return undefined;
+				bytes.push(byte);
+				i += 3;
+				continue;
+			}
+			return undefined;
+		}
+		const cp = input.codePointAt(i)!;
+		const char = String.fromCodePoint(cp);
+		for (const byte of Buffer.from(char, "utf8")) bytes.push(byte);
+		i += char.length;
+	}
+	return undefined;
+}
+
+function parseDiffGitHeader(line: string): { readonly from: string; readonly to: string } | undefined {
+	const prefix = "diff --git ";
+	const cleaned = line.endsWith("\r") ? line.slice(0, -1) : line;
+	if (!cleaned.startsWith(prefix)) return undefined;
+	const rest = cleaned.slice(prefix.length);
+	if (rest[0] === '"') {
+		const first = decodeGitCQuoted(rest, 0);
+		if (!first?.value.startsWith("a/") || rest[first.next] !== " ") return undefined;
+		const pos = first.next + 1;
+		if (rest[pos] === '"') {
+			const second = decodeGitCQuoted(rest, pos);
+			if (!second?.value.startsWith("b/") || second.next !== rest.length) return undefined;
+			return { from: first.value.slice(2), to: second.value.slice(2) };
+		}
+		if (!rest.slice(pos).startsWith("b/")) return undefined;
+		return { from: first.value.slice(2), to: rest.slice(pos + 2) };
+	}
+	if (rest.endsWith('"')) {
+		const quoteIdx = rest.indexOf(' "');
+		if (quoteIdx <= 0 || !rest.startsWith("a/")) return undefined;
+		const second = decodeGitCQuoted(rest, quoteIdx + 1);
+		if (!second?.value.startsWith("b/") || second.next !== rest.length) return undefined;
+		return { from: rest.slice(2, quoteIdx), to: second.value.slice(2) };
+	}
+	const match = /^a\/(.+?) b\/(.+)$/.exec(rest);
+	return match ? { from: match[1]!, to: match[2]! } : undefined;
+}
+
 /** The paths named by a patch's `diff --git` headers, preserving any repository qualification. */
 export function patchPaths(patch: string): string[] {
 	const paths: string[] = [];
-	for (const match of patch.matchAll(/^diff --git a\/(.+?) b\/(.+)$/gm)) paths.push(match[2] ?? match[1] ?? "");
-	return paths.filter((path) => path.length > 0);
+	for (const line of patch.split("\n")) {
+		if (!line.startsWith("diff --git ")) continue;
+		const parsed = parseDiffGitHeader(line);
+		if (!parsed) continue;
+		const chosen = parsed.to || parsed.from;
+		if (chosen.length > 0) paths.push(chosen);
+	}
+	return paths;
 }
 
 /** One changed file's complete part of the captured patch. */
 export function diffForPath(patch: string, path: string, omittedChars = 0): string | undefined {
 	const sections = patch.split(/^(?=diff --git )/m);
+	const sectionHeaderPath = (candidate: string): string | undefined => {
+		const end = candidate.indexOf("\n");
+		const firstLine = end === -1 ? candidate : candidate.slice(0, end);
+		return parseDiffGitHeader(firstLine)?.to;
+	};
 	const paths = sections.flatMap((candidate) => {
-		const header = /^diff --git a\/(.+?) b\/(.+)$/m.exec(candidate);
-		return header ? [header[2] ?? ""] : [];
+		const headerPath = sectionHeaderPath(candidate);
+		return headerPath !== undefined ? [headerPath] : [];
 	});
 	const resolved = resolvePath(path, paths);
 	if (resolved === undefined) return undefined;
-	const section = sections.find((candidate) => /^diff --git a\/(.+?) b\/(.+)$/m.exec(candidate)?.[2] === resolved);
+	const section = sections.find((candidate) => sectionHeaderPath(candidate) === resolved);
 	if (section === undefined) return undefined;
 	return omittedChars > 0 && section === sections.at(-1) ? undefined : section;
 }

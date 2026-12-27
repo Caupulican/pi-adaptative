@@ -95,14 +95,13 @@ export function hasProjectTrustInputs(cwd: string): boolean {
 
 /**
  * Whether a project's own settings, instructions and extensions load: a saved /trust decision wins, then the
- * user's default (trusted). A folder with nothing project-owned in it has nothing to trust.
+ * user's default (trusted). An empty folder follows the same decision so files appearing later cannot gain trust.
  */
 export function resolveProjectTrust(
 	cwd: string,
 	store: ProjectTrustStore,
 	defaultMode: "trusted" | "untrusted",
 ): boolean {
-	if (!hasProjectTrustInputs(cwd)) return true;
 	return store.get(cwd) ?? defaultMode === "trusted";
 }
 

@@ -3,6 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
+import { RuntimeUpdateController } from "../src/core/orchestration/runtime-update-controller.ts";
+import type { CreateAgentSessionResultPort } from "../src/core/session-runtime-ports.ts";
+import * as publicSurface from "../src/index.ts";
 import {
 	type AdaptiveRuntimeReadiness,
 	Agent,
@@ -20,6 +23,7 @@ import {
 	computeSkillHealth,
 	createAgentSession,
 	createAgentSessionFromServices,
+	createAgentSessionRuntime,
 	createAgentSessionServices,
 	createRepoGitDelivery,
 	createSessionBoundaryGates,
@@ -44,9 +48,10 @@ import {
 	type OwnerTextRange,
 	ownerSessionStorageRoots,
 	ProjectTrustStore,
+	prepareAgentSessionRuntime,
 	RepositoryMutationObserver,
 	type ResourceProfileOptions,
-	type RuntimeUpdateController,
+	type RuntimeUpdateController as RuntimeUpdateControllerType,
 	readGlobalProjectTrustDefault,
 	readGoalWorkDiff,
 	readWorkDiff,
@@ -185,8 +190,10 @@ describe("SDK public surface", () => {
 		expectTypeOf<OwnerTextRange>().toBeObject();
 		expectTypeOf<SystemOneController>().toBeObject();
 		expectTypeOf<AdaptiveRuntimeReadiness>().toBeObject();
-		expectTypeOf<RuntimeUpdateController>().toBeObject();
+		expectTypeOf<RuntimeUpdateControllerType>().toBeObject();
 		expectTypeOf<Model<Api>>().toBeObject();
+		expect(Object.isFrozen(BUILTIN_FILE_CHECKS)).toBe(true);
+		expect("GH_READ_ONLY" in publicSurface).toBe(false);
 	});
 
 	it("loads models.json from sessionManager storage roots when options.agentDir is omitted", async () => {
@@ -420,6 +427,281 @@ describe("SDK public surface", () => {
 			} else {
 				await loader.dispose();
 			}
+		}
+	});
+
+	it("rolls back shared ModelRegistry and preserves pending registrations on caller-supplied loader after failed startup", async () => {
+		const root = makeTempDir("pi-sdk-rollback-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+
+		const authStorage = AuthStorage.inMemory();
+		const modelRegistry = ModelRegistry.create(authStorage);
+		const settingsManager = SettingsManager.inMemory();
+		const dummyEnvRef = ["$SDK", "RB", "DUMMY", "KEY", "NOT", "REAL"].join("_");
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+			extensionFactories: [
+				(pi) => {
+					pi.registerProvider("sdk-rollback-provider", {
+						baseUrl: "http://127.0.0.1:9/v1",
+						apiKey: dummyEnvRef,
+						api: "openai-completions",
+						models: [
+							{
+								id: "sdk-rollback-model",
+								name: "SDK Rollback Model",
+								reasoning: false,
+								input: ["text"],
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+								contextWindow: 16_384,
+								maxTokens: 4_096,
+							},
+						],
+					});
+				},
+			],
+		});
+		await loader.reload();
+
+		const failingProfile: OrchestrationProfile = {
+			schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+			profileId: "sdk-rollback-missing-model",
+			description: "Profile forcing startup failure after extension provider registration.",
+			role: "explorer",
+			modelPolicy: {
+				mode: "fixed",
+				candidates: [{ provider: "missing-provider", modelId: "missing-model", thinkingLevel: "off" }],
+			},
+			capabilityCeiling: ["filesystem.read"],
+			readOnly: true,
+			toolNames: ["read"],
+			resourceProfileNames: [],
+			dispatchProfileIds: [],
+			budget: { maxTokens: 100_000 },
+			maxConcurrent: 1,
+			leaseTtlMs: 60_000,
+			requireIndependentVerification: false,
+			createdAt: "2026-10-08T00:00:00.000Z",
+			updatedAt: "2026-10-08T00:00:00.000Z",
+		};
+
+		try {
+			await expect(
+				createAgentSession({
+					cwd,
+					agentDir,
+					settingsManager,
+					resourceLoader: loader,
+					authStorage,
+					modelRegistry,
+					sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+					orchestrationProfile: failingProfile,
+					systemOneEnabled: false,
+				}),
+			).rejects.toThrow(/sdk-rollback-missing-model/);
+			expect(modelRegistry.find("sdk-rollback-provider", "sdk-rollback-model")).toBeUndefined();
+			expect(loader.getExtensions().runtime.pendingProviderRegistrations.length).toBeGreaterThan(0);
+		} finally {
+			await loader.dispose();
+		}
+	});
+
+	it("retires old extension providers when a prepared loader reloads with an empty profile", async () => {
+		const root = makeTempDir("pi-sdk-retire-provider-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+
+		const dummyEnvRef = ["$SDK", "RETIRE", "DUMMY", "KEY", "NOT", "REAL"].join("_");
+		const services = await createAgentSessionServices({
+			cwd,
+			agentDir,
+			authStorage: AuthStorage.inMemory(),
+			resourceLoaderOptions: {
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+				extensionFactories: [
+					(pi) => {
+						pi.registerProvider("sdk-retire-provider", {
+							baseUrl: "http://127.0.0.1:9/v1",
+							apiKey: dummyEnvRef,
+							api: "openai-completions",
+							models: [
+								{
+									id: "sdk-retire-model",
+									name: "SDK Retire Model",
+									reasoning: false,
+									input: ["text"],
+									cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+									contextWindow: 16_384,
+									maxTokens: 4_096,
+								},
+							],
+						});
+					},
+				],
+			},
+		});
+		let session: CreateAgentSessionResult["session"] | undefined;
+		try {
+			expect(services.modelRegistry.find("sdk-retire-provider", "sdk-retire-model")?.id).toBe("sdk-retire-model");
+			const created = await createAgentSessionFromServices({
+				services,
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				resourceProfileDefinitions: { empty: { extensions: { block: ["*"] } } },
+				resourceProfiles: ["empty"],
+			});
+			session = created.session;
+			expect(services.modelRegistry.find("sdk-retire-provider", "sdk-retire-model")).toBeUndefined();
+		} finally {
+			if (session) await session.disposeAndWait();
+			else await services.resourceLoader.dispose?.();
+		}
+	});
+
+	it("blocks project SYSTEM.md and additionalExtensionPaths when projectTrusted is false even with on-demand context", async () => {
+		const root = makeTempDir("pi-sdk-untrusted-on-demand-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ projectContextFiles: "on-demand" }));
+		writeFileSync(join(cwd, ".pi", "SYSTEM.md"), "PROJECT_SYSTEM_SHOULD_STAY_BLOCKED");
+		const extPath = join(cwd, ".pi", "project-ext.ts");
+		writeFileSync(extPath, "export default function () {}\n");
+
+		const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			additionalExtensionPaths: [extPath],
+		});
+		try {
+			await loader.reload();
+			expect(loader.getSystemPrompt() ?? "").not.toContain("PROJECT_SYSTEM_SHOULD_STAY_BLOCKED");
+			expect(loader.getExtensions().extensions.some((ext) => ext.path === extPath)).toBe(false);
+		} finally {
+			await loader.dispose();
+		}
+	});
+
+	it("keeps an initially empty directory untrusted under projectTrust: untrusted after .pi/rules appears", () => {
+		const root = makeTempDir("pi-sdk-empty-untrusted-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ projectTrust: "untrusted" }));
+
+		const store = new ProjectTrustStore(agentDir, { readOnly: true });
+		const defaultMode = readGlobalProjectTrustDefault(agentDir);
+		expect(defaultMode).toBe("untrusted");
+		expect(resolveProjectTrust(cwd, store, defaultMode)).toBe(false);
+
+		mkdirSync(join(cwd, ".pi", "rules"), { recursive: true });
+		writeFileSync(join(cwd, ".pi", "rules", "rule.md"), "Follow local rules.\n");
+		expect(resolveProjectTrust(cwd, store, defaultMode)).toBe(false);
+	});
+
+	it("combines service diagnostics with activation warnings on CreateAgentSessionResultPort", async () => {
+		const root = makeTempDir("pi-sdk-diagnostics-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+
+		expectTypeOf<CreateAgentSessionResultPort>().toHaveProperty("diagnostics");
+		const runtime = await createAgentSessionRuntime(
+			async ({ cwd: nextCwd, agentDir: nextAgentDir, sessionStartEvent }) => {
+				const services = await createAgentSessionServices({
+					cwd: nextCwd,
+					agentDir: nextAgentDir,
+					authStorage: AuthStorage.inMemory(),
+					extensionFlagValues: new Map([["unknown-sdk-flag", true]]),
+					resourceLoaderOptions: {
+						noExtensions: true,
+						noSkills: true,
+						noPromptTemplates: true,
+						noThemes: true,
+						noContextFiles: true,
+					},
+				});
+				return prepareAgentSessionRuntime({
+					activate: async (sessionManager) => {
+						const activated = await createAgentSessionFromServices({
+							services,
+							sessionManager,
+							sessionStartEvent,
+							resourceProfiles: ["nonexistent-sdk-profile"],
+						});
+						return {
+							...activated,
+							services,
+							diagnostics: [...services.diagnostics, ...(activated.diagnostics ?? [])],
+						};
+					},
+					dispose: () => services.resourceLoader.dispose?.(),
+				});
+			},
+			{
+				cwd,
+				agentDir,
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+			},
+		);
+		try {
+			expect(runtime.diagnostics.some((d) => d.message.includes("unknown-sdk-flag"))).toBe(true);
+			expect(runtime.diagnostics.some((d) => d.message.includes("nonexistent-sdk-profile"))).toBe(true);
+		} finally {
+			await runtime.dispose();
+		}
+	});
+
+	it("preserves caller-supplied options.runtimeUpdateController identity on the created session", async () => {
+		const root = makeTempDir("pi-sdk-runtime-updates-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+
+		const sessionManager = SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd);
+		const customController = new RuntimeUpdateController({
+			sessionManager,
+			getMessages: () => [],
+			reload: async () => {},
+			appendNotice: async () => {},
+			ownsProcessSingletons: () => false,
+		});
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			sessionManager,
+			authStorage: AuthStorage.inMemory(),
+			runtimeUpdateController: customController,
+			systemOneEnabled: false,
+		});
+		try {
+			expect(session.runtimeUpdates).toBe(customController);
+		} finally {
+			await session.disposeAndWait();
 		}
 	});
 });

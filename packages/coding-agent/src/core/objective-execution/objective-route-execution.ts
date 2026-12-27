@@ -1,12 +1,18 @@
 /** Chooses an eligible executor for an objective route and owns the worker admission and release. */
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { RunningAttemptWaitOutcome } from "../../kernel/session-contracts.ts";
+import { pathContains } from "../../kernel/utils/paths.ts";
+import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
 import type { ResponsibilityStatement } from "../dedup/index.ts";
 import { type ExpertBinding, NoEligibleExpertError } from "../expert-routing/contracts.ts";
 import { buildWorkerCapabilityRequest } from "../expert-routing/request-builder.ts";
 import type { ExpertReservation } from "../expert-routing/service.ts";
 import type { WorkerResultContract } from "../orchestration/contracts.ts";
-import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
+import {
+	type AttemptRuntimeState,
+	type TaskRuntimeProjection,
+	terminalAttemptStatus,
+} from "../orchestration/task-runtime-state.ts";
 import { ObjectiveExecutionInterruptedError } from "./current-objective-execution.ts";
 import type { ObjectiveExecutionControllerDeps } from "./objective-execution-controller.ts";
 import { completionFailuresToRepairWork } from "./objective-repair-work.ts";
@@ -23,11 +29,18 @@ import {
 	isWaitRecoveryRoute,
 	SAME_LANE_VERIFICATION_RECOVERY_REASON_CODE,
 } from "./objective-route-policy.ts";
+import { artifactUriToPath } from "./session-objective-runtime.ts";
 
 interface RouteExecutionPorts {
 	deps: Pick<
 		ObjectiveExecutionControllerDeps,
-		"rootExecutor" | "workerDispatcher" | "chooseExecutor" | "expertSelector" | "responsibilityController" | "runtime"
+		| "rootExecutor"
+		| "workerDispatcher"
+		| "chooseExecutor"
+		| "expertSelector"
+		| "responsibilityController"
+		| "repoRoot"
+		| "runtime"
 	>;
 	cycle: number;
 	assertCurrent(): void;
@@ -342,9 +355,30 @@ export async function dispatchObjectiveRoute(
 
 	// FC-041: Post-mutation responsibility guard before task acceptance
 	if (route.route === "implement" && ports.deps.responsibilityController && responsibilityStatement) {
-		const artifacts = (await ports.deps.runtime.getArtifacts?.(objectiveId)) ?? [];
-		const resolved = artifacts.filter((a) => !a.unresolved).map((a) => a.path);
-		const changedFiles = resolved.length > 0 ? resolved : [responsibilityStatement.targetLocation];
+		const rootReal = ports.deps.repoRoot ? canonicalizePath(resolvePath(ports.deps.repoRoot)) : undefined;
+		const task = runtime.tasks[taskId];
+		const filePaths = new Set<string>();
+		for (const attemptId of task?.attemptIds ?? []) {
+			const attempt = runtime.attempts[attemptId];
+			if (!attempt || !terminalAttemptStatus(attempt.status)) continue;
+			const result = attempt.result;
+			if (!result || result.objectiveId !== objectiveId) continue;
+			for (const artifact of result.artifacts) {
+				if (artifact.kind !== "file") continue;
+				const resolvedPath = artifactUriToPath(artifact.uri);
+				if (!resolvedPath) continue;
+				if (rootReal) {
+					try {
+						const abs = canonicalizePath(resolvePath(resolvedPath, rootReal));
+						if (!pathContains(rootReal, abs)) continue;
+						filePaths.add(abs);
+					} catch {}
+				} else {
+					filePaths.add(resolvedPath);
+				}
+			}
+		}
+		const changedFiles = filePaths.size > 0 ? [...filePaths] : [responsibilityStatement.targetLocation];
 		for (const mutatedFile of changedFiles) {
 			const postVerdict = await ports.deps.responsibilityController.postMutation({
 				objectiveId,

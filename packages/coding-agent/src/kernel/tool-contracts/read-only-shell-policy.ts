@@ -379,16 +379,7 @@ const PACKAGE_MANAGER_NETWORK_SUBCOMMANDS: ReadonlyMap<string, ReadonlySet<strin
 		] as const
 	).map(([name, subcommands]): [string, ReadonlySet<string>] => [name, new Set<string>(subcommands)]),
 );
-const GIT_NETWORK_SUBCOMMANDS = new Set([
-	"clone",
-	"fetch",
-	"fetch-pack",
-	"ls-remote",
-	"pull",
-	"push",
-	"request-pull",
-	"send-pack",
-]);
+const GIT_NETWORK_SUBCOMMANDS = new Set("clone fetch fetch-pack ls-remote pull push request-pull send-pack".split(" "));
 const GIT_NETWORK_ACTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
 	["remote", new Set(["prune", "set-head", "show", "update"])],
 	["submodule", new Set(["add", "update"])],
@@ -3111,6 +3102,11 @@ function wrappedInvocation(args: readonly string[], depth: number, out: ShellExe
 	}
 	return undefined;
 }
+const GIT_BUILTINS = new Set(
+	"add am apply archive bisect blame branch bundle cat-file check-attr check-ignore checkout cherry-pick clean commit commit-tree config count-objects describe diff diff-tree for-each-ref format-patch fsck gc grep hash-object help init log ls-files ls-tree merge merge-base mv name-rev notes read-tree rebase reflog remote reset restore rev-list rev-parse revert rm shortlog show show-ref stash status submodule switch symbolic-ref tag update-index update-ref verify-commit verify-tag version worktree write-tree".split(
+		" ",
+	),
+);
 /** Parse `git -c alias.NAME=VALUE ... NAME [args]`; `--config-env` aliases are unreadable. */
 export function parseGitInlineAlias(args: readonly string[]) {
 	if (executableName(args[0] ?? "") !== "git") return undefined;
@@ -3125,7 +3121,9 @@ export function parseGitInlineAlias(args: readonly string[]) {
 		if (m) aliases.set(m[1]!.toLowerCase(), env ? null : m[2]!);
 	}
 	const [n, globals, rest] = [args[i] ?? "", args.slice(1, i), args.slice(i + 1)];
-	const v = aliases.get(n.toLowerCase());
+	const lower = n.toLowerCase();
+	if (GIT_NETWORK_SUBCOMMANDS.has(lower) || GIT_BUILTINS.has(lower)) return undefined;
+	const v = aliases.get(lower);
 	if (v === undefined) return undefined;
 	if (v === null) return { kind: "unreadable" as const, reason: `git alias ${n} comes from --config-env` };
 	if (v.startsWith("!")) return { kind: "shell" as const, body: v.slice(1), rest };
