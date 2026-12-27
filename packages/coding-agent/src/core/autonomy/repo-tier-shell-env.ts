@@ -1,4 +1,5 @@
 /** POSIX env-prefix, inline-shell wrapper, and printf formatting helpers for repo-tier shell policy. */
+import type { ShellToken, StrippedPosixHereDocuments } from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { commandBasename, type EdgeOperation } from "./edge-policy.ts";
 import {
 	type ExpandedShellArg,
@@ -369,4 +370,68 @@ export function classifyUnresolvedSecurityArgs(
 			push("operation.irreversible", `runs ${tool} with unresolved subcommand or flag`);
 	}
 	return out;
+}
+
+const UNSAFE_UNJUDGED_RE =
+	/program named by an expansion|nests (?:wrappers|command lines) deeper|eval runs text|runs an encoded command/;
+
+export function isGitWorktreeDiscard(subcommand: string, rest: readonly string[]): boolean {
+	const options = rest.filter((token) => token.startsWith("-")).map((token) => token.toLowerCase());
+	const args = rest.filter((token) => !token.startsWith("-"));
+	switch (subcommand) {
+		case "reset":
+			return options.includes("--hard") || options.includes("--merge");
+		case "clean":
+			return options.some((opt) => opt === "--force" || /^-[a-z]*f/.test(opt));
+		case "checkout":
+			return rest.includes("--") || (args.length > 0 && args.every((t) => t === "."));
+		case "restore":
+			return args.length > 0 && !options.some((opt) => opt === "--staged" || opt === "-s");
+		case "stash":
+			return ["push", "save", "drop", "clear"].includes(args[0]?.toLowerCase() ?? "push");
+		default:
+			return false;
+	}
+}
+
+export function hereDocPrepassIssue(stripped: StrippedPosixHereDocuments): string | undefined {
+	return (
+		stripped.unresolvedReason ?? (stripped.unclosed ? "Shell command contains an unclosed here-document." : undefined)
+	);
+}
+
+export function mapHereDocTargets(
+	tokens: readonly ShellToken[],
+	bodies: readonly (string | null)[] | undefined,
+): Map<ShellToken, string> | "mismatch" | undefined {
+	if (!bodies?.length) return undefined;
+	const map = new Map<ShellToken, string>();
+	let idx = 0;
+	for (let i = 0; i < tokens.length; i++) {
+		const token = tokens[i]!;
+		if (token.kind !== "redirect" || !/^\d*<<-?$/u.test(token.value)) continue;
+		const target = tokens[i + 1];
+		if (target?.kind !== "arg" || idx >= bodies.length) return "mismatch";
+		const body = bodies[idx++];
+		if (body !== null && body !== undefined) map.set(target, body);
+		i++;
+	}
+	return idx === bodies.length ? map : "mismatch";
+}
+
+function isShellQueryOnly(args: readonly ExpandedShellArg[]): boolean {
+	for (const a of args.slice(1)) {
+		if (a.unresolved || a.value === "-s" || a.value === "--") return false;
+		if (/^(?:--version|--help)$/u.test(a.value)) return true;
+	}
+	return false;
+}
+
+export function isUnsafeUnjudgedShellExecution(
+	unjudged: readonly string[],
+	args: readonly ExpandedShellArg[],
+): boolean {
+	return unjudged.some(
+		(u) => UNSAFE_UNJUDGED_RE.test(u) || (u.includes("runs commands from its input") && !isShellQueryOnly(args)),
+	);
 }

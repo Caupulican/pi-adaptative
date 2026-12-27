@@ -121,6 +121,7 @@ export interface ResourceLoaderSettingsSource {
 	replaceDiscoveredResourceProfileDefinitions(
 		profiles: Record<string, ResourceProfileSettings>,
 		projectProfiles?: Record<string, ResourceProfileSettings>,
+		projectTrustProfiles?: Record<string, ResourceProfileSettings>,
 	): void;
 	setPackages(packages: PackageSource[]): void;
 	setProjectPackages(packages: PackageSource[]): void;
@@ -132,7 +133,6 @@ export {
 	type ThreatScope,
 } from "./security/context-threat-scanner.ts";
 export { isGlobalAgentsFile, loadProjectContextFiles, loadRawProjectContextFiles };
-
 export interface ResourceExtensionPaths {
 	skillPaths?: Array<{ path: string; metadata: PathMetadata }>;
 	promptPaths?: Array<{ path: string; metadata: PathMetadata }>;
@@ -541,11 +541,21 @@ export class DefaultResourceLoader implements ResourceLoader {
 			.filter((path) => !this.isInstructionPathAdmitted(path))
 			.map((path) => (exact ? resolvePath(path, this.cwd) : this.resolveExactOrTrimmedPath(path)));
 	}
-	private collectAdmittedAgentsProfiles(projectRoots?: readonly string[]): {
-		rawAgentsFiles: RawContextFile[];
-		agentEmbeddedProfiles: Record<string, ResourceProfileSettings>;
-		projectAgentEmbeddedProfiles: Record<string, ResourceProfileSettings>;
-	} {
+	private isGloballyAdmittedAgentsFile(file: RawContextFile, projectRoots?: readonly string[]): boolean {
+		const opts = { ignoreProject: true, includeDiscovered: false };
+		return (
+			file.isGlobal &&
+			!this.isProjectInstructionPath(file.path, projectRoots) &&
+			!isResourceExplicitlyDisabledWithCanonical(
+				this.settingsManager,
+				"agents",
+				file.path,
+				...this.profileArgs(file.path),
+				opts,
+			)
+		);
+	}
+	private collectAdmittedAgentsProfiles(projectRoots?: readonly string[]) {
 		// Global files always load; project/ancestor files require `projectContextFiles: "on-demand"` and no `-nc`.
 		// Metadata-only discovery of `<resource-profile>` blocks; denied/disabled files never read from disk.
 		const rawAgentsFiles = loadRawProjectContextFiles({
@@ -559,10 +569,9 @@ export class DefaultResourceLoader implements ResourceLoader {
 					includeDiscovered: false,
 				}),
 		});
-		return {
-			rawAgentsFiles,
-			...collectAgentsEmbeddedProfiles(rawAgentsFiles, this.settingsManager.getActiveResourceProfileNames()),
-		};
+		const active = this.settingsManager.getActiveResourceProfileNames();
+		const isGlobal = (f: RawContextFile) => this.isGloballyAdmittedAgentsFile(f, projectRoots);
+		return { rawAgentsFiles, ...collectAgentsEmbeddedProfiles(rawAgentsFiles, active, isGlobal) };
 	}
 	private profileBases(p: string, m?: Pick<PathMetadata, "scope" | "baseDir">, fallback?: string): string[] {
 		return resolveResourceProfileBaseDirs(p, {
@@ -590,7 +599,23 @@ export class DefaultResourceLoader implements ResourceLoader {
 	private allowResource(k: ResourceProfileKind, p: string, m?: Pick<PathMetadata, "scope" | "baseDir">) {
 		return isResourcePathAllowedWithCanonical(this.settingsManager, k, p, ...this.profileArgs(p, m));
 	}
-	/** The configured packages' resources; a loader that installs nothing skips each package that is not installed. */
+	private resolveWithProfiles(
+		p: ReturnType<typeof collectAgentsEmbeddedProfiles>,
+		deny: ResourceReloadOptions["getExtensionAdmissionDenial"],
+		readOnly = false,
+	) {
+		const onMiss = this.installMissingPackages ? undefined : async () => "skip" as const;
+		const flags = [this.noExtensions, this.noSkills, this.noPromptTemplates, this.noThemes];
+		const enabled = (["extensions", "skills", "prompts", "themes"] as const).filter((_, i) => !flags[i]);
+		return this.packageManager.resolve(onMiss, {
+			additionalDiscoveredProfiles: p.agentEmbeddedProfiles,
+			additionalProjectTrustDiscoveredProfiles: p.projectTrustAgentEmbeddedProfiles,
+			additionalProjectDiscoveredProfiles: p.projectAgentEmbeddedProfiles,
+			getExtensionAdmissionDenial: deny,
+			skipEmbeddedProfileSync: readOnly,
+			...(readOnly ? {} : { enabledResourceTypes: enabled }),
+		});
+	}
 	private async resolveConfiguredPackages(
 		skipSettings = false,
 		roots?: readonly string[],
@@ -598,27 +623,20 @@ export class DefaultResourceLoader implements ResourceLoader {
 		readOnlyDiscovery = false,
 	) {
 		if (!skipSettings) await this.settingsManager.reload();
-		const { rawAgentsFiles, agentEmbeddedProfiles, projectAgentEmbeddedProfiles } = readOnlyDiscovery
-			? { rawAgentsFiles: [], agentEmbeddedProfiles: {}, projectAgentEmbeddedProfiles: {} }
-			: this.collectAdmittedAgentsProfiles(roots);
-		const onMissing = this.installMissingPackages ? undefined : async () => "skip" as const;
-		const flags = [this.noExtensions, this.noSkills, this.noPromptTemplates, this.noThemes];
-		const enabledResourceTypes = readOnlyDiscovery
-			? undefined
-			: (["extensions", "skills", "prompts", "themes"] as const).filter((_, i) => !flags[i]);
-		const resolvedPaths = await this.packageManager.resolve(onMissing, {
-			additionalDiscoveredProfiles: agentEmbeddedProfiles,
-			additionalProjectDiscoveredProfiles: projectAgentEmbeddedProfiles,
-			getExtensionAdmissionDenial: this.composeDenial(outerDenial),
-			skipEmbeddedProfileSync: readOnlyDiscovery,
-			...(enabledResourceTypes ? { enabledResourceTypes } : {}),
-		});
+		const empty = {
+			rawAgentsFiles: [] as RawContextFile[],
+			agentEmbeddedProfiles: {},
+			projectTrustAgentEmbeddedProfiles: {},
+			projectAgentEmbeddedProfiles: {},
+		};
+		const admitted = readOnlyDiscovery ? empty : this.collectAdmittedAgentsProfiles(roots);
+		const deny = this.composeDenial(outerDenial);
+		const resolvedPaths = await this.resolveWithProfiles(admitted, deny, readOnlyDiscovery);
 		const resolvedAdditionalExtensionPaths = this.resolveAdditionalExtensionSources();
 		const additionalExtensionPaths = this.filterInstructionPaths(resolvedAdditionalExtensionPaths);
-		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(additionalExtensionPaths, {
-			temporary: true,
-			exact: true,
-		});
+		const cliOpts = { temporary: true, exact: true };
+		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(additionalExtensionPaths, cliOpts);
+		const rawAgentsFiles = admitted.rawAgentsFiles;
 		return {
 			resolvedPaths,
 			additionalExtensionPaths,
@@ -832,29 +850,25 @@ export class DefaultResourceLoader implements ResourceLoader {
 	): Promise<{ extension: Extension | null; error: string | null; displaced?: Extension[] }> {
 		const { exact, metadata, authority = "explicit", assertAdmitted } = options ?? {};
 		const { finalPath } = this.checkExtensionAdmission(extensionPath, this.cwd, metadata?.scope, options);
-		const replacesOwners = new Set(
-			this.extensionsResult.extensions
-				.filter(
-					(e) =>
-						e.path === extensionPath ||
-						e.resolvedPath === extensionPath ||
-						e.path === finalPath ||
-						e.resolvedPath === finalPath,
-				)
-				.map((e) => e.disposers),
-		);
+		const matchesTarget = (e: Extension) =>
+			e.path === extensionPath ||
+			e.resolvedPath === extensionPath ||
+			e.path === finalPath ||
+			e.resolvedPath === finalPath;
+		const replacesOwners = new Set(this.extensionsResult.extensions.filter(matchesTarget).map((e) => e.disposers));
+		const opts = {
+			exact,
+			scope: metadata?.scope,
+			authority,
+			assertAdmitted,
+			...(replacesOwners.size > 0 ? { replacesOwners } : {}),
+		};
 		const result = await this.loadAdmittedExtension(
 			extensionPath,
 			this.cwd,
 			this.eventBus,
 			this.extensionsResult.runtime,
-			{
-				exact,
-				scope: metadata?.scope,
-				authority,
-				assertAdmitted,
-				...(replacesOwners.size > 0 ? { replacesOwners } : {}),
-			},
+			opts,
 		);
 		let displaced: Extension[] | undefined;
 		if (result.extension && !result.error) {
@@ -909,19 +923,15 @@ export class DefaultResourceLoader implements ResourceLoader {
 			replacesOwners?: ReadonlySet<object>;
 		},
 	): Promise<{ extension: Extension | null; error: string | null }> {
-		const check = () => this.checkExtensionAdmission(extensionPath, cwd, options?.scope, options);
+		const { scope, authority, replacesOwners } = options ?? {};
+		const check = () => this.checkExtensionAdmission(extensionPath, cwd, scope, options);
 		const { finalPath, toolOnly } = check();
 		const assertAdmitted = () => {
 			const recheck = check();
 			if (recheck.error !== null) throw new Error(recheck.error);
-			assertExtensionAdmitted(this, recheck.finalPath, options?.scope);
-			if (options?.authority) {
-				const reason = this.policyDenial(
-					recheck.finalPath,
-					options.authority,
-					options.scope ? { scope: options.scope } : undefined,
-					cwd,
-				);
+			assertExtensionAdmitted(this, recheck.finalPath, scope);
+			if (authority) {
+				const reason = this.policyDenial(recheck.finalPath, authority, scope ? { scope } : undefined, cwd);
 				if (reason !== undefined) throw new Error(reason);
 			}
 			options?.assertAdmitted?.();
@@ -937,7 +947,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 			agentDir: this.agentDir,
 			assertAdmitted,
 			...(toolOnly ? { toolOnly } : {}),
-			...(options?.replacesOwners ? { replacesOwners: options.replacesOwners } : {}),
+			...(replacesOwners ? { replacesOwners } : {}),
 		});
 	}
 	/** Read the live filter once per list. Built-in themes have no path and always remain available. */
@@ -1034,17 +1044,13 @@ export class DefaultResourceLoader implements ResourceLoader {
 		let loaded: readonly Extension[] = [];
 		let candidate: LoadExtensionsResult | undefined;
 		try {
-			const {
-				resolvedPaths,
-				additionalExtensionPaths,
-				resolvedAdditionalExtensionPaths,
-				cliExtensionPaths,
-				rawAgentsFiles,
-			} = await this.resolveConfiguredPackages(
+			const pkg = await this.resolveConfiguredPackages(
 				options.skipSettingsReload,
 				undefined,
 				options.getExtensionAdmissionDenial,
 			);
+			const { resolvedPaths, additionalExtensionPaths, resolvedAdditionalExtensionPaths, cliExtensionPaths } = pkg;
+			const { rawAgentsFiles } = pkg;
 			let activeResolvedPaths = resolvedPaths;
 			const metadataByPath = new Map<string, PathMetadata>();
 			this.extensionSkillSourceInfos = new Map();
@@ -1133,47 +1139,55 @@ export class DefaultResourceLoader implements ResourceLoader {
 			extensionsResult.extensions.push(...inlineExtensions.extensions);
 			extensionsResult.errors.push(...inlineExtensions.errors);
 			// Drop any context file whose canonical target changed while extensions loaded, before skills/prompts/themes.
-			const stableRawAgentsFiles = rawAgentsFiles.filter(
-				(file) => canonicalizePath(resolvePath(file.path, this.cwd)) === file.canonicalPath,
-			);
-			if (stableRawAgentsFiles.length < rawAgentsFiles.length) {
-				const stableSet = new Set(stableRawAgentsFiles);
-				const dropped = collectAgentsEmbeddedProfiles(
-					rawAgentsFiles.filter((f) => !stableSet.has(f)),
-					undefined,
-				);
-				if (
-					Object.keys(dropped.agentEmbeddedProfiles).length ||
-					Object.keys(dropped.projectAgentEmbeddedProfiles).length
-				) {
-					const stable = collectAgentsEmbeddedProfiles(
-						stableRawAgentsFiles,
-						this.settingsManager.getActiveResourceProfileNames(),
-					);
-					const flags = [this.noExtensions, this.noSkills, this.noPromptTemplates, this.noThemes];
-					activeResolvedPaths = await this.packageManager.resolve(
-						this.installMissingPackages ? undefined : async () => "skip" as const,
-						{
-							additionalDiscoveredProfiles: stable.agentEmbeddedProfiles,
-							additionalProjectDiscoveredProfiles: stable.projectAgentEmbeddedProfiles,
-							getExtensionAdmissionDenial: deny,
-							enabledResourceTypes: (["extensions", "skills", "prompts", "themes"] as const).filter(
-								(_, i) => !flags[i],
-							),
-						},
-					);
-					const evicted: Extension[] = [];
-					extensionsResult.extensions = extensionsResult.extensions.filter((ext) => {
-						const denied = (checkByPath.get(ext.path) ?? checkByPath.get(ext.resolvedPath))?.() !== undefined;
-						if (denied) evicted.push(ext);
-						return !denied;
-					});
-					if (evicted.length > 0) {
-						await disposeExtensionEventSubscriptions(evicted);
-						purgeEvictedExtensionsFromRuntime(extensionsResult.runtime, evicted);
+			let stableRawAgentsFiles = rawAgentsFiles;
+			const isStable = (f: RawContextFile) => canonicalizePath(resolvePath(f.path, this.cwd)) === f.canonicalPath;
+			const hasProfiles = (d: ReturnType<typeof collectAgentsEmbeddedProfiles>) =>
+				Object.values(d).some((m) => Object.keys(m).length > 0);
+			const reconcileStable = async (files: RawContextFile[], target = extensionsResult) => {
+				const names = this.settingsManager.getActiveResourceProfileNames();
+				const s = collectAgentsEmbeddedProfiles(files, names, (f) => this.isGloballyAdmittedAgentsFile(f));
+				const resolved = await this.resolveWithProfiles(s, deny);
+				const evicted: Extension[] = [];
+				target.extensions = target.extensions.filter((ext) => {
+					const denied = (checkByPath.get(ext.path) ?? checkByPath.get(ext.resolvedPath))?.() !== undefined;
+					if (denied) evicted.push(ext);
+					return !denied;
+				});
+				if (evicted.length > 0) {
+					await disposeExtensionEventSubscriptions(evicted);
+					purgeEvictedExtensionsFromRuntime(target.runtime, evicted);
+				}
+				return resolved;
+			};
+			const runDriftLoop = async (postCommit: boolean) => {
+				for (let pass = 0, max = stableRawAgentsFiles.length; pass <= max; pass++) {
+					const nextStable = stableRawAgentsFiles.filter(isStable);
+					if (nextStable.length === stableRawAgentsFiles.length) break;
+					const nextSet = new Set(nextStable);
+					const droppedFiles = stableRawAgentsFiles.filter((f) => !nextSet.has(f));
+					stableRawAgentsFiles = nextStable;
+					reloadCanonicalPaths.clear();
+					if (hasProfiles(collectAgentsEmbeddedProfiles(droppedFiles))) {
+						const target = postCommit ? candidate : extensionsResult;
+						const resolved = await reconcileStable(stableRawAgentsFiles, target);
+						if (!postCommit) activeResolvedPaths = resolved;
+						else {
+							this.updateSkillsFromPaths(this.lastSkillPaths, metadataByPath);
+							this.updatePromptsFromPaths(this.lastPromptPaths, metadataByPath);
+							this.updateThemesFromPaths(this.lastThemePaths, metadataByPath);
+						}
+					}
+					if (postCommit) {
+						const droppedPaths = new Set(droppedFiles.map((f) => f.path));
+						this.lastAgentsFilePaths = stableRawAgentsFiles.map((f) => f.path);
+						this.agentsFiles = this.agentsFiles.filter(
+							(f) => !droppedPaths.has(f.path) && this.allowResource("agents", f.path),
+						);
+						this.admittedAgentsCanonical = new Map(this.agentsFiles.map(toPair));
 					}
 				}
-			}
+			};
+			await runDriftLoop(false);
 			const enabledSkillResources = getEnabledResources(activeResolvedPaths.skills).filter(admitted);
 			const enabledPrompts = getEnabledResources(activeResolvedPaths.prompts)
 				.filter(admitted)
@@ -1190,6 +1204,8 @@ export class DefaultResourceLoader implements ResourceLoader {
 			if (this.extensionsOverride) loaded = [...loaded];
 			candidate = this.extensionsOverride ? this.extensionsOverride(extensionsResult) : extensionsResult;
 			if (options.failOnExtensionErrors) assertNoExtensionReloadErrors(candidate.errors, "preflight");
+			if (!stableRawAgentsFiles.every(isStable))
+				throw new Error("Context file canonical target changed during reload");
 			this.extensionsResult = candidate;
 			this.applyExtensionSourceInfo(this.extensionsResult.extensions, metadataByPath);
 			const additionalSkillPaths = this.filterInstructionPaths(this.additionalSkillPaths);
@@ -1306,6 +1322,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 				this.pendingReloadSnapshot = snapshot;
 			} else {
 				await disposeExtensionEventSubscriptions(snapshot.extensionsResult.extensions);
+				await runDriftLoop(true);
 			}
 		} catch (error) {
 			const discarded = new Set([...loaded, ...(candidate?.extensions ?? [])]);
@@ -1580,20 +1597,26 @@ export class DefaultResourceLoader implements ResourceLoader {
 		for (const ext of extensions) for (const n of ext.flags.keys()) check(ext, `Flag "--${n}"`);
 	}
 }
-function collectAgentsEmbeddedProfiles(files: readonly RawContextFile[], activeProfileNames?: readonly string[]) {
+function collectAgentsEmbeddedProfiles(
+	files: readonly RawContextFile[],
+	activeProfileNames?: readonly string[],
+	isGlobalAdmitted?: (file: RawContextFile) => boolean,
+) {
 	const agentEmbeddedProfiles: Record<string, ResourceProfileSettings> = {};
+	const projectTrustAgentEmbeddedProfiles: Record<string, ResourceProfileSettings> = {};
 	const projectAgentEmbeddedProfiles: Record<string, ResourceProfileSettings> = {};
 	const names = activeProfileNames?.length ? [...activeProfileNames] : undefined;
 	for (const file of files) {
+		const target = !file.isGlobal
+			? projectAgentEmbeddedProfiles
+			: !isGlobalAdmitted || isGlobalAdmitted(file)
+				? agentEmbeddedProfiles
+				: projectTrustAgentEmbeddedProfiles;
 		try {
-			collectResourceProfileBlocks(
-				file.rawContent,
-				names,
-				file.isGlobal ? agentEmbeddedProfiles : projectAgentEmbeddedProfiles,
-			);
+			collectResourceProfileBlocks(file.rawContent, names, target);
 		} catch {}
 	}
-	return { agentEmbeddedProfiles, projectAgentEmbeddedProfiles };
+	return { agentEmbeddedProfiles, projectTrustAgentEmbeddedProfiles, projectAgentEmbeddedProfiles };
 }
 function purgeEvictedExtensionsFromRuntime(rt: ExtensionRuntime, evicted: readonly Extension[]): void {
 	const prune = <T>(

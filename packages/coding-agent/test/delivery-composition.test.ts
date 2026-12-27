@@ -24,6 +24,8 @@ import {
 import {
 	type LocalGitDestinationIdentity,
 	readPackageIdentity,
+	sanitizeDeliveryErrorText,
+	sanitizeDeliveryRegistry,
 } from "../src/core/objective-execution/delivery-intent.ts";
 import {
 	CandidateChangedBeforeDispatch,
@@ -33,6 +35,7 @@ import {
 	createRepoGitDelivery,
 	type DeliveryProofObservation,
 	type DeliveryProofQuery,
+	deliveryGitExecSeam,
 	PushProofError,
 	provePushReceipt,
 	TagPushProofError,
@@ -43,7 +46,6 @@ import { createRepoReleaseDelivery } from "../src/core/objective-execution/relea
 import { emptyProjection } from "../src/core/orchestration/task-runtime-projection.ts";
 import { goalObjectiveId } from "../src/core/orchestration/work-state-projection.ts";
 import { DEFAULT_STEERING_POLICY, SystemOneSteeringPlane } from "../src/core/steering/index.ts";
-import * as execMod from "../src/core/util/exec.ts";
 import { withoutInheritedGitLocation } from "../src/core/util/exec.ts";
 import { SYSTEM_TIMER_SOURCE } from "../src/core/util/timer-port.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
@@ -1410,12 +1412,13 @@ it("sanitizes custom releaseExecutor.preparePublish() before JEV-028 in Objectiv
 				status: "active",
 				constraints: [],
 				riskBudget: {},
+				acceptanceCriteria: [],
+				createdAt: "2026-01-01T00:00:00Z",
+				updatedAt: "2026-01-01T00:00:00Z",
 			},
-			tasks: [],
-			attempts: [],
+			taskIds: [],
 			evidence: [],
-			decisions: [],
-		} as unknown as (typeof runtime.objectives)[string],
+		},
 	};
 	const steeringPlane = new SystemOneSteeringPlane({
 		policy: { ...DEFAULT_STEERING_POLICY, mode: "system_one_optional" },
@@ -1489,12 +1492,13 @@ it("sanitizes bracket/query-only scheme-relative URLs, caps >500 chars, preserve
 					status: "active",
 					constraints: [],
 					riskBudget: {},
+					acceptanceCriteria: [],
+					createdAt: "2026-01-01T00:00:00Z",
+					updatedAt: "2026-01-01T00:00:00Z",
 				},
-				tasks: [],
-				attempts: [],
+				taskIds: [],
 				evidence: [],
-				decisions: [],
-			} as unknown as (typeof rt.objectives)[string],
+			},
 		};
 		return rt;
 	};
@@ -1613,6 +1617,10 @@ it("sanitizes bracket/query-only scheme-relative URLs, caps >500 chars, preserve
 		packageArtifact?: { integrity?: string };
 	};
 	expect(j28Payload.packageArtifact?.integrity?.length).toBe(200);
+	const j27Payload = sriCase.requireCert.mock.calls.find(([id]) => id === "JEV-027")![1] as {
+		side_effects?: { publish?: { detail?: { integrity?: string } } };
+	};
+	expect(j27Payload.side_effects?.publish?.detail?.integrity?.length).toBe(200);
 	expect(sriRes!.deliveryBundle!.side_effects?.publish).toEqual({
 		state: "proven",
 		detail: {
@@ -1623,6 +1631,66 @@ it("sanitizes bracket/query-only scheme-relative URLs, caps >500 chars, preserve
 			integrity: longSri,
 		},
 	});
+
+	const adjA = ["//", "u", ":", "p", "@one.invalid/pkg"].join("");
+	const adjB = ["//", "v", ":", "q", "@two.invalid/pkg"].join("");
+	const adjHttpA = ["https://", "u", ":", "p", "@a.invalid/x"].join("");
+	const adjHttpB = ["https://", "v", ":", "q", "@b.invalid/y"].join("");
+	const sanitizedList = sanitizeDeliveryErrorText(`${adjA},${adjB};${adjHttpA},${adjHttpB}`);
+	expect(sanitizedList).not.toContain(["u", ":", "p", "@"].join(""));
+	expect(sanitizedList).not.toContain(["v", ":", "q", "@"].join(""));
+	expect(sanitizedList).toContain("//one.invalid/pkg,//two.invalid/pkg;https://a.invalid/x,https://b.invalid/y");
+	expect(sanitizeDeliveryRegistry(`${adjA},${adjB}`)).toBe("");
+	expect(sanitizeDeliveryRegistry(["https://", "reg.invalid/@scope/pkg"].join(""))).toBe(
+		"https://reg.invalid/@scope/pkg",
+	);
+
+	const customCred = ["https://", "u", ":", "p", "@env.invalid/app?tok=1"].join("");
+	const projCase = makeController(
+		"r32-j27-proj",
+		{
+			publish: async () => ({ id: "r32-pkg@1.0.0", integrity: "sha512-ok" }),
+			provePublish: async (publicationId) => ({
+				publicationId: `${publicationId}\u2028\u200b${customCred}`,
+				packageName: "r32\u2029pkg",
+				version: "1.0.0",
+				registry: "https://reg.invalid/pkg",
+				integrity: "sha512-ok",
+			}),
+		},
+		true,
+	);
+	const projRes = await projCase.controller.runCycles("r32-j27-proj", 1, new AbortController().signal);
+	expect(projRes!.status).toBe("complete");
+	const projJ27 = projCase.requireCert.mock.calls.find(([id]) => id === "JEV-027")![1] as {
+		side_effects?: { publish?: { detail?: { publicationId?: string; packageName?: string } } };
+	};
+	expect(projJ27.side_effects?.publish?.detail?.publicationId).toBe("r32-pkg@1.0.0 https://env.invalid/app");
+	expect(projJ27.side_effects?.publish?.detail?.packageName).toBe("r32 pkg");
+
+	const blankReported = await executeDelivery({
+		charter: compileExecutionCharter({
+			objectiveId: "r32-blank-reported",
+			initialGrants: {
+				release: {
+					package_publish: true,
+					package_name: "r32-pkg",
+					package_version: "1.0.0",
+					package_registry: "https://reg.invalid/pkg",
+				},
+			},
+		}),
+		release: {
+			publish: async () => ({ id: "r32-pkg@1.0.0", integrity: "   " }),
+			provePublish: async (publicationId) => ({ publicationId, integrity: "sha512-ok" }),
+		},
+		candidateUntrackedPaths: [],
+		attributedPaths: [],
+	});
+	expect(blankReported.publish?.state).toBe("failed");
+	expect(blankReported.publish?.state === "failed" ? blankReported.publish.error : "").toBe(
+		"publish_integrity_mismatch",
+	);
 
 	const directBlank = await executeDelivery({
 		charter: compileExecutionCharter({
@@ -1825,7 +1893,7 @@ it.each([
 		const oldSha = "1".repeat(40);
 		const isNormalNonzero = remoteOutcome === "nonzero-old-sha" || remoteOutcome === "nonzero-empty-tag";
 		const cwd = mkdtempSync(join(tmpdir(), "pi-r30-push-"));
-		const realExec = execMod.execCommand;
+		const realExec = deliveryGitExecSeam.execCommand;
 		try {
 			const git = (...args: string[]) =>
 				execFileSync("git", args, {
@@ -1850,7 +1918,7 @@ it.each([
 			const tagObj = git("show-ref", "--verify", "--hash", "refs/tags/v1");
 			const adapter = createRepoGitDelivery(cwd);
 			const ac = new AbortController();
-			vi.spyOn(execMod, "execCommand").mockImplementation(async (cmd, args, runCwd, opts) => {
+			vi.spyOn(deliveryGitExecSeam, "execCommand").mockImplementation(async (cmd, args, runCwd, opts) => {
 				if (cmd === "git" && args[0] === "push") {
 					if (!isNormalNonzero) ac.abort(new Error("socket_disconnect"));
 					return {

@@ -14,14 +14,9 @@ import type { RuleFileScanResult, SemanticRule } from "./types.ts";
 const MAX_RULE_CHANGE_CHARS = 24 * 1024;
 const GLOB_CHAR_RE = /[*?[{]/;
 const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
-const PROOF_FIELDS = [
-	"objectiveId",
-	"evidenceRevision",
-	"sourceRevision",
-	"acceptanceCriteria",
-	"limitations",
-	"ownerCorrection",
-] as const;
+const PROOF_FIELDS = "objectiveId evidenceRevision sourceRevision acceptanceCriteria limitations ownerCorrection".split(
+	" ",
+);
 const fmtPath = (p: string): string => (process.platform === "win32" ? normalizeSlashes(p) : p);
 export function boundedChange(patch: string | undefined, fileContents: Record<string, string>, created: boolean) {
 	if (patch !== undefined)
@@ -707,8 +702,8 @@ function yamlHeaderValueKind(lines: readonly string[], idx: number, limit: numbe
 			return { kind: `q${ch}` as const, indent: qIndent, quoteBuf: line.slice(i) };
 		if (isYamlScopeName(line.slice(i))) return { kind: "qscope" as const, indent: qIndent };
 	}
-	const at = (k: YamlKind | undefined, blockIndent?: number, hasScope?: boolean, quoteBuf?: string) =>
-		k || hasScope ? { kind: k, indent: nodeStart, blockIndent, hasScope, quoteBuf } : undefined;
+	const at = (k: YamlKind | undefined, bi?: number, hs?: boolean, qb?: string, ind = nodeStart) =>
+		k || hs ? { kind: k, indent: ind, blockIndent: bi, hasScope: hs, quoteBuf: qb } : undefined;
 	const atTail = (from: number, hasScope?: boolean) => {
 		const tail = line.slice(from);
 		return at(yamlTailKind(tail, anchors), yamlBlockIndent(tail), hasScope);
@@ -716,7 +711,7 @@ function yamlHeaderValueKind(lines: readonly string[], idx: number, limit: numbe
 	if (isYamlColon(line, i)) return atTail(i + 1);
 	if (ch === "[" || ch === "{") {
 		const flow = scanYamlFlow(line, i, 0, true, false, false, anchors);
-		if (flow.depth > 0) return at(flow);
+		if (flow.depth > 0) return at(flow, undefined, false, undefined, isSeq ? indent : nodeStart);
 		const after = flow.close !== undefined ? skipYamlWs(line, flow.close) : -1;
 		if (after !== -1 && isYamlColon(line, after)) return atTail(after + 1, flow.hasScope);
 		return isSeq || flow.hasScope ? at("value", undefined, flow.hasScope) : undefined;
@@ -725,7 +720,8 @@ function yamlHeaderValueKind(lines: readonly string[], idx: number, limit: numbe
 		const c = scanYamlQuoted(line, i + 1, ch);
 		if (c === -1) {
 			const isKey = closesYamlQuotedKey(lines, idx + 1, limit, ch);
-			return at(isKey ? `k${ch}` : isSeq ? ch : undefined, undefined, false, isKey ? line.slice(i) : undefined);
+			const k: YamlKind | undefined = isKey ? `k${ch}` : isSeq ? ch : undefined;
+			return at(k, undefined, false, isKey ? line.slice(i) : undefined, isKey ? nodeStart : indent);
 		}
 		const after = skipYamlWs(line, c);
 		return line[after] === ":"
@@ -752,7 +748,9 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 	const lines = body.slice(0, 8192).split("\n");
 	const limit = Math.min(lines.length, 256);
 	let [sawBlank, bounded, hasScope, flowDepth, idx, noFence] = [false, false, false, 0, 0, false];
-	let uStart: number | undefined;
+	let uStart: number | undefined,
+		flowKeyIndent = 0,
+		scopeKeyIndent: number | undefined;
 	const rewind = () => {
 		[idx, q, flowDepth, uStart, noFence, sawBlank] = [uStart!, undefined, 0, undefined, true, false];
 	};
@@ -761,35 +759,34 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 		scanYamlFlow(s, i, d, ns, aq, ps, anchors);
 	let [flowNodeStart, flowAfterScope, flowAfterQ, pendingQ, qBlock] = [false, false, false, false, 0 as 0 | 1 | 2];
 	let blockScalarIndent: number | undefined, blockContentIndent: number | undefined, pendingIndent: number | undefined;
-	let q: { ch: '"' | "'"; indent?: number; mode?: "k" | "q"; buf: string } | undefined;
-	let flowKeyIndent: number | undefined, scopeKeyIndent: number | undefined;
-	const applyFlow = (flow: YamlFlow, line: string, keyIndent: number | undefined) => {
+	let q: { ch: '"' | "'"; indent: number; mode?: "k" | "q"; buf: string } | undefined;
+	const applyFlow = (flow: YamlFlow, line: string, keyIndent: number) => {
 		hasScope ||= !!flow.hasScope;
 		if (flow.depth > 0) {
 			uStart ??= idx;
 			[flowDepth, flowNodeStart, flowKeyIndent] = [flow.depth, flow.nodeStart, keyIndent];
 			[flowAfterScope, flowAfterQ] = [flow.afterScope ?? false, flow.afterQ ?? false];
-			q = flow.quote ? { ch: flow.quote, buf: flow.quoteBuf ?? "" } : undefined;
+			q = flow.quote ? { ch: flow.quote, indent: keyIndent, buf: flow.quoteBuf ?? "" } : undefined;
 			return;
 		}
-		[flowDepth, flowNodeStart, flowAfterScope, flowAfterQ, flowKeyIndent] = [0, false, false, false, undefined];
+		[flowDepth, flowNodeStart, flowAfterScope, flowAfterQ, flowKeyIndent] = [0, false, false, false, 0];
 		uStart = undefined;
 		if (flow.close !== undefined) {
 			const after = skipYamlWs(line, flow.close);
 			if (isYamlColon(line, after)) applyTail(line.slice(after + 1), line, keyIndent);
 		}
 	};
-	const applyTail = (tail: string, line: string, keyIndent: number | undefined) =>
+	const applyTail = (tail: string, line: string, keyIndent: number) =>
 		applyKind(yamlTailKind(tail, anchors), line, keyIndent, yamlBlockIndent(tail));
-	const applyKind = (kind: YamlKind | undefined, line: string, ki?: number, bi?: number, buf = "") => {
+	const applyKind = (kind: YamlKind | undefined, line: string, ki: number, bi?: number, buf = "") => {
 		if (kind === "block" || kind === "qblock") {
 			[blockScalarIndent, qBlock] = [ki, kind === "qblock" ? 1 : 0];
-			blockContentIndent = ki !== undefined && bi !== undefined ? ki + bi : undefined;
+			blockContentIndent = bi !== undefined ? ki + bi : undefined;
 		} else if (kind === "pending" || kind === "qpending") [pendingIndent, pendingQ] = [ki, kind === "qpending"];
 		else if (kind === "qscope") scopeKeyIndent = ki;
 		else if (typeof kind === "string" && (kind.endsWith('"') || kind.endsWith("'"))) {
 			const mode = kind.length === 2 ? (kind[0] as "k" | "q") : undefined;
-			q = { ch: kind.at(-1) as '"' | "'", indent: mode ? ki : undefined, mode, buf };
+			q = { ch: kind.at(-1) as '"' | "'", indent: ki, mode, buf };
 			uStart = idx;
 		} else if (kind && typeof kind === "object") applyFlow(kind, line, ki);
 	};
@@ -797,16 +794,20 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 		const [line, isBlank, leadingSpaces] = [lines[idx]!, !lines[idx]!.trim(), /^ */.exec(lines[idx]!)![0].length];
 		const clipped = charTruncated && idx === lines.length - 1;
 		if (q) {
-			const close = scanYamlQuoted(line, 0, q.ch);
-			if (close !== -1) {
-				const [prev, decoded, rest] = [q, q.buf ? `${q.buf}\n${line.slice(0, close)}` : "", line.slice(close)];
-				const after = prev.indent === undefined ? -1 : skipYamlWs(line, close);
+			const dedented = !isBlank && !q.mode && leadingSpaces <= q.indent;
+			const close = dedented ? -1 : scanYamlQuoted(line, 0, q.ch);
+			if (dedented || close !== -1) {
+				const prev = q;
+				const decoded = !dedented && q.buf ? `${q.buf}\n${line.slice(0, close)}` : "";
+				const rest = dedented ? "" : line.slice(close);
+				const after = prev.mode === "k" ? skipYamlWs(line, close) : -1;
 				const ok =
-					flowDepth > 0
+					!dedented &&
+					(flowDepth > 0
 						? /^(?:[ \t]*(?:[,\]}:]|$)|[ \t]+#)/.test(rest)
 						: prev.mode === "k"
-							? prev.indent !== undefined && line[after] === ":"
-							: YAML_END_RE.test(rest);
+							? line[after] === ":"
+							: YAML_END_RE.test(rest));
 				if (!ok) {
 					if (hasScope) break;
 					rewind();
@@ -823,8 +824,8 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 					uStart = undefined;
 					if (prev.mode === "q") {
 						if (decoded && isYamlScopeName(decoded)) scopeKeyIndent = prev.indent;
-					} else if (prev.indent !== undefined && line[after] === ":") {
-						hasScope ||= prev.mode === "k" && !!decoded && isYamlScopeName(decoded);
+					} else if (prev.mode === "k" && line[after] === ":") {
+						hasScope ||= !!decoded && isYamlScopeName(decoded);
 						applyTail(line.slice(after + 1), line, prev.indent);
 					}
 				}

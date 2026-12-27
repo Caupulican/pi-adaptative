@@ -486,13 +486,11 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 		this._localPrefixWarm.schedule(this.agent.state.model);
 		if (this._caps.liveOwnerTurns) this._stopCatalogRefresh = this._modelRegistry.watchModelCatalog?.();
 	}
-
 	protected override _saveTaskStepsStateSnapshot(state: Parameters<typeof appendTaskStepsStateSnapshot>[1]): string {
 		const prev = getLatestTaskStepsStateSnapshot(this.sessionManager);
 		this._runtimeBuilder.assertTaskStepsTransition(prev?.steps, state.steps);
 		return appendTaskStepsStateSnapshot(this.sessionManager, state);
 	}
-
 	protected override async _getLaunchedWorkerLaneRefusal(selection: { provider?: string; model?: string } = {}) {
 		const child = await resolveLaunchedChildModel({
 			cliProvider: selection.provider,
@@ -507,7 +505,6 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			toolProtocol: this._toolProtocol.resolveModelToolProtocol(child),
 		});
 	}
-
 	protected override _scheduleIdleWork(options: PromptOptions | undefined, allowHandoff: boolean): void {
 		this._backgroundLanes.drainQueuedWorkerDelegations();
 		const interrupted = isInterruptedAssistantStopReason(this._findLastAssistantMessage()?.stopReason);
@@ -517,19 +514,16 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			this._durableCustomMessageTurns.recoverParentInputs();
 		this._backgroundLanes.scheduleResearchLaneFromIdle();
 	}
-
 	protected override _observeKnowledgeCollection(): void {
 		this._harnessNotices.observe("knowledge-collection", () =>
 			knowledgeCollectionNotice(this._memory.getKnowledgeCollectionStatus(), this.settingsManager),
 		);
 	}
-
 	protected override _refreshAfterCompaction(): void {
 		const pending = this._modelRouter.pendingSessionMessages(this.agent.state.messages);
 		this._cache.refreshAfterCompaction();
 		if (pending.length > 0) this.agent.state.messages = [...this.agent.state.messages, ...pending];
 	}
-
 	protected override _notifyExtensionsChanged(): void {
 		for (const listener of [...this._extensionsChangedListeners]) {
 			try {
@@ -537,7 +531,6 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			} catch {}
 		}
 	}
-
 	protected override _saveWorkerClaimSnapshot(
 		claim: WorkerClaim,
 		request?: WorkerRequest,
@@ -547,27 +540,21 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 		this._recordAcceptedWorkerEvidence();
 		return entryId;
 	}
-
 	protected override _saveLearningDecisionSnapshot(decision: LearningDecision): string {
 		return appendLearningDecisionSnapshot(this.sessionManager, decision);
 	}
-
 	protected _preserveResourceLoaderOnDispose = false;
-
 	setPreserveResourceLoaderOnDispose(preserve: boolean): void {
 		this._preserveResourceLoaderOnDispose = preserve;
 	}
-
 	get isDisposed(): boolean {
 		return this._disposed;
 	}
-
 	beginExtensionShutdown(): void {
 		this._runtimeBuilder.closeMutationAdmission();
 		this._extensionBinding.markSessionRetiring();
 		this._extensionBinding.setRetiringProviderRunner(this._extensionRunner);
 	}
-
 	/** Remove all listeners, stop runtime owners, and release resources for this session. */
 	dispose(): void {
 		if (this._disposed) return;
@@ -661,7 +648,6 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 		});
 		void finish();
 	}
-
 	protected _disposeSettledRuntime(
 		processesEnded: readonly Promise<void>[],
 		lanesEnded: Promise<void>,
@@ -709,7 +695,6 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 		);
 		return finish();
 	}
-
 	async disposeAndWait(options?: { readonly drainClosingWarnings?: boolean }): Promise<void> {
 		this._runtimeBuilder.assertCanAwaitDisposal();
 		this.dispose();
@@ -722,7 +707,6 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			}
 		}
 	}
-
 	get model(): Model<Api> | undefined {
 		return this.agent.state.model;
 	}
@@ -753,14 +737,12 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 	backgroundRunningToolCalls(toolCallId?: string): number {
 		return this.getActiveToolNames().includes("tool_task") ? this._backgroundToolTasks.requestHandoff(toolCallId) : 0;
 	}
-
 	protected override _refreshBaseSystemPrompt(): boolean {
 		const previous = this._baseSystemPrompt;
 		this._baseSystemPrompt = this._systemPromptBuilder.rebuildSystemPrompt(this.getActiveToolNames());
 		if (this.agent.state.systemPrompt === previous) this.agent.state.systemPrompt = this._baseSystemPrompt;
 		return this._baseSystemPrompt !== previous;
 	}
-
 	protected override _refreshCurrentModelFromRegistry(): void {
 		const current = this.model;
 		if (!current) return;
@@ -770,11 +752,9 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			this._contextEngine.selectLane(refreshed);
 		}
 	}
-
 	async setModel(model: Model<Api>, options: ModelSelectionOptions = {}): Promise<void> {
 		return this._setModelImpl(model, options);
 	}
-
 	protected override async _setModelImpl(
 		model: Model<Api>,
 		options: ModelSelectionOptions,
@@ -791,7 +771,6 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			reader?.release();
 		}
 	}
-
 	protected override async _switchSessionModel(
 		model: Model<Api>,
 		options: ModelSelectionOptions,
@@ -802,7 +781,6 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 		this._contextEngine.selectLane(this.agent.state.model);
 		this._localPrefixWarm.schedule(this.agent.state.model);
 	}
-
 	async reapplyActiveProfileModelSettings(): Promise<void> {
 		const reader = await this._runtimeAdmission.admit("model", "profile model selection");
 		try {
@@ -818,7 +796,6 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			reader.release();
 		}
 	}
-
 	async cycleModel(direction: "forward" | "backward" = "forward"): Promise<ModelCycleResult | undefined> {
 		const reader = await this._runtimeAdmission.admit("model", "model cycle");
 		try {
@@ -833,7 +810,6 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			reader.release();
 		}
 	}
-
 	protected override _setThinkingLevel(
 		level: ThinkingLevel,
 		options: { persistSettings?: boolean },
@@ -845,15 +821,12 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			assertCurrent,
 		);
 	}
-
 	setThinkingLevel(level: ThinkingLevel, options: { persistSettings?: boolean } = {}): void {
 		this._setThinkingLevel(level, options);
 	}
-
 	setThinkingLevelAsync(level: ThinkingLevel): Promise<void> {
 		return this.sessionManager.queueMutation(() => this.setThinkingLevel(level));
 	}
-
 	async cycleThinkingLevel(): Promise<ThinkingLevel | undefined> {
 		const reader = await this._runtimeAdmission.admit("model", "thinking level cycle");
 		const validate = () => reader.assertCurrent();
@@ -869,21 +842,18 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			reader.release();
 		}
 	}
-
 	setSteeringMode(mode: "all" | "one-at-a-time"): void {
 		this._runtimeAdmission.mutateResources("steering mode", () => {
 			this.agent.steeringMode = mode;
 			this.settingsManager.setSteeringMode(mode);
 		});
 	}
-
 	setFollowUpMode(mode: "all" | "one-at-a-time"): void {
 		this._runtimeAdmission.mutateResources("follow-up mode", () => {
 			this.agent.followUpMode = mode;
 			this.settingsManager.setFollowUpMode(mode);
 		});
 	}
-
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
 		return this._promptWithRuntimeLease(text, options);
 	}
@@ -896,7 +866,6 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 	async followUp(text: string, images?: ImageContent[]): Promise<OwnerInputOutcome> {
 		return this._admitQueuedOwner("followUp", text, images);
 	}
-
 	keepQueuedInput(
 		kind: "steer" | "followUp",
 		text: string,
@@ -907,57 +876,48 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 	) {
 		return this._queuedInputPersistence.keepQueuedInput(kind, text, images, existing, pasted, onKept);
 	}
-
 	takeRestoredQueuedInputNotice(surface: "editor" | "headless" = "editor"): string | undefined {
 		return this._queuedInputPersistence.takeRestoredQueuedInputNotice(surface);
 	}
-
 	announceRestoredQueuedInput(): void {
 		this._queuedInputPersistence.announceRestoredQueuedInput();
 	}
 	protected _drainQueuedExtensionCommands(beginRuntimeHandoff?: () => RuntimeMutationHandoff): Promise<void> {
 		return this._queuedInputPersistence.drainQueuedExtensionCommands(beginRuntimeHandoff);
 	}
-
 	async sendCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): Promise<void> {
 		return this._messageDelivery.deliverCustomMessageWithLease(message, options);
 	}
-
 	protected override _deliverUserMessage(
 		content: string | (TextContent | ImageContent)[],
 		options?: SendUserMessageOptions,
 	): Promise<void> {
 		return this._messageDelivery.deliverUserMessageWithLease(content, options);
 	}
-
 	async sendUserMessage(
 		content: string | (TextContent | ImageContent)[],
 		options?: SendUserMessageOptions,
 	): Promise<void> {
 		return this._messageDelivery.deliverUserMessageWithLease(content, options);
 	}
-
 	clearQueue(): { steering: string[]; followUp: string[]; commands: string[] } {
 		const result = this._pendingQueue.clear();
 		this._emitQueueUpdate();
 		return result;
 	}
-
 	takeAllQueuedInput(): { steering: QueuedInput[]; followUp: QueuedInput[]; commands: string[] } {
 		const result = this._pendingQueue.takeAll();
 		this._emitQueueUpdate();
 		return result;
 	}
-
 	takeQueuedMessages(): { steering: QueuedInput[]; followUp: QueuedInput[] } {
 		const result = this._pendingQueue.takeMessages();
 		this._emitQueueUpdate();
 		return result;
 	}
-
 	protected override async _abortSession(reason: string, options?: OrdinaryWorkAbortOptions): Promise<void> {
 		this._humanInput.interrupt(reason);
 		this._edgeIntent.abortOptionalIntent();
@@ -971,24 +931,20 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 		this.ordinaryWork.onAbort(reason, options?.ordinaryWork);
 		await this.agent.waitForIdle();
 	}
-
 	async abort(reason: string, options?: OrdinaryWorkAbortOptions): Promise<void> {
 		return this._abortSession(reason, options);
 	}
 	waitForForegroundIdle(): Promise<void> {
 		return this._foregroundRecovery.waitForIdle();
 	}
-
 	protected override _compactWithAdmission(customInstructions?: string): Promise<CompactionResult> {
 		return this._runtimeAdmission.run("compaction", "manual compaction", () =>
 			this._compaction.compact(customInstructions),
 		);
 	}
-
 	async compact(customInstructions?: string): Promise<CompactionResult> {
 		return this._compactWithAdmission(customInstructions);
 	}
-
 	protected override _compactForExtension(options?: CompactOptions): void {
 		void (async () => {
 			try {
@@ -999,7 +955,6 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			}
 		})();
 	}
-
 	compactForExtension(options?: CompactOptions): void {
 		this._compactForExtension(options);
 	}
@@ -1017,7 +972,6 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			this.settingsManager.setCompactionEnabled(enabled);
 		});
 	}
-
 	protected override _continuousChatAudit(): ContinuousChatAudit | undefined {
 		const wire = this._caps.ownsHistory ? this._memory.continuousChatWire() : undefined;
 		if (wire === undefined) return undefined;
@@ -1030,11 +984,9 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			),
 		};
 	}
-
 	async initializeMemory(): Promise<void> {
 		return this._runtimeAdmission.run("resource", "memory initialization", () => this._memory.initialize());
 	}
-
 	startBackgroundInputs(): void {
 		this._semanticPlane.health.settleAdvisoryDoubts();
 		this._backgroundLanes.startWorkerBackgroundWork();
@@ -1042,17 +994,14 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 		this._durableCustomMessageTurns.startParentInputs();
 		this._backgroundLanes.startSessionInputs();
 	}
-
 	setMemorySystem(system: MemorySystem): Promise<{ ok: boolean; message: string }> {
 		return this._memory.setMemorySystem(system);
 	}
-
 	async bindExtensions(bindings: ExtensionBindings): Promise<void> {
 		return this._runtimeAdmission.run("resource", "extension binding", () =>
 			this._extensionBinding.bindExtensions(bindings),
 		);
 	}
-
 	registerMemoryProvider(provider: MemoryProvider): void {
 		this._registerMemoryProvider(provider);
 	}
@@ -1074,7 +1023,6 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			assertCurrent,
 		);
 	}
-
 	registerContextMemoryProvider(provider: ContextMemoryProvider): void {
 		this._registerContextMemoryProvider(provider);
 	}
@@ -1099,11 +1047,9 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			assertCurrent,
 		);
 	}
-
 	async reload(): Promise<void> {
 		return this._cache.liveReload.requestExactRuntime("resources", () => this._reloadWithAuthority());
 	}
-
 	protected override async _reloadWithAuthority(
 		options?: Parameters<SessionWiringRuntime["_reloadWithAuthority"]>[0],
 	): Promise<void> {
@@ -1121,7 +1067,6 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			},
 		});
 	}
-
 	unloadExtensionLive(extensionPath: string): Promise<void> {
 		return this._cache.liveReload.extensionChange(extensionPath, "unload");
 	}
@@ -1155,7 +1100,6 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 	abortBash(): void {
 		this._bash.abortBash();
 	}
-
 	protected override _setSessionName(name: string, assertCurrent?: () => void): void {
 		this._runtimeAdmission.mutateResources(
 			"session name",
@@ -1172,7 +1116,6 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 	setSessionNameAsync(name: string): Promise<void> {
 		return this.sessionManager.queueMutation(() => this.setSessionName(name));
 	}
-
 	async navigateTree(
 		targetId: string,
 		options: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string } = {},

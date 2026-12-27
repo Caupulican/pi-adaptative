@@ -186,6 +186,8 @@ const SCHEME_REL_SENSITIVE_TOKEN_RE =
 	/(^|[^\w/:\\])(\/\/(?:[^\s/?#'"`<>\\@]+@[^\s'"`<>]+|[^\s/?#'"`<>\\]+(?:\/[^\s?#'"`<>]*)?[?#][^\s'"`<>]*))/g;
 const SCHEME_USERINFO_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/?#]*@/;
 const SCP_USERINFO_RE = /(^|[\s'"`<>([={,;]|::)[^\s:@/\\'"`<>]+:[^\s@/\\'"`<>]+@([^\s:/\\'"`<>]+:[^\s'"`<>]+)/g;
+const URL_LIST_SPLIT_RE =
+	/([,;)}\]])(?=[[({]*(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|\/\/|[^\s:@/\\'"`<>[\](),;{}]+:[^\s@/\\'"`<>]+@[^\s:/\\'"`<>]+:))/g;
 const REGISTRY_FORBIDDEN_CHAR_RE = /[\s\\\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
 
 export function sanitizeDeliveryRegistry(registry: string): string {
@@ -198,6 +200,7 @@ export function sanitizeDeliveryRegistry(registry: string): string {
 	try {
 		const url = new URL(isSchemeRel ? `https:${trimmed}` : trimmed);
 		if ((url.protocol !== "http:" && url.protocol !== "https:") || !url.hostname) return "";
+		if (/(?:\/\/|[^/])@/.test(url.pathname) || /[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(url.pathname)) return "";
 		url.username = "";
 		url.password = "";
 		url.search = "";
@@ -253,7 +256,25 @@ function sanitizeSchemeUrl(endpoint: string): string {
 		cleaned = endpoint;
 	}
 	cleaned = cleaned.replace(/[?#].*$/, "").replace(SCHEME_USERINFO_RE, "$1");
+	const schemeEnd = cleaned.indexOf("://");
+	const authorityEnd = schemeEnd >= 0 ? cleaned.indexOf("/", schemeEnd + 3) : -1;
+	if (authorityEnd >= 0) {
+		const tail = cleaned.slice(authorityEnd);
+		if (/:\/\//.test(tail) || /\/\/[^\s/@]*@/.test(tail))
+			cleaned = `${cleaned.slice(0, authorityEnd)}${sanitizeErrorFragment(tail)}`;
+	}
 	return !hadTrailingSlash && cleaned.endsWith("/") ? cleaned.slice(0, -1) : cleaned;
+}
+
+function sanitizeErrorFragment(fragment: string): string {
+	return fragment
+		.replace(SCHEME_URL_TOKEN_RE, sanitizeSchemeUrlToken)
+		.replace(SCHEME_REL_SENSITIVE_TOKEN_RE, (_full, prefix: string, token: string) => {
+			const [core, trailing] = stripTrailingDelimiters(token);
+			const clean = sanitizeDeliveryRegistry(core);
+			return `${prefix}${clean || "[REDACTED]"}${trailing}`;
+		})
+		.replace(SCP_USERINFO_RE, "$1$2");
 }
 
 function stripTrailingDelimiters(token: string): [string, string] {
@@ -290,10 +311,7 @@ export function sanitizeDeliveryEndpoint(endpoint: string): string {
 	if (helperIdx > 0) {
 		const helper = endpoint.slice(0, helperIdx);
 		const rhs = endpoint.slice(helperIdx + 2);
-		const sanitizedRhs = sanitizeDeliveryEndpoint(rhs)
-			.replace(SCHEME_URL_TOKEN_RE, sanitizeSchemeUrlToken)
-			.replace(SCP_USERINFO_RE, "$1$2");
-		return `${helper}::${sanitizedRhs}`;
+		return `${helper}::${sanitizeErrorFragment(sanitizeDeliveryEndpoint(rhs))}`;
 	}
 	return endpoint.replace(/[?#].*$/, "").replace(/^[^@/?#\s]+@/, "");
 }
@@ -313,11 +331,7 @@ export function sanitizeDeliveryErrorText(text: string, rawEndpoints?: readonly 
 		}
 	}
 	return out
-		.replace(SCHEME_URL_TOKEN_RE, sanitizeSchemeUrlToken)
-		.replace(SCHEME_REL_SENSITIVE_TOKEN_RE, (_full, prefix: string, token: string) => {
-			const [core, trailing] = stripTrailingDelimiters(token);
-			const clean = sanitizeDeliveryRegistry(core);
-			return `${prefix}${clean || "[REDACTED]"}${trailing}`;
-		})
-		.replace(SCP_USERINFO_RE, "$1$2");
+		.split(URL_LIST_SPLIT_RE)
+		.map((part, idx) => (idx % 2 === 0 ? sanitizeErrorFragment(part) : part))
+		.join("");
 }

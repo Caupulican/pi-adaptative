@@ -30,13 +30,11 @@ const COMPACT_SELECTOR_LIST_LAYOUT: SelectListLayoutOptions = {
 	maxPrimaryColumnWidth: 32,
 };
 const DEFAULT_VISIBLE_CHOICES = 10;
-
 /** The mounted choices own their paging range in both full and compact dialogs. */
 export abstract class ChoiceSelectorSurface extends Container {
 	private readonly choiceRows = new Container();
 	private footer!: SelectorNavigationFooter;
 	private setBudget!: (count: number) => void;
-
 	protected mountChoices<T>(options: {
 		items: T[];
 		current?: T;
@@ -66,12 +64,10 @@ export abstract class ChoiceSelectorSurface extends Container {
 		state.refresh(options.items, options.current === undefined ? undefined : (value) => value === options.current);
 		return (data) => state.handleChoiceInput(data, options.onSelect, options.onCancel);
 	}
-
 	override render(width: number): string[] {
 		this.setBudget(DEFAULT_VISIBLE_CHOICES);
 		return super.render(width);
 	}
-
 	protected compactHeading(width: number): string[] {
 		return (
 			this.children
@@ -80,7 +76,6 @@ export abstract class ChoiceSelectorSurface extends Container {
 				.slice(0, 1) ?? []
 		);
 	}
-
 	renderInViewport(width: number, height: number): string[] {
 		const heading = height > 1 ? this.compactHeading(width) : [];
 		const footer = height > heading.length + 1 ? this.footer.renderHint(width) : [];
@@ -89,55 +84,45 @@ export abstract class ChoiceSelectorSurface extends Container {
 		return [...heading, ...compactChoiceRows(this.choiceRows, width, available), ...footer].slice(0, height);
 	}
 }
-
 function compactChoiceRows(rows: Container, width: number, available: number): string[] {
 	return rows.children.slice(0, available).flatMap((child) => child.render(width).slice(0, 1));
 }
-
 export type SelectorVisibleRange = CenteredVisibleRange;
 export { getCenteredVisibleRange };
 
 type SelectorKeybindings = ReturnType<typeof getKeybindings>;
-
 /** History menus keep the same cursor gutter and leave room for content in deep branches. */
 export function historyChoicePrefix(selected: boolean, width: number, branch = ""): string {
 	const cursor = truncateToWidth("› ", width, "");
 	const lead = selected ? theme.fg("accent", cursor) : " ".repeat(visibleWidth(cursor));
 	return branch ? lead + theme.fg("dim", truncateToWidth(branch, Math.floor(width / 3), "…")) : lead;
 }
-
 function choiceRow(selected: boolean, label: string, enabled?: boolean): Text {
 	const style = getSettingsListTheme();
 	const prefix = selected ? style.cursor : " ".repeat(visibleWidth(style.cursor));
 	const mark = enabled === undefined ? "" : enabled ? theme.fg("success", " ✓") : theme.fg("dim", " ✗");
 	return new Text(prefix + label + mark, 0, 0, selected ? style.selectedRow : undefined);
 }
-
 export function clampSelectorIndex(selectedIndex: number, itemCount: number): number {
 	return itemCount <= 0 ? 0 : Math.max(0, Math.min(selectedIndex, itemCount - 1));
 }
-
 export class SelectorListState<T> {
 	items: T[] = [];
 	selectedIndex = 0;
 	private pageRows = DEFAULT_VISIBLE_CHOICES;
 	private readonly onChange: (() => void) | undefined;
-
 	constructor(onChange?: () => void) {
 		this.onChange = onChange;
 	}
-
 	refresh(items: T[], preferred?: (item: T) => boolean): void {
 		this.items = items;
 		const index = preferred ? items.findIndex(preferred) : -1;
 		this.selectedIndex = index >= 0 ? index : clampSelectorIndex(this.selectedIndex, items.length);
 		this.onChange?.();
 	}
-
 	get selected(): T | undefined {
 		return this.items[this.selectedIndex];
 	}
-
 	handleNavigation(
 		data: string,
 		mode: "wrap" | "clamp",
@@ -152,7 +137,6 @@ export class SelectorListState<T> {
 		}
 		return true;
 	}
-
 	handleChoiceInput(data: string, onSelect: (value: T) => void, onCancel: () => void): void {
 		const kb = getKeybindings();
 		if (this.handleNavigation(data, "clamp", kb, true)) return;
@@ -160,7 +144,6 @@ export class SelectorListState<T> {
 			if (this.selected !== undefined) onSelect(this.selected);
 		} else if (kb.matches(data, "tui.select.cancel")) onCancel();
 	}
-
 	visitVisible(maxVisible: number, visit: (item: T, index: number, selected: boolean) => void): SelectorVisibleRange {
 		this.pageRows = maxVisible;
 		const range = getCenteredVisibleRange(this.selectedIndex, this.items.length, maxVisible);
@@ -169,12 +152,10 @@ export class SelectorListState<T> {
 		}
 		return range;
 	}
-
 	getScrollText(range: SelectorVisibleRange, width?: number): string | undefined {
 		const position = listPositionText(range, this.selectedIndex, this.items.length, width);
 		return position ? theme.fg("muted", position) : undefined;
 	}
-
 	appendScrollInfo(container: Container, range: SelectorVisibleRange): void {
 		if (!listPositionText(range, this.selectedIndex, this.items.length)) return;
 		container.addChild({
@@ -186,28 +167,23 @@ export class SelectorListState<T> {
 		});
 	}
 }
-
 export function formatDirtySelectorFooter(parts: string[], dirty: boolean): string {
 	const text = parts.join(" · ");
 	return dirty
 		? theme.fg("dim", `  ${text} `) + theme.fg("warning", interfaceText().selectors.shared.unsaved)
 		: theme.fg("dim", `  ${text}`);
 }
-
 export abstract class SearchableListSurface extends Container implements Focusable {
 	protected readonly searchInput = new Input();
 	protected readonly listContainer = new Container();
 	private choiceBudget = Number.POSITIVE_INFINITY;
 	private searchSurface: Container | undefined;
-
 	protected abstract updateList(): void;
-
 	private setChoiceBudget(count: number): void {
 		if (this.choiceBudget === count) return;
 		this.choiceBudget = count;
 		this.updateList();
 	}
-
 	protected renderChoices<T>(
 		state: SelectorListState<T>,
 		maximum: number,
@@ -216,12 +192,10 @@ export abstract class SearchableListSurface extends Container implements Focusab
 		const range = state.visitVisible(Math.max(1, Math.min(maximum, this.choiceBudget)), visit);
 		state.appendScrollInfo(this.listContainer, range);
 	}
-
 	override render(width: number): string[] {
 		this.setChoiceBudget(Number.POSITIVE_INFINITY);
 		return super.render(width);
 	}
-
 	renderInViewport(width: number, height: number): string[] {
 		const search = height >= 2 ? this.searchInput.render(width).slice(0, 1) : [];
 		const before = this.children.slice(0, this.children.indexOf(this.searchSurface!));
@@ -245,24 +219,19 @@ export abstract class SearchableListSurface extends Container implements Focusab
 		const choices = compactChoiceRows(this.listContainer, width, available);
 		return [...heading, ...search, ...choices, ...footer].slice(0, height);
 	}
-
 	get focused(): boolean {
 		return this.searchInput.focused;
 	}
-
 	set focused(value: boolean) {
 		this.searchInput.focused = value;
 	}
-
 	getSearchInput(): Input {
 		return this.searchInput;
 	}
-
 	protected filterItems<T>(items: T[], getText: (item: T) => string): T[] {
 		const query = this.searchInput.getValue();
 		return query ? fuzzyFilter(items, query, getText) : items;
 	}
-
 	protected mountSearch(initialValue?: string): void {
 		this.addChild(new Spacer(1));
 		if (initialValue) this.searchInput.setValue(initialValue);
@@ -273,16 +242,13 @@ export abstract class SearchableListSurface extends Container implements Focusab
 		surface.addChild(this.listContainer);
 		this.addChild(surface);
 	}
-
 	protected appendDetail(detail: string): void {
 		this.listContainer.addChild(new Spacer(1));
 		this.listContainer.addChild(new Text(theme.fg("muted", detail), 0, 0));
 	}
-
 	protected appendToggleRow(selected: boolean, label: string, enabled: boolean | undefined): void {
 		this.listContainer.addChild(choiceRow(selected, label, enabled));
 	}
-
 	protected handleClear(data: string, onClear: () => void, onCancel: () => void): boolean {
 		if (!matchesKey(data, Key.ctrl("c"))) return false;
 		if (this.searchInput.getValue()) {
@@ -292,7 +258,6 @@ export abstract class SearchableListSurface extends Container implements Focusab
 		return true;
 	}
 }
-
 interface SelectorOptions {
 	items: SelectItem[];
 	maxVisible?: number;
@@ -303,7 +268,6 @@ interface SelectorOptions {
 	onCancel: () => void;
 	onSelectionChange?: (value: string) => void;
 }
-
 export function createSelectorList(options: SelectorOptions): SelectList {
 	const { items, currentValue, initialSelectedIndex, onSelectionChange } = options;
 	const list = new SelectList(
@@ -321,7 +285,6 @@ export function createSelectorList(options: SelectorOptions): SelectList {
 	if (onSelectionChange) list.onSelectionChange = (item) => onSelectionChange(item.value);
 	return list;
 }
-
 export function handleSelectorFilterInput(data: string, search: Input, list: SelectList, kb = getKeybindings()): void {
 	if (list.handleNavigation(data, kb)) return;
 	if (kb.matches(data, "tui.select.confirm") || kb.matches(data, "tui.select.cancel")) {
@@ -331,20 +294,16 @@ export function handleSelectorFilterInput(data: string, search: Input, list: Sel
 	search.handleInput(data);
 	list.setFilter(search.getValue());
 }
-
 export interface BorderedSelectListOptions extends SelectorOptions {
 	heading?: readonly string[];
 }
-
 /** Selectors with a header and optional action footer share the same compact row budget. */
 export abstract class SelectListSurface extends Container {
 	protected readonly selectList: SelectList;
-
 	protected constructor(options: SelectorOptions) {
 		super();
 		this.selectList = createSelectorList(options);
 	}
-
 	renderInViewport(width: number, height: number): string[] {
 		const heading: string[] = [];
 		const budget = height < 3 ? 0 : Math.max(1, height - 3);
@@ -354,16 +313,13 @@ export abstract class SelectListSurface extends Container {
 		}
 		return [...heading, ...this.selectList.renderInViewport(width, height - heading.length)];
 	}
-
 	handleInput(data: string): void {
 		this.selectList.handleInput(data);
 	}
-
 	getSelectList(): SelectList {
 		return this.selectList;
 	}
 }
-
 export class BorderedSelectListComponent extends SelectListSurface {
 	constructor(options: BorderedSelectListOptions) {
 		super(options);
@@ -373,7 +329,6 @@ export class BorderedSelectListComponent extends SelectListSurface {
 		this.addChild(new DynamicBorder());
 	}
 }
-
 export function mountSelectorHeading(
 	parent: Container,
 	kind: "input" | "select",
@@ -397,7 +352,6 @@ export function mountSelectorHeading(
 		return new CountdownTimer(opts.timeout, opts.tui, (s) => heading.setText(style(`${title} (${s}s)`)), onCancel);
 	return undefined;
 }
-
 export class SelectorHeading extends Container {
 	constructor(title: string, description: string) {
 		super();
@@ -409,17 +363,14 @@ export class SelectorHeading extends Container {
 		this.addChild(new Spacer(1));
 	}
 }
-
 /** Extension callers can open empty history selectors directly. Let their empty state render before cancelling. */
 export function finishHistorySelector(parent: Container, count: number, onCancel: () => void): void {
 	parent.addChild(new Spacer(1));
 	parent.addChild(new DynamicBorder());
 	if (count === 0) setTimeout(() => onCancel(), 100);
 }
-
 export class SelectorNavigationFooter extends Container {
 	private readonly hint: { render(width: number): string[] };
-
 	renderHint(width: number): string[] {
 		return this.hint.render(width);
 	}
@@ -450,7 +401,6 @@ export class SelectorNavigationFooter extends Container {
 		this.addChild(new DynamicBorder());
 	}
 }
-
 export function mountSelectorStatusFooter(parent: Container, descriptionText?: Text): Text {
 	const footer = new Container();
 	if (descriptionText) {

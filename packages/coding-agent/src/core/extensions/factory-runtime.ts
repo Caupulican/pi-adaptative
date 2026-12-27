@@ -555,11 +555,9 @@ function createExtensionAPI(
 			} catch (error) {
 				if (previousTool !== undefined) extension.tools.set(tool.name, previousTool);
 				else extension.tools.delete(tool.name);
-				if (refreshed) {
-					try {
-						runtime.refreshTools();
-					} catch {}
-				}
+				try {
+					runtime.refreshTools(undefined, !refreshed);
+				} catch {}
 				throw error;
 			}
 		},
@@ -706,6 +704,7 @@ function createExtensionAPI(
 		registerMemoryProvider(provider): void {
 			runtime.assertActive();
 			assertRegistrationAdmitted();
+			runtime.assertResourceMutation?.();
 			if (registration.state === "pending" && registration.staged) {
 				registration.staged.memoryProviders.push(provider);
 				return;
@@ -715,6 +714,7 @@ function createExtensionAPI(
 		registerContextMemoryProvider(provider): void {
 			runtime.assertActive();
 			assertRegistrationAdmitted();
+			runtime.assertResourceMutation?.();
 			if (registration.state === "pending" && registration.staged) {
 				registration.staged.contextMemoryProviders.push(provider);
 				return;
@@ -957,6 +957,10 @@ export async function runExtensionFactory(
 		if (!extension.lazy || (toolsCommitted && (!postRefreshChecked || refreshed))) {
 			try {
 				runtime.refreshTools?.();
+			} catch {}
+		} else if (toolsCommitted && postRefreshChecked) {
+			try {
+				runtime.refreshTools?.(undefined, true);
 			} catch {}
 		}
 		await disposeExtensionEventSubscriptions([extension], {

@@ -24,7 +24,7 @@ import { anchorPathWithoutCollapsingDotDot } from "../../kernel/path-scope.ts";
 import { readBoundedFileSync } from "../../kernel/storage/bounded-file.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 
-export const lockReflogReadSeam = { readSync };
+export const lockReflogReadSeam = { readSync, writeSync, fsyncSync };
 
 const HEAD_FILE_MAX_BYTES = 4096;
 const COPY_CHUNK_BYTES = 64 * 1024;
@@ -85,7 +85,7 @@ export function writeAllSync(
 	let offset = 0;
 	while (offset < length) {
 		const pos = position !== undefined ? position + offset : undefined;
-		const n = writeSync(fd, buffer, offset, length - offset, pos);
+		const n = lockReflogReadSeam.writeSync(fd, buffer, offset, length - offset, pos);
 		if (n <= 0) throw new Error("short_write");
 		onWritten?.(buffer.subarray(offset, offset + n));
 		offset += n;
@@ -285,6 +285,7 @@ function rewriteOwnedLockSync(
 	const hash = createHash("sha256");
 	let written = 0n;
 	let truncated = false;
+	let writtenDigest: string | undefined;
 	const beginTruncate = () => {
 		assertLockIntactSync(handle);
 		ftruncateSync(dstFd, 0);
@@ -301,16 +302,45 @@ function rewriteOwnedLockSync(
 	};
 	try {
 		run(dstFd, beginTruncate, onWritten);
-		fsyncSync(dstFd);
+		lockReflogReadSeam.fsyncSync(dstFd);
 		const doneSt = fstatSync(dstFd, { bigint: true });
+		writtenDigest = hash.digest("hex");
 		handle.id.expectedSize = written;
-		handle.id.expectedDigest = hash.digest("hex");
+		handle.id.expectedDigest = writtenDigest;
 		handle.id.expectedMtimeNs = doneSt.mtimeNs;
 		handle.id.expectedCtimeNs = doneSt.ctimeNs;
 	} catch (error) {
 		if (truncated) {
+			const digest = writtenDigest ?? hash.digest("hex");
+			writtenDigest = digest;
 			handle.id.expectedSize = written;
-			handle.id.expectedDigest = hash.digest("hex");
+			handle.id.expectedDigest = digest;
+			try {
+				const before = fstatSync(dstFd, { bigint: true });
+				if (
+					matchesLockInode(before, handle.id, false) &&
+					before.size === written &&
+					sha256FdSync(dstFd) === digest
+				) {
+					const after = fstatSync(dstFd, { bigint: true });
+					const pathSt = lstatSync(handle.path, { bigint: true });
+					if (
+						matchesLockInode(after, handle.id, false) &&
+						after.size === before.size &&
+						after.mtimeNs === before.mtimeNs &&
+						after.ctimeNs === before.ctimeNs &&
+						matchesLockInode(pathSt, handle.id, true) &&
+						pathSt.size === after.size &&
+						pathSt.mtimeNs === after.mtimeNs &&
+						pathSt.ctimeNs === after.ctimeNs
+					) {
+						handle.id.expectedMtimeNs = after.mtimeNs;
+						handle.id.expectedCtimeNs = after.ctimeNs;
+					}
+				}
+			} catch {
+				// Leave pre-write timestamps intact so uncertain bytes are preserved on release.
+			}
 		}
 		throw error;
 	}

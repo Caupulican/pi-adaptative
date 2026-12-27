@@ -27,7 +27,6 @@ import { optionalWorkerReportProgress } from "./worker-report-progress.ts";
 import type { WorkerRunOutcome } from "./worker-runner.ts";
 
 export const MAX_WORKER_CLAIM_SUMMARY_CHARS = DEFAULT_MAX_BYTES;
-
 /** Rejudge a host-revised claim through the same gate as the original outcome. */
 export function rejudgedOutcome(
 	outcome: WorkerRunOutcome,
@@ -58,13 +57,11 @@ export const MAX_WORKER_CLAIM_RECEIPT_FIELD_CHARS = 512;
 export const MAX_WORKER_REPORT_ENTRIES = 64;
 export const MAX_WORKER_REPORT_TEXT_CHARS = 2_000;
 export const MAX_WORKER_REPORT_REFS = 32;
-
 /**
  * The blocker line shown while a claim's owner-required independent verification has not settled. It is display only:
  * the host holds the claim open through `pending: ["verification"]` and no decision reads this text.
  */
 const VERIFICATION_PENDING_BLOCKER_LINE = "independent verification is required before acceptance";
-
 /**
  * Whether the claim waits for its independent verifier: the typed flag, or, for a claim stored before the flag
  * existed, the one line that showed it. The legacy line is read only where a verifier verdict already exists
@@ -75,7 +72,6 @@ export function isVerificationPending(claim: WorkerClaim): boolean {
 	// comms-legacy-decoder: a claim stored before `pending` existed carries the wait only as this display line.
 	return (claim.blockers ?? []).some((blocker) => blocker === VERIFICATION_PENDING_BLOCKER_LINE);
 }
-
 /** The claim held open until its independent verifier settles it: the typed flag, and the line that shows it. */
 export function withVerificationPending(claim: WorkerClaim): WorkerClaim {
 	return {
@@ -84,7 +80,6 @@ export function withVerificationPending(claim: WorkerClaim): WorkerClaim {
 		blockers: [...(claim.blockers ?? []), VERIFICATION_PENDING_BLOCKER_LINE],
 	};
 }
-
 /** The claim once its verifier has settled it: the flag and the line that showed it are gone. */
 export function withoutVerificationPending(claim: WorkerClaim): WorkerClaim {
 	const { pending, blockers, ...rest } = claim;
@@ -96,12 +91,10 @@ export function withoutVerificationPending(claim: WorkerClaim): WorkerClaim {
 		...(remainingBlockers.length > 0 ? { blockers: remainingBlockers } : {}),
 	};
 }
-
 export interface BoundedWorkerClaimStrings {
 	values: string[];
 	overflowed: boolean;
 }
-
 function collectBoundedWorkerClaimStrings(
 	values: readonly string[],
 	maximumCount: number,
@@ -124,12 +117,10 @@ function collectBoundedWorkerClaimStrings(
 	}
 	return { values: bounded, overflowed };
 }
-
 /** Native host observations may be reduced for terminal storage, but callers must surface overflow. */
 export function collectBoundedWorkerClaimBlockers(values: readonly string[]): BoundedWorkerClaimStrings {
 	return collectBoundedWorkerClaimStrings(values, MAX_WORKER_CLAIM_BLOCKERS, MAX_WORKER_CLAIM_BLOCKER_CHARS, true);
 }
-
 /** Changed paths preserve their exact spelling; trimming a real path could change its meaning. */
 export function collectBoundedWorkerClaimChangedFiles(values: readonly string[]): BoundedWorkerClaimStrings {
 	return collectBoundedWorkerClaimStrings(
@@ -139,14 +130,11 @@ export function collectBoundedWorkerClaimChangedFiles(values: readonly string[])
 		false,
 	);
 }
-
 function invalidWorkerClaim(message: string): never {
 	throw new Error(`Invalid worker claim: ${message}`);
 }
-
 const { ownDataRecord, requiredBoundedString, optionalBoundedString, stringArray, recordArray } =
 	createReportReader(invalidWorkerClaim);
-
 function requiredWorkerClaimSummary(value: unknown): string {
 	const summary = requiredBoundedString(value, "claim.summary", MAX_WORKER_CLAIM_SUMMARY_CHARS);
 	if (Buffer.byteLength(summary, "utf8") > MAX_WORKER_CLAIM_SUMMARY_BYTES) {
@@ -154,7 +142,6 @@ function requiredWorkerClaimSummary(value: unknown): string {
 	}
 	return summary;
 }
-
 /** Bound a host-produced claim summary without splitting a UTF-8 code point. */
 export function clipWorkerClaimSummary(value: string, suffix = ""): string {
 	const suffixBytes = Buffer.byteLength(suffix, "utf8");
@@ -163,11 +150,9 @@ export function clipWorkerClaimSummary(value: string, suffix = ""): string {
 	}
 	return `${utf8PrefixByBytes(value, MAX_WORKER_CLAIM_SUMMARY_BYTES - suffixBytes)}${suffix}`;
 }
-
 function workerClaimStringArray(value: unknown, label: string, maximumCount: number, maximumChars: number): string[] {
 	return [...new Set(stringArray(value, label, maximumCount, maximumChars))];
 }
-
 export function boundedWorkerClaimStrings(
 	values: readonly string[],
 	maximumCount: number,
@@ -184,7 +169,6 @@ export function boundedWorkerClaimStrings(
 	}
 	return bounded;
 }
-
 /**
  * The findings a collaboration (herdr) worker's free-text report marks inconclusive, one per `INCONCLUSIVE:` line,
  * bounded like blockers. That report carries no typed field; its prefixed lines are the only structure it gives.
@@ -199,7 +183,6 @@ export function inconclusiveLinesIn(text: string | undefined): string[] {
 			.map((line) => line.slice(INCONCLUSIVE_LINE_PREFIX.length)),
 	).values;
 }
-
 /**
  * One nonce-fenced untrusted block holding worker-supplied values, one per line, each bounded by the
  * caller's `sanitize`; `path` tells it every value is one path. A deliverer whose content is replayed
@@ -218,14 +201,11 @@ export function fenceWorkerClaimValues(
 		nonce,
 	);
 }
-
 function fenceBoundedWorkerClaimValues(values: readonly string[], source: string, nonce: string | undefined): string {
 	return wrapUntrustedText(values.join("\n"), source, nonce ? { nonce } : undefined);
 }
-
 /** Bounds one worker-supplied value before it is fenced; `path` is set when the value is one path. */
 export type WorkerClaimValueBound = (value: string, path: boolean) => string;
-
 /** A terminal handoff's one-line claim fields (the success summary): a single line, head and tail kept. */
 export const MAX_HANDOFF_CLAIM_LINE_CHARS = 120;
 /**
@@ -234,12 +214,10 @@ export const MAX_HANDOFF_CLAIM_LINE_CHARS = 120;
  * which lane holds the work.
  */
 export const MAX_HANDOFF_CLAIM_VALUE_CHARS = 240;
-
 /** One line of at most {@link MAX_HANDOFF_CLAIM_LINE_CHARS}: line breaks become spaces, other spacing is kept. */
 export function handoffClaimLine(value: string): string {
 	return boundedText(value.replace(/[\r\n]+/g, " "), MAX_HANDOFF_CLAIM_LINE_CHARS);
 }
-
 /**
  * A lane reason code as a handoff header line carries it: identifier characters only, at most
  * {@link MAX_HANDOFF_CLAIM_LINE_CHARS}, cut at its end. It names no path, and an elision mark would read as `_`.
@@ -250,11 +228,9 @@ export function handoffReasonCode(value: string): string {
 		.slice(0, MAX_HANDOFF_CLAIM_LINE_CHARS)
 		.replace(/[^\w.:,-]/g, "_");
 }
-
 /** One fenced value of at most {@link MAX_HANDOFF_CLAIM_VALUE_CHARS}: line breaks become spaces; a path keeps no head. */
 export const handoffClaimValue: WorkerClaimValueBound = (value, path) =>
 	boundedText(value.replace(/[\r\n]+/g, " "), MAX_HANDOFF_CLAIM_VALUE_CHARS, { path });
-
 /**
  * What the parent is told about a worker's unsettled findings: what System One settled, and what is
  * still open with the owner route that applies. One wording for every surface that shows a claim.
@@ -281,7 +257,6 @@ export function workerClaimSettlementLines(
 	}
 	return lines;
 }
-
 /**
  * Applies the one mandatory bounded claim contract before persistence, review, finalization, or
  * artifact inspection. Host-built/native reports have already bounded their model output; foreign
@@ -300,19 +275,16 @@ const HOST_VERDICT_KINDS: ReadonlySet<unknown> = new Set([
 	"blocked",
 	"unverified",
 ]);
-
 function optionalWorkerClaimInteger(value: unknown, label: string): number | undefined {
 	if (value === undefined) return undefined;
 	if (typeof value !== "number" || !Number.isInteger(value)) invalidWorkerClaim(`${label} must be an integer.`);
 	return value;
 }
-
 function optionalCommandDigest(value: unknown, label: string): string | undefined {
 	if (value === undefined) return undefined;
 	if (!isSha256Hex(value)) invalidWorkerClaim(`${label} must be a SHA-256 digest.`);
 	return value;
 }
-
 function normalizeCommandReceipts(value: unknown): WorkerCommandReceipt[] {
 	return recordArray(value, "claim.commandReceipts", MAX_WORKER_CLAIM_COMMAND_RECEIPTS, (entry, label) => {
 		if (typeof entry.isError !== "boolean") invalidWorkerClaim(`${label}.isError must be boolean.`);
@@ -345,7 +317,6 @@ function normalizeCommandReceipts(value: unknown): WorkerCommandReceipt[] {
 		};
 	});
 }
-
 export function readWorkerCommandReceipt(value: unknown, attemptId: string): WorkerCommandReceipt {
 	const entry = ownDataRecord(value, "worker command receipt");
 	if (entry.attemptId !== attemptId) invalidWorkerClaim("Worker command receipt belongs to another attempt.");
@@ -353,7 +324,6 @@ export function readWorkerCommandReceipt(value: unknown, attemptId: string): Wor
 	if (!receipt.command.trim()) invalidWorkerClaim("Worker command receipt has an empty command.");
 	return receipt;
 }
-
 function normalizeSubmittedReport(value: unknown): WorkerSubmittedReport {
 	const report = ownDataRecord(value, "claim.report");
 	const refs = (entry: unknown, label: string) =>
@@ -440,7 +410,6 @@ function normalizeSubmittedReport(value: unknown): WorkerSubmittedReport {
 		...(progress !== undefined ? { progress } : {}),
 	};
 }
-
 const HOST_FINDING_CODES: ReadonlySet<unknown> = new Set<WorkerHostFindingCode>([
 	"overlap",
 	"protected_path",
@@ -449,7 +418,6 @@ const HOST_FINDING_CODES: ReadonlySet<unknown> = new Set<WorkerHostFindingCode>(
 	"omitted",
 ]);
 const CLAIM_PENDING_STATES: ReadonlySet<unknown> = new Set<WorkerClaimPending>(["verification"]);
-
 function normalizeHostFindings(value: unknown): WorkerHostFinding[] {
 	return recordArray(value, "claim.hostFindings", MAX_WORKER_CLAIM_BLOCKERS, (entry, label) => {
 		if (!HOST_FINDING_CODES.has(entry.code)) invalidWorkerClaim(`${label}.code is invalid.`);
@@ -459,18 +427,15 @@ function normalizeHostFindings(value: unknown): WorkerHostFinding[] {
 		};
 	});
 }
-
 function normalizePending(value: unknown): WorkerClaimPending[] {
 	const states = workerClaimStringArray(value, "claim.pending", CLAIM_PENDING_STATES.size, 32);
 	if (!states.every((state) => CLAIM_PENDING_STATES.has(state))) invalidWorkerClaim("claim.pending is invalid.");
 	return states as WorkerClaimPending[];
 }
-
 function workerClaimBoolean(value: unknown, label: string): boolean {
 	if (typeof value !== "boolean") invalidWorkerClaim(`${label} must be boolean.`);
 	return value;
 }
-
 function normalizeHostVerdict(value: unknown): WorkerHostVerdict {
 	const verdict = ownDataRecord(value, "claim.hostVerdict");
 	if (!HOST_VERDICT_KINDS.has(verdict.verdict)) invalidWorkerClaim("claim.hostVerdict.verdict is invalid.");
@@ -508,7 +473,6 @@ function normalizeHostVerdict(value: unknown): WorkerHostVerdict {
 		at: requiredBoundedString(verdict.at, "claim.hostVerdict.at", MAX_WORKER_CLAIM_TIMESTAMP_CHARS),
 	};
 }
-
 function claimChangedFiles(value: unknown): string[] {
 	return workerClaimStringArray(
 		value,
@@ -517,7 +481,6 @@ function claimChangedFiles(value: unknown): string[] {
 		MAX_WORKER_CLAIM_CHANGED_FILE_CHARS,
 	);
 }
-
 export function normalizeWorkerClaimForHost(value: unknown): WorkerClaim {
 	const claim = ownDataRecord(value, "claim");
 	const status = claim.status;
@@ -655,14 +618,12 @@ export function normalizeWorkerClaimForHost(value: unknown): WorkerClaim {
 		...(claim.hostVerdict !== undefined ? { hostVerdict: normalizeHostVerdict(claim.hostVerdict) } : {}),
 	};
 }
-
 export function normalizeWorkerClaimReasonCode(value: unknown, fallback: string): string {
 	return (typeof value === "string" && value.trim() ? value.trim() : fallback).slice(
 		0,
 		MAX_WORKER_CLAIM_REASON_CODE_CHARS,
 	);
 }
-
 export function isWorkerClaim(value: unknown): value is WorkerClaim {
 	try {
 		normalizeWorkerClaimForHost(value);
@@ -671,7 +632,6 @@ export function isWorkerClaim(value: unknown): value is WorkerClaim {
 		return false;
 	}
 }
-
 /** The host has already normalized the detached claim being stored. Derive its marker from the same decision as a live run. */
 export function isParentReviewRequired(args: { request: WorkerRequest; claim: WorkerClaim; cwd?: string }): boolean {
 	const acceptance = assessClaim(args, args.claim);
@@ -685,7 +645,6 @@ export function isParentReviewRequired(args: { request: WorkerRequest; claim: Wo
 				((args.claim.hostFindings?.length ?? 0) > 0 || args.claim.changedFiles.length > 0)),
 	);
 }
-
 interface WorkerClaimReview {
 	request: WorkerRequest;
 	claim: WorkerClaim;
@@ -698,14 +657,12 @@ interface WorkerClaimReview {
 	requirementIds?: readonly string[];
 	acceptanceCriteria?: readonly string[];
 }
-
 /** Live execution and rejudgment return the exact normalized claim the gate examined. */
 export function reviewWorkerClaim(args: WorkerClaimReview) {
 	const claim = normalizeWorkerClaimForHost(args.claim);
 	const acceptance = assessClaim(args, claim);
 	return { claim, acceptance, accepted: acceptance.outcome === "allow" };
 }
-
 export function validateWorkerClaim(args: WorkerClaimReview): GateOutcome {
 	let claim: WorkerClaim;
 	try {
@@ -720,7 +677,6 @@ export function validateWorkerClaim(args: WorkerClaimReview): GateOutcome {
 	}
 	return assessClaim(args, claim);
 }
-
 function assessClaim(args: WorkerClaimReview, claim: WorkerClaim): GateOutcome {
 	const { request } = args;
 	const baseDir = args.cwd ?? process.cwd();
@@ -780,13 +736,11 @@ function assessClaim(args: WorkerClaimReview, claim: WorkerClaim): GateOutcome {
 		message: "Worker claim is read-only and allowed.",
 	};
 }
-
 /** All unsettled items a claim carries, combining free `claim.inconclusive` notes and requirement-bound items. */
 export function allInconclusiveItems(claim: Pick<WorkerClaim, "inconclusive" | "report">): string[] {
 	const bound = (claim.report?.inconclusiveRequirements ?? []).map((entry) => entry.item);
 	return [...new Set([...(claim.inconclusive ?? []), ...bound])];
 }
-
 export function isReadOnlySurveyClaim(args: {
 	request: Pick<WorkerRequest, "envelope">;
 	claim: Pick<WorkerClaim, "status" | "changedFiles" | "blockers" | "hostVerdict" | "hostFindings" | "report">;
@@ -809,7 +763,6 @@ export function isReadOnlySurveyClaim(args: {
 		(claim.hostFindings?.length ?? 0) === 0
 	);
 }
-
 /** Merge settled/unsettled System One ladder items onto a claim within durable string bounds. */
 export function applySettledInconclusiveToClaim(
 	claim: WorkerClaim,
@@ -830,7 +783,6 @@ export function applySettledInconclusiveToClaim(
 		...(ladder.ownerFollowUp ? { ownerFollowUp: ladder.ownerFollowUp } : {}),
 	};
 }
-
 /** An honest "could not settle this" is not a failure: the parent reviews it and it reaches the owner. */
 function inconclusiveReview(inconclusive: readonly string[]): GateOutcome {
 	return {
@@ -841,7 +793,6 @@ function inconclusiveReview(inconclusive: readonly string[]): GateOutcome {
 		details: { inconclusive: [...inconclusive] },
 	};
 }
-
 function changedFilesGate(
 	claim: Pick<WorkerClaim, "changedFiles" | "hostVerdict">,
 	envelope: Pick<CapabilityEnvelope, "allowedPaths" | "deniedPaths">,
@@ -856,7 +807,6 @@ function changedFilesGate(
 			message: "Worker changed files but no allowedPaths are configured in the envelope.",
 		};
 	}
-
 	// The runner reports changed files relative to the session cwd — resolve file and scope
 	// roots against the SAME baseline. Resolving per-root double-prefixed nested names and
 	// let a denied subtree slip past the deny rule.
@@ -919,7 +869,6 @@ function changedFilesGate(
 		message: "Worker changed files require parent review.",
 	};
 }
-
 /** Managed writes have already happened outside this host. Every blocked or unverified change requires review. */
 export function reviewManagedLaneChangedFiles(args: {
 	changedFiles: readonly string[];

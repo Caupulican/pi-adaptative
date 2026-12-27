@@ -31,9 +31,7 @@ export const VERIFICATION_DISMISSAL_CUSTOM_TYPE = "pi_verification_dismissal";
 /** Bounded, human-readable identity that rides a record so nobody has to reason about an opaque id. */
 export const MAX_VERIFICATION_COMMAND_LENGTH = 200;
 export const MAX_VERIFICATION_CWD_LENGTH = 512;
-
 type VerificationStatus = "failed" | "passed";
-
 /** What the operator and the model can read about an obligation without decoding its id. */
 export type VerificationObligationView = {
 	id: string;
@@ -42,7 +40,6 @@ export type VerificationObligationView = {
 	/** Present when the obligation is an empty-test setup failure a corrected bash may repair. */
 	setupRepairGroup?: string;
 };
-
 export type VerificationRecord = {
 	version: 1;
 	id: string;
@@ -60,13 +57,11 @@ export type VerificationRecord = {
 	/** Where it ran, bounded; display only, never identity. */
 	cwd?: string;
 };
-
 type VerificationOrder = {
 	starts: [string, number][];
 	failures: [string, number][];
 	resolutions: [string, number][];
 };
-
 export type VerificationObligationSnapshotDetails = {
 	piVerificationObligations: {
 		version: 1;
@@ -77,11 +72,9 @@ export type VerificationObligationSnapshotDetails = {
 		descriptions?: Array<{ id: string; command?: string; cwd?: string }>;
 	};
 };
-
 export type VerificationDismissalDetails = {
 	piVerificationDismissal: { version: 1; ids: string[]; overflowGeneration?: number; note?: string };
 };
-
 /** Lost identities require a single explicit target and the generation observed by the tracker. */
 export function createVerificationDismissalDetails(
 	ids: readonly string[],
@@ -101,7 +94,6 @@ export function createVerificationDismissalDetails(
 		},
 	};
 }
-
 function readVerificationDismissal(details: unknown, overflowGeneration: number): string[] | undefined {
 	if (!isRecordObject(details)) return undefined;
 	const candidate = ownDataValue(details, "piVerificationDismissal");
@@ -116,29 +108,24 @@ function readVerificationDismissal(details: unknown, overflowGeneration: number)
 		return undefined;
 	return boundedCanonicalIds(ids);
 }
-
 function boundedDisplayText(value: unknown, limit: number): string | undefined {
 	if (typeof value !== "string") return undefined;
 	const text = value.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "").trim();
 	if (!text) return undefined;
 	return text.length <= limit ? text : `${text.slice(0, limit - 1)}…`;
 }
-
 export function ownDataValue(record: object, key: string): unknown {
 	const descriptor = Object.getOwnPropertyDescriptor(record, key);
 	return descriptor && "value" in descriptor ? descriptor.value : undefined;
 }
-
 function isVerificationId(value: unknown): value is string {
 	return (
 		typeof value === "string" && value.length <= MAX_VERIFICATION_ID_LENGTH && VERIFICATION_ID_PATTERN.test(value)
 	);
 }
-
 function isSnapshotVerificationId(value: unknown): value is string {
 	return value === VERIFICATION_OVERFLOW_ID || isVerificationId(value);
 }
-
 function readVerificationRecord(candidate: unknown): VerificationRecord | undefined {
 	if (!isRecordObject(candidate)) return undefined;
 	const version = ownDataValue(candidate, "version");
@@ -172,12 +159,10 @@ function readVerificationRecord(candidate: unknown): VerificationRecord | undefi
 		...(cwd !== undefined ? { cwd } : {}),
 	};
 }
-
 function readToolVerificationRecord(details: unknown): VerificationRecord | undefined {
 	if (!isRecordObject(details)) return undefined;
 	return readVerificationRecord(ownDataValue(details, "piVerification"));
 }
-
 function readBackgroundTask(details: unknown): { present: boolean; taskId?: string; placeholder?: boolean } {
 	if (!isRecordObject(details)) return { present: false };
 	const taskId = ownDataValue(details, "taskId");
@@ -190,7 +175,6 @@ function readBackgroundTask(details: unknown): { present: boolean; taskId?: stri
 		placeholder: ownDataValue(details, "status") === "running" && isVerificationId(sessionId),
 	};
 }
-
 function boundedCanonicalIds(activeIds: readonly string[]): string[] | undefined {
 	if (activeIds.length > MAX_ACTIVE_VERIFICATION_OBLIGATIONS) return undefined;
 	const sortedIds = [...activeIds].sort();
@@ -200,7 +184,6 @@ function boundedCanonicalIds(activeIds: readonly string[]): string[] | undefined
 	}
 	return sortedIds;
 }
-
 /**
  * A per-id list riding the snapshot: absent means empty, and anything unbounded, duplicated,
  * malformed, or naming an id the snapshot does not retain rejects the whole snapshot. The
@@ -227,7 +210,6 @@ function canonicalSnapshotList<T extends { id: string }>(
 	}
 	return records.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
 }
-
 function canonicalSetupFailures(
 	value: unknown,
 	activeIds: readonly string[],
@@ -237,7 +219,6 @@ function canonicalSetupFailures(
 		return isVerificationId(repairGroup) ? { id, repairGroup } : undefined;
 	});
 }
-
 // Relative ranks preserve ties and ordering even when the entire pre-checkpoint transcript is dropped.
 const MAX_ORDER_RANK = MAX_ACTIVE_VERIFICATION_OBLIGATIONS * 3;
 function readVerificationOrder(raw: unknown, active: readonly string[]): VerificationOrder | undefined {
@@ -270,7 +251,6 @@ function readVerificationOrder(raw: unknown, active: readonly string[]): Verific
 	if (!starts || !failures || failures.length !== active.length || !resolutions) return undefined;
 	return { starts, failures, resolutions };
 }
-
 function readVerificationObligationSnapshot(
 	details: unknown,
 ): VerificationObligationSnapshotDetails["piVerificationObligations"] | undefined {
@@ -304,7 +284,6 @@ function readVerificationObligationSnapshot(
 		...(descriptions.length ? { descriptions } : {}),
 	};
 }
-
 /** Display descriptions ride the snapshot only for ids it retains; an entry without text is dropped, never trusted. */
 function canonicalDescriptions(
 	value: unknown,
@@ -317,7 +296,6 @@ function canonicalDescriptions(
 		return { id, ...(command !== undefined ? { command } : {}), ...(cwd !== undefined ? { cwd } : {}) };
 	});
 }
-
 function readVerificationEvents(details: unknown): VerificationRecord[] | typeof VERIFICATION_OVERFLOW_ID | undefined {
 	if (!isRecordObject(details)) return undefined;
 	const events = ownDataValue(details, "piVerificationEvents");
@@ -331,7 +309,6 @@ function readVerificationEvents(details: unknown): VerificationRecord[] | typeof
 	}
 	return records;
 }
-
 /** Creates the one canonical, bounded compaction detail shape for active obligations. */
 export function createVerificationObligationSnapshotDetails(
 	activeIds: readonly string[],
@@ -355,10 +332,8 @@ export function createVerificationObligationSnapshotDetails(
 		},
 	};
 }
-
 /** First line of the obligation instruction and its cleared record; it also names the record in a tail pointer. */
 export const VERIFICATION_OBLIGATIONS_HEADER = "ACTIVE VERIFICATION FAILURES";
-
 function formatActiveVerificationFailures(
 	ids: readonly string[],
 	setupGroups: ReadonlyMap<string, string>,
@@ -383,7 +358,6 @@ function formatActiveVerificationFailures(
 		...ids.map(describe),
 	].join("\n");
 }
-
 /**
  * Text for the durable record appended the moment the LAST active obligation resolves (see
  * transient-records.ts's `TransientRecordSlot.clearedText`). Without this explicit record,
@@ -396,7 +370,6 @@ export const VERIFICATION_OBLIGATIONS_CLEARED_TEXT =
 	"All verification obligations that were active earlier in this " +
 	"conversation have since resolved through trusted passing verification, validated setup repair, or the " +
 	"operator's dismissal. None are currently active; no id-specific completion format is required.";
-
 /**
  * Tracks trusted verification obligations from tool results and host-owned transcript checkpoints.
  * The instruction is projected only at the provider boundary; provider text cannot create or clear one.
@@ -423,11 +396,9 @@ export class VerificationObligationTracker {
 	private overflowGeneration = 0;
 	private covered?: WeakSet<AgentMessage>;
 	private transcriptRevision = 0;
-
 	constructor(messages: readonly AgentMessage[] = []) {
 		this.replayAdditional(messages);
 	}
-
 	private resetHistory(generation: number): void {
 		this.activeIds.clear();
 		this.activeSetupGroups.clear();
@@ -438,7 +409,6 @@ export class VerificationObligationTracker {
 		this.overflowGeneration = generation;
 		this.covered = undefined;
 	}
-
 	/**
 	 * Rebuild from a replaced context inside the SAME run (the loop swaps its context between
 	 * provider turns). The failures this run already produced stay this run's: only the active set is
@@ -450,7 +420,6 @@ export class VerificationObligationTracker {
 		this.replayAdditional(messages);
 		for (const id of [...this.openedThisRun]) if (!this.activeIds.has(id)) this.openedThisRun.delete(id);
 	}
-
 	/** A run owns new failures separately from the retained transcript's bounded baseline. */
 	forkRun(): VerificationObligationTracker {
 		const run = new VerificationObligationTracker();
@@ -465,7 +434,6 @@ export class VerificationObligationTracker {
 		run.transcriptRevision = this.transcriptRevision;
 		return run;
 	}
-
 	/** History belongs to earlier runs: it shapes the active set but never this run's own failures. */
 	replayAdditional(messages: readonly AgentMessage[]): void {
 		this.replaying = true;
@@ -475,7 +443,6 @@ export class VerificationObligationTracker {
 			this.replaying = false;
 		}
 	}
-
 	record(messages: readonly AgentMessage[]): void {
 		for (const message of messages) {
 			const revision = ++this.transcriptRevision;
@@ -559,7 +526,6 @@ export class VerificationObligationTracker {
 			}
 		}
 	}
-
 	private forgetActive(id: string): void {
 		this.activeIds.delete(id);
 		this.activeRevisions.delete(id);
@@ -567,7 +533,6 @@ export class VerificationObligationTracker {
 		this.descriptions.delete(id);
 		this.openedThisRun.delete(id);
 	}
-
 	private resolveVerification(id: string, revision: number): void {
 		this.forgetActive(id);
 		if (!this.backgroundTaskRevisions.size) return;
@@ -580,18 +545,15 @@ export class VerificationObligationTracker {
 		}
 		this.resolvedRevisions.set(id, revision);
 	}
-
 	private superseded(id: string, revision: number): boolean {
 		const previousRevision = this.activeRevisions.get(id) ?? this.resolvedRevisions.get(id);
 		return previousRevision !== undefined && revision < previousRevision;
 	}
-
 	/** A terminal awaiting handoff uses the same start order as the eventual transcript receipt. */
 	isBackgroundResultSuperseded(id: string, taskId: string): boolean {
 		const start = this.backgroundTaskRevisions.get(taskId);
 		return start !== undefined && this.superseded(id, start);
 	}
-
 	private applyRecord(record: VerificationRecord, revision: number, canClear: boolean): void {
 		if (this.superseded(record.id, revision)) return;
 		if (record.status === "passed") {
@@ -644,7 +606,6 @@ export class VerificationObligationTracker {
 		if (setupGroup !== undefined) this.activeSetupGroups.set(record.id, setupGroup);
 		else this.activeSetupGroups.delete(record.id);
 	}
-
 	private recordOverflow(revision: number): void {
 		this.overflowGeneration++;
 		this.resolvedRevisions.delete(VERIFICATION_OVERFLOW_ID);
@@ -652,7 +613,6 @@ export class VerificationObligationTracker {
 		this.activeRevisions.set(VERIFICATION_OVERFLOW_ID, revision);
 		if (!this.replaying) this.openedThisRun.add(VERIFICATION_OVERFLOW_ID);
 	}
-
 	/**
 	 * Bounded instruction naming every currently active obligation, or `undefined` when none are
 	 * active. Meant for the request's trailing transient position (see
@@ -664,7 +624,6 @@ export class VerificationObligationTracker {
 	requestInstruction(): string | undefined {
 		return formatActiveVerificationFailures(this.getActiveIds(), this.activeSetupGroups, this.descriptions);
 	}
-
 	/** Every active obligation with what the operator can read about it, in deterministic order. */
 	getActiveObligations(): VerificationObligationView[] {
 		return this.getActiveIds().map((id) => {
@@ -678,7 +637,6 @@ export class VerificationObligationTracker {
 			};
 		});
 	}
-
 	/**
 	 * A user message delivered mid-run opens a new subject. What the run failed before it belongs to
 	 * the earlier subject: it stays active (listed, blocking goal completion, pausing continuation)
@@ -689,12 +647,10 @@ export class VerificationObligationTracker {
 	beginSubject(): void {
 		this.openedThisRun.clear();
 	}
-
 	/** Ids this run opened or re-failed; what makes the run's own terminal answer unresolved. */
 	getIdsOpenedThisRun(): readonly string[] {
 		return [...this.openedThisRun].filter((id) => this.activeIds.has(id)).sort();
 	}
-
 	/**
 	 * Compose the same instruction directly into an arbitrary system prompt string. Kept for callers
 	 * that genuinely want system-prompt composition (e.g. a one-shot request with no separate
@@ -706,12 +662,10 @@ export class VerificationObligationTracker {
 		if (!instruction) return systemPrompt;
 		return systemPrompt ? `${systemPrompt}\n\n${instruction}` : instruction;
 	}
-
 	/** Returns the bounded active obligation identities in deterministic order. */
 	getActiveIds(): readonly string[] {
 		return [...this.activeIds.keys()].sort();
 	}
-
 	/** Bulk dismissal never acknowledges lost identities. Only an explicit operator target can do so. */
 	createDismissalDetails(ids: readonly string[], note?: string): VerificationDismissalDetails | undefined {
 		return createVerificationDismissalDetails(
@@ -720,7 +674,6 @@ export class VerificationObligationTracker {
 			ids.length === 1 ? this.overflowGeneration : undefined,
 		);
 	}
-
 	/** Capture both unresolved identities and the bounded proof permitting setup repair. */
 	createSnapshotDetails(): VerificationObligationSnapshotDetails | undefined {
 		const details = createVerificationObligationSnapshotDetails(
@@ -746,7 +699,6 @@ export class VerificationObligationTracker {
 		}
 		return details;
 	}
-
 	/**
 	 * Retains the model's handoff while preventing the run that produced an unresolved failure from
 	 * reporting success. Obligations inherited from earlier runs do not make a later answer an
@@ -768,24 +720,20 @@ export class VerificationObligationTracker {
 		};
 	}
 }
-
 /** Passing a command alone cannot establish that tests actually executed. */
 export function isPassingTestVerification(record: VerificationRecord | undefined): record is VerificationRecord {
 	return record?.status === "passed" && record.outcome === "executed" && record.evidence === "tests";
 }
-
 /** Preserve validated verification metadata when the normal failure projection replaces details. */
 export function retainedVerificationDetails(details: unknown): { piVerification: VerificationRecord } | undefined {
 	const record = readToolVerificationRecord(details);
 	return record ? { piVerification: record } : undefined;
 }
-
 /** Cache the bounded verification baseline for one conversation and read only its newly appended rows. */
 export class VerificationHistory {
 	private readonly baseline = new VerificationObligationTracker();
 	private version: MessageHistoryVersion | undefined;
 	private length = 0;
-
 	startRun(messages: readonly AgentMessage[]): VerificationObligationTracker {
 		const version = messageHistoryVersion(messages);
 		if (this.version && version && unchangedMessagePrefix(this.version, version) === this.length) {

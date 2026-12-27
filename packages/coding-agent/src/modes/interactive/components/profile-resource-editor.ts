@@ -36,13 +36,11 @@ export interface ProfileResourceItem {
 	path?: string;
 	description?: string;
 }
-
 export interface ProfileResourceEditorKind {
 	kind: ResourceProfileKind; // "tools" | "skills" | "extensions" | "agents" | "prompts" | "themes"
 	label: string; // display label, e.g. "Tools"
 	items: ProfileResourceItem[]; // the available items of this kind
 }
-
 export interface ProfileResourceEditorOptions {
 	profileName: string;
 	profileScope: string; // e.g. "directory" | "project" | "global" | "session" | "reusable-file"
@@ -56,7 +54,6 @@ export interface ProfileResourceEditorOptions {
 	agentDir?: string;
 	externalResourceRoots?: string[];
 }
-
 interface ResourceItem {
 	id: string;
 	label: string;
@@ -66,20 +63,17 @@ interface ResourceItem {
 	sourceLabel?: "catalog" | "user" | "project" | "bundled";
 	isMissing?: boolean;
 }
-
 /** The owner's words for a profile scope; a scope the profile menu does not name shows its id with spaces. */
 function scopeWord(scope: string): string {
 	const scopes = interfaceText().profilesScreen.menu.scopes;
 	const known = scopes[scope as keyof typeof scopes];
 	return known?.label ?? scope.replace(/-/g, " ");
 }
-
 /** What a built-in tool does, as the library lists it; a tool the catalogue does not describe shows none. */
 function toolDescription(id: string): string | undefined {
 	const descriptions: Readonly<Record<string, string>> = interfaceText().profilesScreen.editor.toolDescriptions;
 	return descriptions[id];
 }
-
 export function resolveResourceEditPath(
 	_id: string,
 	filePath: string | undefined,
@@ -107,7 +101,6 @@ export function resolveResourceEditPath(
 		return filePath;
 	}
 }
-
 export function classifyResourceSource(
 	filePath: string | undefined,
 	cwd: string,
@@ -117,30 +110,24 @@ export function classifyResourceSource(
 	if (!filePath) {
 		return "bundled";
 	}
-
 	const absolutePath = isAbsolute(filePath) ? filePath : resolve(cwd, filePath);
 	const normPath = resolve(absolutePath);
 	const normCwd = resolve(cwd);
 	const normAgentDir = agentDir ? resolve(agentDir) : "";
-
 	for (const extRoot of externalRoots) {
 		const normExt = resolve(extRoot);
 		if (normPath.startsWith(normExt)) {
 			return "catalog";
 		}
 	}
-
 	if (normAgentDir && normPath.startsWith(normAgentDir)) {
 		return "user";
 	}
-
 	if (normPath.startsWith(normCwd)) {
 		return "project";
 	}
-
 	return "bundled";
 }
-
 export class ProfileResourceEditorComponent extends SearchableListSurface {
 	private profileName: string;
 	private profileScope: string;
@@ -152,23 +139,19 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 	 *  (or an already-wildcard grant) instead of widening it to allow:["*"]. */
 	private originalFilterByKind: Map<ResourceProfileKind, ResourceProfileFilterSettings | undefined> = new Map();
 	private currentKindIndex = 0;
-
 	private cwd: string;
 	private agentDir: string;
 	private externalResourceRoots: string[];
-
 	private readonly listState = new SelectorListState<ResourceItem>(() => this.updateList());
 	private kindHeaderText: Text;
 	private descriptionText: Text;
 	private footerText: Text;
 	private isDirty = false;
 	private maxVisible = 8;
-
 	private onSave: (resources: ResourceProfileSettings) => void;
 	private onCancel: () => void;
 	private onScopeChange?: () => void;
 	private onEdit?: (id: string, path: string, kind: ResourceProfileKind) => void;
-
 	constructor(options: ProfileResourceEditorOptions) {
 		super();
 		this.profileName = options.profileName;
@@ -181,7 +164,6 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 		this.cwd = options.cwd || process.cwd();
 		this.agentDir = options.agentDir || "";
 		this.externalResourceRoots = options.externalResourceRoots || [];
-
 		// Initialize enabled, framing, and missing sets for each kind
 		for (const kind of this.kinds) {
 			const filter = options.initialResources[kind.kind];
@@ -190,7 +172,6 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 				return item.path ? matchesResourceProfilePattern(item.path, [pattern], this.cwd) : false;
 			});
 			this.missingIdsByKind.set(kind.kind, remapped.missingIds);
-
 			// Decode against concrete collision-safe ids plus genuinely missing profile entries. Legacy
 			// basename/parent/glob patterns are expanded to the resources they currently match, so saving
 			// migrates ambiguous patterns such as "index.ts" instead of retaining a multi-extension toggle.
@@ -200,7 +181,6 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 			this.framingByKind.set(kind.kind, detectResourceFraming(filter));
 			this.originalFilterByKind.set(kind.kind, filter);
 		}
-
 		// Header
 		const text = interfaceText().profilesScreen.editor;
 		this.addChild(new DynamicBorder());
@@ -227,17 +207,14 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 			),
 		);
 		this.addChild(new Spacer(1));
-
 		// Kind selector header
 		this.kindHeaderText = new Text("", 0, 0);
 		this.addChild(this.kindHeaderText);
 		this.mountSearch();
-
 		this.descriptionText = new Text("", 0, 0);
 		this.footerText = mountSelectorStatusFooter(this, this.descriptionText);
 		this.refresh();
 	}
-
 	private getKindHeaderText(): string {
 		const kind = this.kinds[this.currentKindIndex]!;
 		const enabledSet = this.enabledByKind.get(kind.kind)!;
@@ -253,22 +230,17 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 			.join(" ");
 		return `${kindIndicator}  ${theme.fg("muted", countText)}`;
 	}
-
 	private getCurrentKind(): ProfileResourceEditorKind {
 		return this.kinds[this.currentKindIndex]!;
 	}
-
 	private getCurrentEnabledSet(): Set<string> {
 		const kind = this.getCurrentKind();
 		return this.enabledByKind.get(kind.kind)!;
 	}
-
 	private buildItems(): ResourceItem[] {
 		const kind = this.getCurrentKind();
 		const enabledSet = this.getCurrentEnabledSet();
-
 		const items: ResourceItem[] = [];
-
 		// Add all available items
 		for (const availableItem of kind.items) {
 			const isEnabled = enabledSet.has(availableItem.id);
@@ -291,7 +263,6 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 				isMissing: false,
 			});
 		}
-
 		// Add missing items
 		const missingSet = this.missingIdsByKind.get(kind.kind) || new Set<string>();
 		for (const missingId of missingSet) {
@@ -304,7 +275,6 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 				description: interfaceText().profilesScreen.editor.missingDescription,
 			});
 		}
-
 		// Sort: enabled first, then disabled
 		const enabled: ResourceItem[] = [];
 		const disabled: ResourceItem[] = [];
@@ -317,7 +287,6 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 		}
 		return [...enabled, ...disabled];
 	}
-
 	private getFooterText(): string {
 		const kind = this.getCurrentKind();
 		const enabledSet = this.getCurrentEnabledSet();
@@ -333,7 +302,6 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 		];
 		return formatDirtySelectorFooter(parts, this.isDirty);
 	}
-
 	private refresh(): void {
 		this.kindHeaderText.setText(this.getKindHeaderText());
 		this.listState.refresh(
@@ -341,26 +309,21 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 		);
 		this.footerText.setText(this.getFooterText());
 	}
-
 	protected updateList(): void {
 		const { listContainer } = this;
 		listContainer.clear();
-
 		const kind = this.getCurrentKind();
 		const text = interfaceText().profilesScreen.editor;
 		const missingSet = this.missingIdsByKind.get(kind.kind) || new Set<string>();
 		const totalAvailableCount = kind.items.length + missingSet.size;
-
 		if (this.listState.items.length === 0) {
 			const message = totalAvailableCount === 0 ? text.emptyNone : text.emptyMatching;
 			listContainer.addChild(new Text(theme.fg("muted", message), 0, 0));
 			this.descriptionText.setText(theme.fg("muted", text.noDescription));
 			return;
 		}
-
 		this.renderChoices(this.listState, this.maxVisible, (item, _index, isSelected) => {
 			let resourceText = isSelected ? theme.fg("accent", item.label) : item.label;
-
 			if (item.isMissing) {
 				resourceText = theme.fg("muted", text.missing(item.label));
 			} else if (item.sourceLabel) {
@@ -375,10 +338,8 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 				const labelText = theme.fg(labelColor, ` [${text.sources[item.sourceLabel]}]`);
 				resourceText = `${resourceText}${labelText}`;
 			}
-
 			this.appendToggleRow(isSelected, resourceText, item.enabled);
 		});
-
 		// Update description area for current selection
 		const selectedItem = this.listState.selected;
 		if (selectedItem?.description) {
@@ -389,11 +350,9 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 			this.descriptionText.setText(theme.fg("muted", text.noDescription));
 		}
 	}
-
 	handleInput(data: string): void {
 		const kb = getKeybindings();
 		if (this.listState.handleNavigation(data, "wrap", kb)) return;
-
 		// Switch kind with Tab (cycles forward)
 		if (kb.matches(data, "tui.input.tab")) {
 			this.currentKindIndex = (this.currentKindIndex + 1) % this.kinds.length;
@@ -402,7 +361,6 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 			this.refresh();
 			return;
 		}
-
 		const empty = !this.searchInput.getValue();
 		const allow = matchesKey(data, Key.ctrl("a")) || (empty && data === "a");
 		if (allow || matchesKey(data, Key.ctrl("b")) || (empty && data === "b")) {
@@ -411,20 +369,17 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 			this.refresh();
 			return;
 		}
-
 		// Edit highlighted resource
 		if (data === "e" && empty) {
 			const item = this.listState.selected;
 			if (item && !item.isMissing && item.path) this.onEdit?.(item.id, item.path, this.getCurrentKind().kind);
 			return;
 		}
-
 		// Switch scope: Scope selector
 		if (matchesKey(data, Key.ctrl("o")) || (empty && data === "s")) {
 			this.onScopeChange?.();
 			return;
 		}
-
 		// Toggle on space/enter
 		if (kb.matches(data, "tui.select.confirm")) {
 			const item = this.listState.selected;
@@ -440,15 +395,12 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 			}
 			return;
 		}
-
 		// Save/persist to settings
 		if (kb.matches(data, "app.models.save")) {
 			this.persistChanges();
 			return;
 		}
-
 		if (this.handleClear(data, () => this.refresh(), this.onCancel)) return;
-
 		// Escape / Ctrl+Q - cancel (unconditional)
 		if (
 			kb.matches(data, "app.interrupt") ||
@@ -459,7 +411,6 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 			this.onCancel();
 			return;
 		}
-
 		// Bulk actions: enable/clear every currently-listed item (the filtered subset when a search
 		// query is active, otherwise the whole kind including missing entries).
 		const enable = kb.matches(data, "app.profiles.enableAll");
@@ -473,12 +424,10 @@ export class ProfileResourceEditorComponent extends SearchableListSurface {
 			this.refresh();
 			return;
 		}
-
 		// Pass everything else to search input
 		this.searchInput.handleInput(data);
 		this.refresh();
 	}
-
 	private persistChanges(): void {
 		const resources: ResourceProfileSettings = {};
 		for (const kind of this.kinds) {

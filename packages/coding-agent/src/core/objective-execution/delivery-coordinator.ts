@@ -4,6 +4,7 @@ import { ObjectiveExecutionInterruptedError } from "./current-objective-executio
 import {
 	type CommitReceipt,
 	type DeliverySideEffects,
+	isValidPackageIntegrity,
 	type PushReceipt,
 	type SideEffectReceipt,
 	sanitizeDeliveryFailureText,
@@ -456,11 +457,12 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 						const cleanReg = formatDeliveryReceiptRegistry(pubRes.registry);
 						if (cleanReg) meta.registry = cleanReg;
 					}
-					if ("integrity" in pubRes && typeof pubRes.integrity === "string") {
-						const trimmedIntegrity = pubRes.integrity.trim();
-						if (trimmedIntegrity) {
-							reportedIntegrity = trimmedIntegrity;
-							meta.integrity = trimmedIntegrity;
+					if ("integrity" in pubRes && pubRes.integrity !== undefined) {
+						if (isValidPackageIntegrity(pubRes.integrity)) {
+							reportedIntegrity = pubRes.integrity.trim();
+							meta.integrity = reportedIntegrity;
+						} else {
+							reportedIntegrity = "";
 						}
 					}
 					if (Object.keys(meta).length > 0) reportedPublishMeta = meta;
@@ -478,7 +480,13 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 			}
 		}
 		const expectedIntegrity =
-			input.expectedArtifactDigest !== undefined ? input.expectedArtifactDigest.trim() : reportedIntegrity;
+			reportedIntegrity === ""
+				? ""
+				: input.expectedArtifactDigest !== undefined
+					? isValidPackageIntegrity(input.expectedArtifactDigest)
+						? input.expectedArtifactDigest.trim()
+						: ""
+					: reportedIntegrity;
 		sideEffects.publish = provePublishReceipt({
 			reportedId: reportedPublicationId,
 			error: publishError,

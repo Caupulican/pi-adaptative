@@ -55,6 +55,7 @@ import {
 	TagPushProofError,
 } from "./delivery-bundle.ts";
 import {
+	assertPinnedLocalDestinationSync,
 	captureRemotePushTargetsSync,
 	cloneLocalDestinationIdentity,
 	formatDeliveryReceiptEndpoint,
@@ -66,8 +67,9 @@ import {
 	pushEndpointCandidates,
 	type ResolvedPushTarget,
 	readHeadSymbolicRefSync,
-	resolveLocalGitDestinationSync,
 	URL_REWRITE_CONFIG_PATTERN,
+	verifyBranchPushDispatchSync,
+	verifyTagPushDispatchSync,
 	withPinnedGitUrlConfig,
 } from "./delivery-intent.ts";
 import { hasReliableFileIdentity } from "./delivery-lock-reflog.ts";
@@ -199,9 +201,11 @@ function formatGitError(raw: unknown, rawEndpoints?: readonly string[]): string 
 	);
 }
 
+export const deliveryGitExecSeam = { execCommand };
+
 async function gitExec(repoRoot: string, args: readonly string[], options?: GitRunOptions) {
 	options?.signal?.throwIfAborted();
-	const result = await execCommand("git", [...args], repoRoot, {
+	const result = await deliveryGitExecSeam.execCommand("git", [...args], repoRoot, {
 		stdin: options?.stdin,
 		signal: options?.signal,
 		timeout: options?.network ? NETWORK_GIT_TIMEOUT_MS : LOCAL_GIT_TIMEOUT_MS,
@@ -655,23 +659,6 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		return { endpoint, local, dispatch: local?.canonicalPath ?? endpoint };
 	}
 
-	function assertPinnedLocalDestination(
-		pinnedEndpoint: string,
-		pinnedLocal: LocalGitDestinationIdentity | undefined,
-		driftError: string,
-	): void {
-		if (!isLocalGitEndpoint(pinnedEndpoint) && !pinnedLocal) return;
-		if (!pinnedLocal) throw new Error(driftError);
-		const check = (ep: string) =>
-			localDestinationsMatch(resolveLocalGitDestinationSync(deliveryRoot, ep), pinnedLocal);
-		if (
-			!check(pinnedEndpoint) ||
-			(pinnedLocal.canonicalPath !== pinnedEndpoint && !check(pinnedLocal.canonicalPath))
-		) {
-			throw new Error(driftError);
-		}
-	}
-
 	const pinnedNetworkOptions = (dispatch: string, pinnedEndpoint: string, signal?: AbortSignal): GitRunOptions => ({
 		signal,
 		network: true,
@@ -686,7 +673,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		signal: AbortSignal | undefined,
 	): Promise<string> {
 		await assertDirectPushEndpointSafe(deliveryRoot, pinned.endpoint, driftError, signal, pinned.dispatch);
-		assertPinnedLocalDestination(pinned.endpoint, pinned.local, driftError);
+		assertPinnedLocalDestinationSync(deliveryRoot, pinned.endpoint, pinned.local, driftError);
 		return gitOutput(
 			deliveryRoot,
 			["ls-remote", "--", pinned.dispatch, ...refs],
@@ -941,7 +928,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 				const live = await trackedUpstream(deliveryRoot, signal, pinned.dispatch);
 				if (live.remote !== remote || live.ref !== ref || live.endpoint !== pinned.endpoint)
 					throw new Error("push_upstream_drift");
-				assertPinnedLocalDestination(pinned.endpoint, pinned.local, "push_upstream_drift");
+				assertPinnedLocalDestinationSync(deliveryRoot, pinned.endpoint, pinned.local, "push_upstream_drift");
 				await requireCleanHead(expectedSha, signal);
 			};
 			await verifyPushTarget();
@@ -950,7 +937,15 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			assertReadyToWrite(signal, beforeWrite, assertAuthority);
 			await verifyPushTarget();
 			assertReadyToWrite(signal, undefined, assertAuthority);
-			assertPinnedLocalDestination(pinned.endpoint, pinned.local, "push_upstream_drift");
+			verifyBranchPushDispatchSync({
+				repoRoot: deliveryRoot,
+				remote,
+				ref,
+				expectedSha,
+				pinned,
+				candidateChanged: (r) => new CandidateChangedBeforeDispatch(r),
+			});
+			assertVerifiedWorktree();
 			const dispatchError = await dispatchPush(`${expectedSha}:${ref}`, pinned, signal);
 			const endpoint = formatDeliveryReceiptEndpoint(pinned.endpoint);
 			if (dispatchError === undefined) return { remote, ref, endpoint };
@@ -1060,7 +1055,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 					pinned.dispatch,
 				);
 				if (liveEndpoint !== pinned.endpoint) throw new Error("tag_push_upstream_drift");
-				assertPinnedLocalDestination(pinned.endpoint, pinned.local, "tag_push_upstream_drift");
+				assertPinnedLocalDestinationSync(deliveryRoot, pinned.endpoint, pinned.local, "tag_push_upstream_drift");
 				const { objectSha, commitSha } = await readDirectTagRef(deliveryRoot, ref, signal);
 				const fail = (msg: string) => (beforeDispatch ? new CandidateChangedBeforeDispatch(msg) : new Error(msg));
 				if (expectedObj && objectSha !== expectedObj) throw fail("tag_object_mismatch");
@@ -1073,7 +1068,16 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			assertReadyToWrite(signal, beforeWrite, assertAuthority);
 			const objectFinal = await verifyTagRef(objectNow, true);
 			assertReadyToWrite(signal, undefined, assertAuthority);
-			assertPinnedLocalDestination(pinned.endpoint, pinned.local, "tag_push_upstream_drift");
+			verifyTagPushDispatchSync({
+				repoRoot: deliveryRoot,
+				remote,
+				ref,
+				expectedSha,
+				expectedObjectSha: objectFinal,
+				pinned,
+				candidateChanged: (r) => new CandidateChangedBeforeDispatch(r),
+			});
+			assertVerifiedWorktree();
 			const baseDetail = {
 				remote,
 				endpoint: formatDeliveryReceiptEndpoint(pinned.endpoint),

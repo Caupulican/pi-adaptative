@@ -229,7 +229,7 @@ export class ExtensionRunner {
 		return this.extensions;
 	}
 	private runtime: ExtensionRuntime;
-	private uiContext: ExtensionUIContext;
+	private uiContext: ExtensionUIContext = noOpUIContext;
 	private readonly uiContextBoundListeners = new Set<() => void>();
 	private mode: ExtensionContext["mode"] = "print";
 	private cwd: string;
@@ -253,6 +253,7 @@ export class ExtensionRunner {
 	private commandDiagnostics: ResourceDiagnostic[] = [];
 	private staleMessage: string | undefined;
 	private readonly getLazyExtensionDenial?: (extension: Extension) => string | undefined;
+	private readonly isToolAllowed?: (toolName: string) => boolean;
 	private setProviderModelScopeAction?: (provider: string, modelIds: Iterable<string> | undefined) => void;
 	/** Depth of nested ctx.ui.* prompt calls (P1f); only the outermost emits start/end. */
 	private uiPromptDepth = 0;
@@ -263,14 +264,15 @@ export class ExtensionRunner {
 		sessionManager: SessionManager,
 		modelRegistry: ModelRegistry,
 		getLazyExtensionDenial?: (extension: Extension) => string | undefined,
+		isToolAllowed?: (toolName: string) => boolean,
 	) {
 		this.extensions = extensions;
 		this.runtime = runtime;
-		this.uiContext = noOpUIContext;
 		this.cwd = cwd;
 		this.sessionManager = sessionManager;
 		this.modelRegistry = modelRegistry;
 		this.getLazyExtensionDenial = getLazyExtensionDenial;
+		this.isToolAllowed = isToolAllowed;
 	}
 
 	/** Provider names and owner generation receipts owned by this extension generation. */
@@ -398,23 +400,30 @@ export class ExtensionRunner {
 	private guardExtensionTool(ext: Extension, tool: RegisteredTool): RegisteredTool {
 		const def = tool.definition;
 		const wasLoaded = Boolean(ext.lazy?.loaded);
-		const assertExecutable = () => this.assertExtensionExecutable(ext);
+		const assertExecutable = () => {
+			this.assertExtensionExecutable(ext);
+			if (this.isToolAllowed && !this.isToolAllowed(def.name))
+				throw new Error(`Tool "${def.name}" is not allowed by the active resource profile.`);
+		};
 		return {
 			sourceInfo: tool.sourceInfo,
 			definition: {
 				...def,
 				execute: async (toolCallId, params, signal, onUpdate, ctx) => {
 					assertExecutable();
-					if (!ext.lazy) return def.execute(toolCallId, params, signal, onUpdate, ctx);
+					if (!ext.lazy) {
+						if (ext.tools.get(def.name)?.definition !== def)
+							throw new Error(`Extension ${ext.path} no longer registers tool ${def.name}`);
+						return def.execute(toolCallId, params, signal, onUpdate, ctx);
+					}
 					if (!ext.lazy.loaded) {
 						if (ext.lazy.loading) await ext.lazy.loading;
 						else await ext.lazy.load(assertExecutable);
 					}
 					assertExecutable();
 					const active = ext.tools.get(def.name)?.definition;
-					if (!active || !ext.lazy?.loaded || (!wasLoaded && active === def)) {
+					if (!active || !ext.lazy?.loaded || (!wasLoaded && active === def))
 						throw new Error(`Lazy extension ${ext.path} did not register tool ${def.name}`);
-					}
 					return active.execute(toolCallId, params, signal, onUpdate, ctx);
 				},
 			},
@@ -427,9 +436,9 @@ export class ExtensionRunner {
 		for (const ext of this.extensions) {
 			if (!this.isExtensionAdmitted(ext)) continue;
 			for (const tool of ext.tools.values()) {
-				if (!toolsByName.has(tool.definition.name)) {
-					toolsByName.set(tool.definition.name, this.guardExtensionTool(ext, tool));
-				}
+				const name = tool.definition.name;
+				if (!toolsByName.has(name) && (!this.isToolAllowed || this.isToolAllowed(name)))
+					toolsByName.set(name, this.guardExtensionTool(ext, tool));
 			}
 		}
 		return Array.from(toolsByName.values());
@@ -437,24 +446,18 @@ export class ExtensionRunner {
 
 	/** Get a tool definition by name. Returns undefined if not found. */
 	getToolDefinition(toolName: string): RegisteredTool["definition"] | undefined {
+		if (this.isToolAllowed && !this.isToolAllowed(toolName)) return undefined;
 		for (const ext of this.extensions) {
 			if (!this.isExtensionAdmitted(ext)) continue;
 			const tool = ext.tools.get(toolName);
-			if (tool) {
-				return this.guardExtensionTool(ext, tool).definition;
-			}
+			if (tool) return this.guardExtensionTool(ext, tool).definition;
 		}
 		return undefined;
 	}
 	getFlags(): Map<string, ExtensionFlag> {
 		const allFlags = new Map<string, ExtensionFlag>();
-		for (const ext of this.extensions) {
-			for (const [name, flag] of ext.flags) {
-				if (!allFlags.has(name)) {
-					allFlags.set(name, flag);
-				}
-			}
-		}
+		for (const ext of this.extensions)
+			for (const [name, flag] of ext.flags) if (!allFlags.has(name)) allFlags.set(name, flag);
 		return allFlags;
 	}
 	setFlagValue(name: string, value: boolean | string): void {
@@ -488,9 +491,7 @@ export class ExtensionRunner {
 		this.runtime.invalidate(message);
 	}
 	private assertActive(): void {
-		if (this.staleMessage) {
-			throw new Error(this.staleMessage);
-		}
+		if (this.staleMessage) throw new Error(this.staleMessage);
 	}
 
 	/** A live rebuild retires the runner while preserving the shared extension API generation. */

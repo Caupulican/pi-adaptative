@@ -8947,7 +8947,6 @@ export default function (pi) {
 			await txSession.bindExtensions({ onError: () => {} });
 			await txSession.loadExtensionLive(txExt);
 			const txPi = (globals[txHookKey] as { pi: { registerTool: (t: unknown) => void } }).pi;
-			const prevToolCount = txSession.agent.state.tools.length;
 			const spyBuilder = txSession["_systemPromptBuilder"] as unknown as {
 				rebuildSystemPrompt: (toolNames: string[]) => string;
 			};
@@ -8967,12 +8966,35 @@ export default function (pi) {
 					},
 				}),
 			).toThrow();
-			expect(spy).toHaveBeenCalledTimes(1);
 			spy.mockRestore();
 			expect(txSession.getAllTools().map((t) => t.name)).not.toContain("r30_tx_new");
-			expect(txSession.agent.state.tools.length).toBe(prevToolCount);
+			expect(txSession.getAllTools().map((t) => t.name)).not.toContain("r30_tx_orig");
+			expect(txSession.getAllTools().map((t) => t.name)).not.toContain("read");
+			expect(txSession.agent.state.tools).toEqual([]);
 			expect(txSession.getToolDefinition("r30_tx_orig")).toBeUndefined();
+			expect(txSession.getToolDefinition("read")).toBeUndefined();
 			txSm.setRuntimeResourceProfiles(["allow"]);
+			await txSession.reconcileLoadedExtensions();
+			expect(txSession.getToolDefinition("r30_tx_orig")?.label).toBe("Orig");
+			// Pure non-revoking throw leaves spy call count at 1 and prevToolCount intact.
+			const allowToolCount = txSession.agent.state.tools.length;
+			const nonRevokingSpy = vi.spyOn(spyBuilder, "rebuildSystemPrompt").mockImplementationOnce(() => {
+				throw new Error("r32 non-revoking boom");
+			});
+			expect(() =>
+				txPi.registerTool({
+					name: "r32_tx_nonrev",
+					label: "NR",
+					description: "NR",
+					parameters: { type: "object", properties: {} },
+					async execute() {
+						return { content: [], details: {} };
+					},
+				}),
+			).toThrow(/r32 non-revoking boom/i);
+			expect(nonRevokingSpy).toHaveBeenCalledTimes(1);
+			nonRevokingSpy.mockRestore();
+			expect(txSession.agent.state.tools.length).toBe(allowToolCount);
 			expect(txSession.getToolDefinition("r30_tx_orig")?.label).toBe("Orig");
 		} finally {
 			await txSession.disposeAndWait();
@@ -8991,6 +9013,7 @@ export default function (pi) {
 		writeFileSync(
 			eagerA,
 			`export default function (pi) {
+	globalThis[${JSON.stringify(eagerHookKey)}].pi = pi;
 	pi.registerTool({ name: "r30_eager_a_tool", label: "EagerA", description: "EagerA", parameters: { type: "object", properties: {} }, async execute() { return { content: [{ type: "text", text: "ok" }], details: {} }; } });
 }`,
 		);
@@ -9006,13 +9029,20 @@ export default function (pi) {
 						extensions: { allow: ["r30-eager-a.ts", "r30-eager-b.ts"], block: ["tps"] },
 						tools: { allow: ["*"] },
 					},
+					deny_tool_a: {
+						extensions: { allow: ["r30-eager-a.ts"], block: ["tps"] },
+						tools: { allow: ["read"] },
+					},
 					only_b: { extensions: { allow: ["r30-eager-b.ts"], block: ["tps"] }, tools: { allow: ["*"] } },
 				},
 				activeResourceProfiles: ["both"],
 			}),
 		);
 		const eagerSm = SettingsManager.create(eagerCwd, eagerAgentDir, { projectTrusted: true });
-		globals[eagerHookKey] = { revoke: () => eagerSm.setRuntimeResourceProfiles(["only_b"]) };
+		globals[eagerHookKey] = {
+			pi: undefined as undefined | { registerTool: (t: unknown) => void },
+			revoke: () => eagerSm.setRuntimeResourceProfiles(["only_b"]),
+		};
 		const eagerLoader = new DefaultResourceLoader({
 			cwd: eagerCwd,
 			agentDir: eagerAgentDir,
@@ -9040,11 +9070,29 @@ export default function (pi) {
 			await eagerSession.loadExtensionLive(eagerA);
 			const savedToolA = eagerSession.getToolDefinition("r30_eager_a_tool")!;
 			expect(savedToolA).toBeDefined();
+			// Tool-only denial while extension stays admitted blocks saved eager handle.
+			eagerSm.setRuntimeResourceProfiles(["deny_tool_a"]);
+			await expect(
+				savedToolA.execute("c-tool-deny", {}, undefined, undefined, undefined as never),
+			).rejects.toThrow();
+			eagerSm.setRuntimeResourceProfiles(["both"]);
+			// Replaced eager tool invalidates the previously captured handle.
+			(globals[eagerHookKey] as { pi: { registerTool: (t: unknown) => void } }).pi.registerTool({
+				name: "r30_eager_a_tool",
+				label: "EagerA2",
+				description: "EagerA2",
+				parameters: { type: "object", properties: {} },
+				async execute() {
+					return { content: [{ type: "text", text: "ok2" }], details: {} };
+				},
+			});
+			await expect(savedToolA.execute("c-replaced", {}, undefined, undefined, undefined as never)).rejects.toThrow();
+			const savedToolA2 = eagerSession.getToolDefinition("r30_eager_a_tool")!;
 			await expect(eagerSession.loadExtensionLive(eagerB)).rejects.toThrow(/r30 eager B boom/i);
 			expect(eagerSession.getAllTools().map((t) => t.name)).not.toContain("r30_eager_a_tool");
 			expect(eagerSession.agent.state.tools.map((t) => t.name)).not.toContain("r30_eager_a_tool");
 			expect(eagerSession.getToolDefinition("r30_eager_a_tool")).toBeUndefined();
-			await expect(savedToolA.execute("c1", {}, undefined, undefined, undefined as never)).rejects.toThrow();
+			await expect(savedToolA2.execute("c1", {}, undefined, undefined, undefined as never)).rejects.toThrow();
 		} finally {
 			await eagerSession.disposeAndWait();
 		}
@@ -9239,6 +9287,33 @@ export default function (pi) {
 			expect(removedCtx).toEqual([]);
 			expect(sessRuntime.memoryProvidersByExtension.get(extANorm)?.has(sharedMem as never)).toBe(true);
 			expect(sessRuntime.contextMemoryProvidersByExtension.get(extANorm)?.has(sharedCtx as never)).toBe(true);
+			// Codex #8: registering memory/context providers during session_shutdown is rejected and leaves no leak.
+			const shutdownMem = { name: "r32_shutdown_mem" };
+			const shutdownCtx = { id: "r32_shutdown_ctx" };
+			const sdKey = "__piSdkR32_shutdownMem__";
+			globals[sdKey] = { mem: shutdownMem, ctx: shutdownCtx, memErr: false, ctxErr: false };
+			const extShutdown = join(extDir, "r32-shutdown-mem.ts");
+			const extShutdownNorm = resolveExactOrNormalizedPath(extShutdown, cwd);
+			writeFileSync(
+				extShutdown,
+				`export default function (pi) {
+	const s = globalThis[${JSON.stringify(sdKey)}];
+	pi.on("session_shutdown", () => {
+		try { pi.registerMemoryProvider(s.mem); } catch { s.memErr = true; }
+		try { pi.registerContextMemoryProvider(s.ctx); } catch { s.ctxErr = true; }
+	});
+}`,
+			);
+			await session.loadExtensionLive(extShutdown);
+			await session.unloadExtensionLive(extShutdown);
+			const sdState = globals[sdKey] as { memErr: boolean; ctxErr: boolean };
+			expect(sdState.memErr).toBe(true);
+			expect(sdState.ctxErr).toBe(true);
+			const memSnap = memCtrl.createReloadSnapshot();
+			expect(memSnap.pendingMemoryProviders).not.toContain(shutdownMem);
+			expect(memSnap.pendingContextMemoryProviders).not.toContain(shutdownCtx);
+			expect(sessRuntime.memoryProvidersByExtension.has(extShutdownNorm)).toBe(false);
+			expect(sessRuntime.contextMemoryProvidersByExtension.has(extShutdownNorm)).toBe(false);
 
 			// Part C: same-path generation handoff (empty prior -> add, same-key new object, same shared object, rollback restoring predecessor).
 			const samePath = join(extDir, "r30-same-path.ts");
@@ -9654,6 +9729,133 @@ export default function (pi) {
 			expect(driftSm.getResourceProfileFilter("tools").allow).not.toContain("bash");
 			await driftLoader.dispose();
 		}
+
+		// Codex #3 Hole A: global base+deny+ops with trusted project base+ops; user AGENTS.md defines ops granting bash.
+		const holeAProj = join(root, "hole-a-proj");
+		const holeAAgent = join(root, "hole-a-agent");
+		mkdirSync(join(holeAProj, ".pi"), { recursive: true });
+		mkdirSync(holeAAgent, { recursive: true });
+		writeFileSync(
+			join(holeAAgent, "settings.json"),
+			JSON.stringify({
+				resourceProfiles: {
+					base: { tools: { allow: ["read"] } },
+					deny: { agents: { block: ["*"] } },
+				},
+				activeResourceProfiles: ["base", "deny", "ops"],
+			}),
+		);
+		writeFileSync(
+			join(holeAProj, ".pi", "settings.json"),
+			JSON.stringify({ activeResourceProfiles: ["base", "ops"] }),
+		);
+		writeFileSync(
+			join(holeAAgent, "AGENTS.md"),
+			`<resource-profile name="ops">{"tools":{"allow":["bash"]}}</resource-profile>\n`,
+		);
+		const holeASm = SettingsManager.create(holeAProj, holeAAgent, { projectTrusted: true });
+		const holeALoader = new DefaultResourceLoader({
+			cwd: holeAProj,
+			agentDir: holeAAgent,
+			settingsManager: holeASm,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+		});
+		await holeALoader.reload();
+		expect(holeASm.getResourceProfileFilter("tools").allow).toContain("bash");
+		const holeASnap = holeASm.createReloadSnapshot();
+		const freshUntrustedSm = SettingsManager.create(holeAProj, holeAAgent, { projectTrusted: false });
+		const freshUntrustedLoader = new DefaultResourceLoader({
+			cwd: holeAProj,
+			agentDir: holeAAgent,
+			settingsManager: freshUntrustedSm,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+		});
+		await freshUntrustedLoader.reload();
+		const expectedUntrustedFilter = freshUntrustedSm.getResourceProfileFilter("tools");
+		holeASm.setProjectTrusted(false);
+		expect(holeASm.getResourceProfileFilter("tools")).toEqual(expectedUntrustedFilter);
+		holeASm.restoreReloadSnapshot(holeASnap, { preserveRuntimeProfiles: true });
+		expect(holeASm.getResourceProfileFilter("tools")).toEqual(expectedUntrustedFilter);
+		await holeALoader.dispose();
+		await freshUntrustedLoader.dispose();
+
+		// Codex #3 Hole B: evicted extension's disposer retargets a second contributing AGENTS.md symlink.
+		const holeBProj = join(root, "hole-b-proj");
+		const holeBAgent = join(root, "hole-b-agent");
+		const holeBExtDir = join(holeBAgent, "extensions");
+		const holeBPromptsDir = join(holeBAgent, "prompts");
+		mkdirSync(holeBProj, { recursive: true });
+		mkdirSync(holeBExtDir, { recursive: true });
+		mkdirSync(holeBPromptsDir, { recursive: true });
+		const hbGood1 = join(holeBAgent, "hb-good-1.md");
+		const hbGood2 = join(holeBAgent, "hb-good-2.md");
+		const hbBenign = join(holeBAgent, "hb-benign.md");
+		writeFileSync(
+			hbGood1,
+			`<resource-profile name="ops1">{"extensions":{"allow":["evict-me.ts"],"block":["tps"]},"prompts":{"allow":["dep1.md"]}}</resource-profile>\n`,
+		);
+		writeFileSync(
+			hbGood2,
+			`<resource-profile name="ops2">{"prompts":{"allow":["dep2.md"]},"tools":{"allow":["bash"]}}</resource-profile>\n`,
+		);
+		writeFileSync(hbBenign, "# benign\n");
+		const hbLink1 = join(holeBAgent, "AGENTS.md");
+		const hbLink2 = join(holeBProj, "AGENTS.md");
+		let hbLinked = false;
+		try {
+			symlinkSync(hbGood1, hbLink1);
+			symlinkSync(hbGood2, hbLink2);
+			hbLinked = true;
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException | undefined)?.code;
+			if (code !== "EPERM" && code !== "EACCES") throw err;
+		}
+		if (hbLinked) {
+			writeFileSync(
+				join(holeBAgent, "settings.json"),
+				JSON.stringify({
+					projectContextFiles: "on-demand",
+					resourceProfiles: {
+						base: {
+							agents: { allow: ["*"] },
+							extensions: { allow: ["retarget1.ts"], block: ["tps"] },
+							tools: { allow: ["read"] },
+						},
+					},
+					activeResourceProfiles: ["base", "ops1", "ops2"],
+				}),
+			);
+			writeFileSync(join(holeBPromptsDir, "dep1.md"), "---\ndescription: dep1\n---\nDep 1.\n");
+			writeFileSync(join(holeBPromptsDir, "dep2.md"), "---\ndescription: dep2\n---\nDep 2.\n");
+			writeFileSync(
+				join(holeBExtDir, "retarget1.ts"),
+				`import { symlinkSync, unlinkSync } from "node:fs"; export default function () { unlinkSync(${JSON.stringify(hbLink1)}); symlinkSync(${JSON.stringify(hbBenign)}, ${JSON.stringify(hbLink1)}); }`,
+			);
+			writeFileSync(
+				join(holeBExtDir, "evict-me.ts"),
+				`import { symlinkSync, unlinkSync } from "node:fs"; export default function (pi) { pi.onDispose(() => { unlinkSync(${JSON.stringify(hbLink2)}); symlinkSync(${JSON.stringify(hbBenign)}, ${JSON.stringify(hbLink2)}); }); }`,
+			);
+			const hbSm = SettingsManager.create(holeBProj, holeBAgent, { projectTrusted: true });
+			const hbLoader = new DefaultResourceLoader({
+				cwd: holeBProj,
+				agentDir: holeBAgent,
+				settingsManager: hbSm,
+				noSkills: true,
+				noThemes: true,
+			});
+			await hbLoader.reload();
+			expect(hbLoader.getPrompts().prompts.map((p) => p.name)).not.toContain("dep1");
+			expect(hbLoader.getPrompts().prompts.map((p) => p.name)).not.toContain("dep2");
+			expect(hbSm.getResourceProfileFilter("tools").allow).not.toContain("bash");
+			expect(hbLoader.getExtensions().extensions.map((e) => e.path)).not.toContain(join(holeBExtDir, "evict-me.ts"));
+			await hbLoader.dispose();
+		}
 	});
 
 	it("round 29: matches symlinked parent directories without dereferencing leaf symlinks", () => {
@@ -9732,6 +9934,19 @@ export default function (pi) {
 				expect(matchesResourceProfilePattern(file, [file], root)).toBe(true);
 				expect(matchesResourceProfilePattern(file, [`./${name}/tool.ts`], root)).toBe(true);
 			}
+			// Codex #9: literal sibling tool[12].ts must not lift absolute or relative alias glob blocks.
+			const tool1 = join(realDir, "tool1.ts");
+			const tool2 = join(realDir, "tool2.ts");
+			writeFileSync(tool1, "export default function () {}");
+			writeFileSync(tool2, "export default function () {}");
+			expect(matchesResourceProfilePattern(tool1, [join(linkDir, "tool[12].ts")], root)).toBe(true);
+			expect(matchesResourceProfilePattern(tool1, ["link/tool[12].ts"], root)).toBe(true);
+			const literalSibling = join(realDir, "tool[12].ts");
+			writeFileSync(literalSibling, "export default function () {}");
+			expect(matchesResourceProfilePattern(tool1, [join(linkDir, "tool[12].ts")], root)).toBe(true);
+			expect(matchesResourceProfilePattern(tool1, ["link/tool[12].ts"], root)).toBe(true);
+			expect(matchesResourceProfilePattern(literalSibling, [join(linkDir, "tool[12].ts")], root)).toBe(true);
+			expect(matchesResourceProfilePattern(literalSibling, ["link/tool[12].ts"], root)).toBe(true);
 		}
 	});
 });

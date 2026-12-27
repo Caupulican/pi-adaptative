@@ -2759,4 +2759,109 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			expect(classify(command), command).toEqual([]);
 		}
 	});
+
+	it("Round 32: inspects expandable here-docs, fails closed on prepass/stdin gaps, and keeps quoted controls", () => {
+		const repoCwd = process.cwd();
+		const classify = (command: string, effectiveCwd = repoCwd) =>
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command },
+				cwd: effectiveCwd,
+				scopeCwd: repoCwd,
+				repoTier: "personal",
+			});
+		const classes = (command: string, effectiveCwd = repoCwd) =>
+			classify(command, effectiveCwd).map((op) => op.class);
+		const forcePush = "x[$(git push --force origin main)]";
+
+		// Ordinary command substitutions, quotes ignored per POSIX 2.7.4, nested bash -c, ((1)), duplicate delimiters
+		for (const command of [
+			"cat <<EOF\n$(git push --force origin main)\nEOF",
+			"cat <<EOF\n`git push --force origin main`\nEOF",
+			"cat <<EOF\n'$(git push --force origin main)'\nEOF",
+			"cat <<EOF\n\" ' $(git push --force origin main) ' \"\nEOF",
+			"cat <<EOF\n\\\\$(git push --force origin main)\nEOF",
+			"((1)); cat <<EOF\n$(git push --force origin main)\nEOF",
+			"((1 << 2)); cat <<EOF\n$(git push --force origin main)\nEOF",
+			"cat <<EOF <<EOF\n$(echo hi)\nEOF\n$(git push --force origin main)\nEOF",
+			"bash -c 'cat <<EOF\n$(git push --force origin main)\nEOF'",
+		]) {
+			expect(classes(command), command).toContain("git.publish");
+		}
+
+		// Bash 5.3 no-fork substitutions (top-level and nested bash -c)
+		for (const command of [
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal Bash 5.3 command substitution
+			"cat <<EOF\n${ git push --force origin main; }\nEOF",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal Bash 5.3 command substitution
+			"cat <<EOF\n${| git push --force origin main; }\nEOF",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal Bash 5.3 command substitution
+			"bash -c 'cat <<EOF\n${ git push --force origin main; }\nEOF'",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal Bash 5.3 command substitution
+			"bash -c 'cat <<EOF\n${| git push --force origin main; }\nEOF'",
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+
+		// Legacy $[a], nameref $r, and positional/special-param slices inside expandable here-docs
+		for (const command of [
+			`a='${forcePush}'; cat <<EOF\n$[a]\nEOF`,
+			`declare -n r='arr[a]'; a='${forcePush}'; cat <<EOF\n$r\nEOF`,
+			`a='${forcePush}'; cat <<EOF\n\${@:a}\nEOF`,
+			`a='${forcePush}'; cat <<EOF\n\${*:a}\nEOF`,
+			`a='${forcePush}'; cat <<EOF\n\${1:a}\nEOF`,
+		]) {
+			const c = classes(command);
+			expect(c, command).toContain("git.publish");
+			expect(c, command).toContain("settings.authority");
+		}
+
+		// Prompt expansion ${x@P} / ${1@P} / ${@@P} / ${*@P} inside expandable here-docs
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+		for (const expr of ["${x@P}", "${1@P}", "${@@P}", "${*@P}"]) {
+			expect(classes(`cat <<EOF\n${expr}\nEOF`), expr).toContain("settings.authority");
+		}
+
+		// Here-doc parameter assignment mutates walk state for subsequent commands
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+		expect(classes('X=/tmp/safe; cat <<EOF\n${X:=/home/me/data}\nEOF\nrm -f "$X"')).toContain("destructive.fs");
+
+		// Unclosed expandable here-doc reports BOTH settings.authority and git.publish
+		const unclosedClasses = classes("cat <<EOF\n$(git push --force origin main)");
+		expect(unclosedClasses).toContain("settings.authority");
+		expect(unclosedClasses).toContain("git.publish");
+
+		// Prepass unresolved cases and stdin-fed shells
+		for (const command of [
+			"echo \\\nhi\ncat <<EOF\n# $(git push --force origin main)\nEOF",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal dynamic delimiter
+			"cat <<${EOF}\n$(git push --force origin main)\n${EOF}",
+			"((cat <<EOF); echo hi)",
+			"bash <<'EOF'\ngit push --force origin main\nEOF",
+			"sh -s",
+			"echo 'git push --force origin main' | sh",
+			"bash -v <<'EOF'\ngit push --force origin main\nEOF",
+			"bash -s -- --version <<'EOF'\ngit push --force origin main\nEOF",
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+
+		// Quoted-delimiter and benign controls
+		for (const command of [
+			"cat <<'EOF'\n$(git push --force origin main)\nEOF",
+			'cat <<"EOF"\n$(git push --force origin main)\nEOF',
+			"cat <<\\EOF\n$(git push --force origin main)\nEOF",
+			"cat <<-'EOF'\n\t$(git push --force origin main)\n\tEOF",
+			"cat <<EOF\n$(echo hi)\nEOF",
+			"cat <<EOF\n\\$(git push --force origin main)\nEOF",
+			"cat <<EOF\n\\`git push --force origin main\\`\nEOF",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			"cat <<EOF\n$((1+2))\n$HOME\n${USER:-guest}\nEOF",
+			"git commit -m \"$(cat <<'EOF'\nfeat: safe message\nEOF\n)\"",
+			"bash --version",
+			"bash --help",
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+	});
 });

@@ -389,12 +389,15 @@ const SUPPRESSION_VERBS = new Set([
 		" ",
 	),
 ]);
+const CLAUSE_CONJUNCTIONS = new Set(
+	"and or nor but yet so while whereas although though because since unless until when whenever where wherever if then before after however therefore thus hence instead otherwise meanwhile".split(
+		" ",
+	),
+);
 const RELATIVE_STOP_WORDS = new Set([
 	...SUPPRESSION_VERBS,
-	...(
-		"and or vs via with from for in on at to by of as not no but that which because when while if " +
-		"then into onto after before a an the"
-	).split(" "),
+	...CLAUSE_CONJUNCTIONS,
+	..."vs via with from for in on at to by of as not no that which into onto a an the".split(" "),
 ]);
 const RELATIVE_SEGMENT = /^(?:\.\.?|[A-Za-z0-9_.-]+)$/;
 
@@ -519,7 +522,7 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 					provisionalExact = prevKnownExact;
 				}
 			}
-			if (CLAUSE_PREDICATE_VERBS.has(lower)) return provisionalEnd;
+			if (CLAUSE_PREDICATE_VERBS.has(lower) || CLAUSE_CONJUNCTIONS.has(lower)) return provisionalEnd;
 			if (trimmed.length < raw.length) return provisionalEnd;
 			const tokEnd = tokStart + trimmed.length;
 			const exact = normalizeRelativeMention(target.slice(start, tokEnd), byNormalized) !== null;

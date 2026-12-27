@@ -897,6 +897,7 @@ export interface StrippedPosixHereDocuments {
 	readonly unclosed: boolean;
 	readonly unquotedWithCommandSubstitution: boolean;
 	readonly unresolvedReason?: string;
+	readonly hereDocBodies?: readonly (string | null)[];
 }
 function hasTrailingUnescapedBackslash(line: string): boolean {
 	let count = 0;
@@ -907,7 +908,7 @@ function hasTrailingUnescapedBackslash(line: string): boolean {
  * Per POSIX 2.7.4, an unquoted here-document body undergoes backslash-newline line folding before
  * expansion; escaped `\\`, `\$`, and `` \` `` must stay literal so odd/even backslash runs work accurately.
  */
-function expandableHereDocHasCommandSubstitution(bodyLines: readonly string[]): boolean {
+function foldExpandableHereDocBody(bodyLines: readonly string[]): string {
 	const raw = bodyLines.join("\n");
 	let folded = "";
 	for (let i = 0; i < raw.length; i++) {
@@ -919,17 +920,29 @@ function expandableHereDocHasCommandSubstitution(bodyLines: readonly string[]): 
 			i++;
 		} else folded += ch;
 	}
+	return folded;
+}
+const EXPANDABLE_PARAM_RE =
+	/^(?:[ \t\n|]|[#!]*[A-Za-z_]\w*(?:\[|:?=|:(?![-+?=])|@P)|(?:[0-9]+|[@*])(?::(?![-+?=])|@P))/u;
+function expandableHereDocHasCommandSubstitution(folded: string): boolean {
 	for (let i = 0; i < folded.length; i++) {
 		const ch = folded[i]!;
 		const next = folded[i + 1];
 		if (ch === "\\" && next !== undefined && "\\$`".includes(next)) i++;
-		else if (ch === "`" || (ch === "$" && (next === "(" || (next === "{" && /^[ \t\n|]/u.test(folded[i + 2] ?? "")))))
+		else if (
+			ch === "`" ||
+			(ch === "$" &&
+				(next === "(" ||
+					next === "[" ||
+					(next === "{" && (folded.indexOf("}", i + 2) < 0 || EXPANDABLE_PARAM_RE.test(folded.slice(i + 2))))))
+		)
 			return true;
 	}
 	return false;
 }
 const MAX_HEREDOC_RESCAN_CHARS = 16_384;
 interface PendingHereDoc {
+	index: number;
 	delimiter: string;
 	tabs: boolean;
 	quoted: boolean;
@@ -963,6 +976,7 @@ export function stripPosixHereDocumentBodies(command: string): StrippedPosixHere
 		);
 	const kept: string[] = [];
 	const pending: PendingHereDoc[] = [];
+	const hereDocBodies: (string | null)[] = [];
 	let statementLines: string[] = [];
 	let rescanChars = 0;
 	let unquotedWithCommandSubstitution = false;
@@ -984,7 +998,9 @@ export function stripPosixHereDocumentBodies(command: string): StrippedPosixHere
 			open.logicalLine = "";
 			const candidate = open.tabs ? fullLogical.replace(/^\t+/u, "") : fullLogical;
 			if (candidate === open.delimiter) {
-				if (expandableHereDocHasCommandSubstitution(open.bodyLines)) unquotedWithCommandSubstitution = true;
+				const folded = foldExpandableHereDocBody(open.bodyLines);
+				hereDocBodies[open.index] = folded;
+				if (expandableHereDocHasCommandSubstitution(folded)) unquotedWithCommandSubstitution = true;
 				pending.shift();
 			} else {
 				open.bodyLines.push(...open.pendingPhysical, line);
@@ -1003,9 +1019,29 @@ export function stripPosixHereDocumentBodies(command: string): StrippedPosixHere
 		const lineTokens = tokenizeShellCommand(statementText, "posix", { compound: true });
 		if (lineTokens === null) continue;
 		statementLines = [];
-		if (lineTokens.some((token) => token.kind === "operator" && token.value === "((")) continue;
+		const arithStack: Array<{ parens: number; sawHereDoc: boolean }> = [];
 		for (let j = 0; j < lineTokens.length; j++) {
 			const token = lineTokens[j]!;
+			if (token.kind === "operator" && token.value === "((") {
+				arithStack.push({ parens: 0, sawHereDoc: false });
+				continue;
+			}
+			if (arithStack.length > 0) {
+				const top = arithStack[arithStack.length - 1]!;
+				if (token.kind === "operator" && token.value === "(") top.parens++;
+				else if (token.kind === "operator" && token.value === ")") {
+					if (top.parens > 0) top.parens--;
+					else if (lineTokens[j + 1]?.kind === "operator" && lineTokens[j + 1]!.value === ")") {
+						arithStack.pop();
+						j++;
+					} else {
+						if (top.sawHereDoc)
+							return plain(command, "Ambiguous nested subshell containing a here-document marker.");
+						arithStack.pop();
+					}
+				} else if (token.kind === "redirect" && /^\d*<<-?$/u.test(token.value)) top.sawHereDoc = true;
+				continue;
+			}
 			if (token.kind !== "redirect" || !/^\d*<<-?$/u.test(token.value)) continue;
 			const target = lineTokens[j + 1];
 			if (target?.kind !== "arg" || !target.value || target.expansions?.length || target.dollarQuoted)
@@ -1013,11 +1049,26 @@ export function stripPosixHereDocumentBodies(command: string): StrippedPosixHere
 			if (target.value.includes("\\") || /(?:^|[ \t;&|()])(?:[A-Za-z]:\\|\\\\)/u.test(statementText))
 				return plain(command, "Here-document opener contains backslash syntax with ambiguous Bash quoting.");
 			const [delimiter, tabs, quoted] = [target.value, token.value.endsWith("-"), target.quoted === true];
-			pending.push({ delimiter, tabs, quoted, bodyLines: [], logicalLine: "", pendingPhysical: [] });
+			const index = hereDocBodies.length;
+			hereDocBodies.push(null);
+			pending.push({ index, delimiter, tabs, quoted, bodyLines: [], logicalLine: "", pendingPhysical: [] });
 			j++;
 		}
+		if (arithStack.some((frame) => frame.sawHereDoc))
+			return plain(command, "Ambiguous nested subshell containing a here-document marker.");
 	}
-	return { text: kept.join("\n"), unclosed: pending.length > 0, unquotedWithCommandSubstitution };
+	for (const open of pending) {
+		if (open.quoted) continue;
+		const folded = foldExpandableHereDocBody([...open.bodyLines, ...open.pendingPhysical]);
+		hereDocBodies[open.index] = folded;
+		if (expandableHereDocHasCommandSubstitution(folded)) unquotedWithCommandSubstitution = true;
+	}
+	return {
+		text: kept.join("\n"),
+		unclosed: pending.length > 0,
+		unquotedWithCommandSubstitution,
+		...(hereDocBodies.length > 0 ? { hereDocBodies } : {}),
+	};
 }
 /** The line without the text of its here-documents (`<<EOF` ... `EOF`); the operator and delimiter stay. */
 export function withoutHereDocumentText(command: string): string {

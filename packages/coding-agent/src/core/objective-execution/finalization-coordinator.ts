@@ -8,6 +8,7 @@ import {
 import {
 	type DeliveryBundle,
 	type DeliveryTerminalStatus,
+	projectDeliveryReviewText,
 	type SideEffectReceipt,
 	sanitizeDeliveryFailureText,
 } from "./delivery-bundle.ts";
@@ -15,20 +16,34 @@ import { deliveryReceiptFailed } from "./delivery-coordinator.ts";
 import { formatDeliveryReceiptEndpoint, formatDeliveryReceiptRegistry } from "./delivery-intent.ts";
 import { judgeTransition, type TransitionCertificate, type TransitionCertifier } from "./transition-judgment.ts";
 
-function sanitizeReceiptForReview<T extends { readonly endpoint?: string; readonly registry?: string }>(
-	receipt: SideEffectReceipt<T> | undefined,
-): SideEffectReceipt<T> | undefined {
-	if (!receipt) return receipt;
-	let detail = receipt.detail;
-	if (detail && (detail.endpoint !== undefined || detail.registry !== undefined)) {
-		const { registry, ...rest } = detail;
-		const cleanReg = registry !== undefined ? formatDeliveryReceiptRegistry(registry) : undefined;
-		detail = {
-			...rest,
-			...(rest.endpoint !== undefined ? { endpoint: formatDeliveryReceiptEndpoint(rest.endpoint) } : {}),
-			...(cleanReg ? { registry: cleanReg } : {}),
-		} as T;
+function sanitizeDetailValueForReview(value: unknown, key?: string, depth = 0): unknown {
+	if (depth > 4) return "[truncated]";
+	if (typeof value === "string") {
+		if (key === "registry") {
+			const clean = formatDeliveryReceiptRegistry(value);
+			return clean ? projectDeliveryReviewText(clean) : undefined;
+		}
+		if (key === "endpoint") return projectDeliveryReviewText(formatDeliveryReceiptEndpoint(value));
+		return projectDeliveryReviewText(value);
 	}
+	if (Array.isArray(value)) return value.map((item) => sanitizeDetailValueForReview(item, undefined, depth + 1));
+	if (value && typeof value === "object") {
+		const proto = Object.getPrototypeOf(value);
+		if (proto === Object.prototype || proto === null) {
+			const out: Record<string, unknown> = {};
+			for (const [k, v] of Object.entries(value)) {
+				const projected = sanitizeDetailValueForReview(v, k, depth + 1);
+				if (projected !== undefined) out[k] = projected;
+			}
+			return out;
+		}
+	}
+	return value;
+}
+
+function sanitizeReceiptForReview<T>(receipt: SideEffectReceipt<T> | undefined): SideEffectReceipt<T> | undefined {
+	if (!receipt) return receipt;
+	const detail = receipt.detail !== undefined ? (sanitizeDetailValueForReview(receipt.detail) as T) : undefined;
 	if (receipt.state === "failed") {
 		return {
 			...receipt,
@@ -36,31 +51,36 @@ function sanitizeReceiptForReview<T extends { readonly endpoint?: string; readon
 			...(detail !== undefined ? { detail } : {}),
 		};
 	}
-	return detail !== undefined && detail !== receipt.detail ? { ...receipt, detail } : receipt;
-}
-
-function sanitizeErrorOnlyReceipt<T>(receipt: SideEffectReceipt<T> | undefined): SideEffectReceipt<T> | undefined {
-	if (receipt?.state !== "failed") return receipt;
-	return { ...receipt, error: sanitizeDeliveryFailureText(receipt.error) };
+	return detail !== undefined ? { ...receipt, detail } : receipt;
 }
 
 function sanitizeDeliveryBundleForReview(bundle: DeliveryBundle): DeliveryBundle {
 	const sideEffects = bundle.side_effects;
-	if (!sideEffects) return bundle;
+	const projectedRefs = {
+		...(bundle.final_commit !== undefined ? { final_commit: projectDeliveryReviewText(bundle.final_commit) } : {}),
+		...(bundle.push_refs !== undefined
+			? { push_refs: bundle.push_refs.map((ref) => projectDeliveryReviewText(ref)) }
+			: {}),
+		...(bundle.publication_refs !== undefined
+			? { publication_refs: bundle.publication_refs.map((ref) => projectDeliveryReviewText(ref)) }
+			: {}),
+	};
+	if (!sideEffects) return Object.keys(projectedRefs).length > 0 ? { ...bundle, ...projectedRefs } : bundle;
 	return {
 		...bundle,
+		...projectedRefs,
 		side_effects: {
 			...sideEffects,
-			...(sideEffects.commit !== undefined ? { commit: sanitizeErrorOnlyReceipt(sideEffects.commit) } : {}),
+			...(sideEffects.commit !== undefined ? { commit: sanitizeReceiptForReview(sideEffects.commit) } : {}),
 			...(sideEffects.push !== undefined ? { push: sanitizeReceiptForReview(sideEffects.push) } : {}),
-			...(sideEffects.tag !== undefined ? { tag: sanitizeErrorOnlyReceipt(sideEffects.tag) } : {}),
+			...(sideEffects.tag !== undefined ? { tag: sanitizeReceiptForReview(sideEffects.tag) } : {}),
 			...(sideEffects.tag_push !== undefined ? { tag_push: sanitizeReceiptForReview(sideEffects.tag_push) } : {}),
 			...(sideEffects.publish !== undefined ? { publish: sanitizeReceiptForReview(sideEffects.publish) } : {}),
 			...(sideEffects.github_release !== undefined
-				? { github_release: sanitizeErrorOnlyReceipt(sideEffects.github_release) }
+				? { github_release: sanitizeReceiptForReview(sideEffects.github_release) }
 				: {}),
 			...(sideEffects.deploy !== undefined
-				? { deploy: sideEffects.deploy.map((entry) => sanitizeErrorOnlyReceipt(entry)!) }
+				? { deploy: sideEffects.deploy.map((entry) => sanitizeReceiptForReview(entry)!) }
 				: {}),
 		},
 	};

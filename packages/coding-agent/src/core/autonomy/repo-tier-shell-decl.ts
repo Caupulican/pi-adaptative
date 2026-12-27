@@ -252,6 +252,7 @@ function scanWordInOrder(
 	suppressSingle: boolean,
 	allowProcess: boolean,
 	collectStripped: boolean,
+	inHereDoc = false,
 ): string {
 	if (depth > 32) {
 		ctx.onAssignTarget("*");
@@ -272,6 +273,7 @@ function scanWordInOrder(
 	};
 	for (let i = 0; i < src.length; i++) {
 		const ch = src[i]!;
+		const curInDouble = quote === '"' || inHereDoc;
 		if (quote === "'") {
 			if (inDS && ch === "\\" && i + 1 < src.length) {
 				if (collectStripped) stripped += ch + src[i + 1]!;
@@ -282,7 +284,7 @@ function scanWordInOrder(
 			}
 			continue;
 		}
-		if (ch === "\\" && i + 1 < src.length) {
+		if (ch === "\\" && i + 1 < src.length && (!inHereDoc || "\\$`".includes(src[i + 1]!))) {
 			dollar = false;
 			if (collectStripped)
 				stripped += quote === '"' && !'"\\$`'.includes(src[i + 1]!) ? ch + src[i + 1]! : src[i + 1]!;
@@ -303,7 +305,6 @@ function scanWordInOrder(
 		}
 		if (ch === "$" && src[i + 1] === "{") {
 			dollar = false;
-			const curInDouble = quote === '"';
 			const close = findBalancedClose(src, i + 2, "{", "}", !curInDouble && !suppressSingle);
 			if (close < 0) return failUnclosed("unclosed parameter expansion");
 			const body = src.slice(i + 2, close);
@@ -346,17 +347,10 @@ function scanWordInOrder(
 						const knownEmpty =
 							preBound?.kind === "unset" || (hasColon && preBound?.kind === "set" && preBound.value === "");
 						let arithRhs = false;
-						if (baseOp === "+") {
-							if (!knownEmpty) {
-								arithRhs = true;
-								scanArithInOrder(rhs, ctx, depth + 1, curInDouble);
-							}
-						} else {
-							if (!knownEmpty) scanArithVarValue(name, ctx, depth, preBound);
-							if (!knownSet) {
-								arithRhs = true;
-								scanArithInOrder(rhs, ctx, depth + 1, curInDouble);
-							}
+						if (baseOp !== "+" && !knownEmpty) scanArithVarValue(name, ctx, depth, preBound);
+						if (baseOp === "+" ? !knownEmpty : !knownSet) {
+							arithRhs = true;
+							scanArithInOrder(rhs, ctx, depth + 1, curInDouble);
 						}
 						if (arithRhs && isArithSpliceRisk(rhs, src[i - 1] ?? "", src[close + 1] ?? ""))
 							ctx.onAssignTarget("*");
@@ -371,6 +365,9 @@ function scanWordInOrder(
 							scanArithInOrder(rhs, ctx, depth + 1, curInDouble);
 						else scanInner(rhs, curInDouble);
 						ctx.onAssignTarget(name, target !== "*" && ctx.integerVars.has(target));
+					} else if (op === "@" && op2 === "P") {
+						ctx.onAssignTarget("*");
+						ctx.onUnresolved?.("prompt expansion");
 					} else if (op === ":" && (op2 === undefined || !"-+?=".includes(op2))) {
 						scanArithInOrder(rest.slice(pos + 1), ctx, depth + 1, curInDouble);
 					} else if (op !== undefined) {
@@ -379,6 +376,11 @@ function scanWordInOrder(
 					else if (!collectStripped && body[0] === "!") emitName = name;
 					else if (body[0] === "#") safeArithSubst = true;
 				} else if (/^(?:[?$#!]|#[0-9])$/u.test(body)) safeArithSubst = true;
+				else if (/^(?:[0-9]+|[@*])@P/u.test(rest)) {
+					ctx.onAssignTarget("*");
+					ctx.onUnresolved?.("prompt expansion");
+				} else if (/^(?:[0-9]+|[@*]):(?![-+?=])/u.test(rest))
+					scanArithInOrder(rest.slice(rest.indexOf(":") + 1), ctx, depth + 1, curInDouble);
 				else scanInner(rest, curInDouble);
 			}
 			if (collectStripped) {
@@ -391,9 +393,9 @@ function scanWordInOrder(
 		if (ch === "$" && src[i + 1] === "(") {
 			dollar = false;
 			if (src[i + 2] === "(") {
-				const innerClose = findBalancedClose(src, i + 3, "(", ")", true, false);
+				const innerClose = findBalancedClose(src, i + 3, "(", ")", !inHereDoc, false);
 				if (innerClose >= 0 && src[innerClose + 1] === ")") {
-					scanArithInOrder(src.slice(i + 3, innerClose), ctx, depth + 1, quote === '"');
+					scanArithInOrder(src.slice(i + 3, innerClose), ctx, depth + 1, curInDouble);
 					if (collectStripped) {
 						if (isAdjoined(i - 1, innerClose + 2)) ctx.onAssignTarget("*");
 						stripped += " $ ";
@@ -414,9 +416,9 @@ function scanWordInOrder(
 		}
 		if (ch === "$" && src[i + 1] === "[") {
 			dollar = false;
-			const close = findBalancedClose(src, i + 2, "[", "]", true, false);
+			const close = findBalancedClose(src, i + 2, "[", "]", !inHereDoc, false);
 			if (close < 0) return failUnclosed("unclosed arithmetic expansion");
-			scanArithInOrder(src.slice(i + 2, close), ctx, depth + 1, quote === '"');
+			scanArithInOrder(src.slice(i + 2, close), ctx, depth + 1, curInDouble);
 			if (collectStripped) {
 				if (isAdjoined(i - 1, close + 1)) ctx.onAssignTarget("*");
 				stripped += " $ ";
@@ -437,7 +439,7 @@ function scanWordInOrder(
 			const nm = /^[A-Za-z_]\w*/u.exec(src.slice(i + 1));
 			if (nm) {
 				const r = resolveNamerefTarget(ctx.namerefs, nm[0]);
-				if (!r.poisonAll) for (const sub of r.subscripts) scanArithInOrder(sub, ctx, depth + 1, quote === '"');
+				if (!r.poisonAll) for (const sub of r.subscripts) scanArithInOrder(sub, ctx, depth + 1, curInDouble);
 			}
 			if (collectStripped) {
 				const nxt = src[i + 1] ?? "";
@@ -457,7 +459,7 @@ function scanWordInOrder(
 			else if (collectStripped) stripped += ch;
 			continue;
 		}
-		if (ch === '"') [quote, dollar] = ['"', false];
+		if (!inHereDoc && ch === '"') [quote, dollar] = ['"', false];
 		else if (!suppressSingle && ch === "'") [inDS, quote, dollar] = [dollar, "'", false];
 		else {
 			dollar = ch === "$";
@@ -590,11 +592,13 @@ export function applyWordExpansionsInOrder(
 	ts: ShellWalkState,
 	touched?: Set<string>,
 	hooks?: WordExpansionHooks,
+	inHereDoc = false,
 ): boolean {
 	const raw = typeof word === "string" ? word : (word.raw ?? word.value);
-	if (!/[$`]|<\(|>\(/.test(raw)) return false;
+	if (!(inHereDoc ? /[$`]/ : /[$`]|<\(|>\(/).test(raw)) return false;
+	const src = inHereDoc ? raw : stripPosixLineContinuations(raw);
 	return runTrackedScan(ts, touched, hooks, (ctx) =>
-		scanWordInOrder(stripPosixLineContinuations(raw), ctx, 0, false, false, true, false),
+		scanWordInOrder(src, ctx, 0, false, inHereDoc, !inHereDoc, false, inHereDoc),
 	);
 }
 export function applyArithAssignMutations(

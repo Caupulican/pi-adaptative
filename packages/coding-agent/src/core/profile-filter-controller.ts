@@ -220,19 +220,20 @@ export class ProfileFilterController {
 	}
 
 	/** Ordered active non-empty tool filter layers (`[settings, explicitSdk]`). */
-	getToolProfileFilters(): Required<ResourceProfileFilterSettings>[] {
-		return [this.deps.getToolProfileFilter(), this.deps.getExplicitToolProfileFilter?.()].filter(
+	getToolProfileFilters(live = false): Required<ResourceProfileFilterSettings>[] {
+		const base = live ? this.deriveToolProfileFilter() : this.deps.getToolProfileFilter();
+		return [base, this.deps.getExplicitToolProfileFilter?.()].filter(
 			(filter): filter is Required<ResourceProfileFilterSettings> =>
 				Boolean(filter && (filter.allow.length > 0 || filter.block.length > 0)),
 		);
 	}
 
-	isToolOrCommandAllowedByProfile(name: string): boolean {
+	isToolOrCommandAllowedByProfile(name: string, live = false): boolean {
 		const allowedToolNames = this.deps.getAllowedToolNames();
 		const excludedToolNames = this.deps.getExcludedToolNames();
 		if (allowedToolNames && !allowedToolNames.has(name)) return false;
 		if (excludedToolNames?.has(name)) return false;
-		for (const filter of this.getToolProfileFilters()) {
+		for (const filter of this.getToolProfileFilters(live)) {
 			if (filter.allow.length > 0 && !matchesResourceProfilePattern(name, filter.allow)) return false;
 			if (matchesResourceProfilePattern(name, filter.block)) return false;
 		}

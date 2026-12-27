@@ -267,7 +267,6 @@ import { type WaitStatusEvent, waitFor } from "./util/wait.ts";
 import { createLane, releaseLane, type WorktreeSyncEngineDeps } from "./worktree-sync/git-engine.ts";
 import { getBoundWorktreeLaneKey } from "./worktree-sync/lane-binding.ts";
 import { WorktreeLaneGate } from "./worktree-sync/lane-gate.ts";
-
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface RuntimeBuilderSettingsSource extends ShellSettingsSource {
 	getCodeModeSettings(): Required<NonNullable<Settings["codeMode"]>>;
@@ -757,7 +756,7 @@ export class RuntimeBuilder {
 	 * UAC choke point: callers must consult it before invoking a tool factory, not merely before
 	 * placing an already-created definition in the live registry.
 	 */
-	private _createToolAccessPolicy(): RuntimeToolAccessPolicy {
+	private _toolAccessRules(live = false) {
 		const historyCompanions = this.deps.standing.ownsHistory && !this.deps.getOrchestrationProfile?.();
 		const grantedExtensionTools = this._workerExtensionToolNames;
 		const configuredExcludedToolNames = this.deps.getExcludedToolNames();
@@ -774,7 +773,7 @@ export class RuntimeBuilder {
 		}
 		const toolProfileFilters = this.deps
 			.profileFilter()
-			.getToolProfileFilters()
+			.getToolProfileFilters(live)
 			.map((f) => ({ allow: mapToolNamesForPlatform(f.allow), block: mapToolNamesForPlatform(f.block) }));
 		const matches = matchesResourceProfilePattern;
 		const selection = (owner: string, detail: string): ToolDecisionReason => ({
@@ -800,6 +799,11 @@ export class RuntimeBuilder {
 			}
 			return undefined;
 		};
+		return { allowedToolNames, toolProfileFilters, refusal };
+	}
+	private _isToolAllowedAtRuntime = (name: string): boolean => this._toolAccessRules(true).refusal(name) === undefined;
+	private _createToolAccessPolicy(): RuntimeToolAccessPolicy {
+		const { allowedToolNames, toolProfileFilters, refusal } = this._toolAccessRules(false);
 		return {
 			allowedToolNames,
 			toolProfileFilters,
@@ -1048,9 +1052,20 @@ export class RuntimeBuilder {
 		includeAllExtensionTools?: boolean;
 		assertCurrent?: () => void;
 		assertCommitted?: () => void;
+		reconcileIfChanged?: boolean;
 	}): void {
 		const assertCurrent = options?.assertCurrent ?? this._assertResourceMutation;
 		assertCurrent();
+		const profileFilter = this.deps.profileFilter();
+		const currentFilter = this.deps.getToolProfileFilter();
+		const derivedFilter = profileFilter.deriveToolProfileFilter();
+		const filterChanged = !profileFilter.areToolProfileFiltersEqual(currentFilter, derivedFilter);
+		const runner = this.deps.getExtensionRunner();
+		if (options?.reconcileIfChanged && !filterChanged && !runner.hasDeniedExtensions()) return;
+		if (filterChanged) {
+			this.deps.setToolProfileFilter(derivedFilter);
+			this._toolSurfaceNeedsRebuild = true;
+		}
 		const agent = this.deps.getAgent();
 		const prev = {
 			baseDefs: this._baseToolDefinitions,
@@ -1078,7 +1093,6 @@ export class RuntimeBuilder {
 				: this._computeLaneTools(isAllowedTool, new Map(prev.baseDefs), prev.laneNames);
 			const nextBaseToolDefinitions = lanes.baseDefs;
 			const nextBackgroundLaneToolNames = lanes.laneNames;
-			const runner = this.deps.getExtensionRunner();
 			const baseToolSource = this.deps.getBaseToolsOverride() ? "sdk" : "builtin";
 			const src = (d: ToolDefinition, prefix: string, source: string) => ({
 				definition: d,
@@ -1215,6 +1229,11 @@ export class RuntimeBuilder {
 			this.deps.setActiveToolsByName([...new Set(nextActiveToolNames)], assertCurrent);
 			this.deps.setRequestedActiveToolNames([...new Set([...requestedBase, ...persistentAutoActivated])]);
 			options?.assertCommitted?.();
+			if (!options?.reconcileIfChanged) {
+				const postFilter = profileFilter.deriveToolProfileFilter();
+				if (!profileFilter.areToolProfileFiltersEqual(derivedFilter, postFilter) || runner.hasDeniedExtensions())
+					this.refreshToolRegistry({ assertCurrent, reconcileIfChanged: true });
+			}
 		} catch (error) {
 			this._baseToolDefinitions = prev.baseDefs;
 			this._backgroundLaneToolNames = prev.laneNames;
@@ -1231,6 +1250,23 @@ export class RuntimeBuilder {
 			this.deps.setBaseSystemPrompt(prev.baseSysPrompt);
 			this.deps.setRequestedActiveToolNames(prev.requested);
 			this.deps.setUnboundToolGrantWarnings([...prev.warnings]);
+			const [postFilter, postDenied] = [profileFilter.deriveToolProfileFilter(), runner.hasDeniedExtensions()];
+			const postChanged = !profileFilter.areToolProfileFiltersEqual(currentFilter, postFilter);
+			if (postChanged || postDenied) {
+				if (postChanged) this.deps.setToolProfileFilter(postFilter);
+				this._toolSurfaceNeedsRebuild = true;
+				const isExt = (s?: ToolDefinitionEntry["sourceInfo"]) =>
+					Boolean(s && s.source !== "builtin" && !(s.source === "sdk" && /^<(?:sdk|memory):/.test(s.path)));
+				const keep = (n: string) =>
+					this._isToolAllowedAtRuntime(n) &&
+					(!postDenied || !isExt(prev.defs.get(n)?.sourceInfo) || runner.getToolDefinition(n) !== undefined);
+				const prune = <V>(m: Map<string, V>) => new Map([...m].filter(([n]) => keep(n)));
+				this._toolDefinitions = prune(this._toolDefinitions);
+				this._toolRegistry = prune(this._toolRegistry);
+				this._toolPromptSnippets = prune(this._toolPromptSnippets);
+				this._toolPromptGuidelines = prune(this._toolPromptGuidelines);
+				agent.state.tools = agent.state.tools.filter((t) => keep(t.name));
+			} else if (filterChanged) this.deps.setToolProfileFilter(currentFilter);
 			throw error;
 		}
 	}
@@ -2079,6 +2115,7 @@ export class RuntimeBuilder {
 			this.deps.getSessionManager(),
 			this.deps.getModelRegistry(),
 			(ext) => this._runtimeExtensionDenial(ext),
+			(toolName) => this._isToolAllowedAtRuntime(toolName),
 		);
 		const offBuildErrors = options.onError ? runner.onError(options.onError) : undefined;
 		this.deps.setExtensionRunner(runner);

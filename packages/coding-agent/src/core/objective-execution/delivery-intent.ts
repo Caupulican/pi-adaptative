@@ -328,6 +328,132 @@ function gitSync(repoRoot: string, args: readonly string[]) {
 	});
 }
 
+export function isDirectPushEndpointSafeSync(
+	repoRoot: string,
+	endpoint: string,
+	dispatchTarget?: string,
+	configuredRemotes?: readonly string[],
+): boolean {
+	const candidates = pushEndpointCandidates(endpoint, dispatchTarget);
+	if (candidates.some((candidate) => !isValidPushEndpoint(candidate))) return false;
+	let remotes = configuredRemotes;
+	if (!remotes) {
+		const remotesRes = gitSync(repoRoot, ["remote"]);
+		if (remotesRes.error || remotesRes.status !== 0) return false;
+		remotes = remotesRes.stdout.split(/\r?\n/u).filter((name) => name.length > 0);
+	}
+	if (candidates.some((candidate) => hasConfiguredRemoteCollision(candidate, remotes))) return false;
+	const cfgRes = gitSync(repoRoot, ["config", "--null", "--get-regexp", URL_REWRITE_CONFIG_PATTERN]);
+	if (cfgRes.error || (cfgRes.status !== 0 && cfgRes.status !== 1)) return false;
+	return cfgRes.status !== 0 || candidates.every((candidate) => isPushEndpointFixedPoint(candidate, cfgRes.stdout));
+}
+
+export function assertPinnedLocalDestinationSync(
+	repoRoot: string,
+	pinnedEndpoint: string,
+	pinnedLocal: LocalGitDestinationIdentity | undefined,
+	driftError: string,
+): void {
+	if (!isLocalGitEndpoint(pinnedEndpoint) && !pinnedLocal) return;
+	if (!pinnedLocal) throw new Error(driftError);
+	const check = (ep: string) => localDestinationsMatch(resolveLocalGitDestinationSync(repoRoot, ep), pinnedLocal);
+	if (!check(pinnedEndpoint) || (pinnedLocal.canonicalPath !== pinnedEndpoint && !check(pinnedLocal.canonicalPath)))
+		throw new Error(driftError);
+}
+
+export function resolveLiveSinglePushEndpointSync(
+	repoRoot: string,
+	remote: string,
+	driftError: string,
+	dispatchTarget?: string,
+): string {
+	if (!isValidRemoteName(remote)) throw new Error(driftError);
+	const urlRes = gitSync(repoRoot, ["remote", "get-url", "--push", "--all", "--", remote]);
+	if (urlRes.error || urlRes.status !== 0) throw new Error(driftError);
+	const endpoint = parseSinglePushEndpointOutput(urlRes.stdout);
+	if (!endpoint || !isDirectPushEndpointSafeSync(repoRoot, endpoint, dispatchTarget)) throw new Error(driftError);
+	return endpoint;
+}
+
+export function verifyBranchPushDispatchSync(input: {
+	readonly repoRoot: string;
+	readonly remote: string;
+	readonly ref: string;
+	readonly expectedSha: string;
+	readonly pinned: {
+		readonly endpoint: string;
+		readonly local?: LocalGitDestinationIdentity;
+		readonly dispatch: string;
+	};
+	readonly candidateChanged: (reason: string) => Error;
+}): void {
+	const { repoRoot, remote, ref, expectedSha, pinned, candidateChanged } = input;
+	const head = readHeadSymbolicRefSync(repoRoot);
+	if (!head.ok) throw new Error("push_upstream_drift");
+	if (!head.branch) throw new Error("Detached HEAD cannot be pushed");
+	const remoteRes = gitSync(repoRoot, ["config", "--null", "--get-all", `branch.${head.branch}.remote`]);
+	const mergeRes = gitSync(repoRoot, ["config", "--null", "--get-all", `branch.${head.branch}.merge`]);
+	if (remoteRes.error || mergeRes.error) throw new Error("push_upstream_drift");
+	if (remoteRes.status === 1 || mergeRes.status === 1) throw new Error(`Branch ${head.branch} has no upstream`);
+	const liveRemote = remoteRes.status === 0 ? parseSingleConfigNullValue(remoteRes.stdout) : undefined;
+	const liveRef = mergeRes.status === 0 ? parseSingleConfigNullValue(mergeRes.stdout) : undefined;
+	if (
+		!liveRemote ||
+		!liveRef ||
+		liveRemote !== remote ||
+		liveRef !== ref ||
+		!isValidRemoteName(liveRemote) ||
+		!isValidBranchPushRef(liveRef)
+	)
+		throw new Error("push_upstream_drift");
+	const checkRef = gitSync(repoRoot, ["check-ref-format", liveRef]);
+	if (checkRef.error || checkRef.status !== 0) throw new Error("push_upstream_drift");
+	if (
+		resolveLiveSinglePushEndpointSync(repoRoot, liveRemote, "push_upstream_drift", pinned.dispatch) !==
+		pinned.endpoint
+	)
+		throw new Error("push_upstream_drift");
+	assertPinnedLocalDestinationSync(repoRoot, pinned.endpoint, pinned.local, "push_upstream_drift");
+	const statusRes = gitSync(repoRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+	if (statusRes.error || statusRes.status !== 0) throw new Error("push_upstream_drift");
+	if (statusRes.stdout.length > 0) throw candidateChanged("commit_required_for_dirty_candidate");
+	const revRes = gitSync(repoRoot, ["rev-parse", "HEAD"]);
+	if (revRes.error || revRes.status !== 0) throw new Error("push_upstream_drift");
+	if (revRes.stdout.trim() !== expectedSha) throw candidateChanged("stale_candidate");
+}
+
+export function verifyTagPushDispatchSync(input: {
+	readonly repoRoot: string;
+	readonly remote: string;
+	readonly ref: string;
+	readonly expectedSha: string;
+	readonly expectedObjectSha: string;
+	readonly pinned: {
+		readonly endpoint: string;
+		readonly local?: LocalGitDestinationIdentity;
+		readonly dispatch: string;
+	};
+	readonly candidateChanged: (reason: string) => Error;
+}): void {
+	const { repoRoot, remote, ref, expectedSha, expectedObjectSha, pinned, candidateChanged } = input;
+	if (
+		resolveLiveSinglePushEndpointSync(repoRoot, remote, "tag_push_upstream_drift", pinned.dispatch) !==
+		pinned.endpoint
+	)
+		throw new Error("tag_push_upstream_drift");
+	assertPinnedLocalDestinationSync(repoRoot, pinned.endpoint, pinned.local, "tag_push_upstream_drift");
+	const symRes = gitSync(repoRoot, ["symbolic-ref", "-q", ref]);
+	if (symRes.error || (symRes.status !== 0 && symRes.status !== 1)) throw new Error("tag_push_upstream_drift");
+	if (symRes.status === 0) throw new Error("tag_ref_symbolic");
+	const objRes = gitSync(repoRoot, ["show-ref", "--verify", "--hash", "--", ref]);
+	if (objRes.error || objRes.status !== 0) throw new Error("tag_push_upstream_drift");
+	const objectSha = objRes.stdout.trim();
+	if (objectSha !== expectedObjectSha) throw candidateChanged("tag_object_mismatch");
+	const peelRes = gitSync(repoRoot, ["rev-parse", `${objectSha}^{}`]);
+	if (peelRes.error || peelRes.status !== 0) throw new Error("tag_push_upstream_drift");
+	if (peelRes.stdout.trim() !== expectedSha) throw candidateChanged("tag_commit_mismatch");
+}
+
 export function resolveSinglePushTargetSync(
 	repoRoot: string,
 	remote: string,
@@ -343,17 +469,7 @@ export function resolveSinglePushTargetSync(
 		localDestination = resolveLocalGitDestinationSync(repoRoot, endpoint);
 		if (!localDestination) return undefined;
 	}
-	let remotes = configuredRemotes;
-	if (!remotes) {
-		const remotesRes = gitSync(repoRoot, ["remote"]);
-		if (remotesRes.error || remotesRes.status !== 0) return undefined;
-		remotes = remotesRes.stdout.split(/\r?\n/u).filter((name) => name.length > 0);
-	}
-	const candidates = pushEndpointCandidates(endpoint, localDestination?.canonicalPath);
-	if (candidates.some((candidate) => hasConfiguredRemoteCollision(candidate, remotes))) return undefined;
-	const cfgRes = gitSync(repoRoot, ["config", "--null", "--get-regexp", URL_REWRITE_CONFIG_PATTERN]);
-	if (cfgRes.error || (cfgRes.status !== 0 && cfgRes.status !== 1)) return undefined;
-	if (cfgRes.status === 0 && candidates.some((candidate) => !isPushEndpointFixedPoint(candidate, cfgRes.stdout)))
+	if (!isDirectPushEndpointSafeSync(repoRoot, endpoint, localDestination?.canonicalPath, configuredRemotes))
 		return undefined;
 	return { endpoint, ...(localDestination ? { localDestination } : {}) };
 }

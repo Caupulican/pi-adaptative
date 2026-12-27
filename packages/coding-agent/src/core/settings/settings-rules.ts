@@ -368,40 +368,33 @@ function canonicalizeGlobPrefix(dirPrefix: string, suffix: string, baseDir?: str
 function expandGlobPatternCandidates(pattern: string, baseDirs: readonly string[]): string[] {
 	const normalized = toPosixPath(pattern);
 	if (pattern.startsWith("!") || pattern.startsWith("#")) return [normalized];
-	const results = [normalized];
+	const results = new Set([normalized]);
 	const add = (value: string | undefined) => {
-		if (value && !results.includes(value)) results.push(value);
+		if (value) results.add(value);
 	};
 	const match = GLOB_MAGIC_RE.exec(pattern);
+	const addMagicPrefix = (dir?: string) => {
+		if (!match) return;
+		const prefix = pattern.slice(0, match.index);
+		const sepIndex = Math.max(prefix.lastIndexOf("/"), prefix.lastIndexOf("\\"));
+		if (sepIndex < 0) return;
+		const base = dir === undefined && sepIndex === 0 ? pattern.slice(0, 1) : pattern.slice(0, sepIndex);
+		add(canonicalizeGlobPrefix(base, pattern.slice(sepIndex + 1), dir));
+	};
 	if (isAbsolute(pattern)) {
 		if (isExistingEntry(pattern)) add(escapeGlobLiteral(toPosixPath(canonicalizePathWithoutLeafSymlink(pattern))));
 		else if (!match) add(escapeGlobLiteral(toPosixPath(canonicalizeParentPath(pattern))));
-		else {
-			const prefix = pattern.slice(0, match.index);
-			const sepIndex = Math.max(prefix.lastIndexOf("/"), prefix.lastIndexOf("\\"));
-			if (sepIndex >= 0)
-				add(
-					canonicalizeGlobPrefix(
-						sepIndex === 0 ? pattern.slice(0, 1) : pattern.slice(0, sepIndex),
-						pattern.slice(sepIndex + 1),
-					),
-				);
-		}
-		return results;
+		addMagicPrefix();
+		return [...results];
 	}
 	const hasSep = pattern.includes("/") || pattern.includes("\\");
 	for (const dir of baseDirs) {
 		const resolved = resolvePath(pattern, dir);
 		if (isExistingEntry(resolved)) add(escapeGlobLiteral(toPosixPath(canonicalizePathWithoutLeafSymlink(resolved))));
-		else if (!match) {
-			if (hasSep) add(escapeGlobLiteral(toPosixPath(canonicalizeParentPath(resolved))));
-		} else {
-			const prefix = pattern.slice(0, match.index);
-			const sepIndex = Math.max(prefix.lastIndexOf("/"), prefix.lastIndexOf("\\"));
-			if (sepIndex >= 0) add(canonicalizeGlobPrefix(pattern.slice(0, sepIndex), pattern.slice(sepIndex + 1), dir));
-		}
+		else if (!match && hasSep) add(escapeGlobLiteral(toPosixPath(canonicalizeParentPath(resolved))));
+		addMagicPrefix(dir);
 	}
-	return results;
+	return [...results];
 }
 function expandExactPatternCandidates(pattern: string, baseDirs: readonly string[]): string[] {
 	const normalized = toPosixPath(pattern);

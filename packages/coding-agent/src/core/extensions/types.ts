@@ -1319,7 +1319,7 @@ export type ToolInfo = Pick<ToolDefinition, "name" | "description" | "parameters
 export type GetAllToolsHandler = () => ToolInfo[];
 export type GetCommandsHandler = () => SlashCommandInfo[];
 export type SetActiveToolsHandler = (toolNames: string[]) => void;
-export type RefreshToolsHandler = (assertCommitted?: () => void) => void;
+export type RefreshToolsHandler = (assertCommitted?: () => void, reconcileOnly?: boolean) => void;
 export type SetModelHandler = (model: Model<any>) => Promise<boolean>;
 export type GetThinkingLevelHandler = () => ThinkingLevel;
 export type SetThinkingLevelHandler = (level: ThinkingLevel) => void;

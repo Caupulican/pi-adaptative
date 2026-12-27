@@ -442,6 +442,12 @@ const capText = (s: string, max = RECOVERY_FIELD_MAX) => (s.length > max ? `${s.
 const cleanText = (s: string, max = RECOVERY_FIELD_MAX) =>
 	capText(collapseCtrl(redactKnownSecrets(sanitizeDeliveryErrorText(stripInvisible(s)))), max);
 
+const INVALID_INTEGRITY_CHAR_RE = /[\r\n\t\v\f\u0085\u2028\u2029\p{Cc}\p{Cf}\p{Cs}]/u;
+export function isValidPackageIntegrity(value: unknown): value is string {
+	return typeof value === "string" && value.trim().length > 0 && !INVALID_INTEGRITY_CHAR_RE.test(value);
+}
+export const projectDeliveryReviewText = cleanText;
+
 export function sanitizeDeliveryFailureText(error: unknown): string {
 	return cleanText(causeHeadline(error), 500);
 }
@@ -470,13 +476,12 @@ export function preparePreparedPackageArtifact(prepared: {
 	readonly display: { packageName: string; version: string; registry?: string; integrity: string };
 	readonly expectedIntegrity: string;
 } {
-	const expectedIntegrity = typeof prepared.integrity === "string" ? prepared.integrity.trim() : "";
-	if (!expectedIntegrity || /[\r\n\t\v\f\u0085\u2028\u2029\p{Cc}\p{Cf}\p{Cs}]/u.test(expectedIntegrity)) {
+	if (!isValidPackageIntegrity(prepared.integrity)) {
 		throw new Error("package_integrity_unavailable");
 	}
 	return {
 		display: projectPreparedPackageArtifact(prepared),
-		expectedIntegrity,
+		expectedIntegrity: prepared.integrity.trim(),
 	};
 }
 
@@ -677,8 +682,10 @@ export function provePublishReceipt(input: {
 	if (input.observation.publicationId !== input.reportedId)
 		return { state: "failed", error: "publish_id_mismatch", ...failDetail };
 	if (
-		input.expectedIntegrity !== undefined &&
-		(!input.expectedIntegrity.trim() || input.observation.integrity !== input.expectedIntegrity)
+		(input.expectedIntegrity !== undefined &&
+			(!isValidPackageIntegrity(input.expectedIntegrity) ||
+				input.observation.integrity !== input.expectedIntegrity)) ||
+		(input.observation.integrity !== undefined && !isValidPackageIntegrity(input.observation.integrity))
 	)
 		return { state: "failed", error: "publish_integrity_mismatch", ...failDetail };
 	const obsReg = input.observation.registry ? formatDeliveryReceiptRegistry(input.observation.registry) : "";

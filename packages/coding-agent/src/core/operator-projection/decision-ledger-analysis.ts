@@ -33,7 +33,6 @@ const PAGE_ROWS = 500;
 const MAX_VERDICTS = 8;
 const BUSY_TIMEOUT_MS = 5_000;
 const SETTLED_OUTCOMES = "('ok', 'failed', 'cancelled')";
-
 /** Which rows an analysis reads. Omitted fields widen it. */
 export interface DecisionAnalysisScope {
 	/** Rows of this working directory only; undefined reads every project. */
@@ -43,7 +42,6 @@ export interface DecisionAnalysisScope {
 	/** For the export: one program id only. */
 	readonly programId?: string;
 }
-
 export interface DecisionEvaluationCounts {
 	readonly total: number;
 	readonly ok: number;
@@ -52,7 +50,6 @@ export interface DecisionEvaluationCounts {
 	/** Started and not settled yet. */
 	readonly unsettled: number;
 }
-
 export interface DecisionProgramReport {
 	readonly programId: string;
 	readonly total: number;
@@ -71,7 +68,6 @@ export interface DecisionProgramReport {
 	/** Count per `verdict`, at most the 8 most frequent, the rest summed as `other`. */
 	readonly verdicts: Readonly<Record<string, number>>;
 }
-
 export interface DecisionOperationGateReport {
 	readonly total: number;
 	readonly actions: Readonly<Record<string, number>>;
@@ -80,20 +76,17 @@ export interface DecisionOperationGateReport {
 	/** Of `duration_ms`; absent with no row. */
 	readonly medianMs?: number;
 }
-
 export interface DecisionRouteReport {
 	readonly total: number;
 	readonly routes: Readonly<Record<string, number>>;
 	/** Count per `executor`; a row whose executor was never noted is counted as `unassigned`. */
 	readonly executors: Readonly<Record<string, number>>;
 }
-
 export interface DecisionSupervisionReport {
 	readonly total: number;
 	/** Count per supervision action. */
 	readonly actions: Readonly<Record<string, number>>;
 }
-
 /** The ledger totalled over one scope. Plain data: every part is JSON-serialisable and count-free of rows. */
 export interface DecisionReport {
 	/** Distinct sessions holding rows of the scope, over the tables this report reads. */
@@ -111,7 +104,6 @@ export interface DecisionReport {
 	/** Rows whose stored JSON did not decode: counted here, left out of the export, never thrown. */
 	readonly unreadable: number;
 }
-
 /**
  * One settled System One evaluation as a case a person can label: what the session asked of System One
  * and what System One answered, with `expected` left null for the verdict that would have been right.
@@ -137,22 +129,18 @@ export interface DecisionReplayCase {
 	/** Always null: the slot a person fills with the verdict that would have been right. */
 	readonly expected: null;
 }
-
 export interface DecisionLedgerAnalysis {
 	report(scope: DecisionAnalysisScope): DecisionReport;
 	/** Settled System One evaluations as replay cases, oldest first, handed to `write` one at a time. */
 	exportCases(scope: DecisionAnalysisScope, write: (replayCase: DecisionReplayCase) => void): number;
 	close(): void;
 }
-
 /** A stored JSON column: absent (the column is null), decoded, or text this reader could not trust. */
 interface Decoded<T> {
 	readonly value?: T;
 	readonly broken: boolean;
 }
-
 const ABSENT: Decoded<never> = { broken: false };
-
 function decode<T>(text: string | undefined, accept: (value: unknown) => T | undefined): Decoded<T> {
 	if (text === undefined) return ABSENT;
 	let parsed: unknown;
@@ -164,11 +152,9 @@ function decode<T>(text: string | undefined, accept: (value: unknown) => T | und
 	const value = accept(parsed);
 	return value === undefined ? { broken: true } : { value, broken: false };
 }
-
 function acceptReasons(value: unknown): readonly string[] | undefined {
 	return Array.isArray(value) && value.every((item) => typeof item === "string") ? value : undefined;
 }
-
 function acceptQuestions(value: unknown): readonly SemanticQuestionState[] | undefined {
 	if (!Array.isArray(value)) return undefined;
 	const states: SemanticQuestionState[] = [];
@@ -185,7 +171,6 @@ function acceptQuestions(value: unknown): readonly SemanticQuestionState[] | und
 	}
 	return states;
 }
-
 function acceptTrace(value: unknown): SemanticDecisionTrace | undefined {
 	if (typeof value !== "object" || value === null) return undefined;
 	const stored = value as Record<string, unknown>;
@@ -198,27 +183,22 @@ function acceptTrace(value: unknown): SemanticDecisionTrace | undefined {
 	if (stored.cached !== undefined && typeof stored.cached !== "boolean") return undefined;
 	return value as SemanticDecisionTrace;
 }
-
 function countInto(counts: Map<string, number>, key: string): void {
 	counts.set(key, (counts.get(key) ?? 0) + 1);
 }
-
 function toRecord(counts: Map<string, number>): Record<string, number> {
 	const out: Record<string, number> = {};
 	for (const [key, count] of counts) out[key] = count;
 	return out;
 }
-
 /** Sorted by count, most frequent first, then by name so the same ledger always prints the same report. */
 function byFrequency(counts: Map<string, number>): Array<[string, number]> {
 	return [...counts].sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]));
 }
-
 /** A tally in reading order: the most frequent name first, so two reports of one ledger print alike. */
 function frequencyRecord(counts: Map<string, number>): Record<string, number> {
 	return toRecord(new Map(byFrequency(counts)));
 }
-
 /** The 8 most frequent verdicts, the rest summed as `other`. */
 function trimVerdicts(counts: Map<string, number>): Record<string, number> {
 	const sorted = byFrequency(counts);
@@ -227,12 +207,10 @@ function trimVerdicts(counts: Map<string, number>): Record<string, number> {
 	if (rest > 0) kept.other = rest;
 	return kept;
 }
-
 interface ScopeSql {
 	readonly where: string;
 	readonly params: unknown[];
 }
-
 /** One table's scope; the column names are the module's own constants, never caller input. */
 function scopeSql(scope: DecisionAnalysisScope, cwdColumn: string, timeColumn: string): ScopeSql {
 	const clauses: string[] = [];
@@ -247,7 +225,6 @@ function scopeSql(scope: DecisionAnalysisScope, cwdColumn: string, timeColumn: s
 	}
 	return { where: clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "", params };
 }
-
 /** The program restriction, for the tables that name a program (`semantic_evaluations` alone). */
 function withProgram(sql: ScopeSql, scope: DecisionAnalysisScope, programColumn: string): ScopeSql {
 	if (scope.programId === undefined) return sql;
@@ -256,7 +233,6 @@ function withProgram(sql: ScopeSql, scope: DecisionAnalysisScope, programColumn:
 		params: [...sql.params, scope.programId],
 	};
 }
-
 /** One evaluation row as the analysis reads it. */
 interface AnalyzedEvaluation {
 	readonly evaluationId: string;
@@ -278,7 +254,6 @@ interface AnalyzedEvaluation {
 	/** A stored JSON column of this row did not decode. */
 	readonly broken: boolean;
 }
-
 /** The columns of `semantic_evaluations` this reader selects; the store added the later ones to older ledgers. */
 const EVALUATION_COLUMNS = [
 	"evaluation_id",
@@ -299,10 +274,8 @@ const EVALUATION_COLUMNS = [
 	"question_namespace",
 	"trace",
 ] as const;
-
 /** What a ledger file holds: its tables, each with its columns. Read once when the ledger is opened. */
 type LedgerLayout = ReadonlyMap<string, ReadonlySet<string>>;
-
 /** The tables this reader reads; their names are this module's own constants, never caller input. */
 const READ_TABLES = [
 	"stage_entries",
@@ -312,7 +285,6 @@ const READ_TABLES = [
 	"operation_gate_decisions",
 	"supervision_actions",
 ] as const;
-
 function readLayout(database: SqliteDatabase): LedgerLayout {
 	const layout = new Map<string, ReadonlySet<string>>();
 	for (const table of READ_TABLES) {
@@ -325,7 +297,6 @@ function readLayout(database: SqliteDatabase): LedgerLayout {
 	}
 	return layout;
 }
-
 function readEvaluation(row: Record<string, unknown>): AnalyzedEvaluation | undefined {
 	const evaluationId = asText(row.evaluation_id);
 	const sessionId = asText(row.session_id);
@@ -377,31 +348,25 @@ function readEvaluation(row: Record<string, unknown>): AnalyzedEvaluation | unde
 		...(trace.value !== undefined ? { trace: trace.value } : {}),
 	};
 }
-
 class LedgerAnalysis implements DecisionLedgerAnalysis {
 	private readonly database: SqliteDatabase;
 	private readonly layout: LedgerLayout;
-
 	constructor(database: SqliteDatabase, layout: LedgerLayout) {
 		this.database = database;
 		this.layout = layout;
 	}
-
 	private has(table: string, column?: string): boolean {
 		const columns = this.layout.get(table);
 		return columns !== undefined && (column === undefined || columns.has(column));
 	}
-
 	/** `column`, or NULL under its name when this ledger's table does not have it yet. */
 	private columnOrNull(table: string, column: string): string {
 		return this.has(table, column) ? column : `NULL AS ${column}`;
 	}
-
 	/** One read snapshot: pages read the same rows, whatever a live session appends meanwhile. */
 	private snapshot<T>(run: () => T, label: string): T {
 		return withSqliteTransaction(this.database, run, label, "read");
 	}
-
 	private page(sql: string, params: readonly unknown[], visit: (row: Record<string, unknown>) => void): number {
 		let offset = 0;
 		let rows = 0;
@@ -413,7 +378,6 @@ class LedgerAnalysis implements DecisionLedgerAnalysis {
 			offset += PAGE_ROWS;
 		}
 	}
-
 	private forEachEvaluation(
 		scope: DecisionAnalysisScope,
 		settledOnly: boolean,
@@ -431,7 +395,6 @@ class LedgerAnalysis implements DecisionLedgerAnalysis {
 			if (evaluation !== undefined) visit(evaluation);
 		});
 	}
-
 	private countSessions(scope: DecisionAnalysisScope): number {
 		const tables: ReadonlyArray<readonly [string, string, string]> = [
 			["stage_entries", "cwd", "entered_at"],
@@ -454,7 +417,6 @@ class LedgerAnalysis implements DecisionLedgerAnalysis {
 		const row = this.database.prepare(`SELECT COUNT(*) AS sessions FROM (${parts.join(" UNION ")})`).get(...params);
 		return asInteger(row?.sessions) ?? 0;
 	}
-
 	report(scope: DecisionAnalysisScope): DecisionReport {
 		return this.snapshot(() => {
 			const evaluations: MutableCounts = { total: 0, ok: 0, failed: 0, cancelled: 0, unsettled: 0 };
@@ -477,7 +439,6 @@ class LedgerAnalysis implements DecisionLedgerAnalysis {
 			};
 		}, "decision ledger report");
 	}
-
 	exportCases(scope: DecisionAnalysisScope, write: (replayCase: DecisionReplayCase) => void): number {
 		return this.snapshot(() => {
 			let written = 0;
@@ -490,7 +451,6 @@ class LedgerAnalysis implements DecisionLedgerAnalysis {
 			return written;
 		}, "decision ledger export");
 	}
-
 	private operationGate(scope: DecisionAnalysisScope): DecisionOperationGateReport {
 		if (!this.has("operation_gate_decisions")) return { total: 0, actions: {}, sources: {}, notable: 0 };
 		const { where, params } = scopeSql(scope, "cwd", "decided_at");
@@ -523,7 +483,6 @@ class LedgerAnalysis implements DecisionLedgerAnalysis {
 			...(medianMs !== undefined ? { medianMs } : {}),
 		};
 	}
-
 	private routes(scope: DecisionAnalysisScope): DecisionRouteReport {
 		if (!this.has("route_decisions")) return { total: 0, routes: {}, executors: {} };
 		const { where, params } = scopeSql(scope, "cwd", "decided_at");
@@ -536,7 +495,6 @@ class LedgerAnalysis implements DecisionLedgerAnalysis {
 		});
 		return { total, routes: frequencyRecord(routes), executors: frequencyRecord(executors) };
 	}
-
 	private supervision(scope: DecisionAnalysisScope): DecisionSupervisionReport {
 		if (!this.has("supervision_actions")) return { total: 0, actions: {} };
 		const { where, params } = scopeSql(scope, "cwd", "decided_at");
@@ -551,7 +509,6 @@ class LedgerAnalysis implements DecisionLedgerAnalysis {
 		);
 		return { total, actions: frequencyRecord(actions) };
 	}
-
 	private doubts(scope: DecisionAnalysisScope): Record<string, number> {
 		if (!this.has("semantic_doubt_decisions") || !this.has("semantic_evaluations")) return {};
 		const { where, params } = withProgram(scopeSql(scope, "e.cwd", "e.started_at"), scope, "e.program_id");
@@ -570,12 +527,10 @@ class LedgerAnalysis implements DecisionLedgerAnalysis {
 		}
 		return frequencyRecord(dispositions);
 	}
-
 	close(): void {
 		this.database[Symbol.dispose]();
 	}
 }
-
 interface MutableCounts {
 	total: number;
 	ok: number;
@@ -583,7 +538,6 @@ interface MutableCounts {
 	cancelled: number;
 	unsettled: number;
 }
-
 interface ProgramAccumulator {
 	total: number;
 	ok: number;
@@ -595,7 +549,6 @@ interface ProgramAccumulator {
 	exits: Map<string, number>;
 	verdicts: Map<string, number>;
 }
-
 function accumulateEvaluation(
 	evaluations: MutableCounts,
 	programs: Map<string, ProgramAccumulator>,
@@ -636,7 +589,6 @@ function accumulateEvaluation(
 	if (row.outcome !== undefined && row.endedAt !== undefined)
 		program.durations.push(Math.max(0, row.endedAt - row.startedAt));
 }
-
 function finalizePrograms(programs: Map<string, ProgramAccumulator>): DecisionProgramReport[] {
 	const out: DecisionProgramReport[] = [];
 	for (const [programId, program] of programs) {
@@ -659,7 +611,6 @@ function finalizePrograms(programs: Map<string, ProgramAccumulator>): DecisionPr
 	}
 	return out.sort((left, right) => right.total - left.total || left.programId.localeCompare(right.programId));
 }
-
 /** Every string of a value through System One's secret redaction; numbers, flags and the shape stay as they are. */
 function redacted<T>(value: T): T {
 	if (typeof value === "string") return redactSecrets(value) as T;
@@ -667,7 +618,6 @@ function redacted<T>(value: T): T {
 	if (typeof value !== "object" || value === null) return value;
 	return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redacted(item)])) as T;
 }
-
 /**
  * A case only when the row is complete: settled, ended, and every stored JSON column decoded. Its texts were redacted
  * when they were recorded where the recorder does that (the trace); a case leaves the ledger for a file, so every text
@@ -695,7 +645,6 @@ function replayCaseOf(row: AnalyzedEvaluation): DecisionReplayCase | undefined {
 		...(row.trace !== undefined ? { trace: row.trace } : {}),
 	});
 }
-
 /**
  * Opens the ledger for analysis. Returns undefined when the file does not exist; throws when its schema
  * version is not the one this build knows. The file is created by nothing here: a missing ledger is a

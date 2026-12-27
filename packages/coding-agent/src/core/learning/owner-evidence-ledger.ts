@@ -22,7 +22,6 @@ import { isCanonicalIsoTimestamp, isRecordObject } from "../util/value-guards.ts
  * and survives compaction (custom entries are not messages).
  */
 export const OWNER_EVIDENCE_CUSTOM_TYPE = "owner_evidence";
-
 export interface OwnerEvidenceRecord {
 	/** Full source session identity. Old records without it cannot supply canonical knowledge citations. */
 	sessionId?: string;
@@ -47,12 +46,9 @@ export interface OwnerEvidenceRecord {
 	 */
 	pasted?: readonly OwnerTextRange[];
 }
-
 export interface OwnerEvidenceEntry
 	extends Pick<OwnerEvidenceRecord, "sessionId" | "sourceId" | "entryId" | "createdAt" | "text" | "pasted"> {}
-
 export { normalizeOwnerRanges, type OwnerTextRange, type OwnerWords };
-
 /** The part of `ranges` inside `[start, end)` of a text, in offsets of that slice. */
 export function sliceOwnerRanges(
 	ranges: readonly OwnerTextRange[] | undefined,
@@ -64,7 +60,6 @@ export function sliceOwnerRanges(
 		end - start,
 	);
 }
-
 /**
  * The words of `[start, end)` of `owner` without surrounding whitespace, with the pasted ranges that fall inside them:
  * how a submission's text transforms (trimming, stripping a prefix) keep its provenance aligned.
@@ -75,7 +70,6 @@ export function trimOwnerWords(owner: OwnerWords, start = 0, end = owner.text.le
 	const text = slice.trim();
 	return { text, pasted: sliceOwnerRanges(owner.pasted, from, from + text.length) };
 }
-
 /** `parts` joined by `separator` into one submission, each part's pasted ranges moved to its place in the result. */
 export function joinOwnerWords(parts: readonly OwnerWords[], separator: string): Required<OwnerWords> {
 	const pasted: OwnerTextRange[] = [];
@@ -87,7 +81,6 @@ export function joinOwnerWords(parts: readonly OwnerWords[], separator: string):
 	const text = parts.map((part) => part.text).join(separator);
 	return { text, pasted: normalizeOwnerRanges(pasted, text.length) };
 }
-
 /** Stored ranges must already be canonical: a record is never repaired on load. */
 function isCanonicalOwnerRanges(value: unknown, length: number): boolean {
 	if (!Array.isArray(value) || value.length === 0) return false;
@@ -101,17 +94,14 @@ function isCanonicalOwnerRanges(value: unknown, length: number): boolean {
 	}
 	return true;
 }
-
 const MAX_OWNER_EVIDENCE_ENTRIES = 64;
 /** Legacy reflection gets a small preview; collection pages through the original independently. */
 export const OWNER_EVIDENCE_PAGE_CHARS = 4_000;
-
 export interface OwnerEvidenceCursor {
 	/** Canonical custom-entry identity, so two branches never silently rebind a cursor. */
 	recordId: string;
 	offset: number;
 }
-
 export interface OwnerEvidencePage {
 	recordId: string;
 	source: Omit<OwnerEvidenceRecord, "text">;
@@ -121,7 +111,6 @@ export interface OwnerEvidencePage {
 	completeSource: boolean;
 	next?: OwnerEvidenceCursor;
 }
-
 /** A bounded collection cursor lists identities and full digests without copying original input. */
 export interface OwnerEvidenceDescriptor {
 	readonly recordId: string;
@@ -132,12 +121,10 @@ export interface OwnerEvidenceDescriptor {
 	readonly chars: number;
 	readonly complete: boolean;
 }
-
 /** The owner source id of the owner input persisted as `entryId` in session `sessionId`. */
 function ownerSourceIdOf(sessionId: string, entryId: string): string {
 	return `${sessionId}/${entryId}`;
 }
-
 export function isCompleteOwnerSource(
 	record: OwnerEvidenceRecord | undefined,
 ): record is OwnerEvidenceRecord & { sessionId: string } {
@@ -147,7 +134,6 @@ export function isCompleteOwnerSource(
 			record.chars === record.text.length,
 	);
 }
-
 /** Shape and integrity: the stored words must carry the digest they were recorded with. */
 function isOwnerEvidenceRecord(value: unknown): value is OwnerEvidenceRecord {
 	if (!isRecordObject(value)) return false;
@@ -170,7 +156,6 @@ function isOwnerEvidenceRecord(value: unknown): value is OwnerEvidenceRecord {
 		(value.pasted === undefined || isCanonicalOwnerRanges(value.pasted, value.text.length))
 	);
 }
-
 const OWNER_EVIDENCE_CODEC: SessionSnapshotCodec<OwnerEvidenceRecord, "evidence"> = {
 	customType: OWNER_EVIDENCE_CUSTOM_TYPE,
 	valueKey: "evidence",
@@ -180,7 +165,6 @@ const OWNER_EVIDENCE_CODEC: SessionSnapshotCodec<OwnerEvidenceRecord, "evidence"
 		...(record.pasted ? { pasted: record.pasted.map((range) => ({ start: range.start, end: range.end })) } : {}),
 	}),
 };
-
 export function getOwnerEvidenceSnapshots(entries: readonly SessionEntry[]): OwnerEvidenceRecord[] {
 	const records = getSessionSnapshots(entries, OWNER_EVIDENCE_CODEC);
 	if (!records.length) return records;
@@ -188,7 +172,6 @@ export function getOwnerEvidenceSnapshots(entries: readonly SessionEntry[]): Own
 	for (const entry of entries) if (ids.has(entry.id) && !isCompatibleOwnerSourceEntry(entry)) ids.delete(entry.id);
 	return records.filter((record) => ids.has(record.entryId));
 }
-
 /**
  * The pasted ranges of text put back from a persisted user message (a fork, a tree navigation or prompt history recalls
  * it), read from the owner-evidence records among `entries`: `(entryId, text)` gives the ranges the record of that message
@@ -206,7 +189,6 @@ export function ownerPasteRestorer(
 		return record !== undefined && record.text === text ? record.pasted : undefined;
 	};
 }
-
 /**
  * One region of the owner's original text that the owner SHOWED rather than said, in original code-unit offsets
  * (`end` exclusive, delimiters included). `inlineCode` marks a backtick or `<code>` span inside a sentence: how
@@ -217,7 +199,6 @@ export interface OwnerShownRegion {
 	readonly end: number;
 	readonly inlineCode: boolean;
 }
-
 const WORD_CHAR = /[\p{L}\p{N}]/u;
 const SPACE_CHAR = /\s/u;
 /** Opening quotation characters and the characters that may close each of them. */
@@ -251,7 +232,6 @@ const SHOWN_TAGS = /<(blockquote|q|pre|code)\b[^>]*>/giu;
 const SHOWN_CLOSING_TAGS = /<\/(blockquote|q|pre|code)\s*>/giu;
 /** Private use: no letter, digit, space, quotation mark or markup, so pasted text reads as no syntax at all. */
 const PASTED_UNIT = String.fromCharCode(0xe000);
-
 /**
  * Every region of the owner's original words that is shown rather than stated: text they pasted (as the editor recorded
  * it, whatever it contains), fenced (``` or ~~~) and indented code blocks, blockquote lines,
@@ -397,21 +377,18 @@ export function ownerShownRegions(owner: OwnerWords): OwnerShownRegion[] {
 	}
 	return regions.sort((left, right) => left.start - right.start || right.end - left.end);
 }
-
 /** One flag per code unit of `text`: 1 inside any of `regions`. */
 function shownMask(text: string, regions: readonly OwnerShownRegion[]): Uint8Array {
 	const mask = new Uint8Array(text.length);
 	for (const region of regions) mask.fill(1, region.start, region.end);
 	return mask;
 }
-
 /** The original text of `[start, end)` with every shown code unit removed. */
 function statedText(text: string, mask: Uint8Array, start: number, end: number): string {
 	let result = "";
 	for (let index = start; index < end; index++) if (mask[index] !== 1) result += text[index];
 	return result;
 }
-
 /**
  * Lowercase, plain quotes and single spaces, with each normalized code unit mapped back to the original range that
  * produced it, so a match found on normalized text is tested against regions computed on the untrimmed original.
@@ -451,7 +428,6 @@ function normalizeWithOrigins(text: string): { text: string; starts: number[]; e
 	}
 	return { text: normalized, starts, ends };
 }
-
 /** Where a cited quote sits in the owner's original words; see {@link locateOwnerQuote}. */
 export interface OwnerQuoteLocation {
 	readonly found: boolean;
@@ -461,7 +437,6 @@ export interface OwnerQuoteLocation {
 	readonly start: number;
 	readonly end: number;
 }
-
 /** Shown-region masks of one original: every region, and only quotations and blocks (inline code excluded). */
 function shownMasks(owner: OwnerWords): { all: Uint8Array; quoted: Uint8Array } {
 	const regions = ownerShownRegions(owner);
@@ -473,13 +448,11 @@ function shownMasks(owner: OwnerWords): { all: Uint8Array; quoted: Uint8Array } 
 		),
 	};
 }
-
 function spanIsShown(ownerText: string, masks: { all: Uint8Array; quoted: Uint8Array }, start: number, end: number) {
 	return (
 		masks.quoted.subarray(start, end).includes(1) || !WORD_CHAR.test(statedText(ownerText, masks.all, start, end))
 	);
 }
-
 /**
  * Whether `[start, end)` of the owner's original text is text the owner SHOWED rather than said: it overlaps any
  * pasted text, quotation, quoted block or code block, or none of its letters or digits lies outside inline code. A
@@ -490,7 +463,6 @@ function spanIsShown(ownerText: string, masks: { all: Uint8Array; quoted: Uint8A
 export function isShownSpan(owner: OwnerWords, start: number, end: number): boolean {
 	return spanIsShown(owner.text, shownMasks(owner), start, end);
 }
-
 /** Exact source attribution for verifier output, including punctuation and repeated quotations. */
 export function containsStatedOwnerQuote(owner: OwnerWords, quote: string): boolean {
 	if (!quote.trim()) return false;
@@ -500,7 +472,6 @@ export function containsStatedOwnerQuote(owner: OwnerWords, quote: string): bool
 	}
 	return false;
 }
-
 /**
  * Where a cited quote sits in the owner's words. Every occurrence is tried; an occurrence that is not shown (see
  * {@link isShownSpan}) wins, the one with the most stated letters first, so a quote that appears inside shown text
@@ -543,7 +514,6 @@ export function locateOwnerQuote(owner: OwnerWords, quote: string): OwnerQuoteLo
 		end: best.end,
 	};
 }
-
 /** A record's reflection preview: its first page of text, with the pasted ranges inside that page. */
 function evidenceEntry(record: OwnerEvidenceRecord): OwnerEvidenceEntry {
 	const text = record.text.slice(0, OWNER_EVIDENCE_PAGE_CHARS);
@@ -557,17 +527,14 @@ function evidenceEntry(record: OwnerEvidenceRecord): OwnerEvidenceEntry {
 		...(pasted.length > 0 ? { pasted } : {}),
 	};
 }
-
 /** Owner input and explicit knowledge commands must sort strictly after their last accepted evidence. */
 export function nextOwnerEvidenceTime(after?: string): string {
 	return new Date(Math.max(Date.now(), after === undefined ? 0 : Date.parse(after) + 1)).toISOString();
 }
-
 interface OwnerEvidenceLedgerDeps {
 	getSessionManager(): SessionManager;
 	warn(message: string): void;
 }
-
 /** One branch-bound ledger; only the host's original-input persistence path can append evidence. */
 export class OwnerEvidenceLedger {
 	private readonly listeners = new Set<(change: "source" | "branch") => void>();
@@ -584,11 +551,9 @@ export class OwnerEvidenceLedger {
 	 * restart or branch change no earlier statement is current, so a destructive request must be stated again.
 	 */
 	private readonly currentTurn = new Set<string>();
-
 	constructor(deps: OwnerEvidenceLedgerDeps) {
 		this.deps = deps;
 	}
-
 	/** Listeners only schedule work; they must not throw or mutate the ledger. */
 	subscribe(listener: (change: "source" | "branch") => void): () => void {
 		this.listeners.add(listener);
@@ -596,7 +561,6 @@ export class OwnerEvidenceLedger {
 			this.listeners.delete(listener);
 		};
 	}
-
 	invalidate(): void {
 		this.ownerEvidence = undefined;
 		this.sourceEntries = undefined;
@@ -606,17 +570,14 @@ export class OwnerEvidenceLedger {
 		this.currentTurn.clear();
 		for (const listener of this.listeners) listener("branch");
 	}
-
 	/** The session's run ended (not a retry): every statement recorded so far belongs to a past owner turn. */
 	endOwnerTurn(): void {
 		this.currentTurn.clear();
 	}
-
 	/** Whether `sourceId` is owner input recorded during the current run, the turn a tool call answers. */
 	isCurrentTurnSource(sourceId: string): boolean {
 		return this.currentTurn.has(sourceId);
 	}
-
 	/**
 	 * Every owner source recorded during the current run, in order: empty when the owner has said nothing in it (a
 	 * routine result, CI event or other wake opened it) or no run is active. A source is recorded where its message is
@@ -626,7 +587,6 @@ export class OwnerEvidenceLedger {
 	currentTurnSources(): readonly string[] {
 		return [...this.currentTurn];
 	}
-
 	/**
 	 * The current run answers the owner request persisted at `requestEntryId`: the owner approved a call held in that
 	 * request's run, so the request's source joins the current turn's, as if stated in it. Nothing joins when the entry
@@ -636,7 +596,6 @@ export class OwnerEvidenceLedger {
 		const sourceId = this.sourceOfEntry(requestEntryId);
 		if (sourceId !== undefined) this.currentTurn.add(sourceId);
 	}
-
 	/**
 	 * The session admitted `message` as the operator's own input; `originalText` is what they submitted and `pasted` the
 	 * ranges of it the editor recorded as pasted rather than typed.
@@ -645,7 +604,6 @@ export class OwnerEvidenceLedger {
 		const ranges = normalizeOwnerRanges(pasted, originalText.length);
 		this.ownerInputOriginals.set(message, { text: originalText, ...(ranges.length > 0 ? { pasted: ranges } : {}) });
 	}
-
 	/**
 	 * Persistence hook: a message reached durable history under `entryId`. Owner evidence is
 	 * recorded exactly here, with the original words; a withdrawn queued message is never
@@ -657,7 +615,6 @@ export class OwnerEvidenceLedger {
 		if (original === undefined || !original.text.trim()) return;
 		if (this.recordOwnerEvidence(entryId, original)) this.ownerInputOriginals.delete(message);
 	}
-
 	/**
 	 * Mark one persisted user message as genuine owner input and return its source id. Called by
 	 * the session at the persistence boundary of a prompt that came through its own owner input
@@ -696,12 +653,10 @@ export class OwnerEvidenceLedger {
 		for (const listener of this.listeners) listener("source");
 		return true;
 	}
-
 	/** The owner evidence this branch knows, oldest first, bounded. */
 	listOwnerEvidence(): readonly OwnerEvidenceEntry[] {
 		return this.loadOwnerEvidence().map((entry) => ({ ...entry }));
 	}
-
 	/**
 	 * Read one bounded page from original owner input, oldest first, without the reflection cache's
 	 * 64-source limit. A cursor names the exact custom entry and offset; a missing cursor is stale,
@@ -731,20 +686,17 @@ export class OwnerEvidenceLedger {
 		}
 		return undefined;
 	}
-
 	/** The owner source a persisted message entry was recorded as, or undefined when it is not recorded owner input. */
 	sourceOfEntry(entryId: string): string | undefined {
 		const sourceId = ownerSourceIdOf(this.deps.getSessionManager().getSessionId(), entryId);
 		return this.findSource(sourceId) ? sourceId : undefined;
 	}
-
 	/** Resolve a citation against the actual original input, never a reflection preview. */
 	findSource(sourceId: string): OwnerEvidenceRecord | undefined {
 		this.loadOwnerEvidence();
 		const index = this.bySource.get(sourceId);
 		return index === undefined ? undefined : { ...this.records[index]!.record };
 	}
-
 	/** Retain the last returned record id at the end; a later append is then visible without rescanning. */
 	readSources(after?: string): readonly OwnerEvidenceDescriptor[] {
 		this.loadOwnerEvidence();
@@ -760,13 +712,11 @@ export class OwnerEvidenceLedger {
 			complete: record.chars === record.text.length,
 		}));
 	}
-
 	private indexRecord(recordId: string, record: OwnerEvidenceRecord): void {
 		this.byRecord.set(recordId, this.records.length);
 		this.bySource.set(record.sourceId, this.records.length);
 		this.records.push({ recordId, record, digest: sha256Hex(record.text) });
 	}
-
 	/**
 	 * One pass over the branch on first use (then incremental through `recordOwnerEvidence`):
 	 * owner marks retain original words alongside their source entry identity, so the

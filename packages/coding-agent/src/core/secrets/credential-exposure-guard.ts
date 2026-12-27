@@ -47,7 +47,6 @@ import { callPrintsProgramSource, resultHoldsWholeOutput } from "./source-assess
 
 /** Tools whose path arguments name the files they read or write. */
 const PATH_ARGUMENT_TOOLS = new Set(["read", "edit", "write", "patch", "ls", "image_generate"]);
-
 /** Files a repo_read call addresses: its pathspecs and the object path of every `rev:path` revision. */
 function repoReadFileSpecs(args: Record<string, unknown>): string[] {
 	const specs: string[] = [];
@@ -187,7 +186,6 @@ const NON_DATA_OBJECT_TAGS = new Set([
 ]);
 const JQ_OPTIONS_WITH_ONE_OPERAND = new Set(["-L", "--indent"]);
 const JQ_OPTIONS_WITH_TWO_OPERANDS = new Set(["--arg", "--argjson", "--rawfile", "--slurpfile"]);
-
 export interface CredentialExposureBoundary extends CredentialPathProtection {
 	redactSensitiveText(text: string, additionalValues?: readonly string[]): string;
 	createSensitiveTextRedactor?(additionalValues?: readonly string[]): (text: string) => string;
@@ -201,14 +199,12 @@ export interface CredentialExposureBoundary extends CredentialPathProtection {
 	grepToolSkipsProtectedFiles?: boolean;
 	toolStreamsDirectory?: string;
 }
-
 /**
  * `mock`: the operation runs and its output passes the credential mock stream (values replaced,
  * keys and structure kept). `deny`: the operation is refused before it runs — an authority
  * boundary (a worker lane kept out of owner-private files), not a visibility policy.
  */
 export type CredentialExposureMode = "mock" | "deny";
-
 export interface CredentialExposureAssessment {
 	/**
 	 * `search`: only lines attributed to protected files are mocked; `content`: the whole output is; `source`: the whole
@@ -222,7 +218,6 @@ export interface CredentialExposureAssessment {
 	/** Why deny mode refuses the call; absent when the call runs in both modes. */
 	reason?: string;
 }
-
 export function isProtectedCredentialPath(
 	rawPath: string,
 	cwd: string,
@@ -238,7 +233,6 @@ export function isProtectedCredentialPath(
 		pathAuthority,
 	).isProtected(rawPath);
 }
-
 /** A filesystem fact the credential walk asks for, answered by the policy's synchronous or asynchronous method. */
 interface PathQuery {
 	readonly kind: CredentialPathQueryKind;
@@ -247,13 +241,11 @@ interface PathQuery {
 }
 type PathAnswer = boolean | undefined;
 type CredentialWalk<T> = Generator<PathQuery, T, PathAnswer>;
-
 /** An absent or overlong candidate is an unknown file type; every other failure stays the caller's. */
 function missingFileAnswer(query: PathQuery, error: unknown): PathAnswer {
 	if ((query.kind !== "file" && query.kind !== "extension") || !isPathProbeMiss(error)) throw error;
 	return undefined;
 }
-
 function runCredentialWalk<T>(walk: CredentialWalk<T>): T {
 	let step = walk.next();
 	while (!step.done) {
@@ -267,7 +259,6 @@ function runCredentialWalk<T>(walk: CredentialWalk<T>): T {
 	}
 	return step.value;
 }
-
 async function runCredentialWalkAsync<T>(walk: CredentialWalk<T>, signal?: AbortSignal): Promise<T> {
 	let step = walk.next();
 	while (!step.done) {
@@ -283,7 +274,6 @@ async function runCredentialWalkAsync<T>(walk: CredentialWalk<T>, signal?: Abort
 	}
 	return step.value;
 }
-
 /** True when the query holds from any of the directories a command may resolve `path` from. */
 function* anyDirectory(
 	kind: PathQuery["kind"],
@@ -293,7 +283,6 @@ function* anyDirectory(
 	for (const policy of policies) if ((yield { kind, path, policy }) === true) return true;
 	return false;
 }
-
 /**
  * What a call risks exposing: `credential_path` names a protected file, `process_environment` projects the process
  * environment, `storage_search` searches a root that holds harness storage or a credential store, `dotenv_search`
@@ -307,7 +296,6 @@ type CredentialRisk =
 	| "dotenv_search"
 	| "broad_search"
 	| "directory_overflow";
-
 interface ShellInvocationSegment {
 	invocation: string[];
 	/** The index of the program word: after assignments and unquoted compound-command words; the length when none. */
@@ -318,7 +306,6 @@ interface ShellInvocationSegment {
 	nested: string[];
 	readsPipe: boolean;
 }
-
 function nestedCommandLines(token: ShellToken): string[] {
 	return [
 		...(token.expansions ?? [])
@@ -327,7 +314,6 @@ function nestedCommandLines(token: ShellToken): string[] {
 		...(token.groups ?? []).map((group) => group.body),
 	];
 }
-
 function parseShellInvocations(tokens: readonly ShellToken[]): ShellInvocationSegment[] {
 	const segments: ShellInvocationSegment[] = [];
 	let invocation: string[] = [];
@@ -373,7 +359,6 @@ function parseShellInvocations(tokens: readonly ShellToken[]): ShellInvocationSe
 	push();
 	return segments;
 }
-
 function extractFallbackSearchLines(command: string): string[] {
 	const lines: string[] = [];
 	for (const line of command.split(/\r?\n/u)) {
@@ -382,13 +367,11 @@ function extractFallbackSearchLines(command: string): string[] {
 	}
 	return lines;
 }
-
 /** A word whose last component is a shell glob that can expand to a hidden dotenv name (`.env*`, `.e?v`, `.*`). */
 function globMayNameDotenv(word: string): boolean {
 	const name = word.split(/[\\/]/u).at(-1) ?? "";
 	return GLOB_COMPONENT_RE.test(name) && HIDDEN_DOTENV_NAMES.some((dotenv) => minimatch(dotenv, name));
 }
-
 /** The directory a glob word expands under: its components before the first glob component; undefined for no glob. */
 function globRoot(word: string): string | undefined {
 	const components = word.split(/(?<=[\\/])/u);
@@ -396,7 +379,6 @@ function globRoot(word: string): string | undefined {
 	if (first < 0) return undefined;
 	return components.slice(0, first).join("") || ".";
 }
-
 function isCredentialSafeGlob(glob: string): boolean {
 	if (DOTENV_GLOB_RE.test(glob)) return false;
 	const filePattern = glob.replace(/\\/g, "/").split("/").at(-1) ?? "";
@@ -409,7 +391,6 @@ function isCredentialSafeGlob(glob: string): boolean {
 			);
 	return suffixes.length > 0 && suffixes.every((suffix) => suffix !== "env");
 }
-
 function isCommandLineExplicitOperand(
 	target: string,
 	commandLineOperands: boolean,
@@ -420,7 +401,6 @@ function isCommandLineExplicitOperand(
 		(allowShellVariables && /^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/u.test(target))
 	);
 }
-
 /**
  * The credential judgment of one content search (shell rg/grep, a process, the grep tool), from every directory the
  * command may run from. A named protected path, or a glob that can expand to a dotenv name, is a credential read. A
@@ -466,7 +446,6 @@ function* searchCredentialRisk(
 	if (contentRoots.length === 0 || hasSafeGlob) return undefined;
 	return scope.recursive && scope.mayReadDotenv ? "dotenv_search" : "broad_search";
 }
-
 function inspectToolCredentialRisk(
 	toolName: string,
 	args: readonly string[],
@@ -479,7 +458,6 @@ function inspectToolCredentialRisk(
 		toolName === "rg" || toolName === "ripgrep" ? "rg" : toolName === "grep" ? "grep" : undefined;
 	return { searchTool };
 }
-
 interface ParsedInvocationCommand {
 	toolName: string;
 	args: string[];
@@ -487,7 +465,6 @@ interface ParsedInvocationCommand {
 	envRisk?: "process_environment";
 	isInspectionCommand: boolean;
 }
-
 function parseInvocationCommand(invocation: readonly string[], index: number): ParsedInvocationCommand {
 	const toolName = (invocation[index].split(/[\\/]/u).at(-1) ?? "").toLowerCase().replace(/\.exe$/u, "");
 	const args = invocation.slice(index + 1);
@@ -500,7 +477,6 @@ function parseInvocationCommand(invocation: readonly string[], index: number): P
 		isInspectionCommand: SHELL_INSPECTION_COMMANDS.has(toolName),
 	};
 }
-
 /** jq's module directories (`-L dir`, `-Ldir`, `--library-path dir`, `--library-path=dir`): `import` reads below them. */
 function jqLibraryRoots(args: readonly string[]): string[] {
 	const roots: string[] = [];
@@ -515,9 +491,7 @@ function jqLibraryRoots(args: readonly string[]): string[] {
 	}
 	return roots;
 }
-
 const DIRECTORY_CHANGE_COMMANDS = new Set(["cd", "chdir", "pushd", "set-location", "sl", "push-location"]);
-
 /**
  * The directories later commands of one command line may resolve relative paths from, after `invocation` ran: a
  * `cd`/`pushd` (or PowerShell's `Set-Location`) adds its target, written with any home spelling. A change inside a
@@ -543,9 +517,7 @@ function workingDirectoriesAfter(
 	}
 	return next.length > MAX_TRACKED_DIRECTORIES ? undefined : next;
 }
-
 const POSIX_SHELL_PROGRAMS = new Set(["bash", "dash", "sh", "zsh"]);
-
 /** The command line a shell program runs from its arguments (`bash -c '...'`, `pwsh -Command ...`), judged like its caller's. */
 function nestedShellScript(
 	toolName: string,
@@ -562,7 +534,6 @@ function nestedShellScript(
 		? undefined
 		: { line: args.slice(option + 1).join(" "), dialect: "powershell" };
 }
-
 /**
  * The credential walk over one shell command line, shared by the synchronous and asynchronous checks: nested command
  * lines (substitutions, PowerShell blocks, `bash -c` and `pwsh -Command` scripts), input redirections, every command
@@ -651,7 +622,6 @@ function* shellCredentialRisk(
 	}
 	return broad ? "broad_search" : undefined;
 }
-
 function jqFilterFromArgs(args: string[]): string | undefined {
 	for (let index = 0; index < args.length; index++) {
 		const token = args[index];
@@ -669,11 +639,9 @@ function jqFilterFromArgs(args: string[]): string | undefined {
 	}
 	return undefined;
 }
-
 function jqFilterReadsProcessEnvironment(filter: string): boolean {
 	return /(?:^|[\s|,(:;[])(?:env|\$ENV)(?=$|[\s|),.;[\]}])/u.test(filter);
 }
-
 function* processCredentialRisk(
 	executable: string,
 	args: readonly string[],
@@ -691,7 +659,6 @@ function* processCredentialRisk(
 		false,
 	);
 }
-
 function* pythonInspectsCredentialPath(
 	code: string,
 	scriptPath: string | undefined,
@@ -705,11 +672,9 @@ function* pythonInspectsCredentialPath(
 	}
 	return scriptPath !== undefined && (yield { kind: "protected", path: scriptPath, policy: paths }) === true;
 }
-
 /** Deny mode is the leaf-worker contract: the worker cannot decide this, so its parent does. */
 export const DENY_MODE_ESCALATION =
 	"If the task cannot proceed without it, finish with status blocked and name what you need in blockers; your parent decides.";
-
 const CREDENTIAL_BLOCK_REASONS = {
 	fileBlind:
 		"Credential file access is model-blind. Use secret_store migrate with this path, or activate an existing profile, without inspecting credential data.",
@@ -729,9 +694,7 @@ const CREDENTIAL_BLOCK_REASONS = {
 	pythonInspectionBlocked:
 		"Direct Python inspection of credential files is blocked. Use secret_store migrate with the file path, then run the credential-consuming program normally.",
 } as const;
-
 const NO_EXPOSURE: CredentialExposureAssessment = { kind: "none" };
-
 /** A shell or process risk as an assessment: what deny mode refuses, and how mock mode masks the output. */
 function commandAssessment(risk: CredentialRisk | undefined): CredentialExposureAssessment {
 	switch (risk) {
@@ -751,7 +714,6 @@ function commandAssessment(risk: CredentialRisk | undefined): CredentialExposure
 			return { kind: "content", reason: CREDENTIAL_BLOCK_REASONS.shellInspectionBlocked };
 	}
 }
-
 function grepToolAssessment(risk: CredentialRisk | undefined, glob: string | undefined): CredentialExposureAssessment {
 	if (risk === "credential_path" || (glob !== undefined && DOTENV_GLOB_RE.test(glob))) {
 		return { kind: "content", reason: CREDENTIAL_BLOCK_REASONS.dotenvBlind };
@@ -759,12 +721,10 @@ function grepToolAssessment(risk: CredentialRisk | undefined, glob: string | und
 	if (risk === "dotenv_search") return { kind: "search", reason: CREDENTIAL_BLOCK_REASONS.grepDotenvSearch };
 	return commandAssessment(risk);
 }
-
 function stringArgument(args: Record<string, unknown>, name: string): string | undefined {
 	const value = args[name];
 	return typeof value === "string" ? value : undefined;
 }
-
 /**
  * The credential assessment of one tool call, written once for the synchronous and asynchronous checks. A call with no
  * credential risk is refined to how its output is read: a batch of masked sections, a search that names its files, or
@@ -798,7 +758,6 @@ function* toolCredentialAssessment(
 	if ((yield { kind: "extension", path: programSource.path, policy: from }) !== true) return base;
 	return { kind: "source", dialect, numbered: programSource.numbered };
 }
-
 function* baseCredentialAssessment(
 	toolName: string,
 	args: Record<string, unknown>,
@@ -867,7 +826,6 @@ function* baseCredentialAssessment(
 			return NO_EXPOSURE;
 	}
 }
-
 function credentialPolicyFor(
 	toolName: string,
 	args: unknown,
@@ -886,7 +844,6 @@ function credentialPolicyFor(
 		lexicalOnly,
 	).forToolCall(toolName, args);
 }
-
 export function credentialToolBlockReason(
 	toolName: string,
 	args: unknown,
@@ -902,7 +859,6 @@ export function credentialToolBlockReason(
 		toolCredentialAssessment(toolName, args, paths, boundary?.grepToolSkipsProtectedFiles === true, false),
 	).reason;
 }
-
 /** Synchronous 0-syscall lexical preflight for lane admission before edge/gateway gates. */
 export function credentialToolLexicalBlockReason(
 	toolName: string,
@@ -914,7 +870,6 @@ export function credentialToolLexicalBlockReason(
 ): string | undefined {
 	return credentialToolBlockReason(toolName, args, cwd, boundary, executionContext, pathAuthority, true);
 }
-
 export async function assessCredentialExposureAsync(
 	toolName: string,
 	args: unknown,
@@ -933,7 +888,6 @@ export async function assessCredentialExposureAsync(
 		signal,
 	);
 }
-
 /**
  * How the guard meets one call before it runs, for a wrapped tool and for a command the harness runs on a session's behalf
  * (a requirement check): in deny mode, the refusal of a call that reaches an owner credential; in any mode, the mock its
@@ -945,7 +899,6 @@ export interface CredentialCallExposure {
 	readonly kind: ExposureTextKind;
 	readonly mock: ExposureMock;
 }
-
 export async function assessCredentialCall(
 	toolName: string,
 	args: unknown,
@@ -985,7 +938,6 @@ export async function assessCredentialCall(
 		mock: createExposureMock(assessment.kind, getPaths, assessment.dialect, assessment.numbered === true),
 	};
 }
-
 /** Known values first (exact), then the shape-preserving mock, which also covers secret-shaped text. */
 export function createOutputRedactor(
 	boundary: CredentialExposureBoundary | undefined,
@@ -1002,7 +954,6 @@ export function createOutputRedactor(
 					: text,
 		);
 }
-
 function redactResult<T>(
 	result: AgentToolResult<T>,
 	boundary?: CredentialExposureBoundary,
@@ -1026,7 +977,6 @@ function redactResult<T>(
 		details: redactStructuredDetails(result.details, redactDetail, redactKey, budget) as T,
 	};
 }
-
 function redactStructuredDetails(
 	value: unknown,
 	redact: (text: string) => string,
@@ -1085,7 +1035,6 @@ function redactStructuredDetails(
 		return "[UNREADABLE DETAIL OMITTED AT CREDENTIAL BOUNDARY]";
 	}
 }
-
 /**
  * Apply the same credential assessment and output mock stream to foreground, extension, scout, and
  * lane tools. The default is the fail-closed authority contract; the owner runtime opts into the

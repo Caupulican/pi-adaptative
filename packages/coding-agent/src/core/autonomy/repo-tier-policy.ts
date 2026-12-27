@@ -63,6 +63,10 @@ import {
 import {
 	classifyUnresolvedSecurityArgs,
 	GIT_GLOBAL_SKIP_OPTS,
+	hereDocPrepassIssue,
+	isGitWorktreeDiscard,
+	isUnsafeUnjudgedShellExecution,
+	mapHereDocTargets,
 	peelEnvPrefix,
 	peelInProcessBuiltinWrappers,
 	posixShellInlineScript,
@@ -275,8 +279,6 @@ const GIT_HOOK_SPECS: Record<string, readonly [boolean, string, string, string, 
 		"abort allow-empty allow-empty-message continue edit ff gpg-sign keep-redundant-commits no-commit no-gpg-sign no-rerere-autoupdate no-verify quit rerere-autoupdate signoff skip",
 	],
 };
-const UNSAFE_UNJUDGED_RE =
-	/program named by an expansion|nests (?:wrappers|command lines) deeper|eval runs text|runs an encoded command/;
 const normalizeArgs = (seg: readonly (ExpandedShellArg | string)[]): ExpandedShellArg[] =>
 	seg.map((a) => (typeof a === "string" ? toExpandedArg(a) : a));
 const DELETE_TOOLS = new Set(["rm", "unlink", "shred", "remove-item", "ri", "del", "erase", "rd", "rmdir"]);
@@ -377,24 +379,6 @@ function isAuthorityPath(candidate: string, protectedWrites?: ProtectedWritePath
 		AUTHORITY_FILENAMES.has(nodePath.posix.basename(norm).toLowerCase()) ||
 		protectedWrites?.harness.some((p) => normalizeSlashes(p) === norm) === true
 	);
-}
-function isGitWorktreeDiscard(subcommand: string, rest: readonly string[]): boolean {
-	const options = rest.filter((token) => token.startsWith("-")).map((token) => token.toLowerCase());
-	const args = positionalArgs(rest);
-	switch (subcommand) {
-		case "reset":
-			return options.includes("--hard") || options.includes("--merge");
-		case "clean":
-			return options.some((opt) => opt === "--force" || /^-[a-z]*f/.test(opt));
-		case "checkout":
-			return rest.includes("--") || (args.length > 0 && args.every((t) => t === "."));
-		case "restore":
-			return args.length > 0 && !options.some((opt) => opt === "--staged" || opt === "-s");
-		case "stash":
-			return ["push", "save", "drop", "clear"].includes(args[0]?.toLowerCase() ?? "push");
-		default:
-			return false;
-	}
 }
 function tryRealpath(p: string): string | undefined {
 	try {
@@ -679,7 +663,7 @@ function classifyEffectiveCommand(
 		const invs = execRes.invocations;
 		if (
 			(tool === "xargs" && invs.length === 1 && execRes.unjudged.length > 0) ||
-			execRes.unjudged.some((u) => UNSAFE_UNJUDGED_RE.test(u))
+			isUnsafeUnjudgedShellExecution(execRes.unjudged, cur)
 		) {
 			failUnclassified(execRes.unjudged[0] ?? "unclassified wrapper invocation");
 			break;
@@ -787,6 +771,12 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 	const tokens = tokenizeShellCommand(stripped.text, "posix", { compound: true });
 	if (!tokens) return undefined;
 	const ops: EdgeOperation[] = [];
+	const hdErr = hereDocPrepassIssue(stripped);
+	if (hdErr) {
+		poisonShellWalkState(st);
+		ops.push({ class: "settings.authority", operation: cmd, reason: `${hdErr} (Tier 1)` });
+	}
+	let hereDocMap: Map<ShellToken, string> | "mismatch" | undefined;
 	const wordHooks = (localState: ShellWalkState, mutate = true): WordExpansionHooks => ({
 		mutate,
 		onNestedScript: (script) => {
@@ -798,11 +788,16 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 		},
 		onUnresolved: (reason) => ops.push({ class: "settings.authority", operation: cmd, reason: `${reason} (Tier 1)` }),
 	});
-	const visitWord = (w: ShellToken | string, s: ShellWalkState, t?: Set<string>, mutate = true) =>
-		applyWordExpansionsInOrder(w, s, t, wordHooks(s, mutate));
+	const visitWord = (w: ShellToken | string, s: ShellWalkState, t?: Set<string>, mutate = true, inHereDoc = false) =>
+		applyWordExpansionsInOrder(w, s, t, wordHooks(s, mutate), inHereDoc);
 	const execRedirs = (redirs: ShellCompoundNode["redirections"], cur: ShellWalkState, touched?: Set<string>) => {
-		for (const redir of redirs)
-			if (redir.target && !/^\d*<<-?$/u.test(redir.operator)) visitWord(redir.target, cur, touched);
+		for (const redir of redirs) {
+			if (!redir.target) continue;
+			if (/^\d*<<-?$/u.test(redir.operator)) {
+				const hdBody = hereDocMap instanceof Map ? hereDocMap.get(redir.target) : undefined;
+				if (hdBody !== undefined) visitWord(hdBody, cur, touched, true, true);
+			} else visitWord(redir.target, cur, touched);
+		}
 	};
 	type ShellOutcome = { ok: ShellWalkState; fail: ShellWalkState };
 	const sameOf = (s: ShellWalkState): ShellOutcome => ({ ok: s, fail: s });
@@ -896,6 +891,10 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 			if (budget.visits > MAX_COMPOUND_VISITS) break;
 			visitWord(token, fb, undefined, false);
 		}
+		for (const body of stripped.hereDocBodies ?? []) {
+			if (budget.visits > MAX_COMPOUND_VISITS) break;
+			if (body !== null) visitWord(body, fb, undefined, false, true);
+		}
 		const lexed = lexShellCommand(cmd);
 		if (!lexed.ok) return ops.length > 0 ? ops : undefined;
 		for (const rawSeg of lexed.segments) {
@@ -909,6 +908,11 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 		}
 		return ops;
 	}
+	const mappedHereDocs = mapHereDocTargets(tokens, stripped.hereDocBodies);
+	if (mappedHereDocs === "mismatch") {
+		poisonShellWalkState(st);
+		ops.push({ class: "settings.authority", operation: cmd, reason: "Here-document mapping mismatch (Tier 1)" });
+	} else hereDocMap = mappedHereDocs;
 	const execNode = (node: ShellCompoundNode, cur: ShellWalkState, t?: Set<string>): ShellOutcome | undefined => {
 		if (!spendBudget(budget, ops)) {
 			[cur.cwd, cur.physical, cur.allexport] = [UNKNOWN_CWD, "unknown", "unknown"];

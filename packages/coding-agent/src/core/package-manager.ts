@@ -85,6 +85,7 @@ export interface PackageManagerSettingsSource {
 	replaceDiscoveredResourceProfileDefinitions(
 		profiles: Record<string, ResourceProfileSettings>,
 		projectProfiles?: Record<string, ResourceProfileSettings>,
+		projectTrustProfiles?: Record<string, ResourceProfileSettings>,
 	): void;
 	setPackages(packages: PackageSource[]): void;
 	setProjectPackages(packages: PackageSource[]): void;
@@ -132,6 +133,7 @@ export interface PackageManager {
 		onMissing?: (source: string) => Promise<MissingSourceAction>,
 		options?: {
 			additionalDiscoveredProfiles?: Record<string, ResourceProfileSettings>;
+			additionalProjectTrustDiscoveredProfiles?: Record<string, ResourceProfileSettings>;
 			additionalProjectDiscoveredProfiles?: Record<string, ResourceProfileSettings>;
 			getExtensionAdmissionDenial?: (path: string, scope?: PathMetadata["scope"]) => string | undefined;
 			skipEmbeddedProfileSync?: boolean;
@@ -438,6 +440,7 @@ export class DefaultPackageManager implements PackageManager {
 		onMissing?: (source: string) => Promise<MissingSourceAction>,
 		options?: {
 			additionalDiscoveredProfiles?: Record<string, ResourceProfileSettings>;
+			additionalProjectTrustDiscoveredProfiles?: Record<string, ResourceProfileSettings>;
 			additionalProjectDiscoveredProfiles?: Record<string, ResourceProfileSettings>;
 			getExtensionAdmissionDenial?: (path: string, scope?: PathMetadata["scope"]) => string | undefined;
 			skipEmbeddedProfileSync?: boolean;
@@ -507,6 +510,7 @@ export class DefaultPackageManager implements PackageManager {
 				accumulator,
 				options?.additionalDiscoveredProfiles,
 				options?.additionalProjectDiscoveredProfiles,
+				options?.additionalProjectTrustDiscoveredProfiles,
 				options?.getExtensionAdmissionDenial,
 				activeTypes,
 			);
@@ -1550,13 +1554,14 @@ export class DefaultPackageManager implements PackageManager {
 		accumulator: ResourceAccumulator,
 		additionalDiscoveredProfiles?: Record<string, ResourceProfileSettings>,
 		additionalProjectDiscoveredProfiles?: Record<string, ResourceProfileSettings>,
+		additionalProjectTrustDiscoveredProfiles?: Record<string, ResourceProfileSettings>,
 		getExtensionAdmissionDenial?: (path: string, scope?: PathMetadata["scope"]) => string | undefined,
 		activeTypes: readonly ResourceType[] = RESOURCE_TYPES,
 	): void {
 		const activeProfileNames = this.settingsManager.getActiveResourceProfileNames();
 		const profileNames = activeProfileNames.length > 0 ? activeProfileNames : undefined;
-		const allowProjectContent =
-			this.settingsManager.isProjectTrusted() && this.settingsManager.areProjectInstructionsEnabled();
+		const projectTrusted = this.settingsManager.isProjectTrusted();
+		const allowProjectContent = projectTrusted && this.settingsManager.areProjectInstructionsEnabled();
 		const projectBoundary = {
 			cwd: this.cwd,
 			projectRoots: collectProjectInstructionRoots(this.cwd),
@@ -1564,14 +1569,15 @@ export class DefaultPackageManager implements PackageManager {
 			agentDirs: [this.agentDir],
 		};
 		const globalProfiles: Record<string, ResourceProfileSettings> = {};
+		const projectTrustProfiles: Record<string, ResourceProfileSettings> = {};
 		const projectProfiles: Record<string, ResourceProfileSettings> = {};
-		const mergedAdditional =
-			additionalDiscoveredProfiles || (allowProjectContent && additionalProjectDiscoveredProfiles)
-				? mergeResourceProfileMap(
-						additionalDiscoveredProfiles ?? {},
-						allowProjectContent ? (additionalProjectDiscoveredProfiles ?? {}) : {},
-					)
-				: {};
+		const merge = (a: Record<string, ResourceProfileSettings>, b?: Record<string, ResourceProfileSettings>) =>
+			b ? mergeResourceProfileMap(a, b) : a;
+		let mergedAdditional = additionalDiscoveredProfiles ?? {};
+		if (projectTrusted && additionalProjectTrustDiscoveredProfiles)
+			mergedAdditional = merge(mergedAdditional, additionalProjectTrustDiscoveredProfiles);
+		if (allowProjectContent && additionalProjectDiscoveredProfiles)
+			mergedAdditional = merge(mergedAdditional, additionalProjectDiscoveredProfiles);
 		const scanOptions: ResourceProfileLookupOptions = { discoveredDefinitions: mergedAdditional };
 		const globalScanOptions: ResourceProfileLookupOptions = {
 			discoveredDefinitions: additionalDiscoveredProfiles ?? {},
@@ -1604,26 +1610,21 @@ export class DefaultPackageManager implements PackageManager {
 				const globalAllowed =
 					isAllowed(globalScanOptions, globalExtAuthority) &&
 					(scanPath === path || isAllowed(globalScanOptions, globalExtAuthority, scanPath));
-				const isProj =
+				const isProjectFile =
 					entry.metadata.scope === "project" ||
 					isProjectInstructionDenied(path, projectBoundary) ||
-					isProjectInstructionDenied(scanPath, projectBoundary) ||
-					!globalAllowed;
+					isProjectInstructionDenied(scanPath, projectBoundary);
+				const bucket = isProjectFile ? projectProfiles : globalAllowed ? globalProfiles : projectTrustProfiles;
 				try {
 					if (statSync(scanPath).size > MAX_RESOURCE_PROFILE_SCAN_BYTES) continue;
-					collectResourceProfileBlocks(
-						readFileSync(scanPath, "utf-8"),
-						profileNames,
-						isProj ? projectProfiles : globalProfiles,
-					);
+					collectResourceProfileBlocks(readFileSync(scanPath, "utf-8"), profileNames, bucket);
 				} catch {}
 			}
 		}
-		const merge = (a: Record<string, ResourceProfileSettings>, b?: Record<string, ResourceProfileSettings>) =>
-			b ? mergeResourceProfileMap(a, b) : a;
 		this.settingsManager.replaceDiscoveredResourceProfileDefinitions(
 			merge(globalProfiles, additionalDiscoveredProfiles),
 			allowProjectContent ? merge(projectProfiles, additionalProjectDiscoveredProfiles) : {},
+			projectTrusted ? merge(projectTrustProfiles, additionalProjectTrustDiscoveredProfiles) : {},
 		);
 	}
 	private applyResourceProfileFilters(accumulator: ResourceAccumulator): void {

@@ -59,12 +59,10 @@ import { entryTurnOrigin, isDecisiveOrigin, matchesOwnerBatch } from "./turn-ori
 import { alarmAt, SYSTEM_TIMER_PORT, type TimerPort, type TimerSource, type WallAlarm } from "./util/timer-port.ts";
 
 export type { OrdinaryWorkRecord, OrdinaryWorkStatus } from "./orchestration/ordinary-work-store.ts";
-
 export type OrdinaryWorkAbortIntent = "cancel" | "preserve" | "hold" | "transfer";
 export interface OrdinaryWorkAbortOptions {
 	readonly ordinaryWork?: OrdinaryWorkAbortIntent;
 }
-
 export interface OrdinaryWorkEvidence {
 	readonly record: OrdinaryWorkRecord;
 	readonly request: string;
@@ -80,12 +78,10 @@ export interface OrdinaryWorkEvidence {
 	}[];
 	readonly unavailableAttachmentEntryIds: readonly string[];
 }
-
 /** The reason a request handed to explicit goal `goalId` waits with; the goal's end settles exactly these. */
 function goalHandoffReason(goalId: string): string {
 	return `explicit_goal_owns_request:${goalId}`;
 }
-
 interface OrdinaryWorkControllerDeps {
 	initiative?: OrdinaryInitiative;
 	reportingRequirements?(): OrdinaryReportingRequirements;
@@ -107,7 +103,6 @@ interface OrdinaryWorkControllerDeps {
 	/** A request's wait on the work it launched ran out: review it now (`ordinary-work-wait.ts`). */
 	onWorkerWaitExpired?(): void;
 }
-
 export class OrdinaryWorkController {
 	private reportingReservation?: { record: OrdinaryWorkRecord; snapshot: OrdinaryReportingRequirements; text: string };
 	private readonly deps: OrdinaryWorkControllerDeps;
@@ -128,28 +123,22 @@ export class OrdinaryWorkController {
 				assertBranch: () => void;
 		  }
 		| undefined;
-
 	constructor(deps: OrdinaryWorkControllerDeps) {
 		this.deps = deps;
 	}
-
 	get initiative() {
 		return this.deps.initiative;
 	}
-
 	assessInitiative(evidence: OrdinaryWorkEvidence, opportunity: InitiativeOpportunity) {
 		return this.initiative?.assess(evidence, opportunity, this.now(), () => this.manager().getEntries());
 	}
-
 	mayReview(): boolean {
 		return this.deps.isEnabled() && !this.deps.ownershipGoalId?.() && this.deps.mayReview?.() !== false;
 	}
-
 	private inactiveReason(manager?: SessionManager): "disabled" | "ephemeral" | undefined {
 		if (!this.deps.isEnabled()) return "disabled";
 		return (manager ?? this.deps.getSessionManager()).isPersisted() ? undefined : "ephemeral";
 	}
-
 	current(): OrdinaryWorkRecord | undefined {
 		if (this.inactiveReason()) return undefined;
 		try {
@@ -162,21 +151,17 @@ export class OrdinaryWorkController {
 			return undefined;
 		}
 	}
-
 	private ownsOpening(request: OrdinaryWorkRecord): boolean {
 		return (request.status === "active" && request.leaseId === this.lease.id) || awaitsLaunchedWork(request);
 	}
-
 	activeOpeningEntryId(): string | undefined {
 		if (this.deps.ownershipGoalId?.()) return;
 		const request = this.current();
 		return request && this.mayAcquire(request) && this.ownsOpening(request) ? request.openingEntryId : undefined;
 	}
-
 	peerFollowUp(request: OrdinaryWorkRecord) {
 		return this.deps.peerFollowUp?.(request.openingEntryId);
 	}
-
 	readStatus(
 		matchesOpening?: (sessionId: string, origin: TurnOriginRecord | undefined) => boolean,
 	): OrdinaryWorkStatusSnapshot {
@@ -203,7 +188,6 @@ export class OrdinaryWorkController {
 			return { state: "unavailable", reason: "storage_unavailable" };
 		}
 	}
-
 	/**
 	 * What the request opened by owner batch `ref` of `channel` still owes that chat after the answer at `afterEntryId`
 	 * was sent (`ordinary-work-late-answer.ts`). Undefined when this session cannot tell: ordinary work is off or not
@@ -240,7 +224,6 @@ export class OrdinaryWorkController {
 			settlePending,
 		);
 	}
-
 	/**
 	 * The request whose turns hold the owner input at `branch[index]`: the one it opened, or the nearest earlier request it
 	 * joined as a follow-up (that request's frontier reached it). An input no request took (an explicit goal owned the
@@ -262,7 +245,6 @@ export class OrdinaryWorkController {
 		}
 		return undefined;
 	}
-
 	/**
 	 * The goal that took over a request settles it when the goal ends: a completed goal fulfills it (the goal's own
 	 * completion gate verified the work), a cancelled one cancels it. A goal stopped by a block, a limit or a pause keeps
@@ -295,7 +277,6 @@ export class OrdinaryWorkController {
 			);
 		}
 	}
-
 	private readCurrent(store = this.readStore(), includeTerminal = false): OrdinaryWorkRecord | undefined {
 		const manager = this.deps.getSessionManager();
 		if (!store) return undefined;
@@ -362,14 +343,12 @@ export class OrdinaryWorkController {
 		this.remember(located);
 		return !includeTerminal && ordinaryWorkIsTerminal(located) ? undefined : located;
 	}
-
 	noteOwnerInput(delivery: OwnerInputDelivery): OrdinaryWorkRecord | undefined {
 		if (this.inactiveReason() || !isOwnerSpokenInputId(delivery.id)) return undefined;
 		this.initiative?.end();
 		this.pendingOpening = { sessionId: this.deps.getSessionManager().getSessionId(), entryId: delivery.entryId };
 		return this.enrollCurrentOwner();
 	}
-
 	/** Provider admission calls this again so a failure-isolated delivery listener cannot silently lose durability. */
 	enrollCurrentOwner(): OrdinaryWorkRecord | undefined {
 		if (this.inactiveReason()) return undefined;
@@ -428,13 +407,11 @@ export class OrdinaryWorkController {
 		this.pendingOpening = undefined;
 		return record;
 	}
-
 	claim(expected: OrdinaryWorkRecord): OrdinaryWorkRecord | undefined {
 		if (!this.isCurrent(expected) || !this.mayAcquire(expected)) return undefined;
 		if (expected.leaseId === this.lease.id) return expected;
 		return this.requiredStore().claim(expected, this.lease, this.now(), "acquire");
 	}
-
 	/** Acquires ownership for an unanswered committed continuation without advancing generation, revision, or continuation budget. */
 	recoverCommittedContinuation(
 		expected: OrdinaryWorkRecord,
@@ -473,7 +450,6 @@ export class OrdinaryWorkController {
 		setReporting(claimed);
 		return claimed;
 	}
-
 	reportingRequirements(): OrdinaryReportingRequirements | undefined {
 		try {
 			const snapshot = this.deps.reportingRequirements?.();
@@ -492,7 +468,6 @@ export class OrdinaryWorkController {
 			return { complete: false, requirements: [], isCurrent: () => false };
 		}
 	}
-
 	reportingRevision(record: OrdinaryWorkRecord | undefined): string | undefined {
 		if (record?.reason !== ORDINARY_REPORTING_RESERVATION) return;
 		const saved = this.reportingReservation;
@@ -508,7 +483,6 @@ export class OrdinaryWorkController {
 			return saved.text;
 		return undefined;
 	}
-
 	reserveContinuation(
 		expected: OrdinaryWorkRecord,
 		responseMode?: "answer_only" | "initiative",
@@ -534,7 +508,6 @@ export class OrdinaryWorkController {
 		}
 		return record;
 	}
-
 	beginReview(expected: OrdinaryWorkRecord): OrdinaryWorkRecord | undefined {
 		if (expected.reason === "stop_review_in_progress") return undefined;
 		const owned = this.claim(expected);
@@ -542,7 +515,6 @@ export class OrdinaryWorkController {
 		if (review) this.reportingReservation = undefined;
 		return review;
 	}
-
 	checkpoint(
 		expected: OrdinaryWorkRecord,
 		input: {
@@ -561,14 +533,12 @@ export class OrdinaryWorkController {
 		if (updated) this.initiative?.end();
 		return updated;
 	}
-
 	cancelCurrent(reason: string): void {
 		this.pendingOpening = undefined;
 		this.reportingReservation = undefined;
 		const current = this.current();
 		if (current) this.checkpoint(current, { status: "cancelled", reason });
 	}
-
 	onAbort(reason: string, intent: OrdinaryWorkAbortIntent = "cancel"): void {
 		this.initiative?.end();
 		try {
@@ -588,14 +558,12 @@ export class OrdinaryWorkController {
 			);
 		}
 	}
-
 	/** The session closes: its wait alarm stops, and its work is released (`release`). */
 	dispose(): void {
 		this.waitAlarm?.stop();
 		this.waitAlarm = undefined;
 		this.release();
 	}
-
 	/** A graceful process close retains work and drops only this controller's lease. */
 	release(): void {
 		this.initiative?.end();
@@ -615,7 +583,6 @@ export class OrdinaryWorkController {
 								: "process_interrupted",
 			});
 	}
-
 	evidence(expected: OrdinaryWorkRecord): OrdinaryWorkEvidence | undefined {
 		if (!this.isCurrent(expected)) return undefined;
 		const manager = this.deps.getSessionManager();
@@ -696,7 +663,6 @@ export class OrdinaryWorkController {
 			unavailableAttachmentEntryIds,
 		};
 	}
-
 	/**
 	 * How many worker attempts dispatched from this request's own turns still owe their result
 	 * (`pendingLaunchedAttempts`). Undefined when the session has no task runtime loaded: the count is then unknown, not
@@ -706,13 +672,11 @@ export class OrdinaryWorkController {
 		const snapshot = this.deps.getTaskRuntimeSnapshot?.();
 		return snapshot && pendingLaunchedAttempts(snapshot, evidence.record.sessionId, evidence.entries).length;
 	}
-
 	/** The request of `evidence` waits on work it launched and its wait has run out (`ordinary-work-wait.ts`). */
 	workerWaitExpired(evidence: OrdinaryWorkEvidence): boolean {
 		const deadline = this.workerWaitDeadline(evidence.record, evidence.entries);
 		return deadline !== undefined && this.now() >= deadline;
 	}
-
 	/**
 	 * Arm the one alarm for when `record`, waiting on the work its turns (`entries`) launched, runs out of wait. The alarm
 	 * asks for a review, and asks again every `ORDINARY_WORK_WAIT_RECHECK_MS` while the record has not moved (the session
@@ -732,7 +696,6 @@ export class OrdinaryWorkController {
 		};
 		this.waitAlarm = alarmAt(clock, deadline, fire);
 	}
-
 	private workerWaitDeadline(record: OrdinaryWorkRecord, entries: readonly SessionEntry[]): number | undefined {
 		const snapshot = this.deps.getTaskRuntimeSnapshot?.();
 		if (!snapshot) return undefined;
@@ -740,7 +703,6 @@ export class OrdinaryWorkController {
 		const pending = pendingLaunchedAttempts(snapshot, record.sessionId, entries);
 		return ordinaryWorkerWaitDeadline(record, pending, this.now(), orchestration.now());
 	}
-
 	/**
 	 * Non-mutating eligibility check matching `recover()`: returns the current record only when `recover()`
 	 * can immediately resume it or arm a bounded worker wait that will re-trigger recovery.
@@ -766,7 +728,6 @@ export class OrdinaryWorkController {
 		const { record, entries } = decision.evidence;
 		return decision.kind === "resume" || this.workerWaitDeadline(record, entries) !== undefined ? record : undefined;
 	}
-
 	private recoveryDecision(
 		current: OrdinaryWorkRecord | undefined,
 	): { kind: "resume" | "wait"; evidence: OrdinaryWorkEvidence } | undefined {
@@ -795,12 +756,10 @@ export class OrdinaryWorkController {
 			return { kind: "wait", evidence };
 		return { kind: "resume", evidence };
 	}
-
 	/** The session manager backing this branch's ordinary work. */
 	manager(): SessionManager {
 		return this.deps.getSessionManager();
 	}
-
 	/** Recovery reads an existing DB record. It never enrolls historical owner messages or executes a recorded tool. */
 	recover(): OrdinaryWorkEvidence | undefined {
 		this.anchor = undefined;
@@ -819,7 +778,6 @@ export class OrdinaryWorkController {
 		}
 		return undefined;
 	}
-
 	isCurrent(expected: OrdinaryWorkRecord): boolean {
 		const current = this.current();
 		return (
@@ -829,7 +787,6 @@ export class OrdinaryWorkController {
 			current.revision === expected.revision
 		);
 	}
-
 	private mayAcquire(record: OrdinaryWorkRecord): boolean {
 		return (
 			record.leaseId === undefined ||
@@ -837,7 +794,6 @@ export class OrdinaryWorkController {
 			(record.leaseOwner !== undefined && isOwnerProvenDead(record.leaseOwner))
 		);
 	}
-
 	private containsFrontier(frontierEntryId: string): boolean {
 		const anchor = this.anchor!;
 		const manager = anchor.manager;
@@ -847,7 +803,6 @@ export class OrdinaryWorkController {
 		});
 		return stop?.id === frontierEntryId;
 	}
-
 	private remember(record: OrdinaryWorkRecord, frontierEntryId = record.frontierEntryId): void {
 		const manager = this.deps.getSessionManager();
 		const opening = manager.getEntry(record.openingEntryId);
@@ -861,19 +816,16 @@ export class OrdinaryWorkController {
 			assertBranch: manager.captureBranchContext(),
 		};
 	}
-
 	private requiredStore(): OrdinaryWorkStore {
 		const store = this.readStore();
 		if (!store)
 			throw new Error("Ordinary owner work requires the session decision database before provider dispatch.");
 		return store;
 	}
-
 	private readStore(): OrdinaryWorkStore | undefined {
 		this.cachedStore ??= this.deps.getStore();
 		return this.cachedStore;
 	}
-
 	private noteUnavailable(): void {
 		const sessionId = this.deps.getSessionManager().getSessionId();
 		if (this.warnedUnavailableSession === sessionId) return;
@@ -882,11 +834,9 @@ export class OrdinaryWorkController {
 			"Automatic request recovery is unavailable because the session database could not be opened. This request will run once.",
 		);
 	}
-
 	private clock(): TimerPort {
 		return this.deps.timers?.port("ordinary-work") ?? SYSTEM_TIMER_PORT;
 	}
-
 	private now(): number {
 		return this.deps.now?.() ?? this.clock().now();
 	}

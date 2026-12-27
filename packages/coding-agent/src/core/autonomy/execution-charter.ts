@@ -138,26 +138,31 @@ const TAG_DIRECTIVE_RE = new RegExp(
 	`\\b(?:(${COMPOUND_TAG_VERB_SRC})(?:${TAG_TOKEN_SEP_SRC}${TAG_MOD_SRC}tag${TAG_TOKEN_SEP_SRC}${TAG_TOKEN_SRC}|(?!${TAG_TOKEN_SEP_SRC}(?:${TAG_MOD_SRC})?tags?(?:\\s|$))${TAG_TOKEN_SEP_SRC}${TAG_TOKEN_SRC})|(?:(${SIMPLE_TAG_VERB_SRC})\\s+)?(?:${TAG_MOD_SRC})tag${TAG_TOKEN_SEP_SRC}${TAG_TOKEN_SRC})`,
 	"gi",
 );
-const DIRECT_NEG_TAIL_RE = new RegExp(`\\b${NEG_PREFIX_SRC}\\s+$`, "i");
-const COMPOUND_NEG_TAIL_RE = new RegExp(
-	`\\b${NEG_PREFIX_SRC}\\s+(?:${ACTION_VERB_SRC}(?:\\s*,\\s*${ACTION_VERB_SRC})*\\s*,?\\s+(?:and|or|&)\\s+)$`,
-	"i",
-);
-const LIST_NEG_TAIL_RE = new RegExp(
-	`\\b${NEG_PREFIX_SRC}\\s+${ACTION_VERB_SRC}(?:\\s*,\\s*${ACTION_VERB_SRC})*\\s*,\\s*$`,
-	"i",
-);
 const UNNAMED_TAG_PUSH_RE = new RegExp(
 	`\\b(?:(?:create|creating)\\s+(?:and|or|&)\\s+)?push(?:ing)?\\s+${TAG_MOD_SRC}tags?\\b`,
 	"gi",
 );
+const TAG_ACTION_PLACEHOLDER = "__pi_tag_action__";
+const NEG_ITEM_SRC = `(?:(?:(?:create|creating|push|pushing)\\s+)?${TAG_MOD_SRC}tags?|${ACTION_VERB_SRC}|${TAG_ACTION_PLACEHOLDER})`;
+const NEG_LIST_SPAN_RE = new RegExp(
+	`\\b(${NEG_PREFIX_SRC}\\s+)(${NEG_ITEM_SRC}(?:(?:\\s*,\\s*${NEG_ITEM_SRC})*\\s*,?\\s+(?:and|or|&)\\s+${NEG_ITEM_SRC})*)`,
+	"gi",
+);
 const TAG_STOPWORDS = new Set(["and", "or", "&", "to", "when", "the", "a"]);
 
-function denyAction(text: string, verbPattern: string): boolean {
-	return new RegExp(
-		`\\b${NEG_PREFIX_SRC}\\s+(?:${ACTION_VERB_SRC}(?:\\s*,\\s*${ACTION_VERB_SRC})*\\s*,?\\s+(?:and|or|&)\\s+)?${verbPattern}\\b`,
-		"i",
-	).test(text);
+function collectNegatedSpans(text: string): { bodyStart: number; end: number; body: string }[] {
+	const spans: { bodyStart: number; end: number; body: string }[] = [];
+	NEG_LIST_SPAN_RE.lastIndex = 0;
+	for (let m = NEG_LIST_SPAN_RE.exec(text); m !== null; m = NEG_LIST_SPAN_RE.exec(text)) {
+		const bodyStart = m.index + m[1]!.length;
+		spans.push({ bodyStart, end: m.index + m[0].length, body: m[2]! });
+	}
+	return spans;
+}
+
+function denyInSpans(spans: readonly { body: string }[], verbPattern: string): boolean {
+	const re = new RegExp(`\\b${verbPattern}\\b`, "i");
+	return spans.some((s) => re.test(s.body));
 }
 
 function hasUnclosedParen(text: string): boolean {
@@ -172,28 +177,34 @@ function hasUnclosedParen(text: string): boolean {
 function normalizePromptTagToken(
 	rawToken: string,
 	prefixBeforeMatch: string,
-): { readonly token: string; readonly quoted: boolean; readonly invalid: boolean } {
+): { readonly token: string; readonly quoted: boolean; readonly invalid: boolean; readonly trailingLength: number } {
 	const first = rawToken[0];
 	const last = rawToken[rawToken.length - 1];
 	const isQuote = (c: string | undefined) => c === '"' || c === "'" || c === "`";
 	if (rawToken.length >= 2 && isQuote(first) && last === first) {
 		const unwrapped = rawToken.slice(1, -1);
-		return { token: unwrapped, quoted: true, invalid: unwrapped.length === 0 };
+		return { token: unwrapped, quoted: true, invalid: unwrapped.length === 0, trailingLength: 0 };
 	}
 	let token = rawToken;
-	if (token.endsWith(",") || token.endsWith(";")) token = token.slice(0, -1);
-	else if (token.endsWith(".") && !token.endsWith("..")) token = token.slice(0, -1);
-	else if (token.endsWith(")") && !token.includes("(") && hasUnclosedParen(prefixBeforeMatch)) {
+	let trailingLength = 0;
+	if (token.endsWith(",") || token.endsWith(";")) {
 		token = token.slice(0, -1);
+		trailingLength = 1;
+	} else if (token.endsWith(".") && !token.endsWith("..")) {
+		token = token.slice(0, -1);
+		trailingLength = 1;
+	} else if (token.endsWith(")") && !token.includes("(") && hasUnclosedParen(prefixBeforeMatch)) {
+		token = token.slice(0, -1);
+		trailingLength = 1;
 	}
 	const f = token[0];
 	const l = token[token.length - 1];
 	if (token.length >= 2 && isQuote(f) && l === f) {
 		const unwrapped = token.slice(1, -1);
-		return { token: unwrapped, quoted: true, invalid: unwrapped.length === 0 };
+		return { token: unwrapped, quoted: true, invalid: unwrapped.length === 0, trailingLength };
 	}
-	if (isQuote(f) || isQuote(l)) return { token, quoted: false, invalid: true };
-	return { token, quoted: false, invalid: token.length === 0 || !isValidTagName(token) };
+	if (isQuote(f) || isQuote(l)) return { token, quoted: false, invalid: true, trailingLength };
+	return { token, quoted: false, invalid: token.length === 0 || !isValidTagName(token), trailingLength };
 }
 
 /**
@@ -204,8 +215,17 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	const rawPrompt = input.prompt ?? "";
 	const prompt = rawPrompt.toLowerCase();
 
-	// Mask all non-stopword tag directive spans before scanning unrelated grants or branch push.
-	const tagSpans: [number, number][] = [];
+	// Pass 1: collect non-stopword tag directive spans without swallowing trailing punctuation or negation prefixes.
+	const directives: {
+		start: number;
+		end: number;
+		verb: string;
+		isPush: boolean;
+		conj: string | undefined;
+		parsed: ReturnType<typeof normalizePromptTagToken>;
+		mappedStart: number;
+		mappedEnd: number;
+	}[] = [];
 	const distinctTagTokens = new Set<string>();
 	const promptPushTagTokens = new Set<string>();
 	let hasPromptTagDirective = false;
@@ -216,51 +236,68 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	for (let match = TAG_DIRECTIVE_RE.exec(rawPrompt); match !== null; match = TAG_DIRECTIVE_RE.exec(rawPrompt)) {
 		const verb = (match[1] ?? match[4] ?? "").toLowerCase();
 		const rawToken = (match[2] ?? match[3] ?? match[5])!;
-		const isPush = verb.includes("push");
-		const isCompoundVerb = /\s+(?:and|or|&)\s+/i.test(verb);
-		const prefixBeforeMatch = rawPrompt.slice(0, match.index);
-		const parsed = normalizePromptTagToken(rawToken, prefixBeforeMatch);
+		const parsed = normalizePromptTagToken(rawToken, rawPrompt.slice(0, match.index));
 		if (!parsed.quoted && TAG_STOPWORDS.has(parsed.token.toLowerCase())) continue;
-		const directNeg = DIRECT_NEG_TAIL_RE.exec(prefixBeforeMatch);
-		const isNegated =
-			directNeg !== null ||
-			COMPOUND_NEG_TAIL_RE.test(prefixBeforeMatch) ||
-			(isCompoundVerb && LIST_NEG_TAIL_RE.test(prefixBeforeMatch));
-		const prevEnd = tagSpans.length > 0 ? tagSpans[tagSpans.length - 1]![1] : 0;
-		const spanStart = Math.max(prevEnd, directNeg ? match.index - directNeg[0].length : match.index);
-		tagSpans.push([spanStart, match.index + match[0].length]);
+		const conj = /\s+(and|or|&)\s+/i.exec(verb)?.[1];
+		directives.push({
+			start: match.index,
+			end: match.index + match[0].length - parsed.trailingLength,
+			verb,
+			isPush: verb.includes("push"),
+			conj,
+			parsed,
+			mappedStart: 0,
+			mappedEnd: 0,
+		});
+	}
+	let negScopePrompt = "";
+	let cursor = 0;
+	for (const d of directives) {
+		negScopePrompt += rawPrompt.slice(cursor, d.start);
+		d.mappedStart = negScopePrompt.length;
+		negScopePrompt += d.conj
+			? `${TAG_ACTION_PLACEHOLDER} ${d.conj} ${TAG_ACTION_PLACEHOLDER}`
+			: TAG_ACTION_PLACEHOLDER;
+		d.mappedEnd = negScopePrompt.length;
+		cursor = d.end;
+	}
+	negScopePrompt += rawPrompt.slice(cursor);
+
+	// Pass 2: compute maximal negated-list spans, then classify each directive inside/outside negation.
+	const maskedLower = negScopePrompt.toLowerCase();
+	const negSpans = collectNegatedSpans(maskedLower);
+	for (const d of directives) {
+		const isNegated = negSpans.some((s) => d.mappedStart >= s.bodyStart && d.mappedEnd <= s.end);
 		if (isNegated) {
-			if (isPush) denyTagPush = true;
-			if (!verb || verb.includes("creat") || verb.includes("tag")) denyTagCreate = true;
+			if (d.isPush) denyTagPush = true;
+			if (!d.verb || d.verb.includes("creat") || d.verb.includes("tag")) denyTagCreate = true;
 			continue;
 		}
-		if (/\bor\b/i.test(verb)) continue;
+		if (/\bor\b/i.test(d.verb)) continue;
 		hasPromptTagDirective = true;
-		if (isPush) promptPushTagTokens.add(parsed.token);
-		if (parsed.invalid) anyTagInvalid = true;
-		distinctTagTokens.add(parsed.token);
+		if (d.isPush) promptPushTagTokens.add(d.parsed.token);
+		if (d.parsed.invalid) anyTagInvalid = true;
+		distinctTagTokens.add(d.parsed.token);
 	}
-	let maskedPrompt = rawPrompt;
-	for (let i = tagSpans.length - 1; i >= 0; i--) {
-		const [start, end] = tagSpans[i]!;
-		maskedPrompt = `${maskedPrompt.slice(0, start)} ${maskedPrompt.slice(end)}`;
-	}
-	const maskedLower = maskedPrompt.toLowerCase();
-	const branchPushPrompt = maskedPrompt
-		.replace(UNNAMED_TAG_PUSH_RE, " ")
-		.replace(/\btag(?:ging)?\s+(?:and|or|&)\s+push(?:ing)?\b/gi, " ");
+	const branchPushPrompt = negScopePrompt
+		.replace(UNNAMED_TAG_PUSH_RE, TAG_ACTION_PLACEHOLDER)
+		.replace(
+			/\btag(?:ging)?\s+(and|or|&)\s+push(?:ing)?\b/gi,
+			`${TAG_ACTION_PLACEHOLDER} $1 ${TAG_ACTION_PLACEHOLDER}`,
+		);
+	const branchNegSpans = collectNegatedSpans(branchPushPrompt.toLowerCase());
 
-	// Check explicit denials on masked text (compound denials supported; branch push excludes tag push phrases).
-	const denyCommit = denyAction(maskedLower, "commit(?:ting)?");
-	const denyPublish = denyAction(maskedLower, "publish(?:ing)?");
-	denyTagCreate ||= denyAction(
-		maskedLower,
-		`(?:(?:create|creating)(?:\\s+(?:and|or|&)\\s+push(?:ing)?)?\\s+)?(?:${TAG_MOD_SRC})tags?`,
-	);
+	// Check explicit denials on maximal negated spans; strip unnamed tag pushes before testing tag creation.
+	const denyCommit = denyInSpans(negSpans, "commit(?:ting)?");
+	const denyPublish = denyInSpans(negSpans, "publish(?:ing)?");
+	const tagCreateRe = new RegExp(`\\b(?:(?:create|creating)\\s+)?${TAG_MOD_SRC}tags?\\b`, "i");
+	denyTagCreate ||=
+		denyInSpans(negSpans, `(?:create|creating)\\s+(?:and|or|&)\\s+push(?:ing)?\\s+${TAG_MOD_SRC}tags?`) ||
+		negSpans.some((s) => tagCreateRe.test(s.body.replace(UNNAMED_TAG_PUSH_RE, TAG_ACTION_PLACEHOLDER)));
 	denyTagPush ||=
-		denyAction(maskedLower, `push(?:ing)?\\s+${TAG_MOD_SRC}tags?`) ||
-		denyAction(maskedLower, "tag(?:ging)?\\s+(?:and|or|&)\\s+push(?:ing)?");
-	const denyPush = denyAction(branchPushPrompt.toLowerCase(), "push(?:ing)?");
+		denyInSpans(negSpans, `push(?:ing)?\\s+${TAG_MOD_SRC}tags?`) ||
+		denyInSpans(negSpans, "tag(?:ging)?\\s+(?:and|or|&)\\s+push(?:ing)?");
+	const denyPush = denyInSpans(branchNegSpans, "push(?:ing)?");
 
 	// Check authorizations. Work verbs do not grant commit: fix, implement, repair, refactor, build.
 	const grantPush = !denyPush && (/\bpush\b/i.test(branchPushPrompt) || Boolean(input.initialGrants?.git?.push));

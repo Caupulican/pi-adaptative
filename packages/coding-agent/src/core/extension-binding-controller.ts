@@ -91,7 +91,7 @@ export interface ExtensionBindingControllerDeps {
 	getActiveToolNames(): string[];
 	getAllTools(): ToolInfo[];
 	setActiveToolsByName(toolNames: string[], assertCurrent?: () => void): void;
-	refreshToolRegistry(options?: { assertCommitted?: () => void }): void;
+	refreshToolRegistry(options?: { assertCommitted?: () => void; reconcileIfChanged?: boolean }): void;
 	rebuildSystemPrompt(toolNames: string[]): string;
 	setBaseSystemPrompt(prompt: string): void;
 	readonly commandResources: SlashCommandResources;
@@ -265,6 +265,8 @@ export class ExtensionBindingController {
 			tx?: symbol;
 			ownedMemoryProviders?: ReadonlySet<MemoryProvider>;
 			ownedContextMemoryProviders?: ReadonlySet<ContextMemoryProvider>;
+			preserveMemoryProviders?: ReadonlySet<MemoryProvider>;
+			preserveContextMemoryProviders?: ReadonlySet<ContextMemoryProvider>;
 			pruneMemory?: (
 				ownedMemory: ReadonlySet<MemoryProvider>,
 				ownedContextMemory: ReadonlySet<ContextMemoryProvider>,
@@ -273,9 +275,10 @@ export class ExtensionBindingController {
 			onDisposalStart?: () => void;
 		},
 	): Promise<void> {
-		const ownedMem = options?.ownedMemoryProviders ?? new Set(runtime.memoryProvidersByExtension.get(ext.path));
-		const ownedCtxMem =
-			options?.ownedContextMemoryProviders ?? new Set(runtime.contextMemoryProvidersByExtension.get(ext.path));
+		const ownedMem = new Set(options?.ownedMemoryProviders ?? runtime.memoryProvidersByExtension.get(ext.path));
+		const ownedCtxMem = new Set(
+			options?.ownedContextMemoryProviders ?? runtime.contextMemoryProvidersByExtension.get(ext.path),
+		);
 		const prevTx = this.reloadProviderTx;
 		if (options?.tx !== undefined) this.reloadProviderTx = options.tx;
 		this.setRetiringProviderRunner(runner);
@@ -293,6 +296,10 @@ export class ExtensionBindingController {
 			this.setRetiringProviderRunner(undefined);
 			if (options?.tx !== undefined) this.reloadProviderTx = prevTx;
 		}
+		for (const p of runtime.memoryProvidersByOwner?.get(ext.disposers) ?? [])
+			if (!options?.preserveMemoryProviders?.has(p)) ownedMem.add(p);
+		for (const p of runtime.contextMemoryProvidersByOwner?.get(ext.disposers) ?? [])
+			if (!options?.preserveContextMemoryProviders?.has(p)) ownedCtxMem.add(p);
 		options?.pruneMemory?.(ownedMem, ownedCtxMem);
 		const pruneSet = <T>(map: Map<string, Set<T>>, owned: ReadonlySet<T>) => {
 			const set = map.get(ext.path);
@@ -390,6 +397,8 @@ export class ExtensionBindingController {
 					tx,
 					ownedMemoryProviders: ownedMem,
 					ownedContextMemoryProviders: ownedCtx,
+					preserveMemoryProviders: candidateMem,
+					preserveContextMemoryProviders: candidateCtx,
 					pruneMemory: hooks.pruneMemory,
 					abortIfRetiring: true,
 					onDisposalStart: () => {
@@ -581,6 +590,11 @@ export class ExtensionBindingController {
 			runner.assertRuntimeActive();
 			admission.assertResourceMutation(runner);
 		};
+		const assertMemoryMutationAllowed = (): void => {
+			assertResourceMutation();
+			if (this.isProviderRunnerRetiring(runner))
+				throw new Error("Retiring extension cannot register or replace memory providers during shutdown.");
+		};
 		const sendInSettledGeneration = async (send: (lease: RuntimeWorkLease) => Promise<void>): Promise<void> => {
 			await admission.deliverMessageIntent(async (lease) => {
 				// Rollback invalidates the rejected candidate before publication wakes this intent.
@@ -656,9 +670,11 @@ export class ExtensionBindingController {
 					assertResourceMutation();
 					this.deps.setActiveToolsByName(toolNames, assertResourceMutation);
 				},
-				refreshTools: (assertCommitted) => {
+				refreshTools: (assertCommitted, reconcileOnly) => {
 					assertResourceMutation();
-					this.deps.refreshToolRegistry(assertCommitted ? { assertCommitted } : undefined);
+					this.deps.refreshToolRegistry(
+						assertCommitted ? { assertCommitted } : reconcileOnly ? { reconcileIfChanged: true } : undefined,
+					);
 				},
 				getCommands: () => listSlashCommands(runner.getRegisteredCommands(), this.deps.commandResources),
 				setModel: async (model) => {
@@ -680,26 +696,26 @@ export class ExtensionBindingController {
 				getExternalResourceRoots: () => this.deps.getSettingsManager().getEffectiveExternalResourceRoots(),
 				getEffectiveResourceProfile: () => compileEffectiveResourceProfileSnapshot(this.deps.getSettingsManager()),
 				registerMemoryProvider: (provider) => {
-					assertResourceMutation();
-					return this.deps.registerMemoryProvider(provider, assertResourceMutation);
+					assertMemoryMutationAllowed();
+					return this.deps.registerMemoryProvider(provider, assertMemoryMutationAllowed);
 				},
 				unregisterMemoryProvider: (provider) => {
 					this.deps.unregisterMemoryProvider?.(provider);
 				},
 				replaceMemoryProvider: (previous, next) => {
-					assertResourceMutation();
-					return this.deps.replaceMemoryProvider?.(previous, next, assertResourceMutation);
+					assertMemoryMutationAllowed();
+					return this.deps.replaceMemoryProvider?.(previous, next, assertMemoryMutationAllowed);
 				},
 				registerContextMemoryProvider: (provider) => {
-					assertResourceMutation();
-					return this.deps.registerContextMemoryProvider(provider, assertResourceMutation);
+					assertMemoryMutationAllowed();
+					return this.deps.registerContextMemoryProvider(provider, assertMemoryMutationAllowed);
 				},
 				unregisterContextMemoryProvider: (provider) => {
 					this.deps.unregisterContextMemoryProvider?.(provider);
 				},
 				replaceContextMemoryProvider: (previous, next) => {
-					assertResourceMutation();
-					return this.deps.replaceContextMemoryProvider?.(previous, next, assertResourceMutation);
+					assertMemoryMutationAllowed();
+					return this.deps.replaceContextMemoryProvider?.(previous, next, assertMemoryMutationAllowed);
 				},
 				reportSpawnedUsage: (usage, opts) => {
 					this.deps.addSpawnedUsage(usage, extensionUsageReport(opts));

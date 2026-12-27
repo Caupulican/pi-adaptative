@@ -25,6 +25,7 @@ import {
 	copyRegularFileToPathSync,
 	type FileIdentity,
 	hasExpectedLockBytesSync,
+	hasReliableFileIdentity,
 	inspectExecutableHookSync,
 	installOwnedLockSync,
 	isOwnedLockPathSync,
@@ -48,7 +49,48 @@ const REPO_CONFIG_MAX_BYTES = 262_144;
 const WORKTREE_CONFIG_MAX_BYTES = 65_536;
 const PER_WORKTREE_HEAD_REF_RE = /^refs\/(?:worktree|bisect|rewritten)\//u;
 const SCRATCH_HOOK_NAMES = ["pre-commit", "prepare-commit-msg", "commit-msg"] as const;
-const BOUND_HOOK_NAMES = [...SCRATCH_HOOK_NAMES, "reference-transaction"] as const;
+const BOUND_HOOK_NAMES = [...SCRATCH_HOOK_NAMES, "reference-transaction", "post-commit"] as const;
+
+interface AdmittedHookSnapshot {
+	readonly dirId: PinnedHooksDirIdentity;
+	readonly hookPath: string;
+	readonly resolvedPath: string;
+	readonly mode: number;
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly sha256: string;
+}
+
+function verifyAdmittedHookSync(
+	configuredHooksPath: string | undefined,
+	hookName: (typeof BOUND_HOOK_NAMES)[number],
+	admitted: AdmittedHookSnapshot | undefined,
+): boolean {
+	if (!admitted || configuredHooksPath === undefined) return false;
+	try {
+		const liveDirId = captureHooksDirIdentitySync(configuredHooksPath);
+		if (
+			!liveDirId ||
+			!hasReliableFileIdentity(liveDirId) ||
+			liveDirId.resolvedPath !== admitted.dirId.resolvedPath ||
+			liveDirId.dev !== admitted.dirId.dev ||
+			liveDirId.ino !== admitted.dirId.ino
+		) {
+			return false;
+		}
+		const info = inspectExecutableHookSync(liveDirId, hookName);
+		if (!info || info.hookPath !== admitted.hookPath || info.mode !== admitted.mode) return false;
+		const live = sha256HookFileSync(info.hookPath);
+		return (
+			live.resolvedPath === admitted.resolvedPath &&
+			live.dev === admitted.dev &&
+			live.ino === admitted.ino &&
+			live.sha256 === admitted.sha256
+		);
+	} catch {
+		return false;
+	}
+}
 
 export {
 	CommitIndexSyncError,
@@ -581,17 +623,8 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 	const initialEnvSnap = captureCommitEnvSnap();
 	const scratchHooksDir = join(directory, "hooks");
 	let initialHasRefTxHook = false;
-	let admittedRefTx:
-		| {
-				readonly dirId: PinnedHooksDirIdentity;
-				readonly hookPath: string;
-				readonly resolvedPath: string;
-				readonly mode: number;
-				readonly dev: bigint;
-				readonly ino: bigint;
-				readonly sha256: string;
-		  }
-		| undefined;
+	let admittedRefTx: AdmittedHookSnapshot | undefined;
+	let admittedPostCommit: AdmittedHookSnapshot | undefined;
 	assertApprovalBinding?.();
 	assertReadyToWrite(signal, undefined, assertAuthority);
 	assertApprovalBinding?.();
@@ -607,9 +640,8 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 			const info = inspectExecutableHookSync(initialHooksDirId, hookName);
 			if (!info) return `${hookName}:absent`;
 			const { resolvedPath, dev, ino, sha256 } = sha256HookFileSync(info.hookPath);
-			if (hookName === "reference-transaction") {
-				initialHasRefTxHook = true;
-				admittedRefTx = {
+			if (hookName === "reference-transaction" || hookName === "post-commit") {
+				const snap: AdmittedHookSnapshot = {
 					dirId: initialHooksDirId!,
 					hookPath: info.hookPath,
 					resolvedPath,
@@ -618,6 +650,12 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 					ino,
 					sha256,
 				};
+				if (hookName === "reference-transaction") {
+					initialHasRefTxHook = true;
+					admittedRefTx = snap;
+				} else {
+					admittedPostCommit = snap;
+				}
 			} else {
 				writeHookShimSync(scratchHooksDir, hookName, info.hookPath);
 			}
@@ -882,39 +920,13 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 				}
 				headRefTransitionConfirmed = true;
 			} else {
-				const verifyAdmittedRefTxSync = () => {
-					if (!admittedRefTx || configuredHooksPath === undefined) return false;
-					try {
-						const liveDirId = captureHooksDirIdentitySync(configuredHooksPath);
-						if (
-							!liveDirId ||
-							liveDirId.resolvedPath !== admittedRefTx.dirId.resolvedPath ||
-							liveDirId.dev !== admittedRefTx.dirId.dev ||
-							liveDirId.ino !== admittedRefTx.dirId.ino
-						) {
-							return false;
-						}
-						const info = inspectExecutableHookSync(liveDirId, "reference-transaction");
-						if (!info || info.hookPath !== admittedRefTx.hookPath || info.mode !== admittedRefTx.mode)
-							return false;
-						const live = sha256HookFileSync(info.hookPath);
-						return (
-							live.resolvedPath === admittedRefTx.resolvedPath &&
-							live.dev === admittedRefTx.dev &&
-							live.ino === admittedRefTx.ino &&
-							live.sha256 === admittedRefTx.sha256
-						);
-					} catch {
-						return false;
-					}
-				};
 				let detachedPrepared = false;
 				const runRefTx = (
 					state: "prepared" | "aborted" | "committed",
 					hookSignal: AbortSignal,
 					ignoreMissing = true,
 				) => {
-					if (!verifyAdmittedRefTxSync()) {
+					if (!verifyAdmittedHookSync(configuredHooksPath, "reference-transaction", admittedRefTx)) {
 						if (state === "prepared") throw candidateChanged("commit_hooks_changed");
 						return undefined;
 					}
@@ -1069,13 +1081,19 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 	} finally {
 		releaseOwnedLockSync(indexLock);
 	}
-	if (configuredHooksPath !== undefined && !signal?.aborted) {
+	if (admittedPostCommit && configuredHooksPath !== undefined && !signal?.aborted) {
 		try {
-			const postDirId = captureHooksDirIdentitySync(configuredHooksPath);
-			if (postDirId && inspectExecutableHookSync(postDirId, "post-commit")) {
+			if (verifyAdmittedHookSync(configuredHooksPath, "post-commit", admittedPostCommit)) {
 				await git.exec(
 					deliveryRoot,
-					["-c", `core.hooksPath=${postDirId.resolvedPath}`, "hook", "run", "--ignore-missing", "post-commit"],
+					[
+						"-c",
+						`core.hooksPath=${admittedPostCommit.dirId.resolvedPath}`,
+						"hook",
+						"run",
+						"--ignore-missing",
+						"post-commit",
+					],
 					{ signal: AbortSignal.timeout(POST_COMMIT_TIMEOUT_MS) },
 				);
 			}
