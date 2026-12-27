@@ -327,20 +327,7 @@ export function expandPosixShellWord(
 			return sub ? closeDelim(src, start + 2, next, next === "(" ? ")" : next === "[" ? "]" : next) : src.length;
 		}
 		if (next === "{") {
-			let [close, braceDepth, q] = [-1, 1, "" as "" | "'" | '"'];
-			for (let j = start + 2; j < src.length; j++) {
-				const c = src[j]!;
-				if (q === "'") {
-					if (c === "'") q = "";
-				} else if (c === "\\" && j + 1 < src.length) j++;
-				else if (c === "'" && !inDouble && q !== '"') q = "'";
-				else if (c === '"') q = q === '"' ? "" : q || '"';
-				else if (!q && c === "{") braceDepth++;
-				else if (!q && c === "}" && --braceDepth === 0) {
-					close = j;
-					break;
-				}
-			}
+			const close = findBalancedClose(src, start + 2, "{", "}", !inDouble);
 			expanded = true;
 			if (close < 0) {
 				markUnresolved(split);
@@ -532,19 +519,30 @@ export function expandCallerPosixWords(
 	return out;
 }
 
-export function parseShellPrefixAssign(src: string): ParsedPrefixAssign | undefined {
-	const m = SHELL_PREFIX_ASSIGN_RE.exec(src);
-	if (m) return { name: m[1]!, append: m[2] === "+", value: m[3]! };
-	const subStart = /^([A-Za-z_][A-Za-z0-9_]*)\[/u.exec(src);
-	if (!subStart) return undefined;
-	const name = subStart[1]!;
-	let [depth, quote, inDollarSingle, dollar] = [1, "" as "" | "'" | '"', false, false];
-	let i = name.length + 1;
-	for (; i < src.length && depth > 0; i++) {
+export function findBacktickClose(src: string, start: number): number {
+	for (let i = start; i < src.length; i++) {
+		if (src[i] === "\\" && i + 1 < src.length) i++;
+		else if (src[i] === "`") return i;
+	}
+	return -1;
+}
+
+export function findBalancedClose(
+	src: string,
+	start: number,
+	open: string,
+	close: string,
+	allowSingle: boolean,
+	allowComments = false,
+	nestDepth = 0,
+): number {
+	if (nestDepth > 32) return -1;
+	let [depth, q, inDS, dollar] = [1, "" as "" | "'" | '"', false, false];
+	for (let i = start; i < src.length; i++) {
 		const ch = src[i]!;
-		if (quote === "'") {
-			if (inDollarSingle && ch === "\\" && i + 1 < src.length) i++;
-			else if (ch === "'") [quote, inDollarSingle] = ["", false];
+		if (q === "'") {
+			if (inDS && ch === "\\" && i + 1 < src.length) i++;
+			else if (ch === "'") [q, inDS] = ["", false];
 			continue;
 		}
 		if (ch === "\\" && i + 1 < src.length) {
@@ -552,27 +550,74 @@ export function parseShellPrefixAssign(src: string): ParsedPrefixAssign | undefi
 			i++;
 			continue;
 		}
-		if (quote === '"') {
-			if (ch === '"') quote = "";
+		if (ch === "`") {
+			const subEnd = findBacktickClose(src, i + 1);
+			if (subEnd < 0) return -1;
+			dollar = false;
+			i = subEnd;
 			continue;
 		}
-		if (ch === "'" || ch === '"') {
-			inDollarSingle = ch === "'" && dollar;
-			quote = ch;
+		if (ch === "$" && (src[i + 1] === "(" || src[i + 1] === "{")) {
+			const isCmd = src[i + 1] === "(";
+			const subEnd = findBalancedClose(
+				src,
+				i + 2,
+				src[i + 1]!,
+				isCmd ? ")" : "}",
+				isCmd || (allowSingle && q !== '"'),
+				isCmd,
+				nestDepth + 1,
+			);
+			if (subEnd < 0) return -1;
 			dollar = false;
-		} else if (ch === "[") {
+			i = subEnd;
+			continue;
+		}
+		if (q === '"') {
+			if (ch === '"') q = "";
+			continue;
+		}
+		if (allowComments && ch === "#" && (i === start || /[\s;|&()]/u.test(src[i - 1]!))) {
+			const nl = src.indexOf("\n", i + 1);
+			if (nl < 0) return -1;
+			dollar = false;
+			i = nl;
+			continue;
+		}
+		if (allowSingle && ch === "'") [q, inDS, dollar] = ["'", dollar, false];
+		else if (ch === '"') [q, dollar] = ['"', false];
+		else if (ch === open) {
 			dollar = false;
 			depth++;
-		} else if (ch === "]") {
+		} else if (ch === close) {
 			dollar = false;
-			if (--depth === 0) break;
+			if (--depth === 0) return i;
 		} else dollar = ch === "$";
 	}
-	if (depth !== 0) return undefined;
-	const subscript = src.slice(name.length + 1, i);
-	const after = src[i + 1];
-	if (after === "=") return { name, subscript, append: false, value: src.slice(i + 2) };
-	if (after === "+" && src[i + 2] === "=") return { name, subscript, append: true, value: src.slice(i + 3) };
+	return -1;
+}
+
+export function parseSubscriptTarget(src: string): { readonly name: string; readonly subscript?: string } | undefined {
+	const m = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[|$)/u.exec(src);
+	if (!m) return undefined;
+	const name = m[1]!;
+	if (name.length === src.length) return { name };
+	const close = findBalancedClose(src, name.length + 1, "[", "]", true);
+	return close === src.length - 1 ? { name, subscript: src.slice(name.length + 1, close) } : undefined;
+}
+
+export function parseShellPrefixAssign(src: string): ParsedPrefixAssign | undefined {
+	const m = SHELL_PREFIX_ASSIGN_RE.exec(src);
+	if (m) return { name: m[1]!, append: m[2] === "+", value: m[3]! };
+	const subStart = /^([A-Za-z_][A-Za-z0-9_]*)\[/u.exec(src);
+	if (!subStart) return undefined;
+	const name = subStart[1]!;
+	const close = findBalancedClose(src, name.length + 1, "[", "]", true);
+	if (close < 0) return undefined;
+	const subscript = src.slice(name.length + 1, close);
+	const after = src[close + 1];
+	if (after === "=") return { name, subscript, append: false, value: src.slice(close + 2) };
+	if (after === "+" && src[close + 2] === "=") return { name, subscript, append: true, value: src.slice(close + 3) };
 	return undefined;
 }
 
@@ -763,7 +808,7 @@ export function detectGitEnvHookBypass(shellVars: ReadonlyShellVarMap, envCleare
 	};
 	const countB = lookupShellVarBinding(shellVars, "GIT_CONFIG_COUNT", envCleared);
 	const isSet = countB?.kind === "set";
-	if (isSet && (!/^\d+$/.test(countB.value) || Number(countB.value) <= 0)) return undefined;
+	if (isSet && (!/^\s*\+?\d+$/.test(countB.value) || Number(countB.value) <= 0)) return undefined;
 	if (!isSet && countB?.kind !== "unknown" && !(countB === undefined && !envCleared)) return undefined;
 	const count = isSet ? Number(countB.value) : Number.POSITIVE_INFINITY;
 	for (const [k, kb] of shellVars) {

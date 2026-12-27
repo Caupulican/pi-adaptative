@@ -100,7 +100,6 @@ export interface SessionFlowCommandsSettingsSource extends OrchestratorCommandSe
 	setEnabledModels(patterns: string[] | undefined): void;
 	toggleModelFavorite(provider: string, modelId: string): void;
 }
-
 /** Shared seam for the interdependent selector/navigation flows. */
 export interface SessionFlowHost extends SessionReplacementHost {
 	readonly session: AgentSession;
@@ -133,12 +132,10 @@ export interface SessionFlowHost extends SessionReplacementHost {
 	/** Reloads settings, instructions and extensions; resolves false when a busy session declined. */
 	reload(): Promise<boolean>;
 }
-
 function finishSelectorCancellation(host: Pick<SessionFlowHost, "ui">, done: () => void): void {
 	done();
 	host.ui.requestRender();
 }
-
 function finishSelectorError(
 	host: Pick<SessionFlowHost, "showError">,
 	done: (() => void) | undefined,
@@ -147,9 +144,7 @@ function finishSelectorError(
 	done?.();
 	host.showError(error instanceof Error ? error.message : String(error));
 }
-
 const modelSelectionIntents = new WeakMap<AgentSession, object>();
-
 function beginModelSelection(host: SessionFlowHost) {
 	const session = host.session;
 	const token = {};
@@ -170,7 +165,6 @@ function beginModelSelection(host: SessionFlowHost) {
 		},
 	};
 }
-
 async function applyModel(
 	host: SessionFlowHost,
 	model: Model<Api>,
@@ -193,7 +187,6 @@ async function applyModel(
 		if (isCurrent()) finishSelectorError(host, done, error);
 	}
 }
-
 export async function showModelSelector(
 	host: SessionFlowHost,
 	initialSearchInput?: string,
@@ -211,7 +204,6 @@ export async function showModelSelector(
 		intent.report(error);
 		return;
 	}
-
 	if (!intent.isCurrent()) return;
 	host.showSelector((done) => {
 		let revision = 0;
@@ -239,7 +231,6 @@ export async function showModelSelector(
 	});
 	intent.mounted();
 }
-
 export async function showModelsSelector(host: SessionFlowHost): Promise<"mounted" | "empty" | "superseded"> {
 	const session = host.session;
 	const intent = beginModelSelection(host);
@@ -262,7 +253,6 @@ export async function showModelsSelector(host: SessionFlowHost): Promise<"mounte
 		host.showStatus(interfaceText().sessions.model.noneAvailable);
 		return "empty";
 	}
-
 	let revision = 0;
 	let active = selection;
 	let pending: string[] | null | undefined;
@@ -284,7 +274,6 @@ export async function showModelsSelector(host: SessionFlowHost): Promise<"mounte
 		await Promise.resolve();
 		await applyPending();
 	};
-
 	host.showSelector((done) => {
 		const selector = new ScopedModelsSelectorComponent(
 			{
@@ -313,18 +302,14 @@ export async function showModelsSelector(host: SessionFlowHost): Promise<"mounte
 	intent.mounted();
 	return "mounted";
 }
-
 export function showUserMessageSelector(host: SessionFlowHost, newSessionName?: string): void {
 	const words = interfaceText().sessions.resume;
 	const userMessages = host.session.getUserMessagesForForking();
-
 	if (userMessages.length === 0) {
 		host.showStatus(words.forkNoMessages);
 		return;
 	}
-
 	const initialSelectedId = userMessages[userMessages.length - 1]?.entryId;
-
 	host.showSelector((done) => {
 		const selector = new UserMessageSelectorComponent(
 			userMessages.map((m) => ({ id: m.entryId, text: m.text })),
@@ -335,7 +320,6 @@ export function showUserMessageSelector(host: SessionFlowHost, newSessionName?: 
 						finishSelectorCancellation(host, done);
 						return;
 					}
-
 					host.renderCurrentSessionState();
 					if (newSessionName) {
 						await host.session.setSessionNameAsync(newSessionName);
@@ -355,7 +339,6 @@ export function showUserMessageSelector(host: SessionFlowHost, newSessionName?: 
 		return { component: selector, focus: selector.getMessageList() };
 	});
 }
-
 export async function finishTreeNavigation(
 	host: SessionFlowHost,
 	result: TreeNavigationResult,
@@ -366,19 +349,16 @@ export async function finishTreeNavigation(
 	host.showStatus(status);
 	void host.flushCompactionQueue({ willRetry: false });
 }
-
 export function showTreeSelector(host: SessionFlowHost, initialSelectedId?: string): void {
 	const words = interfaceText().sessions.tree;
 	const manager = host.sessionManager;
 	const tree = manager.getTree();
 	const realLeafId = manager.getLeafId();
 	const initialFilterMode = host.settingsManager.getTreeFilterMode();
-
 	if (tree.length === 0) {
 		host.showStatus(words.noEntries);
 		return;
 	}
-
 	host.showSelector((done) => {
 		const selector = new TreeSelectorComponent(
 			tree,
@@ -398,10 +378,8 @@ export function showTreeSelector(host: SessionFlowHost, initialSelectedId?: stri
 					);
 					return;
 				}
-
 				// Ask about summarization
 				done(); // Close selector first
-
 				// Loop until user makes a complete choice or cancels to tree
 				let wantsSummary = false;
 				let customInstructions: string | undefined;
@@ -411,7 +389,6 @@ export function showTreeSelector(host: SessionFlowHost, initialSelectedId?: stri
 					{ id: "summary", label: words.summarize },
 					{ id: "custom", label: words.summarizeCustom },
 				] as const;
-
 				// Check if we should skip the prompt (user preference to always default to no summary)
 				if (!host.settingsManager.getBranchSummarySkipPrompt()) {
 					while (true) {
@@ -419,16 +396,13 @@ export function showTreeSelector(host: SessionFlowHost, initialSelectedId?: stri
 							words.summarizeTitle,
 							summaryChoices.map((choice) => choice.label),
 						);
-
 						if (answer === undefined) {
 							// User pressed escape - re-show tree selector with same selection
 							showTreeSelector(host, entryId);
 							return;
 						}
-
 						const choice = summaryChoices.find((candidate) => candidate.label === answer)?.id ?? "none";
 						wantsSummary = choice !== "none";
-
 						if (choice === "custom") {
 							customInstructions = await host.extensionUiHost.showExtensionEditor(words.customInstructionsTitle);
 							if (customInstructions === undefined) {
@@ -436,14 +410,11 @@ export function showTreeSelector(host: SessionFlowHost, initialSelectedId?: stri
 								continue;
 							}
 						}
-
 						// User made a complete choice
 						break;
 					}
 				}
-
 				let summaryLoader: Loader | undefined;
-
 				if (wantsSummary) {
 					host.chatContainer.addChild(new Spacer(1));
 					summaryLoader = new Loader(
@@ -455,13 +426,11 @@ export function showTreeSelector(host: SessionFlowHost, initialSelectedId?: stri
 					host.statusContainer.addChild(summaryLoader);
 					host.ui.requestRender();
 				}
-
 				try {
 					const result = await host.session.navigateTree(entryId, {
 						summarize: wantsSummary,
 						customInstructions,
 					});
-
 					if (result.aborted) {
 						// Summarization aborted - re-show tree selector with same selection
 						host.showStatus(words.summarizationCancelled);
@@ -472,7 +441,6 @@ export function showTreeSelector(host: SessionFlowHost, initialSelectedId?: stri
 						host.showStatus(words.navigationCancelled);
 						return;
 					}
-
 					await finishTreeNavigation(host, result, words.navigated);
 				} catch (error) {
 					host.showError(error instanceof Error ? error.message : String(error));
@@ -508,7 +476,6 @@ export function showTreeSelector(host: SessionFlowHost, initialSelectedId?: stri
 		return { component: selector, focus: selector };
 	});
 }
-
 export function showTrustSelector(host: SessionFlowHost): void {
 	const words = interfaceText().sessions.trust;
 	const cwd = host.sessionManager.getCwd();
@@ -535,7 +502,6 @@ export function showTrustSelector(host: SessionFlowHost): void {
 		return { component: selector, focus: selector };
 	});
 }
-
 export function showSessionSelector(host: SessionFlowHost): void {
 	const agentDir = host.runtimeHost.services.agentDir;
 	const cwd = host.sessionManager.getCwd();
@@ -587,13 +553,11 @@ export function showSessionSelector(host: SessionFlowHost): void {
 				showRenameHint: true,
 				keybindings: host.keybindings,
 			},
-
 			host.sessionManager.getSessionFile(),
 		);
 		return { component: selector, focus: selector, onSuperseded: () => selector.dispose() };
 	});
 }
-
 async function offerRestoredGoalResume(host: SessionFlowHost): Promise<boolean> {
 	const state = host.session.getGoalStateSnapshot();
 	if (state && (isSystemBlockedGoal(state) || state.status === "usage_limited")) {
@@ -638,7 +602,6 @@ async function offerRestoredGoalResume(host: SessionFlowHost): Promise<boolean> 
 	}
 	return true;
 }
-
 export async function handleResumeSession(
 	host: SessionFlowHost,
 	sessionPath: string,
@@ -667,7 +630,6 @@ export async function handleResumeSession(
 		cwdCancelled: words.cancelled,
 	});
 }
-
 export async function handleModelCommand(host: SessionFlowHost, searchTerm?: string): Promise<void> {
 	if (!searchTerm) return showModelSelector(host);
 	const session = host.session;
@@ -701,7 +663,6 @@ export async function handleModelCommand(host: SessionFlowHost, searchTerm?: str
 		intent.report(error);
 	}
 }
-
 export async function handleThinkingCommand(host: SessionFlowHost, arg?: string): Promise<void> {
 	const words = interfaceText().sessions.thinking;
 	const availableLevels = host.session.getAvailableThinkingLevels();
@@ -709,7 +670,6 @@ export async function handleThinkingCommand(host: SessionFlowHost, arg?: string)
 		host.showStatus(words.unsupported);
 		return;
 	}
-
 	const report = (level: ThinkingLevel, setDefault = false) => {
 		host.footer.invalidate();
 		host.updateEditorBorderColor();
@@ -725,7 +685,6 @@ export async function handleThinkingCommand(host: SessionFlowHost, arg?: string)
 		report(level);
 		return;
 	}
-
 	const currentLevel = host.session.thinkingLevel;
 	host.showSelector((done) => {
 		const apply = (level: ThinkingLevel, setDefault: boolean): void => {
@@ -750,11 +709,9 @@ export async function handleThinkingCommand(host: SessionFlowHost, arg?: string)
 		return { component: selector, focus: selector };
 	});
 }
-
 // ===========================================================================
 // Prototype-tested leaf commands — narrow host shapes matching their fakes.
 // ===========================================================================
-
 export interface CloneCommandHost {
 	readonly sessionManager: { getLeafId: () => string | null };
 	readonly runtimeHost: {
@@ -767,7 +724,6 @@ export interface CloneCommandHost {
 	showError(message: string): void;
 	readonly ui: { requestRender: () => void };
 }
-
 export async function handleCloneCommand(host: CloneCommandHost, newSessionName?: string): Promise<void> {
 	const words = interfaceText().sessions.clone;
 	const leafId = host.sessionManager.getLeafId();
@@ -775,14 +731,12 @@ export async function handleCloneCommand(host: CloneCommandHost, newSessionName?
 		host.showStatus(words.nothing);
 		return;
 	}
-
 	try {
 		const result = await host.runtimeHost.fork(leafId, { position: "at" });
 		if (result.cancelled) {
 			host.ui.requestRender();
 			return;
 		}
-
 		host.renderCurrentSessionState();
 		if (newSessionName) {
 			await host.session.setSessionNameAsync(newSessionName);
@@ -792,18 +746,15 @@ export async function handleCloneCommand(host: CloneCommandHost, newSessionName?
 		host.showError(error instanceof Error ? error.message : String(error));
 	}
 }
-
 export type ParsedGoalContinueCommand =
 	| { ok: true; maxTurns: number; maxStallTurns: number; maxWallClockMinutes: number }
 	| { ok: false; error: string };
-
 export interface GoalResumeHost {
 	readonly session: PersistedGoalStateHost & {
 		restoreGoalRuntimeAfterResume: () => void;
 	};
 	refreshAutonomyFooterStatus(): void;
 }
-
 export interface GoalCommandHost extends GoalResumeHost {
 	readonly session: GoalResumeHost["session"] & {
 		continueGoalLoop: (options: GoalContinuationLoopOptions) => Promise<GoalContinuationLoopResult>;
@@ -824,7 +775,6 @@ export interface GoalCommandHost extends GoalResumeHost {
 	showStatus(message: string): void;
 	showError(message: string): void;
 }
-
 /** Both the restored session prompt and an explicit command resume the same persisted goal and runtime. */
 function resumeCurrentGoal(host: GoalResumeHost) {
 	const result = persistGoalAction(host.session, "resume");
@@ -834,12 +784,10 @@ function resumeCurrentGoal(host: GoalResumeHost) {
 	}
 	return result;
 }
-
 /** A stop reason the host recorded as `machine_code: detail`, with the code in the owner's words. */
 function plainStopReason(reason: string): string {
 	return reason.replace(/^([a-z][a-z0-9]*(?:_[a-z0-9]+)+):/, (_match, code: string) => `${plainLabel(code)}:`);
 }
-
 function formatGoalStatus(snapshot: ReturnType<AgentSession["getGoalRuntimeSnapshot"]>): string {
 	const words = interfaceText().sessions.goal;
 	const state = snapshot.goalState;
@@ -872,7 +820,6 @@ function formatGoalStatus(snapshot: ReturnType<AgentSession["getGoalRuntimeSnaps
 		words.controls,
 	].join("\n");
 }
-
 /** The router passes direct /goal invocations only. Changes that start new work need an idle session. */
 export async function tryHandleGoalEditorSubmit(
 	text: string,
@@ -898,7 +845,6 @@ export async function tryHandleGoalEditorSubmit(
 	}
 	return true;
 }
-
 export async function handleGoalCommand(host: GoalCommandHost, text: string): Promise<void> {
 	const words = interfaceText().sessions.goal;
 	const input = text.replace(/^\/goal\s*/, "").trim();
@@ -908,14 +854,12 @@ export async function handleGoalCommand(host: GoalCommandHost, text: string): Pr
 		);
 		return;
 	}
-
 	if (input === "resume") {
 		const resumed = resumeCurrentGoal(host);
 		if (!resumed.ok) host.showError(refusedGoalActionText(resumed, words));
 		else host.showStatus(words.resumed);
 		return;
 	}
-
 	const now = new Date().toISOString();
 	if (input === "pause" || input === "close" || input === "cancel" || input === "complete") {
 		const result = persistGoalAction(host.session, input === "close" ? "cancel" : input, now);
@@ -927,7 +871,6 @@ export async function handleGoalCommand(host: GoalCommandHost, text: string): Pr
 		host.refreshAutonomyFooterStatus();
 		return;
 	}
-
 	const current = host.session.getGoalStateSnapshot();
 	if (input === "edit" || input.startsWith("edit ")) {
 		const expectedEntryId = current ? host.session.goalSourcePosition?.(current)?.goalEntryId : undefined;
@@ -960,7 +903,6 @@ export async function handleGoalCommand(host: GoalCommandHost, text: string): Pr
 		host.refreshAutonomyFooterStatus();
 		return;
 	}
-
 	if (input === "clear") {
 		const cleared = clearPersistedGoal(host.session, now);
 		if (!cleared.ok) {
@@ -971,7 +913,6 @@ export async function handleGoalCommand(host: GoalCommandHost, text: string): Pr
 		host.refreshAutonomyFooterStatus();
 		return;
 	}
-
 	if (input === "reopen" || input.startsWith("reopen ")) {
 		const requirementId = input.slice("reopen".length).trim();
 		if (!requirementId) {
@@ -1018,7 +959,6 @@ export async function handleGoalCommand(host: GoalCommandHost, text: string): Pr
 		host.refreshAutonomyFooterStatus();
 		return;
 	}
-
 	const overriding = input === "override" || input.startsWith("override ");
 	const goalText = overriding ? input.slice("override".length).trim() : input;
 	if (!goalText) {
@@ -1069,7 +1009,6 @@ export async function handleGoalCommand(host: GoalCommandHost, text: string): Pr
 		host.refreshAutonomyFooterStatus();
 	}
 }
-
 export interface TaskCommandHost {
 	readonly session: {
 		getTaskStepsStateSnapshot: () => TaskStepsState | undefined;
@@ -1078,7 +1017,6 @@ export interface TaskCommandHost {
 	showStatus(message: string): void;
 	showError(message: string): void;
 }
-
 export function handleTaskCommand(host: TaskCommandHost, text: string): void {
 	const parsed = parseTaskCommand(text);
 	if (!parsed.ok) {
@@ -1089,7 +1027,6 @@ export function handleTaskCommand(host: TaskCommandHost, text: string): void {
 		host.showStatus(interfaceText().sessions.task.retired(parsed.command.operation));
 		return;
 	}
-
 	const now = new Date().toISOString();
 	let state = host.session.getTaskStepsStateSnapshot() ?? createTaskStepsState(now);
 	try {
@@ -1125,7 +1062,6 @@ export function handleTaskCommand(host: TaskCommandHost, text: string): void {
 		host.showError(error instanceof Error ? error.message : String(error));
 	}
 }
-
 export interface GoalContinueCommandHost {
 	readonly session: {
 		continueGoalLoop: (options: GoalContinuationLoopOptions) => Promise<GoalContinuationLoopResult>;
@@ -1135,7 +1071,6 @@ export interface GoalContinueCommandHost {
 	showError(message: string): void;
 	refreshAutonomyFooterStatus(): void;
 }
-
 export async function handleGoalContinueCommand(host: GoalContinueCommandHost, text: string): Promise<void> {
 	const words = interfaceText().sessions.goal;
 	const parsed = host.parseGoalContinueCommand(text);
@@ -1143,7 +1078,6 @@ export async function handleGoalContinueCommand(host: GoalContinueCommandHost, t
 		host.showError(parsed.error);
 		return;
 	}
-
 	host.showStatus(
 		words.continueStarted({
 			turns: parsed.maxTurns === 0 ? words.unboundedTurns : words.upToTurns(parsed.maxTurns),

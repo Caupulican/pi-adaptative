@@ -255,12 +255,28 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 				: await input.git.tag(tag.name, input.signal, targetSha);
 			if (tagged?.tag !== tag.name) throw new Error("tag_name_mismatch");
 			if (!tagged.objectSha) throw new Error("tag_object_missing");
-			sideEffects.tag = proveTagReceipt({
-				reportedTag: tag.name,
-				expectedTargetSha: targetSha,
-				expectedObjectSha: tagged.objectSha,
-				observation: await input.git.proveTag(tag.name, input.signal),
-			});
+			const createdDetail = {
+				tag: tagged.tag,
+				targetSha: tagged.targetSha ?? targetSha,
+				objectSha: tagged.objectSha,
+			};
+			try {
+				const receipt = proveTagReceipt({
+					reportedTag: tag.name,
+					expectedTargetSha: targetSha,
+					expectedObjectSha: tagged.objectSha,
+					observation: await input.git.proveTag(tag.name, input.signal),
+				});
+				sideEffects.tag =
+					receipt.state === "failed" && receipt.detail === undefined
+						? { ...receipt, detail: createdDetail }
+						: receipt;
+			} catch (proveError) {
+				return {
+					...sideEffects,
+					tag: { state: "failed", error: deliveryFailureMessage(proveError), detail: createdDetail },
+				};
+			}
 			if (sideEffects.tag.state !== "proven") return sideEffects;
 		} catch (error) {
 			return { ...sideEffects, tag: gitFailure(error, sideEffects) };
@@ -452,5 +468,5 @@ export function deliveryHasRecordedReceipt(sideEffects: DeliverySideEffects): bo
 /** Re-evaluation is safe only when the first effect was refused before dispatch. */
 export function deliveryCandidateIdentityLost(sideEffects: DeliverySideEffects): boolean {
 	const first = sideEffects.commit ?? sideEffects.tag ?? sideEffects.push;
-	return first?.state === "failed" && first.candidateChangedBeforeDispatch === true;
+	return first?.state === "failed" && first.detail === undefined && first.candidateChangedBeforeDispatch === true;
 }

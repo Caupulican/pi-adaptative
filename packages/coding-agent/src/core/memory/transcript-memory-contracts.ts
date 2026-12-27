@@ -14,14 +14,11 @@ import type { MemoryReadLifetime } from "./memory-read-context.ts";
 
 /** Maximum length in characters of a bounded transcript recall diagnostic error message. */
 export const TRANSCRIPT_RECALL_MAX_ERROR_CHARS = 500;
-
 // ---------------------------------------------------------------------------------------------
 // Source identity
 // ---------------------------------------------------------------------------------------------
-
 /** Roles captured from canonical session entries. Thinking and lifecycle records are never captured. */
 export type TranscriptCaptureRole = "user" | "assistant" | "tool_call" | "tool_result";
-
 /**
  * One captured part of one canonical session entry. A large message is split into several parts,
  * every part pointing back to the same `entryId`; `part` is the zero-based part index.
@@ -38,10 +35,8 @@ export interface TranscriptSourceRef {
 	 */
 	digest: string;
 }
-
 /** Whether a span lies on its session's selected lineage (the last entry's ancestry) or a side branch. */
 export type TranscriptLineage = "selected" | "alternate";
-
 /** Bounded metadata for one captured source part. The text itself stays in canonical storage. */
 export interface TranscriptSourceSpan {
 	ref: TranscriptSourceRef;
@@ -64,12 +59,10 @@ export interface TranscriptSourceSpan {
 	 */
 	textDigest: string;
 }
-
 export const TRANSCRIPT_HANDLE_PREFIX = "tx";
 const SOURCE_ID_PATTERN = /^[A-Za-z0-9._-]{1,256}$/;
 const DIGEST_PATTERN = /^[a-f0-9]{16}$/;
 export const TRANSCRIPT_MAX_PARTS_PER_ENTRY = 4_096;
-
 /**
  * Version of the capture identity. Version 1 handles hashed the part text alone; version 2 binds the text and the
  * metadata consumed downstream. Derived state built from another version is never served (it is re-derived), and
@@ -77,7 +70,6 @@ export const TRANSCRIPT_MAX_PARTS_PER_ENTRY = 4_096;
  */
 export const TRANSCRIPT_CAPTURE_VERSION = 2;
 const CAPTURE_IDENTITY_TAG = "pi-transcript-capture-v2";
-
 /** Everything one captured part's identity binds: its text and the metadata rendering, admission and retention read. */
 export interface TranscriptCaptureInputs {
 	text: string;
@@ -88,7 +80,6 @@ export interface TranscriptCaptureInputs {
 	isError?: boolean;
 	origin?: "host";
 }
-
 /**
  * The one capture identity: the first 16 hex chars (64 bits) of a domain-separated SHA-256 over a fixed-order JSON
  * array of the inputs, absent fields as `null`, so absent, empty and false stay distinct. Capture, source-read
@@ -108,7 +99,6 @@ export function transcriptCaptureIdentity(inputs: TranscriptCaptureInputs): stri
 		inputs.origin ?? null,
 	]).slice(0, 16);
 }
-
 /** The capture inputs of a span whose part text is `text`. */
 export function transcriptCaptureInputs(span: TranscriptSourceSpan, text: string): TranscriptCaptureInputs {
 	const inputs: TranscriptCaptureInputs = { text, role: span.role };
@@ -119,27 +109,22 @@ export function transcriptCaptureInputs(span: TranscriptSourceSpan, text: string
 	if (span.origin !== undefined) inputs.origin = span.origin;
 	return inputs;
 }
-
 /** Whether `text` with `span`'s metadata is exactly the source `ref` names: the one identity verifier. */
 export function isCurrentCaptureIdentity(ref: TranscriptSourceRef, span: TranscriptSourceSpan, text: string): boolean {
 	return transcriptCaptureIdentity(transcriptCaptureInputs(span, text)) === ref.digest;
 }
-
 /** Opaque handle the model passes back to open a source: `tx:<sessionId>:<entryId>:<part>:<digest>`. */
 export function formatTranscriptSourceHandle(ref: TranscriptSourceRef): string {
 	return [TRANSCRIPT_HANDLE_PREFIX, ref.sessionId, ref.entryId, String(ref.part), ref.digest].join(":");
 }
-
 /** Session key inside a persisted handle. External input must pass parseTranscriptSourceHandle first. */
 export function sessionOfHandle(handle: string): string {
 	return handle.split(":", 2)[1] ?? "";
 }
-
 /** `<entryId>:<part>:<digest>`: a source's identity inside its session (the handle without `tx:<sessionId>:`). */
 export function sourceKeyOfHandle(handle: string): string {
 	return handle.split(":").slice(2).join(":");
 }
-
 /** Both the stored handles and the in-memory references carry the context sessions a summary consulted. */
 export function namesTranscriptSession(
 	node: { readonly sessionId: string; readonly contextRefs: readonly (string | TranscriptSourceRef)[] },
@@ -150,7 +135,6 @@ export function namesTranscriptSession(
 		node.contextRefs.some((ref) => sessions.has(typeof ref === "string" ? sessionOfHandle(ref) : ref.sessionId))
 	);
 }
-
 /**
  * Parse a handle against the CURRENT project. A handle carries no project: possession of a handle can
  * never grant access to another project's history.
@@ -166,10 +150,8 @@ export function parseTranscriptSourceHandle(handle: string, projectId: string): 
 	if (!DIGEST_PATTERN.test(digest)) return undefined;
 	return { projectId, sessionId, entryId, part, digest };
 }
-
 const TRANSCRIPT_NODE_HANDLE_PREFIX = "txn";
 const NODE_HANDLE_HEX_CHARS = 16;
-
 /**
  * Handle of a summary node: `txn:<first 16 hex chars of the node id>`. A node handle names a summary,
  * never a source: it cannot be passed to the source reader, and the summary's cited `tx:` handles are
@@ -178,13 +160,11 @@ const NODE_HANDLE_HEX_CHARS = 16;
 export function formatTranscriptNodeHandle(nodeId: string): string {
 	return `${TRANSCRIPT_NODE_HANDLE_PREFIX}:${nodeId.slice(0, NODE_HANDLE_HEX_CHARS)}`;
 }
-
 /** The 16-hex node-id prefix named by a `txn:` handle, or undefined when `handle` is not one. */
 export function parseTranscriptNodeHandle(handle: string): string | undefined {
 	const match = /^txn:([a-f0-9]{16})$/.exec(handle.trim());
 	return match?.[1];
 }
-
 export function sameTranscriptSource(left: TranscriptSourceRef, right: TranscriptSourceRef): boolean {
 	return (
 		left.projectId === right.projectId &&
@@ -194,27 +174,21 @@ export function sameTranscriptSource(left: TranscriptSourceRef, right: Transcrip
 		left.digest === right.digest
 	);
 }
-
 // ---------------------------------------------------------------------------------------------
 // Capture policy
 // ---------------------------------------------------------------------------------------------
-
 /** The host record carrying the current session's history frontier (and its cleared form). */
 export const TRANSCRIPT_FRONTIER_CUSTOM_TYPE = "transcript_frontier";
-
 /** Marker that identifies recall pages; a message containing it is generated memory, not history. */
 export const TRANSCRIPT_RECALL_PAGE_MARKER = "<memory_context";
-
 /**
  * Tool-result `details` key set to `true` on every history read result (the root `memory` history actions and
  * the worker `memory_read`). Such a result is recalled evidence, never captured again as history, so the
  * system never indexes or summarizes its own recall. The canonical session log keeps it unchanged.
  */
 export const TRANSCRIPT_RECALL_RESULT_MARKER = RECALLED_HISTORY_DETAIL_KEY;
-
 /** The typed policy refusal every history reader, zoom, lookup and status gives while memory retrieval is disabled. */
 export const MEMORY_RETRIEVAL_DISABLED_REASON = "Memory retrieval is disabled by policy.";
-
 /** Reasons a source is not available as captured history. */
 export type TranscriptUncapturedReason =
 	| "secret_like"
@@ -230,14 +204,11 @@ export type TranscriptUncapturedReason =
 	| "missing_entry_id"
 	| "malformed_line"
 	| "duplicate_entry_id";
-
 /** Maximum UTF-8 bytes of one captured part. Larger content becomes further parts. */
 export const TRANSCRIPT_PART_MAX_BYTES = 4_096;
-
 // ---------------------------------------------------------------------------------------------
 // UTF-8 accounting
 // ---------------------------------------------------------------------------------------------
-
 /**
  * Split `text` into consecutive chunks of at most `maxBytes` UTF-8 bytes each, never splitting a code
  * point. Concatenating the chunks reconstructs `text` exactly.
@@ -264,11 +235,9 @@ export function splitUtf8(text: string, maxBytes: number, checkpoint?: () => voi
 	if (start < text.length) chunks.push(text.slice(start));
 	return chunks;
 }
-
 // ---------------------------------------------------------------------------------------------
 // Typed read results
 // ---------------------------------------------------------------------------------------------
-
 export type TranscriptReadUnavailableStatus =
 	| "not_found"
 	| "expired"
@@ -277,7 +246,6 @@ export type TranscriptReadUnavailableStatus =
 	| "pending"
 	| "stale_snapshot"
 	| "unavailable";
-
 export interface TranscriptReadUnavailable {
 	status: TranscriptReadUnavailableStatus;
 	reason: string;
@@ -288,14 +256,12 @@ export interface TranscriptReadUnavailable {
 	 */
 	currentRef?: TranscriptSourceRef;
 }
-
 /** One search hit: a cited source span plus a bounded display snippet of that span. */
 export interface TranscriptSearchHit {
 	span: TranscriptSourceSpan;
 	score: number;
 	snippet: string;
 }
-
 /**
  * Accounting of what history the index covers and what it did not, with reasons. Sessions are counted
  * by identity: `sessionsEligible` are this project's sessions whose header identifies them, and each is
@@ -325,7 +291,6 @@ export interface TranscriptCoverage {
 	/** When a source that had failed to read or ingest last became readable again. */
 	lastRecoveryAt?: string;
 }
-
 export interface TranscriptSearchRequest extends MemoryReadLifetime {
 	query: string;
 	maxResults: number;
@@ -337,7 +302,6 @@ export interface TranscriptSearchRequest extends MemoryReadLifetime {
 	deadlineAt?: number;
 	signal?: AbortSignal;
 }
-
 export type TranscriptSearchResult =
 	| {
 			status: "ok";
@@ -346,7 +310,6 @@ export type TranscriptSearchResult =
 			observation: TranscriptIndexObservation;
 	  }
 	| TranscriptReadUnavailable;
-
 export interface TranscriptSourcePageRequest extends MemoryReadLifetime {
 	ref: TranscriptSourceRef;
 	/** UTF-8 byte offset into the part text. Default 0. */
@@ -356,7 +319,6 @@ export interface TranscriptSourcePageRequest extends MemoryReadLifetime {
 	deadlineAt?: number;
 	signal?: AbortSignal;
 }
-
 export interface TranscriptSourcePage {
 	status: "ok";
 	observation: TranscriptIndexObservation;
@@ -368,9 +330,7 @@ export interface TranscriptSourcePage {
 	/** Handle of the next part of the same entry, when the entry continues. */
 	nextPartHandle?: string;
 }
-
 export type TranscriptSourcePageResult = TranscriptSourcePage | TranscriptReadUnavailable;
-
 /** One indexed session as the hierarchy sees it: its selected lineage, in ancestry order. */
 export interface TranscriptSessionSummary {
 	sessionId: string;
@@ -381,10 +341,8 @@ export interface TranscriptSessionSummary {
 	/** Digest over the selected lineage's span refs in order; changes whenever the lineage changes. */
 	lineageDigest: string;
 }
-
 /** Bound of one explicit (foreground) history operation, a tool call: one second. */
 export const TRANSCRIPT_FOREGROUND_READ_MS = 1_000;
-
 export interface TranscriptLineageSpansRequest extends MemoryReadLifetime {
 	sessionId: string;
 	/** Zero-based position on the selected lineage to start from. */
@@ -402,7 +360,6 @@ export interface TranscriptLineageSpansRequest extends MemoryReadLifetime {
 	deadlineAt?: number;
 	signal?: AbortSignal;
 }
-
 export type TranscriptLineageSpansResult =
 	| {
 			status: "ok";
@@ -416,15 +373,12 @@ export type TranscriptLineageSpansResult =
 			observation: TranscriptIndexObservation;
 	  }
 	| TranscriptReadUnavailable;
-
 // ---------------------------------------------------------------------------------------------
 // Lineage range verification (bounded dependency validation)
 // ---------------------------------------------------------------------------------------------
-
 const LINEAGE_TERM_TAG = "pi-transcript-lineage-term-v1";
 /** Lineage range digests are sums of terms modulo 2^128. */
 export const TRANSCRIPT_LINEAGE_DIGEST_MODULUS = 1n << 128n;
-
 /**
  * The term one source part contributes at one selected-lineage position: a domain-separated SHA-256 of the
  * position and the part's handle, truncated to 128 bits. Binding the position makes order and shifts count.
@@ -433,7 +387,6 @@ export function transcriptLineageTerm(position: number, ref: TranscriptSourceRef
 	const hex = domainSha256(LINEAGE_TERM_TAG, String(position), formatTranscriptSourceHandle(ref)).slice(0, 32);
 	return BigInt(`0x${hex}`);
 }
-
 /** A sum of lineage terms as the fixed-width hex digest both sides compare. */
 export function formatTranscriptLineageDigest(sum: bigint): string {
 	const reduced =
@@ -441,7 +394,6 @@ export function formatTranscriptLineageDigest(sum: bigint): string {
 		TRANSCRIPT_LINEAGE_DIGEST_MODULUS;
 	return reduced.toString(16).padStart(32, "0");
 }
-
 /**
  * Digest of these exact parts at consecutive selected-lineage positions from `fromIndex`. The index answers the
  * same digest for any range in O(1) from prefix sums of the same terms, so a node's whole dependency range is
@@ -465,17 +417,14 @@ export function transcriptLineageRangeDigest(fromIndex: number, refs: readonly T
 	for (const [offset, ref] of refs.entries()) sum += transcriptLineageTerm(fromIndex + offset, ref);
 	return formatTranscriptLineageDigest(sum);
 }
-
 /** Most range checks one {@link TranscriptLineageReader.verifyLineageRanges} request carries; more is `unavailable`. */
 export const TRANSCRIPT_LINEAGE_MAX_RANGE_CHECKS = 256;
-
 /**
  * The retryable tail of every summary-read refusal caused by a change during the read (store revision, revocation,
  * generation or retrieval policy). The shared retry policy's `changedInFlight` class matches on "changed while";
  * each refusal names its own subject in front of it.
  */
 export const TRANSCRIPT_SUMMARY_CHANGED_IN_FLIGHT = "changed while the summary read was in flight; retry the read";
-
 /** One range of a session's selected lineage that must hold exactly the parts whose digest is `digest`. */
 export interface TranscriptLineageRangeCheck {
 	sessionId: string;
@@ -484,14 +433,12 @@ export interface TranscriptLineageRangeCheck {
 	/** {@link transcriptLineageRangeDigest} of the expected parts. */
 	digest: string;
 }
-
 /**
  * `live`: the range holds exactly the expected parts; `moved`: it does not, or the lineage is shorter than the
  * range; `session_gone`: the session is not in this project's history (a lineage page answers `not_found`). A
  * catalogued session that is not indexed now makes the whole request `unavailable`, never `session_gone`.
  */
 export type TranscriptLineageRangeVerdict = "live" | "moved" | "session_gone";
-
 export interface TranscriptLineageVerifyRequest extends MemoryReadLifetime {
 	checks: readonly TranscriptLineageRangeCheck[];
 	/** As {@link TranscriptLineageSpansRequest.priority}. */
@@ -500,12 +447,10 @@ export interface TranscriptLineageVerifyRequest extends MemoryReadLifetime {
 	deadlineAt?: number;
 	signal?: AbortSignal;
 }
-
 /** One verdict per check, in request order. */
 export type TranscriptLineageVerifyResult =
 	| { status: "ok"; verdicts: TranscriptLineageRangeVerdict[]; observation: TranscriptIndexObservation }
 	| TranscriptReadUnavailable;
-
 /**
  * What one lineage or verify answer depended on, as the index had applied it when it answered. Delivery judges it
  * after the read's last await with {@link TranscriptLineageReader.observationCurrent}, synchronously.
@@ -536,7 +481,6 @@ export interface TranscriptIndexObservation {
 		captureRevision?: number;
 	}[];
 }
-
 /**
  * `current`: nothing the observation depended on has changed. `changed`: a session it depended on changed, or has a
  * notified change the index has not applied yet (retryable; `reason` names the subject). `unavailable`: the backend
@@ -546,14 +490,12 @@ export type TranscriptObservationVerdict =
 	| { status: "current" }
 	| { status: "changed"; reason: string }
 	| TranscriptReadUnavailable;
-
 /** Which sessions changed in the index; consumers re-read what they need. */
 export interface TranscriptIndexChangeEvent {
 	sessionIds: readonly string[];
 	/** Sessions whose earlier captured spans may have changed (rewrite, shrink, lineage switch). */
 	invalidatedSessionIds: readonly string[];
 }
-
 /** Exact read-only access to captured history. One backend serves search, source and expansion. */
 export interface TranscriptSourceReader {
 	search(request: TranscriptSearchRequest): Promise<TranscriptSearchResult>;
@@ -562,7 +504,6 @@ export interface TranscriptSourceReader {
 	/** Judge source evidence against the backend's currently notified and indexed state, without I/O. */
 	observationCurrent(observation: TranscriptIndexObservation): TranscriptObservationVerdict;
 }
-
 /** The reader surface the summary hierarchy needs in addition to search and source reads. */
 export interface TranscriptLineageReader extends TranscriptSourceReader {
 	/**
@@ -586,7 +527,6 @@ export interface TranscriptLineageReader extends TranscriptSourceReader {
 	 */
 	start(): void;
 }
-
 /** Page `text` from a UTF-8 byte cursor without splitting a code point. */
 export function pageUtf8(
 	text: string,
@@ -602,11 +542,9 @@ export function pageUtf8(
 	const page = buffer.subarray(start, end).toString("utf8");
 	return end < buffer.length ? { text: page, cursor: start, nextCursor: end } : { text: page, cursor: start };
 }
-
 // ---------------------------------------------------------------------------------------------
 // Summary jobs (one owner of every transition)
 // ---------------------------------------------------------------------------------------------
-
 export type TranscriptSummaryJobState =
 	| "queued"
 	| "running"
@@ -615,7 +553,6 @@ export type TranscriptSummaryJobState =
 	| "failed"
 	| "cancelled"
 	| "stale";
-
 const SUMMARY_JOB_TRANSITIONS: Readonly<Record<TranscriptSummaryJobState, readonly TranscriptSummaryJobState[]>> = {
 	// `failed`: dispatch ends a queued job whose attempt budget is already spent (`attempts_exhausted`) without claiming it.
 	queued: ["running", "failed", "cancelled", "stale"],
@@ -626,15 +563,12 @@ const SUMMARY_JOB_TRANSITIONS: Readonly<Record<TranscriptSummaryJobState, readon
 	cancelled: [],
 	stale: [],
 };
-
 export function canTransitionSummaryJob(from: TranscriptSummaryJobState, to: TranscriptSummaryJobState): boolean {
 	return SUMMARY_JOB_TRANSITIONS[from].includes(to);
 }
-
 export function isTerminalSummaryJobState(state: TranscriptSummaryJobState): boolean {
 	return SUMMARY_JOB_TRANSITIONS[state].length === 0;
 }
-
 /** Initial UTF-8 target for one summary body; typed handles/coverage metadata are stored outside it. */
 export const TRANSCRIPT_SUMMARY_TARGET_BYTES = 512;
 /** Hard ceiling for an accepted summary body. Overlong replies fail; they are never clipped into acceptance. */

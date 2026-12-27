@@ -47,29 +47,21 @@ export interface PlanNodeDemand {
 	readonly prefixFingerprint?: string;
 	readonly routeHint?: string;
 }
-
 /** The record version this build writes. Version 2 adds optional fields (step doubts, authority and text digest, join criteria, the fan-out marker); version 3 adds the input each version was stated for (`origins`). Version 4 admits longer inline step intents. Earlier builds keep newer versions as unsupported. */
 export const PLAN_RECORD_VERSION = 4 as const;
-
 /** Record versions this build decodes field by field. */
 export const PLAN_DECODABLE_VERSIONS = [1, 2, 3, 4] as const;
-
 /** Kinds the harness settles without a worker; reduce and verify run a worker task, merge lands worktrees in code. */
 export const CODE_SETTLED_JOIN_KINDS: readonly PlanJoinKind[] = ["collect", "race", "vote", "merge"];
-
 export function isCodeSettledJoin(kind: PlanNodeKind): boolean {
 	return (CODE_SETTLED_JOIN_KINDS as readonly PlanNodeKind[]).includes(kind);
 }
-
 export const PLAN_STATUSES = ["active", "settled", "cancelled", "paused"] as const;
 export type PlanStatus = (typeof PLAN_STATUSES)[number];
-
 export const PLAN_HOLD_REASONS = ["replan", "owner", "root"] as const;
 export type PlanHoldReason = (typeof PLAN_HOLD_REASONS)[number];
-
 export const PLAN_CLOSE_STATUSES = ["settled", "cancelled"] as const;
 export type PlanCloseStatus = (typeof PLAN_CLOSE_STATUSES)[number];
-
 /** Section 2.5 bounds: every one is a code fact checked before a plan version is recorded. */
 export const PLAN_LIMITS = {
 	nodes: 40,
@@ -107,23 +99,19 @@ export const PLAN_LIMITS = {
 	/** A fan-out member's task text in the plan record; the full text is kept beside the record by digest. */
 	fanoutIntentChars: 600,
 } as const;
-
 /** The land step a merge gives one member: its id is the merge's id, the member's id and the fixed `-land-` infix, bounded by the id limit. A step by this id, after the merge and reading only the member, is that land step (`landStepOf`). A merge reserves these ids: a user step may not take one (`plan-merge.ts`, `reservedLandIdProblems`). */
 export function mergeLandNodeId(mergeId: string, member: string): string {
 	return `${mergeId}-land-${member}`.slice(0, PLAN_LIMITS.idChars);
 }
-
 /** Whether `node` is the land step a merge (`merge`) made for `member`: the reserved id, after the merge. */
 export function planNodeIsLandStepOf(merge: PlanNodeSpec, member: string, node: PlanNodeSpec): boolean {
 	return node.kind === "work" && node.id === mergeLandNodeId(merge.id, member) && merge.after.includes(node.id);
 }
-
 /** The land step a merge made for one member, when the plan holds it. */
 export function landStepOf(record: PlanRecord, mergeId: string, member: string): PlanNodeSpec | undefined {
 	const merge = record.nodes.find((node) => node.id === mergeId);
 	return merge ? record.nodes.find((node) => planNodeIsLandStepOf(merge, member, node)) : undefined;
 }
-
 export interface PlanJoinSpec {
 	/** Node ids joined (2..24); always the node's `inputs`, so every member is a predecessor. */
 	readonly members: readonly string[];
@@ -134,7 +122,6 @@ export interface PlanJoinSpec {
 	/** vote: the rubric every candidate is judged on, one criterion each (`PLAN_LIMITS.criteria` at most). */
 	readonly criteria?: readonly string[];
 }
-
 /** A fan-out member's per-worker authority, typed as the `delegate` start schema types each field (`tools/delegate.ts` and `tools/delegate-events.ts`), so a member starts with exactly the grant its arm was given. */
 export interface PlanNodeAuthority {
 	readonly model?: { readonly provider: string; readonly modelId: string };
@@ -151,7 +138,6 @@ export interface PlanNodeAuthority {
 	/** The `parallelWork.independentOf` lanes a fan-out member declares. */
 	readonly independentOf?: readonly string[];
 }
-
 /** The fan-out marker of a plan record written by `delegate` slices or race (one layer, no planner). */
 export interface PlanFanout {
 	/** "fo-" plus 8 hex digits: the group id the `delegate` tool result and its status report name. */
@@ -159,7 +145,6 @@ export interface PlanFanout {
 	readonly kind: "slices" | "race";
 	readonly toolCallId: string;
 }
-
 export interface PlanNodeSpec {
 	readonly id: string;
 	readonly kind: PlanNodeKind;
@@ -186,13 +171,11 @@ export interface PlanNodeSpec {
 	/** Fan-out members only: sha256 hex of the member's full task text, kept beside the record by this digest. */
 	readonly textDigest?: string;
 }
-
 export interface PlanSubgraphOf {
 	readonly parentPlanId: string;
 	readonly parentNodeId: string;
 	readonly delegationObjectiveId: string;
 }
-
 export interface PlanRecord {
 	readonly v: typeof PLAN_RECORD_VERSION;
 	/** "pl-" plus 8 hex of sha256(sessionId, toolCallId). */
@@ -220,13 +203,11 @@ export interface PlanRecord {
 	/** The input each version a step still names was stated for (`planVersionOrigins`): a step's attempts serve it (its spend window, where its receipt is delivered), however much later the step is released. */
 	readonly origins?: readonly PlanVersionOrigin[];
 }
-
 /** The input one plan version was stated for: the receipt origin of the plan call that stated it, or, for a host revision, that of the step the revision serves. */
 export interface PlanVersionOrigin {
 	readonly version: number;
 	readonly origin: WorkerReceiptOrigin;
 }
-
 /** The origins a record of `version` keeps: `origin` for `version` itself, and of `prior` only the versions a node of `nodes` still names (`since`), so the list never outgrows the steps. */
 export function planVersionOrigins(
 	prior: readonly PlanVersionOrigin[] | undefined,
@@ -238,7 +219,6 @@ export function planVersionOrigins(
 	const kept = (prior ?? []).filter((entry) => entry.version !== version && named.has(entry.version));
 	return origin && named.has(version) ? [...kept, { version, origin }] : kept;
 }
-
 /** The input a step serves: the origin of the version that last stated it. Undefined for a version an earlier build recorded (before version 3), whose step takes the transcript leaf it is released at. */
 export function planNodeOrigin(
 	record: Pick<PlanRecord, "origins">,
@@ -246,7 +226,6 @@ export function planNodeOrigin(
 ): WorkerReceiptOrigin | undefined {
 	return record.origins?.find((entry) => entry.version === node.since)?.origin;
 }
-
 /** A record this build keeps by identity only, never refuses and never executes: one a newer build wrote (its version is not one this build decodes), or the identity an older build wrote in place of a record it could not decode when it compacted the session ({@link isPlanLostToOlderBuild}). */
 export interface PlanFromNewerBuild {
 	readonly v: number;
@@ -254,32 +233,25 @@ export interface PlanFromNewerBuild {
 	readonly version: number;
 	readonly unsupported: true;
 }
-
 export type StoredPlanRecord = PlanRecord | PlanFromNewerBuild;
-
 export function isPlanFromNewerBuild(record: StoredPlanRecord | undefined): record is PlanFromNewerBuild {
 	return record !== undefined && "unsupported" in record;
 }
-
 /** An identity-only record of a version this build decodes: an older build, which read the plan as one from a newer build, compacted the session and wrote its identity in place of the record, so what the plan said is gone and no build will run it. It is history, never an open plan. */
 export function isPlanLostToOlderBuild(record: StoredPlanRecord | undefined): record is PlanFromNewerBuild {
 	return isPlanFromNewerBuild(record) && (PLAN_DECODABLE_VERSIONS as readonly number[]).includes(record.v);
 }
-
 /** A plan a newer build wrote and this build keeps by its identity: not lost, since its record and its events are carried verbatim beside each snapshot this build writes (`plan-carry.ts`). */
 export function isPlanCarried(record: StoredPlanRecord | undefined): record is PlanFromNewerBuild {
 	return isPlanFromNewerBuild(record) && !isPlanLostToOlderBuild(record);
 }
-
 /** The fleet and journal idempotency key of one step's spec version: one release per version. */
 export function planReleaseKey(planId: string, nodeId: string, version: number): string {
 	return `plan:${planId}:${nodeId}:v${version}`;
 }
-
 export function nextPlanJoinNumber(node: PlanNodeRuntime | undefined): number {
 	return (node?.join?.n ?? 0) + 1;
 }
-
 /** The binding of a node's spec version to the orchestration task that runs it. */
 export interface PlanNodeRelease {
 	readonly version: number;
@@ -289,7 +261,6 @@ export interface PlanNodeRelease {
 	readonly exit: string;
 	readonly releasedAt: string;
 }
-
 export interface PlanNodeSettlement {
 	readonly outcomeId: string;
 	readonly generation: number;
@@ -297,14 +268,12 @@ export interface PlanNodeSettlement {
 	/** The stakes the step's own worker result read at its settlement; absent in a record written before stakes were kept. */
 	readonly stakes?: ProofStakesLevel;
 }
-
 export interface PlanNodeHold {
 	readonly reason: PlanHoldReason;
 	readonly detail: string;
 	readonly generation: number;
 	readonly heldAt: string;
 }
-
 export interface PlanJoinSettlement {
 	readonly outcome: StoredOutcome;
 	/** `plan/<planId>/<nodeId>.json` under the session bundle. */
@@ -314,7 +283,6 @@ export interface PlanJoinSettlement {
 	/** The highest stakes its members (and a reduce or verify step's own worker) recorded; absent in a record written before. */
 	readonly stakes?: ProofStakesLevel;
 }
-
 /** Durable per-node facts the runtime cannot express on its own; the node's state is derived from them. */
 export interface PlanNodeRuntime {
 	readonly since: number;
@@ -323,27 +291,23 @@ export interface PlanNodeRuntime {
 	readonly held?: PlanNodeHold;
 	readonly join?: PlanJoinSettlement;
 }
-
 /** A task released for a spec the plan no longer runs; kept so its terminal still routes to the executor. */
 export interface PlanRetiredTask {
 	readonly nodeId: string;
 	readonly taskId: string;
 	readonly reason: "superseded" | "removed" | "cancelled";
 }
-
 export interface PlanClosure {
 	readonly status: PlanCloseStatus;
 	readonly reason: string;
 	readonly closedAt: string;
 }
-
 export interface PlanRuntimeState {
 	readonly record: StoredPlanRecord;
 	readonly nodes: Readonly<Record<string, PlanNodeRuntime>>;
 	readonly retired: readonly PlanRetiredTask[];
 	readonly closed?: PlanClosure;
 }
-
 /** Every task a plan released: for its current steps and for the ones a revision replaced (each a chain's first task). */
 export function planReleasedTaskIds(plan: Pick<PlanRuntimeState, "nodes" | "retired">): string[] {
 	return [
@@ -351,7 +315,6 @@ export function planReleasedTaskIds(plan: Pick<PlanRuntimeState, "nodes" | "reti
 		...plan.retired.map((entry) => entry.taskId),
 	];
 }
-
 export type PlanNodeState =
 	| "planned"
 	| "ready"
@@ -361,24 +324,19 @@ export type PlanNodeState =
 	| "held"
 	| "superseded"
 	| "cancelled";
-
 /** Deterministic plan identity: a replayed tool call rebuilds the same plan and its record replays inertly. */
 export function derivePlanId(sessionId: string, toolCallId: string): string {
 	return `pl-${domainSha256(sessionId, toolCallId).slice(0, 8)}`;
 }
-
 export function planNodeEdges(node: Pick<PlanNodeSpec, "inputs" | "after">): readonly string[] {
 	return [...new Set([...node.inputs, ...node.after])];
 }
-
 export function planRecordBytes(record: PlanRecord): number {
 	return Buffer.byteLength(JSON.stringify(record), "utf8");
 }
-
 export type PlanOrder =
 	| { readonly acyclic: true; readonly order: readonly string[]; readonly levels: ReadonlyMap<string, number> }
 	| { readonly acyclic: false; readonly cycle: readonly string[] };
-
 /** Kahn's sort over `inputs` and `after`, stable in the given order. `levels` is each node's longest-path layer from a source (0-based), which bounds both depth and the width of one ready layer. Edges to unknown ids are ignored here; F1 refuses them. */
 export function planTopologicalOrder(nodes: readonly Pick<PlanNodeSpec, "id" | "inputs" | "after">[]): PlanOrder {
 	const known = new Set(nodes.map((node) => node.id));
@@ -405,7 +363,6 @@ export function planTopologicalOrder(nodes: readonly Pick<PlanNodeSpec, "id" | "
 	const placed = new Set(order);
 	return { acyclic: false, cycle: nodes.filter((node) => !placed.has(node.id)).map((node) => node.id) };
 }
-
 /** Nodes on a longest path of the plan: they are released first. */
 export function planCriticalPath(record: PlanRecord): ReadonlySet<string> {
 	const order = planTopologicalOrder(record.nodes);
@@ -430,26 +387,21 @@ export function planCriticalPath(record: PlanRecord): ReadonlySet<string> {
 	for (let id = start; id !== undefined && !path.has(id); id = next.get(id)) path.add(id);
 	return path;
 }
-
 /** Windows names an absolute directory by its drive, with either separator, and compares names without case. */
 const WINDOWS_PATHS = process.platform === "win32";
-
 function scopeSegments(path: string): string[] {
 	return path
 		.replaceAll("\\", "/")
 		.split("/")
 		.filter((segment) => segment.length > 0 && segment !== ".");
 }
-
 function sameSegment(left: string, right: string): boolean {
 	return WINDOWS_PATHS ? left.toLowerCase() === right.toLowerCase() : left === right;
 }
-
 /** Whether a normalized write scope is an absolute directory outside the session directory. */
 export function planScopeOutsideSession(scope: string): boolean {
 	return WINDOWS_PATHS ? /^[A-Za-z]:\//.test(scope) : scope.startsWith("/");
 }
-
 /** Normalizes one write scope (forward slashes, no leading `./`, no trailing `/`). A relative path stays inside the session directory. An absolute path inside it takes its relative form, so both spellings of one file are one scope (F9); any other absolute path is a directory the step was given outside it, which F11 still refuses when the session's workers may not write there. The session directory itself, `..`, `~`, and backslashes or drive prefixes outside a Windows absolute path are refused. */
 export function normalizePlanWriteScope(scope: string, maxChars: number, sessionCwd: string): string | undefined {
 	const trimmed = scope.trim();
@@ -473,7 +425,6 @@ export function normalizePlanWriteScope(scope: string, maxChars: number, session
 	}
 	return WINDOWS_PATHS ? segments.join("/") : `/${segments.join("/")}`;
 }
-
 /** The first path two write scopes share, or undefined when they share none: equal paths, or one folder holding the other. The path returned is the more specific of the two, the file or folder both steps may change. */
 export function writeScopesOverlap(a: readonly string[], b: readonly string[]): string | undefined {
 	for (const left of a) {
@@ -484,16 +435,13 @@ export function writeScopesOverlap(a: readonly string[], b: readonly string[]): 
 	}
 	return undefined;
 }
-
 export type PlanFact = "F1" | "F2" | "F3" | "F4" | "F5" | "F6" | "F7" | "F8" | "F9";
-
 export interface PlanFactProblem {
 	readonly fact: PlanFact;
 	readonly nodeId?: string;
 	/** One plain-words fix. */
 	readonly fix: string;
 }
-
 export interface PlanFactContext {
 	/** The version the checked nodes will be recorded at. */
 	readonly version: number;
@@ -509,7 +457,6 @@ export interface PlanFactContext {
 	/** The session directory relative write scopes are under (F5). */
 	readonly sessionCwd: string;
 }
-
 export interface PlanFactsAccepted {
 	readonly ok: true;
 	/** The nodes in topological order. */
@@ -518,9 +465,7 @@ export interface PlanFactsAccepted {
 	readonly depth: number;
 	readonly width: number;
 }
-
 export type PlanFactsResult = PlanFactsAccepted | { readonly ok: false; readonly problems: readonly PlanFactProblem[] };
-
 function checkIds(nodes: readonly PlanNodeSpec[], final: string, problems: PlanFactProblem[]): void {
 	const seen = new Set<string>();
 	for (const node of nodes) {
@@ -538,7 +483,6 @@ function checkIds(nodes: readonly PlanNodeSpec[], final: string, problems: PlanF
 	}
 	if (!seen.has(final)) problems.push({ fact: "F1", fix: `final names unknown step "${final}"` });
 }
-
 function checkNodeBounds(node: PlanNodeSpec, problems: PlanFactProblem[]): void {
 	const over = (what: string, limit: number) =>
 		problems.push({ fact: "F3", nodeId: node.id, fix: `step "${node.id}": keep ${what} within ${limit}` });
@@ -560,7 +504,6 @@ function checkNodeBounds(node: PlanNodeSpec, problems: PlanFactProblem[]): void 
 		});
 	}
 }
-
 function checkJoinShape(node: PlanNodeSpec, nodes: readonly PlanNodeSpec[], problems: PlanFactProblem[]): void {
 	const join = node.join;
 	if (node.kind === "work") {
@@ -647,7 +590,6 @@ function checkJoinShape(node: PlanNodeSpec, nodes: readonly PlanNodeSpec[], prob
 		}
 	}
 }
-
 function checkScopes(node: PlanNodeSpec, maxChars: number, sessionCwd: string, problems: PlanFactProblem[]): void {
 	for (const scope of node.writeScope) {
 		if (normalizePlanWriteScope(scope, maxChars, sessionCwd) !== scope) {
@@ -659,11 +601,9 @@ function checkScopes(node: PlanNodeSpec, maxChars: number, sessionCwd: string, p
 		}
 	}
 }
-
 function requiredSlots(nodes: readonly PlanNodeSpec[]): number {
 	return nodes.length + nodes.filter((node) => node.kind === "verify").length;
 }
-
 /** Potential review subjects before joins select their winners. Ordering and input edges never confer coverage. */
 export function plannedReviewSubjects(
 	members: readonly string[],
@@ -685,7 +625,6 @@ export function plannedReviewSubjects(
 	for (const member of members) visit(member);
 	return leaves;
 }
-
 function checkVerifyDispatchBudget(
 	node: PlanNodeSpec,
 	nodesById: ReadonlyMap<string, PlanNodeSpec>,
@@ -713,7 +652,6 @@ function checkVerifyDispatchBudget(
 		});
 	}
 }
-
 /** Checks code facts F1-F7 over one plan version's nodes. Every failed refusing fact is listed at once; nothing is recorded on a refusal. F7 refuses an unknown requirement id and moves open requirements no node cites to the root. */
 export function checkPlanFacts(
 	title: string,
@@ -799,7 +737,6 @@ export function checkPlanFacts(
 		width,
 	};
 }
-
 /** Pairs of nodes that can run at the same time: no path leads from one to the other. */
 export function concurrentPlanPairs(
 	nodes: readonly PlanNodeSpec[],
@@ -814,14 +751,12 @@ export function concurrentPlanPairs(
 	}
 	return pairs;
 }
-
 /** The plan's effective status: a closure wins over the recorded status. */
 export function effectivePlanStatus(plan: PlanRuntimeState): PlanStatus | "unsupported" | "lost" {
 	if (isPlanLostToOlderBuild(plan.record)) return "lost";
 	if (isPlanFromNewerBuild(plan.record)) return "unsupported";
 	return plan.closed?.status ?? plan.record.status;
 }
-
 /** F10: edges the goal's own requirement dependencies imply. When node B cites a requirement that depends on a requirement node A cites, B runs after A; the edge is added by code and stated in the tool result. A resulting cycle is refused by F2. */
 export function goalDependencyEdges(
 	nodes: readonly PlanNodeSpec[],

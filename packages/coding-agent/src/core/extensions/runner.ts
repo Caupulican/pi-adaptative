@@ -316,7 +316,10 @@ export class ExtensionRunner {
 		this.runtime.getExternalResourceRoots = actions.getExternalResourceRoots;
 		this.runtime.getEffectiveResourceProfile = actions.getEffectiveResourceProfile;
 		this.runtime.registerMemoryProvider = actions.registerMemoryProvider;
+		this.runtime.unregisterMemoryProvider = actions.unregisterMemoryProvider ?? (() => {});
 		this.runtime.registerContextMemoryProvider = actions.registerContextMemoryProvider;
+		this.runtime.unregisterContextMemoryProvider = actions.unregisterContextMemoryProvider ?? (() => {});
+		this.runtime.getExtensionDenial = this.getLazyExtensionDenial;
 		this.runtime.reportSpawnedUsage = actions.reportSpawnedUsage;
 		this.runtime.reportManagedLane = actions.reportManagedLane;
 		this.runtime.getHandoffPersonaGuidance = actions.getHandoffPersonaGuidance;

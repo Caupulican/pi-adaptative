@@ -98,7 +98,6 @@ type SymbolKey =
 	| "<"
 	| ">"
 	| "?";
-
 type SpecialKey =
 	| "escape"
 	| "esc"
@@ -130,20 +129,16 @@ type SpecialKey =
 	| "f10"
 	| "f11"
 	| "f12";
-
 type BaseKey = Letter | Digit | SymbolKey | SpecialKey;
 type ModifierName = "ctrl" | "shift" | "alt" | "super";
-
 type ModifiedKeyId<Key extends string, RemainingModifiers extends ModifierName = ModifierName> = {
 	[M in RemainingModifiers]: `${M}+${Key}` | `${M}+${ModifiedKeyId<Key, Exclude<RemainingModifiers, M>>}`;
 }[RemainingModifiers];
-
 /**
  * Union type of all valid key identifiers.
  * Provides autocomplete and catches typos at compile time.
  */
 export type KeyId = BaseKey | ModifiedKeyId<BaseKey>;
-
 /**
  * Helper object for creating typed key identifiers with autocomplete.
  *
@@ -185,7 +180,6 @@ export const Key = {
 	f10: "f10" as const,
 	f11: "f11" as const,
 	f12: "f12" as const,
-
 	// Symbol keys
 	backtick: "`" as const,
 	hyphen: "-" as const,
@@ -276,16 +270,13 @@ const SYMBOL_KEYS = new Set([
 	">",
 	"?",
 ]);
-
 const MODIFIERS = {
 	shift: 1,
 	alt: 2,
 	ctrl: 4,
 	super: 8,
 } as const;
-
 const LOCK_MASK = 64 + 128; // Caps Lock + Num Lock
-
 const CODEPOINTS = {
 	escape: 27,
 	tab: 9,
@@ -293,7 +284,6 @@ const CODEPOINTS = {
 	space: 32,
 	backspace: 127,
 } as const;
-
 const FUNCTIONAL_CODEPOINTS = {
 	up: -1,
 	down: -2,
@@ -306,11 +296,9 @@ const FUNCTIONAL_CODEPOINTS = {
 	home: -14,
 	end: -15,
 } as const;
-
 const NAMED_KEYS = new Map<number, string>(
 	Object.entries({ ...CODEPOINTS, ...FUNCTIONAL_CODEPOINTS }).map(([name, code]) => [code, name]),
 );
-
 const KITTY_FUNCTIONAL_KEY_EQUIVALENTS = new Map<number, number>([
 	[57399, 48], // KP_0 -> 0
 	[57400, 49], // KP_1 -> 1
@@ -341,11 +329,9 @@ const KITTY_FUNCTIONAL_KEY_EQUIVALENTS = new Map<number, number>([
 	[57425, FUNCTIONAL_CODEPOINTS.insert],
 	[57426, FUNCTIONAL_CODEPOINTS.delete],
 ]);
-
 function normalizeKittyFunctionalCodepoint(codepoint: number): number {
 	return KITTY_FUNCTIONAL_KEY_EQUIVALENTS.get(codepoint) ?? codepoint;
 }
-
 function normalizeShiftedLetterIdentityCodepoint(codepoint: number, modifier: number): number {
 	const effectiveModifier = modifier & ~LOCK_MASK;
 	if ((effectiveModifier & MODIFIERS.shift) !== 0 && codepoint >= 65 && codepoint <= 90) {
@@ -353,7 +339,6 @@ function normalizeShiftedLetterIdentityCodepoint(codepoint: number, modifier: nu
 	}
 	return codepoint;
 }
-
 const LEGACY_KEY_SEQUENCES = {
 	up: ["\x1b[A", "\x1bOA"],
 	down: ["\x1b[B", "\x1bOB"],
@@ -379,7 +364,6 @@ const LEGACY_KEY_SEQUENCES = {
 	f11: ["\x1b[23~"],
 	f12: ["\x1b[24~"],
 } as const;
-
 const LEGACY_SHIFT_SEQUENCES = {
 	up: ["\x1b[a"],
 	down: ["\x1b[b"],
@@ -393,7 +377,6 @@ const LEGACY_SHIFT_SEQUENCES = {
 	home: ["\x1b[7$"],
 	end: ["\x1b[8$"],
 } as const;
-
 const LEGACY_CTRL_SEQUENCES = {
 	up: ["\x1bOa"],
 	down: ["\x1bOb"],
@@ -407,7 +390,6 @@ const LEGACY_CTRL_SEQUENCES = {
 	home: ["\x1b[7^"],
 	end: ["\x1b[8^"],
 } as const;
-
 const LEGACY_KEYS = new Map<string, { key: string; modifier: number }>();
 for (const [modifier, keys] of [
 	[0, LEGACY_KEY_SEQUENCES],
@@ -419,7 +401,6 @@ for (const [modifier, keys] of [
 		for (const sequence of sequences) LEGACY_KEYS.set(sequence, { key, modifier });
 	}
 }
-
 function legacyKey(data: string) {
 	if (!_kittyProtocolActive) {
 		if (data === "\x1bB") return LEGACY_KEYS.get("\x1bb");
@@ -427,40 +408,32 @@ function legacyKey(data: string) {
 	}
 	return LEGACY_KEYS.get(data);
 }
-
 // =============================================================================
 // Kitty Protocol Parsing
 // =============================================================================
-
 /**
  * Event types from Kitty keyboard protocol (flag 2)
  * 1 = key press, 2 = key repeat, 3 = key release
  */
 export type KeyEventType = "press" | "repeat" | "release";
-
 interface ParsedKey {
 	codepoint: number;
 	baseLayoutKey?: number; // Key in standard PC-101 layout (for non-Latin layouts)
 	modifier: number;
 }
-
 const KITTY_RELEASE = /:3[u~ABCDFH]/;
 const KITTY_REPEAT = /:2[u~ABCDFH]/;
-
 // A pasted string can contain event-like text such as ":3F" inside a MAC address.
 // Terminal re-wraps paste in bracketed markers before delivering it to the TUI.
 function hasKittyEvent(data: string, event: RegExp): boolean {
 	return !data.includes("\x1b[200~") && event.test(data);
 }
-
 export function isKeyRelease(data: string): boolean {
 	return hasKittyEvent(data, KITTY_RELEASE);
 }
-
 export function isKeyRepeat(data: string): boolean {
 	return hasKittyEvent(data, KITTY_REPEAT);
 }
-
 // CSI-u groups: <codepoint>[:<shifted>[:<base>]][;<mod>][:<event>]u.
 // Key identity reads the base layout and printable text reads the shifted key.
 const KITTY_CSI_U_REGEX = /^\x1b\[(\d+)(?::(\d*))?(?::(\d+))?(?:;(\d+))?(?::\d+)?u$/;
@@ -480,7 +453,6 @@ const KITTY_FUNCTIONS: Record<number, number> = {
 	7: FUNCTIONAL_CODEPOINTS.home,
 	8: FUNCTIONAL_CODEPOINTS.end,
 };
-
 function parseKittySequence(data: string): ParsedKey | null {
 	const csi = data.match(KITTY_CSI_U_REGEX);
 	if (csi) {
@@ -490,19 +462,16 @@ function parseKittySequence(data: string): ParsedKey | null {
 			modifier: csi[4] ? parseInt(csi[4], 10) - 1 : 0,
 		};
 	}
-
 	const navigation = data.match(/^\x1b\[1;(\d+)(?::\d+)?([ABCDFH])$/);
 	if (navigation) {
 		return { codepoint: KITTY_NAVIGATION[navigation[2]!]!, modifier: parseInt(navigation[1]!, 10) - 1 };
 	}
-
 	const functional = data.match(/^\x1b\[(\d+)(?:;(\d+))?(?::\d+)?~$/);
 	if (!functional) return null;
 	const codepoint = KITTY_FUNCTIONS[parseInt(functional[1]!, 10)];
 	if (codepoint === undefined) return null;
 	return { codepoint, modifier: functional[2] ? parseInt(functional[2], 10) - 1 : 0 };
 }
-
 function isPrintableKey(code: number): boolean {
 	return (
 		(code >= 97 && code <= 122) ||
@@ -510,7 +479,6 @@ function isPrintableKey(code: number): boolean {
 		(code >= 32 && code <= 126 && SYMBOL_KEYS.has(String.fromCharCode(code)))
 	);
 }
-
 // Recognized keys own their identity on remapped layouts. Use the physical key only for
 // unrecognized characters, e.g. Cyrillic С in the position of Latin c.
 function keyIdentity(codepoint: number, modifier: number, baseLayoutKey?: number): number {
@@ -518,13 +486,11 @@ function keyIdentity(codepoint: number, modifier: number, baseLayoutKey?: number
 	if (baseLayoutKey === undefined || isPrintableKey(identity) || NAMED_KEYS.has(identity)) return identity;
 	return keyIdentity(baseLayoutKey, modifier);
 }
-
 function matchesKittySequence(data: string, expectedCodepoint: number, expectedModifier: number): boolean {
 	const parsed = parseKittySequence(data);
 	if (!parsed || (parsed.modifier & ~LOCK_MASK) !== (expectedModifier & ~LOCK_MASK)) return false;
 	return keyIdentity(parsed.codepoint, parsed.modifier, parsed.baseLayoutKey) === expectedCodepoint;
 }
-
 function parseModifyOtherKeysSequence(data: string): ParsedKey | null {
 	const match = data.match(/^\x1b\[27;(\d+);(\d+)~$/);
 	if (!match) return null;
@@ -532,7 +498,6 @@ function parseModifyOtherKeysSequence(data: string): ParsedKey | null {
 	const codepoint = parseInt(match[2]!, 10);
 	return { codepoint, modifier: modValue - 1 };
 }
-
 /**
  * Match xterm modifyOtherKeys format: CSI 27 ; modifiers ; keycode ~
  * This is used by terminals when Kitty protocol is not enabled.
@@ -543,13 +508,11 @@ function matchesModifyOtherKeys(data: string, expectedKeycode: number, expectedM
 	if (!parsed) return false;
 	return parsed.codepoint === expectedKeycode && parsed.modifier === expectedModifier;
 }
-
 function isWindowsTerminalSession(): boolean {
 	return (
 		Boolean(process.env.WT_SESSION) && !process.env.SSH_CONNECTION && !process.env.SSH_CLIENT && !process.env.SSH_TTY
 	);
 }
-
 /**
  * Raw 0x08 (BS) is ambiguous in legacy terminals.
  *
@@ -564,11 +527,9 @@ function rawBackspaceModifier(data: string): number | undefined {
 	if (data === "\x1b\x7f" || data === "\x1b\b") return MODIFIERS.alt;
 	return data === "\x08" ? (isWindowsTerminalSession() ? MODIFIERS.ctrl : 0) : undefined;
 }
-
 // =============================================================================
 // Generic Key Matching
 // =============================================================================
-
 /**
  * Get the control character for a key.
  * Uses the universal formula: code & 0x1f (mask to lower 5 bits)
@@ -590,7 +551,6 @@ function rawCtrlChar(key: string): string | null {
 	}
 	return null;
 }
-
 function matchesPrintableModifyOtherKeys(data: string, expectedKeycode: number, expectedModifier: number): boolean {
 	if (expectedModifier === 0) return false;
 	const parsed = parseModifyOtherKeysSequence(data);
@@ -600,7 +560,6 @@ function matchesPrintableModifyOtherKeys(data: string, expectedKeycode: number, 
 		normalizeShiftedLetterIdentityCodepoint(expectedKeycode, expectedModifier)
 	);
 }
-
 function formatKeyNameWithModifiers(keyName: string, modifier: number): string | undefined {
 	const mods: string[] = [];
 	const effectiveMod = modifier & ~LOCK_MASK;
@@ -612,7 +571,6 @@ function formatKeyNameWithModifiers(keyName: string, modifier: number): string |
 	if (effectiveMod & MODIFIERS.super) mods.push("super");
 	return mods.length > 0 ? `${mods.join("+")}+${keyName}` : keyName;
 }
-
 function parseKeyId(
 	keyId: string,
 ): { key: string; ctrl: boolean; shift: boolean; alt: boolean; super: boolean } | null {
@@ -627,7 +585,6 @@ function parseKeyId(
 		super: parts.includes("super"),
 	};
 }
-
 /**
  * Match input data against a key identifier string.
  *
@@ -648,14 +605,12 @@ function parseKeyId(
 export function matchesKey(data: string, keyId: KeyId): boolean {
 	const parsed = parseKeyId(keyId);
 	if (!parsed) return false;
-
 	const { key, ctrl, shift, alt, super: superModifier } = parsed;
 	let modifier = 0;
 	if (shift) modifier |= MODIFIERS.shift;
 	if (alt) modifier |= MODIFIERS.alt;
 	if (ctrl) modifier |= MODIFIERS.ctrl;
 	if (superModifier) modifier |= MODIFIERS.super;
-
 	switch (key) {
 		case "escape":
 		case "esc":
@@ -665,7 +620,6 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 				matchesKittySequence(data, CODEPOINTS.escape, 0) ||
 				matchesModifyOtherKeys(data, CODEPOINTS.escape, 0)
 			);
-
 		case "space":
 			if (!_kittyProtocolActive) {
 				if (modifier === MODIFIERS.ctrl && data === "\x00") {
@@ -686,7 +640,6 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 				matchesKittySequence(data, CODEPOINTS.space, modifier) ||
 				matchesModifyOtherKeys(data, CODEPOINTS.space, modifier)
 			);
-
 		case "tab":
 			if (modifier === MODIFIERS.shift) {
 				return (
@@ -702,7 +655,6 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 				matchesKittySequence(data, CODEPOINTS.tab, modifier) ||
 				matchesModifyOtherKeys(data, CODEPOINTS.tab, modifier)
 			);
-
 		case "enter":
 		case "return":
 			if (matchesKittySequence(data, CODEPOINTS.enter, modifier)) return true;
@@ -711,7 +663,6 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 			// Kitty/Ghostty can map Shift+Enter to ESC CR or LF. Legacy ESC CR is Alt+Enter.
 			if (modifier === MODIFIERS.shift) return _kittyProtocolActive && (data === "\x1b\r" || data === "\n");
 			return modifier === MODIFIERS.alt && !_kittyProtocolActive && data === "\x1b\r";
-
 		case "backspace":
 			if (rawBackspaceModifier(data) === modifier) return true;
 			return (
@@ -719,7 +670,6 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 				matchesModifyOtherKeys(data, CODEPOINTS.backspace, modifier)
 			);
 	}
-
 	if (key.length > 1) {
 		const name = key === "pageup" ? "pageUp" : key === "pagedown" ? "pageDown" : key;
 		const legacy = legacyKey(data);
@@ -729,25 +679,21 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 			matchesKittySequence(data, FUNCTIONAL_CODEPOINTS[name as keyof typeof FUNCTIONAL_CODEPOINTS], modifier)
 		);
 	}
-
 	// Handle single letter/digit keys and symbols
 	if (isPrintableKey(key.charCodeAt(0))) {
 		const codepoint = key.charCodeAt(0);
 		const rawCtrl = rawCtrlChar(key);
 		const isLetter = key >= "a" && key <= "z";
-
 		if (modifier === MODIFIERS.ctrl + MODIFIERS.alt && !_kittyProtocolActive && rawCtrl) {
 			// Legacy: ctrl+alt+key is ESC followed by the control character.
 			// If that legacy form does not match, continue so CSI-u and
 			// modifyOtherKeys sequences from tmux can still be recognized.
 			if (data === `\x1b${rawCtrl}`) return true;
 		}
-
 		if (modifier === MODIFIERS.alt && !_kittyProtocolActive) {
 			// Legacy: alt+printable key is ESC followed by the key
 			if (data === `\x1b${key}`) return true;
 		}
-
 		if (modifier === MODIFIERS.ctrl) {
 			// Legacy: ctrl+key sends the control character
 			if (rawCtrl && data === rawCtrl) return true;
@@ -756,14 +702,12 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 				matchesPrintableModifyOtherKeys(data, codepoint, MODIFIERS.ctrl)
 			);
 		}
-
 		if (modifier === MODIFIERS.shift + MODIFIERS.ctrl) {
 			return (
 				matchesKittySequence(data, codepoint, MODIFIERS.shift + MODIFIERS.ctrl) ||
 				matchesPrintableModifyOtherKeys(data, codepoint, MODIFIERS.shift + MODIFIERS.ctrl)
 			);
 		}
-
 		if (modifier === MODIFIERS.shift) {
 			// Legacy: shift+letter produces uppercase
 			if (isLetter && data === key.toUpperCase()) return true;
@@ -772,27 +716,22 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 				matchesPrintableModifyOtherKeys(data, codepoint, MODIFIERS.shift)
 			);
 		}
-
 		if (modifier !== 0) {
 			return (
 				matchesKittySequence(data, codepoint, modifier) ||
 				matchesPrintableModifyOtherKeys(data, codepoint, modifier)
 			);
 		}
-
 		// Check both raw char and Kitty sequence (needed for release events)
 		return data === key || matchesKittySequence(data, codepoint, 0);
 	}
-
 	return false;
 }
-
 function formatParsedKey(codepoint: number, modifier: number, baseLayoutKey?: number): string | undefined {
 	const code = keyIdentity(codepoint, modifier, baseLayoutKey);
 	const name = NAMED_KEYS.get(code) ?? (isPrintableKey(code) ? String.fromCharCode(code) : undefined);
 	return name ? formatKeyNameWithModifiers(name, modifier) : undefined;
 }
-
 /**
  * Parse input data and return the key identifier if recognized.
  *
@@ -802,7 +741,6 @@ function formatParsedKey(codepoint: number, modifier: number, baseLayoutKey?: nu
 export function parseKey(data: string): string | undefined {
 	const parsed = parseKittySequence(data) ?? parseModifyOtherKeysSequence(data);
 	if (parsed) return formatParsedKey(parsed.codepoint, parsed.modifier, parsed.baseLayoutKey);
-
 	// Mode-aware legacy sequences
 	// When Kitty protocol is active, ambiguous sequences are interpreted as custom terminal mappings:
 	// - \x1b\r = shift+enter (Kitty mapping), not alt+enter
@@ -810,10 +748,8 @@ export function parseKey(data: string): string | undefined {
 	if (_kittyProtocolActive) {
 		if (data === "\x1b\r" || data === "\n") return "shift+enter";
 	}
-
 	const legacy = legacyKey(data);
 	if (legacy) return formatKeyNameWithModifiers(legacy.key, legacy.modifier);
-
 	// Legacy sequences (used when Kitty protocol is not active, or for unambiguous sequences)
 	if (data === "\x1b") return "escape";
 	if (data === "\x1c") return "ctrl+\\";
@@ -843,7 +779,6 @@ export function parseKey(data: string): string | undefined {
 			return `alt+${key}`;
 		}
 	}
-
 	// Raw Ctrl+letter
 	if (data.length === 1) {
 		const code = data.charCodeAt(0);
@@ -854,18 +789,14 @@ export function parseKey(data: string): string | undefined {
 			return data;
 		}
 	}
-
 	return undefined;
 }
-
 // =============================================================================
 // Kitty CSI-u Printable Decoding
 // =============================================================================
-
 const KITTY_PRINTABLE_ALLOWED_MODIFIERS = MODIFIERS.shift | LOCK_MASK;
 const KITTY_FUNCTIONAL_PUA_START = 0xe000;
 const KITTY_FUNCTIONAL_PUA_END = 0xf8ff;
-
 /**
  * Decode a Kitty CSI-u sequence into a printable character, if applicable.
  *
@@ -883,21 +814,17 @@ const KITTY_FUNCTIONAL_PUA_END = 0xf8ff;
 export function decodeKittyPrintable(data: string): string | undefined {
 	const match = data.match(KITTY_CSI_U_REGEX);
 	if (!match) return undefined;
-
 	const codepoint = Number.parseInt(match[1] ?? "", 10);
 	if (!Number.isFinite(codepoint)) return undefined;
-
 	const shiftedKey = match[2] && match[2].length > 0 ? Number.parseInt(match[2], 10) : undefined;
 	const modValue = match[4] ? Number.parseInt(match[4], 10) : 1;
 	// Modifiers are 1-indexed in CSI-u; normalize to our bitmask.
 	const modifier = Number.isFinite(modValue) ? modValue - 1 : 0;
-
 	// Only accept printable CSI-u input for plain or Shift-modified text keys.
 	// Reject unsupported modifier bits (e.g. Super/Meta) to avoid inserting
 	// characters from modifier-only terminal events.
 	if ((modifier & ~KITTY_PRINTABLE_ALLOWED_MODIFIERS) !== 0) return undefined;
 	if (modifier & (MODIFIERS.alt | MODIFIERS.ctrl)) return undefined;
-
 	// Prefer the shifted keycode when Shift is held.
 	let effectiveCodepoint = codepoint;
 	if (modifier & MODIFIERS.shift && typeof shiftedKey === "number") {
@@ -912,32 +839,27 @@ export function decodeKittyPrintable(data: string): string | undefined {
 	) {
 		return undefined;
 	}
-
 	try {
 		return String.fromCodePoint(effectiveCodepoint);
 	} catch {
 		return undefined;
 	}
 }
-
 function decodeModifyOtherKeysPrintable(data: string): string | undefined {
 	const parsed = parseModifyOtherKeysSequence(data);
 	if (!parsed) return undefined;
 	const modifier = parsed.modifier & ~LOCK_MASK;
 	if ((modifier & ~MODIFIERS.shift) !== 0) return undefined;
 	if (!Number.isFinite(parsed.codepoint) || parsed.codepoint < 32) return undefined;
-
 	try {
 		return String.fromCodePoint(parsed.codepoint);
 	} catch {
 		return undefined;
 	}
 }
-
 export function decodePrintableKey(data: string): string | undefined {
 	return decodeKittyPrintable(data) ?? decodeModifyOtherKeysPrintable(data);
 }
-
 /** Editor newline sequences that cannot be a single KeyId (legacy terminals, batched LF). */
 export function isLegacyMultilineNewline(data: string): boolean {
 	if (data === "\n" || data === "\x1b\r" || data === "\x1b[13;2~") return true;

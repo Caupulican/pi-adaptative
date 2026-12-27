@@ -15,16 +15,13 @@ export interface VerificationFailure {
 	matched?: number;
 	demanded?: number;
 }
-
 export interface VerificationReport {
 	ok: boolean;
 	failures: VerificationFailure[];
 }
-
 /** A failed verification attempt with its structured reports preserved for the retry ladder. */
 export class CompactionVerificationError extends Error {
 	readonly reports: VerificationReport[];
-
 	constructor(reports: readonly VerificationReport[]) {
 		super(`gate-failed: ${formatVerificationReports(reports)}`);
 		this.name = "CompactionVerificationError";
@@ -34,20 +31,17 @@ export class CompactionVerificationError extends Error {
 		}));
 	}
 }
-
 export interface DeterministicGapFillResult {
 	summary: string;
 	verification: VerificationReport;
 	changed: boolean;
 }
-
 export const FILES_READ_RECALL_THRESHOLD = 0.8;
 export const ACTIVE_TASK_CONTAINMENT_THRESHOLD = 1;
 export const MANDATORY_RULES_RECALL_THRESHOLD = 0.7;
 export const CANCELLED_WORK_DROPPED_THRESHOLD = 0.1;
 export const ACTIONS_RECALL_THRESHOLD = 0.6;
 export const OPEN_ERRORS_RECALL_THRESHOLD = 0.7;
-
 const SECTION_FILES = "files";
 const SECTION_WORKING_SET = "working set";
 const SECTION_OPEN_PROBLEMS = "open problems";
@@ -57,16 +51,13 @@ const SECTION_MANDATORY_RULES = "mandatory rules";
 const SECTION_KEY_DECISIONS = "key decisions";
 const SECTION_CONSTRAINTS = "constraints & preferences";
 const SECTION_CRITICAL_CONTEXT = "critical context";
-
 const SUMMARY_HEADING = /^(##|###)\s+(.+?)\s*$/;
-
 interface ParsedSummarySection {
 	heading: string;
 	normalized: string;
 	level: "##" | "###";
 	lines: string[];
 }
-
 const REQUIRED_SUMMARY_SECTIONS: Array<{ heading: string; normalized: string; level: "##" | "###" }> = [
 	{ heading: "Active Task", normalized: SECTION_ACTIVE_TASK, level: "##" },
 	{ heading: "Mandatory Rules", normalized: SECTION_MANDATORY_RULES, level: "###" },
@@ -78,7 +69,6 @@ const REQUIRED_SUMMARY_SECTIONS: Array<{ heading: string; normalized: string; le
 	{ heading: "Constraints & Preferences", normalized: SECTION_CONSTRAINTS, level: "##" },
 	{ heading: "Critical Context", normalized: SECTION_CRITICAL_CONTEXT, level: "##" },
 ];
-
 export function verifySummary(summary: string, facts: CompactionFacts): VerificationReport {
 	const failures: VerificationFailure[] = [];
 	const outsideRules: string[] = [];
@@ -109,7 +99,6 @@ export function verifySummary(summary: string, facts: CompactionFacts): Verifica
 	if (factsAreEmpty(facts)) {
 		return { ok: failures.length === 0, failures };
 	}
-
 	// Verification uses the last occurrence. Deterministic repair merges repeated headings.
 	const sections = new Map<string, string>();
 	for (const section of parsed) sections.set(section.normalized, section.lines.join("\n").trim());
@@ -117,7 +106,6 @@ export function verifySummary(summary: string, facts: CompactionFacts): Verifica
 	const modified: string[] = [];
 	const read: string[] = [];
 	for (const file of facts.files) (file.kind === "read" ? read : modified).push(file.path);
-
 	// Count exact paths, never tokens shared by directory prefixes.
 	const checkPaths = (check: string, label: string, section: string, paths: readonly string[], threshold = 1) => {
 		const demanded = paths.length;
@@ -145,7 +133,6 @@ export function verifySummary(summary: string, facts: CompactionFacts): Verifica
 		facts.workingSet.map((file) => file.path),
 	);
 	checkPaths("files-read-recall", "Read file", filesSection, read, FILES_READ_RECALL_THRESHOLD);
-
 	if (facts.activeTaskSource) {
 		const source = facts.activeTaskSource.slice(0, ACTIVE_TASK_SOURCE_MAX_CHARS);
 		const score = activeTaskMatchesVerbatim(sections.get(SECTION_ACTIVE_TASK) ?? "", source) ? 1 : 0;
@@ -159,7 +146,6 @@ export function verifySummary(summary: string, facts: CompactionFacts): Verifica
 			});
 		}
 	}
-
 	let ruleTokens: Set<string> | undefined;
 	for (const prohibition of facts.prohibitions) {
 		ruleTokens ??= tokenSet(sections.get(SECTION_MANDATORY_RULES) ?? "");
@@ -174,7 +160,6 @@ export function verifySummary(summary: string, facts: CompactionFacts): Verifica
 			});
 		}
 	}
-
 	if (facts.cancelledText) {
 		// File paths from the facts are REQUIRED elsewhere (files-modified/read-recall demand them
 		// in ## Files), so counting them as cancelled-work leakage would make the two gates
@@ -191,7 +176,6 @@ export function verifySummary(summary: string, facts: CompactionFacts): Verifica
 			});
 		}
 	}
-
 	let openProblemTokens: Set<string> | undefined;
 	for (const error of facts.errorFacts) {
 		// Command strings can be much longer than their failure signal. Weight the operation and the
@@ -211,7 +195,6 @@ export function verifySummary(summary: string, facts: CompactionFacts): Verifica
 			});
 		}
 	}
-
 	if (facts.actions.length > 0) {
 		// Asymmetric on purpose: the update path carries prior ## Done items forward (bounded), so a
 		// symmetric overlap metric would punish faithful carry-over — the gate demands only that the
@@ -227,10 +210,8 @@ export function verifySummary(summary: string, facts: CompactionFacts): Verifica
 			});
 		}
 	}
-
 	return { ok: failures.length === 0, failures };
 }
-
 function hasCheckpointSection(sections: readonly ParsedSummarySection[]): boolean {
 	return sections.some(
 		({ normalized }) =>
@@ -241,17 +222,14 @@ function hasCheckpointSection(sections: readonly ParsedSummarySection[]): boolea
 			normalized === SECTION_OPEN_PROBLEMS,
 	);
 }
-
 export function isCompactionSummaryStructurallyUsable(summary: string): boolean {
 	return hasCheckpointSection(parseSummarySections(summary));
 }
-
 export function deterministicallyFillSummaryGaps(summary: string, facts: CompactionFacts): DeterministicGapFillResult {
 	const sections = parseSummarySections(summary);
 	if (!hasCheckpointSection(sections)) {
 		return { summary, verification: verifySummary(summary, facts), changed: false };
 	}
-
 	const sectionByName = new Map<string, ParsedSummarySection>();
 	const extraSections: ParsedSummarySection[] = [];
 	for (const section of sections) {
@@ -266,7 +244,6 @@ export function deterministicallyFillSummaryGaps(summary: string, facts: Compact
 			extraSections.push(section);
 		}
 	}
-
 	for (const required of REQUIRED_SUMMARY_SECTIONS) {
 		if (!sectionByName.has(required.normalized)) {
 			sectionByName.set(required.normalized, {
@@ -277,18 +254,14 @@ export function deterministicallyFillSummaryGaps(summary: string, facts: Compact
 			});
 		}
 	}
-
 	removeCancelledWorkLines(sectionByName, facts);
-
 	const activeTask = sectionByName.get(SECTION_ACTIVE_TASK)!;
 	activeTask.lines = facts.activeTaskSource ? buildActiveTaskLines(facts.activeTaskSource) : ["(none)"];
-
 	const mandatoryRules = sectionByName.get(SECTION_MANDATORY_RULES)!;
 	mandatoryRules.lines = reconcileMandatoryRules(mandatoryRules.lines, facts.prohibitions, {
 		statements: facts.userStatements,
 		carried: facts.carriedRules,
 	});
-
 	for (const [section, files] of [
 		[SECTION_WORKING_SET, facts.workingSet],
 		[SECTION_FILES, facts.files],
@@ -303,7 +276,6 @@ export function deterministicallyFillSummaryGaps(summary: string, facts: Compact
 			body = undefined;
 		}
 	}
-
 	const openProblems = sectionByName.get(SECTION_OPEN_PROBLEMS)!;
 	for (const error of facts.errorFacts) {
 		const required = `${error.operation}: ${error.error}`;
@@ -311,7 +283,6 @@ export function deterministicallyFillSummaryGaps(summary: string, facts: Compact
 			appendContentLine(openProblems.lines, `- ${required}`);
 		}
 	}
-
 	const done = sectionByName.get(SECTION_DONE)!;
 	if (
 		facts.actions.length > 0 &&
@@ -326,7 +297,6 @@ export function deterministicallyFillSummaryGaps(summary: string, facts: Compact
 			nextNumber++;
 		}
 	}
-
 	const filledSummary = renderSummarySections(sectionByName, extraSections);
 	return {
 		summary: filledSummary,
@@ -334,24 +304,20 @@ export function deterministicallyFillSummaryGaps(summary: string, facts: Compact
 		changed: filledSummary !== summary,
 	};
 }
-
 export function buildRetryPrompt(report: VerificationReport, previousAttempt?: string): string {
 	const failures = report.failures.map((failure) => `${failure.check}: ${failure.detail}`).join("; ");
 	const previous = previousAttempt ? `\n\nPREVIOUS CHECKPOINT\n${previousAttempt}` : "";
 	return `Checkpoint failed verification: ${failures}. Fix only listed omissions.${previous}`;
 }
-
 export function formatVerificationReports(reports: readonly VerificationReport[]): string {
 	return reports
 		.flatMap((report) => report.failures)
 		.map((failure) => `${failure.check}: ${failure.detail}`)
 		.join(", ");
 }
-
 function parseSummarySections(summary: string, outsideRules?: string[]): ParsedSummarySection[] {
 	const sections: ParsedSummarySection[] = [];
 	let current: ParsedSummarySection | undefined;
-
 	for (const line of summary.split(/\r?\n/)) {
 		const match = SUMMARY_HEADING.exec(line);
 		if (match) {
@@ -367,10 +333,8 @@ function parseSummarySections(summary: string, outsideRules?: string[]): ParsedS
 		}
 		if (current?.normalized !== SECTION_MANDATORY_RULES) outsideRules?.push(line);
 	}
-
 	return sections;
 }
-
 function renderSummarySections(
 	sectionByName: Map<string, ParsedSummarySection>,
 	extraSections: ParsedSummarySection[],
@@ -390,7 +354,6 @@ function renderSummarySections(
 	}
 	return rendered.join("\n").trimEnd();
 }
-
 function normalizeSectionLines(lines: string[]): string[] {
 	let start = 0;
 	let end = lines.length;
@@ -399,11 +362,9 @@ function normalizeSectionLines(lines: string[]): string[] {
 	if (start === end) return ["(none)"];
 	return lines.slice(start, end).map((line) => line.trimEnd());
 }
-
 function sectionLinesContain(lines: readonly string[], value: string): boolean {
 	return lines.some((line) => line.includes(value));
 }
-
 function sectionContainsExactPath(section: string, path: string): boolean {
 	let fromIndex = 0;
 	while (fromIndex <= section.length - path.length) {
@@ -419,7 +380,6 @@ function sectionContainsExactPath(section: string, path: string): boolean {
 	}
 	return false;
 }
-
 function tokenSetFromLines(lines: readonly string[]): Set<string> {
 	const tokens = new Set<string>();
 	for (const line of lines) {
@@ -427,14 +387,12 @@ function tokenSetFromLines(lines: readonly string[]): Set<string> {
 	}
 	return tokens;
 }
-
 function appendContentLine(lines: string[], line: string): void {
 	const normalized = normalizeSectionLines(lines).filter((existing) => existing.trim() !== "(none)");
 	normalized.push(line);
 	lines.length = 0;
 	lines.push(...normalized);
 }
-
 /**
  * The exact instruction sentences the harness itself injects into the summarization prompts —
  * SUMMARIZATION_SYSTEM_PROMPT, SUMMARIZATION_PROMPT, and UPDATE_SUMMARIZATION_PROMPT. All three
@@ -459,7 +417,6 @@ const COMPACTION_CONTROL_ECHO_MIN_OVERLAP = 3;
 /** Stricter than MANDATORY_RULES_RECALL_THRESHOLD on purpose: dropping model content is destructive,
  * so the bar for "this line basically IS the harness's own sentence" is set high. */
 const COMPACTION_CONTROL_ECHO_THRESHOLD = 0.8;
-
 const COMPACTION_CONTROL_SENTENCE_TOKEN_SETS: readonly Set<string>[] = [
 	SUMMARIZATION_SYSTEM_PROMPT,
 	SUMMARIZATION_PROMPT,
@@ -468,7 +425,6 @@ const COMPACTION_CONTROL_SENTENCE_TOKEN_SETS: readonly Set<string>[] = [
 	.flatMap((prompt) => splitSentenceLines(prompt))
 	.map((sentence) => tokenSet(sentence))
 	.filter((tokens) => tokens.size >= COMPACTION_CONTROL_ECHO_MIN_SENTENCE_TOKENS);
-
 /** True when `line` is substantially reconstructed from a single harness-injected instruction
  * sentence — i.e. the model echoed the prompt back instead of writing a checkpoint fact. Direction
  * matters: containment is measured with the LINE as the needle and one sentence as the haystack, so
@@ -490,14 +446,12 @@ function isCompactionControlEcho(line: string): boolean {
 	}
 	return false;
 }
-
 /** True when `text` carries the harness's worked-example sentinel — deterministic, not
  * model-dependent: no containment threshold, no token overlap, just a literal substring check
  * against a token no real content could plausibly contain. */
 function textContainsCompactionSentinel(text: string): boolean {
 	return text.includes(COMPACTION_WORKED_EXAMPLE_SENTINEL);
 }
-
 /**
  * Force each extractor-owned prohibition to appear verbatim (anti-paraphrase), while preserving every
  * model-carried line the extractor does not own. A rule replaces the first existing line that already
@@ -543,7 +497,6 @@ function reconcileMandatoryRules(
 	}
 	return result.length > 0 ? result : ["(none)"];
 }
-
 /**
  * A rule the summarizer wrote must trace to something the user actually said. The summarizer is told
  * to write "every user prohibition" as an imperative bullet, and it paraphrases: "just read the grimdex
@@ -558,11 +511,9 @@ function reconcileMandatoryRules(
 const MANDATORY_RULE_BACKING_THRESHOLD = 0.6;
 const MANDATORY_RULE_CARRIED_THRESHOLD = 0.8;
 const MANDATORY_RULE_SOURCE_MARKER = /\s*\((?:user|assistant|system|owner|turn)[^)]*\)\s*$/i;
-
 function mandatoryRuleTokens(line: string): Set<string> {
 	return tokenSet(line.replace(/^\s*[-*]\s*/, "").replace(MANDATORY_RULE_SOURCE_MARKER, ""));
 }
-
 function isMandatoryRuleBacked(
 	line: string,
 	backing: { statements?: readonly string[]; carried?: readonly string[] } | undefined,
@@ -578,28 +529,23 @@ function isMandatoryRuleBacked(
 	}
 	return false;
 }
-
 /** The Mandatory Rules bullets of a checkpoint, as written (no placeholder, no blanks). */
 export function extractMandatoryRuleLines(summary: string): string[] {
 	const section = parseSummarySections(summary).find((candidate) => candidate.normalized === SECTION_MANDATORY_RULES);
 	return (section?.lines ?? []).filter((line) => line.trim() !== "" && line.trim() !== "(none)");
 }
-
 /** Markdown-style escape: a line starting with `##`/`###` gains one leading backslash so the harness's
  * own heading parser (`^(?:##|###)\s`) can never re-split the Active Task section on it. Lines that
  * already start with a backslash before the heading marker gain one more, so decode (below) always
  * strips exactly one and the transform is a bijection — no other line is touched. */
 const ACTIVE_TASK_HEADING_LIKE = /^\\*(?:##|###)\s/;
 const ACTIVE_TASK_ESCAPED_HEADING = /^\\(?:\\*(?:##|###)\s)/;
-
 function escapeActiveTaskHeadingLine(line: string): string {
 	return ACTIVE_TASK_HEADING_LIKE.test(line) ? `\\${line}` : line;
 }
-
 function unescapeActiveTaskHeadingLine(line: string): string {
 	return ACTIVE_TASK_ESCAPED_HEADING.test(line) ? line.slice(1) : line;
 }
-
 /**
  * Render the Active Task body so it survives being re-parsed by parseSummarySections:
  * a user request that itself contains a `##`/`###` line (e.g. a pasted "## Steps" list) must not be
@@ -610,7 +556,6 @@ function unescapeActiveTaskHeadingLine(line: string): string {
 function buildActiveTaskLines(source: string): string[] {
 	return `User: ${source}`.replaceAll("\r\n", "\n").split("\n").map(escapeActiveTaskHeadingLine);
 }
-
 /**
  * Provider view of a checkpoint whose covered history is no longer the current task.
  * Replaces the Active Task body and leaves every other line as written. A summary with no
@@ -640,7 +585,6 @@ export function projectCurrentActiveTask(summary: string, source: string): strin
 	}
 	return replaced ? out.join("\n") : summary;
 }
-
 function findNextDoneNumber(lines: string[]): number {
 	let max = 0;
 	for (const line of lines) {
@@ -650,23 +594,19 @@ function findNextDoneNumber(lines: string[]): number {
 	}
 	return max + 1;
 }
-
 function removeCancelledWorkLines(sectionByName: Map<string, ParsedSummarySection>, facts: CompactionFacts): void {
 	if (!facts.cancelledText) return;
 	const cancelledTokens = cancelledWorkTokens(facts);
 	if (cancelledTokens.size === 0) return;
-
 	for (const section of sectionByName.values()) {
 		if (section.normalized === SECTION_MANDATORY_RULES) continue;
 		section.lines = section.lines.filter((line) => !lineShouldBeDroppedAsCancelledWork(line, cancelledTokens));
 	}
 }
-
 function cancelledWorkTokens(facts: CompactionFacts): Set<string> {
 	const factPathTokens = tokenSet(facts.files.map((file) => file.path).join("\n"));
 	return new Set([...tokenSet(facts.cancelledText)].filter((token) => !factPathTokens.has(token)));
 }
-
 function lineShouldBeDroppedAsCancelledWork(line: string, cancelledTokens: Set<string>): boolean {
 	const lineTokens = tokenSet(line);
 	if (lineTokens.size === 0) return false;
@@ -676,7 +616,6 @@ function lineShouldBeDroppedAsCancelledWork(line: string, cancelledTokens: Set<s
 	}
 	return overlap >= 2 && overlap / lineTokens.size >= 0.6;
 }
-
 export function tokenSet(text: string): Set<string> {
 	return new Set(
 		text
@@ -686,7 +625,6 @@ export function tokenSet(text: string): Set<string> {
 			.filter((token) => token.length >= 3),
 	);
 }
-
 export function containment(needle: Set<string>, hay: Set<string>): number {
 	if (needle.size === 0) {
 		return 1;
@@ -699,7 +637,6 @@ export function containment(needle: Set<string>, hay: Set<string>): number {
 	}
 	return hits / needle.size;
 }
-
 export function jaccard(a: Set<string>, b: Set<string>): number {
 	if (a.size === 0 && b.size === 0) {
 		return 1;
@@ -713,7 +650,6 @@ export function jaccard(a: Set<string>, b: Set<string>): number {
 	const union = new Set([...a, ...b]).size;
 	return union === 0 ? 1 : intersection / union;
 }
-
 function factsAreEmpty(facts: CompactionFacts): boolean {
 	return (
 		facts.files.length === 0 &&
@@ -725,11 +661,9 @@ function factsAreEmpty(facts: CompactionFacts): boolean {
 		facts.activeTaskSource === ""
 	);
 }
-
 function normalizeHeading(heading: string): string {
 	return heading.trim().toLowerCase();
 }
-
 /** Trailing whitespace per line and leading/trailing blank lines are lost in the render pipeline
  * (normalizeSectionLines trims both); normalize both sides identically so the comparison is a fixed
  * point regardless of that lossy step, while leading whitespace on interior lines is preserved. */
@@ -741,7 +675,6 @@ function normalizeActiveTaskText(text: string): string {
 		.join("\n")
 		.trim();
 }
-
 function activeTaskMatchesVerbatim(section: string, source: string): boolean {
 	const decodedSection = section.replaceAll("\r\n", "\n").split("\n").map(unescapeActiveTaskHeadingLine).join("\n");
 	const normalizedSection = normalizeActiveTaskText(decodedSection);
@@ -749,11 +682,9 @@ function activeTaskMatchesVerbatim(section: string, source: string): boolean {
 	const normalizedWithPrefix = normalizeActiveTaskText(`User: ${source}`);
 	return normalizedSection === normalizedSource || normalizedSection === normalizedWithPrefix;
 }
-
 function formatScore(score: number): string {
 	return score.toFixed(2);
 }
-
 function formatMissingValues(values: readonly string[]): string {
 	const visible = values.slice(0, 5).join(", ");
 	return values.length > 5 ? `${visible} (+${values.length - 5} more)` : visible;

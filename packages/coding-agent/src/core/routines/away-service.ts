@@ -53,7 +53,6 @@ import type { TimerPort } from "../util/timer-port.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 
 export type AwayServicePlatform = "linux" | "darwin" | "win32";
-
 /** One service definition: everything its render reads, so the render is a pure function of it. */
 export interface AwayServiceSpec {
 	readonly platform: AwayServicePlatform;
@@ -71,7 +70,6 @@ export interface AwayServiceSpec {
 	/** The launchd domain's uid. */
 	readonly uid?: number;
 }
-
 /** What the module reads from the machine; the process's own values outside a scripted host. */
 export interface AwayServiceHost {
 	readonly platform: NodeJS.Platform;
@@ -80,7 +78,6 @@ export interface AwayServiceHost {
 	readonly user: string;
 	readonly uid?: number;
 }
-
 export function processAwayServiceHost(): AwayServiceHost {
 	let user: string;
 	try {
@@ -98,20 +95,16 @@ export function processAwayServiceHost(): AwayServiceHost {
 		...(uid !== undefined ? { uid } : {}),
 	};
 }
-
 export type AwayServiceResolution =
 	| { readonly ok: true; readonly spec: AwayServiceSpec }
 	| { readonly ok: false; readonly reason: string };
-
 /** The unit, label and task name of `agentDir`: one service per agent directory, as one daemon serves it. */
 export function awayServiceName(agentDir: string, separator: "-" | "."): string {
 	const app = APP_NAME.replace(/[^A-Za-z0-9_-]/g, "-") || "pi";
 	const hash = sha256Hex(agentDir).slice(0, 12);
 	return [app, "routines", hash].join(separator);
 }
-
 const LINE_BREAK = /[\0\r\n]/;
-
 /**
  * The service definition this machine would install for `agentDir`, or why none can be. `projectDir` is the installing
  * session's directory: its own PATH entries never reach the daemon.
@@ -200,17 +193,14 @@ export function resolveAwayServiceSpec(
 		},
 	};
 }
-
 /** A systemd specifier is `%x` and a variable reference `$NAME` in ExecStart: both are written doubled. */
 function systemdValue(value: string): string {
 	return value.replace(/%/g, "%%");
 }
-
 function systemdQuoted(value: string, expandsVariables: boolean): string {
 	const escaped = systemdValue(value.replace(/\\/g, "\\\\").replace(/"/g, '\\"'));
 	return `"${expandsVariables ? escaped.replace(/\$/g, "$$$$") : escaped}"`;
 }
-
 function xmlText(value: string): string {
 	return value
 		.replace(/&/g, "&amp;")
@@ -219,7 +209,6 @@ function xmlText(value: string): string {
 		.replace(/"/g, "&quot;")
 		.replace(/'/g, "&apos;");
 }
-
 /** One argument as `CommandLineToArgvW` reads it back. */
 function windowsArgument(argument: string): string {
 	if (argument.length > 0 && !/[\s"]/.test(argument)) return argument;
@@ -235,11 +224,9 @@ function windowsArgument(argument: string): string {
 	}
 	return `${quoted}${"\\".repeat(backslashes * 2)}"`;
 }
-
 function description(spec: AwayServiceSpec): string {
 	return `${APP_NAME} routines away for ${spec.agentDir}`;
 }
-
 /** The definition file's text: deterministic, every path absolute and quoted for its manager. */
 export function renderAwayServiceDefinition(spec: AwayServiceSpec): string {
 	if (spec.platform === "linux") {
@@ -344,7 +331,6 @@ export function renderAwayServiceDefinition(spec: AwayServiceSpec): string {
 		"",
 	].join("\r\n");
 }
-
 /** The identity a current install must match: what the manager runs and where; the environment is refreshed by an install. */
 export function awayServiceDigest(spec: AwayServiceSpec): string {
 	return sha256Json([
@@ -357,7 +343,6 @@ export function awayServiceDigest(spec: AwayServiceSpec): string {
 		spec.uid ?? "",
 	]);
 }
-
 /** The agent directory's install record and the notice marker. */
 export interface AwayServiceRecord {
 	readonly version: 1;
@@ -371,12 +356,10 @@ export interface AwayServiceRecord {
 		readonly installedAt: number;
 	};
 }
-
 /** The install record: machine-written state, so it lives under `state/` (the agent root holds only user-authored files). */
 export function awayServiceRecordPath(agentDir: string): string {
 	return stateFile(agentDir, "away-service", "record.json");
 }
-
 /**
  * The record, or undefined when there is none. One that cannot be read is no record: the service then counts as not
  * installed (an install under `on` rewrites it idempotently) and the notice may be given again.
@@ -414,26 +397,20 @@ export function readAwayServiceRecord(agentDir: string): AwayServiceRecord | und
 			: {}),
 	};
 }
-
 function writeAwayServiceRecord(agentDir: string, record: AwayServiceRecord): void {
 	writeFileAtomicSync(awayServiceRecordPath(agentDir), `${JSON.stringify(record, null, 2)}\n`);
 }
-
 export function isAwayServiceCurrent(record: AwayServiceRecord | undefined, spec: AwayServiceSpec): boolean {
 	return record?.install?.digest === awayServiceDigest(spec) && existsSync(spec.definitionPath);
 }
-
 const SYSTEMD_RUNTIME = "/run/systemd/system";
 const LAUNCHCTL = "/bin/launchctl";
-
 function schtasksPath(host: AwayServiceHost): string {
 	return join(host.env.SystemRoot ?? host.env.SYSTEMROOT ?? "C:\\Windows", "System32", "schtasks.exe");
 }
-
 function isWsl(host: AwayServiceHost): boolean {
 	return Boolean(host.env.WSL_DISTRO_NAME) || existsSync("/proc/sys/fs/binfmt_misc/WSLInterop");
 }
-
 /** Why this machine's service manager cannot take the definition, read from the filesystem only; undefined when it can. */
 export function awayServiceManagerAbsence(spec: AwayServiceSpec, host: AwayServiceHost): string | undefined {
 	if (spec.platform === "linux") {
@@ -446,30 +423,24 @@ export function awayServiceManagerAbsence(spec: AwayServiceSpec, host: AwayServi
 	const schtasks = schtasksPath(host);
 	return existsSync(schtasks) ? undefined : `Task Scheduler's schtasks.exe is missing at ${schtasks}.`;
 }
-
 function lingerPath(host: AwayServiceHost): string {
 	return `/var/lib/systemd/linger/${host.user}`;
 }
-
 interface ManagerCommand {
 	readonly file: string;
 	readonly args: readonly string[];
 	/** A failure is reported, and the steps after it still run. */
 	readonly tolerated?: boolean;
 }
-
 function systemctl(...args: string[]): ManagerCommand {
 	return { file: "systemctl", args: ["--user", ...args] };
 }
-
 function unitName(spec: AwayServiceSpec): string {
 	return `${spec.name}.service`;
 }
-
 function launchdDomain(spec: AwayServiceSpec): string {
 	return `gui/${spec.uid ?? ""}`;
 }
-
 function installCommands(spec: AwayServiceSpec, host: AwayServiceHost, existed: boolean): ManagerCommand[] {
 	if (spec.platform === "linux")
 		return [systemctl("daemon-reload"), systemctl("enable", unitName(spec)), systemctl("restart", unitName(spec))];
@@ -485,30 +456,25 @@ function installCommands(spec: AwayServiceSpec, host: AwayServiceHost, existed: 
 		{ file: schtasks, args: ["/Run", "/TN", spec.name] },
 	];
 }
-
 function uninstallCommands(spec: AwayServiceSpec, host: AwayServiceHost): ManagerCommand[] {
 	if (spec.platform === "linux") return [{ ...systemctl("disable", "--now", unitName(spec)), tolerated: true }];
 	if (spec.platform === "darwin")
 		return [{ file: LAUNCHCTL, args: ["bootout", `${launchdDomain(spec)}/${spec.name}`], tolerated: true }];
 	return [{ file: schtasksPath(host), args: ["/Delete", "/TN", spec.name, "/F"], tolerated: true }];
 }
-
 const MANAGER_COMMAND_TIMEOUT_MS = 30_000;
 /** A closing session gives a handoff install time to finish, then cancels it. */
 const HANDOFF_INSTALL_GRACE_MS = 20_000;
 /** How long an install waits for a daemon to hold the lease after the manager started it. */
 const LEASE_WAIT_MS = 20_000;
 const MAX_MANAGER_TEXT = 400;
-
 function commandText(command: ManagerCommand): string {
 	return [basename(command.file), ...command.args].join(" ");
 }
-
 function resultText(result: ExecResult): string {
 	const text = (result.errorMessage ?? (result.stderr.trim() || result.stdout.trim())) || `exit code ${result.code}`;
 	return text.length > MAX_MANAGER_TEXT ? `${text.slice(0, MAX_MANAGER_TEXT)}...` : text;
 }
-
 async function runManagerCommand(
 	command: ManagerCommand,
 	cwd: string,
@@ -532,19 +498,16 @@ async function runManagerCommand(
 		};
 	}
 }
-
 export interface AwayServiceOutcome {
 	readonly ok: boolean;
 	readonly detail: string;
 }
-
 export interface AwayServiceManagerDeps {
 	readonly store: PersistentBotTeamStore;
 	readonly clock: TimerPort;
 	readonly host: AwayServiceHost;
 	readonly signal?: AbortSignal;
 }
-
 /** Waits for a daemon `accepts` to hold the lease: a watch on the lease directory, ended by the deadline. */
 function awaitDaemonLease(
 	deps: AwayServiceManagerDeps,
@@ -583,7 +546,6 @@ function awaitDaemonLease(
 		}
 	});
 }
-
 function writeDefinition(spec: AwayServiceSpec): void {
 	const text = renderAwayServiceDefinition(spec);
 	if (spec.platform === "win32") {
@@ -594,7 +556,6 @@ function writeDefinition(spec: AwayServiceSpec): void {
 	}
 	writeFileAtomicSync(spec.definitionPath, text);
 }
-
 /** Runs the manager's install commands in order: what failed, or undefined once every required one succeeded. */
 async function runInstallCommands(
 	spec: AwayServiceSpec,
@@ -608,7 +569,6 @@ async function runInstallCommands(
 	}
 	return undefined;
 }
-
 /**
  * Restarts a current install through its manager with the install's own commands (the definition is not rewritten),
  * so the service's daemon runs this machine's installed build under the manager: it claims the lease, replacing a
@@ -642,7 +602,6 @@ async function restartAwayService(
 		};
 	}
 }
-
 /**
  * Writes the definition, enables and starts it, records the install and waits for a daemon to hold the lease.
  * Idempotent: an install over a current one rewrites the same definition and restarts it. Never rejects.
@@ -688,7 +647,6 @@ export async function installAwayService(
 		};
 	}
 }
-
 /** Disables and removes the service and its record; the notice marker is kept. Never rejects. */
 export async function uninstallAwayService(
 	spec: AwayServiceSpec,
@@ -727,7 +685,6 @@ export async function uninstallAwayService(
 		detail: words.serviceRemoved(spec.definitionPath, running, problems.join("; ")),
 	};
 }
-
 /** The read-only view of the service: filesystem reads only, for `/bot daemon status` and the status snapshot. */
 export interface AwayServiceInspection {
 	readonly autostart: RoutineAwayAutostart;

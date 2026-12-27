@@ -40,9 +40,11 @@ import {
 	denialForPathAndCanonical,
 	type ExtensionImportAuthority,
 	extensionDenial,
+	getExtensionImportPolicyDenial,
 	hasProfileExtensionImportAuthority,
 	isDefaultOnBundledExtension,
 	isExtensionPathAllowedForImport,
+	isResourcePathAllowedWithCanonical,
 	isWorkerAdmittedExtensionPath,
 	isWorkerSafeExtensionPath,
 	resolveResourceProfileBaseDirs,
@@ -70,7 +72,6 @@ import type { PromptTemplate } from "./prompt-templates.ts";
 import { loadPromptTemplates } from "./prompt-templates.ts";
 import { scanContextFileThreats, stripInvisibleUnicode } from "./security/context-threat-scanner.ts";
 import { collectResourceProfileBlocks, stripResourceProfileBlocks } from "./settings/resource-profile-blocks.ts";
-import { resourceProfileAllowsPath } from "./settings/settings-rules.ts";
 import type {
 	PackageSource,
 	ResourceProfileFilterSettings,
@@ -84,6 +85,12 @@ import { collectResourceFilesRecursively, readResourceDirectory } from "./util/r
 
 type ProfileOpts = ResourceProfileLookupOptions;
 type BaseDirs = string | readonly string[];
+type SingleExtensionLoadOptions = {
+	exact?: boolean;
+	metadata?: PathMetadata;
+	authority?: ExtensionImportAuthority;
+	assertAdmitted?: () => void;
+};
 type AdmissionOpt = Pick<ResourceReloadOptions, "getExtensionAdmissionDenial">;
 /** Settings read by this module; the composition root passes SettingsManager. */
 export interface ResourceLoaderSettingsSource {
@@ -168,7 +175,7 @@ export interface ResourceLoader {
 	removeLoadedExtension(path: string): Extension | undefined;
 	loadSingleExtension(
 		path: string,
-		options?: { exact?: boolean; metadata?: PathMetadata; assertAdmitted?: () => void },
+		options?: SingleExtensionLoadOptions,
 	): Promise<{ extension: Extension | null; error: string | null; displaced?: Extension[] }>;
 	restoreDisplacedExtensions?(
 		candidate: Extension,
@@ -687,6 +694,20 @@ export class DefaultResourceLoader implements ResourceLoader {
 		return (p: string, s?: PathMetadata["scope"]) =>
 			denialForPathAndCanonical(p, (c) => outer?.(c, s) ?? extensionDenial(this, c, s));
 	}
+	private profileArgs(p: string, m?: Pick<PathMetadata, "scope" | "baseDir">, fallback = this.cwd) {
+		return [this.profileBases(p, m, fallback), { scope: m?.scope, cwd: this.cwd, agentDir: this.agentDir }] as const;
+	}
+	private policyDenial(
+		p: string,
+		a: ExtensionImportAuthority,
+		m?: Pick<PathMetadata, "scope" | "baseDir">,
+		f?: string,
+	) {
+		return getExtensionImportPolicyDenial(this.settingsManager, p, a, ...this.profileArgs(p, m, f));
+	}
+	private allowResource(k: ResourceProfileKind, p: string, m?: Pick<PathMetadata, "scope" | "baseDir">) {
+		return isResourcePathAllowedWithCanonical(this.settingsManager, k, p, ...this.profileArgs(p, m));
+	}
 	/** The configured packages' resources; a loader that installs nothing skips each package that is not installed. */
 	private async resolveConfiguredPackages(
 		skipSettings = false,
@@ -699,17 +720,29 @@ export class DefaultResourceLoader implements ResourceLoader {
 			? { rawAgentsFiles: [], agentEmbeddedProfiles: {} }
 			: this.collectAdmittedAgentsProfiles(roots);
 		const onMissing = this.installMissingPackages ? undefined : async () => "skip" as const;
+		const flags = [this.noExtensions, this.noSkills, this.noPromptTemplates, this.noThemes];
+		const enabledResourceTypes = readOnlyDiscovery
+			? undefined
+			: (["extensions", "skills", "prompts", "themes"] as const).filter((_, i) => !flags[i]);
 		const resolvedPaths = await this.packageManager.resolve(onMissing, {
 			additionalDiscoveredProfiles: agentEmbeddedProfiles,
 			getExtensionAdmissionDenial: this.composeDenial(outerDenial),
 			skipEmbeddedProfileSync: readOnlyDiscovery,
+			...(enabledResourceTypes ? { enabledResourceTypes } : {}),
 		});
 		const resolvedAdditionalExtensionPaths = this.resolveAdditionalExtensionSources();
 		const additionalExtensionPaths = this.filterInstructionPaths(resolvedAdditionalExtensionPaths);
-		const opts = { temporary: true, exact: true };
-		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(additionalExtensionPaths, opts);
-		const out = { resolvedPaths, additionalExtensionPaths, resolvedAdditionalExtensionPaths, cliExtensionPaths };
-		return { ...out, rawAgentsFiles };
+		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(additionalExtensionPaths, {
+			temporary: true,
+			exact: true,
+		});
+		return {
+			resolvedPaths,
+			additionalExtensionPaths,
+			resolvedAdditionalExtensionPaths,
+			cliExtensionPaths,
+			rawAgentsFiles,
+		};
 	}
 	/** The profile editor also needs paths disabled in the active profile. */
 	async getDiscoverableExtensionPaths(options?: AdmissionOpt): Promise<string[]> {
@@ -912,16 +945,20 @@ export class DefaultResourceLoader implements ResourceLoader {
 	/** Load one extension with a fresh import on the shared runtime; returns null plus error on failure. */
 	async loadSingleExtension(
 		extensionPath: string,
-		options?: { exact?: boolean; metadata?: PathMetadata; assertAdmitted?: () => void },
+		options?: SingleExtensionLoadOptions,
 	): Promise<{ extension: Extension | null; error: string | null; displaced?: Extension[] }> {
-		const { exact, metadata, assertAdmitted } = options ?? {};
-		const opt = { exact, scope: metadata?.scope, assertAdmitted };
+		const { exact, metadata, authority = "explicit", assertAdmitted } = options ?? {};
 		const result = await this.loadAdmittedExtension(
 			extensionPath,
 			this.cwd,
 			this.eventBus,
 			this.extensionsResult.runtime,
-			opt,
+			{
+				exact,
+				scope: metadata?.scope,
+				authority,
+				assertAdmitted,
+			},
 		);
 		let displaced: Extension[] | undefined;
 		if (result.extension && !result.error) {
@@ -971,7 +1008,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		cwd: string,
 		eventBus: EventBus,
 		runtime: ExtensionRuntime,
-		options?: { exact?: boolean; scope?: PathMetadata["scope"]; assertAdmitted?: () => void },
+		options?: Omit<SingleExtensionLoadOptions, "metadata"> & { scope?: PathMetadata["scope"] },
 	): Promise<{ extension: Extension | null; error: string | null }> {
 		const check = () => this.checkExtensionAdmission(extensionPath, cwd, options?.scope, options);
 		const { finalPath, toolOnly } = check();
@@ -979,6 +1016,15 @@ export class DefaultResourceLoader implements ResourceLoader {
 			const recheck = check();
 			if (recheck.error !== null) throw new Error(recheck.error);
 			assertExtensionAdmitted(this, recheck.finalPath, options?.scope);
+			if (options?.authority) {
+				const reason = this.policyDenial(
+					recheck.finalPath,
+					options.authority,
+					options.scope ? { scope: options.scope } : undefined,
+					cwd,
+				);
+				if (reason !== undefined) throw new Error(reason);
+			}
 			options?.assertAdmitted?.();
 		};
 		try {
@@ -996,44 +1042,41 @@ export class DefaultResourceLoader implements ResourceLoader {
 	}
 	/** Read the live filter once per list. Built-in themes have no path and always remain available. */
 	private filterByProfile<T>(resources: T[], kind: ResourceProfileKind, pathOf: (item: T) => string | undefined): T[] {
-		const filter = this.settingsManager.getResourceProfileFilter(kind);
-		if (filter.allow.length === 0 && filter.block.length === 0) return resources;
 		return resources.filter((resource) => {
-			const path = pathOf(resource);
-			return path === undefined
-				? kind === "themes"
-				: resourceProfileAllowsPath(filter, path, this.profileBases(path, undefined, this.cwd));
+			const p = pathOf(resource);
+			return p === undefined ? kind === "themes" : this.allowResource(kind, p);
 		});
 	}
 	extendResources(paths: ResourceExtensionPaths): void {
-		// Extension resources remain subject to the active profile and instruction boundary.
-		const allowPath = (entry: { path: string; metadata: PathMetadata }, kind: ResourceProfileKind): boolean =>
-			(kind === "themes" || this.isInstructionPathAdmitted(entry.path, entry.metadata.scope)) &&
-			this.settingsManager.isResourceAllowedByProfile(kind, entry.path, this.cwd);
-		const record = (
+		const allowPath = (e: { path: string; metadata: PathMetadata }, kind: ResourceProfileKind): boolean =>
+			(kind === "themes" || this.isInstructionPathAdmitted(e.path, e.metadata.scope)) &&
+			this.allowResource(kind, e.path, e.metadata);
+		const add = (
 			list: Array<{ path: string; metadata: PathMetadata }> | undefined,
 			kind: ResourceProfileKind,
 			store: Map<string, SourceInfo>,
+			key: "lastSkillPaths" | "lastPromptPaths" | "lastThemePaths",
+			update: (paths: string[]) => void,
 		) => {
+			if (kind === "skills" && this.noSkills) return;
 			const kept = this.normalizeExtensionPaths(list ?? []).filter((e) => allowPath(e, kind));
 			for (const e of kept) store.set(e.path, createSyntheticSourceInfo(e.path, e.metadata));
-			return kept.map((e) => e.path);
+			if (!kept.length) return;
+			this[key] = this.mergePaths(
+				this[key],
+				kept.map((e) => e.path),
+			);
+			update(this[key]);
 		};
-		const skillPaths = this.noSkills ? [] : record(paths.skillPaths, "skills", this.extensionSkillSourceInfos);
-		const promptPaths = record(paths.promptPaths, "prompts", this.extensionPromptSourceInfos);
-		const themePaths = record(paths.themePaths, "themes", this.extensionThemeSourceInfos);
-		if (skillPaths.length) {
-			this.lastSkillPaths = this.mergePaths(this.lastSkillPaths, skillPaths);
-			this.updateSkillsFromPaths(this.lastSkillPaths);
-		}
-		if (promptPaths.length) {
-			this.lastPromptPaths = this.mergePaths(this.lastPromptPaths, promptPaths);
-			this.updatePromptsFromPaths(this.lastPromptPaths);
-		}
-		if (themePaths.length) {
-			this.lastThemePaths = this.mergePaths(this.lastThemePaths, themePaths);
-			this.updateThemesFromPaths(this.lastThemePaths);
-		}
+		add(paths.skillPaths, "skills", this.extensionSkillSourceInfos, "lastSkillPaths", (p) =>
+			this.updateSkillsFromPaths(p),
+		);
+		add(paths.promptPaths, "prompts", this.extensionPromptSourceInfos, "lastPromptPaths", (p) =>
+			this.updatePromptsFromPaths(p),
+		);
+		add(paths.themePaths, "themes", this.extensionThemeSourceInfos, "lastThemePaths", (p) =>
+			this.updateThemesFromPaths(p),
+		);
 	}
 	private createSnapshot(): ResourceLoaderSnapshot {
 		return {
@@ -1105,21 +1148,18 @@ export class DefaultResourceLoader implements ResourceLoader {
 			this.extensionSkillSourceInfos = new Map();
 			this.extensionPromptSourceInfos = new Map();
 			this.extensionThemeSourceInfos = new Map();
-			const getEnabledResources = (
-				resources: Array<{ path: string; enabled: boolean; metadata: PathMetadata }>,
-			): Array<{ path: string; enabled: boolean; metadata: PathMetadata }> => {
+			const getEnabledResources = (resources: Array<{ path: string; enabled: boolean; metadata: PathMetadata }>) => {
 				for (const r of resources) if (!metadataByPath.has(r.path)) metadataByPath.set(r.path, r.metadata);
 				return resources.filter((r) => r.enabled);
 			};
-			const getEnabledPaths = (
-				resources: Array<{ path: string; enabled: boolean; metadata: PathMetadata }>,
-			): string[] => getEnabledResources(resources).map((r) => r.path);
-			const enabledSkillResources = getEnabledResources(resolvedPaths.skills).filter((resource) =>
-				this.isInstructionPathAdmitted(resource.path, resource.metadata.scope),
-			);
+			const getEnabledPaths = (resources: Array<{ path: string; enabled: boolean; metadata: PathMetadata }>) =>
+				getEnabledResources(resources).map((r) => r.path);
+			const admitted = (r: { path: string; metadata: PathMetadata }) =>
+				this.isInstructionPathAdmitted(r.path, r.metadata.scope);
+			const enabledSkillResources = getEnabledResources(resolvedPaths.skills).filter(admitted);
 			const enabledPrompts = getEnabledResources(resolvedPaths.prompts)
-				.filter((resource) => this.isInstructionPathAdmitted(resource.path, resource.metadata.scope))
-				.map((resource) => resource.path);
+				.filter(admitted)
+				.map((r) => r.path);
 			const enabledThemes = getEnabledPaths(resolvedPaths.themes);
 			const mapSkillPath = (resource: { path: string; metadata: PathMetadata }): string => {
 				if (resource.metadata.source !== "auto" && resource.metadata.origin !== "package") return resource.path;
@@ -1145,20 +1185,21 @@ export class DefaultResourceLoader implements ResourceLoader {
 			const admissionErrors: Array<{ path: string; error: string }> = [];
 			const admittedExtensionPaths: ExtensionLoadSpec[] = [];
 			const deny = this.composeDenial(options.getExtensionAdmissionDenial);
-			for (const { path: entry, metadata } of candidates) {
+			for (const { path: entry, authority, baseDir, metadata } of candidates) {
 				if (workerCeiling && !isWorkerAdmittedExtensionPath(entry, workerGrantedExtensionPaths)) continue;
 				const toolOnly = workerCeiling ? this.workerToolOnlyGrant(entry) : undefined;
 				if (toolOnly !== undefined && toolOnly.length === 0) {
 					admissionErrors.push({ path: entry, error: WORKER_EMPTY_TOOL_GRANT_MESSAGE });
 					continue;
 				}
-				const denial = deny(entry, metadata?.scope);
+				const check = () => deny(entry, metadata?.scope) ?? this.policyDenial(entry, authority, metadata, baseDir);
+				const denial = check();
 				if (denial !== undefined) {
 					if (cliEnabledSet.has(canonicalizePath(entry))) admissionErrors.push({ path: entry, error: denial });
 					continue;
 				}
 				const assertAdmitted = () => {
-					const reason = deny(entry, metadata?.scope);
+					const reason = check();
 					if (reason !== undefined) throw new Error(reason);
 				};
 				admittedExtensionPaths.push({ path: entry, ...(toolOnly ? { toolOnly } : {}), assertAdmitted });
@@ -1254,32 +1295,21 @@ export class DefaultResourceLoader implements ResourceLoader {
 			const externalPrompts = externalFiles("prompts");
 			const bundledPromptPaths = collectFiles(getBundledPromptsDir(), ".md");
 			const additionalPromptTemplatePaths = this.filterInstructionPaths(this.additionalPromptTemplatePaths);
-			const promptPaths = this.filterInstructionPaths(
-				this.noPromptTemplates
-					? this.mergePaths(cliEnabledPrompts, additionalPromptTemplatePaths)
-					: this.mergePaths(
-							[...cliEnabledPrompts, ...enabledPrompts, ...externalPrompts, ...bundledPromptPaths],
-							additionalPromptTemplatePaths,
-						),
-				metadataByPath,
-			);
+			const collectPrompts = (extra: string[]) =>
+				this.filterInstructionPaths(this.mergePaths(extra, additionalPromptTemplatePaths), metadataByPath);
+			const basePrompts = this.noPromptTemplates
+				? cliEnabledPrompts
+				: [...cliEnabledPrompts, ...enabledPrompts, ...externalPrompts, ...bundledPromptPaths];
+			const promptPaths = collectPrompts(basePrompts);
 			this.lastPromptPaths = promptPaths;
-			const discoverableResolvedPromptPaths = resolvedPaths.prompts
-				.filter((resource) => this.isInstructionPathAdmitted(resource.path, resource.metadata.scope))
-				.map((resource) => resource.path);
-			this.discoverablePromptPaths = this.filterInstructionPaths(
-				this.mergePaths(
-					[
-						...cliEnabledPrompts,
-						...enabledPrompts,
-						...discoverableResolvedPromptPaths,
-						...externalPrompts,
-						...bundledPromptPaths,
-					],
-					additionalPromptTemplatePaths,
-				),
-				metadataByPath,
-			);
+			const discPrompts = this.noPromptTemplates
+				? []
+				: resolvedPaths.prompts
+						.filter((r) => this.isInstructionPathAdmitted(r.path, r.metadata.scope))
+						.map((r) => r.path);
+			this.discoverablePromptPaths = this.noPromptTemplates
+				? promptPaths
+				: collectPrompts([...basePrompts, ...discPrompts]);
 			this.updatePromptsFromPaths(promptPaths, metadataByPath);
 			this.reportAdditionalPaths(
 				"Prompt template",
@@ -1514,59 +1544,47 @@ export class DefaultResourceLoader implements ResourceLoader {
 	private loadThemes(paths: string[]): { themes: Theme[]; diagnostics: ResourceDiagnostic[] } {
 		const themes: Theme[] = [];
 		const diagnostics: ResourceDiagnostic[] = [];
+		const msg = (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback);
+		const warn = (message: string, path: string) => diagnostics.push({ type: "warning", message, path });
+		const addTheme = (filePath: string) => {
+			try {
+				themes.push(loadThemeFromPath(filePath));
+			} catch (e) {
+				warn(msg(e, "failed to load theme"), filePath);
+			}
+		};
 		for (const p of paths) {
 			const resolved = this.resolveResourcePath(p);
 			if (!existsSync(resolved)) {
-				diagnostics.push({ type: "warning", message: "theme path does not exist", path: resolved });
+				warn("theme path does not exist", resolved);
 				continue;
 			}
 			try {
 				const stats = statSync(resolved);
-				if (stats.isDirectory()) this.loadThemesFromDir(resolved, themes, diagnostics);
-				else if (stats.isFile() && resolved.endsWith(".json"))
-					this.loadThemeFromFile(resolved, themes, diagnostics);
-				else diagnostics.push({ type: "warning", message: "theme path is not a json file", path: resolved });
-			} catch (error) {
-				const message = error instanceof Error ? error.message : "failed to read theme path";
-				diagnostics.push({ type: "warning", message, path: resolved });
+				if (stats.isDirectory()) {
+					const onDirectoryReadError = (path: string, e: unknown) =>
+						warn(msg(e, "failed to read theme directory"), path);
+					for (const e of readResourceDirectory(resolved, { followSymbolicLinks: true, onDirectoryReadError }))
+						if (e.isFile && e.name.endsWith(".json")) addTheme(e.path);
+				} else if (stats.isFile() && resolved.endsWith(".json")) addTheme(resolved);
+				else warn("theme path is not a json file", resolved);
+			} catch (e) {
+				warn(msg(e, "failed to read theme path"), resolved);
 			}
 		}
 		const winners = new Map<string, Theme>();
 		for (const theme of themes) admitNamedResource("theme", winners, theme, diagnostics);
 		return { themes: [...winners.values()], diagnostics };
 	}
-	private loadThemesFromDir(dir: string, themes: Theme[], diagnostics: ResourceDiagnostic[]): void {
-		const entries = readResourceDirectory(dir, {
-			followSymbolicLinks: true,
-			onDirectoryReadError: (path, error) => {
-				const message = error instanceof Error ? error.message : "failed to read theme directory";
-				diagnostics.push({ type: "warning", message, path });
-			},
-		});
-		for (const entry of entries)
-			if (entry.isFile && entry.name.endsWith(".json")) this.loadThemeFromFile(entry.path, themes, diagnostics);
-	}
-	private loadThemeFromFile(filePath: string, themes: Theme[], diagnostics: ResourceDiagnostic[]): void {
-		try {
-			themes.push(loadThemeFromPath(filePath));
-		} catch (error) {
-			const message = error instanceof Error ? error.message : "failed to load theme";
-			diagnostics.push({ type: "warning", message, path: filePath });
-		}
-	}
-	private async loadExtensionFactories(runtime: ExtensionRuntime): Promise<{
-		extensions: Extension[];
-		errors: Array<{ path: string; error: string }>;
-	}> {
+	private async loadExtensionFactories(runtime: ExtensionRuntime) {
 		const extensions: Extension[] = [];
 		const errors: Array<{ path: string; error: string }> = [];
 		for (const [index, factory] of this.extensionFactories.entries()) {
 			const extensionPath = `<inline:${index + 1}>`;
 			try {
+				const opts = { agentDir: this.agentDir };
 				extensions.push(
-					await loadExtensionFromFactory(factory, this.cwd, this.eventBus, runtime, extensionPath, {
-						agentDir: this.agentDir,
-					}),
+					await loadExtensionFromFactory(factory, this.cwd, this.eventBus, runtime, extensionPath, opts),
 				);
 			} catch (error) {
 				errors.push({
@@ -1579,9 +1597,9 @@ export class DefaultResourceLoader implements ResourceLoader {
 	}
 	private resolvePromptSources(file: "SYSTEM.md" | "APPEND_SYSTEM.md", sources: string[] | undefined): string[] {
 		const append = file === "APPEND_SYSTEM.md";
-		const resolve = (input: string) =>
-			resolvePromptInput(input, append ? "append system prompt" : "system prompt", (path) =>
-				this.isInstructionPathAdmitted(path),
+		const resolve = (i: string) =>
+			resolvePromptInput(i, append ? "append system prompt" : "system prompt", (p) =>
+				this.isInstructionPathAdmitted(p),
 			);
 		if (sources !== undefined) {
 			const explicit = sources.map(resolve);
@@ -1590,51 +1608,40 @@ export class DefaultResourceLoader implements ResourceLoader {
 			if (content.length || !explicit.some((entry) => entry.blockedProjectPath)) return content;
 		}
 		const project = join(this.cwd, CONFIG_DIR_NAME, file);
-		const path =
-			this.settingsManager.areProjectInstructionsEnabled() &&
-			this.settingsManager.isProjectTrusted() &&
-			existsSync(project)
-				? project
-				: configFile(this.agentDir, file);
+		const useProject =
+			this.settingsManager.areProjectInstructionsEnabled() && this.settingsManager.isProjectTrusted();
+		const path = useProject && existsSync(project) ? project : configFile(this.agentDir, file);
 		if (!existsSync(path)) return [];
 		const { content } = resolve(path);
 		return content === undefined || (append && !content) ? [] : [content];
 	}
 	private reportAdditionalPaths(
 		label: string,
-		target: ResourceDiagnostic[] | LoadExtensionsResult,
+		out: ResourceDiagnostic[] | LoadExtensionsResult,
 		paths: string[],
-		instructions?: string[],
+		raw?: string[],
 		exact = false,
-	): void {
-		const report = (path: string, refusal?: string) => {
-			const missing = `${label} path does not exist`;
-			if (!Array.isArray(target)) {
-				target.errors.push({ path, error: refusal ?? `${missing}: ${path}` });
-			} else if (refusal || !target.some((d) => d.path === path)) {
-				target.push({ type: "error", message: refusal ?? missing, path });
-			}
+	) {
+		const emit = (path: string, err?: string) => {
+			const msg = err ?? `${label} path does not exist`;
+			if (!Array.isArray(out)) out.errors.push({ path, error: err ?? `${msg}: ${path}` });
+			else if (err || !out.some((d) => d.path === path)) out.push({ type: "error", message: msg, path });
 		};
-		if (instructions) {
-			for (const path of this.refusedInstructionPaths(instructions, exact))
-				report(path, refusedProjectInstructionMessage(path));
-		}
-		for (const entry of paths) {
-			if (instructions && !isLocalPath(entry)) continue;
-			const path = exact ? resolvePath(entry, this.cwd) : this.resolveExactOrTrimmedPath(entry);
-			if (!existsSync(path)) report(path);
+		for (const p of raw ? this.refusedInstructionPaths(raw, exact) : []) emit(p, refusedProjectInstructionMessage(p));
+		for (const e of paths) {
+			if (raw && !isLocalPath(e)) continue;
+			const p = exact ? resolvePath(e, this.cwd) : this.resolveExactOrTrimmedPath(e);
+			if (!existsSync(p)) emit(p);
 		}
 	}
 	private reportExtensionConflicts({ extensions, errors }: LoadExtensionsResult): void {
 		const owners = new Map<string, string>();
-		for (const ext of extensions) {
-			const check = (label: string) => {
-				const owner = owners.get(label);
-				if (owner && owner !== ext.path) errors.push({ path: ext.path, error: `${label} conflicts with ${owner}` });
-				else owners.set(label, ext.path);
-			};
-			for (const name of ext.tools.keys()) check(`Tool "${name}"`);
-			for (const name of ext.flags.keys()) check(`Flag "--${name}"`);
-		}
+		const check = (ext: Extension, label: string) => {
+			const owner = owners.get(label);
+			if (owner && owner !== ext.path) errors.push({ path: ext.path, error: `${label} conflicts with ${owner}` });
+			else owners.set(label, ext.path);
+		};
+		for (const ext of extensions) for (const n of ext.tools.keys()) check(ext, `Tool "${n}"`);
+		for (const ext of extensions) for (const n of ext.flags.keys()) check(ext, `Flag "--${n}"`);
 	}
 }

@@ -522,7 +522,7 @@ export function compileDeliveryIntent(input: {
 		}
 	}
 
-	const tagName = input.git?.tag_name?.trim();
+	const tagName = input.git?.tag_name;
 	const tagPush = input.git?.tag_push === true;
 	let tag: false | GitTagIntent = false;
 	if (input.grantTag) {

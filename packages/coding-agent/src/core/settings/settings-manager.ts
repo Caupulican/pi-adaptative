@@ -560,7 +560,9 @@ export class SettingsManager {
 	): boolean {
 		const userDisabled = this.legacyResourceFilter(kind).block;
 		if (matchesResourceProfilePattern(resourcePath, userDisabled ?? [], baseDir)) return true;
-		if (isResourceDisabledByTopLevelOverrides(this.settings, kind, resourcePath, baseDir)) return true;
+		for (const layer of [this.globalSettings, this.projectSettings, this.directoryProfileSettings]) {
+			if (isResourceDisabledByTopLevelOverrides(layer, kind, resourcePath, baseDir)) return true;
+		}
 		for (const profile of this.resolveActiveResourceProfiles(undefined, options)) {
 			const explicitBlocks = profile?.resources[kind]?.block ?? [];
 			if (matchesResourceProfilePattern(resourcePath, explicitBlocks, baseDir)) return true;
@@ -589,7 +591,10 @@ export class SettingsManager {
 		baseDir: string | readonly string[] = "",
 		options?: ResourceProfileLookupOptions,
 	): boolean {
-		return resourceProfileAllowsPath(this.getResourceProfileFilter(kind, options), resourcePath, baseDir);
+		return (
+			!this.isResourceExplicitlyDisabled(kind, resourcePath, baseDir, options) &&
+			resourceProfileAllowsPath(this.getResourceProfileFilter(kind, options), resourcePath, baseDir)
+		);
 	}
 	/** Whether the ACTIVE PROFILE alone denies this resource — the user's own legacy `disabledResources` list is ignored. A "withheld by the active resource profile" report must use this, not `isResourceAllowedByProfile`: that check merges the user's own disables in, so a plain user-disabled resource (no profile even mentioning it) would otherwise be misattributed to the profile. */
 	isResourceDeniedByActiveProfile(

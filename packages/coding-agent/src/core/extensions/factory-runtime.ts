@@ -67,7 +67,9 @@ export function createExtensionRuntime(): ExtensionRuntime {
 		getExternalResourceRoots: notInitialized,
 		getEffectiveResourceProfile: notInitialized,
 		registerMemoryProvider: notInitialized,
+		unregisterMemoryProvider: () => {},
 		registerContextMemoryProvider: notInitialized,
+		unregisterContextMemoryProvider: () => {},
 		reportSpawnedUsage: notInitialized,
 		reportManagedLane: notInitialized,
 		getHandoffPersonaGuidance: notInitialized,
@@ -178,10 +180,151 @@ export function createExtension(extensionPath: string, resolvedPath: string): Ex
 	};
 }
 
+type StagedProviderOp =
+	| { kind: "register"; name: string; config: ProviderConfig }
+	| { kind: "unregister"; name: string };
+type StagedEventSub = {
+	channel: string;
+	handler: (data: unknown) => void;
+	unsubscribed: boolean;
+	liveUnsubscribe?: () => void;
+};
+type MemoryProviderEntry = Parameters<ExtensionRuntime["registerMemoryProvider"]>[0];
+type ContextMemoryProviderEntry = Parameters<ExtensionRuntime["registerContextMemoryProvider"]>[0];
+type PendingProviderEntry = ExtensionRuntime["pendingProviderRegistrations"][number];
+type BoundProviderEntry = NonNullable<ReturnType<ExtensionRuntime["providerRegistrations"]["get"]>>;
+type ProviderUndoEntry =
+	| { kind: "pending-add"; entries: Set<PendingProviderEntry> }
+	| { kind: "pending-remove"; entries: PendingProviderEntry[] }
+	| { kind: "bound-register"; name: string; applied: BoundProviderEntry; previous?: BoundProviderEntry }
+	| { kind: "bound-unregister"; name: string; previous: BoundProviderEntry };
+
+interface StagedFactoryState {
+	ext: Extension;
+	flagValues: Map<string, boolean | string>;
+	memoryProviders: MemoryProviderEntry[];
+	contextMemoryProviders: ContextMemoryProviderEntry[];
+	providerOps: StagedProviderOp[];
+	eventSubscriptions: StagedEventSub[];
+}
+
 interface FactoryRegistrationState {
 	state: "pending" | "live" | "discarded";
-	staged?: { ext: Extension; flagValues: Map<string, boolean | string> };
+	staged?: StagedFactoryState;
 	assertAdmitted?: () => void;
+	assertAttemptActive?: () => void;
+}
+
+interface AttemptJournal {
+	recordFlag(name: string, value: boolean | string): void;
+	registerMemoryProvider(provider: MemoryProviderEntry): void;
+	registerContextMemoryProvider(provider: ContextMemoryProviderEntry): void;
+	registerProvider(name: string, config: ProviderConfig): void;
+	unregisterProvider(name: string): void;
+	rollback(): void;
+}
+
+function createAttemptJournal(runtime: ExtensionRuntime, extension: Extension): AttemptJournal {
+	const addedFlags: Array<{ name: string; value: boolean | string }> = [];
+	const addedMem: MemoryProviderEntry[] = [];
+	const addedCtxMem: ContextMemoryProviderEntry[] = [];
+	const providerOps: ProviderUndoEntry[] = [];
+	const deleteFromSet = <T>(map: Map<string, Set<T>>, item: T) => {
+		const set = map.get(extension.path);
+		if (!set) return;
+		set.delete(item);
+		if (set.size === 0) map.delete(extension.path);
+	};
+	return {
+		recordFlag: (name, value) => addedFlags.push({ name, value }),
+		registerMemoryProvider: (provider) => {
+			runtime.registerMemoryProvider(provider);
+			const set = runtime.memoryProvidersByExtension.get(extension.path) ?? new Set();
+			const had = set.has(provider);
+			set.add(provider);
+			runtime.memoryProvidersByExtension.set(extension.path, set);
+			if (!had) addedMem.push(provider);
+		},
+		registerContextMemoryProvider: (provider) => {
+			runtime.registerContextMemoryProvider(provider);
+			const set = runtime.contextMemoryProvidersByExtension.get(extension.path) ?? new Set();
+			const had = set.has(provider);
+			set.add(provider);
+			runtime.contextMemoryProvidersByExtension.set(extension.path, set);
+			if (!had) addedCtxMem.push(provider);
+		},
+		registerProvider: (name, config) => {
+			const prevPending = new Set(runtime.pendingProviderRegistrations);
+			const previous = runtime.providerRegistrations.get(name);
+			runtime.registerProvider(name, config, extension.path, extension.disposers);
+			const added = runtime.pendingProviderRegistrations.filter((entry) => !prevPending.has(entry));
+			if (added.length > 0) providerOps.push({ kind: "pending-add", entries: new Set(added) });
+			const applied = runtime.providerRegistrations.get(name);
+			if (applied && applied !== previous) providerOps.push({ kind: "bound-register", name, applied, previous });
+		},
+		unregisterProvider: (name) => {
+			const prevPending = runtime.pendingProviderRegistrations;
+			const previous = runtime.providerRegistrations.get(name);
+			runtime.unregisterProvider(name, extension.path, extension.disposers);
+			const curPending = new Set(runtime.pendingProviderRegistrations);
+			const removed = prevPending.filter((entry) => !curPending.has(entry));
+			if (removed.length > 0) providerOps.push({ kind: "pending-remove", entries: removed });
+			if (previous && !runtime.providerRegistrations.has(name)) {
+				providerOps.push({ kind: "bound-unregister", name, previous });
+			}
+		},
+		rollback: () => {
+			for (let i = providerOps.length - 1; i >= 0; i--) {
+				const op = providerOps[i]!;
+				if (op.kind === "pending-add") {
+					runtime.pendingProviderRegistrations = runtime.pendingProviderRegistrations.filter(
+						(entry) => !op.entries.has(entry),
+					);
+				} else if (op.kind === "pending-remove") {
+					const cur = new Set(runtime.pendingProviderRegistrations);
+					for (const entry of op.entries) if (!cur.has(entry)) runtime.pendingProviderRegistrations.push(entry);
+				} else if (op.kind === "bound-register") {
+					if (runtime.providerRegistrations.get(op.name) === op.applied) {
+						try {
+							runtime.unregisterProvider(op.name, op.applied.extensionPath, op.applied.owner);
+						} catch {}
+						if (op.previous && (!op.previous.owner || isExtensionOwnerActive(runtime, op.previous.owner))) {
+							try {
+								runtime.registerProvider(
+									op.name,
+									op.previous.config,
+									op.previous.extensionPath,
+									op.previous.owner,
+								);
+							} catch {}
+						}
+					}
+				} else if (
+					!runtime.providerRegistrations.has(op.name) &&
+					(!op.previous.owner || isExtensionOwnerActive(runtime, op.previous.owner))
+				) {
+					try {
+						runtime.registerProvider(op.name, op.previous.config, op.previous.extensionPath, op.previous.owner);
+					} catch {}
+				}
+			}
+			for (const p of addedMem) {
+				try {
+					runtime.unregisterMemoryProvider?.(p);
+				} catch {}
+				deleteFromSet(runtime.memoryProvidersByExtension, p);
+			}
+			for (const p of addedCtxMem) {
+				try {
+					runtime.unregisterContextMemoryProvider?.(p);
+				} catch {}
+				deleteFromSet(runtime.contextMemoryProvidersByExtension, p);
+			}
+			for (const { name, value } of addedFlags) {
+				if (runtime.flagValues.get(name) === value) runtime.flagValues.delete(name);
+			}
+		},
+	};
 }
 
 function createExtensionAPI(
@@ -191,18 +334,24 @@ function createExtensionAPI(
 	eventBus: EventBus,
 	agentDir: string,
 	registration: FactoryRegistrationState,
+	journal: AttemptJournal,
 ): ExtensionAPI {
 	const generationAbort = new AbortController();
-	// This host-owned disposer is registered before the factory receives the API, so generation
-	// teardown cancels admitted commands before any extension-owned disposer can wait on them.
 	extension.disposers.push(() => {
 		registration.state = "discarded";
 		registration.staged = undefined;
+		registration.assertAttemptActive = undefined;
 		generationAbort.abort();
 	});
 	const targetExtension = () =>
 		registration.state === "pending" && registration.staged ? registration.staged.ext : extension;
 	const sharedRuntime = runtime;
+	const assertRegistrationAdmitted = () => {
+		if (registration.state === "pending") registration.assertAttemptActive?.();
+		registration.assertAdmitted?.();
+		const denial = sharedRuntime.getExtensionDenial?.(extension);
+		if (denial !== undefined) throw new Error(denial);
+	};
 	runtime = new Proxy(sharedRuntime, {
 		get(target, property, receiver) {
 			if (property === "assertActive") {
@@ -263,14 +412,24 @@ function createExtensionAPI(
 		},
 		registerTool(tool: ToolDefinition): void {
 			runtime.assertActive();
-			registration.assertAdmitted?.();
+			assertRegistrationAdmitted();
 			runtime.assertResourceMutation?.();
-			// A malformed parameter schema used to be accepted here and only failed later, inside
-			// provider request serialization, taking every tool of the request down with it.
-			// Hand-ported from upstream acaa253cc (#9300).
 			if (typeof tool.parameters !== "object" || tool.parameters === null || Array.isArray(tool.parameters)) {
 				throw new Error(
 					`Tool "${tool.name}" registered by extension "${extension.path}" must define an object parameter schema.`,
+				);
+			}
+			if (tool.promptSnippet !== undefined && typeof tool.promptSnippet !== "string") {
+				throw new Error(
+					`Tool "${tool.name}" registered by extension "${extension.path}" has a non-string promptSnippet.`,
+				);
+			}
+			if (
+				tool.promptGuidelines !== undefined &&
+				(!Array.isArray(tool.promptGuidelines) || tool.promptGuidelines.some((line) => typeof line !== "string"))
+			) {
+				throw new Error(
+					`Tool "${tool.name}" registered by extension "${extension.path}" must define promptGuidelines as an array of strings.`,
 				);
 			}
 			assertExtensionToolName(tool.name);
@@ -292,7 +451,7 @@ function createExtensionAPI(
 		},
 		registerCommand(name: string, options: Omit<RegisteredCommand, "name" | "sourceInfo">): void {
 			runtime.assertActive();
-			registration.assertAdmitted?.();
+			assertRegistrationAdmitted();
 			runtime.assertResourceMutation?.();
 			targetExtension().commands.set(name, { name, sourceInfo: extension.sourceInfo, ...options });
 		},
@@ -304,7 +463,7 @@ function createExtensionAPI(
 			},
 		): void {
 			runtime.assertActive();
-			registration.assertAdmitted?.();
+			assertRegistrationAdmitted();
 			runtime.assertResourceMutation?.();
 			targetExtension().shortcuts.set(shortcut, { shortcut, extensionPath: extension.path, ...options });
 		},
@@ -313,7 +472,7 @@ function createExtensionAPI(
 			options: { description?: string; type: "boolean" | "string"; default?: boolean | string },
 		): void {
 			runtime.assertActive();
-			registration.assertAdmitted?.();
+			assertRegistrationAdmitted();
 			runtime.assertResourceMutation?.();
 			if (registration.state === "pending" && registration.staged) {
 				registration.staged.ext.flags.set(name, { name, extensionPath: extension.path, ...options });
@@ -326,8 +485,10 @@ function createExtensionAPI(
 				return;
 			}
 			extension.flags.set(name, { name, extensionPath: extension.path, ...options });
-			if (options.default !== undefined && !runtime.flagValues.has(name))
+			if (options.default !== undefined && !runtime.flagValues.has(name)) {
 				runtime.flagValues.set(name, options.default);
+				journal.recordFlag(name, options.default);
+			}
 		},
 		registerMessageRenderer<T>(customType: string, renderer: MessageRenderer<T>): void {
 			runtime.assertActive();
@@ -341,6 +502,11 @@ function createExtensionAPI(
 		},
 		getFlag(name: string) {
 			runtime.assertActive();
+			if (registration.state === "pending" && registration.staged?.ext.flags.has(name)) {
+				return runtime.flagValues.has(name)
+					? runtime.flagValues.get(name)
+					: registration.staged.flagValues.get(name);
+			}
 			return extension.flags.has(name) ? runtime.flagValues.get(name) : undefined;
 		},
 		sendMessage(message, options): void {
@@ -423,17 +589,19 @@ function createExtensionAPI(
 		},
 		registerMemoryProvider(provider): void {
 			runtime.assertActive();
-			runtime.registerMemoryProvider(provider);
-			const providers = runtime.memoryProvidersByExtension.get(extension.path) ?? new Set();
-			providers.add(provider);
-			runtime.memoryProvidersByExtension.set(extension.path, providers);
+			if (registration.state === "pending" && registration.staged) {
+				registration.staged.memoryProviders.push(provider);
+				return;
+			}
+			journal.registerMemoryProvider(provider);
 		},
 		registerContextMemoryProvider(provider): void {
 			runtime.assertActive();
-			runtime.registerContextMemoryProvider(provider);
-			const providers = runtime.contextMemoryProvidersByExtension.get(extension.path) ?? new Set();
-			providers.add(provider);
-			runtime.contextMemoryProvidersByExtension.set(extension.path, providers);
+			if (registration.state === "pending" && registration.staged) {
+				registration.staged.contextMemoryProviders.push(provider);
+				return;
+			}
+			journal.registerContextMemoryProvider(provider);
 		},
 		reportSpawnedUsage(usage, options): void {
 			runtime.assertActive();
@@ -469,12 +637,20 @@ function createExtensionAPI(
 		},
 		registerProvider(name, config): void {
 			runtime.assertActive();
-			registration.assertAdmitted?.();
-			runtime.registerProvider(name, config, extension.path, extension.disposers);
+			assertRegistrationAdmitted();
+			if (registration.state === "pending" && registration.staged) {
+				registration.staged.providerOps.push({ kind: "register", name, config });
+				return;
+			}
+			journal.registerProvider(name, config);
 		},
 		unregisterProvider(name): void {
 			runtime.assertActive();
-			runtime.unregisterProvider(name, extension.path, extension.disposers);
+			if (registration.state === "pending" && registration.staged) {
+				registration.staged.providerOps.push({ kind: "unregister", name });
+				return;
+			}
+			journal.unregisterProvider(name);
 		},
 		onDispose(disposer): void {
 			runtime.assertActive();
@@ -487,6 +663,15 @@ function createExtensionAPI(
 			},
 			on: (channel, handler) => {
 				runtime.assertActive();
+				if (registration.state === "pending" && registration.staged) {
+					const entry: StagedEventSub = { channel, handler, unsubscribed: false };
+					registration.staged.eventSubscriptions.push(entry);
+					return () => {
+						entry.unsubscribed = true;
+						entry.liveUnsubscribe?.();
+						entry.liveUnsubscribe = undefined;
+					};
+				}
 				const unsubscribe = eventBus.on(channel, handler);
 				extension.eventUnsubscribes.push(unsubscribe);
 				return unsubscribe;
@@ -508,8 +693,9 @@ function createFactoryAPI(
 	agentDir: string,
 	toolOnly: readonly string[] | undefined,
 	registration: FactoryRegistrationState,
+	journal: AttemptJournal,
 ): ExtensionAPI {
-	const api = createExtensionAPI(extension, runtime, cwd, eventBus, agentDir, registration);
+	const api = createExtensionAPI(extension, runtime, cwd, eventBus, agentDir, registration, journal);
 	if (toolOnly === undefined) return api;
 	try {
 		return createToolOnlyExtensionAPI(api, extension, toolOnly);
@@ -533,17 +719,33 @@ export async function runExtensionFactory(
 		factoryTimeoutMs: timeoutMs = EXTENSION_FACTORY_TIMEOUT_MS,
 		toolOnly,
 		assertAdmitted,
-	}: { factoryTimeoutMs?: number; toolOnly?: readonly string[]; assertAdmitted?: () => void } = {},
+		assertAttemptActive,
+	}: {
+		factoryTimeoutMs?: number;
+		toolOnly?: readonly string[];
+		assertAdmitted?: () => void;
+		assertAttemptActive?: () => void;
+	} = {},
 ): Promise<void> {
 	const registration: FactoryRegistrationState = {
 		state: "pending",
 		staged: extension.lazy
-			? { ext: createExtension(extension.path, extension.resolvedPath), flagValues: new Map() }
+			? {
+					ext: createExtension(extension.path, extension.resolvedPath),
+					flagValues: new Map(),
+					memoryProviders: [],
+					contextMemoryProviders: [],
+					providerOps: [],
+					eventSubscriptions: [],
+				}
 			: undefined,
 		assertAdmitted,
+		assertAttemptActive,
 	};
 	const wasLazyLoaded = Boolean(extension.lazy?.loaded);
-	const snapshot = snapshotExtensionLoadRuntime(runtime, extension);
+	const localSnapshot = snapshotLocalExtensionState(extension);
+	const journal = createAttemptJournal(runtime, extension);
+	let toolsCommitted = false;
 	const assertCurrent = () => {
 		runtime.assertActive();
 		if (
@@ -553,12 +755,15 @@ export async function runExtensionFactory(
 		) {
 			throw new Error(`Extension generation is no longer active: ${extension.path}`);
 		}
+		if (registration.state === "pending") registration.assertAttemptActive?.();
 		assertAdmitted?.();
+		const denial = runtime.getExtensionDenial?.(extension);
+		if (denial !== undefined) throw new Error(denial);
 	};
 	runtime.loadingGenerationOwners?.add(extension.disposers);
 	try {
 		assertCurrent();
-		const api = createFactoryAPI(extension, runtime, cwd, eventBus, agentDir, toolOnly, registration);
+		const api = createFactoryAPI(extension, runtime, cwd, eventBus, agentDir, toolOnly, registration, journal);
 		const completion = Promise.resolve().then(() => factory(api));
 		if (!(await runSettlesWithin(completion, Math.max(0, timeoutMs))))
 			throw new ExtensionFactoryTimeoutError(`Extension factory timed out after ${timeoutMs}ms`);
@@ -566,14 +771,12 @@ export async function runExtensionFactory(
 		assertCurrent();
 		if (registration.staged) {
 			runtime.assertResourceMutation?.();
-			registration.state = "live";
-			const { ext: stagedExt, flagValues: stagedFlagValues } = registration.staged;
+			const staged = registration.staged;
+			const { ext: stagedExt } = staged;
 			for (const [name, tool] of stagedExt.tools) extension.tools.set(name, tool);
 			for (const [name, cmd] of stagedExt.commands) extension.commands.set(name, cmd);
 			for (const [key, shortcut] of stagedExt.shortcuts) extension.shortcuts.set(key, shortcut);
 			for (const [name, flag] of stagedExt.flags) extension.flags.set(name, flag);
-			for (const [name, value] of stagedFlagValues)
-				if (!runtime.flagValues.has(name)) runtime.flagValues.set(name, value);
 			for (const [event, handlers] of stagedExt.handlers) {
 				const existing = extension.handlers.get(event) ?? [];
 				existing.push(...handlers);
@@ -582,22 +785,45 @@ export async function runExtensionFactory(
 			for (const [customType, renderer] of stagedExt.messageRenderers)
 				extension.messageRenderers.set(customType, renderer);
 			extension.markdownTransformers.push(...stagedExt.markdownTransformers);
-			registration.staged = undefined;
 			if (extension.lazy) extension.lazy.loaded = true;
 			runtime.refreshTools?.();
+			toolsCommitted = true;
+			for (const [name, value] of staged.flagValues) {
+				if (!runtime.flagValues.has(name)) {
+					runtime.flagValues.set(name, value);
+					journal.recordFlag(name, value);
+				}
+			}
+			for (const op of staged.providerOps) {
+				if (op.kind === "register") journal.registerProvider(op.name, op.config);
+				else journal.unregisterProvider(op.name);
+			}
+			for (const provider of staged.memoryProviders) journal.registerMemoryProvider(provider);
+			for (const provider of staged.contextMemoryProviders) journal.registerContextMemoryProvider(provider);
+			for (const sub of staged.eventSubscriptions) {
+				if (sub.unsubscribed) continue;
+				const unsub = eventBus.on(sub.channel, sub.handler);
+				sub.liveUnsubscribe = unsub;
+				extension.eventUnsubscribes.push(unsub);
+			}
+			registration.state = "live";
+			registration.staged = undefined;
+			registration.assertAttemptActive = undefined;
 		} else {
 			registration.state = "live";
+			registration.assertAttemptActive = undefined;
 		}
 	} catch (error) {
 		registration.state = "discarded";
 		registration.staged = undefined;
+		registration.assertAttemptActive = undefined;
 		if (extension.lazy) extension.lazy.loaded = wasLazyLoaded;
-		restoreExtensionLoadRuntime(runtime, extension, snapshot);
-		// A lazy factory may retry an ordinary failure. A timed-out factory can still be running.
+		restoreLocalExtensionState(extension, localSnapshot);
+		journal.rollback();
 		await disposeExtensionEventSubscriptions([extension], {
 			deactivate: !extension.lazy || error instanceof ExtensionFactoryTimeoutError,
 		});
-		if (!extension.lazy) {
+		if (!extension.lazy || toolsCommitted) {
 			try {
 				runtime.refreshTools?.();
 			} catch {}
@@ -608,72 +834,39 @@ export async function runExtensionFactory(
 	}
 }
 
-interface ExtensionLoadRuntimeSnapshot {
-	pendingProviderRegistrations: ExtensionRuntime["pendingProviderRegistrations"];
-	flagValues: Map<string, boolean | string>;
-	providerRegistrations: ExtensionRuntime["providerRegistrations"];
+interface LocalExtensionSnapshot {
 	tools: Extension["tools"];
 	commands: Extension["commands"];
+	handlers: Extension["handlers"];
+	messageRenderers: Extension["messageRenderers"];
+	flags: Extension["flags"];
+	shortcuts: Extension["shortcuts"];
 	markdownTransformers: Extension["markdownTransformers"];
 	storage: Extension["storage"];
 }
 
-/**
- * Snapshot both the shared runtime state and the loading extension's own registries, so a
- * mid-factory failure can be rolled back to exactly this point (F9). Tools/commands/markdown
- * transformers live on the `Extension` object itself, not the shared runtime, hence the extra
- * parameter.
- */
-function snapshotExtensionLoadRuntime(runtime: ExtensionRuntime, extension: Extension): ExtensionLoadRuntimeSnapshot {
+function snapshotLocalExtensionState(extension: Extension): LocalExtensionSnapshot {
 	return {
-		pendingProviderRegistrations: [...runtime.pendingProviderRegistrations],
-		flagValues: new Map(runtime.flagValues),
-		providerRegistrations: new Map(runtime.providerRegistrations),
 		tools: new Map(extension.tools),
 		commands: new Map(extension.commands),
+		handlers: new Map(Array.from(extension.handlers, ([event, list]) => [event, [...list]])),
+		messageRenderers: new Map(extension.messageRenderers),
+		flags: new Map(extension.flags),
+		shortcuts: new Map(extension.shortcuts),
 		markdownTransformers: [...extension.markdownTransformers],
 		storage: extension.storage,
 	};
 }
 
-function restoreExtensionLoadRuntime(
-	runtime: ExtensionRuntime,
-	extension: Extension,
-	snapshot: ExtensionLoadRuntimeSnapshot,
-): void {
-	for (const [name, current] of runtime.providerRegistrations) {
-		const previous = snapshot.providerRegistrations.get(name);
-		if (
-			!previous ||
-			previous.config !== current.config ||
-			previous.extensionPath !== current.extensionPath ||
-			previous.owner !== current.owner
-		) {
-			try {
-				runtime.unregisterProvider(name, current.extensionPath, current.owner);
-			} catch {}
-		}
-	}
-	for (const [name, previous] of snapshot.providerRegistrations) {
-		const current = runtime.providerRegistrations.get(name);
-		if (
-			current?.config === previous.config &&
-			current.extensionPath === previous.extensionPath &&
-			current.owner === previous.owner
-		)
-			continue;
-		try {
-			runtime.registerProvider(name, previous.config, previous.extensionPath, previous.owner);
-		} catch {}
-	}
-	runtime.pendingProviderRegistrations = snapshot.pendingProviderRegistrations;
-	runtime.flagValues.clear();
-	for (const [name, value] of snapshot.flagValues) runtime.flagValues.set(name, value);
-	// Only lazy tool placeholders exist before the first factory call.
+function restoreLocalExtensionState(extension: Extension, snapshot: LocalExtensionSnapshot): void {
 	extension.handlers.clear();
+	for (const [event, list] of snapshot.handlers) extension.handlers.set(event, list);
 	extension.messageRenderers.clear();
+	for (const [type, renderer] of snapshot.messageRenderers) extension.messageRenderers.set(type, renderer);
 	extension.flags.clear();
+	for (const [name, flag] of snapshot.flags) extension.flags.set(name, flag);
 	extension.shortcuts.clear();
+	for (const [key, shortcut] of snapshot.shortcuts) extension.shortcuts.set(key, shortcut);
 	extension.tools.clear();
 	for (const [name, tool] of snapshot.tools) extension.tools.set(name, tool);
 	extension.commands.clear();

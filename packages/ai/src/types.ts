@@ -7,15 +7,11 @@ import type { EventStream } from "./utils/generic-event-stream.ts";
  * class adds no members, so the two are mutually assignable.
  */
 export type AssistantMessageEventStream = EventStream<AssistantMessageEvent, AssistantMessage>;
-
 export type TextToolProtocolParseFailure = "overlap" | "unrecognized" | "unknown-tool" | "validation-failed";
-
 export type TextToolProtocolVariant = "tool-tag" | "tool-call" | "fenced-json" | "function-xml";
-
 export interface TextToolProtocolOptions {
 	variant?: TextToolProtocolVariant;
 }
-
 export type KnownApi =
 	| "openai-completions"
 	| "mistral-conversations"
@@ -28,13 +24,9 @@ export type KnownApi =
 	| "google-antigravity"
 	| "google-vertex"
 	| "command-code-generate";
-
 export type Api = KnownApi | (string & {});
-
 export type KnownImagesApi = "openrouter-images";
-
 export type ImagesApi = KnownImagesApi | (string & {});
-
 export type KnownProvider =
 	| "amazon-bedrock"
 	| "anthropic"
@@ -75,11 +67,8 @@ export type KnownProvider =
 	| "xiaomi-token-plan-sgp"
 	| "typesafe";
 export type Provider = KnownProvider | string;
-
 export type KnownImagesProvider = "openrouter";
-
 export type ImagesProvider = KnownImagesProvider | string;
-
 export const VALID_THINKING_LEVELS = [
 	"off",
 	"minimal",
@@ -93,13 +82,11 @@ export const VALID_THINKING_LEVELS = [
 ] as const;
 export type ModelThinkingLevel = (typeof VALID_THINKING_LEVELS)[number];
 export type ThinkingLevel = Exclude<ModelThinkingLevel, "off">;
-
 // Persistent is a mode, never a stronger effort to pick when clamping or escalating.
 export const RANKED_THINKING_LEVELS: readonly ModelThinkingLevel[] = VALID_THINKING_LEVELS.filter(
 	(level) => level !== "persistent",
 );
 export type ThinkingLevelMap = Partial<Record<ModelThinkingLevel, string | null>>;
-
 /** Token budgets for each thinking level (token-based providers only) */
 export interface ThinkingBudgets {
 	minimal?: number;
@@ -107,20 +94,16 @@ export interface ThinkingBudgets {
 	medium?: number;
 	high?: number;
 }
-
 // Base options all providers share
 export type CacheRetention = "none" | "short" | "long";
 export type ReasoningMode = "standard" | "pro";
 export type ReasoningContext = "auto" | "current_turn" | "all_turns";
-
 export interface PromptCacheOptions {
 	mode: "implicit" | "explicit";
 	ttl: "30m";
 }
-
 export type Transport = "sse" | "websocket" | "websocket-cached" | "auto";
 export type ServiceTier = "auto" | "default" | "fast" | "flex" | "scale" | "priority" | "ultrafast" | null;
-
 /** Provider-advertised processing tier; availability is model/account specific. */
 export interface ModelServiceTier {
 	id: string;
@@ -129,12 +112,10 @@ export interface ModelServiceTier {
 }
 export type OpenAICodexCyberAccessProgram = "standard" | "daybreak_blue" | "daybreak_red";
 export type SessionAffinityFormat = "openai" | "openai-nosession" | "openrouter";
-
 export interface ProviderResponse {
 	status: number;
 	headers: Record<string, string>;
 }
-
 export interface TextToolProtocolParseEvent {
 	provider: string;
 	model: string;
@@ -144,7 +125,6 @@ export interface TextToolProtocolParseEvent {
 	textLength: number;
 	reason?: TextToolProtocolParseFailure;
 }
-
 export interface InteractiveAuthRecoveryRequest {
 	method: "aws-sso";
 	providerId: string;
@@ -153,9 +133,7 @@ export interface InteractiveAuthRecoveryRequest {
 	errorMessage: string;
 	signal?: AbortSignal;
 }
-
 export type InteractiveAuthRecoveryHandler = (request: InteractiveAuthRecoveryRequest) => boolean | Promise<boolean>;
-
 /** Physical provider completion, independent of a caller's cancellation or watchdog result. */
 export interface ProviderResponseTicket {
 	/** Terminal callbacks must be synchronous and infallible; retain their own diagnostics. */
@@ -164,7 +142,6 @@ export interface ProviderResponseTicket {
 	markPreWire?(): void;
 	markWireSent?(): void;
 }
-
 export interface ProviderResponseObserver {
 	/**
 	 * Called once immediately before transport. Run every refusal, including the request signal,
@@ -174,7 +151,6 @@ export interface ProviderResponseObserver {
 	 */
 	begin(model: Model<Api>, signal?: AbortSignal): ProviderResponseTicket;
 }
-
 export interface StreamOptions {
 	/** Host-only physical request lifetime, consumed before provider dispatch. */
 	providerResponseObserver?: ProviderResponseObserver;
@@ -304,9 +280,7 @@ export interface StreamOptions {
 	/** Shape-only result of text-protocol parsing, used for model adaptation. */
 	onTextToolProtocolParse?: (event: TextToolProtocolParseEvent) => void | Promise<void>;
 }
-
 export type ProviderStreamOptions = StreamOptions & Record<string, unknown>;
-
 export interface ImagesOptions {
 	signal?: AbortSignal;
 	apiKey?: string;
@@ -347,16 +321,13 @@ export interface ImagesOptions {
 	 */
 	metadata?: Record<string, unknown>;
 }
-
 export type ProviderImagesOptions = ImagesOptions & Record<string, unknown>;
-
 // Unified options with reasoning passed to streamSimple() and completeSimple()
 export interface SimpleStreamOptions extends StreamOptions {
 	reasoning?: ModelThinkingLevel;
 	/** Custom token budgets for thinking levels (token-based providers only) */
 	thinkingBudgets?: ThinkingBudgets;
 }
-
 // Generic StreamFunction with typed options.
 //
 // Contract:
@@ -370,19 +341,16 @@ export type StreamFunction<TApi extends Api = Api, TOptions extends StreamOption
 	context: Context,
 	options?: TOptions,
 ) => AssistantMessageEventStream;
-
 export type ImagesFunction<TApi extends ImagesApi = ImagesApi, TOptions extends ImagesOptions = ImagesOptions> = (
 	model: ImagesModel<TApi>,
 	context: ImagesContext,
 	options?: TOptions,
 ) => Promise<AssistantImages>;
-
 export interface TextSignatureV1 {
 	v: 1;
 	id: string;
 	phase?: "commentary" | "final_answer";
 }
-
 export interface TextContent {
 	type: "text";
 	text: string;
@@ -393,7 +361,6 @@ export interface TextContent {
 	 */
 	cacheBoundary?: true;
 }
-
 export interface ThinkingContent {
 	type: "thinking";
 	thinking: string;
@@ -403,19 +370,16 @@ export interface ThinkingContent {
 	 *  to the API for multi-turn continuity. */
 	redacted?: boolean;
 }
-
 export interface ImageContent {
 	type: "image";
 	data: string; // base64 encoded image data
 	mimeType: string; // e.g., "image/jpeg", "image/png"
 }
-
 /** Captured native tool-search definitions. Names already use the provider's wire spelling. */
 export interface ToolSearchResult {
 	tools: Tool[];
 	strict: boolean | null;
 }
-
 export interface ToolCall {
 	type: "toolCall";
 	id: string;
@@ -429,25 +393,21 @@ export interface ToolCall {
 	/** Client tool-search definitions captured from its accepted request, with the native item id when the call was one. */
 	toolSearch?: ToolSearchResult & { id?: string };
 }
-
 export interface UsageCredit {
 	type: string;
 	amount: number;
 	minimum: number;
 }
-
 export interface UsageModalityTokens {
 	modality?: string;
 	tokens: number;
 }
-
 export interface UsageBillableUnits {
 	textCount?: number;
 	imageCount?: number;
 	videoDurationSeconds?: number;
 	audioDurationSeconds?: number;
 }
-
 /** Provider-supplied breakdowns, not additional tokens or dollar-denominated costs. */
 export interface UsageDetails {
 	promptTokens?: number;
@@ -469,7 +429,6 @@ export interface UsageDetails {
 	serviceTier?: string;
 	inferenceRegion?: string;
 }
-
 export interface Usage {
 	input: number;
 	output: number;
@@ -487,15 +446,12 @@ export interface Usage {
 		total: number;
 	};
 }
-
 export type StopReason = "stop" | "length" | "toolUse" | "error" | "aborted";
-
 export interface UserMessage {
 	role: "user";
 	content: string | (TextContent | ImageContent)[];
 	timestamp: number; // Unix timestamp in milliseconds
 }
-
 export interface AssistantMessage {
 	role: "assistant";
 	content: (TextContent | ThinkingContent | ToolCall)[];
@@ -510,7 +466,6 @@ export interface AssistantMessage {
 	errorMessage?: string;
 	timestamp: number; // Unix timestamp in milliseconds
 }
-
 /**
  * Why an errored tool result is an error.
  *
@@ -520,7 +475,6 @@ export interface AssistantMessage {
  * for completed operations.
  */
 export type ToolErrorKind = "tool_failure" | "operation_outcome";
-
 export interface ToolResultMessage<TDetails = any> {
 	role: "toolResult";
 	toolCallId: string;
@@ -536,18 +490,13 @@ export interface ToolResultMessage<TDetails = any> {
 	errorKind?: ToolErrorKind;
 	timestamp: number; // Unix timestamp in milliseconds
 }
-
 export type Message = UserMessage | AssistantMessage | ToolResultMessage;
-
 export type ImagesInputContent = TextContent | ImageContent;
 export type ImagesOutputContent = TextContent | ImageContent;
-
 export interface ImagesContext {
 	input: ImagesInputContent[];
 }
-
 export type ImagesStopReason = "stop" | "error" | "aborted";
-
 export interface AssistantImages {
 	api: ImagesApi;
 	provider: ImagesProvider;
@@ -572,13 +521,11 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 	 */
 	neverDefer?: boolean;
 }
-
 export interface Context {
 	systemPrompt?: string;
 	messages: Message[];
 	tools?: Tool[];
 }
-
 /**
  * Event protocol for AssistantMessageEventStream.
  *
@@ -600,7 +547,6 @@ export type AssistantMessageEvent =
 	| { type: "toolcall_end"; contentIndex: number; toolCall: ToolCall; partial: AssistantMessage }
 	| { type: "done"; reason: Extract<StopReason, "stop" | "length" | "toolUse">; message: AssistantMessage }
 	| { type: "error"; reason: Extract<StopReason, "aborted" | "error">; error: AssistantMessage };
-
 /**
  * Compatibility settings for OpenAI-compatible completions APIs.
  * Use this to override URL-based auto-detection for custom providers.
@@ -653,7 +599,6 @@ export interface OpenAICompletionsCompat {
 	/** Whether the provider supports long prompt cache retention (`prompt_cache_retention: "24h"` or Anthropic-style `cache_control.ttl: "1h"`, depending on format). Default: true. */
 	supportsLongCacheRetention?: boolean;
 }
-
 /** Compatibility settings for OpenAI Responses APIs. */
 export interface OpenAIResponsesCompat {
 	/** Header format for session affinity. OpenRouter uses `x-session-id`; `openai-nosession` omits `session_id`. Default: auto-detected. */
@@ -665,12 +610,10 @@ export interface OpenAIResponsesCompat {
 	/** Whether the provider supports `prompt_cache_retention: "24h"`. Default: true. */
 	supportsLongCacheRetention?: boolean;
 }
-
 /** An explicit native tool-search capability override for the model and endpoint. */
 export interface NativeToolSearchCompat {
 	supportsToolSearch?: boolean;
 }
-
 /** Compatibility settings for Anthropic Messages-compatible APIs. */
 export interface AnthropicMessagesCompat extends NativeToolSearchCompat {
 	/** Authentication header shape for Anthropic-compatible endpoints. Default: "api-key". */
@@ -720,7 +663,6 @@ export interface AnthropicMessagesCompat extends NativeToolSearchCompat {
 	/** Whether to replay empty thinking signatures as `signature: ""` instead of converting thinking to text. Default: false. */
 	allowEmptySignature?: boolean;
 }
-
 /**
  * OpenRouter provider routing preferences.
  * Controls which upstream providers OpenRouter routes requests to.
@@ -795,7 +737,6 @@ export interface OpenRouterRouting {
 				p99?: number;
 		  };
 }
-
 /**
  * Vercel AI Gateway routing preferences.
  * Controls which upstream providers the gateway routes requests to.
@@ -807,7 +748,6 @@ export interface VercelGatewayRouting {
 	/** List of provider slugs to try in order (e.g., ["anthropic", "openai"]). */
 	order?: string[];
 }
-
 export interface ModelCostTier {
 	inputTokensAbove: number;
 	input?: number;
@@ -815,7 +755,6 @@ export interface ModelCostTier {
 	cacheRead?: number;
 	cacheWrite?: number;
 }
-
 export interface ModelCost {
 	input: number; // $/million tokens
 	output: number; // $/million tokens
@@ -823,7 +762,6 @@ export interface ModelCost {
 	cacheWrite: number; // $/million tokens
 	tiers?: ModelCostTier[];
 }
-
 // Model interface for the unified model system
 export interface Model<TApi extends Api> {
 	id: string;
@@ -915,7 +853,6 @@ export interface Model<TApi extends Api> {
 	 */
 	kind?: "judge";
 }
-
 export interface ImagesModel<TApi extends ImagesApi>
 	extends Omit<Model<Api>, "api" | "provider" | "reasoning" | "contextWindow" | "maxTokens" | "compat"> {
 	api: TApi;

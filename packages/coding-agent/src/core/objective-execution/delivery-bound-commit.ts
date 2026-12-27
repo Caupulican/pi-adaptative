@@ -1,31 +1,41 @@
 /** Bound scratch-admin-dir commit, atomic ref publication, and locked real-index sync. */
-import { createHash } from "node:crypto";
 import {
 	chmodSync,
 	closeSync,
 	constants,
 	fstatSync,
-	fsyncSync,
-	ftruncateSync,
 	lstatSync,
 	mkdirSync,
 	openSync,
-	readSync,
 	realpathSync,
-	renameSync,
 	type Stats,
 	statSync,
-	unlinkSync,
 	writeFileSync,
-	writeSync,
 } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { sanitizeDeliveryErrorText } from "../../kernel/delivery-intent.ts";
+import { resolveAnchoredRealpathSync } from "../../kernel/path-scope.ts";
 import { readBoundedFileSync } from "../../kernel/storage/bounded-file.ts";
-import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
 import { execCommand, withoutInheritedGitLocation } from "../util/exec.ts";
 import { createProcessScratchDirectory, removeProcessScratchDirectory } from "../util/process-scratch.ts";
+import {
+	acquireOwnedLockSync,
+	appendWorktreeHeadReflog,
+	assertRegularIndexFileSync,
+	copyRegularFileToPathSync,
+	type FileIdentity,
+	hasExpectedLockBytesSync,
+	installOwnedLockSync,
+	isOwnedLockPathSync,
+	matchesDirIdentitySync,
+	type OwnedLockHandle,
+	readHeadLineSync,
+	releaseOwnedLockSync,
+	replaceLockFromFileSync,
+	sha256FdSync,
+	writeOwnedLockBytesSync,
+} from "./delivery-lock-reflog.ts";
 
 const LOCAL_GIT_TIMEOUT_MS = 30_000;
 const RECONCILE_TIMEOUT_MS = 5_000;
@@ -33,11 +43,9 @@ const POST_COMMIT_TIMEOUT_MS = 10_000;
 const GIT_OUTPUT_MAX_BYTES = 1_048_576;
 const REPO_CONFIG_MAX_BYTES = 262_144;
 const WORKTREE_CONFIG_MAX_BYTES = 65_536;
-const HEAD_FILE_MAX_BYTES = 4096;
-const COPY_CHUNK_BYTES = 64 * 1024;
 const PER_WORKTREE_HEAD_REF_RE = /^refs\/(?:worktree|bisect|rewritten)\//u;
 const SCRATCH_HOOK_NAMES = ["pre-commit", "prepare-commit-msg", "commit-msg"] as const;
-const EMPTY_SHA256 = sha256Hex(Buffer.alloc(0));
+const BOUND_HOOK_NAMES = [...SCRATCH_HOOK_NAMES, "reference-transaction"] as const;
 
 export class CommitIndexSyncError extends Error {
 	readonly sha: string;
@@ -106,7 +114,9 @@ export interface BoundCommitGitOps {
 export interface WriteBoundCommitInput {
 	readonly deliveryRoot: string;
 	readonly resolvedGitDir: string;
+	readonly gitDirId: FileIdentity;
 	readonly commonDir: string;
+	readonly commonDirId: FileIdentity;
 	readonly directory: string;
 	readonly tempIndex: string;
 	readonly approvedParent: string;
@@ -117,23 +127,11 @@ export interface WriteBoundCommitInput {
 	readonly message: string;
 	readonly signal?: AbortSignal;
 	readonly assertAuthority?: () => void;
+	readonly assertApprovalBinding?: () => void;
+	readonly beginPublication?: () => void;
 	readonly assertReadyToWrite: (signal?: AbortSignal, beforeWrite?: () => void, assertAuthority?: () => void) => void;
 	readonly candidateChanged: (reason: string) => Error;
 	readonly git: BoundCommitGitOps;
-}
-
-interface OwnedLockIdentity {
-	readonly dev: bigint;
-	readonly ino: bigint;
-	expectedSize: bigint;
-	expectedDigest: string;
-}
-
-interface OwnedLockHandle {
-	readonly path: string;
-	fd: number | undefined;
-	readonly id: OwnedLockIdentity;
-	owned: boolean;
 }
 
 function formatIndexGitError(raw: unknown): string {
@@ -219,243 +217,6 @@ export async function expectedOwnedIndexStateFromTree(
 		.map((e) => `${e.mode} ${e.oid} 0\t${e.path}`)
 		.sort()
 		.join("\0");
-}
-
-function assertRegularIndexFileSync(indexPath: string): void {
-	const st = lstatSync(indexPath);
-	if (st.isSymbolicLink() || !st.isFile()) {
-		throw new Error("index_not_regular_file");
-	}
-}
-
-function writeAllSync(fd: number, buffer: Buffer, length: number, position?: number): void {
-	let offset = 0;
-	while (offset < length) {
-		const pos = position !== undefined ? position + offset : undefined;
-		offset += writeSync(fd, buffer, offset, length - offset, pos);
-	}
-}
-
-function copyFdToFdSync(srcFd: number, dstFd: number): { readonly size: bigint; readonly digest: string } {
-	const hash = createHash("sha256");
-	const buf = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
-	let dstOffset = 0;
-	while (true) {
-		const n = readSync(srcFd, buf, 0, buf.length, dstOffset);
-		if (n === 0) break;
-		hash.update(buf.subarray(0, n));
-		writeAllSync(dstFd, buf, n, dstOffset);
-		dstOffset += n;
-	}
-	return { size: BigInt(dstOffset), digest: hash.digest("hex") };
-}
-
-function sha256FdSync(fd: number): string {
-	const hash = createHash("sha256");
-	const buf = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
-	let offset = 0;
-	while (true) {
-		const n = readSync(fd, buf, 0, buf.length, offset);
-		if (n === 0) break;
-		hash.update(buf.subarray(0, n));
-		offset += n;
-	}
-	return hash.digest("hex");
-}
-
-function withRegularReadFdSync<T>(srcPath: string, fn: (srcFd: number) => T): T {
-	assertRegularIndexFileSync(srcPath);
-	const srcFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
-	const srcFd = openSync(srcPath, srcFlags);
-	try {
-		if (!fstatSync(srcFd).isFile()) throw new Error("index_not_regular_file");
-		return fn(srcFd);
-	} finally {
-		closeSync(srcFd);
-	}
-}
-
-function copyRegularFileToPathSync(srcPath: string, dstPath: string): void {
-	withRegularReadFdSync(srcPath, (srcFd) => {
-		const dstFd = openSync(dstPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-		try {
-			copyFdToFdSync(srcFd, dstFd);
-		} finally {
-			closeSync(dstFd);
-		}
-	});
-}
-
-function matchesLockInode(
-	st: { isFile(): boolean; isSymbolicLink?(): boolean; dev: bigint; ino: bigint },
-	id: OwnedLockIdentity,
-	checkSymlink: boolean,
-): boolean {
-	if (checkSymlink && st.isSymbolicLink?.()) return false;
-	return st.isFile() && st.dev === id.dev && st.ino === id.ino;
-}
-
-function acquireOwnedLockSync(lockPath: string): OwnedLockHandle {
-	let fd: number | undefined = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR, 0o666);
-	let acquiredId: { dev: bigint; ino: bigint } | undefined;
-	try {
-		const fst = fstatSync(fd, { bigint: true });
-		if (!fst.isFile()) throw new Error("lock_not_regular_file");
-		acquiredId = { dev: fst.dev, ino: fst.ino };
-		const id: OwnedLockIdentity = {
-			dev: fst.dev,
-			ino: fst.ino,
-			expectedSize: fst.size,
-			expectedDigest: EMPTY_SHA256,
-		};
-		return { path: lockPath, fd, id, owned: true };
-	} catch (error) {
-		if (fd !== undefined) {
-			const toClose = fd;
-			fd = undefined;
-			try {
-				closeSync(toClose);
-			} catch {
-				// Ignore close failure on unwind.
-			}
-		}
-		if (acquiredId && acquiredId.ino !== 0n) {
-			try {
-				const lst = lstatSync(lockPath, { bigint: true });
-				if (!lst.isSymbolicLink() && lst.isFile() && lst.dev === acquiredId.dev && lst.ino === acquiredId.ino) {
-					unlinkSync(lockPath);
-				}
-			} catch {
-				// Ignore unlink failure on unwind.
-			}
-		}
-		throw error;
-	}
-}
-
-function isOwnedLockPathSync(handle: OwnedLockHandle): boolean {
-	if (handle.fd !== undefined) {
-		try {
-			const fst = fstatSync(handle.fd, { bigint: true });
-			if (fst.nlink <= 0n || !fst.isFile()) return false;
-			if (handle.id.ino !== 0n && !matchesLockInode(fst, handle.id, false)) return false;
-		} catch {
-			return false;
-		}
-	}
-	try {
-		const lst = lstatSync(handle.path, { bigint: true });
-		if (lst.isSymbolicLink() || !lst.isFile()) return false;
-		if (handle.id.ino !== 0n && !matchesLockInode(lst, handle.id, true)) return false;
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-function hasExpectedLockBytesSync(handle: OwnedLockHandle): boolean {
-	if (!isOwnedLockPathSync(handle)) return false;
-	if (handle.fd !== undefined) {
-		try {
-			const fst = fstatSync(handle.fd, { bigint: true });
-			if (fst.size !== handle.id.expectedSize || sha256FdSync(handle.fd) !== handle.id.expectedDigest) return false;
-		} catch {
-			return false;
-		}
-	}
-	try {
-		const lst = lstatSync(handle.path, { bigint: true });
-		if (lst.isSymbolicLink() || !lst.isFile() || lst.size !== handle.id.expectedSize) return false;
-		return withRegularReadFdSync(handle.path, (fd) => sha256FdSync(fd) === handle.id.expectedDigest);
-	} catch {
-		return false;
-	}
-}
-
-function replaceLockFromFileSync(srcPath: string, handle: OwnedLockHandle): void {
-	if (!handle.owned || handle.fd === undefined) throw new Error("lock_not_owned");
-	const dstFd = handle.fd;
-	const { size, digest } = withRegularReadFdSync(srcPath, (srcFd) => {
-		ftruncateSync(dstFd, 0);
-		const copied = copyFdToFdSync(srcFd, dstFd);
-		fsyncSync(dstFd);
-		return copied;
-	});
-	handle.id.expectedSize = size;
-	handle.id.expectedDigest = digest;
-}
-
-function writeOwnedLockBytesSync(handle: OwnedLockHandle, data: Buffer): void {
-	if (!handle.owned || handle.fd === undefined) throw new Error("lock_not_owned");
-	ftruncateSync(handle.fd, 0);
-	writeAllSync(handle.fd, data, data.length, 0);
-	fsyncSync(handle.fd);
-	handle.id.expectedSize = BigInt(data.length);
-	handle.id.expectedDigest = sha256Hex(data);
-}
-
-function closeHandleFdSync(handle: OwnedLockHandle): void {
-	if (handle.fd === undefined) return;
-	const fd = handle.fd;
-	handle.fd = undefined;
-	closeSync(fd);
-}
-
-function installOwnedLockSync(handle: OwnedLockHandle, targetPath: string): void {
-	if (!handle.owned) throw new Error("lock_lost");
-	if (!isOwnedLockPathSync(handle)) {
-		handle.owned = false;
-		throw new Error("lock_lost");
-	}
-	if (!hasExpectedLockBytesSync(handle)) throw new Error("lock_tampered");
-	if (process.platform === "win32") {
-		closeHandleFdSync(handle);
-		if (!isOwnedLockPathSync(handle)) {
-			handle.owned = false;
-			throw new Error("lock_lost");
-		}
-		if (!hasExpectedLockBytesSync(handle)) throw new Error("lock_tampered");
-		renameSync(handle.path, targetPath);
-		handle.owned = false;
-		return;
-	}
-	renameSync(handle.path, targetPath);
-	handle.owned = false;
-	try {
-		closeHandleFdSync(handle);
-	} catch {
-		// Rename already committed; failing to close the descriptor cannot undo the install.
-	}
-}
-
-function releaseOwnedLockSync(handle: OwnedLockHandle): void {
-	if (!handle.owned) {
-		try {
-			closeHandleFdSync(handle);
-		} catch {
-			// Ignore close failure while unwinding.
-		}
-		return;
-	}
-	try {
-		if (process.platform === "win32") {
-			try {
-				closeHandleFdSync(handle);
-			} catch {
-				// Proceed to path verification so our own lockfile is not leaked unnecessarily.
-			}
-		}
-		if (isOwnedLockPathSync(handle)) unlinkSync(handle.path);
-	} catch {
-		// Ignore cleanup failure; callers already receive the primary error (or CommitIndexSyncError).
-	} finally {
-		handle.owned = false;
-		try {
-			closeHandleFdSync(handle);
-		} catch {
-			// Ignore close failure while unwinding.
-		}
-	}
 }
 
 function buildOwnedIndexInfo(treeOut: string, paths: readonly string[], oidLength: number): string {
@@ -555,8 +316,8 @@ function sha256HookFileSync(hookPath: string): { readonly resolvedPath: string; 
 	}
 }
 
-function captureScratchHooksSnapSync(realHooksDir: string | undefined): string {
-	return SCRATCH_HOOK_NAMES.map((hookName) => {
+function captureBoundHooksSnapSync(realHooksDir: string | undefined): string {
+	return BOUND_HOOK_NAMES.map((hookName) => {
 		const info = inspectExecutableHookSync(realHooksDir, hookName);
 		if (!info) return `${hookName}:absent`;
 		const { resolvedPath, sha256 } = sha256HookFileSync(info.hookPath);
@@ -690,56 +451,6 @@ export async function prepareSignedTagObject(
 	}
 }
 
-async function appendWorktreeHeadReflog(input: {
-	readonly deliveryRoot: string;
-	readonly resolvedGitDir: string;
-	readonly realCfg: string;
-	readonly approvedParent: string;
-	readonly sha: string;
-	readonly message: string;
-	readonly git: BoundCommitGitOps;
-}): Promise<void> {
-	const { deliveryRoot, resolvedGitDir, realCfg, approvedParent, sha, message, git } = input;
-	const logsDir = join(resolvedGitDir, "logs");
-	const headLogPath = join(logsDir, "HEAD");
-	const logsSt = lstatSync(logsDir, { throwIfNoEntry: false });
-	if (logsSt && (logsSt.isSymbolicLink() || !logsSt.isDirectory())) return;
-	const headLogSt = lstatSync(headLogPath, { throwIfNoEntry: false });
-	if (headLogSt && (headLogSt.isSymbolicLink() || !headLogSt.isFile())) return;
-	const logCfg = parseLastConfigValue(realCfg, "core.logallrefupdates");
-	const reflogEnabled = logCfg === undefined || /^(?:true|always|1|yes|on)$/iu.test(logCfg.trim());
-	const headLogExists = headLogSt !== undefined && !headLogSt.isSymbolicLink() && headLogSt.isFile();
-	if (!reflogEnabled && !headLogExists) return;
-	const ident = (
-		await git.text(deliveryRoot, ["show", "-s", "--format=%cn <%ce> %cd", "--date=raw", sha], {
-			signal: AbortSignal.timeout(RECONCILE_TIMEOUT_MS),
-		})
-	).replace(/[\t\r\n\0]/gu, " ");
-	if (!ident) return;
-	const sanitizedSubject = message
-		.split(/\r?\n/u, 1)[0]!
-		.replace(/[\t\r\n\0]/gu, " ")
-		.slice(0, 200);
-	if (!logsSt) mkdirSync(logsDir, { mode: 0o777 });
-	const recheckLogs = lstatSync(logsDir);
-	if (recheckLogs.isSymbolicLink() || !recheckLogs.isDirectory()) return;
-	const flags = constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0);
-	const fd = openSync(headLogPath, flags, 0o666);
-	try {
-		if (!fstatSync(fd).isFile()) return;
-		const line = Buffer.from(`${approvedParent} ${sha} ${ident}\tcommit: ${sanitizedSubject}\n`, "utf8");
-		writeAllSync(fd, line, line.length);
-	} finally {
-		closeSync(fd);
-	}
-}
-
-function readHeadLineSync(headPath: string): string {
-	return readBoundedFileSync(headPath, HEAD_FILE_MAX_BYTES, "HEAD")
-		.toString("utf8")
-		.replace(/\r?\n$/u, "");
-}
-
 type HeadReconciliation =
 	| { readonly status: "published_exact" }
 	| { readonly status: "published_superseded" }
@@ -782,7 +493,9 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 	const {
 		deliveryRoot,
 		resolvedGitDir,
+		gitDirId,
 		commonDir,
+		commonDirId,
 		directory,
 		tempIndex,
 		approvedParent,
@@ -793,6 +506,8 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 		message,
 		signal,
 		assertAuthority,
+		assertApprovalBinding,
+		beginPublication,
 		assertReadyToWrite,
 		candidateChanged,
 		git,
@@ -859,14 +574,19 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 	const initialEnvSnap = captureCommitEnvSnap();
 	const scratchHooksDir = join(directory, "hooks");
 	mkdirSync(scratchHooksDir);
-	const initialScratchHooksSnap = SCRATCH_HOOK_NAMES.map((hookName) => {
+	let initialHasRefTxHook = false;
+	const initialHooksSnap = BOUND_HOOK_NAMES.map((hookName) => {
 		const info = inspectExecutableHookSync(realHooksDir, hookName);
 		if (!info) return `${hookName}:absent`;
+		if (hookName === "reference-transaction") initialHasRefTxHook = true;
 		const { resolvedPath, sha256 } = sha256HookFileSync(info.hookPath);
-		const shimPath = join(scratchHooksDir, hookName);
-		const escaped = info.hookPath.replace(/\\/g, "/").replace(/'/g, "'\\''");
-		writeFileSync(shimPath, `#!/bin/sh\nexec '${escaped}' "$@"\n`, "utf8");
-		if (process.platform !== "win32") chmodSync(shimPath, 0o755);
+		if (hookName !== "reference-transaction") {
+			const shimPath = join(scratchHooksDir, hookName);
+			const execTarget = process.platform === "win32" ? info.hookPath.replace(/\\/g, "/") : info.hookPath;
+			const escaped = execTarget.replace(/'/g, "'\\''");
+			writeFileSync(shimPath, `#!/bin/sh\nexec '${escaped}' "$@"\n`, "utf8");
+			if (process.platform !== "win32") chmodSync(shimPath, 0o755);
+		}
 		return `${hookName}:${resolvedPath}:${info.mode}:${sha256}`;
 	}).join("\0");
 	await git.text(
@@ -962,31 +682,55 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 			if (liveCfg !== realCfg || captureCommitEnvSnap() !== initialEnvSnap) {
 				throw candidateChanged("commit_config_changed");
 			}
-			if (captureScratchHooksSnapSync(realHooksDir) !== initialScratchHooksSnap) {
-				throw candidateChanged("commit_hooks_changed");
-			}
-			if (!isOwnedLockPathSync(headLock)) {
-				headLock.owned = false;
-				throw candidateChanged("head_lock_lost");
-			}
-			const recheckedHeadText = readHeadLineSync(realHeadPath);
-			if (
-				(headRefBefore !== undefined && recheckedHeadText !== `ref: ${headRefBefore}`) ||
-				(headRefBefore === undefined && recheckedHeadText !== approvedParent)
-			) {
-				throw candidateChanged("commit_parent_mismatch");
-			}
-			if (!hasExpectedLockBytesSync(indexLock)) {
-				if (!isOwnedLockPathSync(indexLock)) indexLock.owned = false;
-				throw candidateChanged("index_lock_lost");
-			}
-			const hasRefTxHook = hasExecutableHookSync(realHooksDir, "reference-transaction");
+			const assertHeadAndLocksSync = (expectedHead: string) => {
+				signal?.throwIfAborted();
+				assertApprovalBinding?.();
+				if (captureBoundHooksSnapSync(realHooksDir) !== initialHooksSnap) {
+					throw candidateChanged("commit_hooks_changed");
+				}
+				if (!isOwnedLockPathSync(headLock)) {
+					headLock.owned = false;
+					throw candidateChanged("head_lock_lost");
+				}
+				if (!hasExpectedLockBytesSync(indexLock)) {
+					if (!isOwnedLockPathSync(indexLock)) indexLock.owned = false;
+					throw candidateChanged("index_lock_lost");
+				}
+				if (readHeadLineSync(realHeadPath) !== expectedHead) {
+					throw candidateChanged("commit_parent_mismatch");
+				}
+			};
+			assertHeadAndLocksSync(headRefBefore !== undefined ? `ref: ${headRefBefore}` : approvedParent);
+			let headRefTransitionConfirmed = false;
 			if (headRefBefore !== undefined) {
+				if (/[\r\n\0]/.test(commonDir)) throw new Error("delivery_repository_unverified");
 				const tmpPubGitDir = join(directory, "pub-git");
 				mkdirSync(tmpPubGitDir);
 				writeFileSync(join(tmpPubGitDir, "HEAD"), `ref: ${headRefBefore}\n`, "utf8");
-				writeFileSync(join(tmpPubGitDir, "commondir"), `${commonDir.replaceAll("\\", "/")}\n`, "utf8");
+				const commondirText = process.platform === "win32" ? commonDir.replaceAll("\\", "/") : commonDir;
+				writeFileSync(join(tmpPubGitDir, "commondir"), `${commondirText}\n`, "utf8");
 				if (wtConfigBytes !== undefined) writeFileSync(join(tmpPubGitDir, "config.worktree"), wtConfigBytes);
+				const pubMetaRaw = await git.output(
+					deliveryRoot,
+					["rev-parse", "--git-common-dir", "--symbolic-full-name", "HEAD"],
+					{
+						signal,
+						env: { ...withoutInheritedGitLocation(), GIT_DIR: tmpPubGitDir, GIT_WORK_TREE: deliveryRoot },
+					},
+				);
+				const pubMetaLines = pubMetaRaw.split(/\r?\n/u);
+				const observedPubCommon =
+					pubMetaLines.length === 2 ? resolveAnchoredRealpathSync(deliveryRoot, pubMetaLines[0]!) : undefined;
+				if (
+					pubMetaLines.length !== 2 ||
+					observedPubCommon !== commonDir ||
+					!matchesDirIdentitySync(observedPubCommon, commonDirId) ||
+					pubMetaLines[1] !== headRefBefore
+				) {
+					throw new Error("delivery_repository_unverified");
+				}
+				assertHeadAndLocksSync(`ref: ${headRefBefore}`);
+				beginPublication?.();
 				const subject = message.split(/\r?\n/u, 1)[0]!.slice(0, 200);
 				let pubAbnormalOrThrown = false;
 				let pubError: unknown;
@@ -1005,7 +749,12 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 						],
 						{
 							signal,
-							env: { ...withoutInheritedGitLocation(), GIT_DIR: tmpPubGitDir, GIT_WORK_TREE: deliveryRoot },
+							env: {
+								...withoutInheritedGitLocation(),
+								GIT_DIR: tmpPubGitDir,
+								GIT_WORK_TREE: deliveryRoot,
+								GIT_INDEX_FILE: tempIndex,
+							},
 						},
 					);
 					try {
@@ -1047,9 +796,14 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 						throw pubError;
 					}
 				}
+				headRefTransitionConfirmed = true;
 			} else {
 				const refTxStdin = join(directory, "ref-tx-stdin");
-				const runRefTx = (state: "prepared" | "aborted" | "committed", hookSignal: AbortSignal) =>
+				const runRefTx = (
+					state: "prepared" | "aborted" | "committed",
+					hookSignal: AbortSignal,
+					ignoreMissing = true,
+				) =>
 					git.exec(
 						deliveryRoot,
 						[
@@ -1057,34 +811,42 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 							`core.hooksPath=${realHooksDir}`,
 							"hook",
 							"run",
-							"--ignore-missing",
+							...(ignoreMissing ? ["--ignore-missing"] : []),
 							`--to-stdin=${refTxStdin}`,
 							"reference-transaction",
 							"--",
 							state,
 						],
-						{ signal: hookSignal },
+						{ signal: hookSignal, env: { GIT_INDEX_FILE: tempIndex } },
 					);
-				const abortRefTxBestEffort = async () => {
+				let abortedRefTx = false;
+				const abortRefTxOnce = async () => {
+					if (abortedRefTx) return;
+					abortedRefTx = true;
 					try {
-						await runRefTx("aborted", AbortSignal.timeout(RECONCILE_TIMEOUT_MS));
+						await runRefTx("aborted", AbortSignal.timeout(RECONCILE_TIMEOUT_MS), true);
 					} catch {
 						// Best-effort abort notification.
 					}
 				};
 				let detachedPrepared = false;
-				if (hasRefTxHook && realHooksDir !== undefined) {
+				if (initialHasRefTxHook && realHooksDir !== undefined) {
 					writeFileSync(refTxStdin, `${approvedParent} ${sha} HEAD\n`, "utf8");
 					let prepErr: unknown;
 					try {
-						const prepRes = await runRefTx("prepared", signal ?? AbortSignal.timeout(LOCAL_GIT_TIMEOUT_MS));
+						const prepRes = await runRefTx(
+							"prepared",
+							signal ?? AbortSignal.timeout(LOCAL_GIT_TIMEOUT_MS),
+							false,
+						);
 						git.throwIfAbnormal(prepRes);
 						if (prepRes.code !== 0) prepErr = new Error(formatIndexGitError(prepRes.stderr || prepRes.stdout));
 					} catch (error) {
 						prepErr = error;
 					}
+					detachedPrepared = true;
 					if (prepErr !== undefined) {
-						await abortRefTxBestEffort();
+						await abortRefTxOnce();
 						let mutated = false;
 						try {
 							mutated = readHeadLineSync(realHeadPath) !== approvedParent;
@@ -1094,83 +856,107 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 						if (mutated) throw candidateChanged("commit_parent_mismatch");
 						throw prepErr;
 					}
-					try {
-						if (readHeadLineSync(realHeadPath) !== approvedParent)
-							throw candidateChanged("commit_parent_mismatch");
-					} catch (headErr) {
-						await abortRefTxBestEffort();
-						throw headErr;
-					}
-					detachedPrepared = true;
 				}
-				writeOwnedLockBytesSync(headLock, Buffer.from(`${sha}\n`, "utf8"));
-				let detachedCommitted = true;
+				let detachedCommitted = false;
+				let renameAttempted = false;
 				try {
-					installOwnedLockSync(headLock, realHeadPath);
-				} catch (installErr) {
-					detachedCommitted = false;
-					let observed: string;
-					try {
-						observed = readHeadLineSync(realHeadPath);
-					} catch {
-						throw new CommitPublicationIndeterminateError(sha, installErr);
-					}
-					if (observed === approvedParent) {
-						if (detachedPrepared) await abortRefTxBestEffort();
+					assertHeadAndLocksSync(approvedParent);
+					beginPublication?.();
+					writeOwnedLockBytesSync(headLock, Buffer.from(`${sha}\n`, "utf8"));
+					installOwnedLockSync(headLock, realHeadPath, () => {
+						renameAttempted = true;
+					});
+					detachedCommitted = true;
+				} catch (publishErr) {
+					if (!renameAttempted) {
+						if (detachedPrepared) await abortRefTxOnce();
 						if (
-							installErr instanceof Error &&
-							(installErr.message === "lock_lost" || installErr.message === "lock_tampered")
+							publishErr instanceof Error &&
+							(publishErr.message === "lock_lost" || publishErr.message === "lock_tampered")
 						) {
 							throw candidateChanged("head_lock_lost");
 						}
-						throw installErr;
+						throw publishErr;
 					}
-					if (observed !== sha) throw new CommitPublicationIndeterminateError(sha, installErr);
-					detachedCommitted = true;
+					let observed: string;
+					try {
+						observed = readHeadLineSync(realHeadPath);
+					} catch (readErr) {
+						throw new CommitPublicationIndeterminateError(sha, publishErr, readErr);
+					}
+					if (observed === approvedParent) {
+						if (detachedPrepared) await abortRefTxOnce();
+						throw publishErr;
+					}
+					if (observed === sha) {
+						detachedCommitted = true;
+					} else {
+						throw new CommitPublicationIndeterminateError(sha, publishErr);
+					}
 				}
 				if (detachedCommitted && detachedPrepared) {
 					try {
-						await runRefTx("committed", AbortSignal.timeout(POST_COMMIT_TIMEOUT_MS));
+						await runRefTx("committed", AbortSignal.timeout(POST_COMMIT_TIMEOUT_MS), true);
 					} catch {
 						// HEAD already moved to sha; committed notification is best-effort.
 					}
 				}
+				headRefTransitionConfirmed = detachedCommitted;
 			}
-			try {
-				if (headRefBefore !== undefined) {
-					if (!isOwnedLockPathSync(headLock)) {
-						headLock.owned = false;
-						throw new Error("head_lock_lost");
-					}
-					if (readHeadLineSync(realHeadPath) !== `ref: ${headRefBefore}`) {
-						throw new Error("head_changed_after_publish");
-					}
-					const verifyRef = await git.exec(deliveryRoot, ["show-ref", "--verify", "--hash", "--", headRefBefore], {
-						signal: AbortSignal.timeout(RECONCILE_TIMEOUT_MS),
-					});
-					git.throwIfAbnormal(verifyRef);
-					if (verifyRef.code !== 0 || verifyRef.stdout.trim() !== sha) {
-						throw new Error("head_ref_changed_after_publish");
-					}
-				} else if (readHeadLineSync(realHeadPath) !== sha) {
+			const verifyHeadAttached = () => {
+				if (!isOwnedLockPathSync(headLock)) {
+					headLock.owned = false;
+					throw new Error("head_lock_lost");
+				}
+				if (!hasExpectedLockBytesSync(headLock)) {
+					throw new Error("head_lock_tampered");
+				}
+				if (readHeadLineSync(realHeadPath) !== `ref: ${headRefBefore}`) {
 					throw new Error("head_changed_after_publish");
 				}
-				installOwnedLockSync(indexLock, realIndexPath);
-			} catch (error) {
-				throw new CommitIndexSyncError(sha, error);
-			}
-			try {
-				await appendWorktreeHeadReflog({
-					deliveryRoot,
-					resolvedGitDir,
-					realCfg,
-					approvedParent,
-					sha,
-					message,
-					git,
-				});
-			} catch {
-				// Reflog append is best-effort and must not fail an already-landed commit.
+			};
+			if (headRefTransitionConfirmed) {
+				let indexSyncError: CommitIndexSyncError | undefined;
+				try {
+					if (headRefBefore !== undefined) {
+						verifyHeadAttached();
+						const verifyRef = await git.exec(
+							deliveryRoot,
+							["show-ref", "--verify", "--hash", "--", headRefBefore],
+							{
+								signal: AbortSignal.timeout(RECONCILE_TIMEOUT_MS),
+							},
+						);
+						git.throwIfAbnormal(verifyRef);
+						if (verifyRef.code !== 0 || verifyRef.stdout.trim() !== sha) {
+							throw new Error("head_ref_changed_after_publish");
+						}
+						verifyHeadAttached();
+					} else if (readHeadLineSync(realHeadPath) !== sha) {
+						throw new Error("head_changed_after_publish");
+					}
+					installOwnedLockSync(indexLock, realIndexPath);
+				} catch (error) {
+					indexSyncError = new CommitIndexSyncError(sha, error);
+				}
+				try {
+					const logCfg = parseLastConfigValue(realCfg, "core.logallrefupdates");
+					const reflogEnabled = logCfg === undefined || /^(?:true|always|1|yes|on)$/iu.test(logCfg.trim());
+					await appendWorktreeHeadReflog({
+						deliveryRoot,
+						resolvedGitDir,
+						gitDirId,
+						reflogEnabled,
+						approvedParent,
+						sha,
+						message,
+						timeoutMs: RECONCILE_TIMEOUT_MS,
+						git,
+					});
+				} catch {
+					// Reflog append is best-effort and must not fail an already-landed commit.
+				}
+				if (indexSyncError) throw indexSyncError;
 			}
 		} finally {
 			releaseOwnedLockSync(headLock);

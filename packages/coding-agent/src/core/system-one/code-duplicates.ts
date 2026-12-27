@@ -39,7 +39,6 @@ export interface CodeUnit {
 	readonly column?: number;
 	readonly code: string;
 }
-
 const MAX_UNIT_CHARS = 4000;
 const MIN_UNIT_LINES = 3;
 const MAX_NEW_UNITS = 3;
@@ -48,7 +47,6 @@ export const MAX_LIVE_INDEX_FILES = 5_000;
 export const CODE_DUPLICATE_REVIEW_BUDGET_MS = 2_000;
 const COLD_WARM_CAP_MS = 500;
 const BACKGROUND_REFRESH_INTERVAL_MS = 120_000;
-
 const NOT_A_NAME = new Set([
 	"if",
 	"for",
@@ -63,7 +61,6 @@ const NOT_A_NAME = new Set([
 	"try",
 	"with",
 ]);
-
 /** Declaration forms, each capturing the function's name. Brace-bodied unless marked indentation-bodied. */
 const DECLARATIONS: readonly { readonly pattern: RegExp; readonly body: "brace" | "indent" }[] = [
 	{
@@ -84,7 +81,6 @@ const DECLARATIONS: readonly { readonly pattern: RegExp; readonly body: "brace" 
 	{ pattern: /^[ \t]*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*\(/gm, body: "brace" },
 	{ pattern: /^([ \t]*)(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/gm, body: "indent" },
 ];
-
 function braceBody(text: string, start: number): string | undefined {
 	const open = text.indexOf("{", start);
 	if (open < 0 || open - start > 400) return undefined;
@@ -99,7 +95,6 @@ function braceBody(text: string, start: number): string | undefined {
 	}
 	return undefined;
 }
-
 function indentBody(text: string, start: number, indent: string): string {
 	const lines = text.slice(start).split("\n");
 	const body = [lines[0] ?? ""];
@@ -110,12 +105,10 @@ function indentBody(text: string, start: number, indent: string): string {
 	}
 	return body.join("\n").trimEnd();
 }
-
 /** Token kinds of the jscpd-style stream: identifiers and literals are normalized, punctuation is kept. */
 const IDENTIFIER = 0;
 const LITERAL = 1;
 const PUNCT = 2;
-
 /** One pass of the tokenizer over a whole file: its code tokens, and the spans that are quoted data. */
 interface FileTokens {
 	readonly starts: number[];
@@ -124,10 +117,8 @@ interface FileTokens {
 	/** String literals and comments: a declaration starting inside one is data, not a unit. */
 	readonly quoted: [number, number][];
 }
-
 const TOKEN_PATTERN =
 	/\/\/[^\n]*|\/\*[\s\S]*?\*\/|(?<=^|\n)[ \t]*#[^\n]*|\s+|`(?:\\[\s\S]|[^`\\])*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\d[\w.]*|[A-Za-z_$][\w$]*|[^\s]/g;
-
 /**
  * jscpd-style tokens, once per source: comments and whitespace dropped, identifiers and literals kept
  * with their kind so fingerprints can erase names and values. No vocabulary is involved.
@@ -150,7 +141,6 @@ function tokenizeFile(text: string): FileTokens {
 	}
 	return tokens;
 }
-
 function insideSpan(spans: readonly [number, number][], index: number): boolean {
 	let low = 0;
 	let high = spans.length - 1;
@@ -163,13 +153,11 @@ function insideSpan(spans: readonly [number, number][], index: number): boolean 
 	}
 	return false;
 }
-
 /** A unit together with the character span it occupies in its file's text. */
 interface LocatedUnit extends CodeUnit {
 	readonly start: number;
 	readonly end: number;
 }
-
 function locateCodeUnits(path: string, text: string, tokens: FileTokens): LocatedUnit[] {
 	const units: LocatedUnit[] = [];
 	const seen = new Set<number>();
@@ -197,12 +185,10 @@ function locateCodeUnits(path: string, text: string, tokens: FileTokens): Locate
 	}
 	return units;
 }
-
 /** Every function-like unit declared in `text`, with a body long enough to carry a responsibility. */
 export function extractCodeUnits(path: string, text: string): CodeUnit[] {
 	return locateCodeUnits(path, text, tokenizeFile(text)).map(({ start: _start, end: _end, ...unit }) => unit);
 }
-
 /** Functions an edit or write introduces: present in the new text, absent verbatim from the old. */
 export function newCodeUnits(toolName: string, args: unknown, cwd: string): CodeUnit[] {
 	if (!args || typeof args !== "object") return [];
@@ -226,7 +212,6 @@ export function newCodeUnits(toolName: string, args: unknown, cwd: string): Code
 		for (const unit of extractCodeUnits(path, newText)) if (!oldText.includes(unit.code)) units.push(unit);
 	return units.slice(0, MAX_NEW_UNITS);
 }
-
 /** Source files of the same language family as `path`, so the index never mixes docs or lockfiles in. */
 export function sourceGlobFor(path: string): string | undefined {
 	const extension = /\.([A-Za-z0-9]+)$/.exec(path)?.[1]?.toLowerCase();
@@ -235,14 +220,11 @@ export function sourceGlobFor(path: string): string | undefined {
 		return "**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}";
 	return `**/*.${extension}`;
 }
-
 /** Repository-relative files matching a glob. */
 export type FileLister = (root: string, glob: string, signal?: AbortSignal) => Promise<string[]>;
-
 function globToFffPattern(glob: string): string {
 	return glob.startsWith("**/") ? glob.slice(3) : glob;
 }
-
 function scopedDuplicatePath(root: string, raw: string): string | undefined {
 	const provided = normalizeSlashes(raw);
 	const path = normalizeSlashes(relative(root, resolve(root, raw)));
@@ -250,7 +232,6 @@ function scopedDuplicatePath(root: string, raw: string): string | undefined {
 	if (provided.split("/").includes("..") || path.split("/").includes("..")) return undefined;
 	return path;
 }
-
 /**
  * The session's resident FFF index when it is already warm (never waiting on an index build, the same
  * non-blocking acquisition the search tools use), the managed ripgrep file listing otherwise. Both
@@ -265,7 +246,6 @@ export interface HarnessFileListerProcessIo {
 		callback: (error: Error | null, stdout: string | Buffer) => void,
 	): void;
 }
-
 export function createHarnessFileLister(
 	backend: Pick<FffSearchBackend, "peekFinder">,
 	processIo: HarnessFileListerProcessIo = {
@@ -306,10 +286,8 @@ export function createHarnessFileLister(
 		}
 	};
 }
-
 export const harnessFileLister: FileLister = (root, glob, signal) =>
 	createHarnessFileLister(getL2bRuntimePort().defaultFffSearchBackend())(root, glob, signal);
-
 export interface DuplicateCandidate {
 	readonly unit: CodeUnit;
 	/** IDF-weighted cosine of the two units' calls. */
@@ -317,7 +295,6 @@ export interface DuplicateCandidate {
 	/** Shared normalized-token windows over the larger unit's windows; 0 when either unit is too small. */
 	readonly structuralSimilarity: number;
 }
-
 /** A candidate below both similarities is not worth a judgment. */
 const MIN_SIMILARITY = 0.35;
 /**
@@ -327,7 +304,6 @@ const MIN_SIMILARITY = 0.35;
 const STRUCTURAL_MIN_TOKENS = 50;
 /** Window length of the normalized-token fingerprints, as a clone scanner's minimum match. */
 const FINGERPRINT_WINDOW = 8;
-
 /**
  * Scale a base amount of work to this machine: a reference host of 8 cores with 4 GiB free runs the
  * base; more cores and memory run more (up to double), a constrained host runs less (down to half).
@@ -338,14 +314,11 @@ export function scaledToMachine(base: number): number {
 	const factor = Math.min(2, Math.max(0.5, Math.min(cores / 8, freeGiB / 4)));
 	return Math.max(1, Math.round(base * factor));
 }
-
 /** Concurrent System One requests a scan keeps in flight; System One evaluates each request's questions in parallel too. */
 export const SYSTEM_ONE_SCAN_CONCURRENCY = scaledToMachine(16);
-
 /** String interning: every distinct string gets a stable small integer for the arena. */
 class Interner {
 	private readonly ids = new Map<string, number>();
-
 	id(value: string): number {
 		let id = this.ids.get(value);
 		if (id === undefined) {
@@ -354,17 +327,14 @@ class Interner {
 		}
 		return id;
 	}
-
 	/** The id if already interned, otherwise -1: a lookup that never grows the vocabulary. */
 	peek(value: string): number {
 		return this.ids.get(value) ?? -1;
 	}
-
 	get size(): number {
 		return this.ids.size;
 	}
 }
-
 /** 32-bit FNV-1a over a window of symbol ids. */
 function hashWindow(symbols: readonly number[], from: number): number {
 	let hash = 0x811c9dc5;
@@ -374,7 +344,6 @@ function hashWindow(symbols: readonly number[], from: number): number {
 	}
 	return hash | 0;
 }
-
 function sortedUnique(values: number[]): Int32Array {
 	const sorted = Int32Array.from(values).sort();
 	let length = 0;
@@ -382,7 +351,6 @@ function sortedUnique(values: number[]): Int32Array {
 		if (index === 0 || sorted[index] !== sorted[length - 1]) sorted[length++] = sorted[index]!;
 	return sorted.slice(0, length);
 }
-
 /** The shared vocabularies features are expressed in. */
 interface Vocabularies {
 	readonly calls: Interner;
@@ -391,14 +359,12 @@ interface Vocabularies {
 	readonly names: Interner;
 	readonly codes: Interner;
 }
-
 function createVocabularies(): Vocabularies {
 	const symbols = new Interner();
 	symbols.id("\u0000identifier");
 	symbols.id("\u0000literal");
 	return { calls: new Interner(), symbols, paths: new Interner(), names: new Interner(), codes: new Interner() };
 }
-
 /**
  * A unit's features from its file's token stream (no second read or tokenization of the source): the
  * calls it makes (identifiers followed by `(`), its normalized-token window hashes, and its size.
@@ -445,13 +411,11 @@ function unitFeatures(unit: LocatedUnit, tokens: FileTokens, vocabularies: Vocab
 		codeId: vocabularies.codes.id(unit.code),
 	};
 }
-
 const SCORING: ScoringParameters = {
 	minSimilarity: MIN_SIMILARITY,
 	structuralMinTokens: STRUCTURAL_MIN_TOKENS,
 	limit: MAX_CANDIDATES,
 };
-
 function sortedHas(values: Int32Array, target: number): boolean {
 	let low = 0;
 	let high = values.length - 1;
@@ -464,7 +428,6 @@ function sortedHas(values: Int32Array, target: number): boolean {
 	}
 	return false;
 }
-
 function updatePosting(map: Map<number, Set<number>>, key: number, slot: number, add: boolean): void {
 	if (add) {
 		let set = map.get(key);
@@ -481,13 +444,10 @@ function updatePosting(map: Map<number, Set<number>>, key: number, slot: number,
 		}
 	}
 }
-
 function sortedOverlap(a: Int32Array, b: Int32Array): number {
 	return sortedIntersection(a, 0, a.length, b, 0, b.length);
 }
-
 type IndexedFileEntry = { mtimeMs: number; units: readonly LocatedUnit[]; features: readonly UnitFeatures[] };
-
 /**
  * Every function-like unit of one language family in the repository, held in mutable live postings for
  * incremental edits. The CSR SharedArrayBuffer arena is built lazily inside `snapshot()` for offline scans.
@@ -517,10 +477,8 @@ export class SemanticUnitIndex {
 	private warmPromise?: Promise<void>;
 	private refreshGeneration = 0;
 	private fileMutationGen = 0;
-
 	/** A production manifest supplies whole parsed bodies and requires every enrolled source. */
 	private readonly manifestUnits?: typeof locateCodeUnits;
-
 	constructor(
 		root: string,
 		glob: string,
@@ -534,7 +492,6 @@ export class SemanticUnitIndex {
 		this.lister = lister;
 		this.maxFiles = manifestUnits ? undefined : options?.maxFiles;
 	}
-
 	get hasWarmed(): boolean {
 		return this.warmed;
 	}
@@ -554,7 +511,6 @@ export class SemanticUnitIndex {
 		this.freeSlots.push(slot);
 		this.liveUnitCount -= 1;
 	}
-
 	private addSlot(unit: LocatedUnit, features: UnitFeatures): number {
 		const slot = this.freeSlots.pop() ?? this.liveUnits.length;
 		this.liveUnits[slot] = unit;
@@ -565,7 +521,6 @@ export class SemanticUnitIndex {
 		for (const hash of features.windows) updatePosting(this.windowPostings, hash, slot, true);
 		return slot;
 	}
-
 	private replaceFile(path: string, entry: IndexedFileEntry | undefined): boolean {
 		const oldSlots = this.fileSlots.get(path);
 		if (oldSlots) {
@@ -587,7 +542,6 @@ export class SemanticUnitIndex {
 		this.liveUnitsDirty = true;
 		return true;
 	}
-
 	private async readFileEntry(root: string, path: string, signal?: AbortSignal) {
 		const absolute = await realpath(join(root, path));
 		if (!scopedDuplicatePath(root, absolute)) {
@@ -604,7 +558,6 @@ export class SemanticUnitIndex {
 		const features = units.map((unit) => unitFeatures(unit, tokens, this.vocabularies, true));
 		return { path, file: { mtimeMs, units, features } };
 	}
-
 	ensureWarmed(): Promise<void> {
 		if (this.warmed) return Promise.resolve();
 		this.warmPromise ??= this.refresh().finally(() => {
@@ -612,7 +565,6 @@ export class SemanticUnitIndex {
 		});
 		return this.warmPromise;
 	}
-
 	/** Incrementally update only the touched repository-relative file(s), with zero lister walk or arena rebuild. */
 	async updateFiles(relativePaths: readonly string[], signal?: AbortSignal): Promise<void> {
 		signal?.throwIfAborted();
@@ -636,7 +588,6 @@ export class SemanticUnitIndex {
 			}),
 		);
 	}
-
 	async refresh(signal?: AbortSignal): Promise<void> {
 		const generation = ++this.refreshGeneration;
 		const startMutationGen = this.fileMutationGen;
@@ -684,7 +635,6 @@ export class SemanticUnitIndex {
 		this.warmed = true;
 		this._lastRefreshAt = Date.now();
 	}
-
 	/** All indexed units, for a whole-repository scan. */
 	allUnits(): readonly CodeUnit[] {
 		if (this.liveUnitsDirty) {
@@ -695,7 +645,6 @@ export class SemanticUnitIndex {
 		}
 		return this.units;
 	}
-
 	/** Lazily build the CSR SharedArrayBuffer arena and its units, for offline scan workers. */
 	snapshot(): { readonly arena: ArenaBuffers; readonly units: readonly CodeUnit[] } {
 		if (this.liveDirtyArena) {
@@ -712,7 +661,6 @@ export class SemanticUnitIndex {
 		}
 		return { arena: this.arena, units: this.units };
 	}
-
 	/** The indexed units most similar to `unit`, scored directly on live postings without rebuilding the arena. */
 	candidates(unit: CodeUnit, limit = MAX_CANDIDATES): DuplicateCandidate[] {
 		const unitCount = this.liveUnitCount;
@@ -798,19 +746,16 @@ export class SemanticUnitIndex {
 		return scored.sort((a, b) => rank(b) - rank(a)).slice(0, limit);
 	}
 }
-
 /** A test file by the conventions every language here shares: a test directory or a `.test.`/`.spec.` name. */
 export function isTestPath(path: string): boolean {
 	return /(^|\/)(test|tests|__tests__|spec)\/|\.(test|spec)\.[^/]+$|(^|\/)test_[^/]+\.py$/.test(path);
 }
-
 export interface DuplicateFinding {
 	readonly unit: CodeUnit;
 	readonly candidate: CodeUnit;
 	/** A hard-pass System One judgment. A provisional one is shown, not acted on. */
 	readonly decisive: boolean;
 }
-
 /** What judges duplicates: the System One controller's batched System One evaluation. */
 export interface DuplicateJudge {
 	evaluateCodeDuplicates(
@@ -818,18 +763,15 @@ export interface DuplicateJudge {
 		signal?: AbortSignal,
 	): Promise<Record<string, unknown>>;
 }
-
 export interface CodeDuplicateReviewerDeps {
 	getController(): DuplicateJudge | undefined;
 	warn(message: string): void;
 	lister?: FileLister;
 }
-
 /** Question id for one (new unit, candidate) pair; both ride in the state under `u<i>` and `u<i>c<j>`. */
 export function duplicateQuestionId(unitIndex: number, candidateIndex: number): string {
 	return `same_responsibility_u${unitIndex}c${candidateIndex}`;
 }
-
 /**
  * Reviews one successful edit/write for new code that duplicates existing logic. Returns the note to
  * append to the tool result, or undefined. Structure and calls find the candidates; whether they do
@@ -840,11 +782,9 @@ export class CodeDuplicateReviewer {
 	private readonly deps: CodeDuplicateReviewerDeps;
 	private readonly indexes = new Map<string, SemanticUnitIndex>();
 	private outageReported = false;
-
 	constructor(deps: CodeDuplicateReviewerDeps) {
 		this.deps = deps;
 	}
-
 	private index(root: string, glob: string): SemanticUnitIndex {
 		const key = `${root}\u0000${glob}`;
 		let index = this.indexes.get(key);
@@ -856,7 +796,6 @@ export class CodeDuplicateReviewer {
 		}
 		return index;
 	}
-
 	private reviewRootFor(cwd: string, unit: CodeUnit): { root: string; unit: CodeUnit } {
 		if (this.deps.lister) return { root: cwd, unit };
 		try {
@@ -870,7 +809,6 @@ export class CodeDuplicateReviewer {
 		}
 		return { root: cwd, unit };
 	}
-
 	async review(toolName: string, args: unknown, cwd: string, signal?: AbortSignal): Promise<string | undefined> {
 		const controller = this.deps.getController();
 		if (!controller) return undefined;
@@ -972,7 +910,6 @@ export class CodeDuplicateReviewer {
 		].join("\n");
 	}
 }
-
 export interface SemanticDuplicateVerdict {
 	readonly unit: CodeUnit;
 	readonly candidate: CodeUnit;
@@ -980,7 +917,6 @@ export interface SemanticDuplicateVerdict {
 	readonly probability: number;
 	readonly band: NoulBand | "missing" | "oversized";
 }
-
 export interface SemanticDuplicateScan {
 	readonly units: number;
 	readonly pairs: number;
@@ -988,7 +924,6 @@ export interface SemanticDuplicateScan {
 	readonly failedRequests: number;
 	readonly verdicts: readonly SemanticDuplicateVerdict[];
 }
-
 /** Candidate pairs below this similarity are not worth a judgment in a whole-repository scan. */
 const SCAN_MIN_SIMILARITY = 0.5;
 /** One atomic question and two complete, redacted units per pair. */
@@ -1031,7 +966,6 @@ export function planCodeDuplicateBatches(
 		},
 	});
 }
-
 /** Score every indexed unit as a probe across worker threads that share the arena without copies. */
 async function scoreAllUnits(
 	arena: ArenaBuffers,
@@ -1079,7 +1013,6 @@ async function scoreAllUnits(
 			});
 	return scored;
 }
-
 /**
  * Judge every indexed unit against its closest candidates, each unordered pair once: the System One
  * counterpart of a clone report. Candidates are scored across worker threads over the shared arena;

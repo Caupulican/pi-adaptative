@@ -239,6 +239,8 @@ function assertLazyExtensionActive(
 	}
 	assertAdmitted?.();
 	callAssertAdmitted?.();
+	const denial = runtime.getExtensionDenial?.(extension);
+	if (denial !== undefined) throw new Error(denial);
 }
 
 function createLazyToolDefinition(
@@ -314,7 +316,8 @@ function createLazyExtension(
 			assertCurrent();
 			await runExtensionFactory(factory, extension, runtime, cwd, eventBus, agentDir, {
 				toolOnly,
-				assertAdmitted: assertCurrent,
+				assertAdmitted,
+				assertAttemptActive: callAssertAdmitted,
 			});
 			assertCurrent();
 			if (extension.lazy) extension.lazy.loaded = true;
@@ -368,6 +371,12 @@ export async function loadExtensions(
 			errors.push({ path: extPath, error: WORKER_EMPTY_TOOL_GRANT_MESSAGE });
 			continue;
 		}
+		try {
+			normalized.assertAdmitted?.();
+		} catch (err) {
+			errors.push({ path: extPath, error: err instanceof Error ? err.message : String(err) });
+			continue;
+		}
 		const lazyTools = (normalized.lazyTools ?? inferLazyToolsForExtensionPath(resolvedPath))
 			?.filter((tool) => typeof tool.name === "string" && tool.name.trim())
 			// A tool-only load never presents another tool of the file, not even as a lazy placeholder.
@@ -403,12 +412,6 @@ export async function loadExtensions(
 			continue;
 		}
 
-		try {
-			normalized.assertAdmitted?.();
-		} catch (err) {
-			errors.push({ path: extPath, error: err instanceof Error ? err.message : String(err) });
-			continue;
-		}
 		const { extension, error } = await loadExtension(extPath, resolvedCwd, resolvedEventBus, runtime, {
 			...(options.alreadyResolved ? { alreadyResolved: true } : {}),
 			...(options.agentDir ? { agentDir: resolvedAgentDir } : {}),

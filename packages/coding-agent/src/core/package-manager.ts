@@ -131,6 +131,7 @@ export interface PackageManager {
 			additionalDiscoveredProfiles?: Record<string, ResourceProfileSettings>;
 			getExtensionAdmissionDenial?: (path: string, scope?: PathMetadata["scope"]) => string | undefined;
 			skipEmbeddedProfileSync?: boolean;
+			enabledResourceTypes?: readonly ResourceType[];
 		},
 	): Promise<ResolvedPaths>;
 	install(source: string, options?: { local?: boolean }): Promise<void>;
@@ -190,8 +191,6 @@ function resourcePrecedenceRank(m: PathMetadata): number {
 }
 type ResourceType = "extensions" | "skills" | "prompts" | "themes";
 const RESOURCE_TYPES: ResourceType[] = ["extensions", "skills", "prompts", "themes"];
-const PROJECT_INSTRUCTION_RESOURCE_TYPES: ResourceType[] = ["extensions", "skills", "prompts"];
-const NON_PROJECT_INSTRUCTION_RESOURCE_TYPES: ResourceType[] = ["themes"];
 const FILE_PATTERNS: Record<ResourceType, RegExp> = {
 	extensions: /\.(ts|js)$/,
 	skills: /\.md$/,
@@ -437,25 +436,30 @@ export class DefaultPackageManager implements PackageManager {
 			additionalDiscoveredProfiles?: Record<string, ResourceProfileSettings>;
 			getExtensionAdmissionDenial?: (path: string, scope?: PathMetadata["scope"]) => string | undefined;
 			skipEmbeddedProfileSync?: boolean;
+			enabledResourceTypes?: readonly ResourceType[];
 		},
 	): Promise<ResolvedPaths> {
 		const accumulator = this.createAccumulator();
 		const globalSettings = this.settingsManager.getGlobalSettings();
 		const projectSettings = this.settingsManager.getProjectSettings();
 		const projectInstructionsEnabled = this.settingsManager.areProjectInstructionsEnabled();
+		const activeTypes = options?.enabledResourceTypes
+			? RESOURCE_TYPES.filter((t) => options.enabledResourceTypes!.includes(t))
+			: RESOURCE_TYPES;
 		const { selected, shadowed } = this.selectPackages(globalSettings, projectSettings);
 		await this.resolvePackageSources(selected, accumulator, onMissing, {
 			includeProjectInstructionResources: projectInstructionsEnabled,
+			resourceTypes: activeTypes,
 		});
 		if (!projectInstructionsEnabled) {
 			// A project package still wins for themes. Only the global entry can supply instructions.
 			await this.resolvePackageSources(shadowed, accumulator, onMissing, {
-				resourceTypes: PROJECT_INSTRUCTION_RESOURCE_TYPES,
+				resourceTypes: activeTypes.filter((t) => t !== "themes"),
 			});
 		}
 		const globalBaseDir = this.agentDir;
 		const projectBaseDir = join(this.cwd, CONFIG_DIR_NAME);
-		for (const resourceType of RESOURCE_TYPES) {
+		for (const resourceType of activeTypes) {
 			const target = accumulator[resourceType];
 			const globalEntries = (globalSettings[resourceType] ?? []) as string[];
 			const projectEntries =
@@ -485,12 +489,20 @@ export class DefaultPackageManager implements PackageManager {
 				globalBaseDir,
 			);
 		}
-		this.addAutoDiscoveredResources(accumulator, globalSettings, projectSettings, globalBaseDir, projectBaseDir);
+		this.addAutoDiscoveredResources(
+			accumulator,
+			globalSettings,
+			projectSettings,
+			globalBaseDir,
+			projectBaseDir,
+			activeTypes,
+		);
 		if (!options?.skipEmbeddedProfileSync) {
 			this.collectEmbeddedResourceProfiles(
 				accumulator,
 				options?.additionalDiscoveredProfiles,
 				options?.getExtensionAdmissionDenial,
+				activeTypes,
 			);
 		}
 		this.applyResourceProfileFilters(accumulator);
@@ -676,11 +688,11 @@ export class DefaultPackageManager implements PackageManager {
 		},
 	): Promise<void> {
 		for (const { pkg, scope, parsed = this.parseSource(pkg) } of sources) {
+			const requestedTypes = options?.resourceTypes ?? RESOURCE_TYPES;
 			const resourceTypes =
-				options?.resourceTypes ??
-				(scope === "project" && options?.includeProjectInstructionResources === false
-					? NON_PROJECT_INSTRUCTION_RESOURCE_TYPES
-					: RESOURCE_TYPES);
+				scope === "project" && options?.includeProjectInstructionResources === false
+					? requestedTypes.filter((t) => t === "themes")
+					: requestedTypes;
 			const sourceStr = this.getPackageSourceString(pkg);
 			const filter = typeof pkg === "object" ? pkg : undefined;
 			const metadata: PathMetadata = { source: sourceStr, scope, origin: "package" };
@@ -1393,6 +1405,7 @@ export class DefaultPackageManager implements PackageManager {
 		projectSettings: ReturnType<PackageManagerSettingsSource["getProjectSettings"]>,
 		globalBaseDir: string,
 		projectBaseDir: string,
+		activeTypes: readonly ResourceType[] = RESOURCE_TYPES,
 	): void {
 		const userAgentsSkillsDir = join(getHomeDir(), ".agents", "skills");
 		const projectTrusted = this.settingsManager.isProjectTrusted();
@@ -1408,7 +1421,7 @@ export class DefaultPackageManager implements PackageManager {
 			const settings = project ? projectSettings : globalSettings;
 			const baseDir = project ? projectBaseDir : globalBaseDir;
 			const resourceTypes =
-				project && !projectInstructionsEnabled ? NON_PROJECT_INSTRUCTION_RESOURCE_TYPES : RESOURCE_TYPES;
+				project && !projectInstructionsEnabled ? activeTypes.filter((t) => t === "themes") : activeTypes;
 			const metadata: PathMetadata = { source: "auto", scope, origin: "top-level", baseDir };
 			for (const resourceType of resourceTypes) {
 				const patterns = mergeResourceOverrides(settings, resourceType).filter(isResourceOverridePattern);
@@ -1506,8 +1519,16 @@ export class DefaultPackageManager implements PackageManager {
 	): boolean {
 		const baseDirs = this.getResourceBaseDirs(resourcePath, entry);
 		if (!resourceProfileAllowsPath(filter, resourcePath, baseDirs)) return false;
+		if (this.settingsManager.isResourceExplicitlyDisabled(resourceType, resourcePath, baseDirs, options))
+			return false;
 		const resolvedPath = resolve(resourcePath);
 		const canonicalPath = canonicalizePath(resolvedPath);
+		if (resolvedPath !== resourcePath) {
+			const resolvedBases = this.getResourceBaseDirs(resolvedPath, entry);
+			if (this.settingsManager.isResourceExplicitlyDisabled(resourceType, resolvedPath, resolvedBases, options)) {
+				return false;
+			}
+		}
 		if (canonicalPath !== resolvedPath) {
 			const canonicalBases = this.getResourceBaseDirs(canonicalPath, entry);
 			if (filter.block.length > 0 && matchesResourceProfilePattern(canonicalPath, filter.block, canonicalBases)) {
@@ -1523,6 +1544,7 @@ export class DefaultPackageManager implements PackageManager {
 		accumulator: ResourceAccumulator,
 		additionalDiscoveredProfiles?: Record<string, ResourceProfileSettings>,
 		getExtensionAdmissionDenial?: (path: string, scope?: PathMetadata["scope"]) => string | undefined,
+		activeTypes: readonly ResourceType[] = RESOURCE_TYPES,
 	): void {
 		const activeProfileNames = this.settingsManager.getActiveResourceProfileNames();
 		const allowProjectContent =
@@ -1539,7 +1561,7 @@ export class DefaultPackageManager implements PackageManager {
 		const scanOptions: ResourceProfileLookupOptions = {
 			discoveredDefinitions: additionalDiscoveredProfiles ?? {},
 		};
-		for (const resourceType of RESOURCE_TYPES) {
+		for (const resourceType of activeTypes) {
 			if (resourceType === "themes") continue;
 			const target = accumulator[resourceType];
 			const entries = Array.from(target.entries()).sort(
@@ -1596,9 +1618,9 @@ export class DefaultPackageManager implements PackageManager {
 	private applyResourceProfileFilters(accumulator: ResourceAccumulator): void {
 		for (const resourceType of RESOURCE_TYPES) {
 			const filter = this.settingsManager.getResourceProfileFilter(resourceType);
-			if (filter.allow.length === 0 && filter.block.length === 0) continue;
 			const target = accumulator[resourceType];
 			for (const [path, entry] of target.entries()) {
+				if (!entry.enabled) continue;
 				if (!this.isResourceAllowedByProfile(resourceType, path, entry, undefined, filter)) entry.enabled = false;
 			}
 		}

@@ -489,30 +489,37 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 		let pos = cursor;
 		let matchedEnd: number | undefined;
 		let prevKnownEnd: number | undefined;
+		let prevKnownExact = false;
+		let provisionalEnd: number | undefined;
+		let provisionalExact = false;
 		for (let k = 0; k < maxTokens; k++) {
 			const wsMatch = HORIZONTAL_WS.exec(target.slice(pos));
-			if (!wsMatch) return undefined;
+			if (!wsMatch) return provisionalEnd;
 			const tokStart = pos + wsMatch[0].length;
 			const tokMatch = UNQUOTED_PATH_TOKEN.exec(target.slice(tokStart));
-			if (!tokMatch) return undefined;
+			if (!tokMatch) return provisionalEnd;
 			const raw = tokMatch[0];
-			if (raw.startsWith("./") || raw.startsWith("../")) return undefined;
+			if (raw.startsWith("./") || raw.startsWith("../")) return provisionalEnd;
 			const trimmed = raw.replace(TRAILING_SENTENCE_PUNCT, "");
-			if (!trimmed) return undefined;
+			if (!trimmed) return provisionalEnd;
 			const lower = trimmed.toLowerCase();
-			if (matchedEnd !== undefined) return SUPPRESSION_VERBS.has(lower) ? matchedEnd : undefined;
-			if (SUPPRESSION_VERBS.has(lower) && prevKnownEnd !== undefined) return prevKnownEnd;
-			if (CLAUSE_PREDICATE_VERBS.has(lower)) return undefined;
-			if (trimmed.length < raw.length) return undefined;
+			if (matchedEnd !== undefined) return SUPPRESSION_VERBS.has(lower) ? matchedEnd : provisionalEnd;
+			if (SUPPRESSION_VERBS.has(lower) && prevKnownEnd !== undefined) {
+				if (!provisionalExact || prevKnownExact || CLAUSE_PREDICATE_VERBS.has(lower)) {
+					provisionalEnd = prevKnownEnd;
+					provisionalExact = prevKnownExact;
+				}
+			}
+			if (CLAUSE_PREDICATE_VERBS.has(lower)) return provisionalEnd;
+			if (trimmed.length < raw.length) return provisionalEnd;
 			const tokEnd = tokStart + trimmed.length;
 			if (HAS_FILE_EXTENSION.test(trimmed)) matchedEnd = tokEnd;
-			prevKnownEnd =
-				suffixOwners.has(trimmed) || normalizeRelativeMention(target.slice(start, tokEnd), byNormalized) !== null
-					? tokEnd
-					: undefined;
+			const exact = normalizeRelativeMention(target.slice(start, tokEnd), byNormalized) !== null;
+			prevKnownEnd = exact || suffixOwners.has(trimmed) ? tokEnd : undefined;
+			prevKnownExact = exact;
 			pos = tokStart + raw.length;
 		}
-		return undefined;
+		return provisionalEnd;
 	};
 	const candidates: Array<{ start: number; end: number; normalized: string | null }> = [];
 	const quotedSpans: Array<{ start: number; end: number }> = [];

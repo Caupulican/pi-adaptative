@@ -33,6 +33,7 @@ import type { ExtensionBindings } from "./agent-session-contracts.ts";
 import type { AgentSessionRuntime } from "./agent-session-runtime.ts";
 import type { MemoryProvider as ContextMemoryProvider } from "./context/memory-provider-contract.ts";
 import { BOT_SESSION_USAGE_LABEL } from "./cost/usage-records.ts";
+import { isExtensionOwnerActive } from "./extensions/factory-runtime.ts";
 import type {
 	CompactOptions,
 	ContextUsage,
@@ -47,7 +48,7 @@ import type {
 	ShutdownHandler,
 	ToolInfo,
 } from "./extensions/index.ts";
-import { disposeExtensionEventSubscriptions } from "./extensions/lifecycle.ts";
+import { disposeExtensionEventSubscriptions, isExtensionGenerationInactive } from "./extensions/lifecycle.ts";
 import {
 	type ManagedLaneEvent,
 	type ManagedLaneHostFacts,
@@ -109,7 +110,9 @@ export interface ExtensionBindingControllerDeps {
 	): Promise<void>;
 	setSessionName(name: string, assertCurrent?: () => void): void;
 	registerMemoryProvider(provider: MemoryProvider, assertCurrent?: () => void): void;
+	unregisterMemoryProvider?(provider: MemoryProvider): void;
 	registerContextMemoryProvider(provider: ContextMemoryProvider, assertCurrent?: () => void): void;
+	unregisterContextMemoryProvider?(provider: ContextMemoryProvider): void;
 	addSpawnedUsage(
 		usage: Usage,
 		opts?: { label?: string; sourceSessionId?: string; reportId?: string },
@@ -331,6 +334,18 @@ export class ExtensionBindingController {
 		let retiringDisplaced = false;
 		let disposedDisplaced = false;
 		const prevExtensions = [...loader.getExtensions().extensions];
+		const assertCandidateAdmitted = (runner: ExtensionRunner, ext: Extension) => {
+			if (this.sessionRetiring) throw new Error(ABORT_ON_DISPOSAL);
+			if (
+				!runner.ownsExtension(ext) ||
+				isExtensionGenerationInactive(ext) ||
+				!isExtensionOwnerActive(runtime, ext.disposers)
+			) {
+				throw new Error(`Extension load was denied for: ${ext.path}`);
+			}
+			const denial = runtime.getExtensionDenial?.(ext);
+			if (denial !== undefined) throw new Error(denial);
+		};
 		this.setReloadProviderTransaction(tx);
 		try {
 			if (this.sessionRetiring) throw new Error(ABORT_ON_DISPOSAL);
@@ -339,18 +354,17 @@ export class ExtensionBindingController {
 			offErrors = hooks.buildCandidate(loaded.extension, onError);
 			newRunner = this.deps.getExtensionRunner();
 			const candidateRunner = newRunner;
-			if (!candidateRunner.ownsExtension(loaded.extension)) {
-				throw new Error(`Extension load was denied for: ${loaded.extension.path}`);
-			}
+			const loadedExt = loaded.extension;
+			assertCandidateAdmitted(candidateRunner, loadedExt);
 			await writer.runCandidateCallback(candidateRunner, () =>
-				candidateRunner.emitToExtension(loaded!.extension, { type: "session_start", reason: "load" }),
+				candidateRunner.emitToExtension(loadedExt, { type: "session_start", reason: "load" }),
 			);
 			offErrors?.();
 			offErrors = undefined;
 			if (errors.length > 0) throw new Error(`Extension load failed: ${errors.slice(0, 6).join("; ")}`);
-			if (this.sessionRetiring) throw new Error(ABORT_ON_DISPOSAL);
+			assertCandidateAdmitted(candidateRunner, loadedExt);
 			for (const oldExt of loaded.displaced) {
-				if (this.sessionRetiring) throw new Error(ABORT_ON_DISPOSAL);
+				assertCandidateAdmitted(candidateRunner, loadedExt);
 				retiringDisplaced = true;
 				await this.retireLoadedExtension(previousRunner, runtime, oldExt, writer, {
 					tx,
@@ -364,7 +378,7 @@ export class ExtensionBindingController {
 				});
 			}
 			this.setReloadProviderTransaction(undefined);
-			if (this.sessionRetiring) throw new Error(ABORT_ON_DISPOSAL);
+			assertCandidateAdmitted(candidateRunner, loadedExt);
 			registry.commitProviderTransaction(tx);
 			committed = true;
 		} catch (error) {
@@ -641,9 +655,15 @@ export class ExtensionBindingController {
 					assertResourceMutation();
 					this.deps.registerMemoryProvider(provider, assertResourceMutation);
 				},
+				unregisterMemoryProvider: (provider) => {
+					this.deps.unregisterMemoryProvider?.(provider);
+				},
 				registerContextMemoryProvider: (provider) => {
 					assertResourceMutation();
 					this.deps.registerContextMemoryProvider(provider, assertResourceMutation);
+				},
+				unregisterContextMemoryProvider: (provider) => {
+					this.deps.unregisterContextMemoryProvider?.(provider);
 				},
 				reportSpawnedUsage: (usage, opts) => {
 					this.deps.addSpawnedUsage(usage, extensionUsageReport(opts));

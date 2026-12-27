@@ -19,6 +19,8 @@ import {
 	sameGoalExecution,
 	sameGoalInstance,
 } from "../objective-execution/current-objective-execution.ts";
+import { formatDeliveryRecoveryWarning } from "../objective-execution/delivery-bundle.ts";
+import { deliveryHasRecordedReceipt } from "../objective-execution/delivery-coordinator.ts";
 import type { ExecutionLoopMode, ObjectiveExecutionController } from "../objective-execution/index.ts";
 import type { ObjectiveExecutionControllerDeps } from "../objective-execution/objective-execution-controller.ts";
 import { isWaitRecoveryRoute } from "../objective-execution/objective-route-policy.ts";
@@ -938,12 +940,27 @@ export class GoalSessionController {
 		);
 		const { turn } = pass;
 		const submitted = turn !== undefined;
+		const returnedSideEffects = "value" in pass ? pass.value?.deliveryBundle?.side_effects : undefined;
+		const recoveryReceipt =
+			controller.takeDeliveryRecoveryReceipt(objectiveId) ??
+			(returnedSideEffects && deliveryHasRecordedReceipt(returnedSideEffects) ? returnedSideEffects : undefined);
+		let recoveryWarningEmitted = false;
+		const surfaceRecoveryReceipt = () => {
+			if (!recoveryReceipt || recoveryWarningEmitted) return;
+			recoveryWarningEmitted = true;
+			try {
+				this.deps.emitWarning(formatDeliveryRecoveryWarning(state.goalId, recoveryReceipt));
+			} catch {
+				// Warning emission must not mask the recovery receipt or primary error.
+			}
+		};
 		try {
 			if ("error" in pass && pass.error instanceof ObjectiveExecutionInterruptedError) throw pass.error;
 			signal?.throwIfAborted();
 			if (!sameGoalExecution(state, this.getState())) throw new ObjectiveExecutionInterruptedError("goal_changed");
 			if ("error" in pass) throw pass.error;
 			const terminal = pass.value;
+			if (terminal?.status !== "complete") surfaceRecoveryReceipt();
 			const restart =
 				terminal && (await settleObjectiveTerminal(this.terminalPort(snapshot), terminal, state.goalId, signal));
 			return {
@@ -951,12 +968,16 @@ export class GoalSessionController {
 					submitted,
 					snapshot: snapshot(),
 					...(restart ? { continuationRestartScheduled: true } : {}),
+					...(terminal?.status !== "complete" && recoveryReceipt
+						? { deliveryRecoveryReceipt: recoveryReceipt }
+						: {}),
 					...(turn ? { turnOutcome: turn.result?.outcome ?? "completed" } : {}),
 					...(turn?.result?.endedEmpty ? { endedEmpty: true } : {}),
 				},
 				disposed: false,
 			};
 		} catch (error) {
+			surfaceRecoveryReceipt();
 			if (error instanceof ObjectiveExecutionInterruptedError) {
 				const reported =
 					(turn?.completedGoal && sameGoalExecution(turn.completedGoal, this.getState())) ||
@@ -966,6 +987,7 @@ export class GoalSessionController {
 						submitted,
 						snapshot: snapshot(),
 						...(submitted ? { turnOutcome: reported ? "completed" : "interrupted" } : {}),
+						...(recoveryReceipt ? { deliveryRecoveryReceipt: recoveryReceipt } : {}),
 					},
 					disposed: error.reason === "session_disposed",
 				};

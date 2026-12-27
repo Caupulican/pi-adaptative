@@ -1,0 +1,424 @@
+/** Owned lockfile custody, regular-file I/O, and safe worktree HEAD reflog append. */
+import { createHash } from "node:crypto";
+import {
+	closeSync,
+	constants,
+	fstatSync,
+	fsyncSync,
+	ftruncateSync,
+	lstatSync,
+	mkdirSync,
+	openSync,
+	readSync,
+	renameSync,
+	statSync,
+	unlinkSync,
+	writeSync,
+} from "node:fs";
+import { join } from "node:path";
+import { readBoundedFileSync } from "../../kernel/storage/bounded-file.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
+
+const HEAD_FILE_MAX_BYTES = 4096;
+const COPY_CHUNK_BYTES = 64 * 1024;
+const EMPTY_SHA256 = sha256Hex(Buffer.alloc(0));
+
+export interface FileIdentity {
+	readonly dev: bigint;
+	readonly ino: bigint;
+}
+
+export interface OwnedLockIdentity extends FileIdentity {
+	expectedSize: bigint;
+	expectedDigest: string;
+}
+
+export interface OwnedLockHandle {
+	readonly path: string;
+	fd: number | undefined;
+	readonly id: OwnedLockIdentity;
+	owned: boolean;
+	dirtyWrite?: boolean;
+}
+
+export function hasReliableFileIdentity(st: FileIdentity): boolean {
+	return st.dev !== 0n && st.ino !== 0n;
+}
+
+export function matchesDirIdentitySync(dirPath: string, expectedId: FileIdentity): boolean {
+	try {
+		const st = statSync(dirPath, { bigint: true });
+		return (
+			st.isDirectory() &&
+			hasReliableFileIdentity(expectedId) &&
+			hasReliableFileIdentity(st) &&
+			st.dev === expectedId.dev &&
+			st.ino === expectedId.ino
+		);
+	} catch {
+		return false;
+	}
+}
+
+export function assertRegularIndexFileSync(indexPath: string): void {
+	const st = lstatSync(indexPath);
+	if (st.isSymbolicLink() || !st.isFile()) {
+		throw new Error("index_not_regular_file");
+	}
+}
+
+export function writeAllSync(fd: number, buffer: Buffer, length: number, position?: number): void {
+	let offset = 0;
+	while (offset < length) {
+		const pos = position !== undefined ? position + offset : undefined;
+		offset += writeSync(fd, buffer, offset, length - offset, pos);
+	}
+}
+
+export function copyFdToFdSync(srcFd: number, dstFd: number): { readonly size: bigint; readonly digest: string } {
+	const hash = createHash("sha256");
+	const buf = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
+	let dstOffset = 0;
+	while (true) {
+		const n = readSync(srcFd, buf, 0, buf.length, dstOffset);
+		if (n === 0) break;
+		hash.update(buf.subarray(0, n));
+		writeAllSync(dstFd, buf, n, dstOffset);
+		dstOffset += n;
+	}
+	return { size: BigInt(dstOffset), digest: hash.digest("hex") };
+}
+
+export function sha256FdSync(fd: number): string {
+	const hash = createHash("sha256");
+	const buf = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
+	let offset = 0;
+	while (true) {
+		const n = readSync(fd, buf, 0, buf.length, offset);
+		if (n === 0) break;
+		hash.update(buf.subarray(0, n));
+		offset += n;
+	}
+	return hash.digest("hex");
+}
+
+export function withRegularReadFdSync<T>(srcPath: string, fn: (srcFd: number) => T): T {
+	assertRegularIndexFileSync(srcPath);
+	const srcFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+	const srcFd = openSync(srcPath, srcFlags);
+	try {
+		if (!fstatSync(srcFd).isFile()) throw new Error("index_not_regular_file");
+		return fn(srcFd);
+	} finally {
+		closeSync(srcFd);
+	}
+}
+
+export function copyRegularFileToPathSync(srcPath: string, dstPath: string): void {
+	withRegularReadFdSync(srcPath, (srcFd) => {
+		const dstFd = openSync(dstPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+		try {
+			copyFdToFdSync(srcFd, dstFd);
+		} finally {
+			closeSync(dstFd);
+		}
+	});
+}
+
+export function readHeadLineSync(headPath: string): string {
+	return readBoundedFileSync(headPath, HEAD_FILE_MAX_BYTES, "HEAD")
+		.toString("utf8")
+		.replace(/\r?\n$/u, "");
+}
+
+function matchesLockInode(
+	st: { isFile(): boolean; isSymbolicLink?(): boolean; dev: bigint; ino: bigint },
+	id: OwnedLockIdentity,
+	checkSymlink: boolean,
+): boolean {
+	if (checkSymlink && st.isSymbolicLink?.()) return false;
+	return (
+		st.isFile() &&
+		hasReliableFileIdentity(id) &&
+		hasReliableFileIdentity(st) &&
+		st.dev === id.dev &&
+		st.ino === id.ino
+	);
+}
+
+function closeHandleFdSync(handle: OwnedLockHandle): void {
+	if (handle.fd === undefined) return;
+	const fd = handle.fd;
+	handle.fd = undefined;
+	closeSync(fd);
+}
+
+export function acquireOwnedLockSync(lockPath: string): OwnedLockHandle {
+	let fd: number | undefined = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR, 0o666);
+	let acquiredId: FileIdentity | undefined;
+	try {
+		const fst = fstatSync(fd, { bigint: true });
+		if (!fst.isFile() || !hasReliableFileIdentity(fst)) throw new Error("lock_identity_unreliable");
+		acquiredId = { dev: fst.dev, ino: fst.ino };
+		const id: OwnedLockIdentity = {
+			dev: fst.dev,
+			ino: fst.ino,
+			expectedSize: fst.size,
+			expectedDigest: EMPTY_SHA256,
+		};
+		return { path: lockPath, fd, id, owned: true, dirtyWrite: false };
+	} catch (error) {
+		if (fd !== undefined) {
+			const toClose = fd;
+			fd = undefined;
+			try {
+				closeSync(toClose);
+			} catch {
+				// Ignore close failure on unwind.
+			}
+		}
+		if (acquiredId && hasReliableFileIdentity(acquiredId)) {
+			try {
+				const lst = lstatSync(lockPath, { bigint: true });
+				if (!lst.isSymbolicLink() && lst.isFile() && lst.dev === acquiredId.dev && lst.ino === acquiredId.ino) {
+					unlinkSync(lockPath);
+				}
+			} catch {
+				// Ignore unlink failure on unwind.
+			}
+		}
+		throw error;
+	}
+}
+
+export function isOwnedLockPathSync(handle: OwnedLockHandle): boolean {
+	if (!hasReliableFileIdentity(handle.id)) return false;
+	if (handle.fd !== undefined) {
+		try {
+			const fst = fstatSync(handle.fd, { bigint: true });
+			if (fst.nlink <= 0n || !matchesLockInode(fst, handle.id, false)) return false;
+		} catch {
+			return false;
+		}
+	}
+	try {
+		const lst = lstatSync(handle.path, { bigint: true });
+		return matchesLockInode(lst, handle.id, true);
+	} catch {
+		return false;
+	}
+}
+
+export function hasExpectedLockBytesSync(handle: OwnedLockHandle): boolean {
+	if (!isOwnedLockPathSync(handle)) return false;
+	if (handle.fd !== undefined) {
+		try {
+			const fst = fstatSync(handle.fd, { bigint: true });
+			if (fst.size !== handle.id.expectedSize || sha256FdSync(handle.fd) !== handle.id.expectedDigest) return false;
+		} catch {
+			return false;
+		}
+	}
+	try {
+		return withRegularReadFdSync(handle.path, (readFd) => {
+			const ost = fstatSync(readFd, { bigint: true });
+			return (
+				matchesLockInode(ost, handle.id, false) &&
+				ost.size === handle.id.expectedSize &&
+				sha256FdSync(readFd) === handle.id.expectedDigest
+			);
+		});
+	} catch {
+		return false;
+	}
+}
+
+export function replaceLockFromFileSync(srcPath: string, handle: OwnedLockHandle): void {
+	if (!handle.owned || handle.fd === undefined) throw new Error("lock_not_owned");
+	const dstFd = handle.fd;
+	handle.dirtyWrite = true;
+	const { size, digest } = withRegularReadFdSync(srcPath, (srcFd) => {
+		ftruncateSync(dstFd, 0);
+		const copied = copyFdToFdSync(srcFd, dstFd);
+		fsyncSync(dstFd);
+		return copied;
+	});
+	handle.id.expectedSize = size;
+	handle.id.expectedDigest = digest;
+	handle.dirtyWrite = false;
+}
+
+export function writeOwnedLockBytesSync(handle: OwnedLockHandle, data: Buffer): void {
+	if (!handle.owned || handle.fd === undefined) throw new Error("lock_not_owned");
+	handle.dirtyWrite = true;
+	ftruncateSync(handle.fd, 0);
+	writeAllSync(handle.fd, data, data.length, 0);
+	fsyncSync(handle.fd);
+	handle.id.expectedSize = BigInt(data.length);
+	handle.id.expectedDigest = sha256Hex(data);
+	handle.dirtyWrite = false;
+}
+
+function assertInstallReadySync(handle: OwnedLockHandle): void {
+	if (!isOwnedLockPathSync(handle)) {
+		handle.owned = false;
+		throw new Error("lock_lost");
+	}
+	if (!hasExpectedLockBytesSync(handle)) {
+		if (!isOwnedLockPathSync(handle)) {
+			handle.owned = false;
+			throw new Error("lock_lost");
+		}
+		throw new Error("lock_tampered");
+	}
+}
+
+export function installOwnedLockSync(handle: OwnedLockHandle, targetPath: string, onBeforeRename?: () => void): void {
+	if (!handle.owned) throw new Error("lock_lost");
+	assertInstallReadySync(handle);
+	if (process.platform === "win32") {
+		closeHandleFdSync(handle);
+		assertInstallReadySync(handle);
+	}
+	onBeforeRename?.();
+	renameSync(handle.path, targetPath);
+	handle.owned = false;
+	if (process.platform !== "win32") {
+		try {
+			closeHandleFdSync(handle);
+		} catch {
+			// Rename already committed; failing to close the descriptor cannot undo the install.
+		}
+	}
+}
+
+export function releaseOwnedLockSync(handle: OwnedLockHandle): void {
+	if (!handle.owned) {
+		try {
+			closeHandleFdSync(handle);
+		} catch {
+			// Ignore close failure while unwinding.
+		}
+		return;
+	}
+	try {
+		if (process.platform === "win32") {
+			try {
+				closeHandleFdSync(handle);
+			} catch {
+				// Proceed to path verification so our own lockfile is not leaked unnecessarily.
+			}
+		}
+		if (isOwnedLockPathSync(handle) && (handle.dirtyWrite === true || hasExpectedLockBytesSync(handle))) {
+			unlinkSync(handle.path);
+		}
+	} catch {
+		// Ignore cleanup failure; callers already receive the primary error (or CommitIndexSyncError).
+	} finally {
+		handle.owned = false;
+		try {
+			closeHandleFdSync(handle);
+		} catch {
+			// Ignore close failure while unwinding.
+		}
+	}
+}
+
+function checkGitDirSync(resolvedGitDir: string, gitDirId?: FileIdentity): FileIdentity | undefined {
+	try {
+		const st = lstatSync(resolvedGitDir, { bigint: true });
+		if (st.isSymbolicLink() || !st.isDirectory()) return undefined;
+		if (
+			gitDirId &&
+			(!hasReliableFileIdentity(gitDirId) ||
+				!hasReliableFileIdentity(st) ||
+				st.dev !== gitDirId.dev ||
+				st.ino !== gitDirId.ino)
+		) {
+			return undefined;
+		}
+		return { dev: st.dev, ino: st.ino };
+	} catch {
+		return undefined;
+	}
+}
+
+export async function appendWorktreeHeadReflog(input: {
+	readonly deliveryRoot: string;
+	readonly resolvedGitDir: string;
+	readonly gitDirId?: FileIdentity;
+	readonly reflogEnabled: boolean;
+	readonly approvedParent: string;
+	readonly sha: string;
+	readonly message: string;
+	readonly timeoutMs: number;
+	readonly git: {
+		readonly text: (
+			repoRoot: string,
+			args: readonly string[],
+			options?: { readonly signal?: AbortSignal },
+		) => Promise<string>;
+	};
+}): Promise<void> {
+	const { deliveryRoot, resolvedGitDir, gitDirId, reflogEnabled, approvedParent, sha, message, timeoutMs, git } =
+		input;
+	const preGitDirId = checkGitDirSync(resolvedGitDir, gitDirId);
+	if (!preGitDirId) return;
+	const logsDir = join(resolvedGitDir, "logs");
+	const headLogPath = join(logsDir, "HEAD");
+	const logsSt = lstatSync(logsDir, { throwIfNoEntry: false, bigint: true });
+	if (logsSt && (logsSt.isSymbolicLink() || !logsSt.isDirectory())) return;
+	const headLogSt = lstatSync(headLogPath, { throwIfNoEntry: false, bigint: true });
+	if (headLogSt && (headLogSt.isSymbolicLink() || !headLogSt.isFile() || headLogSt.nlink !== 1n)) return;
+	if (!reflogEnabled && !headLogSt) return;
+	const ident = (
+		await git.text(deliveryRoot, ["show", "-s", "--format=%cn <%ce> %cd", "--date=raw", sha], {
+			signal: AbortSignal.timeout(timeoutMs),
+		})
+	).replace(/[\t\r\n\0]/gu, " ");
+	if (!ident) return;
+	const sanitizedSubject = message
+		.split(/\r?\n/u, 1)[0]!
+		.replace(/[\t\r\n\0]/gu, " ")
+		.slice(0, 200);
+	const expectedGitDir = gitDirId ?? (hasReliableFileIdentity(preGitDirId) ? preGitDirId : undefined);
+	if (!checkGitDirSync(resolvedGitDir, expectedGitDir)) return;
+	try {
+		mkdirSync(logsDir, { mode: 0o777 });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") return;
+	}
+	const logsBefore = lstatSync(logsDir, { bigint: true });
+	if (logsBefore.isSymbolicLink() || !logsBefore.isDirectory() || !hasReliableFileIdentity(logsBefore)) return;
+	const existingLog = lstatSync(headLogPath, { throwIfNoEntry: false, bigint: true });
+	if (!reflogEnabled && !existingLog) return;
+	if (existingLog && (existingLog.isSymbolicLink() || !existingLog.isFile() || existingLog.nlink !== 1n)) return;
+	const flags =
+		constants.O_WRONLY |
+		constants.O_APPEND |
+		(reflogEnabled ? constants.O_CREAT : 0) |
+		(constants.O_NOFOLLOW ?? 0) |
+		(constants.O_NONBLOCK ?? 0);
+	const fd = openSync(headLogPath, flags, 0o666);
+	try {
+		const fst = fstatSync(fd, { bigint: true });
+		if (!fst.isFile() || fst.nlink !== 1n || !hasReliableFileIdentity(fst)) return;
+		const logsAfter = lstatSync(logsDir, { bigint: true });
+		if (
+			logsAfter.isSymbolicLink() ||
+			!logsAfter.isDirectory() ||
+			logsAfter.dev !== logsBefore.dev ||
+			logsAfter.ino !== logsBefore.ino
+		) {
+			return;
+		}
+		const pathAfter = lstatSync(headLogPath, { bigint: true });
+		if (pathAfter.isSymbolicLink() || !pathAfter.isFile() || pathAfter.dev !== fst.dev || pathAfter.ino !== fst.ino) {
+			return;
+		}
+		const line = Buffer.from(`${approvedParent} ${sha} ${ident}\tcommit: ${sanitizedSubject}\n`, "utf8");
+		writeAllSync(fd, line, line.length);
+	} finally {
+		closeSync(fd);
+	}
+}

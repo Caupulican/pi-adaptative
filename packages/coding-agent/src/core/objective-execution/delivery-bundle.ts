@@ -239,3 +239,66 @@ export function interruptedDeliveryResult(
 		},
 	};
 }
+
+export class DeliveryRecoveryReceiptStore {
+	private readonly entries = new Map<string, { receipt: DeliverySideEffects; recordedAt: number }>();
+	private readonly maxEntries: number;
+	private readonly ttlMs: number;
+	private readonly now: () => number;
+	constructor(options?: { maxEntries?: number; ttlMs?: number; now?: () => number }) {
+		this.maxEntries = options?.maxEntries ?? 64;
+		this.ttlMs = options?.ttlMs ?? 30 * 60_000;
+		this.now = options?.now ?? Date.now;
+	}
+	private prune(now: number): void {
+		for (const [key, entry] of this.entries) {
+			if (now - entry.recordedAt >= this.ttlMs) this.entries.delete(key);
+		}
+	}
+	record(objectiveId: string, receipt: DeliverySideEffects): void {
+		const now = this.now();
+		this.prune(now);
+		this.entries.delete(objectiveId);
+		this.entries.set(objectiveId, { receipt, recordedAt: now });
+		if (this.entries.size > this.maxEntries) {
+			const [oldest] = this.entries.keys();
+			if (oldest !== undefined) this.entries.delete(oldest);
+		}
+	}
+	get(objectiveId: string): DeliverySideEffects | undefined {
+		const now = this.now();
+		this.prune(now);
+		const entry = this.entries.get(objectiveId);
+		if (!entry) return undefined;
+		this.entries.delete(objectiveId);
+		this.entries.set(objectiveId, entry);
+		return entry.receipt;
+	}
+	take(objectiveId: string): DeliverySideEffects | undefined {
+		const receipt = this.get(objectiveId);
+		this.entries.delete(objectiveId);
+		return receipt;
+	}
+}
+
+export function formatDeliveryRecoveryWarning(goalId: string, sideEffects: DeliverySideEffects): string {
+	const parts: string[] = [];
+	const add = (name: string, r: SideEffectReceipt<unknown> | undefined) => {
+		if (!r) return;
+		if (r.state !== "failed") parts.push(`${name}:${r.state}`);
+		else if (r.detail !== undefined) parts.push(`${name}:failed(${r.error})`);
+	};
+	add("commit", sideEffects.commit);
+	add("tag", sideEffects.tag);
+	add("tag_push", sideEffects.tag_push);
+	add("push", sideEffects.push);
+	add("publish", sideEffects.publish);
+	if (sideEffects.github_release && sideEffects.github_release.state !== "failed") {
+		parts.push(`github_release:${sideEffects.github_release.state}`);
+	}
+	for (const d of sideEffects.deploy ?? []) {
+		if (d.state !== "failed") parts.push(`deploy(${d.detail.target}):${d.state}`);
+		else if (d.detail?.deploymentId) parts.push(`deploy(${d.detail.target}):failed(${d.error})`);
+	}
+	return `Delivery side effects recorded for goal ${goalId} before interruption (${parts.join(", ") || "recorded receipt"}). Inspect git/release state before retrying.`;
+}

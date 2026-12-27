@@ -127,8 +127,10 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 				this._messageDelivery.deliverUserMessageWithLease(content, options, lease),
 			setSessionName: (name, assertCurrent) => this._setSessionName(name, assertCurrent),
 			registerMemoryProvider: (provider, assertCurrent) => this._registerMemoryProvider(provider, assertCurrent),
+			unregisterMemoryProvider: (provider) => this._memory.unregisterMemoryProvider(provider),
 			registerContextMemoryProvider: (provider, assertCurrent) =>
 				this._registerContextMemoryProvider(provider, assertCurrent),
+			unregisterContextMemoryProvider: (provider) => this._memory.unregisterContextMemoryProvider(provider),
 			addSpawnedUsage: (usage, opts) => this._analytics.addSpawnedUsage(usage, opts),
 			recordManagedLane: (event, host) => this._backgroundLanes.recordManagedLane(event, host),
 			handoffKnowledge: this._backgroundLanes.handoffKnowledge(this._memory),

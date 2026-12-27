@@ -4,10 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { compileExecutionCharter } from "../src/core/autonomy/execution-charter.ts";
+import { GoalSessionController } from "../src/core/goals/goal-session-controller.ts";
+import { createGoalState } from "../src/core/goals/goal-state.ts";
+import { appendGoalStateSnapshot } from "../src/core/goals/session-goal-state.ts";
 import { ObjectiveExecutionInterruptedError } from "../src/core/objective-execution/current-objective-execution.ts";
 import {
 	type DeliveryExecutionInput,
 	deliveryCandidateIdentityLost,
+	deliveryHasRecordedReceipt,
 	executeDelivery,
 } from "../src/core/objective-execution/delivery-coordinator.ts";
 import {
@@ -28,7 +32,11 @@ import { applyLocalCommitCharter } from "../src/core/objective-execution/local-c
 import { ObjectiveExecutionController } from "../src/core/objective-execution/objective-execution-controller.ts";
 import { createRepoReleaseDelivery } from "../src/core/objective-execution/release-delivery.ts";
 import { emptyProjection } from "../src/core/orchestration/task-runtime-projection.ts";
+import { goalObjectiveId } from "../src/core/orchestration/work-state-projection.ts";
 import { withoutInheritedGitLocation } from "../src/core/util/exec.ts";
+import { SYSTEM_TIMER_SOURCE } from "../src/core/util/timer-port.ts";
+import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
+import { SessionManager } from "../src/kernel/session/session-manager.ts";
 
 const upstream = { remote: "origin", ref: "refs/heads/main" };
 
@@ -807,5 +815,129 @@ it("preserves post-push failure receipt when proveDelivery throws after git.push
 			observedSha: "",
 		},
 	});
+	expect(deliveryCandidateIdentityLost(result)).toBe(false);
+});
+
+it("GoalSessionController surfaces deliveryRecoveryReceipt and warning on interrupted/replaced goal without completing replacement (R27 #5)", async () => {
+	const at = "2026-11-26T00:00:00.000Z";
+	const sha = "a".repeat(40);
+	const cwd = process.cwd();
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(cwd), cwd);
+	const original = createGoalState({ goalId: "g-orig", userGoal: "Deliver original", now: at });
+	const replacement = createGoalState({ goalId: "g-repl", userGoal: "Replacement goal", now: at });
+	let current = original;
+	appendGoalStateSnapshot(manager, original);
+	const objId = goalObjectiveId(original.goalId);
+	const base = emptyProjection();
+	const runtime = {
+		...base,
+		objectives: {
+			[objId]: {
+				objective: {
+					schemaVersion: 1 as const,
+					objectiveId: objId,
+					title: "Deliver",
+					description: "Deliver",
+					status: "active" as const,
+					constraints: [],
+					riskBudget: {},
+					acceptanceCriteria: [],
+					createdAt: at,
+					updatedAt: at,
+				},
+				taskIds: [],
+				evidence: [],
+			},
+		},
+	};
+	const emitWarning = vi.fn();
+	const commitTerminalCompletion = vi.fn(async () => {});
+	const approvedCandidate = { parent: "reviewed", tree: "tree", digest: candidateTreeDigest("tree") };
+	const objController = new ObjectiveExecutionController({
+		runtime: { reconcileObjective: async () => runtime, getEvidenceRevision: () => 1 },
+		completionProfile: "mechanical",
+		executionCharter: compileExecutionCharter({
+			objectiveId: objId,
+			initialGrants: { git: { commit: true } },
+			admission: { upstream: null, baselineDirty: false, detached: false },
+		}),
+		gitExecutor: {
+			certifyOwnedCandidate: vi.fn(async () => approvedCandidate),
+			commit: vi.fn(async () => {
+				current = replacement;
+				appendGoalStateSnapshot(manager, replacement, original);
+				return { sha };
+			}),
+			proveDelivery: vi.fn(async () => {
+				throw new Error("aborted_after_commit");
+			}),
+		},
+		systemOne: { commitTerminalCompletion },
+	});
+	vi.spyOn(objController, "evaluateRouteOnce").mockResolvedValue({
+		schema_version: "1.0",
+		cycle_id: "c-r27",
+		objective_id: objId,
+		route: "completion_candidate",
+		reason_codes: [],
+	});
+	const goalController = new GoalSessionController({
+		getSessionManager: () => manager,
+		getObjectiveExecutionController: () => objController,
+		getExecutionLoopMode: () => "objective_primary",
+		timers: SYSTEM_TIMER_SOURCE,
+		getModel: () => undefined,
+		runtimeFacts: () => ({}),
+		waitForObjectiveWorkers: async () => undefined,
+		getOwnerEvidence: () => {
+			throw new Error("Unexpected owner evidence access");
+		},
+		synchronizeGoalState: (next) => {
+			current = next;
+		},
+		scheduleGoalAutoContinueFromIdle: vi.fn(),
+		prompt: async () => {},
+		getForegroundSubmissionEpoch: () => 1,
+		emitWarning,
+	});
+	const result = await goalController.continueOnce({ maxStallTurns: 3 });
+	expect(emitWarning).toHaveBeenCalledTimes(1);
+	expect(emitWarning.mock.calls[0]?.[0]).toContain("g-orig");
+	expect(result.deliveryRecoveryReceipt?.commit).toEqual({
+		state: "failed",
+		error: "aborted_after_commit",
+		detail: { sha },
+	});
+	expect(current.goalId).toBe("g-repl");
+	expect(current.status).toBe("active");
+	expect(commitTerminalCompletion).not.toHaveBeenCalled();
+	expect(objController.getDeliveryRecoveryReceipt(objId)).toBeUndefined();
+});
+
+it("preserves tag detail and blocks retry when proveTag aborts after git.tag (R27 #5)", async () => {
+	const { git } = fixture(false);
+	const targetSha = "b".repeat(40);
+	const objectSha = "c".repeat(40);
+	const charter = compileExecutionCharter({
+		objectiveId: "tag-only",
+		initialGrants: { git: { create_tag: true, tag_name: "v1.0.0" } },
+		admission: { upstream: null, baselineDirty: false, detached: false },
+	});
+	git.tag.mockResolvedValueOnce({ tag: "v1.0.0", targetSha, objectSha });
+	git.proveTag.mockRejectedValueOnce(new ObjectiveExecutionInterruptedError("goal_changed"));
+	const result = await executeDelivery({
+		charter,
+		git,
+		candidateRevision: targetSha,
+		candidateUntrackedPaths: [],
+		attributedPaths: [],
+		worktreeClean: true,
+	});
+	expect(result.tag).toEqual({
+		state: "failed",
+		error: "goal_changed",
+		detail: { tag: "v1.0.0", targetSha, objectSha },
+	});
+	expect(deliveryHasRecordedReceipt(result)).toBe(true);
 	expect(deliveryCandidateIdentityLost(result)).toBe(false);
 });

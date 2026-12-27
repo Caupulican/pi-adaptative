@@ -1352,6 +1352,8 @@ export interface ExtensionRuntimeState {
 	/** Memory-provider objects owned by each extension generation, for exact live unload. */
 	memoryProvidersByExtension: Map<string, Set<MemoryProvider>>;
 	contextMemoryProvidersByExtension: Map<string, Set<ContextMemoryProvider>>;
+	/** Live admission denial check for lazy and surviving extensions. */
+	getExtensionDenial?: (extension: Extension) => string | undefined;
 	/** Active namespace owner, preventing unrelated extensions from silently sharing storage. */
 	extensionStorageOwners: Map<string, Extension>;
 }
@@ -1376,7 +1378,9 @@ export interface ExtensionActions {
 	getExternalResourceRoots: () => string[];
 	getEffectiveResourceProfile: () => ResourceProfileSettings;
 	registerMemoryProvider: (provider: MemoryProvider) => void;
+	unregisterMemoryProvider?: (provider: MemoryProvider) => void;
 	registerContextMemoryProvider: (provider: ContextMemoryProvider) => void;
+	unregisterContextMemoryProvider?: (provider: ContextMemoryProvider) => void;
 	reportSpawnedUsage: (usage: Usage, opts?: { label?: string; sourceSessionId?: string; reportId?: string }) => void;
 	reportManagedLane: (event: ManagedLaneEvent) => void;
 	getHandoffPersonaGuidance: () => string | undefined;

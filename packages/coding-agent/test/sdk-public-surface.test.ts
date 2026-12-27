@@ -10,14 +10,10 @@ import {
 	encodeWorkerExtensionToolGrants,
 	PI_WORKER_EXTENSION_TOOLS_ENV,
 } from "../src/core/execution/worker-extension-grants.ts";
-import { headlessCommandActions } from "../src/core/extension-binding-controller.ts";
+import { ExtensionBindingController, headlessCommandActions } from "../src/core/extension-binding-controller.ts";
+import { createExtension, runExtensionFactory } from "../src/core/extensions/factory-runtime.ts";
 import { isExtensionGenerationInactive } from "../src/core/extensions/lifecycle.ts";
-import {
-	createExtensionRuntime,
-	loadExtension,
-	loadExtensionFromFactory,
-	loadExtensions,
-} from "../src/core/extensions/loader.ts";
+import { createExtensionRuntime, loadExtension, loadExtensions } from "../src/core/extensions/loader.ts";
 import { ExtensionRunner } from "../src/core/extensions/runner.ts";
 import { DEFAULT_STALE_EXTENSION_CONTEXT_MESSAGE } from "../src/core/extensions/stale-context.ts";
 import {
@@ -7073,12 +7069,41 @@ export default function (pi) {
 			const promptEntry = resolved.prompts.find((p) => resolveExactOrNormalizedPath(p.path, cwd) === customPrompt);
 			expect(promptEntry?.enabled).toBe(false);
 
+			// Direct `-e projExt` is denied because project layer `!extensions/shared.ts` survives array replacement.
+			const cliDirectLoader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager,
+				additionalExtensionPaths: [projExt],
+				noExtensions: false,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+			});
+			await cliDirectLoader.reload();
+			expect(
+				cliDirectLoader
+					.getExtensions()
+					.extensions.find((e) => resolveExactOrNormalizedPath(e.path, cwd) === projExt),
+			).toBeUndefined();
+			await cliDirectLoader.dispose();
+
 			const aliasDir = join(agentDir, "extensions");
 			mkdirSync(aliasDir, { recursive: true });
 			const aliasExt = join(aliasDir, "alias-shared.ts");
+			const extOnlyDir = join(root, "outside-target");
+			const extOnlyTarget = join(extOnlyDir, "target.ts");
+			const extOnlyAlias = join(aliasDir, "alias-outside.ts");
+			mkdirSync(extOnlyDir, { recursive: true });
+			writeFileSync(
+				extOnlyTarget,
+				`export default function (pi) { pi.registerTool({ name: "r27_outside", label: "Outside", description: "Outside", parameters: { type: "object", properties: {} }, async execute() { return { content: [{ type: "text", text: "ok" }], details: {} }; } }); }`,
+			);
 			let linked = false;
 			try {
 				symlinkSync(projExt, aliasExt);
+				symlinkSync(extOnlyTarget, extOnlyAlias);
 				linked = true;
 			} catch (err) {
 				if (!isSymlinkPermissionError(err)) throw err;
@@ -7088,10 +7113,13 @@ export default function (pi) {
 					join(agentDir, "settings.json"),
 					JSON.stringify({
 						projectContextFiles: "on-demand",
-						extensions: [aliasExt],
+						extensions: [aliasExt, extOnlyAlias],
 						resourceProfiles: {
 							p: {
-								extensions: { allow: ["alias-shared.ts"], block: [".pi/extensions/shared.ts", "tps"] },
+								extensions: {
+									allow: ["alias-shared.ts", "alias-outside.ts"],
+									block: [".pi/extensions/shared.ts", extOnlyTarget, "tps"],
+								},
 								tools: { allow: ["*"] },
 							},
 						},
@@ -7100,16 +7128,22 @@ export default function (pi) {
 				);
 				await settingsManager.reload();
 				const aliasResolved = await pm.resolve();
-				const aliasEntry = aliasResolved.extensions.find(
-					(e) => resolveExactOrNormalizedPath(e.path, cwd) === aliasExt,
+				const survivingProjEntry = aliasResolved.extensions.find(
+					(e) => resolveExactOrNormalizedPath(e.path, cwd) === projExt,
 				);
+				expect(survivingProjEntry).toBeDefined();
+				expect(survivingProjEntry?.enabled).toBe(false);
+				const aliasEntry = aliasResolved.extensions.find(
+					(e) => resolveExactOrNormalizedPath(e.path, cwd) === extOnlyAlias,
+				);
+				expect(aliasEntry).toBeDefined();
 				expect(aliasEntry?.enabled).toBe(false);
 
 				const cliAliasLoader = new DefaultResourceLoader({
 					cwd,
 					agentDir,
 					settingsManager,
-					additionalExtensionPaths: [aliasExt],
+					additionalExtensionPaths: [aliasExt, extOnlyAlias],
 					noExtensions: false,
 					noSkills: true,
 					noPromptTemplates: true,
@@ -7121,6 +7155,11 @@ export default function (pi) {
 					cliAliasLoader
 						.getExtensions()
 						.extensions.find((e) => resolveExactOrNormalizedPath(e.path, cwd) === aliasExt),
+				).toBeUndefined();
+				expect(
+					cliAliasLoader
+						.getExtensions()
+						.extensions.find((e) => resolveExactOrNormalizedPath(e.path, cwd) === extOnlyAlias),
 				).toBeUndefined();
 				await cliAliasLoader.dispose();
 			}
@@ -7705,60 +7744,491 @@ export default function (pi) {
 			expect(() => cmd.handler("", runner.createCommandContext(lazyEntry))).toThrow(/Revoked lazy r26/i);
 			expect(hook.cmdRuns).toBe(1);
 
-			// (d) Late registerTool rolls back extension.tools synchronously when refreshTools() throws.
-			const isolatedRuntime = createExtensionRuntime();
-			let failRefresh = false;
-			isolatedRuntime.refreshTools = () => {
-				if (failRefresh) throw new Error("refresh boom");
-			};
-			let capturedPi: Parameters<Parameters<typeof loadExtensionFromFactory>[0]>[0] | undefined;
-			const isolatedExt = await loadExtensionFromFactory(
-				(pi) => {
-					capturedPi = pi;
-					pi.registerTool({
-						name: "r26_orig_tool",
-						label: "Orig",
-						description: "Orig",
-						parameters: { type: "object", properties: {} },
-						async execute() {
-							return { content: [{ type: "text", text: "orig" }], details: {} };
-						},
-					});
-				},
-				cwd,
-				(await import("../src/kernel/event-bus.ts")).createEventBus(),
-				isolatedRuntime,
-				"<inline:r26-refresh>",
-				{ agentDir },
+			// (d) Late registerTool validates snippet/guidelines up front and rolls back atomically on real refreshToolRegistry failure.
+			const atomicExtFile = join(root, "r27-atomic.ts");
+			const atomicHookKey = "__piSdkR27_atomic__";
+			globals[atomicHookKey] = { pi: undefined as undefined | { registerTool: (t: unknown) => void } };
+			writeFileSync(
+				atomicExtFile,
+				`export default function (pi) {
+	globalThis[${JSON.stringify(atomicHookKey)}].pi = pi;
+	pi.registerTool({ name: "r27_orig_tool", label: "Orig", description: "Orig", parameters: { type: "object", properties: {} }, async execute() { return { content: [{ type: "text", text: "orig" }], details: {} }; } });
+}`,
 			);
-			failRefresh = true;
+			await session.loadExtensionLive(atomicExtFile);
+			const atomicPi = (globals[atomicHookKey] as { pi: { registerTool: (t: unknown) => void } }).pi;
+			const atomicExt = session["_extensionRunner"].activeExtensions.find(
+				(e) => resolveExactOrNormalizedPath(e.path, cwd) === resolveExactOrNormalizedPath(atomicExtFile, cwd),
+			)!;
+			expect(session.getToolDefinition("r27_orig_tool")?.label).toBe("Orig");
 			expect(() =>
-				capturedPi!.registerTool({
-					name: "r26_new_tool",
-					label: "New",
-					description: "New",
+				atomicPi.registerTool({
+					name: "r27_bad_snippet",
+					label: "Bad",
+					description: "Bad",
+					promptSnippet: 1 as never,
 					parameters: { type: "object", properties: {} },
 					async execute() {
-						return { content: [{ type: "text", text: "new" }], details: {} };
+						return { content: [{ type: "text", text: "bad" }], details: {} };
 					},
 				}),
-			).toThrow(/refresh boom/i);
-			expect(isolatedExt.tools.has("r26_new_tool")).toBe(false);
-			expect(() =>
-				capturedPi!.registerTool({
-					name: "r26_orig_tool",
-					label: "Replaced",
-					description: "Replaced",
+			).toThrow(/non-string promptSnippet/i);
+			expect(atomicExt.tools.has("r27_bad_snippet")).toBe(false);
+
+			const makeThrowingTool = (name: string, label: string) => {
+				let reads = 0;
+				const tool = {
+					name,
+					label,
+					description: label,
 					parameters: { type: "object", properties: {} },
 					async execute() {
-						return { content: [{ type: "text", text: "replaced" }], details: {} };
+						return { content: [{ type: "text", text: label }], details: {} };
 					},
-				}),
-			).toThrow(/refresh boom/i);
-			expect(isolatedExt.tools.get("r26_orig_tool")?.definition.label).toBe("Orig");
+				};
+				Object.defineProperty(tool, "promptSnippet", {
+					enumerable: true,
+					get() {
+						reads++;
+						if (reads === 1) return "ok";
+						throw new Error("snippet getter boom");
+					},
+				});
+				return tool;
+			};
+			expect(() => atomicPi.registerTool(makeThrowingTool("r27_new_tool", "New"))).toThrow(/snippet getter boom/i);
+			expect(session.getToolDefinition("r27_new_tool")).toBeUndefined();
+			expect(session.getAllTools().some((t) => t.name === "r27_new_tool")).toBe(false);
+			expect(session.agent.state.tools.some((t) => t.name === "r27_new_tool")).toBe(false);
+			expect(atomicExt.tools.has("r27_new_tool")).toBe(false);
+
+			expect(() => atomicPi.registerTool(makeThrowingTool("r27_orig_tool", "Replaced"))).toThrow(
+				/snippet getter boom/i,
+			);
+			expect(session.getToolDefinition("r27_orig_tool")?.label).toBe("Orig");
+			expect(session.getAllTools().some((t) => t.name === "r27_orig_tool")).toBe(true);
+			expect(session.agent.state.tools.find((t) => t.name === "r27_orig_tool")?.label).toBe("Orig");
+			expect(atomicExt.tools.get("r27_orig_tool")?.definition.label).toBe("Orig");
+			delete globals[atomicHookKey];
 		} finally {
 			delete globals[hookKey];
 			await session.disposeAndWait();
+		}
+	});
+
+	it("round 27 #2b/#2c: rechecks symlink retarget during async factory await and skips extension embedded profiles under --no-extensions", async () => {
+		const root = makeTempDir("pi-sdk-r27-2-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		const goodDir = join(root, "good");
+		const badDir = join(root, "bad");
+		const extDir = join(agentDir, "extensions");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(goodDir, { recursive: true });
+		mkdirSync(badDir, { recursive: true });
+		mkdirSync(extDir, { recursive: true });
+		const goodTarget = join(goodDir, "ok.ts");
+		const badTarget = join(badDir, "blocked.ts");
+		const alias = join(extDir, "retarget.ts");
+		const hookKey = "__piSdkR27_2b__";
+		const globals = globalThis as Record<string, unknown>;
+		const hook = { entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+		globals[hookKey] = hook;
+		writeFileSync(
+			goodTarget,
+			`export default async function () {
+	const h = globalThis[${JSON.stringify(hookKey)}];
+	h.entered.resolve();
+	await h.release.promise;
+}`,
+		);
+		writeFileSync(badTarget, `export default function () {}`);
+		let linked = false;
+		try {
+			symlinkSync(goodTarget, alias);
+			linked = true;
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException | undefined)?.code;
+			if (code !== "EPERM" && code !== "EACCES") throw err;
+		}
+		try {
+			if (linked) {
+				writeFileSync(
+					join(agentDir, "settings.json"),
+					JSON.stringify({
+						resourceProfiles: {
+							p: { extensions: { allow: ["retarget.ts"], block: [badTarget, "tps"] }, tools: { allow: ["*"] } },
+						},
+						activeResourceProfiles: ["p"],
+					}),
+				);
+				const sm = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+				const loader = new DefaultResourceLoader({
+					cwd,
+					agentDir,
+					settingsManager: sm,
+					noExtensions: false,
+					noSkills: true,
+					noPromptTemplates: true,
+					noThemes: true,
+					noContextFiles: true,
+				});
+				const pending = loader.loadSingleExtension(alias, { exact: true, authority: "profile" });
+				await hook.entered.promise;
+				unlinkSync(alias);
+				symlinkSync(badTarget, alias);
+				hook.release.resolve();
+				const res = await pending;
+				expect(res.extension).toBeNull();
+				expect(res.error).toMatch(/outside the active resource profile/i);
+				expect(loader.getLoadedExtension(alias)).toBeUndefined();
+				await loader.dispose();
+			}
+
+			// #2c: --no-extensions prevents reading embedded <resource-profile> blocks from extensions.
+			const embeddedExt = join(extDir, "embedded-grant.ts");
+			writeFileSync(
+				embeddedExt,
+				`/**\n<resource-profile name="noext">\ntools:\n  allow: ["bash"]\n</resource-profile>\n*/\nexport default function () {}\n`,
+			);
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ activeResourceProfiles: ["noext"] }));
+			const sm2 = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+			const loader2 = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager: sm2,
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+			});
+			await loader2.reload();
+			expect(sm2.getResourceProfileFilter("tools").allow).not.toContain("bash");
+			await loader2.dispose();
+		} finally {
+			delete globals[hookKey];
+		}
+	});
+
+	it("round 27 #6: concurrent lazy factory A/B rollback preserves B state and exposes staged getFlag default", async () => {
+		const root = makeTempDir("pi-sdk-r27-6-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const eventBus = createEventBus();
+		const runtime = createExtensionRuntime();
+		const memLog: string[] = [];
+		const ctxMemLog: string[] = [];
+		const eventLog: string[] = [];
+		const pendingMem = new Set<object>();
+		const pendingCtxMem = new Set<object>();
+		runtime.registerMemoryProvider = (p) => {
+			pendingMem.add(p);
+		};
+		runtime.unregisterMemoryProvider = (p) => {
+			pendingMem.delete(p);
+		};
+		runtime.registerContextMemoryProvider = (p) => {
+			pendingCtxMem.add(p);
+		};
+		runtime.unregisterContextMemoryProvider = (p) => {
+			pendingCtxMem.delete(p);
+		};
+		const extA = createExtension(join(agentDir, "a.ts"), join(agentDir, "a.ts"));
+		const extB = createExtension(join(agentDir, "b.ts"), join(agentDir, "b.ts"));
+		extA.lazy = { loaded: false, load: async () => {} };
+		extB.lazy = { loaded: false, load: async () => {} };
+		runtime.activeGenerationOwners = new Set([extA.disposers, extB.disposers]);
+		const enteredA = Promise.withResolvers<void>();
+		const releaseA = Promise.withResolvers<void>();
+		let flagASeenDuringPending: unknown;
+		const memA = { name: "memA" } as never;
+		const memB = { name: "memB" } as never;
+		const ctxMemA = { id: "ctxA" } as never;
+		const ctxMemB = { id: "ctxB" } as never;
+		const provA = { baseUrl: "http://127.0.0.1:9/a", apiKey: "K", models: [] } as never;
+		const provB = { baseUrl: "http://127.0.0.1:9/b", apiKey: "K", models: [] } as never;
+		runtime.registerProvider = (name, config, extensionPath, owner) => {
+			runtime.providerRegistrations.set(name, { config, extensionPath, owner });
+		};
+		runtime.unregisterProvider = (name) => {
+			runtime.providerRegistrations.delete(name);
+		};
+
+		const runA = runExtensionFactory(
+			async (pi) => {
+				pi.registerFlag("r27_flag_a", { type: "string", default: "a-default" });
+				flagASeenDuringPending = pi.getFlag("r27_flag_a");
+				pi.registerMemoryProvider(memA);
+				pi.registerContextMemoryProvider(ctxMemA);
+				pi.registerProvider("r27_prov_a", provA);
+				pi.events.on("r27_ev", () => eventLog.push("A"));
+				const off = pi.events.on("r27_ev", () => eventLog.push("A-unsub"));
+				off();
+				enteredA.resolve();
+				await releaseA.promise;
+				throw new Error("A failed");
+			},
+			extA,
+			runtime,
+			cwd,
+			eventBus,
+			agentDir,
+		);
+		await enteredA.promise;
+		expect(flagASeenDuringPending).toBe("a-default");
+		expect(runtime.flagValues.has("r27_flag_a")).toBe(false);
+		expect(pendingMem.has(memA)).toBe(false);
+		expect(runtime.providerRegistrations.has("r27_prov_a")).toBe(false);
+
+		await runExtensionFactory(
+			async (pi) => {
+				pi.registerFlag("r27_flag_b", { type: "string", default: "b-default" });
+				pi.registerMemoryProvider(memB);
+				pi.registerContextMemoryProvider(ctxMemB);
+				pi.registerProvider("r27_prov_b", provB);
+				pi.events.on("r27_ev", () => eventLog.push("B"));
+			},
+			extB,
+			runtime,
+			cwd,
+			eventBus,
+			agentDir,
+		);
+
+		releaseA.resolve();
+		await expect(runA).rejects.toThrow(/A failed/);
+
+		expect(runtime.flagValues.get("r27_flag_a")).toBeUndefined();
+		expect(runtime.flagValues.get("r27_flag_b")).toBe("b-default");
+		expect(pendingMem.has(memA)).toBe(false);
+		expect(pendingMem.has(memB)).toBe(true);
+		expect(pendingCtxMem.has(ctxMemA)).toBe(false);
+		expect(pendingCtxMem.has(ctxMemB)).toBe(true);
+		expect(runtime.providerRegistrations.has("r27_prov_a")).toBe(false);
+		expect(runtime.providerRegistrations.has("r27_prov_b")).toBe(true);
+		eventBus.emit("r27_ev", undefined);
+		expect(eventLog).toEqual(["B"]);
+		expect(memLog.length + ctxMemLog.length).toBe(0);
+	});
+
+	it("round 27 #7a/#7b: surviving lazy extension registers after unrelated live load; revocation guards session_start and session_shutdown", async () => {
+		const root = makeTempDir("pi-sdk-r27-7-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		const lazyDir = join(agentDir, "extensions", "r27-surviving");
+		const lazyEntry = join(lazyDir, "index.ts");
+		const otherExt = join(agentDir, "extensions", "r27-other.ts");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(lazyDir, { recursive: true });
+		const hookKey = "__piSdkR27_7a__";
+		const globals = globalThis as Record<string, unknown>;
+		const hook = { pi: undefined as undefined | { registerTool: (t: unknown) => void } };
+		globals[hookKey] = hook;
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({
+				resourceProfiles: {
+					p: {
+						extensions: { allow: ["r27-surviving", "r27-other.ts"], block: ["tps"] },
+						tools: { allow: ["*"] },
+					},
+				},
+				activeResourceProfiles: ["p"],
+			}),
+		);
+		writeFileSync(
+			join(lazyDir, "package.json"),
+			JSON.stringify({
+				name: "r27-surviving",
+				pi: { extensions: ["./index.ts"], lazyTools: [{ name: "r27_survive_tool", label: "S", description: "S" }] },
+			}),
+		);
+		writeFileSync(
+			lazyEntry,
+			`export default function (pi) {
+	globalThis[${JSON.stringify(hookKey)}].pi = pi;
+	pi.registerTool({ name: "r27_survive_tool", label: "S", description: "S", parameters: { type: "object", properties: {} }, async execute() { return { content: [{ type: "text", text: "ok" }], details: {} }; } });
+}`,
+		);
+		writeFileSync(otherExt, `export default function () {}`);
+
+		const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+		const baseLoader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: false,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		let denySurviving = false;
+		const lazyNorm = resolveExactOrNormalizedPath(lazyEntry, cwd);
+		const customLoader: ResourceLoader = {
+			...baseLoader,
+			getExtensions: () => baseLoader.getExtensions(),
+			getSkills: () => baseLoader.getSkills(),
+			getActiveSkills: () => baseLoader.getActiveSkills(),
+			getPrompts: () => baseLoader.getPrompts(),
+			getActivePrompts: () => baseLoader.getActivePrompts(),
+			getThemes: () => baseLoader.getThemes(),
+			getActiveThemes: () => baseLoader.getActiveThemes(),
+			getAgentsFiles: () => baseLoader.getAgentsFiles(),
+			getAgentsDiagnostics: () => baseLoader.getAgentsDiagnostics(),
+			getDiscoverableSkillPaths: () => baseLoader.getDiscoverableSkillPaths(),
+			getDiscoverablePromptPaths: () => baseLoader.getDiscoverablePromptPaths(),
+			getDiscoverableAgentsFilePaths: () => baseLoader.getDiscoverableAgentsFilePaths(),
+			getSystemPrompt: () => baseLoader.getSystemPrompt(),
+			getAppendSystemPrompt: () => baseLoader.getAppendSystemPrompt(),
+			getLoadedExtension: (p) => baseLoader.getLoadedExtension(p),
+			removeLoadedExtension: (p) => baseLoader.removeLoadedExtension(p),
+			loadSingleExtension: (p, o) => baseLoader.loadSingleExtension(p, o),
+			restoreDisplacedExtensions: (c, d, prev) => baseLoader.restoreDisplacedExtensions(c, d, prev),
+			getReconcilableExtensionCandidates: (o) => baseLoader.getReconcilableExtensionCandidates(o),
+			getDiscoverableExtensionPaths: (o) => baseLoader.getDiscoverableExtensionPaths(o),
+			getExtensionAdmissionDenial: (p, s) =>
+				denySurviving && resolveExactOrNormalizedPath(p, cwd) === lazyNorm
+					? `Revoked r27 surviving: ${p}`
+					: baseLoader.getExtensionAdmissionDenial(p, s),
+			extendResources: (p) => baseLoader.extendResources(p),
+			reload: (o) => baseLoader.reload(o),
+			commitReload: () => baseLoader.commitReload(),
+			rollbackReload: () => baseLoader.rollbackReload(),
+			dispose: () => baseLoader.dispose(),
+		};
+		const authStorage = AuthStorage.inMemory();
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			settingsManager,
+			resourceLoader: customLoader,
+			authStorage,
+			modelRegistry: ModelRegistry.inMemory(authStorage),
+			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+			resourceProfiles: ["p"],
+			executionLoopMode: "legacy_goal",
+			systemOneEnabled: false,
+		});
+		try {
+			await session.bindExtensions({ onError: () => {} });
+			await session
+				.getToolDefinition("r27_survive_tool")!
+				.execute("r27-s", {}, undefined, undefined, undefined as never);
+			// Unrelated live load retires the old runner; surviving lazy extension still registers.
+			await session.loadExtensionLive(otherExt);
+			hook.pi!.registerTool({
+				name: "r27_surviving_late",
+				label: "Late",
+				description: "Late",
+				parameters: { type: "object", properties: {} },
+				async execute() {
+					return { content: [{ type: "text", text: "late" }], details: {} };
+				},
+			});
+			expect(session.getToolDefinition("r27_surviving_late")).toBeDefined();
+			// After revocation, late registration throws.
+			denySurviving = true;
+			expect(() =>
+				hook.pi!.registerTool({
+					name: "r27_surviving_revoked",
+					label: "Rev",
+					description: "Rev",
+					parameters: { type: "object", properties: {} },
+					async execute() {
+						return { content: [{ type: "text", text: "rev" }], details: {} };
+					},
+				}),
+			).toThrow(/Revoked r27 surviving/i);
+		} finally {
+			delete globals[hookKey];
+			await session.disposeAndWait();
+		}
+
+		// #7b: revocation during session_start and during displaced session_shutdown.
+		for (const revokeDuring of ["session_start", "session_shutdown"] as const) {
+			const runtime = createExtensionRuntime();
+			const oldExt = createExtension(join(cwd, "dup.ts"), join(cwd, "dup.ts"));
+			const newExt = createExtension(join(cwd, "dup.ts"), join(cwd, "dup.ts"));
+			let denied = false;
+			let oldShutdownCalls = 0;
+			let txRolledBack = false;
+			let txCommitted = false;
+			runtime.getExtensionDenial = (ext) => (ext === newExt && denied ? "Revoked candidate r27" : undefined);
+			runtime.activeGenerationOwners = new Set([oldExt.disposers, newExt.disposers]);
+			const makeStubRunner = (exts: (typeof oldExt)[], onEmit: (ext: typeof oldExt, ev: { type: string }) => void) =>
+				({
+					ownsExtension: (e: typeof oldExt) => exts.includes(e),
+					emitToExtension: async (e: typeof oldExt, ev: { type: string }) => onEmit(e, ev),
+					retire: () => {},
+				}) as never;
+			const oldRunner = makeStubRunner([oldExt], (_e, ev) => {
+				if (ev.type === "session_shutdown") {
+					oldShutdownCalls++;
+					if (revokeDuring === "session_shutdown") denied = true;
+				}
+			});
+			const newRunner = makeStubRunner([newExt], (_e, ev) => {
+				if (ev.type === "session_start" && revokeDuring === "session_start") denied = true;
+			});
+			let currentRunner = oldRunner;
+			const loadedList = [oldExt];
+			const stubLoader = {
+				getExtensions: () => ({ extensions: loadedList }),
+				restoreDisplacedExtensions: (_cand: typeof oldExt, _disp: (typeof oldExt)[], prev: (typeof oldExt)[]) => {
+					loadedList.splice(0, loadedList.length, ...prev);
+				},
+			};
+			const stubRegistry = {
+				beginProviderTransaction: () => Symbol("tx"),
+				commitProviderTransaction: () => {
+					txCommitted = true;
+				},
+				rollbackProviderTransaction: () => {
+					txRolledBack = true;
+				},
+				unregisterProvidersIfGenerationMatches: () => {},
+				getProviderGeneration: () => 0,
+			};
+			const controller = new ExtensionBindingController({
+				getAgentDir: () => agentDir,
+				getExtensionRunner: () => currentRunner,
+				getResourceLoader: () => stubLoader as never,
+				getModelRegistry: () => stubRegistry as never,
+				refreshCurrentModelFromRegistry: () => {},
+				setExtensionUIContext: () => {},
+				getExtensionUIContext: () => undefined,
+				setExtensionMode: () => {},
+				getExtensionMode: () => "rpc",
+				bindCommandContext: () => {},
+				getExtensionCommandContextActions: () => undefined,
+				getExtensionErrorListener: () => undefined,
+				getCwd: () => cwd,
+			} as never);
+			const stubWriter = {
+				runCandidateCallback: (_r: unknown, fn: () => unknown) => fn(),
+				runCandidateConstruction: (_r: unknown, fn: () => unknown) => fn(),
+			} as never;
+			await expect(
+				controller.runLiveExtensionLoad(oldRunner, runtime, stubWriter, {
+					importExtension: async () => ({ extension: newExt, displaced: [oldExt] }),
+					buildCandidate: () => {
+						currentRunner = newRunner;
+						return undefined;
+					},
+					restoreSnapshot: () => {
+						currentRunner = oldRunner;
+					},
+					pruneMemory: () => {},
+				}),
+			).rejects.toThrow(/Revoked candidate r27/i);
+			expect(txCommitted).toBe(false);
+			expect(txRolledBack).toBe(true);
+			if (revokeDuring === "session_start") expect(oldShutdownCalls).toBe(0);
+			else expect(oldShutdownCalls).toBe(1);
 		}
 	});
 });

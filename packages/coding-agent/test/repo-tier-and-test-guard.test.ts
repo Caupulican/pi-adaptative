@@ -2217,4 +2217,90 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			expect(classify(command), command).toEqual([]);
 		}
 	});
+
+	it("Round 27: enforces loop fixed-point, arith operator splicing, nested subscripts, and -i builtins", () => {
+		const repoCwd = process.cwd();
+		const classify = (command: string, effectiveCwd = repoCwd) =>
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command },
+				cwd: effectiveCwd,
+				scopeCwd: repoCwd,
+				repoTier: "personal",
+			});
+		const classes = (command: string, effectiveCwd = repoCwd) =>
+			classify(command, effectiveCwd).map((op) => op.class);
+		const gitHookTail = "GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x";
+
+		// Loop fixed-point: integer/nameref/positional/body-assigned/3-pass cd cascade
+		for (const command of [
+			`export GIT_CONFIG_COUNT=0; a=0; declare -i i; for i in 0 a; do a='GIT_CONFIG_COUNT=1'; done; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; a=0; for i in 0 a; do declare -i i; a='GIT_CONFIG_COUNT=1'; done; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; a=0; declare -i j; declare -n i=j; for i in 0 a; do a='GIT_CONFIG_COUNT=1'; done; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; declare -i i; for i; do :; done; ${gitHookTail}`,
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+		expect(classes("a=0; declare -i i; for i in 0 a; do a='x[$(git push --force origin main)]'; done")).toContain(
+			"git.publish",
+		);
+		expect(
+			classes('d=.; e=.; for x in 1 2 3; do cd "$d"; d="$e"; e=/tmp/missing-dir; done; rm -f "$PWD/foo"'),
+		).toContain("destructive.fs");
+		for (const command of [
+			`export GIT_CONFIG_COUNT=0; a=0; for i in 0 "$a"; do a='GIT_CONFIG_COUNT=1'; done; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; a=0; declare -i i; for i in 0 "$a"; do a='GIT_CONFIG_COUNT=1'; done; ${gitHookTail}`,
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+
+		// Arithmetic operator splicing: ++/--/<<=/>>=, nested fallbacks, quoted +'+'
+		for (const command of [
+			`export GIT_CONFIG_COUNT=0; unset op; echo "$(( GIT_CONFIG_COUNT +\${op:-+} ))"; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; unset op; echo "$(( GIT_CONFIG_COUNT -\${op:--} ))"; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; unset op; echo "$(( GIT_CONFIG_COUNT \${op:-+}+ ))"; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; unset op; echo "$(( +\${op:-+} GIT_CONFIG_COUNT ))"; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; op=1; echo "$(( GIT_CONFIG_COUNT +\${op:++} ))"; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; echo $(( GIT_CONFIG_COUNT +'+' )); ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; unset op; echo "$(( GIT_CONFIG_COUNT +\${op:-'+'} ))"; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; unset a b; echo "$(( GIT_CONFIG_COUNT +\${a:-\${b:-+}} ))"; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; unset op; echo "$(( GIT_CONFIG_COUNT \${op:-<}<= 1 ))"; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; unset op; echo "$(( GIT_CONFIG_COUNT <\${op:-<=} 1 ))"; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; op="<"; echo "$(( GIT_CONFIG_COUNT $op<= 1 ))"; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; unset e; echo "$(( GIT_CONFIG_COUNT <\${e}<= 1 ))"; ${gitHookTail}`,
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+		for (const command of [
+			`export GIT_CONFIG_COUNT=0; unset op; echo "$(( 1+\${op:-0} ))"; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; unset op; echo "$(( 1+\${op:--1} ))"; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; unset op; echo "$(( \${op:-a}+1 ))"; ${gitHookTail}`,
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+
+		// Nested subscripts, unclosed subscripts, -i builtins, := on -i, GIT_CONFIG_COUNT="+1"
+		for (const command of [
+			`export GIT_CONFIG_COUNT=0; printf -v 'a[b[GIT_CONFIG_COUNT=1]]' %s x; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; printf -v'a[b[GIT_CONFIG_COUNT=1]]' %s x; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; read 'a[b[GIT_CONFIG_COUNT=1]]' <<< x; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; unset 'a[b[GIT_CONFIG_COUNT=1]]'; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; declare 'a[b[GIT_CONFIG_COUNT=1]]'; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; declare -n r='a[b[GIT_CONFIG_COUNT=1]]'; echo "$r"; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; unset x; printf -v 'a[0+0\${x:+]}+(GIT_CONFIG_COUNT=1)]' %s x; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; printf -v 'a[unclosed' %s x; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; declare -i x; printf -v x %s 'GIT_CONFIG_COUNT=1'; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; declare -i x; read x <<< 'GIT_CONFIG_COUNT=1'; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; declare -i x; echo "\${x:=GIT_CONFIG_COUNT=1}"; ${gitHookTail}`,
+			`GIT_CONFIG_COUNT="+1" ${gitHookTail}`,
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+		for (const command of [
+			`export GIT_CONFIG_COUNT=0; printf -v 'a[b[0]]' %s x; ${gitHookTail}`,
+			`export GIT_CONFIG_COUNT=0; declare -i x; echo "\${x:=1}"; ${gitHookTail}`,
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+	});
 });

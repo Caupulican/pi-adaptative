@@ -17,7 +17,8 @@ export interface RetiringProviderEntry {
 	generation: number;
 }
 
-type SavedRuntimeActions = ExtensionActions & Pick<ExtensionRuntime, "registerProvider" | "unregisterProvider">;
+type SavedRuntimeActions = ExtensionActions &
+	Pick<ExtensionRuntime, "registerProvider" | "unregisterProvider" | "getExtensionDenial">;
 
 function snapshotRuntimeActions(runtime: ExtensionRuntime): SavedRuntimeActions {
 	return {
@@ -39,7 +40,10 @@ function snapshotRuntimeActions(runtime: ExtensionRuntime): SavedRuntimeActions 
 		getExternalResourceRoots: runtime.getExternalResourceRoots,
 		getEffectiveResourceProfile: runtime.getEffectiveResourceProfile,
 		registerMemoryProvider: runtime.registerMemoryProvider,
+		unregisterMemoryProvider: runtime.unregisterMemoryProvider,
 		registerContextMemoryProvider: runtime.registerContextMemoryProvider,
+		unregisterContextMemoryProvider: runtime.unregisterContextMemoryProvider,
+		getExtensionDenial: runtime.getExtensionDenial,
 		reportSpawnedUsage: runtime.reportSpawnedUsage,
 		reportManagedLane: runtime.reportManagedLane,
 		getHandoffPersonaGuidance: runtime.getHandoffPersonaGuidance,

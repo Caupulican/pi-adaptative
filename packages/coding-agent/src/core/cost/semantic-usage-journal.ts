@@ -62,33 +62,27 @@ const MAX_RETIRED_IDS = 4096;
 const MAX_RETIRED_SHARDS = 8;
 const MAX_RETIRED_PROOF_BYTES = 512 * 1024;
 const CAUSE_MAX_CHARS = 200;
-
 export interface JournalFailure {
 	readonly reason: "storage_refused" | "storage_corrupt" | "capacity" | "invalid_receipt";
 	readonly cause: string;
 }
-
 const JOURNAL_REASON: Record<SemanticUsageJournalError["reason"], JournalFailure["reason"]> = {
 	unavailable: "storage_refused",
 	corrupt: "storage_corrupt",
 	capacity: "capacity",
 };
-
 export function boundedCause(text: string): string {
 	return truncateWithEllipsis(text.trim() || "unknown error", CAUSE_MAX_CHARS);
 }
-
 export function causeOf(error: unknown): string {
 	return boundedCause(error instanceof Error ? error.message : String(error));
 }
-
 export function classifyJournalFailure(error: unknown): JournalFailure {
 	if (error instanceof SemanticUsageJournalError) {
 		return { reason: JOURNAL_REASON[error.reason], cause: boundedCause(error.message) };
 	}
 	return { reason: "storage_refused", cause: boundedCause(`usage journal write failed: ${errorCodeOf(error)}`) };
 }
-
 export function journalRefusalOf(receipt: TypeSafeUsageReceipt, record: JournalRecord): JournalFailure | undefined {
 	if (parseTypeSafeUsageReceipt(receipt) === undefined) {
 		return { reason: "invalid_receipt", cause: "the receipt is outside the usage record format" };
@@ -104,7 +98,6 @@ export function journalRefusalOf(receipt: TypeSafeUsageReceipt, record: JournalR
  * up to about 1.1 s each: one write takes about 2.25 s at worst, and a paid response, which writes twice, about 4.5 s.
  */
 const JOURNAL_LOCK_OPTIONS: AtomicFileLockOptions = { retries: 3, minRetryDelayMs: 5, maxRetryDelayMs: 20 };
-
 const DOCUMENT_KEYS = [
 	"version",
 	"kind",
@@ -119,7 +112,6 @@ const DOCUMENT_KEYS = [
 ] as const;
 const RECORD_KEYS = ["reportId", "payload", "createdAt", "summarySpendPending", "canonicalConfirmed"] as const;
 const CONFLICT_KEYS = ["reportId", "payload", "seenAt"] as const;
-
 /** A held paid receipt: the record a retained obligation keeps until its identical row is confirmed. */
 export interface JournalRecord {
 	readonly reportId: string;
@@ -130,14 +122,12 @@ export interface JournalRecord {
 	/** The matching canonical row was physically confirmed. */
 	readonly canonicalConfirmed?: true;
 }
-
 /** A conflicting payload kept as evidence next to the first record it contradicts. */
 export interface JournalConflict {
 	readonly reportId: string;
 	readonly payload: TypeSafeUsageReceipt;
 	readonly seenAt: string;
 }
-
 export interface JournalDocument {
 	readonly version: 1;
 	readonly kind: "semantic-usage-pending";
@@ -150,16 +140,13 @@ export interface JournalDocument {
 	readonly droppedConflicts: number;
 	readonly unresolved?: readonly UnresolvedUsageRequest[];
 }
-
 export type { UnresolvedUsageRequest } from "../review/system-one-review-port.ts";
 export type { SummarySpendReceiptRead };
-
 export function sameUnresolvedRequest(a: UnresolvedUsageRequest, b: UnresolvedUsageRequest): boolean {
 	const { undispatched: _ua, ...restA } = a;
 	const { undispatched: _ub, ...restB } = b;
 	return isDeepStrictEqual(restA, restB);
 }
-
 export function parseUnresolvedUsageRequest(value: unknown): UnresolvedUsageRequest | undefined {
 	if (
 		!isPlainRecord(value) ||
@@ -201,7 +188,6 @@ export function parseUnresolvedUsageRequest(value: unknown): UnresolvedUsageRequ
 		...(value.undispatched === true ? { undispatched: true } : {}),
 	};
 }
-
 /** The sidecar one session identity owns, and the identity its content must carry. */
 export interface JournalSlot {
 	readonly path: string;
@@ -210,13 +196,11 @@ export interface JournalSlot {
 	/** The normalized header timestamp of the identity (see the ledger port): written on every write and compared on every read. */
 	readonly headerTimestamp: string;
 }
-
 /** Maps the current document to the one to write, or `undefined` to remove the sidecar. */
 export type JournalChange = (current: JournalDocument | undefined) => JournalDocument | undefined;
 export interface JournalStandingOutcome {
 	standing?: JournalRecord;
 }
-
 /**
  * Journal storage that cannot be used: `unavailable` when it cannot be read, `corrupt` when its content is invalid or
  * belongs to another session identity, and `capacity` when a write would exceed the journal's bounds.
@@ -229,7 +213,6 @@ export class SemanticUsageJournalError extends Error {
 		this.reason = reason;
 	}
 }
-
 /**
  * Sidecar names stay under 160 characters, so the tmp, lock and evidence names derived from them stay under 255. A session id
  * can be as long as the header it is read from, so a long id or a long session file base name is not refused: the stem is
@@ -251,31 +234,26 @@ interface SummaryRecoveryJob {
 const summaryRecoveryJobs = new Map<string, SummaryRecoveryJob>();
 const summaryRecoveryQueue: string[] = [];
 let activeSummaryRecoveryScans = 0;
-
 function shortToken(text: string): string {
 	return sha256Hex(text).slice(0, 24);
 }
-
 /** The stem every sidecar of one session file shares: its base name, or a hash of it when the base name is long. */
 export function journalStemOf(sessionFile: string): string {
 	const base = basename(sessionFile);
 	return base.length <= MAX_STEM_CHARS ? base : `h-${shortToken(base)}`;
 }
-
 /** Both session names and identity tokens can contain the delimiter. Preserve every matching prefix. */
 export function pendingJournalStems(name: string): string[] {
 	return /\.json(?:\.corrupt\.\d+)?$/.test(name)
 		? Array.from(name.matchAll(/\.usage-pending\./g), ({ index }) => name.slice(0, index))
 		: [];
 }
-
 /** The sidecar name of one session identity: `<stem>.usage-pending.<token>.json`, with the id or its hash as the token. */
 function journalNameOf(stem: string, sessionId: string): string {
 	const full = `${stem}.usage-pending.${sessionId}.json`;
 	const token = full.length <= MAX_SIDECAR_NAME_CHARS ? sessionId : shortToken(sessionId);
 	return `${stem}.usage-pending.${token}.json`;
 }
-
 /**
  * The slot of a persisted session identity. Undefined for an in-memory session (no sidecar) and for a persisted session
  * whose id is not a safe file-name token: the owner tells those two apart by `identity.persisted`.
@@ -291,7 +269,6 @@ export function journalSlotOf(identity: SemanticUsageLedgerIdentity): JournalSlo
 		headerTimestamp,
 	};
 }
-
 /** Materialize before taking the shared-meter identity, then prove it is still the bound durable journal slot. */
 export function captureSummarySpendIdentity(
 	ledger: SemanticUsageLedgerPort,
@@ -310,12 +287,10 @@ export function captureSummarySpendIdentity(
 		throw new Error("Summary spend requires the same durable session identity");
 	return { ...identity, persisted: true };
 }
-
 /** Whether two receipts are the same paid response, compared in their stored (JSON) form: a replay re-presents the same payload. */
 export function samePayload(left: TypeSafeUsageReceipt, right: TypeSafeUsageReceipt): boolean {
 	return isDeepStrictEqual(JSON.parse(JSON.stringify(left)), JSON.parse(JSON.stringify(right)));
 }
-
 export function requestMatchesReceipt(request: UnresolvedUsageRequest, receipt: TypeSafeUsageReceipt): boolean {
 	return (
 		request.requestId === receipt.receiptId &&
@@ -326,7 +301,6 @@ export function requestMatchesReceipt(request: UnresolvedUsageRequest, receipt: 
 		(request.summarySpendPending !== true || receipt.summaryAccounting !== undefined)
 	);
 }
-
 /** Removes one matching receipt and its matching unresolved identity, preserving every other journal obligation. */
 export function withoutRecord(
 	current: JournalDocument,
@@ -345,7 +319,6 @@ export function withoutRecord(
 	if (records.length === current.records.length && unresolved?.length === current.unresolved?.length) return current;
 	return { ...current, updatedAt, records, ...(unresolved ? { unresolved } : {}) };
 }
-
 export function emptyJournal(slot: JournalSlot, updatedAt: string): JournalDocument {
 	return {
 		version: 1,
@@ -359,13 +332,11 @@ export function emptyJournal(slot: JournalSlot, updatedAt: string): JournalDocum
 		droppedConflicts: 0,
 	};
 }
-
 export function withConflict(current: JournalDocument, conflict: JournalConflict): JournalDocument {
 	if (current.conflicts.length >= SEMANTIC_USAGE_JOURNAL_MAX_CONFLICTS)
 		return { ...current, updatedAt: conflict.seenAt, droppedConflicts: current.droppedConflicts + 1 };
 	return { ...current, updatedAt: conflict.seenAt, conflicts: [...current.conflicts, conflict] };
 }
-
 /** The one idempotent retain operation; a replay preserves existing canonical and shared-meter proofs. */
 export function retainRecordChange(
 	slot: JournalSlot,
@@ -417,7 +388,6 @@ export function retainRecordChange(
 		return { ...base, updatedAt: record.createdAt, records: [...base.records, record] };
 	};
 }
-
 /** Canonical proof removes a record only after spend acknowledgment; otherwise it persists the proof beside it. */
 export function confirmCanonicalSummaryChange(reportId: string, payload: TypeSafeUsageReceipt): JournalChange {
 	return (current) => {
@@ -438,17 +408,14 @@ export function confirmCanonicalSummaryChange(reportId: string, payload: TypeSaf
 		};
 	};
 }
-
 export function journalRecordBytes(record: JournalRecord): number {
 	return Buffer.byteLength(JSON.stringify(record));
 }
-
 export function errorCodeOf(error: unknown): string {
 	return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
 		? error.code
 		: "IO_ERROR";
 }
-
 function validateRecord(value: unknown): JournalRecord | undefined {
 	if (!isPlainRecord(value) || !hasOnlyKeys(value, RECORD_KEYS)) return undefined;
 	const { reportId, payload, createdAt } = value;
@@ -473,7 +440,6 @@ function validateRecord(value: unknown): JournalRecord | undefined {
 		...(value.canonicalConfirmed === true ? { canonicalConfirmed: true } : {}),
 	};
 }
-
 function validateConflict(value: unknown): JournalConflict | undefined {
 	if (!isPlainRecord(value) || !hasOnlyKeys(value, CONFLICT_KEYS)) return undefined;
 	const { reportId, payload, seenAt } = value;
@@ -482,7 +448,6 @@ function validateConflict(value: unknown): JournalConflict | undefined {
 	if (!receipt || receipt.receiptId !== reportId) return undefined;
 	return { reportId, payload: receipt, seenAt };
 }
-
 function validateDocument(value: unknown): JournalDocument | undefined {
 	if (!isPlainRecord(value) || !hasOnlyKeys(value, DOCUMENT_KEYS)) return undefined;
 	const { version, kind, sessionId, sessionFile, headerTimestamp, updatedAt, records, conflicts, droppedConflicts } =
@@ -534,7 +499,6 @@ function validateDocument(value: unknown): JournalDocument | undefined {
 		...(validUnresolved.length ? { unresolved: validUnresolved } : {}),
 	};
 }
-
 /** Only a missing file starts an empty ledger. A changed or unreadable file must stay in place. */
 function readUsageDocument(path: string, label: "usage journal" | "usage retirement proof", maxBytes: number): unknown {
 	let text: string | undefined;
@@ -557,7 +521,6 @@ function readUsageDocument(path: string, label: "usage journal" | "usage retirem
 		throw new SemanticUsageJournalError("corrupt", `${label} is corrupt: not valid JSON`);
 	}
 }
-
 /**
  * Read one identity's sidecar: `undefined` when absent. Throws `unavailable` when the file cannot be read, and `corrupt`
  * when its content is not a valid journal or belongs to another session identity (that content is evidence, never imported).
@@ -573,7 +536,6 @@ export function readJournal(slot: JournalSlot): JournalDocument | undefined {
 	}
 	return document;
 }
-
 /** Keep corrupt content as evidence under the first free `.corrupt.N` slot; evidence is never overwritten. */
 function moveCorruptJournalAside(path: string): string {
 	for (let slot = 1; slot <= MAX_CORRUPT_EVIDENCE_SLOTS; slot++) {
@@ -591,7 +553,6 @@ function moveCorruptJournalAside(path: string): string {
 	}
 	throw new SemanticUsageJournalError("corrupt", "every usage journal evidence slot is taken");
 }
-
 /** The bounds are checked on the merged document, under the lock, so nothing is written that readJournal would reject. */
 function serializeWithinBounds(document: JournalDocument): string {
 	if (
@@ -606,7 +567,6 @@ function serializeWithinBounds(document: JournalDocument): string {
 	}
 	return text;
 }
-
 /**
  * Read-modify-write one sidecar under its lock: `change` receives the current document (corrupt content moved aside
  * first) and returns the document to write, or `undefined` to remove the file. Returns the evidence path when corrupt
@@ -630,7 +590,6 @@ export function updateJournal(slot: JournalSlot, change: JournalChange): string 
 		JOURNAL_LOCK_OPTIONS,
 	);
 }
-
 /** Both journal policies publish the same bounded atomic change; their corrupt-input decisions remain separate. */
 function persistJournalChange(slot: JournalSlot, next: JournalDocument | undefined): void {
 	if (next === undefined) {
@@ -641,7 +600,6 @@ function persistJournalChange(slot: JournalSlot, next: JournalDocument | undefin
 		}
 	} else writeFileAtomicSync(slot.path, serializeWithinBounds(next));
 }
-
 /** Strict journal update for the shared-meter ACK path: invalid evidence is returned as an error, never quarantined. */
 function updateJournalStrict(slot: JournalSlot, change: JournalChange): void {
 	withFileLockSync(
@@ -653,7 +611,6 @@ function updateJournalStrict(slot: JournalSlot, change: JournalChange): void {
 		JOURNAL_LOCK_OPTIONS,
 	);
 }
-
 function summarySpendState(
 	document: JournalDocument | undefined,
 	identity: SemanticUsageLedgerIdentity,
@@ -699,7 +656,6 @@ function summarySpendState(
 	}
 	return { kind: "missing" };
 }
-
 /**
  * Read one meter-bound summary receipt without changing or quarantining the sidecar. With `billing`, a receipt of a
  * model without declared prices whose spend is not metered is read too (its daily limit does not count it).
@@ -720,7 +676,6 @@ export function readSummarySpendReceipt(
 		};
 	}
 }
-
 async function scanCanonicalSummary(
 	identity: SemanticUsageLedgerIdentity,
 	request: UnresolvedUsageRequest,
@@ -758,7 +713,6 @@ async function scanCanonicalSummary(
 	if (!found) throw new SemanticUsageJournalError("unavailable", "canonical summary row is not available yet");
 	return found;
 }
-
 /** Reconcile canonical proof only against its still-standing reservation or receipt under the sidecar lock. */
 export function reconcileCanonicalSummarySpend(
 	slot: JournalSlot,
@@ -796,7 +750,6 @@ export function reconcileCanonicalSummarySpend(
 		return retainRecordChange(slot, record, {})(current);
 	});
 }
-
 function drainSummaryRecoveryQueue(): void {
 	while (activeSummaryRecoveryScans < MAX_ACTIVE_SUMMARY_RECOVERY_SCANS && summaryRecoveryQueue.length > 0) {
 		const key = summaryRecoveryQueue.shift()!;
@@ -825,7 +778,6 @@ function drainSummaryRecoveryQueue(): void {
 			);
 	}
 }
-
 /** Queue one deduplicated recovery; strict scans run at low concurrency and durable state is observed by later reads. */
 export function requestSummarySpendRecovery(identity: SemanticUsageLedgerIdentity, receiptId: string): void {
 	const slot = journalSlotOf(identity);
@@ -861,7 +813,6 @@ export function requestSummarySpendRecovery(identity: SemanticUsageLedgerIdentit
 	summaryRecoveryQueue.push(key);
 	drainSummaryRecoveryQueue();
 }
-
 /** Acknowledge the exact shared-meter token, retaining the receipt until canonical row confirmation also exists. */
 export function acknowledgeSummarySpend(
 	identity: SemanticUsageLedgerIdentity,
@@ -892,7 +843,6 @@ export function acknowledgeSummarySpend(
 		};
 	});
 }
-
 function mutateUndispatchedSummarySpend(
 	identity: SemanticUsageLedgerIdentity,
 	receiptId: string,
@@ -920,7 +870,6 @@ function mutateUndispatchedSummarySpend(
 		return apply(current, request, slot);
 	});
 }
-
 /** Durably mark a meter-bound reservation as undispatched before its spend circuit commits. */
 export function markUndispatchedSummarySpend(identity: SemanticUsageLedgerIdentity, receiptId: string): void {
 	mutateUndispatchedSummarySpend(
@@ -936,11 +885,9 @@ export function markUndispatchedSummarySpend(identity: SemanticUsageLedgerIdenti
 		},
 	);
 }
-
 function retiredProofPath(slot: JournalSlot, shard?: number): string {
 	return shard === undefined ? `${slot.path}.retired` : `${slot.path}.retired.${shard}`;
 }
-
 function readRetiredIdsFromPathStrict(path: string, slot: JournalSlot): Set<string> {
 	const parsed = readUsageDocument(path, "usage retirement proof", MAX_RETIRED_PROOF_BYTES);
 	if (parsed === undefined) return new Set();
@@ -964,7 +911,6 @@ function readRetiredIdsFromPathStrict(path: string, slot: JournalSlot): Set<stri
 	}
 	return ids;
 }
-
 function readRetiredIds(slot: JournalSlot): Set<string> {
 	const all = new Set<string>();
 	for (let shard: number | undefined; ; shard = (shard ?? 0) + 1) {
@@ -977,11 +923,9 @@ function readRetiredIds(slot: JournalSlot): Set<string> {
 	}
 	return all;
 }
-
 function encodeRetiredProof(slot: JournalSlot, ids: readonly string[]): string {
 	return `${JSON.stringify({ version: 1, sessionId: slot.sessionId, headerTimestamp: slot.headerTimestamp, ids })}\n`;
 }
-
 function writeRetiredProof(path: string, encoded: string): void {
 	try {
 		writeFileAtomicSync(path, encoded);
@@ -989,7 +933,6 @@ function writeRetiredProof(path: string, encoded: string): void {
 		throw new SemanticUsageJournalError("unavailable", `usage retirement proof write failed: ${errorCodeOf(error)}`);
 	}
 }
-
 function hasArchivedRetiredId(slot: JournalSlot, receiptId: string): boolean {
 	for (let shard = 1; shard <= MAX_RETIRED_SHARDS; shard++) {
 		try {
@@ -1000,7 +943,6 @@ function hasArchivedRetiredId(slot: JournalSlot, receiptId: string): boolean {
 	}
 	return false;
 }
-
 export function recordRetiredSummaryIdLocked(slot: JournalSlot, receiptId: string): void {
 	const path = retiredProofPath(slot);
 	let existing: Set<string>;
@@ -1043,14 +985,12 @@ export function recordRetiredSummaryIdLocked(slot: JournalSlot, receiptId: strin
 	}
 	writeRetiredProof(path, freshEncoded);
 }
-
 export function hasSummaryUnresolvedCandidate(unresolved: ReadonlyMap<string, UnresolvedUsageRequest>): boolean {
 	for (const request of unresolved.values()) {
 		if (request.undispatched === true || request.summarySpendPending === true) return true;
 	}
 	return false;
 }
-
 export function retiredUndispatchedRequestIds(
 	slot: JournalSlot,
 	unresolved: ReadonlyMap<string, UnresolvedUsageRequest>,
@@ -1082,17 +1022,14 @@ export function retiredUndispatchedRequestIds(
 	}
 	return retired;
 }
-
 type UndispatchedSummarySpendListener = (identity: SemanticUsageLedgerIdentity, receiptId: string) => void;
 const undispatchedSummarySpendListeners = new Set<UndispatchedSummarySpendListener>();
-
 export function onUndispatchedSummarySpendCancelled(listener: UndispatchedSummarySpendListener): () => void {
 	undispatchedSummarySpendListeners.add(listener);
 	return () => {
 		undispatchedSummarySpendListeners.delete(listener);
 	};
 }
-
 /** Retire only a meter-bound reservation proven to have had no provider response. */
 export function cancelUndispatchedSummarySpend(identity: SemanticUsageLedgerIdentity, receiptId: string): void {
 	mutateUndispatchedSummarySpend(
@@ -1116,7 +1053,6 @@ export function cancelUndispatchedSummarySpend(identity: SemanticUsageLedgerIden
 		}
 	}
 }
-
 /**
  * Every usage-journal artifact beside one session file: sidecars of any identity, their `.lock` directories and their
  * `.corrupt.N` evidence. Removed together with the session file, so no sidecar outlives the file it records into. Throws
@@ -1137,7 +1073,6 @@ export function sessionJournalPaths(sessionFile: string): string[] {
 		.sort()
 		.map((name) => join(dirname(sessionFile), name));
 }
-
 /**
  * Sidecars of other session identities beside this session file: unmatched evidence, never this session's. Throws
  * `unavailable` when the directory cannot be listed.

@@ -43,6 +43,7 @@ import type { GoalRuntimeSnapshot, GoalRuntimeSnapshotSettings } from "../goals/
 import type { GoalState } from "../goals/goal-state.ts";
 import type { KnowledgeCollectionHandoff, KnowledgeCollectionOutcome } from "../memory/knowledge-collector.ts";
 import type { ModelToolProbeVerdict, NativeToolProbeGrade } from "../models/adaptation-store.ts";
+import type { DeliverySideEffects } from "../objective-execution/delivery-bundle.ts";
 import type { DecisionLedgerStore } from "../operator-projection/decision-ledger-store.ts";
 import type { SessionOperatorProjection } from "../operator-projection/session-operator-projection.ts";
 import type { ProviderAdmissionWaitEvent } from "../provider-admission/gate.ts";
@@ -288,6 +289,8 @@ export interface GoalContinuationOnceResult {
 	turnError?: string;
 	/** Whether the submitted run ended on an empty or reasoning-only assistant reply. */
 	endedEmpty?: boolean;
+	/** Delivery side effects recorded before a non-complete or interrupted cycle exited. */
+	deliveryRecoveryReceipt?: DeliverySideEffects;
 }
 
 export interface GoalContinuationLoopResult {

@@ -20,7 +20,6 @@ export interface ExpectedChannelHolder {
 	readonly gen?: string;
 	readonly acceptanceId?: string;
 }
-
 /** Return true when `holder` matches `expected` (`sessionId`, optional `pid`, and optional `gen`). */
 export function matchesHolder(
 	holder: ChannelJournalState["holder"] | undefined,
@@ -34,7 +33,6 @@ export function matchesHolder(
 		(expected.gen === undefined || holder.gen === expected.gen)
 	);
 }
-
 function sameActor(
 	target: {
 		readonly sessionId: string;
@@ -54,9 +52,7 @@ function sameActor(
 			target.acceptanceId === expected.acceptanceId)
 	);
 }
-
 type ReplyFence = NonNullable<NonNullable<ChannelJournalState["pendingControls"]>[number]["replyPendingBy"]>;
-
 function sameReplyActor(fence: ReplyFence, expected: string | ExpectedChannelHolder): boolean {
 	if (typeof expected === "string") return fence.sessionId === expected;
 	return (
@@ -68,7 +64,6 @@ function sameReplyActor(fence: ReplyFence, expected: string | ExpectedChannelHol
 			fence.acceptanceId === expected.acceptanceId)
 	);
 }
-
 const INITIAL_FENCE_RETRY_MS = 1_000;
 const MAX_FENCE_RETRY_MS = 30_000;
 const pendingFenceClears = new Map<string, { readonly timer: ReturnType<typeof setTimeout>; attempt: () => boolean }>();
@@ -81,19 +76,16 @@ const activeApprovalCallbacks = new Map<
 		count: number;
 	}
 >();
-
 function fenceClearKey(journalPath: string, actor: string | ExpectedChannelHolder, suffix: string): string {
 	if (typeof actor === "string") return `${journalPath}\0${actor}\0\0\0\0${suffix}`;
 	return `${journalPath}\0${actor.sessionId}\0${actor.pid ?? ""}\0${actor.gen ?? ""}\0${actor.acceptanceId ?? ""}\0${suffix}`;
 }
-
 function clearPendingFenceClear(key: string): void {
 	const entry = pendingFenceClears.get(key);
 	if (!entry) return;
 	clearTimeout(entry.timer);
 	pendingFenceClears.delete(key);
 }
-
 /** Cancel pending `replyPendingBy` fence-clear retry timers for `(journalPath, eventDigest)`, preserving `drop:` retries. */
 export function cancelControlFenceRetries(
 	journalPath: string,
@@ -109,7 +101,6 @@ export function cancelControlFenceRetries(
 		if (key.startsWith(prefix) && key.endsWith(`\0${eventDigest}`)) clearPendingFenceClear(key);
 	}
 }
-
 /** Explicitly cancel `drop:${eventDigest}` settlement retry timers on proven settlement or supersession. */
 export function cancelDropSettlementRetry(
 	journalPath: string,
@@ -118,7 +109,6 @@ export function cancelDropSettlementRetry(
 ): void {
 	cancelControlFenceRetries(journalPath, `drop:${eventDigest}`, actor);
 }
-
 function hasActiveApprovalCallback(journalPath: string, eventDigest: string, fence: ReplyFence): boolean {
 	const exact = activeApprovalCallbacks.get(fenceClearKey(journalPath, fence, eventDigest));
 	if (exact && exact.count > 0) return true;
@@ -133,7 +123,6 @@ function hasActiveApprovalCallback(journalPath: string, eventDigest: string, fen
 	}
 	return false;
 }
-
 /** Schedule a `.unref()` bounded backoff retry for failed `replyPendingBy` fence cleanup. */
 function schedulePendingFenceClear(key: string, attempt: () => boolean, delayMs = INITIAL_FENCE_RETRY_MS): void {
 	const existing = pendingFenceClears.get(key);
@@ -151,7 +140,6 @@ function schedulePendingFenceClear(key: string, attempt: () => boolean, delayMs 
 	timer.unref?.();
 	pendingFenceClears.set(key, { timer, attempt });
 }
-
 export function registerPendingCleanup(
 	map: Map<string, () => boolean>,
 	retryPrefix: string,
@@ -171,7 +159,6 @@ export function registerPendingCleanup(
 		}
 	});
 }
-
 /** Return undecided owner-control digests fenced by a live foreign `replyPendingBy` or live foreign approval batch. */
 export function fencedControlDigests(options: {
 	readonly agentDir: string;
@@ -221,7 +208,6 @@ export function fencedControlDigests(options: {
 	}
 	return fenced;
 }
-
 /** Return bounded liveness wake (`now + 15_000`) when a foreign `replyPendingBy` fence exists without an active batch. */
 export function fencedControlWakeAt(
 	state: ChannelJournalState,
@@ -239,7 +225,6 @@ export function fencedControlWakeAt(
 	}
 	return undefined;
 }
-
 /** Return a live foreign session ID if any `accepted` un-released batch belongs to another live session/process. */
 export function hasForeignLiveAcceptedBatch(
 	state: ChannelJournalState,
@@ -258,7 +243,6 @@ export function hasForeignLiveAcceptedBatch(
 	}
 	return undefined;
 }
-
 /** Best-effort durable fence stamped on an undecided control when sidecar persistence fails during `parkRecovery`. */
 export function stampReplyPendingFence(
 	journal: ChannelJournal,
@@ -300,7 +284,6 @@ export function stampReplyPendingFence(
 		// Best-effort durable fence when sidecar persistence failed while journal remained writable.
 	}
 }
-
 function clearUndecidedReply(
 	state: ChannelJournalState,
 	eventDigest: string,
@@ -315,7 +298,6 @@ function clearUndecidedReply(
 	);
 	if (entry) delete entry.replyPendingBy;
 }
-
 /** Only the initial journal fault is reported. Scheduled attempts recheck ownership before clearing. */
 function clearFenceWithRetry(key: string, clear: () => void, onError?: (error: unknown) => void): void {
 	const attempt = (report?: (error: unknown) => void): boolean => {
@@ -330,7 +312,6 @@ function clearFenceWithRetry(key: string, clear: () => void, onError?: (error: u
 	if (attempt(onError)) clearPendingFenceClear(key);
 	else schedulePendingFenceClear(key, attempt);
 }
-
 /** Clear one `replyPendingBy` fence owned by `holder` on drop/abort, scheduling bounded retry on journal fault. */
 export function clearReplyPendingFence(
 	journal: ChannelJournal,
@@ -344,7 +325,6 @@ export function clearReplyPendingFence(
 		);
 	});
 }
-
 /** Atomically settle a dropped approval batch and (on shutdown) clear its matching fence, retrying on EIO. */
 export function settleDroppedApprovalWithRetry(options: {
 	readonly journal: ChannelJournal;
@@ -382,7 +362,6 @@ export function settleDroppedApprovalWithRetry(options: {
 		onError,
 	);
 }
-
 interface ReplyFenceSweep {
 	readonly agentDir: string;
 	readonly holder: string | ExpectedChannelHolder;
@@ -393,7 +372,6 @@ interface ReplyFenceSweep {
 	readonly orphanedReplyDigests?: (agentDir: string, channel: string) => ReadonlySet<string>;
 	readonly pendingDigests?: (channel: string) => ReadonlySet<string> | undefined;
 }
-
 /** Clear undecided `replyPendingBy` fences owned by `holder` with no buffered reply, unresolved approval, or live batch. */
 export function clearUnbufferedReplyFences(
 	options: ReplyFenceSweep & {
@@ -446,7 +424,6 @@ export function clearUnbufferedReplyFences(
 		});
 	});
 }
-
 /** Clear unbuffered `replyPendingBy` fences owned by `holder` across all stopped `channels`. */
 export function clearSessionUnbufferedReplyFences(
 	options: ReplyFenceSweep & {
@@ -457,7 +434,6 @@ export function clearSessionUnbufferedReplyFences(
 	for (const channel of options.channels)
 		clearUnbufferedReplyFences({ ...options, journal: options.journal(channel), channel });
 }
-
 /** Seed attempted owner-control digests for one channel from buffered recovery and live fences. */
 export function seedAttemptedControlDigests(options: {
 	readonly rollbacks: ReadonlyMap<string, { readonly channel: string; readonly eventDigest: string }>;
@@ -471,7 +447,6 @@ export function seedAttemptedControlDigests(options: {
 		if (reply.channel === options.channel) attempted.add(reply.eventDigest);
 	return attempted;
 }
-
 /** Track an in-flight async approval attempt and decrement only after `onFinish` completes. */
 export function trackPendingApprovalCallback<Outcome>(
 	pendingMap: Map<string, Set<string>>,
@@ -512,7 +487,6 @@ export function trackPendingApprovalCallback<Outcome>(
 		}
 	};
 }
-
 /** Insert `batch` if absent or refresh an un-opened `accepted` / zero-spend `unanswered` approval row. */
 export function upsertAcceptedApprovalBatch(
 	journal: ChannelJournal,
@@ -559,7 +533,6 @@ export function upsertAcceptedApprovalBatch(
 	if (updated && batch.eventDigests[0]) cancelControlFenceRetries(journal.path, batch.eventDigests[0], holder);
 	return updated;
 }
-
 /** Remove a stale un-opened `accepted` row for `ref` when held by `holder` with no active backing. */
 export function dropStaleAcceptedApprovalBatch(
 	journal: ChannelJournal,
@@ -577,7 +550,6 @@ export function dropStaleAcceptedApprovalBatch(
 		return true;
 	});
 }
-
 /** Build an approval `ChannelBatchRecord` stamped with `senderDigest`, `draftId`, `acceptanceId`, and `quota`. */
 export function buildApprovalBatchRecord(
 	accepted: ChannelBatchRecord,
@@ -594,13 +566,11 @@ export function buildApprovalBatchRecord(
 		...(quotaFree ? { quota: true as const } : {}),
 	};
 }
-
 export interface ChannelRetryBackoff {
 	at: number;
 	ms: number;
 	scope: "notice" | "work";
 }
-
 /** Record an exponential per-channel fault backoff deadline (`1s -> 2s -> ... -> 60s`). */
 export function recordChannelRetry(
 	map: Map<string, ChannelRetryBackoff>,
@@ -617,12 +587,10 @@ export function recordChannelRetry(
 	const ms = prev ? prev.ms : 1_000;
 	map.set(channel, { at: now + ms, ms: Math.min(60_000, ms * 2), scope: nextScope });
 }
-
 /** Clear `channel` retry backoff only when every recorded fault on it came from notice delivery (`"notice"`). */
 export function clearNoticeOnlyChannelRetry(map: Map<string, ChannelRetryBackoff>, channel: string): void {
 	if (map.get(channel)?.scope === "notice") map.delete(channel);
 }
-
 /** Whether any queued recovery item belongs to a channel that is not currently backed off. */
 export function hasUnbackedRecovery(
 	map: ReadonlyMap<string, ChannelRetryBackoff>,
@@ -634,7 +602,6 @@ export function hasUnbackedRecovery(
 	for (const reply of replies) if (!isChannelBackedOff(map, reply.channel, now)) return true;
 	return false;
 }
-
 /** Collect every channel with queued in-memory or persisted control recovery. */
 export function collectRetainedRecoveryChannels(
 	rollbacks: Iterable<{ readonly channel: string }>,
@@ -647,7 +614,6 @@ export function collectRetainedRecoveryChannels(
 	for (const ch of persisted) channels.add(ch);
 	return channels;
 }
-
 /** Prune settled retry entries once a channel no longer fails, holds/drains, or retains recovery work. */
 export function pruneSettledUnheldRetries(
 	channelRetries: Map<string, ChannelRetryBackoff>,
@@ -661,7 +627,6 @@ export function pruneSettledUnheldRetries(
 			channelRetries.delete(ch);
 	}
 }
-
 /** Whether `channel` currently has an unexpired fault backoff deadline. */
 export function isChannelBackedOff(
 	map: ReadonlyMap<string, ChannelRetryBackoff>,
@@ -671,7 +636,6 @@ export function isChannelBackedOff(
 	const entry = map.get(channel);
 	return entry !== undefined && entry.at > now;
 }
-
 /** Compute earliest future wake timestamp across held channels and log read faults cleanly. */
 export function computeNextChannelWakeAt<
 	Runtime extends { readonly holding: boolean; readonly draining?: boolean },
@@ -715,7 +679,6 @@ export function computeNextChannelWakeAt<
 	}
 	return { at: earliest, failed };
 }
-
 /** Record a durable reply on a held pending owner control so replays deliver it without repeating the decision. */
 export function recordControlDecisionReply(
 	journal: ChannelJournal,
@@ -744,7 +707,6 @@ export function recordControlDecisionReply(
 	if (result !== "not_holder") cancelControlFenceRetries(journal.path, eventDigest);
 	return result;
 }
-
 /** Remove a completed (and any expired) deferred owner control once its durable outcome is committed. */
 export function completeDeferredOwnerControl(journal: ChannelJournal, eventDigest: string, now: number): void {
 	cancelControlFenceRetries(journal.path, eventDigest);
@@ -758,7 +720,6 @@ export function completeDeferredOwnerControl(journal: ChannelJournal, eventDiges
 		return true;
 	});
 }
-
 /** Drain due deferred owner controls for one channel, tracking attempted digests and recording failed runs. */
 export async function drainChannelPendingControls<TControl>(options: {
 	readonly isStopping: () => boolean;
@@ -777,7 +738,6 @@ export async function drainChannelPendingControls<TControl>(options: {
 		if (!(await options.runControl(next))) options.onFailed();
 	}
 }
-
 /** Deliver one owner turn (message or approval) with `live`, captured custody `holdsJournal`, and spend observation. */
 export function deliverChannelOwnerTurn<
 	TRun extends {
@@ -879,7 +839,6 @@ export function deliverChannelOwnerTurn<
 		options.onCommitted?.(false);
 	}
 }
-
 /** Collect held non-failed channels and probe whether any unattempted deferred owner control is due. */
 export function scanUnattemptedActiveControls<Runtime extends { readonly holding: boolean }>(options: {
 	readonly runtimes: Iterable<readonly [string, Runtime]>;
@@ -923,48 +882,40 @@ export function scanUnattemptedActiveControls<Runtime extends { readonly holding
 	});
 	return { rerun, scanFailed };
 }
-
 export interface SidecarRetirementBucket {
 	readonly rollbacks: Map<string, PendingControlRollback>;
 	readonly replies: Map<string, PendingDecisionReply>;
 	readonly agentDir?: string;
 }
-
 export interface SessionRecoveryMaps {
 	readonly rollbacks: Map<string, PendingControlRollback>;
 	readonly replies: Map<string, PendingDecisionReply>;
 }
-
 const sessionSidecarRetirements = new WeakMap<Set<string>, Map<string, SidecarRetirementBucket>>();
 const sessionRecoveryMaps = new WeakMap<Set<string>, SessionRecoveryMaps>();
 const orphanedSidecarRetirements = new Map<string, SidecarRetirementBucket>();
 const agentDirRetirementSessions = new Map<string, Set<Set<string>>>();
-
 /** Generation-safe key for a deferred control rollback, isolating concurrent/superseded `claimSendingAt` claims. */
 export function controlRollbackKey(
 	rb: Pick<PendingControlRollback, "channel" | "eventDigest" | "claimSendingAt">,
 ): string {
 	return `${rb.channel}:${rb.eventDigest}:${rb.claimSendingAt}`;
 }
-
 /** Per-session/process key for a deferred control decision reply. */
 export function controlReplyKey(reply: Pick<PendingDecisionReply, "channel" | "eventDigest" | "sessionId">): string {
 	return `${reply.channel}:${reply.eventDigest}:${reply.sessionId}`;
 }
-
 /** Merge consumed rollback and reply identities from `source` into `target`. */
 export function mergeRetirementBucket(target: SidecarRetirementBucket, source: SidecarRetirementBucket): void {
 	for (const rb of source.rollbacks.values()) target.rollbacks.set(controlRollbackKey(rb), rb);
 	for (const reply of source.replies.values()) target.replies.set(controlReplyKey(reply), reply);
 }
-
 function hasTrackedSessionState(persistedChannels: Set<string>): boolean {
 	const map = sessionSidecarRetirements.get(persistedChannels);
 	if (map && map.size > 0) return true;
 	const maps = sessionRecoveryMaps.get(persistedChannels);
 	return maps !== undefined && (maps.rollbacks.size > 0 || maps.replies.size > 0);
 }
-
 function pruneEmptyRetirementSession(persistedChannels: Set<string>): void {
 	if (hasTrackedSessionState(persistedChannels)) return;
 	for (const [dir, sessions] of [...agentDirRetirementSessions]) {
@@ -972,7 +923,6 @@ function pruneEmptyRetirementSession(persistedChannels: Set<string>): void {
 		if (sessions.size === 0) agentDirRetirementSessions.delete(dir);
 	}
 }
-
 function ensureAgentDirSession(agentDir: string | undefined, persistedChannels: Set<string>): void {
 	if (!agentDir) return;
 	let sessions = agentDirRetirementSessions.get(agentDir);
@@ -982,7 +932,6 @@ function ensureAgentDirSession(agentDir: string | undefined, persistedChannels: 
 	}
 	sessions.add(persistedChannels);
 }
-
 /** Register a session's mutable recovery maps so a verified takeover holder can drain live pending entries. */
 export function registerSessionRecoveryMaps(
 	agentDir: string,
@@ -994,7 +943,6 @@ export function registerSessionRecoveryMaps(
 	if (hasTrackedSessionState(persistedChannels)) ensureAgentDirSession(agentDir, persistedChannels);
 	else pruneEmptyRetirementSession(persistedChannels);
 }
-
 /** Record an unretired consumed rollback or reply under a session's `persistedChannels` ownership token. */
 export function recordSessionRetirement(
 	persistedChannels: Set<string>,
@@ -1018,7 +966,6 @@ export function recordSessionRetirement(
 	persistedChannels.add(channel);
 	ensureAgentDirSession(agentDir, persistedChannels);
 }
-
 /** Return the unretired bucket for `channel` owned by `persistedChannels`, if non-empty. */
 export function getSessionRetirement(
 	persistedChannels: Set<string>,
@@ -1027,13 +974,11 @@ export function getSessionRetirement(
 	const bucket = sessionSidecarRetirements.get(persistedChannels)?.get(channel);
 	return bucket && (bucket.rollbacks.size > 0 || bucket.replies.size > 0) ? bucket : undefined;
 }
-
 /** List channels currently holding unretired sidecar buckets under `persistedChannels`. */
 export function listSessionRetirementChannels(persistedChannels: Set<string>): readonly string[] {
 	const map = sessionSidecarRetirements.get(persistedChannels);
 	return map ? [...map.keys()] : [];
 }
-
 /** List channels that other live sessions under `agentDir` currently hold pending recovery or retirements for. */
 export function listOtherSessionRecoveryChannels(agentDir: string, excludePersisted: Set<string>): Set<string> {
 	const out = new Set<string>();
@@ -1051,7 +996,6 @@ export function listOtherSessionRecoveryChannels(agentDir: string, excludePersis
 	}
 	return out;
 }
-
 /** Remove and return all non-empty unretired buckets for `persistedChannels` matching optional `targetChannel`. */
 export function takeSessionRetirements(
 	persistedChannels: Set<string>,
@@ -1072,7 +1016,6 @@ export function takeSessionRetirements(
 	pruneEmptyRetirementSession(persistedChannels);
 	return taken;
 }
-
 /** Remove a stopped session's recovery maps and retirement tracking across all agent directories. */
 export function unregisterSessionRecovery(persistedChannels: Set<string>): void {
 	sessionSidecarRetirements.delete(persistedChannels);
@@ -1082,18 +1025,15 @@ export function unregisterSessionRecovery(persistedChannels: Set<string>): void 
 		if (sessions.size === 0) agentDirRetirementSessions.delete(dir);
 	}
 }
-
 /** Count live recovery-tracked sessions currently indexed under `agentDir`. */
 export function trackedRecoverySessionCount(agentDir: string): number {
 	return agentDirRetirementSessions.get(agentDir)?.size ?? 0;
 }
-
 /** Delete `channel`'s unretired bucket under `persistedChannels` once sidecar retirement commits. */
 export function deleteSessionRetirement(persistedChannels: Set<string>, channel: string): void {
 	sessionSidecarRetirements.get(persistedChannels)?.delete(channel);
 	pruneEmptyRetirementSession(persistedChannels);
 }
-
 /** Store an unretired bucket in the orphaned fallback pool for `(agentDir, channel)`. */
 export function storeOrphanedRetirement(agentDir: string, channel: string, source: SidecarRetirementBucket): void {
 	const orphanKey = `${agentDir}\0${channel}`;
@@ -1104,7 +1044,6 @@ export function storeOrphanedRetirement(agentDir: string, channel: string, sourc
 	}
 	mergeRetirementBucket(orphan, source);
 }
-
 /** Take and delete any orphaned unretired bucket for `(agentDir, channel)`. */
 export function takeOrphanedRetirement(agentDir: string, channel: string): SidecarRetirementBucket | undefined {
 	const orphanKey = `${agentDir}\0${channel}`;
@@ -1112,14 +1051,12 @@ export function takeOrphanedRetirement(agentDir: string, channel: string): Sidec
 	if (bucket) orphanedSidecarRetirements.delete(orphanKey);
 	return bucket;
 }
-
 /** Clear all orphaned unretired buckets belonging to `agentDir`. */
 export function clearOrphanedRetirements(agentDir: string): void {
 	const prefix = `${agentDir}\0`;
 	for (const key of [...orphanedSidecarRetirements.keys()])
 		if (key.startsWith(prefix)) orphanedSidecarRetirements.delete(key);
 }
-
 /** Claim live pending recovery + unretired sidecar buckets for `(agentDir, channel)` from other sessions once held. */
 export function claimOtherSessionRecovery(
 	agentDir: string,

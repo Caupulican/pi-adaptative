@@ -41,7 +41,6 @@ import {
 import { thirdPartyProtectedWritePaths } from "./lane-private-paths.ts";
 import type { LocalTestPermission, WorkerTestCaller } from "./local-test-permission.ts";
 import {
-	applyArithAssignMutations,
 	applyPwdChange,
 	applyShellDeclBuiltin,
 	applyShellPrefixes,
@@ -51,15 +50,16 @@ import {
 	copyShellWalkSetsInto,
 	dropTouchedVars,
 	initInlineShellState,
-	mergeNamerefs,
+	initShellBranchAcc,
+	mergeShellBranchInto,
 	mergeShellWalkStates,
 	peelEnvPrefix,
 	poisonShellWalkState,
 	posixShellInlineScript,
 	runMapfileCallback,
 	type ShellWalkState,
-	shellWalkSetsChanged,
 	type WordExpansionHooks,
+	walkShellLoop,
 } from "./repo-tier-shell-decl.ts";
 import {
 	applyDirectoryChange,
@@ -905,33 +905,26 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 			const out = walkNodes(node.body, cur, t);
 			return out && pre ? { ok: out.ok, fail: join(pre, out.fail, t) } : out;
 		}
-		if (node.kind === "if" || node.kind === "case" || node.kind === "loop") {
-			const bt = new Set<string>(node.kind === "loop" && node.variable ? [node.variable.value] : []);
+		if (node.kind === "loop") {
+			walkShellLoop(node, cur, t, {
+				visitWord,
+				wordHooks,
+				runNodes: (list, base, touched) => walkNodes(list, base, touched) ?? sameOf(base),
+				canContinue: () => budget.visits <= MAX_COMPOUND_VISITS,
+			});
+		} else if (node.kind === "if" || node.kind === "case") {
+			const bt = new Set<string>();
 			let patState = cur;
-			if (node.kind === "loop") {
-				const vn = node.variable?.value;
-				const intLoop = vn !== undefined && (cur.integerVars.has(vn) || cur.integerVars.has("*"));
-				for (const w of node.words) {
-					visitWord(w, cur, bt);
-					if (intLoop) applyArithAssignMutations(w.value, cur, bt, wordHooks(cur));
-				}
-			} else if (node.kind === "case") {
+			if (node.kind === "case") {
 				visitWord(node.word, cur, t);
 				patState = cloneShellWalkState(cur);
 				for (const p of node.patterns) visitWord(p, patState, bt);
 			}
-			let [nextCwd, nextPhysical, nextAllexport] = [cur.cwd, cur.physical, cur.allexport];
-			let nextNamerefs = new Map(cur.namerefs);
-			const [nextTransformed, nextIntegerVars] = [new Set(cur.transformed), new Set(cur.integerVars)];
+			const acc = initShellBranchAcc(cur);
 			const run = (list: readonly ShellCompoundNode[], base: ShellWalkState): ShellOutcome => {
 				const st = cloneShellWalkState(base);
 				const out = walkNodes(list, st, bt) ?? sameOf(st);
-				if (st.cwd !== cur.cwd) nextCwd = UNKNOWN_CWD;
-				if (st.physical !== cur.physical) nextPhysical = "unknown";
-				if (st.allexport !== cur.allexport) nextAllexport = "unknown";
-				nextNamerefs = mergeNamerefs(nextNamerefs, st.namerefs);
-				for (const k of st.transformed) nextTransformed.add(k);
-				for (const k of st.integerVars) nextIntegerVars.add(k);
+				mergeShellBranchInto(acc, cur, st);
 				return out;
 			};
 			if (node.kind === "if")
@@ -940,36 +933,9 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 					if (i + 1 < node.lists.length) run(node.lists[i + 1]!, cond.ok);
 					b = cond.fail;
 				}
-			else if (node.kind === "loop") {
-				const step = (base: ShellWalkState) => {
-					const c = run(node.condition, base);
-					run(node.body, join(c.ok, c.fail, bt));
-				};
-				step(cur);
-				const changed =
-					nextCwd !== cur.cwd ||
-					nextPhysical !== cur.physical ||
-					nextAllexport !== cur.allexport ||
-					shellWalkSetsChanged(cur, nextNamerefs, nextTransformed, nextIntegerVars);
-				const newTaint =
-					changed || [...bt].some((n) => n === "*" || cur.vars.get(n)?.kind !== "unknown" || cur.namerefs.has(n));
-				if (budget.visits <= MAX_COMPOUND_VISITS && newTaint) {
-					const it: ShellWalkState = {
-						cwd: nextCwd,
-						vars: new Map(cur.vars),
-						namerefs: new Map(nextNamerefs),
-						transformed: new Set(nextTransformed),
-						integerVars: new Set(nextIntegerVars),
-						physical: nextPhysical,
-						envCleared: cur.envCleared,
-						allexport: nextAllexport,
-					};
-					dropTouchedVars(it, bt);
-					step(it);
-				}
-			} else for (const list of node.lists) run(list, patState);
-			[cur.cwd, cur.physical, cur.allexport] = [nextCwd, nextPhysical, nextAllexport];
-			copyShellWalkSetsInto(cur, nextNamerefs, nextTransformed, nextIntegerVars);
+			else for (const list of node.lists) run(list, patState);
+			[cur.cwd, cur.physical, cur.allexport] = [acc.cwd, acc.physical, acc.allexport];
+			copyShellWalkSetsInto(cur, acc.namerefs, acc.transformed, acc.integerVars);
 			dropTouchedVars(cur, bt);
 			for (const name of bt) t?.add(name);
 		}

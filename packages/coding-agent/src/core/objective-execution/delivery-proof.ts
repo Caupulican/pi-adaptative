@@ -8,6 +8,7 @@ import {
 	isValidBranchPushRef,
 	isValidPushEndpoint,
 	isValidRemoteName,
+	isValidTagName,
 	type LocalGitDestinationIdentity,
 	parseSymbolicHeadRef,
 	sanitizeDeliveryErrorText,
@@ -48,6 +49,7 @@ import {
 	URL_REWRITE_CONFIG_PATTERN,
 	withPinnedGitUrlConfig,
 } from "./delivery-intent.ts";
+import { hasReliableFileIdentity } from "./delivery-lock-reflog.ts";
 
 /**
  * Git delivery subprocesses.
@@ -623,8 +625,15 @@ function statId(path: string, lstat = false): FilesystemIdentity | undefined {
 }
 const statDirIdentity = (path: string) => statId(path, false);
 const lstatMarkerIdentity = (path: string) => statId(path, true);
+function assertValidTagName(raw: unknown): string {
+	const name = asStr(raw);
+	if (!name) throw new Error("tag_name_required");
+	if (!isValidTagName(name)) throw new Error("tag_name_invalid");
+	return name;
+}
+
 const sameIdentity = (a?: FilesystemIdentity, b?: FilesystemIdentity) =>
-	a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino;
+	!!a && !!b && hasReliableFileIdentity(a) && hasReliableFileIdentity(b) && a.dev === b.dev && a.ino === b.ino;
 
 function cloneLocalArg(raw: unknown, driftError: string): LocalGitDestinationIdentity | undefined {
 	if (raw === undefined) return undefined;
@@ -686,15 +695,19 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 	const admittedRemoteTargets = identityValid
 		? captureRemotePushTargetsSync(deliveryRoot)
 		: new Map<string, ResolvedPushTarget>();
-	const certifiedBindings = new Map<
-		string,
-		{
-			readonly parent: string;
-			readonly tree: string;
-			readonly paths: readonly string[];
-			readonly expectedIndexState: string;
-		}
-	>();
+	let certificationGeneration = 0;
+	let activeBinding:
+		| {
+				readonly token: string;
+				readonly generation: number;
+				readonly parent: string;
+				readonly tree: string;
+				readonly paths: readonly string[];
+				readonly expectedIndexState: string;
+		  }
+		| undefined;
+	let certificationTail: Promise<void> = Promise.resolve();
+	let inFlightPublication: { promise: Promise<void>; release: () => void } | undefined;
 	const boundCommitGit = {
 		exec: gitExec,
 		throwIfAbnormal: throwIfGitResultAbnormal,
@@ -806,77 +819,139 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		return { parent, headRef };
 	}
 
+	async function assertTagRefFormat(raw: unknown, signal?: AbortSignal): Promise<{ name: string; ref: string }> {
+		const name = assertValidTagName(raw);
+		const ref = `refs/tags/${name}`;
+		try {
+			await gitText(deliveryRoot, ["check-ref-format", ref], { signal });
+		} catch {
+			throw new Error("tag_name_invalid");
+		}
+		return { name, ref };
+	}
+
 	async function certifyOwnedCandidate(
 		rawPaths: readonly string[],
 		signal?: AbortSignal,
 	): Promise<ApprovedCandidateTree> {
-		certifiedBindings.clear();
-		const paths = canonicalizeOwnedPaths(rawPaths);
-		const { parent } = await assertOwnedPaths(paths, signal);
-		const expectedIndexState = await expectedOwnedIndexStateFromTree(deliveryRoot, parent, paths, signal);
-		if ((await captureOwnedIndexState(deliveryRoot, paths, signal)) !== expectedIndexState) {
-			throw new Error("index_staging_conflict");
+		const generation = ++certificationGeneration;
+		activeBinding = undefined;
+		const assertCurrent = () => {
+			signal?.throwIfAborted();
+			if (generation !== certificationGeneration)
+				throw new CandidateChangedBeforeDispatch("certification_superseded");
+		};
+		const prior = certificationTail;
+		let releaseTail!: () => void;
+		certificationTail = new Promise<void>((r) => {
+			releaseTail = r;
+		});
+		try {
+			await prior;
+			assertCurrent();
+			while (inFlightPublication) {
+				await inFlightPublication.promise;
+				assertCurrent();
+			}
+			const paths = canonicalizeOwnedPaths(rawPaths);
+			const { parent } = await assertOwnedPaths(paths, signal);
+			assertCurrent();
+			const expectedIndexState = await expectedOwnedIndexStateFromTree(deliveryRoot, parent, paths, signal);
+			assertCurrent();
+			if ((await captureOwnedIndexState(deliveryRoot, paths, signal)) !== expectedIndexState) {
+				throw new Error("index_staging_conflict");
+			}
+			assertCurrent();
+			const built = await buildOwnedTree(deliveryRoot, parent, paths, signal);
+			removeProcessScratchDirectory(built.directory);
+			assertCurrent();
+			const approvalBinding = randomBytes(16).toString("hex");
+			activeBinding = { token: approvalBinding, generation, parent, tree: built.tree, paths, expectedIndexState };
+			return { parent, tree: built.tree, digest: candidateTreeDigest(built.tree), approvalBinding };
+		} finally {
+			releaseTail();
 		}
-		const built = await buildOwnedTree(deliveryRoot, parent, paths, signal);
-		removeProcessScratchDirectory(built.directory);
-		const approvalBinding = randomBytes(16).toString("hex");
-		certifiedBindings.set(approvalBinding, { parent, tree: built.tree, paths, expectedIndexState });
-		return { parent, tree: built.tree, digest: candidateTreeDigest(built.tree), approvalBinding };
 	}
 
 	return {
 		certifyOwnedCandidate,
 		async commit(request) {
 			assertVerifiedWorktree();
-			const signal = request.signal;
+			const { signal, approvedParent, approvedTreeOid, approvalBinding } = request;
 			const paths = canonicalizeOwnedPaths(request.paths);
-			const approvedParent = request.approvedParent;
-			const approvedTreeOid = request.approvedTreeOid;
 			const message = request.message?.trim() || "Complete objective";
 			if (!approvedParent || !approvedTreeOid) throw new Error("candidate_tree_unavailable");
-			const approvalBinding = request.approvalBinding;
-			const binding = approvalBinding ? certifiedBindings.get(approvalBinding) : undefined;
-			if (
-				!binding ||
-				binding.parent !== approvedParent ||
-				binding.tree !== approvedTreeOid ||
-				!sameStringList(binding.paths, paths)
-			) {
-				throw new Error("candidate_approval_binding_missing");
-			}
-			const prechecked = await assertOwnedPaths(paths, signal);
-			if (prechecked.parent !== approvedParent) throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
+			const matches = (b: typeof activeBinding, gen?: number) =>
+				!!b &&
+				b.token === approvalBinding &&
+				(gen === undefined || b.generation === gen) &&
+				b.parent === approvedParent &&
+				b.tree === approvedTreeOid &&
+				sameStringList(b.paths, paths);
+			const binding = approvalBinding ? activeBinding : undefined;
+			if (!matches(binding)) throw new Error("candidate_approval_binding_missing");
+			const expectedGeneration = binding!.generation;
+			const assertBindingActive = () => {
+				if (!matches(activeBinding, expectedGeneration))
+					throw new CandidateChangedBeforeDispatch("certification_superseded");
+			};
+			let releasePublication: (() => void) | undefined;
+			const beginPublication = () => {
+				assertBindingActive();
+				if (inFlightPublication) throw new CandidateChangedBeforeDispatch("publication_in_flight");
+				let resolvePub!: () => void;
+				const entry = {
+					promise: new Promise<void>((r) => {
+						resolvePub = r;
+					}),
+					release: () => {
+						if (inFlightPublication === entry) inFlightPublication = undefined;
+						resolvePub();
+					},
+				};
+				inFlightPublication = entry;
+				releasePublication = entry.release;
+			};
+			const verifyBuilt = async (tree: string) => {
+				if (tree !== approvedTreeOid) throw new CandidateChangedBeforeDispatch("candidate_tree_mismatch");
+				if ((await captureOwnedIndexState(deliveryRoot, binding!.paths, signal)) !== binding!.expectedIndexState)
+					throw new Error("index_staging_conflict");
+			};
+			if ((await assertOwnedPaths(paths, signal)).parent !== approvedParent)
+				throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
 			const prebuilt = await buildOwnedTree(deliveryRoot, approvedParent, paths, signal);
 			removeProcessScratchDirectory(prebuilt.directory);
-			if (prebuilt.tree !== approvedTreeOid) throw new CandidateChangedBeforeDispatch("candidate_tree_mismatch");
-			if ((await captureOwnedIndexState(deliveryRoot, binding.paths, signal)) !== binding.expectedIndexState) {
-				throw new Error("index_staging_conflict");
-			}
+			await verifyBuilt(prebuilt.tree);
+			assertBindingActive();
 			assertReadyToWrite(signal, request.beforeWrite, request.assertAuthority);
+			assertBindingActive();
 			const rechecked = await assertOwnedPaths(paths, signal);
 			if (rechecked.parent !== approvedParent) throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
 			const built = await buildOwnedTree(deliveryRoot, approvedParent, paths, signal);
 			let consumeBinding = false;
 			try {
-				if (built.tree !== approvedTreeOid) throw new CandidateChangedBeforeDispatch("candidate_tree_mismatch");
-				if ((await captureOwnedIndexState(deliveryRoot, binding.paths, signal)) !== binding.expectedIndexState) {
-					throw new Error("index_staging_conflict");
-				}
+				await verifyBuilt(built.tree);
+				assertBindingActive();
 				assertReadyToWrite(signal, undefined, request.assertAuthority);
+				assertBindingActive();
 				const sha = await writeBoundCommit({
 					deliveryRoot,
 					resolvedGitDir: resolved.gitDir!,
+					gitDirId: initialIds!.gitDirId,
 					commonDir: commonDir!,
+					commonDirId: initialIds!.commonDirId,
 					directory: built.directory,
 					tempIndex: built.index,
 					approvedParent,
 					approvedTreeOid,
 					paths,
-					expectedIndexState: binding.expectedIndexState,
+					expectedIndexState: binding!.expectedIndexState,
 					headRefBefore: rechecked.headRef,
 					message,
 					signal,
 					assertAuthority: request.assertAuthority,
+					assertApprovalBinding: assertBindingActive,
+					beginPublication,
 					assertReadyToWrite,
 					candidateChanged: (reason) => new CandidateChangedBeforeDispatch(reason),
 					git: boundCommitGit,
@@ -889,7 +964,8 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 				}
 				throw error;
 			} finally {
-				if (consumeBinding && approvalBinding) certifiedBindings.delete(approvalBinding);
+				if (consumeBinding && activeBinding?.token === approvalBinding) activeBinding = undefined;
+				releasePublication?.();
 				removeProcessScratchDirectory(built.directory);
 			}
 		},
@@ -932,16 +1008,8 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		},
 		async tag(name, signal, targetSha, beforeWrite, assertAuthority) {
 			assertVerifiedWorktree();
-			const tagName = typeof name === "string" ? name : "";
-			const sha = typeof targetSha === "string" ? targetSha : "";
-			if (!tagName.trim()) throw new Error("tag_name_required");
-			if (/[\r\n\0]/.test(tagName)) throw new Error("tag_name_invalid");
-			const ref = `refs/tags/${tagName}`;
-			try {
-				await gitText(deliveryRoot, ["check-ref-format", ref], { signal });
-			} catch {
-				throw new Error("tag_name_invalid");
-			}
+			const sha = asStr(targetSha);
+			const { name: tagName, ref } = await assertTagRefFormat(name, signal);
 			const verifyTagReady = async () => {
 				await requireCleanHead(sha, signal);
 				await assertDirectTagRefAbsent(deliveryRoot, ref, signal);
@@ -993,13 +1061,12 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		},
 		async pushTag(request, signal, beforeWrite, assertAuthority) {
 			assertVerifiedWorktree();
-			const name = asStr(request?.name).trim();
 			const remote = asStr(request?.remote);
 			const expectedSha = asStr(request?.expectedSha);
-			const expectedObject = asStr(request?.expectedObjectSha).trim() || undefined;
+			const expectedObject = asStr(request?.expectedObjectSha) || undefined;
 			const targetEndpoint = asOptStr(request?.endpoint);
 			const callerLocal = cloneLocalArg(request?.localDestination, "tag_push_upstream_drift");
-			if (!name) throw new Error("tag_name_required");
+			const { name, ref } = await assertTagRefFormat(request?.name, signal);
 			const targetErr = validateExactTagPushTarget({ remote, name, endpoint: targetEndpoint });
 			if (targetErr) throw new Error(targetErr);
 			const pinned = resolvePinnedTarget(
@@ -1009,7 +1076,6 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 				"tag_push_upstream_unavailable",
 				"tag_push_upstream_drift",
 			);
-			const ref = `refs/tags/${name}`;
 			const verifyTagRef = async (expectedObj: string | undefined, beforeDispatch = false) => {
 				const liveEndpoint = await resolveLiveSinglePushEndpoint(
 					deliveryRoot,
@@ -1115,9 +1181,9 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		},
 		async proveTag(tag, signal) {
 			assertVerifiedWorktree();
-			const ref = `refs/tags/${tag}`;
-			const { objectSha, commitSha } = await readDirectTagRef(deliveryRoot, ref, signal);
-			return { tag, commitSha, objectSha };
+			const tagName = assertValidTagName(tag);
+			const { objectSha, commitSha } = await readDirectTagRef(deliveryRoot, `refs/tags/${tagName}`, signal);
+			return { tag: tagName, commitSha, objectSha };
 		},
 	};
 }

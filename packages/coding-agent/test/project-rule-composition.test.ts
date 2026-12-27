@@ -1,20 +1,24 @@
 import { execFileSync } from "node:child_process";
 import {
 	chmodSync,
+	closeSync,
 	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
 	readFileSync,
 	realpathSync,
 	renameSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	unlinkSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, it, vi } from "vitest";
 import {
@@ -26,17 +30,29 @@ import {
 import { compileExecutionCharter } from "../src/core/autonomy/execution-charter.ts";
 import { readScopeViolation } from "../src/core/autonomy/read-scope-admission.ts";
 import {
+	type BoundCommitGitOps,
+	expectedOwnedIndexStateFromTree,
+	writeBoundCommit,
+} from "../src/core/objective-execution/delivery-bound-commit.ts";
+import {
 	deliveryCandidateIdentityLost,
 	executeDelivery,
 } from "../src/core/objective-execution/delivery-coordinator.ts";
 import {
 	anchorPathWithoutCollapsingDotDot,
+	compileDeliveryIntent,
 	formatDeliveryReceiptEndpoint,
 	observeDeliveryAdmission,
 	resolveLocalGitDestinationSync,
 	sanitizeDeliveryEndpoint,
 	sanitizeDeliveryErrorText,
 } from "../src/core/objective-execution/delivery-intent.ts";
+import {
+	acquireOwnedLockSync,
+	hasReliableFileIdentity,
+	releaseOwnedLockSync,
+	writeOwnedLockBytesSync,
+} from "../src/core/objective-execution/delivery-lock-reflog.ts";
 import {
 	CandidateChangedBeforeDispatch,
 	CommitIndexSyncError,
@@ -97,7 +113,7 @@ import type { TerminalCompletionOptions } from "../src/core/system-one/completio
 import { createSessionWorkEvidenceJournal, readGoalWorkDiff } from "../src/core/system-one/session-work-diff.ts";
 import { addedSuppressions } from "../src/core/system-one/suppression-scan.ts";
 import { captureWorkBaseline } from "../src/core/system-one/work-diff.ts";
-import { withoutInheritedGitLocation } from "../src/core/util/exec.ts";
+import { execCommand, withoutInheritedGitLocation } from "../src/core/util/exec.ts";
 import { findRepositoryGitPaths, readCommonGitDir } from "../src/kernel/path-scope.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
@@ -3973,6 +3989,22 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 			"Active rule",
 		]);
 	}
+	// R27 #11: multiline plain and quoted YAML flow keys targeting scope names fail closed; benign keys stay un-flagged.
+	for (const header of [
+		"---\n{ ? paths\n  : src/** }\n- Never use inline import\n",
+		"---\n{ paths\n  : src/** }\n- Never use inline import\n",
+		"---\n{ ? paths # comment\n  : src/** }\n- Never use inline import\n",
+		'---\n{ "paths"\n  :"src/**" }\n- Never use inline import\n',
+	]) {
+		expect(splitRuleFrontmatter(header).invalidScope).toBe(true);
+		expect(compileRulesFromText(header, ".pi/rules/yaml-multiline-flow.md")).toEqual([]);
+	}
+	for (const doc of [
+		"---\n{ ? paths_extra\n  : src/** }\n- Never use inline import\n",
+		"---\n{ notes: paths }\n- Never use inline import\n",
+	]) {
+		expect(splitRuleFrontmatter(doc).invalidScope).toBeUndefined();
+	}
 });
 
 it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution", () => {
@@ -4373,6 +4405,20 @@ it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution"
 	expect(
 		r26DockerfileUnaccounted.failures.some((f) => f.id === "account_suppression_unaccounted:src/Dockerfile"),
 	).toBe(true);
+	// R27 #12: non-predicate suppression adjective inside an unknown spaced path must not credit a suffix match.
+	expect(
+		resolveClaimedPaths("./other/this is a disabled test.ts suppresses a warning", ["src/a", "src/test.ts"]),
+	).toEqual(new Set());
+	expect(
+		resolveClaimedPaths("./other/this is a disabled test.ts suppresses a warning", [
+			"src/a",
+			"src/test.ts",
+			"other/this is a disabled test.ts",
+		]),
+	).toEqual(new Set(["other/this is a disabled test.ts"]));
+	expect(
+		resolveClaimedPaths("./other/this is a disabled Dockerfile suppresses a warning", ["src/a", "src/Dockerfile"]),
+	).toEqual(new Set());
 });
 
 const FAKE_PGP_BEGIN = ["-----BEGIN PGP", " SIGNATURE-----"].join("");
@@ -6518,14 +6564,15 @@ it("closes R26 hook symlinks, ref-tx lifecycle, lock byte integrity, indetermina
 						rmSync(hookLink, { force: true });
 					}
 
+					const adapter2 = createRepoGitDelivery(commitRepo);
 					writeFileSync(join(commitRepo, "owned.txt"), "dangling\n", "utf-8");
-					const approved2 = await adapter.certifyOwnedCandidate(["owned.txt"]);
+					const approved2 = await adapter2.certifyOwnedCandidate(["owned.txt"]);
 					const headBeforeDangling = runGit(commitRepo, "rev-parse", "HEAD").trim();
 					expect(headBeforeDangling).not.toBe(initialHead);
 					symlinkSync(join(dir, "missing-hook-target"), hookLink);
 					try {
 						await expect(
-							adapter.commit({
+							adapter2.commit({
 								paths: ["owned.txt"],
 								approvedParent: approved2.parent,
 								approvedTreeOid: approved2.tree,
@@ -6582,7 +6629,7 @@ it("closes R26 hook symlinks, ref-tx lifecycle, lock byte integrity, indetermina
 						configureRepoLocalGit,
 						"r26-detached-reftx",
 					);
-					runGit(commitRepo, "checkout", "--detach", initialHead);
+					runGit(commitRepo, "checkout", "-f", "--detach", initialHead);
 					runGit(commitRepo, "config", "--local", "--unset-all", "core.hooksPath");
 					const txLog = join(commitRepo, ".git", "detached-reftx.log");
 					const refTx = join(commitRepo, ".git", "hooks", "reference-transaction");
@@ -6717,7 +6764,7 @@ it("closes R26 hook symlinks, ref-tx lifecycle, lock byte integrity, indetermina
 					const moveErr = await adapter
 						.tag("v-r26-moved", undefined, tagHead, undefined, () => {
 							authCalls += 1;
-							if (authCalls === 3) runGit(commitRepo, "update-ref", "HEAD", initialHead);
+							if (authCalls === 3) runGit(commitRepo, "reset", "--hard", initialHead);
 						})
 						.catch((error: unknown) => error);
 					expect(moveErr).toBeInstanceOf(CandidateChangedBeforeDispatch);
@@ -6803,8 +6850,9 @@ it("closes R26 hook symlinks, ref-tx lifecycle, lock byte integrity, indetermina
 						refTx,
 						[
 							"#!/bin/sh",
+							"set -e",
 							'if [ "$1" = "committed" ]; then',
-							`  git --git-dir="${realGitDir}" symbolic-ref HEAD refs/heads/other`,
+							`  printf 'ref: refs/heads/other\\n' > "${realGitDir}/HEAD.tmp" && mv -f "${realGitDir}/HEAD.tmp" "${realGitDir}/HEAD"`,
 							"fi",
 							"exit 0",
 							"",
@@ -6823,6 +6871,7 @@ it("closes R26 hook symlinks, ref-tx lifecycle, lock byte integrity, indetermina
 					try {
 						expect(err).toBeInstanceOf(CommitIndexSyncError);
 						const syncErr = err as CommitIndexSyncError;
+						expect((syncErr.cause as Error)?.message).toBe("head_changed_after_publish");
 						expect(runGit(commitRepo, "rev-parse", "refs/heads/main").trim()).toBe(syncErr.sha);
 						expect(runGit(commitRepo, "symbolic-ref", "HEAD").trim()).toBe("refs/heads/other");
 						expect(runGit(commitRepo, "show", ":owned.txt")).toBe("initial\n");
@@ -6914,7 +6963,7 @@ it("closes R26 hook symlinks, ref-tx lifecycle, lock byte integrity, indetermina
 					"r26-head-reflog-detached",
 				);
 				runGit(commitRepo, "config", "--local", "core.logAllRefUpdates", "true");
-				runGit(commitRepo, "checkout", "--detach", initialHead);
+				runGit(commitRepo, "checkout", "-f", "--detach", initialHead);
 				const adapter = createRepoGitDelivery(commitRepo);
 				writeFileSync(join(commitRepo, "owned.txt"), "certified-detached-reflog\n", "utf-8");
 				const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
@@ -6929,6 +6978,578 @@ it("closes R26 hook symlinks, ref-tx lifecycle, lock byte integrity, indetermina
 				const headLog = readFileSync(join(commitRepo, ".git", "logs", "HEAD"), "utf-8");
 				expect(headLog).toContain(`${approved.parent} ${committed!.sha} `);
 				expect(headLog).toContain("\tcommit: Detached delivery reflog");
+			}
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}, 30_000);
+
+it("closes R27 POSIX backslash paths, tag whitespace, ref-tx lifecycle, lock/reflog custody, and cert races (5B-6)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r27-delivery-5b6-"));
+	try {
+		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
+			if (process.platform !== "win32") {
+				// #1: POSIX hook path containing literal '\' runs the exact hashed hook, not a '/' sibling.
+				{
+					const { commitRepo, adapter } = createIsolatedCommitRepo(
+						dir,
+						runGit,
+						configureRepoLocalGit,
+						"r27-posix-backslash-hooks",
+					);
+					const backslashHooks = join(dir, "hooks\\literal");
+					const slashSiblingHooks = join(dir, "hooks", "literal");
+					mkdirSync(backslashHooks, { recursive: true });
+					mkdirSync(slashSiblingHooks, { recursive: true });
+					const hookMarker = join(commitRepo, ".git", "backslash-hook-marker.txt");
+					writeFileSync(
+						join(backslashHooks, "pre-commit"),
+						`#!/bin/sh\nprintf 'literal' > "${hookMarker}"\nexit 0\n`,
+						"utf-8",
+					);
+					chmodSync(join(backslashHooks, "pre-commit"), 0o755);
+					writeFileSync(
+						join(slashSiblingHooks, "pre-commit"),
+						`#!/bin/sh\nprintf 'sibling' > "${hookMarker}"\nexit 1\n`,
+						"utf-8",
+					);
+					chmodSync(join(slashSiblingHooks, "pre-commit"), 0o755);
+					runGit(commitRepo, "config", "--local", "core.hooksPath", backslashHooks);
+					const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+					const committed = await adapter.commit({
+						paths: ["owned.txt"],
+						approvedParent: approved.parent,
+						approvedTreeOid: approved.tree,
+						approvalBinding: approved.approvalBinding,
+					});
+					expect(committed?.sha).toBeTruthy();
+					expect(readFileSync(hookMarker, "utf-8")).toBe("literal");
+				}
+
+				// #1: POSIX commonDir containing literal '\' publishes to the exact repo, not a '/' sibling repo.
+				{
+					const repo = join(dir, "r27-posix-backslash-commondir");
+					const backslashGitDir = join(dir, "git\\real");
+					const slashSiblingGitDir = join(dir, "git", "real");
+					mkdirSync(repo, { recursive: true });
+					runGit(repo, "init", `--separate-git-dir=${backslashGitDir}`);
+					configureRepoLocalGit(repo);
+					runGit(repo, "checkout", "-B", "main");
+					writeFileSync(join(repo, "owned.txt"), "initial\n", "utf-8");
+					runGit(repo, "add", "owned.txt");
+					runGit(repo, "commit", "-m", "initial");
+					const initialHead = runGit(repo, "rev-parse", "HEAD").trim();
+					mkdirSync(dirname(slashSiblingGitDir), { recursive: true });
+					cpSync(backslashGitDir, slashSiblingGitDir, { recursive: true });
+					const adapter = createRepoGitDelivery(repo);
+					writeFileSync(join(repo, "owned.txt"), "certified\n", "utf-8");
+					const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+					const committed = await adapter.commit({
+						paths: ["owned.txt"],
+						approvedParent: approved.parent,
+						approvedTreeOid: approved.tree,
+						approvalBinding: approved.approvalBinding,
+					});
+					expect(committed?.sha).toBeTruthy();
+					expect(runGit(repo, "--git-dir", backslashGitDir, "rev-parse", "refs/heads/main").trim()).toBe(
+						committed!.sha,
+					);
+					expect(runGit(repo, "--git-dir", slashSiblingGitDir, "rev-parse", "refs/heads/main").trim()).toBe(
+						initialHead,
+					);
+				}
+
+				// #3: reference-transaction hook removed or modified during callback -> commit_hooks_changed (no HEAD advance).
+				{
+					const { commitRepo, initialHead, adapter } = createIsolatedCommitRepo(
+						dir,
+						runGit,
+						configureRepoLocalGit,
+						"r27-reftx-cb-mutate",
+					);
+					runGit(commitRepo, "config", "--local", "--unset-all", "core.hooksPath");
+					const refTx = join(commitRepo, ".git", "hooks", "reference-transaction");
+					writeFileSync(refTx, "#!/bin/sh\nexit 0\n", "utf-8");
+					chmodSync(refTx, 0o755);
+					try {
+						const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+						let authCalls = 0;
+						const rmErr = await adapter
+							.commit({
+								paths: ["owned.txt"],
+								approvedParent: approved.parent,
+								approvedTreeOid: approved.tree,
+								approvalBinding: approved.approvalBinding,
+								assertAuthority: () => {
+									authCalls += 1;
+									if (authCalls === 3) rmSync(refTx, { force: true });
+								},
+							})
+							.catch((error: unknown) => error);
+						expect(rmErr).toBeInstanceOf(CandidateChangedBeforeDispatch);
+						expect((rmErr as Error).message).toBe("commit_hooks_changed");
+						expect(authCalls).toBe(3);
+						expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
+
+						writeFileSync(refTx, "#!/bin/sh\nexit 0\n", "utf-8");
+						chmodSync(refTx, 0o755);
+						authCalls = 0;
+						const modErr = await adapter
+							.commit({
+								paths: ["owned.txt"],
+								approvedParent: approved.parent,
+								approvedTreeOid: approved.tree,
+								approvalBinding: approved.approvalBinding,
+								assertAuthority: () => {
+									authCalls += 1;
+									if (authCalls === 3) {
+										writeFileSync(refTx, "#!/bin/sh\n# modified\nexit 0\n", "utf-8");
+										chmodSync(refTx, 0o755);
+									}
+								},
+							})
+							.catch((error: unknown) => error);
+						expect(modErr).toBeInstanceOf(CandidateChangedBeforeDispatch);
+						expect((modErr as Error).message).toBe("commit_hooks_changed");
+						expect(authCalls).toBe(3);
+						expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
+					} finally {
+						rmSync(refTx, { force: true });
+					}
+				}
+
+				// #3: attached reference-transaction hook inspects $GIT_INDEX_FILE and sees protected candidate index (owned.txt).
+				{
+					const { commitRepo, adapter } = createIsolatedCommitRepo(
+						dir,
+						runGit,
+						configureRepoLocalGit,
+						"r27-attached-reftx-index",
+					);
+					runGit(commitRepo, "config", "--local", "--unset-all", "core.hooksPath");
+					const refTx = join(commitRepo, ".git", "hooks", "reference-transaction");
+					const idxPathLog = join(commitRepo, ".git", "reftx-index-path.txt");
+					const diffLog = join(commitRepo, ".git", "reftx-index-diff.txt");
+					writeFileSync(
+						refTx,
+						[
+							"#!/bin/sh",
+							'if [ "$1" = "prepared" ]; then',
+							`  printf '%s\\n' "$GIT_INDEX_FILE" > "${idxPathLog}"`,
+							`  git diff --cached --name-only > "${diffLog}"`,
+							"fi",
+							"exit 0",
+							"",
+						].join("\n"),
+						"utf-8",
+					);
+					chmodSync(refTx, 0o755);
+					try {
+						const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+						const committed = await adapter.commit({
+							paths: ["owned.txt"],
+							approvedParent: approved.parent,
+							approvedTreeOid: approved.tree,
+							approvalBinding: approved.approvalBinding,
+						});
+						expect(committed?.sha).toBeTruthy();
+						const observedIndex = readFileSync(idxPathLog, "utf-8").trim();
+						expect(observedIndex).toBeTruthy();
+						expect(observedIndex).not.toBe(join(commitRepo, ".git", "index"));
+						expect(readFileSync(diffLog, "utf-8").trim().split(/\r?\n/u)).toEqual(["owned.txt"]);
+					} finally {
+						rmSync(refTx, { force: true });
+					}
+				}
+
+				// #3: detached prepared without --ignore-missing fails when admitted reference-transaction hook is removed between snapshot and dispatch.
+				{
+					const { commitRepo, initialHead } = createIsolatedCommitRepo(
+						dir,
+						runGit,
+						configureRepoLocalGit,
+						"r27-detached-reftx-missing",
+					);
+					runGit(commitRepo, "checkout", "-f", "--detach", initialHead);
+					runGit(commitRepo, "config", "--local", "--unset-all", "core.hooksPath");
+					const resolvedGitDir = realpathSync.native(join(commitRepo, ".git"));
+					const deliveryRoot = realpathSync.native(commitRepo);
+					const gitDirSt = statSync(resolvedGitDir, { bigint: true });
+					const gitDirId = { dev: gitDirSt.dev, ino: gitDirSt.ino };
+					const refTx = join(resolvedGitDir, "hooks", "reference-transaction");
+					writeFileSync(refTx, "#!/bin/sh\nexit 0\n", "utf-8");
+					chmodSync(refTx, 0o755);
+					const scratchDir = mkdtempSync(join(dir, "r27-bound-scratch-"));
+					const tempIndex = join(scratchDir, "index");
+					writeFileSync(join(commitRepo, "owned.txt"), "certified-detached\n", "utf-8");
+					execFileSync("git", ["read-tree", initialHead], {
+						cwd: deliveryRoot,
+						env: { ...withoutInheritedGitLocation(), GIT_INDEX_FILE: tempIndex },
+					});
+					execFileSync("git", ["add", "--", "owned.txt"], {
+						cwd: deliveryRoot,
+						env: { ...withoutInheritedGitLocation(), GIT_INDEX_FILE: tempIndex },
+					});
+					const approvedTreeOid = execFileSync("git", ["write-tree"], {
+						cwd: deliveryRoot,
+						encoding: "utf-8",
+						env: { ...withoutInheritedGitLocation(), GIT_INDEX_FILE: tempIndex },
+					}).trim();
+					const expectedIndexState = await expectedOwnedIndexStateFromTree(deliveryRoot, initialHead, [
+						"owned.txt",
+					]);
+					let sawPreparedCall = false;
+					const gitExecLocal: BoundCommitGitOps["exec"] = async (cwd, args, options) => {
+						if (args.includes("hook") && args.includes("reference-transaction") && args.includes("prepared")) {
+							sawPreparedCall = true;
+							expect(args).not.toContain("--ignore-missing");
+							rmSync(refTx, { force: true });
+						}
+						const r = await execCommand("git", [...args], cwd, {
+							stdin: options?.stdin,
+							signal: options?.signal,
+							timeout: 30_000,
+							maxBuffer: 1_048_576,
+							env: {
+								...withoutInheritedGitLocation(),
+								GIT_TERMINAL_PROMPT: "0",
+								GCM_INTERACTIVE: "never",
+								...options?.env,
+							},
+						});
+						return { ...r, truncated: r.stdoutTruncated || r.stderrTruncated };
+					};
+					const throwIfAbnormal: BoundCommitGitOps["throwIfAbnormal"] = (r) => {
+						if (r.killed || r.truncated || r.errorMessage !== undefined) {
+							throw new Error(r.stderr || r.errorMessage || "git_abnormal");
+						}
+					};
+					const rawOutput: BoundCommitGitOps["rawOutput"] = async (cwd, args, options) => {
+						const r = await gitExecLocal(cwd, args, options);
+						throwIfAbnormal(r);
+						if (r.code !== 0) throw new Error(r.stderr || r.stdout || "git_failed");
+						return r.stdout;
+					};
+					const output: BoundCommitGitOps["output"] = async (cwd, args, options) =>
+						(await rawOutput(cwd, args, options)).replace(/\r?\n$/u, "");
+					const text: BoundCommitGitOps["text"] = async (cwd, args, options) =>
+						(await output(cwd, args, options)).trim();
+					const gitOps: BoundCommitGitOps = {
+						exec: gitExecLocal,
+						throwIfAbnormal,
+						rawOutput,
+						output,
+						text,
+						assertQueryCode: async (cwd, args, presentError, sig) => {
+							const r = await gitExecLocal(cwd, args, { signal: sig });
+							throwIfAbnormal(r);
+							if (r.code === 0) throw new Error(presentError);
+							if (r.code !== 1) throw new Error(r.stderr || "git_failed");
+						},
+						readHeadSymbolicRef: async (cwd, sig) => {
+							const r = await gitExecLocal(cwd, ["symbolic-ref", "-q", "HEAD"], { signal: sig });
+							throwIfAbnormal(r);
+							if (r.code === 0) return r.stdout.replace(/\r?\n$/u, "") || undefined;
+							if (r.code === 1) return undefined;
+							throw new Error(r.stderr || "git_failed");
+						},
+					};
+					await expect(
+						writeBoundCommit({
+							deliveryRoot,
+							resolvedGitDir,
+							gitDirId,
+							commonDir: resolvedGitDir,
+							commonDirId: gitDirId,
+							directory: scratchDir,
+							tempIndex,
+							approvedParent: initialHead,
+							approvedTreeOid,
+							paths: ["owned.txt"],
+							expectedIndexState,
+							headRefBefore: undefined,
+							message: "Detached missing ref-tx",
+							assertReadyToWrite: () => {},
+							candidateChanged: (reason) => new CandidateChangedBeforeDispatch(reason),
+							git: gitOps,
+						}),
+					).rejects.toThrow();
+					expect(sawPreparedCall).toBe(true);
+					expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
+				}
+
+				// #3: failed detached write/pre-rename check sends aborted exactly once without advancing HEAD.
+				{
+					const { commitRepo, initialHead } = createIsolatedCommitRepo(
+						dir,
+						runGit,
+						configureRepoLocalGit,
+						"r27-detached-pre-rename-abort",
+					);
+					runGit(commitRepo, "checkout", "-f", "--detach", initialHead);
+					runGit(commitRepo, "config", "--local", "--unset-all", "core.hooksPath");
+					const realGitDir = join(commitRepo, ".git");
+					const txLog = join(realGitDir, "detached-abort.log");
+					const refTx = join(realGitDir, "hooks", "reference-transaction");
+					writeFileSync(
+						refTx,
+						[
+							"#!/bin/sh",
+							`echo "$1" >> "${txLog}"`,
+							'if [ "$1" = "prepared" ]; then',
+							`  rm -f "${realGitDir}/HEAD.lock"`,
+							"fi",
+							"exit 0",
+							"",
+						].join("\n"),
+						"utf-8",
+					);
+					chmodSync(refTx, 0o755);
+					const adapter = createRepoGitDelivery(commitRepo);
+					writeFileSync(join(commitRepo, "owned.txt"), "certified-abort\n", "utf-8");
+					const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+					try {
+						const err = await adapter
+							.commit({
+								paths: ["owned.txt"],
+								approvedParent: approved.parent,
+								approvedTreeOid: approved.tree,
+								approvalBinding: approved.approvalBinding,
+							})
+							.catch((error: unknown) => error);
+						expect(err).toBeInstanceOf(CandidateChangedBeforeDispatch);
+						expect((err as Error).message).toBe("head_lock_lost");
+						expect(readFileSync(txLog, "utf-8").trim().split(/\r?\n/u)).toEqual(["prepared", "aborted"]);
+						expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
+					} finally {
+						rmSync(refTx, { force: true });
+					}
+				}
+
+				// Later: detached landed commit with forced index-sync failure still writes worktree HEAD reflog and throws CommitIndexSyncError.
+				{
+					const { commitRepo, initialHead } = createIsolatedCommitRepo(
+						dir,
+						runGit,
+						configureRepoLocalGit,
+						"r27-detached-reflog-sync-fail",
+					);
+					runGit(commitRepo, "config", "--local", "core.logAllRefUpdates", "true");
+					runGit(commitRepo, "checkout", "-f", "--detach", initialHead);
+					runGit(commitRepo, "config", "--local", "--unset-all", "core.hooksPath");
+					const lockPath = join(commitRepo, ".git", "index.lock");
+					const tamperScript = join(dir, "r27-tamper-lock.mjs");
+					writeFileSync(
+						tamperScript,
+						[
+							'import { closeSync, openSync, readSync, writeSync } from "node:fs";',
+							"const p = process.argv[2];",
+							'const fd = openSync(p, "r+");',
+							"const b = Buffer.alloc(1);",
+							"const n = readSync(fd, b, 0, 1, 0);",
+							"if (n === 1) { b[0] ^= 0xff; writeSync(fd, b, 0, 1, 0); }",
+							"closeSync(fd);",
+							"",
+						].join("\n"),
+						"utf-8",
+					);
+					const refTx = join(commitRepo, ".git", "hooks", "reference-transaction");
+					writeFileSync(
+						refTx,
+						[
+							"#!/bin/sh",
+							'if [ "$1" = "committed" ]; then',
+							`  "${process.execPath}" "${tamperScript}" "${lockPath}"`,
+							"fi",
+							"exit 0",
+							"",
+						].join("\n"),
+						"utf-8",
+					);
+					chmodSync(refTx, 0o755);
+					const adapter = createRepoGitDelivery(commitRepo);
+					writeFileSync(join(commitRepo, "owned.txt"), "certified-detached-sync-fail\n", "utf-8");
+					const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+					const err = await adapter
+						.commit({
+							paths: ["owned.txt"],
+							approvedParent: approved.parent,
+							approvedTreeOid: approved.tree,
+							approvalBinding: approved.approvalBinding,
+							message: "Detached sync-fail reflog",
+						})
+						.catch((error: unknown) => error);
+					try {
+						expect(err).toBeInstanceOf(CommitIndexSyncError);
+						const syncErr = err as CommitIndexSyncError;
+						expect((syncErr.cause as Error)?.message).toBe("lock_tampered");
+						expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(syncErr.sha);
+						expect(runGit(commitRepo, "show", ":owned.txt")).toBe("initial\n");
+						const headLog = readFileSync(join(commitRepo, ".git", "logs", "HEAD"), "utf-8");
+						expect(headLog).toContain(`${approved.parent} ${syncErr.sha} `);
+						expect(headLog).toContain("\tcommit: Detached sync-fail reflog");
+					} finally {
+						rmSync(refTx, { force: true });
+						rmSync(lockPath, { force: true });
+					}
+				}
+			}
+
+			// #1: literal tag name "v1\u00a0" preserved end-to-end; whitespace-padded/blank tags rejected; explicit tag_name: "" does not borrow prompt.
+			{
+				const bare = join(dir, "r27-tag-bare.git");
+				runGit(dir, "init", "--bare", bare);
+				const { commitRepo, initialHead } = createIsolatedCommitRepo(
+					dir,
+					runGit,
+					configureRepoLocalGit,
+					"r27-tag-nbsp",
+				);
+				runGit(commitRepo, "checkout", "--", "owned.txt");
+				runGit(commitRepo, "remote", "add", "origin", bare);
+				runGit(commitRepo, "push", "-u", "origin", "main");
+				const bareUrl = pathToFileURL(bare).href;
+				const nbspTag = "v1\u00a0";
+
+				const nbspIntent = compileDeliveryIntent({
+					grantCommit: false,
+					grantPush: false,
+					grantTag: true,
+					grantPublish: false,
+					grantGithubRelease: false,
+					deployTargets: [],
+					git: {
+						create_tag: true,
+						tag_name: nbspTag,
+						tag_push: true,
+						push_remote: "origin",
+						push_endpoint: bareUrl,
+					},
+				});
+				expect(nbspIntent.git.tag).toMatchObject({ exact: true, name: nbspTag, push: true });
+				expect(nbspIntent.unresolved).toEqual([]);
+
+				const nbspCharter = compileExecutionCharter({
+					objectiveId: "r27-tag-nbsp",
+					initialGrants: { git: { create_tag: true, tag_name: nbspTag } },
+				});
+				expect(nbspCharter.delivery.git.tag).toMatchObject({ exact: true, name: nbspTag, push: false });
+
+				for (const badTag of [" v1 ", "   "]) {
+					const badIntent = compileDeliveryIntent({
+						grantCommit: false,
+						grantPush: false,
+						grantTag: true,
+						grantPublish: false,
+						grantGithubRelease: false,
+						deployTargets: [],
+						git: { create_tag: true, tag_name: badTag },
+					});
+					expect(badIntent.git.tag).toBe(false);
+					expect(badIntent.unresolved).toContainEqual({ action: "tag", error: "tag_name_invalid" });
+					const badCharter = compileExecutionCharter({
+						objectiveId: "r27-tag-bad",
+						initialGrants: { git: { create_tag: true, tag_name: badTag } },
+					});
+					expect(badCharter.delivery.git.tag).toBe(false);
+					expect(badCharter.delivery.unresolved).toContainEqual({ action: "tag", error: "tag_name_invalid" });
+				}
+
+				const emptyTagCharter = compileExecutionCharter({
+					objectiveId: "r27-tag-empty",
+					prompt: "create tag v-from-prompt",
+					initialGrants: { git: { create_tag: true, tag_name: "" } },
+				});
+				expect(emptyTagCharter.delivery.git.tag).toBe(false);
+				expect(emptyTagCharter.delivery.unresolved).toContainEqual({ action: "tag", error: "tag_name_required" });
+
+				const adapter = createRepoGitDelivery(commitRepo);
+				await expect(adapter.tag(" v1 ", undefined, initialHead)).rejects.toThrow("tag_name_invalid");
+				await expect(adapter.tag("   ", undefined, initialHead)).rejects.toThrow("tag_name_invalid");
+
+				const created = await adapter.tag(nbspTag, undefined, initialHead);
+				expect(created).toMatchObject({ tag: nbspTag, targetSha: initialHead });
+				const proven = await adapter.proveTag(nbspTag);
+				expect(proven).toEqual({ tag: nbspTag, commitSha: initialHead, objectSha: created!.objectSha });
+				const pushed = await adapter.pushTag({
+					remote: "origin",
+					name: nbspTag,
+					expectedSha: initialHead,
+					expectedObjectSha: created!.objectSha,
+					endpoint: bare,
+				});
+				expect(pushed).toMatchObject({
+					remote: "origin",
+					tag: nbspTag,
+					observedSha: initialHead,
+					observedObjectSha: created!.objectSha,
+				});
+			}
+
+			// #4: releaseOwnedLockSync preserves tampered owned lockfile; hasReliableFileIdentity rejects zero dev or ino.
+			{
+				expect(hasReliableFileIdentity({ dev: 0n, ino: 1n })).toBe(false);
+				expect(hasReliableFileIdentity({ dev: 1n, ino: 0n })).toBe(false);
+				expect(hasReliableFileIdentity({ dev: 0n, ino: 0n })).toBe(false);
+				expect(hasReliableFileIdentity({ dev: 1n, ino: 2n })).toBe(true);
+
+				const lockPath = join(dir, "r27-tampered.lock");
+				const handle = acquireOwnedLockSync(lockPath);
+				writeOwnedLockBytesSync(handle, Buffer.from("expected-bytes\n", "utf-8"));
+				const fd = openSync(lockPath, "r+");
+				try {
+					writeSync(fd, Buffer.from("X"), 0, 1, 0);
+				} finally {
+					closeSync(fd);
+				}
+				releaseOwnedLockSync(handle);
+				expect(handle.owned).toBe(false);
+				expect(existsSync(lockPath)).toBe(true);
+				expect(readFileSync(lockPath, "utf-8")).toBe("Xpected-bytes\n");
+				rmSync(lockPath, { force: true });
+			}
+
+			// #8: concurrent certifyOwnedCandidate cannot revive superseded approval; beforeWrite re-certification revokes in-flight commit.
+			{
+				const { commitRepo, initialHead, adapter } = createIsolatedCommitRepo(
+					dir,
+					runGit,
+					configureRepoLocalGit,
+					"r27-cert-races",
+				);
+				const firstCert = adapter.certifyOwnedCandidate(["owned.txt"]);
+				const secondCert = adapter.certifyOwnedCandidate(["owned.txt"]);
+				const firstErr = await firstCert.catch((error: unknown) => error);
+				expect(firstErr).toBeInstanceOf(CandidateChangedBeforeDispatch);
+				expect((firstErr as Error).message).toBe("certification_superseded");
+				const active = await secondCert;
+
+				let reCertPromise: ReturnType<typeof adapter.certifyOwnedCandidate> | undefined;
+				const revokedErr = await adapter
+					.commit({
+						paths: ["owned.txt"],
+						approvedParent: active.parent,
+						approvedTreeOid: active.tree,
+						approvalBinding: active.approvalBinding,
+						beforeWrite: () => {
+							reCertPromise = adapter.certifyOwnedCandidate(["owned.txt"]);
+						},
+					})
+					.catch((error: unknown) => error);
+				expect(revokedErr).toBeInstanceOf(CandidateChangedBeforeDispatch);
+				expect((revokedErr as Error).message).toBe("certification_superseded");
+				expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
+				expect(reCertPromise).toBeDefined();
+				const fresh = await reCertPromise!;
+				const committed = await adapter.commit({
+					paths: ["owned.txt"],
+					approvedParent: fresh.parent,
+					approvedTreeOid: fresh.tree,
+					approvalBinding: fresh.approvalBinding,
+				});
+				expect(committed?.sha).toBeTruthy();
+				expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(committed!.sha);
 			}
 		});
 	} finally {

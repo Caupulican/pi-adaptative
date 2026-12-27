@@ -157,7 +157,9 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	const tagNameFromPrompt = rawPrompt.match(
 		/\b(?:create\s+)?tag\s+(?!and\b|to\b|when\b|the\b|a\b)([A-Za-z0-9._/-]+)/i,
 	);
-	const explicitTagName = input.initialGrants?.git?.tag_name?.trim() || tagNameFromPrompt?.[1];
+	const grantTagName = input.initialGrants?.git?.tag_name;
+	const explicitTagName =
+		grantTagName !== undefined ? (grantTagName.length > 0 ? grantTagName : undefined) : tagNameFromPrompt?.[1];
 	const grantCreateTag = Boolean(explicitTagName) || Boolean(input.initialGrants?.git?.create_tag);
 	const grantCreateBranch =
 		/\b(branch|create\s+branch)\b/i.test(prompt) || Boolean(input.initialGrants?.git?.create_branch);

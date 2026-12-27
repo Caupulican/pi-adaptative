@@ -1077,20 +1077,21 @@ export class RuntimeBuilder {
 	private readonly _assertResourceMutation = () =>
 		runtimeGenerationAdmission(this.deps.getAgentDir()).assertResourceMutation(this.deps.getExtensionRunner());
 
-	/**
-	 * Offers the root-only lane tools the access policy allows. A lane tool the previous application offered and this one
-	 * does not is dropped, so a channel policy removed at runtime takes its reply tool away with it.
-	 */
+	private _computeLaneTools(
+		allows: RuntimeToolAccessPolicy["allows"],
+		baseDefs: Map<string, ToolDefinition>,
+		laneNames: ReadonlySet<string>,
+	) {
+		const offered = (this.deps.getBackgroundLaneTools?.() ?? []).filter((d) => allows(d.name));
+		const nextNames = new Set(offered.map((d) => d.name));
+		for (const name of laneNames) if (!nextNames.has(name)) baseDefs.delete(name);
+		for (const d of offered) baseDefs.set(d.name, d);
+		return { baseDefs, laneNames: nextNames };
+	}
+
 	private _applyBackgroundLaneTools(toolAccess: RuntimeToolAccessPolicy): void {
-		const offered = (this.deps.getBackgroundLaneTools?.() ?? []).filter((definition) =>
-			toolAccess.allows(definition.name),
-		);
-		const offeredNames = new Set(offered.map((definition) => definition.name));
-		for (const name of this._backgroundLaneToolNames) {
-			if (!offeredNames.has(name)) this._baseToolDefinitions.delete(name);
-		}
-		for (const definition of offered) this._baseToolDefinitions.set(definition.name, definition);
-		this._backgroundLaneToolNames = offeredNames;
+		const next = this._computeLaneTools(toolAccess.allows, this._baseToolDefinitions, this._backgroundLaneToolNames);
+		this._backgroundLaneToolNames = next.laneNames;
 	}
 
 	refreshToolRegistry(options?: {
@@ -1100,201 +1101,187 @@ export class RuntimeBuilder {
 	}): void {
 		const assertCurrent = options?.assertCurrent ?? this._assertResourceMutation;
 		assertCurrent();
-		const previousRegistryNames = new Set(this._toolRegistry.keys());
-		const previousActiveToolNames = mapToolNamesForPlatform(this.requestedTools);
-		const toolAccess = this._createToolAccessPolicy();
-		const { allowedToolNames, toolProfileFilters } = toolAccess;
-		const isAllowedTool = toolAccess.allows;
-		// Lane tools follow their lanes, which change at runtime (a channel policy is added or removed).
-		if (!this.deps.getBaseToolsOverride()) this._applyBackgroundLaneTools(toolAccess);
-
-		const registeredTools = this.deps.getExtensionRunner().getAllRegisteredTools();
-		const memoryTools = this.deps.memory
-			.getMemoryManager()
-			.getToolDefinitions()
-			.filter((definition) => isAllowedTool(definition.name))
-			.map((definition) => ({
-				definition,
-				sourceInfo: createSyntheticSourceInfo(`<memory:${definition.name}>`, { source: "sdk" }),
-			}));
-		const allCustomTools = [
-			...registeredTools,
-			...this.deps.getCustomTools().map((definition) => ({
-				definition,
-				sourceInfo: createSyntheticSourceInfo(`<sdk:${definition.name}>`, { source: "sdk" }),
-			})),
-			...memoryTools,
-		].filter((tool) => isAllowedTool(tool.definition.name));
-		const baseToolSource = this.deps.getBaseToolsOverride() ? "sdk" : "builtin";
-		const definitionRegistry = new Map<string, ToolDefinitionEntry>(
-			Array.from(this._baseToolDefinitions.entries())
-				.filter(([name]) => isAllowedTool(name))
-				.map(([name, definition]) => [
-					name,
-					{
-						definition,
-						sourceInfo: createSyntheticSourceInfo(`<${baseToolSource}:${name}>`, { source: baseToolSource }),
-					},
-				]),
-		);
-		for (const tool of allCustomTools) {
-			definitionRegistry.set(tool.definition.name, {
-				definition: tool.definition,
-				sourceInfo: tool.sourceInfo,
+		const agent = this.deps.getAgent();
+		const prev = {
+			baseDefs: this._baseToolDefinitions,
+			laneNames: this._backgroundLaneToolNames,
+			defs: this._toolDefinitions,
+			snippets: this._toolPromptSnippets,
+			guidelines: this._toolPromptGuidelines,
+			registry: this._toolRegistry,
+			unbound: this._unboundGrantOmissions,
+			warnings: this.deps.getUnboundToolGrantWarnings(),
+			cap: this._capabilityOmissions,
+			access: new Map(this._accessOmissions),
+			tools: agent.state.tools,
+			sysPrompt: agent.state.systemPrompt,
+			baseSysPrompt: this.deps.getBaseSystemPrompt(),
+			requested: this.deps.getRequestedActiveToolNames(),
+		};
+		try {
+			const previousRegistryNames = new Set(prev.registry.keys());
+			const previousActiveToolNames = mapToolNamesForPlatform(this.requestedTools);
+			const toolAccess = this._createToolAccessPolicy();
+			const { allowedToolNames, toolProfileFilters, allows: isAllowedTool } = toolAccess;
+			const lanes = this.deps.getBaseToolsOverride()
+				? { baseDefs: prev.baseDefs, laneNames: prev.laneNames }
+				: this._computeLaneTools(isAllowedTool, new Map(prev.baseDefs), prev.laneNames);
+			const nextBaseToolDefinitions = lanes.baseDefs;
+			const nextBackgroundLaneToolNames = lanes.laneNames;
+			const runner = this.deps.getExtensionRunner();
+			const baseToolSource = this.deps.getBaseToolsOverride() ? "sdk" : "builtin";
+			const src = (d: ToolDefinition, prefix: string, source: string) => ({
+				definition: d,
+				sourceInfo: createSyntheticSourceInfo(`<${prefix}:${d.name}>`, { source }),
 			});
-		}
-		this._toolDefinitions = definitionRegistry;
-		const snippets = new Map<string, string>();
-		const guidelines = new Map<string, string[]>();
-		for (const { definition } of definitionRegistry.values()) {
-			const snippet = this.deps.normalizePromptSnippet(definition.promptSnippet);
-			if (snippet) snippets.set(definition.name, snippet);
-			const lines = this.deps.normalizePromptGuidelines(definition.promptGuidelines);
-			if (lines.length) guidelines.set(definition.name, lines);
-		}
-		this._toolPromptSnippets = snippets;
-		this._toolPromptGuidelines = guidelines;
-		const runner = this.deps.getExtensionRunner();
-		const getExecutionContext = () => this._taskDirectories.executionContext;
-		const wrappedMemoryTools = wrapRegisteredTools(memoryTools, runner, getExecutionContext);
-		const wrappedExtensionTools = wrapRegisteredTools(
-			allCustomTools.filter((tool) => !memoryTools.includes(tool)),
-			runner,
-			getExecutionContext,
-		);
-		const wrappedBuiltInTools = wrapRegisteredTools(
-			Array.from(this._baseToolDefinitions.values())
-				.filter((definition) => isAllowedTool(definition.name))
-				.map((definition) => ({
-					definition,
-					sourceInfo: createSyntheticSourceInfo(`<${baseToolSource}:${definition.name}>`, {
-						source: baseToolSource,
-					}),
-				})),
-			runner,
-			getExecutionContext,
-		);
-		const toolRegistry = new Map<string, AgentTool>();
-		// Extensions override built-ins; built-in memory tools keep harness ownership unless overridden.
-		const harnessTools = new Set<AgentTool>(
-			this.deps.getBaseToolsOverride() ? [] : [...wrappedBuiltInTools, ...wrappedMemoryTools],
-		);
-		for (const tool of [...wrappedBuiltInTools, ...wrappedMemoryTools, ...wrappedExtensionTools]) {
-			let bound = tool;
-			if (tool.name === "task_steps") bound = { ...tool, executionMode: "sequential" };
-			// SDK overrides may own remote or virtual backends. Only their explicit binder can admit them.
-			else if (!this.deps.getBaseToolsOverride()) {
-				const policy = getToolCapabilityPolicy(tool.name);
-				if (
-					!policy ||
-					policy.enforcements.some((kind) => kind === "path-scope" || kind === "process-launcher") ||
-					[SYSTEM_ONE_TOOL_NAME, "peer"].includes(tool.name)
-				) {
-					bound = this._taskDirectories.bindTool(tool);
-				}
-			}
-			// Credential masking and private-state scoping are not permission prompts: YOLO keeps both.
-			const guarded = wrapToolWithCredentialExposureGuard(
-				bound,
-				this.deps.getCwd(),
-				this._credentialExposureBoundary,
-				this.commandEnvironment.credentialExposure,
-				harnessTools.has(tool),
+			const memoryTools = this.deps.memory
+				.getMemoryManager()
+				.getToolDefinitions()
+				.filter((d) => isAllowedTool(d.name))
+				.map((d) => src(d, "memory", "sdk"));
+			const customEntries = this.deps.getCustomTools().map((d) => src(d, "sdk", "sdk"));
+			const baseSource = (d: ToolDefinition) => src(d, baseToolSource, baseToolSource);
+			const allCustomTools = [...runner.getAllRegisteredTools(), ...customEntries, ...memoryTools].filter((t) =>
+				isAllowedTool(t.definition.name),
 			);
-			let scoped = guarded;
-			for (const { envelope, guidance } of this._pathEnvelopes.scopes)
-				scoped = wrapToolWithEnvelopeScope(scoped, envelope, this.deps.getCwd(), guidance);
-			scoped = wrapToolWithSessionConfinement(scoped, this.sessionConfinement, this.deps.getCwd());
-			toolRegistry.set(
-				scoped.name,
-				wrapToolWithVerification(
-					scoped,
-					() => this.deps.getSystemOneController?.()?.verification,
-					() => this._taskDirectories.cwd,
-					{ nativeTool: harnessTools.has(tool) },
-				),
+			const definitionRegistry = new Map<string, ToolDefinitionEntry>(
+				Array.from(nextBaseToolDefinitions.values())
+					.filter((d) => isAllowedTool(d.name))
+					.map((d) => [d.name, baseSource(d)]),
 			);
-		}
-		this._toolRegistry = toolRegistry;
-
-		const requestedBase = options?.activeToolNames
-			? mapToolNamesForPlatform(options.activeToolNames)
-			: [...previousActiveToolNames];
-		const nextActiveToolNames = requestedBase.filter((name) => isAllowedTool(name));
-		// YOLO activates the execution tools, never past the owner's tool allow/exclude configuration.
-		if (this.deps.getSettingsManager().getEdgeSettings().mode === "yolo") {
-			for (const name of ["bash", "write", "edit", "delegate"]) {
-				if (this._toolRegistry.has(name) && isAllowedTool(name) && !nextActiveToolNames.includes(name))
-					nextActiveToolNames.push(name);
+			for (const tool of allCustomTools)
+				definitionRegistry.set(tool.definition.name, { definition: tool.definition, sourceInfo: tool.sourceInfo });
+			const snippets = new Map<string, string>();
+			const guidelines = new Map<string, string[]>();
+			for (const { definition } of definitionRegistry.values()) {
+				const snippet = this.deps.normalizePromptSnippet(definition.promptSnippet);
+				if (snippet) snippets.set(definition.name, snippet);
+				const lines = this.deps.normalizePromptGuidelines(definition.promptGuidelines);
+				if (lines.length) guidelines.set(definition.name, lines);
 			}
-		}
-
-		const persistentAutoActivated: string[] = [];
-		if (!allowedToolNames && options?.includeAllExtensionTools) {
-			for (const tool of wrappedExtensionTools) persistentAutoActivated.push(tool.name);
-		} else if (allowedToolNames || !options?.activeToolNames) {
-			for (const name of this._toolRegistry.keys()) {
-				if (allowedToolNames ? allowedToolNames.has(name) : !previousRegistryNames.has(name))
-					persistentAutoActivated.push(name);
-			}
-		}
-		for (const name of persistentAutoActivated) nextActiveToolNames.push(name);
-
-		// Under strict UAC, explicitly named profile tools activate from the registry; "*" stays grant-only.
-		const explicitAllowPatterns = [
-			...new Set(toolProfileFilters.flatMap((f) => f.allow).filter((pattern) => pattern !== "*")),
-		];
-		if (explicitAllowPatterns.length > 0) {
-			const boundPatterns = new Set<string>();
-			const historyCompanions = this.deps.standing.ownsHistory && !this.deps.getOrchestrationProfile?.();
-			for (const toolName of this._toolRegistry.keys()) {
-				if (!isAllowedTool(toolName)) continue;
-				const isRootMemoryCompanion = historyCompanions && (toolName === "zoom" || toolName === "date");
-				for (const pattern of explicitAllowPatterns) {
+			const getExecCtx = () => this._taskDirectories.executionContext;
+			const wrappedMemoryTools = wrapRegisteredTools(memoryTools, runner, getExecCtx);
+			const wrappedExtensionTools = wrapRegisteredTools(
+				allCustomTools.filter((t) => !memoryTools.includes(t)),
+				runner,
+				getExecCtx,
+			);
+			const wrappedBuiltInTools = wrapRegisteredTools(
+				Array.from(nextBaseToolDefinitions.values())
+					.filter((d) => isAllowedTool(d.name))
+					.map(baseSource),
+				runner,
+				getExecCtx,
+			);
+			const toolRegistry = new Map<string, AgentTool>();
+			const harnessTools = new Set<AgentTool>(
+				this.deps.getBaseToolsOverride() ? [] : [...wrappedBuiltInTools, ...wrappedMemoryTools],
+			);
+			for (const tool of [...wrappedBuiltInTools, ...wrappedMemoryTools, ...wrappedExtensionTools]) {
+				let bound = tool;
+				if (tool.name === "task_steps") bound = { ...tool, executionMode: "sequential" };
+				else if (!this.deps.getBaseToolsOverride()) {
+					const policy = getToolCapabilityPolicy(tool.name);
 					if (
-						matchesResourceProfilePattern(toolName, [pattern]) ||
-						(isRootMemoryCompanion && matchesResourceProfilePattern("memory", [pattern]))
-					) {
-						boundPatterns.add(pattern);
-					}
+						!policy ||
+						policy.enforcements.some((k) => k === "path-scope" || k === "process-launcher") ||
+						[SYSTEM_ONE_TOOL_NAME, "peer"].includes(tool.name)
+					)
+						bound = this._taskDirectories.bindTool(tool);
 				}
-				if (
-					matchesResourceProfilePattern(toolName, explicitAllowPatterns) ||
-					(isRootMemoryCompanion && matchesResourceProfilePattern("memory", explicitAllowPatterns))
-				) {
-					nextActiveToolNames.push(toolName);
-				}
+				let scoped = wrapToolWithCredentialExposureGuard(
+					bound,
+					this.deps.getCwd(),
+					this._credentialExposureBoundary,
+					this.commandEnvironment.credentialExposure,
+					harnessTools.has(tool),
+				);
+				for (const { envelope, guidance } of this._pathEnvelopes.scopes)
+					scoped = wrapToolWithEnvelopeScope(scoped, envelope, this.deps.getCwd(), guidance);
+				scoped = wrapToolWithSessionConfinement(scoped, this.sessionConfinement, this.deps.getCwd());
+				toolRegistry.set(
+					scoped.name,
+					wrapToolWithVerification(
+						scoped,
+						() => this.deps.getSystemOneController?.()?.verification,
+						() => this._taskDirectories.cwd,
+						{ nativeTool: harnessTools.has(tool) },
+					),
+				);
 			}
-			// An explicit grant that binds to NO registered tool is a silent no-op — typo'd
-			// name, or the owning extension is not granted/loaded. Surface it.
-			const unbound = explicitAllowPatterns.filter((pattern) => !boundPatterns.has(pattern));
-			this._unboundGrantOmissions = unbound.map((pattern) => ({
-				tool: pattern,
-				code: "extension-not-loaded",
-				owner: "tool profile filter",
-				detail: "the grant binds to no registered tool",
-			}));
-			this.deps.setUnboundToolGrantWarnings(
-				unbound.map(
-					(pattern) =>
-						`profile tool grant "${pattern}" binds to no registered tool (typo, or the owning extension is not granted/loaded)`,
-				),
-			);
-		} else {
-			this._unboundGrantOmissions = [];
-			this.deps.setUnboundToolGrantWarnings([]);
+			const requestedBase = options?.activeToolNames
+				? mapToolNamesForPlatform(options.activeToolNames)
+				: [...previousActiveToolNames];
+			const nextActiveToolNames = requestedBase.filter((name) => isAllowedTool(name));
+			if (this.deps.getSettingsManager().getEdgeSettings().mode === "yolo") {
+				for (const name of ["bash", "write", "edit", "delegate"])
+					if (toolRegistry.has(name) && isAllowedTool(name) && !nextActiveToolNames.includes(name))
+						nextActiveToolNames.push(name);
+			}
+			const persistentAutoActivated: string[] = [];
+			if (!allowedToolNames && options?.includeAllExtensionTools)
+				for (const tool of wrappedExtensionTools) persistentAutoActivated.push(tool.name);
+			else if (allowedToolNames || !options?.activeToolNames)
+				for (const name of toolRegistry.keys())
+					if (allowedToolNames ? allowedToolNames.has(name) : !previousRegistryNames.has(name))
+						persistentAutoActivated.push(name);
+			for (const name of persistentAutoActivated) nextActiveToolNames.push(name);
+			const explicitAllowPatterns = [
+				...new Set(toolProfileFilters.flatMap((f) => f.allow).filter((p) => p !== "*")),
+			];
+			let nextUnboundOmissions: ToolDecision[] = [];
+			let nextUnboundWarnings: string[] = [];
+			if (explicitAllowPatterns.length > 0) {
+				const boundPatterns = new Set<string>();
+				const historyCompanions = this.deps.standing.ownsHistory && !this.deps.getOrchestrationProfile?.();
+				const hit = (name: string, mem: boolean, pats: string[]) =>
+					matchesResourceProfilePattern(name, pats) || (mem && matchesResourceProfilePattern("memory", pats));
+				for (const toolName of toolRegistry.keys()) {
+					if (!isAllowedTool(toolName)) continue;
+					const mem = historyCompanions && (toolName === "zoom" || toolName === "date");
+					for (const p of explicitAllowPatterns) if (hit(toolName, mem, [p])) boundPatterns.add(p);
+					if (hit(toolName, mem, explicitAllowPatterns)) nextActiveToolNames.push(toolName);
+				}
+				const unbound = explicitAllowPatterns.filter((p) => !boundPatterns.has(p));
+				nextUnboundOmissions = unbound.map((tool) => ({
+					tool,
+					code: "extension-not-loaded",
+					owner: "tool profile filter",
+					detail: "the grant binds to no registered tool",
+				}));
+				nextUnboundWarnings = unbound.map(
+					(p) =>
+						`profile tool grant "${p}" binds to no registered tool (typo, or the owning extension is not granted/loaded)`,
+				);
+			}
+			this._baseToolDefinitions = nextBaseToolDefinitions;
+			this._backgroundLaneToolNames = nextBackgroundLaneToolNames;
+			this._toolDefinitions = definitionRegistry;
+			this._toolPromptSnippets = snippets;
+			this._toolPromptGuidelines = guidelines;
+			this._toolRegistry = toolRegistry;
+			this._unboundGrantOmissions = nextUnboundOmissions;
+			this.deps.setUnboundToolGrantWarnings(nextUnboundWarnings);
+			this.deps.setActiveToolsByName([...new Set(nextActiveToolNames)], assertCurrent);
+			this.deps.setRequestedActiveToolNames([...new Set([...requestedBase, ...persistentAutoActivated])]);
+		} catch (error) {
+			this._baseToolDefinitions = prev.baseDefs;
+			this._backgroundLaneToolNames = prev.laneNames;
+			this._toolDefinitions = prev.defs;
+			this._toolPromptSnippets = prev.snippets;
+			this._toolPromptGuidelines = prev.guidelines;
+			this._toolRegistry = prev.registry;
+			this._unboundGrantOmissions = prev.unbound;
+			this._capabilityOmissions = prev.cap;
+			this._accessOmissions.clear();
+			for (const [k, v] of prev.access) this._accessOmissions.set(k, v);
+			agent.state.tools = prev.tools;
+			agent.state.systemPrompt = prev.sysPrompt;
+			this.deps.setBaseSystemPrompt(prev.baseSysPrompt);
+			this.deps.setRequestedActiveToolNames(prev.requested);
+			this.deps.setUnboundToolGrantWarnings([...prev.warnings]);
+			throw error;
 		}
-
-		// artifact_retrieve companion auto-activation is enforced inside
-		// setActiveToolsByName() itself (not duplicated here), so every activation path --
-		// including the public, extension-exposed setActiveTools() -- gets the same
-		// guarantee, not just this settings/profile refresh flow.
-		this.deps.setActiveToolsByName([...new Set(nextActiveToolNames)], assertCurrent);
-		// setActiveToolsByName just stored the profile-filtered ACTIVE set as the request; restore
-		// the true pre-filter request (plus non-profile auto-activations) so an internal refresh can
-		// never permanently narrow it. Explicit profile grants are generation-local activations: if
-		// profile A names grep and profile B later grants "*", A must not pin grep into B's request.
-		this.deps.setRequestedActiveToolNames([...new Set([...requestedBase, ...persistentAutoActivated])]);
 	}
 
 	private _createReloadRuntimeSnapshot(): ReloadRuntimeSnapshot {
@@ -2298,7 +2285,7 @@ export class RuntimeBuilder {
 						if (!required) continue;
 						throw new Error(denial);
 					}
-					if (!loaded) await this._importExtension(extPath, writer);
+					if (!loaded) await this._importExtension(extPath, writer, undefined, "explicit");
 				}
 				// Replace previous extension providers before binding the new generation.
 				binding.setReloadProviderTransaction(reloadTx);
@@ -2532,7 +2519,9 @@ export class RuntimeBuilder {
 				const rebuild = this._extensionRebuildOptions(previousRunner, writer);
 				await binding.runLiveExtensionLoad(previousRunner, runtime, writer, {
 					importExtension: async () => {
-						const loaded = await this._importExtension(extensionPath, writer, metadata);
+						const authority: ExtensionImportAuthority =
+							action === "unload" || action === "deactivate" ? "explicit" : action;
+						const loaded = await this._importExtension(extensionPath, writer, metadata, authority);
 						if (action === "explicit" && !this._explicitLiveExtensionPaths.has(loaded.extension.path)) {
 							addedGrant = loaded.extension.path;
 							this._explicitLiveExtensionPaths.add(addedGrant);
@@ -2561,14 +2550,18 @@ export class RuntimeBuilder {
 		extensionPath: string,
 		writer: RuntimeMutationLease,
 		metadata?: PathMetadata,
+		authority: ExtensionImportAuthority = "explicit",
 	): Promise<{ extension: Extension; displaced: Extension[] }> {
 		const loader = this.deps.getResourceLoader();
 		const baseDir = this.deps.getCwd();
 		const meta: PathMetadata = metadata ?? { source: "local", scope: "temporary", origin: "top-level", baseDir };
-		const assertAdmitted = () => assertExtensionAdmitted(loader, extensionPath, meta.scope);
+		const assertAdmitted = () => {
+			assertExtensionAdmitted(loader, extensionPath, meta.scope);
+			this._assertExtensionLoadAllowed(extensionPath, authority, meta.baseDir ?? baseDir, meta.scope);
+		};
 		assertAdmitted();
 		const { extension, error, displaced } = await writer.runCandidateCallback(this.deps.getExtensionRunner(), () =>
-			loader.loadSingleExtension(extensionPath, { exact: true, metadata: meta, assertAdmitted }),
+			loader.loadSingleExtension(extensionPath, { exact: true, metadata: meta, authority, assertAdmitted }),
 		);
 		if (error || !extension) throw new Error(error || `Failed to load extension: ${extensionPath}`);
 		return { extension, displaced: displaced ?? [] };

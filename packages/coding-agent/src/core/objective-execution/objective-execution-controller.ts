@@ -65,6 +65,7 @@ import {
 	buildDeliveryBundle,
 	type DeliveryArtifact,
 	type DeliveryBundle,
+	DeliveryRecoveryReceiptStore,
 	type DeliverySideEffects,
 	type DeliveryTerminalStatus,
 	enrichDeliveryBundle,
@@ -320,7 +321,7 @@ export class ObjectiveExecutionController {
 	private readonly routeAcknowledgments = new WeakMap<ObjectiveRoute, RouteAcknowledgment>();
 	private readonly routeWaitAttempts = new WeakMap<ObjectiveRoute, readonly AttemptRuntimeState[]>();
 	private readonly completedVerificationRecoveries = new Map<string, string>();
-	private readonly deliveryRecoveryReceipts = new Map<string, DeliverySideEffects>();
+	private readonly deliveryRecoveryReceipts = new DeliveryRecoveryReceiptStore();
 	private readonly pendingResponsibilityChecks = new Map<string, PendingResponsibilityCheck>();
 	private responsibilityStoreUnreadable = false;
 	private cycleCounter = 0;
@@ -365,6 +366,9 @@ export class ObjectiveExecutionController {
 	}
 	getDeliveryRecoveryReceipt(objectiveId: string): DeliverySideEffects | undefined {
 		return this.deliveryRecoveryReceipts.get(objectiveId);
+	}
+	takeDeliveryRecoveryReceipt(objectiveId: string): DeliverySideEffects | undefined {
+		return this.deliveryRecoveryReceipts.take(objectiveId);
 	}
 	/** Explicit owner resumption grants another recovery attempt without resolving its findings. */
 	resetVerificationRecovery(objectiveId: string): void {
@@ -1546,7 +1550,7 @@ export class ObjectiveExecutionController {
 							expectedArtifactDigest: packageArtifact?.integrity,
 						});
 						const hasReceipt = deliveryHasRecordedReceipt(sideEffects);
-						if (hasReceipt) this.deliveryRecoveryReceipts.set(objectiveId, sideEffects);
+						if (hasReceipt) this.deliveryRecoveryReceipts.record(objectiveId, sideEffects);
 						let interrupted = false;
 						try {
 							this.assertExecutionCurrent(objectiveId, signal);

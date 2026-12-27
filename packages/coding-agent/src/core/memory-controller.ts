@@ -2591,10 +2591,18 @@ export class MemoryController {
 			this._pendingMemoryProviders.push(provider);
 		}
 	}
+	unregisterMemoryProvider(provider: MemoryProvider): void {
+		const index = this._pendingMemoryProviders.indexOf(provider);
+		if (index >= 0) this._pendingMemoryProviders.splice(index, 1);
+	}
 	registerContextMemoryProvider(provider: ContextMemoryProvider): void {
 		if (!this._pendingContextMemoryProviders.some((p) => p.id === provider.id)) {
 			this._pendingContextMemoryProviders.push(provider);
 		}
+	}
+	unregisterContextMemoryProvider(provider: ContextMemoryProvider): void {
+		const index = this._pendingContextMemoryProviders.indexOf(provider);
+		if (index >= 0) this._pendingContextMemoryProviders.splice(index, 1);
 	}
 	createReloadSnapshot(): MemoryControllerReloadSnapshot {
 		return {

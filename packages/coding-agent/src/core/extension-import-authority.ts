@@ -114,6 +114,31 @@ export function hasProfileExtensionImportAuthority(settingsManager: ExtensionImp
 	return settingsManager.getActiveResourceProfileNames().length > 0;
 }
 
+function uniquePathCandidates(resourcePath: string): string[] {
+	if (resourcePath.startsWith("<")) return [resourcePath];
+	const resolvedPath = resolve(resourcePath);
+	return [...new Set([resourcePath, resolvedPath, canonicalizePath(resolvedPath)])];
+}
+
+function mergeResourceBaseDirs(
+	candidatePath: string,
+	baseDir: string | readonly string[],
+	baseContext?: { readonly scope?: string; readonly cwd?: string; readonly agentDir?: string },
+): string | readonly string[] {
+	const merged = new Set<string>(
+		typeof baseDir === "string" ? (baseDir ? [resolve(baseDir)] : []) : baseDir.map((entry) => resolve(entry)),
+	);
+	for (const base of resolveResourceProfileBaseDirs(candidatePath, {
+		baseDir: typeof baseDir === "string" ? baseDir || undefined : undefined,
+		scope: baseContext?.scope,
+		cwd: baseContext?.cwd,
+		agentDir: baseContext?.agentDir,
+	})) {
+		merged.add(base);
+	}
+	return merged.size > 0 ? [...merged] : baseDir;
+}
+
 /** Single import-boundary policy shared by startup discovery, reconciliation, and live loading. */
 export function isExtensionPathAllowedForImport(
 	settingsManager: ExtensionImportAuthoritySettingsSource,
@@ -123,51 +148,51 @@ export function isExtensionPathAllowedForImport(
 	options?: ResourceProfileLookupOptions,
 	baseContext?: { readonly scope?: string; readonly cwd?: string; readonly agentDir?: string },
 ): boolean {
-	const canonicalDenied = () => {
-		if (extensionPath.startsWith("<")) return false;
-		const resolvedPath = resolve(extensionPath);
-		const canonicalPath = canonicalizePath(resolvedPath);
-		if (canonicalPath === resolvedPath) return false;
-		const canonicalBases = new Set<string>(
-			typeof baseDir === "string" ? (baseDir ? [resolve(baseDir)] : []) : baseDir.map((entry) => resolve(entry)),
-		);
-		for (const base of resolveResourceProfileBaseDirs(canonicalPath, {
-			baseDir: typeof baseDir === "string" ? baseDir || undefined : undefined,
-			scope: baseContext?.scope,
-			cwd: baseContext?.cwd,
-			agentDir: baseContext?.agentDir,
-		})) {
-			canonicalBases.add(base);
+	const basesFor = (candidatePath: string) => mergeResourceBaseDirs(candidatePath, baseDir, baseContext);
+	for (const candidate of uniquePathCandidates(extensionPath)) {
+		if (settingsManager.isResourceExplicitlyDisabled("extensions", candidate, basesFor(candidate), options)) {
+			return false;
 		}
-		return settingsManager.isResourceExplicitlyDisabled(
-			"extensions",
-			canonicalPath,
-			canonicalBases.size > 0 ? [...canonicalBases] : baseDir,
-			options,
-		);
-	};
-	if (authority === "default-on") {
-		return (
-			!settingsManager.isResourceExplicitlyDisabled("extensions", extensionPath, baseDir, options) &&
-			!canonicalDenied()
-		);
 	}
+	if (authority === "default-on") return true;
 	if (authority === "profile" && !hasProfileExtensionImportAuthority(settingsManager)) return false;
-	return (
-		settingsManager.isResourceAllowedByProfile("extensions", extensionPath, baseDir, options) && !canonicalDenied()
-	);
+	return settingsManager.isResourceAllowedByProfile("extensions", extensionPath, basesFor(extensionPath), options);
+}
+
+export function getExtensionImportPolicyDenial(
+	settings: ExtensionImportAuthoritySettingsSource,
+	extensionPath: string,
+	authority: ExtensionImportAuthority,
+	baseDir: string | readonly string[] = "",
+	baseContext?: { readonly scope?: string; readonly cwd?: string; readonly agentDir?: string },
+): string | undefined {
+	return isExtensionPathAllowedForImport(settings, extensionPath, authority, baseDir, undefined, baseContext)
+		? undefined
+		: `Cannot load extension outside the active resource profile: ${extensionPath}`;
+}
+
+export function isResourcePathAllowedWithCanonical(
+	settings: ExtensionImportAuthoritySettingsSource,
+	kind: ResourceProfileKind,
+	resourcePath: string,
+	baseDir: string | readonly string[] = "",
+	baseContext?: { readonly scope?: string; readonly cwd?: string; readonly agentDir?: string },
+	options?: ResourceProfileLookupOptions,
+): boolean {
+	const basesFor = (candidatePath: string) => mergeResourceBaseDirs(candidatePath, baseDir, baseContext);
+	for (const candidate of uniquePathCandidates(resourcePath)) {
+		if (settings.isResourceExplicitlyDisabled(kind, candidate, basesFor(candidate), options)) return false;
+	}
+	return settings.isResourceAllowedByProfile(kind, resourcePath, basesFor(resourcePath), options);
 }
 
 export function denialForPathAndCanonical(
 	extensionPath: string,
 	check: (candidatePath: string) => string | undefined,
 ): string | undefined {
-	const denial = check(extensionPath);
-	if (denial !== undefined) return denial;
-	if (!extensionPath.startsWith("<")) {
-		const resolvedPath = resolve(extensionPath);
-		const canonicalPath = canonicalizePath(resolvedPath);
-		if (canonicalPath !== resolvedPath) return check(canonicalPath);
+	for (const candidatePath of uniquePathCandidates(extensionPath)) {
+		const denial = check(candidatePath);
+		if (denial !== undefined) return denial;
 	}
 	return undefined;
 }
