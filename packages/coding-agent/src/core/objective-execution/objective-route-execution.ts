@@ -31,6 +31,12 @@ import {
 } from "./objective-route-policy.ts";
 import { artifactUriToPath } from "./session-objective-runtime.ts";
 
+export interface PendingResponsibilityCheck {
+	readonly taskId: string;
+	readonly responsibility: ResponsibilityStatement;
+	readonly preAttemptIds: ReadonlySet<string>;
+}
+
 interface RouteExecutionPorts {
 	deps: Pick<
 		ObjectiveExecutionControllerDeps,
@@ -43,10 +49,82 @@ interface RouteExecutionPorts {
 		| "runtime"
 	>;
 	cycle: number;
+	pendingResponsibilityChecks?: Map<string, PendingResponsibilityCheck>;
 	assertCurrent(): void;
 	noteExecutor(executor: string): Promise<void>;
 	noteBinding(taskId: string, binding: ExpertBinding): void;
 	refuse(reasonCodes: readonly string[]): Promise<ObjectiveTerminalResult>;
+}
+
+export function collectNewlySettledAttempts(
+	snapshot: TaskRuntimeProjection,
+	objectiveId: string,
+	preAttemptIds: ReadonlySet<string>,
+): AttemptRuntimeState[] {
+	return Object.entries(snapshot.attempts)
+		.filter(
+			([id, attempt]) =>
+				!preAttemptIds.has(id) &&
+				terminalAttemptStatus(attempt.status) &&
+				attempt.result?.objectiveId === objectiveId,
+		)
+		.map(([, attempt]) => attempt);
+}
+
+/** FC-041: Post-mutation responsibility guard on settled objective-matching attempts only. */
+export async function runPostMutationGuard(
+	ports: Pick<RouteExecutionPorts, "deps">,
+	input: {
+		readonly objectiveId: string;
+		readonly taskId: string;
+		readonly responsibility: ResponsibilityStatement;
+		readonly attempts: readonly AttemptRuntimeState[];
+		readonly signal?: AbortSignal;
+	},
+): Promise<void> {
+	const controller = ports.deps.responsibilityController;
+	if (!controller) return;
+	const rootReal = ports.deps.repoRoot ? canonicalizePath(resolvePath(ports.deps.repoRoot)) : undefined;
+	const filePaths = new Set<string>();
+	for (const attempt of input.attempts) {
+		if (!terminalAttemptStatus(attempt.status)) continue;
+		const result = attempt.result;
+		if (!result || result.objectiveId !== input.objectiveId) continue;
+		for (const artifact of result.artifacts) {
+			if (artifact.kind !== "file") continue;
+			const resolvedPath = artifactUriToPath(artifact.uri);
+			if (!resolvedPath) continue;
+			if (rootReal) {
+				try {
+					const abs = canonicalizePath(resolvePath(resolvedPath, rootReal));
+					if (!pathContains(rootReal, abs)) continue;
+					filePaths.add(abs);
+				} catch {}
+			} else {
+				filePaths.add(resolvedPath);
+			}
+		}
+	}
+	const changedFiles = filePaths.size > 0 ? [...filePaths] : [input.responsibility.targetLocation];
+	for (const mutatedFile of changedFiles) {
+		const postVerdict = await controller.postMutation({
+			objectiveId: input.objectiveId,
+			taskId: input.taskId,
+			responsibility: input.responsibility,
+			mutatedFile,
+			signal: input.signal,
+		});
+		if (postVerdict.unintentionalDuplicate) {
+			if (ports.deps.runtime.ensureRepairTasks) {
+				const repairs = completionFailuresToRepairWork(
+					[{ gate_id: "duplicate_responsibility_detected" }],
+					input.objectiveId,
+				);
+				await ports.deps.runtime.ensureRepairTasks(input.objectiveId, repairs);
+			}
+			throw new Error(`Semantic duplicate responsibility detected in ${mutatedFile} (FC-041)`);
+		}
+	}
 }
 
 /** Preserve an admitted execution even if the executor later rejects or the caller loses custody. */
@@ -315,6 +393,7 @@ export async function dispatchObjectiveRoute(
 	}
 	const binding = reservation?.primary;
 	let responsibilityStatement: ResponsibilityStatement | undefined;
+	const preAttemptIds = new Set(Object.keys(runtime.attempts));
 	const admission = await executeObjectiveWorker(
 		async (admit) => {
 			ports.assertCurrent();
@@ -355,48 +434,24 @@ export async function dispatchObjectiveRoute(
 
 	// FC-041: Post-mutation responsibility guard before task acceptance
 	if (route.route === "implement" && ports.deps.responsibilityController && responsibilityStatement) {
-		const rootReal = ports.deps.repoRoot ? canonicalizePath(resolvePath(ports.deps.repoRoot)) : undefined;
-		const task = runtime.tasks[taskId];
-		const filePaths = new Set<string>();
-		for (const attemptId of task?.attemptIds ?? []) {
-			const attempt = runtime.attempts[attemptId];
-			if (!attempt || !terminalAttemptStatus(attempt.status)) continue;
-			const result = attempt.result;
-			if (!result || result.objectiveId !== objectiveId) continue;
-			for (const artifact of result.artifacts) {
-				if (artifact.kind !== "file") continue;
-				const resolvedPath = artifactUriToPath(artifact.uri);
-				if (!resolvedPath) continue;
-				if (rootReal) {
-					try {
-						const abs = canonicalizePath(resolvePath(resolvedPath, rootReal));
-						if (!pathContains(rootReal, abs)) continue;
-						filePaths.add(abs);
-					} catch {}
-				} else {
-					filePaths.add(resolvedPath);
-				}
-			}
-		}
-		const changedFiles = filePaths.size > 0 ? [...filePaths] : [responsibilityStatement.targetLocation];
-		for (const mutatedFile of changedFiles) {
-			const postVerdict = await ports.deps.responsibilityController.postMutation({
+		const afterDispatch = await ports.deps.runtime.reconcileObjective(objectiveId);
+		ports.assertCurrent();
+		const settled = collectNewlySettledAttempts(afterDispatch, objectiveId, preAttemptIds);
+		if (settled.length > 0) {
+			ports.pendingResponsibilityChecks?.delete(objectiveId);
+			await runPostMutationGuard(ports, {
 				objectiveId,
 				taskId,
 				responsibility: responsibilityStatement,
-				mutatedFile,
+				attempts: settled,
 				signal,
 			});
-			if (postVerdict.unintentionalDuplicate) {
-				if (ports.deps.runtime.ensureRepairTasks) {
-					const repairs = completionFailuresToRepairWork(
-						[{ gate_id: "duplicate_responsibility_detected" }],
-						objectiveId,
-					);
-					await ports.deps.runtime.ensureRepairTasks(objectiveId, repairs);
-				}
-				throw new Error(`Semantic duplicate responsibility detected in ${mutatedFile} (FC-041)`);
-			}
+		} else {
+			ports.pendingResponsibilityChecks?.set(objectiveId, {
+				taskId,
+				responsibility: responsibilityStatement,
+				preAttemptIds,
+			});
 		}
 	}
 	return undefined;

@@ -24,15 +24,18 @@ import {
 const createRuntime: CreateAgentSessionRuntimeFactory = async ({ cwd, agentDir, sessionStartEvent }) => {
 	const services = await createAgentSessionServices({ cwd, agentDir });
 	return prepareAgentSessionRuntime({
-		activate: async (sessionManager) => ({
-			...(await createAgentSessionFromServices({
+		activate: async (sessionManager) => {
+			const activated = await createAgentSessionFromServices({
 				services,
 				sessionManager,
 				sessionStartEvent,
-			})),
-			services,
-			diagnostics: services.diagnostics,
-		}),
+			});
+			return {
+				...activated,
+				services,
+				diagnostics: [...services.diagnostics, ...(activated.diagnostics ?? [])],
+			};
+		},
 		dispose: () => services.resourceLoader.dispose?.(),
 	});
 };

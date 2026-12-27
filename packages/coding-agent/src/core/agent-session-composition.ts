@@ -624,10 +624,25 @@ export function attachSessionAdaptiveRuntime(
 						s.repositoryRoot !== "unknown" &&
 						s.changedPaths.some((p) => !existsSync(resolve(s.repositoryRoot, p))),
 				);
-				const scopesToExpand = [...expandable, ...exactDeletionScopes];
+				const recoverableDiagnosticScopes = observed.filter(
+					(s) =>
+						Boolean(s.diagnostic) &&
+						s.diagnostic !== "process_tree_untracked" &&
+						!s.pendingObservationIds?.length &&
+						Boolean(s.baseline) &&
+						s.repositoryRoot !== "unknown",
+				);
+				const scopesToExpand = [
+					...new Set([...expandable, ...exactDeletionScopes, ...recoverableDiagnosticScopes]),
+				];
+				const scopesForDiff = scopesToExpand.map((s) => {
+					if (!recoverableDiagnosticScopes.includes(s)) return s;
+					const { diagnostic: _diagnostic, ...rest } = s;
+					return { ...rest, observedMutation: true as const, pathScope: "repository" as const };
+				});
 				let diff: Awaited<ReturnType<typeof readGoalWorkDiff>> | undefined;
-				if (scopesToExpand.length > 0) {
-					diff = await readGoalWorkDiff(scopesToExpand, { signal });
+				if (scopesForDiff.length > 0) {
+					diff = await readGoalWorkDiff(scopesForDiff, { signal });
 					if (diff) {
 						for (const f of diff.statusFiles ?? [...diff.files, ...diff.untracked])
 							paths.push(translateObservedPath(deps.cwd, deps.cwd, f));
@@ -653,13 +668,18 @@ export function attachSessionAdaptiveRuntime(
 				const hasDriftWithoutExpansion = blockReason === "ownership_drift" && !expandedComplete;
 				const unexpandedShellBlock =
 					blockReason === "shell_mutation_unattributed" && !hasKnownObservedPaths && !expandedComplete;
-				const scopeIncomplete = observed.some(
-					(s) =>
-						Boolean(s.diagnostic) ||
+				const scopeIncomplete = observed.some((s) => {
+					const recovered =
+						expandedComplete &&
+						recoverableDiagnosticScopes.includes(s) &&
+						s.diagnostic !== "process_tree_untracked";
+					return (
+						(Boolean(s.diagnostic) && !recovered) ||
 						Boolean(s.pendingObservationIds?.length) ||
 						(s.pathScope === "repository" && !s.baseline) ||
-						(s.observedMutation === true && s.changedPaths.length === 0 && !expandable.includes(s)),
-				);
+						(s.observedMutation === true && s.changedPaths.length === 0 && !expandable.includes(s) && !recovered)
+					);
+				});
 				const incomplete =
 					scopeIncomplete ||
 					Boolean(diff?.diagnostic) ||

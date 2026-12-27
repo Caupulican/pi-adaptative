@@ -6,6 +6,7 @@ import { classifyOutwardEdgeOperations, collectEdgeGrants, EDGE_CLASSES } from "
 import { LocalTestPermission, localTestInstruction } from "../src/core/autonomy/local-test-permission.ts";
 import {
 	classifyTier1BoundaryOperations,
+	createSessionBoundaryGates,
 	enforceRepoTierBoundary,
 	readGitRemoteUrls,
 	resolveRepoTier,
@@ -235,6 +236,41 @@ describe("repo-tier two-tier approval policy", () => {
 			{ repoTier: "personal" },
 		]);
 		expect(resolved.repoTier).toBe("client");
+	});
+
+	it("constructs createSessionBoundaryGates lazily before cwd is initialized", () => {
+		const cwd = join(homedir(), "projects/demo");
+		const agentDir = join(tmpdir(), "pi-lazy-agent-dir");
+		const manager = SessionManager.inMemory(ownerSessionStorageRoots(cwd));
+		let currentCwd = undefined as unknown as string;
+		const permission = new LocalTestPermission({
+			getSessionManager: () => manager,
+			getCwd: () => currentCwd,
+			isDisposed: () => false,
+			getTestTask: () => "task-1",
+			getCurrentSubmissionEpoch: () => 1,
+			getForegroundRun: () => ({ turnOrigin: { live: () => undefined } }),
+			isProactiveAngleActive: () => false,
+		});
+		const gates = createSessionBoundaryGates(
+			{
+				getCwd: () => currentCwd,
+				getAgentDir: () => agentDir,
+				getSettingsManager: () => ({ getEdgeSettings: () => ({ repoTier: "client" }) }),
+				getOwnerRulePolicies: () => [],
+				getSessionManager: () => manager,
+			},
+			permission,
+		);
+		expect("getCwd" in gates.edgeDeps).toBe(false);
+		currentCwd = cwd;
+		expect(() => gates.edgeDeps.getProtectedWritePaths()).not.toThrow();
+		expect(
+			gates.checkWorkerBoundary("bash", { command: "git push origin main" }, cwd, () => [], {
+				origin: undefined,
+				receipt: undefined,
+			})?.block,
+		).toBe(true);
 	});
 });
 
@@ -1050,6 +1086,16 @@ describe("repo-tier base-directory rules and owner grants", () => {
 				classify(tmpFindCmd, repoCwd).map((op) => op.class),
 				tmpFindCmd,
 			).toContain("destructive.fs");
+			for (const cdpathCmd of [
+				`CDPATH=${extHost.replace(/\\/g, "/")} cd sub && rm foo`,
+				`printf -v CDPATH %s ${extHost.replace(/\\/g, "/")} && cd sub && rm foo`,
+				`if true; then CDPATH=${extHost.replace(/\\/g, "/")}; fi; cd sub && rm foo`,
+			]) {
+				expect(
+					classify(cdpathCmd, repoCwd).map((op) => op.class),
+					cdpathCmd,
+				).toContain("destructive.fs");
+			}
 			if (trySymlink(extSub, repoLink, "dir")) {
 				for (const linkCmd of [
 					`rm ${repoLink.replace(/\\/g, "/")}/foo`,
@@ -1058,7 +1104,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 					`cd -P ${repoLink.replace(/\\/g, "/")} && cd -P .. && rm foo`,
 					`cd -L -P ${repoLink.replace(/\\/g, "/")}/.. && rm foo`,
 					`set -P && cd ${repoLink.replace(/\\/g, "/")}/.. && rm foo`,
-					`CDPATH=${extSub.replace(/\\/g, "/")} cd sub && rm foo`,
+					`if true; then set -P; fi; cd ${repoLink.replace(/\\/g, "/")}/.. && rm foo`,
 					`find -L ${repoLink.replace(/\\/g, "/")} -delete`,
 					`find ${repoLink.replace(/\\/g, "/")}/ -delete`,
 				]) {
@@ -1069,6 +1115,9 @@ describe("repo-tier base-directory rules and owner grants", () => {
 				}
 				expect(classify(`cd -P -L ${repoLink.replace(/\\/g, "/")}/.. && rm foo`, repoCwd)).toEqual([]);
 				expect(classify(`set -P && cd -L ${repoLink.replace(/\\/g, "/")}/.. && rm foo`, repoCwd)).toEqual([]);
+				expect(
+					classify(`if true; then set -P; fi; cd -L ${repoLink.replace(/\\/g, "/")}/.. && rm foo`, repoCwd),
+				).toEqual([]);
 				expect(classify(`set -P && set +P && cd ${repoLink.replace(/\\/g, "/")}/.. && rm foo`, repoCwd)).toEqual(
 					[],
 				);
@@ -1125,6 +1174,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"git commit -- -n",
 			"git --config-env=alias.c=EV status",
 			"git -c alias.a=status -c 'alias.status=!git commit' a -n",
+			"git -c alias.a=check-ref-format -c 'alias.check-ref-format=!git commit' a -n",
 			"env -S 'git commit -m \"hello\\_world\"'",
 			"env -S \"git status -s 'a\\\\\\\\b'\"",
 			`env -S 'git status '\\''a\\\\b'\\'''`,

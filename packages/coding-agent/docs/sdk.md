@@ -540,27 +540,24 @@ Use a `ResourceLoader` to override the system prompt. `DefaultResourceLoader` re
 import {
   createAgentSession,
   createAgentSessionServices,
-  DefaultResourceLoader,
   getAgentDir,
 } from "@caupulican/pi-adaptative";
 
 const cwd = process.cwd();
 const agentDir = getAgentDir();
-const { settingsManager } = await createAgentSessionServices({ cwd, agentDir });
-
-const loader = new DefaultResourceLoader({
+const services = await createAgentSessionServices({
   cwd,
   agentDir,
-  settingsManager,
-  systemPromptOverride: () => "You are a helpful assistant.",
+  resourceLoaderOptions: {
+    systemPromptOverride: () => "You are a helpful assistant.",
+  },
 });
-await loader.reload();
 
 const { session } = await createAgentSession({
   cwd,
   agentDir,
-  settingsManager,
-  resourceLoader: loader,
+  settingsManager: services.settingsManager,
+  resourceLoader: services.resourceLoader,
 });
 ```
 
@@ -664,34 +661,31 @@ Extensions are loaded by the `ResourceLoader`. `DefaultResourceLoader` discovers
 import {
   createAgentSession,
   createAgentSessionServices,
-  DefaultResourceLoader,
   getAgentDir,
 } from "@caupulican/pi-adaptative";
 
 const cwd = process.cwd();
 const agentDir = getAgentDir();
-const { settingsManager } = await createAgentSessionServices({ cwd, agentDir });
-
-const loader = new DefaultResourceLoader({
+const services = await createAgentSessionServices({
   cwd,
   agentDir,
-  settingsManager,
-  additionalExtensionPaths: ["/path/to/my-extension.ts"],
-  extensionFactories: [
-    (pi) => {
-      pi.on("agent_start", () => {
-        console.log("[Inline Extension] Agent starting");
-      });
-    },
-  ],
+  resourceLoaderOptions: {
+    additionalExtensionPaths: ["/path/to/my-extension.ts"],
+    extensionFactories: [
+      (pi) => {
+        pi.on("agent_start", () => {
+          console.log("[Inline Extension] Agent starting");
+        });
+      },
+    ],
+  },
 });
-await loader.reload();
 
 const { session } = await createAgentSession({
   cwd,
   agentDir,
-  settingsManager,
-  resourceLoader: loader,
+  settingsManager: services.settingsManager,
+  resourceLoader: services.resourceLoader,
 });
 ```
 
@@ -703,21 +697,17 @@ Extensions can register tools, subscribe to events, add commands, and more. See 
 import {
   createAgentSessionServices,
   createEventBus,
-  DefaultResourceLoader,
   getAgentDir,
 } from "@caupulican/pi-adaptative";
 
 const cwd = process.cwd();
 const agentDir = getAgentDir();
-const { settingsManager } = await createAgentSessionServices({ cwd, agentDir });
 const eventBus = createEventBus();
-const loader = new DefaultResourceLoader({
+const services = await createAgentSessionServices({
   cwd,
   agentDir,
-  settingsManager,
-  eventBus,
+  resourceLoaderOptions: { eventBus },
 });
-await loader.reload();
 
 eventBus.on("my-extension:status", (data) => console.log(data));
 ```
@@ -792,32 +782,29 @@ Already-materialized caller data remains distinct: literal `systemPrompt`/`appen
 import {
   createAgentSession,
   createAgentSessionServices,
-  DefaultResourceLoader,
   getAgentDir,
 } from "@caupulican/pi-adaptative";
 
 const cwd = process.cwd();
 const agentDir = getAgentDir();
-const { settingsManager } = await createAgentSessionServices({ cwd, agentDir });
-
-const loader = new DefaultResourceLoader({
+const services = await createAgentSessionServices({
   cwd,
   agentDir,
-  settingsManager,
-  agentsFilesOverride: (current) => ({
-    agentsFiles: [
-      ...current.agentsFiles,
-      { path: "/virtual/AGENTS.md", content: "Virtual project instructions" },
-    ],
-  }),
+  resourceLoaderOptions: {
+    agentsFilesOverride: (current) => ({
+      agentsFiles: [
+        ...current.agentsFiles,
+        { path: "/virtual/AGENTS.md", content: "Virtual project instructions" },
+      ],
+    }),
+  },
 });
-await loader.reload();
 
 const { session } = await createAgentSession({
   cwd,
   agentDir,
-  settingsManager,
-  resourceLoader: loader,
+  settingsManager: services.settingsManager,
+  resourceLoader: services.resourceLoader,
 });
 ```
 

@@ -361,7 +361,7 @@ const REBUILDABLE_CACHE_RE = /^(?:__pycache__|\.(?:pytest_cache|mypy_cache|ruff_
 const SHELL_VAR_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
 const SHELL_VAR_REF_RE = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))/g;
 const MAX_SHELL_COMPOUND_DEPTH = 6;
-const UNRESOLVED_SHELL_VALUE = "$__unresolved__";
+const [UNRESOLVED_SHELL_VALUE, UNKNOWN_VAR] = ["$__unresolved__", "\0unknown"];
 function expandShellVars(raw: string, vars: ReadonlyMap<string, string>, depth = 0): string {
 	if (depth > 4) return raw;
 	return raw.replace(SHELL_VAR_REF_RE, (full, braced?: string, fallback?: string, plain?: string) => {
@@ -596,7 +596,7 @@ function classifyShellArgv(
 	}
 	return ops;
 }
-type ShellWalkState = { cwd: string; readonly vars: Map<string, string>; physical?: boolean };
+type ShellWalkState = { cwd: string; readonly vars: Map<string, string>; physical?: boolean | "unknown" };
 function applyShellAssignment(
 	name: string,
 	rawValue: string,
@@ -605,7 +605,8 @@ function applyShellAssignment(
 	touched?: Set<string>,
 ): void {
 	touched?.add(name);
-	const unresolved = () => state.vars.set(name, name === "TMPDIR" ? "" : UNRESOLVED_SHELL_VALUE);
+	const unresolved = () =>
+		state.vars.set(name, name === "TMPDIR" ? "" : name === "CDPATH" ? UNKNOWN_VAR : UNRESOLVED_SHELL_VALUE);
 	if (/\$\(|`/.test(rawValue)) {
 		const resolved = resolveMktempTarget(rawValue, state.cwd, state.vars, scratchDirs);
 		if (resolved) state.vars.set(name, resolved);
@@ -671,7 +672,7 @@ function resolveCdTarget(curCwd: string, raw: string, vars: ReadonlyMap<string, 
 		? UNKNOWN_CWD
 		: nodePath.resolve(curCwd === UNKNOWN_CWD ? "/" : curCwd, rawTarget);
 }
-function applySetOptions(seg: readonly string[], state: { physical?: boolean }): boolean {
+function applySetOptions(seg: readonly string[], state: { physical?: boolean | "unknown" }): boolean {
 	if (commandBasename(seg[0]!) !== "set") return false;
 	for (let j = 1; j < seg.length; j++) {
 		const a = seg[j]!;
@@ -691,7 +692,7 @@ function applyDirectoryChange(
 	seg: readonly string[],
 	curCwd: string,
 	vars: ReadonlyMap<string, string>,
-	defaultPhysical = false,
+	defaultPhysical: boolean | "unknown" = false,
 ) {
 	const cmd = commandBasename(seg[0]!);
 	if (cmd === "popd") return UNKNOWN_CWD;
@@ -710,8 +711,9 @@ function applyDirectoryChange(
 	const raw = j === seg.length ? (vars.has("HOME") ? vars.get("HOME") || "$UNSET_HOME" : homedir()) : seg[j]!;
 	const cdpath =
 		cmd === "pushd" || j === seg.length ? "" : vars.has("CDPATH") ? vars.get("CDPATH") : process.env.CDPATH;
-	if (cdpath && !/^(?:[\\/]|~(?:[\\/]|$)|\.\.?(?:[\\/]|$)|[a-zA-Z]:)/.test(raw)) return UNKNOWN_CWD;
-	return resolveCdTarget(curCwd, raw, vars, physical);
+	if ((cdpath === UNKNOWN_VAR || cdpath) && !/^(?:[\\/]|~(?:[\\/]|$)|\.\.?(?:[\\/]|$)|[a-zA-Z]:)/.test(raw))
+		return UNKNOWN_CWD;
+	return physical === "unknown" ? UNKNOWN_CWD : resolveCdTarget(curCwd, raw, vars, physical);
 }
 function resolveEnvDir(curCwd: string, raw: string | undefined, vars: ReadonlyMap<string, string>): string {
 	const exp = raw ? expandShellVars(raw, vars) : "";
@@ -943,14 +945,11 @@ function classifyPosixCommand(
 	const tokens = tokenizeShellCommand(stripped.text, "posix", { compound: true });
 	if (!tokens) return undefined;
 	const ops: EdgeOperation[] = [];
+	const clone = (c: ShellWalkState): ShellWalkState => ({ cwd: c.cwd, vars: new Map(c.vars), physical: c.physical });
 	const inspectToken = (token: ShellToken | undefined, localState: ShellWalkState): void => {
 		if (!token?.expansions?.length) return;
 		for (const script of extractNestedExpansionScripts(token.expansions).scripts) {
-			const ns: ShellWalkState = {
-				cwd: localState.cwd,
-				vars: new Map(localState.vars),
-				physical: localState.physical,
-			};
+			const ns = clone(localState);
 			const nestedOps = classifyPosixCommand(script, ns, scopeCwd, repoTier, scratchDirs, depth + 1);
 			if (nestedOps) ops.push(...nestedOps);
 			else {
@@ -976,7 +975,8 @@ function classifyPosixCommand(
 		for (const [k, v] of prefix) applyShellAssignment(k, v, { cwd: targetState.cwd, vars: cmdVars }, scratchDirs);
 		const cmdName = commandBasename(seg[0]!);
 		const drop = (name: string) => {
-			if (name === "TMPDIR" || name === "CDPATH") targetState.vars.set(name, "");
+			if (name === "TMPDIR" || (name === "CDPATH" && cmdName === "unset")) targetState.vars.set(name, "");
+			else if (name === "CDPATH") targetState.vars.set(name, UNKNOWN_VAR);
 			else targetState.vars.delete(name);
 			touched?.add(name);
 		};
@@ -996,7 +996,7 @@ function classifyPosixCommand(
 					const m = SHELL_VAR_ASSIGN_RE.exec(a);
 					if (m && allowUnset) applyShellAssignment(m[1]!, m[2]!, targetState, scratchDirs, touched);
 					else if (m || /^[A-Za-z_]\w*\+=/u.test(a)) drop(a.replace(/\+?=.*/su, ""));
-					else if (redecl && /^[A-Za-z_]\w*$/u.test(a)) drop(a);
+					else if ((redecl || (cmdName === "export" && a === "CDPATH")) && /^[A-Za-z_]\w*$/u.test(a)) drop(a);
 				} else drop(a.replace(/\[.*$/u, ""));
 			}
 			return;
@@ -1011,11 +1011,10 @@ function classifyPosixCommand(
 		for (const token of tokens) inspectToken(token, state);
 		const lexed = lexShellCommand(cmd);
 		if (!lexed.ok) return ops.length > 0 ? ops : undefined;
-		const fb: ShellWalkState = { cwd: state.cwd, vars: new Map(state.vars), physical: state.physical };
+		const fb = clone(state);
 		for (const rawSeg of lexed.segments) handleSimple(rawSeg, fb, undefined, false);
 		return ops;
 	}
-	const clone = (c: ShellWalkState): ShellWalkState => ({ cwd: c.cwd, vars: new Map(c.vars), physical: c.physical });
 	const walkNodes = (nodes: readonly ShellCompoundNode[], cur: ShellWalkState, touched?: Set<string>): void => {
 		for (const node of nodes) {
 			for (const redir of node.redirections) inspectToken(redir.target, cur);
@@ -1033,10 +1032,15 @@ function classifyPosixCommand(
 				walkNodes(node.body, iso ? clone(cur) : cur, iso ? undefined : touched);
 			} else if (node.kind === "if" || node.kind === "case" || node.kind === "loop") {
 				const branchTouched = new Set<string>(node.kind === "loop" && node.variable ? [node.variable.value] : []);
-				for (const list of node.kind === "loop" ? [node.condition, node.body] : node.lists)
-					walkNodes(list, clone(cur), branchTouched);
+				const beforePhysical = cur.physical;
+				for (const list of node.kind === "loop" ? [node.condition, node.body] : node.lists) {
+					const branchState = clone(cur);
+					walkNodes(list, branchState, branchTouched);
+					if (branchState.physical !== beforePhysical) cur.physical = "unknown";
+				}
 				for (const name of branchTouched) {
-					cur.vars.delete(name);
+					if (name === "CDPATH") cur.vars.set(name, UNKNOWN_VAR);
+					else cur.vars.delete(name);
 					touched?.add(name);
 				}
 			}
@@ -1163,21 +1167,19 @@ export function createSessionBoundaryGates(
 	},
 	localTests: LocalTestPermission,
 ) {
-	const resolveTier = (cwd = deps.getCwd()): RepoTier | undefined =>
-		resolveRepoTier({
-			cwd,
-			agentDir: deps.getAgentDir(),
-			explicitTier: deps.getSettingsManager().getEdgeSettings().repoTier,
-		});
-	const edgeFor = (cwd = deps.getCwd()) => ({
-		getRepoTier: () => resolveTier(cwd),
+	const { getAgentDir, getCwd, getSessionManager, getSettingsManager } = deps;
+	const tier = (cwd: string) =>
+		resolveRepoTier({ cwd, agentDir: getAgentDir(), explicitTier: getSettingsManager().getEdgeSettings().repoTier });
+	const prot = (cwd: string) => thirdPartyProtectedWritePaths(cwd, getAgentDir(), getSessionManager());
+	const edgeFor = (cwd: string) => ({
+		getRepoTier: () => tier(cwd),
 		getCwd: () => cwd,
-		getAgentDir: deps.getAgentDir,
-		getProtectedWritePaths: () => thirdPartyProtectedWritePaths(cwd, deps.getAgentDir(), deps.getSessionManager()),
+		getAgentDir,
+		getProtectedWritePaths: () => prot(cwd),
 	});
 	const checkLocalTestExecution = createLocalTestExecutionChecker(deps, localTests);
 	return {
-		edgeDeps: edgeFor(),
+		edgeDeps: { getRepoTier: () => tier(getCwd()), getAgentDir, getProtectedWritePaths: () => prot(getCwd()) },
 		checkLocalTestExecution,
 		checkWorkerBoundary: (
 			toolName: string,

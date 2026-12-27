@@ -202,9 +202,7 @@ export {
 
 /** What a bot-and-team update touched: `"all"` for a store change, otherwise the agents whose lane state changed. */
 export type BotTeamChange = "all" | readonly string[];
-
 export type { PersistentBotLiveState, PersistentBotView } from "./persistent-bot-view-state.ts";
-
 export interface PersistentBotRecord {
 	readonly agentId: string;
 	readonly displayName: string;
@@ -240,7 +238,6 @@ export interface PersistentBotRecord {
 	/** The latest notice the bot's own session raised for the owner (`bots/bot-notices.ts`); never in a prompt. */
 	readonly lastNotice?: BotNoticeMark;
 }
-
 export interface UpsertPersistentBotInput {
 	readonly agentId: string;
 	readonly displayName?: string;
@@ -264,7 +261,6 @@ export interface UpsertPersistentBotInput {
 	readonly lastMessageAt?: number;
 	readonly lastReadAt?: number;
 }
-
 export type { BotOperatorMessageDispatchResult } from "../bots/bot-operator-message-options.ts";
 export type {
 	PersistentTeamMemberDelivery,
@@ -275,7 +271,6 @@ export type {
 } from "./team-roster.ts";
 
 const MAX_TEAM_MESSAGES_PER_TEAM = 200;
-
 /**
  * The stored form of a bot soul. The text becomes standing instructions in every worker generation of the bot, so it
  * is screened when written: a flagged soul is refused with the findings. It has no size limit here; admission checks
@@ -286,7 +281,6 @@ export function normalizeBotSoul(text: string): string {
 	if (!checked.ok) throw new Error(`Bot soul rejected: ${checked.reason}.`);
 	return checked.soul ?? "";
 }
-
 export class PersistentBotTeamStore {
 	private readonly agentDir: string;
 	private readonly filePath: string;
@@ -323,7 +317,6 @@ export class PersistentBotTeamStore {
 	/** The loaded file has a top-level `routines` array: the shape an earlier inline-script daemon acts on. */
 	private legacyRoutinesExposed = false;
 	private readonly onDiagnostic: (message: string) => void;
-
 	constructor(
 		agentDir: string = getAgentDir(),
 		onDiagnostic: (message: string) => void = (message) => process.emitWarning(message),
@@ -333,7 +326,6 @@ export class PersistentBotTeamStore {
 		this.filePath = botTeamStoreFile(agentDir);
 		this.reload();
 	}
-
 	subscribe(listener: () => void): () => void {
 		this.listeners.add(listener);
 		try {
@@ -347,19 +339,16 @@ export class PersistentBotTeamStore {
 			if (this.listeners.size === 0) this.stopWatching();
 		};
 	}
-
 	dispose(): void {
 		this.stopWatching();
 		this.listeners.clear();
 	}
-
 	private stopWatching(): void {
 		this.watchGeneration++;
 		this.refreshQueued = false;
 		this.watcher?.close();
 		this.watcher = undefined;
 	}
-
 	private startWatching(): void {
 		if (this.watcher) return;
 		mkdirSync(dirname(this.filePath), { recursive: true });
@@ -391,7 +380,6 @@ export class PersistentBotTeamStore {
 		// Reconcile writes between construction and subscription after admission is installed.
 		refresh();
 	}
-
 	private notify(): void {
 		for (const listener of this.listeners) {
 			try {
@@ -401,7 +389,6 @@ export class PersistentBotTeamStore {
 			}
 		}
 	}
-
 	private migrateLegacyRoutineView(value: unknown): RoutineDefinitionView | undefined {
 		const definition = parseLegacyRoutineDefinition(value);
 		if (definition?.schedule.kind !== "interval" || !isRecordObject(value)) return undefined;
@@ -424,7 +411,6 @@ export class PersistentBotTeamStore {
 			...(lastSummary ? { lastSummary } : {}),
 		};
 	}
-
 	private updateClaimedOccurrence(
 		input: { occurrenceId: string; claimToken: string; nowMs: number },
 		update: (occurrence: RoutineOccurrence) => RoutineOccurrence,
@@ -492,7 +478,6 @@ export class PersistentBotTeamStore {
 			this.save();
 		});
 	}
-
 	/** The owner's note on where a routine's task stands; run state, so the revision does not move. */
 	noteRoutineProgress(input: { routineId: string; text: string; nowMs: number }): RoutineDefinitionView {
 		return this.mutate(() => {
@@ -507,7 +492,6 @@ export class PersistentBotTeamStore {
 			return structuredClone(updated);
 		});
 	}
-
 	/** Drops a routine's progress record; run state, so the revision does not move. */
 	resetRoutineProgress(input: { routineId: string }): RoutineDefinitionView {
 		return this.mutate(() => {
@@ -521,7 +505,6 @@ export class PersistentBotTeamStore {
 			return structuredClone(rest);
 		});
 	}
-
 	/**
 	 * Records why routines a host running away cannot run (no pinned origin, an origin off the branch, an unreadable
 	 * parent, a CI source the away host cannot follow); only a routine already due is recorded, and the same reason only
@@ -533,12 +516,10 @@ export class PersistentBotTeamStore {
 	}): void {
 		this.mutate(() => recordRoutineAwayRefusals(this.routineState, input, () => this.save()));
 	}
-
 	/** Clears the recorded away refusals whose cause ended (a CI source followed again); another reason is kept. */
 	clearRoutineAwayRefusals(input: { routineIds: readonly string[]; reasonPrefix: string }): void {
 		this.mutate(() => clearRoutineAwayRefusals(this.routineState, input, () => this.save()));
 	}
-
 	/**
 	 * Returns a parent's runs claimed away whose claim lapsed before dispatch to pending, without `executor`: no host can
 	 * open the parent to release them, so nothing else ends their charge. A run that reached dispatch is left for the
@@ -547,7 +528,6 @@ export class PersistentBotTeamStore {
 	releaseLapsedAwayClaims(input: { parentSessionId: string; nowMs: number }): boolean {
 		return this.mutate(() => releaseLapsedAwayClaims(this.routineState, input, () => this.save()));
 	}
-
 	private highestRoutineRevision(): number {
 		let highest = 0;
 		for (const routine of this.routines.values()) highest = Math.max(highest, routine.revision);
@@ -555,7 +535,6 @@ export class PersistentBotTeamStore {
 			highest = Math.max(highest, occurrence.routineRevision);
 		return highest;
 	}
-
 	/**
 	 * Writes the store. Routines are kept under `routineSchedules`, never the version-1 `routines` key: an inline-script
 	 * daemon of an earlier build rewrites the store, unlocked and non-atomically, only while its top level holds a
@@ -614,7 +593,6 @@ export class PersistentBotTeamStore {
 		this._cachedTeamList = undefined;
 		this.mutationChanged = true;
 	}
-
 	private mutate<T>(action: () => T): T {
 		this.mutationChanged = false;
 		try {
@@ -629,12 +607,10 @@ export class PersistentBotTeamStore {
 			if (this.mutationChanged) this.notify();
 		}
 	}
-
 	/** Hold the roster through the binding. Contention retries run after releasing the transcript and foreground. */
 	withRoutineReadLock<T>(action: () => T): T {
 		return this.withLockedRoster(action);
 	}
-
 	private withLockedRoster<T>(action: () => T): T {
 		return withFileLockSync(
 			this.filePath,
@@ -645,14 +621,12 @@ export class PersistentBotTeamStore {
 			{ retries: 0 },
 		);
 	}
-
 	private _cachedTeamList?: PersistentTeamRecord[];
 	private botClockWork?: ReturnType<typeof namedBotClockWork>;
 	namedBotWork() {
 		this.botClockWork ??= namedBotClockWork(this.routines.values(), this.routineOccurrences.values());
 		return this.botClockWork;
 	}
-
 	/** Re-reads the shared store file. Every mutation starts here so another session's changes are not overwritten. */
 	reload(observeOnly = false): boolean {
 		let parsed: unknown;
@@ -709,7 +683,6 @@ export class PersistentBotTeamStore {
 			this.taskStopWitnesses = taskStops;
 			return true;
 		}
-
 		if (Array.isArray(parsed.bots)) {
 			for (const rawBot of parsed.bots) {
 				const bot = parseBotRecord(rawBot);
@@ -718,9 +691,7 @@ export class PersistentBotTeamStore {
 				}
 			}
 		}
-
 		for (const team of teams) this.teams.set(team.teamId, team);
-
 		if (isRecordObject(parsed.teamMessages)) {
 			for (const [teamId, rawMessages] of Object.entries(parsed.teamMessages)) {
 				if (BOT_OR_TEAM_ID_REGEX.test(teamId) && Array.isArray(rawMessages)) {
@@ -737,7 +708,6 @@ export class PersistentBotTeamStore {
 				}
 			}
 		}
-
 		// A version-1 store (or one an older build rewrote) keeps routines under `routines`.
 		const rawRoutines = Array.isArray(parsed.routineSchedules) ? parsed.routineSchedules : parsed.routines;
 		try {
@@ -831,7 +801,6 @@ export class PersistentBotTeamStore {
 		this.loadedVersion = version;
 		return true;
 	}
-
 	/** The bots in the bot id domain; a record outside it (a delegate worker's id minted by an earlier build) stays on disk but is not a bot. */
 	listBots(options?: { includeRetired?: boolean }): PersistentBotRecord[] {
 		const all = Array.from(this.bots.values(), (bot) => ({ ...bot })).filter((bot) => isBotId(bot.agentId));
@@ -840,16 +809,13 @@ export class PersistentBotTeamStore {
 		}
 		return all.filter((b) => !b.retired);
 	}
-
 	getBot(agentId: string): PersistentBotRecord | undefined {
 		const bot = this.bots.get(agentId.trim());
 		return bot ? { ...bot } : undefined;
 	}
-
 	upsertBot(input: UpsertPersistentBotInput, nowIso?: string): PersistentBotRecord {
 		return this.mutate(() => this.writeBot(input, nowIso));
 	}
-
 	/** Publish only the latest durable remote chat on an existing, active remote bot. */
 	projectRemotePreview(
 		agentId: string,
@@ -864,7 +830,6 @@ export class PersistentBotTeamStore {
 			if (update) this.writeBot(update);
 		});
 	}
-
 	/** Create under the roster lock; retired ids stay reserved and the owner's live-bot limit still applies. */
 	createBotIfAbsent(
 		input: UpsertPersistentBotInput,
@@ -873,7 +838,6 @@ export class PersistentBotTeamStore {
 	): PersistentBotRecord {
 		return this.mutate(() => this.createFreshBot(input, limit, nowIso));
 	}
-
 	/** The creation receipt and bot are saved together under the roster lock, including on replay after restart. */
 	createBotFromInvocation(
 		receipt: NonNullable<PersistentBotRecord["creationReceipt"]>,
@@ -894,7 +858,6 @@ export class PersistentBotTeamStore {
 			return this.createFreshBot(input, limit, undefined, receipt, requestedName);
 		});
 	}
-
 	private createFreshBot(
 		input: UpsertPersistentBotInput,
 		limit?: { readonly createdBy: string; readonly max: number },
@@ -906,7 +869,6 @@ export class PersistentBotTeamStore {
 		assertFreshBot(this.bots, agentId, limit, requestedName);
 		return this.writeBot({ ...input, agentId }, nowIso, receipt);
 	}
-
 	/**
 	 * Stamps a send on its bot under the lock, after the reload. `create` (the owner's own word; read only then) makes the
 	 * bot a send names; without it, a send to an id no bot has or to a retired bot is refused and writes nothing.
@@ -926,7 +888,6 @@ export class PersistentBotTeamStore {
 			});
 		});
 	}
-
 	/** Update loaded state; callers own the single mutation transaction. */
 	private writeBot(
 		input: UpsertPersistentBotInput,
@@ -966,13 +927,11 @@ export class PersistentBotTeamStore {
 					: existing?.lastTranscriptRef,
 			...buildWrittenBotInboxState(existing, input, randomUUID),
 		};
-
 		this.bots.set(agentId, record);
 		this.ensureBotMemoryFile(agentId);
 		this.save();
 		return record;
 	}
-
 	retireBot(agentId: string, nowIso?: string): PersistentBotRecord | undefined {
 		return this.mutate(() => {
 			const normalizedId = normalizeBotOrTeamId(agentId, "agentId");
@@ -991,12 +950,10 @@ export class PersistentBotTeamStore {
 			return updated;
 		});
 	}
-
 	private computeTeamUnreadCount(team: PersistentTeamRecord): number {
 		const acked = new Set(team.acknowledgedMessageIds);
 		return (this.teamMessages.get(team.teamId) ?? []).filter((m) => isTeamMessageUnread(team, m, acked)).length;
 	}
-
 	private teamView(team: PersistentTeamRecord): PersistentTeamRecord {
 		return {
 			...team,
@@ -1005,23 +962,19 @@ export class PersistentBotTeamStore {
 			memoryFilePath: this.getTeamMemoryFilePath(team.teamId),
 		};
 	}
-
 	listTeams(): PersistentTeamRecord[] {
 		if (this._cachedTeamList === undefined) {
 			this._cachedTeamList = Array.from(this.teams.values()).map((team) => this.teamView(team));
 		}
 		return this._cachedTeamList.map((team) => ({ ...team, memberAgentIds: [...team.memberAgentIds] }));
 	}
-
 	countTeams(): number {
 		return this.teams.size;
 	}
-
 	getTeam(teamId: string): PersistentTeamRecord | undefined {
 		const team = this.teams.get(teamId.trim());
 		return team ? this.teamView(team) : undefined;
 	}
-
 	/** Check the current room and bot together without stamping a private conversation. */
 	requireGroupBot(agentId: string, teamId: string, incarnation: string): PersistentBotRecord {
 		return this.withLockedRoster(() => {
@@ -1030,7 +983,6 @@ export class PersistentBotTeamStore {
 			return requireLocalGroupBot(agentId, this.getBot(agentId));
 		});
 	}
-
 	private writeTeam(record: PersistentTeamRecord): PersistentTeamRecord {
 		const existing = this.teams.get(record.teamId);
 		assertTeamCoordinatorUpdate(record, existing);
@@ -1041,7 +993,6 @@ export class PersistentBotTeamStore {
 		this.save();
 		return this.teamView(record);
 	}
-
 	createTeam(input: UpsertPersistentTeamInput, receipt?: RosterCreationReceipt): PersistentTeamRecord {
 		return this.mutate(() => {
 			const record = composeTeamRecord(input, undefined, new Date().toISOString(), randomUUID, receipt);
@@ -1049,7 +1000,6 @@ export class PersistentBotTeamStore {
 			return previous ? this.teamView(previous) : this.writeTeam(record);
 		});
 	}
-
 	upsertTeam(input: UpsertPersistentTeamInput, nowIso?: string): PersistentTeamRecord {
 		if (input.createOnly) return this.createTeam(input);
 		return this.mutate(() => {
@@ -1057,7 +1007,6 @@ export class PersistentBotTeamStore {
 			return this.writeTeam(composeTeamRecord(input, existing, nowIso ?? new Date().toISOString(), randomUUID));
 		});
 	}
-
 	setTeamMembers(teamId: string, memberAgentIds: readonly string[], nowIso?: string): PersistentTeamRecord {
 		return this.mutate(() => {
 			const normalizedId = normalizeBotOrTeamId(teamId, "teamId");
@@ -1065,7 +1014,6 @@ export class PersistentBotTeamStore {
 			if (!existing) {
 				throw new Error(`Team not found: "${teamId}".`);
 			}
-
 			return this.writeTeam({
 				...existing,
 				memberAgentIds: normalizedMemberIds(memberAgentIds),
@@ -1074,7 +1022,6 @@ export class PersistentBotTeamStore {
 			});
 		});
 	}
-
 	deleteTeam(teamId: string): boolean {
 		return this.mutate(() => {
 			const normalizedId = normalizeBotOrTeamId(teamId, "teamId");
@@ -1093,17 +1040,14 @@ export class PersistentBotTeamStore {
 			return true;
 		});
 	}
-
 	listRoutines(holder?: RoutineHolder): RoutineDefinitionView[] {
 		const held = [...this.routines.values()].filter((routine) => !holder || holdsRoutine(routine, holder));
 		return held.map((r) => structuredClone(r)).sort((a, b) => a.nextRunAt - b.nextRunAt);
 	}
-
 	getRoutine(routineId: string): RoutineDefinitionView | undefined {
 		const routine = this.routines.get(routineId.trim());
 		return routine ? structuredClone(routine) : undefined;
 	}
-
 	stopBotTask(request: TaskStopRequest) {
 		return this.mutate(() =>
 			commitTaskStop(
@@ -1127,7 +1071,6 @@ export class PersistentBotTeamStore {
 			),
 		);
 	}
-
 	consumeTaskStop(key: string): void {
 		if (!this.taskStopWitnesses.some((row) => row.key === key)) return;
 		this.mutate(() => {
@@ -1135,11 +1078,9 @@ export class PersistentBotTeamStore {
 			this.save();
 		});
 	}
-
 	upsertRoutine(input: UpsertPersistentRoutineInput): RoutineDefinitionView {
 		return this.mutate(() => this.writeRoutine(input));
 	}
-
 	private writeRoutine(input: UpsertPersistentRoutineInput): RoutineDefinitionView {
 		input.requestGuard?.();
 		if (
@@ -1163,7 +1104,6 @@ export class PersistentBotTeamStore {
 			throw new Error("Routine revision counter is exhausted.");
 		const revision = this.routineRevisionCounter + 1;
 		this.routineRevisionCounter = revision;
-
 		const parsedTarget = parseRoutineTarget(input.target);
 		const target =
 			parsedTarget.kind === "team" &&
@@ -1240,17 +1180,14 @@ export class PersistentBotTeamStore {
 		this.save();
 		return structuredClone(view);
 	}
-
 	getRoutineIntakeSession(parentSessionId: string): RoutineIntakeSession | undefined {
 		const session = this.routineIntakeSessions.get(parentSessionId);
 		return session ? structuredClone(session) : undefined;
 	}
-
 	/** Whether an intake origin was consumed, even when the owner has deleted its routine since. */
 	hasRoutineIntakeOrigin(key: string): boolean {
 		return this.routineIntakeOrigins.has(key);
 	}
-
 	/**
 	 * Records a session's intake progress in one write: the newest owner source it finished with (never moved back),
 	 * the pass in flight (`null` ends it), notices kept until accepted and notices the transcript accepted.
@@ -1258,7 +1195,6 @@ export class PersistentBotTeamStore {
 	recordRoutineIntake(parentSessionId: string, nowMs: number, change: RoutineIntakeChange): void {
 		this.mutate(() => recordRoutineIntake(this.routineState, parentSessionId, nowMs, change, () => this.save()));
 	}
-
 	deleteRoutine(routineId: string, expectedRevision?: number, nowMs = Date.now()): boolean {
 		return this.mutate(() => {
 			const normalizedId = normalizeBotOrTeamId(routineId, "routineId");
@@ -1272,19 +1208,16 @@ export class PersistentBotTeamStore {
 			return true;
 		});
 	}
-
 	/** Undoes a save while the revision it wrote is current (`routine-save-writes.ts`). */
 	revertRoutineSave(input: RoutineSaveRevertInput): void {
 		this.mutate(() => revertRoutineSave(this.routineState, input, () => this.save()));
 	}
-
 	/** The records of the routines a session armed that were retired, newest first. */
 	listRetiredRoutines(parentSessionId: string): RetiredRoutineRecord[] {
 		return Array.from(this.retiredRoutines.values())
 			.filter((record) => record.parentSessionId === parentSessionId)
 			.reverse();
 	}
-
 	/**
 	 * Removes the session's ended routines among `ended.routineIds` once every run of their incarnation is past dispatch and
 	 * delivered, and its `lostOrigins` (`routine-trigger-writes.ts`). A spent one-run routine leaves quietly. An expired
@@ -1298,11 +1231,9 @@ export class PersistentBotTeamStore {
 	} {
 		return this.mutate(() => retireEndedRoutines(this.routineState, input, () => this.save()));
 	}
-
 	claimDueRoutineOccurrences(input: RoutineOccurrenceClaimInput): RoutineClaimResult {
 		return this.mutate(() => claimDueRoutineOccurrences(this.routineState, input, () => this.save()));
 	}
-
 	/**
 	 * Away: decides a closed parent's event routines against the host events its away feed sealed. A decided attempt is
 	 * recorded as a pending occurrence with no claim and no executor, so its first claim admits it under the rules of the
@@ -1312,7 +1243,6 @@ export class PersistentBotTeamStore {
 	decideAwayEventRoutines(input: AwayEventDecisionInput): AwayEventDecisionResult {
 		return this.mutate(() => decideAwayEventRoutines(this.routineState, input, () => this.save()));
 	}
-
 	/**
 	 * Records one observation of a watch condition and, on an edge, the pending occurrence it fires, in one write under
 	 * the store lock: the edge rule reads the durable cursor, so two processes or a restart cannot fire one edge twice,
@@ -1323,7 +1253,6 @@ export class PersistentBotTeamStore {
 	observeWatch(input: RoutineWatchObservationInput): RoutineWatchOutcome {
 		return this.mutate(() => observeWatch(this.routineState, input, () => this.save()));
 	}
-
 	claimManualRoutineOccurrence(input: {
 		routineId: string;
 		expectedRevision?: number;
@@ -1336,20 +1265,16 @@ export class PersistentBotTeamStore {
 	}): RoutineOccurrence {
 		return this.mutate(() => claimManualRoutineOccurrence(this.routineState, input, () => this.save()));
 	}
-
 	listRoutineOccurrences(filter: RoutineOccurrenceListFilter = {}): RoutineOccurrence[] {
 		return listedRoutineOccurrences(this.routineOccurrences.values(), filter);
 	}
-
 	assertRoutineMessageDispatch(occurrence: RoutineOccurrence, nowMs: number): void {
 		this.reload(true);
 		assertRoutineMessageDispatch(this.routineState, occurrence, nowMs);
 	}
-
 	botScheduleStatus(routine: RoutineDefinitionView) {
 		return readBotScheduleStatus(this, routine);
 	}
-
 	markRoutineDispatching(input: Parameters<RoutineStorePort["markRoutineDispatching"]>[0]): void {
 		this.updateClaimedOccurrence(input, (item) => ({
 			...item,
@@ -1384,7 +1309,6 @@ export class PersistentBotTeamStore {
 			return { ...pending, phase: "pending", updatedAt: input.nowMs };
 		});
 	}
-
 	markRoutineRunning(input: Parameters<RoutineStorePort["markRoutineRunning"]>[0]): void {
 		this.updateClaimedOccurrence(input, (item) => {
 			if ((item.phase !== "dispatching" && item.phase !== "running") || item.dispatchKey !== input.dispatchKey)
@@ -1435,7 +1359,6 @@ export class PersistentBotTeamStore {
 			return finished;
 		});
 	}
-
 	/**
 	 * Keeps a succeeded scheduled run's measured time, the newest {@link MAX_ROUTINE_RUN_DURATIONS}, on a routine whose
 	 * `readyBy` lead is derived from them (no `readyLeadMs`); nothing for any other routine.
@@ -1456,7 +1379,6 @@ export class PersistentBotTeamStore {
 			runDurations: [...(routine.runDurations ?? []), ranMs].slice(-MAX_ROUTINE_RUN_DURATIONS),
 		});
 	}
-
 	resolveUncertainRoutineOccurrence(
 		input: Parameters<RoutineStorePort["resolveUncertainRoutineOccurrence"]>[0],
 	): void {
@@ -1510,7 +1432,6 @@ export class PersistentBotTeamStore {
 			this.save();
 		});
 	}
-
 	listPendingRoutineDeliveries(parentSessionId: string, limit: number): RoutineDelivery[] {
 		const deliveries: RoutineDelivery[] = [];
 		for (const occurrence of this.routineOccurrences.values()) {
@@ -1572,7 +1493,6 @@ export class PersistentBotTeamStore {
 			this.save();
 		});
 	}
-
 	acknowledgeBotInbox(agentId: string, snapshot?: BotChatAckSnapshot): PersistentBotRecord | undefined {
 		const normId = normalizeBotOrTeamId(agentId, "agentId");
 		const current = this.bots.get(normId);
@@ -1586,7 +1506,6 @@ export class PersistentBotTeamStore {
 			return { ...updated };
 		});
 	}
-
 	acknowledgeTeamInbox(teamId: string, snapshot?: TeamChatAckSnapshot): PersistentTeamRecord | undefined {
 		const normId = normalizeBotOrTeamId(teamId, "teamId");
 		const current = this.teams.get(normId);
@@ -1602,7 +1521,6 @@ export class PersistentBotTeamStore {
 			return this.teamView(updated);
 		});
 	}
-
 	acknowledgeAllInboxes(readAt = Date.now()): number {
 		return this.mutate(() => {
 			let cleared = 0;
@@ -1622,12 +1540,10 @@ export class PersistentBotTeamStore {
 			return cleared;
 		});
 	}
-
 	listBotInbox(agentId: string, limit = 20): PersistentBotInboxEntry[] {
 		const normId = normalizeBotOrTeamId(agentId, "agentId");
 		return collectBotInboxEntries(normId, this.bots.get(normId), this.teams.values(), this.teamMessages, limit);
 	}
-
 	listTeamInbox(teamId: string, limit = 20): PersistentBotInboxEntry[] {
 		const normId = normalizeBotOrTeamId(teamId, "teamId");
 		const team = this.teams.get(normId);
@@ -1636,20 +1552,16 @@ export class PersistentBotTeamStore {
 		entries.sort((a, b) => b.timestamp - a.timestamp);
 		return entries.slice(0, Math.max(1, limit));
 	}
-
 	getStoreFilePath(): string {
 		return this.filePath;
 	}
-
 	/** The agent directory this store serves: the daemon's and its user service's one argument. */
 	getAgentDir(): string {
 		return this.agentDir;
 	}
-
 	getDaemonStatus(nowMs = Date.now()): PersistentBotDaemonStatus {
 		return readDaemonLeaseStatus(this.filePath, this.routines.values(), [...this.routineOccurrences.values()], nowMs);
 	}
-
 	/**
 	 * Takes the detached daemon's lease for a daemon of `build` about to start with `token`: not claimed while another
 	 * of the same or a newer build holds it; one of an older build is replaced (see `claimDaemonLeaseFile`).
@@ -1657,31 +1569,25 @@ export class PersistentBotTeamStore {
 	claimDaemonLease(token: string, build: string | undefined, nowMs = Date.now()): DaemonLeaseClaim {
 		return claimDaemonLeaseFile(this.filePath, token, build, nowMs);
 	}
-
 	/** Records the pid of the process spawned for `token`; display only (it may be a launcher wrapper, never probed). */
 	recordDaemonLaunchPid(token: string, launcherPid: number): void {
 		recordDaemonLaunchPidFile(this.filePath, token, launcherPid);
 	}
-
 	/** The daemon's renewal with its own process identity and build; false once its lease was released or taken. */
 	renewDaemonLease(token: string, owner: ProcessOwner, build: string | undefined, nowMs = Date.now()): boolean {
 		return renewDaemonLeaseFile(this.filePath, token, owner, build, nowMs);
 	}
-
 	daemonLeaseBelongsTo(token: string): boolean {
 		return daemonLeaseBelongsTo(this.filePath, token);
 	}
-
 	/** Keeps `token`'s daemon reports in its lease record (bounded), for status and the next session to read. */
 	recordDaemonReports(token: string, reports: readonly BotDaemonReport[]): void {
 		recordDaemonReportsFile(this.filePath, token, reports);
 	}
-
 	/** How the last daemon ended, while no later start has claimed the lease. */
 	getDaemonEnd(): BotDaemonEnd | undefined {
 		return readDaemonEnd(this.filePath);
 	}
-
 	/**
 	 * Releases the daemon's lease (only `token`'s, when given); its daemon exits on observing the release. The record
 	 * keeps how it ended: `released` by a session unless the daemon releases its own with its reason.
@@ -1689,17 +1595,14 @@ export class PersistentBotTeamStore {
 	releaseDaemonLease(token?: string, nowMs = Date.now(), end?: Omit<BotDaemonEnd, "at">): DaemonLeaseRelease {
 		return releaseDaemonLeaseFile(this.filePath, token, nowMs, end);
 	}
-
 	/** The revision of the last routine definition saved, by any process: it moves on every save and only then. */
 	getRoutineRevision(): number {
 		return this.routineRevisionCounter;
 	}
-
 	/** Releases a first-generation `pi --bot-daemon` lease in the old lease file; that daemon exits on observing it. */
 	releaseLegacyTokenDaemonLease(nowMs = Date.now()): DaemonLeaseRelease {
 		return releaseLegacyTokenDaemonLeaseFile(this.filePath, nowMs);
 	}
-
 	/**
 	 * Rewrites the store in the current shape when the file still exposes the version-1 `routines` key, which is the
 	 * only shape an inline-script daemon of an earlier build writes to. True when a rewrite was needed. A store already
@@ -1713,7 +1616,6 @@ export class PersistentBotTeamStore {
 			return true;
 		});
 	}
-
 	/**
 	 * The detached daemon's tick for legacy unbound bot routines: every enabled due one not yet marked queued is marked
 	 * queued and its bot's summary updated, all in one locked
@@ -1754,13 +1656,11 @@ export class PersistentBotTeamStore {
 			return queued;
 		});
 	}
-
 	private assertTeamGeneration(teamId: string, incarnationId: string): void {
 		const team = this.teams.get(teamId);
 		if (!team || teamIncarnation(team) !== incarnationId)
 			throw new Error("Group was deleted or replaced before message publication.");
 	}
-
 	appendScopedTeamMessage(
 		message: PersistentTeamMessage,
 		incarnationId: string,
@@ -1772,7 +1672,6 @@ export class PersistentBotTeamStore {
 			return structuredClone(this.recordTeamMessage(message));
 		});
 	}
-
 	/** Records a member outcome and returns the authoritative group message from the same mutation. */
 	recordTeamMessageDelivery(team: PersistentTeamRecord, messageId: string, delivery: PersistentTeamMemberDelivery) {
 		return this.mutate(() => {
@@ -1792,13 +1691,11 @@ export class PersistentBotTeamStore {
 			return structuredClone(updated);
 		});
 	}
-
 	private recordTeamMessage(message: PersistentTeamMessage): PersistentTeamMessage {
 		const result = this.stageTeamMessage(message);
 		if (result.added) this.save();
 		return result.message;
 	}
-
 	/** Stage in the locked state. The daemon commits all due groups and their schedule updates together. */
 	private stageTeamMessage(message: PersistentTeamMessage) {
 		const teamId = normalizeBotOrTeamId(message.teamId, "teamId");
@@ -1828,11 +1725,9 @@ export class PersistentBotTeamStore {
 		}
 		return { message: recorded, added: true };
 	}
-
 	getBotMemoryFilePath(agentId: string): string {
 		return join(this.agentDir, "memory", "bots", `${normalizeBotOrTeamId(agentId, "agentId")}.md`);
 	}
-
 	getTeamMemoryFilePath(teamId: string): string {
 		const id = normalizeBotOrTeamId(teamId, "teamId");
 		const team = this.teams.get(id);
@@ -1840,7 +1735,6 @@ export class PersistentBotTeamStore {
 		const suffix = incarnation ? `--${incarnation}` : "";
 		return join(this.agentDir, "memory", "teams", `${id}${suffix}.md`);
 	}
-
 	ensureBotMemoryFile(agentId: string): string {
 		return createMemoryHeader(this.getBotMemoryFilePath(agentId), () => {
 			const normId = agentId.trim();
@@ -1850,7 +1744,6 @@ export class PersistentBotTeamStore {
 			return `# Bot Memory: ${displayName} (${normId})\n\n- Model: ${model}\n\n## Continuity & Notes\n`;
 		});
 	}
-
 	ensureTeamMemoryFile(teamId: string): string {
 		return createMemoryHeader(this.getTeamMemoryFilePath(teamId), () => {
 			const normId = teamId.trim();
@@ -1861,7 +1754,6 @@ export class PersistentBotTeamStore {
 			return `# Team Blackboard: ${name} (${normId})\n\n- Members: ${members}\n- Mission: ${mission}\n\n## Shared Findings & Decisions\n`;
 		});
 	}
-
 	/** A notice the bot's own session raised for the owner: the roster marks the bot unread and its inbox shows the words. */
 	recordBotNotice(agentId: string, notice: BotNoticeMark): void {
 		this.mutate(() => {
@@ -1874,7 +1766,6 @@ export class PersistentBotTeamStore {
 			this.save();
 		});
 	}
-
 	recordBotTurnOutcome(input: {
 		agentId: string;
 		summary: string;
@@ -1894,11 +1785,9 @@ export class PersistentBotTeamStore {
 			const team = input.teamId ? this.teams.get(input.teamId) : undefined;
 			if (input.teamId && (!team || teamIncarnation(team) !== input.teamIncarnationId)) return;
 			if (!bot && !team) return;
-
 			const timestamp = input.timestamp ?? Date.now();
 			const iso = new Date(timestamp).toISOString();
 			const oneLineSummary = oneLineBotMemoryText(input.summary);
-
 			if (!input.teamId) {
 				if (bot) {
 					const updated = applyBotTurnOutcome(bot, input, timestamp, iso, randomUUID);
@@ -1909,7 +1798,6 @@ export class PersistentBotTeamStore {
 				const refSuffix = input.transcriptRef ? ` (${input.transcriptRef})` : "";
 				appendBoundedFile(this.ensureBotMemoryFile(normId), `- [${iso}] ${oneLineSummary}${refSuffix}`);
 			}
-
 			if (team) {
 				const teamMsgs = this.teamMessages.get(team.teamId) ?? [];
 				if (
@@ -1936,7 +1824,6 @@ export class PersistentBotTeamStore {
 			}
 		});
 	}
-
 	composeBotUnifiedMemoryContext(
 		agentId: string,
 		teamId?: string,
@@ -1953,7 +1840,6 @@ export class PersistentBotTeamStore {
 			exceptMessageId,
 		);
 	}
-
 	/** Bounded room context for an admitted member, frozen to a task's original room when named. */
 	groupContext(teamId: string, incarnation: string, agentId: string, messageId?: string): string {
 		const locate = () => {
@@ -1990,12 +1876,10 @@ export class PersistentBotTeamStore {
 			return roomContext;
 		});
 	}
-
 	readTeamReports(team: PersistentTeamRecord, messageId: string) {
 		this.assertTeamGeneration(team.teamId, teamIncarnation(team));
 		return projectTeamReports(team, this.teamMessages.get(team.teamId) ?? [], messageId);
 	}
-
 	listTeamMessages(teamId: string, limit?: number): PersistentTeamMessage[] {
 		const messages = this.teamMessages.get(teamId.trim()) ?? [];
 		if (limit !== undefined && limit > 0) {
@@ -2003,7 +1887,6 @@ export class PersistentBotTeamStore {
 		}
 		return structuredClone(messages);
 	}
-
 	projectBotViews(
 		liveAgents: readonly WorkerAgentView[],
 		laneRecords: readonly LaneRecord[],
@@ -2012,15 +1895,12 @@ export class PersistentBotTeamStore {
 	): PersistentBotView[] {
 		const laneByAgentId = workerLaneByAgentId(laneRecords);
 		const liveAgentById = new Map(liveAgents.map((agent): [string, WorkerAgentView] => [agent.agentId, agent]));
-
 		const allAgentIds = new Set<string>();
 		for (const botId of this.bots.keys()) if (isBotId(botId)) allAgentIds.add(botId);
 		for (const agentId of liveAgentById.keys()) allAgentIds.add(agentId);
 		for (const agentId of laneByAgentId.keys()) allAgentIds.add(agentId);
 		const viewState = indexBotViewState(allAgentIds, this.teams.values(), this.routines.values());
-
 		const views: PersistentBotView[] = [];
-
 		for (const [agentId, { teamIds, routineCount }] of viewState) {
 			const storedBot = this.bots.get(agentId);
 			const botRecord =
@@ -2029,21 +1909,18 @@ export class PersistentBotTeamStore {
 					: storedBot;
 			const liveAgent = liveAgentById.get(agentId);
 			const lane = laneByAgentId.get(agentId);
-
 			const state = botLiveState(liveAgent, lane, botRecord);
 			const modelRef =
 				liveAgent?.modelRef ??
 				lane?.modelRef ??
 				(botRecord ? `${botRecord.provider}/${botRecord.modelId}` : defaultModelRef);
 			const { provider, modelId } = parseModelRef(modelRef);
-
 			const displayName = botRecord?.displayName ?? lane?.label ?? liveAgent?.agentId ?? agentId;
 			const description = botRecord?.description;
 			const thinkingLevel =
 				lane?.thinkingLevel !== undefined ? String(lane.thinkingLevel) : botRecord?.thinkingLevel;
 			const soul = botRecord?.soul;
 			const profileId = botRecord?.profileId ?? lane?.profileId;
-
 			const currentTaskId = liveAgent?.attemptId ?? lane?.attemptId ?? lane?.laneId;
 			const currentSummary =
 				liveAgent?.waitReason ??
@@ -2051,10 +1928,8 @@ export class PersistentBotTeamStore {
 				lane?.reasonCode ??
 				liveAgent?.lastResult?.reasonCode ??
 				botRecord?.lastSummary;
-
 			const persistent = botRecord !== undefined;
 			const controllable = liveAgent?.controllable ?? !botRecord?.retired;
-
 			const updatedAt =
 				liveAgent?.updatedAt ??
 				lane?.completedAt ??
@@ -2062,7 +1937,6 @@ export class PersistentBotTeamStore {
 				lane?.queuedAt ??
 				botRecord?.updatedAt ??
 				new Date().toISOString();
-
 			const unreadCount = botRecord && botUnread(botRecord) ? 1 : 0;
 			views.push({
 				agentId,
@@ -2094,9 +1968,7 @@ export class PersistentBotTeamStore {
 				memoryFilePath: this.getBotMemoryFilePath(agentId),
 			});
 		}
-
 		views.sort(compareBotViews);
-
 		return views;
 	}
 }

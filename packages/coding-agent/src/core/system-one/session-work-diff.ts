@@ -366,13 +366,15 @@ export function createSessionWorkEvidenceJournal(getManager: () => SessionManage
 				? (scope.pendingObservationIds ?? []).filter((id) => id !== input.observationId)
 				: (scope.pendingObservationIds ?? []);
 			const { pendingObservationIds: _oldPending, ...scopeWithoutPending } = scope;
+			const nextDiagnostic =
+				scopeWithoutPending.diagnostic === "process_tree_untracked" ? "process_tree_untracked" : input.diagnostic;
 			const nextScope = withNormalizedPendingIds(
 				{
 					...scopeWithoutPending,
 					changedPaths: [...new Set([...scope.changedPaths, ...changedPaths])],
 					...(input.pathScope ? { pathScope: input.pathScope } : {}),
 					observedMutation: true,
-					...(input.diagnostic ? { diagnostic: input.diagnostic } : {}),
+					...(nextDiagnostic ? { diagnostic: nextDiagnostic } : {}),
 				},
 				nextPending,
 			);

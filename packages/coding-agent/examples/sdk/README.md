@@ -56,22 +56,21 @@ const { session } = await createAgentSession({ authStorage, modelRegistry });
 const model = getModel("anthropic", "claude-opus-4-5");
 const { session } = await createAgentSession({ model, thinkingLevel: "high", authStorage, modelRegistry });
 
-// Modify prompt (prefer createAgentSessionServices() to resolve project trust automatically)
+// Modify prompt (pass resourceLoaderOptions to createAgentSessionServices() to avoid a duplicate loader)
 const cwd = process.cwd();
 const agentDir = getAgentDir();
-const services = await createAgentSessionServices({ cwd, agentDir });
-const loader = new DefaultResourceLoader({
+const services = await createAgentSessionServices({
   cwd,
   agentDir,
-  settingsManager: services.settingsManager,
-  systemPromptOverride: (base) => `${base}\n\nBe concise.`,
+  resourceLoaderOptions: {
+    systemPromptOverride: (base) => `${base}\n\nBe concise.`,
+  },
 });
-await loader.reload();
 const { session } = await createAgentSession({
   cwd,
   agentDir,
   settingsManager: services.settingsManager,
-  resourceLoader: loader,
+  resourceLoader: services.resourceLoader,
   authStorage,
   modelRegistry,
 });

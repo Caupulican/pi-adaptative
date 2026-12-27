@@ -166,6 +166,10 @@ export function detectDynamicImportCall(src: string): RuleFileScanResult {
 			}
 			[prevWord, regexAllowed, i] = [word, REGEX_PREFIX_WORDS.has(word), e];
 		} else {
+			if ((c === "+" || c === "-") && src[i + 1] === c) {
+				[prevWord, prevPunct, i] = ["", c + c, i + 2];
+				continue;
+			}
 			prevDot = c === ".";
 			if (REGEX_PREFIX_PUNCT.includes(c)) regexAllowed = true;
 			else if (/\d/.test(c)) regexAllowed = false;
@@ -329,6 +333,11 @@ export function scanTemplateCredentials(src: string): RuleFileScanResult {
 			frame.regexAllowed = REGEX_PREFIX_WORDS.has(word);
 			i = e;
 		} else {
+			if ((c === "+" || c === "-") && src[i + 1] === c) {
+				frame.prevWord = "";
+				i += 2;
+				continue;
+			}
 			if (REGEX_PREFIX_PUNCT.includes(c)) frame.regexAllowed = true;
 			else if (/\d/.test(c)) frame.regexAllowed = false;
 			if (!/\s/.test(c)) frame.prevWord = "";
@@ -580,20 +589,28 @@ export const filterDiffForScope = (
 const YAML_HEADER_LINE_RE = /^(?:[ \t]*(?:#|-|\?|[\]{},:]|"|')|[ \t]+|["']?[A-Za-z0-9_.-]+["']?[ \t]*:)/;
 const UNTERMINATED_SCOPE_KEY_RE = /(?:^|[{,\s])["']?(?:paths|globs)["']?[ \t]*:/im;
 
-function unterminatedHeaderSlice(body: string): string {
+function unterminatedHeaderSlice(body: string): { slice: string; exhausted: boolean } {
+	const charTruncated = body.length > 8192;
 	const lines = body.slice(0, 8192).split("\n");
 	const limit = Math.min(lines.length, 256);
 	let sawBlank = false;
+	let bounded = false;
 	const kept: string[] = [];
 	for (let i = 0; i < limit; i++) {
 		const line = lines[i]!;
-		if (/^[ \t]*(?:```|~~~)/.test(line)) break;
+		if (/^[ \t]*(?:```|~~~)/.test(line)) {
+			bounded = true;
+			break;
+		}
 		const isBlank = line.trim().length === 0;
-		if (sawBlank && !isBlank && !/^[ \t]/.test(line) && !YAML_HEADER_LINE_RE.test(line)) break;
+		if (sawBlank && !isBlank && !/^[ \t]/.test(line) && !YAML_HEADER_LINE_RE.test(line)) {
+			bounded = true;
+			break;
+		}
 		sawBlank = isBlank;
 		kept.push(line);
 	}
-	return kept.join("\n");
+	return { slice: kept.join("\n"), exhausted: !bounded && (lines.length > 256 || charTruncated) };
 }
 
 export function splitRuleFrontmatter(text: string): {
@@ -609,7 +626,8 @@ export function splitRuleFrontmatter(text: string): {
 	const endIdx = normalized.indexOf("\n---", 3),
 		afterEnd = endIdx === -1 ? -1 : normalized.indexOf("\n", endIdx + 4);
 	if (endIdx === -1 || normalized.slice(endIdx + 4, afterEnd === -1 ? normalized.length : afterEnd).trim()) {
-		if (UNTERMINATED_SCOPE_KEY_RE.test(unterminatedHeaderSlice(normalized.slice(4)))) return invalid;
+		const header = unterminatedHeaderSlice(normalized.slice(4));
+		if (header.exhausted || UNTERMINATED_SCOPE_KEY_RE.test(header.slice)) return invalid;
 		return { fileScope, scanText: normalized, lineOffset: 0 };
 	}
 	try {

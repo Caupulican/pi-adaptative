@@ -181,14 +181,36 @@ export function createProductionAdaptiveRuntimeStack(options: CreateAdaptiveRunt
 		options.charter,
 	);
 
-	// PRC-008, ERC-002: Live readiness assertion enforced before completion of construction
-	stack.readiness.assertReady({
+	const readinessArgs = {
 		systemOneRequired: Boolean(
 			options.persistentPath || options.agentDir || stack.certificateStore.hasDurableBackend(),
 		),
 		startOnly: true,
 		adaptiveEnabled: true,
-	});
+	};
+	// PRC-008, ERC-002: Live readiness assertion enforced before completion of construction,
+	// including against the actual assembled stack when a caller supplies options.readiness.
+	if (options.readiness) {
+		const assemblyReadiness = new AdaptiveRuntimeReadiness({
+			steeringPlane: stack.steeringPlane,
+			adaptiveResolution: stack.adaptiveResolution,
+			specialistSynthesis: stack.specialistSynthesis,
+			adaptiveCapabilities: stack.adaptiveCapabilities,
+			responsibilityController: stack.responsibilityController,
+			runtimeAdaptation: stack.runtimeAdaptation,
+			objectiveController: stack.objectiveController,
+			expertService: stack.expertService,
+			charter: stack.charter,
+			workerDispatcher: options.workerDispatcher,
+			capabilityBuilder: options.capabilityBuilder,
+			runtimeUpdater: options.runtimeUpdateController,
+			mechanicalVerifier: options.mechanicalVerifier,
+			provenance: stack.provenance,
+			mode: options.mode,
+		});
+		assemblyReadiness.assertReady(readinessArgs);
+	}
+	stack.readiness.assertReady(readinessArgs);
 
 	return stack;
 }

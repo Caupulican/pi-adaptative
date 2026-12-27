@@ -391,7 +391,11 @@ export interface DeliveryGitExecutor {
  * `git rev-parse --show-toplevel`. Fails closed (`valid: false`) on missing, unreadable, malformed,
  * or mismatched repository boundaries.
  */
-export function resolvePhysicalDeliveryRoot(repoRoot: string): { readonly root: string; readonly valid: boolean } {
+export function resolvePhysicalDeliveryRoot(repoRoot: string): {
+	readonly root: string;
+	readonly valid: boolean;
+	readonly gitDir?: string;
+} {
 	const physical = canonicalizePath(resolvePath(repoRoot));
 	let marker: ReturnType<typeof findRepositoryGitDirectory>;
 	try {
@@ -411,7 +415,7 @@ export function resolvePhysicalDeliveryRoot(repoRoot: string): { readonly root: 
 	if (canonicalizePath(resolvePath(marker.root)) !== canonicalizedToplevel) {
 		return { root: physical, valid: false };
 	}
-	return { root: canonicalizedToplevel, valid: true };
+	return { root: canonicalizedToplevel, valid: true, gitDir: canonicalizePath(resolvePath(marker.gitDir)) };
 }
 
 /** Only the adapter reaches Git. A local receipt never needs a configured remote. */
@@ -422,6 +426,14 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		? captureBaseline(deliveryRoot)
 		: { readable: false, paths: [], head: "" };
 	const baselinePaths = new Set(baseline.paths);
+
+	function assertVerifiedWorktree(): void {
+		if (!resolved.valid || !resolved.gitDir) throw new Error("delivery_repository_unverified");
+		const live = resolvePhysicalDeliveryRoot(repoRoot);
+		if (!live.valid || live.root !== deliveryRoot || live.gitDir !== resolved.gitDir) {
+			throw new Error("delivery_repository_unverified");
+		}
+	}
 
 	async function requireCleanHead(expectedSha: string, signal?: AbortSignal): Promise<void> {
 		if ((await porcelainPaths(deliveryRoot, signal)).length)
@@ -434,7 +446,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		paths: readonly string[],
 		signal?: AbortSignal,
 	): Promise<ApprovedCandidateTree> {
-		if (!resolved.valid) throw new Error("delivery_repository_unverified");
+		assertVerifiedWorktree();
 		if (paths.length === 0 || !baseline.readable) throw new Error("delivery_unsafe_unowned_changes");
 		const current = await porcelainPaths(deliveryRoot, signal);
 		const owned = new Set(paths);
@@ -462,17 +474,18 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 	return {
 		certifyOwnedCandidate,
 		async commit(request) {
-			if (!resolved.valid) throw new Error("delivery_repository_unverified");
+			assertVerifiedWorktree();
 			const signal = request.signal;
-			if (!request.approvedParent || !request.approvedTreeOid) throw new Error("candidate_tree_unavailable");
-			const certified = await certifyOwnedCandidate(request.paths, signal);
-			if (certified.parent !== request.approvedParent)
-				throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
-			if (certified.tree !== request.approvedTreeOid)
-				throw new CandidateChangedBeforeDispatch("candidate_tree_mismatch");
+			const paths = Object.freeze([...request.paths]);
+			const approvedParent = request.approvedParent;
+			const approvedTreeOid = request.approvedTreeOid;
 			const message = request.message?.trim() || "Complete objective";
+			if (!approvedParent || !approvedTreeOid) throw new Error("candidate_tree_unavailable");
+			const certified = await certifyOwnedCandidate(paths, signal);
+			if (certified.parent !== approvedParent) throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
+			if (certified.tree !== approvedTreeOid) throw new CandidateChangedBeforeDispatch("candidate_tree_mismatch");
 			request.beforeWrite?.();
-			await gitText(deliveryRoot, ["--literal-pathspecs", "commit", "-m", message, "--", ...request.paths], {
+			await gitText(deliveryRoot, ["--literal-pathspecs", "commit", "-m", message, "--", ...paths], {
 				signal,
 				env: { GIT_LITERAL_PATHSPECS: "1" },
 			});
@@ -480,7 +493,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			return { sha };
 		},
 		async push(target, signal, beforeWrite) {
-			if (!resolved.valid) throw new Error("delivery_repository_unverified");
+			assertVerifiedWorktree();
 			if (!target?.remote || !target.ref?.startsWith("refs/")) throw new Error("push_upstream_unavailable");
 			const live = await trackedUpstream(deliveryRoot, signal);
 			if (live.remote !== target.remote || live.ref !== target.ref) throw new Error("push_upstream_drift");
@@ -493,7 +506,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			return { remote: target.remote, ref: target.ref };
 		},
 		async tag(name, signal, targetSha, beforeWrite) {
-			if (!resolved.valid) throw new Error("delivery_repository_unverified");
+			assertVerifiedWorktree();
 			if (!name?.trim()) throw new Error("tag_name_required");
 			await requireCleanHead(targetSha, signal);
 			beforeWrite?.();
@@ -503,6 +516,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			return { tag: name, targetSha: commitSha };
 		},
 		async pushTag(request, signal, beforeWrite) {
+			assertVerifiedWorktree();
 			const name = request.name.trim();
 			if (!name) throw new Error("tag_name_required");
 			if (!request.remote) throw new Error("tag_push_upstream_unavailable");
@@ -521,6 +535,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			return { remote: request.remote, tag: name, observedSha };
 		},
 		async proveDelivery(query, signal) {
+			assertVerifiedWorktree();
 			const head = await gitText(deliveryRoot, ["rev-parse", "HEAD"], { signal });
 			const tree = await gitText(deliveryRoot, ["rev-parse", `${head}^{tree}`], { signal });
 			let parent = "";
@@ -550,6 +565,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			};
 		},
 		async proveTag(tag, signal) {
+			assertVerifiedWorktree();
 			return { tag, commitSha: await gitText(deliveryRoot, ["rev-parse", `${tag}^{}`], { signal }) };
 		},
 	};

@@ -3103,7 +3103,7 @@ function wrappedInvocation(args: readonly string[], depth: number, out: ShellExe
 	return undefined;
 }
 const GIT_BUILTINS = new Set(
-	"add am apply archive bisect blame branch bundle cat-file check-attr check-ignore checkout cherry-pick clean commit commit-tree config count-objects describe diff diff-tree for-each-ref format-patch fsck gc grep hash-object help init log ls-files ls-tree merge merge-base mv name-rev notes read-tree rebase reflog remote reset restore rev-list rev-parse revert rm shortlog show show-ref stash status submodule switch symbolic-ref tag update-index update-ref verify-commit verify-tag version worktree write-tree".split(
+	"add am apply archive bisect blame branch bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout cherry-pick clean column commit commit-tree config count-objects credential describe diagnose diff diff-files diff-index diff-tree fast-export fast-import fmt-merge-msg for-each-ref format-patch fsck gc grep hash-object help hook init interpret-trailers log ls-files ls-remote ls-tree mailinfo mailsplit maintenance merge merge-base merge-file merge-index merge-tree mktag mktree multi-pack-index mv name-rev notes pack-objects pack-refs patch-id prune range-diff read-tree rebase reflog remote repack replace request-pull rerere reset restore rev-list rev-parse revert rm send-email shortlog show show-ref sparse-checkout stage stash stripspace submodule switch symbolic-ref tag unpack-file unpack-objects update-index update-ref var verify-commit verify-pack verify-tag version whatchanged worktree write-tree".split(
 		" ",
 	),
 );

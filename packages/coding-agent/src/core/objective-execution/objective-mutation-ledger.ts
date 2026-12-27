@@ -11,6 +11,7 @@ import { isAbsolute, relative, resolve } from "node:path";
 import { openContainedFileSync, readFileDescriptorBoundedSync } from "../../kernel/storage/bounded-file.ts";
 import { normalizeSlashes, pathContains, relativePathInside } from "../../kernel/utils/paths.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
+import { canonicalizePath } from "../../utils/paths.ts";
 
 export interface OwnedPathDigest {
 	readonly path: string;
@@ -26,7 +27,7 @@ export function normalizeRepoRelativePath(repoRoot: string, filePath: string): s
 
 export function hashFileContents(absolutePath: string, repoRoot?: string): string | undefined {
 	try {
-		const rootReal = repoRoot ? realpathSync(repoRoot) : undefined;
+		const rootReal = repoRoot ? realpathSync.native(repoRoot) : undefined;
 		return openContainedFileSync(rootReal, absolutePath, "Mutation ledger digest", (fd) => {
 			const buf = readFileDescriptorBoundedSync(fd, 16 * 1024 * 1024);
 			return buf ? sha256Hex(buf) : undefined;
@@ -44,11 +45,7 @@ interface OwnedEntry {
 }
 
 function canonicalizeDir(p: string): string {
-	try {
-		return realpathSync(p);
-	} catch {
-		return resolve(p);
-	}
+	return canonicalizePath(resolve(p));
 }
 
 function formatNativeOrWin(p: string): string {

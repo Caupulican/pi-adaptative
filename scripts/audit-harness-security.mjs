@@ -492,6 +492,7 @@ function readShellToken(command, start) {
 	let raw = "";
 	let unquoted = "";
 	let quote = null;
+	let isRedir = false;
 	while (i < command.length) {
 		const ch = command[i];
 		if (quote === "'") {
@@ -520,8 +521,16 @@ function readShellToken(command, start) {
 			i++;
 			continue;
 		}
-		if (/[\s;|\n)]/.test(ch) || (ch === "&" && command[i - 1] !== ">" && command[i - 1] !== "<" && command[i + 1] !== ">"))
+		const prev = command[i - 1];
+		if (ch === "<" || ch === ">") {
+			if (raw === "" || raw === "&" || /^\d+$/.test(raw)) isRedir = true;
+			else if (!isRedir) break;
+		} else if (
+			/[\s;|\n)]/.test(ch) ||
+			(ch === "&" && prev !== ">" && prev !== "<" && !(raw === "" && command[i + 1] === ">"))
+		) {
 			break;
+		}
 		raw += ch;
 		unquoted += ch;
 		i++;
@@ -529,24 +538,32 @@ function readShellToken(command, start) {
 	return { raw, unquoted, end: i };
 }
 
-function producerStdoutHitsPipe(unquotedSeg) {
-	let stdoutToPipe = true;
+function producerStdoutHitsPipe(unquotedSeg, isPipeStderr) {
+	let fd1 = "pipe";
+	let fd2 = isPipeStderr ? "pipe" : "stderr";
 	PRODUCER_REDIR_RE.lastIndex = 0;
 	for (let m = PRODUCER_REDIR_RE.exec(unquotedSeg); m !== null; m = PRODUCER_REDIR_RE.exec(unquotedSeg)) {
 		const [, bothRedir, fd, , target] = m;
 		if (bothRedir) {
-			stdoutToPipe = false;
+			fd1 = "file";
+			fd2 = "file";
 			continue;
 		}
-		if (fd === undefined || fd === "" || fd === "1") {
-			if (target !== "&1") stdoutToPipe = false;
+		const isStdout = fd === undefined || fd === "" || fd === "1";
+		const isStderr = fd === "2";
+		if (isStdout) {
+			if (target === "&2") fd1 = fd2;
+			else if (target !== "&1") fd1 = "file";
+		} else if (isStderr) {
+			if (target === "&1") fd2 = fd1;
+			else if (target !== "&2") fd2 = "file";
 		}
 	}
-	return stdoutToPipe;
+	return fd1 === "pipe";
 }
 
 function isPipedToShellAt(command, pipeIdx, isPipeStderr, unquotedSeg) {
-	if (!isPipeStderr && !producerStdoutHitsPipe(unquotedSeg)) return false;
+	if (!producerStdoutHitsPipe(unquotedSeg, isPipeStderr)) return false;
 	let pos = pipeIdx + (isPipeStderr ? 2 : 1);
 	let activeWrapper = null;
 	let wrapperOptionsDone = false;

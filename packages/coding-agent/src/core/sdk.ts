@@ -64,7 +64,7 @@ import { accountModelCatalogOf } from "./model-router/account-models.ts";
 import { ModelAdaptationStore } from "./models/adaptation-store.ts";
 import { FitnessStore } from "./models/fitness-store.ts";
 import { ModelRegistry } from "./models/model-registry.ts";
-import { type ModelRegistryReloadSnapshot, requestAuthOrThrow } from "./models/model-registry-contract.ts";
+import { type ProviderConfigInput, requestAuthOrThrow } from "./models/model-registry-contract.ts";
 import { findInitialModel, resolveProfileModelSettings, resolveSavedModel } from "./models/model-resolver.ts";
 import { materializeRequestAuth } from "./models/request-auth.ts";
 import type { InitialRouterPool } from "./models/session-model-scope.ts";
@@ -383,8 +383,10 @@ export async function openAgentSession(
 	let resourceLoader = options.resourceLoader;
 	let ownedResourceLoader: DefaultResourceLoader | undefined;
 	let sessionConstructed = false;
-	let mutatedRegistry = false;
-	let registrySnapshot: ModelRegistryReloadSnapshot | undefined;
+	let activationCommitted = false;
+	let didDeferredReload = false;
+	const priorConfigs = new Map<string, ProviderConfigInput>();
+	const newlyAddedNames = new Set<string>();
 	let extRuntime: ExtensionRuntime | undefined;
 	let savedPending: ExtensionRuntime["pendingProviderRegistrations"] | undefined;
 	let savedOwned: ExtensionRuntime["providerRegistrations"] | undefined;
@@ -428,7 +430,12 @@ export async function openAgentSession(
 			resourceLoader = ownedResourceLoader;
 		}
 		if (loadResources) {
-			await resourceLoader.reload();
+			if (options.resourceLoader && needsProfileReload) {
+				await resourceLoader.reload({ deferExtensionDispose: true });
+				didDeferredReload = true;
+			} else {
+				await resourceLoader.reload();
+			}
 			time("resourceLoader.reload");
 		}
 		activationSignal?.throwIfAborted();
@@ -436,11 +443,17 @@ export async function openAgentSession(
 		const runtime = initialExtensionsResult?.runtime;
 		if (runtime && (previousProviderNames.length > 0 || runtime.pendingProviderRegistrations.length > 0)) {
 			extRuntime = runtime;
-			registrySnapshot =
-				typeof modelRegistry.createReloadSnapshot === "function" ? modelRegistry.createReloadSnapshot() : undefined;
 			savedPending = [...runtime.pendingProviderRegistrations];
 			savedOwned = new Map(runtime.providerRegistrations);
-			mutatedRegistry = true;
+			const priorProviders = modelRegistry.createReloadSnapshot?.()?.registeredProviders;
+			for (const name of previousProviderNames) {
+				const prior = priorProviders?.get(name);
+				if (prior) priorConfigs.set(name, prior);
+			}
+			for (const { name } of runtime.pendingProviderRegistrations) {
+				const prior = priorProviders?.get(name);
+				if (prior && !priorConfigs.has(name)) priorConfigs.set(name, prior);
+			}
 			if (previousProviderNames.length > 0 && typeof modelRegistry.unregisterProviders === "function") {
 				modelRegistry.unregisterProviders(previousProviderNames);
 			}
@@ -449,7 +462,10 @@ export async function openAgentSession(
 				initialExtensionsResult.extensions.filter((extension) =>
 					isExtensionAllowedAtRuntime(settingsManager, extension),
 				),
-				(name, config) => modelRegistry.registerProvider(name, config),
+				(name, config) => {
+					if (!priorConfigs.has(name)) newlyAddedNames.add(name);
+					modelRegistry.registerProvider(name, config);
+				},
 				(extensionPath, error) =>
 					diagnostics.push({
 						type: "error",
@@ -1058,7 +1074,12 @@ export async function openAgentSession(
 			activationSignal?.throwIfAborted();
 			const extensionsResult = resourceLoader.getExtensions();
 			if (options.backgroundInputStartup !== "host") session.startBackgroundInputs();
+			if (didDeferredReload) {
+				await resourceLoader.commitReload?.();
+				didDeferredReload = false;
+			}
 			observeSessionCleanupRelease(session, sessionManager);
+			activationCommitted = true;
 			return {
 				session,
 				sessionManager,
@@ -1110,34 +1131,40 @@ export async function openAgentSession(
 		const failures: unknown[] = [error];
 		let resourceDisposeFailed = false;
 		let rollbackFailed = false;
-		if (!sessionConstructed) {
-			if (mutatedRegistry && registrySnapshot && typeof modelRegistry.restoreReloadSnapshot === "function") {
+		if (!activationCommitted) {
+			const namesToRemove = new Set([...newlyAddedNames, ...priorConfigs.keys()]);
+			if (namesToRemove.size > 0 || priorConfigs.size > 0) {
 				try {
-					modelRegistry.restoreReloadSnapshot(registrySnapshot);
+					if (namesToRemove.size > 0) modelRegistry.unregisterProviders?.(namesToRemove);
+					for (const [name, prior] of priorConfigs) modelRegistry.registerProvider(name, prior);
 				} catch (rollbackError) {
 					rollbackFailed = true;
 					failures.push(rollbackError);
 				}
 			}
-			if (!ownedResourceLoader && extRuntime && savedPending && savedOwned) {
+			if (!ownedResourceLoader) {
 				try {
-					extRuntime.pendingProviderRegistrations = savedPending;
-					extRuntime.providerRegistrations.clear();
-					for (const [name, registration] of savedOwned) {
-						extRuntime.providerRegistrations.set(name, registration);
+					if (didDeferredReload) {
+						await resourceLoader?.rollbackReload?.();
+					} else if (extRuntime && savedPending && savedOwned) {
+						extRuntime.pendingProviderRegistrations = savedPending;
+						extRuntime.providerRegistrations.clear();
+						for (const [name, registration] of savedOwned) {
+							extRuntime.providerRegistrations.set(name, registration);
+						}
 					}
 				} catch (rollbackError) {
 					rollbackFailed = true;
 					failures.push(rollbackError);
 				}
 			}
-			if (ownedResourceLoader) {
-				try {
-					await ownedResourceLoader.dispose();
-				} catch (disposeError) {
-					resourceDisposeFailed = true;
-					failures.push(disposeError);
-				}
+		}
+		if (!sessionConstructed && ownedResourceLoader) {
+			try {
+				await ownedResourceLoader.dispose();
+			} catch (disposeError) {
+				resourceDisposeFailed = true;
+				failures.push(disposeError);
 			}
 		}
 		if (!bundleTransferred) {

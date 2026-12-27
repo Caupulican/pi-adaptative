@@ -217,8 +217,10 @@ function isProjectInstructionLocation(
 	projectRoots: string[],
 	agentDirs: readonly string[] = [],
 ): boolean {
-	if (agentDirs.some((dir) => isPathWithin(candidatePath, dir))) return false;
+	if (isPathWithin(candidatePath, cwd)) return true;
 	if (projectRoots.some((root) => isPathWithin(candidatePath, root))) return true;
+	if (isPathWithin(candidatePath, join(resolvePath(cwd), CONFIG_DIR_NAME))) return true;
+	if (agentDirs.some((dir) => isPathWithin(candidatePath, dir))) return false;
 	const lowerName = basename(candidatePath).toLowerCase();
 	if (PROJECT_CONTEXT_FILENAMES.has(lowerName) && isPathWithin(cwd, dirname(candidatePath))) return true;
 	for (let current = resolvePath(cwd), prev = ""; current !== prev; prev = current, current = dirname(current)) {
@@ -266,12 +268,16 @@ export function isGlobalAgentsFile(
 		? fileDir.toLowerCase() === resolvedAgentDir.toLowerCase()
 		: fileDir === resolvedAgentDir;
 }
-function loadRawContextFilesFromDir(dir: string): Array<{ path: string; rawContent: string }> {
+function loadRawContextFilesFromDir(
+	dir: string,
+	shouldRead?: (filePath: string) => boolean,
+): Array<{ path: string; rawContent: string }> {
 	const candidates = ["AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD", "GEMINI.md", "GEMINI.MD"];
 	const files: Array<{ path: string; rawContent: string }> = [];
 	for (const filename of candidates) {
 		const filePath = join(dir, filename);
 		if (!existsSync(filePath)) continue;
+		if (shouldRead && !shouldRead(filePath)) continue;
 		try {
 			if (!statSync(filePath).isFile()) continue;
 			files.push({ path: filePath, rawContent: readFileSync(filePath, "utf-8") });
@@ -294,17 +300,20 @@ export function loadRawProjectContextFiles(options: {
 	const resolvedCwd = resolvePath(options.cwd);
 	const resolvedAgentDir = resolvePath(options.agentDir);
 	const platform = options.platform ?? process.platform;
+	const normalizeKey = (value: string) => (platform === "win32" ? value.toLowerCase() : value);
+	const canonicalCwd = normalizeKey(canonicalizePath(resolvedCwd));
+	const allowProject = options.includeProject === true && options.projectTrusted !== false;
 	const seen = new Set<string>();
-	const readNew = (dir: string) =>
-		loadRawContextFilesFromDir(dir).filter(({ path }) => {
-			const canonical = canonicalizePath(path);
-			const key = platform === "win32" ? canonical.toLowerCase() : canonical;
+	const readNew = (dir: string, blockProjectTargets = false) =>
+		loadRawContextFilesFromDir(dir, (filePath) => {
+			const key = normalizeKey(canonicalizePath(filePath));
+			if (blockProjectTargets && isPathWithin(key, canonicalCwd)) return false;
 			if (seen.has(key)) return false;
 			seen.add(key);
 			return true;
 		});
-	const contextFiles = readNew(resolvedAgentDir);
-	if (options.includeProject === true && options.projectTrusted !== false) {
+	const contextFiles = readNew(resolvedAgentDir, !allowProject);
+	if (allowProject) {
 		const ancestorContextFiles: Array<{ path: string; rawContent: string }> = [];
 		let currentDir = resolvedCwd;
 		const root = resolve("/");
@@ -1076,7 +1085,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 				agentDir: this.agentDir,
 				projectTrusted: this.settingsManager.isProjectTrusted(),
 				includeProject: !this.noContextFiles && this.settingsManager.getProjectContextFiles() === "on-demand",
-			});
+			}).filter((file) => this.isInstructionPathAdmitted(file.path));
 			const agentEmbeddedProfiles: Record<string, ResourceProfileSettings> = {};
 			const activeProfileNames = this.settingsManager.getActiveResourceProfileNames();
 			// Metadata-only discovery of `<resource-profile>` blocks; denied files never have instructional content exposed.

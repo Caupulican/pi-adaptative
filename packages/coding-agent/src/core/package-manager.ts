@@ -27,6 +27,7 @@ import type { Readable } from "node:stream";
 import { globSync } from "glob";
 import { settleIndependentLifecycle } from "../kernel/lifecycle-settlement.ts";
 import type { PathMetadata } from "../kernel/source-info.ts";
+import { pathContains } from "../kernel/utils/paths.ts";
 import { spawnProcess, spawnProcessSync, waitForChildProcessWithTermination } from "../utils/child-process.ts";
 import { type GitSource, parseGitUrl } from "../utils/git.ts";
 import { isOfflineModeEnabled } from "../utils/managed-tool-policy.ts";
@@ -1434,6 +1435,9 @@ export class DefaultPackageManager implements PackageManager {
 	}
 	private collectEmbeddedResourceProfiles(accumulator: ResourceAccumulator): void {
 		const activeProfileNames = this.settingsManager.getActiveResourceProfileNames();
+		const allowProjectContent =
+			this.settingsManager.isProjectTrusted() && this.settingsManager.areProjectInstructionsEnabled();
+		const canonicalCwd = allowProjectContent ? undefined : canonicalizePath(resolvePath(this.cwd));
 		const discoveredProfiles: Record<string, ResourceProfileSettings> = {};
 		for (const resourceType of RESOURCE_TYPES) {
 			if (resourceType === "themes") continue;
@@ -1454,6 +1458,7 @@ export class DefaultPackageManager implements PackageManager {
 				}
 				const scanPath = this.getResourceProfileScanPath(resourceType, path);
 				if (!scanPath) continue;
+				if (canonicalCwd && pathContains(canonicalCwd, canonicalizePath(resolvePath(scanPath)))) continue;
 				try {
 					const { size } = statSync(scanPath);
 					if (size > MAX_RESOURCE_PROFILE_SCAN_BYTES) continue;

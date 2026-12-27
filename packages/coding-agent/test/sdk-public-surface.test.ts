@@ -1,9 +1,8 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
-import { RuntimeUpdateController } from "../src/core/orchestration/runtime-update-controller.ts";
 import type { CreateAgentSessionResultPort } from "../src/core/session-runtime-ports.ts";
 import * as publicSurface from "../src/index.ts";
 import {
@@ -41,6 +40,7 @@ import {
 	hasInvisibleUnicode,
 	hasSyntaxIndependentCredential,
 	type InitialRouterPool,
+	loadProjectContextFiles,
 	ModelRegistry,
 	ObjectiveMutationLedger,
 	ORCHESTRATION_SCHEMA_VERSION,
@@ -51,7 +51,10 @@ import {
 	prepareAgentSessionRuntime,
 	RepositoryMutationObserver,
 	type ResourceProfileOptions,
-	type RuntimeUpdateController as RuntimeUpdateControllerType,
+	type RuntimeRestartRequest,
+	RuntimeUpdateController,
+	type RuntimeUpdateControllerDeps,
+	type RuntimeUpdateState,
 	readGlobalProjectTrustDefault,
 	readGoalWorkDiff,
 	readWorkDiff,
@@ -190,7 +193,11 @@ describe("SDK public surface", () => {
 		expectTypeOf<OwnerTextRange>().toBeObject();
 		expectTypeOf<SystemOneController>().toBeObject();
 		expectTypeOf<AdaptiveRuntimeReadiness>().toBeObject();
-		expectTypeOf<RuntimeUpdateControllerType>().toBeObject();
+		expect(RuntimeUpdateController).toBeTypeOf("function");
+		expectTypeOf<RuntimeUpdateController>().toBeObject();
+		expectTypeOf<RuntimeUpdateControllerDeps>().toBeObject();
+		expectTypeOf<RuntimeRestartRequest>().toBeObject();
+		expectTypeOf<RuntimeUpdateState>().toBeObject();
 		expectTypeOf<Model<Api>>().toBeObject();
 		expect(Object.isFrozen(BUILTIN_FILE_CHECKS)).toBe(true);
 		expect("GH_READ_ONLY" in publicSurface).toBe(false);
@@ -650,7 +657,7 @@ describe("SDK public surface", () => {
 							services,
 							sessionManager,
 							sessionStartEvent,
-							resourceProfiles: ["nonexistent-sdk-profile"],
+							resourceProfileJson: "{not valid json",
 						});
 						return {
 							...activated,
@@ -668,8 +675,10 @@ describe("SDK public surface", () => {
 			},
 		);
 		try {
-			expect(runtime.diagnostics.some((d) => d.message.includes("unknown-sdk-flag"))).toBe(true);
-			expect(runtime.diagnostics.some((d) => d.message.includes("nonexistent-sdk-profile"))).toBe(true);
+			expect(runtime.diagnostics.some((d) => d.type === "error" && d.message.includes("unknown-sdk-flag"))).toBe(
+				true,
+			);
+			expect(runtime.diagnostics.some((d) => d.type === "warning" && /json/i.test(d.message))).toBe(true);
 		} finally {
 			await runtime.dispose();
 		}
@@ -702,6 +711,337 @@ describe("SDK public surface", () => {
 			expect(session.runtimeUpdates).toBe(customController);
 		} finally {
 			await session.disposeAndWait();
+		}
+	});
+
+	it("restores prepared services on failed restrictive activation and retires the old provider on retry", async () => {
+		const root = makeTempDir("pi-sdk-retry-restrictive-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+
+		const dummyEnvRef = ["$SDK", "RETRY", "DUMMY", "KEY", "NOT", "REAL"].join("_");
+		const services = await createAgentSessionServices({
+			cwd,
+			agentDir,
+			authStorage: AuthStorage.inMemory(),
+			resourceLoaderOptions: {
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+				extensionFactories: [
+					(pi) => {
+						pi.registerProvider("sdk-retry-provider", {
+							baseUrl: "http://127.0.0.1:9/v1",
+							apiKey: dummyEnvRef,
+							api: "openai-completions",
+							models: [
+								{
+									id: "sdk-retry-model",
+									name: "SDK Retry Model",
+									reasoning: false,
+									input: ["text"],
+									cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+									contextWindow: 16_384,
+									maxTokens: 4_096,
+								},
+							],
+						});
+					},
+				],
+			},
+		});
+		const failingProfile: OrchestrationProfile = {
+			schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+			profileId: "sdk-retry-missing-model",
+			description: "Profile forcing failure during restrictive activation.",
+			role: "explorer",
+			modelPolicy: {
+				mode: "fixed",
+				candidates: [{ provider: "missing-provider", modelId: "missing-model", thinkingLevel: "off" }],
+			},
+			capabilityCeiling: ["filesystem.read"],
+			readOnly: true,
+			toolNames: ["read"],
+			resourceProfileNames: [],
+			dispatchProfileIds: [],
+			budget: { maxTokens: 100_000 },
+			maxConcurrent: 1,
+			leaseTtlMs: 60_000,
+			requireIndependentVerification: false,
+			createdAt: "2026-10-08T00:00:00.000Z",
+			updatedAt: "2026-10-08T00:00:00.000Z",
+		};
+		let session: CreateAgentSessionResult["session"] | undefined;
+		try {
+			expect(services.modelRegistry.find("sdk-retry-provider", "sdk-retry-model")?.id).toBe("sdk-retry-model");
+			await expect(
+				createAgentSessionFromServices({
+					services,
+					sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+					resourceProfileDefinitions: { empty: { extensions: { block: ["*"] } } },
+					resourceProfiles: ["empty"],
+					orchestrationProfile: failingProfile,
+				}),
+			).rejects.toThrow(/sdk-retry-missing-model/);
+			expect(services.modelRegistry.find("sdk-retry-provider", "sdk-retry-model")?.id).toBe("sdk-retry-model");
+
+			const retried = await createAgentSessionFromServices({
+				services,
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				resourceProfileDefinitions: { empty: { extensions: { block: ["*"] } } },
+				resourceProfiles: ["empty"],
+			});
+			session = retried.session;
+			expect(services.modelRegistry.find("sdk-retry-provider", "sdk-retry-model")).toBeUndefined();
+		} finally {
+			if (session) await session.disposeAndWait();
+			else await services.resourceLoader.dispose?.();
+		}
+	});
+
+	it("keeps interleaved concurrent provider registrations when another session open fails", async () => {
+		const root = makeTempDir("pi-sdk-concurrent-provider-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+
+		const authStorage = AuthStorage.inMemory();
+		const modelRegistry = ModelRegistry.create(authStorage);
+		const settingsManager = SettingsManager.inMemory();
+		const dummyEnvRef = ["$SDK", "CONC", "DUMMY", "KEY", "NOT", "REAL"].join("_");
+		const sampleModel = (id: string, name: string) => ({
+			id,
+			name,
+			reasoning: false,
+			input: ["text"] as ("text" | "image")[],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 16_384,
+			maxTokens: 4_096,
+		});
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+			extensionFactories: [
+				(pi) => {
+					pi.registerProvider("sdk-concurrent-failed", {
+						baseUrl: "http://127.0.0.1:9/v1",
+						apiKey: dummyEnvRef,
+						api: "openai-completions",
+						models: [sampleModel("failed-model", "Failed Model")],
+					});
+				},
+			],
+		});
+		await loader.reload();
+
+		const originalRegister = modelRegistry.registerProvider.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "registerProvider").mockImplementation((name, config) => {
+			originalRegister(name, config);
+			if (name === "sdk-concurrent-failed") {
+				originalRegister("sdk-concurrent-survivor", {
+					baseUrl: "http://127.0.0.1:9/v1",
+					apiKey: dummyEnvRef,
+					api: "openai-completions",
+					models: [sampleModel("survivor-model", "Survivor Model")],
+				});
+			}
+		});
+
+		const failingProfile: OrchestrationProfile = {
+			schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+			profileId: "sdk-concurrent-missing-model",
+			description: "Profile forcing failure after interleaved registration.",
+			role: "explorer",
+			modelPolicy: {
+				mode: "fixed",
+				candidates: [{ provider: "missing-provider", modelId: "missing-model", thinkingLevel: "off" }],
+			},
+			capabilityCeiling: ["filesystem.read"],
+			readOnly: true,
+			toolNames: ["read"],
+			resourceProfileNames: [],
+			dispatchProfileIds: [],
+			budget: { maxTokens: 100_000 },
+			maxConcurrent: 1,
+			leaseTtlMs: 60_000,
+			requireIndependentVerification: false,
+			createdAt: "2026-10-08T00:00:00.000Z",
+			updatedAt: "2026-10-08T00:00:00.000Z",
+		};
+
+		try {
+			await expect(
+				createAgentSession({
+					cwd,
+					agentDir,
+					settingsManager,
+					resourceLoader: loader,
+					authStorage,
+					modelRegistry,
+					sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+					orchestrationProfile: failingProfile,
+					systemOneEnabled: false,
+				}),
+			).rejects.toThrow(/sdk-concurrent-missing-model/);
+			expect(modelRegistry.find("sdk-concurrent-failed", "failed-model")).toBeUndefined();
+			expect(modelRegistry.find("sdk-concurrent-survivor", "survivor-model")?.id).toBe("survivor-model");
+		} finally {
+			await loader.dispose();
+		}
+	});
+
+	it("rolls back registered providers on late post-construction failure", async () => {
+		const root = makeTempDir("pi-sdk-late-rollback-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+
+		const authStorage = AuthStorage.inMemory();
+		const modelRegistry = ModelRegistry.create(authStorage);
+		const settingsManager = SettingsManager.inMemory();
+		const dummyEnvRef = ["$SDK", "LATE", "DUMMY", "KEY", "NOT", "REAL"].join("_");
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+			extensionFactories: [
+				(pi) => {
+					pi.registerProvider("sdk-late-fail-provider", {
+						baseUrl: "http://127.0.0.1:9/v1",
+						apiKey: dummyEnvRef,
+						api: "openai-completions",
+						models: [
+							{
+								id: "late-fail-model",
+								name: "Late Fail Model",
+								reasoning: false,
+								input: ["text"],
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+								contextWindow: 16_384,
+								maxTokens: 4_096,
+							},
+						],
+					});
+				},
+			],
+		});
+		await loader.reload();
+
+		try {
+			await expect(
+				createAgentSession({
+					cwd,
+					agentDir,
+					settingsManager,
+					resourceLoader: loader,
+					authStorage,
+					modelRegistry,
+					sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+					executionLoopMode: "objective_primary",
+					systemOneEnabled: false,
+				}),
+			).rejects.toThrow(/objective_primary cannot start: missing required binding/);
+			expect(modelRegistry.find("sdk-late-fail-provider", "late-fail-model")).toBeUndefined();
+			expect(loader.getExtensions().runtime.pendingProviderRegistrations.length).toBeGreaterThan(0);
+		} finally {
+			await loader.dispose();
+		}
+	});
+
+	it("skips a pre-existing global agentDir AGENTS.md symlink targeting a denied cwd when projectTrusted is false", async () => {
+		const root = makeTempDir("pi-sdk-global-symlink-");
+		const cwd = join(root, "denied-project");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const targetPath = join(cwd, "AGENTS.md");
+		const aliasPath = join(agentDir, "AGENTS.md");
+		writeFileSync(targetPath, "DENIED_PROJECT_SYMLINK_SECRET\n");
+		try {
+			symlinkSync(targetPath, aliasPath);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "EPERM" || code === "EACCES") {
+				console.warn(`Skipping global AGENTS.md symlink test due to ${code}`);
+				return;
+			}
+			throw error;
+		}
+
+		expect(loadProjectContextFiles({ cwd, agentDir, projectTrusted: false, includeProject: false })).toEqual([]);
+		const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+		});
+		try {
+			await loader.reload();
+			const files = loader.getAgentsFiles().agentsFiles;
+			expect(files.some((file) => file.path === aliasPath)).toBe(false);
+			expect(files.every((file) => !(file.content ?? "").includes("DENIED_PROJECT_SYMLINK_SECRET"))).toBe(true);
+		} finally {
+			await loader.dispose();
+		}
+	});
+
+	it("blocks project instructions when cwd is nested inside agentDir and projectTrusted is false", async () => {
+		const root = makeTempDir("pi-sdk-nested-agentdir-");
+		const agentDir = join(root, "agent");
+		const cwd = join(agentDir, "nested-checkout");
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		const globalAgentsPath = join(agentDir, "AGENTS.md");
+		const nestedAgentsPath = join(cwd, "AGENTS.md");
+		const nestedSystemPath = join(cwd, ".pi", "SYSTEM.md");
+		const nestedExtPath = join(cwd, ".pi", "nested-ext.ts");
+		writeFileSync(globalAgentsPath, "GLOBAL_AGENT_OK\n");
+		writeFileSync(nestedAgentsPath, "NESTED_PROJECT_AGENTS_BLOCKED\n");
+		writeFileSync(nestedSystemPath, "NESTED_PROJECT_SYSTEM_BLOCKED\n");
+		writeFileSync(nestedExtPath, "export default function () {}\n");
+
+		const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			systemPrompt: nestedSystemPath,
+			additionalExtensionPaths: [nestedExtPath],
+		});
+		try {
+			await loader.reload();
+			const files = loader.getAgentsFiles().agentsFiles;
+			expect(files.some((file) => file.path === globalAgentsPath && file.content?.includes("GLOBAL_AGENT_OK"))).toBe(
+				true,
+			);
+			expect(files.some((file) => file.path === nestedAgentsPath)).toBe(false);
+			expect(loader.getSystemPrompt() ?? "").not.toContain("NESTED_PROJECT_SYSTEM_BLOCKED");
+			expect(loader.getExtensions().extensions.some((ext) => ext.path === nestedExtPath)).toBe(false);
+		} finally {
+			await loader.dispose();
 		}
 	});
 });

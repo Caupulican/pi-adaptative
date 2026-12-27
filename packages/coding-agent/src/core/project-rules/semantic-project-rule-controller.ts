@@ -82,9 +82,27 @@ export function compileRulesFromText(text: string, sourcePath: string): Semantic
 	const lines = scanText.split("\n"),
 		rules: SemanticRule[] = [];
 	let currentPhase: RulePhase = "mutation";
+	let openFence: { char: string; len: number } | undefined;
 	for (let i = 0; i < lines.length; i++) {
-		const marker = SEMANTIC_RULE_MARKER.exec(lines[i]!);
-		const line = lines[i]!.replace(SEMANTIC_RULE_MARKER, "").trim();
+		const raw = lines[i]!;
+		if (openFence) {
+			const closeMatch = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(raw);
+			if (closeMatch && closeMatch[1]![0] === openFence.char && closeMatch[1]!.length >= openFence.len) {
+				openFence = undefined;
+			}
+			continue;
+		}
+		const openMatch = /^[ \t]*(`{3,}|~{3,})/.exec(raw);
+		if (openMatch) {
+			const markerText = openMatch[1]!;
+			const info = raw.slice(openMatch[0].length);
+			if (markerText[0] !== "`" || !info.includes("`")) {
+				openFence = { char: markerText[0]!, len: markerText.length };
+				continue;
+			}
+		}
+		const marker = SEMANTIC_RULE_MARKER.exec(raw);
+		const line = raw.replace(SEMANTIC_RULE_MARKER, "").trim();
 		if (!line) continue;
 		const lineLower = line.toLowerCase();
 		if (lineLower.includes("postflight")) currentPhase = "task_postflight";
@@ -276,7 +294,7 @@ export class SemanticProjectRuleController {
 					return "match";
 				}
 				if (full !== undefined) {
-					const safeFull = truncatedSet.has(f) ? full.replace(/[A-Za-z0-9_$-]+$/, "") : full;
+					const safeFull = truncatedSet.has(f) ? full.replace(/[A-Za-z0-9_]+$/, "") : full;
 					if (safeFull && hasSyntaxIndependentCredential(safeFull)) {
 						push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
 						return "match";

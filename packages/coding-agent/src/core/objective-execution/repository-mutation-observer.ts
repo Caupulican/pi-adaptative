@@ -373,7 +373,8 @@ export class RepositoryMutationObserver {
 		let typedReport: TypedObservationReport | undefined;
 		try {
 			if (!this.isCurrentBranch(token)) return;
-			if (consumeProcessTreeUntracked(token.cwd)) this.mark(token.objectiveId, "process_tree_untracked");
+			const processTreeUntracked = consumeProcessTreeUntracked(token.cwd);
+			if (processTreeUntracked) this.mark(token.objectiveId, "process_tree_untracked");
 			if (token.workEvidenceStatus === "unversioned") return;
 			let after: RepoDeliveryFingerprint;
 			try {
@@ -389,7 +390,7 @@ export class RepositoryMutationObserver {
 				this.mark(token.objectiveId, reason, repositoryRoot);
 				await this.recordObservedChange(token, repositoryRoot, [], {
 					operationSucceeded: input.operationSucceeded,
-					diagnostic: reason,
+					diagnostic: processTreeUntracked ? "process_tree_untracked" : reason,
 				});
 				return;
 			}
@@ -402,23 +403,25 @@ export class RepositoryMutationObserver {
 					declaredPaths,
 					operationSucceeded: input.operationSucceeded,
 				};
-				if (changed.length === 0) {
+				if (changed.length === 0 && !processTreeUntracked) {
 					await this.closeObservationToken(token);
 					return;
 				}
-				if (input.operationSucceeded) {
+				if (changed.length > 0 && input.operationSucceeded) {
 					this.advanceInflightObservationsForTypedWrite(token, repositoryRoot, declaredPaths, changed, after);
 				}
 				await this.recordObservedChange(token, repositoryRoot, changed, {
 					operationSucceeded: input.operationSucceeded,
+					...(processTreeUntracked ? { diagnostic: "process_tree_untracked", pathScope: "repository" } : {}),
 				});
 				return;
 			}
-			if (after.digest === token.before.digest) {
+			if (after.digest === token.before.digest && !processTreeUntracked) {
 				await this.closeObservationToken(token);
 				return;
 			}
-			const rawChanged = changedPaths(token.before.entries, after.entries);
+			const rawChanged =
+				after.digest === token.before.digest ? [] : changedPaths(token.before.entries, after.entries);
 			// HEAD/index moves can introduce clean files invisible to dirty entries, so keep repository scope.
 			const metadataChanged = after.head !== token.before.head || after.indexDigest !== token.before.indexDigest;
 			let changed = rawChanged;
@@ -429,16 +432,18 @@ export class RepositoryMutationObserver {
 						after.entries.get(filePath) !== token.concurrentTypedEntries.get(filePath),
 				);
 			}
-			if (!metadataChanged && rawChanged.length > 0 && changed.length === 0) {
+			if (!processTreeUntracked && !metadataChanged && rawChanged.length > 0 && changed.length === 0) {
 				await this.closeObservationToken(token);
 				return;
 			}
 			await this.recordObservedChange(token, repositoryRoot, changed, {
 				operationSucceeded: input.operationSucceeded,
-				...(metadataChanged || rawChanged.length === 0 ? { pathScope: "repository" } : {}),
+				...(metadataChanged || rawChanged.length === 0 || processTreeUntracked ? { pathScope: "repository" } : {}),
+				...(processTreeUntracked ? { diagnostic: "process_tree_untracked" } : {}),
 			});
 			if (!this.isCurrentBranch(token)) return;
 			if (
+				!processTreeUntracked &&
 				!metadataChanged &&
 				this.recordConcurrentShellObservation(token.objectiveId, repositoryRoot, token.cwd, changed)
 			)
@@ -691,11 +696,13 @@ export class RepositoryMutationObserver {
 				],
 				operationSucceeded: input.operationSucceeded,
 				effect: token.effect,
-				...(input.diagnostic
-					? { diagnostic: input.diagnostic }
-					: previous?.diagnostic
-						? { diagnostic: previous.diagnostic }
-						: {}),
+				...(previous?.diagnostic === "process_tree_untracked"
+					? { diagnostic: "process_tree_untracked" }
+					: input.diagnostic
+						? { diagnostic: input.diagnostic }
+						: previous?.diagnostic
+							? { diagnostic: previous.diagnostic }
+							: {}),
 				...(token.branchAnchor ? { branchAnchor: token.branchAnchor } : {}),
 			});
 			this.volatileEvidence.set(token.objectiveId, pending);

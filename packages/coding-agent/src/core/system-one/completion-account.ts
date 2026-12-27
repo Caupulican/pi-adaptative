@@ -18,9 +18,11 @@ import { decideByAuthority } from "./authority-line.ts";
 import { DEFAULT_SYSTEM_ONE_CONFIG, type SystemOneConfig } from "./config.ts";
 import { ModelEvaluationBudgetError } from "./model-evaluation-batches.ts";
 import type { CompletionRejectionDetail } from "./policy.ts";
-import { type AddedSuppression, addedSuppressions } from "./suppression-scan.ts";
+import { type AddedSuppression, addedSuppressions, decodeGitCQuoted, parseDiffGitHeader } from "./suppression-scan.ts";
 import type { ExecutionState, Observation } from "./types.ts";
 import { unsettledQuestionId, verdictAt } from "./unsettled-ladder.ts";
+
+export { decodeGitCQuoted, parseDiffGitHeader };
 
 export const COMPLETION_ACCOUNT_LIMITS = {
 	changes: 50,
@@ -220,7 +222,8 @@ export interface AccountOptions {
 }
 
 function normalizePath(path: string): string {
-	return path.replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
+	const native = process.platform === "win32" ? path.replaceAll("\\", "/") : path;
+	return native.replace(/^\.\//, "").replace(/\/+$/, "");
 }
 
 /** Resolve one file identity; a shared suffix must never stand for several files. */
@@ -239,81 +242,6 @@ function resolvePath(path: string, candidates: readonly string[]): string | unde
 export function completionChangedPaths(observed: readonly string[], recorded: readonly string[]): string[] {
 	const paths = [...new Set(observed)];
 	return [...new Set([...paths, ...recorded.map((path) => resolvePath(path, paths) ?? path)])];
-}
-
-const GIT_C_ESCAPES: Record<string, number> = {
-	a: 0x07,
-	b: 0x08,
-	f: 0x0c,
-	n: 0x0a,
-	r: 0x0d,
-	t: 0x09,
-	v: 0x0b,
-	"\\": 0x5c,
-	'"': 0x22,
-};
-
-function decodeGitCQuoted(input: string, start: number): { readonly value: string; readonly next: number } | undefined {
-	if (input[start] !== '"') return undefined;
-	const bytes: number[] = [];
-	let i = start + 1;
-	while (i < input.length) {
-		const ch = input[i]!;
-		if (ch === '"') return { value: Buffer.from(bytes).toString("utf8"), next: i + 1 };
-		if (ch === "\\") {
-			i++;
-			if (i >= input.length) return undefined;
-			const esc = input[i]!;
-			const mapped = GIT_C_ESCAPES[esc];
-			if (mapped !== undefined) {
-				bytes.push(mapped);
-				i++;
-				continue;
-			}
-			const octal = input.slice(i, i + 3);
-			if (/^[0-7]{3}$/.test(octal)) {
-				const byte = Number.parseInt(octal, 8);
-				if (byte > 0xff) return undefined;
-				bytes.push(byte);
-				i += 3;
-				continue;
-			}
-			return undefined;
-		}
-		const cp = input.codePointAt(i)!;
-		const char = String.fromCodePoint(cp);
-		for (const byte of Buffer.from(char, "utf8")) bytes.push(byte);
-		i += char.length;
-	}
-	return undefined;
-}
-
-function parseDiffGitHeader(line: string): { readonly from: string; readonly to: string } | undefined {
-	const prefix = "diff --git ";
-	const cleaned = line.endsWith("\r") ? line.slice(0, -1) : line;
-	if (!cleaned.startsWith(prefix)) return undefined;
-	const rest = cleaned.slice(prefix.length);
-	if (rest[0] === '"') {
-		const first = decodeGitCQuoted(rest, 0);
-		if (!first?.value.startsWith("a/") || rest[first.next] !== " ") return undefined;
-		const pos = first.next + 1;
-		if (rest[pos] === '"') {
-			const second = decodeGitCQuoted(rest, pos);
-			if (!second?.value.startsWith("b/") || second.next !== rest.length) return undefined;
-			return { from: first.value.slice(2), to: second.value.slice(2) };
-		}
-		if (!rest.slice(pos).startsWith("b/")) return undefined;
-		return { from: first.value.slice(2), to: rest.slice(pos + 2) };
-	}
-	if (rest.endsWith('"')) {
-		const quoteIdx = rest.indexOf(' "');
-		if (quoteIdx <= 0 || !rest.startsWith("a/")) return undefined;
-		const second = decodeGitCQuoted(rest, quoteIdx + 1);
-		if (!second?.value.startsWith("b/") || second.next !== rest.length) return undefined;
-		return { from: rest.slice(2, quoteIdx), to: second.value.slice(2) };
-	}
-	const match = /^a\/(.+?) b\/(.+)$/.exec(rest);
-	return match ? { from: match[1]!, to: match[2]! } : undefined;
 }
 
 /** The paths named by a patch's `diff --git` headers, preserving any repository qualification. */
@@ -446,7 +374,8 @@ function citedEvidenceIds(state: AccountContext["state"]): string[] {
 /** An assumption accounts for a changed file when its claim names the file. */
 function claimNamesPath(claim: string, path: string): boolean {
 	const name = normalizePath(path).split("/").pop() ?? path;
-	return claim.replaceAll("\\", "/").includes(name);
+	const target = process.platform === "win32" ? claim.replaceAll("\\", "/") : claim;
+	return target.includes(name);
 }
 
 export const COMPLETION_ACCOUNT_GUIDANCE = `Complete repository work with \`account\`: { changes: [{ path, reason, serves: [requirement id or supported file], evidenceIds? }], assumptions: [{ claim, evidenceIds }], regressions: [{ path, evidenceIds }], cause: { claim, evidenceIds, paths? } for a bug fix }. Cover every changed file. path accepts a string or up to ${COMPLETION_ACCOUNT_LIMITS.pathsPerChange} explicit paths sharing reason, serves and evidenceIds. No directories, globs or ambiguous suffixes. For interacting parts, name the sequence and combined outcome in regressions.path and cite evidence showing them together. Use ids from \`get\`. cause.paths selects complete diffs. Never shrink production code to fit review limits.`;

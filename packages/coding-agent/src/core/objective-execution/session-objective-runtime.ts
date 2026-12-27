@@ -306,10 +306,12 @@ export class SessionObjectiveRuntime {
 
 	/** Read trusted objective and attempt evidence plus resolved artifacts from a single runtime snapshot. */
 	getCanonicalEvidenceSnapshot(objectiveId: string): {
+		readonly snapshot: TaskRuntimeProjection;
 		readonly artifacts: readonly DeliveryArtifact[];
 		readonly evidence: readonly EvidenceContract[];
 	} {
-		return this.collectCanonicalEvidence(objectiveId, this.deps.runtime.getSnapshot());
+		const snapshot = this.deps.runtime.getSnapshot();
+		return { snapshot, ...this.collectCanonicalEvidence(objectiveId, snapshot) };
 	}
 
 	/** Trusted objective-level and attempt-level acceptance evidence with namespaced attempt IDs. */

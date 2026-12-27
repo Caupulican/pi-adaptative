@@ -6,7 +6,7 @@
 
 import { randomUUID } from "node:crypto";
 import { settledAnswer } from "../../kernel/decision/noul.ts";
-import { sha256Json } from "../../kernel/utils/sha256.ts";
+import { sha256Json, sha256Prefix } from "../../kernel/utils/sha256.ts";
 import type {
 	AdaptiveCapabilityController,
 	AdaptiveResolutionController,
@@ -93,6 +93,7 @@ import {
 	type WorkerRouteAdmission,
 } from "./objective-route.ts";
 import {
+	collectNewlySettledAttempts,
 	dispatchObjectiveRoute,
 	executeObjectiveRetrieval,
 	executeObjectiveSpecialist,
@@ -100,6 +101,8 @@ import {
 	executeWithRouteAdmission,
 	type ObjectiveWaiter,
 	ObjectiveWorkerWait,
+	type PendingResponsibilityCheck,
+	runPostMutationGuard,
 } from "./objective-route-execution.ts";
 import {
 	composeObjectiveRoute,
@@ -175,6 +178,7 @@ export interface ObjectiveExecutionControllerDeps {
 		getArtifacts?(objectiveId: string): Promise<readonly DeliveryArtifact[]> | readonly DeliveryArtifact[];
 		getAcceptanceEvidence?(objectiveId: string): Promise<readonly EvidenceContract[]> | readonly EvidenceContract[];
 		getCanonicalEvidenceSnapshot?(objectiveId: string): {
+			readonly snapshot?: TaskRuntimeProjection;
 			readonly artifacts: readonly { artifactId?: string; path: string; kind?: string; unresolved?: true }[];
 			readonly evidence: readonly EvidenceContract[];
 		};
@@ -326,6 +330,7 @@ export class ObjectiveExecutionController {
 	private readonly routeAcknowledgments = new WeakMap<ObjectiveRoute, RouteAcknowledgment>();
 	private readonly routeWaitAttempts = new WeakMap<ObjectiveRoute, readonly AttemptRuntimeState[]>();
 	private readonly completedVerificationRecoveries = new Map<string, string>();
+	private readonly pendingResponsibilityChecks = new Map<string, PendingResponsibilityCheck>();
 	private cycleCounter = 0;
 	private _lastBinding?: ExpertBinding;
 	private _lastRoute?: ObjectiveRoute;
@@ -830,6 +835,7 @@ export class ObjectiveExecutionController {
 			signal?.throwIfAborted();
 			const runtime = await this.deps.runtime.reconcileObjective(objectiveId);
 			this.assertExecutionCurrent(objectiveId, signal);
+			await this.flushPendingResponsibilityCheck(objectiveId, runtime, signal);
 			if (this.isCancelled(objectiveId, runtime)) {
 				const bundle = await this.buildBundle(objectiveId, "cancelled", runtime);
 				return {
@@ -1184,6 +1190,7 @@ export class ObjectiveExecutionController {
 					// Check reruns can replace the previous proof. Review the synchronized receipts that just ran.
 					const runtime = await this.deps.runtime.reconcileObjective(objectiveId);
 					this.assertExecutionCurrent(objectiveId, signal);
+					await this.flushPendingResponsibilityCheck(objectiveId, runtime, signal);
 					const profile = resolveEffectiveCompletionProfile({
 						requestedProfile: this.deps.completionProfile,
 						steeringMode: this.deps.steeringPlane?.policy.mode,
@@ -1621,6 +1628,13 @@ export class ObjectiveExecutionController {
 						!!recovery,
 						lifetime,
 					);
+					if (this.pendingResponsibilityChecks.has(objectiveId)) {
+						await this.flushPendingResponsibilityCheck(
+							objectiveId,
+							await this.deps.runtime.reconcileObjective(objectiveId),
+							signal,
+						);
+					}
 					break;
 				}
 			}
@@ -1677,6 +1691,21 @@ export class ObjectiveExecutionController {
 			}
 		}
 	}
+	private async flushPendingResponsibilityCheck(
+		objectiveId: string,
+		runtime: TaskRuntimeProjection,
+		signal?: AbortSignal,
+	): Promise<void> {
+		const pending = this.pendingResponsibilityChecks.get(objectiveId);
+		if (!pending) return;
+		const settled = collectNewlySettledAttempts(runtime, objectiveId, pending.preAttemptIds);
+		if (settled.length === 0) return;
+		this.pendingResponsibilityChecks.delete(objectiveId);
+		await runPostMutationGuard(
+			{ deps: this.deps },
+			{ objectiveId, taskId: pending.taskId, responsibility: pending.responsibility, attempts: settled, signal },
+		);
+	}
 	private async _dispatchWithExpertSelection(
 		objectiveId: string,
 		route: ObjectiveRoute,
@@ -1688,6 +1717,7 @@ export class ObjectiveExecutionController {
 			{
 				deps: this.deps,
 				cycle: this.cycleCounter,
+				pendingResponsibilityChecks: this.pendingResponsibilityChecks,
 				assertCurrent: () => this.assertExecutionCurrent(objectiveId, signal),
 				noteExecutor: (executor) => this._noteExecutor(route, runtime, executor),
 				noteBinding: (taskId, binding) => {
@@ -1753,12 +1783,9 @@ export class ObjectiveExecutionController {
 		verificationMatrix: Record<string, unknown>;
 		acceptanceEvidence: readonly EvidenceContract[];
 	}> {
-		const objRecord = runtime.objectives[objectiveId];
-		const evidenceRevision =
-			(await this.deps.evidence?.getEvidenceRevision?.(objectiveId)) ??
-			(await this.deps.runtime.getEvidenceRevision?.(objectiveId)) ??
-			evidenceMarkerOf(runtime, objectiveId, this.deps.getGoalProgress?.());
 		const canonical = this.deps.runtime.getCanonicalEvidenceSnapshot?.(objectiveId);
+		const snapshot = canonical?.snapshot ?? runtime;
+		const objRecord = snapshot.objectives[objectiveId];
 		const artifacts = canonical?.artifacts ?? (await this.deps.runtime.getArtifacts?.(objectiveId)) ?? [];
 		const rawEvidence =
 			canonical?.evidence ??
@@ -1766,6 +1793,22 @@ export class ObjectiveExecutionController {
 			objRecord?.evidence ??
 			[];
 		const acceptanceEvidence = rawEvidence.filter((e) => e.trusted === true);
+		const externalRevision = await this.deps.evidence?.getEvidenceRevision?.(objectiveId);
+		let evidenceRevision: number;
+		if (externalRevision !== undefined) {
+			evidenceRevision = externalRevision;
+		} else if (canonical) {
+			const baseMarker = evidenceMarkerOf(snapshot, objectiveId, this.deps.getGoalProgress?.());
+			const evidenceDigest = acceptanceEvidence
+				.map((e) => [e.evidenceId, e.kind, e.summary, e.artifactIds])
+				.sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+			evidenceRevision =
+				2 ** 48 + sha256Prefix(JSON.stringify([baseMarker, acceptanceEvidence.length, evidenceDigest]), 6);
+		} else {
+			evidenceRevision =
+				(await this.deps.runtime.getEvidenceRevision?.(objectiveId)) ??
+				evidenceMarkerOf(snapshot, objectiveId, this.deps.getGoalProgress?.());
+		}
 		const verificationMatrix: Record<string, unknown> = {};
 		for (const e of acceptanceEvidence) {
 			if (e.kind === "test" || e.kind === "review") verificationMatrix[e.evidenceId] = e.summary;

@@ -323,7 +323,12 @@ export { managerSessionHomeNow } from "./core/orchestration/orchestration-homes.
 export * from "./core/orchestration/policy-compiler.ts";
 export * from "./core/orchestration/profile-registry.ts";
 export * from "./core/orchestration/profile-store.ts";
-export type { RuntimeUpdateController } from "./core/orchestration/runtime-update-controller.ts";
+export {
+	type RuntimeRestartRequest,
+	RuntimeUpdateController,
+	type RuntimeUpdateControllerDeps,
+	type RuntimeUpdateState,
+} from "./core/orchestration/runtime-update-controller.ts";
 export {
 	acquireSessionBundleLease,
 	type OrchestrationHome,

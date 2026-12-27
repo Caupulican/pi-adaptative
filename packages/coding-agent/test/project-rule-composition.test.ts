@@ -21,6 +21,7 @@ import { SessionObjectiveRuntime } from "../src/core/objective-execution/session
 import { emptyProjection } from "../src/core/orchestration/task-runtime-projection.ts";
 import {
 	BUILTIN_FILE_CHECKS,
+	detectDynamicImportCall,
 	hasSyntaxIndependentCredential,
 	matchesFileScope,
 	scanTemplateCredentials,
@@ -36,6 +37,8 @@ import { SessionProjectRules } from "../src/core/project-rules/session-project-r
 import { SystemOneDisabledError } from "../src/core/system-one/access.ts";
 import { diffForPath, patchPaths } from "../src/core/system-one/completion-account.ts";
 import type { TerminalCompletionOptions } from "../src/core/system-one/completion-proof.ts";
+import { createSessionWorkEvidenceJournal, readGoalWorkDiff } from "../src/core/system-one/session-work-diff.ts";
+import { addedSuppressions } from "../src/core/system-one/suppression-scan.ts";
 import { captureWorkBaseline } from "../src/core/system-one/work-diff.ts";
 import { withoutInheritedGitLocation } from "../src/core/util/exec.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
@@ -2766,5 +2769,311 @@ it("closes R9/R10-A delivery-root, literal-pathspec, canonical-evidence, and rep
 		rmSync(outside, { recursive: true, force: true });
 		rmSync(repoA, { recursive: true, force: true });
 		rmSync(repoB, { recursive: true, force: true });
+	}
+});
+
+it("closes R11 fenced-code compilation, header budget, identifier truncation, postfix ++/--, delivery guards, suppressions, and recovery contracts", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r11-"));
+	const nonGitDir = mkdtempSync(join(tmpdir(), "pi-r11-nongit-"));
+	const repo = mkdtempSync(join(tmpdir(), "pi-r11-repo-"));
+	const emptyGitConfig = join(dir, "empty.gitconfig");
+	writeFileSync(emptyGitConfig, "", "utf-8");
+	const isAmbientGitKey = (key: string) =>
+		key === "GIT_CONFIG" ||
+		key === "GIT_CONFIG_COUNT" ||
+		key === "GIT_CONFIG_GLOBAL" ||
+		key === "GIT_CONFIG_NOSYSTEM" ||
+		key.startsWith("GIT_CONFIG_KEY_") ||
+		key.startsWith("GIT_CONFIG_VALUE_");
+	const savedGitEnv: Record<string, string | undefined> = {};
+	for (const key of Object.keys(process.env)) {
+		if (isAmbientGitKey(key)) {
+			savedGitEnv[key] = process.env[key];
+			delete process.env[key];
+		}
+	}
+	process.env.GIT_CONFIG_NOSYSTEM = "1";
+	process.env.GIT_CONFIG_GLOBAL = emptyGitConfig;
+	const gitEnv: NodeJS.ProcessEnv = {
+		...withoutInheritedGitLocation(process.env),
+		GIT_CONFIG_NOSYSTEM: "1",
+		GIT_CONFIG_GLOBAL: emptyGitConfig,
+	};
+	delete gitEnv.GIT_CONFIG;
+	const gitCmdArgs = [
+		"-c",
+		"user.email=test@example.com",
+		"-c",
+		"user.name=Test User",
+		"-c",
+		"commit.gpgsign=false",
+		"-c",
+		"core.hooksPath=/dev/null",
+	];
+	const runGit = (cwd: string, ...args: string[]) =>
+		execFileSync("git", [...gitCmdArgs, ...args], { cwd, env: gitEnv, encoding: "utf8" });
+
+	try {
+		// Unverified delivery root rejected across pushTag, proveDelivery, and proveTag.
+		expect(resolvePhysicalDeliveryRoot(nonGitDir).valid).toBe(false);
+		const unverified = createRepoGitDelivery(nonGitDir);
+		await expect(
+			unverified.pushTag({ name: "v1.0.0", remote: "origin", expectedSha: "0".repeat(40) }),
+		).rejects.toThrow("delivery_repository_unverified");
+		await expect(unverified.proveDelivery({ candidateUntrackedPaths: [] })).rejects.toThrow(
+			"delivery_repository_unverified",
+		);
+		await expect(unverified.proveTag("v1.0.0")).rejects.toThrow("delivery_repository_unverified");
+
+		// Fenced code blocks ignored for both phase headers and bullet rules, preserving 1-based line numbers.
+		const fencedDoc = [
+			"## Mutation",
+			"- Keep functions small",
+			"```md",
+			"## Completion",
+			"- Ignore bullet in backtick fence",
+			"```",
+			"~~~yaml",
+			"- Ignore bullet in tilde fence",
+			"~~~",
+			"- Validate inputs",
+			"````md",
+			"```",
+			"- Still inside four-backtick fence",
+			"```",
+			"````",
+			"- Final rule",
+		].join("\n");
+		const fencedRules = compileRulesFromText(fencedDoc, "AGENTS.md");
+		expect(fencedRules.map((r) => ({ text: r.text, line: r.source.line, phase: r.phase }))).toEqual([
+			{ text: "Keep functions small", line: 2, phase: "mutation" },
+			{ text: "Validate inputs", line: 10, phase: "mutation" },
+			{ text: "Final rule", line: 16, phase: "mutation" },
+		]);
+
+		// Unterminated YAML header exhausting line/char budget fails closed with [].
+		const longYamlComments = ["---", ...Array.from({ length: 260 }, (_, idx) => `# comment ${idx}`), "- Rule"].join(
+			"\n",
+		);
+		expect(compileRulesFromText(longYamlComments, ".pi/rules/long-header.md")).toEqual([]);
+		expect(compileRulesFromText(`---\n# ${"c".repeat(8200)}\n- Rule\n`, ".pi/rules/wide-header.md")).toEqual([]);
+
+		// Truncated >32 KiB minified line retains complete key followed by hyphenated suffix crossing boundary.
+		const awsKey = ["AKIA", "0123456789ABCDEF"].join("");
+		const credCtrl = new SemanticProjectRuleController(
+			compileRulesFromText("- Never hardcode key material", "AGENTS.md"),
+			{ getDecisionEngine: () => undefined, isSystemOneConfigured: () => false },
+		);
+		const hyphenPrefix = `export const token="${awsKey}-`;
+		const hyphenTruncated = `${hyphenPrefix}${"s".repeat(32 * 1024 - hyphenPrefix.length)}`;
+		expect(hyphenTruncated.length).toBe(32 * 1024);
+		const hyphenRes = await credCtrl.validate("mutation", {
+			changedFiles: ["src/hyphen.ts"],
+			truncatedFiles: ["src/hyphen.ts"],
+			fileContents: { "src/hyphen.ts": hyphenTruncated },
+			scanFile: () => "unavailable",
+		});
+		expect(hyphenRes.passed).toBe(false);
+		expect(hyphenRes.violations[0]?.explanation).not.toContain(awsKey);
+		const cutToken = ["sk", "live", "abc"].join("_");
+		const cutTruncated = `${"x".repeat(32 * 1024 - cutToken.length)}${cutToken}`;
+		expect(
+			await credCtrl.validate("mutation", {
+				changedFiles: ["src/cut-sk.ts"],
+				truncatedFiles: ["src/cut-sk.ts"],
+				fileContents: { "src/cut-sk.ts": cutTruncated },
+				scanFile: () => "unavailable",
+			}),
+		).toMatchObject({ passed: true, violations: [], doubts: [expect.objectContaining({ cause: "unavailable" })] });
+
+		// Postfix ++ / -- preserve regexAllowed=false so division `/` does not swallow dynamic import or template literals.
+		expect(
+			detectDynamicImportCall('async function f(n: number) { return n++ / (await import("pkg")).size / 2; }'),
+		).toBe("match");
+		expect(
+			detectDynamicImportCall('async function f(n: number) { return n-- / (await import("pkg")).size / 2; }'),
+		).toBe("match");
+		const skLit = ["sk", "live", "1234567890abcdef"].join("_");
+		expect(scanTemplateCredentials(`function f(n: number) { return n++ / (\`${skLit}\`).length / 2; }`)).toBe(
+			"match",
+		);
+		expect(scanTemplateCredentials(`function f(n: number) { return n-- / (\`${skLit}\`).length / 2; }`)).toBe(
+			"match",
+		);
+
+		// addedSuppressions across a Markdown section followed by a C-quoted TypeScript section.
+		const mixedPatch = [
+			"diff --git a/README.md b/README.md",
+			"--- a/README.md",
+			"+++ b/README.md",
+			"@@ -1,1 +1,1 @@",
+			"-old note",
+			"+new note",
+			'diff --git "a/src/a\\\\b.ts" "b/src/a\\\\b.ts"',
+			'--- "a/src/a\\\\b.ts"',
+			'+++ "b/src/a\\\\b.ts"',
+			"@@ -1,1 +1,2 @@",
+			"+const value = input as any;",
+			"+// @ts-ignore",
+		].join("\n");
+		expect(addedSuppressions(mixedPatch)).toEqual([
+			{ path: "src/a\\b.ts", directive: "as any", text: "const value = input as any;" },
+			{ path: "src/a\\b.ts", directive: "@ts-ignore", text: "// @ts-ignore" },
+		]);
+
+		// completion-account keeps POSIX backslash and slash paths distinct in diffForPath.
+		if (process.platform !== "win32") {
+			const distinctPatch = [
+				'diff --git "a/src/a\\\\b.ts" "b/src/a\\\\b.ts"',
+				'--- "a/src/a\\\\b.ts"',
+				'+++ "b/src/a\\\\b.ts"',
+				"@@ -1,1 +1,1 @@",
+				"-export const k = 1;",
+				"+export const backslash = 1;",
+				"diff --git a/src/a/b.ts b/src/a/b.ts",
+				"--- a/src/a/b.ts",
+				"+++ b/src/a/b.ts",
+				"@@ -1,1 +1,1 @@",
+				"-export const k = 2;",
+				"+export const slash = 2;",
+			].join("\n");
+			expect(diffForPath(distinctPatch, "src/a\\b.ts")).toContain("export const backslash = 1;");
+			expect(diffForPath(distinctPatch, "src/a\\b.ts")).not.toContain("export const slash = 2;");
+			expect(diffForPath(distinctPatch, "src/a/b.ts")).toContain("export const slash = 2;");
+			expect(diffForPath(distinctPatch, "src/a/b.ts")).not.toContain("export const backslash = 1;");
+		}
+
+		// Real repo: commit snapshots request.paths before beforeWrite mutation.
+		runGit(repo, "init");
+		writeFileSync(join(repo, "owned.txt"), "base owned\n", "utf-8");
+		writeFileSync(join(repo, "baseline.txt"), "base dirty\n", "utf-8");
+		writeFileSync(join(repo, "tracked.txt"), "base tracked\n", "utf-8");
+		writeFileSync(join(repo, "gone.txt"), "base gone\n", "utf-8");
+		runGit(repo, "add", ".");
+		runGit(repo, "commit", "-m", "initial");
+		writeFileSync(join(repo, "baseline.txt"), "operator dirty\n", "utf-8");
+		const delivery = createRepoGitDelivery(repo);
+		writeFileSync(join(repo, "owned.txt"), "owned edit\n", "utf-8");
+		const certified = await delivery.certifyOwnedCandidate(["owned.txt"]);
+		const callerPaths = ["owned.txt"];
+		await delivery.commit({
+			paths: callerPaths,
+			approvedParent: certified.parent,
+			approvedTreeOid: certified.tree,
+			message: "snapshot owned paths",
+			beforeWrite: () => {
+				callerPaths.push("baseline.txt");
+			},
+		});
+		const committedFiles = runGit(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "HEAD")
+			.split("\0")
+			.filter(Boolean);
+		expect(committedFiles).toEqual(["owned.txt"]);
+		const statusEntries = runGit(repo, "status", "--porcelain=v1", "-z").split("\0").filter(Boolean);
+		expect(statusEntries.some((entry) => entry.endsWith("baseline.txt"))).toBe(true);
+
+		// Final-operation transient fingerprint diagnostic reconciled on completion retry,
+		// and persisted process_tree_untracked surviving observer recreation.
+		const canonRepo = canonicalizePath(repo);
+		const sessionManager = SessionManager.inMemory(ownerSessionStorageRoots(canonRepo));
+		const journal = createSessionWorkEvidenceJournal(() => sessionManager);
+		const retryBase = await journal.ensureBaseline("o-retry", canonRepo);
+		writeFileSync(join(repo, "tracked.txt"), "edited tracked\n", "utf-8");
+		await journal.recordObservedChange("o-retry", canonRepo, [], {
+			operationSucceeded: true,
+			effect: "typed_owned_write",
+			observedMutation: true,
+			diagnostic: "repository_fingerprint_unavailable",
+			branchAnchor: retryBase.branchAnchor,
+		});
+		expect((await readGoalWorkDiff(journal.getWorkEvidence("o-retry")))?.diagnostic).toContain(
+			"repository_fingerprint_unavailable",
+		);
+		await journal.recoverObservations("o-retry", []);
+		expect(journal.getWorkEvidence("o-retry")[0]?.diagnostic).toBeUndefined();
+		const retryDiff = await readGoalWorkDiff(journal.getWorkEvidence("o-retry"));
+		expect(retryDiff?.diagnostic).toBeUndefined();
+		expect(retryDiff?.files.some((f) => f.endsWith("tracked.txt"))).toBe(true);
+
+		const ptBase = await journal.ensureBaseline("o-pt", canonRepo);
+		await journal.recordObservedChange("o-pt", canonRepo, ["tracked.txt"], {
+			operationSucceeded: true,
+			effect: "observe",
+			observedMutation: true,
+			diagnostic: "process_tree_untracked",
+			branchAnchor: ptBase.branchAnchor,
+		});
+		await journal.recoverObservations("o-pt", []);
+		const recreatedObserver = new RepositoryMutationObserver(new ObjectiveMutationLedger());
+		recreatedObserver.setWorkEvidenceJournal(journal);
+		const persistedScopes = recreatedObserver.getWorkEvidence("o-pt");
+		expect(persistedScopes[0]?.diagnostic).toBe("process_tree_untracked");
+		expect((await readGoalWorkDiff(persistedScopes))?.diagnostic).toContain("process_tree_untracked");
+
+		// Exact deletion expansion and successful repository expansion under shell_mutation_unattributed.
+		const delBaseline = await captureWorkBaseline(canonRepo);
+		rmSync(join(repo, "gone.txt"));
+		const resolveShellScope = async (scope: {
+			repositoryRoot: string;
+			pathScope?: "repository";
+			observedMutation: true;
+			changedPaths: readonly string[];
+			baseline: Awaited<ReturnType<typeof captureWorkBaseline>>;
+		}) => {
+			const deps: ObjectiveExecutionControllerDeps = {
+				runtime: { reconcileObjective: async () => emptyProjection() },
+			};
+			attachSessionAdaptiveRuntime(
+				{
+					cwd: canonRepo,
+					sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(canonRepo)),
+					setObjectiveExecutionController: vi.fn(),
+					goals: { objectiveRootExecutor: vi.fn() },
+					getExecutionCharter: vi.fn(),
+					settingsManager: { getNpmCommand: vi.fn() },
+					getExecutionLoopMode: vi.fn(),
+					getSystemOneController: () => undefined,
+					objectiveMutationId: () => "o-shell-del",
+					mutationLedger: new ObjectiveMutationLedger(),
+					repositoryObserver: {
+						deliveryBlockReason: () => "shell_mutation_unattributed",
+						waitForQuiescence: async () => {},
+						getWorkEvidence: () => [scope],
+					},
+					runtimeBuilder: { withTaskDirectoryContext: async (run: () => unknown) => run() },
+				} as unknown as SessionAdaptiveRuntimeAttachDeps,
+				{ objectiveController: new ObjectiveExecutionController(deps) },
+			);
+			return await deps.resolveObservedRuleScope!();
+		};
+		const exactDelResult = await resolveShellScope({
+			repositoryRoot: canonRepo,
+			observedMutation: true,
+			changedPaths: ["gone.txt"],
+			baseline: delBaseline,
+		});
+		expect(exactDelResult.incomplete).toBe(false);
+		expect(exactDelResult.changedPaths).toContain("gone.txt");
+		expect(exactDelResult.deletedPaths).toContain("gone.txt");
+		const repoExpandedResult = await resolveShellScope({
+			repositoryRoot: canonRepo,
+			pathScope: "repository",
+			observedMutation: true,
+			changedPaths: [],
+			baseline: delBaseline,
+		});
+		expect(repoExpandedResult.incomplete).toBe(false);
+		expect(repoExpandedResult.deletedPaths).toContain("gone.txt");
+	} finally {
+		for (const key of Object.keys(process.env)) {
+			if (isAmbientGitKey(key) && !(key in savedGitEnv)) delete process.env[key];
+		}
+		for (const [key, value] of Object.entries(savedGitEnv)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(nonGitDir, { recursive: true, force: true });
+		rmSync(repo, { recursive: true, force: true });
 	}
 });
