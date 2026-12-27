@@ -8691,6 +8691,9 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				'tag and push origin "v1,publish"',
 				'tag and push origin "v1 publish"?',
 				'tag and push origin "v1 deploy to staging"?',
+				'tag and push origin "feature"-commit',
+				'tag and push origin "feature publish"+commit',
+				'tag and push origin "v1 publish',
 				"tag and push origin 'v1&commit'",
 				"tag and push origin `v1;publish`",
 				"tag and push origin commit",
@@ -8710,6 +8713,27 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				compileExecutionCharter({ objectiveId: "r41-quoted-bang", prompt: 'create tag "v1 commit"!', admission })
 					.git.commit,
 			).toBe(false);
+			for (const suffix of ["?", "!", ":", "]", "}"]) {
+				const quoted = compileExecutionCharter({
+					objectiveId: "r42-quote-boundary",
+					prompt: `create tag "release,publish"${suffix}`,
+					admission,
+				});
+				expect(quoted.delivery.git.tag).toMatchObject({ exact: true, name: "release,publish", push: false });
+				expect(quoted.release.package_publish).toBe(false);
+			}
+			for (const prompt of [
+				'create tag "v1"-publish',
+				'create tag "v1 publish".commit',
+				'create tag "v1 publish',
+				'create tag "v1"-"hidden publish"',
+				'create tag "v1""',
+			]) {
+				const invalid = compileExecutionCharter({ objectiveId: "r42-malformed-tag", prompt, admission });
+				expect(invalid.delivery.git.tag).toBe(false);
+				expect(invalid.git.commit).toBe(false);
+				expect(invalid.release.package_publish).toBe(false);
+			}
 
 			const nbspPushTag = compileExecutionCharter({
 				objectiveId: "r29-tag-nbsp",
@@ -9117,6 +9141,29 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"do not npm install lodash or deploy to staging",
 				"do not run pytest or commit",
 				"do not download assets or deploy to staging",
+				'push, but do not tag and/or push "origin"\ncommit or deploy to staging',
+				'push, but do not tag and/or push "origin" "feature/publish" or deploy to staging',
+				'push, but do not tag and/or push "origin;or npm publish',
+				'push, but do not tag and/or push "origin&deploy to staging',
+				"do not npm install @scope/pkg or deploy to staging",
+				"do not npm install\n@scope/publish or deploy to staging",
+				"do not npm install lodash@4 react or commit",
+				'do not pip install "requests==2.32.3" or deploy to staging',
+				"do not run build or commit",
+				"do not npm run build or deploy to staging",
+				"do not run pytest -q or commit",
+				'do not run "pytest -q" or commit',
+				"do not run npm publish or commit",
+				"do not download https://example.com/assets.zip or deploy to staging",
+				"do not git pull origin main or deploy to staging",
+				"do not download https://example.com/file?a=1&b=2 or deploy to staging",
+				"do not pip install requests>=2,<3 or commit",
+				"do not pip install . or deploy to staging",
+				"do not download assets to /tmp or deploy to staging",
+				"do not install pkg to /opt or deploy to staging",
+				"do not run (pytest -q) or commit",
+				'do not run "pytest or deploy to staging',
+				'do not run "foo)" or commit',
 			]) {
 				const denied = compileExecutionCharter({ objectiveId: "r40-sep-bypass", prompt });
 				expect(denied.git).toMatchObject({ commit: false, push: false, create_tag: false, create_branch: false });
@@ -9145,6 +9192,107 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 					prompt: "full authorization, do not pull the image",
 				}).acquisition,
 			).toMatchObject({ network_downloads: false, package_installs: false });
+			for (const target of ["an image", "a binary", "an archive"]) {
+				const denied = compileExecutionCharter({
+					objectiveId: "r42-asset-pull",
+					prompt: `full authorization, do not pull ${target}`,
+				});
+				expect(denied.acquisition).toMatchObject({ package_installs: false, network_downloads: false });
+			}
+			const gitPull = compileExecutionCharter({
+				objectiveId: "r42-git-pull",
+				prompt: "full authorization, do not pull origin/download or deploy to staging",
+			});
+			expect(gitPull.acquisition).toMatchObject({ package_installs: true, network_downloads: true });
+			expect(gitPull.release.deploy_targets).toEqual([]);
+			const twoPartPull = compileExecutionCharter({
+				objectiveId: "r42-git-pull-remote-and-ref",
+				prompt: "full authorization, do not git pull origin download or deploy to staging",
+			});
+			expect(twoPartPull.acquisition).toMatchObject({ package_installs: true, network_downloads: true });
+			expect(twoPartPull.release.deploy_targets).toEqual([]);
+			for (const prompt of [
+				"git pull origin publish",
+				"git pull --rebase origin publish",
+				"pull origin publish",
+				"git -C repo pull origin publish",
+			]) {
+				const result = compileExecutionCharter({ objectiveId: "r42-pull-ref", prompt: `${prompt} and commit` });
+				expect(result.release.package_publish).toBe(false);
+				expect(result.git.commit).toBe(true);
+			}
+			for (const [prompt, check] of [
+				[
+					"push, git pull origin/main (do not push)",
+					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.git.push).toBe(false),
+				],
+				[
+					"commit, git pull origin/main\n(do not commit)",
+					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.git.commit).toBe(false),
+				],
+				[
+					"deploy to staging, git pull origin/main (do not deploy to staging)",
+					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.release.deploy_targets).toEqual([]),
+				],
+				[
+					"publish, git pull origin/main (never publish)",
+					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.release.package_publish).toBe(false),
+				],
+				[
+					"push, git pull origin/main [don't push]",
+					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.git.push).toBe(false),
+				],
+				[
+					"full authorization, do not pull origin download or deploy to staging",
+					(c: ReturnType<typeof compileExecutionCharter>) => {
+						expect(c.acquisition).toMatchObject({ package_installs: true, network_downloads: true });
+						expect(c.release.deploy_targets).toEqual([]);
+					},
+				],
+				[
+					"git pull\nfull authorization",
+					(c: ReturnType<typeof compileExecutionCharter>) =>
+						expect(c.acquisition).toMatchObject({
+							package_installs: true,
+							network_downloads: true,
+							shell_execution: true,
+						}),
+				],
+				[
+					"git pull\nadd a dependency",
+					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.acquisition.package_installs).toBe(true),
+				],
+				[
+					"open a pull request and commit",
+					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.git.commit).toBe(true),
+				],
+			] as const) {
+				check(compileExecutionCharter({ objectiveId: "r42-pull-boundary", prompt }));
+			}
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r42-pull-newline-tag",
+					prompt: "do not git pull\ncreate tag v1",
+					admission,
+				}).delivery.git.tag,
+			).toMatchObject({ exact: true, name: "v1", push: false });
+			for (const prompt of ["full authorization, do not run tests", "do not run pytest -q"]) {
+				const denied = compileExecutionCharter({
+					objectiveId: "r42-shell-denial",
+					prompt,
+					initialGrants: { acquisition: { shell_execution: true } },
+				});
+				expect(denied.acquisition.shell_execution).toBe(false);
+			}
+			for (const prompt of [
+				"do not run pytest -q; commit",
+				"do not install @scope/pkg, but commit",
+				"do not run tests. Commit",
+				"(do not run pytest) and commit",
+				"do not pull origin/main. Commit",
+			]) {
+				expect(compileExecutionCharter({ objectiveId: "r42-independent-command", prompt }).git.commit).toBe(true);
+			}
 			const independent = compileExecutionCharter({
 				objectiveId: "r41-semicolon",
 				prompt: "do not tag and/or push origin/main; commit and deploy to staging",

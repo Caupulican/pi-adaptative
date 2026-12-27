@@ -122,7 +122,10 @@ export interface CompileExecutionCharterInput {
 }
 const TAG_MOD_SRC = "(?:(?:the|a|an|this|that|new)\\s+)?(?:git\\s+)?";
 const TAG_TOKEN_SEP_SRC = "(?:[ \\t\\r\\n]+|[^\\S \\t\\r\\n]+[ \\t\\r\\n]*)";
-const QUOTED_DEST_SRC = "(?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|`[^`\\r\\n]*`)(?=$|[^\\w])|[\"'`][^ \\t\\r\\n,;&]*";
+const QUOTED_VALUE_SRC = "(?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|`[^`\\r\\n]*`)";
+const ARG_PART_SRC = `(?:${QUOTED_VALUE_SRC}|[^\\s,;&"'\`])`;
+const OPEN_QUOTE_SRC = "[\"'`][^\\r\\n,;&]*?(?=$|[\\r\\n,;&]|[ \\t](?:and|or|but|do|don'?t|never|no|without)\\b)";
+const QUOTED_DEST_SRC = `${QUOTED_VALUE_SRC}(?:(?=[.!?:)\\]}]*(?:[\\s,;&/]|$))|${ARG_PART_SRC}*(?:${OPEN_QUOTE_SRC})?)|${OPEN_QUOTE_SRC}`;
 const TAG_TOKEN_SRC = `(${QUOTED_DEST_SRC}|[^ \\t\\r\\n,;&]+[,;]?)`;
 const TAG_JOIN_SRC = "and/or|and|or|&";
 const TAG_AND_PUSH_SRC = `tag(?:ging)?\\s+(${TAG_JOIN_SRC})\\s+push(?:ing)?`;
@@ -159,60 +162,24 @@ const SHELL_ACTIONS = "run|execute|build|test|compile|script";
 const SHELL_ACTION_RE = new RegExp(`\\b(?:${SHELL_ACTIONS})\\b`, "i");
 const ACQUIRE_VERBS = "install|download|fetch|curl|wget";
 const ACQUIRE_ACTION_RE = new RegExp(`^(?:${ACQUIRE_VERBS}|pull)$`);
+const PULL_ASSET_SRC = "pull\\s+(?:(?:the|an?)\\s+)?(?:image|binary|archive)";
+const NETWORK_ACTION_RE = new RegExp(`\\b(?:download|fetch|curl|wget|${PULL_ASSET_SRC})\\b`, "i");
 const ACTION_STARTS = new Set([
 	...DEST_VERBS,
 	...`npm|pip|package|github|branch|${SHELL_ACTIONS}|${ACQUIRE_VERBS}|pull`.split("|"),
 ]);
-const NEXT_DEST_RE = new RegExp(`(\\s+)(${QUOTED_DEST_SRC}|[^\\s,;&()/][^\\s,;&]*)`, "y");
+const NEXT_DEST_RE = new RegExp(`(\\s+)(${QUOTED_DEST_SRC}|[^\\s,;&()/][^\\s,;&]*)`, "iy");
 const DEPLOY_STOP_WORDS = new Set(["when", "after", "if", "only", "and", "or", "to"]);
 const COMMIT_OBJECTS = new Set(["changes", "code", "file", "files", "it", "this", "anything"]);
 const PUBLISH_OBJECTS = new Set(["package", "it", "this"]);
 const DEST_TOKEN_RE = /^[a-z0-9][a-z0-9_/-]*(?:[.:][a-z0-9_/-]+)*$/;
 const DEPLOY_TOKEN_RE = /^[a-z0-9_-]+$/;
-const ASCII_WORD_START_RE = /[a-zA-Z0-9_]/;
-const ASCII_WORD_BODY_RE = /[a-zA-Z0-9_-]/;
-interface NegToken {
-	readonly start: number;
-	readonly end: number;
-	readonly lower: string;
-	readonly wsOnly: boolean;
-}
+type NegToken = Readonly<{ start: number; end: number; lower: string }>;
 function tokenizeNegText(text: string): NegToken[] {
 	const tokens: NegToken[] = [];
-	const len = text.length;
-	let i = 0;
-	let wsOnly = false;
-	while (i < len) {
-		const ch = text[i]!;
-		if (ch === "," || ch === ";" || ch === "&" || ch === "/") {
-			tokens.push({ start: i, end: i + 1, lower: ch, wsOnly: tokens.length > 0 && wsOnly });
-			i++;
-			wsOnly = true;
-		} else if (ASCII_WORD_START_RE.test(ch)) {
-			const start = i;
-			let j = i + 1;
-			while (j < len && ASCII_WORD_BODY_RE.test(text[j]!)) j++;
-			while (j + 1 < len && (text[j] === "." || text[j] === ":") && ASCII_WORD_BODY_RE.test(text[j + 1]!)) {
-				j++;
-				while (j < len && ASCII_WORD_BODY_RE.test(text[j]!)) j++;
-			}
-			let lower = text.slice(start, j).toLowerCase();
-			if (
-				lower === "don" &&
-				text[j] === "'" &&
-				(text[j + 1] === "t" || text[j + 1] === "T") &&
-				!ASCII_WORD_START_RE.test(text[j + 2] ?? "")
-			) {
-				j += 2;
-				lower = "don't";
-			}
-			tokens.push({ start, end: j, lower, wsOnly: tokens.length > 0 && wsOnly });
-			i = j;
-			wsOnly = true;
-		} else {
-			if (!/\s/.test(ch)) wsOnly = false;
-			i++;
-		}
+	// Keep punctuation as tokens so only the argument reader can cross it.
+	for (const m of text.matchAll(/don't(?!\w)|\w[\w-]*(?:[.:][\w-]+)*|\S/gi)) {
+		tokens.push({ start: m.index, end: m.index + m[0].length, lower: m[0].toLowerCase() });
 	}
 	return tokens;
 }
@@ -223,51 +190,82 @@ const continuesDest = (t: readonly NegToken[], i: number): boolean =>
 	t[i + 1]!.start === t[i]!.end &&
 	t[i + 2]!.start === t[i + 1]!.end &&
 	DEST_TOKEN_RE.test(t[i + 2]!.lower);
-function readSlashDestEnd(tokens: readonly NegToken[], idx: number): number {
-	let last = idx;
-	while (continuesDest(tokens, last)) last += 2;
-	return last + 1;
-}
 const isAndOrAt = (t: readonly NegToken[], i: number): boolean =>
 	t[i]!.lower === "and" && continuesDest(t, i) && t[i + 2]!.lower === "or";
 function readDestEnd(tokens: readonly NegToken[], idx: number): number {
-	if (idx >= tokens.length || !tokens[idx]!.wsOnly || !DEST_TOKEN_RE.test(tokens[idx]!.lower)) return -1;
-	const end = readSlashDestEnd(tokens, idx);
+	if (idx >= tokens.length || !DEST_TOKEN_RE.test(tokens[idx]!.lower)) return -1;
+	let end = idx + 1;
+	while (continuesDest(tokens, end - 1)) end += 2;
 	return (end === idx + 1 && DEST_STOP_WORDS.has(tokens[idx]!.lower)) || (end === idx + 3 && isAndOrAt(tokens, idx))
 		? -1
 		: end;
 }
 function readOptArticleDestEnd(tokens: readonly NegToken[], idx: number): number {
-	if (idx < tokens.length && tokens[idx]!.wsOnly && ARTICLES.has(tokens[idx]!.lower) && !continuesDest(tokens, idx)) {
+	if (idx < tokens.length && ARTICLES.has(tokens[idx]!.lower) && !continuesDest(tokens, idx)) {
 		const next = readDestEnd(tokens, idx + 1);
 		if (next > 0) return next;
 	}
 	return readDestEnd(tokens, idx);
 }
 function readToDest(tokens: readonly NegToken[], i: number): number {
-	if (i >= tokens.length || !tokens[i]!.wsOnly || (tokens[i]!.lower !== "to" && tokens[i]!.lower !== "onto")) return i;
+	if (tokens[i]?.lower !== "to" && tokens[i]?.lower !== "onto") return i;
 	const end = readOptArticleDestEnd(tokens, i + 1);
 	return end < 0 ? i : Math.max(end, readDestEnd(tokens, end));
 }
 function matchOptArticleBefore(tokens: readonly NegToken[], j: number, pred: (tok: NegToken) => boolean): number {
 	const word = tokens[j];
-	if (!word?.wsOnly) return -1;
+	if (!word) return -1;
 	const next = tokens[j + 1];
-	if (ARTICLES.has(word.lower) && next?.wsOnly && pred(next)) return j + 1;
+	if (ARTICLES.has(word.lower) && next && pred(next)) return j + 1;
 	return pred(word) ? j : -1;
 }
-function matchNegItem(tokens: readonly NegToken[], i: number): number {
+const COMMAND_ARG_RE = new RegExp(
+	`(\\s+)((?:${ARG_PART_SRC}|,(?=[<>=!~])|&(?=[\\w.-]+=))+(?:${OPEN_QUOTE_SRC})?|${OPEN_QUOTE_SRC})`,
+	"iy",
+);
+const PULL_MASK_RE =
+	/\bgit(?:[ \t]+(?:-[Cc][ \t]+[^\s,;&]+|-[a-zA-Z]|--[\w-]+(?:=[^\s,;&]+)?))*[ \t]+pull\b|\bpull(?=[ \t]+(?:--?[\w-]+|[\w.-]+\/|(?:origin|upstream)\b))/gi;
+function commandArgsEnd(text: string, end: number, singleLine = false): number {
+	const d = [0, 0, 0];
+	for (COMMAND_ARG_RE.lastIndex = end; ; COMMAND_ARG_RE.lastIndex = end) {
+		const m = COMMAND_ARG_RE.exec(text);
+		if (!m) return end;
+		const [hasNl, arg] = [/[\r\n]/.test(m[1]!), m[2]!.toLowerCase()];
+		const inner = arg.replace(/^[[({]+/, "");
+		const b = (DEST_BOUNDARIES.has(arg) && !/^(?:on)?to$/.test(arg)) || (inner !== arg && DEST_BOUNDARIES.has(inner));
+		const nl = hasNl && (ACTION_STARTS.has(arg) || /^(?:full|add|set)$/.test(arg));
+		if (b || nl || (singleLine && (hasNl || inner !== arg)) || arg === TAG_ACTION_PLACEHOLDER) return end;
+		end = COMMAND_ARG_RE.lastIndex;
+		for (let k = 0, q = ""; k < arg.length; k++) {
+			const c = arg[k]!;
+			if (q) q = c === q ? "" : q;
+			else if (`"'\``.includes(c)) q = c;
+			else if ("([{".includes(c)) d["([{".indexOf(c)]!++;
+			else if (")]}".includes(c) && --d[")]}".indexOf(c)]! < 0) return end - (arg.length - k);
+		}
+		if (/[.!?]$/.test(arg) && !/^\.{1,2}$/.test(arg) && !`"'\``.includes(arg[0]!)) return end - 1;
+	}
+}
+function maskPullRefs(text: string): string {
+	let [out, cur] = ["", 0];
+	for (const m of text.matchAll(PULL_MASK_RE))
+		if (m.index >= cur) {
+			const [s, e] = [m.index + m[0].length, commandArgsEnd(text, m.index + m[0].length, true)];
+			[out, cur] = [out + text.slice(cur, s) + text.slice(s, e).replace(/\S/g, "_"), e];
+		}
+	return out + text.slice(cur);
+}
+function matchNegItem(text: string, tokens: readonly NegToken[], i: number): number {
 	const len = tokens.length;
 	if (i >= len) return -1;
 	const first = tokens[i]!.lower;
 	if (first === TAG_ACTION_PLACEHOLDER) return readToDest(tokens, i + 1);
-	const adj = (k: number) => k < len && (k === i || tokens[k]!.wsOnly);
 	const isCreate = first === "create" || first === "creating";
 	const isPush = first === "push" || first === "pushing";
 	let k = isCreate || isPush ? i + 1 : i;
-	if (adj(k) && ARTICLES.has(tokens[k]!.lower)) k++;
-	if (adj(k) && tokens[k]!.lower === "git") k++;
-	if (adj(k) && /^tags?$/.test(tokens[k]!.lower) && (!isPush || !continuesDest(tokens, k)))
+	if (k < len && ARTICLES.has(tokens[k]!.lower)) k++;
+	if (tokens[k]?.lower === "git") k++;
+	if (k < len && /^tags?$/.test(tokens[k]!.lower) && (!isPush || !continuesDest(tokens, k)))
 		return readToDest(tokens, k + 1);
 	if (isPush) {
 		const toEnd = readToDest(tokens, i + 1);
@@ -282,27 +280,30 @@ function matchNegItem(tokens: readonly NegToken[], i: number): number {
 	}
 	if (first === "deploy" || first === "deploying") {
 		const n = i + 1;
-		if (n < len && tokens[n]!.wsOnly) {
-			if (tokens[n]!.lower === "to")
-				return n + 1 < len && tokens[n + 1]!.wsOnly && isDeployTarget(tokens[n + 1]!) ? n + 2 : n;
+		if (n < len) {
+			if (tokens[n]!.lower === "to") return n + 1 < len && isDeployTarget(tokens[n + 1]!) ? n + 2 : n;
 			if (isDeployTarget(tokens[n]!)) return n + 1;
 		}
 		return n;
 	}
-	const pk = (first === "npm" || first === "package" || first === "pip") && adj(i + 1) ? i + 1 : i;
+	const pk = /^(?:npm|package|pip|git)$/.test(first) && i + 1 < len ? i + 1 : i;
 	const verb = tokens[pk]!.lower;
 	if (verb === "publish" || verb === "publishing") {
 		const objIdx = matchOptArticleBefore(tokens, pk + 1, (t) => PUBLISH_OBJECTS.has(t.lower));
 		return readToDest(tokens, objIdx >= 0 ? objIdx + 1 : pk + 1);
 	}
-	if (SHELL_ACTION_RE.test(verb) || ACQUIRE_ACTION_RE.test(verb) || (first === "npm" && verb === "i"))
-		return Math.max(pk + 1, readOptArticleDestEnd(tokens, pk + 1));
+	if (SHELL_ACTION_RE.test(verb) || ACQUIRE_ACTION_RE.test(verb) || (first === "npm" && verb === "i")) {
+		const end = commandArgsEnd(text, tokens[pk]!.end);
+		let next = pk + 1;
+		while (next < len && tokens[next]!.start < end) next++;
+		return next;
+	}
 	let rk = isCreate ? i + 1 : i;
-	if (adj(rk) && ARTICLES.has(tokens[rk]!.lower)) rk++;
+	if (rk < len && ARTICLES.has(tokens[rk]!.lower)) rk++;
 	const bk = rk;
-	if (adj(rk) && tokens[rk]!.lower === "github") rk++;
-	if (adj(rk) && (tokens[rk]!.lower === "release" || tokens[rk]!.lower === "releasing")) return rk + 1;
-	if (adj(bk) && /^branch(?:es|ing)?$/.test(tokens[bk]!.lower)) return bk + 1;
+	if (tokens[rk]?.lower === "github") rk++;
+	if (tokens[rk]?.lower === "release" || tokens[rk]?.lower === "releasing") return rk + 1;
+	if (bk < len && /^branch(?:es|ing)?$/.test(tokens[bk]!.lower)) return bk + 1;
 	return ACTION_STARTS.has(first) ? i + 1 : -1;
 }
 function collectNegatedSpans(text: string): { bodyStart: number; end: number; body: string }[] {
@@ -312,13 +313,12 @@ function collectNegatedSpans(text: string): { bodyStart: number; end: number; bo
 	for (let i = 0; i < len; ) {
 		const w = tokens[i]!.lower;
 		const itemStart =
-			w === "do" && i + 1 < len && tokens[i + 1]!.wsOnly && tokens[i + 1]!.lower === "not"
+			w === "do" && tokens[i + 1]?.lower === "not"
 				? i + 2
 				: w === "don't" || w === "dont" || w === "never" || w === "no" || w === "without"
 					? i + 1
 					: -1;
-		const item1End =
-			itemStart >= 0 && itemStart < len && tokens[itemStart]!.wsOnly ? matchNegItem(tokens, itemStart) : -1;
+		const item1End = itemStart >= 0 ? matchNegItem(text, tokens, itemStart) : -1;
 		if (item1End < 0) {
 			i++;
 			continue;
@@ -326,15 +326,15 @@ function collectNegatedSpans(text: string): { bodyStart: number; end: number; bo
 		const bodyStart = tokens[itemStart]!.start;
 		let confirmedEnd = tokens[item1End - 1]!.end;
 		let cursor = item1End;
-		while (cursor < len && tokens[cursor]!.wsOnly) {
+		while (cursor < len) {
 			const sep = tokens[cursor]!.lower;
 			const c = sep === "," || sep === ";" ? cursor + 1 : cursor;
-			if (c >= len || !tokens[c]!.wsOnly) break;
+			if (c >= len) break;
 			const nextLow = tokens[c]!.lower;
 			const joined = nextLow === "and" || nextLow === "or" || nextLow === "&" || nextLow === "/";
 			if (!joined && sep !== ",") break;
 			const nextIdx = !joined ? c : isAndOrAt(tokens, c) ? c + 3 : c + 1;
-			const nextEnd = tokens[nextIdx]?.wsOnly ? matchNegItem(tokens, nextIdx) : -1;
+			const nextEnd = matchNegItem(text, tokens, nextIdx);
 			if (nextEnd < 0) break;
 			if (joined) confirmedEnd = tokens[nextEnd - 1]!.end;
 			cursor = nextEnd;
@@ -365,7 +365,7 @@ function normalizePromptTagToken(
 	}
 	const f = token[0];
 	const l = token[token.length - 1];
-	if (token.length >= 2 && isQuote(f) && l === f) {
+	if (token.length >= 2 && isQuote(f) && l === f && token.indexOf(f, 1) === token.length - 1) {
 		const unwrapped = token.slice(1, -1);
 		return { token: unwrapped, quoted: true, invalid: unwrapped.length === 0, trailingLength };
 	}
@@ -401,11 +401,11 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		}
 		const parsed = normalizePromptTagToken(rawToken, parenDepth > 0);
 		const bare = parsed.quoted ? "" : parsed.token.toLowerCase();
-		const nounless = match[3] && !parsed.quoted;
+		const nounless = Boolean(match[3]);
 		if (DEST_BOUNDARIES.has(bare) || (!nounless && ARTICLES.has(bare))) continue;
 		let end = TAG_DIRECTIVE_RE.lastIndex - parsed.trailingLength;
 		let nextAction = false;
-		let ambiguous = DEST_VERBS.has(bare) || Boolean(match[3] && /\bor\b/.test(verb));
+		let ambiguous = DEST_VERBS.has(bare) || (nounless && /\bor\b/.test(verb));
 		if (nounless && (ARTICLES.has(bare) || /\S\s+\S/.test(bare))) ambiguous = true;
 		if (nounless && !parsed.trailingLength) {
 			NEXT_DEST_RE.lastIndex = end;
@@ -434,7 +434,7 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		if (nextAction) negScopePrompt += " and ";
 		TAG_DIRECTIVE_RE.lastIndex = cursor = end;
 	}
-	negScopePrompt += rawPrompt.slice(cursor);
+	negScopePrompt = maskPullRefs(negScopePrompt + rawPrompt.slice(cursor));
 
 	// Pass 2: compute maximal negated-list spans on the original-length text (avoiding length-changing lowercasing).
 	const negSpans = collectNegatedSpans(negScopePrompt);
@@ -531,7 +531,7 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 
 	// External acquisition: granted only by trusted start text or an explicit initial grant.
 	const denyAcquisition =
-		denyInSpans(negSpans, `(?:${ACQUIRE_VERBS}|pull\\s+(?:the\\s+)?(?:image|binary|archive)|npm\\s+i)`) ||
+		denyInSpans(negSpans, `(?:${ACQUIRE_VERBS}|${PULL_ASSET_SRC}|npm\\s+i)`) ||
 		/\b(?:do\s+not|don'?t|never|no)\s+(?:install|download|fetch|add\s+(?:a\s+)?dependenc)/i.test(rawPrompt);
 	const grantFullAuthorization =
 		!/\b(?:do\s+not|don'?t|never|no|not|without)\s+full\s*authorization\b/i.test(rawPrompt) &&
@@ -546,13 +546,14 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	const grantNetworkDownloads =
 		!denyAcquisition &&
 		(grantFullAuthorization ||
-			/\b(?:download|fetch|curl|wget|pull\s+(?:the\s+)?(?:image|binary|archive))\b/i.test(negScopePrompt) ||
+			NETWORK_ACTION_RE.test(negScopePrompt) ||
 			grantPackageInstalls ||
 			Boolean(input.initialGrants?.acquisition?.network_downloads));
 	const grantShellExecution =
-		grantFullAuthorization ||
-		(SHELL_ACTION_RE.test(negScopePrompt) && !negSpans.some((s) => SHELL_ACTION_RE.test(s.body))) ||
-		Boolean(input.initialGrants?.acquisition?.shell_execution);
+		!negSpans.some((s) => SHELL_ACTION_RE.test(s.body)) &&
+		(grantFullAuthorization ||
+			SHELL_ACTION_RE.test(negScopePrompt) ||
+			Boolean(input.initialGrants?.acquisition?.shell_execution));
 
 	// Detect deploy targets and remove any explicitly negated targets.
 	const deployTargets = new Set<string>(input.initialGrants?.release?.deploy_targets ?? []);
