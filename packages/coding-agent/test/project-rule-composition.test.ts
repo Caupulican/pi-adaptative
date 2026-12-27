@@ -9138,6 +9138,8 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				'do not create tag "v1,or deploy to staging',
 				"push, but do not tag and/or push origin\nnpm install lodash or deploy to staging",
 				"push, but do not tag and/or push origin\npip install requests or deploy to staging",
+				"push, but do not tag and/or push origin\ngrant full authorization",
+				"push, but do not tag and/or push origin\ngit -C repo pull origin main or deploy to staging",
 				"do not npm install lodash or deploy to staging",
 				"do not run pytest or commit",
 				"do not download assets or deploy to staging",
@@ -9156,14 +9158,30 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"do not run npm publish or commit",
 				"do not download https://example.com/assets.zip or deploy to staging",
 				"do not git pull origin main or deploy to staging",
+				"do not git -C repo pull origin main or deploy to staging",
+				"do not git --git-dir /tmp/repo pull origin main or deploy to staging",
+				'do not git -C "repo path" pull origin main or commit',
+				"do not git pull origin tag v1 or deploy to staging",
 				"do not download https://example.com/file?a=1&b=2 or deploy to staging",
 				"do not pip install requests>=2,<3 or commit",
 				"do not pip install . or deploy to staging",
 				"do not download assets to /tmp or deploy to staging",
 				"do not install pkg to /opt or deploy to staging",
 				"do not run (pytest -q) or commit",
+				"do not run (pytest and lint) or commit",
+				"do not run (pytest and\nbuild -q) or commit",
+				"do not run [pytest, lint] or deploy to staging",
 				'do not run "pytest or deploy to staging',
 				'do not run "foo)" or commit',
+				"do not commit or add a dependency",
+				"do not set up dependencies or deploy to staging",
+				"do not add a dependency or commit",
+				"do not run tests or set up dependencies",
+				"without set up dependencies",
+				'do not run "add a dependency"',
+				'do not run "full authorization"',
+				"do not grant full authorization",
+				"do not give\nfull authorization or commit",
 			]) {
 				const denied = compileExecutionCharter({ objectiveId: "r40-sep-bypass", prompt });
 				expect(denied.git).toMatchObject({ commit: false, push: false, create_tag: false, create_branch: false });
@@ -9216,11 +9234,64 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"git pull --rebase origin publish",
 				"pull origin publish",
 				"git -C repo pull origin publish",
+				"git -C publish pull origin main",
+				'git -C "repo path" -c user.name=publish pull origin main',
+				"git --git-dir /tmp/publish pull origin main",
+				"git --work-tree /tmp/publish --no-pager pull origin main",
+				"git --git-dir=/tmp/publish pull origin main",
 			]) {
 				const result = compileExecutionCharter({ objectiveId: "r42-pull-ref", prompt: `${prompt} and commit` });
 				expect(result.release.package_publish).toBe(false);
 				expect(result.git.commit).toBe(true);
 			}
+			for (const prompt of [
+				"push, git pull origin/main don't push",
+				"push, git pull origin/main(do not push)",
+				"push, git pull origin/main( do not push )",
+				"push, git pull origin/main[don't push]",
+				"push, git pull origin/main foo(bar; do not push",
+				"push, git pull origin/main foo(bar; do not push)",
+			]) {
+				expect(compileExecutionCharter({ objectiveId: "r43-pull-denial", prompt }).git.push).toBe(false);
+			}
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r43-pull-mid-bracket",
+					prompt: "commit, git pull origin/main ref[1; never commit]",
+				}).git.commit,
+			).toBe(false);
+			for (const prompt of [
+				"git pull origin/main\nthe binary is ready",
+				"pull origin/main\nthe image is local",
+				"git pull origin/main\narchive the logs",
+			]) {
+				expect(
+					compileExecutionCharter({ objectiveId: "r43-pull-asset-isolation", prompt }).acquisition
+						.network_downloads,
+				).toBe(false);
+			}
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r43-pull-asset-full-auth",
+					prompt: "full authorization, do not git pull origin/main\nthe image is fine",
+				}).acquisition,
+			).toMatchObject({ package_installs: true, network_downloads: true });
+			expect(
+				compileExecutionCharter({ objectiveId: "r43-pull-tag", prompt: "git pull origin tag v1", admission }).git
+					.create_tag,
+			).toBe(false);
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r43-non-pull-options",
+					prompt: `git ${"-C ".repeat(64)}status and commit`,
+				}).git.commit,
+			).toBe(true);
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r43-non-pull-long-options",
+					prompt: `git ${"--git-dir ".repeat(64)}status and commit`,
+				}).git.commit,
+			).toBe(true);
 			for (const [prompt, check] of [
 				[
 					"push, git pull origin/main (do not push)",
@@ -9296,6 +9367,7 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"do not run pytest -q; commit",
 				"do not install @scope/pkg, but commit",
 				"do not run tests. Commit",
+				'do not run "pytest". Commit',
 				"(do not run pytest) and commit",
 				"do not pull origin/main. Commit",
 			]) {
@@ -9308,6 +9380,27 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 			expect(independent.git.commit).toBe(true);
 			expect(independent.release.deploy_targets).toEqual(["staging"]);
 			for (const [prompt, check] of [
+				[
+					"tag and push v1\nadd a dependency",
+					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.acquisition.package_installs).toBe(true),
+				],
+				[
+					"tag and push v1\nset up dependencies",
+					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.acquisition.package_installs).toBe(true),
+				],
+				[
+					"tag and push v1\ngive full authorization",
+					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.acquisition.shell_execution).toBe(true),
+				],
+				[
+					"tag and push v1\nfull authorization",
+					(c: ReturnType<typeof compileExecutionCharter>) =>
+						expect(c.acquisition).toMatchObject({
+							package_installs: true,
+							network_downloads: true,
+							shell_execution: true,
+						}),
+				],
 				[
 					"tag and push v1\nrun tests",
 					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.acquisition.shell_execution).toBe(true),

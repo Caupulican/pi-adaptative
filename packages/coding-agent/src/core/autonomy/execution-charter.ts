@@ -142,6 +142,7 @@ const UNNAMED_TAG_PUSH_RE = new RegExp(
 	"gi",
 );
 const TAG_ACTION_PLACEHOLDER = "__pi_tag_action__";
+const PULL_ACTION_PLACEHOLDER = "__pi_pull_action__";
 const DEPLOY_TARGET_WORD_SRC = "(?!(?:when|after|if|only|and|or|to)(?![a-z0-9_-]))[a-z0-9_-]+";
 const DEPLOY_TARGET_RE = new RegExp(`\\bdeploy(?:ing)?\\s+(?:to\\s+)?(${DEPLOY_TARGET_WORD_SRC})\\b`, "gi");
 const ARTICLES = new Set(["the", "a", "an", "this", "that", "new"]);
@@ -164,11 +165,17 @@ const ACQUIRE_VERBS = "install|download|fetch|curl|wget";
 const ACQUIRE_ACTION_RE = new RegExp(`^(?:${ACQUIRE_VERBS}|pull)$`);
 const PULL_ASSET_SRC = "pull\\s+(?:(?:the|an?)\\s+)?(?:image|binary|archive)";
 const NETWORK_ACTION_RE = new RegExp(`\\b(?:download|fetch|curl|wget|${PULL_ASSET_SRC})\\b`, "i");
+const DEPENDENCY_SRC = "(?:add\\s+(?:a\\s+)?|set\\s*up\\s+)dependenc(?:y|ies)";
+const FULL_AUTH_SRC = "full\\s*authorization";
+const AUTHORITY_ITEM_RE = new RegExp(`(?:${DEPENDENCY_SRC}|(?:(?:grant|give)\\s+)?${FULL_AUTH_SRC})\\b`, "iy");
 const ACTION_STARTS = new Set([
 	...DEST_VERBS,
+	PULL_ACTION_PLACEHOLDER,
 	...`npm|pip|package|github|branch|${SHELL_ACTIONS}|${ACQUIRE_VERBS}|pull`.split("|"),
 ]);
 const NEXT_DEST_RE = new RegExp(`(\\s+)(${QUOTED_DEST_SRC}|[^\\s,;&()/][^\\s,;&]*)`, "iy");
+const startsAction = (word: string) =>
+	ACTION_STARTS.has(word) || /^(?:grant|give|full(?:authorization)?|add|set(?:up)?)$/.test(word);
 const DEPLOY_STOP_WORDS = new Set(["when", "after", "if", "only", "and", "or", "to"]);
 const COMMIT_OBJECTS = new Set(["changes", "code", "file", "files", "it", "this", "anything"]);
 const PUBLISH_OBJECTS = new Set(["package", "it", "this"]);
@@ -220,39 +227,50 @@ function matchOptArticleBefore(tokens: readonly NegToken[], j: number, pred: (to
 	return pred(word) ? j : -1;
 }
 const COMMAND_ARG_RE = new RegExp(
-	`(\\s+)((?:${ARG_PART_SRC}|,(?=[<>=!~])|&(?=[\\w.-]+=))+(?:${OPEN_QUOTE_SRC})?|${OPEN_QUOTE_SRC})`,
+	`([\\s,;&]+)(don't\\b|(?:${ARG_PART_SRC}|,(?=[<>=!~])|&(?=[\\w.-]+=))+(?:${OPEN_QUOTE_SRC})?|${OPEN_QUOTE_SRC})`,
 	"iy",
 );
-const PULL_MASK_RE =
-	/\bgit(?:[ \t]+(?:-[Cc][ \t]+[^\s,;&]+|-[a-zA-Z]|--[\w-]+(?:=[^\s,;&]+)?))*[ \t]+pull\b|\bpull(?=[ \t]+(?:--?[\w-]+|[\w.-]+\/|(?:origin|upstream)\b))/gi;
+// Consume option prefixes once, even for non-pull commands. Value-taking short/long options are disjoint.
+const GIT_LONG_VAL_OPT = "(?:git-dir|work-tree|namespace|exec-path|super-prefix|config-env|attr-source)";
+const GIT_OPTION_SRC = `(?:-c[ \\t]*${ARG_PART_SRC}+|-(?!c)[a-z]|--${GIT_LONG_VAL_OPT}(?:=|[ \\t]+)${ARG_PART_SRC}+|--(?!${GIT_LONG_VAL_OPT}(?:[= \\t]|$))[\\w-]+(?:=${ARG_PART_SRC}+)?)`;
+const PULL_MASK_RE = new RegExp(
+	`\\bgit(?:[ \\t]+${GIT_OPTION_SRC})*(?:[ \\t]+(pull)\\b)?|\\b(pull)(?=[ \\t]+(?:--?[\\w-]+|[\\w.-]+/|(?:origin|upstream)\\b))`,
+	"gi",
+);
 function commandArgsEnd(text: string, end: number, singleLine = false): number {
-	const d = [0, 0, 0];
+	const depth = [0, 0, 0];
 	for (COMMAND_ARG_RE.lastIndex = end; ; COMMAND_ARG_RE.lastIndex = end) {
 		const m = COMMAND_ARG_RE.exec(text);
 		if (!m) return end;
-		const [hasNl, arg] = [/[\r\n]/.test(m[1]!), m[2]!.toLowerCase()];
-		const inner = arg.replace(/^[[({]+/, "");
-		const b = (DEST_BOUNDARIES.has(arg) && !/^(?:on)?to$/.test(arg)) || (inner !== arg && DEST_BOUNDARIES.has(inner));
-		const nl = hasNl && (ACTION_STARTS.has(arg) || /^(?:full|add|set)$/.test(arg));
-		if (b || nl || (singleLine && (hasNl || inner !== arg)) || arg === TAG_ACTION_PLACEHOLDER) return end;
+		const [gap, raw] = [m[1]!, m[2]!];
+		const arg = raw.toLowerCase();
+		if (/[\r\n]/.test(gap) && (singleLine || (!depth.some(Boolean) && startsAction(arg)))) return end;
+		if (!depth.some(Boolean) && (/[,;&]/.test(gap) || (DEST_BOUNDARIES.has(arg) && !/^(?:on)?to$/.test(arg))))
+			return end;
+		if (arg === TAG_ACTION_PLACEHOLDER || (singleLine && /^[[({]/.test(arg))) return end;
 		end = COMMAND_ARG_RE.lastIndex;
-		for (let k = 0, q = ""; k < arg.length; k++) {
-			const c = arg[k]!;
+		let q = "";
+		for (let k = 0; k < raw.length; k++) {
+			const c = raw[k]!;
 			if (q) q = c === q ? "" : q;
 			else if (`"'\``.includes(c)) q = c;
-			else if ("([{".includes(c)) d["([{".indexOf(c)]!++;
-			else if (")]}".includes(c) && --d[")]}".indexOf(c)]! < 0) return end - (arg.length - k);
+			else if ("([{".includes(c)) {
+				const pos = end - raw.length + k;
+				if (singleLine || /^\s*(?:do|don'?t|never|no|without)\b/i.test(text.slice(pos + 1))) return pos;
+				depth["([{".indexOf(c)]!++;
+			} else if (")]}".includes(c) && --depth[")]}".indexOf(c)]! < 0) return end - raw.length + k;
 		}
-		if (/[.!?]$/.test(arg) && !/^\.{1,2}$/.test(arg) && !`"'\``.includes(arg[0]!)) return end - 1;
+		if (!q && !depth.some(Boolean) && /[.!?]$/.test(arg) && !/^\.{1,2}$/.test(arg)) return end - 1;
 	}
 }
 function maskPullRefs(text: string): string {
 	let [out, cur] = ["", 0];
-	for (const m of text.matchAll(PULL_MASK_RE))
-		if (m.index >= cur) {
-			const [s, e] = [m.index + m[0].length, commandArgsEnd(text, m.index + m[0].length, true)];
-			[out, cur] = [out + text.slice(cur, s) + text.slice(s, e).replace(/\S/g, "_"), e];
-		}
+	for (const m of text.matchAll(PULL_MASK_RE)) {
+		if (m.index < cur || !(m[1] || m[2])) continue;
+		// Keep a single list item so neither Git options nor refspecs can be interpreted as actions.
+		out += `${text.slice(cur, m.index)}${PULL_ACTION_PLACEHOLDER}`;
+		cur = commandArgsEnd(text, m.index + m[0].length, true);
+	}
 	return out + text.slice(cur);
 }
 function matchNegItem(text: string, tokens: readonly NegToken[], i: number): number {
@@ -292,8 +310,10 @@ function matchNegItem(text: string, tokens: readonly NegToken[], i: number): num
 		const objIdx = matchOptArticleBefore(tokens, pk + 1, (t) => PUBLISH_OBJECTS.has(t.lower));
 		return readToDest(tokens, objIdx >= 0 ? objIdx + 1 : pk + 1);
 	}
-	if (SHELL_ACTION_RE.test(verb) || ACQUIRE_ACTION_RE.test(verb) || (first === "npm" && verb === "i")) {
-		const end = commandArgsEnd(text, tokens[pk]!.end);
+	AUTHORITY_ITEM_RE.lastIndex = tokens[i]!.start;
+	const phraseEnd = AUTHORITY_ITEM_RE.test(text) ? AUTHORITY_ITEM_RE.lastIndex : 0;
+	if (phraseEnd || SHELL_ACTION_RE.test(verb) || ACQUIRE_ACTION_RE.test(verb) || (first === "npm" && verb === "i")) {
+		const end = commandArgsEnd(text, phraseEnd || tokens[pk]!.end);
 		let next = pk + 1;
 		while (next < len && tokens[next]!.start < end) next++;
 		return next;
@@ -377,7 +397,7 @@ function normalizePromptTagToken(
  * Strictly ignores untrusted content (worker outputs, repository text, web content) from expanding authority.
  */
 export function compileExecutionCharter(input: CompileExecutionCharterInput): ExecutionCharter {
-	const rawPrompt = input.prompt ?? "";
+	const rawPrompt = maskPullRefs(input.prompt ?? "");
 
 	// Pass 1: collect non-stopword tag directive spans without swallowing trailing punctuation or negation prefixes.
 	const directives: {
@@ -413,7 +433,7 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 			if (next) {
 				const ref = normalizePromptTagToken(next[2]!, parenDepth > 0);
 				const low = ref.token.toLowerCase();
-				nextAction = !ref.quoted && /[\r\n]/.test(next[1]!) && ACTION_STARTS.has(low);
+				nextAction = !ref.quoted && /[\r\n]/.test(next[1]!) && startsAction(low);
 				if (!nextAction && (ref.quoted || !DEST_BOUNDARIES.has(low))) {
 					ambiguous = true;
 					end = NEXT_DEST_RE.lastIndex - ref.trailingLength;
@@ -434,7 +454,7 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		if (nextAction) negScopePrompt += " and ";
 		TAG_DIRECTIVE_RE.lastIndex = cursor = end;
 	}
-	negScopePrompt = maskPullRefs(negScopePrompt + rawPrompt.slice(cursor));
+	negScopePrompt += rawPrompt.slice(cursor);
 
 	// Pass 2: compute maximal negated-list spans on the original-length text (avoiding length-changing lowercasing).
 	const negSpans = collectNegatedSpans(negScopePrompt);
@@ -530,17 +550,17 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	const grantForcePush = Boolean(input.initialGrants?.git?.force_push); // force push is never granted from bare prompt text
 
 	// External acquisition: granted only by trusted start text or an explicit initial grant.
-	const dep = "(?:add\\s+(?:a\\s+)?|set\\s*up\\s+)dependenc";
 	const denyAcquisition =
-		denyInSpans(negSpans, `(?:${ACQUIRE_VERBS}|${PULL_ASSET_SRC}|npm\\s+i)`) ||
-		new RegExp(`\\b(?:do\\s+not|don'?t|never|no)\\s+(?:install|download|fetch|${dep})`, "i").test(rawPrompt);
+		denyInSpans(negSpans, `(?:${ACQUIRE_VERBS}|${PULL_ASSET_SRC}|npm\\s+i|${DEPENDENCY_SRC})`) ||
+		/\b(?:do\s+not|don'?t|never|no)\s+(?:install|download|fetch)/i.test(rawPrompt);
 	const grantFullAuthorization =
+		!denyInSpans(negSpans, FULL_AUTH_SRC) &&
 		!/\b(?:do\s+not|don'?t|never|no|not|without)\s+full\s*authorization\b/i.test(rawPrompt) &&
 		/\bfull\s*authorization\b/i.test(negScopePrompt);
 	const grantPackageInstalls =
 		!denyAcquisition &&
 		(grantFullAuthorization ||
-			new RegExp(`\\b(?:install|npm\\s+i(?:nstall)?|pip\\s+install|${dep}(?:y|ies))\\b`, "i").test(negScopePrompt) ||
+			new RegExp(`\\b(?:install|npm\\s+i|${DEPENDENCY_SRC})\\b`, "i").test(negScopePrompt) ||
 			Boolean(input.initialGrants?.acquisition?.package_installs));
 	const grantNetworkDownloads =
 		!denyAcquisition &&
@@ -621,6 +641,14 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		max_cost_usd: input.maxCostUsd ?? null,
 		notification: input.notification ?? "terminal_only",
 	};
+}
+const acquisitionDenials = {
+	package_installs: "Package installs are not authorized in the execution charter",
+	network_downloads: "Network downloads are not authorized in the execution charter",
+	shell_execution: "External shell execution is not authorized in the execution charter",
+};
+function missingAcquisition(key: keyof ExecutionCharterAcquisitionPolicy): AuthorityDecision {
+	return { outcome: "deny", reason: acquisitionDenials[key], missingAuthority: `acquisition:${key}` };
 }
 /**
  * Mechanically evaluates an action against the compiled ExecutionCharter (and optional live owner
@@ -752,20 +780,8 @@ export function evaluateCharterAuthority(
 		action.kind === "external_package_install" ||
 		action.kind === "external:package_install"
 	) {
-		if (!acquisition.package_installs) {
-			return {
-				outcome: "deny",
-				reason: "Package installs are not authorized in the execution charter",
-				missingAuthority: "acquisition:package_installs",
-			};
-		}
-		if (action.networkRequested && !acquisition.network_downloads) {
-			return {
-				outcome: "deny",
-				reason: "Network downloads are not authorized in the execution charter",
-				missingAuthority: "acquisition:network_downloads",
-			};
-		}
+		if (!acquisition.package_installs) return missingAcquisition("package_installs");
+		if (action.networkRequested && !acquisition.network_downloads) return missingAcquisition("network_downloads");
 		return {
 			outcome: "allow",
 			grantRef: charter.acquisition.package_installs
@@ -779,13 +795,7 @@ export function evaluateCharterAuthority(
 		action.kind === "external_network_download" ||
 		action.kind === "external:network_download"
 	) {
-		if (!acquisition.network_downloads) {
-			return {
-				outcome: "deny",
-				reason: "Network downloads are not authorized in the execution charter",
-				missingAuthority: "acquisition:network_downloads",
-			};
-		}
+		if (!acquisition.network_downloads) return missingAcquisition("network_downloads");
 		return {
 			outcome: "allow",
 			grantRef: charter.acquisition.network_downloads
@@ -794,20 +804,8 @@ export function evaluateCharterAuthority(
 		};
 	}
 	if (action.kind === "external_acquisition" || action.kind === "external:acquisition") {
-		if (!acquisition.package_installs) {
-			return {
-				outcome: "deny",
-				reason: "Package installs are not authorized in the execution charter",
-				missingAuthority: "acquisition:package_installs",
-			};
-		}
-		if (!acquisition.network_downloads) {
-			return {
-				outcome: "deny",
-				reason: "Network downloads are not authorized in the execution charter",
-				missingAuthority: "acquisition:network_downloads",
-			};
-		}
+		if (!acquisition.package_installs) return missingAcquisition("package_installs");
+		if (!acquisition.network_downloads) return missingAcquisition("network_downloads");
 		return {
 			outcome: "allow",
 			grantRef:
@@ -821,13 +819,7 @@ export function evaluateCharterAuthority(
 		action.kind === "external_shell_execution" ||
 		action.kind === "external:shell_execution"
 	) {
-		if (!acquisition.shell_execution) {
-			return {
-				outcome: "deny",
-				reason: "External shell execution is not authorized in the execution charter",
-				missingAuthority: "acquisition:shell_execution",
-			};
-		}
+		if (!acquisition.shell_execution) return missingAcquisition("shell_execution");
 		return {
 			outcome: "allow",
 			grantRef: charter.acquisition.shell_execution
