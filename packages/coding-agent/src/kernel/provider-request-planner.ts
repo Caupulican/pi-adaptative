@@ -11,6 +11,7 @@ import {
 	dispatchGuardedProviderRequest,
 	materializeProviderRequest,
 	ProviderResponseAccountScope,
+	RequestAuthorityRefusedError,
 	startMaterializedProviderStream,
 	streamSimple,
 	throwIfAbortedOrAuthorityRefused,
@@ -804,6 +805,13 @@ export async function startPlannedAgentProviderRequestWithId(
 	// The prompt this request sends, projected now: the loop has taken in every message the request carries. The copy shares
 	// the caller's messages array, so `adoptReplannedMessages` below still sees whether the accepted history moved.
 	const projectSystemPrompt = baseConfig.projectSystemPrompt;
+	const currentRevision = baseConfig.getPromptRevocations;
+	const revision = initialContext.promptRevocations ?? currentRevision?.();
+	const assertPromptCurrent = (): undefined => {
+		if (currentRevision && currentRevision() !== revision)
+			throw new RequestAuthorityRefusedError("System prompt revoked before dispatch");
+	};
+	assertPromptCurrent();
 	let requestContext = projectSystemPrompt
 		? { ...initialContext, systemPrompt: projectSystemPrompt(initialContext.systemPrompt) }
 		: initialContext;
@@ -826,23 +834,14 @@ export async function startPlannedAgentProviderRequestWithId(
 				? toolFreeRequestContext(requestContext, "the admitted continuation requests an answer with tools withheld")
 				: requestContext;
 		const requestAuth = await resolveProviderRequestOptions(baseConfig, signal);
+		if (currentRevision)
+			requestAuth.requestGuard = composeRequestGuards(requestAuth.requestGuard, assertPromptCurrent);
 		signal?.throwIfAborted();
 		const config = { ...baseConfig, ...requestAuth, providerRequestPrefixState: prefixState };
 		requestAuth.requestGuard?.(config.model, signal);
 		prefixState.reconcileRequestScope?.(config.model, requestAuth.providerAccountKey, sourceContext);
-		// TWO DELIBERATELY DIFFERENT marks (see ProviderRequestPrefixState in types.ts - do not merge
-		// these back into one value; that recreates either the cache defect or the unbounded-context
-		// defect the split exists to keep apart):
-		// - sanitizerSentPrefixCount (SESSION-scoped) confines the sanitizer's dedup-erasure below.
-		// - sentPrefixCount (SESSION-scoped too since 2026-09-03, carried across prompts by `Agent`) feeds
-		//   `planContext`'s AgentContextPlanRequest.sentPrefixCount and the disturbance detector below -
-		//   both validate a host's packing against exactly this value. The two marks differ in what
-		//   they confine (packing vs dedup-erasure), and both drop when history is replaced.
-		// Both computed once per loop iteration and clamped: compaction can shorten the transcript,
-		// and each mark indexes into `sourceContext.messages`, whose entries are otherwise only ever
-		// appended - recomputed fresh on every iteration, so a replan that hands back a shorter
-		// `sourceContext` (compaction) is reflected immediately and a stale/larger-than-history value
-		// can never reach the sanitizer or `planContext`.
+		// Keep the session's two prefix marks independent. One bounds sanitizer erasure, the other
+		// governs packing and disturbance detection. Clamp both on every replan as compaction can shorten history.
 		const sanitizerSentPrefixCount = Math.min(
 			readPrefixMark(config, "sanitizerSentPrefixCount"),
 			sourceContext.messages.length,
@@ -963,6 +962,7 @@ export async function startPlannedAgentProviderRequestWithId(
 				stalePlanCount = nextStalePlanCount(stalePlanCount);
 				continue;
 			}
+			assertPromptCurrent();
 			const admission = await config.admitProviderRequest?.(
 				{
 					model: config.model,
@@ -1018,6 +1018,7 @@ export async function startPlannedAgentProviderRequestWithId(
 				stalePlanCount = nextStalePlanCount(stalePlanCount);
 				continue;
 			}
+			assertPromptCurrent();
 			const requestId = uuidv7() as AgentRequestId;
 			// Commit this turn's new-or-changed-or-displaced transient records (empty most turns for
 			// informational kinds, but not while a trailing MUST-protocol kind is live - see
@@ -1047,6 +1048,7 @@ export async function startPlannedAgentProviderRequestWithId(
 				pendingTransientRecords,
 				config.onTransientRecordsCommitted,
 			);
+			assertPromptCurrent();
 			// Logged here, once per accepted request: a measured, stale or replanned candidate decided nothing.
 			logTransientRecordDecisions(transientDecisions);
 			logToolSchemaDisclosure(prefixState, config.model, materialized.toolDisclosure);

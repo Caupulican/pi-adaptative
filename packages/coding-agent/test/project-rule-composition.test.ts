@@ -4095,10 +4095,20 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 		"paths\n```yaml\n: src/**\n```",
 		"not-colon\n```yaml\npaths: src/**\n``` ",
 		"other: 1\n```yaml\n  , paths: src/**\n```",
+		"other: 1\n\nSee https://example.com for details.\n\nFor example, paths: src/**",
+		"other: 1\n\nFor example, paths: src/**",
+		"other: 1\n\nNote on usage: see below.\n\nFor example, paths: src/**",
 	]) {
 		const doc = `---\nitems: [ "unfinished\nend",\n  ${tail}\n- Active rule\n`;
 		expect(splitRuleFrontmatter(doc).invalidScope).toBeUndefined();
 		expect(compileRulesFromText(doc, ".pi/rules/yaml-pending-benign.md").map((r) => r.text)).toContain("Active rule");
+	}
+	for (const header of [
+		'---\n{ "unfinished\nend": 1,\n  other: foo\n\nbar\n  , paths: src/** }\n- Never use inline import\n',
+		'---\n[ "unfinished\nend",\n  other: foo\n\nbar\n  , paths: src/** ]\n- Never use inline import\n',
+	]) {
+		expect(splitRuleFrontmatter(header).invalidScope).toBe(true);
+		expect(compileRulesFromText(header, ".pi/rules/yaml-root-flow.md")).toEqual([]);
 	}
 	const r36SplitColonBenign = '---\nitems: [ "unfinished\nend", paths\n- Never use inline import\n';
 	expect(splitRuleFrontmatter(r36SplitColonBenign).invalidScope).toBeUndefined();
@@ -8961,6 +8971,10 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				["r37-deny-spaced-action-slash", "do not commit / push"],
 				["r38-deny-tag-and-or-deploy", "do not tag and/or deploy to staging"],
 				["r38-deny-tag-and-or-push", "do not tag and/or push"],
+				["r39-deny-tag-onto", "push, but do not tag and/or push onto main or deploy to staging"],
+				["r39-deny-tag-article", "push, but do not tag and/or push this branch or deploy to staging"],
+				["r39-deny-tag-remote-ref", "push, but do not tag and/or push origin main or deploy to staging"],
+				["r39-deny-tag-without", "push, but do not tag and/or push without approval"],
 				["r38-deny-push-then-deny-tag-and-or-push", "push, but do not tag and/or push"],
 				["r38-deny-tag-dest", "do not push tag/v1 or deploy to staging"],
 				["r38-deny-tags-dest", "push, but do not push tags/v1 or commit"],
@@ -8988,6 +9002,19 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 					initialGrants: { git: { push: true } },
 				}).git.push,
 			).toBe(false);
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r39-deny-tag-if",
+					prompt: "tag if tests pass",
+				}).git.create_tag,
+			).toBe(false);
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r39-allow-tag-and-push-v1-and-or-deploy",
+					prompt: "tag and push v1 and/or deploy to staging",
+					admission: { upstream: { remote: "origin", ref: "main" }, baselineDirty: false, detached: false },
+				}).delivery.git.tag,
+			).toMatchObject({ exact: true, name: "v1", push: true });
 
 			// R35 #1: long comma-separated negated push list without a conjunction completes without catastrophic backtracking.
 			const longNegatedPushPrompt = `do not ${Array.from({ length: 30 }, () => "push the branch").join(", ")}`;

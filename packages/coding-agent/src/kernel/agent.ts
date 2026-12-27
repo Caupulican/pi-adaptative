@@ -318,6 +318,7 @@ export class Agent {
 	public requestPreflight?: AgentLoopConfig["requestPreflight"];
 	public requestGuard?: AgentLoopConfig["requestGuard"];
 	public projectSystemPrompt?: AgentLoopConfig["projectSystemPrompt"];
+	public getPromptRevocations?: AgentLoopConfig["getPromptRevocations"];
 	public streamFn: StreamFn;
 	public getApiKey?: AgentLoopConfig["getApiKey"];
 	public resolveProviderRequestAuth?: AgentLoopConfig["resolveProviderRequestAuth"];
@@ -748,6 +749,7 @@ export class Agent {
 	private contextWithMessages(messages: AgentMessage[]): AgentContext {
 		return {
 			systemPrompt: this._state.systemPrompt,
+			promptRevocations: this.getPromptRevocations?.(),
 			messages,
 			tools: this._state.tools.slice(),
 		};
@@ -761,6 +763,7 @@ export class Agent {
 			transport: this.transport,
 			toolExecution: this.toolExecution,
 			providerMessageProjectionOwner: this,
+			getPromptRevocations: this.getPromptRevocations,
 			workingHistory: this.workingHistory,
 			verificationHistory: this.verificationHistory,
 			toolFailureRecoveryHistory: this.toolFailureRecoveryHistory,

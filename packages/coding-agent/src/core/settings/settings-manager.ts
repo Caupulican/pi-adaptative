@@ -822,22 +822,28 @@ export class SettingsManager {
 	}
 	/** Restore a failed runtime reload while preserving newer live host revocations. */
 	restoreReloadSnapshot(snapshot: SettingsReloadSnapshot, options?: SettingsReloadRestoreOptions): boolean {
-		const keepOverrides =
-			snapshot.runtimeOverridesVersion !== undefined &&
-			this.runtimeOverridesVersion !== snapshot.runtimeOverridesVersion;
-		const keepTrust =
-			snapshot.projectTrustedVersion !== undefined && this.projectTrustedVersion !== snapshot.projectTrustedVersion;
+		const changed = (saved: number | undefined, live: number) => saved !== undefined && saved !== live;
+		const keepOverrides = changed(snapshot.runtimeOverridesVersion, this.runtimeOverridesVersion);
+		const keepTrust = changed(snapshot.projectTrustedVersion, this.projectTrustedVersion);
 		const keepProfiles =
 			options?.preserveRuntimeProfiles === true &&
-			snapshot.runtimeResourceProfilesVersion !== undefined &&
-			this.runtimeResourceProfilesVersion !== snapshot.runtimeResourceProfilesVersion;
+			changed(snapshot.runtimeResourceProfilesVersion, this.runtimeResourceProfilesVersion);
 		const keepInline =
 			options?.preserveRuntimeProfiles === true &&
-			snapshot.inlineResourceProfileDefinitionsVersion !== undefined &&
-			this.inlineResourceProfileDefinitionsVersion !== snapshot.inlineResourceProfileDefinitionsVersion;
-		this.globalSettings = structuredClone(snapshot.globalSettings);
+			changed(snapshot.inlineResourceProfileDefinitionsVersion, this.inlineResourceProfileDefinitionsVersion);
+		const keepDisabled =
+			!this.areProjectInstructionsEnabled() && snapshot.effectiveSettings.projectContextFiles === "on-demand";
+		const restoreLayer = (saved: Settings, live: Settings) => {
+			const restored = structuredClone(saved);
+			if (!keepDisabled) return restored;
+			if (live.projectContextFiles === "off") restored.projectContextFiles = "off";
+			else if (live.projectContextFiles === undefined && restored.projectContextFiles === "on-demand")
+				delete restored.projectContextFiles;
+			return restored;
+		};
+		this.globalSettings = restoreLayer(snapshot.globalSettings, this.globalSettings);
 		if (!keepTrust) {
-			this.projectSettings = structuredClone(snapshot.projectSettings);
+			this.projectSettings = restoreLayer(snapshot.projectSettings, this.projectSettings);
 			this.projectTrusted = snapshot.projectTrusted;
 			this.modifiedProjectFields = new Set(snapshot.modifiedProjectFields);
 			this.projectSettingsLoadError = snapshot.projectSettingsLoadError;
@@ -848,19 +854,14 @@ export class SettingsManager {
 				snapshot.projectDiscoveredResourceProfileDefinitions,
 			);
 		}
-		this.directoryProfileSettings = structuredClone(snapshot.directoryProfileSettings);
+		this.directoryProfileSettings = restoreLayer(snapshot.directoryProfileSettings, this.directoryProfileSettings);
 		if (!keepOverrides) this.runtimeOverrides = structuredClone(snapshot.runtimeOverrides ?? {});
-		if (!keepProfiles) {
-			this.runtimeResourceProfiles =
-				snapshot.runtimeResourceProfiles === undefined ? undefined : [...new Set(snapshot.runtimeResourceProfiles)];
-		}
-		if (!keepInline) {
+		const profiles = snapshot.runtimeResourceProfiles;
+		if (!keepProfiles) this.runtimeResourceProfiles = profiles && [...new Set(profiles)];
+		if (!keepInline)
 			this.inlineResourceProfileDefinitions = structuredClone(snapshot.inlineResourceProfileDefinitions);
-		}
 		this.discoveredResourceProfileDefinitions = structuredClone(snapshot.discoveredResourceProfileDefinitions);
-		this.discoveredProfilesSynced = keepTrust
-			? this.discoveredProfilesSynced
-			: (snapshot.discoveredProfilesSynced ?? false);
+		if (!keepTrust) this.discoveredProfilesSynced = snapshot.discoveredProfilesSynced ?? false;
 		this.orchestratorSelection = snapshot.orchestratorSelection;
 		this.modifiedFields = new Set(snapshot.modifiedFields);
 		this.modifiedNestedFields = structuredClone(snapshot.modifiedNestedFields);
@@ -869,7 +870,7 @@ export class SettingsManager {
 		this.directoryProfileInfo = snapshot.directoryProfileInfo ? { ...snapshot.directoryProfileInfo } : null;
 		this.errors = [...snapshot.errors];
 		this.recomputeSettings();
-		return keepOverrides || keepTrust || keepProfiles || keepInline;
+		return keepOverrides || keepTrust || keepDisabled || keepProfiles || keepInline;
 	}
 	applyOverrides(overrides: Partial<Settings>): void {
 		const normalizedOverrides = { ...overrides };

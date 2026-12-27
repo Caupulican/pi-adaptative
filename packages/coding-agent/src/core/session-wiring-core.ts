@@ -751,6 +751,7 @@ export abstract class SessionWiringCore {
 		});
 		this.agent.onTextToolProtocolParse = (event) => this._toolProtocol.handleTextProtocolParse(event);
 		this.agent.requestGuard = () => this.ownerChannel.assertForegroundRequestAuthorized();
+		this.agent.getPromptRevocations = () => this._systemPromptBuilder.promptRevocations;
 		this._toolProtocol.applyRepairLayerSettings();
 		this._localRuntimeController = new LocalRuntimeController({
 			agentDir: this._agentDir,

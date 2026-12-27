@@ -65,6 +65,32 @@ function assistantReply(
 	};
 }
 
+it.each(["held", "plan", "snapshot"])("refuses a prompt revoked during %s before provider dispatch", async (phase) => {
+	let revision = phase === "held" ? 1 : 0;
+	const stream = vi.fn<StreamFn>();
+	const context: AgentContext = {
+		systemPrompt: "Withdrawn instructions",
+		promptRevocations: 0,
+		messages: [{ role: "user", content: "Hello", timestamp: 1 }],
+	};
+	const config: AgentLoopConfig = {
+		model: visionModel,
+		convertToLlm,
+		getPromptRevocations: () => revision,
+		planContext: async ({ messages }) => {
+			if (phase === "plan") revision++;
+			return { messages };
+		},
+		onProviderRequestSnapshot: () => {
+			if (phase === "snapshot") revision++;
+		},
+	};
+	await expect(startPlannedAgentProviderRequestWithId(context, config, undefined, stream)).rejects.toThrow(
+		"System prompt revoked before dispatch",
+	);
+	expect(stream).not.toHaveBeenCalled();
+});
+
 it("recomputes admission for an in-place edit even when the wire array and message retain their identity", () => {
 	const message: UserMessage = { role: "user", content: "short", timestamp: 0 };
 	const context = { messages: [message] };

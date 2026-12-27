@@ -68,12 +68,7 @@ export interface DeliveryIntent {
 }
 
 export interface DeliveryAdmission {
-	readonly upstream: {
-		readonly remote: string;
-		readonly ref: string;
-		readonly endpoint?: string;
-		readonly localDestination?: LocalGitDestinationIdentity;
-	} | null;
+	readonly upstream: Omit<GitPushIntent, "exact"> | null;
 	readonly baselineDirty: boolean;
 	readonly detached: boolean;
 	readonly packageName?: string;
@@ -150,20 +145,16 @@ export function isValidRemoteName(remote: string): boolean {
 export function isValidPushEndpoint(endpoint: string): boolean {
 	return endpoint.length > 0 && !endpoint.startsWith("-") && !/[\x00-\x1f\x7f]/.test(endpoint);
 }
-export function validateExactBranchPushTarget(target: {
-	readonly remote: string;
-	readonly ref: string;
-	readonly endpoint?: string;
-}): string | undefined {
+export function validateExactBranchPushTarget(
+	target: Pick<GitPushIntent, "remote" | "ref" | "endpoint">,
+): string | undefined {
 	if (!isValidRemoteName(target.remote) || !isValidBranchPushRef(target.ref)) return "push_upstream_unavailable";
 	if (target.endpoint !== undefined && !isValidPushEndpoint(target.endpoint)) return "push_upstream_unavailable";
 	return undefined;
 }
-export function validateExactTagPushTarget(target: {
-	readonly remote: string;
-	readonly name: string;
-	readonly endpoint?: string;
-}): string | undefined {
+export function validateExactTagPushTarget(
+	target: Pick<GitPushIntent, "remote" | "endpoint"> & Pick<GitTagIntent, "name">,
+): string | undefined {
 	if (!isValidTagName(target.name)) return "tag_name_invalid";
 	if (!isValidRemoteName(target.remote)) return "tag_push_upstream_unavailable";
 	if (target.endpoint !== undefined && !isValidPushEndpoint(target.endpoint)) return "tag_push_upstream_unavailable";
@@ -200,9 +191,9 @@ function findScpHostEnd(text: string, atIdx: number): number {
 	if (text[j] === "[") {
 		j++;
 		while (j < text.length && /[0-9a-fA-F:.]/.test(text[j]!)) j++;
-		if (j > atIdx + 1 && text[j] === "%") {
+		if (text[j] === "%") {
 			const z = ++j;
-			while (j < text.length && /[a-zA-Z0-9._%-]/.test(text[j]!)) j++;
+			while (j < text.length && /[a-zA-Z0-9._~%-]/.test(text[j]!)) j++;
 			if (j === z) return -1;
 		}
 		if (j === atIdx + 2 || text[j] !== "]") return -1;
@@ -258,21 +249,17 @@ function collectScpSpans(seg: string): ScpSpan[] {
 	}
 	return spans;
 }
-function scanScpLinear(seg: string, detectOnly: boolean): string | boolean {
-	const spans = collectScpSpans(seg);
-	if (detectOnly) return spans.length > 0;
+function stripScpLinear(seg: string): string {
 	let out = "",
 		emitted = 0;
-	for (const span of spans) {
+	for (const span of collectScpSpans(seg)) {
 		out += seg.slice(emitted, span.start) + (span.hasDanglingAt ? "[REDACTED]" : "");
 		emitted = span.end;
 	}
 	return out + seg.slice(emitted);
 }
-const hasScpCredential = (text: string): boolean => scanScpLinear(text, true) as boolean;
-const stripScpLinear = (seg: string): string => scanScpLinear(seg, false) as string;
 const hasEmbeddedCred = (text: string): boolean =>
-	text.includes("://") || /\/\/[^\s/@]*@/.test(text) || hasScpCredential(text);
+	text.includes("://") || /\/\/[^\s/@]*@/.test(text) || collectScpSpans(text).length > 0;
 function isValidRawHostPort(authority: string): boolean {
 	if (!authority || authority.includes("@") || !SIMPLE_HOST_PORT_RE.test(authority)) return false;
 	const portMatch = /:(\d{1,5})$/.exec(authority);
@@ -450,7 +437,8 @@ export function sanitizeDeliveryEndpoint(endpoint: string, depth = 0): string {
 					: "[REDACTED]";
 		}
 	}
-	if (isLocalGitEndpoint(endpoint)) return endpoint;
+	if (isLocalGitEndpoint(endpoint) && !(/^[a-z]:/i.test(endpoint) && collectScpSpans(endpoint)[0]?.start === 0))
+		return endpoint;
 	const helperIdx = remoteHelperSplit(endpoint);
 	if (helperIdx > 0) {
 		const helper = endpoint.slice(0, helperIdx);

@@ -332,7 +332,7 @@ export interface ShouldStopAfterTurnContext {
 /** Replacement runtime state used by the agent loop before starting another provider request. */
 export interface AgentLoopTurnUpdate {
 	/** Reconcile the live loop with its Agent-owned transcript and refresh only the supplied envelope. */
-	refreshHistory?: { systemPrompt: string; tools: AgentTool<any>[] };
+	refreshHistory?: { systemPrompt: string; promptRevocations?: number; tools: AgentTool<any>[] };
 	/** Context for the next provider request. */
 	context?: AgentContext;
 	/** Model for the next provider request. */
@@ -931,6 +931,8 @@ export interface AgentLoopConfig extends AgentStreamOptions {
 	 * the variant is always counted by the request that carries it. Unset: the held prompt is sent as is.
 	 */
 	projectSystemPrompt?: (systemPrompt: string) => string;
+	/** Changes only when earlier held prompts must no longer reach a provider. */
+	getPromptRevocations?: () => number;
 	/**
 	 * Tool execution mode.
 	 * - "sequential": execute tool calls one by one
@@ -1040,6 +1042,7 @@ export interface AgentContext {
 	requestOpening?: AgentMessage;
 	/** The held system prompt; a request sends it through `AgentLoopConfig.projectSystemPrompt` when one is set. */
 	systemPrompt: string;
+	promptRevocations?: number;
 	/** Transcript visible to the model. */
 	messages: AgentMessage[];
 	/** Tools available for this run. */

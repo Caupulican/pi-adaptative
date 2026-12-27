@@ -713,7 +713,7 @@ function yamlHeaderValueKind(lines: readonly string[], idx: number, limit: numbe
 	if (isYamlColon(line, i)) return atTail(i + 1);
 	if (ch === "[" || ch === "{") {
 		const flow = scanYamlFlow(line, i, 0, true, false, false, anchors);
-		if (flow.depth > 0) return at(flow, undefined, false, undefined, isSeq ? indent : nodeStart);
+		if (flow.depth > 0) return at(flow, undefined, false, undefined, isSeq ? indent : nodeStart || -1);
 		const after = flow.close !== undefined ? skipYamlWs(line, flow.close) : -1;
 		if (after !== -1 && isYamlColon(line, after)) return atTail(after + 1, flow.hasScope);
 		return isSeq || flow.hasScope ? at("value", undefined, flow.hasScope) : undefined;
@@ -779,7 +779,7 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 		uStart = undefined;
 		if (flow.close !== undefined) {
 			const after = skipYamlWs(line, flow.close);
-			if (isYamlColon(line, after)) applyTail(line.slice(after + 1), line, keyIndent);
+			if (isYamlColon(line, after)) applyTail(line.slice(after + 1), line, Math.max(0, keyIndent));
 		}
 	};
 	const applyTail = (tail: string, line: string, keyIndent: number) =>
@@ -799,6 +799,8 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 	for (; idx < limit; idx++) {
 		const [line, isBlank, leadingSpaces] = [lines[idx]!, !lines[idx]!.trim(), /^ */.exec(lines[idx]!)![0].length];
 		const clipped = charTruncated && idx === lines.length - 1;
+		const prose = sawBlank && !isBlank && !YAML_HEADER_LINE_RE.test(line);
+		const fence = UNTERMINATED_FENCE_RE.test(line);
 		if (q) {
 			const dedented = !isBlank && leadingSpaces <= q.indent;
 			const close = dedented && !q.buf ? -1 : scanYamlQuoted(line, 0, q.ch);
@@ -830,7 +832,7 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 				}
 			} else if (flowDepth > 0 || q.mode) q.buf = `${q.buf}\n${line}`;
 		} else if (flowDepth > 0) {
-			if (rewLine >= 0 && UNTERMINATED_FENCE_RE.test(line)) {
+			if (rewLine >= 0 && (fence || (prose && !flowNodeStart && !flowAfterScope))) {
 				rewind();
 				continue;
 			}
@@ -871,12 +873,7 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 				rewLine = -1;
 			}
 			const kind = !clipped && !isBlank ? yamlHeaderValueKind(lines, idx, limit, anchors) : undefined;
-			if (
-				idx > noFenceUntil &&
-				!clipped &&
-				(UNTERMINATED_FENCE_RE.test(line) ||
-					(sawBlank && !isBlank && !/^[ \t]/.test(line) && !kind && !YAML_HEADER_LINE_RE.test(line)))
-			) {
+			if (idx > noFenceUntil && !clipped && (fence || (prose && !kind))) {
 				bounded = true;
 				break;
 			}

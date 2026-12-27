@@ -11447,7 +11447,7 @@ describe("round 37 policy custody", () => {
 		}
 	});
 
-	it.each(["trust", "instructions", "failure", "routed", "rollback", "refresh"])(
+	it.each(["trust", "instructions", "failure", "routed", "rollback", "rollback-instructions", "refresh"])(
 		"revokes live and deferred extension prompts on %s",
 		async (mode) => {
 			const fail = mode === "failure";
@@ -11474,7 +11474,9 @@ describe("round 37 policy custody", () => {
 			try {
 				const cache = session["_cache"];
 				const builder = session["_systemPromptBuilder"];
+				if (mode === "refresh") session.setActiveToolsByName(["read"]);
 				const revision = builder.promptRevocations;
+				expect(session.agent.createContextSnapshot().promptRevocations).toBe(revision);
 				expect(session.systemPrompt).toContain(marker);
 				const extensionPrompt = `${session.systemPrompt}\nExtension amendment.`;
 				session.agent.state.systemPrompt = extensionPrompt;
@@ -11492,22 +11494,32 @@ describe("round 37 policy custody", () => {
 						throw new Error("prompt unavailable");
 					});
 				const loader = session["_resourceLoader"];
-				if (mode === "rollback") {
+				if (mode.startsWith("rollback")) {
 					vi.spyOn(loader, "reload").mockImplementationOnce(async () => {
-						settings.setProjectTrusted(false);
+						if (mode === "rollback-instructions") settings.setProjectContextFiles("off", "global");
+						else settings.setProjectTrusted(false);
 						throw new Error("reload after revocation");
 					});
 					await expect(session.reload()).rejects.toThrow("reload after revocation");
+					if (mode === "rollback-instructions") expect(settings.areProjectInstructionsEnabled()).toBe(false);
 				} else if (mode === "routed" || mode === "refresh") {
 					const original = loader.getAgentsFiles.bind(loader);
 					vi.spyOn(loader, "getAgentsFiles").mockImplementationOnce(() => {
 						settings.setProjectTrusted(false);
 						return original();
 					});
-					const runtime = session["_runtimeBuilder"] as { refreshToolRegistry(): void };
+					const runtime = session["_runtimeBuilder"] as {
+						refreshToolRegistry(options: { activeToolNames: string[] }): void;
+					};
 					expect(() =>
-						mode === "routed" ? builder.buildSystemPromptForToolNames(["read"]) : runtime.refreshToolRegistry(),
+						mode === "routed"
+							? builder.buildSystemPromptForToolNames(["read"])
+							: runtime.refreshToolRegistry({ activeToolNames: ["bash"] }),
 					).toThrow("Project trust changed during prompt construction");
+					if (mode === "refresh") {
+						expect(session.getActiveToolNames()).toContain("read");
+						expect(builder.getBaseSystemPromptOptions().selectedTools).toEqual(session.getActiveToolNames());
+					}
 				} else if (mode === "instructions") settings.setProjectContextFiles("off", "global");
 				else settings.setProjectTrusted(false);
 				expect(builder.promptRevocations).toBeGreaterThan(revision);
@@ -11518,7 +11530,7 @@ describe("round 37 policy custody", () => {
 				else expect(session.systemPrompt).not.toBe("");
 				expect(sanction).toHaveBeenCalledWith(
 					"safety_removal",
-					mode === "instructions" ? "project instructions disabled" : "project trust revoked",
+					mode.endsWith("instructions") ? "project instructions disabled" : "project trust revoked",
 				);
 				cache.custody.flushColdMoment("compaction");
 				expect(stale).not.toHaveBeenCalled();
@@ -11528,6 +11540,52 @@ describe("round 37 policy custody", () => {
 			}
 		},
 	);
+
+	it("does not leak candidate projectContextFiles off across failed reload when instructions stayed enabled", async () => {
+		const root = makeTempDir("pi-sdk-r39-rollback-enabled-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		mkdirSync(agentDir);
+		const marker = "Project prompt preserved across failed reload.";
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ projectContextFiles: "on-demand" }));
+		writeFileSync(join(cwd, ".pi", "SYSTEM.md"), marker);
+		const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+		const authStorage = AuthStorage.inMemory();
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			settingsManager: settings,
+			authStorage,
+			modelRegistry: ModelRegistry.inMemory(authStorage),
+			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+			systemOneEnabled: false,
+			executionLoopMode: "legacy_goal",
+		});
+		try {
+			const builder = session["_systemPromptBuilder"];
+			const loader = session["_resourceLoader"];
+			const revision = builder.promptRevocations;
+			vi.spyOn(loader, "reload").mockImplementationOnce(async () => {
+				settings.setProjectContextFiles("on-demand", "directoryProfile");
+				settings.setProjectContextFiles("off", "global");
+				throw new Error("reload failed while enabled");
+			});
+			await expect(session.reload()).rejects.toThrow("reload failed while enabled");
+			expect(settings.areProjectInstructionsEnabled()).toBe(true);
+			expect(settings.getProjectContextFilesScope()).toBe("global");
+			expect(builder.promptRevocations).toBe(revision);
+			expect(session.systemPrompt).toContain(marker);
+
+			settings.setProjectContextFiles("off", "directoryProfile");
+			const snap = settings.createReloadSnapshot();
+			settings.setProjectContextFiles("off", "global");
+			expect(settings.restoreReloadSnapshot(snap)).toBe(false);
+			expect(settings["globalSettings"].projectContextFiles).toBe("on-demand");
+		} finally {
+			await session.disposeAndWait();
+		}
+	});
 
 	it("admits canonicalized always-trusted roots on short/symlinked temp paths while rejecting project symlinks", () => {
 		const base = tmpdir();

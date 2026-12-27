@@ -102,11 +102,10 @@ export class ProviderRequestRuntimeController {
 		agent.prepareNextTurn = async (signal) => {
 			const previous = previousPrepareNextTurn ? await previousPrepareNextTurn(signal) : undefined;
 			const { systemPrompt, tools, model, thinkingLevel } = agent.state;
+			const surface = { systemPrompt, tools: tools.slice(), promptRevocations: agent.getPromptRevocations?.() };
 			return {
 				...previous,
-				...(previous?.context
-					? { context: { ...previous.context, systemPrompt, tools: tools.slice() } }
-					: { refreshHistory: { systemPrompt, tools: tools.slice() } }),
+				...(previous?.context ? { context: { ...previous.context, ...surface } } : { refreshHistory: surface }),
 				model: previous?.model ?? model,
 				thinkingLevel: previous?.thinkingLevel ?? thinkingLevel,
 			};

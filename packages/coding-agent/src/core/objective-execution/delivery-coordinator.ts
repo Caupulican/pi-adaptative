@@ -37,7 +37,7 @@ import {
 
 export interface PreparedPackageArtifact {
 	/** Release unpublished staging on every exit from the review attempt. */
-	discard?(): void;
+	discard?(): void | Promise<void>;
 	readonly id: string;
 	readonly packageName: string;
 	readonly version: string;

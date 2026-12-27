@@ -938,9 +938,10 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 				const base = this._baseSystemPrompt,
 					live = this.agent.state.systemPrompt;
 				return () => {
-					if (revision !== this._systemPromptBuilder.promptRevocations) return;
+					if (revision !== this._systemPromptBuilder.promptRevocations) return false;
 					this.setBaseSystemPrompt(base);
 					this.agent.state.systemPrompt = live;
+					return true;
 				};
 			},
 			setBaseSystemPrompt: this.setBaseSystemPrompt,

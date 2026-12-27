@@ -1548,7 +1548,7 @@ export class ObjectiveExecutionController {
 							if (hasReceipt) this.deliveryRecoveryReceipts.record(objectiveId, sideEffects);
 						} finally {
 							try {
-								staged?.discard?.();
+								if (staged) await staged.discard?.();
 							} catch {}
 						}
 						let interrupted = false;

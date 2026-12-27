@@ -140,13 +140,13 @@ const UNNAMED_TAG_PUSH_RE = new RegExp(
 const TAG_ACTION_PLACEHOLDER = "__pi_tag_action__";
 const DEPLOY_TARGET_WORD_SRC = "(?!(?:when|after|if|only|and|or|to)(?![a-z0-9_-]))[a-z0-9_-]+";
 const DEPLOY_TARGET_RE = new RegExp(`\\bdeploy(?:ing)?\\s+(?:to\\s+)?(${DEPLOY_TARGET_WORD_SRC})\\b`, "gi");
-const TAG_STOPWORDS = new Set([...TAG_JOIN_SRC.split("|"), "to", "when", "the", "a"]);
 const ARTICLES = new Set(["the", "a", "an", "this", "that", "new"]);
 const DEST_STOP_WORDS = new Set(
 	"and or nor to onto when after before if only unless until while then but yet please never no not without do don't dont commit committing push pushing tag tagging deploy deploying publish publishing release releasing create creating build building".split(
 		" ",
 	),
 );
+const TAG_STOPWORDS = new Set([...TAG_JOIN_SRC.split("|"), ...ARTICLES, ...DEST_STOP_WORDS]);
 const DEPLOY_STOP_WORDS = new Set(["when", "after", "if", "only", "and", "or", "to"]);
 const COMMIT_OBJECTS = new Set(["changes", "code", "file", "files", "it", "this", "anything"]);
 const PUBLISH_OBJECTS = new Set(["package", "it", "this"]);
@@ -348,13 +348,11 @@ function normalizePromptTagToken(
 	const isQuote = (c: string | undefined) => c === '"' || c === "'" || c === "`";
 	let token = rawToken;
 	let trailingLength = 0;
-	if (token.endsWith(",") || token.endsWith(";")) {
-		token = token.slice(0, -1);
-		trailingLength = 1;
-	} else if (token.endsWith(".") && !token.endsWith("..")) {
-		token = token.slice(0, -1);
-		trailingLength = 1;
-	} else if (token.endsWith(")") && !token.includes("(") && hasOpenParen) {
+	if (
+		/[;,]$/.test(token) ||
+		(token.endsWith(".") && !token.endsWith("..")) ||
+		(token.endsWith(")") && !token.includes("(") && hasOpenParen)
+	) {
 		token = token.slice(0, -1);
 		trailingLength = 1;
 	}
@@ -403,6 +401,13 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		}
 		const parsed = normalizePromptTagToken(rawToken, parenDepth > 0);
 		if (!parsed.quoted && TAG_STOPWORDS.has(parsed.token.toLowerCase())) continue;
+		const nextDest =
+			match[3] && !parsed.quoted && !parsed.trailingLength
+				? /^[ \t]+([a-z0-9][a-z0-9_/-]*(?:[.:][a-z0-9_/-]+)*)(?=$|[\s.,;)&])/i.exec(
+						rawPrompt.slice(match.index + match[0].length),
+					)?.[1]
+				: undefined;
+		if (nextDest && !TAG_STOPWORDS.has(nextDest.toLowerCase())) continue;
 		const conj = TAG_JOIN_RE.exec(verb)?.[1];
 		directives.push({
 			start: match.index,

@@ -1603,10 +1603,14 @@ it("sanitizes bracket/query-only scheme-relative URLs, caps >500 chars, preserve
 
 	const longSri = `sha512-${"a".repeat(88)} sha512-${"b".repeat(88)} sha256-${"c".repeat(44)}`;
 	expect(longSri.length).toBeGreaterThan(200);
+	const discard = vi.fn(async () => {
+		throw new Error("async discard failed after publish");
+	});
 	const sriCase = makeController(
 		"r31-sri",
 		{
 			preparePublish: async () => ({
+				discard,
 				id: "r31-pkg@1.0.0",
 				packageName: "r31-pkg",
 				version: "1.0.0",
@@ -1626,6 +1630,7 @@ it("sanitizes bracket/query-only scheme-relative URLs, caps >500 chars, preserve
 		true,
 	);
 	const sriRes = await sriCase.controller.runCycles("r31-sri", 1, new AbortController().signal);
+	expect(discard).toHaveBeenCalledOnce();
 	expect(sriRes!.status).toBe("complete");
 	const j28Payload = sriCase.requireCert.mock.calls.find(([id]) => id === "JEV-028")![1] as {
 		packageArtifact?: { integrity?: string };
@@ -2773,7 +2778,7 @@ it("R35 #7 reads deploy and observe fields once in createRepoReleaseDelivery dir
 });
 
 it("R37 redacts whole SCP spans across query, fragment, commas and nested schemes", () => {
-	const scp = (password: string, host = "host:repo") => ["user", ":", password, "@", host].join("");
+	const scp = (password: string, host = "host:repo", user = "user") => [user, ":", password, "@", host].join("");
 	const nested = ["https://", "u", ":1234?", "beta:gamma", "@two.invalid/repo"].join("");
 	const tails = [
 		scp("alpha?beta:gamma"),
@@ -2806,10 +2811,11 @@ it("R37 redacts whole SCP spans across query, fragment, commas and nested scheme
 	const ipv6 = scp("alpha", "[::1]:repo");
 	expect(sanitizeDeliveryErrorText(ipv6)).toBe("[::1]:repo");
 	expect(sanitizeDeliveryEndpoint(ipv6)).toBe("[::1]:repo");
-	for (const zoneHost of ["[fe80::1%eth0]:repo", "[fe80::1%25eth0]:repo"]) {
+	for (const zoneHost of ["[fe80::1%eth0]:repo", "[fe80::1%25eth0]:repo", "[fe80::1%25eth~0]:repo"]) {
 		const zoned = scp("alpha", zoneHost);
 		expect(sanitizeDeliveryErrorText(`push failed ${zoned}`)).toBe(`push failed ${zoneHost}`);
 		expect(sanitizeDeliveryEndpoint(zoned)).toBe(zoneHost);
+		expect(sanitizeDeliveryEndpoint(scp("alpha", zoneHost, "u"))).toBe(zoneHost);
 	}
 	const multi = scp("alpha@beta:gamma,delta:epsilon");
 	for (const out of [
@@ -2994,7 +3000,13 @@ it("R37 releases package staging directories after pack or publish while retaini
 					retry.discard!();
 				} else if (mode === "publish-fail") await expect(release.publish!()).rejects.toThrow();
 				else {
-					expect(await release.publish!()).toMatchObject({ id: prepared.id });
+					await expect(release.preparePublish!()).rejects.toThrow("package_preparation_in_progress");
+					const publishing = release.publish!();
+					prepared.discard!();
+					expect(existsSync(readFileSync(marker, "utf8"))).toBe(true);
+					await expect(release.publish!()).rejects.toThrow("package_preparation_in_progress");
+					expect(await publishing).toMatchObject({ id: prepared.id });
+					prepared.discard!();
 					await expect(release.publish!()).rejects.toThrow("package_artifact_unavailable");
 					expect(await release.provePublish!(prepared.id)).toMatchObject({
 						publicationId: prepared.id,
