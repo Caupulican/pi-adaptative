@@ -2204,18 +2204,16 @@ function extractExecPayloads(command, segStart, segEnd, insideDouble, execDepth,
 				inv.unresolved &&
 				(inv.kind !== "inline" ||
 					inv.scriptIndex === undefined ||
-					(firstUnresolved > 0 && firstUnresolved < inv.scriptIndex));
+					(firstUnresolved > 0 &&
+						(firstUnresolved < inv.scriptIndex || (firstUnresolved === inv.scriptIndex && inv.optionsOpen))));
 			if (unresolvedOption) {
-				if (budget) budget.incomplete = true;
-				const payloads = [];
-				if (inv.kind === "inline" && inv.scriptIndex !== undefined) {
-					payloads.push(...asExecPayload(shellWords[inv.scriptIndex]));
+				if (budget) {
+					budget.incomplete = true;
+					budget.unresolvedOption = true;
 				}
 				const start = firstUnresolved > 0 ? firstUnresolved : 1;
-				for (let k = start; k < shellWords.length; k++) {
-					if (inv.kind === "inline" && k === inv.scriptIndex) continue;
-					payloads.push(...asExecPayload(shellWords[k]));
-				}
+				const payloads = [];
+				for (let k = start; k < shellWords.length; k++) payloads.push(...asExecPayload(shellWords[k]));
 				return payloads;
 			}
 			return inv.kind === "inline" && inv.scriptIndex !== undefined ? asExecPayload(shellWords[inv.scriptIndex]) : [];
@@ -2286,6 +2284,7 @@ export function findSuspiciousScriptMatches(
 				innerMasked = scanRange(bodyStart, substEnd, quoteDepth, execDepth + 1, execQuoteDepth, false, false);
 			} else {
 				budget.incomplete = true;
+				budget.depthExhausted = true;
 				innerMasked = " ".repeat(substEnd - bodyStart);
 			}
 		}
@@ -2306,6 +2305,7 @@ export function findSuspiciousScriptMatches(
 					innerMasked = scanRange(sub.bodyStart, sub.bodyEnd, quoteDepth, sub.nextDepth, execQuoteDepth, false, false);
 				} else {
 					budget.incomplete = true;
+					budget.depthExhausted = true;
 					innerMasked = " ".repeat(sub.bodyEnd - sub.bodyStart);
 				}
 			}
@@ -2444,6 +2444,7 @@ export function findSuspiciousScriptMatches(
 			for (const p of payloads) {
 				if (execQuoteDepth >= MAX_EXEC_SUBST_DEPTH) {
 					budget.incomplete = true;
+					budget.depthExhausted = true;
 					continue;
 				}
 				const logical = buildLogicalShellStream(p.text);
@@ -2461,9 +2462,12 @@ export function findSuspiciousScriptMatches(
 				}
 			}
 			if (quoteDepth >= MAX_QUOTE_DEPTH) return;
+			let spanIdx = 0;
 			for (const q of quotes) {
 				if (q.end <= q.start) continue;
-				if (coveredSpans.some(([ps, pe]) => q.start >= ps && q.end <= pe)) continue;
+				while (spanIdx < coveredSpans.length && coveredSpans[spanIdx][1] <= q.start) spanIdx++;
+				if (spanIdx < coveredSpans.length && q.start >= coveredSpans[spanIdx][0] && q.end <= coveredSpans[spanIdx][1])
+					continue;
 				if (q.kind === "single") scanSingleQuoted(q.start, q.end);
 				else scanRange(q.start, q.end, quoteDepth + 1, execDepth, execQuoteDepth, q.kind === "doubleLit", true);
 			}
@@ -2567,7 +2571,10 @@ export function findSuspiciousScriptMatches(
 				if (inQuotedLiteral && nested.length === 0 && closeIdx > bodyStart) {
 					if (execDepth < MAX_EXEC_SUBST_DEPTH)
 						scanRange(bodyStart, closeIdx, quoteDepth, execDepth + 1, execQuoteDepth, insideDouble, true);
-					else budget.incomplete = true;
+					else {
+						budget.incomplete = true;
+						budget.depthExhausted = true;
+					}
 				}
 				appendMasked(
 					nested.length > 0
@@ -2949,11 +2956,18 @@ function auditPackageJson(cwdReal, coverage, findings) {
 			}));
 			if (incomplete) {
 				coverage.skipped++;
+				const label = sanitizeLabel(name);
+				const detail =
+					budget.unresolvedOption && budget.depthExhausted
+						? `Script "${label}" had unresolved shell options and exceeded the command-substitution depth budget; inspection was incomplete (command omitted).`
+						: budget.unresolvedOption
+							? `Script "${label}" had unresolved shell options before the payload; exact option parsing was incomplete (command omitted).`
+							: `Script "${label}" exceeded command-substitution inspection budget; deeper substitutions were not inspected (command omitted).`;
 				findings.push({
 					severity: "warning",
 					category: "incomplete-script-inspection",
 					path: reportedPath,
-					detail: `Script "${sanitizeLabel(name)}" exceeded command-substitution inspection budget; deeper substitutions were not inspected (command omitted).`,
+					detail,
 				});
 			}
 			let firstAdvisory = null;

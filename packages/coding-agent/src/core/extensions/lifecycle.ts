@@ -171,14 +171,34 @@ export function pruneToolSurfaceAfterPolicyDrift<
 	_toolPromptSnippets: Map<string, string>;
 	_toolPromptGuidelines: Map<string, string[]>;
 	tools: T[];
+	hasError: boolean;
+	error: unknown;
 } {
 	const isExt = (s?: SourceInfo) =>
 		Boolean(s && s.source !== "builtin" && !(s.source === "sdk" && /^<(?:sdk|memory):/.test(s.path)));
-	const keep = (n: string) => {
-		if (!isAllowed(n)) return false;
-		if (deniedOwners.size === 0) return true;
-		const entry = prevDefs.get(n);
-		return !isExt(entry?.sourceInfo) || (entry?.owner !== undefined && !deniedOwners.has(entry.owner));
+	const memo = new Map<string, boolean>();
+	let hasError = false;
+	let firstError: unknown;
+	const keep = (n: string): boolean => {
+		const cached = memo.get(n);
+		if (cached !== undefined) return cached;
+		let allowed = false;
+		try {
+			allowed = isAllowed(n);
+		} catch (error) {
+			if (!hasError) {
+				hasError = true;
+				firstError = error;
+			}
+			allowed = false;
+		}
+		let kept = allowed;
+		if (kept && deniedOwners.size > 0) {
+			const entry = prevDefs.get(n);
+			kept = !isExt(entry?.sourceInfo) || (entry?.owner !== undefined && !deniedOwners.has(entry.owner));
+		}
+		memo.set(n, kept);
+		return kept;
 	};
 	const prune = <V>(m: Map<string, V>) => new Map([...m].filter(([n]) => keep(n)));
 	return {
@@ -187,5 +207,7 @@ export function pruneToolSurfaceAfterPolicyDrift<
 		_toolPromptSnippets: prune(snippets),
 		_toolPromptGuidelines: prune(guidelines),
 		tools: tools.filter((t) => keep(t.name)),
+		hasError,
+		error: firstError,
 	};
 }

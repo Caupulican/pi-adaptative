@@ -543,12 +543,38 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 			else return false;
 		}
 	};
+	const skipCommaAside = (pos: number): number | undefined => {
+		const ws = matchAt(HORIZONTAL_WS, pos);
+		const cur = ws ? pos + ws[0].length : pos;
+		if (target[cur] !== ",") return undefined;
+		for (let p = cur + 1, count = 0; count < 12; count++) {
+			const k = readTok(p);
+			if (!k || k[4] || isPath(k) || CLAUSE_CONJUNCTIONS.has(k[3])) return undefined;
+			if (target[k[0]] === ",") {
+				let a = k[0] + 1;
+				for (let n = readTok(a); n && CLAUSE_SUBJECT_MODIFIERS.has(n[3]); n = readTok(a)) {
+					if (atP(n) || isPath(n)) return undefined;
+					a = n[0];
+				}
+				const pred = readTok(a);
+				return pred && CLAUSE_PREDICATE_VERBS.has(pred[3]) ? a : undefined;
+			}
+			if (/^[;:]/.test(target[k[0]] ?? "")) return undefined;
+			p = k[0];
+		}
+		return undefined;
+	};
 	const hasLaterPred = (from: number): boolean => {
 		for (let pos = from, saw = false, sawPost = true, lastNonEnd = false; ; ) {
 			const k = readTok(pos);
 			if (!k) return false;
 			if (CLAUSE_PREDICATE_VERBS.has(k[3])) return saw;
-			if (atP(k)) return false;
+			if (atP(k)) {
+				const next = !k[4] ? skipCommaAside(k[0]) : undefined;
+				if (next === undefined) return false;
+				[saw, sawPost, lastNonEnd, pos] = [saw || isPath(k), true, NON_CLAUSE_END_WORDS.has(k[3]), next];
+				continue;
+			}
 			if (CLAUSE_CONJUNCTIONS.has(k[3])) {
 				if (sawPost && !lastNonEnd) {
 					const head = pathClauseHead(k[1]);
@@ -587,11 +613,12 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 				[prevEnd, prevEx, pos] = [undefined, false, k[0]];
 				continue;
 			}
-			if (k[4]) return provEnd;
+			const next = atP(k) && !k[4] ? skipCommaAside(k[0]) : undefined;
+			if (atP(k) && next === undefined) return provEnd;
 			const exact = normalizeRelativeMention(target.slice(start, k[1]), byNormalized) !== null;
 			const known = exact || HAS_FILE_EXTENSION.test(k[2]) || suffixOwners.has(k[2]);
 			[prevEnd, prevEx] = [known ? k[1] : undefined, exact];
-			[sawPost, lastNonEnd, pos] = [true, NON_CLAUSE_END_WORDS.has(k[3]), k[0]];
+			[sawPost, lastNonEnd, pos] = [true, NON_CLAUSE_END_WORDS.has(k[3]), next ?? k[0]];
 		}
 		return provEnd;
 	};
@@ -651,7 +678,9 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 				if (HAS_FILE_EXTENSION.test(k[2]) && !sawVerb && !sawExt) [end, sawExt] = [k[1], true];
 				else if (sawVerb) sawNonVerbAfterVerb = true;
 				if (k[4]) break;
-				[pendingEnd, cursor] = [k[1], k[0]];
+				const next = atP(k) ? skipCommaAside(k[0]) : undefined;
+				if (atP(k) && next === undefined) break;
+				[pendingEnd, cursor] = [k[1], next ?? k[0]];
 			}
 		}
 		candidates.push({

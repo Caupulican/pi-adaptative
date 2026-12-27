@@ -29,18 +29,15 @@ function selectPreferredImageMimeType(mimeTypes: string[]): string | null {
 		.map((t) => t.trim())
 		.filter(Boolean)
 		.map((t) => ({ raw: t, base: baseMimeType(t) }));
-
 	for (const preferred of IMAGE_MIME_TYPES) {
 		const match = normalized.find((t) => t.base === preferred);
 		if (match) {
 			return match.raw;
 		}
 	}
-
 	const anyImage = normalized.find((t) => t.base.startsWith("image/"));
 	return anyImage?.raw ?? null;
 }
-
 /**
  * Convert unsupported image formats to PNG using Photon.
  * Returns null if conversion is unavailable or fails.
@@ -50,7 +47,6 @@ async function convertToPng(bytes: Uint8Array): Promise<Uint8Array | null> {
 	if (!photon) {
 		return null;
 	}
-
 	try {
 		const image = photon.PhotonImage.new_from_byteslice(bytes);
 		try {
@@ -62,7 +58,6 @@ async function convertToPng(bytes: Uint8Array): Promise<Uint8Array | null> {
 		return null;
 	}
 }
-
 function runCommand(
 	command: string,
 	args: string[],
@@ -70,28 +65,22 @@ function runCommand(
 ): { stdout: Buffer; ok: boolean } {
 	const timeoutMs = options?.timeoutMs ?? DEFAULT_READ_TIMEOUT_MS;
 	const maxBufferBytes = options?.maxBufferBytes ?? DEFAULT_MAX_BUFFER_BYTES;
-
 	const result = spawnSync(command, args, {
 		timeout: timeoutMs,
 		maxBuffer: maxBufferBytes,
 		env: options?.env,
 	});
-
 	if (result.error) {
 		return { ok: false, stdout: Buffer.alloc(0) };
 	}
-
 	if (result.status !== 0) {
 		return { ok: false, stdout: Buffer.alloc(0) };
 	}
-
 	const stdout = Buffer.isBuffer(result.stdout)
 		? result.stdout
 		: Buffer.from(result.stdout ?? "", typeof result.stdout === "string" ? "utf-8" : undefined);
-
 	return { ok: true, stdout };
 }
-
 function readClipboardImageViaCommand(command: "wl-paste" | "xclip"): ClipboardImage | null {
 	const list = runCommand(
 		command,
@@ -101,7 +90,6 @@ function readClipboardImageViaCommand(command: "wl-paste" | "xclip"): ClipboardI
 	const preferred = list.ok ? selectPreferredImageMimeType(list.stdout.toString("utf-8").split(/\r?\n/)) : null;
 	const tryTypes = preferred ? [preferred] : [];
 	if (command === "xclip") tryTypes.push(...IMAGE_MIME_TYPES);
-
 	for (const mimeType of tryTypes) {
 		const data = runCommand(
 			command,
@@ -113,7 +101,6 @@ function readClipboardImageViaCommand(command: "wl-paste" | "xclip"): ClipboardI
 	}
 	return null;
 }
-
 /**
  * On WSL, the Linux clipboard (Wayland/X11) does not receive image data from
  * Windows screenshots (Win+Shift+S). PowerShell can access the Windows clipboard
@@ -124,18 +111,15 @@ function readClipboardImageViaPowerShell(): ClipboardImage | null {
 		getProcessWorkRun(getAgentDir(), "clipboard", "wsl-images").path,
 		`pi-wsl-clip-${randomUUID()}.png`,
 	);
-
 	try {
 		const winPathResult = runCommand("wslpath", ["-w", tmpFile], { timeoutMs: DEFAULT_LIST_TIMEOUT_MS });
 		if (!winPathResult.ok) {
 			return null;
 		}
-
 		const winPath = winPathResult.stdout.toString("utf-8").trim();
 		if (!winPath) {
 			return null;
 		}
-
 		const psQuotedWinPath = winPath.replaceAll("'", "''");
 		const psScript = [
 			"Add-Type -AssemblyName System.Windows.Forms",
@@ -144,24 +128,20 @@ function readClipboardImageViaPowerShell(): ClipboardImage | null {
 			"$img = [System.Windows.Forms.Clipboard]::GetImage()",
 			"if ($img) { $img.Save($path, [System.Drawing.Imaging.ImageFormat]::Png); Write-Output 'ok' } else { Write-Output 'empty' }",
 		].join("; ");
-
 		const result = runCommand("powershell.exe", ["-NoProfile", "-Command", psScript], {
 			timeoutMs: DEFAULT_POWERSHELL_TIMEOUT_MS,
 		});
 		if (!result.ok) {
 			return null;
 		}
-
 		const output = result.stdout.toString("utf-8").trim();
 		if (output !== "ok") {
 			return null;
 		}
-
 		const bytes = readFileSync(tmpFile);
 		if (bytes.length === 0) {
 			return null;
 		}
-
 		return { bytes: new Uint8Array(bytes), mimeType: "image/png" };
 	} catch {
 		return null;
@@ -173,17 +153,14 @@ function readClipboardImageViaPowerShell(): ClipboardImage | null {
 		}
 	}
 }
-
 async function readClipboardImageViaNativeClipboard(): Promise<ClipboardImage | null> {
 	if (!clipboard?.hasImage()) {
 		return null;
 	}
-
 	const imageData = await clipboard.getImageBinary();
 	if (!imageData || imageData.length === 0) {
 		return null;
 	}
-
 	const bytes = imageData instanceof Uint8Array ? imageData : Uint8Array.from(imageData);
 	return { bytes, mimeType: "image/png" };
 }
@@ -194,36 +171,28 @@ export async function readClipboardImage(options?: {
 }): Promise<ClipboardImage | null> {
 	const env = options?.env ?? process.env;
 	const platform = options?.platform ?? process.platform;
-
 	if (env.TERMUX_VERSION) {
 		return null;
 	}
-
 	let image: ClipboardImage | null = null;
-
 	if (platform === "linux") {
 		const wsl = isWslEnvironment(env, platform);
 		const wayland = isWaylandSession(env);
-
 		if (wayland || wsl) {
 			image = readClipboardImageViaCommand("wl-paste") ?? readClipboardImageViaCommand("xclip");
 		}
-
 		if (!image && wsl) {
 			image = readClipboardImageViaPowerShell();
 		}
-
 		if (!image && !wayland) {
 			image = await readClipboardImageViaNativeClipboard();
 		}
 	} else {
 		image = await readClipboardImageViaNativeClipboard();
 	}
-
 	if (!image) {
 		return null;
 	}
-
 	// Convert unsupported formats (e.g., BMP from WSLg) to PNG
 	if (!imageExtension(image.mimeType)) {
 		const pngBytes = await convertToPng(image.bytes);
@@ -232,6 +201,5 @@ export async function readClipboardImage(options?: {
 		}
 		return { bytes: pngBytes, mimeType: "image/png" };
 	}
-
 	return image;
 }

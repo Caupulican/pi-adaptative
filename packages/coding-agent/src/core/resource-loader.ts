@@ -35,12 +35,15 @@ import {
 } from "./context/skills.ts";
 import {
 	collectAgentsEmbeddedProfiles,
+	contextFileSpellings,
+	dropDriftedContextFiles,
 	isGlobalAgentsFile,
 	loadProjectContextFiles,
 	loadRawProjectContextFiles,
 	type RawContextFile,
 	resolvePromptInput,
 	sanitizeContextFileContent,
+	selectAdmittedAgentsFile,
 	withheldAgentsDiagnostics,
 } from "./context-file-discovery.ts";
 import { readWorkerExtensionToolGrants } from "./execution/worker-extension-grants.ts";
@@ -1163,7 +1166,10 @@ export class DefaultResourceLoader implements ResourceLoader {
 			extensionsResult.errors.push(...inlineExtensions.errors);
 			// Drop any context file whose canonical target changed while extensions loaded, before skills/prompts/themes.
 			let stableRawAgentsFiles = rawAgentsFiles;
-			const isStable = (f: RawContextFile) => canonicalizePath(resolvePath(f.path, this.cwd)) === f.canonicalPath;
+			const canon = (p: string) => canonicalizePath(resolvePath(p, this.cwd));
+			const allowAgents = (p: string) => this.allowResource("agents", p);
+			const isStable = (f: RawContextFile) =>
+				contextFileSpellings(f).every((s) => canon(s.path) === f.canonicalPath);
 			const hasProfiles = (d: ReturnType<typeof collectAgentsEmbeddedProfiles>) =>
 				Object.values(d).some((m) => Object.keys(m).length > 0);
 			const reconcileStable = async (files: RawContextFile[], target = extensionsResult, onEvict?: OnEvict) => {
@@ -1192,15 +1198,14 @@ export class DefaultResourceLoader implements ResourceLoader {
 			};
 			const runDriftLoop = async (postCommit: boolean, onEvict?: OnEvict) => {
 				let drifted = false;
-				for (let pass = 0, max = stableRawAgentsFiles.length; pass <= max; pass++) {
-					const nextStable = stableRawAgentsFiles.filter(isStable);
-					if (nextStable.length === stableRawAgentsFiles.length) break;
+				const max = stableRawAgentsFiles.reduce((n, f) => n + contextFileSpellings(f).length, 0);
+				for (let pass = 0; pass <= max; pass++) {
+					const { stable, dropped } = dropDriftedContextFiles(stableRawAgentsFiles, canon);
+					if (dropped.length === 0) break;
 					drifted = true;
-					const nextSet = new Set(nextStable);
-					const droppedFiles = stableRawAgentsFiles.filter((f) => !nextSet.has(f));
-					stableRawAgentsFiles = nextStable;
+					stableRawAgentsFiles = stable;
 					reloadCanonicalPaths.clear();
-					if (hasProfiles(collectAgentsEmbeddedProfiles(droppedFiles))) {
+					if (hasProfiles(collectAgentsEmbeddedProfiles(dropped))) {
 						const target = postCommit ? this.extensionsResult : extensionsResult;
 						const resolved = await reconcileStable(stableRawAgentsFiles, target, onEvict);
 						if (!postCommit) activeResolvedPaths = resolved;
@@ -1211,13 +1216,11 @@ export class DefaultResourceLoader implements ResourceLoader {
 						}
 					}
 					if (postCommit) {
-						const droppedPaths = new Set(droppedFiles.map((f) => f.path));
+						const dp = new Set(dropped.flatMap((f) => contextFileSpellings(f).map((s) => s.path)));
 						this.lastAgentsFilePaths = stableRawAgentsFiles.map((f) => f.path);
-						this.agentsFiles = this.agentsFiles.filter(
-							(f) => !droppedPaths.has(f.path) && this.allowResource("agents", f.path),
-						);
+						this.agentsFiles = this.agentsFiles.filter((f) => !dp.has(f.path) && allowAgents(f.path));
 						this.admittedAgentsCanonical = new Map(this.agentsFiles.map(toPair));
-						const w = stableRawAgentsFiles.filter((f) => !this.allowResource("agents", f.path)).length;
+						const w = stableRawAgentsFiles.filter((f) => !selectAdmittedAgentsFile(f, allowAgents)).length;
 						this.agentsDiagnostics = withheldAgentsDiagnostics(w);
 					}
 				}
@@ -1324,28 +1327,26 @@ export class DefaultResourceLoader implements ResourceLoader {
 			this.reportAdditionalPaths("Theme", this.themeDiagnostics, this.additionalThemePaths);
 			// Full pre-filter path set for profile editor (discovery is metadata, not loading).
 			this.lastAgentsFilePaths = stableRawAgentsFiles.map((file) => file.path);
-			const agentsFiles = {
-				agentsFiles: this.filterByProfile(stableRawAgentsFiles, "agents", (file) => file.path).map((file) =>
+			const agentsFiles: { agentsFiles: Array<{ path: string; content?: string }> } = {
+				agentsFiles: stableRawAgentsFiles.flatMap((file) => {
+					const s = selectAdmittedAgentsFile(file, allowAgents);
+					if (!s) return [];
 					// Global files are sanitized and injected; project files stay path-only for on-demand reads.
-					file.isGlobal && isGlobalAgentsFile(file.path, this.agentDir)
-						? { path: file.path, content: sanitizeContextFileContent(file.path, file.rawContent) }
-						: { path: file.path },
-				),
+					return s.isGlobal && isGlobalAgentsFile(s.path, this.agentDir, undefined, file.canonicalPath)
+						? [{ path: s.path, content: sanitizeContextFileContent(s.path, file.rawContent) }]
+						: [{ path: s.path }];
+				}),
 			};
 			// Surface strict-profile suppression loudly rather than silently dropping AGENTS.md/CLAUDE.md.
-			const withheld = stableRawAgentsFiles.length - agentsFiles.agentsFiles.length;
-			this.agentsDiagnostics = withheldAgentsDiagnostics(withheld);
+			const w = stableRawAgentsFiles.length - agentsFiles.agentsFiles.length;
+			this.agentsDiagnostics = withheldAgentsDiagnostics(w);
 			const resolvedAgentsFiles = this.agentsFilesOverride ? this.agentsFilesOverride(agentsFiles) : agentsFiles;
-			const agents = resolvedAgentsFiles.agentsFiles.filter(
-				(f) => f.content !== undefined || this.isInstructionPathAdmitted(f.path),
-			);
-			this.agentsFiles = agents;
-			const rawCanonicalByPath = new Map(stableRawAgentsFiles.map((file) => [file.path, file.canonicalPath]));
-			const toPair = (f: { path: string }): [string, string] => [
-				f.path,
-				rawCanonicalByPath.get(f.path) ?? canonicalizePath(resolvePath(f.path, this.cwd)),
-			];
-			this.admittedAgentsCanonical = new Map(agents.map(toPair));
+			const agents = resolvedAgentsFiles.agentsFiles;
+			this.agentsFiles = agents.filter((f) => f.content !== undefined || this.isInstructionPathAdmitted(f.path));
+			const toSpell = (f: RawContextFile) => contextFileSpellings(f).map((s) => [s.path, f.canonicalPath] as const);
+			const rawCanon = new Map(stableRawAgentsFiles.flatMap(toSpell));
+			const toPair = (f: { path: string }): [string, string] => [f.path, rawCanon.get(f.path) ?? canon(f.path)];
+			this.admittedAgentsCanonical = new Map(this.agentsFiles.map(toPair));
 			const [baseSystemPrompt] = this.resolvePromptSources(
 				"SYSTEM.md",
 				this.systemPromptSource === undefined ? undefined : [this.systemPromptSource],

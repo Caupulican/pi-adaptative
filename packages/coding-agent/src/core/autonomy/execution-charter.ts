@@ -144,48 +144,11 @@ const DEPLOY_TARGET_WORD_SRC = "(?!(?:when|after|if|only|and|or|to)(?![a-z0-9_-]
 const DEPLOY_TARGET_RE = new RegExp(`\\bdeploy(?:ing)?\\s+(?:to\\s+)?(${DEPLOY_TARGET_WORD_SRC})\\b`, "gi");
 const TAG_STOPWORDS = new Set(["and", "or", "&", "to", "when", "the", "a"]);
 const ARTICLES = new Set(["the", "a", "an", "this", "that", "new"]);
-const DEST_STOP_WORDS = new Set([
-	"and",
-	"or",
-	"nor",
-	"to",
-	"onto",
-	"when",
-	"after",
-	"before",
-	"if",
-	"only",
-	"unless",
-	"until",
-	"while",
-	"then",
-	"but",
-	"yet",
-	"please",
-	"never",
-	"no",
-	"not",
-	"without",
-	"do",
-	"don't",
-	"dont",
-	"commit",
-	"committing",
-	"push",
-	"pushing",
-	"tag",
-	"tagging",
-	"deploy",
-	"deploying",
-	"publish",
-	"publishing",
-	"release",
-	"releasing",
-	"create",
-	"creating",
-	"build",
-	"building",
-]);
+const DEST_STOP_WORDS = new Set(
+	"and or nor to onto when after before if only unless until while then but yet please never no not without do don't dont commit committing push pushing tag tagging deploy deploying publish publishing release releasing create creating build building".split(
+		" ",
+	),
+);
 const DEPLOY_STOP_WORDS = new Set(["when", "after", "if", "only", "and", "or", "to"]);
 const COMMIT_OBJECTS = new Set(["changes", "code", "file", "files", "it", "this", "anything"]);
 const PUBLISH_OBJECTS = new Set(["package", "it", "this"]);
@@ -193,7 +156,7 @@ const ACTION_VERBS = new Set(["create", "creating", "tag", "tagging", "build", "
 const DEST_TOKEN_RE = /^[a-z0-9][a-z0-9_/-]*(?:[.:][a-z0-9_/-]+)*$/;
 const DEPLOY_TOKEN_RE = /^[a-z0-9_-]+$/;
 const ASCII_WORD_START_RE = /[a-zA-Z0-9_]/;
-const ASCII_WORD_BODY_RE = /[a-zA-Z0-9_/-]/;
+const ASCII_WORD_BODY_RE = /[a-zA-Z0-9_-]/;
 
 interface NegToken {
 	readonly start: number;
@@ -209,7 +172,7 @@ function tokenizeNegText(text: string): NegToken[] {
 	let wsOnly = false;
 	while (i < len) {
 		const ch = text[i]!;
-		if (ch === "," || ch === "&") {
+		if (ch === "," || ch === "&" || ch === "/") {
 			tokens.push({ start: i, end: i + 1, lower: ch, wsOnly: tokens.length > 0 && wsOnly });
 			i++;
 			wsOnly = true;
@@ -245,14 +208,25 @@ function tokenizeNegText(text: string): NegToken[] {
 const isDestWord = (tok: NegToken) => DEST_TOKEN_RE.test(tok.lower) && !DEST_STOP_WORDS.has(tok.lower);
 const isDeployTarget = (tok: NegToken) => DEPLOY_TOKEN_RE.test(tok.lower) && !DEPLOY_STOP_WORDS.has(tok.lower);
 
+function readSlashDestEnd(tokens: readonly NegToken[], idx: number): number {
+	let end = idx + 1;
+	while (
+		end + 1 < tokens.length &&
+		tokens[end]!.lower === "/" &&
+		tokens[end]!.start === tokens[end - 1]!.end &&
+		tokens[end + 1]!.start === tokens[end]!.end &&
+		DEST_TOKEN_RE.test(tokens[end + 1]!.lower)
+	)
+		end += 2;
+	return end;
+}
+
 function readToDest(tokens: readonly NegToken[], i: number): number {
 	if (i >= tokens.length || !tokens[i]!.wsOnly || (tokens[i]!.lower !== "to" && tokens[i]!.lower !== "onto")) return i;
-	let j = i + 1;
-	if (j < tokens.length && tokens[j]!.wsOnly && ARTICLES.has(tokens[j]!.lower)) j++;
-	if (j < tokens.length && tokens[j]!.wsOnly && isDestWord(tokens[j]!)) {
-		return j + 1 < tokens.length && tokens[j + 1]!.wsOnly && isDestWord(tokens[j + 1]!) ? j + 2 : j + 1;
-	}
-	return i;
+	const destIdx = matchOptArticleBefore(tokens, i + 1, isDestWord);
+	if (destIdx < 0) return i;
+	const end = readSlashDestEnd(tokens, destIdx);
+	return end < tokens.length && tokens[end]!.wsOnly && isDestWord(tokens[end]!) ? readSlashDestEnd(tokens, end) : end;
 }
 
 function matchOptArticleBefore(tokens: readonly NegToken[], j: number, pred: (tok: NegToken) => boolean): number {
@@ -283,11 +257,12 @@ function matchNegItem(tokens: readonly NegToken[], i: number): number {
 		if (toEnd > i + 1) return toEnd;
 		const destIdx = matchOptArticleBefore(tokens, i + 1, isDestWord);
 		if (destIdx < 0) return i + 1;
-		const toEnd2 = readToDest(tokens, destIdx + 1);
-		if (toEnd2 > destIdx + 1) return toEnd2;
-		return destIdx + 1 < len && tokens[destIdx + 1]!.wsOnly && isDestWord(tokens[destIdx + 1]!)
-			? destIdx + 2
-			: destIdx + 1;
+		const destEnd = readSlashDestEnd(tokens, destIdx);
+		const toEnd2 = readToDest(tokens, destEnd);
+		if (toEnd2 > destEnd) return toEnd2;
+		return destEnd < len && tokens[destEnd]!.wsOnly && isDestWord(tokens[destEnd]!)
+			? readSlashDestEnd(tokens, destEnd)
+			: destEnd;
 	}
 	if (first === "commit" || first === "committing") {
 		const objIdx = matchOptArticleBefore(tokens, i + 1, (t) => COMMIT_OBJECTS.has(t.lower));
@@ -346,7 +321,7 @@ function collectNegatedSpans(text: string): { bodyStart: number; end: number; bo
 			const c = hasComma ? cursor + 1 : cursor;
 			if (c >= len || !tokens[c]!.wsOnly) break;
 			const nextLow = tokens[c]!.lower;
-			if (nextLow === "and" || nextLow === "or" || nextLow === "&") {
+			if (nextLow === "and" || nextLow === "or" || nextLow === "&" || nextLow === "/") {
 				const nextEnd = c + 1 < len && tokens[c + 1]!.wsOnly ? matchNegItem(tokens, c + 1) : -1;
 				if (nextEnd < 0) break;
 				confirmedEnd = tokens[nextEnd - 1]!.end;
@@ -467,9 +442,11 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 
 	// Pass 2: compute maximal negated-list spans on the original-length text (avoiding length-changing lowercasing).
 	const negSpans = collectNegatedSpans(negScopePrompt);
+	let tagSpanIdx = 0;
 	for (const d of directives) {
-		const isNegated = negSpans.some((s) => d.mappedStart >= s.bodyStart && d.mappedEnd <= s.end);
-		if (isNegated) {
+		while (tagSpanIdx < negSpans.length && negSpans[tagSpanIdx]!.end < d.mappedEnd) tagSpanIdx++;
+		const span = negSpans[tagSpanIdx];
+		if (span !== undefined && d.mappedStart >= span.bodyStart && d.mappedEnd <= span.end) {
 			if (d.isPush) denyTagPush = true;
 			if (!d.verb || d.verb.includes("creat") || d.verb.includes("tag")) denyTagCreate = true;
 			continue;
@@ -585,11 +562,14 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	const deployTargets = new Set<string>(input.initialGrants?.release?.deploy_targets ?? []);
 	const deniedDeployTargets = new Set<string>();
 	const denyAllDeploy = negSpans.some((s) => /\bdeploy(?:ing)?\b/i.test(s.body.replace(DEPLOY_TARGET_RE, "")));
+	let deploySpanIdx = 0;
 	DEPLOY_TARGET_RE.lastIndex = 0;
 	for (let m = DEPLOY_TARGET_RE.exec(negScopePrompt); m !== null; m = DEPLOY_TARGET_RE.exec(negScopePrompt)) {
 		const target = m[1]!.toLowerCase();
 		const mEnd = m.index + m[0].length;
-		if (negSpans.some((s) => m.index >= s.bodyStart && mEnd <= s.end)) {
+		while (deploySpanIdx < negSpans.length && negSpans[deploySpanIdx]!.end < mEnd) deploySpanIdx++;
+		const span = negSpans[deploySpanIdx];
+		if (span !== undefined && m.index >= span.bodyStart && mEnd <= span.end) {
 			deniedDeployTargets.add(target);
 		} else {
 			deployTargets.add(target);

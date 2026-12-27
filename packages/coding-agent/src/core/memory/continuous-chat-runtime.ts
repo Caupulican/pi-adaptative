@@ -55,11 +55,9 @@ export const CONTINUOUS_CHAT_FOREGROUND_QUIET_MS = 2_000;
 export const CONTINUOUS_CHAT_CLOSE_GRACE_MS = 2_500;
 const CONTINUOUS_CHAT_ABORT_DRAIN_MS = 1_500;
 const CONTINUOUS_CHAT_HOLD_MIN_WAKE_MS = 1_000;
-
 function waitingForSummary(hold: ContinuousChatDispatchHold | undefined): boolean {
 	return hold?.reasons.length === 1 && hold.reasons[0] === "in-flight";
 }
-
 /** Foreground turn phase port; summaries wait while a turn runs so they don't contend with its pinned view. */
 export interface ContinuousChatForegroundPort {
 	isForegroundBusy(): boolean;
@@ -119,7 +117,6 @@ export class ContinuousChatRuntime {
 		readonly item: ContinuousChatClaim;
 		readonly abandonment: ContinuousChatWorkAbandonment;
 	}>;
-
 	private constructor(options: ContinuousChatRuntimeOptions) {
 		this.store = options.store;
 		this.port = options.port;
@@ -155,7 +152,6 @@ export class ContinuousChatRuntime {
 		});
 		this.workReleases.subscribe(() => this.requestPump());
 	}
-
 	/** Acquires the project runtime lease and recovers claims; rejects once if another owner holds the lease. */
 	static async open(options: ContinuousChatRuntimeOptions, signal?: AbortSignal): Promise<ContinuousChatRuntime> {
 		signal?.throwIfAborted();
@@ -183,13 +179,11 @@ export class ContinuousChatRuntime {
 		harnessLog.info("memory", "project chat runtime opened");
 		return runtime;
 	}
-
 	async append(input: ContinuousChatAppendInput): Promise<ContinuousChatAppendResult> {
 		const [result] = await this.appendMany([input]);
 		if (result === undefined) throw new TypeError("Continuous-chat append produced no result.");
 		return result;
 	}
-
 	private backlogBudget(snapshot?: Pick<ContinuousChatTurnSnapshot, "batchPending">): number {
 		const port = this.port as { allowsBoundedBacklogCatchup?(): boolean };
 		return snapshot?.batchPending === true || port.allowsBoundedBacklogCatchup?.() === true
@@ -207,7 +201,6 @@ export class ContinuousChatRuntime {
 		if (origin === "conversation" && this.summaries.observe(undefined, this.backlogBudget())) this.requestPump();
 		return answered;
 	}
-
 	private async answerIfLogged(
 		inputs: readonly ContinuousChatAppendInput[],
 	): Promise<ContinuousChatAppendResult[] | undefined> {
@@ -225,7 +218,6 @@ export class ContinuousChatRuntime {
 		const revision = await this.store.rootRevision();
 		return logged.map((records) => ({ revision, records, deduplicated: true }));
 	}
-
 	/** Pins the available view in append order without waiting on background summaries (pending nodes use zoom). */
 	async reserveTurnBoundary(signal?: AbortSignal): Promise<ContinuousChatTurnBoundary> {
 		this.assertRunning();
@@ -245,7 +237,6 @@ export class ContinuousChatRuntime {
 			return this.boundaryFor(snapshot);
 		});
 	}
-
 	/** Releases failed work for retry and dispatches it (no-op when stopped or lease lost). */
 	async retryFailedWork(): Promise<void> {
 		if (this.stopping) return;
@@ -258,7 +249,6 @@ export class ContinuousChatRuntime {
 		this.summaries.retry(this.backlogBudget());
 		this.requestPump();
 	}
-
 	subscribe(listener: (event: ContinuousChatRuntimeEvent) => void): () => void {
 		this.listeners.add(listener);
 		return () => void this.listeners.delete(listener);
@@ -271,7 +261,6 @@ export class ContinuousChatRuntime {
 		this.started = true;
 		this.requestPump();
 	}
-
 	/** Holds new claims during a foreground turn and its quiet window; does not cancel running compactions. */
 	followForeground(foreground: ContinuousChatForegroundPort): void {
 		if (this.foreground !== undefined) throw new Error("Continuous-chat runtime already follows a foreground.");
@@ -279,7 +268,6 @@ export class ContinuousChatRuntime {
 		this.foreground = foreground;
 		this.unfollowForeground = foreground.subscribeForegroundActivity(() => this.onForegroundActivity());
 	}
-
 	private onForegroundActivity(): void {
 		if (this.stopping || this.foreground === undefined) return;
 		if (this.quietTimer !== undefined) this.timers.clearTimeout(this.quietTimer);
@@ -297,14 +285,12 @@ export class ContinuousChatRuntime {
 			this.requestPump();
 		}, CONTINUOUS_CHAT_FOREGROUND_QUIET_MS);
 	}
-
 	/** Wakes dispatch immediately when a pass ended on a hold that may now be lifted (e.g. raised spend limit). */
 	holdMayHaveLifted(): void {
 		if (!this.holdAlarm) return;
 		this.clearHoldAlarm();
 		this.requestPump();
 	}
-
 	private armHoldAlarm(retryInMs: number): void {
 		this.holdAlarm?.stop();
 		this.holdAlarm = alarmAt(
@@ -317,7 +303,6 @@ export class ContinuousChatRuntime {
 			},
 		);
 	}
-
 	private clearHoldAlarm(): void {
 		this.holdAlarm?.stop();
 		this.holdAlarm = undefined;
@@ -330,7 +315,6 @@ export class ContinuousChatRuntime {
 		await this.pumpTask;
 		await Promise.all(this.jobs.values());
 	}
-
 	/** Holds new dispatch until released and joins existing work without aborting its requests. */
 	async pauseAndDrain(signal?: AbortSignal): Promise<() => void> {
 		this.assertRunning();
@@ -368,7 +352,6 @@ export class ContinuousChatRuntime {
 			throw error;
 		}
 	}
-
 	/** Closes admission, lets paid work settle on exit before aborting, flushes releases, then frees the lease. */
 	async stop(): Promise<void> {
 		this.stopAccepting();
@@ -398,7 +381,6 @@ export class ContinuousChatRuntime {
 		}
 		this.reportLeaseRelease(await this.store.releaseRuntimeLease(), "at stop");
 	}
-
 	private reportLeaseRelease(outcome: ReleaseOutcome, when: string): void {
 		if (outcome.kind === "retained")
 			this.warn(
@@ -407,7 +389,6 @@ export class ContinuousChatRuntime {
 		else if (outcome.kind === "superseded")
 			this.warn(`Continuous-chat lease was not released ${when}: ${outcome.detail}.`);
 	}
-
 	private handleLeaseLost(): void {
 		if (this.leaseLost) return;
 		this.leaseLost = true;
@@ -415,7 +396,6 @@ export class ContinuousChatRuntime {
 		this.warn("Continuous-chat runtime lease was lost; this session no longer runs the ICM chat.");
 		harnessLog.warn("memory", "project chat lost its lease; dispatch stopped");
 	}
-
 	private refuseWork(reason?: unknown): void {
 		this.stopAccepting();
 		this.abort.abort(reason);
@@ -440,7 +420,6 @@ export class ContinuousChatRuntime {
 		);
 		return result;
 	}
-
 	private async tryAppend(
 		inputs: readonly ContinuousChatAppendInput[],
 		origin: "conversation" | "history",
@@ -464,7 +443,6 @@ export class ContinuousChatRuntime {
 		}
 		return results;
 	}
-
 	private boundaryFor(snapshot: ContinuousChatTurnSnapshot): ContinuousChatTurnBoundary {
 		return {
 			boundaryId: this.nextBoundaryId,
@@ -478,7 +456,6 @@ export class ContinuousChatRuntime {
 			release: () => undefined,
 		};
 	}
-
 	private emit(event: ContinuousChatRuntimeEvent): void {
 		for (const listener of this.listeners) {
 			try {
@@ -498,7 +475,6 @@ export class ContinuousChatRuntime {
 		this.pumping = true;
 		this.pumpTask = this.drain();
 	}
-
 	private async drain(): Promise<void> {
 		let fatal: unknown;
 		try {
@@ -524,7 +500,6 @@ export class ContinuousChatRuntime {
 			this.reportLeaseRelease(await this.store.releaseRuntimeLease(), "after dispatch failure");
 		}
 	}
-
 	private async claimReady(): Promise<void> {
 		// A claim that could not be recorded still holds its slot: every dispatch pass retries it first.
 		if (this.workReleases.size > 0) await this.workReleases.retry({ report: false });
@@ -582,7 +557,6 @@ export class ContinuousChatRuntime {
 			await yieldToEventLoop();
 		}
 	}
-
 	private startJob(item: ContinuousChatClaim, localOnly: boolean): void {
 		const key = continuousChatWorkItemKey(item);
 		// `finally` runs after the job is registered, so the map entry is always present when it is removed.
@@ -594,7 +568,6 @@ export class ContinuousChatRuntime {
 		});
 		this.jobs.set(key, job);
 	}
-
 	private async runJob(item: ContinuousChatClaim, localOnly: boolean): Promise<void> {
 		try {
 			const recoveryKey = this.port.recoveryKey?.();
@@ -610,7 +583,6 @@ export class ContinuousChatRuntime {
 			);
 		}
 	}
-
 	/** Records how a claim ended; a record that cannot be written is retained, so the claim never leaks its slot. */
 	private async recordOrRetain(item: ContinuousChatClaim, abandonment: ContinuousChatWorkAbandonment): Promise<void> {
 		try {
@@ -634,7 +606,6 @@ export class ContinuousChatRuntime {
 			);
 		}
 	}
-
 	private async recordAbandonment(
 		item: ContinuousChatClaim,
 		abandonment: ContinuousChatWorkAbandonment,
@@ -650,7 +621,6 @@ export class ContinuousChatRuntime {
 			this.emit({ type: "failed", item, reason: abandonment.reason });
 		}
 	}
-
 	private async compact(item: ContinuousChatClaim, localOnly: boolean): Promise<ContinuousChatCompactionOutcome> {
 		const admission = this.summaries.admission(item, () => localOnly || this.foregroundHeld());
 		const projectionRevision = await this.store.projectionRevision();
@@ -680,7 +650,6 @@ export class ContinuousChatRuntime {
 			closing: this.closing,
 		});
 	}
-
 	private async settle(
 		item: ContinuousChatClaim,
 		outcome: ContinuousChatCompactionOutcome,

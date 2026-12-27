@@ -63,7 +63,6 @@ export interface ReadDirectoryEntry {
 
 /** Directory listings are orientation, not bulk transfer: keep them bounded like every read. */
 const DIRECTORY_LISTING_MAX_ENTRIES = 500;
-
 async function listLocalDirectory(absolutePath: string): Promise<ReadDirectoryEntry[] | undefined> {
 	if (!(await fsStat(absolutePath)).isDirectory()) return undefined;
 	const members = await fsReaddir(absolutePath, { withFileTypes: true });
@@ -87,7 +86,6 @@ async function listLocalDirectory(absolutePath: string): Promise<ReadDirectoryEn
 	}
 	return entries;
 }
-
 /**
  * Directories first, then files, both by name, so a model orienting itself sees structure before
  * leaves. The cap keeps a huge directory from displacing the conversation the way a huge file would.
@@ -116,12 +114,10 @@ function renderDirectoryListing(
 		details: { entries: entries.length, shown: shown.length },
 	};
 }
-
 interface CompactReadClassification {
 	kind: "docs" | "resource" | "skill";
 	label: string;
 }
-
 const COMPACT_RESOURCE_FILE_NAMES = new Set([
 	"AGENTS.md",
 	"AGENTS.MD",
@@ -130,7 +126,6 @@ const COMPACT_RESOURCE_FILE_NAMES = new Set([
 	"GEMINI.md",
 	"GEMINI.MD",
 ]);
-
 /**
  * Pluggable operations for the read tool.
  * Override these to delegate file reading to remote systems (for example SSH).
@@ -188,7 +183,6 @@ export interface LineSlice {
 }
 
 const SLICE_SCAN_CHUNK_BYTES = 1024 * 1024;
-
 async function scanLines(
 	absolutePath: string,
 	onLine: (line: StreamingLineRecord, index: number) => boolean,
@@ -250,7 +244,6 @@ async function scanLines(
 		await handle.close();
 	}
 }
-
 async function readLocalLineSlice(absolutePath: string, options: LineSliceOptions): Promise<LineSlice> {
 	const lines: ReadLine[] = [];
 	let collectedChars = 0;
@@ -276,7 +269,6 @@ async function readLocalLineSlice(absolutePath: string, options: LineSliceOption
 	);
 	return { lines, reachedEnd: !sawMore };
 }
-
 async function countLocalLines(
 	absolutePath: string,
 	options?: { encoding?: string; onEncodingDetected?: (encoding: string) => void; signal?: AbortSignal },
@@ -292,7 +284,6 @@ async function countLocalLines(
 	);
 	return count;
 }
-
 const defaultReadOperations: ReadOperations = {
 	readFile: (path) => fsReadFile(path),
 	access: (path) => fsAccess(path, constants.R_OK),
@@ -302,7 +293,6 @@ const defaultReadOperations: ReadOperations = {
 	readLineSlice: readLocalLineSlice,
 	countLines: countLocalLines,
 };
-
 // Loading a whole file before truncation lets a single giant file spike the heap
 // to its full size. Beyond these budgets, text reads stream line slices (every
 // region stays reachable in batches — lossless). The image budget is deliberately
@@ -333,14 +323,12 @@ export interface ReadToolOptions {
 }
 
 type ReadRenderArgs = { path?: string; file_path?: string; offset?: number; limit?: number };
-
 function formatReadLineRange(args: ReadRenderArgs | undefined, theme: Theme): string {
 	if (args?.offset === undefined && args?.limit === undefined) return "";
 	const startLine = args.offset ?? 1;
 	const endLine = args.limit !== undefined ? startLine + args.limit - 1 : "";
 	return theme.fg("warning", `:${startLine}${endLine ? `-${endLine}` : ""}`);
 }
-
 function formatReadCall(args: ReadRenderArgs | undefined, theme: Theme, cwd: string): string {
 	const pathDisplay = renderToolPath(str(args?.file_path ?? args?.path), theme, cwd);
 	return `${theme.fg("toolTitle", theme.bold("read"))} ${pathDisplay}${formatReadLineRange(args, theme)}`;
@@ -359,14 +347,12 @@ function splitContentLines(text: string): string[] {
 	if (text.endsWith("\n")) lines.pop();
 	return lines;
 }
-
 function getNonVisionImageNote(model: Model<Api> | undefined): string | undefined {
 	if (!model || model.input.includes("image")) {
 		return undefined;
 	}
 	return "[Current model does not support images. The image will be omitted from this request.]";
 }
-
 function getPiDocsClassification(absolutePath: string): CompactReadClassification | undefined {
 	const packageRoot = dirname(getReadmePath());
 	const relativePath = relative(resolvePath(packageRoot), resolvePath(absolutePath));
@@ -377,30 +363,24 @@ function getPiDocsClassification(absolutePath: string): CompactReadClassificatio
 	}
 	return undefined;
 }
-
 function getCompactReadClassification(
 	args: ReadRenderArgs | undefined,
 	cwd: string,
 ): CompactReadClassification | undefined {
 	const rawPath = str(args?.file_path ?? args?.path);
 	if (!rawPath) return undefined;
-
 	const absolutePath = resolveToCwd(rawPath, cwd);
 	const fileName = basename(absolutePath);
 	if (fileName === "SKILL.md") {
 		return { kind: "skill", label: basename(dirname(absolutePath)) || fileName };
 	}
-
 	const docsClassification = getPiDocsClassification(absolutePath);
 	if (docsClassification) return docsClassification;
-
 	if (COMPACT_RESOURCE_FILE_NAMES.has(fileName)) {
 		return { kind: "resource", label: formatPathRelativeToCwdOrAbsolute(absolutePath, cwd) };
 	}
-
 	return undefined;
 }
-
 function formatCompactReadCall(
 	classification: CompactReadClassification,
 	args: ReadRenderArgs | undefined,
@@ -415,7 +395,6 @@ function formatCompactReadCall(
 			expandHint
 		);
 	}
-
 	return (
 		theme.fg("toolTitle", theme.bold(`read ${classification.kind}`)) +
 		" " +
@@ -424,7 +403,6 @@ function formatCompactReadCall(
 		expandHint
 	);
 }
-
 function formatReadResult(
 	args: ReadRenderArgs | undefined,
 	result: { content: (TextContent | ImageContent)[]; details?: ReadToolDetails },
@@ -437,7 +415,6 @@ function formatReadResult(
 	if (!options.expanded && !isError) {
 		return "";
 	}
-
 	const rawPath = str(args?.file_path ?? args?.path);
 	const output = getTextOutput(result, showImages);
 	const lang = !isError && rawPath ? getLanguageFromPath(rawPath) : undefined;
@@ -450,7 +427,6 @@ function formatReadResult(
 	if (remaining > 0) {
 		text += `${theme.fg("muted", `\n... (${remaining} more lines,`)} ${keyHint("app.tools.expand", "to expand")})`;
 	}
-
 	const truncation = result.details?.truncation;
 	if (truncation?.truncated) {
 		if (truncation.firstLineExceedsLimit) {
@@ -463,7 +439,6 @@ function formatReadResult(
 	}
 	return text;
 }
-
 /**
  * Wraps a basic tool's definition so each call writes one `trace` line: outcome, duration and output size. With trace
  * off the call reaches the tool unchanged, after one comparison.
@@ -668,7 +643,6 @@ function buildReadToolDefinition(
 					reject(new Error("Operation aborted"));
 				};
 				signal?.addEventListener("abort", onAbort, { once: true });
-
 				(async () => {
 					try {
 						const absolutePath = await resolveReadPathAsync(
@@ -954,7 +928,6 @@ function buildReadToolDefinition(
 									);
 								return;
 							}
-
 							// Safe text filtering
 							let canFilter = !projectSessionTranscript;
 							if (mimeType) {
@@ -971,7 +944,6 @@ function buildReadToolDefinition(
 									} catch {}
 								}
 							}
-
 							if (canFilter && filter && filter !== "none") {
 								const filtered: typeof slicedLines = [];
 								if (filter === "minimal") {
@@ -1008,7 +980,6 @@ function buildReadToolDefinition(
 										filtered.push({ text: trimmed, originalIndex: item.originalIndex });
 									}
 								}
-
 								// If filtering would empty a non-empty list, keep original
 								const isOriginalNotEmpty = slicedLines.some((item) => item.text.trim().length > 0);
 								const isFilteredEmpty = filtered.every((item) => item.text.trim().length === 0);
@@ -1018,12 +989,10 @@ function buildReadToolDefinition(
 									slicedLines = filtered;
 								}
 							}
-
 							const finalLines = slicedLines.map((item) =>
 								lineNumbers ? `${item.originalIndex}: ${item.text}` : item.text,
 							);
 							const selectedContent = finalLines.join("\n");
-
 							// Apply truncation, respecting both line and byte limits.
 							const truncation = truncateHead(selectedContent);
 							let outputText: string;
@@ -1092,7 +1061,6 @@ function buildReadToolDefinition(
 							}
 							content = [{ type: "text", text: outputText }];
 						}
-
 						if (aborted) return;
 						signal?.removeEventListener("abort", onAbort);
 						resolve(withDeclaredEncoding(content, details));

@@ -8,7 +8,6 @@ import { padLine, truncateToWidth, visibleWidth } from "../utils.ts";
 const DEFAULT_PRIMARY_COLUMN_WIDTH = 32;
 const PRIMARY_COLUMN_GAP = 2;
 const MIN_DESCRIPTION_WIDTH = 10;
-
 const normalizeToSingleLine = (text: string): string => text.replace(/[\r\n]+/g, " ").trim();
 const clamp = (value: number, min: number, max: number): number => Math.max(min, Math.min(value, max));
 
@@ -48,13 +47,11 @@ export class SelectList implements Component {
 	private theme: SelectListTheme;
 	private layout: SelectListLayoutOptions;
 	private cachedPrimaryColumnWidth: number | undefined;
-
 	public onSelect?: (item: SelectItem) => void;
 	public onCancel?: () => void;
 	public onSelectionChange?: (item: SelectItem) => void;
 	/** An optional primary order for search matches. Equally ranked items keep their relevance order. */
 	public compareMatches?: (a: SelectItem, b: SelectItem) => number;
-
 	constructor(items: SelectItem[], maxVisible: number, theme: SelectListTheme, layout: SelectListLayoutOptions = {}) {
 		this.items = items;
 		this.filteredItems = items;
@@ -62,7 +59,6 @@ export class SelectList implements Component {
 		this.theme = theme;
 		this.layout = layout;
 	}
-
 	setFilter(filter: string): void {
 		const trimmed = filter.trim();
 		if (!trimmed) {
@@ -70,10 +66,8 @@ export class SelectList implements Component {
 			this.selectedIndex = 0;
 			return;
 		}
-
 		const needle = trimmed.toLowerCase();
 		const ranked: Array<{ item: SelectItem; tier: number; score: number; index: number }> = [];
-
 		for (let i = 0; i < this.items.length; i++) {
 			const item = this.items[i]!;
 			const valueLower = item.value.toLowerCase();
@@ -112,7 +106,6 @@ export class SelectList implements Component {
 				}
 			}
 		}
-
 		ranked.sort(
 			(a, b) => this.compareMatches?.(a.item, b.item) || a.tier - b.tier || a.score - b.score || a.index - b.index,
 		);
@@ -120,46 +113,36 @@ export class SelectList implements Component {
 		// Reset selection when filter changes
 		this.selectedIndex = 0;
 	}
-
 	setSelectedIndex(index: number): void {
 		this.selectedIndex = Math.max(0, Math.min(index, this.filteredItems.length - 1));
 	}
-
 	invalidate(): void {
 		this.cachedPrimaryColumnWidth = undefined;
 	}
-
 	private visiblePageRows: number | undefined;
-
 	renderInViewport(width: number, height: number): string[] {
 		return this.render(width, Math.max(1, height));
 	}
-
 	render(width: number, height?: number): string[] {
 		this.visiblePageRows =
 			height === undefined
 				? this.maxVisible
 				: Math.min(this.maxVisible, Math.max(1, height - Number(height > 1 && this.filteredItems.length > height)));
 		const lines: string[] = [];
-
 		// If no items match filter, show message
 		if (this.filteredItems.length === 0) {
 			lines.push(truncateToWidth(this.theme.noMatch(`  ${libraryText().noMatchingCommands}`), width));
 			return lines;
 		}
-
 		const primaryColumnWidth = this.getPrimaryColumnWidth();
 		const cursor = truncateToWidth(this.theme.selectedPrefix("→ "), width, "");
 		const gutter = " ".repeat(visibleWidth(cursor));
 		const available = Math.max(0, width - gutter.length);
-
 		const range = getCenteredVisibleRange(this.selectedIndex, this.filteredItems.length, this.visiblePageRows);
-
 		// Render visible items
 		for (let i = range.startIndex; i < range.endIndex; i++) {
 			const item = this.filteredItems[i];
 			if (!item) continue;
-
 			const isSelected = i === this.selectedIndex;
 			const descriptionSingleLine = item.description ? normalizeToSingleLine(item.description) : undefined;
 			const row =
@@ -167,14 +150,11 @@ export class SelectList implements Component {
 				this.renderItem(item, isSelected, available, descriptionSingleLine, primaryColumnWidth);
 			lines.push(isSelected ? this.theme.selectedText(padLine(row, width)) : row);
 		}
-
 		// Add scroll indicators if needed
 		const position = listPositionText(range, this.selectedIndex, this.filteredItems.length, width);
 		if (position && (height === undefined || lines.length < height)) lines.push(this.theme.scrollInfo(position));
-
 		return lines;
 	}
-
 	handleNavigation(keyData: string, kb = getKeybindings()): boolean {
 		const index = listNavigationIndex(
 			keyData,
@@ -190,7 +170,6 @@ export class SelectList implements Component {
 		}
 		return true;
 	}
-
 	handleInput(keyData: string): void {
 		const kb = getKeybindings();
 		if (this.handleNavigation(keyData, kb)) return;
@@ -207,7 +186,6 @@ export class SelectList implements Component {
 			}
 		}
 	}
-
 	private renderItem(
 		item: SelectItem,
 		isSelected: boolean,
@@ -223,10 +201,8 @@ export class SelectList implements Component {
 			const description = truncateToWidth(descriptionSingleLine, remaining, "…");
 			return padLine(label, primaryColumnWidth) + (isSelected ? description : this.theme.description(description));
 		}
-
 		return this.truncatePrimary(item, isSelected, available, available);
 	}
-
 	private getPrimaryColumnWidth(): number {
 		if (this.cachedPrimaryColumnWidth !== undefined) {
 			return this.cachedPrimaryColumnWidth;
@@ -235,23 +211,19 @@ export class SelectList implements Component {
 		const widestPrimary = this.items.reduce((widest, item) => {
 			return Math.max(widest, visibleWidth(this.getDisplayValue(item)) + PRIMARY_COLUMN_GAP);
 		}, 0);
-
 		this.cachedPrimaryColumnWidth = clamp(widestPrimary, min, max);
 		return this.cachedPrimaryColumnWidth;
 	}
-
 	private getPrimaryColumnBounds(): { min: number; max: number } {
 		const rawMin =
 			this.layout.minPrimaryColumnWidth ?? this.layout.maxPrimaryColumnWidth ?? DEFAULT_PRIMARY_COLUMN_WIDTH;
 		const rawMax =
 			this.layout.maxPrimaryColumnWidth ?? this.layout.minPrimaryColumnWidth ?? DEFAULT_PRIMARY_COLUMN_WIDTH;
-
 		return {
 			min: Math.max(1, Math.min(rawMin, rawMax)),
 			max: Math.max(1, Math.max(rawMin, rawMax)),
 		};
 	}
-
 	private truncatePrimary(item: SelectItem, isSelected: boolean, maxWidth: number, columnWidth: number): string {
 		const displayValue = this.getDisplayValue(item);
 		const truncatedValue = this.layout.truncatePrimary
@@ -263,21 +235,17 @@ export class SelectList implements Component {
 					isSelected,
 				})
 			: truncateToWidth(displayValue, maxWidth, "…");
-
 		return truncateToWidth(truncatedValue, maxWidth, "");
 	}
-
 	private getDisplayValue(item: SelectItem): string {
 		return item.label || item.value;
 	}
-
 	private notifySelectionChange(): void {
 		const selectedItem = this.filteredItems[this.selectedIndex];
 		if (selectedItem && this.onSelectionChange) {
 			this.onSelectionChange(selectedItem);
 		}
 	}
-
 	getSelectedItem(): SelectItem | null {
 		const item = this.filteredItems[this.selectedIndex];
 		return item || null;

@@ -369,15 +369,20 @@ const BRACE_SEQ_RE = /^(?:-?\d+\.\.-?\d+|[a-zA-Z]\.\.[a-zA-Z])(?:\.\.-?\d+)?$/;
 function findFirstExpandableBrace(pattern: string): { start: number; end: number } | undefined {
 	const stack: Array<{ start: number; comma: boolean }> = [];
 	let best: { start: number; end: number } | undefined;
+	let noClosingBracket = false;
 	for (let i = 0; i < pattern.length; i++) {
 		const ch = pattern[i];
 		if (ch === "\\") i += 1;
-		else if (ch === "[") {
+		else if (ch === "/") {
+			noClosingBracket = false;
+		} else if (ch === "[") {
+			if (noClosingBracket) continue;
 			let j = i + 1;
 			if (pattern[j] === "!" || pattern[j] === "^") j += 1;
 			if (pattern[j] === "]") j += 1;
-			while (j < pattern.length && pattern[j] !== "]") j += pattern[j] === "\\" ? 2 : 1;
-			if (j < pattern.length) i = j;
+			while (j < pattern.length && pattern[j] !== "]" && pattern[j] !== "/") j += pattern[j] === "\\" ? 2 : 1;
+			if (j < pattern.length && pattern[j] === "]") i = j;
+			else noClosingBracket = true;
 		} else if (ch === "{") stack.push({ start: i, comma: false });
 		else if (ch === "," && stack.length > 0) stack[stack.length - 1]!.comma = true;
 		else if (ch === "}" && stack.length > 0) {

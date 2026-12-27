@@ -56,6 +56,26 @@ export function mergeResourceProfileMap(
 	return result;
 }
 
+/** Retain only non-empty `block` lists from each profile, stripping all `allow` grants. */
+export function extractProfileBlocksOnly(
+	profiles: Record<string, ResourceProfileSettings>,
+): Record<string, ResourceProfileSettings> {
+	const result: Record<string, ResourceProfileSettings> = {};
+	for (const [name, profile] of Object.entries(profiles)) {
+		const blocksOnly: ResourceProfileSettings = {};
+		let hasBlock = false;
+		for (const kind of RESOURCE_PROFILE_KINDS) {
+			const block = profile[kind]?.block;
+			if (block?.length) {
+				blocksOnly[kind] = { block: [...block] };
+				hasBlock = true;
+			}
+		}
+		if (hasBlock) result[name] = blocksOnly;
+	}
+	return result;
+}
+
 export function asStringArray(value: unknown): string[] | undefined {
 	if (!Array.isArray(value)) return undefined;
 	const values = value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);

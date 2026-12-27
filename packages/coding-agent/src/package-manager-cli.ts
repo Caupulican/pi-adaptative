@@ -86,7 +86,6 @@ Examples:
   ${APP_NAME} install ./local/path
 `);
 			return;
-
 		case "remove":
 			console.log(`${usage}
 
@@ -103,7 +102,6 @@ Examples:
   ${APP_NAME} uninstall npm:@foo/bar
 `);
 			return;
-
 		case "update":
 			console.log(`${usage}
 
@@ -124,7 +122,6 @@ Short forms:
   ${APP_NAME} update pi             Run the standalone pi installer (self is an alias)
 `);
 			return;
-
 		case "list":
 			console.log(`${usage}
 
@@ -137,7 +134,6 @@ Options:
 			return;
 	}
 }
-
 function parsePackageCommand(args: string[]): PackageCommandOptions | undefined {
 	const [rawCommand, ...rest] = args;
 	let command: PackageCommand | undefined;
@@ -149,7 +145,6 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 	if (!command) {
 		return undefined;
 	}
-
 	let local = false;
 	let projectTrustOverride: boolean | undefined;
 	let help = false;
@@ -163,14 +158,12 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 	let force = false;
 	let version: string | undefined;
 	let extensionFlagSource: string | undefined;
-
 	for (let index = 0; index < rest.length; index++) {
 		const arg = rest[index];
 		if (arg === "-h" || arg === "--help") {
 			help = true;
 			continue;
 		}
-
 		if (arg === "-l" || arg === "--local") {
 			if (command === "install" || command === "remove") {
 				local = true;
@@ -179,7 +172,6 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 			}
 			continue;
 		}
-
 		if (arg === "--self" || arg === "--extensions" || arg === "--force") {
 			if (command !== "update") invalidOption ??= arg;
 			else if (arg === "--self") selfFlag = true;
@@ -187,7 +179,6 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 			else force = true;
 			continue;
 		}
-
 		if (arg === "--version" || arg === "--extension") {
 			if (command !== "update") {
 				invalidOption ??= arg;
@@ -206,25 +197,21 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 			}
 			continue;
 		}
-
 		const trust = projectTrustFlag(arg);
 		if (trust !== undefined) {
 			projectTrustOverride = trust;
 			continue;
 		}
-
 		if (arg.startsWith("-")) {
 			invalidOption = invalidOption ?? arg;
 			continue;
 		}
-
 		if (!source) {
 			source = arg;
 		} else {
 			invalidArgument = invalidArgument ?? arg;
 		}
 	}
-
 	let updateTarget: UpdateTarget | undefined;
 	if (command === "update") {
 		if (version && (extensionsFlag || extensionFlagSource || (source && source !== "self" && source !== "pi"))) {
@@ -259,7 +246,6 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 			updateTarget = { type: "all" };
 		}
 	}
-
 	return {
 		command,
 		source,
@@ -275,15 +261,12 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 		conflictingOptions,
 	};
 }
-
 function updateTargetIncludesSelf(target: UpdateTarget): boolean {
 	return target.type === "all" || target.type === "self";
 }
-
 function updateTargetIncludesExtensions(target: UpdateTarget): boolean {
 	return target.type === "all" || target.type === "extensions";
 }
-
 /**
  * The standalone installer owns only standalone installs (and migrates legacy package installs).
  * An installation it did not create (source checkout, dev link, wrapper) is updated by whatever provides it.
@@ -291,7 +274,6 @@ function updateTargetIncludesExtensions(target: UpdateTarget): boolean {
 function isInstallerManaged(dependencies: PackageCommandDependencies): boolean {
 	return (dependencies.installMethod ?? detectInstallMethod()) !== "unknown";
 }
-
 async function runStandaloneInstaller(
 	dependencies: PackageCommandDependencies,
 	options: { version?: string; force?: boolean } = {},
@@ -334,7 +316,6 @@ function projectTrustFlag(arg: string): boolean | undefined {
 	if (arg === "--no-approve" || arg === "-na") return false;
 	return undefined;
 }
-
 function resolveProjectTrusted(cwd: string, agentDir: string, trustOverride: boolean | undefined): boolean {
 	if (trustOverride !== undefined) {
 		return trustOverride;
@@ -342,7 +323,6 @@ function resolveProjectTrusted(cwd: string, agentDir: string, trustOverride: boo
 	const trustDefault = SettingsManager.create(cwd, agentDir, { projectTrusted: false }).getProjectTrustDefault();
 	return resolveProjectTrust(cwd, new ProjectTrustStore(agentDir), trustDefault);
 }
-
 function openPackageManager(
 	trustOverride: boolean | undefined,
 	command: "config" | "package",
@@ -364,14 +344,12 @@ function openPackageManager(
 
 export async function handleConfigCommand(args: string[]): Promise<boolean> {
 	if (args[0] !== "config") return false;
-
 	const trustOverride = args.reduce<boolean | undefined>(
 		(current, arg) => projectTrustFlag(arg) ?? current,
 		undefined,
 	);
 	const { packageManager, ...config } = openPackageManager(trustOverride, "config")!;
 	await selectConfig({ ...config, resolvedPaths: await packageManager.resolve() });
-
 	process.exit(0);
 }
 
@@ -383,12 +361,10 @@ export async function handlePackageCommand(
 	if (!options) {
 		return false;
 	}
-
 	if (options.help) {
 		printPackageCommandHelp(options.command);
 		return true;
 	}
-
 	const source = options.source;
 	const sourceRequired = options.command === "install" || options.command === "remove";
 	const usageError = options.invalidOption
@@ -406,24 +382,20 @@ export async function handlePackageCommand(
 		process.exitCode = 1;
 		return true;
 	}
-
 	const context = openPackageManager(options.projectTrustOverride, "package", sourceRequired && options.local);
 	if (!context) return true;
 	const { packageManager } = context;
-
 	packageManager.setProgressCallback((event) => {
 		if (event.type === "start") {
 			process.stdout.write(chalk.dim(`${event.message}\n`));
 		}
 	});
-
 	try {
 		switch (options.command) {
 			case "install":
 				await packageManager.installAndPersist(source!, { local: options.local });
 				console.log(chalk.green(`Installed ${source}`));
 				return true;
-
 			case "remove": {
 				const removed = await packageManager.removeAndPersist(source!, { local: options.local });
 				if (!removed) {
@@ -434,14 +406,12 @@ export async function handlePackageCommand(
 				console.log(chalk.green(`Removed ${source}`));
 				return true;
 			}
-
 			case "list": {
 				const configuredPackages = packageManager.listConfiguredPackages();
 				if (configuredPackages.length === 0) {
 					console.log(chalk.dim("No packages installed."));
 					return true;
 				}
-
 				let printed = false;
 				for (const [scope, label] of [
 					["user", "User"],
@@ -458,10 +428,8 @@ export async function handlePackageCommand(
 					}
 					printed = true;
 				}
-
 				return true;
 			}
-
 			case "update": {
 				const target = options.updateTarget ?? { type: "all" };
 				if (updateTargetIncludesExtensions(target)) {

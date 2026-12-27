@@ -189,11 +189,22 @@ const SCP_HOST_STOP_RE = /[\s:@/\\'"`<>[\](),;{}]/;
 const SCP_PASS_STOP_RE = /[\s/\\'"`<>]/;
 const SCP_USER_FIRST_STOP_RE = /[\s:@/\\'"`<>([={,;\]})]/;
 const SCP_USER_REST_STOP_RE = /[\s:@/\\'"`<>,;]/;
-const SCP_BOUNDARY_CHAR_RE = /[\s'"`<>([={,;]/;
+const SCP_BOUNDARY_CHAR_RE = /[\s'"`<>([={,;?#]/;
 const REGISTRY_FORBIDDEN_CHAR_RE = /[\s\\\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
 const SIMPLE_HOST_PORT_RE = /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::\d{1,5})?$/;
 const LIST_SEP_CHAR_RE = /[,;)}\]]/;
 const TOKEN_SCHEME_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?<=^|[^\w/:\\])\/\//g;
+const MAX_SANITIZE_DEPTH = 8;
+
+function splitPrimaryAuthority(body: string): { auth: string; tail: string } {
+	for (let k = 0; k < body.length; k++) {
+		const ch = body[k]!;
+		if (ch === "/" || ch === "?" || ch === "#") return { auth: body.slice(0, k), tail: body.slice(k) };
+	}
+	return { auth: body, tail: "" };
+}
+const hasAuthQueryCred = (auth: string, tail: string) =>
+	(tail.startsWith("?") || tail.startsWith("#")) && auth.includes(":") && /^[^\s/\\]*@/.test(tail);
 
 function findScpHostEnd(text: string, atIdx: number): number {
 	let j = atIdx + 1;
@@ -205,11 +216,14 @@ function advanceScpUserColon(
 	text: string,
 	scanFrom: number,
 	limit: number,
+	runStart: number,
 ): { scanFrom: number; savedStart: number; savedColon: number } {
 	let i = scanFrom;
 	while (i < limit) {
 		const atBoundary =
-			i === 0 || SCP_BOUNDARY_CHAR_RE.test(text[i - 1]!) || (i >= 2 && text[i - 2] === ":" && text[i - 1] === ":");
+			i === runStart ||
+			SCP_BOUNDARY_CHAR_RE.test(text[i - 1]!) ||
+			(i >= 2 && text[i - 2] === ":" && text[i - 1] === ":");
 		if (atBoundary && !SCP_USER_FIRST_STOP_RE.test(text[i]!)) {
 			let p = i + 1;
 			while (p < limit && !SCP_USER_REST_STOP_RE.test(text[p]!)) p++;
@@ -248,11 +262,32 @@ function scanScpLinear(seg: string, detectOnly: boolean): string | boolean {
 				savedStart = -1;
 				savedColon = -1;
 			}
-			if (savedColon < 0) ({ scanFrom, savedStart, savedColon } = advanceScpUserColon(seg, scanFrom, at));
+			if (savedColon < 0) ({ scanFrom, savedStart, savedColon } = advanceScpUserColon(seg, scanFrom, at, runStart));
 			if (savedStart >= 0 && savedColon >= 0 && savedColon < at - 1) {
 				if (detectOnly) return true;
-				out += seg.slice(emitted, savedStart);
-				emitted = at + 1;
+				let lastAt = at,
+					hasDanglingAt = false,
+					runEnd = seg.length;
+				for (let k = at + 1; k < seg.length; k++) {
+					const ch = seg[k]!;
+					if (SCP_PASS_STOP_RE.test(ch)) {
+						runEnd = k;
+						break;
+					}
+					if (ch === "@") {
+						if (findScpHostEnd(seg, k) > 0) {
+							lastAt = k;
+							hasDanglingAt = false;
+						} else hasDanglingAt = true;
+					}
+				}
+				if (hasDanglingAt) {
+					out += `${seg.slice(emitted, savedStart)}[REDACTED]`;
+					emitted = runEnd;
+				} else {
+					out += seg.slice(emitted, savedStart);
+					emitted = lastAt + 1;
+				}
 				runStart = runCheckedEnd = emitted;
 				lastRunStart = savedStart = savedColon = -1;
 				at = seg.indexOf("@", emitted);
@@ -286,8 +321,9 @@ export function sanitizeDeliveryRegistry(registry: string): string {
 	const isSchemeRel = !isHttp && /^\/\/[^/?#\\]/.test(trimmed);
 	if (!isHttp && !isSchemeRel) return "";
 	const body = isSchemeRel ? trimmed.slice(2) : trimmed.slice(trimmed.indexOf("://") + 3);
-	if (hasEmbeddedCred(body) || stripScpLinear(trimmed) !== trimmed) return "";
-	if (/^[^/?#\\@]*:[^/?#\\@]*[?#][^/\s]*@/.test(body)) return "";
+	const { auth, tail } = splitPrimaryAuthority(body);
+	if (auth.includes("://") || auth.includes("//") || auth.indexOf("@") !== auth.lastIndexOf("@")) return "";
+	if (hasAuthQueryCred(auth, tail) || hasEmbeddedCred(tail)) return "";
 	const hadTrailingSlash = /\/$/.test(trimmed.replace(/[?#].*$/, ""));
 	try {
 		const url = new URL(isSchemeRel ? `https:${trimmed}` : trimmed);
@@ -334,40 +370,29 @@ export function isLocalGitEndpoint(endpoint: string, platform: NodeJS.Platform =
 	return true;
 }
 
-function sanitizeEmbeddedTail(rawTail: string): string {
+function sanitizeEmbeddedTail(rawTail: string, depth = 0): string {
+	if (depth >= MAX_SANITIZE_DEPTH) return "[REDACTED]";
 	const qhIdx = rawTail.search(/[?#]/);
-	if (qhIdx < 0) return sanitizeUrlListText(rawTail);
+	if (qhIdx < 0) return sanitizeUrlListText(rawTail, depth + 1);
 	const sepBefore = rawTail.slice(0, qhIdx).search(/[\s,;)}\]]/);
 	if (sepBefore >= 0) {
-		return `${sanitizeUrlListText(rawTail.slice(0, sepBefore))}${rawTail[sepBefore]}${sanitizeUrlListText(rawTail.slice(sepBefore + 1))}`;
+		return `${sanitizeUrlListText(rawTail.slice(0, sepBefore), depth + 1)}${rawTail[sepBefore]}${sanitizeUrlListText(rawTail.slice(sepBefore + 1), depth + 1)}`;
 	}
 	const before = rawTail.slice(0, qhIdx);
 	const after = rawTail.slice(qhIdx);
 	if (hasEmbeddedCred(after)) {
-		const cleanBefore = hasEmbeddedCred(before) ? sanitizeUrlListText(before) : before;
+		const cleanBefore = hasEmbeddedCred(before) ? sanitizeUrlListText(before, depth + 1) : before;
 		return `${cleanBefore}[REDACTED]`;
 	}
-	return hasEmbeddedCred(before) ? sanitizeUrlListText(before) : before;
+	return hasEmbeddedCred(before) ? sanitizeUrlListText(before, depth + 1) : before;
 }
 
-function sanitizeSchemeUrl(endpoint: string): string {
+function sanitizeSchemeUrl(endpoint: string, depth = 0): string {
+	if (depth >= MAX_SANITIZE_DEPTH) return "[REDACTED]";
 	const schemeEnd = endpoint.indexOf("://");
-	let authorityEnd = -1;
-	if (schemeEnd >= 0) {
-		for (let k = schemeEnd + 3; k < endpoint.length; k++) {
-			const ch = endpoint[k]!;
-			if (ch === "/" || ch === "?" || ch === "#") {
-				authorityEnd = k;
-				break;
-			}
-		}
-	}
-	const rawAuth =
-		schemeEnd >= 0 ? endpoint.slice(schemeEnd + 3, authorityEnd >= 0 ? authorityEnd : endpoint.length) : "";
-	const rawTail = authorityEnd >= 0 ? endpoint.slice(authorityEnd) : "";
-	if ((rawTail.startsWith("?") || rawTail.startsWith("#")) && rawAuth.includes(":") && /^[^\s/\\]*@/.test(rawTail)) {
-		return "[REDACTED]";
-	}
+	const { auth: rawAuth, tail: rawTail } =
+		schemeEnd >= 0 ? splitPrimaryAuthority(endpoint.slice(schemeEnd + 3)) : { auth: "", tail: "" };
+	if (hasAuthQueryCred(rawAuth, rawTail)) return "[REDACTED]";
 	const tailHasCred = rawTail.length > 0 && hasEmbeddedCred(rawTail);
 	const hadTrailingSlash = /\/$/.test(endpoint.replace(/[?#].*$/, ""));
 	let cleaned = endpoint;
@@ -388,11 +413,11 @@ function sanitizeSchemeUrl(endpoint: string): string {
 			const cleanSchemeEnd = cleaned.indexOf("://");
 			const cleanPathStart = cleanSchemeEnd >= 0 ? cleaned.indexOf("/", cleanSchemeEnd + 3) : -1;
 			const origin = cleanPathStart >= 0 ? cleaned.slice(0, cleanPathStart) : cleaned.replace(/[?#].*$/, "");
-			return `${origin}${sanitizeEmbeddedTail(rawTail)}`;
+			return `${origin}${sanitizeEmbeddedTail(rawTail, depth)}`;
 		}
 		const cleanAuth = rawAuth.replace(/^[^/?#]*@/, "");
 		if (!isValidRawHostPort(cleanAuth)) return "[REDACTED]";
-		return `${endpoint.slice(0, schemeEnd + 3)}${cleanAuth}${sanitizeEmbeddedTail(rawTail)}`;
+		return `${endpoint.slice(0, schemeEnd + 3)}${cleanAuth}${sanitizeEmbeddedTail(rawTail, depth)}`;
 	}
 	const noQueryHash = cleaned.replace(/[?#].*$/, "");
 	if (!parsedOk && !SCHEME_USERINFO_RE.test(noQueryHash)) {
@@ -402,9 +427,10 @@ function sanitizeSchemeUrl(endpoint: string): string {
 	return !hadTrailingSlash && cleaned.endsWith("/") ? cleaned.slice(0, -1) : cleaned;
 }
 
-function sanitizeErrorFragment(fragment: string): string {
+function sanitizeErrorFragment(fragment: string, depth = 0): string {
+	if (depth >= MAX_SANITIZE_DEPTH) return "[REDACTED]";
 	const withSchemes = fragment
-		.replace(SCHEME_URL_TOKEN_RE, sanitizeSchemeUrlToken)
+		.replace(SCHEME_URL_TOKEN_RE, (token) => sanitizeSchemeUrlToken(token, depth))
 		.replace(SCHEME_REL_SENSITIVE_TOKEN_RE, (_full, prefix: string, token: string) => {
 			const [core, trailing] = stripTrailingDelimiters(token);
 			const clean = sanitizeDeliveryRegistry(core);
@@ -435,28 +461,49 @@ function stripTrailingDelimiters(token: string): [string, string] {
 	return [token.slice(0, end), token.slice(end)];
 }
 
-function sanitizeSchemeUrlToken(token: string): string {
+function sanitizeSchemeUrlToken(token: string, depth = 0): string {
+	if (depth >= MAX_SANITIZE_DEPTH) return "[REDACTED]";
 	const [core, trailing] = stripTrailingDelimiters(token);
-	return `${sanitizeSchemeUrl(core)}${trailing}`;
+	return `${sanitizeSchemeUrl(core, depth)}${trailing}`;
 }
 
-export function sanitizeDeliveryEndpoint(endpoint: string): string {
-	if (SCHEME_URL_PREFIX_RE.test(endpoint)) return sanitizeSchemeUrl(endpoint);
+export function sanitizeDeliveryEndpoint(endpoint: string, depth = 0): string {
+	if (depth >= MAX_SANITIZE_DEPTH) return "[REDACTED]";
+	if (SCHEME_URL_PREFIX_RE.test(endpoint)) return sanitizeSchemeUrl(endpoint, depth + 1);
 	if (endpoint.startsWith("//")) {
-		const body = endpoint.slice(2);
-		if (hasEmbeddedCred(body) || /^[^\s/?#'"`<>\\@]+@/.test(body)) return sanitizeUrlListText(endpoint);
+		const { auth, tail } = splitPrimaryAuthority(endpoint.slice(2));
+		if (
+			auth.includes("@") ||
+			tail.includes("?") ||
+			tail.includes("#") ||
+			hasEmbeddedCred(tail) ||
+			auth.includes("://")
+		) {
+			const cleaned = sanitizeSchemeUrl(`https:${endpoint}`, depth + 1);
+			return cleaned === "[REDACTED]"
+				? cleaned
+				: cleaned.startsWith("https:")
+					? cleaned.slice("https:".length)
+					: "[REDACTED]";
+		}
 	}
 	if (isLocalGitEndpoint(endpoint)) return endpoint;
 	const helperIdx = remoteHelperSplit(endpoint);
 	if (helperIdx > 0) {
 		const helper = endpoint.slice(0, helperIdx);
 		const rhs = endpoint.slice(helperIdx + 2);
-		return `${helper}::${sanitizeErrorFragment(sanitizeDeliveryEndpoint(rhs))}`;
+		return `${helper}::${sanitizeErrorFragment(sanitizeDeliveryEndpoint(rhs, depth + 1), depth + 1)}`;
 	}
-	return endpoint.replace(/^[^@\s/\\]+@/, "").replace(/[?#].*$/, "");
+	const cleaned = stripScpLinear(endpoint)
+		.replace(/^[^@\s/\\:]+@/, "")
+		.replace(/[?#].*$/, "");
+	const atIdx = cleaned.indexOf("@");
+	const slashIdx = atIdx >= 0 ? cleaned.search(/[/\\]/) : -1;
+	return atIdx >= 0 && (slashIdx < 0 || atIdx < slashIdx) ? "[REDACTED]" : cleaned;
 }
 
-function sanitizeUrlListText(text: string): string {
+function sanitizeUrlListText(text: string, depth = 0): string {
+	if (depth >= MAX_SANITIZE_DEPTH) return "[REDACTED]";
 	const len = text.length;
 	// Pre-collect scheme positions once (O(N)).
 	const schemes: { start: number; authStart: number }[] = [];
@@ -515,8 +562,16 @@ function sanitizeUrlListText(text: string): string {
 		scpSavedStart = -1,
 		scpSavedColon = -1,
 		scpPtr = 0,
-		lastCompleteEnd = -1;
+		lastCompleteEnd = -1,
+		authScanIdx = 0,
+		authHasDelim = false,
+		authHasAt = false;
 	let lastTokenScheme: { start: number; authStart: number } | undefined;
+	const resetScheme = (next?: { start: number; authStart: number }) => {
+		lastTokenScheme = next;
+		authScanIdx = next ? next.authStart : 0;
+		authHasDelim = authHasAt = false;
+	};
 	const advanceRun = (to: number) => {
 		const prevRun = runStart;
 		for (let k = runScanIdx; k < to; k++) {
@@ -533,7 +588,7 @@ function sanitizeUrlListText(text: string): string {
 				scanFrom: scpScanFrom,
 				savedStart: scpSavedStart,
 				savedColon: scpSavedColon,
-			} = advanceScpUserColon(text, scpScanFrom, to));
+			} = advanceScpUserColon(text, scpScanFrom, to, runStart));
 		}
 		while (scpPtr < scpAts.length && scpAts[scpPtr]! < runStart) scpPtr++;
 		while (scpPtr < scpAts.length && scpHostEnds[scpPtr]! <= to) {
@@ -546,32 +601,33 @@ function sanitizeUrlListText(text: string): string {
 		const ch = text[i]!;
 		if (/\s/.test(ch)) {
 			tokenStart = i + 1;
-			lastTokenScheme = undefined;
+			resetScheme();
 			continue;
 		}
 		while (schemePtr < schemes.length && schemes[schemePtr]!.start < tokenStart) schemePtr++;
 		if (!LIST_SEP_CHAR_RE.test(ch)) continue;
-		while (schemePtr < schemes.length && schemes[schemePtr]!.start < i) {
-			lastTokenScheme = schemes[schemePtr]!;
-			schemePtr++;
-		}
+		while (schemePtr < schemes.length && schemes[schemePtr]!.start < i) resetScheme(schemes[schemePtr++]!);
 		const afterOpen = skipOpen(i + 1);
 		const nextIsScheme = schemePtr < schemes.length && schemes[schemePtr]!.start === afterOpen;
 		const nextIsScp = startsWithScpAt(i + 1);
 		if (!nextIsScheme && !nextIsScp) continue;
 		let shouldSplit = false;
 		if (lastTokenScheme && lastTokenScheme.start >= tokenStart) {
-			const auth = text.slice(lastTokenScheme.authStart, i);
-			if (/[/?#]/.test(auth)) shouldSplit = true;
+			for (; authScanIdx < i; authScanIdx++) {
+				const aCh = text[authScanIdx]!;
+				if (aCh === "/" || aCh === "?" || aCh === "#") authHasDelim = true;
+				else if (aCh === "@") authHasAt = true;
+			}
+			if (authHasDelim) shouldSplit = true;
 			else if (nextIsScheme) {
-				if (auth.includes("@") || isValidRawHostPort(auth)) shouldSplit = true;
+				if (authHasAt || isValidRawHostPort(text.slice(lastTokenScheme.authStart, i))) shouldSplit = true;
 				else {
 					let tokenEnd = i + 1;
 					while (tokenEnd < len && !/\s/.test(text[tokenEnd]!)) tokenEnd++;
 					const [, trailing] = stripTrailingDelimiters(text.slice(lastTokenScheme.start, tokenEnd));
-					result += `${sanitizeErrorFragment(text.slice(segStart, lastTokenScheme.start))}[REDACTED]${trailing}`;
+					result += `${sanitizeErrorFragment(text.slice(segStart, lastTokenScheme.start), depth)}[REDACTED]${trailing}`;
 					segStart = tokenStart = tokenEnd;
-					lastTokenScheme = undefined;
+					resetScheme();
 					i = tokenEnd - 1;
 					continue;
 				}
@@ -584,13 +640,13 @@ function sanitizeUrlListText(text: string): string {
 			shouldSplit = complete || !incomplete;
 		}
 		if (shouldSplit) {
-			result += `${sanitizeErrorFragment(text.slice(segStart, i))}${ch}`;
+			result += `${sanitizeErrorFragment(text.slice(segStart, i), depth)}${ch}`;
 			segStart = tokenStart = runStart = runScanIdx = scpScanFrom = i + 1;
 			scpSavedStart = scpSavedColon = lastCompleteEnd = -1;
-			lastTokenScheme = undefined;
+			resetScheme();
 		}
 	}
-	return `${result}${sanitizeErrorFragment(text.slice(segStart))}`;
+	return `${result}${sanitizeErrorFragment(text.slice(segStart), depth)}`;
 }
 
 export function sanitizeDeliveryErrorText(text: string, rawEndpoints?: readonly string[]): string {

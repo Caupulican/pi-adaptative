@@ -50,15 +50,12 @@ const VERIFYING_REASON_CODES: ReadonlySet<string> = new Set([
 	"verification_repair_required",
 	"goal_completion_required",
 ]);
-
 /** How much of a question or continuation message the bar carries; the rest lives in the surface. */
 const BLOCKER_TEXT_LIMIT = 120;
-
 function boundedText(value: string, limit = BLOCKER_TEXT_LIMIT): string {
 	const collapsed = value.replace(/\s+/g, " ").trim();
 	return collapsed.length <= limit ? collapsed : `${collapsed.slice(0, limit - 1)}…`;
 }
-
 /** Whether the session is in a delivery step: an outward-facing action is running or authorized-and-due. */
 export type DeliveryState = "none" | "in_progress";
 
@@ -104,7 +101,6 @@ export interface SessionOperatorProjectionDeps {
 }
 
 const PHASE_ORDER: readonly OperatorPhase[] = ["understand", "plan", "build", "adapt", "verify", "deliver"];
-
 /** Routes whose execution is someone else's turn System One waits on. */
 const ROUTE_EXECUTING: ReadonlySet<string> = new Set(["wait_for_worker", "wait_for_tool", "continue_current_worker"]);
 /** Routes that are proof work, whoever runs them. */
@@ -122,7 +118,6 @@ const ROUTE_ROOT_EXECUTES: ReadonlySet<string> = new Set([
 	"replan",
 	"escalate_capability",
 ]);
-
 /**
  * Owns the session's one projection controller and refreshes it from canonical state.
  *
@@ -153,13 +148,11 @@ export class SessionOperatorProjection {
 	private stageLog = new DecisionStageLog();
 	private stageLogPath?: string;
 	private readonly stageListeners = new Set<() => void>();
-
 	constructor(deps: SessionOperatorProjectionDeps) {
 		this.deps = deps;
 		// Deliberately not refreshed here: the session is still constructing its collaborators, and
 		// every read refreshes anyway.
 	}
-
 	/**
 	 * The projection controller the session owns. It is rebuilt when the objective changes, because
 	 * a projection's `objective_id` is immutable; subscribers carry across while prior objective events reset.
@@ -189,7 +182,6 @@ export class SessionOperatorProjection {
 		this.controllerObjectiveId = objectiveId;
 		return controller;
 	}
-
 	/**
 	 * The bridge runtime subsystems record milestones and interventions through. It is rebuilt with
 	 * the projection controller so both always speak for the same objective.
@@ -203,29 +195,24 @@ export class SessionOperatorProjection {
 		this.eventControllerObjectiveId = this.controllerObjectiveId;
 		return this.eventController;
 	}
-
 	getProjection(): OperatorProjection {
 		return this.refresh();
 	}
-
 	getVisibleEvents(): readonly OperatorEvent[] {
 		return this.projectionController.getVisibleEvents();
 	}
-
 	emitEvent(event: Omit<OperatorEvent, "id" | "timestamp">): OperatorEvent {
 		const emitted = this.projectionController.emitEvent(event);
 		this.events.push(emitted);
 		while (this.events.length > MAX_OPERATOR_EVENTS) this.events.shift();
 		return emitted;
 	}
-
 	subscribe(listener: (projection: OperatorProjection) => void): () => void {
 		this.listeners.add(listener);
 		return () => {
 			this.listeners.delete(listener);
 		};
 	}
-
 	/** Recomputes the projection from live state and publishes it to subscribers. */
 	refresh(): OperatorProjection {
 		this.bindStageLog();
@@ -242,7 +229,6 @@ export class SessionOperatorProjection {
 		const blocker = this.deps.getBlocker() ?? (control.owner === "user" ? (control.blocker ?? undefined) : undefined);
 		const phase = this.resolvePhase(goal, lanes, proof, adaptation, blocker);
 		const observing = control.owner === "system_one" && control.state === "observing" && reviewableLane !== undefined;
-
 		const patch = {
 			has_goal: goal !== undefined,
 			title: this.deps.getTitle(),
@@ -261,7 +247,6 @@ export class SessionOperatorProjection {
 			proof,
 			context: this.deps.getContext() ?? null,
 		};
-
 		// Publishing an unchanged projection would wake every subscriber (the TUI requests a render,
 		// whose render reads the projection again) with nothing to show; only real change publishes.
 		const current = this.projectionController.getProjection();
@@ -280,7 +265,6 @@ export class SessionOperatorProjection {
 		}
 		return published;
 	}
-
 	/**
 	 * Opens the stage log on the current session's sink when the session changed (the sink's key
 	 * moved), rehydrating it and restarting a loaded open pass's clock at this instant. This is the
@@ -293,7 +277,6 @@ export class SessionOperatorProjection {
 		this.stageLogPath = key;
 		this.stageLog = new DecisionStageLog(bound ? { sink: bound.sink, resumeAt: Date.now() } : {});
 	}
-
 	/**
 	 * The loop stage log derived from this projection's published transitions, as the last `refresh`
 	 * bound it. A pure read: call `getProjection()` first (the Decision graph does) so a session
@@ -302,7 +285,6 @@ export class SessionOperatorProjection {
 	getStageLog(now: number = Date.now()): DecisionStageLogView {
 		return this.stageLog.view(now);
 	}
-
 	/** Fires when a new stage entry opens; the TUI uses it to keep the stage clock ticking. */
 	onStageChange(listener: () => void): () => void {
 		this.stageListeners.add(listener);
@@ -310,7 +292,6 @@ export class SessionOperatorProjection {
 			this.stageListeners.delete(listener);
 		};
 	}
-
 	/**
 	 * Refreshes the two reads that walk the session branch — the goal continuation verdict and the
 	 * durable owner question — and only when something they read has actually changed: the goal's
@@ -331,7 +312,6 @@ export class SessionOperatorProjection {
 		// and an idle session should not pay for a runtime snapshot that cannot change the answer.
 		this.cachedContinuation = goal ? this.deps.getContinuation() : undefined;
 	}
-
 	/**
 	 * The lane whose returned work an open requirement is still bound to. A worker finishing is
 	 * evidence for the owner of the objective to review, never completion by itself (FC-070/071),
@@ -349,7 +329,6 @@ export class SessionOperatorProjection {
 		}
 		return undefined;
 	}
-
 	/**
 	 * Who owns the NEXT objective transition, and what they are doing with it. Deliberately
 	 * independent of `active_actors`: a worker can be executing while the semantic plane owns the
@@ -369,7 +348,6 @@ export class SessionOperatorProjection {
 				blocker: boundedText(pending.question),
 			};
 		}
-
 		const continuation = this.cachedContinuation;
 		if (continuation?.action === "ask-user") {
 			return {
@@ -379,7 +357,6 @@ export class SessionOperatorProjection {
 				blocker: boundedText(continuation.message),
 			};
 		}
-
 		if (goal && isGoalExecutionActive(goal.status)) {
 			const route = this.deps.getRoute?.();
 			if (route && route.objectiveId === goalObjectiveId(goal.goalId)) {
@@ -407,14 +384,12 @@ export class SessionOperatorProjection {
 			else if (VERIFYING_REASON_CODES.has(reasonCode)) state = "verifying";
 			return { owner: "system_one", state, reasonCode };
 		}
-
 		return {
 			owner: "root",
 			state: this.deps.isForegroundBusy() ? "executing" : "deciding",
 			reasonCode: goal ? `objective_${goal.status}` : "no_objective",
 		};
 	}
-
 	private resolveProof(goal: GoalState | undefined): ProofProgress {
 		const unresolved = this.deps.getUnresolvedProofIds().length;
 		const requirements = goal?.requirements ?? [];
@@ -429,7 +404,6 @@ export class SessionOperatorProjection {
 			pending: Math.max(0, total - satisfied - failing),
 		};
 	}
-
 	private resolvePhase(
 		goal: GoalState | undefined,
 		lanes: readonly LiveLaneView[],
@@ -456,7 +430,6 @@ export class SessionOperatorProjection {
 		// A goal with no decomposition yet is still being planned; one with requirements is building.
 		return goal.requirements.length === 0 ? "plan" : "build";
 	}
-
 	private describeAction(
 		phase: OperatorPhase,
 		goal: GoalState | undefined,
@@ -488,7 +461,6 @@ export class SessionOperatorProjection {
 				return text.working;
 		}
 	}
-
 	private describeWhy(
 		phase: OperatorPhase,
 		goal: GoalState | undefined,
@@ -502,7 +474,6 @@ export class SessionOperatorProjection {
 		if (phase === "done") return text.deliveredWith(proof.satisfied, proof.total);
 		return goal?.userGoal ?? text.advancing;
 	}
-
 	private describeNext(phase: OperatorPhase, proof: ProofProgress): string | null {
 		if (phase === "build" || phase === "adapt") {
 			return interfaceText().status.nextVerify(proof.pending);
@@ -510,7 +481,6 @@ export class SessionOperatorProjection {
 		if (phase === "verify") return interfaceText().status.nextDeliver;
 		return null;
 	}
-
 	private resolveActors(lanes: readonly LiveLaneView[]): readonly ActiveActor[] {
 		if (lanes.length === 0) return [{ id: "root", kind: "root", label: interfaceText().status.rootActor }];
 		return lanes.map((lane) => ({
@@ -526,14 +496,12 @@ export class SessionOperatorProjection {
 function isDormantGoal(goal: GoalState): boolean {
 	return !isGoalExecutionActive(goal.status) && goal.status !== "completed" && goal.status !== "blocked";
 }
-
 function phaseIndex(phase: OperatorPhase): number {
 	const index = PHASE_ORDER.indexOf(phase);
 	if (index >= 0) return index + 1;
 	// Blocked and done are terminal states outside the ordered walk; both report the full count.
 	return PHASE_ORDER.length;
 }
-
 function resolveHealth(phase: OperatorPhase): OperatorHealth {
 	if (phase === "blocked") return "blocked";
 	if (phase === "done") return "complete";

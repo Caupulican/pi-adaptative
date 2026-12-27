@@ -747,12 +747,14 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 	const charTruncated = body.length > 8192;
 	const lines = body.slice(0, 8192).split("\n");
 	const limit = Math.min(lines.length, 256);
-	let [sawBlank, bounded, hasScope, flowDepth, idx, noFence, dRew] = [false, false, false, 0, 0, false, false];
+	let [sawBlank, bounded, hasScope, flowDepth, idx, noFenceUntil, dRew] = [false, false, false, 0, 0, -1, false];
 	let uStart: number | undefined,
 		flowKeyIndent = 0,
 		scopeKeyIndent: number | undefined;
-	const rewind = (nf = true) => {
-		[idx, q, flowDepth, uStart, noFence, sawBlank, dRew] = [uStart!, undefined, 0, undefined, nf, false, false];
+	const rewind = (u = limit) => {
+		const nf = Math.max(noFenceUntil, u);
+		[idx, q, flowDepth, uStart, noFenceUntil, sawBlank, dRew] = [uStart!, undefined, 0, undefined, nf, false, false];
+		return false as const;
 	};
 	const anchors = new Set<string>();
 	const scanFlow = (s: string, i: number, d: number, ns: boolean, aq = false, ps = false) =>
@@ -760,8 +762,10 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 	let [flowNodeStart, flowAfterScope, flowAfterQ, pendingQ, qBlock] = [false, false, false, false, 0 as 0 | 1 | 2];
 	let blockScalarIndent: number | undefined, blockContentIndent: number | undefined, pendingIndent: number | undefined;
 	let q: { ch: '"' | "'"; indent: number; mode?: "k" | "q"; buf: string } | undefined;
-	const applyFlow = (flow: YamlFlow, line: string, keyIndent: number) => {
+	const applyFlow = (flow: YamlFlow, line: string, keyIndent: number, setRew?: boolean) => {
+		if (setRew === undefined && dRew && !flow.hasScope && !flow.afterScope) return rewind(idx - 1);
 		hasScope ||= !!flow.hasScope;
+		dRew = setRew ? !flow.hasScope && !!flow.afterScope : dRew && !flow.hasScope && !!flow.afterScope;
 		if (flow.depth > 0) {
 			uStart ??= idx;
 			[flowDepth, flowNodeStart, flowKeyIndent] = [flow.depth, flow.nodeStart, keyIndent];
@@ -804,16 +808,16 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 				const closedRe = isFlow ? /^(?:[ \t]*(?:[,\]}:]|$)|[ \t]+#)/ : YAML_END_RE;
 				const closed = close !== -1 && (isKey ? line[after] === ":" : closedRe.test(rest));
 				const rf = closed && isFlow ? scanFlow(line, close, flowDepth, false, true, isScope) : undefined;
-				const flowOk = !dedented || (isScope && /^[ \t]*:/.test(rest)) || !!rf?.hasScope;
+				const flowOk = !dedented || (isScope && /^[ \t]*:/.test(rest)) || !!rf?.hasScope || !!rf?.afterScope;
 				const ok =
 					closed && (isFlow ? flowOk : !rew || (isKey ? hasScope || isScope : prev.mode === "q" && isScope));
 				if (!ok) {
 					if (hasScope) break;
-					rewind(!closed);
+					rewind(closed ? idx : limit);
 					continue;
 				}
 				q = undefined;
-				if (rf) applyFlow(rf, line, flowKeyIndent);
+				if (rf) applyFlow(rf, line, flowKeyIndent, dedented);
 				else {
 					if (!rew) uStart = undefined;
 					if (prev.mode === "q" && isScope) [scopeKeyIndent, dRew] = [prev.indent, rew];
@@ -823,9 +827,10 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 					}
 				}
 			} else if (flowDepth > 0 || q.mode) q.buf = `${q.buf}\n${line}`;
-		} else if (flowDepth > 0)
-			applyFlow(scanFlow(line, 0, flowDepth, flowNodeStart, flowAfterQ, flowAfterScope), line, flowKeyIndent);
-		else if (
+		} else if (flowDepth > 0) {
+			const f = scanFlow(line, 0, flowDepth, flowNodeStart, flowAfterQ, flowAfterScope);
+			if (applyFlow(f, line, flowKeyIndent) === false) continue;
+		} else if (
 			(blockScalarIndent !== undefined &&
 				(isBlank || leadingSpaces >= (blockContentIndent ?? blockScalarIndent + 1))) ||
 			(pendingIndent !== undefined && (isBlank || line.trimStart().startsWith("#")))
@@ -854,14 +859,14 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 				hasScope ||= leadingSpaces === scopeKeyIndent && isYamlColon(line, leadingSpaces);
 				scopeKeyIndent = undefined;
 				if (dRew && !hasScope) {
-					rewind(false);
+					rewind(idx - 1);
 					continue;
 				}
 				dRew = false;
 			}
 			const kind = !clipped && !isBlank ? yamlHeaderValueKind(lines, idx, limit, anchors) : undefined;
 			if (
-				!noFence &&
+				idx > noFenceUntil &&
 				!clipped &&
 				(UNTERMINATED_FENCE_RE.test(line) ||
 					(sawBlank && !isBlank && !/^[ \t]/.test(line) && !kind && !YAML_HEADER_LINE_RE.test(line)))

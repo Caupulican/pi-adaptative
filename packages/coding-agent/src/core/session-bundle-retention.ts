@@ -133,7 +133,6 @@ import { isPlainRecord } from "./util/value-guards.ts";
  * returned as bounded diagnostics and never thrown; warnings about single homes take at most
  * {@link MAX_HOME_DIAGNOSTICS} of them.
  */
-
 /** A mailbox obligation older than this can never be answered and is settled as expired. */
 export const SESSION_BUNDLE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 /**
@@ -200,11 +199,9 @@ interface BundleWalk {
 	newestMtimeMs: number;
 	complete: boolean;
 }
-
 function describe(error: unknown): string {
 	return (error instanceof Error ? error.message : String(error)).slice(0, MAX_DIAGNOSTIC_CHARS);
 }
-
 /** Bounded depth-first walk; an exhausted budget reports `complete: false` so the caller fails closed. */
 function walkBundle(root: string): BundleWalk {
 	const walk: BundleWalk = { bytes: 0, newestMtimeMs: 0, complete: true };
@@ -237,7 +234,6 @@ function walkBundle(root: string): BundleWalk {
 	}
 	return walk;
 }
-
 /**
  * Sessions that a live, winding-down, or resumable process-matrix entry still refers to (`processHeld`), and with them
  * (`ids`) the sessions the bot homes hold (`indexSessionFiles`): a bot's session runs inside its host's process, which
@@ -269,7 +265,6 @@ async function protectedSessionIds(
 		tracked,
 	};
 }
-
 /** The session files of every home, listed once per run, each home on its own. */
 interface SessionFileIndex {
 	/** Session id -> transcript paths, across the homes whose files were listed. */
@@ -285,7 +280,6 @@ interface SessionFileIndex {
 	/** Whether any bot home's files were not listed, an unresolved one's included: a session's file may be among them. */
 	readonly someBotUnlisted: boolean;
 }
-
 /**
  * Adds the session files in `directories` to `files`, from file names alone (`<timestamp>_<session-id>.jsonl`), at most
  * {@link MAX_SESSION_FILE_NAMES} names; why they could not all be listed, when they could not (nothing is added then).
@@ -318,7 +312,6 @@ function listSessionFiles(
 	}
 	return undefined;
 }
-
 /**
  * Lists every home's session files, each home within its own bound: one home whose files do not list (reported) leaves
  * the others listed. A main session's files sit in one directory per working directory; a bot's own sit in its home.
@@ -370,13 +363,11 @@ function indexSessionFiles(
 		someBotUnlisted: unlistedBots.size > 0 || bots.unresolvedHomes.length > 0,
 	};
 }
-
 /** A name told to the owner, cut to {@link MAX_NAME_CHARS} characters. */
 function boundedName(name: string): string {
 	const characters = [...name];
 	return characters.length <= MAX_NAME_CHARS ? name : `${characters.slice(0, MAX_NAME_CHARS - 1).join("")}…`;
 }
-
 /**
  * Settles the routine work of deleted sessions, which never open again to settle it. Its own step: a routine store that
  * cannot be read is logged and leaves the bundle retention to run.
@@ -404,7 +395,6 @@ function settleRoutinesOfGoneSessions(
 		return { uncertainRuns: 0, settledResults: 0, retiredRoutines: 0 };
 	}
 }
-
 /**
  * The directory name is `<readable prefix>-<digest>`; only a session id whose bundle name round-trips exactly can be
  * reserved.
@@ -415,13 +405,11 @@ function recoverParentSessionId(home: OrchestrationHome, bundleName: string): st
 	if (!isValidSessionId(candidate)) return undefined;
 	return basename(orchestrationSessionDir(home, candidate)) === bundleName ? candidate : undefined;
 }
-
 interface ExpiringObligations {
 	readonly cutoffMs: number;
 	readonly root?: SessionRootMailbox;
 	readonly workers: { name: string; agentId: string; mailbox: WorkerAgentMailbox }[];
 }
-
 /**
  * Decide for the entire bundle before writing. A younger or project-bound obligation holds it, but
  * continue inspecting because unreadable evidence must also keep a resumed tombstone. Carry only
@@ -475,7 +463,6 @@ function inspectObligations(
 		return "unreadable";
 	}
 }
-
 /**
  * Settle every obligation in this bundle older than the retention age. Each settlement writes its ledger
  * record first, inside the mailbox transaction, so an unwritable ledger settles nothing. Failures are
@@ -529,20 +516,17 @@ function settleExpiredObligations(
 	}
 	return settledCount;
 }
-
 function latestMtimeMs(paths: readonly string[]): number | undefined {
 	let latest = 0;
 	for (const path of paths) latest = Math.max(latest, statSync(path).mtimeMs);
 	return paths.length > 0 ? latest : undefined;
 }
-
 /** Whether this run removed as much as it may: no further bundle is started in any home. */
 function budgetSpent(result: SessionBundleRetentionResult): boolean {
 	return (
 		result.removed >= SESSION_BUNDLE_MAX_REMOVALS_PER_RUN || result.removedBytes >= SESSION_BUNDLE_MAX_BYTES_PER_RUN
 	);
 }
-
 /** What one run reads once and every home's sweep shares. */
 interface SweepRun {
 	readonly agentDir: string;
@@ -568,7 +552,6 @@ interface SweepRun {
 	readonly obligationLedgers: Set<string>;
 	report(message: string): void;
 }
-
 /** One home's part of a run. */
 interface HomeSweep {
 	readonly home: OrchestrationHome;
@@ -601,7 +584,6 @@ interface HomeSweep {
 	 */
 	readonly unfiledHeld: boolean;
 }
-
 /** The startup warning for a bot home whose sessions cannot be told. */
 function botHomeUnknownText(name: string, unknown: BotHomeUnknown): string {
 	const text = interfaceText().botTeam;
@@ -614,7 +596,6 @@ function botHomeUnknownText(name: string, unknown: BotHomeUnknown): string {
 			return text.botHomeHostSessionUnnamed(name);
 	}
 }
-
 /**
  * The session's files outside its bundle that name only what the bundle held, removed under the bundle's reservation
  * once the bundle is gone: its fleet queue files (they order and stop attempts the bundle's ledger held), the away
@@ -631,14 +612,11 @@ function sessionSideFiles(home: OrchestrationHome, sessionId: string): string[] 
 		capabilityArtifactsDir(home, sessionId),
 	];
 }
-
 function removeSessionSideFiles(paths: readonly string[]): void {
 	for (const path of paths) rmSync(path, { recursive: true, force: true });
 }
-
 /** The walk of a bundle already gone: nothing to measure, nothing newer than any age. */
 const GONE_BUNDLE_WALK: BundleWalk = { bytes: 0, newestMtimeMs: 0, complete: true };
-
 /**
  * Sweeps one bundle of one orchestration home through every gate; the run's removal and byte budget is shared by every
  * home and checked by the caller. `resume`: the phase of its retention in flight, when the caller inspected it;
@@ -688,7 +666,6 @@ async function sweepBundle(
 		const quietMs = now - walk.newestMtimeMs;
 		if (!resumingDeletion && quietMs <= SESSION_BUNDLE_QUIET_FLOOR_MS) return;
 		if (!resumingDeletion && sessionMtimeMs !== undefined && quietMs <= SESSION_BUNDLE_RESUMABLE_MAX_AGE_MS) return;
-
 		// The tombstone excludes new worker contexts for this session while the checks and removal run.
 		const reservation = reserveWorkerBundleDeletion(agentDir, home, parentSessionId, "retention", resumingDeletion);
 		if (!reservation) {
@@ -783,7 +760,6 @@ async function sweepBundle(
 		report(`session bundle ${label} retained: ${describe(error)}`);
 	}
 }
-
 /**
  * Removes a bot home's host lock whose record names this machine by its machine id and whose process is proven gone; any
  * other, and one that cannot be locked (logged), is left.

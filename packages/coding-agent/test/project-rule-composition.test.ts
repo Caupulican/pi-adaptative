@@ -4057,12 +4057,22 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 		'---\nnote: "first line\n  # comment\n  escaped \\"quote\\"\n  paths: src/**"\n- Active rule\n',
 		'---\n- "first line\n  paths: src/**"\n- Active rule\n',
 		'---\n? "first line\n  paths: src/**"\n: ok\n- Active rule\n',
+		'---\nitems: [ "unfinished\nend", paths\n  ]\n- Active rule\n',
+		'---\nitems: [ "unfinished\nend", paths\n  not-colon\n- Active rule\n',
 	]) {
 		expect(splitRuleFrontmatter(doc).invalidScope).toBeUndefined();
 		expect(compileRulesFromText(doc, ".pi/rules/yaml-benign-comment-scalar.md").map((r) => r.text)).toContain(
 			"Active rule",
 		);
 	}
+	const r36SplitColonBenign = '---\nitems: [ "unfinished\nend", paths\n- Never use inline import\n';
+	expect(splitRuleFrontmatter(r36SplitColonBenign).invalidScope).toBeUndefined();
+	expect(
+		compileRulesFromText(r36SplitColonBenign, ".pi/rules/yaml-benign-comment-scalar.md").map((r) => r.text),
+	).toContain("Never use inline import");
+	expect(
+		splitRuleFrontmatter('---\nitems: [ "unfinished\nend", paths\n  not-colon\n```\npaths: src/**\n').invalidScope,
+	).toBeUndefined();
 	for (const header of [
 		'---\n"paths":"src/**"\n- Never use inline import\n',
 		"---\n[a\npaths: src/**\n- Never use inline import\n",
@@ -4081,6 +4091,11 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 		'---\nitems: [ "unfinished\npaths: src/**\n# missing closing " ]\n- Never use inline import\n',
 		'---\nitems: [ "unfinished\npaths: src/** # " ]\n- Never use inline import\n',
 		'---\nitems: [ "unfinished\nend", paths: src/** ]\n- Never use inline import\n',
+		'---\nitems: [ "unfinished\nend", paths\n  : src/** ]\n- Never use inline import\n',
+		'---\nitems: [ "unfinished\nend", paths\n\n  # comment\n  : src/** ]\n- Never use inline import\n',
+		'---\nitems: [ "unfinished\nend", paths\n  # "\n  : src/** ]\n- Never use inline import\n',
+		'---\nitems: [ "unfinished\nend", "paths"\n  : src/** ]\n- Never use inline import\n',
+		'---\nlabel: &k paths\nitems: [ "unfinished\nend", *k\n  : src/** ]\n- Never use inline import\n',
 		'---\n? "unfinished\npaths: src/**\n# missing closing "\n- Never use inline import\n',
 		"---\n? 'unfinished\npaths: src/**\n# missing closing '\n- Never use inline import\n",
 		'---\n? "unfinished\npaths: src/** # "\n- Never use inline import\n',
@@ -4671,6 +4686,18 @@ it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution"
 			],
 			[
 				["src/legacy.spec", "src/test.ts"],
+				"./other/this is a very old and legacy.spec disabled and ignored test.ts, as expected, suppresses a warning",
+			],
+			[
+				["src/legacy.spec", "src/test.ts"],
+				"./other/this is a very old and legacy.spec disabled and ignored test.ts, as expected, only suppresses a warning",
+			],
+			[
+				["src/legacy.spec", "src/test.ts"],
+				"./other/this is a very old and legacy.spec disabled test.ts, as expected, suppresses a warning",
+			],
+			[
+				["src/legacy.spec", "src/test.ts"],
 				"./other/this is a very old and legacy.spec disabled very old stale unused deprecated legacy flaky test.ts suppresses a warning",
 			],
 			[
@@ -4703,6 +4730,11 @@ it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution"
 				"./other/this is a very old and legacy.spec disabled and ignored test.ts suppresses a warning",
 				"other/this is a very old and legacy.spec disabled and ignored test.ts",
 			],
+			[
+				["other/this is a very old and legacy.spec disabled and ignored test.ts", "src/test.ts"],
+				"./other/this is a very old and legacy.spec disabled and ignored test.ts, as expected, suppresses a warning",
+				"other/this is a very old and legacy.spec disabled and ignored test.ts",
+			],
 		] as const) {
 			expect(resolveClaimedPaths(claim, paths)).toEqual(new Set([expected]));
 			const exactAccount = checkSpacedSuppressions(paths, claim);
@@ -4732,6 +4764,24 @@ it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution"
 				["src/legacy.spec", "src/test.ts", "src/widget.ts"],
 				"./legacy.spec is a very old generated file but test.ts and widget.ts suppress warnings",
 				["src/test.ts", "src/widget.ts"],
+				["src/legacy.spec"],
+			],
+			[
+				["src/legacy.spec", "src/test.ts"],
+				"./legacy.spec is a very old generated file but test.ts, as expected, suppresses a warning",
+				["src/test.ts"],
+				["src/legacy.spec"],
+			],
+			[
+				["src/legacy.spec", "src/test.ts"],
+				"./legacy.spec is a very old generated file, test.ts suppresses a warning",
+				["src/test.ts"],
+				["src/legacy.spec"],
+			],
+			[
+				["src/legacy.spec", "src/test.ts"],
+				"./legacy.spec is a very old generated file, as expected, and test.ts suppresses a warning",
+				["src/test.ts"],
 				["src/legacy.spec"],
 			],
 		] as const) {
@@ -6424,8 +6474,8 @@ it("closes R23/R24 commit config parity and pre-commit hooks (5B-1c)", async () 
 	}
 }, 30_000);
 
-it("closes R25 #1/#2/#3/#4/#8/#10 approvalBinding, lock ownership, hook timing, signing policy, and NBSP branch (5B-4)", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-r25-delivery-5b4-"));
+it("closes R25 #1/#2/#3 approvalBinding, detached re-attach, and pre-publish lock ownership (5B-4a)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r25-delivery-5b4a-"));
 	try {
 		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
 			// #1: approvalBinding ties commit() to exact (parent, tree, paths, expectedIndexState); path order is canonical.
@@ -6572,7 +6622,16 @@ it("closes R25 #1/#2/#3/#4/#8/#10 approvalBinding, lock ownership, hook timing, 
 					rmSync(lockPath, { force: true });
 				}
 			}
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}, 30_000);
 
+it("closes R25 #10 NBSP branch upstream resolution and push without drift (5B-4b)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r25-delivery-5b4b-"));
+	try {
+		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
 			// #10: branch ending in trailing U+00A0 resolves upstream and pushes without push_upstream_drift.
 			{
 				const nbspBranch = "main\u00a0";
@@ -6634,7 +6693,16 @@ it("closes R25 #1/#2/#3/#4/#8/#10 approvalBinding, lock ownership, hook timing, 
 					},
 				});
 			}
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}, 30_000);
 
+it("closes R25 #3/#4/#8 POSIX post-publish lock swap, reconciliation, hook timing, and signing policy (5B-4c)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r25-delivery-5b4c-"));
+	try {
+		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
 			// POSIX-only hook tests: #3 (post-publish lock swap), #4 (reconciliation), #8 (pre-commit/post-commit + tag signing policy).
 			if (process.platform !== "win32") {
 				// #3 (post-publish): replacing index.lock in reference-transaction committed phase throws CommitIndexSyncError.
@@ -8796,6 +8864,13 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 					"do not push to origin/release-candidate or deploy to staging",
 				],
 				["r35-deny-push-release-v1-or-deploy-staging", "do not push to release/v1 or deploy to staging"],
+				["r36-deny-commit-slash-push", "do not commit/push"],
+				["r36-deny-push-new-or-deploy-staging", "do not push to new or deploy to staging"],
+				["r36-deny-push-new-v1-or-deploy-staging", "do not push to new/v1 or deploy to staging"],
+				[
+					"r36-deny-commit-slash-push-origin-main-or-deploy-staging",
+					"do not commit/push to origin/main or deploy to staging",
+				],
 			] as const) {
 				const res = await dispatchTagCase(id, prompt);
 				expect(res.charter.git.commit).toBe(false);
@@ -8819,6 +8894,19 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 			expect(longRes.charter.delivery.git.tag).toBe(false);
 			expect(longRes.charter.release.deploy_targets).toEqual([]);
 			expect(longRes.counts).toMatchObject({ commit: 0, tag: 0, pushTag: 0, push: 0, deploy: 0 });
+
+			// R36 #1: repeated independent denials complete in linear time without backtracking.
+			const repeatedDenialsPrompt = Array.from({ length: 200 }, () => "do not push the branch").join(", ");
+			const repeatedStartMs = Date.now();
+			const repeatedRes = await dispatchTagCase("r36-repeated-independent-denials", repeatedDenialsPrompt);
+			expect(Date.now() - repeatedStartMs).toBeLessThan(1_000);
+			expect(repeatedRes.charter.git.commit).toBe(false);
+			expect(repeatedRes.charter.git.create_tag).toBe(false);
+			expect(repeatedRes.charter.git.push).toBe(false);
+			expect(repeatedRes.charter.delivery.git.push).toBe(false);
+			expect(repeatedRes.charter.delivery.git.tag).toBe(false);
+			expect(repeatedRes.charter.release.deploy_targets).toEqual([]);
+			expect(repeatedRes.counts).toMatchObject({ commit: 0, tag: 0, pushTag: 0, push: 0, deploy: 0 });
 
 			for (const [id, prompt] of [
 				["r33-deny-prod-allow-staging", "do not deploy to prod, deploy to staging"],
@@ -10072,10 +10160,12 @@ it("closes R34 #5 hook verifier shim runtime env forwarding without leaking BUN_
 	const savedBunBeBun = process.env.BUN_BE_BUN;
 	const shQuote = (v: string) => `'${v.replaceAll("\\", "/").replaceAll("'", "'\\''")}'`;
 	try {
+		const wrapperMarker = join(dir, "r35-wrapper-env.marker");
+		const wrapperMarkerPosix = wrapperMarker.replaceAll("\\", "/");
 		const fakeCompiledWrapper = join(dir, "fake-compiled-pi.sh");
 		writeFileSync(
 			fakeCompiledWrapper,
-			`#!/bin/sh\nif [ "\${BUN_BE_BUN:-}" != "1" ]; then exit 0; fi\nexec ${shQuote(process.execPath)} "$@"\n`,
+			`#!/bin/sh\nprintf '%s' "\${BUN_BE_BUN:-UNSET}" > ${shQuote(wrapperMarkerPosix)}\nif [ "\${BUN_BE_BUN:-}" != "1" ]; then exit 0; fi\nexec ${shQuote(process.execPath)} "$@"\n`,
 			"utf-8",
 		);
 		chmodSync(fakeCompiledWrapper, 0o755);
@@ -10103,6 +10193,7 @@ it("closes R34 #5 hook verifier shim runtime env forwarding without leaking BUN_
 			const nodeExePosix = process.execPath.replaceAll("\\", "/");
 			const scriptPosix = replaceScript.replaceAll("\\", "/");
 			for (const mode of ["replace", "control"] as const) {
+				rmSync(wrapperMarker, { force: true });
 				const { commitRepo, initialHead, adapter } = createIsolatedCommitRepo(
 					dir,
 					runGit,
@@ -10155,6 +10246,8 @@ it("closes R34 #5 hook verifier shim runtime env forwarding without leaking BUN_
 						});
 						expect(committed?.sha).toBeTruthy();
 						expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(committed?.sha);
+						expect(existsSync(wrapperMarker)).toBe(true);
+						expect(readFileSync(wrapperMarker, "utf-8").trim()).toBe("1");
 						expect(existsSync(preCommitRanMarker)).toBe(true);
 						expect(existsSync(origMarker)).toBe(true);
 						expect(readFileSync(bunEnvMarker, "utf-8").trim()).toBe("UNSET");
@@ -10170,6 +10263,8 @@ it("closes R34 #5 hook verifier shim runtime env forwarding without leaking BUN_
 							.catch((error: unknown) => error);
 						expect(err).toBeInstanceOf(CandidateChangedBeforeDispatch);
 						expect((err as Error).message).toBe("commit_hooks_changed");
+						expect(existsSync(wrapperMarker)).toBe(true);
+						expect(readFileSync(wrapperMarker, "utf-8").trim()).toBe("1");
 						expect(existsSync(preCommitRanMarker)).toBe(true);
 						expect(existsSync(attackerMarker)).toBe(false);
 						expect(existsSync(origMarker)).toBe(false);

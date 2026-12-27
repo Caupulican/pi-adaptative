@@ -79,7 +79,11 @@ import {
 	updateStoredProfileDefinition,
 } from "./profile-definition-rules.ts";
 import { ProfileRegistry, readExternalProfiles } from "./profile-registry.ts";
-import { mergeResourceProfileMap, mergeResourceProfileSettings } from "./resource-profile-blocks.ts";
+import {
+	extractProfileBlocksOnly,
+	mergeResourceProfileMap,
+	mergeResourceProfileSettings,
+} from "./resource-profile-blocks.ts";
 import {
 	normalizeCostGuardSettings,
 	resolveCuratorSettings,
@@ -371,7 +375,10 @@ export class SettingsManager {
 		if (ignoreProject || !this.projectTrusted) return this.discoveredResourceProfileDefinitions;
 		if (this.areProjectInstructionsEnabled() && this.projectDiscoveredResourceProfileDefinitions !== undefined)
 			return this.projectDiscoveredResourceProfileDefinitions;
-		return this.projectTrustDiscoveredResourceProfileDefinitions ?? {};
+		return (
+			this.projectTrustDiscoveredResourceProfileDefinitions ??
+			extractProfileBlocksOnly(this.discoveredResourceProfileDefinitions)
+		);
 	}
 	private buildProfileRegistry(
 		{ external, names } = this.profileSelection(this.configuredProfileNames()),

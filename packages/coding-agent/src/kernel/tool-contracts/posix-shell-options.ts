@@ -13,6 +13,7 @@ export type ShellInvocationMode =
 			readonly scriptIndex: number | undefined;
 			readonly script: string;
 			readonly unresolved: boolean;
+			readonly optionsOpen?: true;
 			readonly allexport?: ShellOptFlag;
 			readonly physical?: ShellOptFlag;
 			readonly readsStdin?: true;
@@ -45,14 +46,22 @@ const FISH_SHORT = new Set(["c", "C", "d", "o", "f", "p", "P"]);
 const baseName = (t: string): string =>
 	(t.replace(/\\/gu, "/").split("/").at(-1) ?? t).toLowerCase().replace(/\.(?:exe|cmd|bat|ps1)$/u, "");
 
-function skipRawContinuations(src: string, index: number): number {
-	let i = index;
-	while (src[i] === "\\") {
-		if (src[i + 1] === "\n") i += 2;
-		else if (src[i + 1] === "\r" && src[i + 2] === "\n") i += 3;
-		else break;
+function foldRawContinuations(src: string): string {
+	if (!/\\\r?\n/.test(src)) return src;
+	let [out, quote] = ["", "" as "" | "'" | '"'];
+	for (let i = 0; i < src.length; i++) {
+		const ch = src[i]!;
+		if (quote !== "'" && ch === "\\" && (src[i + 1] === "\n" || (src[i + 1] === "\r" && src[i + 2] === "\n"))) {
+			i += src[i + 1] === "\r" ? 2 : 1;
+			continue;
+		}
+		const stepped = stepPosixQuote(src, i, quote);
+		if (stepped) {
+			out += src.slice(i, stepped[0] + 1);
+			[i, quote] = stepped;
+		} else out += ch;
 	}
-	return i;
+	return out;
 }
 
 function stepPosixQuote(src: string, i: number, quote: "" | "'" | '"'): [number, "" | "'" | '"'] | undefined {
@@ -80,7 +89,7 @@ function hasUnquotedClosingBracket(src: string, openIdx: number): boolean {
 export function tokenHasPosixExpansion(token: ShellToken): boolean {
 	if (token.expansions?.length || token.dollarQuoted) return true;
 	if (token.raw === undefined) return /[$`]/u.test(token.value);
-	const src = token.raw;
+	const src = foldRawContinuations(token.raw);
 	const braces: { start: number; hasComma: boolean }[] = [];
 	let [quote, noCloseBracket] = ["" as "" | "'" | '"', false];
 	for (let i = 0; i < src.length; i++) {
@@ -92,7 +101,7 @@ export function tokenHasPosixExpansion(token: ShellToken): boolean {
 		const ch = src[i]!;
 		if (ch === "`") return true;
 		else if (ch === "$") {
-			const next = src[skipRawContinuations(src, i + 1)];
+			const next = src[i + 1];
 			if (next !== undefined && (POSIX_EXPANSION_HEAD_RE.test(next) || (!quote && (next === "'" || next === '"'))))
 				return true;
 		} else if (!quote) {
@@ -100,7 +109,7 @@ export function tokenHasPosixExpansion(token: ShellToken): boolean {
 			if (ch === "[" && !noCloseBracket) {
 				if (hasUnquotedClosingBracket(src, i)) return true;
 				noCloseBracket = true;
-			} else if ((ch === "<" || ch === ">") && src[skipRawContinuations(src, i + 1)] === "(") return true;
+			} else if ((ch === "<" || ch === ">") && src[i + 1] === "(") return true;
 			else if (ch === "{") braces.push({ start: i, hasComma: false });
 			else if (ch === "," && braces.length > 0) braces[braces.length - 1]!.hasComma = true;
 			else if (ch === "}" && braces.length > 0) {
@@ -120,6 +129,7 @@ function isStdinDevicePath(value: string): boolean {
 		if (!part || part === ".") continue;
 		if (part === "..") parts.pop();
 		else parts.push(part);
+		if (parts.length === 2 && parts[0] === "dev" && parts[1] === "fd") parts.splice(0, 2, "proc", "self", "fd");
 		if (parts.length === 3 && parts[0] === "proc" && PROC_TARGET_RE.test(parts[1]!) && parts[2] === "root") {
 			if (parts[1] !== "self" && parts[1] !== "thread-self") crossPidRoot = true;
 			parts.length = 0;
@@ -254,16 +264,17 @@ export function classifyPosixShellInvocation(args: readonly ShellInvocationArg[]
 			sawQuery && !sawS && !sawShort && !sawStart && !sawEnd && !bad && i >= args.length,
 		);
 	const idx = i < args.length ? i : undefined;
-	const unresolved = bad || (idx !== undefined && Boolean(args[idx]!.unresolved));
-	const opts = { ...(allexport !== undefined ? { allexport } : {}), ...(physical !== undefined ? { physical } : {}) };
-	const extra = sawS && idx === undefined ? { readsStdin: true as const } : {};
+	const argUnresolved = idx !== undefined && Boolean(args[idx]!.unresolved);
+	const open = !sawEnd && idx !== undefined && argUnresolved && idx + 1 < args.length;
 	return {
 		kind: "inline",
 		shell,
 		scriptIndex: idx,
 		script: idx !== undefined ? args[idx]!.value : "",
-		unresolved,
-		...opts,
-		...extra,
+		unresolved: bad || argUnresolved,
+		...(allexport !== undefined ? { allexport } : {}),
+		...(physical !== undefined ? { physical } : {}),
+		...(sawS && idx === undefined ? { readsStdin: true as const } : {}),
+		...(open ? { optionsOpen: true as const } : {}),
 	};
 }

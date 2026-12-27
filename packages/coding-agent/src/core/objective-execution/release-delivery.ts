@@ -255,19 +255,23 @@ export function createRepoReleaseDelivery(
 						const adapter = adapterFor(target);
 						if (!adapter) throw new Error("deploy_adapter_unavailable");
 						const deployed = await adapter.deploy(target, { signal: options?.signal });
-						if (!deployed.id) throw new Error("Deploy adapter did not report a deployment id");
-						return { id: deployed.id };
+						const id = deployed.id;
+						if (!id) throw new Error("Deploy adapter did not report a deployment id");
+						return { id };
 					},
 					async proveDeploy(target: string) {
 						const adapter = adapterFor(target);
 						if (!adapter) throw new Error("deploy_proof_unavailable");
 						const observed = await adapter.observe(target, { signal: options?.signal });
-						if (!observed.deploymentId) throw new Error("deploy_proof_unavailable");
+						const deploymentId = observed.deploymentId;
+						if (!deploymentId) throw new Error("deploy_proof_unavailable");
+						const deployedRevision = observed.deployedRevision;
+						const artifactDigest = observed.artifactDigest;
 						return {
 							target,
-							deploymentId: observed.deploymentId,
-							...(observed.deployedRevision ? { deployedRevision: observed.deployedRevision } : {}),
-							...(observed.artifactDigest ? { artifactDigest: observed.artifactDigest } : {}),
+							deploymentId,
+							...(deployedRevision ? { deployedRevision } : {}),
+							...(artifactDigest ? { artifactDigest } : {}),
 						};
 					},
 				}

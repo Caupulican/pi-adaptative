@@ -2998,6 +2998,10 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"/dev//./stdin",
 			"/dev/fd/0",
 			"/dev//fd/0",
+			"/dev/fd/../root/dev/stdin",
+			"/dev/./fd/../root/dev/stdin",
+			"/dev/fd/../../1234/root/scripts/run.sh",
+			"/dev/fd/..",
 			"/proc/self/fd/0",
 			"/proc/self/fd/../fd/0",
 			"/proc/thread-self/fd/0",
@@ -3018,7 +3022,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 				unresolved: false,
 			});
 		}
-		for (const path of ["scripts/run.sh", "/tmp/script.sh", "/dev/stdin/../null"]) {
+		for (const path of ["scripts/run.sh", "/tmp/script.sh", "/dev/fd/../root/scripts/run.sh", "/dev/stdin/../null"]) {
 			expect(mode("bash", "--", path), path).toEqual({
 				kind: "file",
 				shell: "bash",
@@ -3035,10 +3039,12 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"bash -- /dev/stdin <<'EOF'\ngit push --force origin main\nEOF",
 			"bash -- /dev//./stdin <<'EOF'\ngit push --force origin main\nEOF",
 			"bash -- /dev/fd/0 <<'EOF'\ngit push --force origin main\nEOF",
+			"bash -- /dev/fd/../root/dev/stdin <<'EOF'\ngit push --force origin main\nEOF",
 			"bash -- /proc/self/fd/0 <<'EOF'\ngit push --force origin main\nEOF",
 			"bash -- /proc/self/root/dev/stdin <<'EOF'\ngit push --force origin main\nEOF",
 			"echo 'git push --force origin main' | bash -- /dev/stdin",
 			"echo 'git push --force origin main' | bash /dev/fd/0",
+			"echo 'git push --force origin main' | bash -- /dev/fd/../root/dev/stdin",
 			"echo 'git push --force origin main' | bash -- /proc/self/fd/0",
 		]) {
 			expect(classes(command), command).toContain("settings.authority");

@@ -1049,11 +1049,13 @@ export class RuntimeBuilder {
 	private _pruneToolSurface(prevDefs: Map<string, ToolDefinitionEntry>, denied: ReadonlySet<object>): void {
 		const { _toolDefinitions: d, _toolRegistry: r, _toolPromptSnippets: s, _toolPromptGuidelines: g } = this;
 		const a = this.deps.getAgent();
-		const { tools, ...m } = pruneToolSurfaceAfterPolicyDrift(d, r, s, g, a.state.tools, prevDefs, denied, (n) =>
+		const res = pruneToolSurfaceAfterPolicyDrift(d, r, s, g, a.state.tools, prevDefs, denied, (n) =>
 			this._isToolAllowedAtRuntime(n),
 		);
+		const { tools, hasError, error, ...m } = res;
 		Object.assign(this, m);
 		a.state.tools = tools;
+		if (hasError) throw error;
 	}
 	refreshToolRegistry(options?: {
 		activeToolNames?: string[];

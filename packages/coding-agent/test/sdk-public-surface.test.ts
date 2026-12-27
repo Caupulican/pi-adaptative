@@ -7,6 +7,7 @@ import { getApiProvider } from "@caupulican/pi-ai/api-registry";
 import { getOAuthProvider } from "@caupulican/pi-ai/oauth";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { createSessionProjectRules } from "../src/core/agent-session-composition.ts";
+import { dropDriftedContextFiles, selectAdmittedAgentsFile } from "../src/core/context-file-discovery.ts";
 import {
 	encodeWorkerExtensionToolGrants,
 	PI_WORKER_EXTENSION_TOOLS_ENV,
@@ -8999,10 +9000,17 @@ export default function (pi) {
 			expect(txSession.getToolDefinition("r30_tx_orig")?.label).toBe("Orig");
 			// Codex #4 (R33): consecutive allow -> owner-denied-read-only -> deny policy switches prune read and ext tools without unbounded recursion.
 			let rebuildCalls = 0;
+			let inSwitch = false;
 			const seqSpy = vi.spyOn(spyBuilder, "rebuildSystemPrompt").mockImplementation((toolNames) => {
+				if (inSwitch) return origRebuild(toolNames);
 				rebuildCalls += 1;
-				if (rebuildCalls === 1) txSm.setRuntimeResourceProfiles(["owner-denied-read-only"]);
-				else if (rebuildCalls === 2) txSm.setRuntimeResourceProfiles(["deny"]);
+				inSwitch = true;
+				try {
+					if (rebuildCalls === 1) txSm.setRuntimeResourceProfiles(["owner-denied-read-only"]);
+					else if (rebuildCalls === 2) txSm.setRuntimeResourceProfiles(["deny"]);
+				} finally {
+					inSwitch = false;
+				}
 				return origRebuild(toolNames);
 			});
 			expect(() =>
@@ -9281,7 +9289,7 @@ export default function (pi) {
 						tools: { allow: ["read", "r34rb_b"] },
 					},
 					"revoke-read": {
-						extensions: { allow: ["r34rb-b.ts"], block: ["tps"] },
+						extensions: { allow: ["r34rb-b.ts", "r34rb-bad.ts"], block: ["tps"] },
 						tools: { allow: ["r34rb_b"] },
 					},
 				},
@@ -9331,6 +9339,58 @@ export default function (pi) {
 		} finally {
 			rbState.throwGetter = false;
 			await rbSession.disposeAndWait();
+		}
+
+		// Codex #5 (R35): revocation + over-budget block pattern fails closed (prunes read) while rethrowing the error.
+		const obRoot = makeTempDir("pi-sdk-r35-ob-");
+		const obCwd = join(obRoot, "project");
+		const obAgentDir = join(obRoot, "agent");
+		mkdirSync(obCwd, { recursive: true });
+		mkdirSync(obAgentDir, { recursive: true });
+		writeFileSync(
+			join(obAgentDir, "settings.json"),
+			JSON.stringify({
+				resourceProfiles: {
+					"allow-all": { tools: { allow: ["*"] } },
+					"over-budget": { tools: { allow: ["*"], block: ["read", "{1..20000}"] } },
+				},
+				activeResourceProfiles: ["allow-all"],
+			}),
+		);
+		const obSm = SettingsManager.create(obCwd, obAgentDir, { projectTrusted: true });
+		const obLoader = new DefaultResourceLoader({
+			cwd: obCwd,
+			agentDir: obAgentDir,
+			settingsManager: obSm,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await obLoader.reload();
+		const obAuth = AuthStorage.inMemory();
+		const { session: obSession } = await createAgentSession({
+			cwd: obCwd,
+			agentDir: obAgentDir,
+			settingsManager: obSm,
+			resourceLoader: obLoader,
+			authStorage: obAuth,
+			modelRegistry: ModelRegistry.inMemory(obAuth),
+			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(obAgentDir), obCwd),
+			executionLoopMode: "legacy_goal",
+			systemOneEnabled: false,
+		});
+		try {
+			expect(obSession.getAllTools().map((t) => t.name)).toContain("read");
+			expect(obSession.getToolDefinition("read")).toBeDefined();
+			obSm.setRuntimeResourceProfiles(["over-budget"]);
+			await expect(obSession.reload()).rejects.toThrow(/exceeded/i);
+			expect(obSession.getAllTools().map((t) => t.name)).not.toContain("read");
+			expect(obSession.agent.state.tools.map((t) => t.name)).not.toContain("read");
+			expect(obSession.getToolDefinition("read")).toBeUndefined();
+		} finally {
+			await obSession.disposeAndWait();
 		}
 	});
 
@@ -10381,6 +10441,142 @@ export default function (pi) {
 		await loader34gUntrusted.dispose();
 		await loader34g.dispose();
 
+		// Codex #4 (R35): global-origin block rules survive setProjectTrusted(false)->(true) and failed reload without restoring allow grants.
+		const p35b = join(root, "r35-4-block-proj");
+		const a35b = join(root, "r35-4-block-agent");
+		mkdirSync(join(p35b, ".pi"), { recursive: true });
+		mkdirSync(a35b, { recursive: true });
+		writeFileSync(
+			join(a35b, "settings.json"),
+			JSON.stringify({
+				projectContextFiles: "on-demand",
+				resourceProfiles: {
+					base: { agents: { allow: ["*"] }, tools: { allow: ["read", "bash"] } },
+				},
+				activeResourceProfiles: ["base", "ops"],
+			}),
+		);
+		writeFileSync(join(p35b, ".pi", "settings.json"), JSON.stringify({ activeResourceProfiles: ["base", "ops"] }));
+		writeFileSync(
+			join(a35b, "AGENTS.md"),
+			`<resource-profile name="ops">{"tools":{"allow":["write"],"block":["bash"]}}</resource-profile>\n`,
+		);
+		let failReload35b = false;
+		const sm35b = SettingsManager.create(p35b, a35b, { projectTrusted: true });
+		const loader35b = new DefaultResourceLoader({
+			cwd: p35b,
+			agentDir: a35b,
+			settingsManager: sm35b,
+			noExtensions: true,
+			noSkills: true,
+			noThemes: true,
+			agentsFilesOverride: (files) => {
+				if (failReload35b) throw new Error("r35-4 reload boom");
+				return files;
+			},
+		});
+		await loader35b.reload();
+		const auth35b = AuthStorage.inMemory();
+		const { session: session35b } = await createAgentSession({
+			cwd: p35b,
+			agentDir: a35b,
+			settingsManager: sm35b,
+			resourceLoader: loader35b,
+			authStorage: auth35b,
+			modelRegistry: ModelRegistry.inMemory(auth35b),
+			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(a35b), p35b),
+			executionLoopMode: "legacy_goal",
+			systemOneEnabled: false,
+		});
+		try {
+			expect(sm35b.getResourceProfileFilter("tools").block).toContain("bash");
+			expect(sm35b.getResourceProfileFilter("tools").allow).toContain("write");
+			sm35b.setProjectTrusted(false);
+			expect(sm35b.getResourceProfileFilter("tools").block).toContain("bash");
+			sm35b.setProjectTrusted(true);
+			expect(sm35b.getResourceProfileFilter("tools").block).toContain("bash");
+			expect(sm35b.getResourceProfileFilter("tools").allow).not.toContain("write");
+			failReload35b = true;
+			await expect(session35b.reload()).rejects.toThrow(/r35-4 reload boom/i);
+			expect(sm35b.getResourceProfileFilter("tools").block).toContain("bash");
+			expect(sm35b.getResourceProfileFilter("tools").allow).not.toContain("write");
+		} finally {
+			await session35b.disposeAndWait();
+		}
+
+		// Codex #3 (R35): agentDir/AGENTS.md symlinked to agentDir/CLAUDE.md preserves CLAUDE.md block when project disables only AGENTS.md, and handles per-spelling drift.
+		const p35a = join(root, "r35-3-alias-proj");
+		const a35a = join(root, "r35-3-alias-agent");
+		mkdirSync(join(p35a, ".pi"), { recursive: true });
+		mkdirSync(a35a, { recursive: true });
+		const claude35a = join(a35a, "CLAUDE.md");
+		const agentsLink35a = join(a35a, "AGENTS.md");
+		writeFileSync(claude35a, `<resource-profile name="ops">{"tools":{"block":["bash"]}}</resource-profile>\n`);
+		let linked35a = false;
+		try {
+			symlinkSync(claude35a, agentsLink35a);
+			linked35a = true;
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException | undefined)?.code;
+			if (code !== "EPERM" && code !== "EACCES") throw err;
+		}
+		if (linked35a) {
+			writeFileSync(
+				join(a35a, "settings.json"),
+				JSON.stringify({
+					projectContextFiles: "on-demand",
+					resourceProfiles: {
+						base: { agents: { allow: ["*"] }, tools: { allow: ["read", "bash"] } },
+					},
+					activeResourceProfiles: ["base", "ops"],
+				}),
+			);
+			writeFileSync(
+				join(p35a, ".pi", "settings.json"),
+				JSON.stringify({
+					resourceProfiles: {
+						base: { agents: { allow: ["*"], block: ["AGENTS.md"] }, tools: { allow: ["read", "bash"] } },
+					},
+				}),
+			);
+			const sm35a = SettingsManager.create(p35a, a35a, { projectTrusted: true });
+			const loader35a = new DefaultResourceLoader({
+				cwd: p35a,
+				agentDir: a35a,
+				settingsManager: sm35a,
+				noExtensions: true,
+				noSkills: true,
+				noThemes: true,
+			});
+			await loader35a.reload();
+			expect(sm35a.getResourceProfileFilter("tools").block).toContain("bash");
+			const admitted35a = loader35a.getAgentsFiles().agentsFiles.map((f) => f.path);
+			expect(admitted35a).toContain(claude35a);
+			expect(admitted35a).not.toContain(agentsLink35a);
+			// Partial drift drops only the drifted AGENTS.md spelling and preserves CLAUDE.md.
+			const aliasSample = {
+				path: agentsLink35a,
+				rawContent: "",
+				canonicalPath: claude35a,
+				isGlobal: true,
+				aliases: [{ path: claude35a, isGlobal: true }],
+			};
+			expect(selectAdmittedAgentsFile(aliasSample, (p) => p !== agentsLink35a)).toEqual({
+				path: claude35a,
+				isGlobal: true,
+			});
+			const partialDrift = dropDriftedContextFiles([aliasSample], (p) =>
+				p === agentsLink35a ? join(a35a, "other.md") : claude35a,
+			);
+			expect(partialDrift.stable.map((f) => f.path)).toEqual([claude35a]);
+			expect(partialDrift.stable[0]?.aliases).toBeUndefined();
+			expect(partialDrift.dropped.map((f) => f.path)).toEqual([agentsLink35a]);
+			const fullDrift = dropDriftedContextFiles([aliasSample], () => join(a35a, "other.md"));
+			expect(fullDrift.stable).toEqual([]);
+			expect(fullDrift.dropped).toHaveLength(1);
+			await loader35a.dispose();
+		}
+
 		// Codex #3B (R33): actual session.reload() where old extension's session_shutdown retargets contributing AGENTS.md symlink.
 		const s3bProj = join(root, "r33-3b-proj");
 		const s3bAgent = join(root, "r33-3b-agent");
@@ -10660,6 +10856,35 @@ export default function (pi) {
 			expect(matchesResourceProfilePattern(tool65B, [join(literalBraceDir, "{linkA,linkB}", "**")], root)).toBe(
 				true,
 			);
+
+			// Codex #6 (R35): unclosed "[" in an earlier segment (tools[/) must not swallow later expandable braces or go quadratic on repeated "[[[".
+			const openBracketDir = join(root, "tools[");
+			const openBracketLinkA = join(openBracketDir, "linkA");
+			const openBracketLinkB = join(openBracketDir, "linkB");
+			mkdirSync(openBracketDir, { recursive: true });
+			symlinkSync(realDirA, openBracketLinkA, "dir");
+			symlinkSync(realDirB, openBracketLinkB, "dir");
+			const tool1A = join(realDirA, "tool1.ts");
+			const tool2B = join(realDirB, "tool2.ts");
+			const tool3A = join(realDirA, "tool3.ts");
+			writeFileSync(tool1A, "export default function () {}");
+			writeFileSync(tool2B, "export default function () {}");
+			writeFileSync(tool3A, "export default function () {}");
+			expect(matchesResourceProfilePattern(tool1A, ["tools[/{linkA,linkB}/tool[12].ts"], root)).toBe(true);
+			expect(matchesResourceProfilePattern(tool2B, ["tools[/{linkA,linkB}/tool[12].ts"], root)).toBe(true);
+			expect(matchesResourceProfilePattern(tool3A, ["tools[/{linkA,linkB}/tool[12].ts"], root)).toBe(false);
+			expect(
+				matchesResourceProfilePattern(tool1A, [join(openBracketDir, "{linkA,linkB}", "tool[12].ts")], root),
+			).toBe(true);
+			expect(
+				matchesResourceProfilePattern(tool2B, [join(openBracketDir, "{linkA,linkB}", "tool[12].ts")], root),
+			).toBe(true);
+			expect(
+				matchesResourceProfilePattern(tool3A, [join(openBracketDir, "{linkA,linkB}", "tool[12].ts")], root),
+			).toBe(false);
+			const manyOpen = "[".repeat(4000);
+			expect(matchesResourceProfilePattern(tool1A, [`${manyOpen}/{linkA,linkB}/tool[12].ts`], root)).toBe(false);
+			expect(matchesResourceProfilePattern(tool1A, [`${manyOpen}no-slash`], root)).toBe(false);
 		}
 		expect(() =>
 			matchesResourceProfilePattern(join(root, "dir1", "tool1.ts"), ["dir{1..200}/tool{1..200}.ts"], root),

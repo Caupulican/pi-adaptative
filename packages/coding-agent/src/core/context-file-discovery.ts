@@ -27,6 +27,54 @@ export interface RawContextFile {
 	rawContent: string;
 	canonicalPath: string;
 	isGlobal: boolean;
+	aliases?: Array<{ path: string; isGlobal: boolean }>;
+}
+
+/** Return the primary path spelling followed by any deduplicated alias spellings for the same canonical file. */
+export function contextFileSpellings(file: RawContextFile): Array<{ path: string; isGlobal: boolean }> {
+	const primary = { path: file.path, isGlobal: file.isGlobal };
+	return file.aliases?.length ? [primary, ...file.aliases] : [primary];
+}
+
+/**
+ * Partition context files into surviving and drifted spellings against each file's read-time canonical path.
+ * If only some spellings of a canonical file drifted, surviving spellings remain in `stable` with their own flags.
+ */
+export function dropDriftedContextFiles(
+	files: readonly RawContextFile[],
+	resolveCanonical: (filePath: string) => string,
+): { stable: RawContextFile[]; dropped: RawContextFile[] } {
+	const stable: RawContextFile[] = [];
+	const dropped: RawContextFile[] = [];
+	for (const file of files) {
+		const kept: Array<{ path: string; isGlobal: boolean }> = [];
+		const drifted: Array<{ path: string; isGlobal: boolean }> = [];
+		for (const spelling of contextFileSpellings(file)) {
+			(resolveCanonical(spelling.path) === file.canonicalPath ? kept : drifted).push(spelling);
+		}
+		if (drifted.length === 0) {
+			stable.push(file);
+			continue;
+		}
+		if (kept.length > 0) {
+			const [head, ...rest] = kept;
+			stable.push({ ...file, path: head.path, isGlobal: head.isGlobal, aliases: rest.length ? rest : undefined });
+		}
+		const [head, ...rest] = drifted;
+		dropped.push({ ...file, path: head.path, isGlobal: head.isGlobal, aliases: rest.length ? rest : undefined });
+	}
+	return { stable, dropped };
+}
+
+/** Return the first admitted path spelling for a context file, preserving that spelling's `isGlobal` flag. */
+export function selectAdmittedAgentsFile(
+	file: RawContextFile,
+	isAllowed: (filePath: string) => boolean,
+): { path: string; isGlobal: boolean } | undefined {
+	for (const spelling of contextFileSpellings(file)) {
+		if (isAllowed(spelling.path)) return spelling;
+	}
+	return undefined;
 }
 
 export function resolvePromptInput(
@@ -127,7 +175,8 @@ export function loadRawProjectContextFiles(options: {
 	const normalizeKey = (value: string) => normalizeBoundaryPath(value, platform);
 	const allowProject = options.includeProject === true && options.projectTrusted !== false;
 	const projectRoots = allowProject ? [] : collectProjectInstructionRoots(resolvedCwd);
-	const seen = new Set<string>();
+	const primaryPathByKey = new Map<string, string>();
+	const aliasesByKey = new Map<string, Array<{ path: string; isGlobal: boolean }>>();
 	const readNew = (dir: string, blockProjectTargets = false) =>
 		loadRawContextFilesFromDir(dir, {
 			agentDir: resolvedAgentDir,
@@ -147,8 +196,25 @@ export function loadRawProjectContextFiles(options: {
 					return false;
 				}
 				const key = normalizeKey(canonicalPath);
-				if (seen.has(key)) return false;
-				seen.add(key);
+				const normPath = normalizeKey(filePath);
+				const primary = primaryPathByKey.get(key);
+				if (primary !== undefined) {
+					if (primary !== normPath) {
+						let aliases = aliasesByKey.get(key);
+						if (!aliases) {
+							aliases = [];
+							aliasesByKey.set(key, aliases);
+						}
+						if (!aliases.some((a) => normalizeKey(a.path) === normPath)) {
+							aliases.push({
+								path: filePath,
+								isGlobal: isGlobalAgentsFile(filePath, resolvedAgentDir, platform, canonicalPath),
+							});
+						}
+					}
+					return false;
+				}
+				primaryPathByKey.set(key, normPath);
 				return true;
 			},
 		});
@@ -165,6 +231,10 @@ export function loadRawProjectContextFiles(options: {
 			currentDir = parentDir;
 		}
 		contextFiles.push(...ancestorContextFiles);
+	}
+	for (const file of contextFiles) {
+		const aliases = aliasesByKey.get(normalizeKey(file.canonicalPath));
+		if (aliases?.length) file.aliases = aliases;
 	}
 	return contextFiles;
 }
@@ -201,9 +271,14 @@ export function collectAgentsEmbeddedProfiles(
 		typeof admission === "function" ? { isGlobal: (f: RawContextFile) => f.isGlobal && admission(f) } : admission;
 	const gNames = opts?.globalNames ? (opts.globalNames.length ? [...opts.globalNames] : undefined) : names;
 	for (const file of files) {
-		const isGlobal = opts?.isGlobal ? opts.isGlobal(file) : file.isGlobal;
-		const isTrust = opts?.isTrust ? opts.isTrust(file) : file.isGlobal && !isGlobal;
-		const isProject = opts?.isProject ? opts.isProject(file) : !file.isGlobal;
+		const spellings = contextFileSpellings(file);
+		const evalPred = (pred: AgentsPred | undefined, s: { path: string; isGlobal: boolean }, fallback: boolean) =>
+			pred ? pred({ ...file, path: s.path, isGlobal: s.isGlobal, aliases: undefined }) : fallback;
+		const isGlobal = spellings.some((s) => evalPred(opts?.isGlobal, s, s.isGlobal));
+		const isTrust = spellings.some((s) =>
+			evalPred(opts?.isTrust, s, s.isGlobal && !evalPred(opts?.isGlobal, s, s.isGlobal)),
+		);
+		const isProject = spellings.some((s) => evalPred(opts?.isProject, s, !s.isGlobal));
 		try {
 			if (isGlobal) collectResourceProfileBlocks(file.rawContent, gNames, agentEmbeddedProfiles);
 			if (isTrust) collectResourceProfileBlocks(file.rawContent, names, projectTrustAgentEmbeddedProfiles);
