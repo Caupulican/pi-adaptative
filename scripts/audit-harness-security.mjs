@@ -747,24 +747,346 @@ function matchShellReceiverAt(command, start, limit = command.length) {
 	return -1;
 }
 
-function scanPipeProducer(command, segStart, segMasked, pipeIdx, isPipeStderr, limit, matches) {
-	const curlMatch = PRODUCER_CURL_RE.exec(segMasked);
-	let label = null;
-	let matchIndex = -1;
-	if (curlMatch) {
-		label = "pipe-to-shell";
-		matchIndex = curlMatch.index;
-	} else {
-		const b64Match = PRODUCER_BASE64_RE.exec(segMasked);
-		if (b64Match && BASE64_DECODE_FLAG_RE.test(segMasked.slice(b64Match.index + b64Match[0].length))) {
-			label = "encoded-exec";
-			matchIndex = b64Match.index;
+const PRODUCER_CURL_CMD_RE = /^(?:curl|wget)(?:\.exe)?$/i;
+const PRODUCER_BASE64_CMD_RE = /^base64(?:\.exe)?$/i;
+const BASE64_DECODE_WORD_RE = /^(?:-[A-Za-z]*d[A-Za-z]*|--decode)$/i;
+const OUTPUT_CMD_NAME_RE = /^(?:echo|printf)$/i;
+const PRODUCER_WS_RE = /[ \t\r\n\f\v\u00a0]/;
+const PRODUCER_REDIR_OP_RE = /^(?:\d*|&)(?:<<<?|<<-?|>>?\|?|<>&?|<|>&?)/;
+
+function tokenizeProducerSegment(rawSeg, segStart, insideDouble = false) {
+	const words = [];
+	const len = rawSeg.length;
+	let i = 0;
+	let nextIsRedir = false;
+	const consumeSubst = (openIdx, openLen, isBacktick) => {
+		const bodyStart = openIdx + openLen;
+		const closeIdx = findSubstClose(rawSeg, bodyStart, len, isBacktick);
+		return { body: rawSeg.slice(bodyStart, closeIdx), bodyStart, end: closeIdx < len ? closeIdx + 1 : len };
+	};
+	while (i < len) {
+		const cont = skipLineContinuation(rawSeg, i, len);
+		if (cont !== i) {
+			i = cont;
+			continue;
+		}
+		const ch = rawSeg[i];
+		if (PRODUCER_WS_RE.test(ch)) {
+			i++;
+			continue;
+		}
+		if (ch === "#") {
+			const nl = findNewlineBounded(rawSeg, i + 1, len);
+			i = nl === -1 ? len : nl + 1;
+			continue;
+		}
+		if (ch === "(" || ch === ")") {
+			i++;
+			continue;
+		}
+		const redirStart = PRODUCER_REDIR_OP_RE.exec(rawSeg.slice(i));
+		if (redirStart && (ch === "<" || ch === ">" || (ch === "&" && rawSeg[i + 1] === ">"))) {
+			i += redirStart[0].length;
+			nextIsRedir = true;
+			continue;
+		}
+		const wordStart = i;
+		let text = "";
+		let hasQuote = false;
+		let hasSubst = false;
+		let substs = null;
+		let wordEndedByRedir = false;
+		let consumedAsFdPrefix = false;
+		while (i < len) {
+			const cCont = skipLineContinuation(rawSeg, i, len);
+			if (cCont !== i) {
+				i = cCont;
+				continue;
+			}
+			const c = rawSeg[i];
+			if (PRODUCER_WS_RE.test(c) || c === "(" || c === ")") break;
+			if (c === "<" || c === ">" || (c === "&" && rawSeg[i + 1] === ">")) {
+				if (c !== "&" && !hasQuote && (text === "" || text === "&" || /^\d+$/.test(text))) {
+					const op = PRODUCER_REDIR_OP_RE.exec(rawSeg.slice(i));
+					if (op) {
+						i += op[0].length;
+						nextIsRedir = true;
+						wordEndedByRedir = true;
+						consumedAsFdPrefix = true;
+						break;
+					}
+				} else {
+					wordEndedByRedir = true;
+					break;
+				}
+			}
+			const tryPushSubst = (ch) => {
+				if (ch === "`") {
+					hasSubst = true;
+					const s = consumeSubst(i, 1, true);
+					(substs ??= []).push({ text: s.body, start: segStart + s.bodyStart });
+					i = s.end;
+					return true;
+				}
+				if (ch === "$" && i + 1 < len && rawSeg[i + 1] === "(") {
+					hasSubst = true;
+					const s = consumeSubst(i, 2, false);
+					(substs ??= []).push({ text: s.body, start: segStart + s.bodyStart });
+					i = s.end;
+					return true;
+				}
+				return false;
+			};
+			if (c === "'") {
+				hasQuote = true;
+				i++;
+				while (i < len && rawSeg[i] !== "'") text += rawSeg[i++];
+				if (i < len) i++;
+				continue;
+			}
+			const isEscapedDoubleOpen = insideDouble && c === "\\" && i + 1 < len && rawSeg[i + 1] === '"';
+			if ((!insideDouble && c === '"') || isEscapedDoubleOpen) {
+				hasQuote = true;
+				i += isEscapedDoubleOpen ? 2 : 1;
+				while (i < len) {
+					const qCont = skipLineContinuation(rawSeg, i, len);
+					if (qCont !== i) {
+						i = qCont;
+						continue;
+					}
+					const qc = rawSeg[i];
+					if (insideDouble && qc === "\\" && i + 1 < len && rawSeg[i + 1] === '"') {
+						i += 2;
+						break;
+					}
+					if (!insideDouble && qc === '"') {
+						i++;
+						break;
+					}
+					if (tryPushSubst(qc)) continue;
+					if (qc === "\\" && i + 1 < len && '"\\$`'.includes(rawSeg[i + 1])) {
+						text += rawSeg[i + 1];
+						i += 2;
+						continue;
+					}
+					text += qc;
+					i++;
+				}
+				continue;
+			}
+			if (tryPushSubst(c)) continue;
+			if (c === "\\" && i + 1 < len) {
+				text += rawSeg[i + 1];
+				i += 2;
+				continue;
+			}
+			text += c;
+			i++;
+		}
+		if (consumedAsFdPrefix) continue;
+		if (text.length > 0 || hasQuote || hasSubst) {
+			words.push({
+				text,
+				start: segStart + wordStart,
+				end: segStart + i,
+				isRedirTarget: nextIsRedir,
+				hasSubst,
+				substs,
+			});
+			nextIsRedir = false;
+			if (wordEndedByRedir) {
+				const op = PRODUCER_REDIR_OP_RE.exec(rawSeg.slice(i));
+				if (op) {
+					i += op[0].length;
+					nextIsRedir = true;
+				}
+			}
 		}
 	}
-	if (!label) return;
+	return words;
+}
+
+function classifyProducerWords(words, depth = 0) {
+	let idx = 0;
+	let activeWrapper = null;
+	let wrapperOptionsDone = false;
+	while (idx < words.length) {
+		const w = words[idx];
+		if (w.isRedirTarget) {
+			idx++;
+			continue;
+		}
+		const t = w.text;
+		if (activeWrapper === "command" && !wrapperOptionsDone) {
+			if (t === "--") {
+				wrapperOptionsDone = true;
+				idx++;
+				continue;
+			}
+			if (/^-[pVv]+$/.test(t)) {
+				if (/[vV]/.test(t)) return null;
+				idx++;
+				continue;
+			}
+		} else if (activeWrapper === "env" && !wrapperOptionsDone) {
+			if (t === "--") {
+				wrapperOptionsDone = true;
+				idx++;
+				continue;
+			}
+			if (t === "-u" || t === "--unset" || t === "-C" || t === "--chdir") {
+				idx += 2;
+				continue;
+			}
+			if (
+				t === "-" ||
+				/^-[i0v]+$/.test(t) ||
+				t.startsWith("--unset=") ||
+				t.startsWith("--chdir=") ||
+				t === "--ignore-environment" ||
+				t === "--null"
+			) {
+				idx++;
+				continue;
+			}
+		} else if (activeWrapper === "exec" && !wrapperOptionsDone) {
+			if (t === "--") {
+				wrapperOptionsDone = true;
+				idx++;
+				continue;
+			}
+			if (t === "-a") {
+				idx += 2;
+				continue;
+			}
+			if (/^-[cl]+$/.test(t)) {
+				idx++;
+				continue;
+			}
+		}
+		if (ENV_ASSIGNMENT_RE.test(t) || t === "{" || t === "}" || t === "!" || t === "then" || t === "do" || t === "else" || t === "elif") {
+			if (w.hasSubst && w.substs && depth < 3) {
+				const found = classifySubstList(w.substs, depth + 1);
+				if (found) return found;
+			}
+			idx++;
+			continue;
+		}
+		const base = t.replace(/^.*[/\\]/, "").toLowerCase();
+		if (SHELL_RECEIVER_WRAPPER_RE.test(base)) {
+			activeWrapper = base;
+			wrapperOptionsDone = false;
+			idx++;
+			continue;
+		}
+		if (OUTPUT_CMD_NAME_RE.test(base)) {
+			if (depth < 3) {
+				for (let j = idx; j < words.length; j++) {
+					if (words[j].hasSubst && words[j].substs) {
+						const found = classifySubstList(words[j].substs, depth + 1);
+						if (found) return found;
+					}
+				}
+			}
+			return null;
+		}
+		if (PRODUCER_CURL_CMD_RE.test(base)) return { label: "pipe-to-shell", start: w.start };
+		if (PRODUCER_BASE64_CMD_RE.test(base)) {
+			for (let j = idx + 1; j < words.length; j++) {
+				if (words[j].isRedirTarget) continue;
+				if (words[j].text === "--") break;
+				if (BASE64_DECODE_WORD_RE.test(words[j].text)) return { label: "encoded-exec", start: w.start };
+			}
+			return null;
+		}
+		return null;
+	}
+	return null;
+}
+
+function splitSubstSegments(text, baseOffset) {
+	const segments = [];
+	const len = text.length;
+	let segStart = 0;
+	let quote = null;
+	for (let i = 0; i < len; i++) {
+		const ch = text[i];
+		if (quote === "'") {
+			if (ch === "'") quote = null;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < len) {
+			i++;
+			continue;
+		}
+		if (quote === '"') {
+			if (ch === "`") i = findSubstClose(text, i + 1, len, true);
+			else if (ch === "$" && i + 1 < len && text[i + 1] === "(") i = findSubstClose(text, i + 2, len, false);
+			else if (ch === '"') quote = null;
+			continue;
+		}
+		if (ch === "#" && (i === segStart || /[ \t\r\n;|&()]/.test(text[i - 1]))) {
+			const nl = findNewlineBounded(text, i + 1, len);
+			if (nl === -1) break;
+			if (nl > segStart) segments.push({ text: text.slice(segStart, nl), start: baseOffset + segStart });
+			i = nl;
+			segStart = nl + 1;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			continue;
+		}
+		if (ch === "`") {
+			i = findSubstClose(text, i + 1, len, true);
+			continue;
+		}
+		if (ch === "$" && i + 1 < len && text[i + 1] === "(") {
+			i = findSubstClose(text, i + 2, len, false);
+			continue;
+		}
+		const next = i + 1 < len ? text[i + 1] : "";
+		const isDoubleSep = (ch === "&" && next === "&") || (ch === "|" && next === "|") || (ch === "|" && next === "&");
+		const isSingleBg = ch === "&" && next !== "&" && next !== ">" && text[i - 1] !== ">" && text[i - 1] !== "<";
+		if (ch === ";" || ch === "\n" || ch === "\r" || ch === "|" || isDoubleSep || isSingleBg) {
+			if (i > segStart) segments.push({ text: text.slice(segStart, i), start: baseOffset + segStart });
+			if (isDoubleSep) i++;
+			segStart = i + 1;
+		}
+	}
+	if (segStart < len) segments.push({ text: text.slice(segStart), start: baseOffset + segStart });
+	return segments;
+}
+
+function classifySubstList(substs, depth) {
+	for (const s of substs) {
+		for (const seg of splitSubstSegments(s.text, s.start)) {
+			const hit = classifyProducerWords(tokenizeProducerSegment(seg.text, seg.start, false), depth);
+			if (hit) return hit;
+		}
+	}
+	return null;
+}
+
+function scanPipeProducer(command, segStart, segMasked, pipeIdx, isPipeStderr, limit, matches, insideDouble = false) {
+	const rawSeg = command.slice(segStart, pipeIdx);
+	const words = tokenizeProducerSegment(rawSeg, segStart, insideDouble);
+	let hit = classifyProducerWords(words);
+	if (!hit && words.some((w) => w.hasSubst)) {
+		const curlMatch = PRODUCER_CURL_RE.exec(segMasked);
+		if (curlMatch) {
+			hit = { label: "pipe-to-shell", start: segStart + curlMatch.index };
+		} else {
+			const b64Match = PRODUCER_BASE64_RE.exec(segMasked);
+			if (b64Match && BASE64_DECODE_FLAG_RE.test(segMasked.slice(b64Match.index + b64Match[0].length))) {
+				hit = { label: "encoded-exec", start: segStart + b64Match.index };
+			}
+		}
+	}
+	if (!hit) return;
 	const receiverEnd = matchShellReceiverAt(command, pipeIdx + (isPipeStderr ? 2 : 1), limit);
 	if (receiverEnd !== -1) {
-		matches.push({ label, start: segStart + matchIndex, end: receiverEnd });
+		matches.push({ label: hit.label, start: hit.start, end: receiverEnd });
 	}
 }
 
@@ -1017,7 +1339,7 @@ function findSuspiciousScriptMatches(command) {
 			}
 
 			if (isPipe) {
-				scanPipeProducer(command, segStart, segMasked, i, isPipeStderr, end, matches);
+				scanPipeProducer(command, segStart, segMasked, i, isPipeStderr, end, matches, insideDouble);
 			}
 			if (isPipeStderr || isLogicalOr || isLogicalAnd) {
 				outMasked += "  ";

@@ -142,15 +142,12 @@ const assertWorkerAgentMailboxBounds = createReplaySafeMailboxBounder(
 	MAX_MAILBOX_REPLAY_RECEIPTS,
 	MAX_MAILBOX_BYTES,
 );
-
 export type WorkerAgentMessageKind = "steer" | "follow_up";
-
 /** Envelopes bind progressively newer intent fields; `k` retains the first delivery mode. */
 export interface WorkerAgentMessageEnvelope {
 	readonly v: 1 | 2 | 3;
 	readonly k: WorkerAgentMessageKind;
 }
-
 /** Correlation of a new task on an existing specialist (ids only; omitted fields are never inherited). */
 export interface WorkerAgentNewTaskCorrelation {
 	objectiveRouteOrigin?: ObjectiveRouteOrigin;
@@ -164,12 +161,10 @@ export interface WorkerAgentNewTaskCorrelation {
 	/** Runtime narrowing of the specialist's admitted resources for this turn. */
 	resourcePointerIds?: readonly string[];
 }
-
 export type WorkerAgentTaskMetadata =
 	| { kind: "agent_turn"; dependsOnTaskIds?: readonly string[]; newTask?: WorkerAgentNewTaskCorrelation }
 	| { kind: "terminal_handoff"; sourceAttemptId: string }
 	| { kind: "host_event"; binding: HostEventDeliveryBinding };
-
 export interface WorkerAgentMessage extends ControlIntent {
 	/** Host-owned lineage captured at acceptance; excluded from replay intent and never recaptured. */
 	receiptOrigin?: WorkerReceiptOrigin;
@@ -188,10 +183,8 @@ export interface WorkerAgentMessage extends ControlIntent {
 	failedAt?: string;
 	failureReason?: string;
 }
-
 /** Which open obligation an expiry settled; see {@link WorkerAgentMailbox.expireOpenObligations}. */
 export type ExpiredWorkerObligationState = "undelivered" | "awaiting_reply" | "unconfirmed_reply";
-
 /** Bounded, attributed evidence of one obligation settled as expired. */
 export interface ExpiredWorkerObligation {
 	messageId: string;
@@ -203,9 +196,7 @@ export interface ExpiredWorkerObligation {
 	/** The reply text of an unconfirmed reply: the rollback removes its only other copy. */
 	replyHead?: string;
 }
-
 const EXPIRED_OBLIGATION_CONTENT_HEAD_CHARS = 160;
-
 /** Bounded, attributed evidence of one message about to be settled as failed; never its full content. */
 export function obligationEvidence(
 	message: WorkerAgentMessage,
@@ -224,13 +215,11 @@ export function obligationEvidence(
 			: {}),
 	};
 }
-
 export interface WorkerReplyReceipt {
 	replyMessageId: string;
 	requestSenderId: string;
 	contentDigest: string;
 }
-
 export interface WorkerAgentMailboxState {
 	version: 1;
 	parentSessionId: string;
@@ -239,15 +228,12 @@ export interface WorkerAgentMailboxState {
 	replyAcknowledgements: WorkerReplyAcknowledgement[];
 	replayReceipts: WorkerMailboxReplayReceipt[];
 }
-
 export interface WorkerReplyAcknowledgement {
 	messageId: string;
 	acknowledgementId: string;
 	replyContent: string;
 }
-
 type WorkerReplyAcknowledgementIdentity = Pick<WorkerReplyAcknowledgement, "messageId" | "acknowledgementId">;
-
 /** A replayed control identity whose fields differ from what that identity first carried: refused, never adopted. */
 export class WorkerControlIdentityConflictError extends Error {
 	constructor(message: string) {
@@ -255,7 +241,6 @@ export class WorkerControlIdentityConflictError extends Error {
 		this.name = "WorkerControlIdentityConflictError";
 	}
 }
-
 /** A replayed control message that was dead-lettered or expired before it was ever delivered. */
 export class WorkerControlDeadLetteredError extends Error {
 	readonly failureReason: string | undefined;
@@ -267,25 +252,20 @@ export class WorkerControlDeadLetteredError extends Error {
 		this.failureReason = failureReason;
 	}
 }
-
 interface WorkerReplyReplayReceipt extends WorkerReplyReceipt {
 	kind: "reply";
 	messageId: string;
 }
-
 type WorkerMailboxReplayReceipt = WorkerControlReplayReceipt | WorkerReplyReplayReceipt;
-
 export type WorkerAgentEnqueueReceipt =
 	| { status: "retained"; messageId: string; message: WorkerAgentMessage; created: boolean }
 	| { status: "completed_replay"; messageId: string; created: false };
-
 export interface WorkerAgentMailboxOptions extends WorkerConversationRoots {
 	parentSessionId: string;
 	agentId: string;
 	projectClaim?: SpecialistContextClaim;
 	assertNewIntake?: () => void;
 }
-
 export interface WorkerAgentMailboxResourceSnapshot {
 	readonly parentSessionId: string;
 	readonly agentId: string;
@@ -294,11 +274,9 @@ export interface WorkerAgentMailboxResourceSnapshot {
 	readonly pendingMessageIds: readonly string[];
 	readonly replyAcknowledgementIds: readonly string[];
 }
-
 export interface WorkerAgentTranscriptPage extends WorkerConversationTranscriptPage {
 	agentId: string;
 }
-
 export type WorkerAgentReplyResult =
 	| { destination: "session_root"; messageId: string }
 	| {
@@ -309,13 +287,11 @@ export type WorkerAgentReplyResult =
 			record?: LaneRecord;
 			skipReason?: string;
 	  };
-
 export interface WorkerAgentControlScope {
 	callerAgentId?: string;
 	/** Set by `delegate`: returns immediately on foreground-held waits (other callers wait for release). */
 	returnWhenForegroundHeld?: boolean;
 }
-
 export interface WorkerAgentTaskStartOptions extends WorkerAgentControlScope {
 	/** Host-captured origin of a start admitted through asynchronous specialization. */
 	receiptOrigin?: WorkerReceiptOrigin;
@@ -326,25 +302,20 @@ export interface WorkerAgentTaskStartOptions extends WorkerAgentControlScope {
 	/** Declares new work with its own correlation (even `{}` binds to session scope, not the prior goal). */
 	newTask?: Omit<WorkerAgentNewTaskCorrelation, "goalId"> & { goal?: GoalState };
 }
-
 export interface WorkerAgentTranscriptOptions extends WorkerAgentControlScope {
 	cursor?: number;
 	maxMessages?: number;
 	/** Host-owned aggregate-envelope headroom; never accepted directly from a model argument. */
 	maxBytes?: number;
 }
-
 export type WorkerAgentActivity = "active" | "suspended" | "idle" | "unknown";
-
 export type WorkerAgentWaitMode = "any" | "all";
-
 export interface WorkerAgentWaitStatus {
 	agentId: string;
 	/** Task lane for the selected generation, even if its record lacks an agent binding. */
 	laneId?: string;
 	status: WorkerAgentActivity;
 }
-
 export interface WorkerAgentWaitResult {
 	statuses: WorkerAgentWaitStatus[];
 	updatedAgentIds: string[];
@@ -358,7 +329,6 @@ export interface WorkerAgentWaitResult {
 	/** Set when the owner's input ended the wait (the root caller only): how that input's admission settled. */
 	steered?: SteerDecision;
 }
-
 export interface WorkerAgentSingleWaitResult {
 	status: WorkerAgentActivity;
 	timedOut: boolean;
@@ -371,15 +341,12 @@ export interface WorkerAgentSingleWaitResult {
 	/** Set when the owner's input ended the wait (the root caller only): how that input's admission settled. */
 	steered?: SteerDecision;
 }
-
 export type WorkerAgentBroadcastTargetResult =
 	| { agentId: string; accepted: true; queued: true; replayed: boolean; messageId: string }
 	| { agentId: string; accepted: false; error: string };
-
 export interface WorkerAgentBroadcastResult {
 	results: WorkerAgentBroadcastTargetResult[];
 }
-
 /** Explicit model-facing projection. Durable resume, session, path, and resource data stay host-only. */
 /** Effective grant admitted for a worker attempt, in the terms the parent chose it with. */
 export interface WorkerGrantSummary {
@@ -388,7 +355,6 @@ export interface WorkerGrantSummary {
 	/** Budget caps the host will enforce; absent or 0 means unbounded. */
 	budget?: { maxWallClockMs?: number; maxCostUsd?: number };
 }
-
 export interface WorkerAgentView {
 	agentId: string;
 	/** Exact generation whose status this view exposes; omitted before the agent has an attempt. */
@@ -418,16 +384,13 @@ export interface WorkerAgentView {
 	createdAt: string;
 	updatedAt: string;
 }
-
 export type { WorkerAgentRetireOptions, WorkerAgentRetireResult } from "./worker-lifecycle-controls.ts";
-
 /** The task lane an agent identity currently stands for: its latest attempt. */
 export interface WorkerAgentLaneResolution {
 	modelTransfer?: ModelTransferRecord;
 	laneId: string;
 	status: AttemptStatus;
 }
-
 /** One canonical host port for model-facing logical-agent controls. */
 export interface WorkerAgentControlPort extends Partial<HostEventControlPort>, Partial<WorkerModelHandoffPort> {
 	/** Host-only evidence transport; model tools never construct a delivery binding. */
@@ -527,45 +490,38 @@ export interface WorkerAgentControlPort extends Partial<HostEventControlPort>, P
 		signal?: AbortSignal,
 	): Promise<WorkerAgentWaitResult>;
 }
-
 function assertIdentity(value: string, label: string): string {
 	const normalized = value.trim();
 	if (!normalized) throw new TypeError(`A worker ${label} is required.`);
 	if (normalized.length > 512) throw new TypeError(`Worker ${label} exceeds 512 characters.`);
 	return normalized;
 }
-
 function mailboxReplayIdentity(key: string, kind: "broadcast" | "control"): string {
 	const identity = key.trim();
 	if (!identity || identity.length > MAX_MAILBOX_IDEMPOTENCY_KEY_CHARS)
 		throw new TypeError(`Worker ${kind} idempotency key is invalid.`);
 	return identity;
 }
-
 /** Derive one target-fenced mailbox replay identity from a host-owned broadcast call identity. */
 export function workerAgentBroadcastTargetIdempotencyKey(baseIdempotencyKey: string, agentId: string): string {
 	const replayIdentity = mailboxReplayIdentity(baseIdempotencyKey, "broadcast");
 	const targetAgentId = assertIdentity(agentId, "agent id");
 	return `worker-broadcast-${domainSha256("pi-worker-broadcast-target-v1", replayIdentity, targetAgentId)}`;
 }
-
 /** Session-scoped replay identity. The coordinator fences one accepted id to exactly one target mailbox. */
 export function workerAgentMessageId(parentSessionId: string, idempotencyKey: string): string {
 	const sessionId = assertIdentity(parentSessionId, "parent session id");
 	const replayIdentity = mailboxReplayIdentity(idempotencyKey, "control");
 	return `worker-message-${domainSha256("pi-worker-agent-message-v2", sessionId, replayIdentity)}`;
 }
-
 function controlMessageId(messageId: string): string {
 	const normalized = messageId.trim();
 	if (!normalized) throw new TypeError("A worker control message id is required.");
 	return normalized;
 }
-
 function replyIntentDigest(content: string): string {
 	return attachedReplyDigest(content) ?? domainSha256("pi-worker-reply-content-v1", content);
 }
-
 /** Mark receipts of messages dead-lettered while undelivered; delivered messages keep their receipt. */
 function failUndeliveredControlReceipts(
 	receipts: readonly WorkerMailboxReplayReceipt[],
@@ -578,7 +534,6 @@ function failUndeliveredControlReceipts(
 			: receipt,
 	);
 }
-
 function controlReplayReceiptFor(
 	receipts: readonly WorkerMailboxReplayReceipt[],
 	messageId: string,
@@ -587,7 +542,6 @@ function controlReplayReceiptFor(
 		(receipt): receipt is WorkerControlReplayReceipt => receipt.kind === "control" && receipt.messageId === messageId,
 	);
 }
-
 function replyReplayReceiptFor(
 	receipts: readonly WorkerMailboxReplayReceipt[],
 	messageId: string,
@@ -596,7 +550,6 @@ function replyReplayReceiptFor(
 		(receipt): receipt is WorkerReplyReplayReceipt => receipt.kind === "reply" && receipt.messageId === messageId,
 	);
 }
-
 function parseReplyReceiptFields(receipt: Record<string, unknown>, label: string): WorkerReplyReceipt {
 	if (
 		typeof receipt.replyMessageId !== "string" ||
@@ -615,7 +568,6 @@ function parseReplyReceiptFields(receipt: Record<string, unknown>, label: string
 		contentDigest: receipt.contentDigest,
 	};
 }
-
 function parseState(candidate: unknown, parentSessionId: string, agentId: string): WorkerAgentMailboxState {
 	if (!isRecordObject(candidate)) {
 		throw new Error("Worker agent mailbox is invalid.");
@@ -733,7 +685,6 @@ function parseState(candidate: unknown, parentSessionId: string, agentId: string
 		);
 		const repliedAt = readMailboxTransition(message.repliedAt, "Worker agent mailbox message reply");
 		const failedAt = readMailboxTransition(message.failedAt, "Worker agent mailbox message failure", createdAt);
-
 		if (repliedAt !== undefined && deliveredAt === undefined) {
 			throw new Error("Worker agent mailbox message reply timestamp has no delivery timestamp.");
 		}
@@ -743,7 +694,6 @@ function parseState(candidate: unknown, parentSessionId: string, agentId: string
 		if (repliedAt !== undefined && message.expectReply !== true) {
 			throw new Error("Worker agent mailbox replied message did not expect a reply.");
 		}
-
 		// A message fails while undelivered, or after delivery only when its awaited reply was abandoned.
 		if (
 			(failedAt === undefined) !== (message.failureReason === undefined) ||
@@ -888,7 +838,6 @@ function parseState(candidate: unknown, parentSessionId: string, agentId: string
 	}
 	return { version: 1, parentSessionId, agentId, messages, replyAcknowledgements, replayReceipts };
 }
-
 /** Persisted correlation record: an unknown field or a malformed id is a corrupt mailbox, not a default. */
 function normalizeOptionalIdentity(value: unknown, label: string): string | undefined {
 	if (value === undefined) return undefined;
@@ -899,7 +848,6 @@ function normalizeOptionalIdentity(value: unknown, label: string): string | unde
 	}
 	return normalized;
 }
-
 function normalizeWorkerAgentCorrelationIds(value: unknown, label: string): readonly string[] {
 	return parseBoundedStringArray(value === undefined ? [] : value, {
 		maxEntries: MAX_MAILBOX_CORRELATION_IDS,
@@ -910,7 +858,6 @@ function normalizeWorkerAgentCorrelationIds(value: unknown, label: string): read
 		createError: (message) => new TypeError(message),
 	});
 }
-
 /** Normalize one new-task correlation, or `undefined` when the turn is an intentional continuation. */
 export function normalizeWorkerAgentNewTaskCorrelation(value: unknown): WorkerAgentNewTaskCorrelation | undefined {
 	if (value === undefined) return undefined;
@@ -959,7 +906,6 @@ export function normalizeWorkerAgentNewTaskCorrelation(value: unknown): WorkerAg
 		...(resourcePointerIds.length > 0 ? { resourcePointerIds } : {}),
 	};
 }
-
 export function normalizeWorkerAgentDependencyTaskIds(value: unknown): readonly string[] {
 	return parseBoundedStringArray(value === undefined ? [] : value, {
 		maxEntries: MAX_ORCHESTRATION_COLLECTION_LENGTH,
@@ -970,7 +916,6 @@ export function normalizeWorkerAgentDependencyTaskIds(value: unknown): readonly 
 		createError: (message) => new TypeError(message),
 	});
 }
-
 /** The same bounded turn identity is stored, replayed and compared after restart. An empty declaration is new work. */
 export function normalizeAgentTurnTask(
 	dependencies: unknown,
@@ -984,7 +929,6 @@ export function normalizeAgentTurnTask(
 		...(newTask ? { newTask } : {}),
 	};
 }
-
 function normalizeTaskMetadata(task: WorkerAgentTaskMetadata | undefined): WorkerAgentTaskMetadata | undefined {
 	if (task === undefined) return undefined;
 	if (task.kind === "host_event") {
@@ -997,7 +941,6 @@ function normalizeTaskMetadata(task: WorkerAgentTaskMetadata | undefined): Worke
 	if (!sourceAttemptId) throw new TypeError("Worker terminal source attempt id is invalid.");
 	return { kind: "terminal_handoff", sourceAttemptId };
 }
-
 function normalizeControlIntent(input: ControlIntent): ControlIntent {
 	const task = normalizeTaskMetadata(input.task);
 	// Task-bearing briefs stay verbatim; ordinary peer coordination trims.
@@ -1024,7 +967,6 @@ function normalizeControlIntent(input: ControlIntent): ControlIntent {
 		...(task ? { task } : {}),
 	};
 }
-
 function hasExternalReplayAuthority(message: Pick<WorkerAgentMessage, "replyToMessageId" | "task">): boolean {
 	return (
 		message.replyToMessageId !== undefined ||
@@ -1032,7 +974,6 @@ function hasExternalReplayAuthority(message: Pick<WorkerAgentMessage, "replyToMe
 		message.task?.kind === "host_event"
 	);
 }
-
 /** Both durable reads and admission reserve the mandatory slots only while those messages are pending. */
 function remainingOrdinarySlots(messages: readonly WorkerAgentMessage[]): number {
 	let mandatory = 0;
@@ -1050,11 +991,9 @@ function remainingOrdinarySlots(messages: readonly WorkerAgentMessage[]): number
 	if (remaining < 0) throw new Error("Worker agent mailbox ordinary retained-message capacity is exhausted.");
 	return remaining;
 }
-
 function projectedReplayEvidenceSlots(state: Pick<WorkerAgentMailboxState, "messages" | "replayReceipts">): number {
 	return state.replayReceipts.length + state.messages.filter(awaitsReplyReceipt).length;
 }
-
 function normalizeReplyAcknowledgement(
 	messageId: string,
 	acknowledgementId: string,
@@ -1069,7 +1008,6 @@ function normalizeReplyAcknowledgement(
 	}
 	return { messageId: normalizedMessageId, acknowledgementId: normalizedAcknowledgementId };
 }
-
 function pruneDeliveredHistory(state: WorkerAgentMailboxState, ordinaryAdmission: boolean): WorkerAgentMailboxState {
 	const protectedReplyIds = new Set(state.replyAcknowledgements.map((ack) => ack.messageId));
 	const protectedMessages = state.messages.filter(
@@ -1093,7 +1031,6 @@ function pruneDeliveredHistory(state: WorkerAgentMailboxState, ordinaryAdmission
 	}
 	return next;
 }
-
 /** Pure transition shared by retention inspection and the locked expiry transaction. */
 function expireObligationsInState(
 	state: WorkerAgentMailboxState,
@@ -1151,7 +1088,6 @@ function expireObligationsInState(
 		expired,
 	};
 }
-
 function ordinaryAdmissionEncodedBytes(state: WorkerAgentMailboxState): number {
 	const projectedDeliveryIds = new Set(
 		state.messages
@@ -1177,7 +1113,6 @@ function ordinaryAdmissionEncodedBytes(state: WorkerAgentMailboxState): number {
 		true,
 	);
 }
-
 /** Bounded durable inbox for one worker agent; ack only after appending to child WorkerConversation. */
 export class WorkerAgentMailbox {
 	/** Where this mailbox's file and its project conversation live. */
@@ -1189,7 +1124,6 @@ export class WorkerAgentMailbox {
 	private readonly assertNewIntake?: () => void;
 	private readonly listeners = new Set<() => void>();
 	private observedProjectReference?: WorkerMailboxContextReference;
-
 	constructor(options: WorkerAgentMailboxOptions) {
 		this.roots = { agentDir: options.agentDir, orchestrationHome: options.orchestrationHome };
 		this.projectClaim = options.projectClaim ? structuredClone(options.projectClaim) : undefined;
@@ -1198,11 +1132,9 @@ export class WorkerAgentMailbox {
 		this.file = workerMailboxPath(options.orchestrationHome, this.parentSessionId, this.agentId);
 		this.assertNewIntake = options.assertNewIntake;
 	}
-
 	getProjectClaim(): SpecialistContextClaim | undefined {
 		return this.projectClaim ? structuredClone(this.projectClaim) : undefined;
 	}
-
 	/** Inspect the existing durable state through its canonical open-obligation rule; never write it. */
 	getResourceSnapshot(): WorkerAgentMailboxResourceSnapshot {
 		const state = this.read();
@@ -1217,7 +1149,6 @@ export class WorkerAgentMailbox {
 			),
 		};
 	}
-
 	/** Exclude admission until the owner finishes publishing availability under its transcript lock. */
 	withQuiescentMailbox(release: () => void): boolean {
 		return withSessionBundleFileInspection(this.roots.orchestrationHome, this.parentSessionId, this.file, () => {
@@ -1227,7 +1158,6 @@ export class WorkerAgentMailbox {
 			return true;
 		});
 	}
-
 	enqueue(
 		input: ControlIntent & {
 			kind: WorkerAgentMessageKind;
@@ -1239,7 +1169,6 @@ export class WorkerAgentMailbox {
 		if (accepted.status !== "retained") throw new Error("Unkeyed worker control unexpectedly resolved as a replay.");
 		return accepted.message;
 	}
-
 	/** Return creation/replay evidence; synchronous `onAdmitted` runs under lock before the write. */
 	enqueueWithReceipt(
 		input: ControlIntent & {
@@ -1254,7 +1183,6 @@ export class WorkerAgentMailbox {
 	): WorkerAgentEnqueueReceipt {
 		return this.enqueueMessage(input);
 	}
-
 	enqueueHostEvent(
 		binding: HostEventDeliveryBinding,
 		content: string,
@@ -1272,7 +1200,6 @@ export class WorkerAgentMailbox {
 			{ binding, hostEvents },
 		);
 	}
-
 	private enqueueMessage(
 		input: Parameters<WorkerAgentMailbox["enqueueWithReceipt"]>[0],
 		hostEvent?: { binding: HostEventDeliveryBinding; hostEvents: HostEventRuntime },
@@ -1414,27 +1341,22 @@ export class WorkerAgentMailbox {
 		if (completedReplay) return { status: "completed_replay", messageId: message.messageId, created: false };
 		return { status: "retained", messageId: queued.messageId, message: structuredClone(queued), created };
 	}
-
 	pending(kind?: WorkerAgentMessageKind): WorkerAgentMessage[] {
 		return this.read().messages.filter(
 			(message) => isPendingMessage(message) && (kind === undefined || message.kind === kind),
 		);
 	}
-
 	/** Oldest-first executable intents that have not reached the durable transcript boundary. */
 	pendingTaskBearing(): WorkerAgentMessage[] {
 		return this.read().messages.filter(isPendingTaskBearingMessage);
 	}
-
 	/** Cancellation eligibility shared with the durable ordinary-task transition. */
 	pendingOrdinarySteers(): WorkerAgentMessage[] {
 		return this.read().messages.filter((message) => message.kind === "steer" && isPendingOrdinaryTask(message));
 	}
-
 	acknowledgeDelivered(messageId: string): void {
 		this.markTimestamp(messageId, "deliveredAt");
 	}
-
 	/** Settle this transport copy under mailbox -> transcript -> canonical lock; `pending` reports open status. */
 	settleHostEvent(
 		binding: HostEventDeliveryBinding,
@@ -1498,11 +1420,9 @@ export class WorkerAgentMailbox {
 		);
 		if (changed) this.notify();
 	}
-
 	awaitingReplies(): WorkerAgentMessage[] {
 		return this.read().messages.filter(deliveredAwaitingReply);
 	}
-
 	/** One snapshot: unresolved delivered requests with no reserved or completed reply. */
 	replyCandidates(): WorkerAgentMessage[] {
 		const { messages, replyAcknowledgements, replayReceipts } = this.read();
@@ -1510,7 +1430,6 @@ export class WorkerAgentMailbox {
 		for (const receipt of replayReceipts) if (receipt.kind === "reply") settled.add(receipt.messageId);
 		return messages.filter((message) => deliveredAwaitingReply(message) && !settled.has(message.messageId));
 	}
-
 	/** One revision. parseState rejects a retained receipt that disagrees with the message or its delivery. */
 	private controlEvidence(messageId: string): WorkerAgentMessage | WorkerControlReplayReceipt | undefined {
 		const id = controlMessageId(messageId);
@@ -1519,12 +1438,10 @@ export class WorkerAgentMailbox {
 			state.messages.find((message) => message.messageId === id) ?? controlReplayReceiptFor(state.replayReceipts, id)
 		);
 	}
-
 	getMessage(messageId: string): WorkerAgentMessage | undefined {
 		const evidence = this.controlEvidence(messageId);
 		return evidence && evidence.kind !== "control" ? evidence : undefined;
 	}
-
 	/** Match the canonical intent against retained evidence; undefined means no evidence survived. */
 	matchesControlIntent(messageId: string, intent: ControlIntent): boolean | undefined {
 		const evidence = this.controlEvidence(messageId);
@@ -1543,16 +1460,13 @@ export class WorkerAgentMailbox {
 			controlDigestFor(version, id, evidence) === controlDigestFor(version, id, candidate)
 		);
 	}
-
 	controlAcceptance(messageId: string): "message" | "receipt" | undefined {
 		const evidence = this.controlEvidence(messageId);
 		return evidence && (evidence.kind === "control" ? "receipt" : "message");
 	}
-
 	hasDeliveredControlReceipt(messageId: string): boolean {
 		return this.controlEvidence(messageId)?.deliveredAt !== undefined;
 	}
-
 	resolveCompletedReply(messageId: string, content: string): WorkerReplyReceipt | undefined {
 		const normalized = controlMessageId(messageId);
 		const normalizedContent = normalizeReplyContent(content);
@@ -1569,17 +1483,14 @@ export class WorkerAgentMailbox {
 			contentDigest: receipt.contentDigest,
 		};
 	}
-
 	getReplyAcknowledgementId(messageId: string): string | undefined {
 		const normalized = controlMessageId(messageId);
 		return this.read().replyAcknowledgements.find((acknowledgement) => acknowledgement.messageId === normalized)
 			?.acknowledgementId;
 	}
-
 	listReplyAcknowledgements(): WorkerReplyAcknowledgement[] {
 		return this.read().replyAcknowledgements;
 	}
-
 	/** Reserve the exact target receipt until transcript consumption; retries adopt its reply id. */
 	beginReplyAcknowledgement(messageId: string, acknowledgementId: string, replyContent: string): boolean {
 		const normalized = normalizeReplyAcknowledgement(messageId, acknowledgementId);
@@ -1659,17 +1570,14 @@ export class WorkerAgentMailbox {
 		if (changed) this.notify();
 		return acquired;
 	}
-
 	/** Dead-letter only an ordinary executable turn with no reply or terminal-delivery obligation. */
 	deadLetterOrdinaryTask(messageId: string, reason: string): boolean {
 		return this.failPending(reason, controlMessageId(messageId)).length > 0;
 	}
-
 	/** Settle an undelivered or unanswered first-peer obligation when its admitted attempt is refused. */
 	deadLetterInitialPeer(messageId: string, reason: string): boolean {
 		return this.failPending(reason, controlMessageId(messageId), undefined, true).length > 0;
 	}
-
 	/** Fail all undelivered messages (forced retire); `recordBeforeSettling` runs in-txn and bypasses byte reserve. */
 	deadLetterPending(
 		reason: string,
@@ -1677,7 +1585,6 @@ export class WorkerAgentMailbox {
 	): ExpiredWorkerObligation[] {
 		return this.failPending(reason, undefined, recordBeforeSettling);
 	}
-
 	private failPending(
 		reason: string,
 		ordinaryTaskId?: string,
@@ -1729,7 +1636,6 @@ export class WorkerAgentMailbox {
 		}
 		return discarded;
 	}
-
 	/** Read-only. Only the specialist context's claim may settle a project mailbox. */
 	openObligationExpiry(
 		record: ReturnType<typeof readWorkerMailboxRecord>,
@@ -1742,7 +1648,6 @@ export class WorkerAgentMailbox {
 		const next = expireObligationsInState(state, cutoffMs, taskFailureReason(reason));
 		return workerMailboxHasOpenObligation(next.state) ? "held" : "expires";
 	}
-
 	/** Fail expired undelivered messages/unanswered requests, rolling back uncommitted acks; ledger error aborts txn. */
 	expireOpenObligations(
 		cutoffMs: number,
@@ -1769,12 +1674,10 @@ export class WorkerAgentMailbox {
 		}
 		return expired;
 	}
-
 	/** Commit one exact reply acknowledgement and release its protected history slot. */
 	commitReplyAcknowledgement(messageId: string, acknowledgementId: string): boolean {
 		return this.finishReplyAcknowledgement(messageId, acknowledgementId, false);
 	}
-
 	/** Fail a reserved reply that cannot reach its requester; record evidence first or leave reservation intact. */
 	abandonReplyAcknowledgement(
 		messageId: string,
@@ -1819,12 +1722,10 @@ export class WorkerAgentMailbox {
 		if (evidence) this.notify();
 		return evidence;
 	}
-
 	/** Roll back one exact reply acknowledgement without clearing a later or unrelated reply. */
 	rollbackReplyAcknowledgement(messageId: string, acknowledgementId: string): boolean {
 		return this.finishReplyAcknowledgement(messageId, acknowledgementId, true);
 	}
-
 	private markTimestamp(messageId: string, field: "deliveredAt"): boolean {
 		const normalized = controlMessageId(messageId);
 		let changed = false;
@@ -1852,7 +1753,6 @@ export class WorkerAgentMailbox {
 		if (changed) this.notify();
 		return changed;
 	}
-
 	private finishReplyAcknowledgement(messageId: string, acknowledgementId: string, rollback: boolean): boolean {
 		const normalized = normalizeReplyAcknowledgement(messageId, acknowledgementId);
 		let changed = false;
@@ -1889,12 +1789,10 @@ export class WorkerAgentMailbox {
 		if (changed) this.notify();
 		return changed;
 	}
-
 	subscribe(listener: () => void): () => void {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);
 	}
-
 	private notify(): void {
 		for (const listener of [...this.listeners]) {
 			try {
@@ -1904,7 +1802,6 @@ export class WorkerAgentMailbox {
 			}
 		}
 	}
-
 	private readRecord(): ReturnType<typeof readWorkerMailboxRecord> {
 		const record = readWorkerMailboxRecord(this.file);
 		if ((this.projectClaim || this.observedProjectReference) && !record.reference)
@@ -1915,7 +1812,6 @@ export class WorkerAgentMailbox {
 			this.observedProjectReference = structuredClone(record.reference);
 		return record;
 	}
-
 	/** Each default read parses a fresh snapshot. Its messages can be handed directly to callers. */
 	private read(record = this.readRecord()): WorkerAgentMailboxState {
 		if (record.mailbox === undefined) {
@@ -1936,7 +1832,6 @@ export class WorkerAgentMailbox {
 			throw new Error("Worker agent mailbox durable size bound exceeded.");
 		return state;
 	}
-
 	private update(
 		mutator: (state: WorkerAgentMailboxState) => WorkerAgentMailboxState,
 		ordinaryAdmission = false,

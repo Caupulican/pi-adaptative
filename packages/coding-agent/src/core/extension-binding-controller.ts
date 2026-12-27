@@ -198,6 +198,7 @@ export class ExtensionBindingController {
 	private extensionAbortHandler?: () => void;
 	private extensionErrorUnsubscriber?: () => void;
 	private reloadProviderTx: symbol | undefined;
+	private retiringProviderRunner: ExtensionRunner | undefined;
 
 	constructor(deps: ExtensionBindingControllerDeps) {
 		this.deps = deps;
@@ -205,6 +206,10 @@ export class ExtensionBindingController {
 
 	setReloadProviderTransaction(token: symbol | undefined): void {
 		this.reloadProviderTx = token;
+	}
+
+	setRetiringProviderRunner(runner: ExtensionRunner | undefined): void {
+		this.retiringProviderRunner = runner;
 	}
 
 	async bindExtensions(bindings: ExtensionBindings): Promise<void> {
@@ -464,6 +469,9 @@ export class ExtensionBindingController {
 			{
 				registerProvider: (name, config) => {
 					assertResourceMutation();
+					if (this.retiringProviderRunner === runner) {
+						throw new Error("Retiring extension cannot register providers during shutdown.");
+					}
 					const registry = this.deps.getModelRegistry();
 					if (this.reloadProviderTx) registry.registerProviderInTransaction(name, config, this.reloadProviderTx);
 					else registry.registerProvider(name, config);
@@ -471,6 +479,7 @@ export class ExtensionBindingController {
 				},
 				unregisterProvider: (name) => {
 					assertResourceMutation();
+					if (this.retiringProviderRunner === runner) return;
 					this.deps.getModelRegistry().unregisterProvider(name);
 					this.deps.refreshCurrentModelFromRegistry();
 				},

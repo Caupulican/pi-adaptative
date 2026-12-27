@@ -373,6 +373,66 @@ function citedEvidenceIds(state: AccountContext["state"]): string[] {
 
 const PATH_CHAR = /[A-Za-z0-9_./\\-]/;
 const QUOTED_RELATIVE_PATH = /"((?:\.\.?\/)+[^"\r\n]+)"|'((?:\.\.?\/)+[^'\r\n]+)'|`((?:\.\.?\/)+[^`\r\n]+)`/g;
+const UNQUOTED_RELATIVE_PREFIX = /(?:\.\.?\/)+/g;
+const UNQUOTED_PATH_TOKEN = /^[^\s"'`<>()[\]{},;:]+/;
+const TRAILING_SENTENCE_PUNCT = /[.,;:!?]+$/;
+const HAS_FILE_EXTENSION = /\.[A-Za-z][A-Za-z0-9]{0,9}$/;
+const RELATIVE_STOP_WORDS = new Set([
+	"and",
+	"or",
+	"vs",
+	"via",
+	"with",
+	"from",
+	"for",
+	"in",
+	"on",
+	"at",
+	"to",
+	"by",
+	"of",
+	"as",
+	"is",
+	"are",
+	"was",
+	"were",
+	"has",
+	"have",
+	"does",
+	"do",
+	"did",
+	"not",
+	"no",
+	"but",
+	"that",
+	"which",
+	"because",
+	"when",
+	"while",
+	"if",
+	"then",
+	"into",
+	"onto",
+	"after",
+	"before",
+	"suppresses",
+	"suppress",
+	"silences",
+	"silence",
+	"ignores",
+	"ignore",
+	"uses",
+	"use",
+	"adds",
+	"add",
+	"keeps",
+	"keep",
+	"mentions",
+	"mention",
+	"a",
+	"an",
+	"the",
+]);
 const RELATIVE_SEGMENT = /^(?:\.\.?|[A-Za-z0-9_.-]+)$/;
 
 function normalizeRelativeMention(mention: string, byNormalized: ReadonlyMap<string, string[]>): string | null {
@@ -463,14 +523,56 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 		}
 	}
 	const candidates: Array<{ start: number; end: number; normalized: string | null }> = [];
+	const quotedSpans: Array<{ start: number; end: number }> = [];
 	for (const match of target.matchAll(QUOTED_RELATIVE_PATH)) {
 		const inner = match[1] ?? match[2] ?? match[3] ?? "";
 		const start = match.index! + 1;
+		const end = start + inner.length;
+		quotedSpans.push({ start, end });
 		candidates.push({
 			start,
-			end: start + inner.length,
+			end,
 			normalized: normalizeRelativeMention(inner, byNormalized),
 		});
+	}
+	let minUnquotedStart = 0;
+	for (const match of target.matchAll(UNQUOTED_RELATIVE_PREFIX)) {
+		const start = match.index!;
+		if (start < minUnquotedStart) continue;
+		if (quotedSpans.some((span) => start >= span.start && start < span.end)) continue;
+		if (start > 0 && PATH_CHAR.test(target[start - 1]!)) continue;
+		const initialMatch = UNQUOTED_PATH_TOKEN.exec(target.slice(start));
+		if (!initialMatch) continue;
+		const initialRaw = initialMatch[0];
+		const initialTrimmed = initialRaw.replace(TRAILING_SENTENCE_PUNCT, "");
+		if (!initialTrimmed) continue;
+		let end = start + initialTrimmed.length;
+		if (normalizeRelativeMention(initialTrimmed, byNormalized) === null && !HAS_FILE_EXTENSION.test(initialTrimmed)) {
+			let cursor = start + initialRaw.length;
+			for (let count = 0; count < 6; count++) {
+				if (target[cursor] !== " ") break;
+				const nextStart = cursor + 1;
+				const nextMatch = UNQUOTED_PATH_TOKEN.exec(target.slice(nextStart));
+				if (!nextMatch) break;
+				const nextRaw = nextMatch[0];
+				if (nextRaw.startsWith("./") || nextRaw.startsWith("../")) break;
+				const nextTrimmed = nextRaw.replace(TRAILING_SENTENCE_PUNCT, "");
+				if (!nextTrimmed) break;
+				if (RELATIVE_STOP_WORDS.has(nextTrimmed.toLowerCase())) break;
+				const tokEnd = nextStart + nextTrimmed.length;
+				if (HAS_FILE_EXTENSION.test(nextTrimmed)) {
+					end = tokEnd;
+					break;
+				}
+				cursor = nextStart + nextRaw.length;
+			}
+		}
+		candidates.push({
+			start,
+			end,
+			normalized: normalizeRelativeMention(target.slice(start, end), byNormalized),
+		});
+		minUnquotedStart = end;
 	}
 	for (const [suffix, owner] of suffixOwners) {
 		const resolvedOwner = byNormalized.has(suffix) ? suffix : owner;

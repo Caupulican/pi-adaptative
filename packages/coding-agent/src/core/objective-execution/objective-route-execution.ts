@@ -49,6 +49,8 @@ export interface PendingResponsibilityCheck {
 	readonly executor: string;
 	readonly responsibility: ResponsibilityStatement;
 	readonly preAttemptIds: ReadonlySet<string>;
+	readonly supersededAttemptIds?: ReadonlySet<string>;
+	readonly executionObserved?: boolean;
 	readonly pendingStart: boolean;
 	explicitlyRefused?: boolean;
 }
@@ -132,6 +134,16 @@ export function createFilePendingResponsibilityStore(filePath: string): PendingR
 				) {
 					return { ok: false, reason: "pending_responsibility_store_malformed_entry" };
 				}
+				if (
+					entry.supersededAttemptIds !== undefined &&
+					(!Array.isArray(entry.supersededAttemptIds) ||
+						entry.supersededAttemptIds.some((id) => typeof id !== "string"))
+				) {
+					return { ok: false, reason: "pending_responsibility_store_malformed_entry" };
+				}
+				if (entry.executionObserved !== undefined && typeof entry.executionObserved !== "boolean") {
+					return { ok: false, reason: "pending_responsibility_store_malformed_entry" };
+				}
 				if (seenIds.has(entry.obligationId)) {
 					return { ok: false, reason: "pending_responsibility_store_duplicate_id" };
 				}
@@ -143,6 +155,9 @@ export function createFilePendingResponsibilityStore(filePath: string): PendingR
 				const preAttemptIds = Array.isArray(entry.preAttemptIds)
 					? new Set(entry.preAttemptIds as string[])
 					: new Set<string>();
+				const supersededAttemptIds = Array.isArray(entry.supersededAttemptIds)
+					? new Set(entry.supersededAttemptIds as string[])
+					: undefined;
 				entries.push({
 					obligationId: entry.obligationId,
 					objectiveId: entry.objectiveId,
@@ -153,6 +168,8 @@ export function createFilePendingResponsibilityStore(filePath: string): PendingR
 					executor: entry.executor,
 					responsibility: { statement: resp.statement, targetLocation: resp.targetLocation },
 					preAttemptIds,
+					...(supersededAttemptIds && supersededAttemptIds.size > 0 ? { supersededAttemptIds } : {}),
+					...(entry.executionObserved === true ? { executionObserved: true } : {}),
 					pendingStart: entry.pendingStart === true,
 					...(entry.explicitlyRefused === true ? { explicitlyRefused: true } : {}),
 				});
@@ -161,7 +178,17 @@ export function createFilePendingResponsibilityStore(filePath: string): PendingR
 		},
 		save(entries) {
 			const payload = JSON.stringify(
-				entries.map((entry) => ({ ...entry, preAttemptIds: [...entry.preAttemptIds] })),
+				entries.map((entry) => {
+					const { supersededAttemptIds, executionObserved, ...rest } = entry;
+					return {
+						...rest,
+						preAttemptIds: [...entry.preAttemptIds],
+						...(supersededAttemptIds && supersededAttemptIds.size > 0
+							? { supersededAttemptIds: [...supersededAttemptIds] }
+							: {}),
+						...(executionObserved === true ? { executionObserved: true } : {}),
+					};
+				}),
 			);
 			if (Buffer.byteLength(payload, "utf8") > PENDING_RESPONSIBILITY_MAX_BYTES) {
 				throw new Error("pending_responsibility_store_overflow");
@@ -193,7 +220,14 @@ interface RouteExecutionPorts {
 
 type ObligationIdentity = Pick<
 	PendingResponsibilityCheck,
-	"objectiveId" | "taskId" | "durableTaskId" | "attemptId" | "cycleId" | "executor" | "preAttemptIds"
+	| "objectiveId"
+	| "taskId"
+	| "durableTaskId"
+	| "attemptId"
+	| "cycleId"
+	| "executor"
+	| "preAttemptIds"
+	| "supersededAttemptIds"
 >;
 
 function attemptHasForeignOrigin(attempt: AttemptRuntimeState, obligation: ObligationIdentity): boolean {
@@ -208,6 +242,7 @@ function attemptHasForeignOrigin(attempt: AttemptRuntimeState, obligation: Oblig
 
 function attemptMatchesOrigin(attempt: AttemptRuntimeState, obligation: ObligationIdentity): boolean {
 	if (obligation.preAttemptIds.has(attempt.attemptId)) return false;
+	if (obligation.supersededAttemptIds?.has(attempt.attemptId)) return false;
 	if (attempt.result && attempt.result.objectiveId !== obligation.objectiveId) return false;
 	const origin = attempt.dispatch?.objectiveRouteOrigin;
 	return Boolean(
@@ -220,6 +255,7 @@ function attemptMatchesOrigin(attempt: AttemptRuntimeState, obligation: Obligati
 
 function attemptMatchesObligation(attempt: AttemptRuntimeState, obligation: ObligationIdentity): boolean {
 	if (obligation.preAttemptIds.has(attempt.attemptId)) return false;
+	if (obligation.supersededAttemptIds?.has(attempt.attemptId)) return false;
 	if (attempt.result && attempt.result.objectiveId !== obligation.objectiveId) return false;
 	if (obligation.attemptId && attempt.attemptId !== obligation.attemptId) return false;
 	if (obligation.durableTaskId && attempt.taskId !== obligation.durableTaskId) return false;
@@ -247,7 +283,12 @@ function hasNonTerminalWork(snapshot: TaskRuntimeProjection, obligation: Obligat
 	for (const attempt of Object.values(snapshot.attempts)) {
 		if (terminalAttemptStatus(attempt.status)) continue;
 		if (attemptMatchesObligation(attempt, obligation)) return true;
-		if (durableTaskId && !obligation.preAttemptIds.has(attempt.attemptId) && attempt.taskId === durableTaskId) {
+		if (
+			durableTaskId &&
+			!obligation.preAttemptIds.has(attempt.attemptId) &&
+			!obligation.supersededAttemptIds?.has(attempt.attemptId) &&
+			attempt.taskId === durableTaskId
+		) {
 			return true;
 		}
 	}
@@ -278,7 +319,9 @@ export function reconcileObligationIdentity(
 		if (taskIds.size > 1) return { obligation, ambiguous: true };
 		if (taskIds.size === 1) nextDurableTaskId = [...taskIds][0];
 	}
-	const nextPreAttemptIds = new Set(obligation.preAttemptIds);
+	const nextPreAttemptIds = obligation.preAttemptIds;
+	const nextSupersededAttemptIds = new Set(obligation.supersededAttemptIds);
+	let nextExecutionObserved = obligation.executionObserved === true;
 	let clearAttemptId = false;
 	const working: ObligationIdentity = {
 		...obligation,
@@ -288,7 +331,8 @@ export function reconcileObligationIdentity(
 		const pinned = snapshot.attempts[obligation.attemptId];
 		if (pinned && attemptMatchesObligation(pinned, working)) {
 			if (pinned.status === "expired" && pinned.result === undefined) {
-				nextPreAttemptIds.add(pinned.attemptId);
+				nextSupersededAttemptIds.add(pinned.attemptId);
+				if (attemptHadExecutionEvidence(pinned)) nextExecutionObserved = true;
 				clearAttemptId = true;
 				nextDurableTaskId = nextDurableTaskId ?? (pinned.taskId || undefined);
 			} else if (pinned.status === "partial" || pinned.status === "blocked" || pinned.status === "failed") {
@@ -297,18 +341,27 @@ export function reconcileObligationIdentity(
 			}
 		}
 	}
-	const { attemptId: _dropped, ...rest } = obligation;
-	const postPin: ObligationIdentity = {
+	const {
+		attemptId: _dropped,
+		supersededAttemptIds: _droppedSuperseded,
+		executionObserved: _droppedObserved,
+		...rest
+	} = obligation;
+	const buildObligation = (withObserved: boolean): PendingResponsibilityCheck => ({
 		...rest,
 		...(!clearAttemptId && obligation.attemptId !== undefined ? { attemptId: obligation.attemptId } : {}),
 		...(nextDurableTaskId !== undefined ? { durableTaskId: nextDurableTaskId } : {}),
 		preAttemptIds: nextPreAttemptIds,
-	};
+		...(nextSupersededAttemptIds.size > 0 ? { supersededAttemptIds: nextSupersededAttemptIds } : {}),
+		...(withObserved && nextExecutionObserved ? { executionObserved: true } : {}),
+	});
+	const postPin: ObligationIdentity = buildObligation(false);
 	let sharedTaskId: string | null | undefined;
 	for (const attempt of Object.values(snapshot.attempts)) {
 		if (!attemptMatchesObligation(attempt, postPin)) continue;
 		if (attempt.status === "expired" && attempt.result === undefined) {
-			nextPreAttemptIds.add(attempt.attemptId);
+			nextSupersededAttemptIds.add(attempt.attemptId);
+			if (attemptHadExecutionEvidence(attempt)) nextExecutionObserved = true;
 			if (sharedTaskId === undefined) sharedTaskId = attempt.taskId || null;
 			else if (sharedTaskId !== attempt.taskId) sharedTaskId = null;
 		}
@@ -317,38 +370,35 @@ export function reconcileObligationIdentity(
 	if (
 		!clearAttemptId &&
 		nextDurableTaskId === obligation.durableTaskId &&
-		nextPreAttemptIds.size === obligation.preAttemptIds.size
+		nextPreAttemptIds.size === obligation.preAttemptIds.size &&
+		nextSupersededAttemptIds.size === (obligation.supersededAttemptIds?.size ?? 0) &&
+		nextExecutionObserved === (obligation.executionObserved === true)
 	) {
 		return { obligation, ambiguous: false };
 	}
-	return {
-		ambiguous: false,
-		obligation: {
-			...rest,
-			...(!clearAttemptId && obligation.attemptId !== undefined ? { attemptId: obligation.attemptId } : {}),
-			...(nextDurableTaskId !== undefined ? { durableTaskId: nextDurableTaskId } : {}),
-			preAttemptIds: nextPreAttemptIds,
-		},
-	};
+	return { ambiguous: false, obligation: buildObligation(true) };
+}
+
+function attemptHadExecutionEvidence(attempt: AttemptRuntimeState): boolean {
+	return (
+		attempt.lease !== undefined ||
+		attempt.executionStartedAt !== undefined ||
+		attempt.firstStartedAt !== undefined ||
+		(attempt.checkpointIds?.length ?? 0) > 0 ||
+		attempt.usageAccounting !== undefined ||
+		(attempt.parentWrites !== undefined && Object.keys(attempt.parentWrites).length > 0)
+	);
 }
 
 function isCancelledBeforeLeaseOrStart(attempt: AttemptRuntimeState): boolean {
-	return (
-		attempt.status === "cancelled" &&
-		attempt.result === undefined &&
-		attempt.lease === undefined &&
-		attempt.executionStartedAt === undefined &&
-		attempt.firstStartedAt === undefined &&
-		attempt.checkpointIds.length === 0 &&
-		attempt.usageAccounting === undefined &&
-		(attempt.parentWrites === undefined || Object.keys(attempt.parentWrites).length === 0)
-	);
+	return attempt.status === "cancelled" && attempt.result === undefined && !attemptHadExecutionEvidence(attempt);
 }
 
 function isDurablyCancelledBeforeStartZeroAttempts(
 	snapshot: TaskRuntimeProjection,
 	obligation: PendingResponsibilityCheck,
 ): boolean {
+	if (obligation.executionObserved === true || (obligation.supersededAttemptIds?.size ?? 0) > 0) return false;
 	if (obligation.explicitlyRefused === true) return true;
 	if (obligation.durableTaskId) {
 		const task = snapshot.tasks[obligation.durableTaskId];
@@ -374,6 +424,7 @@ export function evaluateObligationSettlement(
 	if (reconciled.ambiguous || hasNonTerminalWork(snapshot, current)) return { kind: "pending", current };
 	const relevantAttempts = Object.values(snapshot.attempts).filter((attempt) => {
 		if (current.preAttemptIds.has(attempt.attemptId)) return false;
+		if (current.supersededAttemptIds?.has(attempt.attemptId)) return false;
 		if (attemptMatchesObligation(attempt, current)) return true;
 		return (
 			current.durableTaskId !== undefined &&
@@ -381,6 +432,12 @@ export function evaluateObligationSettlement(
 			!attemptHasForeignOrigin(attempt, current)
 		);
 	});
+	const hasExecutionEvidence =
+		current.executionObserved === true ||
+		[...(current.supersededAttemptIds ?? [])].some((id) => {
+			const attempt = snapshot.attempts[id];
+			return !attempt || attemptHadExecutionEvidence(attempt);
+		});
 	const reviewable: AttemptRuntimeState[] = [];
 	for (const attempt of relevantAttempts) {
 		if (terminalAttemptStatus(attempt.status) && attempt.result !== undefined) {
@@ -391,7 +448,10 @@ export function evaluateObligationSettlement(
 		}
 	}
 	if (reviewable.length > 0) return { kind: "review", current, attempts: reviewable };
-	if (relevantAttempts.length > 0 || isDurablyCancelledBeforeStartZeroAttempts(snapshot, current)) {
+	if (
+		!hasExecutionEvidence &&
+		(relevantAttempts.length > 0 || isDurablyCancelledBeforeStartZeroAttempts(snapshot, current))
+	) {
 		return { kind: "cancelled_before_start", current };
 	}
 	return { kind: "pending", current };

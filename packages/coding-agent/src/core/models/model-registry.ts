@@ -173,46 +173,47 @@ export class ModelRegistry implements ModelRegistryContract {
 	 * Reload models from disk (built-in + custom from models.json).
 	 */
 	refresh(): void {
+		const savedPositions = new Map<string, ProviderPositionSnapshot>();
+		for (const name of this.registeredProviders.keys())
+			savedPositions.set(name, this.snapshotProviderPositions(name));
 		this.clearOwnedIntegrations();
-		this.providerTxStack.clear();
-		for (const [providerName, config] of this.registeredProviders.entries()) {
-			this.registerProviderIntegrations(providerName, config);
-		}
+		const minPos = (snap?: ProviderPositionSnapshot): number => {
+			const vals = snap ? [...snap.apiPositions.values(), ...snap.oauthPositions.values()] : [];
+			return vals.length > 0 ? Math.min(...vals) : Number.POSITIVE_INFINITY;
+		};
+		const ordered = [...this.registeredProviders.entries()].sort(
+			([a], [b]) => minPos(savedPositions.get(a)) - minPos(savedPositions.get(b)),
+		);
+		for (const [providerName, config] of ordered)
+			this.registerProviderIntegrations(providerName, config, savedPositions.get(providerName));
 		this.rebuildRequestConfigsAndModels();
 	}
-
 	private notifyRefresh(): void {
 		this.refreshListeners.notify(
 			(listener) => listener(),
 			() => process.stderr.write("Model registry refresh observer failed.\n"),
 		);
 	}
-
 	/**
 	 * Get any error from loading models.json (undefined if no error).
 	 */
 	getError(): string | undefined {
 		return this.base.config.error;
 	}
-
 	watchModelCatalog() {
 		return this.catalog.watch();
 	}
-
 	refreshModelCatalog(reason: "session" | "lookup"): Promise<void> {
 		return this.catalog.refresh(reason);
 	}
-
 	/** Only an explicit picker reloads local definitions and provider registrations. */
 	async refreshForDiscovery(): Promise<void> {
 		await this.catalog.refresh();
 		this.refresh();
 	}
-
 	private get commandCodePath(): string | undefined {
 		return commandCodeCatalogPath(this.agentDir, this.authStorage);
 	}
-
 	private modifierCredential(provider: string): OAuthCredential | undefined {
 		// Command Code's registered OAuth modifier and its public catalog must yield to the same key.
 		if (provider === "command-code" && this.authStorage.getRuntimeApiKey(provider)) return undefined;
@@ -258,7 +259,6 @@ export class ModelRegistry implements ModelRegistryContract {
 	private recomputeModels(): void {
 		this.publishModels(this.computeModels(this.registeredProviders));
 	}
-
 	private publishModels({ base, models, synced, modifiers }: ReturnType<ModelRegistry["computeModels"]>): void {
 		const previous = Map.groupBy(this.models, (model) => model.provider);
 		const next = Map.groupBy(models, (model) => model.provider);
@@ -275,7 +275,6 @@ export class ModelRegistry implements ModelRegistryContract {
 		this.requestModels.publishRegistry(models);
 		this.nonOAuthRequestCatalogs.clear();
 	}
-
 	private isProviderOAuthUnsynced(
 		providerId: string,
 		modifyModels: OAuthModifier,
@@ -836,22 +835,18 @@ export class ModelRegistry implements ModelRegistryContract {
 		const cred = this.authStorage.get(model.provider);
 		return cred?.type === "oauth";
 	}
-
 	/** Check if a model uses OAuth backed by a real subscription rather than an API-key mint. */
 	isUsingSubscription(model: Model<Api>): boolean {
 		return this.isUsingOAuth(model) && getOAuthProvider(model.provider)?.isSubscription === true;
 	}
-
 	/** Dynamically register/override models, endpoints, or OAuth providers. */
 	registerProvider(providerName: string, config: ProviderConfigInput): void {
 		this.writeProvider(providerName, config);
 	}
-
 	/** Dynamically register/override a provider within a rollbackable transaction. */
 	registerProviderInTransaction(providerName: string, config: ProviderConfigInput, token: symbol): void {
 		this.writeProvider(providerName, config, token);
 	}
-
 	private writeProvider(providerName: string, config: ProviderConfigInput, token?: symbol): void {
 		const migratedConfig = migrateLegacyRegisterProviderConfigValues(providerName, config);
 		validateProviderConfig(providerName, migratedConfig);
@@ -861,7 +856,8 @@ export class ModelRegistry implements ModelRegistryContract {
 		nextRegisteredProviders.set(providerName, mergedConfig);
 		const computed = this.computeModels(nextRegisteredProviders);
 		const existingPositions = existing ? this.snapshotProviderPositions(providerName) : undefined;
-		const priorPositions = token ? (existingPositions ?? this.snapshotProviderPositions(providerName)) : undefined;
+		const track = Boolean(token) || this.providerTxStack.hasOpenTransactions(providerName);
+		const priorPositions = track ? (existingPositions ?? this.snapshotProviderPositions(providerName)) : undefined;
 		const keepApi =
 			existingPositions &&
 			migratedConfig.streamSimple === undefined &&
@@ -899,12 +895,20 @@ export class ModelRegistry implements ModelRegistryContract {
 				priorGen,
 				appliedGen,
 			);
+		} else if (priorPositions) {
+			this.providerTxStack.recordCommitted(
+				providerName,
+				priorPositions,
+				existing,
+				migratedConfig,
+				priorGen,
+				appliedGen,
+			);
 		} else {
 			this.providerTxStack.clearProvider(providerName);
 		}
 		this.publishModels(computed);
 	}
-
 	/** Capture all mutable registry state before a runtime generation is rebuilt. */
 	createReloadSnapshot(): ModelRegistryReloadSnapshot {
 		const snapshot: ModelRegistryReloadSnapshot = {
@@ -957,22 +961,18 @@ export class ModelRegistry implements ModelRegistryContract {
 	unregisterProvider(providerName: string): void {
 		this.unregisterProviders([providerName]);
 	}
-
 	getProviderGeneration(providerName: string): number {
 		return this.providerGenerations.get(providerName) ?? 0;
 	}
-
 	getRegisteredProviderConfig(providerName: string): ProviderConfigInput | undefined {
 		const config = this.registeredProviders.get(providerName);
 		return config ? cloneProviderConfigInput(config) : undefined;
 	}
-
 	private bumpProviderGeneration(providerName: string): number {
 		const gen = ++this.nextProviderGeneration;
 		this.providerGenerations.set(providerName, gen);
 		return gen;
 	}
-
 	private rebuildRequestConfigsAndModels(): void {
 		this.providerRequestConfigs.clear();
 		this.modelRequestHeaders.clear();
@@ -984,29 +984,32 @@ export class ModelRegistry implements ModelRegistryContract {
 		this.recomputeModels();
 		this.notifyRefresh();
 	}
-
 	beginProviderTransaction(): symbol {
 		return this.providerTxStack.begin();
 	}
-
 	commitProviderTransaction(token: symbol): void {
 		this.providerTxStack.commit(token);
 	}
-
 	/** Remove a provider generation without re-registering untouched providers' global handlers. */
 	unregisterProviders(providerNames: Iterable<string>): void {
 		let changed = false;
 		for (const providerName of providerNames) {
-			if (this.registeredProviders.delete(providerName)) {
-				this.providerTxStack.clearProvider(providerName);
-				this.unregisterProviderIntegrations(providerName);
-				this.bumpProviderGeneration(providerName);
-				changed = true;
-			}
+			const existing = this.registeredProviders.get(providerName);
+			if (!existing) continue;
+			const positions = this.providerTxStack.hasOpenTransactions(providerName)
+				? this.snapshotProviderPositions(providerName)
+				: undefined;
+			const priorGen = this.getProviderGeneration(providerName);
+			this.registeredProviders.delete(providerName);
+			this.unregisterProviderIntegrations(providerName);
+			const appliedGen = this.bumpProviderGeneration(providerName);
+			if (positions)
+				this.providerTxStack.recordCommitted(providerName, positions, existing, undefined, priorGen, appliedGen);
+			else this.providerTxStack.clearProvider(providerName);
+			changed = true;
 		}
 		if (changed) this.rebuildRequestConfigsAndModels();
 	}
-
 	/** Remove only providers whose generation still matches the captured retiring owner. */
 	unregisterProvidersIfGenerationMatches(
 		entries: ReadonlyArray<{ name: string; generation: number }>,
@@ -1025,8 +1028,13 @@ export class ModelRegistry implements ModelRegistryContract {
 			const existing = this.registeredProviders.get(name);
 			if (!existing) continue;
 			seen.add(name);
-			const positions = token ? this.snapshotProviderPositions(name) : undefined;
-			eligible.push({ name, existing, priorGen: generation, positions });
+			const track = Boolean(token) || this.providerTxStack.hasOpenTransactions(name);
+			eligible.push({
+				name,
+				existing,
+				priorGen: generation,
+				positions: track ? this.snapshotProviderPositions(name) : undefined,
+			});
 		}
 		// Phase 2: record and remove all eligible providers after every snapshot is captured.
 		const removed: string[] = [];
@@ -1036,34 +1044,27 @@ export class ModelRegistry implements ModelRegistryContract {
 			const appliedGen = this.bumpProviderGeneration(name);
 			if (token && positions)
 				this.providerTxStack.record(name, token, positions, existing, undefined, priorGen, appliedGen);
+			else if (positions)
+				this.providerTxStack.recordCommitted(name, positions, existing, undefined, priorGen, appliedGen);
 			else this.providerTxStack.clearProvider(name);
 			removed.push(name);
 		}
 		if (removed.length > 0) this.rebuildRequestConfigsAndModels();
 		return removed;
 	}
-
 	/** Undo one transaction's writes without resurrecting abandoned predecessors or changing global order. */
 	rollbackProviderTransaction(token: symbol): void {
 		const restores = this.providerTxStack.rollback(token);
 		if (restores.length === 0) return;
-		for (const { name, restore, wasTop } of restores) {
+		for (const { name, restore, keepLiveApi, keepLiveOAuth } of restores) {
 			const current = this.registeredProviders.get(name);
-			const livePositions = !wasTop && current && restore.config ? this.snapshotProviderPositions(name) : undefined;
-			const sameApi =
-				livePositions !== undefined &&
-				current?.api === restore.config?.api &&
-				current?.streamSimple === restore.config?.streamSimple;
-			const sameOAuth = livePositions !== undefined && current?.oauth === restore.config?.oauth;
-			const [apiPositions, oauthPositions] = [
-				sameApi ? livePositions!.apiPositions : restore.apiPositions,
-				sameOAuth ? livePositions!.oauthPositions : restore.oauthPositions,
-			];
+			const livePositions = current && restore.config ? this.snapshotProviderPositions(name) : undefined;
+			const apiPositions = keepLiveApi && livePositions ? livePositions.apiPositions : restore.apiPositions;
+			const oauthPositions = keepLiveOAuth && livePositions ? livePositions.oauthPositions : restore.oauthPositions;
 			this.applyRestoredProvider(name, restore.config, { apiPositions, oauthPositions }, restore.generation);
 		}
 		this.rebuildRequestConfigsAndModels();
 	}
-
 	/** Undo only provider writes whose generation still belongs to the failed activation. */
 	rollbackProviderMutations(
 		mutations: ReadonlyMap<string, { prior: ProviderConfigInput | undefined; appliedGen: number }>,
@@ -1077,7 +1078,6 @@ export class ModelRegistry implements ModelRegistryContract {
 		}
 		if (changed) this.rebuildRequestConfigsAndModels();
 	}
-
 	private applyRestoredProvider(
 		name: string,
 		config: ProviderConfigInput | undefined,
@@ -1096,7 +1096,6 @@ export class ModelRegistry implements ModelRegistryContract {
 			else this.providerGenerations.set(name, restoredGeneration);
 		} else this.bumpProviderGeneration(name);
 	}
-
 	private snapshotProviderPositions(providerName: string): ProviderPositionSnapshot {
 		const source = `${this.integrationSourcePrefix}${providerName}`;
 		return {
@@ -1104,7 +1103,6 @@ export class ModelRegistry implements ModelRegistryContract {
 			oauthPositions: snapshotOAuthProviderPositions(source),
 		};
 	}
-
 	private unregisterProviderIntegrations(providerName: string): void {
 		const source = `${this.integrationSourcePrefix}${providerName}`;
 		unregisterApiProviders(source);
@@ -1112,7 +1110,6 @@ export class ModelRegistry implements ModelRegistryContract {
 		this.integrationSources.delete(source);
 		this.oauthIntegrationProviders.delete(providerName);
 	}
-
 	private clearOwnedIntegrations(): void {
 		for (const source of this.integrationSources) {
 			unregisterApiProviders(source);

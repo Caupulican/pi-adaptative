@@ -2,7 +2,6 @@ import { parseWorkerHostEventRecord, type WorkerHostEventRecord } from "../../ke
 import { domainSha256 } from "../../kernel/utils/sha256.ts";
 import { MAX_ORCHESTRATION_IDENTIFIER_LENGTH, MAX_WORKER_AUTHORITY_PATH_LENGTH } from "../orchestration/contracts.ts";
 import { hasOnlyKeys, isCanonicalIsoTimestamp, isRecordObject, isSha256Hex } from "../util/value-guards.ts";
-
 export const MAX_HOST_EVENT_SOURCES = 32;
 export const MAX_HOST_EVENTS = 256;
 export const MAX_HOST_EVENT_SUBSCRIPTIONS = 512;
@@ -24,14 +23,12 @@ export const CI_TERMINAL_CONCLUSIONS = [
 	"startup_failure",
 ] as const;
 export type CiTerminalConclusion = (typeof CI_TERMINAL_CONCLUSIONS)[number];
-
 export interface CiSubject {
 	readonly host: string;
 	readonly repositoryId: number;
 	readonly workflowId: number;
 	readonly headSha: string;
 }
-
 /** Captured authority for task-scoped reads and subscription changes. */
 export interface HostEventWorkerScope {
 	readonly agentId: string;
@@ -39,7 +36,6 @@ export interface HostEventWorkerScope {
 	readonly leaseId: string;
 	readonly fencingToken: number;
 }
-
 export interface CiAttemptIdentity {
 	readonly provider: "github-actions";
 	readonly host: string;
@@ -49,7 +45,6 @@ export interface CiAttemptIdentity {
 	readonly runAttempt: number;
 	readonly runNumber: number;
 }
-
 /** Run IDs identify occurrences. Workflow run numbers and attempts order them. */
 export function compareCiAttempts(
 	left: Pick<CiAttemptIdentity, "runNumber" | "runAttempt">,
@@ -57,7 +52,6 @@ export function compareCiAttempts(
 ): number {
 	return left.runNumber - right.runNumber || left.runAttempt - right.runAttempt;
 }
-
 export interface CiAttemptTerminalEvent {
 	readonly version: 1;
 	readonly kind: "ci-attempt-terminal";
@@ -70,7 +64,6 @@ export interface CiAttemptTerminalEvent {
 	readonly runUrl: string;
 	readonly payloadDigest: string;
 }
-
 /** What a GitHub thread occurrence records. Each kind is declared in `host-event-kinds.ts`. */
 export const GITHUB_THREAD_EVENT_KINDS = [
 	"pull-request-comment",
@@ -82,15 +75,12 @@ export const GITHUB_THREAD_EVENT_KINDS = [
 	"pull-request-closed",
 ] as const;
 export type GithubThreadEventKind = (typeof GITHUB_THREAD_EVENT_KINDS)[number];
-
 export const GITHUB_REVIEW_STATES = ["approved", "changes_requested", "commented", "dismissed"] as const;
 export type GithubReviewState = (typeof GITHUB_REVIEW_STATES)[number];
-
 /** Bound of a retained comment or review body, in UTF-8 bytes. */
 export const MAX_GITHUB_EVENT_BODY_BYTES = 4 * 1024;
 /** GitHub's login bound; an app's login adds the `[bot]` suffix. */
 export const MAX_GITHUB_LOGIN_LENGTH = 39;
-
 /** A third party's words, cut at a character boundary: the cut is stated, never hidden. */
 export interface GithubEventBody {
 	readonly text: string;
@@ -98,7 +88,6 @@ export interface GithubEventBody {
 	/** UTF-8 length of the whole body as GitHub returned it. */
 	readonly bytes: number;
 }
-
 /**
  * One occurrence on a pull request or issue thread. `githubId` is the comment, review or issue-event id; with the kind
  * and repository it fixes `eventId`, so a re-listed occurrence is the same event. The first observation is kept: a
@@ -130,37 +119,28 @@ export interface GithubThreadEvent {
 	readonly state?: GithubReviewState;
 	readonly payloadDigest: string;
 }
-
 export type HostEventPayload = CiAttemptTerminalEvent | GithubThreadEvent;
-
 export function isCiAttemptEvent(event: HostEventPayload): event is CiAttemptTerminalEvent {
 	return event.kind === "ci-attempt-terminal";
 }
-
 export interface HostEventSourceIdentity {
 	readonly sourceId: string;
 	readonly sourceEpoch: string;
 }
-
 interface HostEventPosition extends HostEventSourceIdentity {
 	readonly sourceSequence: number;
 }
-
 /** An envelope whose event is a CI attempt, the arm seals observe and deliveries carry. */
 export interface CiHostEventEnvelope extends HostEventPosition {
 	readonly event: CiAttemptTerminalEvent;
 }
-
 export interface GithubHostEventEnvelope extends HostEventPosition {
 	readonly event: GithubThreadEvent;
 }
-
 export type HostEventEnvelope = CiHostEventEnvelope | GithubHostEventEnvelope;
-
 export function isCiEnvelope(envelope: HostEventEnvelope): envelope is CiHostEventEnvelope {
 	return isCiAttemptEvent(envelope.event);
 }
-
 export interface HostEventSourceRegistration extends HostEventSourceIdentity {
 	readonly scopeVersion: number;
 	readonly subjects: readonly CiSubject[];
@@ -174,12 +154,10 @@ export interface HostEventSourceRegistration extends HostEventSourceIdentity {
 	 */
 	readonly storeIdentity?: string;
 }
-
 export interface HostEventCatchUp extends HostEventSourceIdentity {
 	readonly scopeVersion: number;
 	readonly generation: number;
 }
-
 export interface CiCurrentObservation {
 	readonly subject: CiSubject;
 	readonly runId: number;
@@ -189,7 +167,6 @@ export interface CiCurrentObservation {
 	readonly conclusion?: CiTerminalConclusion;
 	readonly eventId?: string;
 }
-
 /**
  * A sealed current observation. A completed one names its terminal occurrence by event id and by
  * the source position the source assigned it, so a consumer that already pruned the occurrence can
@@ -198,7 +175,6 @@ export interface CiCurrentObservation {
 export interface HostEventSealObservation extends CiCurrentObservation {
 	readonly sourceSequence?: number;
 }
-
 /** Absent subjects have no matching run. Failed/incomplete collection must never seal. */
 export interface HostEventCatchUpSeal extends HostEventCatchUp {
 	readonly throughSequence: number;
@@ -206,10 +182,8 @@ export interface HostEventCatchUpSeal extends HostEventCatchUp {
 	/** Exact current terminal envelopes below this consumer's stream replay floor. */
 	readonly snapshots?: readonly CiHostEventEnvelope[];
 }
-
 /** Snapshot payloads transfer custody once; the retained frontier references canonical events. */
 export type HostEventSealedFrontier = Omit<HostEventCatchUpSeal, "snapshots">;
-
 export function hostEventSealedFrontier(seal: HostEventCatchUpSeal): HostEventSealedFrontier {
 	return {
 		sourceId: seal.sourceId,
@@ -220,20 +194,17 @@ export function hostEventSealedFrontier(seal: HostEventCatchUpSeal): HostEventSe
 		observations: seal.observations,
 	};
 }
-
 /** An inclusive run of source positions. */
 export interface HostEventSequenceRange {
 	readonly from: number;
 	readonly through: number;
 }
-
 /**
  * Bound on a source's unaccepted ranges. Past it the two lowest ranges coalesce: the oldest positions
  * this consumer did accept between them count as unaccepted again, so a later snapshot of one of
  * them is accepted (possibly delivered twice) rather than an event never accepted being lost.
  */
 export const MAX_HOST_EVENT_UNACCEPTED_RANGES = 256;
-
 /** Position bookkeeping of one consumer's custody of a source stream. */
 export interface HostEventCustodyPositions {
 	readonly retiredThrough: number;
@@ -241,11 +212,9 @@ export interface HostEventCustodyPositions {
 	 * sequence and inside replay gaps, minus snapshot occurrences it accepted since. */
 	readonly unaccepted: readonly HostEventSequenceRange[];
 }
-
 export function hostEventSequenceUnaccepted(ranges: readonly HostEventSequenceRange[], sequence: number): boolean {
 	return ranges.some((range) => sequence >= range.from && sequence <= range.through);
 }
-
 /**
  * The position is retired history of this consumer: it accepted the occurrence there (from its stream
  * or as a snapshot) and released it. A pruned occurrence named again by a later seal is recognised
@@ -254,7 +223,6 @@ export function hostEventSequenceUnaccepted(ranges: readonly HostEventSequenceRa
 export function hostEventSequenceRetired(source: HostEventCustodyPositions, sequence: number): boolean {
 	return sequence <= source.retiredThrough && !hostEventSequenceUnaccepted(source.unaccepted, sequence);
 }
-
 /** Past `bound` the two lowest ranges coalesce, so only the oldest history between them is blurred. */
 function coalesceLowestRanges(ranges: HostEventSequenceRange[], bound: number): HostEventSequenceRange[] {
 	while (ranges.length > bound) {
@@ -263,7 +231,6 @@ function coalesceLowestRanges(ranges: HostEventSequenceRange[], bound: number): 
 	}
 	return ranges;
 }
-
 /** Adds one inclusive range to sorted ranges, merging overlapping and adjacent ones, within `bound` ranges. */
 export function mergeSequenceRanges(
 	ranges: readonly HostEventSequenceRange[],
@@ -279,7 +246,6 @@ export function mergeSequenceRanges(
 	}
 	return coalesceLowestRanges(merged, bound);
 }
-
 /** Adds a replay gap's positions. */
 export function hostEventUnacceptedWith(
 	ranges: readonly HostEventSequenceRange[],
@@ -287,7 +253,6 @@ export function hostEventUnacceptedWith(
 ): HostEventSequenceRange[] {
 	return mergeSequenceRanges(ranges, added, MAX_HOST_EVENT_UNACCEPTED_RANGES);
 }
-
 /** Removes one position whose snapshot occurrence this consumer just accepted. */
 export function hostEventUnacceptedWithout(
 	ranges: readonly HostEventSequenceRange[],
@@ -305,7 +270,6 @@ export function hostEventUnacceptedWithout(
 		MAX_HOST_EVENT_UNACCEPTED_RANGES,
 	);
 }
-
 export function parseHostEventSequenceRanges(value: unknown): HostEventSequenceRange[] {
 	const ranges = hostEventArray(
 		value,
@@ -323,46 +287,38 @@ export function parseHostEventSequenceRanges(value: unknown): HostEventSequenceR
 		throw new HostEventError("invalid", "Unaccepted ranges must be sorted, disjoint and merged.");
 	return ranges;
 }
-
 /** The source guarantees retired positions can never be replayed under a new sequence. */
 export interface HostEventReplayHorizon extends HostEventSourceIdentity {
 	readonly throughSequence: number;
 }
-
 /** Why a source ended for every consumer: its journal was unreadable or another release started a new one. */
 export const HOST_EVENT_SOURCE_END_REASONS = ["journal_replaced"] as const;
 export type HostEventSourceEndReason = (typeof HOST_EVENT_SOURCE_END_REASONS)[number];
-
 /** A source no later registration may extend: its unreceived history is gone, not paused. */
 export interface HostEventSourceEnd extends HostEventSourceIdentity {
 	readonly reason: HostEventSourceEndReason;
 }
-
 /**
  * Why a consumer's replay entitlement ended: parked past its retention, removed to make room for live custody, or
  * absent from the source for a cause it did not record (a session checkpoint older than its own custody).
  */
 export const HOST_EVENT_REPLAY_GAP_REASONS = ["consumer_inactive", "consumer_expired", "consumer_evicted"] as const;
 export type HostEventReplayGapReason = (typeof HOST_EVENT_REPLAY_GAP_REASONS)[number];
-
 /** Source-attested unavailable history after this consumer released its replay entitlement. */
 export interface HostEventReplayGap extends HostEventCatchUp {
 	readonly afterSequence: number;
 	readonly throughSequence: number;
 	readonly reason: HostEventReplayGapReason;
 }
-
 export function isHostEventReplayGapReason(value: unknown): value is HostEventReplayGapReason {
 	return HOST_EVENT_REPLAY_GAP_REASONS.some((reason) => reason === value);
 }
-
 export interface HostEventReceipt extends HostEventPosition {
 	readonly consumerId: string;
 	readonly eventId: string;
 	readonly payloadDigest: string;
 	readonly canonicalReceiptId: string;
 }
-
 export interface HostEventConsumerCheckpoint {
 	readonly registration: HostEventSourceRegistration;
 	readonly acceptedThrough: number;
@@ -370,7 +326,6 @@ export interface HostEventConsumerCheckpoint {
 	readonly replayFloor: number;
 	readonly lastReplayGap?: HostEventReplayGap;
 }
-
 /** A source that cannot observe its upstream right now and retries by itself. No connection state means armed. */
 export interface HostEventSourceConnection {
 	/** `waiting`: the upstream is unreachable; `suspended`: it is reachable but repeated reconciles failed. */
@@ -382,14 +337,12 @@ export interface HostEventSourceConnection {
 	/** The owner's line in the interface language, when the source words one; never stored. */
 	readonly ownerText?: string;
 }
-
 /** The connection a running source last reported: `armed` when its last report cleared its wait. */
 export interface HostEventConnectionView {
 	readonly source: string;
 	readonly state: "armed" | HostEventSourceConnection["state"];
 	readonly reason?: string;
 }
-
 export interface HostEventSink {
 	readonly consumerId: string;
 	checkpoint(sourceId: string, signal: AbortSignal): Promise<HostEventConsumerCheckpoint | undefined>;
@@ -413,21 +366,17 @@ export interface HostEventSink {
 	 */
 	endConnection(source: string): void;
 }
-
 export interface HostEventSource {
 	start(sink: HostEventSink): Promise<void>;
 	stop(): Promise<void>;
 }
-
 export interface HostEventSubscriptionInput {
 	readonly threadKey: string;
 	readonly subject: CiSubject;
 	readonly wake: "never" | "resume_same_task";
 }
-
 export type { HostEventExecutionIdentity } from "../../kernel/host-event-stamp.ts";
 export type HostEventDeliveryBinding = WorkerHostEventRecord;
-
 export interface HostEventTranscriptReceipt {
 	readonly sessionId: string;
 	readonly sessionFile: string;
@@ -438,7 +387,6 @@ export interface HostEventTranscriptReceipt {
 	readonly contentDigest: string;
 	readonly bindingDigest: string;
 }
-
 export class HostEventError extends Error {
 	readonly code: string;
 	constructor(code: string, message: string) {
@@ -447,13 +395,11 @@ export class HostEventError extends Error {
 		this.code = code;
 	}
 }
-
 export function hostEventRecord(value: unknown, fields: readonly string[], label: string): Record<string, unknown> {
 	if (!isRecordObject(value)) throw new HostEventError("invalid", `${label} must be an object.`);
 	if (!hasOnlyKeys(value, fields)) throw new HostEventError("invalid", `${label} contains an unknown field.`);
 	return value;
 }
-
 export function hostEventString(
 	value: unknown,
 	label: string,
@@ -469,61 +415,51 @@ export function hostEventString(
 		throw new HostEventError("invalid", `${label} must be a bounded canonical string.`);
 	return value;
 }
-
 function sourceIdentity(entry: Record<string, unknown>): HostEventSourceIdentity {
 	const sourceId = hostEventString(entry.sourceId, "sourceId");
 	if (Object.hasOwn(Object.prototype, sourceId))
 		throw new HostEventError("invalid", "Source identity conflicts with record storage.");
 	return { sourceId, sourceEpoch: hostEventString(entry.sourceEpoch, "sourceEpoch") };
 }
-
 export function hostEventInteger(value: unknown, label: string, minimum = 1): number {
 	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum)
 		throw new HostEventError("invalid", `${label} must be a safe integer >= ${minimum}.`);
 	return value;
 }
-
 export function hostEventArray<T>(value: unknown, maximum: number, parse: (entry: unknown) => T, label: string): T[] {
 	if (!Array.isArray(value) || value.length > maximum)
 		throw new HostEventError("invalid", `${label} exceeds its collection bound.`);
 	return value.map(parse);
 }
-
 export function hostEventDigest(value: unknown, label: string): string {
 	const digest = hostEventString(value, label, 64);
 	if (!isSha256Hex(digest)) throw new HostEventError("invalid", `${label} must be SHA-256.`);
 	return digest;
 }
-
 export function hostEventHash(domain: string, value: unknown): string {
 	return domainSha256(domain, JSON.stringify(value));
 }
-
 export function hostEventDate(value: unknown, label: string): string {
 	const date = hostEventString(value, label, 32);
 	if (!isCanonicalIsoTimestamp(date)) throw new HostEventError("invalid", `${label} must be canonical ISO time.`);
 	return date;
 }
-
 function ciHost(value: unknown): string {
 	const host = hostEventString(value, "CI host", 253);
 	if (!/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(host) || host.includes(".."))
 		throw new HostEventError("invalid", "CI host must be a lowercase hostname.");
 	return host;
 }
-
 function ciSha(value: unknown): string {
 	const sha = hostEventString(value, "CI head SHA", 64);
 	if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha)) throw new HostEventError("invalid", "CI head SHA is invalid.");
 	return sha;
 }
-
 function ciConclusion(value: unknown): CiTerminalConclusion {
 	if (!CI_TERMINAL_CONCLUSIONS.some((conclusion) => conclusion === value))
 		throw new HostEventError("invalid", "Unknown CI conclusion.");
 	return value as CiTerminalConclusion;
 }
-
 export function parseCiSubject(value: unknown): CiSubject {
 	const entry = hostEventRecord(value, ["host", "repositoryId", "workflowId", "headSha"], "CI subject");
 	return {
@@ -533,21 +469,17 @@ export function parseCiSubject(value: unknown): CiSubject {
 		headSha: ciSha(entry.headSha),
 	};
 }
-
 export function ciSubjectKey(input: CiSubject | CiAttemptTerminalEvent): string {
 	const subject = "identity" in input ? ciEventSubject(input) : input;
 	return hostEventHash("pi-ci-subject-v1", [subject.host, subject.repositoryId, subject.workflowId, subject.headSha]);
 }
-
 export function sameCiSubjects(left: readonly CiSubject[], right: readonly CiSubject[]): boolean {
 	return JSON.stringify(left.map(ciSubjectKey).sort()) === JSON.stringify(right.map(ciSubjectKey).sort());
 }
-
 /** One workflow thread spans revisions; every delivery still checks its exact subject SHA. */
 export function ciThreadKey(subject: Pick<CiSubject, "host" | "repositoryId" | "workflowId">): string {
 	return `ci-thread-${hostEventHash("pi-ci-thread-v1", [subject.host, subject.repositoryId, subject.workflowId])}`;
 }
-
 export function ciEventSubject(event: CiAttemptTerminalEvent): CiSubject {
 	return {
 		host: event.identity.host,
@@ -556,7 +488,6 @@ export function ciEventSubject(event: CiAttemptTerminalEvent): CiSubject {
 		headSha: event.headSha,
 	};
 }
-
 export function parseCiAttemptIdentity(value: unknown): CiAttemptIdentity {
 	const entry = hostEventRecord(
 		value,
@@ -574,17 +505,14 @@ export function parseCiAttemptIdentity(value: unknown): CiAttemptIdentity {
 		runNumber: hostEventInteger(entry.runNumber, "runNumber"),
 	};
 }
-
 export function ciAttemptEventId(identity: CiAttemptIdentity): string {
 	return `ci-${hostEventHash("pi-ci-attempt-v1", [identity.host, identity.repositoryId, identity.workflowId, identity.runId, identity.runAttempt])}`;
 }
-
 function assertEventUrl(value: string, host: string, label: string): void {
 	const url = URL.parse(value);
 	if (url?.protocol !== "https:" || url.hostname !== host || url.username || url.password)
 		throw new HostEventError("invalid", `${label} URL does not belong to its host.`);
 }
-
 function verifiedPayload<T extends HostEventPayload>(entry: Record<string, unknown>, event: T, label: string): T {
 	if (entry.eventId !== event.eventId || entry.payloadDigest !== event.payloadDigest)
 		throw new HostEventError(
@@ -593,12 +521,10 @@ function verifiedPayload<T extends HostEventPayload>(entry: Record<string, unkno
 		);
 	return event;
 }
-
 // Producers supply typed fields. The decoder sends untrusted records through the same constructor once.
 export const createCiAttemptTerminalEvent: (
 	input: Omit<CiAttemptTerminalEvent, "version" | "kind" | "eventId" | "payloadDigest">,
 ) => CiAttemptTerminalEvent = canonicalCiAttempt;
-
 function canonicalCiAttempt(input: Record<string, unknown>): CiAttemptTerminalEvent {
 	const identity = parseCiAttemptIdentity(input.identity);
 	const event = {
@@ -615,7 +541,6 @@ function canonicalCiAttempt(input: Record<string, unknown>): CiAttemptTerminalEv
 	assertEventUrl(event.runUrl, identity.host, "CI run");
 	return { ...event, payloadDigest: hostEventHash("pi-ci-terminal-payload-v1", event) };
 }
-
 export function parseCiAttemptTerminalEvent(value: unknown): CiAttemptTerminalEvent {
 	const entry = hostEventRecord(
 		value,
@@ -637,7 +562,6 @@ export function parseCiAttemptTerminalEvent(value: unknown): CiAttemptTerminalEv
 		throw new HostEventError("invalid", "Unknown host event format.");
 	return verifiedPayload(entry, canonicalCiAttempt(entry), "CI");
 }
-
 export function githubLogin(value: unknown): string {
 	const login = hostEventString(value, "GitHub login", MAX_GITHUB_LOGIN_LENGTH + "[bot]".length);
 	const base = login.endsWith("[bot]") ? login.slice(0, -"[bot]".length) : login;
@@ -645,7 +569,6 @@ export function githubLogin(value: unknown): string {
 		throw new HostEventError("invalid", "GitHub login is invalid.");
 	return login;
 }
-
 /** A GitHub branch name as a routine scope and an event's head branch: a bounded git ref name. */
 export function githubBranchName(value: unknown): string {
 	const branch = hostEventString(value, "GitHub branch", 255);
@@ -657,7 +580,6 @@ export function githubBranchName(value: unknown): string {
 		throw new HostEventError("invalid", "GitHub branch name is invalid.");
 	return branch;
 }
-
 /**
  * The body codec: any text, including surrounding whitespace, within the UTF-8 bound. Creation cuts a longer body at
  * a character boundary and records the cut; a NUL becomes U+FFFD there, so a parsed body never carries one.
@@ -676,7 +598,6 @@ export function githubEventBody(text: string): GithubEventBody {
 	}
 	return { text: kept, truncated: true, bytes };
 }
-
 function parseGithubEventBody(value: unknown): GithubEventBody {
 	const entry = hostEventRecord(value, ["text", "truncated", "bytes"], "GitHub event body");
 	if (
@@ -692,7 +613,6 @@ function parseGithubEventBody(value: unknown): GithubEventBody {
 		throw new HostEventError("invalid", "GitHub event body length is inconsistent.");
 	return { text: entry.text, truncated: entry.truncated, bytes };
 }
-
 export function githubThreadEventId(
 	repository: GithubThreadEvent["repository"],
 	kind: GithubThreadEventKind,
@@ -700,11 +620,9 @@ export function githubThreadEventId(
 ): string {
 	return `gh-${hostEventHash("pi-github-thread-v1", [repository.host, repository.repositoryId, kind, githubId])}`;
 }
-
 export const createGithubThreadEvent: (
 	input: Omit<GithubThreadEvent, "version" | "eventId" | "payloadDigest">,
 ) => GithubThreadEvent = canonicalGithubThread;
-
 function canonicalGithubThread(input: Record<string, unknown>): GithubThreadEvent {
 	const kind = GITHUB_THREAD_EVENT_KINDS.find((candidate) => candidate === input.kind);
 	if (!kind) throw new HostEventError("invalid", "Unknown GitHub thread event kind.");
@@ -753,7 +671,6 @@ function canonicalGithubThread(input: Record<string, unknown>): GithubThreadEven
 	assertEventUrl(event.url, repository.host, "GitHub thread");
 	return { ...event, payloadDigest: hostEventHash("pi-github-thread-payload-v1", event) };
 }
-
 export function parseGithubThreadEvent(value: unknown): GithubThreadEvent {
 	const entry = hostEventRecord(
 		value,
@@ -776,12 +693,10 @@ export function parseGithubThreadEvent(value: unknown): GithubThreadEvent {
 	if (entry.version !== 1) throw new HostEventError("invalid", "Unknown host event format.");
 	return verifiedPayload(entry, canonicalGithubThread(entry), "GitHub");
 }
-
 export function parseHostEventPayload(value: unknown): HostEventPayload {
 	const kind = value && typeof value === "object" ? Reflect.get(value, "kind") : undefined;
 	return kind === "ci-attempt-terminal" ? parseCiAttemptTerminalEvent(value) : parseGithubThreadEvent(value);
 }
-
 export function parseHostEventEnvelope(value: unknown): HostEventEnvelope {
 	const entry = hostEventRecord(value, ["sourceId", "sourceEpoch", "sourceSequence", "event"], "host event envelope");
 	const position = {
@@ -791,14 +706,12 @@ export function parseHostEventEnvelope(value: unknown): HostEventEnvelope {
 	const event = parseHostEventPayload(entry.event);
 	return isCiAttemptEvent(event) ? { ...position, event } : { ...position, event };
 }
-
 /** A seal snapshot or a delivery always carries a CI attempt. */
 export function parseCiHostEventEnvelope(value: unknown): CiHostEventEnvelope {
 	const envelope = parseHostEventEnvelope(value);
 	if (!isCiEnvelope(envelope)) throw new HostEventError("invalid", "Only a CI attempt is a seal snapshot.");
 	return envelope;
 }
-
 export function parseHostEventSourceRegistration(value: unknown): HostEventSourceRegistration {
 	const entry = hostEventRecord(
 		value,
@@ -828,7 +741,6 @@ export function parseHostEventSourceRegistration(value: unknown): HostEventSourc
 			: { storeIdentity: hostEventDigest(entry.storeIdentity, "storeIdentity") }),
 	};
 }
-
 export function parseHostEventSourceEnd(value: unknown): HostEventSourceEnd {
 	const entry = hostEventRecord(value, ["sourceId", "sourceEpoch", "reason"], "host event source end");
 	if (!HOST_EVENT_SOURCE_END_REASONS.some((reason) => reason === entry.reason))
@@ -838,7 +750,6 @@ export function parseHostEventSourceEnd(value: unknown): HostEventSourceEnd {
 		reason: entry.reason as HostEventSourceEndReason,
 	};
 }
-
 /**
  * Registering `next` ends `prior`: both come from one store under different source ids. A prior registration that names
  * no store predates store identities; every store now names itself, so it can only be a replaced journal of the
@@ -853,7 +764,6 @@ export function hostEventSourceReplaces(
 	const repositories = new Set(next.subjects.map((subject) => JSON.stringify([subject.host, subject.repositoryId])));
 	return prior.subjects.some((subject) => repositories.has(JSON.stringify([subject.host, subject.repositoryId])));
 }
-
 export function parseHostEventCatchUp(value: unknown): HostEventCatchUp {
 	const entry = hostEventRecord(
 		value,
@@ -862,7 +772,6 @@ export function parseHostEventCatchUp(value: unknown): HostEventCatchUp {
 	);
 	return catchUpIdentity(entry);
 }
-
 function catchUpIdentity(entry: Record<string, unknown>): HostEventCatchUp {
 	return {
 		...sourceIdentity(entry),
@@ -870,7 +779,6 @@ function catchUpIdentity(entry: Record<string, unknown>): HostEventCatchUp {
 		generation: hostEventInteger(entry.generation, "generation"),
 	};
 }
-
 export function parseCiCurrentObservation(value: unknown): CiCurrentObservation {
 	const entry = hostEventRecord(
 		value,
@@ -895,7 +803,6 @@ export function parseCiCurrentObservation(value: unknown): CiCurrentObservation 
 			: {}),
 	};
 }
-
 /** A completed sealed observation carries its occurrence's source position; any other carries none. */
 export function parseHostEventSealObservation(value: unknown): HostEventSealObservation {
 	const entry = hostEventRecord(
@@ -911,7 +818,6 @@ export function parseHostEventSealObservation(value: unknown): HostEventSealObse
 		? { ...observation, sourceSequence: hostEventInteger(sourceSequence, "sourceSequence") }
 		: observation;
 }
-
 export function parseHostEventCatchUpSeal(value: unknown): HostEventCatchUpSeal {
 	const entry = hostEventRecord(
 		value,
@@ -940,7 +846,6 @@ export function parseHostEventCatchUpSeal(value: unknown): HostEventCatchUpSeal 
 		...(snapshots ? { snapshots } : {}),
 	};
 }
-
 export function parseHostEventReplayHorizon(value: unknown): HostEventReplayHorizon {
 	const entry = hostEventRecord(value, ["sourceId", "sourceEpoch", "throughSequence"], "host event replay horizon");
 	return {
@@ -948,7 +853,6 @@ export function parseHostEventReplayHorizon(value: unknown): HostEventReplayHori
 		throughSequence: hostEventInteger(entry.throughSequence, "throughSequence", 0),
 	};
 }
-
 export function parseHostEventReplayGap(value: unknown): HostEventReplayGap {
 	const entry = hostEventRecord(
 		value,
@@ -967,7 +871,6 @@ export function parseHostEventReplayGap(value: unknown): HostEventReplayGap {
 		reason: entry.reason,
 	};
 }
-
 export function parseHostEventSubscriptionInput(value: unknown): HostEventSubscriptionInput {
 	const entry = hostEventRecord(value, ["threadKey", "subject", "wake"], "host event subscription");
 	if (entry.wake !== "never" && entry.wake !== "resume_same_task")
@@ -978,25 +881,20 @@ export function parseHostEventSubscriptionInput(value: unknown): HostEventSubscr
 		throw new HostEventError("invalid", "Subscription thread does not identify its CI workflow.");
 	return { threadKey, subject, wake: entry.wake };
 }
-
 export function parseHostEventSubscriptions(value: unknown, label: string): HostEventSubscriptionInput[] {
 	return hostEventArray(value, MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK, parseHostEventSubscriptionInput, label);
 }
-
 export function hostEventSubscriptionId(taskId: string, threadKey: string): string {
 	return `hes-${hostEventHash("pi-host-event-subscription-v1", [taskId, threadKey])}`;
 }
-
 export function hostEventMessageId(deliveryId: string, generation: number): string {
 	return `host-event-${hostEventHash("pi-host-event-message-v1", [deliveryId, generation])}`;
 }
-
 export function parseHostEventDeliveryBinding(value: unknown): HostEventDeliveryBinding {
 	const binding = parseWorkerHostEventRecord(value);
 	if (!binding) throw new HostEventError("invalid", "Host event delivery binding is invalid.");
 	return binding;
 }
-
 export function parseHostEventTranscriptReceipt(value: unknown): HostEventTranscriptReceipt {
 	const entry = hostEventRecord(
 		value,
@@ -1014,7 +912,6 @@ export function parseHostEventTranscriptReceipt(value: unknown): HostEventTransc
 		bindingDigest: hostEventDigest(entry.bindingDigest, "bindingDigest"),
 	};
 }
-
 export function assertHostEventReceiptMatchesBinding(
 	receipt: HostEventTranscriptReceipt,
 	binding: HostEventDeliveryBinding,

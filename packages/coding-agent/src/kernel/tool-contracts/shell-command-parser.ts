@@ -1,7 +1,5 @@
 /** Pure POSIX/PowerShell command tokenizer and structural AST parser. */
-
 export type ShellTokenKind = "arg" | "operator" | "pipe" | "redirect";
-
 /** Text the shell runs or evaluates while it expands a word: `$(...)`, backticks, `<(...)`, `$((...))`, `${...}`. */
 export interface ShellExpansion {
 	readonly kind: "command" | "process" | "arithmetic" | "parameter";
@@ -10,14 +8,12 @@ export interface ShellExpansion {
 	/** True when the expansion appeared inside double quotes (suppresses single-quote & process-sub rules). */
 	readonly quoted?: true;
 }
-
 /** A PowerShell script block, subexpression, parenthesized pipeline, array or hashtable written inside a word. */
 export interface ShellGroup {
 	readonly kind: "block" | "subexpression" | "group" | "array" | "hashtable";
 	/** What is inside the delimiters. */
 	readonly body: string;
 }
-
 export interface ShellToken {
 	kind: ShellTokenKind;
 	value: string;
@@ -32,7 +28,6 @@ export interface ShellToken {
 	/** With `compound` on POSIX: the word contains `$'...'` or `$"..."`. */
 	dollarQuoted?: true;
 }
-
 interface TokenizeOptions {
 	operators: boolean;
 	dialect: ShellCommandDialect;
@@ -42,7 +37,6 @@ interface TokenizeOptions {
 	 */
 	compound?: boolean;
 }
-
 export type ShellCommandDialect = "posix" | "powershell";
 
 /**
@@ -664,6 +658,7 @@ export type ShellCompoundNode = (
 ) & {
 	/** Set on a command that reads the previous command's output (it follows `|` or `|&`): the two are one pipeline. */
 	readonly piped?: true;
+	readonly listOp?: "&&" | "||";
 };
 
 /** How deep compound commands may nest before a reader of the structure stops. */
@@ -755,12 +750,14 @@ export function parseShellCompound(
 			return `it nests compound commands deeper than the gate judges (${MAX_COMPOUND_DEPTH} levels)`;
 		const nodes: ShellCompoundNode[] = [];
 		let piped = false;
+		let listOp: "&&" | "||" | undefined;
 		while (index < tokens.length) {
 			const token = tokens[index]!;
 			if (token.kind === "operator" || token.kind === "pipe") {
 				if (LIST_SEPARATORS.has(token.value)) {
-					// A line break after a pipe continues the pipeline, so it leaves the mark as it is.
-					if (token.value !== "\n" && token.value !== "\r") piped = token.value === "|" || token.value === "|&";
+					if (token.value === "|" || token.value === "|&") [piped, listOp] = [true, undefined];
+					else if (token.value === "&&" || token.value === "||") [piped, listOp] = [false, token.value];
+					else if (token.value !== "\n" && token.value !== "\r") [piped, listOp] = [false, undefined];
 					index++;
 					continue;
 				}
@@ -771,8 +768,10 @@ export function parseShellCompound(
 			const node = command(depth);
 			if (typeof node === "string") return node;
 			if (!node) continue;
-			nodes.push(piped ? { ...node, piped: true } : node);
-			piped = false;
+			nodes.push(
+				piped || listOp ? { ...node, ...(piped ? { piped: true } : {}), ...(listOp ? { listOp } : {}) } : node,
+			);
+			[piped, listOp] = [false, undefined];
 		}
 		return closers.size === 0 ? nodes : `it leaves a compound command open (no ${[...closers].join(" or ")})`;
 	};

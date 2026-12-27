@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import {
+	chmodSync,
 	cpSync,
 	mkdirSync,
 	mkdtempSync,
@@ -43,10 +44,12 @@ import {
 	collectMatchingSettledAttempts,
 	createFilePendingResponsibilityStore,
 	dispatchObjectiveRoute,
+	evaluateObligationSettlement,
 	flushPendingResponsibilityObligations,
 	isDurablyCancelledBeforeStart,
 	PENDING_RESPONSIBILITY_MAX_BYTES,
 	type PendingResponsibilityCheck,
+	reconcileObligationIdentity,
 	runPostMutationGuard,
 } from "../src/core/objective-execution/objective-route-execution.ts";
 import { RepositoryMutationObserver } from "../src/core/objective-execution/repository-mutation-observer.ts";
@@ -70,7 +73,12 @@ import {
 } from "../src/core/project-rules/semantic-project-rule-controller.ts";
 import { SessionProjectRules } from "../src/core/project-rules/session-project-rules.ts";
 import { SystemOneDisabledError } from "../src/core/system-one/access.ts";
-import { checkCompletionAccount, diffForPath, patchPaths } from "../src/core/system-one/completion-account.ts";
+import {
+	checkCompletionAccount,
+	diffForPath,
+	patchPaths,
+	resolveClaimedPaths,
+} from "../src/core/system-one/completion-account.ts";
 import type { TerminalCompletionOptions } from "../src/core/system-one/completion-proof.ts";
 import { createSessionWorkEvidenceJournal, readGoalWorkDiff } from "../src/core/system-one/session-work-diff.ts";
 import { addedSuppressions } from "../src/core/system-one/suppression-scan.ts";
@@ -3718,6 +3726,9 @@ it("closes R13-D container-relative fences and R14-D same-line list fence opener
 	expect(
 		compileRulesFromText(tabIndentedListFence, "AGENTS.md").map((r) => ({ text: r.text, line: r.source.line })),
 	).toEqual([{ text: "Never use dynamic import", line: 4 }]);
+
+	// R17-D #11a: leaving a nested list item retains the outer ancestor list indent for subsequent fences.
+	expect(compileRulesFromText("1.\tparent\n\t- child\n\t~~~md\n\t- Never use eval\n\t~~~", "AGENTS.md")).toEqual([]);
 });
 
 it("closes R13-D and R14-D YAML block scalar header boundaries across indicator orders", () => {
@@ -3740,6 +3751,13 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 	);
 	expect(splitRuleFrontmatter(seqBlockScalarHeader)).toMatchObject({ invalidScope: true });
 	expect(compileRulesFromText(seqBlockScalarHeader, ".pi/rules/seq-block-scalar.md")).toEqual([]);
+
+	// R17-D #11b: verbatim YAML tags containing commas keep scanning past the block scalar to paths:.
+	expect(
+		splitRuleFrontmatter(
+			"---\ndescription: !<tag:yaml.org,2002:str> |2-\n  ~~~\npaths:\n  - src/**\n# Body\n- Never use eval\n",
+		).invalidScope,
+	).toBe(true);
 });
 
 it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution", () => {
@@ -3829,6 +3847,15 @@ it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution"
 		expect(unrelatedRel.failures.some((f) => f.id === "account_suppression_unaccounted:src/my widget.ts")).toBe(true);
 		expect(unrelatedRel.failures.some((f) => f.id === "account_suppression_unaccounted:src/widget.ts")).toBe(true);
 	}
+
+	// R17-D #12: unquoted relative mentions reserve full spans independently of changed filenames.
+	expect([...resolveClaimedPaths("./other/my widget.ts suppresses a warning", ["src/widget.ts"])]).toEqual([]);
+	expect([...resolveClaimedPaths("./other/notes and widget.ts suppress warnings", ["src/widget.ts"])]).toEqual([
+		"src/widget.ts",
+	]);
+	expect([...resolveClaimedPaths("./src/widget.ts suppresses a warning", ["src/widget.ts"])]).toEqual([
+		"src/widget.ts",
+	]);
 });
 
 it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact object swap rejection", async () => {
@@ -3955,8 +3982,8 @@ it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact o
 			expect(runGit(tagRepo, "rev-parse", "refs/tags/v-r16-created").trim()).toBe(createdObj);
 
 			for (const [tagName, replaceTag] of [
-				["v-r16-imm-lw", () => runGit(tagRepo, "tag", "-f", tagName, tagSha)],
-				["v-r16-imm-ann", () => runGit(tagRepo, "tag", "-f", "-m", "re-annotated", tagName, tagSha)],
+				["v-r16-imm-lw", (name: string) => runGit(tagRepo, "tag", "-f", name, tagSha)],
+				["v-r16-imm-ann", (name: string) => runGit(tagRepo, "tag", "-f", "-m", "re-annotated", name, tagSha)],
 			] as const) {
 				let capturedObjectSha: string | undefined;
 				const charter = compileExecutionCharter({
@@ -3975,7 +4002,7 @@ it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact o
 						async tag(name, signal, targetSha, beforeWrite) {
 							const created = await tagDelivery.tag!(name, signal, targetSha, beforeWrite);
 							capturedObjectSha = created?.objectSha;
-							replaceTag();
+							replaceTag(tagName);
 							return created;
 						},
 					},
@@ -3985,8 +4012,9 @@ it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact o
 					worktreeClean: true,
 				});
 				expect(capturedObjectSha).toBeTruthy();
-				expect(sideEffects.tag).toMatchObject({ state: "failed", error: "tag_object_mismatch" });
 				const swappedObj = runGit(tagRepo, "rev-parse", `refs/tags/${tagName}`).trim();
+				expect(swappedObj).not.toBe(capturedObjectSha);
+				expect(sideEffects.tag).toMatchObject({ state: "failed", error: "tag_object_mismatch" });
 				expect(
 					proveTagReceipt({
 						reportedTag: tagName,
@@ -3995,6 +4023,72 @@ it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact o
 						observation: { tag: tagName, commitSha: tagSha, objectSha: swappedObj },
 					}),
 				).toMatchObject({ state: "failed", error: "tag_object_mismatch" });
+			}
+
+			// R17-D #7: reject dangling symbolic tag refs without dereferencing, and honor tag signing configuration.
+			runGit(tagRepo, "symbolic-ref", "refs/tags/v-r17-sym", "refs/heads/r17-sym-target");
+			await expect(tagDelivery.tag!("v-r17-sym", undefined, tagSha)).rejects.toThrow("tag_ref_symbolic");
+			expect(() => runGit(tagRepo, "rev-parse", "--verify", "refs/heads/r17-sym-target")).toThrow();
+			await expect(tagDelivery.proveTag!("v-r17-sym")).rejects.toThrow("tag_ref_symbolic");
+
+			const missingGpgPath = join(dir, "nonexistent-gpg-bin").replaceAll("\\", "/");
+			try {
+				runGit(tagRepo, "config", "tag.gpgSign", "true");
+				runGit(tagRepo, "config", "gpg.program", missingGpgPath);
+				await expect(tagDelivery.tag!("v-r17-sign-fail", undefined, tagSha)).rejects.toThrow();
+				expect(() => runGit(tagRepo, "rev-parse", "--verify", "refs/tags/v-r17-sign-fail")).toThrow();
+			} finally {
+				for (const key of ["tag.gpgSign", "gpg.program"]) {
+					try {
+						runGit(tagRepo, "config", "--unset", key);
+					} catch {}
+				}
+			}
+
+			const sigBegin = ["-----BEGIN PGP", " SIGNATURE-----"].join("");
+			const sigEnd = ["-----END PGP", " SIGNATURE-----"].join("");
+			const fakeGpgPath = join(dir, process.platform === "win32" ? "fake-gpg.cmd" : "fake-gpg.sh");
+			if (process.platform === "win32") {
+				writeFileSync(
+					fakeGpgPath,
+					[
+						"@echo off",
+						">&2 echo [GNUPG:] SIG_CREATED D 1 8 00 0 0",
+						`echo ${sigBegin}`,
+						"echo.",
+						"echo fake",
+						`echo ${sigEnd}`,
+						"",
+					].join("\r\n"),
+					"utf-8",
+				);
+			} else {
+				writeFileSync(
+					fakeGpgPath,
+					[
+						"#!/bin/sh",
+						"cat >/dev/null",
+						'echo "[GNUPG:] SIG_CREATED D 1 8 00 0 0" >&2',
+						`printf '%s\\n\\nfake\\n%s\\n' '${sigBegin}' '${sigEnd}'`,
+						"",
+					].join("\n"),
+					"utf-8",
+				);
+				chmodSync(fakeGpgPath, 0o755);
+			}
+			try {
+				runGit(tagRepo, "config", "tag.gpgSign", "false");
+				runGit(tagRepo, "config", "tag.forceSignAnnotated", "true");
+				runGit(tagRepo, "config", "gpg.program", fakeGpgPath.replaceAll("\\", "/"));
+				const signed = await tagDelivery.tag!("v-r17-signed", undefined, tagSha);
+				expect(signed?.objectSha).toBe(runGit(tagRepo, "rev-parse", "refs/tags/v-r17-signed").trim());
+				expect(runGit(tagRepo, "cat-file", "tag", "refs/tags/v-r17-signed")).toContain("PGP SIGNATURE");
+			} finally {
+				for (const key of ["tag.gpgSign", "tag.forceSignAnnotated", "gpg.program"]) {
+					try {
+						runGit(tagRepo, "config", "--unset", key);
+					} catch {}
+				}
 			}
 		});
 	} finally {
@@ -4297,7 +4391,7 @@ it("closes R14-D FC-041 duplicate ID, expired result-less attempt, and missing c
 			reasonCodes: ["pending_responsibility_guard_unreadable"],
 		});
 
-		// 2. Result-less expired attempt keeps obligation alive while successor runs, moving attemptId to preAttemptIds.
+		// 2. Result-less expired attempt keeps obligation alive while successor runs, moving attemptId to supersededAttemptIds.
 		const expStore = createFilePendingResponsibilityStore(join(dir, "expired-obligations.json"));
 		const expOrigin = { objectiveId: "o-exp", cycleId: "c-exp", executor: "worker" };
 		const expProj = makeProj("o-exp");
@@ -4306,6 +4400,7 @@ it("closes R14-D FC-041 duplicate ID, expired result-less attempt, and missing c
 				attemptId: "att-exp-1",
 				taskId: "durable-exp-task",
 				status: "expired",
+				checkpointIds: [],
 				dispatch: { objectiveRouteOrigin: expOrigin },
 			} as unknown as (typeof expProj.attempts)[string],
 			"att-exp-2": {
@@ -4344,11 +4439,13 @@ it("closes R14-D FC-041 duplicate ID, expired result-less attempt, and missing c
 		expect(expPostMutation).not.toHaveBeenCalled();
 		const migrated = expMap.get(expObligation.obligationId);
 		expect(migrated?.attemptId).toBeUndefined();
-		expect(migrated?.preAttemptIds.has("att-exp-1")).toBe(true);
+		expect(migrated?.preAttemptIds.has("att-exp-1")).toBe(false);
+		expect(migrated?.supersededAttemptIds?.has("att-exp-1")).toBe(true);
 		const reloaded = expStore.load();
 		expect(reloaded.ok).toBe(true);
 		expect(reloaded.ok ? reloaded.entries[0]?.attemptId : "bad").toBeUndefined();
-		expect(reloaded.ok ? reloaded.entries[0]?.preAttemptIds.has("att-exp-1") : false).toBe(true);
+		expect(reloaded.ok ? reloaded.entries[0]?.preAttemptIds.has("att-exp-1") : true).toBe(false);
+		expect(reloaded.ok ? reloaded.entries[0]?.supersededAttemptIds?.has("att-exp-1") : false).toBe(true);
 
 		// Once successor completes with a result, the migrated obligation runs postMutation and clears.
 		expProj.attempts = {
@@ -4800,4 +4897,93 @@ it("closes R16-D pre-admission recovery, failed-attempt widening, and mixed part
 	});
 	expect(mixed.postMutation).not.toHaveBeenCalled();
 	expect(mixed.map.has(mixed.obligation.obligationId)).toBe(true);
+
+	// R17-D #6: started expiry followed by queued pre-lease cancellation preserves execution evidence.
+	const expDir = mkdtempSync(join(tmpdir(), "pi-r17d-exp-"));
+	try {
+		const expStore = createFilePendingResponsibilityStore(join(expDir, "obligations.json"));
+		const expCancelOrigin = originOf("o-exp-cancel", "c-exp-cancel");
+		const expCancel = makeFlushFixture(
+			"o-exp-cancel",
+			"c-exp-cancel",
+			"cancelled",
+			["att-exp-start-1", "att-exp-cancel-2"],
+			{
+				"att-exp-start-1": {
+					attemptId: "att-exp-start-1",
+					taskId: "durable-c-exp-cancel-task",
+					status: "expired",
+					firstStartedAt: "2026-11-26T12:00:01.000Z",
+					executionStartedAt: "2026-11-26T12:00:02.000Z",
+					lease: {
+						ownerId: "w1",
+						leasedAt: "2026-11-26T12:00:01.000Z",
+						expiresAt: "2026-11-26T12:05:00.000Z",
+					},
+					checkpointIds: [],
+					dispatch: { objectiveRouteOrigin: expCancelOrigin },
+				},
+				"att-exp-cancel-2": {
+					attemptId: "att-exp-cancel-2",
+					taskId: "durable-c-exp-cancel-task",
+					status: "cancelled",
+					checkpointIds: [],
+					dispatch: { objectiveRouteOrigin: expCancelOrigin },
+				},
+			},
+			{ durableTaskId: "durable-c-exp-cancel-task", attemptId: "att-exp-start-1" },
+		);
+		const reconciledExp = reconcileObligationIdentity(expCancel.proj, expCancel.obligation);
+		expect(reconciledExp.ambiguous).toBe(false);
+		expect(reconciledExp.obligation.preAttemptIds.has("att-exp-start-1")).toBe(false);
+		expect(reconciledExp.obligation.supersededAttemptIds?.has("att-exp-start-1")).toBe(true);
+		expect(reconciledExp.obligation.executionObserved).toBe(true);
+		expect(evaluateObligationSettlement(expCancel.proj, expCancel.obligation).kind).toBe("pending");
+
+		// Store round-trip preserves supersededAttemptIds and executionObserved.
+		expStore.save([reconciledExp.obligation]);
+		const reloadedExp = expStore.load();
+		expect(reloadedExp.ok).toBe(true);
+		const reloadedObligation = reloadedExp.ok ? reloadedExp.entries[0] : undefined;
+		expect(reloadedObligation?.supersededAttemptIds?.has("att-exp-start-1")).toBe(true);
+		expect(reloadedObligation?.executionObserved).toBe(true);
+
+		// Missing/pruned superseded attempt still fails closed as pending.
+		const prunedProj = makeActiveObjectiveProjection("o-exp-cancel", "o-exp-cancel");
+		prunedProj.tasks = {
+			"durable-c-exp-cancel-task": {
+				task: { status: "cancelled" },
+				attemptIds: ["att-exp-cancel-2"],
+			} as unknown as (typeof prunedProj.tasks)[string],
+		};
+		prunedProj.attempts = {
+			"att-exp-cancel-2": {
+				attemptId: "att-exp-cancel-2",
+				taskId: "durable-c-exp-cancel-task",
+				status: "cancelled",
+				checkpointIds: [],
+				dispatch: { objectiveRouteOrigin: expCancelOrigin },
+			} as unknown as (typeof prunedProj.attempts)[string],
+		};
+		expect(reloadedObligation).toBeDefined();
+		expect(evaluateObligationSettlement(prunedProj, reloadedObligation!).kind).toBe("pending");
+		const { executionObserved: _dropObserved, ...withoutObserved } = reloadedObligation!;
+		expect(evaluateObligationSettlement(prunedProj, withoutObserved).kind).toBe("pending");
+
+		// Once a recovery attempt completes with a reviewable result for the objective, settlement becomes review.
+		expCancel.proj.attempts = {
+			...expCancel.proj.attempts,
+			"att-exp-recover-3": {
+				attemptId: "att-exp-recover-3",
+				taskId: "durable-c-exp-cancel-task",
+				status: "completed",
+				checkpointIds: [],
+				dispatch: { objectiveRouteOrigin: expCancelOrigin },
+				result: { objectiveId: "o-exp-cancel", artifacts: [{ kind: "file", uri: "exp.ts" }] },
+			} as unknown as (typeof expCancel.proj.attempts)[string],
+		};
+		expect(evaluateObligationSettlement(expCancel.proj, reloadedObligation!).kind).toBe("review");
+	} finally {
+		rmSync(expDir, { recursive: true, force: true });
+	}
 });

@@ -36,6 +36,7 @@ import {
 } from "./context/skills.ts";
 import { readWorkerExtensionToolGrants } from "./execution/worker-extension-grants.ts";
 import {
+	type ExtensionImportAuthority,
 	hasProfileExtensionImportAuthority,
 	isDefaultOnBundledExtension,
 	isExtensionPathAllowedForImport,
@@ -112,6 +113,13 @@ export interface ResourceReloadOptions {
 	skipSettingsReload?: boolean;
 }
 
+export interface ReconcilableExtensionCandidate {
+	path: string;
+	authority: ExtensionImportAuthority;
+	baseDir: string;
+	metadata?: PathMetadata;
+}
+
 export interface ResourceLoader {
 	getExtensions(): LoadExtensionsResult;
 	getSkills(): LoadSkillsResult;
@@ -140,7 +148,11 @@ export interface ResourceLoader {
 	getAppendSystemPrompt(): string[];
 	getLoadedExtension(path: string): Extension | undefined;
 	removeLoadedExtension(path: string): Extension | undefined;
-	loadSingleExtension(path: string): Promise<{ extension: Extension | null; error: string | null }>;
+	loadSingleExtension(
+		path: string,
+		options?: { exact?: boolean; metadata?: PathMetadata },
+	): Promise<{ extension: Extension | null; error: string | null }>;
+	getReconcilableExtensionCandidates?(): Promise<ReconcilableExtensionCandidate[]>;
 	/** Load one draft against a fresh runtime without mutating the live extension generation. */
 	loadIsolatedExtension?(path: string, cwd: string): Promise<{ extension: Extension | null; error: string | null }>;
 	extendResources(paths: ResourceExtensionPaths): void;
@@ -591,11 +603,15 @@ export class DefaultResourceLoader implements ResourceLoader {
 			.filter((grant) => canonicalizePath(grant.extensionPath) === canonical)
 			.map((grant) => grant.tool);
 	}
+	private resolveExactOrTrimmedPath(entry: string): string {
+		const exact = resolvePath(entry, this.cwd);
+		return existsSync(exact) ? exact : this.resolveResourcePath(entry);
+	}
 	/** Explicitly supplied paths the project-instruction boundary refuses, so each refusal is reported, never silent. */
 	private refusedInstructionPaths(paths: string[]): string[] {
 		return paths
 			.filter((path) => !this.isInstructionPathAdmitted(path))
-			.map((path) => this.resolveResourcePath(path));
+			.map((path) => this.resolveExactOrTrimmedPath(path));
 	}
 	/** The configured packages' resources; a loader that installs nothing skips each package that is not installed. */
 	private async resolveConfiguredPackages(skipSettingsReload = false) {
@@ -656,16 +672,156 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const index = this.loadedExtensionIndex(extensionPath);
 		return index < 0 ? undefined : this.extensionsResult.extensions.splice(index, 1)[0];
 	}
+	/** Single extension admission plan shared by reload() and reconcileLoadedExtensions(). */
+	private collectAdmittedExtensionPlan(
+		resolvedPaths: Awaited<ReturnType<DefaultPackageManager["resolve"]>>,
+		cliExtensionPaths: Awaited<ReturnType<DefaultPackageManager["resolveExtensionSources"]>>,
+		metadataByPath: Map<string, PathMetadata>,
+		projectRoots?: readonly string[],
+	): {
+		candidates: ReconcilableExtensionCandidate[];
+		cliEnabledExtensions: string[];
+		workerGrantedExtensionPaths: string[];
+	} {
+		const recordEnabled = (resources: Array<{ path: string; enabled: boolean; metadata: PathMetadata }>) => {
+			for (const r of resources) if (!metadataByPath.has(r.path)) metadataByPath.set(r.path, r.metadata);
+			return resources.filter((r) => r.enabled);
+		};
+		const enabledExtensions = recordEnabled(resolvedPaths.extensions)
+			.map((resource) => ({
+				...resource,
+				path: this.normalizeExtensionPath(resource.path, metadataByPath),
+			}))
+			.filter((resource) => this.isInstructionPathAdmitted(resource.path, resource.metadata.scope, projectRoots))
+			.map((resource) => resource.path);
+		const cliEnabledExtensions = recordEnabled(cliExtensionPaths.extensions)
+			.map((resource) => this.normalizeExtensionPath(resource.path, metadataByPath))
+			.filter((path) => this.isInstructionPathAdmitted(path, metadataByPath.get(path)?.scope, projectRoots));
+		// Authority-bearing bundled extensions stay profile-gated; passive default-on ones still honor blocks.
+		const bundledExtensions = this.discoverBundledExtensionPaths().map((entry) => this.normalizeExtensionPath(entry));
+		for (const entryPath of bundledExtensions)
+			metadataByPath.set(entryPath, {
+				source: "bundled",
+				scope: "user",
+				origin: "top-level",
+				baseDir: getBundledExtensionsDir(),
+			});
+		const externalExtensions = this.discoverExternalExtensionPaths().map((entry) =>
+			this.normalizeExtensionPath(entry),
+		);
+		for (const entryPath of externalExtensions)
+			metadataByPath.set(entryPath, { source: "external", scope: "user", origin: "top-level" });
+		for (const resource of cliExtensionPaths.extensions)
+			metadataByPath.set(this.normalizeExtensionPath(resource.path), {
+				...resource.metadata,
+				source: "cli",
+				origin: "top-level",
+			});
+		const workerGrantedExtensionPaths = this.workerGrantedExtensionPaths().map((entry) =>
+			this.normalizeExtensionPath(entry),
+		);
+		for (const grantedPath of workerGrantedExtensionPaths)
+			if (!metadataByPath.has(grantedPath))
+				metadataByPath.set(grantedPath, { source: "cli", scope: "temporary", origin: "top-level" });
+		const hasProfileExtensionAuthority = hasProfileExtensionImportAuthority(this.settingsManager);
+		const extensionProfileFilter = this.settingsManager.getResourceProfileFilter("extensions");
+		const allowCwd = (path: string) => resourceProfileAllowsPath(extensionProfileFilter, path, this.cwd);
+		const rawCandidates: ReconcilableExtensionCandidate[] = [];
+		for (const path of cliEnabledExtensions) {
+			if (allowCwd(path)) {
+				rawCandidates.push({ path, authority: "explicit", baseDir: this.cwd, metadata: metadataByPath.get(path) });
+			}
+		}
+		for (const path of workerGrantedExtensionPaths) {
+			if (allowCwd(path)) {
+				rawCandidates.push({ path, authority: "explicit", baseDir: this.cwd, metadata: metadataByPath.get(path) });
+			}
+		}
+		if (!this.noExtensions) {
+			const bundledBaseDir = getBundledExtensionsDir();
+			for (const path of bundledExtensions) {
+				if (
+					isDefaultOnBundledExtension(path, "bundled") &&
+					isExtensionPathAllowedForImport(this.settingsManager, path, "default-on", bundledBaseDir)
+				) {
+					rawCandidates.push({
+						path,
+						authority: "default-on",
+						baseDir: bundledBaseDir,
+						metadata: metadataByPath.get(path),
+					});
+				}
+			}
+			if (hasProfileExtensionAuthority && extensionProfileFilter.allow.length > 0) {
+				for (const path of bundledExtensions) {
+					if (allowCwd(path)) {
+						rawCandidates.push({
+							path,
+							authority: "profile",
+							baseDir: this.cwd,
+							metadata: metadataByPath.get(path),
+						});
+					}
+				}
+			}
+			if (hasProfileExtensionAuthority) {
+				for (const path of enabledExtensions) {
+					const meta = metadataByPath.get(path);
+					const baseDir = resolve(
+						meta?.baseDir ?? (meta?.scope === "project" ? join(this.cwd, CONFIG_DIR_NAME) : this.agentDir),
+					);
+					if (isExtensionPathAllowedForImport(this.settingsManager, path, "profile", baseDir)) {
+						rawCandidates.push({ path, authority: "profile", baseDir, metadata: meta });
+					}
+				}
+				for (const path of externalExtensions) {
+					if (isExtensionPathAllowedForImport(this.settingsManager, path, "profile", this.cwd)) {
+						rawCandidates.push({
+							path,
+							authority: "profile",
+							baseDir: this.cwd,
+							metadata: metadataByPath.get(path),
+						});
+					}
+				}
+			}
+		}
+		const seen = new Set<string>();
+		const candidates: ReconcilableExtensionCandidate[] = [];
+		for (const candidate of rawCandidates) {
+			if (!this.isInstructionPathAdmitted(candidate.path, candidate.metadata?.scope, projectRoots)) continue;
+			const resolved = resolvePath(candidate.path, this.cwd);
+			const canonical = canonicalizePath(resolved);
+			if (seen.has(canonical)) continue;
+			seen.add(canonical);
+			candidates.push({ ...candidate, path: resolved });
+		}
+		return { candidates, cliEnabledExtensions, workerGrantedExtensionPaths };
+	}
+	async getReconcilableExtensionCandidates(): Promise<ReconcilableExtensionCandidate[]> {
+		const { resolvedPaths, cliExtensionPaths } = await this.resolveConfiguredPackages();
+		const metadataByPath = new Map<string, PathMetadata>();
+		const projectRoots = collectProjectInstructionRoots(this.cwd);
+		return this.collectAdmittedExtensionPlan(resolvedPaths, cliExtensionPaths, metadataByPath, projectRoots)
+			.candidates;
+	}
 	/** Load one extension with a fresh import on the shared runtime; returns null plus error on failure. */
-	async loadSingleExtension(extensionPath: string): Promise<{ extension: Extension | null; error: string | null }> {
+	async loadSingleExtension(
+		extensionPath: string,
+		options?: { exact?: boolean; metadata?: PathMetadata },
+	): Promise<{ extension: Extension | null; error: string | null }> {
 		const result = await this.loadAdmittedExtension(
 			extensionPath,
 			this.cwd,
 			this.eventBus,
 			this.extensionsResult.runtime,
+			options?.exact ? { exact: true } : undefined,
 		);
 		if (result.extension && !result.error) {
 			const loaded = result.extension;
+			if (options?.metadata) {
+				this.applyExtensionSourceInfo([loaded], new Map([[loaded.path, options.metadata]]));
+			}
 			// Drop any stale generation at the same path before registering the fresh one for _buildRuntime().
 			this.extensionsResult.extensions = this.extensionsResult.extensions.filter(
 				(e) => e.path !== loaded.path && e.resolvedPath !== loaded.resolvedPath,
@@ -686,10 +842,15 @@ export class DefaultResourceLoader implements ResourceLoader {
 		cwd: string,
 		eventBus: EventBus,
 		runtime: ExtensionRuntime,
+		options?: { exact?: boolean },
 	): Promise<{ extension: Extension | null; error: string | null }> {
 		const exactPath = resolvePath(extensionPath, cwd);
-		const normalizedPath = resolvePath(extensionPath, cwd, { normalizeUnicodeSpaces: true });
-		const finalPath = existsSync(exactPath) ? exactPath : normalizedPath;
+		const finalPath =
+			options?.exact === true
+				? exactPath
+				: existsSync(exactPath)
+					? exactPath
+					: resolvePath(extensionPath, cwd, { normalizeUnicodeSpaces: true });
 		const projectRoots = Array.from(
 			new Set([
 				...collectProjectInstructionRoots(this.cwd),
@@ -831,13 +992,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 			const getEnabledPaths = (
 				resources: Array<{ path: string; enabled: boolean; metadata: PathMetadata }>,
 			): string[] => getEnabledResources(resources).map((r) => r.path);
-			const enabledExtensions = getEnabledResources(resolvedPaths.extensions)
-				.map((resource) => ({
-					...resource,
-					path: this.normalizeExtensionPath(resource.path, metadataByPath),
-				}))
-				.filter((resource) => this.isInstructionPathAdmitted(resource.path, resource.metadata.scope))
-				.map((resource) => resource.path);
 			const enabledSkillResources = getEnabledResources(resolvedPaths.skills).filter((resource) =>
 				this.isInstructionPathAdmitted(resource.path, resource.metadata.scope),
 			);
@@ -854,93 +1008,16 @@ export class DefaultResourceLoader implements ResourceLoader {
 			for (const r of cliExtensionPaths.skills)
 				if (!metadataByPath.has(r.path))
 					metadataByPath.set(r.path, { source: "cli", scope: "temporary", origin: "top-level" });
-			const cliEnabledExtensions = this.filterInstructionPaths(
-				getEnabledPaths(cliExtensionPaths.extensions).map((entry) =>
-					this.normalizeExtensionPath(entry, metadataByPath),
-				),
-				metadataByPath,
-			);
 			const cliEnabledSkills = this.filterInstructionPaths(getEnabledPaths(cliExtensionPaths.skills));
 			const cliEnabledPrompts = this.filterInstructionPaths(getEnabledPaths(cliExtensionPaths.prompts));
 			const cliEnabledThemes = getEnabledPaths(cliExtensionPaths.themes);
 			const effectiveRoots = this.settingsManager.getEffectiveExternalResourceRoots();
-			// Authority-bearing bundled extensions stay profile-gated; passive default-on ones still honor blocks.
-			const bundledExtensions = this.discoverBundledExtensionPaths().map((entry) =>
-				this.normalizeExtensionPath(entry),
-			);
-			for (const entryPath of bundledExtensions)
-				metadataByPath.set(entryPath, {
-					source: "bundled",
-					scope: "user",
-					origin: "top-level",
-					baseDir: getBundledExtensionsDir(),
-				});
-			const externalExtensions = this.discoverExternalExtensionPaths().map((entry) =>
-				this.normalizeExtensionPath(entry),
-			);
-			for (const entryPath of externalExtensions)
-				metadataByPath.set(entryPath, { source: "external", scope: "user", origin: "top-level" });
-			for (const resource of cliExtensionPaths.extensions)
-				metadataByPath.set(this.normalizeExtensionPath(resource.path), {
-					...resource.metadata,
-					source: "cli",
-					origin: "top-level",
-				});
-			const hasProfileExtensionAuthority = hasProfileExtensionImportAuthority(this.settingsManager);
-			const extensionProfileFilter = this.settingsManager.getResourceProfileFilter("extensions");
-			const allowExtension = (path: string) => resourceProfileAllowsPath(extensionProfileFilter, path, this.cwd);
-			const allowConfiguredExtension = (path: string) => {
-				const meta = metadataByPath.get(path);
-				const baseDir =
-					meta?.baseDir ?? (meta?.scope === "project" ? join(this.cwd, CONFIG_DIR_NAME) : this.agentDir);
-				return resourceProfileAllowsPath(extensionProfileFilter, path, resolve(baseDir));
-			};
-			// CLI paths carry owner grants bounded by active profile/disables; other disk extensions need an active profile.
-			const profileFilteredCliExtensions = cliEnabledExtensions.filter(allowExtension);
-			const profileFilteredConfiguredExtensions = hasProfileExtensionAuthority
-				? enabledExtensions.filter(allowConfiguredExtension)
-				: [];
-			const defaultOnBundledExtensions = bundledExtensions.filter(
-				(entryPath) =>
-					isDefaultOnBundledExtension(entryPath, "bundled") &&
-					isExtensionPathAllowedForImport(
-						this.settingsManager,
-						entryPath,
-						"default-on",
-						getBundledExtensionsDir(),
-					),
-			);
-			const profileFilteredBundledExtensions =
-				!hasProfileExtensionAuthority || extensionProfileFilter.allow.length === 0
-					? []
-					: bundledExtensions.filter(allowExtension);
-			const profileFilteredExternalExtensions = hasProfileExtensionAuthority
-				? externalExtensions.filter(allowExtension)
-				: [];
-			// Worker launch-profile grants are explicit, still bounded by active profile and project-instruction boundary.
-			const workerGrantedExtensionPaths = this.workerGrantedExtensionPaths().map((entry) =>
-				this.normalizeExtensionPath(entry),
-			);
-			for (const grantedPath of workerGrantedExtensionPaths)
-				if (!metadataByPath.has(grantedPath))
-					metadataByPath.set(grantedPath, { source: "cli", scope: "temporary", origin: "top-level" });
-			const profileFilteredGrantedExtensions = workerGrantedExtensionPaths.filter(allowExtension);
-			const extensionPaths = this.filterInstructionPaths(
-				this.noExtensions
-					? this.mergePaths(profileFilteredCliExtensions, profileFilteredGrantedExtensions, true)
-					: this.mergePaths(
-							profileFilteredCliExtensions,
-							[
-								...profileFilteredGrantedExtensions,
-								...defaultOnBundledExtensions,
-								...profileFilteredBundledExtensions,
-								...profileFilteredConfiguredExtensions,
-								...profileFilteredExternalExtensions,
-							],
-							true,
-						),
+			const { candidates, cliEnabledExtensions, workerGrantedExtensionPaths } = this.collectAdmittedExtensionPlan(
+				resolvedPaths,
+				cliExtensionPaths,
 				metadataByPath,
 			);
+			const extensionPaths = candidates.map((candidate) => candidate.path);
 			// Workers load only passive bundled extensions (whole) and launch-granted files (tool-only); report refusals.
 			const workerCeiling = isWorkerSession();
 			const workerEmptyGrantErrors: Array<{ path: string; error: string }> = [];
@@ -1417,7 +1494,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}
 		for (const entry of paths) {
 			if (instructions && !isLocalPath(entry)) continue;
-			const path = this.resolveResourcePath(entry);
+			const path = this.resolveExactOrTrimmedPath(entry);
 			if (!existsSync(path)) report(path);
 		}
 	}

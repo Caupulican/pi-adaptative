@@ -1,9 +1,10 @@
-import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { getApiProvider } from "@caupulican/pi-ai/api-registry";
+import { getOAuthProvider } from "@caupulican/pi-ai/oauth";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import {
 	encodeWorkerExtensionToolGrants,
@@ -2272,16 +2273,19 @@ describe("SDK public surface", () => {
 		const extRoot = join(root, "exts");
 		const trailingDir = join(extRoot, "plug\u00A0");
 		const trimmedDir = join(extRoot, "plug");
+		const soloTrailingDir = join(extRoot, "solo\u00A0");
 		const nbspFile = join(extRoot, "mod\u00A0a.ts");
 		const asciiFile = join(extRoot, "mod a.ts");
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
 		mkdirSync(trailingDir, { recursive: true });
 		mkdirSync(trimmedDir, { recursive: true });
+		mkdirSync(soloTrailingDir, { recursive: true });
 		const toolExt = (name: string) =>
 			`export default function (pi) { pi.registerTool({ name: ${JSON.stringify(name)}, label: "P", description: "P", parameters: { type: "object", properties: {} }, async execute() { return { content: [], details: {} }; } }); }`;
 		writeFileSync(join(trailingDir, "index.ts"), toolExt("trailing_nbsp_tool"));
 		writeFileSync(join(trimmedDir, "index.ts"), toolExt("trimmed_sibling_tool"));
+		writeFileSync(join(soloTrailingDir, "index.ts"), toolExt("solo_trailing_tool"));
 		writeFileSync(nbspFile, toolExt("exact_nbsp_file_tool"));
 		writeFileSync(asciiFile, toolExt("ascii_sibling_file_tool"));
 
@@ -2297,17 +2301,140 @@ describe("SDK public surface", () => {
 			noPromptTemplates: true,
 			noThemes: true,
 			noContextFiles: true,
-			additionalExtensionPaths: [nbspFile, join(trailingDir, "index.ts")],
+			additionalExtensionPaths: [nbspFile, trailingDir, soloTrailingDir],
 		});
 		try {
-			await loader.reload();
+			await loader.reload({ failOnExtensionErrors: true });
+			expect(loader.getExtensions().errors).toEqual([]);
 			const tools = loader.getExtensions().extensions.flatMap((ext) => [...ext.tools.keys()]);
 			expect(tools).toContain("exact_nbsp_file_tool");
 			expect(tools).not.toContain("ascii_sibling_file_tool");
 			expect(tools).toContain("trailing_nbsp_tool");
 			expect(tools).not.toContain("trimmed_sibling_tool");
+			expect(tools).toContain("solo_trailing_tool");
 		} finally {
 			await loader.dispose();
+		}
+	});
+
+	it("refuses reload instead of switching a deleted saved extension grant to a normalized sibling", async () => {
+		const root = makeTempDir("pi-sdk-saved-grant-exact-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		const extRoot = join(root, "exts");
+		const nbspFile = join(extRoot, "mod\u00A0a.ts");
+		const asciiFile = join(extRoot, "mod a.ts");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(extRoot, { recursive: true });
+		const toolExt = (name: string) =>
+			`export default function (pi) { pi.registerTool({ name: ${JSON.stringify(name)}, label: "P", description: "P", parameters: { type: "object", properties: {} }, async execute() { return { content: [], details: {} }; } }); }`;
+		writeFileSync(nbspFile, toolExt("exact_nbsp_file_tool"));
+		writeFileSync(asciiFile, toolExt("ascii_sibling_file_tool"));
+
+		const settingsManager = SettingsManager.inMemory({
+			resourceProfiles: {
+				strict: { extensions: { allow: ["*"], block: [asciiFile] } },
+			},
+			activeResourceProfiles: ["strict"],
+		});
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await loader.reload();
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			settingsManager,
+			resourceLoader: loader,
+			authStorage: AuthStorage.inMemory(),
+			modelRegistry: ModelRegistry.inMemory(AuthStorage.inMemory()),
+			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+			executionLoopMode: "legacy_goal",
+			systemOneEnabled: false,
+		});
+		try {
+			await session.bindExtensions({ onError: () => {} });
+			await session.loadExtensionLive(nbspFile);
+			expect(loader.getExtensions().extensions.flatMap((ext) => [...ext.tools.keys()])).toContain(
+				"exact_nbsp_file_tool",
+			);
+			unlinkSync(nbspFile);
+			await expect(session.reload()).rejects.toThrow();
+			expect(loader.getExtensions().extensions.flatMap((ext) => [...ext.tools.keys()])).not.toContain(
+				"ascii_sibling_file_tool",
+			);
+		} finally {
+			await session.disposeAndWait();
+		}
+	});
+
+	it("preserves source-relative profile blocks during reconcileLoadedExtensions while keeping disabled entries discoverable", async () => {
+		const root = makeTempDir("pi-sdk-reconcile-relblock-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		const extDir = join(agentDir, "extensions");
+		const privateFile = join(extDir, "private.ts");
+		const publicFile = join(extDir, "public.ts");
+		const disabledFile = join(extDir, "disabled.ts");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(extDir, { recursive: true });
+		const toolExt = (name: string) =>
+			`export default function (pi) { pi.registerTool({ name: ${JSON.stringify(name)}, label: "P", description: "P", parameters: { type: "object", properties: {} }, async execute() { return { content: [], details: {} }; } }); }`;
+
+		const settingsManager = SettingsManager.inMemory({
+			extensions: [`-${disabledFile}`],
+			resourceProfiles: {
+				relblock: { extensions: { allow: ["*"], block: ["extensions/private.ts"] } },
+			},
+			activeResourceProfiles: ["relblock"],
+		});
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await loader.reload();
+		const authStorage = AuthStorage.inMemory();
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			settingsManager,
+			resourceLoader: loader,
+			authStorage,
+			modelRegistry: ModelRegistry.inMemory(authStorage),
+			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+			executionLoopMode: "legacy_goal",
+			systemOneEnabled: false,
+		});
+		try {
+			await session.bindExtensions({ onError: () => {} });
+			writeFileSync(privateFile, toolExt("private_ext_tool"));
+			writeFileSync(publicFile, toolExt("public_ext_tool"));
+			writeFileSync(disabledFile, toolExt("disabled_ext_tool"));
+			const discoverable = await loader.getDiscoverableExtensionPaths();
+			expect(discoverable).toContain(publicFile);
+			expect(discoverable).toContain(privateFile);
+			expect(discoverable).toContain(disabledFile);
+
+			await session.reconcileLoadedExtensions();
+			const tools = loader.getExtensions().extensions.flatMap((ext) => [...ext.tools.keys()]);
+			expect(tools).toContain("public_ext_tool");
+			expect(tools).not.toContain("private_ext_tool");
+			expect(tools).not.toContain("disabled_ext_tool");
+		} finally {
+			await session.disposeAndWait();
 		}
 	});
 
@@ -2318,12 +2445,16 @@ describe("SDK public surface", () => {
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
 		const apiName = "sdk-live-reload-order-api" as Api;
+		const destApiName = "sdk-live-reload-dest-api" as Api;
 		const envRef = ["$SDK", "LIVE", "RELOAD", "KEY"].join("_");
 		const { hits, makeHandler, ctx, probe } = createStreamProbe(apiName);
+		const destProbe = { ...probe, api: destApiName };
 
 		let includeExt = true;
+		let useCandidateHandler = false;
 		let failOnStart = false;
 		let replaceExternally = false;
+		let refreshInStart = false;
 		const authStorage = AuthStorage.inMemory();
 		const modelRegistry = ModelRegistry.inMemory(authStorage);
 		const loader = new DefaultResourceLoader({
@@ -2340,17 +2471,18 @@ describe("SDK public surface", () => {
 					if (includeExt) {
 						pi.registerProvider("ext-reload-p", {
 							api: apiName,
-							streamSimple: makeHandler("ext"),
+							streamSimple: makeHandler(useCandidateHandler ? "candidate" : "old"),
 							baseUrl: "http://127.0.0.1:9/ext",
 							apiKey: envRef,
 							models: [testModelDef("ext-v1")],
 						});
 					}
-					pi.on("session_start", (event) => {
+					pi.on("session_start", (event, extCtx) => {
 						if (event.reason !== "reload") return;
+						if (refreshInStart) extCtx.modelRegistry.refresh();
 						if (replaceExternally) {
 							modelRegistry.registerProvider("ext-reload-p", {
-								api: "openai-completions",
+								api: destApiName,
 								baseUrl: "http://127.0.0.1:9/concurrent",
 								apiKey: envRef,
 								models: [testModelDef("ext-concurrent")],
@@ -2387,7 +2519,8 @@ describe("SDK public surface", () => {
 			getApiProvider(apiName)!.streamSimple(probe, ctx);
 			expect(hits).toEqual(["top"]);
 
-			// Fail reload after previous extension providers were retired: receipt and hidden order must be restored.
+			// Fail reload after candidate bound with a distinct handler: receipt and hidden order must be restored.
+			useCandidateHandler = true;
 			failOnStart = true;
 			await expect(session.reload()).rejects.toThrow(/boom during start/);
 			expect(modelRegistry.find("ext-reload-p", "ext-v1")?.id).toBe("ext-v1");
@@ -2395,24 +2528,147 @@ describe("SDK public surface", () => {
 			getApiProvider(apiName)!.streamSimple(probe, ctx);
 			expect(hits).toEqual(["top", "top"]);
 
+			// Fail reload after session_start calls ctx.modelRegistry.refresh(): open tx and old handler position survive.
+			refreshInStart = true;
+			await expect(session.reload()).rejects.toThrow(/boom during start/);
+			refreshInStart = false;
+			expect(modelRegistry.find("ext-reload-p", "ext-v1")?.id).toBe("ext-v1");
+			expect(modelRegistry.getProviderGeneration("ext-reload-p")).toBe(initialGen);
+			getApiProvider(apiName)!.streamSimple(probe, ctx);
+			expect(hits).toEqual(["top", "top", "top"]);
+			// Confirm restored handler underneath external-top is "old", not "candidate".
+			modelRegistry.unregisterProviders(["external-top"]);
+			getApiProvider(apiName)!.streamSimple(probe, ctx);
+			expect(hits).toEqual(["top", "top", "top", "old"]);
+			modelRegistry.registerProvider("external-top", {
+				api: apiName,
+				streamSimple: makeHandler("top"),
+				baseUrl: "http://127.0.0.1:9/top",
+				apiKey: envRef,
+				models: [testModelDef("top-m")],
+			});
+
 			// Retry restrictive reload: restored receipt still matches so ext-reload-p is cleanly retired.
 			includeExt = false;
 			failOnStart = false;
+			useCandidateHandler = false;
 			await session.reload();
 			expect(modelRegistry.find("ext-reload-p", "ext-v1")).toBeUndefined();
 			expect(modelRegistry.find("external-top", "top-m")?.id).toBe("top-m");
 
-			// Re-add extension provider, then verify concurrent external replacement survives a failing reload.
+			// Re-add extension provider with "old", then verify concurrent external write changing API without
+			// streamSimple during a failing candidate reload dispatches destApiName to "old", never "candidate".
 			includeExt = true;
 			await session.reload();
 			expect(modelRegistry.find("ext-reload-p", "ext-v1")?.id).toBe("ext-v1");
+			useCandidateHandler = true;
 			failOnStart = true;
 			replaceExternally = true;
 			await expect(session.reload()).rejects.toThrow(/boom during start/);
 			expect(modelRegistry.find("ext-reload-p", "ext-concurrent")?.id).toBe("ext-concurrent");
 			expect(modelRegistry.find("ext-reload-p", "ext-v1")).toBeUndefined();
+			getApiProvider(destApiName)!.streamSimple(destProbe, ctx);
+			expect(hits.at(-1)).toBe("old");
 		} finally {
 			modelRegistry.unregisterProviders(["ext-reload-p", "external-top"]);
+			await session.disposeAndWait();
+		}
+	});
+
+	it("rejects provider registrations and unguarded unregistrations from a retiring runner during shutdown", async () => {
+		const root = makeTempDir("pi-sdk-retiring-runner-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const apiName = "sdk-retiring-provider-api" as Api;
+		const envRef = ["$SDK", "RETIRING", "KEY"].join("_");
+		const { hits, makeHandler, ctx, probe } = createStreamProbe(apiName);
+		const authStorage = AuthStorage.inMemory();
+		const modelRegistry = ModelRegistry.inMemory(authStorage);
+		let phase: "old" | "candidate" = "old";
+		const shutdownAttempts: string[] = [];
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: SettingsManager.inMemory(),
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+			extensionFactories: [
+				(pi) => {
+					const myPhase = phase;
+					pi.registerProvider("ext-reload-p", {
+						api: apiName,
+						streamSimple: makeHandler(myPhase),
+						baseUrl: `http://127.0.0.1:9/${myPhase}`,
+						apiKey: envRef,
+						models: [testModelDef(`m-${myPhase}`)],
+					});
+					if (myPhase === "candidate") {
+						pi.registerProvider("candidate-only-p", {
+							api: "openai-completions",
+							baseUrl: "http://127.0.0.1:9/candidate-only",
+							apiKey: envRef,
+							models: [testModelDef("cand-only-m")],
+						});
+					}
+					pi.on("session_shutdown", () => {
+						if (myPhase !== "old") return;
+						try {
+							pi.registerProvider("ext-reload-p", {
+								api: apiName,
+								streamSimple: makeHandler("retiring"),
+								baseUrl: "http://127.0.0.1:9/retiring",
+								apiKey: envRef,
+								models: [testModelDef("m-retiring")],
+							});
+							shutdownAttempts.push("overwrite-succeeded");
+						} catch {
+							shutdownAttempts.push("overwrite-rejected");
+						}
+						try {
+							pi.registerProvider("retiring-orphan", {
+								api: "openai-completions",
+								baseUrl: "http://127.0.0.1:9/orphan",
+								apiKey: envRef,
+								models: [testModelDef("orphan-m")],
+							});
+							shutdownAttempts.push("orphan-succeeded");
+						} catch {
+							shutdownAttempts.push("orphan-rejected");
+						}
+						pi.unregisterProvider("candidate-only-p");
+					});
+				},
+			],
+		});
+		await loader.reload();
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			settingsManager: SettingsManager.inMemory(),
+			resourceLoader: loader,
+			authStorage,
+			modelRegistry,
+			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+			executionLoopMode: "legacy_goal",
+			systemOneEnabled: false,
+		});
+		try {
+			await session.bindExtensions({ onError: () => {} });
+			phase = "candidate";
+			await session.reload();
+			expect(shutdownAttempts).toEqual(["overwrite-rejected", "orphan-rejected"]);
+			expect(modelRegistry.find("ext-reload-p", "m-candidate")?.id).toBe("m-candidate");
+			expect(modelRegistry.find("candidate-only-p", "cand-only-m")?.id).toBe("cand-only-m");
+			expect(modelRegistry.find("retiring-orphan", "orphan-m")).toBeUndefined();
+			getApiProvider(apiName)!.streamSimple(probe, ctx);
+			expect(hits).toEqual(["candidate"]);
+		} finally {
+			modelRegistry.unregisterProviders(["ext-reload-p", "candidate-only-p", "retiring-orphan"]);
 			await session.disposeAndWait();
 		}
 	});
@@ -2580,6 +2836,71 @@ describe("SDK public surface", () => {
 			expect(hits).toEqual(["B", "B", "A"]);
 		} finally {
 			registry.unregisterProviders(["ix-p", "move-a", "move-b"]);
+		}
+	});
+
+	it("tracks binding-owner positions across metadata edits and cloned OAuth replacements", () => {
+		const apiX = "sdk-owner-pos-api-x" as Api;
+		const oauthId = "sdk-cloned-oauth-owner";
+		const envRef = ["$SDK", "OWNER", "POS", "KEY"].join("_");
+		const { hits, makeHandler, ctx, probe } = createStreamProbe(apiX);
+		const registry = ModelRegistry.inMemory(AuthStorage.inMemory());
+		const otherRegistry = ModelRegistry.inMemory(AuthStorage.inMemory());
+		const makeOAuth = (name: string) => ({
+			name,
+			login: async () => ({ type: "oauth" as const, access: name, refresh: name, expires: 0 }),
+			refreshToken: async (cred: { access: string; refresh: string; expires: number }) => cred,
+			getApiKey: () => name,
+		});
+		try {
+			// (a) Q shadows P on X; A replaces P's stream on X, then B and C edit metadata only.
+			// Rolling back A while B and C remain live restores P's original stream behind Q.
+			registry.registerProvider("owner-p", {
+				api: apiX,
+				streamSimple: makeHandler("P-base"),
+				baseUrl: "http://127.0.0.1:9/p",
+				apiKey: envRef,
+				models: [testModelDef("p-m")],
+			});
+			registry.registerProvider("owner-q", {
+				api: apiX,
+				streamSimple: makeHandler("Q"),
+				baseUrl: "http://127.0.0.1:9/q",
+				apiKey: envRef,
+				models: [testModelDef("q-m")],
+			});
+			const txA = registry.beginProviderTransaction();
+			registry.registerProviderInTransaction("owner-p", { api: apiX, streamSimple: makeHandler("P-A") }, txA);
+			const txB = registry.beginProviderTransaction();
+			registry.registerProviderInTransaction("owner-p", { headers: { "x-b": "1" } }, txB);
+			const txC = registry.beginProviderTransaction();
+			registry.registerProviderInTransaction("owner-p", { headers: { "x-c": "1" } }, txC);
+			getApiProvider(apiX)!.streamSimple(probe, ctx);
+			expect(hits).toEqual(["P-A"]);
+
+			registry.rollbackProviderTransaction(txA);
+			getApiProvider(apiX)!.streamSimple(probe, ctx);
+			expect(hits).toEqual(["P-A", "Q"]);
+			registry.unregisterProviders(["owner-q"]);
+			getApiProvider(apiX)!.streamSimple(probe, ctx);
+			expect(hits).toEqual(["P-A", "Q", "P-base"]);
+
+			// (b) Cloned OAuth: A writes OAuth1, B writes OAuth2, another registry R registers OAuth3 after B.
+			// Rolling back A must keep B behind R instead of appending B above R.
+			const oTxA = registry.beginProviderTransaction();
+			registry.registerProviderInTransaction(oauthId, { oauth: makeOAuth("oauth1") }, oTxA);
+			const oTxB = registry.beginProviderTransaction();
+			registry.registerProviderInTransaction(oauthId, { oauth: makeOAuth("oauth2") }, oTxB);
+			otherRegistry.registerProvider(oauthId, { oauth: makeOAuth("oauth3") });
+			expect(getOAuthProvider(oauthId)?.name).toBe("oauth3");
+
+			registry.rollbackProviderTransaction(oTxA);
+			expect(getOAuthProvider(oauthId)?.name).toBe("oauth3");
+			otherRegistry.unregisterProviders([oauthId]);
+			expect(getOAuthProvider(oauthId)?.name).toBe("oauth2");
+		} finally {
+			registry.unregisterProviders(["owner-p", "owner-q", oauthId]);
+			otherRegistry.unregisterProviders([oauthId]);
 		}
 	});
 });

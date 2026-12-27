@@ -41,6 +41,20 @@ import {
 } from "./edge-policy.ts";
 import { thirdPartyProtectedWritePaths } from "./lane-private-paths.ts";
 import type { LocalTestPermission, WorkerTestCaller } from "./local-test-permission.ts";
+import {
+	expandShellVars,
+	expandTildeRaw,
+	findDeleteRoots,
+	isDriveRelativePath,
+	isFullyAbsolutePath,
+	isTempOrScratchPath,
+	quotePosixArg,
+	resolveMktempTarget,
+	SHELL_VAR_ASSIGN_RE,
+	UNKNOWN_CWD,
+	UNKNOWN_VAR,
+	UNRESOLVED_SHELL_VALUE,
+} from "./repo-tier-shell-vars.ts";
 import { createLocalTestExecutionChecker } from "./test-execution-guard.ts";
 
 export type { RepoTier, RepoTierOverride, RepoTierRule, RepoTiersManifest };
@@ -354,10 +368,7 @@ function tryRealpath(p: string): string | undefined {
 	}
 }
 const REBUILDABLE_CACHE_RE = /^(?:__pycache__|\.(?:pytest_cache|mypy_cache|ruff_cache|vitest|turbo|next|nuxt))$/;
-const SHELL_VAR_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
-const SHELL_VAR_REF_RE = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))/g;
 const [MAX_SHELL_COMPOUND_DEPTH, MAX_COMPOUND_VISITS] = [6, 256];
-const [UNRESOLVED_SHELL_VALUE, UNKNOWN_VAR] = ["$__unresolved__", "\0unknown"];
 type WalkCtx = { scopeCwd: string; repoTier: RepoTier; scratchDirs: readonly string[]; budget: { visits: number } };
 const ungrantable = (operation: string, reason: string): EdgeOperation => ({
 	class: "settings.authority",
@@ -370,114 +381,7 @@ const spendBudget = (budget: { visits: number }, ops: EdgeOperation[]): boolean 
 	if (budget.visits === MAX_COMPOUND_VISITS + 1) ops.push(ungrantable("shell", "compound limit (Tier 1)"));
 	return false;
 };
-function expandShellVars(raw: string, vars: ReadonlyMap<string, string>, depth = 0): string {
-	if (depth > 4) return raw;
-	return raw.replace(SHELL_VAR_REF_RE, (full, braced?: string, fallback?: string, plain?: string) => {
-		const key = braced ?? plain ?? "";
-		const bound = vars.get(key);
-		if (bound === UNKNOWN_VAR) return UNRESOLVED_SHELL_VALUE;
-		if (bound !== undefined && (fallback === undefined || bound !== "")) return bound;
-		if (key === "TMPDIR" || key === "TMP" || key === "TEMP") {
-			const envVal = process.env[key];
-			if (envVal) return envVal;
-			return fallback !== undefined ? expandShellVars(fallback, vars, depth + 1) : tmpdir();
-		}
-		return fallback !== undefined ? expandShellVars(fallback, vars, depth + 1) : full;
-	});
-}
-function hasParentTraversal(value: string): boolean {
-	return /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(value);
-}
-/** Strictly resolve `$(mktemp ...)` under GNU semantics; fails closed on unknown flags, unresolved vars, or `..`. */
-function resolveMktempTarget(
-	rawValue: string,
-	cwd: string,
-	vars: ReadonlyMap<string, string>,
-	_scratchDirs: readonly string[],
-): string | undefined {
-	const trimmed = rawValue.trim();
-	const outer = tokenizeShellCommand(trimmed, "posix", { compound: true });
-	const exps = outer?.length === 1 && outer[0]?.kind === "arg" ? outer[0].expansions : undefined;
-	if (exps?.length !== 1 || exps[0]?.kind !== "command") return undefined;
-	const body = exps[0].body;
-	if (trimmed !== `$(${body})` && trimmed !== `\`${body}\``) return undefined;
-	const innerTokens = tokenizeShellCommand(body.trim(), "posix", { compound: true });
-	if (!innerTokens?.length) return undefined;
-	const argv: string[] = [];
-	for (const token of innerTokens) {
-		if (token.kind !== "arg") return undefined;
-		const nested = extractNestedExpansionScripts(token.expansions);
-		if (nested.scripts.length > 0 || nested.unresolved.length > 0) return undefined;
-		argv.push(token.value);
-	}
-	if (commandBasename(argv[0]!) !== "mktemp") return undefined;
-	let [hasT, hasTmpdirFlag, endOfOpts] = [false, false, false];
-	let [baseDir, suffix] = [undefined as string | undefined, undefined as string | undefined];
-	const templates: string[] = [];
-	for (let i = 1; i < argv.length; i++) {
-		const arg = argv[i]!;
-		if (endOfOpts || !arg.startsWith("-") || arg === "-") templates.push(arg);
-		else if (arg === "--") endOfOpts = true;
-		else if (/^(?:-[duqt]+|--(?:directory|dry-run|quiet))$/.test(arg))
-			hasT ||= arg.startsWith("-") && !arg.startsWith("--") && arg.includes("t");
-		else if (arg === "-p") {
-			baseDir = argv[++i];
-			if (!baseDir) return undefined;
-		} else if (arg.startsWith("-p")) baseDir = arg.slice(2);
-		else if (arg === "--tmpdir" || arg === "--tmpdir=") hasTmpdirFlag = true;
-		else if (arg.startsWith("--tmpdir=")) baseDir = arg.slice(9);
-		else if (arg === "--suffix") {
-			suffix = argv[++i];
-			if (suffix === undefined) return undefined;
-		} else if (arg.startsWith("--suffix=")) suffix = arg.slice(9);
-		else return undefined;
-	}
-	const bad = (s: string) => /[$`\0]/.test(s) || hasParentTraversal(s);
-	const hasSlash = (s: string) => s.includes("/") || s.includes("\\");
-	if (templates.length > 1 || (suffix !== undefined && (hasSlash(suffix) || bad(suffix)))) return undefined;
-	const expTpl = templates[0] !== undefined ? expandShellVars(templates[0], vars) : undefined;
-	const expBase = baseDir !== undefined ? expandShellVars(baseDir, vars) : undefined;
-	if ((expTpl !== undefined && bad(expTpl)) || (expBase !== undefined && bad(expBase))) return undefined;
-	const fileName = `${expTpl ?? "tmp.XXXXXX"}${suffix ?? ""}`;
-	if (expBase !== undefined || hasT || hasTmpdirFlag || expTpl === undefined) {
-		if (expTpl !== undefined && hasSlash(expTpl)) return undefined;
-		const envTmp = vars.has("TMPDIR") ? vars.get("TMPDIR") : (process.env.TMPDIR ?? tmpdir());
-		if (expBase === undefined && (!envTmp || bad(envTmp) || !nodePath.isAbsolute(envTmp))) return undefined;
-		return nodePath.resolve(expBase !== undefined ? nodePath.resolve(cwd, expandPath(expBase)) : envTmp!, fileName);
-	}
-	return nodePath.resolve(cwd, expandPath(fileName));
-}
-function isTempOrScratchPath(resolved: string, extraScratchDirs: readonly string[]): boolean {
-	if (nodePath.basename(resolved) === ".git") return false;
-	const parsedRoot = nodePath.parse(resolved).root;
-	const roots = ["/tmp", parsedRoot ? nodePath.join(parsedRoot, "tmp") : "/tmp", tmpdir(), ...extraScratchDirs];
-	if (process.env.TMPDIR) roots.push(process.env.TMPDIR);
-	return roots.some((root) => {
-		const abs = nodePath.resolve(root);
-		return resolved !== abs && pathContains(abs, resolved);
-	});
-}
-const UNKNOWN_CWD = "\0__unknown_cwd__";
-const isFullyAbsolutePath = (p: string): boolean =>
-	nodePath.isAbsolute(p) && (process.platform !== "win32" || /^[a-zA-Z]:[\\/]|^\\\\/.test(p));
-const expandTildeRaw = (p: string): string => (p === "~" ? homedir() : /^~[\\/]/.test(p) ? homedir() + p.slice(1) : p);
-const isDriveRelativePath = (p: string): boolean => /^[a-zA-Z]:(?![\\/])/.test(p);
-const quotePosixArg = (arg: string): string => `'${arg.replace(/'/g, `'\\''`)}'`;
 const GIT_SHELL_POS_PARAM_RE = /\$(?:\d+|[@*#]|\{(?:\d+|[@*#]))/;
-function findDeleteRoots(rest: readonly string[]): string[] | undefined {
-	if (rest.some((a) => /^-files0-from(?:=|$)/.test(a))) return undefined;
-	const roots: string[] = [];
-	let i = 0;
-	for (; i < rest.length; i++) {
-		const a = rest[i]!;
-		if (a === "-f" && i + 1 < rest.length) roots.push(rest[++i]!);
-		else if (a === "-f") return undefined;
-		else if (a === "-D") i++;
-		else if (!/^(?:-[HLPEdsxX]|-O\d?)$/.test(a)) break;
-	}
-	for (; i < rest.length && !/^(?:-|[()!,]$)/.test(rest[i]!); i++) roots.push(rest[i]!);
-	return roots.length > 0 ? roots : ["."];
-}
 function classifyShellArgv(
 	argv: readonly string[],
 	cwd: string,
@@ -947,12 +851,25 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 		for (const [k, v] of prefix) applyShellAssignment(k, v, { cwd: ts.cwd, vars: cmdVars }, scratchDirs);
 		const cmdName = commandBasename(seg[0]!);
 		let [sawF, sawV, readVar] = [false, false, false];
+		const poisonAll = () => {
+			ts.vars.set("*", UNKNOWN_VAR);
+			for (const k of ts.vars.keys()) {
+				ts.vars.set(k, UNKNOWN_VAR);
+				touched?.add(k);
+			}
+			touched?.add("*");
+		};
 		const drop = (raw: string) => {
-			const name = raw.replace(/\[.*$/u, "");
-			if (cmdName !== "unset" || raw.includes("[")) ts.vars.set(name, UNKNOWN_VAR);
+			const resolved = expandShellVars(raw, cmdVars);
+			if (cmdName === "read") readVar = true;
+			if (!/^[A-Za-z_]\w*(?:\[[^\]]*\])?$/u.test(resolved)) {
+				poisonAll();
+				return;
+			}
+			const name = resolved.replace(/\[.*$/u, "");
+			if (cmdName !== "unset" || resolved.includes("[")) ts.vars.set(name, UNKNOWN_VAR);
 			else if (name === "TMPDIR" || name === "CDPATH") ts.vars.set(name, "");
 			else ts.vars.delete(name);
-			if (cmdName === "read") readVar = true;
 			touched?.add(name);
 		};
 		const isDecl = /^(?:export|declare|typeset|local|readonly)$/u.test(cmdName);
@@ -978,10 +895,15 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 				} else if (!end && a.startsWith("-")) {
 					if (cmdName === "unset") [sawF, sawV] = [sawF || a.includes("f"), sawV || a.includes("v")];
 				} else if (isDecl) {
-					const m = SHELL_VAR_ASSIGN_RE.exec(a);
-					if (m && allowUnset) applyShellAssignment(m[1]!, m[2]!, ts, scratchDirs, touched);
-					else if (m || /^[A-Za-z_]\w*\+=/u.test(a)) drop(a.replace(/\+?=.*/su, ""));
-					else if ((redecl || (cmdName === "export" && a === "CDPATH")) && /^[A-Za-z_]\w*$/u.test(a)) drop(a);
+					const ea = expandShellVars(a, cmdVars);
+					if (ea.includes("$") || ea.includes("`")) poisonAll();
+					else {
+						const m = SHELL_VAR_ASSIGN_RE.exec(ea);
+						if (m && ea === a && allowUnset) applyShellAssignment(m[1]!, m[2]!, ts, scratchDirs, touched);
+						else if (m || /^[A-Za-z_]\w*\+=/u.test(ea)) drop(ea.replace(/\+?=.*/su, ""));
+						else if ((redecl || (cmdName === "export" && ea === "CDPATH")) && /^[A-Za-z_]\w*$/u.test(ea))
+							drop(ea);
+					}
 				} else if (cmdName !== "unset" || (!(sawF && sawV) && !sawF)) drop(a);
 			}
 			if (cmdName === "read" && !readVar) drop("REPLY");
@@ -1007,56 +929,110 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 		}
 		return ops;
 	}
-	const walkNodes = (nodes: readonly ShellCompoundNode[], cur: ShellWalkState, touched?: Set<string>): void => {
-		for (const node of nodes) {
-			if (!spendBudget(budget, ops)) {
-				[cur.cwd, cur.physical] = [UNKNOWN_CWD, "unknown"];
-				return;
-			}
-			for (const redir of node.redirections) inspectToken(redir.target, cur);
-			if (node.kind === "simple") {
-				const ts = node.piped ? clone(cur) : cur;
-				const words = node.words.map((w) => {
-					inspectToken(w, ts);
-					return w.value;
-				});
-				handleSimple(words, ts, node.piped ? undefined : touched, true);
-			} else if (node.kind === "group") {
-				const iso = node.subshell || node.piped;
-				walkNodes(node.body, iso ? clone(cur) : cur, iso ? undefined : touched);
-			} else if (node.kind === "if" || node.kind === "case" || node.kind === "loop") {
-				const bt = new Set<string>(node.kind === "loop" && node.variable ? [node.variable.value] : []);
-				let [nextCwd, nextPhysical] = [cur.cwd, cur.physical];
-				const dropVars = (s: ShellWalkState) => {
-					for (const n of bt) s.vars.set(n, UNKNOWN_VAR);
-				};
-				const run = (list: readonly ShellCompoundNode[], base: ShellWalkState) => {
-					const st = clone(base);
-					walkNodes(list, st, bt);
-					if (st.cwd !== cur.cwd) nextCwd = UNKNOWN_CWD;
-					if (st.physical !== cur.physical) nextPhysical = "unknown";
-					return st;
-				};
-				if (node.kind === "if")
-					for (let i = 0, b = cur; i < node.lists.length; i += 2) {
-						b = run(node.lists[i]!, b);
-						if (i + 1 < node.lists.length) run(node.lists[i + 1]!, b);
-					}
-				else if (node.kind === "loop") {
-					run(node.body, run(node.condition, cur));
-					const changed = nextCwd !== cur.cwd || nextPhysical !== cur.physical;
-					const newTaint = changed || [...bt].some((n) => cur.vars.get(n) !== UNKNOWN_VAR);
-					if (budget.visits <= MAX_COMPOUND_VISITS && newTaint) {
-						const it: ShellWalkState = { cwd: nextCwd, vars: new Map(cur.vars), physical: nextPhysical };
-						dropVars(it);
-						run(node.body, run(node.condition, it));
-					}
-				} else for (const list of node.lists) run(list, cur);
-				[cur.cwd, cur.physical] = [nextCwd, nextPhysical];
-				dropVars(cur);
-				for (const name of bt) touched?.add(name);
+	const mergeStates = (a: ShellWalkState, b: ShellWalkState, touched?: Set<string>): ShellWalkState => {
+		const vars = new Map<string, string>();
+		for (const k of new Set([...a.vars.keys(), ...b.vars.keys()])) {
+			if (k === "*") {
+				vars.set("*", UNKNOWN_VAR);
+				touched?.add("*");
+			} else if (a.vars.get(k) === b.vars.get(k)) {
+				const v = a.vars.get(k);
+				if (v !== undefined) vars.set(k, v);
+			} else {
+				vars.set(k, UNKNOWN_VAR);
+				touched?.add(k);
 			}
 		}
+		return {
+			cwd: a.cwd === b.cwd ? a.cwd : UNKNOWN_CWD,
+			physical: a.physical === b.physical ? a.physical : "unknown",
+			vars,
+		};
+	};
+	const execNode = (node: ShellCompoundNode, cur: ShellWalkState, touched?: Set<string>): boolean => {
+		if (!spendBudget(budget, ops)) {
+			[cur.cwd, cur.physical] = [UNKNOWN_CWD, "unknown"];
+			return false;
+		}
+		for (const redir of node.redirections) inspectToken(redir.target, cur);
+		if (node.kind === "simple") {
+			const ts = node.piped ? clone(cur) : cur;
+			const words = node.words.map((w) => {
+				inspectToken(w, ts);
+				return w.value;
+			});
+			handleSimple(words, ts, node.piped ? undefined : touched, true);
+		} else if (node.kind === "group") {
+			const iso = node.subshell || node.piped;
+			walkNodes(node.body, iso ? clone(cur) : cur, iso ? undefined : touched);
+		} else if (node.kind === "if" || node.kind === "case" || node.kind === "loop") {
+			const bt = new Set<string>(node.kind === "loop" && node.variable ? [node.variable.value] : []);
+			let [nextCwd, nextPhysical] = [cur.cwd, cur.physical];
+			const dropVars = (s: ShellWalkState) => {
+				for (const n of bt) s.vars.set(n, UNKNOWN_VAR);
+			};
+			const run = (list: readonly ShellCompoundNode[], base: ShellWalkState) => {
+				const st = clone(base);
+				walkNodes(list, st, bt);
+				if (st.cwd !== cur.cwd) nextCwd = UNKNOWN_CWD;
+				if (st.physical !== cur.physical) nextPhysical = "unknown";
+				return st;
+			};
+			if (node.kind === "if")
+				for (let i = 0, b = cur; i < node.lists.length; i += 2) {
+					b = run(node.lists[i]!, b);
+					if (i + 1 < node.lists.length) run(node.lists[i + 1]!, b);
+				}
+			else if (node.kind === "loop") {
+				run(node.body, run(node.condition, cur));
+				const changed = nextCwd !== cur.cwd || nextPhysical !== cur.physical;
+				const newTaint = changed || [...bt].some((n) => cur.vars.get(n) !== UNKNOWN_VAR);
+				if (budget.visits <= MAX_COMPOUND_VISITS && newTaint) {
+					const it: ShellWalkState = { cwd: nextCwd, vars: new Map(cur.vars), physical: nextPhysical };
+					dropVars(it);
+					run(node.body, run(node.condition, it));
+				}
+			} else for (const list of node.lists) run(list, cur);
+			[cur.cwd, cur.physical] = [nextCwd, nextPhysical];
+			dropVars(cur);
+			for (const name of bt) touched?.add(name);
+		}
+		return true;
+	};
+	const walkNodes = (nodes: readonly ShellCompoundNode[], cur: ShellWalkState, touched?: Set<string>): void => {
+		let [andSt, orSt] = [undefined as ShellWalkState | undefined, undefined as ShellWalkState | undefined];
+		const flush = () => {
+			if (!andSt || !orSt) return;
+			const m = mergeStates(andSt, orSt, touched);
+			[cur.cwd, cur.physical, andSt, orSt] = [m.cwd, m.physical, undefined, undefined];
+			cur.vars.clear();
+			for (const [k, v] of m.vars) cur.vars.set(k, v);
+		};
+		for (let i = 0; i < nodes.length; i++) {
+			const node = nodes[i]!;
+			if (node.piped) {
+				if (!execNode(node, clone(andSt ?? cur))) return;
+			} else if (node.listOp === "&&" || node.listOp === "||") {
+				andSt ??= clone(cur);
+				orSt ??= clone(cur);
+				const isAnd = node.listOp === "&&";
+				const target = isAnd ? andSt : orSt;
+				const skipped = clone(target);
+				if (!execNode(node, target, touched)) {
+					[cur.cwd, cur.physical] = [UNKNOWN_CWD, "unknown"];
+					return;
+				}
+				const joined = mergeStates(skipped, target, touched);
+				if (isAnd) orSt = mergeStates(orSt, joined, touched);
+				else andSt = mergeStates(andSt, joined, touched);
+			} else {
+				flush();
+				if (!execNode(node, cur, touched)) return;
+				const next = nodes[i + 1];
+				if (next && !next.piped && next.listOp) [andSt, orSt] = [clone(cur), clone(cur)];
+			}
+		}
+		flush();
 	};
 	walkNodes(parsed, st);
 	return ops;

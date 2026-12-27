@@ -94,7 +94,11 @@ export function compileRulesFromText(text: string, sourcePath: string): Semantic
 		rules: SemanticRule[] = [];
 	let currentPhase: RulePhase = "mutation";
 	let openFence: { char: string; len: number; maxIndent: number; minContainerIndent: number } | undefined;
-	let containerIndent = 0;
+	const containerIndents: number[] = [];
+	const containerIndent = () => containerIndents.at(-1) ?? 0;
+	const popContainersAbove = (cols: number) => {
+		while (containerIndents.length > 0 && containerIndents.at(-1)! > cols) containerIndents.pop();
+	};
 	for (let i = 0; i < lines.length; i++) {
 		const raw = lines[i]!;
 		if (openFence) {
@@ -104,7 +108,7 @@ export function compileRulesFromText(text: string, sourcePath: string): Semantic
 				leadingIndentCols(raw) < openFence.minContainerIndent
 			) {
 				openFence = undefined;
-				containerIndent = 0;
+				popContainersAbove(leadingIndentCols(raw));
 			} else {
 				const closeMatch = /^([ \t]*)(`{3,}|~{3,})[ \t]*$/.exec(raw);
 				if (
@@ -118,20 +122,18 @@ export function compileRulesFromText(text: string, sourcePath: string): Semantic
 				continue;
 			}
 		}
-		if (raw.trim().length > 0 && leadingIndentCols(raw) < containerIndent) {
-			containerIndent = 0;
-		}
+		if (raw.trim().length > 0) popContainersAbove(leadingIndentCols(raw));
 		const listMatch = /^([ \t]*)((?:[-*+]|\d+[.)])[ \t]+)(.*)$/.exec(raw);
-		const prevIndent = containerIndent;
+		const prevIndent = containerIndent();
 		const listIndentCols = listMatch ? advanceIndentCols(listMatch[1]!) : 0;
-		if (listMatch) {
-			containerIndent = advanceIndentCols(listMatch[2]!, listIndentCols);
+		if (listMatch && listIndentCols <= prevIndent + 3) {
+			containerIndents.push(advanceIndentCols(listMatch[2]!, listIndentCols));
 		}
 		const fenceTarget = listMatch ? listMatch[3]! : raw;
 		const openMatch = /^([ \t]*)(`{3,}|~{3,})/.exec(fenceTarget);
 		if (
 			openMatch &&
-			(listMatch ? listIndentCols <= prevIndent + 3 : advanceIndentCols(openMatch[1]!) <= containerIndent + 3)
+			(listMatch ? listIndentCols <= prevIndent + 3 : advanceIndentCols(openMatch[1]!) <= containerIndent() + 3)
 		) {
 			const markerText = openMatch[2]!;
 			const info = fenceTarget.slice(openMatch[0].length);
@@ -139,8 +141,8 @@ export function compileRulesFromText(text: string, sourcePath: string): Semantic
 				openFence = {
 					char: markerText[0]!,
 					len: markerText.length,
-					maxIndent: containerIndent + 3,
-					minContainerIndent: containerIndent,
+					maxIndent: containerIndent() + 3,
+					minContainerIndent: containerIndent(),
 				};
 				continue;
 			}

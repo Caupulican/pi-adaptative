@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from "node:child_process";
 import { lstatSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { findRepositoryGitDirectory, readCommonGitDir } from "../../kernel/path-scope.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
@@ -252,6 +252,173 @@ function gitOutput(repoRoot: string, args: readonly string[], options?: GitRunOp
 
 function gitText(repoRoot: string, args: readonly string[], options?: GitRunOptions): Promise<string> {
 	return gitOutput(repoRoot, args, options).then((text) => text.trim());
+}
+
+async function gitExec(
+	repoRoot: string,
+	args: readonly string[],
+	options?: GitRunOptions,
+): Promise<{
+	code: number;
+	stdout: string;
+	stderr: string;
+	killed: boolean;
+	truncated: boolean;
+	errorMessage?: string;
+}> {
+	const result = await execCommand("git", [...args], repoRoot, {
+		signal: options?.signal,
+		timeout: options?.network ? NETWORK_GIT_TIMEOUT_MS : LOCAL_GIT_TIMEOUT_MS,
+		maxBuffer: GIT_OUTPUT_MAX_BYTES,
+		env: {
+			...withoutInheritedGitLocation(),
+			GIT_TERMINAL_PROMPT: "0",
+			GCM_INTERACTIVE: "never",
+			...options?.env,
+		},
+	});
+	return {
+		code: result.code,
+		stdout: result.stdout,
+		stderr: result.stderr,
+		killed: result.killed,
+		truncated: result.stdoutTruncated || result.stderrTruncated,
+		errorMessage: result.errorMessage,
+	};
+}
+
+function throwIfGitResultAbnormal(result: Awaited<ReturnType<typeof gitExec>>): void {
+	if (result.killed || result.truncated || result.errorMessage !== undefined) {
+		const detail = String(result.stderr || result.errorMessage || "git failed")
+			.trim()
+			.slice(0, 500);
+		throw new Error(detail || "git failed");
+	}
+}
+
+async function gitRawOutput(repoRoot: string, args: readonly string[], options?: GitRunOptions): Promise<string> {
+	const result = await gitExec(repoRoot, args, options);
+	throwIfGitResultAbnormal(result);
+	if (result.code !== 0) {
+		const detail = String(result.stderr || "git failed")
+			.trim()
+			.slice(0, 500);
+		throw new Error(detail || "git failed");
+	}
+	return result.stdout;
+}
+
+async function assertTagRefQueryAbsent(
+	repoRoot: string,
+	args: readonly string[],
+	presentError: string,
+	signal?: AbortSignal,
+): Promise<void> {
+	const result = await gitExec(repoRoot, args, { signal });
+	throwIfGitResultAbnormal(result);
+	if (result.code === 0) throw new Error(presentError);
+	if (result.code !== 1) {
+		const detail = String(result.stderr || "git failed")
+			.trim()
+			.slice(0, 500);
+		throw new Error(detail || "git failed");
+	}
+}
+
+async function assertDirectTagRef(repoRoot: string, ref: string, signal?: AbortSignal): Promise<void> {
+	await assertTagRefQueryAbsent(repoRoot, ["symbolic-ref", "-q", ref], "tag_ref_symbolic", signal);
+}
+
+async function assertDirectTagRefAbsent(repoRoot: string, ref: string, signal?: AbortSignal): Promise<void> {
+	await assertDirectTagRef(repoRoot, ref, signal);
+	await assertTagRefQueryAbsent(repoRoot, ["rev-parse", "--verify", "-q", ref], "tag_already_exists", signal);
+}
+
+async function shouldSignAnnotatedTag(repoRoot: string, signal?: AbortSignal): Promise<boolean> {
+	const gpgSign = await gitText(repoRoot, ["config", "--type=bool", "--default=false", "--get", "tag.gpgSign"], {
+		signal,
+	});
+	const forceSignAnnotated = await gitText(
+		repoRoot,
+		["config", "--type=bool", "--default=false", "--get", "tag.forceSignAnnotated"],
+		{ signal },
+	);
+	return gpgSign === "true" || forceSignAnnotated === "true";
+}
+
+function parseGitConfigNullPairs(raw: string): string[] {
+	const args: string[] = [];
+	for (const entry of raw.split("\0")) {
+		if (!entry) continue;
+		const nl = entry.indexOf("\n");
+		if (nl <= 0) continue;
+		const key = entry.slice(0, nl);
+		const value = entry.slice(nl + 1);
+		args.push("-c", `${key}=${value}`);
+	}
+	return args;
+}
+
+function formatAlternateObjectsDir(objectsDir: string): string {
+	const entry =
+		objectsDir.includes(delimiter) || objectsDir.startsWith('"')
+			? `"${objectsDir.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`
+			: objectsDir;
+	return process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES
+		? `${entry}${delimiter}${process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES}`
+		: entry;
+}
+
+async function createSignedTagObject(
+	deliveryRoot: string,
+	tagName: string,
+	sha: string,
+	signal?: AbortSignal,
+): Promise<string> {
+	const tmpDir = createProcessScratchDirectory("pi-signed-tag-");
+	try {
+		const objectFormat = await gitText(deliveryRoot, ["rev-parse", "--show-object-format"], { signal });
+		const objectsDir = resolve(
+			deliveryRoot,
+			await gitText(deliveryRoot, ["rev-parse", "--git-path", "objects"], { signal }),
+		);
+		const cfgResult = await gitExec(deliveryRoot, ["config", "--null", "--get-regexp", "^(user|gpg|tag|i18n)\\."], {
+			signal,
+		});
+		throwIfGitResultAbnormal(cfgResult);
+		if (cfgResult.code !== 0 && cfgResult.code !== 1) {
+			const detail = String(cfgResult.stderr || "git failed")
+				.trim()
+				.slice(0, 500);
+			throw new Error(detail || "git failed");
+		}
+		const configArgs = cfgResult.code === 0 ? parseGitConfigNullPairs(cfgResult.stdout) : [];
+		await gitText(deliveryRoot, ["init", "--bare", `--object-format=${objectFormat}`, tmpDir], { signal });
+		const env: NodeJS.ProcessEnv = {
+			GIT_ALTERNATE_OBJECT_DIRECTORIES: formatAlternateObjectsDir(objectsDir),
+		};
+		await gitText(
+			deliveryRoot,
+			[`--git-dir=${tmpDir}`, ...configArgs, "tag", "-s", "-m", tagName, "--", tagName, sha],
+			{
+				signal,
+				env,
+			},
+		);
+		const signedObjSha = await gitText(deliveryRoot, ["--git-dir", tmpDir, "rev-parse", `refs/tags/${tagName}`], {
+			signal,
+			env,
+		});
+		const rawTag = await gitRawOutput(deliveryRoot, ["--git-dir", tmpDir, "cat-file", "tag", signedObjSha], {
+			signal,
+			env,
+		});
+		const importedSha = await gitTextWithInput(deliveryRoot, ["mktag"], rawTag, { signal });
+		if (importedSha !== signedObjSha) throw new Error("tag_object_invalid");
+		return importedSha;
+	} finally {
+		removeProcessScratchDirectory(tmpDir);
+	}
 }
 
 async function gitTextWithInput(
@@ -653,22 +820,36 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			const sha = typeof targetSha === "string" ? targetSha : "";
 			if (!tagName.trim()) throw new Error("tag_name_required");
 			if (/[\r\n\0]/.test(tagName)) throw new Error("tag_name_invalid");
+			const ref = `refs/tags/${tagName}`;
+			try {
+				await gitText(deliveryRoot, ["check-ref-format", ref], { signal });
+			} catch {
+				throw new Error("tag_name_invalid");
+			}
 			await requireCleanHead(sha, signal);
+			await assertDirectTagRefAbsent(deliveryRoot, ref, signal);
 			beforeWrite?.();
 			assertVerifiedWorktree();
 			await requireCleanHead(sha, signal);
-			const ident = await gitText(deliveryRoot, ["var", "GIT_COMMITTER_IDENT"], { signal });
-			const objectSha = await gitTextWithInput(
-				deliveryRoot,
-				["mktag"],
-				`object ${sha}\ntype commit\ntag ${tagName}\ntagger ${ident}\n\n${tagName}\n`,
-				{ signal },
-			);
+			await assertDirectTagRefAbsent(deliveryRoot, ref, signal);
+			const mustSign = await shouldSignAnnotatedTag(deliveryRoot, signal);
+			const objectSha = mustSign
+				? await createSignedTagObject(deliveryRoot, tagName, sha, signal)
+				: await (async () => {
+						const ident = await gitText(deliveryRoot, ["var", "GIT_COMMITTER_IDENT"], { signal });
+						return gitTextWithInput(
+							deliveryRoot,
+							["mktag"],
+							`object ${sha}\ntype commit\ntag ${tagName}\ntagger ${ident}\n\n${tagName}\n`,
+							{ signal },
+						);
+					})();
 			if (!/^[0-9a-f]{40,64}$/iu.test(objectSha)) throw new Error("tag_object_invalid");
 			const commitSha = await gitText(deliveryRoot, ["rev-parse", `${objectSha}^{}`], { signal });
 			if (commitSha !== sha) throw new Error("tag_commit_mismatch");
 			assertVerifiedWorktree();
-			await gitText(deliveryRoot, ["update-ref", `refs/tags/${tagName}`, objectSha, "0".repeat(objectSha.length)], {
+			await assertDirectTagRefAbsent(deliveryRoot, ref, signal);
+			await gitText(deliveryRoot, ["update-ref", "--no-deref", ref, objectSha, "0".repeat(objectSha.length)], {
 				signal,
 			});
 			return { tag: tagName, targetSha: commitSha, objectSha };
@@ -683,12 +864,14 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			if (!name) throw new Error("tag_name_required");
 			if (!remote) throw new Error("tag_push_upstream_unavailable");
 			const ref = `refs/tags/${name}`;
+			await assertDirectTagRef(deliveryRoot, ref, signal);
 			const object = await gitText(deliveryRoot, ["rev-parse", ref], { signal });
 			const commit = await gitText(deliveryRoot, ["rev-parse", `${object}^{}`], { signal });
 			if (expectedObject && object !== expectedObject) throw new Error("tag_object_mismatch");
 			if (commit !== expectedSha) throw new Error("tag_commit_mismatch");
 			beforeWrite?.();
 			assertVerifiedWorktree();
+			await assertDirectTagRef(deliveryRoot, ref, signal);
 			const objectNow = await gitText(deliveryRoot, ["rev-parse", ref], { signal });
 			const commitNow = await gitText(deliveryRoot, ["rev-parse", `${objectNow}^{}`], { signal });
 			if (objectNow !== (expectedObject ?? object)) throw new CandidateChangedBeforeDispatch("tag_object_mismatch");
@@ -738,7 +921,9 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		},
 		async proveTag(tag, signal) {
 			assertVerifiedWorktree();
-			const objectSha = await gitText(deliveryRoot, ["rev-parse", `refs/tags/${tag}`], { signal });
+			const ref = `refs/tags/${tag}`;
+			await assertDirectTagRef(deliveryRoot, ref, signal);
+			const objectSha = await gitText(deliveryRoot, ["rev-parse", ref], { signal });
 			const commitSha = await gitText(deliveryRoot, ["rev-parse", `${objectSha}^{}`], { signal });
 			return { tag, commitSha, objectSha };
 		},

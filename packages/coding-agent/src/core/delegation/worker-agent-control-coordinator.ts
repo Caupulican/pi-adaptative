@@ -137,7 +137,6 @@ export { buildWorkerTerminalHandoffContent };
 function unstartedTask(skipReason: string, messageId = "") {
 	return { started: false, steering: false, messageId, skipReason } as const;
 }
-
 export interface WorkerAgentControlCoordinatorOptions extends WorkerAgentWaitOptions {
 	agentDir: string;
 	/** The parent session's project root, used to resolve a goal's immutable write scopes. */
@@ -189,16 +188,13 @@ export interface WorkerAgentControlCoordinatorOptions extends WorkerAgentWaitOpt
 	/** Host cleanup hook invoked once when a logical worker agent is retired (or on replay). */
 	onAgentRetired?(agentId: string, replayed: boolean, options?: { suppressLaneNotice?: boolean }): void;
 }
-
 export interface WorkerAgentControlResourceSnapshot {
 	readonly stateListenerCount: number;
 	readonly reconcilingTaskBearingCount: number;
 	readonly scheduledReconciliationCount: number;
 	readonly loadedMailboxes: readonly WorkerAgentMailboxResourceSnapshot[];
 }
-
 export type { WorkerMailboxConversationMessage } from "./worker-mailbox-admission.ts";
-
 /** Sole owner of model-facing logical-agent controls and their durable inboxes. It deliberately owns no worker execution policy, provider loop, or terminal persistence. Those controller-owned callbacks keep this narrow port from becoming a second lifecycle authority. */
 export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 	private runtimeSnapshot() {
@@ -222,7 +218,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 	private readonly replyRouting: WorkerReplyRouting;
 	private readonly taskReconciler: WorkerTaskReconciler;
 	private readonly agentWaiter: WorkerAgentWaiter;
-
 	constructor(options: WorkerAgentControlCoordinatorOptions) {
 		this.options = options;
 		this.admit = (agent, operation) =>
@@ -251,7 +246,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 				}
 			},
 		});
-
 		this.transcript = new WorkerControlTranscript({
 			options: this.options,
 			conversations: this.conversations,
@@ -302,7 +296,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			latestAttemptsByAgent: latestAgentAttemptsByDurableOrder,
 		});
 	}
-
 	readHostEvents(query: HostEventQuery, scope: HostEventControlScope = {}): HostEventPage {
 		this.requireControl();
 		const runtime = this.options.getLifecycle().ledger.runtime;
@@ -312,7 +305,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			runtime.hostEvents.isSourceReady(sourceId),
 		);
 	}
-
 	changeHostEventSubscriptions(
 		input: HostEventSubscriptionChange,
 		scope: HostEventControlScope = {},
@@ -330,7 +322,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		);
 		return hostEventSubscriptionView(runtime.getSnapshot(), input.taskId);
 	}
-
 	private hostEventCaller(
 		snapshot: TaskRuntimeProjection,
 		scope: HostEventControlScope,
@@ -343,18 +334,15 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			);
 		return assertHostEventWorkerScope(snapshot, { agentId: scope.callerAgentId, ...scope.execution }, Date.now());
 	}
-
 	async deliverHostEvent(
 		delivery: HostEventDelivery,
 		signal: AbortSignal,
 	): Promise<"queued" | "dormant" | "unavailable"> {
 		return this.hostEventTransport.deliver(delivery, signal);
 	}
-
 	reconcileHostEventDelivery(delivery: HostEventDelivery): void {
 		this.hostEventTransport.reconcileDelivery(delivery);
 	}
-
 	/** Called synchronously after fitness/abort admission. Ordinary controls retain their next boundary; copies bound to another execution of this agent are settled, never appended by this run. */
 	consumeHostEventMessages(
 		agentId: string,
@@ -373,11 +361,9 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		recordMailboxAdmission(runtime, agentId, execution, admitted, this.options.messagesRead);
 		return admitted;
 	}
-
 	getProcessOwnerId(): string {
 		return this.options.processOwnerId;
 	}
-
 	/** Observe only already-loaded mailbox owners; no getMailbox, reconciliation or admission. */
 	getResourceSnapshot(): WorkerAgentControlResourceSnapshot {
 		return {
@@ -387,7 +373,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			loadedMailboxes: [...this.mailboxes.values()].map((mailbox) => mailbox.getResourceSnapshot()),
 		};
 	}
-
 	listWorkerAgents(scope: WorkerAgentControlScope = {}): WorkerAgentView[] {
 		this.requireControl();
 		const snapshot = this.runtimeSnapshot();
@@ -411,19 +396,16 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 				);
 			});
 	}
-
 	getWorkerTaskSessionView(): ReturnType<WorkerAgentControlPort["getWorkerTaskSessionView"]> {
 		this.requireControl();
 		return projectWorkerTaskSessionView(this.runtimeSnapshot());
 	}
-
 	/** Snapshot-only activity projection. Unlike waitForWorkerAgent, this never yields scheduler capacity. */
 	getWorkerAgentActivity(agentId: string, scope: WorkerAgentControlScope = {}): WorkerAgentActivity {
 		this.requireControl();
 		const agent = this.findSessionPeer(agentId, scope);
 		return agent ? this.activityForAgent(agent) : "unknown";
 	}
-
 	readWorkerAgentTranscript(
 		agentId: string,
 		options: WorkerAgentTranscriptOptions = {},
@@ -449,7 +431,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			...page,
 		};
 	}
-
 	sendWorkerAgentMessage(
 		agentId: string,
 		message: string,
@@ -462,7 +443,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		this.notifyStateChangedBestEffort();
 		return { messageId: queued.messageId, queued: true };
 	}
-
 	broadcastWorkerAgentMessage(
 		agentIds: readonly string[],
 		message: string,
@@ -473,7 +453,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		const senderAgentId = options.senderAgentId ? this.requireKnownAgent(options.senderAgentId).agentId : undefined;
 		const { result, created } = broadcastWorkerMessages(recipients, (agentId, idempotencyKey) => {
 			const target = this.requireKnownAgent(agentId, { callerAgentId: senderAgentId });
-
 			const delivery = {
 				...(options.threadId !== undefined ? { threadId: options.threadId } : {}),
 				...(options.expectReply === true ? { expectReply: true } : {}),
@@ -487,7 +466,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		if (created) this.notifyStateChangedBestEffort();
 		return result;
 	}
-
 	followUpWorkerAgent(
 		agentId: string,
 		message: string,
@@ -497,7 +475,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		const agent = this.requireControllableAgent(agentId, { callerAgentId: options.senderAgentId });
 		return this.followUpAcceptedAgent(agent, message, options);
 	}
-
 	/** Message an existing session peer without acquiring its lifecycle controls. */
 	messageWorkerPeer(
 		agentId: string,
@@ -527,7 +504,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		}
 		return this.followUpAcceptedAgent(agent, message, options);
 	}
-
 	/** Rebuild a first-contact mailbox obligation from its admitted dispatch before the attempt can run. */
 	reconcileInitialPeer(agentId: string, attempt: AttemptRuntimeState): void {
 		if (!attempt.dispatch.initialPeer) return;
@@ -543,13 +519,11 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			},
 		);
 	}
-
 	/** A refused first contact cannot leave an unserviceable pending reply obligation. */
 	rejectInitialPeer(agentId: string, attempt: AttemptRuntimeState, reason: string): void {
 		if (attempt.dispatch.initialPeer && attempt.dispatch.controlMessageId)
 			this.getMailbox(agentId).deadLetterInitialPeer(attempt.dispatch.controlMessageId, reason);
 	}
-
 	sendSessionRootWorkerAgentMessage(
 		agentId: string,
 		message: string,
@@ -561,7 +535,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		this.notifyStateChangedBestEffort();
 		return { messageId: queued.messageId, queued: true };
 	}
-
 	followUpSessionRootWorkerAgent(
 		agentId: string,
 		message: string,
@@ -574,7 +547,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			this.sessionRootMessageOptions(options),
 		);
 	}
-
 	replyToWorkerAgentMessage(
 		sourceAgentId: string,
 		message: string,
@@ -583,26 +555,22 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 	): WorkerAgentReplyResult {
 		return this.replyRouting.replyToWorkerAgentMessage(sourceAgentId, message, replyToMessageId, authorizeRequest);
 	}
-
 	openWorkerReplyRequests(
 		sourceAgentId: string,
 		authorizeRequest: (request: Pick<WorkerAgentMessage, "senderAgentId" | "threadId">) => void,
 	): WorkerAgentMessage[] {
 		return this.replyRouting.openWorkerReplyRequests(sourceAgentId, authorizeRequest);
 	}
-
 	listSessionRootReplies(query: SessionRootReplyQuery = {}): SessionRootReply[] {
 		this.requireControl();
 		this.reconcileSessionRootSurface();
 		return this.sessionRootMailbox.pendingReplies(query);
 	}
-
 	waitForSessionRootReplies(options: SessionRootReplyWaitOptions = {}): Promise<SessionRootReplyWaitResult> {
 		this.requireControl();
 		this.reconcileSessionRootSurface();
 		return this.sessionRootMailbox.waitForReplies(options);
 	}
-
 	acknowledgeSessionRootReply(messageId: string, ackToken: string): boolean {
 		this.requireControl();
 		this.reconcileSessionRootSurface();
@@ -613,12 +581,10 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		}
 		return acknowledged;
 	}
-
 	private reconcileSessionRootSurface(): void {
 		this.reconcileSessionRootReplies();
 		this.replyRouting.reconcileWorkerReplyOutboxesBestEffort();
 	}
-
 	private followUpAcceptedAgent(
 		agent: AgentBindingContract,
 		message: string,
@@ -660,12 +626,10 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		}
 		return this.startIdleAgentTask(agent, message, options);
 	}
-
 	/** A goal can continue only a worker already admitted under its durable authority. */
 	private assertGoalContinuation(agentId: string, objectiveId: string | undefined): void {
 		assertGoalWorkerContinuation(this.options, agentId, objectiveId);
 	}
-
 	/** Atomically transition one idle persistent agent to a fresh task. There is no await between the activity check and durable prepare, so competing model calls cannot turn the loser into steering. */
 	startWorkerAgentTask(
 		agentId: string,
@@ -728,13 +692,11 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			options.receiptOrigin,
 		);
 	}
-
 	/** The reason an idle, unsettled specialist takes no turn yet: the failed release that holds it, named with its cause, or plain disposal still in progress. */
 	private cleanupPendingSkipReason(agentId: string): string {
 		const hold = this.options.specialistReleaseHold?.(agentId);
 		return hold ? specialistReleaseSkipReason(hold.kind, agentId, hold.cause) : "worker_cleanup_pending";
 	}
-
 	private replayWorkerAgentTask(
 		agentId: string,
 		message: string,
@@ -781,7 +743,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			? { started: true, steering: false, messageId, record: withWorkerQueueState(record, this.options.scheduler) }
 			: unstartedTask("orchestration_projection_missing", messageId);
 	}
-
 	private startIdleAgentTask(
 		agent: AgentBindingContract,
 		message: string,
@@ -833,7 +794,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			reader?.release();
 		}
 	}
-
 	private reconcileAcceptedTask(
 		agentId: string,
 		messageId: string,
@@ -853,7 +813,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			...(skipReason ? { skipReason } : {}),
 		};
 	}
-
 	/** Does a durable attempt already carry exactly the correlation this start is asking for? */
 	private hasMatchingNewTaskCorrelation(
 		attempt: AttemptRuntimeState,
@@ -877,7 +836,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			isDeepStrictEqual(attempt.dispatch.subscriptions ?? [], newTask.subscriptions ?? [])
 		);
 	}
-
 	private assertAttemptDependencyIdentity(attempt: AttemptRuntimeState, dependsOnTaskIds: readonly string[]): void {
 		const snapshot = this.runtimeSnapshot() as Partial<ReturnType<WorkerLifecycle["getTaskRuntimeSnapshot"]>>;
 		const durableDependencies = snapshot.tasks?.[attempt.taskId]?.task.dependsOn;
@@ -896,24 +854,20 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			);
 		}
 	}
-
 	/** The turn a worker's words come from (`senderTurn`): its own running turn, with the goal a delegation filed it under. The session root and an idle or unknown sender have none. */
 	senderTurn(senderAgentId: string | undefined): SenderTurn | undefined {
 		if (!senderAgentId || senderAgentId === this.sessionRootAddress) return undefined;
 		return senderTurn(this.runtimeSnapshot(), senderAgentId);
 	}
-
 	senderReceiptOrigin(senderAgentId: string): WorkerReceiptOrigin | undefined {
 		return senderReceiptOrigin(this.runtimeSnapshot(), senderAgentId);
 	}
-
 	/** The delegation a finished attempt was filed under, when a delegation started it; undefined for session work. */
 	private delegationOfAttempt(attemptId: string | undefined): string | undefined {
 		const snapshot = this.runtimeSnapshot();
 		const attempt = attemptId === undefined ? undefined : snapshot.attempts[attemptId];
 		return attempt ? attemptDelegationObjectiveId(attempt, snapshot) : undefined;
 	}
-
 	private sessionRootMessageOptions(options: SessionRootWorkerAgentMessageOptions): WorkerAgentMessageOptions {
 		const leader = options.fromLeader === undefined ? undefined : this.requireKnownAgent(options.fromLeader).agentId;
 		return sessionRootWorkerMessageOptions(
@@ -922,11 +876,9 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			leader === undefined ? undefined : this.options.captureReceiptOrigin?.(),
 		);
 	}
-
 	reconcileSessionRootReplies(): void {
 		this.replyRouting.reconcileSessionRootReplies();
 	}
-
 	private notifyStateChangedBestEffort(): void {
 		try {
 			this.options.statusChanged();
@@ -935,7 +887,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		}
 		this.notifyStateListeners();
 	}
-
 	/** Stop a running worker and make it report. The default is a halt: the worker finishes the request boundary it is at, is told the parent stopped it, and spends one tool-free request on its own report, which reaches the parent through the ordinary terminal handoff. A worker that does not reach that boundary within the deadline is cancelled, and the cancellation is what the parent is told. `force` keeps the old behavior: suspend and abort at once, nothing is reported, and the parent resumes the same task. */
 	interruptWorkerAgent(
 		agentId: string,
@@ -977,22 +928,18 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			return { interrupted: false, reason: error instanceof Error ? error.message : String(error) };
 		}
 	}
-
 	/** The loop's poll: hands over this lane's halt exactly once. */
 	takeLaneHalt(laneId: string): AgentHaltRequest | undefined {
 		return this.laneHalts.take(laneId);
 	}
-
 	/** Set once the loop has acted on the lane's halt, with the reason the parent gave. */
 	deliveredLaneHalt(laneId: string): { reason: string | undefined } | undefined {
 		return this.laneHalts.deliveredReason(laneId);
 	}
-
 	/** The lane's run is over, however it ended: a halt it never reached is moot. */
 	clearLaneHalt(laneId: string): void {
 		this.laneHalts.clear(laneId);
 	}
-
 	resumeWorkerAgent(
 		agentId: string,
 		scope: WorkerAgentControlScope = {},
@@ -1033,12 +980,10 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		const waitState = this.options.scheduler.getWaitState?.(record.laneId);
 		return { started: true, record, ...(waitState ? { waitReason: formatWorkerDispatchWait(waitState) } : {}) };
 	}
-
 	cancelWorkerAgent(agentId: string, reasonCode = "agent_cancelled", scope: WorkerAgentControlScope = {}) {
 		const { agent, attempt } = this.controlledAgentAttempt(agentId, scope);
 		return attempt && this.cancelAgentAttempt(agent, attempt, reasonCode);
 	}
-
 	/** Ends `agent`'s `attempt` without the model-facing control gate, for the fleet's cancel (an owner's stop). */
 	cancelAgentAttempt(
 		agent: AgentBindingContract,
@@ -1053,7 +998,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		this.signalStateChanged();
 		return record;
 	}
-
 	/** A terminal task can outlive its reusable agent's assignment. Settle only the cancelled attempt still selected by both owners, including when terminal publication is replayed. */
 	settleCancelledWorkerSteers(record: LaneRecord): void {
 		if (record.type !== "worker" || record.status !== "canceled" || !record.attemptId) return;
@@ -1090,7 +1034,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		};
 		this.admit(agent, settle);
 	}
-
 	/** Fail every ordinary steer the cancelled task never received. A steer that carries a reply obligation is kept: its reply is owed regardless of the task it was addressed to. */
 	private deadLetterUndeliveredSteers(
 		agent: AgentBindingContract,
@@ -1109,7 +1052,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			);
 		}
 	}
-
 	/** Fails the ordinary task message `messageId` while it waits in `agentId`'s mailbox untaken, so publishing the terminal of the attempt it was sent to does not start it as a new task (the host's notes to a worker whose attempt ended). One its transcript carries was taken, and is acknowledged instead. Whether this call failed it. */
 	deadLetterUntakenMessage(agentId: string, messageId: string, reason: string): boolean {
 		const agent = this.requireKnownAgent(agentId);
@@ -1118,12 +1060,10 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		if (!message || this.taskReconciler.reconcileTaskBearingTranscriptDelivery(agent, message)) return false;
 		return mailbox.deadLetterOrdinaryTask(messageId, reason);
 	}
-
 	resolveWorkerAgentLane(agentId: string, scope: WorkerAgentControlScope = {}) {
 		const { attempt } = this.controlledAgentAttempt(agentId, scope);
 		return workerAgentLane(attempt);
 	}
-
 	readWorkerAgentLastText(agentId: string, laneId: string, scope: WorkerAgentControlScope = {}): string | undefined {
 		this.requireControl();
 		const { attempt } = this.controlledAgentAttempt(agentId, scope);
@@ -1156,7 +1096,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		}
 		return undefined;
 	}
-
 	retireWorkerAgent(
 		agentId: string,
 		scope: WorkerAgentControlScope = {},
@@ -1230,7 +1169,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		this.notifyStateChangedBestEffort();
 		return { agent: this.workerAgentView(retired), retired: true, replayed: false };
 	}
-
 	/** Event-driven wait: durable projection plus one shared state notification, never output polling. */
 	waitForWorkerAgent(
 		agentId: string,
@@ -1246,7 +1184,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			...(result.foregroundHeldAgentIds ? { foregroundHeld: true } : {}),
 		}));
 	}
-
 	/** Wait for nonactive workers, including idle resource release, with one shared caller-capacity lease. */
 	waitForWorkerAgents(
 		agentIds: readonly string[],
@@ -1260,7 +1197,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		const canonicalAgentIds = canonicalWorkerAgentIds(agentIds, "Worker wait");
 		return this.agentWaiter.waitForAgents(canonicalAgentIds, mode, timeoutMs, scope, signal);
 	}
-
 	/** Read mailbox items at a safe boundary and reconcile the narrow append-before-ack crash window. */
 	mailboxMessagesForConversation(
 		agentId: string,
@@ -1279,7 +1215,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			objectiveId,
 		);
 	}
-
 	/** Acknowledge only after the exact child transcript message has been durably appended. */
 	acknowledgeMailboxMessage(agentId: string, message: { role: string; content: unknown }): void {
 		if (message.role !== "user") return;
@@ -1298,13 +1233,11 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		const messageId = /^\[Worker control (worker-message-[^\]\s]+)(?: [^\]]+)?\]\n/.exec(message.content)?.[1];
 		if (messageId) this.acknowledgeDeliveredMailboxMessage(agentId, messageId);
 	}
-
 	/** Called by controller-owned execution transitions after lifecycle state changed. */
 	signalStateChanged(): void {
 		this.reconcileTaskBearingMailboxTurns();
 		this.notifyStateListeners();
 	}
-
 	/** Restart/idle boundary: adopt or schedule every oldest pending executable mailbox intent. */
 	reconcileTaskBearingMailboxTurns(): void {
 		const agents = this.replyReconciliationAgents();
@@ -1314,7 +1247,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			this.taskReconciler.reconcileTaskBearingMailbox(agent.agentId);
 		}
 	}
-
 	private reconcileInactiveHostEvents(agent: AgentBindingContract): void {
 		try {
 			this.hostEventTransport.reconcileInactive(agent.agentId);
@@ -1327,14 +1259,12 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			}
 		}
 	}
-
 	/** Every agent: each turn and reply on it is judged by its own request message (`runsControlMessage`). */
 	private replyReconciliationAgents(): AgentBindingContract[] {
 		return Object.values(this.runtimeSnapshot().agents).sort(
 			(left, right) => left.createdAt.localeCompare(right.createdAt) || left.agentId.localeCompare(right.agentId),
 		);
 	}
-
 	private notifyStateListeners(): void {
 		for (const listener of this.stateListeners) {
 			try {
@@ -1344,7 +1274,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			}
 		}
 	}
-
 	/** Route a terminal child edge to its owning parent without injecting into an active model turn. */
 	deliverWorkerTerminalHandoff(args: {
 		parentAgentId: string;
@@ -1417,20 +1346,17 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			...(reconciliation.skipReason ? { skipReason: reconciliation.skipReason } : {}),
 		};
 	}
-
 	/** Stop deferred admissions; durable mailbox intent remains available to the next session owner. */
 	dispose(): void {
 		this.disposed = true;
 		for (const unsubscribe of this.runtimeWaiters.values()) unsubscribe();
 		this.runtimeWaiters.clear();
 	}
-
 	private requireControl(): void {
 		if (!this.options.isControlAvailable()) {
 			throw new Error("Worker delegation control is unavailable in this UAC surface.");
 		}
 	}
-
 	private findSessionPeer(agentId: string, scope?: WorkerAgentControlScope): AgentBindingContract | undefined {
 		const normalized = agentId.trim();
 		if (!normalized) throw new Error("Logical worker agent id is required.");
@@ -1438,27 +1364,22 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		if (agent && scope?.callerAgentId) this.requireKnownAgent(scope.callerAgentId);
 		return agent;
 	}
-
 	private requireKnownAgent(agentId: string, scope?: WorkerAgentControlScope): AgentBindingContract {
 		const agent = this.findSessionPeer(agentId, scope);
 		if (!agent) throw new Error(`Unknown logical worker agent '${agentId.trim()}'.`);
 		return agent;
 	}
-
 	private agentIsInCallerSubtree(target: AgentBindingContract, callerAgentId: string): boolean {
 		return agentIsInCallerSubtree(target, callerAgentId, (id) => this.options.getLifecycle().getAgent(id));
 	}
-
 	private requireControllableAgent(agentId: string, scope: WorkerAgentControlScope): AgentBindingContract {
 		return this.assertControlScope(this.requireKnownAgent(agentId, scope), scope);
 	}
-
 	private assertControlScope(target: AgentBindingContract, scope: WorkerAgentControlScope): AgentBindingContract {
 		if (!scope.callerAgentId) return target;
 		if (this.agentIsInCallerSubtree(target, scope.callerAgentId)) return target;
 		throw new Error(`Logical worker agent '${target.agentId}' is outside its control subtree.`);
 	}
-
 	/** The third party's words a sender carries as it writes: the root's run in progress, or the worker's own turn (`agentThirdPartyOrigin`). `undefined` when only the owner's words reached the sender. */
 	senderTurnOrigin(senderAgentId: string | undefined, attemptId?: string): TurnOriginRecord | undefined {
 		if (senderAgentId && senderAgentId !== this.sessionRootAddress)
@@ -1466,18 +1387,15 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		const origin = this.options.getRunTurnOrigin?.();
 		return origin?.thirdParty ? origin : undefined;
 	}
-
 	private latestAgentAttempt(agent: AgentBindingContract): AttemptRuntimeState | undefined {
 		const lifecycle = this.options.getLifecycle();
 		const latest = lifecycle.getLatestAgentAttempt?.(agent.agentId);
 		if (latest) return latest;
 		return agent.activeAttemptId ? lifecycle.getTaskRuntimeSnapshot().attempts[agent.activeAttemptId] : undefined;
 	}
-
 	private activityForAgent(agent: AgentBindingContract): WorkerAgentActivity {
 		return this.projectAgentActivity(agent, this.latestAgentAttempt(agent));
 	}
-
 	private projectAgentActivity(
 		agent: AgentBindingContract,
 		attempt: AttemptRuntimeState | undefined,
@@ -1486,7 +1404,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		if (attempt && ACTIVE_WORKER_ATTEMPT_STATUSES.has(attempt.status)) return "active";
 		return "idle";
 	}
-
 	private controlledAgentAttempt(
 		agentId: string,
 		scope: WorkerAgentControlScope,
@@ -1495,20 +1412,16 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		const agent = this.requireControllableAgent(agentId, scope);
 		return { agent, attempt: this.latestAgentAttempt(agent) };
 	}
-
 	private getMailbox(agentId: string): WorkerAgentMailbox {
 		return getWorkerControlMailbox(agentId, this.mailboxes, this.options);
 	}
-
 	withModelTransferSourceAdmission<T>(agentId: string, publish: () => T): T {
 		return withModelTransferSourceMailbox(this.getMailbox(agentId), agentId, publish);
 	}
-
 	releaseQuiescentContext(agentId: string, release: () => void): boolean {
 		this.hostEventTransport.reconcileInactive(agentId);
 		return this.getMailbox(agentId).withQuiescentMailbox(release);
 	}
-
 	/** End only this closed owner's cached view after its exact context is durably handed off. */
 	handoffSettledContext(
 		agentId: string,
@@ -1536,35 +1449,29 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		assertSettled();
 		if (mailbox) this.mailboxes.delete(agentId);
 	}
-
 	private isAcceptedControlReplay(agentId: string, idempotencyKey: string | undefined): boolean {
 		if (idempotencyKey === undefined) return false;
 		const messageId = workerAgentMessageId(this.options.parentSessionId, idempotencyKey);
 		return this.getMailbox(agentId).controlAcceptance(messageId) !== undefined;
 	}
-
 	private reusableTaskAdmissionSkipReason(agentId: string): string | undefined {
 		const admission = evaluateReusableWorkerTaskAdmission(this.runtimeSnapshot(), agentId);
 		return admission.ok ? undefined : admission.reasonCode;
 	}
-
 	hasOpenControlObligations(agentId: string): boolean {
 		this.requireControl();
 		return this.getMailbox(agentId).getResourceSnapshot().hasOpenObligation;
 	}
-
 	hasPendingDelegatedMessage(delegationObjectiveId: string): boolean {
 		this.requireControl();
 		return this.agentIdsWithPendingDelegatedMessage(delegationObjectiveId).length > 0;
 	}
-
 	/** Starts, now the delegation runs again, the messages it filed while it was paused. */
 	reconcileDelegatedMessages(delegationObjectiveId: string): void {
 		this.requireControl();
 		for (const agentId of this.agentIdsWithPendingDelegatedMessage(delegationObjectiveId))
 			this.taskReconciler.reconcileTaskBearingMailbox(agentId);
 	}
-
 	private agentIdsWithPendingDelegatedMessage(delegationObjectiveId: string): string[] {
 		return agentsWithPendingDelegation(
 			Object.keys(this.runtimeSnapshot().agents),
@@ -1572,13 +1479,11 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			delegationObjectiveId,
 		);
 	}
-
 	/** Worker execution and physical-release events; subscribers own their lifetime. */
 	subscribeStateChanges(listener: () => void): () => void {
 		this.stateListeners.add(listener);
 		return () => this.stateListeners.delete(listener);
 	}
-
 	private acknowledgeDeliveredMailboxMessage(agentId: string, messageId: string): void {
 		const mailbox = this.getMailbox(agentId);
 		const controlMessage = mailbox.getMessage(messageId);
@@ -1598,7 +1503,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		}
 		mailbox.acknowledgeDelivered(messageId);
 	}
-
 	private enqueuePeerMessage(
 		target: AgentBindingContract,
 		kind: "steer" | "follow_up",
@@ -1668,7 +1572,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		};
 		return this.admit(target, enqueue);
 	}
-
 	private workerAgentView(
 		agent: AgentBindingContract,
 		activity: WorkerAgentActivity = this.activityForAgent(agent),
@@ -1727,7 +1630,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			updatedAt: agent.updatedAt,
 		};
 	}
-
 	/** The host verdict and advice for the claim an idle worker's latest task ended with; none without a claim. */
 	private projectEndedTask(attempt: AttemptRuntimeState) {
 		const laneId = attempt.taskId;
@@ -1746,7 +1648,6 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			...(claim.parentReviewedAt !== undefined ? { parentReviewed: true } : {}),
 		};
 	}
-
 	/** Durable control acceptance is recorded on a fresh attempt or in an existing worker's mailbox. */
 	hasAcceptedControlReplay(idempotencyKey: string): boolean {
 		const messageId = workerAgentMessageId(this.options.parentSessionId, idempotencyKey);
@@ -1755,14 +1656,12 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			this.acceptedMailboxTarget(messageId) !== undefined
 		);
 	}
-
 	private assertIdempotencyTarget(targetAgentId: string, idempotencyKey: string): void {
 		const messageId = workerAgentMessageId(this.options.parentSessionId, idempotencyKey);
 		const owner = this.acceptedMailboxTarget(messageId, targetAgentId);
 		if (owner)
 			throw new Error(`Worker control idempotency identity is already accepted by logical worker '${owner}'.`);
 	}
-
 	private acceptedMailboxTarget(messageId: string, excluding?: string): string | undefined {
 		for (const agent of Object.values(this.runtimeSnapshot().agents)) {
 			if (agent.agentId === excluding) continue;
