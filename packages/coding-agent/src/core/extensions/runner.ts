@@ -322,8 +322,10 @@ export class ExtensionRunner {
 		this.runtime.getEffectiveResourceProfile = actions.getEffectiveResourceProfile;
 		this.runtime.registerMemoryProvider = actions.registerMemoryProvider;
 		this.runtime.unregisterMemoryProvider = actions.unregisterMemoryProvider ?? (() => {});
+		this.runtime.replaceMemoryProvider = actions.replaceMemoryProvider;
 		this.runtime.registerContextMemoryProvider = actions.registerContextMemoryProvider;
 		this.runtime.unregisterContextMemoryProvider = actions.unregisterContextMemoryProvider ?? (() => {});
+		this.runtime.replaceContextMemoryProvider = actions.replaceContextMemoryProvider;
 		this.runtime.getExtensionDenial = this.getLazyExtensionDenial;
 		this.runtime.reportSpawnedUsage = actions.reportSpawnedUsage;
 		this.runtime.reportManagedLane = actions.reportManagedLane;
@@ -387,11 +389,15 @@ export class ExtensionRunner {
 		const denial = this.getLazyExtensionDenial?.(ext);
 		if (denial !== undefined) throw new Error(denial);
 	}
-	private guardLazyTool(ext: Extension, tool: RegisteredTool): RegisteredTool {
-		if (!ext.lazy) return tool;
+	private isExtensionAdmitted(ext: Extension): boolean {
+		return !isExtensionGenerationInactive(ext) && this.getLazyExtensionDenial?.(ext) === undefined;
+	}
+	hasDeniedExtensions(): boolean {
+		return this.extensions.some((ext) => !this.isExtensionAdmitted(ext));
+	}
+	private guardExtensionTool(ext: Extension, tool: RegisteredTool): RegisteredTool {
 		const def = tool.definition;
-		const name = def.name;
-		const wasLoaded = Boolean(ext.lazy.loaded);
+		const wasLoaded = Boolean(ext.lazy?.loaded);
 		const assertExecutable = () => this.assertExtensionExecutable(ext);
 		return {
 			sourceInfo: tool.sourceInfo,
@@ -399,14 +405,15 @@ export class ExtensionRunner {
 				...def,
 				execute: async (toolCallId, params, signal, onUpdate, ctx) => {
 					assertExecutable();
-					if (ext.lazy && !ext.lazy.loaded) {
+					if (!ext.lazy) return def.execute(toolCallId, params, signal, onUpdate, ctx);
+					if (!ext.lazy.loaded) {
 						if (ext.lazy.loading) await ext.lazy.loading;
 						else await ext.lazy.load(assertExecutable);
 					}
 					assertExecutable();
-					const active = ext.tools.get(name)?.definition;
+					const active = ext.tools.get(def.name)?.definition;
 					if (!active || !ext.lazy?.loaded || (!wasLoaded && active === def)) {
-						throw new Error(`Lazy extension ${ext.path} did not register tool ${name}`);
+						throw new Error(`Lazy extension ${ext.path} did not register tool ${def.name}`);
 					}
 					return active.execute(toolCallId, params, signal, onUpdate, ctx);
 				},
@@ -418,9 +425,10 @@ export class ExtensionRunner {
 	getAllRegisteredTools(): RegisteredTool[] {
 		const toolsByName = new Map<string, RegisteredTool>();
 		for (const ext of this.extensions) {
+			if (!this.isExtensionAdmitted(ext)) continue;
 			for (const tool of ext.tools.values()) {
 				if (!toolsByName.has(tool.definition.name)) {
-					toolsByName.set(tool.definition.name, this.guardLazyTool(ext, tool));
+					toolsByName.set(tool.definition.name, this.guardExtensionTool(ext, tool));
 				}
 			}
 		}
@@ -430,9 +438,10 @@ export class ExtensionRunner {
 	/** Get a tool definition by name. Returns undefined if not found. */
 	getToolDefinition(toolName: string): RegisteredTool["definition"] | undefined {
 		for (const ext of this.extensions) {
+			if (!this.isExtensionAdmitted(ext)) continue;
 			const tool = ext.tools.get(toolName);
 			if (tool) {
-				return this.guardLazyTool(ext, tool).definition;
+				return this.guardExtensionTool(ext, tool).definition;
 			}
 		}
 		return undefined;

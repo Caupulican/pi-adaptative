@@ -456,9 +456,12 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 						const cleanReg = formatDeliveryReceiptRegistry(pubRes.registry);
 						if (cleanReg) meta.registry = cleanReg;
 					}
-					if ("integrity" in pubRes && typeof pubRes.integrity === "string" && pubRes.integrity) {
-						reportedIntegrity = pubRes.integrity;
-						meta.integrity = pubRes.integrity;
+					if ("integrity" in pubRes && typeof pubRes.integrity === "string") {
+						const trimmedIntegrity = pubRes.integrity.trim();
+						if (trimmedIntegrity) {
+							reportedIntegrity = trimmedIntegrity;
+							meta.integrity = trimmedIntegrity;
+						}
 					}
 					if (Object.keys(meta).length > 0) reportedPublishMeta = meta;
 				} else publishError = "Missing id";
@@ -474,10 +477,12 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 				publishError = deliveryFailureMessage(error);
 			}
 		}
+		const expectedIntegrity =
+			input.expectedArtifactDigest !== undefined ? input.expectedArtifactDigest.trim() : reportedIntegrity;
 		sideEffects.publish = provePublishReceipt({
 			reportedId: reportedPublicationId,
 			error: publishError,
-			expectedIntegrity: input.expectedArtifactDigest ?? reportedIntegrity,
+			expectedIntegrity,
 			reportedMetadata: reportedPublishMeta,
 			observation: publishObservation,
 		});

@@ -46,6 +46,7 @@ import {
 	applyShellPrefixes,
 	applyWordExpansionsInOrder,
 	assignShellWalkState,
+	bodyMayEarlyExit,
 	cloneShellWalkState,
 	copyShellWalkSetsInto,
 	dropTouchedVars,
@@ -616,17 +617,8 @@ function classifyEffectiveCommand(
 		}
 		const parsed = classifyPosixCommand(s, st, ctx, depth + 1);
 		if (parsed !== undefined) return [...prefixOps, ...parsed];
-		const lexed = depth + 1 > MAX_SHELL_COMPOUND_DEPTH ? undefined : lexShellCommand(s);
-		if (!lexed?.ok)
-			return [
-				...prefixOps,
-				{
-					class: "settings.authority" as const,
-					operation: s,
-					reason: "nested command could not be classified (Tier 1)",
-				},
-			];
-		return [...prefixOps, ...applySimpleLexedSegments(lexed.segments, st, ctx, depth + 1)];
+		const reason = "nested command could not be classified (Tier 1)";
+		return [...prefixOps, { class: "settings.authority" as const, operation: s, reason }];
 	};
 	let hop = 0;
 	for (; hop < 16 && cur.length > 0; hop++) {
@@ -800,12 +792,9 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 		onNestedScript: (script) => {
 			if (budget.visits > MAX_COMPOUND_VISITS) return;
 			const ns = cloneShellWalkState(localState);
-			const nestedOps = classifyPosixCommand(script, ns, ctx, d + 1);
-			if (nestedOps) ops.push(...nestedOps);
-			else {
-				const lexed = lexShellCommand(script);
-				if (lexed.ok) ops.push(...applySimpleLexedSegments(lexed.segments, ns, ctx, d + 1));
-			}
+			const reason = "nested command could not be parsed (Tier 1)";
+			const nested = classifyPosixCommand(script, ns, ctx, d + 1);
+			ops.push(...(nested ?? [{ class: "settings.authority", operation: script, reason }]));
 		},
 		onUnresolved: (reason) => ops.push({ class: "settings.authority", operation: cmd, reason: `${reason} (Tier 1)` }),
 	});
@@ -952,6 +941,7 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 				for (const p of node.patterns) visitWord(p, patState, bt);
 			}
 			const acc = initShellBranchAcc(cur);
+			if (node.kind === "case") mergeShellBranchInto(acc, cur, patState);
 			const run = (list: readonly ShellCompoundNode[], base: ShellWalkState): ShellOutcome => {
 				const st = cloneShellWalkState(base);
 				const out = walkNodes(list, st, bt) ?? sameOf(st);
@@ -967,7 +957,7 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 			else for (const list of node.lists) run(list, patState);
 			[cur.cwd, cur.physical, cur.allexport] = [acc.cwd, acc.physical, acc.allexport];
 			copyShellWalkSetsInto(cur, acc.namerefs, acc.transformed, acc.integerVars);
-			dropTouchedVars(cur, bt);
+			dropTouchedVars(cur, bt, acc.vars, !node.lists.some(bodyMayEarlyExit));
 			for (const name of bt) t?.add(name);
 		}
 		return sameOf(cur);
@@ -1110,15 +1100,15 @@ export function classifyTier1BoundaryOperations(input: {
 		transformed: new Set(),
 		integerVars: new Set(),
 	};
-	if ((name === "bash" || name === "shell") && cmd !== undefined) {
-		const compoundOps = classifyPosixCommand(cmd, init, ctx, 0);
-		if (compoundOps !== undefined) return compoundOps;
-	}
-	if ((name === "bash" || name === "shell" || name === "powershell") && cmd !== undefined) {
+	if ((name === "bash" || name === "shell") && cmd !== undefined)
+		return (
+			classifyPosixCommand(cmd, init, ctx, 0) ?? [
+				{ class: "settings.authority", operation: cmd, reason: "shell command could not be parsed (Tier 1)" },
+			]
+		);
+	if (name === "powershell" && cmd !== undefined) {
 		const lexed = lexShellCommand(cmd);
 		if (lexed.ok) return applySimpleLexedSegments(lexed.segments, init, ctx);
-		if (name === "bash" || name === "shell")
-			return [{ class: "settings.authority", operation: cmd, reason: "shell command could not be parsed (Tier 1)" }];
 	}
 	for (const argv of extractToolShellArgvs(name, args))
 		ops.push(...classifyEffectiveCommand(argv, input.cwd, ctx, new Map()));

@@ -40,7 +40,6 @@ interface TokenizeOptions {
 	compound?: boolean;
 }
 export type ShellCommandDialect = "posix" | "powershell";
-
 /**
  * One word as POSIX shell text: bare when it is made only of letters, digits and `_ @ % + = : , . / -`, otherwise single-quoted
  * with each embedded single quote closed, escaped and reopened. Every word a host writes into a command line goes through it.
@@ -48,25 +47,20 @@ export type ShellCommandDialect = "posix" | "powershell";
 export function shellWord(word: string): string {
 	return /^[A-Za-z0-9_@%+=:,./-]+$/u.test(word) ? word : `'${word.replace(/'/gu, "'\\''")}'`;
 }
-
 /**
  * How many directories a command line may leave its shell in before a gate that follows `cd` stops tracking them.
  * One bound for the read-only line and the credential guard, so both judge the same command lines.
  */
 export const MAX_TRACKED_DIRECTORIES = 64;
-
 function defaultShellCommandDialect(): ShellCommandDialect {
 	// Pi exposes Bash-like source on every platform. Native PowerShell callers opt in explicitly.
 	return "posix";
 }
-
 export function hasWindowsPathPrefix(value: string): boolean {
 	return /^[A-Za-z]:/u.test(value) || value.startsWith("\\\\");
 }
-
 /** Characters that end an unquoted word. */
 const WORD_END_RE = /[\s|&;<>()]/u;
-
 /**
  * The index of the delimiter that closes a construct whose body starts at `start`, or -1 when it never closes.
  * Quotes and escapes inside are honoured, so a `)` inside a string does not close it.
@@ -101,7 +95,6 @@ function closingIndex(
 	}
 	return -1;
 }
-
 /** Where a POSIX backtick substitution opened at `start` closes, or -1. */
 function closingBacktick(input: string, start: number): number {
 	for (let index = start; index < input.length; index++) {
@@ -110,14 +103,12 @@ function closingBacktick(input: string, start: number): number {
 	}
 	return -1;
 }
-
 interface WordConstruct {
 	/** Index of the construct's last character. */
 	readonly end: number;
 	readonly expansion?: ShellExpansion;
 	readonly group?: ShellGroup;
 }
-
 function nextPosixCharIndex(input: string, start: number, dialect: ShellCommandDialect): number {
 	let index = start;
 	if (dialect === "posix") {
@@ -125,7 +116,6 @@ function nextPosixCharIndex(input: string, start: number, dialect: ShellCommandD
 	}
 	return index;
 }
-
 /**
  * The expansion or group that starts at `index`: undefined when none does, null when it never closes. POSIX: `$(`,
  * `$((`, `${`, `$[` and backticks (also inside double quotes), `<(` and `>(` outside them. PowerShell: `$(` (also inside
@@ -189,12 +179,10 @@ function wordConstructAt(
 	}
 	return undefined;
 }
-
 /** Whether a redirect token is followed by its target word; `2>&1` and `>&-` duplicate or close a descriptor instead. */
 export function redirectTakesTarget(value: string): boolean {
 	return !/&(?:\d+|-)$/u.test(value);
 }
-
 function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null {
 	if (input.includes("\0")) return null;
 	const posix = options.dialect === "posix";
@@ -233,7 +221,6 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 		if (construct.group) groups.push(construct.group);
 		return construct.end;
 	};
-
 	for (let index = 0; index < input.length; index++) {
 		const char = input[index]!;
 		const next = input[index + 1];
@@ -329,7 +316,6 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 			index = constructEnd;
 			continue;
 		}
-
 		const after = (p: number) => nextPosixCharIndex(input, p, posix && quote !== "'" ? "posix" : "powershell");
 		if (compound && (char === "(" || char === ")")) {
 			pushArgument(index);
@@ -373,7 +359,6 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 			} else tokens.push({ kind: char === "|" ? "pipe" : "operator", value: char });
 			continue;
 		}
-
 		if (options.operators && (char === ">" || char === "<")) {
 			let fileDescriptor = "";
 			if (!argumentStarted && (posix ? /^\d+$/u : /^(?:\d+|\*)$/u).test(current)) {
@@ -410,7 +395,6 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 			tokens.push({ kind: "redirect", value });
 			continue;
 		}
-
 		if (/\s/u.test(char)) {
 			pushArgument(index);
 			continue;
@@ -419,12 +403,10 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 		current += char;
 		unquotedDollar = posix && char === "$";
 	}
-
 	if (quote || escaped) return null;
 	pushArgument(input.length);
 	return tokens;
 }
-
 /** Tokenize one simple command while preserving the pre-existing quote/escape contract. */
 export function tokenizeCommand(
 	command: string,
@@ -432,7 +414,6 @@ export function tokenizeCommand(
 ): string[] | null {
 	return tokenize(command, { operators: false, dialect })?.map((token) => token.value) ?? null;
 }
-
 /** Tokenize a shell command and expose quote-aware command boundaries and redirects. */
 export function tokenizeShellCommand(
 	command: string,
@@ -441,14 +422,12 @@ export function tokenizeShellCommand(
 ): ShellToken[] | null {
 	return tokenize(command, { operators: true, dialect, compound: options.compound });
 }
-
 export interface ShellInvocationPrefixResult {
 	args: string[];
 	prefixes: string[];
 	nonExecutingQuery: boolean;
 	envExecutable?: string;
 }
-
 /** Parse shell environment assignments and supported command/env wrappers from one invocation. */
 export function parseShellInvocationPrefixes(args: string[]): ShellInvocationPrefixResult {
 	let index = 0;
@@ -488,42 +467,34 @@ export function parseShellInvocationPrefixes(args: string[]): ShellInvocationPre
 	}
 	return { args: args.slice(index), prefixes: args.slice(0, index), nonExecutingQuery, envExecutable };
 }
-
 /** Strip shell environment assignments and the supported command/env wrappers from one invocation. */
 export function stripShellInvocationPrefixes(args: string[]): string[] {
 	return parseShellInvocationPrefixes(args).args;
 }
-
 export interface ParsedCommand {
 	envVars: Record<string, string>;
 	coreCommandTokens: string[];
 }
-
 export function parseCommandPrefixes(
 	command: string,
 	dialect: ShellCommandDialect = defaultShellCommandDialect(),
 ): ParsedCommand | null {
 	const tokens = tokenizeCommand(command, dialect);
 	if (!tokens || tokens.length === 0) return null;
-
 	const envVars: Record<string, string> = {};
 	let index = 0;
 	const envPattern = /^([a-zA-Z_][a-zA-Z0-9_]*)=(.*)$/u;
-
 	while (index < tokens.length) {
 		const match = tokens[index].match(envPattern);
 		if (!match) break;
 		envVars[match[1]] = match[2];
 		index++;
 	}
-
 	return { envVars, coreCommandTokens: tokens.slice(index) };
 }
-
 export function isComplexShellCommand(command: string): boolean {
 	return /[|><&;\n\r$`()*?[\]#]/u.test(command);
 }
-
 /**
  * Shell syntax a direct (shell-less) spawn of the same tokens cannot reproduce: expansions,
  * substitutions, globs and comments. Pipes and chains are not listed: a caller that parses the
@@ -532,14 +503,12 @@ export function isComplexShellCommand(command: string): boolean {
 export function hasShellOnlySyntax(command: string): boolean {
 	return /[$`()*?[\]#]/u.test(command);
 }
-
 export interface ShellCommandSequence {
 	/** One argument vector per simple command, in order. */
 	invocations: string[][];
 	/** The connector after each invocation (`&&`, `||`, `|`, `;`, newline); one fewer than invocations. */
 	connectors: string[];
 }
-
 /**
  * Split a command into simple commands and the connectors between them. Redirects and empty stages
  * make the command opaque (undefined): the callers only reason about plain invocation chains.
@@ -552,7 +521,6 @@ export interface ParseShellCommandSequenceOptions {
 	 */
 	redirects?: "reject" | "drop";
 }
-
 function splitShellTokenSegments(
 	tokens: readonly ShellToken[],
 	options?: { rejectRedirects?: boolean; collectConnectors?: boolean },
@@ -592,7 +560,6 @@ function splitShellTokenSegments(
 	}
 	return { invocations, connectors };
 }
-
 /**
  * Collect the word vectors of every non-empty command segment in `tokens`, dropping redirect
  * operators and any single target word immediately following a target-taking redirect.
@@ -600,7 +567,6 @@ function splitShellTokenSegments(
 export function collectShellCommandWords(tokens: readonly ShellToken[]): string[][] {
 	return splitShellTokenSegments(tokens)?.invocations ?? [];
 }
-
 export function parseShellCommandSequence(
 	command: string,
 	options?: ParseShellCommandSequenceOptions,
@@ -612,18 +578,15 @@ export function parseShellCommandSequence(
 		collectConnectors: true,
 	});
 }
-
 /** `cd <one path>`: the only stage a filtered run replays into the session before the command. */
 export function isChangeDirectoryInvocation(args: string[]): boolean {
 	return args[0] === "cd" && args.length === 2 && args[1].length > 0;
 }
-
 /** A redirection of a simple or compound command: its operator and, unless it copies or closes a descriptor, its target. */
 export interface ShellRedirection {
 	readonly operator: string;
 	readonly target?: ShellToken;
 }
-
 /**
  * One command of a POSIX command line read with its compound structure. `simple`: words and redirections. `group`:
  * `{ ...; }` or a `( ... )` subshell. `if`: every condition and branch list in order. `loop`: `for NAME [in WORDS]`,
@@ -661,14 +624,11 @@ export type ShellCompoundNode = (
 	readonly listOp?: "&&" | "||";
 	readonly negated?: true;
 };
-
 /** How deep compound commands may nest before a reader of the structure stops. */
 export const MAX_COMPOUND_DEPTH = 16;
-
 const RESERVED_CLOSERS = new Set(["}", "then", "elif", "else", "fi", "do", "done", "esac"]);
 const CASE_ITEM_ENDS = [";;", ";&", ";;&"];
 const LIST_SEPARATORS = new Set([";", "&", "&&", "||", "\n", "\r", "|", "|&"]);
-
 /**
  * Reads a POSIX command line tokenized with `compound` into its commands: brace groups, subshells, `if`, `for`,
  * `while`, `until` and `case`. Reserved words count only unquoted and where a command starts, so `echo done` and `'fi'`
@@ -905,7 +865,6 @@ export function parseShellCompound(
 	};
 	return list(new Set(), 0);
 }
-
 const WRAPPER_OPTION_SPECS =
 	"builtin:|caffeinate:-t -w|chrt:|command:|doas:-u -C|exec:-a|nohup:|setsid:|taskset:|unbuffer:|" +
 	"ionice:-c --class -n --classdata -p --pid -P --pgid -u --uid|nice:-n --adjustment|" +
@@ -920,10 +879,8 @@ export const RUNNING_WRAPPER_VALUE_OPTIONS: ReadonlyMap<string, ReadonlySet<stri
 		return [name!, new Set(flags ? flags.split(" ") : [])];
 	}),
 );
-
 /** Wrappers whose first operand is a setting, not the program (`timeout 5 cmd`, `chrt 10 cmd`, `taskset 0x3 cmd`). */
 export const WRAPPERS_WITH_SETTING_OPERAND = new Set(["chrt", "taskset", "timeout"]);
-
 /** Index of the first word after options; `values` take the next word unless the value is attached. */
 export function afterWrapperOptions(args: readonly string[], start: number, values: ReadonlySet<string>): number {
 	let index = start;
@@ -935,20 +892,17 @@ export function afterWrapperOptions(args: readonly string[], start: number, valu
 	}
 	return index;
 }
-
 export interface StrippedPosixHereDocuments {
 	readonly text: string;
 	readonly unclosed: boolean;
 	readonly unquotedWithCommandSubstitution: boolean;
 	readonly unresolvedReason?: string;
 }
-
 function hasTrailingUnescapedBackslash(line: string): boolean {
 	let count = 0;
 	for (let i = line.length - 1; i >= 0 && line[i] === "\\"; i--) count++;
 	return count % 2 === 1;
 }
-
 /**
  * Per POSIX 2.7.4, an unquoted here-document body undergoes backslash-newline line folding before
  * expansion; escaped `\\`, `\$`, and `` \` `` must stay literal so odd/even backslash runs work accurately.
@@ -974,7 +928,6 @@ function expandableHereDocHasCommandSubstitution(bodyLines: readonly string[]): 
 	}
 	return false;
 }
-
 const MAX_HEREDOC_RESCAN_CHARS = 16_384;
 interface PendingHereDoc {
 	delimiter: string;
@@ -984,7 +937,6 @@ interface PendingHereDoc {
 	logicalLine: string;
 	pendingPhysical: string[];
 }
-
 /**
  * Strip POSIX here-document body lines using `tokenizeShellCommand` per complete statement so `<<` inside
  * quotes, escapes, comments, here-strings (`<<<`), and arithmetic `((1 << 2))` never registers a here-document,
@@ -1014,7 +966,6 @@ export function stripPosixHereDocumentBodies(command: string): StrippedPosixHere
 	let statementLines: string[] = [];
 	let rescanChars = 0;
 	let unquotedWithCommandSubstitution = false;
-
 	for (const line of command.split("\n")) {
 		if (pending.length > 0 && statementLines.length === 0) {
 			const open = pending[0]!;
@@ -1066,20 +1017,16 @@ export function stripPosixHereDocumentBodies(command: string): StrippedPosixHere
 			j++;
 		}
 	}
-
 	return { text: kept.join("\n"), unclosed: pending.length > 0, unquotedWithCommandSubstitution };
 }
-
 /** The line without the text of its here-documents (`<<EOF` ... `EOF`); the operator and delimiter stay. */
 export function withoutHereDocumentText(command: string): string {
 	return stripPosixHereDocumentBodies(command).text;
 }
-
 export interface NestedExpansionScripts {
 	readonly scripts: readonly string[];
 	readonly unresolved: readonly string[];
 }
-
 function scanBodyForSubstitutions(
 	body: string,
 	depth: number,
@@ -1123,7 +1070,6 @@ function scanBodyForSubstitutions(
 		}
 	}
 }
-
 /** Extract nested executable shell scripts and unresolved expansion findings from POSIX word expansions. */
 export function extractNestedExpansionScripts(
 	expansions: readonly ShellExpansion[] | undefined,
@@ -1141,7 +1087,6 @@ export function extractNestedExpansionScripts(
 	}
 	return out;
 }
-
 /** The xargs options both readers know: flags, and options that take a value (`-I {}`, `-n 1`). */
 export const XARGS_FLAGS = new Set(
 	"-0 --null -r --no-run-if-empty -t --verbose -x --exit --show-limits -l -i --replace -e".split(" "),
@@ -1149,7 +1094,6 @@ export const XARGS_FLAGS = new Set(
 const XARGS_VALUE_OPTION_NAMES =
 	"-a --arg-file -d --delimiter -E -e --eof -I -i --replace -L --max-lines -l -n --max-args -P --max-procs -s --max-chars";
 export const XARGS_VALUE_OPTIONS = new Set(XARGS_VALUE_OPTION_NAMES.split(" "));
-
 /** Skip known wrapper options and return the first wrapped operand index, or an error string on unknown/malformed options. */
 export function skipWrapperOptions(
 	args: readonly string[],
@@ -1184,7 +1128,6 @@ export function skipWrapperOptions(
 	}
 	return index;
 }
-
 /** When `args[index]` is `env -S` / `--split-string`, returns the reassembled inner command line. */
 export function parseEnvSplitString(args: readonly string[], index: number): string | undefined {
 	const split = /^(?:-S|--split-string=?)(.*)$/su.exec(args[index] ?? "");

@@ -128,9 +128,12 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			setSessionName: (name, assertCurrent) => this._setSessionName(name, assertCurrent),
 			registerMemoryProvider: (provider, assertCurrent) => this._registerMemoryProvider(provider, assertCurrent),
 			unregisterMemoryProvider: (provider) => this._memory.unregisterMemoryProvider(provider),
+			replaceMemoryProvider: (prev, next, assertCurrent) => this._replaceMemoryProvider(prev, next, assertCurrent),
 			registerContextMemoryProvider: (provider, assertCurrent) =>
 				this._registerContextMemoryProvider(provider, assertCurrent),
 			unregisterContextMemoryProvider: (provider) => this._memory.unregisterContextMemoryProvider(provider),
+			replaceContextMemoryProvider: (prev, next, assertCurrent) =>
+				this._replaceContextMemoryProvider(prev, next, assertCurrent),
 			addSpawnedUsage: (usage, opts) => this._analytics.addSpawnedUsage(usage, opts),
 			recordManagedLane: (event, host) => this._backgroundLanes.recordManagedLane(event, host),
 			handoffKnowledge: this._backgroundLanes.handoffKnowledge(this._memory),
@@ -1060,6 +1063,17 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			assertCurrent,
 		);
 	}
+	protected override _replaceMemoryProvider(
+		prev: MemoryProvider,
+		next: MemoryProvider,
+		assertCurrent?: () => void,
+	): boolean {
+		return this._runtimeAdmission.mutateResources(
+			"memory provider replacement",
+			() => this._memory.replaceMemoryProvider(prev, next),
+			assertCurrent,
+		);
+	}
 
 	registerContextMemoryProvider(provider: ContextMemoryProvider): void {
 		this._registerContextMemoryProvider(provider);
@@ -1071,6 +1085,17 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 		return this._runtimeAdmission.mutateResources(
 			"context memory provider registration",
 			() => this._memory.registerContextMemoryProvider(provider),
+			assertCurrent,
+		);
+	}
+	protected override _replaceContextMemoryProvider(
+		prev: ContextMemoryProvider,
+		next: ContextMemoryProvider,
+		assertCurrent?: () => void,
+	): boolean {
+		return this._runtimeAdmission.mutateResources(
+			"context memory provider replacement",
+			() => this._memory.replaceContextMemoryProvider(prev, next),
 			assertCurrent,
 		);
 	}

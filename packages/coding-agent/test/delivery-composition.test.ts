@@ -1474,6 +1474,180 @@ it("sanitizes custom releaseExecutor.preparePublish() before JEV-028 in Objectiv
 	});
 });
 
+it("sanitizes bracket/query-only scheme-relative URLs, caps >500 chars, preserves uncut >200-char SRI, and rejects blank integrity (R31 #4)", async () => {
+	const bracketCredUrl = ["[//", "u", ":", "p", "@reg.invalid/pkg]"].join("");
+	const queryOnlyUrl = ["//", "reg.invalid/pkg?token=secret#frag"].join("");
+	const makeRuntime = (id: string) => {
+		const rt = emptyProjection();
+		rt.objectives = {
+			[id]: {
+				objective: {
+					schemaVersion: 1,
+					objectiveId: id,
+					title: "Publish",
+					description: "Publish package",
+					status: "active",
+					constraints: [],
+					riskBudget: {},
+				},
+				tasks: [],
+				attempts: [],
+				evidence: [],
+				decisions: [],
+			} as unknown as (typeof rt.objectives)[string],
+		};
+		return rt;
+	};
+	const makeController = (
+		id: string,
+		releaseExecutor: NonNullable<ConstructorParameters<typeof ObjectiveExecutionController>[0]["releaseExecutor"]>,
+		j28Pass: boolean,
+	) => {
+		const sp = new SystemOneSteeringPlane({
+			policy: { ...DEFAULT_STEERING_POLICY, mode: "system_one_optional" },
+		});
+		vi.spyOn(sp, "requireCertificates").mockResolvedValue([]);
+		const requireCert = vi.spyOn(sp, "requireCertificate").mockImplementation(async (certId) => ({
+			...certificate(certId),
+			objective_id: id,
+			checkpoint_id: certId,
+			evidence_revision: 3,
+			semantic_outcome: certId === "JEV-028" && !j28Pass ? "fail" : "pass",
+			directive: certId === "JEV-024" ? "completion_candidate" : "other",
+			failed_semantic_predicates: certId === "JEV-028" && !j28Pass ? ["blocked"] : [],
+		}));
+		const controller = new ObjectiveExecutionController({
+			runtime: { reconcileObjective: async () => makeRuntime(id), getEvidenceRevision: () => 3 },
+			steeringPlane: sp,
+			releaseExecutor,
+			executionCharter: compileExecutionCharter({
+				objectiveId: id,
+				initialGrants: {
+					release: {
+						package_publish: true,
+						package_name: "r31-pkg",
+						package_version: "1.0.0",
+						package_registry: "https://reg.invalid/pkg",
+					},
+				},
+			}),
+		});
+		vi.spyOn(controller, "evaluateRouteOnce").mockResolvedValue({
+			schema_version: "1.0",
+			cycle_id: "c1",
+			objective_id: id,
+			route: "completion_candidate",
+			reason_codes: [],
+		});
+		return { controller, requireCert };
+	};
+
+	const errCase = makeController(
+		"r31-err",
+		{
+			preparePublish: async () => {
+				throw new Error(`boom ${bracketCredUrl}\u2028${queryOnlyUrl}\u2029${"x".repeat(600)}`);
+			},
+		},
+		false,
+	);
+	const errRes = await errCase.controller.runCycles("r31-err", 1, new AbortController().signal);
+	expect(errRes!.status).toBe("unrecoverable");
+	const errMsg = errRes!.reasonCodes[0]!;
+	expect(errMsg.length).toBeLessThanOrEqual(500);
+	expect(errMsg).not.toContain(["u", ":", "p", "@"].join(""));
+	expect(errMsg).not.toContain("token=secret");
+	expect(errMsg).not.toContain("#frag");
+	expect(errMsg).not.toContain("\u2028");
+	expect(errMsg).not.toContain("\u2029");
+	expect(errMsg).toContain("[//reg.invalid/pkg]");
+	expect(errMsg).toContain("//reg.invalid/pkg");
+	expect(errCase.requireCert.mock.calls.find(([id]) => id === "JEV-028")).toBeUndefined();
+
+	const blankCase = makeController(
+		"r31-blank",
+		{
+			preparePublish: async () => ({
+				id: "r31-pkg@1.0.0",
+				packageName: "r31-pkg",
+				version: "1.0.0",
+				registry: "https://reg.invalid/pkg",
+				integrity: "   \t  ",
+				shasum: "0".repeat(40),
+			}),
+		},
+		true,
+	);
+	const blankRes = await blankCase.controller.runCycles("r31-blank", 1, new AbortController().signal);
+	expect(blankRes!.status).toBe("unrecoverable");
+	expect(blankRes!.reasonCodes).toEqual(["package_integrity_unavailable"]);
+	expect(blankCase.requireCert.mock.calls.find(([id]) => id === "JEV-028")).toBeUndefined();
+
+	const longSri = `sha512-${"a".repeat(88)} sha512-${"b".repeat(88)} sha256-${"c".repeat(44)}`;
+	expect(longSri.length).toBeGreaterThan(200);
+	const sriCase = makeController(
+		"r31-sri",
+		{
+			preparePublish: async () => ({
+				id: "r31-pkg@1.0.0",
+				packageName: "r31-pkg",
+				version: "1.0.0",
+				registry: "https://reg.invalid/pkg",
+				integrity: longSri,
+				shasum: "0".repeat(40),
+			}),
+			publish: async () => ({ id: "r31-pkg@1.0.0", integrity: longSri }),
+			provePublish: async (publicationId) => ({
+				publicationId,
+				packageName: "r31-pkg",
+				version: "1.0.0",
+				registry: "https://reg.invalid/pkg",
+				integrity: longSri,
+			}),
+		},
+		true,
+	);
+	const sriRes = await sriCase.controller.runCycles("r31-sri", 1, new AbortController().signal);
+	expect(sriRes!.status).toBe("complete");
+	const j28Payload = sriCase.requireCert.mock.calls.find(([id]) => id === "JEV-028")![1] as {
+		packageArtifact?: { integrity?: string };
+	};
+	expect(j28Payload.packageArtifact?.integrity?.length).toBe(200);
+	expect(sriRes!.deliveryBundle!.side_effects?.publish).toEqual({
+		state: "proven",
+		detail: {
+			publicationId: "r31-pkg@1.0.0",
+			packageName: "r31-pkg",
+			version: "1.0.0",
+			registry: "https://reg.invalid/pkg",
+			integrity: longSri,
+		},
+	});
+
+	const directBlank = await executeDelivery({
+		charter: compileExecutionCharter({
+			objectiveId: "r31-direct-blank",
+			initialGrants: {
+				release: {
+					package_publish: true,
+					package_name: "r31-pkg",
+					package_version: "1.0.0",
+					package_registry: "https://reg.invalid/pkg",
+				},
+			},
+		}),
+		release: {
+			publish: async () => ({ id: "r31-pkg@1.0.0", integrity: "sha512-ok" }),
+			provePublish: async (publicationId) => ({ publicationId, integrity: "sha512-ok" }),
+		},
+		candidateUntrackedPaths: [],
+		attributedPaths: [],
+		expectedArtifactDigest: "   ",
+	});
+	expect(directBlank.publish?.state).toBe("failed");
+	expect(directBlank.publish?.state === "failed" ? directBlank.publish.error : "").toBe("publish_integrity_mismatch");
+});
+
 it("preserves sanitized target and expected vs observed IDs for push mismatch and TagPushProofError (R28 #9)", async () => {
 	const rawEndpoint = ["https://", "u", ":", "p", "@git.invalid/org/repo.git?tok=1"].join("");
 	const cleanEndpoint = "https://git.invalid/org/repo.git";
@@ -1639,13 +1813,17 @@ it("GoalSessionController emits zero recovery warning on ordinary successful set
 it.each([
 	["branch", "accepted"],
 	["branch", "ls-remote-fail"],
+	["branch", "nonzero-old-sha"],
 	["tag", "accepted"],
 	["tag", "ls-remote-fail"],
+	["tag", "nonzero-empty-tag"],
 ] as const)(
 	"reconciles %s push abort/disconnect with sanitized endpoint and expected IDs (%s) (R30 #9)",
 	async (kind, remoteOutcome) => {
 		const rawEndpoint = ["https://", "u", ":", "p", "@git.invalid/org/repo.git?tok=secret"].join("");
 		const cleanEndpoint = "https://git.invalid/org/repo.git";
+		const oldSha = "1".repeat(40);
+		const isNormalNonzero = remoteOutcome === "nonzero-old-sha" || remoteOutcome === "nonzero-empty-tag";
 		const cwd = mkdtempSync(join(tmpdir(), "pi-r30-push-"));
 		const realExec = execMod.execCommand;
 		try {
@@ -1674,12 +1852,12 @@ it.each([
 			const ac = new AbortController();
 			vi.spyOn(execMod, "execCommand").mockImplementation(async (cmd, args, runCwd, opts) => {
 				if (cmd === "git" && args[0] === "push") {
-					ac.abort(new Error("socket_disconnect"));
+					if (!isNormalNonzero) ac.abort(new Error("socket_disconnect"));
 					return {
 						stdout: "",
-						stderr: `aborted ${rawEndpoint}`,
-						code: 1,
-						killed: true,
+						stderr: `${isNormalNonzero ? "remote error" : "aborted"} ${rawEndpoint}`,
+						code: isNormalNonzero ? 128 : 1,
+						killed: !isNormalNonzero,
 						stdoutTruncated: false,
 						stderrTruncated: false,
 					};
@@ -1692,6 +1870,26 @@ it.each([
 							stderr: `timeout ${rawEndpoint}`,
 							code: 128,
 							killed: true,
+							stdoutTruncated: false,
+							stderrTruncated: false,
+						};
+					}
+					if (remoteOutcome === "nonzero-old-sha") {
+						return {
+							stdout: `${oldSha}\t${branchRef}\n`,
+							stderr: "",
+							code: 0,
+							killed: false,
+							stdoutTruncated: false,
+							stderrTruncated: false,
+						};
+					}
+					if (remoteOutcome === "nonzero-empty-tag") {
+						return {
+							stdout: "",
+							stderr: "",
+							code: 0,
+							killed: false,
 							stdoutTruncated: false,
 							stderrTruncated: false,
 						};
@@ -1723,6 +1921,39 @@ it.each([
 					expect(proofErr.publicationIndeterminate).toBeUndefined();
 				} else {
 					expect(proofErr.publicationIndeterminate).toBe(true);
+					if (remoteOutcome === "nonzero-old-sha") {
+						expect(proofErr.observedSha).toBe(oldSha);
+						const execRes = await executeDelivery({
+							charter: compileExecutionCharter({
+								objectiveId: "r31-indet-branch",
+								initialGrants: { git: { push: true } },
+								admission: {
+									upstream: { remote: "origin", ref: branchRef, endpoint: rawEndpoint },
+									baselineDirty: false,
+									detached: false,
+								},
+							}),
+							git: {
+								push: async () => {
+									throw proofErr;
+								},
+								proveDelivery: async () => ({
+									head,
+									parent: "",
+									tree: "",
+									attributableResidue: [],
+								}),
+							},
+							candidateUntrackedPaths: [],
+							attributedPaths: [],
+							candidateRevision: head,
+							worktreeClean: true,
+						});
+						expect(deliveryHasRecordedReceipt(execRes)).toBe(true);
+						const warn = formatDeliveryRecoveryWarning("r31-indet-branch", execRes);
+						expect(warn).toContain("publicationIndeterminate=true");
+						expect(warn).toContain(cleanEndpoint);
+					}
 				}
 			} else {
 				const err = await adapter
@@ -1748,6 +1979,35 @@ it.each([
 					expect(proofErr.publicationIndeterminate).toBeUndefined();
 				} else {
 					expect(proofErr.publicationIndeterminate).toBe(true);
+					if (remoteOutcome === "nonzero-empty-tag") {
+						expect(proofErr.observedSha).toBe("");
+						const execRes = await executeDelivery({
+							charter: compileExecutionCharter({
+								objectiveId: "r31-indet-tag",
+								initialGrants: { git: { tag_name: "v1", tag_push: true } },
+								admission: {
+									upstream: { remote: "origin", ref: branchRef, endpoint: rawEndpoint },
+									baselineDirty: false,
+									detached: false,
+								},
+							}),
+							git: {
+								tag: async () => ({ tag: "v1", targetSha: head, objectSha: tagObj }),
+								proveTag: async () => ({ tag: "v1", commitSha: head, objectSha: tagObj }),
+								pushTag: async () => {
+									throw proofErr;
+								},
+							},
+							candidateUntrackedPaths: [],
+							attributedPaths: [],
+							candidateRevision: head,
+							worktreeClean: true,
+						});
+						expect(deliveryHasRecordedReceipt(execRes)).toBe(true);
+						const warn = formatDeliveryRecoveryWarning("r31-indet-tag", execRes);
+						expect(warn).toContain("publicationIndeterminate=true");
+						expect(warn).toContain(cleanEndpoint);
+					}
 				}
 			}
 		} finally {

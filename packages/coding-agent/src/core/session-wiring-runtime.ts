@@ -1122,7 +1122,13 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 	protected _registerMemoryProvider(_p: unknown, _a?: () => void): boolean {
 		return false;
 	}
+	protected _replaceMemoryProvider(_prev: unknown, _next: unknown, _a?: () => void): boolean {
+		return false;
+	}
 	protected _registerContextMemoryProvider(_p: unknown, _a?: () => void): boolean {
+		return false;
+	}
+	protected _replaceContextMemoryProvider(_prev: unknown, _next: unknown, _a?: () => void): boolean {
 		return false;
 	}
 	protected _continuousChatAudit(): ContinuousChatAudit | undefined {

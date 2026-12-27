@@ -186,6 +186,7 @@ export async function loadExtension(
 		/** Tool names a worker launch profile granted from this file; the extension then loads tool-only. */
 		toolOnly?: readonly string[];
 		assertAdmitted?: () => void;
+		replacesOwners?: ReadonlySet<object>;
 	},
 ): Promise<{ extension: Extension | null; error: string | null }> {
 	if (opts?.toolOnly !== undefined && opts.toolOnly.length === 0) {

@@ -1933,7 +1933,11 @@ function scanEvalFetch(src, offsetMap, matches) {
 	}
 }
 
-function findSuspiciousScriptMatches(command, budget = { incomplete: false }) {
+export function findSuspiciousScriptMatches(
+	command,
+	budget = { incomplete: false },
+	{ quoteDepth = 0, execDepth = 0, inQuotedLiteral = false } = {},
+) {
 	const matches = [];
 	const isOutputSeg = (segStart) => {
 		OUTPUT_CMD_HEAD_RE.lastIndex = segStart;
@@ -2126,11 +2130,15 @@ function findSuspiciousScriptMatches(command, budget = { incomplete: false }) {
 					const inner = command.slice(i + 1, close);
 					if (/\\\r?\n/.test(inner)) {
 						const innerLogical = buildLogicalShellStream(inner);
-						scanEvalFetch(
-							innerLogical.text,
-							innerLogical.map.map((p) => i + 1 + p),
-							matches,
-						);
+						for (const m of findSuspiciousScriptMatches(innerLogical.text, budget, {
+							quoteDepth: quoteDepth + 1,
+							execDepth,
+							inQuotedLiteral: true,
+						}).matches) {
+							const mStart = i + 1 + innerLogical.map[m.start];
+							const mEnd = m.end > m.start ? i + 1 + innerLogical.map[m.end - 1] + 1 : mStart;
+							matches.push({ ...m, start: mStart, end: mEnd });
+						}
 					}
 				}
 				const stop = close < end ? close + 1 : end;
@@ -2295,7 +2303,7 @@ function findSuspiciousScriptMatches(command, budget = { incomplete: false }) {
 		}
 		return outMasked;
 	};
-	scanRange(0, command.length, 0, 0, false, false);
+	scanRange(0, command.length, quoteDepth, execDepth, false, inQuotedLiteral);
 	scanEvalFetch(command, null, matches);
 	matches.sort((a, b) => a.start - b.start);
 	return { matches, incomplete: budget.incomplete };

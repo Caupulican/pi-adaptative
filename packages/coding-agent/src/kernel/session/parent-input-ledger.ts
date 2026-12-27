@@ -21,9 +21,7 @@ import type { CustomEntry, SessionEntry } from "./session-entries.ts";
 export interface ParentInputAppendReceipt extends SessionAppendReceipt {
 	readonly created: boolean;
 }
-
 export type ParentInputAppendGuard = (append: () => ParentInputAppendReceipt) => ParentInputAppendReceipt;
-
 export function appendWithParentInputGuard(
 	append: () => SessionAppendReceipt,
 	guard?: ParentInputAppendGuard,
@@ -48,7 +46,6 @@ export function appendWithParentInputGuard(
 		open = false;
 	}
 }
-
 export const PARENT_INPUT_SETTLED_CUSTOM_TYPE = "parent_input_wake_settled";
 export { PARENT_INPUT_WAKE_CUSTOM_TYPE, PROACTIVE_ANGLE_CUSTOM_TYPE };
 export const MAX_PENDING_PARENT_INPUTS = 256;
@@ -56,7 +53,6 @@ export const MAX_PARENT_WAKE_CHARS = 64 * 1024;
 export const PARENT_NOTE_REQUEST_CUSTOM_TYPE = "parent_note_request";
 export const PARENT_INPUT_CONSUMED_CUSTOM_TYPE = "parent_input_consumed";
 const HARNESS_NOTICE_CUSTOM_TYPE = "harness-notice";
-
 /** Publish the terminal settlement and its consumption receipt in one ordered batch. */
 export function parentWakeSettlementEntries(
 	wakeId: string,
@@ -89,13 +85,11 @@ export function parentWakeSettlementEntries(
 export type ParentInputMode = "turn" | "next-owner-turn";
 const parentInputCache = new WeakMap<SessionEntry, PersistedParentInput | undefined>();
 const parentMessageCache = new WeakMap<CustomMessage<unknown>, ParentInputMetadata | undefined>();
-
 export interface ParentInputOrigin {
 	readonly sessionId: string;
 	readonly sessionFile?: string;
 	readonly leafId: string;
 }
-
 export interface ParentInputIdentity {
 	readonly deliveryId: string;
 	readonly payloadDigest: string;
@@ -103,18 +97,15 @@ export interface ParentInputIdentity {
 	readonly goalId?: string;
 	readonly mode?: ParentInputMode;
 }
-
 export interface ParentInputMetadata extends ParentInputIdentity {
 	readonly version: 2;
 	readonly mode: ParentInputMode;
 	readonly messageDigest: string;
 }
-
 export interface PersistedParentInput {
 	readonly entryId: string;
 	readonly metadata: ParentInputMetadata;
 }
-
 /** Caller identity and physical body identity are both checked on replay. */
 export function parentInputMessage(
 	identity: ParentInputIdentity,
@@ -146,7 +137,6 @@ export function parentInputMessage(
 		timestamp: Date.now(),
 	};
 }
-
 /** Malformed reserved metadata is an error, not evidence that a delivery never existed. */
 export function parentInputOf(entry: SessionEntry): PersistedParentInput | undefined {
 	if (parentInputCache.has(entry)) return parentInputCache.get(entry);
@@ -154,14 +144,12 @@ export function parentInputOf(entry: SessionEntry): PersistedParentInput | undef
 	parentInputCache.set(entry, value);
 	return value;
 }
-
 /** The caller's details of a canonical parent input, which the ledger stores beside its own metadata. */
 export function parentInputOriginalDetails(entry: SessionEntry): unknown {
 	return entry.type === "custom_message" && parentInputOf(entry) && isPlainRecord(entry.details)
 		? entry.details.originalDetails
 		: undefined;
 }
-
 export function parentInputMetadataOfMessage(message: CustomMessage<unknown>): ParentInputMetadata | undefined {
 	if (parentMessageCache.has(message)) return parentMessageCache.get(message);
 	const input = parentInputOf({
@@ -177,7 +165,6 @@ export function parentInputMetadataOfMessage(message: CustomMessage<unknown>): P
 	parentMessageCache.set(message, input?.metadata);
 	return input?.metadata;
 }
-
 function parseParentInput(entry: SessionEntry): PersistedParentInput | undefined {
 	if (entry.type !== "custom_message" || !isPlainRecord(entry.details) || !("parentInput" in entry.details))
 		return undefined;
@@ -225,21 +212,17 @@ function parseParentInput(entry: SessionEntry): PersistedParentInput | undefined
 		},
 	};
 }
-
 export const PARENT_INPUT_WAKE_REQUEST_CUSTOM_TYPE = "parent_input_wake_request";
 export const MAX_PARENT_WAKE_INPUTS = 32;
-
 export interface ParentWakeInput {
 	readonly entryId: string;
 	readonly deliveryId: string;
 	readonly payloadDigest: string;
 }
-
 /** Both detached wakes and owner notes bind the same canonical delivery identity. */
 export function parentWakeInput({ entryId, metadata }: PersistedParentInput): ParentWakeInput {
 	return { entryId, deliveryId: metadata.deliveryId, payloadDigest: metadata.payloadDigest };
 }
-
 export interface ParentNoteSelection {
 	readonly ownerInputId: string;
 	readonly inputs: readonly ParentWakeInput[];
@@ -247,7 +230,6 @@ export interface ParentNoteSelection {
 	readonly selectionId: string;
 	readonly isCurrent: () => boolean;
 }
-
 export interface ParentInputConsumptionSource {
 	readonly sessionId: string;
 	readEntries(ids: readonly string[], signal?: AbortSignal): Promise<ReadonlyMap<string, SessionEntry>>;
@@ -258,7 +240,6 @@ export interface ParentInputConsumptionSource {
 		signal?: AbortSignal,
 	): Promise<readonly string[]>;
 }
-
 export interface ParentInputEvidenceQuery {
 	readonly type: SessionEntry["type"];
 	readonly customType?: string;
@@ -267,11 +248,9 @@ export interface ParentInputEvidenceQuery {
 	readonly deliveryId?: string;
 	readonly limit?: number;
 }
-
 export function isParentNoteOwnerId(value: string): boolean {
 	return /^(prompt|steer|followUp):.+/.test(value) && value.length <= 256;
 }
-
 function parseParentInputReferences(value: unknown): readonly ParentWakeInput[] {
 	if (!Array.isArray(value) || !value.length || value.length > MAX_PARENT_WAKE_INPUTS)
 		throw new Error("Parent input selection exceeds its bound.");
@@ -295,7 +274,6 @@ function parseParentInputReferences(value: unknown): readonly ParentWakeInput[] 
 		return { entryId: item.entryId, deliveryId: item.deliveryId, payloadDigest: item.payloadDigest };
 	});
 }
-
 export type ParentInputRequestBinding =
 	| {
 			readonly kind: "owner";
@@ -305,7 +283,6 @@ export type ParentInputRequestBinding =
 			readonly inputs: readonly ParentWakeInput[];
 	  }
 	| { readonly kind: "wake"; readonly requestId: string; readonly wakeId: string };
-
 export function parentInputRequestBindingOf(entry: SessionEntry): ParentInputRequestBinding | undefined {
 	if (
 		entry.type !== "custom" ||
@@ -335,7 +312,6 @@ export function parentInputRequestBindingOf(entry: SessionEntry): ParentInputReq
 	if (!isSha256Hex(data.wakeId)) throw new Error("Parent request wake is invalid.");
 	return { kind: "wake", requestId: data.requestId, wakeId: data.wakeId };
 }
-
 export interface ParentWakeSettlement {
 	readonly wakeId: string;
 	readonly requestId: string;
@@ -356,7 +332,6 @@ export function parentWakeSettlementOf(entry: SessionEntry): ParentWakeSettlemen
 		throw new Error("Parent wake settlement is invalid.");
 	return { wakeId: data.wakeId, requestId: data.requestId, assistantMessageEntryId: data.assistantMessageEntryId };
 }
-
 /** Sparse immutable keys for the shared source index; no content bodies are retained. */
 export function parentInputEvidenceMetadata(entry: SessionEntry): readonly ParentInputEvidenceQuery[] {
 	const key: ParentInputEvidenceQuery = { type: entry.type };
@@ -389,7 +364,6 @@ export function parentInputEvidenceMetadata(entry: SessionEntry): readonly Paren
 		];
 	return [];
 }
-
 export interface ParentInputConsumption {
 	readonly version: 1;
 	readonly mode: ParentInputMode;
@@ -401,7 +375,6 @@ export interface ParentInputConsumption {
 	readonly assistantMessageEntryId: string;
 	readonly inputs: readonly ParentWakeInput[];
 }
-
 /**
  * Match only the former writer's mixed wake authority and owner binding, on its exact settlement chain.
  * @deprecated Separate per-mode receipts replace hybrid records; remove after sessions containing mixed-binding receipts are migrated or retired.
@@ -433,7 +406,6 @@ export function isLegacyHybridConsumption(
 		JSON.stringify(actual) === JSON.stringify({ ...wake, bindingEntryId: note.bindingEntryId, inputs: note.inputs })
 	);
 }
-
 /** Reference-only work projection; bodies remain owned by their original accepted inputs. */
 export function parentInputConsumptionOf(entry: SessionEntry): ParentInputConsumption | undefined {
 	if (entry.type !== "custom" || entry.customType !== PARENT_INPUT_CONSUMED_CUSTOM_TYPE) return undefined;
@@ -472,11 +444,9 @@ export function parentInputConsumptionOf(entry: SessionEntry): ParentInputConsum
 		inputs,
 	};
 }
-
 export function parentNoteMarker(selectionId: string): string {
 	return `[Parent notes ${selectionId}]`;
 }
-
 /** Both wake modes bind only to a request that actually carries every selected canonical body. */
 export function assertParentInputVisible(
 	messages: readonly Message[],
@@ -508,17 +478,14 @@ export interface ParentInputWake {
 		readonly terminalEntryId: string;
 	};
 }
-
 export interface ParentWakeRequestWindow {
 	admitsPriorEntry(entryId: string): boolean;
 	readonly hasExcludedHistory: boolean;
 }
-
 /** An unsaved steer is new to this window. Recheck its durable entry once it has one. */
 export function parentEntryAdmitted(window: ParentWakeRequestWindow | undefined, id: string | undefined): boolean {
 	return id === undefined || window?.admitsPriorEntry(id) !== false;
 }
-
 export function parentWakeContent(
 	wakeId: string,
 	inputs: readonly ParentWakeInput[],
@@ -527,11 +494,9 @@ export function parentWakeContent(
 	if (scope === ROUTINE_SESSION_PROMPT_TYPE) return `${parentWakeMarker(wakeId)}\n[Scheduled check]`;
 	return `${parentWakeMarker(wakeId)}\nAct on these background deliveries above per their instructions (separate from any active goal): ${JSON.stringify(inputs.map(({ deliveryId }) => deliveryId))}`;
 }
-
 export function parentWakeMarker(wakeId: string): string {
 	return `[Parent input wake ${wakeId}]`;
 }
-
 export function parentWakeOf(entry: SessionEntry): ParentInputWake | undefined {
 	if (entry.type !== "custom_message" || entry.customType !== PARENT_INPUT_WAKE_CUSTOM_TYPE) return undefined;
 	const data = entry.details;
@@ -561,7 +526,6 @@ export function parentWakeOf(entry: SessionEntry): ParentInputWake | undefined {
 		...(data.version === 3 ? { scope: ROUTINE_SESSION_PROMPT_TYPE } : {}),
 	};
 }
-
 /** A retired singleton manifest carries no instruction into future requests or checkpoints. */
 export function isSkippedParentWake(
 	entry: SessionEntry,
@@ -573,7 +537,6 @@ export function isSkippedParentWake(
 	const item = wake.inputs[0]!;
 	return skipped.has(item.deliveryId) && (wake.scope === ROUTINE_SESSION_PROMPT_TYPE || isAngleInput(item.entryId));
 }
-
 /** SessionManager owns this incremental projection; encoded bodies are verified once per append/load. */
 export class ParentInputIndex {
 	private readonly sessionId: string | undefined;
@@ -590,7 +553,6 @@ export class ParentInputIndex {
 	private activeAngleRequestId: string | undefined;
 	private inAngleToolFollowup = false;
 	private readonly angleWakeEntryIds = new Set<string>();
-
 	private trackAngleWakeStart(entryId: string, wakeId: string, isAngleWake: boolean): void {
 		this.openAngleWakeId = isAngleWake ? wakeId : undefined;
 		this.activeAngleRequest = false;
@@ -598,7 +560,6 @@ export class ParentInputIndex {
 		this.inAngleToolFollowup = false;
 		if (isAngleWake) this.angleWakeEntryIds.add(entryId);
 	}
-
 	private clearOpenAngleWake(wakeId: string): void {
 		if (wakeId !== this.openAngleWakeId) return;
 		this.openAngleWakeId = undefined;
@@ -606,7 +567,6 @@ export class ParentInputIndex {
 		this.activeAngleRequestId = undefined;
 		this.inAngleToolFollowup = false;
 	}
-
 	private trackAngleEntry(entry: SessionEntry): void {
 		if (entry.type === "message") {
 			if (entry.message.role === "assistant") {
@@ -631,11 +591,9 @@ export class ParentInputIndex {
 		}
 	}
 	private readonly foreignRequests = new Set<string>();
-
 	constructor(sessionId?: string) {
 		this.sessionId = sessionId;
 	}
-
 	private isForeignOrigin(sessionId: string): boolean {
 		return this.sessionId !== undefined && sessionId !== this.sessionId;
 	}
@@ -643,7 +601,6 @@ export class ParentInputIndex {
 		const accepted = this.accepted.get(deliveryId);
 		return accepted !== undefined && this.isForeignOrigin(accepted.metadata.origin.sessionId);
 	}
-
 	private currentRequestId: string | undefined;
 	private currentRequestEntryId: string | undefined;
 	private currentWakeId: string | undefined;
@@ -667,7 +624,6 @@ export class ParentInputIndex {
 	private consumptionKey(terminalId: string, mode: ParentInputMode): string {
 		return `${mode}:${terminalId}`;
 	}
-
 	private isHarnessNoticeBatch(
 		inputs: readonly ParentWakeInput[],
 		lookup: (id: string) => SessionEntry | undefined,
@@ -677,7 +633,6 @@ export class ParentInputIndex {
 			return saved?.type === "custom_message" && saved.customType === HARNESS_NOTICE_CUSTOM_TYPE;
 		});
 	}
-
 	/** Prepared before the atomic terminal+projection publication; no independent receipt state. */
 	consumption(
 		terminal: SessionEntry,
@@ -743,12 +698,10 @@ export class ParentInputIndex {
 			inputs,
 		};
 	}
-
 	wakeConsumption(wakeId: string): ParentInputConsumption | undefined {
 		const terminalId = this.wakes.get(wakeId)?.completed?.terminalEntryId;
 		return terminalId ? this.expectedConsumptions.get(this.consumptionKey(terminalId, "turn")) : undefined;
 	}
-
 	apply(entry: SessionEntry, lookup: (id: string) => SessionEntry | undefined): void {
 		if (entry.type === "custom_message" && entry.customType === PROACTIVE_ANGLE_CUSTOM_TYPE) {
 			this.angleInputIds.add(entry.id);
@@ -1061,7 +1014,6 @@ export class ParentInputIndex {
 			this.requestWakes.clear();
 		}
 	}
-
 	find(deliveryId: string): PersistedParentInput | undefined {
 		return this.accepted.get(deliveryId);
 	}
@@ -1110,7 +1062,6 @@ export class ParentInputIndex {
 		return this.angleInputIds.has(entryId);
 	}
 }
-
 export function branchParentInputs(
 	entries: readonly SessionEntry[],
 	sessionId: string | undefined,
@@ -1121,7 +1072,6 @@ export function branchParentInputs(
 	for (const entry of entries) index.apply(entry, lookup);
 	return index;
 }
-
 /** The saved deliveries an ordinary provider request cannot read, except through its active manifest. */
 export function hiddenParentInputIds(
 	pending: ReadonlySet<string>,
@@ -1132,16 +1082,13 @@ export function hiddenParentInputIds(
 	for (const input of wake?.inputs ?? []) hidden.delete(input.deliveryId);
 	return hidden;
 }
-
 /** Entry IDs produced inside any `[proactive-angle]` wake span (`parent_input_wake` -> `parent_input_wake_settled`). */
 export function proactiveAngleWakeEntryIds(entries: readonly SessionEntry[], sessionId?: string): ReadonlySet<string> {
 	return branchParentInputs(entries, sessionId).getAngleWakeEntryIds();
 }
-
 export function parentInputContextIds(entries: readonly SessionEntry[], sessionId?: string): ReadonlySet<string> {
 	return branchParentInputs(entries, sessionId).contextIds();
 }
-
 /** A checkpoint outlives request-local wake authorization. Pending inputs stay pinned for their own delivery. */
 export function parentCompactionInputs(
 	index: ParentInputIndex | readonly SessionEntry[],

@@ -1,6 +1,7 @@
 /** Owned lockfile custody, regular-file I/O, and safe worktree HEAD reflog append. */
 import { createHash } from "node:crypto";
-import fs, {
+import {
+	chmodSync,
 	closeSync,
 	constants,
 	fstatSync,
@@ -10,14 +11,20 @@ import fs, {
 	mkdirSync,
 	openSync,
 	readSync,
+	realpathSync,
 	renameSync,
+	type Stats,
 	statSync,
 	unlinkSync,
+	writeFileSync,
 	writeSync,
 } from "node:fs";
 import { join } from "node:path";
+import { anchorPathWithoutCollapsingDotDot } from "../../kernel/path-scope.ts";
 import { readBoundedFileSync } from "../../kernel/storage/bounded-file.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
+
+export const lockReflogReadSeam = { readSync };
 
 const HEAD_FILE_MAX_BYTES = 4096;
 const COPY_CHUNK_BYTES = 64 * 1024;
@@ -31,6 +38,8 @@ export interface FileIdentity {
 export interface OwnedLockIdentity extends FileIdentity {
 	expectedSize: bigint;
 	expectedDigest: string;
+	expectedMtimeNs: bigint;
+	expectedCtimeNs: bigint;
 }
 
 export interface OwnedLockHandle {
@@ -108,7 +117,7 @@ export function sha256FdSync(fd: number): string {
 	const buf = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
 	let offset = 0;
 	while (true) {
-		const n = fs.readSync(fd, buf, 0, buf.length, offset);
+		const n = lockReflogReadSeam.readSync(fd, buf, 0, buf.length, offset);
 		if (n === 0) break;
 		hash.update(buf.subarray(0, n));
 		offset += n;
@@ -161,6 +170,10 @@ function matchesLockInode(
 	);
 }
 
+function matchesLockMeta(st: { size: bigint; mtimeNs: bigint; ctimeNs: bigint }, id: OwnedLockIdentity): boolean {
+	return st.size === id.expectedSize && st.mtimeNs === id.expectedMtimeNs && st.ctimeNs === id.expectedCtimeNs;
+}
+
 function closeHandleFdSync(handle: OwnedLockHandle): void {
 	if (handle.fd === undefined) return;
 	const fd = handle.fd;
@@ -181,6 +194,8 @@ export function acquireOwnedLockSync(lockPath: string): OwnedLockHandle {
 			ino: fst.ino,
 			expectedSize: fst.size,
 			expectedDigest: EMPTY_SHA256,
+			expectedMtimeNs: fst.mtimeNs,
+			expectedCtimeNs: fst.ctimeNs,
 		};
 		return { path: lockPath, fd, id, owned: true };
 	} catch (error) {
@@ -234,10 +249,10 @@ export function isOwnedLockPathSync(handle: OwnedLockHandle): boolean {
 function verifyFdBytesSync(fd: number, id: OwnedLockIdentity): boolean {
 	try {
 		const before = fstatSync(fd, { bigint: true });
-		if (!matchesLockInode(before, id, false) || before.size !== id.expectedSize) return false;
+		if (!matchesLockInode(before, id, false) || !matchesLockMeta(before, id)) return false;
 		if (sha256FdSync(fd) !== id.expectedDigest) return false;
 		const after = fstatSync(fd, { bigint: true });
-		return matchesLockInode(after, id, false) && after.size === id.expectedSize;
+		return matchesLockInode(after, id, false) && matchesLockMeta(after, id);
 	} catch {
 		return false;
 	}
@@ -248,7 +263,14 @@ export function hasExpectedLockBytesSync(handle: OwnedLockHandle): boolean {
 	if (handle.fd !== undefined && !verifyFdBytesSync(handle.fd, handle.id)) return false;
 	try {
 		const ok = withRegularReadFdSync(handle.path, (readFd) => verifyFdBytesSync(readFd, handle.id));
-		return ok && isOwnedLockPathSync(handle);
+		if (!ok || !isOwnedLockPathSync(handle)) return false;
+		const postLst = lstatSync(handle.path, { bigint: true });
+		if (!matchesLockInode(postLst, handle.id, true) || !matchesLockMeta(postLst, handle.id)) return false;
+		if (handle.fd !== undefined) {
+			const postFst = fstatSync(handle.fd, { bigint: true });
+			if (!matchesLockInode(postFst, handle.id, false) || !matchesLockMeta(postFst, handle.id)) return false;
+		}
+		return true;
 	} catch {
 		return false;
 	}
@@ -267,8 +289,11 @@ function rewriteOwnedLockSync(
 		assertLockIntactSync(handle);
 		ftruncateSync(dstFd, 0);
 		truncated = true;
+		const truncSt = fstatSync(dstFd, { bigint: true });
 		handle.id.expectedSize = 0n;
 		handle.id.expectedDigest = EMPTY_SHA256;
+		handle.id.expectedMtimeNs = truncSt.mtimeNs;
+		handle.id.expectedCtimeNs = truncSt.ctimeNs;
 	};
 	const onWritten = (chunk: Buffer) => {
 		hash.update(chunk);
@@ -276,8 +301,12 @@ function rewriteOwnedLockSync(
 	};
 	try {
 		run(dstFd, beginTruncate, onWritten);
+		fsyncSync(dstFd);
+		const doneSt = fstatSync(dstFd, { bigint: true });
 		handle.id.expectedSize = written;
 		handle.id.expectedDigest = hash.digest("hex");
+		handle.id.expectedMtimeNs = doneSt.mtimeNs;
+		handle.id.expectedCtimeNs = doneSt.ctimeNs;
 	} catch (error) {
 		if (truncated) {
 			handle.id.expectedSize = written;
@@ -292,7 +321,6 @@ export function replaceLockFromFileSync(srcPath: string, handle: OwnedLockHandle
 		withRegularReadFdSync(srcPath, (srcFd) => {
 			beginTruncate();
 			copyFdToFdSync(srcFd, dstFd, onWritten);
-			fsyncSync(dstFd);
 		});
 	});
 }
@@ -301,7 +329,6 @@ export function writeOwnedLockBytesSync(handle: OwnedLockHandle, data: Buffer): 
 	rewriteOwnedLockSync(handle, (dstFd, beginTruncate, onWritten) => {
 		beginTruncate();
 		writeAllSync(dstFd, data, data.length, 0, onWritten);
-		fsyncSync(dstFd);
 	});
 }
 
@@ -471,4 +498,121 @@ export function appendWorktreeHeadReflogSync(input: {
 	} finally {
 		closeSync(fd);
 	}
+}
+
+function isAbsentFsError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException)?.code;
+	return code === "ENOENT" || code === "ENOTDIR";
+}
+
+function statResolvedSync(path: string): Stats | undefined {
+	let lst: Stats;
+	try {
+		lst = lstatSync(path);
+	} catch (error) {
+		if (isAbsentFsError(error)) return undefined;
+		throw new Error("hook_resolution_unsafe", { cause: error });
+	}
+	if (!lst.isSymbolicLink()) return lst;
+	try {
+		return statSync(path);
+	} catch (error) {
+		throw new Error("hook_resolution_unsafe", { cause: error });
+	}
+}
+
+export interface PinnedHooksDirIdentity {
+	readonly resolvedPath: string;
+	readonly dev: bigint;
+	readonly ino: bigint;
+}
+
+export function anchorConfiguredHooksPath(deliveryRoot: string, configured: string): string {
+	const anchored = anchorPathWithoutCollapsingDotDot(deliveryRoot, configured);
+	if (!anchored) throw new Error("hook_resolution_unsafe");
+	return anchored;
+}
+
+export function captureHooksDirIdentitySync(
+	configuredHooksPath: string | undefined,
+): PinnedHooksDirIdentity | undefined {
+	if (!configuredHooksPath) return undefined;
+	let lst: Stats;
+	try {
+		lst = lstatSync(configuredHooksPath);
+	} catch (error) {
+		if (isAbsentFsError(error)) return undefined;
+		throw new Error("hook_resolution_unsafe", { cause: error });
+	}
+	try {
+		if (lst.isSymbolicLink()) statSync(configuredHooksPath);
+		const resolvedPath = realpathSync.native(configuredHooksPath);
+		const st = statSync(resolvedPath, { bigint: true });
+		const liveSt = statSync(configuredHooksPath, { bigint: true });
+		if (liveSt.dev !== st.dev || liveSt.ino !== st.ino) {
+			throw new Error("hook_resolution_unsafe");
+		}
+		if (!st.isDirectory()) return undefined;
+		return { resolvedPath, dev: st.dev, ino: st.ino };
+	} catch (error) {
+		if (error instanceof Error && error.message === "hook_resolution_unsafe") throw error;
+		throw new Error("hook_resolution_unsafe", { cause: error });
+	}
+}
+
+export function inspectExecutableHookSync(
+	dirId: PinnedHooksDirIdentity | undefined,
+	hookName: string,
+): { readonly hookPath: string; readonly mode: number } | undefined {
+	if (!dirId) return undefined;
+	const hookPath = join(dirId.resolvedPath, hookName);
+	const st = statResolvedSync(hookPath);
+	if (!st) return undefined;
+	if (!st.isFile()) throw new Error("hook_resolution_unsafe");
+	return process.platform === "win32" || (st.mode & 0o111) !== 0 ? { hookPath, mode: st.mode } : undefined;
+}
+
+export function sha256HookFileSync(hookPath: string): {
+	readonly resolvedPath: string;
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly sha256: string;
+} {
+	let fd: number | undefined;
+	try {
+		const resolvedPath = realpathSync(hookPath);
+		fd = openSync(resolvedPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+		const fst = fstatSync(fd, { bigint: true });
+		if (!fst.isFile()) throw new Error("hook_resolution_unsafe");
+		return { resolvedPath, dev: fst.dev, ino: fst.ino, sha256: sha256FdSync(fd) };
+	} catch (error) {
+		if (error instanceof Error && error.message === "hook_resolution_unsafe") throw error;
+		throw new Error("hook_resolution_unsafe", { cause: error });
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
+}
+
+export function writeHookShimSync(dir: string, hookName: string, targetPath: string): void {
+	const shimPath = join(dir, hookName);
+	const execTarget = process.platform === "win32" ? targetPath.replace(/\\/g, "/") : targetPath;
+	writeFileSync(shimPath, `#!/bin/sh\nexec '${execTarget.replace(/'/g, "'\\''")}' "$@"\n`, "utf8");
+	if (process.platform !== "win32") chmodSync(shimPath, 0o755);
+}
+
+export function captureBoundHooksSnapSync(
+	configuredHooksPath: string | undefined,
+	hookNames: readonly string[],
+): string {
+	const dirId = captureHooksDirIdentitySync(configuredHooksPath);
+	const dirSnap = dirId ? `dir:${dirId.resolvedPath}:${dirId.dev}:${dirId.ino}` : "dir:absent";
+	const hooksSnap = hookNames
+		.map((hookName) => {
+			const info = inspectExecutableHookSync(dirId, hookName);
+			if (!info) return `${hookName}:absent`;
+			const { resolvedPath, dev, ino, sha256 } = sha256HookFileSync(info.hookPath);
+			return `${hookName}:${resolvedPath}:${dev}:${ino}:${info.mode}:${sha256}`;
+		})
+		.join("\0");
+	return `${dirSnap}\0${hooksSnap}`;
 }

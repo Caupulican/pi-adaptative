@@ -11,6 +11,14 @@ import type { ExecOptions } from "../util/exec.ts";
 import { execCommand } from "../util/exec.ts";
 import { assertSessionIdentityDeclaration } from "./extension-session-scope.ts";
 import { disposeExtensionEventSubscriptions, isExtensionGenerationInactive } from "./lifecycle.ts";
+import {
+	type ContextMemoryProviderEntry,
+	type MemoryProviderEntry,
+	type MemoryUndoEntry,
+	registerTrackedMemoryProvider,
+	rollbackTrackedMemoryProviders,
+	type TrackedMemorySpec,
+} from "./memory-registration.ts";
 import { DEFAULT_STALE_EXTENSION_CONTEXT_MESSAGE } from "./stale-context.ts";
 import { createExtensionStorage } from "./storage.ts";
 import { createToolOnlyExtensionAPI } from "./tool-only-api.ts";
@@ -250,17 +258,11 @@ type StagedEventSub = {
 	unsubscribed: boolean;
 	liveUnsubscribe?: () => void;
 };
-type MemoryProviderEntry = Parameters<ExtensionRuntime["registerMemoryProvider"]>[0];
-type ContextMemoryProviderEntry = Parameters<ExtensionRuntime["registerContextMemoryProvider"]>[0];
 type PendingProviderEntry = ExtensionRuntime["pendingProviderRegistrations"][number];
 type BoundProviderEntry = NonNullable<ReturnType<ExtensionRuntime["providerRegistrations"]["get"]>>;
 type PendingProviderUndoEntry =
 	| { kind: "pending-add"; entries: Set<PendingProviderEntry> }
 	| { kind: "pending-remove"; entries: PendingProviderEntry[] };
-type MemoryUndoEntry<T> =
-	| { kind: "add"; provider: T }
-	| { kind: "adopt"; provider: T }
-	| { kind: "replace"; previous: T; next: T };
 interface StagedFactoryState {
 	ext: Extension;
 	flagValues: Map<string, boolean | string>;
@@ -282,9 +284,13 @@ interface AttemptJournal {
 	registerProvider(name: string, config: ProviderConfig): void;
 	unregisterProvider(name: string): void;
 	commit(): void;
-	rollback(): void;
+	rollback(): unknown[];
 }
-function createAttemptJournal(runtime: ExtensionRuntime, extension: Extension): AttemptJournal {
+function createAttemptJournal(
+	runtime: ExtensionRuntime,
+	extension: Extension,
+	replacesOwners?: ReadonlySet<object>,
+): AttemptJournal {
 	const addedFlags: Array<{ name: string; value: boolean | string }> = [];
 	const memUndo: MemoryUndoEntry<MemoryProviderEntry>[] = [];
 	const ctxMemUndo: MemoryUndoEntry<ContextMemoryProviderEntry>[] = [];
@@ -299,121 +305,30 @@ function createAttemptJournal(runtime: ExtensionRuntime, extension: Extension): 
 		if (!committed && tx === undefined) tx = runtime.providerTx?.begin();
 		return tx;
 	};
-	const removeEntry = <K, T>(m: { get(k: K): Set<T> | undefined; delete(k: K): boolean }, k: K, x: T) => {
-		const s = m.get(k);
-		if (s?.delete(x) && s.size === 0) m.delete(k);
-	};
-	const addEntry = <K, T>(m: { get(k: K): Set<T> | undefined; set(k: K, v: Set<T>): unknown }, k: K, x: T) => {
-		const s = m.get(k) ?? new Set<T>();
-		const added = !s.has(x);
-		s.add(x);
-		m.set(k, s);
-		return added;
-	};
-	const ownedByAny = <T>(m: Map<string, Set<T>>, x: T) => [...m.values()].some((s) => s.has(x));
-	const ownedByOther = <T>(m: Map<string, Set<T>>, match: (x: T) => boolean) => {
-		for (const [p, s] of m) if (p !== extension.path) for (const x of s) if (match(x)) return true;
-		return false;
-	};
-	const tryRestore = <T>(register: (p: T) => boolean | undefined, p: T) => {
-		try {
-			register(p);
-		} catch {}
-	};
-	const memSpec = () =>
-		[
-			runtime.memoryProvidersByExtension,
-			runtime.memoryProvidersByOwner,
-			memUndo,
-			(p: MemoryProviderEntry) => p.name,
-			(p: MemoryProviderEntry) => runtime.registerMemoryProvider(p),
-			runtime.unregisterMemoryProvider,
-		] as const;
-	const ctxSpec = () =>
-		[
-			runtime.contextMemoryProvidersByExtension,
-			runtime.contextMemoryProvidersByOwner,
-			ctxMemUndo,
-			(p: ContextMemoryProviderEntry) => p.id,
-			(p: ContextMemoryProviderEntry) => runtime.registerContextMemoryProvider(p),
-			runtime.unregisterContextMemoryProvider,
-		] as const;
-	const registerTracked = <T>(
-		provider: T,
-		byPath: Map<string, Set<T>>,
-		byOwner: WeakMap<object, Set<T>> | undefined,
-		undo: MemoryUndoEntry<T>[],
-		getKey: (p: T) => string,
-		register: (p: T) => boolean | undefined,
-		unregister: ((p: T) => void) | undefined,
-	) => {
-		const key = getKey(provider);
-		const pathSet = byPath.get(extension.path);
-		const ownerSet = byOwner?.get(extension.disposers);
-		const prior = pathSet ? [...pathSet].find((e) => e === provider || getKey(e) === key) : undefined;
-		if (
-			prior !== undefined &&
-			!ownerSet?.has(prior) &&
-			!ownedByOther(byPath, (x) => x === prior || getKey(x) === key)
-		) {
-			if (prior === provider) {
-				if (byOwner && addEntry(byOwner, extension.disposers, provider) && !committed)
-					undo.push({ kind: "adopt", provider });
-				return;
-			}
-			if (unregister) {
-				unregister(prior);
-				let inserted: boolean | undefined;
-				try {
-					inserted = register(provider);
-				} catch (error) {
-					tryRestore(register, prior);
-					throw error;
-				}
-				if (inserted === false) return tryRestore(register, prior);
-				pathSet!.delete(prior);
-				addEntry(byPath, extension.path, provider);
-				if (byOwner) addEntry(byOwner, extension.disposers, provider);
-				if (!committed) undo.push({ kind: "replace", previous: prior, next: provider });
-				return;
-			}
-		}
-		const inserted = register(provider);
-		if (inserted === false || (inserted === undefined && ownedByAny(byPath, provider))) return;
-		const addedToPath = addEntry(byPath, extension.path, provider);
-		if (byOwner) addEntry(byOwner, extension.disposers, provider);
-		if (!committed && addedToPath) undo.push({ kind: "add", provider });
-	};
-	const rollbackTracked = <T>(
-		byPath: Map<string, Set<T>>,
-		byOwner: WeakMap<object, Set<T>> | undefined,
-		undo: MemoryUndoEntry<T>[],
-		_getKey: (p: T) => string,
-		register: (p: T) => boolean | undefined,
-		unregister: ((p: T) => void) | undefined,
-	) => {
-		for (let i = undo.length - 1; i >= 0; i--) {
-			const op = undo[i]!;
-			if (op.kind === "adopt") {
-				if (byOwner) removeEntry(byOwner, extension.disposers, op.provider);
-				continue;
-			}
-			const target = op.kind === "add" ? op.provider : op.next;
-			try {
-				unregister?.(target);
-			} catch {}
-			removeEntry(byPath, extension.path, target);
-			if (byOwner) removeEntry(byOwner, extension.disposers, target);
-			if (op.kind === "replace") {
-				tryRestore(register, op.previous);
-				addEntry(byPath, extension.path, op.previous);
-			}
-		}
-	};
+	const memSpec = (): TrackedMemorySpec<MemoryProviderEntry> => ({
+		byPath: runtime.memoryProvidersByExtension,
+		byOwner: runtime.memoryProvidersByOwner,
+		undo: memUndo,
+		getKey: (p) => p.name,
+		register: (p) => runtime.registerMemoryProvider(p),
+		unregister: runtime.unregisterMemoryProvider,
+		replace: runtime.replaceMemoryProvider,
+	});
+	const ctxSpec = (): TrackedMemorySpec<ContextMemoryProviderEntry> => ({
+		byPath: runtime.contextMemoryProvidersByExtension,
+		byOwner: runtime.contextMemoryProvidersByOwner,
+		undo: ctxMemUndo,
+		getKey: (p) => p.id,
+		register: (p) => runtime.registerContextMemoryProvider(p),
+		unregister: runtime.unregisterContextMemoryProvider,
+		replace: runtime.replaceContextMemoryProvider,
+	});
 	return {
 		recordFlag: (name, value) => addedFlags.push({ name, value }),
-		registerMemoryProvider: (provider) => registerTracked(provider, ...memSpec()),
-		registerContextMemoryProvider: (provider) => registerTracked(provider, ...ctxSpec()),
+		registerMemoryProvider: (provider) =>
+			registerTrackedMemoryProvider(runtime, extension, replacesOwners, () => committed, provider, memSpec()),
+		registerContextMemoryProvider: (provider) =>
+			registerTrackedMemoryProvider(runtime, extension, replacesOwners, () => committed, provider, ctxSpec()),
 		registerProvider: (name, config) => {
 			const activeTx = ensureTx();
 			const prevPending = new Set(runtime.pendingProviderRegistrations);
@@ -494,11 +409,14 @@ function createAttemptJournal(runtime: ExtensionRuntime, extension: Extension): 
 					for (const entry of op.entries) if (!cur.has(entry)) runtime.pendingProviderRegistrations.push(entry);
 				}
 			}
-			rollbackTracked(...memSpec());
-			rollbackTracked(...ctxSpec());
+			const rollbackErrors = [
+				...rollbackTrackedMemoryProviders(extension, memSpec()),
+				...rollbackTrackedMemoryProviders(extension, ctxSpec()),
+			];
 			for (const { name, value } of addedFlags) {
 				if (runtime.flagValues.get(name) === value) runtime.flagValues.delete(name);
 			}
+			return rollbackErrors;
 		},
 	};
 }
@@ -921,11 +839,13 @@ export async function runExtensionFactory(
 		toolOnly,
 		assertAdmitted,
 		assertAttemptActive,
+		replacesOwners,
 	}: {
 		factoryTimeoutMs?: number;
 		toolOnly?: readonly string[];
 		assertAdmitted?: () => void;
 		assertAttemptActive?: () => void;
+		replacesOwners?: ReadonlySet<object>;
 	} = {},
 ): Promise<void> {
 	const registration: FactoryRegistrationState = {
@@ -945,7 +865,7 @@ export async function runExtensionFactory(
 	};
 	const wasLazyLoaded = Boolean(extension.lazy?.loaded);
 	const localSnapshot = snapshotLocalExtensionState(extension);
-	const journal = createAttemptJournal(runtime, extension);
+	const journal = createAttemptJournal(runtime, extension, replacesOwners);
 	let toolsCommitted = false,
 		postRefreshChecked = false,
 		refreshed = false;
@@ -1033,7 +953,7 @@ export async function runExtensionFactory(
 		registration.assertAttemptActive = undefined;
 		if (extension.lazy) extension.lazy.loaded = wasLazyLoaded;
 		restoreLocalExtensionState(extension, localSnapshot);
-		journal.rollback();
+		const rollbackErrors = journal.rollback();
 		if (!extension.lazy || (toolsCommitted && (!postRefreshChecked || refreshed))) {
 			try {
 				runtime.refreshTools?.();
@@ -1042,6 +962,12 @@ export async function runExtensionFactory(
 		await disposeExtensionEventSubscriptions([extension], {
 			deactivate: !extension.lazy || error instanceof ExtensionFactoryTimeoutError,
 		});
+		if (rollbackErrors.length > 0) {
+			throw new AggregateError(
+				[error, ...rollbackErrors],
+				`Extension factory failed and memory provider rollback also failed for ${extension.path}`,
+			);
+		}
 		throw error;
 	} finally {
 		runtime.loadingGenerationOwners?.delete(extension.disposers);

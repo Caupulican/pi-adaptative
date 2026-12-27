@@ -11,43 +11,34 @@ import { getProcessDiagnosticWorkRun } from "../log/debug-work-run.ts";
 // =============================================================================
 // Package Detection
 // =============================================================================
-
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 export const PI_ADAPTATIVE_RELEASES_URL = "https://github.com/Caupulican/pi-adaptative/releases/latest";
 export const PI_ADAPTATIVE_LINUX_INSTALLER_URL = `${PI_ADAPTATIVE_RELEASES_URL}/download/install.sh`;
 export const PI_ADAPTATIVE_WINDOWS_INSTALLER_URL = `${PI_ADAPTATIVE_RELEASES_URL}/download/install.ps1`;
-
 /**
  * Detect if we're running as a Bun compiled binary.
  * Bun binaries have import.meta.url containing "$bunfs", "~BUN", or "%7EBUN" (Bun's virtual filesystem path)
  */
 export const isBunBinary =
 	import.meta.url.includes("$bunfs") || import.meta.url.includes("~BUN") || import.meta.url.includes("%7EBUN");
-
 /** Detect if Bun is the runtime (compiled binary or bun run) */
 export const isBunRuntime = !!process.versions.bun;
-
 // =============================================================================
 // Install Method Detection
 // =============================================================================
-
 export type InstallMethod = "bun-binary" | "npm" | "pnpm" | "yarn" | "bun" | "unknown";
-
 export interface StandaloneInstallerCommand {
 	command: string;
 	args: string[];
 	url: string;
 }
-
 export interface StandaloneInstallerOptions {
 	version?: string;
 	force?: boolean;
 }
-
 const RELEASE_SEMVER_RE =
 	/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
-
 function normalizeReleaseVersion(version: string): string {
 	const trimmed = version.trim();
 	const normalized = trimmed.startsWith("v") ? trimmed.slice(1) : trimmed;
@@ -57,13 +48,11 @@ function normalizeReleaseVersion(version: string): string {
 	}
 	return normalized;
 }
-
 export function getManagedInstallDir(platform: NodeJS.Platform = process.platform): string {
 	const envInstallDir = process.env.PI_INSTALL_DIR?.trim();
 	if (envInstallDir) {
 		return envInstallDir;
 	}
-
 	if (platform === "win32") {
 		const localAppData = process.env.LOCALAPPDATA?.trim();
 		if (localAppData) {
@@ -75,14 +64,12 @@ export function getManagedInstallDir(platform: NodeJS.Platform = process.platfor
 		}
 		return join(homedir(), "AppData", "Local", "PiAdaptative");
 	}
-
 	const xdgDataHome = process.env.XDG_DATA_HOME?.trim();
 	if (xdgDataHome) {
 		return join(xdgDataHome, "pi-adaptative");
 	}
 	return join(homedir(), ".local", "share", "pi-adaptative");
 }
-
 export function isRunningManagedStandaloneRelease(): boolean {
 	if (!isBunBinary || !process.execPath) {
 		return false;
@@ -96,7 +83,6 @@ export function isRunningManagedStandaloneRelease(): boolean {
 		return false;
 	}
 }
-
 export function getStandaloneInstallerCommand(
 	platform: NodeJS.Platform = process.platform,
 	options: StandaloneInstallerOptions = {},
@@ -146,7 +132,6 @@ export function getStandaloneInstallerCommand(
 	}
 	return undefined;
 }
-
 export function getStandaloneInstallInstruction(platform: NodeJS.Platform = process.platform): string {
 	const installer = getStandaloneInstallerCommand(platform);
 	if (installer) {
@@ -154,18 +139,14 @@ export function getStandaloneInstallInstruction(platform: NodeJS.Platform = proc
 	}
 	return `Standalone installers support Linux and Windows only. Download a supported release from: ${PI_ADAPTATIVE_RELEASES_URL}`;
 }
-
 export function isLegacyPackageInstall(method = detectInstallMethod()): boolean {
 	return method === "npm" || method === "pnpm" || method === "yarn" || method === "bun";
 }
-
 export function detectInstallMethod(): InstallMethod {
 	if (isBunBinary) {
 		return "bun-binary";
 	}
-
 	const resolvedPath = `${__dirname}\0${process.execPath || ""}`.toLowerCase().replace(/\\/g, "/");
-
 	if (resolvedPath.includes("/pnpm/") || resolvedPath.includes("/.pnpm/")) {
 		return "pnpm";
 	}
@@ -178,10 +159,8 @@ export function detectInstallMethod(): InstallMethod {
 	if (resolvedPath.includes("/npm/") || resolvedPath.includes("/node_modules/")) {
 		return "npm";
 	}
-
 	return "unknown";
 }
-
 export function getSelfUpdateUnavailableInstruction(
 	_packageName: string,
 	_npmCommand?: string[],
@@ -193,11 +172,9 @@ export function getSelfUpdateUnavailableInstruction(
 	}
 	return `Update ${_updatePackageName} using the package manager, wrapper, or source checkout that provides this installation.`;
 }
-
 // =============================================================================
 // Package Asset Paths (shipped with executable)
 // =============================================================================
-
 /**
  * Get the base directory for resolving package assets (themes, package.json, README.md, CHANGELOG.md).
  * - For Bun binary: returns the directory containing the executable
@@ -210,7 +187,6 @@ export function getPackageDir(): string {
 	if (envDir) {
 		return normalizePath(envDir);
 	}
-
 	if (isBunBinary) {
 		// Bun binary: process.execPath points to the compiled executable
 		return dirname(process.execPath);
@@ -226,7 +202,6 @@ export function getPackageDir(): string {
 	// Fallback (shouldn't happen)
 	return __dirname;
 }
-
 /**
  * Get path to built-in themes directory (shipped with package)
  * - For Bun binary: theme/ next to executable
@@ -242,7 +217,6 @@ export function getThemesDir(): string {
 	const srcOrDist = existsSync(join(packageDir, "src")) ? "src" : "dist";
 	return join(packageDir, srcOrDist, "presentation", "theme");
 }
-
 /**
  * Get path to HTML export template directory (shipped with package)
  * - For Bun binary: export-html/ next to executable
@@ -257,27 +231,22 @@ export function getExportTemplateDir(): string {
 	const srcOrDist = existsSync(join(packageDir, "src")) ? "src" : "dist";
 	return join(packageDir, srcOrDist, "core", "export-html");
 }
-
 /** Get path to package.json */
 export function getPackageJsonPath(): string {
 	return join(getPackageDir(), "package.json");
 }
-
 /** Get path to README.md */
 export function getReadmePath(): string {
 	return resolve(join(getPackageDir(), "README.md"));
 }
-
 /** Get path to docs directory */
 export function getDocsPath(): string {
 	return resolve(join(getPackageDir(), "docs"));
 }
-
 /** Get path to CHANGELOG.md */
 export function getChangelogPath(): string {
 	return resolve(join(getPackageDir(), "CHANGELOG.md"));
 }
-
 /**
  * Get path to built-in interactive assets directory.
  * - For Bun binary: assets/ next to executable
@@ -292,12 +261,10 @@ export function getInteractiveAssetsDir(): string {
 	const srcOrDist = existsSync(join(packageDir, "src")) ? "src" : "dist";
 	return join(packageDir, srcOrDist, "modes", "interactive", "assets");
 }
-
 /** Get path to a bundled interactive asset */
 export function getBundledInteractiveAssetPath(name: string): string {
 	return join(getInteractiveAssetsDir(), name);
 }
-
 /**
  * Get path to bundled resources directory (shipped with package).
  * - For Bun binary: bundled-resources/ next to executable
@@ -312,32 +279,27 @@ export function getBundledResourcesDir(): string {
 	const srcOrDist = existsSync(join(packageDir, "src")) ? "src" : "dist";
 	return join(packageDir, srcOrDist, "bundled-resources");
 }
-
 /**
  * Get path to bundled skills directory.
  */
 export function getBundledSkillsDir(): string {
 	return join(getBundledResourcesDir(), "skills");
 }
-
 /**
  * Get path to bundled prompts directory.
  */
 export function getBundledPromptsDir(): string {
 	return join(getBundledResourcesDir(), "prompts");
 }
-
 /**
  * Get path to bundled extensions directory.
  */
 export function getBundledExtensionsDir(): string {
 	return join(getBundledResourcesDir(), "extensions");
 }
-
 // =============================================================================
 // App Config (from package.json piConfig)
 // =============================================================================
-
 interface PackageJson {
 	name?: string;
 	version?: string;
@@ -348,7 +310,6 @@ interface PackageJson {
 		configDir?: string;
 	};
 }
-
 let pkg: PackageJson = {};
 try {
 	pkg = JSON.parse(readFileSync(getPackageJsonPath(), "utf-8")) as PackageJson;
@@ -356,7 +317,6 @@ try {
 	const err = e as NodeJS.ErrnoException;
 	if (err.code !== "ENOENT") throw e;
 }
-
 const piConfigName: string | undefined = pkg.piConfig?.name;
 export const APP_NAME: string = piConfigName || "pi";
 export const APP_TITLE: string = piConfigName ? APP_NAME : "π";
@@ -364,7 +324,6 @@ export const CONFIG_DIR_NAME: string = pkg.piConfig?.configDir || ".pi";
 /** True only when installed package metadata supplied the runtime identity. */
 export const VERSION_SOURCE_AVAILABLE: boolean = typeof pkg.version === "string" && pkg.version.trim().length > 0;
 export const VERSION: string = VERSION_SOURCE_AVAILABLE ? (pkg.version as string) : "0.0.0";
-
 /** Managed npm tooling uses the exact dependency selected by this packaged installation. */
 export function getPackageDependencyVersion(name: string): string {
 	const version = pkg.optionalDependencies?.[name] ?? pkg.dependencies?.[name];
@@ -373,7 +332,6 @@ export function getPackageDependencyVersion(name: string): string {
 	}
 	return version;
 }
-
 /**
  * Build a POSIX-valid environment-variable name from an app name and a suffix.
  *
@@ -389,26 +347,20 @@ export function toEnvVarName(appName: string, suffix: string): string {
 	const safePrefix = /^[0-9]/.test(prefix) ? `_${prefix}` : prefix;
 	return `${safePrefix}_${suffix}`;
 }
-
 export const ENV_AGENT_DIR = toEnvVarName(APP_NAME, "CODING_AGENT_DIR");
 export const ENV_SESSION_DIR = toEnvVarName(APP_NAME, "CODING_AGENT_SESSION_DIR");
-
 export function expandTildePath(path: string): string {
 	return normalizePath(path);
 }
-
 const DEFAULT_SHARE_VIEWER_URL = "https://gist.github.com/";
-
 /** Get the share viewer URL for a gist ID */
 export function getShareViewerUrl(gistId: string): string {
 	const baseUrl = process.env.PI_SHARE_VIEWER_URL || DEFAULT_SHARE_VIEWER_URL;
 	return `${baseUrl}${gistId}`;
 }
-
 // =============================================================================
 // User Config Paths (~/.pi/agent/*)
 // =============================================================================
-
 /** Get the agent config directory (e.g., ~/.pi/agent/) */
 export function getAgentDir(): string {
 	const envDir = process.env[ENV_AGENT_DIR];
@@ -417,37 +369,30 @@ export function getAgentDir(): string {
 	}
 	return join(homedir(), CONFIG_DIR_NAME, "agent");
 }
-
 /** Get path to user's custom themes directory */
 export function getCustomThemesDir(): string {
 	return join(getAgentDir(), "themes");
 }
-
 /** Get path to auth.json */
 export function getAuthPath(): string {
 	return join(getAgentDir(), "auth.json");
 }
-
 /** Get path to managed binaries directory (fd, rg, jq, uv) */
 export function getBinDir(): string {
 	return join(getAgentDir(), "bin");
 }
-
 /** Get path to prompt templates directory */
 export function getPromptsDir(): string {
 	return join(getAgentDir(), "prompts");
 }
-
 /** Get path to reusable profile definitions directory */
 export function getProfilesDir(agentDir: string = getAgentDir()): string {
 	return join(agentDir, "profiles");
 }
-
 /** Get path to sessions directory */
 export function getSessionsDir(): string {
 	return join(getAgentDir(), "sessions");
 }
-
 /** Get the process-scoped debug log under the disposable work hierarchy. */
 export function getDebugLogPath(): string {
 	return join(getProcessDiagnosticWorkRun(getAgentDir(), "report").path, `${APP_NAME}-debug.log`);

@@ -1306,8 +1306,9 @@ export class RuntimeBuilder {
 		if (preservedSettings) {
 			const profileFilter = this.deps.profileFilter();
 			const derivedFilter = profileFilter.deriveToolProfileFilter();
-			if (!profileFilter.areToolProfileFiltersEqual(restoredFilter, derivedFilter)) {
-				this.deps.setToolProfileFilter(derivedFilter);
+			const filterChanged = !profileFilter.areToolProfileFiltersEqual(restoredFilter, derivedFilter);
+			if (filterChanged || snapshot.extensionRunner.hasDeniedExtensions()) {
+				if (filterChanged) this.deps.setToolProfileFilter(derivedFilter);
 				try {
 					this.refreshToolRegistry({
 						activeToolNames: snapshot.requestedActiveToolNames,
@@ -1315,7 +1316,7 @@ export class RuntimeBuilder {
 					});
 					this._toolSurfaceNeedsRebuild = true;
 				} catch (error) {
-					this.deps.setToolProfileFilter(restoredFilter);
+					if (filterChanged) this.deps.setToolProfileFilter(restoredFilter);
 					throw error;
 				}
 			}

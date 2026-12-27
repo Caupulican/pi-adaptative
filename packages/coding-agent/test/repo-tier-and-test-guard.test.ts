@@ -11,6 +11,7 @@ import {
 	readGitRemoteUrls,
 	resolveRepoTier,
 } from "../src/core/autonomy/repo-tier-policy.ts";
+import { expandPosixShellWord, paramBodyMaySplitInDouble } from "../src/core/autonomy/repo-tier-shell-vars.ts";
 import { classifyTestExecutionCommand, enforceLocalTestOnDemand } from "../src/core/autonomy/test-execution-guard.ts";
 import { FooterDataProvider } from "../src/core/footer-data-provider.ts";
 import { resolveSessionUserEvidence } from "../src/core/goals/session-goal-evidence.ts";
@@ -2482,10 +2483,6 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
 			'"${!var}"',
 			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
-			'"${ cmd; }"',
-			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
-			'"${| cmd; }"',
-			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
 			'"${U:-$@}"',
 			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
 			'"${U:+$@}"',
@@ -2494,8 +2491,21 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
 			'"${#:+$@}"',
 			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${10:-$@}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${10:+$@}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${123:-${arr[@]}}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${!1}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${!10}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${!-$@}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${#-$@}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
 			'"${u1:-${u2:-${u3:-${u4:-${u5:-x}}}}}"',
-			'"${U"',
 		]) {
 			const loopCmd = `a='${forcePush}'; for x in ${expr}; do a=0; done; declare -i i; i=$a`;
 			expect(classes(loopCmd), loopCmd).toContain("git.publish");
@@ -2576,6 +2586,175 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			'git commit -m "$1"',
 			'git commit -m ""',
 			'git commit -m "$x"',
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+	});
+
+	it("Round 31: fails closed on unparseable POSIX constructs, fixes param splitting, and preserves candidates", () => {
+		const repoCwd = process.cwd();
+		const classify = (command: string, effectiveCwd = repoCwd) =>
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command },
+				cwd: effectiveCwd,
+				scopeCwd: repoCwd,
+				repoTier: "personal",
+			});
+		const classes = (command: string, effectiveCwd = repoCwd) =>
+			classify(command, effectiveCwd).map((op) => op.class);
+		const forcePush = "x[$(git push --force origin main)]";
+		const expectParseFailure = (command: string) => {
+			const ops = classify(command);
+			expect(
+				ops.some((op) => op.class === "settings.authority" && /could not be (?:parsed|classified)/.test(op.reason)),
+				command,
+			).toBe(true);
+		};
+
+		// Parser-rejected POSIX constructs fail closed (no lexShellCommand fallback)
+		for (const expr of [
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${ cmd; }"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${| cmd; }"',
+			'"${U"',
+		]) {
+			expectParseFailure(`a='${forcePush}'; for x in ${expr}; do a=0; done; declare -i i; i=$a`);
+			expectParseFailure(`git commit -m ${expr}`);
+			expectParseFailure(`chmod ${expr}`);
+		}
+		for (const command of [
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'echo "${ git push --force origin main; }"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'echo "${| git push --force origin main; }"',
+			`bash -c 'echo "\${ git push --force origin main; }"'`,
+			`bash -c 'echo "\${| git push --force origin main; }"'`,
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'echo "$(echo "${ git push --force origin main; }")"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'echo "$(echo "${| git push --force origin main; }")"',
+		]) {
+			expectParseFailure(command);
+		}
+
+		// Direct unit tests for paramBodyMaySplitInDouble and expandPosixShellWord
+		for (const body of [
+			"10:-$@",
+			"10:+$@",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			"123:-${arr[@]}",
+			"!1",
+			"!10",
+			"!-$@",
+			"!:-$@",
+			"#-$@",
+			"#?$@",
+			"#:+$@",
+		]) {
+			expect(paramBodyMaySplitInDouble(body), body).toBe(true);
+		}
+		for (const body of ["10", "10:-safe", "#10", "#-", "#?", "#arr[@]", "!arr[*]", "!prefix*", "!", "#", "#:-safe"]) {
+			expect(paramBodyMaySplitInDouble(body), body).toBe(false);
+		}
+		for (const word of [
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${10:-$@}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${10:+$@}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${123:-${arr[@]}}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${!1}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${!10}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${!-$@}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${#-$@}"',
+		]) {
+			const expanded = expandPosixShellWord({ kind: "arg", value: word, raw: word }, new Map(), {
+				substituteUnresolved: true,
+				collectParts: true,
+			});
+			expect(expanded.unresolved, word).toBe(true);
+			expect(
+				expanded.parts?.some((p) => p.split && p.unresolved),
+				word,
+			).toBe(true);
+		}
+		for (const word of [
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${10}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${10:-safe}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${#10}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${#-}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${!}"',
+		]) {
+			const expanded = expandPosixShellWord({ kind: "arg", value: word, raw: word }, new Map(), {
+				substituteUnresolved: true,
+				collectParts: true,
+			});
+			expect(
+				expanded.parts?.every((p) => !p.split),
+				word,
+			).toBe(true);
+		}
+
+		// Candidate preservation across if, case, while, &&/||, $(( i = a )), indirect chain, and Case C
+		for (const command of [
+			`a='${forcePush}'; if true; then a=0; fi; declare -i i; i=$a`,
+			`a=0; if true; then a='${forcePush}'; fi; declare -i i; i=$a`,
+			`if true; then a='${forcePush}'; else a=0; fi; declare -i i; i=$a`,
+			`a=0; case $x in foo) a='${forcePush}';; esac; declare -i i; i=$a`,
+			`a='${forcePush}'; case $x in foo) a=0;; esac; declare -i i; i=$a`,
+			`a=0; while cond; do a='${forcePush}'; done; declare -i i; i=$a`,
+			`a='${forcePush}'; while cond; do a=0; done; declare -i i; i=$a`,
+			`a=0; false || a='${forcePush}'; declare -i i; i=$a`,
+			`a='${forcePush}'; false || a=0; declare -i i; i=$a`,
+			`a=0; true && a='${forcePush}'; declare -i i; i=$a`,
+			`a=0; if true; then a='${forcePush}'; fi; echo $(( i = a ))`,
+			`a=0; if true; then a=b; fi; b='${forcePush}'; declare -i i; i=$a`,
+			`a='${forcePush}'; if true; then a="$x"; fi; declare -i i; i=$a`,
+			`for x in '${forcePush}' 0; do if true; then break; fi; done; declare -i i; i=$x`,
+		]) {
+			const c = classes(command);
+			expect(c, command).toContain("git.publish");
+			expect(c, command).toContain("settings.authority");
+		}
+
+		// Mid-body break soundness guards
+		for (const command of [
+			'a=0; for x in "$@"; do if true; then break; fi; a=1; done; declare -i i; i=$a',
+			"a=0; if true; then a=1; break; else a=2; fi; declare -i i; i=$a",
+			"a=0; case $x in foo) a=1; break;; esac; declare -i i; i=$a",
+			"a=0; while cond; do if true; then break; fi; a=1; done; declare -i i; i=$a",
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+
+		// Benign controls (Case B, Case D, non-splitting multi-digit/special expansions)
+		for (const command of [
+			'a=0; for x in "$@"; do a=1; done; i=$a',
+			'a=0; for x in "$@"; do a=1; done; declare -i i; i=$a',
+			"a=0; if true; then a=1; else a=2; fi; declare -i i; i=$a",
+			"a=0; case $x in foo) a=1;; bar) a=2;; esac; declare -i i; i=$a",
+			"a=0; while cond; do a=1; done; declare -i i; i=$a",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'git commit -m "${10}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'git commit -m "${10:-safe}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'git commit -m "${#10}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'git commit -m "${#-}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'git commit -m "${!}"',
 		]) {
 			expect(classify(command), command).toEqual([]);
 		}

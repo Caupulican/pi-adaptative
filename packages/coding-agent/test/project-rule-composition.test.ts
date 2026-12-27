@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import fs, {
+import {
 	chmodSync,
 	closeSync,
 	cpSync,
@@ -52,6 +52,7 @@ import {
 	acquireOwnedLockSync,
 	hasReliableFileIdentity,
 	installOwnedLockSync,
+	lockReflogReadSeam,
 	releaseOwnedLockSync,
 	replaceLockFromFileSync,
 	writeOwnedLockBytesSync,
@@ -4045,6 +4046,7 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 		"---\nitems: [\n  # example paths: src/**\n]\n- Active rule\n",
 		"---\nnote:\n  # example paths: src/**\n  hello\n- Active rule\n",
 		'---\nnote: "unclosed\n  # example paths: src/**\n- Active rule\n',
+		'---\nnote: "first line\n  # comment\n  escaped \\"quote\\"\n  paths: src/**"\n- Active rule\n',
 	]) {
 		expect(splitRuleFrontmatter(doc).invalidScope).toBeUndefined();
 		expect(compileRulesFromText(doc, ".pi/rules/yaml-benign-comment-scalar.md").map((r) => r.text)).toContain(
@@ -4054,6 +4056,17 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 	for (const header of [
 		'---\n"paths":"src/**"\n- Never use inline import\n',
 		"---\n[a\npaths: src/**\n- Never use inline import\n",
+		'---\nnote: "unfinished\npaths: "src/**"\n- Never use inline import\n',
+		'---\nnote: "unfinished\n  paths: "src/**"\n- Never use inline import\n',
+		"---\nnote: \"unfinished\npaths: 'src/**'\n- Never use inline import\n",
+		'---\nnote: "unfinished\n"paths": "src/**"\n- Never use inline import\n',
+		'---\nnote: "unfinished\npaths: ""\n- Never use inline import\n',
+		'---\nnote: "unfinished\npaths: src/**\nother: "valid"\n- Never use inline import\n',
+		'---\nnote: "unfinished\npaths: src/**\nitems: [a, b]\n- Never use inline import\n',
+		'---\nnote: "unfinished\npaths: src/**\n\nProse after blank line\n- Never use inline import\n',
+		'---\nitems: [ "unfinished\npaths: "src/**"]\n- Never use inline import\n',
+		'---\nitems: [ a\npaths: src/**\n  "line 1\n  line 2"\n- Never use inline import\n',
+		'---\nnote: "unfinished\npaths: src/**\n```\n- Never use inline import\n',
 	]) {
 		expect(splitRuleFrontmatter(header).invalidScope).toBe(true);
 		expect(compileRulesFromText(header, ".pi/rules/yaml-invalid-header.md")).toEqual([]);
@@ -4541,6 +4554,57 @@ it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution"
 	expect(resolveClaimedPaths("./legacy.spec has test.ts disabled", ["src/legacy.spec", "src/test.ts"])).toEqual(
 		new Set(["src/test.ts"]),
 	);
+	// R31 #12: long non-predicate spaced prefixes and >6-token outer-loop spans must not credit trailing suffixes.
+	{
+		const longClaim = "./legacy.spec is a very old disabled legacy.spec test.ts suppresses a warning";
+		expect(resolveClaimedPaths(longClaim, ["src/legacy.spec", "src/test.ts"])).toEqual(new Set());
+		const longUnaccounted = checkSpacedSuppressions(["src/legacy.spec", "src/test.ts"], longClaim);
+		expect(longUnaccounted.failures.some((f) => f.id === "account_suppression_unaccounted:src/test.ts")).toBe(true);
+		expect(longUnaccounted.failures.some((f) => f.id === "account_suppression_unaccounted:src/legacy.spec")).toBe(
+			true,
+		);
+		expect(
+			resolveClaimedPaths(longClaim, [
+				"legacy.spec is a very old disabled legacy.spec test.ts",
+				"src/legacy.spec",
+				"src/test.ts",
+			]),
+		).toEqual(new Set(["legacy.spec is a very old disabled legacy.spec test.ts"]));
+		expect(
+			resolveClaimedPaths("./other/one two three four five six seven test.ts suppresses a warning", ["src/test.ts"]),
+		).toEqual(new Set());
+		expect(
+			resolveClaimedPaths("./legacy.spec one two three four five six seven test.ts suppresses a warning", [
+				"src/legacy.spec",
+				"src/test.ts",
+			]),
+		).toEqual(new Set());
+		expect(
+			resolveClaimedPaths("./legacy.spec is a very old helper; test.ts suppresses a warning", [
+				"src/legacy.spec",
+				"src/test.ts",
+			]),
+		).toEqual(new Set(["src/test.ts"]));
+		expect(
+			resolveClaimedPaths("./legacy.spec is a very old disabled legacy.spec test.ts suppresses widget.ts", [
+				"src/legacy.spec",
+				"src/test.ts",
+				"src/widget.ts",
+			]),
+		).toEqual(new Set(["src/widget.ts"]));
+		expect(
+			resolveClaimedPaths("./src/legacy.spec is a very old disabled legacy.spec test.ts suppresses a warning", [
+				"src/legacy.spec",
+				"src/test.ts",
+			]),
+		).toEqual(new Set(["src/legacy.spec", "src/test.ts"]));
+		expect(
+			resolveClaimedPaths("./legacy.spec has a very old disabled test.ts disabled", [
+				"src/legacy.spec",
+				"src/test.ts",
+			]),
+		).toEqual(new Set(["src/test.ts"]));
+	}
 });
 
 const FAKE_PGP_BEGIN = ["-----BEGIN PGP", " SIGNATURE-----"].join("");
@@ -5784,7 +5848,7 @@ function createIsolatedCommitRepo(
 	return { commitRepo, initialHead, adapter };
 }
 
-it("closes R23/R24 bound commit guards, detached HEAD, and index staging conflicts (5B-1b)", async () => {
+it("closes R23/R24 bound commit and authority mutation guards (5B-1b)", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-r20-delivery-5b1b-"));
 	try {
 		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
@@ -5896,6 +5960,17 @@ it("closes R23/R24 bound commit guards, detached HEAD, and index staging conflic
 				expect(runGit(commitRepo, "rev-parse", "refs/heads/main").trim()).toBe(approved.parent);
 				expect(runGit(commitRepo, "rev-parse", "refs/heads/sibling").trim()).toBe(approved.parent);
 			}
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}, 30_000);
+
+it("closes R23/R24 detached HEAD and index staging conflicts (5B-1d)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r20-delivery-5b1d-"));
+	try {
+		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
+			const makeCommitRepo = (name: string) => createIsolatedCommitRepo(dir, runGit, configureRepoLocalGit, name);
 
 			// Codex R23 #1: detached HEAD admission advances detached HEAD without moving main.
 			{
@@ -8238,211 +8313,438 @@ it("closes R28 auth revocation, prompt tags, ref-tx swap, lock custody, and deta
 	}
 }, 30_000);
 
-it("closes R29 tag guards, symlinked ref-tx, lock hardlinks, partial-write custody, and attached show-ref reflog (5B-8)", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-r29-delivery-5b8-"));
+it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwrite custody (5B-8a)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r29-delivery-5b8a-"));
 	try {
-		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
-			// #1: prompt tag directive masking, NBSP separator, and mixed structured/prompt tag handling with an admitted upstream.
-			{
-				const admission = {
-					upstream: { remote: "origin", ref: "refs/heads/main" },
-					baselineDirty: false,
-					detached: false,
-				};
-				const tagNamedPush = compileExecutionCharter({
-					objectiveId: "r29-tag-named-push",
-					prompt: "create tag release/push",
-					admission,
-				});
-				expect(tagNamedPush.git.push).toBe(false);
-				expect(tagNamedPush.delivery.git.push).toBe(false);
-				expect(tagNamedPush.delivery.git.tag).toMatchObject({ exact: true, name: "release/push", push: false });
+		// #1: prompt tag directive masking, NBSP separator, and mixed structured/prompt tag handling with an admitted upstream.
+		{
+			const admission = {
+				upstream: { remote: "origin", ref: "refs/heads/main" },
+				baselineDirty: false,
+				detached: false,
+			};
+			const tagNamedPush = compileExecutionCharter({
+				objectiveId: "r29-tag-named-push",
+				prompt: "create tag release/push",
+				admission,
+			});
+			expect(tagNamedPush.git.push).toBe(false);
+			expect(tagNamedPush.delivery.git.push).toBe(false);
+			expect(tagNamedPush.delivery.git.tag).toMatchObject({ exact: true, name: "release/push", push: false });
 
-				const nbspPushTag = compileExecutionCharter({
-					objectiveId: "r29-tag-nbsp",
-					prompt: "push\u00a0tag v1",
-					admission,
-				});
-				expect(nbspPushTag.git.push).toBe(false);
-				expect(nbspPushTag.delivery.git.push).toBe(false);
-				expect(nbspPushTag.delivery.git.tag).toMatchObject({ exact: true, name: "v1", push: true });
+			const nbspPushTag = compileExecutionCharter({
+				objectiveId: "r29-tag-nbsp",
+				prompt: "push\u00a0tag v1",
+				admission,
+			});
+			expect(nbspPushTag.git.push).toBe(false);
+			expect(nbspPushTag.delivery.git.push).toBe(false);
+			expect(nbspPushTag.delivery.git.tag).toMatchObject({ exact: true, name: "v1", push: true });
 
-				const tagNamedCommit = compileExecutionCharter({
-					objectiveId: "r29-tag-named-commit",
-					prompt: "create tag release/commit",
-					admission,
-				});
-				expect(tagNamedCommit.git.commit).toBe(false);
-				expect(tagNamedCommit.delivery.git.commit).toBe(false);
+			const tagNamedCommit = compileExecutionCharter({
+				objectiveId: "r29-tag-named-commit",
+				prompt: "create tag release/commit",
+				admission,
+			});
+			expect(tagNamedCommit.git.commit).toBe(false);
+			expect(tagNamedCommit.delivery.git.commit).toBe(false);
 
-				const mixedConflict = compileExecutionCharter({
-					objectiveId: "r29-tag-mixed-conflict",
-					prompt: "push tag v2",
-					initialGrants: { git: { tag_name: "v1", tag_push: false } },
-					admission,
-				});
-				expect(mixedConflict.git.push).toBe(false);
-				expect(mixedConflict.delivery.git.push).toBe(false);
-				expect(mixedConflict.delivery.git.tag).toBe(false);
-				expect(mixedConflict.delivery.unresolved).toContainEqual({ action: "tag", error: "tag_name_required" });
+			const mixedConflict = compileExecutionCharter({
+				objectiveId: "r29-tag-mixed-conflict",
+				prompt: "push tag v2",
+				initialGrants: { git: { tag_name: "v1", tag_push: false } },
+				admission,
+			});
+			expect(mixedConflict.git.push).toBe(false);
+			expect(mixedConflict.delivery.git.push).toBe(false);
+			expect(mixedConflict.delivery.git.tag).toBe(false);
+			expect(mixedConflict.delivery.unresolved).toContainEqual({ action: "tag", error: "tag_name_required" });
 
-				const mixedSameNoPush = compileExecutionCharter({
-					objectiveId: "r29-tag-mixed-no-push",
-					prompt: "push tag v1",
-					initialGrants: { git: { tag_name: "v1", tag_push: false } },
-					admission,
-				});
-				expect(mixedSameNoPush.git.push).toBe(false);
-				expect(mixedSameNoPush.delivery.git.push).toBe(false);
-				expect(mixedSameNoPush.delivery.git.tag).toMatchObject({ exact: true, name: "v1", push: false });
+			const mixedSameNoPush = compileExecutionCharter({
+				objectiveId: "r29-tag-mixed-no-push",
+				prompt: "push tag v1",
+				initialGrants: { git: { tag_name: "v1", tag_push: false } },
+				admission,
+			});
+			expect(mixedSameNoPush.git.push).toBe(false);
+			expect(mixedSameNoPush.delivery.git.push).toBe(false);
+			expect(mixedSameNoPush.delivery.git.tag).toMatchObject({ exact: true, name: "v1", push: false });
 
-				// R30 #1: article/negated tag directives keep branch push and tag push dispatch strictly separated.
-				const baseSha = "a".repeat(40);
-				const nextSha = "b".repeat(40);
-				const treeOid = "c".repeat(40);
-				const tagObj = "d".repeat(40);
-				const dispatchTagCase = async (objectiveId: string, prompt: string) => {
-					const charter = compileExecutionCharter({ objectiveId, prompt, admission });
-					const counts = { commit: 0, tag: 0, pushTag: 0, push: 0 };
-					await executeDelivery({
-						charter,
-						candidateRevision: baseSha,
-						approvedCandidate: { parent: baseSha, tree: treeOid, digest: candidateTreeDigest(treeOid) },
-						candidateUntrackedPaths: [],
-						attributedPaths: ["owned.txt"],
-						worktreeClean: true,
-						git: {
-							async commit() {
-								counts.commit += 1;
-								return { sha: nextSha };
-							},
-							async proveDelivery(query) {
-								const expectedSha = counts.commit > 0 ? nextSha : baseSha;
-								return {
-									head: expectedSha,
-									parent: baseSha,
-									tree: treeOid,
-									attributableResidue: [],
-									...(query.push
-										? {
-												push: {
-													remote: query.push.remote,
-													ref: query.push.ref,
-													...(query.push.endpoint !== undefined ? { endpoint: query.push.endpoint } : {}),
-													observedSha: expectedSha,
-												},
-											}
-										: {}),
-								};
-							},
-							async tag(name, _sig, targetSha) {
-								counts.tag += 1;
-								return { tag: name, targetSha: targetSha ?? baseSha, objectSha: tagObj };
-							},
-							async proveTag(name) {
-								return { tag: name, commitSha: counts.commit > 0 ? nextSha : baseSha, objectSha: tagObj };
-							},
-							async pushTag(req) {
-								counts.pushTag += 1;
-								return {
-									remote: req.remote,
-									...(req.endpoint !== undefined ? { endpoint: req.endpoint } : {}),
-									tag: req.name,
-									observedSha: req.expectedSha,
-									observedObjectSha: req.expectedObjectSha ?? tagObj,
-								};
-							},
-							async push(req) {
-								counts.push += 1;
-								return {
-									remote: req.remote,
-									ref: req.ref,
-									...(req.endpoint !== undefined ? { endpoint: req.endpoint } : {}),
-								};
-							},
+			// R30 #1: article/negated tag directives keep branch push and tag push dispatch strictly separated.
+			const baseSha = "a".repeat(40);
+			const nextSha = "b".repeat(40);
+			const treeOid = "c".repeat(40);
+			const tagObj = "d".repeat(40);
+			const dispatchTagCase = async (objectiveId: string, prompt: string) => {
+				const charter = compileExecutionCharter({ objectiveId, prompt, admission });
+				const counts = { commit: 0, tag: 0, pushTag: 0, push: 0 };
+				await executeDelivery({
+					charter,
+					candidateRevision: baseSha,
+					approvedCandidate: { parent: baseSha, tree: treeOid, digest: candidateTreeDigest(treeOid) },
+					candidateUntrackedPaths: [],
+					attributedPaths: ["owned.txt"],
+					worktreeClean: true,
+					git: {
+						async commit() {
+							counts.commit += 1;
+							return { sha: nextSha };
 						},
-					});
-					return { charter, counts };
-				};
-
-				const pushTheTagV1 = await dispatchTagCase("r30-push-the-tag-v1", "push the tag v1");
-				expect(pushTheTagV1.charter.git.push).toBe(false);
-				expect(pushTheTagV1.charter.delivery.git.push).toBe(false);
-				expect(pushTheTagV1.charter.delivery.git.tag).toMatchObject({ exact: true, name: "v1", push: true });
-				expect(pushTheTagV1.counts).toMatchObject({ tag: 1, pushTag: 1, push: 0 });
-
-				const denyCreateAndPush = await dispatchTagCase(
-					"r30-deny-create-and-push-tag-v1",
-					"do not create and push tag v1",
-				);
-				expect(denyCreateAndPush.charter.git.create_tag).toBe(false);
-				expect(denyCreateAndPush.charter.git.push).toBe(false);
-				expect(denyCreateAndPush.charter.delivery.git.push).toBe(false);
-				expect(denyCreateAndPush.charter.delivery.git.tag).toBe(false);
-				expect(denyCreateAndPush.counts).toMatchObject({ tag: 0, pushTag: 0, push: 0 });
-
-				const denyPushTheTagV1 = await dispatchTagCase("r30-deny-push-the-tag-v1", "do not push the tag v1");
-				expect(denyPushTheTagV1.charter.git.push).toBe(false);
-				expect(denyPushTheTagV1.charter.delivery.git.push).toBe(false);
-				expect(
-					denyPushTheTagV1.charter.delivery.git.tag === false ||
-						denyPushTheTagV1.charter.delivery.git.tag.push === false,
-				).toBe(true);
-				expect(denyPushTheTagV1.counts).toMatchObject({ pushTag: 0, push: 0 });
-
-				const pushTheTagNoName = await dispatchTagCase("r30-push-the-tag", "push the tag");
-				expect(pushTheTagNoName.charter.git.push).toBe(false);
-				expect(pushTheTagNoName.charter.delivery.git.push).toBe(false);
-				expect(pushTheTagNoName.counts).toMatchObject({ pushTag: 0, push: 0 });
-
-				const commitPushDenyTag = await dispatchTagCase(
-					"r30-commit-push-deny-tag",
-					"commit and push, do not push the tag",
-				);
-				expect(commitPushDenyTag.charter.git.commit).toBe(true);
-				expect(commitPushDenyTag.charter.git.push).toBe(true);
-				expect(commitPushDenyTag.charter.delivery.git.push).not.toBe(false);
-				expect(
-					commitPushDenyTag.charter.delivery.git.tag === false ||
-						commitPushDenyTag.charter.delivery.git.tag.push === false,
-				).toBe(true);
-				expect(commitPushDenyTag.counts).toMatchObject({ commit: 1, push: 1, pushTag: 0 });
-
-				const createTagDenyPush = await dispatchTagCase(
-					"r30-create-tag-deny-push",
-					"create tag v1, do not push the tag v1",
-				);
-				expect(createTagDenyPush.charter.git.push).toBe(false);
-				expect(createTagDenyPush.charter.delivery.git.push).toBe(false);
-				expect(createTagDenyPush.charter.delivery.git.tag).toMatchObject({ exact: true, name: "v1", push: false });
-				expect(createTagDenyPush.counts).toMatchObject({ tag: 1, pushTag: 0, push: 0 });
-			}
-
-			// #5: write failure after truncation with concurrent external overwrite preserves uncertain bytes on releaseOwnedLockSync.
-			{
-				const lockPath = join(dir, "r29-partial-overwrite.lock");
-				const handle = acquireOwnedLockSync(lockPath);
-				writeOwnedLockBytesSync(handle, Buffer.from("initial-lock\n", "utf-8"));
-				const payload = Buffer.from("partial\n", "utf-8");
-				Object.defineProperty(payload, "subarray", {
-					value: () => {
-						const fd = openSync(lockPath, "r+");
-						try {
-							writeSync(fd, Buffer.from("external-concurrent\n", "utf-8"), 0, 20, 0);
-						} finally {
-							closeSync(fd);
-						}
-						throw new Error("simulated_write_error");
+						async proveDelivery(query) {
+							const expectedSha = counts.commit > 0 ? nextSha : baseSha;
+							return {
+								head: expectedSha,
+								parent: baseSha,
+								tree: treeOid,
+								attributableResidue: [],
+								...(query.push
+									? {
+											push: {
+												remote: query.push.remote,
+												ref: query.push.ref,
+												...(query.push.endpoint !== undefined ? { endpoint: query.push.endpoint } : {}),
+												observedSha: expectedSha,
+											},
+										}
+									: {}),
+							};
+						},
+						async tag(name, _sig, targetSha) {
+							counts.tag += 1;
+							return { tag: name, targetSha: targetSha ?? baseSha, objectSha: tagObj };
+						},
+						async proveTag(name) {
+							return { tag: name, commitSha: counts.commit > 0 ? nextSha : baseSha, objectSha: tagObj };
+						},
+						async pushTag(req) {
+							counts.pushTag += 1;
+							return {
+								remote: req.remote,
+								...(req.endpoint !== undefined ? { endpoint: req.endpoint } : {}),
+								tag: req.name,
+								observedSha: req.expectedSha,
+								observedObjectSha: req.expectedObjectSha ?? tagObj,
+							};
+						},
+						async push(req) {
+							counts.push += 1;
+							return {
+								remote: req.remote,
+								ref: req.ref,
+								...(req.endpoint !== undefined ? { endpoint: req.endpoint } : {}),
+							};
+						},
 					},
 				});
-				expect(() => writeOwnedLockBytesSync(handle, payload)).toThrow("simulated_write_error");
-				releaseOwnedLockSync(handle);
-				expect(handle.owned).toBe(false);
-				expect(existsSync(lockPath)).toBe(true);
-				expect(readFileSync(lockPath, "utf-8")).toBe("external-concurrent\n");
-				rmSync(lockPath, { force: true });
-			}
+				return { charter, counts };
+			};
 
+			const pushTheTagV1 = await dispatchTagCase("r30-push-the-tag-v1", "push the tag v1");
+			expect(pushTheTagV1.charter.git.push).toBe(false);
+			expect(pushTheTagV1.charter.delivery.git.push).toBe(false);
+			expect(pushTheTagV1.charter.delivery.git.tag).toMatchObject({ exact: true, name: "v1", push: true });
+			expect(pushTheTagV1.counts).toMatchObject({ tag: 1, pushTag: 1, push: 0 });
+
+			const denyCreateAndPush = await dispatchTagCase(
+				"r30-deny-create-and-push-tag-v1",
+				"do not create and push tag v1",
+			);
+			expect(denyCreateAndPush.charter.git.create_tag).toBe(false);
+			expect(denyCreateAndPush.charter.git.push).toBe(false);
+			expect(denyCreateAndPush.charter.delivery.git.push).toBe(false);
+			expect(denyCreateAndPush.charter.delivery.git.tag).toBe(false);
+			expect(denyCreateAndPush.counts).toMatchObject({ tag: 0, pushTag: 0, push: 0 });
+
+			const denyPushTheTagV1 = await dispatchTagCase("r30-deny-push-the-tag-v1", "do not push the tag v1");
+			expect(denyPushTheTagV1.charter.git.push).toBe(false);
+			expect(denyPushTheTagV1.charter.delivery.git.push).toBe(false);
+			expect(
+				denyPushTheTagV1.charter.delivery.git.tag === false ||
+					denyPushTheTagV1.charter.delivery.git.tag.push === false,
+			).toBe(true);
+			expect(denyPushTheTagV1.counts).toMatchObject({ pushTag: 0, push: 0 });
+
+			const pushTheTagNoName = await dispatchTagCase("r30-push-the-tag", "push the tag");
+			expect(pushTheTagNoName.charter.git.push).toBe(false);
+			expect(pushTheTagNoName.charter.delivery.git.push).toBe(false);
+			expect(pushTheTagNoName.counts).toMatchObject({ pushTag: 0, push: 0 });
+
+			const commitPushDenyTag = await dispatchTagCase(
+				"r30-commit-push-deny-tag",
+				"commit and push, do not push the tag",
+			);
+			expect(commitPushDenyTag.charter.git.commit).toBe(true);
+			expect(commitPushDenyTag.charter.git.push).toBe(true);
+			expect(commitPushDenyTag.charter.delivery.git.push).not.toBe(false);
+			expect(
+				commitPushDenyTag.charter.delivery.git.tag === false ||
+					commitPushDenyTag.charter.delivery.git.tag.push === false,
+			).toBe(true);
+			expect(commitPushDenyTag.counts).toMatchObject({ commit: 1, push: 1, pushTag: 0 });
+
+			const createTagDenyPush = await dispatchTagCase(
+				"r30-create-tag-deny-push",
+				"create tag v1, do not push the tag v1",
+			);
+			expect(createTagDenyPush.charter.git.push).toBe(false);
+			expect(createTagDenyPush.charter.delivery.git.push).toBe(false);
+			expect(createTagDenyPush.charter.delivery.git.tag).toMatchObject({ exact: true, name: "v1", push: false });
+			expect(createTagDenyPush.counts).toMatchObject({ tag: 1, pushTag: 0, push: 0 });
+
+			// R31 #1: affirmative conjunction/disjunction and negated compound tag directives.
+			for (const [id, prompt] of [
+				["r31-tag-and-push-v1", "tag and push v1"],
+				["r31-tag-amp-push-v1", "tag & push v1"],
+				["r31-create-tag-and-push-v1", "create, tag and push v1"],
+			] as const) {
+				const res = await dispatchTagCase(id, prompt);
+				expect(res.charter.git.create_tag).toBe(true);
+				expect(res.charter.git.push).toBe(false);
+				expect(res.charter.delivery.git.push).toBe(false);
+				expect(res.charter.delivery.git.tag).toMatchObject({ exact: true, name: "v1", push: true });
+				expect(res.counts).toMatchObject({ tag: 1, pushTag: 1, push: 0 });
+			}
+			for (const [id, prompt] of [
+				["r31-tag-or-push-v1", "tag or push v1"],
+				["r31-create-or-push-tag-v1", "create or push tag v1"],
+			] as const) {
+				const res = await dispatchTagCase(id, prompt);
+				expect(res.charter.git.push).toBe(false);
+				expect(res.charter.delivery.git.push).toBe(false);
+				expect(res.charter.git.create_tag).toBe(false);
+				expect(res.charter.delivery.git.tag).toBe(false);
+				expect(res.counts).toMatchObject({ tag: 0, pushTag: 0, push: 0 });
+			}
+			for (const [id, prompt] of [
+				["r31-commit-deny-tag-or-push-v1", "commit, do not tag or push v1"],
+				["r31-commit-deny-tag-and-push-v1", "commit, do not tag and push v1"],
+				["r31-commit-deny-tag-amp-push-v1", "commit, do not tag & push v1"],
+				["r31-commit-deny-tag-or-push", "commit, do not tag or push"],
+			] as const) {
+				const res = await dispatchTagCase(id, prompt);
+				expect(res.charter.git.commit).toBe(true);
+				expect(res.charter.git.push).toBe(false);
+				expect(res.charter.delivery.git.push).toBe(false);
+				expect(res.charter.git.create_tag).toBe(false);
+				expect(res.charter.delivery.git.tag).toBe(false);
+				expect(res.counts).toMatchObject({ commit: 1, tag: 0, pushTag: 0, push: 0 });
+			}
+			const denyTagOrPushTheTag = await dispatchTagCase(
+				"r31-deny-tag-or-push-the-tag-v1",
+				"do not tag or push the tag v1",
+			);
+			expect(denyTagOrPushTheTag.charter.git.push).toBe(false);
+			expect(denyTagOrPushTheTag.charter.delivery.git.push).toBe(false);
+			expect(denyTagOrPushTheTag.charter.git.create_tag).toBe(false);
+			expect(denyTagOrPushTheTag.charter.delivery.git.tag).toBe(false);
+			expect(denyTagOrPushTheTag.counts).toMatchObject({ tag: 0, pushTag: 0, push: 0 });
+
+			const denyCommitTagAndPush = await dispatchTagCase(
+				"r31-deny-commit-tag-and-push-v1",
+				"do not commit, tag and push v1",
+			);
+			expect(denyCommitTagAndPush.charter.git.commit).toBe(false);
+			expect(denyCommitTagAndPush.charter.git.push).toBe(false);
+			expect(denyCommitTagAndPush.charter.delivery.git.push).toBe(false);
+			expect(denyCommitTagAndPush.charter.git.create_tag).toBe(false);
+			expect(denyCommitTagAndPush.charter.delivery.git.tag).toBe(false);
+			expect(denyCommitTagAndPush.counts).toMatchObject({ commit: 0, tag: 0, pushTag: 0, push: 0 });
+
+			const tagAndRelease = compileExecutionCharter({
+				objectiveId: "r31-tag-and-release",
+				prompt: "tag and release",
+				admission,
+			});
+			expect(tagAndRelease.release.github_release).toBe(true);
+			expect(tagAndRelease.git.push).toBe(false);
+		}
+
+		// #5: write failure after truncation with concurrent external overwrite preserves uncertain bytes on releaseOwnedLockSync.
+		{
+			const lockPath = join(dir, "r29-partial-overwrite.lock");
+			const handle = acquireOwnedLockSync(lockPath);
+			writeOwnedLockBytesSync(handle, Buffer.from("initial-lock\n", "utf-8"));
+			const payload = Buffer.from("partial\n", "utf-8");
+			Object.defineProperty(payload, "subarray", {
+				value: () => {
+					const fd = openSync(lockPath, "r+");
+					try {
+						writeSync(fd, Buffer.from("external-concurrent\n", "utf-8"), 0, 20, 0);
+					} finally {
+						closeSync(fd);
+					}
+					throw new Error("simulated_write_error");
+				},
+			});
+			expect(() => writeOwnedLockBytesSync(handle, payload)).toThrow("simulated_write_error");
+			releaseOwnedLockSync(handle);
+			expect(handle.owned).toBe(false);
+			expect(existsSync(lockPath)).toBe(true);
+			expect(readFileSync(lockPath, "utf-8")).toBe("external-concurrent\n");
+			rmSync(lockPath, { force: true });
+		}
+
+		// R30 #8: replacement or extra hardlink injected during the last lockReflogReadSeam.readSync hash pass rejects and preserves replacement file.
+		if (process.platform !== "win32") {
+			for (const op of ["install", "release"] as const) {
+				for (const mode of ["replace", "hardlink"] as const) {
+					const lockPath = join(dir, `r30-readsync-${op}-${mode}.lock`);
+					const targetPath = join(dir, `r30-readsync-${op}-${mode}.target`);
+					const replacementPath = join(dir, `r30-readsync-${op}-${mode}.replacement`);
+					const hardlinkPath = join(dir, `r30-readsync-${op}-${mode}.hardlink`);
+					const handle = acquireOwnedLockSync(lockPath);
+					writeOwnedLockBytesSync(handle, Buffer.from("owned-bytes\n", "utf-8"));
+					const origReadSync = lockReflogReadSeam.readSync as unknown as (...args: unknown[]) => number;
+					let injected = false;
+					const spy = vi.spyOn(lockReflogReadSeam, "readSync").mockImplementation((...args: unknown[]) => {
+						const fd = args[0] as number;
+						const n = origReadSync(...args);
+						if (!injected && n === 0 && fd !== handle.fd) {
+							injected = true;
+							if (mode === "replace") {
+								writeFileSync(replacementPath, "replacement\n", "utf-8");
+								renameSync(replacementPath, lockPath);
+							} else {
+								linkSync(lockPath, hardlinkPath);
+							}
+						}
+						return n;
+					});
+					try {
+						if (op === "install") {
+							const err = (() => {
+								try {
+									installOwnedLockSync(handle, targetPath);
+									return undefined;
+								} catch (error) {
+									return error;
+								}
+							})();
+							expect(injected).toBe(true);
+							expect(err).toBeInstanceOf(Error);
+							expect(["lock_lost", "lock_tampered"]).toContain((err as Error).message);
+							expect(existsSync(targetPath)).toBe(false);
+						} else {
+							releaseOwnedLockSync(handle);
+							expect(injected).toBe(true);
+							expect(handle.owned).toBe(false);
+						}
+						expect(existsSync(lockPath)).toBe(true);
+						expect(readFileSync(lockPath, "utf-8")).toBe(mode === "replace" ? "replacement\n" : "owned-bytes\n");
+						if (mode === "hardlink") expect(existsSync(hardlinkPath)).toBe(true);
+					} finally {
+						spy.mockRestore();
+						releaseOwnedLockSync(handle);
+						rmSync(lockPath, { force: true });
+						rmSync(targetPath, { force: true });
+						rmSync(replacementPath, { force: true });
+						rmSync(hardlinkPath, { force: true });
+					}
+				}
+			}
+		}
+
+		// R31 #7: same-inode, same-size EOF in-place overwrite via lockReflogReadSeam.readSync rejects with lock_tampered and preserves overwritten bytes.
+		for (const op of ["install", "release"] as const) {
+			const lockPath = join(dir, `r31-inplace-overwrite-${op}.lock`);
+			const targetPath = join(dir, `r31-inplace-overwrite-${op}.target`);
+			const handle = acquireOwnedLockSync(lockPath);
+			const initialBytes = Buffer.from("owned-bytes\n", "utf-8");
+			const overwrittenBytes = Buffer.from("tampr-bytes\n", "utf-8");
+			writeOwnedLockBytesSync(handle, initialBytes);
+			await new Promise((resolve) => setTimeout(resolve, 25));
+			const origReadSync = lockReflogReadSeam.readSync as unknown as (...args: unknown[]) => number;
+			let injected = false;
+			const spy = vi.spyOn(lockReflogReadSeam, "readSync").mockImplementation((...args: unknown[]) => {
+				const fd = args[0] as number;
+				const n = origReadSync(...args);
+				if (!injected && n === 0 && fd !== handle.fd) {
+					injected = true;
+					const overwriteFd = openSync(lockPath, "r+");
+					try {
+						writeSync(overwriteFd, overwrittenBytes, 0, overwrittenBytes.length, 0);
+					} finally {
+						closeSync(overwriteFd);
+					}
+				}
+				return n;
+			});
+			try {
+				if (op === "install") {
+					const err = (() => {
+						try {
+							installOwnedLockSync(handle, targetPath);
+							return undefined;
+						} catch (error) {
+							return error;
+						}
+					})();
+					expect(injected).toBe(true);
+					expect(err).toBeInstanceOf(Error);
+					expect((err as Error).message).toBe("lock_tampered");
+					expect(existsSync(targetPath)).toBe(false);
+				} else {
+					releaseOwnedLockSync(handle);
+					expect(injected).toBe(true);
+					expect(handle.owned).toBe(false);
+				}
+				expect(existsSync(lockPath)).toBe(true);
+				expect(readFileSync(lockPath, "utf-8")).toBe("tampr-bytes\n");
+			} finally {
+				spy.mockRestore();
+				releaseOwnedLockSync(handle);
+				rmSync(lockPath, { force: true });
+				rmSync(targetPath, { force: true });
+			}
+		}
+
+		// R30 #8: replacement or hardlink during installOwnedLockSync's onBeforeRename throws lock_lost / lock_tampered and preserves replacement.
+		for (const mode of ["replace", "hardlink"] as const) {
+			const lockPath = join(dir, `r30-before-rename-${mode}.lock`);
+			const targetPath = join(dir, `r30-before-rename-${mode}.target`);
+			const replacementPath = join(dir, `r30-before-rename-${mode}.replacement`);
+			const hardlinkPath = join(dir, `r30-before-rename-${mode}.hardlink`);
+			const handle = acquireOwnedLockSync(lockPath);
+			writeOwnedLockBytesSync(handle, Buffer.from("owned-bytes\n", "utf-8"));
+			try {
+				const err = (() => {
+					try {
+						installOwnedLockSync(handle, targetPath, () => {
+							if (mode === "replace") {
+								writeFileSync(replacementPath, "replacement\n", "utf-8");
+								renameSync(replacementPath, lockPath);
+							} else {
+								linkSync(lockPath, hardlinkPath);
+							}
+						});
+						return undefined;
+					} catch (error) {
+						return error;
+					}
+				})();
+				expect(err).toBeInstanceOf(Error);
+				expect(["lock_lost", "lock_tampered"]).toContain((err as Error).message);
+				expect(existsSync(targetPath)).toBe(false);
+				expect(existsSync(lockPath)).toBe(true);
+				expect(readFileSync(lockPath, "utf-8")).toBe(mode === "replace" ? "replacement\n" : "owned-bytes\n");
+				if (mode === "hardlink") expect(existsSync(hardlinkPath)).toBe(true);
+			} finally {
+				releaseOwnedLockSync(handle);
+				rmSync(lockPath, { force: true });
+				rmSync(targetPath, { force: true });
+				rmSync(replacementPath, { force: true });
+				rmSync(hardlinkPath, { force: true });
+			}
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}, 30_000);
+
+it("closes R29 tag final mutations and POSIX lock hardlink custody (5B-8b)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r29-delivery-5b8b-"));
+	try {
+		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
 			// #2: normal-return dirtying and tag.gpgSign mutation on call #3, final unsigned call #4, and final signed call #5.
 			{
 				const { commitRepo, adapter } = createIsolatedCommitRepo(
@@ -8512,6 +8814,115 @@ it("closes R29 tag guards, symlinked ref-tx, lock hardlinks, partial-write custo
 				}
 			}
 
+			if (process.platform !== "win32") {
+				// #5: hardlink-only mutation on HEAD.lock during detached prepared rejects with head_lock_lost before write/install.
+				{
+					const { commitRepo, initialHead } = createIsolatedCommitRepo(
+						dir,
+						runGit,
+						configureRepoLocalGit,
+						"r29-head-lock-hardlink",
+					);
+					runGit(commitRepo, "checkout", "-f", "--detach", initialHead);
+					runGit(commitRepo, "config", "--local", "--unset-all", "core.hooksPath");
+					const realGitDir = join(commitRepo, ".git");
+					const headLockPath = join(realGitDir, "HEAD.lock");
+					const headHardlink = join(dir, "r29-head-lock.hardlink");
+					const txLog = join(realGitDir, "r29-head-hardlink.log");
+					const hardlinkScript = join(dir, "r29-hardlink-head.mjs");
+					writeFileSync(
+						hardlinkScript,
+						['import { linkSync } from "node:fs";', "linkSync(process.argv[2], process.argv[3]);", ""].join("\n"),
+						"utf-8",
+					);
+					const refTx = join(realGitDir, "hooks", "reference-transaction");
+					writeFileSync(
+						refTx,
+						[
+							"#!/bin/sh",
+							`echo "$1" >> "${txLog}"`,
+							'if [ "$1" = "prepared" ]; then',
+							`  "${process.execPath}" "${hardlinkScript}" "${headLockPath}" "${headHardlink}"`,
+							"fi",
+							"exit 0",
+							"",
+						].join("\n"),
+						"utf-8",
+					);
+					chmodSync(refTx, 0o755);
+					const adapter = createRepoGitDelivery(commitRepo);
+					writeFileSync(join(commitRepo, "owned.txt"), "certified-head-hardlink\n", "utf-8");
+					const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+					try {
+						const err = await adapter
+							.commit({
+								paths: ["owned.txt"],
+								approvedParent: approved.parent,
+								approvedTreeOid: approved.tree,
+								approvalBinding: approved.approvalBinding,
+							})
+							.catch((error: unknown) => error);
+						expect(err).toBeInstanceOf(CandidateChangedBeforeDispatch);
+						expect((err as Error).message).toBe("head_lock_lost");
+						expect(existsSync(headLockPath)).toBe(true);
+						expect(existsSync(headHardlink)).toBe(true);
+						expect(readFileSync(txLog, "utf-8").trim().split(/\r?\n/u)).toEqual(["prepared", "aborted"]);
+						expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
+					} finally {
+						rmSync(refTx, { force: true });
+						rmSync(headLockPath, { force: true });
+						rmSync(headHardlink, { force: true });
+					}
+				}
+
+				// #5: hardlink-only mutation on index.lock rejects with index_lock_lost before acquiring HEAD.lock or installing.
+				{
+					const { commitRepo, initialHead, adapter } = createIsolatedCommitRepo(
+						dir,
+						runGit,
+						configureRepoLocalGit,
+						"r29-index-lock-hardlink",
+					);
+					const indexLockPath = join(commitRepo, ".git", "index.lock");
+					const indexHardlink = join(dir, "r29-index-lock.hardlink");
+					const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+					let authCalls = 0;
+					try {
+						const err = await adapter
+							.commit({
+								paths: ["owned.txt"],
+								approvedParent: approved.parent,
+								approvedTreeOid: approved.tree,
+								approvalBinding: approved.approvalBinding,
+								assertAuthority: () => {
+									authCalls += 1;
+									if (authCalls === 4) linkSync(indexLockPath, indexHardlink);
+								},
+							})
+							.catch((error: unknown) => error);
+						expect(err).toBeInstanceOf(CandidateChangedBeforeDispatch);
+						expect((err as Error).message).toBe("index_lock_lost");
+						expect(authCalls).toBe(4);
+						expect(existsSync(indexLockPath)).toBe(true);
+						expect(existsSync(indexHardlink)).toBe(true);
+						expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
+						expect(runGit(commitRepo, "show", ":owned.txt")).toBe("initial\n");
+					} finally {
+						rmSync(indexLockPath, { force: true });
+						rmSync(indexHardlink, { force: true });
+					}
+				}
+			}
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}, 30_000);
+
+it("closes R29/R30/R31 attached show-ref reflog and POSIX hooks custody (5B-8c)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r29-delivery-5b8c-"));
+	try {
+		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
 			// Later: attached commit with forced show-ref failure still writes .git/logs/HEAD and retains post-show-ref check before index install.
 			for (const mode of ["show-ref-fail", "post-show-ref-tamper"] as const) {
 				const { commitRepo, initialHead } = createIsolatedCommitRepo(
@@ -8809,165 +9220,156 @@ it("closes R29 tag guards, symlinked ref-tx, lock hardlinks, partial-write custo
 					}
 				}
 
-				// #5: hardlink-only mutation on HEAD.lock during detached prepared rejects with head_lock_lost before write/install.
+				// R31 #6: core.hooksPath = link/../hooks walks symlinked parent rather than collapsing dot-dot to lexical <repo>/hooks.
 				{
 					const { commitRepo, initialHead } = createIsolatedCommitRepo(
 						dir,
 						runGit,
 						configureRepoLocalGit,
-						"r29-head-lock-hardlink",
+						"r31-hookspath-dotdot",
 					);
-					runGit(commitRepo, "checkout", "-f", "--detach", initialHead);
-					runGit(commitRepo, "config", "--local", "--unset-all", "core.hooksPath");
-					const realGitDir = join(commitRepo, ".git");
-					const headLockPath = join(realGitDir, "HEAD.lock");
-					const headHardlink = join(dir, "r29-head-lock.hardlink");
-					const txLog = join(realGitDir, "r29-head-hardlink.log");
-					const hardlinkScript = join(dir, "r29-hardlink-head.mjs");
+					const extA = join(dir, "r31-ext-a");
+					const extSubA = join(extA, "sub");
+					const extHooksA = join(extA, "hooks");
+					const extB = join(dir, "r31-ext-b");
+					const extSubB = join(extB, "sub");
+					const extHooksB = join(extB, "hooks");
+					const lexicalHooks = join(commitRepo, "hooks");
+					const linkPath = join(commitRepo, "link");
+					const retargetScript = join(dir, "r31-retarget-link.mjs");
+					const physLog = join(dir, "r31-dotdot-phys.log");
+					const physMarker = join(dir, "r31-dotdot-phys.marker");
+					const retargetLog = join(dir, "r31-dotdot-retarget.log");
+					const hookBMarker = join(dir, "r31-dotdot-hookb.marker");
+					const lexicalMarker = join(dir, "r31-dotdot-lexical.marker");
+					mkdirSync(extSubA, { recursive: true });
+					mkdirSync(extHooksA, { recursive: true });
+					mkdirSync(extSubB, { recursive: true });
+					mkdirSync(extHooksB, { recursive: true });
+					mkdirSync(lexicalHooks, { recursive: true });
+					symlinkSync(extSubA, linkPath);
 					writeFileSync(
-						hardlinkScript,
-						['import { linkSync } from "node:fs";', "linkSync(process.argv[2], process.argv[3]);", ""].join("\n"),
-						"utf-8",
-					);
-					const refTx = join(realGitDir, "hooks", "reference-transaction");
-					writeFileSync(
-						refTx,
+						retargetScript,
 						[
-							"#!/bin/sh",
-							`echo "$1" >> "${txLog}"`,
-							'if [ "$1" = "prepared" ]; then',
-							`  "${process.execPath}" "${hardlinkScript}" "${headLockPath}" "${headHardlink}"`,
-							"fi",
-							"exit 0",
+							'import { renameSync, symlinkSync } from "node:fs";',
+							"const [target, link] = process.argv.slice(2);",
+							'const tmp = link + ".tmp-retarget";',
+							"symlinkSync(target, tmp);",
+							"renameSync(tmp, link);",
 							"",
 						].join("\n"),
 						"utf-8",
 					);
-					chmodSync(refTx, 0o755);
-					const adapter = createRepoGitDelivery(commitRepo);
-					writeFileSync(join(commitRepo, "owned.txt"), "certified-head-hardlink\n", "utf-8");
-					const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
-					try {
-						const err = await adapter
-							.commit({
-								paths: ["owned.txt"],
-								approvedParent: approved.parent,
-								approvedTreeOid: approved.tree,
-								approvalBinding: approved.approvalBinding,
-							})
-							.catch((error: unknown) => error);
-						expect(err).toBeInstanceOf(CandidateChangedBeforeDispatch);
-						expect((err as Error).message).toBe("head_lock_lost");
-						expect(existsSync(headLockPath)).toBe(true);
-						expect(existsSync(headHardlink)).toBe(true);
-						expect(readFileSync(txLog, "utf-8").trim().split(/\r?\n/u)).toEqual(["prepared", "aborted"]);
-						expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
-					} finally {
-						rmSync(refTx, { force: true });
-						rmSync(headLockPath, { force: true });
-						rmSync(headHardlink, { force: true });
-					}
-				}
-
-				// #5: hardlink-only mutation on index.lock rejects with index_lock_lost before acquiring HEAD.lock or installing.
-				{
-					const { commitRepo, initialHead, adapter } = createIsolatedCommitRepo(
-						dir,
-						runGit,
-						configureRepoLocalGit,
-						"r29-index-lock-hardlink",
+					const lexicalHook = join(lexicalHooks, "reference-transaction");
+					writeFileSync(lexicalHook, `#!/bin/sh\ntouch "${lexicalMarker}"\nexit 0\n`, "utf-8");
+					chmodSync(lexicalHook, 0o755);
+					const physicalHookA = join(extHooksA, "reference-transaction");
+					writeFileSync(
+						physicalHookA,
+						`#!/bin/sh\ntouch "${physMarker}"\necho "$1:$0" >> "${physLog}"\nexit 0\n`,
+						"utf-8",
 					);
-					const indexLockPath = join(commitRepo, ".git", "index.lock");
-					const indexHardlink = join(dir, "r29-index-lock.hardlink");
-					const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
-					let authCalls = 0;
+					chmodSync(physicalHookA, 0o755);
+					const physicalHookB = join(extHooksB, "reference-transaction");
+					writeFileSync(physicalHookB, `#!/bin/sh\ntouch "${hookBMarker}"\nexit 0\n`, "utf-8");
+					chmodSync(physicalHookB, 0o755);
+					runGit(commitRepo, "checkout", "-f", "--detach", initialHead);
+					runGit(commitRepo, "config", "--local", "core.hooksPath", "link/../hooks");
 					try {
-						const err = await adapter
+						// 1. Physical hook at /external/hooks runs, not lexical <repo>/hooks.
+						const adapter1 = createRepoGitDelivery(commitRepo);
+						writeFileSync(join(commitRepo, "owned.txt"), "certified-dotdot-1\n", "utf-8");
+						const approved1 = await adapter1.certifyOwnedCandidate(["owned.txt"]);
+						const committed1 = await adapter1.commit({
+							paths: ["owned.txt"],
+							approvedParent: approved1.parent,
+							approvedTreeOid: approved1.tree,
+							approvalBinding: approved1.approvalBinding,
+						});
+						expect(committed1?.sha).toBeTruthy();
+						expect(existsSync(physMarker)).toBe(true);
+						expect(existsSync(lexicalMarker)).toBe(false);
+						const physLines = readFileSync(physLog, "utf-8").trim().split(/\r?\n/u);
+						expect(
+							physLines.some((line) => line.startsWith("prepared:") && line.endsWith("/reference-transaction")),
+						).toBe(true);
+						expect(
+							physLines.some((line) => line.startsWith("committed:") && line.endsWith("/reference-transaction")),
+						).toBe(true);
+						expect(physLines.some((line) => line.includes("ref-tx-hooks"))).toBe(false);
+
+						// 2. Absent physical target ignores lexical <repo>/hooks.
+						rmSync(extHooksA, { recursive: true, force: true });
+						const adapter2 = createRepoGitDelivery(commitRepo);
+						writeFileSync(join(commitRepo, "owned.txt"), "certified-dotdot-absent\n", "utf-8");
+						const approved2 = await adapter2.certifyOwnedCandidate(["owned.txt"]);
+						const committed2 = await adapter2.commit({
+							paths: ["owned.txt"],
+							approvedParent: approved2.parent,
+							approvedTreeOid: approved2.tree,
+							approvalBinding: approved2.approvalBinding,
+						});
+						expect(committed2?.sha).toBeTruthy();
+						expect(existsSync(lexicalMarker)).toBe(false);
+
+						// 3. Retargeting `link` during `prepared` rejects before `committed`.
+						mkdirSync(extHooksA, { recursive: true });
+						writeFileSync(
+							physicalHookA,
+							[
+								"#!/bin/sh",
+								`echo "$1:$0" >> "${retargetLog}"`,
+								'if [ "$1" = "prepared" ]; then',
+								`  "${process.execPath}" "${retargetScript}" "${extSubB}" "${linkPath}"`,
+								"fi",
+								"exit 0",
+								"",
+							].join("\n"),
+							"utf-8",
+						);
+						chmodSync(physicalHookA, 0o755);
+						const adapter3 = createRepoGitDelivery(commitRepo);
+						writeFileSync(join(commitRepo, "owned.txt"), "certified-dotdot-retarget\n", "utf-8");
+						const approved3 = await adapter3.certifyOwnedCandidate(["owned.txt"]);
+						const err3 = await adapter3
 							.commit({
 								paths: ["owned.txt"],
-								approvedParent: approved.parent,
-								approvedTreeOid: approved.tree,
-								approvalBinding: approved.approvalBinding,
-								assertAuthority: () => {
-									authCalls += 1;
-									if (authCalls === 4) linkSync(indexLockPath, indexHardlink);
-								},
+								approvedParent: approved3.parent,
+								approvedTreeOid: approved3.tree,
+								approvalBinding: approved3.approvalBinding,
 							})
 							.catch((error: unknown) => error);
-						expect(err).toBeInstanceOf(CandidateChangedBeforeDispatch);
-						expect((err as Error).message).toBe("index_lock_lost");
-						expect(authCalls).toBe(4);
-						expect(existsSync(indexLockPath)).toBe(true);
-						expect(existsSync(indexHardlink)).toBe(true);
-						expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
-						expect(runGit(commitRepo, "show", ":owned.txt")).toBe("initial\n");
+						expect(err3).toBeInstanceOf(CandidateChangedBeforeDispatch);
+						expect((err3 as Error).message).toBe("commit_hooks_changed");
+						const retargetLines = readFileSync(retargetLog, "utf-8").trim().split(/\r?\n/u);
+						expect(
+							retargetLines.some(
+								(line) => line.startsWith("prepared:") && line.endsWith("/reference-transaction"),
+							),
+						).toBe(true);
+						expect(retargetLines.some((line) => line.startsWith("committed:"))).toBe(false);
+						expect(existsSync(hookBMarker)).toBe(false);
+						expect(existsSync(lexicalMarker)).toBe(false);
+						expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(committed2!.sha);
 					} finally {
-						rmSync(indexLockPath, { force: true });
-						rmSync(indexHardlink, { force: true });
-					}
-				}
-
-				// R30 #8: replacement or extra hardlink injected during the last fs.readSync hash pass rejects and preserves replacement file.
-				for (const op of ["install", "release"] as const) {
-					for (const mode of ["replace", "hardlink"] as const) {
-						const lockPath = join(dir, `r30-readsync-${op}-${mode}.lock`);
-						const targetPath = join(dir, `r30-readsync-${op}-${mode}.target`);
-						const replacementPath = join(dir, `r30-readsync-${op}-${mode}.replacement`);
-						const hardlinkPath = join(dir, `r30-readsync-${op}-${mode}.hardlink`);
-						const handle = acquireOwnedLockSync(lockPath);
-						writeOwnedLockBytesSync(handle, Buffer.from("owned-bytes\n", "utf-8"));
-						const origReadSync = fs.readSync as unknown as (...args: unknown[]) => number;
-						let injected = false;
-						const spy = vi.spyOn(fs, "readSync").mockImplementation((...args: unknown[]) => {
-							const fd = args[0] as number;
-							const n = origReadSync(...args);
-							if (!injected && n === 0 && fd !== handle.fd) {
-								injected = true;
-								if (mode === "replace") {
-									writeFileSync(replacementPath, "replacement\n", "utf-8");
-									renameSync(replacementPath, lockPath);
-								} else {
-									linkSync(lockPath, hardlinkPath);
-								}
-							}
-							return n;
-						});
-						try {
-							if (op === "install") {
-								const err = (() => {
-									try {
-										installOwnedLockSync(handle, targetPath);
-										return undefined;
-									} catch (error) {
-										return error;
-									}
-								})();
-								expect(injected).toBe(true);
-								expect(err).toBeInstanceOf(Error);
-								expect(["lock_lost", "lock_tampered"]).toContain((err as Error).message);
-								expect(existsSync(targetPath)).toBe(false);
-							} else {
-								releaseOwnedLockSync(handle);
-								expect(injected).toBe(true);
-								expect(handle.owned).toBe(false);
-							}
-							expect(existsSync(lockPath)).toBe(true);
-							expect(readFileSync(lockPath, "utf-8")).toBe(
-								mode === "replace" ? "replacement\n" : "owned-bytes\n",
-							);
-							if (mode === "hardlink") expect(existsSync(hardlinkPath)).toBe(true);
-						} finally {
-							spy.mockRestore();
-							releaseOwnedLockSync(handle);
-							rmSync(lockPath, { force: true });
-							rmSync(targetPath, { force: true });
-							rmSync(replacementPath, { force: true });
-							rmSync(hardlinkPath, { force: true });
-						}
+						rmSync(linkPath, { force: true });
+						rmSync(lexicalHooks, { recursive: true, force: true });
+						rmSync(extA, { recursive: true, force: true });
+						rmSync(extB, { recursive: true, force: true });
+						rmSync(retargetScript, { force: true });
 					}
 				}
 			}
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}, 30_000);
 
+it("closes R30 attached and detached final commit config mutations (5B-8d)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r29-delivery-5b8d-"));
+	try {
+		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
 			// R30 #6: final attached call #6 and detached call #5 config mutations reject with commit_config_changed and land no commit.
 			for (const mode of ["attached", "detached"] as const) {
 				for (const [label, key, value] of [
@@ -9006,45 +9408,6 @@ it("closes R29 tag guards, symlinked ref-tx, lock hardlinks, partial-write custo
 					expect((err as Error).message).toBe("commit_config_changed");
 					expect(authCalls).toBe(targetCall);
 					expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
-				}
-			}
-
-			// R30 #8: replacement or hardlink during installOwnedLockSync's onBeforeRename throws lock_lost / lock_tampered and preserves replacement.
-			for (const mode of ["replace", "hardlink"] as const) {
-				const lockPath = join(dir, `r30-before-rename-${mode}.lock`);
-				const targetPath = join(dir, `r30-before-rename-${mode}.target`);
-				const replacementPath = join(dir, `r30-before-rename-${mode}.replacement`);
-				const hardlinkPath = join(dir, `r30-before-rename-${mode}.hardlink`);
-				const handle = acquireOwnedLockSync(lockPath);
-				writeOwnedLockBytesSync(handle, Buffer.from("owned-bytes\n", "utf-8"));
-				try {
-					const err = (() => {
-						try {
-							installOwnedLockSync(handle, targetPath, () => {
-								if (mode === "replace") {
-									writeFileSync(replacementPath, "replacement\n", "utf-8");
-									renameSync(replacementPath, lockPath);
-								} else {
-									linkSync(lockPath, hardlinkPath);
-								}
-							});
-							return undefined;
-						} catch (error) {
-							return error;
-						}
-					})();
-					expect(err).toBeInstanceOf(Error);
-					expect(["lock_lost", "lock_tampered"]).toContain((err as Error).message);
-					expect(existsSync(targetPath)).toBe(false);
-					expect(existsSync(lockPath)).toBe(true);
-					expect(readFileSync(lockPath, "utf-8")).toBe(mode === "replace" ? "replacement\n" : "owned-bytes\n");
-					if (mode === "hardlink") expect(existsSync(hardlinkPath)).toBe(true);
-				} finally {
-					releaseOwnedLockSync(handle);
-					rmSync(lockPath, { force: true });
-					rmSync(targetPath, { force: true });
-					rmSync(replacementPath, { force: true });
-					rmSync(hardlinkPath, { force: true });
 				}
 			}
 		});

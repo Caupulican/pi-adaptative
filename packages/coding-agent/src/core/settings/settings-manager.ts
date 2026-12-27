@@ -342,8 +342,10 @@ export class SettingsManager {
 			),
 		);
 	}
-	private profileSelection(configured: string[] | undefined) {
-		const external = readExternalProfiles(this.getEffectiveExternalResourceRoots());
+	private profileSelection(configured: string[] | undefined, ignoreProject = false) {
+		const external = readExternalProfiles(
+			this.getEffectiveExternalResourceRoots(ignoreProject ? { ignoreProject } : undefined),
+		);
 		return { external, names: configured ?? external.names };
 	}
 	private mergeInlineDefinitions(
@@ -361,8 +363,11 @@ export class SettingsManager {
 		}
 		return next;
 	}
-	private effectiveDiscoveredResourceProfileDefinitions(): Record<string, ResourceProfileSettings> {
+	private effectiveDiscoveredResourceProfileDefinitions(
+		ignoreProject = false,
+	): Record<string, ResourceProfileSettings> {
 		if (
+			ignoreProject ||
 			!this.projectTrusted ||
 			!this.areProjectInstructionsEnabled() ||
 			Object.keys(this.projectDiscoveredResourceProfileDefinitions).length === 0
@@ -381,13 +386,14 @@ export class SettingsManager {
 			string,
 			ResourceProfileSettings
 		> = this.effectiveDiscoveredResourceProfileDefinitions(),
+		ignoreProject = false,
 	) {
 		const inlineResourceProfileDefinitions = this.runtimeOverrides.resourceProfiles
 			? this.mergeInlineDefinitions(this.inlineResourceProfileDefinitions, this.runtimeOverrides.resourceProfiles)
 			: this.inlineResourceProfileDefinitions;
 		return new ProfileRegistry({
 			globalSettings: this.globalSettings,
-			projectSettings: this.projectSettings,
+			projectSettings: ignoreProject ? {} : this.projectSettings,
 			directoryProfileSettings: this.directoryProfileSettings,
 			inlineResourceProfileDefinitions,
 			discoveredResourceProfileDefinitions: discoveredDefinitions,
@@ -417,27 +423,34 @@ export class SettingsManager {
 		return registry;
 	}
 	resolveActiveResourceProfiles(cwd?: string, options?: ResourceProfileLookupOptions) {
-		const names = this.configuredProfileNames();
+		const ignoreProject = options?.ignoreProject === true;
+		const names = this.configuredProfileNames(ignoreProject);
 		if (names?.length === 0) return [];
-		const selection = this.profileSelection(names);
+		const selection = this.profileSelection(names, ignoreProject);
 		if (!selection.names.length) return [];
 		const temporaryDiscovered =
 			options?.discoveredDefinitions !== undefined
 				? options.discoveredDefinitions
 				: options?.includeDiscovered === false
 					? {}
-					: undefined;
+					: ignoreProject
+						? this.effectiveDiscoveredResourceProfileDefinitions(true)
+						: undefined;
 		const registry =
 			temporaryDiscovered !== undefined
-				? this.buildProfileRegistry(selection, cwd, temporaryDiscovered)
+				? this.buildProfileRegistry(selection, cwd, temporaryDiscovered, ignoreProject)
 				: this.refreshProfileRegistry(selection, cwd);
 		return registry.active.map((entry) => entry.profile);
 	}
 	resolveProfileRef(profileRef: string, registry = this.getProfileRegistry()) {
 		return registry.resolveProfileRef(profileRef, this.storage.getProfileResolutionBaseDir?.() ?? process.cwd());
 	}
-	private mergeEffectiveSettings(globalSettings: Settings = this.globalSettings): Settings {
-		const merged = mergeSettingsLayers(globalSettings, this.projectSettings, this.directoryProfileSettings);
+	private mergeEffectiveSettings(globalSettings: Settings = this.globalSettings, ignoreProject = false): Settings {
+		const merged = mergeSettingsLayers(
+			globalSettings,
+			ignoreProject ? {} : this.projectSettings,
+			this.directoryProfileSettings,
+		);
 		const withOverrides =
 			Object.keys(this.runtimeOverrides).length > 0 ? deepMergeSettings(merged, this.runtimeOverrides) : merged;
 		return this.runtimeResourceProfiles === undefined
@@ -548,14 +561,20 @@ export class SettingsManager {
 	getProfileRegistry(): ProfileRegistry {
 		return this.refreshProfileRegistry();
 	}
-	getActiveResourceProfileNames(): string[] {
-		return this.configuredProfileNames() ?? readExternalProfiles(this.getEffectiveExternalResourceRoots()).names;
+	getActiveResourceProfileNames(options?: { ignoreProject?: boolean }): string[] {
+		const ignoreProject = options?.ignoreProject === true;
+		return (
+			this.configuredProfileNames(ignoreProject) ??
+			readExternalProfiles(this.getEffectiveExternalResourceRoots(ignoreProject ? { ignoreProject } : undefined))
+				.names
+		);
 	}
-	private configuredProfileNames(): string[] | undefined {
+	private configuredProfileNames(ignoreProject = false): string[] | undefined {
 		if (this.runtimeResourceProfiles !== undefined) return [...this.runtimeResourceProfiles];
 		if (hasExplicitEmptyActiveResourceProfileSelection(this.globalSettings)) return [];
-		const names = normalizeActiveResourceProfiles(this.settings);
-		return names.length > 0 || hasExplicitActiveResourceProfileSelection(this.settings) ? names : undefined;
+		const settings = ignoreProject ? this.mergeEffectiveSettings(this.globalSettings, true) : this.settings;
+		const names = normalizeActiveResourceProfiles(settings);
+		return names.length > 0 || hasExplicitActiveResourceProfileSelection(settings) ? names : undefined;
 	}
 	hasExplicitActiveResourceProfileSelection(): boolean {
 		// An explicit empty runtime/settings selection means "no profile", not an invalid profile
@@ -579,18 +598,20 @@ export class SettingsManager {
 		}
 		return filter;
 	}
-	private resourceDisableLayers(): Settings[] {
-		return [
-			this.globalSettings,
-			this.projectSettings,
-			this.directoryProfileSettings,
-			this.runtimeOverrides,
-			this.settings,
-		];
+	private resourceDisableLayers(ignoreProject = false): Settings[] {
+		return ignoreProject
+			? [this.globalSettings, this.directoryProfileSettings, this.runtimeOverrides]
+			: [
+					this.globalSettings,
+					this.projectSettings,
+					this.directoryProfileSettings,
+					this.runtimeOverrides,
+					this.settings,
+				];
 	}
-	private legacyResourceFilter(kind: ResourceProfileKind): ResourceProfileFilterSettings {
+	private legacyResourceFilter(kind: ResourceProfileKind, ignoreProject = false): ResourceProfileFilterSettings {
 		return mergeResourceProfileFilters(
-			this.resourceDisableLayers().map((layer) => collectLegacyDisabledFilterFromSettings(layer, kind)),
+			this.resourceDisableLayers(ignoreProject).map((layer) => collectLegacyDisabledFilterFromSettings(layer, kind)),
 		);
 	}
 	getResourceProfileFilter(
@@ -598,7 +619,7 @@ export class SettingsManager {
 		options?: ResourceProfileLookupOptions,
 	): Required<ResourceProfileFilterSettings> {
 		return mergeResourceProfileFilters([
-			this.legacyResourceFilter(kind),
+			this.legacyResourceFilter(kind, options?.ignoreProject === true),
 			this.computeProfileOnlyResourceFilter(kind, options),
 		]);
 	}
@@ -609,9 +630,10 @@ export class SettingsManager {
 		baseDir: string | readonly string[] = "",
 		options?: ResourceProfileLookupOptions,
 	): boolean {
-		const userDisabled = this.legacyResourceFilter(kind).block;
+		const ignoreProject = options?.ignoreProject === true;
+		const userDisabled = this.legacyResourceFilter(kind, ignoreProject).block;
 		if (matchesResourceProfilePattern(resourcePath, userDisabled ?? [], baseDir)) return true;
-		for (const layer of this.resourceDisableLayers()) {
+		for (const layer of this.resourceDisableLayers(ignoreProject)) {
 			if (isResourceDisabledByTopLevelOverrides(layer, kind, resourcePath, baseDir)) return true;
 		}
 		for (const profile of this.resolveActiveResourceProfiles(undefined, options)) {
@@ -2282,9 +2304,10 @@ export class SettingsManager {
 			return null;
 		}
 	}
-	getEffectiveExternalResourceRoots(): string[] {
-		const roots = this.getExternalResourceRoots();
-		const trusted = this.getTrustedResourceRoots();
+	getEffectiveExternalResourceRoots(options?: { ignoreProject?: boolean }): string[] {
+		const settings = options?.ignoreProject ? this.mergeEffectiveSettings(this.globalSettings, true) : this.settings;
+		const roots = settings.externalResourceRoots ?? [];
+		const trusted = settings.trustedResourceRoots ?? [];
 		const canonicalTrusted = new Set(
 			trusted.map((t) => this.canonicalizePath(t)).filter((t): t is string => t !== null),
 		);

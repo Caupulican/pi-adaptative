@@ -61,7 +61,7 @@ import { collectResourceFilesRecursively, readResourceDirectory } from "./util/r
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface PackageManagerSettingsSource {
 	areProjectInstructionsEnabled(): boolean;
-	getActiveResourceProfileNames(): string[];
+	getActiveResourceProfileNames(options?: { ignoreProject?: boolean }): string[];
 	getGlobalSettings(): Settings;
 	getNpmCommand(): string[] | undefined;
 	getProjectSettings(): Settings;
@@ -1554,6 +1554,7 @@ export class DefaultPackageManager implements PackageManager {
 		activeTypes: readonly ResourceType[] = RESOURCE_TYPES,
 	): void {
 		const activeProfileNames = this.settingsManager.getActiveResourceProfileNames();
+		const profileNames = activeProfileNames.length > 0 ? activeProfileNames : undefined;
 		const allowProjectContent =
 			this.settingsManager.isProjectTrusted() && this.settingsManager.areProjectInstructionsEnabled();
 		const projectBoundary = {
@@ -1572,6 +1573,12 @@ export class DefaultPackageManager implements PackageManager {
 					)
 				: {};
 		const scanOptions: ResourceProfileLookupOptions = { discoveredDefinitions: mergedAdditional };
+		const globalScanOptions: ResourceProfileLookupOptions = {
+			discoveredDefinitions: additionalDiscoveredProfiles ?? {},
+			ignoreProject: true,
+		};
+		const extAuthority = hasProfileExtensionImportAuthority(this.settingsManager);
+		const globalExtAuthority = this.settingsManager.getActiveResourceProfileNames({ ignoreProject: true }).length > 0;
 		for (const resourceType of activeTypes) {
 			if (resourceType === "themes") continue;
 			const target = accumulator[resourceType];
@@ -1583,47 +1590,30 @@ export class DefaultPackageManager implements PackageManager {
 				const canonical = canonicalizePath(resolve(path));
 				if (seenCanonical.has(canonical)) continue;
 				seenCanonical.add(canonical);
-				// Embedded profile discovery is content I/O, not metadata discovery. A disabled or
-				// profile-denied resource cannot be read to define the authority that would then admit
-				// itself. Configured extensions also stay metadata-only when no profile is active.
-				const allowed =
-					resourceType === "extensions"
-						? hasProfileExtensionImportAuthority(this.settingsManager) &&
-							this.isResourceAllowedByProfile(resourceType, path, entry, scanOptions)
-						: this.isResourceAllowedByProfile(resourceType, path, entry, scanOptions);
-				if (!entry.enabled || !allowed) continue;
-				if (
-					resourceType === "extensions" &&
-					getExtensionAdmissionDenial &&
-					(getExtensionAdmissionDenial(path, entry.metadata.scope) !== undefined ||
-						(canonical !== path && getExtensionAdmissionDenial(canonical, entry.metadata.scope) !== undefined))
-				) {
-					continue;
-				}
+				const isAllowed = (opts: ResourceProfileLookupOptions, auth: boolean, p = path) =>
+					(resourceType !== "extensions" || auth) && this.isResourceAllowedByProfile(resourceType, p, entry, opts);
+				if (!entry.enabled || !isAllowed(scanOptions, extAuthority)) continue;
+				const extDenied = (p: string) =>
+					resourceType === "extensions" && getExtensionAdmissionDenial?.(p, entry.metadata.scope) !== undefined;
+				if (extDenied(path) || (canonical !== path && extDenied(canonical))) continue;
 				if (!allowProjectContent && isProjectInstructionDenied(path, projectBoundary)) continue;
 				const scanPath = this.getResourceProfileScanPath(resourceType, path);
-				if (!scanPath) continue;
-				if (scanPath !== path && !this.isResourceAllowedByProfile(resourceType, scanPath, entry, scanOptions))
-					continue;
-				if (
-					resourceType === "extensions" &&
-					getExtensionAdmissionDenial &&
-					scanPath !== path &&
-					scanPath !== canonical &&
-					getExtensionAdmissionDenial(scanPath, entry.metadata.scope) !== undefined
-				) {
-					continue;
-				}
+				if (!scanPath || (scanPath !== path && !isAllowed(scanOptions, extAuthority, scanPath))) continue;
+				if (scanPath !== path && scanPath !== canonical && extDenied(scanPath)) continue;
 				if (!allowProjectContent && isProjectInstructionDenied(scanPath, projectBoundary)) continue;
+				const globalAllowed =
+					isAllowed(globalScanOptions, globalExtAuthority) &&
+					(scanPath === path || isAllowed(globalScanOptions, globalExtAuthority, scanPath));
 				const isProj =
 					entry.metadata.scope === "project" ||
 					isProjectInstructionDenied(path, projectBoundary) ||
-					isProjectInstructionDenied(scanPath, projectBoundary);
+					isProjectInstructionDenied(scanPath, projectBoundary) ||
+					!globalAllowed;
 				try {
 					if (statSync(scanPath).size > MAX_RESOURCE_PROFILE_SCAN_BYTES) continue;
 					collectResourceProfileBlocks(
 						readFileSync(scanPath, "utf-8"),
-						activeProfileNames,
+						profileNames,
 						isProj ? projectProfiles : globalProfiles,
 					);
 				} catch {}

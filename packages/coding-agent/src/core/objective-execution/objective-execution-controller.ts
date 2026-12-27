@@ -70,7 +70,7 @@ import {
 	type DeliveryTerminalStatus,
 	enrichDeliveryBundle,
 	interruptedDeliveryResult,
-	projectPreparedPackageArtifact,
+	preparePreparedPackageArtifact,
 	sanitizeDeliveryFailureText,
 } from "./delivery-bundle.ts";
 import {
@@ -1495,10 +1495,10 @@ export class ObjectiveExecutionController {
 								};
 							}
 						}
-						let packageArtifact: ReturnType<typeof projectPreparedPackageArtifact> | undefined;
+						let packageArtifact: ReturnType<typeof preparePreparedPackageArtifact> | undefined;
 						if (activeCharter?.release.package_publish && this.deps.releaseExecutor?.preparePublish) {
 							try {
-								packageArtifact = projectPreparedPackageArtifact(
+								packageArtifact = preparePreparedPackageArtifact(
 									await this.deps.releaseExecutor.preparePublish(),
 								);
 							} catch (error) {
@@ -1518,7 +1518,7 @@ export class ObjectiveExecutionController {
 										publishRequested: Boolean(activeCharter.release.package_publish),
 										deployTargets: activeCharter.release.deploy_targets,
 										releaseRules: activeCharter.release,
-										...(packageArtifact !== undefined ? { packageArtifact } : {}),
+										...(packageArtifact !== undefined ? { packageArtifact: packageArtifact.display } : {}),
 									},
 									proofScope,
 								);
@@ -1542,7 +1542,7 @@ export class ObjectiveExecutionController {
 							candidateRevision: candidateSnapshot?.candidateRevision,
 							approvedCandidate: frozenGit,
 							worktreeClean,
-							expectedArtifactDigest: packageArtifact?.integrity,
+							expectedArtifactDigest: packageArtifact?.expectedIntegrity,
 						});
 						const hasReceipt = deliveryHasRecordedReceipt(sideEffects);
 						if (hasReceipt) this.deliveryRecoveryReceipts.record(objectiveId, sideEffects);

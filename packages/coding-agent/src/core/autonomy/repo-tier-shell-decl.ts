@@ -2,11 +2,15 @@
 import type { ShellCompoundNode, ShellToken } from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { type OptFlag, reconstructSimplePrintf } from "./repo-tier-shell-env.ts";
 import {
+	ARITH_PURE_INT_RE,
 	applyShellAssignment,
+	collectBindingCandidates,
 	type ExpandedShellArg,
 	expandCallerPosixWords,
 	findBacktickClose,
 	findBalancedClose,
+	hasUnquotedGlob,
+	isNumericBinding,
 	lookupShellVarBinding,
 	mergeShellVarMaps,
 	parseShellPrefixAssign,
@@ -21,6 +25,7 @@ import {
 	type ShellVarExport,
 	type ShellVarMap,
 	setBinding,
+	shellVarBindingsEqual,
 	stripPosixLineContinuations,
 	toExpandedArg,
 	UNKNOWN_CWD,
@@ -150,12 +155,7 @@ export function shellWalkStatesEqual(a: ShellWalkState, b: ShellWalkState): bool
 		a.integerVars.size !== b.integerVars.size
 	)
 		return false;
-	for (const [k, av] of a.vars) {
-		const bv = b.vars.get(k);
-		if (!bv || av.kind !== bv.kind || av.exported !== bv.exported) return false;
-		if (av.kind === "set" && bv.kind === "set" && av.value !== bv.value) return false;
-		if (av.kind === "unknown" && bv.kind === "unknown" && av.numeric !== bv.numeric) return false;
-	}
+	for (const [k, av] of a.vars) if (!shellVarBindingsEqual(av, b.vars.get(k))) return false;
 	for (const [k, av] of a.namerefs) if (b.namerefs.get(k) !== av) return false;
 	for (const k of a.transformed) if (!b.transformed.has(k)) return false;
 	for (const k of a.integerVars) if (!b.integerVars.has(k)) return false;
@@ -478,15 +478,22 @@ function scanArithVarValue(ident: string, ctx: WordScanCtx, depth: number, expli
 	const key = ref.isRef ? ref.target : ident;
 	if (ctx.seenArithVars.has(key)) return;
 	const bound = (!ref.isRef && explicitBound) || lookupShellVarBinding(ctx.vars, key, ctx.envCleared);
+	const scanVal = (v: string) => {
+		if (/^[+\-<>]|[+\-<>]=?$/.test(v.trim())) ctx.onAssignTarget("*");
+		scanArithInOrder(v, ctx, depth + 1, false);
+	};
 	if (bound?.kind === "unknown") {
 		if (!bound.numeric) {
+			if (bound.candidates?.length) {
+				ctx.seenArithVars.add(key);
+				for (const c of bound.candidates) scanVal(c);
+			}
 			ctx.onAssignTarget("*");
 			ctx.onUnresolved?.(`arithmetic reads unknown non-numeric variable ${key}`);
 		}
-	} else if (bound?.kind === "set" && !/^\s*(?:[+-]?\d+)?\s*$/.test(bound.value)) {
-		if (/^[+\-<>]|[+\-<>]=?$/.test(bound.value.trim())) ctx.onAssignTarget("*");
+	} else if (bound?.kind === "set" && !ARITH_PURE_INT_RE.test(bound.value)) {
 		ctx.seenArithVars.add(key);
-		scanArithInOrder(bound.value, ctx, depth + 1, false);
+		scanVal(bound.value);
 	}
 }
 
@@ -522,28 +529,34 @@ function scanArithInOrder(expr: string, ctx: WordScanCtx, depth = 0, inDouble = 
 	if (hasResidualAssign) ctx.onAssignTarget("*");
 }
 
-export function dropTouchedVars(s: ShellWalkState, bt: Set<string>): void {
-	if (bt.has("*")) poisonShellWalkState(s);
-	else for (const n of [...bt]) invalidateAssignTarget(n, s, bt);
+export function dropTouchedVars(s: ShellWalkState, bt: Set<string>, merged?: ReadonlyShellVarMap, allowNum = false) {
+	if (bt.has("*")) return void poisonShellWalkState(s);
+	for (const n of [...bt]) {
+		const mv = merged?.get(n);
+		invalidateAssignTarget(n, s, bt, allowNum && isNumericBinding(s.vars.get(n)) && isNumericBinding(mv), mv);
+	}
 }
 
-function invalidateAssignTarget(target: string, ts: ShellWalkState, touched?: Set<string>, numeric = false): void {
-	if (target === "*") {
-		poisonShellWalkState(ts, touched);
-		return;
-	}
+function invalidateAssignTarget(
+	target: string,
+	ts: ShellWalkState,
+	touched?: Set<string>,
+	numeric = false,
+	extra?: ShellVarBinding,
+): void {
+	if (target === "*") return void poisonShellWalkState(ts, touched);
 	const ref = resolveNamerefTarget(ts.namerefs, target);
 	if (ref.poisonAll) {
 		poisonShellWalkState(ts, touched);
-		ts.vars.set(target, unknownBinding("unknown"));
-		touched?.add(target);
-		return;
+		ts.vars.set(target, unknownBinding("unknown", false, collectBindingCandidates(ts.vars.get(target), extra)));
+		return void touched?.add(target);
 	}
 	const keepNum = numeric && !ref.isRef && !ts.transformed.has(target) && !ts.transformed.has("*");
-	ts.vars.set(target, unknownBinding("unknown", keepNum));
+	const cands = keepNum ? undefined : collectBindingCandidates(ts.vars.get(target), extra);
+	ts.vars.set(target, unknownBinding("unknown", keepNum, cands));
 	touched?.add(target);
 	if (ref.isRef) {
-		ts.vars.set(ref.target, unknownBinding("unknown"));
+		ts.vars.set(ref.target, unknownBinding("unknown", false, collectBindingCandidates(ts.vars.get(ref.target))));
 		touched?.add(ref.target);
 	}
 }
@@ -616,12 +629,13 @@ export function applyShellPrefixes(
 		}
 	}
 }
-type AccKey = "cwd" | "physical" | "allexport" | "namerefs" | "transformed" | "integerVars";
+type AccKey = "cwd" | "physical" | "allexport" | "vars" | "namerefs" | "transformed" | "integerVars";
 type ShellBranchAcc = { -readonly [K in AccKey]: ShellWalkState[K] };
 export const initShellBranchAcc = (cur: ShellWalkState): ShellBranchAcc => ({
 	cwd: cur.cwd,
 	physical: cur.physical,
 	allexport: cur.allexport,
+	vars: new Map(cur.vars),
 	namerefs: new Map(cur.namerefs),
 	transformed: new Set(cur.transformed),
 	integerVars: new Set(cur.integerVars),
@@ -630,29 +644,12 @@ export function mergeShellBranchInto(acc: ShellBranchAcc, cur: ShellWalkState, s
 	if (st.cwd !== cur.cwd) acc.cwd = UNKNOWN_CWD;
 	if (st.physical !== cur.physical) acc.physical = "unknown";
 	if (st.allexport !== cur.allexport) acc.allexport = "unknown";
+	acc.vars = mergeShellVarMaps(acc.vars, st.vars);
 	acc.namerefs = mergeNamerefs(acc.namerefs, st.namerefs);
 	for (const k of st.transformed) acc.transformed.add(k);
 	for (const k of st.integerVars) acc.integerVars.add(k);
 }
-function hasUnquotedGlob(w: ShellToken): boolean {
-	const src = w.raw ?? w.value;
-	let [quote, inDS] = ["" as "" | "'" | '"', false];
-	for (let i = 0; i < src.length; i++) {
-		const ch = src[i]!;
-		if (quote === "'") {
-			if (inDS && ch === "\\" && i + 1 < src.length) i++;
-			else if (ch === "'") [quote, inDS] = ["", false];
-		} else if (quote === '"') {
-			if (ch === "\\" && i + 1 < src.length) i++;
-			else if (ch === '"') quote = "";
-		} else if (ch === "\\" && i + 1 < src.length) i++;
-		else if (ch === "'" || ch === '"') quote = ch;
-		else if (ch === "$" && src[i + 1] === "'") [quote, inDS, i] = ["'", true, i + 1];
-		else if (/[*?[\]{$`]/.test(ch) || (i === 0 && ch === "~")) return true;
-	}
-	return false;
-}
-function bodyMayEarlyExit(nodes: readonly ShellCompoundNode[]): boolean {
+export function bodyMayEarlyExit(nodes: readonly ShellCompoundNode[]): boolean {
 	for (const n of nodes) {
 		if (n.kind === "simple") {
 			let i = 0;
@@ -731,7 +728,9 @@ export function walkShellLoop(
 		node.redirections.length === 0 &&
 		forItems.every((it) => !it.maySplit) &&
 		!node.words.some(hasUnquotedGlob);
-	const exactFor = exactItems && !vnProtected && !bodyMayEarlyExit(node.body);
+	const bodyEarly = bodyMayEarlyExit(node.body);
+	const allowNum = !bodyEarly && !bodyMayEarlyExit(node.condition);
+	const exactFor = exactItems && !vnProtected && !bodyEarly;
 	const allNum = concrete && forItems.every((it) => !it.unresolved && /^-?\d+$/.test(it.value));
 	const acc = initShellBranchAcc(cur);
 	const mergeIntoNext = (st: ShellWalkState) => mergeShellBranchInto(acc, cur, st);
@@ -793,7 +792,7 @@ export function walkShellLoop(
 		[s.cwd, s.physical, s.allexport] = [acc.cwd, acc.physical, acc.allexport];
 		copyShellWalkSetsInto(s, acc.namerefs, acc.transformed, acc.integerVars);
 		for (const n of btBody) bt.add(n);
-		dropTouchedVars(s, bt);
+		dropTouchedVars(s, bt, acc.vars, allowNum);
 	};
 	const mkIter = () => {
 		const s = cloneShellWalkState(cur);
@@ -881,7 +880,10 @@ export function applyShellDeclBuiltin(
 		else if (!hasSub && ref.subscripts.length === 0 && !ts.integerVars.has("*")) ts.integerVars.delete(target);
 	};
 	const markUnknown = (name: string, exp?: ShellVarExport, numeric = false) => {
-		ts.vars.set(name, unknownBinding(exp ?? ts.vars.get(name)?.exported ?? "unknown", numeric && !isProtected(name)));
+		const prev = ts.vars.get(name);
+		const num = numeric && !isProtected(name);
+		const cands = num ? undefined : collectBindingCandidates(prev);
+		ts.vars.set(name, unknownBinding(exp ?? prev?.exported ?? "unknown", num, cands));
 		touched?.add(name);
 	};
 	const resolveRef = (name: string) => {
@@ -941,7 +943,7 @@ export function applyShellDeclBuiltin(
 				? setBinding(prev.value, exported)
 				: prev?.kind === "unset"
 					? unsetBinding(exported)
-					: unknownBinding(exported),
+					: unknownBinding(exported, prev?.numeric === true, prev?.candidates),
 		);
 		touched?.add(name);
 	};

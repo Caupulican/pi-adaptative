@@ -44,7 +44,6 @@ function renameSyncWithRetry(tmpPath: string, filePath: string, fs: FaultableFs,
 		fs.renameSync(tmpPath, filePath);
 	}, beforeCommit);
 }
-
 /** Async counterpart of the rename-retry policy; its backoff waits on `options.timers`. */
 async function renameWithRetry(tmpPath: string, filePath: string, options?: AtomicFileWriteOptions): Promise<void> {
 	await retryTransientWin32(() => fsPromises.rename(tmpPath, filePath), {
@@ -53,7 +52,6 @@ async function renameWithRetry(tmpPath: string, filePath: string, options?: Atom
 		...(options?.isTransientError ? { isTransientError: options.isTransientError } : {}),
 	});
 }
-
 export interface AtomicFileLockOptions {
 	/** Borrow an exact active synchronous callback scope; never extends its owning lock's lifetime. */
 	borrowedScope?: SynchronousFileLockScope;
@@ -80,19 +78,15 @@ export interface AtomicFileLockOptions {
 	/** Cancel async queue and backoff waits. A dispatched OS attempt settles and releases any late lock first. */
 	signal?: AbortSignal;
 }
-
 export interface SynchronousFileLockScope {
 	readonly lockfilePath: string;
 }
-
 const synchronousScopes = new Map<string, SynchronousFileLockScope>();
 const scopeLifetimes = new WeakMap<SynchronousFileLockScope, { active: boolean; key: string }>();
-
 function synchronousLockKey(filePath: string, options?: AtomicFileLockOptions): string {
 	const lockPath = options?.lockfilePath ?? `${options?.realpath ? realpathSync(filePath) : resolve(filePath)}.lock`;
 	return pathOperationKey(lockPath);
 }
-
 /** Available only inside the callback whose owner took this exact OS lock. */
 export function currentSynchronousFileLockScope(
 	filePath: string,
@@ -100,19 +94,16 @@ export function currentSynchronousFileLockScope(
 ): SynchronousFileLockScope | undefined {
 	return synchronousScopes.get(synchronousLockKey(filePath, options));
 }
-
 /** A lock wait that reached its {@link AtomicFileLockOptions.deadlineAt}: the critical section did not run and no lock is held. */
 export class FileLockDeadlineError extends Error {
 	readonly code = "ELOCKDEADLINE";
 	readonly filePath: string;
-
 	constructor(filePath: string, waitingFor: string) {
 		super(`timed out waiting for the lock on ${filePath} (${waitingFor})`);
 		this.name = "FileLockDeadlineError";
 		this.filePath = filePath;
 	}
 }
-
 export interface AtomicFileWriteOptions {
 	/** POSIX permission bits applied to the temporary file and inherited by the renamed destination. */
 	mode?: number;
@@ -127,17 +118,14 @@ export interface AtomicFileWriteOptions {
 	/** Rename-error retry classifier for `writeFileAtomic` (defaults to `isTransientWin32FsError`). */
 	isTransientError?: (err: unknown) => boolean;
 }
-
 /** Narrow an unknown Node filesystem failure without unsafe casts at every storage owner. */
 export function isMissingFileError(error: unknown): boolean {
 	return isNonNullObject(error) && "code" in error && error.code === "ENOENT";
 }
-
 /** Only absence is optional. Permission, traversal and other I/O failures propagate. */
 export function ignoreMissing(error: unknown): undefined {
 	if (!isMissingFileError(error)) throw error;
 }
-
 /** Read UTF-8 directly, so a concurrent removal has the same result as an absent file. */
 export function readTextIfPresent(path: string): string | undefined {
 	try {
@@ -146,7 +134,6 @@ export function readTextIfPresent(path: string): string | undefined {
 		return ignoreMissing(error);
 	}
 }
-
 /** A missing directory has no entries. An unreadable directory must still fail. */
 export function readDirectoryNamesIfPresentSync(directory: string): string[] {
 	try {
@@ -156,15 +143,12 @@ export function readDirectoryNamesIfPresentSync(directory: string): string[] {
 		throw error;
 	}
 }
-
 export async function readDirectoryNamesIfPresent(directory: string): Promise<string[]> {
 	return (await fsPromises.readdir(directory).catch(ignoreMissing)) ?? [];
 }
-
 export async function readDirectoryEntriesIfPresent(directory: string) {
 	return (await fsPromises.readdir(directory, { withFileTypes: true }).catch(ignoreMissing)) ?? [];
 }
-
 /** Follow symlinks. Only ENOENT means absent here. A non-directory ancestor must still fail. */
 export function statIfPresentSync(path: string) {
 	try {
@@ -173,40 +157,32 @@ export function statIfPresentSync(path: string) {
 		return ignoreMissing(error);
 	}
 }
-
 const DEFAULT_RETRIES = 10;
 const DEFAULT_REALPATH = false;
 /** Capped doubling backoff (10 retries, 25ms..500ms -> ~3.3s worst case) shared by sync and async variants. */
 const RETRY_MIN_TIMEOUT_MS = 25;
 const RETRY_MAX_TIMEOUT_MS = 500;
-
 /** Low-latency policy (10 attempts, 20ms fixed) for auth/settings/trust paths. */
 export const LOW_LATENCY_FILE_LOCK_OPTIONS: Readonly<AtomicFileLockOptions> = Object.freeze({
 	retries: 9,
 	minRetryDelayMs: 20,
 	maxRetryDelayMs: 20,
 });
-
 function lockDirectory(filePath: string, lockfilePath?: string): string {
 	return dirname(lockfilePath ?? filePath);
 }
-
 function ensureLockDirSync(filePath: string, lockfilePath?: string): void {
 	mkdirSync(lockDirectory(filePath, lockfilePath), { recursive: true });
 }
-
 async function ensureLockDir(filePath: string, lockfilePath?: string): Promise<void> {
 	await fsPromises.mkdir(lockDirectory(filePath, lockfilePath), { recursive: true });
 }
-
 /** Exact errors classified at lock acquisition; a store-body EPERM is never classified by errno alone. */
 const fileLockContentions = new WeakSet<object>();
-
 /** Whether this storage owner identified `error` as acquisition contention, rather than a data-write failure. */
 export function isFileLockContentionError(error: unknown): boolean {
 	return isNonNullObject(error) && fileLockContentions.has(error);
 }
-
 function isLockedError(err: unknown): boolean {
 	if (!isNonNullObject(err)) return false;
 	const code = err.code;
@@ -215,7 +191,6 @@ function isLockedError(err: unknown): boolean {
 	fileLockContentions.add(err);
 	return true;
 }
-
 /** Keep the original error and errno, but put the lock target and host caller ahead of vendor-only stack frames. */
 function addFileLockContext(error: unknown, filePath: string, lockfilePath?: string): void {
 	try {
@@ -229,17 +204,13 @@ function addFileLockContext(error: unknown, filePath: string, lockfilePath?: str
 		// Diagnostics must never replace the acquisition failure, including a nonwritable stack.
 	}
 }
-
 type PendingPathOperations = Map<string, Promise<void>>;
-
 const pendingAsyncFileLockTails: PendingPathOperations = new Map();
 const pendingAtomicWriteTails: PendingPathOperations = new Map();
-
 function pathOperationKey(filePath: string): string {
 	const absolutePath = resolve(filePath);
 	return process.platform === "win32" ? absolutePath.toLowerCase() : absolutePath;
 }
-
 /** FIFO-serialize same-path async operations so callers never enter lockstep retry storms. */
 async function withSerializedPathOperation<T>(
 	tails: PendingPathOperations,
@@ -258,7 +229,6 @@ async function withSerializedPathOperation<T>(
 		releaseTail = resolveTail;
 	});
 	tails.set(key, tail);
-
 	try {
 		if (!(await settlesBy(preceding, deadlineAt, signal)))
 			throw new FileLockDeadlineError(filePath, "an earlier operation in this process still holds the path");
@@ -282,13 +252,11 @@ async function withSerializedPathOperation<T>(
 		if (tails.get(key) === tail) tails.delete(key);
 	}
 }
-
 /** Normalized retry count (`retries + 1` total attempts, matching async proper-lockfile budget). */
 function retryCount(options: AtomicFileLockOptions): number {
 	const configured = options.retries ?? DEFAULT_RETRIES;
 	return Number.isFinite(configured) ? Math.max(0, Math.floor(configured)) : DEFAULT_RETRIES;
 }
-
 function retryDelayMs(options: AtomicFileLockOptions, attempt: number): number {
 	const configuredMin = options.minRetryDelayMs ?? RETRY_MIN_TIMEOUT_MS;
 	const minDelay = Number.isFinite(configuredMin) ? Math.max(0, configuredMin) : RETRY_MIN_TIMEOUT_MS;
@@ -298,12 +266,10 @@ function retryDelayMs(options: AtomicFileLockOptions, attempt: number): number {
 	const factor = Number.isFinite(configuredFactor) ? Math.max(1, configuredFactor) : 2;
 	return Math.min(minDelay * factor ** (attempt - 1), maxDelay);
 }
-
 /** Derived worst-case wait window across the default retry count and capped doubling backoff. */
 export const DEFAULT_FILE_LOCK_RETRY_WINDOW_MS = Array.from({ length: DEFAULT_RETRIES }, (_, index) =>
 	retryDelayMs({}, index + 1),
 ).reduce((total, gap) => total + gap, 0);
-
 /** Acquire a sync advisory file lock and return its release callback. */
 export function acquireFileLockSync(filePath: string, options: AtomicFileLockOptions = {}): () => void {
 	if (options.createParentDirectories !== false) ensureLockDirSync(filePath, options.lockfilePath);
@@ -336,7 +302,6 @@ export function acquireFileLockSync(filePath: string, options: AtomicFileLockOpt
 	// Unreachable (the loop always returns or throws), but keeps the function's return type honest.
 	throw new Error(`Failed to acquire lock for ${filePath}`);
 }
-
 /** Hold an exclusive sync advisory lock on `filePath` for `fn`; always releases on exit. */
 export function withFileLockSync<T>(filePath: string, fn: () => T, options?: AtomicFileLockOptions): T {
 	if (options?.borrowedScope) {
@@ -367,7 +332,6 @@ export function withFileLockSync<T>(filePath: string, fn: () => T, options?: Ato
 		}
 	}
 }
-
 /** Async counterpart of {@link withFileLockSync}. Always releases, including when `fn` throws/rejects. */
 export async function withFileLock<T>(
 	filePath: string,
@@ -424,7 +388,6 @@ export async function withFileLock<T>(
 		options?.signal,
 	);
 }
-
 /** Whether `promise` settles before `deadlineAt` (an already settled one always does). */
 async function settlesBy(promise: Promise<void>, deadlineAt?: number, signal?: AbortSignal): Promise<boolean> {
 	if (deadlineAt === undefined && signal === undefined) {
@@ -449,12 +412,10 @@ async function settlesBy(promise: Promise<void>, deadlineAt?: number, signal?: A
 		if (cancel) signal?.removeEventListener("abort", cancel);
 	}
 }
-
 /** The one expiry rule of the deadline path: past `deadlineAt`, no new work starts. */
 function throwIfPastDeadline(filePath: string, deadlineAt: number, waitingFor: string): void {
 	if (Date.now() >= deadlineAt) throw new FileLockDeadlineError(filePath, waitingFor);
 }
-
 /** Single-attempt lock loop honoring `deadlineAt` and `signal` on the real-time clock. */
 async function lockWithinLifetime(
 	filePath: string,
@@ -482,19 +443,15 @@ async function lockWithinLifetime(
 		}
 	}
 }
-
 /** Unique sibling temporary path for write-tmp-then-rename. */
 function temporaryPath(filePath: string): string {
 	return `${filePath}.${process.pid}.${randomUUID()}.tmp`;
 }
-
 const TEMPORARY_NAME_PATTERN = /^(.+)\.(\d+)\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
-
 /** Target file name encoded in an atomic-write temporary file name, or undefined for other names. */
 export function atomicTemporaryTarget(name: string): string | undefined {
 	return TEMPORARY_NAME_PATTERN.exec(name)?.[1];
 }
-
 /** The PID encoded in a temporary file name from {@link writeFileAtomicSync} or {@link writeFileAtomic}, if any. */
 export function atomicTemporaryOwnerPid(name: string): number | undefined {
 	const raw = TEMPORARY_NAME_PATTERN.exec(name)?.[2];
@@ -502,7 +459,6 @@ export function atomicTemporaryOwnerPid(name: string): number | undefined {
 	const pid = Number(raw);
 	return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
 }
-
 /** Flush a directory entry update to storage (best-effort no-op on Windows where directory fsync is unsupported). */
 export async function fsyncDirectory(directory: string): Promise<void> {
 	let handle: fsPromises.FileHandle | undefined;
@@ -515,11 +471,9 @@ export async function fsyncDirectory(directory: string): Promise<void> {
 		await handle?.close().catch(() => {});
 	}
 }
-
 export function unreadableFilePrefix(filePath: string): string {
 	return `${filePath}.unreadable-`;
 }
-
 /** Move a damaged file aside while its caller holds the write lease or lock. */
 export function setAsideUnreadableSync(filePath: string, now: number): string {
 	const aside = unreadableFilePrefix(filePath) + now;
@@ -527,7 +481,6 @@ export function setAsideUnreadableSync(filePath: string, now: number): string {
 	renameSync(filePath, aside);
 	return aside;
 }
-
 /** `filePath` plus its unreadable backups and crashed-write temporaries; empty if the directory is missing. */
 export function atomicFileFamily(filePath: string): string[] {
 	const [directory, name] = [dirname(filePath), basename(filePath)];
@@ -538,12 +491,10 @@ export function atomicFileFamily(filePath: string): string[] {
 		)
 		.map((entry) => join(directory, entry));
 }
-
 /** Serialize same-path async overwrites (separate queue from advisory locks) to avoid win32 rename storms. */
 async function withSerializedAtomicWrite<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
 	return withSerializedPathOperation(pendingAtomicWriteTails, filePath, fn);
 }
-
 /** Remove one invocation's temporary path without masking the original write/rename failure. */
 function removeTemporaryPathSync(tmpPath: string): void {
 	try {
@@ -552,7 +503,6 @@ function removeTemporaryPathSync(tmpPath: string): void {
 		// The rename may have consumed the path, or another failure may have prevented its creation.
 	}
 }
-
 async function removeTemporaryPath(tmpPath: string): Promise<void> {
 	try {
 		await fsPromises.unlink(tmpPath);
@@ -560,7 +510,6 @@ async function removeTemporaryPath(tmpPath: string): Promise<void> {
 		// The rename may have consumed the path, or another failure may have prevented its creation.
 	}
 }
-
 export function writeFileAtomicSync(
 	filePath: string,
 	content: string,
@@ -592,7 +541,6 @@ export function writeFileAtomicSync(
 		if (!renamed) removeTemporaryPathSync(tmpPath);
 	}
 }
-
 /** Async counterpart of {@link writeFileAtomicSync}. */
 export async function writeFileAtomic(
 	filePath: string,

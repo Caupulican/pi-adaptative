@@ -174,7 +174,6 @@ export type MemoryPromptInclusionStatus =
 	| "empty_block"
 	| "included"
 	| "failed";
-
 export interface MemoryPromptInclusionReport {
 	status: MemoryPromptInclusionStatus;
 	enabled: boolean;
@@ -185,7 +184,6 @@ export interface MemoryPromptInclusionReport {
 	blockChars: number;
 	sourceLabel?: string;
 }
-
 export function defaultMemoryPromptInclusionReport(): MemoryPromptInclusionReport {
 	return {
 		status: "disabled",
@@ -197,7 +195,6 @@ export function defaultMemoryPromptInclusionReport(): MemoryPromptInclusionRepor
 		blockChars: 0,
 	};
 }
-
 /** Safe per-provider projection: fixed enums and counts only, never `error` (may embed a filesystem path). */
 export interface MemoryRetrievalProviderDiagnostics {
 	providerId: string;
@@ -207,21 +204,17 @@ export interface MemoryRetrievalProviderDiagnostics {
 	/** For a failed provider, the leading typed status of its error (`pending`, `unavailable`, ...) or `error` when it carries none. The error text itself is never projected: it may embed a path. */
 	failure?: string;
 }
-
 /** Typed reader statuses a transcript provider error may start with (`<status>: <reason>`). */
 const TYPED_FAILURE_STATUS = /^(pending|unavailable|forbidden|not_found|expired|uncaptured|stale_snapshot):/;
-
 export function failureClassOfError(error: string | undefined): string {
 	return TYPED_FAILURE_STATUS.exec(error ?? "")?.[1] ?? "error";
 }
-
 export interface MemoryRetrievalDiagnostics {
 	enabled: boolean;
 	maxResults: number;
 	providerReports: MemoryRetrievalProviderDiagnostics[];
 	selectedItemCount: number;
 }
-
 /** Projects a live `MemoryRetrievalReport` down to only safe, bounded metadata. Drops `request.query`, every `results[]`/`contextItems[]` content field, and `providerReports[].error` entirely (never redacted -- redaction logic is itself a place a leak could slip back in). */
 export function sanitizeMemoryRetrievalReportForDiagnostics(
 	report: MemoryRetrievalReport,
@@ -240,37 +233,29 @@ export function sanitizeMemoryRetrievalReportForDiagnostics(
 		selectedItemCount: report.contextItems.length,
 	};
 }
-
 // ---------------------------------------------------------------------------------------------
 // Past-session history (transcript recall)
 // ---------------------------------------------------------------------------------------------
-
 /** One finished batch, limited to counts, outcome and the instant it ended. */
 export interface TranscriptHierarchyBatch
 	extends Pick<
 		TranscriptSummaryTerminalRecord,
 		"batchId" | "outcome" | "succeeded" | "failed" | "cancelled" | "stale" | "interrupted" | "endedAt"
 	> {}
-
 /** Derived-summary retention, in counts and instants only. */
 export interface TranscriptHierarchyRetention extends TranscriptMemoryRetentionStatus {}
-
 /** The latest revocation of derived history and what was done about the summaries built on it. */
 export interface TranscriptHierarchyRevocation extends TranscriptMemoryRevocationRecord {}
-
 /** A fixed class, safe for diagnostics. The cause in words belongs to the operator view. */
 export type TranscriptHierarchyBlockKind = TranscriptMemoryModelWorkBlock["kind"];
-
 /** The operator view accepts wait codes beyond the coordinator's current vocabulary. */
 export interface TranscriptHierarchyAdmission extends Omit<TranscriptMemoryAdmissionStatus, "readmission"> {
 	readmission: Omit<TranscriptMemoryAdmissionStatus["readmission"], "waitingFor"> & {
 		waitingFor: Partial<Record<string, number>>;
 	};
 }
-
 /** How approved stored summaries are read (see {@link TranscriptHierarchyStatus.readAccess}). */
 export type TranscriptHierarchyReadAccess = "coordinator" | "read_only_view" | "forbidden" | "unavailable";
-
 /** The summary hierarchy as the operator sees it; the diagnostic projection is derived from it. */
 export interface TranscriptHierarchyStatus {
 	state: TranscriptMemoryStatus["phase"];
@@ -312,7 +297,6 @@ export interface TranscriptHierarchyStatus {
 	/** The latest FAULT cause (operator view only): benign events never overwrite it. */
 	activeCause?: TranscriptMemoryInternalCause;
 }
-
 /** What the operator-facing view knows about history recall; the diagnostic projection is derived from it. */
 export interface TranscriptHistoryStatus {
 	/** `on_demand`: the index is bound but not started; the first history request starts it (it may answer `pending`). */
@@ -337,12 +321,10 @@ export interface TranscriptHistoryStatus {
 	/** Absent when the summary hierarchy was never configured for this session. */
 	hierarchy?: TranscriptHierarchyStatus;
 }
-
 export interface ReasonCount {
 	reason: string;
 	count: number;
 }
-
 export interface TranscriptCoverageDiagnostics
 	extends Pick<
 		TranscriptCoverage,
@@ -361,13 +343,11 @@ export interface TranscriptCoverageDiagnostics
 	uncaptured: ReasonCount[];
 	lastError?: { at: string; kind: string };
 }
-
 /** Timestamps and counts only. A stopped transport's cause text is operator-view only (it may name a path). */
 export interface TranscriptTransportDiagnostics {
 	stoppedAt?: string;
 	readTimeouts?: { count: number; lastAt: string };
 }
-
 /** Allow-list projection of the hierarchy: counts and fixed failure classes only, never a cause text or a path (so neither `disabledReason`, `readAccessReason`, failure messages, recovery issues nor `lastInternalError`). */
 export interface TranscriptHierarchyDiagnostics {
 	state: TranscriptHierarchyStatus["state"];
@@ -390,7 +370,6 @@ export interface TranscriptHierarchyDiagnostics {
 	frontier?: TranscriptHierarchyStatus["frontier"];
 	lastBatch?: TranscriptHierarchyBatch;
 }
-
 export interface TranscriptMemoryDiagnostics {
 	availability: TranscriptHistoryStatus["availability"];
 	coverage?: TranscriptCoverageDiagnostics;
@@ -404,17 +383,14 @@ export interface TranscriptMemoryDiagnostics {
 	admittedInPromptCount: number;
 	hierarchy?: TranscriptHierarchyDiagnostics;
 }
-
 const TOP_REASONS = 5;
 const MAX_ERROR_KIND_CHARS = 64;
-
 function topReasons(reasons: Readonly<Record<string, number>>): ReasonCount[] {
 	return Object.entries(reasons)
 		.map(([reason, count]) => ({ reason, count }))
 		.sort((left, right) => right.count - left.count || left.reason.localeCompare(right.reason))
 		.slice(0, TOP_REASONS);
 }
-
 /** Allow-list projection: counts, reason keys and the error CLASS only; never text that may hold a path or content. */
 export function sanitizeTranscriptHistoryForDiagnostics(status: TranscriptHistoryStatus): TranscriptMemoryDiagnostics {
 	const coverage = status.coverage;
@@ -464,7 +440,6 @@ export function sanitizeTranscriptHistoryForDiagnostics(status: TranscriptHistor
 		...(status.hierarchy ? { hierarchy: sanitizeHierarchyForDiagnostics(status.hierarchy) } : {}),
 	};
 }
-
 function sanitizeHierarchyForDiagnostics(status: TranscriptHierarchyStatus): TranscriptHierarchyDiagnostics {
 	const classes: Record<string, number> = {};
 	for (const failure of status.failures) classes[failure.reason] = (classes[failure.reason] ?? 0) + 1;
@@ -529,11 +504,9 @@ function sanitizeHierarchyForDiagnostics(status: TranscriptHierarchyStatus): Tra
 		...(lastBatch ? { lastBatch: { ...lastBatch } } : {}),
 	};
 }
-
 function describeReasonCounts(reasons: readonly ReasonCount[]): string {
 	return reasons.length === 0 ? "" : ` (${reasons.map(({ reason, count }) => `${reason}=${count}`).join(", ")})`;
 }
-
 /** Bounded, deterministic lines for context_audit and `/memory history`: safe metadata only. */
 export function formatTranscriptMemoryLines(diagnostics: TranscriptMemoryDiagnostics): string[] {
 	const lines: string[] = [];
@@ -571,7 +544,6 @@ export function formatTranscriptMemoryLines(diagnostics: TranscriptMemoryDiagnos
 	if (diagnostics.hierarchy) lines.push(...formatHierarchyLines(diagnostics.hierarchy));
 	return lines;
 }
-
 const BLOCK_SENTENCES: Readonly<Record<TranscriptHierarchyBlockKind, string>> = {
 	no_summarizer: "no summary model is configured",
 	summary_egress_not_allowed: "the summary model is external and allowExternalSummaryEgress is off",
@@ -581,16 +553,13 @@ const BLOCK_SENTENCES: Readonly<Record<TranscriptHierarchyBlockKind, string>> = 
 	admission_not_bound: "System One is not bound to this session",
 	admission_not_calibrated: "the bound evaluator does not report calibrated probabilities",
 };
-
 /** Hold kinds that never hold an exact copy: only model summary work waits under them. */
 const EXACT_COPY_SPARING_HOLDS: ReadonlySet<string> = new Set<TranscriptSummaryHoldKind>(["model_work", "children"]);
-
 /** ` (kind n, kind n)` for every hold kind holding jobs, or "" when the counts are not known. */
 function describeHeldByKind(heldByKind: TranscriptSummaryHeldByKind | undefined): string {
 	const counts = Object.entries(heldByKind ?? {}).filter(([, count]) => (count ?? 0) > 0);
 	return counts.length === 0 ? "" : ` (${counts.map(([kind, count]) => `${kind} ${count}`).join(", ")})`;
 }
-
 function formatAdmissionLines(admission: TranscriptHierarchyDiagnostics["admission"]): string[] {
 	if (!admission) return [];
 	const lines: string[] = [];
@@ -628,7 +597,6 @@ function formatAdmissionLines(admission: TranscriptHierarchyDiagnostics["admissi
 	}
 	return lines;
 }
-
 const READ_ACCESS_SENTENCES: Readonly<Record<TranscriptHierarchyReadAccess, string>> = {
 	coordinator: "approved summaries are read through the running hierarchy",
 	read_only_view:
@@ -636,7 +604,6 @@ const READ_ACCESS_SENTENCES: Readonly<Record<TranscriptHierarchyReadAccess, stri
 	forbidden: `refused: ${MEMORY_RETRIEVAL_DISABLED_REASON}`,
 	unavailable: "unavailable: stored summaries cannot be read in this session right now",
 };
-
 function formatHierarchyLines(hierarchy: TranscriptHierarchyDiagnostics): string[] {
 	const counts = Object.entries(hierarchy.counts)
 		.filter(([, count]) => count > 0)
@@ -710,7 +677,6 @@ function formatHierarchyLines(hierarchy: TranscriptHierarchyDiagnostics): string
 	}
 	return lines;
 }
-
 const KNOWLEDGE_INACTIVE_SENTENCES: Readonly<Record<KnowledgeCollectionInactiveReason, string>> = {
 	disabled: "autoLearn.enabled is off; explicit knowledge changes are still judged",
 	invalid_settings: "the autoLearn knowledge limits are invalid",
@@ -724,16 +690,13 @@ const KNOWLEDGE_INACTIVE_SENTENCES: Readonly<Record<KnowledgeCollectionInactiveR
 	child_session: "this session does not write the owner's memory",
 	memory_unavailable: "ICM memory is not active",
 };
-
 /** The inactive reasons the harness tells the owner about by itself, each with what the owner can change (the notices catalogue's `knowledgeCollection.paused`). Every other reason is the owner's own switch (`disabled`), transient (`accounting_unresolved`) or not applicable to this session. */
 export type KnowledgeNoticeReason = "invalid_settings" | "no_model" | "model_unpriced" | "no_engine";
-
 function isKnowledgeNoticeReason(reason: KnowledgeCollectionInactiveReason): reason is KnowledgeNoticeReason {
 	return (
 		reason === "invalid_settings" || reason === "no_model" || reason === "model_unpriced" || reason === "no_engine"
 	);
 }
-
 /** The owner notice for one collection status: `clear` when collection is active, undefined for a reason the owner is not told about. A spending hold names the bound that binds, in the order status() takes the minimum; the per-source limit is the resolved one the collector reads. */
 export function knowledgeCollectionNotice(
 	status: KnowledgeCollectionStatus,
@@ -765,7 +728,6 @@ export function knowledgeCollectionNotice(
 		words.notices.knowledgeCollection.paused(reason, KNOWLEDGE_INACTIVE_SENTENCES[reason]),
 	);
 }
-
 /** One safe line for context_audit and `/memory knowledge`: state, judge, spending and the last pass. */
 export function formatKnowledgeCollectionLine(status: KnowledgeCollectionStatus): string {
 	const parts = [

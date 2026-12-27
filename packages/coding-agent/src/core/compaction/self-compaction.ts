@@ -24,12 +24,10 @@ export const SELF_COMPACTION_OWNER_REQUEST_CUSTOM_TYPE = "self_compaction_owner_
 export const SELF_COMPACTION_RELEASED_CUSTOM_TYPE = "self_compaction_released";
 export const SELF_COMPACTION_NOTE_MAX_CHARS = 24_000;
 export const SELF_COMPACTION_MAX_ATTEMPTS = 3;
-
 export const SELF_COMPACTION_PROMPT_KINDS = ["notice", "warning", "summary"] as const;
 export type SelfCompactionPromptKind = (typeof SELF_COMPACTION_PROMPT_KINDS)[number];
 export type SelfCompactionPrompts = Readonly<Partial<Record<SelfCompactionPromptKind, string>>>;
 export const SELF_COMPACTION_PROMPT_MAX_CHARS = 8_000;
-
 export const SELF_COMPACTION_TEMPLATE_KEYS = [
 	"used_tokens",
 	"used_percent",
@@ -46,9 +44,7 @@ export const SELF_COMPACTION_TEMPLATE_KEYS = [
 ] as const;
 export type SelfCompactionTemplateKey = (typeof SELF_COMPACTION_TEMPLATE_KEYS)[number];
 export type SelfCompactionTemplateValues = Readonly<Record<SelfCompactionTemplateKey, string>>;
-
 const TEMPLATE_PLACEHOLDER = /\{\{\s*([a-z_]+)\s*\}\}/g;
-
 export interface SelfCompactionSettings {
 	readonly enabled: boolean;
 	readonly notice: number;
@@ -57,7 +53,6 @@ export interface SelfCompactionSettings {
 	readonly prompts: SelfCompactionPrompts;
 	readonly error?: string;
 }
-
 export const DEFAULT_SELF_COMPACTION_SETTINGS: SelfCompactionSettings = {
 	enabled: true,
 	notice: 0.7,
@@ -65,7 +60,6 @@ export const DEFAULT_SELF_COMPACTION_SETTINGS: SelfCompactionSettings = {
 	forced: 0.95,
 	prompts: {},
 };
-
 function promptsError(raw: unknown): string | undefined {
 	if (raw === undefined) return undefined;
 	if (!isRecordObject(raw)) {
@@ -87,13 +81,11 @@ function promptsError(raw: unknown): string | undefined {
 	}
 	return undefined;
 }
-
 export function renderSelfCompactionTemplate(text: string, values: SelfCompactionTemplateValues): string {
 	return text.replace(TEMPLATE_PLACEHOLDER, (whole, key: string) =>
 		key in values ? values[key as SelfCompactionTemplateKey] : whole,
 	);
 }
-
 export function resolveSelfCompactionSettings(raw: {
 	enabled?: unknown;
 	notice?: unknown;
@@ -125,9 +117,7 @@ export function resolveSelfCompactionSettings(raw: {
 		prompts: { ...((raw.prompts as SelfCompactionPrompts | undefined) ?? {}) },
 	};
 }
-
 export type SelfCompactionLevel = "unknown" | "idle" | "notice" | "warning" | "forced";
-
 export interface SelfCompactionThresholds {
 	readonly contextWindow: number;
 	readonly hardTokens: number;
@@ -136,7 +126,6 @@ export interface SelfCompactionThresholds {
 	readonly warningTokens: number;
 	readonly forcedTokens: number;
 }
-
 export function resolveSelfCompactionThresholds(
 	contextWindow: number,
 	hardTokens: number | undefined,
@@ -157,7 +146,6 @@ export function resolveSelfCompactionThresholds(
 		forcedTokens: Math.max(warningTokens, Math.floor(hardTokens * settings.forced)),
 	};
 }
-
 export function selfCompactionLevel(
 	tokens: number | null | undefined,
 	thresholds: SelfCompactionThresholds | undefined,
@@ -168,7 +156,6 @@ export function selfCompactionLevel(
 	if (tokens >= thresholds.noticeTokens) return "notice";
 	return "idle";
 }
-
 const LEVEL_RANK: Readonly<Record<SelfCompactionLevel, number>> = {
 	unknown: -1,
 	idle: 0,
@@ -176,18 +163,14 @@ const LEVEL_RANK: Readonly<Record<SelfCompactionLevel, number>> = {
 	warning: 2,
 	forced: 3,
 };
-
 export function isSelfCompactionLevelAtLeast(level: SelfCompactionLevel, floor: SelfCompactionLevel): boolean {
 	return LEVEL_RANK[level] >= LEVEL_RANK[floor];
 }
-
 const NOTE_CONTENTS =
 	"goal, done work with exact paths and commands, in-progress state, key decisions, verified results, and the exact NEXT ACTION as the last line";
-
 function formatTokens(tokens: number): string {
 	return tokens.toLocaleString("en-US");
 }
-
 export function selfCompactionTemplateValues(
 	thresholds: SelfCompactionThresholds,
 	usedTokens: number | null,
@@ -209,7 +192,6 @@ export function selfCompactionTemplateValues(
 		note_max_chars: formatTokens(SELF_COMPACTION_NOTE_MAX_CHARS),
 	};
 }
-
 export function selfCompactionGuidance(
 	level: SelfCompactionLevel,
 	thresholds: SelfCompactionThresholds,
@@ -240,10 +222,8 @@ export function selfCompactionGuidance(
 			return undefined;
 	}
 }
-
 /** Why a request carries no self-compaction guidance after an earlier request did. */
 export type SelfCompactionClearedCause = "below-notice" | "usage-unknown" | "handoff" | "off" | "tool-not-offered";
-
 /** The record that replaces the last guidance, worded by why the request carries none. */
 export const SELF_COMPACTION_GUIDANCE_CLEARED_TEXTS: Readonly<Record<SelfCompactionClearedCause, string>> = {
 	"below-notice": "[self-compaction] Context is below the notice line; no self-compaction action is needed.",
@@ -252,33 +232,26 @@ export const SELF_COMPACTION_GUIDANCE_CLEARED_TEXTS: Readonly<Record<SelfCompact
 	off: "[self-compaction] Self-compaction is off; no self-compaction action is needed.",
 	"tool-not-offered": `[self-compaction] ${SELF_COMPACT_TOOL_NAME} is not offered in this request; no self-compaction action is needed.`,
 };
-
 export const SELF_COMPACTION_SUMMARY_INSTRUCTIONS =
 	"The agent wrote its own note_to_self before this compaction. The note is delivered verbatim as the next message after this summary; do not reproduce or replace it. Summarize everything else the agent needs to continue, keeping pending work pending.";
-
 export const SELF_COMPACTION_OWNER_REQUEST_TEXT = `[self-compaction · owner request] The owner asked you to compact now. Finish only the current atomic step, then write note_to_self (${NOTE_CONTENTS}) and call ${SELF_COMPACT_TOOL_NAME} as your only tool call.`;
-
 export function selfCompactionPromptSource(settings: SelfCompactionSettings, kind: SelfCompactionPromptKind): string {
 	return settings.prompts[kind] === undefined ? "built-in" : `settings (compaction.selfMonitor.prompts.${kind})`;
 }
-
 export interface SelfCompactionReleaseEvidence {
 	readonly floorTokens: number;
 	readonly tokensBefore?: number;
 	readonly laneKey?: string;
 }
-
 export interface SelfCompactionReleaseOutcome {
 	readonly tokensBefore: number;
 	readonly tokensAfter: number;
 	readonly outputTokens: number;
 	readonly laneKey?: string;
 }
-
 function validLaneKey(value: unknown): value is string {
 	return typeof value === "string" && value.trim().length > 0 && value.length <= 2048;
 }
-
 export function captureReleaseEvidence(
 	floorTokens: number | undefined,
 	tokensBefore: number | undefined,
@@ -291,7 +264,6 @@ export function captureReleaseEvidence(
 		...(validLaneKey(laneKey) ? { laneKey } : {}),
 	};
 }
-
 function isReleaseEvidence(value: unknown): value is SelfCompactionReleaseEvidence {
 	return (
 		isPlainRecord(value) &&
@@ -300,7 +272,6 @@ function isReleaseEvidence(value: unknown): value is SelfCompactionReleaseEviden
 		(value.laneKey === undefined || validLaneKey(value.laneKey))
 	);
 }
-
 export interface SelfCompactionRequestRecord {
 	readonly id: string;
 	readonly note: string;
@@ -309,9 +280,7 @@ export interface SelfCompactionRequestRecord {
 	readonly tokens: number | null;
 	readonly releaseEvidence?: SelfCompactionReleaseEvidence;
 }
-
 export type SelfCompactionStatus = "none" | "pending" | "compacted" | "delivered" | "answered" | "abandoned";
-
 export interface SelfCompactionState {
 	readonly status: SelfCompactionStatus;
 	/** A matching abandonment record was committed for this request. */
@@ -322,12 +291,9 @@ export interface SelfCompactionState {
 	readonly cycles: number;
 	readonly ownerRequested: boolean;
 }
-
 const NO_REQUEST: SelfCompactionState = { status: "none", attempts: 0, cycles: 0, ownerRequested: false };
-
 const MAX_HANDOFF_ID_CHARS = 128;
 const RECORD_LEVELS: ReadonlySet<unknown> = new Set(["unknown", "idle", "notice", "warning", "forced"]);
-
 function isRequestRecord(value: unknown): value is SelfCompactionRequestRecord {
 	if (!isRecordObject(value)) return false;
 	const record = value as Partial<Record<keyof SelfCompactionRequestRecord, unknown>>;
@@ -343,18 +309,15 @@ function isRequestRecord(value: unknown): value is SelfCompactionRequestRecord {
 		(record.releaseEvidence === undefined || isReleaseEvidence(record.releaseEvidence))
 	);
 }
-
 function handoffIdOf(value: unknown): string | undefined {
 	if (!value || typeof value !== "object") return undefined;
 	const id = (value as { handoffId?: unknown }).handoffId;
 	return typeof id === "string" ? id : undefined;
 }
-
 function compactionHandoffId(details: unknown): string | undefined {
 	if (!details || typeof details !== "object") return undefined;
 	return handoffIdOf((details as { selfCompaction?: unknown }).selfCompaction);
 }
-
 export function applySelfCompactionEntry(
 	state: SelfCompactionState,
 	entry: SessionEntry,
@@ -447,13 +410,11 @@ export function applySelfCompactionEntry(
 			return state;
 	}
 }
-
 export function deriveSelfCompactionState(branch: readonly SessionEntry[], suppressedId?: string): SelfCompactionState {
 	let state = NO_REQUEST;
 	for (const entry of branch) state = applySelfCompactionEntry(state, entry, suppressedId);
 	return state;
 }
-
 export class SelfCompactionStateScan {
 	private remembered: { leafId: string; state: SelfCompactionState; suppressedId?: string } | undefined;
 	reset(): void {
@@ -486,13 +447,10 @@ export class SelfCompactionStateScan {
 		return state;
 	}
 }
-
 export function isActiveSelfCompactionStatus(status: SelfCompactionStatus): boolean {
 	return status === "pending" || status === "compacted" || status === "delivered";
 }
-
 export type SelfCompactionNoteValidation = { ok: true; note: string } | { ok: false; reason: string };
-
 export function validateSelfCompactionNote(value: unknown): SelfCompactionNoteValidation {
 	if (typeof value !== "string" || value.trim().length === 0) {
 		return {
@@ -508,15 +466,12 @@ export function validateSelfCompactionNote(value: unknown): SelfCompactionNoteVa
 	}
 	return { ok: true, note: value };
 }
-
 export function batchSelfCompactCalls(assistantMessage: AssistantMessage): AgentToolCall[] {
 	return assistantMessage.content.filter(
 		(block): block is AgentToolCall => block.type === "toolCall" && block.name === SELF_COMPACT_TOOL_NAME,
 	);
 }
-
 type ParsedCodeModeSelfCompaction = { kind: "none" } | { kind: "status" } | { kind: "handoff"; note: string };
-
 function staticStringOf(expr: Expression): string | undefined {
 	if (expr.type === "Literal" && "value" in expr && typeof expr.value === "string") return expr.value;
 	if (expr.type === "TemplateLiteral" && "expressions" in expr && "quasis" in expr && expr.expressions.length === 0)
@@ -542,14 +497,12 @@ function staticStringOf(expr: Expression): string | undefined {
 	}
 	return undefined;
 }
-
 function staticKeyName(raw: string | Expression, computed: boolean): string | undefined {
 	if (!computed) return typeof raw === "string" ? raw : undefined;
 	return typeof raw !== "string" && raw.type === "Literal" && "value" in raw && typeof raw.value === "string"
 		? raw.value
 		: undefined;
 }
-
 function extractCodeModeCallExpression(stmt: Program["body"][number]): Expression | undefined {
 	let expr: Expression;
 	if (stmt.type === "ExpressionStatement" && "expression" in stmt) expr = stmt.expression;
@@ -557,7 +510,6 @@ function extractCodeModeCallExpression(stmt: Program["body"][number]): Expressio
 	else return undefined;
 	return expr.type === "AwaitExpression" && "argument" in expr ? expr.argument : expr;
 }
-
 function extractStaticConstNoteBinding(
 	stmt: Program["body"][number],
 ): { readonly name: string; readonly value: string } | undefined {
@@ -576,7 +528,6 @@ function extractStaticConstNoteBinding(
 	const value = staticStringOf(decl.init);
 	return value === undefined ? undefined : { name: decl.id.name, value };
 }
-
 export function parseCodeModeSelfCompaction(toolName: string, args: unknown): ParsedCodeModeSelfCompaction {
 	if (toolName !== CODEMODE_EXECUTE_TOOL_NAME || !isPlainRecord(args) || typeof args.code !== "string") {
 		return { kind: "none" };
@@ -635,16 +586,13 @@ export function parseCodeModeSelfCompaction(toolName: string, args: unknown): Pa
 		: staticStringOf(prop.value);
 	return note === undefined ? { kind: "none" } : { kind: "handoff", note };
 }
-
 export function isCodeModeSelfCompactionCall(toolName: string, args: unknown): boolean {
 	return parseCodeModeSelfCompaction(toolName, args).kind !== "none";
 }
-
 export function isCodeModeSelfCompactionHandoffCall(toolName: string, args: unknown): boolean {
 	const parsed = parseCodeModeSelfCompaction(toolName, args);
 	return parsed.kind === "handoff" && validateSelfCompactionNote(parsed.note).ok;
 }
-
 export function batchSelfCompactionNote(assistantMessage: AssistantMessage): string | undefined {
 	for (const call of batchSelfCompactCalls(assistantMessage)) {
 		const args = call.arguments;

@@ -546,6 +546,7 @@ export type ResourceProfileSettings = Partial<Record<ResourceProfileKind, Resour
 export interface ResourceProfileLookupOptions {
 	includeDiscovered?: boolean;
 	discoveredDefinitions?: Record<string, ResourceProfileSettings>;
+	ignoreProject?: boolean;
 }
 export type DisabledResourcesSettings = Partial<Record<ResourceProfileKind, string[]>>;
 export interface ToolRepairSettings {

@@ -443,7 +443,7 @@ const cleanText = (s: string, max = RECOVERY_FIELD_MAX) =>
 	capText(collapseCtrl(redactKnownSecrets(sanitizeDeliveryErrorText(stripInvisible(s)))), max);
 
 export function sanitizeDeliveryFailureText(error: unknown): string {
-	return redactKnownSecrets(sanitizeDeliveryErrorText(stripInvisible(causeHeadline(error))));
+	return cleanText(causeHeadline(error), 500);
 }
 
 export function projectPreparedPackageArtifact(prepared: {
@@ -458,6 +458,25 @@ export function projectPreparedPackageArtifact(prepared: {
 		version: cleanText(prepared.version),
 		...(registry ? { registry: capText(collapseCtrl(registry)) } : {}),
 		integrity: cleanText(prepared.integrity),
+	};
+}
+
+export function preparePreparedPackageArtifact(prepared: {
+	readonly packageName: string;
+	readonly version: string;
+	readonly registry?: string;
+	readonly integrity: string;
+}): {
+	readonly display: { packageName: string; version: string; registry?: string; integrity: string };
+	readonly expectedIntegrity: string;
+} {
+	const expectedIntegrity = typeof prepared.integrity === "string" ? prepared.integrity.trim() : "";
+	if (!expectedIntegrity || /[\r\n\t\v\f\u0085\u2028\u2029\p{Cc}\p{Cf}\p{Cs}]/u.test(expectedIntegrity)) {
+		throw new Error("package_integrity_unavailable");
+	}
+	return {
+		display: projectPreparedPackageArtifact(prepared),
+		expectedIntegrity,
 	};
 }
 
@@ -657,7 +676,10 @@ export function provePublishReceipt(input: {
 	if (!input.observation) return { state: "failed", error: "publish_proof_unavailable", ...failDetail };
 	if (input.observation.publicationId !== input.reportedId)
 		return { state: "failed", error: "publish_id_mismatch", ...failDetail };
-	if (input.expectedIntegrity && input.observation.integrity !== input.expectedIntegrity)
+	if (
+		input.expectedIntegrity !== undefined &&
+		(!input.expectedIntegrity.trim() || input.observation.integrity !== input.expectedIntegrity)
+	)
 		return { state: "failed", error: "publish_integrity_mismatch", ...failDetail };
 	const obsReg = input.observation.registry ? formatDeliveryReceiptRegistry(input.observation.registry) : "";
 	return {

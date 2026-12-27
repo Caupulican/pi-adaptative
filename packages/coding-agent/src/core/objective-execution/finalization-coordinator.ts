@@ -1,13 +1,16 @@
-import { sanitizeDeliveryErrorText } from "../../kernel/delivery-intent.ts";
 import type { GoalOwnerCorrection } from "../goals/goal-correction-contract.ts";
-import { redactKnownSecrets } from "../security/secret-text.ts";
 import { SystemOneDisabledError } from "../system-one/access.ts";
 import {
 	TerminalCompletionConflictError,
 	type TerminalCompletionProof,
 	TerminalHookRejectedError,
 } from "../system-one/completion-proof.ts";
-import type { DeliveryBundle, DeliveryTerminalStatus, SideEffectReceipt } from "./delivery-bundle.ts";
+import {
+	type DeliveryBundle,
+	type DeliveryTerminalStatus,
+	type SideEffectReceipt,
+	sanitizeDeliveryFailureText,
+} from "./delivery-bundle.ts";
 import { deliveryReceiptFailed } from "./delivery-coordinator.ts";
 import { formatDeliveryReceiptEndpoint, formatDeliveryReceiptRegistry } from "./delivery-intent.ts";
 import { judgeTransition, type TransitionCertificate, type TransitionCertifier } from "./transition-judgment.ts";
@@ -29,7 +32,7 @@ function sanitizeReceiptForReview<T extends { readonly endpoint?: string; readon
 	if (receipt.state === "failed") {
 		return {
 			...receipt,
-			error: redactKnownSecrets(sanitizeDeliveryErrorText(receipt.error)),
+			error: sanitizeDeliveryFailureText(receipt.error),
 			...(detail !== undefined ? { detail } : {}),
 		};
 	}
@@ -38,7 +41,7 @@ function sanitizeReceiptForReview<T extends { readonly endpoint?: string; readon
 
 function sanitizeErrorOnlyReceipt<T>(receipt: SideEffectReceipt<T> | undefined): SideEffectReceipt<T> | undefined {
 	if (receipt?.state !== "failed") return receipt;
-	return { ...receipt, error: redactKnownSecrets(sanitizeDeliveryErrorText(receipt.error)) };
+	return { ...receipt, error: sanitizeDeliveryFailureText(receipt.error) };
 }
 
 function sanitizeDeliveryBundleForReview(bundle: DeliveryBundle): DeliveryBundle {

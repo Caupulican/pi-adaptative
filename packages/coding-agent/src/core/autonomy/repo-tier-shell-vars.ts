@@ -24,12 +24,19 @@ const SIMPLE_ANSI_C: Record<string, string> = {
 
 export const UNRESOLVED_SHELL_VALUE = "$?";
 export const UNKNOWN_CWD = "\0__unknown_cwd__";
+export const MAX_UNKNOWN_CANDIDATES = 8;
+export const ARITH_PURE_INT_RE = /^\s*(?:[+-]?\d+)?\s*$/;
 
 export type ShellVarExport = boolean | "unknown";
 export type ShellVarBinding =
 	| { readonly kind: "set"; readonly value: string; readonly exported: ShellVarExport }
 	| { readonly kind: "unset"; readonly exported: ShellVarExport }
-	| { readonly kind: "unknown"; readonly exported: ShellVarExport; readonly numeric?: true };
+	| {
+			readonly kind: "unknown";
+			readonly exported: ShellVarExport;
+			readonly numeric?: true;
+			readonly candidates?: readonly string[];
+	  };
 export type ShellVarMap = Map<string, ShellVarBinding>;
 export type ReadonlyShellVarMap = ReadonlyMap<string, ShellVarBinding>;
 export interface ExpandedPosixWord {
@@ -79,8 +86,67 @@ export const setBinding = (value: string, exported: ShellVarExport = "unknown"):
 	exported,
 });
 export const unsetBinding = (exported: ShellVarExport = false): ShellVarBinding => ({ kind: "unset", exported });
-export const unknownBinding = (exported: ShellVarExport = "unknown", numeric = false): ShellVarBinding =>
-	numeric ? { kind: "unknown", exported, numeric: true } : { kind: "unknown", exported };
+export const unknownBinding = (
+	exported: ShellVarExport = "unknown",
+	numeric = false,
+	candidates?: readonly string[],
+): ShellVarBinding =>
+	numeric
+		? { kind: "unknown", exported, numeric: true }
+		: candidates?.length
+			? { kind: "unknown", exported, candidates }
+			: { kind: "unknown", exported };
+
+export const isNumericBinding = (x: ShellVarBinding | undefined): boolean =>
+	x?.kind === "unset" ||
+	(x?.kind === "set" && ARITH_PURE_INT_RE.test(x.value)) ||
+	(x?.kind === "unknown" && x.numeric === true);
+
+export function collectBindingCandidates(...bindings: readonly (ShellVarBinding | undefined)[]): string[] | undefined {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	const add = (v: string) => {
+		if (!ARITH_PURE_INT_RE.test(v) && !seen.has(v) && out.length < MAX_UNKNOWN_CANDIDATES) {
+			seen.add(v);
+			out.push(v);
+		}
+	};
+	for (const b of bindings) {
+		if (b?.kind === "set") add(b.value);
+		else if (b?.kind === "unknown" && b.candidates) for (const c of b.candidates) add(c);
+	}
+	return out.length > 0 ? out : undefined;
+}
+
+export function shellVarBindingsEqual(a: ShellVarBinding | undefined, b: ShellVarBinding | undefined): boolean {
+	if (!a || !b || a.kind !== b.kind || a.exported !== b.exported) return false;
+	if (a.kind === "set" && b.kind === "set") return a.value === b.value;
+	if (a.kind === "unknown" && b.kind === "unknown") {
+		if (a.numeric !== b.numeric) return false;
+		const [ac, bc] = [a.candidates, b.candidates];
+		return (ac?.length ?? 0) === (bc?.length ?? 0) && (!ac || ac.every((c, i) => c === bc![i]));
+	}
+	return true;
+}
+
+export function hasUnquotedGlob(w: ShellToken): boolean {
+	const src = w.raw ?? w.value;
+	let [quote, inDS] = ["" as "" | "'" | '"', false];
+	for (let i = 0; i < src.length; i++) {
+		const ch = src[i]!;
+		if (quote === "'") {
+			if (inDS && ch === "\\" && i + 1 < src.length) i++;
+			else if (ch === "'") [quote, inDS] = ["", false];
+		} else if (quote === '"') {
+			if (ch === "\\" && i + 1 < src.length) i++;
+			else if (ch === '"') quote = "";
+		} else if (ch === "\\" && i + 1 < src.length) i++;
+		else if (ch === "'" || ch === '"') quote = ch;
+		else if (ch === "$" && src[i + 1] === "'") [quote, inDS, i] = ["'", true, i + 1];
+		else if (/[*?[\]{$`]/.test(ch) || (i === 0 && ch === "~")) return true;
+	}
+	return false;
+}
 
 export function resolveNamerefTarget(
 	namerefs: ReadonlyMap<string, string | "unknown"> | undefined,
@@ -104,8 +170,9 @@ export function resolveNamerefTarget(
 }
 
 export function poisonVarMap(vars: ShellVarMap, touched?: Set<string>): void {
-	for (const k of vars.keys()) {
-		vars.set(k, unknownBinding("unknown"));
+	for (const [k, v] of vars) {
+		if (k === "*") continue;
+		vars.set(k, unknownBinding("unknown", false, collectBindingCandidates(v)));
 		touched?.add(k);
 	}
 	vars.set("*", unknownBinding("unknown"));
@@ -125,10 +192,6 @@ export function lookupShellVarBinding(
 
 export function mergeShellVarMaps(a: ReadonlyShellVarMap, b: ReadonlyShellVarMap, touched?: Set<string>): ShellVarMap {
 	const out: ShellVarMap = new Map();
-	const isNum = (x: ShellVarBinding | undefined) =>
-		x?.kind === "unset" ||
-		(x?.kind === "set" && /^-?\d+$/.test(x.value)) ||
-		(x?.kind === "unknown" && x.numeric === true);
 	for (const k of new Set([...a.keys(), ...b.keys()])) {
 		if (k === "*") {
 			out.set("*", unknownBinding("unknown"));
@@ -142,7 +205,8 @@ export function mergeShellVarMaps(a: ReadonlyShellVarMap, b: ReadonlyShellVarMap
 		if (av?.kind === "set" && bv?.kind === "set" && av.value === bv.value) out.set(k, setBinding(av.value, exp));
 		else if (av?.kind === "unset" && bv?.kind === "unset") out.set(k, unsetBinding(exp));
 		else {
-			out.set(k, unknownBinding(exp, isNum(av) && isNum(bv)));
+			const num = isNumericBinding(av) && isNumericBinding(bv);
+			out.set(k, unknownBinding(exp, num, num ? undefined : collectBindingCandidates(av, bv)));
 			touched?.add(k);
 		}
 	}
@@ -300,8 +364,8 @@ export function textMaySplitInDouble(src: string, depth = 0): boolean {
 
 export function paramBodyMaySplitInDouble(body: string, depth = 0): boolean {
 	if (depth > 4 || /^[ \t\n|]/u.test(body)) return true;
-	const isLen = body[0] === "#";
-	const isBang = !isLen && body[0] === "!";
+	const isLen = body[0] === "#" && body.length > 1 && !/^(?::[+\-=?]|[+=]|[-?][\s\S])/u.test(body.slice(1));
+	const isBang = !isLen && body[0] === "!" && body.length > 1;
 	const rest = isLen || isBang ? body.slice(1) : body;
 	let [pos, isArrayAt, isArrayStar, isSpecialAt] = [0, false, false, false];
 	const nm = /^[A-Za-z_][A-Za-z0-9_]*/u.exec(rest);
@@ -322,10 +386,13 @@ export function paramBodyMaySplitInDouble(body: string, depth = 0): boolean {
 				pos++;
 			}
 		}
-	} else if (rest[0] === "@") [isSpecialAt, pos] = [true, 1];
-	else if (isLen && rest === "") return false;
-	else if (rest.length > 0 && /[*#?$!0-9-]/.test(rest[0]!)) pos = 1;
-	else if (isBang) return true;
+	} else if (isBang) return true;
+	else if (rest[0] === "@") [isSpecialAt, pos] = [true, 1];
+	else {
+		const digits = /^[0-9]+/u.exec(rest);
+		if (digits) pos = digits[0].length;
+		else if (rest.length > 0 && /[*#?$!-]/.test(rest[0]!)) pos = 1;
+	}
 	if (!isLen && (isSpecialAt || isArrayAt)) return true;
 	const opMatch = /^(?:[+\-=?]|:[+\-=?])([\s\S]*)$/u.exec(rest.slice(pos));
 	return opMatch ? textMaySplitInDouble(opMatch[1]!, depth + 1) : false;
@@ -810,7 +877,7 @@ export function buildCommandEnvVars(
 			if (k === "*") cmdVars.set("*", unknownBinding("unknown"));
 			else if (b.kind === "set" && b.exported === true) cmdVars.set(k, setBinding(b.value, true));
 			else if (b.kind === "unset" || b.exported === false) cmdVars.set(k, unsetBinding(false));
-			else cmdVars.set(k, unknownBinding("unknown"));
+			else cmdVars.set(k, unknownBinding("unknown", false, collectBindingCandidates(b)));
 		}
 	}
 	if (prefix.length === 0) return cmdVars;
@@ -839,12 +906,15 @@ export function buildCommandEnvVars(
 		);
 		const nextVal = cmdVars.get(p.name);
 		if (ref.poisonAll) poisonVarMap(readVars);
-		else if (ref.isRef) readVars.set(ref.target, unknownBinding("unknown"));
+		else if (ref.isRef) {
+			const prevRef = readVars.get(ref.target);
+			readVars.set(ref.target, unknownBinding("unknown", false, collectBindingCandidates(prevRef)));
+		}
 		readVars.set(
 			p.name,
 			prevRead?.kind === "set" && nextVal?.kind === "set" && prevRead.value === nextVal.value
 				? prevRead
-				: unknownBinding("unknown"),
+				: unknownBinding("unknown", false, collectBindingCandidates(prevRead, nextVal)),
 		);
 	}
 	return cmdVars;

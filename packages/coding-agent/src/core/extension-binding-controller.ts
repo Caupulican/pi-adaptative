@@ -111,8 +111,14 @@ export interface ExtensionBindingControllerDeps {
 	setSessionName(name: string, assertCurrent?: () => void): void;
 	registerMemoryProvider(provider: MemoryProvider, assertCurrent?: () => void): boolean;
 	unregisterMemoryProvider?(provider: MemoryProvider): void;
+	replaceMemoryProvider?(previous: MemoryProvider, next: MemoryProvider, assertCurrent?: () => void): boolean;
 	registerContextMemoryProvider(provider: ContextMemoryProvider, assertCurrent?: () => void): boolean;
 	unregisterContextMemoryProvider?(provider: ContextMemoryProvider): void;
+	replaceContextMemoryProvider?(
+		previous: ContextMemoryProvider,
+		next: ContextMemoryProvider,
+		assertCurrent?: () => void,
+	): boolean;
 	addSpawnedUsage(
 		usage: Usage,
 		opts?: { label?: string; sourceSessionId?: string; reportId?: string },
@@ -368,8 +374,14 @@ export class ExtensionBindingController {
 			for (const oldExt of loaded.displaced) {
 				assertCandidateAdmitted(candidateRunner, loadedExt);
 				retiringDisplaced = true;
-				const priorMem = savedMem.get(oldExt.path) ?? new Set<MemoryProvider>();
-				const priorCtx = savedCtxMem.get(oldExt.path) ?? new Set<ContextMemoryProvider>();
+				const priorMem = new Set([
+					...(savedMem.get(oldExt.path) ?? []),
+					...(runtime.memoryProvidersByOwner?.get(oldExt.disposers) ?? []),
+				]);
+				const priorCtx = new Set([
+					...(savedCtxMem.get(oldExt.path) ?? []),
+					...(runtime.contextMemoryProvidersByOwner?.get(oldExt.disposers) ?? []),
+				]);
 				const candidateMem = runtime.memoryProvidersByOwner?.get(loadedExt.disposers);
 				const candidateCtx = runtime.contextMemoryProvidersByOwner?.get(loadedExt.disposers);
 				const ownedMem = candidateMem ? new Set([...priorMem].filter((p) => !candidateMem.has(p))) : priorMem;
@@ -674,12 +686,20 @@ export class ExtensionBindingController {
 				unregisterMemoryProvider: (provider) => {
 					this.deps.unregisterMemoryProvider?.(provider);
 				},
+				replaceMemoryProvider: (previous, next) => {
+					assertResourceMutation();
+					return this.deps.replaceMemoryProvider?.(previous, next, assertResourceMutation);
+				},
 				registerContextMemoryProvider: (provider) => {
 					assertResourceMutation();
 					return this.deps.registerContextMemoryProvider(provider, assertResourceMutation);
 				},
 				unregisterContextMemoryProvider: (provider) => {
 					this.deps.unregisterContextMemoryProvider?.(provider);
+				},
+				replaceContextMemoryProvider: (previous, next) => {
+					assertResourceMutation();
+					return this.deps.replaceContextMemoryProvider?.(previous, next, assertResourceMutation);
 				},
 				reportSpawnedUsage: (usage, opts) => {
 					this.deps.addSpawnedUsage(usage, extensionUsageReport(opts));

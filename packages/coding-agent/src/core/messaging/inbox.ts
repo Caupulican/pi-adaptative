@@ -23,13 +23,11 @@ import { isCanonicalIsoTimestamp, isPlainRecord, isSha256Hex } from "../util/val
 export type InboxJson = null | boolean | number | string | InboxJson[] | { [key: string]: InboxJson };
 export type InboxEnvelope = { readonly [key: string]: InboxJson };
 export type InboxOutcome = "delivered" | "failed" | "expired";
-
 interface InboxIdentity {
 	readonly id: string;
 	readonly sender: string;
 	readonly createdAt: string;
 }
-
 export interface InboxEntry extends InboxIdentity {
 	/** Routing and trust facts the sender sealed with the body; opaque to the inbox. */
 	readonly envelope: InboxEnvelope;
@@ -38,18 +36,15 @@ export interface InboxEntry extends InboxIdentity {
 	/** Collections the recipient tried and could not complete. */
 	readonly attempts: number;
 }
-
 export interface InboxReceipt extends InboxIdentity {
 	readonly bodyDigest: string;
 	readonly settledAt: string;
 	readonly outcome: InboxOutcome;
 	readonly reason?: string;
 }
-
 export type InboxFate =
 	| { readonly state: "pending" }
 	| { readonly state: InboxOutcome; readonly settledAt: string; readonly reason?: string };
-
 export interface InboxLimits {
 	/** A pending entry older than this expires. */
 	readonly ttlMs: number;
@@ -64,7 +59,6 @@ export interface InboxLimits {
 	/** Failed collections before an entry settles as failed. */
 	readonly maxAttempts: number;
 }
-
 export const DEFAULT_INBOX_LIMITS: InboxLimits = Object.freeze({
 	ttlMs: 24 * 60 * 60 * 1000,
 	maxPending: 32,
@@ -76,7 +70,6 @@ export const DEFAULT_INBOX_LIMITS: InboxLimits = Object.freeze({
 	maxFiles: 256,
 	maxAttempts: 3,
 });
-
 export interface InboxEnqueueInput {
 	readonly id: string;
 	readonly sender: string;
@@ -84,7 +77,6 @@ export interface InboxEnqueueInput {
 	readonly envelope: InboxEnvelope;
 	readonly body: string;
 }
-
 export type InboxEnqueueResult =
 	| { readonly status: "queued" }
 	/** The same message was enqueued before; `fate` is what became of it. */
@@ -92,7 +84,6 @@ export type InboxEnqueueResult =
 	/** The id was used before for a different body. */
 	| { readonly status: "conflict" }
 	| { readonly status: "full"; readonly reason: string };
-
 export class InboxCorruptError extends Error {
 	readonly path: string;
 	constructor(label: string, path: string, reason: string) {
@@ -101,7 +92,6 @@ export class InboxCorruptError extends Error {
 		this.path = path;
 	}
 }
-
 export interface MessageInboxOptions {
 	readonly dir: string;
 	/** What the inbox is, as its errors name it ("pi-chat inbox"). */
@@ -110,15 +100,12 @@ export interface MessageInboxOptions {
 	/** Epoch milliseconds; the system clock unless a host drives time itself. */
 	readonly now?: () => number;
 }
-
 /** A message that expired before its recipient collected it, kept until the recipient acknowledges it was told. */
 export interface InboxExpiredUnread extends InboxIdentity {
 	readonly expiredAt: string;
 }
-
 /** Sender and message ID identify the same expiry in durable cards and inbox acknowledgements. */
 export const expiredInboxKey = (item: InboxIdentity): string => `${item.sender}\0${item.id}`;
-
 interface InboxState {
 	readonly version: 1;
 	readonly recipient: string;
@@ -127,10 +114,8 @@ interface InboxState {
 	/** Absent in a state written before expiry was told to the recipient. */
 	readonly unreadExpired?: readonly InboxExpiredUnread[];
 }
-
 /** Expired messages remembered for the recipient at once; the oldest is forgotten first. */
 const MAX_UNREAD_EXPIRED = 64;
-
 const ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const IDENTITY_MAX_CHARS = 256;
 const REASON_MAX_CHARS = 512;
@@ -139,17 +124,14 @@ const MAX_DIRECTORY_ENTRIES = 4096;
 const FILE_SUFFIX = ".json";
 /** The latest time an ISO string can name, the longest one a timestamp reads as. */
 const LONGEST_TIME = new Date(8.64e15).toISOString();
-
 /** Wakes, in this process, whoever waits on a recipient file; keyed by its path. */
 const inboxChanges = new KeyedSignal();
 /** One directory watcher per inbox directory in this process, shared by its subscribers. */
 const directoryWatchers = new Map<string, { watcher: FSWatcher | null; references: number }>();
-
 /** What a recipient file holds, as it is written and as its reader bounds it (`MAX_FILE_BYTES`). */
 function fileText(state: InboxState): string {
 	return `${JSON.stringify(state)}\n`;
 }
-
 /**
  * The most one held entry can add to its file when it settles, whichever way: its receipt with the longest reason and the
  * record of its expiry, every character of them written as long as JSON writes one (six bytes, `\u0000`), and one more
@@ -163,7 +145,6 @@ function settleReserveBytes(limits: InboxLimits): number {
 	const added = `${JSON.stringify({ ...receipt, reason: longest(REASON_MAX_CHARS) })},${JSON.stringify(expired)},`;
 	return Buffer.byteLength(added, "utf8") + String(limits.maxAttempts).length;
 }
-
 function identityText(value: unknown, label: string): string {
 	if (
 		typeof value !== "string" ||
@@ -175,7 +156,6 @@ function identityText(value: unknown, label: string): string {
 	}
 	return value;
 }
-
 function messageId(value: unknown): string {
 	if (typeof value !== "string" || !ID_PATTERN.test(value)) throw new TypeError("Inbox message id is invalid.");
 	return value;

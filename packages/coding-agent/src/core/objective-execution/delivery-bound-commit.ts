@@ -1,18 +1,6 @@
 /** Bound scratch-admin-dir commit, atomic ref publication, and locked real-index sync. */
 import { randomBytes } from "node:crypto";
-import {
-	chmodSync,
-	closeSync,
-	constants,
-	fstatSync,
-	lstatSync,
-	mkdirSync,
-	openSync,
-	realpathSync,
-	type Stats,
-	statSync,
-	writeFileSync,
-} from "node:fs";
+import { lstatSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { sanitizeDeliveryErrorText } from "../../kernel/delivery-intent.ts";
 import { resolveAnchoredRealpathSync } from "../../kernel/path-scope.ts";
@@ -29,20 +17,26 @@ import {
 } from "./delivery-bundle.ts";
 import {
 	acquireOwnedLockSync,
+	anchorConfiguredHooksPath,
 	appendWorktreeHeadReflogSync,
 	assertRegularIndexFileSync,
+	captureBoundHooksSnapSync,
+	captureHooksDirIdentitySync,
 	copyRegularFileToPathSync,
 	type FileIdentity,
 	hasExpectedLockBytesSync,
+	inspectExecutableHookSync,
 	installOwnedLockSync,
 	isOwnedLockPathSync,
 	matchesDirIdentitySync,
 	type OwnedLockHandle,
+	type PinnedHooksDirIdentity,
 	prepareWorktreeHeadReflogLine,
 	readHeadLineSync,
 	releaseOwnedLockSync,
 	replaceLockFromFileSync,
-	sha256FdSync,
+	sha256HookFileSync,
+	writeHookShimSync,
 	writeOwnedLockBytesSync,
 } from "./delivery-lock-reflog.ts";
 
@@ -313,108 +307,6 @@ function assertSupportedRefStorage(configNullStdout: string): void {
 	if (value !== undefined && value.toLowerCase() !== "files") throw new Error("unsupported_ref_storage");
 }
 
-function isAbsentFsError(error: unknown): boolean {
-	const code = (error as NodeJS.ErrnoException)?.code;
-	return code === "ENOENT" || code === "ENOTDIR";
-}
-
-function statResolvedSync(path: string): Stats | undefined {
-	let lst: Stats;
-	try {
-		lst = lstatSync(path);
-	} catch (error) {
-		if (isAbsentFsError(error)) return undefined;
-		throw new Error("hook_resolution_unsafe", { cause: error });
-	}
-	if (!lst.isSymbolicLink()) return lst;
-	try {
-		return statSync(path);
-	} catch (error) {
-		throw new Error("hook_resolution_unsafe", { cause: error });
-	}
-}
-
-function resolveActiveHooksDirSync(realHooksDir: string | undefined): string | undefined {
-	if (!realHooksDir) return undefined;
-	return statResolvedSync(realHooksDir)?.isDirectory() ? realHooksDir : undefined;
-}
-
-function inspectExecutableHookSync(
-	realHooksDir: string | undefined,
-	hookName: string,
-): { readonly hookPath: string; readonly mode: number } | undefined {
-	const activeDir = resolveActiveHooksDirSync(realHooksDir);
-	if (!activeDir) return undefined;
-	const hookPath = join(activeDir, hookName);
-	const st = statResolvedSync(hookPath);
-	if (!st) return undefined;
-	if (!st.isFile()) throw new Error("hook_resolution_unsafe");
-	return process.platform === "win32" || (st.mode & 0o111) !== 0 ? { hookPath, mode: st.mode } : undefined;
-}
-
-function hasExecutableHookSync(realHooksDir: string | undefined, hookName: string): boolean {
-	return inspectExecutableHookSync(realHooksDir, hookName) !== undefined;
-}
-
-function sha256HookFileSync(hookPath: string): {
-	readonly resolvedPath: string;
-	readonly dev: bigint;
-	readonly ino: bigint;
-	readonly sha256: string;
-} {
-	let fd: number | undefined;
-	try {
-		const resolvedPath = realpathSync(hookPath);
-		fd = openSync(resolvedPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-		const fst = fstatSync(fd, { bigint: true });
-		if (!fst.isFile()) throw new Error("hook_resolution_unsafe");
-		return { resolvedPath, dev: fst.dev, ino: fst.ino, sha256: sha256FdSync(fd) };
-	} catch (error) {
-		if (error instanceof Error && error.message === "hook_resolution_unsafe") throw error;
-		throw new Error("hook_resolution_unsafe", { cause: error });
-	} finally {
-		if (fd !== undefined) closeSync(fd);
-	}
-}
-
-function writeHookShimSync(dir: string, hookName: string, targetPath: string): void {
-	const shimPath = join(dir, hookName);
-	const execTarget = process.platform === "win32" ? targetPath.replace(/\\/g, "/") : targetPath;
-	writeFileSync(shimPath, `#!/bin/sh\nexec '${execTarget.replace(/'/g, "'\\''")}' "$@"\n`, "utf8");
-	if (process.platform !== "win32") chmodSync(shimPath, 0o755);
-}
-
-interface PinnedHooksDirIdentity {
-	readonly resolvedPath: string;
-	readonly dev: bigint;
-	readonly ino: bigint;
-}
-
-function captureHooksDirIdentitySync(realHooksDir: string | undefined): PinnedHooksDirIdentity | undefined {
-	const activeDir = resolveActiveHooksDirSync(realHooksDir);
-	if (!activeDir) return undefined;
-	try {
-		const resolvedPath = realpathSync(activeDir);
-		const st = statSync(resolvedPath, { bigint: true });
-		if (!st.isDirectory()) return undefined;
-		return { resolvedPath, dev: st.dev, ino: st.ino };
-	} catch (error) {
-		throw new Error("hook_resolution_unsafe", { cause: error });
-	}
-}
-
-function captureBoundHooksSnapSync(realHooksDir: string | undefined): string {
-	const dirId = captureHooksDirIdentitySync(realHooksDir);
-	const dirSnap = dirId ? `dir:${dirId.resolvedPath}:${dirId.dev}:${dirId.ino}` : "dir:absent";
-	const hooksSnap = BOUND_HOOK_NAMES.map((hookName) => {
-		const info = inspectExecutableHookSync(realHooksDir, hookName);
-		if (!info) return `${hookName}:absent`;
-		const { resolvedPath, dev, ino, sha256 } = sha256HookFileSync(info.hookPath);
-		return `${hookName}:${resolvedPath}:${dev}:${ino}:${info.mode}:${sha256}`;
-	}).join("\0");
-	return `${dirSnap}\0${hooksSnap}`;
-}
-
 function captureCommitEnvSnap(): string {
 	const keys = new Set<string>(["GNUPGHOME"]);
 	for (const key of Object.keys(process.env)) {
@@ -677,12 +569,12 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 		signal,
 	});
 	git.throwIfAbnormal(hooksCfg);
-	let realHooksDir: string | undefined;
+	let configuredHooksPath: string | undefined;
 	if (hooksCfg.code === 0) {
 		const configured = hooksCfg.stdout.replace(/\0$/u, "");
-		realHooksDir = configured ? resolve(deliveryRoot, configured) : undefined;
+		configuredHooksPath = configured ? anchorConfiguredHooksPath(deliveryRoot, configured) : undefined;
 	} else if (hooksCfg.code === 1) {
-		realHooksDir = join(commonDir, "hooks");
+		configuredHooksPath = join(commonDir, "hooks");
 	} else {
 		throw new Error(formatIndexGitError(hooksCfg.stderr || hooksCfg.stdout));
 	}
@@ -705,14 +597,14 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 	assertApprovalBinding?.();
 	assertCommitConfigAndEnvSync(deliveryRoot, realCfg, initialEnvSnap, candidateChanged);
 	mkdirSync(scratchHooksDir);
-	const initialHooksDirId = captureHooksDirIdentitySync(realHooksDir);
+	const initialHooksDirId = captureHooksDirIdentitySync(configuredHooksPath);
 	const initialDirSnap = initialHooksDirId
 		? `dir:${initialHooksDirId.resolvedPath}:${initialHooksDirId.dev}:${initialHooksDirId.ino}`
 		: "dir:absent";
 	const initialHooksSnap = [
 		initialDirSnap,
 		...BOUND_HOOK_NAMES.map((hookName) => {
-			const info = inspectExecutableHookSync(realHooksDir, hookName);
+			const info = inspectExecutableHookSync(initialHooksDirId, hookName);
 			if (!info) return `${hookName}:absent`;
 			const { resolvedPath, dev, ino, sha256 } = sha256HookFileSync(info.hookPath);
 			if (hookName === "reference-transaction") {
@@ -732,7 +624,7 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 			return `${hookName}:${resolvedPath}:${dev}:${ino}:${info.mode}:${sha256}`;
 		}),
 	].join("\0");
-	if (captureBoundHooksSnapSync(realHooksDir) !== initialHooksSnap) {
+	if (captureBoundHooksSnapSync(configuredHooksPath, BOUND_HOOK_NAMES) !== initialHooksSnap) {
 		throw candidateChanged("commit_hooks_changed");
 	}
 	await git.text(
@@ -870,7 +762,7 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 				assertReadyToWrite(signal, undefined, assertAuthority);
 				assertApprovalBinding?.();
 				assertCommitConfigAndEnvSync(deliveryRoot, realCfg, initialEnvSnap, candidateChanged);
-				if (captureBoundHooksSnapSync(realHooksDir) !== initialHooksSnap) {
+				if (captureBoundHooksSnapSync(configuredHooksPath, BOUND_HOOK_NAMES) !== initialHooksSnap) {
 					throw candidateChanged("commit_hooks_changed");
 				}
 				if (!hasExpectedLockBytesSync(headLock)) {
@@ -923,7 +815,9 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 					const pubRes = await git.exec(
 						deliveryRoot,
 						[
-							...(realHooksDir !== undefined ? ["-c", `core.hooksPath=${realHooksDir}`] : []),
+							...(configuredHooksPath !== undefined
+								? ["-c", `core.hooksPath=${initialHooksDirId?.resolvedPath ?? configuredHooksPath}`]
+								: []),
 							"update-ref",
 							"--no-deref",
 							"-m",
@@ -989,9 +883,9 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 				headRefTransitionConfirmed = true;
 			} else {
 				const verifyAdmittedRefTxSync = () => {
-					if (!admittedRefTx || realHooksDir === undefined) return false;
+					if (!admittedRefTx || configuredHooksPath === undefined) return false;
 					try {
-						const liveDirId = captureHooksDirIdentitySync(realHooksDir);
+						const liveDirId = captureHooksDirIdentitySync(configuredHooksPath);
 						if (
 							!liveDirId ||
 							liveDirId.resolvedPath !== admittedRefTx.dirId.resolvedPath ||
@@ -1000,7 +894,7 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 						) {
 							return false;
 						}
-						const info = inspectExecutableHookSync(realHooksDir, "reference-transaction");
+						const info = inspectExecutableHookSync(liveDirId, "reference-transaction");
 						if (!info || info.hookPath !== admittedRefTx.hookPath || info.mode !== admittedRefTx.mode)
 							return false;
 						const live = sha256HookFileSync(info.hookPath);
@@ -1031,7 +925,7 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 						deliveryRoot,
 						[
 							"-c",
-							`core.hooksPath=${realHooksDir!}`,
+							`core.hooksPath=${admittedRefTx!.dirId.resolvedPath}`,
 							"hook",
 							"run",
 							...(ignoreMissing ? ["--ignore-missing"] : []),
@@ -1053,7 +947,7 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 						// Best-effort abort notification.
 					}
 				};
-				if (initialHasRefTxHook && realHooksDir !== undefined) {
+				if (initialHasRefTxHook && configuredHooksPath !== undefined) {
 					assertHeadAndLocksSync(approvedParent);
 					let prepErr: unknown;
 					try {
@@ -1175,12 +1069,13 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 	} finally {
 		releaseOwnedLockSync(indexLock);
 	}
-	if (realHooksDir !== undefined && !signal?.aborted) {
+	if (configuredHooksPath !== undefined && !signal?.aborted) {
 		try {
-			if (hasExecutableHookSync(realHooksDir, "post-commit")) {
+			const postDirId = captureHooksDirIdentitySync(configuredHooksPath);
+			if (postDirId && inspectExecutableHookSync(postDirId, "post-commit")) {
 				await git.exec(
 					deliveryRoot,
-					["-c", `core.hooksPath=${realHooksDir}`, "hook", "run", "--ignore-missing", "post-commit"],
+					["-c", `core.hooksPath=${postDirId.resolvedPath}`, "hook", "run", "--ignore-missing", "post-commit"],
 					{ signal: AbortSignal.timeout(POST_COMMIT_TIMEOUT_MS) },
 				);
 			}

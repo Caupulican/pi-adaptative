@@ -374,8 +374,8 @@ function citedEvidenceIds(state: AccountContext["state"]): string[] {
 const PATH_CHAR = /[A-Za-z0-9_./\\-]/;
 const QUOTED_RELATIVE_PATH = /"((?:\.\.?\/)+[^"\r\n]+)"|'((?:\.\.?\/)+[^'\r\n]+)'|`((?:\.\.?\/)+[^`\r\n]+)`/g;
 const UNQUOTED_RELATIVE_PREFIX = /(?:\.\.?\/)+/g;
-const UNQUOTED_PATH_TOKEN = /^[^\s"'`<>()[\]{},;:]+/;
-const HORIZONTAL_WS = /^[^\S\r\n\u2028\u2029]+/;
+const UNQUOTED_PATH_TOKEN = /[^\s"'`<>()[\]{},;:]+/y;
+const HORIZONTAL_WS = /[^\S\r\n\u2028\u2029]+/y;
 const TRAILING_SENTENCE_PUNCT = /[.,;:!?]+$/;
 const HAS_FILE_EXTENSION = /\.[A-Za-z][A-Za-z0-9]{0,9}$/;
 const CLAUSE_PREDICATE_VERBS = new Set(
@@ -485,10 +485,13 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 			else if (existing !== normalized) suffixOwners.set(suffix, null);
 		}
 	}
+	const matchAt = (re: RegExp, pos: number): RegExpExecArray | null => {
+		re.lastIndex = pos;
+		return re.exec(target);
+	};
 	const findExtEndBeforeSuppressionVerb = (
 		start: number,
 		cursor: number,
-		maxTokens: number,
 		requireClausePredicate = false,
 	): number | undefined => {
 		let pos = cursor;
@@ -496,11 +499,11 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 		let prevKnownExact = false;
 		let provisionalEnd: number | undefined;
 		let provisionalExact = false;
-		for (let k = 0; k < maxTokens; k++) {
-			const wsMatch = HORIZONTAL_WS.exec(target.slice(pos));
+		while (true) {
+			const wsMatch = matchAt(HORIZONTAL_WS, pos);
 			if (!wsMatch) return provisionalEnd;
 			const tokStart = pos + wsMatch[0].length;
-			const tokMatch = UNQUOTED_PATH_TOKEN.exec(target.slice(tokStart));
+			const tokMatch = matchAt(UNQUOTED_PATH_TOKEN, tokStart);
 			if (!tokMatch) return provisionalEnd;
 			const raw = tokMatch[0];
 			if (raw.startsWith("./") || raw.startsWith("../")) return provisionalEnd;
@@ -524,7 +527,6 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 			prevKnownExact = exact;
 			pos = tokStart + raw.length;
 		}
-		return provisionalEnd;
 	};
 	const candidates: Array<{ start: number; end: number; normalized: string | null }> = [];
 	const quotedSpans: Array<{ start: number; end: number }> = [];
@@ -545,7 +547,7 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 		if (start < minUnquotedStart) continue;
 		if (quotedSpans.some((span) => start >= span.start && start < span.end)) continue;
 		if (start > 0 && PATH_CHAR.test(target[start - 1]!)) continue;
-		const initialMatch = UNQUOTED_PATH_TOKEN.exec(target.slice(start));
+		const initialMatch = matchAt(UNQUOTED_PATH_TOKEN, start);
 		if (!initialMatch) continue;
 		const initialRaw = initialMatch[0];
 		const initialTrimmed = initialRaw.replace(TRAILING_SENTENCE_PUNCT, "");
@@ -557,11 +559,11 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 			let sawVerb = false;
 			let sawNonVerbAfterVerb = false;
 			let sawExt = HAS_FILE_EXTENSION.test(initialTrimmed);
-			for (let count = 0; count < 7; count++) {
-				const wsMatch = HORIZONTAL_WS.exec(target.slice(cursor));
+			while (true) {
+				const wsMatch = matchAt(HORIZONTAL_WS, cursor);
 				if (!wsMatch) break;
 				const nextStart = cursor + wsMatch[0].length;
-				const nextMatch = UNQUOTED_PATH_TOKEN.exec(target.slice(nextStart));
+				const nextMatch = matchAt(UNQUOTED_PATH_TOKEN, nextStart);
 				if (!nextMatch) break;
 				const nextRaw = nextMatch[0];
 				if (nextRaw.startsWith("./") || nextRaw.startsWith("../")) break;
@@ -573,7 +575,7 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 						if (pendingEnd !== undefined && (!sawVerb || sawNonVerbAfterVerb)) {
 							end = pendingEnd;
 						}
-						if (count < 6 && nextTrimmed.length === nextRaw.length) {
+						if (nextTrimmed.length === nextRaw.length) {
 							if (CLAUSE_PREDICATE_VERBS.has(nextLower)) {
 								const prefixMention = target.slice(start, end);
 								const lastTok = (prefixMention.split(/[^\S\r\n\u2028\u2029]+/).at(-1) ?? "")
@@ -584,12 +586,7 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 									lastTok.length > 0 && (HAS_FILE_EXTENSION.test(lastTok) || suffixOwners.has(lastTok));
 								const lookaheadEnd = knownPrefix
 									? undefined
-									: findExtEndBeforeSuppressionVerb(
-											start,
-											nextStart + nextRaw.length,
-											6 - count,
-											requireClausePredicate,
-										);
+									: findExtEndBeforeSuppressionVerb(start, nextStart + nextRaw.length, requireClausePredicate);
 								if (lookaheadEnd !== undefined) end = lookaheadEnd;
 								break;
 							}
@@ -601,7 +598,6 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 					}
 					break;
 				}
-				if (count === 6) break;
 				const tokEnd = nextStart + nextTrimmed.length;
 				if (HAS_FILE_EXTENSION.test(nextTrimmed) && !sawVerb && !sawExt) {
 					end = tokEnd;

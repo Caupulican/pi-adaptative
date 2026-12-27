@@ -339,8 +339,8 @@ export function getDirectoryResourceProfileInfo(
 		path: join(directoryProfilesDir(resolvePath(agentDir)), hash, "settings.json"),
 	};
 }
-const GLOB_MAGIC_RE = /[*?[\]{}()!+@]/;
-const escapeGlobLiteral = (value: string): string => value.replace(/[?*()[\]\\{}!+@]/g, "\\$&");
+const GLOB_MAGIC_RE = /^[!#]|[*?[\]{}]|[+@!]\(/;
+const escapeGlobLiteral = (value: string): string => value.replace(/[?*()[\]\\{}]/g, "\\$&").replace(/^[!#]/, "\\$&");
 function isExistingEntry(filePath: string): boolean {
 	try {
 		lstatSync(filePath);
@@ -349,47 +349,71 @@ function isExistingEntry(filePath: string): boolean {
 		return false;
 	}
 }
+function normalizeBaseDirs(baseDir: string | readonly string[]): string[] {
+	return (typeof baseDir === "string" ? [baseDir] : baseDir).filter((dir) => dir.length > 0);
+}
 function isPathLikeResource(resourcePath: string, baseDir: string | readonly string[]): boolean {
 	if (resourcePath.includes("/") || resourcePath.includes("\\") || isAbsolute(resourcePath)) return true;
-	return typeof baseDir === "string" ? baseDir.length > 0 : baseDir.some((dir) => dir.length > 0);
+	return normalizeBaseDirs(baseDir).length > 0;
 }
-function canonicalizeGlobPatternPath(pattern: string): string | undefined {
-	if (!isAbsolute(pattern)) return undefined;
-	if (isExistingEntry(pattern)) {
-		const canonical = canonicalizePathWithoutLeafSymlink(pattern);
-		const escaped = escapeGlobLiteral(toPosixPath(canonical));
-		return escaped !== toPosixPath(pattern) ? escaped : undefined;
-	}
-	const match = GLOB_MAGIC_RE.exec(pattern);
-	if (!match) {
-		const canonical = canonicalizeParentPath(pattern);
-		const escaped = escapeGlobLiteral(toPosixPath(canonical));
-		return escaped !== toPosixPath(pattern) ? escaped : undefined;
-	}
-	const prefix = pattern.slice(0, match.index);
-	const sepIndex = Math.max(prefix.lastIndexOf("/"), prefix.lastIndexOf("\\"));
-	if (sepIndex < 0) return undefined;
-	const dirPrefix = sepIndex === 0 ? pattern.slice(0, 1) : pattern.slice(0, sepIndex);
-	const suffix = pattern.slice(sepIndex + 1);
-	const directCanon = canonicalizePath(dirPrefix);
-	const canonicalDir = directCanon !== dirPrefix ? directCanon : canonicalizeParentPath(dirPrefix);
+function canonicalizeGlobPrefix(dirPrefix: string, suffix: string, baseDir?: string): string | undefined {
+	const resolvedDir = baseDir ? resolvePath(dirPrefix, baseDir) : dirPrefix;
+	const directCanon = canonicalizePath(resolvedDir);
+	const canonicalDir = directCanon !== resolvedDir ? directCanon : canonicalizeParentPath(resolvedDir);
+	const escapedDir = escapeGlobLiteral(toPosixPath(canonicalDir));
 	const dirPrefixPosix = toPosixPath(dirPrefix);
-	const canonicalDirPosix = toPosixPath(canonicalDir);
-	const escapedDir = escapeGlobLiteral(canonicalDirPosix);
-	if (canonicalDirPosix === dirPrefixPosix && escapedDir === dirPrefixPosix) return undefined;
+	if (!baseDir && toPosixPath(canonicalDir) === dirPrefixPosix && escapedDir === dirPrefixPosix) return undefined;
 	return `${escapedDir}${escapedDir.endsWith("/") ? "" : "/"}${toPosixPath(suffix)}`;
 }
-function expandGlobPatternCandidates(pattern: string): string[] {
+function expandGlobPatternCandidates(pattern: string, baseDirs: readonly string[]): string[] {
 	const normalized = toPosixPath(pattern);
-	const canonical = canonicalizeGlobPatternPath(pattern);
-	if (!canonical) return [normalized];
-	return canonical === normalized ? [normalized] : [normalized, canonical];
+	if (pattern.startsWith("!") || pattern.startsWith("#")) return [normalized];
+	const results = [normalized];
+	const add = (value: string | undefined) => {
+		if (value && !results.includes(value)) results.push(value);
+	};
+	const match = GLOB_MAGIC_RE.exec(pattern);
+	if (isAbsolute(pattern)) {
+		if (isExistingEntry(pattern)) add(escapeGlobLiteral(toPosixPath(canonicalizePathWithoutLeafSymlink(pattern))));
+		else if (!match) add(escapeGlobLiteral(toPosixPath(canonicalizeParentPath(pattern))));
+		else {
+			const prefix = pattern.slice(0, match.index);
+			const sepIndex = Math.max(prefix.lastIndexOf("/"), prefix.lastIndexOf("\\"));
+			if (sepIndex >= 0)
+				add(
+					canonicalizeGlobPrefix(
+						sepIndex === 0 ? pattern.slice(0, 1) : pattern.slice(0, sepIndex),
+						pattern.slice(sepIndex + 1),
+					),
+				);
+		}
+		return results;
+	}
+	const hasSep = pattern.includes("/") || pattern.includes("\\");
+	for (const dir of baseDirs) {
+		const resolved = resolvePath(pattern, dir);
+		if (isExistingEntry(resolved)) add(escapeGlobLiteral(toPosixPath(canonicalizePathWithoutLeafSymlink(resolved))));
+		else if (!match) {
+			if (hasSep) add(escapeGlobLiteral(toPosixPath(canonicalizeParentPath(resolved))));
+		} else {
+			const prefix = pattern.slice(0, match.index);
+			const sepIndex = Math.max(prefix.lastIndexOf("/"), prefix.lastIndexOf("\\"));
+			if (sepIndex >= 0) add(canonicalizeGlobPrefix(pattern.slice(0, sepIndex), pattern.slice(sepIndex + 1), dir));
+		}
+	}
+	return results;
 }
-function expandExactPatternCandidates(pattern: string): string[] {
+function expandExactPatternCandidates(pattern: string, baseDirs: readonly string[]): string[] {
 	const normalized = toPosixPath(pattern);
-	if (!isAbsolute(pattern)) return [normalized];
-	const canonicalPosix = toPosixPath(canonicalizePathWithoutLeafSymlink(pattern));
-	return canonicalPosix === normalized ? [normalized] : [normalized, canonicalPosix];
+	const results = [normalized];
+	const add = (value: string) => {
+		if (!results.includes(value)) results.push(value);
+	};
+	if (isAbsolute(pattern)) add(toPosixPath(canonicalizePathWithoutLeafSymlink(pattern)));
+	else if (pattern.includes("/") || pattern.includes("\\")) {
+		for (const dir of baseDirs) add(toPosixPath(canonicalizePathWithoutLeafSymlink(resolvePath(pattern, dir))));
+	}
+	return results;
 }
 function getResourceProfileMatchCandidates(
 	resourcePath: string,
@@ -432,9 +456,10 @@ export function matchesResourceProfilePattern(
 ): boolean {
 	if (patterns.length === 0) return false;
 	const candidates = getResourceProfileMatchCandidates(resourcePath, baseDir);
-	const nocase = process.platform === "win32" && isPathLikeResource(resourcePath, baseDir);
+	const baseDirs = normalizeBaseDirs(baseDir);
+	const nocase = process.platform === "win32" && isPathLikeResource(resourcePath, baseDirs);
 	return patterns.some((pattern) =>
-		expandGlobPatternCandidates(pattern).some((normalizedPattern) => {
+		expandGlobPatternCandidates(pattern, baseDirs).some((normalizedPattern) => {
 			const cacheKey = `${nocase ? "i:" : "s:"}${normalizedPattern}`;
 			let glob = resourceGlobs.get(cacheKey);
 			if (!glob) {
@@ -466,11 +491,12 @@ function matchesExactResourceProfilePattern(
 ): boolean {
 	if (patterns.length === 0) return false;
 	const candidates = getResourceProfileMatchCandidates(resourcePath, baseDir);
-	const nocase = process.platform === "win32" && isPathLikeResource(resourcePath, baseDir);
+	const baseDirs = normalizeBaseDirs(baseDir);
+	const nocase = process.platform === "win32" && isPathLikeResource(resourcePath, baseDirs);
 	const candidateList = nocase ? candidates.map((c) => c.toLowerCase()) : candidates;
 	return patterns.some((pattern) => {
 		const withoutRelativePrefix = pattern.startsWith("./") || pattern.startsWith(".\\") ? pattern.slice(2) : pattern;
-		return expandExactPatternCandidates(withoutRelativePrefix).some((variant) =>
+		return expandExactPatternCandidates(withoutRelativePrefix, baseDirs).some((variant) =>
 			candidateList.includes(nocase ? variant.toLowerCase() : variant),
 		);
 	});

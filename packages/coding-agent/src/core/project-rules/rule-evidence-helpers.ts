@@ -434,7 +434,6 @@ export type DiffSection = {
 	added: string[];
 	complete: boolean;
 };
-
 const trimHdr = (line: string) => line.slice(4).split("\t")[0]!.trim();
 export function splitUnifiedDiffSections(diff: string, cwd?: string): DiffSection[] {
 	const [lines, sections] = [diff.split(/\r?\n/), [] as DiffSection[]];
@@ -529,7 +528,6 @@ export function splitUnifiedDiffSections(diff: string, cwd?: string): DiffSectio
 	flush();
 	return sections;
 }
-
 const pickCompleteDiff = (
 	sections: readonly DiffSection[],
 	match: (path: string) => boolean,
@@ -543,12 +541,10 @@ const pickCompleteDiff = (
 			: [];
 	return !picked.length || picked.some((s) => !s.complete) ? undefined : picked;
 };
-
 export const addedLinesForFile = (sections: readonly DiffSection[], file: string, files: readonly string[]) =>
 	pickCompleteDiff(sections, (p) => p === file, files.length === 1)
 		?.flatMap((s) => s.added)
 		.join("\n");
-
 export const filterDiffForScope = (
 	sections: readonly DiffSection[],
 	scope: readonly string[] | undefined,
@@ -563,7 +559,6 @@ export const filterDiffForScope = (
 				?.map((s) => s.lines.join("\n"))
 				.join("\n")
 		: undefined;
-
 const YAML_HEADER_LINE_RE = /^(?:[ \t]*(?:#|-|\?|[\]{},:])|[ \t]+|["']?[A-Za-z0-9_.-]+["']?[ \t]*:)/;
 const YAML_PROP = "(?:&[^\\s,[\\]{}]+|!<[^>\\s]+>|![^<\\s,[\\]{}][^\\s,[\\]{}]*|!)";
 const YAML_BLOCK_SCALAR_HEAD = "[|>](?:[+-]?([1-9])|([1-9])[+-]?|[+-])?(?:[ \\t]+#.*|[ \\t]*)$";
@@ -575,6 +570,7 @@ const YAML_PENDING_TAIL_RE = new RegExp(
 const UNTERMINATED_FENCE_RE = /^ {0,3}(?:```|~~~)/;
 const SCOPE_NAME_RE = /^(?:paths|globs)$/i;
 const YAML_ALIAS_RE = /^\*[^\s,[\]{}]+$/;
+const YAML_END_RE = /^(?:[ \t]+#.*|[ \t]*)$/;
 type YamlFlow = {
 	depth: number;
 	quote?: '"' | "'";
@@ -619,7 +615,7 @@ function isYamlScopeName(raw: string): boolean {
 	const s = raw.trimStart();
 	if (s[0] !== '"' && s[0] !== "'") return /^(?:paths|globs|\*[^\s,[\]{}]+)(?:[ \t]+#.*|[ \t]*)$/i.test(s);
 	const close = scanYamlQuoted(s, 1, s[0]);
-	if (close === -1 || !/^(?:[ \t]+#.*|[ \t]*)$/.test(s.slice(close))) return false;
+	if (close === -1 || !YAML_END_RE.test(s.slice(close))) return false;
 	try {
 		const v = parseYaml(s.slice(0, close));
 		return typeof v === "string" && SCOPE_NAME_RE.test(v);
@@ -755,8 +751,11 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 	const charTruncated = body.length > 8192;
 	const lines = body.slice(0, 8192).split("\n");
 	const limit = Math.min(lines.length, 256);
-	let [sawBlank, bounded, hasScope, flowDepth, idx, ignoreFence] = [false, false, false, 0, 0, false];
-	let unclosedStart: number | undefined;
+	let [sawBlank, bounded, hasScope, flowDepth, idx, noFence] = [false, false, false, 0, 0, false];
+	let uStart: number | undefined;
+	const rewind = () => {
+		[idx, q, flowDepth, uStart, noFence, sawBlank] = [uStart!, undefined, 0, undefined, true, false];
+	};
 	const anchors = new Set<string>();
 	const scanFlow = (s: string, i: number, d: number, ns: boolean, aq = false, ps = false) =>
 		scanYamlFlow(s, i, d, ns, aq, ps, anchors);
@@ -767,14 +766,14 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 	const applyFlow = (flow: YamlFlow, line: string, keyIndent: number | undefined) => {
 		hasScope ||= !!flow.hasScope;
 		if (flow.depth > 0) {
-			unclosedStart ??= idx;
+			uStart ??= idx;
 			[flowDepth, flowNodeStart, flowKeyIndent] = [flow.depth, flow.nodeStart, keyIndent];
 			[flowAfterScope, flowAfterQ] = [flow.afterScope ?? false, flow.afterQ ?? false];
 			q = flow.quote ? { ch: flow.quote, buf: flow.quoteBuf ?? "" } : undefined;
 			return;
 		}
 		[flowDepth, flowNodeStart, flowAfterScope, flowAfterQ, flowKeyIndent] = [0, false, false, false, undefined];
-		unclosedStart = undefined;
+		uStart = undefined;
 		if (flow.close !== undefined) {
 			const after = skipYamlWs(line, flow.close);
 			if (isYamlColon(line, after)) applyTail(line.slice(after + 1), line, keyIndent);
@@ -791,7 +790,7 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 		else if (typeof kind === "string" && (kind.endsWith('"') || kind.endsWith("'"))) {
 			const mode = kind.length === 2 ? (kind[0] as "k" | "q") : undefined;
 			q = { ch: kind.at(-1) as '"' | "'", indent: mode ? ki : undefined, mode, buf };
-			unclosedStart = idx;
+			uStart = idx;
 		} else if (kind && typeof kind === "object") applyFlow(kind, line, ki);
 	};
 	for (; idx < limit; idx++) {
@@ -800,18 +799,34 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 		if (q) {
 			const close = scanYamlQuoted(line, 0, q.ch);
 			if (close !== -1) {
-				const [prev, decoded] = [q, q.buf ? `${q.buf}\n${line.slice(0, close)}` : ""];
+				const [prev, decoded, rest] = [q, q.buf ? `${q.buf}\n${line.slice(0, close)}` : "", line.slice(close)];
 				const after = prev.indent === undefined ? -1 : skipYamlWs(line, close);
-				[q, unclosedStart] = [undefined, undefined];
-				if (flowDepth > 0) {
-					const f = scanFlow(line, close, flowDepth, false, true, !!decoded && isYamlScopeName(decoded));
-					applyFlow(f, line, flowKeyIndent);
-				} else if (prev.mode === "q") {
-					if (/^(?:[ \t]+#.*|[ \t]*)$/.test(line.slice(close)) && decoded && isYamlScopeName(decoded))
-						scopeKeyIndent = prev.indent;
-				} else if (prev.indent !== undefined && line[after] === ":") {
-					hasScope ||= prev.mode === "k" && !!decoded && isYamlScopeName(decoded);
-					applyTail(line.slice(after + 1), line, prev.indent);
+				const ok =
+					flowDepth > 0
+						? /^(?:[ \t]*(?:[,\]}:]|$)|[ \t]+#)/.test(rest)
+						: prev.mode === "k"
+							? prev.indent !== undefined && line[after] === ":"
+							: YAML_END_RE.test(rest);
+				if (!ok) {
+					if (hasScope) break;
+					rewind();
+					continue;
+				}
+				q = undefined;
+				if (flowDepth > 0)
+					applyFlow(
+						scanFlow(line, close, flowDepth, false, true, !!decoded && isYamlScopeName(decoded)),
+						line,
+						flowKeyIndent,
+					);
+				else {
+					uStart = undefined;
+					if (prev.mode === "q") {
+						if (decoded && isYamlScopeName(decoded)) scopeKeyIndent = prev.indent;
+					} else if (prev.indent !== undefined && line[after] === ":") {
+						hasScope ||= prev.mode === "k" && !!decoded && isYamlScopeName(decoded);
+						applyTail(line.slice(after + 1), line, prev.indent);
+					}
 				}
 			} else if (flowDepth > 0 || q.mode) q.buf = `${q.buf}\n${line}`;
 		} else if (flowDepth > 0)
@@ -847,7 +862,7 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 			}
 			const kind = !clipped && !isBlank ? yamlHeaderValueKind(lines, idx, limit, anchors) : undefined;
 			if (
-				!ignoreFence &&
+				!noFence &&
 				!clipped &&
 				(UNTERMINATED_FENCE_RE.test(line) ||
 					(sawBlank && !isBlank && !/^[ \t]/.test(line) && !kind && !YAML_HEADER_LINE_RE.test(line)))
@@ -859,19 +874,10 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 			applyKind(kind?.kind, line, kind?.indent ?? leadingSpaces, kind?.blockIndent, kind?.quoteBuf);
 		}
 		sawBlank = isBlank;
-		if (idx === limit - 1 && !hasScope && unclosedStart !== undefined && unclosedStart < idx)
-			[idx, q, flowDepth, unclosedStart, ignoreFence, sawBlank] = [
-				unclosedStart,
-				undefined,
-				0,
-				undefined,
-				true,
-				false,
-			];
+		if (idx === limit - 1 && !hasScope && uStart !== undefined && uStart < idx) rewind();
 	}
 	return { hasScope, exhausted: !bounded && (lines.length > 256 || charTruncated) };
 }
-
 export function splitRuleFrontmatter(text: string): {
 	fileScope: string[];
 	scanText: string;
@@ -906,7 +912,6 @@ export function splitRuleFrontmatter(text: string): {
 				lineOffset: normalized.slice(0, afterEnd + 1).split("\n").length - 1,
 			};
 }
-
 export function matchesFileScope(scope: readonly string[] | undefined, normFile: string): boolean {
 	if (isAllScope(scope)) return true;
 	const file = normalizeFileForMatch(normFile);
@@ -924,10 +929,8 @@ export function matchesFileScope(scope: readonly string[] | undefined, normFile:
 		return minimatch(f, p, { dot: true });
 	});
 }
-
 export const matchesScope = ({ scope }: SemanticRule, files: readonly string[]) =>
 	isAllScope(scope) || files.some((f) => matchesFileScope(scope, f));
-
 export type ScopeEvidenceCtx = {
 	fileContents?: Record<string, string>;
 	diffContent?: string;
@@ -937,7 +940,6 @@ export type ScopeEvidenceCtx = {
 	missingFiles?: ReadonlySet<string>;
 	deletedFiles?: ReadonlySet<string>;
 };
-
 function deliveredCompleteSections(origSecs: readonly DiffSection[], bounded: string, cwd?: string): DiffSection[] {
 	const lastNl = bounded.lastIndexOf("\n");
 	if (lastNl === -1) return [];
@@ -958,13 +960,10 @@ function deliveredCompleteSections(origSecs: readonly DiffSection[], bounded: st
 		return true;
 	});
 }
-
 const artifactPath = (r: Record<string, unknown>) =>
 	typeof r.path === "string" ? r.path : typeof r.uri === "string" ? r.uri : undefined;
-
 const allStr = (v: unknown, ok: (s: string) => boolean) =>
 	Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "string" && ok(x));
-
 const isRec = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const nonEmpty = (v: unknown): boolean => (Array.isArray(v) ? v.length > 0 : isRec(v) && Object.keys(v).length > 0);
 const filterScopedRecords = (
@@ -983,7 +982,6 @@ const filterScopedRecords = (
 	);
 	return kept.length ? kept : undefined;
 };
-
 export function scopeChangeEvidence(
 	change: unknown,
 	scope: readonly string[] | undefined,

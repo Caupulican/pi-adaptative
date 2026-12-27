@@ -130,8 +130,12 @@ const ACTION_VERB_SRC =
 const TAG_MOD_SRC = "(?:(?:the|a|an|this|that|new)\\s+)?(?:git\\s+)?";
 const TAG_TOKEN_SEP_SRC = "(?:[ \\t\\r\\n]+|[^\\S \\t\\r\\n]+[ \\t\\r\\n]*)";
 const TAG_TOKEN_SRC = "((?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|`[^`\\r\\n]*`)(?=[.,;)]?(?:\\s|$))|[^ \\t\\r\\n]+)";
+const COMPOUND_TAG_VERB_SRC =
+	"(?:(?:creat(?:e|ing)(?:\\s*,\\s*|\\s+(?:and|or|&)\\s+))?tag(?:ging)?\\s+(?:and|or|&)\\s+push(?:ing)?)";
+const SIMPLE_TAG_VERB_SRC =
+	"(?:create(?:\\s+(?:and|or|&)\\s+push)?|creating(?:\\s+(?:and|or|&)\\s+pushing)?|push|pushing)";
 const TAG_DIRECTIVE_RE = new RegExp(
-	`\\b(?:(?:(create(?:\\s+(?:and|or|&)\\s+push)?|creating(?:\\s+(?:and|or|&)\\s+pushing)?|push|pushing)\\s+)?(?:${TAG_MOD_SRC})tag${TAG_TOKEN_SEP_SRC}${TAG_TOKEN_SRC}|(?:create(?:\\s*,\\s*|\\s+(?:and|or|&)\\s+))?(tag\\s+(?:and|or|&)\\s+push(?:ing)?)(?:\\s+${TAG_MOD_SRC}tag)?${TAG_TOKEN_SEP_SRC}${TAG_TOKEN_SRC})`,
+	`\\b(?:(${COMPOUND_TAG_VERB_SRC})(?:${TAG_TOKEN_SEP_SRC}${TAG_MOD_SRC}tag${TAG_TOKEN_SEP_SRC}${TAG_TOKEN_SRC}|(?!${TAG_TOKEN_SEP_SRC}(?:${TAG_MOD_SRC})?tags?(?:\\s|$))${TAG_TOKEN_SEP_SRC}${TAG_TOKEN_SRC})|(?:(${SIMPLE_TAG_VERB_SRC})\\s+)?(?:${TAG_MOD_SRC})tag${TAG_TOKEN_SEP_SRC}${TAG_TOKEN_SRC})`,
 	"gi",
 );
 const DIRECT_NEG_TAIL_RE = new RegExp(`\\b${NEG_PREFIX_SRC}\\s+$`, "i");
@@ -139,11 +143,15 @@ const COMPOUND_NEG_TAIL_RE = new RegExp(
 	`\\b${NEG_PREFIX_SRC}\\s+(?:${ACTION_VERB_SRC}(?:\\s*,\\s*${ACTION_VERB_SRC})*\\s*,?\\s+(?:and|or|&)\\s+)$`,
 	"i",
 );
+const LIST_NEG_TAIL_RE = new RegExp(
+	`\\b${NEG_PREFIX_SRC}\\s+${ACTION_VERB_SRC}(?:\\s*,\\s*${ACTION_VERB_SRC})*\\s*,\\s*$`,
+	"i",
+);
 const UNNAMED_TAG_PUSH_RE = new RegExp(
 	`\\b(?:(?:create|creating)\\s+(?:and|or|&)\\s+)?push(?:ing)?\\s+${TAG_MOD_SRC}tags?\\b`,
 	"gi",
 );
-const TAG_STOPWORDS = new Set(["and", "to", "when", "the", "a"]);
+const TAG_STOPWORDS = new Set(["and", "or", "&", "to", "when", "the", "a"]);
 
 function denyAction(text: string, verbPattern: string): boolean {
 	return new RegExp(
@@ -206,14 +214,18 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	let denyTagPush = false;
 	TAG_DIRECTIVE_RE.lastIndex = 0;
 	for (let match = TAG_DIRECTIVE_RE.exec(rawPrompt); match !== null; match = TAG_DIRECTIVE_RE.exec(rawPrompt)) {
-		const verb = (match[1] ?? match[3] ?? "").toLowerCase();
-		const rawToken = (match[2] ?? match[4])!;
+		const verb = (match[1] ?? match[4] ?? "").toLowerCase();
+		const rawToken = (match[2] ?? match[3] ?? match[5])!;
 		const isPush = verb.includes("push");
+		const isCompoundVerb = /\s+(?:and|or|&)\s+/i.test(verb);
 		const prefixBeforeMatch = rawPrompt.slice(0, match.index);
 		const parsed = normalizePromptTagToken(rawToken, prefixBeforeMatch);
 		if (!parsed.quoted && TAG_STOPWORDS.has(parsed.token.toLowerCase())) continue;
 		const directNeg = DIRECT_NEG_TAIL_RE.exec(prefixBeforeMatch);
-		const isNegated = directNeg !== null || COMPOUND_NEG_TAIL_RE.test(prefixBeforeMatch);
+		const isNegated =
+			directNeg !== null ||
+			COMPOUND_NEG_TAIL_RE.test(prefixBeforeMatch) ||
+			(isCompoundVerb && LIST_NEG_TAIL_RE.test(prefixBeforeMatch));
 		const prevEnd = tagSpans.length > 0 ? tagSpans[tagSpans.length - 1]![1] : 0;
 		const spanStart = Math.max(prevEnd, directNeg ? match.index - directNeg[0].length : match.index);
 		tagSpans.push([spanStart, match.index + match[0].length]);
@@ -222,6 +234,7 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 			if (!verb || verb.includes("creat") || verb.includes("tag")) denyTagCreate = true;
 			continue;
 		}
+		if (/\bor\b/i.test(verb)) continue;
 		hasPromptTagDirective = true;
 		if (isPush) promptPushTagTokens.add(parsed.token);
 		if (parsed.invalid) anyTagInvalid = true;

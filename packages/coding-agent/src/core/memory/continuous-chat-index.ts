@@ -27,24 +27,20 @@ export const CONTINUOUS_CHAT_MESSAGE_INDEX_ENTRY_BYTES = 20;
 export const CONTINUOUS_CHAT_NODE_INDEX_ENTRY_BYTES = 16;
 /** Most messages an index can address: message ids and id-plus-one values both fit six bytes. */
 export const CONTINUOUS_CHAT_MAX_MESSAGES = 2 ** 48 - 1;
-
 /** Keys table header: capacity, count (6 bytes each). Slot: sourceKey digest, message id plus one (6 bytes each). */
 const KEYS_HEADER_BYTES = 12;
 const KEYS_SLOT_BYTES = 12;
 const KEYS_MIN_CAPACITY = 1024;
 const DIGEST_HEX_DIGITS = 12;
 const PRECISE_STAT = { bigint: true } as const;
-
 export class ContinuousChatCorruptError extends Error {
 	readonly filePath: string;
-
 	constructor(filePath: string, message: string) {
 		super(`${message}: ${filePath}`);
 		this.name = "ContinuousChatCorruptError";
 		this.filePath = filePath;
 	}
 }
-
 /** The parsed JSON of a state file, or undefined when it was never written. Malformed JSON is corruption. */
 export async function readJsonFile(
 	filePath: string,
@@ -68,43 +64,35 @@ export async function readJsonFile(
 		throw new ContinuousChatCorruptError(filePath, `Malformed ${label}`);
 	}
 }
-
 /** Where one JSON line lives: its segment day (YYYYMMDD), its byte offset, and its length without the newline. */
 export interface ContinuousChatSegmentLocation {
 	dayNo: number;
 	offset: number;
 	length: number;
 }
-
 export interface ContinuousChatMessageLocation extends ContinuousChatSegmentLocation {
 	digest: number;
 }
-
 export interface ContinuousChatKeyEntry {
 	digest: number;
 	id: number;
 }
-
 export interface ContinuousChatKeysHeader {
 	capacity: number;
 	count: number;
 }
-
 export function continuousChatDayNumber(day: string): number {
 	return Number(day.replaceAll("-", ""));
 }
-
 export function continuousChatDayName(dayNo: number): string {
 	const digits = String(dayNo).padStart(8, "0");
 	return `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`;
 }
-
 /** A 48-bit digest of a sourceKey. Equal digests can come from different keys, so a hit is always verified. */
 export function continuousChatSourceKeyDigest(sourceKey: string): number {
 	const hex = sha256Hex(sourceKey).slice(0, DIGEST_HEX_DIGITS);
 	return Number.parseInt(hex, 16);
 }
-
 function encodeLocation(location: ContinuousChatSegmentLocation, bytes: number): Buffer {
 	const buffer = Buffer.alloc(bytes);
 	buffer.writeUInt32LE(location.dayNo, 0);
@@ -112,13 +100,11 @@ function encodeLocation(location: ContinuousChatSegmentLocation, bytes: number):
 	buffer.writeUInt32LE(location.length, 10);
 	return buffer;
 }
-
 export function encodeMessageIndexEntry(location: ContinuousChatMessageLocation): Buffer {
 	const buffer = encodeLocation(location, CONTINUOUS_CHAT_MESSAGE_INDEX_ENTRY_BYTES);
 	buffer.writeUIntLE(location.digest, 14, 6);
 	return buffer;
 }
-
 export function decodeMessageIndexEntry(buffer: Buffer): ContinuousChatMessageLocation {
 	return {
 		dayNo: buffer.readUInt32LE(0),
@@ -127,18 +113,15 @@ export function decodeMessageIndexEntry(buffer: Buffer): ContinuousChatMessageLo
 		digest: buffer.readUIntLE(14, 6),
 	};
 }
-
 export function encodeNodeIndexEntry(location: ContinuousChatSegmentLocation): Buffer {
 	return encodeLocation(location, CONTINUOUS_CHAT_NODE_INDEX_ENTRY_BYTES);
 }
-
 /** The node's line location, or undefined for a slot that was never written. */
 export function decodeNodeIndexEntry(buffer: Buffer): ContinuousChatSegmentLocation | undefined {
 	const length = buffer.readUInt32LE(10);
 	if (length === 0) return undefined;
 	return { dayNo: buffer.readUInt32LE(0), offset: buffer.readUIntLE(4, 6), length };
 }
-
 export async function fsyncDirectory(directory: string): Promise<void> {
 	let handle: FileHandle | undefined;
 	try {
@@ -150,7 +133,6 @@ export async function fsyncDirectory(directory: string): Promise<void> {
 		await handle?.close();
 	}
 }
-
 /** Creates `directory` and any missing parents. Each parent whose entry for a new directory changed is fsynced. */
 export async function ensureDurableDirectory(directory: string): Promise<void> {
 	const firstCreated = await mkdir(directory, { recursive: true });
@@ -160,11 +142,9 @@ export async function ensureDurableDirectory(directory: string): Promise<void> {
 		if (current === firstCreated || dirname(current) === current) return;
 	}
 }
-
 async function missingFile(filePath: string): Promise<boolean> {
 	return (await stat(filePath).catch(ignoreMissing)) === undefined;
 }
-
 async function withDurableStagingFile(
 	filePath: string,
 	write: (handle: FileHandle) => Promise<void>,
@@ -207,14 +187,12 @@ async function withDurableStagingFile(
 		}
 	}
 }
-
 /** Writes `content` to a staging file, fsyncs it, renames it over `filePath`, and fsyncs the directory. */
 export async function writeDurableAtomic(filePath: string, content: string | Buffer): Promise<void> {
 	await withDurableStagingFile(filePath, (handle) =>
 		handle.writeFile(content, typeof content === "string" ? "utf8" : undefined),
 	);
 }
-
 /** Publish a closed database through a separate file, rechecking the source before every promotion attempt. */
 export async function copyDurableAtomic(sourcePath: string, filePath: string, signal?: AbortSignal): Promise<void> {
 	signal?.throwIfAborted();
@@ -249,9 +227,7 @@ export async function copyDurableAtomic(sourcePath: string, filePath: string, si
 		await source.close();
 	}
 }
-
 const NODE_INDEX_CHUNK_ENTRIES = 4096;
-
 /** Removes an obsolete node index during recovery, tolerating a concurrently removed entry. */
 export async function removeNodeIndexFile(filePath: string, signal?: AbortSignal): Promise<void> {
 	try {
@@ -261,7 +237,6 @@ export async function removeNodeIndexFile(filePath: string, signal?: AbortSignal
 		signal?.throwIfAborted();
 	}
 }
-
 /**
  * Writes fixed-width node index entries atomically in bounded 4096-entry (64 KiB) chunks.
  * When highest < 0, writes an empty (0-byte) file.
@@ -292,7 +267,6 @@ export async function writeNodeIndexAtomic(
 		{ signal },
 	);
 }
-
 /**
  * Appends `content` to a file and fsyncs it. A file created by this call also fsyncs its directory entry. Returns the
  * byte offset the content starts at.
@@ -312,7 +286,6 @@ export async function appendDurably(filePath: string, content: string | Buffer):
 		await handle.close();
 	}
 }
-
 async function readOpenRecord(
 	handle: FileHandle,
 	filePath: string,
@@ -332,7 +305,6 @@ async function readOpenRecord(
 	);
 	return complete ? buffer : undefined;
 }
-
 /** The bytes at `position`, or undefined when the file is missing or ends before `bytes` are available. */
 export async function readRecordAt(
 	filePath: string,
@@ -372,7 +344,6 @@ export async function readRecordAt(
 		await handle.close();
 	}
 }
-
 /** Writes one fixed-width record at `position`, creating the file when it is new. Fsyncs before returning. */
 export async function writeRecordAt(filePath: string, position: number, record: Buffer): Promise<void> {
 	if (await missingFile(filePath)) await appendDurably(filePath, "");
@@ -384,16 +355,13 @@ export async function writeRecordAt(filePath: string, position: number, record: 
 		await handle.close();
 	}
 }
-
 function slotPosition(index: number): number {
 	return KEYS_HEADER_BYTES + index * KEYS_SLOT_BYTES;
 }
-
 function writeSlot(buffer: Buffer, position: number, entry: ContinuousChatKeyEntry): void {
 	buffer.writeUIntLE(entry.digest, position, 6);
 	buffer.writeUIntLE(entry.id + 1, position + 6, 6);
 }
-
 /** The smallest capacity that keeps the table at or below half full, never below the minimum. */
 function keysCapacityFor(count: number): number {
 	if (!Number.isSafeInteger(count) || count < 0) throw new RangeError("Invalid continuous-chat key count.");
@@ -403,7 +371,6 @@ function keysCapacityFor(count: number): number {
 		throw new RangeError("Continuous-chat key capacity exceeds its format.");
 	return capacity;
 }
-
 async function emptyKeysSlot(
 	digest: number,
 	capacity: number,
@@ -420,12 +387,10 @@ async function emptyKeysSlot(
 	}
 	throw new ContinuousChatCorruptError(filePath, "Key index is full");
 }
-
 export async function readKeysHeader(filePath: string): Promise<ContinuousChatKeysHeader | undefined> {
 	const header = await readRecordAt(filePath, 0, KEYS_HEADER_BYTES);
 	return header && decodeKeysHeader(header, filePath);
 }
-
 function decodeKeysHeader(header: Buffer, filePath: string): ContinuousChatKeysHeader {
 	const capacity = header.readUIntLE(0, 6);
 	const count = header.readUIntLE(6, 6);
@@ -434,18 +399,15 @@ function decodeKeysHeader(header: Buffer, filePath: string): ContinuousChatKeysH
 	}
 	return { capacity, count };
 }
-
 /** Whether `added` more entries keep the table at or below half full. */
 export function keysHasRoom(header: ContinuousChatKeysHeader, added: number): boolean {
 	return (header.count + added) * 2 <= header.capacity;
 }
-
 async function readKeysSlot(handle: FileHandle, filePath: string, index: number): Promise<Buffer> {
 	const slot = Buffer.alloc(KEYS_SLOT_BYTES);
 	await readFileRangeInto(handle, slot, slotPosition(index), filePath);
 	return slot;
 }
-
 async function probeKeysDigest(
 	handle: FileHandle,
 	filePath: string,
@@ -463,18 +425,15 @@ async function probeKeysDigest(
 	}
 	return ids;
 }
-
 export interface ContinuousChatBatchLookup {
 	findKeyIds(digest: number): Promise<number[]>;
 	readRecord: typeof readRecordAt;
 	close(): Promise<void>;
 }
-
 /** Reuses open read handles for keys, message-index, and segment files across a locked bulk append batch. */
 function openContinuousChatBatchLookup(keysIndexFile: string): ContinuousChatBatchLookup {
 	let keysState: { handle: FileHandle; header: ContinuousChatKeysHeader } | null | undefined;
 	const records = new Map<string, FileHandle>();
-
 	const ensureKeys = async (): Promise<{ handle: FileHandle; header: ContinuousChatKeysHeader } | undefined> => {
 		if (keysState === null) return undefined;
 		if (keysState !== undefined) return keysState;
@@ -497,7 +456,6 @@ function openContinuousChatBatchLookup(keysIndexFile: string): ContinuousChatBat
 			throw error;
 		}
 	};
-
 	return {
 		async findKeyIds(digest: number): Promise<number[]> {
 			const keys = await ensureKeys();
@@ -526,7 +484,6 @@ function openContinuousChatBatchLookup(keysIndexFile: string): ContinuousChatBat
 		},
 	};
 }
-
 /** Opens a batch lookup reader, runs `fn`, and always closes every opened index/segment handle. */
 export async function withContinuousChatBatchLookup<T>(
 	keysIndexFile: string,
@@ -539,7 +496,6 @@ export async function withContinuousChatBatchLookup<T>(
 		await lookup.close();
 	}
 }
-
 /** Places entries in a table that has room for them (see `keysHasRoom`) and rewrites its count. */
 export async function insertKeysEntries(
 	filePath: string,
@@ -567,52 +523,43 @@ export async function insertKeysEntries(
 		await handle.close();
 	}
 }
-
 const KEYS_PAGE_SLOTS = 4096;
 const KEYS_PAGE_BYTES = KEYS_PAGE_SLOTS * KEYS_SLOT_BYTES;
 const KEYS_CACHED_PAGES = Math.floor((8 * 1024 * 1024) / KEYS_PAGE_BYTES);
 const MESSAGE_READ_ENTRIES = 4096;
-
 interface KeysPage {
 	bytes: Buffer;
 	dirty: boolean;
 }
-
 /** Bounded write-back cache for an unpublished, zero-initialized keys table. */
 class KeysPageCache {
 	private readonly handle: FileHandle;
 	private readonly capacity: number;
 	private readonly path: string;
 	private readonly pages = new Map<number, KeysPage>();
-
 	constructor(handle: FileHandle, capacity: number, path: string) {
 		this.handle = handle;
 		this.capacity = capacity;
 		this.path = path;
 	}
-
 	async read(index: number): Promise<Buffer> {
 		const page = await this.page(index);
 		const offset = (index % KEYS_PAGE_SLOTS) * KEYS_SLOT_BYTES;
 		return page.bytes.subarray(offset, offset + KEYS_SLOT_BYTES);
 	}
-
 	async write(index: number, entry: ContinuousChatKeyEntry): Promise<void> {
 		const page = await this.page(index);
 		writeSlot(page.bytes, (index % KEYS_PAGE_SLOTS) * KEYS_SLOT_BYTES, entry);
 		page.dirty = true;
 	}
-
 	async flush(): Promise<void> {
 		for (const [ordinal, page] of this.pages) await this.flushPage(ordinal, page);
 	}
-
 	private async flushPage(ordinal: number, page: KeysPage): Promise<void> {
 		if (!page.dirty) return;
 		await writeFileRangeFrom(this.handle, page.bytes, KEYS_HEADER_BYTES + ordinal * KEYS_PAGE_BYTES, this.path);
 		page.dirty = false;
 	}
-
 	private async page(index: number): Promise<KeysPage> {
 		const ordinal = Math.floor(index / KEYS_PAGE_SLOTS);
 		const cached = this.pages.get(ordinal);
@@ -635,7 +582,6 @@ class KeysPageCache {
 		return page;
 	}
 }
-
 /** Rebuild the keys table from exactly the authoritative message-index prefix, with bounded resident memory. */
 export async function rebuildKeysIndex(
 	filePath: string,

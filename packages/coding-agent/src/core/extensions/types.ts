@@ -1393,8 +1393,10 @@ export interface ExtensionActions {
 	getEffectiveResourceProfile: () => ResourceProfileSettings;
 	registerMemoryProvider: (provider: MemoryProvider) => boolean | undefined;
 	unregisterMemoryProvider?: (provider: MemoryProvider) => void;
+	replaceMemoryProvider?: (previous: MemoryProvider, next: MemoryProvider) => boolean | undefined;
 	registerContextMemoryProvider: (provider: ContextMemoryProvider) => boolean | undefined;
 	unregisterContextMemoryProvider?: (provider: ContextMemoryProvider) => void;
+	replaceContextMemoryProvider?: (previous: ContextMemoryProvider, next: ContextMemoryProvider) => boolean | undefined;
 	reportSpawnedUsage: (usage: Usage, opts?: { label?: string; sourceSessionId?: string; reportId?: string }) => void;
 	reportManagedLane: (event: ManagedLaneEvent) => void;
 	getHandoffPersonaGuidance: () => string | undefined;

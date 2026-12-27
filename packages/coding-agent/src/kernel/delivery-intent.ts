@@ -182,9 +182,10 @@ export function validateExactTagPushTarget(target: {
 
 const SCHEME_URL_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
 const SCHEME_URL_TOKEN_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s'"`<>]+/g;
-const SCHEME_REL_USERINFO_TOKEN_RE = /(^|[\s'"`<>(=])(\/\/[^\s/?#'"`<>@]+@[^\s'"`<>]+)/g;
+const SCHEME_REL_SENSITIVE_TOKEN_RE =
+	/(^|[^\w/:\\])(\/\/(?:[^\s/?#'"`<>\\@]+@[^\s'"`<>]+|[^\s/?#'"`<>\\]+(?:\/[^\s?#'"`<>]*)?[?#][^\s'"`<>]*))/g;
 const SCHEME_USERINFO_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/?#]*@/;
-const SCP_USERINFO_RE = /(^|[\s'"`<>(=]|::)[^\s:@/\\'"`<>]+:[^\s@/\\'"`<>]+@([^\s:/\\'"`<>]+:[^\s'"`<>]+)/g;
+const SCP_USERINFO_RE = /(^|[\s'"`<>([={,;]|::)[^\s:@/\\'"`<>]+:[^\s@/\\'"`<>]+@([^\s:/\\'"`<>]+:[^\s'"`<>]+)/g;
 const REGISTRY_FORBIDDEN_CHAR_RE = /[\s\\\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
 
 export function sanitizeDeliveryRegistry(registry: string): string {
@@ -255,10 +256,30 @@ function sanitizeSchemeUrl(endpoint: string): string {
 	return !hadTrailingSlash && cleaned.endsWith("/") ? cleaned.slice(0, -1) : cleaned;
 }
 
+function stripTrailingDelimiters(token: string): [string, string] {
+	let end = token.length;
+	let openBrackets = 0;
+	let closeBrackets = 0;
+	for (const ch of token) {
+		if (ch === "[") openBrackets++;
+		else if (ch === "]") closeBrackets++;
+	}
+	while (end > 0) {
+		const ch = token[end - 1]!;
+		if (ch === "." || ch === "," || ch === ";" || ch === ":" || ch === ")" || ch === "}") {
+			end--;
+		} else if (ch === "]" && closeBrackets > openBrackets) {
+			closeBrackets--;
+			end--;
+		} else {
+			break;
+		}
+	}
+	return [token.slice(0, end), token.slice(end)];
+}
+
 function sanitizeSchemeUrlToken(token: string): string {
-	const trailingMatch = /[.,;:)]+$/.exec(token);
-	const trailing = trailingMatch ? trailingMatch[0] : "";
-	const core = trailing ? token.slice(0, -trailing.length) : token;
+	const [core, trailing] = stripTrailingDelimiters(token);
 	return `${sanitizeSchemeUrl(core)}${trailing}`;
 }
 
@@ -293,10 +314,8 @@ export function sanitizeDeliveryErrorText(text: string, rawEndpoints?: readonly 
 	}
 	return out
 		.replace(SCHEME_URL_TOKEN_RE, sanitizeSchemeUrlToken)
-		.replace(SCHEME_REL_USERINFO_TOKEN_RE, (_full, prefix: string, token: string) => {
-			const trailingMatch = /[.,;:)]+$/.exec(token);
-			const trailing = trailingMatch ? trailingMatch[0] : "";
-			const core = trailing ? token.slice(0, -trailing.length) : token;
+		.replace(SCHEME_REL_SENSITIVE_TOKEN_RE, (_full, prefix: string, token: string) => {
+			const [core, trailing] = stripTrailingDelimiters(token);
 			const clean = sanitizeDeliveryRegistry(core);
 			return `${prefix}${clean || "[REDACTED]"}${trailing}`;
 		})

@@ -2595,6 +2595,12 @@ export class MemoryController {
 		const index = this._pendingMemoryProviders.indexOf(provider);
 		if (index >= 0) this._pendingMemoryProviders.splice(index, 1);
 	}
+	replaceMemoryProvider(previous: MemoryProvider, next: MemoryProvider): boolean {
+		const index = this._pendingMemoryProviders.indexOf(previous);
+		if (index < 0 || this._pendingMemoryProviders.some((p, i) => i !== index && p.name === next.name)) return false;
+		this._pendingMemoryProviders[index] = next;
+		return true;
+	}
 	registerContextMemoryProvider(provider: ContextMemoryProvider): boolean {
 		if (this._pendingContextMemoryProviders.some((p) => p.id === provider.id)) return false;
 		this._pendingContextMemoryProviders.push(provider);
@@ -2603,6 +2609,13 @@ export class MemoryController {
 	unregisterContextMemoryProvider(provider: ContextMemoryProvider): void {
 		const index = this._pendingContextMemoryProviders.indexOf(provider);
 		if (index >= 0) this._pendingContextMemoryProviders.splice(index, 1);
+	}
+	replaceContextMemoryProvider(previous: ContextMemoryProvider, next: ContextMemoryProvider): boolean {
+		const index = this._pendingContextMemoryProviders.indexOf(previous);
+		if (index < 0 || this._pendingContextMemoryProviders.some((p, i) => i !== index && p.id === next.id))
+			return false;
+		this._pendingContextMemoryProviders[index] = next;
+		return true;
 	}
 	createReloadSnapshot(): MemoryControllerReloadSnapshot {
 		return {
